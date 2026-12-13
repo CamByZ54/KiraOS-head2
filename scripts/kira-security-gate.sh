@@ -4804,6 +4804,38 @@ else
     fail "108b: $mega_src_108 audited src/ modules still exceed 64 KiB stack"
 fi
 
+# ---------------------------------------------------------------------------
+# Check 109: Freestanding Bare-Metal Kernel ELF (W^X PHDRS) & Contract Proof
+# ---------------------------------------------------------------------------
+echo ""
+echo "[109] Freestanding Kernel & Type-1 Micro-Hypervisor Gate (W^X PHDRS, 0 >=64 KiB Stack, Contract Proof)..."
+if make -s kernel >/dev/null 2>&1 && [[ -f build/kira-kernel.elf ]]; then
+    phdr_out="$(readelf -lW build/kira-kernel.elf 2>&1 || true)"
+    rwe_hits="$(printf '%s\n' "$phdr_out" | awk '$1=="LOAD" && $7 ~ /W/ && $7 ~ /E/ {c++} END {print c+0}')"
+    load_cnt="$(printf '%s\n' "$phdr_out" | awk '$1=="LOAD" {c++} END {print c+0}')"
+    hi_entry="$(readelf -h build/kira-kernel.elf 2>&1 | grep -c '0xffffffff80000000' || true)"
+    if [[ "$rwe_hits" -eq 0 && "$load_cnt" -eq 3 && "$hi_entry" -ge 1 ]]; then
+        pass "109a: Freestanding build/kira-kernel.elf linked (3 strict W^X PT_LOAD segments, 0 RWE, higher-half 0xffffffff80000000)"
+    else
+        fail "109a: Freestanding kernel PHDRS check failed (loads=$load_cnt rwe=$rwe_hits hi_entry=$hi_entry)"
+    fi
+else
+    fail "109a: Failed to build freestanding build/kira-kernel.elf"
+fi
+
+mega_kern_109=0
+for kf in kernel/core/kstring.c kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c kernel/kmain.c; do
+    if gcc -std=c11 -O2 -ffreestanding -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -Iinclude -Ikernel/include -Wstack-usage=65536 -c "$kf" -o /tmp/kira_109_chk.o 2>&1 | grep -q 'stack usage is'; then
+        mega_kern_109=$((mega_kern_109 + 1))
+    fi
+done
+rm -f /tmp/kira_109_chk.o
+if [[ "$mega_kern_109" -eq 0 ]] && make -s test-kernel >/dev/null 2>&1; then
+    pass "109b: Kernel contract-proof suite PASS (_FORTIFY_SOURCE=3 + ASan/UBSan) & 0 >=64 KiB stack frames in kernel/"
+else
+    fail "109b: Kernel contract-proof failed or >=64 KiB stack frames detected (mega_kern=$mega_kern_109)"
+fi
+
 echo "============================================================"
 echo " Security Gate Summary: PASS=$PASS  FAIL=$FAIL"
 echo "============================================================"

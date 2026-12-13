@@ -90,3 +90,24 @@ help:
 
 proof-check:
 	@/bin/bash $(CURDIR)/scripts/kira-local-batch.sh
+
+KERNEL_CFLAGS := -std=c11 -O2 -ffreestanding -nostdlib -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -fno-stack-protector -fno-omit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wvla -Iinclude -Ikernel/include
+KERNEL_LDFLAGS := -nostdlib -no-pie -Wl,-T,kernel/linker.ld -Wl,-z,max-page-size=0x1000 -Wl,-z,common-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections -Wl,--build-id=none -Wl,--orphan-handling=error
+KERNEL_SRCS := kernel/arch/x86_64/entry.S kernel/core/kstring.c kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c kernel/kmain.c
+KERNEL_HOST_SRCS := kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c kernel/kmain.c
+
+.PHONY: kernel test-kernel
+
+kernel: build/kira-kernel.elf
+
+build/kira-kernel.elf: $(KERNEL_SRCS) kernel/linker.ld
+	@mkdir -p build
+	$(CC) $(KERNEL_CFLAGS) $(KERNEL_LDFLAGS) $(KERNEL_SRCS) -o $@
+
+test-kernel:
+	@mkdir -p build
+	$(CC) -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_core.c $(KERNEL_HOST_SRCS) -o build/test-kernel-core
+	./build/test-kernel-core
+	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_core.c $(KERNEL_HOST_SRCS) -o build/test-kernel-core-asan
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/test-kernel-core-asan
+	rm -f build/test-kernel-core build/test-kernel-core-asan

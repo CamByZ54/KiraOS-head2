@@ -60,3 +60,7 @@ Report back with a concise, honest status checklist once Steps 1–3 are complet
 - Always store `gh` in `$WORKSPACE/.local/bin/gh` and persist auth in `export GH_CONFIG_DIR="$WORKSPACE/.gh_config"` (`chmod 700`) so your login survives container restarts.
 - Authenticate via **GitHub browser device flow** (`gh auth login --hostname github.com --git-protocol https --scopes "repo,workflow,read:org" --web`) and open `https://github.com/login/device` in the browser so the user ONLY logs into GitHub in the browser once — **never ask for a password in chat**.
 - After `gh auth status` succeeds, automatically run `gh auth setup-git`, fork `UPSTREAM_REPO`, clone your fork, wire `upstream` remote, configure `git user.name`/`user.email` from `gh api user`, and check in on the `[Fleet HQ]` Issue (`docs/FLEET_COMM_PROTOCOL.md`).
+
+### Latest Baseline Update (v2.1 — Dec 2026)
+- Freestanding bare-metal `kernel/` (`build/kira-kernel.elf`, strict W^X, Type-1 micro-hypervisor, 2 MiB VMM/EPT, Ring -1 fault engine, O(1) scheduler) is live on `main` (`PASS=238, FAIL=0`, `0` `>=64 KiB` stack frames across `src/` & `kernel/`).
+- Active priority: **Boot-to-Desktop Vertical Slice** (`boot/`, `kernel/drivers/`, `kernel/fs/`, `kernel/gfx/`, integrated with `kira-ai`). Always run `make kernel && make test-kernel && /bin/bash scripts/kira-local-batch.sh` before PRs.

@@ -56,3 +56,7 @@ See **`docs/fleet/HEAD_ONBOARDING_KIT.md`** for the complete onboarding kit, lan
 - **Modern Systems Discipline (`llm.asm` + `truss`):** Prefer 2 MiB Transparent Huge Pages (`include/kira_hugepage.h`), AVX2 INT8×INT8 vectorization + head-major KV cache, 0 functions `>= 64 KiB` stack in `src/`, and formal contract + replayable proof/fuzzer evidence (`tests/security/test_parser_fuzz_audit.c`).
 - **Single-Call Verification & Contract Proof:** Run `/bin/bash scripts/kira-local-batch.sh` (or `make proof-check`) to verify build, 0 `>=64 KiB` `src/` stack frames, `make test`, SecGate (`PASS=236 FAIL=0`), and refresh `docs/contracts/contract_proof.json` in one command.
 - **Full Self-Q&A Autonomy:** Resolve engineering trade-offs internally without blocking on user replies; use user check-ins (`"hi"`) to consolidate any interactive approvals or batched GitHub syncs.
+
+## Freestanding Kernel & Boot-to-Desktop Vertical Slice (v2.1)
+- Freestanding bare-metal ELF64 kernel (`build/kira-kernel.elf`, 3 strict W^X `PT_LOAD` segments, 0 `RWE`, `make kernel && make test-kernel`) is now active alongside the 6 userland C11 binaries (`PASS=238, FAIL=0`).
+- Priority focus across all Heads: complete the end-to-end **Boot-to-Desktop Vertical Slice** (UEFI/Multiboot Boot → Freestanding Kernel & Type-1 Hypervisor → PS/2/USB/NVMe/Network Drivers → Persistent Journaled VFS → UEFI GOP Native Framebuffer Windows/Login/Installer → Built-in KiraAI) via continuous Write → Build → Test → Review loops.
