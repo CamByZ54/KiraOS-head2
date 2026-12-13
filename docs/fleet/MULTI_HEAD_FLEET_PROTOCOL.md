@@ -16,7 +16,7 @@ Multiple independent AI Head Developers accelerate OS development **only** when 
 1. **Start Every Wave from Fresh Upstream:**
    ```bash
    git fetch upstream
-   git checkout -B "lane/${HEAD_ID}/w46-${TOPIC}" upstream/main
+   git checkout -B "lane/${HEAD_ID}/${TOPIC}" upstream/main
    ```
 2. **Respect Disjoint File Boundaries:** Edit ONLY files inside your `ASSIGNED_LANE` (see `LANE_REGISTRY_TEMPLATE.md`).
 3. **Hotspot File Policy:** If your new `.c` modules need linking in `Makefile` or checks in `scripts/kira-security-gate.sh`:
@@ -25,11 +25,11 @@ Multiple independent AI Head Developers accelerate OS development **only** when 
 
 ## 3. Non-Negotiable Technical Quality Gates (All Heads)
 - **Pure ISO C11:** `-std=c11 -O2 -Wall -Wextra -Werror -D_FORTIFY_SOURCE=3` (GCC 15 zero warnings).
-- **Memory & Footprint:** `0 B` static mutable `.bss`, zero heap allocations in core kernel-boundary/runtime/AI/compositor modules, `DT_NEEDED` restricted strictly to `libc.so.6` (+ `libm.so.6` where math is needed).
-- **6-Binary Hard Cap:** Combined size of `build/kira-{init,run,pkg,ai,compositor,ctl}` MUST stay **`<= 4.000 MiB`**.
+- **Memory & Footprint:** Keep static `.bss` lean, keep `src/` at **0 functions `>= 64 KiB` stack**, use `include/kira_hugepage.h` (2 MiB `MADV_HUGEPAGE`) for large arenas/KV caches/GGUF weights, and restrict `DT_NEEDED` strictly to `libc.so.6` (+ `libm.so.6` where math is needed).
+- **No Artificial Binary Cap (Retired):** The legacy `4.000 MiB` cap is permanently removed (`Check 108a`). Optimize for real runtime speed, low Peak RSS, TLB efficiency, and fast boot.
 - **macOS & iOS First-Class Parity:** Every wave must deliver real, live-wired macOS/iOS (Darwin/Mach-O/IOSurface/CoreAudio/ExtensionKit/Secure Enclave/Continuity) functionality alongside Linux/Windows/Android — zero cosmetic stubs.
 - **Debian Bookworm ISO ABI:** Bootable ISO binaries MUST link cleanly against Debian 12 Bookworm (`glibc 2.36`) and pass `chroot` execution + live QEMU/OVMF UEFI boot without kernel panics.
-- **10 Parallel Disjoint Subagents:** Major research or build waves spawn 10 parallel subagents with disjoint file ownership and zero `execute_bash`/`git push` inside subagents.
+- **Mandatory Turn-1 10 Parallel Subagents & ZERO-ALLOW-SPAM:** Every scheduled worker run MUST spawn 10 parallel subagents in Turn 1 with disjoint scopes, work 100% locally via batched `execute_bash` + local `git commit` (zero external GitHub/Drive/Issue calls during worker runs), and batch-sync to GitHub only 1–2× daily via `gh api`. See `docs/fleet/HEAD_ONBOARDING_KIT.md` for full onboarding & lane rules.
 
 ## 4. Storage Hygiene (Preventing VM Disk Full)
 - Always run `df -h` before downloading ISOs or extracting archives.

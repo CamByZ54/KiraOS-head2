@@ -3,6 +3,7 @@
 #endif
 
 #include "kira_gguf.h"
+#include "kira_hugepage.h"
 #include "kira_utf8.h"
 
 #include <errno.h>
@@ -1832,6 +1833,7 @@ int kira_gguf_open_mmap(const char *path, kira_gguf_mmap_t *out) {
 #ifdef MADV_DONTFORK
     (void)madvise(mapped, map_size, MADV_DONTFORK);
 #endif
+    (void)kira_huge_advise_region(mapped, map_size);
 
     int rc = kira_gguf_parse((const uint8_t *)mapped, map_size, &out->meta);
     if (rc != KIRA_GGUF_OK) {
@@ -1906,6 +1908,7 @@ int kira_gguf_open_mmap_fd(int fd, kira_gguf_mmap_t *out) {
 #ifdef MADV_DONTFORK
         (void)madvise(mapped, map_size, MADV_DONTFORK);
 #endif
+        (void)kira_huge_advise_region(mapped, map_size);
 
         out->fd = dup_fd;
         out->map_base = (const uint8_t *)mapped;
@@ -2255,6 +2258,7 @@ int kira_gguf_zc_open_fd(int fd, size_t file_size, kira_gguf_zc_ctx_t *out) {
 #ifdef MADV_DONTFORK
             (void)madvise(mapped, file_size, MADV_DONTFORK);
 #endif
+            (void)kira_huge_advise_region(mapped, file_size);
             out->fd = dup_fd;
             out->mmap_sealed = true;
             out->map_base = (const uint8_t *)mapped;

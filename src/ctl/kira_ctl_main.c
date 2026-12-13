@@ -2262,7 +2262,7 @@ typedef struct {
     bool cve_2026_46130_safe;
 } kira_fec_report_t;
 
-_Alignas(8) static uint8_t g_dm_fec_buf[4096];
+/* Allocated on demand in kira_fec_probe() to keep kira-ctl .bss minimal. */
 
 static const char *kira_fec_health_str(kira_fec_health_t h) {
     switch (h) {
@@ -2328,13 +2328,19 @@ static int kira_fec_probe(const char *dm_name, kira_fec_report_t *out) {
     if (fd < 0) return 0;
 
     const char *target = (dm_name && *dm_name) ? dm_name : "kira-root";
-    memset(g_dm_fec_buf, 0, sizeof(g_dm_fec_buf));
-    struct dm_ioctl *dmi = (struct dm_ioctl *)g_dm_fec_buf;
+    const size_t dm_buf_sz = 4096U;
+    uint8_t *dm_buf = (uint8_t *)calloc(1U, dm_buf_sz);
+    if (!dm_buf) {
+        close(fd);
+        return -1;
+    }
+    struct dm_ioctl *dmi = (struct dm_ioctl *)dm_buf;
     dmi->version[0] = DM_VERSION_MAJOR;
-    dmi->data_size = (uint32_t)sizeof(g_dm_fec_buf);
+    dmi->data_size = (uint32_t)dm_buf_sz;
     dmi->data_start = (uint32_t)sizeof(struct dm_ioctl);
     int dn = snprintf(dmi->name, sizeof(dmi->name), "%s", target);
     if (dn < 0 || (size_t)dn >= sizeof(dmi->name)) {
+        free(dm_buf);
         close(fd);
         return -1;
     }
@@ -2342,13 +2348,14 @@ static int kira_fec_probe(const char *dm_name, kira_fec_report_t *out) {
     if (ioctl(fd, DM_TABLE_STATUS, dmi) == 0 &&
         dmi->target_count > 0U &&
         (size_t)dmi->data_start >= sizeof(struct dm_ioctl) &&
-        (size_t)dmi->data_start + sizeof(struct dm_target_spec) < sizeof(g_dm_fec_buf)) {
-        g_dm_fec_buf[sizeof(g_dm_fec_buf) - 1U] = '\0';
+        (size_t)dmi->data_start + sizeof(struct dm_target_spec) < dm_buf_sz) {
+        dm_buf[dm_buf_sz - 1U] = '\0';
         const struct dm_target_spec *spec =
-            (const struct dm_target_spec *)(g_dm_fec_buf + dmi->data_start);
+            (const struct dm_target_spec *)(dm_buf + dmi->data_start);
         const char *params = (const char *)(spec + 1);
         (void)kira_fec_parse_status_line(params, 0U, kmaj, kmin, kpat, out);
     }
+    free(dm_buf);
     close(fd);
     return 0;
 }
@@ -4186,8 +4193,11 @@ static int cmd_serve_http(int port, long max_reqs, const char *init_sock,
     int srv_fd = -1;
     int exit_code = 0;
 
-    kira_http_client_t clients[KIRA_CTL_HTTP_MAX_CLIENTS];
-    memset(clients, 0, sizeof(clients));
+    kira_http_client_t *clients = (kira_http_client_t *)calloc(
+        KIRA_CTL_HTTP_MAX_CLIENTS, sizeof(*clients));
+    if (clients == NULL) {
+        return 1;
+    }
     for (size_t i = 0U; i < KIRA_CTL_HTTP_MAX_CLIENTS; i++) {
         clients[i].fd = -1;
     }
@@ -4525,6 +4535,7 @@ cleanup:
         close(srv_fd);
     }
     kira_ctl_memzero(auth_token, sizeof(auth_token));
+    free(clients);
     return exit_code;
 }
 

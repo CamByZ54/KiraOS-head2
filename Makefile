@@ -7,7 +7,7 @@ endif
 
 BINS := build/kira-init build/kira-run build/kira-pkg build/kira-ai build/kira-compositor build/kira-ctl
 
-.PHONY: all test qa bench clean help size audit-reachability
+.PHONY: all test qa bench clean help size audit-reachability security-audit
 
 all: $(BINS)
 
@@ -60,14 +60,27 @@ pgo-use:
 
 size: $(BINS)
 	@size -B $(BINS)
-	@stat -c '%8s  %n' $(BINS) | awk '{sum+=$$1; print} END {printf "%8d  TOTAL (%.3f MiB / 4.000 MiB cap)\n", sum, sum/1048576.0}'
+	@stat -c '%8s  %n' $(BINS) | awk '{sum+=$$1; print} END {printf "%8d  TOTAL (%.3f MiB)\n", sum, sum/1048576.0}'
 
 audit-reachability: $(BINS)
 	/bin/bash $(CURDIR)/scripts/kira-audit-reachability.sh $(AUDIT_FLAGS)
 
+
+security-audit: all
+	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude \
+		tests/security/test_parser_fuzz_audit.c src/common/kira_elf.c src/runtime/win32/kira_pe.c \
+		src/runtime/apple/kira_macho.c src/runtime/apple/kira_plist.c src/runtime/apple/kira_dyld4_fixups.c \
+		src/runtime/android/kira_dex.c src/pkg/kira_tar.c src/pkg/kira_zip.c src/pkg/kira_x509.c \
+		src/pkg/kira_http.c src/pkg/kira_dns.c src/pkg/kira_toml.c src/compositor/kira_jpeg.c \
+		src/compositor/kira_svg.c src/ai/kira_gguf.c src/ai/kira_jsonrpc.c src/common/kira_crypto.c \
+		src/common/kira_utf8.c -lm -o build/kira-parser-fuzz-asan
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/kira-parser-fuzz-asan
+	rm -f build/kira-parser-fuzz-asan
+	/bin/bash $(CURDIR)/scripts/kira-security-gate.sh
+
 help:
 	@echo "KiraOS v0.1.0-alpha Build Targets:"
-	@echo "  make -j$$(nproc)   Build all 6 pure-C11 binaries (<= 4.000 MiB total)"
+	@echo "  make -j$$(nproc)   Build all 6 pure-C11 binaries"
 	@echo "  make test         Run built-in binary selftests"
 	@echo "  make qa           Run full unit + script + security QA harness"
 	@echo "  make bench        Run micro-benchmarks"

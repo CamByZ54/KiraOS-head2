@@ -3,6 +3,7 @@
 #endif
 
 #include "kira_kvcache.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <math.h>
@@ -56,6 +57,7 @@ struct kira_kvc_ctx {
     kira_kvc_block_t *blocks;
     int32_t          *token_arena; /* num_blocks * block_size_tokens */
     uint8_t          *kv_arena;    /* num_blocks * bytes_per_block (optional) */
+    kira_huge_buf_t   kv_arena_buf;
     int32_t          *scratch_tokens; /* block_size_tokens scratch buffer */
 
     /* Clean free list (uncached, refcount == 0) */
@@ -780,11 +782,11 @@ kira_kvc_ctx_t *kira_kvc_create(const kira_kvc_config_t *cfg) {
     }
 
     if (cfg->allocate_backing_memory) {
-        ctx->kv_arena = (uint8_t *)calloc(1U, total_kv_bytes);
-        if (!ctx->kv_arena) {
+        if (!kira_huge_alloc(total_kv_bytes, true, &ctx->kv_arena_buf)) {
             kira_kvc_destroy(ctx);
             return NULL;
         }
+        ctx->kv_arena = (uint8_t *)ctx->kv_arena_buf.ptr;
     }
 
     for (uint32_t i = 0U; i < ctx->hash_bucket_count; ++i) {
@@ -815,7 +817,8 @@ void kira_kvc_destroy(kira_kvc_ctx_t *ctx) {
     }
     free(ctx->hash_buckets);
     free(ctx->scratch_tokens);
-    free(ctx->kv_arena);
+    kira_huge_free(&ctx->kv_arena_buf);
+    ctx->kv_arena = NULL;
     free(ctx->token_arena);
     free(ctx->blocks);
     free(ctx);

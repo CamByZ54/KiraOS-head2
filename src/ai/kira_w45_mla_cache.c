@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int kira_w45_mla_checked_add_size(size_t a, size_t b, size_t *out) {
@@ -273,7 +274,8 @@ uint32_t kira_w45_mla_compression_ratio_x100(uint32_t num_heads,
 }
 
 int kira_w45_mla_selftest(void) {
-    kira_w45_mla_cache_t cache;
+    kira_w45_mla_cache_t *cache = (kira_w45_mla_cache_t *)calloc(1U, sizeof(*cache));
+    if (cache == NULL) return -99;
     int16_t latent_in[KIRA_W45_MLA_MAX_DC];
     int16_t rope_in[KIRA_W45_MLA_MAX_DR];
     int16_t latent_out[KIRA_W45_MLA_MAX_DC];
@@ -286,48 +288,48 @@ int kira_w45_mla_selftest(void) {
     uint32_t step = 0u;
 
     /* 1. Fail-closed checks on NULL, invalid dims, uninitialized cache, overflow. */
-    (void)memset(&cache, 0, sizeof(cache));
+    /* zeroed by calloc */
     (void)memset(latent_in, 0, sizeof(latent_in));
     (void)memset(rope_in, 0, sizeof(rope_in));
     (void)memset(latent_out, 0, sizeof(latent_out));
     (void)memset(rope_out, 0, sizeof(rope_out));
 
     if (kira_w45_mla_init(NULL, 2u, 4u, 64u, 16u) != KIRA_W45_MLA_ERR_NULL) {
-        return -1;
+        { free(cache); return -1; }
     }
-    if (kira_w45_mla_init(&cache, 2u, 4u, 0u, 16u) != KIRA_W45_MLA_ERR_BAD_DIM) {
-        return -2;
+    if (kira_w45_mla_init(cache, 2u, 4u, 0u, 16u) != KIRA_W45_MLA_ERR_BAD_DIM) {
+        { free(cache); return -2; }
     }
-    if (kira_w45_mla_init(&cache, 2u, 4u, 65u, 16u) != KIRA_W45_MLA_ERR_BAD_DIM) {
-        return -3;
+    if (kira_w45_mla_init(cache, 2u, 4u, 65u, 16u) != KIRA_W45_MLA_ERR_BAD_DIM) {
+        { free(cache); return -3; }
     }
-    if (kira_w45_mla_init(&cache, 2u, 4u, 64u, 0u) != KIRA_W45_MLA_ERR_BAD_DIM) {
-        return -4;
+    if (kira_w45_mla_init(cache, 2u, 4u, 64u, 0u) != KIRA_W45_MLA_ERR_BAD_DIM) {
+        { free(cache); return -4; }
     }
-    if (kira_w45_mla_init(&cache, 2u, 4u, 64u, 17u) != KIRA_W45_MLA_ERR_BAD_DIM) {
-        return -5;
+    if (kira_w45_mla_init(cache, 2u, 4u, 64u, 17u) != KIRA_W45_MLA_ERR_BAD_DIM) {
+        { free(cache); return -5; }
     }
-    if (kira_w45_mla_init(&cache, 0u, 4u, 64u, 16u) != KIRA_W45_MLA_ERR_BAD_RANGE) {
-        return -6;
+    if (kira_w45_mla_init(cache, 0u, 4u, 64u, 16u) != KIRA_W45_MLA_ERR_BAD_RANGE) {
+        { free(cache); return -6; }
     }
-    if (kira_w45_mla_init(&cache, 2u, 65u, 64u, 16u) != KIRA_W45_MLA_ERR_BAD_RANGE) {
-        return -7;
+    if (kira_w45_mla_init(cache, 2u, 65u, 64u, 16u) != KIRA_W45_MLA_ERR_BAD_RANGE) {
+        { free(cache); return -7; }
     }
     if (kira_w45_mla_calc_bytes(4u, 64u, 64u, 16u, SIZE_MAX, &calc_bytes) !=
         KIRA_W45_MLA_ERR_OVERFLOW) {
-        return -8;
+        { free(cache); return -8; }
     }
-    if (kira_w45_mla_append(&cache, 0u, 0u, latent_in, 64u, rope_in, 16u, &slot) !=
+    if (kira_w45_mla_append(cache, 0u, 0u, latent_in, 64u, rope_in, 16u, &slot) !=
         KIRA_W45_MLA_ERR_UNINIT) {
-        return -9;
+        { free(cache); return -9; }
     }
 
     /* 2. Valid initialization, append, ring-buffer wraparound, and read-back. */
-    if (kira_w45_mla_init(&cache, 2u, 4u, 64u, 16u) != KIRA_W45_MLA_OK) {
-        return -10;
+    if (kira_w45_mla_init(cache, 2u, 4u, 64u, 16u) != KIRA_W45_MLA_OK) {
+        { free(cache); return -10; }
     }
-    if (cache.active_bytes != (size_t)(2u * 4u * (64u + 16u) * sizeof(int16_t))) {
-        return -11;
+    if (cache->active_bytes != (size_t)(2u * 4u * (64u + 16u) * sizeof(int16_t))) {
+        { free(cache); return -11; }
     }
 
     /* Append 5 tokens into a 4-slot ring buffer on layer 1 (5th wraps to slot 0). */
@@ -338,73 +340,73 @@ int kira_w45_mla_selftest(void) {
         for (i = 0u; i < 16u; ++i) {
             rope_in[i] = (int16_t)((int32_t)(step * 32u + i) - 64);
         }
-        if (kira_w45_mla_append(&cache, 1u, (uint64_t)(1000u + step),
+        if (kira_w45_mla_append(cache, 1u, (uint64_t)(1000u + step),
                                 latent_in, 64u, rope_in, 16u, &slot) != KIRA_W45_MLA_OK) {
-            return -12;
+            { free(cache); return -12; }
         }
         if (slot != (step % 4u)) {
-            return -13;
+            { free(cache); return -13; }
         }
     }
 
-    if (cache.count[1] != 4u || cache.total_appended[1] != 5u) {
-        return -14;
+    if (cache->count[1] != 4u || cache->total_appended[1] != 5u) {
+        { free(cache); return -14; }
     }
 
     /* Read back wrapped slot 0 (must match step == 4). */
     (void)memset(latent_out, 0, sizeof(latent_out));
     (void)memset(rope_out, 0, sizeof(rope_out));
-    if (kira_w45_mla_read_slot(&cache, 1u, 0u,
+    if (kira_w45_mla_read_slot(cache, 1u, 0u,
                                latent_out, 64u,
                                rope_out, 16u,
                                &token_pos_out) != KIRA_W45_MLA_OK) {
-        return -15;
+        { free(cache); return -15; }
     }
     if (token_pos_out != 1004u) {
-        return -16;
+        { free(cache); return -16; }
     }
     for (i = 0u; i < 64u; ++i) {
         int16_t expected = (int16_t)((int32_t)(4u * 100u + i) - 256);
         if (latent_out[i] != expected) {
-            return -17;
+            { free(cache); return -17; }
         }
     }
     for (i = 0u; i < 16u; ++i) {
         int16_t expected = (int16_t)((int32_t)(4u * 32u + i) - 64);
         if (rope_out[i] != expected) {
-            return -18;
+            { free(cache); return -18; }
         }
     }
 
-    /* 3. Out-of-range layer/slot and NULL buffer rejections on initialized cache. */
-    if (kira_w45_mla_read_slot(&cache, 0u, 0u, latent_out, 64u, rope_out, 16u, NULL) !=
+    /* 3. Out-of-range layer/slot and NULL buffer rejections on initialized cache-> */
+    if (kira_w45_mla_read_slot(cache, 0u, 0u, latent_out, 64u, rope_out, 16u, NULL) !=
         KIRA_W45_MLA_ERR_BAD_RANGE) {
-        return -19;
+        { free(cache); return -19; }
     }
-    if (kira_w45_mla_read_slot(&cache, 2u, 0u, latent_out, 64u, rope_out, 16u, NULL) !=
+    if (kira_w45_mla_read_slot(cache, 2u, 0u, latent_out, 64u, rope_out, 16u, NULL) !=
         KIRA_W45_MLA_ERR_BAD_RANGE) {
-        return -20;
+        { free(cache); return -20; }
     }
-    if (kira_w45_mla_append(&cache, 1u, 2000u, NULL, 64u, rope_in, 16u, NULL) !=
+    if (kira_w45_mla_append(cache, 1u, 2000u, NULL, 64u, rope_in, 16u, NULL) !=
         KIRA_W45_MLA_ERR_NULL) {
-        return -21;
+        { free(cache); return -21; }
     }
-    if (kira_w45_mla_read_slot(&cache, 1u, 0u, NULL, 64u, rope_out, 16u, NULL) !=
+    if (kira_w45_mla_read_slot(cache, 1u, 0u, NULL, 64u, rope_out, 16u, NULL) !=
         KIRA_W45_MLA_ERR_NULL) {
-        return -22;
+        { free(cache); return -22; }
     }
 
     /* 4. Compression ratio verification (> 100) and fail-closed invalid/overflow checks. */
     ratio_x100 = kira_w45_mla_compression_ratio_x100(16u, 64u, 64u, 16u);
     if (ratio_x100 != 2560u || ratio_x100 <= 100u) {
-        return -23;
+        { free(cache); return -23; }
     }
     if (kira_w45_mla_compression_ratio_x100(16u, 64u, 0u, 16u) != 0u ||
         kira_w45_mla_compression_ratio_x100(16u, 64u, 65u, 16u) != 0u ||
         kira_w45_mla_compression_ratio_x100(16u, 64u, 64u, 17u) != 0u ||
         kira_w45_mla_compression_ratio_x100(UINT32_MAX, UINT32_MAX, 64u, 16u) != 0u) {
-        return -24;
+        { free(cache); return -24; }
     }
 
-    return 0;
+    { free(cache); return 0; }
 }

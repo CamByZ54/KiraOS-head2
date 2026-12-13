@@ -1114,8 +1114,11 @@ int kira_sampler_w30_selftest(void) {
     kira_sampler_rng_t rng;
     kira_sampler_rng_seed(&rng, UINT64_C(0x57305434));
 
-    /* 1. vocab_size=128000 with zero heap */
-    float big[128000];
+    /* 1. vocab_size=128000 (heap-backed test fixture so selftest frame stays < 4 KiB) */
+    float *big = (float *)calloc(128000U, sizeof(float));
+    if (big == NULL) {
+        return 1;
+    }
     for (size_t i = 0U; i < 128000U; ++i) {
         big[i] = -4.0f + 0.001f * (float)(i & 1023U);
     }
@@ -1124,11 +1127,13 @@ int kira_sampler_w30_selftest(void) {
 
     kira_sampler_params_t p = { 0.0f, 0U, 1.0f, 0.0f, 1.0f };
     if (kira_sampler_sample_zeroalloc(big, 128000U, NULL, 0U, &p, NULL, NULL) != 123456) {
+        free(big);
         return 1;
     }
     p.temperature = 0.8f;
     int32_t t128k = kira_sampler_sample_zeroalloc(big, 128000U, NULL, 0U, &p, NULL, &rng);
     if (t128k < 0 || t128k >= 128000) {
+        free(big);
         return 2;
     }
 
@@ -1143,7 +1148,9 @@ int kira_sampler_w30_selftest(void) {
     p.temperature = 0.0f;
     p.rep_penalty = 2.0f;
     /* 123456 penalized from 12.0 -> 6.0, so 42 (11.5) must win */
-    if (kira_sampler_sample_zeroalloc(big, 128000U, hist512, 514U, &p, NULL, NULL) != 42) {
+    int32_t pen_winner = kira_sampler_sample_zeroalloc(big, 128000U, hist512, 514U, &p, NULL, NULL);
+    free(big);
+    if (pen_winner != 42) {
         return 3;
     }
 

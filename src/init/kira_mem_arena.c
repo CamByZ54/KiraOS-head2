@@ -3,7 +3,11 @@
  * Kira-MemArena-Sandbox Out-of-Band 32-bit VAD & SUD Gate Implementation.
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "kira_mem_arena.h"
+#include "kira_hugepage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -125,11 +129,13 @@ kira_arena_status_t kira_arena_init(kira_arena_t *arena,
         arena->base = (uint8_t *)backing_buf;
         arena->owns_buffer = false;
     } else {
-        uint8_t *mem = (uint8_t *)malloc(capacity);
-        if (mem == NULL) {
+        kira_huge_buf_t hb;
+        if (!kira_huge_alloc(capacity, false, &hb)) {
             return KIRA_ARENA_ERR_OOM;
         }
-        arena->base = mem;
+        arena->base = (uint8_t *)hb.ptr;
+        arena->backing_mmap_len = hb.mapped_len;
+        arena->hugepage_advised = hb.hugepage_hint;
         arena->owns_buffer = true;
     }
 
@@ -154,7 +160,8 @@ void kira_arena_destroy(kira_arena_t *arena) {
         return;
     }
     if (arena->initialized && arena->owns_buffer && arena->base != NULL) {
-        free(arena->base);
+        kira_huge_buf_t hb = { arena->base, arena->backing_mmap_len, arena->hugepage_advised };
+        kira_huge_free(&hb);
     }
     memset(arena, 0, sizeof(*arena));
 }
@@ -326,10 +333,13 @@ kira_arena_status_t kira_arena_slab_init(kira_arena_slab_t *slab,
         actual_size = backing_size;
         owns = false;
     } else {
-        raw = (uint8_t *)malloc(req_size);
-        if (raw == NULL) {
+        kira_huge_buf_t hb;
+        if (!kira_huge_alloc(req_size, false, &hb)) {
             return KIRA_ARENA_ERR_OOM;
         }
+        raw = (uint8_t *)hb.ptr;
+        slab->backing_mmap_len = hb.mapped_len;
+        slab->hugepage_advised = hb.hugepage_hint;
         actual_size = req_size;
         owns = true;
     }
@@ -341,7 +351,10 @@ kira_arena_status_t kira_arena_slab_init(kira_arena_slab_t *slab,
 
     if (pad > actual_size || (actual_size - pad) / stride < slot_count) {
         if (owns) {
-            free(raw);
+            kira_huge_buf_t hb = { raw, slab->backing_mmap_len, slab->hugepage_advised };
+            kira_huge_free(&hb);
+            slab->backing_mmap_len = 0U;
+            slab->hugepage_advised = false;
         }
         return KIRA_ARENA_ERR_BUFFER_TOO_SMALL;
     }
@@ -381,7 +394,8 @@ size_t kira_arena_slab_destroy(kira_arena_slab_t *slab) {
     }
     size_t leaked = slab->active_allocs;
     if (slab->owns_buffer && slab->raw_base != NULL) {
-        free(slab->raw_base);
+        kira_huge_buf_t hb = { slab->raw_base, slab->backing_mmap_len, slab->hugepage_advised };
+        kira_huge_free(&hb);
     }
     memset(slab, 0, sizeof(*slab));
     return leaked;

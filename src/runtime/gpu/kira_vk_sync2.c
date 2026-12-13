@@ -5,6 +5,7 @@
 
 #include "kira_vk_sync2.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* =========================================================================
@@ -656,12 +657,27 @@ kira_vksync_status_t kira_vksync_graph_compile(
         return KIRA_VKSYNC_OK;
     }
 
-    bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
-    kira_vksync_stage2_t edge_src_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
-    kira_vksync_stage2_t edge_dst_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
-    memset(adj, 0, sizeof(adj));
-    memset(edge_src_stage, 0, sizeof(edge_src_stage));
-    memset(edge_dst_stage, 0, sizeof(edge_dst_stage));
+    typedef struct {
+        uint32_t sem_id;
+        uint64_t value;
+    } sem_sim_entry_t;
+    typedef struct {
+        bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
+        kira_vksync_stage2_t edge_src_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
+        kira_vksync_stage2_t edge_dst_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES];
+        res_tracker_t trackers[KIRA_VKSYNC_MAX_RESOURCES];
+        sem_sim_entry_t sim_sems[KIRA_VKSYNC_MAX_PASSES * KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS];
+    } vksync_compile_ws_t;
+    vksync_compile_ws_t *ws = (vksync_compile_ws_t *)calloc(1U, sizeof(*ws));
+    if (ws == NULL) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    #define adj (ws->adj)
+    #define edge_src_stage (ws->edge_src_stage)
+    #define edge_dst_stage (ws->edge_dst_stage)
+    #define trackers (ws->trackers)
+    #define sim_sems (ws->sim_sems)
+    kira_vksync_status_t ws_ret_st = KIRA_VKSYNC_OK;
 
     /*
      * Phase 1: Explicit pass-to-pass dependencies.
@@ -690,7 +706,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
                 uint64_t cur_val = 0u;
                 kira_vksync_status_t qst = kira_vksync_sem_query(sem_pool, w->sem_id, &cur_val);
                 if (qst != KIRA_VKSYNC_OK) {
-                    return qst;
+                    { ws_ret_st = qst; goto compile_out; }
                 }
                 if (cur_val >= w->value) {
                     already_signaled = true;
@@ -721,7 +737,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
             }
 
             if (best_src == KIRA_VKSYNC_INVALID_ID) {
-                return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+                { ws_ret_st = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT; goto compile_out; }
             }
 
             add_edge(adj, edge_src_stage, edge_dst_stage,
@@ -741,12 +757,10 @@ kira_vksync_status_t kira_vksync_graph_compile(
         n, adj, eval_order, eval_rank,
         out_schedule->cycle_passes, &out_schedule->cycle_pass_count);
     if (pre_st != KIRA_VKSYNC_OK) {
-        return pre_st;
+        { ws_ret_st = pre_st; goto compile_out; }
     }
 
-    /* Initialize per-resource hazard trackers */
-    res_tracker_t trackers[KIRA_VKSYNC_MAX_RESOURCES];
-    memset(trackers, 0, sizeof(trackers));
+    /* Initialize per-resource hazard trackers (zeroed in ws) */
     for (uint32_t r = 0; r < graph->resource_count; ++r) {
         trackers[r].current_layout = graph->resources[r].initial_layout;
         trackers[r].current_queue = graph->resources[r].initial_queue;
@@ -794,7 +808,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                     kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                     if (st != KIRA_VKSYNC_OK) {
-                        return st;
+                        { ws_ret_st = st; goto compile_out; }
                     }
                 } else if (is_image && tr->current_layout != use->layout) {
                     if (tr->reader_count > 0u) {
@@ -824,7 +838,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                             kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                             if (st != KIRA_VKSYNC_OK) {
-                                return st;
+                                { ws_ret_st = st; goto compile_out; }
                             }
                         }
                         tr->reader_count = 0u;
@@ -848,7 +862,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                         kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                         if (st != KIRA_VKSYNC_OK) {
-                            return st;
+                            { ws_ret_st = st; goto compile_out; }
                         }
                     }
                 }
@@ -907,7 +921,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                         kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                         if (st != KIRA_VKSYNC_OK) {
-                            return st;
+                            { ws_ret_st = st; goto compile_out; }
                         }
                     }
                 } else if (tr->has_writer && tr->last_writer_pass != p) {
@@ -939,7 +953,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                     kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                     if (st != KIRA_VKSYNC_OK) {
-                        return st;
+                        { ws_ret_st = st; goto compile_out; }
                     }
                 } else if (is_image && tr->current_layout != use->layout) {
                     /* Initial layout transition before first write */
@@ -961,7 +975,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
                     kira_vksync_status_t st = emit_or_coalesce_barrier(out_schedule, &b);
                     if (st != KIRA_VKSYNC_OK) {
-                        return st;
+                        { ws_ret_st = st; goto compile_out; }
                     }
                 }
 
@@ -983,7 +997,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
         n, adj, out_schedule->ordered_passes, topo_rank,
         out_schedule->cycle_passes, &out_schedule->cycle_pass_count);
     if (final_st != KIRA_VKSYNC_OK) {
-        return final_st;
+        { ws_ret_st = final_st; goto compile_out; }
     }
     out_schedule->ordered_count = n;
 
@@ -1006,11 +1020,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
      * at compile time before mutating sem_pool).
      */
     {
-        typedef struct {
-            uint32_t sem_id;
-            uint64_t value;
-        } sem_sim_entry_t;
-        sem_sim_entry_t sim_sems[KIRA_VKSYNC_MAX_PASSES * KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS];
+        /* sim_sems backed by heap workspace */
         uint32_t sim_sem_count = 0u;
 
         for (uint32_t idx = 0; idx < n; ++idx) {
@@ -1019,7 +1029,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
             for (uint32_t si = 0; si < pass->signal_count; ++si) {
                 const kira_vksync_sem_op_t *sig = &pass->signals[si];
                 if (sig->sem_id == KIRA_VKSYNC_INVALID_ID) {
-                    return KIRA_VKSYNC_ERR_INVALID_ARG;
+                    { ws_ret_st = KIRA_VKSYNC_ERR_INVALID_ARG; goto compile_out; }
                 }
                 uint32_t found_idx = UINT32_MAX;
                 for (uint32_t k = 0; k < sim_sem_count; ++k) {
@@ -1034,10 +1044,10 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         kira_vksync_status_t qst =
                             kira_vksync_sem_query(sem_pool, sig->sem_id, &cur_val);
                         if (qst != KIRA_VKSYNC_OK) {
-                            return qst;
+                            { ws_ret_st = qst; goto compile_out; }
                         }
                         if (sig->value <= cur_val) {
-                            return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+                            { ws_ret_st = KIRA_VKSYNC_ERR_NON_MONOTONIC; goto compile_out; }
                         }
                     }
                     sim_sems[sim_sem_count].sem_id = sig->sem_id;
@@ -1045,7 +1055,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
                     sim_sem_count++;
                 } else {
                     if (sig->value <= sim_sems[found_idx].value) {
-                        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+                        { ws_ret_st = KIRA_VKSYNC_ERR_NON_MONOTONIC; goto compile_out; }
                     }
                     sim_sems[found_idx].value = sig->value;
                 }
@@ -1084,7 +1094,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
                 kira_vksync_status_t st = kira_vksync_sem_create(
                     sem_pool, 0u, kira_vksync_queue_name(src_q), &created_id);
                 if (st != KIRA_VKSYNC_OK) {
-                    return st;
+                    { ws_ret_st = st; goto compile_out; }
                 }
                 out_schedule->queue_sem_ids[src_q] = created_id;
             } else {
@@ -1123,7 +1133,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
             if (best_src != KIRA_VKSYNC_INVALID_ID) {
                 if (out_schedule->queue_sync_count >= KIRA_VKSYNC_MAX_SEM_TRANSFERS) {
-                    return KIRA_VKSYNC_ERR_CAPACITY;
+                    { ws_ret_st = KIRA_VKSYNC_ERR_CAPACITY; goto compile_out; }
                 }
                 kira_vksync_queue_sync_t *qs =
                     &out_schedule->queue_syncs[out_schedule->queue_sync_count++];
@@ -1139,7 +1149,15 @@ kira_vksync_status_t kira_vksync_graph_compile(
         }
     }
 
-    return KIRA_VKSYNC_OK;
+    { ws_ret_st = KIRA_VKSYNC_OK; goto compile_out; }
+compile_out:
+    #undef adj
+    #undef edge_src_stage
+    #undef edge_dst_stage
+    #undef trackers
+    #undef sim_sems
+    free(ws);
+    return ws_ret_st;
 }
 
 kira_vksync_status_t kira_vksync_schedule_execute(

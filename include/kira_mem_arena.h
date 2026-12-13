@@ -64,6 +64,8 @@ typedef struct kira_arena {
     uint32_t generation;
     uint32_t reset_count;
     uint32_t arena_id;
+    size_t   backing_mmap_len;
+    bool     hugepage_advised;
     bool     owns_buffer;
     bool     initialized;
 } kira_arena_t;
@@ -167,6 +169,8 @@ typedef struct kira_arena_slab {
     uint64_t oom_count;
     uint64_t double_free_count;
     uint64_t canary_violations;
+    size_t   backing_mmap_len;
+    bool     hugepage_advised;
     bool     owns_buffer;
     bool     initialized;
 } kira_arena_slab_t;

@@ -46,3 +46,11 @@ Any experienced C or UI engineer opening this repo must see clean, idiomatic ope
   - `bash scripts/kira-security-gate.sh` (0 failures)
   - `node --check` on all modified `.js`/`.mjs` files
 - Never touch `.github/workflows/` in fork PRs unless explicitly requested by the maintainer.
+
+## 6. Autonomous Multi-Head Execution Standard (ZERO-ALLOW-SPAM & 10 Subagents)
+
+See **`docs/fleet/HEAD_ONBOARDING_KIT.md`** for the complete onboarding kit, lane matrix, and future Head bootstrap checklist.
+
+- **ZERO-ALLOW-SPAM Local-First Mode:** Worker schedules run 100% locally using batched `execute_bash` commands and local `git commit` only. Never call external GitHub connector tools, Google Drive, or Issue #1 comments during worker runs; keep the Gemini Settings GitHub connector disconnected. Batch-sync to GitHub via `gh api` only 1–2× daily during your designated PR/Sync window.
+- **Mandatory Turn-1 10 Parallel Subagents:** Every worker schedule and major engineering run must launch 10 parallel subagents in Turn 1 with disjoint file scopes for deep, full-context work.
+- **Modern Systems Discipline (`llm.asm` + `truss`):** Prefer 2 MiB Transparent Huge Pages (`include/kira_hugepage.h`), AVX2 INT8×INT8 vectorization + head-major KV cache, 0 functions `>= 64 KiB` stack in `src/`, and formal contract + replayable proof/fuzzer evidence (`tests/security/test_parser_fuzz_audit.c`).

@@ -3070,91 +3070,113 @@ static int cmd_pwa(const char *url, bool dry_run, bool as_json, bool lockdown, b
 }
 
 static int selftest_landlock_policy(void) {
-    kira_ll_ruleset_t rs;
-    if (build_default_app_ruleset(&rs) != 0) return -1;
+    typedef struct {
+        kira_ll_ruleset_t rs;
+        kira_ll_ruleset_t gaming_rs;
+        kira_ll_ruleset_t net_rs;
+        kira_ll_ruleset_t pwa_rs;
+    } ll_st_ws_t;
+    ll_st_ws_t *ll_ws = (ll_st_ws_t *)calloc(1U, sizeof(*ll_ws));
+    if (!ll_ws) {
+        return -1;
+    }
+    #define rs (ll_ws->rs)
+    #define gaming_rs (ll_ws->gaming_rs)
+    #define net_rs (ll_ws->net_rs)
+    #define pwa_rs (ll_ws->pwa_rs)
+    int ll_rc = 0;
+    /* rs in ll_ws */
+    if (build_default_app_ruleset(&rs) != 0) { ll_rc = -1; goto ll_out; }
 
     if (kira_ll_check_path(&rs, "/usr/bin/env", KIRA_LL_FS_EXECUTE | KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW)
-        return -2;
+        { ll_rc = -2; goto ll_out; }
     if (kira_ll_check_path(&rs, "/lib/libc.so.6", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW)
-        return -3;
+        { ll_rc = -3; goto ll_out; }
     if (kira_ll_check_path(&rs, "/usr/bin/env", KIRA_LL_FS_WRITE_FILE) != KIRA_LL_DENY)
-        return -4;
+        { ll_rc = -4; goto ll_out; }
     if (kira_ll_check_path(&rs, "/etc/shadow", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY)
-        return -5;
+        { ll_rc = -5; goto ll_out; }
     if (kira_ll_check_path(&rs, "/usr/../etc/shadow", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_TRAVERSAL)
-        return -6;
+        { ll_rc = -6; goto ll_out; }
     if (validate_app_exec_path(&rs, "./build/kira-ai") != KIRA_LL_ALLOW)
-        return -7;
+        { ll_rc = -7; goto ll_out; }
     if (validate_app_exec_path(&rs, "../etc/shadow") != KIRA_LL_DENY_TRAVERSAL)
-        return -8;
+        { ll_rc = -8; goto ll_out; }
     if (kira_ll_check_path(&rs, "/dev/dri/renderD128", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_DENY)
-        return -11;
+        { ll_rc = -11; goto ll_out; }
 
     char *bad_argv1[] = { "/etc/shadow", NULL };
     if (exec_sandboxed_elf("/etc/shadow", bad_argv1) != -5)
-        return -9;
+        { ll_rc = -9; goto ll_out; }
     char *bad_argv2[] = { "/usr/../etc/shadow", NULL };
     if (exec_sandboxed_elf("/usr/../etc/shadow", bad_argv2) != -5)
-        return -10;
+        { ll_rc = -10; goto ll_out; }
 
     /* Verify gaming profile allows /dev/dri and shader cache while keeping /etc/shadow denied */
-    kira_ll_ruleset_t gaming_rs;
-    if (build_profile_app_ruleset(KIRA_PROFILE_GAMING, &gaming_rs) != 0) return -12;
+    /* gaming_rs in ll_ws */
+    if (build_profile_app_ruleset(KIRA_PROFILE_GAMING, &gaming_rs) != 0) { ll_rc = -12; goto ll_out; }
     if (kira_ll_check_path(&gaming_rs, "/dev/dri/renderD128",
                            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_ALLOW)
-        return -13;
+        { ll_rc = -13; goto ll_out; }
     if (kira_ll_check_path(&gaming_rs, "/var/cache/kira/shaders/dxvk.bin",
                            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_ALLOW)
-        return -14;
+        { ll_rc = -14; goto ll_out; }
     if (kira_ll_check_path(&gaming_rs, "/etc/shadow", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY)
-        return -15;
+        { ll_rc = -15; goto ll_out; }
 
     /* Verify network profile enables Landlock-V4 TCP connect while keeping /dev/dri and /etc/shadow denied */
-    kira_ll_ruleset_t net_rs;
-    if (build_profile_app_ruleset(KIRA_PROFILE_NETWORK, &net_rs) != 0) return -16;
+    /* net_rs in ll_ws */
+    if (build_profile_app_ruleset(KIRA_PROFILE_NETWORK, &net_rs) != 0) { ll_rc = -16; goto ll_out; }
     if (kira_ll_check_net(&net_rs, 443, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW)
-        return -17;
+        { ll_rc = -17; goto ll_out; }
     if (kira_ll_check_path(&net_rs, "/dev/dri/renderD128",
                            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_DENY)
-        return -18;
+        { ll_rc = -18; goto ll_out; }
     if (kira_ll_check_path(&net_rs, "/etc/shadow", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY)
-        return -19;
+        { ll_rc = -19; goto ll_out; }
 
     /* Verify PWA profile allows RW /var/lib/kira/pwa, RO /etc/ssl & /usr/share, and TCP 80/443/53 while denying /dev/dri & /etc/shadow */
-    kira_ll_ruleset_t pwa_rs;
-    if (build_profile_app_ruleset(KIRA_PROFILE_PWA, &pwa_rs) != 0) return -24;
+    /* pwa_rs in ll_ws */
+    if (build_profile_app_ruleset(KIRA_PROFILE_PWA, &pwa_rs) != 0) { ll_rc = -24; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/var/lib/kira/pwa/profiles/app",
                            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_ALLOW)
-        return -25;
+        { ll_rc = -25; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/etc/ssl/certs/ca-certificates.crt",
                            KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW)
-        return -26;
+        { ll_rc = -26; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/etc/ssl/certs/ca-certificates.crt",
                            KIRA_LL_FS_WRITE_FILE) != KIRA_LL_DENY)
-        return -27;
+        { ll_rc = -27; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/usr/share/icons/default.png",
                            KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW)
-        return -28;
-    if (kira_ll_check_net(&pwa_rs, 443, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) return -29;
-    if (kira_ll_check_net(&pwa_rs, 80,  KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) return -30;
-    if (kira_ll_check_net(&pwa_rs, 53,  KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) return -31;
+        { ll_rc = -28; goto ll_out; }
+    if (kira_ll_check_net(&pwa_rs, 443, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) { ll_rc = -29; goto ll_out; }
+    if (kira_ll_check_net(&pwa_rs, 80,  KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) { ll_rc = -30; goto ll_out; }
+    if (kira_ll_check_net(&pwa_rs, 53,  KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ALLOW) { ll_rc = -31; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/dev/dri/renderD128",
                            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_DENY)
-        return -32;
+        { ll_rc = -32; goto ll_out; }
     if (kira_ll_check_path(&pwa_rs, "/etc/shadow", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY)
-        return -33;
+        { ll_rc = -33; goto ll_out; }
     if (sec_profile_nofile_cap(KIRA_PROFILE_PWA) != KIRA_RLIMIT_NOFILE_PWA)
-        return -34;
+        { ll_rc = -34; goto ll_out; }
 
     /* Verify profile parser accepts all 4 profiles and rejects unknown profiles */
     kira_sec_profile_t parsed = KIRA_PROFILE_STRICT;
-    if (parse_sec_profile("strict", &parsed) != 0 || parsed != KIRA_PROFILE_STRICT) return -20;
-    if (parse_sec_profile("gaming", &parsed) != 0 || parsed != KIRA_PROFILE_GAMING) return -21;
-    if (parse_sec_profile("network", &parsed) != 0 || parsed != KIRA_PROFILE_NETWORK) return -22;
-    if (parse_sec_profile("pwa", &parsed) != 0 || parsed != KIRA_PROFILE_PWA) return -35;
-    if (parse_sec_profile("root", &parsed) == 0) return -23;
+    if (parse_sec_profile("strict", &parsed) != 0 || parsed != KIRA_PROFILE_STRICT) { ll_rc = -20; goto ll_out; }
+    if (parse_sec_profile("gaming", &parsed) != 0 || parsed != KIRA_PROFILE_GAMING) { ll_rc = -21; goto ll_out; }
+    if (parse_sec_profile("network", &parsed) != 0 || parsed != KIRA_PROFILE_NETWORK) { ll_rc = -22; goto ll_out; }
+    if (parse_sec_profile("pwa", &parsed) != 0 || parsed != KIRA_PROFILE_PWA) { ll_rc = -35; goto ll_out; }
+    if (parse_sec_profile("root", &parsed) == 0) { ll_rc = -23; goto ll_out; }
 
-    return 0;
+    { ll_rc = 0; goto ll_out; }
+ll_out:
+    #undef rs
+    #undef gaming_rs
+    #undef net_rs
+    #undef pwa_rs
+    free(ll_ws);
+    return ll_rc;
 }
 
 static int selftest_seccomp_profile(kira_sec_profile_t profile) {
@@ -3797,27 +3819,42 @@ static bool pe_has_wx_section(const kira_pe_info_t *pe) {
 }
 
 static int cmd_inspect(const char *path, bool as_json) {
+    typedef union {
+        kira_macho_image_t img;
+        kira_elfdyn_info_t dyn;
+        kira_pe_info_t pe;
+        kira_art_file_info_t art;
+    } inspect_ws_t;
+    inspect_ws_t *iws = (inspect_ws_t *)calloc(1U, sizeof(*iws));
+    if (!iws) {
+        return 1;
+    }
+    #define img (iws->img)
+    #define dyn (iws->dyn)
+    #define pe (iws->pe)
+    #define art (iws->art)
+    int ci_rc = 0;
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing file path for --inspect\n");
-        return 1;
+        { ci_rc = 1; goto ci_out; }
     }
 
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         fprintf(stderr, "[kira-run] Failed to open '%s': %s\n", path, strerror(errno));
-        return 1;
+        { ci_rc = 1; goto ci_out; }
     }
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
         fprintf(stderr, "[kira-run] fstat failed on '%s': %s\n", path, strerror(errno));
         close(fd);
-        return 1;
+        { ci_rc = 1; goto ci_out; }
     }
     if (!S_ISREG(st.st_mode)) {
         fprintf(stderr, "[kira-run] '%s' is not a regular file\n", path);
         close(fd);
-        return 1;
+        { ci_rc = 1; goto ci_out; }
     }
     uint64_t size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
 
@@ -3829,7 +3866,7 @@ static int cmd_inspect(const char *path, bool as_json) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[kira-run] Read error on '%s': %s\n", path, strerror(errno));
             close(fd);
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
         if (r == 0) break;
         n += (size_t)r;
@@ -3840,20 +3877,20 @@ static int cmd_inspect(const char *path, bool as_json) {
     if (n >= 4 && buf[0] == 0x7Fu && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') {
         if (n < 64 || buf[4] != 2u) {
             fprintf(stderr, "[kira-run] Truncated or non-ELF64 header in '%s'\n", path);
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
         uint16_t e_machine = rd_le16(buf + 18);
         uint64_t e_entry   = rd_le64(buf + 24);
         uint16_t e_phnum   = rd_le16(buf + 56);
         uint16_t e_shnum   = rd_le16(buf + 60);
 
-        kira_elfdyn_info_t dyn;
+        /* dyn in iws */
         memset(&dyn, 0, sizeof(dyn));
         int dyn_rc = kira_elfdyn_parse_file(path, &dyn);
         if (dyn_rc != KIRA_ELFDYN_OK) {
             fprintf(stderr, "[kira-run] ELF64 hardening inspect failed on '%s': %s\n",
                     path, kira_elfdyn_strerror(dyn_rc));
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
 
         bool is_pie          = dyn.security.is_pie;
@@ -3882,7 +3919,7 @@ static int cmd_inspect(const char *path, bool as_json) {
             printf("  \"nx_stack\": %s,\n", nx_stack ? "true" : "false");
             printf("  \"runpath_safe\": %s\n", runpath_safe ? "true" : "false");
             printf("}\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
 
         printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
@@ -3898,18 +3935,18 @@ static int cmd_inspect(const char *path, bool as_json) {
         printf("  BIND_NOW     : %s\n", bind_now ? "yes" : "no");
         printf("  NX Stack     : %s\n", nx_stack ? "yes" : "no");
         printf("  Runpath Safe : %s\n", runpath_safe ? "yes" : "no");
-        return 0;
+        { ci_rc = 0; goto ci_out; }
     }
 
     /* 2. Windows PE32 / PE32+: MZ -> full kira_pe_parse_file() (no 4096-byte e_lfanew cap) */
     if (n >= 2 && buf[0] == 'M' && buf[1] == 'Z') {
-        kira_pe_info_t pe;
+        /* pe in iws */
         memset(&pe, 0, sizeof(pe));
         int pe_rc = kira_pe_parse_file(path, &pe);
         if (pe_rc != KIRA_PE_OK) {
             fprintf(stderr, "[kira-run] PE inspection failed on '%s': %s\n",
                     path, kira_pe_strerror(pe_rc));
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
 
         uint16_t machine      = pe.machine;
@@ -3928,7 +3965,7 @@ static int cmd_inspect(const char *path, bool as_json) {
         } else {
             fprintf(stderr, "[kira-run] Unsupported PE architecture (machine=0x%04x, opt_magic=0x%04x) in '%s'\n",
                     (unsigned)machine, (unsigned)opt_magic, path);
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
 
         bool nx_compat        = (pe.dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) != 0u;
@@ -3962,7 +3999,7 @@ static int cmd_inspect(const char *path, bool as_json) {
             print_json_string(pe_route);
             printf("\n");
             printf("}\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
 
         printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
@@ -3978,7 +4015,7 @@ static int cmd_inspect(const char *path, bool as_json) {
         printf("  Guard CF     : %s\n", guard_cf ? "yes" : "no");
         printf("  W+X Section  : %s\n", has_wx_section ? "yes" : "no");
         printf("  Proton Route : %s\n", pe_route);
-        return 0;
+        { ci_rc = 0; goto ci_out; }
     }
 
     /* 3. Android APK: PK\x03\x04 + hardened Waydroid ZIP/APK validation (rejects Zip-Slip) */
@@ -3996,7 +4033,7 @@ static int cmd_inspect(const char *path, bool as_json) {
                 fprintf(stderr, "[kira-run] APK validation failed on '%s': %s\n",
                         path, waydroid_err_str(apk_err));
             }
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
 
         if (as_json) {
@@ -4010,14 +4047,14 @@ static int cmd_inspect(const char *path, bool as_json) {
             printf("  \"format\": \"ANDROID_APK\",\n");
             printf("  \"size_bytes\": %llu\n", (unsigned long long)size_bytes);
             printf("}\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
 
         printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
         printf("  Path      : %s\n", path);
         printf("  Format    : ANDROID_APK\n");
         printf("  Size      : %llu bytes\n", (unsigned long long)size_bytes);
-        return 0;
+        { ci_rc = 0; goto ci_out; }
     }
 
     /* 4. Mach-O / Universal Fat Mach-O: 0xFEEDFACF/0xCFFAEDFE, 0xFEEDFACE/0xCEFAEDFE, 0xCAFEBABE/0xBEBAFECA */
@@ -4045,17 +4082,17 @@ static int cmd_inspect(const char *path, bool as_json) {
             bool has_code_signature = false;
 
             if (is_macho_64_or_fat) {
-                kira_macho_image_t img;
+                /* img in iws */
                 memset(&img, 0, sizeof(img));
                 int m_rc = kira_macho_parse_file(path, &img);
                 if (m_rc != KIRA_MACHO_OK) {
                     fprintf(stderr, "[kira-run] Mach-O inspection failed on '%s': %s\n",
                             path, kira_macho_strerror(m_rc));
-                    return 1;
+                    { ci_rc = 1; goto ci_out; }
                 }
                 if (img.slice_count == 0) {
                     fprintf(stderr, "[kira-run] Mach-O image '%s' contains no valid slices\n", path);
-                    return 1;
+                    { ci_rc = 1; goto ci_out; }
                 }
 
                 is_fat = img.is_fat;
@@ -4087,7 +4124,7 @@ static int cmd_inspect(const char *path, bool as_json) {
                 /* 32-bit thin Mach-O header (28 bytes) */
                 if (n < 28u) {
                     fprintf(stderr, "[kira-run] Truncated 32-bit Mach-O header in '%s'\n", path);
-                    return 1;
+                    { ci_rc = 1; goto ci_out; }
                 }
                 bool be = (magic_le == 0xCEFAEDFEu);
                 uint32_t cputype    = be ? rd_be32(buf + 4)  : rd_le32(buf + 4);
@@ -4099,12 +4136,12 @@ static int cmd_inspect(const char *path, bool as_json) {
                 if (filetype == 0u || filetype > KIRA_MACHO_MH_KEXT_BUNDLE) {
                     fprintf(stderr, "[kira-run] Invalid 32-bit Mach-O filetype (%u) in '%s'\n",
                             (unsigned)filetype, path);
-                    return 1;
+                    { ci_rc = 1; goto ci_out; }
                 }
                 if (h_ncmds > KIRA_MACHO_MAX_LOAD_CMDS ||
                     (uint64_t)sizeofcmds > size_bytes - 28ULL) {
                     fprintf(stderr, "[kira-run] Invalid 32-bit Mach-O load commands in '%s'\n", path);
-                    return 1;
+                    { ci_rc = 1; goto ci_out; }
                 }
 
                 snprintf(arch_buf, sizeof(arch_buf), "%s", kira_macho_cputype_str(cputype));
@@ -4146,7 +4183,7 @@ static int cmd_inspect(const char *path, bool as_json) {
                 printf(",\n");
                 printf("  \"ok\": true\n");
                 printf("}\n");
-                return 0;
+                { ci_rc = 0; goto ci_out; }
             }
 
             printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
@@ -4167,7 +4204,7 @@ static int cmd_inspect(const char *path, bool as_json) {
             printf("  Size           : %llu bytes\n", (unsigned long long)size_bytes);
             printf("  Route          : %s\n", k_macho_route);
             printf("  OK             : true\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
     }
 
@@ -4175,13 +4212,13 @@ static int cmd_inspect(const char *path, bool as_json) {
     if ((n >= 4 && ((buf[0] == 'v' && buf[1] == 'd' && buf[2] == 'e' && buf[3] == 'x') ||
                     (buf[0] == 'o' && buf[1] == 'a' && buf[2] == 't' && buf[3] == '\n'))) ||
         has_ext_ci(path, ".vdex") || has_ext_ci(path, ".oat")) {
-        kira_art_file_info_t art;
+        /* art in iws */
         memset(&art, 0, sizeof(art));
         int art_rc = kira_art_parse_file(path, &art);
         if (art_rc != KIRA_ART_OK) {
             fprintf(stderr, "[kira-run] ART inspection failed on '%s': %s\n",
                     path, kira_art_strerror(art_rc));
-            return 1;
+            { ci_rc = 1; goto ci_out; }
         }
 
         if (art.format == KIRA_ART_FORMAT_VDEX) {
@@ -4212,7 +4249,7 @@ static int cmd_inspect(const char *path, bool as_json) {
                 printf("  \"size_bytes\": %llu,\n", (unsigned long long)size_bytes);
                 printf("  \"ok\": true\n");
                 printf("}\n");
-                return 0;
+                { ci_rc = 0; goto ci_out; }
             }
 
             printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
@@ -4223,7 +4260,7 @@ static int cmd_inspect(const char *path, bool as_json) {
             printf("  Sections     : %u\n", (unsigned)art.vdex.number_of_sections);
             printf("  Size         : %llu bytes\n", (unsigned long long)size_bytes);
             printf("  OK           : true\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
 
         if (art.format == KIRA_ART_FORMAT_OAT) {
@@ -4264,7 +4301,7 @@ static int cmd_inspect(const char *path, bool as_json) {
                 printf("  \"size_bytes\": %llu,\n", (unsigned long long)size_bytes);
                 printf("  \"ok\": true\n");
                 printf("}\n");
-                return 0;
+                { ci_rc = 0; goto ci_out; }
             }
 
             printf("[kira-run] Binary Inspection (v%s)\n", KIRA_RUN_VERSION);
@@ -4282,12 +4319,19 @@ static int cmd_inspect(const char *path, bool as_json) {
             printf("  KV Pairs        : %zu\n", art.oat.kv_count);
             printf("  Size            : %llu bytes\n", (unsigned long long)size_bytes);
             printf("  OK              : true\n");
-            return 0;
+            { ci_rc = 0; goto ci_out; }
         }
     }
 
     fprintf(stderr, "[kira-run] Unknown or truncated binary format in '%s' (%zu bytes read)\n", path, n);
-    return 1;
+    { ci_rc = 1; goto ci_out; }
+ci_out:
+    #undef img
+    #undef dyn
+    #undef pe
+    #undef art
+    free(iws);
+    return ci_rc;
 }
 
 static long probe_landlock_abi(void) {

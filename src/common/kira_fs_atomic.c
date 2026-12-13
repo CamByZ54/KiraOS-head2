@@ -635,14 +635,19 @@ int kira_fs_clone_or_copy_atomic(const char *src_path, const char *dst_path,
         }
     }
 
-    uint8_t buf[KIRA_FS_COPY_BUFSZ];
+    uint8_t *buf = (uint8_t *)malloc(KIRA_FS_COPY_BUFSZ);
+    if (buf == NULL) {
+        saved = ENOMEM;
+        goto fail_both;
+    }
     for (;;) {
-        ssize_t r = read(src_fd, buf, sizeof(buf));
+        ssize_t r = read(src_fd, buf, KIRA_FS_COPY_BUFSZ);
         if (r < 0) {
             if (errno == EINTR) {
                 continue;
             }
             saved = errno;
+            free(buf);
             goto fail_both;
         }
         if (r == 0) {
@@ -650,9 +655,11 @@ int kira_fs_clone_or_copy_atomic(const char *src_path, const char *dst_path,
         }
         if (kira_fs_write_all(dst_fd, buf, (size_t)r) < 0) {
             saved = errno;
+            free(buf);
             goto fail_both;
         }
     }
+    free(buf);
 
     method = KIRA_FS_METHOD_COPY;
 

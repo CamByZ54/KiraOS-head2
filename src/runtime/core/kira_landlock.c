@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -1189,39 +1190,47 @@ int kira_ll_w29_selftest(void) {
     }
 
     /* 2. Verify KIRA_LL_RULE_FLAG_QUIET masking on v6/v7 vs preservation on v8/v9 */
-    kira_ll_ruleset_t rs_v6 = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
-    kira_ll_ruleset_t rs_v7 = kira_ll_ruleset_init(KIRA_LL_ABI_V7);
-    kira_ll_ruleset_t rs_v8 = kira_ll_ruleset_init(KIRA_LL_ABI_V8);
-    kira_ll_ruleset_t rs_v9 = kira_ll_ruleset_init(KIRA_LL_ABI_V9);
+    kira_ll_ruleset_t *rs_pool = (kira_ll_ruleset_t *)calloc(4U, sizeof(*rs_pool));
+    if (rs_pool == NULL) {
+        return -99;
+    }
+    rs_pool[0] = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
+    rs_pool[1] = kira_ll_ruleset_init(KIRA_LL_ABI_V7);
+    rs_pool[2] = kira_ll_ruleset_init(KIRA_LL_ABI_V8);
+    rs_pool[3] = kira_ll_ruleset_init(KIRA_LL_ABI_V9);
+#define rs_v6 (rs_pool[0])
+#define rs_v7 (rs_pool[1])
+#define rs_v8 (rs_pool[2])
+#define rs_v9 (rs_pool[3])
 
     if (!rs_v6.valid || !rs_v7.valid || !rs_v8.valid || !rs_v9.valid) {
-        return -6;
+        { free(rs_pool); return -6; }
     }
 
     if (kira_ll_add_path_rule_ex(&rs_v6, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v6.path_rule_count != 1U ||
         (rs_v6.path_rules[0].rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
-        return -7;
+        { free(rs_pool); return -7; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v7, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v7.path_rule_count != 1U ||
         (rs_v7.path_rules[0].rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
-        return -8;
+        { free(rs_pool); return -8; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v8, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v8.path_rule_count != 1U ||
         rs_v8.path_rules[0].rule_flags != KIRA_LL_RULE_FLAG_QUIET) {
-        return -9;
+        { free(rs_pool); return -9; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v9, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v9.path_rule_count != 1U ||
         rs_v9.path_rules[0].rule_flags != KIRA_LL_RULE_FLAG_QUIET) {
-        return -10;
+        { free(rs_pool); return -10; }
     }
 
     if (kira_ll_check_path(&rs_v8, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW ||
         kira_ll_check_path(&rs_v9, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW) {
-        return -11;
+        { free(rs_pool); return -11; }
     }
 
     /* 3. Verify enforcement plan negotiation across v6..v9 + future v10 clamp */
@@ -1229,28 +1238,32 @@ int kira_ll_w29_selftest(void) {
     if (kira_ll_prepare_enforcement(&rs_v9, 6, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V6 ||
         kira_ll_select_restrict_flags(plan.effective_abi, true) != 0U) {
-        return -12;
+        { free(rs_pool); return -12; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 7, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V7 ||
         kira_ll_select_restrict_flags(plan.effective_abi, true) != KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON) {
-        return -13;
+        { free(rs_pool); return -13; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 8, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V8) {
-        return -14;
+        { free(rs_pool); return -14; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 9, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V9) {
-        return -15;
+        { free(rs_pool); return -15; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 10, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V9) {
-        return -16;
+        { free(rs_pool); return -16; }
     }
 
     return KIRA_LL_OK;
 }
+#undef rs_v6
+#undef rs_v7
+#undef rs_v8
+#undef rs_v9
 
 /* --------------------------------------------------------------------------
  * RFC-W31-T3 N84 Kira-LanGate Part B:

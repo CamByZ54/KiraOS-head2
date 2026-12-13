@@ -801,8 +801,14 @@ kira_vault_status_t kira_vault_change_passphrase(kira_vault_t *vault,
     }
 
     /* Build re-encrypted vault atomically in a temporary copy */
-    kira_vault_t tmp;
-    memcpy(&tmp, vault, sizeof(tmp));
+    kira_vault_t *tmp = (kira_vault_t *)calloc(1U, sizeof(*tmp));
+    if (tmp == NULL) {
+        kira_vault_secure_zero(old_enc, sizeof(old_enc));
+        kira_vault_secure_zero(old_mac, sizeof(old_mac));
+        kira_vault_secure_zero(old_verifier, sizeof(old_verifier));
+        return KIRA_VAULT_ERR_IO;
+    }
+    memcpy(tmp, vault, sizeof(*tmp));
 
     uint8_t new_salt[KIRA_VAULT_SALT_SIZE];
     uint8_t new_enc[KIRA_VAULT_KEY_SIZE];
@@ -813,7 +819,8 @@ kira_vault_status_t kira_vault_change_passphrase(kira_vault_t *vault,
 
     st = vault_random_bytes(new_salt, KIRA_VAULT_SALT_SIZE);
     if (st != KIRA_VAULT_OK) {
-        kira_vault_secure_zero(&tmp, sizeof(tmp));
+        kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
         kira_vault_secure_zero(old_enc, sizeof(old_enc));
         kira_vault_secure_zero(old_mac, sizeof(old_mac));
         kira_vault_secure_zero(old_verifier, sizeof(old_verifier));
@@ -821,28 +828,29 @@ kira_vault_status_t kira_vault_change_passphrase(kira_vault_t *vault,
     }
 
     vault_derive_keys(new_pass, new_len,
-                      new_salt, tmp.kdf_iterations,
+                      new_salt, tmp->kdf_iterations,
                       new_enc, new_mac);
-    vault_compute_auth_verifier(new_mac, tmp.version,
-                                tmp.kdf_iterations, new_salt,
+    vault_compute_auth_verifier(new_mac, tmp->version,
+                                tmp->kdf_iterations, new_salt,
                                 new_verifier);
 
     /* Re-encrypt all active entries in tmp with fresh nonces under new keys */
     for (size_t i = 0U; i < KIRA_VAULT_MAX_ENTRIES; ++i) {
-        if (!tmp.entries[i].in_use) {
+        if (!tmp->entries[i].in_use) {
             continue;
         }
-        kira_vault_entry_t *e = &tmp.entries[i];
+        kira_vault_entry_t *e = &tmp->entries[i];
         size_t name_len = strlen(e->name);
 
         if (e->secret_len > 0U) {
             kira_vault_chacha20_xor(old_enc, e->nonce, 1U,
                                     e->ciphertext, plain_tmp, e->secret_len);
         }
-        st = vault_generate_nonce(&tmp, e->nonce);
+        st = vault_generate_nonce(tmp, e->nonce);
         if (st != KIRA_VAULT_OK) {
             kira_vault_secure_zero(plain_tmp, sizeof(plain_tmp));
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             kira_vault_secure_zero(old_enc, sizeof(old_enc));
             kira_vault_secure_zero(old_mac, sizeof(old_mac));
             kira_vault_secure_zero(old_verifier, sizeof(old_verifier));
@@ -862,20 +870,21 @@ kira_vault_status_t kira_vault_change_passphrase(kira_vault_t *vault,
         kira_vault_secure_zero(plain_tmp, e->secret_len);
     }
 
-    memcpy(tmp.salt, new_salt, KIRA_VAULT_SALT_SIZE);
-    memcpy(tmp.auth_verifier, new_verifier, KIRA_VAULT_TAG_SIZE);
-    if (tmp.unlocked) {
-        memcpy(tmp.enc_key, new_enc, KIRA_VAULT_KEY_SIZE);
-        memcpy(tmp.mac_key, new_mac, KIRA_VAULT_KEY_SIZE);
+    memcpy(tmp->salt, new_salt, KIRA_VAULT_SALT_SIZE);
+    memcpy(tmp->auth_verifier, new_verifier, KIRA_VAULT_TAG_SIZE);
+    if (tmp->unlocked) {
+        memcpy(tmp->enc_key, new_enc, KIRA_VAULT_KEY_SIZE);
+        memcpy(tmp->mac_key, new_mac, KIRA_VAULT_KEY_SIZE);
     } else {
-        kira_vault_secure_zero(tmp.enc_key, sizeof(tmp.enc_key));
-        kira_vault_secure_zero(tmp.mac_key, sizeof(tmp.mac_key));
+        kira_vault_secure_zero(tmp->enc_key, sizeof(tmp->enc_key));
+        kira_vault_secure_zero(tmp->mac_key, sizeof(tmp->mac_key));
     }
 
     /* Atomic commit to caller vault */
-    memcpy(vault, &tmp, sizeof(*vault));
+    memcpy(vault, tmp, sizeof(*vault));
 
-    kira_vault_secure_zero(&tmp, sizeof(tmp));
+    kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
     kira_vault_secure_zero(old_enc, sizeof(old_enc));
     kira_vault_secure_zero(old_mac, sizeof(old_mac));
     kira_vault_secure_zero(old_verifier, sizeof(old_verifier));
@@ -1255,15 +1264,19 @@ kira_vault_status_t kira_vault_deserialize(kira_vault_t *vault,
         return KIRA_VAULT_ERR_TAMPERED;
     }
 
-    kira_vault_t tmp;
-    kira_vault_secure_zero(&tmp, sizeof(tmp));
-    tmp.version        = version;
-    tmp.kdf_iterations = kdf_iterations;
-    tmp.unlocked       = true;
-    memcpy(tmp.salt, salt, KIRA_VAULT_SALT_SIZE);
-    memcpy(tmp.auth_verifier, auth_verifier, KIRA_VAULT_TAG_SIZE);
-    memcpy(tmp.enc_key, enc_key, KIRA_VAULT_KEY_SIZE);
-    memcpy(tmp.mac_key, mac_key, KIRA_VAULT_KEY_SIZE);
+    kira_vault_t *tmp = (kira_vault_t *)calloc(1U, sizeof(*tmp));
+    if (tmp == NULL) {
+        kira_vault_secure_zero(enc_key, sizeof(enc_key));
+        kira_vault_secure_zero(mac_key, sizeof(mac_key));
+        return KIRA_VAULT_ERR_IO;
+    }
+    tmp->version        = version;
+    tmp->kdf_iterations = kdf_iterations;
+    tmp->unlocked       = true;
+    memcpy(tmp->salt, salt, KIRA_VAULT_SALT_SIZE);
+    memcpy(tmp->auth_verifier, auth_verifier, KIRA_VAULT_TAG_SIZE);
+    memcpy(tmp->enc_key, enc_key, KIRA_VAULT_KEY_SIZE);
+    memcpy(tmp->mac_key, mac_key, KIRA_VAULT_KEY_SIZE);
 
     kira_vault_secure_zero(enc_key, sizeof(enc_key));
     kira_vault_secure_zero(mac_key, sizeof(mac_key));
@@ -1271,7 +1284,8 @@ kira_vault_status_t kira_vault_deserialize(kira_vault_t *vault,
     size_t pos = VAULT_BLOB_HEADER_SIZE + KIRA_VAULT_TAG_SIZE;
     for (uint32_t i = 0U; i < entry_count; ++i) {
         if (payload_end - pos < 4U) {
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             return KIRA_VAULT_ERR_FORMAT;
         }
         uint16_t name_len = load_le16(blob + pos);      pos += 2U;
@@ -1279,18 +1293,20 @@ kira_vault_status_t kira_vault_deserialize(kira_vault_t *vault,
 
         if (name_len == 0U || name_len >= KIRA_VAULT_MAX_NAME_LEN ||
             sec_len > KIRA_VAULT_MAX_SECRET_LEN) {
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             return KIRA_VAULT_ERR_FORMAT;
         }
 
         size_t need = (size_t)name_len + KIRA_VAULT_NONCE_SIZE +
                       (size_t)sec_len + KIRA_VAULT_TAG_SIZE;
         if (need > payload_end - pos) {
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             return KIRA_VAULT_ERR_FORMAT;
         }
 
-        kira_vault_entry_t *e = &tmp.entries[i];
+        kira_vault_entry_t *e = &tmp->entries[i];
         e->in_use     = true;
         e->secret_len = (size_t)sec_len;
 
@@ -1300,12 +1316,14 @@ kira_vault_status_t kira_vault_deserialize(kira_vault_t *vault,
 
         /* Reject embedded NULs or duplicate names */
         if (strlen(e->name) != (size_t)name_len) {
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             return KIRA_VAULT_ERR_FORMAT;
         }
         for (uint32_t prev = 0U; prev < i; ++prev) {
-            if (strcmp(tmp.entries[prev].name, e->name) == 0) {
-                kira_vault_secure_zero(&tmp, sizeof(tmp));
+            if (strcmp(tmp->entries[prev].name, e->name) == 0) {
+                kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
                 return KIRA_VAULT_ERR_FORMAT;
             }
         }
@@ -1323,25 +1341,28 @@ kira_vault_status_t kira_vault_deserialize(kira_vault_t *vault,
 
         /* Verify individual entry MAC tag */
         uint8_t entry_expected[KIRA_VAULT_TAG_SIZE];
-        vault_compute_entry_mac(tmp.mac_key, e->name, name_len,
+        vault_compute_entry_mac(tmp->mac_key, e->name, name_len,
                                 e->nonce, e->ciphertext, e->secret_len,
                                 entry_expected);
         int entry_bad = kira_vault_ct_memcmp(entry_expected, e->mac_tag, KIRA_VAULT_TAG_SIZE);
         kira_vault_secure_zero(entry_expected, sizeof(entry_expected));
         if (entry_bad != 0) {
-            kira_vault_secure_zero(&tmp, sizeof(tmp));
+            kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
             return KIRA_VAULT_ERR_TAMPERED;
         }
     }
 
     if (pos != payload_end) {
-        kira_vault_secure_zero(&tmp, sizeof(tmp));
+        kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
         return KIRA_VAULT_ERR_FORMAT;
     }
 
-    tmp.entry_count = entry_count;
-    memcpy(vault, &tmp, sizeof(tmp));
-    kira_vault_secure_zero(&tmp, sizeof(tmp));
+    tmp->entry_count = entry_count;
+    memcpy(vault, tmp, sizeof(*tmp));
+    kira_vault_secure_zero(tmp, sizeof(*tmp));
+    free(tmp);
     return KIRA_VAULT_OK;
 }
 

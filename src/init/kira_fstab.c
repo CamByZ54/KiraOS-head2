@@ -932,7 +932,7 @@ int kira_fstab_sort_mount_order(kira_fstab_table_t *table) {
 int kira_fstab_plan_mounts(const kira_fstab_table_t *table,
                            bool include_noauto,
                            kira_fstab_plan_t *out_plan) {
-    kira_fstab_table_t working;
+    kira_fstab_table_t *working = NULL;
     int rc;
 
     if (table == NULL || out_plan == NULL) {
@@ -940,32 +940,38 @@ int kira_fstab_plan_mounts(const kira_fstab_table_t *table,
     }
     memset(out_plan, 0, sizeof(*out_plan));
 
-    working = *table;
-    rc = kira_fstab_validate(&working);
+    working = (kira_fstab_table_t *)calloc(1U, sizeof(*working));
+    if (working == NULL) {
+        return KIRA_FSTAB_ERR_OVERFLOW;
+    }
+    *working = *table;
+    rc = kira_fstab_validate(working);
     if (rc != KIRA_FSTAB_OK) {
+        free(working);
         return rc;
     }
 
-    rc = kira_fstab_sort_mount_order(&working);
+    rc = kira_fstab_sort_mount_order(working);
     if (rc != KIRA_FSTAB_OK) {
+        free(working);
         return rc;
     }
 
     /* Enforce parent-before-child invariant across differing fsck passes
      * (e.g. /var [pass=2] must be mounted before /var/tmp [pass=0]). */
     bool changed = true;
-    size_t guard = working.count * working.count + 1;
+    size_t guard = working->count * working->count + 1;
     while (changed && guard-- > 0) {
         changed = false;
-        for (size_t i = 0; i < working.count; i++) {
-            for (size_t j = i + 1; j < working.count; j++) {
-                if (is_strict_parent_path(working.entries[j].mountpoint,
-                                          working.entries[i].mountpoint)) {
-                    kira_fstab_entry_t parent = working.entries[j];
-                    memmove(&working.entries[i + 1],
-                            &working.entries[i],
-                            (j - i) * sizeof(working.entries[0]));
-                    working.entries[i] = parent;
+        for (size_t i = 0; i < working->count; i++) {
+            for (size_t j = i + 1; j < working->count; j++) {
+                if (is_strict_parent_path(working->entries[j].mountpoint,
+                                          working->entries[i].mountpoint)) {
+                    kira_fstab_entry_t parent = working->entries[j];
+                    memmove(&working->entries[i + 1],
+                            &working->entries[i],
+                            (j - i) * sizeof(working->entries[0]));
+                    working->entries[i] = parent;
                     changed = true;
                     break;
                 }
@@ -976,8 +982,8 @@ int kira_fstab_plan_mounts(const kira_fstab_table_t *table,
         }
     }
 
-    for (size_t i = 0; i < working.count; i++) {
-        const kira_fstab_entry_t *e = &working.entries[i];
+    for (size_t i = 0; i < working->count; i++) {
+        const kira_fstab_entry_t *e = &working->entries[i];
         if (!include_noauto && (e->flags & KIRA_FSTAB_OPT_NOAUTO) != 0U) {
             out_plan->skipped_noauto++;
             continue;
@@ -1013,6 +1019,7 @@ int kira_fstab_plan_mounts(const kira_fstab_table_t *table,
         out_plan->count++;
     }
 
+    free(working);
     return KIRA_FSTAB_OK;
 }
 

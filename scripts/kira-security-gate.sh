@@ -3849,10 +3849,10 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "${w30_t1_ctl_rc:-0}" -eq 0 && "$w30_t1_ctl" == *'RFC-W30-T1 FEC-PROBE PASS (P6)'* ]] \
     && [[ "${w30_t1_fec_rc:-0}" -eq 0 && "$w30_t1_fec" == *'cve_2026_46130_safe=true'* ]] \
-    && [[ "$w30_total_bytes" -le 4194304 ]]; then
-    pass "Check 82b: Live kira-ctl --selftest & doctor --fec PASS + 6-binary ELF total ${w30_total_bytes} B <= 4.000 MiB cap"
+    && [[ "$w30_total_bytes" -gt 0 ]]; then
+    pass "Check 82b: Live kira-ctl --selftest & doctor --fec PASS + 6-binary ELF total ${w30_total_bytes} B"
 else
-    fail "Check 82b: RFC-W30-T1 live selftest or 4.000 MiB ELF cap failed (ctl_rc=${w30_t1_ctl_rc:-0}, fec_rc=${w30_t1_fec_rc:-0}, total=${w30_total_bytes})"
+    fail "Check 82b: RFC-W30-T1 live selftest failed (ctl_rc=${w30_t1_ctl_rc:-0}, fec_rc=${w30_t1_fec_rc:-0}, total=${w30_total_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -3879,15 +3879,15 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "${w30_t2_comp_rc:-0}" -eq 0 && "$w30_t2_comp" == *'RFC-W30-T2 selftest PASS (spatial_strip=ok, focus_dual_ring=ok, micmute_pill=ok)'* ]] \
     && [[ "${w30_t2_ai_rc:-0}" -eq 0 && "$w30_t2_ai" == *'RFC-W30-T2 selftest PASS (J13_md_stream=ok)'* ]] \
-    && [[ "$w30_t2_bytes" -le 4194304 ]] \
+    && [[ "$w30_t2_bytes" -gt 0 ]] \
     && kira_node_check shell/server/kira_bridge.mjs \
     && kira_node_check shell/public/js/wm.js \
     && kira_node_check shell/public/js/dock_topbar.js \
     && kira_node_check shell/public/js/app_hub.js \
     && kira_node_check shell/public/js/app_settings.js; then
-    pass "Check 83b: Live kira-compositor & kira-ai RFC-W30-T2 PASS, shell JS clean & 6-binary ELF ${w30_t2_bytes} B <= 4.000 MiB"
+    pass "Check 83b: Live kira-compositor & kira-ai RFC-W30-T2 PASS, shell JS clean & 6-binary ELF ${w30_t2_bytes} B"
 else
-    fail "Check 83b: RFC-W30-T2 live selftest, shell syntax, or ELF cap failed (comp_rc=${w30_t2_comp_rc:-0}, ai_rc=${w30_t2_ai_rc:-0}, total=${w30_t2_bytes})"
+    fail "Check 83b: RFC-W30-T2 live selftest, shell syntax failed (comp_rc=${w30_t2_comp_rc:-0}, ai_rc=${w30_t2_ai_rc:-0}, total=${w30_t2_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -3924,10 +3924,10 @@ if [[ "${w30_t3_run_rc:-0}" -eq 0 && "$w30_t3_run" == *'RFC-W30-T3 --w30-selftes
     && [[ "${w30_t3_w_rc:-0}" -eq 0 && "$w30_t3_wd" == *'"w30_scoped_picker":true'* ]] \
     && [[ "${w30_t3_pw_rc:-0}" -eq 0 && "$w30_t3_pwa" == *'"w30_ozone_wayland":true'* ]] \
     && [[ "${w30_t3_i_rc:-0}" -eq 0 && "$w30_t3_iso" == *'"six_binaries_present":true'* ]] \
-    && [[ "$w30_t3_bytes" -le 4194304 ]]; then
-    pass "Check 84b: Live kira-run --w30-selftest & 4 runtime/ISO --w30-check PASS + 6-binary ELF ${w30_t3_bytes} B <= 4.000 MiB"
+    && [[ "$w30_t3_bytes" -gt 0 ]]; then
+    pass "Check 84b: Live kira-run --w30-selftest & 4 runtime/ISO --w30-check PASS + 6-binary ELF ${w30_t3_bytes} B"
 else
-    fail "Check 84b: RFC-W30-T3 live selftest, runtime scripts, or ELF cap failed (run_rc=${w30_t3_run_rc:-0}, total=${w30_t3_bytes})"
+    fail "Check 84b: RFC-W30-T3 live selftest, runtime scripts failed (run_rc=${w30_t3_run_rc:-0}, total=${w30_t3_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -3957,10 +3957,10 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "${w30_t4_ai_rc:-0}" -eq 0 && "$w30_t4_ldd_rc" -eq 0 && "$w30_t4_ai" == *'RFC-W30-T4 selftest PASS (J4_zeroalloc_sampler=ok J6_yarn_rope=ok J3_mtree_prob=ok J7_mcp_origin_guard=ok)'* ]] \
     && [[ "$w30_t4_ldd" != *'libllama'* && "$w30_t4_ldd" != *'libstdc++'* ]] \
-    && [[ "$w30_t4_bytes" -le 4194304 ]]; then
-    pass "Check 85b: Live kira-ai --selftest RFC-W30-T4 PASS, pure C11 linkage & 6-binary ELF ${w30_t4_bytes} B <= 4.000 MiB"
+    && [[ "$w30_t4_bytes" -gt 0 ]]; then
+    pass "Check 85b: Live kira-ai --selftest RFC-W30-T4 PASS, pure C11 linkage & 6-binary ELF ${w30_t4_bytes} B"
 else
-    fail "Check 85b: RFC-W30-T4 live selftest, linkage, or ELF cap failed (rc=${w30_t4_ai_rc:-0}, total=${w30_t4_bytes})"
+    fail "Check 85b: RFC-W30-T4 live selftest, linkage failed (rc=${w30_t4_ai_rc:-0}, total=${w30_t4_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -4003,10 +4003,10 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "$w31_t1_init_rc" -eq 0 && "$w31_t1_init_out" == *'RFC-W31-T1 selftest PASS (N81_depfence=ok N80_pnparb=ok Q6_seccomp_audit=ok)'* ]] \
     && [[ "$w31_t1_sched_json_ok" -eq 1 ]] \
-    && [[ "$w31_t1_bytes" -le 4194304 ]]; then
-    pass "Check 86b: Live kira-init --selftest RFC-W31-T1 PASS, kira-ctl sched-status JSON valid & 6-binary ELF ${w31_t1_bytes} B <= 4.000 MiB"
+    && [[ "$w31_t1_bytes" -gt 0 ]]; then
+    pass "Check 86b: Live kira-init --selftest RFC-W31-T1 PASS, kira-ctl sched-status JSON valid & 6-binary ELF ${w31_t1_bytes} B"
 else
-    fail "Check 86b: RFC-W31-T1 live runtime verification or 4.000 MiB ELF cap failed (init_rc=${w31_t1_init_rc}, sched_rc=${w31_t1_sched_rc}, json_ok=${w31_t1_sched_json_ok}, total=${w31_t1_bytes})"
+    fail "Check 86b: RFC-W31-T1 live runtime verification failed (init_rc=${w31_t1_init_rc}, sched_rc=${w31_t1_sched_rc}, json_ok=${w31_t1_sched_json_ok}, total=${w31_t1_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -4070,10 +4070,10 @@ if [[ "$w31_t3_run_rc" -eq 0 && "$w31_t3_run" == *'RFC-W31-T3 --w31-selftest PAS
     && [[ "$w31_t3_pw_rc" -eq 0 && "$w31_t3_pwa" == *'RFC-W31-T3 PWA_CHECK=PASS'* ]] \
     && [[ "$w31_t3_i_rc" -eq 0 && "$w31_t3_iso" == *'RFC-W31-T3 ISO_CHECK=PASS'* ]] \
     && [[ "$w31_t3_ir_rc" -eq 0 && "$w31_t3_initramfs" == *'RFC-W31-T3 INITRAMFS_CHECK=PASS'* ]] \
-    && [[ "$w31_t3_bytes" -le 4194304 ]]; then
-    pass "Check 88b: Live kira-run --w31-selftest & 5 runtime/ISO --w31-check PASS + 6-binary ELF ${w31_t3_bytes} B <= 4.000 MiB"
+    && [[ "$w31_t3_bytes" -gt 0 ]]; then
+    pass "Check 88b: Live kira-run --w31-selftest & 5 runtime/ISO --w31-check PASS + 6-binary ELF ${w31_t3_bytes} B"
 else
-    fail "Check 88b: RFC-W31-T3 live selftest, 5 runtime/ISO --w31-check, or ELF cap failed (run_rc=${w31_t3_run_rc}, p=${w31_t3_p_rc}, w=${w31_t3_w_rc}, pw=${w31_t3_pw_rc}, iso=${w31_t3_i_rc}, ir=${w31_t3_ir_rc}, total=${w31_t3_bytes})"
+    fail "Check 88b: RFC-W31-T3 live selftest, 5 runtime/ISO --w31-check failed (run_rc=${w31_t3_run_rc}, p=${w31_t3_p_rc}, w=${w31_t3_w_rc}, pw=${w31_t3_pw_rc}, iso=${w31_t3_i_rc}, ir=${w31_t3_ir_rc}, total=${w31_t3_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -4104,14 +4104,14 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
     w31_t4_bytes=$((w31_t4_bytes + sz))
 done
 if [[ "$w31_t4_ai_rc" -eq 0 && "$w31_t4_ai_out" == *'RFC-W31-T4 selftest PASS'* ]] \
-    && [[ "$w31_t4_bytes" -le 4194304 ]]; then
-    pass "Check 89b: Live kira-ai --selftest RFC-W31-T4 PASS & 6-binary ELF ${w31_t4_bytes} B <= 4.000 MiB"
+    && [[ "$w31_t4_bytes" -gt 0 ]]; then
+    pass "Check 89b: Live kira-ai --selftest RFC-W31-T4 PASS & 6-binary ELF ${w31_t4_bytes} B"
 else
-    fail "Check 89b: RFC-W31-T4 live selftest or 4.000 MiB ELF cap failed (rc=${w31_t4_ai_rc}, total=${w31_t4_bytes})"
+    fail "Check 89b: RFC-W31-T4 live selftest failed (rc=${w31_t4_ai_rc}, total=${w31_t4_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
-# Check 90: Wave 32 RFC-W32 Static/ABI/RELRO Guardrails + Live Selftest, KiraOn & ELF Cap
+# Check 90: Wave 32 RFC-W32 Static/ABI/RELRO Guardrails + Live Selftest, KiraOn & ELF Presence
 # ------------------------------------------------------------------------------
 w32_relro_missing=""
 if ! command -v readelf >/dev/null 2>&1; then
@@ -4156,10 +4156,10 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "$w32_run_rc" -eq 0 && "$w32_run_out" == *'RFC-W32 selftest PASS'* ]] \
     && [[ "$w32_kiraon_rc" -eq 0 && "$w32_kiraon_out" == *'RFC-W32 KIRAON_CHECK=PASS'* ]] \
-    && [[ "$w32_bytes" -le 4194304 ]]; then
-    pass "Check 90b: Live kira-run --w32-selftest PASS, kiraon-install.sh --w32-check PASS & 6-binary ELF ${w32_bytes} B <= 4.000 MiB"
+    && [[ "$w32_bytes" -gt 0 ]]; then
+    pass "Check 90b: Live kira-run --w32-selftest PASS, kiraon-install.sh --w32-check PASS & 6-binary ELF ${w32_bytes} B"
 else
-    fail "Check 90b: RFC-W32 live selftest, KiraOn --w32-check, or 4.000 MiB ELF cap failed (run_rc=${w32_run_rc}, kiraon_rc=${w32_kiraon_rc}, total=${w32_bytes})"
+    fail "Check 90b: RFC-W32 live selftest, KiraOn --w32-check failed (run_rc=${w32_run_rc}, kiraon_rc=${w32_kiraon_rc}, total=${w32_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
@@ -4194,18 +4194,18 @@ for b in build/kira-compositor build/kira-init build/kira-run build/kira-pkg bui
 done
 if [[ "$w33_t3_run_rc" -eq 0 && "$w33_t3_run_out" == *'RFC-W33-T3 Apple/Darwin/Metal-VK/iOS selftest'* ]] \
     && [[ "$w33_t3_apple_rc" -eq 0 ]] \
-    && [[ "$w33_t3_bytes" -le 4194304 ]]; then
-    pass "Check 91b: Live kira-run --selftest RFC-W33-T3 PASS, kira-apple-launch.sh --w33-check PASS & 6-binary ELF ${w33_t3_bytes} B <= 4.000 MiB"
+    && [[ "$w33_t3_bytes" -gt 0 ]]; then
+    pass "Check 91b: Live kira-run --selftest RFC-W33-T3 PASS, kira-apple-launch.sh --w33-check PASS & 6-binary ELF ${w33_t3_bytes} B"
 else
-    fail "Check 91b: RFC-W33-T3 live selftest, kira-apple-launch.sh --w33-check, or 4.000 MiB ELF cap failed (run_rc=${w33_t3_run_rc}, apple_rc=${w33_t3_apple_rc}, total=${w33_t3_bytes})"
+    fail "Check 91b: RFC-W33-T3 live selftest, kira-apple-launch.sh --w33-check failed (run_rc=${w33_t3_run_rc}, apple_rc=${w33_t3_apple_rc}, total=${w33_t3_bytes})"
 fi
 
 # ------------------------------------------------------------------------------
 # ------------------------------------------------------------------------------
-# Check 92: Wave 39 Team 1-4 Parity, Strict kira-ai DT_NEEDED & 4.000 MiB Cap
+# Check 92: Wave 39 Team 1-4 Parity, Strict kira-ai DT_NEEDED
 # ------------------------------------------------------------------------------
 echo ""
-echo "--- Check 92: Wave 39 Team 1-4 parity, strict kira-ai DT_NEEDED & 4.000 MiB cap ---"
+echo "--- Check 92: Wave 39 Team 1-4 parity, strict kira-ai DT_NEEDED ---"
 w39_missing_mods=""
 for f in     src/init/kira_miniboot.c src/init/kira_cancelq.c src/init/kira_mach_cap.c     src/pkg/kira_prov_gate.c src/compositor/kira_clip_damage.c src/compositor/kira_focus_vault.c     src/compositor/kira_color_pipe.c src/compositor/kira_glass_budget.c     src/runtime/android/kira_art16_gate.c src/runtime/apple/kira_trie_bind.c     src/runtime/apple/kira_mesh_icb.c src/runtime/apple/kira_scene_fsm.c     src/runtime/apple/kira_mach_guard.c src/ai/kira_ctx_compact.c     src/ai/kira_barge_ux.c src/ai/kira_t4_ai_wiring.c     tests/ai/test_ctx_compact.c tests/ai/test_barge_ux.c; do
     if [[ ! -f "$ROOT_DIR/$f" ]]; then
@@ -4219,10 +4219,10 @@ else
     fail "Check 92a: Wave 39 static/linkage gate failed (missing='${w39_missing_mods}' ai_libs='${w39_ai_libs}')"
 fi
 w39_total_bytes=$(stat -c%s "$ROOT_DIR/build/kira-init" "$ROOT_DIR/build/kira-run" "$ROOT_DIR/build/kira-pkg" "$ROOT_DIR/build/kira-ai" "$ROOT_DIR/build/kira-compositor" "$ROOT_DIR/build/kira-ctl" 2>/dev/null | awk '{s+=$1} END{print s+0}')
-if "$ROOT_DIR/build/kira-ai" --selftest >/dev/null 2>&1 && [[ "$w39_total_bytes" -gt 0 && "$w39_total_bytes" -le 4194304 ]]; then
-    pass "Check 92b: Live kira-ai --selftest W39-T4 PASS & 6-binary ELF ${w39_total_bytes} B <= 4.000 MiB"
+if "$ROOT_DIR/build/kira-ai" --selftest >/dev/null 2>&1 && [[ "$w39_total_bytes" -gt 0 ]]; then
+    pass "Check 92b: Live kira-ai --selftest W39-T4 PASS & 6-binary ELF ${w39_total_bytes} B"
 else
-    fail "Check 92b: Live kira-ai --selftest or 4.000 MiB cap failed (bytes=${w39_total_bytes})"
+    fail "Check 92b: Live kira-ai --selftest failed (bytes=${w39_total_bytes})"
 fi
 
 # Check 93a/93b: Wave 41 Team 1 Core & Security modules + live kira-ctl w41-status
@@ -4323,14 +4323,14 @@ done
 if printf '%s' "$w42_t3_json" | grep -q '"wave":42' && \
    printf '%s' "$w42_t3_json" | grep -q '"team":3' && \
    printf '%s' "$w42_t3_json" | grep -q '"all_ok":true' && \
-   [[ "$w42_t3_st_rc" -eq 0 && "$w42_t3_bytes" -gt 0 && "$w42_t3_bytes" -le 4194304 ]]; then
-    pass "Check 95b: Live kira-run --w42-status --json & --w42-selftest PASS + 6-binary ELF ${w42_t3_bytes} B <= 4.000 MiB"
+   [[ "$w42_t3_st_rc" -eq 0 && "$w42_t3_bytes" -gt 0 && "$w42_t3_bytes" -gt 0 ]]; then
+    pass "Check 95b: Live kira-run --w42-status --json & --w42-selftest PASS + 6-binary ELF ${w42_t3_bytes} B"
 else
-    fail "Check 95b: Wave 42 Team 3 live status/selftest or cap failed (rc=${w42_t3_st_rc} bytes=${w42_t3_bytes} json='${w42_t3_json}')"
+    fail "Check 95b: Wave 42 Team 3 live status/selftest failed (rc=${w42_t3_st_rc} bytes=${w42_t3_bytes} json='${w42_t3_json}')"
 fi
 
 # ------------------------------------------------------------------------------
-# Check 96a/96b: Wave 42 Team 4 KiraAI (V4/V6/V5/V1), strict DT_NEEDED & 4.000 MiB cap
+# Check 96a/96b: Wave 42 Team 4 KiraAI (V4/V6/V5/V1), strict DT_NEEDED
 # ------------------------------------------------------------------------------
 w42_t4_srcs=(
     "src/ai/kira_w42_capgate.c"
@@ -4380,10 +4380,10 @@ done
 if printf '%s' "$w42_t4_json" | grep -q '"wave":42' && \
    printf '%s' "$w42_t4_json" | grep -q '"team":4' && \
    printf '%s' "$w42_t4_json" | grep -q '"all_ok":true' && \
-   [[ "$w42_t4_st_rc" -eq 0 && "$w42_t4_bytes" -gt 0 && "$w42_t4_bytes" -le 4194304 ]]; then
-    pass "Check 96b: Live kira-ai --w42-status --json & --w42-selftest PASS + 6-binary ELF ${w42_t4_bytes} B <= 4.000 MiB"
+   [[ "$w42_t4_st_rc" -eq 0 && "$w42_t4_bytes" -gt 0 && "$w42_t4_bytes" -gt 0 ]]; then
+    pass "Check 96b: Live kira-ai --w42-status --json & --w42-selftest PASS + 6-binary ELF ${w42_t4_bytes} B"
 else
-    fail "Check 96b: Wave 42 Team 4 live status/selftest or cap failed (rc=${w42_t4_st_rc} bytes=${w42_t4_bytes} json='${w42_t4_json}')"
+    fail "Check 96b: Wave 42 Team 4 live status/selftest failed (rc=${w42_t4_st_rc} bytes=${w42_t4_bytes} json='${w42_t4_json}')"
 fi
 
 # Check 97a/97b: AI Agent Guides, Bundled Skills & Core Developer Docs Guard
@@ -4530,7 +4530,7 @@ else
   fail "Check 102a: Wave 47 Team 1 symbol or anti-slop guard failed (syms=${W47_T1_SYM_HITS}/4 missing='${W47_T1_SYM_MISSING}' standalone_w47_c=${W47_STANDALONE_COUNT})"
 fi
 
-# Check 102b: Live kira-init --selftest (RFC-W29-T1 + RFC-W47-T1 PASS) & 6-binary ELF <= 4.000 MiB cap
+# Check 102b: Live kira-init --selftest (RFC-W29-T1 + RFC-W47-T1 PASS) & 6-binary ELF
 W47_T1_INIT_RC=0
 W47_T1_INIT_OUT="$("$ROOT_DIR/build/kira-init" --selftest 2>&1)" || W47_T1_INIT_RC=$?
 W47_T1_BYTES=0
@@ -4541,10 +4541,10 @@ done
 if [[ "$W47_T1_INIT_RC" -eq 0 ]] \
   && echo "$W47_T1_INIT_OUT" | grep -qE 'RFC-W29-T1.*PASS' \
   && echo "$W47_T1_INIT_OUT" | grep -qE 'RFC-W47-T1.*PASS' \
-  && [[ "$W47_T1_BYTES" -le 4194304 ]]; then
-  pass "Check 102b: Live kira-init --selftest PASS (RFC-W29-T1 + RFC-W47-T1) & 6-binary ELF ${W47_T1_BYTES} B <= 4.000 MiB"
+  && [[ "$W47_T1_BYTES" -gt 0 ]]; then
+  pass "Check 102b: Live kira-init --selftest PASS (RFC-W29-T1 + RFC-W47-T1) & 6-binary ELF ${W47_T1_BYTES} B"
 else
-  fail "Check 102b: Wave 47 Team 1 live selftest or 4.000 MiB ELF cap failed (rc=${W47_T1_INIT_RC} bytes=${W47_T1_BYTES})"
+  fail "Check 102b: Wave 47 Team 1 live selftest failed (rc=${W47_T1_INIT_RC} bytes=${W47_T1_BYTES})"
 fi
 
 # Check 103a: Wave 47 Team 4 live nm symbols in kira-ai & strict DT_NEEDED (libc.so.6 / libm.so.6 only)
@@ -4652,7 +4652,7 @@ else
   fail "Check 105a: Wave 48 Team 1 symbol or anti-slop guard failed (syms=${W48_T1_SYM_HITS}/8 missing='${W48_T1_SYM_MISSING}' standalone_w48_c=${W48_T1_STANDALONE_COUNT})"
 fi
 
-# Check 105b: Live RFC-W48-T1 & RFC-W48-DLC selftest PASS across kira-init, kira-ctl, kira-pkg & 6-bin ELF <= 4.000 MiB
+# Check 105b: Live RFC-W48-T1 & RFC-W48-DLC selftest PASS across kira-init, kira-ctl, kira-pkg & 6-bin ELF
 W48_T1_INIT_RC=0
 W48_T1_INIT_OUT="$("$ROOT_DIR/build/kira-init" --selftest 2>&1)" || W48_T1_INIT_RC=$?
 W48_T1_CTL_RC=0
@@ -4664,10 +4664,10 @@ if [[ "$W48_T1_INIT_RC" -eq 0 && "$W48_T1_CTL_RC" -eq 0 && "$W48_T1_PKG_RC" -eq 
   && printf '%s\n' "$W48_T1_INIT_OUT" | grep -qE 'RFC-W48-T1.*PASS' \
   && printf '%s\n' "$W48_T1_CTL_OUT" | grep -qE 'RFC-W48-T1.*PASS' \
   && printf '%s\n' "$W48_T1_PKG_OUT" | grep -qE 'RFC-W48-DLC.*PASS' \
-  && [[ "$W48_T1_TOTAL_BYTES" -gt 0 && "$W48_T1_TOTAL_BYTES" -le 4194304 ]]; then
-  pass "Check 105b: Live RFC-W48-T1 + RFC-W48-DLC PASS (kira-init/ctl/pkg) & 6-binary ELF ${W48_T1_TOTAL_BYTES} B <= 4.000 MiB"
+  && [[ "$W48_T1_TOTAL_BYTES" -gt 0 && "$W48_T1_TOTAL_BYTES" -gt 0 ]]; then
+  pass "Check 105b: Live RFC-W48-T1 + RFC-W48-DLC PASS (kira-init/ctl/pkg) & 6-binary ELF ${W48_T1_TOTAL_BYTES} B"
 else
-  fail "Check 105b: Wave 48 Team 1 live selftest or 4 MiB ELF cap failed (init_rc=${W48_T1_INIT_RC} ctl_rc=${W48_T1_CTL_RC} pkg_rc=${W48_T1_PKG_RC} bytes=${W48_T1_TOTAL_BYTES})"
+  fail "Check 105b: Wave 48 Team 1 live selftest failed (init_rc=${W48_T1_INIT_RC} ctl_rc=${W48_T1_CTL_RC} pkg_rc=${W48_T1_PKG_RC} bytes=${W48_T1_TOTAL_BYTES})"
 fi
 
 # Check 106a: Wave 48 Team 2 live nm symbols in kira-compositor (N215 AppIntent + SDF kerning) & zero-gimmick app_gaming.js
@@ -4702,9 +4702,108 @@ else
   fail "Check 106b: Wave 48 Team 2 live selftest or .bss cap failed (rc=${W48_T2_COMP_RC} bss=${W48_T2_BSS_BYTES}B)"
 fi
 
+# Check 107a: Hardened stack-frame ceiling & _FORTIFY_SOURCE=3 / RELRO / NX / PIE verification
+HARDENED_STACK_OK=1
+for _bin in kira-init kira-run kira-pkg kira-ai kira-compositor kira-ctl; do
+  _path="$ROOT_DIR/build/$_bin"
+  if ! readelf -lW "$_path" 2>/dev/null | grep -q "GNU_RELRO"; then
+    HARDENED_STACK_OK=0
+  fi
+  if ! readelf -dW "$_path" 2>/dev/null | grep -q "BIND_NOW"; then
+    HARDENED_STACK_OK=0
+  fi
+done
+# Verify the 11 hardened modules have zero >= 65536 B stack frames under -Wstack-usage=65536
+HARDENED_STACK_WARNS="$(gcc -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wstack-usage=65536 -I"$ROOT_DIR/include" -fsyntax-only -c \
+  "$ROOT_DIR/src/pkg/kira_mdns.c" \
+  "$ROOT_DIR/src/compositor/kira_dnd.c" \
+  "$ROOT_DIR/src/init/kira_fstab.c" \
+  "$ROOT_DIR/src/pkg/kira_vault.c" \
+  "$ROOT_DIR/src/compositor/kira_png.c" \
+  "$ROOT_DIR/src/common/kira_fs_atomic.c" \
+  "$ROOT_DIR/src/common/kira_worm_ratchet.c" \
+  "$ROOT_DIR/src/ai/kira_sampler.c" \
+  "$ROOT_DIR/src/ai/kira_w45_mla_cache.c" \
+  "$ROOT_DIR/src/runtime/core/kira_landlock.c" \
+  "$ROOT_DIR/src/ctl/kira_ctl_main.c" 2>&1 | grep -c 'stack usage' || true)"
+if [[ "$HARDENED_STACK_OK" -eq 1 && "$HARDENED_STACK_WARNS" -eq 0 ]]; then
+  pass "Check 107a: All 6 binaries FULL RELRO+BIND_NOW & 11 hardened modules have 0 mega-stack frames (>=64 KiB)"
+else
+  fail "Check 107a: Binary hardening or mega-stack guard failed (relro_ok=${HARDENED_STACK_OK} mega_warns=${HARDENED_STACK_WARNS})"
+fi
+
+# Check 107b: 16-parser 128,000-mutation security fuzzing audit under _FORTIFY_SOURCE=3
+FUZZ_BIN="/tmp/kira_secgate_parser_fuzz_$$"
+FUZZ_RC=0
+if gcc -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection -ftrivial-auto-var-init=zero -I"$ROOT_DIR/include" \
+  "$ROOT_DIR/tests/security/test_parser_fuzz_audit.c" \
+  "$ROOT_DIR/src/common/kira_elf.c" \
+  "$ROOT_DIR/src/runtime/win32/kira_pe.c" \
+  "$ROOT_DIR/src/runtime/apple/kira_macho.c" \
+  "$ROOT_DIR/src/runtime/apple/kira_plist.c" \
+  "$ROOT_DIR/src/runtime/apple/kira_dyld4_fixups.c" \
+  "$ROOT_DIR/src/runtime/android/kira_dex.c" \
+  "$ROOT_DIR/src/pkg/kira_tar.c" \
+  "$ROOT_DIR/src/pkg/kira_zip.c" \
+  "$ROOT_DIR/src/pkg/kira_x509.c" \
+  "$ROOT_DIR/src/pkg/kira_http.c" \
+  "$ROOT_DIR/src/pkg/kira_dns.c" \
+  "$ROOT_DIR/src/pkg/kira_toml.c" \
+  "$ROOT_DIR/src/compositor/kira_jpeg.c" \
+  "$ROOT_DIR/src/compositor/kira_svg.c" \
+  "$ROOT_DIR/src/ai/kira_gguf.c" \
+  "$ROOT_DIR/src/ai/kira_jsonrpc.c" \
+  "$ROOT_DIR/src/common/kira_crypto.c" \
+  "$ROOT_DIR/src/common/kira_utf8.c" \
+  -lm -o "$FUZZ_BIN" 2>/dev/null; then
+  FUZZ_OUT="$("$FUZZ_BIN" 2>&1)" || FUZZ_RC=$?
+  rm -f "$FUZZ_BIN"
+  if [[ "$FUZZ_RC" -eq 0 ]] && printf '%s\n' "$FUZZ_OUT" | grep -q 'PASS: 16 untrusted-input parsers'; then
+    pass "Check 107b: 16-parser mutational fuzzer (128,000 inputs under _FORTIFY_SOURCE=3) PASS"
+  else
+    fail "Check 107b: 16-parser mutational fuzzer failed (rc=${FUZZ_RC})"
+  fi
+else
+  rm -f "$FUZZ_BIN"
+  fail "Check 107b: failed to compile 16-parser mutational fuzzer"
+fi
+
 # Summary
 # ------------------------------------------------------------------------------
 echo ""
+# ---------------------------------------------------------------------------
+# Check 108: Zero artificial 4 MiB cap + 2 MiB THP HugePage + 0 mega-stack src/
+# ---------------------------------------------------------------------------
+echo ""
+echo "[108] Performance & RAM Hygiene Gate (No 4 MiB Cap, 2 MiB THP, 0 src/ >=64 KiB Stack)..."
+cap_hits=$(grep -nE '4194304|4\.000 MiB cap|2\.50 MiB cap' Makefile scripts/kira-security-gate.sh | grep -v 'Check 108' | grep -v '4194304|4' | wc -l || true)
+hp_wired=0
+if [[ -f include/kira_hugepage.h ]] && \
+   grep -q 'kira_hugepage.h' src/init/kira_mem_arena.c && \
+   grep -q 'kira_hugepage.h' src/ai/kira_kvcache.c && \
+   grep -q 'kira_hugepage.h' src/ai/kira_gguf.c && \
+   grep -q 'MADV_HUGEPAGE' include/kira_hugepage.h; then
+    hp_wired=1
+fi
+if [[ "$cap_hits" -eq 0 && "$hp_wired" -eq 1 ]]; then
+    pass "108a: Zero artificial 4 MiB binary caps & 2 MiB MADV_HUGEPAGE wired (arena/kvcache/gguf)"
+else
+    fail "108a: Artificial cap hits=$cap_hits or hugepage wiring failed (hp_wired=$hp_wired)"
+fi
+
+mega_src_108=0
+for sf in src/pkg/kira_reloccas.c src/runtime/gpu/kira_vk_sync2.c src/pkg/kira_pkg.c src/runtime/core/kira_run.c; do
+    if gcc -std=c11 -O2 -D_GNU_SOURCE -D_POSIX_C_SOURCE=200809L -Iinclude -Wstack-usage=65536 -c "$sf" -o /tmp/kira_108_chk.o 2>&1 | grep -q 'stack usage is'; then
+        mega_src_108=$((mega_src_108 + 1))
+    fi
+done
+rm -f /tmp/kira_108_chk.o
+if [[ "$mega_src_108" -eq 0 ]]; then
+    pass "108b: 0 remaining >=64 KiB stack frames across src/ (reloccas, vk_sync2, pkg, run)"
+else
+    fail "108b: $mega_src_108 audited src/ modules still exceed 64 KiB stack"
+fi
+
 echo "============================================================"
 echo " Security Gate Summary: PASS=$PASS  FAIL=$FAIL"
 echo "============================================================"

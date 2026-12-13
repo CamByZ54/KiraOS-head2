@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 
@@ -1000,19 +1001,23 @@ kira_mdns_err_t kira_mdns_encode_multi_query(const kira_mdns_question_t *questio
         return KIRA_MDNS_ERR_OVERFLOW;
     }
 
-    kira_mdns_message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.header.id = 0U;
-    msg.header.qr = false;
-    msg.question_count = count;
+    kira_mdns_message_t *msg = (kira_mdns_message_t *)calloc(1U, sizeof(*msg));
+    if (msg == NULL) {
+        return KIRA_MDNS_ERR_OVERFLOW;
+    }
+    msg->header.id = 0U;
+    msg->header.qr = false;
+    msg->question_count = count;
     for (size_t i = 0U; i < count; ++i) {
-        msg.questions[i] = questions[i];
-        if (msg.questions[i].qclass == 0U) {
-            msg.questions[i].qclass = KIRA_MDNS_CLASS_IN;
+        msg->questions[i] = questions[i];
+        if (msg->questions[i].qclass == 0U) {
+            msg->questions[i].qclass = KIRA_MDNS_CLASS_IN;
         }
     }
 
-    return kira_mdns_encode_message(&msg, out, out_cap, out_len);
+    kira_mdns_err_t rc = kira_mdns_encode_message(msg, out, out_cap, out_len);
+    free(msg);
+    return rc;
 }
 
 static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
@@ -1041,14 +1046,16 @@ static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
     uint32_t ttl_host = goodbye ? KIRA_MDNS_TTL_GOODBYE
                                 : (svc->ttl_host > 0U ? svc->ttl_host : KIRA_MDNS_TTL_HOST);
 
-    kira_mdns_message_t msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.header.id = 0U;
-    msg.header.qr = true;
-    msg.header.aa = true;
+    kira_mdns_message_t *msg = (kira_mdns_message_t *)calloc(1U, sizeof(*msg));
+    if (msg == NULL) {
+        return KIRA_MDNS_ERR_OVERFLOW;
+    }
+    msg->header.id = 0U;
+    msg->header.qr = true;
+    msg->header.aa = true;
 
     /* Answer[0]: PTR <service_type> -> <instance>.<service_type> (shared record: cache_flush=false) */
-    kira_mdns_record_t *ptr = &msg.answers[msg.answer_count++];
+    kira_mdns_record_t *ptr = &msg->answers[msg->answer_count++];
     copy_str(ptr->name, sizeof(ptr->name), svc->service_type);
     ptr->type = KIRA_MDNS_TYPE_PTR;
     ptr->rclass = KIRA_MDNS_CLASS_IN;
@@ -1057,7 +1064,7 @@ static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
     copy_str(ptr->ptr_name, sizeof(ptr->ptr_name), fullname);
 
     /* Additional[0]: SRV <fullname> -> (priority, weight, port, hostname) (unique: cache_flush=true) */
-    kira_mdns_record_t *srv = &msg.additionals[msg.additional_count++];
+    kira_mdns_record_t *srv = &msg->additionals[msg->additional_count++];
     copy_str(srv->name, sizeof(srv->name), fullname);
     srv->type = KIRA_MDNS_TYPE_SRV;
     srv->rclass = KIRA_MDNS_CLASS_IN;
@@ -1069,7 +1076,7 @@ static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
     copy_str(srv->srv_target, sizeof(srv->srv_target), svc->hostname);
 
     /* Additional[1]: TXT <fullname> -> key=value pairs (unique: cache_flush=true) */
-    kira_mdns_record_t *txt = &msg.additionals[msg.additional_count++];
+    kira_mdns_record_t *txt = &msg->additionals[msg->additional_count++];
     copy_str(txt->name, sizeof(txt->name), fullname);
     txt->type = KIRA_MDNS_TYPE_TXT;
     txt->rclass = KIRA_MDNS_CLASS_IN;
@@ -1079,7 +1086,7 @@ static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
 
     /* Additional[2]: A <hostname> -> IPv4 (unique: cache_flush=true) */
     if (svc->has_ipv4) {
-        kira_mdns_record_t *a = &msg.additionals[msg.additional_count++];
+        kira_mdns_record_t *a = &msg->additionals[msg->additional_count++];
         copy_str(a->name, sizeof(a->name), svc->hostname);
         a->type = KIRA_MDNS_TYPE_A;
         a->rclass = KIRA_MDNS_CLASS_IN;
@@ -1088,7 +1095,9 @@ static kira_mdns_err_t encode_service_packet(const kira_mdns_service_t *svc,
         memcpy(a->ipv4, svc->ipv4, 4U);
     }
 
-    return kira_mdns_encode_message(&msg, out, out_cap, out_len);
+    kira_mdns_err_t rc = kira_mdns_encode_message(msg, out, out_cap, out_len);
+    free(msg);
+    return rc;
 }
 
 kira_mdns_err_t kira_mdns_encode_announcement(const kira_mdns_service_t *svc,
@@ -1368,12 +1377,18 @@ kira_mdns_err_t kira_mdns_cache_ingest_packet(kira_mdns_cache_t *cache,
     if (cache == NULL || packet == NULL) {
         return KIRA_MDNS_ERR_INVAL;
     }
-    kira_mdns_message_t msg;
-    kira_mdns_err_t err = kira_mdns_decode_message(packet, packet_len, &msg);
+    kira_mdns_message_t *msg = (kira_mdns_message_t *)calloc(1U, sizeof(*msg));
+    if (msg == NULL) {
+        return KIRA_MDNS_ERR_OVERFLOW;
+    }
+    kira_mdns_err_t err = kira_mdns_decode_message(packet, packet_len, msg);
     if (err != KIRA_MDNS_OK) {
+        free(msg);
         return err;
     }
-    return kira_mdns_cache_ingest_message(cache, &msg, now_ms);
+    err = kira_mdns_cache_ingest_message(cache, msg, now_ms);
+    free(msg);
+    return err;
 }
 
 size_t kira_mdns_cache_expire(kira_mdns_cache_t *cache, uint64_t now_ms) {

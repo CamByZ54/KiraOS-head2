@@ -2,6 +2,7 @@
 #include "kira_crypto.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void wr_put_u16_le(uint8_t *d, uint16_t v) {
@@ -218,75 +219,76 @@ int kira_wr_verify_checkpoint(const kira_wr_checkpoint_t *ckpt, const uint8_t ep
 }
 
 int kira_wr_selftest(void) {
-    kira_wr_ctx_t ctx;
+    kira_wr_ctx_t *ctx = (kira_wr_ctx_t *)calloc(1U, sizeof(*ctx));
+    if (!ctx) return -99;
     uint8_t seed[32], sha_out[8];
     uint8_t sha_a[8] = { 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8 };
     kira_wr_checkpoint_t ckpt;
     bool sealed = false;
 
     for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = (uint8_t)(0x30u + i);
-    kira_wr_init(&ctx, seed);
+    kira_wr_init(ctx, seed);
 
     /* 1. (pid, starttime) LRU hit, PID-reuse miss, and 64-entry eviction */
-    kira_wr_lru_put(&ctx, 42u, 1000u, sha_a);
-    if (!kira_wr_lru_get(&ctx, 42u, 1000u, sha_out) || memcmp(sha_out, sha_a, 8) != 0) return -1;
-    if (kira_wr_lru_get(&ctx, 42u, 1001u, sha_out)) return -2;
+    kira_wr_lru_put(ctx, 42u, 1000u, sha_a);
+    if (!kira_wr_lru_get(ctx, 42u, 1000u, sha_out) || memcmp(sha_out, sha_a, 8) != 0) { free(ctx); return -1; }
+    if (kira_wr_lru_get(ctx, 42u, 1001u, sha_out)) { free(ctx); return -2; }
     for (uint32_t i = 0; i < KIRA_WR_LRU_ENTRIES + 4u; ++i) {
         uint8_t tmp[8] = { (uint8_t)i, 1, 2, 3, 4, 5, 6, 7 };
-        kira_wr_lru_put(&ctx, 100u + i, 2000u + i, tmp);
+        kira_wr_lru_put(ctx, 100u + i, 2000u + i, tmp);
     }
-    if (kira_wr_lru_get(&ctx, 42u, 1000u, sha_out)) return -3;
-    if (ctx.lru_hits != 1u || ctx.lru_misses != 2u) return -4;
+    if (kira_wr_lru_get(ctx, 42u, 1000u, sha_out)) { free(ctx); return -3; }
+    if (ctx->lru_hits != 1u || ctx->lru_misses != 2u) { free(ctx); return -4; }
 
     /* 2. Lane A security & root isolation + MAC verification & tamper check */
-    if (kira_wr_append(&ctx, 1000u, 10u, 100u, KIRA_WR_FLAG_SECURITY, sha_a,
-                       "sec-evt", 7u, &ckpt, &sealed) != 0 || sealed) return -5;
-    if (kira_wr_append(&ctx, 0u, 11u, 101u, 0u, sha_a,
-                       "root-evt", 8u, &ckpt, &sealed) != 0 || sealed) return -6;
-    if (ctx.lane_a_count != 2u || kira_wr_verify_record(&ctx.lane_a[0], seed) != 0) return -7;
-    ctx.lane_a[0].payload[0] ^= 0x01u;
-    if (kira_wr_verify_record(&ctx.lane_a[0], seed) == 0) return -8;
-    ctx.lane_a[0].payload[0] ^= 0x01u;
+    if (kira_wr_append(ctx, 1000u, 10u, 100u, KIRA_WR_FLAG_SECURITY, sha_a,
+                       "sec-evt", 7u, &ckpt, &sealed) != 0 || sealed) { free(ctx); return -5; }
+    if (kira_wr_append(ctx, 0u, 11u, 101u, 0u, sha_a,
+                       "root-evt", 8u, &ckpt, &sealed) != 0 || sealed) { free(ctx); return -6; }
+    if (ctx->lane_a_count != 2u || kira_wr_verify_record(&ctx->lane_a[0], seed) != 0) { free(ctx); return -7; }
+    ctx->lane_a[0].payload[0] ^= 0x01u;
+    if (kira_wr_verify_record(&ctx->lane_a[0], seed) == 0) { free(ctx); return -8; }
+    ctx->lane_a[0].payload[0] ^= 0x01u;
 
     /* 3. Per-UID Lane B ring isolation & 64-record Merkle micro-epoch ratchet */
-    if (kira_wr_append(&ctx, 1002u, 20u, 102u, 0u, sha_a, "quiet", 5u, &ckpt, &sealed) != 0) return -9;
+    if (kira_wr_append(ctx, 1002u, 20u, 102u, 0u, sha_a, "quiet", 5u, &ckpt, &sealed) != 0) { free(ctx); return -9; }
     uint32_t sealed_count = 0;
     for (uint32_t i = 0; i < 65u; ++i) {
-        if (kira_wr_append(&ctx, 1001u, 30u, 200u + i, 0u, sha_a,
-                           "flood", 5u, &ckpt, &sealed) != 0) return -10;
+        if (kira_wr_append(ctx, 1001u, 30u, 200u + i, 0u, sha_a,
+                           "flood", 5u, &ckpt, &sealed) != 0) { free(ctx); return -10; }
         if (sealed) {
             sealed_count++;
-            if (ckpt.epoch_id != 0u || ckpt.first_seq != 0u || ckpt.last_seq != 63u) return -11;
-            if (kira_wr_verify_checkpoint(&ckpt, seed) != 0) return -18;
+            if (ckpt.epoch_id != 0u || ckpt.first_seq != 0u || ckpt.last_seq != 63u) { free(ctx); return -11; }
+            if (kira_wr_verify_checkpoint(&ckpt, seed) != 0) { free(ctx); return -18; }
             kira_wr_checkpoint_t bad = ckpt;
             bad.first_seq ^= 1u;
-            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) return -19;
+            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) { free(ctx); return -19; }
             bad = ckpt;
             bad.last_seq ^= 1u;
-            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) return -20;
+            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) { free(ctx); return -20; }
             bad = ckpt;
             bad.epoch_id ^= 1u;
-            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) return -21;
+            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) { free(ctx); return -21; }
             bad = ckpt;
             bad.merkle_root[0] ^= 0x01u;
-            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) return -22;
+            if (kira_wr_verify_checkpoint(&bad, seed) != -EACCES) { free(ctx); return -22; }
         }
     }
-    if (sealed_count != 1u || ctx.epoch_id != 1u || memcmp(ctx.cur_key, seed, 32) == 0) return -12;
-    if (ctx.lane_a_count != 2u || memcmp(ctx.lane_a[0].payload, "sec-evt", 7) != 0) return -13;
+    if (sealed_count != 1u || ctx->epoch_id != 1u || memcmp(ctx->cur_key, seed, 32) == 0) { free(ctx); return -12; }
+    if (ctx->lane_a_count != 2u || memcmp(ctx->lane_a[0].payload, "sec-evt", 7) != 0) { free(ctx); return -13; }
     uint32_t quiet_b = 1002u % KIRA_WR_UID_BUCKETS;
-    if (ctx.lane_b_counts[quiet_b] != 1u || memcmp(ctx.lane_b[quiet_b][0].payload, "quiet", 5) != 0) return -14;
+    if (ctx->lane_b_counts[quiet_b] != 1u || memcmp(ctx->lane_b[quiet_b][0].payload, "quiet", 5) != 0) { free(ctx); return -14; }
     uint32_t flood_b = 1001u % KIRA_WR_UID_BUCKETS;
-    uint32_t last_slot = (ctx.lane_b_counts[flood_b] - 1u) % KIRA_WR_BUCKET_SLOTS;
-    if (kira_wr_verify_record(&ctx.lane_b[flood_b][last_slot], seed) == 0 ||
-        kira_wr_verify_record(&ctx.lane_b[flood_b][last_slot], ctx.cur_key) != 0) return -15;
+    uint32_t last_slot = (ctx->lane_b_counts[flood_b] - 1u) % KIRA_WR_BUCKET_SLOTS;
+    if (kira_wr_verify_record(&ctx->lane_b[flood_b][last_slot], seed) == 0 ||
+        kira_wr_verify_record(&ctx->lane_b[flood_b][last_slot], ctx->cur_key) != 0) { free(ctx); return -15; }
 
     /* 4. Lane A exhaustion returns -ENOSPC without freezing anything */
-    while (ctx.lane_a_count < KIRA_WR_LANE_A_SLOTS) {
-        if (kira_wr_append(&ctx, 0u, 99u, 900u, KIRA_WR_FLAG_SECURITY, sha_a,
-                           "fill", 4u, &ckpt, &sealed) != 0) return -16;
+    while (ctx->lane_a_count < KIRA_WR_LANE_A_SLOTS) {
+        if (kira_wr_append(ctx, 0u, 99u, 900u, KIRA_WR_FLAG_SECURITY, sha_a,
+                           "fill", 4u, &ckpt, &sealed) != 0) { free(ctx); return -16; }
     }
-    if (kira_wr_append(&ctx, 0u, 99u, 901u, KIRA_WR_FLAG_SECURITY, sha_a,
-                       "over", 4u, &ckpt, &sealed) != -ENOSPC) return -17;
-    return 0;
+    if (kira_wr_append(ctx, 0u, 99u, 901u, KIRA_WR_FLAG_SECURITY, sha_a,
+                       "over", 4u, &ckpt, &sealed) != -ENOSPC) { free(ctx); return -17; }
+    { free(ctx); return 0; }
 }

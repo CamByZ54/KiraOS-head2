@@ -1,5 +1,6 @@
 #include "kira_dnd.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -598,24 +599,30 @@ kira_dnd_err_t kira_dnd_extract_local_paths(const char *payload,
 
     *out_count = 0;
 
-    kira_dnd_list_t list;
+    kira_dnd_list_t *list = (kira_dnd_list_t *)calloc(1U, sizeof(*list));
+    if (list == NULL) {
+        return KIRA_DND_ERR_OVERFLOW;
+    }
     kira_dnd_err_t err = kira_dnd_parse_uri_list(payload,
                                                  payload_len,
-                                                 &list,
+                                                 list,
                                                  KIRA_DND_PARSE_LOCAL_ONLY);
     if (err != KIRA_DND_OK) {
+        free(list);
         return err;
     }
 
-    if (list.count > max_paths) {
+    if (list->count > max_paths) {
+        free(list);
         return KIRA_DND_ERR_OVERFLOW;
     }
 
-    for (size_t i = 0; i < list.count; i++) {
-        memcpy(paths_out[i], list.entries[i].path, KIRA_DND_PATH_MAX);
+    for (size_t i = 0; i < list->count; i++) {
+        memcpy(paths_out[i], list->entries[i].path, KIRA_DND_PATH_MAX);
     }
 
-    *out_count = list.count;
+    *out_count = list->count;
+    free(list);
     return KIRA_DND_OK;
 }
 

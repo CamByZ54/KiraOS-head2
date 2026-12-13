@@ -4944,18 +4944,209 @@ static int inspect_cert_to_stream(const char *path,
 }
 
 static int run_selftest(void) {
+    typedef struct {
+        char in_v1[PATH_MAX];
+        char in_v2[PATH_MAX];
+        char pkg_v1[PATH_MAX];
+        char pkg_v2[PATH_MAX];
+        char pkg_tamper[PATH_MAX];
+        char pkg_pinned[PATH_MAX];
+        char store_root[PATH_MAX];
+        char active_payload[PATH_MAX];
+        char active_link[PATH_MAX];
+        char prev_link[PATH_MAX];
+        char keys_a_dir[PATH_MAX];
+        char keys_b_dir[PATH_MAX];
+        char key_a_priv[PATH_MAX];
+        char key_a_pub[PATH_MAX];
+        char key_b_pub[PATH_MAX];
+        char keys_sym_dir[PATH_MAX];
+        char sym_victim[PATH_MAX];
+        char sym_key[PATH_MAX];
+        char keys_loose_dir[PATH_MAX];
+        char keys_sym_target[PATH_MAX];
+        char keys_sym_outdir[PATH_MAX];
+        char sym_read_pub[PATH_MAX];
+        char gc_outside[PATH_MAX];
+        char gc_sentinel[PATH_MAX];
+        char sym_app_entry[PATH_MAX];
+        char sym_slot_entry[PATH_MAX];
+        char stale_nested_dir[PATH_MAX];
+        char stale_nested_link[PATH_MAX];
+        char sym_store_root[PATH_MAX];
+        char sym_slots_root[PATH_MAX];
+        char deep_root[PATH_MAX];
+        char lpath[PATH_MAX];
+        char audit_root[PATH_MAX];
+        char audit_escape[PATH_MAX];
+        char audit_stray[PATH_MAX];
+        char audit_payload[PATH_MAX];
+        char audit_bad_id[PATH_MAX];
+        char audit_cross_active[PATH_MAX];
+        char audit_cross_prev[PATH_MAX];
+        char audit_active_link[PATH_MAX];
+        char audit_active_target[PATH_MAX];
+        char manifest_empty[PATH_MAX];
+        char manifest_root[PATH_MAX];
+        char manifest_escape[PATH_MAX];
+        char vm_root[PATH_MAX];
+        char vm_manifest[PATH_MAX];
+        char vm_payload[PATH_MAX];
+        char pkg_extra[PATH_MAX];
+        char vm_missing_path[PATH_MAX];
+        char dm_old[PATH_MAX];
+        char dm_new[PATH_MAX];
+        char dm_bad[PATH_MAX];
+        char as_root[PATH_MAX];
+        char as_sym[PATH_MAX];
+        char as_empty[PATH_MAX];
+        char as_payload[PATH_MAX];
+        char as_sha[PATH_MAX];
+        char as_cas_obj[PATH_MAX];
+        char as_cas_sym[PATH_MAX];
+        char lk_root[PATH_MAX];
+        char lk_keys[PATH_MAX];
+        char lk_sym_root[PATH_MAX];
+        char lk_sym_keys[PATH_MAX];
+        char lk_sym_pub[PATH_MAX];
+        char lk_empty[PATH_MAX];
+        char lk_mkp_sym[PATH_MAX];
+        char lk_mkp_sub[PATH_MAX];
+        char vj_sym[PATH_MAX];
+        char rb_store[PATH_MAX];
+        char rb_outside[PATH_MAX];
+        char rb_outside_payload[PATH_MAX];
+        char rb_active_payload[PATH_MAX];
+        char rb_prev_link[PATH_MAX];
+        char rb_prev_dir[PATH_MAX];
+        char rb_sym_slot[PATH_MAX];
+        char rb_sym_target[PATH_MAX];
+        char rb_orig_prev[PATH_MAX];
+        char rb_orig_slot_dir[PATH_MAX];
+        char rb_orig_payload[PATH_MAX];
+        char sym_priv[PATH_MAX];
+        char loose_priv[PATH_MAX];
+        char pkg_hygiene[PATH_MAX];
+        char ic_pem[PATH_MAX];
+        char ic_der[PATH_MAX];
+        char ic_ssh[PATH_MAX];
+        char ic_sym[PATH_MAX];
+        char ic_bad[PATH_MAX];
+        char vx_dir[PATH_MAX];
+        char vx_blob[PATH_MAX];
+        char sym_payload[PATH_MAX];
+        char sym_out[PATH_MAX];
+        uint8_t der_bytes[KIRA_X509_MAX_DER_SIZE];
+    } pkg_selftest_ws_t;
+    pkg_selftest_ws_t *sp = (pkg_selftest_ws_t *)calloc(1U, sizeof(*sp));
+    if (!sp) {
+        return 1;
+    }
+    #define in_v1 (sp->in_v1)
+    #define in_v2 (sp->in_v2)
+    #define pkg_v1 (sp->pkg_v1)
+    #define pkg_v2 (sp->pkg_v2)
+    #define pkg_tamper (sp->pkg_tamper)
+    #define pkg_pinned (sp->pkg_pinned)
+    #define store_root (sp->store_root)
+    #define active_payload (sp->active_payload)
+    #define active_link (sp->active_link)
+    #define prev_link (sp->prev_link)
+    #define keys_a_dir (sp->keys_a_dir)
+    #define keys_b_dir (sp->keys_b_dir)
+    #define key_a_priv (sp->key_a_priv)
+    #define key_a_pub (sp->key_a_pub)
+    #define key_b_pub (sp->key_b_pub)
+    #define keys_sym_dir (sp->keys_sym_dir)
+    #define sym_victim (sp->sym_victim)
+    #define sym_key (sp->sym_key)
+    #define keys_loose_dir (sp->keys_loose_dir)
+    #define keys_sym_target (sp->keys_sym_target)
+    #define keys_sym_outdir (sp->keys_sym_outdir)
+    #define sym_read_pub (sp->sym_read_pub)
+    #define gc_outside (sp->gc_outside)
+    #define gc_sentinel (sp->gc_sentinel)
+    #define sym_app_entry (sp->sym_app_entry)
+    #define sym_slot_entry (sp->sym_slot_entry)
+    #define stale_nested_dir (sp->stale_nested_dir)
+    #define stale_nested_link (sp->stale_nested_link)
+    #define sym_store_root (sp->sym_store_root)
+    #define sym_slots_root (sp->sym_slots_root)
+    #define deep_root (sp->deep_root)
+    #define lpath (sp->lpath)
+    #define audit_root (sp->audit_root)
+    #define audit_escape (sp->audit_escape)
+    #define audit_stray (sp->audit_stray)
+    #define audit_payload (sp->audit_payload)
+    #define audit_bad_id (sp->audit_bad_id)
+    #define audit_cross_active (sp->audit_cross_active)
+    #define audit_cross_prev (sp->audit_cross_prev)
+    #define audit_active_link (sp->audit_active_link)
+    #define audit_active_target (sp->audit_active_target)
+    #define manifest_empty (sp->manifest_empty)
+    #define manifest_root (sp->manifest_root)
+    #define manifest_escape (sp->manifest_escape)
+    #define vm_root (sp->vm_root)
+    #define vm_manifest (sp->vm_manifest)
+    #define vm_payload (sp->vm_payload)
+    #define pkg_extra (sp->pkg_extra)
+    #define vm_missing_path (sp->vm_missing_path)
+    #define dm_old (sp->dm_old)
+    #define dm_new (sp->dm_new)
+    #define dm_bad (sp->dm_bad)
+    #define as_root (sp->as_root)
+    #define as_sym (sp->as_sym)
+    #define as_empty (sp->as_empty)
+    #define as_payload (sp->as_payload)
+    #define as_sha (sp->as_sha)
+    #define as_cas_obj (sp->as_cas_obj)
+    #define as_cas_sym (sp->as_cas_sym)
+    #define lk_root (sp->lk_root)
+    #define lk_keys (sp->lk_keys)
+    #define lk_sym_root (sp->lk_sym_root)
+    #define lk_sym_keys (sp->lk_sym_keys)
+    #define lk_sym_pub (sp->lk_sym_pub)
+    #define lk_empty (sp->lk_empty)
+    #define lk_mkp_sym (sp->lk_mkp_sym)
+    #define lk_mkp_sub (sp->lk_mkp_sub)
+    #define vj_sym (sp->vj_sym)
+    #define rb_store (sp->rb_store)
+    #define rb_outside (sp->rb_outside)
+    #define rb_outside_payload (sp->rb_outside_payload)
+    #define rb_active_payload (sp->rb_active_payload)
+    #define rb_prev_link (sp->rb_prev_link)
+    #define rb_prev_dir (sp->rb_prev_dir)
+    #define rb_sym_slot (sp->rb_sym_slot)
+    #define rb_sym_target (sp->rb_sym_target)
+    #define rb_orig_prev (sp->rb_orig_prev)
+    #define rb_orig_slot_dir (sp->rb_orig_slot_dir)
+    #define rb_orig_payload (sp->rb_orig_payload)
+    #define sym_priv (sp->sym_priv)
+    #define loose_priv (sp->loose_priv)
+    #define pkg_hygiene (sp->pkg_hygiene)
+    #define ic_pem (sp->ic_pem)
+    #define ic_der (sp->ic_der)
+    #define ic_ssh (sp->ic_ssh)
+    #define ic_sym (sp->ic_sym)
+    #define ic_bad (sp->ic_bad)
+    #define vx_dir (sp->vx_dir)
+    #define vx_blob (sp->vx_blob)
+    #define sym_payload (sp->sym_payload)
+    #define sym_out (sp->sym_out)
+    #define der_bytes (sp->der_bytes)
+    int sp_rc = 0;
     char tmp_dir[] = "/tmp/kira_pkg_test_XXXXXX";
     if (!mkdtemp(tmp_dir)) {
         fprintf(stderr, "[kira-pkg] FAIL: mkdtemp failed (errno=%d)\n", errno);
-        return 1;
+        { sp_rc = 1; goto sp_out; }
     }
 
-    char in_v1[PATH_MAX], in_v2[PATH_MAX];
-    char pkg_v1[PATH_MAX], pkg_v2[PATH_MAX], pkg_tamper[PATH_MAX], pkg_pinned[PATH_MAX];
-    char store_root[PATH_MAX], active_payload[PATH_MAX];
-    char active_link[PATH_MAX], prev_link[PATH_MAX];
-    char keys_a_dir[PATH_MAX], keys_b_dir[PATH_MAX];
-    char key_a_priv[PATH_MAX], key_a_pub[PATH_MAX], key_b_pub[PATH_MAX];
+    /* heap-backed PATH_MAX buffers: in_v1, in_v2 */
+    /* heap-backed PATH_MAX buffers: pkg_v1, pkg_v2, pkg_tamper, pkg_pinned */
+    /* heap-backed PATH_MAX buffers: store_root, active_payload */
+    /* heap-backed PATH_MAX buffers: active_link, prev_link */
+    /* heap-backed PATH_MAX buffers: keys_a_dir, keys_b_dir */
+    /* heap-backed PATH_MAX buffers: key_a_priv, key_a_pub, key_b_pub */
     const char *app_id = "org.kiraos.universal.hub";
     const char *payload_v1 = "KIRAOS_REAL_IMMUTABLE_BUNDLE_V100";
     const char *payload_v2 = "KIRAOS_REAL_IMMUTABLE_BUNDLE_V200_UPGRADED";
@@ -4981,7 +5172,7 @@ static int run_selftest(void) {
         (snprintf(key_b_pub, sizeof(key_b_pub), "%s/keys_b/kira.pub", tmp_dir) < (int)sizeof(key_b_pub));
     if (!ok_paths) {
         (void)rm_rf_dir(tmp_dir);
-        return 1;
+        { sp_rc = 1; goto sp_out; }
     }
 
     int r_prep = (write_file_atomic_or_unlink(in_v1, payload_v1, len_v1) == 0 &&
@@ -5027,7 +5218,7 @@ static int run_selftest(void) {
         uint8_t pk_b[KIRA_ED25519_PUBLIC_KEY_SIZE];
 
         /* Verify O_NOFOLLOW rejects symlink at kira.key without touching target */
-        char keys_sym_dir[PATH_MAX], sym_victim[PATH_MAX], sym_key[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: keys_sym_dir, sym_victim, sym_key */
         int sym_rejected = 0;
         if (snprintf(keys_sym_dir, sizeof(keys_sym_dir), "%s/keys_sym", tmp_dir) < (int)sizeof(keys_sym_dir) &&
             snprintf(sym_victim, sizeof(sym_victim), "%s/victim.txt", tmp_dir) < (int)sizeof(sym_victim) &&
@@ -5042,7 +5233,7 @@ static int run_selftest(void) {
 
         /* PKG-W4-1 & PKG-W5-2: Verify existing loose 0755 out_dir is tightened to 0700 via fd+fchmod,
          * symlink out_dir is rejected without touching target mode, and read_exact_key_file rejects symlinks */
-        char keys_loose_dir[PATH_MAX], keys_sym_target[PATH_MAX], keys_sym_outdir[PATH_MAX], sym_read_pub[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: keys_loose_dir, keys_sym_target, keys_sym_outdir, sym_read_pub */
         struct stat st_loose, st_sym_tgt;
         uint8_t pk_sym_tmp[KIRA_ED25519_PUBLIC_KEY_SIZE];
         int w4_hardened = 0;
@@ -5110,10 +5301,10 @@ static int run_selftest(void) {
     /* Safe A/B store GC test: 3 slots exist (active=v2, prev=v1, 1 stale) + symlink traps outside slots/ */
     int r_gc = -1;
     if (r_pin_match == 0 && r_pin_mismatch == 0) {
-        char gc_outside[PATH_MAX], gc_sentinel[PATH_MAX];
-        char sym_app_entry[PATH_MAX], sym_slot_entry[PATH_MAX];
-        char stale_nested_dir[PATH_MAX], stale_nested_link[PATH_MAX];
-        char sym_store_root[PATH_MAX], sym_slots_root[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: gc_outside, gc_sentinel */
+        /* heap-backed PATH_MAX buffers: sym_app_entry, sym_slot_entry */
+        /* heap-backed PATH_MAX buffers: stale_nested_dir, stale_nested_link */
+        /* heap-backed PATH_MAX buffers: sym_store_root, sym_slots_root */
         const char *sentinel_data = "UNTOUCHED";
         size_t sentinel_len = strlen(sentinel_data);
 
@@ -5227,7 +5418,7 @@ static int run_selftest(void) {
     /* PKG-W3-1 depth cap test: verify rm_rf_dir refuses recursion deeper than MAX_RM_DEPTH */
     int r_depth_cap = -1;
     {
-        char deep_root[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: deep_root */
         if (snprintf(deep_root, sizeof(deep_root), "%s/deep_cap", tmp_dir) < (int)sizeof(deep_root) &&
             mkdir(deep_root, 0700) == 0) {
             int cur_fd = openat(AT_FDCWD, deep_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -5268,7 +5459,7 @@ static int run_selftest(void) {
     {
         int lfd = lock_store(store_root);
         if (lfd >= 0) {
-            char lpath[PATH_MAX];
+            /* heap-backed PATH_MAX buffers: lpath */
             if (snprintf(lpath, sizeof(lpath), "%s/.kira-store.lock", store_root) < (int)sizeof(lpath)) {
                 pid_t cpid = fork();
                 if (cpid == 0) {
@@ -5295,9 +5486,9 @@ static int run_selftest(void) {
      * redirection in active/ and prev/, escape symlink, non-symlink, and empty payload all fail (1) */
     int r_audit = -1;
     if (r_pack == 0) {
-        char audit_root[PATH_MAX], audit_escape[PATH_MAX], audit_stray[PATH_MAX], audit_payload[PATH_MAX];
-        char audit_bad_id[PATH_MAX], audit_cross_active[PATH_MAX], audit_cross_prev[PATH_MAX], audit_active_link[PATH_MAX];
-        char audit_active_target[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: audit_root, audit_escape, audit_stray, audit_payload */
+        /* heap-backed PATH_MAX buffers: audit_bad_id, audit_cross_active, audit_cross_prev, audit_active_link */
+        /* heap-backed PATH_MAX buffers: audit_active_target */
         if (snprintf(audit_root, sizeof(audit_root), "%s/audit_store", tmp_dir) < (int)sizeof(audit_root) &&
             snprintf(audit_escape, sizeof(audit_escape), "%s/audit_store/active/escape.app", tmp_dir) < (int)sizeof(audit_escape) &&
             snprintf(audit_stray, sizeof(audit_stray), "%s/audit_store/active/stray.file", tmp_dir) < (int)sizeof(audit_stray) &&
@@ -5335,7 +5526,7 @@ static int run_selftest(void) {
     /* Export-manifest test: empty store (no active/) returns 0 entries; installed package hashes match live SHA-256; escape symlink skipped */
     int r_manifest = -1;
     if (r_pack == 0) {
-        char manifest_empty[PATH_MAX], manifest_root[PATH_MAX], manifest_escape[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: manifest_empty, manifest_root, manifest_escape */
         if (snprintf(manifest_empty, sizeof(manifest_empty), "%s/manifest_empty", tmp_dir) < (int)sizeof(manifest_empty) &&
             snprintf(manifest_root, sizeof(manifest_root), "%s/manifest_store", tmp_dir) < (int)sizeof(manifest_root) &&
             snprintf(manifest_escape, sizeof(manifest_escape), "%s/manifest_store/active/escape.app", tmp_dir) < (int)sizeof(manifest_escape) &&
@@ -5377,7 +5568,7 @@ static int run_selftest(void) {
      * fails (non-zero) when extra package exists, payload.bin is tampered, or package is missing */
     int r_verify_manifest = -1;
     if (r_pack == 0 && r_manifest == 0) {
-        char vm_root[PATH_MAX], vm_manifest[PATH_MAX], vm_payload[PATH_MAX], pkg_extra[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: vm_root, vm_manifest, vm_payload, pkg_extra */
         const char *extra_app_id = "org.kiraos.extra.app";
         if (snprintf(vm_root, sizeof(vm_root), "%s/vm_store", tmp_dir) < (int)sizeof(vm_root) &&
             snprintf(vm_manifest, sizeof(vm_manifest), "%s/vm_manifest.json", tmp_dir) < (int)sizeof(vm_manifest) &&
@@ -5407,7 +5598,7 @@ static int run_selftest(void) {
                                    verify_manifest(vm_root, vm_manifest, 1) != 0);
                 int missing_fail = (remove_package(app_id, vm_root) == 0 &&
                                     verify_manifest(vm_root, vm_manifest, 1) != 0);
-                char vm_missing_path[PATH_MAX];
+                /* heap-backed PATH_MAX buffers: vm_missing_path */
                 int precheck_json_fail = (snprintf(vm_missing_path, sizeof(vm_missing_path),
                                                    "%s/no_such_manifest.json", tmp_dir) < (int)sizeof(vm_missing_path) &&
                                           verify_manifest(vm_root, vm_missing_path, 1) == 1);
@@ -5421,7 +5612,7 @@ static int run_selftest(void) {
     /* Diff-manifest test: identical manifests vs added/removed/changed/unchanged + invalid manifest error */
     int r_diff_manifest = -1;
     {
-        char dm_old[PATH_MAX], dm_new[PATH_MAX], dm_bad[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: dm_old, dm_new, dm_bad */
         if (snprintf(dm_old, sizeof(dm_old), "%s/diff_old.json", tmp_dir) < (int)sizeof(dm_old) &&
             snprintf(dm_new, sizeof(dm_new), "%s/diff_new.json", tmp_dir) < (int)sizeof(dm_new) &&
             snprintf(dm_bad, sizeof(dm_bad), "%s/diff_bad.json", tmp_dir) < (int)sizeof(dm_bad)) {
@@ -5516,9 +5707,9 @@ static int run_selftest(void) {
      * and 1-byte tamper all FAIL */
     int r_audit_store = -1;
     if (r_pack == 0) {
-        char as_root[PATH_MAX], as_sym[PATH_MAX], as_empty[PATH_MAX];
-        char as_payload[PATH_MAX], as_sha[PATH_MAX];
-        char as_cas_obj[PATH_MAX], as_cas_sym[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: as_root, as_sym, as_empty */
+        /* heap-backed PATH_MAX buffers: as_payload, as_sha */
+        /* heap-backed PATH_MAX buffers: as_cas_obj, as_cas_sym */
         static const char cas_blob_data[] = "kira-pkg-cas-object-integrity-selftest-v1\n";
         uint8_t cas_digest[KIRA_SHA256_DIGEST_SIZE];
         char cas_hex[KIRA_SHA256_HEX_SIZE];
@@ -5584,8 +5775,8 @@ static int run_selftest(void) {
     /* list-keys & AI-W10-2 mkdir_p symlink rejection selftest */
     int r_list_keys = -1;
     {
-        char lk_root[PATH_MAX], lk_keys[PATH_MAX], lk_sym_root[PATH_MAX], lk_sym_keys[PATH_MAX];
-        char lk_sym_pub[PATH_MAX], lk_empty[PATH_MAX], lk_mkp_sym[PATH_MAX], lk_mkp_sub[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: lk_root, lk_keys, lk_sym_root, lk_sym_keys */
+        /* heap-backed PATH_MAX buffers: lk_sym_pub, lk_empty, lk_mkp_sym, lk_mkp_sub */
         if (snprintf(lk_root, sizeof(lk_root), "%s/lk_store", tmp_dir) < (int)sizeof(lk_root) &&
             snprintf(lk_keys, sizeof(lk_keys), "%s/lk_store/keys", tmp_dir) < (int)sizeof(lk_keys) &&
             snprintf(lk_sym_root, sizeof(lk_sym_root), "%s/lk_sym_store", tmp_dir) < (int)sizeof(lk_sym_root) &&
@@ -5621,7 +5812,7 @@ static int run_selftest(void) {
         uint8_t pk_bytes[KIRA_ED25519_PUBLIC_KEY_SIZE];
         char pk_hex[KIRA_SHA256_HEX_SIZE];
         char bad_pk_hex[KIRA_SHA256_HEX_SIZE];
-        char vj_sym[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: vj_sym */
         if (read_exact_key_file(key_a_pub, pk_bytes, sizeof(pk_bytes)) == 0 &&
             snprintf(vj_sym, sizeof(vj_sym), "%s/pkg_pinned_sym.kira", tmp_dir) < (int)sizeof(vj_sym) &&
             symlink(pkg_pinned, vj_sym) == 0) {
@@ -5727,10 +5918,10 @@ static int run_selftest(void) {
     /* Rollback symlink/payload pre-check hardening selftest */
     int r_rollback_hardening = -1;
     if (r_pack == 0) {
-        char rb_store[PATH_MAX], rb_outside[PATH_MAX], rb_outside_payload[PATH_MAX];
-        char rb_active_payload[PATH_MAX], rb_prev_link[PATH_MAX], rb_prev_dir[PATH_MAX];
-        char rb_sym_slot[PATH_MAX], rb_sym_target[PATH_MAX];
-        char rb_orig_prev[PATH_MAX], rb_orig_slot_dir[PATH_MAX], rb_orig_payload[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: rb_store, rb_outside, rb_outside_payload */
+        /* heap-backed PATH_MAX buffers: rb_active_payload, rb_prev_link, rb_prev_dir */
+        /* heap-backed PATH_MAX buffers: rb_sym_slot, rb_sym_target */
+        /* heap-backed PATH_MAX buffers: rb_orig_prev, rb_orig_slot_dir, rb_orig_payload */
         if (snprintf(rb_store, sizeof(rb_store), "%s/rb_hard_store", tmp_dir) < (int)sizeof(rb_store) &&
             snprintf(rb_outside, sizeof(rb_outside), "%s/rb_outside", tmp_dir) < (int)sizeof(rb_outside) &&
             snprintf(rb_outside_payload, sizeof(rb_outside_payload), "%s/rb_outside/payload.bin", tmp_dir) < (int)sizeof(rb_outside_payload) &&
@@ -5825,7 +6016,7 @@ static int run_selftest(void) {
             }
         }
 
-        char sym_priv[PATH_MAX], loose_priv[PATH_MAX], pkg_hygiene[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: sym_priv, loose_priv, pkg_hygiene */
         if (ok_memzero &&
             snprintf(sym_priv, sizeof(sym_priv), "%s/sym_priv.key", tmp_dir) < (int)sizeof(sym_priv) &&
             snprintf(loose_priv, sizeof(loose_priv), "%s/loose_priv.key", tmp_dir) < (int)sizeof(loose_priv) &&
@@ -5884,8 +6075,8 @@ static int run_selftest(void) {
             "XOAflCQp7c1RUZ5eBv9BxY0xN4Uzgr4NXxs8h1nxuDUk9Q78XR7TxdvK6FYq4wC1\n"
             "xJItFs2tJiy3s2Wepvpl6aNX5R0WFzS6m67balwPsiI9URezEg==\n"
             "-----END CERTIFICATE-----\n";
-        char ic_pem[PATH_MAX], ic_der[PATH_MAX], ic_ssh[PATH_MAX], ic_sym[PATH_MAX], ic_bad[PATH_MAX];
-        uint8_t der_bytes[KIRA_X509_MAX_DER_SIZE];
+        /* heap-backed PATH_MAX buffers: ic_pem, ic_der, ic_ssh, ic_sym, ic_bad */
+        /* heap-backed der_bytes */
         size_t der_len = 0U;
         uint8_t ssh_wire[2048];
         size_t ssh_wire_len = 0U;
@@ -6002,8 +6193,8 @@ static int run_selftest(void) {
      * & cas_enable_fsverity (EOPNOTSUPP-tolerant) selftest */
     int r_verity_exchange = -1;
     {
-        char vx_dir[PATH_MAX];
-        char vx_blob[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: vx_dir */
+        /* heap-backed PATH_MAX buffers: vx_blob */
         if (snprintf(vx_dir, sizeof(vx_dir), "%s/verity_exchange", tmp_dir) < (int)sizeof(vx_dir) &&
             snprintf(vx_blob, sizeof(vx_blob), "%s/verity_exchange/cas_blob.bin", tmp_dir) < (int)sizeof(vx_blob) &&
             mkdir_p(vx_dir, 0755) == 0) {
@@ -6105,7 +6296,7 @@ static int run_selftest(void) {
         size_t rb_len = 0U;
         int rej_rel_man = (read_bounded_manifest_file("../evil.json", &rb_buf, &rb_len) != 0);
 
-        char sym_payload[PATH_MAX], sym_out[PATH_MAX];
+        /* heap-backed PATH_MAX buffers: sym_payload, sym_out */
         int rej_pack_sym = 0;
         if (snprintf(sym_payload, sizeof(sym_payload), "%s/sym_payload.bin", tmp_dir) < (int)sizeof(sym_payload) &&
             snprintf(sym_out, sizeof(sym_out), "%s/sym_out.kira", tmp_dir) < (int)sizeof(sym_out) &&
@@ -6144,8 +6335,8 @@ static int run_selftest(void) {
         r_cleanup == 0 && r_seccomp == 0 && r_txpkg == 0 && r_net_iso == 0 && r_reloccas == 0) {
         printf("[kira-pkg] LIVE Linux kernel seccomp-BPF sandbox enforced (ptrace -> EPERM)\n");
         printf("[kira-pkg] SELFTEST PASS (v2 SHA-256 + Ed25519 keygen/pin/pack/verify/verify-json/info + atomic A/B install/list/rollback/gc/remove/audit/audit-store/list-keys/export-manifest/verify-manifest/diff-manifest + PKG-W8-1/AI-W10-2 + rollback symlink/payload pre-check + signing key hygiene + RFC-W21-T3-B fs-verity/RENAME_EXCHANGE + relpath/O_NOFOLLOW hardening + header/payload/trailing tamper rejection + live seccomp-BPF + W24-T1 TXPKG+NETISO)\n");
-    if (kira_pkg_w39_selftest() != 0) { return 1; }
-        return 0;
+    if (kira_pkg_w39_selftest() != 0) { { sp_rc = 1; goto sp_out; } }
+        { sp_rc = 0; goto sp_out; }
     }
 
     fprintf(stderr,
@@ -6155,7 +6346,102 @@ static int run_selftest(void) {
             r_pack, r_verify, r_info, r_install_v1, r_install_v2, r_list, r_rollback,
             r_keygen, r_pin_match, r_pin_mismatch, r_gc, r_remove,
             r_hdr_tamper, r_payload_tamper, r_trailing_tamper, r_depth_cap, r_flock, r_audit, r_manifest, r_verify_manifest, r_diff_manifest, r_pkg_w8_1, r_audit_store, r_list_keys, r_verify_json, r_rollback_hardening, r_key_hygiene, r_inspect_cert, r_verity_exchange, r_relpath_hardening, r_cleanup, r_seccomp, r_txpkg, r_net_iso);
-    return 1;
+    { sp_rc = 1; goto sp_out; }
+sp_out:
+    #undef in_v1
+    #undef in_v2
+    #undef pkg_v1
+    #undef pkg_v2
+    #undef pkg_tamper
+    #undef pkg_pinned
+    #undef store_root
+    #undef active_payload
+    #undef active_link
+    #undef prev_link
+    #undef keys_a_dir
+    #undef keys_b_dir
+    #undef key_a_priv
+    #undef key_a_pub
+    #undef key_b_pub
+    #undef keys_sym_dir
+    #undef sym_victim
+    #undef sym_key
+    #undef keys_loose_dir
+    #undef keys_sym_target
+    #undef keys_sym_outdir
+    #undef sym_read_pub
+    #undef gc_outside
+    #undef gc_sentinel
+    #undef sym_app_entry
+    #undef sym_slot_entry
+    #undef stale_nested_dir
+    #undef stale_nested_link
+    #undef sym_store_root
+    #undef sym_slots_root
+    #undef deep_root
+    #undef lpath
+    #undef audit_root
+    #undef audit_escape
+    #undef audit_stray
+    #undef audit_payload
+    #undef audit_bad_id
+    #undef audit_cross_active
+    #undef audit_cross_prev
+    #undef audit_active_link
+    #undef audit_active_target
+    #undef manifest_empty
+    #undef manifest_root
+    #undef manifest_escape
+    #undef vm_root
+    #undef vm_manifest
+    #undef vm_payload
+    #undef pkg_extra
+    #undef vm_missing_path
+    #undef dm_old
+    #undef dm_new
+    #undef dm_bad
+    #undef as_root
+    #undef as_sym
+    #undef as_empty
+    #undef as_payload
+    #undef as_sha
+    #undef as_cas_obj
+    #undef as_cas_sym
+    #undef lk_root
+    #undef lk_keys
+    #undef lk_sym_root
+    #undef lk_sym_keys
+    #undef lk_sym_pub
+    #undef lk_empty
+    #undef lk_mkp_sym
+    #undef lk_mkp_sub
+    #undef vj_sym
+    #undef rb_store
+    #undef rb_outside
+    #undef rb_outside_payload
+    #undef rb_active_payload
+    #undef rb_prev_link
+    #undef rb_prev_dir
+    #undef rb_sym_slot
+    #undef rb_sym_target
+    #undef rb_orig_prev
+    #undef rb_orig_slot_dir
+    #undef rb_orig_payload
+    #undef sym_priv
+    #undef loose_priv
+    #undef pkg_hygiene
+    #undef ic_pem
+    #undef ic_der
+    #undef ic_ssh
+    #undef ic_sym
+    #undef ic_bad
+    #undef vx_dir
+    #undef vx_blob
+    #undef sym_payload
+    #undef sym_out
+    #undef der_bytes
+    free(sp);
+    return sp_rc;
 }
 
 #define KIRA_NET_MANIFEST_MAX_BYTES 16384U

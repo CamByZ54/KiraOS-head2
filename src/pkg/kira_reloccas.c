@@ -8,6 +8,7 @@
 #include "kira_crypto.h"
 #include "kira_lz4.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define KIRA_RCAS_VERSION    1U
@@ -137,8 +138,13 @@ int kira_rcas_encode_frame(const uint8_t *base, size_t base_len,
         return -1;
     }
 
-    uint8_t base_work[KIRA_RCAS_FRAME_SZ];
-    uint8_t target_work[KIRA_RCAS_FRAME_SZ];
+    uint8_t *base_work = (uint8_t *)calloc(1U, KIRA_RCAS_FRAME_SZ);
+    uint8_t *target_work = (uint8_t *)calloc(1U, KIRA_RCAS_FRAME_SZ);
+    if (!base_work || !target_work) {
+        free(base_work);
+        free(target_work);
+        return -2;
+    }
 
     if (base_len > 0U) {
         memcpy(base_work, base, base_len);
@@ -165,6 +171,8 @@ int kira_rcas_encode_frame(const uint8_t *base, size_t base_len,
     size_t lz4_len = 0U;
     int rc = kira_lz4_compress(target_work, target_len,
                                out_delta, out_cap, &lz4_len);
+    free(base_work);
+    free(target_work);
     if (rc != KIRA_LZ4_OK || lz4_len == 0U || lz4_len > UINT32_MAX) {
         return (rc != KIRA_LZ4_OK) ? rc : -2;
     }
@@ -217,7 +225,13 @@ int kira_rcas_apply_frame(const uint8_t *base, size_t base_len,
         return -7;
     }
 
-    uint8_t work[KIRA_RCAS_FRAME_SZ];
+    uint8_t *work = (uint8_t *)calloc(1U, KIRA_RCAS_FRAME_SZ);
+    uint8_t *base_work = (uint8_t *)calloc(1U, KIRA_RCAS_FRAME_SZ);
+    if (!work || !base_work) {
+        free(work);
+        free(base_work);
+        return -8;
+    }
     size_t dec_len = 0U;
     int rc = kira_lz4_decompress_bounded(delta, delta_len,
                                          work, (size_t)hdr->target_size,
@@ -225,13 +239,16 @@ int kira_rcas_apply_frame(const uint8_t *base, size_t base_len,
                                          KIRA_RCAS_MAX_EXPANSION,
                                          &dec_len);
     if (rc != KIRA_LZ4_OK) {
+        free(work);
+        free(base_work);
         return rc;
     }
     if (dec_len != (size_t)hdr->target_size) {
+        free(work);
+        free(base_work);
         return -8;
     }
 
-    uint8_t base_work[KIRA_RCAS_FRAME_SZ];
     if (base_len > 0U) {
         memcpy(base_work, base, base_len);
         if ((hdr->flags & KIRA_RCAS_FLAG_BCJ_X86) != 0U) {
@@ -252,10 +269,14 @@ int kira_rcas_apply_frame(const uint8_t *base, size_t base_len,
     kira_rcas_merkle_4k(work, dec_len, actual_merkle);
     if (kira_ct_memcmp(actual_merkle, hdr->target_merkle,
                        KIRA_SHA256_DIGEST_SIZE) != 0) {
+        free(work);
+        free(base_work);
         return -9;
     }
 
     memcpy(out_target, work, dec_len);
+    free(work);
+    free(base_work);
     return 0;
 }
 
@@ -292,16 +313,29 @@ int kira_rcas_selftest(void)
         return -12;
     }
 
-    uint8_t base[12305];
-    uint8_t target[12305];
-    uint8_t recovered[12305];
-    uint8_t delta[KIRA_RCAS_FRAME_SZ + 1024U];
-    for (size_t i = 0U; i < sizeof(base); i++) {
+    typedef struct {
+        uint8_t base[12305];
+        uint8_t target[12305];
+        uint8_t recovered[12305];
+        uint8_t delta[KIRA_RCAS_FRAME_SZ + 1024U];
+        uint8_t bomb_frame[KIRA_RCAS_FRAME_SZ];
+        uint8_t bomb_out[KIRA_RCAS_FRAME_SZ];
+    } rcas_st_ws_t;
+    rcas_st_ws_t *ws = (rcas_st_ws_t *)calloc(1U, sizeof(*ws));
+    if (!ws) {
+        return -99;
+    }
+    uint8_t *base = ws->base;
+    uint8_t *target = ws->target;
+    uint8_t *recovered = ws->recovered;
+    uint8_t *delta = ws->delta;
+    int rc = 0;
+    for (size_t i = 0U; i < sizeof(ws->base); i++) {
         base[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
         target[i] = base[i];
     }
     /* Embed x86-64 CALL/JMP instructions and realistic diffs */
-    for (size_t i = 0U; i + 5U <= sizeof(base); i += 32U) {
+    for (size_t i = 0U; i + 5U <= sizeof(ws->base); i += 32U) {
         uint32_t abs_target = 0x00020000U + (uint32_t)((i / 32U) & 7U) * 64U;
         base[i] = (i & 32U) ? 0xE9U : 0xE8U;
         rcas_wr32_le(base + i + 1U, abs_target - (uint32_t)(i + 5U));
@@ -312,65 +346,67 @@ int kira_rcas_selftest(void)
         target[1000U + i] ^= (uint8_t)(0xA5U ^ (uint8_t)i);
     }
 
-    kira_rcas_merkle_4k(target, sizeof(target), m_odd1);
+    kira_rcas_merkle_4k(target, sizeof(ws->target), m_odd1);
     target[8193] ^= 0x01U;
-    kira_rcas_merkle_4k(target, sizeof(target), m_odd2);
+    kira_rcas_merkle_4k(target, sizeof(ws->target), m_odd2);
     target[8193] ^= 0x01U;
     if (kira_ct_memcmp(m_odd1, m_odd2, 32U) == 0) {
-        return -13;
+        { rc = -13; goto out; }
     }
 
     /* 3. Frame encode + apply round-trip (BCJ enabled) */
     kira_rcas_frame_hdr_t hdr;
-    if (kira_rcas_encode_frame(base, sizeof(base), target, sizeof(target),
-                               42ULL, true, &hdr, delta, sizeof(delta)) != 0) {
-        return -14;
+    if (kira_rcas_encode_frame(base, sizeof(ws->base), target, sizeof(ws->target),
+                               42ULL, true, &hdr, delta, sizeof(ws->delta)) != 0) {
+        { rc = -14; goto out; }
     }
-    if (kira_rcas_apply_frame(base, sizeof(base), &hdr, delta,
+    if (kira_rcas_apply_frame(base, sizeof(ws->base), &hdr, delta,
                               hdr.delta_lz4_len, 42ULL,
-                              recovered, sizeof(recovered)) != 0) {
-        return -15;
+                              recovered, sizeof(ws->recovered)) != 0) {
+        { rc = -15; goto out; }
     }
-    if (memcmp(recovered, target, sizeof(target)) != 0) {
-        return -16;
+    if (memcmp(recovered, target, sizeof(ws->target)) != 0) {
+        { rc = -16; goto out; }
     }
 
     /* 4. Anti-rollback, base-mismatch, and Merkle-tamper rejection */
-    if (kira_rcas_apply_frame(base, sizeof(base), &hdr, delta,
+    if (kira_rcas_apply_frame(base, sizeof(ws->base), &hdr, delta,
                               hdr.delta_lz4_len, 43ULL,
-                              recovered, sizeof(recovered)) == 0) {
-        return -17;
+                              recovered, sizeof(ws->recovered)) == 0) {
+        { rc = -17; goto out; }
     }
     base[0] ^= 0xFFU;
-    if (kira_rcas_apply_frame(base, sizeof(base), &hdr, delta,
+    if (kira_rcas_apply_frame(base, sizeof(ws->base), &hdr, delta,
                               hdr.delta_lz4_len, 42ULL,
-                              recovered, sizeof(recovered)) == 0) {
-        return -18;
+                              recovered, sizeof(ws->recovered)) == 0) {
+        { rc = -18; goto out; }
     }
     base[0] ^= 0xFFU;
     hdr.target_merkle[0] ^= 0x01U;
-    if (kira_rcas_apply_frame(base, sizeof(base), &hdr, delta,
+    if (kira_rcas_apply_frame(base, sizeof(ws->base), &hdr, delta,
                               hdr.delta_lz4_len, 42ULL,
-                              recovered, sizeof(recovered)) == 0) {
-        return -19;
+                              recovered, sizeof(ws->recovered)) == 0) {
+        { rc = -19; goto out; }
     }
 
     /* 5. Delta-bomb (>64x expansion) rejection */
-    uint8_t bomb_frame[KIRA_RCAS_FRAME_SZ];
-    uint8_t bomb_out[KIRA_RCAS_FRAME_SZ];
-    memset(bomb_frame, 0, sizeof(bomb_frame));
+    uint8_t *bomb_frame = ws->bomb_frame;
+    uint8_t *bomb_out = ws->bomb_out;
+    memset(bomb_frame, 0, sizeof(ws->bomb_frame));
     kira_rcas_frame_hdr_t bomb_hdr;
-    if (kira_rcas_encode_frame(bomb_frame, sizeof(bomb_frame),
-                               bomb_frame, sizeof(bomb_frame),
+    if (kira_rcas_encode_frame(bomb_frame, sizeof(ws->bomb_frame),
+                               bomb_frame, sizeof(ws->bomb_frame),
                                1ULL, false, &bomb_hdr,
-                               delta, sizeof(delta)) != 0) {
-        return -20;
+                               delta, sizeof(ws->delta)) != 0) {
+        { rc = -20; goto out; }
     }
-    if (kira_rcas_apply_frame(bomb_frame, sizeof(bomb_frame),
+    if (kira_rcas_apply_frame(bomb_frame, sizeof(ws->bomb_frame),
                               &bomb_hdr, delta, bomb_hdr.delta_lz4_len,
-                              1ULL, bomb_out, sizeof(bomb_out)) != KIRA_LZ4_ERR_BOMB) {
-        return -21;
+                              1ULL, bomb_out, sizeof(ws->bomb_out)) != KIRA_LZ4_ERR_BOMB) {
+        { rc = -21; goto out; }
     }
 
-    return 0;
+out:
+    free(ws);
+    return rc;
 }
