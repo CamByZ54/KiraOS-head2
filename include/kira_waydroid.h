@@ -520,4 +520,62 @@ int kira_w47_gpufence_signal(kira_w47_gpufence_timeline_t *tl,
 
 int kira_w47_waydroid_gpufence_selftest(void);
 
+
+/* -------------------------------------------------------------------------
+ * Wave 49 N220: Kira-Android16-PrivacySandbox-WorkProfile (0 B .bss)
+ * ------------------------------------------------------------------------- */
+#define KIRA_ANDROID_PROFILE_MAX_SLOTS    8U
+#define KIRA_ANDROID_PROFILE_UID_STRIDE   200000U
+#define KIRA_ANDROID_PROFILE_MLS_CAT_BASE 100U
+
+typedef enum {
+    KIRA_ANDROID_PROFILE_PERSONAL = 0,
+    KIRA_ANDROID_PROFILE_WORK     = 1,
+    KIRA_ANDROID_PROFILE_PRIVATE  = 2
+} kira_android_profile_kind_t;
+
+typedef enum {
+    KIRA_ANDROID_IPC_BINDER    = (1U << 0),
+    KIRA_ANDROID_IPC_INTENT    = (1U << 1),
+    KIRA_ANDROID_IPC_CLIPBOARD = (1U << 2),
+    KIRA_ANDROID_IPC_LOOPBACK  = (1U << 3),
+    KIRA_ANDROID_IPC_ALL_MASK  = 0x0FU
+} kira_android_ipc_kind_t;
+
+typedef enum {
+    KIRA_ANDROID_EVICT_CLIPBOARD     = (1U << 0),
+    KIRA_ANDROID_EVICT_NOTIFS        = (1U << 1),
+    KIRA_ANDROID_EVICT_SURFACES      = (1U << 2),
+    KIRA_ANDROID_EVICT_CGROUP_FREEZE = (1U << 3),
+    KIRA_ANDROID_EVICT_CE_KEY        = (1U << 4)
+} kira_android_evict_flag_t;
+
+typedef struct kira_android_profile {
+    uint32_t                    slot;
+    kira_android_profile_kind_t kind;
+    uint32_t                    host_uid_base;
+    uint32_t                    uid_stride;
+    uint16_t                    mls_cat;
+    bool                        locked;
+    bool                        private_binderfs;
+    bool                        isolated_netns;
+    bool                        forbid_shared_bind;
+    uint32_t                    allowed_same_ipc;
+    uint32_t                    allowed_cross_ipc;
+} kira_android_profile_t;
+
+int kira_android_profile_init(kira_android_profile_t *prof,
+                              uint32_t slot,
+                              kira_android_profile_kind_t kind);
+
+bool kira_android_profile_ipc_allowed(const kira_android_profile_t *src,
+                                      const kira_android_profile_t *dst,
+                                      uint32_t ipc_kind);
+
+int kira_android_profile_set_locked(kira_android_profile_t *prof,
+                                    bool locked,
+                                    uint32_t *evict_flags_out);
+
+int kira_w48_android_profile_selftest(void);
+
 #endif /* KIRA_WAYDROID_H */

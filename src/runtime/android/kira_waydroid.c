@@ -2660,3 +2660,193 @@ int kira_w47_waydroid_gpufence_selftest(void) {
 
     return 0;
 }
+
+/* -------------------------------------------------------------------------
+ * Wave 49 N220: Kira-Android16-PrivacySandbox-WorkProfile (0 B .bss)
+ * ------------------------------------------------------------------------- */
+static bool wd_android_profile_valid(const kira_android_profile_t *p) {
+    if (!p || p->slot >= KIRA_ANDROID_PROFILE_MAX_SLOTS) {
+        return false;
+    }
+    if (p->kind < KIRA_ANDROID_PROFILE_PERSONAL ||
+        p->kind > KIRA_ANDROID_PROFILE_PRIVATE) {
+        return false;
+    }
+    if (p->uid_stride != KIRA_ANDROID_PROFILE_UID_STRIDE ||
+        p->host_uid_base != KIRA_ANDROID_PROFILE_UID_STRIDE * (p->slot + 1U) ||
+        p->mls_cat != (uint16_t)(KIRA_ANDROID_PROFILE_MLS_CAT_BASE + p->slot)) {
+        return false;
+    }
+    return p->private_binderfs && p->isolated_netns && p->forbid_shared_bind;
+}
+
+int kira_android_profile_init(kira_android_profile_t *prof,
+                              uint32_t slot,
+                              kira_android_profile_kind_t kind) {
+    if (!prof || slot >= KIRA_ANDROID_PROFILE_MAX_SLOTS ||
+        kind < KIRA_ANDROID_PROFILE_PERSONAL ||
+        kind > KIRA_ANDROID_PROFILE_PRIVATE) {
+        return -EINVAL;
+    }
+    memset(prof, 0, sizeof(*prof));
+    prof->slot               = slot;
+    prof->kind               = kind;
+    prof->host_uid_base      = KIRA_ANDROID_PROFILE_UID_STRIDE * (slot + 1U);
+    prof->uid_stride         = KIRA_ANDROID_PROFILE_UID_STRIDE;
+    prof->mls_cat            = (uint16_t)(KIRA_ANDROID_PROFILE_MLS_CAT_BASE + slot);
+    prof->locked             = false;
+    prof->private_binderfs   = true;
+    prof->isolated_netns     = true;
+    prof->forbid_shared_bind = true;
+    prof->allowed_same_ipc   = KIRA_ANDROID_IPC_ALL_MASK;
+    prof->allowed_cross_ipc  = 0U;
+    return 0;
+}
+
+bool kira_android_profile_ipc_allowed(const kira_android_profile_t *src,
+                                      const kira_android_profile_t *dst,
+                                      uint32_t ipc_kind) {
+    if (!wd_android_profile_valid(src) || !wd_android_profile_valid(dst)) {
+        return false;
+    }
+    if (ipc_kind == 0U || (ipc_kind & ~KIRA_ANDROID_IPC_ALL_MASK) != 0U) {
+        return false;
+    }
+    if (src->locked || dst->locked) {
+        return false;
+    }
+    if (src->slot == dst->slot) {
+        return (ipc_kind & src->allowed_same_ipc) == ipc_kind;
+    }
+    if ((ipc_kind & (KIRA_ANDROID_IPC_BINDER |
+                     KIRA_ANDROID_IPC_CLIPBOARD |
+                     KIRA_ANDROID_IPC_LOOPBACK)) != 0U) {
+        return false;
+    }
+    if (src->kind == KIRA_ANDROID_PROFILE_PRIVATE ||
+        dst->kind == KIRA_ANDROID_PROFILE_PRIVATE) {
+        return false;
+    }
+    return (ipc_kind & src->allowed_cross_ipc & dst->allowed_cross_ipc) == ipc_kind;
+}
+
+int kira_android_profile_set_locked(kira_android_profile_t *prof,
+                                    bool locked,
+                                    uint32_t *evict_flags_out) {
+    uint32_t flags = 0U;
+
+    if (evict_flags_out) {
+        *evict_flags_out = 0U;
+    }
+    if (!wd_android_profile_valid(prof)) {
+        return -EINVAL;
+    }
+
+    prof->locked = locked;
+    if (locked) {
+        flags = KIRA_ANDROID_EVICT_CLIPBOARD |
+                KIRA_ANDROID_EVICT_NOTIFS |
+                KIRA_ANDROID_EVICT_SURFACES |
+                KIRA_ANDROID_EVICT_CGROUP_FREEZE;
+        if (prof->kind == KIRA_ANDROID_PROFILE_PRIVATE) {
+            flags |= KIRA_ANDROID_EVICT_CE_KEY;
+        }
+    }
+    if (evict_flags_out) {
+        *evict_flags_out = flags;
+    }
+    return 0;
+}
+
+int kira_w48_android_profile_selftest(void) {
+    kira_android_profile_t personal;
+    kira_android_profile_t priv;
+    kira_android_profile_t work;
+    kira_android_profile_t uninit;
+    uint32_t evict = 0xFFFFFFFFU;
+    uint32_t expected_priv_evict;
+
+    if (kira_android_profile_init(NULL, 0U, KIRA_ANDROID_PROFILE_PERSONAL) != -EINVAL ||
+        kira_android_profile_init(&personal, KIRA_ANDROID_PROFILE_MAX_SLOTS,
+                                  KIRA_ANDROID_PROFILE_PERSONAL) != -EINVAL ||
+        kira_android_profile_init(&personal, 0U, (kira_android_profile_kind_t)99) != -EINVAL) {
+        return -1;
+    }
+
+    memset(&uninit, 0, sizeof(uninit));
+    if (kira_android_profile_set_locked(&uninit, true, &evict) != -EINVAL ||
+        evict != 0U ||
+        kira_android_profile_ipc_allowed(&uninit, &uninit, KIRA_ANDROID_IPC_BINDER)) {
+        return -1;
+    }
+
+    if (kira_android_profile_init(&personal, 0U, KIRA_ANDROID_PROFILE_PERSONAL) != 0 ||
+        kira_android_profile_init(&priv, 1U, KIRA_ANDROID_PROFILE_PRIVATE) != 0 ||
+        kira_android_profile_init(&work, 7U, KIRA_ANDROID_PROFILE_WORK) != 0) {
+        return -1;
+    }
+    if (personal.host_uid_base != 200000U || personal.mls_cat != 100U ||
+        priv.host_uid_base != 400000U || priv.mls_cat != 101U ||
+        work.host_uid_base != 1600000U || work.mls_cat != 107U ||
+        (personal.host_uid_base + personal.uid_stride) > priv.host_uid_base ||
+        (priv.host_uid_base + priv.uid_stride) > work.host_uid_base) {
+        return -1;
+    }
+
+    uninit = personal;
+    uninit.private_binderfs = false;
+    if (kira_android_profile_ipc_allowed(&uninit, &uninit, KIRA_ANDROID_IPC_BINDER) ||
+        kira_android_profile_set_locked(&uninit, true, &evict) != -EINVAL) {
+        return -1;
+    }
+
+    if (!kira_android_profile_ipc_allowed(&priv, &priv, KIRA_ANDROID_IPC_BINDER) ||
+        !kira_android_profile_ipc_allowed(&priv, &priv, KIRA_ANDROID_IPC_LOOPBACK) ||
+        kira_android_profile_ipc_allowed(&priv, &priv, 0U) ||
+        kira_android_profile_ipc_allowed(&priv, &priv, 0x10U)) {
+        return -1;
+    }
+
+    personal.allowed_cross_ipc = KIRA_ANDROID_IPC_ALL_MASK;
+    priv.allowed_cross_ipc     = KIRA_ANDROID_IPC_ALL_MASK;
+    work.allowed_cross_ipc     = KIRA_ANDROID_IPC_ALL_MASK;
+    if (kira_android_profile_ipc_allowed(&personal, &priv, KIRA_ANDROID_IPC_BINDER) ||
+        kira_android_profile_ipc_allowed(&personal, &priv, KIRA_ANDROID_IPC_CLIPBOARD) ||
+        kira_android_profile_ipc_allowed(&personal, &priv, KIRA_ANDROID_IPC_LOOPBACK) ||
+        kira_android_profile_ipc_allowed(&personal, &priv, KIRA_ANDROID_IPC_INTENT) ||
+        kira_android_profile_ipc_allowed(&personal, &work, KIRA_ANDROID_IPC_BINDER) ||
+        kira_android_profile_ipc_allowed(&personal, &work, KIRA_ANDROID_IPC_LOOPBACK) ||
+        kira_android_profile_ipc_allowed(&personal, &work,
+                                         KIRA_ANDROID_IPC_INTENT | KIRA_ANDROID_IPC_CLIPBOARD) ||
+        !kira_android_profile_ipc_allowed(&personal, &work, KIRA_ANDROID_IPC_INTENT)) {
+        return -1;
+    }
+
+    expected_priv_evict = KIRA_ANDROID_EVICT_CLIPBOARD |
+                          KIRA_ANDROID_EVICT_NOTIFS |
+                          KIRA_ANDROID_EVICT_SURFACES |
+                          KIRA_ANDROID_EVICT_CGROUP_FREEZE |
+                          KIRA_ANDROID_EVICT_CE_KEY;
+    if (kira_android_profile_set_locked(&priv, true, &evict) != 0 ||
+        evict != expected_priv_evict || !priv.locked) {
+        return -1;
+    }
+    if (kira_android_profile_ipc_allowed(&priv, &priv, KIRA_ANDROID_IPC_BINDER) ||
+        kira_android_profile_ipc_allowed(&priv, &priv, KIRA_ANDROID_IPC_INTENT)) {
+        return -1;
+    }
+
+    if (kira_android_profile_set_locked(&work, true, &evict) != 0 ||
+        (evict & KIRA_ANDROID_EVICT_CE_KEY) != 0U ||
+        evict != (expected_priv_evict & ~KIRA_ANDROID_EVICT_CE_KEY)) {
+        return -1;
+    }
+
+    if (kira_android_profile_set_locked(&priv, false, &evict) != 0 ||
+        evict != 0U || priv.locked ||
+        !kira_android_profile_ipc_allowed(&priv, &priv, KIRA_ANDROID_IPC_BINDER)) {
+        return -1;
+    }
+
+    return 0;
+}
