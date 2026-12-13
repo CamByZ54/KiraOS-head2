@@ -17,14 +17,19 @@
   const THEMES = Object.freeze([
     Object.freeze({ id: 'dark', label: 'Dark', title: 'Silk Aurora Dark' }),
     Object.freeze({ id: 'light', label: 'Light', title: 'Daylight Glass' }),
+    Object.freeze({ id: 'colorful', label: 'Colorful', title: 'Chroma Prism' }),
     Object.freeze({ id: 'oled', label: 'OLED', title: 'OLED Midnight' }),
   ]);
 
-  const MODES = Object.freeze(['dark', 'light', 'oled', 'auto']);
+  const MODES = Object.freeze(['dark', 'light', 'colorful', 'oled', 'auto']);
 
   const MODE_ALIASES = Object.freeze({
     daylight: 'light',
     'daylight-glass': 'light',
+    vibrant: 'colorful',
+    chroma: 'colorful',
+    'chroma-prism': 'colorful',
+    prism: 'colorful',
     midnight: 'oled',
     obsidian: 'dark',
     aurora: 'dark',
@@ -129,14 +134,20 @@
   }
 
   function resolveEffectiveTheme(mode) {
-    if (mode === 'light' || mode === 'dark' || mode === 'oled') return mode;
+    if (mode === 'light' || mode === 'dark' || mode === 'colorful' || mode === 'oled') return mode;
     if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
       return 'light';
     }
     return 'dark';
   }
 
-  let currentMode = normalizeMode(safeGet(STORAGE.mode, 'dark')) || 'dark';
+  const bootRequestedMode =
+    normalizeMode(typeof window !== 'undefined' ? window.__KIRA_THEME : null) ||
+    normalizeMode(typeof document !== 'undefined' && document.documentElement
+      ? document.documentElement.getAttribute('data-theme')
+      : null);
+
+  let currentMode = bootRequestedMode || normalizeMode(safeGet(STORAGE.mode, 'dark')) || 'dark';
   let currentAccent = normalizeAccent(safeGet(STORAGE.accent, 'cyan')) || 'cyan';
 
   const savedEco = safeGet(STORAGE.eco2g, null);

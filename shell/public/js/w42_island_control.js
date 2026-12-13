@@ -1817,13 +1817,13 @@
     }
 
     function setThemeMode(modeId, { syncEngine = true } = {}) {
-      const resolved = THEME_MODES.some((t) => t.id === modeId) ? modeId : 'dark';
+      const resolved = (modeId === 'colorful' || THEME_MODES.some((t) => t.id === modeId)) ? modeId : 'dark';
       state.theme = resolved;
       safeStorageSet('kira.cc.theme', resolved);
 
       const kt = getKiraThemeApi();
       if (syncEngine && kt && typeof kt.setMode === 'function') {
-        kt.setMode(resolved === 'light' ? 'light' : 'dark');
+        kt.setMode(resolved === 'light' ? 'light' : resolved === 'colorful' ? 'colorful' : 'dark');
       }
 
       document.documentElement.dataset.theme = resolved;

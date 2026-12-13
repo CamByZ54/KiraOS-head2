@@ -588,12 +588,13 @@ const TOPBAR_MENUS = [
   { id: 'kiraai', label: 'KiraAI', appId: 'ai' },
 ];
 
-const THEME_CYCLE = ['aurora', 'obsidian', 'cobalt', 'daylight'];
+const THEME_CYCLE = ['aurora', 'obsidian', 'cobalt', 'daylight', 'colorful'];
 const THEME_META = {
   aurora: { label: 'Aurora', swatch: 'linear-gradient(135deg, #38bdf8, #818cf8)' },
   obsidian: { label: 'Obsidian', swatch: 'linear-gradient(135deg, #52525b, #18181b)' },
   cobalt: { label: 'Cobalt', swatch: 'linear-gradient(135deg, #60a5fa, #1d4ed8)' },
   daylight: { label: 'Daylight', swatch: 'linear-gradient(135deg, #f8fafc, #93c5fd)' },
+  colorful: { label: 'Chroma', swatch: 'linear-gradient(135deg, #ff6b9d, #8b5cf6, #14b8a6)' },
 };
 
 const PIPEWIRE_QUANTUM_PROFILES = Object.freeze([
@@ -5364,6 +5365,7 @@ export function initChrome({ wm, api, apps, initialData, containers } = {}) {
     if (raw === 'obsidian' || raw === 'obsidian-pro') return 'obsidian';
     if (raw === 'cobalt' || raw === 'cobalt-glass') return 'cobalt';
     if (raw === 'daylight' || raw === 'light' || raw === 'tahoe-daylight') return 'daylight';
+    if (raw === 'colorful' || raw === 'vibrant' || raw === 'chroma' || raw === 'chroma-prism') return 'colorful';
     return 'aurora';
   };
 

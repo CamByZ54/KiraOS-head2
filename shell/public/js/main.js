@@ -945,7 +945,21 @@ async function bootstrap() {
   )
     .trim()
     .toLowerCase();
-  if (requestedTheme === 'obsidian' || requestedTheme === 'cobalt') {
+  if (requestedTheme === 'light' || requestedTheme === 'daylight') {
+    document.documentElement.dataset.theme = 'light';
+    document.documentElement.dataset.accent = 'indigo';
+    if (window.KiraTheme && typeof window.KiraTheme.setTheme === 'function') {
+      window.KiraTheme.setTheme('light');
+      if (typeof window.KiraTheme.setAccent === 'function') window.KiraTheme.setAccent('indigo');
+    }
+  } else if (requestedTheme === 'colorful' || requestedTheme === 'vibrant') {
+    document.documentElement.dataset.theme = 'colorful';
+    document.documentElement.dataset.accent = 'rose';
+    if (window.KiraTheme && typeof window.KiraTheme.setTheme === 'function') {
+      window.KiraTheme.setTheme('colorful');
+      if (typeof window.KiraTheme.setAccent === 'function') window.KiraTheme.setAccent('rose');
+    }
+  } else if (requestedTheme === 'obsidian' || requestedTheme === 'cobalt') {
     document.documentElement.dataset.theme = requestedTheme;
   } else if (requestedTheme === 'aurora') {
     delete document.documentElement.dataset.theme;
