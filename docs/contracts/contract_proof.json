@@ -1,0 +1,26 @@
+{
+  "schema": "kiraos.contract_proof.v1",
+  "generated_utc": "2026-12-13T14:51:06Z",
+  "git_commit": "ffc4597",
+  "compiler_contract": {
+    "standard": "c11",
+    "fortify_source": 3,
+    "werror": true,
+    "wvla": true,
+    "relro": "FULL+BIND_NOW",
+    "src_mega_stack_frames_ge_64k": 0
+  },
+  "memory_contract": {
+    "artificial_4mib_cap": "REMOVED",
+    "hugepage_thp_header": "include/kira_hugepage.h",
+    "total_elf_bytes": 2412304,
+    "fleet_bss_bytes": 33832
+  },
+  "verification_evidence": {
+    "make_test_binaries_passed": 6,
+    "parser_fuzzer_inputs": 128000,
+    "secgate_pass": 236,
+    "secgate_fail": 0,
+    "replay_command": "/bin/bash scripts/kira-local-batch.sh"
+  }
+}

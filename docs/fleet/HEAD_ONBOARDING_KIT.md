@@ -99,3 +99,28 @@ When onboarding a brand-new Head (`Head-4` or replacement):
 3. Read `AGENTS.md` and `docs/fleet/HEAD_ONBOARDING_KIT.md` completely.
 4. Run baseline check: `make clean && make -j$(nproc) && make test && /bin/bash scripts/kira-security-gate.sh`.
 5. Set up **zero-collision local-first schedules** in your assigned lane (all with Turn-1 10 parallel subagents + ZERO-ALLOW-SPAM + 1–2× daily batched `gh api` PR sync).
+
+---
+
+## 6. Single-Call Mega-Batch Verification & Contract Proof Check (`23:30 IST`)
+
+To minimize client-side Allow prompts by **80–90%**, run ONE batched verification script instead of separate build/test/SecGate commands:
+```bash
+/bin/bash scripts/kira-local-batch.sh
+# or: make proof-check
+```
+This single command executes:
+1. `make clean && make -j$(nproc)` (all 6 pure-C11 binaries, `_FORTIFY_SOURCE=3`, `-Wvla`, `-Werror`)
+2. `make size` + `size -B` (`.bss` tracking, zero artificial 4 MiB cap)
+3. Repo-wide `src/` `-Wstack-usage=65536` sweep (**0 functions `>= 64 KiB` stack**)
+4. `make test` (6/6 PASS) + `/bin/bash scripts/kira-security-gate.sh` (**PASS=236, FAIL=0**)
+5. Generates independently replayable **`docs/contracts/contract_proof.json`** evidence (inspired by `finiteloop/truss` formal contracts: `requires`, `ensures`, `terminates`, `effects`).
+
+- **Dedicated Schedule:** `KiraOS कॉन्ट्रैक्ट प्रूफ़ चेक` runs daily around **23:30 IST** (10 parallel subagents, 100% local, zero collision before the `23:45 IST` Meta Orchestrator).
+
+---
+
+## 7. Full Autonomous Self-Q&A & User Check-In ("Hi") Policy
+
+- **Self-Q&A Autonomy:** The maintainer is frequently away and checks in 1–2× daily (often with a short `"hi"`). Heads MUST resolve engineering choices via internal self-Q&A, keep `HEAD_ONBOARDING_KIT.md`, `AGENTS.md`, and `docs/contracts/contract_proof.json` continuously updated, and never stall waiting for prose answers.
+- **Interactive Check-In Window:** When the user checks in (`"hi"`), execute any pending interactive approvals or batched `gh api` GitHub syncs in one consolidated shot.

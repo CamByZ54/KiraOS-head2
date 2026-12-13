@@ -87,3 +87,6 @@ help:
 	@echo "  make size         Print ELF section & total footprint summary"
 	@echo "  make audit-reachability  Audit live vs ghost-linked modules across all 6 binaries"
 	@echo "  make clean        Remove build artifacts"
+
+proof-check:
+	@/bin/bash $(CURDIR)/scripts/kira-local-batch.sh
