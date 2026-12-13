@@ -447,3 +447,76 @@ const char *kira_reloc_strerror(int err) {
     default:                         return "unknown relocation error";
     }
 }
+
+int kira_elf_apply_dt_relr(uint8_t *image,
+                           size_t image_size,
+                           uint64_t base_addr,
+                           const uint64_t *relr_entries,
+                           size_t relr_count,
+                           size_t *out_applied) {
+    uint64_t where = 0u;
+    size_t applied = 0u;
+    if (!image || image_size < 8u || (relr_count > 0u && !relr_entries)) {
+        return KIRA_RELOC_ERR_ARGS;
+    }
+    for (size_t i = 0u; i < relr_count; ++i) {
+        uint64_t entry = relr_entries[i];
+        if ((entry & 1ULL) == 0ULL) {
+            where = entry;
+            if (where > (uint64_t)(image_size - 8u) || (where & 7ULL) != 0ULL) {
+                return KIRA_RELOC_ERR_BOUNDS;
+            }
+            uint64_t val = kira_reloc_rd64_le(image + where);
+            val += base_addr;
+            kira_reloc_wr64_le(image + where, val);
+            where += 8ULL;
+            applied++;
+        } else {
+            if (where == 0u) {
+                return KIRA_RELOC_ERR_ARGS;
+            }
+            uint64_t bitmap = entry >> 1;
+            for (uint32_t bit = 0u; bit < 63u; ++bit) {
+                if ((bitmap & (1ULL << bit)) != 0ULL) {
+                    uint64_t off = where + ((uint64_t)bit * 8ULL);
+                    if (off > (uint64_t)(image_size - 8u)) {
+                        return KIRA_RELOC_ERR_BOUNDS;
+                    }
+                    uint64_t val = kira_reloc_rd64_le(image + off);
+                    val += base_addr;
+                    kira_reloc_wr64_le(image + off, val);
+                    applied++;
+                }
+            }
+            where += 63ULL * 8ULL;
+        }
+    }
+    if (out_applied) {
+        *out_applied = applied;
+    }
+    return KIRA_RELOC_OK;
+}
+
+int kira_reloc_dt_relr_selftest(void) {
+    uint8_t img[128];
+    memset(img, 0, sizeof(img));
+    kira_reloc_wr64_le(img + 16u, 0x100ULL);
+    kira_reloc_wr64_le(img + 24u, 0x200ULL);
+    kira_reloc_wr64_le(img + 40u, 0x300ULL);
+    const uint64_t relr[2] = { 16ULL, 0x1ULL | (1ULL << 1) | (1ULL << 3) };
+    size_t applied = 0u;
+    if (kira_elf_apply_dt_relr(img, sizeof(img), 0x400000ULL, relr, 2u, &applied) != KIRA_RELOC_OK) {
+        return -1;
+    }
+    if (applied != 3u ||
+        kira_reloc_rd64_le(img + 16u) != 0x400100ULL ||
+        kira_reloc_rd64_le(img + 24u) != 0x400200ULL ||
+        kira_reloc_rd64_le(img + 40u) != 0x400300ULL) {
+        return -2;
+    }
+    const uint64_t bad_relr[1] = { 124ULL };
+    if (kira_elf_apply_dt_relr(img, sizeof(img), 0x400000ULL, bad_relr, 1u, NULL) != KIRA_RELOC_ERR_BOUNDS) {
+        return -3;
+    }
+    return 0;
+}

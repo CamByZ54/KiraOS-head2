@@ -154,6 +154,15 @@ int kira_reloc_validate_table(size_t image_size,
 const char *kira_reloc_type_name(uint32_t type);
 const char *kira_reloc_strerror(int err);
 
+/* Apply ELF DT_RELR relative-relocation bitmaps cleanly with bounds checks. */
+int kira_elf_apply_dt_relr(uint8_t *image,
+                           size_t image_size,
+                           uint64_t base_addr,
+                           const uint64_t *relr_entries,
+                           size_t relr_count,
+                           size_t *out_applied);
+int kira_reloc_dt_relr_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif

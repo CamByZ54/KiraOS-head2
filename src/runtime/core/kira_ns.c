@@ -1646,3 +1646,82 @@ int kira_ns_mountark_w30_selftest(void) {
     }
     return 0;
 }
+
+void kira_ns_epoch_table_init(kira_ns_epoch_table_t *tbl, uint32_t global_seal_flags) {
+    if (!tbl) return;
+    memset(tbl, 0, sizeof(*tbl));
+    tbl->global_seal_flags = global_seal_flags;
+    for (uint32_t i = 0u; i < KIRA_NS_EPOCH_SLOTS; ++i) {
+        tbl->slots[i].gen_epoch = 1u;
+    }
+}
+
+int kira_ns_pin_symlink(kira_ns_epoch_table_t *tbl,
+                        uint32_t slot_idx,
+                        uint64_t path_hash,
+                        uint32_t seal_flags,
+                        bool is_local_shadow,
+                        kira_ns_cap_handle_t *out_cap) {
+    if (!tbl || !out_cap || slot_idx >= KIRA_NS_EPOCH_SLOTS || path_hash == 0u) {
+        return -EINVAL;
+    }
+    if (is_local_shadow && ((tbl->global_seal_flags | seal_flags) & KIRA_NS_SEAL_NO_SHADOW) != 0u) {
+        return KNS_ERR_SHADOW_BLOCKED;
+    }
+    tbl->slots[slot_idx].path_hash = path_hash;
+    tbl->slots[slot_idx].seal_flags = seal_flags;
+    tbl->slots[slot_idx].is_local_shadow = is_local_shadow;
+    tbl->slots[slot_idx].active = true;
+    *out_cap = ((uint64_t)tbl->slots[slot_idx].gen_epoch << 32) | (uint64_t)slot_idx;
+    return 0;
+}
+
+int kira_ns_resolve_pinned(const kira_ns_epoch_table_t *tbl,
+                           kira_ns_cap_handle_t cap,
+                           uint64_t *out_path_hash) {
+    uint32_t slot_idx = (uint32_t)(cap & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)(cap >> 32);
+    if (!tbl || !out_path_hash || slot_idx >= KIRA_NS_EPOCH_SLOTS) {
+        return -EINVAL;
+    }
+    if (!tbl->slots[slot_idx].active || tbl->slots[slot_idx].gen_epoch != gen) {
+        return KNS_ERR_STALE_LINK;
+    }
+    *out_path_hash = tbl->slots[slot_idx].path_hash;
+    return 0;
+}
+
+int kira_ns_bump_epoch(kira_ns_epoch_table_t *tbl, uint32_t slot_idx) {
+    if (!tbl || slot_idx >= KIRA_NS_EPOCH_SLOTS) {
+        return -EINVAL;
+    }
+    tbl->slots[slot_idx].gen_epoch++;
+    if (tbl->slots[slot_idx].gen_epoch == 0u) {
+        tbl->slots[slot_idx].gen_epoch = 1u;
+    }
+    tbl->slots[slot_idx].active = false;
+    return 0;
+}
+
+int kira_ns_epoch_selftest(void) {
+    kira_ns_epoch_table_t tbl;
+    kira_ns_epoch_table_init(&tbl, KIRA_NS_SEAL_NO_SHADOW);
+    kira_ns_cap_handle_t cap = 0u;
+    uint64_t resolved = 0u;
+    if (kira_ns_pin_symlink(&tbl, 0u, 0xCAFEBABEULL, KIRA_NS_SEAL_NOEXEC, true, &cap) != KNS_ERR_SHADOW_BLOCKED) {
+        return -1;
+    }
+    if (kira_ns_pin_symlink(&tbl, 1u, 0x12345678ULL, KIRA_NS_SEAL_NOEXEC, false, &cap) != 0) {
+        return -2;
+    }
+    if (kira_ns_resolve_pinned(&tbl, cap, &resolved) != 0 || resolved != 0x12345678ULL) {
+        return -3;
+    }
+    if (kira_ns_bump_epoch(&tbl, 1u) != 0) {
+        return -4;
+    }
+    if (kira_ns_resolve_pinned(&tbl, cap, &resolved) != KNS_ERR_STALE_LINK) {
+        return -5;
+    }
+    return 0;
+}

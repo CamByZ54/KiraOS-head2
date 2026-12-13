@@ -670,3 +670,63 @@ int kira_fb_selftest(void) {
 
     return 0;
 }
+
+kira_fb_err_t kira_fb_verify_monotonic_sp(uint64_t cur_sp,
+                                          uint64_t next_sp,
+                                          uint64_t low_limit,
+                                          uint64_t high_limit) {
+    if (low_limit >= high_limit) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (next_sp < low_limit || next_sp >= high_limit) {
+        return KIRA_FB_ERR_STACK_BOUNDS;
+    }
+    if (next_sp <= cur_sp) {
+        return KIRA_FB_ERR_CYCLE;
+    }
+    return KIRA_FB_OK;
+}
+
+kira_fb_err_t kira_fb_verify_auth_mode(kira_fb_auth_mode_t mode,
+                                       uint64_t pc,
+                                       uint64_t sp,
+                                       uint64_t auth_tag) {
+    if (mode == KIRA_FB_AUTH_NONE) {
+        return KIRA_FB_OK;
+    }
+    if (mode == KIRA_FB_AUTH_CET_SHSTK) {
+        return (auth_tag == pc) ? KIRA_FB_OK : KIRA_FB_ERR_SHADOW_STACK;
+    }
+    if (mode == KIRA_FB_AUTH_PAC_SP) {
+        uint64_t expected = (sp ^ 0xA5A55A5A00000001ULL);
+        return (auth_tag == expected) ? KIRA_FB_OK : KIRA_FB_ERR_SHADOW_STACK;
+    }
+    if (mode == KIRA_FB_AUTH_PAC_PC_SP) {
+        uint64_t expected = (pc ^ sp ^ 0x9E3779B97F4A7C15ULL);
+        return (auth_tag == expected) ? KIRA_FB_OK : KIRA_FB_ERR_SHADOW_STACK;
+    }
+    return KIRA_FB_ERR_UNSUPPORTED;
+}
+
+int kira_fb_vex_selftest(void) {
+    if (kira_fb_verify_monotonic_sp(0x700100ULL, 0x700120ULL, 0x700000ULL, 0x720000ULL) != KIRA_FB_OK) {
+        return -1;
+    }
+    if (kira_fb_verify_monotonic_sp(0x700100ULL, 0x700100ULL, 0x700000ULL, 0x720000ULL) != KIRA_FB_ERR_CYCLE) {
+        return -2;
+    }
+    if (kira_fb_verify_monotonic_sp(0x700100ULL, 0x730000ULL, 0x700000ULL, 0x720000ULL) != KIRA_FB_ERR_STACK_BOUNDS) {
+        return -3;
+    }
+    if (kira_fb_verify_auth_mode(KIRA_FB_AUTH_CET_SHSTK, 0x401000ULL, 0x700100ULL, 0x401000ULL) != KIRA_FB_OK) {
+        return -4;
+    }
+    if (kira_fb_verify_auth_mode(KIRA_FB_AUTH_CET_SHSTK, 0x401000ULL, 0x700100ULL, 0xBADULL) != KIRA_FB_ERR_SHADOW_STACK) {
+        return -5;
+    }
+    uint64_t pac_tag = 0x401000ULL ^ 0x700100ULL ^ 0x9E3779B97F4A7C15ULL;
+    if (kira_fb_verify_auth_mode(KIRA_FB_AUTH_PAC_PC_SP, 0x401000ULL, 0x700100ULL, pac_tag) != KIRA_FB_OK) {
+        return -6;
+    }
+    return 0;
+}

@@ -219,6 +219,30 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
                                   const kira_fb_step_in_t *step,
                                   kira_fb_unwind_entry_t *out_entry);
 
+/* Cross-OS CFI/PAC authentication & monotonic stack unwind helpers (0 B .bss) */
+typedef enum {
+    KIRA_FB_AUTH_NONE      = 0u,
+    KIRA_FB_AUTH_CET_SHSTK = 1u,
+    KIRA_FB_AUTH_PAC_SP    = 2u,
+    KIRA_FB_AUTH_PAC_PC_SP = 3u
+} kira_fb_auth_mode_t;
+
+typedef struct {
+    uint64_t rseq_seq;
+    uint32_t active_cpu;
+    uint32_t aborted;
+} kira_fb_rseq_fence_t;
+
+kira_fb_err_t kira_fb_verify_monotonic_sp(uint64_t cur_sp,
+                                          uint64_t next_sp,
+                                          uint64_t low_limit,
+                                          uint64_t high_limit);
+kira_fb_err_t kira_fb_verify_auth_mode(kira_fb_auth_mode_t mode,
+                                       uint64_t pc,
+                                       uint64_t sp,
+                                       uint64_t auth_tag);
+int kira_fb_vex_selftest(void);
+
 /* Self-test suite: returns 0 on PASS, negative error code on FAIL */
 int kira_fb_selftest(void);
 

@@ -20,6 +20,10 @@
 #include "kira_obj_table.h"
 #include "kira_proto_vm.h"
 #include "kira_rundown.h"
+#include "kira_ns.h"
+#include "kira_elf_reloc.h"
+#include "kira_fault_bridge.h"
+#include <string.h>
 
 #include <signal.h>
 #include <stdbool.h>
@@ -300,6 +304,144 @@ static int kira_w37_smoke_rundown(void) {
     return 0;
 }
 
+
+void kira_folio_cache_init(kira_folio_cache_t *fc) {
+    if (!fc) return;
+    memset(fc, 0, sizeof(*fc));
+    for (uint32_t i = 0u; i < KIRA_FOLIO_MAX_SLOTS; ++i) {
+        fc->slots[i].gen_seq = 1u;
+    }
+}
+
+int kira_folio_acquire_lease(kira_folio_cache_t *fc,
+                             uint32_t slot_idx,
+                             uint64_t file_id,
+                             uint64_t offset,
+                             uint32_t size_bytes,
+                             uint32_t perm_mask,
+                             uint32_t *out_gen) {
+    if (!fc || !out_gen || slot_idx >= KIRA_FOLIO_MAX_SLOTS) return -1;
+    if (size_bytes < 4096u || size_bytes > 262144u || (size_bytes & (size_bytes - 1u)) != 0u) {
+        return -2;
+    }
+    kira_folio_slot_t *s = &fc->slots[slot_idx];
+    if (s->leased) return -3;
+    s->file_id = file_id;
+    s->offset = offset;
+    s->size_bytes = size_bytes;
+    s->perm_mask = perm_mask;
+    s->leased = true;
+    s->dirty = ((perm_mask & KIRA_FOLIO_PERM_WRITE) != 0u);
+    fc->active_count++;
+    *out_gen = s->gen_seq;
+    return 0;
+}
+
+int kira_folio_verify_lease(const kira_folio_cache_t *fc,
+                            uint32_t slot_idx,
+                            uint32_t expected_gen,
+                            uint32_t required_perm) {
+    if (!fc || slot_idx >= KIRA_FOLIO_MAX_SLOTS) return -1;
+    const kira_folio_slot_t *s = &fc->slots[slot_idx];
+    if (!s->leased || s->gen_seq != expected_gen) return -2;
+    if ((s->perm_mask & required_perm) != required_perm) return -3;
+    return 0;
+}
+
+int kira_folio_release_lease(kira_folio_cache_t *fc, uint32_t slot_idx) {
+    if (!fc || slot_idx >= KIRA_FOLIO_MAX_SLOTS) return -1;
+    kira_folio_slot_t *s = &fc->slots[slot_idx];
+    if (!s->leased) return -2;
+    s->leased = false;
+    s->dirty = false;
+    s->gen_seq++;
+    if (s->gen_seq == 0u) s->gen_seq = 1u;
+    if (fc->active_count > 0u) fc->active_count--;
+    return 0;
+}
+
+int kira_folio_cache_selftest(void) {
+    kira_folio_cache_t fc;
+    kira_folio_cache_init(&fc);
+    uint32_t gen = 0u;
+    if (kira_folio_acquire_lease(&fc, 0u, 0xA1B2ULL, 0u, 4096u,
+                                 KIRA_FOLIO_PERM_READ | KIRA_FOLIO_PERM_WRITE, &gen) != 0) {
+        return -1;
+    }
+    if (kira_folio_verify_lease(&fc, 0u, gen, KIRA_FOLIO_PERM_WRITE) != 0) {
+        return -2;
+    }
+    if (kira_folio_release_lease(&fc, 0u) != 0) {
+        return -3;
+    }
+    if (kira_folio_verify_lease(&fc, 0u, gen, KIRA_FOLIO_PERM_READ) == 0) {
+        return -4;
+    }
+    return 0;
+}
+
+void kira_devgraph_init(kira_devgraph_ctx_t *ctx) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    for (uint32_t i = 0u; i < KIRA_DEVGRAPH_MAX_NODES; ++i) {
+        ctx->nodes[i].gen = 1u;
+        ctx->nodes[i].parent_idx = KIRA_DEVGRAPH_MAX_NODES;
+    }
+}
+
+uint32_t kira_dev_bind(kira_devgraph_ctx_t *ctx, uint32_t parent_idx, uint64_t bus_id_hash) {
+    if (!ctx || ctx->node_count >= KIRA_DEVGRAPH_MAX_NODES || bus_id_hash == 0u) {
+        return 0u;
+    }
+    uint16_t idx = (uint16_t)ctx->node_count++;
+    ctx->nodes[idx].parent_idx = parent_idx;
+    ctx->nodes[idx].bus_id_hash = bus_id_hash;
+    ctx->nodes[idx].state = (uint8_t)KIRA_DEV_ACTIVE;
+    ctx->nodes[idx].lease_refs = 1u;
+    return ((uint32_t)ctx->nodes[idx].gen << 16) | (uint32_t)idx;
+}
+
+bool kira_dev_handle_valid(const kira_devgraph_ctx_t *ctx, uint32_t handle) {
+    uint16_t idx = (uint16_t)(handle & 0xFFFFu);
+    uint16_t gen = (uint16_t)(handle >> 16);
+    if (!ctx || idx >= KIRA_DEVGRAPH_MAX_NODES) return false;
+    return ctx->nodes[idx].gen == gen &&
+           ctx->nodes[idx].state != (uint8_t)KIRA_DEV_REVOKED &&
+           ctx->nodes[idx].state != (uint8_t)KIRA_DEV_UNBOUND;
+}
+
+void kira_dev_surprise_revoke(kira_devgraph_ctx_t *ctx, uint32_t handle) {
+    uint16_t root_idx = (uint16_t)(handle & 0xFFFFu);
+    if (!kira_dev_handle_valid(ctx, handle)) return;
+    ctx->nodes[root_idx].state = (uint8_t)KIRA_DEV_DRAINING;
+    ctx->global_epoch++;
+    for (uint32_t i = 0u; i < ctx->node_count && i < KIRA_DEVGRAPH_MAX_NODES; ++i) {
+        if (i == root_idx || ctx->nodes[i].parent_idx == root_idx) {
+            if (ctx->nodes[i].state != (uint8_t)KIRA_DEV_UNBOUND) {
+                ctx->nodes[i].state = (uint8_t)KIRA_DEV_REVOKED;
+                ctx->nodes[i].gen++;
+                if (ctx->nodes[i].gen == 0u) ctx->nodes[i].gen = 1u;
+                ctx->nodes[i].lease_refs = 0u;
+            }
+        }
+    }
+}
+
+int kira_devgraph_selftest(void) {
+    kira_devgraph_ctx_t ctx;
+    kira_devgraph_init(&ctx);
+    uint32_t root = kira_dev_bind(&ctx, KIRA_DEVGRAPH_MAX_NODES, 0x1000ULL);
+    uint32_t child = kira_dev_bind(&ctx, (uint32_t)(root & 0xFFFFu), 0x2000ULL);
+    if (!kira_dev_handle_valid(&ctx, root) || !kira_dev_handle_valid(&ctx, child)) {
+        return -1;
+    }
+    kira_dev_surprise_revoke(&ctx, root);
+    if (kira_dev_handle_valid(&ctx, root) || kira_dev_handle_valid(&ctx, child)) {
+        return -2;
+    }
+    return 0;
+}
+
 int kira_run_w39_selftest(void) {
     int rc = kira_art16_selftest();
     if (rc != 0) {
@@ -383,6 +525,12 @@ int kira_run_w39_selftest(void) {
     if (kira_apk_verify_selftest() != 0) { return -97; }
     if (kira_elf_wx_selftest() != 0) { return -98; }
     if (kira_pwa_origin_selftest() != 0) { return -99; }
+    if (kira_ht_pushlock_selftest() != 0) { return -100; }
+    if (kira_fb_vex_selftest() != 0) { return -101; }
+    if (kira_ns_epoch_selftest() != 0) { return -102; }
+    if (kira_reloc_dt_relr_selftest() != 0) { return -103; }
+    if (kira_folio_cache_selftest() != 0) { return -104; }
+    if (kira_devgraph_selftest() != 0) { return -105; }
 
     printf("[kira-run] W37+W39-T3 WIRING PASS "
            "(art16=ok trie_bind=ok mesh_icb=ok scene_fsm=ok mach_guard=ok "

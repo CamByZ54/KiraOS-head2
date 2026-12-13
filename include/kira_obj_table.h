@@ -163,6 +163,32 @@ kira_obj_err_t kira_obj_revoke_object(kira_obj_table_t *tbl,
 uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
                                   uint64_t object_id);
 
+/* 16-bucket wait-queue hash & contention-aware 3-bit adaptive pushlock (0 B .bss) */
+#define KIRA_OBJ_WAIT_BUCKETS 16u
+#define KIRA_PL_LOCK_BIT      (1u << 0)
+#define KIRA_PL_WAITING_BIT   (1u << 1)
+#define KIRA_PL_NOSPIN_BIT    (1u << 2)
+
+typedef struct {
+    uint32_t state;
+    uint32_t spin_limit;
+    uint32_t contention_count;
+} kira_pl_t;
+
+static inline uint32_t kira_obj_wait_bucket(kira_handle_t handle) {
+    return (uint32_t)(handle & (KIRA_OBJ_WAIT_BUCKETS - 1u));
+}
+
+void kira_pl_init(kira_pl_t *pl, uint32_t spin_limit);
+bool kira_pl_try_lock(kira_pl_t *pl);
+kira_obj_err_t kira_pl_lock_adaptive(kira_pl_t *pl, uint32_t *out_spins);
+kira_obj_err_t kira_pl_unlock(kira_pl_t *pl);
+kira_obj_err_t kira_ht_lookup_wf(const kira_obj_table_t *tbl,
+                                 kira_handle_t handle,
+                                 uint32_t required_rights,
+                                 kira_obj_info_t *out_info);
+int kira_ht_pushlock_selftest(void);
+
 /* Built-in selftest (returns 0 on pass, negative error code on failure). */
 int kira_obj_table_selftest(void);
 

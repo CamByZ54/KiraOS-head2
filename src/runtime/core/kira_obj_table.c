@@ -366,3 +366,85 @@ int kira_obj_table_selftest(void) {
     }
     return 0;
 }
+
+/* Wait-free handle lookup & contention-aware adaptive pushlock (0 B .bss) */
+void kira_pl_init(kira_pl_t *pl, uint32_t spin_limit) {
+    if (!pl) return;
+    pl->state = 0u;
+    pl->spin_limit = (spin_limit == 0u) ? 64u : spin_limit;
+    pl->contention_count = 0u;
+}
+
+bool kira_pl_try_lock(kira_pl_t *pl) {
+    if (!pl) return false;
+    if ((pl->state & KIRA_PL_LOCK_BIT) == 0u) {
+        pl->state |= KIRA_PL_LOCK_BIT;
+        return true;
+    }
+    return false;
+}
+
+kira_obj_err_t kira_pl_lock_adaptive(kira_pl_t *pl, uint32_t *out_spins) {
+    uint32_t spins = 0u;
+    if (!pl) return KIRA_OBJ_ERR_INVALID;
+    if (kira_pl_try_lock(pl)) {
+        if (out_spins) *out_spins = 0u;
+        return KIRA_OBJ_OK;
+    }
+    if ((pl->state & KIRA_PL_NOSPIN_BIT) == 0u) {
+        while (spins < pl->spin_limit) {
+            spins++;
+            if ((pl->state & KIRA_PL_LOCK_BIT) == 0u) {
+                pl->state |= KIRA_PL_LOCK_BIT;
+                if (out_spins) *out_spins = spins;
+                return KIRA_OBJ_OK;
+            }
+        }
+        /* Latch NOSPIN when spin budget is exhausted under contention */
+        pl->state |= (KIRA_PL_WAITING_BIT | KIRA_PL_NOSPIN_BIT);
+    } else {
+        pl->state |= KIRA_PL_WAITING_BIT;
+    }
+    pl->contention_count++;
+    if (out_spins) *out_spins = spins;
+    return KIRA_OBJ_ERR_ACCESS_DENIED;
+}
+
+kira_obj_err_t kira_pl_unlock(kira_pl_t *pl) {
+    if (!pl || (pl->state & KIRA_PL_LOCK_BIT) == 0u) {
+        return KIRA_OBJ_ERR_UNDERFLOW;
+    }
+    pl->state &= ~(KIRA_PL_LOCK_BIT | KIRA_PL_WAITING_BIT | KIRA_PL_NOSPIN_BIT);
+    return KIRA_OBJ_OK;
+}
+
+kira_obj_err_t kira_ht_lookup_wf(const kira_obj_table_t *tbl,
+                                 kira_handle_t handle,
+                                 uint32_t required_rights,
+                                 kira_obj_info_t *out_info) {
+    return kira_obj_lookup(tbl, handle, required_rights, out_info);
+}
+
+int kira_ht_pushlock_selftest(void) {
+    kira_pl_t pl;
+    kira_pl_init(&pl, 8u);
+    uint32_t spins = 0u;
+    if (kira_pl_lock_adaptive(&pl, &spins) != KIRA_OBJ_OK || spins != 0u) {
+        return -1;
+    }
+    if (kira_pl_lock_adaptive(&pl, &spins) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+        (pl.state & KIRA_PL_NOSPIN_BIT) == 0u || spins != 8u) {
+        return -2;
+    }
+    /* Subsequent attempt observes NOSPIN latch immediately (0 spins) */
+    if (kira_pl_lock_adaptive(&pl, &spins) != KIRA_OBJ_ERR_ACCESS_DENIED || spins != 0u) {
+        return -3;
+    }
+    if (kira_pl_unlock(&pl) != KIRA_OBJ_OK || (pl.state & KIRA_PL_NOSPIN_BIT) != 0u) {
+        return -4;
+    }
+    if (kira_obj_wait_bucket(0x100000015ULL) != (0x15u & (KIRA_OBJ_WAIT_BUCKETS - 1u))) {
+        return -5;
+    }
+    return 0;
+}

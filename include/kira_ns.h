@@ -251,4 +251,40 @@ int kira_ns_mountark_tombstone_swap(int tombstone_tmpl_fd,
 /* Runs W30 N69 MountArk self-tests. Returns 0 on success, -1 on failure. */
 int kira_ns_mountark_w30_selftest(void);
 
+/* Epoch-sealed capability symlink table (0 B static .bss) */
+#define KIRA_NS_SEAL_NO_SHADOW   (1U << 0)
+#define KIRA_NS_SEAL_NOEXEC      (1U << 1)
+#define KIRA_NS_SEAL_NO_ISOLATED (1U << 2)
+#define KIRA_NS_EPOCH_SLOTS      32u
+#define KNS_ERR_STALE_LINK       (-2)
+#define KNS_ERR_SHADOW_BLOCKED   (-3)
+
+typedef uint64_t kira_ns_cap_handle_t;
+
+typedef struct {
+    uint64_t path_hash;
+    uint32_t gen_epoch;
+    uint32_t seal_flags;
+    bool     active;
+    bool     is_local_shadow;
+} kira_ns_epoch_slot_t;
+
+typedef struct {
+    kira_ns_epoch_slot_t slots[KIRA_NS_EPOCH_SLOTS];
+    uint32_t             global_seal_flags;
+} kira_ns_epoch_table_t;
+
+void kira_ns_epoch_table_init(kira_ns_epoch_table_t *tbl, uint32_t global_seal_flags);
+int kira_ns_pin_symlink(kira_ns_epoch_table_t *tbl,
+                        uint32_t slot_idx,
+                        uint64_t path_hash,
+                        uint32_t seal_flags,
+                        bool is_local_shadow,
+                        kira_ns_cap_handle_t *out_cap);
+int kira_ns_resolve_pinned(const kira_ns_epoch_table_t *tbl,
+                           kira_ns_cap_handle_t cap,
+                           uint64_t *out_path_hash);
+int kira_ns_bump_epoch(kira_ns_epoch_table_t *tbl, uint32_t slot_idx);
+int kira_ns_epoch_selftest(void);
+
 #endif /* KIRA_NS_H */
