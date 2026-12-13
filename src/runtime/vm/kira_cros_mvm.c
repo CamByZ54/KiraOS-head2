@@ -1,6 +1,24 @@
 #include "kira_cros_mvm.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
+
+/*
+ * Validate that [base, base + size) is non-empty, overflow-free, at least
+ * KIRA_HUGEPAGE_SIZE (2 MiB), and aligned to 2 MiB hugepage boundaries.
+ * requires: true
+ * ensures:  returns true iff base and size are 2 MiB-aligned without overflow
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
+static bool mvm_is_hugepage_aligned_region(uint64_t base, uint64_t size) {
+    const uint64_t hp_size = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    const uint64_t hp_mask = hp_size - 1ULL;
+    if (size < hp_size || base > UINT64_MAX - size) {
+        return false;
+    }
+    return ((base & hp_mask) == 0ULL) && ((size & hp_mask) == 0ULL);
+}
 
 static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     if (a > UINT64_MAX - b) {
@@ -70,6 +88,13 @@ static bool digest_ct_equal(const uint8_t a[KIRA_MVM_DIGEST_LEN],
     return diff == 0u;
 }
 
+/*
+ * requires: ctx != NULL; host_ram_mib >= KIRA_MVM_MIN_HOST_RAM_MIB
+ * ensures:  returns KIRA_MVM_OK with initialized magic, host RAM tier cap,
+ *           and KIRA_MVM_MAX_GUESTS default slots; KIRA_MVM_ERR_INVALID otherwise
+ * terminates: O(KIRA_MVM_MAX_GUESTS)
+ * effects:  zeros and initializes *ctx; zero heap allocation, zero static .bss
+ */
 kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib) {
     if (ctx == NULL || host_ram_mib < KIRA_MVM_MIN_HOST_RAM_MIB) {
         return KIRA_MVM_ERR_INVALID;
@@ -97,6 +122,16 @@ kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib) {
     return KIRA_MVM_OK;
 }
 
+/*
+ * requires: ctx != NULL && ctx->magic == KIRA_MVM_CTX_MAGIC;
+ *           req != NULL; out_decision != NULL
+ * ensures:  on KIRA_MVM_OK, out_decision->allowed == 1, rootfs_path is confined
+ *           without traversal, O_NOFOLLOW is enforced, guest RAM <= tier cap,
+ *           and 2 MiB hugepage-aligned backing size is overflow-checked;
+ *           on error, out_decision->allowed == 0 and ctx->cap_rejects increments
+ * terminates: O(min(strlen(req->rootfs_path), KIRA_MVM_PATH_MAX))
+ * effects:  updates *out_decision, ctx->guests[slot], and ctx counters
+ */
 kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
                                  uint32_t slot,
                                  const kira_mvm_cap_req_t *req,
@@ -144,8 +179,14 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
         return path_rc;
     }
 
-    /* Enforce per-host-tier guest RAM cap */
+    /* Enforce per-host-tier guest RAM cap and 2 MiB hugepage backing bounds */
     if (req->requested_ram_mib == 0u || req->requested_ram_mib > cap_mib) {
+        ctx->cap_rejects++;
+        return KIRA_MVM_ERR_RAM_CAP;
+    }
+    const uint64_t guest_ram_bytes = (uint64_t)req->requested_ram_mib * KIRA_MVM_MIB;
+    if (guest_ram_bytes > (uint64_t)SIZE_MAX ||
+        kira_huge_align_up((size_t)guest_ram_bytes, KIRA_HUGEPAGE_SIZE) == 0u) {
         ctx->cap_rejects++;
         return KIRA_MVM_ERR_RAM_CAP;
     }
@@ -168,7 +209,7 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     guest->open_flags            = req->open_flags;
     guest->cap_gated             = 1u;
     guest->must_freeze_android   = freeze_android;
-    guest->balloon.guest_ram_bytes = (uint64_t)req->requested_ram_mib * KIRA_MVM_MIB;
+    guest->balloon.guest_ram_bytes = guest_ram_bytes;
 
     out_decision->granted_ram_mib   = req->requested_ram_mib;
     out_decision->nofollow_enforced = 1u;
@@ -176,6 +217,15 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     return KIRA_MVM_OK;
 }
 
+/*
+ * requires: vboot != NULL; expected_digest and observed_digest are non-NULL
+ *           buffers of KIRA_MVM_DIGEST_LEN bytes when dm_verity_ok == 1
+ * ensures:  fail-closed: vboot->verified == 1 iff slot_index <= 1, dm_verity_ok == 1,
+ *           non-zero constant-time digest match, and versions >= monotonic floors;
+ *           otherwise clears vboot->verified and vboot->dm_verity_ok
+ * terminates: O(KIRA_MVM_DIGEST_LEN)
+ * effects:  updates *vboot verification flags and rollback_blocks counter
+ */
 kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
                                      uint32_t key_ver,
                                      uint32_t kern_ver,
@@ -220,6 +270,14 @@ kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
     return KIRA_MVM_OK;
 }
 
+/*
+ * requires: vboot != NULL && vboot->slot_index <= 1;
+ *           1 <= reset_tries <= KIRA_MVM_MAX_TRIES
+ * ensures:  clears vboot->verified; decrements tries_remaining and toggles
+ *           slot_index (0 <-> 1) with reset_tries when tries reach 0
+ * terminates: O(1)
+ * effects:  updates *vboot slot, tries_remaining, and slot_switches
+ */
 kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
                                             uint32_t reset_tries) {
     if (vboot == NULL || vboot->slot_index > 1u ||
@@ -243,6 +301,13 @@ kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
     return KIRA_MVM_OK;
 }
 
+/*
+ * requires: balloon != NULL && balloon->guest_ram_bytes > 0 (returns 0 otherwise)
+ * ensures:  returned target is 4 KiB-aligned and <= guest_ram_bytes - min_ram;
+ *           updates pressure_level, target_balloon_bytes, current_balloon_bytes
+ * terminates: O(1)
+ * effects:  mutates *balloon pressure and target/current balloon byte fields
+ */
 uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon) {
     if (balloon == NULL || balloon->guest_ram_bytes == 0u) {
         return 0u;
@@ -513,6 +578,18 @@ int kira_mvm_selftest(void) {
     uint64_t b_clamped = kira_mvm_balloon_step(bl);
     if (b_clamped != (512ULL - 128ULL) * KIRA_MVM_MIB) {
         return -27;
+    }
+
+    /* 6. 2 MiB HugePage-aligned guest region validation */
+    if (!mvm_is_hugepage_aligned_region(0ULL, 512ULL * KIRA_MVM_MIB) ||
+        !mvm_is_hugepage_aligned_region((uint64_t)KIRA_HUGEPAGE_SIZE,
+                                        (uint64_t)KIRA_HUGEPAGE_SIZE)) {
+        return -28;
+    }
+    if (mvm_is_hugepage_aligned_region(0ULL, KIRA_MVM_PAGE_SIZE) ||
+        mvm_is_hugepage_aligned_region(KIRA_MVM_PAGE_SIZE, (uint64_t)KIRA_HUGEPAGE_SIZE) ||
+        mvm_is_hugepage_aligned_region(UINT64_MAX - 0xFFFULL, (uint64_t)KIRA_HUGEPAGE_SIZE)) {
+        return -29;
     }
 
     return 0;
@@ -825,6 +902,14 @@ static bool trapvmm_is_allowed_hypercall(uint64_t hc_id) {
             hc_id == KIRA_TRAPVMM_HC_VIRTIO_KICK);
 }
 
+/*
+ * requires: vmm != NULL; caps != NULL; cpu_cores > 0; cpu_threads >= cpu_cores;
+ *           host_ram_mib >= KIRA_MVM_MIN_HOST_RAM_MIB
+ * ensures:  returns 0 with magic == KIRA_TRAPVMM_MAGIC and deterministic tier,
+ *           gpu_path, max_vcpus, and vfio_passthrough_allowed; -EINVAL otherwise
+ * terminates: O(1)
+ * effects:  zeros and initializes *vmm; zero heap allocation, zero static .bss
+ */
 int kira_trapvmm_init(kira_trapvmm_t *vmm, const kira_trapvmm_hw_caps_t *caps) {
     if (vmm == NULL || caps == NULL) {
         return -EINVAL;
@@ -898,6 +983,13 @@ int kira_trapvmm_init(kira_trapvmm_t *vmm, const kira_trapvmm_hw_caps_t *caps) {
     return 0;
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm)
+ * ensures:  returns 0 and updates active_profile/gpu_path iff hardware tier
+ *           permits profile; otherwise leaves *vmm unchanged and returns -errno
+ * terminates: O(1)
+ * effects:  updates vmm->active_profile and vmm->gpu_path on success
+ */
 int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
                                 kira_trapvmm_profile_t profile) {
     if (!trapvmm_is_valid_ctx(vmm)) {
@@ -950,6 +1042,14 @@ int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
     }
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); space in {MMIO, PIO}; size > 0;
+ *           valid non-empty RW access_mask; base + size does not overflow uint64_t
+ * ensures:  returns 0 and inserts non-overlapping, non-legacy-blocked region;
+ *           returns -EINVAL/-EOVERFLOW/-EPERM/-EEXIST/-ENOSPC on rejection
+ * terminates: O(KIRA_TRAPVMM_MAX_REGIONS)
+ * effects:  populates one free slot in vmm->regions and increments region_count
+ */
 int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
                                  kira_trapvmm_space_t space,
                                  uint64_t base,
@@ -1017,6 +1117,12 @@ int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
     return 0;
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); space in {MMIO, PIO}
+ * ensures:  returns 0 and clears matching active region; -ENOENT if absent
+ * terminates: O(KIRA_TRAPVMM_MAX_REGIONS)
+ * effects:  zeros matching vmm->regions[i] and decrements vmm->region_count
+ */
 int kira_trapvmm_unregister_region(kira_trapvmm_t *vmm,
                                    kira_trapvmm_space_t space,
                                    uint64_t base) {
@@ -1040,6 +1146,13 @@ int kira_trapvmm_unregister_region(kira_trapvmm_t *vmm,
     return -ENOENT;
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); non-empty access_mask subset of RW
+ * ensures:  unconditionally rejects privileged MSRs with -EPERM; otherwise
+ *           updates existing rule or inserts into vmm->msr_allowlist
+ * terminates: O(KIRA_TRAPVMM_MAX_MSR_ALLOW)
+ * effects:  mutates vmm->msr_allowlist and vmm->msr_allow_count on success
+ */
 int kira_trapvmm_allow_msr(kira_trapvmm_t *vmm,
                            uint32_t msr_index,
                            uint32_t access_mask) {
@@ -1081,6 +1194,14 @@ int kira_trapvmm_allow_msr(kira_trapvmm_t *vmm,
     return 0;
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); vmexit != NULL; out_res != NULL;
+ *           space in {KIRA_TRAPVMM_SPACE_MMIO, KIRA_TRAPVMM_SPACE_PIO}
+ * ensures:  fail-closed on invalid width/access, overflow, legacy PIO, or
+ *           partial region straddling; returns 0 iff fully contained & permitted
+ * terminates: O(KIRA_TRAPVMM_MAX_REGIONS)
+ * effects:  updates *out_res, vmm->coalesce_pending, and vmm->stats
+ */
 static int trapvmm_dispatch_mmio_pio(kira_trapvmm_t *vmm,
                                      kira_trapvmm_space_t space,
                                      const kira_trapvmm_exit_t *vmexit,
@@ -1174,6 +1295,13 @@ static int trapvmm_dispatch_mmio_pio(kira_trapvmm_t *vmm,
     return -EPERM;
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); vmexit != NULL; out_res != NULL
+ * ensures:  initializes *out_res fail-closed (REJECT_FAULT, -EINVAL); returns 0
+ *           iff exit is handled/coalesced/fastpath, else negative errno
+ * terminates: O(max(KIRA_TRAPVMM_MAX_REGIONS, KIRA_TRAPVMM_MAX_MSR_ALLOW))
+ * effects:  mutates *out_res, vmm->stats, and vmm->coalesce_pending
+ */
 int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
                                const kira_trapvmm_exit_t *vmexit,
                                kira_trapvmm_dispatch_result_t *out_res) {
@@ -1272,6 +1400,13 @@ int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
     }
 }
 
+/*
+ * requires: trapvmm_is_valid_ctx(vmm); out_flushed may be NULL
+ * ensures:  vmm->coalesce_pending == 0 on return 0; *out_flushed receives prior
+ *           pending count if non-NULL; -EINVAL if context invalid
+ * terminates: O(1)
+ * effects:  clears vmm->coalesce_pending, increments coalesced_flushes if > 0
+ */
 int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed) {
     if (!trapvmm_is_valid_ctx(vmm)) {
         return -EINVAL;

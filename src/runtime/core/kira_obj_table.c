@@ -2,6 +2,20 @@
 
 #include <string.h>
 
+_Static_assert(KIRA_OBJ_MAX_SLOTS > 0u,
+               "KIRA_OBJ_MAX_SLOTS must be non-zero");
+_Static_assert(KIRA_OBJ_MAX_SLOTS <= 0xFFFFu,
+               "KIRA_OBJ_MAX_SLOTS must fit in 16-bit handle slot field");
+_Static_assert(KIRA_OBJ_REFCOUNT_MAX > 0u,
+               "KIRA_OBJ_REFCOUNT_MAX must be non-zero");
+
+/*
+ * Formal contract:
+ *   requires: true (any enum bit-pattern is accepted)
+ *   ensures:  \result <==> (t is one of the 4 supported cross-OS object types)
+ *   terminates: always (O(1))
+ *   effects:  none (pure predicate)
+ */
 static bool is_valid_type(kira_obj_type_t t) {
     return t == KIRA_OBJ_NT_HANDLE ||
            t == KIRA_OBJ_MACH_PORT ||
@@ -9,24 +23,70 @@ static bool is_valid_type(kira_obj_type_t t) {
            t == KIRA_OBJ_LINUX_FD;
 }
 
+/*
+ * Formal contract (ABA generation counter advance):
+ *   requires: true (any uint32_t generation counter value is valid)
+ *   ensures:  \result != 0u &&
+ *             ((gen != UINT32_MAX ==> \result == gen + 1u) &&
+ *              (gen == UINT32_MAX ==> \result == 1u))
+ *   terminates: always (O(1))
+ *   effects:  none (pure function; 0 is permanently reserved for KIRA_HANDLE_INVALID)
+ */
 static uint32_t next_gen_id(uint32_t gen) {
-    uint32_t next = gen + 1u;
+    uint32_t next = (gen == UINT32_MAX) ? 1u : (gen + 1u);
     if (next == 0u) {
         next = 1u; /* Reserve 0 so KIRA_HANDLE_INVALID can never alias */
     }
     return next;
 }
 
+/*
+ * Formal contract (handle token packing):
+ *   requires: slot_idx < KIRA_OBJ_MAX_SLOTS && is_valid_type(type) && gen_id != 0u
+ *   ensures:  (slot_idx < KIRA_OBJ_MAX_SLOTS && is_valid_type(type) && gen_id != 0u)
+ *               ==> (\result != KIRA_HANDLE_INVALID &&
+ *                    (uint32_t)(\result & 0xFFFFu) == slot_idx + 1u &&
+ *                    (uint32_t)((\result >> 16) & 0xFFFFu) == (uint32_t)type &&
+ *                    (uint32_t)(\result >> 32) == gen_id)
+ *             !(slot_idx < KIRA_OBJ_MAX_SLOTS && is_valid_type(type) && gen_id != 0u)
+ *               ==> \result == KIRA_HANDLE_INVALID
+ *   terminates: always (O(1))
+ *   effects:  none (pure function)
+ */
 static kira_handle_t pack_handle(uint32_t slot_idx, kira_obj_type_t type, uint32_t gen_id) {
+    if (slot_idx >= KIRA_OBJ_MAX_SLOTS || gen_id == 0u || !is_valid_type(type)) {
+        return KIRA_HANDLE_INVALID;
+    }
     return ((uint64_t)gen_id << 32) |
            (((uint64_t)(uint32_t)type & 0xFFFFu) << 16) |
            (uint64_t)(slot_idx + 1u);
 }
 
+/*
+ * Formal contract (const handle/generation lookup):
+ *   requires: tbl != NULL ==> \valid_read(tbl)
+ *             out_idx != NULL ==> \valid(out_idx)
+ *   ensures:  (tbl == NULL || out_idx == NULL || handle == KIRA_HANDLE_INVALID)
+ *               ==> \result == KIRA_OBJ_ERR_INVALID
+ *             \result == KIRA_OBJ_OK ==>
+ *               (*out_idx < KIRA_OBJ_MAX_SLOTS &&
+ *                tbl->slots[*out_idx].active &&
+ *                tbl->slots[*out_idx].gen_id != 0u &&
+ *                tbl->slots[*out_idx].gen_id == (uint32_t)(handle >> 32) &&
+ *                is_valid_type(tbl->slots[*out_idx].type) &&
+ *                (uint32_t)tbl->slots[*out_idx].type == (uint32_t)((handle >> 16) & 0xFFFFu) &&
+ *                tbl->slots[*out_idx].object_id != 0u)
+ *             (\result != KIRA_OBJ_OK && out_idx != NULL) ==> *out_idx == 0u
+ *   terminates: always (O(1), loop-free)
+ *   effects:  writes *out_idx when out_idx != NULL; no table state mutated
+ */
 static kira_obj_err_t resolve_slot_const(const kira_obj_table_t *tbl,
                                          kira_handle_t handle,
                                          uint32_t *out_idx) {
-    if (tbl == NULL || handle == KIRA_HANDLE_INVALID) {
+    if (out_idx != NULL) {
+        *out_idx = 0u;
+    }
+    if (tbl == NULL || out_idx == NULL || handle == KIRA_HANDLE_INVALID) {
         return KIRA_OBJ_ERR_INVALID;
     }
     uint32_t raw_idx = (uint32_t)(handle & 0xFFFFu);
@@ -39,28 +99,59 @@ static kira_obj_err_t resolve_slot_const(const kira_obj_table_t *tbl,
     }
 
     uint32_t idx = raw_idx - 1u;
+    if (idx >= KIRA_OBJ_MAX_SLOTS) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
     const kira_obj_entry_t *e = &tbl->slots[idx];
     if (!e->active) {
         return (e->gen_id != 0u) ? KIRA_OBJ_ERR_STALE_HANDLE : KIRA_OBJ_ERR_NOT_FOUND;
     }
-    if (e->gen_id != h_gen || (uint32_t)e->type != h_type) {
+    if (e->gen_id == 0u || e->gen_id != h_gen ||
+        !is_valid_type(e->type) || (uint32_t)e->type != h_type ||
+        e->object_id == 0u) {
         return KIRA_OBJ_ERR_STALE_HANDLE;
     }
     *out_idx = idx;
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract (mutable handle/generation lookup with UAF telemetry):
+ *   requires: tbl != NULL ==> \valid(tbl)
+ *             out_idx != NULL ==> \valid(out_idx)
+ *   ensures:  same slot/generation postconditions as resolve_slot_const()
+ *             (\result == KIRA_OBJ_ERR_STALE_HANDLE && tbl != NULL)
+ *               ==> tbl->stale_uaf_blocked incremented (saturating at UINT32_MAX)
+ *   terminates: always (O(1), loop-free)
+ *   effects:  writes *out_idx when out_idx != NULL; increments tbl->stale_uaf_blocked on stale handle
+ */
 static kira_obj_err_t resolve_slot_mut(kira_obj_table_t *tbl,
                                        kira_handle_t handle,
                                        uint32_t *out_idx) {
     kira_obj_err_t rc = resolve_slot_const(tbl, handle, out_idx);
     if (rc == KIRA_OBJ_ERR_STALE_HANDLE && tbl != NULL) {
-        tbl->stale_uaf_blocked++;
+        if (tbl->stale_uaf_blocked < UINT32_MAX) {
+            tbl->stale_uaf_blocked++;
+        }
     }
     return rc;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL ==> \valid(tbl)
+ *             idx < KIRA_OBJ_MAX_SLOTS
+ *   ensures:  (tbl != NULL && idx < KIRA_OBJ_MAX_SLOTS) ==>
+ *               (!tbl->slots[idx].active &&
+ *                tbl->slots[idx].gen_id == next_gen_id(\old(tbl->slots[idx].gen_id)) &&
+ *                tbl->slots[idx].gen_id != 0u)
+ *   terminates: always (O(1))
+ *   effects:  clears tbl->slots[idx] metadata, advances generation, decrements tbl->active_count
+ */
 static void deactivate_slot(kira_obj_table_t *tbl, uint32_t idx) {
+    if (tbl == NULL || idx >= KIRA_OBJ_MAX_SLOTS) {
+        return;
+    }
     kira_obj_entry_t *e = &tbl->slots[idx];
     uint32_t bumped = next_gen_id(e->gen_id);
     memset(e, 0, sizeof(*e));
@@ -78,6 +169,15 @@ void kira_obj_init(kira_obj_table_t *tbl) {
     memset(tbl, 0, sizeof(*tbl));
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL ==> \valid(tbl)
+ *             out_handle != NULL ==> \valid(out_handle)
+ *   ensures:  \result == KIRA_OBJ_OK ==> (*out_handle != KIRA_HANDLE_INVALID)
+ *             (\result != KIRA_OBJ_OK && out_handle != NULL) ==> *out_handle == KIRA_HANDLE_INVALID
+ *   terminates: always (bounded loop over KIRA_OBJ_MAX_SLOTS)
+ *   effects:  claims one inactive slot, advances its generation ID (skipping 0), writes *out_handle
+ */
 kira_obj_err_t kira_obj_alloc(kira_obj_table_t *tbl,
                               kira_obj_type_t type,
                               uint64_t object_id,
@@ -85,6 +185,9 @@ kira_obj_err_t kira_obj_alloc(kira_obj_table_t *tbl,
                               uint32_t owner_uid,
                               uint32_t granted_mask,
                               kira_handle_t *out_handle) {
+    if (out_handle != NULL) {
+        *out_handle = KIRA_HANDLE_INVALID;
+    }
     if (tbl == NULL || out_handle == NULL || !is_valid_type(type) ||
         object_id == 0u || granted_mask == 0u ||
         (granted_mask & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
@@ -95,6 +198,10 @@ kira_obj_err_t kira_obj_alloc(kira_obj_table_t *tbl,
         if (!tbl->slots[i].active) {
             kira_obj_entry_t *e = &tbl->slots[i];
             uint32_t gen = next_gen_id(e->gen_id);
+            kira_handle_t packed = pack_handle(i, type, gen);
+            if (packed == KIRA_HANDLE_INVALID) {
+                return KIRA_OBJ_ERR_INVALID;
+            }
             e->object_id    = object_id;
             e->native_id    = native_id;
             e->owner_uid    = owner_uid;
@@ -103,15 +210,29 @@ kira_obj_err_t kira_obj_alloc(kira_obj_table_t *tbl,
             e->refcount     = 1u;
             e->type         = type;
             e->active       = true;
-            tbl->active_count++;
-            tbl->total_allocs++;
-            *out_handle = pack_handle(i, type, gen);
+            if (tbl->active_count < KIRA_OBJ_MAX_SLOTS) {
+                tbl->active_count++;
+            }
+            if (tbl->total_allocs < UINT32_MAX) {
+                tbl->total_allocs++;
+            }
+            *out_handle = packed;
             return KIRA_OBJ_OK;
         }
     }
     return KIRA_OBJ_ERR_FULL;
 }
 
+/*
+ * Formal contract (handle/generation access verification):
+ *   requires: tbl != NULL ==> \valid_read(tbl)
+ *   ensures:  \result == KIRA_OBJ_OK ==>
+ *               (required_rights != 0u &&
+ *                (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0u &&
+ *                handle resolves to an active slot whose granted_mask covers required_rights)
+ *   terminates: always (O(1))
+ *   effects:  none (pure read-only verification)
+ */
 kira_obj_err_t kira_obj_check_access(const kira_obj_table_t *tbl,
                                      kira_handle_t handle,
                                      uint32_t required_rights) {
@@ -129,10 +250,24 @@ kira_obj_err_t kira_obj_check_access(const kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract (handle/generation metadata lookup):
+ *   requires: tbl != NULL ==> \valid_read(tbl)
+ *             out_info != NULL ==> \valid(out_info)
+ *   ensures:  \result == KIRA_OBJ_OK ==>
+ *               (out_info populated from validated active slot with matching generation/type and
+ *                (required_rights == 0u || (out_info->granted_mask & required_rights) == required_rights))
+ *             (\result != KIRA_OBJ_OK && out_info != NULL) ==> *out_info zero-initialized
+ *   terminates: always (O(1))
+ *   effects:  writes *out_info when out_info != NULL; no table state mutated
+ */
 kira_obj_err_t kira_obj_lookup(const kira_obj_table_t *tbl,
                                kira_handle_t handle,
                                uint32_t required_rights,
                                kira_obj_info_t *out_info) {
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
     if (out_info == NULL || (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
         return KIRA_OBJ_ERR_INVALID;
     }
@@ -158,6 +293,9 @@ kira_obj_err_t kira_obj_lookup(const kira_obj_table_t *tbl,
 kira_obj_err_t kira_obj_retain(kira_obj_table_t *tbl,
                                kira_handle_t handle,
                                uint32_t *out_refcount) {
+    if (out_refcount != NULL) {
+        *out_refcount = 0u;
+    }
     uint32_t idx = 0u;
     kira_obj_err_t rc = resolve_slot_mut(tbl, handle, &idx);
     if (rc != KIRA_OBJ_OK) {
@@ -180,6 +318,9 @@ kira_obj_err_t kira_obj_retain(kira_obj_table_t *tbl,
 kira_obj_err_t kira_obj_release(kira_obj_table_t *tbl,
                                 kira_handle_t handle,
                                 uint32_t *out_refcount) {
+    if (out_refcount != NULL) {
+        *out_refcount = 0u;
+    }
     uint32_t idx = 0u;
     kira_obj_err_t rc = resolve_slot_mut(tbl, handle, &idx);
     if (rc != KIRA_OBJ_OK) {
@@ -225,6 +366,9 @@ kira_obj_err_t kira_obj_duplicate(kira_obj_table_t *tbl,
                                   uint32_t desired_rights,
                                   uint32_t dup_flags,
                                   kira_handle_t *out_new_handle) {
+    if (out_new_handle != NULL) {
+        *out_new_handle = KIRA_HANDLE_INVALID;
+    }
     if (tbl == NULL || out_new_handle == NULL ||
         (dup_flags & ~KIRA_OBJ_DUP_VALID_FLAGS) != 0u ||
         (desired_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
@@ -251,7 +395,9 @@ kira_obj_err_t kira_obj_duplicate(kira_obj_table_t *tbl,
     }
     /* Strict attenuation invariant: never allow granting any right not held by src */
     if ((effective_rights & ~src->granted_mask) != 0u) {
-        tbl->denied_escalations++;
+        if (tbl->denied_escalations < UINT32_MAX) {
+            tbl->denied_escalations++;
+        }
         return KIRA_OBJ_ERR_ESCALATION;
     }
 
@@ -263,7 +409,7 @@ kira_obj_err_t kira_obj_duplicate(kira_obj_table_t *tbl,
 
     rc = kira_obj_alloc(tbl, src_type, src_obj_id, src_nat_id, src_uid,
                         effective_rights, out_new_handle);
-    if (rc == KIRA_OBJ_OK) {
+    if (rc == KIRA_OBJ_OK && tbl->total_dups < UINT32_MAX) {
         tbl->total_dups++;
     }
     return rc;
@@ -282,7 +428,9 @@ kira_obj_err_t kira_obj_attenuate(kira_obj_table_t *tbl,
     }
     kira_obj_entry_t *e = &tbl->slots[idx];
     if ((new_rights & ~e->granted_mask) != 0u) {
-        tbl->denied_escalations++;
+        if (tbl->denied_escalations < UINT32_MAX) {
+            tbl->denied_escalations++;
+        }
         return KIRA_OBJ_ERR_ESCALATION;
     }
     e->granted_mask = new_rights;
@@ -292,6 +440,9 @@ kira_obj_err_t kira_obj_attenuate(kira_obj_table_t *tbl,
 kira_obj_err_t kira_obj_revoke_object(kira_obj_table_t *tbl,
                                       uint64_t object_id,
                                       uint32_t *out_revoked) {
+    if (out_revoked != NULL) {
+        *out_revoked = 0u;
+    }
     if (tbl == NULL || object_id == 0u) {
         return KIRA_OBJ_ERR_INVALID;
     }
@@ -363,6 +514,18 @@ int kira_obj_table_selftest(void) {
     }
     if (kira_obj_close(&tbl, h_dup) != KIRA_OBJ_OK || kira_obj_close(&tbl, h_reused) != KIRA_OBJ_OK) {
         return -9;
+    }
+    /* Verify UINT32_MAX generation wraparound skips 0 and blocks prior handle */
+    tbl.slots[0].gen_id = UINT32_MAX;
+    kira_handle_t h_wrap = KIRA_HANDLE_INVALID;
+    if (kira_obj_alloc(&tbl, KIRA_OBJ_LINUX_FD, 0x3003u, 7, 1000u,
+                       KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE, &h_wrap) != KIRA_OBJ_OK) {
+        return -10;
+    }
+    if ((uint32_t)(h_wrap >> 32) != 1u ||
+        kira_obj_check_access(&tbl, h_reused, KIRA_OBJ_RIGHT_SEND) != KIRA_OBJ_ERR_STALE_HANDLE ||
+        kira_obj_close(&tbl, h_wrap) != KIRA_OBJ_OK) {
+        return -11;
     }
     return 0;
 }

@@ -71,7 +71,7 @@ static const char KIRA_ACL_RESIDUAL_EXACT[] =
     "/var/run/systemd/private\0"
     "/run/dbus/system_bus_socket\0"
     "/var/run/dbus/system_bus_socket\0"
-    "/var/run/libvirt/libvirt-sock\0"
+    "/run/libvirt/libvirt-sock\0"
     "/run/libvirt/libvirt-sock\0";
 
 static const char KIRA_ACL_RESIDUAL_SUBSTR[] =
@@ -126,8 +126,37 @@ static bool kira_acl_path_has_symlink(const char *norm, size_t norm_len) {
     return false;
 }
 
+static bool kira_acl_cap_mask_valid(uint32_t mask) {
+    return mask != 0U && (mask & ~KIRA_ACL_CAP_ALL) == 0U;
+}
+
+static bool kira_acl_effect_valid(uint8_t effect) {
+    return effect == (uint8_t)KIRA_ACL_EFFECT_DENY ||
+           effect == (uint8_t)KIRA_ACL_EFFECT_ALLOW;
+}
+
+static bool kira_acl_match_kind_valid(uint8_t match_kind) {
+    return match_kind == (uint8_t)KIRA_ACL_MATCH_ANY ||
+           match_kind == (uint8_t)KIRA_ACL_MATCH_PRINCIPAL ||
+           match_kind == (uint8_t)KIRA_ACL_MATCH_GROUP;
+}
+
+/*
+ * Contract: kira_acl_token_matches_ace
+ *   requires:   tok != NULL && ace != NULL
+ *               tok->group_count <= KIRA_ACL_MAX_GROUPS
+ *               ace->match_kind in {KIRA_ACL_MATCH_ANY, KIRA_ACL_MATCH_PRINCIPAL, KIRA_ACL_MATCH_GROUP}
+ *   ensures:    returns true iff (match_kind == ANY) ||
+ *               (match_kind == PRINCIPAL && tok->principal_id == ace->subject_id) ||
+ *               (match_kind == GROUP && exists i < tok->group_count: tok->group_ids[i] == ace->subject_id)
+ *   terminates: always (bounded by KIRA_ACL_MAX_GROUPS)
+ *   effects:    none (pure read-only predicate; no heap, no globals)
+ */
 static bool kira_acl_token_matches_ace(const kira_acl_token_t *tok,
                                        const kira_acl_ace_t *ace) {
+    if (tok == NULL || ace == NULL || tok->group_count > KIRA_ACL_MAX_GROUPS) {
+        return false;
+    }
     if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_ANY) {
         return true;
     }
@@ -135,10 +164,7 @@ static bool kira_acl_token_matches_ace(const kira_acl_token_t *tok,
         return tok->principal_id == ace->subject_id;
     }
     if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_GROUP) {
-        uint8_t cnt = tok->group_count > KIRA_ACL_MAX_GROUPS
-                          ? KIRA_ACL_MAX_GROUPS
-                          : tok->group_count;
-        for (uint8_t i = 0U; i < cnt; ++i) {
+        for (uint8_t i = 0U; i < tok->group_count; ++i) {
             if (tok->group_ids[i] == ace->subject_id) {
                 return true;
             }
@@ -170,10 +196,10 @@ void kira_acl_token_init(kira_acl_token_t *tok,
 }
 
 kira_acl_err_t kira_acl_token_add_group(kira_acl_token_t *tok, uint32_t group_id) {
-    if (tok == NULL) {
+    if (tok == NULL || tok->group_count > KIRA_ACL_MAX_GROUPS) {
         return KIRA_ACL_ERR_ARGS;
     }
-    for (uint8_t i = 0U; i < tok->group_count && i < KIRA_ACL_MAX_GROUPS; ++i) {
+    for (uint8_t i = 0U; i < tok->group_count; ++i) {
         if (tok->group_ids[i] == group_id) {
             return KIRA_ACL_OK;
         }
@@ -198,11 +224,9 @@ kira_acl_err_t kira_acl_add_ace(kira_acl_t *acl,
                                 kira_acl_match_kind_t match_kind,
                                 uint32_t subject_id,
                                 uint32_t cap_mask) {
-    if (acl == NULL || cap_mask == 0U || (cap_mask & ~KIRA_ACL_CAP_ALL) != 0U ||
-        (effect != KIRA_ACL_EFFECT_DENY && effect != KIRA_ACL_EFFECT_ALLOW) ||
-        (match_kind != KIRA_ACL_MATCH_ANY &&
-         match_kind != KIRA_ACL_MATCH_PRINCIPAL &&
-         match_kind != KIRA_ACL_MATCH_GROUP)) {
+    if (acl == NULL || !kira_acl_cap_mask_valid(cap_mask) ||
+        !kira_acl_effect_valid((uint8_t)effect) ||
+        !kira_acl_match_kind_valid((uint8_t)match_kind)) {
         return KIRA_ACL_ERR_ARGS;
     }
     if (acl->ace_count >= KIRA_ACL_MAX_ACES) {
@@ -213,7 +237,7 @@ kira_acl_err_t kira_acl_add_ace(kira_acl_t *acl,
     slot->effect = (uint8_t)effect;
     slot->match_kind = (uint8_t)match_kind;
     slot->subject_id = subject_id;
-    slot->cap_mask = cap_mask;
+    slot->cap_mask = cap_mask & KIRA_ACL_CAP_ALL;
     return KIRA_ACL_OK;
 }
 
@@ -221,6 +245,23 @@ kira_acl_err_t kira_acl_add_ace(kira_acl_t *acl,
  * Deterministic Deny-First Capability Evaluator
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_acl_evaluate
+ *   requires:   acl != NULL && tok != NULL
+ *               acl->ace_count <= KIRA_ACL_MAX_ACES
+ *               tok->group_count <= KIRA_ACL_MAX_GROUPS
+ *               desired_mask != 0U && (desired_mask & ~KIRA_ACL_CAP_ALL) == 0U
+ *               for all i < acl->ace_count: valid effect, match_kind, and non-zero cap_mask <= KIRA_ACL_CAP_ALL
+ *   ensures:    out_granted != NULL ==> *out_granted == 0U on DENY_INVALID / DENY_RESTRICTED / DENY_EXPLICIT,
+ *                 and *out_granted == (allowed & ~denied & tok->restricted_mask & KIRA_ACL_CAP_ALL) otherwise
+ *               returns KIRA_ACL_DECISION_DENY_INVALID on any NULL or malformed ACL/token/mask/ACE
+ *               returns KIRA_ACL_DECISION_DENY_RESTRICTED iff desired_mask is not a subset of (tok->restricted_mask & KIRA_ACL_CAP_ALL)
+ *               returns KIRA_ACL_DECISION_DENY_EXPLICIT iff any matching DENY ACE overlaps desired_mask
+ *               returns KIRA_ACL_DECISION_ALLOW iff all bits of desired_mask are granted and none are denied or restricted
+ *               returns KIRA_ACL_DECISION_DENY_DEFAULT otherwise
+ *   terminates: always (bounded by KIRA_ACL_MAX_ACES * KIRA_ACL_MAX_GROUPS)
+ *   effects:    writes *out_granted if non-NULL; no heap allocations, no global state mutation
+ */
 kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
                                       const kira_acl_token_t *tok,
                                       uint32_t desired_mask,
@@ -228,29 +269,35 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
     if (out_granted != NULL) {
         *out_granted = 0U;
     }
-    if (acl == NULL || tok == NULL || desired_mask == 0U ||
-        (desired_mask & ~KIRA_ACL_CAP_ALL) != 0U) {
+    if (acl == NULL || tok == NULL || !kira_acl_cap_mask_valid(desired_mask) ||
+        acl->ace_count > KIRA_ACL_MAX_ACES ||
+        tok->group_count > KIRA_ACL_MAX_GROUPS) {
         return KIRA_ACL_DECISION_DENY_INVALID;
     }
-    if ((desired_mask & ~tok->restricted_mask) != 0U) {
+
+    uint32_t subject_ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
+    if ((desired_mask & ~subject_ceiling) != 0U) {
         return KIRA_ACL_DECISION_DENY_RESTRICTED;
     }
 
-    uint8_t cnt = acl->ace_count > KIRA_ACL_MAX_ACES ? KIRA_ACL_MAX_ACES : acl->ace_count;
     uint32_t denied = 0U;
     uint32_t allowed = 0U;
 
-    for (uint8_t i = 0U; i < cnt; ++i) {
+    for (uint8_t i = 0U; i < acl->ace_count; ++i) {
         const kira_acl_ace_t *ace = &acl->aces[i];
+        if (!kira_acl_effect_valid(ace->effect) ||
+            !kira_acl_match_kind_valid(ace->match_kind) ||
+            !kira_acl_cap_mask_valid(ace->cap_mask)) {
+            return KIRA_ACL_DECISION_DENY_INVALID;
+        }
         if (!kira_acl_token_matches_ace(tok, ace)) {
             continue;
         }
+        uint32_t ace_caps = ace->cap_mask & KIRA_ACL_CAP_ALL;
         if (ace->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
-            denied |= ace->cap_mask;
-        } else if (ace->effect == (uint8_t)KIRA_ACL_EFFECT_ALLOW) {
-            allowed |= ace->cap_mask;
+            denied |= ace_caps;
         } else {
-            return KIRA_ACL_DECISION_DENY_INVALID;
+            allowed |= ace_caps;
         }
     }
 
@@ -258,7 +305,7 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
         return KIRA_ACL_DECISION_DENY_EXPLICIT;
     }
 
-    uint32_t granted = (allowed & ~denied) & tok->restricted_mask;
+    uint32_t granted = (allowed & ~denied) & subject_ceiling;
     if (out_granted != NULL) {
         *out_granted = granted;
     }
@@ -345,9 +392,8 @@ kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
                                            kira_acl_effect_t effect,
                                            const char *path_prefix,
                                            uint32_t cap_mask) {
-    if (gate == NULL || path_prefix == NULL || cap_mask == 0U ||
-        (cap_mask & ~KIRA_ACL_CAP_ALL) != 0U ||
-        (effect != KIRA_ACL_EFFECT_DENY && effect != KIRA_ACL_EFFECT_ALLOW)) {
+    if (gate == NULL || path_prefix == NULL || !kira_acl_cap_mask_valid(cap_mask) ||
+        !kira_acl_effect_valid((uint8_t)effect)) {
         return KIRA_ACL_ERR_ARGS;
     }
     if (gate->sock_rule_count >= KIRA_ACL_MAX_SOCK_RULES) {
@@ -365,7 +411,7 @@ kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
     memcpy(slot->prefix, norm, norm_len + 1U);
     slot->prefix_len = norm_len;
     slot->effect = (uint8_t)effect;
-    slot->cap_mask = cap_mask;
+    slot->cap_mask = cap_mask & KIRA_ACL_CAP_ALL;
     return KIRA_ACL_OK;
 }
 
@@ -399,11 +445,24 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
     return KIRA_ACL_DECISION_ALLOW;
 }
 
+/*
+ * Contract: kira_acl_check_unix_socket
+ *   requires:   gate != NULL && tok != NULL && sock_path != NULL
+ *               gate->sock_rule_count <= KIRA_ACL_MAX_SOCK_RULES
+ *               desired_cap != 0U && (desired_cap & ~(KIRA_ACL_CAP_UNIX_CONNECT | KIRA_ACL_CAP_UNIX_BIND)) == 0U
+ *   ensures:    fail-closed: returns DENY_INVALID on malformed inputs/rules, DENY_TRAVERSAL on '..',
+ *               DENY_RESIDUAL_SOCK on Landlock ABI 6 residual sockets, DENY_PREF_DOMAIN on cfprefsd/cross-app
+ *               preference socket violation, DENY_SYMLINK if NO_SYMLINKS is set and any prefix is a symlink,
+ *               or the deny-first capability + path-rule decision (ALLOW iff both gate->acl and path rules allow)
+ *   terminates: always (bounded by path length, KIRA_ACL_MAX_ACES * KIRA_ACL_MAX_GROUPS, and KIRA_ACL_MAX_SOCK_RULES)
+ *   effects:    read-only lstat() syscalls when KIRA_ACL_GATE_NO_SYMLINKS is set; no heap, no state mutation
+ */
 kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
                                                const kira_acl_token_t *tok,
                                                const char *sock_path,
                                                uint32_t desired_cap) {
     if (gate == NULL || tok == NULL || sock_path == NULL || desired_cap == 0U ||
+        gate->sock_rule_count > KIRA_ACL_MAX_SOCK_RULES ||
         (desired_cap & ~(KIRA_ACL_CAP_UNIX_CONNECT | KIRA_ACL_CAP_UNIX_BIND)) != 0U) {
         return KIRA_ACL_DECISION_DENY_INVALID;
     }
@@ -444,21 +503,26 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
     }
 
     /* 5. Socket path rules evaluation (deny-first, default-deny) */
-    uint8_t rcnt = gate->sock_rule_count > KIRA_ACL_MAX_SOCK_RULES
-                       ? KIRA_ACL_MAX_SOCK_RULES
-                       : gate->sock_rule_count;
-
     uint32_t path_denied = 0U;
     uint32_t path_allowed = 0U;
-    for (uint8_t i = 0U; i < rcnt; ++i) {
+    for (uint8_t i = 0U; i < gate->sock_rule_count; ++i) {
         const kira_acl_sock_rule_t *rule = &gate->sock_rules[i];
+        if (!kira_acl_effect_valid(rule->effect) ||
+            !kira_acl_cap_mask_valid(rule->cap_mask) ||
+            rule->prefix_len == 0U ||
+            rule->prefix_len >= KIRA_ACL_MAX_PATH_LEN ||
+            rule->prefix[0] != '/' ||
+            rule->prefix[rule->prefix_len] != '\0') {
+            return KIRA_ACL_DECISION_DENY_INVALID;
+        }
         if (!kira_acl_is_ancestor(rule->prefix, rule->prefix_len, norm, norm_len)) {
             continue;
         }
+        uint32_t rule_caps = rule->cap_mask & KIRA_ACL_CAP_ALL;
         if (rule->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
-            path_denied |= rule->cap_mask;
-        } else if (rule->effect == (uint8_t)KIRA_ACL_EFFECT_ALLOW) {
-            path_allowed |= rule->cap_mask;
+            path_denied |= rule_caps;
+        } else {
+            path_allowed |= rule_caps;
         }
     }
 
@@ -470,6 +534,16 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
                : KIRA_ACL_DECISION_DENY_DEFAULT;
 }
 
+/*
+ * Contract: kira_acl_check_pref_domain
+ *   requires:   acl != NULL && tok != NULL && target_domain != NULL
+ *               desired_cap != 0U && (desired_cap & ~(KIRA_ACL_CAP_PREF_READ | KIRA_ACL_CAP_PREF_WRITE)) == 0U
+ *   ensures:    returns DENY_INVALID on invalid args, cap mask, or domain syntax;
+ *               returns DENY_PREF_DOMAIN iff tok->app_domain is empty or != target_domain;
+ *               otherwise delegates to kira_acl_evaluate(acl, tok, desired_cap, NULL)
+ *   terminates: always (bounded by domain length and KIRA_ACL_MAX_ACES * KIRA_ACL_MAX_GROUPS)
+ *   effects:    none (pure read-only evaluation; no heap, no state mutation)
+ */
 kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
                                                const kira_acl_token_t *tok,
                                                const char *target_domain,
@@ -511,6 +585,12 @@ int kira_fast_acl_selftest(void) {
         kira_acl_check_pref_domain(&gate.acl, &tok, "org.kiraos.notes",
                                    KIRA_ACL_CAP_PREF_READ) != KIRA_ACL_DECISION_ALLOW) {
         return -2;
+    }
+
+    uint32_t granted = 1U;
+    if (kira_acl_evaluate(&gate.acl, &tok, (1U << 31), &granted) != KIRA_ACL_DECISION_DENY_INVALID ||
+        granted != 0U) {
+        return -3;
     }
     return 0;
 }

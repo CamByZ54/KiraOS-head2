@@ -63,12 +63,18 @@ static bool fill_os_random(uint8_t *dst, size_t len) {
 }
 
 /*
- * Validate a PT_INTERP string payload from an ELF64 image:
- *   - Length must be within [2, KIRA_ELR_MAX_INTERP_LEN]
- *   - Final byte must be NUL and any trailing bytes after the first NUL must
- *     also be NUL (rejects unterminated strings and embedded-NUL spoofing)
- *   - Path must be a clean absolute path without control characters, empty
- *     segments ("//"), trailing '/', or parent traversal ("..")
+ * Validate a PT_INTERP string payload from an ELF64 image.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] is readable for len bytes.
+ *   ensures:    Returns KIRA_ELR_OK iff buf != NULL,
+ *               2 <= len <= KIRA_ELR_MAX_INTERP_LEN, buf[len-1] == '\0',
+ *               all trailing bytes after the first NUL are '\0', and the
+ *               string is a clean absolute path without control characters,
+ *               empty segments ("//"), trailing '/', or ".." components;
+ *               otherwise returns KIRA_ELR_ERR_MALFORMED.
+ *   terminates: Always terminates in O(len) time (bounded by KIRA_ELR_MAX_INTERP_LEN).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
 static int validate_pt_interp_string(const uint8_t *buf, size_t len) {
     if (buf == NULL || len < 2U || len > KIRA_ELR_MAX_INTERP_LEN) {
@@ -122,8 +128,19 @@ static int validate_pt_interp_string(const uint8_t *buf, size_t len) {
 }
 
 /*
- * When elf_buf carries an ELF64 little-endian header, validate its program
- * header table bounds, segment size/offset arithmetic, and PT_INTERP payload.
+ * Validate ELF64 little-endian header, program header table bounds,
+ * segment size/offset/vaddr arithmetic, and PT_INTERP payload when present.
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable.
+ *   ensures:    Returns KIRA_ELR_OK if elf_buf == NULL, elf_sz < 4, or magic
+ *               is not 0x7F 'E' 'L' 'F'. Otherwise verifies ELF64/LSB class,
+ *               e_phoff + e_phnum * 56 overflow and bounds in elf_sz,
+ *               p_offset + p_filesz and p_vaddr + p_memsz overflow for every
+ *               program header, p_offset + p_filesz <= elf_sz when p_filesz > 0,
+ *               PT_LOAD/PT_PHDR invariants, and at most one valid PT_INTERP.
+ *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
 static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
     if (elf_buf == NULL || elf_sz < 4U) {
@@ -165,10 +182,14 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
                             (size_t)i * KIRA_ELR_ELF64_PHDR_SIZE;
         uint32_t p_type   = read_u32_le(ph + 0U);
         uint64_t p_offset = read_u64_le(ph + 8U);
+        uint64_t p_vaddr  = read_u64_le(ph + 16U);
         uint64_t p_filesz = read_u64_le(ph + 32U);
         uint64_t p_memsz  = read_u64_le(ph + 40U);
 
         if (p_offset > UINT64_MAX - p_filesz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (p_vaddr > UINT64_MAX - p_memsz) {
             return KIRA_ELR_ERR_OVERFLOW;
         }
         if (p_filesz > 0ULL) {
@@ -208,6 +229,16 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
     return KIRA_ELR_OK;
 }
 
+/*
+ * Decode ELF p_flags (PF_R/W/X) into KIRA_ELR_PROT_* protection bits.
+ *
+ * Contract:
+ *   requires:   Any 32-bit p_flags value.
+ *   ensures:    Returns bitwise OR of KIRA_ELR_PROT_{READ,WRITE,EXEC} matching
+ *               p_flags (or KIRA_ELR_PROT_NONE when none are set).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 uint32_t kira_elr_prot_from_pflags(uint32_t p_flags) {
     uint32_t prot = KIRA_ELR_PROT_NONE;
     if ((p_flags & KIRA_ELR_PF_R) != 0U) {
@@ -222,6 +253,21 @@ uint32_t kira_elr_prot_from_pflags(uint32_t p_flags) {
     return prot;
 }
 
+/*
+ * Parse ELF64 program headers and compute a page-aligned PT_LOAD mapping plan.
+ *
+ * Contract:
+ *   requires:   plan == NULL || plan is writable; phdrs == NULL ||
+ *               phdrs[0..phnum-1] is readable.
+ *   ensures:    On KIRA_ELR_OK, *plan contains 1..KIRA_ELR_MAX_SEGMENTS
+ *               non-overlapping 4096-byte page-aligned PT_LOAD mappings
+ *               relocated by pie_base with overflow-safe p_offset + p_filesz,
+ *               p_vaddr + p_memsz, and pie_base + p_vaddr + p_memsz arithmetic.
+ *               On any error (KIRA_ELR_ERR_*), *plan is zeroed when non-NULL.
+ *   terminates: Always terminates in O(phnum * KIRA_ELR_MAX_SEGMENTS) time
+ *               (bounded by KIRA_ELR_MAX_PHNUM).
+ *   effects:    Mutates only *plan; no dynamic allocation or I/O.
+ */
 int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
                            size_t phnum,
                            uint64_t pie_base,
@@ -260,8 +306,9 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *p = &phdrs[i];
 
-        /* Guard p_offset + p_filesz overflow across all program header types */
-        if (p->p_offset > UINT64_MAX - p->p_filesz) {
+        /* Guard p_offset + p_filesz and p_vaddr + p_memsz overflow across all phdrs */
+        if (p->p_offset > UINT64_MAX - p->p_filesz ||
+            p->p_vaddr > UINT64_MAX - p->p_memsz) {
             memset(plan, 0, sizeof(*plan));
             return KIRA_ELR_ERR_OVERFLOW;
         }
@@ -407,6 +454,21 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
     return KIRA_ELR_OK;
 }
 
+/*
+ * Validate and materialize a PT_LOAD mapping plan into mem_buf.
+ *
+ * Contract:
+ *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
+ *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable.
+ *   ensures:    Verifies mem_base_vaddr + mem_sz, optional ELF64 headers,
+ *               segment map_vaddr + map_size and raw_file_offset + copy_bytes
+ *               overflow/bounds, and non-overlap before mutating mem_buf.
+ *               Returns KIRA_ELR_OK iff mapped pages are zeroed, file bytes
+ *               copied, and BSS zeroed; on error mem_buf is untouched.
+ *   terminates: Always terminates in O(plan->count^2 + mem_sz) time
+ *               (plan->count <= KIRA_ELR_MAX_SEGMENTS).
+ *   effects:    Mutates mem_buf[0..mem_sz-1] only after all checks pass.
+ */
 int kira_elr_apply_segments(const kira_elr_plan_t *plan,
                             const uint8_t *elf_buf,
                             size_t elf_sz,
@@ -706,6 +768,19 @@ const char *kira_elr_strerror(int err) {
     }
 }
 
+/*
+ * Validate ELF64 program headers for W^X, bounds/overflow, and PT_GNU_STACK.
+ *
+ * Contract:
+ *   requires:   phdrs == NULL || phdrs[0..phnum-1] is readable.
+ *   ensures:    Returns KIRA_ELR_OK iff phdrs != NULL, 1 <= phnum <= KIRA_ELR_MAX_PHNUM,
+ *               at least one PT_LOAD segment exists, no PT_LOAD has PF_W | PF_X,
+ *               no PT_GNU_STACK has PF_X, and all p_offset + p_filesz,
+ *               p_vaddr + p_memsz, and p_filesz <= p_memsz checks pass;
+ *               otherwise returns a negative KIRA_ELR_ERR_* code.
+ *   terminates: Always terminates in O(phnum) time (phnum <= KIRA_ELR_MAX_PHNUM).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
+ */
 int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
     if (phdrs == NULL || phnum == 0U) {
         return KIRA_ELR_ERR_ARGS;
@@ -716,6 +791,10 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
     bool has_load = false;
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *p = &phdrs[i];
+        if (p->p_offset > UINT64_MAX - p->p_filesz ||
+            p->p_vaddr > UINT64_MAX - p->p_memsz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
         if (p->p_type == KIRA_ELR_PT_LOAD) {
             if ((p->p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
                 (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
