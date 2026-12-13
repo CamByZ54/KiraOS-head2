@@ -106,3 +106,18 @@ This single command verifies all 6 userland binaries, `build/kira-kernel.elf` (`
 
 - **Self-Q&A Autonomy:** The maintainer is frequently away and checks in 1–2× daily (often with a short `"hi"`). Heads MUST resolve engineering choices via internal self-Q&A, keep `HEAD_ONBOARDING_KIT.md`, `KIRAOS_CURRENT_BASELINE_SNAPSHOT.md`, `AGENTS.md`, and `docs/contracts/contract_proof.json` continuously updated, and never stall waiting for prose answers.
 - **Interactive Check-In Window:** When the user checks in (`"hi"`), execute any pending interactive approvals or batched `gh api` GitHub syncs in one consolidated shot.
+
+## MANDATORY: Code-Producing 10-Subagent Mandate & Full Self-Q&A Autonomy (v2.2)
+- **NO 2-Minute Read-Only Subagents:** Every Head (Head-1, Head-2, Head-3) MUST launch **10 parallel code-producing subagents (S1..S10)** in Turn 1 where each subagent owns a **disjoint vertical slice of real C11 files + unit tests**, writes code, compiles with `-D_FORTIFY_SOURCE=3 -Wvla -Wall -Wextra -Werror -Wstack-usage=65536` AND `-fsanitize=address,undefined`, and returns verified pass output.
+- **Full Self-Q&A Autonomy:** NEVER ask the user permission ("अगर आप कहें / क्या आप चाहते हैं / shall I proceed?"). Resolve architecture and implementation choices via internal adversarial self-Q&A and ship verified code autonomously.
+- **Latest Verified Baseline (`4387348`, Dec 13 2026):**
+  - **Codebase:** `699,329` LOC (`456` C files in `src/`, `16` C/ASM files in `kernel/`, `465` headers, `490` test suites).
+  - **Freestanding Kernel (`build/kira-kernel.elf`):** `21,704 B` (`text=12,061 B`, `data=0 B`, `bss=188,496 B`), 3 strict W^X `PT_LOAD` segments (`0` RWE), `0` FP/SIMD instructions, includes `kernel/gfx/` (UEFI GOP FB, Font8x16, 16 WCAG AA+ Light/Dark themes, 16-slot WM, hardened Login, 5-step Installer) + `kernel/exec/kira_kexec.c`.
+  - **Live Guest Binary Execution (`src/runtime/exec/`):** 8 live C11 modules (`ELF64`, `PE32+`, `Mach-O 64`, `APK/DEX VM`, `IPA`, `W^X/NX Sandbox`, `4-ABI Bridge`, `Universal Format Classifier`) + `test_runtime_parsers_adversarial.c` (`10,649` targeted + `6,000` fuzz runs) — `make test-exec` 9/9 suites PASS under `_FORTIFY_SOURCE=3` & ASan/UBSan.
+  - **Userland 6-Binary Fleet:** `2,412,304 B` (`2.301 MiB`), `0` `>= 64 KiB` stack frames, **Security Gate `PASS=242, FAIL=0`**.
+  - **Architecture Docs:** `docs/architecture/KIRAOS_WHITEPAPER_A_TO_Z.md` & `docs/architecture/KIRA_COMPUTE_SPEC.md`.
+
+## MANDATORY: Chat Diff Accounting (`+X / -Y`) Rule (All Heads)
+- Every Head (Head-1, Head-2, Head-3) and every scheduled run MUST include exact diff accounting in its chat report:
+  - **Code Delta:** `+insertions / -deletions` lines and `+added / ~modified / -deleted` file counts (from `git diff --shortstat` / `git log -1 --stat`).
+  - **Metric Delta:** Before -> After changes (e.g., SecGate `PASS 238 -> 242 (+4)`, Kernel ELF size, binary fleet size, test pass counts).

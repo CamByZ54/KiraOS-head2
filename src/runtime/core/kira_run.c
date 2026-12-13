@@ -924,7 +924,7 @@ static size_t kira_gamemode_resume_pids(const pid_t *suspended, size_t count) {
     return resumed;
 }
 
-static int cmd_gaming_env(bool as_json) {
+__attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
     kira_gaming_env_t genv;
     kira_gaming_detect(NULL, &genv);
     bool has_dxvk = detect_dxvk_available(&genv);
@@ -1038,7 +1038,7 @@ static kira_app_fmt_t detect_plan_format(const char *target, const char **method
     return KIRA_RUN_FMT_LINUX_ELF64;
 }
 
-static int cmd_plan(const char *target, kira_sec_profile_t profile,
+__attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profile_t profile,
                     const kira_rlimits_t *limits, bool as_json) {
     const char *method = "default";
     kira_app_fmt_t fmt = detect_plan_format(target, &method);
@@ -1512,7 +1512,7 @@ static int write_temp_fixture(const char *tmpl, const uint8_t *data, size_t len,
     return 0;
 }
 
-static int build_profile_app_ruleset(kira_sec_profile_t profile, kira_ll_ruleset_t *rs) {
+__attribute__((noinline)) static int build_profile_app_ruleset(kira_sec_profile_t profile, kira_ll_ruleset_t *rs) {
     if (!rs) return -1;
     uint32_t target_abi = sec_profile_landlock_abi(profile);
     if (g_net_profile != KIRA_NET_PROFILE_UNSET &&
@@ -1766,7 +1766,7 @@ static int kira_audit_spawn_mntns(pid_t pid) {
 }
 
 /* RFC-W21-T3-A + RFC-W29-T3 (M4): Strict SECCOMP_RET_KILL_PROCESS allowlist + PROT_EXEC arg-filter for BlastDoor workers */
-static int build_worker_seccomp_bpf(bool allow_exec,
+__attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
                                     struct sock_filter *insns,
                                     size_t insn_cap,
                                     struct sock_fprog *prog) {
@@ -2005,7 +2005,7 @@ static int apply_worker_seccomp(bool allow_exec) {
     return 0;
 }
 
-static int apply_app_seccomp(kira_sec_profile_t profile) {
+__attribute__((noinline)) static int apply_app_seccomp(kira_sec_profile_t profile) {
     if (profile == KIRA_PROFILE_WORKER) {
         return apply_worker_seccomp(false);
     }
@@ -2494,7 +2494,7 @@ static int kira_worker_confine(const kira_worker_cfg_t *cfg) {
 static const kira_lw_policy_t *g_pwa_lw_pol = NULL;
 static const char *g_pwa_lw_url = NULL;
 
-static int exec_sandboxed_elf_profile_ex(const char *path, int exec_fd,
+__attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *path, int exec_fd,
                                          char *const argv_exec[],
                                          kira_sec_profile_t profile,
                                          const kira_rlimits_t *limits,
@@ -2633,7 +2633,7 @@ static int exec_sandboxed_elf_profile_ex(const char *path, int exec_fd,
     return WIFEXITED(st) ? WEXITSTATUS(st) : -3;
 }
 
-static int exec_sandboxed_elf_profile(const char *path, char *const argv_exec[],
+__attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path, char *const argv_exec[],
                                       kira_sec_profile_t profile,
                                       const kira_rlimits_t *limits) {
     if (!path || path[0] == '\0') {
@@ -2689,7 +2689,7 @@ static int exec_sandboxed_elf_profile(const char *path, char *const argv_exec[],
     return rc;
 }
 
-static int exec_sandboxed_elf(const char *path, char *const argv_exec[]) {
+__attribute__((noinline)) static int exec_sandboxed_elf(const char *path, char *const argv_exec[]) {
     return exec_sandboxed_elf_profile(path, argv_exec, KIRA_PROFILE_STRICT, NULL);
 }
 
@@ -2739,7 +2739,7 @@ static bool is_path_strictly_inside(const char *parent_canon, const char *child_
     return child_canon[plen] == '/' && child_canon[plen + 1] != '\0';
 }
 
-static int cmd_exec_pkg(const char *store_root, const char *app_id,
+__attribute__((noinline)) static int cmd_exec_pkg(const char *store_root, const char *app_id,
                         int extra_argc, char **extra_argv,
                         kira_sec_profile_t profile,
                         const kira_rlimits_t *limits) {
@@ -2954,7 +2954,7 @@ static int cmd_exec_pkg(const char *store_root, const char *app_id,
     return (rc < 0) ? 1 : rc;
 }
 
-static int cmd_pwa(const char *url, bool dry_run, bool as_json, bool lockdown, bool disable_gpu) {
+__attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool as_json, bool lockdown, bool disable_gpu) {
     if (validate_pwa_url(url) != 0) {
         fprintf(stderr,
                 "[kira-run] Rejected unsafe PWA URL: must use \"https://\" or loopback \"http://localhost\"/\"http://127.0.0.1\"/\"http://[::1]\" without userinfo or unsafe characters\n");
@@ -3252,7 +3252,7 @@ static int selftest_seccomp_profile(kira_sec_profile_t profile) {
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -3;
 }
 
-static int selftest_seccomp_enforcement(void) {
+__attribute__((noinline)) static int selftest_seccomp_enforcement(void) {
     if (selftest_seccomp_profile(KIRA_PROFILE_STRICT) != 0) return -1;
     if (selftest_seccomp_profile(KIRA_PROFILE_GAMING) != 0) return -2;
     if (selftest_seccomp_profile(KIRA_PROFILE_NETWORK) != 0) return -3;
@@ -3505,7 +3505,7 @@ static const char *waydroid_err_str(kira_waydroid_err_t err) {
     }
 }
 
-static int cmd_preflight_apk(const char *path, bool as_json) {
+__attribute__((noinline)) static int cmd_preflight_apk(const char *path, bool as_json) {
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing APK file path for --preflight-apk\n");
         return 1;
@@ -3552,7 +3552,7 @@ static int cmd_preflight_apk(const char *path, bool as_json) {
     return ok ? 0 : 1;
 }
 
-static int cmd_preflight_dxvk(const char *cache_path, bool quarantine, bool as_json) {
+__attribute__((noinline)) static int cmd_preflight_dxvk(const char *cache_path, bool quarantine, bool as_json) {
     if (!cache_path || cache_path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing cache file path for --preflight-dxvk\n");
         return 1;
@@ -3620,7 +3620,7 @@ static void inspect_oci_emit_error(const char *path, const char *err_msg, bool a
     printf("  Error  : %s\n", err_msg ? err_msg : "unknown error");
 }
 
-static int cmd_inspect_oci(const char *path, bool as_json) {
+__attribute__((noinline)) static int cmd_inspect_oci(const char *path, bool as_json) {
     static const uint64_t k_max_manifest_bytes = 1024ULL * 1024ULL;
     if (!path || path[0] == '\0') {
         inspect_oci_emit_error("", "missing manifest path", as_json);
@@ -3818,7 +3818,7 @@ static bool pe_has_wx_section(const kira_pe_info_t *pe) {
     return false;
 }
 
-static int cmd_inspect(const char *path, bool as_json) {
+__attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json) {
     typedef union {
         kira_macho_image_t img;
         kira_elfdyn_info_t dyn;
@@ -4398,7 +4398,7 @@ typedef struct {
     bool     ready;
 } kira_sandbox_check_t;
 
-static void probe_sandbox_readiness(kira_sec_profile_t profile, kira_sandbox_check_t *out) {
+__attribute__((noinline)) static void probe_sandbox_readiness(kira_sec_profile_t profile, kira_sandbox_check_t *out) {
     memset(out, 0, sizeof(*out));
     out->profile = profile;
     out->landlock_abi = probe_landlock_abi();
@@ -4435,7 +4435,7 @@ static void probe_sandbox_readiness(kira_sec_profile_t profile, kira_sandbox_che
                  (!g_require_landlock || (out->landlock_enforced && abi_policy_ok));
 }
 
-static int cmd_check_sandbox(kira_sec_profile_t profile, bool as_json) {
+__attribute__((noinline)) static int cmd_check_sandbox(kira_sec_profile_t profile, bool as_json) {
     kira_sandbox_check_t chk;
     probe_sandbox_readiness(profile, &chk);
 
@@ -4592,7 +4592,7 @@ static int selftest_w12_integration(void) {
     return 0;
 }
 
-static int selftest_w13_policy_honesty(void) {
+__attribute__((noinline)) static int selftest_w13_policy_honesty(void) {
     /* 1. Verify Gaming profile network capability metadata honestly reflects seccomp policy */
     const char *gaming_net = sec_profile_network_cap(KIRA_PROFILE_GAMING);
     if (!gaming_net || strstr(gaming_net, "disabled") != NULL) return -1;
@@ -4618,23 +4618,27 @@ static int selftest_w13_policy_honesty(void) {
     if (kira_landlock_check_abi_policy(4,  KIRA_LL_ABI_V4_NET_MASK, true) != 0)  return -15;
     if (kira_landlock_check_abi_policy(5,  KIRA_LL_ABI_V4_NET_MASK, true) != 0)  return -16;
 
-    /* 3. Verify profile rulesets align with ABI < 4 fail-closed policy */
-    kira_ll_ruleset_t strict_rs, gaming_rs, net_rs, pwa_rs;
-    if (build_profile_app_ruleset(KIRA_PROFILE_STRICT,  &strict_rs) != 0) return -17;
-    if (build_profile_app_ruleset(KIRA_PROFILE_GAMING,  &gaming_rs) != 0) return -18;
-    if (build_profile_app_ruleset(KIRA_PROFILE_NETWORK, &net_rs)    != 0) return -19;
-    if (build_profile_app_ruleset(KIRA_PROFILE_PWA,     &pwa_rs)    != 0) return -20;
+    /* 3. Verify profile rulesets align with ABI < 4 fail-closed policy (heap-allocated to keep stack < 1 KiB) */
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)calloc(4U, sizeof(*rs));
+    if (!rs) return -17;
+    int rc = 0;
+    if (build_profile_app_ruleset(KIRA_PROFILE_STRICT,  &rs[0]) != 0) { rc = -17; goto out; }
+    if (build_profile_app_ruleset(KIRA_PROFILE_GAMING,  &rs[1]) != 0) { rc = -18; goto out; }
+    if (build_profile_app_ruleset(KIRA_PROFILE_NETWORK, &rs[2]) != 0) { rc = -19; goto out; }
+    if (build_profile_app_ruleset(KIRA_PROFILE_PWA,     &rs[3]) != 0) { rc = -20; goto out; }
 
-    if (strict_rs.handled_net != 0ULL || gaming_rs.handled_net != 0ULL) return -21;
-    if (net_rs.handled_net == 0ULL || pwa_rs.handled_net == 0ULL)       return -22;
+    if (rs[0].handled_net != 0ULL || rs[1].handled_net != 0ULL) { rc = -21; goto out; }
+    if (rs[2].handled_net == 0ULL || rs[3].handled_net == 0ULL) { rc = -22; goto out; }
 
-    if (kira_landlock_check_abi_policy(3, strict_rs.handled_net, true) != 0)  return -23;
-    if (kira_landlock_check_abi_policy(3, gaming_rs.handled_net, true) != 0)  return -24;
-    if (kira_landlock_check_abi_policy(3, net_rs.handled_net,    true) != -3) return -25;
-    if (kira_landlock_check_abi_policy(3, pwa_rs.handled_net,    true) != -3) return -26;
-    if (kira_landlock_check_abi_policy(4, net_rs.handled_net,    true) != 0)  return -27;
-    if (kira_landlock_check_abi_policy(4, pwa_rs.handled_net,    true) != 0)  return -28;
-    return 0;
+    if (kira_landlock_check_abi_policy(3, rs[0].handled_net, true) != 0)  { rc = -23; goto out; }
+    if (kira_landlock_check_abi_policy(3, rs[1].handled_net, true) != 0)  { rc = -24; goto out; }
+    if (kira_landlock_check_abi_policy(3, rs[2].handled_net, true) != -3) { rc = -25; goto out; }
+    if (kira_landlock_check_abi_policy(3, rs[3].handled_net, true) != -3) { rc = -26; goto out; }
+    if (kira_landlock_check_abi_policy(4, rs[2].handled_net, true) != 0)  { rc = -27; goto out; }
+    if (kira_landlock_check_abi_policy(4, rs[3].handled_net, true) != 0)  { rc = -28; goto out; }
+out:
+    free(rs);
+    return rc;
 }
 
 static int selftest_w21_worker_blastdoor(void) {
@@ -4907,7 +4911,7 @@ static int kira_jetfuel_charge(kira_jetfuel_bucket_t *bucket,
     return 0;
 }
 
-static int kira_jetfuel_w29_selftest(void) {
+__attribute__((noinline)) static int kira_jetfuel_w29_selftest(void) {
     kira_jetfuel_bucket_t bucket;
     if (kira_jetfuel_bucket_init(&bucket) != 0) return -1;
 
@@ -4948,7 +4952,7 @@ static int kira_jetfuel_w29_selftest(void) {
     return 0;
 }
 
-static int kira_blastdoor_prot_exec_w29_selftest(void) {
+__attribute__((noinline)) static int kira_blastdoor_prot_exec_w29_selftest(void) {
     struct sock_filter insns[256];
     struct sock_fprog prog;
     if (build_worker_seccomp_bpf(false, insns, 256U, &prog) != 0 || prog.len == 0U) {
@@ -5500,7 +5504,7 @@ static int kira_jobring_selftest_sleep_job(void *arg) {
     return 0;
 }
 
-static int kira_jobring_selftest(void) {
+__attribute__((noinline)) static int kira_jobring_selftest(void) {
     kira_job_ring_t ring;
     if (kira_jobring_init(&ring) != 0 || ring.epoll_fd < 0) {
         return -1;
@@ -5608,7 +5612,7 @@ static int kira_jobring_selftest(void) {
     return 0;
 }
 
-static int selftest_check_sandbox(void) {
+__attribute__((noinline)) static int selftest_check_sandbox(void) {
     static const kira_sec_profile_t k_profiles[] = {
         KIRA_PROFILE_STRICT,
         KIRA_PROFILE_GAMING,
@@ -5665,7 +5669,7 @@ static bool probe_userns_available(const char **source_out, long *raw_val_out) {
     return false;
 }
 
-static int cmd_audit_sandbox(bool as_json) {
+__attribute__((noinline)) static int cmd_audit_sandbox(bool as_json) {
     long landlock_abi = probe_landlock_abi();
     bool landlock_supported = (landlock_abi >= 0);
 
@@ -5751,7 +5755,7 @@ static int cmd_audit_sandbox(bool as_json) {
     return 0;
 }
 
-static int cmd_list_profiles(bool as_json) {
+__attribute__((noinline)) static int cmd_list_profiles(bool as_json) {
     static const kira_sec_profile_t k_profiles[] = {
         KIRA_PROFILE_STRICT,
         KIRA_PROFILE_GAMING,
@@ -5882,7 +5886,7 @@ static int cmd_list_profiles(bool as_json) {
     return 0;
 }
 
-static int cmd_dry_run(const char *target, kira_sec_profile_t profile,
+__attribute__((noinline)) static int cmd_dry_run(const char *target, kira_sec_profile_t profile,
                        kira_net_profile_t net_profile,
                        const kira_rlimits_t *limits, bool as_json) {
     const char *method = "default";
@@ -6069,7 +6073,7 @@ static uint64_t kira_verify_plan_hash(uint64_t seed,
     return h;
 }
 
-static int cmd_verify(uint64_t seed, kira_verify_fault_t fault,
+__attribute__((noinline)) static int cmd_verify(uint64_t seed, kira_verify_fault_t fault,
                       uint32_t nth, bool as_json) {
     const char *fault_cli = verify_fault_cli_name(fault);
     const char *fault_enum = verify_fault_enum_name(fault);
@@ -6121,7 +6125,7 @@ static int cmd_verify(uint64_t seed, kira_verify_fault_t fault,
 }
 #endif
 
-static int cmd_inspect_bundle(const char *path, bool as_json) {
+__attribute__((noinline)) static int cmd_inspect_bundle(const char *path, bool as_json) {
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing file path for inspect-bundle\n");
         return 1;
@@ -7120,24 +7124,25 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --horizon-selftest FAIL (horizon=%d)\n", hrc);
             return 1;
         }
-        kira_net_iso_horizon_policy_t hpol;
-        memset(&hpol, 0, sizeof(hpol));
-        hpol.default_deny_raw_ip = true;
-        hpol.block_rfc1918_rebind = true;
-        hpol.max_ttl_sec = 300U;
-        hpol.raw_ip_cidr_count = 0U;
-        int prc = kira_net_iso_validate_horizon_policy(&hpol);
+        kira_net_iso_horizon_policy_t *hpol_p = (kira_net_iso_horizon_policy_t *)calloc(1, sizeof(*hpol_p)); if (!hpol_p) return 1;
+        memset(hpol_p, 0, sizeof(*hpol_p));
+        hpol_p->default_deny_raw_ip = true;
+        hpol_p->block_rfc1918_rebind = true;
+        hpol_p->max_ttl_sec = 300U;
+        hpol_p->raw_ip_cidr_count = 0U;
+        int prc = kira_net_iso_validate_horizon_policy(hpol_p);
         if (prc != 0) {
             fprintf(stderr, "[kira-run] --horizon-selftest FAIL (net_iso_policy=%d)\n", prc);
-            return 1;
+            free(hpol_p); return 1;
         }
-        kira_net_iso_horizon_policy_t bad_pol;
-        memset(&bad_pol, 0, sizeof(bad_pol));
-        if (kira_net_iso_validate_horizon_policy(&bad_pol) == 0 ||
+        kira_net_iso_horizon_policy_t *bad_pol_p = (kira_net_iso_horizon_policy_t *)calloc(1, sizeof(*bad_pol_p)); if (!bad_pol_p) { free(hpol_p); return 1; }
+        memset(bad_pol_p, 0, sizeof(*bad_pol_p));
+        if (kira_net_iso_validate_horizon_policy(bad_pol_p) == 0 ||
             kira_net_iso_validate_horizon_policy(NULL) == 0) {
             fprintf(stderr, "[kira-run] --horizon-selftest FAIL (net_iso_policy_reject)\n");
-            return 1;
+            free(bad_pol_p); free(hpol_p); return 1;
         }
+        free(bad_pol_p); free(hpol_p);
         printf("[kira-run] RFC-W27-T3 --horizon-selftest PASS (horizon_dns=ok rebind_block=ok net_iso_policy=ok)\n");
         return 0;
     }

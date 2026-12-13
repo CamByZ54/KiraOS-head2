@@ -93,8 +93,9 @@ proof-check:
 
 KERNEL_CFLAGS := -std=c11 -O2 -ffreestanding -nostdlib -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -fno-stack-protector -fno-omit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fcf-protection=none -ffunction-sections -fdata-sections -Wall -Wextra -Werror -Wvla -Iinclude -Ikernel/include
 KERNEL_LDFLAGS := -nostdlib -no-pie -Wl,-T,kernel/linker.ld -Wl,-z,max-page-size=0x1000 -Wl,-z,common-page-size=0x1000 -Wl,-z,noexecstack -Wl,--gc-sections -Wl,--build-id=none -Wl,--orphan-handling=error
-KERNEL_SRCS := kernel/arch/x86_64/entry.S kernel/core/kstring.c kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c kernel/kmain.c
-KERNEL_HOST_SRCS := kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c kernel/kmain.c
+KERNEL_GFX_SRCS := kernel/gfx/kira_fb.c kernel/gfx/kira_font8x16.c kernel/gfx/kira_theme.c kernel/gfx/kira_wm.c kernel/gfx/kira_login.c kernel/gfx/kira_installer.c
+KERNEL_SRCS := kernel/arch/x86_64/entry.S kernel/core/kstring.c kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c $(KERNEL_GFX_SRCS) kernel/exec/kira_kexec.c kernel/kmain.c
+KERNEL_HOST_SRCS := kernel/arch/x86_64/gdt.c kernel/mm/pmm_vmm.c kernel/arch/x86_64/idt_fault.c kernel/hv/kira_ept.c kernel/hv/kira_hv_core.c kernel/core/kira_ksched.c $(KERNEL_GFX_SRCS) kernel/exec/kira_kexec.c kernel/kmain.c
 
 .PHONY: kernel test-kernel
 
@@ -110,4 +111,35 @@ test-kernel:
 	./build/test-kernel-core
 	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_core.c $(KERNEL_HOST_SRCS) -o build/test-kernel-core-asan
 	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/test-kernel-core-asan
-	rm -f build/test-kernel-core build/test-kernel-core-asan
+	$(CC) -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_gfx.c $(KERNEL_GFX_SRCS) -o build/test-kernel-gfx
+	./build/test-kernel-gfx
+	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_gfx.c $(KERNEL_GFX_SRCS) -o build/test-kernel-gfx-asan
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/test-kernel-gfx-asan
+	$(CC) -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_kexec.c kernel/exec/kira_kexec.c kernel/mm/pmm_vmm.c -o build/test-kernel-kexec
+	./build/test-kernel-kexec
+	$(CC) -std=c11 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_kexec.c kernel/exec/kira_kexec.c kernel/mm/pmm_vmm.c -o build/test-kernel-kexec-asan
+	ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/test-kernel-kexec-asan
+	rm -f build/test-kernel-core build/test-kernel-core-asan build/test-kernel-gfx build/test-kernel-gfx-asan build/test-kernel-kexec build/test-kernel-kexec-asan
+
+.PHONY: test-exec
+test-exec:
+	@mkdir -p build
+	@set -e; for pair in \
+	  "test_exec_elf64:src/runtime/exec/kira_exec_elf64.c" \
+	  "test_exec_pe64:src/runtime/exec/kira_exec_pe64.c" \
+	  "test_exec_macho64:src/runtime/exec/kira_exec_macho64.c" \
+	  "test_exec_dex_vm:src/runtime/exec/kira_exec_dex_vm.c" \
+	  "test_exec_ipa:src/runtime/exec/kira_exec_ipa.c" \
+	  "test_exec_sandbox:src/runtime/exec/kira_exec_sandbox.c" \
+	  "test_exec_abi_bridge:src/runtime/exec/kira_exec_abi_bridge.c" \
+	  "test_exec_dispatch:src/runtime/exec/kira_exec_dispatch.c"; do \
+	    t=$${pair%%:*}; s=$${pair#*:}; \
+	    $(CC) -std=c11 -O2 -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wvla -Wall -Wextra -Werror -Wstack-usage=65536 -Iinclude tests/runtime/$$t.c $$s -o build/$$t; \
+	    ./build/$$t; \
+	    $(CC) -std=c11 -O1 -g -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer -Wvla -Wall -Wextra -Werror -Iinclude tests/runtime/$$t.c $$s -o build/$$t-asan; \
+	    ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/$$t-asan; \
+	    rm -f build/$$t build/$$t-asan; \
+	done
+	$(CC) -std=c11 -O2 -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wvla -Wall -Wextra -Werror -Wstack-usage=65536 -Iinclude tests/runtime/test_runtime_parsers_adversarial.c src/common/kira_elf.c src/runtime/win32/kira_pe.c src/runtime/apple/kira_macho.c src/runtime/android/kira_dex.c -o build/test_runtime_adv && ./build/test_runtime_adv
+	$(CC) -std=c11 -O1 -g -D_GNU_SOURCE -fsanitize=address,undefined -fno-omit-frame-pointer -Wvla -Wall -Wextra -Werror -Iinclude tests/runtime/test_runtime_parsers_adversarial.c src/common/kira_elf.c src/runtime/win32/kira_pe.c src/runtime/apple/kira_macho.c src/runtime/android/kira_dex.c -o build/test_runtime_adv-asan && ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 ./build/test_runtime_adv-asan
+	rm -f build/test_runtime_adv build/test_runtime_adv-asan

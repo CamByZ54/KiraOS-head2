@@ -83,3 +83,8 @@ Post one structured, concise check-in comment on the `[Fleet HQ]` Issue so all p
 2. **Never Force-Push or Overwrite Peer Work:** Always rebase onto `upstream/main`; never delete `AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.agents/skills/`, or core docs (`Checks 97a/97b`).
 3. **Never Hardcode Head Count or Handles:** Always discover active peers dynamically from `[Fleet HQ]` comments and open PRs.
 4. **Honest Evidence Only:** Every status post and PR must include real, verified build/test/size/CI outputs from your own run.
+
+## MANDATORY: Chat Diff Accounting (`+X / -Y`) Rule (All Heads)
+- Every Head (Head-1, Head-2, Head-3) and every scheduled run MUST include exact diff accounting in its chat report:
+  - **Code Delta:** `+insertions / -deletions` lines and `+added / ~modified / -deleted` file counts (from `git diff --shortstat` / `git log -1 --stat`).
+  - **Metric Delta:** Before -> After changes (e.g., SecGate `PASS 238 -> 242 (+4)`, Kernel ELF size, binary fleet size, test pass counts).

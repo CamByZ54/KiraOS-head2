@@ -4836,6 +4836,72 @@ else
     fail "109b: Kernel contract-proof failed or >=64 KiB stack frames detected (mega_kern=$mega_kern_109)"
 fi
 
+# ---------------------------------------------------------------------------
+# Check 110: Freestanding Kernel Native Graphics, WM, Login & Installer Gate
+# ---------------------------------------------------------------------------
+echo ""
+echo "[110] Freestanding Kernel Native Graphics Gate (0 FP/SIMD, 0 >=64 KiB Stack, WCAG/WM/Login/Installer)..."
+gfx_fp_hits=0
+gfx_compile_err=0
+gfx_mega_stack=0
+for gf in kernel/gfx/kira_fb.c kernel/gfx/kira_font8x16.c kernel/gfx/kira_theme.c kernel/gfx/kira_wm.c kernel/gfx/kira_login.c kernel/gfx/kira_installer.c; do
+    if ! gcc -std=c11 -O2 -ffreestanding -nostdlib -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -fno-stack-protector -Wall -Wextra -Werror -Wvla -Iinclude -Ikernel/include -c "$gf" -o /tmp/kira_110_chk.o >/dev/null 2>&1; then
+        gfx_compile_err=$((gfx_compile_err + 1))
+    else
+        if objdump -d /tmp/kira_110_chk.o 2>/dev/null | grep -qE '%(xmm|ymm|zmm)[0-9]|%mm[0-7]|%st\('; then
+            gfx_fp_hits=$((gfx_fp_hits + 1))
+        fi
+    fi
+    if gcc -std=c11 -O2 -ffreestanding -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -Iinclude -Ikernel/include -Wstack-usage=65536 -c "$gf" -o /tmp/kira_110_stk.o 2>&1 | grep -q 'stack usage is'; then
+        gfx_mega_stack=$((gfx_mega_stack + 1))
+    fi
+done
+rm -f /tmp/kira_110_chk.o /tmp/kira_110_stk.o
+
+if [[ "$gfx_compile_err" -eq 0 && "$gfx_fp_hits" -eq 0 ]] && [[ -f build/kira-kernel.elf ]]; then
+    pass "110a: Freestanding kernel/gfx/*.c builds cleanly with 0 FP/SIMD instructions (100% integer-only -mgeneral-regs-only)"
+else
+    fail "110a: kernel/gfx freestanding build or FP/SIMD audit failed (compile_err=$gfx_compile_err fp_hits=$gfx_fp_hits)"
+fi
+
+if [[ "$gfx_mega_stack" -eq 0 ]] &&    gcc -std=c11 -O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DKIRA_KERNEL_HOST_TEST=1 -Wvla -Wall -Wextra -Werror -Iinclude -Ikernel/include tests/kernel/test_kernel_gfx.c kernel/gfx/kira_fb.c kernel/gfx/kira_font8x16.c kernel/gfx/kira_theme.c kernel/gfx/kira_wm.c kernel/gfx/kira_login.c kernel/gfx/kira_installer.c -o /tmp/kira_110_test >/dev/null 2>&1 &&    /tmp/kira_110_test >/dev/null 2>&1; then
+    pass "110b: test_kernel_gfx PASS (_FORTIFY_SOURCE=3) & 0 >=64 KiB stack frames in kernel/gfx/"
+else
+    fail "110b: test_kernel_gfx failed or >=64 KiB stack frame detected (mega_stack=$gfx_mega_stack)"
+fi
+rm -f /tmp/kira_110_test
+
+# ---------------------------------------------------------------------------
+# Check 111: Live Guest Binary Execution (ELF64/PE32+/Mach-O/APK-DEX/IPA + W^X)
+# ---------------------------------------------------------------------------
+echo ""
+echo "[111] Live Guest Binary Execution & Freestanding Kernel ELF64 Gate (0 >=64 KiB Stack, 0 FP/SIMD, W^X)..."
+exec_err=0
+for ef in src/runtime/exec/kira_exec_elf64.c src/runtime/exec/kira_exec_pe64.c src/runtime/exec/kira_exec_macho64.c src/runtime/exec/kira_exec_dex_vm.c src/runtime/exec/kira_exec_ipa.c src/runtime/exec/kira_exec_sandbox.c src/runtime/exec/kira_exec_abi_bridge.c src/runtime/exec/kira_exec_dispatch.c; do
+    if ! gcc -std=c11 -O2 -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wvla -Wall -Wextra -Werror -Wstack-usage=65536 -Iinclude -c "$ef" -o /tmp/kira_111_chk.o >/dev/null 2>&1; then
+        exec_err=$((exec_err + 1))
+    fi
+done
+kexec_fp=0
+if ! gcc -std=c11 -O2 -ffreestanding -nostdlib -fno-builtin -mno-red-zone -mcmodel=kernel -fno-pie -mno-mmx -mno-sse -mno-sse2 -mgeneral-regs-only -fno-stack-protector -Wall -Wextra -Werror -Wvla -Wstack-usage=65536 -Iinclude -Ikernel/include -c kernel/exec/kira_kexec.c -o /tmp/kira_111_kexec.o >/dev/null 2>&1; then
+    exec_err=$((exec_err + 1))
+elif objdump -d /tmp/kira_111_kexec.o 2>/dev/null | grep -qE '%(xmm|ymm|zmm)[0-9]|%mm[0-7]|%st\('; then
+    kexec_fp=1
+fi
+rm -f /tmp/kira_111_chk.o /tmp/kira_111_kexec.o
+
+if [[ "$exec_err" -eq 0 && "$kexec_fp" -eq 0 ]]; then
+    pass "111a: All 8 live guest-exec modules + freestanding kernel/exec/kira_kexec.c build cleanly (0 >=64 KiB stack, 0 kernel FP/SIMD)"
+else
+    fail "111a: Live guest-exec build or kernel FP/SIMD audit failed (exec_err=$exec_err kexec_fp=$kexec_fp)"
+fi
+
+if make -s test-exec >/dev/null 2>&1; then
+    pass "111b: All 9 live guest-exec & adversarial suites PASS (_FORTIFY_SOURCE=3 + ASan/UBSan)"
+else
+    fail "111b: Live guest-exec test suite failed"
+fi
+
 echo "============================================================"
 echo " Security Gate Summary: PASS=$PASS  FAIL=$FAIL"
 echo "============================================================"
