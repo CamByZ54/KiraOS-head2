@@ -1,3 +1,10 @@
+/*
+ * Contract: kira_ipa_module
+ *   requires:   non-NULL IPA/ZIP buffer or validated path without traversal.
+ *   ensures:    verifies Payload/<app>.app/Info.plist and Mach-O binary containment.
+ *   terminates: bounded by ZIP entry count.
+ *   effects:    writes IPA inspection result only.
+ */
 #include "kira_ipa.h"
 
 #include <string.h>

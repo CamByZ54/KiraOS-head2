@@ -21,6 +21,14 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
+
+/*
+ * Contract: kira_ios_sandbox_module
+ *   requires:   non-NULL iOS container/entitlement profile.
+ *   ensures:    enforces fail-closed iOS seatbelt-to-Landlock/seccomp mapping.
+ *   terminates: bounded by entitlement rule count.
+ *   effects:    writes sandbox plan struct only.
+ */
 #endif
 
 #define KIRA_IOS_CONTAINER_ENT_ALLOWED_MASK \

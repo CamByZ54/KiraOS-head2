@@ -10,6 +10,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_macho_module
+ *   requires:   non-NULL Mach-O/Fat buffer and bounded len >= mach_header.
+ *   ensures:    validates MH_MAGIC_64/FAT_MAGIC, load-command sizes, and segment
+ *               bounds without integer overflow.
+ *   terminates: bounded by ncmds and nfat_arch.
+ *   effects:    writes parsed Mach-O info struct only.
+ */
+
 /* Section type mask and zerofill types (no file-backed payload) */
 #define KIRA_MACHO_SECTION_TYPE_MASK          0x000000FFU
 #define KIRA_MACHO_S_ZEROFILL                 0x00000001U
