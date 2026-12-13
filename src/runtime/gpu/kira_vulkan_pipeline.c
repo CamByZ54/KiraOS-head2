@@ -1,4 +1,11 @@
 /*
+ * Contract: kira_vk_pipe_validate
+ *   requires:   pipe != NULL.
+ *   ensures:    verifies Vulkan pipeline stage/descriptor/layout bounds.
+ *   terminates: bounded by stage count.
+ *   effects:    none (pure validation).
+ */
+/*
  * KiraOS v2.8.0 - Vulkan Pipeline Cache Binary Header & LRU Shader Pipeline Store
  */
 

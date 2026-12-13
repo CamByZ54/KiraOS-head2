@@ -410,6 +410,14 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
 /* Core PE parser                                                             */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_pe_parse
+ *   requires:   out != NULL; buf != NULL when len > 0.
+ *   ensures:    validates DOS/NT/Optional PE32/PE32+ headers and section bounds
+ *               without integer overflow; returns 0 on valid PE or < 0 on reject.
+ *   terminates: bounded by PE section count.
+ *   effects:    writes *out only; zero heap allocation.
+ */
 int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_PE_ERR_ARGS;

@@ -1,4 +1,12 @@
 /*
+ * Contract: kira_spirv_validate
+ *   requires:   words != NULL when word_count > 0.
+ *   ensures:    verifies SPIR-V 0x07230203 magic, version, and instruction word-count
+ *               bounds without integer overflow.
+ *   terminates: linear scan of words[0..word_count).
+ *   effects:    writes optional out info struct only.
+ */
+/*
  * KiraOS v2.7.0 - Khronos SPIR-V Binary Shader Module Inspector & Synthetic Builder
  */
 

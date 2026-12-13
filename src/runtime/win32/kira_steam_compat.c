@@ -1,3 +1,10 @@
+/*
+ * Contract: kira_steam_compat_resolve
+ *   requires:   app_id/env inputs validated for traversal and control bytes.
+ *   ensures:    populates deterministic Proton/DXVK compatibility profile.
+ *   terminates: bounded table lookup.
+ *   effects:    writes output profile struct only.
+ */
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_steam_compat.h"

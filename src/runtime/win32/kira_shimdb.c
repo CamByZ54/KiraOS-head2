@@ -91,6 +91,13 @@ size_t kira_shimdb_count(void) {
     return sizeof(k_shimdb_entries) / sizeof(k_shimdb_entries[0]);
 }
 
+/*
+ * Contract: kira_shimdb_lookup
+ *   requires:   exe_name != NULL and out != NULL (or returns negative error).
+ *   ensures:    bounded case-insensitive shim match against static AppCompat table.
+ *   terminates: bounded by static shim entry count.
+ *   effects:    writes *out only.
+ */
 int kira_shimdb_lookup(const char *exe_path, uint32_t host_ram_mib,
                        uint32_t gfx_api_mask, kira_shim_plan_t *out) {
     if (!exe_path || !exe_path[0] || !out) {

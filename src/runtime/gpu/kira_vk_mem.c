@@ -1,4 +1,11 @@
 /*
+ * Contract: kira_vk_mem_alloc
+ *   requires:   pool != NULL, size > 0, alignment power-of-two (2 MiB HugePage-ready).
+ *   ensures:    overflow-safe aligned sub-allocation within pool capacity.
+ *   terminates: bounded by free-block count.
+ *   effects:    updates pool metadata only.
+ */
+/*
  * KiraOS v3.1.0 - Vulkan GPU Device-Memory Sub-Allocator Implementation
  *
  * Implements VMA-style best-fit sub-allocation over a contiguous GPU memory
