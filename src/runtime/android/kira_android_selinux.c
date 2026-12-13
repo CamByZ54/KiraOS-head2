@@ -304,7 +304,7 @@ int kira_selinux_parse_ctx(const char *str, kira_selinux_ctx_t *out) {
 
 static int append_fmt(char *buf, size_t buf_size, size_t *pos, const char *str) {
     size_t n = strlen(str);
-    if (*pos + n >= buf_size) {
+    if (n >= buf_size || *pos >= buf_size - n) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     memcpy(buf + *pos, str, n);
@@ -498,6 +498,10 @@ static int normalize_path(const char *in, char *out, size_t out_size) {
         }
         const char *seg_start = p;
         while (*p != '\0' && *p != '/') {
+            unsigned char uc = (unsigned char)*p;
+            if (uc < 0x20U || uc == 0x7FU) {
+                return KIRA_SELINUX_ERR_INVAL;
+            }
             p++;
         }
         size_t seg_len = (size_t)(p - seg_start);
@@ -897,6 +901,10 @@ void kira_selinux_fc_init(kira_selinux_fc_db_t *db) {
 
 static bool validate_fc_pattern(const char *pattern, size_t plen) {
     for (size_t i = 0; i < plen; i++) {
+        unsigned char uc = (unsigned char)pattern[i];
+        if (uc < 0x20U || uc == 0x7FU) {
+            return false;
+        }
         if (pattern[i] == '\\') {
             if (i + 1 >= plen) {
                 return false; /* trailing dangling backslash */

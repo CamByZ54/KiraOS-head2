@@ -5,7 +5,9 @@
  *   terminates: bounded table lookup.
  *   effects:    writes output profile struct only.
  */
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "kira_steam_compat.h"
 
@@ -350,6 +352,14 @@ int kira_steam_compat_validate_appid_str(const char *appid_str,
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_compat_validate_prefix_path
+ *   requires:   prefix_path != NULL.
+ *   ensures:    rejects empty paths, control/non-ASCII/backslash bytes, '..' segments,
+ *               and lengths >= KIRA_STEAM_MAX_PATH.
+ *   terminates: bounded by strlen(prefix_path).
+ *   effects:    none (read-only validation).
+ */
 int kira_steam_compat_validate_prefix_path(const char *prefix_path) {
     if (prefix_path == NULL || prefix_path[0] == '\0') {
         return KIRA_STEAM_ERR_ARGS;
@@ -363,6 +373,14 @@ int kira_steam_compat_validate_prefix_path(const char *prefix_path) {
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_compat_prefix_hardened_ok
+ *   requires:   prefix_path != NULL.
+ *   ensures:    verifies path safety, 0700 non-symlink directory, and absence of
+ *               dosdevices/z: or pfx/dosdevices/z: host root exposure.
+ *   terminates: constant time.
+ *   effects:    performs lstat() checks only.
+ */
 bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
     if (kira_steam_compat_validate_prefix_path(prefix_path) != KIRA_STEAM_OK) {
         return false;
@@ -423,6 +441,14 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
     return true;
 }
 
+/*
+ * Contract: kira_steam_parse_acf
+ *   requires:   acf_text != NULL and out != NULL.
+ *   ensures:    parses AppState fields with bounded token buffers, depth <= KIRA_STEAM_MAX_DEPTH,
+ *               and safe installdir validation.
+ *   terminates: bounded by strlen(acf_text).
+ *   effects:    writes *out only.
+ */
 int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
     if (acf_text == NULL || out == NULL) {
         return KIRA_STEAM_ERR_ARGS;
@@ -583,6 +609,14 @@ static int kira_steam_cmp_game_appid(const void *a, const void *b) {
     return 0;
 }
 
+/*
+ * Contract: kira_steam_scan_steamapps
+ *   requires:   dir_path != NULL; out != NULL if max_games > 0.
+ *   ensures:    reads regular appmanifest_*.acf files via openat(O_NOFOLLOW) bounded by
+ *               KIRA_STEAM_MAX_ACF_SIZE and sorts results deterministically by appid.
+ *   terminates: bounded by directory entries and max_games.
+ *   effects:    reads manifest files and writes out[0..count).
+ */
 int kira_steam_scan_steamapps(const char *dir_path,
                               kira_steam_game_t *out,
                               size_t max_games) {
@@ -725,6 +759,14 @@ int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz) {
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_build_launch_cmd
+ *   requires:   game, proton_path, compatdata_root, out_cmd != NULL; cmd_sz > 0.
+ *   ensures:    validates paths/installdir against traversal/control bytes and escapes
+ *               shell metacharacters inside double quotes.
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH.
+ *   effects:    writes out_cmd only.
+ */
 int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
                                 const char *proton_path,
                                 const char *compatdata_root,

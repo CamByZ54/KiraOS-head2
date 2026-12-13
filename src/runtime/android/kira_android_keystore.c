@@ -11,6 +11,7 @@
 
 #if defined(__linux__)
 #include <sys/random.h>
+#endif
 
 /*
  * Contract: kira_android_keystore_module
@@ -19,7 +20,6 @@
  *   terminates: bounded slot scan.
  *   effects:    updates keystore state only.
  */
-#endif
 
 /* ============================================================================
  * Volatile zeroization barrier (non-elidable under -O2 / LTO)

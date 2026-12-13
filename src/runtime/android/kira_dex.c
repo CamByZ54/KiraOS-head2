@@ -10,6 +10,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_dex_module
+ *   requires:   non-NULL DEX buffer/path and valid output info pointer.
+ *   ensures:    validates DEX magic, header, Adler-32, section bounds, and 5-byte ULEB128 without overflow.
+ *   terminates: bounded by file_size and KIRA_DEX_ULEB128_MAX_BYTES.
+ *   effects:    writes parsed DEX info struct only.
+ */
+
 #define KIRA_DEX_ADLER_MOD   65521U
 #define KIRA_DEX_ADLER_NMAX  4096U
 
@@ -309,8 +317,14 @@ int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
 }
 
 int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
-    if (path == NULL || out == NULL) {
+    if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_DEX_ERR_ARGS;
+    }
+    for (const char *p = path; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20U || c == 0x7FU) {
+            return KIRA_DEX_ERR_ARGS;
+        }
     }
 
     memset(out, 0, sizeof(*out));

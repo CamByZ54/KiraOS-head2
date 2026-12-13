@@ -19,6 +19,17 @@ static int kira_oci_is_lower_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
 
+/*
+ * Validate an OCI content digest ("sha256:<64hex>" or "sha512:<128hex>").
+ *
+ * Contract:
+ *   requires:   digest == NULL || NUL-terminated; hex_out writable if non-NULL.
+ *   ensures:    Sets *hex_out = NULL initially; returns SHA256/SHA512 and sets
+ *               *hex_out to the lowercase hex suffix iff format and exact length match;
+ *               otherwise returns KIRA_OCI_ALG_UNKNOWN.
+ *   terminates: Always terminates in O(1) bounded time (<= 136 chars checked).
+ *   effects:    Writes *hex_out if non-NULL; no heap allocation or I/O.
+ */
 kira_oci_digest_alg_t kira_oci_digest_algorithm(const char *digest,
                                                 const char **hex_out) {
     kira_oci_digest_alg_t alg = KIRA_OCI_ALG_UNKNOWN;
@@ -60,10 +71,29 @@ kira_oci_digest_alg_t kira_oci_digest_algorithm(const char *digest,
     return alg;
 }
 
+/*
+ * Return 1 if digest is a valid OCI sha256/sha512 lowercase hex digest, else 0.
+ *
+ * Contract:
+ *   requires:   digest == NULL || NUL-terminated.
+ *   ensures:    Returns 1 iff kira_oci_digest_algorithm(digest, NULL) != KIRA_OCI_ALG_UNKNOWN.
+ *   terminates: Always terminates in O(1) bounded time.
+ *   effects:    Pure read-only validation; no memory mutations or I/O.
+ */
 int kira_oci_validate_digest(const char *digest) {
     return kira_oci_digest_algorithm(digest, NULL) != KIRA_OCI_ALG_UNKNOWN ? 1 : 0;
 }
 
+/*
+ * Format a traversal-safe OCI layout relative blob path "blobs/<alg>/<hex>".
+ *
+ * Contract:
+ *   requires:   digest == NULL || NUL-terminated; out_buf == NULL || out_buf[0..out_cap-1] writable.
+ *   ensures:    Returns KIRA_OCI_OK and writes NUL-terminated "blobs/<alg>/<hex>"
+ *               iff digest is valid and out_cap suffices; else KIRA_OCI_ERR_*.
+ *   terminates: Always terminates in O(1) bounded time.
+ *   effects:    Writes out_buf; no heap allocation or I/O.
+ */
 int kira_oci_blob_relpath(const char *digest, char *out_buf, size_t out_cap) {
     const char *hex = NULL;
     const char *alg_name = NULL;
@@ -805,6 +835,17 @@ static int parse_descriptor_array(kira_oci_json_t *j,
 /* Public OCI Manifest & Index parsers                                       */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Parse and validate an OCI v2 image manifest JSON document.
+ *
+ * Contract:
+ *   requires:   json == NULL || NUL-terminated; out == NULL || *out writable.
+ *   ensures:    Enforces schemaVersion==2, required config/layers descriptors, depth limit,
+ *               unique layer digests, KIRA_OCI_MAX_LAYER_BYTES, and uint64 total-byte
+ *               non-overflow; returns KIRA_OCI_OK or KIRA_OCI_ERR_*.
+ *   terminates: Always terminates in O(strlen(json) + layer_count^2) time.
+ *   effects:    Writes *out; no heap allocation or I/O.
+ */
 int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
     kira_oci_json_t j;
     int rc;
@@ -942,6 +983,16 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
     return KIRA_OCI_OK;
 }
 
+/*
+ * Parse and validate an OCI v2 image index JSON document.
+ *
+ * Contract:
+ *   requires:   json == NULL || NUL-terminated; out == NULL || *out writable.
+ *   ensures:    Enforces schemaVersion==2, required manifests array, depth limit, and
+ *               descriptor validity; returns KIRA_OCI_OK or KIRA_OCI_ERR_*.
+ *   terminates: Always terminates in O(strlen(json)) time.
+ *   effects:    Writes *out; no heap allocation or I/O.
+ */
 int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
     kira_oci_json_t j;
     int rc;
@@ -1053,6 +1104,16 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
 /* Platform selection                                                        */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Select the first manifest descriptor in index matching os, arch, and optional variant.
+ *
+ * Contract:
+ *   requires:   index == NULL || *index readable; os/arch/variant NUL-terminated if non-NULL.
+ *   ensures:    Returns pointer into index->manifests on match, or NULL on invalid
+ *               arguments or no matching descriptor.
+ *   terminates: Always terminates in O(manifest_count) time (<= KIRA_OCI_MAX_MANIFESTS).
+ *   effects:    Pure read-only search; no memory mutations or I/O.
+ */
 const kira_oci_descriptor_t *kira_oci_select_platform_variant(const kira_oci_index_t *index,
                                                               const char *os,
                                                               const char *arch,
@@ -1082,6 +1143,15 @@ const kira_oci_descriptor_t *kira_oci_select_platform_variant(const kira_oci_ind
     return NULL;
 }
 
+/*
+ * Select the first manifest descriptor in index matching os and arch (any variant).
+ *
+ * Contract:
+ *   requires:   index == NULL || *index readable; os/arch NUL-terminated if non-NULL.
+ *   ensures:    Equivalent to kira_oci_select_platform_variant(index, os, arch, NULL).
+ *   terminates: Always terminates in O(manifest_count) time.
+ *   effects:    Pure read-only search; no memory mutations or I/O.
+ */
 const kira_oci_descriptor_t *kira_oci_select_platform(const kira_oci_index_t *index,
                                                       const char *os,
                                                       const char *arch) {
@@ -1092,6 +1162,15 @@ const kira_oci_descriptor_t *kira_oci_select_platform(const kira_oci_index_t *in
 /* Error descriptions                                                        */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Map a KIRA_OCI_* status code to a static human-readable description.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_oci_strerror(int err) {
     switch (err) {
         case KIRA_OCI_OK:                return "ok";

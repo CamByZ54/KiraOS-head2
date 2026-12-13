@@ -248,6 +248,16 @@ static bool valid_fs_path_slice(const char *s, size_t len) {
 
 /* ---------------- Public App-ID & Ref API ---------------- */
 
+/*
+ * Validate a reverse-DNS Flatpak application ID (>= 3 dot-separated segments).
+ *
+ * Contract:
+ *   requires:   app_id == NULL || NUL-terminated; out_segments writable if non-NULL.
+ *   ensures:    Rejects control chars, "..", empty/leading/trailing dots, and invalid
+ *               segment characters; sets *out_segments and returns true iff valid.
+ *   terminates: Always terminates bounded by KIRA_FLATPAK_ID_MAX.
+ *   effects:    Writes *out_segments if non-NULL and valid; no heap allocation or I/O.
+ */
 bool kira_flatpak_validate_app_id(const char *app_id, uint32_t *out_segments) {
     if (!app_id || app_id[0] == '\0') {
         return false;
@@ -311,6 +321,16 @@ bool kira_flatpak_validate_app_id(const char *app_id, uint32_t *out_segments) {
     return true;
 }
 
+/*
+ * Parse a 4-part Flatpak ref string ("app|runtime/<app_id>/<arch>/<branch>").
+ *
+ * Contract:
+ *   requires:   ref == NULL || NUL-terminated; out == NULL || *out writable.
+ *   ensures:    Rejects control chars, "..", and '\'; returns KIRA_FLATPAK_OK and
+ *               populates *out iff all 4 components pass validation; else zeroes *out.
+ *   terminates: Always terminates bounded by KIRA_FLATPAK_REF_MAX.
+ *   effects:    Writes *out; no heap allocation or I/O.
+ */
 int kira_flatpak_parse_ref(const char *ref, kira_flatpak_ref_t *out) {
     if (!ref || !out) {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -407,6 +427,16 @@ int kira_flatpak_parse_ref(const char *ref, kira_flatpak_ref_t *out) {
     return KIRA_FLATPAK_OK;
 }
 
+/*
+ * Format a validated kira_flatpak_ref_t into "kind/app_id/arch/branch".
+ *
+ * Contract:
+ *   requires:   ref == NULL || *ref readable; out_buf == NULL || out_buf[0..out_cap-1] writable.
+ *   ensures:    Returns KIRA_FLATPAK_OK and writes NUL-terminated ref iff fields are
+ *               valid and out_cap suffices; otherwise KIRA_FLATPAK_ERR_*.
+ *   terminates: Always terminates in O(1) bounded time.
+ *   effects:    Writes out_buf; no heap allocation or I/O.
+ */
 int kira_flatpak_format_ref(const kira_flatpak_ref_t *ref, char *out_buf, size_t out_cap) {
     if (!ref || !out_buf || out_cap == 0) {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -561,6 +591,17 @@ static int parse_filesystem_list(const char *val, size_t val_len,
     return KIRA_FLATPAK_OK;
 }
 
+/*
+ * Parse a Flatpak metadata INI string into kira_flatpak_meta_t.
+ *
+ * Contract:
+ *   requires:   ini_text == NULL || NUL-terminated; out == NULL || *out writable.
+ *   ensures:    Bounds input to KIRA_FLATPAK_METADATA_MAX_BYTES, rejects disallowed
+ *               control chars and traversal tokens, and requires [Application]/[Runtime]
+ *               or [Context]; returns KIRA_FLATPAK_OK or clears *out on error.
+ *   terminates: Always terminates in O(min(strlen(ini_text), KIRA_FLATPAK_METADATA_MAX_BYTES)).
+ *   effects:    Writes *out; no heap allocation or I/O.
+ */
 int kira_flatpak_parse_metadata(const char *ini_text, kira_flatpak_meta_t *out) {
     if (!ini_text || !out) {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -723,6 +764,16 @@ int kira_flatpak_parse_metadata(const char *ini_text, kira_flatpak_meta_t *out) 
     return KIRA_FLATPAK_OK;
 }
 
+/*
+ * Open and parse a Flatpak metadata INI file with symlink/traversal guards.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; out == NULL || *out writable.
+ *   ensures:    Rejects control chars and "..", opens with O_NOFOLLOW | O_CLOEXEC,
+ *               verifies S_ISREG and no embedded NULs, and parses bounded content.
+ *   terminates: Always terminates bounded by KIRA_FLATPAK_METADATA_MAX_BYTES.
+ *   effects:    Opens/reads/closes path, allocates temporary heap buffer, writes *out.
+ */
 int kira_flatpak_parse_metadata_file(const char *path, kira_flatpak_meta_t *out) {
     if (!path || !out || path[0] == '\0') {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -813,6 +864,16 @@ static kira_flatpak_fs_level_t classify_fs_entry(const kira_flatpak_fs_entry_t *
     return is_ro ? KIRA_FLATPAK_FS_XDG_RO : KIRA_FLATPAK_FS_XDG_RW;
 }
 
+/*
+ * Evaluate effective sandbox permissions and risk score from parsed metadata.
+ *
+ * Contract:
+ *   requires:   meta == NULL || *meta readable; sb == NULL || *sb writable.
+ *   ensures:    Validates item counts and tokens, resolves filesystem overrides in order,
+ *               and populates *sb with risk_score in [0, 100] and risk_tier on OK.
+ *   terminates: Always terminates in O(items^2) time (items <= KIRA_FLATPAK_MAX_ITEMS).
+ *   effects:    Writes *sb; no heap allocation or I/O.
+ */
 int kira_flatpak_eval_sandbox(const kira_flatpak_meta_t *meta, kira_flatpak_sandbox_t *sb) {
     if (!meta || !sb) {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -1053,6 +1114,16 @@ static uint32_t compute_escape_risk_flags(const kira_flatpak_sandbox_t *sb) {
     return flags;
 }
 
+/*
+ * Audit Flatpak metadata for high-risk sandbox escape permission flags.
+ *
+ * Contract:
+ *   requires:   meta == NULL || *meta readable; out_status writable if non-NULL.
+ *   ensures:    Returns bitmask of KIRA_FLATPAK_RISK_FLAG_*; if out_status != NULL,
+ *               sets KIRA_FLATPAK_ERR_POLICY when strict_mode && flags != 0.
+ *   terminates: Always terminates in O(items^2) time.
+ *   effects:    Writes *out_status if non-NULL; no heap allocation or I/O.
+ */
 uint32_t kira_flatpak_audit_permissions(const kira_flatpak_meta_t *meta,
                                         bool strict_mode,
                                         int *out_status) {
@@ -1081,6 +1152,16 @@ uint32_t kira_flatpak_audit_permissions(const kira_flatpak_meta_t *meta,
     return flags;
 }
 
+/*
+ * Evaluate sandbox permissions and enforce strict-mode rejection on escape flags.
+ *
+ * Contract:
+ *   requires:   meta == NULL || *meta readable; sb/out_risk_flags writable if non-NULL.
+ *   ensures:    Populates *sb and *out_risk_flags; if strict_mode && flags != 0,
+ *               zeroes *sb and returns KIRA_FLATPAK_ERR_POLICY.
+ *   terminates: Always terminates in O(items^2) time.
+ *   effects:    Writes *sb and optional *out_risk_flags; no heap allocation or I/O.
+ */
 int kira_flatpak_eval_sandbox_strict(const kira_flatpak_meta_t *meta,
                                      bool strict_mode,
                                      kira_flatpak_sandbox_t *sb,
@@ -1112,6 +1193,15 @@ int kira_flatpak_eval_sandbox_strict(const kira_flatpak_meta_t *meta,
 
 /* ---------------- String helpers ---------------- */
 
+/*
+ * Return the human-readable string for a Flatpak ref kind.
+ *
+ * Contract:
+ *   requires:   Any kira_flatpak_ref_kind_t enum value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_flatpak_kind_str(kira_flatpak_ref_kind_t kind) {
     switch (kind) {
         case KIRA_FLATPAK_REF_APP:     return "app";
@@ -1120,6 +1210,15 @@ const char *kira_flatpak_kind_str(kira_flatpak_ref_kind_t kind) {
     }
 }
 
+/*
+ * Return the human-readable string for a Flatpak filesystem access level.
+ *
+ * Contract:
+ *   requires:   Any kira_flatpak_fs_level_t enum value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_flatpak_fs_level_str(kira_flatpak_fs_level_t level) {
     switch (level) {
         case KIRA_FLATPAK_FS_NONE:    return "none";
@@ -1133,6 +1232,15 @@ const char *kira_flatpak_fs_level_str(kira_flatpak_fs_level_t level) {
     }
 }
 
+/*
+ * Return the human-readable string for a Flatpak sandbox risk tier.
+ *
+ * Contract:
+ *   requires:   Any kira_flatpak_risk_tier_t enum value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_flatpak_risk_tier_str(kira_flatpak_risk_tier_t tier) {
     switch (tier) {
         case KIRA_FLATPAK_RISK_LOW:      return "LOW";

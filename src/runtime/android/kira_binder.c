@@ -2,6 +2,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_binder_module
+ *   requires:   non-NULL parcel/transaction/service-manager descriptors and valid capacities.
+ *   ensures:    enforces 4-byte aligned bounds-checked parcel codecs and transaction framing.
+ *   terminates: linear pass over bounded parcel strings/bytes and fixed service table.
+ *   effects:    updates caller-owned parcel, transaction, or service-manager state only.
+ */
+
 /* --------------------------------------------------------------------------
  * Endian-safe little-endian helpers (C11 strict-aliasing safe)
  * -------------------------------------------------------------------------- */

@@ -640,13 +640,46 @@ static const char *sec_profile_workload_desc(kira_sec_profile_t profile) {
     }
 }
 
+/*
+ * Detect executable/package container format from the first 64 bytes of a regular file.
+ *
+ * Contract:
+ *   requires:   path == NULL || path is NUL-terminated; read_out == NULL || writable.
+ *   ensures:    Opens path with O_RDONLY | O_NOFOLLOW | O_CLOEXEC, verifies S_ISREG,
+ *               reads up to 64 bytes, sets *read_out when non-NULL, and returns
+ *               the detected kira_app_fmt_t (or KIRA_RUN_FMT_UNKNOWN on error/symlink).
+ *   terminates: Always terminates in O(1) I/O (bounded 64-byte header read).
+ *   effects:    Read-only file open/fstat/read on path; mutates *read_out if non-NULL.
+ */
 static kira_app_fmt_t detect_format(const char *path, size_t *read_out) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return KIRA_RUN_FMT_UNKNOWN;
+    if (!path || path[0] == '\0') {
+        if (read_out) *read_out = 0U;
+        return KIRA_RUN_FMT_UNKNOWN;
+    }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (read_out) *read_out = 0U;
+        return KIRA_RUN_FMT_UNKNOWN;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        if (read_out) *read_out = 0U;
+        return KIRA_RUN_FMT_UNKNOWN;
+    }
     uint8_t buf[64];
     memset(buf, 0, sizeof(buf));
-    size_t n = fread(buf, 1, sizeof(buf), f);
-    fclose(f);
+    size_t n = 0U;
+    while (n < sizeof(buf)) {
+        ssize_t r = read(fd, buf + n, sizeof(buf) - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        n += (size_t)r;
+    }
+    close(fd);
     if (read_out) *read_out = n;
 
     if (n >= 4 && buf[0] == 0x7F && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F') return KIRA_RUN_FMT_LINUX_ELF64;
@@ -2494,6 +2527,17 @@ static int kira_worker_confine(const kira_worker_cfg_t *cfg) {
 static const kira_lw_policy_t *g_pwa_lw_pol = NULL;
 static const char *g_pwa_lw_url = NULL;
 
+/*
+ * Execute an ELF64 binary inside a Landlock + seccomp-BPF + rlimit sandbox.
+ *
+ * Contract:
+ *   requires:   argv_exec != NULL; path == NULL || NUL-terminated.
+ *   ensures:    Validates Landlock exec path and ABI policy before forking;
+ *               executes via fexecve(exec_fd) when exec_fd >= 0, else execv(path).
+ *               Returns child exit status (>= 0) or negative error code.
+ *   terminates: Terminates once the forked child exits and is reaped via waitpid().
+ *   effects:    Enforces Landlock/seccomp/rlimits in child, spawns process, writes stderr.
+ */
 __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *path, int exec_fd,
                                          char *const argv_exec[],
                                          kira_sec_profile_t profile,
@@ -2633,6 +2677,16 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
     return WIFEXITED(st) ? WEXITSTATUS(st) : -3;
 }
 
+/*
+ * Open an ELF64 target with O_NOFOLLOW, verify its 64-byte header, and run it sandboxed.
+ *
+ * Contract:
+ *   requires:   argv_exec != NULL; path == NULL || NUL-terminated.
+ *   ensures:    Rejects empty/disallowed paths (-5), symlinks/non-regular/truncated
+ *               ELF64 headers (-6), and delegates to exec_sandboxed_elf_profile_ex().
+ *   terminates: Terminates after child completion or on preflight error.
+ *   effects:    Opens path with O_NOFOLLOW, reads 64-byte header, spawns sandboxed child.
+ */
 __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path, char *const argv_exec[],
                                       kira_sec_profile_t profile,
                                       const kira_rlimits_t *limits) {
@@ -2678,7 +2732,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path
         if (r == 0) break;
         got += (size_t)r;
     }
-    if (got < 5 || hdr[0] != 0x7Fu || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' ||
+    if (got < sizeof(hdr) || hdr[0] != 0x7Fu || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F' ||
         hdr[4] != 2u) {
         fprintf(stderr, "[kira-run] Target '%s' is not a valid ELF64 binary\n", path);
         close(exec_fd);
@@ -2693,6 +2747,16 @@ __attribute__((noinline)) static int exec_sandboxed_elf(const char *path, char *
     return exec_sandboxed_elf_profile(path, argv_exec, KIRA_PROFILE_STRICT, NULL);
 }
 
+/*
+ * Validate a package app_id against traversal, slashes, and control characters.
+ *
+ * Contract:
+ *   requires:   app_id == NULL || app_id is NUL-terminated.
+ *   ensures:    Returns 0 iff app_id is 1..47 chars of [A-Za-z0-9._-], not "."/"..",
+ *               does not start with '.', and contains no ".." substring; else -1.
+ *   terminates: Always terminates in O(min(strlen(app_id), 48)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static int validate_pkg_app_id(const char *app_id) {
     if (!app_id || app_id[0] == '\0' ||
         strcmp(app_id, ".") == 0 || strcmp(app_id, "..") == 0 ||
@@ -2739,6 +2803,17 @@ static bool is_path_strictly_inside(const char *parent_canon, const char *child_
     return child_canon[plen] == '/' && child_canon[plen + 1] != '\0';
 }
 
+/*
+ * Execute a packaged ELF64 payload from <store_root>/active/<app_id>/payload.bin.
+ *
+ * Contract:
+ *   requires:   store_root == NULL || NUL-terminated; app_id == NULL || NUL-terminated.
+ *   ensures:    Validates app_id, canonicalizes store_root/payload via realpath(),
+ *               opens payload with O_NOFOLLOW, verifies containment and ELF64 magic,
+ *               and executes via fexecve() inside the requested sandbox profile.
+ *   terminates: Terminates after sandboxed child completion or on validation/I/O error.
+ *   effects:    Filesystem stat/open/read/fchmod and sandboxed process execution.
+ */
 __attribute__((noinline)) static int cmd_exec_pkg(const char *store_root, const char *app_id,
                         int extra_argc, char **extra_argv,
                         kira_sec_profile_t profile,
@@ -3620,6 +3695,17 @@ static void inspect_oci_emit_error(const char *path, const char *err_msg, bool a
     printf("  Error  : %s\n", err_msg ? err_msg : "unknown error");
 }
 
+/*
+ * Inspect and validate an OCI image manifest JSON file safely.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated.
+ *   ensures:    Opens path with O_NOFOLLOW, verifies S_ISREG and <= 1 MiB,
+ *               rejects embedded NULs, parses via kira_oci_parse_manifest(), and
+ *               emits human or JSON summary; returns 0 on success, 1 on error.
+ *   terminates: Always terminates in O(file_size) time.
+ *   effects:    Read-only file I/O, heap allocation, and stdout/stderr output.
+ */
 __attribute__((noinline)) static int cmd_inspect_oci(const char *path, bool as_json) {
     static const uint64_t k_max_manifest_bytes = 1024ULL * 1024ULL;
     if (!path || path[0] == '\0') {
@@ -3690,12 +3776,17 @@ __attribute__((noinline)) static int cmd_inspect_oci(const char *path, bool as_j
         return 1;
     }
 
-    kira_oci_manifest_t manifest;
-    memset(&manifest, 0, sizeof(manifest));
-    int rc = kira_oci_parse_manifest(buf, &manifest);
+    kira_oci_manifest_t *manifest = (kira_oci_manifest_t *)calloc(1U, sizeof(*manifest));
+    if (!manifest) {
+        free(buf);
+        inspect_oci_emit_error(path, "out of memory", as_json);
+        return 1;
+    }
+    int rc = kira_oci_parse_manifest(buf, manifest);
     free(buf);
 
     if (rc != KIRA_OCI_OK) {
+        free(manifest);
         inspect_oci_emit_error(path, kira_oci_strerror(rc), as_json);
         return 1;
     }
@@ -3709,24 +3800,26 @@ __attribute__((noinline)) static int cmd_inspect_oci(const char *path, bool as_j
         print_json_string(path);
         printf(",\n");
         printf("  \"ok\": true,\n");
-        printf("  \"schema_version\": %d,\n", manifest.schema_version);
-        printf("  \"layer_count\": %zu,\n", manifest.layer_count);
+        printf("  \"schema_version\": %d,\n", manifest->schema_version);
+        printf("  \"layer_count\": %zu,\n", manifest->layer_count);
         printf("  \"total_layer_bytes\": %llu,\n",
-               (unsigned long long)manifest.total_layer_bytes);
+               (unsigned long long)manifest->total_layer_bytes);
         printf("  \"config_digest\": ");
-        print_json_string(manifest.config.digest);
+        print_json_string(manifest->config.digest);
         printf("\n}\n");
+        free(manifest);
         return 0;
     }
 
     printf("[kira-run] OCI Manifest Inspection (v%s)\n", KIRA_RUN_VERSION);
     printf("  Path              : %s\n", path);
     printf("  Status            : PASS\n");
-    printf("  Schema Version    : %d\n", manifest.schema_version);
-    printf("  Config Digest     : %s\n", manifest.config.digest);
-    printf("  Layers            : %zu\n", manifest.layer_count);
+    printf("  Schema Version    : %d\n", manifest->schema_version);
+    printf("  Config Digest     : %s\n", manifest->config.digest);
+    printf("  Layers            : %zu\n", manifest->layer_count);
     printf("  Total Layer Bytes : %llu\n",
-           (unsigned long long)manifest.total_layer_bytes);
+           (unsigned long long)manifest->total_layer_bytes);
+    free(manifest);
     return 0;
 }
 
@@ -3818,6 +3911,16 @@ static bool pe_has_wx_section(const kira_pe_info_t *pe) {
     return false;
 }
 
+/*
+ * Inspect a binary/package file (ELF64, Mach-O, PE64, APK) without executing it.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated.
+ *   ensures:    Opens path with O_NOFOLLOW, verifies S_ISREG, reads 4096-byte header,
+ *               validates format-specific headers, and prints summary; returns 0 or 1.
+ *   terminates: Always terminates in bounded time for valid bounded files.
+ *   effects:    Read-only file I/O, heap allocation, and stdout/stderr output.
+ */
 __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json) {
     typedef union {
         kira_macho_image_t img;
@@ -6339,6 +6442,17 @@ static void print_usage(FILE *stream) {
             "--inspect <file> [--json] | inspect-bundle <path> [--json] | --inspect-oci <manifest.json> [--json] | --preflight-apk <file> [--json] | --preflight-dxvk <cache_file> [--quarantine] [--json] | --jobring-selftest | --compat-selftest | --horizon-selftest | --fhr-selftest | --w28-selftest | --w29-selftest | --w30-selftest | --w31-selftest | --w32-selftest | --selftest | --help\n");
 }
 
+/*
+ * KiraOS universal sandboxed runtime CLI entrypoint.
+ *
+ * Contract:
+ *   requires:   argc >= 0; argv == NULL || argv[0..argc-1] are valid NUL-terminated strings.
+ *   ensures:    Dispatches CLI subcommands (--exec, --exec-pkg, --plan, --inspect,
+ *               --inspect-oci, --pwa, selftests) with validated arguments and returns
+ *               0 on success or non-zero on error.
+ *   terminates: Terminates upon subcommand completion.
+ *   effects:    Parses CLI args, runs requested subcommand, writes stdout/stderr.
+ */
 int main(int argc, char **argv) {
     if (argc < 2) {
         print_usage(stdout);
@@ -7482,12 +7596,17 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] Could not locate kira-ai binary\n");
         }
 
-        kira_gaming_env_t genv;
-        kira_gaming_detect(NULL, &genv);
+        kira_gaming_env_t *genv = (kira_gaming_env_t *)calloc(1U, sizeof(*genv));
+        if (!genv) {
+            fprintf(stderr, "[kira-run] Out of memory allocating gaming probe state\n");
+            return 1;
+        }
+        kira_gaming_detect(NULL, genv);
         printf("[kira-run] Gaming probe: %zu PCI GPU(s), %zu Vulkan ICD(s), proton=%s, wine=%s\n",
-               genv.gpu_count, genv.icd_count,
-               genv.tools.has_proton ? "yes" : "no",
-               genv.tools.has_wine ? "yes" : "no");
+               genv->gpu_count, genv->icd_count,
+               genv->tools.has_proton ? "yes" : "no",
+               genv->tools.has_wine ? "yes" : "no");
+        free(genv);
         if (f1 == KIRA_RUN_FMT_LINUX_ELF64 && f2 == KIRA_RUN_FMT_WIN_PE64 &&
             f3 == KIRA_RUN_FMT_UNKNOWN && f4 == KIRA_RUN_FMT_ANDROID_APK &&
             ll_rc == 0 && sc_rc == 0 && rl_rc == 0 && pkg_rc == 0 && chk_rc == 0 && w11_rc == 0 && w12_rc == 0 && w13_rc == 0 && w21_rc == 0 && jr_rc == 0 && w27_uring_rc == 0 && w28_rc == 0 && w29_rc == 0 && w32_rc == 0 && gm_dc_rc == 0 && rc == 0) {

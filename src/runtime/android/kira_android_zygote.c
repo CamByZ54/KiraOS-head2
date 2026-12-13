@@ -4,6 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: kira_android_zygote_module
+ *   requires:   non-NULL spawn command, allocator, or sandbox plan pointers.
+ *   ensures:    enforces UID/GID isolation, dotdot path rejection, and zero-cap sandbox plans.
+ *   terminates: bounded linear scan of spawn args and fixed UID/group bitmaps.
+ *   effects:    updates caller-provided spawn request, allocator, or sandbox plan only.
+ */
+
 /* ---- Internal helpers ---- */
 
 static bool kira_zygote_is_digit(char c) {

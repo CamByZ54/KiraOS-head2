@@ -162,6 +162,13 @@ static void deactivate_slot(kira_obj_table_t *tbl, uint32_t idx) {
     }
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl == NULL or writable kira_obj_table_t.
+ *   ensures:  zero-initializes *tbl if non-NULL.
+ *   terminates: always (O(1)).
+ *   effects:  writes *tbl.
+ */
 void kira_obj_init(kira_obj_table_t *tbl) {
     if (tbl == NULL) {
         return;
@@ -290,6 +297,14 @@ kira_obj_err_t kira_obj_lookup(const kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL; out_refcount == NULL or writable.
+ *   ensures:  increments refcount on active non-stale handle up to KIRA_OBJ_REFCOUNT_MAX;
+ *             returns KIRA_OBJ_OK or error without overflow.
+ *   terminates: always (O(1)).
+ *   effects:  mutates slot refcount, stale_uaf_blocked on stale handle, and *out_refcount.
+ */
 kira_obj_err_t kira_obj_retain(kira_obj_table_t *tbl,
                                kira_handle_t handle,
                                uint32_t *out_refcount) {
@@ -315,6 +330,13 @@ kira_obj_err_t kira_obj_retain(kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL; out_refcount == NULL or writable.
+ *   ensures:  decrements refcount on active non-stale handle and deactivates slot (bumping gen_id) when 0.
+ *   terminates: always (O(1)).
+ *   effects:  mutates slot refcount/state and writes *out_refcount if non-NULL.
+ */
 kira_obj_err_t kira_obj_release(kira_obj_table_t *tbl,
                                 kira_handle_t handle,
                                 uint32_t *out_refcount) {
@@ -341,6 +363,13 @@ kira_obj_err_t kira_obj_release(kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL.
+ *   ensures:  requires KIRA_OBJ_RIGHT_CLOSE; decrements refcount and deactivates slot when 0.
+ *   terminates: always (O(1)).
+ *   effects:  mutates slot refcount/state and stale_uaf_blocked on stale handle.
+ */
 kira_obj_err_t kira_obj_close(kira_obj_table_t *tbl, kira_handle_t handle) {
     uint32_t idx = 0u;
     kira_obj_err_t rc = resolve_slot_mut(tbl, handle, &idx);
@@ -361,6 +390,14 @@ kira_obj_err_t kira_obj_close(kira_obj_table_t *tbl, kira_handle_t handle) {
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL && out_new_handle != NULL.
+ *   ensures:  enforces KIRA_OBJ_RIGHT_DUP and strict rights attenuation (no escalation);
+ *             allocates new handle on KIRA_OBJ_OK.
+ *   terminates: always (bounded by KIRA_OBJ_MAX_SLOTS).
+ *   effects:  allocates slot, updates total_dups/denied_escalations, writes *out_new_handle.
+ */
 kira_obj_err_t kira_obj_duplicate(kira_obj_table_t *tbl,
                                   kira_handle_t src_handle,
                                   uint32_t desired_rights,
@@ -415,6 +452,13 @@ kira_obj_err_t kira_obj_duplicate(kira_obj_table_t *tbl,
     return rc;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL, new_rights != 0, (new_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:  restricts slot granted_mask to subset new_rights; rejects escalation with KIRA_OBJ_ERR_ESCALATION.
+ *   terminates: always (O(1)).
+ *   effects:  mutates slot granted_mask or denied_escalations.
+ */
 kira_obj_err_t kira_obj_attenuate(kira_obj_table_t *tbl,
                                   kira_handle_t handle,
                                   uint32_t new_rights) {
@@ -437,6 +481,13 @@ kira_obj_err_t kira_obj_attenuate(kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl != NULL && object_id != 0.
+ *   ensures:  deactivates all active slots matching object_id and writes count to *out_revoked if non-NULL.
+ *   terminates: always (O(KIRA_OBJ_MAX_SLOTS)).
+ *   effects:  deactivates matching slots and writes *out_revoked.
+ */
 kira_obj_err_t kira_obj_revoke_object(kira_obj_table_t *tbl,
                                       uint64_t object_id,
                                       uint32_t *out_revoked) {
@@ -459,6 +510,13 @@ kira_obj_err_t kira_obj_revoke_object(kira_obj_table_t *tbl,
     return KIRA_OBJ_OK;
 }
 
+/*
+ * Formal contract:
+ *   requires: tbl == NULL or readable kira_obj_table_t.
+ *   ensures:  returns count of active slots with matching object_id (0 if tbl == NULL or object_id == 0).
+ *   terminates: always (O(KIRA_OBJ_MAX_SLOTS)).
+ *   effects:  none (pure read-only).
+ */
 uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
                                   uint64_t object_id) {
     if (tbl == NULL || object_id == 0u) {
@@ -473,6 +531,13 @@ uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
     return count;
 }
 
+/*
+ * Formal contract:
+ *   requires: true.
+ *   ensures:  returns 0 iff alloc, access check, attenuation, UAF generation bump, and wraparound checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:  none outside stack frame.
+ */
 int kira_obj_table_selftest(void) {
     kira_obj_table_t tbl;
     kira_obj_init(&tbl);

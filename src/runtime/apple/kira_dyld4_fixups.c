@@ -771,7 +771,7 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
                     return KIRA_DYLD4_ERR_UNRESOLVED;
                 }
             } else {
-                val = sym_addr + (uint64_t)(imp.addend + dec.addend);
+                val = sym_addr + (uint64_t)imp.addend + (uint64_t)dec.addend;
             }
         } else {
             if (fmt == KIRA_DYLD4_PTR_64_OFFSET ||

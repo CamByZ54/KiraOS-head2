@@ -135,6 +135,14 @@ static bool path_has_dir_segment_prefix(const char *path,
 
 #define KIRA_DXVK_ENV_STR_MAX 4096U
 
+/*
+ * Contract: kira_dxvk_validate_env_str
+ *   requires:   s != NULL and NUL-terminated.
+ *   ensures:    rejects empty strings, oversized strings (>= 4096 bytes),
+ *               ASCII control/DEL bytes, and shell metacharacters.
+ *   terminates: bounded by KIRA_DXVK_ENV_STR_MAX iterations.
+ *   effects:    none (read-only validation).
+ */
 kira_dxvk_status_t kira_dxvk_validate_env_str(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return KIRA_DXVK_ERR_INVALID_ARG;
@@ -158,6 +166,13 @@ kira_dxvk_status_t kira_dxvk_validate_cache_budget(uint64_t budget_bytes) {
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_build_launch_env
+ *   requires:   out_buf != NULL, out_cap > 0, and cache_dir passes env/traversal checks.
+ *   ensures:    writes NUL-terminated launch env block or clears out_buf[0] on error.
+ *   terminates: bounded by KIRA_DXVK_ENV_STR_MAX.
+ *   effects:    writes out_buf only.
+ */
 int kira_dxvk_build_launch_env(const char *cache_dir,
                                int enable_dxr11,
                                int enable_ntsync,
@@ -239,6 +254,13 @@ static void sha1_process_block(uint32_t state[5], const uint8_t block[64]) {
     state[4] += e;
 }
 
+/*
+ * Contract: kira_dxvk_sha1
+ *   requires:   out_hash != NULL; data != NULL if len > 0; len <= UINT64_MAX / 8.
+ *   ensures:    computes RFC 3174 SHA-1 digest of data[0..len) into out_hash.
+ *   terminates: bounded by (len / 64) + 2 block iterations.
+ *   effects:    writes out_hash only.
+ */
 kira_dxvk_status_t kira_dxvk_sha1(const uint8_t *data,
                                   size_t len,
                                   uint8_t out_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
@@ -387,6 +409,13 @@ kira_dxvk_status_t kira_dxvk_cache_header_build(const kira_dxvk_cache_header_t *
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_cache_inspect
+ *   requires:   buf != NULL, out_report != NULL, and len <= KIRA_DXVK_MAX_CACHE_BYTES.
+ *   ensures:    validates header, entry bounds, overflow limits, and optional SHA-1 hashes.
+ *   terminates: strictly advancing offset bounded by len.
+ *   effects:    writes *out_report only.
+ */
 kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
                                            size_t len,
                                            bool verify_hashes,
@@ -489,6 +518,14 @@ static bool cache_same_regular_inode(const char *path, const struct stat *expect
     return cur.st_dev == expected->st_dev && cur.st_ino == expected->st_ino;
 }
 
+/*
+ * Contract: kira_dxvk_cache_preflight_file
+ *   requires:   cache_path != NULL without traversal/metacharacters.
+ *   ensures:    reads regular file with O_NOFOLLOW, validates cache stream, and
+ *               optionally quarantines corrupt files without overwriting targets.
+ *   terminates: bounded by KIRA_DXVK_CACHE_MAX_FILE_BYTES and 64 quarantine attempts.
+ *   effects:    reads cache_path; may link/unlink or rename cache_path if quarantine_on_error.
+ */
 kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                                                   bool verify_hashes,
                                                   bool quarantine_on_error,
@@ -1408,6 +1445,13 @@ const char *kira_dxvk_conf_get(const kira_dxvk_conf_t *conf, const char *key) {
     return NULL;
 }
 
+/*
+ * Contract: kira_dxvk_conf_parse
+ *   requires:   out_conf != NULL; text != NULL if text_len > 0.
+ *   ensures:    parses and validates key=value entries into out_conf or sets error_line.
+ *   terminates: strictly advancing pos bounded by text_len.
+ *   effects:    writes *out_conf only.
+ */
 kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
                                         size_t text_len,
                                         kira_dxvk_conf_t *out_conf) {
@@ -1625,6 +1669,14 @@ kira_dxvk_sync_mode_t kira_dxvk_detect_sync_mode(bool has_ntsync_dev,
     return KIRA_DXVK_SYNC_NONE;
 }
 
+/*
+ * Contract: kira_dxvk_validate_cache_dir
+ *   requires:   dir != NULL.
+ *   ensures:    accepts only absolute paths without traversal, control/metachars,
+ *               or /tmp, /var/tmp, /dev/shm prefixes.
+ *   terminates: bounded by KIRA_DXVK_ENV_STR_MAX.
+ *   effects:    none (read-only validation).
+ */
 int kira_dxvk_validate_cache_dir(const char *dir) {
     if (dir == NULL || dir[0] == '\0') {
         return -1;
@@ -1678,6 +1730,13 @@ const char *kira_dxvk_status_str(kira_dxvk_status_t status) {
 /* DX11/DX12-to-Vulkan Capability & Shader-Cache Budget Guard                 */
 /* ========================================================================== */
 
+/*
+ * Contract: kira_dxvk_validate_compat
+ *   requires:   req != NULL.
+ *   ensures:    validates D3D11/D3D12 API, Vulkan version, capability flags, and cache budget.
+ *   terminates: constant time.
+ *   effects:    none (read-only validation).
+ */
 kira_dxvk_status_t kira_dxvk_validate_compat(const kira_dxvk_compat_req_t *req) {
     if (req == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;

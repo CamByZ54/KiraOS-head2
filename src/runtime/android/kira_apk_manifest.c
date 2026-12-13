@@ -6,6 +6,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Contract: kira_apk_manifest_module
+ *   requires:   non-NULL AXML buffer and valid output manifest pointer.
+ *   ensures:    decodes RES_XML_TYPE, StringPool, ResourceMap, and manifest attributes with bounds checks.
+ *   terminates: bounded by chunk size and string/attribute counts.
+ *   effects:    writes parsed manifest struct or synthetic AXML buffer only.
+ */
+
 /* -------------------------------------------------------------------------
  * Little-endian binary helpers
  * ------------------------------------------------------------------------- */

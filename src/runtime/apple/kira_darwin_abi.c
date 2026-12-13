@@ -1,5 +1,13 @@
 #include "kira_darwin_abi.h"
 
+/*
+ * Contract: kira_darwin_abi_module
+ *   requires:   non-NULL load-command/image/SUD pointers and explicit buffer lengths.
+ *   ensures:    enforces bounded LC_RPATH (no NUL/dotdot/backslash), overflow-safe LC_DYLD_CHAINED_FIXUPS, and valid SUD/syscall mappings.
+ *   terminates: bounded by KIRA_DARWIN_SYSCALL_LUT_COUNT, cmdsize, and KIRA_DARWIN_FIXUPS_MAX_SEGMENTS.
+ *   effects:    writes caller-provided output/SUD structs only; zero heap or global mutable state.
+ */
+
 #include <string.h>
 
 /* Architectural upper bounds for XNU BSD syscalls and Mach traps */

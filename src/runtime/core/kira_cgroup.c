@@ -21,8 +21,22 @@
 #define KIRA_GIB (1024ULL * 1024ULL * 1024ULL)
 #define KIRA_CGROUP_MAX_PROCS 1048576U
 
+/*
+ * Contract: write_all_fd
+ *   requires:   fd >= 0; buf points to len readable bytes.
+ *   ensures:    returns 0 iff all len bytes written (retrying EINTR, failing on n<=0); -1 otherwise.
+ *   terminates: always (each non-EINTR write advances p or fails).
+ *   effects:    writes to fd.
+ */
 static int write_all_fd(int fd, const void *buf, size_t len);
 
+/*
+ * Contract: open_cgroup_dir
+ *   requires:   path == NULL or NUL-terminated directory path.
+ *   ensures:    returns O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd verified via fstat(S_ISDIR), or -1.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    opens directory fd on success.
+ */
 static int open_cgroup_dir(const char *path) {
     if (!path || path[0] == '\0') {
         return -1;
@@ -39,6 +53,14 @@ static int open_cgroup_dir(const char *path) {
     return fd;
 }
 
+/*
+ * Contract: read_small_file_at
+ *   requires:   dirfd >= 0, leaf != NULL, buf != NULL, buf_size >= 2.
+ *   ensures:    reads up to buf_size-1 bytes from regular file leaf beneath dirfd with O_NOFOLLOW,
+ *               NUL-terminates and trims trailing whitespace; returns length or -1.
+ *   terminates: always (bounded by buf_size - 1).
+ *   effects:    reads file beneath dirfd and writes buf.
+ */
 static int read_small_file_at(int dirfd, const char *leaf, char *buf, size_t buf_size) {
     if (dirfd < 0 || !leaf || !buf || buf_size < 2) {
         return -1;
@@ -76,6 +98,13 @@ static int read_small_file_at(int dirfd, const char *leaf, char *buf, size_t buf
     return (int)total;
 }
 
+/*
+ * Contract: write_small_file_at
+ *   requires:   dirfd >= 0, leaf != NULL, content != NULL.
+ *   ensures:    writes content to regular file leaf beneath dirfd with O_NOFOLLOW; returns 0 or -1.
+ *   terminates: always (bounded by strlen(content)).
+ *   effects:    creates/truncates/writes file beneath dirfd.
+ */
 static int write_small_file_at(int dirfd, const char *leaf, const char *content) {
     if (dirfd < 0 || !leaf || !content) {
         return -1;
@@ -98,6 +127,13 @@ static int write_small_file_at(int dirfd, const char *leaf, const char *content)
     return 0;
 }
 
+/*
+ * Contract: parse_u64_or_max
+ *   requires:   text != NULL, val_out != NULL, unlimited_out != NULL.
+ *   ensures:    parses "max" or unsigned base-10 integer with no trailing non-whitespace; returns 0 or -1.
+ *   terminates: always (O(strlen(text))).
+ *   effects:    writes *val_out and *unlimited_out on 0.
+ */
 static int parse_u64_or_max(const char *text, uint64_t *val_out, bool *unlimited_out) {
     if (!text || !val_out || !unlimited_out) {
         return -1;
@@ -119,11 +155,24 @@ static int parse_u64_or_max(const char *text, uint64_t *val_out, bool *unlimited
     if (errno != 0 || end == text) {
         return -1;
     }
+    while (*end != '\0' && isspace((unsigned char)*end)) {
+        end++;
+    }
+    if (*end != '\0') {
+        return -1;
+    }
     *val_out = (uint64_t)parsed;
     *unlimited_out = false;
     return 0;
 }
 
+/*
+ * Contract: parse_cpu_max
+ *   requires:   text != NULL, quota_out != NULL, period_out != NULL, unlimited_out != NULL.
+ *   ensures:    parses "<quota|max> <period>" rejecting quota==0 or unlimited period; returns 0 or -1.
+ *   terminates: always (O(1) bounded sscanf).
+ *   effects:    writes *quota_out, *period_out, *unlimited_out on 0.
+ */
 static int parse_cpu_max(const char *text,
                          uint64_t *quota_out,
                          uint64_t *period_out,
@@ -149,6 +198,13 @@ static int parse_cpu_max(const char *text,
     return 0;
 }
 
+/*
+ * Contract: parse_cpu_stat_usage_at
+ *   requires:   dirfd >= 0, leaf != NULL, usage_usec_out != NULL.
+ *   ensures:    extracts "usage_usec <val>" from regular file leaf with O_NOFOLLOW; returns 0 or -1.
+ *   terminates: always (bounded by file lines).
+ *   effects:    reads file beneath dirfd and writes *usage_usec_out on 0.
+ */
 static int parse_cpu_stat_usage_at(int dirfd, const char *leaf, uint64_t *usage_usec_out) {
     if (dirfd < 0 || !leaf || !usage_usec_out) {
         return -1;
@@ -183,6 +239,14 @@ static int parse_cpu_stat_usage_at(int dirfd, const char *leaf, uint64_t *usage_
     return rc;
 }
 
+/*
+ * Contract: valid_group_name
+ *   requires:   name == NULL or NUL-terminated string.
+ *   ensures:    returns true iff name is non-empty, does not start with '.', and contains no '/', '\\',
+ *               control chars, or '..' substring.
+ *   terminates: always (O(strlen(name))).
+ *   effects:    none (pure).
+ */
 static bool valid_group_name(const char *name) {
     if (!name || name[0] == '\0' || name[0] == '.') {
         return false;
@@ -199,6 +263,13 @@ static bool valid_group_name(const char *name) {
     return true;
 }
 
+/*
+ * Contract: kira_cgroup_parse_controllers
+ *   requires:   text == NULL or NUL-terminated controller list.
+ *   ensures:    returns bitmask of recognized cgroup v2 controllers in text (0 if NULL/empty).
+ *   terminates: always (O(strlen(text))).
+ *   effects:    none (pure).
+ */
 uint32_t kira_cgroup_parse_controllers(const char *text) {
     if (!text) {
         return KIRA_CGROUP_CTRL_NONE;
@@ -238,6 +309,13 @@ uint32_t kira_cgroup_parse_controllers(const char *text) {
     return mask;
 }
 
+/*
+ * Contract: kira_cgroup_probe
+ *   requires:   out != NULL.
+ *   ensures:    populates *out from cgroup v2 root (or KIRA_CGROUP_DEFAULT_ROOT); returns 0 or -1.
+ *   terminates: always (bounded file reads).
+ *   effects:    reads cgroupfs files and writes *out.
+ */
 int kira_cgroup_probe(const char *root, kira_cgroup_info_t *out) {
     if (!out) {
         return -1;
@@ -317,6 +395,13 @@ int kira_cgroup_probe(const char *root, kira_cgroup_info_t *out) {
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_profile_name
+ *   requires:   true.
+ *   ensures:    returns static NUL-terminated profile name or "unknown".
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 const char *kira_cgroup_profile_name(kira_quota_profile_id_t profile) {
     switch (profile) {
     case PROFILE_SANDBOX_APP:
@@ -330,6 +415,13 @@ const char *kira_cgroup_profile_name(kira_quota_profile_id_t profile) {
     }
 }
 
+/*
+ * Contract: kira_cgroup_get_profile
+ *   requires:   out != NULL.
+ *   ensures:    populates *out for known profile enum and returns 0; returns -1 otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out.
+ */
 int kira_cgroup_get_profile(kira_quota_profile_id_t profile, kira_quota_spec_t *out) {
     if (!out) {
         return -1;
@@ -378,6 +470,13 @@ int kira_cgroup_get_profile(kira_quota_profile_id_t profile, kira_quota_spec_t *
     }
 }
 
+/*
+ * Contract: read_one_rlimit
+ *   requires:   soft != NULL, hard != NULL, unlimited != NULL.
+ *   ensures:    queries getrlimit(resource) and writes *soft, *hard, *unlimited; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    writes *soft, *hard, *unlimited.
+ */
 static int read_one_rlimit(int resource, uint64_t *soft, uint64_t *hard, bool *unlimited) {
     struct rlimit rl;
     if (getrlimit(resource, &rl) != 0) {
@@ -394,6 +493,13 @@ static int read_one_rlimit(int resource, uint64_t *soft, uint64_t *hard, bool *u
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_read_rlimits
+ *   requires:   out != NULL.
+ *   ensures:    snapshots RLIMIT_AS, RLIMIT_NOFILE, RLIMIT_NPROC, RLIMIT_FSIZE into *out; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out.
+ */
 int kira_cgroup_read_rlimits(kira_rlimit_snapshot_t *out) {
     if (!out) {
         return -1;
@@ -414,6 +520,13 @@ int kira_cgroup_read_rlimits(kira_rlimit_snapshot_t *out) {
     return 0;
 }
 
+/*
+ * Contract: apply_one_rlimit
+ *   requires:   true.
+ *   ensures:    sets soft/hard rlimit for resource, clamping to cur.rlim_max if needed; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    modifies process rlimit and sets *clamped_out if non-NULL and clamped.
+ */
 static int apply_one_rlimit(int resource, uint64_t requested, bool *clamped_out) {
     struct rlimit cur;
     if (getrlimit(resource, &cur) != 0) {
@@ -444,6 +557,13 @@ static int apply_one_rlimit(int resource, uint64_t requested, bool *clamped_out)
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_apply_rlimits
+ *   requires:   spec != NULL.
+ *   ensures:    applies spec rlimits and records before/after snapshots in *out if non-NULL; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    modifies process rlimits and writes *out.
+ */
 int kira_cgroup_apply_rlimits(const kira_quota_spec_t *spec,
                               kira_quota_apply_result_t *out) {
     if (!spec) {
@@ -477,6 +597,13 @@ int kira_cgroup_apply_rlimits(const kira_quota_spec_t *spec,
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_apply_profile
+ *   requires:   true.
+ *   ensures:    looks up profile spec and applies rlimits; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    modifies process rlimits and writes *out if non-NULL.
+ */
 int kira_cgroup_apply_profile(kira_quota_profile_id_t profile,
                               kira_quota_apply_result_t *out) {
     kira_quota_spec_t spec;
@@ -486,6 +613,13 @@ int kira_cgroup_apply_profile(kira_quota_profile_id_t profile,
     return kira_cgroup_apply_rlimits(&spec, out);
 }
 
+/*
+ * Contract: limit_satisfies
+ *   requires:   true.
+ *   ensures:    returns true iff spec_val is unlimited or (!unlimited && soft <= hard <= spec_val).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool limit_satisfies(uint64_t spec_val, uint64_t soft, uint64_t hard, bool unlimited) {
     if (spec_val == KIRA_CGROUP_UNLIMITED) {
         return true;
@@ -496,6 +630,13 @@ static bool limit_satisfies(uint64_t spec_val, uint64_t soft, uint64_t hard, boo
     return (soft <= spec_val && hard <= spec_val && soft <= hard);
 }
 
+/*
+ * Contract: kira_cgroup_verify_rlimits
+ *   requires:   spec != NULL && snap != NULL.
+ *   ensures:    returns 0 iff all four rlimit dimensions in snap satisfy spec; -1 otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure read-only).
+ */
 int kira_cgroup_verify_rlimits(const kira_quota_spec_t *spec,
                                const kira_rlimit_snapshot_t *snap) {
     if (!spec || !snap) {
@@ -527,12 +668,23 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
             }
             return -1;
         }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
         p += (size_t)n;
         remaining -= (size_t)n;
     }
     return 0;
 }
 
+/*
+ * Contract: read_all_fd
+ *   requires:   fd >= 0; buf points to len writable bytes.
+ *   ensures:    returns 0 iff exactly len bytes read (retrying EINTR); -1 on EOF or error.
+ *   terminates: always (each non-EINTR read advances p or fails).
+ *   effects:    reads from fd and writes buf.
+ */
 static int read_all_fd(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     size_t remaining = len;
@@ -553,6 +705,13 @@ static int read_all_fd(int fd, void *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_verify_in_child
+ *   requires:   true.
+ *   ensures:    forks child to apply and verify profile rlimits without mutating parent; returns 0 or -1.
+ *   terminates: always (waits for child exit).
+ *   effects:    forks/waits child process and writes *out if non-NULL.
+ */
 int kira_cgroup_verify_in_child(kira_quota_profile_id_t profile,
                                 kira_quota_apply_result_t *out) {
     kira_quota_spec_t spec;
@@ -607,6 +766,13 @@ int kira_cgroup_verify_in_child(kira_quota_profile_id_t profile,
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_create_group
+ *   requires:   spec != NULL, valid_group_name(group_name), spec->cpu_quota_usec != 0.
+ *   ensures:    creates subgroup under root with O_NOFOLLOW and writes memory.max, pids.max, cpu.weight, cpu.max.
+ *   terminates: always (bounded syscalls).
+ *   effects:    creates cgroup directory and writes controller files.
+ */
 int kira_cgroup_create_group(const char *root,
                              const char *group_name,
                              const kira_quota_spec_t *spec) {
@@ -692,6 +858,13 @@ int kira_cgroup_create_group(const char *root,
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_attach_pid
+ *   requires:   pid > 0, valid_group_name(group_name).
+ *   ensures:    writes pid to cgroup.procs inside group_name with O_NOFOLLOW; returns 0 or -1.
+ *   terminates: always (bounded syscalls).
+ *   effects:    writes cgroup.procs.
+ */
 int kira_cgroup_attach_pid(const char *root,
                            const char *group_name,
                            int32_t pid) {
@@ -717,6 +890,13 @@ int kira_cgroup_attach_pid(const char *root,
     return rc;
 }
 
+/*
+ * Contract: kira_cgroup_format_summary
+ *   requires:   info != NULL, buf != NULL, buf_size > 0.
+ *   ensures:    formats cgroup summary into buf via snprintf; returns snprintf count or -1 on error.
+ *   terminates: always (O(1)).
+ *   effects:    writes buf.
+ */
 int kira_cgroup_format_summary(const kira_cgroup_info_t *info,
                                char *buf,
                                size_t buf_size) {
@@ -805,6 +985,13 @@ static int read_cgroup_frozen_state(int ev_fd, int *frozen_out) {
     return -1;
 }
 
+/*
+ * Contract: kira_cgroup_kill
+ *   requires:   dirfd >= 0.
+ *   ensures:    writes "1" to cgroup.kill beneath dirfd with O_NOFOLLOW; returns 0 or -1.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    kills cgroup processes via cgroup.kill.
+ */
 int kira_cgroup_kill(int dirfd) {
     if (dirfd < 0) {
         errno = EINVAL;
@@ -833,6 +1020,14 @@ int kira_cgroup_kill(int dirfd) {
     return 0;
 }
 
+/*
+ * Contract: kira_cgroup_has_proc_locks
+ *   requires:   cg_dirfd >= 0.
+ *   ensures:    returns 1 if any PID in cgroup.procs (up to KIRA_CGROUP_MAX_PROCS) holds a lock in /proc/locks,
+ *               0 if none, or -1 on error.
+ *   terminates: always (bounded by KIRA_CGROUP_MAX_PROCS and /proc/locks lines).
+ *   effects:    allocates temporary sorted PID array and reads cgroup.procs + /proc/locks.
+ */
 int kira_cgroup_has_proc_locks(int cg_dirfd) {
     if (cg_dirfd < 0) {
         errno = EINVAL;
@@ -959,6 +1154,14 @@ int kira_cgroup_has_proc_locks(int cg_dirfd) {
     return found;
 }
 
+/*
+ * Contract: kira_cgroup_freeze
+ *   requires:   dirfd >= 0.
+ *   ensures:    when freeze==true, rejects with -EBUSY if proc locks held; writes cgroup.freeze and
+ *               polls cgroup.events until frozen state matches target or timeout_ms elapses (-ETIMEDOUT).
+ *   terminates: always (bounded by timeout_ms).
+ *   effects:    writes cgroup.freeze and reads cgroup.events.
+ */
 int kira_cgroup_freeze(int dirfd, bool freeze, uint32_t timeout_ms) {
     if (dirfd < 0) {
         return -EINVAL;
@@ -1053,6 +1256,13 @@ int kira_cgroup_freeze(int dirfd, bool freeze, uint32_t timeout_ms) {
     }
 }
 
+/*
+ * Contract: kira_cgroup_reclaim
+ *   requires:   dirfd >= 0.
+ *   ensures:    writes bytes to memory.reclaim beneath dirfd with O_NOFOLLOW; returns 0 or -1.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    triggers cgroup memory reclaim via memory.reclaim.
+ */
 int kira_cgroup_reclaim(int dirfd, uint64_t bytes) {
     if (dirfd < 0) {
         errno = EINVAL;

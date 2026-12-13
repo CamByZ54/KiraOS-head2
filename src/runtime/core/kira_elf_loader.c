@@ -561,6 +561,19 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
     return KIRA_ELR_OK;
 }
 
+/*
+ * Populate a downward-growing initial process stack (argc, argv, envp, auxv).
+ *
+ * Contract:
+ *   requires:   stack_buf != NULL implies stack_buf[0..stack_sz-1] is writable;
+ *               argv, envp, and auxv[0..auxv_count-1] are readable when non-NULL.
+ *   ensures:    On KIRA_ELR_OK, writes 16-byte-aligned SP to *out_sp and lays out
+ *               strings, pointer tables, optional AT_RANDOM payload, and AT_NULL
+ *               strictly within [stack_top_vaddr - stack_sz, stack_top_vaddr);
+ *               returns KIRA_ELR_ERR_* on invalid args, limits, or overflow.
+ *   terminates: Always terminates in O(argc + envc + auxv_count) time.
+ *   effects:    Writes stack_buf and *out_sp; may read OS CSPRNG for AT_RANDOM.
+ */
 int kira_elr_build_stack(uint8_t *stack_buf,
                          size_t stack_sz,
                          uint64_t stack_top_vaddr,
@@ -750,6 +763,15 @@ int kira_elr_build_stack(uint8_t *stack_buf,
     return KIRA_ELR_OK;
 }
 
+/*
+ * Map a KIRA_ELR_* status code to a static human-readable description.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elr_strerror(int err) {
     switch (err) {
         case KIRA_ELR_OK:                 return "OK";
@@ -816,6 +838,16 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
     return has_load ? KIRA_ELR_OK : KIRA_ELR_ERR_NO_LOAD;
 }
 
+/*
+ * Run self-tests covering W^X and PT_GNU_STACK validation cases.
+ *
+ * Contract:
+ *   requires:   None.
+ *   ensures:    Returns 0 iff all W^X, size, overflow, and bounds checks pass;
+ *               otherwise returns a negative step index.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure computation on stack constants; no memory mutations or I/O.
+ */
 int kira_elf_wx_selftest(void) {
     const kira_elr_phdr_t valid[] = {
         { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x1000ULL, 0x401000ULL, 0ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL },

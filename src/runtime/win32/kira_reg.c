@@ -934,6 +934,14 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_parse_file
+ *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
+ *   ensures:    opens regular file without following symlinks, reads up to
+ *               KIRA_REG_MAX_FILE_SIZE without truncation, and parses into *reg.
+ *   terminates: bounded by file size <= KIRA_REG_MAX_FILE_SIZE.
+ *   effects:    reads filesystem via fd; mutates *reg and optional *err.
+ */
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err) {
     if (!reg || !path || path[0] == '\0') {
         reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");
@@ -995,8 +1003,13 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         }
         total += (size_t)n;
     }
-    buf[total] = '\0';
     close(fd);
+    if (total != expected) {
+        free(buf);
+        reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "short read on registry file");
+        return KIRA_REG_ERR_IO;
+    }
+    buf[total] = '\0';
 
     int rc = kira_reg_parse(reg, buf, total, err);
     free(buf);
@@ -1466,6 +1479,9 @@ const char *kira_reg_strerror(int code) {
 }
 
 uint32_t kira_hive_crc32c(const void *data, size_t len) {
+    if (!data || len == 0u) {
+        return 0u;
+    }
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0u; i < len; ++i) {
@@ -1485,11 +1501,25 @@ void kira_hive_init(kira_hive_kv_t *hive) {
     hive->super[0].crc32c = kira_hive_crc32c(&hive->super[0], offsetof(kira_hive_super_t, crc32c));
 }
 
+/*
+ * Contract: kira_hive_write_cell
+ *   requires:   hive != NULL && val != NULL && key_hash != 0 && 0 < val_len <= KIRA_HIVE_ARENA_BYTES.
+ *   ensures:    verifies active superblock CRC32C and arena/cell bounds without overflow,
+ *               commits cell atomically via odd/even serial and flipped superblock.
+ *   terminates: O(1) cell append (CRC32C over fixed superblock header).
+ *   effects:    mutates *hive only; zero heap allocation.
+ */
 int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len) {
     if (!hive || !val || key_hash == 0u || val_len == 0u || val_len > KIRA_HIVE_ARENA_BYTES) {
         return KIRA_REG_ERR_ARGS;
     }
-    const kira_hive_super_t *cur = &hive->super[hive->active_super & 1u];
+    if (hive->active_super > 1u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    const kira_hive_super_t *cur = &hive->super[hive->active_super];
+    if (cur->crc32c != kira_hive_crc32c(cur, offsetof(kira_hive_super_t, crc32c))) {
+        return KIRA_REG_ERR_IO;
+    }
     uint32_t used = cur->used_bytes;
     if (used > KIRA_HIVE_ARENA_BYTES || val_len > KIRA_HIVE_ARENA_BYTES - used) {
         return KIRA_REG_ERR_NOMEM;
@@ -1514,9 +1544,24 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_hive_read_serial
+ *   requires:   hive != NULL && out_buf != NULL && out_len != NULL && key_hash != 0.
+ *   ensures:    validates superblock CRC32C, cell_count <= KIRA_HIVE_MAX_CELLS, even serial,
+ *               and overflow-safe arena bounds before copying into out_buf[0..cap).
+ *   terminates: bounded by cell_count <= KIRA_HIVE_MAX_CELLS.
+ *   effects:    writes *out_buf and *out_len only; zero heap allocation.
+ */
 int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *out_buf, uint32_t cap, uint32_t *out_len) {
     if (!hive || !out_buf || !out_len || key_hash == 0u) {
         return KIRA_REG_ERR_ARGS;
+    }
+    if (hive->active_super > 1u || hive->cell_count > KIRA_HIVE_MAX_CELLS) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    const kira_hive_super_t *cur = &hive->super[hive->active_super];
+    if (cur->crc32c != kira_hive_crc32c(cur, offsetof(kira_hive_super_t, crc32c))) {
+        return KIRA_REG_ERR_IO;
     }
     for (uint32_t i = hive->cell_count; i > 0u; --i) {
         const kira_hive_cell_t *c = &hive->cells[i - 1u];

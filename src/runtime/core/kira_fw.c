@@ -68,6 +68,13 @@ static bool fw_valid_rule_spec(const kira_fw_rule_spec_t *spec) {
     return true;
 }
 
+/*
+ * Contract: kira_fw_cidr_mask
+ *   requires:   true.
+ *   ensures:    returns 0 for prefix_len==0, 0xFFFFFFFF for >=32, else top prefix_len bits set.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint32_t kira_fw_cidr_mask(uint8_t prefix_len) {
     if (prefix_len == 0) {
         return 0u;
@@ -132,6 +139,13 @@ static int parse_ipv4_span(const char *str, size_t len, uint32_t *out_ip) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_parse_ipv4
+ *   requires:   str != NULL && out_ip != NULL.
+ *   ensures:    parses strict dotted-quad IPv4 (no leading zeros, 0..255) into host-order *out_ip; returns 0 or -1.
+ *   terminates: always (bounded by strlen(str)).
+ *   effects:    writes *out_ip on 0.
+ */
 int kira_fw_parse_ipv4(const char *str, uint32_t *out_ip) {
     if (str == NULL || out_ip == NULL) {
         return -1;
@@ -139,6 +153,13 @@ int kira_fw_parse_ipv4(const char *str, uint32_t *out_ip) {
     return parse_ipv4_span(str, strlen(str), out_ip);
 }
 
+/*
+ * Contract: kira_fw_format_ipv4
+ *   requires:   buf != NULL && cap > 0.
+ *   ensures:    formats host-order ip as dotted-quad into buf; returns written length or -1 on truncation/error.
+ *   terminates: always (O(1)).
+ *   effects:    writes buf.
+ */
 int kira_fw_format_ipv4(uint32_t ip, char *buf, size_t cap) {
     if (buf == NULL || cap == 0) {
         return -1;
@@ -154,6 +175,13 @@ int kira_fw_format_ipv4(uint32_t ip, char *buf, size_t cap) {
     return n;
 }
 
+/*
+ * Contract: kira_fw_parse_cidr
+ *   requires:   str != NULL && out_cidr != NULL.
+ *   ensures:    parses IPv4 or IPv4/prefix (0..32, no leading zeros) and masks network; returns 0 or -1.
+ *   terminates: always (bounded by strlen(str)).
+ *   effects:    writes *out_cidr on 0.
+ */
 int kira_fw_parse_cidr(const char *str, kira_fw_cidr_t *out_cidr) {
     if (str == NULL || out_cidr == NULL) {
         return -1;
@@ -206,6 +234,13 @@ int kira_fw_parse_cidr(const char *str, kira_fw_cidr_t *out_cidr) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_format_cidr
+ *   requires:   cidr != NULL, buf != NULL, cap > 0, cidr->prefix_len <= 32.
+ *   ensures:    formats masked CIDR into buf; returns written length or -1 on truncation/error.
+ *   terminates: always (O(1)).
+ *   effects:    writes buf.
+ */
 int kira_fw_format_cidr(const kira_fw_cidr_t *cidr, char *buf, size_t cap) {
     if (cidr == NULL || buf == NULL || cap == 0 || cidr->prefix_len > 32) {
         return -1;
@@ -223,6 +258,13 @@ int kira_fw_format_cidr(const kira_fw_cidr_t *cidr, char *buf, size_t cap) {
     return n;
 }
 
+/*
+ * Contract: kira_fw_cidr_contains
+ *   requires:   cidr != NULL && cidr->prefix_len <= 32.
+ *   ensures:    returns true iff ip matches cidr->network under cidr->prefix_len mask.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 bool kira_fw_cidr_contains(const kira_fw_cidr_t *cidr, uint32_t ip) {
     if (cidr == NULL || cidr->prefix_len > 32) {
         return false;
@@ -264,6 +306,13 @@ static const kira_fw_app_policy_t *fw_find_app_const(const kira_fw_engine_t *eng
     return NULL;
 }
 
+/*
+ * Contract: kira_fw_engine_init
+ *   requires:   eng != NULL.
+ *   ensures:    zero-initializes *eng with default_action=DENY and next_rule_id=1; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    writes *eng.
+ */
 int kira_fw_engine_init(kira_fw_engine_t *eng) {
     if (eng == NULL) {
         return -1;
@@ -274,6 +323,13 @@ int kira_fw_engine_init(kira_fw_engine_t *eng) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_set_default_action
+ *   requires:   eng != NULL && action in {ALLOW, DENY}.
+ *   ensures:    updates eng->default_action on 0; returns -1 on invalid args.
+ *   terminates: always (O(1)).
+ *   effects:    mutates eng->default_action.
+ */
 int kira_fw_set_default_action(kira_fw_engine_t *eng, kira_fw_action_t action) {
     if (eng == NULL || !fw_valid_default_action(action)) {
         return -1;
@@ -282,6 +338,13 @@ int kira_fw_set_default_action(kira_fw_engine_t *eng, kira_fw_action_t action) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_set_log_callback
+ *   requires:   eng == NULL or valid engine.
+ *   ensures:    sets eng->log_cb and eng->log_cb_user if eng != NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates eng->log_cb and eng->log_cb_user.
+ */
 void kira_fw_set_log_callback(kira_fw_engine_t *eng,
                               kira_fw_log_cb_t cb,
                               void *user_data) {
@@ -292,6 +355,13 @@ void kira_fw_set_log_callback(kira_fw_engine_t *eng,
     eng->log_cb_user = user_data;
 }
 
+/*
+ * Contract: kira_fw_register_app
+ *   requires:   eng != NULL, valid non-global app_id, default_action in {ALLOW, DENY}.
+ *   ensures:    registers new app slot if not duplicate and capacity < KIRA_FW_MAX_APPS; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS).
+ *   effects:    mutates eng->apps and eng->app_count on 0.
+ */
 int kira_fw_register_app(kira_fw_engine_t *eng,
                          const char *app_id,
                          kira_fw_action_t default_action) {
@@ -317,6 +387,13 @@ int kira_fw_register_app(kira_fw_engine_t *eng,
     return -1;
 }
 
+/*
+ * Contract: kira_fw_unregister_app
+ *   requires:   eng != NULL, valid non-global app_id.
+ *   ensures:    clears matching app slot and decrements eng->app_count; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS).
+ *   effects:    mutates eng->apps and eng->app_count on 0.
+ */
 int kira_fw_unregister_app(kira_fw_engine_t *eng, const char *app_id) {
     kira_fw_app_policy_t *slot = fw_find_app_mut(eng, app_id);
     if (slot == NULL) {
@@ -329,6 +406,13 @@ int kira_fw_unregister_app(kira_fw_engine_t *eng, const char *app_id) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_set_app_default_action
+ *   requires:   eng != NULL, valid non-global app_id, default_action in {ALLOW, DENY}.
+ *   ensures:    updates app slot default_action; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS).
+ *   effects:    mutates matching app slot on 0.
+ */
 int kira_fw_set_app_default_action(kira_fw_engine_t *eng,
                                    const char *app_id,
                                    kira_fw_action_t default_action) {
@@ -395,6 +479,13 @@ static int fw_get_rule_array_const(const kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_insert_rule
+ *   requires:   eng != NULL, valid app_id, spec != NULL, index <= rule_count < KIRA_FW_MAX_RULES_PER_APP.
+ *   ensures:    inserts rule at index with unique non-zero id and writes *out_rule_id if non-NULL; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates eng rule list and next_rule_id; writes *out_rule_id.
+ */
 int kira_fw_insert_rule(kira_fw_engine_t *eng,
                         const char *app_id,
                         size_t index,
@@ -444,6 +535,13 @@ int kira_fw_insert_rule(kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_add_rule
+ *   requires:   eng != NULL, valid app_id, spec != NULL.
+ *   ensures:    appends rule to app/global rule list; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates eng rule list and writes *out_rule_id if non-NULL.
+ */
 int kira_fw_add_rule(kira_fw_engine_t *eng,
                      const char *app_id,
                      const kira_fw_rule_spec_t *spec,
@@ -459,6 +557,13 @@ int kira_fw_add_rule(kira_fw_engine_t *eng,
     return kira_fw_insert_rule(eng, app_id, *count, spec, out_rule_id);
 }
 
+/*
+ * Contract: kira_fw_remove_rule
+ *   requires:   eng != NULL, valid app_id, rule_id != 0.
+ *   ensures:    removes rule with matching id and shifts tail; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates rule list on 0.
+ */
 int kira_fw_remove_rule(kira_fw_engine_t *eng,
                         const char *app_id,
                         uint32_t rule_id) {
@@ -484,6 +589,13 @@ int kira_fw_remove_rule(kira_fw_engine_t *eng,
     return -1;
 }
 
+/*
+ * Contract: kira_fw_set_rule_enabled
+ *   requires:   eng != NULL, valid app_id, rule_id != 0.
+ *   ensures:    sets enabled flag on matching rule; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates matching rule on 0.
+ */
 int kira_fw_set_rule_enabled(kira_fw_engine_t *eng,
                              const char *app_id,
                              uint32_t rule_id,
@@ -505,6 +617,13 @@ int kira_fw_set_rule_enabled(kira_fw_engine_t *eng,
     return -1;
 }
 
+/*
+ * Contract: kira_fw_move_rule
+ *   requires:   eng != NULL, valid app_id, rule_id != 0, new_index < rule_count.
+ *   ensures:    relocates matching rule to new_index preserving relative order; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    reorders rule list on 0.
+ */
 int kira_fw_move_rule(kira_fw_engine_t *eng,
                       const char *app_id,
                       uint32_t rule_id,
@@ -546,6 +665,13 @@ int kira_fw_move_rule(kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_flush_app_rules
+ *   requires:   eng != NULL, valid app_id.
+ *   ensures:    zeros all rules and sets count=0 for app_id; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    clears rule list on 0.
+ */
 int kira_fw_flush_app_rules(kira_fw_engine_t *eng, const char *app_id) {
     kira_fw_rule_t *rules = NULL;
     size_t *count = NULL;
@@ -557,6 +683,13 @@ int kira_fw_flush_app_rules(kira_fw_engine_t *eng, const char *app_id) {
     return 0;
 }
 
+/*
+ * Contract: kira_fw_get_rule
+ *   requires:   eng != NULL, valid app_id, rule_id != 0.
+ *   ensures:    returns const pointer to matching rule or NULL.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    none (pure read-only).
+ */
 const kira_fw_rule_t *kira_fw_get_rule(const kira_fw_engine_t *eng,
                                        const char *app_id,
                                        uint32_t rule_id) {
@@ -678,6 +811,14 @@ static void fw_record_stats(kira_fw_stats_t *st,
     }
 }
 
+/*
+ * Contract: kira_fw_evaluate
+ *   requires:   eng != NULL, pkt != NULL, out_verdict != NULL, valid non-global pkt->app_id.
+ *   ensures:    evaluates app rules then global rules then default policy, updates hit/byte/log counters,
+ *               and writes *out_verdict; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS + 2 * KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates rule/engine counters, log ring, invokes log_cb, and writes *out_verdict.
+ */
 int kira_fw_evaluate(kira_fw_engine_t *eng,
                      const kira_fw_packet_t *pkt,
                      kira_fw_verdict_t *out_verdict) {
@@ -723,6 +864,13 @@ int kira_fw_evaluate(kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_reset_counters
+ *   requires:   eng == NULL or valid engine.
+ *   ensures:    zeros global_stats, app stats, and per-rule hit/byte counters if eng != NULL.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS * KIRA_FW_MAX_RULES_PER_APP).
+ *   effects:    mutates eng stats and rule counters.
+ */
 void kira_fw_reset_counters(kira_fw_engine_t *eng) {
     if (eng == NULL) {
         return;
@@ -744,6 +892,13 @@ void kira_fw_reset_counters(kira_fw_engine_t *eng) {
     }
 }
 
+/*
+ * Contract: kira_fw_get_app_stats
+ *   requires:   eng != NULL, valid non-global app_id, out_stats != NULL.
+ *   ensures:    copies matching app stats into *out_stats; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS).
+ *   effects:    writes *out_stats on 0.
+ */
 int kira_fw_get_app_stats(const kira_fw_engine_t *eng,
                           const char *app_id,
                           kira_fw_stats_t *out_stats) {
@@ -758,6 +913,13 @@ int kira_fw_get_app_stats(const kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_get_global_stats
+ *   requires:   eng != NULL && out_stats != NULL.
+ *   ensures:    copies eng->global_stats into *out_stats; returns 0 or -1.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_stats on 0.
+ */
 int kira_fw_get_global_stats(const kira_fw_engine_t *eng,
                              kira_fw_stats_t *out_stats) {
     if (eng == NULL || out_stats == NULL) {
@@ -767,6 +929,13 @@ int kira_fw_get_global_stats(const kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_log_count
+ *   requires:   true.
+ *   ensures:    returns eng->log_count or 0 if eng == NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 size_t kira_fw_log_count(const kira_fw_engine_t *eng) {
     if (eng == NULL) {
         return 0;
@@ -785,6 +954,13 @@ int kira_fw_log_get(const kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: kira_fw_log_clear
+ *   requires:   eng == NULL or valid engine.
+ *   ensures:    resets log_head and log_count to 0 if eng != NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates eng->log_head and eng->log_count.
+ */
 void kira_fw_log_clear(kira_fw_engine_t *eng) {
     if (eng == NULL) {
         return;
@@ -802,6 +978,13 @@ const char *kira_fw_dir_name(kira_fw_dir_t dir) {
     }
 }
 
+/*
+ * Contract: kira_fw_proto_name
+ *   requires:   true.
+ *   ensures:    returns static string for proto or "UNKNOWN".
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 const char *kira_fw_proto_name(kira_fw_proto_t proto) {
     switch (proto) {
     case KIRA_FW_PROTO_ANY: return "ANY";
@@ -811,6 +994,13 @@ const char *kira_fw_proto_name(kira_fw_proto_t proto) {
     }
 }
 
+/*
+ * Contract: kira_fw_action_name
+ *   requires:   true.
+ *   ensures:    returns static string for action or "UNKNOWN".
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 const char *kira_fw_action_name(kira_fw_action_t action) {
     switch (action) {
     case KIRA_FW_ACTION_DENY:  return "DENY";
@@ -820,6 +1010,13 @@ const char *kira_fw_action_name(kira_fw_action_t action) {
     }
 }
 
+/*
+ * Contract: kira_fw_format_summary
+ *   requires:   eng != NULL, buf != NULL, cap > 0.
+ *   ensures:    formats engine summary into buf; returns written length or -1 on truncation/error.
+ *   terminates: always (bounded by KIRA_FW_MAX_APPS).
+ *   effects:    writes buf.
+ */
 int kira_fw_format_summary(const kira_fw_engine_t *eng, char *buf, size_t cap) {
     if (eng == NULL || buf == NULL || cap == 0) {
         return -1;

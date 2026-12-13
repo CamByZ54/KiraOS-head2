@@ -7,6 +7,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+/*
+ * Contract: kira_android_binder_rpc_module
+ *   requires:   non-NULL intent/registry/buffer pointers and valid buffer capacities.
+ *   ensures:    parses, formats, and resolves Android intents without NUL smuggling or overflow.
+ *   terminates: bounded linear scan over URI tokens and fixed-size filter registry.
+ *   effects:    updates caller-provided intent, registry, or output buffer only.
+ */
+
 /* --------------------------------------------------------------------------
  * Internal Pure-C11 String & Parsing Helpers
  * -------------------------------------------------------------------------- */
@@ -124,7 +132,7 @@ static kira_intent_err_t url_decode_n(
 
 static kira_intent_err_t append_str(char *buf, size_t buf_size, size_t *pos, const char *s) {
     size_t len = strlen(s);
-    if (*pos + len >= buf_size) {
+    if (len >= buf_size || *pos >= buf_size - len) {
         return KIRA_INTENT_ERR_OVERFLOW;
     }
     memcpy(buf + *pos, s, len);
@@ -148,12 +156,12 @@ static kira_intent_err_t append_encoded_component(
         bool safe = is_alnum || c == '-' || c == '_' || c == '.' || c == '~' ||
                     (extra_safe != NULL && strchr(extra_safe, (int)c) != NULL);
         if (safe) {
-            if (*pos + 1U >= buf_size) {
+            if (buf_size <= 1U || *pos >= buf_size - 1U) {
                 return KIRA_INTENT_ERR_OVERFLOW;
             }
             buf[(*pos)++] = (char)c;
         } else {
-            if (*pos + 3U >= buf_size) {
+            if (buf_size <= 3U || *pos >= buf_size - 3U) {
                 return KIRA_INTENT_ERR_OVERFLOW;
             }
             buf[(*pos)++] = '%';

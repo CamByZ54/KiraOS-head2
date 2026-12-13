@@ -4,6 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: kira_android_aab_module
+ *   requires:   non-NULL device/catalog/selection pointers and safe split filenames.
+ *   ensures:    rejects path traversal/shell metacharacters and selects splits without size overflow.
+ *   terminates: bounded by KIRA_AAB_MAX_SPLITS, KIRA_AAB_MAX_ABIS, and KIRA_AAB_MAX_LOCALES.
+ *   effects:    writes split selection struct or formatted install command buffer only.
+ */
+
 static void kira_aab_strlcpy(char *dst, const char *src, size_t dst_size) {
     if (dst == NULL || dst_size == 0U) {
         return;
@@ -731,7 +739,7 @@ int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
         } else {
             n = snprintf(buf + pos, buf_size - pos, " %s", sel->splits[i].filename);
         }
-        if (n < 0 || pos + (size_t)n >= buf_size) {
+        if (n < 0 || (size_t)n >= buf_size - pos) {
             return KIRA_AAB_ERR_BUF_TOO_SMALL;
         }
         pos += (size_t)n;

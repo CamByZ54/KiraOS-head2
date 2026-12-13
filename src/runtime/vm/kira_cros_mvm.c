@@ -685,6 +685,15 @@ static int w47_virtiofs_validate_shared_dir(const char shared_dir[256]) {
     return 0;
 }
 
+/*
+ * Contract: kira_w47_virtiofs_validate_cfg
+ *   requires:   cfg != NULL (or NULL for -1 error return).
+ *   ensures:    returns 0 iff shared_dir is confined without '..' or forbidden root
+ *               segments, uid_map/gid_map exclude host root and uint32_t wraparound,
+ *               and landlock_enforced == 1 && seccomp_enforced == 1.
+ *   terminates: always, in O(256) bounded steps.
+ *   effects:    none (pure read-only validation).
+ */
 int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg) {
     if (cfg == NULL) {
         return -1;

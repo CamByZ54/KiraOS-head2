@@ -149,6 +149,13 @@ static const char *const k_ns_names[KIRA_NS_COUNT] = {
     [KIRA_NS_USER] = "user",
 };
 
+/*
+ * Contract: kira_ns_type_name
+ *   requires:   true.
+ *   ensures:    returns static namespace name for valid type, or "unknown".
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 const char *kira_ns_type_name(kira_ns_type_t type) {
     if ((int)type < 0 || type >= KIRA_NS_COUNT) {
         return "unknown";
@@ -199,6 +206,13 @@ int kira_ns_parse_target_inode(const char *target,
     return 0;
 }
 
+/*
+ * Contract: kira_ns_inspect_dir
+ *   requires:   ns_dir != NULL && ns_dir[0] != '\0' && out != NULL.
+ *   ensures:    populates *out with namespace inodes from ns_dir; returns 0 if >=1 present, else -1.
+ *   terminates: always (bounded by KIRA_NS_COUNT).
+ *   effects:    reads procfs/ns symlinks and writes *out.
+ */
 int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out) {
     if (ns_dir == NULL || ns_dir[0] == '\0' || out == NULL) {
         return -1;
@@ -247,6 +261,13 @@ int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out
     return (out->present_mask != 0U) ? 0 : -1;
 }
 
+/*
+ * Contract: kira_ns_inspect_self
+ *   requires:   out != NULL.
+ *   ensures:    inspects /proc/self/ns for current pid into *out; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_NS_COUNT).
+ *   effects:    reads /proc/self/ns and writes *out.
+ */
 int kira_ns_inspect_self(kira_ns_snapshot_t *out) {
     return kira_ns_inspect_dir("/proc/self/ns", (int32_t)getpid(), out);
 }
@@ -287,10 +308,23 @@ static int read_int64_file(const char *path, int64_t *out_val) {
     if (errno == ERANGE || endp == buf) {
         return -1;
     }
+    while (*endp != '\0' && isspace((unsigned char)*endp)) {
+        endp++;
+    }
+    if (*endp != '\0') {
+        return -1;
+    }
     *out_val = (int64_t)v;
     return 0;
 }
 
+/*
+ * Contract: kira_ns_check_userns_from
+ *   requires:   proc_sys_root != NULL && proc_sys_root[0] != '\0' && out != NULL.
+ *   ensures:    reads sysctl knobs under proc_sys_root into *out; returns 0 or -1.
+ *   terminates: always (O(1) bounded file reads).
+ *   effects:    reads sysctl files and writes *out.
+ */
 int kira_ns_check_userns_from(const char *proc_sys_root,
                               kira_ns_userns_status_t *out) {
     if (proc_sys_root == NULL || proc_sys_root[0] == '\0' || out == NULL) {
@@ -386,6 +420,13 @@ typedef struct {
     uint64_t inode;
 } probe_result_t;
 
+/*
+ * Contract: kira_ns_check_userns
+ *   requires:   out != NULL.
+ *   ensures:    checks /proc/sys and optionally forks a child to probe unshare(CLONE_NEWUSER); returns 0 or -1.
+ *   terminates: always (waits for probe child).
+ *   effects:    reads /proc/sys, optionally forks/waits child, writes *out.
+ */
 int kira_ns_check_userns(kira_ns_userns_status_t *out, bool run_live_probe) {
     if (out == NULL) {
         return -1;
@@ -471,6 +512,14 @@ int kira_ns_check_userns(kira_ns_userns_status_t *out, bool run_live_probe) {
     return 0;
 }
 
+/*
+ * Contract: kira_ns_validate_app_id
+ *   requires:   app_id == NULL or NUL-terminated string.
+ *   ensures:    returns true iff app_id is 1..KIRA_NS_APP_ID_MAX-1 chars of [alnum._-],
+ *               not starting with '.' or '-', and containing no '..'.
+ *   terminates: always (bounded by KIRA_NS_APP_ID_MAX).
+ *   effects:    none (pure).
+ */
 bool kira_ns_validate_app_id(const char *app_id) {
     if (app_id == NULL || app_id[0] == '\0') {
         return false;
@@ -681,6 +730,13 @@ static bool path_is_within(const char *canon_root, const char *canon_cand) {
     return (canon_cand[rlen] == '\0' || canon_cand[rlen] == '/');
 }
 
+/*
+ * Contract: kira_ns_is_path_confined
+ *   requires:   jail_root != NULL && candidate_host_path != NULL (both absolute).
+ *   ensures:    canonicalizes both paths (following symlinks) and returns true iff candidate is within jail_root.
+ *   terminates: always (bounded by KIRA_NS_MAX_SYMLINK_HOPS and path length).
+ *   effects:    read-only lstat/readlink syscalls.
+ */
 bool kira_ns_is_path_confined(const char *jail_root,
                               const char *candidate_host_path) {
     if (jail_root == NULL || candidate_host_path == NULL) {
@@ -702,6 +758,14 @@ bool kira_ns_is_path_confined(const char *jail_root,
     return path_is_within(canon_root, canon_cand);
 }
 
+/*
+ * Contract: kira_ns_resolve_confined
+ *   requires:   jail != NULL && jail->initialized, virtual_path != NULL, out_host_path != NULL, out_size >= 2.
+ *   ensures:    rejects control chars and '..' climbing above jail root; resolves canonical path within jail->root_dir
+ *               into out_host_path; returns 0 or -1.
+ *   terminates: always (bounded by path length and KIRA_NS_MAX_SYMLINK_HOPS).
+ *   effects:    read-only lstat/readlink syscalls; writes out_host_path on 0.
+ */
 int kira_ns_resolve_confined(const kira_ns_jail_t *jail,
                              const char *virtual_path,
                              char *out_host_path,
@@ -780,6 +844,14 @@ int kira_ns_resolve_confined(const kira_ns_jail_t *jail,
     return 0;
 }
 
+/*
+ * Contract: kira_ns_jail_create
+ *   requires:   base_dir != NULL (abs, != "/"), kira_ns_validate_app_id(app_id), out_jail != NULL.
+ *   ensures:    creates confined jail directory tree and manifest.env with O_NOFOLLOW, verifies confinement,
+ *               and sets out_jail->initialized=true on 0; -1 on failure.
+ *   terminates: always (fixed layout of 8 directories).
+ *   effects:    creates directories and manifest.env; writes *out_jail.
+ */
 int kira_ns_jail_create(const char *base_dir,
                         const char *app_id,
                         uint32_t policy_flags,
@@ -918,6 +990,14 @@ static bool is_real_dir_confined(const char *jail_dir, const char *dir_path) {
     return kira_ns_is_path_confined(jail_dir, dir_path);
 }
 
+/*
+ * Contract: kira_ns_jail_verify
+ *   requires:   jail != NULL.
+ *   ensures:    returns 0 iff jail->initialized, app_id valid, all 8 subdirs are real dirs confined in jail_dir,
+ *               and manifest.env is a regular file; -1 otherwise.
+ *   terminates: always (fixed layout check).
+ *   effects:    read-only lstat/readlink syscalls.
+ */
 int kira_ns_jail_verify(const kira_ns_jail_t *jail) {
     if (jail == NULL || !jail->initialized) {
         return -1;
@@ -1027,6 +1107,13 @@ static int path_depth(const char *path) {
     return depth;
 }
 
+/*
+ * Contract: kira_ns_jail_destroy
+ *   requires:   jail != NULL && jail->jail_dir[0] == '/'.
+ *   ensures:    refuses path_depth < 2; removes jail contents via O_NOFOLLOW dirfd traversal and sets initialized=false.
+ *   terminates: always (bounded by directory tree).
+ *   effects:    unlinks files/subdirs inside jail->jail_dir and mutates jail->initialized.
+ */
 int kira_ns_jail_destroy(kira_ns_jail_t *jail) {
     if (jail == NULL || jail->jail_dir[0] != '/') {
         return -1;
@@ -1056,6 +1143,13 @@ int kira_ns_jail_destroy(kira_ns_jail_t *jail) {
     return rc;
 }
 
+/*
+ * Contract: kira_ns_format_id_map
+ *   requires:   length > 0 && out_buf != NULL && out_size > 0.
+ *   ensures:    formats "inside outside length\n" into out_buf; returns length or -1 on truncation/error.
+ *   terminates: always (O(1)).
+ *   effects:    writes out_buf.
+ */
 int kira_ns_format_id_map(uint32_t inside_id,
                           uint32_t outside_id,
                           uint32_t length,
@@ -1072,6 +1166,13 @@ int kira_ns_format_id_map(uint32_t inside_id,
     return n;
 }
 
+/*
+ * Contract: kira_ns_format_summary
+ *   requires:   snap != NULL && out_buf != NULL && out_size > 0.
+ *   ensures:    formats namespace inode summary into out_buf; returns length or -1 on truncation/error.
+ *   terminates: always (O(1)).
+ *   effects:    writes out_buf.
+ */
 int kira_ns_format_summary(const kira_ns_snapshot_t *snap,
                            char *out_buf,
                            size_t out_size) {
@@ -1094,6 +1195,13 @@ int kira_ns_format_summary(const kira_ns_snapshot_t *snap,
     return n;
 }
 
+/*
+ * Contract: kira_ns_probe_clone3_cgroup
+ *   requires:   true.
+ *   ensures:    probes kernel clone3 CLONE_INTO_CGROUP support; returns 1 if supported, 0 otherwise.
+ *   terminates: always (O(1) syscall).
+ *   effects:    none (or reaps probe child if unexpectedly forked).
+ */
 int kira_ns_probe_clone3_cgroup(void) {
 #ifdef SYS_clone3
     struct clone_args args;
@@ -1127,6 +1235,13 @@ int kira_ns_probe_clone3_cgroup(void) {
 #endif
 }
 
+/*
+ * Contract: kira_ns_clone_into_cgroup
+ *   requires:   cg_fd >= -1, (extra_flags & 0xff) == 0.
+ *   ensures:    validates cg_fd is a directory if >= 0 and invokes clone3; returns child pid, 0 in child, or -errno.
+ *   terminates: always (O(1) syscall).
+ *   effects:    spawns child process and writes *out_pidfd if non-NULL.
+ */
 pid_t kira_ns_clone_into_cgroup(int cg_fd, uint64_t extra_flags, int *out_pidfd) {
     if (out_pidfd != NULL) {
         *out_pidfd = -1;
@@ -1242,6 +1357,14 @@ static int validate_relpath_beneath(const char *relpath) {
     return 0;
 }
 
+/*
+ * Contract: kira_ns_mount_idmap_beneath
+ *   requires:   req != NULL with valid fds and safe relative src_relpath.
+ *   ensures:    rejects absolute/'..' paths (-EXDEV), clones tree with AT_SYMLINK_NOFOLLOW, applies IDMAP,
+ *               and attaches beneath dst_dirfd; writes *out_idmapped if non-NULL.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    performs mount namespace syscalls and writes *out_idmapped.
+ */
 int kira_ns_mount_idmap_beneath(const kira_ns_idmap_req_t *req,
                                 bool *out_idmapped) {
     if (out_idmapped != NULL) {
@@ -1327,6 +1450,13 @@ int kira_ns_mount_idmap_beneath(const kira_ns_idmap_req_t *req,
 #endif
 }
 
+/*
+ * Contract: kira_ns_format_tmpfs_noswap_opts
+ *   requires:   size_mb in [1, 4096], out_buf != NULL, out_cap > 0.
+ *   ensures:    formats hardened tmpfs mount options with noswap into out_buf; returns 0, -EINVAL, or -ENOSPC.
+ *   terminates: always (O(1)).
+ *   effects:    writes out_buf.
+ */
 int kira_ns_format_tmpfs_noswap_opts(size_t size_mb,
                                      char *out_buf,
                                      size_t out_cap) {
@@ -1350,6 +1480,13 @@ int kira_ns_format_tmpfs_noswap_opts(size_t size_mb,
     return 0;
 }
 
+/*
+ * Contract: kira_ns_w29_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff idmap validation, traversal rejection, and tmpfs option formatting checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    none outside stack frame.
+ */
 int kira_ns_w29_selftest(void) {
     bool idmapped = true;
 
@@ -1454,6 +1591,13 @@ int kira_ns_w29_selftest(void) {
 
 /* ==================== W30 N69: Kira-MountArk ==================== */
 
+/*
+ * Contract: kira_ns_mountark_validate_slot_name
+ *   requires:   slot_name == NULL or NUL-terminated string.
+ *   ensures:    returns 0 iff slot_name has length 3..38 of [a-z0-9_-]; -EINVAL otherwise.
+ *   terminates: always (bounded by 39 chars).
+ *   effects:    none (pure).
+ */
 int kira_ns_mountark_validate_slot_name(const char *slot_name) {
     if (slot_name == NULL) {
         return -EINVAL;
@@ -1475,6 +1619,13 @@ int kira_ns_mountark_validate_slot_name(const char *slot_name) {
     return (len >= 3U) ? 0 : -EINVAL;
 }
 
+/*
+ * Contract: kira_ns_mountark_attach
+ *   requires:   media_root_fd >= 0, src_tree_fd >= 0, valid slot_name.
+ *   ensures:    clones src_tree_fd with NOSUID|NODEV|NOEXEC (and RDONLY if flagged) and mounts onto slot_name.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    performs mount syscalls.
+ */
 int kira_ns_mountark_attach(int media_root_fd,
                             const char *slot_name,
                             uint32_t locked_flags,
@@ -1541,6 +1692,13 @@ int kira_ns_mountark_attach(int media_root_fd,
 #endif
 }
 
+/*
+ * Contract: kira_ns_mountark_tombstone_swap
+ *   requires:   tombstone_tmpl_fd >= 0, target_dirfd >= 0, valid slot_name.
+ *   ensures:    mounts tombstone beneath slot_name (MOVE_MOUNT_BENEATH) and detaches upper mount (MNT_DETACH).
+ *   terminates: always (O(1) syscalls).
+ *   effects:    performs mount/umount2 syscalls.
+ */
 int kira_ns_mountark_tombstone_swap(int tombstone_tmpl_fd,
                                     int target_dirfd,
                                     const char *slot_name) {
@@ -1597,6 +1755,13 @@ int kira_ns_mountark_tombstone_swap(int tombstone_tmpl_fd,
 #endif
 }
 
+/*
+ * Contract: kira_ns_mountark_w30_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff slot name validation and attach/tombstone negative-arg guards pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    opens and closes /tmp fd temporarily.
+ */
 int kira_ns_mountark_w30_selftest(void) {
     static const char *const good[] = {
         "usb0",

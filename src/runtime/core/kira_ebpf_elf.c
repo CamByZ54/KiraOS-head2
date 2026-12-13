@@ -61,6 +61,15 @@ static bool kira_ebpf_is_valid_jmp_cond_op(uint8_t op) {
     }
 }
 
+/*
+ * Map an eBPF verifier/runtime status code to a static human-readable string.
+ *
+ * Contract:
+ *   requires:   Any kira_ebpf_status_t value.
+ *   ensures:    Returns a non-NULL NUL-terminated static string literal.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 const char *kira_ebpf_status_str(kira_ebpf_status_t status) {
     switch (status) {
         case KIRA_EBPF_OK:                  return "OK";
@@ -81,6 +90,19 @@ const char *kira_ebpf_status_str(kira_ebpf_status_t status) {
     }
 }
 
+/*
+ * Statically verify a KiraOS eBPF instruction sequence for DAG safety, bounds, and exit.
+ *
+ * Contract:
+ *   requires:   insns == NULL || insns[0..insn_cnt-1] is readable;
+ *               out_info == NULL || out_info is writable.
+ *   ensures:    Returns KIRA_EBPF_OK iff 1 <= insn_cnt <= KIRA_EBPF_MAX_INSNS,
+ *               all registers are < KIRA_EBPF_MAX_REGS, R10 is read-only, all
+ *               jumps are strictly forward within [0..insn_cnt-1], immediate
+ *               div/shift operands are valid, and program ends with BPF_EXIT.
+ *   terminates: Always terminates in O(insn_cnt) time (bounded by KIRA_EBPF_MAX_INSNS).
+ *   effects:    Writes *out_info when non-NULL; no dynamic allocation or I/O.
+ */
 kira_ebpf_status_t kira_ebpf_verify(
     const kira_ebpf_insn_t  *insns,
     size_t                   insn_cnt,
@@ -226,6 +248,30 @@ typedef enum kira_ebpf_reg_kind {
     KIRA_EBPF_REGKIND_CTX    = 1
 } kira_ebpf_reg_kind_t;
 
+/* Pure ISO C11 two's-complement conversion and signed 64-bit overflow helpers */
+static int64_t kira_ebpf_u64_to_i64_twos(uint64_t u) {
+    if (u <= (uint64_t)INT64_MAX) {
+        return (int64_t)u;
+    }
+    return -(int64_t)(~u) - 1;
+}
+
+static bool kira_ebpf_add_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+static bool kira_ebpf_sub_i64(int64_t a, int64_t b, int64_t *out) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+        return false;
+    }
+    *out = a - b;
+    return true;
+}
+
 static uint64_t kira_ebpf_read_le(const uint8_t *base, size_t offset, size_t width) {
     uint64_t v = 0U;
     for (size_t i = 0U; i < width; i++) {
@@ -234,6 +280,19 @@ static uint64_t kira_ebpf_read_le(const uint8_t *base, size_t offset, size_t wid
     return v;
 }
 
+/*
+ * Verify and execute a bounded eBPF program against a read-only context buffer.
+ *
+ * Contract:
+ *   requires:   insns == NULL || insns[0..insn_cnt-1] readable;
+ *               ctx == NULL || ctx[0..ctx_len-1] readable;
+ *               out_ret == NULL || writable; out_steps == NULL || writable.
+ *   ensures:    Runs kira_ebpf_verify() first; enforces bounded step count
+ *               (<= insn_cnt), context pointer provenance, and overflow-safe
+ *               bounds checks on every LDX_MEM access. Writes *out_ret on KIRA_EBPF_OK.
+ *   terminates: Always terminates in at most insn_cnt interpreter steps.
+ *   effects:    Mutates only *out_ret and optional *out_steps.
+ */
 kira_ebpf_status_t kira_ebpf_exec(
     const kira_ebpf_insn_t *insns,
     size_t                  insn_cnt,
@@ -303,13 +362,13 @@ kira_ebpf_status_t kira_ebpf_exec(
                     regs[dst] += rhs;
                     if (kinds[dst] == KIRA_EBPF_REGKIND_CTX && !rhs_is_ctx) {
                         int64_t new_off = 0;
-                        if (__builtin_add_overflow(ctx_offs[dst], (int64_t)rhs, &new_off)) {
+                        if (!kira_ebpf_add_i64(ctx_offs[dst], kira_ebpf_u64_to_i64_twos(rhs), &new_off)) {
                             return KIRA_EBPF_ERR_OOB_MEM;
                         }
                         ctx_offs[dst] = new_off;
                     } else if (kinds[dst] == KIRA_EBPF_REGKIND_SCALAR && rhs_is_ctx) {
                         int64_t new_off = 0;
-                        if (__builtin_add_overflow(ctx_offs[in->src_reg], (int64_t)old_dst, &new_off)) {
+                        if (!kira_ebpf_add_i64(ctx_offs[in->src_reg], kira_ebpf_u64_to_i64_twos(old_dst), &new_off)) {
                             return KIRA_EBPF_ERR_OOB_MEM;
                         }
                         kinds[dst]    = KIRA_EBPF_REGKIND_CTX;
@@ -324,7 +383,7 @@ kira_ebpf_status_t kira_ebpf_exec(
                     regs[dst] -= rhs;
                     if (kinds[dst] == KIRA_EBPF_REGKIND_CTX && !rhs_is_ctx) {
                         int64_t new_off = 0;
-                        if (__builtin_sub_overflow(ctx_offs[dst], (int64_t)rhs, &new_off)) {
+                        if (!kira_ebpf_sub_i64(ctx_offs[dst], kira_ebpf_u64_to_i64_twos(rhs), &new_off)) {
                             return KIRA_EBPF_ERR_OOB_MEM;
                         }
                         ctx_offs[dst] = new_off;
@@ -423,7 +482,7 @@ kira_ebpf_status_t kira_ebpf_exec(
             }
 
             int64_t byte_off = 0;
-            if (__builtin_add_overflow(ctx_offs[in->src_reg], (int64_t)in->off, &byte_off)) {
+            if (!kira_ebpf_add_i64(ctx_offs[in->src_reg], (int64_t)in->off, &byte_off)) {
                 return KIRA_EBPF_ERR_OOB_MEM;
             }
             if (byte_off < 0 || (uint64_t)byte_off > (uint64_t)ctx_len ||
@@ -479,6 +538,16 @@ static const char *kira_ebpf_ldx_mnemonic(uint8_t size_field) {
     }
 }
 
+/*
+ * Disassemble a single eBPF instruction into a caller-supplied text buffer.
+ *
+ * Contract:
+ *   requires:   insn == NULL || readable; buf == NULL || buf[0..buf_size-1] writable.
+ *   ensures:    Returns -1 if insn == NULL, buf == NULL, or buf_size == 0;
+ *               otherwise formats mnemonic into buf and returns snprintf() length.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes buf[0..buf_size-1]; no allocation or I/O.
+ */
 int kira_ebpf_disasm_insn(
     const kira_ebpf_insn_t *insn,
     char                   *buf,

@@ -2,6 +2,14 @@
 
 #include "kira_mac_bundle.h"
 
+/*
+ * Contract: kira_mac_bundle_module
+ *   requires:   non-NULL bundle path / Mach-O / UDIF koly inputs with valid lengths.
+ *   ensures:    enforces O_NOFOLLOW FD-pinned traversal, bounds-checked Mach-O/CDHash/koly parsing, and fail-closed Gatekeeper policy.
+ *   terminates: bounded by KIRA_BUNDLE_PATH_MAX, KIRA_MACHO_MAX_LOAD_CMDS, KIRA_CS_MAX_CODE_SLOTS, and KIRA_MACHO_FAT_MAX_ARCHS.
+ *   effects:    reads bundle FDs/buffers, optionally clones via FICLONE/openat(O_NOFOLLOW), and writes caller output structs only.
+ */
+
 #include <string.h>
 #ifndef KIRA_SHA256_DIGEST_SIZE
 #define KIRA_SHA256_DIGEST_SIZE 32u

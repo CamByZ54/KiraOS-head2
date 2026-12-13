@@ -7,6 +7,15 @@
 #include <string.h>
 #include <sys/mman.h>
 
+/*
+ * Contract: kira_trie_bind_module
+ *   requires:   non-NULL trie/image buffer, symbol/imports, and output structs.
+ *   ensures:    bounds-checked ULEB128/export-trie lookup with cycle detection
+ *               and overflow-safe chained fixup rebase/bind patching.
+ *   terminates: bounded by KIRA_TRIE_MAX_VISITED_NODES and image_len.
+ *   effects:    updates output symbol/stats and caller-provided image_rw only.
+ */
+
 #ifndef MAP_ANONYMOUS
 #  ifdef MAP_ANON
 #    define MAP_ANONYMOUS MAP_ANON
