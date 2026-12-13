@@ -1,0 +1,201 @@
+#ifndef KIRA_GAMING_H
+#define KIRA_GAMING_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define KIRA_GAMING_MAX_GPUS       8
+#define KIRA_GAMING_MAX_ICDS       16
+#define KIRA_GAMING_MAX_ARGV       16
+#define KIRA_GAMING_MAX_ENV        24
+#define KIRA_GAMING_PATH_MAX       256
+#define KIRA_GAMING_STR_MAX        128
+#define KIRA_GAMING_ENV_STR_MAX    320
+
+/* PCI vendor IDs for display controllers */
+#define KIRA_PCI_VENDOR_NVIDIA     0x10deu
+#define KIRA_PCI_VENDOR_AMD        0x1002u
+#define KIRA_PCI_VENDOR_INTEL      0x8086u
+#define KIRA_PCI_VENDOR_VIRTIO     0x1af4u
+#define KIRA_PCI_VENDOR_QEMU       0x1234u
+
+/* PCI base + subclass codes for display controllers */
+#define KIRA_PCI_CLASS_VGA         0x0300u
+#define KIRA_PCI_CLASS_3D          0x0302u
+
+/* Default Linux system paths */
+#define KIRA_DEFAULT_PCI_SYSFS_DIR "/sys/bus/pci/devices"
+#define KIRA_DEFAULT_VULKAN_ICD_DIR "/usr/share/vulkan/icd.d"
+
+typedef enum {
+    KIRA_GPU_VENDOR_UNKNOWN = 0,
+    KIRA_GPU_VENDOR_NVIDIA  = 1,
+    KIRA_GPU_VENDOR_AMD     = 2,
+    KIRA_GPU_VENDOR_INTEL   = 3,
+    KIRA_GPU_VENDOR_VIRTIO  = 4,
+    KIRA_GPU_VENDOR_QEMU    = 5
+} kira_gpu_vendor_t;
+
+typedef enum {
+    KIRA_RUNNER_NONE   = 0,
+    KIRA_RUNNER_PROTON = 1,
+    KIRA_RUNNER_WINE   = 2
+} kira_game_runner_t;
+
+typedef enum {
+    KIRA_SYNC_ESYNC  = 0,
+    KIRA_SYNC_FSYNC  = 1,
+    KIRA_SYNC_NTSYNC = 2
+} kira_sync_backend_t;
+
+typedef enum {
+    KIRA_GAMING_OK              = 0,
+    KIRA_GAMING_ERR_INVALID_ARG = -1,
+    KIRA_GAMING_ERR_NOT_EXE     = -2,
+    KIRA_GAMING_ERR_NO_RUNNER   = -3,
+    KIRA_GAMING_ERR_BUFFER_FULL = -4
+} kira_gaming_status_t;
+
+typedef struct {
+    char              bdf[32];
+    uint16_t          vendor_id;
+    uint16_t          device_id;
+    uint32_t          class_code;
+    kira_gpu_vendor_t vendor;
+    bool              is_3d_controller;
+    bool              is_virtual;
+    char              driver[64];
+} kira_gpu_info_t;
+
+typedef struct {
+    char              filename[KIRA_GAMING_STR_MAX];
+    char              icd_path[KIRA_GAMING_PATH_MAX];
+    char              library_path[KIRA_GAMING_PATH_MAX];
+    char              api_version[32];
+    kira_gpu_vendor_t vendor_hint;
+    bool              is_software;
+} kira_vulkan_icd_t;
+
+typedef struct {
+    bool has_proton;
+    char proton_path[KIRA_GAMING_PATH_MAX];
+    bool has_wine;
+    char wine_path[KIRA_GAMING_PATH_MAX];
+    bool has_gamemode;
+    char gamemode_path[KIRA_GAMING_PATH_MAX];
+} kira_gaming_tools_t;
+
+typedef struct {
+    kira_gpu_info_t     gpus[KIRA_GAMING_MAX_GPUS];
+    size_t              gpu_count;
+    int                 primary_gpu_index; /* -1 if no GPU detected */
+
+    kira_vulkan_icd_t   icds[KIRA_GAMING_MAX_ICDS];
+    size_t              icd_count;
+    bool                has_vulkan;
+    bool                has_hw_vulkan;
+
+    kira_gaming_tools_t tools;
+} kira_gaming_env_t;
+
+typedef struct {
+    const char *pci_sysfs_dir;   /* NULL -> KIRA_DEFAULT_PCI_SYSFS_DIR */
+    const char *vulkan_icd_dir;  /* NULL -> KIRA_DEFAULT_VULKAN_ICD_DIR */
+    const char *bin_search_path; /* NULL -> getenv("PATH") */
+} kira_gaming_probe_cfg_t;
+
+typedef struct {
+    const char *exe_path;
+    const char *game_args[8];
+    size_t      game_arg_count;
+    const char *compat_data_dir; /* Optional prefix/compatdata directory */
+    bool        prefer_proton;
+    bool        use_gamemode;
+    bool        enable_dxvk;
+    bool        enable_esync;
+    bool        enable_fsync;
+} kira_game_launch_req_t;
+
+typedef struct {
+    kira_game_runner_t runner;
+    bool               uses_gamemode;
+    bool               uses_vulkan;
+    bool               uses_wined3d_fallback;
+    int                gpu_index;
+    int                icd_index;
+
+    char               argv[KIRA_GAMING_MAX_ARGV][KIRA_GAMING_PATH_MAX];
+    size_t             argc;
+
+    char               env[KIRA_GAMING_MAX_ENV][KIRA_GAMING_ENV_STR_MAX];
+    size_t             env_count;
+} kira_launch_plan_t;
+
+/* Vendor & runner naming helpers */
+kira_gpu_vendor_t kira_gpu_vendor_from_id(uint16_t vendor_id);
+const char       *kira_gpu_vendor_name(kira_gpu_vendor_t vendor);
+const char       *kira_game_runner_name(kira_game_runner_t runner);
+
+/* Individual subsystem scanners */
+size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
+                             kira_gpu_info_t *out_gpus,
+                             size_t max_gpus);
+
+size_t kira_gaming_scan_vulkan_icds(const char *vulkan_icd_dir,
+                                    kira_vulkan_icd_t *out_icds,
+                                    size_t max_icds);
+
+void   kira_gaming_scan_tools(const char *bin_search_path,
+                              kira_gaming_tools_t *out_tools);
+
+/* Full environment detection (cfg may be NULL for default system paths) */
+int    kira_gaming_detect(const kira_gaming_probe_cfg_t *cfg,
+                          kira_gaming_env_t *out_env);
+
+/* Select highest-priority GPU index or matching Vulkan ICD index (-1 if none) */
+int    kira_gaming_pick_primary_gpu(const kira_gpu_info_t *gpus, size_t count);
+int    kira_gaming_pick_vulkan_icd(const kira_gaming_env_t *env);
+
+/* Build a structured launch plan for a Windows .exe game */
+int    kira_gaming_build_launch_plan(const kira_gaming_env_t *env,
+                                     const kira_game_launch_req_t *req,
+                                     kira_launch_plan_t *out_plan);
+
+/* Format human-readable diagnostics and launch plan summaries */
+int    kira_gaming_format_report(const kira_gaming_env_t *env,
+                                 char *buf,
+                                 size_t buf_cap);
+
+int    kira_gaming_format_plan(const kira_launch_plan_t *plan,
+                               char *buf,
+                               size_t buf_cap);
+
+/* Proton/Wine synchronization backend selection and shader/cache path validation */
+kira_sync_backend_t kira_gaming_select_sync_backend(int has_dev_ntsync,
+                                                    int has_futex_waitv);
+const char         *kira_gaming_sync_backend_name(kira_sync_backend_t b);
+int                 kira_gaming_validate_cache_path(const char *path);
+
+/* Wave 29 Gaming Runtime Hardening */
+int                 kira_gaming_validate_shader_cache_path(const char *path);
+int                 kira_gaming_w29_selftest(void);
+
+/* Wave 30 RFC-W30-T3 P1 Gaming Slice: futex_waitv probe + bounded wrapper */
+#define KIRA_FUTEX_WAITV_MAX    16U
+#define KIRA_FUTEX_WAITV_MAX_MS 5000U
+
+typedef struct {
+    uint64_t val;
+    uint64_t uaddr;
+    uint32_t flags;
+    uint32_t reserved;
+} kira_futex_waitv_t;
+
+int                 kira_gaming_probe_futex_waitv(void);
+int                 kira_gaming_futex_waitv_bounded(const kira_futex_waitv_t *v,
+                                                    uint32_t nr,
+                                                    uint32_t max_ms);
+int                 kira_gaming_w30_selftest(void);
+
+#endif /* KIRA_GAMING_H */

@@ -1,0 +1,589 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "kira_elf_dyn.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* ELF64 header & table fixed sizes */
+#define ELF64_EHDR_SIZE   64u
+#define ELF64_PHDR_SIZE   56u
+#define ELF64_DYN_SIZE    16u
+
+/* Little-endian unaligned readers */
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t read_u64_le(const uint8_t *p) {
+    return (uint64_t)p[0]
+         | ((uint64_t)p[1] << 8)
+         | ((uint64_t)p[2] << 16)
+         | ((uint64_t)p[3] << 24)
+         | ((uint64_t)p[4] << 32)
+         | ((uint64_t)p[5] << 40)
+         | ((uint64_t)p[6] << 48)
+         | ((uint64_t)p[7] << 56);
+}
+
+/* Overflow-safe range check: offset + size <= total */
+static bool range_in_bounds(uint64_t offset, uint64_t size, size_t total) {
+    if (offset > (uint64_t)total) {
+        return false;
+    }
+    if (size > (uint64_t)total - offset) {
+        return false;
+    }
+    return true;
+}
+
+/* Copy a NUL-terminated string from a strictly bounded byte slice into dst. */
+static bool copy_bounded_cstr(const uint8_t *base,
+                              size_t max_bytes,
+                              char *dst,
+                              size_t dst_cap) {
+    if (!base || !dst || dst_cap == 0 || max_bytes == 0) {
+        return false;
+    }
+
+    const uint8_t *nul = (const uint8_t *)memchr(base, '\0', max_bytes);
+    if (!nul) {
+        /* Unterminated string within bounded slice */
+        return false;
+    }
+
+    size_t slen = (size_t)(nul - base);
+    size_t to_copy = slen < (dst_cap - 1u) ? slen : (dst_cap - 1u);
+    if (to_copy > 0) {
+        memcpy(dst, base, to_copy);
+    }
+    dst[to_copy] = '\0';
+    return true;
+}
+
+bool kira_elfdyn_vaddr_to_offset(const kira_elfdyn_info_t *info,
+                                 uint64_t vaddr,
+                                 uint64_t *out_offset,
+                                 uint64_t *out_avail) {
+    if (!info || !out_offset) {
+        return false;
+    }
+
+    size_t seg_count = info->load_seg_count;
+    if (seg_count > KIRA_ELFDYN_MAX_LOAD_SEGS) {
+        seg_count = KIRA_ELFDYN_MAX_LOAD_SEGS;
+    }
+
+    for (size_t i = 0; i < seg_count; i++) {
+        const kira_elfdyn_load_seg_t *seg = &info->load_segs[i];
+        if (seg->p_filesz == 0) {
+            continue;
+        }
+        if (vaddr >= seg->p_vaddr && (vaddr - seg->p_vaddr) < seg->p_filesz) {
+            uint64_t delta = vaddr - seg->p_vaddr;
+            if (seg->p_offset > UINT64_MAX - delta) {
+                continue;
+            }
+            *out_offset = seg->p_offset + delta;
+            if (out_avail) {
+                *out_avail = seg->p_filesz - delta;
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static int parse_dynamic_section(const uint8_t *buf,
+                                 size_t len,
+                                 kira_elfdyn_info_t *out) {
+    if (!range_in_bounds(out->dynamic_offset, out->dynamic_filesz, len)) {
+        return KIRA_ELFDYN_ERR_DYN_BOUNDS;
+    }
+
+    size_t max_entries = (size_t)(out->dynamic_filesz / ELF64_DYN_SIZE);
+    uint64_t needed_offsets[KIRA_ELFDYN_MAX_NEEDED];
+    size_t needed_stored = 0;
+    size_t needed_total = 0;
+
+    bool has_soname_off = false;
+    uint64_t soname_off = 0;
+
+    bool has_rpath_off = false;
+    uint64_t rpath_off = 0;
+
+    bool has_runpath_off = false;
+    uint64_t runpath_off = 0;
+
+    bool has_strsz = false;
+    uint64_t dt_strsz = 0;
+
+    /* Pass 1: collect tags, string table location, and flags */
+    for (size_t i = 0; i < max_entries; i++) {
+        uint64_t ent_off = out->dynamic_offset + (uint64_t)i * (uint64_t)ELF64_DYN_SIZE;
+        if (!range_in_bounds(ent_off, ELF64_DYN_SIZE, len)) {
+            return KIRA_ELFDYN_ERR_DYN_BOUNDS;
+        }
+        const uint8_t *ent = buf + (size_t)ent_off;
+        int64_t d_tag = (int64_t)read_u64_le(ent + 0);
+        uint64_t d_val = read_u64_le(ent + 8);
+
+        out->dynamic_entry_count++;
+
+        if (d_tag == KIRA_ELFDYN_DT_NULL) {
+            break;
+        }
+
+        switch (d_tag) {
+            case KIRA_ELFDYN_DT_NEEDED:
+                if (needed_stored < KIRA_ELFDYN_MAX_NEEDED) {
+                    needed_offsets[needed_stored++] = d_val;
+                }
+                needed_total++;
+                break;
+
+            case KIRA_ELFDYN_DT_STRTAB:
+                out->has_strtab = true;
+                out->strtab_vaddr = d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_STRSZ:
+                has_strsz = true;
+                dt_strsz = d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_SONAME:
+                has_soname_off = true;
+                soname_off = d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_RPATH:
+                has_rpath_off = true;
+                rpath_off = d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_RUNPATH:
+                has_runpath_off = true;
+                runpath_off = d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_BIND_NOW:
+                out->has_dt_bind_now = true;
+                break;
+
+            case KIRA_ELFDYN_DT_FLAGS:
+                out->dt_flags |= d_val;
+                break;
+
+            case KIRA_ELFDYN_DT_FLAGS_1:
+                out->dt_flags_1 |= d_val;
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    out->needed_total = needed_total;
+
+    /* Pass 2: translate DT_STRTAB via PT_LOAD and resolve strings */
+    bool need_strings = (needed_stored > 0) || has_soname_off || has_rpath_off || has_runpath_off;
+    if (out->has_strtab) {
+        uint64_t strtab_off = 0;
+        uint64_t seg_avail = 0;
+        if (!kira_elfdyn_vaddr_to_offset(out, out->strtab_vaddr, &strtab_off, &seg_avail)) {
+            return KIRA_ELFDYN_ERR_STRTAB;
+        }
+        if (strtab_off >= (uint64_t)len) {
+            return KIRA_ELFDYN_ERR_STRTAB;
+        }
+
+        uint64_t file_avail = (uint64_t)len - strtab_off;
+        uint64_t effective_sz = seg_avail < file_avail ? seg_avail : file_avail;
+        if (has_strsz) {
+            if (dt_strsz > effective_sz) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            effective_sz = dt_strsz;
+        }
+        if (!range_in_bounds(strtab_off, effective_sz, len)) {
+            return KIRA_ELFDYN_ERR_STRTAB;
+        }
+
+        out->strtab_offset = strtab_off;
+        out->strtab_size = effective_sz;
+
+        const uint8_t *strtab_ptr = buf + (size_t)strtab_off;
+
+        for (size_t i = 0; i < needed_stored; i++) {
+            uint64_t soff = needed_offsets[i];
+            if (soff >= effective_sz) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            if (!copy_bounded_cstr(strtab_ptr + (size_t)soff,
+                                   (size_t)(effective_sz - soff),
+                                   out->needed[out->needed_count],
+                                   KIRA_ELFDYN_MAX_NAME)) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            out->needed_count++;
+        }
+
+        if (has_soname_off) {
+            if (soname_off >= effective_sz ||
+                !copy_bounded_cstr(strtab_ptr + (size_t)soname_off,
+                                   (size_t)(effective_sz - soname_off),
+                                   out->soname,
+                                   sizeof(out->soname))) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            out->has_soname = true;
+        }
+
+        if (has_rpath_off) {
+            if (rpath_off >= effective_sz ||
+                !copy_bounded_cstr(strtab_ptr + (size_t)rpath_off,
+                                   (size_t)(effective_sz - rpath_off),
+                                   out->rpath,
+                                   sizeof(out->rpath))) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            out->has_rpath = true;
+        }
+
+        if (has_runpath_off) {
+            if (runpath_off >= effective_sz ||
+                !copy_bounded_cstr(strtab_ptr + (size_t)runpath_off,
+                                   (size_t)(effective_sz - runpath_off),
+                                   out->runpath,
+                                   sizeof(out->runpath))) {
+                return KIRA_ELFDYN_ERR_STRTAB;
+            }
+            out->has_runpath = true;
+        }
+    } else if (need_strings) {
+        return KIRA_ELFDYN_ERR_STRTAB;
+    }
+
+    return KIRA_ELFDYN_OK;
+}
+
+int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *out) {
+    if (!buf || !out) {
+        return KIRA_ELFDYN_ERR_ARGS;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    if (len < ELF64_EHDR_SIZE) {
+        return KIRA_ELFDYN_ERR_TRUNCATED;
+    }
+
+    /* Validate ELF magic */
+    if (buf[0] != 0x7fu || buf[1] != 'E' || buf[2] != 'L' || buf[3] != 'F') {
+        return KIRA_ELFDYN_ERR_MAGIC;
+    }
+
+    /* Validate 64-bit, little-endian, current version */
+    if (buf[4] != KIRA_ELFDYN_ELFCLASS64) {
+        return KIRA_ELFDYN_ERR_CLASS;
+    }
+    if (buf[5] != KIRA_ELFDYN_ELFDATA2LSB) {
+        return KIRA_ELFDYN_ERR_DATA;
+    }
+    if (buf[6] != KIRA_ELFDYN_EV_CURRENT) {
+        return KIRA_ELFDYN_ERR_VERSION;
+    }
+
+    uint16_t e_type = read_u16_le(buf + 16);
+    uint16_t e_machine = read_u16_le(buf + 18);
+    uint32_t e_version = read_u32_le(buf + 20);
+    uint64_t e_entry = read_u64_le(buf + 24);
+    uint64_t e_phoff = read_u64_le(buf + 32);
+    uint16_t e_ehsize = read_u16_le(buf + 52);
+    uint16_t e_phentsize = read_u16_le(buf + 54);
+    uint16_t e_phnum = read_u16_le(buf + 56);
+
+    if (e_version != KIRA_ELFDYN_EV_CURRENT) {
+        return KIRA_ELFDYN_ERR_VERSION;
+    }
+    if (e_ehsize < ELF64_EHDR_SIZE) {
+        return KIRA_ELFDYN_ERR_HEADER;
+    }
+
+    out->e_type = e_type;
+    out->e_machine = e_machine;
+    out->e_entry = e_entry;
+    out->e_phoff = e_phoff;
+    out->e_phentsize = e_phentsize;
+    out->e_phnum = e_phnum;
+
+    if (e_phnum > 0) {
+        if (e_phentsize < ELF64_PHDR_SIZE) {
+            return KIRA_ELFDYN_ERR_HEADER;
+        }
+        if (e_phoff == 0) {
+            return KIRA_ELFDYN_ERR_PHDR_BOUNDS;
+        }
+        uint64_t ph_table_size = (uint64_t)e_phentsize * (uint64_t)e_phnum;
+        if (!range_in_bounds(e_phoff, ph_table_size, len)) {
+            return KIRA_ELFDYN_ERR_PHDR_BOUNDS;
+        }
+    }
+
+    /* Inspect program headers */
+    for (uint16_t i = 0; i < e_phnum; i++) {
+        uint64_t ph_off = e_phoff + (uint64_t)i * (uint64_t)e_phentsize;
+        if (!range_in_bounds(ph_off, ELF64_PHDR_SIZE, len)) {
+            return KIRA_ELFDYN_ERR_PHDR_BOUNDS;
+        }
+        const uint8_t *ph = buf + (size_t)ph_off;
+
+        uint32_t p_type = read_u32_le(ph + 0);
+        uint32_t p_flags = read_u32_le(ph + 4);
+        uint64_t p_offset = read_u64_le(ph + 8);
+        uint64_t p_vaddr = read_u64_le(ph + 16);
+        uint64_t p_filesz = read_u64_le(ph + 32);
+        uint64_t p_memsz = read_u64_le(ph + 40);
+
+        switch (p_type) {
+            case KIRA_ELFDYN_PT_LOAD:
+                if (!range_in_bounds(p_offset, p_filesz, len) ||
+                    p_filesz > p_memsz ||
+                    (p_filesz > 0 && p_vaddr > UINT64_MAX - p_filesz)) {
+                    return KIRA_ELFDYN_ERR_SEG_BOUNDS;
+                }
+                if (out->load_seg_count < KIRA_ELFDYN_MAX_LOAD_SEGS) {
+                    kira_elfdyn_load_seg_t *seg = &out->load_segs[out->load_seg_count++];
+                    seg->p_offset = p_offset;
+                    seg->p_vaddr = p_vaddr;
+                    seg->p_filesz = p_filesz;
+                    seg->p_memsz = p_memsz;
+                    seg->p_flags = p_flags;
+                }
+                break;
+
+            case KIRA_ELFDYN_PT_INTERP:
+                if (p_filesz == 0 || !range_in_bounds(p_offset, p_filesz, len)) {
+                    return KIRA_ELFDYN_ERR_SEG_BOUNDS;
+                }
+                if (!copy_bounded_cstr(buf + (size_t)p_offset,
+                                       (size_t)p_filesz,
+                                       out->interp,
+                                       sizeof(out->interp))) {
+                    return KIRA_ELFDYN_ERR_SEG_BOUNDS;
+                }
+                out->has_interp = true;
+                break;
+
+            case KIRA_ELFDYN_PT_DYNAMIC:
+                if (!range_in_bounds(p_offset, p_filesz, len)) {
+                    return KIRA_ELFDYN_ERR_DYN_BOUNDS;
+                }
+                out->has_dynamic = true;
+                out->dynamic_offset = p_offset;
+                out->dynamic_filesz = p_filesz;
+                break;
+
+            case KIRA_ELFDYN_PT_GNU_RELRO:
+                out->has_gnu_relro = true;
+                out->relro_vaddr = p_vaddr;
+                out->relro_memsz = p_memsz;
+                break;
+
+            case KIRA_ELFDYN_PT_GNU_STACK:
+                out->has_gnu_stack = true;
+                out->stack_flags = p_flags;
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    if (out->has_dynamic) {
+        int rc = parse_dynamic_section(buf, len, out);
+        if (rc != KIRA_ELFDYN_OK) {
+            return rc;
+        }
+    }
+
+    /* Compute security hardening summary */
+    bool df1_pie = (out->dt_flags_1 & KIRA_ELFDYN_DF_1_PIE) != 0;
+    out->security.is_pie = (out->e_type == KIRA_ELFDYN_ET_DYN) &&
+                           (df1_pie || out->has_interp);
+    out->security.has_relro = out->has_gnu_relro;
+    out->security.has_bind_now = out->has_dt_bind_now ||
+                                 ((out->dt_flags & KIRA_ELFDYN_DF_BIND_NOW) != 0) ||
+                                 ((out->dt_flags_1 & KIRA_ELFDYN_DF_1_NOW) != 0);
+    out->security.has_nx_stack = out->has_gnu_stack &&
+                                 ((out->stack_flags & KIRA_ELFDYN_PF_X) == 0);
+
+    return KIRA_ELFDYN_OK;
+}
+
+int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
+    if (!path || path[0] == '\0' || !out) {
+        return KIRA_ELFDYN_ERR_ARGS;
+    }
+
+    /* O_CLOEXEC without O_NOFOLLOW so "/proc/self/exe" remains supported; fstat verifies S_ISREG */
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return KIRA_ELFDYN_ERR_IO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return KIRA_ELFDYN_ERR_IO;
+    }
+
+    if ((uint64_t)st.st_size > (uint64_t)KIRA_ELFDYN_MAX_FILE_BYTES) {
+        close(fd);
+        return KIRA_ELFDYN_ERR_TOO_LARGE;
+    }
+
+    size_t cap = (st.st_size > 0) ? (size_t)st.st_size : 64u;
+    size_t total = 0;
+    uint8_t *buf = (uint8_t *)malloc(cap);
+    if (!buf) {
+        close(fd);
+        return KIRA_ELFDYN_ERR_NOMEM;
+    }
+
+    for (;;) {
+        if (total == cap) {
+            if (cap >= KIRA_ELFDYN_MAX_FILE_BYTES) {
+                uint8_t extra = 0;
+                ssize_t probe;
+                do {
+                    probe = read(fd, &extra, 1u);
+                } while (probe < 0 && errno == EINTR);
+                free(buf);
+                close(fd);
+                if (probe < 0) {
+                    return KIRA_ELFDYN_ERR_IO;
+                }
+                if (probe > 0) {
+                    return KIRA_ELFDYN_ERR_TOO_LARGE;
+                }
+                break;
+            }
+            size_t next_cap = (cap > KIRA_ELFDYN_MAX_FILE_BYTES / 2u)
+                                  ? KIRA_ELFDYN_MAX_FILE_BYTES
+                                  : cap * 2u;
+            uint8_t *grown = (uint8_t *)realloc(buf, next_cap);
+            if (!grown) {
+                free(buf);
+                close(fd);
+                return KIRA_ELFDYN_ERR_NOMEM;
+            }
+            buf = grown;
+            cap = next_cap;
+        }
+
+        ssize_t n = read(fd, buf + total, cap - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            close(fd);
+            return KIRA_ELFDYN_ERR_IO;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+
+    close(fd);
+
+    int rc = kira_elfdyn_parse_buf(buf, total, out);
+    free(buf);
+    return rc;
+}
+
+bool kira_elfdyn_has_needed(const kira_elfdyn_info_t *info, const char *lib_name) {
+    if (!info || !lib_name) {
+        return false;
+    }
+    size_t count = info->needed_count;
+    if (count > KIRA_ELFDYN_MAX_NEEDED) {
+        count = KIRA_ELFDYN_MAX_NEEDED;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(info->needed[i], lib_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+kira_elfdyn_relro_t kira_elfdyn_relro_level(const kira_elfdyn_info_t *info) {
+    if (!info || !info->security.has_relro) {
+        return KIRA_ELFDYN_RELRO_NONE;
+    }
+    if (info->security.has_bind_now) {
+        return KIRA_ELFDYN_RELRO_FULL;
+    }
+    return KIRA_ELFDYN_RELRO_PARTIAL;
+}
+
+const char *kira_elfdyn_strerror(int err) {
+    switch (err) {
+        case KIRA_ELFDYN_OK:             return "ok";
+        case KIRA_ELFDYN_ERR_ARGS:       return "invalid arguments";
+        case KIRA_ELFDYN_ERR_TRUNCATED:  return "truncated ELF buffer";
+        case KIRA_ELFDYN_ERR_MAGIC:      return "invalid ELF magic";
+        case KIRA_ELFDYN_ERR_CLASS:      return "unsupported ELF class (expected ELF64)";
+        case KIRA_ELFDYN_ERR_DATA:       return "unsupported ELF endianness (expected little-endian)";
+        case KIRA_ELFDYN_ERR_VERSION:    return "unsupported ELF version";
+        case KIRA_ELFDYN_ERR_HEADER:     return "malformed ELF header";
+        case KIRA_ELFDYN_ERR_PHDR_BOUNDS:return "program header table out of bounds";
+        case KIRA_ELFDYN_ERR_SEG_BOUNDS: return "program segment out of bounds";
+        case KIRA_ELFDYN_ERR_DYN_BOUNDS: return "PT_DYNAMIC section out of bounds";
+        case KIRA_ELFDYN_ERR_STRTAB:     return "invalid or out-of-bounds DT_STRTAB";
+        case KIRA_ELFDYN_ERR_IO:         return "file I/O error";
+        case KIRA_ELFDYN_ERR_TOO_LARGE:  return "file exceeds maximum allowed size";
+        case KIRA_ELFDYN_ERR_NOMEM:      return "out of memory";
+        default:                         return "unknown error";
+    }
+}
+
+const char *kira_elfdyn_etype_name(uint16_t e_type) {
+    switch (e_type) {
+        case KIRA_ELFDYN_ET_NONE: return "ET_NONE";
+        case KIRA_ELFDYN_ET_REL:  return "ET_REL";
+        case KIRA_ELFDYN_ET_EXEC: return "ET_EXEC";
+        case KIRA_ELFDYN_ET_DYN:  return "ET_DYN";
+        case KIRA_ELFDYN_ET_CORE: return "ET_CORE";
+        default:                  return "ET_UNKNOWN";
+    }
+}
+
+const char *kira_elfdyn_machine_name(uint16_t e_machine) {
+    switch (e_machine) {
+        case 3u:   return "EM_386";
+        case 40u:  return "EM_ARM";
+        case 62u:  return "EM_X86_64";
+        case 183u: return "EM_AARCH64";
+        case 243u: return "EM_RISCV";
+        default:   return "EM_UNKNOWN";
+    }
+}

@@ -1,0 +1,453 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "kira_dex.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define KIRA_DEX_ADLER_MOD   65521U
+#define KIRA_DEX_ADLER_NMAX  4096U
+
+static uint32_t rd_le32(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static bool is_ascii_digit(uint8_t c) {
+    return (c >= (uint8_t)'0' && c <= (uint8_t)'9');
+}
+
+/*
+ * Parse the 8-byte DEX magic ("dex\n035\0".."dex\n040\0").
+ * Distinguishes malformed magic prefix/terminator (KIRA_DEX_ERR_MAGIC)
+ * from valid "dex\nDDD\0" with an unsupported version (KIRA_DEX_ERR_VERSION).
+ */
+static int parse_magic_version(const uint8_t *buf, size_t len, uint32_t *out_version) {
+    if (len < KIRA_DEX_MAGIC_SIZE) {
+        return KIRA_DEX_ERR_TRUNCATED;
+    }
+
+    if (buf[0] != (uint8_t)'d' ||
+        buf[1] != (uint8_t)'e' ||
+        buf[2] != (uint8_t)'x' ||
+        buf[3] != (uint8_t)'\n' ||
+        buf[7] != 0U) {
+        return KIRA_DEX_ERR_MAGIC;
+    }
+
+    if (!is_ascii_digit(buf[4]) ||
+        !is_ascii_digit(buf[5]) ||
+        !is_ascii_digit(buf[6])) {
+        return KIRA_DEX_ERR_MAGIC;
+    }
+
+    uint32_t version = (uint32_t)(buf[4] - (uint8_t)'0') * 100U +
+                       (uint32_t)(buf[5] - (uint8_t)'0') * 10U +
+                       (uint32_t)(buf[6] - (uint8_t)'0');
+
+    if (version < KIRA_DEX_VERSION_MIN || version > KIRA_DEX_VERSION_MAX) {
+        return KIRA_DEX_ERR_VERSION;
+    }
+
+    if (out_version != NULL) {
+        *out_version = version;
+    }
+    return KIRA_DEX_OK;
+}
+
+static bool check_table_bounds(uint32_t count,
+                               uint32_t off,
+                               uint32_t elem_size,
+                               uint32_t header_size,
+                               uint32_t file_size,
+                               bool require_align4) {
+    if (elem_size == 0U) {
+        return false;
+    }
+
+    if (count == 0U) {
+        return (off == 0U);
+    }
+
+    if (off < header_size || off > file_size) {
+        return false;
+    }
+
+    if (require_align4 && ((off & 3U) != 0U)) {
+        return false;
+    }
+
+    uint64_t remaining = (uint64_t)file_size - (uint64_t)off;
+    if ((uint64_t)count > remaining / (uint64_t)elem_size) {
+        return false;
+    }
+
+    return true;
+}
+
+static int validate_section_tables(const kira_dex_info_t *out) {
+    if (!check_table_bounds(out->link_size, out->link_off, 1U,
+                            out->header_size, out->file_size, false) ||
+        !check_table_bounds(out->string_ids_size, out->string_ids_off,
+                            KIRA_DEX_STRING_ID_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->type_ids_size, out->type_ids_off,
+                            KIRA_DEX_TYPE_ID_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->proto_ids_size, out->proto_ids_off,
+                            KIRA_DEX_PROTO_ID_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->field_ids_size, out->field_ids_off,
+                            KIRA_DEX_FIELD_ID_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->method_ids_size, out->method_ids_off,
+                            KIRA_DEX_METHOD_ID_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->class_defs_size, out->class_defs_off,
+                            KIRA_DEX_CLASS_DEF_ITEM_SIZE,
+                            out->header_size, out->file_size, true) ||
+        !check_table_bounds(out->data_size, out->data_off, 1U,
+                            out->header_size, out->file_size, true)) {
+        return KIRA_DEX_ERR_SECTION_BOUNDS;
+    }
+
+    if (out->map_off != 0U) {
+        if (out->map_off < out->header_size ||
+            (out->map_off & 3U) != 0U ||
+            out->map_off > out->file_size ||
+            (uint64_t)out->file_size - (uint64_t)out->map_off < 4ULL) {
+            return KIRA_DEX_ERR_SECTION_BOUNDS;
+        }
+    }
+
+    return KIRA_DEX_OK;
+}
+
+uint32_t kira_dex_adler32(const uint8_t *buf, size_t len) {
+    uint32_t a = 1U;
+    uint32_t b = 0U;
+
+    if (buf == NULL || len == 0U) {
+        return 1U;
+    }
+
+    size_t i = 0U;
+    while (i < len) {
+        size_t chunk = len - i;
+        if (chunk > KIRA_DEX_ADLER_NMAX) {
+            chunk = KIRA_DEX_ADLER_NMAX;
+        }
+        size_t end = i + chunk;
+        for (; i < end; ++i) {
+            a += (uint32_t)buf[i];
+            b += a;
+        }
+        a %= KIRA_DEX_ADLER_MOD;
+        b %= KIRA_DEX_ADLER_MOD;
+    }
+
+    return (b << 16) | a;
+}
+
+bool kira_dex_detect(const uint8_t *buf, size_t len) {
+    if (buf == NULL) {
+        return false;
+    }
+    return (parse_magic_version(buf, len, NULL) == KIRA_DEX_OK);
+}
+
+int kira_dex_decode_uleb128(const uint8_t *buf,
+                            size_t len,
+                            size_t off,
+                            uint32_t *out_val,
+                            size_t *out_consumed) {
+    if (buf == NULL || out_val == NULL) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+
+    *out_val = 0U;
+    if (out_consumed != NULL) {
+        *out_consumed = 0U;
+    }
+
+    if (off >= len) {
+        return KIRA_DEX_ERR_TRUNCATED;
+    }
+
+    uint32_t val = 0U;
+    size_t avail = len - off;
+
+    for (size_t i = 0U; i < KIRA_DEX_ULEB128_MAX_BYTES; ++i) {
+        if (i >= avail) {
+            return KIRA_DEX_ERR_TRUNCATED;
+        }
+
+        uint8_t byte = buf[off + i];
+
+        /*
+         * A valid 32-bit ULEB128 uses at most 5 bytes, and the 5th byte may
+         * only populate bits [28..31] (value <= 0x0F, continuation bit clear).
+         * Any higher bit (0xF0) indicates either a >5-byte sequence or 32-bit
+         * integer overflow.
+         */
+        if (i == (KIRA_DEX_ULEB128_MAX_BYTES - 1U) && (byte & 0xF0U) != 0U) {
+            return KIRA_DEX_ERR_ULEB128;
+        }
+
+        val |= ((uint32_t)(byte & 0x7FU)) << (i * 7U);
+
+        if ((byte & 0x80U) == 0U) {
+            *out_val = val;
+            if (out_consumed != NULL) {
+                *out_consumed = i + 1U;
+            }
+            return KIRA_DEX_OK;
+        }
+    }
+
+    return KIRA_DEX_ERR_ULEB128;
+}
+
+static int parse_header_fields(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
+    if (buf == NULL || out == NULL) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    if (len < KIRA_DEX_HEADER_SIZE) {
+        return KIRA_DEX_ERR_TRUNCATED;
+    }
+
+    uint32_t version = 0U;
+    int rc = parse_magic_version(buf, len, &version);
+    if (rc != KIRA_DEX_OK) {
+        return rc;
+    }
+
+    memcpy(out->magic, buf, KIRA_DEX_MAGIC_SIZE);
+    out->version = version;
+
+    out->checksum = rd_le32(buf + 8U);
+    memcpy(out->signature, buf + 12U, KIRA_DEX_SHA1_SIZE);
+
+    out->file_size   = rd_le32(buf + 32U);
+    out->header_size = rd_le32(buf + 36U);
+    out->endian_tag  = rd_le32(buf + 40U);
+
+    if (out->endian_tag != KIRA_DEX_ENDIAN_CONSTANT) {
+        return KIRA_DEX_ERR_ENDIAN;
+    }
+
+    if (out->header_size < KIRA_DEX_HEADER_SIZE ||
+        out->header_size != KIRA_DEX_HEADER_SIZE) {
+        return KIRA_DEX_ERR_HEADER_SIZE;
+    }
+
+    if (out->file_size < KIRA_DEX_HEADER_SIZE ||
+        out->file_size < out->header_size) {
+        return KIRA_DEX_ERR_FILE_SIZE;
+    }
+
+    out->link_size       = rd_le32(buf + 44U);
+    out->link_off        = rd_le32(buf + 48U);
+    out->map_off         = rd_le32(buf + 52U);
+    out->string_ids_size = rd_le32(buf + 56U);
+    out->string_ids_off  = rd_le32(buf + 60U);
+    out->type_ids_size   = rd_le32(buf + 64U);
+    out->type_ids_off    = rd_le32(buf + 68U);
+    out->proto_ids_size  = rd_le32(buf + 72U);
+    out->proto_ids_off   = rd_le32(buf + 76U);
+    out->field_ids_size  = rd_le32(buf + 80U);
+    out->field_ids_off   = rd_le32(buf + 84U);
+    out->method_ids_size = rd_le32(buf + 88U);
+    out->method_ids_off  = rd_le32(buf + 92U);
+    out->class_defs_size = rd_le32(buf + 96U);
+    out->class_defs_off  = rd_le32(buf + 100U);
+    out->data_size       = rd_le32(buf + 104U);
+    out->data_off        = rd_le32(buf + 108U);
+
+    return KIRA_DEX_OK;
+}
+
+int kira_dex_parse_header_only(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
+    int rc = parse_header_fields(buf, len, out);
+    if (rc != KIRA_DEX_OK) {
+        return rc;
+    }
+
+    return validate_section_tables(out);
+}
+
+int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
+    int rc = parse_header_fields(buf, len, out);
+    if (rc != KIRA_DEX_OK) {
+        return rc;
+    }
+
+    if ((uint64_t)out->file_size > (uint64_t)len) {
+        return KIRA_DEX_ERR_FILE_SIZE;
+    }
+
+    /* Validate Adler-32 checksum over bytes [12..file_size) */
+    size_t checksum_len = (size_t)out->file_size - KIRA_DEX_CHECKSUM_START;
+    out->computed_checksum = kira_dex_adler32(buf + KIRA_DEX_CHECKSUM_START, checksum_len);
+    out->checksum_valid = (out->computed_checksum == out->checksum);
+    if (!out->checksum_valid) {
+        return KIRA_DEX_ERR_CHECKSUM;
+    }
+
+    /* Validate section table bounds against file_size */
+    return validate_section_tables(out);
+}
+
+int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
+    if (path == NULL || out == NULL) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return KIRA_DEX_ERR_IO;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return KIRA_DEX_ERR_IO;
+    }
+
+    if (st.st_size < 0) {
+        close(fd);
+        return KIRA_DEX_ERR_IO;
+    }
+
+    if ((uint64_t)st.st_size > (uint64_t)KIRA_DEX_MAX_FILE_SIZE) {
+        close(fd);
+        return KIRA_DEX_ERR_TOO_LARGE;
+    }
+
+    size_t len = (size_t)st.st_size;
+    if (len < KIRA_DEX_HEADER_SIZE) {
+        close(fd);
+        return KIRA_DEX_ERR_TRUNCATED;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (buf == NULL) {
+        close(fd);
+        return KIRA_DEX_ERR_IO;
+    }
+
+    size_t total = 0U;
+    while (total < len) {
+        ssize_t n = read(fd, buf + total, len - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            free(buf);
+            close(fd);
+            return KIRA_DEX_ERR_IO;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            return KIRA_DEX_ERR_IO;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+
+    int rc = kira_dex_parse(buf, len, out);
+    free(buf);
+    return rc;
+}
+
+uint32_t kira_dex_min_api_level(uint32_t version) {
+    switch (version) {
+        case 35U: return 1U;
+        case 36U: return 21U;
+        case 37U: return 24U;
+        case 38U: return 26U;
+        case 39U: return 28U;
+        case 40U: return 30U;
+        default:  return 0U;
+    }
+}
+
+int kira_dex_format_signature(const uint8_t sig[KIRA_DEX_SHA1_SIZE],
+                              char *buf,
+                              size_t buf_size) {
+    static const char hex_digits[] = "0123456789abcdef";
+
+    if (sig == NULL || buf == NULL || buf_size < (KIRA_DEX_SHA1_SIZE * 2U + 1U)) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+
+    for (size_t i = 0U; i < KIRA_DEX_SHA1_SIZE; ++i) {
+        buf[i * 2U]      = hex_digits[(sig[i] >> 4) & 0x0FU];
+        buf[i * 2U + 1U] = hex_digits[sig[i] & 0x0FU];
+    }
+    buf[KIRA_DEX_SHA1_SIZE * 2U] = '\0';
+    return KIRA_DEX_OK;
+}
+
+int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_size) {
+    if (info == NULL || buf == NULL || buf_size == 0U) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+
+    int n = snprintf(
+        buf,
+        buf_size,
+        "DEX v%03u (API %u+) size=%u adler32=0x%08x (%s) "
+        "strings=%u types=%u protos=%u fields=%u methods=%u classes=%u",
+        info->version,
+        kira_dex_min_api_level(info->version),
+        info->file_size,
+        info->checksum,
+        info->checksum_valid ? "valid" : "invalid",
+        info->string_ids_size,
+        info->type_ids_size,
+        info->proto_ids_size,
+        info->field_ids_size,
+        info->method_ids_size,
+        info->class_defs_size);
+
+    if (n < 0 || (size_t)n >= buf_size) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+    return KIRA_DEX_OK;
+}
+
+const char *kira_dex_strerror(int err) {
+    switch (err) {
+        case KIRA_DEX_OK:                  return "ok";
+        case KIRA_DEX_ERR_ARGS:            return "invalid arguments";
+        case KIRA_DEX_ERR_TRUNCATED:       return "truncated DEX buffer";
+        case KIRA_DEX_ERR_MAGIC:           return "invalid DEX magic";
+        case KIRA_DEX_ERR_VERSION:         return "unsupported DEX version";
+        case KIRA_DEX_ERR_HEADER_SIZE:     return "invalid DEX header size (expected 112)";
+        case KIRA_DEX_ERR_ENDIAN:          return "invalid DEX endian tag (expected 0x12345678)";
+        case KIRA_DEX_ERR_FILE_SIZE:       return "invalid or mismatched DEX file size";
+        case KIRA_DEX_ERR_CHECKSUM:        return "Adler-32 checksum mismatch";
+        case KIRA_DEX_ERR_SECTION_BOUNDS:  return "DEX section table out of bounds or misaligned";
+        case KIRA_DEX_ERR_IO:              return "DEX file I/O error";
+        case KIRA_DEX_ERR_TOO_LARGE:       return "DEX file exceeds maximum supported size";
+        case KIRA_DEX_ERR_ULEB128:         return "malformed or overflowing ULEB128 sequence";
+        default:                           return "unknown DEX error";
+    }
+}

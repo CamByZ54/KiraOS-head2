@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="light dark" />
+  <meta name="application-name" content="KiraOS v0.1.0-alpha" />
+  <meta name="theme-color" content="#070a11" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f4f7fc" media="(prefers-color-scheme: light)" />
+  <title>KiraOS v0.1.0-alpha — kira-shell</title>
+  <style>
+    /* Offline-safe local/system Inter fallback (never blocks headless rendering) */
+    @font-face {
+      font-family: 'Inter';
+      src: local('Inter Regular'), local('Inter');
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Inter';
+      src: local('Inter Medium'), local('Inter');
+      font-weight: 500;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Inter';
+      src: local('Inter SemiBold'), local('Inter');
+      font-weight: 600;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: 'Inter';
+      src: local('Inter Bold'), local('Inter');
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+    :root {
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+      --kira-font-features: 'cv02', 'cv03', 'cv04', 'cv11';
+    }
+    html, body {
+      font-family: var(--font-sans);
+      font-feature-settings: var(--kira-font-features);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+  </style>
+  <link rel="stylesheet" href="css/tokens.css" />
+  <link rel="stylesheet" href="css/desktop.css" />
+  <link rel="stylesheet" href="css/w42_aluminium_glass.css" />
+  <link rel="stylesheet" href="css/w45_continuity_glass.css" />
+  <link rel="stylesheet" href="css/themes.css" />
+</head>
+<body>
+  <main id="desktop" class="kira-desktop" role="application" aria-label="KiraOS v0.1.0-alpha Desktop">
+    <header id="topbar" class="kira-topbar" role="banner" aria-label="System Top Bar">
+      <div id="topbar-left" class="topbar-left kira-topbar-left" role="menubar" aria-label="Application Menu">
+        <span class="kira-active-app" data-active-app role="menuitem" aria-current="page">KiraOS</span>
+        <button type="button" class="kira-menu-slot" data-menu-slot="file" role="menuitem">File</button>
+        <button type="button" class="kira-menu-slot" data-menu-slot="edit" role="menuitem">Edit</button>
+        <button type="button" class="kira-menu-slot" data-menu-slot="view" role="menuitem">View</button>
+        <button type="button" class="kira-menu-slot" data-menu-slot="window" role="menuitem">Window</button>
+      </div>
+
+      <div id="topbar-center" class="topbar-center kira-topbar-center">
+        <div
+          id="dynamic-island"
+          class="kira-dynamic-island"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          aria-label="KiraOS Live Telemetry"
+        >
+          <span id="island-dot" class="kira-island-dot" aria-hidden="true"></span>
+          <span id="island-label" class="kira-island-label">KiraOS · Ready</span>
+          <span id="island-sub" class="kira-island-sub"></span>
+        </div>
+      </div>
+
+      <div id="topbar-right" class="topbar-right kira-topbar-right" role="group" aria-label="System Status and Controls"></div>
+    </header>
+
+    <section id="spotlight-bar" class="kira-spotlight-bar" role="search" aria-label="Kira AI Spotlight">
+      <form class="spotlight-shell kira-spotlight-form" data-spotlight-form autocomplete="off">
+        <span class="spotlight-icon kira-spotlight-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7" />
+            <path d="m20 20-3.5-3.5" />
+          </svg>
+        </span>
+        <input
+          id="spotlight-input"
+          type="search"
+          class="spotlight-input kira-spotlight-input"
+          data-spotlight-input
+          placeholder="Search KiraOS apps, files, or ask KiraAI..."
+          aria-label="Search KiraOS apps, files, or ask KiraAI..."
+          autocomplete="off"
+        />
+        <span class="spotlight-kbd kira-spotlight-kbd">⌘K</span>
+      </form>
+    </section>
+
+    <aside
+      id="stage-rail"
+      class="kira-stage-rail"
+      role="complementary"
+      aria-label="Stage Manager"
+      data-edge="left"
+    ></aside>
+
+    <section id="window-layer" class="kira-window-layer" role="region" aria-label="Application Windows"></section>
+
+    <aside id="control-center" class="kira-control-center" role="complementary" aria-label="Control Center"></aside>
+
+    <aside
+      id="kira-live-telemetry-pill"
+      class="kira-desktop-telemetry-pill"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      aria-label="KiraOS Live System Telemetry"
+      data-surface="desktop-pill"
+      data-live-telemetry="true"
+    >
+      <span class="kira-tp-brand">
+        <span class="kira-tp-dot" aria-hidden="true"></span>
+        <span id="telemetry-pill-os" data-telemetry-slot="os">KiraOS v0.1.0-alpha</span>
+      </span>
+      <span class="kira-tp-sep" aria-hidden="true">&middot;</span>
+      <span id="telemetry-pill-arch" class="kira-tp-item" data-telemetry-metric="os" data-telemetry-slot="arch">Universal Native OS</span>
+      <span class="kira-tp-sep" aria-hidden="true">&middot;</span>
+      <span id="telemetry-pill-fps" class="kira-tp-item is-accent" data-telemetry-metric="fps" data-telemetry-slot="fps">60 FPS HiDPI</span>
+    </aside>
+
+    <nav id="dock-wrap" class="kira-dock-wrap" aria-label="Application Dock"></nav>
+  </main>
+
+  <script type="module" src="js/main.js"></script>
+  <script defer src="js/w42_island_control.js"></script>
+  <script defer src="js/w42_stage_springboard.js"></script>
+  <script defer src="js/w42_apps_polish.js"></script>
+  <script defer src="js/w45_continuity_hud.js"></script>
+  <script defer src="js/theme_engine.js"></script>
+</body>
+</html>

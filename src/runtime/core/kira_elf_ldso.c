@@ -1,0 +1,885 @@
+#include "kira_elf_ldso.h"
+
+#include <string.h>
+
+/*
+ * KiraOS v3.0.0 Dynamic Linker (ld-kira.so)
+ * Shared-Library Search Path, SONAME DAG & Symbol Interposition Resolver.
+ */
+
+static bool kira_ldso_is_ident_char(char c) {
+    return (c >= 'A' && c <= 'Z') ||
+           (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') ||
+           (c == '_');
+}
+
+static bool kira_ldso_is_origin_token_at(const char *s, size_t len, size_t pos) {
+    if (pos >= len || s[pos] != '$') {
+        return false;
+    }
+    if (len - pos >= 9U && memcmp(&s[pos], "${ORIGIN}", 9U) == 0) {
+        return true;
+    }
+    if (len - pos >= 7U && memcmp(&s[pos], "$ORIGIN", 7U) == 0) {
+        return (pos + 7U == len) || !kira_ldso_is_ident_char(s[pos + 7U]);
+    }
+    return false;
+}
+
+static bool kira_ldso_segment_has_origin(const char *seg, size_t seg_len) {
+    for (size_t i = 0; i < seg_len; i++) {
+        if (kira_ldso_is_origin_token_at(seg, seg_len, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void kira_ldso_audit_path_list(const char *path_list,
+                                      bool is_secure,
+                                      kira_ldso_runpath_audit_t *out) {
+    if (!path_list) {
+        return;
+    }
+
+    const char *p = path_list;
+    for (;;) {
+        const char *sep = strchr(p, ':');
+        size_t seg_len = sep ? (size_t)(sep - p) : strlen(p);
+
+        if (seg_len == 0U) {
+            out->has_empty_segment = true;
+        } else {
+            bool starts_with_origin = kira_ldso_is_origin_token_at(p, seg_len, 0U);
+            bool has_origin = starts_with_origin || kira_ldso_segment_has_origin(p, seg_len);
+
+            if (p[0] != '/' && !starts_with_origin) {
+                out->has_relative_path = true;
+            }
+            if (is_secure && has_origin) {
+                out->has_untrusted_origin = true;
+            }
+        }
+
+        if (!sep) {
+            break;
+        }
+        p = sep + 1;
+    }
+}
+
+int kira_ldso_audit_runpath(const char *dt_runpath,
+                            const char *dt_rpath,
+                            bool is_secure,
+                            kira_ldso_runpath_audit_t *out) {
+    if (!out) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    if (dt_rpath != NULL) {
+        out->has_rpath = true;
+        kira_ldso_audit_path_list(dt_rpath, is_secure, out);
+    }
+
+    if (dt_runpath != NULL) {
+        kira_ldso_audit_path_list(dt_runpath, is_secure, out);
+    }
+
+    out->safe = !out->has_rpath &&
+                !out->has_empty_segment &&
+                !out->has_relative_path &&
+                !out->has_untrusted_origin;
+
+    return KIRA_LDSO_OK;
+}
+
+static int kira_ldso_copy_str(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || !src || dst_cap == 0) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    size_t len = strlen(src);
+    if (len + 1U > dst_cap) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    memcpy(dst, src, len + 1U);
+    return KIRA_LDSO_OK;
+}
+
+static int kira_ldso_join_path(const char *dir,
+                               const char *name,
+                               char *out_buf,
+                               size_t out_cap) {
+    if (!dir || !name || !out_buf || out_cap == 0) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    size_t dir_len = strlen(dir);
+    size_t name_len = strlen(name);
+    bool need_slash = (dir_len > 0 && dir[dir_len - 1U] != '/');
+    size_t total = dir_len + (need_slash ? 1U : 0U) + name_len;
+
+    if (total + 1U > out_cap) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+
+    size_t pos = 0;
+    if (dir_len > 0) {
+        memcpy(out_buf + pos, dir, dir_len);
+        pos += dir_len;
+    }
+    if (need_slash) {
+        out_buf[pos++] = '/';
+    }
+    if (name_len > 0) {
+        memcpy(out_buf + pos, name, name_len);
+        pos += name_len;
+    }
+    out_buf[pos] = '\0';
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap) {
+    if (!path || !out_buf || out_cap == 0) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    size_t len = strlen(path);
+    if (len == 0) {
+        return kira_ldso_copy_str(out_buf, out_cap, ".");
+    }
+
+    /* Strip trailing slashes unless the entire path is "/" */
+    while (len > 1U && path[len - 1U] == '/') {
+        len--;
+    }
+
+    /* Find the last slash */
+    size_t slash_pos = len;
+    while (slash_pos > 0 && path[slash_pos - 1U] != '/') {
+        slash_pos--;
+    }
+
+    if (slash_pos == 0) {
+        return kira_ldso_copy_str(out_buf, out_cap, ".");
+    }
+
+    /* Keep single "/" if slash is at index 0 */
+    size_t dir_len = (slash_pos == 1U) ? 1U : (slash_pos - 1U);
+    while (dir_len > 1U && path[dir_len - 1U] == '/') {
+        dir_len--;
+    }
+
+    if (dir_len + 1U > out_cap) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    memcpy(out_buf, path, dir_len);
+    out_buf[dir_len] = '\0';
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_expand_origin(const char *pattern,
+                            const char *origin_dir,
+                            char *out_buf,
+                            size_t out_cap) {
+    if (!pattern || !origin_dir || !out_buf || out_cap == 0) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    size_t origin_len = strlen(origin_dir);
+    size_t out_pos = 0;
+    size_t i = 0;
+
+    while (pattern[i] != '\0') {
+        bool matched = false;
+        size_t token_len = 0;
+
+        if (pattern[i] == '$') {
+            if (strncmp(&pattern[i], "${ORIGIN}", 9U) == 0) {
+                matched = true;
+                token_len = 9U;
+            } else if (strncmp(&pattern[i], "$ORIGIN", 7U) == 0 &&
+                       !kira_ldso_is_ident_char(pattern[i + 7U])) {
+                matched = true;
+                token_len = 7U;
+            }
+        }
+
+        if (matched) {
+            if (out_pos + origin_len + 1U > out_cap) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+            if (origin_len > 0) {
+                memcpy(out_buf + out_pos, origin_dir, origin_len);
+                out_pos += origin_len;
+            }
+            i += token_len;
+        } else {
+            if (out_pos + 2U > out_cap) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+            out_buf[out_pos++] = pattern[i++];
+        }
+    }
+
+    out_buf[out_pos] = '\0';
+    return KIRA_LDSO_OK;
+}
+
+static int kira_ldso_append_colon_paths(const char *colon_list,
+                                        const char *origin_dir,
+                                        bool expand_origin,
+                                        kira_ldso_search_src_t source,
+                                        kira_ldso_search_list_t *out_list) {
+    if (!colon_list || colon_list[0] == '\0') {
+        return KIRA_LDSO_OK;
+    }
+
+    const char *p = colon_list;
+    while (*p != '\0') {
+        const char *sep = strchr(p, ':');
+        size_t seg_len = sep ? (size_t)(sep - p) : strlen(p);
+
+        if (seg_len > 0) {
+            if (out_list->count >= KIRA_LDSO_MAX_SEARCH_DIRS) {
+                return KIRA_LDSO_ERR_TOO_MANY;
+            }
+            if (seg_len + 1U > KIRA_LDSO_MAX_PATH_LEN) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+
+            char raw_seg[KIRA_LDSO_MAX_PATH_LEN];
+            memcpy(raw_seg, p, seg_len);
+            raw_seg[seg_len] = '\0';
+
+            kira_ldso_search_dir_t *dst = &out_list->entries[out_list->count];
+            int rc;
+            if (expand_origin && origin_dir != NULL) {
+                rc = kira_ldso_expand_origin(raw_seg, origin_dir,
+                                             dst->dir, sizeof(dst->dir));
+            } else {
+                rc = kira_ldso_copy_str(dst->dir, sizeof(dst->dir), raw_seg);
+            }
+            if (rc != KIRA_LDSO_OK) {
+                return rc;
+            }
+            dst->source = source;
+            out_list->count++;
+        }
+
+        if (!sep) {
+            break;
+        }
+        p = sep + 1;
+    }
+
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_build_search_paths(const char *dt_runpath,
+                                 const char *ld_library_path,
+                                 const char *origin_dir,
+                                 bool is_secure,
+                                 kira_ldso_search_list_t *out_list) {
+    if (!out_list) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    memset(out_list, 0, sizeof(*out_list));
+
+    /*
+     * 1. DT_RUNPATH (with $ORIGIN / ${ORIGIN} expansion).
+     * Under AT_SECURE (is_secure == true), refuse to expand $ORIGIN unless
+     * origin_dir is a non-NULL absolute path starting with '/'.
+     */
+    bool expand_origin = !is_secure || (origin_dir != NULL && origin_dir[0] == '/');
+    int rc = kira_ldso_append_colon_paths(dt_runpath,
+                                          origin_dir,
+                                          expand_origin,
+                                          KIRA_LDSO_SRC_RUNPATH,
+                                          out_list);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    /* 2. LD_LIBRARY_PATH (ignored in AT_SECURE mode) */
+    if (!is_secure) {
+        rc = kira_ldso_append_colon_paths(ld_library_path,
+                                          origin_dir,
+                                          false,
+                                          KIRA_LDSO_SRC_LD_LIBRARY_PATH,
+                                          out_list);
+        if (rc != KIRA_LDSO_OK) {
+            return rc;
+        }
+    }
+
+    /* 3. Default system paths (/lib64:/usr/lib64) */
+    rc = kira_ldso_append_colon_paths(KIRA_LDSO_DEFAULT_SEARCH_PATH,
+                                      NULL,
+                                      false,
+                                      KIRA_LDSO_SRC_DEFAULT,
+                                      out_list);
+    return rc;
+}
+
+int kira_ldso_resolve_soname(const char *soname,
+                             const char *dt_runpath,
+                             const char *ld_library_path,
+                             const char *origin_dir,
+                             bool is_secure,
+                             kira_ldso_probe_fn probe,
+                             void *probe_ctx,
+                             kira_ldso_path_result_t *out_res) {
+    if (!soname || soname[0] == '\0' || !probe || !out_res) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    memset(out_res, 0, sizeof(*out_res));
+
+    /* If soname contains '/', probe directly (expanding $ORIGIN if origin_dir provided) */
+    if (strchr(soname, '/') != NULL) {
+        char direct[KIRA_LDSO_MAX_PATH_LEN];
+        int rc;
+        if (origin_dir != NULL) {
+            rc = kira_ldso_expand_origin(soname, origin_dir, direct, sizeof(direct));
+        } else {
+            rc = kira_ldso_copy_str(direct, sizeof(direct), soname);
+        }
+        if (rc != KIRA_LDSO_OK) {
+            return rc;
+        }
+        if (probe(direct, probe_ctx)) {
+            rc = kira_ldso_copy_str(out_res->resolved_path,
+                                    sizeof(out_res->resolved_path),
+                                    direct);
+            if (rc != KIRA_LDSO_OK) {
+                return rc;
+            }
+            out_res->source = KIRA_LDSO_SRC_DIRECT;
+            out_res->dir_index = 0;
+            return KIRA_LDSO_OK;
+        }
+        return KIRA_LDSO_ERR_NOT_FOUND;
+    }
+
+    kira_ldso_search_list_t list;
+    int rc = kira_ldso_build_search_paths(dt_runpath,
+                                          ld_library_path,
+                                          origin_dir,
+                                          is_secure,
+                                          &list);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    for (size_t i = 0; i < list.count; i++) {
+        char candidate[KIRA_LDSO_MAX_PATH_LEN];
+        rc = kira_ldso_join_path(list.entries[i].dir, soname,
+                                 candidate, sizeof(candidate));
+        if (rc != KIRA_LDSO_OK) {
+            return rc;
+        }
+        if (probe(candidate, probe_ctx)) {
+            rc = kira_ldso_copy_str(out_res->resolved_path,
+                                    sizeof(out_res->resolved_path),
+                                    candidate);
+            if (rc != KIRA_LDSO_OK) {
+                return rc;
+            }
+            out_res->source = list.entries[i].source;
+            out_res->dir_index = i;
+            return KIRA_LDSO_OK;
+        }
+    }
+
+    return KIRA_LDSO_ERR_NOT_FOUND;
+}
+
+void kira_ldso_graph_init(kira_ldso_graph_t *graph) {
+    if (!graph) {
+        return;
+    }
+    memset(graph, 0, sizeof(*graph));
+    graph->root_index = -1;
+}
+
+int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname) {
+    if (!graph || !soname || soname[0] == '\0') {
+        return -1;
+    }
+    for (size_t i = 0; i < graph->dso_count; i++) {
+        if (strcmp(graph->dsos[i].soname, soname) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
+                            const char *soname,
+                            const char *resolved_path,
+                            uint64_t base_addr,
+                            bool is_root,
+                            int *out_index) {
+    if (!graph || !soname || soname[0] == '\0') {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (kira_ldso_graph_find_dso(graph, soname) >= 0) {
+        return KIRA_LDSO_ERR_DUP_DSO;
+    }
+    if (graph->dso_count >= KIRA_LDSO_MAX_DSOS) {
+        return KIRA_LDSO_ERR_TOO_MANY;
+    }
+
+    size_t idx = graph->dso_count;
+    kira_ldso_dso_t *dso = &graph->dsos[idx];
+    memset(dso, 0, sizeof(*dso));
+
+    int rc = kira_ldso_copy_str(dso->soname, sizeof(dso->soname), soname);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    if (resolved_path && resolved_path[0] != '\0') {
+        rc = kira_ldso_copy_str(dso->resolved_path, sizeof(dso->resolved_path), resolved_path);
+        if (rc != KIRA_LDSO_OK) {
+            return rc;
+        }
+    }
+
+    dso->base_addr = base_addr;
+    dso->is_root = is_root;
+    graph->dso_count++;
+
+    if (is_root || graph->root_index < 0) {
+        if (is_root) {
+            graph->root_index = (int)idx;
+        } else if (graph->root_index < 0) {
+            graph->root_index = 0;
+        }
+    }
+
+    if (out_index) {
+        *out_index = (int)idx;
+    }
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_graph_add_needed(kira_ldso_graph_t *graph,
+                               int dso_idx,
+                               const char *needed_soname) {
+    if (!graph || !needed_soname || needed_soname[0] == '\0') {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (dso_idx < 0 || (size_t)dso_idx >= graph->dso_count) {
+        return KIRA_LDSO_ERR_BAD_INDEX;
+    }
+
+    kira_ldso_dso_t *dso = &graph->dsos[dso_idx];
+    if (dso->needed_count >= KIRA_LDSO_MAX_NEEDED) {
+        return KIRA_LDSO_ERR_TOO_MANY;
+    }
+
+    int rc = kira_ldso_copy_str(dso->needed[dso->needed_count],
+                                sizeof(dso->needed[dso->needed_count]),
+                                needed_soname);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+    dso->needed_count++;
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
+                               int dso_idx,
+                               const char *name,
+                               uint64_t value,
+                               uint64_t size,
+                               kira_ldso_sym_bind_t bind) {
+    if (!graph || !name || name[0] == '\0') {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (dso_idx < 0 || (size_t)dso_idx >= graph->dso_count) {
+        return KIRA_LDSO_ERR_BAD_INDEX;
+    }
+
+    kira_ldso_dso_t *dso = &graph->dsos[dso_idx];
+    if (dso->symbol_count >= KIRA_LDSO_MAX_SYMBOLS) {
+        return KIRA_LDSO_ERR_TOO_MANY;
+    }
+
+    kira_ldso_symbol_t *sym = &dso->symbols[dso->symbol_count];
+    memset(sym, 0, sizeof(*sym));
+
+    int rc = kira_ldso_copy_str(sym->name, sizeof(sym->name), name);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+    sym->value = value;
+    sym->size = size;
+    sym->bind = bind;
+    sym->is_defined = true;
+    dso->symbol_count++;
+    return KIRA_LDSO_OK;
+}
+
+/* 3-color DFS states */
+#define KIRA_LDSO_COLOR_WHITE 0U
+#define KIRA_LDSO_COLOR_GRAY  1U
+#define KIRA_LDSO_COLOR_BLACK 2U
+
+static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
+                                     int u,
+                                     uint8_t *color,
+                                     int *stack,
+                                     size_t *stack_len,
+                                     int *out_cycle_nodes,
+                                     size_t max_cycle_nodes,
+                                     size_t *out_cycle_len) {
+    color[u] = KIRA_LDSO_COLOR_GRAY;
+    stack[(*stack_len)++] = u;
+
+    const kira_ldso_dso_t *dso = &graph->dsos[u];
+    for (size_t k = 0; k < dso->needed_count; k++) {
+        int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+        if (v < 0) {
+            continue;
+        }
+        if (color[v] == KIRA_LDSO_COLOR_GRAY) {
+            /* Cycle detected: extract nodes from v..u on recursion stack */
+            size_t start_pos = 0;
+            while (start_pos < *stack_len && stack[start_pos] != v) {
+                start_pos++;
+            }
+            size_t clen = *stack_len - start_pos;
+            if (out_cycle_nodes && max_cycle_nodes > 0) {
+                size_t to_copy = (clen < max_cycle_nodes) ? clen : max_cycle_nodes;
+                for (size_t c = 0; c < to_copy; c++) {
+                    out_cycle_nodes[c] = stack[start_pos + c];
+                }
+            }
+            if (out_cycle_len) {
+                *out_cycle_len = clen;
+            }
+            return true;
+        }
+        if (color[v] == KIRA_LDSO_COLOR_WHITE) {
+            if (kira_ldso_dfs_find_cycle(graph, v, color, stack, stack_len,
+                                         out_cycle_nodes, max_cycle_nodes,
+                                         out_cycle_len)) {
+                return true;
+            }
+        }
+    }
+
+    (*stack_len)--;
+    color[u] = KIRA_LDSO_COLOR_BLACK;
+    return false;
+}
+
+bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
+                                  int *out_cycle_nodes,
+                                  size_t max_cycle_nodes,
+                                  size_t *out_cycle_len) {
+    if (out_cycle_len) {
+        *out_cycle_len = 0;
+    }
+    if (!graph || graph->dso_count == 0) {
+        return false;
+    }
+
+    uint8_t color[KIRA_LDSO_MAX_DSOS];
+    int stack[KIRA_LDSO_MAX_DSOS];
+    size_t stack_len = 0;
+    memset(color, 0, sizeof(color));
+
+    if (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count) {
+        if (kira_ldso_dfs_find_cycle(graph, graph->root_index, color, stack, &stack_len,
+                                     out_cycle_nodes, max_cycle_nodes, out_cycle_len)) {
+            return true;
+        }
+    }
+
+    for (size_t i = 0; i < graph->dso_count; i++) {
+        if (color[i] == KIRA_LDSO_COLOR_WHITE) {
+            if (kira_ldso_dfs_find_cycle(graph, (int)i, color, stack, &stack_len,
+                                         out_cycle_nodes, max_cycle_nodes, out_cycle_len)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
+                               int start_idx,
+                               bool *visited,
+                               int *out_order,
+                               size_t *out_count) {
+    int queue[KIRA_LDSO_MAX_DSOS];
+    size_t head = 0;
+    size_t tail = 0;
+
+    visited[start_idx] = true;
+    queue[tail++] = start_idx;
+
+    while (head < tail) {
+        int u = queue[head++];
+        out_order[(*out_count)++] = u;
+
+        const kira_ldso_dso_t *dso = &graph->dsos[u];
+        for (size_t k = 0; k < dso->needed_count; k++) {
+            int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+            if (v >= 0 && !visited[v]) {
+                visited[v] = true;
+                queue[tail++] = v;
+            }
+        }
+    }
+}
+
+int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
+                                      int *out_order,
+                                      size_t max_out,
+                                      size_t *out_count) {
+    if (!graph || !out_order || !out_count) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (graph->dso_count > max_out) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+
+    *out_count = 0;
+    if (graph->dso_count == 0) {
+        return KIRA_LDSO_OK;
+    }
+
+    bool visited[KIRA_LDSO_MAX_DSOS];
+    memset(visited, 0, sizeof(visited));
+
+    int start = (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count)
+                ? graph->root_index
+                : 0;
+    kira_ldso_bfs_from(graph, start, visited, out_order, out_count);
+
+    for (size_t i = 0; i < graph->dso_count; i++) {
+        if (!visited[i]) {
+            kira_ldso_bfs_from(graph, (int)i, visited, out_order, out_count);
+        }
+    }
+
+    return KIRA_LDSO_OK;
+}
+
+static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
+                                   int u,
+                                   uint8_t *color,
+                                   int *out_order,
+                                   size_t *out_count) {
+    color[u] = KIRA_LDSO_COLOR_GRAY;
+
+    const kira_ldso_dso_t *dso = &graph->dsos[u];
+    for (size_t k = 0; k < dso->needed_count; k++) {
+        int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+        if (v < 0) {
+            return KIRA_LDSO_ERR_MISSING_DEP;
+        }
+        if (color[v] == KIRA_LDSO_COLOR_GRAY) {
+            return KIRA_LDSO_ERR_CYCLE;
+        }
+        if (color[v] == KIRA_LDSO_COLOR_WHITE) {
+            int rc = kira_ldso_dfs_postorder(graph, v, color, out_order, out_count);
+            if (rc != KIRA_LDSO_OK) {
+                return rc;
+            }
+        }
+    }
+
+    color[u] = KIRA_LDSO_COLOR_BLACK;
+    out_order[(*out_count)++] = u;
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
+                                       int *out_order,
+                                       size_t max_out,
+                                       size_t *out_count) {
+    if (!graph || !out_order || !out_count) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (graph->dso_count > max_out) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+
+    *out_count = 0;
+    if (graph->dso_count == 0) {
+        return KIRA_LDSO_OK;
+    }
+
+    uint8_t color[KIRA_LDSO_MAX_DSOS];
+    memset(color, 0, sizeof(color));
+
+    int root = (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count)
+               ? graph->root_index
+               : 0;
+
+    /* Visit non-root components first if disconnected, then root last so root finishes last */
+    int rc = kira_ldso_dfs_postorder(graph, root, color, out_order, out_count);
+    if (rc != KIRA_LDSO_OK) {
+        *out_count = 0;
+        return rc;
+    }
+
+    for (size_t i = 0; i < graph->dso_count; i++) {
+        if (color[i] == KIRA_LDSO_COLOR_WHITE) {
+            rc = kira_ldso_dfs_postorder(graph, (int)i, color, out_order, out_count);
+            if (rc != KIRA_LDSO_OK) {
+                *out_count = 0;
+                return rc;
+            }
+        }
+    }
+
+    return KIRA_LDSO_OK;
+}
+
+int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
+                                       int *out_order,
+                                       size_t max_out,
+                                       size_t *out_count) {
+    int rc = kira_ldso_graph_compute_init_order(graph, out_order, max_out, out_count);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    size_t n = *out_count;
+    for (size_t i = 0; i < n / 2U; i++) {
+        int tmp = out_order[i];
+        out_order[i] = out_order[n - 1U - i];
+        out_order[n - 1U - i] = tmp;
+    }
+    return KIRA_LDSO_OK;
+}
+
+static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
+                                              const int *bfs_order,
+                                              size_t bfs_count,
+                                              size_t start_rank,
+                                              const char *sym_name,
+                                              kira_ldso_sym_result_t *out_res) {
+    bool found_weak = false;
+    kira_ldso_sym_result_t weak_candidate;
+    memset(&weak_candidate, 0, sizeof(weak_candidate));
+
+    for (size_t rank = start_rank; rank < bfs_count; rank++) {
+        int idx = bfs_order[rank];
+        const kira_ldso_dso_t *dso = &graph->dsos[idx];
+
+        for (size_t s = 0; s < dso->symbol_count; s++) {
+            const kira_ldso_symbol_t *sym = &dso->symbols[s];
+            if (!sym->is_defined || sym->bind == KIRA_LDSO_BIND_LOCAL) {
+                continue;
+            }
+            if (strcmp(sym->name, sym_name) != 0) {
+                continue;
+            }
+
+            kira_ldso_sym_result_t match;
+            memset(&match, 0, sizeof(match));
+            match.dso_index = idx;
+            match.bfs_rank = rank;
+            (void)kira_ldso_copy_str(match.soname, sizeof(match.soname), dso->soname);
+            (void)kira_ldso_copy_str(match.symbol_name, sizeof(match.symbol_name), sym->name);
+            match.sym_value = sym->value;
+            match.resolved_addr = dso->base_addr + sym->value;
+            match.size = sym->size;
+            match.bind = sym->bind;
+
+            if (sym->bind == KIRA_LDSO_BIND_STRONG) {
+                *out_res = match;
+                return KIRA_LDSO_OK;
+            }
+            if (sym->bind == KIRA_LDSO_BIND_WEAK && !found_weak) {
+                weak_candidate = match;
+                found_weak = true;
+            }
+        }
+    }
+
+    if (found_weak) {
+        *out_res = weak_candidate;
+        return KIRA_LDSO_OK;
+    }
+    return KIRA_LDSO_ERR_NOT_FOUND;
+}
+
+int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
+                             const char *sym_name,
+                             kira_ldso_sym_result_t *out_res) {
+    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    int bfs_order[KIRA_LDSO_MAX_DSOS];
+    size_t bfs_count = 0;
+    int rc = kira_ldso_graph_compute_bfs_order(graph, bfs_order,
+                                               KIRA_LDSO_MAX_DSOS, &bfs_count);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    return kira_ldso_resolve_symbol_from_rank(graph, bfs_order, bfs_count,
+                                              0U, sym_name, out_res);
+}
+
+int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
+                                  int caller_dso_idx,
+                                  const char *sym_name,
+                                  kira_ldso_sym_result_t *out_res) {
+    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (caller_dso_idx < 0 || (size_t)caller_dso_idx >= graph->dso_count) {
+        return KIRA_LDSO_ERR_BAD_INDEX;
+    }
+
+    int bfs_order[KIRA_LDSO_MAX_DSOS];
+    size_t bfs_count = 0;
+    int rc = kira_ldso_graph_compute_bfs_order(graph, bfs_order,
+                                               KIRA_LDSO_MAX_DSOS, &bfs_count);
+    if (rc != KIRA_LDSO_OK) {
+        return rc;
+    }
+
+    size_t caller_rank = bfs_count;
+    for (size_t i = 0; i < bfs_count; i++) {
+        if (bfs_order[i] == caller_dso_idx) {
+            caller_rank = i;
+            break;
+        }
+    }
+    if (caller_rank + 1U >= bfs_count) {
+        return KIRA_LDSO_ERR_NOT_FOUND;
+    }
+
+    return kira_ldso_resolve_symbol_from_rank(graph, bfs_order, bfs_count,
+                                              caller_rank + 1U, sym_name, out_res);
+}
+
+const char *kira_ldso_strerror(int err) {
+    switch (err) {
+    case KIRA_LDSO_OK:              return "ok";
+    case KIRA_LDSO_ERR_ARGS:        return "invalid arguments";
+    case KIRA_LDSO_ERR_OVERFLOW:    return "buffer overflow";
+    case KIRA_LDSO_ERR_NOT_FOUND:   return "not found";
+    case KIRA_LDSO_ERR_TOO_MANY:    return "capacity exceeded";
+    case KIRA_LDSO_ERR_DUP_DSO:     return "duplicate soname";
+    case KIRA_LDSO_ERR_CYCLE:       return "circular dependency detected";
+    case KIRA_LDSO_ERR_MISSING_DEP: return "missing DT_NEEDED dependency";
+    case KIRA_LDSO_ERR_BAD_INDEX:   return "invalid DSO index";
+    default:                        return "unknown error";
+    }
+}

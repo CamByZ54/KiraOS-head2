@@ -1,0 +1,225 @@
+#define _GNU_SOURCE
+
+#include "kira_fhr_ring.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define KIRA_FHR_RING_MASK (KIRA_FHR_RING_CAP - 1U)
+
+int kira_fhr_ring_create(int *out_memfd, kira_fhr_shm_t **out_shm) {
+    if (!out_memfd || !out_shm) {
+        return -EINVAL;
+    }
+
+    *out_memfd = -1;
+    *out_shm = NULL;
+
+    int fd = memfd_create("kira-fhr", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) {
+        return errno ? -errno : -EIO;
+    }
+
+    if (ftruncate(fd, (off_t)KIRA_FHR_SHM_SIZE) < 0) {
+        int err = errno ? -errno : -EIO;
+        close(fd);
+        return err;
+    }
+
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) < 0) {
+        int err = errno ? -errno : -EIO;
+        close(fd);
+        return err;
+    }
+
+    void *addr = mmap(NULL, KIRA_FHR_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (addr == MAP_FAILED) {
+        int err = errno ? -errno : -EIO;
+        close(fd);
+        return err;
+    }
+
+    kira_fhr_shm_t *shm = (kira_fhr_shm_t *)addr;
+    memset(shm, 0, sizeof(*shm));
+    shm->magic = KIRA_FHR_MAGIC;
+    shm->version = KIRA_FHR_VERSION;
+    atomic_init(&shm->focus_epoch, 0U);
+    atomic_init(&shm->want_wake, 0U);
+    atomic_init(&shm->in_head, 0U);
+    atomic_init(&shm->in_tail, 0U);
+    atomic_init(&shm->hap_head, 0U);
+    atomic_init(&shm->hap_tail, 0U);
+    shm->last_haptic_ns = 0ULL;
+
+    *out_memfd = fd;
+    *out_shm = shm;
+    return 0;
+}
+
+void kira_fhr_ring_destroy(int memfd, kira_fhr_shm_t *shm) {
+    if (shm && shm != MAP_FAILED) {
+        (void)munmap(shm, KIRA_FHR_SHM_SIZE);
+    }
+    if (memfd >= 0) {
+        (void)close(memfd);
+    }
+}
+
+int kira_fhr_ring_push_input(kira_fhr_shm_t *shm, const kira_fhr_input_ev_t *ev) {
+    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
+        return -EINVAL;
+    }
+
+    uint32_t head = atomic_load_explicit(&shm->in_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&shm->in_tail, memory_order_acquire);
+    if ((uint32_t)(head - tail) >= KIRA_FHR_RING_CAP) {
+        return -EAGAIN;
+    }
+
+    shm->inputs[head & KIRA_FHR_RING_MASK] = *ev;
+    atomic_store_explicit(&shm->in_head, head + 1U, memory_order_release);
+    return 0;
+}
+
+int kira_fhr_ring_pop_input(kira_fhr_shm_t *shm, kira_fhr_input_ev_t *out_ev) {
+    if (!shm || !out_ev || shm->magic != KIRA_FHR_MAGIC) {
+        return -EINVAL;
+    }
+
+    uint32_t tail = atomic_load_explicit(&shm->in_tail, memory_order_relaxed);
+    uint32_t head = atomic_load_explicit(&shm->in_head, memory_order_acquire);
+    if (head == tail) {
+        return -EAGAIN;
+    }
+
+    *out_ev = shm->inputs[tail & KIRA_FHR_RING_MASK];
+    atomic_store_explicit(&shm->in_tail, tail + 1U, memory_order_release);
+    return 0;
+}
+
+int kira_fhr_ring_emit_focus_neutral(kira_fhr_shm_t *shm, uint64_t now_ns) {
+    if (!shm || shm->magic != KIRA_FHR_MAGIC) {
+        return -EINVAL;
+    }
+
+    uint32_t head = atomic_load_explicit(&shm->in_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&shm->in_tail, memory_order_acquire);
+    if ((uint32_t)(head - tail) >= KIRA_FHR_RING_CAP) {
+        return -EAGAIN;
+    }
+
+    uint32_t new_epoch = atomic_fetch_add_explicit(&shm->focus_epoch, 1U, memory_order_acq_rel) + 1U;
+    kira_fhr_input_ev_t ev = {
+        .kind = (uint32_t)KIRA_EV_FOCUS_NEUTRAL,
+        .code = 0U,
+        .value = 0,
+        .focus_epoch = new_epoch,
+        .mono_ns = now_ns,
+    };
+
+    shm->inputs[head & KIRA_FHR_RING_MASK] = ev;
+    atomic_store_explicit(&shm->in_head, head + 1U, memory_order_release);
+    return 0;
+}
+
+int kira_fhr_ring_push_haptic(kira_fhr_shm_t *shm, const kira_fhr_haptic_ev_t *ev) {
+    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
+        return -EINVAL;
+    }
+
+    uint32_t head = atomic_load_explicit(&shm->hap_head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&shm->hap_tail, memory_order_acquire);
+
+    if (head != 0U || shm->last_haptic_ns != 0ULL) {
+        if (ev->mono_ns < shm->last_haptic_ns ||
+            (ev->mono_ns - shm->last_haptic_ns) < KIRA_FHR_HAPTIC_MIN_INTERVAL_NS) {
+            return -EBUSY;
+        }
+    }
+
+    if ((uint32_t)(head - tail) >= KIRA_FHR_RING_CAP) {
+        return -EAGAIN;
+    }
+
+    shm->haptics[head & KIRA_FHR_RING_MASK] = *ev;
+    shm->last_haptic_ns = ev->mono_ns;
+    atomic_store_explicit(&shm->hap_head, head + 1U, memory_order_release);
+    return 0;
+}
+
+int kira_fhr_selftest(void) {
+    int memfd = -1;
+    kira_fhr_shm_t *shm = NULL;
+    int rc = kira_fhr_ring_create(&memfd, &shm);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (shm->magic != KIRA_FHR_MAGIC || shm->version != KIRA_FHR_VERSION) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return -EIO;
+    }
+
+    kira_fhr_input_ev_t in_ev = {
+        .kind = (uint32_t)KIRA_EV_KEY,
+        .code = 30U,
+        .value = 1,
+        .focus_epoch = 0U,
+        .mono_ns = 1000000ULL,
+    };
+    kira_fhr_input_ev_t out_ev;
+
+    rc = kira_fhr_ring_push_input(shm, &in_ev);
+    if (rc != 0) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return rc;
+    }
+
+    rc = kira_fhr_ring_emit_focus_neutral(shm, 2000000ULL);
+    if (rc != 0) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return rc;
+    }
+
+    if (atomic_load_explicit(&shm->focus_epoch, memory_order_acquire) != 1U) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return -EIO;
+    }
+
+    rc = kira_fhr_ring_pop_input(shm, &out_ev);
+    if (rc != 0 || out_ev.kind != (uint32_t)KIRA_EV_KEY || out_ev.code != 30U || out_ev.value != 1) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return rc != 0 ? rc : -EIO;
+    }
+
+    rc = kira_fhr_ring_pop_input(shm, &out_ev);
+    if (rc != 0 || out_ev.kind != (uint32_t)KIRA_EV_FOCUS_NEUTRAL || out_ev.focus_epoch != 1U ||
+        out_ev.mono_ns != 2000000ULL) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return rc != 0 ? rc : -EIO;
+    }
+
+    if (kira_fhr_ring_pop_input(shm, &out_ev) != -EAGAIN) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return -EIO;
+    }
+
+    kira_fhr_haptic_ev_t h1 = { .left_motor = 1200U, .right_motor = 800U, .duration_ms = 20U, .mono_ns = 10000000ULL };
+    kira_fhr_haptic_ev_t h2 = { .left_motor = 1200U, .right_motor = 800U, .duration_ms = 20U, .mono_ns = 11000000ULL };
+    kira_fhr_haptic_ev_t h3 = { .left_motor = 2400U, .right_motor = 1600U, .duration_ms = 25U, .mono_ns = 14000000ULL };
+
+    if (kira_fhr_ring_push_haptic(shm, &h1) != 0 ||
+        kira_fhr_ring_push_haptic(shm, &h2) != -EBUSY ||
+        kira_fhr_ring_push_haptic(shm, &h3) != 0) {
+        kira_fhr_ring_destroy(memfd, shm);
+        return -EIO;
+    }
+
+    kira_fhr_ring_destroy(memfd, shm);
+    return 0;
+}

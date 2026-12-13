@@ -1,0 +1,404 @@
+#include "kira_uring_netpipe.h"
+
+#include <string.h>
+
+static bool kira_unp_valid_quantum(uint32_t q) {
+    return (q == 128u) || (q == 256u) || (q == 512u) || (q == 1024u);
+}
+
+int kira_unp_init(kira_unp_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->magic = KIRA_UNP_MAGIC;
+    ctx->version = KIRA_UNP_VERSION;
+    ctx->backend = KIRA_UNP_BACKEND_EPOLL;
+    ctx->effective_setup_flags = 0u;
+    ctx->effective_sqe_flags = 0u;
+    ctx->has_send_zc = false;
+    ctx->send_zc_enabled = false;
+    ctx->has_provided_buf_ring = false;
+
+    ctx->spa.sample_rate_hz = KIRA_UNP_SPA_RATE_HZ;
+    ctx->spa.quantum_frames = KIRA_UNP_SPA_QUANTUM_MIN;
+    ctx->spa.xrun_streak = 0u;
+    ctx->spa.clean_streak = 0u;
+    ctx->spa.total_xruns = 0u;
+    ctx->spa.step_up_count = 0u;
+    ctx->spa.step_down_count = 0u;
+    ctx->spa.xrun_up_threshold = KIRA_UNP_SPA_XRUN_UP_STREAK;
+    ctx->spa.clean_down_threshold = KIRA_UNP_SPA_CLEAN_DOWN_STREAK;
+
+    return KIRA_UNP_OK;
+}
+
+int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
+    if ((ctx == NULL) || (caps == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    /* Reset backend-derived state before evaluating caps */
+    ctx->backend = KIRA_UNP_BACKEND_EPOLL;
+    ctx->effective_setup_flags = 0u;
+    ctx->effective_sqe_flags = 0u;
+    ctx->has_send_zc = false;
+    ctx->send_zc_enabled = false;
+    ctx->has_provided_buf_ring = caps->has_provided_buf_ring;
+
+    /* Hard invariant 1: SQPOLL is strictly forbidden */
+    if ((caps->uring_setup_flags & KIRA_UNP_SETUP_SQPOLL) != 0u) {
+        return KIRA_UNP_ERR_FORBIDDEN_SQPOLL;
+    }
+
+    /* Hard invariant 2: IOSQE_ASYNC is strictly forbidden on provided buffer rings */
+    if (((caps->sqe_flags & KIRA_UNP_SQE_ASYNC) != 0u) &&
+        (((caps->sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u) ||
+         caps->has_provided_buf_ring)) {
+        return KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF;
+    }
+
+    /*
+     * Hard invariant 3: Any io_uring backend requires SINGLE_ISSUER | DEFER_TASKRUN.
+     * If io_uring or either required flag is unavailable on host, fall back cleanly to EPOLL.
+     */
+    if (!caps->has_uring || !caps->has_single_issuer || !caps->has_defer_taskrun) {
+        ctx->backend = KIRA_UNP_BACKEND_EPOLL;
+        ctx->effective_setup_flags = 0u;
+        ctx->effective_sqe_flags = 0u;
+        ctx->has_send_zc = false;
+        ctx->send_zc_enabled = false;
+        return KIRA_UNP_OK;
+    }
+
+    if (caps->has_zcrx && caps->has_registered_ring) {
+        ctx->backend = KIRA_UNP_BACKEND_URING_ZCRX;
+    } else if (caps->has_registered_ring) {
+        ctx->backend = KIRA_UNP_BACKEND_URING_REG;
+    } else {
+        ctx->backend = KIRA_UNP_BACKEND_URING_BASE;
+    }
+
+    /* Always enforce SINGLE_ISSUER | DEFER_TASKRUN and guarantee SQPOLL stays clear */
+    ctx->effective_setup_flags =
+        (caps->uring_setup_flags | KIRA_UNP_SETUP_REQUIRED_FLAGS) &
+        ~KIRA_UNP_SETUP_SQPOLL;
+
+    /* Guarantee IOSQE_ASYNC is never active alongside provided buffer rings */
+    if (caps->has_provided_buf_ring ||
+        ((caps->sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u)) {
+        ctx->effective_sqe_flags = caps->sqe_flags & ~KIRA_UNP_SQE_ASYNC;
+    } else {
+        ctx->effective_sqe_flags = caps->sqe_flags;
+    }
+
+    /* Hard invariant 4: SEND_ZC enabled only for payloads >= 4096u bytes */
+    ctx->has_send_zc = caps->has_send_zc;
+    ctx->send_zc_enabled =
+        caps->has_send_zc && (caps->payload_bytes >= KIRA_UNP_SEND_ZC_MIN_BYTES);
+
+    return KIRA_UNP_OK;
+}
+
+int kira_unp_validate_sqe(const kira_unp_ctx_t *ctx,
+                          uint32_t sqe_flags,
+                          bool uses_pbuf_ring) {
+    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    if (((sqe_flags & KIRA_UNP_SQE_ASYNC) != 0u) &&
+        (uses_pbuf_ring || ((sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u))) {
+        return KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF;
+    }
+
+    return KIRA_UNP_OK;
+}
+
+bool kira_unp_should_send_zc(const kira_unp_ctx_t *ctx, size_t payload_bytes) {
+    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+        return false;
+    }
+    if (ctx->backend == KIRA_UNP_BACKEND_EPOLL) {
+        return false;
+    }
+    return ctx->has_send_zc && (payload_bytes >= KIRA_UNP_SEND_ZC_MIN_BYTES);
+}
+
+uint32_t kira_unp_landlock_mask(kira_unp_ctx_t *ctx,
+                                uint32_t host_abi,
+                                uint32_t requested_mask) {
+    uint32_t supported = 0u;
+    uint32_t req = requested_mask & KIRA_UNP_LL_ALL_MASK;
+
+    if (host_abi >= KIRA_UNP_LL_ABI_SCOPE_MIN) {
+        supported |= KIRA_UNP_LL_SCOPE_ABSTRACT_UNIX_SOCKET | KIRA_UNP_LL_SCOPE_SIGNAL;
+    }
+    if (host_abi >= KIRA_UNP_LL_ABI_TSYNC_MIN) {
+        supported |= KIRA_UNP_LL_TSYNC;
+    }
+
+    uint32_t effective = req & supported;
+    uint32_t degraded = req & ~effective;
+
+    if ((ctx != NULL) && (ctx->magic == KIRA_UNP_MAGIC)) {
+        ctx->landlock_abi = host_abi;
+        ctx->landlock_requested = req;
+        ctx->landlock_effective = effective;
+        ctx->landlock_degraded = degraded;
+    }
+
+    return effective;
+}
+
+uint32_t kira_unp_spa_step(kira_unp_ctx_t *ctx, uint32_t window_xruns) {
+    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+        return 0u;
+    }
+
+    kira_unp_spa_t *spa = &ctx->spa;
+    if (spa->sample_rate_hz == 0u) {
+        spa->sample_rate_hz = KIRA_UNP_SPA_RATE_HZ;
+    }
+    if (!kira_unp_valid_quantum(spa->quantum_frames)) {
+        spa->quantum_frames = KIRA_UNP_SPA_QUANTUM_MIN;
+    }
+
+    uint32_t up_thresh = (spa->xrun_up_threshold > 0u)
+                             ? spa->xrun_up_threshold
+                             : KIRA_UNP_SPA_XRUN_UP_STREAK;
+    uint32_t down_thresh = (spa->clean_down_threshold > 0u)
+                               ? spa->clean_down_threshold
+                               : KIRA_UNP_SPA_CLEAN_DOWN_STREAK;
+
+    if (window_xruns > 0u) {
+        spa->clean_streak = 0u;
+        if (UINT32_MAX - spa->total_xruns < window_xruns) {
+            spa->total_xruns = UINT32_MAX;
+        } else {
+            spa->total_xruns += window_xruns;
+        }
+        if (spa->xrun_streak < UINT32_MAX) {
+            spa->xrun_streak++;
+        }
+
+        if (spa->xrun_streak >= up_thresh) {
+            if (spa->quantum_frames < KIRA_UNP_SPA_QUANTUM_MAX) {
+                spa->quantum_frames <<= 1u;
+                spa->step_up_count++;
+            }
+            spa->xrun_streak = 0u;
+        }
+    } else {
+        spa->xrun_streak = 0u;
+        if (spa->clean_streak < UINT32_MAX) {
+            spa->clean_streak++;
+        }
+
+        if (spa->clean_streak >= down_thresh) {
+            if (spa->quantum_frames > KIRA_UNP_SPA_QUANTUM_MIN) {
+                spa->quantum_frames >>= 1u;
+                spa->step_down_count++;
+            }
+            spa->clean_streak = 0u;
+        }
+    }
+
+    return spa->quantum_frames;
+}
+
+uint32_t kira_unp_spa_latency_us(const kira_unp_ctx_t *ctx) {
+    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC) ||
+        (ctx->spa.sample_rate_hz == 0u)) {
+        return 0u;
+    }
+    return (uint32_t)(((uint64_t)ctx->spa.quantum_frames * 1000000ULL) /
+                      (uint64_t)ctx->spa.sample_rate_hz);
+}
+
+const char *kira_unp_backend_name(kira_unp_backend_t backend) {
+    switch (backend) {
+        case KIRA_UNP_BACKEND_EPOLL:
+            return "epoll";
+        case KIRA_UNP_BACKEND_URING_BASE:
+            return "uring_base";
+        case KIRA_UNP_BACKEND_URING_REG:
+            return "uring_reg";
+        case KIRA_UNP_BACKEND_URING_ZCRX:
+            return "uring_zcrx";
+        default:
+            return "unknown";
+    }
+}
+
+int kira_unp_selftest(void) {
+    kira_unp_ctx_t ctx;
+    kira_unp_caps_t caps;
+
+    if (kira_unp_init(NULL) != KIRA_UNP_ERR_INVAL) {
+        return -1;
+    }
+    if (kira_unp_init(&ctx) != KIRA_UNP_OK) {
+        return -2;
+    }
+    if ((ctx.backend != KIRA_UNP_BACKEND_EPOLL) ||
+        (ctx.spa.sample_rate_hz != KIRA_UNP_SPA_RATE_HZ) ||
+        (ctx.spa.quantum_frames != KIRA_UNP_SPA_QUANTUM_MIN)) {
+        return -3;
+    }
+
+    /* 1. Fallback to EPOLL when io_uring or SINGLE_ISSUER|DEFER_TASKRUN missing */
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = false;
+    caps.has_send_zc = true;
+    caps.payload_bytes = 8192u;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK) ||
+        (ctx.backend != KIRA_UNP_BACKEND_EPOLL) ||
+        ctx.send_zc_enabled ||
+        kira_unp_should_send_zc(&ctx, 8192u)) {
+        return -4;
+    }
+
+    /* 2. Forbid SQPOLL */
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.uring_setup_flags = KIRA_UNP_SETUP_SQPOLL | KIRA_UNP_SETUP_REQUIRED_FLAGS;
+    if (kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_ERR_FORBIDDEN_SQPOLL) {
+        return -5;
+    }
+
+    /* 3. Forbid IOSQE_ASYNC on provided buffer rings */
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.has_provided_buf_ring = true;
+    caps.sqe_flags = KIRA_UNP_SQE_ASYNC | KIRA_UNP_SQE_BUFFER_SELECT;
+    if (kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF) {
+        return -6;
+    }
+
+    /* 4. URING_BASE selection + SINGLE_ISSUER|DEFER_TASKRUN enforcement + SEND_ZC < 4096 disabled */
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.has_send_zc = true;
+    caps.payload_bytes = 4095u;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_BASE) ||
+        ((ctx.effective_setup_flags & KIRA_UNP_SETUP_REQUIRED_FLAGS) !=
+         KIRA_UNP_SETUP_REQUIRED_FLAGS) ||
+        ((ctx.effective_setup_flags & KIRA_UNP_SETUP_SQPOLL) != 0u) ||
+        ctx.send_zc_enabled ||
+        kira_unp_should_send_zc(&ctx, 4095u) ||
+        !kira_unp_should_send_zc(&ctx, 4096u)) {
+        return -7;
+    }
+
+    /* 5. URING_REG selection + SEND_ZC == 4096 enabled */
+    caps.has_registered_ring = true;
+    caps.payload_bytes = 4096u;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_REG) ||
+        !ctx.send_zc_enabled) {
+        return -8;
+    }
+
+    /* 6. URING_ZCRX selection + SQE validation */
+    caps.has_zcrx = true;
+    caps.has_provided_buf_ring = true;
+    caps.sqe_flags = KIRA_UNP_SQE_BUFFER_SELECT;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_ZCRX) ||
+        (kira_unp_validate_sqe(&ctx, KIRA_UNP_SQE_ASYNC, true) !=
+         KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF) ||
+        (kira_unp_validate_sqe(&ctx, KIRA_UNP_SQE_BUFFER_SELECT, true) !=
+         KIRA_UNP_OK)) {
+        return -9;
+    }
+
+    /* 7. Landlock ABI v1..v8 masking */
+    for (uint32_t abi = 0u; abi <= 5u; abi++) {
+        uint32_t m = kira_unp_landlock_mask(&ctx, abi, KIRA_UNP_LL_ALL_MASK);
+        if ((m != 0u) || (ctx.landlock_degraded != KIRA_UNP_LL_ALL_MASK)) {
+            return -10;
+        }
+    }
+    for (uint32_t abi = 6u; abi <= 7u; abi++) {
+        uint32_t m = kira_unp_landlock_mask(&ctx, abi, KIRA_UNP_LL_ALL_MASK);
+        uint32_t expected =
+            KIRA_UNP_LL_SCOPE_ABSTRACT_UNIX_SOCKET | KIRA_UNP_LL_SCOPE_SIGNAL;
+        if ((m != expected) || (ctx.landlock_degraded != KIRA_UNP_LL_TSYNC)) {
+            return -11;
+        }
+    }
+    if ((kira_unp_landlock_mask(&ctx, 8u, KIRA_UNP_LL_ALL_MASK) !=
+         KIRA_UNP_LL_ALL_MASK) ||
+        (ctx.landlock_degraded != 0u)) {
+        return -12;
+    }
+
+    /* 8. PipeWire SPA adaptive quantum controller (128->256->512->1024 and step-down) */
+    if (kira_unp_spa_latency_us(&ctx) != 2666u) {
+        return -13;
+    }
+    /* Single xrun does not escalate; clean window resets streak */
+    if ((kira_unp_spa_step(&ctx, 1u) != 128u) ||
+        (kira_unp_spa_step(&ctx, 0u) != 128u)) {
+        return -14;
+    }
+    /* Consecutive xrun windows escalate 128 -> 256 -> 512 -> 1024 and clamp */
+    if ((kira_unp_spa_step(&ctx, 1u) != 128u) ||
+        (kira_unp_spa_step(&ctx, 1u) != 256u)) {
+        return -15;
+    }
+    if ((kira_unp_spa_step(&ctx, 1u) != 256u) ||
+        (kira_unp_spa_step(&ctx, 2u) != 512u)) {
+        return -16;
+    }
+    if ((kira_unp_spa_step(&ctx, 1u) != 512u) ||
+        (kira_unp_spa_step(&ctx, 1u) != 1024u)) {
+        return -17;
+    }
+    if ((kira_unp_spa_step(&ctx, 1u) != 1024u) ||
+        (kira_unp_spa_step(&ctx, 1u) != 1024u)) {
+        return -18;
+    }
+
+    /* Hysteresis step-down: 7 clean windows hold at 1024, 8th drops to 512 */
+    for (uint32_t i = 0u; i < KIRA_UNP_SPA_CLEAN_DOWN_STREAK - 1u; i++) {
+        if (kira_unp_spa_step(&ctx, 0u) != 1024u) {
+            return -19;
+        }
+    }
+    if (kira_unp_spa_step(&ctx, 0u) != 512u) {
+        return -20;
+    }
+    /* Step down 512 -> 256 -> 128 and clamp at 128 */
+    for (uint32_t i = 0u; i < KIRA_UNP_SPA_CLEAN_DOWN_STREAK; i++) {
+        (void)kira_unp_spa_step(&ctx, 0u);
+    }
+    if (ctx.spa.quantum_frames != 256u) {
+        return -21;
+    }
+    for (uint32_t i = 0u; i < KIRA_UNP_SPA_CLEAN_DOWN_STREAK; i++) {
+        (void)kira_unp_spa_step(&ctx, 0u);
+    }
+    if (ctx.spa.quantum_frames != 128u) {
+        return -22;
+    }
+    for (uint32_t i = 0u; i < KIRA_UNP_SPA_CLEAN_DOWN_STREAK; i++) {
+        (void)kira_unp_spa_step(&ctx, 0u);
+    }
+    if (ctx.spa.quantum_frames != 128u) {
+        return -23;
+    }
+
+    return KIRA_UNP_OK;
+}

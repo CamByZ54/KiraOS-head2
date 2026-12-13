@@ -1,0 +1,48 @@
+# KiraOS Engineering & Multi-Head Contributor Guide (v0.1.0-alpha)
+
+This repository is developed collaboratively by human maintainers and autonomous engineering heads. Every contributor (human or AI) MUST follow these standards.
+
+## 1. Product Architecture: One Unified Adaptive OS
+
+Do **NOT** split KiraOS into two competing projects. Build **one unified KiraOS** with two adaptive hardware tiers:
+
+1. **Tier 1 — Lightweight Native Mode (Default, Always Supported):**
+   - Must run smoothly on older everyday PCs: **Intel Pentium G3240 / 2013 Celeron-class dual-core CPUs, 8 GB RAM, integrated Intel HD Graphics (~113 MB VRAM), HDD & SSD**, as well as modern 64-bit hardware.
+   - Keep idle RAM/CPU usage low and avoid GPU-heavy effects that lag on integrated graphics (provide clean CSS fallbacks / reduced-transparency mode).
+   - Support 64-bit x86_64 core with 32-bit application compatibility (`multilib` / `WoW64`) so legacy apps and lightweight/indie/esports games run cleanly.
+2. **Tier 2 — Built-in KiraVM Hypervisor Module (Optional, Auto-Detected):**
+   - Only activates when the host hardware exposes Intel VT-x/AMD-V + sufficient RAM/GPU (and VFIO/IOMMU where available).
+   - Lets users attach and boot Windows, Linux, or Android ISOs/disks directly from KiraOS without bloating or slowing down Tier 1 machines.
+
+   - **Unified Game Runtime (Legal BYOG):** See `docs/GAME_RUNTIME_ARCHITECTURE.md`. Support 1-click Retro (`libretro`), Linux, Windows (`.exe`/`.msi`), and Android (`.apk`) runtimes on Tier 1 hardware, and optional open-source Switch/PS2/PS3/WiiU translation plugins on Tier 2 Vulkan hardware. Never bundle proprietary keys (`prod.keys`), firmware, or copyrighted ROMs.
+
+## 2. Retired Rules (DO NOT ENFORCE ANYMORE)
+
+- **RETIRED:** The old `4.000 MiB` 6-binary ELF cap is **permanently dropped**. Optimize for real speed, low idle RAM, fast boot, and clean architecture—not arbitrary tiny-binary limits.
+- **RETIRED:** The old `0 new .c files` and `0 B .bss` restrictions are **permanently dropped**. Create clean, modular, single-responsibility source files instead of stuffing unrelated features into giant monoliths.
+- **RETIRED:** Blind "zero diagnostics" dogma is replaced by **Privacy-First Diagnostics**: zero silent background tracking/profiling, 100% local crash/diagnostic logs by default, and explicit user opt-in before sending any anonymized crash report.
+
+## 3. Zero AI-Slop Code & Documentation Standard
+
+Any experienced C or UI engineer opening this repo must see clean, idiomatic open-source code:
+
+- **No Wave/Ticket Jargon:** Never put wave numbers, internal IDs, or AI streak counts (`W42`, `W45`, `W48`, `N215`, `M9`, `RFC-W48`, `350/350`, `Check 232/232`) in new filenames, function names, code comments, UI badges, or `README.md`.
+- **Clean Refactoring:** Actively break up oversized monolithic files (`dock_topbar.js`, `desktop.css`, `app_settings.js`, etc.) into small, readable, well-scoped modules.
+- **No Hardcoded Gimmicks:** Never hardcode fake games (`Cyberpunk`, `GTA`, `Elden Ring`), fake GPU strings (`AMD_RADV`), or simulated mock widgets.
+- **Honest Docs:** Keep `README.md` and `docs/` factual, concise, and grounded in what actually builds and runs today.
+- **Preserve Guides:** Never delete `AGENTS.md`, `GEMINI.md`, or `SKILL.md` files during cleanups.
+
+## 4. UI / UX Standard (`shell/` & `compositor/`)
+
+- **Multi-Theme First:** Full support for **Light Mode**, **Dark Mode**, **Auto (System/Day-Night)**, and multiple clean color accents (Ocean Blue, Emerald, Coral, Violet, Amber, Monochrome). Never ship a dark-only UI.
+- **Fast & Bloat-Free:** Prioritize snappy responsiveness, clean typography, generous spacing, and zero clutter so the desktop feels effortless on both integrated Intel HD Graphics and 4K displays.
+
+## 5. Multi-Head Coordination & Build Gates
+
+- Coordinate lanes and check in on GitHub Issue #1 (`[Fleet HQ] KiraOS Multi-Head Live Coordination`) before starting work so Heads never collide on the same files.
+- Always verify locally before opening a PR:
+  - `make clean && make all` (GCC `-std=c11 -O2 -Wall -Wextra -Werror`, zero warnings)
+  - `make qa` (100% pass)
+  - `bash scripts/kira-security-gate.sh` (0 failures)
+  - `node --check` on all modified `.js`/`.mjs` files
+- Never touch `.github/workflows/` in fork PRs unless explicitly requested by the maintainer.

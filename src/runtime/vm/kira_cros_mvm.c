@@ -1,0 +1,1386 @@
+#include "kira_cros_mvm.h"
+
+#include <string.h>
+
+static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
+    if (a > UINT64_MAX - b) {
+        return UINT64_MAX;
+    }
+    return a + b;
+}
+
+static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
+    if (path == NULL || path[0] != '/') {
+        return KIRA_MVM_ERR_INVALID_PATH;
+    }
+
+    size_t len = 0u;
+    size_t seg_start = 1u;
+
+    while (path[len] != '\0') {
+        unsigned char c = (unsigned char)path[len];
+        if (len + 1u >= KIRA_MVM_PATH_MAX) {
+            return KIRA_MVM_ERR_INVALID_PATH;
+        }
+        if (c < 0x20u || c == 0x7Fu || c == (unsigned char)'\\') {
+            return KIRA_MVM_ERR_INVALID_PATH;
+        }
+
+        if (c == (unsigned char)'/' && len > 0u) {
+            size_t seg_len = len - seg_start;
+            if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
+                return KIRA_MVM_ERR_PATH_TRAVERSAL;
+            }
+            seg_start = len + 1u;
+        }
+        len++;
+    }
+
+    /* Reject bare root "/" */
+    if (len <= 1u) {
+        return KIRA_MVM_ERR_INVALID_PATH;
+    }
+
+    /* Check final path component for ".." traversal */
+    if (len >= seg_start) {
+        size_t seg_len = len - seg_start;
+        if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
+            return KIRA_MVM_ERR_PATH_TRAVERSAL;
+        }
+    }
+
+    *out_len = len;
+    return KIRA_MVM_OK;
+}
+
+static bool digest_is_all_zero(const uint8_t digest[KIRA_MVM_DIGEST_LEN]) {
+    uint8_t acc = 0u;
+    for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
+        acc |= digest[i];
+    }
+    return acc == 0u;
+}
+
+static bool digest_ct_equal(const uint8_t a[KIRA_MVM_DIGEST_LEN],
+                            const uint8_t b[KIRA_MVM_DIGEST_LEN]) {
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib) {
+    if (ctx == NULL || host_ram_mib < KIRA_MVM_MIN_HOST_RAM_MIB) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->magic        = KIRA_MVM_CTX_MAGIC;
+    ctx->host_ram_mib = host_ram_mib;
+
+    if (host_ram_mib <= KIRA_MVM_HOST_LOW_RAM_MIB) {
+        ctx->max_guest_ram_mib   = KIRA_MVM_CAP_2G_RAM_MIB;
+        ctx->must_freeze_android = 1u;
+    } else {
+        ctx->max_guest_ram_mib   = KIRA_MVM_CAP_4G_RAM_MIB;
+        ctx->must_freeze_android = 0u;
+    }
+
+    for (uint32_t i = 0u; i < KIRA_MVM_MAX_GUESTS; ++i) {
+        ctx->guests[i].guest_id                  = i;
+        ctx->guests[i].vboot.slot_index          = 0u;
+        ctx->guests[i].vboot.tries_remaining     = KIRA_MVM_DEFAULT_TRIES;
+        ctx->guests[i].balloon.min_guest_ram_bytes = KIRA_MVM_MIN_GUEST_RAM_BYTES;
+    }
+
+    return KIRA_MVM_OK;
+}
+
+kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
+                                 uint32_t slot,
+                                 const kira_mvm_cap_req_t *req,
+                                 kira_mvm_cap_decision_t *out_decision) {
+    if (out_decision != NULL) {
+        memset(out_decision, 0, sizeof(*out_decision));
+    }
+
+    if (ctx == NULL || ctx->magic != KIRA_MVM_CTX_MAGIC ||
+        req == NULL || out_decision == NULL) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    if (slot >= KIRA_MVM_MAX_GUESTS) {
+        ctx->cap_rejects++;
+        return KIRA_MVM_ERR_MAX_GUESTS;
+    }
+
+    const uint32_t cap_mib = (ctx->host_ram_mib <= KIRA_MVM_HOST_LOW_RAM_MIB)
+                                 ? KIRA_MVM_CAP_2G_RAM_MIB
+                                 : KIRA_MVM_CAP_4G_RAM_MIB;
+    const uint8_t freeze_android =
+        (ctx->host_ram_mib <= KIRA_MVM_HOST_LOW_RAM_MIB) ? 1u : 0u;
+
+    ctx->max_guest_ram_mib           = cap_mib;
+    ctx->must_freeze_android         = freeze_android;
+    out_decision->max_allowed_ram_mib = cap_mib;
+    out_decision->must_freeze_android = freeze_android;
+
+    /* Reject unknown open flags or missing O_NOFOLLOW rootfs confinement */
+    if ((req->open_flags & ~KIRA_MVM_OPEN_VALID_MASK) != 0u) {
+        ctx->cap_rejects++;
+        return KIRA_MVM_ERR_INVALID;
+    }
+    if ((req->open_flags & KIRA_MVM_OPEN_NOFOLLOW) == 0u) {
+        ctx->cap_rejects++;
+        return KIRA_MVM_ERR_NOFOLLOW;
+    }
+
+    /* Validate rootfs path confinement and reject '..' traversal */
+    size_t path_len = 0u;
+    kira_mvm_err_t path_rc = validate_rootfs_path(req->rootfs_path, &path_len);
+    if (path_rc != KIRA_MVM_OK) {
+        ctx->cap_rejects++;
+        return path_rc;
+    }
+
+    /* Enforce per-host-tier guest RAM cap */
+    if (req->requested_ram_mib == 0u || req->requested_ram_mib > cap_mib) {
+        ctx->cap_rejects++;
+        return KIRA_MVM_ERR_RAM_CAP;
+    }
+
+    kira_mvm_guest_t *guest = &ctx->guests[slot];
+    if (guest->active == 0u) {
+        if (ctx->active_guests >= KIRA_MVM_MAX_GUESTS) {
+            ctx->cap_rejects++;
+            return KIRA_MVM_ERR_MAX_GUESTS;
+        }
+        guest->active = 1u;
+    guest->vboot.verified = 0u;
+    guest->vboot.dm_verity_ok = 0u;
+        ctx->active_guests++;
+    }
+
+    memcpy(guest->rootfs_path, req->rootfs_path, path_len);
+    guest->rootfs_path[path_len] = '\0';
+    guest->ram_mib               = req->requested_ram_mib;
+    guest->open_flags            = req->open_flags;
+    guest->cap_gated             = 1u;
+    guest->must_freeze_android   = freeze_android;
+    guest->balloon.guest_ram_bytes = (uint64_t)req->requested_ram_mib * KIRA_MVM_MIB;
+
+    out_decision->granted_ram_mib   = req->requested_ram_mib;
+    out_decision->nofollow_enforced = 1u;
+    out_decision->allowed           = 1u;
+    return KIRA_MVM_OK;
+}
+
+kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
+                                     uint32_t key_ver,
+                                     uint32_t kern_ver,
+                                     const uint8_t expected_digest[KIRA_MVM_DIGEST_LEN],
+                                     const uint8_t observed_digest[KIRA_MVM_DIGEST_LEN]) {
+    if (vboot == NULL) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    /* Fail-closed default until every check passes */
+    vboot->verified = 0u;
+
+    if (vboot->slot_index > 1u) {
+        vboot->dm_verity_ok = 0u;
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    /* Enforce dm-verity root verification flag */
+    if (vboot->dm_verity_ok != 1u) {
+        vboot->dm_verity_ok = 0u;
+        return KIRA_MVM_ERR_VERITY;
+    }
+
+    /* Reject NULL, all-zero, or mismatched dm-verity root digests */
+    if (expected_digest == NULL || observed_digest == NULL ||
+        digest_is_all_zero(expected_digest) ||
+        !digest_ct_equal(expected_digest, observed_digest)) {
+        vboot->dm_verity_ok = 0u;
+        return KIRA_MVM_ERR_BAD_DIGEST;
+    }
+
+    /* Enforce TPM 2.0 NV monotonic anti-rollback floors */
+    if (key_ver < vboot->floor_key_ver || kern_ver < vboot->floor_kern_ver) {
+        vboot->rollback_blocks++;
+        vboot->dm_verity_ok = 0u;
+        return KIRA_MVM_ERR_ROLLBACK;
+    }
+
+    vboot->verified_key_ver  = key_ver;
+    vboot->verified_kern_ver = kern_ver;
+    vboot->verified          = 1u;
+    return KIRA_MVM_OK;
+}
+
+kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
+                                            uint32_t reset_tries) {
+    if (vboot == NULL || vboot->slot_index > 1u ||
+        reset_tries == 0u || reset_tries > KIRA_MVM_MAX_TRIES) {
+        return KIRA_MVM_ERR_INVALID;
+    }
+
+    /* Invalidate verification on failed boot attempt */
+    vboot->verified = 0u;
+
+    if (vboot->tries_remaining > 0u) {
+        vboot->tries_remaining--;
+    }
+
+    if (vboot->tries_remaining == 0u) {
+        vboot->slot_index ^= 1u;
+        vboot->tries_remaining = reset_tries;
+        vboot->slot_switches++;
+    }
+
+    return KIRA_MVM_OK;
+}
+
+uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon) {
+    if (balloon == NULL || balloon->guest_ram_bytes == 0u) {
+        return 0u;
+    }
+
+    uint32_t some_bps = balloon->some_avg10_bps;
+    uint32_t full_bps = balloon->full_avg10_bps;
+    if (some_bps > KIRA_MVM_PSI_MAX_BPS) {
+        some_bps = KIRA_MVM_PSI_MAX_BPS;
+    }
+    if (full_bps > KIRA_MVM_PSI_MAX_BPS) {
+        full_bps = KIRA_MVM_PSI_MAX_BPS;
+    }
+
+    kira_mvm_psi_level_t level = KIRA_MVM_PSI_NONE;
+    if (full_bps >= 1000u || some_bps >= 5000u) {
+        level = KIRA_MVM_PSI_CRITICAL;
+    } else if (some_bps >= 1500u || full_bps >= 200u) {
+        level = KIRA_MVM_PSI_ELEVATED;
+    }
+
+    uint64_t target = 0u;
+    if (level == KIRA_MVM_PSI_CRITICAL) {
+        /* Reclaim cold (bin 3) + cool (bin 2) + 50% of warm (bin 1); preserve hot (bin 0) */
+        target = sat_add_u64(balloon->ws_bin_bytes[3], balloon->ws_bin_bytes[2]);
+        target = sat_add_u64(target, balloon->ws_bin_bytes[1] / 2u);
+    } else if (level == KIRA_MVM_PSI_ELEVATED) {
+        /* Reclaim cold (bin 3) + 50% of cool (bin 2) */
+        target = sat_add_u64(balloon->ws_bin_bytes[3], balloon->ws_bin_bytes[2] / 2u);
+    } else {
+        /* Host idle: gentle 25% cold trim only under mild pressure, else deflate to 0 */
+        if (some_bps >= 500u) {
+            target = balloon->ws_bin_bytes[3] / 4u;
+        } else {
+            target = 0u;
+        }
+    }
+
+    uint64_t min_ram = (balloon->min_guest_ram_bytes > 0u)
+                           ? balloon->min_guest_ram_bytes
+                           : KIRA_MVM_MIN_GUEST_RAM_BYTES;
+    if (min_ram > balloon->guest_ram_bytes) {
+        min_ram = balloon->guest_ram_bytes;
+    }
+    uint64_t max_balloon = balloon->guest_ram_bytes - min_ram;
+    if (target > max_balloon) {
+        target = max_balloon;
+    }
+
+    /* Align down to 4 KiB virtio-balloon page granularity */
+    target &= ~(KIRA_MVM_PAGE_SIZE - 1u);
+
+    balloon->pressure_level        = (uint32_t)level;
+    balloon->target_balloon_bytes  = target;
+    balloon->current_balloon_bytes = target;
+    return target;
+}
+
+int kira_mvm_selftest(void) {
+    kira_mvm_ctx_t ctx;
+    kira_mvm_cap_decision_t dec;
+
+    /* 1. Init validation and host RAM tier policy */
+    if (kira_mvm_init(NULL, 2048u) != KIRA_MVM_ERR_INVALID) {
+        return -1;
+    }
+    if (kira_mvm_init(&ctx, 256u) != KIRA_MVM_ERR_INVALID) {
+        return -2;
+    }
+    if (kira_mvm_init(&ctx, 2048u) != KIRA_MVM_OK) {
+        return -3;
+    }
+    if (ctx.max_guest_ram_mib != 512u || ctx.must_freeze_android != 1u) {
+        return -4;
+    }
+
+    /* 2. Cap gate: O_NOFOLLOW, '..' traversal, RAM cap, and max 2 guests */
+    kira_mvm_cap_req_t req_no_nofollow = {
+        "/var/lib/kira/mvm/cros-a/rootfs.img",
+        KIRA_MVM_OPEN_RDONLY,
+        256u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_no_nofollow, &dec) != KIRA_MVM_ERR_NOFOLLOW ||
+        dec.allowed != 0u) {
+        return -5;
+    }
+
+    kira_mvm_cap_req_t req_traversal_mid = {
+        "/var/lib/kira/mvm/../etc/shadow",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        256u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_traversal_mid, &dec) != KIRA_MVM_ERR_PATH_TRAVERSAL) {
+        return -6;
+    }
+
+    kira_mvm_cap_req_t req_traversal_end = {
+        "/var/lib/kira/mvm/slot0/..",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        256u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_traversal_end, &dec) != KIRA_MVM_ERR_PATH_TRAVERSAL) {
+        return -7;
+    }
+
+    kira_mvm_cap_req_t req_over_2g_cap = {
+        "/var/lib/kira/mvm/cros-a/rootfs.img",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        513u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_over_2g_cap, &dec) != KIRA_MVM_ERR_RAM_CAP ||
+        dec.must_freeze_android != 1u) {
+        return -8;
+    }
+
+    kira_mvm_cap_req_t req_ok_2g = {
+        "/var/lib/kira/mvm/cros-a/rootfs.img",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_CLOEXEC | KIRA_MVM_OPEN_RDONLY,
+        512u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_ok_2g, &dec) != KIRA_MVM_OK ||
+        dec.allowed != 1u || dec.granted_ram_mib != 512u ||
+        dec.nofollow_enforced != 1u || dec.must_freeze_android != 1u) {
+        return -9;
+    }
+
+    /* Second concurrent guest succeeds; 3rd guest (slot 2) is rejected */
+    if (kira_mvm_cap_gate(&ctx, 1u, &req_ok_2g, &dec) != KIRA_MVM_OK ||
+        ctx.active_guests != 2u) {
+        return -10;
+    }
+    if (kira_mvm_cap_gate(&ctx, 2u, &req_ok_2g, &dec) != KIRA_MVM_ERR_MAX_GUESTS) {
+        return -11;
+    }
+
+    /* 4 GiB host tier: 1024 MiB cap and must_freeze_android == 0 */
+    if (kira_mvm_init(&ctx, 4096u) != KIRA_MVM_OK ||
+        ctx.max_guest_ram_mib != 1024u || ctx.must_freeze_android != 0u) {
+        return -12;
+    }
+    kira_mvm_cap_req_t req_ok_4g = {
+        "/var/lib/kira/mvm/cros-b/rootfs.img",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        1024u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_ok_4g, &dec) != KIRA_MVM_OK ||
+        dec.granted_ram_mib != 1024u || dec.must_freeze_android != 0u) {
+        return -13;
+    }
+    kira_mvm_cap_req_t req_over_4g = {
+        "/var/lib/kira/mvm/cros-b/rootfs.img",
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        1025u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &req_over_4g, &dec) != KIRA_MVM_ERR_RAM_CAP) {
+        return -14;
+    }
+
+    /* 3. vBoot TPM 2.0 monotonic anti-rollback + dm-verity digest checks */
+    uint8_t good_digest[KIRA_MVM_DIGEST_LEN];
+    uint8_t bad_digest[KIRA_MVM_DIGEST_LEN];
+    uint8_t zero_digest[KIRA_MVM_DIGEST_LEN];
+    for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
+        good_digest[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+        bad_digest[i]  = good_digest[i];
+        zero_digest[i] = 0u;
+    }
+    bad_digest[KIRA_MVM_DIGEST_LEN - 1u] ^= 0x01u;
+
+    kira_mvm_vboot_t *vb = &ctx.guests[0].vboot;
+    vb->floor_key_ver  = 4u;
+    vb->floor_kern_ver = 7u;
+    vb->dm_verity_ok   = 1u;
+
+    if (kira_mvm_vboot_verify(vb, 4u, 8u, good_digest, good_digest) != KIRA_MVM_OK ||
+        vb->verified != 1u) {
+        return -15;
+    }
+
+    /* Key rollback must fail-closed */
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 3u, 8u, good_digest, good_digest) != KIRA_MVM_ERR_ROLLBACK ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u || vb->rollback_blocks != 1u) {
+        return -16;
+    }
+
+    /* Kernel rollback must fail-closed */
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 4u, 6u, good_digest, good_digest) != KIRA_MVM_ERR_ROLLBACK ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u || vb->rollback_blocks != 2u) {
+        return -17;
+    }
+
+    /* Bad digest and all-zero digest must fail-closed */
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 5u, 9u, good_digest, bad_digest) != KIRA_MVM_ERR_BAD_DIGEST ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u) {
+        return -18;
+    }
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 5u, 9u, zero_digest, zero_digest) != KIRA_MVM_ERR_BAD_DIGEST ||
+        vb->verified != 0u) {
+        return -19;
+    }
+
+    /* dm_verity_ok == 0 must fail-closed */
+    vb->dm_verity_ok = 0u;
+    if (kira_mvm_vboot_verify(vb, 5u, 9u, good_digest, good_digest) != KIRA_MVM_ERR_VERITY ||
+        vb->verified != 0u) {
+        return -20;
+    }
+
+    /* 4. A/B slot fallback when tries reach 0 */
+    vb->slot_index      = 0u;
+    vb->tries_remaining = 2u;
+    vb->slot_switches   = 0u;
+    if (kira_mvm_vboot_fallback_slot(vb, 3u) != KIRA_MVM_OK ||
+        vb->slot_index != 0u || vb->tries_remaining != 1u || vb->slot_switches != 0u) {
+        return -21;
+    }
+    if (kira_mvm_vboot_fallback_slot(vb, 3u) != KIRA_MVM_OK ||
+        vb->slot_index != 1u || vb->tries_remaining != 3u || vb->slot_switches != 1u) {
+        return -22;
+    }
+    vb->tries_remaining = 1u;
+    if (kira_mvm_vboot_fallback_slot(vb, 3u) != KIRA_MVM_OK ||
+        vb->slot_index != 0u || vb->tries_remaining != 3u || vb->slot_switches != 2u) {
+        return -23;
+    }
+
+    /* 5. PSI + 4-bin working-set balloon reclaim */
+    kira_mvm_balloon_t *bl = &ctx.guests[0].balloon;
+    bl->guest_ram_bytes     = 512ULL * KIRA_MVM_MIB;
+    bl->min_guest_ram_bytes = 128ULL * KIRA_MVM_MIB;
+    bl->ws_bin_bytes[0]     = 128ULL * KIRA_MVM_MIB; /* hot */
+    bl->ws_bin_bytes[1]     =  80ULL * KIRA_MVM_MIB; /* warm */
+    bl->ws_bin_bytes[2]     =  64ULL * KIRA_MVM_MIB; /* cool */
+    bl->ws_bin_bytes[3]     =  96ULL * KIRA_MVM_MIB; /* cold */
+
+    bl->some_avg10_bps = 0u;
+    bl->full_avg10_bps = 0u;
+    uint64_t b_idle = kira_mvm_balloon_step(bl);
+    if (b_idle != 0u || bl->pressure_level != (uint32_t)KIRA_MVM_PSI_NONE) {
+        return -24;
+    }
+
+    bl->some_avg10_bps = 2000u;
+    bl->full_avg10_bps = 0u;
+    uint64_t b_elev = kira_mvm_balloon_step(bl);
+    /* Expect cold (96 MiB) + 50% cool (32 MiB) = 128 MiB */
+    if (b_elev != 128ULL * KIRA_MVM_MIB ||
+        bl->pressure_level != (uint32_t)KIRA_MVM_PSI_ELEVATED) {
+        return -25;
+    }
+
+    bl->some_avg10_bps = 6000u;
+    bl->full_avg10_bps = 1500u;
+    uint64_t b_crit = kira_mvm_balloon_step(bl);
+    /* Expect cold (96) + cool (64) + 50% warm (40) = 200 MiB, 4 KiB aligned */
+    if (b_crit != 200ULL * KIRA_MVM_MIB ||
+        (b_crit & (KIRA_MVM_PAGE_SIZE - 1u)) != 0u ||
+        bl->pressure_level != (uint32_t)KIRA_MVM_PSI_CRITICAL) {
+        return -26;
+    }
+
+    /* Clamping check: never starve guest below min_guest_ram_bytes */
+    bl->ws_bin_bytes[3] = 500ULL * KIRA_MVM_MIB;
+    uint64_t b_clamped = kira_mvm_balloon_step(bl);
+    if (b_clamped != (512ULL - 128ULL) * KIRA_MVM_MIB) {
+        return -27;
+    }
+
+    return 0;
+}
+
+/*
+ * Wave 47 N211 Kira-CrOS-VirtioFS-Sandbox
+ */
+
+static int w47_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
+    if (map == NULL || map->count == 0u) {
+        return -1;
+    }
+    /* Unprivileged virtiofsd rule: never map host root UID 0 / GID 0 into guest */
+    if (map->host_id == 0u) {
+        return -2;
+    }
+    /* Reject uint32_t overflow / wraparound on host_id + count or guest_id + count */
+    if (map->host_id > UINT32_MAX - map->count) {
+        return -3;
+    }
+    if (map->guest_id > UINT32_MAX - map->count) {
+        return -4;
+    }
+    return 0;
+}
+
+static bool w47_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) {
+    if (seg_len == 3u && (memcmp(seg, "etc", 3u) == 0 ||
+                          memcmp(seg, "sys", 3u) == 0 ||
+                          memcmp(seg, "dev", 3u) == 0)) {
+        return true;
+    }
+    if (seg_len == 4u && (memcmp(seg, "proc", 4u) == 0 ||
+                          memcmp(seg, "root", 4u) == 0)) {
+        return true;
+    }
+    return false;
+}
+
+static int w47_virtiofs_validate_shared_dir(const char shared_dir[256]) {
+    if (shared_dir == NULL || shared_dir[0] != '/') {
+        return -10;
+    }
+
+    size_t len = 0u;
+    while (len < 256u && shared_dir[len] != '\0') {
+        unsigned char c = (unsigned char)shared_dir[len];
+        if (c < 0x20u || c == 0x7Fu || c == (unsigned char)'\\') {
+            return -11;
+        }
+        len++;
+    }
+    /* Must be NUL-terminated within 256 bytes and not bare "/" */
+    if (len == 256u || len <= 1u) {
+        return -12;
+    }
+
+    size_t i = 0u;
+    bool found_first_seg = false;
+    while (i < len) {
+        while (i < len && shared_dir[i] == '/') {
+            i++;
+        }
+        if (i >= len) {
+            break;
+        }
+        size_t seg_start = i;
+        while (i < len && shared_dir[i] != '/') {
+            i++;
+        }
+        size_t seg_len = i - seg_start;
+
+        /* Reject any '..' path traversal component */
+        if (seg_len == 2u && shared_dir[seg_start] == '.' &&
+            shared_dir[seg_start + 1u] == '.') {
+            return -13;
+        }
+
+        if (!found_first_seg) {
+            found_first_seg = true;
+            if (w47_virtiofs_is_forbidden_root_seg(&shared_dir[seg_start], seg_len)) {
+                return -14;
+            }
+        }
+    }
+
+    /* Reject paths consisting solely of '/' characters */
+    if (!found_first_seg) {
+        return -15;
+    }
+
+    return 0;
+}
+
+int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg) {
+    if (cfg == NULL) {
+        return -1;
+    }
+
+    int rc = w47_virtiofs_validate_shared_dir(cfg->shared_dir);
+    if (rc != 0) {
+        return rc;
+    }
+
+    rc = w47_virtiofs_validate_idmap(&cfg->uid_map);
+    if (rc != 0) {
+        return -20 + rc;
+    }
+
+    rc = w47_virtiofs_validate_idmap(&cfg->gid_map);
+    if (rc != 0) {
+        return -30 + rc;
+    }
+
+    /* Landlock and Seccomp enforcement are mandatory */
+    if (cfg->landlock_enforced != 1u || cfg->seccomp_enforced != 1u) {
+        return -40;
+    }
+
+    if (cfg->read_only > 1u) {
+        return -41;
+    }
+
+    return 0;
+}
+
+int kira_w47_virtiofs_sandbox_selftest(void) {
+    kira_w47_virtiofs_cfg_t cfg;
+
+    if (kira_w47_virtiofs_validate_cfg(NULL) == 0) {
+        return -1;
+    }
+
+    /* 1. Valid unprivileged config must PASS */
+    memset(&cfg, 0, sizeof(cfg));
+    memcpy(cfg.shared_dir, "/home/user/shared", sizeof("/home/user/shared"));
+    cfg.uid_map.guest_id  = 0u;
+    cfg.uid_map.host_id   = 1000u;
+    cfg.uid_map.count     = 1u;
+    cfg.gid_map.guest_id  = 0u;
+    cfg.gid_map.host_id   = 1000u;
+    cfg.gid_map.count     = 1u;
+    cfg.landlock_enforced = 1u;
+    cfg.seccomp_enforced  = 1u;
+    cfg.read_only         = 0u;
+
+    if (kira_w47_virtiofs_validate_cfg(&cfg) != 0) {
+        return -2;
+    }
+
+    /* 2. Reject host root UID 0 and host root GID 0 */
+    cfg.uid_map.host_id = 0u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -3;
+    }
+    cfg.uid_map.host_id = 1000u;
+
+    cfg.gid_map.host_id = 0u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -4;
+    }
+    cfg.gid_map.host_id = 1000u;
+
+    /* 3. Reject uint32_t wraparound on host_id + count and count == 0 */
+    cfg.uid_map.host_id = UINT32_MAX - 4u;
+    cfg.uid_map.count   = 10u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -5;
+    }
+    cfg.uid_map.host_id = UINT32_MAX;
+    cfg.uid_map.count   = 1u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -6;
+    }
+    cfg.uid_map.host_id = 1000u;
+    cfg.uid_map.count   = 0u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -7;
+    }
+    cfg.uid_map.count = 1u;
+
+    cfg.gid_map.host_id = UINT32_MAX - 1u;
+    cfg.gid_map.count   = 4u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -8;
+    }
+    cfg.gid_map.host_id = 1000u;
+    cfg.gid_map.count   = 1u;
+
+    /* 4. Reject forbidden host paths ('/', '/etc', '/proc', '/sys', '/dev', '/root') and '..' */
+    static const char *const bad_paths[] = {
+        "/",
+        "/etc",
+        "/etc/shadow",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/root",
+        "/home/user/../etc",
+        "/home/user/..",
+        "home/user/shared"
+    };
+    for (size_t i = 0u; i < sizeof(bad_paths) / sizeof(bad_paths[0]); ++i) {
+        memset(cfg.shared_dir, 0, sizeof(cfg.shared_dir));
+        size_t plen = strlen(bad_paths[i]);
+        memcpy(cfg.shared_dir, bad_paths[i], plen);
+        if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+            return -10 - (int)i;
+        }
+    }
+
+    /* Restore valid path */
+    memset(cfg.shared_dir, 0, sizeof(cfg.shared_dir));
+    memcpy(cfg.shared_dir, "/home/user/shared", sizeof("/home/user/shared"));
+
+    /* 5. Reject disabled landlock or disabled seccomp */
+    cfg.landlock_enforced = 0u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -30;
+    }
+    cfg.landlock_enforced = 1u;
+
+    cfg.seccomp_enforced = 0u;
+    if (kira_w47_virtiofs_validate_cfg(&cfg) == 0) {
+        return -31;
+    }
+    cfg.seccomp_enforced = 1u;
+
+    /* Final sanity check: restored valid config passes */
+    if (kira_w47_virtiofs_validate_cfg(&cfg) != 0) {
+        return -32;
+    }
+
+    return 0;
+}
+
+/*
+ * Kira-TrapVMM: Adaptive Tier 1 / Tier 2 Virtualization & Trap-Dispatch Policy
+ */
+
+#include <errno.h>
+
+static bool trapvmm_is_valid_ctx(const kira_trapvmm_t *vmm) {
+    return (vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC);
+}
+
+static bool trapvmm_ranges_overlap(uint64_t a_base,
+                                   uint64_t a_end,
+                                   uint64_t b_base,
+                                   uint64_t b_end) {
+    return (a_base < b_end && b_base < a_end);
+}
+
+static bool trapvmm_is_legacy_blocked_pio(uint64_t base, uint64_t end) {
+    /*
+     * Block legacy 8259A PIC, 8254 PIT, legacy IDE, and legacy VGA PIO ports:
+     * Kira-TrapVMM enforces strictly paravirtualized virtio devices and
+     * in-kernel irqchip delivery to prevent exit storms on low-core hosts.
+     */
+    static const struct {
+        uint64_t base;
+        uint64_t end;
+    } blocked_ranges[] = {
+        { 0x0020ULL, 0x0022ULL }, /* Master 8259A PIC */
+        { 0x0040ULL, 0x0044ULL }, /* 8254 PIT */
+        { 0x00A0ULL, 0x00A2ULL }, /* Slave 8259A PIC */
+        { 0x0170ULL, 0x0178ULL }, /* Secondary legacy IDE */
+        { 0x01F0ULL, 0x01F8ULL }, /* Primary legacy IDE */
+        { 0x0376ULL, 0x0377ULL }, /* Secondary IDE control */
+        { 0x03B0ULL, 0x03E0ULL }, /* Legacy MDA/CGA/VGA */
+        { 0x03F6ULL, 0x03F7ULL }  /* Primary IDE control */
+    };
+
+    for (size_t i = 0u; i < sizeof(blocked_ranges) / sizeof(blocked_ranges[0]); ++i) {
+        if (trapvmm_ranges_overlap(base, end,
+                                   blocked_ranges[i].base,
+                                   blocked_ranges[i].end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool trapvmm_is_privileged_msr(uint32_t msr_index) {
+    if (msr_index == 0x0000003Au) { /* IA32_FEATURE_CONTROL */
+        return true;
+    }
+    if (msr_index >= 0x00000174u && msr_index <= 0x00000176u) { /* IA32_SYSENTER_* */
+        return true;
+    }
+    if (msr_index >= 0x00000480u && msr_index <= 0x00000491u) { /* IA32_VMX_* */
+        return true;
+    }
+    if (msr_index >= 0xC0000080u && msr_index <= 0xC0000084u) { /* EFER / SYSCALL */
+        return true;
+    }
+    if (msr_index == 0xC0000101u || msr_index == 0xC0000102u) { /* GS_BASE / KERNEL_GS_BASE */
+        return true;
+    }
+    if (msr_index == 0xC0010114u) { /* AMD VM_CR */
+        return true;
+    }
+    return false;
+}
+
+static bool trapvmm_is_allowed_hypercall(uint64_t hc_id) {
+    return (hc_id == KIRA_TRAPVMM_HC_YIELD ||
+            hc_id == KIRA_TRAPVMM_HC_CLOCK_SYNC ||
+            hc_id == KIRA_TRAPVMM_HC_VIRTIO_KICK);
+}
+
+int kira_trapvmm_init(kira_trapvmm_t *vmm, const kira_trapvmm_hw_caps_t *caps) {
+    if (vmm == NULL || caps == NULL) {
+        return -EINVAL;
+    }
+    if (caps->cpu_cores == 0u || caps->cpu_threads == 0u ||
+        caps->cpu_threads < caps->cpu_cores ||
+        caps->host_ram_mib < KIRA_MVM_MIN_HOST_RAM_MIB) {
+        return -EINVAL;
+    }
+
+    memset(vmm, 0, sizeof(*vmm));
+    vmm->magic              = KIRA_TRAPVMM_MAGIC;
+    vmm->hw_caps            = *caps;
+    vmm->active_profile     = KIRA_TRAPVMM_PROFILE_NATIVE_TRANSLATE;
+    vmm->coalesce_watermark = KIRA_TRAPVMM_DEFAULT_COALESCE;
+
+    if (caps->has_vtx_or_svm == 0u) {
+        vmm->tier                     = KIRA_TRAPVMM_TIER_NATIVE_ONLY;
+        vmm->gpu_path                 = KIRA_TRAPVMM_GPU_NONE;
+        vmm->max_vcpus                = 0u;
+        vmm->halt_poll_ns             = 0u;
+        vmm->in_kernel_irqchip        = 0u;
+        vmm->vfio_passthrough_allowed = 0u;
+        return 0;
+    }
+
+    if (caps->has_ept_or_npt != 0u &&
+        caps->has_iommu_vtd != 0u &&
+        caps->has_vulkan_12_dgpu != 0u &&
+        caps->cpu_threads >= KIRA_TRAPVMM_TIER2_MIN_THREADS &&
+        caps->vram_mib >= KIRA_TRAPVMM_TIER2_MIN_VRAM_MIB &&
+        caps->host_ram_mib >= 4096u) {
+        uint32_t quota = caps->cpu_threads / 2u;
+        if (quota < 2u) {
+            quota = 2u;
+        }
+        if (quota > KIRA_TRAPVMM_MAX_VCPUS) {
+            quota = KIRA_TRAPVMM_MAX_VCPUS;
+        }
+        vmm->tier                     = KIRA_TRAPVMM_TIER2_FULL_VMM;
+        vmm->gpu_path                 = KIRA_TRAPVMM_GPU_VENUS_DMABUF;
+        vmm->max_vcpus                = quota;
+        vmm->halt_poll_ns             = KIRA_TRAPVMM_TIER2_HALT_POLL_NS;
+        vmm->in_kernel_irqchip        = 1u;
+        vmm->vfio_passthrough_allowed = 1u;
+        return 0;
+    }
+
+    /*
+     * Tier 1 Adaptive (e.g., dual-core Haswell VT-x without VT-d/IOMMU):
+     *   - Default to single-vCPU quota and zero halt_poll_ns on <= 2 threads
+     *   - Route graphics to virtio-gpu 2D + virgl (never Venus or VFIO)
+     *   - Hard-block VFIO/PCIe passthrough
+     */
+    vmm->tier                     = KIRA_TRAPVMM_TIER1_ADAPTIVE;
+    vmm->gpu_path                 = KIRA_TRAPVMM_GPU_VIRTIO_2D_VIRGL;
+    vmm->in_kernel_irqchip        = 1u;
+    vmm->vfio_passthrough_allowed = 0u;
+    if (caps->cpu_threads <= 2u) {
+        vmm->max_vcpus    = 1u;
+        vmm->halt_poll_ns = 0u;
+    } else {
+        uint32_t quota = caps->cpu_threads / 2u;
+        if (quota > KIRA_TRAPVMM_MAX_VCPUS) {
+            quota = KIRA_TRAPVMM_MAX_VCPUS;
+        }
+        vmm->max_vcpus    = quota;
+        vmm->halt_poll_ns = 50000u;
+    }
+
+    return 0;
+}
+
+int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
+                                kira_trapvmm_profile_t profile) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return -EINVAL;
+    }
+
+    switch (profile) {
+    case KIRA_TRAPVMM_PROFILE_NATIVE_TRANSLATE:
+        vmm->active_profile = KIRA_TRAPVMM_PROFILE_NATIVE_TRANSLATE;
+        if (vmm->tier == KIRA_TRAPVMM_TIER2_FULL_VMM) {
+            vmm->gpu_path = KIRA_TRAPVMM_GPU_VENUS_DMABUF;
+        } else if (vmm->tier == KIRA_TRAPVMM_TIER1_ADAPTIVE) {
+            vmm->gpu_path = KIRA_TRAPVMM_GPU_VIRTIO_2D_VIRGL;
+        } else {
+            vmm->gpu_path = KIRA_TRAPVMM_GPU_NONE;
+        }
+        return 0;
+
+    case KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX:
+        if (vmm->hw_caps.has_vtx_or_svm == 0u) {
+            return -ENODEV;
+        }
+        if (vmm->tier == KIRA_TRAPVMM_TIER1_ADAPTIVE &&
+            vmm->hw_caps.allow_vtx_micro_sandbox == 0u) {
+            return -EPERM;
+        }
+        vmm->active_profile = KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX;
+        if (vmm->tier == KIRA_TRAPVMM_TIER2_FULL_VMM) {
+            vmm->gpu_path = KIRA_TRAPVMM_GPU_VENUS_DMABUF;
+        } else {
+            vmm->gpu_path = KIRA_TRAPVMM_GPU_VIRTIO_2D_VIRGL;
+        }
+        return 0;
+
+    case KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL:
+        /* Hard-block VFIO/PCIe passthrough when IOMMU/VT-d is absent */
+        if (vmm->hw_caps.has_iommu_vtd == 0u || vmm->hw_caps.has_vtx_or_svm == 0u) {
+            return -ENODEV;
+        }
+        if (vmm->tier != KIRA_TRAPVMM_TIER2_FULL_VMM ||
+            vmm->vfio_passthrough_allowed == 0u) {
+            return -EPERM;
+        }
+        vmm->active_profile = KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL;
+        vmm->gpu_path       = KIRA_TRAPVMM_GPU_VFIO_PASSTHROUGH;
+        return 0;
+
+    default:
+        return -EINVAL;
+    }
+}
+
+int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
+                                 kira_trapvmm_space_t space,
+                                 uint64_t base,
+                                 uint64_t size,
+                                 uint32_t access_mask,
+                                 uint32_t device_id) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return -EINVAL;
+    }
+    if (space != KIRA_TRAPVMM_SPACE_MMIO && space != KIRA_TRAPVMM_SPACE_PIO) {
+        return -EINVAL;
+    }
+    if (size == 0u) {
+        return -EINVAL;
+    }
+    if ((access_mask & ~KIRA_TRAPVMM_ACCESS_VALID_MASK) != 0u ||
+        (access_mask & KIRA_TRAPVMM_ACCESS_RW) == 0u) {
+        return -EINVAL;
+    }
+    if (base > UINT64_MAX - size) {
+        return -EOVERFLOW;
+    }
+
+    const uint64_t end = base + size;
+
+    if (space == KIRA_TRAPVMM_SPACE_PIO) {
+        if (base >= KIRA_TRAPVMM_PIO_SPACE_LIMIT ||
+            size > KIRA_TRAPVMM_PIO_SPACE_LIMIT - base) {
+            return -EOVERFLOW;
+        }
+        if (trapvmm_is_legacy_blocked_pio(base, end)) {
+            return -EPERM;
+        }
+    }
+
+    int free_idx = -1;
+    for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_REGIONS; ++i) {
+        const kira_trapvmm_region_t *r = &vmm->regions[i];
+        if (r->active == 0u) {
+            if (free_idx < 0) {
+                free_idx = (int)i;
+            }
+            continue;
+        }
+        if (r->space == (uint32_t)space) {
+            uint64_t r_end = r->base + r->size;
+            if (trapvmm_ranges_overlap(base, end, r->base, r_end)) {
+                return -EEXIST;
+            }
+        }
+    }
+
+    if (free_idx < 0) {
+        return -ENOSPC;
+    }
+
+    kira_trapvmm_region_t *slot = &vmm->regions[(uint32_t)free_idx];
+    slot->base        = base;
+    slot->size        = size;
+    slot->space       = (uint32_t)space;
+    slot->access_mask = access_mask;
+    slot->device_id   = device_id;
+    slot->active      = 1u;
+    vmm->region_count++;
+    return 0;
+}
+
+int kira_trapvmm_unregister_region(kira_trapvmm_t *vmm,
+                                   kira_trapvmm_space_t space,
+                                   uint64_t base) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return -EINVAL;
+    }
+    if (space != KIRA_TRAPVMM_SPACE_MMIO && space != KIRA_TRAPVMM_SPACE_PIO) {
+        return -EINVAL;
+    }
+
+    for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_REGIONS; ++i) {
+        kira_trapvmm_region_t *r = &vmm->regions[i];
+        if (r->active != 0u && r->space == (uint32_t)space && r->base == base) {
+            memset(r, 0, sizeof(*r));
+            if (vmm->region_count > 0u) {
+                vmm->region_count--;
+            }
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+int kira_trapvmm_allow_msr(kira_trapvmm_t *vmm,
+                           uint32_t msr_index,
+                           uint32_t access_mask) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return -EINVAL;
+    }
+    if ((access_mask & ~KIRA_TRAPVMM_ACCESS_RW) != 0u ||
+        (access_mask & KIRA_TRAPVMM_ACCESS_RW) == 0u) {
+        return -EINVAL;
+    }
+    if (trapvmm_is_privileged_msr(msr_index)) {
+        return -EPERM;
+    }
+
+    int free_idx = -1;
+    for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_MSR_ALLOW; ++i) {
+        kira_trapvmm_msr_rule_t *rule = &vmm->msr_allowlist[i];
+        if (rule->active == 0u) {
+            if (free_idx < 0) {
+                free_idx = (int)i;
+            }
+            continue;
+        }
+        if (rule->msr_index == msr_index) {
+            rule->access_mask = access_mask;
+            return 0;
+        }
+    }
+
+    if (free_idx < 0) {
+        return -ENOSPC;
+    }
+
+    kira_trapvmm_msr_rule_t *slot = &vmm->msr_allowlist[(uint32_t)free_idx];
+    slot->msr_index   = msr_index;
+    slot->access_mask = access_mask;
+    slot->active      = 1u;
+    vmm->msr_allow_count++;
+    return 0;
+}
+
+static int trapvmm_dispatch_mmio_pio(kira_trapvmm_t *vmm,
+                                     kira_trapvmm_space_t space,
+                                     const kira_trapvmm_exit_t *vmexit,
+                                     kira_trapvmm_dispatch_result_t *out_res) {
+    const uint32_t rw = vmexit->access_flags;
+    if (rw != KIRA_TRAPVMM_ACCESS_READ && rw != KIRA_TRAPVMM_ACCESS_WRITE) {
+        vmm->stats.rejected_access_violation++;
+        out_res->status = -EINVAL;
+        return -EINVAL;
+    }
+
+    const uint32_t w = vmexit->width;
+    if (w != 1u && w != 2u && w != 4u &&
+        !(space == KIRA_TRAPVMM_SPACE_MMIO && w == 8u)) {
+        vmm->stats.rejected_access_violation++;
+        out_res->status = -EINVAL;
+        return -EINVAL;
+    }
+
+    if (vmexit->address > UINT64_MAX - (uint64_t)w) {
+        vmm->stats.rejected_unmapped++;
+        out_res->status = -EOVERFLOW;
+        return -EOVERFLOW;
+    }
+
+    const uint64_t req_end = vmexit->address + (uint64_t)w;
+
+    if (space == KIRA_TRAPVMM_SPACE_PIO) {
+        if (vmexit->address >= KIRA_TRAPVMM_PIO_SPACE_LIMIT ||
+            (uint64_t)w > KIRA_TRAPVMM_PIO_SPACE_LIMIT - vmexit->address) {
+            vmm->stats.rejected_unmapped++;
+            out_res->status = -EPERM;
+            return -EPERM;
+        }
+        if (trapvmm_is_legacy_blocked_pio(vmexit->address, req_end)) {
+            vmm->stats.rejected_privileged++;
+            out_res->status = -EPERM;
+            return -EPERM;
+        }
+    }
+
+    for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_REGIONS; ++i) {
+        const kira_trapvmm_region_t *r = &vmm->regions[i];
+        if (r->active == 0u || r->space != (uint32_t)space) {
+            continue;
+        }
+        uint64_t r_end = r->base + r->size;
+        /* Full containment required: partial boundary straddling fails closed */
+        if (vmexit->address >= r->base && req_end <= r_end) {
+            if ((r->access_mask & rw) == 0u) {
+                vmm->stats.rejected_access_violation++;
+                out_res->matched_device_id = r->device_id;
+                out_res->status            = -EPERM;
+                return -EPERM;
+            }
+
+            if (space == KIRA_TRAPVMM_SPACE_MMIO) {
+                vmm->stats.mmio_handled++;
+            } else {
+                vmm->stats.pio_handled++;
+            }
+
+            out_res->matched_device_id = r->device_id;
+            out_res->status            = 0;
+
+            if ((r->access_mask & KIRA_TRAPVMM_ACCESS_COALESCE) != 0u &&
+                rw == KIRA_TRAPVMM_ACCESS_WRITE) {
+                vmm->stats.coalesced_exits++;
+                vmm->coalesce_pending++;
+                if (vmm->coalesce_watermark > 0u &&
+                    vmm->coalesce_pending >= vmm->coalesce_watermark) {
+                    vmm->coalesce_pending = 0u;
+                    vmm->stats.coalesced_flushes++;
+                    out_res->action              = KIRA_TRAPVMM_ACT_ALLOW_HANDLE;
+                    out_res->pending_batch_count = 0u;
+                } else {
+                    out_res->action              = KIRA_TRAPVMM_ACT_COALESCE_BATCH;
+                    out_res->pending_batch_count = vmm->coalesce_pending;
+                }
+                return 0;
+            }
+
+            out_res->action              = KIRA_TRAPVMM_ACT_ALLOW_HANDLE;
+            out_res->pending_batch_count = vmm->coalesce_pending;
+            return 0;
+        }
+    }
+
+    vmm->stats.rejected_unmapped++;
+    out_res->status = -EPERM;
+    return -EPERM;
+}
+
+int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
+                               const kira_trapvmm_exit_t *vmexit,
+                               kira_trapvmm_dispatch_result_t *out_res) {
+    if (out_res != NULL) {
+        memset(out_res, 0, sizeof(*out_res));
+        out_res->action = KIRA_TRAPVMM_ACT_REJECT_FAULT;
+        out_res->status = -EINVAL;
+    }
+
+    if (!trapvmm_is_valid_ctx(vmm) || vmexit == NULL || out_res == NULL) {
+        return -EINVAL;
+    }
+
+    vmm->stats.total_exits++;
+
+    switch (vmexit->exit_reason) {
+    case KIRA_TRAPVMM_EXIT_MMIO:
+        return trapvmm_dispatch_mmio_pio(vmm, KIRA_TRAPVMM_SPACE_MMIO, vmexit, out_res);
+
+    case KIRA_TRAPVMM_EXIT_PIO:
+        return trapvmm_dispatch_mmio_pio(vmm, KIRA_TRAPVMM_SPACE_PIO, vmexit, out_res);
+
+    case KIRA_TRAPVMM_EXIT_MSR: {
+        const uint32_t rw = vmexit->access_flags;
+        if (rw != KIRA_TRAPVMM_ACCESS_READ && rw != KIRA_TRAPVMM_ACCESS_WRITE) {
+            vmm->stats.rejected_access_violation++;
+            out_res->status = -EINVAL;
+            return -EINVAL;
+        }
+        if (vmexit->address > UINT32_MAX) {
+            vmm->stats.rejected_privileged++;
+            out_res->status = -EPERM;
+            return -EPERM;
+        }
+        const uint32_t msr = (uint32_t)vmexit->address;
+        if (trapvmm_is_privileged_msr(msr)) {
+            vmm->stats.rejected_privileged++;
+            out_res->status = -EPERM;
+            return -EPERM;
+        }
+        for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_MSR_ALLOW; ++i) {
+            const kira_trapvmm_msr_rule_t *rule = &vmm->msr_allowlist[i];
+            if (rule->active != 0u && rule->msr_index == msr) {
+                if ((rule->access_mask & rw) == 0u) {
+                    vmm->stats.rejected_access_violation++;
+                    out_res->status = -EPERM;
+                    return -EPERM;
+                }
+                vmm->stats.msr_handled++;
+                out_res->action              = KIRA_TRAPVMM_ACT_ALLOW_HANDLE;
+                out_res->pending_batch_count = vmm->coalesce_pending;
+                out_res->status              = 0;
+                return 0;
+            }
+        }
+        vmm->stats.rejected_privileged++;
+        out_res->status = -EPERM;
+        return -EPERM;
+    }
+
+    case KIRA_TRAPVMM_EXIT_HYPERCALL:
+        if (!trapvmm_is_allowed_hypercall(vmexit->address)) {
+            vmm->stats.rejected_privileged++;
+            out_res->status = -EPERM;
+            return -EPERM;
+        }
+        vmm->stats.hypercalls_handled++;
+        out_res->action              = KIRA_TRAPVMM_ACT_ALLOW_HANDLE;
+        out_res->pending_batch_count = vmm->coalesce_pending;
+        out_res->status              = 0;
+        return 0;
+
+    case KIRA_TRAPVMM_EXIT_IRQ_EOI:
+        if (vmm->in_kernel_irqchip != 0u) {
+            vmm->stats.irqchip_fastpath++;
+            out_res->action              = KIRA_TRAPVMM_ACT_IN_KERNEL_IRQCHIP;
+            out_res->pending_batch_count = vmm->coalesce_pending;
+            out_res->status              = 0;
+            return 0;
+        }
+        vmm->stats.rejected_privileged++;
+        out_res->status = -EPERM;
+        return -EPERM;
+
+    case KIRA_TRAPVMM_EXIT_HLT:
+        vmm->stats.hlt_handled++;
+        out_res->action              = KIRA_TRAPVMM_ACT_ALLOW_HANDLE;
+        out_res->pending_batch_count = vmm->coalesce_pending;
+        out_res->status              = 0;
+        return 0;
+
+    default:
+        vmm->stats.rejected_privileged++;
+        out_res->status = -EPERM;
+        return -EPERM;
+    }
+}
+
+int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return -EINVAL;
+    }
+
+    uint32_t flushed = vmm->coalesce_pending;
+    if (flushed > 0u) {
+        vmm->coalesce_pending = 0u;
+        vmm->stats.coalesced_flushes++;
+    }
+    if (out_flushed != NULL) {
+        *out_flushed = flushed;
+    }
+    return 0;
+}
+
+int kira_trapvmm_selftest(void) {
+    kira_trapvmm_t vmm;
+    kira_trapvmm_dispatch_result_t res;
+
+    /* 1. Tier 1 Adaptive profile: Haswell 2C/2T, VT-x, no VT-d, 113 MiB VRAM */
+    kira_trapvmm_hw_caps_t g3240_caps = {
+        2u, 2u, 8192u, 113u,
+        1u, 1u, 0u, 0u, 0u
+    };
+    if (kira_trapvmm_init(&vmm, &g3240_caps) != 0 ||
+        vmm.tier != KIRA_TRAPVMM_TIER1_ADAPTIVE ||
+        vmm.gpu_path != KIRA_TRAPVMM_GPU_VIRTIO_2D_VIRGL ||
+        vmm.max_vcpus != 1u ||
+        vmm.vfio_passthrough_allowed != 0u) {
+        return -1;
+    }
+    if (kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL) != -ENODEV) {
+        return -2;
+    }
+    if (kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX) != -EPERM) {
+        return -3;
+    }
+
+    /* Opt-in Tier 1 CPU-only VT-x micro-sandbox succeeds; VFIO still hard-blocked */
+    g3240_caps.allow_vtx_micro_sandbox = 1u;
+    if (kira_trapvmm_init(&vmm, &g3240_caps) != 0 ||
+        kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX) != 0 ||
+        kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL) != -ENODEV) {
+        return -4;
+    }
+
+    /* 2. Tier 2 Full VMM: 8C/16T, VT-x + EPT + VT-d + Vulkan 1.2 dGPU */
+    kira_trapvmm_hw_caps_t tier2_caps = {
+        8u, 16u, 32768u, 8192u,
+        1u, 1u, 1u, 1u, 0u
+    };
+    if (kira_trapvmm_init(&vmm, &tier2_caps) != 0 ||
+        vmm.tier != KIRA_TRAPVMM_TIER2_FULL_VMM ||
+        vmm.vfio_passthrough_allowed != 1u ||
+        kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL) != 0 ||
+        vmm.gpu_path != KIRA_TRAPVMM_GPU_VFIO_PASSTHROUGH) {
+        return -5;
+    }
+
+    /* 3. MMIO/PIO registration: non-overlap, overflow-proof, legacy PIO deny */
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     0xFE000000ULL, 0x1000ULL,
+                                     KIRA_TRAPVMM_ACCESS_RW | KIRA_TRAPVMM_ACCESS_COALESCE,
+                                     10u) != 0) {
+        return -6;
+    }
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     0xFE000800ULL, 0x1000ULL,
+                                     KIRA_TRAPVMM_ACCESS_READ, 11u) != -EEXIST) {
+        return -7;
+    }
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     UINT64_MAX - 0xFFULL, 0x200ULL,
+                                     KIRA_TRAPVMM_ACCESS_READ, 12u) != -EOVERFLOW) {
+        return -8;
+    }
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_PIO,
+                                     0x0020ULL, 2ULL,
+                                     KIRA_TRAPVMM_ACCESS_RW, 13u) != -EPERM) {
+        return -9;
+    }
+
+    /* 4. Deterministic dispatch, coalescing, and fail-closed privileged MSR reject */
+    kira_trapvmm_exit_t mmio_write = {
+        KIRA_TRAPVMM_EXIT_MMIO, KIRA_TRAPVMM_ACCESS_WRITE,
+        0xFE000050ULL, 4u, 1ULL
+    };
+    if (kira_trapvmm_dispatch_exit(&vmm, &mmio_write, &res) != 0 ||
+        res.action != KIRA_TRAPVMM_ACT_COALESCE_BATCH ||
+        res.matched_device_id != 10u ||
+        vmm.stats.coalesced_exits != 1u) {
+        return -10;
+    }
+
+    kira_trapvmm_exit_t bad_msr = {
+        KIRA_TRAPVMM_EXIT_MSR, KIRA_TRAPVMM_ACCESS_WRITE,
+        0xC0000082ULL, 0u, 0ULL /* IA32_LSTAR */
+    };
+    if (kira_trapvmm_dispatch_exit(&vmm, &bad_msr, &res) != -EPERM ||
+        res.action != KIRA_TRAPVMM_ACT_REJECT_FAULT ||
+        vmm.stats.rejected_privileged != 1u) {
+        return -11;
+    }
+
+    uint32_t flushed = 0u;
+    if (kira_trapvmm_flush_coalesced(&vmm, &flushed) != 0 || flushed != 1u) {
+        return -12;
+    }
+
+    return 0;
+}

@@ -1,0 +1,439 @@
+#ifndef KIRA_METAL_VK_H
+#define KIRA_METAL_VK_H
+
+#include "kira_shader.h"
+#include "kira_vk_sync2.h"
+#include "kira_damage.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * KiraOS Clean-Room Metal-to-Vulkan (KIRA_SHADER_API_METAL_VK)
+ * Pipeline Demuxer, AIR-to-SPIR-V Descriptor Mapper, Sync2 Barrier Translator,
+ * Staged Residency Set, Timeline Event Bridge, Dynamic Rendering & VRR Pace,
+ * and Deterministic L1/L2 Shader Cache Key Derivation Module.
+ *
+ * Pure C11, zero external libraries beyond libc, 0 B BSS.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status / error codes */
+#define KIRA_METAL_OK                   0
+#define KIRA_METAL_ERR_ARGS            -1
+#define KIRA_METAL_ERR_TRUNCATED       -2
+#define KIRA_METAL_ERR_MAGIC           -3
+#define KIRA_METAL_ERR_BOUNDS          -4
+#define KIRA_METAL_ERR_OVERFLOW        -5
+#define KIRA_METAL_ERR_BAD_RECORD      -6
+#define KIRA_METAL_ERR_TOO_MANY        -7
+#define KIRA_METAL_ERR_BAD_BINDING     -8
+#define KIRA_METAL_ERR_DUP_BINDING     -9
+#define KIRA_METAL_ERR_BAD_BARRIER    -10
+#define KIRA_METAL_ERR_SPARSE_REJECTED -11
+#define KIRA_METAL_ERR_NOT_RESIDENT    -12
+#define KIRA_METAL_ERR_NON_MONOTONIC   -13
+#define KIRA_METAL_ERR_BAD_LAYOUT      -14
+#define KIRA_METAL_ERR_BAD_RENDER_PASS -15
+#define KIRA_METAL_ERR_BAD_PACE        -16
+
+/* .metallib container constants */
+#define KIRA_METAL_MTLB_MAGIC          0x424C544DU /* "MTLB" little-endian */
+#define KIRA_METAL_MTLB_HEADER_SIZE    88U
+#define KIRA_METAL_MAX_FUNCTIONS       32U
+#define KIRA_METAL_FN_NAME_MAX         64U
+
+/* Metal function types (MTLB TYPE tag) */
+typedef enum {
+    KIRA_METAL_FN_VERTEX       = 0,
+    KIRA_METAL_FN_FRAGMENT     = 1,
+    KIRA_METAL_FN_KERNEL       = 2,
+    KIRA_METAL_FN_VISIBLE      = 3,
+    KIRA_METAL_FN_INTERSECTION = 4,
+    KIRA_METAL_FN_MESH         = 5,
+    KIRA_METAL_FN_OBJECT       = 6
+} kira_metal_fn_type_t;
+
+/* Parsed .metallib header */
+typedef struct {
+    uint16_t ver_major;
+    uint16_t ver_minor;
+    uint16_t flags;
+    uint8_t  os_type;
+    uint8_t  os_ver_major;
+    uint64_t file_size;
+    uint64_t fn_list_offset;
+    uint64_t fn_list_size;
+    uint64_t public_md_offset;
+    uint64_t public_md_size;
+    uint64_t private_md_offset;
+    uint64_t private_md_size;
+    uint64_t bitcode_offset;
+    uint64_t bitcode_size;
+} kira_metal_mtlb_header_t;
+
+/* Parsed .metallib function entry */
+typedef struct {
+    char                 name[KIRA_METAL_FN_NAME_MAX];
+    kira_metal_fn_type_t type;
+    uint64_t             public_md_off;
+    uint64_t             private_md_off;
+    uint64_t             bitcode_off;
+    uint64_t             bitcode_size;
+    uint8_t              air_hash[32];
+    bool                 has_hash;
+} kira_metal_fn_entry_t;
+
+/* Demuxed .metallib container summary */
+typedef struct {
+    kira_metal_mtlb_header_t header;
+    uint32_t                 fn_count;
+    kira_metal_fn_entry_t    functions[KIRA_METAL_MAX_FUNCTIONS];
+} kira_metal_mtlb_t;
+
+/* AIR-to-SPIR-V fixed Vulkan descriptor set assignments */
+#define KIRA_METAL_VK_SET_BUFFERS      0U
+#define KIRA_METAL_VK_SET_TEXTURES     1U
+#define KIRA_METAL_VK_SET_SAMPLERS     2U
+#define KIRA_METAL_VK_SET_ARG_BUFFERS  3U
+#define KIRA_METAL_VK_SET_COUNT        4U
+
+/* Metal per-stage resource index limits */
+#define KIRA_METAL_MAX_BUFFERS         31U
+#define KIRA_METAL_MAX_TEXTURES        128U
+#define KIRA_METAL_MAX_SAMPLERS        16U
+#define KIRA_METAL_MAX_ARG_BUFFERS     8U
+#define KIRA_METAL_MAX_LAYOUT_BINDINGS 64U
+
+/* AIR resource kinds */
+typedef enum {
+    KIRA_METAL_RES_BUFFER       = 0,
+    KIRA_METAL_RES_TEXTURE      = 1,
+    KIRA_METAL_RES_SAMPLER      = 2,
+    KIRA_METAL_RES_ARG_BUFFER   = 3
+} kira_metal_res_kind_t;
+
+/* Vulkan descriptor type codes (clean-room numeric values) */
+typedef enum {
+    KIRA_METAL_VK_DESC_SAMPLER        = 0,
+    KIRA_METAL_VK_DESC_SAMPLED_IMAGE  = 2,
+    KIRA_METAL_VK_DESC_STORAGE_IMAGE  = 3,
+    KIRA_METAL_VK_DESC_UNIFORM_BUFFER = 6,
+    KIRA_METAL_VK_DESC_STORAGE_BUFFER = 7
+} kira_metal_vk_desc_type_t;
+
+/* Input AIR binding declaration */
+typedef struct {
+    kira_metal_res_kind_t kind;
+    uint32_t              metal_index;
+    uint32_t              stage_mask;  /* kira_shader_stage_t bitmask */
+    uint32_t              array_count; /* >= 1 */
+    bool                  read_write;
+} kira_metal_binding_t;
+
+/* Output SPIR-V / Vulkan descriptor binding */
+typedef struct {
+    uint32_t                  vk_set;
+    uint32_t                  vk_binding;
+    kira_metal_vk_desc_type_t vk_desc_type;
+    uint32_t                  stage_mask;
+    uint32_t                  descriptor_count;
+} kira_metal_vk_binding_t;
+
+/* Mapped SPIR-V / Vulkan pipeline descriptor layout */
+typedef struct {
+    kira_shader_api_t       api; /* Always KIRA_SHADER_API_METAL_VK */
+    uint32_t                binding_count;
+    uint32_t                set_counts[KIRA_METAL_VK_SET_COUNT];
+    kira_metal_vk_binding_t bindings[KIRA_METAL_MAX_LAYOUT_BINDINGS];
+} kira_metal_vk_layout_t;
+
+/* Metal render/compute/blit stage bitmask for barrier translation */
+#define KIRA_METAL_STAGE_VERTEX        (1U << 0)
+#define KIRA_METAL_STAGE_FRAGMENT      (1U << 1)
+#define KIRA_METAL_STAGE_COMPUTE       (1U << 2)
+#define KIRA_METAL_STAGE_BLIT          (1U << 3)
+#define KIRA_METAL_STAGE_ACCEL_STRUCT  (1U << 4)
+#define KIRA_METAL_STAGE_ALL_MASK      0x1FU
+
+/* Metal resource access bitmask */
+#define KIRA_METAL_ACCESS_READ         (1U << 0)
+#define KIRA_METAL_ACCESS_WRITE        (1U << 1)
+#define KIRA_METAL_ACCESS_SAMPLED      (1U << 2)
+#define KIRA_METAL_ACCESS_RENDER_TGT   (1U << 3)
+#define KIRA_METAL_ACCESS_TRANSFER_RD  (1U << 4)
+#define KIRA_METAL_ACCESS_TRANSFER_WR  (1U << 5)
+#define KIRA_METAL_ACCESS_ALL_MASK     0x3FU
+
+/* Vulkan VK_PIPELINE_STAGE_2_* bitmasks */
+#define KIRA_VK_STAGE2_NONE            0ULL
+#define KIRA_VK_STAGE2_VERTEX_SHADER   (1ULL << 3)
+#define KIRA_VK_STAGE2_FRAGMENT_SHADER (1ULL << 7)
+#define KIRA_VK_STAGE2_COLOR_ATTACH    (1ULL << 10)
+#define KIRA_VK_STAGE2_COMPUTE_SHADER  (1ULL << 11)
+#define KIRA_VK_STAGE2_COPY            (1ULL << 32)
+#define KIRA_VK_STAGE2_ACCEL_BUILD     (1ULL << 25)
+
+/* Vulkan VK_ACCESS_2_* bitmasks */
+#define KIRA_VK_ACCESS2_NONE           0ULL
+#define KIRA_VK_ACCESS2_SHADER_READ    (1ULL << 5)
+#define KIRA_VK_ACCESS2_SHADER_WRITE   (1ULL << 6)
+#define KIRA_VK_ACCESS2_COLOR_WRITE    (1ULL << 8)
+#define KIRA_VK_ACCESS2_TRANSFER_READ  (1ULL << 11)
+#define KIRA_VK_ACCESS2_TRANSFER_WRITE (1ULL << 12)
+#define KIRA_VK_ACCESS2_SAMPLED_READ   (1ULL << 32)
+
+/* Translated Vulkan sync2 memory barrier */
+typedef struct {
+    uint64_t src_stage_mask;
+    uint64_t src_access_mask;
+    uint64_t dst_stage_mask;
+    uint64_t dst_access_mask;
+} kira_metal_vk_barrier_t;
+
+/* Mesa llvmpipe virtual PCI vendor ID */
+#define KIRA_GPU_VENDOR_LLVMPIPE       0x10005U
+
+/* Deterministic L1 (FNV-1a) / L2 (256-bit SHA-like) shader cache key */
+typedef struct {
+    kira_shader_api_t api;                  /* KIRA_SHADER_API_METAL_VK */
+    uint64_t          l1_fnv1a;             /* Fast 64-bit FNV-1a L1 lookup key */
+    uint64_t          l2_digest[4];         /* 256-bit deterministic L2 key */
+    bool              llvmpipe_gl_fallback; /* True on software renderer (llvmpipe/lavapipe) */
+} kira_metal_vk_cache_key_t;
+
+/* .metallib header & function-list demuxer */
+int kira_metal_mtlb_parse(const uint8_t *buf,
+                          size_t buf_len,
+                          kira_metal_mtlb_t *out_lib);
+
+/* AIR-to-SPIR-V descriptor layout mapper (Sets 0..3) */
+int kira_metal_vk_map_descriptors(const kira_metal_binding_t *in_bindings,
+                                  size_t count,
+                                  kira_metal_vk_layout_t *out_layout);
+
+/* Metal stage/access -> Vulkan sync2 barrier translator */
+int kira_metal_vk_translate_barrier(uint32_t src_metal_stages,
+                                    uint32_t src_metal_access,
+                                    uint32_t dst_metal_stages,
+                                    uint32_t dst_metal_access,
+                                    kira_metal_vk_barrier_t *out_barrier);
+
+/* Software renderer detection (llvmpipe / lavapipe / softpipe / swiftshader) */
+bool kira_metal_vk_is_software_renderer(uint32_t vendor_id, const char *driver_name);
+
+/* Deterministic FNV-1a (L1) + SHA-like 256-bit (L2) shader cache key derivation */
+int kira_metal_vk_derive_cache_key(const kira_metal_fn_entry_t *fn,
+                                   const kira_metal_vk_layout_t *layout,
+                                   uint32_t vendor_id,
+                                   uint32_t driver_version,
+                                   const char *driver_name,
+                                   kira_metal_vk_cache_key_t *out_key);
+
+/* =========================================================================
+ * Module A: Staged MTLResidencySet & Parent-Heap Propagation (0 B .bss)
+ * ========================================================================= */
+#define KIRA_METAL_MAX_RESIDENCY_ALLOCS 64U
+
+typedef enum {
+    KIRA_METAL_ALLOC_BUFFER  = 0,
+    KIRA_METAL_ALLOC_TEXTURE = 1,
+    KIRA_METAL_ALLOC_HEAP    = 2,
+    KIRA_METAL_ALLOC_SPARSE  = 3
+} kira_metal_alloc_kind_t;
+
+typedef enum {
+    KIRA_METAL_RES_OP_COMMITTED      = 0,
+    KIRA_METAL_RES_OP_PENDING_ADD    = 1,
+    KIRA_METAL_RES_OP_PENDING_REMOVE = 2
+} kira_metal_res_op_t;
+
+typedef struct {
+    uint64_t                gpu_res_id;
+    uint64_t                heap_id;
+    kira_metal_alloc_kind_t kind;
+    uint8_t                 staged_op;
+} kira_metal_residency_entry_t;
+
+typedef struct {
+    uint64_t                     commit_gen;
+    uint32_t                     entry_count;
+    bool                         resident;
+    kira_metal_residency_entry_t entries[KIRA_METAL_MAX_RESIDENCY_ALLOCS];
+} kira_metal_residency_set_t;
+
+int  kira_metal_residency_init(kira_metal_residency_set_t *set);
+int  kira_metal_residency_stage_add(kira_metal_residency_set_t *set,
+                                    uint64_t gpu_res_id,
+                                    uint64_t heap_id,
+                                    kira_metal_alloc_kind_t kind);
+int  kira_metal_residency_stage_remove(kira_metal_residency_set_t *set,
+                                       uint64_t gpu_res_id);
+int  kira_metal_residency_commit(kira_metal_residency_set_t *set,
+                                 bool request_resident);
+bool kira_metal_residency_contains(const kira_metal_residency_set_t *set,
+                                   uint64_t gpu_res_id,
+                                   uint64_t heap_id);
+
+/* =========================================================================
+ * Module B: MTLEvent/MTLSharedEvent <-> VK_KHR_timeline_semaphore &
+ *           Metal 4 Untracked Barrier Validator
+ * ========================================================================= */
+typedef struct {
+    uint32_t sem_id;        /* Handle in kira_vksync_sem_pool_t */
+    uint64_t value;         /* Monotonic 64-bit counter (> 0 for signal) */
+    uint32_t metal_stages;  /* KIRA_METAL_STAGE_* */
+    bool     is_shared_cpu; /* Host-visible shared event flag */
+} kira_metal_event_op_t;
+
+typedef struct {
+    kira_metal_vk_barrier_t barrier;
+    kira_vksync_layout_t    old_layout;
+    kira_vksync_layout_t    new_layout;
+    bool                    is_image;
+} kira_metal_vk_untracked_barrier_t;
+
+int kira_metal_vk_encode_event_signal(kira_vksync_sem_pool_t *pool,
+                                      const kira_metal_event_op_t *op,
+                                      kira_vksync_stage2_t *out_stage2);
+int kira_metal_vk_encode_event_wait(const kira_vksync_sem_pool_t *pool,
+                                    const kira_metal_event_op_t *op,
+                                    kira_vksync_stage2_t *out_stage2,
+                                    bool *out_already_signaled);
+int kira_metal_vk_translate_untracked_barrier(
+        uint32_t src_metal_stages, uint32_t src_metal_access,
+        uint32_t dst_metal_stages, uint32_t dst_metal_access,
+        bool is_image,
+        kira_vksync_layout_t old_layout,
+        kira_vksync_layout_t new_layout,
+        kira_metal_vk_untracked_barrier_t *out_barrier);
+
+/* =========================================================================
+ * Module C: VK_KHR_dynamic_rendering Validator & ProMotion VRR Present Pace
+ * ========================================================================= */
+#define KIRA_METAL_MAX_COLOR_ATTACHMENTS 8U
+#define KIRA_METAL_MAX_PRESENT_DAMAGE    8U
+#define KIRA_METAL_VRR_MIN_NS            8333333ULL   /* 120 Hz */
+#define KIRA_METAL_VRR_MAX_NS            100000000ULL /* 10 Hz */
+
+#define KIRA_METAL_DYN_RENDER_SUSPENDING (1U << 0) /* VK_RENDERING_SUSPENDING_BIT */
+#define KIRA_METAL_DYN_RENDER_RESUMING   (1U << 1) /* VK_RENDERING_RESUMING_BIT */
+#define KIRA_METAL_DYN_RENDER_FLAG_MASK  0x03U
+
+typedef enum {
+    KIRA_METAL_LOAD_DONT_CARE = 0,
+    KIRA_METAL_LOAD_LOAD      = 1,
+    KIRA_METAL_LOAD_CLEAR     = 2
+} kira_metal_load_op_t;
+
+typedef enum {
+    KIRA_METAL_STORE_DONT_CARE = 0,
+    KIRA_METAL_STORE_STORE     = 1
+} kira_metal_store_op_t;
+
+typedef struct {
+    uint32_t              color_count; /* 0..8 */
+    uint8_t               logical_to_physical[KIRA_METAL_MAX_COLOR_ATTACHMENTS];
+    kira_metal_load_op_t  color_load_ops[KIRA_METAL_MAX_COLOR_ATTACHMENTS];
+    kira_metal_store_op_t color_store_ops[KIRA_METAL_MAX_COLOR_ATTACHMENTS];
+    bool                  has_depth;
+    bool                  has_stencil;
+    uint32_t              rendering_flags; /* KIRA_METAL_DYN_RENDER_* */
+    uint32_t              render_width;
+    uint32_t              render_height;
+} kira_metal_dyn_render_t;
+
+typedef struct {
+    uint64_t           target_present_ns;
+    uint64_t           min_frame_duration_ns;
+    int32_t            viewport_w;
+    int32_t            viewport_h;
+    uint32_t           damage_count;
+    kira_damage_rect_t damage_rects[KIRA_METAL_MAX_PRESENT_DAMAGE];
+    bool               vrr_enabled;
+    bool               full_surface_damage;
+} kira_metal_present_pace_t;
+
+int kira_metal_vk_validate_dyn_render(const kira_metal_dyn_render_t *rp);
+int kira_metal_present_pace_init(kira_metal_present_pace_t *pace,
+                                 int32_t viewport_w,
+                                 int32_t viewport_h,
+                                 uint64_t target_present_ns,
+                                 uint64_t min_frame_duration_ns,
+                                 bool vrr_enabled);
+int kira_metal_present_pace_add_damage(kira_metal_present_pace_t *pace,
+                                       kira_damage_rect_t rect);
+
+/* Module self-test: returns 0 on pass, non-zero on failure */
+int kira_metal_vk_selftest(void);
+
+/*
+ * Kira-Metal4-ShaderCache
+ * Content-addressed precompiled SPIR-V / Fossilize pipeline cache with
+ * atomic flock + O_NOFOLLOW .tmp + fsync + rename persistence.
+ */
+#define KIRA_W47_METAL4_CACHE_MAGIC     0x4B4D3443u /* "KM4C" */
+#define KIRA_W47_METAL4_CACHE_VERSION   1u
+#define KIRA_W47_METAL4_SPIRV_MAGIC     0x07230203u
+#define KIRA_W47_METAL4_CACHE_MAX_BYTES (1024u * 1024u) /* 1 MiB */
+#define KIRA_W47_METAL4_CACHE_MAX_WORDS (KIRA_W47_METAL4_CACHE_MAX_BYTES / sizeof(uint32_t))
+
+typedef struct kira_w47_metal4_cache_header {
+    uint32_t magic;        /* KIRA_W47_METAL4_CACHE_MAGIC ("KM4C") */
+    uint32_t version;      /* KIRA_W47_METAL4_CACHE_VERSION (1) */
+    uint32_t spirv_len;    /* Byte length of SPIR-V payload */
+    uint8_t  key_hash[32]; /* 256-bit content-addressed pipeline digest */
+    uint32_t crc32;        /* IEEE 802.3 CRC-32 of SPIR-V payload */
+} kira_w47_metal4_cache_header_t;
+
+typedef struct kira_w47_metal4_cache_entry {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t pipeline_key;
+    uint32_t spirv_words;
+    uint32_t payload_crc;
+} kira_w47_metal4_cache_entry_t;
+
+/* Deterministic 64-bit FNV-1a content address for MSL/SPIR-V + pipeline flags */
+uint64_t kira_w47_metal4_pipeline_key(const void *msl_or_spirv,
+                                      size_t len,
+                                      uint32_t pipeline_flags);
+
+/* Atomic flock + O_NOFOLLOW .tmp + fsync + rename SPIR-V cache store */
+int kira_w47_metal4_cache_store(const char *cache_dir,
+                                uint64_t key,
+                                const uint32_t *spirv,
+                                size_t word_count);
+
+/* Warm SPIR-V cache loader verifying magic, key, SPIR-V header, and CRC-32 */
+int kira_w47_metal4_cache_load(const char *cache_dir,
+                               uint64_t key,
+                               uint32_t *out_spirv,
+                               size_t max_words,
+                               size_t *out_words);
+
+/* Self-test: store -> warm load, corruption rejection, invalid SPIR-V rejection */
+int kira_w47_metal4_cache_selftest(void);
+
+/* Metal-to-Vulkan pipeline descriptor & compute threadgroup validation */
+#define KIRA_METAL_VK_MAX_PUSH_CONST_BYTES 128U
+#define KIRA_METAL_VK_MAX_TG_INVOCATIONS   1024U
+typedef struct {
+    uint32_t                      stage_mask;
+    uint32_t                      push_constant_bytes;
+    uint32_t                      threadgroup_x, threadgroup_y, threadgroup_z;
+    const kira_metal_vk_layout_t *layout;
+} kira_metal_vk_pipeline_desc_t;
+int kira_metal_vk_validate_pipeline(const kira_metal_vk_pipeline_desc_t *desc,
+                                    uint32_t *out_tg_invocations);
+int kira_metal_vk_pipeline_selftest(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KIRA_METAL_VK_H */

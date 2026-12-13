@@ -1,0 +1,1270 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "kira_shader.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define KIRA_BUCKET_EMPTY     (-1)
+#define KIRA_BUCKET_TOMBSTONE (-2)
+
+#define KIRA_INDEX_HEADER_SIZE 64u
+#define KIRA_INDEX_RECORD_SIZE 384u
+
+struct kira_shader_node {
+    kira_shader_entry_t entry;
+    int32_t             prev;
+    int32_t             next;
+    int32_t             free_next;
+    bool                in_use;
+};
+
+/* ---------- Pure C11 string, validation & little-endian helpers ---------- */
+
+static bool is_valid_shader_api(kira_shader_api_t api);
+
+static size_t bounded_strlen(const char *s, size_t max_len) {
+    size_t n = 0u;
+    if (!s) {
+        return 0u;
+    }
+    while (n < max_len && s[n] != '\0') {
+        ++n;
+    }
+    return n;
+}
+
+/* Reject "..", leading '-', and ASCII control chars in driver_tag cache keys.
+ * Empty string "" is permitted (normalized default when driver_tag is NULL). */
+static bool is_safe_driver_tag(const char *tag) {
+    if (!tag) {
+        return false;
+    }
+    size_t n = bounded_strlen(tag, KIRA_SHADER_TAG_MAX);
+    if (n == 0u) {
+        return true;
+    }
+    if (tag[0] == '-') {
+        return false;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char c = (unsigned char)tag[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return false;
+        }
+        if (c == '.' && (i + 1u) < n && tag[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Reject NULL/empty, "..", leading '-', and ASCII control chars in file paths. */
+static bool is_safe_cache_path(const char *path) {
+    if (!path || path[0] == '\0' || path[0] == '-') {
+        return false;
+    }
+    for (size_t i = 0u; path[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return false;
+        }
+        if (c == '.' && path[i + 1u] == '.') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int read_exact_fd(int fd, uint8_t *buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = read(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static void put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static void put_u64_le(uint8_t *p, uint64_t v) {
+    p[0] = (uint8_t)(v & 0xffu);
+    p[1] = (uint8_t)((v >> 8) & 0xffu);
+    p[2] = (uint8_t)((v >> 16) & 0xffu);
+    p[3] = (uint8_t)((v >> 24) & 0xffu);
+    p[4] = (uint8_t)((v >> 32) & 0xffu);
+    p[5] = (uint8_t)((v >> 40) & 0xffu);
+    p[6] = (uint8_t)((v >> 48) & 0xffu);
+    p[7] = (uint8_t)((v >> 56) & 0xffu);
+}
+
+static uint32_t get_u32_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint64_t get_u64_le(const uint8_t *p) {
+    return ((uint64_t)p[0]) |
+           ((uint64_t)p[1] << 8) |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+/* ---------- Hashing & CRC32 ---------- */
+
+uint64_t kira_shader_hash_fnv1a64(const void *data, size_t len) {
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    if (!bytes) {
+        return h;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+uint32_t kira_shader_crc32(const void *data, size_t len) {
+    const uint8_t *bytes = (const uint8_t *)data;
+    uint32_t crc = 0xffffffffu;
+    if (!bytes) {
+        return 0u;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint32_t)bytes[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0xedb88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+/* ---------- Key utilities ---------- */
+
+void kira_shader_make_key(kira_shader_key_t *out,
+                          uint64_t pipeline_hash,
+                          uint32_t vendor_id,
+                          uint32_t driver_version,
+                          const char *driver_tag) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->pipeline_hash = pipeline_hash;
+    out->vendor_id = vendor_id;
+    out->driver_version = driver_version;
+    if (driver_tag) {
+        size_t n = bounded_strlen(driver_tag, KIRA_SHADER_TAG_MAX - 1u);
+        memcpy(out->driver_tag, driver_tag, n);
+        out->driver_tag[n] = '\0';
+    }
+}
+
+const char *kira_shader_api_str(kira_shader_api_t api) {
+    switch (api) {
+        case KIRA_SHADER_API_VULKAN:      return "Vulkan";
+        case KIRA_SHADER_API_DXVK_D3D9:   return "DXVK-D3D9";
+        case KIRA_SHADER_API_DXVK_D3D11:  return "DXVK-D3D11";
+        case KIRA_SHADER_API_VKD3D_D3D12: return "VKD3D-D3D12";
+        case KIRA_SHADER_API_ANDROID_VK:  return "Android-Vulkan";
+        case KIRA_SHADER_API_METAL_VK:    return "Metal-Vulkan";
+        case KIRA_SHADER_API_ZINK_GL:     return "Zink-GL";
+        default:                          return "Unknown";
+    }
+}
+
+static uint64_t hash_key(const kira_shader_key_t *key) {
+    uint64_t h = key->pipeline_hash;
+    h ^= ((uint64_t)key->vendor_id << 32) | (uint64_t)key->driver_version;
+    h *= 1099511628211ULL;
+    size_t tag_len = bounded_strlen(key->driver_tag, KIRA_SHADER_TAG_MAX);
+    for (size_t i = 0; i < tag_len; ++i) {
+        h ^= (uint64_t)(uint8_t)key->driver_tag[i];
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h;
+}
+
+static bool keys_equal(const kira_shader_key_t *a, const kira_shader_key_t *b) {
+    if (a->pipeline_hash != b->pipeline_hash ||
+        a->vendor_id != b->vendor_id ||
+        a->driver_version != b->driver_version) {
+        return false;
+    }
+    return strncmp(a->driver_tag, b->driver_tag, KIRA_SHADER_TAG_MAX) == 0;
+}
+
+static size_t next_pow2(size_t v) {
+    size_t p = 16u;
+    while (p < v && p <= (SIZE_MAX >> 1)) {
+        p <<= 1;
+    }
+    return p;
+}
+
+/* ---------- Intrusive LRU list operations ---------- */
+
+static void lru_unlink(kira_shader_cache_t *cache, int32_t idx) {
+    kira_shader_node_t *n = &cache->nodes[idx];
+    if (n->prev != -1) {
+        cache->nodes[n->prev].next = n->next;
+    } else {
+        cache->lru_head = n->next;
+    }
+    if (n->next != -1) {
+        cache->nodes[n->next].prev = n->prev;
+    } else {
+        cache->lru_tail = n->prev;
+    }
+    n->prev = -1;
+    n->next = -1;
+}
+
+static void lru_push_front(kira_shader_cache_t *cache, int32_t idx) {
+    kira_shader_node_t *n = &cache->nodes[idx];
+    n->prev = -1;
+    n->next = cache->lru_head;
+    if (cache->lru_head != -1) {
+        cache->nodes[cache->lru_head].prev = idx;
+    } else {
+        cache->lru_tail = idx;
+    }
+    cache->lru_head = idx;
+}
+
+static void lru_promote(kira_shader_cache_t *cache, int32_t idx) {
+    if (cache->lru_head == idx) {
+        return;
+    }
+    lru_unlink(cache, idx);
+    lru_push_front(cache, idx);
+}
+
+/* ---------- Open-addressing hash table operations ---------- */
+
+static void rehash_table(kira_shader_cache_t *cache) {
+    for (size_t i = 0; i < cache->bucket_count; ++i) {
+        cache->buckets[i] = KIRA_BUCKET_EMPTY;
+    }
+    cache->tombstones = 0u;
+    size_t mask = cache->bucket_count - 1u;
+
+    for (int32_t idx = cache->lru_head; idx != -1; idx = cache->nodes[idx].next) {
+        size_t pos = (size_t)(hash_key(&cache->nodes[idx].entry.key) & mask);
+        while (cache->buckets[pos] != KIRA_BUCKET_EMPTY) {
+            pos = (pos + 1u) & mask;
+        }
+        cache->buckets[pos] = idx;
+    }
+}
+
+static int32_t find_bucket(const kira_shader_cache_t *cache,
+                           const kira_shader_key_t *key,
+                           size_t *out_bucket) {
+    size_t mask = cache->bucket_count - 1u;
+    size_t pos = (size_t)(hash_key(key) & mask);
+
+    for (size_t probe = 0; probe < cache->bucket_count; ++probe) {
+        int32_t slot = cache->buckets[pos];
+        if (slot == KIRA_BUCKET_EMPTY) {
+            return -1;
+        }
+        if (slot != KIRA_BUCKET_TOMBSTONE &&
+            keys_equal(&cache->nodes[slot].entry.key, key)) {
+            if (out_bucket) {
+                *out_bucket = pos;
+            }
+            return slot;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    return -1;
+}
+
+static void insert_bucket(kira_shader_cache_t *cache,
+                          const kira_shader_key_t *key,
+                          int32_t node_idx) {
+    if (cache->tombstones > cache->bucket_count / 4u) {
+        rehash_table(cache);
+    }
+    size_t mask = cache->bucket_count - 1u;
+    size_t pos = (size_t)(hash_key(key) & mask);
+    size_t first_tomb = cache->bucket_count;
+
+    for (size_t probe = 0; probe < cache->bucket_count; ++probe) {
+        int32_t slot = cache->buckets[pos];
+        if (slot == KIRA_BUCKET_EMPTY) {
+            size_t target = (first_tomb < cache->bucket_count) ? first_tomb : pos;
+            if (target == first_tomb) {
+                cache->tombstones--;
+            }
+            cache->buckets[target] = node_idx;
+            return;
+        }
+        if (slot == KIRA_BUCKET_TOMBSTONE && first_tomb == cache->bucket_count) {
+            first_tomb = pos;
+        }
+        pos = (pos + 1u) & mask;
+    }
+    if (first_tomb < cache->bucket_count) {
+        cache->tombstones--;
+        cache->buckets[first_tomb] = node_idx;
+    }
+}
+
+static void release_node(kira_shader_cache_t *cache, int32_t idx, size_t bucket_pos) {
+    kira_shader_node_t *n = &cache->nodes[idx];
+    cache->buckets[bucket_pos] = KIRA_BUCKET_TOMBSTONE;
+    cache->tombstones++;
+
+    lru_unlink(cache, idx);
+    if (cache->total_blob_bytes >= n->entry.blob_size) {
+        cache->total_blob_bytes -= n->entry.blob_size;
+    } else {
+        cache->total_blob_bytes = 0u;
+    }
+    cache->count--;
+
+    n->in_use = false;
+    n->free_next = cache->free_head;
+    cache->free_head = idx;
+}
+
+static bool evict_lru_tail(kira_shader_cache_t *cache, int32_t protected_idx) {
+    int32_t victim = cache->lru_tail;
+    if (victim == protected_idx) {
+        victim = cache->nodes[victim].prev;
+    }
+    if (victim == -1) {
+        return false;
+    }
+    size_t bucket_pos = 0u;
+    int32_t found = find_bucket(cache, &cache->nodes[victim].entry.key, &bucket_pos);
+    if (found != victim) {
+        return false;
+    }
+    release_node(cache, victim, bucket_pos);
+    cache->stats.evictions++;
+    return true;
+}
+
+static int32_t alloc_node(kira_shader_cache_t *cache) {
+    if (cache->free_head == -1) {
+        return -1;
+    }
+    int32_t idx = cache->free_head;
+    cache->free_head = cache->nodes[idx].free_next;
+    cache->nodes[idx].free_next = -1;
+    cache->nodes[idx].prev = -1;
+    cache->nodes[idx].next = -1;
+    cache->nodes[idx].in_use = true;
+    return idx;
+}
+
+/* ---------- Lifecycle API ---------- */
+
+static void reset_pools(kira_shader_cache_t *cache) {
+    for (size_t i = 0; i < cache->capacity; ++i) {
+        memset(&cache->nodes[i], 0, sizeof(cache->nodes[i]));
+        cache->nodes[i].prev = -1;
+        cache->nodes[i].next = -1;
+        cache->nodes[i].free_next = (i + 1u < cache->capacity) ? (int32_t)(i + 1u) : -1;
+        cache->nodes[i].in_use = false;
+    }
+    for (size_t i = 0; i < cache->bucket_count; ++i) {
+        cache->buckets[i] = KIRA_BUCKET_EMPTY;
+    }
+    cache->tombstones = 0u;
+    cache->count = 0u;
+    cache->total_blob_bytes = 0u;
+    cache->lru_head = -1;
+    cache->lru_tail = -1;
+    cache->free_head = (cache->capacity > 0u) ? 0 : -1;
+    cache->access_seq = 0u;
+    memset(&cache->stats, 0, sizeof(cache->stats));
+}
+
+static uint64_t clamp_max_bytes(uint64_t max_bytes) {
+    if (max_bytes == 0u || max_bytes > KIRA_SHADER_REPLAY_MAX_BYTES) {
+        return KIRA_SHADER_REPLAY_MAX_BYTES;
+    }
+    return max_bytes;
+}
+
+int kira_shader_validate_spirv_hdr(const uint8_t *buf, size_t len) {
+    if (!buf) {
+        return -1;
+    }
+    if (len < 20u) {
+        return -2;
+    }
+    if ((len % 4u) != 0u) {
+        return -3;
+    }
+    if (get_u32_le(buf) != 0x07230203u) {
+        return -4;
+    }
+    return 0;
+}
+
+uint64_t kira_shader_bytes_to_evict(uint64_t current_bytes,
+                                    uint64_t incoming_bytes,
+                                    uint64_t cap_bytes) {
+    uint64_t effective_cap = cap_bytes;
+    if (effective_cap == 0u || effective_cap > KIRA_SHADER_MAX_CACHE_BYTES) {
+        effective_cap = KIRA_SHADER_MAX_CACHE_BYTES;
+    }
+
+    if (current_bytes >= effective_cap) {
+        uint64_t excess = current_bytes - effective_cap;
+        if (incoming_bytes > UINT64_MAX - excess) {
+            return UINT64_MAX;
+        }
+        return excess + incoming_bytes;
+    }
+
+    uint64_t headroom = effective_cap - current_bytes;
+    if (incoming_bytes <= headroom) {
+        return 0u;
+    }
+    return incoming_bytes - headroom;
+}
+
+int kira_shader_replay_policy_validate(const kira_shader_replay_policy_t *policy) {
+    if (!policy) {
+        return -1;
+    }
+    if (policy->cgroup_memory_max == 0u ||
+        policy->cgroup_memory_max > KIRA_SHADER_REPLAY_MAX_BYTES) {
+        return -2;
+    }
+    if (policy->worker_timeout_ms == 0u ||
+        policy->worker_timeout_ms > 60000U) {
+        return -3;
+    }
+    if (policy->max_workers == 0u ||
+        policy->max_workers > 16U) {
+        return -4;
+    }
+    return 0;
+}
+
+int kira_shader_cache_init(kira_shader_cache_t *cache,
+                           size_t capacity,
+                           uint64_t max_bytes) {
+    if (!cache) {
+        return -1;
+    }
+    if (capacity == 0u) {
+        capacity = KIRA_SHADER_DEFAULT_CAP;
+    }
+    if (capacity > KIRA_SHADER_MAX_CAP) {
+        return -2;
+    }
+
+    memset(cache, 0, sizeof(*cache));
+    size_t bcount = next_pow2(capacity * 2u);
+
+    kira_shader_node_t *nodes = (kira_shader_node_t *)calloc(capacity, sizeof(*nodes));
+    int32_t *buckets = (int32_t *)malloc(bcount * sizeof(*buckets));
+    if (!nodes || !buckets) {
+        free(nodes);
+        free(buckets);
+        return -3;
+    }
+
+    cache->nodes = nodes;
+    cache->buckets = buckets;
+    cache->bucket_count = bcount;
+    cache->capacity = capacity;
+    cache->max_bytes = clamp_max_bytes(max_bytes);
+    reset_pools(cache);
+    cache->initialized = true;
+    return 0;
+}
+
+void kira_shader_cache_destroy(kira_shader_cache_t *cache) {
+    if (!cache) {
+        return;
+    }
+    free(cache->nodes);
+    free(cache->buckets);
+    memset(cache, 0, sizeof(*cache));
+}
+
+void kira_shader_cache_clear(kira_shader_cache_t *cache) {
+    if (!cache || !cache->initialized) {
+        return;
+    }
+    reset_pools(cache);
+}
+
+/* ---------- Core Cache Operations ---------- */
+
+int kira_shader_cache_put(kira_shader_cache_t *cache,
+                          const kira_shader_entry_t *entry) {
+    if (!cache || !cache->initialized || !entry) {
+        return -1;
+    }
+    if (cache->max_bytes > 0u && (uint64_t)entry->blob_size > cache->max_bytes) {
+        return -2;
+    }
+
+    kira_shader_entry_t normalized;
+    memset(&normalized, 0, sizeof(normalized));
+    normalized = *entry;
+    normalized.key.driver_tag[KIRA_SHADER_TAG_MAX - 1u] = '\0';
+    normalized.label[KIRA_SHADER_LABEL_MAX - 1u] = '\0';
+
+    if (!is_safe_driver_tag(normalized.key.driver_tag) ||
+        !is_valid_shader_api(normalized.api)) {
+        return -1;
+    }
+
+    size_t bucket_pos = 0u;
+    int32_t existing = find_bucket(cache, &normalized.key, &bucket_pos);
+    if (existing != -1) {
+        uint32_t old_size = cache->nodes[existing].entry.blob_size;
+        uint64_t old_hits = cache->nodes[existing].entry.hit_count;
+        if (cache->total_blob_bytes >= old_size) {
+            cache->total_blob_bytes -= old_size;
+        } else {
+            cache->total_blob_bytes = 0u;
+        }
+        cache->total_blob_bytes += normalized.blob_size;
+
+        normalized.hit_count = (entry->hit_count > 0u) ? entry->hit_count : old_hits;
+        normalized.last_access_seq = ++cache->access_seq;
+        cache->nodes[existing].entry = normalized;
+        lru_promote(cache, existing);
+        cache->stats.updates++;
+
+        if (cache->max_bytes > 0u) {
+            while (cache->total_blob_bytes > cache->max_bytes) {
+                if (!evict_lru_tail(cache, existing)) {
+                    break;
+                }
+            }
+        }
+        return 0;
+    }
+
+    while (cache->count >= cache->capacity ||
+           (cache->max_bytes > 0u &&
+            (cache->total_blob_bytes > cache->max_bytes ||
+             (uint64_t)normalized.blob_size > cache->max_bytes - cache->total_blob_bytes))) {
+        if (!evict_lru_tail(cache, -1)) {
+            return -2;
+        }
+    }
+
+    int32_t idx = alloc_node(cache);
+    if (idx == -1) {
+        return -3;
+    }
+
+    normalized.last_access_seq = ++cache->access_seq;
+    cache->nodes[idx].entry = normalized;
+    lru_push_front(cache, idx);
+    insert_bucket(cache, &normalized.key, idx);
+    cache->count++;
+    cache->total_blob_bytes += normalized.blob_size;
+    cache->stats.inserts++;
+    return 0;
+}
+
+int kira_shader_cache_get(kira_shader_cache_t *cache,
+                          const kira_shader_key_t *key,
+                          kira_shader_entry_t *out) {
+    if (!cache || !cache->initialized || !key || !is_safe_driver_tag(key->driver_tag)) {
+        return -1;
+    }
+
+    cache->stats.lookups++;
+    int32_t idx = find_bucket(cache, key, NULL);
+    if (idx == -1) {
+        cache->stats.misses++;
+        return 0;
+    }
+
+    cache->stats.hits++;
+    cache->nodes[idx].entry.hit_count++;
+    cache->nodes[idx].entry.last_access_seq = ++cache->access_seq;
+    lru_promote(cache, idx);
+
+    if (out) {
+        *out = cache->nodes[idx].entry;
+    }
+    return 1;
+}
+
+int kira_shader_cache_peek(const kira_shader_cache_t *cache,
+                           const kira_shader_key_t *key,
+                           kira_shader_entry_t *out) {
+    if (!cache || !cache->initialized || !key || !is_safe_driver_tag(key->driver_tag)) {
+        return -1;
+    }
+
+    int32_t idx = find_bucket(cache, key, NULL);
+    if (idx == -1) {
+        return 0;
+    }
+    if (out) {
+        *out = cache->nodes[idx].entry;
+    }
+    return 1;
+}
+
+int kira_shader_cache_remove(kira_shader_cache_t *cache,
+                             const kira_shader_key_t *key) {
+    if (!cache || !cache->initialized || !key || !is_safe_driver_tag(key->driver_tag)) {
+        return -1;
+    }
+
+    size_t bucket_pos = 0u;
+    int32_t idx = find_bucket(cache, key, &bucket_pos);
+    if (idx == -1) {
+        return 0;
+    }
+    release_node(cache, idx, bucket_pos);
+    cache->stats.invalidations++;
+    return 1;
+}
+
+size_t kira_shader_cache_invalidate_driver(kira_shader_cache_t *cache,
+                                           uint32_t vendor_id,
+                                           const char *driver_tag) {
+    if (!cache || !cache->initialized) {
+        return 0u;
+    }
+    if (driver_tag != NULL && !is_safe_driver_tag(driver_tag)) {
+        return 0u;
+    }
+
+    size_t removed = 0u;
+    int32_t cur = cache->lru_head;
+    while (cur != -1) {
+        int32_t next = cache->nodes[cur].next;
+        const kira_shader_key_t *k = &cache->nodes[cur].entry.key;
+        bool vendor_match = (vendor_id == 0u) || (k->vendor_id == vendor_id);
+        bool tag_match = (driver_tag == NULL) ||
+                         (strncmp(k->driver_tag, driver_tag, KIRA_SHADER_TAG_MAX) == 0);
+        if (vendor_match && tag_match) {
+            size_t bucket_pos = 0u;
+            if (find_bucket(cache, k, &bucket_pos) == cur) {
+                release_node(cache, cur, bucket_pos);
+                cache->stats.invalidations++;
+                removed++;
+            }
+        }
+        cur = next;
+    }
+    return removed;
+}
+
+void kira_shader_cache_get_stats(const kira_shader_cache_t *cache,
+                                 kira_shader_stats_t *out) {
+    if (!out) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!cache || !cache->initialized) {
+        return;
+    }
+    *out = cache->stats;
+    out->total_blob_bytes = cache->total_blob_bytes;
+    out->max_bytes = cache->max_bytes;
+    out->count = cache->count;
+    out->capacity = cache->capacity;
+}
+
+double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache) {
+    if (!cache || !cache->initialized || cache->stats.lookups == 0u) {
+        return 0.0;
+    }
+    return (double)cache->stats.hits / (double)cache->stats.lookups;
+}
+
+/* ---------- Binary Disk Index Persistence ---------- */
+
+static void serialize_entry(uint8_t *dst, const kira_shader_entry_t *e) {
+    memset(dst, 0, KIRA_INDEX_RECORD_SIZE);
+    put_u64_le(dst + 0u,  e->key.pipeline_hash);
+    put_u32_le(dst + 8u,  e->key.vendor_id);
+    put_u32_le(dst + 12u, e->key.driver_version);
+    put_u32_le(dst + 16u, (uint32_t)e->api);
+    put_u32_le(dst + 20u, e->stage_mask);
+    put_u64_le(dst + 24u, e->blob_offset);
+    put_u32_le(dst + 32u, e->blob_size);
+    put_u32_le(dst + 36u, e->blob_crc32);
+    put_u64_le(dst + 40u, e->hit_count);
+    put_u64_le(dst + 48u, e->last_access_seq);
+    put_u64_le(dst + 56u, e->created_epoch);
+
+    size_t tag_len = bounded_strlen(e->key.driver_tag, KIRA_SHADER_TAG_MAX - 1u);
+    memcpy(dst + 64u, e->key.driver_tag, tag_len);
+
+    size_t lbl_len = bounded_strlen(e->label, KIRA_SHADER_LABEL_MAX - 1u);
+    memcpy(dst + 128u, e->label, lbl_len);
+}
+
+static void deserialize_entry(const uint8_t *src, kira_shader_entry_t *e) {
+    memset(e, 0, sizeof(*e));
+    e->key.pipeline_hash  = get_u64_le(src + 0u);
+    e->key.vendor_id      = get_u32_le(src + 8u);
+    e->key.driver_version = get_u32_le(src + 12u);
+    e->api                = (kira_shader_api_t)get_u32_le(src + 16u);
+    e->stage_mask         = get_u32_le(src + 20u);
+    e->blob_offset        = get_u64_le(src + 24u);
+    e->blob_size          = get_u32_le(src + 32u);
+    e->blob_crc32         = get_u32_le(src + 36u);
+    e->hit_count          = get_u64_le(src + 40u);
+    e->last_access_seq    = get_u64_le(src + 48u);
+    e->created_epoch      = get_u64_le(src + 56u);
+
+    memcpy(e->key.driver_tag, src + 64u, KIRA_SHADER_TAG_MAX - 1u);
+    e->key.driver_tag[KIRA_SHADER_TAG_MAX - 1u] = '\0';
+
+    memcpy(e->label, src + 128u, KIRA_SHADER_LABEL_MAX - 1u);
+    e->label[KIRA_SHADER_LABEL_MAX - 1u] = '\0';
+}
+
+int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
+    if (!cache || !cache->initialized || !is_safe_cache_path(path)) {
+        return -1;
+    }
+
+    size_t payload_bytes = cache->count * KIRA_INDEX_RECORD_SIZE;
+    uint8_t *payload = NULL;
+    if (payload_bytes > 0u) {
+        payload = (uint8_t *)malloc(payload_bytes);
+        if (!payload) {
+            return -2;
+        }
+        size_t i = 0u;
+        for (int32_t cur = cache->lru_head; cur != -1; cur = cache->nodes[cur].next) {
+            if (i >= cache->count) {
+                free(payload);
+                return -3;
+            }
+            serialize_entry(payload + (i * KIRA_INDEX_RECORD_SIZE),
+                            &cache->nodes[cur].entry);
+            i++;
+        }
+        if (i != cache->count) {
+            free(payload);
+            return -3;
+        }
+    }
+
+    uint32_t crc = (payload_bytes > 0u) ? kira_shader_crc32(payload, payload_bytes) : 0u;
+
+    uint8_t hdr[KIRA_INDEX_HEADER_SIZE];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr + 0u, KIRA_SHADER_INDEX_MAGIC, 4u);
+    put_u32_le(hdr + 4u,  KIRA_SHADER_INDEX_VERSION);
+    put_u32_le(hdr + 8u,  (uint32_t)cache->capacity);
+    put_u32_le(hdr + 12u, (uint32_t)cache->count);
+    put_u64_le(hdr + 16u, cache->max_bytes);
+    put_u64_le(hdr + 24u, cache->access_seq);
+    put_u64_le(hdr + 32u, cache->stats.hits);
+    put_u64_le(hdr + 40u, cache->stats.misses);
+    put_u64_le(hdr + 48u, cache->stats.evictions);
+    put_u32_le(hdr + 56u, crc);
+    put_u32_le(hdr + 60u, 0u);
+
+    char tmp_path[1024];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp",
+                      path, (unsigned long)getpid());
+    bool use_atomic = (tn > 0 && (size_t)tn < sizeof(tmp_path));
+
+    int fd = -1;
+    if (use_atomic) {
+        struct stat dst_st;
+        if (lstat(path, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
+            free(payload);
+            return -4;
+        }
+        (void)unlink(tmp_path);
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    } else {
+        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    }
+    if (fd < 0) {
+        free(payload);
+        return -4;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        if (use_atomic) {
+            (void)unlink(tmp_path);
+        }
+        free(payload);
+        return -4;
+    }
+
+    int rc = 0;
+    if (write_all_fd(fd, hdr, sizeof(hdr)) != 0) {
+        rc = -5;
+    } else if (payload_bytes > 0u &&
+               write_all_fd(fd, payload, payload_bytes) != 0) {
+        rc = -5;
+    } else if (fsync(fd) != 0 && errno != EINVAL && errno != EROFS) {
+        rc = -5;
+    }
+
+    if (close(fd) != 0 && rc == 0) {
+        rc = -6;
+    }
+    if (use_atomic) {
+        if (rc == 0 && rename(tmp_path, path) != 0) {
+            rc = -6;
+        }
+        if (rc != 0) {
+            (void)unlink(tmp_path);
+        }
+    }
+    free(payload);
+    return rc;
+}
+
+int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
+    if (!cache || !is_safe_cache_path(path)) {
+        return -1;
+    }
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -2;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -2;
+    }
+
+    uint8_t hdr[KIRA_INDEX_HEADER_SIZE];
+    if (read_exact_fd(fd, hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        return -3;
+    }
+
+    if (memcmp(hdr, KIRA_SHADER_INDEX_MAGIC, 4u) != 0) {
+        close(fd);
+        return -4;
+    }
+
+    uint32_t version = get_u32_le(hdr + 4u);
+    if (version != KIRA_SHADER_INDEX_VERSION) {
+        close(fd);
+        return -5;
+    }
+
+    uint32_t file_cap   = get_u32_le(hdr + 8u);
+    uint32_t entry_cnt  = get_u32_le(hdr + 12u);
+    uint64_t max_bytes  = clamp_max_bytes(get_u64_le(hdr + 16u));
+    uint64_t access_seq = get_u64_le(hdr + 24u);
+    uint64_t hits       = get_u64_le(hdr + 32u);
+    uint64_t misses     = get_u64_le(hdr + 40u);
+    uint64_t evictions  = get_u64_le(hdr + 48u);
+    uint32_t saved_crc  = get_u32_le(hdr + 56u);
+    uint32_t reserved   = get_u32_le(hdr + 60u);
+
+    if (file_cap == 0u || file_cap > KIRA_SHADER_MAX_CAP ||
+        entry_cnt > file_cap || reserved != 0u) {
+        close(fd);
+        return -6;
+    }
+
+    size_t payload_bytes = (size_t)entry_cnt * KIRA_INDEX_RECORD_SIZE;
+    if (st.st_size < 0 ||
+        (uint64_t)st.st_size != (uint64_t)KIRA_INDEX_HEADER_SIZE + (uint64_t)payload_bytes) {
+        close(fd);
+        return -8;
+    }
+
+    uint8_t *payload = NULL;
+    if (payload_bytes > 0u) {
+        payload = (uint8_t *)malloc(payload_bytes);
+        if (!payload) {
+            close(fd);
+            return -7;
+        }
+        if (read_exact_fd(fd, payload, payload_bytes) != 0) {
+            free(payload);
+            close(fd);
+            return -8;
+        }
+    }
+    close(fd);
+
+    uint32_t calc_crc = (payload_bytes > 0u) ? kira_shader_crc32(payload, payload_bytes) : 0u;
+    if (calc_crc != saved_crc) {
+        free(payload);
+        return -9;
+    }
+
+    /* Build into a staging cache first so failure never corrupts *cache. */
+    kira_shader_cache_t staged;
+    int irc = kira_shader_cache_init(&staged, file_cap, max_bytes);
+    if (irc != 0) {
+        free(payload);
+        return -10;
+    }
+
+    /* Records are stored MRU -> LRU; insert in reverse (LRU -> MRU) so the
+     * resulting LRU chain matches the saved order identically. */
+    for (uint32_t rev = entry_cnt; rev > 0u; --rev) {
+        kira_shader_entry_t e;
+        deserialize_entry(payload + ((size_t)(rev - 1u) * KIRA_INDEX_RECORD_SIZE), &e);
+        uint64_t saved_seq = e.last_access_seq;
+        if (kira_shader_cache_put(&staged, &e) != 0) {
+            kira_shader_cache_destroy(&staged);
+            free(payload);
+            return -11;
+        }
+        /* Restore exact per-entry last_access_seq. */
+        int32_t head_idx = staged.lru_head;
+        if (head_idx != -1) {
+            staged.nodes[head_idx].entry.last_access_seq = saved_seq;
+        }
+    }
+
+    free(payload);
+
+    staged.access_seq = access_seq;
+    staged.stats.hits = hits;
+    staged.stats.misses = misses;
+    staged.stats.lookups = (hits > UINT64_MAX - misses) ? UINT64_MAX : (hits + misses);
+    staged.stats.evictions = evictions;
+    staged.stats.inserts = entry_cnt;
+    staged.stats.updates = 0u;
+    staged.stats.invalidations = 0u;
+
+    if (cache->initialized) {
+        kira_shader_cache_destroy(cache);
+    }
+    *cache = staged;
+    return 0;
+}
+
+/* ---------- N100 (CAP-ICD / MNSV): Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
+
+static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+
+    uint32_t w[64];
+    for (size_t i = 0u; i < 16u; ++i) {
+        w[i] = ((uint32_t)block[i * 4u + 0u] << 24) |
+               ((uint32_t)block[i * 4u + 1u] << 16) |
+               ((uint32_t)block[i * 4u + 2u] << 8)  |
+               ((uint32_t)block[i * 4u + 3u]);
+    }
+    for (size_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = sha256_rotr(w[i - 15u], 7u) ^ sha256_rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = sha256_rotr(w[i - 2u], 17u) ^ sha256_rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (size_t i = 0u; i < 64u; ++i) {
+        uint32_t S1 = sha256_rotr(e, 6u) ^ sha256_rotr(e, 11u) ^ sha256_rotr(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = sha256_rotr(a, 2u) ^ sha256_rotr(a, 13u) ^ sha256_rotr(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+static void sha256_digest(const uint8_t *data, size_t len, uint8_t out[32]) {
+    uint32_t state[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+
+    size_t off = 0u;
+    while (len - off >= 64u) {
+        sha256_transform(state, data + off);
+        off += 64u;
+    }
+
+    uint8_t pad[128];
+    memset(pad, 0, sizeof(pad));
+    size_t rem = len - off;
+    if (rem > 0u) {
+        memcpy(pad, data + off, rem);
+    }
+    pad[rem] = 0x80u;
+
+    size_t pad_len = (rem < 56u) ? 64u : 128u;
+    uint64_t bit_len = (uint64_t)len * 8ULL;
+    for (size_t i = 0u; i < 8u; ++i) {
+        pad[pad_len - 1u - i] = (uint8_t)((bit_len >> (i * 8u)) & 0xffu);
+    }
+
+    sha256_transform(state, pad);
+    if (pad_len == 128u) {
+        sha256_transform(state, pad + 64u);
+    }
+
+    for (size_t i = 0u; i < 8u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)((state[i] >> 24) & 0xffu);
+        out[i * 4u + 1u] = (uint8_t)((state[i] >> 16) & 0xffu);
+        out[i * 4u + 2u] = (uint8_t)((state[i] >> 8)  & 0xffu);
+        out[i * 4u + 3u] = (uint8_t)(state[i] & 0xffu);
+    }
+}
+
+static bool is_valid_shader_api(kira_shader_api_t api) {
+    int v = (int)api;
+    return v >= (int)KIRA_SHADER_API_VULKAN && v <= (int)KIRA_SHADER_API_ZINK_GL;
+}
+
+int kira_shader_compute_vault_key(uint32_t capsule_id,
+                                  kira_shader_api_t api_origin,
+                                  uint32_t vendor_id,
+                                  uint32_t driver_ver,
+                                  uint64_t spirv_hash,
+                                  uint64_t pipeline_hash,
+                                  uint8_t out_key[32]) {
+    if (!out_key || !is_valid_shader_api(api_origin)) {
+        return -EINVAL;
+    }
+
+    /* Domain-separated canonical 48-byte preimage:
+     * [0..15]  16-byte domain tag "KIRA-MNSV-N100v1"
+     * [16..19] capsule_id (LE)
+     * [20..23] api_origin (LE)
+     * [24..27] vendor_id (LE)
+     * [28..31] driver_ver (LE)
+     * [32..39] spirv_hash (LE)
+     * [40..47] pipeline_hash (LE)
+     */
+    static const uint8_t domain_tag[16] = {
+        'K', 'I', 'R', 'A', '-', 'M', 'N', 'S',
+        'V', '-', 'N', '1', '0', '0', 'v', '1'
+    };
+
+    uint8_t preimage[48];
+    memcpy(preimage, domain_tag, sizeof(domain_tag));
+    put_u32_le(preimage + 16u, capsule_id);
+    put_u32_le(preimage + 20u, (uint32_t)api_origin);
+    put_u32_le(preimage + 24u, vendor_id);
+    put_u32_le(preimage + 28u, driver_ver);
+    put_u64_le(preimage + 32u, spirv_hash);
+    put_u64_le(preimage + 40u, pipeline_hash);
+
+    sha256_digest(preimage, sizeof(preimage), out_key);
+    return 0;
+}
+
+int kira_shader_icd_policy_check(const kira_icd_policy_t *pol,
+                                 bool is_software_icd,
+                                 uint32_t requested_vram_mb) {
+    if (!pol || !is_valid_shader_api(pol->api_origin)) {
+        return -EINVAL;
+    }
+    if (is_software_icd && !pol->allow_software_fallback) {
+        return -EPERM;
+    }
+    if (requested_vram_mb > pol->max_vram_mb) {
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+int kira_shader_w32_selftest(void) {
+    const uint32_t vendor_id = 0x1002u;
+    const uint32_t driver_ver = 0x00240100u;
+    const uint64_t spirv_hash = 0x9e3779b97f4a7c15ULL;
+    const uint64_t pipeline_hash = 0xd6e8feb86659fd93ULL;
+
+    uint8_t k_cap1_dxvk[32];
+    uint8_t k_cap1_dxvk_dup[32];
+    uint8_t k_cap2_dxvk[32];
+    uint8_t k_cap1_metal[32];
+    uint8_t k_cap1_android[32];
+    uint8_t k_cap1_zink[32];
+
+    if (kira_shader_compute_vault_key(1u, KIRA_SHADER_API_DXVK_D3D11, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      NULL) != -EINVAL) {
+        return -1;
+    }
+
+    if (kira_shader_compute_vault_key(1u, KIRA_SHADER_API_DXVK_D3D11, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap1_dxvk) != 0 ||
+        kira_shader_compute_vault_key(1u, KIRA_SHADER_API_DXVK_D3D11, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap1_dxvk_dup) != 0 ||
+        kira_shader_compute_vault_key(2u, KIRA_SHADER_API_DXVK_D3D11, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap2_dxvk) != 0 ||
+        kira_shader_compute_vault_key(1u, KIRA_SHADER_API_METAL_VK, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap1_metal) != 0 ||
+        kira_shader_compute_vault_key(1u, KIRA_SHADER_API_ANDROID_VK, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap1_android) != 0 ||
+        kira_shader_compute_vault_key(1u, KIRA_SHADER_API_ZINK_GL, vendor_id,
+                                      driver_ver, spirv_hash, pipeline_hash,
+                                      k_cap1_zink) != 0) {
+        return -2;
+    }
+
+    /* Determinism check. */
+    if (memcmp(k_cap1_dxvk, k_cap1_dxvk_dup, 32u) != 0) {
+        return -3;
+    }
+
+    /* Cross-capsule isolation. */
+    if (memcmp(k_cap1_dxvk, k_cap2_dxvk, 32u) == 0) {
+        return -4;
+    }
+
+    /* Cross-API isolation: DXVK vs METAL_VK vs ANDROID_VK vs ZINK_GL. */
+    if (memcmp(k_cap1_dxvk, k_cap1_metal, 32u) == 0 ||
+        memcmp(k_cap1_dxvk, k_cap1_android, 32u) == 0 ||
+        memcmp(k_cap1_metal, k_cap1_android, 32u) == 0 ||
+        memcmp(k_cap1_dxvk, k_cap1_zink, 32u) == 0 ||
+        memcmp(k_cap1_metal, k_cap1_zink, 32u) == 0 ||
+        memcmp(k_cap1_android, k_cap1_zink, 32u) == 0) {
+        return -5;
+    }
+
+    /* ICD policy enforcement: silent llvmpipe rejection and VRAM cap. */
+    if (kira_shader_icd_policy_check(NULL, false, 256u) != -EINVAL) {
+        return -6;
+    }
+
+    kira_icd_policy_t strict_pol = {
+        .capsule_id = 1u,
+        .api_origin = KIRA_SHADER_API_DXVK_D3D11,
+        .vendor_id = vendor_id,
+        .driver_ver = driver_ver,
+        .allow_software_fallback = false,
+        .max_vram_mb = 2048u
+    };
+
+    if (kira_shader_icd_policy_check(&strict_pol, true, 512u) != -EPERM) {
+        return -7;
+    }
+    if (kira_shader_icd_policy_check(&strict_pol, false, 2048u) != 0) {
+        return -8;
+    }
+    if (kira_shader_icd_policy_check(&strict_pol, false, 2049u) != -ENOMEM) {
+        return -9;
+    }
+
+    kira_icd_policy_t sw_pol = strict_pol;
+    sw_pol.allow_software_fallback = true;
+    sw_pol.api_origin = KIRA_SHADER_API_ANDROID_VK;
+    if (kira_shader_icd_policy_check(&sw_pol, true, 1024u) != 0) {
+        return -10;
+    }
+    if (kira_shader_icd_policy_check(&sw_pol, true, 4096u) != -ENOMEM) {
+        return -11;
+    }
+
+    return 0;
+}

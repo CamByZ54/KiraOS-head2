@@ -1,0 +1,60 @@
+name: KiraOS v0.1.0-alpha CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-test-bench:
+    name: Build, Security Gate, QA, Benchmark & Live Demo
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain (gcc, make, cpio & pillow)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make cpio python3-pil
+
+      - name: Clean and build all KiraOS binaries (0 warnings under -Werror)
+        run: make clean && make all
+
+      - name: Run security gate (Checks 1-91b)
+        run: bash scripts/kira-security-gate.sh
+
+      - name: Run full QA suite
+        run: timeout 240 make qa
+
+      - name: Run benchmarks
+        run: make bench
+
+      - name: Verify Wave 32 KiraOn installer dry-run check
+        run: bash scripts/kiraon-install.sh --w32-check
+
+      - name: Verify live multi-daemon orchestration demos
+        run: |
+          bash scripts/kira-core-daemon-demo.sh
+          bash scripts/kira-supervisor-live-demo.sh
+
+      - name: Validate release pack script syntax
+        run: bash -n scripts/kira-release-pack.sh
+
+      - name: Verify offline rootfs + initramfs bundle and QEMU boot dry-run
+        run: |
+          bash scripts/kira-rootfs-bundle.sh /tmp/kira_ci_boot
+          bash scripts/kira-qemu-boot.sh --dry-run
+
+      - name: Run live demo and render desktop PNG
+        run: bash scripts/kira-live-demo.sh
+
+      - name: Upload live demo desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiraos_live_demo
+          path: /tmp/kiraos_live_demo.png
+          if-no-files-found: error

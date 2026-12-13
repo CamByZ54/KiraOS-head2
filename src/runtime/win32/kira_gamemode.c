@@ -1,0 +1,949 @@
+#define _GNU_SOURCE
+
+#include "kira_gamemode.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+/* Linux UAPI struct sched_attr (SCHED_ATTR_SIZE_VER1 = 56 bytes), defined
+ * locally to avoid <linux/sched/types.h> vs <sched.h> struct sched_param
+ * redefinition conflicts in pure C11 builds. */
+typedef struct kira_gm_sched_attr {
+    uint32_t size;
+    uint32_t sched_policy;
+    uint64_t sched_flags;
+    int32_t  sched_nice;
+    uint32_t sched_priority;
+    uint64_t sched_runtime;
+    uint64_t sched_deadline;
+    uint64_t sched_period;
+    uint32_t sched_util_min;
+    uint32_t sched_util_max;
+} kira_sched_attr_t;
+
+_Static_assert(sizeof(kira_sched_attr_t) == 56u,
+               "kira_sched_attr_t must match Linux SCHED_ATTR_SIZE_VER1");
+
+#ifndef SCHED_FLAG_KEEP_POLICY
+#define SCHED_FLAG_KEEP_POLICY    0x08ULL
+#endif
+#ifndef SCHED_FLAG_KEEP_PARAMS
+#define SCHED_FLAG_KEEP_PARAMS    0x10ULL
+#endif
+#ifndef SCHED_FLAG_KEEP_ALL
+#define SCHED_FLAG_KEEP_ALL       (SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_KEEP_PARAMS)
+#endif
+#ifndef SCHED_FLAG_UTIL_CLAMP_MIN
+#define SCHED_FLAG_UTIL_CLAMP_MIN 0x20ULL
+#endif
+#ifndef SCHED_FLAG_UTIL_CLAMP_MAX
+#define SCHED_FLAG_UTIL_CLAMP_MAX 0x40ULL
+#endif
+
+static uint64_t kira_gm_full_core_mask(uint32_t total_cores) {
+    if (total_cores == 0u) {
+        return 0u;
+    }
+    if (total_cores >= KIRA_GM_MAX_CORES) {
+        return UINT64_MAX;
+    }
+    return (1ULL << total_cores) - 1ULL;
+}
+
+static void kira_gm_copy_name(char *dst, size_t dst_size, const char *src) {
+    if (dst == NULL || dst_size == 0u) {
+        return;
+    }
+    if (src == NULL || src[0] == '\0') {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_size) {
+        len = dst_size - 1u;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+int kira_gm_init(kira_gm_manager_t *mgr) {
+    if (mgr == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    memset(mgr, 0, sizeof(*mgr));
+    return KIRA_GM_OK;
+}
+
+void kira_gm_reset(kira_gm_manager_t *mgr) {
+    if (mgr == NULL) {
+        return;
+    }
+    memset(mgr, 0, sizeof(*mgr));
+}
+
+int kira_gm_register_pid(kira_gm_manager_t *mgr,
+                         int32_t pid,
+                         const char *app_name,
+                         uint64_t timestamp_ms) {
+    if (mgr == NULL || pid <= 1) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    size_t free_idx = KIRA_GM_MAX_CLIENTS;
+    for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
+        if (mgr->clients[i].in_use) {
+            if (mgr->clients[i].pid == pid) {
+                return KIRA_GM_ERR_EXISTS;
+            }
+        } else if (free_idx == KIRA_GM_MAX_CLIENTS) {
+            free_idx = i;
+        }
+    }
+
+    if (free_idx == KIRA_GM_MAX_CLIENTS) {
+        return KIRA_GM_ERR_FULL;
+    }
+
+    bool was_active = mgr->active;
+
+    mgr->clients[free_idx].in_use = true;
+    mgr->clients[free_idx].pid = pid;
+    mgr->clients[free_idx].registered_ms = timestamp_ms;
+    kira_gm_copy_name(mgr->clients[free_idx].app_name,
+                      sizeof(mgr->clients[free_idx].app_name),
+                      app_name);
+
+    mgr->active_count++;
+    mgr->total_registrations++;
+    mgr->active = (mgr->active_count > 0u) && !mgr->thermal_guard_tripped;
+
+    if (!was_active && mgr->active) {
+        mgr->activation_count++;
+    }
+
+    return KIRA_GM_OK;
+}
+
+int kira_gm_unregister_pid(kira_gm_manager_t *mgr, int32_t pid) {
+    if (mgr == NULL || pid <= 1) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
+        if (mgr->clients[i].in_use && mgr->clients[i].pid == pid) {
+            memset(&mgr->clients[i], 0, sizeof(mgr->clients[i]));
+            if (mgr->active_count > 0u) {
+                mgr->active_count--;
+            }
+            if (mgr->active_count == 0u && mgr->active) {
+                mgr->active = false;
+                mgr->deactivation_count++;
+                (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
+            }
+            return KIRA_GM_OK;
+        }
+    }
+
+    return KIRA_GM_ERR_NOT_FOUND;
+}
+
+bool kira_gm_is_active(const kira_gm_manager_t *mgr) {
+    if (mgr == NULL) {
+        return false;
+    }
+    return mgr->active && (mgr->active_count > 0u) && !mgr->thermal_guard_tripped;
+}
+
+size_t kira_gm_active_count(const kira_gm_manager_t *mgr) {
+    if (mgr == NULL) {
+        return 0u;
+    }
+    return mgr->active_count;
+}
+
+const kira_gm_client_t *kira_gm_find_pid(const kira_gm_manager_t *mgr,
+                                         int32_t pid) {
+    if (mgr == NULL || pid <= 0) {
+        return NULL;
+    }
+    for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
+        if (mgr->clients[i].in_use && mgr->clients[i].pid == pid) {
+            return &mgr->clients[i];
+        }
+    }
+    return NULL;
+}
+
+int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
+                            kira_gm_pid_alive_fn is_alive,
+                            void *user_data) {
+    if (mgr == NULL || is_alive == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    int pruned = 0;
+    for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
+        if (mgr->clients[i].in_use) {
+            if (!is_alive(mgr->clients[i].pid, user_data)) {
+                memset(&mgr->clients[i], 0, sizeof(mgr->clients[i]));
+                if (mgr->active_count > 0u) {
+                    mgr->active_count--;
+                }
+                pruned++;
+            }
+        }
+    }
+
+    if (mgr->active_count == 0u && mgr->active) {
+        mgr->active = false;
+        mgr->deactivation_count++;
+        (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
+    }
+
+    return pruned;
+}
+
+uint32_t kira_gm_mask_popcount(uint64_t mask) {
+    uint32_t count = 0u;
+    while (mask != 0u) {
+        mask &= (mask - 1u);
+        count++;
+    }
+    return count;
+}
+
+uint16_t kira_gm_ioprio_encode(kira_gm_ioprio_class_t cls, uint8_t level) {
+    uint16_t c = (uint16_t)((unsigned int)cls & 0x07u);
+    uint16_t l = (uint16_t)(level & 0x07u);
+    return (uint16_t)((c << 13) | l);
+}
+
+int kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
+                         bool active,
+                         kira_gm_plan_t *out_plan) {
+    if (topo == NULL || out_plan == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (topo->total_cores == 0u || topo->total_cores > KIRA_GM_MAX_CORES) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    uint64_t full_mask = kira_gm_full_core_mask(topo->total_cores);
+    uint64_t valid_p_mask = topo->p_core_mask & full_mask;
+    uint64_t valid_ccd0_mask = topo->ccd0_mask & full_mask;
+
+    out_plan->active = active;
+
+    if (!active) {
+        /* Baseline / restored desktop state */
+        out_plan->cpu_governor = KIRA_GM_GOV_SCHEDUTIL;
+        out_plan->cpu_affinity_mask = full_mask;
+        out_plan->background_affinity_mask = full_mask;
+        out_plan->affinity_core_count = kira_gm_mask_popcount(full_mask);
+        out_plan->ioprio_class = KIRA_GM_IOPRIO_CLASS_BE;
+        out_plan->ioprio_level = 4u;
+        out_plan->ioprio_encoded = kira_gm_ioprio_encode(out_plan->ioprio_class,
+                                                         out_plan->ioprio_level);
+        out_plan->renice_value = 0;
+        out_plan->split_lock_mitigate_off = false;
+        out_plan->gpu_profile = KIRA_GM_GPU_AUTO;
+        out_plan->compositor_flags = KIRA_GM_COMP_NONE;
+        out_plan->compositor_unredirect = false;
+        out_plan->inhibit_idle = false;
+        out_plan->inhibit_screensaver = false;
+        out_plan->inhibit_notifications = false;
+        out_plan->allow_tearing_vrr = false;
+        out_plan->eevdf_slice_ns = KIRA_GM_EEVDF_SLICE_IDLE_NS;
+        out_plan->cgroup_weight = KIRA_GM_CGROUP_WEIGHT_IDLE;
+        return KIRA_GM_OK;
+    }
+
+    /* Active AAA gaming state */
+    bool constrained_power = topo->on_battery || topo->thermal_throttled;
+
+    /* 1. CPU frequency governor */
+    out_plan->cpu_governor = constrained_power
+        ? KIRA_GM_GOV_SCHEDUTIL
+        : KIRA_GM_GOV_PERFORMANCE;
+
+    /* 2. CPU affinity pinning:
+     *    - Hybrid (P+E cores): pin games to P-cores; move housekeeping to E-cores
+     *    - Multi-CCD (e.g. Ryzen X3D): pin games to CCD0; housekeeping to CCD1+
+     *    - Explicit P-core mask even if hybrid flag unset: honor valid mask
+     *    - Homogeneous single-CCD: use all available cores */
+    uint64_t game_mask = full_mask;
+    if (topo->is_hybrid && valid_p_mask != 0u) {
+        game_mask = valid_p_mask;
+    } else if (valid_ccd0_mask != 0u) {
+        game_mask = valid_ccd0_mask;
+    } else if (valid_p_mask != 0u) {
+        game_mask = valid_p_mask;
+    }
+
+    uint64_t bg_mask = full_mask & ~game_mask;
+    if (bg_mask == 0u) {
+        bg_mask = full_mask;
+    }
+
+    out_plan->cpu_affinity_mask = game_mask;
+    out_plan->background_affinity_mask = bg_mask;
+    out_plan->affinity_core_count = kira_gm_mask_popcount(game_mask);
+
+    /* 3. I/O priority class & level */
+    if (constrained_power) {
+        out_plan->ioprio_class = KIRA_GM_IOPRIO_CLASS_BE;
+        out_plan->ioprio_level = 0u;
+    } else {
+        out_plan->ioprio_class = KIRA_GM_IOPRIO_CLASS_RT;
+        out_plan->ioprio_level = 0u;
+    }
+    out_plan->ioprio_encoded = kira_gm_ioprio_encode(out_plan->ioprio_class,
+                                                     out_plan->ioprio_level);
+
+    /* 4. Scheduler niceness & split-lock mitigation */
+    out_plan->renice_value = constrained_power ? -4 : -10;
+    out_plan->split_lock_mitigate_off = !constrained_power;
+
+    /* 5. GPU power / DPM profile */
+    out_plan->gpu_profile = constrained_power
+        ? KIRA_GM_GPU_AUTO
+        : KIRA_GM_GPU_HIGH;
+
+    /* 6. Compositor unredirect & idle/screensaver/notification inhibit */
+    uint32_t comp_flags = KIRA_GM_COMP_UNREDIRECT
+                        | KIRA_GM_COMP_INHIBIT_IDLE
+                        | KIRA_GM_COMP_INHIBIT_SCREENSAVER
+                        | KIRA_GM_COMP_INHIBIT_NOTIFS;
+    if (!topo->on_battery) {
+        comp_flags |= KIRA_GM_COMP_ALLOW_TEARING;
+    }
+
+    out_plan->compositor_flags = comp_flags;
+    out_plan->compositor_unredirect = true;
+    out_plan->inhibit_idle = true;
+    out_plan->inhibit_screensaver = true;
+    out_plan->inhibit_notifications = true;
+    out_plan->allow_tearing_vrr = !topo->on_battery;
+
+    /* 7. EEVDF 2ms scheduler slice & game.slice cgroup v2 cpu.weight */
+    out_plan->eevdf_slice_ns = KIRA_GM_EEVDF_SLICE_ACTIVE_NS;
+    out_plan->cgroup_weight = KIRA_GM_CGROUP_WEIGHT_ACTIVE;
+
+    return KIRA_GM_OK;
+}
+
+int kira_gm_sync_plan(kira_gm_manager_t *mgr,
+                      const kira_gm_cpu_topo_t *topo,
+                      kira_gm_plan_t *out_plan) {
+    if (mgr == NULL || topo == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    kira_gm_plan_t plan;
+    int rc = kira_gm_compute_plan(topo, kira_gm_is_active(mgr), &plan);
+    if (rc != KIRA_GM_OK) {
+        return rc;
+    }
+
+    mgr->current_plan = plan;
+    mgr->has_plan = true;
+
+    if (out_plan != NULL) {
+        *out_plan = plan;
+    }
+    return KIRA_GM_OK;
+}
+
+const char *kira_gm_governor_str(kira_gm_governor_t gov) {
+    switch (gov) {
+        case KIRA_GM_GOV_PERFORMANCE: return "performance";
+        case KIRA_GM_GOV_POWERSAVE:   return "powersave";
+        case KIRA_GM_GOV_SCHEDUTIL:
+        default:                      return "schedutil";
+    }
+}
+
+const char *kira_gm_ioprio_str(kira_gm_ioprio_class_t cls) {
+    switch (cls) {
+        case KIRA_GM_IOPRIO_CLASS_RT:   return "IOPRIO_CLASS_RT";
+        case KIRA_GM_IOPRIO_CLASS_BE:   return "IOPRIO_CLASS_BE";
+        case KIRA_GM_IOPRIO_CLASS_IDLE: return "IOPRIO_CLASS_IDLE";
+        case KIRA_GM_IOPRIO_CLASS_NONE:
+        default:                        return "IOPRIO_CLASS_NONE";
+    }
+}
+
+const char *kira_gm_gpu_profile_str(kira_gm_gpu_profile_t prof) {
+    switch (prof) {
+        case KIRA_GM_GPU_HIGH: return "HIGH";
+        case KIRA_GM_GPU_LOW:  return "LOW";
+        case KIRA_GM_GPU_AUTO:
+        default:               return "AUTO";
+    }
+}
+
+int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size) {
+    if (buf == NULL || buf_size == 0u) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    buf[0] = '\0';
+
+    if (mask == 0u) {
+        return KIRA_GM_OK;
+    }
+
+    size_t pos = 0u;
+    bool first = true;
+    uint32_t bit = 0u;
+
+    while (bit < KIRA_GM_MAX_CORES) {
+        if (((mask >> bit) & 1ULL) == 0ULL) {
+            bit++;
+            continue;
+        }
+        uint32_t start = bit;
+        while ((bit + 1u) < KIRA_GM_MAX_CORES &&
+               (((mask >> (bit + 1u)) & 1ULL) != 0ULL)) {
+            bit++;
+        }
+        uint32_t end = bit;
+
+        int written;
+        if (start == end) {
+            written = snprintf(buf + pos, buf_size - pos, "%s%u",
+                               first ? "" : ",", start);
+        } else {
+            written = snprintf(buf + pos, buf_size - pos, "%s%u-%u",
+                               first ? "" : ",", start, end);
+        }
+
+        if (written < 0 || (size_t)written >= (buf_size - pos)) {
+            return KIRA_GM_ERR_TRUNCATED;
+        }
+        pos += (size_t)written;
+        first = false;
+        bit++;
+    }
+
+    return KIRA_GM_OK;
+}
+
+int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) {
+    if (plan == NULL || buf == NULL || buf_size == 0u) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    char cpulist[96];
+    if (kira_gm_format_cpulist(plan->cpu_affinity_mask, cpulist, sizeof(cpulist)) != KIRA_GM_OK) {
+        snprintf(cpulist, sizeof(cpulist), "0x%llx",
+                 (unsigned long long)plan->cpu_affinity_mask);
+    }
+
+    int written = snprintf(
+        buf, buf_size,
+        "state=%s gov=%s cpus=%s(%u) ioprio=%s/%u gpu=%s unredirect=%s inhibit_idle=%s nice=%d slice_ns=%llu cg_weight=%u",
+        plan->active ? "ACTIVE" : "IDLE",
+        kira_gm_governor_str(plan->cpu_governor),
+        cpulist,
+        plan->affinity_core_count,
+        kira_gm_ioprio_str(plan->ioprio_class),
+        (unsigned int)plan->ioprio_level,
+        kira_gm_gpu_profile_str(plan->gpu_profile),
+        plan->compositor_unredirect ? "yes" : "no",
+        plan->inhibit_idle ? "yes" : "no",
+        (int)plan->renice_value,
+        (unsigned long long)plan->eevdf_slice_ns,
+        (unsigned int)plan->cgroup_weight);
+
+    if (written < 0 || (size_t)written >= buf_size) {
+        return KIRA_GM_ERR_TRUNCATED;
+    }
+    return KIRA_GM_OK;
+}
+
+/* --- RFC-W11 live Linux topology & self-apply helpers --- */
+
+static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
+    if (s == NULL || max_cores == 0u) {
+        return 0u;
+    }
+
+    uint32_t limit = max_cores;
+    if (limit > KIRA_GM_MAX_CORES) {
+        limit = KIRA_GM_MAX_CORES;
+    }
+
+    uint64_t mask = 0u;
+    const char *p = s;
+
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        if (*p < '0' || *p > '9') {
+            break;
+        }
+
+        uint32_t start = 0u;
+        while (*p >= '0' && *p <= '9') {
+            uint32_t digit = (uint32_t)(*p - '0');
+            if (start < 1000000u) {
+                start = start * 10u + digit;
+            }
+            p++;
+        }
+
+        uint32_t end = start;
+        if (*p == '-') {
+            p++;
+            if (*p < '0' || *p > '9') {
+                break;
+            }
+            end = 0u;
+            while (*p >= '0' && *p <= '9') {
+                uint32_t digit = (uint32_t)(*p - '0');
+                if (end < 1000000u) {
+                    end = end * 10u + digit;
+                }
+                p++;
+            }
+        }
+
+        if (end < start) {
+            uint32_t tmp = start;
+            start = end;
+            end = tmp;
+        }
+
+        for (uint32_t cpu = start; cpu <= end && cpu < limit; ++cpu) {
+            mask |= (1ULL << cpu);
+        }
+    }
+
+    return mask;
+}
+
+static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) {
+    if (path == NULL || buf == NULL || buf_sz < 2u) {
+        return false;
+    }
+    int fd;
+    do {
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return false;
+    }
+    size_t total = 0u;
+    while (total + 1u < buf_sz) {
+        ssize_t n = read(fd, buf + total, buf_sz - 1u - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    close(fd);
+    buf[total] = '\0';
+    return total > 0u;
+}
+
+int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
+    if (out == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    long nprocs = sysconf(_SC_NPROCESSORS_ONLN);
+    if (nprocs < 1L) {
+        out->total_cores = 1u;
+    } else if ((unsigned long)nprocs > (unsigned long)KIRA_GM_MAX_CORES) {
+        out->total_cores = KIRA_GM_MAX_CORES;
+    } else {
+        out->total_cores = (uint32_t)nprocs;
+    }
+
+    uint64_t full_mask = kira_gm_full_core_mask(out->total_cores);
+
+    /* Optional Intel hybrid P-core sysfs probe (O_NOFOLLOW + S_ISREG) */
+    char buf[256];
+    if (kira_gm_read_sysfs_file("/sys/devices/cpu_core/cpus", buf, sizeof(buf))) {
+        uint64_t p_mask = kira_gm_parse_cpulist(buf, out->total_cores) & full_mask;
+        if (p_mask != 0u) {
+            out->p_core_mask = p_mask;
+            out->is_hybrid = (p_mask != full_mask);
+        }
+    }
+
+    /* Optional AMD CCD0 / L3 cache domain sysfs probe (O_NOFOLLOW + S_ISREG) */
+    if (!out->is_hybrid &&
+        kira_gm_read_sysfs_file("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list",
+                                buf, sizeof(buf))) {
+        uint64_t ccd0_mask = kira_gm_parse_cpulist(buf, out->total_cores) & full_mask;
+        if (ccd0_mask != 0u && ccd0_mask != full_mask) {
+            out->ccd0_mask = ccd0_mask;
+        }
+    }
+
+    /* Bounded battery power-supply presence probe (O_NOFOLLOW + S_ISREG) */
+    DIR *ps_dir = opendir("/sys/class/power_supply");
+    if (ps_dir != NULL) {
+        struct dirent *ent = NULL;
+        unsigned int checked = 0u;
+        while ((ent = readdir(ps_dir)) != NULL && checked < 16u) {
+            if (ent->d_name[0] == '.') {
+                continue;
+            }
+            checked++;
+            char type_path[256];
+            char status_path[256];
+            int nt = snprintf(type_path, sizeof(type_path),
+                              "/sys/class/power_supply/%s/type", ent->d_name);
+            int ns = snprintf(status_path, sizeof(status_path),
+                              "/sys/class/power_supply/%s/status", ent->d_name);
+            if (nt < 0 || (size_t)nt >= sizeof(type_path) ||
+                ns < 0 || (size_t)ns >= sizeof(status_path)) {
+                continue;
+            }
+            char type_buf[64];
+            char status_buf[64];
+            if (kira_gm_read_sysfs_file(type_path, type_buf, sizeof(type_buf)) &&
+                strncmp(type_buf, "Battery", 7u) == 0 &&
+                kira_gm_read_sysfs_file(status_path, status_buf, sizeof(status_buf)) &&
+                strncmp(status_buf, "Discharging", 11u) == 0) {
+                out->on_battery = true;
+                break;
+            }
+        }
+        closedir(ps_dir);
+    }
+
+    return KIRA_GM_OK;
+}
+
+/* RFC-W23-T3 Y1: Attempt Linux EEVDF sched_setattr(SCHED_OTHER, sched_runtime)
+ * and gracefully fall back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL so
+ * unprivileged containers and older kernels never fail. */
+static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
+                                     kira_gm_apply_report_t *rep) {
+#ifdef SYS_sched_setattr
+    if (plan->eevdf_slice_ns >= KIRA_GM_EEVDF_SLICE_MIN_NS &&
+        plan->eevdf_slice_ns <= KIRA_GM_EEVDF_SLICE_MAX_NS) {
+        struct kira_gm_sched_attr attr;
+        memset(&attr, 0, sizeof(attr));
+        attr.size = (uint32_t)sizeof(attr);
+        attr.sched_policy = (uint32_t)SCHED_OTHER;
+        attr.sched_flags = 0u;
+        attr.sched_nice = (int32_t)plan->renice_value;
+        attr.sched_runtime = plan->eevdf_slice_ns;
+
+        errno = 0;
+        if (syscall(SYS_sched_setattr, 0, &attr, 0U) == 0) {
+            rep->eevdf_slice_applied = true;
+            rep->nice_applied = true;
+            return;
+        }
+
+        int err = errno;
+        if (err != EPERM && err != EACCES && err != ENOSYS && err != EINVAL) {
+            rep->last_errno = err;
+            return;
+        }
+        /* Graceful fallback to setpriority() below */
+    }
+#endif
+
+    errno = 0;
+    if (setpriority(PRIO_PROCESS, 0, (int)plan->renice_value) == 0) {
+        rep->nice_applied = true;
+    } else {
+        int err = errno;
+        rep->last_errno = err;
+    }
+}
+
+int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *out) {
+    if (plan == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    kira_gm_apply_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+
+    /* 1. Low-latency timer slack (1 ns when active; 0UL resets to kernel default on deactivate) */
+    unsigned long slack_ns = plan->active ? 1UL : 0UL;
+    if (prctl(PR_SET_TIMERSLACK, slack_ns, 0UL, 0UL, 0UL) == 0) {
+        rep.timerslack_applied = true;
+    } else {
+        rep.last_errno = errno;
+    }
+
+    /* 2. CPU affinity pinning (if plan specifies a non-zero mask) */
+    if (plan->cpu_affinity_mask != 0u) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        for (uint32_t cpu = 0u; cpu < KIRA_GM_MAX_CORES && cpu < (uint32_t)CPU_SETSIZE; ++cpu) {
+            if (((plan->cpu_affinity_mask >> cpu) & 1ULL) != 0ULL) {
+                CPU_SET(cpu, &cpuset);
+            }
+        }
+        if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            rep.affinity_applied = true;
+        } else {
+            rep.last_errno = errno;
+        }
+    }
+
+    /* 3. Best-effort EEVDF slice via SYS_sched_setattr with graceful fallback
+     *    to setpriority(PRIO_PROCESS, 0, renice_value) on EPERM/ENOSYS/EINVAL */
+    kira_gm_apply_sched_self(plan, &rep);
+
+    /* 4. Best-effort Linux I/O priority (EPERM/EACCES is non-fatal) */
+#ifdef SYS_ioprio_set
+    {
+        uint16_t ioprio_val = plan->ioprio_encoded;
+        if (ioprio_val == 0u && plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE) {
+            ioprio_val = kira_gm_ioprio_encode(plan->ioprio_class, plan->ioprio_level);
+        }
+        if (ioprio_val != 0u) {
+            /* IOPRIO_WHO_PROCESS = 1, who = 0 (current process) */
+            if (syscall(SYS_ioprio_set, 1, 0, (int)ioprio_val) == 0) {
+                rep.ioprio_applied = true;
+            } else {
+                int err = errno;
+                rep.last_errno = err;
+            }
+        }
+    }
+#endif
+
+    if (out != NULL) {
+        *out = rep;
+    }
+    return KIRA_GM_OK;
+}
+
+/* --- Thermal guardrail & AI GPU-yield signal (C16 groundwork) --- */
+
+int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
+    if (ctx == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    ctx->last_temp_mc = temp_mc;
+
+    if (temp_mc >= KIRA_GAMEMODE_THERMAL_CUTOFF_MC) {
+        if (!ctx->thermal_guard_tripped) {
+            ctx->thermal_guard_tripped = true;
+            ctx->thermal_trip_count++;
+        }
+        if (ctx->active) {
+            ctx->active = false;
+            ctx->deactivation_count++;
+            (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
+        }
+        if (ctx->has_plan) {
+            ctx->current_plan.active = false;
+            ctx->current_plan.cpu_governor = KIRA_GM_GOV_SCHEDUTIL;
+            ctx->current_plan.ioprio_class = KIRA_GM_IOPRIO_CLASS_BE;
+            ctx->current_plan.ioprio_level = 4u;
+            ctx->current_plan.ioprio_encoded = kira_gm_ioprio_encode(
+                KIRA_GM_IOPRIO_CLASS_BE, 4u);
+            ctx->current_plan.renice_value = 0;
+            ctx->current_plan.split_lock_mitigate_off = false;
+            ctx->current_plan.gpu_profile = KIRA_GM_GPU_AUTO;
+            ctx->current_plan.compositor_flags = KIRA_GM_COMP_NONE;
+            ctx->current_plan.compositor_unredirect = false;
+            ctx->current_plan.inhibit_idle = false;
+            ctx->current_plan.inhibit_screensaver = false;
+            ctx->current_plan.inhibit_notifications = false;
+            ctx->current_plan.allow_tearing_vrr = false;
+            ctx->current_plan.eevdf_slice_ns = KIRA_GM_EEVDF_SLICE_IDLE_NS;
+            ctx->current_plan.cgroup_weight = KIRA_GM_CGROUP_WEIGHT_IDLE;
+        }
+        return KIRA_GM_OK;
+    }
+
+    /* Below thermal cutoff: clear thermal guard and re-engage if games are active */
+    ctx->thermal_guard_tripped = false;
+    if (ctx->active_count > 0u && !ctx->active) {
+        ctx->active = true;
+        ctx->activation_count++;
+    }
+    return KIRA_GM_OK;
+}
+
+bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx) {
+    if (ctx == NULL) {
+        return false;
+    }
+    return kira_gm_is_active(ctx);
+}
+
+/* --- RFC-W25-T3 shader-cache & launch-env policy helpers --- */
+
+int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb) {
+    if (dir == NULL || dir[0] != '/' || dir[1] == '\0') {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (max_gb < KIRA_GM_SHADER_CACHE_MIN_GB ||
+        max_gb > KIRA_GM_SHADER_CACHE_MAX_GB) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    size_t len = 0u;
+    for (const char *p = dir; *p != '\0'; ++p) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20u || ch == 0x7Fu) {
+            return KIRA_GM_ERR_INVALID;
+        }
+        len++;
+        if (len >= 4096u) {
+            return KIRA_GM_ERR_INVALID;
+        }
+    }
+
+    if (strstr(dir, "..") != NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    const char *scan = dir;
+    while ((scan = strstr(scan, "/tmp")) != NULL) {
+        if (scan[4] == '\0' || scan[4] == '/') {
+            return KIRA_GM_ERR_INVALID;
+        }
+        scan += 4;
+    }
+
+    return KIRA_GM_OK;
+}
+
+int kira_gamemode_format_mesa_cache_env(const char *dir,
+                                        uint32_t max_gb,
+                                        char *out,
+                                        size_t out_cap) {
+    if (out == NULL || out_cap == 0u) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    out[0] = '\0';
+
+    if (kira_gamemode_validate_shader_cache(dir, max_gb) != KIRA_GM_OK) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    int written = snprintf(out, out_cap,
+                           "MESA_SHADER_CACHE_DIR=%s\nMESA_SHADER_CACHE_MAX_SIZE=%uG",
+                           dir, (unsigned int)max_gb);
+    if (written < 0 || (size_t)written >= out_cap) {
+        out[0] = '\0';
+        return KIRA_GM_ERR_TRUNCATED;
+    }
+
+    return KIRA_GM_OK;
+}
+
+/* --- RFC-W26-T3 Q7: Closed-loop ADPF -> SYS_sched_setattr uclamp --- */
+
+void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns) {
+    if (s == NULL) {
+        return;
+    }
+    s->target_ns = target_ns;
+    s->uclamp_min = 0u;
+    s->uclamp_max = KIRA_GM_UCLAMP_MAX;
+    s->thermal_throttled = false;
+    s->frames_reported = 0u;
+}
+
+int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
+                              uint64_t actual_ns,
+                              bool thermal_throttled) {
+    if (s == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    s->thermal_throttled = thermal_throttled;
+    s->frames_reported++;
+
+    if (thermal_throttled) {
+        s->uclamp_min = 0u;
+        s->uclamp_max = 512u;
+        return KIRA_GM_OK;
+    }
+
+    s->uclamp_max = KIRA_GM_UCLAMP_MAX;
+
+    if (s->target_ns > 0u) {
+        if ((unsigned __int128)actual_ns * 100U > (unsigned __int128)s->target_ns * 85U) {
+            if (s->uclamp_min >= 768u - 64u) {
+                s->uclamp_min = 768u;
+            } else {
+                s->uclamp_min += 64u;
+            }
+        } else if ((unsigned __int128)actual_ns * 100U < (unsigned __int128)s->target_ns * 55U) {
+            if (s->uclamp_min > 32u) {
+                s->uclamp_min -= 32u;
+            } else {
+                s->uclamp_min = 0u;
+            }
+        }
+    }
+
+    return KIRA_GM_OK;
+}
+
+int kira_gm_apply_uclamp(pid_t pid, uint32_t uclamp_min, uint32_t uclamp_max) {
+    if (pid < 0 || pid == 1 || uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return -EINVAL;
+    }
+
+    kira_sched_attr_t attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.size = (uint32_t)sizeof(attr);
+    attr.sched_flags = (uint64_t)(SCHED_FLAG_KEEP_ALL |
+                                  SCHED_FLAG_UTIL_CLAMP_MIN |
+                                  SCHED_FLAG_UTIL_CLAMP_MAX);
+    attr.sched_util_min = uclamp_min;
+    attr.sched_util_max = uclamp_max;
+
+#ifdef SYS_sched_setattr
+    errno = 0;
+    if (syscall(SYS_sched_setattr, pid, &attr, 0U) == 0) {
+        return 0;
+    }
+    int err = errno;
+    if (err == EPERM || err == EACCES || err == ENOSYS || err == EOPNOTSUPP) {
+        return 1;
+    }
+    return (err > 0) ? -err : -EINVAL;
+#else
+    (void)attr;
+    return 1;
+#endif
+}

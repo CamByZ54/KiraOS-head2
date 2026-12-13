@@ -1,0 +1,144 @@
+name: KiraOS Build, Visual QA & Bootable UEFI ISO
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-userland:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Build Dependencies
+        run: sudo apt-get update && sudo apt-get install -y gcc make python3 python3-pil
+      - name: Compile KiraOS Custom Userland (Zero Warnings)
+        run: make -j$(nproc)
+      - name: Run Native Unit & Visual Render Verification
+        run: |
+          make test
+          ./build/kira-compositor --render-ppm build/desktop.ppm
+          python3 -c "from PIL import Image; Image.open('build/desktop.ppm').save('build/kiraos_desktop.png')"
+      - name: Upload Live Rendered Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiraos-desktop-preview
+          path: build/kiraos_desktop.png
+
+  build-uefi-iso:
+    needs: build-userland
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile ISO Userland Against Debian Bookworm ABI (glibc 2.36)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/src" -w /src debian:bookworm bash -c '
+            set -e
+            apt-get update -qq
+            apt-get install -y -qq --no-install-recommends gcc libc6-dev make
+            make clean && make -j"$(nproc)"
+          '
+      - name: Install ISO Build & Live UEFI Boot QA Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mmdebstrap debian-archive-keyring squashfs-tools grub-pc-bin grub-efi-amd64-bin xorriso mtools qemu-system-x86 ovmf python3 python3-pil
+      - name: Build Bootable KiraOS UEFI ISO (with Chroot ABI Gate)
+        run: sudo KIRA_SKIP_HOST_BUILD=1 bash scripts/kira-build-iso.sh
+      - name: Live UEFI Boot QA (QEMU + OVMF + Serial & Framebuffer Proof)
+        run: |
+          python3 - << 'PYEOF'
+          import os, shutil, socket, subprocess, time
+          from pathlib import Path
+          from PIL import Image
+
+          isos = sorted(Path("build").glob("KiraOS-*-x86_64-uefi.iso"))
+          assert isos, "Built UEFI ISO not found"
+          iso = isos[0]
+          qa = Path("/tmp/ci_uefi_boot_qa")
+          qa.mkdir(parents=True, exist_ok=True)
+          ovmf_vars = qa / "OVMF_VARS.fd"
+          shutil.copyfile("/usr/share/OVMF/OVMF_VARS.fd", ovmf_vars)
+          serial_log = qa / "uefi_serial.log"
+          mon_sock = qa / "qemu.mon"
+          for p in (serial_log, mon_sock):
+              if p.exists(): p.unlink()
+
+          kvm_args = ["-enable-kvm", "-cpu", "host"] if os.path.exists("/dev/kvm") else ["-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"]
+          cmd = [
+              "qemu-system-x86_64", "-machine", "q35", *kvm_args,
+              "-m", "2048", "-smp", "2",
+              "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE.fd",
+              "-drive", f"if=pflash,format=raw,file={ovmf_vars}",
+              "-cdrom", str(iso), "-boot", "d",
+              "-vga", "std", "-display", "none",
+              "-serial", f"file:{serial_log}",
+              "-monitor", f"unix:{mon_sock},server,nowait",
+              "-no-reboot",
+          ]
+          proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+          for _ in range(50):
+              if mon_sock.exists(): break
+              time.sleep(0.2)
+
+          def mon(c):
+              s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              s.settimeout(5); s.connect(str(mon_sock))
+              time.sleep(0.1)
+              try: s.recv(4096)
+              except Exception: pass
+              s.sendall((c + "\n").encode())
+              time.sleep(0.2)
+              try: s.recv(4096)
+              except Exception: pass
+              s.close()
+
+          start = time.time()
+          booted_pid1 = False
+          for t_mark in (6, 20, 40, 60):
+              while time.time() - start < t_mark:
+                  if proc.poll() is not None: break
+                  if serial_log.exists():
+                      txt = serial_log.read_text(errors="replace")
+                      if "KiraOS Native PID-1 Supervisor (live PID-1)" in txt and "Listening on AF_UNIX IPC socket" in txt:
+                          booted_pid1 = True
+                          break
+                  time.sleep(1)
+              if proc.poll() is not None: break
+              ppm = qa / f"uefi_boot_t{t_mark}s.ppm"
+              mon(f"screendump {ppm}")
+              if booted_pid1: break
+
+          if proc.poll() is None:
+              mon("quit")
+              try: proc.wait(timeout=5)
+              except subprocess.TimeoutExpired: proc.kill()
+
+          out_dir = Path("build/uefi_boot_qa")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(serial_log, out_dir / "uefi_serial.log")
+          for ppm in sorted(qa.glob("uefi_boot_*.ppm")):
+              Image.open(ppm).save(out_dir / ppm.with_suffix(".png").name)
+
+          log_txt = serial_log.read_text(errors="replace")
+          print("=== UEFI BOOT SERIAL LOG TAIL ===")
+          print("\n".join(log_txt.splitlines()[-80:]))
+          assert "Kernel panic" not in log_txt, "FAIL: Kernel panic during UEFI live boot!"
+          assert "GLIBC_" not in log_txt, "FAIL: GLIBC ABI mismatch during UEFI live boot!"
+          assert "KiraOS Native PID-1 Supervisor (live PID-1)" in log_txt, "FAIL: kira-init did not reach live PID-1!"
+          assert "Listening on AF_UNIX IPC socket /run/kira-ipc.sock" in log_txt, "FAIL: kira-ai IPC socket did not start!"
+          print("LIVE UEFI BOOT QA: 100% PASS!")
+          PYEOF
+      - name: Upload Live UEFI Boot Screenshots & Serial Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiraos-uefi-live-boot-qa
+          path: build/uefi_boot_qa/
+      - name: Upload Bootable KiraOS ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: KiraOS-x86_64-uefi-iso
+          path: build/KiraOS-*-x86_64-uefi.iso

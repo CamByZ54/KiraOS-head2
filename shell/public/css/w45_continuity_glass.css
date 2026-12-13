@@ -1,0 +1,632 @@
+/* ==========================================================================
+   KiraOS v0.1.0-alpha — Wave 45 Continuity & Aluminium-OS Glassmorphic Polish
+   Target: 1920x1080 HiDPI Chromium kira-shell (additive stylesheet)
+   Does not modify desktop.css, tokens.css, or w42_aluminium_glass.css
+   ========================================================================== */
+
+:root {
+  --w45-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --w45-font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --w45-glass-bg: rgba(18, 20, 26, 0.62);
+  --w45-glass-bg-hover: rgba(26, 30, 39, 0.74);
+  --w45-glass-bg-elevated: rgba(16, 18, 24, 0.78);
+  --w45-glass-card-bg: rgba(255, 255, 255, 0.055);
+  --w45-glass-card-hover: rgba(255, 255, 255, 0.085);
+
+  --w45-specular-border: rgba(255, 255, 255, 0.22);
+  --w45-specular-border-strong: rgba(255, 255, 255, 0.32);
+  --w45-specular-inset: rgba(255, 255, 255, 0.16);
+  --w45-hairline: rgba(255, 255, 255, 0.10);
+
+  --w45-text-primary: rgba(248, 250, 252, 0.96);
+  --w45-text-secondary: rgba(226, 232, 240, 0.72);
+  --w45-text-muted: rgba(203, 213, 225, 0.56);
+
+  --w45-live-green: #34d399;
+  --w45-live-green-bright: #4ade80;
+  --w45-live-green-glow: rgba(52, 211, 153, 0.45);
+  --w45-accent-blue: #60a5fa;
+  --w45-accent-cyan: #22d3ee;
+  --w45-accent-violet: #a78bfa;
+  --w45-accent-amber: #fbbf24;
+
+  --w45-menubar-height: 30px;
+  --w45-dock-safe-bottom: 14px;
+  --w45-stage-safe-left: 14px;
+
+  --w45-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --w45-ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+/* --------------------------------------------------------------------------
+   1. Global Inter Optical Typography & HiDPI Font Rendering
+   -------------------------------------------------------------------------- */
+
+html,
+body,
+.kira-shell,
+.w45-island-pill,
+.w45-continuity-popover {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv02" 1, "cv03" 1, "cv04" 1, "cv11" 1;
+}
+
+/* --------------------------------------------------------------------------
+   2. macOS/iOS Dynamic Island Continuity Pill (.w45-island-pill)
+      Centered in top menu bar without colliding with left/right menu items
+   -------------------------------------------------------------------------- */
+
+.w45-island-pill {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%) translateZ(0);
+  z-index: 40;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+
+  height: 24px;
+  min-width: 148px;
+  max-width: min(360px, calc(100vw - 620px));
+  padding: 0 12px;
+  margin: 0;
+  box-sizing: border-box;
+
+  font-family: var(--w45-font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.011em;
+  font-variant-numeric: tabular-nums;
+  color: var(--w45-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+
+  background: var(--w45-glass-bg);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--w45-specular-border);
+  border-radius: 9999px;
+
+  box-shadow:
+    inset 0 1px 0 var(--w45-specular-inset),
+    0 2px 10px rgba(0, 0, 0, 0.32),
+    0 1px 2px rgba(0, 0, 0, 0.24);
+
+  cursor: pointer;
+  user-select: none;
+  pointer-events: auto;
+  appearance: none;
+  outline: none;
+  will-change: transform, background-color, box-shadow;
+
+  transition:
+    transform 220ms var(--w45-ease-spring),
+    background-color 180ms var(--w45-ease-smooth),
+    border-color 180ms var(--w45-ease-smooth),
+    box-shadow 220ms var(--w45-ease-smooth);
+}
+
+.w45-island-pill:hover {
+  background: var(--w45-glass-bg-hover);
+  border-color: var(--w45-specular-border-strong);
+  transform: translate(-50%, -50%) scale(1.02) translateZ(0);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    0 6px 18px rgba(0, 0, 0, 0.38),
+    0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.w45-island-pill:active {
+  transform: translate(-50%, -50%) scale(0.985) translateZ(0);
+}
+
+.w45-island-pill:focus-visible {
+  border-color: rgba(96, 165, 250, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 0 0 2px rgba(96, 165, 250, 0.32),
+    0 4px 14px rgba(0, 0, 0, 0.36);
+}
+
+.w45-island-pill[aria-expanded="true"],
+.w45-island-pill.is-open,
+.w45-island-pill.active {
+  background: var(--w45-glass-bg-elevated);
+  border-color: var(--w45-specular-border-strong);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 8px 22px rgba(0, 0, 0, 0.44),
+    0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* Pulsing live green status dot */
+.w45-island-pill .w45-live-dot,
+.w45-island-pill .w45-island-dot {
+  position: relative;
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--w45-live-green-bright);
+  box-shadow: 0 0 8px var(--w45-live-green-glow);
+}
+
+.w45-island-pill .w45-live-dot::after,
+.w45-island-pill .w45-island-dot::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 1.5px solid var(--w45-live-green);
+  opacity: 0;
+  animation: w45-live-pulse 2.4s cubic-bezier(0.24, 0, 0.38, 1) infinite;
+}
+
+@keyframes w45-live-pulse {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.w45-island-pill .w45-island-label {
+  font-weight: 500;
+  letter-spacing: -0.012em;
+  color: var(--w45-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.w45-island-pill .w45-island-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 10px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.w45-island-pill .w45-island-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.008em;
+  color: var(--w45-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.w45-island-pill .w45-island-chevron {
+  flex: 0 0 auto;
+  width: 10px;
+  height: 10px;
+  opacity: 0.65;
+  transition: transform 200ms var(--w45-ease-spring), opacity 160ms ease;
+}
+
+.w45-island-pill[aria-expanded="true"] .w45-island-chevron,
+.w45-island-pill.is-open .w45-island-chevron {
+  transform: rotate(180deg);
+  opacity: 0.95;
+}
+
+/* --------------------------------------------------------------------------
+   3. Compact Floating Continuity & WindowServer Status Popover
+      (.w45-continuity-popover — hidden by default, toggled on pill click)
+   -------------------------------------------------------------------------- */
+
+.w45-continuity-popover {
+  position: fixed;
+  top: calc(var(--w45-menubar-height) + 10px);
+  left: 50%;
+  z-index: 9600;
+
+  width: 356px;
+  max-width: calc(100vw - 32px);
+  padding: 14px;
+  box-sizing: border-box;
+
+  font-family: var(--w45-font-sans);
+  font-size: 12.5px;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  color: var(--w45-text-primary);
+
+  background: var(--w45-glass-bg-elevated);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid var(--w45-specular-border);
+  border-radius: 18px;
+
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    0 24px 60px rgba(0, 0, 0, 0.56),
+    0 6px 18px rgba(0, 0, 0, 0.34);
+
+  /* Hidden by default */
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, -8px) scale(0.965) translateZ(0);
+  transform-origin: top center;
+  will-change: opacity, transform;
+
+  transition:
+    opacity 190ms var(--w45-ease-smooth),
+    transform 240ms var(--w45-ease-spring),
+    visibility 0s linear 190ms;
+}
+
+/* Cleanly shown when toggled via class or state attribute */
+.w45-continuity-popover.is-open,
+.w45-continuity-popover.open,
+.w45-continuity-popover.visible,
+.w45-continuity-popover[data-open="true"],
+.w45-continuity-popover[aria-hidden="false"] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, 0) scale(1) translateZ(0);
+  transition:
+    opacity 200ms var(--w45-ease-smooth),
+    transform 260ms var(--w45-ease-spring),
+    visibility 0s linear 0s;
+}
+
+/* Subtle top specular caret notch */
+.w45-continuity-popover::before {
+  content: "";
+  position: absolute;
+  top: -5px;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translateX(-50%) rotate(45deg);
+  background: rgba(20, 23, 31, 0.86);
+  border-top: 1px solid var(--w45-specular-border);
+  border-left: 1px solid var(--w45-specular-border);
+  pointer-events: none;
+}
+
+/* Popover Header */
+.w45-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--w45-hairline);
+}
+
+.w45-popover-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.w45-popover-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--w45-text-primary);
+  margin: 0;
+}
+
+.w45-popover-subtitle {
+  font-size: 11px;
+  font-weight: 450;
+  letter-spacing: -0.006em;
+  color: var(--w45-text-muted);
+  margin: 0;
+}
+
+.w45-popover-live-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--w45-live-green-bright);
+  background: rgba(52, 211, 153, 0.14);
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  white-space: nowrap;
+}
+
+/* Popover Telemetry Stack */
+.w45-popover-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.w45-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: var(--w45-glass-card-bg);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.w45-status-card:hover {
+  background: var(--w45-glass-card-hover);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.w45-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.w45-status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 550;
+  letter-spacing: -0.01em;
+  color: var(--w45-text-primary);
+}
+
+.w45-status-meta {
+  font-size: 11px;
+  color: var(--w45-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.w45-mono-metric {
+  font-family: var(--w45-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
+  color: var(--w45-text-secondary);
+}
+
+/* Reusable semantic status badges */
+.w45-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.005em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3a. IOSurface Zero-Copy Status */
+.w45-badge-iosurface,
+.w45-badge-ok {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.30);
+}
+
+/* 3b. CoreAudio HAL 48kHz / 0-xrun Meter */
+.w45-coreaudio-meter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.w45-meter-track {
+  position: relative;
+  flex: 1 1 auto;
+  height: 5px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.10);
+  overflow: hidden;
+}
+
+.w45-meter-fill {
+  height: 100%;
+  width: var(--w45-audio-level, 42%);
+  border-radius: inherit;
+  background: linear-gradient(90deg, #34d399 0%, #22d3ee 68%, #60a5fa 100%);
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.38);
+  transition: width 140ms linear;
+}
+
+.w45-badge-xrun {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.16);
+  border: 1px solid rgba(96, 165, 250, 0.30);
+}
+
+/* 3c. Handoff Peer Badge */
+.w45-peer-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #ddd6fe;
+  background: rgba(139, 92, 246, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.32);
+  white-space: nowrap;
+}
+
+.w45-peer-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--w45-accent-violet);
+  box-shadow: 0 0 6px rgba(167, 139, 250, 0.65);
+}
+
+/* 3d. Android Desktop Input Mode */
+.w45-input-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(251, 191, 36, 0.30);
+  white-space: nowrap;
+}
+
+.w45-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--w45-hairline);
+  font-size: 10.5px;
+  color: var(--w45-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+   4. Crisp Anti-Overlap Polish for 1920x1080 HiDPI Rendering
+      Dock safe bottom anchor + Stage Manager depth shadow without clipping
+   -------------------------------------------------------------------------- */
+
+/* Keep .dock cleanly anchored at bottom with safe margin and crisp glass rim */
+.dock {
+  bottom: max(var(--w45-dock-safe-bottom), env(safe-area-inset-bottom, 14px));
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
+  border-color: var(--w45-specular-border);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    0 18px 44px rgba(0, 0, 0, 0.48),
+    0 4px 12px rgba(0, 0, 0, 0.28);
+  transform-origin: bottom center;
+  will-change: transform;
+}
+
+/* Stage Manager strip: crisp depth shadow without clipping active windows */
+.stage-manager,
+.stage-manager-strip,
+.stage-strip,
+#stage-manager {
+  overflow: visible;
+  pointer-events: none;
+}
+
+.stage-manager > *,
+.stage-manager-strip > *,
+.stage-strip > *,
+#stage-manager > * {
+  pointer-events: auto;
+}
+
+.stage-manager .stage-card,
+.stage-manager .stage-thumb,
+.stage-manager-strip .stage-card,
+.stage-manager-strip .stage-thumb,
+.stage-strip .stage-card,
+#stage-manager .stage-card {
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 14px 30px rgba(0, 0, 0, 0.42),
+    0 3px 10px rgba(0, 0, 0, 0.26);
+  transition:
+    transform 220ms var(--w45-ease-spring),
+    box-shadow 220ms var(--w45-ease-smooth),
+    border-color 180ms ease;
+}
+
+.stage-manager .stage-card:hover,
+.stage-manager .stage-thumb:hover,
+.stage-manager-strip .stage-card:hover,
+.stage-manager-strip .stage-thumb:hover,
+.stage-strip .stage-card:hover,
+#stage-manager .stage-card:hover {
+  border-color: var(--w45-specular-border-strong);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.22),
+    0 20px 38px rgba(0, 0, 0, 0.50),
+    0 4px 14px rgba(0, 0, 0, 0.30);
+}
+
+/* 1920x1080 HiDPI layout & anti-overlap refinements */
+@media (min-width: 1600px) and (min-height: 900px) {
+  .w45-island-pill {
+    max-width: 380px;
+    padding: 0 14px;
+    height: 24px;
+  }
+
+  .w45-continuity-popover {
+    width: 364px;
+    top: calc(var(--w45-menubar-height) + 12px);
+  }
+
+  .dock {
+    bottom: 14px;
+  }
+
+  .stage-manager,
+  .stage-manager-strip,
+  .stage-strip,
+  #stage-manager {
+    left: var(--w45-stage-safe-left);
+    top: calc(var(--w45-menubar-height) + 20px);
+    bottom: 96px;
+  }
+}
+
+/* HiDPI / Retina hairline border crispness */
+@media (-webkit-min-device-pixel-ratio: 1.5), (min-resolution: 1.5dppx) {
+  .w45-island-pill,
+  .w45-continuity-popover,
+  .w45-status-card {
+    border-width: 1px;
+  }
+}
+
+/* Reduced motion accessibility */
+@media (prefers-reduced-motion: reduce) {
+  .w45-island-pill,
+  .w45-continuity-popover,
+  .w45-status-card,
+  .w45-meter-fill {
+    transition: none;
+  }
+
+  .w45-island-pill .w45-live-dot::after,
+  .w45-island-pill .w45-island-dot::after {
+    animation: none;
+    opacity: 0;
+  }
+}

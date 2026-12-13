@@ -1,0 +1,15 @@
+build/
+*.o
+*.a
+*.so
+*.ppm
+*.iso
+*.img
+*.tar.xz
+*.tar.gz
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/

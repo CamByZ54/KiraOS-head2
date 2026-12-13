@@ -1,0 +1,899 @@
+/*
+ * KiraOS v3.2.0 - Vulkan Bindless Descriptor Pool & Generational Slot Allocator
+ *
+ * Implementation of:
+ *   1. Per-type Vulkan descriptor pool with atomic all-or-nothing layout
+ *      budget deduction, set-level free (when enabled), and O(N) pool reset.
+ *   2. Bindless generational resource-slot table packing
+ *      `(generation << 16) | index` handles for O(1) allocation, free,
+ *      in-place update-after-bind, and stale/use-after-free detection.
+ */
+
+#include "kira_vk_desc.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* -------------------------------------------------------------------------
+ * Internal types & helper routines
+ * ------------------------------------------------------------------------- */
+
+struct kira_vkdesc_set_slot {
+    uint32_t generation;
+    uint32_t counts[KIRA_VKDESC_TYPE_COUNT];
+    uint32_t total_descriptors;
+    uint32_t binding_count;
+    bool     occupied;
+    bool     update_after_bind;
+};
+
+struct kira_vkdesc_bindless_slot {
+    uint16_t                     generation;
+    bool                         occupied;
+    kira_vkdesc_bindless_entry_t entry;
+};
+
+static inline kira_vkdesc_set_handle_t kira_vkdesc_set_pack(
+    uint32_t generation,
+    uint32_t index)
+{
+    return ((uint64_t)generation << 32) | (uint64_t)index;
+}
+
+static inline uint32_t kira_vkdesc_set_index(kira_vkdesc_set_handle_t handle)
+{
+    return (uint32_t)(handle & 0xFFFFFFFFu);
+}
+
+static inline uint32_t kira_vkdesc_set_generation(
+    kira_vkdesc_set_handle_t handle)
+{
+    return (uint32_t)((handle >> 32) & 0xFFFFFFFFu);
+}
+
+static inline uint32_t kira_vkdesc_next_gen32(uint32_t gen)
+{
+    return (gen == UINT32_MAX) ? 1u : (gen + 1u);
+}
+
+static inline uint16_t kira_vkdesc_next_gen16(uint16_t gen)
+{
+    return (gen == UINT16_MAX) ? 1u : (uint16_t)(gen + 1u);
+}
+
+static inline bool kira_vkdesc_type_valid(kira_vkdesc_type_t type)
+{
+    return (type >= KIRA_VKDESC_TYPE_UNIFORM_BUFFER) &&
+           (type < KIRA_VKDESC_TYPE_COUNT);
+}
+
+/* -------------------------------------------------------------------------
+ * Descriptor Pool & Set Layout Implementation
+ * ------------------------------------------------------------------------- */
+
+kira_vkdesc_status_t kira_vkdesc_pool_init(
+    kira_vkdesc_pool_t *pool,
+    const kira_vkdesc_pool_config_t *config)
+{
+    if (!pool || !config) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (config->max_sets == 0u) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    const uint32_t known_pool_flags =
+        KIRA_VKDESC_POOL_FREE_DESCRIPTOR_SET |
+        KIRA_VKDESC_POOL_UPDATE_AFTER_BIND;
+    if ((config->flags & ~known_pool_flags) != 0u) {
+        return KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS;
+    }
+
+    uint64_t total_capacity = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++i) {
+        total_capacity += (uint64_t)config->capacity[i];
+    }
+    if (total_capacity == 0u) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    size_t max_sets_sz = (size_t)config->max_sets;
+    if (max_sets_sz > SIZE_MAX / sizeof(kira_vkdesc_set_slot_t)) {
+        return KIRA_VKDESC_ERR_OVERFLOW;
+    }
+
+    memset(pool, 0, sizeof(*pool));
+
+    pool->slots = (kira_vkdesc_set_slot_t *)calloc(
+        (size_t)config->max_sets, sizeof(kira_vkdesc_set_slot_t));
+    if (!pool->slots) {
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+
+    pool->free_stack = (uint32_t *)calloc(
+        (size_t)config->max_sets, sizeof(uint32_t));
+    if (!pool->free_stack) {
+        free(pool->slots);
+        pool->slots = NULL;
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+
+    pool->max_sets = config->max_sets;
+    pool->flags = config->flags;
+    pool->pool_epoch = 1u;
+    for (uint32_t i = 0u; i < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++i) {
+        pool->capacity[i] = config->capacity[i];
+        pool->used[i] = 0u;
+    }
+
+    /* Populate free stack so slot 0 is allocated first. */
+    for (uint32_t i = 0u; i < config->max_sets; ++i) {
+        pool->slots[i].generation = 1u;
+        pool->slots[i].occupied = false;
+        pool->free_stack[i] = config->max_sets - 1u - i;
+    }
+    pool->free_top = config->max_sets;
+    pool->initialized = true;
+
+    return KIRA_VKDESC_OK;
+}
+
+void kira_vkdesc_pool_destroy(kira_vkdesc_pool_t *pool)
+{
+    if (!pool) {
+        return;
+    }
+    free(pool->slots);
+    free(pool->free_stack);
+    memset(pool, 0, sizeof(*pool));
+}
+
+kira_vkdesc_status_t kira_vkdesc_validate_layout(
+    const kira_vkdesc_set_layout_t *layout,
+    uint32_t out_type_totals[KIRA_VKDESC_TYPE_COUNT])
+{
+    if (!layout || !layout->bindings || layout->binding_count == 0u) {
+        return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+    }
+
+    const uint32_t known_binding_flags =
+        KIRA_VKDESC_BINDING_UPDATE_AFTER_BIND |
+        KIRA_VKDESC_BINDING_PARTIALLY_BOUND |
+        KIRA_VKDESC_BINDING_VARIABLE_COUNT;
+    const uint32_t known_stages = KIRA_VKDESC_STAGE_ALL;
+
+    uint32_t totals[KIRA_VKDESC_TYPE_COUNT];
+    memset(totals, 0, sizeof(totals));
+
+    uint32_t max_binding_num = 0u;
+    bool has_variable_count = false;
+    uint32_t variable_count_binding = 0u;
+    uint32_t grand_total = 0u;
+
+    for (uint32_t i = 0u; i < layout->binding_count; ++i) {
+        const kira_vkdesc_binding_t *b = &layout->bindings[i];
+
+        if (!kira_vkdesc_type_valid(b->type)) {
+            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        }
+        if (b->descriptor_count == 0u) {
+            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        }
+        if (b->stage_flags == 0u || (b->stage_flags & ~known_stages) != 0u) {
+            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        }
+        if ((b->binding_flags & ~known_binding_flags) != 0u) {
+            return KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS;
+        }
+
+        /* Duplicate binding number check */
+        for (uint32_t j = 0u; j < i; ++j) {
+            if (layout->bindings[j].binding == b->binding) {
+                return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            }
+        }
+
+        if (b->binding > max_binding_num) {
+            max_binding_num = b->binding;
+        }
+
+        if ((b->binding_flags & KIRA_VKDESC_BINDING_VARIABLE_COUNT) != 0u) {
+            if (has_variable_count) {
+                /* Vulkan spec: at most one VARIABLE_DESCRIPTOR_COUNT binding */
+                return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            }
+            has_variable_count = true;
+            variable_count_binding = b->binding;
+        }
+
+        /* Checked addition per descriptor type and across all bindings */
+        if (b->descriptor_count > UINT32_MAX - totals[b->type] ||
+            b->descriptor_count > UINT32_MAX - grand_total) {
+            return KIRA_VKDESC_ERR_OVERFLOW;
+        }
+        totals[b->type] += b->descriptor_count;
+        grand_total += b->descriptor_count;
+    }
+
+    /* Vulkan spec: VARIABLE_DESCRIPTOR_COUNT must be the highest binding */
+    if (has_variable_count && variable_count_binding != max_binding_num) {
+        return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+    }
+
+    if (out_type_totals) {
+        memcpy(out_type_totals, totals, sizeof(totals));
+    }
+
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_alloc_set(
+    kira_vkdesc_pool_t *pool,
+    const kira_vkdesc_set_layout_t *layout,
+    kira_vkdesc_set_handle_t *out_set)
+{
+    if (!pool || !pool->initialized || !pool->slots || !pool->free_stack ||
+        !layout || !out_set) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+    *out_set = KIRA_VKDESC_SET_INVALID;
+
+    uint32_t required[KIRA_VKDESC_TYPE_COUNT];
+    kira_vkdesc_status_t st = kira_vkdesc_validate_layout(layout, required);
+    if (st != KIRA_VKDESC_OK) {
+        pool->failed_allocs++;
+        return st;
+    }
+
+    /* Check UPDATE_AFTER_BIND compatibility */
+    bool needs_uab = false;
+    for (uint32_t i = 0u; i < layout->binding_count; ++i) {
+        if ((layout->bindings[i].binding_flags &
+             KIRA_VKDESC_BINDING_UPDATE_AFTER_BIND) != 0u) {
+            needs_uab = true;
+            break;
+        }
+    }
+    if (needs_uab &&
+        (pool->flags & KIRA_VKDESC_POOL_UPDATE_AFTER_BIND) == 0u) {
+        pool->failed_allocs++;
+        return KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS;
+    }
+
+    /* Phase 1: Atomic pre-flight check (sets + all descriptor types).
+     * Zero pool state is mutated until every requirement is verified. */
+    if (pool->active_sets >= pool->max_sets || pool->free_top == 0u) {
+        pool->failed_allocs++;
+        return KIRA_VKDESC_ERR_MAX_SETS_REACHED;
+    }
+
+    uint32_t total_descs = 0u;
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        if (pool->used[t] > pool->capacity[t]) {
+            pool->failed_allocs++;
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        uint32_t remaining = pool->capacity[t] - pool->used[t];
+        if (required[t] > remaining) {
+            pool->failed_allocs++;
+            return KIRA_VKDESC_ERR_OUT_OF_POOL_MEMORY;
+        }
+        if (required[t] > UINT32_MAX - pool->used[t] ||
+            required[t] > UINT32_MAX - total_descs) {
+            pool->failed_allocs++;
+            return KIRA_VKDESC_ERR_OVERFLOW;
+        }
+        total_descs += required[t];
+    }
+
+    /* Phase 2: Commit deduction and claim slot atomically. */
+    uint32_t slot_idx = pool->free_stack[pool->free_top - 1u];
+    if (slot_idx >= pool->max_sets) {
+        pool->failed_allocs++;
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+    pool->free_top--;
+    kira_vkdesc_set_slot_t *slot = &pool->slots[slot_idx];
+
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        pool->used[t] += required[t];
+        slot->counts[t] = required[t];
+    }
+
+    slot->total_descriptors = total_descs;
+    slot->binding_count = layout->binding_count;
+    slot->update_after_bind = needs_uab;
+    slot->occupied = true;
+
+    pool->active_sets++;
+    pool->total_allocs++;
+
+    *out_set = kira_vkdesc_set_pack(slot->generation, slot_idx);
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_free_set(
+    kira_vkdesc_pool_t *pool,
+    kira_vkdesc_set_handle_t set)
+{
+    if (!pool || !pool->initialized || !pool->slots || !pool->free_stack) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if ((pool->flags & KIRA_VKDESC_POOL_FREE_DESCRIPTOR_SET) == 0u) {
+        return KIRA_VKDESC_ERR_FREE_NOT_ALLOWED;
+    }
+
+    if (set == KIRA_VKDESC_SET_INVALID) {
+        return KIRA_VKDESC_ERR_INVALID_HANDLE;
+    }
+
+    uint32_t idx = kira_vkdesc_set_index(set);
+    uint32_t gen = kira_vkdesc_set_generation(set);
+    if (gen == 0u || idx >= pool->max_sets) {
+        return KIRA_VKDESC_ERR_INVALID_HANDLE;
+    }
+
+    kira_vkdesc_set_slot_t *slot = &pool->slots[idx];
+    if (!slot->occupied || slot->generation != gen) {
+        return KIRA_VKDESC_ERR_STALE_HANDLE;
+    }
+
+    if (pool->free_top >= pool->max_sets || pool->active_sets == 0u) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        if (slot->counts[t] > pool->used[t]) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+    }
+
+    /* Return all descriptors to the pool */
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        pool->used[t] -= slot->counts[t];
+        slot->counts[t] = 0u;
+    }
+
+    slot->total_descriptors = 0u;
+    slot->binding_count = 0u;
+    slot->update_after_bind = false;
+    slot->occupied = false;
+    slot->generation = kira_vkdesc_next_gen32(slot->generation);
+
+    pool->free_stack[pool->free_top++] = idx;
+    pool->active_sets--;
+    pool->total_frees++;
+
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_reset_pool(kira_vkdesc_pool_t *pool)
+{
+    if (!pool || !pool->initialized || !pool->slots || !pool->free_stack) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    for (uint32_t i = 0u; i < pool->max_sets; ++i) {
+        kira_vkdesc_set_slot_t *slot = &pool->slots[i];
+        if (slot->occupied) {
+            slot->occupied = false;
+            slot->total_descriptors = 0u;
+            slot->binding_count = 0u;
+            slot->update_after_bind = false;
+            memset(slot->counts, 0, sizeof(slot->counts));
+            slot->generation = kira_vkdesc_next_gen32(slot->generation);
+        }
+        pool->free_stack[i] = pool->max_sets - 1u - i;
+    }
+
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        pool->used[t] = 0u;
+    }
+
+    pool->active_sets = 0u;
+    pool->free_top = pool->max_sets;
+    pool->pool_epoch = kira_vkdesc_next_gen32(pool->pool_epoch);
+    pool->total_resets++;
+
+    return KIRA_VKDESC_OK;
+}
+
+bool kira_vkdesc_set_is_valid(
+    const kira_vkdesc_pool_t *pool,
+    kira_vkdesc_set_handle_t set)
+{
+    if (!pool || !pool->initialized || !pool->slots ||
+        set == KIRA_VKDESC_SET_INVALID) {
+        return false;
+    }
+    uint32_t idx = kira_vkdesc_set_index(set);
+    uint32_t gen = kira_vkdesc_set_generation(set);
+    if (gen == 0u || idx >= pool->max_sets) {
+        return false;
+    }
+    const kira_vkdesc_set_slot_t *slot = &pool->slots[idx];
+    return slot->occupied && (slot->generation == gen);
+}
+
+kira_vkdesc_status_t kira_vkdesc_get_set_info(
+    const kira_vkdesc_pool_t *pool,
+    kira_vkdesc_set_handle_t set,
+    kira_vkdesc_set_info_t *out_info)
+{
+    if (!pool || !pool->initialized || !out_info) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+    if (!kira_vkdesc_set_is_valid(pool, set)) {
+        return KIRA_VKDESC_ERR_STALE_HANDLE;
+    }
+
+    uint32_t idx = kira_vkdesc_set_index(set);
+    const kira_vkdesc_set_slot_t *slot = &pool->slots[idx];
+
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->handle = set;
+    memcpy(out_info->counts, slot->counts, sizeof(slot->counts));
+    out_info->total_descriptors = slot->total_descriptors;
+    out_info->binding_count = slot->binding_count;
+    out_info->update_after_bind = slot->update_after_bind;
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_pool_get_stats(
+    const kira_vkdesc_pool_t *pool,
+    kira_vkdesc_pool_stats_t *out_stats)
+{
+    if (!pool || !pool->initialized || !out_stats) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->max_sets = pool->max_sets;
+    out_stats->active_sets = pool->active_sets;
+    out_stats->free_sets = (pool->active_sets <= pool->max_sets)
+                               ? (pool->max_sets - pool->active_sets)
+                               : 0u;
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        out_stats->capacity[t] = pool->capacity[t];
+        out_stats->used[t] = pool->used[t];
+        out_stats->remaining[t] = (pool->used[t] <= pool->capacity[t])
+                                      ? (pool->capacity[t] - pool->used[t])
+                                      : 0u;
+    }
+    out_stats->total_allocs = pool->total_allocs;
+    out_stats->total_frees = pool->total_frees;
+    out_stats->total_resets = pool->total_resets;
+    out_stats->failed_allocs = pool->failed_allocs;
+    out_stats->pool_epoch = pool->pool_epoch;
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_pool_verify(const kira_vkdesc_pool_t *pool)
+{
+    if (!pool || !pool->initialized || !pool->slots || !pool->free_stack) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (pool->active_sets > pool->max_sets ||
+        pool->free_top > pool->max_sets ||
+        pool->free_top != pool->max_sets - pool->active_sets) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+
+    uint32_t live_count = 0u;
+    uint32_t sum_counts[KIRA_VKDESC_TYPE_COUNT];
+    memset(sum_counts, 0, sizeof(sum_counts));
+
+    for (uint32_t i = 0u; i < pool->max_sets; ++i) {
+        const kira_vkdesc_set_slot_t *slot = &pool->slots[i];
+        if (slot->generation == 0u) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        if (slot->occupied) {
+            live_count++;
+            uint32_t slot_total = 0u;
+            for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+                if (slot->counts[t] > UINT32_MAX - sum_counts[t] ||
+                    slot->counts[t] > UINT32_MAX - slot_total) {
+                    return KIRA_VKDESC_ERR_CORRUPTED;
+                }
+                sum_counts[t] += slot->counts[t];
+                slot_total += slot->counts[t];
+            }
+            if (slot_total != slot->total_descriptors) {
+                return KIRA_VKDESC_ERR_CORRUPTED;
+            }
+        }
+    }
+
+    if (live_count != pool->active_sets) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        if (pool->used[t] > pool->capacity[t] ||
+            pool->used[t] != sum_counts[t]) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+    }
+
+    /* Verify every free-stack entry points to a distinct, unoccupied slot */
+    bool *seen = (bool *)calloc((size_t)pool->max_sets, sizeof(bool));
+    if (!seen) {
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+    for (uint32_t i = 0u; i < pool->free_top; ++i) {
+        uint32_t idx = pool->free_stack[i];
+        if (idx >= pool->max_sets || seen[idx] || pool->slots[idx].occupied) {
+            free(seen);
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        seen[idx] = true;
+    }
+    free(seen);
+
+    return KIRA_VKDESC_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Bindless Generational Slot Table Implementation
+ * ------------------------------------------------------------------------- */
+
+kira_vkdesc_status_t kira_vkdesc_bindless_init(
+    kira_vkdesc_bindless_table_t *table,
+    uint32_t capacity)
+{
+    if (!table || capacity == 0u ||
+        capacity > KIRA_VKDESC_BINDLESS_MAX_SLOTS) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    memset(table, 0, sizeof(*table));
+
+    table->slots = (kira_vkdesc_bindless_slot_t *)calloc(
+        (size_t)capacity, sizeof(kira_vkdesc_bindless_slot_t));
+    if (!table->slots) {
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+
+    table->free_stack = (uint16_t *)malloc(
+        (size_t)capacity * sizeof(uint16_t));
+    if (!table->free_stack) {
+        free(table->slots);
+        table->slots = NULL;
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+
+    table->capacity = capacity;
+    for (uint32_t i = 0u; i < capacity; ++i) {
+        table->slots[i].generation = 1u;
+        table->slots[i].occupied = false;
+        table->free_stack[i] = (uint16_t)(capacity - 1u - i);
+    }
+    table->free_top = capacity;
+    table->initialized = true;
+
+    return KIRA_VKDESC_OK;
+}
+
+void kira_vkdesc_bindless_destroy(kira_vkdesc_bindless_table_t *table)
+{
+    if (!table) {
+        return;
+    }
+    free(table->slots);
+    free(table->free_stack);
+    memset(table, 0, sizeof(*table));
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_alloc(
+    kira_vkdesc_bindless_table_t *table,
+    const kira_vkdesc_bindless_entry_t *entry,
+    kira_vkdesc_bindless_handle_t *out_handle)
+{
+    if (!table || !table->initialized || !table->slots || !table->free_stack ||
+        !entry || !out_handle) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+    *out_handle = KIRA_VKDESC_BINDLESS_INVALID;
+
+    if (!kira_vkdesc_type_valid(entry->type) || entry->gpu_resource_id == 0u) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (table->free_top == 0u || table->live_slots >= table->capacity) {
+        return KIRA_VKDESC_ERR_TABLE_FULL;
+    }
+
+    uint16_t idx = table->free_stack[--table->free_top];
+    kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
+
+    slot->entry = *entry;
+    slot->occupied = true;
+
+    table->live_slots++;
+    table->per_type_live[entry->type]++;
+    table->total_allocs++;
+
+    *out_handle = kira_vkdesc_bindless_pack(slot->generation, idx);
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_free(
+    kira_vkdesc_bindless_table_t *table,
+    kira_vkdesc_bindless_handle_t handle)
+{
+    if (!table || !table->initialized) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (handle == KIRA_VKDESC_BINDLESS_INVALID) {
+        table->stale_checks++;
+        return KIRA_VKDESC_ERR_INVALID_HANDLE;
+    }
+
+    uint16_t idx = kira_vkdesc_bindless_index(handle);
+    uint16_t gen = kira_vkdesc_bindless_generation(handle);
+    if (gen == 0u || (uint32_t)idx >= table->capacity) {
+        table->stale_checks++;
+        return KIRA_VKDESC_ERR_INVALID_HANDLE;
+    }
+
+    kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
+    if (!slot->occupied || slot->generation != gen) {
+        table->stale_checks++;
+        return KIRA_VKDESC_ERR_STALE_HANDLE;
+    }
+
+    kira_vkdesc_type_t prev_type = slot->entry.type;
+    if (table->free_top >= table->capacity || table->live_slots == 0u ||
+        !kira_vkdesc_type_valid(prev_type) ||
+        table->per_type_live[prev_type] == 0u) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+    memset(&slot->entry, 0, sizeof(slot->entry));
+    slot->occupied = false;
+    slot->generation = kira_vkdesc_next_gen16(slot->generation);
+
+    table->free_stack[table->free_top++] = idx;
+    table->live_slots--;
+    table->per_type_live[prev_type]--;
+    table->total_frees++;
+
+    return KIRA_VKDESC_OK;
+}
+
+bool kira_vkdesc_bindless_is_valid(
+    const kira_vkdesc_bindless_table_t *table,
+    kira_vkdesc_bindless_handle_t handle)
+{
+    if (!table || !table->initialized || !table->slots ||
+        handle == KIRA_VKDESC_BINDLESS_INVALID) {
+        return false;
+    }
+
+    uint16_t idx = kira_vkdesc_bindless_index(handle);
+    uint16_t gen = kira_vkdesc_bindless_generation(handle);
+    if (gen == 0u || (uint32_t)idx >= table->capacity) {
+        return false;
+    }
+
+    const kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
+    return slot->occupied && (slot->generation == gen);
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_get(
+    const kira_vkdesc_bindless_table_t *table,
+    kira_vkdesc_bindless_handle_t handle,
+    kira_vkdesc_bindless_entry_t *out_entry)
+{
+    if (!table || !table->initialized || !out_entry) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (!kira_vkdesc_bindless_is_valid(table, handle)) {
+        return KIRA_VKDESC_ERR_STALE_HANDLE;
+    }
+
+    uint16_t idx = kira_vkdesc_bindless_index(handle);
+    *out_entry = table->slots[idx].entry;
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_update(
+    kira_vkdesc_bindless_table_t *table,
+    kira_vkdesc_bindless_handle_t handle,
+    const kira_vkdesc_bindless_entry_t *entry)
+{
+    if (!table || !table->initialized || !entry) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (!kira_vkdesc_type_valid(entry->type) || entry->gpu_resource_id == 0u) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (!kira_vkdesc_bindless_is_valid(table, handle)) {
+        table->stale_checks++;
+        return KIRA_VKDESC_ERR_STALE_HANDLE;
+    }
+
+    uint16_t idx = kira_vkdesc_bindless_index(handle);
+    kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
+
+    if (slot->entry.type != entry->type) {
+        table->per_type_live[slot->entry.type]--;
+        table->per_type_live[entry->type]++;
+    }
+    slot->entry = *entry;
+    table->total_updates++;
+
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_reset(
+    kira_vkdesc_bindless_table_t *table)
+{
+    if (!table || !table->initialized) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    for (uint32_t i = 0u; i < table->capacity; ++i) {
+        kira_vkdesc_bindless_slot_t *slot = &table->slots[i];
+        if (slot->occupied) {
+            slot->occupied = false;
+            memset(&slot->entry, 0, sizeof(slot->entry));
+            slot->generation = kira_vkdesc_next_gen16(slot->generation);
+        }
+        table->free_stack[i] = (uint16_t)(table->capacity - 1u - i);
+    }
+
+    table->live_slots = 0u;
+    memset(table->per_type_live, 0, sizeof(table->per_type_live));
+    table->free_top = table->capacity;
+    table->total_resets++;
+
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_get_stats(
+    const kira_vkdesc_bindless_table_t *table,
+    kira_vkdesc_bindless_stats_t *out_stats)
+{
+    if (!table || !table->initialized || !out_stats) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->capacity = table->capacity;
+    out_stats->live_slots = table->live_slots;
+    out_stats->free_slots = (table->live_slots <= table->capacity)
+                                ? (table->capacity - table->live_slots)
+                                : 0u;
+    memcpy(out_stats->per_type_live, table->per_type_live,
+           sizeof(table->per_type_live));
+    out_stats->total_allocs = table->total_allocs;
+    out_stats->total_frees = table->total_frees;
+    out_stats->total_updates = table->total_updates;
+    out_stats->total_resets = table->total_resets;
+    out_stats->stale_checks = table->stale_checks;
+    return KIRA_VKDESC_OK;
+}
+
+kira_vkdesc_status_t kira_vkdesc_bindless_verify(
+    const kira_vkdesc_bindless_table_t *table)
+{
+    if (!table || !table->initialized || !table->slots || !table->free_stack) {
+        return KIRA_VKDESC_ERR_INVALID_ARG;
+    }
+
+    if (table->live_slots > table->capacity ||
+        table->free_top > table->capacity ||
+        table->free_top != table->capacity - table->live_slots) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+
+    uint32_t live_count = 0u;
+    uint32_t type_counts[KIRA_VKDESC_TYPE_COUNT];
+    memset(type_counts, 0, sizeof(type_counts));
+
+    for (uint32_t i = 0u; i < table->capacity; ++i) {
+        const kira_vkdesc_bindless_slot_t *slot = &table->slots[i];
+        if (slot->generation == 0u) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        if (slot->occupied) {
+            if (!kira_vkdesc_type_valid(slot->entry.type) ||
+                slot->entry.gpu_resource_id == 0u) {
+                return KIRA_VKDESC_ERR_CORRUPTED;
+            }
+            live_count++;
+            type_counts[slot->entry.type]++;
+        }
+    }
+
+    if (live_count != table->live_slots) {
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
+
+    for (uint32_t t = 0u; t < (uint32_t)KIRA_VKDESC_TYPE_COUNT; ++t) {
+        if (type_counts[t] != table->per_type_live[t]) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+    }
+
+    bool *seen = (bool *)calloc((size_t)table->capacity, sizeof(bool));
+    if (!seen) {
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+    for (uint32_t i = 0u; i < table->free_top; ++i) {
+        uint16_t idx = table->free_stack[i];
+        if ((uint32_t)idx >= table->capacity || seen[idx] ||
+            table->slots[idx].occupied) {
+            free(seen);
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        seen[idx] = true;
+    }
+    free(seen);
+
+    return KIRA_VKDESC_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * Diagnostic string helpers
+ * ------------------------------------------------------------------------- */
+
+const char *kira_vkdesc_type_name(kira_vkdesc_type_t type)
+{
+    switch (type) {
+    case KIRA_VKDESC_TYPE_UNIFORM_BUFFER:
+        return "UNIFORM_BUFFER";
+    case KIRA_VKDESC_TYPE_STORAGE_BUFFER:
+        return "STORAGE_BUFFER";
+    case KIRA_VKDESC_TYPE_COMBINED_IMAGE_SAMPLER:
+        return "COMBINED_IMAGE_SAMPLER";
+    case KIRA_VKDESC_TYPE_STORAGE_IMAGE:
+        return "STORAGE_IMAGE";
+    case KIRA_VKDESC_TYPE_ACCEL_STRUCT:
+        return "ACCEL_STRUCT";
+    default:
+        return "UNKNOWN";
+    }
+}
+
+const char *kira_vkdesc_status_str(kira_vkdesc_status_t status)
+{
+    switch (status) {
+    case KIRA_VKDESC_OK:
+        return "OK";
+    case KIRA_VKDESC_ERR_INVALID_ARG:
+        return "ERR_INVALID_ARG";
+    case KIRA_VKDESC_ERR_INVALID_LAYOUT:
+        return "ERR_INVALID_LAYOUT";
+    case KIRA_VKDESC_ERR_OUT_OF_POOL_MEMORY:
+        return "ERR_OUT_OF_POOL_MEMORY";
+    case KIRA_VKDESC_ERR_MAX_SETS_REACHED:
+        return "ERR_MAX_SETS_REACHED";
+    case KIRA_VKDESC_ERR_FREE_NOT_ALLOWED:
+        return "ERR_FREE_NOT_ALLOWED";
+    case KIRA_VKDESC_ERR_INVALID_HANDLE:
+        return "ERR_INVALID_HANDLE";
+    case KIRA_VKDESC_ERR_STALE_HANDLE:
+        return "ERR_STALE_HANDLE";
+    case KIRA_VKDESC_ERR_TABLE_FULL:
+        return "ERR_TABLE_FULL";
+    case KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS:
+        return "ERR_UNSUPPORTED_FLAGS";
+    case KIRA_VKDESC_ERR_OVERFLOW:
+        return "ERR_OVERFLOW";
+    case KIRA_VKDESC_ERR_HOST_OOM:
+        return "ERR_HOST_OOM";
+    case KIRA_VKDESC_ERR_CORRUPTED:
+        return "ERR_CORRUPTED";
+    default:
+        return "ERR_UNKNOWN";
+    }
+}

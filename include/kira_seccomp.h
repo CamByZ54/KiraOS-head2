@@ -1,0 +1,273 @@
+#ifndef KIRA_SECCOMP_H
+#define KIRA_SECCOMP_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+
+/*
+ * KiraOS v2.0.0 Declarative Seccomp-BPF Policy Bytecode Compiler
+ * Pure C11, 100% self-contained, zero external libraries, zero heap allocations.
+ *
+ * Implements:
+ *   - Declarative syscall policy builder & text policy DSL parser
+ *     (ALLOW, ERRNO(code), KILL, KILL_THREAD, TRAP, LOG)
+ *   - Mandatory architecture verification (default: AUDIT_ARCH_X86_64)
+ *   - Optional 64-bit syscall argument predicates (EQ, NE, MASKED_EQ)
+ *   - Linux <linux/filter.h> struct sock_filter cBPF bytecode compiler
+ *   - Static seccomp-BPF verifier (bounds, alignment, opcodes, termination)
+ *   - Built-in software cBPF interpreter evaluating bytecode against
+ *     struct seccomp_data inputs
+ *   - Human-readable BPF bytecode disassembler & x86_64 syscall name table
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status / error codes */
+#define KIRA_SECCOMP_OK                  0
+#define KIRA_SECCOMP_ERR_ARGS           -1  /* Invalid NULL pointer or parameter */
+#define KIRA_SECCOMP_ERR_FULL           -2  /* Rule or predicate capacity exceeded */
+#define KIRA_SECCOMP_ERR_DUPLICATE      -3  /* Duplicate unconditional syscall rule */
+#define KIRA_SECCOMP_ERR_INVALID_ACTION -4  /* Unknown action or errno > 0xFFFF */
+#define KIRA_SECCOMP_ERR_INVALID_SYSCALL -5 /* Negative syscall number */
+#define KIRA_SECCOMP_ERR_BUFSIZE        -6  /* Output buffer too small */
+#define KIRA_SECCOMP_ERR_TOO_LARGE      -7  /* Exceeds BPF_MAXINSNS or jump range */
+#define KIRA_SECCOMP_ERR_VERIFY         -8  /* Static BPF verification failure */
+#define KIRA_SECCOMP_ERR_PARSE          -9  /* Declarative policy syntax error */
+#define KIRA_SECCOMP_ERR_EVAL           -10 /* Software BPF VM execution fault */
+
+/* Static capacity limits (zero dynamic allocation) */
+#define KIRA_SECCOMP_MAX_RULES          256U
+#define KIRA_SECCOMP_MAX_ARG_CMPS       4U
+#define KIRA_SECCOMP_MAX_ARGS_COUNT     6U
+
+/* Declarative action kinds */
+typedef enum {
+    KIRA_SECCOMP_ACT_KILL = 0,     /* SECCOMP_RET_KILL_PROCESS */
+    KIRA_SECCOMP_ACT_KILL_THREAD,  /* SECCOMP_RET_KILL_THREAD  */
+    KIRA_SECCOMP_ACT_TRAP,         /* SECCOMP_RET_TRAP         */
+    KIRA_SECCOMP_ACT_ERRNO,        /* SECCOMP_RET_ERRNO | code */
+    KIRA_SECCOMP_ACT_LOG,          /* SECCOMP_RET_LOG          */
+    KIRA_SECCOMP_ACT_ALLOW         /* SECCOMP_RET_ALLOW        */
+} kira_seccomp_action_kind_t;
+
+typedef struct {
+    kira_seccomp_action_kind_t kind;
+    uint16_t                   data; /* errno code for ERRNO, else 0 */
+} kira_seccomp_action_t;
+
+/* Convenience constructors for declarative rules */
+#define KIRA_SECCOMP_ALLOW()         ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_ALLOW, 0U })
+#define KIRA_SECCOMP_KILL()          ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_KILL, 0U })
+#define KIRA_SECCOMP_KILL_THREAD()   ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_KILL_THREAD, 0U })
+#define KIRA_SECCOMP_TRAP()          ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_TRAP, 0U })
+#define KIRA_SECCOMP_LOG()           ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_LOG, 0U })
+#define KIRA_SECCOMP_ERRNO(code)     ((kira_seccomp_action_t){ KIRA_SECCOMP_ACT_ERRNO, (uint16_t)(code) })
+
+/* SECCOMP_RET_USER_NOTIF (RFC-W26-T3 N33a) */
+#define KIRA_SECCOMP_ACT_USER_NOTIF  0x7fc00000U
+
+/* 64-bit syscall argument comparison operators */
+typedef enum {
+    KIRA_SECCOMP_CMP_EQ = 0,        /* args[arg_index] == value */
+    KIRA_SECCOMP_CMP_NE,            /* args[arg_index] != value */
+    KIRA_SECCOMP_CMP_MASKED_EQ      /* (args[arg_index] & mask) == (value & mask) */
+} kira_seccomp_cmp_op_t;
+
+typedef struct {
+    uint8_t               arg_index; /* 0..5 corresponding to seccomp_data.args[i] */
+    kira_seccomp_cmp_op_t op;
+    uint64_t              mask;      /* Used by KIRA_SECCOMP_CMP_MASKED_EQ */
+    uint64_t              value;
+} kira_seccomp_arg_cmp_t;
+
+/* Single declarative syscall rule */
+typedef struct {
+    int32_t                syscall_nr;
+    kira_seccomp_action_t  action;
+    size_t                 cmp_count;
+    kira_seccomp_arg_cmp_t cmps[KIRA_SECCOMP_MAX_ARG_CMPS];
+} kira_seccomp_rule_t;
+
+/* Complete declarative seccomp policy */
+typedef struct {
+    uint32_t              arch;                 /* Expected AUDIT_ARCH_* */
+    kira_seccomp_action_t arch_mismatch_action; /* Default: KILL */
+    kira_seccomp_action_t default_action;       /* Fallback if no rule matches */
+    size_t                rule_count;
+    kira_seccomp_rule_t   rules[KIRA_SECCOMP_MAX_RULES];
+} kira_seccomp_policy_t;
+
+/*
+ * Convert a kira_seccomp_action_t to its Linux 32-bit SECCOMP_RET_* value.
+ * Returns SECCOMP_RET_KILL_PROCESS on invalid action kind.
+ */
+uint32_t kira_seccomp_action_to_ret(kira_seccomp_action_t action);
+
+/*
+ * Initialize a declarative seccomp policy.
+ * If arch == 0, defaults to AUDIT_ARCH_X86_64.
+ * Sets arch_mismatch_action to KIRA_SECCOMP_KILL().
+ */
+int kira_seccomp_policy_init(kira_seccomp_policy_t *policy,
+                             uint32_t arch,
+                             kira_seccomp_action_t default_action);
+
+/*
+ * Override the action returned when seccomp_data.arch != policy->arch.
+ */
+int kira_seccomp_policy_set_arch_action(kira_seccomp_policy_t *policy,
+                                        kira_seccomp_action_t action);
+
+/*
+ * Add an unconditional rule matching syscall_nr.
+ * Rejects negative syscall numbers and duplicate unconditional rules for the
+ * same syscall_nr.
+ */
+int kira_seccomp_policy_add_rule(kira_seccomp_policy_t *policy,
+                                 int32_t syscall_nr,
+                                 kira_seccomp_action_t action);
+
+/*
+ * Add a rule matching syscall_nr with 0..KIRA_SECCOMP_MAX_ARG_CMPS argument
+ * predicates (logical AND across all predicates).
+ */
+int kira_seccomp_policy_add_rule_args(kira_seccomp_policy_t *policy,
+                                      int32_t syscall_nr,
+                                      kira_seccomp_action_t action,
+                                      const kira_seccomp_arg_cmp_t *cmps,
+                                      size_t cmp_count);
+
+/*
+ * Parse a declarative text policy into policy.
+ * Syntax (one directive per line, '#' starts a comment, blank lines ignored):
+ *   arch x86_64 | 0xC000003E
+ *   arch_action KILL | KILL_THREAD | TRAP | LOG | ALLOW | ERRNO(n)
+ *   default KILL | KILL_THREAD | TRAP | LOG | ALLOW | ERRNO(n)
+ *   allow <syscall_name_or_nr>
+ *   kill <syscall_name_or_nr>
+ *   kill_thread <syscall_name_or_nr>
+ *   trap <syscall_name_or_nr>
+ *   log <syscall_name_or_nr>
+ *   errno(<code_u16>) <syscall_name_or_nr>
+ *
+ * On parse error, writes the 1-based failing line number to *err_line_out if
+ * non-NULL and returns KIRA_SECCOMP_ERR_PARSE.
+ */
+int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
+                              const char *text,
+                              size_t *err_line_out);
+
+/*
+ * Compile a declarative policy into Linux struct sock_filter cBPF bytecode.
+ * Writes instruction count to *out_len (and fills out_insns[0..*out_len-1]).
+ * The generated program is verified before returning KIRA_SECCOMP_OK.
+ */
+int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
+                         struct sock_filter *out_insns,
+                         size_t out_cap,
+                         size_t *out_len);
+
+/*
+ * Convenience wrapper that compiles policy into insn_buf and populates
+ * prog_out->len and prog_out->filter for direct prctl/seccomp(2) handoff.
+ */
+int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
+                               struct sock_filter *insn_buf,
+                               size_t insn_cap,
+                               struct sock_fprog *prog_out);
+
+/*
+ * Statically verify a cBPF program against Linux seccomp-BPF safety rules:
+ *   - 1 <= len <= BPF_MAXINSNS (4096)
+ *   - Only seccomp-permitted classic BPF opcodes
+ *   - 4-byte aligned, in-bounds struct seccomp_data loads
+ *   - Valid scratch memory indices (< BPF_MEMWORDS)
+ *   - Non-zero constant divisors for DIV/MOD
+ *   - Strictly forward, in-bounds jump targets
+ *   - Terminal instruction is BPF_RET
+ *
+ * If err_pc_out is non-NULL and verification fails, stores the failing PC.
+ */
+int kira_seccomp_verify(const struct sock_filter *insns,
+                        size_t len,
+                        size_t *err_pc_out);
+
+/*
+ * Built-in software classic BPF interpreter for seccomp-BPF programs.
+ * Evaluates insns[0..len-1] against *data and writes the resulting 32-bit
+ * SECCOMP_RET_* verdict to *ret_out.
+ * If steps_out is non-NULL, stores the number of executed instructions.
+ */
+int kira_seccomp_eval(const struct sock_filter *insns,
+                      size_t len,
+                      const struct seccomp_data *data,
+                      uint32_t *ret_out,
+                      size_t *steps_out);
+
+/*
+ * Disassemble a cBPF program into human-readable text in out_buf.
+ * Returns KIRA_SECCOMP_OK on success, or KIRA_SECCOMP_ERR_BUFSIZE if truncated.
+ */
+int kira_seccomp_disasm(const struct sock_filter *insns,
+                        size_t len,
+                        char *out_buf,
+                        size_t out_cap);
+
+/*
+ * Built-in x86_64 Linux syscall name <-> number lookup helpers.
+ * kira_seccomp_syscall_nr_x86_64 returns -1 if unknown.
+ * kira_seccomp_syscall_name_x86_64 returns NULL if unknown.
+ */
+int32_t kira_seccomp_syscall_nr_x86_64(const char *name);
+const char *kira_seccomp_syscall_name_x86_64(int32_t nr);
+
+/*
+ * Return a human-readable string for a KIRA_SECCOMP_* status code.
+ */
+const char *kira_seccomp_strerror(int err);
+
+/*
+ * RFC-W26-T3 Q1: Evaluate madvise(2) advice argument (args[2]).
+ * Allows {0 (MADV_NORMAL), 4 (MADV_DONTNEED), 8 (MADV_FREE),
+ * 10 (MADV_DONTFORK), 102 (MADV_GUARD_INSTALL), 103 (MADV_GUARD_REMOVE)}
+ * returning SECCOMP_RET_ALLOW (0x7fff0000U).
+ * Strictly rejects 100 (MADV_HWPOISON) and all other values returning
+ * SECCOMP_RET_KILL_PROCESS (0x80000000U).
+ */
+uint32_t kira_seccomp_eval_madvise_arg(uint64_t advice);
+
+/*
+ * RFC-W26-T3 Q1: Build a statically verified struct sock_filter cBPF program
+ * that inspects seccomp_data.nr == __NR_madvise and args[2] against
+ * {0, 4, 8, 10, 102, 103}, returning SECCOMP_RET_KILL_PROCESS on disallowed
+ * advice values and SECCOMP_RET_ALLOW otherwise.
+ */
+int kira_seccomp_build_madvise_bpf(void *out_insns,
+                                   size_t max_insns,
+                                   size_t *out_count);
+
+/*
+ * RFC-W27-T3 K1: io_uring policy selection per sandbox profile.
+ * Returns KIRA_URING_POLICY_CVE_FILTER for "gaming" (case-insensitive) and
+ * fail-safe KIRA_URING_POLICY_ENOSYS for "strict", "pwa", "network", NULL,
+ * or any other profile.
+ */
+typedef enum {
+    KIRA_URING_POLICY_ENOSYS     = 1,
+    KIRA_URING_POLICY_CVE_FILTER = 2
+} kira_uring_policy_t;
+
+kira_uring_policy_t kira_seccomp_uring_policy_for_profile(const char *profile);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KIRA_SECCOMP_H */

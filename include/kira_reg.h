@@ -1,0 +1,127 @@
+#ifndef KIRA_REG_H
+#define KIRA_REG_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * KiraOS v1.7.0 Wine / Proton Windows Registry (.reg) Parser & Editor
+ * Pure C11, 100% self-contained, zero external libraries.
+ *
+ * Implements:
+ *   - Wine / Proton .reg header parsing ("WINE REGISTRY Version 2",
+ *     plus compatibility with "Windows Registry Editor Version 5.00" and "REGEDIT4")
+ *   - Wine directives (#arch=win64 / #arch=win32, #time=...) and ';' comments
+ *   - [Section\\Key] headers (with optional Wine Unix timestamps) and [-Section\\Key] deletions
+ *   - String values ("Name"="String") with escape decoding/encoding (\\, \", \n, \r, \t)
+ *   - Default values (@="String" or @=dword:...)
+ *   - 32-bit DWORD values ("Dpi"=dword:00000060)
+ *   - Lossless preservation of hex:/hex(N): and str(N): values (including '\' line continuations)
+ *   - Value deletion markers ("Name"=-)
+ *   - Case-insensitive Windows/Wine section and value lookup while preserving original case
+ *   - Query, edit, delete, and serialization back to valid Wine/Proton .reg format
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Status / error codes */
+#define KIRA_REG_OK              0
+#define KIRA_REG_ERR_ARGS       -1
+#define KIRA_REG_ERR_NOMEM      -2
+#define KIRA_REG_ERR_SYNTAX     -3
+#define KIRA_REG_ERR_NOT_FOUND  -4
+#define KIRA_REG_ERR_TYPE       -5
+#define KIRA_REG_ERR_IO         -6
+#define KIRA_REG_ERR_OVERFLOW   -7
+
+/* Registry value types */
+typedef enum {
+    KIRA_REG_SZ     = 1,   /* "Name"="String" */
+    KIRA_REG_DWORD  = 4,   /* "Name"=dword:00000060 */
+    KIRA_REG_RAW    = 100  /* Preserved raw typed value (hex:..., hex(N):..., str(N):...) */
+} kira_reg_type_t;
+
+/* Parse error diagnostics */
+typedef struct {
+    int    code;
+    size_t line;
+    size_t col;
+    char   message[128];
+} kira_reg_error_t;
+
+/* Single registry value */
+typedef struct {
+    char            *name;       /* "" for default (@) value */
+    kira_reg_type_t  type;
+    char            *str_val;    /* Used for KIRA_REG_SZ (unescaped) and KIRA_REG_RAW (verbatim rhs) */
+    uint32_t         dword_val;  /* Used for KIRA_REG_DWORD */
+} kira_reg_value_t;
+
+/* Single registry section ([Section\\Key]) */
+typedef struct {
+    char             *path;      /* Logical single-backslash path, e.g. "Software\\Wine\\Direct3D" */
+    int64_t           timestamp; /* Optional Wine Unix timestamp (0 if absent) */
+    bool              has_timestamp;
+    kira_reg_value_t *values;
+    size_t            value_count;
+    size_t            value_cap;
+} kira_reg_section_t;
+
+/* Registry document */
+typedef struct {
+    char               *header;  /* Defaults to "WINE REGISTRY Version 2" */
+    char               *arch;    /* Optional Wine #arch directive (e.g. "win64"), NULL if absent */
+    kira_reg_section_t *sections;
+    size_t              section_count;
+    size_t              section_cap;
+} kira_reg_t;
+
+/* Lifecycle */
+void kira_reg_init(kira_reg_t *reg);
+void kira_reg_free(kira_reg_t *reg);
+
+/* Parsing */
+int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err);
+int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err);
+
+/* Querying & Editing
+ * Note: For default (@) values, pass "" or "@" as `name`.
+ * Section paths may be passed with single backslashes (e.g. "Software\\Wine\\Direct3D" in C).
+ */
+int kira_reg_get_str(const kira_reg_t *reg, const char *section, const char *name,
+                     const char **out_val);
+int kira_reg_set_str(kira_reg_t *reg, const char *section, const char *name,
+                     const char *val);
+
+int kira_reg_get_dword(const kira_reg_t *reg, const char *section, const char *name,
+                       uint32_t *out_val);
+int kira_reg_set_dword(kira_reg_t *reg, const char *section, const char *name,
+                       uint32_t val);
+
+int kira_reg_get_type(const kira_reg_t *reg, const char *section, const char *name,
+                      kira_reg_type_t *out_type);
+
+int kira_reg_delete_value(kira_reg_t *reg, const char *section, const char *name);
+int kira_reg_delete_section(kira_reg_t *reg, const char *section);
+
+bool   kira_reg_has_section(const kira_reg_t *reg, const char *section);
+size_t kira_reg_section_count(const kira_reg_t *reg);
+size_t kira_reg_value_count(const kira_reg_t *reg, const char *section);
+
+/* Serialization
+ * `kira_reg_serialize` allocates a NUL-terminated buffer in `*out_buf` (caller must `free()`).
+ */
+int kira_reg_serialize(const kira_reg_t *reg, char **out_buf, size_t *out_len);
+int kira_reg_write_file(const kira_reg_t *reg, const char *path);
+
+/* Error description */
+const char *kira_reg_strerror(int code);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KIRA_REG_H */
