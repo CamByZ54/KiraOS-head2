@@ -973,8 +973,69 @@ html[data-theme="daylight"] .kira-swatch-btn {
 
 /* === KIRAOS_PRO_3THEME_SYSTEM === */
 /* ==========================================================================
-   TRUE DAYLIGHT GLASS (Light Mode) — Bright Wallpaper, Zero Dark Boxes, AA+ Ink
+   KiraOS Calm Consumer Desktop — Light & Dark + 8 Accents + Rich Wallpapers
    ========================================================================== */
+
+/* 1. CALM DESKTOP CHROME — Hide permanent debug overlays & noisy dev pills */
+#spotlight-bar:not(.is-open) {
+  display: none !important;
+}
+#kira-live-telemetry-pill {
+  display: none !important;
+}
+#topbar .kira-watchdog-pill,
+#topbar .kira-mic-pill,
+#topbar .kira-mic-source-pill,
+#topbar .kira-glassguard-pill,
+#topbar .kira-spatial-chip,
+#topbar [data-topbar-theme],
+#topbar .kira-expose-pill,
+#topbar .kira-ws-pills,
+#topbar .kira-version-badge {
+  display: none !important;
+}
+
+/* Clean, subtle Dynamic Island (calm minimal pill, zero noisy hardware dumps) */
+#dynamic-island,
+.kira-dynamic-island {
+  padding: 2px 12px !important;
+  height: 22px !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+  opacity: 0.92 !important;
+}
+#island-sub {
+  display: none !important;
+}
+
+/* Clean KiraFiles — hide developer security-internal badges from everyday file browsing */
+.kf-root .kf-containment-badge,
+.kf-root [class*="containment"],
+.kf-root .kf-store-status {
+  display: none !important;
+}
+
+/* 2. EIGHT WCAG AA+ ACCENT COLOR PALETTES (Work seamlessly on BOTH Light & Dark) */
+html[data-accent="blue"]    { --accent: #2563eb; --accent-primary: #2563eb; --accent-secondary: #0ea5e9; --kira-accent: #2563eb; --kira-accent-rgb: 37, 99, 235;   --accent-soft: rgba(37, 99, 235, 0.16); }
+html[data-accent="indigo"]  { --accent: #4f46e5; --accent-primary: #4f46e5; --accent-secondary: #6366f1; --kira-accent: #4f46e5; --kira-accent-rgb: 79, 70, 229;   --accent-soft: rgba(79, 70, 229, 0.16); }
+html[data-accent="violet"]  { --accent: #7c3aed; --accent-primary: #7c3aed; --accent-secondary: #a855f7; --kira-accent: #7c3aed; --kira-accent-rgb: 124, 58, 237;  --accent-soft: rgba(124, 58, 237, 0.18); }
+html[data-accent="rose"]    { --accent: #e11d48; --accent-primary: #e11d48; --accent-secondary: #f43f5e; --kira-accent: #e11d48; --kira-accent-rgb: 225, 29, 72;   --accent-soft: rgba(225, 29, 72, 0.16); }
+html[data-accent="coral"]   { --accent: #ea580c; --accent-primary: #ea580c; --accent-secondary: #f97316; --kira-accent: #ea580c; --kira-accent-rgb: 234, 88, 12;   --accent-soft: rgba(234, 88, 12, 0.18); }
+html[data-accent="amber"]   { --accent: #d97706; --accent-primary: #d97706; --accent-secondary: #f59e0b; --kira-accent: #d97706; --kira-accent-rgb: 217, 119, 6;   --accent-soft: rgba(217, 119, 6, 0.18); }
+html[data-accent="emerald"] { --accent: #059669; --accent-primary: #059669; --accent-secondary: #10b981; --kira-accent: #059669; --kira-accent-rgb: 5, 150, 105;   --accent-soft: rgba(5, 150, 105, 0.16); }
+html[data-accent="teal"]    { --accent: #0d9488; --accent-primary: #0d9488; --accent-secondary: #06b6d4; --kira-accent: #0d9488; --kira-accent-rgb: 13, 148, 136;  --accent-soft: rgba(13, 148, 136, 0.16); }
+
+/* Dark-mode brighter accent variants for crisp contrast on dark glass */
+html[data-theme="dark"][data-accent="blue"]    { --accent: #60a5fa; --accent-primary: #60a5fa; --kira-accent: #60a5fa; }
+html[data-theme="dark"][data-accent="indigo"]  { --accent: #818cf8; --accent-primary: #818cf8; --kira-accent: #818cf8; }
+html[data-theme="dark"][data-accent="violet"]  { --accent: #a78bfa; --accent-primary: #a78bfa; --kira-accent: #a78bfa; }
+html[data-theme="dark"][data-accent="rose"]    { --accent: #fb7185; --accent-primary: #fb7185; --kira-accent: #fb7185; }
+html[data-theme="dark"][data-accent="coral"]   { --accent: #fb923c; --accent-primary: #fb923c; --kira-accent: #fb923c; }
+html[data-theme="dark"][data-accent="amber"]   { --accent: #fbbf24; --accent-primary: #fbbf24; --kira-accent: #fbbf24; }
+html[data-theme="dark"][data-accent="emerald"] { --accent: #34d399; --accent-primary: #34d399; --kira-accent: #34d399; }
+html[data-theme="dark"][data-accent="teal"]    { --accent: #2dd4bf; --accent-primary: #2dd4bf; --kira-accent: #2dd4bf; }
+
+/* 3. RICH VISIBLE WALLPAPERS — LIGHT & DARK (Plus Colorful Wallpaper Presets) */
 html[data-theme="light"],
 html[data-theme="daylight"] {
   color-scheme: light !important;
@@ -983,152 +1044,81 @@ html[data-theme="daylight"] {
 html[data-theme="light"] body,
 html[data-theme="daylight"] body,
 html[data-theme="light"] #desktop,
-html[data-theme="daylight"] #desktop {
-  background:
-    radial-gradient(circle at 14% 18%, rgba(147, 197, 253, 0.65), transparent 46%),
-    radial-gradient(circle at 84% 20%, rgba(196, 181, 253, 0.58), transparent 46%),
-    radial-gradient(circle at 50% 88%, rgba(167, 243, 208, 0.48), transparent 50%),
-    radial-gradient(circle at 80% 78%, rgba(253, 230, 138, 0.42), transparent 44%),
-    linear-gradient(145deg, #eef4ff 0%, #f7f9fe 48%, #e8f1fb 100%) !important;
+html[data-theme="light"] #desktop.kira-desktop,
+html[data-theme="daylight"] #desktop,
+html[data-theme="daylight"] #desktop.kira-desktop {
+  background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%201920%201080%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22sky%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2338bdf8%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2245%25%22%20stop-color%3D%22%23818cf8%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23f472b6%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22sun%22%20cx%3D%2276%25%22%20cy%3D%2222%25%22%20r%3D%2248%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23fef08a%22%20stop-opacity%3D%220.95%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2245%25%22%20stop-color%3D%22%23fda4af%22%20stop-opacity%3D%220.65%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23fda4af%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22wave1%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%220.4%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%232563eb%22%20stop-opacity%3D%220.72%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2255%25%22%20stop-color%3D%22%237c3aed%22%20stop-opacity%3D%220.58%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23ec4899%22%20stop-opacity%3D%220.55%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22wave2%22%20x1%3D%220%22%20y1%3D%220.2%22%20x2%3D%221%22%20y2%3D%220.8%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2306b6d4%22%20stop-opacity%3D%220.78%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%233b82f6%22%20stop-opacity%3D%220.68%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23a855f7%22%20stop-opacity%3D%220.62%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22wave3%22%20x1%3D%220%22%20y1%3D%221%22%20x2%3D%221%22%20y2%3D%220%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23f97316%22%20stop-opacity%3D%220.55%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%23fb7185%22%20stop-opacity%3D%220.45%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2338bdf8%22%20stop-opacity%3D%220.65%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23sky%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23sun%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C620%20C360%2C440%20720%2C760%201140%2C560%20C1480%2C400%201720%2C520%201920%2C420%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23wave1%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C740%20C420%2C560%20840%2C880%201280%2C680%20C1580%2C540%201760%2C660%201920%2C590%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23wave2%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C880%20C480%2C720%20960%2C960%201440%2C800%20C1680%2C720%201820%2C790%201920%2C740%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23wave3%29%22%2F%3E%0A%3C%2Fsvg%3E") center / cover no-repeat fixed !important;
   color: #0f172a !important;
 }
 
-/* Light Top Menu Bar & Dynamic Island */
+html[data-theme="light"][data-wallpaper="bloom"] body,
+html[data-theme="light"][data-wallpaper="bloom"] #desktop,
+html[data-theme="light"][data-wallpaper="bloom"] #desktop.kira-desktop,
+html[data-theme="daylight"][data-wallpaper="bloom"] body,
+html[data-theme="daylight"][data-wallpaper="bloom"] #desktop,
+html[data-theme="daylight"][data-wallpaper="bloom"] #desktop.kira-desktop {
+  background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%201920%201080%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22bg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23ffedd5%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2245%25%22%20stop-color%3D%22%23fbcfe8%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23ddd6fe%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22g1%22%20cx%3D%2220%25%22%20cy%3D%2224%25%22%20r%3D%2248%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23fb7185%22%20stop-opacity%3D%220.88%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23fb7185%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22g2%22%20cx%3D%2282%25%22%20cy%3D%2228%25%22%20r%3D%2246%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23f97316%22%20stop-opacity%3D%220.82%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23f97316%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22g3%22%20cx%3D%2254%25%22%20cy%3D%2284%25%22%20r%3D%2255%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220.84%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22rib%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%220.6%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23e11d48%22%20stop-opacity%3D%220.52%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%23f59e0b%22%20stop-opacity%3D%220.48%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2314b8a6%22%20stop-opacity%3D%220.58%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23bg%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23g1%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23g2%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23g3%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C580%20C440%2C360%20880%2C780%201360%2C500%20C1620%2C350%201800%2C450%201920%2C380%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23rib%29%22%2F%3E%0A%3C%2Fsvg%3E") center / cover no-repeat fixed !important;
+}
+
+html[data-theme="dark"] body,
+html[data-theme="dark"] #desktop,
+html[data-theme="dark"] #desktop.kira-desktop,
+html:not([data-theme]) body,
+html:not([data-theme]) #desktop,
+html:not([data-theme]) #desktop.kira-desktop {
+  background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%201920%201080%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22night%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23050816%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%230d1330%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23091a2e%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22a1%22%20cx%3D%2222%25%22%20cy%3D%2222%25%22%20r%3D%2248%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%233b82f6%22%20stop-opacity%3D%220.58%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%233b82f6%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22a2%22%20cx%3D%2280%25%22%20cy%3D%2226%25%22%20r%3D%2246%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220.54%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22a3%22%20cx%3D%2255%25%22%20cy%3D%2288%25%22%20r%3D%2252%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2306b6d4%22%20stop-opacity%3D%220.48%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2306b6d4%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22dw1%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%220.4%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%231d4ed8%22%20stop-opacity%3D%220.42%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%236d28d9%22%20stop-opacity%3D%220.38%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%230891b2%22%20stop-opacity%3D%220.42%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23night%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23a1%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23a2%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23a3%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C640%20C420%2C420%20900%2C800%201380%2C520%20C1640%2C370%201810%2C480%201920%2C410%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23dw1%29%22%2F%3E%0A%3C%2Fsvg%3E") center / cover no-repeat fixed !important;
+}
+
+html[data-theme="dark"][data-wallpaper="prism"] body,
+html[data-theme="dark"][data-wallpaper="prism"] #desktop,
+html[data-theme="dark"][data-wallpaper="prism"] #desktop.kira-desktop,
+html:not([data-theme])[data-wallpaper="prism"] body,
+html:not([data-theme])[data-wallpaper="prism"] #desktop,
+html:not([data-theme])[data-wallpaper="prism"] #desktop.kira-desktop {
+  background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%201920%201080%22%20preserveAspectRatio%3D%22xMidYMid%20slice%22%3E%0A%20%20%3Cdefs%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22pbg%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%221%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23140726%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2248%25%22%20stop-color%3D%22%23280b3d%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23082436%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22p1%22%20cx%3D%2218%25%22%20cy%3D%2220%25%22%20r%3D%2246%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23f43f5e%22%20stop-opacity%3D%220.72%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23f43f5e%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22p2%22%20cx%3D%2284%25%22%20cy%3D%2222%25%22%20r%3D%2248%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220.70%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%238b5cf6%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22p3%22%20cx%3D%2222%25%22%20cy%3D%2284%25%22%20r%3D%2244%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23f97316%22%20stop-opacity%3D%220.62%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23f97316%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3CradialGradient%20id%3D%22p4%22%20cx%3D%2282%25%22%20cy%3D%2282%25%22%20r%3D%2248%25%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2310b981%22%20stop-opacity%3D%220.65%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2310b981%22%20stop-opacity%3D%220%22%2F%3E%0A%20%20%20%20%3C%2FradialGradient%3E%0A%20%20%20%20%3ClinearGradient%20id%3D%22pw%22%20x1%3D%220%22%20y1%3D%220%22%20x2%3D%221%22%20y2%3D%220.5%22%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23ec4899%22%20stop-opacity%3D%220.46%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%23a855f7%22%20stop-opacity%3D%220.44%22%2F%3E%0A%20%20%20%20%20%20%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2314b8a6%22%20stop-opacity%3D%220.48%22%2F%3E%0A%20%20%20%20%3C%2FlinearGradient%3E%0A%20%20%3C%2Fdefs%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23pbg%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23p1%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23p2%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23p3%29%22%2F%3E%0A%20%20%3Crect%20width%3D%221920%22%20height%3D%221080%22%20fill%3D%22url%28%23p4%29%22%2F%3E%0A%20%20%3Cpath%20d%3D%22M0%2C600%20C380%2C400%20840%2C780%201320%2C500%20C1600%2C340%201790%2C460%201920%2C390%20L1920%2C1080%20L0%2C1080%20Z%22%20fill%3D%22url%28%23pw%29%22%2F%3E%0A%3C%2Fsvg%3E") !important;
+}
+
+/* 4. LIGHT MODE — MACOS-GRADE FROSTED DAYLIGHT GLASS OVER RICH WALLPAPER */
 html[data-theme="light"] #topbar,
 html[data-theme="daylight"] #topbar {
-  background: rgba(255, 255, 255, 0.78) !important;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.10) !important;
+  background: rgba(255, 255, 255, 0.68) !important;
+  backdrop-filter: blur(24px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(180%) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.50) !important;
   color: #0f172a !important;
-  box-shadow: 0 1px 10px rgba(15, 23, 42, 0.06) !important;
+  box-shadow: 0 1px 12px rgba(15, 23, 42, 0.08) !important;
 }
-
 html[data-theme="light"] #topbar *,
 html[data-theme="daylight"] #topbar * {
   color: #0f172a;
 }
 
 html[data-theme="light"] #dynamic-island,
-html[data-theme="daylight"] #dynamic-island,
-html[data-theme="light"] .kira-dynamic-island,
-html[data-theme="daylight"] .kira-dynamic-island {
-  background: rgba(255, 255, 255, 0.92) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  color: #0f172a !important;
-  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.08) !important;
-}
-
-html[data-theme="light"] #dynamic-island *,
-html[data-theme="daylight"] #dynamic-island * {
+html[data-theme="daylight"] #dynamic-island {
+  background: rgba(255, 255, 255, 0.80) !important;
+  border: 1px solid rgba(15, 23, 42, 0.12) !important;
   color: #0f172a !important;
 }
 
-/* Light Spotlight & Quick Action Chips */
-html[data-theme="light"] #spotlight-bar > form,
-html[data-theme="daylight"] #spotlight-bar > form {
-  background: rgba(255, 255, 255, 0.88) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
-}
-
-html[data-theme="light"] #spotlight-bar input,
-html[data-theme="daylight"] #spotlight-bar input {
-  color: #0f172a !important;
-}
-
-html[data-theme="light"] .kira-spotlight-ctx,
-html[data-theme="daylight"] .kira-spotlight-ctx,
-html[data-theme="light"] .kira-spotlight-kbd,
-html[data-theme="daylight"] .kira-spotlight-kbd,
-html[data-theme="light"] .kira-spotlight-qk-chip,
-html[data-theme="daylight"] .kira-spotlight-qk-chip,
-html[data-theme="light"] .kira-spotlight-mode-pill,
-html[data-theme="daylight"] .kira-spotlight-mode-pill {
-  background: rgba(255, 255, 255, 0.88) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  color: #1e293b !important;
-}
-
-html[data-theme="light"] .kira-spotlight-qk-chip kbd,
-html[data-theme="daylight"] .kira-spotlight-qk-chip kbd {
-  background: rgba(79, 70, 229, 0.12) !important;
-  color: #3730a3 !important;
-}
-
-/* Light Windows (Focused Glass vs Unfocused Flat Mica) */
 html[data-theme="light"] .kira-window.focused,
 html[data-theme="daylight"] .kira-window.focused {
-  background: rgba(255, 255, 255, 0.88) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.96) !important;
+  background: rgba(255, 255, 255, 0.84) !important;
+  backdrop-filter: blur(30px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(30px) saturate(180%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.72) !important;
+  box-shadow: 0 28px 68px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(var(--kira-accent-rgb, 37, 99, 235), 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.96) !important;
+  border-radius: 16px !important;
   color: #0f172a !important;
 }
 
 html[data-theme="light"] .kira-window:not(.focused),
 html[data-theme="daylight"] .kira-window:not(.focused) {
-  background: #f5f7fc !important;
+  background: rgba(248, 250, 254, 0.92) !important;
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
-  border: 1px solid rgba(15, 23, 42, 0.12) !important;
-  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.08) !important;
-  color: #0f172a !important;
-}
-
-/* Fix Light Hub Hero & Status Pills (ZERO dark boxes, ZERO white-on-white!) */
-html[data-theme="light"] .kira-hub-hero,
-html[data-theme="daylight"] .kira-hub-hero {
-  background: linear-gradient(135deg, #e8f0fe 0%, #f3e8ff 52%, #e0f2fe 100%) !important;
-  border: 1px solid rgba(79, 70, 229, 0.20) !important;
-  color: #0f172a !important;
-}
-
-html[data-theme="light"] .kira-hub-hero-kicker,
-html[data-theme="daylight"] .kira-hub-hero-kicker {
-  color: #4338ca !important;
-}
-
-html[data-theme="light"] .kira-hub-hero-title,
-html[data-theme="daylight"] .kira-hub-hero-title {
-  color: #0f172a !important;
-}
-
-html[data-theme="light"] .kira-hub-hero-tagline,
-html[data-theme="daylight"] .kira-hub-hero-tagline {
-  color: #334155 !important;
-}
-
-html[data-theme="light"] .kira-hub-doctor-chip,
-html[data-theme="daylight"] .kira-hub-doctor-chip,
-html[data-theme="light"] .kira-hub-audit-chip,
-html[data-theme="daylight"] .kira-hub-audit-chip,
-html[data-theme="light"] .kira-hub-sandbox-chip,
-html[data-theme="daylight"] .kira-hub-sandbox-chip,
-html[data-theme="light"] .kira-hub-pill,
-html[data-theme="daylight"] .kira-hub-pill,
-html[data-theme="light"] .kira-hub-version-tag,
-html[data-theme="daylight"] .kira-hub-version-tag {
-  background: rgba(15, 23, 42, 0.06) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  color: #1e293b !important;
-}
-
-html[data-theme="light"] .kira-hub-hero-btn:not(.is-primary),
-html[data-theme="daylight"] .kira-hub-hero-btn:not(.is-primary) {
-  background: rgba(255, 255, 255, 0.85) !important;
-  border: 1px solid rgba(15, 23, 42, 0.16) !important;
-  color: #0f172a !important;
-}
-
-/* Light Terminal & Telemetry Pill & Dock */
-html[data-theme="light"] #kira-live-telemetry-pill,
-html[data-theme="daylight"] #kira-live-telemetry-pill {
-  background: rgba(255, 255, 255, 0.88) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  color: #0f172a !important;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.10) !important;
-}
-
-html[data-theme="light"] #kira-live-telemetry-pill *,
-html[data-theme="daylight"] #kira-live-telemetry-pill * {
+  border: 1px solid rgba(255, 255, 255, 0.60) !important;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14) !important;
+  border-radius: 16px !important;
   color: #0f172a !important;
 }
 
@@ -1136,107 +1126,81 @@ html[data-theme="light"] #dock,
 html[data-theme="daylight"] #dock,
 html[data-theme="light"] .kira-dock,
 html[data-theme="daylight"] .kira-dock {
-  background: rgba(255, 255, 255, 0.78) !important;
-  border: 1px solid rgba(15, 23, 42, 0.14) !important;
-  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.95) !important;
+  background: rgba(255, 255, 255, 0.58) !important;
+  backdrop-filter: blur(28px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(190%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.72) !important;
+  box-shadow: 0 18px 44px rgba(15, 23, 42, 0.20), inset 0 1px 0 rgba(255, 255, 255, 0.92) !important;
+  border-radius: 22px !important;
 }
 
-/* ==========================================================================
-   CHROMA PRISM (Colorful Theme) — Distinct Vibrant Multi-Color Identity
-   ========================================================================== */
-html[data-theme="colorful"] {
-  color-scheme: dark !important;
-  --accent-primary: #ff6b9d;
-  --accent-secondary: #f43f5e;
-  --kira-accent: #ff6b9d;
-  --kira-accent-hover: #f43f5e;
-  --kira-accent-text: #fda4af;
-  --kira-accent-rgb: 255, 107, 157;
-  --accent: #ff6b9d;
-  --accent-soft: rgba(255, 107, 157, 0.22);
-  --kira-accent-border: rgba(255, 107, 157, 0.56);
-}
-
-html[data-theme="colorful"] body,
-html[data-theme="colorful"] #desktop {
-  background:
-    radial-gradient(circle at 12% 14%, rgba(255, 86, 148, 0.82), transparent 44%),
-    radial-gradient(circle at 86% 18%, rgba(124, 58, 237, 0.80), transparent 46%),
-    radial-gradient(circle at 18% 86%, rgba(251, 146, 60, 0.72), transparent 44%),
-    radial-gradient(circle at 82% 84%, rgba(20, 184, 166, 0.76), transparent 46%),
-    linear-gradient(135deg, #2b0f47 0%, #4b155b 42%, #113a5c 100%) !important;
-}
-
-html[data-theme="colorful"] #topbar {
-  background: linear-gradient(90deg, rgba(66, 20, 88, 0.78), rgba(38, 24, 92, 0.78), rgba(18, 62, 82, 0.78)) !important;
-  border-bottom: 1px solid rgba(255, 158, 198, 0.28) !important;
-}
-
-html[data-theme="colorful"] #dynamic-island,
-html[data-theme="colorful"] .kira-dynamic-island {
-  background: linear-gradient(90deg, rgba(91, 24, 114, 0.90), rgba(40, 26, 98, 0.90)) !important;
-  border: 1px solid rgba(251, 113, 133, 0.42) !important;
-}
-
-html[data-theme="colorful"] #spotlight-bar > form {
-  background: linear-gradient(90deg, rgba(68, 22, 96, 0.84), rgba(30, 32, 92, 0.84)) !important;
-  border: 1px solid rgba(251, 113, 133, 0.42) !important;
-  box-shadow: 0 12px 34px rgba(244, 63, 94, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.20) !important;
-}
-
-html[data-theme="colorful"] .kira-window.focused {
-  background: linear-gradient(160deg, rgba(46, 20, 74, 0.86) 0%, rgba(24, 24, 64, 0.88) 55%, rgba(16, 42, 62, 0.88) 100%) !important;
-  border: 1px solid rgba(251, 113, 133, 0.36) !important;
-  box-shadow: 0 26px 68px rgba(18, 6, 38, 0.62), 0 0 0 1px rgba(251, 191, 36, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
-}
-
-html[data-theme="colorful"] .kira-window:not(.focused) {
-  background: #23143c !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-  border: 1px solid rgba(192, 132, 252, 0.28) !important;
-}
-
-html[data-theme="colorful"] .kira-hub-hero {
-  background: linear-gradient(125deg, rgba(244, 63, 94, 0.32) 0%, rgba(139, 92, 246, 0.34) 52%, rgba(20, 184, 166, 0.30) 100%) !important;
-  border: 1px solid rgba(251, 113, 133, 0.38) !important;
-}
-
-html[data-theme="colorful"] #dock,
-html[data-theme="colorful"] .kira-dock {
-  background: linear-gradient(90deg, rgba(84, 24, 108, 0.72), rgba(42, 26, 98, 0.72), rgba(20, 72, 92, 0.72)) !important;
-  border: 1px solid rgba(251, 113, 133, 0.38) !important;
-  box-shadow: 0 16px 40px rgba(24, 8, 48, 0.50), inset 0 1px 0 rgba(255, 255, 255, 0.22) !important;
-}
-
-html[data-theme="colorful"] #kira-live-telemetry-pill {
-  background: linear-gradient(90deg, rgba(82, 24, 106, 0.86), rgba(22, 68, 88, 0.86)) !important;
-  border: 1px solid rgba(251, 113, 133, 0.38) !important;
-}
-
-/* === KIRAOS_PRO_3THEME_FIX_V2 === */
-html[data-theme="light"] #spotlight-bar,
-html[data-theme="daylight"] #spotlight-bar {
-  background: transparent !important;
-  border: none !important;
-  box-shadow: none !important;
-}
-
+/* Light Hub Hero clean styling if Hub is opened from Dock */
 html[data-theme="light"] .kira-hub-hero::before,
-html[data-theme="daylight"] .kira-hub-hero::before,
 html[data-theme="light"] .kira-hub-hero::after,
+html[data-theme="daylight"] .kira-hub-hero::before,
 html[data-theme="daylight"] .kira-hub-hero::after {
   display: none !important;
-  background: none !important;
 }
-
 html[data-theme="light"] .kira-hub-hero,
 html[data-theme="daylight"] .kira-hub-hero {
-  background: linear-gradient(135deg, #e8f0fe 0%, #f3e8ff 52%, #e0f2fe 100%) !important;
-  border: 1px solid rgba(79, 70, 229, 0.22) !important;
-  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06) !important;
+  background: linear-gradient(135deg, rgba(var(--kira-accent-rgb, 37, 99, 235), 0.14), rgba(255, 255, 255, 0.82)) !important;
+  border: 1px solid rgba(var(--kira-accent-rgb, 37, 99, 235), 0.24) !important;
+  color: #0f172a !important;
 }
 
-html[data-theme="colorful"] .kira-hub-hero::after {
-  background: linear-gradient(to top, rgba(32, 10, 56, 0.55) 0%, rgba(32, 10, 56, 0.12) 45%, transparent 100%) !important;
+/* 5. DARK MODE — SLEEK TRANSLUCENT OBSIDIAN GLASS + ACCENT GLOW */
+html[data-theme="dark"] #topbar,
+html:not([data-theme]) #topbar {
+  background: rgba(12, 16, 28, 0.62) !important;
+  backdrop-filter: blur(24px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(180%) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10) !important;
+}
+
+html[data-theme="dark"] .kira-window.focused,
+html:not([data-theme]) .kira-window.focused {
+  background: rgba(18, 22, 36, 0.80) !important;
+  backdrop-filter: blur(30px) saturate(180%) !important;
+  -webkit-backdrop-filter: blur(30px) saturate(180%) !important;
+  border: 1px solid rgba(var(--kira-accent-rgb, 96, 165, 250), 0.36) !important;
+  box-shadow: 0 30px 72px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(255, 255, 255, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.16) !important;
+  border-radius: 16px !important;
+}
+
+html[data-theme="dark"] .kira-window:not(.focused),
+html:not([data-theme]) .kira-window:not(.focused) {
+  background: rgba(15, 19, 32, 0.90) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  border: 1px solid rgba(255, 255, 255, 0.10) !important;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.42) !important;
+  border-radius: 16px !important;
+}
+
+html[data-theme="dark"] #dock,
+html[data-theme="dark"] .kira-dock,
+html:not([data-theme]) #dock,
+html:not([data-theme]) .kira-dock {
+  background: rgba(20, 24, 40, 0.58) !important;
+  backdrop-filter: blur(28px) saturate(190%) !important;
+  -webkit-backdrop-filter: blur(28px) saturate(190%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.18) !important;
+  border-radius: 22px !important;
+}
+
+/* Accent tinting for active controls across Settings & Files */
+.ks-nav-item.is-active,
+.kf-sidebar-item.is-active {
+  background: rgba(var(--kira-accent-rgb, 37, 99, 235), 0.16) !important;
+  border-color: rgba(var(--kira-accent-rgb, 37, 99, 235), 0.34) !important;
+}
+
+/* Clean KiraFiles footer */
+.kf-root .kf-footer-right,
+.kf-root .kf-pkg-badge,
+.kf-root .kf-manifest-pill,
+.kf-root [data-kf-manifest],
+.kf-root [data-kf-store] {
+  display: none !important;
 }

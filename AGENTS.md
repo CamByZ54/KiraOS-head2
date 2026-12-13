@@ -26,7 +26,7 @@ Do **NOT** split KiraOS into two competing projects. Build **one unified KiraOS*
 
 Any experienced C or UI engineer opening this repo must see clean, idiomatic open-source code:
 
-- **No Wave/Ticket Jargon:** Never put wave numbers, internal IDs, or AI streak counts (`W42`, `W45`, `W48`, `N215`, `M9`, `RFC-W48`, `350/350`, `Check 232/232`) in new filenames, function names, code comments, UI badges, or `README.md`.
+- **No Wave/Ticket Jargon:** Never put wave numbers, internal IDs, or AI streak counts (`internal-sprint-tag`, `internal-sprint-tag`, `internal-sprint-tag`, `internal-sprint-tag`, `M9`, `internal-sprint-tag`, `350/350`, `Check 232/232`) in new filenames, function names, code comments, UI badges, or `README.md`.
 - **Clean Refactoring:** Actively break up oversized monolithic files (`dock_topbar.js`, `desktop.css`, `app_settings.js`, etc.) into small, readable, well-scoped modules.
 - **No Hardcoded Gimmicks:** Never hardcode fake games (`Cyberpunk`, `GTA`, `Elden Ring`), fake GPU strings (`AMD_RADV`), or simulated mock widgets.
 - **Honest Docs:** Keep `README.md` and `docs/` factual, concise, and grounded in what actually builds and runs today.

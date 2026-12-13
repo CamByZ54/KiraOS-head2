@@ -56,7 +56,7 @@
     const style = document.createElement('style');
     style.id = STYLE_ID;
     style.textContent = `
-/* Wave 42 AluminiumShell Telemetry Ribbon & Desktop Pill */
+/* KiraOS AluminiumShell Telemetry Ribbon & Desktop Pill */
 .${RIBBON_CLASS} {
   display: flex;
   flex-wrap: wrap;

@@ -5,6 +5,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_PNG="${1:-/tmp/kira_shell_1920x1080.png}"
 VIEW_MODE="${2:-default}"
 THEME_MODE="${3:-aurora}"
+ACCENT_MODE="${4:-}"
+WALLPAPER_MODE="${5:-}"
 
 INIT_SOCK="/tmp/kira_shell_init.sock"
 SOCK_PATH="/tmp/kira_shell_ai.sock"
@@ -74,7 +76,7 @@ echo "==> Starting headless Chromium 156 CDP on port $CDP_PORT"
 CHR_PID=$!
 
 echo "==> Capturing 1920x1080 HiDPI desktop screenshot via CDP (mode: $VIEW_MODE, theme: $THEME_MODE)"
-node "$ROOT_DIR/scripts/kira-shell-capture.mjs" "${BRIDGE_URL}/" "$OUT_PNG" "$CDP_PORT" 1920 1080 "$VIEW_MODE" "$THEME_MODE"
+node "$ROOT_DIR/scripts/kira-shell-capture.mjs" "${BRIDGE_URL}/" "$OUT_PNG" "$CDP_PORT" 1920 1080 "$VIEW_MODE" "$THEME_MODE" "$ACCENT_MODE" "$WALLPAPER_MODE"
 
 [[ -s "$OUT_PNG" ]] || { echo "Error: screenshot missing or empty" >&2; exit 1; }
 echo "==> Done: $OUT_PNG ($(stat -c%s "$OUT_PNG") bytes)"

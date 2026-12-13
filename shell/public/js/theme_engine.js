@@ -15,82 +15,43 @@
   });
 
   const THEMES = Object.freeze([
-    Object.freeze({ id: 'dark', label: 'Dark', title: 'Silk Aurora Dark' }),
     Object.freeze({ id: 'light', label: 'Light', title: 'Daylight Glass' }),
-    Object.freeze({ id: 'colorful', label: 'Colorful', title: 'Chroma Prism' }),
+    Object.freeze({ id: 'dark', label: 'Dark', title: 'Silk Aurora' }),
     Object.freeze({ id: 'oled', label: 'OLED', title: 'OLED Midnight' }),
   ]);
 
-  const MODES = Object.freeze(['dark', 'light', 'colorful', 'oled', 'auto']);
+  const MODES = Object.freeze(['light', 'dark', 'oled', 'auto']);
 
   const MODE_ALIASES = Object.freeze({
     daylight: 'light',
     'daylight-glass': 'light',
-    vibrant: 'colorful',
-    chroma: 'colorful',
-    'chroma-prism': 'colorful',
-    prism: 'colorful',
     midnight: 'oled',
     obsidian: 'dark',
     aurora: 'dark',
     'silk-aurora': 'dark',
+    colorful: 'dark',
+    vibrant: 'dark',
   });
 
   const ACCENTS = Object.freeze([
-    Object.freeze({
-      id: 'cyan',
-      label: 'Cyan',
-      hex: '#0e7490',
-      darkHex: '#22d3ee',
-      secondary: '#06b6d4',
-      textOnLight: '#ffffff',
-      textOnDark: '#04131a',
-    }),
-    Object.freeze({
-      id: 'indigo',
-      label: 'Indigo',
-      hex: '#4338ca',
-      darkHex: '#818cf8',
-      secondary: '#6366f1',
-      textOnLight: '#ffffff',
-      textOnDark: '#080d26',
-    }),
-    Object.freeze({
-      id: 'emerald',
-      label: 'Emerald',
-      hex: '#047857',
-      darkHex: '#34d399',
-      secondary: '#10b981',
-      textOnLight: '#ffffff',
-      textOnDark: '#031c14',
-    }),
-    Object.freeze({
-      id: 'amber',
-      label: 'Amber',
-      hex: '#b45309',
-      darkHex: '#fbbf24',
-      secondary: '#f59e0b',
-      textOnLight: '#ffffff',
-      textOnDark: '#1c1102',
-    }),
-    Object.freeze({
-      id: 'rose',
-      label: 'Rose',
-      hex: '#be123c',
-      darkHex: '#fb7185',
-      secondary: '#f43f5e',
-      textOnLight: '#ffffff',
-      textOnDark: '#22050b',
-    }),
+    Object.freeze({ id: 'blue',    label: 'Blue',    hex: '#2563eb', darkHex: '#3b82f6', secondary: '#0ea5e9', textOnLight: '#ffffff', textOnDark: '#ffffff' }),
+    Object.freeze({ id: 'indigo',  label: 'Indigo',  hex: '#4f46e5', darkHex: '#818cf8', secondary: '#6366f1', textOnLight: '#ffffff', textOnDark: '#080d26' }),
+    Object.freeze({ id: 'violet',  label: 'Violet',  hex: '#7c3aed', darkHex: '#a78bfa', secondary: '#c084fc', textOnLight: '#ffffff', textOnDark: '#120729' }),
+    Object.freeze({ id: 'rose',    label: 'Rose',    hex: '#e11d48', darkHex: '#fb7185', secondary: '#f43f5e', textOnLight: '#ffffff', textOnDark: '#22050b' }),
+    Object.freeze({ id: 'coral',   label: 'Coral',   hex: '#ea580c', darkHex: '#fb923c', secondary: '#f97316', textOnLight: '#ffffff', textOnDark: '#230e02' }),
+    Object.freeze({ id: 'amber',   label: 'Amber',   hex: '#d97706', darkHex: '#fbbf24', secondary: '#f59e0b', textOnLight: '#ffffff', textOnDark: '#1c1102' }),
+    Object.freeze({ id: 'emerald', label: 'Emerald', hex: '#059669', darkHex: '#34d399', secondary: '#10b981', textOnLight: '#ffffff', textOnDark: '#031c14' }),
+    Object.freeze({ id: 'teal',    label: 'Teal',    hex: '#0d9488', darkHex: '#2dd4bf', secondary: '#06b6d4', textOnLight: '#ffffff', textOnDark: '#041b1a' }),
   ]);
 
   const ACCENT_ALIASES = Object.freeze({
-    cobalt: 'indigo',
-    ocean: 'indigo',
-    violet: 'indigo',
-    coral: 'rose',
-    mono: 'cyan',
-    slate: 'cyan',
+    cyan: 'teal',
+    cobalt: 'blue',
+    ocean: 'blue',
+    mono: 'blue',
+    slate: 'blue',
+    magenta: 'rose',
+    sunset: 'coral',
   });
 
   function safeGet(key, fallback) {
@@ -148,7 +109,9 @@
       : null);
 
   let currentMode = bootRequestedMode || normalizeMode(safeGet(STORAGE.mode, 'dark')) || 'dark';
-  let currentAccent = normalizeAccent(safeGet(STORAGE.accent, 'cyan')) || 'cyan';
+  const bootRequestedAccent = normalizeAccent(typeof window !== 'undefined' ? window.__KIRA_ACCENT : null);
+  let currentAccent = bootRequestedAccent || normalizeAccent(safeGet(STORAGE.accent, 'blue')) || 'blue';
+  let currentWallpaper = (typeof window !== 'undefined' && window.__KIRA_WALLPAPER) || '';
 
   const savedEco = safeGet(STORAGE.eco2g, null);
   const savedFast = safeGet(STORAGE.fastLegacy, 'false');
@@ -182,6 +145,7 @@
     root.setAttribute('data-theme', state.effective);
     root.setAttribute('data-theme-pref', state.mode);
     root.setAttribute('data-accent', state.accent);
+    if (currentWallpaper) root.setAttribute('data-wallpaper', currentWallpaper);
     root.setAttribute('data-perf', state.eco2g ? 'fast' : 'balanced');
     syncBodyClass(state.eco2g);
 

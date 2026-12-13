@@ -945,12 +945,31 @@ async function bootstrap() {
   )
     .trim()
     .toLowerCase();
+  const requestedAccent = String(
+    window.__KIRA_ACCENT || new URLSearchParams(location.search).get('accent') || ''
+  )
+    .trim()
+    .toLowerCase();
+  const requestedWallpaper = String(
+    window.__KIRA_WALLPAPER || new URLSearchParams(location.search).get('wallpaper') || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (requestedWallpaper) {
+    document.documentElement.dataset.wallpaper = requestedWallpaper;
+  }
+  if (requestedAccent) {
+    document.documentElement.dataset.accent = requestedAccent;
+    if (window.KiraTheme && typeof window.KiraTheme.setAccent === 'function') {
+      window.KiraTheme.setAccent(requestedAccent);
+    }
+  }
   if (requestedTheme === 'light' || requestedTheme === 'daylight') {
     document.documentElement.dataset.theme = 'light';
-    document.documentElement.dataset.accent = 'indigo';
+    document.documentElement.dataset.accent = requestedAccent || 'blue';
     if (window.KiraTheme && typeof window.KiraTheme.setTheme === 'function') {
       window.KiraTheme.setTheme('light');
-      if (typeof window.KiraTheme.setAccent === 'function') window.KiraTheme.setAccent('indigo');
+      if (typeof window.KiraTheme.setAccent === 'function') window.KiraTheme.setAccent(requestedAccent || 'blue');
     }
   } else if (requestedTheme === 'colorful' || requestedTheme === 'vibrant') {
     document.documentElement.dataset.theme = 'colorful';
@@ -1127,10 +1146,8 @@ async function bootstrap() {
     new URLSearchParams(location.search).get('view') === 'apps';
 
   const defaultStartupEntries = [
-    { id: 'hub', bounds: APP_SPECS[0].defaultBounds },
-    { id: 'files', bounds: APP_SPECS[3].defaultBounds },
-    { id: 'terminal', bounds: APP_SPECS[1].defaultBounds },
-    { id: 'sysmon', bounds: APP_SPECS[2].defaultBounds },
+    { id: 'files', bounds: { x: 88, y: 92, width: 820, height: 740 } },
+    { id: 'settings', bounds: { x: 956, y: 118, width: 876, height: 760 } },
   ];
   const startupLayout = resolveStartupLayout(
     isAppsView ? APPS_VIEW_LAYOUT : defaultStartupEntries,

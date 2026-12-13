@@ -65,17 +65,21 @@ const THEME_MODES = Object.freeze([
  * 5 WCAG AA+ verified accent swatches (>= 5.0:1 contrast in Light, Dark, and OLED).
  */
 const WCAG_ACCENTS = Object.freeze([
-  Object.freeze({ id: 'cyan', label: 'Cyan', hex: '#0e7490', hoverHex: '#155e75', darkHex: '#22d3ee', rgb: '14, 116, 144', darkRgb: '34, 211, 238', engineAlias: 'cyan' }),
+  Object.freeze({ id: 'blue', label: 'Blue', hex: '#2563eb', hoverHex: '#1d4ed8', darkHex: '#60a5fa', rgb: '37, 99, 235', darkRgb: '96, 165, 250', engineAlias: 'blue' }),
   Object.freeze({ id: 'indigo', label: 'Indigo', hex: '#4338ca', hoverHex: '#3730a3', darkHex: '#818cf8', rgb: '67, 56, 202', darkRgb: '129, 140, 248', engineAlias: 'indigo' }),
-  Object.freeze({ id: 'emerald', label: 'Emerald', hex: '#047857', hoverHex: '#065f46', darkHex: '#34d399', rgb: '4, 120, 87', darkRgb: '52, 211, 153', engineAlias: 'emerald' }),
-  Object.freeze({ id: 'amber', label: 'Amber', hex: '#b45309', hoverHex: '#92400e', darkHex: '#fbbf24', rgb: '180, 83, 9', darkRgb: '251, 191, 36', engineAlias: 'amber' }),
+  Object.freeze({ id: 'violet', label: 'Violet', hex: '#7c3aed', hoverHex: '#6d28d9', darkHex: '#a78bfa', rgb: '124, 58, 237', darkRgb: '167, 139, 250', engineAlias: 'violet' }),
   Object.freeze({ id: 'rose', label: 'Rose', hex: '#be123c', hoverHex: '#9f1239', darkHex: '#fb7185', rgb: '190, 18, 60', darkRgb: '251, 113, 133', engineAlias: 'rose' }),
+  Object.freeze({ id: 'coral', label: 'Coral', hex: '#ea580c', hoverHex: '#c2410c', darkHex: '#fb923c', rgb: '234, 88, 12', darkRgb: '251, 146, 60', engineAlias: 'coral' }),
+  Object.freeze({ id: 'amber', label: 'Amber', hex: '#b45309', hoverHex: '#92400e', darkHex: '#fbbf24', rgb: '180, 83, 9', darkRgb: '251, 191, 36', engineAlias: 'amber' }),
+  Object.freeze({ id: 'emerald', label: 'Emerald', hex: '#047857', hoverHex: '#065f46', darkHex: '#34d399', rgb: '4, 120, 87', darkRgb: '52, 211, 153', engineAlias: 'emerald' }),
+  Object.freeze({ id: 'teal', label: 'Teal', hex: '#0e7490', hoverHex: '#155e75', darkHex: '#2dd4bf', rgb: '14, 116, 144', darkRgb: '45, 212, 191', engineAlias: 'teal' }),
 ]);
 
 const ACCENT_ALIAS_TO_ID = Object.freeze({
-  cobalt: 'indigo',
+  cobalt: 'blue',
+  cyan: 'teal',
   ocean: 'indigo',
-  violet: 'indigo',
+  magenta: 'rose',
   coral: 'rose',
   mono: 'cyan',
   slate: 'cyan',
@@ -189,7 +193,7 @@ function getKiraTheme() {
 function normalizeAccentId(raw) {
   const key = String(raw || '').trim().toLowerCase();
   const mapped = ACCENT_ALIAS_TO_ID[key] || key;
-  return WCAG_ACCENTS.some((a) => a.id === mapped) ? mapped : 'cyan';
+  return WCAG_ACCENTS.some((a) => a.id === mapped) ? mapped : 'blue';
 }
 
 function getAccentMeta(accentId) {
@@ -1555,7 +1559,7 @@ export function createSettingsApp(api = {}) {
     const accentHead = el('div', 'ks-accent-head');
     const accentInfo = el('div', 'ks-row-info');
     accentInfo.appendChild(el('div', 'ks-row-label', 'Accent Color'));
-    accentInfo.appendChild(el('div', 'ks-row-desc', '5 WCAG AA+ highlight palettes tuned for Silk Aurora Dark and Daylight Glass.'));
+    accentInfo.appendChild(el('div', 'ks-row-desc', '8 WCAG AA+ highlight palettes tuned for Silk Aurora Dark and Daylight Glass.'));
     accentHead.appendChild(accentInfo);
     accentHead.appendChild(el('span', 'ks-pill is-ok', 'WCAG AA+'));
     accentRow.appendChild(accentHead);

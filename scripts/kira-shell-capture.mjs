@@ -16,6 +16,8 @@ const width = Number(process.argv[5] || '1920');
 const height = Number(process.argv[6] || '1080');
 const viewMode = process.argv[7] || 'default';
 const themeMode = process.argv[8] || 'aurora';
+const accentMode = process.argv[9] || '';
+const wallpaperMode = process.argv[10] || '';
 
 const rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const pubDir = path.join(rootDir, 'shell', 'public');
@@ -268,6 +270,8 @@ const mainJs = stripModuleSyntax(fs.readFileSync(path.join(pubDir, 'js', 'main.j
 const fetchShim = `
 window.__KIRA_VIEW = ${JSON.stringify(viewMode)};
 window.__KIRA_THEME = ${JSON.stringify(themeMode)};
+window.__KIRA_ACCENT = ${JSON.stringify(accentMode)};
+window.__KIRA_WALLPAPER = ${JSON.stringify(wallpaperMode)};
 window.__KIRA_LIVE_SNAPSHOT = ${JSON.stringify(liveSnapshot)};
 window.__KIRA_API_SNAPSHOT = window.__KIRA_LIVE_SNAPSHOT;
 (function(){
