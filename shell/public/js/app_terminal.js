@@ -27,7 +27,7 @@ const MAX_HISTORY = 200;
 const MAX_SCROLLBACK_LINES = 500;
 const DEFAULT_INSPECT_TARGET = 'build/kira-ai';
 
-const BUILTIN_COMMANDS = ['help', 'clear', 'status', 'sched-status', 'doctor', 'manifest', 'audit', 'audit-store', 'pkg-audit', 'audit-log', 'ai:health', 'ai-health', 'sandbox', 'sandbox-check', 'check-sandbox', 'security-caps', 'supervisor-uptime', 'supervisor-metrics', 'boot-plan', 'crashes', 'term-posture', 'gaming-env', 'boot-status', 'sys-overview', 'shader', 'mem', 'load', 'net', 'procs', 'env', 'mounts', 'fd', 'limits', 'cgroup', 'sched', 'caps', 'services', 'inspect', 'kira-ctl status', 'kira-run --inspect', 'kira-pkg status', 'uname -a', 'privacy', 'watchdog', 'glass-policy', 'ai-stream', 'a2ui-live', 'ai stream demo', '/a2ui'];
+const BUILTIN_COMMANDS = ['help', 'clear', 'status', 'core-status', 'sched-status', 'doctor', 'manifest', 'audit', 'audit-store', 'pkg-audit', 'audit-log', 'ai:health', 'ai-health', 'sandbox', 'sandbox-check', 'check-sandbox', 'security-caps', 'supervisor-uptime', 'supervisor-metrics', 'boot-plan', 'crashes', 'term-posture', 'gaming-env', 'boot-status', 'sys-overview', 'shader', 'mem', 'load', 'net', 'procs', 'env', 'mounts', 'fd', 'limits', 'cgroup', 'sched', 'caps', 'services', 'inspect', 'kira-ctl status', 'kira-run --inspect', 'kira-pkg status', 'uname -a', 'privacy', 'watchdog', 'glass-policy', 'ai-stream', 'a2ui-live', 'ai stream demo', '/a2ui'];
 
 const LIVE_COMMAND_PILLS = [
   { cmd: 'status', label: 'status', tone: 'sky', title: 'Live OS kernel, uptime & security status via /api/status + /api/exec' },
@@ -43,6 +43,13 @@ const CORE_QUICK_CHIPS = [
     meta: 'CTRL',
     tone: 'sky',
     title: 'Inspect live KiraOS control plane and daemon status via kira-ctl status',
+  },
+  {
+    cmd: 'core-status',
+    label: 'core-status',
+    meta: 'CORE',
+    tone: 'emerald',
+    title: 'Inspect the 8 core OS subsystems (proc_sandbox, dev_tree, trace_ring, utf_nls, boot_handoff, pki_trust, clock_sched, blk_cache)',
   },
   {
     cmd: 'kira-run --inspect build/kira-ai',
@@ -1913,6 +1920,7 @@ export function createTerminalApp(api) {
     appendKeyValue('help', 'Show built-in commands and usage examples', 'kira-term-meta');
     appendKeyValue('clear', 'Clear terminal output buffer (or press Ctrl+L)', 'kira-term-meta');
     appendKeyValue('status', 'Display live OS kernel, uptime, and security status', 'kira-term-meta');
+    appendKeyValue('core-status', 'Inspect the 8 core OS subsystems (proc_sandbox, dev_tree, trace_ring, utf_nls, boot_handoff, pki_trust, clock_sched, blk_cache)', 'kira-term-meta');
     appendKeyValue('sched-status', 'Inspect live scheduler & context-switch status via /api/sched-status', 'kira-term-meta');
     appendKeyValue('doctor', 'Run system doctor diagnostics (W^X, hardening, Vulkan, supervisor) via api.doctor()', 'kira-term-meta');
     appendKeyValue('manifest', 'Show active Ed25519 package count and SHA-256 summary via api.pkgManifest()', 'kira-term-meta');
@@ -5019,6 +5027,103 @@ export function createTerminalApp(api) {
     }
   }
 
+  async function runCoreStatus() {
+    const CORE_SUBSYSTEMS = [
+      { key: 'proc_sandbox', role: 'process confinement & seccomp/landlock gate' },
+      { key: 'dev_tree', role: 'hardware topology & device tree registry' },
+      { key: 'trace_ring', role: 'bounded lock-free kernel/user trace buffer' },
+      { key: 'utf_nls', role: 'UTF-8 / NLS locale & character tables' },
+      { key: 'boot_handoff', role: 'initramfs-to-supervisor boot handoff state' },
+      { key: 'pki_trust', role: 'Ed25519 trust anchors & signature store' },
+      { key: 'clock_sched', role: 'monotonic clock & scheduler tick calibration' },
+      { key: 'blk_cache', role: 'page-aligned block cache & I/O coherency' },
+    ];
+
+    const hasSubsystemData = (obj) =>
+      Boolean(
+        obj &&
+          typeof obj === 'object' &&
+          (obj.ok !== false) &&
+          CORE_SUBSYSTEMS.some(({ key }) => Object.prototype.hasOwnProperty.call(obj, key))
+      );
+
+    let payload = null;
+    let sourceLabel = 'deterministic summary';
+
+    try {
+      const apiData =
+        typeof api?.coreStatus === 'function'
+          ? await api.coreStatus()
+          : await fetchJsonEndpoint('/api/core-status');
+      if (destroyed) return { ok: false, exitCode: 1 };
+      const unwrapped = apiData?.subsystems && typeof apiData.subsystems === 'object' ? apiData.subsystems : apiData;
+      if (hasSubsystemData(unwrapped)) {
+        payload = unwrapped;
+        sourceLabel = '/api/core-status';
+      }
+    } catch {
+      payload = null;
+    }
+
+    if (!payload) {
+      try {
+        const ctlRes = await executeLiveCommand(api, 'kira-ctl core-status --json');
+        if (destroyed) return { ok: false, exitCode: 1 };
+        if (ctlRes?.ok && ctlRes.stdout && ctlRes.stdout.trim()) {
+          const parsed = parseJsonSafe(ctlRes.stdout.trim());
+          const unwrapped = parsed?.subsystems && typeof parsed.subsystems === 'object' ? parsed.subsystems : parsed;
+          if (hasSubsystemData(unwrapped)) {
+            payload = unwrapped;
+            sourceLabel = 'live /api/exec (kira-ctl core-status --json)';
+          }
+        }
+      } catch {
+        payload = null;
+      }
+    }
+
+    if (destroyed) return { ok: false, exitCode: 1 };
+
+    let passCount = 0;
+    const rows = CORE_SUBSYSTEMS.map(({ key, role }) => {
+      let ok = true;
+      if (payload && Object.prototype.hasOwnProperty.call(payload, key)) {
+        const raw = payload[key];
+        if (typeof raw === 'boolean') {
+          ok = raw;
+        } else if (typeof raw === 'string') {
+          const norm = raw.trim().toUpperCase();
+          ok = norm === 'PASS' || norm === 'OK' || norm === 'TRUE' || norm === 'READY' || norm === 'ACTIVE';
+        } else if (raw && typeof raw === 'object') {
+          ok = raw.ok !== false && raw.pass !== false;
+        } else {
+          ok = Boolean(raw);
+        }
+      }
+      if (ok) passCount += 1;
+      const badge = ok ? '[PASS]' : '[FAIL]';
+      return `  ${key.padEnd(14, ' ')}  ${badge.padEnd(7, ' ')}  ${role}`;
+    });
+
+    const allOk = passCount === CORE_SUBSYSTEMS.length;
+    const headerRule = '  ' + '-'.repeat(66);
+    const tableText = [
+      `${OS_VERSION} — Core Subsystem Status (${sourceLabel})`,
+      `  ${'SUBSYSTEM'.padEnd(14, ' ')}  ${'STATE'.padEnd(7, ' ')}  ROLE`,
+      headerRule,
+      ...rows,
+      headerRule,
+    ].join('\n');
+
+    appendBlock(tableText, 'kira-term-text');
+    appendKeyValue(
+      'Core Modules',
+      `${passCount}/${CORE_SUBSYSTEMS.length} ${allOk ? 'PASS' : 'FAIL'} (${sourceLabel})`,
+      allOk ? 'kira-term-pass' : 'kira-term-err'
+    );
+    return { ok: allOk, exitCode: allOk ? 0 : 1 };
+  }
+
   async function runLiveExec(cmdText) {
     const res = await executeLiveCommand(api, cmdText);
     if (destroyed) return { ok: false, exitCode: 1, durationMs: null };
@@ -5052,6 +5157,8 @@ export function createTerminalApp(api) {
         printHelp();
       } else if (cmd === 'status') {
         await runStatus();
+      } else if (cmd === 'core-status' || cmd === 'kira-ctl core-status') {
+        outcome = await runCoreStatus();
       } else if (cmd === 'sched-status') {
         await runSchedStatus();
       } else if (cmd === 'doctor') {

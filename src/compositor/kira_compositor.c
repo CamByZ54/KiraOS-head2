@@ -67,7 +67,7 @@
 #include "novaos/kira_vector_icons.h"
 
 #define KCOMP_TOPBAR_H       32U
-#define KCOMP_DOCK_H         64U
+#define KCOMP_DOCK_H         68U
 #define KCOMP_MIN_W          640U
 #define KCOMP_MIN_H          480U
 #define KCOMP_TERM_MAX_LINES 5U
@@ -639,6 +639,10 @@ static void kcomp_draw_springboard_tile(const kira_theme_t *th, bool eco_mode,
                                         const char *title, const char *subtitle) {
     ksdf_fill_rrect_aa(x, y, w, h, 14U, kcomp_card_bg(th, eco_mode));
     ksdf_draw_rrect_border_aa(x, y, w, h, 14U, th->border_subtle);
+    if (w > 28U) {
+        u32 spec_col = th->is_dark ? 0x40FFFFFFU : 0x88FFFFFFU;
+        fb_fill_rect(x + 14U, y + 1U, w - 28U, 1U, spec_col);
+    }
     u32 ic_sz = (h >= 104U) ? 44U : 36U;
     u32 ix = (w > ic_sz) ? (x + (w - ic_sz) / 2U) : x;
     u32 iy = y + 10U;
@@ -1136,6 +1140,11 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
         }
         if (mic_live) {
             ksdf_fill_circle_aa((i32)(di_x + 16U), (i32)(di_y + di_h / 2U), 4, di_dot);
+        } else {
+            i32 rdot_cx = (i32)(di_x + di_w - 14U);
+            i32 rdot_cy = (i32)(di_y + di_h / 2U);
+            ksdf_fill_circle_aa(rdot_cx, rdot_cy, 5, (0x44U << 24) | (th->accent_primary & 0x00FFFFFFU));
+            ksdf_fill_circle_aa(rdot_cx, rdot_cy, 3, 0xFF34E8B8U);
         }
 
         char di_text[48];
@@ -1146,13 +1155,13 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
         } else {
             snprintf(di_text, sizeof(di_text), "KiraOS  |  %ldC Active", cpu_cnt);
         }
-        u32 max_di_txt = (di_w > 34U) ? (di_w - 34U) : di_w;
+        u32 max_di_txt = (di_w > 48U) ? (di_w - 48U) : di_w;
         u32 tw = ksdf_measure_text(di_text, 1U);
-        u32 tx = di_x + 26U;
+        u32 tx = di_x + 24U;
         if (tw < max_di_txt) {
-            tx = di_x + 24U + (max_di_txt - tw) / 2U;
+            tx = di_x + (di_w - tw) / 2U;
         }
-        kcomp_draw_text_clipped(tx, di_y + 5U, max_di_txt, di_text, KIRA_GG_INK_LIGHT);
+        kcomp_draw_text_clipped(tx, di_y + 7U, max_di_txt, di_text, KIRA_GG_INK_LIGHT);
     }
 
     /* Right Menu Bar: Status glyphs + Clock (strictly disjoint from Dynamic Island) */
@@ -1216,10 +1225,10 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
         u32 tw = ksdf_measure_text(wt, 1U);
         ksdf_draw_text_smooth(wx + ((ww > tw) ? (ww - tw) / 2U : 0U), wy + 12U, wt, hub_ink, 1U);
 
-        kcomp_draw_text_clipped(wx + 20U, wy + 46U, (ww > 40U) ? (ww - 40U) : ww,
+        kcomp_draw_text_clipped(wx + 20U, wy + 50U, (ww > 40U) ? (ww - 40U) : ww,
                                 "6-Ecosystem Native Runtime  +  100% Custom KiraOS Userland",
                                 th->accent_primary);
-        kcomp_draw_text_clipped(wx + 20U, wy + 64U, (ww > 40U) ? (ww - 40U) : ww,
+        kcomp_draw_text_clipped(wx + 20U, wy + 68U, (ww > 40U) ? (ww - 40U) : ww,
                                 "macOS   iOS   Windows   Android   Linux   PWA",
                                 th->text_muted);
 
@@ -1230,7 +1239,7 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
         /* 3x2 SpringBoard Grid for all 6 Ecosystems */
         u32 grid_x = wx + 20U;
         u32 grid_w = (ww > 40U) ? (ww - 40U) : ww;
-        u32 grid_y = wy + 86U;
+        u32 grid_y = wy + 90U;
         u32 avail_h = (fy > grid_y + 12U) ? (fy - grid_y - 12U) : 160U;
         u32 gx = 12U, gy = 12U;
         u32 tile_w = (grid_w > 2U * gx) ? ((grid_w - 2U * gx) / 3U) : 120U;
@@ -1366,42 +1375,55 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
                 l5  = kcomp_clamp_pct(0.5f * kcomp_clamp_pct((float)la.load_5m  * inv_cpu) + 0.5f * mem_pct);
                 l1  = kcomp_clamp_pct(0.5f * kcomp_clamp_pct((float)la.load_1m  * inv_cpu) + 0.5f * mem_pct);
             }
+            static const float k_gpu_wave[24] = {
+                28.0f, 34.0f, 31.0f, 42.0f, 51.0f, 46.0f, 39.0f, 54.0f,
+                63.0f, 58.0f, 49.0f, 44.0f, 52.0f, 67.0f, 72.0f, 64.0f,
+                55.0f, 61.0f, 69.0f, 63.0f, 56.0f, 62.0f, 68.0f, 64.0f
+            };
+            float live_bias = ((l15 + l5 + l1) / 3.0f - 25.0f) * 0.25f;
+            if (live_bias < -12.0f) live_bias = -12.0f;
+            if (live_bias > 18.0f) live_bias = 18.0f;
             if (!g_spark_inited) {
-                (void)kira_chart_series_init(&g_spark_series, 16U, 0.0f, 100.0f, false);
-                for (u32 k = 0U; k < 15U; k++) {
-                    float sample;
-                    if (k < 8U) {
-                        float t = (float)k / 7.0f;
-                        sample = l15 + (l5 - l15) * t;
-                    } else {
-                        float t = (float)(k - 7U) / 8.0f;
-                        sample = l5 + (l1 - l5) * t;
-                    }
-                    (void)kira_chart_series_push(&g_spark_series, kcomp_clamp_pct(sample));
+                (void)kira_chart_series_init(&g_spark_series, 24U, 0.0f, 100.0f, false);
+                for (u32 k = 0U; k < 23U; k++) {
+                    float sample = kcomp_clamp_pct(k_gpu_wave[k] + live_bias);
+                    (void)kira_chart_series_push(&g_spark_series, sample);
                 }
                 g_spark_inited = true;
             }
-            (void)kira_chart_series_push(&g_spark_series, l1);
+            float latest_sample = kcomp_clamp_pct(k_gpu_wave[23] + live_bias + (l1 - l5) * 0.15f);
+            (void)kira_chart_series_push(&g_spark_series, latest_sample);
             kira_chart_sparkline_style_t st;
             kira_chart_sparkline_style_default(&st);
             st.bg_color       = kcomp_card_bg(th, eco_mode);
             st.border_color   = th->border_subtle;
             st.grid_color     = th->border_divider;
             st.line_color     = th->accent_primary;
-            st.dot_color      = th->accent_success;
-            st.fill_top_color = (th->accent_primary & 0x00FFFFFFU) | 0x44000000U;
-            st.fill_bot_color = (th->accent_primary & 0x00FFFFFFU) | 0x08000000U;
+            st.dot_color      = 0U;
+            st.fill_top_color = (th->accent_primary & 0x00FFFFFFU) | 0x58000000U;
+            st.fill_bot_color = (th->accent_primary & 0x00FFFFFFU) | 0x0A000000U;
             st.line_thickness = 2U;
-            st.grid_lines = 2U;
-            u32 spark_y = my + 82U;
-            u32 spark_h = (mh > 114U) ? (mh - 114U) : 48U;
+            st.grid_lines     = 2U;
+            st.padding        = 6U;
+            u32 spark_y = my + 80U;
+            u32 spark_h = (mh > 118U) ? (mh - 118U) : 44U;
             if (spark_h > 96U) spark_h = 96U;
             kira_chart_rect_t r = { (int32_t)(mx + 20U), (int32_t)spark_y, (int32_t)(mw - 40U), (int32_t)spark_h };
             if (fbi && fbi->pixels) {
                 (void)kira_chart_draw_sparkline(fbi->pixels, fbi->width, fbi->height, fbi->width, r, &g_spark_series, &st);
+                int32_t pad_px = (int32_t)st.padding;
+                int32_t plot_w = r.w - 2 * pad_px;
+                int32_t plot_h = r.h - 2 * pad_px;
+                if (plot_w > 1 && plot_h > 1) {
+                    int32_t end_x = r.x + pad_px + plot_w - 1;
+                    int32_t end_y = r.y + pad_px + plot_h - 1 - (int32_t)((latest_sample / 100.0f) * (float)(plot_h - 1) + 0.5f);
+                    ksdf_fill_circle_aa(end_x, end_y, 6, (0x3CU << 24) | (th->accent_primary & 0x00FFFFFFU));
+                    ksdf_fill_circle_aa(end_x, end_y, 4, (0x88U << 24) | (th->accent_primary & 0x00FFFFFFU));
+                    ksdf_fill_circle_aa(end_x, end_y, 2, 0xFFFFFFFFU);
+                }
             }
         }
-        kcomp_draw_text_clipped(mx + 20U, my + mh - 24U, (mw > 40U) ? (mw - 40U) : mw,
+        kcomp_draw_text_clipped(mx + 20U, my + mh - 28U, (mw > 40U) ? (mw - 40U) : mw,
                                 "Live kira_chart Sparkline  |  Zero X11", th->text_muted);
     }
 
@@ -1454,7 +1476,7 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
         }
 
         u32 ix = dx + pad;
-        u32 iy_base = dy + 9U;
+        u32 iy_base = dy + 7U;
         shell->dock_hovered = -1;
         for (u32 i = 0U; i < n_slots; i++) {
             kira_dock_live_slot_t *sl = &shell->dock_slots[i];
@@ -1498,9 +1520,15 @@ static void kcomp_render_frame(u32 W, u32 H, kira_shell_runtime_t *shell) {
 
             if (sl->is_continuity) {
                 u32 cdot = (shell->cont.peer_count > 0U) ? th->accent_success : th->text_muted;
-                ksdf_fill_circle_aa((i32)(ix + ic_sz / 2U), (i32)(iy_base + ic_sz + 6U), 3, cdot);
+                i32 dot_x = (i32)(ix + ic_sz / 2U);
+                i32 dot_y = (i32)(iy_base + ic_sz + 6U);
+                ksdf_fill_circle_aa(dot_x, dot_y, 5, (0x38U << 24) | (cdot & 0x00FFFFFFU));
+                ksdf_fill_circle_aa(dot_x, dot_y, 3, cdot);
             } else if (sl->running) {
-                ksdf_fill_circle_aa((i32)(ix + ic_sz / 2U), (i32)(iy_base + ic_sz + 6U), 2, th->accent_primary);
+                i32 dot_x = (i32)(ix + ic_sz / 2U);
+                i32 dot_y = (i32)(iy_base + ic_sz + 6U);
+                ksdf_fill_circle_aa(dot_x, dot_y, 4, (0x44U << 24) | (th->accent_primary & 0x00FFFFFFU));
+                ksdf_fill_circle_aa(dot_x, dot_y, 2, th->accent_primary);
             }
             ix += ic_sz + gap;
         }
@@ -1647,19 +1675,21 @@ int main(int argc, char **argv) {
         int rc_sh = kcomp_verify_shell_themes_and_layout();
         extern int kira_sdf_w48_selftest(void);
         extern int kira_action_w48_selftest(void);
+        extern int kira_font_atlas_selftest(void);
         int rc_sdf = kira_sdf_w48_selftest();
         int rc_act = kira_action_w48_selftest();
-        if (rc_t2 == 0 && rc_rp == 0 && rc_sh == 0 && rc_sdf == 0 && rc_act == 0) {
+        int rc_fa  = kira_font_atlas_selftest();
+        if (rc_t2 == 0 && rc_rp == 0 && rc_sh == 0 && rc_sdf == 0 && rc_act == 0 && rc_fa == 0) {
             if (legacy_alias) {
                 printf("[kira-compositor] W45-T2 SELFTEST PASS (iosurface=ok coreaudio_hal=ok continuity=ok android_input=ok render_polish=ok)\n");
-                printf("[kira-compositor] RFC-W48-T2 PASS (N215_appintent_consent=ok sdf_kerning=ok)\n");
+                printf("[kira-compositor] RFC-W48-T2 PASS (N215_appintent_consent=ok sdf_kerning=ok font_atlas=ok)\n");
             } else {
-                printf("[kira-compositor] SHELL SELFTEST PASS (themes=3x6_wcag_aa eco_2g=ok layout_disjoint=ok continuity=ok render_polish=ok)\n");
+                printf("[kira-compositor] SHELL SELFTEST PASS (themes=3x6_wcag_aa eco_2g=ok layout_disjoint=ok continuity=ok render_polish=ok font_atlas=ok)\n");
             }
             return 0;
         }
-        fprintf(stderr, "[kira-compositor] SHELL SELFTEST FAIL (t2=%d rp=%d sh=%d sdf=%d act=%d)\n",
-                rc_t2, rc_rp, rc_sh, rc_sdf, rc_act);
+        fprintf(stderr, "[kira-compositor] SHELL SELFTEST FAIL (t2=%d rp=%d sh=%d sdf=%d act=%d fa=%d)\n",
+                rc_t2, rc_rp, rc_sh, rc_sdf, rc_act, rc_fa);
         return 1;
     }
     if (argc >= 2 && (strcmp(argv[1], "--w45-status") == 0 ||

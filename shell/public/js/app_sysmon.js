@@ -107,8 +107,8 @@ function injectStyles() {
   --sm-rose: #fb7185;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px 12px;
+  gap: 6px;
+  padding: 8px 12px 10px;
   height: 100%;
   min-height: 0;
   width: 100%;
@@ -340,16 +340,16 @@ function injectStyles() {
 .ksm-spark-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 8px;
+  gap: 7px;
   flex-shrink: 0;
 }
 
 .ksm-spark-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
   min-width: 0;
-  padding: 8px 10px;
+  padding: 6px 9px;
   border-radius: 11px;
   background: var(--sm-card);
   border: 1px solid var(--sm-border);
@@ -385,11 +385,11 @@ function injectStyles() {
 }
 
 .ksm-spark-val {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--sm-text);
-  line-height: 1.18;
+  line-height: 1.14;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -433,7 +433,7 @@ function injectStyles() {
 
 .ksm-spark-svg-wrap {
   width: 100%;
-  height: 30px;
+  height: 24px;
   border-radius: 7px;
   overflow: hidden;
   background: var(--sm-track);
@@ -450,8 +450,8 @@ function injectStyles() {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
+  gap: 3px;
+  height: 24px;
   padding: 0 2px;
 }
 
@@ -521,8 +521,8 @@ function injectStyles() {
 .ksm-daemons-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 7px 10px;
+  gap: 4px;
+  padding: 5px 9px;
   border-radius: 11px;
   background: var(--sm-card);
   border: 1px solid var(--sm-border);
@@ -560,9 +560,9 @@ function injectStyles() {
 .ksm-daemon-card {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
-  padding: 6px 6px;
+  padding: 4px 6px;
   border-radius: 8px;
   border: 1px solid var(--sm-border-subtle);
   background: var(--sm-track);
@@ -641,7 +641,7 @@ function injectStyles() {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 5px 10px;
+  padding: 4px 10px;
   border-radius: 9px;
   background: var(--sm-card);
   border: 1px solid var(--sm-border-subtle);
@@ -668,7 +668,7 @@ function injectStyles() {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
-  min-height: 184px;
+  min-height: 160px;
   border-radius: 11px;
   background: var(--sm-card);
   border: 1px solid var(--sm-border);
@@ -682,7 +682,7 @@ function injectStyles() {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 6px 10px;
+  padding: 5px 10px;
   border-bottom: 1px solid var(--sm-border-subtle);
 }
 
@@ -774,7 +774,7 @@ function injectStyles() {
   top: 0;
   z-index: 1;
   text-align: left;
-  padding: 6px 10px;
+  padding: 5px 10px;
   font-size: 10px;
   font-weight: 700;
   text-transform: uppercase;
@@ -819,7 +819,7 @@ function injectStyles() {
 }
 
 .ksm-table tbody td {
-  padding: 5.5px 10px;
+  padding: 4.5px 10px;
   vertical-align: middle;
   color: var(--sm-text);
   white-space: nowrap;
@@ -883,8 +883,8 @@ function injectStyles() {
 
 function buildSparklineSvg(values, { stroke, fillId, maxVal = 100 } = {}) {
   const w = 220;
-  const h = 30;
-  const pad = 3;
+  const h = 24;
+  const pad = 2.5;
   const cleaned = Array.isArray(values)
     ? values.map((v) => Math.max(0, finiteNum(v, 0)))
     : [];

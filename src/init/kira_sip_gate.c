@@ -86,7 +86,7 @@ static bool kira_sip_is_protected_normalized(const char *norm_path) {
     }
     for (size_t i = 0u; i < KIRA_SIP_PREFIX_COUNT; ++i) {
         size_t plen = k_protected_prefix_lens[i];
-        if (memcmp(norm_path, k_protected_prefixes[i], plen) == 0) {
+        if (strncmp(norm_path, k_protected_prefixes[i], plen) == 0) {
             char boundary = norm_path[plen];
             if (boundary == '\0' || boundary == '/') {
                 return true;
@@ -588,6 +588,8 @@ int kira_sip_drain_pending(kira_sip_gate_t *gate,
         *out_count = 0u;
     }
     if (gate == NULL || gate->magic != KIRA_SIP_MAGIC ||
+        gate->pending_head >= KIRA_SIP_MAX_PENDING ||
+        gate->pending_count > KIRA_SIP_MAX_PENDING ||
         (max_resps > 0u && out_resps == NULL)) {
         return KIRA_SIP_ERR_INVAL;
     }
@@ -1116,7 +1118,8 @@ int kira_codedir_verify_xml_der_parity(const kira_codedir_ctx_t *ctx,
                                        const uint32_t *xml_key_hashes,
                                        const uint8_t *xml_bool_vals,
                                        size_t xml_count) {
-    if (ctx == NULL || ctx->magic != KIRA_CODEDIR_MAGIC) {
+    if (ctx == NULL || ctx->magic != KIRA_CODEDIR_MAGIC ||
+        ctx->entitlement_count > KIRA_CODEDIR_MAX_ENTITLEMENTS) {
         return KIRA_SIP_ERR_INVAL;
     }
     if (!ctx->der_parsed) {

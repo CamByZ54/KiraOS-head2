@@ -286,7 +286,7 @@
       /* Dynamic Island — Centered Fixed Overlay (zero top-bar layout shift or collision at 1920x1080) */
       .w42-dynamic-island {
         position: fixed !important;
-        top: 4px !important;
+        top: 6px !important;
         left: 50% !important;
         transform: translateX(-50%) !important;
         display: inline-flex;
@@ -405,16 +405,36 @@
       }
 
       .w42-island-details {
-        display: none;
-        margin-top: 9px;
-        padding-top: 9px;
-        border-top: 1px solid rgba(255, 255, 255, 0.10);
+        display: flex;
         flex-direction: column;
         gap: 7px;
+        max-height: 0;
+        margin-top: 0;
+        padding-top: 0;
+        border-top: 1px solid transparent;
+        opacity: 0;
+        transform: translateY(-4px);
+        overflow: hidden;
+        pointer-events: none;
+        visibility: hidden;
+        transition: max-height 240ms cubic-bezier(0.22, 1, 0.36, 1),
+                    opacity 190ms ease,
+                    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+                    margin-top 200ms ease,
+                    padding-top 200ms ease,
+                    border-color 200ms ease,
+                    visibility 200ms ease;
       }
 
       .w42-dynamic-island.is-expanded .w42-island-details {
-        display: flex;
+        max-height: 260px;
+        margin-top: 9px;
+        padding-top: 9px;
+        border-top-color: rgba(255, 255, 255, 0.10);
+        opacity: 1;
+        transform: translateY(0);
+        pointer-events: auto;
+        visibility: visible;
       }
 
       .w42-island-status-grid {
@@ -564,17 +584,21 @@
         align-items: center;
         justify-content: center;
         gap: 5px;
-        height: 24px;
-        padding: 0 8px;
-        border-radius: 8px;
+        height: 22px;
+        padding: 0 9px;
+        border-radius: 999px;
         border: 1px solid rgba(255, 255, 255, 0.14);
-        background: rgba(255, 255, 255, 0.08);
+        background: rgba(255, 255, 255, 0.07);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 2px rgba(2, 6, 23, 0.22);
         color: #f1f5f9;
         font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif);
-        font-size: 11px;
+        font-size: 10.5px;
         font-weight: 600;
+        line-height: 1;
+        white-space: nowrap;
+        flex-shrink: 0;
         cursor: pointer;
-        transition: background-color 140ms ease, border-color 140ms ease;
+        transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, color 150ms ease;
         z-index: 9510;
       }
 
@@ -679,23 +703,35 @@
         border-radius: 14px;
         border: 1px solid var(--w42-cc-card-border);
         background: var(--w42-cc-card-bg);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
         color: var(--w42-cc-fg);
         text-align: left;
         cursor: pointer;
-        transition: background-color 150ms ease, border-color 150ms ease, transform 120ms ease;
+        transition: background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease, transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
       }
 
       .w42-cc-toggle:hover {
         border-color: var(--w42-accent-border);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 4px 12px rgba(2, 6, 23, 0.18);
       }
 
       .w42-cc-toggle:active {
-        transform: scale(0.98);
+        transform: scale(0.975);
+      }
+
+      .w42-cc-toggle:focus-visible,
+      .w42-theme-btn:focus-visible,
+      .w42-perf-btn:focus-visible,
+      .w42-eco-toggle:focus-visible,
+      .w42-swatch-btn:focus-visible {
+        outline: 2px solid var(--w42-accent);
+        outline-offset: 2px;
       }
 
       .w42-cc-toggle.is-active {
         background: var(--w42-accent-soft);
         border-color: var(--w42-accent-border);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 4px 14px rgba(2, 6, 23, 0.18);
       }
 
       .w42-cc-toggle[data-w42-toggle="focus"].is-active {
@@ -719,6 +755,7 @@
       .w42-cc-toggle.is-active .w42-cc-toggle-icon {
         background: var(--w42-accent);
         color: #ffffff;
+        box-shadow: 0 0 12px var(--w42-accent-soft);
       }
 
       .w42-cc-toggle[data-w42-toggle="focus"].is-active .w42-cc-toggle-icon {
@@ -949,11 +986,77 @@
       }
 
       .w42-slider-input {
+        -webkit-appearance: none;
+        appearance: none;
         width: 100%;
-        height: 6px;
+        height: 20px;
         margin: 2px 0;
-        accent-color: var(--w42-accent);
+        padding: 0 2px;
+        border-radius: 999px;
+        border: 1px solid var(--w42-cc-card-border);
+        background: linear-gradient(
+          to right,
+          var(--w42-accent) 0%,
+          var(--w42-accent) var(--slider-pct, 75%),
+          rgba(148, 163, 184, 0.20) var(--slider-pct, 75%),
+          rgba(148, 163, 184, 0.20) 100%
+        );
+        box-shadow: inset 0 1px 2px rgba(2, 6, 23, 0.22);
         cursor: pointer;
+        box-sizing: border-box;
+        transition: border-color 150ms ease, box-shadow 150ms ease;
+      }
+
+      html[data-theme="light"] .w42-slider-input {
+        background: linear-gradient(
+          to right,
+          var(--w42-accent) 0%,
+          var(--w42-accent) var(--slider-pct, 75%),
+          rgba(15, 23, 42, 0.12) var(--slider-pct, 75%),
+          rgba(15, 23, 42, 0.12) 100%
+        );
+      }
+
+      .w42-slider-input:hover {
+        border-color: var(--w42-accent-border);
+      }
+
+      .w42-slider-input:focus-visible {
+        outline: 2px solid var(--w42-accent);
+        outline-offset: 2px;
+      }
+
+      .w42-slider-input::-webkit-slider-thumb {
+        -webkit-appearance: none;
+        appearance: none;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #ffffff;
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        box-shadow: 0 1px 5px rgba(0, 0, 0, 0.36);
+        transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+      }
+
+      .w42-slider-input:hover::-webkit-slider-thumb,
+      .w42-slider-input:active::-webkit-slider-thumb {
+        transform: scale(1.08);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.44);
+      }
+
+      .w42-slider-input::-moz-range-thumb {
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #ffffff;
+        border: 1px solid rgba(15, 23, 42, 0.14);
+        box-shadow: 0 1px 5px rgba(0, 0, 0, 0.36);
+        transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+      }
+
+      .w42-slider-input::-moz-range-track {
+        background: transparent;
+        border: none;
       }
 
       .w42-audio-route-meta {
@@ -1014,8 +1117,10 @@
 
       @media (prefers-reduced-motion: reduce) {
         .w42-dynamic-island,
+        .w42-island-details,
         .w42-control-center,
         .w42-cc-toggle,
+        .w42-slider-input,
         .w42-swatch-btn,
         .w42-island-dot,
         .w42-eq-bars span {
@@ -1136,6 +1241,7 @@
     let lastFpsText = '60 FPS · 4.1ms';
 
     const detailsEl = island.querySelector('#w42-island-details');
+    if (detailsEl && 'inert' in detailsEl) detailsEl.inert = true;
     const telemetryEl = island.querySelector('#w42-island-telemetry');
     const stackEl = island.querySelector('#w42-island-stack');
     const handoffEl = island.querySelector('#w42-island-handoff');
@@ -1187,14 +1293,17 @@
       const nextExpanded = Boolean(next);
       const nextPinned = typeof pin === 'boolean' ? pin : (!nextExpanded ? false : pinned);
       if (nextExpanded === expanded && nextPinned === pinned) return;
-      if (!nextExpanded && detailsEl && detailsEl.contains(document.activeElement) && island.isConnected) {
-        island.focus();
+      if (!nextExpanded && detailsEl && document.activeElement && detailsEl.contains(document.activeElement) && island.isConnected) {
+        try { island.focus(); } catch {}
       }
       expanded = nextExpanded;
       pinned = nextPinned;
       island.classList.toggle('is-expanded', expanded);
       island.setAttribute('aria-expanded', String(expanded));
-      if (detailsEl) detailsEl.setAttribute('aria-hidden', String(!expanded));
+      if (detailsEl) {
+        detailsEl.setAttribute('aria-hidden', String(!expanded));
+        if ('inert' in detailsEl) detailsEl.inert = !expanded;
+      }
       document.dispatchEvent(
         new CustomEvent('w42:island-toggle', { detail: { expanded, pinned } })
       );
@@ -1271,8 +1380,9 @@
 
     // Lightweight live FPS & frame-time sampler (updates every ~1s).
     if (telemetryEl && typeof window.requestAnimationFrame === 'function') {
+      const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
       let frames = 0;
-      let lastTick = performance.now();
+      let lastTick = nowMs();
       let lastFrameTime = lastTick;
       let smoothMs = 4.1;
 
@@ -1570,8 +1680,8 @@
     function setOpen(next) {
       const nextOpen = Boolean(next);
       if (nextOpen === isOpen) return;
-      if (!nextOpen && panel.contains(document.activeElement) && trigger.isConnected) {
-        trigger.focus();
+      if (!nextOpen && document.activeElement && panel.contains(document.activeElement) && trigger.isConnected) {
+        try { trigger.focus(); } catch {}
       }
       isOpen = nextOpen;
       panel.classList.toggle('is-open', isOpen);
@@ -1597,10 +1707,12 @@
         if (stateEl) stateEl.textContent = active ? spec.onText : spec.offText;
       }
 
-      if (id === 'gamemode') {
-        document.documentElement.dataset.gamemode = active ? 'on' : 'off';
-      } else if (id === 'focus') {
-        document.documentElement.dataset.focus = active ? 'dnd' : 'off';
+      if (document.documentElement) {
+        if (id === 'gamemode') {
+          document.documentElement.dataset.gamemode = active ? 'on' : 'off';
+        } else if (id === 'focus') {
+          document.documentElement.dataset.focus = active ? 'dnd' : 'off';
+        }
       }
 
       if (emit) {
@@ -1620,15 +1732,19 @@
     function setBrightness(val, { emit = true } = {}) {
       const parsed = isFiniteNumeric(val) ? Number(val) : 85;
       const clamped = Math.max(25, Math.min(100, Math.round(parsed)));
+      const pct = Math.max(0, Math.min(100, ((clamped - 25) / 75) * 100));
       state.brightness = clamped;
       if (brightnessSlider) {
         brightnessSlider.value = String(clamped);
+        brightnessSlider.style.setProperty('--slider-pct', `${pct.toFixed(1)}%`);
         brightnessSlider.setAttribute('aria-valuenow', String(clamped));
         brightnessSlider.setAttribute('aria-valuetext', `${clamped}%`);
       }
       if (brightnessVal) brightnessVal.textContent = `${clamped}%`;
-      document.documentElement.style.setProperty('--w42-display-brightness', `${clamped}%`);
-      document.documentElement.style.setProperty('--kira-brightness', String(0.35 + (clamped / 100) * 0.65));
+      if (document.documentElement) {
+        document.documentElement.style.setProperty('--w42-display-brightness', `${clamped}%`);
+        document.documentElement.style.setProperty('--kira-brightness', String(0.35 + (clamped / 100) * 0.65));
+      }
       if (emit) {
         document.dispatchEvent(
           new CustomEvent('w42:control-center-change', {
@@ -1649,11 +1765,14 @@
       state.volume = clamped;
       if (volumeSlider) {
         volumeSlider.value = String(clamped);
+        volumeSlider.style.setProperty('--slider-pct', `${clamped}%`);
         volumeSlider.setAttribute('aria-valuenow', String(clamped));
         volumeSlider.setAttribute('aria-valuetext', clamped === 0 ? 'Muted' : `${clamped}%`);
       }
       if (volumeVal) volumeVal.textContent = clamped === 0 ? 'Muted' : `${clamped}%`;
-      document.documentElement.style.setProperty('--w42-audio-volume', `${clamped}%`);
+      if (document.documentElement) {
+        document.documentElement.style.setProperty('--w42-audio-volume', `${clamped}%`);
+      }
       if (emit) {
         document.dispatchEvent(
           new CustomEvent('w42:control-center-change', {
@@ -1874,7 +1993,9 @@
       audioRouteEl.title = `Audio Route · Output: ${sink} · Input: ${micSource} (${codec})`;
     });
 
-    // Apply initial theme, accent, and compositor profile
+    // Apply initial theme, accent, slider fills, and compositor profile
+    setBrightness(state.brightness, { emit: false });
+    setVolume(state.volume, { emit: false });
     syncAppearanceFromTheme();
     if (!getKiraThemeApi()) {
       setThemeMode(state.theme, { syncEngine: false });

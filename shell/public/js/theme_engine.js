@@ -1,7 +1,7 @@
 /**
- * KiraOS v0.1.0-alpha — Multi-Theme, 6-Accent & Eco-2G Performance Engine
- * Manages Silk Aurora Dark, Silk Aurora Light, OLED Midnight, and Auto themes,
- * 6 WCAG-AA verified accent palettes (Cyan, Cobalt, Emerald, Amber, Rose, Violet),
+ * KiraOS v0.1.0-alpha — Multi-Theme, Multi-Accent & Eco-2G Performance Engine
+ * Manages Silk Aurora Dark, Daylight Glass, OLED Midnight, and Auto themes,
+ * 5 WCAG AA+ accent palettes (Cyan, Indigo, Emerald, Amber, Rose),
  * and Eco-2G low-RAM zero-blur mode (body.eco-2g) for instant 60 FPS on 2 GB RAM.
  */
 (function initKiraThemeEngine() {
@@ -16,7 +16,7 @@
 
   const THEMES = Object.freeze([
     Object.freeze({ id: 'dark', label: 'Dark', title: 'Silk Aurora Dark' }),
-    Object.freeze({ id: 'light', label: 'Light', title: 'Silk Aurora Light' }),
+    Object.freeze({ id: 'light', label: 'Light', title: 'Daylight Glass' }),
     Object.freeze({ id: 'oled', label: 'OLED', title: 'OLED Midnight' }),
   ]);
 
@@ -24,9 +24,11 @@
 
   const MODE_ALIASES = Object.freeze({
     daylight: 'light',
+    'daylight-glass': 'light',
     midnight: 'oled',
     obsidian: 'dark',
     aurora: 'dark',
+    'silk-aurora': 'dark',
   });
 
   const ACCENTS = Object.freeze([
@@ -40,13 +42,13 @@
       textOnDark: '#04131a',
     }),
     Object.freeze({
-      id: 'cobalt',
-      label: 'Cobalt',
-      hex: '#2563eb',
-      darkHex: '#60a5fa',
-      secondary: '#3b82f6',
+      id: 'indigo',
+      label: 'Indigo',
+      hex: '#4338ca',
+      darkHex: '#818cf8',
+      secondary: '#6366f1',
       textOnLight: '#ffffff',
-      textOnDark: '#061224',
+      textOnDark: '#080d26',
     }),
     Object.freeze({
       id: 'emerald',
@@ -75,19 +77,12 @@
       textOnLight: '#ffffff',
       textOnDark: '#22050b',
     }),
-    Object.freeze({
-      id: 'violet',
-      label: 'Violet',
-      hex: '#6d28d9',
-      darkHex: '#a78bfa',
-      secondary: '#8b5cf6',
-      textOnLight: '#ffffff',
-      textOnDark: '#130826',
-    }),
   ]);
 
   const ACCENT_ALIASES = Object.freeze({
-    ocean: 'cobalt',
+    cobalt: 'indigo',
+    ocean: 'indigo',
+    violet: 'indigo',
     coral: 'rose',
     mono: 'cyan',
     slate: 'cyan',
@@ -129,6 +124,10 @@
     return ACCENTS.find((a) => a.id === resolved) || ACCENTS[0];
   }
 
+  function getThemeMeta(themeId) {
+    return THEMES.find((t) => t.id === themeId) || THEMES[0];
+  }
+
   function resolveEffectiveTheme(mode) {
     if (mode === 'light' || mode === 'dark' || mode === 'oled') return mode;
     if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
@@ -146,10 +145,12 @@
 
   function buildState() {
     const effective = resolveEffectiveTheme(currentMode);
+    const themeMeta = getThemeMeta(effective);
     const accentMeta = getAccentMeta(currentAccent);
     return {
       mode: currentMode,
       theme: effective,
+      themeTitle: themeMeta.title,
       effective,
       accent: currentAccent,
       accentLabel: accentMeta.label,
@@ -283,10 +284,11 @@
 
   function syncPopoverUi() {
     const state = buildState();
+    const isLight = state.effective === 'light';
     if (triggerBtn) {
       const lbl = triggerBtn.querySelector('[data-theme-label]');
       if (lbl) lbl.textContent = formatThemeLabel(state.effective);
-      const modeText = state.mode === 'auto' ? `Auto (${state.effective})` : state.effective;
+      const modeText = state.mode === 'auto' ? `Auto (${state.themeTitle})` : state.themeTitle;
       const perfText = state.eco2g ? 'Eco-2G ON' : 'Balanced Glass';
       triggerBtn.title = `Theme: ${modeText} · ${state.accentLabel} · ${perfText}`;
     }
@@ -297,7 +299,12 @@
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
     popoverEl.querySelectorAll('[data-accent-opt]').forEach((btn) => {
-      const active = btn.getAttribute('data-accent-opt') === state.accent;
+      const id = btn.getAttribute('data-accent-opt');
+      const active = id === state.accent;
+      const meta = getAccentMeta(id);
+      const swatchColor = isLight ? meta.hex : meta.darkHex;
+      btn.style.background = swatchColor;
+      btn.style.color = swatchColor;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
@@ -341,18 +348,19 @@
     popoverEl.setAttribute('role', 'dialog');
     popoverEl.setAttribute('aria-label', 'Appearance & Performance');
 
-    const swatchesHtml = ACCENTS.map(
-      (a) =>
-        `<button type="button" class="kira-swatch-btn" data-accent-opt="${a.id}" title="${a.label}" aria-label="${a.label} accent" aria-pressed="false" style="background:${a.darkHex};color:${a.darkHex};"></button>`
-    ).join('');
+    const isLight = getTheme() === 'light';
+    const swatchesHtml = ACCENTS.map((a) => {
+      const color = isLight ? a.hex : a.darkHex;
+      return `<button type="button" class="kira-swatch-btn" data-accent-opt="${a.id}" title="${a.label}" aria-label="${a.label} accent" aria-pressed="false" style="background:${color};color:${color};"></button>`;
+    }).join('');
 
     popoverEl.innerHTML = `
       <p class="kira-theme-section-title">Appearance</p>
       <div class="kira-theme-modes">
-        <button type="button" class="kira-theme-mode-btn" data-mode-opt="dark" aria-pressed="false">Dark</button>
-        <button type="button" class="kira-theme-mode-btn" data-mode-opt="light" aria-pressed="false">Light</button>
-        <button type="button" class="kira-theme-mode-btn" data-mode-opt="oled" aria-pressed="false">OLED</button>
-        <button type="button" class="kira-theme-mode-btn" data-mode-opt="auto" aria-pressed="false">Auto</button>
+        <button type="button" class="kira-theme-mode-btn" data-mode-opt="dark" title="Silk Aurora Dark" aria-pressed="false">Dark</button>
+        <button type="button" class="kira-theme-mode-btn" data-mode-opt="light" title="Daylight Glass" aria-pressed="false">Light</button>
+        <button type="button" class="kira-theme-mode-btn" data-mode-opt="oled" title="OLED Midnight" aria-pressed="false">OLED</button>
+        <button type="button" class="kira-theme-mode-btn" data-mode-opt="auto" title="Match System" aria-pressed="false">Auto</button>
       </div>
       <p class="kira-theme-section-title">Accent Color</p>
       <div class="kira-theme-swatches">${swatchesHtml}</div>

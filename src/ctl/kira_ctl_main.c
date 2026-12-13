@@ -5407,6 +5407,7 @@ static void print_usage(const char *prog) {
     printf("  %s [--json] w39-status [--json]\n", prog);
     printf("  %s [--json] w41-status [--json]\n", prog);
     printf("  %s [--json] w45-status [--json]\n", prog);
+    printf("  %s [--json] core-status [--json]\n", prog);
     printf("  %s serve-http <port> [--max-reqs N] [--init-sock <sock>] [--auth-token-file <path>]\n", prog);
     printf("  %s --selftest\n", prog);
 }
@@ -6189,6 +6190,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "w39-status") == 0) return kira_ctl_cmd_w39_status(argc - arg_idx, argv + arg_idx);
     if (strcmp(cmd, "w41-status") == 0) return kira_ctl_cmd_w41_status(argc - arg_idx, argv + arg_idx);
     if (strcmp(cmd, "w45-status") == 0) return kira_ctl_cmd_w45_status(argc - arg_idx, argv + arg_idx);
+    if (strcmp(cmd, "core-status") == 0) return kira_ctl_cmd_core_status(argc - arg_idx, argv + arg_idx);
     if (strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
         print_usage(argv[0]);
         return 0;

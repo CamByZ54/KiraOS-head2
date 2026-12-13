@@ -85,6 +85,8 @@ static int kira_w39_exercise_syncobj(void) {
     return 0;
 }
 
+extern int kira_font_atlas_selftest(void);
+
 int kira_compositor_w39_selftest(void) {
     if (kira_clip_damage_selftest() != 0) {
         return -1;
@@ -125,5 +127,8 @@ int kira_compositor_w39_selftest(void) {
         return -20;
     }
 
+    if (kira_font_atlas_selftest() != 0) {
+        return -21;
+    }
     return 0;
 }

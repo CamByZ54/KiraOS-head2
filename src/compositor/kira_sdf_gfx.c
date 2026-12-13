@@ -1064,6 +1064,7 @@ int kira_sdf_kerning_pair_adjust(char prev, char curr) {
         {'L','Y',-1}, {'F','A',-1}, {'P','A',-1}, {'O','S',-1},
         {'i','O',-1},
         /* Mixed-case overhang & wide-glyph pairs */
+        {'A','v',-1}, {'A','w',-1}, {'A','y',-1},
         {'T','a',-1}, {'T','c',-1}, {'T','e',-1}, {'T','i',-1}, {'T','o',-1}, {'T','r',-1}, {'T','s',-1}, {'T','u',-1}, {'T','v',-1}, {'T','w',-1}, {'T','x',-1}, {'T','y',-1}, {'T','z',-1},
         {'V','a',-1}, {'V','e',-1}, {'V','i',-1}, {'V','o',-1}, {'V','u',-1},
         {'W','a',-1}, {'W','e',-1}, {'W','i',-1}, {'W','o',-1}, {'W','r',-1}, {'W','u',-1}, {'W','y',-1},
@@ -1079,7 +1080,8 @@ int kira_sdf_kerning_pair_adjust(char prev, char curr) {
         {'t','a',-1}, {'t','o',-1}, {'v','a',-1}, {'v','o',-1},
         {'w','a',-1}, {'w','e',-1}, {'w','o',-1},
         {'y','a',-1}, {'y','o',-1},
-        /* Narrow numeric & optical punctuation pairs */
+        /* Narrow numeric, slash & optical punctuation pairs */
+        {'r','/',-1}, {'/',' ',-1},
         {'1','1',-1}, {'1','.',-1}, {'1',':',-1}, {':','1',-1},
         {'7','.',-1}, {'7',',',-1}, {'7','4',-1}, {'4','7',-1},
         {'r','.',-1}, {'r',',',-1}, {'v','.',-1}, {'v',',',-1},
@@ -1501,10 +1503,13 @@ int ksdf_selftest(void) {
     if ((s.pixels[12U * s.stride + 10U] & 0xFFU) != 255U) return -25;
     if ((s.pixels[13U * s.stride + 10U] & 0xFFU) != 0U)   return -26;
 
-    static const char ext_pairs[8][3] = {
-        "Yo", "fi", "fl", "lt", "rt", "OS", "iO", "ra"
+    static const char ext_pairs[26][3] = {
+        "Yo", "fi", "fl", "lt", "rt", "OS", "iO", "ra",
+        "Va", "Ve", "Vi", "Vo", "Te", "Wi", "Ty", "Ly",
+        "Av", "Aw", "Ay", "r/", "/ ", "1.", "P.", "V.",
+        "LT", "LV"
     };
-    for (usize i = 0U; i < 8U; i++) {
+    for (usize i = 0U; i < 26U; i++) {
         if (kira_sdf_kerning_pair_adjust(ext_pairs[i][0], ext_pairs[i][1]) >= 0) return -27;
     }
 

@@ -1196,20 +1196,25 @@ const CHROME_STYLES = `
 }
 
 .kira-clock {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
   font-size: 12px;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.015em;
+  line-height: 1;
   color: #f8fafc;
   white-space: nowrap;
   flex-shrink: 0;
   margin-left: 4px;
-  padding-left: 8px;
-  border-left: 1px solid var(--kira-glass-border);
+  padding: 0 2px 0 10px;
+  border-left: 1px solid rgba(255, 255, 255, 0.15);
 }
 
 :root[data-theme="daylight"] .kira-clock {
   color: #0f172a;
+  border-left-color: rgba(15, 23, 42, 0.16);
 }
 
 .kira-theme-switch-btn {
@@ -1217,11 +1222,12 @@ const CHROME_STYLES = `
   align-items: center;
   gap: 5px;
   height: 22px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid var(--kira-glass-border);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(241, 245, 249, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.065);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 2px rgba(2, 6, 23, 0.22);
+  color: rgba(241, 245, 249, 0.92);
   font: inherit;
   font-size: 10.5px;
   font-weight: 600;
@@ -1229,7 +1235,7 @@ const CHROME_STYLES = `
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .kira-theme-switch-btn:hover {
@@ -1263,27 +1269,49 @@ const CHROME_STYLES = `
   border: 1px solid rgba(56, 189, 248, 0.28);
 }
 
-.kira-topbar-right {
+.kira-topbar-right,
+#desktop .kira-topbar .kira-topbar-right {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 5px;
+  gap: 7px;
+  padding-right: 2px;
   min-width: 0;
   flex-wrap: nowrap;
   overflow: hidden;
+}
+
+#desktop .kira-topbar .kira-topbar-right > .kira-spatial-chip,
+#desktop .kira-topbar .kira-topbar-right > .kira-mic-pill,
+#desktop .kira-topbar .kira-topbar-right > .kira-watchdog-pill,
+#desktop .kira-topbar .kira-topbar-right > .kira-mic-source-pill,
+#desktop .kira-topbar .kira-topbar-right > .kira-theme-switch-btn {
+  height: 22px;
+  line-height: 1;
+  backdrop-filter: blur(12px) saturate(145%);
+  -webkit-backdrop-filter: blur(12px) saturate(145%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 1px 2px rgba(2, 6, 23, 0.22);
+}
+
+#desktop .kira-topbar .kira-topbar-right > .kira-status-chip {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+  border-radius: 7px;
 }
 
 /* Sleek Spatial Strip Toggle Chip (Spatial / Float) */
 .kira-spatial-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: 22px;
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid var(--kira-glass-border);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(241, 245, 249, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.065);
+  color: rgba(241, 245, 249, 0.92);
   font: inherit;
   font-size: 10.5px;
   font-weight: 600;
@@ -1607,13 +1635,13 @@ const CHROME_STYLES = `
   color: #065f46;
 }
 
-/* Z3: Subtle Topbar Compositor & Daemon Health/Watchdog Pill */
+/* Subtle Topbar Compositor & Daemon Health/Watchdog Pill */
 .kira-watchdog-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 9px;
   border-radius: 999px;
   border: 1px solid rgba(52, 211, 153, 0.28);
   background: rgba(16, 185, 129, 0.11);
@@ -1718,49 +1746,57 @@ const CHROME_STYLES = `
 }
 
 /* ── Floating Glass Spotlight ────────────────────────────────────────────── */
-.kira-spotlight {
+.kira-spotlight,
+#desktop #spotlight-bar.kira-spotlight-bar {
   position: fixed;
   top: 48px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(620px, calc(100vw - 380px));
+  width: min(676px, calc(100vw - 380px));
   min-width: 320px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
   z-index: 860;
   font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
 @media (max-width: 980px) {
-  .kira-spotlight {
+  .kira-spotlight,
+  #desktop #spotlight-bar.kira-spotlight-bar {
     width: min(560px, calc(100vw - 32px));
   }
 }
 
-.kira-spotlight-bar {
+.kira-spotlight-bar,
+#desktop #spotlight-bar > form.kira-spotlight-bar {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 10px 8px 14px;
-  border-radius: 16px;
+  height: 42px;
+  min-height: 42px;
+  padding: 0 10px 0 14px;
+  border-radius: 15px;
   background: var(--kira-glass-bg);
   backdrop-filter: blur(var(--kira-chrome-blur, 26px)) saturate(var(--kira-chrome-sat, 180%));
   -webkit-backdrop-filter: blur(var(--kira-chrome-blur, 26px)) saturate(var(--kira-chrome-sat, 180%));
-  border: 1px solid var(--kira-glass-border);
-  box-shadow: 0 18px 42px rgba(2, 6, 23, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 18px 42px rgba(2, 6, 23, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.kira-spotlight-bar:focus-within {
+.kira-spotlight-bar:focus-within,
+#desktop #spotlight-bar:focus-within > form.kira-spotlight-bar {
   border-color: rgba(56, 189, 248, 0.58);
-  box-shadow: 0 20px 48px rgba(2, 6, 23, 0.56), 0 0 0 3px rgba(56, 189, 248, 0.16);
+  box-shadow: 0 20px 48px rgba(2, 6, 23, 0.56), 0 0 0 3px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 
 .kira-spotlight-icon {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 18px;
+  height: 18px;
   color: var(--kira-accent);
   flex-shrink: 0;
 }
@@ -1768,38 +1804,64 @@ const CHROME_STYLES = `
 .kira-spotlight-input {
   flex: 1;
   min-width: 0;
+  height: 100%;
   border: none;
   outline: none;
   background: transparent;
   color: #f8fafc;
   font: inherit;
   font-size: 13.5px;
+  line-height: 1.25;
 }
 
 .kira-spotlight-input::placeholder {
-  color: rgba(148, 163, 184, 0.85);
+  color: rgba(148, 163, 184, 0.82);
 }
 
-.kira-spotlight-kbd {
-  font-size: 10.5px;
+.kira-spotlight-kbd,
+#desktop .kira-spotlight-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 7px;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--kira-text-muted);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  letter-spacing: 0.03em;
+  line-height: 1;
+  color: rgba(226, 232, 240, 0.78);
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 6px;
-  padding: 2px 6px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
   flex-shrink: 0;
+  user-select: none;
 }
 
-.kira-spotlight-submit {
+:root[data-theme="daylight"] .kira-spotlight-kbd,
+:root[data-theme="daylight"] #desktop .kira-spotlight-kbd {
+  color: #334155;
+  background: rgba(15, 23, 42, 0.06);
+  border-color: rgba(15, 23, 42, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.6);
+}
+
+.kira-spotlight-submit,
+#desktop .kira-spotlight-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
   border: none;
-  border-radius: 10px;
-  padding: 6px 11px;
+  border-radius: 9px;
+  padding: 0 12px;
   background: linear-gradient(135deg, #38bdf8, #6366f1);
   color: #ffffff;
   font: inherit;
   font-size: 11.5px;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   flex-shrink: 0;
   transition: filter 0.15s ease, transform 0.12s ease;
@@ -2200,28 +2262,31 @@ const CHROME_STYLES = `
 }
 
 /* 4-Mode Spotlight Pill Switcher & Quick-Key Bar */
-.kira-spotlight-modes {
+.kira-spotlight-modes,
+#desktop .kira-spotlight-modes {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
+  gap: 6px 10px;
+  min-height: 34px;
+  padding: 5px 9px;
   border-radius: 13px;
   background: var(--kira-glass-bg);
   backdrop-filter: blur(var(--kira-chrome-blur, 24px)) saturate(var(--kira-chrome-sat, 175%));
   -webkit-backdrop-filter: blur(var(--kira-chrome-blur, 24px)) saturate(var(--kira-chrome-sat, 175%));
-  border: 1px solid var(--kira-glass-border);
-  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 28px rgba(2, 6, 23, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12);
   flex-wrap: wrap;
 }
 
 .kira-spotlight-mode-group {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
-.kira-spotlight-mode-pill {
+.kira-spotlight-mode-pill,
+#desktop .kira-spotlight-mode-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2234,6 +2299,7 @@ const CHROME_STYLES = `
   font: inherit;
   font-size: 11px;
   font-weight: 600;
+  line-height: 1;
   cursor: pointer;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
@@ -2249,25 +2315,33 @@ const CHROME_STYLES = `
   color: #e0f2fe;
 }
 
-.kira-spotlight-quickkeys {
+.kira-spotlight-quickkeys,
+#desktop .kira-spotlight-quickkeys {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  flex-wrap: wrap;
   margin-left: auto;
 }
 
-.kira-spotlight-qk-chip {
+.kira-spotlight-qk-chip,
+#desktop .kira-spotlight-qk-chip {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 7px;
+  justify-content: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
   border-radius: 999px;
-  border: 1px solid rgba(52, 211, 153, 0.3);
-  background: rgba(52, 211, 153, 0.1);
+  border: 1px solid rgba(52, 211, 153, 0.32);
+  background: rgba(52, 211, 153, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   color: #a7f3d0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
+  line-height: 1;
+  vertical-align: middle;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
 }
@@ -3288,12 +3362,19 @@ const CHROME_STYLES = `
 }
 
 .kira-spotlight-qk-chip kbd {
-  display: inline-block;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.16);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 9.5px;
   font-weight: 700;
-  color: #38bdf8;
-  margin-right: 3px;
+  line-height: 1;
+  color: #7dd3fc;
+  margin-right: 1px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -6068,7 +6149,7 @@ export function initChrome({ wm, api, apps, initialData, containers } = {}) {
         aria-pressed="false"
         title="Opt-in surface context (OFF by default — zero background scraping)"
       >Ctx: OFF</button>
-      <span class="kira-spotlight-kbd">Enter</span>
+      <kbd class="kira-spotlight-kbd" title="Focus Spotlight (⌘K / Ctrl+K)" aria-label="Shortcut Command K">⌘K</kbd>
       <button type="submit" class="kira-spotlight-submit">Ask KiraAI</button>
     </form>
     <div class="kira-spotlight-modes" data-spotlight-modes role="tablist" aria-label="Spotlight Modes">

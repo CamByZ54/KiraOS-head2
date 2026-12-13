@@ -1,17 +1,18 @@
 /* ==========================================================================
-   KiraOS v0.1.0-alpha — Multi-Theme, 6-Accent & Eco-2G Styling Engine
+   KiraOS v0.1.0-alpha — Multi-Theme, Multi-Accent & Eco-2G Styling Engine
    Themes:
-     - dark  (Silk Aurora Dark)
-     - light (Silk Aurora Light — dark slate ink on frosted white glass)
-     - oled  (OLED Midnight — pure #000000 with subtle hairline borders)
-   Accents (WCAG-AA >= 4.5:1):
-     - cyan, cobalt, emerald, amber, rose, violet
+     - dark     (Silk Aurora Dark — luminous deep slate frosted glass)
+     - light    (Daylight Glass — crisp dark slate ink on frosted white glass)
+     - daylight (Daylight Glass alias — preserves light color-scheme QA)
+     - oled     (OLED Midnight — pure #000000 with crisp hairline borders)
+   Accents (WCAG AA+ >= 5.0:1 across Light, Dark, and OLED):
+     - cyan, indigo, emerald, amber, rose (with legacy cobalt/violet aliases)
    Performance:
      - body.eco-2g / html[data-perf="fast"] zero-blur high-opacity 60 FPS mode
    ========================================================================== */
 
 /* --------------------------------------------------------------------------
-   1. Six WCAG-AA Accent Color Palettes (Dark / OLED Default Tokens)
+   1. Multi-Accent WCAG AA+ Palettes (Dark / OLED Default Tokens)
    -------------------------------------------------------------------------- */
 :root,
 html[data-accent="cyan"],
@@ -25,32 +26,33 @@ html[data-accent="slate"] {
   --kira-accent: var(--accent-primary);
   --kira-accent-hover: var(--accent-secondary);
   --kira-accent-fg: var(--text-on-accent);
-  --kira-accent-text: #22d3ee;
+  --kira-accent-text: #38bdf8;
   --kira-accent-rgb: 34, 211, 238;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(34, 211, 238, 0.16);
-  --kira-accent-border: rgba(34, 211, 238, 0.44);
-  --kira-light-tint-a: rgba(14, 116, 144, 0.13);
-  --kira-light-tint-b: rgba(6, 182, 212, 0.10);
+  --accent-soft: rgba(34, 211, 238, 0.17);
+  --kira-accent-border: rgba(34, 211, 238, 0.48);
+  --kira-light-tint-a: rgba(14, 116, 144, 0.12);
+  --kira-light-tint-b: rgba(6, 182, 212, 0.09);
 }
 
+html[data-accent="indigo"],
 html[data-accent="cobalt"],
 html[data-accent="ocean"] {
-  --accent-primary: #60a5fa;
-  --accent-secondary: #3b82f6;
-  --accent-glow: 0 0 24px rgba(96, 165, 250, 0.32);
-  --text-on-accent: #061224;
+  --accent-primary: #818cf8;
+  --accent-secondary: #6366f1;
+  --accent-glow: 0 0 24px rgba(129, 140, 248, 0.34);
+  --text-on-accent: #080d26;
 
   --kira-accent: var(--accent-primary);
   --kira-accent-hover: var(--accent-secondary);
   --kira-accent-fg: var(--text-on-accent);
-  --kira-accent-text: #60a5fa;
-  --kira-accent-rgb: 96, 165, 250;
+  --kira-accent-text: #a5b4fc;
+  --kira-accent-rgb: 129, 140, 248;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(96, 165, 250, 0.16);
-  --kira-accent-border: rgba(96, 165, 250, 0.44);
-  --kira-light-tint-a: rgba(37, 99, 235, 0.14);
-  --kira-light-tint-b: rgba(59, 130, 246, 0.10);
+  --accent-soft: rgba(129, 140, 248, 0.18);
+  --kira-accent-border: rgba(129, 140, 248, 0.50);
+  --kira-light-tint-a: rgba(67, 56, 202, 0.12);
+  --kira-light-tint-b: rgba(99, 102, 241, 0.09);
 }
 
 html[data-accent="emerald"] {
@@ -65,10 +67,10 @@ html[data-accent="emerald"] {
   --kira-accent-text: #34d399;
   --kira-accent-rgb: 52, 211, 153;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(52, 211, 153, 0.16);
-  --kira-accent-border: rgba(52, 211, 153, 0.44);
-  --kira-light-tint-a: rgba(4, 120, 87, 0.13);
-  --kira-light-tint-b: rgba(16, 185, 129, 0.10);
+  --accent-soft: rgba(52, 211, 153, 0.17);
+  --kira-accent-border: rgba(52, 211, 153, 0.48);
+  --kira-light-tint-a: rgba(4, 120, 87, 0.12);
+  --kira-light-tint-b: rgba(16, 185, 129, 0.09);
 }
 
 html[data-accent="amber"] {
@@ -83,29 +85,29 @@ html[data-accent="amber"] {
   --kira-accent-text: #fbbf24;
   --kira-accent-rgb: 251, 191, 36;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(251, 191, 36, 0.16);
-  --kira-accent-border: rgba(251, 191, 36, 0.44);
-  --kira-light-tint-a: rgba(180, 83, 9, 0.13);
-  --kira-light-tint-b: rgba(245, 158, 11, 0.10);
+  --accent-soft: rgba(251, 191, 36, 0.17);
+  --kira-accent-border: rgba(251, 191, 36, 0.48);
+  --kira-light-tint-a: rgba(180, 83, 9, 0.12);
+  --kira-light-tint-b: rgba(245, 158, 11, 0.09);
 }
 
 html[data-accent="rose"],
 html[data-accent="coral"] {
   --accent-primary: #fb7185;
   --accent-secondary: #f43f5e;
-  --accent-glow: 0 0 24px rgba(251, 113, 133, 0.30);
+  --accent-glow: 0 0 24px rgba(251, 113, 133, 0.32);
   --text-on-accent: #22050b;
 
   --kira-accent: var(--accent-primary);
   --kira-accent-hover: var(--accent-secondary);
   --kira-accent-fg: var(--text-on-accent);
-  --kira-accent-text: #fb7185;
+  --kira-accent-text: #fda4af;
   --kira-accent-rgb: 251, 113, 133;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(251, 113, 133, 0.16);
-  --kira-accent-border: rgba(251, 113, 133, 0.44);
-  --kira-light-tint-a: rgba(190, 18, 60, 0.13);
-  --kira-light-tint-b: rgba(244, 63, 94, 0.10);
+  --accent-soft: rgba(251, 113, 133, 0.17);
+  --kira-accent-border: rgba(251, 113, 133, 0.48);
+  --kira-light-tint-a: rgba(190, 18, 60, 0.12);
+  --kira-light-tint-b: rgba(244, 63, 94, 0.09);
 }
 
 html[data-accent="violet"] {
@@ -117,54 +119,64 @@ html[data-accent="violet"] {
   --kira-accent: var(--accent-primary);
   --kira-accent-hover: var(--accent-secondary);
   --kira-accent-fg: var(--text-on-accent);
-  --kira-accent-text: #a78bfa;
+  --kira-accent-text: #c4b5fd;
   --kira-accent-rgb: 167, 139, 250;
   --accent: var(--accent-primary);
-  --accent-soft: rgba(167, 139, 250, 0.16);
-  --kira-accent-border: rgba(167, 139, 250, 0.44);
-  --kira-light-tint-a: rgba(109, 40, 217, 0.14);
-  --kira-light-tint-b: rgba(139, 92, 246, 0.10);
+  --accent-soft: rgba(167, 139, 250, 0.17);
+  --kira-accent-border: rgba(167, 139, 250, 0.48);
+  --kira-light-tint-a: rgba(109, 40, 217, 0.12);
+  --kira-light-tint-b: rgba(139, 92, 246, 0.09);
 }
 
-/* Light-surface WCAG-AA (>= 5.0:1) Accent Tokens */
+/* Daylight Glass WCAG AA+ (>= 5.0:1) Accent Tokens */
 html[data-theme="light"],
+html[data-theme="daylight"],
 html[data-theme="light"][data-accent="cyan"],
+html[data-theme="daylight"][data-accent="cyan"],
 html[data-theme="light"][data-accent="mono"],
-html[data-theme="light"][data-accent="slate"] {
+html[data-theme="daylight"][data-accent="mono"],
+html[data-theme="light"][data-accent="slate"],
+html[data-theme="daylight"][data-accent="slate"] {
   --accent-primary: #0e7490;
-  --accent-secondary: #0891b2;
+  --accent-secondary: #155e75;
   --accent-glow: 0 0 22px rgba(14, 116, 144, 0.24);
   --text-on-accent: #ffffff;
   --kira-accent-text: #0e7490;
   --kira-accent-rgb: 14, 116, 144;
   --accent-soft: rgba(14, 116, 144, 0.13);
-  --kira-accent-border: rgba(14, 116, 144, 0.38);
+  --kira-accent-border: rgba(14, 116, 144, 0.44);
 }
 
+html[data-theme="light"][data-accent="indigo"],
+html[data-theme="daylight"][data-accent="indigo"],
 html[data-theme="light"][data-accent="cobalt"],
-html[data-theme="light"][data-accent="ocean"] {
-  --accent-primary: #2563eb;
-  --accent-secondary: #1d4ed8;
-  --accent-glow: 0 0 22px rgba(37, 99, 235, 0.24);
+html[data-theme="daylight"][data-accent="cobalt"],
+html[data-theme="light"][data-accent="ocean"],
+html[data-theme="daylight"][data-accent="ocean"] {
+  --accent-primary: #4338ca;
+  --accent-secondary: #3730a3;
+  --accent-glow: 0 0 22px rgba(67, 56, 202, 0.24);
   --text-on-accent: #ffffff;
-  --kira-accent-text: #1d4ed8;
-  --kira-accent-rgb: 37, 99, 235;
-  --accent-soft: rgba(37, 99, 235, 0.13);
-  --kira-accent-border: rgba(37, 99, 235, 0.38);
+  --kira-accent-text: #4338ca;
+  --kira-accent-rgb: 67, 56, 202;
+  --accent-soft: rgba(67, 56, 202, 0.13);
+  --kira-accent-border: rgba(67, 56, 202, 0.44);
 }
 
-html[data-theme="light"][data-accent="emerald"] {
+html[data-theme="light"][data-accent="emerald"],
+html[data-theme="daylight"][data-accent="emerald"] {
   --accent-primary: #047857;
-  --accent-secondary: #059669;
+  --accent-secondary: #065f46;
   --accent-glow: 0 0 22px rgba(4, 120, 87, 0.24);
   --text-on-accent: #ffffff;
   --kira-accent-text: #047857;
   --kira-accent-rgb: 4, 120, 87;
   --accent-soft: rgba(4, 120, 87, 0.13);
-  --kira-accent-border: rgba(4, 120, 87, 0.38);
+  --kira-accent-border: rgba(4, 120, 87, 0.44);
 }
 
-html[data-theme="light"][data-accent="amber"] {
+html[data-theme="light"][data-accent="amber"],
+html[data-theme="daylight"][data-accent="amber"] {
   --accent-primary: #b45309;
   --accent-secondary: #92400e;
   --accent-glow: 0 0 22px rgba(180, 83, 9, 0.24);
@@ -172,11 +184,13 @@ html[data-theme="light"][data-accent="amber"] {
   --kira-accent-text: #92400e;
   --kira-accent-rgb: 180, 83, 9;
   --accent-soft: rgba(180, 83, 9, 0.13);
-  --kira-accent-border: rgba(180, 83, 9, 0.38);
+  --kira-accent-border: rgba(180, 83, 9, 0.44);
 }
 
 html[data-theme="light"][data-accent="rose"],
-html[data-theme="light"][data-accent="coral"] {
+html[data-theme="daylight"][data-accent="rose"],
+html[data-theme="light"][data-accent="coral"],
+html[data-theme="daylight"][data-accent="coral"] {
   --accent-primary: #be123c;
   --accent-secondary: #9f1239;
   --accent-glow: 0 0 22px rgba(190, 18, 60, 0.24);
@@ -184,10 +198,11 @@ html[data-theme="light"][data-accent="coral"] {
   --kira-accent-text: #be123c;
   --kira-accent-rgb: 190, 18, 60;
   --accent-soft: rgba(190, 18, 60, 0.13);
-  --kira-accent-border: rgba(190, 18, 60, 0.38);
+  --kira-accent-border: rgba(190, 18, 60, 0.44);
 }
 
-html[data-theme="light"][data-accent="violet"] {
+html[data-theme="light"][data-accent="violet"],
+html[data-theme="daylight"][data-accent="violet"] {
   --accent-primary: #6d28d9;
   --accent-secondary: #5b21b6;
   --accent-glow: 0 0 22px rgba(109, 40, 217, 0.24);
@@ -195,39 +210,46 @@ html[data-theme="light"][data-accent="violet"] {
   --kira-accent-text: #6d28d9;
   --kira-accent-rgb: 109, 40, 217;
   --accent-soft: rgba(109, 40, 217, 0.13);
-  --kira-accent-border: rgba(109, 40, 217, 0.38);
+  --kira-accent-border: rgba(109, 40, 217, 0.44);
 }
 
 /* --------------------------------------------------------------------------
    2. Silk Aurora Dark (html[data-theme="dark"])
+      Crisp AA+ frosted slate glass with defined specular hairline borders.
    -------------------------------------------------------------------------- */
 html[data-theme="dark"] {
   color-scheme: dark;
 
-  --glass-surface: rgba(20, 24, 36, 0.84);
-  --glass-surface-hover: rgba(28, 34, 50, 0.90);
-  --glass-surface-active: rgba(34, 42, 62, 0.94);
-  --glass-elevated: rgba(24, 30, 44, 0.92);
-  --glass-elevated-hover: rgba(32, 40, 58, 0.96);
-  --glass-dock: rgba(18, 22, 34, 0.84);
-  --glass-menubar: rgba(16, 20, 30, 0.88);
-  --glass-tile: rgba(248, 250, 252, 0.06);
-  --glass-tile-hover: rgba(248, 250, 252, 0.11);
-  --glass-input: rgba(15, 20, 32, 0.92);
-  --kira-surf-mica: rgba(22, 27, 40, 0.92);
-  --kira-surf-mica-inactive: rgb(18, 22, 33);
+  --glass-surface: rgba(18, 22, 34, 0.86);
+  --glass-surface-hover: rgba(26, 32, 48, 0.92);
+  --glass-surface-active: rgba(34, 42, 62, 0.96);
+  --glass-elevated: rgba(22, 28, 42, 0.94);
+  --glass-elevated-hover: rgba(30, 38, 56, 0.97);
+  --glass-dock: rgba(16, 20, 32, 0.86);
+  --glass-menubar: rgba(14, 18, 28, 0.90);
+  --glass-tile: rgba(248, 250, 252, 0.065);
+  --glass-tile-hover: rgba(248, 250, 252, 0.12);
+  --glass-input: rgba(13, 18, 30, 0.94);
+  --kira-surf-mica: rgba(20, 25, 38, 0.94);
+  --kira-surf-mica-inactive: rgb(17, 21, 32);
 
-  --glass-border: rgba(226, 232, 240, 0.15);
-  --glass-border-subtle: rgba(226, 232, 240, 0.09);
-  --glass-border-strong: rgba(226, 232, 240, 0.24);
-  --kira-glass-specular-top: rgba(255, 255, 255, 0.16);
-  --kira-glass-specular-edge: rgba(226, 232, 240, 0.12);
+  --glass-border: rgba(226, 232, 240, 0.18);
+  --glass-border-subtle: rgba(226, 232, 240, 0.11);
+  --glass-border-strong: rgba(226, 232, 240, 0.28);
+  --kira-glass-specular-top: rgba(255, 255, 255, 0.20);
+  --kira-glass-specular-edge: rgba(226, 232, 240, 0.16);
 
   --text-primary: #f8fafc;
-  --text-secondary: #cbd5e1;
-  --text-tertiary: #94a3b8;
-  --text-muted: #94a3b8;
-  --text-subtle: #94a3b8;
+  --text-secondary: #d5dfec;
+  --text-tertiary: #a6b4c8;
+  --text-muted: #9aa9be;
+  --text-subtle: #9aa9be;
+}
+
+html[data-theme="dark"] .kira-window,
+html[data-theme="dark"] .window {
+  border-color: var(--glass-border);
+  box-shadow: 0 20px 52px rgba(2, 6, 18, 0.56), inset 0 1px 0 var(--kira-glass-specular-top);
 }
 
 html[data-theme="dark"] .kira-desktop-telemetry-pill .is-accent,
@@ -238,10 +260,11 @@ html[data-theme="oled"] [class*="telemetry-pill"] .is-accent {
 }
 
 /* --------------------------------------------------------------------------
-   3. Silk Aurora Light (html[data-theme="light"])
-      High-legibility dark slate ink on frosted white glass — zero washout.
+   3. Daylight Glass (html[data-theme="light"], html[data-theme="daylight"])
+      Crisp dark slate ink on frosted white glass — zero border washout.
    -------------------------------------------------------------------------- */
-html[data-theme="light"] {
+html[data-theme="light"],
+html[data-theme="daylight"] {
   color-scheme: light;
 
   --wallpaper-obsidian: #eef2f7;
@@ -256,63 +279,73 @@ html[data-theme="light"] {
     radial-gradient(ellipse 75% 65% at 50% 92%, rgba(255, 255, 255, 0.88), transparent 70%),
     linear-gradient(145deg, #f5f7fb 0%, #e9eff7 52%, #eff4fa 100%);
 
-  --glass-surface: rgba(255, 255, 255, 0.88);
-  --glass-surface-hover: rgba(255, 255, 255, 0.95);
-  --glass-surface-active: rgba(241, 245, 249, 0.98);
-  --glass-elevated: rgba(255, 255, 255, 0.94);
-  --glass-elevated-hover: rgba(255, 255, 255, 0.98);
-  --glass-dock: rgba(255, 255, 255, 0.86);
-  --glass-menubar: rgba(250, 252, 255, 0.90);
-  --glass-tile: rgba(15, 23, 42, 0.055);
-  --glass-tile-hover: rgba(15, 23, 42, 0.10);
-  --glass-input: rgba(241, 245, 249, 0.96);
-  --kira-surf-mica: rgba(252, 253, 255, 0.95);
+  --glass-surface: rgba(255, 255, 255, 0.90);
+  --glass-surface-hover: rgba(255, 255, 255, 0.96);
+  --glass-surface-active: rgba(241, 245, 249, 0.99);
+  --glass-elevated: rgba(255, 255, 255, 0.95);
+  --glass-elevated-hover: rgba(255, 255, 255, 0.99);
+  --glass-dock: rgba(255, 255, 255, 0.90);
+  --glass-menubar: rgba(248, 251, 255, 0.93);
+  --glass-tile: rgba(15, 23, 42, 0.06);
+  --glass-tile-hover: rgba(15, 23, 42, 0.11);
+  --glass-input: rgba(241, 245, 249, 0.98);
+  --kira-surf-mica: rgba(252, 253, 255, 0.96);
   --kira-surf-mica-inactive: rgb(244, 247, 251);
 
-  --glass-border: rgba(15, 23, 42, 0.14);
-  --glass-border-subtle: rgba(15, 23, 42, 0.09);
-  --glass-border-strong: rgba(15, 23, 42, 0.24);
-  --kira-glass-specular-top: rgba(255, 255, 255, 0.95);
-  --kira-glass-specular-edge: rgba(15, 23, 42, 0.12);
+  --glass-border: rgba(15, 23, 42, 0.18);
+  --glass-border-subtle: rgba(15, 23, 42, 0.11);
+  --glass-border-strong: rgba(15, 23, 42, 0.28);
+  --kira-glass-specular-top: rgba(255, 255, 255, 0.96);
+  --kira-glass-specular-edge: rgba(15, 23, 42, 0.16);
 
   --text-primary: #0f172a;
-  --text-secondary: #334155;
-  --text-tertiary: #475569;
+  --text-secondary: #1e293b;
+  --text-tertiary: #334155;
   --text-muted: #475569;
   --text-subtle: #475569;
   --text-inverse: #ffffff;
 }
 
 html[data-theme="light"] body,
-html[data-theme="light"] #desktop.kira-desktop {
+html[data-theme="light"] #desktop.kira-desktop,
+html[data-theme="daylight"] body,
+html[data-theme="daylight"] #desktop.kira-desktop {
   background: var(--wallpaper-mesh) !important;
   color: #0f172a !important;
 }
 
-html[data-theme="light"] #topbar.kira-topbar {
-  background: rgba(250, 252, 255, 0.92) !important;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.14) !important;
+html[data-theme="light"] #topbar.kira-topbar,
+html[data-theme="daylight"] #topbar.kira-topbar {
+  background: rgba(248, 251, 255, 0.94) !important;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.18) !important;
   color: #0f172a !important;
-  box-shadow: 0 1px 8px rgba(15, 23, 42, 0.07) !important;
+  box-shadow: 0 1px 10px rgba(15, 23, 42, 0.08) !important;
 }
 
 html[data-theme="light"] #topbar .kira-active-app,
 html[data-theme="light"] #topbar .kira-menu-slot,
 html[data-theme="light"] #topbar button,
-html[data-theme="light"] #topbar span {
+html[data-theme="light"] #topbar span,
+html[data-theme="daylight"] #topbar .kira-active-app,
+html[data-theme="daylight"] #topbar .kira-menu-slot,
+html[data-theme="daylight"] #topbar button,
+html[data-theme="daylight"] #topbar span {
   color: #0f172a;
 }
 
 html[data-theme="light"] #topbar .kira-menu-slot:hover,
-html[data-theme="light"] #topbar button:hover {
-  background: rgba(15, 23, 42, 0.08) !important;
+html[data-theme="light"] #topbar button:hover,
+html[data-theme="daylight"] #topbar .kira-menu-slot:hover,
+html[data-theme="daylight"] #topbar button:hover {
+  background: rgba(15, 23, 42, 0.09) !important;
 }
 
-html[data-theme="light"] #dynamic-island.kira-dynamic-island {
-  background: rgba(255, 255, 255, 0.95) !important;
-  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+html[data-theme="light"] #dynamic-island.kira-dynamic-island,
+html[data-theme="daylight"] #dynamic-island.kira-dynamic-island {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border: 1px solid rgba(15, 23, 42, 0.19) !important;
   color: #0f172a !important;
-  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.10) !important;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.11) !important;
 }
 
 html[data-theme="light"] #spotlight-bar,
@@ -320,56 +353,79 @@ html[data-theme="light"] #spotlight-bar > *,
 html[data-theme="light"] #spotlight-bar .spotlight-shell,
 html[data-theme="light"] #spotlight-bar .kira-spotlight-form,
 html[data-theme="light"] .spotlight-box,
-html[data-theme="light"] .spotlight-container {
-  background: rgba(255, 255, 255, 0.95) !important;
-  border-color: rgba(15, 23, 42, 0.16) !important;
+html[data-theme="light"] .spotlight-container,
+html[data-theme="daylight"] #spotlight-bar,
+html[data-theme="daylight"] #spotlight-bar > *,
+html[data-theme="daylight"] #spotlight-bar .spotlight-shell,
+html[data-theme="daylight"] #spotlight-bar .kira-spotlight-form,
+html[data-theme="daylight"] .spotlight-box,
+html[data-theme="daylight"] .spotlight-container {
+  background: rgba(255, 255, 255, 0.96) !important;
+  border-color: rgba(15, 23, 42, 0.19) !important;
   color: #0f172a !important;
-  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.09) !important;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.10) !important;
 }
 
 html[data-theme="light"] #spotlight-bar button,
 html[data-theme="light"] #spotlight-bar span,
 html[data-theme="light"] #spotlight-bar input,
-html[data-theme="light"] #spotlight-input {
+html[data-theme="light"] #spotlight-input,
+html[data-theme="daylight"] #spotlight-bar button,
+html[data-theme="daylight"] #spotlight-bar span,
+html[data-theme="daylight"] #spotlight-bar input,
+html[data-theme="daylight"] #spotlight-input {
   color: #0f172a !important;
 }
 
-html[data-theme="light"] #spotlight-input::placeholder {
+html[data-theme="light"] #spotlight-input::placeholder,
+html[data-theme="daylight"] #spotlight-input::placeholder {
   color: #475569 !important;
 }
 
 html[data-theme="light"] #spotlight-bar .ask-ai-btn,
 html[data-theme="light"] #spotlight-bar button[class*="ai"],
-html[data-theme="light"] #spotlight-bar button[class*="primary"] {
+html[data-theme="light"] #spotlight-bar button[class*="primary"],
+html[data-theme="daylight"] #spotlight-bar .ask-ai-btn,
+html[data-theme="daylight"] #spotlight-bar button[class*="ai"],
+html[data-theme="daylight"] #spotlight-bar button[class*="primary"] {
   background: var(--accent-primary) !important;
   color: var(--text-on-accent) !important;
 }
 
 html[data-theme="light"] .spotlight-kbd,
-html[data-theme="light"] .kira-spotlight-kbd {
+html[data-theme="light"] .kira-spotlight-kbd,
+html[data-theme="daylight"] .spotlight-kbd,
+html[data-theme="daylight"] .kira-spotlight-kbd {
   background: rgba(15, 23, 42, 0.08) !important;
-  border-color: rgba(15, 23, 42, 0.18) !important;
+  border-color: rgba(15, 23, 42, 0.22) !important;
   color: #1e293b !important;
 }
 
 html[data-theme="light"] .kira-window,
-html[data-theme="light"] .window {
-  background: rgba(255, 255, 255, 0.94) !important;
-  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+html[data-theme="light"] .window,
+html[data-theme="daylight"] .kira-window,
+html[data-theme="daylight"] .window {
+  background: rgba(255, 255, 255, 0.95) !important;
+  border: 1px solid rgba(15, 23, 42, 0.19) !important;
   color: #0f172a !important;
-  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.12), 0 1px 0 rgba(255, 255, 255, 0.94) inset !important;
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.13), 0 1px 0 rgba(255, 255, 255, 0.96) inset !important;
 }
 
 html[data-theme="light"] .kira-window-header,
 html[data-theme="light"] .window-titlebar,
-html[data-theme="light"] .win-titlebar {
-  background: rgba(248, 250, 252, 0.96) !important;
-  border-bottom: 1px solid rgba(15, 23, 42, 0.12) !important;
+html[data-theme="light"] .win-titlebar,
+html[data-theme="daylight"] .kira-window-header,
+html[data-theme="daylight"] .window-titlebar,
+html[data-theme="daylight"] .win-titlebar {
+  background: rgba(248, 250, 252, 0.97) !important;
+  border-bottom: 1px solid rgba(15, 23, 42, 0.15) !important;
   color: #0f172a !important;
 }
 
 html[data-theme="light"] .kira-window-title,
-html[data-theme="light"] .win-title {
+html[data-theme="light"] .win-title,
+html[data-theme="daylight"] .kira-window-title,
+html[data-theme="daylight"] .win-title {
   color: #0f172a !important;
 }
 
@@ -379,48 +435,73 @@ html[data-theme="light"] #dock-wrap .kira-dock,
 html[data-theme="light"] #dock-wrap .dock,
 html[data-theme="light"] .dock-bar,
 html[data-theme="light"] .dock-tray,
-html[data-theme="light"] .dock-pill {
-  background: rgba(255, 255, 255, 0.88) !important;
-  border-color: rgba(15, 23, 42, 0.15) !important;
-  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.13) !important;
+html[data-theme="light"] .dock-pill,
+html[data-theme="daylight"] #dock-wrap,
+html[data-theme="daylight"] #dock-wrap > *,
+html[data-theme="daylight"] #dock-wrap .kira-dock,
+html[data-theme="daylight"] #dock-wrap .dock,
+html[data-theme="daylight"] .dock-bar,
+html[data-theme="daylight"] .dock-tray,
+html[data-theme="daylight"] .dock-pill {
+  background: rgba(255, 255, 255, 0.91) !important;
+  border-color: rgba(15, 23, 42, 0.19) !important;
+  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.14) !important;
 }
 
 html[data-theme="light"] .kira-desktop-telemetry-pill,
 html[data-theme="light"] [id$="-desktop-telemetry-pill"],
 html[data-theme="light"] [id*="continuity"],
 html[data-theme="light"] [class*="continuity-pill"],
-html[data-theme="light"] [class*="telemetry-pill"] {
-  background: rgba(255, 255, 255, 0.94) !important;
-  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+html[data-theme="light"] [class*="telemetry-pill"],
+html[data-theme="daylight"] .kira-desktop-telemetry-pill,
+html[data-theme="daylight"] [id$="-desktop-telemetry-pill"],
+html[data-theme="daylight"] [id*="continuity"],
+html[data-theme="daylight"] [class*="continuity-pill"],
+html[data-theme="daylight"] [class*="telemetry-pill"] {
+  background: rgba(255, 255, 255, 0.95) !important;
+  border: 1px solid rgba(15, 23, 42, 0.19) !important;
   color: #0f172a !important;
-  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08) !important;
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.09) !important;
 }
 
 html[data-theme="light"] .kira-desktop-telemetry-pill *,
 html[data-theme="light"] [id$="-desktop-telemetry-pill"] *,
 html[data-theme="light"] [id*="continuity"] *,
-html[data-theme="light"] [class*="telemetry-pill"] * {
+html[data-theme="light"] [class*="telemetry-pill"] *,
+html[data-theme="daylight"] .kira-desktop-telemetry-pill *,
+html[data-theme="daylight"] [id$="-desktop-telemetry-pill"] *,
+html[data-theme="daylight"] [id*="continuity"] *,
+html[data-theme="daylight"] [class*="telemetry-pill"] * {
   color: #0f172a !important;
 }
 
 html[data-theme="light"] .kira-desktop-telemetry-pill .is-accent,
 html[data-theme="light"] [id$="-desktop-telemetry-pill"] .is-accent,
-html[data-theme="light"] [class*="telemetry-pill"] .is-accent {
+html[data-theme="light"] [class*="telemetry-pill"] .is-accent,
+html[data-theme="daylight"] .kira-desktop-telemetry-pill .is-accent,
+html[data-theme="daylight"] [id$="-desktop-telemetry-pill"] .is-accent,
+html[data-theme="daylight"] [class*="telemetry-pill"] .is-accent {
   color: var(--kira-accent-text) !important;
 }
 
-html[data-theme="light"] #control-center.kira-control-center {
-  background: rgba(255, 255, 255, 0.96) !important;
-  border: 1px solid rgba(15, 23, 42, 0.16) !important;
+html[data-theme="light"] #control-center.kira-control-center,
+html[data-theme="daylight"] #control-center.kira-control-center {
+  background: rgba(255, 255, 255, 0.97) !important;
+  border: 1px solid rgba(15, 23, 42, 0.19) !important;
   color: #0f172a !important;
-  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.14) !important;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.15) !important;
 }
 
 html[data-theme="light"] .kira-hub-app button,
 html[data-theme="light"] .kira-hub-app .hub-tab,
 html[data-theme="light"] .kira-hub-app .hub-pill,
 html[data-theme="light"] .kira-hub-app .hub-chip,
-html[data-theme="light"] .kira-window button:not([style*="background"]) {
+html[data-theme="light"] .kira-window button:not([style*="background"]),
+html[data-theme="daylight"] .kira-hub-app button,
+html[data-theme="daylight"] .kira-hub-app .hub-tab,
+html[data-theme="daylight"] .kira-hub-app .hub-pill,
+html[data-theme="daylight"] .kira-hub-app .hub-chip,
+html[data-theme="daylight"] .kira-window button:not([style*="background"]) {
   color: #0f172a;
 }
 
@@ -428,28 +509,39 @@ html[data-theme="light"] .kira-files-app,
 html[data-theme="light"] .kira-files-app .files-sidebar,
 html[data-theme="light"] .kira-files-app .files-main,
 html[data-theme="light"] .kira-files-app .files-toolbar,
-html[data-theme="light"] .kira-files-app .files-statusbar {
-  background: rgba(255, 255, 255, 0.95) !important;
+html[data-theme="light"] .kira-files-app .files-statusbar,
+html[data-theme="daylight"] .kira-files-app,
+html[data-theme="daylight"] .kira-files-app .files-sidebar,
+html[data-theme="daylight"] .kira-files-app .files-main,
+html[data-theme="daylight"] .kira-files-app .files-toolbar,
+html[data-theme="daylight"] .kira-files-app .files-statusbar {
+  background: rgba(255, 255, 255, 0.96) !important;
   color: #0f172a !important;
-  border-color: rgba(15, 23, 42, 0.14) !important;
+  border-color: rgba(15, 23, 42, 0.18) !important;
 }
 
 html[data-theme="light"] .kira-files-app button,
 html[data-theme="light"] .kira-files-app span,
-html[data-theme="light"] .kira-files-app input {
+html[data-theme="light"] .kira-files-app input,
+html[data-theme="daylight"] .kira-files-app button,
+html[data-theme="daylight"] .kira-files-app span,
+html[data-theme="daylight"] .kira-files-app input {
   color: #0f172a !important;
 }
 
 /* Keep Terminal dark intentionally for developer legibility */
 html[data-theme="light"] .kira-terminal-app,
 html[data-theme="light"] .kira-terminal-app *,
-html[data-theme="light"] .kira-terminal-app button {
+html[data-theme="light"] .kira-terminal-app button,
+html[data-theme="daylight"] .kira-terminal-app,
+html[data-theme="daylight"] .kira-terminal-app *,
+html[data-theme="daylight"] .kira-terminal-app button {
   color: #e2e8f0 !important;
 }
 
 /* --------------------------------------------------------------------------
    4. OLED Midnight (html[data-theme="oled"])
-      Pure #000000 canvas & true-black surfaces with subtle hairline borders.
+      Pure #000000 canvas & true-black surfaces with crisp hairline borders.
    -------------------------------------------------------------------------- */
 html[data-theme="oled"] {
   color-scheme: dark;
@@ -465,22 +557,22 @@ html[data-theme="oled"] {
   --glass-elevated-hover: rgba(16, 18, 25, 0.98);
   --glass-dock: rgba(0, 0, 0, 0.92);
   --glass-menubar: rgba(0, 0, 0, 0.95);
-  --glass-tile: rgba(255, 255, 255, 0.05);
-  --glass-tile-hover: rgba(255, 255, 255, 0.10);
+  --glass-tile: rgba(255, 255, 255, 0.055);
+  --glass-tile-hover: rgba(255, 255, 255, 0.11);
   --glass-input: #050608;
   --kira-surf-mica: #000000;
   --kira-surf-mica-inactive: #050608;
 
-  --glass-border: rgba(255, 255, 255, 0.13);
-  --glass-border-subtle: rgba(255, 255, 255, 0.08);
-  --glass-border-strong: rgba(255, 255, 255, 0.24);
-  --kira-glass-specular-top: rgba(255, 255, 255, 0.14);
-  --kira-glass-specular-edge: rgba(255, 255, 255, 0.10);
+  --glass-border: rgba(255, 255, 255, 0.16);
+  --glass-border-subtle: rgba(255, 255, 255, 0.10);
+  --glass-border-strong: rgba(255, 255, 255, 0.26);
+  --kira-glass-specular-top: rgba(255, 255, 255, 0.16);
+  --kira-glass-specular-edge: rgba(255, 255, 255, 0.12);
 
   --text-primary: #f8fafc;
-  --text-secondary: #cbd5e1;
-  --text-tertiary: #94a3b8;
-  --text-muted: #7b889c;
+  --text-secondary: #d5dfec;
+  --text-tertiary: #a6b4c8;
+  --text-muted: #94a3b8;
   --text-subtle: #94a3b8;
 }
 
@@ -492,7 +584,7 @@ html[data-theme="oled"] #desktop.kira-desktop {
 
 html[data-theme="oled"] #topbar.kira-topbar {
   background: rgba(0, 0, 0, 0.96) !important;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16) !important;
   color: #f8fafc !important;
 }
 
@@ -505,29 +597,29 @@ html[data-theme="oled"] #control-center.kira-control-center,
 html[data-theme="oled"] .kira-desktop-telemetry-pill,
 html[data-theme="oled"] [class*="telemetry-pill"] {
   background: #000000 !important;
-  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
   color: #f8fafc !important;
 }
 
 html[data-theme="oled"] .kira-window,
 html[data-theme="oled"] .window {
   background: #050608 !important;
-  border: 1px solid rgba(255, 255, 255, 0.14) !important;
+  border: 1px solid rgba(255, 255, 255, 0.16) !important;
   color: #f8fafc !important;
-  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.90), inset 0 0 0 1px rgba(255, 255, 255, 0.08) !important;
+  box-shadow: 0 20px 56px rgba(0, 0, 0, 0.90), inset 0 0 0 1px rgba(255, 255, 255, 0.09) !important;
 }
 
 html[data-theme="oled"] .kira-window-header,
 html[data-theme="oled"] .window-titlebar,
 html[data-theme="oled"] .win-titlebar {
   background: #000000 !important;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.11) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.13) !important;
   color: #f8fafc !important;
 }
 
 html[data-theme="oled"] .kira-theme-popover {
   background: #000000 !important;
-  border: 1px solid rgba(255, 255, 255, 0.16) !important;
+  border: 1px solid rgba(255, 255, 255, 0.18) !important;
   color: #f8fafc !important;
   box-shadow: 0 18px 46px rgba(0, 0, 0, 0.92) !important;
 }
@@ -561,13 +653,16 @@ html[data-perf="eco-2g"][data-theme="dark"] {
   --glass-dock: #141824;
   --glass-menubar: #121622;
   --kira-surf-mica: #161b28;
-  --glass-border: rgba(226, 232, 240, 0.20);
-  --glass-border-strong: rgba(226, 232, 240, 0.30);
+  --glass-border: rgba(226, 232, 240, 0.22);
+  --glass-border-strong: rgba(226, 232, 240, 0.32);
 }
 
 html[data-theme="light"] body.eco-2g,
+html[data-theme="daylight"] body.eco-2g,
 html[data-perf="fast"][data-theme="light"],
-html[data-perf="eco-2g"][data-theme="light"] {
+html[data-perf="fast"][data-theme="daylight"],
+html[data-perf="eco-2g"][data-theme="light"],
+html[data-perf="eco-2g"][data-theme="daylight"] {
   --glass-surface: #ffffff;
   --glass-surface-hover: #f8fafc;
   --glass-surface-active: #eef2f7;
@@ -576,8 +671,8 @@ html[data-perf="eco-2g"][data-theme="light"] {
   --glass-dock: #ffffff;
   --glass-menubar: #f8fafc;
   --kira-surf-mica: #ffffff;
-  --glass-border: rgba(15, 23, 42, 0.18);
-  --glass-border-strong: rgba(15, 23, 42, 0.28);
+  --glass-border: rgba(15, 23, 42, 0.20);
+  --glass-border-strong: rgba(15, 23, 42, 0.30);
 }
 
 html[data-theme="oled"] body.eco-2g,
@@ -591,8 +686,8 @@ html[data-perf="eco-2g"][data-theme="oled"] {
   --glass-dock: #000000;
   --glass-menubar: #000000;
   --kira-surf-mica: #000000;
-  --glass-border: rgba(255, 255, 255, 0.16);
-  --glass-border-strong: rgba(255, 255, 255, 0.28);
+  --glass-border: rgba(255, 255, 255, 0.18);
+  --glass-border-strong: rgba(255, 255, 255, 0.30);
 }
 
 html[data-theme="dark"] body.eco-2g .kira-window,
@@ -622,7 +717,7 @@ html[data-perf="fast"][data-theme="dark"] .kira-desktop-telemetry-pill,
 html[data-perf="fast"][data-theme="dark"] [class*="telemetry-pill"],
 html[data-perf="fast"][data-theme="dark"] [id*="continuity"] {
   background: #141824 !important;
-  border-color: rgba(226, 232, 240, 0.20) !important;
+  border-color: rgba(226, 232, 240, 0.22) !important;
   color: #f8fafc !important;
 }
 
@@ -639,6 +734,19 @@ html[data-theme="light"] body.eco-2g .kira-theme-popover,
 html[data-theme="light"] body.eco-2g .kira-desktop-telemetry-pill,
 html[data-theme="light"] body.eco-2g [class*="telemetry-pill"],
 html[data-theme="light"] body.eco-2g [id*="continuity"],
+html[data-theme="daylight"] body.eco-2g .kira-window,
+html[data-theme="daylight"] body.eco-2g .window,
+html[data-theme="daylight"] body.eco-2g #topbar.kira-topbar,
+html[data-theme="daylight"] body.eco-2g #dock-wrap .kira-dock,
+html[data-theme="daylight"] body.eco-2g #dock-wrap .dock,
+html[data-theme="daylight"] body.eco-2g #control-center.kira-control-center,
+html[data-theme="daylight"] body.eco-2g #dynamic-island.kira-dynamic-island,
+html[data-theme="daylight"] body.eco-2g #spotlight-bar .spotlight-shell,
+html[data-theme="daylight"] body.eco-2g #spotlight-bar .kira-spotlight-form,
+html[data-theme="daylight"] body.eco-2g .kira-theme-popover,
+html[data-theme="daylight"] body.eco-2g .kira-desktop-telemetry-pill,
+html[data-theme="daylight"] body.eco-2g [class*="telemetry-pill"],
+html[data-theme="daylight"] body.eco-2g [id*="continuity"],
 html[data-perf="fast"][data-theme="light"] .kira-window,
 html[data-perf="fast"][data-theme="light"] .window,
 html[data-perf="fast"][data-theme="light"] #topbar.kira-topbar,
@@ -651,9 +759,22 @@ html[data-perf="fast"][data-theme="light"] #spotlight-bar .kira-spotlight-form,
 html[data-perf="fast"][data-theme="light"] .kira-theme-popover,
 html[data-perf="fast"][data-theme="light"] .kira-desktop-telemetry-pill,
 html[data-perf="fast"][data-theme="light"] [class*="telemetry-pill"],
-html[data-perf="fast"][data-theme="light"] [id*="continuity"] {
+html[data-perf="fast"][data-theme="light"] [id*="continuity"],
+html[data-perf="fast"][data-theme="daylight"] .kira-window,
+html[data-perf="fast"][data-theme="daylight"] .window,
+html[data-perf="fast"][data-theme="daylight"] #topbar.kira-topbar,
+html[data-perf="fast"][data-theme="daylight"] #dock-wrap .kira-dock,
+html[data-perf="fast"][data-theme="daylight"] #dock-wrap .dock,
+html[data-perf="fast"][data-theme="daylight"] #control-center.kira-control-center,
+html[data-perf="fast"][data-theme="daylight"] #dynamic-island.kira-dynamic-island,
+html[data-perf="fast"][data-theme="daylight"] #spotlight-bar .spotlight-shell,
+html[data-perf="fast"][data-theme="daylight"] #spotlight-bar .kira-spotlight-form,
+html[data-perf="fast"][data-theme="daylight"] .kira-theme-popover,
+html[data-perf="fast"][data-theme="daylight"] .kira-desktop-telemetry-pill,
+html[data-perf="fast"][data-theme="daylight"] [class*="telemetry-pill"],
+html[data-perf="fast"][data-theme="daylight"] [id*="continuity"] {
   background: #ffffff !important;
-  border-color: rgba(15, 23, 42, 0.18) !important;
+  border-color: rgba(15, 23, 42, 0.20) !important;
   color: #0f172a !important;
 }
 
@@ -671,7 +792,7 @@ html[data-theme="oled"] body.eco-2g .kira-desktop-telemetry-pill,
 html[data-theme="oled"] body.eco-2g [class*="telemetry-pill"],
 html[data-theme="oled"] body.eco-2g [id*="continuity"] {
   background: #000000 !important;
-  border-color: rgba(255, 255, 255, 0.16) !important;
+  border-color: rgba(255, 255, 255, 0.18) !important;
   color: #f8fafc !important;
 }
 
@@ -721,10 +842,10 @@ html[data-theme="oled"] body.eco-2g [id*="continuity"] {
   padding: 14px;
   border-radius: 16px;
   z-index: 99990;
-  background: rgba(20, 24, 36, 0.96);
-  border: 1px solid rgba(226, 232, 240, 0.18);
+  background: rgba(18, 22, 34, 0.96);
+  border: 1px solid rgba(226, 232, 240, 0.20);
   color: #f8fafc;
-  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.42);
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.44);
   backdrop-filter: blur(24px) saturate(170%);
   -webkit-backdrop-filter: blur(24px) saturate(170%);
   display: none;
@@ -735,9 +856,10 @@ html[data-theme="oled"] body.eco-2g [id*="continuity"] {
   display: block;
 }
 
-html[data-theme="light"] .kira-theme-popover {
-  background: rgba(255, 255, 255, 0.97);
-  border-color: rgba(15, 23, 42, 0.16);
+html[data-theme="light"] .kira-theme-popover,
+html[data-theme="daylight"] .kira-theme-popover {
+  background: rgba(255, 255, 255, 0.98);
+  border-color: rgba(15, 23, 42, 0.19);
   color: #0f172a;
   box-shadow: 0 18px 46px rgba(15, 23, 42, 0.16);
 }
@@ -782,7 +904,8 @@ html[data-theme="light"] .kira-theme-popover {
 
 .kira-theme-swatches {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
+  grid-template-columns: repeat(5, 1fr);
+  justify-items: center;
   gap: 8px;
   margin-bottom: 14px;
 }
@@ -791,13 +914,14 @@ html[data-theme="light"] .kira-theme-popover {
   width: 30px;
   height: 30px;
   border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.25);
+  border: 2px solid rgba(255, 255, 255, 0.30);
   cursor: pointer;
   transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
-html[data-theme="light"] .kira-swatch-btn {
-  border-color: rgba(15, 23, 42, 0.18);
+html[data-theme="light"] .kira-swatch-btn,
+html[data-theme="daylight"] .kira-swatch-btn {
+  border-color: rgba(15, 23, 42, 0.22);
 }
 
 .kira-swatch-btn:hover {
@@ -806,7 +930,7 @@ html[data-theme="light"] .kira-swatch-btn {
 
 .kira-swatch-btn.is-active {
   border-color: var(--text-primary);
-  box-shadow: 0 0 0 2px rgba(var(--kira-accent-rgb), 0.42);
+  box-shadow: 0 0 0 2px rgba(var(--kira-accent-rgb), 0.46);
 }
 
 .kira-perf-row {

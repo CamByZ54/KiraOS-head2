@@ -14,13 +14,13 @@
   --w42-glass-bg-hover: rgba(24, 30, 46, 0.82);
   --w42-glass-tile: rgba(255, 255, 255, 0.06);
   --w42-glass-tile-hover: rgba(255, 255, 255, 0.115);
-  --w42-glass-blur: blur(30px) saturate(195%);
-  --w42-glass-blur-subtle: blur(20px) saturate(175%);
+  --w42-glass-blur: blur(32px) saturate(195%);
+  --w42-glass-blur-subtle: blur(22px) saturate(180%);
 
   /* Specular Borders & Optical Rim Highlights */
   --w42-border: rgba(255, 255, 255, 0.145);
   --w42-border-strong: rgba(255, 255, 255, 0.26);
-  --w42-specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.26);
+  --w42-specular-top: inset 0 1px 0 rgba(255, 255, 255, 0.14);
   --w42-specular-bottom: inset 0 -1px 0 rgba(255, 255, 255, 0.06);
   --w42-specular-rim: inset 0 0 0 0.5px rgba(255, 255, 255, 0.11);
   --w42-specular-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(255, 255, 255, 0.015) 38%, rgba(255, 255, 255, 0) 100%);
@@ -237,39 +237,42 @@
 .w42-cc-mode-btn { padding: 7px 10px; border: none; border-radius: 10px; background: transparent; color: var(--w42-text-secondary); font-size: 11.5px; font-weight: 600; cursor: pointer; transition: background-color 160ms ease, color 160ms ease; }
 .w42-cc-mode-btn.is-active { background: linear-gradient(180deg, rgba(94, 160, 255, 0.36), rgba(94, 160, 255, 0.18)); color: var(--w42-text-primary); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28); }
 
-/* 4. Stage Manager — Left-Edge Thumbnail Strip (84px wide, clears 36px bar & 92px dock) */
+/* 4. Stage Manager — Left-Edge Thumbnail Strip (clears 32px bar & 76px dock) */
 .w42-stage-strip {
   position: fixed;
-  top: 44px;
-  bottom: 100px;
-  left: 10px;
-  width: 84px;
-  padding: 8px 6px;
+  top: 48px;
+  bottom: 92px;
+  left: 0;
+  width: 158px;
+  padding: 8px 10px;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 10px;
+  gap: 8px;
   z-index: 500;
   perspective: 680px;
   overflow-y: auto;
   scrollbar-width: none;
+  will-change: transform;
+  transition: transform 240ms var(--w42-ease-spring), opacity 180ms ease;
 }
 
 .w42-stage-strip::-webkit-scrollbar { display: none; }
 
 .w42-stage-card {
-  width: 72px;
-  height: 54px;
-  padding: 5px;
-  border-radius: 12px;
-  box-shadow: var(--w42-specular-top), var(--w42-specular-rim), 0 10px 22px rgba(2, 6, 16, 0.44);
+  width: 100%;
+  min-height: 54px;
+  padding: 7px;
+  border-radius: 14px;
+  box-shadow: var(--w42-specular-top), var(--w42-specular-rim), 0 10px 24px rgba(2, 6, 16, 0.44);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   cursor: pointer;
-  transform: rotateY(10deg);
+  transform: perspective(560px) rotateY(7deg) scale(0.965);
   transform-origin: left center;
-  transition: transform 220ms var(--w42-ease-spring), border-color 160ms ease, background-color 160ms ease, box-shadow 180ms ease;
+  will-change: transform, opacity;
+  transition: transform 220ms var(--w42-ease-spring), opacity 180ms ease, border-color 160ms ease, background-color 160ms ease, box-shadow 180ms ease;
 }
 
 .w42-stage-card:hover,
@@ -311,9 +314,9 @@
   background-image: var(--w42-specular-sheen);
   border: 1px solid rgba(255, 255, 255, 0.22);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.30),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
     inset 0 -1px 0 rgba(255, 255, 255, 0.06),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.12),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.10),
     var(--w42-shadow-elevated);
   overflow: hidden;
   transform: translateY(-10px) scale(0.975);

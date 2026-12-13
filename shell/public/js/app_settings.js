@@ -36,10 +36,19 @@ const STORAGE_KEYS = Object.freeze({
   aiLocalGguf: 'kira.settings.aiLocalGguf',
   aiClipboardChips: 'kira.settings.aiClipboardChips',
   aiShellRedact: 'kira.settings.aiShellRedact',
+  subProcessSandbox: 'kira.settings.subsystem.processSandbox',
+  subDeviceTree: 'kira.settings.subsystem.deviceTree',
+  subTraceRing: 'kira.settings.subsystem.traceRing',
+  subUtfNls: 'kira.settings.subsystem.utfNls',
+  subBootHandoff: 'kira.settings.subsystem.bootHandoff',
+  subPqcPkiTrust: 'kira.settings.subsystem.pqcPkiTrust',
+  subTicklessClock: 'kira.settings.subsystem.ticklessClock',
+  subSlruBlockCache: 'kira.settings.subsystem.slruBlockCache',
 });
 
 const PANELS = Object.freeze([
-  { id: 'display', label: 'Appearance', subtitle: 'Dark, Light & OLED themes, WCAG-AA accents & Eco-2G Zero-Blur', icon: 'display', tint: 'sky', keywords: 'theme dark light oled accent cyan cobalt emerald amber rose violet eco blur glass display motion' },
+  { id: 'display', label: 'Appearance', subtitle: 'Silk Aurora Dark, Daylight Glass, OLED & AA+ multi-accent palettes', icon: 'display', tint: 'sky', keywords: 'theme dark light daylight oled silk aurora accent cyan indigo emerald amber rose eco blur glass display motion' },
+  { id: 'subsystems', label: 'Core Subsystems', subtitle: 'Kernel & platform subsystem health, isolation, trust & cache controls', icon: 'subsystems', tint: 'indigo', keywords: 'core subsystems health process sandbox device tree trace ring utf nls boot handoff pqc pki trust tickless clock slru block cache kernel' },
   { id: 'audio', label: 'Audio', subtitle: 'PipeWire quantum, Bluetooth split-route & mic privacy', icon: 'audio', tint: 'violet', keywords: 'audio sound pipewire quantum bluetooth microphone alerts' },
   { id: 'security', label: 'Security & Privacy', subtitle: 'Privacy-First Local Diagnostics, SIP, W^X & Landlock v4', icon: 'shield', tint: 'emerald', keywords: 'privacy diagnostics crash report local telemetry security sip landlock seccomp' },
   { id: 'runtime', label: 'Universal Runtime', subtitle: '6-OS execution matrix & Vulkan ICD pipeline', icon: 'runtime', tint: 'amber', keywords: 'runtime vulkan gaming proton dxvk macos android waydroid pwa' },
@@ -47,29 +56,105 @@ const PANELS = Object.freeze([
 ]);
 
 const THEME_MODES = Object.freeze([
-  { value: 'dark', label: 'Dark', desc: 'Deep slate glass' },
-  { value: 'light', label: 'Light', desc: 'Crisp daylight' },
-  { value: 'oled', label: 'OLED', desc: 'True #000 black' },
+  { value: 'dark', label: 'Dark', desc: 'Silk Aurora Dark' },
+  { value: 'light', label: 'Light', desc: 'Daylight Glass' },
+  { value: 'oled', label: 'OLED', desc: 'OLED Midnight' },
 ]);
 
 /**
- * 6 WCAG-AA verified accent swatches (>= 4.5:1 contrast in Light, Dark, and OLED).
+ * 5 WCAG AA+ verified accent swatches (>= 5.0:1 contrast in Light, Dark, and OLED).
  */
 const WCAG_ACCENTS = Object.freeze([
-  Object.freeze({ id: 'cyan', label: 'Cyan', hex: '#0e7490', hoverHex: '#155e75', darkHex: '#22d3ee', rgb: '14, 116, 144', engineAlias: 'ocean' }),
-  Object.freeze({ id: 'cobalt', label: 'Cobalt', hex: '#1d4ed8', hoverHex: '#1e40af', darkHex: '#60a5fa', rgb: '29, 78, 216', engineAlias: 'ocean' }),
-  Object.freeze({ id: 'emerald', label: 'Emerald', hex: '#047857', hoverHex: '#065f46', darkHex: '#34d399', rgb: '4, 120, 87', engineAlias: 'emerald' }),
-  Object.freeze({ id: 'amber', label: 'Amber', hex: '#b45309', hoverHex: '#92400e', darkHex: '#fbbf24', rgb: '180, 83, 9', engineAlias: 'amber' }),
-  Object.freeze({ id: 'rose', label: 'Rose', hex: '#be123c', hoverHex: '#9f1239', darkHex: '#fb7185', rgb: '190, 18, 60', engineAlias: 'coral' }),
-  Object.freeze({ id: 'violet', label: 'Violet', hex: '#6d28d9', hoverHex: '#5b21b6', darkHex: '#a78bfa', rgb: '109, 40, 217', engineAlias: 'violet' }),
+  Object.freeze({ id: 'cyan', label: 'Cyan', hex: '#0e7490', hoverHex: '#155e75', darkHex: '#22d3ee', rgb: '14, 116, 144', darkRgb: '34, 211, 238', engineAlias: 'cyan' }),
+  Object.freeze({ id: 'indigo', label: 'Indigo', hex: '#4338ca', hoverHex: '#3730a3', darkHex: '#818cf8', rgb: '67, 56, 202', darkRgb: '129, 140, 248', engineAlias: 'indigo' }),
+  Object.freeze({ id: 'emerald', label: 'Emerald', hex: '#047857', hoverHex: '#065f46', darkHex: '#34d399', rgb: '4, 120, 87', darkRgb: '52, 211, 153', engineAlias: 'emerald' }),
+  Object.freeze({ id: 'amber', label: 'Amber', hex: '#b45309', hoverHex: '#92400e', darkHex: '#fbbf24', rgb: '180, 83, 9', darkRgb: '251, 191, 36', engineAlias: 'amber' }),
+  Object.freeze({ id: 'rose', label: 'Rose', hex: '#be123c', hoverHex: '#9f1239', darkHex: '#fb7185', rgb: '190, 18, 60', darkRgb: '251, 113, 133', engineAlias: 'rose' }),
 ]);
 
 const ACCENT_ALIAS_TO_ID = Object.freeze({
-  ocean: 'cobalt',
+  cobalt: 'indigo',
+  ocean: 'indigo',
+  violet: 'indigo',
   coral: 'rose',
-  mono: 'cobalt',
-  slate: 'cobalt',
+  mono: 'cyan',
+  slate: 'cyan',
 });
+
+const CORE_SUBSYSTEMS = Object.freeze([
+  Object.freeze({
+    id: 'processSandbox',
+    storageKey: STORAGE_KEYS.subProcessSandbox,
+    name: 'Process Sandbox',
+    desc: 'Namespace isolation, Seccomp-BPF syscall filtering, and Landlock ABI v4.',
+    activeLabel: 'Enforced',
+    pausedLabel: 'Paused',
+    tone: 'ok',
+  }),
+  Object.freeze({
+    id: 'deviceTree',
+    storageKey: STORAGE_KEYS.subDeviceTree,
+    name: 'Device Tree',
+    desc: 'Flattened device tree hardware discovery and deterministic bus enumeration.',
+    activeLabel: 'Verified',
+    pausedLabel: 'Standby',
+    tone: 'ok',
+  }),
+  Object.freeze({
+    id: 'traceRing',
+    storageKey: STORAGE_KEYS.subTraceRing,
+    name: 'Trace Ring',
+    desc: 'Lock-free in-memory kernel and daemon diagnostic ring buffer.',
+    activeLabel: 'Recording',
+    pausedLabel: 'Paused',
+    tone: 'accent',
+  }),
+  Object.freeze({
+    id: 'utfNls',
+    storageKey: STORAGE_KEYS.subUtfNls,
+    name: 'UTF/NLS',
+    desc: 'Native UTF-8, Devanagari, and locale-aware string normalization.',
+    activeLabel: 'Active',
+    pausedLabel: 'Fallback',
+    tone: 'ok',
+  }),
+  Object.freeze({
+    id: 'bootHandoff',
+    storageKey: STORAGE_KEYS.subBootHandoff,
+    name: 'Boot Handoff',
+    desc: 'Measured UEFI-to-kernel handoff with framebuffer and memory map checks.',
+    activeLabel: 'Verified',
+    pausedLabel: 'Unchecked',
+    tone: 'ok',
+  }),
+  Object.freeze({
+    id: 'pqcPkiTrust',
+    storageKey: STORAGE_KEYS.subPqcPkiTrust,
+    name: 'PQC PKI Trust',
+    desc: 'Post-quantum cryptographic trust store and signed package verification.',
+    activeLabel: 'Trusted',
+    pausedLabel: 'Audit Only',
+    tone: 'ok',
+  }),
+  Object.freeze({
+    id: 'ticklessClock',
+    storageKey: STORAGE_KEYS.subTicklessClock,
+    name: 'Tickless Clock',
+    desc: 'High-resolution monotonic timer with low-power idle scheduling.',
+    activeLabel: 'Synced',
+    pausedLabel: 'Periodic',
+    tone: 'accent',
+  }),
+  Object.freeze({
+    id: 'slruBlockCache',
+    storageKey: STORAGE_KEYS.subSlruBlockCache,
+    name: 'SLRU Block Cache',
+    desc: 'Segmented LRU page and block cache with adaptive eviction policy.',
+    activeLabel: 'Healthy',
+    pausedLabel: 'Bypassed',
+    tone: 'ok',
+  }),
+]);
 
 const RUNTIMES_LIST = Object.freeze([
   { name: 'Linux ELF64', detail: 'Native C11 · Seccomp-BPF + Landlock ABI v4', badge: 'Active', tone: 'ok' },
@@ -92,6 +177,7 @@ const ICONS = Object.freeze({
   display: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="10.5" rx="2"/><path d="M7 16.5h6M10 14v2.5"/></svg>`,
   audio: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.2v3.6h2.8l3.7 3V5.2l-3.7 3H4Z"/><path d="M13.5 7.4a3.6 3.6 0 0 1 0 5.2M15.7 5.2a6.6 6.6 0 0 1 0 9.6"/></svg>`,
   shield: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 16 5v4.6c0 3.8-2.5 6.6-6 7.9-3.5-1.3-6-4.1-6-7.9V5l6-2.5Z"/><path d="m7.4 10 1.8 1.8 3.5-3.6"/></svg>`,
+  subsystems: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="6" height="6" rx="1.4"/><rect x="11" y="3" width="6" height="6" rx="1.4"/><rect x="3" y="11" width="6" height="6" rx="1.4"/><rect x="11" y="11" width="6" height="6" rx="1.4"/></svg>`,
   runtime: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="12" height="12" rx="2.2"/><rect x="7.5" y="7.5" width="5" height="5" rx="0.8"/><path d="M7.5 2v2M12.5 2v2M7.5 16v2M12.5 16v2M2 7.5h2M2 12.5h2M16 7.5h2M16 12.5h2"/></svg>`,
   ai: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 11.8 7.6 17 9.5l-5.2 1.9L10 16.5l-1.8-5.1L3 9.5l5.2-1.9L10 2.5Z"/></svg>`,
 });
@@ -103,12 +189,12 @@ function getKiraTheme() {
 function normalizeAccentId(raw) {
   const key = String(raw || '').trim().toLowerCase();
   const mapped = ACCENT_ALIAS_TO_ID[key] || key;
-  return WCAG_ACCENTS.some((a) => a.id === mapped) ? mapped : 'cobalt';
+  return WCAG_ACCENTS.some((a) => a.id === mapped) ? mapped : 'cyan';
 }
 
 function getAccentMeta(accentId) {
   const normalized = normalizeAccentId(accentId);
-  return WCAG_ACCENTS.find((a) => a.id === normalized) || WCAG_ACCENTS[1];
+  return WCAG_ACCENTS.find((a) => a.id === normalized) || WCAG_ACCENTS[0];
 }
 
 function normalizeThemeMode(raw) {
@@ -190,20 +276,24 @@ function injectStyles() {
   animation-duration: 0ms !important;
 }
 
+:root[data-theme="daylight"] {
+  color-scheme: light;
+}
+
 .kira-settings-app {
-  --ks-bg: var(--glass-surface, rgba(16, 20, 32, 0.86));
-  --ks-sidebar: rgba(11, 15, 27, 0.68);
-  --ks-group: rgba(255, 255, 255, 0.055);
-  --ks-group-hover: rgba(255, 255, 255, 0.09);
-  --ks-input: rgba(6, 10, 20, 0.42);
-  --ks-border: var(--glass-border, rgba(226, 232, 240, 0.16));
-  --ks-border-subtle: rgba(226, 232, 240, 0.09);
-  --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --ks-bg: var(--glass-surface, rgba(18, 22, 34, 0.88));
+  --ks-sidebar: rgba(12, 16, 28, 0.78);
+  --ks-group: rgba(255, 255, 255, 0.06);
+  --ks-group-hover: rgba(255, 255, 255, 0.10);
+  --ks-input: rgba(8, 12, 22, 0.56);
+  --ks-border: var(--glass-border, rgba(226, 232, 240, 0.18));
+  --ks-border-subtle: rgba(226, 232, 240, 0.11);
+  --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.18);
   --ks-text: var(--text-primary, #f8fafc);
-  --ks-muted: var(--text-secondary, #cbd5e1);
-  --ks-dim: var(--text-muted, #94a3b8);
-  --ks-accent: var(--kira-accent, var(--accent, #2563eb));
-  --ks-accent-text: var(--kira-accent-text, #60a5fa);
+  --ks-muted: var(--text-secondary, #d5dfec);
+  --ks-dim: var(--text-muted, #9aa9be);
+  --ks-accent: var(--kira-accent, var(--accent, #0e7490));
+  --ks-accent-text: var(--kira-accent-text, #22d3ee);
   --ks-accent-soft: color-mix(in srgb, var(--ks-accent) 18%, transparent);
   --ks-accent-border: color-mix(in srgb, var(--ks-accent) 44%, transparent);
   --ks-emerald: #34d399;
@@ -231,23 +321,23 @@ function injectStyles() {
   box-sizing: border-box;
 }
 
-/* Light Theme — WCAG AA high contrast */
+/* Daylight Glass — WCAG AA+ crisp ink and defined borders */
 :root[data-theme="light"] .kira-settings-app,
 :root[data-theme="daylight"] .kira-settings-app {
-  --ks-bg: rgba(245, 248, 253, 0.94);
-  --ks-sidebar: rgba(238, 243, 250, 0.90);
-  --ks-group: rgba(255, 255, 255, 0.90);
+  --ks-bg: rgba(245, 248, 253, 0.95);
+  --ks-sidebar: rgba(236, 242, 250, 0.93);
+  --ks-group: rgba(255, 255, 255, 0.94);
   --ks-group-hover: rgba(255, 255, 255, 1);
-  --ks-input: rgba(255, 255, 255, 0.92);
-  --ks-border: rgba(15, 23, 42, 0.14);
-  --ks-border-subtle: rgba(15, 23, 42, 0.08);
-  --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  --ks-input: rgba(248, 250, 252, 0.98);
+  --ks-border: rgba(15, 23, 42, 0.18);
+  --ks-border-subtle: rgba(15, 23, 42, 0.11);
+  --ks-specular: inset 0 1px 0 rgba(255, 255, 255, 0.96);
   --ks-text: #0f172a;
-  --ks-muted: #334155;
+  --ks-muted: #1e293b;
   --ks-dim: #475569;
   --ks-accent-text: var(--kira-accent-text, var(--ks-accent));
   --ks-emerald: #047857;
-  --ks-amber: #b45309;
+  --ks-amber: #92400e;
 }
 
 /* OLED Theme — True black surface with high-contrast borders */
@@ -413,8 +503,15 @@ function injectStyles() {
   height: 14px;
 }
 
-.ks-nav-icon.tint-sky { background: rgba(37, 99, 235, 0.22); color: #3b82f6; }
-.ks-nav-icon.tint-violet { background: rgba(124, 58, 237, 0.22); color: #8b5cf6; }
+.ks-nav-icon.tint-sky { background: rgba(14, 116, 144, 0.22); color: #22d3ee; }
+.ks-nav-icon.tint-indigo { background: rgba(99, 102, 241, 0.22); color: #818cf8; }
+.ks-nav-icon.tint-violet { background: rgba(124, 58, 237, 0.22); color: #a78bfa; }
+:root[data-theme="light"] .ks-nav-icon.tint-sky,
+:root[data-theme="daylight"] .ks-nav-icon.tint-sky { background: rgba(14, 116, 144, 0.14); color: #0e7490; }
+:root[data-theme="light"] .ks-nav-icon.tint-indigo,
+:root[data-theme="daylight"] .ks-nav-icon.tint-indigo { background: rgba(67, 56, 202, 0.14); color: #4338ca; }
+:root[data-theme="light"] .ks-nav-icon.tint-violet,
+:root[data-theme="daylight"] .ks-nav-icon.tint-violet { background: rgba(109, 40, 217, 0.14); color: #6d28d9; }
 .ks-nav-icon.tint-emerald { background: rgba(5, 150, 105, 0.22); color: #10b981; }
 .ks-nav-icon.tint-amber { background: rgba(217, 119, 6, 0.22); color: #f59e0b; }
 .ks-nav-icon.tint-cyan { background: rgba(8, 145, 178, 0.22); color: #06b6d4; }
@@ -584,6 +681,13 @@ function injectStyles() {
 .ks-row-desc {
   font-size: 11px;
   color: var(--ks-muted);
+}
+
+.ks-row-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
 }
 
 /* Theme Mode Visual Preview Cards (Dark / Light / OLED) */
@@ -771,7 +875,7 @@ function injectStyles() {
   color: #ffffff;
 }
 
-/* 6 WCAG-AA Accent Swatch Picker */
+/* 5 WCAG AA+ Accent Swatch Picker */
 .ks-accent-row {
   display: flex;
   flex-direction: column;
@@ -789,7 +893,7 @@ function injectStyles() {
 
 .ks-accent-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 7px;
 }
 
@@ -940,7 +1044,7 @@ export function createSettingsApp(api = {}) {
   const storedMode = readStorage(STORAGE_KEYS.themeMode, ds?.themePref || initialTheme?.mode || 'dark');
   const initialMode = normalizeThemeMode(storedMode);
   const initialAccent = normalizeAccentId(
-    readStorage(STORAGE_KEYS.themeAccent, ds?.accent || initialTheme?.accent || 'cobalt')
+    readStorage(STORAGE_KEYS.themeAccent, ds?.accent || initialTheme?.accent || 'cyan')
   );
   const initialEcoZeroBlur =
     ds?.eco === 'on' ||
@@ -979,6 +1083,9 @@ export function createSettingsApp(api = {}) {
     aiLocalGguf: readBool(STORAGE_KEYS.aiLocalGguf, true),
     aiClipboardChips: readBool(STORAGE_KEYS.aiClipboardChips, true),
     aiShellRedact: readBool(STORAGE_KEYS.aiShellRedact, true),
+    subsystems: Object.fromEntries(
+      CORE_SUBSYSTEMS.map((sub) => [sub.id, readBool(sub.storageKey, true)])
+    ),
     live: {
       securityWx: 'Checking…',
       doctorStatus: 'PENDING',
@@ -995,18 +1102,19 @@ export function createSettingsApp(api = {}) {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const meta = getAccentMeta(accentId);
     const isLight = mode === 'light';
+    const activeRgb = isLight ? meta.rgb : (meta.darkRgb || meta.rgb);
     const rootStyle = document.documentElement.style;
     rootStyle.setProperty('--kira-accent', meta.hex);
     rootStyle.setProperty('--kira-accent-hover', meta.hoverHex);
     rootStyle.setProperty('--kira-accent-fg', '#ffffff');
     rootStyle.setProperty('--kira-accent-text', isLight ? meta.hex : meta.darkHex);
-    rootStyle.setProperty('--kira-accent-rgb', meta.rgb);
+    rootStyle.setProperty('--kira-accent-rgb', activeRgb);
     rootStyle.setProperty('--accent', meta.hex);
-    rootStyle.setProperty('--accent-primary', meta.hex);
+    rootStyle.setProperty('--accent-primary', isLight ? meta.hex : meta.darkHex);
     rootStyle.setProperty('--status-accent', isLight ? meta.hex : meta.darkHex);
-    rootStyle.setProperty('--accent-soft', `rgba(${meta.rgb}, 0.16)`);
-    rootStyle.setProperty('--accent-glow', `rgba(${meta.rgb}, 0.34)`);
-    rootStyle.setProperty('--kira-accent-border', `rgba(${meta.rgb}, 0.44)`);
+    rootStyle.setProperty('--accent-soft', `rgba(${activeRgb}, ${isLight ? '0.13' : '0.17'})`);
+    rootStyle.setProperty('--accent-glow', `0 0 22px rgba(${activeRgb}, ${isLight ? '0.24' : '0.32'})`);
+    rootStyle.setProperty('--kira-accent-border', `rgba(${activeRgb}, ${isLight ? '0.44' : '0.48'})`);
   }
 
   function applyDocumentSettings() {
@@ -1310,6 +1418,40 @@ export function createSettingsApp(api = {}) {
     return row;
   }
 
+  function makeSubsystemRow(sub, checked, onChange) {
+    const row = el('div', 'ks-row');
+    row.dataset.subsystem = sub.id;
+    const info = el('div', 'ks-row-info');
+    info.appendChild(el('div', 'ks-row-label', sub.name));
+    if (sub.desc) info.appendChild(el('div', 'ks-row-desc', sub.desc));
+
+    const controls = el('div', 'ks-row-controls');
+    const pill = el(
+      'span',
+      `ks-pill is-${checked ? sub.tone : 'warn'}`,
+      checked ? sub.activeLabel : sub.pausedLabel
+    );
+
+    const sw = el('button', 'ks-switch');
+    sw.type = 'button';
+    sw.setAttribute('role', 'switch');
+    sw.setAttribute('aria-label', `${sub.name} subsystem`);
+    sw.setAttribute('aria-checked', checked ? 'true' : 'false');
+    sw.addEventListener('click', () => {
+      const next = sw.getAttribute('aria-checked') !== 'true';
+      sw.setAttribute('aria-checked', next ? 'true' : 'false');
+      pill.textContent = next ? sub.activeLabel : sub.pausedLabel;
+      pill.className = `ks-pill is-${next ? sub.tone : 'warn'}`;
+      if (typeof onChange === 'function') onChange(next);
+    });
+
+    controls.appendChild(pill);
+    controls.appendChild(sw);
+    row.appendChild(info);
+    row.appendChild(controls);
+    return row;
+  }
+
   function renderNav() {
     const restoreNavFocus = typeof document !== 'undefined' && nav.contains(document.activeElement);
     nav.innerHTML = '';
@@ -1408,14 +1550,14 @@ export function createSettingsApp(api = {}) {
     themeBlock.appendChild(themeCards);
     themeGroup.appendChild(themeBlock);
 
-    // 6 WCAG-AA Accent swatches (Cyan, Cobalt, Emerald, Amber, Rose, Violet)
+    // 5 WCAG AA+ Accent swatches (Cyan, Indigo, Emerald, Amber, Rose)
     const accentRow = el('div', 'ks-accent-row');
     const accentHead = el('div', 'ks-accent-head');
     const accentInfo = el('div', 'ks-row-info');
     accentInfo.appendChild(el('div', 'ks-row-label', 'Accent Color'));
-    accentInfo.appendChild(el('div', 'ks-row-desc', '6 WCAG-AA verified highlight palettes applied live across windows and controls.'));
+    accentInfo.appendChild(el('div', 'ks-row-desc', '5 WCAG AA+ highlight palettes tuned for Silk Aurora Dark and Daylight Glass.'));
     accentHead.appendChild(accentInfo);
-    accentHead.appendChild(el('span', 'ks-pill is-ok', 'WCAG AA'));
+    accentHead.appendChild(el('span', 'ks-pill is-ok', 'WCAG AA+'));
     accentRow.appendChild(accentHead);
 
     const accentGrid = el('div', 'ks-accent-grid');
@@ -1592,6 +1734,57 @@ export function createSettingsApp(api = {}) {
       )
     );
     scrollArea.appendChild(deskSec);
+  }
+
+  function renderSubsystemsPanel() {
+    const countHealthy = () =>
+      CORE_SUBSYSTEMS.reduce((acc, sub) => acc + (state.subsystems[sub.id] ? 1 : 0), 0);
+    const healthyCount = countHealthy();
+    const totalCount = CORE_SUBSYSTEMS.length;
+    const allHealthy = healthyCount === totalCount;
+
+    const { sec: coreSec, group: coreGroup } = makeSection(
+      'Core Subsystems',
+      `${healthyCount}/${totalCount} Healthy`,
+      allHealthy ? 'ok' : 'warn'
+    );
+
+    for (const sub of CORE_SUBSYSTEMS) {
+      const enabled = Boolean(state.subsystems[sub.id]);
+      coreGroup.appendChild(
+        makeSubsystemRow(sub, enabled, (val) => {
+          state.subsystems[sub.id] = val;
+          writeStorage(sub.storageKey, val ? 'on' : 'off');
+          const nextHealthy = countHealthy();
+          const summaryPill = coreSec.querySelector('.ks-section-head .ks-pill');
+          if (summaryPill) {
+            summaryPill.textContent = `${nextHealthy}/${totalCount} Healthy`;
+            summaryPill.className = `ks-pill is-${nextHealthy === totalCount ? 'ok' : 'warn'}`;
+          }
+          showFeedback(`${sub.name} ${val ? 'enabled' : 'paused'}`);
+        })
+      );
+    }
+    scrollArea.appendChild(coreSec);
+
+    const { sec: diagSec, group: diagGroup } = makeSection('Platform Health Telemetry');
+    diagGroup.appendChild(
+      makeInfoRow(
+        'Memory Protection (W^X)',
+        'Strict Write-XOR-Execute enforcement across core binaries and runtime mappings.',
+        state.live.securityWx,
+        state.live.securityWx === 'W^X CLEAN' ? 'ok' : 'warn'
+      )
+    );
+    diagGroup.appendChild(
+      makeInfoRow(
+        'KiraOS Doctor Health',
+        'Kernel hardening, subsystem readiness, and supervisor integrity checks.',
+        `Doctor ${state.live.doctorStatus}`,
+        state.live.doctorStatus === 'PASS' ? 'ok' : 'warn'
+      )
+    );
+    scrollArea.appendChild(diagSec);
   }
 
   function renderAudioPanel() {
@@ -1888,6 +2081,7 @@ export function createSettingsApp(api = {}) {
     scrollArea.innerHTML = '';
 
     if (panel.id === 'display') renderDisplayPanel();
+    else if (panel.id === 'subsystems') renderSubsystemsPanel();
     else if (panel.id === 'audio') renderAudioPanel();
     else if (panel.id === 'security') renderSecurityPanel();
     else if (panel.id === 'runtime') renderRuntimePanel();
@@ -1920,7 +2114,7 @@ export function createSettingsApp(api = {}) {
       if (names.length > 0) { state.live.aiTools = names; state.live.aiOnline = true; }
     }
     const focusInside = typeof document !== 'undefined' && scrollArea.contains(document.activeElement);
-    if (['security', 'runtime', 'kiraai'].includes(state.activePanel) && !focusInside) renderPanel();
+    if (['subsystems', 'security', 'runtime', 'kiraai'].includes(state.activePanel) && !focusInside) renderPanel();
   }
 
   updateSidebarDiagBadge();

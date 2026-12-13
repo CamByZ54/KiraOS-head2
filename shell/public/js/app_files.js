@@ -332,7 +332,7 @@ function injectStyles() {
       min-height: 0;
       display: flex;
       flex-direction: column;
-      padding: 10px 8px 8px;
+      padding: 8px 8px 6px;
       background: var(--kf-sidebar-bg);
       backdrop-filter: blur(32px) saturate(190%);
       -webkit-backdrop-filter: blur(32px) saturate(190%);
@@ -351,7 +351,7 @@ function injectStyles() {
       overflow-y: auto;
       overflow-x: hidden;
       scrollbar-width: thin;
-      gap: 2px;
+      gap: 1px;
     }
 
     .kf-sidebar-heading {
@@ -360,7 +360,7 @@ function injectStyles() {
       letter-spacing: 0.07em;
       text-transform: uppercase;
       color: var(--kf-muted);
-      padding: 4px 8px 5px;
+      padding: 2px 8px 3px;
       flex-shrink: 0;
       white-space: nowrap;
       overflow: hidden;
@@ -369,7 +369,7 @@ function injectStyles() {
 
     .kf-sidebar-divider {
       height: 1px;
-      margin: 7px 8px 5px;
+      margin: 4px 8px 3px;
       background: var(--kf-border-subtle);
       flex-shrink: 0;
     }
@@ -380,7 +380,7 @@ function injectStyles() {
       padding: 0;
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 1px;
       flex-shrink: 0;
     }
 
@@ -409,7 +409,7 @@ function injectStyles() {
       padding: 0;
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 1px;
       flex: 1;
       min-height: 0;
       overflow-y: auto;
@@ -423,7 +423,7 @@ function injectStyles() {
       gap: 8px;
       width: 100%;
       min-width: 0;
-      padding: 6px 8px;
+      padding: 4px 8px;
       border: 0;
       border-radius: 7px;
       background: transparent;
@@ -431,6 +431,7 @@ function injectStyles() {
       font: inherit;
       font-size: 12.5px;
       font-weight: 500;
+      line-height: 1.25;
       text-align: left;
       cursor: pointer;
       overflow: hidden;
@@ -473,7 +474,7 @@ function injectStyles() {
 
     .kf-sidebar-footer {
       margin-top: auto;
-      padding: 10px 10px 2px;
+      padding: 6px 10px 2px;
       border-top: 1px solid var(--kf-border-subtle);
       font-size: 11px;
       color: var(--kf-muted);
@@ -1060,7 +1061,7 @@ function injectStyles() {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       min-height: 32px;
       padding: 5px 14px;
       font-size: 11.5px;
@@ -1069,6 +1070,7 @@ function injectStyles() {
       background: var(--kf-statusbar-bg);
       flex-shrink: 0;
       min-width: 0;
+      white-space: nowrap;
       overflow: hidden;
     }
 
@@ -1105,15 +1107,16 @@ function injectStyles() {
       display: inline-flex;
       align-items: center;
       justify-content: flex-end;
-      gap: 6px;
-      flex-shrink: 0;
+      gap: 8px;
+      flex: 0 1 auto;
       min-width: 0;
-      max-width: 68%;
+      max-width: 72%;
+      white-space: nowrap;
       overflow: hidden;
     }
 
     .kf-statusbar.has-selection .kf-status-meta {
-      max-width: 68%;
+      max-width: 72%;
     }
 
     .kf-status-path {
@@ -1128,6 +1131,16 @@ function injectStyles() {
 
     .kf-status-path.is-muted {
       color: var(--kf-muted);
+    }
+
+    .kf-status-meta .kf-status-path {
+      flex: 0 1 auto;
+      min-width: 14px;
+      max-width: 160px;
+      padding-left: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .kf-kind-badge {
@@ -1249,7 +1262,7 @@ function injectStyles() {
       display: inline-flex;
       align-items: center;
       gap: 4px;
-      max-width: 132px;
+      max-width: 168px;
       padding: 1px 7px;
       border-radius: 999px;
       font-family: var(--kf-font-mono);
@@ -1260,7 +1273,7 @@ function injectStyles() {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      flex: 0 1 auto;
+      flex-shrink: 0;
       min-width: 0;
       border: 1px solid var(--kf-emerald-border);
       background: var(--kf-emerald-bg);
