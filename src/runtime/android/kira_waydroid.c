@@ -17,6 +17,14 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_waydroid_module
+ *   requires:   non-NULL profile/container config and validated app_id.
+ *   ensures:    enforces PrivacySandbox WorkProfile UID/NS isolation.
+ *   terminates: bounded configuration/IPC check.
+ *   effects:    none on dry-run; isolated profile state mutation.
+ */
+
 /* -------------------------------------------------------------------------
  * Internal pure-C11 helpers (strict ASCII, no locale-dependent ctype)
  * ------------------------------------------------------------------------- */

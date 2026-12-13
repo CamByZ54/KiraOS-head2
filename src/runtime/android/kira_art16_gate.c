@@ -9,6 +9,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_art16_gate_module
+ *   requires:   non-NULL ELF/APK buffer and len >= ELF header size.
+ *   ensures:    verifies 16 KiB page alignment (p_align >= 16384) and RELRO bounds.
+ *   terminates: bounded by program header count.
+ *   effects:    writes output gate result only.
+ */
+
 /* Clean-room ELF64 constants (no <elf.h> dependency) */
 #define KIRA_ELF64_HDR_SIZE    64U
 #define KIRA_ELF64_PHDR_MIN    56U

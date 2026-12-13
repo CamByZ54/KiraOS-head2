@@ -4,6 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: kira_android_selinux_module
+ *   requires:   non-NULL security context string.
+ *   ensures:    validates SELinux domain/type labels without control-byte smuggling.
+ *   terminates: linear scan of bounded context string.
+ *   effects:    none (pure validation).
+ */
+
 /* ---- Internal helpers ---- */
 
 static bool is_ident_start(char c) {

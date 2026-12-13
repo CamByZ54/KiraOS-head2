@@ -11,6 +11,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_apk_module
+ *   requires:   non-NULL APK buffer/path and valid bounds.
+ *   ensures:    parses ZIP/APK manifest headers with overflow-safe central-dir checks.
+ *   terminates: bounded by ZIP entry count.
+ *   effects:    writes parsed APK info struct only.
+ */
+
 /* ZIP structure signatures (little-endian) */
 #define ZIP_SIG_LFH  0x04034b50u
 #define ZIP_SIG_CDFH 0x02014b50u

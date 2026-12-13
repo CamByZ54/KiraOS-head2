@@ -3,6 +3,14 @@
 #include <string.h>
 
 /*
+ * Contract: kira_elf_ldso_module
+ *   requires:   non-NULL ELF dynamic/DT_RELR tables and bounded sizes.
+ *   ensures:    validates DT_RELR/PT_INTERP/rpath without traversal or overflow.
+ *   terminates: bounded by dynamic entry count.
+ *   effects:    writes loader plan struct only.
+ */
+
+/*
  * KiraOS v3.0.0 Dynamic Linker (ld-kira.so)
  * Shared-Library Search Path, SONAME DAG & Symbol Interposition Resolver.
  */
