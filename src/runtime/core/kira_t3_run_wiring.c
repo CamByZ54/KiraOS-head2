@@ -20,12 +20,14 @@
 #include "kira_obj_table.h"
 #include "kira_proto_vm.h"
 #include "kira_rundown.h"
+#include "kira_reg.h"
 
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 /* Wave 39 Team 3 selftests declared extern to avoid parallel header races. */
 extern int kira_art16_selftest(void);      /* include/kira_art16_gate.h */
@@ -300,6 +302,190 @@ static int kira_w37_smoke_rundown(void) {
     return 0;
 }
 
+
+_Static_assert(sizeof(kira_usn_event_t) == 64u, "kira_usn_event_t must be 64 bytes (64/page)");
+
+int kira_btree_promote_nonresident(kira_btree_node_t *node, uint64_t next_xid) {
+    if (!node) return -1;
+    node->snap_xid = next_xid;
+    node->cow_refcnt += 1u;
+    node->is_nonresident = true;
+    return 0;
+}
+
+int kira_usn_emit_event(kira_usn_event_t *ring, uint32_t cap, uint32_t *head,
+                        kira_fid128_t fid, uint64_t xid, uint64_t epoch,
+                        uint32_t reason, uint32_t verity_prefix) {
+    if (!ring || !head || cap == 0u || (cap & (cap - 1u)) != 0u) return -1;
+    uint32_t idx = (*head) & (cap - 1u);
+    ring[idx].fid = fid;
+    ring[idx].snap_xid = xid;
+    ring[idx].journal_epoch = epoch;
+    ring[idx].usn = (uint64_t)(*head) + 1ULL;
+    ring[idx].reason_flags = reason;
+    ring[idx].verity_prefix = verity_prefix;
+    memset(ring[idx].reserved, 0, sizeof(ring[idx].reserved));
+    (*head)++;
+    return 0;
+}
+
+int kira_omnibtree_selftest(void) {
+    kira_btree_node_t node;
+    memset(&node, 0, sizeof(node));
+    node.inline_count = 4u;
+    if (kira_btree_promote_nonresident(&node, 42ULL) != 0 || !node.is_nonresident || node.cow_refcnt != 1u) {
+        return -1;
+    }
+    kira_usn_event_t ring[64];
+    memset(ring, 0, sizeof(ring));
+    uint32_t head = 0u;
+    kira_fid128_t fid = { 0x1111ULL, 0x2222ULL };
+    if (kira_usn_emit_event(ring, 64u, &head, fid, 42ULL, 1ULL, 0x10u, 0xDEADBEEFu) != 0 ||
+        head != 1u || ring[0].usn != 1ULL || sizeof(ring) != 4096u) {
+        return -2;
+    }
+    return 0;
+}
+
+static uint64_t kira_cap_compute_mac(uint64_t secret, uint64_t ns_hash, uint64_t code_hash,
+                                     uint32_t cap_mask, uint32_t epoch, bool shadow) {
+    uint64_t h = secret ^ (ns_hash * 0x9E3779B97F4A7C15ULL) ^ (code_hash * 0xBF58476D1CE4E5B9ULL);
+    h ^= ((uint64_t)cap_mask << 32) | (uint64_t)epoch | (shadow ? (1ULL << 63) : 0ULL);
+    h ^= (h >> 30);
+    h *= 0x94D049BB133111EBULL;
+    return h ^ (h >> 31);
+}
+
+void kira_cap_vault_init(kira_cap_vault_t *v, uint64_t master_secret) {
+    if (!v) return;
+    memset(v, 0, sizeof(*v));
+    v->master_secret = master_secret ? master_secret : 0x5A5AA5A512345678ULL;
+    v->current_epoch = 1u;
+}
+
+int kira_cap_issue(const kira_cap_vault_t *v, uint64_t ns_hash, uint64_t code_hash,
+                   uint32_t cap_mask, bool shadow_admin, kira_cap_token_t *out_tok) {
+    if (!v || !out_tok || ns_hash == 0u || code_hash == 0u) return -1;
+    out_tok->caller_ns_hash = ns_hash;
+    out_tok->code_sig_hash = code_hash;
+    out_tok->cap_mask = cap_mask;
+    out_tok->epoch = v->current_epoch;
+    out_tok->is_shadow_admin = shadow_admin;
+    out_tok->mac_tag = kira_cap_compute_mac(v->master_secret, ns_hash, code_hash,
+                                            cap_mask, v->current_epoch, shadow_admin);
+    return 0;
+}
+
+int kira_shadow_elevate(kira_cap_vault_t *v, uint64_t ns_hash, uint64_t code_hash,
+                        uint32_t cap_mask, kira_cap_token_t *out_tok) {
+    if (!v || v->locked_out) return -1;
+    v->current_epoch++;
+    return kira_cap_issue(v, ns_hash, code_hash, cap_mask, true, out_tok);
+}
+
+int kira_vault_use(kira_cap_vault_t *v, const kira_cap_token_t *tok, uint32_t required_cap) {
+    if (!v || !tok || v->locked_out) return -1;
+    uint64_t expected = kira_cap_compute_mac(v->master_secret, tok->caller_ns_hash, tok->code_sig_hash,
+                                             tok->cap_mask, tok->epoch, tok->is_shadow_admin);
+    /* Constant-time MAC compare */
+    uint64_t diff = expected ^ tok->mac_tag;
+    if (diff != 0ULL || tok->epoch != v->current_epoch || (tok->cap_mask & required_cap) != required_cap) {
+        v->failed_attempts++;
+        if (v->failed_attempts >= KIRA_CAP_MAX_RETRIES) {
+            v->locked_out = true;
+        }
+        return -2;
+    }
+    v->failed_attempts = 0u;
+    return 0;
+}
+
+int kira_cap_vault_selftest(void) {
+    kira_cap_vault_t v;
+    kira_cap_vault_init(&v, 0xCAFEBABE00112233ULL);
+    kira_cap_token_t tok;
+    if (kira_shadow_elevate(&v, 0x1001ULL, 0x2002ULL, 0x0Fu, &tok) != 0) return -1;
+    if (kira_vault_use(&v, &tok, 0x03u) != 0) return -2;
+    /* Tamper cap_mask (amplification attempt) and trigger 5-retry lockout */
+    kira_cap_token_t forged = tok;
+    forged.cap_mask = 0xFFu;
+    for (uint32_t i = 0u; i < KIRA_CAP_MAX_RETRIES; ++i) {
+        if (kira_vault_use(&v, &forged, 0x01u) == 0) return -3;
+    }
+    if (!v.locked_out || kira_vault_use(&v, &tok, 0x01u) == 0) return -4;
+    return 0;
+}
+
+void kira_ringpty_init(kira_ringpty_ctx_t *ctx) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    for (uint32_t i = 0u; i < KIRA_JFN_SLOTS; ++i) {
+        ctx->jfn[i].fd = (int32_t)i;
+        ctx->jfn[i].saved_fd = (int32_t)i;
+        ctx->jfn[i].gen = 1u;
+    }
+}
+
+int kira_ringpty_write(kira_ringpty_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (!ctx || (!data && len > 0u)) return -1;
+    uint32_t avail = KIRA_PTY_RING_CAP - (ctx->ring.head - ctx->ring.tail);
+    if (len > avail) return -2;
+    for (size_t i = 0u; i < len; ++i) {
+        ctx->ring.buf[(ctx->ring.head + (uint32_t)i) & (KIRA_PTY_RING_CAP - 1u)] = data[i];
+    }
+    ctx->ring.head += (uint32_t)len;
+    return 0;
+}
+
+int kira_ringpty_read(kira_ringpty_ctx_t *ctx, uint8_t *out, size_t cap, size_t *out_len) {
+    if (!ctx || !out || !out_len) return -1;
+    uint32_t used = ctx->ring.head - ctx->ring.tail;
+    size_t n = (used < cap) ? (size_t)used : cap;
+    for (size_t i = 0u; i < n; ++i) {
+        out[i] = ctx->ring.buf[(ctx->ring.tail + (uint32_t)i) & (KIRA_PTY_RING_CAP - 1u)];
+    }
+    ctx->ring.tail += (uint32_t)n;
+    *out_len = n;
+    return 0;
+}
+
+int kira_bridge_swap_jfn(kira_ringpty_ctx_t *ctx, uint32_t slot, int32_t new_fd) {
+    if (!ctx || slot >= KIRA_JFN_SLOTS || new_fd < 0) return -1;
+    ctx->jfn[slot].saved_fd = ctx->jfn[slot].fd;
+    ctx->jfn[slot].fd = new_fd;
+    ctx->jfn[slot].swapped = true;
+    ctx->jfn[slot].gen++;
+    return 0;
+}
+
+void kira_bridge_unwind(kira_ringpty_ctx_t *ctx) {
+    if (!ctx) return;
+    for (uint32_t i = 0u; i < KIRA_JFN_SLOTS; ++i) {
+        if (ctx->jfn[i].swapped) {
+            ctx->jfn[i].fd = ctx->jfn[i].saved_fd;
+            ctx->jfn[i].swapped = false;
+            ctx->jfn[i].gen++;
+        }
+    }
+}
+
+int kira_ringpty_selftest(void) {
+    kira_ringpty_ctx_t ctx;
+    kira_ringpty_init(&ctx);
+    const uint8_t msg[4] = { 'K', 'I', 'R', 'A' };
+    uint8_t out[4] = { 0 };
+    size_t n = 0u;
+    if (kira_ringpty_write(&ctx, msg, sizeof(msg)) != 0 ||
+        kira_ringpty_read(&ctx, out, sizeof(out), &n) != 0 ||
+        n != 4u || memcmp(out, msg, 4u) != 0) {
+        return -1;
+    }
+    if (kira_bridge_swap_jfn(&ctx, 1u, 99) != 0 || ctx.jfn[1].fd != 99) return -2;
+    kira_bridge_unwind(&ctx);
+    if (ctx.jfn[1].fd != 1 || ctx.jfn[1].swapped) return -3;
+    return 0;
+}
+
 int kira_run_w39_selftest(void) {
     int rc = kira_art16_selftest();
     if (rc != 0) {
@@ -383,6 +569,10 @@ int kira_run_w39_selftest(void) {
     if (kira_apk_verify_selftest() != 0) { return -97; }
     if (kira_elf_wx_selftest() != 0) { return -98; }
     if (kira_pwa_origin_selftest() != 0) { return -99; }
+    if (kira_sealed_hive_selftest() != 0) { return -106; }
+    if (kira_omnibtree_selftest() != 0) { return -107; }
+    if (kira_cap_vault_selftest() != 0) { return -108; }
+    if (kira_ringpty_selftest() != 0) { return -109; }
 
     printf("[kira-run] W37+W39-T3 WIRING PASS "
            "(art16=ok trie_bind=ok mesh_icb=ok scene_fsm=ok mach_guard=ok "

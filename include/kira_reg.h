@@ -120,6 +120,37 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path);
 /* Error description */
 const char *kira_reg_strerror(int code);
 
+/* Transacted offset-only Sealed KV Hive (0 B static .bss) */
+#define KIRA_HIVE_ARENA_BYTES 4096u
+#define KIRA_HIVE_MAX_CELLS   64u
+
+typedef struct {
+    uint64_t epoch;
+    uint32_t used_bytes;
+    uint32_t crc32c;
+} kira_hive_super_t;
+
+typedef struct {
+    uint32_t offset;
+    uint32_t len;
+    uint32_t serial;
+    uint32_t key_hash;
+} kira_hive_cell_t;
+
+typedef struct {
+    kira_hive_super_t super[2];
+    kira_hive_cell_t  cells[KIRA_HIVE_MAX_CELLS];
+    uint8_t           arena[KIRA_HIVE_ARENA_BYTES];
+    uint32_t          cell_count;
+    uint32_t          active_super;
+} kira_hive_kv_t;
+
+uint32_t kira_hive_crc32c(const void *data, size_t len);
+void kira_hive_init(kira_hive_kv_t *hive);
+int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len);
+int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *out_buf, uint32_t cap, uint32_t *out_len);
+int kira_sealed_hive_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif
