@@ -101,15 +101,11 @@ static bool kira_ll_is_symlink_path(const char *norm_path) {
  *   terminates: constant time.
  *   effects:    none (pure).
  */
-static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
+static bool kira_ll_ruleset_is_well_formed_header(const kira_ll_ruleset_t *rs) {
     if (rs == NULL || !rs->valid) {
         return false;
     }
     if (rs->abi_version < KIRA_LL_ABI_MIN || rs->abi_version > KIRA_LL_ABI_MAX) {
-        return false;
-    }
-    if (rs->path_rule_count > KIRA_LL_MAX_PATH_RULES ||
-        rs->net_rule_count > KIRA_LL_MAX_NET_RULES) {
         return false;
     }
     if ((rs->handled_fs & ~kira_ll_abi_fs_mask(rs->abi_version)) != 0ULL) {
@@ -119,6 +115,17 @@ static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
         return false;
     }
     if ((rs->scoped & ~kira_ll_abi_scope_mask(rs->abi_version)) != 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
+    if (!kira_ll_ruleset_is_well_formed_header(rs)) {
+        return false;
+    }
+    if (rs->path_rule_count > KIRA_LL_MAX_PATH_RULES ||
+        rs->net_rule_count > KIRA_LL_MAX_NET_RULES) {
         return false;
     }
     return true;
@@ -610,7 +617,7 @@ int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) 
 kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
                                       const char *target_path,
                                       uint64_t req_rights) {
-    if (!kira_ll_ruleset_is_well_formed(rs) || target_path == NULL || req_rights == 0ULL) {
+    if (!kira_ll_ruleset_is_well_formed_header(rs) || target_path == NULL || req_rights == 0ULL) {
         return KIRA_LL_DENY_INVALID;
     }
 
@@ -661,7 +668,7 @@ kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
 kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
                                      uint16_t port,
                                      uint64_t req_rights) {
-    if (!kira_ll_ruleset_is_well_formed(rs) || req_rights == 0ULL) {
+    if (!kira_ll_ruleset_is_well_formed_header(rs) || req_rights == 0ULL) {
         return KIRA_LL_DENY_INVALID;
     }
 
@@ -1383,7 +1390,7 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
         while (probe_len > 0U) {
             if (realpath(probe, resolved) != NULL) {
                 size_t res_len = strlen(resolved);
-                if (res_len == 1U && resolved[0] == '/') {
+                if (probe_len > 1U && res_len == 1U && resolved[0] == '/') {
                     return -1;
                 }
                 for (size_t i = 0U; i < blocked_count; ++i) {
