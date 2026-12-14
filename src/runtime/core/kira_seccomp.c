@@ -34,6 +34,13 @@
  * Internal helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns true iff host byte order is little-endian
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static bool host_is_little_endian(void) {
     const uint16_t probe = 1U;
     uint8_t bytes[2];
@@ -41,18 +48,39 @@ static bool host_is_little_endian(void) {
     return bytes[0] == 1U;
 }
 
+/*
+ * Contract:
+ *   requires:   arg_index < KIRA_SECCOMP_MAX_ARGS_COUNT
+ *   ensures:    returns byte offset of low 32 bits of seccomp_data.args[arg_index]
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static uint32_t arg_lo_offset(uint8_t arg_index) {
     uint32_t base = (uint32_t)offsetof(struct seccomp_data, args)
                     + (uint32_t)arg_index * 8U;
     return host_is_little_endian() ? base : (base + 4U);
 }
 
+/*
+ * Contract:
+ *   requires:   arg_index < KIRA_SECCOMP_MAX_ARGS_COUNT
+ *   ensures:    returns byte offset of high 32 bits of seccomp_data.args[arg_index]
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static uint32_t arg_hi_offset(uint8_t arg_index) {
     uint32_t base = (uint32_t)offsetof(struct seccomp_data, args)
                     + (uint32_t)arg_index * 8U;
     return host_is_little_endian() ? (base + 4U) : base;
 }
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns true iff action.kind is known and action.data == 0 for non-ERRNO kinds
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static bool action_is_valid(kira_seccomp_action_t action) {
     switch (action.kind) {
         case KIRA_SECCOMP_ACT_KILL:
@@ -68,6 +96,13 @@ static bool action_is_valid(kira_seccomp_action_t action) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   cmp == NULL or points to readable kira_seccomp_arg_cmp_t
+ *   ensures:    returns true iff cmp != NULL, arg_index < 6, and op is a valid comparison kind
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static bool cmp_is_valid(const kira_seccomp_arg_cmp_t *cmp) {
     if (cmp == NULL) {
         return false;
@@ -85,6 +120,13 @@ static bool cmp_is_valid(const kira_seccomp_arg_cmp_t *cmp) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   a and b are NULL or NUL-terminated strings
+ *   ensures:    returns true iff a != NULL, b != NULL, and a equals b ASCII case-insensitively
+ *   terminates: always (O(min(strlen(a), strlen(b))))
+ *   effects:    none (pure)
+ */
 static bool ascii_ieq(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return false;
@@ -99,6 +141,13 @@ static bool ascii_ieq(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract:
+ *   requires:   a == NULL or readable for a_len bytes; b == NULL or NUL-terminated
+ *   ensures:    returns true iff a != NULL, b != NULL, strlen(b) == a_len, and ASCII case-insensitive match
+ *   terminates: always (O(a_len))
+ *   effects:    none (pure)
+ */
 static bool ascii_ieq_n(const char *a, size_t a_len, const char *b) {
     size_t i = 0U;
     if (a == NULL || b == NULL) {
@@ -230,6 +279,13 @@ static const syscall_entry_t k_x86_64_syscalls[] = {
     { "clone3",        435 }
 };
 
+/*
+ * Contract:
+ *   requires:   name == NULL or NUL-terminated string
+ *   ensures:    returns non-negative x86_64 syscall number on exact match, or -1 if unknown/NULL
+ *   terminates: always (bounded by k_x86_64_syscalls table size)
+ *   effects:    none (pure)
+ */
 int32_t kira_seccomp_syscall_nr_x86_64(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return -1;
@@ -243,6 +299,13 @@ int32_t kira_seccomp_syscall_nr_x86_64(const char *name) {
     return -1;
 }
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns static NUL-terminated syscall name for nr, or NULL if not in table
+ *   terminates: always (bounded by k_x86_64_syscalls table size)
+ *   effects:    none (pure)
+ */
 const char *kira_seccomp_syscall_name_x86_64(int32_t nr) {
     const size_t count = sizeof(k_x86_64_syscalls) / sizeof(k_x86_64_syscalls[0]);
     for (size_t i = 0U; i < count; ++i) {
@@ -257,6 +320,13 @@ const char *kira_seccomp_syscall_name_x86_64(int32_t nr) {
  * Action conversion & Policy construction
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns valid SECCOMP_RET_* encoding; defaults to SECCOMP_RET_KILL_PROCESS on invalid kind
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 uint32_t kira_seccomp_action_to_ret(kira_seccomp_action_t action) {
     switch (action.kind) {
         case KIRA_SECCOMP_ACT_KILL:
@@ -276,6 +346,13 @@ uint32_t kira_seccomp_action_to_ret(kira_seccomp_action_t action) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   policy == NULL or points to writable kira_seccomp_policy_t
+ *   ensures:    on KIRA_SECCOMP_OK, policy is zeroed, arch defaults to AUDIT_ARCH_X86_64 if 0, rule_count == 0
+ *   terminates: always (O(1))
+ *   effects:    writes *policy on success
+ */
 int kira_seccomp_policy_init(kira_seccomp_policy_t *policy,
                              uint32_t arch,
                              kira_seccomp_action_t default_action) {
@@ -293,6 +370,13 @@ int kira_seccomp_policy_init(kira_seccomp_policy_t *policy,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   policy == NULL or points to initialized kira_seccomp_policy_t
+ *   ensures:    on KIRA_SECCOMP_OK, policy->arch_mismatch_action == action
+ *   terminates: always (O(1))
+ *   effects:    writes policy->arch_mismatch_action on success
+ */
 int kira_seccomp_policy_set_arch_action(kira_seccomp_policy_t *policy,
                                         kira_seccomp_action_t action) {
     if (policy == NULL) {
@@ -305,6 +389,13 @@ int kira_seccomp_policy_set_arch_action(kira_seccomp_policy_t *policy,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   policy == NULL or valid policy; cmp_count == 0 or cmps[0..cmp_count-1] readable
+ *   ensures:    validates inputs and appends rule if capacity and uniqueness constraints hold
+ *   terminates: always (bounded by KIRA_SECCOMP_MAX_RULES + KIRA_SECCOMP_MAX_ARG_CMPS)
+ *   effects:    appends to policy->rules and increments policy->rule_count on KIRA_SECCOMP_OK
+ */
 int kira_seccomp_policy_add_rule_args(kira_seccomp_policy_t *policy,
                                       int32_t syscall_nr,
                                       kira_seccomp_action_t action,
@@ -355,6 +446,13 @@ int kira_seccomp_policy_add_rule_args(kira_seccomp_policy_t *policy,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   policy == NULL or valid policy
+ *   ensures:    equivalent to kira_seccomp_policy_add_rule_args(policy, syscall_nr, action, NULL, 0U)
+ *   terminates: always (bounded by KIRA_SECCOMP_MAX_RULES)
+ *   effects:    appends unconditional rule to *policy on KIRA_SECCOMP_OK
+ */
 int kira_seccomp_policy_add_rule(kira_seccomp_policy_t *policy,
                                  int32_t syscall_nr,
                                  kira_seccomp_action_t action) {
@@ -365,6 +463,13 @@ int kira_seccomp_policy_add_rule(kira_seccomp_policy_t *policy,
  * Declarative text policy parser
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   tok == NULL or NUL-terminated; out == NULL or writable uint32_t
+ *   ensures:    on true, *out holds parsed unsigned 32-bit integer (no sign/whitespace/overflow)
+ *   terminates: always (O(strlen(tok)))
+ *   effects:    reads/clears errno; writes *out on true
+ */
 static bool parse_u32_token(const char *tok, uint32_t *out) {
     if (tok == NULL || out == NULL || tok[0] == '\0' ||
         isspace((unsigned char)tok[0]) || tok[0] == '-' || tok[0] == '+') {
@@ -381,6 +486,13 @@ static bool parse_u32_token(const char *tok, uint32_t *out) {
     return true;
 }
 
+/*
+ * Contract:
+ *   requires:   tok == NULL or NUL-terminated; out == NULL or writable kira_seccomp_action_t
+ *   ensures:    on true, *out holds valid parsed seccomp action
+ *   terminates: always (O(strlen(tok)))
+ *   effects:    writes *out on true (may set errno via parse_u32_token)
+ */
 static bool parse_action_token(const char *tok, kira_seccomp_action_t *out) {
     if (tok == NULL || out == NULL) {
         return false;
@@ -425,6 +537,13 @@ static bool parse_action_token(const char *tok, kira_seccomp_action_t *out) {
     return false;
 }
 
+/*
+ * Contract:
+ *   requires:   tok == NULL or NUL-terminated; nr_out == NULL or writable int32_t
+ *   ensures:    on true, *nr_out >= 0 holds parsed numeric or x86_64 named syscall number
+ *   terminates: always (O(strlen(tok)) + table lookup)
+ *   effects:    writes *nr_out on true
+ */
 static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
     if (tok == NULL || tok[0] == '\0' || nr_out == NULL) {
         return false;
@@ -445,6 +564,13 @@ static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
     return true;
 }
 
+/*
+ * Contract:
+ *   requires:   policy and text are NULL or valid pointers; err_line_out == NULL or writable size_t
+ *   ensures:    *policy is updated atomically only on KIRA_SECCOMP_OK; on error *err_line_out is 1-based line
+ *   terminates: always (O(strlen(text)))
+ *   effects:    writes *policy on success or *err_line_out on parse/rule error
+ */
 int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
                               const char *text,
                               size_t *err_line_out) {
@@ -589,6 +715,13 @@ typedef struct {
     int                 err;
 } bpf_emitter_t;
 
+/*
+ * Contract:
+ *   requires:   em != NULL; em->buf valid for em->cap elements if em->err == KIRA_SECCOMP_OK
+ *   ensures:    appends 1 sock_filter if within cap and BPF_MAXINSNS, else records error in em->err
+ *   terminates: always (O(1))
+ *   effects:    writes em->buf[em->len], increments em->len, or sets em->err
+ */
 static void emit_insn(bpf_emitter_t *em, uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
     if (em->err != KIRA_SECCOMP_OK) {
         return;
@@ -608,14 +741,35 @@ static void emit_insn(bpf_emitter_t *em, uint16_t code, uint8_t jt, uint8_t jf, 
     em->len++;
 }
 
+/*
+ * Contract:
+ *   requires:   em != NULL
+ *   ensures:    emits non-branching instruction with jt=0, jf=0
+ *   terminates: always (O(1))
+ *   effects:    delegates to emit_insn
+ */
 static void emit_stmt(bpf_emitter_t *em, uint16_t code, uint32_t k) {
     emit_insn(em, code, 0U, 0U, k);
 }
 
+/*
+ * Contract:
+ *   requires:   em != NULL
+ *   ensures:    emits jump instruction with offsets jt and jf
+ *   terminates: always (O(1))
+ *   effects:    delegates to emit_insn
+ */
 static void emit_jump(bpf_emitter_t *em, uint16_t code, uint32_t k, uint8_t jt, uint8_t jf) {
     emit_insn(em, code, jt, jf, k);
 }
 
+/*
+ * Contract:
+ *   requires:   cmp != NULL
+ *   ensures:    returns exact cBPF instruction count emitted for cmp->op (4, 6, or 0)
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 static size_t cmp_insn_count(const kira_seccomp_arg_cmp_t *cmp) {
     switch (cmp->op) {
         case KIRA_SECCOMP_CMP_EQ:
@@ -628,6 +782,13 @@ static size_t cmp_insn_count(const kira_seccomp_arg_cmp_t *cmp) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   policy, out_insns[0..out_cap-1], and out_len are valid or NULL-checked
+ *   ensures:    on KIRA_SECCOMP_OK, *out_len <= out_cap and out_insns[0..*out_len-1] passes kira_seccomp_verify
+ *   terminates: always (bounded by policy->rule_count <= KIRA_SECCOMP_MAX_RULES)
+ *   effects:    writes out_insns[0..*out_len-1] and *out_len on success
+ */
 int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
                          struct sock_filter *out_insns,
                          size_t out_cap,
@@ -774,6 +935,13 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   policy, insn_buf[0..insn_cap-1], and prog_out are valid or NULL-checked
+ *   ensures:    on KIRA_SECCOMP_OK, prog_out->len <= USHRT_MAX and prog_out->filter == insn_buf
+ *   terminates: always (bounded by kira_seccomp_compile)
+ *   effects:    writes insn_buf and *prog_out on success
+ */
 int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
                                struct sock_filter *insn_buf,
                                size_t insn_cap,
@@ -798,6 +966,13 @@ int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
  * Static Linux seccomp-BPF verifier
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   insns == NULL or readable for len struct sock_filter entries; err_pc_out == NULL or writable
+ *   ensures:    returns KIRA_SECCOMP_OK iff 1 <= len <= BPF_MAXINSNS, all opcodes/offsets/jumps valid, terminal RET
+ *   terminates: always (single pass of len iterations)
+ *   effects:    writes *err_pc_out on verification failure if non-NULL
+ */
 int kira_seccomp_verify(const struct sock_filter *insns,
                         size_t len,
                         size_t *err_pc_out) {
@@ -929,6 +1104,13 @@ int kira_seccomp_verify(const struct sock_filter *insns,
  * Built-in software classic BPF interpreter
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   insns[0..len-1], data, and ret_out valid or NULL-checked; steps_out == NULL or writable
+ *   ensures:    on KIRA_SECCOMP_OK, *ret_out holds BPF return value and *steps_out (if non-NULL) holds step count
+ *   terminates: always (pc strictly advances >= 1 per step, bounded by len <= BPF_MAXINSNS)
+ *   effects:    writes *ret_out and optionally *steps_out on success
+ */
 int kira_seccomp_eval(const struct sock_filter *insns,
                       size_t len,
                       const struct seccomp_data *data,
@@ -1107,6 +1289,13 @@ int kira_seccomp_eval(const struct sock_filter *insns,
  * Disassembler & error strings
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   buf != NULL and cap > 0
+ *   ensures:    buf holds NUL-terminated human-readable representation of SECCOMP_RET_* ret
+ *   terminates: always (O(1))
+ *   effects:    writes buf[0..cap-1]
+ */
 static void format_seccomp_ret(uint32_t ret, char *buf, size_t cap) {
     const uint32_t act = ret & SECCOMP_RET_ACTION_FULL;
     const uint32_t data = ret & SECCOMP_RET_DATA;
@@ -1129,6 +1318,13 @@ static void format_seccomp_ret(uint32_t ret, char *buf, size_t cap) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   insns[0..len-1] readable and out_buf[0..out_cap-1] writable (or NULL-checked)
+ *   ensures:    on KIRA_SECCOMP_OK, out_buf holds NUL-terminated disassembly of all len instructions
+ *   terminates: always (bounded by len)
+ *   effects:    writes out_buf[0..out_cap-1]
+ */
 int kira_seccomp_disasm(const struct sock_filter *insns,
                         size_t len,
                         char *out_buf,
@@ -1183,6 +1379,13 @@ int kira_seccomp_disasm(const struct sock_filter *insns,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns non-NULL static NUL-terminated description for err
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 const char *kira_seccomp_strerror(int err) {
     switch (err) {
         case KIRA_SECCOMP_OK:                  return "OK";
@@ -1204,6 +1407,13 @@ const char *kira_seccomp_strerror(int err) {
  * RFC-W26-T3 Q1: madvise(2) args[2] policy evaluator & BPF filter builder
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns SECCOMP_RET_ALLOW for {0, 4, 8, 10, 102, 103}, else SECCOMP_RET_KILL_PROCESS
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 uint32_t kira_seccomp_eval_madvise_arg(uint64_t advice) {
     switch (advice) {
         case 0ULL:   /* MADV_NORMAL */
@@ -1218,6 +1428,13 @@ uint32_t kira_seccomp_eval_madvise_arg(uint64_t advice) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   out_insns holds at least max_insns struct sock_filter entries; out_count != NULL
+ *   ensures:    on KIRA_SECCOMP_OK, emits 16 verified cBPF instructions and writes *out_count == 16
+ *   terminates: always (O(1))
+ *   effects:    writes out_insns and *out_count on success
+ */
 int kira_seccomp_build_madvise_bpf(void *out_insns,
                                    size_t max_insns,
                                    size_t *out_count) {
@@ -1285,9 +1502,96 @@ int kira_seccomp_build_madvise_bpf(void *out_insns,
  * RFC-W27-T3 K1: io_uring -ENOSYS vs CVE Filter profile reconciliation
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract:
+ *   requires:   profile == NULL or NUL-terminated string
+ *   ensures:    returns KIRA_URING_POLICY_CVE_FILTER iff profile is "gaming" (case-insensitive), else ENOSYS
+ *   terminates: always (O(strlen(profile)))
+ *   effects:    none (pure)
+ */
 kira_uring_policy_t kira_seccomp_uring_policy_for_profile(const char *profile) {
     if (profile != NULL && ascii_ieq(profile, "gaming")) {
         return KIRA_URING_POLICY_CVE_FILTER;
     }
     return KIRA_URING_POLICY_ENOSYS;
+}
+
+/* -------------------------------------------------------------------------
+ * 0-float INT8 syscall-anomaly risk scorer
+ * ------------------------------------------------------------------------- */
+
+int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data);
+
+/*
+ * Contract:
+ *   requires:   data == NULL or points to readable struct seccomp_data
+ *   ensures:    returns bounded INT8 risk score in [0, 127] (127 on NULL/fail-closed)
+ *   terminates: always (O(1) + table lookup)
+ *   effects:    none (pure, 0-float, 0 static .bss)
+ */
+int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
+    if (data == NULL) {
+        return 127;
+    }
+
+    int32_t score = 0;
+
+    if (data->arch != (uint32_t)AUDIT_ARCH_X86_64) {
+        score += 60;
+    }
+
+    if (data->nr < 0 || ((uint32_t)data->nr & (uint32_t)__X32_SYSCALL_BIT) != 0U) {
+        score += 50;
+    }
+
+    const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
+    switch (nr) {
+        case 101: /* ptrace */
+        case 165: /* mount */
+        case 166: /* umount2 */
+        case 169: /* reboot */
+        case 317: /* seccomp */
+        case 321: /* bpf */
+            score += 45;
+            break;
+        case 59:  /* execve */
+        case 319: /* memfd_create */
+        case 322: /* execveat */
+            score += 35;
+            break;
+        case 10:  /* mprotect */
+        case 56:  /* clone */
+        case 57:  /* fork */
+        case 58:  /* vfork */
+        case 157: /* prctl */
+        case 158: /* arch_prctl */
+        case 435: /* clone3 */
+            score += 20;
+            break;
+        case 28:  /* madvise */
+            if (kira_seccomp_eval_madvise_arg(data->args[2]) != SECCOMP_RET_ALLOW) {
+                score += 40;
+            }
+            break;
+        case 41:  /* socket */
+        case 42:  /* connect */
+        case 43:  /* accept */
+        case 49:  /* bind */
+        case 288: /* accept4 */
+            score += 10;
+            break;
+        default:
+            if (data->arch == (uint32_t)AUDIT_ARCH_X86_64 &&
+                kira_seccomp_syscall_name_x86_64(nr) == NULL) {
+                score += 25;
+            }
+            break;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
 }

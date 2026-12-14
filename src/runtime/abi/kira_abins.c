@@ -7,7 +7,32 @@
  * Pure ISO C11, 0 B static .bss, zero heap allocation, zero libm, fail-closed.
  */
 
+#define ABINS_PATH_MAX 4096u
+
+_Static_assert(KIRA_ABINS_MAX_NS <= 32u,
+               "KIRA_ABINS_MAX_NS must fit in 32-bit ns_present_mask/allow_mask");
+_Static_assert(KIRA_ABINS_MAX_LIBS > 0u &&
+                   (KIRA_ABINS_MAX_LIBS & (KIRA_ABINS_MAX_LIBS - 1u)) == 0u,
+               "KIRA_ABINS_MAX_LIBS must be a power of two for open-address masking");
+_Static_assert(KIRA_ABINS_NAME_MAX >= 2u,
+               "KIRA_ABINS_NAME_MAX must accommodate at least 1 char + NUL");
+_Static_assert(KIRA_ABINS_SHA256_PREFIX_LEN == 8u,
+               "KIRA_ABINS_SHA256_PREFIX_LEN must be 8 bytes");
+_Static_assert(sizeof(kira_abins_ctx_t) < 65536u,
+               "kira_abins_ctx_t must stay well below 64 KiB stack frame limit");
+
+static inline bool abins_ptr_is_aligned(const void *ptr, size_t align) {
+    if (ptr == NULL || align == 0u || (align & (align - 1u)) != 0u) {
+        return false;
+    }
+    return (((uintptr_t)ptr) & (uintptr_t)(align - 1u)) == 0u;
+}
+
 static inline uint64_t abins_rotl64(uint64_t x, unsigned int b) {
+    b &= 63u;
+    if (b == 0u) {
+        return x;
+    }
     return (x << b) | (x >> (64u - b));
 }
 
@@ -40,6 +65,13 @@ static inline uint64_t abins_load64_le(const uint8_t *p) {
         (v2) = abins_rotl64((v2), 32u);      \
     } while (0)
 
+/*
+ * Contract: kira_abins_siphash24
+ *   requires:   key != NULL (16 readable bytes); if len > 0, data != NULL (len readable bytes).
+ *   ensures:    returns 64-bit SipHash-2-4 PRF tag, or 0 on NULL key / invalid (NULL, len > 0).
+ *   terminates: always, in O(len / 8 + 1) iterations.
+ *   effects:    pure; no memory mutation, no heap allocation, no static state.
+ */
 uint64_t kira_abins_siphash24(const uint8_t *data, size_t len, const uint8_t key[16]) {
     if (key == NULL) {
         return 0u;
@@ -86,6 +118,13 @@ uint64_t kira_abins_siphash24(const uint8_t *data, size_t len, const uint8_t key
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
+/*
+ * Contract: abins_bounded_strlen
+ *   requires:   s is NULL or points to at least min(strlen(s) + 1, max_len) readable bytes.
+ *   ensures:    returns min(strlen(s), max_len), or max_len if s == NULL.
+ *   terminates: always, in at most max_len iterations.
+ *   effects:    pure; read-only scan.
+ */
 static size_t abins_bounded_strlen(const char *s, size_t max_len) {
     if (s == NULL) {
         return max_len;
@@ -98,7 +137,7 @@ static size_t abins_bounded_strlen(const char *s, size_t max_len) {
 }
 
 static bool abins_env_matches_var(const char *entry, const char *var, size_t var_len) {
-    if (entry == NULL) {
+    if (entry == NULL || var == NULL) {
         return false;
     }
     for (size_t i = 0u; i < var_len; ++i) {
@@ -109,9 +148,20 @@ static bool abins_env_matches_var(const char *entry, const char *var, size_t var
     return (entry[var_len] == '=' || entry[var_len] == '\0');
 }
 
+/*
+ * Contract: abins_env_is_clean
+ *   requires:   envp is NULL, or an aligned array of at most KIRA_ABINS_MAX_ENV_SCAN C-strings.
+ *   ensures:    returns true iff envp is NULL or aligned with env_count <= KIRA_ABINS_MAX_ENV_SCAN
+ *               and contains neither LD_PRELOAD nor DYLD_INSERT_LIBRARIES.
+ *   terminates: always, in at most KIRA_ABINS_MAX_ENV_SCAN iterations.
+ *   effects:    pure; read-only scan.
+ */
 static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
     if (envp == NULL) {
         return true;
+    }
+    if (!abins_ptr_is_aligned(envp, _Alignof(const char *))) {
+        return false;
     }
     if (env_count > KIRA_ABINS_MAX_ENV_SCAN) {
         return false;
@@ -130,29 +180,43 @@ static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
     return true;
 }
 
+/*
+ * Contract: abins_path_is_confined
+ *   requires:   path is NULL or a readable NUL-terminated string.
+ *   ensures:    returns true iff path is non-NULL, absolute (starts with '/'),
+ *               strictly shorter than ABINS_PATH_MAX, contains no '\\' separator,
+ *               and contains no ".." traversal path segment.
+ *   terminates: always, in at most ABINS_PATH_MAX iterations.
+ *   effects:    pure; read-only scan.
+ */
 static bool abins_path_is_confined(const char *path) {
     if (path == NULL || path[0] != '/') {
         return false;
     }
 
-    const char *p = path;
-    while (*p != '\0') {
-        if (*p == '\\') {
+    size_t path_len = abins_bounded_strlen(path, ABINS_PATH_MAX);
+    if (path_len == 0u || path_len >= ABINS_PATH_MAX) {
+        return false;
+    }
+
+    size_t i = 0u;
+    while (i < path_len) {
+        if (path[i] == '\\') {
             return false;
         }
-        if (*p == '/') {
-            ++p;
+        if (path[i] == '/') {
+            ++i;
             continue;
         }
-        const char *seg_start = p;
-        while (*p != '\0' && *p != '/' && *p != '\\') {
-            ++p;
+        size_t seg_start = i;
+        while (i < path_len && path[i] != '/' && path[i] != '\\') {
+            ++i;
         }
-        if (*p == '\\') {
+        if (i < path_len && path[i] == '\\') {
             return false;
         }
-        size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.') {
+        size_t seg_len = i - seg_start;
+        if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
             return false;
         }
     }
@@ -161,6 +225,9 @@ static bool abins_path_is_confined(const char *path) {
 }
 
 static uint8_t abins_ct_diff(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (a == NULL || b == NULL) {
+        return 0xffu;
+    }
     uint8_t diff = 0u;
     for (size_t i = 0u; i < len; ++i) {
         diff |= (uint8_t)(a[i] ^ b[i]);
@@ -168,8 +235,17 @@ static uint8_t abins_ct_diff(const uint8_t *a, const uint8_t *b, size_t len) {
     return diff;
 }
 
+/*
+ * Contract: kira_abins_ctx_init
+ *   requires:   ctx is non-NULL, aligned to _Alignof(kira_abins_ctx_t), writable for sizeof(*ctx);
+ *               key is non-NULL with 16 readable bytes.
+ *   ensures:    returns KIRA_ABINS_OK with ctx zero-initialized, magic == KIRA_ABINS_MAGIC,
+ *               and sip_key == key[0..15]; returns KIRA_ABINS_ERR_INVAL on invalid/unaligned args.
+ *   terminates: always, in O(sizeof(*ctx)).
+ *   effects:    mutates *ctx only; no heap allocation, no static state.
+ */
 int kira_abins_ctx_init(kira_abins_ctx_t *ctx, const uint8_t key[16]) {
-    if (ctx == NULL || key == NULL) {
+    if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) || key == NULL) {
         return KIRA_ABINS_ERR_INVAL;
     }
     memset(ctx, 0, sizeof(*ctx));
@@ -178,11 +254,24 @@ int kira_abins_ctx_init(kira_abins_ctx_t *ctx, const uint8_t key[16]) {
     return KIRA_ABINS_OK;
 }
 
+/*
+ * Contract: kira_abins_register_ns
+ *   requires:   ctx is non-NULL, aligned, initialized (magic == KIRA_ABINS_MAGIC,
+ *               lib_count <= KIRA_ABINS_MAX_LIBS); ns_id < KIRA_ABINS_MAX_NS;
+ *               (flags & ~KIRA_ABINS_FLAG_ALL) == 0.
+ *   ensures:    returns KIRA_ABINS_OK and binds namespaces[ns_id] with non-transitive
+ *               1-hop allow_mask and flags, setting bit ns_id in ns_present_mask;
+ *               returns KIRA_ABINS_ERR_INVAL on any violated precondition.
+ *   terminates: always, in O(1).
+ *   effects:    mutates ctx->namespaces[ns_id] and ctx->ns_present_mask.
+ */
 int kira_abins_register_ns(kira_abins_ctx_t *ctx,
                            uint32_t ns_id,
                            uint32_t allow_mask,
                            uint32_t flags) {
-    if (ctx == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+    if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) ||
+        ctx->magic != KIRA_ABINS_MAGIC ||
+        ctx->lib_count > KIRA_ABINS_MAX_LIBS) {
         return KIRA_ABINS_ERR_INVAL;
     }
     if (ns_id >= KIRA_ABINS_MAX_NS) {
@@ -200,13 +289,27 @@ int kira_abins_register_ns(kira_abins_ctx_t *ctx,
     return KIRA_ABINS_OK;
 }
 
+/*
+ * Contract: kira_abins_register_lib
+ *   requires:   ctx is non-NULL, aligned, initialized; ns_id < KIRA_ABINS_MAX_NS and registered
+ *               in ns_present_mask; name is non-NULL with 1 <= strlen(name) < KIRA_ABINS_NAME_MAX;
+ *               sha256_prefix is non-NULL (KIRA_ABINS_SHA256_PREFIX_LEN bytes);
+ *               (flags & ~KIRA_ABINS_FLAG_ALL) == 0.
+ *   ensures:    returns KIRA_ABINS_OK and inserts pinned library record into ctx->libs via
+ *               SipHash-2-4 open addressing, incrementing lib_count; returns
+ *               KIRA_ABINS_ERR_EXISTS on duplicate (ns_id, name), KIRA_ABINS_ERR_FULL if full,
+ *               KIRA_ABINS_ERR_NS_UNKNOWN if ns_id unregistered, or KIRA_ABINS_ERR_INVAL.
+ *   terminates: always, in at most KIRA_ABINS_MAX_LIBS probe steps.
+ *   effects:    mutates at most one slot in ctx->libs and increments ctx->lib_count on KIRA_ABINS_OK.
+ */
 int kira_abins_register_lib(kira_abins_ctx_t *ctx,
                             uint32_t ns_id,
                             const char *name,
                             const uint8_t sha256_prefix[KIRA_ABINS_SHA256_PREFIX_LEN],
                             uint64_t team_id_hash,
                             uint32_t flags) {
-    if (ctx == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+    if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) ||
+        ctx->magic != KIRA_ABINS_MAGIC) {
         return KIRA_ABINS_ERR_INVAL;
     }
     if (ns_id >= KIRA_ABINS_MAX_NS) {
@@ -226,7 +329,10 @@ int kira_abins_register_lib(kira_abins_ctx_t *ctx,
     if (name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
         return KIRA_ABINS_ERR_INVAL;
     }
-    if (ctx->lib_count >= KIRA_ABINS_MAX_LIBS) {
+    if (ctx->lib_count > KIRA_ABINS_MAX_LIBS) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    if (ctx->lib_count == KIRA_ABINS_MAX_LIBS) {
         return KIRA_ABINS_ERR_FULL;
     }
 
@@ -240,7 +346,8 @@ int kira_abins_register_lib(kira_abins_ctx_t *ctx,
         if (slot->occupied != 0u) {
             if (slot->ns_id == ns_id &&
                 slot->name_hash == name_hash &&
-                strcmp(slot->name, name) == 0) {
+                memcmp(slot->name, name, name_len) == 0 &&
+                slot->name[name_len] == '\0') {
                 return KIRA_ABINS_ERR_EXISTS;
             }
             continue;
@@ -261,13 +368,27 @@ int kira_abins_register_lib(kira_abins_ctx_t *ctx,
     return KIRA_ABINS_ERR_FULL;
 }
 
+/*
+ * Contract: kira_abins_lookup_lib
+ *   requires:   ctx is non-NULL, aligned, initialized; ns_id < KIRA_ABINS_MAX_NS;
+ *               name is non-NULL with 1 <= strlen(name) < KIRA_ABINS_NAME_MAX.
+ *   ensures:    returns non-NULL pointer to matching occupied slot in ctx->libs with
+ *               slot->ns_id == ns_id and exact bounded name match, or NULL if absent/invalid.
+ *   terminates: always, in at most KIRA_ABINS_MAX_LIBS probe steps.
+ *   effects:    pure; read-only lookup over ctx->libs.
+ */
 const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
                                               uint32_t ns_id,
                                               const char *name) {
-    if (ctx == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+    if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) ||
+        ctx->magic != KIRA_ABINS_MAGIC ||
+        ctx->lib_count > KIRA_ABINS_MAX_LIBS) {
         return NULL;
     }
     if (ns_id >= KIRA_ABINS_MAX_NS || name == NULL || name[0] == '\0') {
+        return NULL;
+    }
+    if ((ctx->ns_present_mask & (1u << ns_id)) == 0u) {
         return NULL;
     }
 
@@ -288,7 +409,8 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
         }
         if (slot->ns_id == ns_id &&
             slot->name_hash == name_hash &&
-            strcmp(slot->name, name) == 0) {
+            memcmp(slot->name, name, name_len) == 0 &&
+            slot->name[name_len] == '\0') {
             return slot;
         }
     }
@@ -296,12 +418,37 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
     return NULL;
 }
 
+/*
+ * Contract: kira_abins_validate_open_policy
+ *   requires:   ctx and req are non-NULL and naturally aligned; ctx->magic == KIRA_ABINS_MAGIC
+ *               and ctx->lib_count <= KIRA_ABINS_MAX_LIBS; req->lib_name is non-NULL and non-empty.
+ *   ensures:    fail-closed ABI namespace dispatch gate. Returns KIRA_ABINS_OK iff all hold:
+ *               (1) envp has no LD_PRELOAD / DYLD_INSERT_LIBRARIES within KIRA_ABINS_MAX_ENV_SCAN,
+ *               (2) open_flags includes KIRA_ABINS_OPEN_O_NOFOLLOW,
+ *               (3) (st_mode & 0022u) == 0,
+ *               (4) resolved_path is confined (absolute, < ABINS_PATH_MAX, no '\\' or ".."),
+ *               (5) caller_ns and target_ns are valid registered namespaces with direct
+ *                   1-hop reachability (caller_ns == target_ns or bit target_ns in allow_mask),
+ *               (6) (target_ns, lib_name) resolves in ctx->libs,
+ *               (7) KIRA_ABINS_OPEN_WEAK is not blocked by KIRA_ABINS_FLAG_NO_WEAK tombstone,
+ *               (8) sha256_prefix (constant-time) and team_id_hash match pinned record.
+ *               Otherwise returns specific negative KIRA_ABINS_ERR_* status.
+ *   terminates: always, bounded by KIRA_ABINS_MAX_ENV_SCAN + ABINS_PATH_MAX + KIRA_ABINS_MAX_LIBS.
+ *   effects:    pure; read-only policy evaluation with no memory mutation.
+ */
 int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
                                     const kira_abins_open_req_t *req) {
-    if (ctx == NULL || req == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+    if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) ||
+        !abins_ptr_is_aligned(req, _Alignof(kira_abins_open_req_t)) ||
+        ctx->magic != KIRA_ABINS_MAGIC ||
+        ctx->lib_count > KIRA_ABINS_MAX_LIBS) {
         return KIRA_ABINS_ERR_INVAL;
     }
     if (req->lib_name == NULL || req->lib_name[0] == '\0') {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    size_t lib_name_len = abins_bounded_strlen(req->lib_name, KIRA_ABINS_NAME_MAX);
+    if (lib_name_len == 0u || lib_name_len >= KIRA_ABINS_NAME_MAX) {
         return KIRA_ABINS_ERR_INVAL;
     }
 
@@ -336,6 +483,9 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
 
     const kira_abins_ns_t *caller = &ctx->namespaces[req->caller_ns];
     const kira_abins_ns_t *target = &ctx->namespaces[req->target_ns];
+    if (caller->ns_id != req->caller_ns || target->ns_id != req->target_ns) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
     if (req->caller_ns != req->target_ns &&
         (caller->allow_mask & (1u << req->target_ns)) == 0u) {
         return KIRA_ABINS_ERR_NS_DENIED;
@@ -365,6 +515,15 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
     return KIRA_ABINS_OK;
 }
 
+/*
+ * Contract: kira_abins_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all SipHash-2-4 vectors, non-transitive namespace isolation,
+ *               tombstone, environment, mode, confinement, and pinning checks pass;
+ *               otherwise returns positive step index (1..26).
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local kira_abins_ctx_t (< 8 KiB) only; no heap or static state.
+ */
 int kira_abins_selftest(void) {
     /* 1. SipHash-2-4 official reference test vectors (len=0 and len=15) */
     const uint8_t tv_key[16] = {

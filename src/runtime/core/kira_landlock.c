@@ -9,8 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
+#include <limits.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#ifndef PATH_MAX
+#define KIRA_LL_PATH_MAX 4096U
+#else
+#define KIRA_LL_PATH_MAX PATH_MAX
+#endif
 #endif
 
 /* --------------------------------------------------------------------------
@@ -32,10 +39,28 @@ static bool kira_ll_ieq_n(const char *a, size_t a_len, const char *b) {
     return true;
 }
 
+/*
+ * Contract: kira_ll_is_ancestor
+ *   requires:   rule_path and target_path are non-NULL if rule_len/target_len > 0.
+ *   ensures:    returns true iff rule_path is a normalized directory ancestor of
+ *               (or identical to) target_path with zero embedded NUL bytes.
+ *   terminates: O(min(rule_len, target_len)) bounded memory scan.
+ *   effects:    none (pure).
+ */
 static bool kira_ll_is_ancestor(const char *rule_path, size_t rule_len,
                                 const char *target_path, size_t target_len) {
+    if (rule_path == NULL || target_path == NULL || rule_len == 0U || target_len == 0U) {
+        return false;
+    }
+    if (rule_path[0] != '/' || target_path[0] != '/') {
+        return false;
+    }
+    if (memchr(rule_path, '\0', rule_len) != NULL ||
+        memchr(target_path, '\0', target_len) != NULL) {
+        return false;
+    }
     if (rule_len == 1U && rule_path[0] == '/') {
-        return target_len >= 1U && target_path[0] == '/';
+        return true;
     }
     if (target_len < rule_len) {
         return false;
@@ -44,6 +69,59 @@ static bool kira_ll_is_ancestor(const char *rule_path, size_t rule_len,
         return false;
     }
     return (target_len == rule_len) || (target_path[rule_len] == '/');
+}
+
+/*
+ * Contract: kira_ll_is_symlink_path
+ *   requires:   norm_path is a NUL-terminated normalized absolute path.
+ *   ensures:    returns true iff norm_path exists on the host filesystem and
+ *               lstat(2) reports S_ISLNK; returns false on ENOENT or non-Linux.
+ *   terminates: single lstat(2) syscall.
+ *   effects:    read-only filesystem metadata lookup on Linux.
+ */
+static bool kira_ll_is_symlink_path(const char *norm_path) {
+    if (norm_path == NULL || norm_path[0] != '/') {
+        return false;
+    }
+#ifdef __linux__
+    struct stat st;
+    if (lstat(norm_path, &st) == 0 && S_ISLNK(st.st_mode)) {
+        return true;
+    }
+#endif
+    return false;
+}
+
+/*
+ * Contract: kira_ll_ruleset_is_well_formed
+ *   requires:   rs may be NULL or point to a kira_ll_ruleset_t.
+ *   ensures:    returns true iff rs != NULL, rs->valid is true, abi_version is
+ *               within [KIRA_LL_ABI_MIN, KIRA_LL_ABI_MAX], rule counts are
+ *               within static bounds, and handled/scoped masks fit the ABI.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
+    if (rs == NULL || !rs->valid) {
+        return false;
+    }
+    if (rs->abi_version < KIRA_LL_ABI_MIN || rs->abi_version > KIRA_LL_ABI_MAX) {
+        return false;
+    }
+    if (rs->path_rule_count > KIRA_LL_MAX_PATH_RULES ||
+        rs->net_rule_count > KIRA_LL_MAX_NET_RULES) {
+        return false;
+    }
+    if ((rs->handled_fs & ~kira_ll_abi_fs_mask(rs->abi_version)) != 0ULL) {
+        return false;
+    }
+    if ((rs->handled_net & ~kira_ll_abi_net_mask(rs->abi_version)) != 0ULL) {
+        return false;
+    }
+    if ((rs->scoped & ~kira_ll_abi_scope_mask(rs->abi_version)) != 0ULL) {
+        return false;
+    }
+    return true;
 }
 
 /* --------------------------------------------------------------------------
@@ -123,6 +201,17 @@ uint64_t kira_ll_abi_scope_mask(uint32_t abi_version) {
  * Strict ABI Negotiation & Fail-Closed Enforcement (RFC-W13 & RFC-W20-T3-A)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_landlock_check_abi_strict
+ *   requires:   abi is kernel Landlock ABI version (<=0 if unavailable);
+ *               handled_net is requested TCP access mask.
+ *   ensures:    returns KIRA_LL_ERR_UNSUPPORTED_ABI if abi < KIRA_LL_ABI_MIN or
+ *               (require_landlock && handled_net != 0 && abi < KIRA_LL_ABI_V4);
+ *               returns KIRA_LL_DEGRADED_NET if !require_landlock && handled_net != 0
+ *               && abi < KIRA_LL_ABI_V4; otherwise KIRA_LL_OK.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
 int kira_landlock_check_abi_strict(int abi, uint64_t handled_net, bool require_landlock) {
     if (abi < (int)KIRA_LL_ABI_MIN) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
@@ -138,6 +227,14 @@ int kira_landlock_check_abi_strict(int abi, uint64_t handled_net, bool require_l
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_check_ruleset_abi
+ *   requires:   rs points to a ruleset (may be NULL).
+ *   ensures:    returns KIRA_LL_ERR_ARGS if rs == NULL; otherwise validates rs
+ *               and kernel_abi compatibility via kira_ll_prepare_enforcement.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
 int kira_ll_check_ruleset_abi(const kira_ll_ruleset_t *rs,
                               int kernel_abi,
                               bool require_landlock) {
@@ -148,6 +245,17 @@ int kira_ll_check_ruleset_abi(const kira_ll_ruleset_t *rs,
     return kira_ll_prepare_enforcement(rs, kernel_abi, require_landlock, &plan);
 }
 
+/*
+ * Contract: kira_ll_prepare_enforcement
+ *   requires:   rs and out_plan are non-NULL pointers.
+ *   ensures:    out_plan is zero-initialized on entry; if rs is malformed or
+ *               kernel_abi < KIRA_LL_ABI_MIN or strict requirements fail,
+ *               out_plan->status == KIRA_LL_ABI_STATUS_UNSUPPORTED and returns
+ *               KIRA_LL_ERR_UNSUPPORTED_ABI; otherwise populates clamped
+ *               effective masks and returns KIRA_LL_OK or KIRA_LL_DEGRADED_NET.
+ *   terminates: constant time.
+ *   effects:    writes *out_plan only.
+ */
 int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
                                 int kernel_abi,
                                 bool require_landlock,
@@ -157,7 +265,7 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
     }
     memset(out_plan, 0, sizeof(*out_plan));
 
-    if (!rs->valid || kernel_abi < (int)KIRA_LL_ABI_MIN) {
+    if (!kira_ll_ruleset_is_well_formed(rs) || kernel_abi < (int)KIRA_LL_ABI_MIN) {
         out_plan->status = KIRA_LL_ABI_STATUS_UNSUPPORTED;
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
@@ -198,7 +306,24 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
  * Path Normalization & '..' Traversal Rejection
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_normalize_path
+ *   requires:   raw_path is a NUL-terminated string, out_buf != NULL, out_cap >= 2.
+ *   ensures:    on KIRA_LL_OK, out_buf holds a canonical absolute path without
+ *               trailing slash (except "/"), repeated slashes, ".", "..",
+ *               backslashes, control bytes (0x01..0x1F, 0x7F), or "%00", and
+ *               strlen(out_buf) == *out_len < out_cap; on error, out_buf[0] = '\0'
+ *               (when out_buf != NULL && out_cap >= 1) and *out_len = 0.
+ *   terminates: linear scan of raw_path up to first NUL byte.
+ *   effects:    writes out_buf and optional *out_len; zero heap allocation.
+ */
 int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if (out_buf != NULL && out_cap >= 1U) {
+        out_buf[0] = '\0';
+    }
     if (raw_path == NULL || out_buf == NULL || out_cap < 2U) {
         return KIRA_LL_ERR_ARGS;
     }
@@ -220,12 +345,24 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
 
         const char *seg_start = p;
         while (*p != '\0' && *p != '/') {
+            unsigned char uc = (unsigned char)*p;
+            /* Reject control bytes, DEL, and backslash traversal smuggling */
+            if (uc < 0x20U || uc == 0x7FU || uc == (unsigned char)'\\') {
+                out_buf[0] = '\0';
+                return KIRA_LL_ERR_INVALID_PATH;
+            }
+            /* Reject percent-encoded NUL byte ("%00") */
+            if (uc == (unsigned char)'%' && p[1] == '0' && p[2] == '0') {
+                out_buf[0] = '\0';
+                return KIRA_LL_ERR_INVALID_PATH;
+            }
             ++p;
         }
         size_t seg_len = (size_t)(p - seg_start);
 
         /* Reject parent-directory traversal component '..' */
         if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            out_buf[0] = '\0';
             return KIRA_LL_ERR_TRAVERSAL;
         }
 
@@ -234,8 +371,9 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
             continue;
         }
 
-        /* Append "/<segment>" */
-        if (write_pos + 1U + seg_len >= out_cap) {
+        /* Append "/<segment>" with overflow-safe capacity check */
+        if (seg_len >= out_cap || write_pos >= out_cap - seg_len - 1U) {
+            out_buf[0] = '\0';
             return KIRA_LL_ERR_PATH_TOO_LONG;
         }
         out_buf[write_pos++] = '/';
@@ -250,6 +388,10 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
     }
 
     out_buf[write_pos] = '\0';
+    if (strlen(out_buf) != write_pos) {
+        out_buf[0] = '\0';
+        return KIRA_LL_ERR_INVALID_PATH;
+    }
     if (out_len != NULL) {
         *out_len = write_pos;
     }
@@ -307,11 +449,19 @@ int kira_ll_ruleset_init_scoped(kira_ll_ruleset_t *rs,
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_ruleset_set_scope
+ *   requires:   rs != NULL.
+ *   ensures:    validates rs and scope_mask against rs->abi_version; updates
+ *               rs->scoped only on KIRA_LL_OK.
+ *   terminates: constant time.
+ *   effects:    mutates rs->scoped on success.
+ */
 int kira_ll_ruleset_set_scope(kira_ll_ruleset_t *rs, uint64_t scope_mask) {
     if (rs == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
-    if (!rs->valid) {
+    if (!kira_ll_ruleset_is_well_formed(rs)) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
     if (scope_mask == 0ULL) {
@@ -331,6 +481,15 @@ int kira_ll_ruleset_set_scope(kira_ll_ruleset_t *rs, uint64_t scope_mask) {
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_add_path_rule_impl
+ *   requires:   rs != NULL, path != NULL, rights != 0.
+ *   ensures:    validates rs, rights subset of rs->handled_fs, normalizes path,
+ *               rejects traversal/NUL/control/symlink targets, and merges or
+ *               appends the path rule without exceeding KIRA_LL_MAX_PATH_RULES.
+ *   terminates: at most KIRA_LL_MAX_PATH_RULES iterations + path normalization.
+ *   effects:    mutates rs->path_rules / rs->path_rule_count on KIRA_LL_OK.
+ */
 static int kira_ll_add_path_rule_impl(kira_ll_ruleset_t *rs,
                                       const char *path,
                                       uint64_t rights,
@@ -338,7 +497,7 @@ static int kira_ll_add_path_rule_impl(kira_ll_ruleset_t *rs,
     if (rs == NULL || path == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
-    if (!rs->valid) {
+    if (!kira_ll_ruleset_is_well_formed(rs)) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
     if (rights == 0ULL) {
@@ -386,11 +545,19 @@ int kira_ll_add_path_rule(kira_ll_ruleset_t *rs, const char *path, uint64_t righ
     return kira_ll_add_path_rule_impl(rs, path, rights, 0U);
 }
 
+/*
+ * Contract: kira_ll_add_net_rule
+ *   requires:   rs != NULL, rights != 0.
+ *   ensures:    validates rs and rights subset of rs->handled_net; merges or
+ *               appends port rule without exceeding KIRA_LL_MAX_NET_RULES.
+ *   terminates: at most KIRA_LL_MAX_NET_RULES iterations.
+ *   effects:    mutates rs->net_rules / rs->net_rule_count on KIRA_LL_OK.
+ */
 int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) {
     if (rs == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
-    if (!rs->valid) {
+    if (!kira_ll_ruleset_is_well_formed(rs)) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
     if (rs->handled_net == 0ULL) {
@@ -430,10 +597,20 @@ int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) 
  * Core Policy Evaluation (Ancestor Union Match & Port Match)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_check_path
+ *   requires:   rs and target_path may be NULL (fail-closed).
+ *   ensures:    returns KIRA_LL_DENY_INVALID for malformed rulesets/paths;
+ *               returns KIRA_LL_DENY_TRAVERSAL for '..' traversal or symlink
+ *               targets; returns KIRA_LL_ALLOW iff every handled requested
+ *               right is covered by the union of matching ancestor rules.
+ *   terminates: path normalization + at most KIRA_LL_MAX_PATH_RULES iterations.
+ *   effects:    read-only lstat(2) check on normalized target path on Linux.
+ */
 kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
                                       const char *target_path,
                                       uint64_t req_rights) {
-    if (rs == NULL || !rs->valid || target_path == NULL || req_rights == 0ULL) {
+    if (!kira_ll_ruleset_is_well_formed(rs) || target_path == NULL || req_rights == 0ULL) {
         return KIRA_LL_DENY_INVALID;
     }
 
@@ -473,10 +650,18 @@ kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
                : KIRA_LL_DENY;
 }
 
+/*
+ * Contract: kira_ll_check_net
+ *   requires:   rs may be NULL (fail-closed).
+ *   ensures:    returns KIRA_LL_DENY_INVALID if rs is malformed or req_rights == 0;
+ *               returns KIRA_LL_ALLOW iff unhandled or matched by port rule.
+ *   terminates: at most KIRA_LL_MAX_NET_RULES iterations.
+ *   effects:    none (pure).
+ */
 kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
                                      uint16_t port,
                                      uint64_t req_rights) {
-    if (rs == NULL || !rs->valid || req_rights == 0ULL) {
+    if (!kira_ll_ruleset_is_well_formed(rs) || req_rights == 0ULL) {
         return KIRA_LL_DENY_INVALID;
     }
 
@@ -513,11 +698,19 @@ void kira_ll_domain_init(kira_ll_domain_t *dom) {
     memset(dom, 0, sizeof(*dom));
 }
 
+/*
+ * Contract: kira_ll_domain_push_ruleset
+ *   requires:   dom != NULL, rs != NULL.
+ *   ensures:    validates rs via kira_ll_ruleset_is_well_formed; appends *rs to
+ *               dom->layers iff layer_count < KIRA_LL_MAX_DOMAIN_LAYERS.
+ *   terminates: constant time.
+ *   effects:    mutates dom->layers and dom->layer_count on KIRA_LL_OK.
+ */
 int kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *rs) {
     if (dom == NULL || rs == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
-    if (!rs->valid) {
+    if (!kira_ll_ruleset_is_well_formed(rs)) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
     if (dom->layer_count >= KIRA_LL_MAX_DOMAIN_LAYERS) {
@@ -527,6 +720,14 @@ int kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_domain_check_path
+ *   requires:   dom and target_path may be NULL (fail-closed).
+ *   ensures:    normalizes target_path (rejecting traversal/control/NUL bytes)
+ *               and returns KIRA_LL_ALLOW iff every layer in dom allows it.
+ *   terminates: path normalization + at most KIRA_LL_MAX_DOMAIN_LAYERS layers.
+ *   effects:    read-only lstat(2) via kira_ll_check_path on Linux.
+ */
 kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
                                              const char *target_path,
                                              uint64_t req_rights) {
@@ -792,6 +993,15 @@ static size_t kira_ll_next_token(const char *line, size_t line_len, size_t *curs
     return i - start;
 }
 
+/*
+ * Contract: kira_ll_compile_policy
+ *   requires:   policy_text and out_rs are non-NULL pointers.
+ *   ensures:    parses DSL directives ("abi", "fs", "net", "scope") into *out_rs
+ *               only on KIRA_LL_OK; rejects embedded NULs, traversal, and invalid
+ *               masks, reporting the 1-based failing line in *out_error_line.
+ *   terminates: linear scan of policy_text.
+ *   effects:    writes *out_rs on KIRA_LL_OK and optional *out_error_line.
+ */
 int kira_ll_compile_policy(const char *policy_text,
                            kira_ll_ruleset_t *out_rs,
                            size_t *out_error_line) {
@@ -867,9 +1077,21 @@ int kira_ll_compile_policy(const char *policy_text,
                 return KIRA_LL_ERR_PARSE;
             }
 
+            if (memchr(t_path, '\0', l_path) != NULL) {
+                if (out_error_line != NULL) {
+                    *out_error_line = line_no;
+                }
+                return KIRA_LL_ERR_INVALID_PATH;
+            }
             char path_buf[KIRA_LL_MAX_PATH_LEN];
             memcpy(path_buf, t_path, l_path);
             path_buf[l_path] = '\0';
+            if (strlen(path_buf) != l_path) {
+                if (out_error_line != NULL) {
+                    *out_error_line = line_no;
+                }
+                return KIRA_LL_ERR_INVALID_PATH;
+            }
 
             uint64_t rights = 0ULL;
             int rc = kira_ll_parse_fs_rights_expr(t_rights, l_rights, &rights);
@@ -1102,6 +1324,16 @@ uint64_t kira_landlock_v6_ipc_scope_flags(int abi_version) {
     return 0ULL;
 }
 
+/*
+ * Contract: kira_landlock_validate_portal_root
+ *   requires:   root_dir may be NULL (fail-closed).
+ *   ensures:    returns -1 if root_dir fails path normalization, is a symlink
+ *               (lstat S_ISLNK), or (when writable != 0) the normalized path or
+ *               its deepest existing realpath ancestor is "/" or inside
+ *               {"/proc", "/sys", "/etc", "/boot", "/dev"}; returns 0 otherwise.
+ *   terminates: path normalization + bounded ancestor walk (<= KIRA_LL_MAX_PATH_LEN).
+ *   effects:    read-only lstat(2) and realpath(3) calls on Linux.
+ */
 int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
     if (root_dir == NULL) {
         return -1;
@@ -1110,6 +1342,11 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
     char norm[KIRA_LL_MAX_PATH_LEN];
     size_t norm_len = 0U;
     if (kira_ll_normalize_path(root_dir, norm, sizeof(norm), &norm_len) != KIRA_LL_OK) {
+        return -1;
+    }
+
+    /* Portal root itself must never be a symlink */
+    if (kira_ll_is_symlink_path(norm)) {
         return -1;
     }
 
@@ -1134,6 +1371,41 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
                 return -1;
             }
         }
+
+#ifdef __linux__
+        /* Also resolve the deepest existing ancestor via realpath(3) to catch
+         * symlinked parent directories pointing into blocked writable roots. */
+        char probe[KIRA_LL_MAX_PATH_LEN];
+        char resolved[KIRA_LL_PATH_MAX];
+        memcpy(probe, norm, norm_len + 1U);
+        size_t probe_len = norm_len;
+
+        while (probe_len > 0U) {
+            if (realpath(probe, resolved) != NULL) {
+                size_t res_len = strlen(resolved);
+                if (res_len == 1U && resolved[0] == '/') {
+                    return -1;
+                }
+                for (size_t i = 0U; i < blocked_count; ++i) {
+                    const char *blocked = KIRA_LL_BLOCKED_WRITABLE_ROOTS[i];
+                    if (kira_ll_is_ancestor(blocked, strlen(blocked), resolved, res_len)) {
+                        return -1;
+                    }
+                }
+                break;
+            }
+            if (probe_len == 1U && probe[0] == '/') {
+                break;
+            }
+            while (probe_len > 1U && probe[probe_len - 1U] != '/') {
+                --probe_len;
+            }
+            if (probe_len > 1U && probe[probe_len - 1U] == '/') {
+                --probe_len;
+            }
+            probe[probe_len] = '\0';
+        }
+#endif
     }
 
     return 0;
@@ -1258,6 +1530,7 @@ int kira_ll_w29_selftest(void) {
         { free(rs_pool); return -16; }
     }
 
+    free(rs_pool);
     return KIRA_LL_OK;
 }
 #undef rs_v6

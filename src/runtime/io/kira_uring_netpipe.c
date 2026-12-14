@@ -2,10 +2,54 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_unp_valid_quantum
+ *   requires:   true (any uint32_t value q).
+ *   ensures:    returns true iff q is a power of two within
+ *               [KIRA_UNP_SPA_QUANTUM_MIN, KIRA_UNP_SPA_QUANTUM_MAX]
+ *               (i.e. 128, 256, 512, or 1024), preventing zero-sized or
+ *               non-power-of-two ring/quantum wraparound.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static bool kira_unp_valid_quantum(uint32_t q) {
-    return (q == 128u) || (q == 256u) || (q == 512u) || (q == 1024u);
+    return (q >= KIRA_UNP_SPA_QUANTUM_MIN) &&
+           (q <= KIRA_UNP_SPA_QUANTUM_MAX) &&
+           ((q & (q - 1u)) == 0u);
 }
 
+/*
+ * Contract: kira_unp_valid_ctx
+ *   requires:   true (ctx may be NULL or point to caller-owned storage).
+ *   ensures:    returns true iff ctx is non-NULL, carries KIRA_UNP_MAGIC and
+ *               KIRA_UNP_VERSION, and has a valid kira_unp_backend_t tag.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (read-only inspection of *ctx).
+ */
+static bool kira_unp_valid_ctx(const kira_unp_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return false;
+    }
+    if ((ctx->magic != KIRA_UNP_MAGIC) || (ctx->version != KIRA_UNP_VERSION)) {
+        return false;
+    }
+    if ((uint32_t)ctx->backend > (uint32_t)KIRA_UNP_BACKEND_URING_ZCRX) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_unp_init
+ *   requires:   ctx points to writable caller-owned kira_unp_ctx_t storage, or NULL.
+ *   ensures:    if ctx == NULL, returns KIRA_UNP_ERR_INVAL without memory writes;
+ *               otherwise zeroes *ctx, sets magic/version, defaults backend to
+ *               KIRA_UNP_BACKEND_EPOLL with zeroed ring/SQE flags, initializes SPA
+ *               quantum to KIRA_UNP_SPA_QUANTUM_MIN @ KIRA_UNP_SPA_RATE_HZ, and
+ *               returns KIRA_UNP_OK.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    writes *ctx when ctx != NULL; zero heap or static .bss allocation.
+ */
 int kira_unp_init(kira_unp_ctx_t *ctx) {
     if (ctx == NULL) {
         return KIRA_UNP_ERR_INVAL;
@@ -34,8 +78,25 @@ int kira_unp_init(kira_unp_ctx_t *ctx) {
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_unp_select_backend
+ *   requires:   kira_unp_valid_ctx(ctx) and caps != NULL for success.
+ *   ensures:    - returns KIRA_UNP_ERR_INVAL if ctx is invalid or caps == NULL.
+ *               - resets backend-derived fields in *ctx prior to cap evaluation.
+ *               - returns KIRA_UNP_ERR_FORBIDDEN_SQPOLL if SQPOLL is requested.
+ *               - returns KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF if IOSQE_ASYNC is
+ *                 combined with a provided buffer ring or BUFFER_SELECT.
+ *               - falls back to KIRA_UNP_BACKEND_EPOLL with cleared ring/ZC flags
+ *                 if io_uring or SINGLE_ISSUER | DEFER_TASKRUN is unavailable.
+ *               - on any io_uring backend, enforces KIRA_UNP_SETUP_REQUIRED_FLAGS,
+ *                 clears KIRA_UNP_SETUP_SQPOLL, strips IOSQE_ASYNC when provided
+ *                 buffer rings are active, and enables send_zc_enabled iff
+ *                 has_send_zc && payload_bytes >= KIRA_UNP_SEND_ZC_MIN_BYTES.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    mutates backend, flag, and ZC fields of *ctx when ctx is valid.
+ */
 int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
-    if ((ctx == NULL) || (caps == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+    if (!kira_unp_valid_ctx(ctx) || (caps == NULL)) {
         return KIRA_UNP_ERR_INVAL;
     }
 
@@ -101,10 +162,20 @@ int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_unp_validate_sqe
+ *   requires:   kira_unp_valid_ctx(ctx) for valid SQE validation.
+ *   ensures:    returns KIRA_UNP_ERR_INVAL if ctx is invalid;
+ *               returns KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF if sqe_flags sets
+ *               KIRA_UNP_SQE_ASYNC while uses_pbuf_ring is true or
+ *               KIRA_UNP_SQE_BUFFER_SELECT is set; otherwise returns KIRA_UNP_OK.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (read-only validation of ctx and SQE flags).
+ */
 int kira_unp_validate_sqe(const kira_unp_ctx_t *ctx,
                           uint32_t sqe_flags,
                           bool uses_pbuf_ring) {
-    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+    if (!kira_unp_valid_ctx(ctx)) {
         return KIRA_UNP_ERR_INVAL;
     }
 
@@ -116,16 +187,41 @@ int kira_unp_validate_sqe(const kira_unp_ctx_t *ctx,
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_unp_should_send_zc
+ *   requires:   true (ctx may be NULL or uninitialized; payload_bytes in [0, SIZE_MAX]).
+ *   ensures:    returns true iff kira_unp_valid_ctx(ctx), backend != EPOLL,
+ *               effective_setup_flags enforces SINGLE_ISSUER | DEFER_TASKRUN
+ *               with SQPOLL clear, has_send_zc is true, and
+ *               payload_bytes >= KIRA_UNP_SEND_ZC_MIN_BYTES (4096).
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (read-only).
+ */
 bool kira_unp_should_send_zc(const kira_unp_ctx_t *ctx, size_t payload_bytes) {
-    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+    if (!kira_unp_valid_ctx(ctx)) {
         return false;
     }
     if (ctx->backend == KIRA_UNP_BACKEND_EPOLL) {
         return false;
     }
+    if (((ctx->effective_setup_flags & KIRA_UNP_SETUP_REQUIRED_FLAGS) !=
+         KIRA_UNP_SETUP_REQUIRED_FLAGS) ||
+        ((ctx->effective_setup_flags & KIRA_UNP_SETUP_SQPOLL) != 0u)) {
+        return false;
+    }
     return ctx->has_send_zc && (payload_bytes >= KIRA_UNP_SEND_ZC_MIN_BYTES);
 }
 
+/*
+ * Contract: kira_unp_landlock_mask
+ *   requires:   true (ctx may be NULL; host_abi and requested_mask are uint32_t).
+ *   ensures:    returns (requested_mask & KIRA_UNP_LL_ALL_MASK) masked to
+ *               capabilities supported by host_abi (SCOPE_* for ABI >= 6,
+ *               TSYNC for ABI >= 8). If kira_unp_valid_ctx(ctx), records
+ *               landlock_abi, requested, effective, and degraded bitmasks.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    updates landlock_* fields in *ctx when ctx is valid; otherwise none.
+ */
 uint32_t kira_unp_landlock_mask(kira_unp_ctx_t *ctx,
                                 uint32_t host_abi,
                                 uint32_t requested_mask) {
@@ -142,7 +238,7 @@ uint32_t kira_unp_landlock_mask(kira_unp_ctx_t *ctx,
     uint32_t effective = req & supported;
     uint32_t degraded = req & ~effective;
 
-    if ((ctx != NULL) && (ctx->magic == KIRA_UNP_MAGIC)) {
+    if (kira_unp_valid_ctx(ctx)) {
         ctx->landlock_abi = host_abi;
         ctx->landlock_requested = req;
         ctx->landlock_effective = effective;
@@ -152,8 +248,21 @@ uint32_t kira_unp_landlock_mask(kira_unp_ctx_t *ctx,
     return effective;
 }
 
+/*
+ * Contract: kira_unp_spa_step
+ *   requires:   kira_unp_valid_ctx(ctx) for non-zero return.
+ *   ensures:    - returns 0u if ctx is invalid.
+ *               - repairs invalid sample_rate_hz or non-power-of-two/out-of-range
+ *                 quantum_frames to safe defaults before stepping.
+ *               - saturates total_xruns, xrun_streak, clean_streak, step_up_count,
+ *                 and step_down_count at UINT32_MAX (no unsigned wraparound).
+ *               - keeps spa.quantum_frames within [KIRA_UNP_SPA_QUANTUM_MIN,
+ *                 KIRA_UNP_SPA_QUANTUM_MAX] as a power of two and returns it.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    mutates ctx->spa when ctx is valid.
+ */
 uint32_t kira_unp_spa_step(kira_unp_ctx_t *ctx, uint32_t window_xruns) {
-    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC)) {
+    if (!kira_unp_valid_ctx(ctx)) {
         return 0u;
     }
 
@@ -184,9 +293,11 @@ uint32_t kira_unp_spa_step(kira_unp_ctx_t *ctx, uint32_t window_xruns) {
         }
 
         if (spa->xrun_streak >= up_thresh) {
-            if (spa->quantum_frames < KIRA_UNP_SPA_QUANTUM_MAX) {
+            if (spa->quantum_frames <= (KIRA_UNP_SPA_QUANTUM_MAX >> 1u)) {
                 spa->quantum_frames <<= 1u;
-                spa->step_up_count++;
+                if (spa->step_up_count < UINT32_MAX) {
+                    spa->step_up_count++;
+                }
             }
             spa->xrun_streak = 0u;
         }
@@ -197,9 +308,11 @@ uint32_t kira_unp_spa_step(kira_unp_ctx_t *ctx, uint32_t window_xruns) {
         }
 
         if (spa->clean_streak >= down_thresh) {
-            if (spa->quantum_frames > KIRA_UNP_SPA_QUANTUM_MIN) {
+            if (spa->quantum_frames >= (KIRA_UNP_SPA_QUANTUM_MIN << 1u)) {
                 spa->quantum_frames >>= 1u;
-                spa->step_down_count++;
+                if (spa->step_down_count < UINT32_MAX) {
+                    spa->step_down_count++;
+                }
             }
             spa->clean_streak = 0u;
         }
@@ -208,15 +321,35 @@ uint32_t kira_unp_spa_step(kira_unp_ctx_t *ctx, uint32_t window_xruns) {
     return spa->quantum_frames;
 }
 
+/*
+ * Contract: kira_unp_spa_latency_us
+ *   requires:   kira_unp_valid_ctx(ctx) && ctx->spa.sample_rate_hz > 0u.
+ *   ensures:    returns 0u if ctx is invalid or sample_rate_hz == 0u; otherwise
+ *               computes (quantum_frames * 1000000ULL) / sample_rate_hz in
+ *               uint64_t (overflow-free) and saturates at UINT32_MAX on return.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (read-only).
+ */
 uint32_t kira_unp_spa_latency_us(const kira_unp_ctx_t *ctx) {
-    if ((ctx == NULL) || (ctx->magic != KIRA_UNP_MAGIC) ||
-        (ctx->spa.sample_rate_hz == 0u)) {
+    if (!kira_unp_valid_ctx(ctx) || (ctx->spa.sample_rate_hz == 0u)) {
         return 0u;
     }
-    return (uint32_t)(((uint64_t)ctx->spa.quantum_frames * 1000000ULL) /
-                      (uint64_t)ctx->spa.sample_rate_hz);
+    uint64_t us = ((uint64_t)ctx->spa.quantum_frames * 1000000ULL) /
+                  (uint64_t)ctx->spa.sample_rate_hz;
+    if (us > (uint64_t)UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    return (uint32_t)us;
 }
 
+/*
+ * Contract: kira_unp_backend_name
+ *   requires:   true (any kira_unp_backend_t value).
+ *   ensures:    returns a non-NULL NUL-terminated static string literal naming
+ *               the backend, or "unknown" for out-of-range enum values.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 const char *kira_unp_backend_name(kira_unp_backend_t backend) {
     switch (backend) {
         case KIRA_UNP_BACKEND_EPOLL:
@@ -232,6 +365,17 @@ const char *kira_unp_backend_name(kira_unp_backend_t backend) {
     }
 }
 
+/*
+ * Contract: kira_unp_selftest
+ *   requires:   true (self-contained; allocates only small stack structs < 1 KiB).
+ *   ensures:    verifies initialization, EPOLL fallback, SQPOLL prohibition,
+ *               IOSQE_ASYNC+pbuf prohibition, SINGLE_ISSUER|DEFER_TASKRUN
+ *               enforcement, SEND_ZC 4096-byte threshold, Landlock ABI v1..v8
+ *               masking, SPA quantum escalation/hysteresis, and saturating
+ *               wraparound guards; returns KIRA_UNP_OK (0) iff all pass.
+ *   terminates: always (bounded fixed-count loops only).
+ *   effects:    none external (stack-local ctx and caps only; zero heap/I/O).
+ */
 int kira_unp_selftest(void) {
     kira_unp_ctx_t ctx;
     kira_unp_caps_t caps;
@@ -398,6 +542,21 @@ int kira_unp_selftest(void) {
     }
     if (ctx.spa.quantum_frames != 128u) {
         return -23;
+    }
+
+    /* 9. Ring/quantum repair & saturating wraparound checks */
+    ctx.spa.quantum_frames = 300u; /* non-power-of-two invalid ring/quantum */
+    ctx.spa.total_xruns = UINT32_MAX - 1u;
+    ctx.spa.step_up_count = UINT32_MAX;
+    ctx.spa.xrun_streak = KIRA_UNP_SPA_XRUN_UP_STREAK - 1u;
+    if ((kira_unp_spa_step(&ctx, 5u) != 256u) ||
+        (ctx.spa.total_xruns != UINT32_MAX) ||
+        (ctx.spa.step_up_count != UINT32_MAX)) {
+        return -24;
+    }
+    ctx.spa.sample_rate_hz = 1u;
+    if (kira_unp_spa_latency_us(&ctx) != 256000000u) {
+        return -25;
     }
 
     return KIRA_UNP_OK;
