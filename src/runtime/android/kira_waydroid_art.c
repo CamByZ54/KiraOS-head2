@@ -9,6 +9,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_waydroid_art_module
+ *   requires:   non-NULL ART/16 KiB image descriptor.
+ *   ensures:    validates oat/vdex/16 KiB page alignment before Waydroid launch.
+ *   terminates: bounded header check.
+ *   effects:    writes validation result only.
+ */
+
 /* Clean-room ELF64 constants (no <elf.h> dependency) */
 #define WART_ELF64_HDR_SIZE    64u
 #define WART_ELF64_PHDR_MIN    56u

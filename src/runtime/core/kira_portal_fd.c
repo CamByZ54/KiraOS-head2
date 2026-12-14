@@ -19,6 +19,14 @@
 #if defined(__has_include)
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
+
+/*
+ * Contract: kira_portal_fd_module
+ *   requires:   valid fd >= 0 and non-NULL portal request.
+ *   ensures:    enforces O_NOFOLLOW/memfd seal verification before passing FDs.
+ *   terminates: constant time.
+ *   effects:    updates portal audit state only.
+ */
 #define KIRA_HAVE_LINUX_OPENAT2_H 1
 #endif
 #endif

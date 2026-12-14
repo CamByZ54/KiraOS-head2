@@ -11,6 +11,14 @@
 
 #if defined(__linux__)
 #include <sys/random.h>
+
+/*
+ * Contract: kira_android_keystore_module
+ *   requires:   non-NULL key alias/blob pointers and bounded lengths.
+ *   ensures:    fail-closed key isolation with zero plaintext leakage on error.
+ *   terminates: bounded slot scan.
+ *   effects:    updates keystore state only.
+ */
 #endif
 
 /* ============================================================================

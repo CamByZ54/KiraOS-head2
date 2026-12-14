@@ -2,6 +2,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_binderbox_module
+ *   requires:   non-NULL binder transaction/freezer descriptor.
+ *   ensures:    enforces Binder capability & freezer boundary with fail-closed limits.
+ *   terminates: bounded slot lookup.
+ *   effects:    updates binderbox state only.
+ */
+
 #define ELF64_EHDR_SIZE  64u
 #define ELF64_PHDR_SIZE  56u
 #define ELF_PT_LOAD      1u

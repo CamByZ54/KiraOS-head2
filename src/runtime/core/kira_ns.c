@@ -132,6 +132,14 @@
 #include <time.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_ns_module
+ *   requires:   valid namespace flags and non-NULL root/epoch symlink state.
+ *   ensures:    enforces epoch-pinned symlink & mount namespace containment.
+ *   terminates: bounded path/epoch check.
+ *   effects:    writes namespace plan/state only.
+ */
+
 static const char *const k_ns_names[KIRA_NS_COUNT] = {
     [KIRA_NS_MNT]  = "mnt",
     [KIRA_NS_PID]  = "pid",
