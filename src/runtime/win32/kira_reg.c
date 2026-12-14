@@ -1456,3 +1456,92 @@ const char *kira_reg_strerror(int code) {
         default:                     return "unknown error";
     }
 }
+
+uint32_t kira_hive_crc32c(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));
+            crc = (crc >> 1) ^ (0x82F63B78u & mask);
+        }
+    }
+    return ~crc;
+}
+
+void kira_hive_init(kira_hive_kv_t *hive) {
+    if (!hive) return;
+    memset(hive, 0, sizeof(*hive));
+    hive->super[0].epoch = 1u;
+    hive->super[0].crc32c = kira_hive_crc32c(&hive->super[0], offsetof(kira_hive_super_t, crc32c));
+}
+
+int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len) {
+    if (!hive || !val || key_hash == 0u || val_len == 0u || val_len > KIRA_HIVE_ARENA_BYTES) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    const kira_hive_super_t *cur = &hive->super[hive->active_super & 1u];
+    uint32_t used = cur->used_bytes;
+    if (used > KIRA_HIVE_ARENA_BYTES || val_len > KIRA_HIVE_ARENA_BYTES - used) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    if (hive->cell_count >= KIRA_HIVE_MAX_CELLS) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    uint32_t idx = hive->cell_count++;
+    kira_hive_cell_t *cell = &hive->cells[idx];
+    cell->serial += 1u; /* odd = write in progress */
+    memcpy(hive->arena + used, val, val_len);
+    cell->offset = used;
+    cell->len = val_len;
+    cell->key_hash = key_hash;
+    cell->serial += 1u; /* even = committed */
+
+    uint32_t next_slot = (hive->active_super ^ 1u) & 1u;
+    hive->super[next_slot].epoch = cur->epoch + 1u;
+    hive->super[next_slot].used_bytes = used + val_len;
+    hive->super[next_slot].crc32c = kira_hive_crc32c(&hive->super[next_slot], offsetof(kira_hive_super_t, crc32c));
+    hive->active_super = next_slot;
+    return KIRA_REG_OK;
+}
+
+int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *out_buf, uint32_t cap, uint32_t *out_len) {
+    if (!hive || !out_buf || !out_len || key_hash == 0u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    for (uint32_t i = hive->cell_count; i > 0u; --i) {
+        const kira_hive_cell_t *c = &hive->cells[i - 1u];
+        if (c->key_hash == key_hash) {
+            if ((c->serial & 1u) != 0u) return KIRA_REG_ERR_IO;
+            if (c->offset > KIRA_HIVE_ARENA_BYTES || c->len > KIRA_HIVE_ARENA_BYTES - c->offset || c->len > cap) {
+                return KIRA_REG_ERR_OVERFLOW;
+            }
+            memcpy(out_buf, hive->arena + c->offset, c->len);
+            *out_len = c->len;
+            return KIRA_REG_OK;
+        }
+    }
+    return KIRA_REG_ERR_NOT_FOUND;
+}
+
+int kira_sealed_hive_selftest(void) {
+    kira_hive_kv_t hive;
+    kira_hive_init(&hive);
+    const char msg[] = "KiraHiveOK";
+    char out[32];
+    uint32_t out_len = 0u;
+    if (kira_hive_write_cell(&hive, 0xABCD1234u, msg, (uint32_t)sizeof(msg)) != KIRA_REG_OK) {
+        return -1;
+    }
+    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_OK ||
+        out_len != (uint32_t)sizeof(msg) || memcmp(out, msg, sizeof(msg)) != 0) {
+        return -2;
+    }
+    /* Corrupt active superblock CRC check */
+    uint32_t check = kira_hive_crc32c(&hive.super[hive.active_super], offsetof(kira_hive_super_t, crc32c));
+    if (check != hive.super[hive.active_super].crc32c) {
+        return -3;
+    }
+    return 0;
+}
