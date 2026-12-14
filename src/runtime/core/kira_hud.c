@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: hud_sanitize_nonneg
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static double hud_sanitize_nonneg(double v) {
     if (!isfinite(v) || v < 0.0) {
         return 0.0;
@@ -19,6 +26,13 @@ static double hud_safe_fps_from_us(double us) {
     return (isfinite(fps) && fps >= 0.0) ? fps : 0.0;
 }
 
+/*
+ * Contract: hud_sqrt
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static double hud_sqrt(double x) {
     if (!isfinite(x) || x <= 0.0) {
         return 0.0;
@@ -41,6 +55,13 @@ static double hud_sqrt(double x) {
     return hud_sanitize_nonneg(guess);
 }
 
+/*
+ * Contract: hud_shell_sort_u32
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void hud_shell_sort_u32(uint32_t *arr, size_t n) {
     static const size_t gaps[] = { 132U, 57U, 23U, 10U, 4U, 1U };
     const size_t num_gaps = sizeof(gaps) / sizeof(gaps[0]);
@@ -62,6 +83,13 @@ static void hud_shell_sort_u32(uint32_t *arr, size_t n) {
     }
 }
 
+/*
+ * Contract: hud_effective_target_fps
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint32_t hud_effective_target_fps(const kira_hud_config_t *cfg) {
     if (cfg != NULL && cfg->target_fps > 0U) {
         return cfg->target_fps;
@@ -89,6 +117,13 @@ static uint32_t hud_effective_stutter_threshold_us(const kira_hud_config_t *cfg,
     return (uint32_t)thresh;
 }
 
+/*
+ * Contract: kira_hud_default_config
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_hud_config_t kira_hud_default_config(void) {
     kira_hud_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -102,6 +137,13 @@ kira_hud_config_t kira_hud_default_config(void) {
     return cfg;
 }
 
+/*
+ * Contract: kira_hud_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_hud_init(kira_hud_t *hud, const kira_hud_config_t *config) {
     if (hud == NULL) {
         return KIRA_HUD_ERR_INVALID;
@@ -126,6 +168,13 @@ int kira_hud_init(kira_hud_t *hud, const kira_hud_config_t *config) {
     return KIRA_HUD_OK;
 }
 
+/*
+ * Contract: kira_hud_reset
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 void kira_hud_reset(kira_hud_t *hud) {
     if (hud == NULL || !hud->initialized) {
         return;
@@ -140,6 +189,13 @@ void kira_hud_reset(kira_hud_t *hud) {
     hud->last_frame_us = 0U;
 }
 
+/*
+ * Contract: kira_hud_push_frame_us
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_hud_push_frame_us(kira_hud_t *hud, uint32_t frame_time_us) {
     if (hud == NULL || !hud->initialized || frame_time_us == 0U) {
         return KIRA_HUD_ERR_INVALID;
@@ -153,7 +209,11 @@ int kira_hud_push_frame_us(kira_hud_t *hud, uint32_t frame_time_us) {
         clamped = hud->config.max_frame_us;
     }
 
-    if (hud->count == KIRA_HUD_RING_CAPACITY) {
+    if (hud->head >= KIRA_HUD_RING_CAPACITY) {
+        hud->head &= (KIRA_HUD_RING_CAPACITY - 1U);
+    }
+    if (hud->count >= KIRA_HUD_RING_CAPACITY) {
+        hud->count = KIRA_HUD_RING_CAPACITY;
         hud->sum_us -= (uint64_t)hud->frames_us[hud->head];
     } else {
         hud->count++;
@@ -167,6 +227,13 @@ int kira_hud_push_frame_us(kira_hud_t *hud, uint32_t frame_time_us) {
     return KIRA_HUD_OK;
 }
 
+/*
+ * Contract: kira_hud_tick_us
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_hud_tick_us(kira_hud_t *hud, uint64_t now_us) {
     if (hud == NULL || !hud->initialized) {
         return KIRA_HUD_ERR_INVALID;
@@ -191,6 +258,13 @@ int kira_hud_tick_us(kira_hud_t *hud, uint64_t now_us) {
     return kira_hud_push_frame_us(hud, frame_us);
 }
 
+/*
+ * Contract: kira_hud_copy_history
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 size_t kira_hud_copy_history(const kira_hud_t *hud,
                              uint32_t *out_us,
                              size_t max_count) {
@@ -212,6 +286,13 @@ size_t kira_hud_copy_history(const kira_hud_t *hud,
     return to_copy;
 }
 
+/*
+ * Contract: kira_hud_compute
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_hud_compute(const kira_hud_t *hud, kira_hud_metrics_t *out) {
     if (hud == NULL || !hud->initialized || out == NULL) {
         return KIRA_HUD_ERR_INVALID;
@@ -338,6 +419,13 @@ int kira_hud_compute(const kira_hud_t *hud, kira_hud_metrics_t *out) {
     return KIRA_HUD_OK;
 }
 
+/*
+ * Contract: kira_hud_format_frametime_graph
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_hud_format_frametime_graph(const kira_hud_t *hud,
                                     char *buf,
                                     size_t cap,
@@ -391,6 +479,13 @@ int kira_hud_format_frametime_graph(const kira_hud_t *hud,
     return KIRA_HUD_OK;
 }
 
+/*
+ * Contract: kira_hud_pacing_grade_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_hud_pacing_grade_str(kira_hud_pacing_grade_t grade) {
     switch (grade) {
         case KIRA_HUD_PACING_SMOOTH:  return "SMOOTH";
@@ -425,7 +520,7 @@ int kira_hud_format_metrics(const kira_hud_metrics_t *metrics,
     if (graph != NULL && graph[0] != '\0') {
         written = snprintf(
             buf, cap,
-            "%s | FPS %.1f | AVG %.2fms | 1%%L %.1f | 0.1%%L %.1f | MAX %.2fms | %s | %s",
+            "%.31s | FPS %.1f | AVG %.2fms | 1%%L %.1f | 0.1%%L %.1f | MAX %.2fms | %s | %s",
             tag,
             safe_fps,
             safe_avg_ms,
@@ -437,7 +532,7 @@ int kira_hud_format_metrics(const kira_hud_metrics_t *metrics,
     } else {
         written = snprintf(
             buf, cap,
-            "%s | FPS %.1f | AVG %.2fms | 1%%L %.1f | 0.1%%L %.1f | MAX %.2fms | %s",
+            "%.31s | FPS %.1f | AVG %.2fms | 1%%L %.1f | 0.1%%L %.1f | MAX %.2fms | %s",
             tag,
             safe_fps,
             safe_avg_ms,
@@ -456,6 +551,13 @@ int kira_hud_format_metrics(const kira_hud_metrics_t *metrics,
     return KIRA_HUD_OK;
 }
 
+/*
+ * Contract: kira_hud_format_line
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_hud_format_line(const kira_hud_t *hud, char *buf, size_t cap) {
     if (hud == NULL || !hud->initialized || buf == NULL || cap == 0U) {
         return KIRA_HUD_ERR_INVALID;

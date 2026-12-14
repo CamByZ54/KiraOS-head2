@@ -226,17 +226,26 @@ static const char *extract_bounded_basename(const char *path, size_t *out_len) {
     }
 
     const char *base = path;
+    const char *seg_start = path;
     for (size_t i = 0u; i < path_len; i++) {
         if (is_ascii_ctrl(path[i])) {
             return NULL;
         }
         if (path[i] == '/' || path[i] == '\\') {
+            size_t seg_len = (size_t)(&path[i] - seg_start);
+            if ((seg_len == 1u && seg_start[0] == '.') ||
+                (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.')) {
+                return NULL;
+            }
             base = &path[i + 1u];
+            seg_start = base;
         }
     }
 
     size_t base_len = path_len - (size_t)(base - path);
-    if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+    if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN ||
+        (base_len == 1u && base[0] == '.') ||
+        (base_len == 2u && base[0] == '.' && base[1] == '.')) {
         return NULL;
     }
 

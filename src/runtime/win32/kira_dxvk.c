@@ -1974,6 +1974,13 @@ int kira_dxvk_validate_cache_dir(const char *dir) {
     return 0;
 }
 
+/*
+ * Contract: kira_dxvk_sync_mode_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static sync mode name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_dxvk_sync_mode_name(kira_dxvk_sync_mode_t m) {
     switch (m) {
         case KIRA_DXVK_SYNC_NONE:   return "none";
@@ -1984,6 +1991,13 @@ const char *kira_dxvk_sync_mode_name(kira_dxvk_sync_mode_t m) {
     }
 }
 
+/*
+ * Contract: kira_dxvk_status_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static status description string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_dxvk_status_str(kira_dxvk_status_t status) {
     switch (status) {
         case KIRA_DXVK_OK:                   return "OK";

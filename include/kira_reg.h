@@ -80,16 +80,38 @@ typedef struct {
 } kira_reg_t;
 
 /* Lifecycle */
+/*
+ * Contract: kira_reg_init / kira_reg_free
+ *   requires:   reg != NULL (no-op if NULL).
+ *   ensures:    initializes empty registry or frees all owned heap strings/sections and zeroes *reg.
+ *   terminates: O(1) for init; bounded by section_count and value_count for free.
+ *   effects:    mutates *reg; releases heap memory on free.
+ */
 void kira_reg_init(kira_reg_t *reg);
 void kira_reg_free(kira_reg_t *reg);
 
 /* Parsing */
+/*
+ * Contract: kira_reg_parse / kira_reg_parse_file
+ *   requires:   reg != NULL; input != NULL when len > 0 (or path != NULL && path[0] != '\0').
+ *   ensures:    rejects embedded NUL bytes, checks timestamp/DWORD overflows, opens files with
+ *               O_NOFOLLOW | O_NONBLOCK, and populates *reg or cleans up on error.
+ *   terminates: bounded by input len (<= KIRA_REG_MAX_FILE_SIZE for files).
+ *   effects:    mutates *reg and optional *err (parse_file reads filesystem).
+ */
 int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err);
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err);
 
 /* Querying & Editing
  * Note: For default (@) values, pass "" or "@" as `name`.
  * Section paths may be passed with single backslashes (e.g. "Software\\Wine\\Direct3D" in C).
+ */
+/*
+ * Contract: kira_reg_get_* / kira_reg_set_* / kira_reg_delete_* / kira_reg_has_section / count
+ *   requires:   reg != NULL && section != NULL (plus non-NULL out pointers on getters).
+ *   ensures:    performs case-insensitive section/value lookup or mutation with no dangling pointers.
+ *   terminates: linear scan of sections and values.
+ *   effects:    mutates *reg on set/delete; writes *out_* on get success only.
  */
 int kira_reg_get_str(const kira_reg_t *reg, const char *section, const char *name,
                      const char **out_val);
@@ -113,6 +135,14 @@ size_t kira_reg_value_count(const kira_reg_t *reg, const char *section);
 
 /* Serialization
  * `kira_reg_serialize` allocates a NUL-terminated buffer in `*out_buf` (caller must `free()`).
+ */
+/*
+ * Contract: kira_reg_serialize / kira_reg_write_file / kira_reg_strerror
+ *   requires:   reg != NULL && out_buf != NULL (or path != NULL && path[0] != '\0' for write_file).
+ *   ensures:    serializes with overflow-checked buffer growth; write_file uses O_EXCL | O_NOFOLLOW
+ *               temp file + fsync + atomic rename and refuses pre-existing symlinks.
+ *   terminates: bounded by section/value counts and 16 temp-file attempts.
+ *   effects:    allocates *out_buf or writes filesystem.
  */
 int kira_reg_serialize(const kira_reg_t *reg, char **out_buf, size_t *out_len);
 int kira_reg_write_file(const kira_reg_t *reg, const char *path);
@@ -145,6 +175,13 @@ typedef struct {
     uint32_t          active_super;
 } kira_hive_kv_t;
 
+/*
+ * Contract: kira_hive_crc32c / kira_hive_init / kira_hive_write_cell / kira_hive_read_serial / selftest
+ *   requires:   non-NULL hive/data/out_buf pointers; key_hash != 0; val_len <= KIRA_HIVE_ARENA_BYTES.
+ *   ensures:    fail-closed CRC32C superblock verification, bounds-checked arena reads/writes.
+ *   terminates: O(cell_count + used_bytes).
+ *   effects:    mutates *hive or *out_buf and *out_len.
+ */
 uint32_t kira_hive_crc32c(const void *data, size_t len);
 void kira_hive_init(kira_hive_kv_t *hive);
 int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len);
@@ -222,6 +259,13 @@ typedef struct {
     bool             dir_hugepage_hint;
 } kira_hive_v2_t;
 
+/*
+ * Contract: kira_hive_fnv1a_32 / kira_hive_xxh32 / kira_hive_v2_* / kira_hive_verify
+ *   requires:   hive != NULL; key/val non-NULL when length > 0; out_len != NULL for get.
+ *   ensures:    fail-closed dir/bin/cell CRC32C checks, O(1) dual-hash lookup, iterative verify.
+ *   terminates: O(1) expected for put/get; bounded by bin_count + cell_count + index_cap for verify.
+ *   effects:    allocates/unmaps 2 MiB HugePage mappings and mutates *hive.
+ */
 uint32_t kira_hive_fnv1a_32(const void *data, size_t len);
 uint32_t kira_hive_xxh32(const void *data, size_t len, uint32_t seed);
 int kira_hive_v2_init(kira_hive_v2_t *hive);

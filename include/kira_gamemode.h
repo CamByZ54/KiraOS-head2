@@ -28,7 +28,7 @@
  *       * EEVDF 2ms scheduler slice (`eevdf_slice_ns`) and `game.slice`
  *         cgroup v2 weight (`cgroup_weight`)
  *   - Linux cpulist formatter and diagnostic plan formatter.
- *   - RFC-W11 live Linux topology detection and self-apply helpers.
+ *   - Live Linux topology detection and self-apply helpers.
  *   - Thermal cutoff guardrail (92.0°C / 92000 mC) and AI GPU-yield signal.
  */
 
@@ -44,7 +44,7 @@ extern "C" {
 /* Thermal cutoff guardrail (92.0°C in millidegrees Celsius) */
 #define KIRA_GAMEMODE_THERMAL_CUTOFF_MC (92000)
 
-/* RFC-W23-T3 Y1: EEVDF 2ms slice & game.slice cgroup v2 cpu.weight defaults */
+/* EEVDF 2ms slice & game.slice cgroup v2 cpu.weight defaults */
 #define KIRA_GM_EEVDF_SLICE_ACTIVE_NS   2000000ULL
 #define KIRA_GM_EEVDF_SLICE_IDLE_NS     0ULL
 #define KIRA_GM_EEVDF_SLICE_MIN_NS      100000ULL
@@ -153,6 +153,13 @@ typedef bool (*kira_gm_pid_alive_fn)(int32_t pid, void *user_data);
 
 /* --- Session manager lifecycle & multi-client tracking --- */
 
+/*
+ * Contract: kira_gm_init / reset / register_pid / unregister_pid / reap_dead / is_active / active_count
+ *   requires:   mgr != NULL; pid > 0 for register/unregister.
+ *   ensures:    maintains bounded active PID table (<= KIRA_GM_MAX_CLIENTS) without duplicates or leaks.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
+ *   effects:    mutates *mgr.
+ */
 int    kira_gm_init(kira_gm_manager_t *mgr);
 void   kira_gm_reset(kira_gm_manager_t *mgr);
 
@@ -177,6 +184,14 @@ int    kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
 
 /* --- Performance profile synthesizer --- */
 
+/*
+ * Contract: kira_gm_compute_plan / mask_popcount / ioprio_encode / *_str / format_* / detect_topo / apply_*
+ *   requires:   non-NULL input/output pointers; buf_size > 0 for formatters.
+ *   ensures:    builds bounded CPU/IO/GPU/scheduler plan, formats without truncation overflow, and
+ *               validates cache paths against '..' traversal and control/shell chars.
+ *   terminates: bounded by fixed CPU/client/path limits.
+ *   effects:    mutates output structs/buffers (detect_topo/apply_plan_self read/apply OS state).
+ */
 int    kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
                             bool active,
                             kira_gm_plan_t *out_plan);
@@ -196,7 +211,7 @@ const char *kira_gm_gpu_profile_str(kira_gm_gpu_profile_t prof);
 int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size);
 int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size);
 
-/* --- RFC-W11 live Linux topology & self-apply helpers --- */
+/* --- Live Linux topology & self-apply helpers --- */
 
 typedef struct {
     bool affinity_applied;
@@ -215,7 +230,7 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
 int  kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc);
 bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx);
 
-/* --- RFC-W25-T3 shader-cache & launch-env policy helpers --- */
+/* --- Shader-cache & launch-env policy helpers --- */
 
 #define KIRA_GM_SHADER_CACHE_MIN_GB 1u
 #define KIRA_GM_SHADER_CACHE_MAX_GB 64u
@@ -226,7 +241,7 @@ int kira_gamemode_format_mesa_cache_env(const char *dir,
                                         char *out,
                                         size_t out_cap);
 
-/* --- RFC-W26-T3 Q7: Closed-loop ADPF -> SYS_sched_setattr uclamp --- */
+/* --- Closed-loop ADPF -> SYS_sched_setattr uclamp --- */
 
 #define KIRA_GM_UCLAMP_MAX 1024u
 

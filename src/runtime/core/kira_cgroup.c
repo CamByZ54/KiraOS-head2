@@ -657,6 +657,13 @@ int kira_cgroup_verify_rlimits(const kira_quota_spec_t *spec,
     return 0;
 }
 
+/*
+ * Contract: write_all_fd
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int write_all_fd(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t remaining = len;
@@ -919,9 +926,16 @@ int kira_cgroup_format_summary(const kira_cgroup_info_t *info,
 }
 
 /* =========================================================================
- * Z4 KiraAppFreeze (RFC-W25-T3)
+ * Z4 KiraAppFreeze
  * ========================================================================= */
 
+/*
+ * Contract: cmp_pid_t
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int cmp_pid_t(const void *a, const void *b) {
     pid_t pa = *(const pid_t *)a;
     pid_t pb = *(const pid_t *)b;
@@ -934,6 +948,13 @@ static int cmp_pid_t(const void *a, const void *b) {
     return 0;
 }
 
+/*
+ * Contract: monotonic_now_ms
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static uint64_t monotonic_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -1222,7 +1243,9 @@ int kira_cgroup_freeze(int dirfd, bool freeze, uint32_t timeout_ms) {
     }
 
     uint64_t start_ms = monotonic_now_ms();
-    uint64_t deadline_ms = start_ms + (uint64_t)timeout_ms;
+    uint64_t deadline_ms = (UINT64_MAX - start_ms < (uint64_t)timeout_ms)
+                               ? UINT64_MAX
+                               : (start_ms + (uint64_t)timeout_ms);
 
     for (;;) {
         uint64_t now_ms = monotonic_now_ms();

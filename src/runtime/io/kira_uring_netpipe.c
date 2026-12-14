@@ -123,7 +123,11 @@ int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
     ctx->effective_sqe_flags = 0u;
     ctx->has_send_zc = false;
     ctx->send_zc_enabled = false;
-    ctx->has_provided_buf_ring = caps->has_provided_buf_ring;
+    ctx->has_provided_buf_ring = false;
+    ctx->landlock_abi = 0u;
+    ctx->landlock_requested = 0u;
+    ctx->landlock_effective = 0u;
+    ctx->landlock_degraded = 0u;
     if (caps->landlock_abi != 0u) {
         (void)kira_unp_landlock_mask(ctx, caps->landlock_abi, KIRA_UNP_LL_ALL_MASK);
     }
@@ -138,8 +142,11 @@ int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
         ctx->effective_sqe_flags = 0u;
         ctx->has_send_zc = false;
         ctx->send_zc_enabled = false;
+        ctx->has_provided_buf_ring = false;
         return KIRA_UNP_OK;
     }
+
+    ctx->has_provided_buf_ring = caps->has_provided_buf_ring;
 
     if (caps->has_zcrx && caps->has_registered_ring) {
         ctx->backend = KIRA_UNP_BACKEND_URING_ZCRX;

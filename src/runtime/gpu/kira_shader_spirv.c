@@ -161,6 +161,13 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
     return KIRA_SPV_ERR_MALFORMED_STRING;
 }
 
+/*
+ * Contract: kira_spv_validate_header_words
+ *   requires:   r != NULL && out != NULL; at least KIRA_SPV_HEADER_WORDS readable.
+ *   ensures:    validates SPIR-V magic/endianness, version, bound > 0, schema == 0.
+ *   terminates: always (constant-time).
+ *   effects:    populates *out header fields and returns KIRA_SPV_OK on valid header.
+ */
 static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t *r,
                                                         bool byte_swapped,
                                                         kira_spv_module_t *out) {
@@ -204,6 +211,14 @@ static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t 
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_process_inst
+ *   requires:   r != NULL && out != NULL; wc >= 1 and inst_base + wc <= total_words.
+ *   ensures:    validates IDs against out->bound, records capabilities/entry points/decorations,
+ *               and invokes visitor callback if non-NULL.
+ *   terminates: always, in O(wc) steps.
+ *   effects:    mutates *out metadata arrays/counts and invokes visitor.
+ */
 static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                                                size_t pos,
                                                size_t word_offset,
@@ -635,6 +650,13 @@ kira_spv_status_t kira_spv_parse_words_ex(const uint32_t *words,
     return kira_spv_parse_stream(&reader, word_count, swap, visitor, user_data, out);
 }
 
+/*
+ * Contract: kira_spv_parse_words
+ *   requires:   words != NULL when word_count > 0; out != NULL.
+ *   ensures:    delegates to kira_spv_parse_words_ex with NULL visitor.
+ *   terminates: always, in O(word_count) steps.
+ *   effects:    populates *out on success, zeroes *out on failure.
+ */
 kira_spv_status_t kira_spv_parse_words(const uint32_t *words,
                                        size_t word_count,
                                        kira_spv_module_t *out) {
@@ -685,6 +707,13 @@ kira_spv_status_t kira_spv_parse_bytes_ex(const uint8_t *bytes,
     return kira_spv_parse_stream(&reader, word_count, is_be, visitor, user_data, out);
 }
 
+/*
+ * Contract: kira_spv_parse_bytes
+ *   requires:   bytes != NULL when byte_len > 0; out != NULL.
+ *   ensures:    delegates to kira_spv_parse_bytes_ex with NULL visitor.
+ *   terminates: always, in O(byte_len) steps.
+ *   effects:    populates *out on success, zeroes *out on failure.
+ */
 kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
                                        size_t byte_len,
                                        kira_spv_module_t *out) {
@@ -860,6 +889,10 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             break;
         }
 
+        if ((size_t)wc > SIZE_MAX - total_words) {
+            st = KIRA_SPV_ERR_OVERFLOW;
+            break;
+        }
         buf_pos += inst_bytes;
         total_words += (size_t)wc;
     }
@@ -873,6 +906,13 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_has_capability
+ *   requires:   mod != NULL.
+ *   ensures:    returns true iff capability is recorded in bitmask or list.
+ *   terminates: always, in O(capability_count) worst-case steps.
+ *   effects:    none (pure).
+ */
 bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability) {
     if (!mod) {
         return false;
@@ -889,6 +929,13 @@ bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability) 
     return false;
 }
 
+/*
+ * Contract: kira_spv_find_entry_point
+ *   requires:   mod != NULL && name != NULL.
+ *   ensures:    returns matching entry point pointer or NULL if not found.
+ *   terminates: always, in O(entry_point_count) steps.
+ *   effects:    none (pure).
+ */
 const kira_spv_entry_point_t *kira_spv_find_entry_point(const kira_spv_module_t *mod,
                                                         const char *name) {
     if (!mod || !name) {
@@ -902,6 +949,13 @@ const kira_spv_entry_point_t *kira_spv_find_entry_point(const kira_spv_module_t 
     return NULL;
 }
 
+/*
+ * Contract: kira_spv_get_decoration
+ *   requires:   mod != NULL.
+ *   ensures:    returns true and writes *out_literal (if non-NULL) iff decoration matches.
+ *   terminates: always, in O(decoration_count) steps.
+ *   effects:    writes *out_literal on match.
+ */
 bool kira_spv_get_decoration(const kira_spv_module_t *mod,
                              uint32_t target_id,
                              uint32_t decoration,
@@ -986,6 +1040,13 @@ const char *kira_spv_status_str(kira_spv_status_t status) {
 
 /* ========================= Synthetic SPIR-V Builder ========================= */
 
+/*
+ * Contract: kira_spv_builder_init
+ *   requires:   b != NULL && buffer != NULL && major > 0.
+ *   ensures:    initializes builder with reserved 5-word header.
+ *   terminates: always (constant-time).
+ *   effects:    zeroes header words in buffer and initializes *b.
+ */
 kira_spv_status_t kira_spv_builder_init(kira_spv_builder_t *b,
                                         uint32_t *buffer,
                                         size_t capacity_words,
@@ -1012,6 +1073,13 @@ kira_spv_status_t kira_spv_builder_init(kira_spv_builder_t *b,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_builder_alloc_id
+ *   requires:   b != NULL.
+ *   ensures:    returns unique ID in [1, KIRA_SPV_MAX_BOUND) or 0 on exhaustion.
+ *   terminates: always (constant-time).
+ *   effects:    increments b->next_id on success.
+ */
 uint32_t kira_spv_builder_alloc_id(kira_spv_builder_t *b) {
     if (!b || b->next_id == 0u || b->next_id >= KIRA_SPV_MAX_BOUND) {
         return 0u;
@@ -1019,6 +1087,13 @@ uint32_t kira_spv_builder_alloc_id(kira_spv_builder_t *b) {
     return b->next_id++;
 }
 
+/*
+ * Contract: kira_spv_builder_emit_raw
+ *   requires:   b != NULL && b->words != NULL.
+ *   ensures:    appends instruction word + operands if capacity permits without overflow.
+ *   terminates: always, in O(operand_count) steps.
+ *   effects:    writes to b->words and advances b->length.
+ */
 kira_spv_status_t kira_spv_builder_emit_raw(kira_spv_builder_t *b,
                                             uint16_t opcode,
                                             const uint32_t *operands,
@@ -1041,11 +1116,25 @@ kira_spv_status_t kira_spv_builder_emit_raw(kira_spv_builder_t *b,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_builder_emit_capability
+ *   requires:   b != NULL.
+ *   ensures:    emits OpCapability with capability operand.
+ *   terminates: always (constant-time).
+ *   effects:    mutates builder buffer via kira_spv_builder_emit_raw.
+ */
 kira_spv_status_t kira_spv_builder_emit_capability(kira_spv_builder_t *b,
                                                    uint32_t capability) {
     return kira_spv_builder_emit_raw(b, KIRA_SPV_OP_CAPABILITY, &capability, 1u);
 }
 
+/*
+ * Contract: kira_spv_builder_emit_entry_point
+ *   requires:   b != NULL && name != NULL.
+ *   ensures:    emits OpEntryPoint with NUL-terminated packed UTF-8 name.
+ *   terminates: always, in O(strlen(name)) steps.
+ *   effects:    mutates builder buffer via kira_spv_builder_emit_raw.
+ */
 kira_spv_status_t kira_spv_builder_emit_entry_point(kira_spv_builder_t *b,
                                                     uint32_t execution_model,
                                                     uint32_t entry_id,
@@ -1110,6 +1199,13 @@ kira_spv_status_t kira_spv_builder_emit_entry_point(kira_spv_builder_t *b,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_builder_emit_execution_mode
+ *   requires:   b != NULL; param_count <= 4.
+ *   ensures:    emits OpExecutionMode instruction.
+ *   terminates: always, in O(param_count) steps.
+ *   effects:    mutates builder buffer via kira_spv_builder_emit_raw.
+ */
 kira_spv_status_t kira_spv_builder_emit_execution_mode(kira_spv_builder_t *b,
                                                        uint32_t entry_id,
                                                        uint32_t mode,
@@ -1143,6 +1239,13 @@ kira_spv_status_t kira_spv_builder_emit_execution_mode(kira_spv_builder_t *b,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_builder_emit_decorate
+ *   requires:   b != NULL.
+ *   ensures:    emits OpDecorate instruction with optional literal.
+ *   terminates: always (constant-time).
+ *   effects:    mutates builder buffer via kira_spv_builder_emit_raw.
+ */
 kira_spv_status_t kira_spv_builder_emit_decorate(kira_spv_builder_t *b,
                                                  uint32_t target_id,
                                                  uint32_t decoration,
@@ -1166,6 +1269,13 @@ kira_spv_status_t kira_spv_builder_emit_decorate(kira_spv_builder_t *b,
     return st;
 }
 
+/*
+ * Contract: kira_spv_builder_finalize
+ *   requires:   b != NULL && b->words != NULL && b->length >= KIRA_SPV_HEADER_WORDS.
+ *   ensures:    writes 5-word SPIR-V header and outputs final word count.
+ *   terminates: always (constant-time).
+ *   effects:    writes b->words[0..4] and *out_word_count (if non-NULL).
+ */
 kira_spv_status_t kira_spv_builder_finalize(kira_spv_builder_t *b,
                                             size_t *out_word_count) {
     if (!b || !b->words || b->length < KIRA_SPV_HEADER_WORDS) {

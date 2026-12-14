@@ -158,6 +158,44 @@ void kira_vkpipe_compute_hmac256(const uint8_t *key,
     kira_hmac_sha256(k, key_len, p, payload_len, out_hmac);
 }
 
+/*
+ * Contract: kira_vkpipe_fnv1a64_update
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    continues 64-bit FNV-1a hash over len bytes.
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
+uint64_t kira_vkpipe_fnv1a64_update(uint64_t hash, const void *data, size_t len) {
+    if (data == NULL || len == 0u) {
+        return hash;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = hash;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_vkpipe_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 64-bit FNV-1a hash of data[0..len-1].
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
+uint64_t kira_vkpipe_fnv1a64(const void *data, size_t len) {
+    return kira_vkpipe_fnv1a64_update(UINT64_C(14695981039346656037), data, len);
+}
+
+/*
+ * Contract: kira_vkpipe_make_key
+ *   requires:   shader_bytes != NULL when shader_len > 0.
+ *   ensures:    returns 64-bit domain-separated pipeline key derived from SHA-256.
+ *   terminates: always, in O(shader_len) steps.
+ *   effects:    none (pure).
+ */
 uint64_t kira_vkpipe_make_key(const void *shader_bytes,
                               size_t shader_len,
                               uint32_t stage_mask,
@@ -173,6 +211,13 @@ uint64_t kira_vkpipe_make_key(const void *shader_bytes,
  * Standard 32-Byte Khronos Vulkan Pipeline Cache Header API
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_vkpipe_hdr_build
+ *   requires:   out_buf != NULL (32 writable bytes) && uuid != NULL.
+ *   ensures:    writes canonical 32-byte Khronos pipeline cache header.
+ *   terminates: always (constant-time).
+ *   effects:    writes out_buf[0..31].
+ */
 kira_vkpipe_status_t kira_vkpipe_hdr_build(
     uint8_t out_buf[KIRA_VKPIPE_HEADER_SIZE],
     uint32_t vendor_id,
@@ -190,6 +235,13 @@ kira_vkpipe_status_t kira_vkpipe_hdr_build(
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_hdr_validate
+ *   requires:   hdr != NULL.
+ *   ensures:    returns OK iff header_size == 32 and header_version == 1.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 kira_vkpipe_status_t kira_vkpipe_hdr_validate(const kira_vkpipe_header_t *hdr) {
     if (hdr == NULL) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
@@ -203,6 +255,13 @@ kira_vkpipe_status_t kira_vkpipe_hdr_validate(const kira_vkpipe_header_t *hdr) {
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_hdr_parse
+ *   requires:   buf != NULL && out_hdr != NULL.
+ *   ensures:    validates buf_len >= 32 and parses/validates 32-byte Khronos header.
+ *   terminates: always (constant-time).
+ *   effects:    populates *out_hdr on OK; zeroes *out_hdr on error.
+ */
 kira_vkpipe_status_t kira_vkpipe_hdr_parse(
     const uint8_t *buf,
     size_t buf_len,
@@ -230,6 +289,13 @@ kira_vkpipe_status_t kira_vkpipe_hdr_parse(
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_hdr_matches_gpu
+ *   requires:   hdr != NULL && uuid != NULL.
+ *   ensures:    returns true iff hdr is valid and vendor/device/UUID match.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 bool kira_vkpipe_hdr_matches_gpu(
     const kira_vkpipe_header_t *hdr,
     uint32_t vendor_id,
@@ -538,7 +604,8 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
         store->updates++;
 
         kira_vkpipe_slab_lru_promote(store, existing);
-        while (blob_size > store->max_bytes - store->used_bytes &&
+        while ((store->used_bytes > store->max_bytes ||
+                blob_size > store->max_bytes - store->used_bytes) &&
                store->lru_tail != existing) {
             kira_vkpipe_slab_evict_tail(store);
         }
@@ -561,6 +628,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
     entry->blob_size = blob_size;
 
     while (store->entry_count >= store->max_entries ||
+           store->used_bytes > store->max_bytes ||
            blob_size > store->max_bytes - store->used_bytes) {
         if (store->lru_tail == NULL) {
             break;
@@ -630,6 +698,13 @@ size_t kira_vkpipe_slab_serialized_size(const kira_vkpipe_slab_store_t *store) {
     return total;
 }
 
+/*
+ * Contract: kira_vkpipe_slab_serialize
+ *   requires:   store != NULL && store->buckets != NULL.
+ *   ensures:    serializes slab store with 32-byte Khronos header and HMAC-SHA256 tag.
+ *   terminates: always, in O(entry_count + used_bytes) steps.
+ *   effects:    writes out_buf and *out_written (if non-NULL).
+ */
 kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     const kira_vkpipe_slab_store_t *store,
     uint8_t *out_buf,
@@ -699,6 +774,14 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_slab_deserialize
+ *   requires:   store != NULL && in_buf != NULL.
+ *   ensures:    verifies header, GPU match (if requested), HMAC-SHA256, per-blob SHA-256,
+ *               and duplicate keys before loading into slab store.
+ *   terminates: always, in O(in_len) steps.
+ *   effects:    populates store and writes *out_loaded (if non-NULL).
+ */
 kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
     kira_vkpipe_slab_store_t *store,
     const uint8_t *in_buf,
@@ -952,6 +1035,13 @@ static void kira_vkpipe_evict_tail(kira_vkpipe_cache_t *cache) {
     free(victim);
 }
 
+/*
+ * Contract: kira_vkpipe_init
+ *   requires:   cache != NULL && uuid != NULL && max_entries > 0 && max_bytes > 0.
+ *   ensures:    initializes pipeline cache with bucket table and GPU header.
+ *   terminates: always (constant-time).
+ *   effects:    allocates cache->buckets and initializes *cache.
+ */
 kira_vkpipe_status_t kira_vkpipe_init(
     kira_vkpipe_cache_t *cache,
     uint32_t vendor_id,
@@ -1014,6 +1104,13 @@ void kira_vkpipe_destroy(kira_vkpipe_cache_t *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
+/*
+ * Contract: kira_vkpipe_put
+ *   requires:   cache != NULL && blob != NULL && blob_size > 0 && valid stage_mask.
+ *   ensures:    inserts/updates entry and evicts LRU entries to satisfy budget without underflow.
+ *   terminates: always, in O(evictions + blob_size) steps.
+ *   effects:    allocates/frees entries and updates cache LRU and stats.
+ */
 kira_vkpipe_status_t kira_vkpipe_put(
     kira_vkpipe_cache_t *cache,
     uint64_t key,
@@ -1057,7 +1154,8 @@ kira_vkpipe_status_t kira_vkpipe_put(
 
         kira_vkpipe_lru_promote(cache, existing);
 
-        while (blob_size > cache->max_bytes - cache->used_bytes &&
+        while ((cache->used_bytes > cache->max_bytes ||
+                blob_size > cache->max_bytes - cache->used_bytes) &&
                cache->lru_tail != existing) {
             kira_vkpipe_evict_tail(cache);
         }
@@ -1078,6 +1176,7 @@ kira_vkpipe_status_t kira_vkpipe_put(
     entry->blob_size  = blob_size;
 
     while (cache->entry_count >= cache->max_entries ||
+           cache->used_bytes > cache->max_bytes ||
            blob_size > cache->max_bytes - cache->used_bytes) {
         if (cache->lru_tail == NULL) {
             break;
@@ -1096,6 +1195,13 @@ kira_vkpipe_status_t kira_vkpipe_put(
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_get
+ *   requires:   cache != NULL && cache->buckets != NULL.
+ *   ensures:    copies cached blob to out_buf and promotes entry to MRU on hit.
+ *   terminates: always, in O(bucket_chain + blob_size) steps.
+ *   effects:    writes out_buf, *out_size, *out_stage_mask, and updates hit/miss stats.
+ */
 kira_vkpipe_status_t kira_vkpipe_get(
     kira_vkpipe_cache_t *cache,
     uint64_t key,
@@ -1196,6 +1302,13 @@ size_t kira_vkpipe_serialized_size(const kira_vkpipe_cache_t *cache) {
     return total;
 }
 
+/*
+ * Contract: kira_vkpipe_serialize
+ *   requires:   cache != NULL && cache->buckets != NULL.
+ *   ensures:    serializes cache entries with 32-byte Khronos header and HMAC-SHA256 tag.
+ *   terminates: always, in O(entry_count + used_bytes) steps.
+ *   effects:    writes out_buf and *out_written (if non-NULL).
+ */
 kira_vkpipe_status_t kira_vkpipe_serialize(
     const kira_vkpipe_cache_t *cache,
     uint8_t *out_buf,
@@ -1268,6 +1381,14 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
     return KIRA_VKPIPE_OK;
 }
 
+/*
+ * Contract: kira_vkpipe_deserialize
+ *   requires:   cache != NULL && in_buf != NULL.
+ *   ensures:    verifies header, GPU match (if requested), HMAC-SHA256, per-blob SHA-256,
+ *               and duplicate keys before loading into cache.
+ *   terminates: always, in O(in_len) steps.
+ *   effects:    populates cache and writes *out_loaded (if non-NULL).
+ */
 kira_vkpipe_status_t kira_vkpipe_deserialize(
     kira_vkpipe_cache_t *cache,
     const uint8_t *in_buf,

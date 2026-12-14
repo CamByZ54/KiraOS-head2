@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /*
- * N134 Kira-FastACL: Deterministic deny-first capability bitmask ACL evaluator
+ * Kira-FastACL: Deterministic deny-first capability bitmask ACL evaluator
  * (clean-room NT SeAccessCheck / NtAccessCheck model) + pathname AF_UNIX
  * socket residual gate closing the Linux Landlock ABI 6 pathname-socket gap
  * and macOS cfprefsd cross-app preference domain bypasses.

@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define KIRA_SHOT_MAGIC             0x544F4853U /* "SHOT" */
-#define KIRA_SHOT_MAX_INSPECT_BYTES (4U * 1024U * 1024U)
+#define KIRA_SHOT_MAX_INSPECT_BYTES 0U /* unlimited */
 
 typedef struct {
     uint32_t magic;

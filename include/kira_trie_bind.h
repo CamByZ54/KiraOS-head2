@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 /*
- * Kira-TrieBind (N143, RFC-W39) — Mach-O Export Trie ULEB128 Resolver &
+ * Kira-TrieBind — Mach-O Export Trie ULEB128 Resolver &
  * LC_DYLD_CHAINED_FIXUPS Live Relocator with Hard Execution Gate.
  * Pure ISO C11, zero heap, zero static .bss, strict bounds & overflow checks.
  */
@@ -74,21 +74,48 @@ typedef struct {
     uint32_t rejected;
 } kira_chained_fixup_stats_t;
 
-/* Decode an unsigned LEB128 integer with strict 64-bit shift overflow & bounds checks. */
+/*
+ * Contract: kira_trie_read_uleb128
+ *   requires:   buf != NULL, pos != NULL, out != NULL.
+ *   ensures:    on KIRA_TRIE_OK, *out holds the decoded uint64_t and *pos advances past it;
+ *               rejects truncated buffers and >= 64-bit shift overflows.
+ *   terminates: bounded by min(10, len - *pos).
+ *   effects:    writes *pos and *out.
+ */
 int kira_trie_read_uleb128(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out);
 
-/* Iterative bounded-depth Mach-O export trie lookup (cycle-safe, visited budget <= 256). */
+/*
+ * Contract: kira_trie_lookup_symbol
+ *   requires:   trie != NULL, symbol != NULL, out != NULL.
+ *   ensures:    performs iterative bounded-depth Mach-O export trie lookup, rejecting cycles,
+ *               out-of-bounds offsets, and truncated terminal records.
+ *   terminates: bounded by KIRA_TRIE_MAX_VISITED_NODES (256) and trie_len.
+ *   effects:    writes *out.
+ */
 int kira_trie_lookup_symbol(const uint8_t *trie, size_t trie_len,
                             const char *symbol, kira_trie_sym_t *out);
 
-/* Apply 64-bit chained-pointer rebase & bind fixups in-place with bounds/alignment checks. */
+/*
+ * Contract: kira_chained_apply_fixups
+ *   requires:   image_rw != NULL, image_len >= 8, (import_count == 0 || imports != NULL).
+ *   ensures:    applies 64-bit chained-pointer rebase & bind fixups in-place with strict
+ *               alignment, reserved-bit, ordinal, and overflow checks.
+ *   terminates: bounded by image_len / 8 (offset strictly advances >= 8 bytes per step).
+ *   effects:    patches image_rw in-place and updates *stats (if non-NULL).
+ */
 int kira_chained_apply_fixups(uint8_t *image_rw, size_t image_len,
                               uint64_t load_base,
                               const uint64_t *imports, uint32_t import_count,
                               uint32_t page_start_offset,
                               kira_chained_fixup_stats_t *stats);
 
-/* Built-in selftest including live mmap(RW) -> apply fixups -> mprotect(RO) -> munmap gate. */
+/*
+ * Contract: kira_trie_bind_selftest
+ *   requires:   none.
+ *   ensures:    verifies ULEB128 overflow, export trie cycle detection, and live mmap/mprotect fixups.
+ *   terminates: O(1)
+ *   effects:    temporary anonymous mmap/mprotect/munmap in selftest.
+ */
 int kira_trie_bind_selftest(void);
 
 #ifdef __cplusplus

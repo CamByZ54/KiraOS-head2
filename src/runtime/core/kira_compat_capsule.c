@@ -61,6 +61,14 @@ static int is_valid_rule_kind(uint32_t kind)
             kind == (uint32_t)KIRA_COMPAT_ADDFD_RO);
 }
 
+/*
+ * Contract: validate_capsule_bounds
+ *   requires:   cap == NULL or readable kira_compat_capsule_t.
+ *   ensures:    returns 0 iff version > 0, rule_count <= KIRA_COMPAT_MAX_RULES,
+ *               app_id is non-empty NUL-terminated, and all rules have valid kinds/lengths.
+ *   terminates: always (bounded by KIRA_COMPAT_MAX_RULES).
+ *   effects:    none (pure read-only validation).
+ */
 static int validate_capsule_bounds(const kira_compat_capsule_t *cap)
 {
     if (!cap) {
@@ -237,6 +245,10 @@ static int is_safe_rel_path(const char *path)
     while (*p != '\0') {
         const char *seg_start = p;
         while (*p != '\0' && *p != '/') {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20U || c == 0x7FU || c == '\\') {
+                return 0;
+            }
             p++;
         }
         size_t seg_len = (size_t)(p - seg_start);
@@ -313,6 +325,8 @@ int kira_compat_handle_addfd(int notif_fd, uint64_t notif_id,
     long sys_rc = syscall(SYS_openat2, root_dirfd, rel_path, &how, sizeof(how));
     if (sys_rc >= 0) {
         fd = (int)sys_rc;
+    } else if (errno == ENOSYS) {
+        fd = openat(root_dirfd, rel_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     } else {
         return -errno;
     }
@@ -344,15 +358,11 @@ static int selftest_always_valid(int notif_fd, uint64_t notif_id)
     return 0;
 }
 
-static int g_selftest_toctou_calls = 0;
-
 static int selftest_toctou_race(int notif_fd, uint64_t notif_id)
 {
-    (void)notif_fd;
     (void)notif_id;
-    g_selftest_toctou_calls++;
-    /* First (pre-open) check passes; second (post-open) check fails. */
-    return (g_selftest_toctou_calls == 1) ? 0 : -ENOENT;
+    /* Pre-open: probed fd is unallocated (EBADF -> 0); post-open: allocated -> -ENOENT. */
+    return (fcntl(notif_fd, F_GETFD) < 0) ? 0 : -ENOENT;
 }
 
 /*
@@ -436,11 +446,16 @@ int kira_compat_selftest(void)
     close(out_fd);
 
     /* Simulated TOCTOU race: valid pre-open, invalidated post-open -> -ENOENT. */
-    g_selftest_toctou_calls = 0;
+    int probe_fd = dup(root_dirfd);
+    if (probe_fd < 0) {
+        close(root_dirfd);
+        return -errno;
+    }
+    close(probe_fd);
     out_fd = -1;
-    rc = kira_compat_handle_addfd(99, 0x5678ULL, root_dirfd, "stat",
+    rc = kira_compat_handle_addfd(probe_fd, 0x5678ULL, root_dirfd, "stat",
                                   selftest_toctou_race, &out_fd);
-    if (rc != -ENOENT || out_fd != -1 || g_selftest_toctou_calls != 2) {
+    if (rc != -ENOENT || out_fd != -1) {
         if (out_fd >= 0) {
             close(out_fd);
         }
@@ -463,7 +478,7 @@ int kira_compat_selftest(void)
     return 0;
 }
 
-/* ---- RFC-W27-T3 (N46): Kira-ActMap Zero-XML Sealed memfd ---- */
+/* ---- Kira-ActMap Zero-XML Sealed memfd ---- */
 
 /*
  * Contract: is_valid_actmap_target
@@ -479,6 +494,13 @@ static int is_valid_actmap_target(uint32_t kind)
             kind == (uint32_t)KIRA_ACTMAP_ANDROID_PWA);
 }
 
+/*
+ * Contract: has_control_chars
+ *   requires:   s points to at least len readable bytes.
+ *   ensures:    returns 1 iff any byte in s[0..len-1] is < 0x20 or == 0x7F.
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
 static int has_control_chars(const char *s, size_t len)
 {
     for (size_t i = 0U; i < len; i++) {

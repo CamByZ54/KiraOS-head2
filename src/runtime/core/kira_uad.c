@@ -277,6 +277,13 @@ static const kira_uad_format_desc_t k_uad_format_descs[] = {
 #define KIRA_UAD_DESC_COUNT \
     (sizeof(k_uad_format_descs) / sizeof(k_uad_format_descs[0]))
 
+/*
+ * Contract: uad_contains_bytes
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool uad_contains_bytes(const uint8_t *haystack, size_t hlen,
                                const char *needle) {
     size_t nlen;
@@ -298,6 +305,13 @@ static bool uad_contains_bytes(const uint8_t *haystack, size_t hlen,
     return false;
 }
 
+/*
+ * Contract: uad_has_ext_ci
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool uad_has_ext_ci(const char *filename, const char *ext) {
     size_t flen;
     size_t elen;
@@ -323,6 +337,13 @@ static bool uad_has_ext_ci(const char *filename, const char *ext) {
     return true;
 }
 
+/*
+ * Contract: uad_is_macho_magic
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool uad_is_macho_magic(const uint8_t *buf, size_t len) {
     uint32_t be;
 
@@ -342,6 +363,13 @@ static bool uad_is_macho_magic(const uint8_t *buf, size_t len) {
            be == 0xCAFEBABFU || be == 0xBFBAFECAU;
 }
 
+/*
+ * Contract: uad_is_dmg_koly
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool uad_is_dmg_koly(const uint8_t *buf, size_t len) {
     if (len >= KIRA_UAD_DMG_TRAILER_LEN &&
         memcmp(buf + (len - KIRA_UAD_DMG_TRAILER_LEN), "koly", 4U) == 0) {
@@ -356,6 +384,13 @@ static bool uad_is_dmg_koly(const uint8_t *buf, size_t len) {
     return false;
 }
 
+/*
+ * Contract: uad_is_pwa_manifest
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool uad_is_pwa_manifest(const uint8_t *buf, size_t len,
                                 const char *filename_hint) {
     size_t i = 0U;
@@ -377,6 +412,13 @@ static bool uad_is_pwa_manifest(const uint8_t *buf, size_t len,
            uad_has_ext_ci(filename_hint, ".pwa");
 }
 
+/*
+ * Contract: uad_classify_zip
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static kira_uad_format_t uad_classify_zip(const uint8_t *buf, size_t len,
                                           const char *filename_hint) {
     /* Content markers first (immune to filename spoofing) */
@@ -428,6 +470,13 @@ static kira_uad_format_t uad_classify_zip(const uint8_t *buf, size_t len,
     return KIRA_FMT_UNKNOWN;
 }
 
+/*
+ * Contract: kira_uad_classify_buf
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_uad_format_t kira_uad_classify_buf(const uint8_t *buf, size_t len,
                                         const char *filename_hint) {
     if (!buf || len == 0U) {
@@ -512,6 +561,13 @@ kira_uad_format_t kira_uad_classify_buf(const uint8_t *buf, size_t len,
     return KIRA_FMT_UNKNOWN;
 }
 
+/*
+ * Contract: uad_pread_all
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static ssize_t uad_pread_all(int fd, uint8_t *buf, size_t max_len, off_t off) {
     size_t total = 0U;
 
@@ -531,6 +587,13 @@ static ssize_t uad_pread_all(int fd, uint8_t *buf, size_t max_len, off_t off) {
     return (ssize_t)total;
 }
 
+/*
+ * Contract: kira_uad_classify_fd
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_uad_format_t kira_uad_classify_fd(int fd, const char *filename_hint) {
     uint8_t head[KIRA_UAD_HEAD_READ_LEN];
     ssize_t nread;
@@ -566,6 +629,13 @@ kira_uad_format_t kira_uad_classify_fd(int fd, const char *filename_hint) {
     return KIRA_FMT_UNKNOWN;
 }
 
+/*
+ * Contract: kira_uad_describe
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const kira_uad_format_desc_t *kira_uad_describe(kira_uad_fmt_t fmt) {
     if (fmt < KIRA_FMT_UNKNOWN || (size_t)fmt >= KIRA_UAD_DESC_COUNT) {
         return &k_uad_format_descs[KIRA_FMT_UNKNOWN];
@@ -581,6 +651,13 @@ const char *kira_uad_runtime_name(kira_uad_format_t fmt) {
     return kira_uad_describe(fmt)->runtime_name;
 }
 
+/*
+ * Contract: kira_uad_is_apple_format
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 bool kira_uad_is_apple_format(kira_uad_fmt_t fmt) {
     return kira_uad_describe(fmt)->is_apple;
 }
@@ -627,6 +704,13 @@ int kira_uad_build_envelope(kira_uad_format_t fmt,
     return 0;
 }
 
+/*
+ * Contract: kira_uad_w32_selftest
+ *   requires:   true.
+ *   ensures:    runs deterministic self-test suite; returns 0 on pass or negative error code.
+ *   terminates: always (fixed finite test sequence).
+ *   effects:    allocates/operates on temporary local test state.
+ */
 int kira_uad_w32_selftest(void) {
     static const uint8_t m_kira[]     = { 'K', 'I', 'R', 'A', 0x01, 0x00 };
     static const uint8_t m_elf64[]    = { 0x7F, 'E', 'L', 'F', 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00 };

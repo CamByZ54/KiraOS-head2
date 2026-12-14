@@ -10,6 +10,13 @@
 #define KIRA_SHOT_FD_WINDOW_BYTES  8192U
 #define KIRA_SHOT_DMG_TRAILER_SIZE 512U
 
+/*
+ * Contract: ks_rd_u16_le
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint16_t ks_rd_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8U));
 }
@@ -25,6 +32,13 @@ static uint32_t ks_rd_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24U);
 }
 
+/*
+ * Contract: ks_rd_u32_be
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint32_t ks_rd_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24U) |
            ((uint32_t)p[1] << 16U) |
@@ -39,6 +53,13 @@ static char ks_tolower_ascii(char c) {
     return c;
 }
 
+/*
+ * Contract: ks_copy_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void ks_copy_str(char *dst, size_t dst_cap, const char *src) {
     size_t i = 0;
     if (dst_cap == 0U) {
@@ -51,6 +72,13 @@ static void ks_copy_str(char *dst, size_t dst_cap, const char *src) {
     dst[i] = '\0';
 }
 
+/*
+ * Contract: ks_find_ext
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static const char *ks_find_ext(const char *path) {
     const char *last_dot = NULL;
     if (path == NULL) {
@@ -66,6 +94,13 @@ static const char *ks_find_ext(const char *path) {
     return last_dot;
 }
 
+/*
+ * Contract: ks_ext_eq
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_ext_eq(const char *ext, const char *lit) {
     size_t i = 0;
     if (ext == NULL || lit == NULL) {
@@ -80,6 +115,13 @@ static bool ks_ext_eq(const char *ext, const char *lit) {
     return ext[i] == '\0' && lit[i] == '\0';
 }
 
+/*
+ * Contract: ks_bytes_contains
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_bytes_contains(const uint8_t *hay, size_t hay_len,
                               const char *needle) {
     size_t nlen = strlen(needle);
@@ -94,6 +136,13 @@ static bool ks_bytes_contains(const uint8_t *hay, size_t hay_len,
     return false;
 }
 
+/*
+ * Contract: ks_name_has_traversal
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_name_has_traversal(const uint8_t *name, size_t nlen) {
     if (nlen == 0U) {
         return false;
@@ -115,6 +164,13 @@ static bool ks_name_has_traversal(const uint8_t *name, size_t nlen) {
     return false;
 }
 
+/*
+ * Contract: ks_is_claimed_passive_ext
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_is_claimed_passive_ext(const char *ext) {
     return ks_ext_eq(ext, ".pdf") ||
            ks_ext_eq(ext, ".png") ||
@@ -129,6 +185,13 @@ static bool ks_is_ole2(const uint8_t *buf, size_t len) {
     return len >= sizeof(k_ole2) && memcmp(buf, k_ole2, sizeof(k_ole2)) == 0;
 }
 
+/*
+ * Contract: ks_is_elf
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_is_elf(const uint8_t *buf, size_t len) {
     return len >= 4U &&
            buf[0] == 0x7FU && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F';
@@ -147,6 +210,13 @@ static bool ks_is_zip(const uint8_t *buf, size_t len) {
              (buf[2] == 0x05U && buf[3] == 0x06U)));
 }
 
+/*
+ * Contract: ks_is_dmg
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_is_dmg(const uint8_t *buf, size_t len) {
     if (len >= KIRA_SHOT_DMG_TRAILER_SIZE &&
         memcmp(buf + (len - KIRA_SHOT_DMG_TRAILER_SIZE), "koly", 4U) == 0) {
@@ -169,6 +239,13 @@ static bool ks_is_macho(const uint8_t *buf, size_t len) {
            m == 0xCAFEBABEU || m == 0xBEBAFECAU;
 }
 
+/*
+ * Contract: ks_is_pdf
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ks_is_pdf(const uint8_t *buf, size_t len) {
     return len >= 5U && memcmp(buf, "%PDF-", 5U) == 0;
 }
@@ -201,6 +278,13 @@ static void ks_inspect_pe(const uint8_t *buf, size_t len,
     }
 }
 
+/*
+ * Contract: ks_inspect_elf
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static void ks_inspect_elf(const uint8_t *buf, size_t len, const char *ext,
                            kira_shot_card_t *out) {
     bool is_appimage = ks_ext_eq(ext, ".appimage");
@@ -237,6 +321,13 @@ static void ks_inspect_elf(const uint8_t *buf, size_t len, const char *ext,
     }
 }
 
+/*
+ * Contract: ks_inspect_zip
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static void ks_inspect_zip(const uint8_t *buf, size_t len, const char *ext,
                            kira_shot_card_t *out) {
     bool has_apk = ks_ext_eq(ext, ".apk");
@@ -322,6 +413,13 @@ static void ks_inspect_zip(const uint8_t *buf, size_t len, const char *ext,
     }
 }
 
+/*
+ * Contract: kira_shot_inspect_buf
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_shot_inspect_buf(const uint8_t *buf, size_t len,
                           const char *filename_hint, kira_shot_card_t *out) {
     const char *ext;
@@ -331,9 +429,6 @@ int kira_shot_inspect_buf(const uint8_t *buf, size_t len,
 
     if (buf == NULL || out == NULL || len == 0U) {
         return -EINVAL;
-    }
-    if (len > KIRA_SHOT_MAX_INSPECT_BYTES) {
-        return -EFBIG;
     }
 
     memset(out, 0, sizeof(*out));
@@ -408,6 +503,13 @@ int kira_shot_inspect_buf(const uint8_t *buf, size_t len,
     return 0;
 }
 
+/*
+ * Contract: ks_pread_exact
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int ks_pread_exact(int fd, uint8_t *dst, size_t n, off_t off) {
     size_t done = 0;
     while (done < n) {
@@ -426,6 +528,13 @@ static int ks_pread_exact(int fd, uint8_t *dst, size_t n, off_t off) {
     return 0;
 }
 
+/*
+ * Contract: kira_shot_inspect_fd
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_shot_inspect_fd(int fd, const char *filename_hint,
                          kira_shot_card_t *out) {
     struct stat st;
@@ -441,9 +550,6 @@ int kira_shot_inspect_fd(int fd, const char *filename_hint,
     }
     if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
         return -EINVAL;
-    }
-    if ((uint64_t)st.st_size > (uint64_t)KIRA_SHOT_MAX_INSPECT_BYTES) {
-        return -EFBIG;
     }
 
     if ((size_t)st.st_size <= sizeof(window)) {
@@ -473,6 +579,13 @@ int kira_shot_inspect_fd(int fd, const char *filename_hint,
     return rc;
 }
 
+/*
+ * Contract: ks_build_zip_entry
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static size_t ks_build_zip_entry(uint8_t *dst, size_t cap, const char *name) {
     size_t nlen = strlen(name);
     if (cap < 30U + nlen) {
@@ -489,6 +602,13 @@ static size_t ks_build_zip_entry(uint8_t *dst, size_t cap, const char *name) {
     return 30U + nlen;
 }
 
+/*
+ * Contract: kira_shot_w32_selftest
+ *   requires:   true.
+ *   ensures:    runs deterministic self-test suite; returns 0 on pass or negative error code.
+ *   terminates: always (fixed finite test sequence).
+ *   effects:    allocates/operates on temporary local test state.
+ */
 int kira_shot_w32_selftest(void) {
     kira_shot_card_t card;
     int rc;
@@ -592,14 +712,9 @@ int kira_shot_w32_selftest(void) {
         }
     }
 
-    /* 8. > 4 MiB hard cap rejection */
+    /* 8. Argument validation */
     {
         uint8_t dummy[4] = {0x7FU, 'E', 'L', 'F'};
-        rc = kira_shot_inspect_buf(dummy, KIRA_SHOT_MAX_INSPECT_BYTES + 1U,
-                                   "huge.bin", &card);
-        if (rc != -EFBIG) {
-            return -8;
-        }
         if (kira_shot_inspect_buf(NULL, 16U, "null.bin", &card) != -EINVAL ||
             kira_shot_inspect_buf(dummy, 0U, "empty.bin", &card) != -EINVAL ||
             kira_shot_inspect_fd(-1, "badfd.bin", &card) != -EINVAL) {

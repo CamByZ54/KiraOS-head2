@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /*
- * N171 Kira-CrOSMicroVM: Verified MicroVM Policy, Cap Gate, vBoot & Balloon
+ * Kira-CrOSMicroVM: Verified MicroVM Policy, Cap Gate, vBoot & Balloon
  *
  * Pure ISO C11, 0 B static .bss (all state caller-owned in kira_mvm_ctx_t),
  * zero heap allocation, zero libm:
@@ -191,7 +191,7 @@ uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon);
 int kira_mvm_selftest(void);
 
 /*
- * Wave 47 N211 Kira-CrOS-VirtioFS-Sandbox
+ * Kira-CrOS-VirtioFS-Sandbox
  *
  * Unprivileged virtiofsd sandbox configuration validator:
  *   - Enforces absolute shared_dir with no '..' traversal and blocks
@@ -218,7 +218,7 @@ typedef struct kira_w47_virtiofs_cfg {
 /* Validate unprivileged virtiofs sandbox configuration; returns 0 on PASS, negative on error. */
 int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg);
 
-/* Self-test suite for N211 virtiofs sandbox validation; returns 0 on PASS, negative on FAIL. */
+/* Self-test suite for virtiofs sandbox validation; returns 0 on PASS, negative on FAIL. */
 int kira_w47_virtiofs_sandbox_selftest(void);
 
 /*

@@ -126,6 +126,13 @@ static bool valid_branch_slice(const char *s, size_t len) {
     return true;
 }
 
+/*
+ * Contract: valid_runtime_ref_slice
+ *   requires:   s == NULL || s[0..len-1] readable.
+ *   ensures:    returns true iff s[0..len-1] is a valid 3- or 4-part Flatpak ref without '..', control chars, or '\'.
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
 static bool valid_runtime_ref_slice(const char *s, size_t len) {
     if (!s || len == 0 || len >= KIRA_FLATPAK_REF_MAX) {
         return false;
@@ -481,6 +488,13 @@ typedef enum {
     SEC_OTHER
 } parse_section_t;
 
+/*
+ * Contract: parse_token_list
+ *   requires:   dst != NULL && count != NULL; val == NULL || val[0..val_len-1] readable.
+ *   ensures:    parses ';'-delimited context tokens into dst[*count..KIRA_FLATPAK_MAX_ITEMS-1].
+ *   terminates: always (O(val_len)).
+ *   effects:    writes dst and *count.
+ */
 static int parse_token_list(const char *val, size_t val_len,
                             char dst[][KIRA_FLATPAK_TOKEN_MAX],
                             size_t *count) {
@@ -521,6 +535,13 @@ static int parse_token_list(const char *val, size_t val_len,
     return KIRA_FLATPAK_OK;
 }
 
+/*
+ * Contract: parse_filesystem_list
+ *   requires:   dst != NULL && count != NULL; val == NULL || val[0..val_len-1] readable.
+ *   ensures:    parses ';'-delimited filesystem entries with optional '!' and :ro/:rw/:create.
+ *   terminates: always (O(val_len)).
+ *   effects:    writes dst and *count.
+ */
 static int parse_filesystem_list(const char *val, size_t val_len,
                                  kira_flatpak_fs_entry_t *dst,
                                  size_t *count) {
@@ -786,7 +807,7 @@ int kira_flatpak_parse_metadata_file(const char *path, kira_flatpak_meta_t *out)
         return KIRA_FLATPAK_ERR_FORMAT;
     }
 
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) {
         return KIRA_FLATPAK_ERR_IO;
     }

@@ -145,7 +145,7 @@ typedef struct {
     bool                 has_num_compiler_threads;
     int32_t              num_compiler_threads;                         /* dxvk.numCompilerThreads            */
 
-    /* RFC-W13 modern DXVK 2.x overrides */
+    /* Modern DXVK 2.x overrides */
     bool                 has_enable_graphics_pipeline_library;
     kira_dxvk_tristate_t enable_graphics_pipeline_library;             /* dxvk.enableGraphicsPipelineLibrary */
 
@@ -155,7 +155,7 @@ typedef struct {
     bool                 has_enable_hdr;
     bool                 enable_hdr;                                   /* dxgi.enableHDR                     */
 
-    /* RFC-W18 shader cache budget cap (<= KIRA_DXVK_MAX_CACHE_BYTES) */
+    /* Shader cache budget cap (<= KIRA_DXVK_MAX_CACHE_BYTES) */
     bool                 has_max_cache_bytes;
     uint64_t             max_cache_bytes;                              /* dxvk.maxCacheBytes / vkd3d.maxCacheBytes */
 
@@ -170,6 +170,14 @@ typedef struct {
 /* ========================================================================== */
 
 /* Compute RFC 3174 SHA-1 digest over [data, data + len). */
+/*
+ * Contract: kira_dxvk_sha1 / kira_dxvk_sha1_to_hex / cache_header_* / cache_inspect / preflight / builder
+ *   requires:   non-NULL buffer/struct/path pointers; output capacities sufficient for target format.
+ *   ensures:    bounds-checked DXVK cache header/entry parsing, SHA-1 verification, streaming preflight
+ *               with O_NOFOLLOW, and overflow-safe builder mutations.
+ *   terminates: bounded by buf_len / file size (<= KIRA_DXVK_MAX_CACHE_BYTES).
+ *   effects:    mutates output structs/buffers (preflight_file reads filesystem).
+ */
 kira_dxvk_status_t kira_dxvk_sha1(const uint8_t *data,
                                   size_t len,
                                   uint8_t out_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]);
@@ -230,6 +238,14 @@ kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *
 /* ========================================================================== */
 
 /* Reset a kira_dxvk_conf_t structure to empty defaults. */
+/*
+ * Contract: kira_dxvk_conf_*
+ *   requires:   conf != NULL (plus valid key/value/text/out pointers as applicable).
+ *   ensures:    bounded key-value storage (<= KIRA_DXVK_MAX_CONF_ENTRIES), NUL/control-char rejection,
+ *               and overflow-safe serialization into caller buffer.
+ *   terminates: bounded by text_len and KIRA_DXVK_MAX_CONF_ENTRIES.
+ *   effects:    mutates *conf or *out_len / *buf.
+ */
 void kira_dxvk_conf_init(kira_dxvk_conf_t *conf);
 
 /* Parse dxvk.conf text (ignoring '#' comments and surrounding whitespace). */
@@ -263,6 +279,13 @@ kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
 
 /* Validate a DXVK/VKD3D path or HUD string, rejecting control characters,
  * newlines, and shell metacharacters (';', '|', '&', '$', '`'). */
+/*
+ * Contract: kira_dxvk_validate_env_str / kira_dxvk_validate_cache_budget / kira_dxvk_build_launch_env
+ *   requires:   cache_dir != NULL && out_env != NULL (for build_launch_env).
+ *   ensures:    rejects '..' traversal, control chars, shell metacharacters, and excessive cache budgets.
+ *   terminates: bounded by string length (<= KIRA_DXVK_MAX_ENV_VAL_LEN).
+ *   effects:    mutates *out_env on success.
+ */
 kira_dxvk_status_t kira_dxvk_validate_env_str(const char *s);
 
 /* Validate a shader cache budget in bytes against KIRA_DXVK_MAX_CACHE_BYTES (2 GiB). */
@@ -279,7 +302,7 @@ int kira_dxvk_build_launch_env(const char *cache_dir,
                                size_t out_cap);
 
 /* ========================================================================== */
-/* Linux 6.12+ Gaming Sync Mode & Shader-Cache Hardening API (RFC-W25-T3)     */
+/* Linux 6.12+ Gaming Sync Mode & Shader-Cache Hardening API                */
 /* ========================================================================== */
 
 #define KIRA_DXVK_ESYNC_MIN_NOFILE         524288U
@@ -293,6 +316,13 @@ typedef enum kira_dxvk_sync_mode_t {
 
 /* Select the preferred Linux gaming synchronization primitive:
  * NTSYNC (/dev/ntsync) > FSYNC (futex_waitv) > ESYNC (nofile >= 524288) > NONE. */
+/*
+ * Contract: kira_dxvk_detect_sync_mode / validate_cache_dir / sync_mode_name / status_str / validate_compat
+ *   requires:   dir != NULL for validate_cache_dir; req != NULL for validate_compat.
+ *   ensures:    validates cache directory against '..' traversal and control/shell chars; pure helpers.
+ *   terminates: O(1) / bounded by path length (<= 255).
+ *   effects:    none (pure).
+ */
 kira_dxvk_sync_mode_t kira_dxvk_detect_sync_mode(bool has_ntsync_dev,
                                                  bool has_futex_waitv,
                                                  uint32_t nofile_limit);

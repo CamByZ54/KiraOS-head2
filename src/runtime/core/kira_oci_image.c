@@ -162,6 +162,13 @@ static int json_hex_nibble(char c) {
 /*
  * Parse a JSON string into `dst` (up to `cap - 1` bytes + NUL).
  * If `dst == NULL`, validates the string syntax without storing it.
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL; dst == NULL || dst[0..cap-1] writable.
+ *   ensures:    Advances j->p past closing '"' and NUL-terminates dst on KIRA_OCI_OK;
+ *               rejects unescaped control chars, invalid escapes, lone surrogates, and \u0000.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p; writes dst if non-NULL.
  */
 static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
     size_t len = 0U;
@@ -292,7 +299,16 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
     return KIRA_OCI_OK;
 }
 
-/* Parse a non-negative base-10 integer into uint64_t (strict RFC 8259 integer). */
+/*
+ * Parse a non-negative base-10 integer into uint64_t (strict RFC 8259 integer).
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL && out != NULL.
+ *   ensures:    Rejects negative numbers, leading zeros, fractions/exponents, and uint64 overflow;
+ *               writes *out on KIRA_OCI_OK.
+ *   terminates: Always terminates in O(digits).
+ *   effects:    Advances j->p; writes *out on KIRA_OCI_OK.
+ */
 static int json_parse_uint64(kira_oci_json_t *j, uint64_t *out) {
     uint64_t val = 0U;
 
@@ -496,25 +512,39 @@ static int json_skip_value(kira_oci_json_t *j) {
 /* OCI object parsers                                                        */
 /* ------------------------------------------------------------------------- */
 
-static int validate_ref_name(const char *ref) {
-    if (ref == NULL) {
+static int has_ctrl_chars(const char *str) {
+    if (str == NULL) {
         return 0;
     }
-    if (ref[0] == '/') {
+    for (size_t i = 0U; str[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)str[i];
+        if (c < 0x20U || c == 0x7FU) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int validate_ref_name(const char *ref) {
+    if (ref == NULL || ref[0] == '/' || has_ctrl_chars(ref)) {
         return 0;
     }
     for (size_t i = 0U; ref[i] != '\0'; i++) {
-        unsigned char c = (unsigned char)ref[i];
-        if (c < 0x20U || c == 0x7FU) {
-            return 0;
-        }
-        if (c == '.' && ref[i + 1U] == '.') {
+        if (ref[i] == '.' && ref[i + 1U] == '.') {
             return 0;
         }
     }
     return 1;
 }
 
+/*
+ * Contract:
+ *   requires:   j != NULL && plat != NULL.
+ *   ensures:    Parses OCI platform object requiring non-empty os and architecture
+ *               without control chars, enforcing KIRA_OCI_MAX_JSON_DEPTH.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and writes *plat.
+ */
 static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
     int rc;
     int has_os = 0;
@@ -539,8 +569,16 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
     }
 
     for (;;) {
+        const char *key_start = j->p;
         rc = json_parse_string(j, key, sizeof(key));
-        if (rc != KIRA_OCI_OK) {
+        if (rc == KIRA_OCI_ERR_STR_TOO_LONG) {
+            j->p = key_start;
+            rc = json_parse_string(j, NULL, 0U);
+            if (rc != KIRA_OCI_OK) {
+                return rc;
+            }
+            key[0] = '\0';
+        } else if (rc != KIRA_OCI_OK) {
             return rc;
         }
         json_skip_ws(j);
@@ -557,6 +595,9 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
             if (rc != KIRA_OCI_OK) {
                 return rc;
             }
+            if (has_ctrl_chars(plat->os)) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             has_os = 1;
         } else if (strcmp(key, "architecture") == 0) {
             if (has_arch) {
@@ -566,16 +607,25 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
             if (rc != KIRA_OCI_OK) {
                 return rc;
             }
+            if (has_ctrl_chars(plat->architecture)) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             has_arch = 1;
         } else if (strcmp(key, "os.version") == 0) {
             rc = json_parse_string(j, plat->os_version, sizeof(plat->os_version));
             if (rc != KIRA_OCI_OK) {
                 return rc;
             }
+            if (has_ctrl_chars(plat->os_version)) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
         } else if (strcmp(key, "variant") == 0) {
             rc = json_parse_string(j, plat->variant, sizeof(plat->variant));
             if (rc != KIRA_OCI_OK) {
                 return rc;
+            }
+            if (has_ctrl_chars(plat->variant)) {
+                return KIRA_OCI_ERR_SYNTAX;
             }
         } else {
             rc = json_skip_value(j);
@@ -603,6 +653,13 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
     return KIRA_OCI_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   j != NULL; ref_out == NULL || ref_out[0..ref_cap-1] writable.
+ *   ensures:    Validates annotations object and extracts safe org.opencontainers.image.ref.name.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and writes ref_out if present.
+ */
 static int parse_annotations_for_ref(kira_oci_json_t *j, char *ref_out, size_t ref_cap) {
     int rc;
     int is_ref_key = 0;
@@ -680,6 +737,14 @@ static int parse_annotations_for_ref(kira_oci_json_t *j, char *ref_out, size_t r
     }
 }
 
+/*
+ * Contract:
+ *   requires:   j != NULL && desc != NULL.
+ *   ensures:    Parses OCI descriptor requiring mediaType, valid sha256/sha512 digest,
+ *               and non-negative uint64 size, enforcing depth and control-char checks.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and writes *desc.
+ */
 static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc) {
     int rc;
     int has_mt = 0;
@@ -705,8 +770,16 @@ static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc)
     }
 
     for (;;) {
+        const char *key_start = j->p;
         rc = json_parse_string(j, key, sizeof(key));
-        if (rc != KIRA_OCI_OK) {
+        if (rc == KIRA_OCI_ERR_STR_TOO_LONG) {
+            j->p = key_start;
+            rc = json_parse_string(j, NULL, 0U);
+            if (rc != KIRA_OCI_OK) {
+                return rc;
+            }
+            key[0] = '\0';
+        } else if (rc != KIRA_OCI_OK) {
             return rc;
         }
         json_skip_ws(j);
@@ -722,6 +795,9 @@ static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc)
             rc = json_parse_string(j, desc->media_type, sizeof(desc->media_type));
             if (rc != KIRA_OCI_OK) {
                 return rc;
+            }
+            if (has_ctrl_chars(desc->media_type)) {
+                return KIRA_OCI_ERR_SYNTAX;
             }
             has_mt = 1;
         } else if (strcmp(key, "digest") == 0) {
@@ -782,6 +858,13 @@ static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc)
     return KIRA_OCI_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   j != NULL && arr != NULL && count_out != NULL.
+ *   ensures:    Parses up to max_items validated OCI descriptors; returns TOO_MANY if exceeded.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p, writes arr[0..*count_out-1] and *count_out.
+ */
 static int parse_descriptor_array(kira_oci_json_t *j,
                                   kira_oci_descriptor_t *arr,
                                   size_t max_items,
@@ -877,64 +960,94 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
     }
 
     for (;;) {
+        const char *key_start = j.p;
         rc = json_parse_string(&j, key, sizeof(key));
-        if (rc != KIRA_OCI_OK) {
+        if (rc == KIRA_OCI_ERR_STR_TOO_LONG) {
+            j.p = key_start;
+            rc = json_parse_string(&j, NULL, 0U);
+            if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
+                return rc;
+            }
+            key[0] = '\0';
+        } else if (rc != KIRA_OCI_OK) {
+            memset(out, 0, sizeof(*out));
             return rc;
         }
         json_skip_ws(&j);
         if (*j.p != ':') {
+            memset(out, 0, sizeof(*out));
             return KIRA_OCI_ERR_SYNTAX;
         }
         j.p++;
 
         if (strcmp(key, "schemaVersion") == 0) {
             if (has_schema) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = json_parse_uint64(&j, &schema_val);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             if (schema_val != 2ULL) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SCHEMA;
             }
             out->schema_version = (int)schema_val;
             has_schema = 1;
         } else if (strcmp(key, "mediaType") == 0) {
             if (has_media_type) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = json_parse_string(&j, out->media_type, sizeof(out->media_type));
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
+            }
+            if (has_ctrl_chars(out->media_type)) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
             }
             has_media_type = 1;
         } else if (strcmp(key, "artifactType") == 0) {
             rc = json_parse_string(&j, out->artifact_type, sizeof(out->artifact_type));
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
+            }
+            if (has_ctrl_chars(out->artifact_type)) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
             }
         } else if (strcmp(key, "config") == 0) {
             if (has_config) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = parse_descriptor_obj(&j, &out->config);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             has_config = 1;
         } else if (strcmp(key, "layers") == 0) {
             if (has_layers) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = parse_descriptor_array(&j, out->layers, KIRA_OCI_MAX_LAYERS, &out->layer_count);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             has_layers = 1;
         } else {
             rc = json_skip_value(&j);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
         }
@@ -948,15 +1061,18 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
             j.p++;
             break;
         }
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_SYNTAX;
     }
 
     json_skip_ws(&j);
     if (*j.p != '\0') {
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_SYNTAX;
     }
 
     if (!has_schema || !has_config || !has_layers) {
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_MISSING_FIELD;
     }
 
@@ -1023,56 +1139,84 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
     }
 
     for (;;) {
+        const char *key_start = j.p;
         rc = json_parse_string(&j, key, sizeof(key));
-        if (rc != KIRA_OCI_OK) {
+        if (rc == KIRA_OCI_ERR_STR_TOO_LONG) {
+            j.p = key_start;
+            rc = json_parse_string(&j, NULL, 0U);
+            if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
+                return rc;
+            }
+            key[0] = '\0';
+        } else if (rc != KIRA_OCI_OK) {
+            memset(out, 0, sizeof(*out));
             return rc;
         }
         json_skip_ws(&j);
         if (*j.p != ':') {
+            memset(out, 0, sizeof(*out));
             return KIRA_OCI_ERR_SYNTAX;
         }
         j.p++;
 
         if (strcmp(key, "schemaVersion") == 0) {
             if (has_schema) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = json_parse_uint64(&j, &schema_val);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             if (schema_val != 2ULL) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SCHEMA;
             }
             out->schema_version = (int)schema_val;
             has_schema = 1;
         } else if (strcmp(key, "mediaType") == 0) {
             if (has_media_type) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = json_parse_string(&j, out->media_type, sizeof(out->media_type));
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
+            }
+            if (has_ctrl_chars(out->media_type)) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
             }
             has_media_type = 1;
         } else if (strcmp(key, "artifactType") == 0) {
             rc = json_parse_string(&j, out->artifact_type, sizeof(out->artifact_type));
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
+            }
+            if (has_ctrl_chars(out->artifact_type)) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
             }
         } else if (strcmp(key, "manifests") == 0) {
             if (has_manifests) {
+                memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
             rc = parse_descriptor_array(&j, out->manifests, KIRA_OCI_MAX_MANIFESTS,
                                         &out->manifest_count);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             has_manifests = 1;
         } else {
             rc = json_skip_value(&j);
             if (rc != KIRA_OCI_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
         }
@@ -1086,15 +1230,18 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
             j.p++;
             break;
         }
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_SYNTAX;
     }
 
     json_skip_ws(&j);
     if (*j.p != '\0') {
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_SYNTAX;
     }
 
     if (!has_schema || !has_manifests) {
+        memset(out, 0, sizeof(*out));
         return KIRA_OCI_ERR_MISSING_FIELD;
     }
     return KIRA_OCI_OK;

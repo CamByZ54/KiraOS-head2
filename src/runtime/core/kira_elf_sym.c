@@ -467,7 +467,7 @@ void kira_elfsym_image_free(kira_elfsym_image_t *img) {
 int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
                               const kira_elfsym_build_opts_t *opts,
                               kira_elfsym_image_t *out) {
-    if (!b || !out) {
+    if (!b || !out || (b->count > 0u && (!b->syms || !b->names))) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
     memset(out, 0, sizeof(*out));
@@ -1085,6 +1085,12 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
         return kira_elfsym_lookup_gnu(view, name, out_idx, out_sym, out_stats);
     }
     if (view->sysv_hash && view->sysv_hash_len >= KIRA_ELFSYM_SYSV_HEADER_SIZE) {
+        return kira_elfsym_lookup_sysv(view, name, out_idx, out_sym, out_stats);
+    }
+    if (view->gnu_hash) {
+        return kira_elfsym_lookup_gnu(view, name, out_idx, out_sym, out_stats);
+    }
+    if (view->sysv_hash) {
         return kira_elfsym_lookup_sysv(view, name, out_idx, out_sym, out_stats);
     }
     return KIRA_ELFSYM_ERR_ARGS;

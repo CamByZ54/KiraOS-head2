@@ -314,7 +314,7 @@ const char *kira_vpn_reason_str(kira_vpn_reason_t reason);
 
 
 /* -------------------------------------------------------------------------
- * Wave 47 N208: Kira-NetworkExtension-VPN (Per-App NetNS Tunnel & Kill-Switch)
+ * Kira-NetworkExtension-VPN (Per-App NetNS Tunnel & Kill-Switch)
  * ------------------------------------------------------------------------- */
 
 typedef enum {

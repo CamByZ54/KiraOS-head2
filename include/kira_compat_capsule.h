@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /*
- * KiraOS v0.1.0-alpha — RFC-W26-T3 (N33b) & RFC-W27-T3 (N46)
+ * KiraOS v0.1.0-alpha — Compatibility Capsule & ActMap
  * Ed25519-signed KiraCompatCapsule + SECCOMP_IOCTL_NOTIF_ID_VALID addfd guard,
  * plus Zero-XML Ed25519-signed Kira-ActMap sealed memfd.
  * Pure C11, zero external dependencies.
@@ -98,7 +98,7 @@ int kira_compat_handle_addfd(int notif_fd, uint64_t notif_id,
 int kira_compat_selftest(void);
 
 /*
- * ---- RFC-W27-T3 (N46): Kira-ActMap Zero-XML Sealed memfd ----
+ * ---- Kira-ActMap Zero-XML Sealed memfd ----
  */
 
 #define KIRA_ACTMAP_MAGIC          "KIRA-ACTMAP-V1"

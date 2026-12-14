@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /*
- * N132 Kira-ProtoVM: Per-Capsule Virtual Address Descriptor (VAD) Tracker
+ * Kira-ProtoVM: Per-Capsule Virtual Address Descriptor (VAD) Tracker
  *
  * Clean-room memory management & working-set policy tracker inspired by
  * NT VAD trees + prototype PTEs, Darwin XNU vm_map + iOS Jetsam bands,

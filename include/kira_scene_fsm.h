@@ -65,15 +65,20 @@ typedef struct {
 } kira_scene_settings_t;
 
 /*
- * Zero-initialize a caller-owned scene table.
+ * Contract: kira_scene_table_init
+ *   requires:   tbl != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *tbl.
+ *   terminates: O(1)
+ *   effects:    writes *tbl.
  */
 void kira_scene_table_init(kira_scene_table_t *tbl);
 
 /*
- * Register a new scene in KIRA_SCENE_UNATTACHED state.
- * Rejects NULL tbl, scene_id == 0, pid <= 1, duplicate scene_id (-EEXIST),
- * or full table (-ENOSPC).
- * Returns 0 on success or a negative errno value.
+ * Contract: kira_scene_register
+ *   requires:   tbl != NULL, scene_id != 0, pid > 1.
+ *   ensures:    adds scene in KIRA_SCENE_UNATTACHED or returns -EINVAL/-EEXIST/-ENOSPC.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    mutates *tbl.
  */
 int kira_scene_register(kira_scene_table_t *tbl,
                         uint32_t scene_id,
@@ -81,18 +86,20 @@ int kira_scene_register(kira_scene_table_t *tbl,
                         uint8_t priority);
 
 /*
- * Unregister a scene by scene_id, compacting the fixed-capacity slot table
- * and zeroing the vacated tail slot so slots can be reused without leaking.
- * Returns 0 on success, -ENOENT if not found, or -EINVAL on invalid args.
+ * Contract: kira_scene_unregister
+ *   requires:   tbl != NULL, scene_id != 0.
+ *   ensures:    removes scene_id, compacts slots, and zeroes vacated tail slot.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    mutates *tbl.
  */
 int kira_scene_unregister(kira_scene_table_t *tbl, uint32_t scene_id);
 
 /*
- * Transition a registered scene to the next UIScene lifecycle state.
- * Validates legal iOS UIScene transitions, updates bg_enter_ms on entering
- * BACKGROUND, and updates frozen state on entering/leaving SUSPENDED.
- * Returns 0 on success, -ENOENT if scene_id is not found, or -EINVAL on
- * invalid arguments or illegal transition.
+ * Contract: kira_scene_transition
+ *   requires:   tbl != NULL, scene_id != 0.
+ *   ensures:    validates UIScene FSM transition, updates bg_enter_ms and frozen state.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    mutates matching slot in *tbl.
  */
 int kira_scene_transition(kira_scene_table_t *tbl,
                           uint32_t scene_id,
@@ -100,11 +107,11 @@ int kira_scene_transition(kira_scene_table_t *tbl,
                           uint64_t now_ms);
 
 /*
- * Reap all BACKGROUND scenes whose elapsed background time strictly exceeds
- * KIRA_SCENE_BG_BUDGET_MS (30000 ms), transitioning them to KIRA_SCENE_SUSPENDED
- * and setting frozen = 1.
- * Records up to max_out suspended scene IDs into out_suspended_ids (if non-NULL).
- * Returns the total number of scenes transitioned to SUSPENDED.
+ * Contract: kira_scene_reap_expired_bg
+ *   requires:   tbl != NULL.
+ *   ensures:    transitions expired BACKGROUND scenes (> 30000 ms) to SUSPENDED with frozen=1.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    mutates *tbl and writes up to max_out IDs to out_suspended_ids.
  */
 uint32_t kira_scene_reap_expired_bg(kira_scene_table_t *tbl,
                                     uint64_t now_ms,
@@ -112,78 +119,94 @@ uint32_t kira_scene_reap_expired_bg(kira_scene_table_t *tbl,
                                     uint32_t max_out);
 
 /*
- * Select a JetSam eviction victim when aggregate scene RSS exceeds mem_limit_kb.
- * Never evicts KIRA_SCENE_FG_ACTIVE (or FG_INACTIVE / UNATTACHED).
- * Among eligible SUSPENDED or BACKGROUND scenes, selects the lowest-priority
- * scene (breaking ties by preferring SUSPENDED over BACKGROUND, then highest
- * rss_kb, then lowest scene_id).
- * Returns 0 and writes *out_scene_id if a victim is selected, -ENOENT if memory
- * is within limit or no eligible victim exists, or -EINVAL on invalid args.
+ * Contract: kira_scene_pick_jetsam_victim
+ *   requires:   tbl != NULL, out_scene_id != NULL.
+ *   ensures:    never selects FG_ACTIVE/FG_INACTIVE/UNATTACHED; picks lowest-priority BG/SUSPENDED victim.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    writes *out_scene_id on 0.
  */
 int kira_scene_pick_jetsam_victim(const kira_scene_table_t *tbl,
                                   uint64_t mem_limit_kb,
                                   uint32_t *out_scene_id);
 
 /*
- * Apply POSIX process freeze (SIGSTOP when freeze == 1) or thaw (SIGCONT when
- * freeze == 0) to pid. Strictly refuses pid <= 1 (-EINVAL) to protect init and
- * process groups.
- * Returns 0 on success or a negative errno value.
+ * Contract: kira_scene_apply_posix_freeze
+ *   requires:   pid > 1, freeze in {0, 1}.
+ *   ensures:    sends SIGSTOP/SIGCONT to pid; refuses pid <= 1 with -EINVAL.
+ *   terminates: O(1)
+ *   effects:    sends POSIX signal to pid.
  */
 int kira_scene_apply_posix_freeze(int32_t pid, int freeze);
 
 /*
- * Initialize a caller-owned scene settings record with scale_factor = 1.
+ * Contract: kira_scene_settings_init
+ *   requires:   settings != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *settings with scene_id and scale_factor = 1.
+ *   terminates: O(1)
+ *   effects:    writes *settings.
  */
 void kira_scene_settings_init(kira_scene_settings_t *settings, uint32_t scene_id);
 
 /*
- * Increment settings_seq on a pending host settings update.
- * Returns 0 on success, -EINVAL on invalid args, or -EOVERFLOW on wrap.
+ * Contract: kira_scene_settings_bump
+ *   requires:   settings != NULL, settings->settings_seq < UINT64_MAX.
+ *   ensures:    increments settings_seq or returns -EOVERFLOW.
+ *   terminates: O(1)
+ *   effects:    mutates *settings.
  */
 int kira_scene_settings_bump(kira_scene_settings_t *settings);
 
 /*
- * Advance CATransaction committed_seq to seq (must satisfy
- * committed_seq <= seq <= settings_seq).
- * Returns 0 on success or -EINVAL on invalid args/sequence.
+ * Contract: kira_scene_catransaction_commit
+ *   requires:   settings != NULL, committed_seq <= seq <= settings_seq.
+ *   ensures:    advances settings->committed_seq to seq.
+ *   terminates: O(1)
+ *   effects:    mutates *settings.
  */
 int kira_scene_catransaction_commit(kira_scene_settings_t *settings, uint64_t seq);
 
 /*
- * Enforce CATransaction commit barrier: returns 0 if settings_seq == committed_seq,
- * -EBUSY if settings_seq > committed_seq (uncommitted transaction in flight),
- * or -EINVAL on invalid/corrupt state.
+ * Contract: kira_scene_commit_barrier
+ *   requires:   settings != NULL.
+ *   ensures:    returns 0 iff settings_seq == committed_seq, -EBUSY if behind, -EINVAL if corrupt.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 int kira_scene_commit_barrier(const kira_scene_settings_t *settings);
 
 /*
- * Sample resident set size (RSS) in KiB from /proc/<pid>/statm.
- * Rejects pid <= 0 or NULL out_rss_kb (-EINVAL).
- * Returns 0 on success or a negative errno value.
+ * Contract: kira_scene_sample_proc_rss_kb
+ *   requires:   pid > 0, out_rss_kb != NULL.
+ *   ensures:    parses /proc/<pid>/statm without overflow and writes RSS in KiB.
+ *   terminates: O(1)
+ *   effects:    opens/reads/closes /proc/<pid>/statm; writes *out_rss_kb.
  */
 int kira_scene_sample_proc_rss_kb(int32_t pid, uint64_t *out_rss_kb);
 
 /*
- * Refresh a registered scene's rss_kb from /proc/<pid>/statm.
- * Returns 0 on success, -ENOENT if scene_id not found, or negative errno.
+ * Contract: kira_scene_refresh_rss
+ *   requires:   tbl != NULL, scene_id != 0.
+ *   ensures:    updates matching slot's rss_kb from /proc/<pid>/statm.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    reads /proc/<pid>/statm; mutates matching slot in *tbl.
  */
 int kira_scene_refresh_rss(kira_scene_table_t *tbl, uint32_t scene_id);
 
 /*
- * Enforce Linux cgroup v2 freeze ("1\n" when freeze == 1, "0\n" when freeze == 0)
- * on <cgroup_dir>/cgroup.freeze.
- * Returns 0 on success or a negative errno value.
+ * Contract: kira_scene_apply_cgroup_freeze
+ *   requires:   cgroup_dir != NULL (no '..' traversal or control chars), freeze in {0, 1}.
+ *   ensures:    opens cgroup_dir and cgroup.freeze with O_NOFOLLOW and writes "1\n" or "0\n".
+ *   terminates: O(1)
+ *   effects:    writes <cgroup_dir>/cgroup.freeze.
  */
 int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze);
 
 /*
- * Reap expired BACKGROUND scenes and enforce freeze (via cgroup.freeze when
- * cgroup_dir is non-NULL, falling back to POSIX SIGSTOP) so backgrounded scenes
- * holding ClassA FDs are suspended/frozen before key removal completes.
- * Records up to max_out newly frozen scene IDs into out_frozen_ids (if non-NULL)
- * and total count into *out_frozen_count (if non-NULL).
- * Returns 0 on success or the first negative errno encountered.
+ * Contract: kira_scene_reap_and_freeze
+ *   requires:   tbl != NULL.
+ *   ensures:    reaps expired BACKGROUND scenes and freezes via cgroup.freeze or SIGSTOP.
+ *   terminates: O(KIRA_SCENE_MAX_SLOTS)
+ *   effects:    mutates *tbl, freezes processes, writes out_frozen_ids and *out_frozen_count.
  */
 int kira_scene_reap_and_freeze(kira_scene_table_t *tbl,
                                uint64_t now_ms,
@@ -193,11 +216,11 @@ int kira_scene_reap_and_freeze(kira_scene_table_t *tbl,
                                uint32_t *out_frozen_count);
 
 /*
- * Built-in self-test covering FSM transitions, 30s background expiration,
- * JetSam foreground protection, PID <= 1 refusal, live fork() SIGSTOP/SIGCONT,
- * unregister slot reuse, CATransaction barrier, /proc/<pid>/statm RSS sampling,
- * cgroup.freeze enforcement, and reap-and-freeze.
- * Returns 0 on pass, negative error code on failure.
+ * Contract: kira_scene_fsm_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all FSM, JetSam, SIGSTOP/SIGCONT, RSS, and cgroup freeze checks pass.
+ *   terminates: O(1)
+ *   effects:    forks temporary child process and creates/removes temp cgroup file in /tmp.
  */
 int kira_scene_fsm_selftest(void);
 

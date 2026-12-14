@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * KiraOS v0.1.0-alpha — N170 Kira-WaydroidART
+ * KiraOS v0.1.0-alpha — Kira-WaydroidART
  * 16 KiB-Page-Aware Waydroid + Android ART Runtime Guard
  *
  * Pure ISO C11, 0 B static .bss (all state in caller-owned kira_wart_ctx_t),

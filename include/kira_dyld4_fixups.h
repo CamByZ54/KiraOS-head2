@@ -264,23 +264,31 @@ typedef int (*kira_dyld4_resolve_sym_fn)(void *ctx,
                                          bool weak_import,
                                          uint64_t *out_addr);
 
-/* Return byte size of one import entry (4, 8, or 16), or 0 if invalid format. */
+/*
+ * Contract: kira_dyld4_import_entry_size
+ *   requires:   none.
+ *   ensures:    returns 4, 8, or 16 for valid formats, else 0.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 size_t kira_dyld4_import_entry_size(uint32_t imports_format);
 
 /*
- * Parse and bounds-check a dyld4 chained fixups header from buf[0..len).
- * Enforces fixups_version == 0, valid imports_format (1..3), symbols_format == 0,
- * and overflow-checked bounds for starts_offset, imports_offset, and symbols_offset.
+ * Contract: kira_dyld4_parse_fixups_header
+ *   requires:   buf != NULL, out_hdr != NULL.
+ *   ensures:    validates version == 0, imports_format in {1..3}, symbols_format == 0, and non-overlapping bounds.
+ *   terminates: O(1)
+ *   effects:    writes *out_hdr (zeroed on error).
  */
 int kira_dyld4_parse_fixups_header(const uint8_t *buf, size_t len,
                                    kira_dyld4_fixups_hdr_t *out_hdr);
 
 /*
- * Decode a single 64-bit chained fixup pointer in DYLD_CHAINED_PTR_64,
- * DYLD_CHAINED_PTR_64_OFFSET, DYLD_CHAINED_PTR_ARM64E,
- * DYLD_CHAINED_PTR_ARM64E_USERLAND, or DYLD_CHAINED_PTR_ARM64E_USERLAND24 format.
- * Validates reserved bits, optional ordinal upper bound (when max_imports > 0),
- * and strict forward next-delta bounds within [cur_offset, region_size).
+ * Contract: kira_dyld4_decode_ptr64
+ *   requires:   out_ptr != NULL.
+ *   ensures:    decodes chained pointer, checks reserved bits == 0, ordinal < max_imports, and forward next bounds.
+ *   terminates: O(1)
+ *   effects:    writes *out_ptr.
  */
 int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
                             kira_dyld4_ptr_format_t fmt,
@@ -290,9 +298,11 @@ int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
                             kira_dyld4_decoded_ptr_t *out_ptr);
 
 /*
- * Validate ARM64E PAC diversity policy on an authenticated decoded pointer.
- * Checks key membership in allowed_keys_mask, optional addr_div requirement,
- * and optional rejection of zero diversity when !addr_div.
+ * Contract: kira_dyld4_validate_pac_diversity
+ *   requires:   dec != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff auth pointer satisfies allowed_keys_mask and diversity policy.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 int kira_dyld4_validate_pac_diversity(const kira_dyld4_decoded_ptr_t *dec,
                                       uint8_t allowed_keys_mask,
@@ -300,9 +310,11 @@ int kira_dyld4_validate_pac_diversity(const kira_dyld4_decoded_ptr_t *dec,
                                       bool reject_zero_diversity);
 
 /*
- * Walk and validate a full chained pointer list starting at start_offset within
- * region[0..region_size), enforcing strict forward progression and max_steps.
- * Writes decoded node count to out_count if non-NULL.
+ * Contract: kira_dyld4_validate_chain
+ *   requires:   region != NULL.
+ *   ensures:    validates chained pointer list with strict forward progression and max_steps cap.
+ *   terminates: bounded by min(max_steps, region_size / 8).
+ *   effects:    writes *out_count (if non-NULL).
  */
 int kira_dyld4_validate_chain(const uint8_t *region,
                               size_t region_size,
@@ -313,16 +325,22 @@ int kira_dyld4_validate_chain(const uint8_t *region,
                               uint32_t *out_count);
 
 /*
- * Parse dyld_chained_starts_in_image and validate seg_count and offset table bounds.
+ * Contract: kira_dyld4_parse_starts_in_image
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_seg_count != NULL.
+ *   ensures:    validates seg_count <= KIRA_DYLD4_MAX_SEGMENTS and per-segment offset table bounds.
+ *   terminates: O(seg_count)
+ *   effects:    writes *out_seg_count.
  */
 int kira_dyld4_parse_starts_in_image(const uint8_t *fixups_buf, size_t fixups_len,
                                      const kira_dyld4_fixups_hdr_t *hdr,
                                      uint32_t *out_seg_count);
 
 /*
- * Parse dyld_chained_starts_in_segment for seg_index.
- * When seg_info_offset[seg_index] == 0 (segment has no fixups), out_seg is zeroed
- * and KIRA_DYLD4_OK is returned.
+ * Contract: kira_dyld4_parse_starts_in_segment
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_seg != NULL.
+ *   ensures:    validates segment starts header, page_size, pointer_format, and page_starts bounds.
+ *   terminates: O(seg_count)
+ *   effects:    writes *out_seg.
  */
 int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_len,
                                        const kira_dyld4_fixups_hdr_t *hdr,
@@ -330,7 +348,11 @@ int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_
                                        kira_dyld4_seg_starts_t *out_seg);
 
 /*
- * Decode one import entry by ordinal and extract its NUL-terminated symbol name.
+ * Contract: kira_dyld4_read_import
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_imp != NULL.
+ *   ensures:    decodes import entry ordinal and copies NUL-terminated symbol name within fixups_len.
+ *   terminates: O(sym_len) bounded by fixups_len.
+ *   effects:    writes *out_imp and out_name (if non-NULL).
  */
 int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
                            const kira_dyld4_fixups_hdr_t *hdr,
@@ -339,24 +361,47 @@ int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
                            char *out_name, size_t out_name_sz);
 
 /*
- * Materialize an import table into a 2 MiB MADV_HUGEPAGE-capable arena via
- * kira_huge_alloc (without any 4 MiB cap) and validate all symbol offsets.
+ * Contract: kira_dyld4_import_table_build
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_table != NULL.
+ *   ensures:    allocates hugepage-capable arena and validates all imports_count entries & symbol NULs.
+ *   terminates: O(imports_count)
+ *   effects:    allocates out_table->arena; writes *out_table.
  */
 int kira_dyld4_import_table_build(const uint8_t *fixups_buf, size_t fixups_len,
                                   const kira_dyld4_fixups_hdr_t *hdr,
                                   kira_dyld4_import_table_t *out_table);
+/*
+ * Contract: kira_dyld4_import_table_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    frees out_table->arena and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees table->arena.
+ */
 void kira_dyld4_import_table_free(kira_dyld4_import_table_t *table);
 
 /*
- * Allocate and release a fixup/segment arena backed by 2 MiB MADV_HUGEPAGE
- * when byte_len >= KIRA_HUGEPAGE_SIZE (with clean fallback below 2 MiB).
+ * Contract: kira_dyld4_arena_alloc_fixups
+ *   requires:   byte_len > 0, out_arena != NULL.
+ *   ensures:    allocates zeroed arena (2 MiB MADV_HUGEPAGE when >= KIRA_HUGEPAGE_SIZE).
+ *   terminates: O(1)
+ *   effects:    allocates *out_arena.
  */
 int kira_dyld4_arena_alloc_fixups(size_t byte_len, kira_huge_buf_t *out_arena);
+/*
+ * Contract: kira_dyld4_arena_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees *arena.
+ */
 void kira_dyld4_arena_free(kira_huge_buf_t *arena);
 
 /*
- * Apply a single real fixup slot at slot_offset in seg_mem[0..seg_len),
- * enforcing target/slide bounds, overflow checks, and optional PAC tuple digest.
+ * Contract: kira_dyld4_apply_real_fixup_slot
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    decodes, validates bounds/overflow, resolves bind/rebase, and patches seg_mem[slot_offset].
+ *   terminates: O(1) + resolver callback.
+ *   effects:    patches 8 bytes in seg_mem; writes *out_dec and *out_written_val (if non-NULL).
  */
 int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
                                      size_t slot_offset,
@@ -373,8 +418,11 @@ int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
                                      uint64_t *out_written_val);
 
 /*
- * Apply all chained fixups (NONE, single, and MULTI overflow chains) for one
- * mapped segment buffer seg_mem[0..seg_len).
+ * Contract: kira_dyld4_apply_segment_fixups
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    applies all chained fixups across seg_starts->page_count pages.
+ *   terminates: bounded by seg_len / 8.
+ *   effects:    patches seg_mem; writes *out_applied and *out_auth_slots (if non-NULL).
  */
 int kira_dyld4_apply_segment_fixups(uint8_t *seg_mem, size_t seg_len,
                                     uint64_t image_base_vmaddr, uint64_t slide,
@@ -387,9 +435,11 @@ int kira_dyld4_apply_segment_fixups(uint8_t *seg_mem, size_t seg_len,
                                     uint32_t *out_auth_slots);
 
 /*
- * Apply chained fixups across all mapped Mach-O segments in a loaded image,
- * using a 2 MiB MADV_HUGEPAGE import table when large and optionally sealing
- * immutable RO_CONST segments.
+ * Contract: kira_dyld4_apply_mapped_segments
+ *   requires:   segments != NULL, fixups_buf != NULL, out_report != NULL.
+ *   ensures:    applies fixups across all segments and optionally seals RO_CONST segments.
+ *   terminates: bounded by seg_count and total fixup slots.
+ *   effects:    patches segments, writes *out_seals and *out_report.
  */
 int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
                                      uint32_t seg_count,
@@ -406,7 +456,11 @@ int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
                                      kira_dyld4_fixup_report_t *out_report);
 
 /*
- * Build a SipHash-2-4 128-bit MAC authenticated prebuilt closure loader record.
+ * Contract: kira_dyld4_prebuilt_build
+ *   requires:   image_uuid, cache_uuid, boot_nonce, and out_loader != NULL.
+ *   ensures:    builds SipHash-2-4 MAC-authenticated prebuilt closure record in *out_loader.
+ *   terminates: O(dep_count) bounded by KIRA_DYLD4_PREBUILT_MAX_DEPS.
+ *   effects:    writes *out_loader.
  */
 int kira_dyld4_prebuilt_build(const uint8_t image_uuid[16],
                               const uint8_t cache_uuid[16],
@@ -419,7 +473,11 @@ int kira_dyld4_prebuilt_build(const uint8_t image_uuid[16],
                               kira_dyld4_prebuilt_loader_t *out_loader);
 
 /*
- * Validate a prebuilt closure loader record in constant time.
+ * Contract: kira_dyld4_prebuilt_validate
+ *   requires:   loader, image_uuid, cache_uuid, and boot_nonce != NULL.
+ *   ensures:    verifies magic, version, UUIDs, policy, and SipHash-2-4 MAC in constant time.
+ *   terminates: O(dep_count)
+ *   effects:    none (pure)
  */
 int kira_dyld4_prebuilt_validate(const kira_dyld4_prebuilt_loader_t *loader,
                                  const uint8_t image_uuid[16],
@@ -429,8 +487,11 @@ int kira_dyld4_prebuilt_validate(const kira_dyld4_prebuilt_loader_t *loader,
                                  uint32_t policy_flags);
 
 /*
- * Resolve @loader_path/, @executable_path/, or @rpath/ under DynLoad-Isolation
- * policy constraints.
+ * Contract: kira_dyld4_resolve_rpath
+ *   requires:   dylib_install_name != NULL, policy != NULL, out_path != NULL, out_path_sz > 0.
+ *   ensures:    resolves dylib path without '..' traversal, enforcing hardened runtime & prefix policy.
+ *   terminates: O(rpath_count * KIRA_DYLD4_MAX_PATH)
+ *   effects:    writes out_path.
  */
 int kira_dyld4_resolve_rpath(const char *dylib_install_name,
                              const char *loader_dir,
@@ -441,43 +502,66 @@ int kira_dyld4_resolve_rpath(const char *dylib_install_name,
                              char *out_path, size_t out_path_sz);
 
 /*
- * Inspect a Mach-O 64-bit binary for LC_ENCRYPTION_INFO_64 (and 32-bit
- * LC_ENCRYPTION_INFO). Returns 0 ONLY when cryptid == 0 (unencrypted) across
- * all encryption load commands; returns KIRA_DYLD4_ERR_ENCRYPTED (-EACCES)
- * fail-closed whenever cryptid != 0, or a negative error code on malformed input.
+ * Contract: kira_dyld4_check_fairplay_failclosed
+ *   requires:   macho_buf != NULL when macho_len > 0.
+ *   ensures:    returns KIRA_DYLD4_OK iff all load commands are in-bounds and cryptid == 0.
+ *   terminates: O(ncmds) bounded by KIRA_DYLD4_MACHO_MAX_LOAD_CMDS.
+ *   effects:    writes *out_info (if non-NULL).
  */
 int kira_dyld4_check_fairplay_failclosed(const uint8_t *macho_buf,
                                          size_t macho_len,
                                          kira_dyld4_fairplay_info_t *out_info);
 
 /*
- * Verify .app/.ipa bundle path confinement: requires KIRA_DYLD4_O_NOFOLLOW in
- * open_flags, validates bundle_root has a .app or .ipa bundle anchor without
- * traversal, and rejects absolute paths, drive prefixes, backslashes, or '..'
- * components in rel_path.
+ * Contract: kira_dyld4_verify_bundle_confinement
+ *   requires:   bundle_root != NULL, rel_path != NULL.
+ *   ensures:    enforces O_NOFOLLOW, .app/.ipa anchor, and rejects traversal/backslash/drive escapes.
+ *   terminates: O(KIRA_DYLD4_MAX_PATH)
+ *   effects:    none (pure)
  */
 int kira_dyld4_verify_bundle_confinement(const char *bundle_root,
                                          const char *rel_path,
                                          uint32_t open_flags);
 
 /*
- * Fail-closed entitlement XML gate: rejects embedded NUL bytes, rejects
- * com.apple.private.skip-library-validation in all modes, and rejects
- * get-task-allow in KIRA_DYLD4_MODE_RELEASE.
+ * Contract: kira_dyld4_verify_entitlements
+ *   requires:   entitlements_xml != NULL when entitlements_len > 0.
+ *   ensures:    rejects embedded NULs, DOCTYPE/ENTITY, skip-library-validation, and release get-task-allow.
+ *   terminates: O(entitlements_len)
+ *   effects:    none (pure)
  */
 int kira_dyld4_verify_entitlements(const char *entitlements_xml,
                                    size_t entitlements_len,
                                    kira_dyld4_build_mode_t mode);
 
-/* Validate dyld4 page alignment (4096/16384), slide+image bounds, and target invariants. */
+/*
+ * Contract: kira_dyld4_validate_fixup_bounds
+ *   requires:   seg_starts != NULL, dec != NULL.
+ *   ensures:    validates page alignment (4K/16K), slide+image bounds, and resolved target.
+ *   terminates: O(1)
+ *   effects:    writes *out_resolved_target (if non-NULL).
+ */
 int kira_dyld4_validate_fixup_bounds(const kira_dyld4_seg_starts_t *seg_starts,
                                      const kira_dyld4_decoded_ptr_t *dec,
                                      kira_dyld4_ptr_format_t fmt, uint64_t image_base_vmaddr,
                                      uint64_t image_size, uint64_t slide,
                                      uint32_t max_imports, uint64_t *out_resolved_target);
+/*
+ * Contract: kira_dyld4_fixups_bounds_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff fixup bounds validation checks pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-only)
+ */
 int kira_dyld4_fixups_bounds_selftest(void);
 
-/* Apply chained fixups for one chunked page window [win_start_page, win_start_page + win_page_count). */
+/*
+ * Contract: kira_dyld4_apply_segment_fixups_window
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    applies fixups for page window [win_start_page, win_start_page + win_page_count).
+ *   terminates: bounded by win_page_count and seg_len / 8.
+ *   effects:    patches seg_mem; updates *io_applied and *io_auth_slots (if non-NULL).
+ */
 int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                                            uint64_t image_base_vmaddr, uint64_t slide,
                                            const uint8_t *fixups_buf, size_t fixups_len,
@@ -490,7 +574,13 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                                            uint32_t *io_applied,
                                            uint32_t *io_auth_slots);
 
-/* Compute and seal an immutable RO_CONST segment digest after fixups complete. */
+/*
+ * Contract: kira_dyld4_seal_ro_const
+ *   requires:   seg_mem != NULL, boot_nonce != NULL, out_seal != NULL.
+ *   ensures:    computes SipHash-2-4 MAC seal over immutable RO_CONST segment.
+ *   terminates: O(seg_len)
+ *   effects:    writes *out_seal.
+ */
 int kira_dyld4_seal_ro_const(const uint8_t *seg_mem, size_t seg_len,
                              uint64_t segment_offset,
                              const uint8_t boot_nonce[16],
@@ -498,21 +588,53 @@ int kira_dyld4_seal_ro_const(const uint8_t *seg_mem, size_t seg_len,
                              uint32_t auth_slots_verified,
                              kira_dyld4_ro_const_seal_t *out_seal);
 
-/* Constant-time verification of a sealed RO_CONST segment. */
+/*
+ * Contract: kira_dyld4_verify_ro_const_seal
+ *   requires:   seg_mem != NULL, boot_nonce != NULL, seal != NULL.
+ *   ensures:    verifies RO_CONST segment integrity in constant time.
+ *   terminates: O(seg_len)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_verify_ro_const_seal(const uint8_t *seg_mem, size_t seg_len,
                                     const uint8_t boot_nonce[16],
                                     const kira_dyld4_ro_const_seal_t *seal);
 
-/* Compute and verify arm64e PAC tuple digest. */
+/*
+ * Contract: kira_dyld4_pac_tuple_digest
+ *   requires:   boot_nonce != NULL, dec != NULL, out_tuple != NULL.
+ *   ensures:    computes keyed PAC tuple digest binding key, diversity, slot_va, and target.
+ *   terminates: O(1)
+ *   effects:    writes *out_tuple.
+ */
 int kira_dyld4_pac_tuple_digest(const uint8_t boot_nonce[16],
                                 const kira_dyld4_decoded_ptr_t *dec,
                                 uint64_t slot_va,
                                 uint64_t resolved_target_va,
                                 kira_dyld4_pac_tuple_t *out_tuple);
+/*
+ * Contract: kira_dyld4_pac_tuple_verify
+ *   requires:   boot_nonce != NULL, tuple != NULL.
+ *   ensures:    verifies PAC tuple digest in constant time.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
                                 const kira_dyld4_pac_tuple_t *tuple);
 
-/* Built-in selftest suites; return 0 on PASS. */
+/*
+ * Contract: kira_dyld4_fixups_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all dyld4 header, pointer, rpath, FairPlay, and fixup tests pass.
+ *   terminates: O(1)
+ *   effects:    allocates/frees temporary test arenas.
+ */
+/*
+ * Contract: kira_dyld4_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff chunked window, RO_CONST seal, and PAC tuple tests pass.
+ *   terminates: O(1)
+ *   effects:    allocates/frees temporary test arenas.
+ */
 int kira_dyld4_fixups_selftest(void);
 int kira_dyld4_layer3_selftest(void);
 

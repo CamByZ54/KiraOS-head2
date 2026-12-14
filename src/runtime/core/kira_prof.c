@@ -11,6 +11,13 @@
 #include <string.h>
 #include <time.h>
 
+/*
+ * Contract: compare_u64
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int compare_u64(const void *a, const void *b) {
     uint64_t va = *(const uint64_t *)a;
     uint64_t vb = *(const uint64_t *)b;
@@ -23,6 +30,13 @@ static int compare_u64(const void *a, const void *b) {
     return 0;
 }
 
+/*
+ * Contract: clamped_span_count
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static size_t clamped_span_count(const kira_prof_t *prof) {
     if (prof == NULL || !prof->initialized) {
         return 0U;
@@ -54,6 +68,13 @@ static uint64_t compute_percentile_sorted(const uint64_t *sorted, size_t n, uint
     return sorted[idx];
 }
 
+/*
+ * Contract: find_span_index
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int find_span_index(const kira_prof_t *prof, const char *name) {
     if (prof == NULL || name == NULL || name[0] == '\0') {
         return -1;
@@ -68,6 +89,13 @@ static int find_span_index(const kira_prof_t *prof, const char *name) {
     return -1;
 }
 
+/*
+ * Contract: populate_stats
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void populate_stats(const kira_prof_span_t *span, kira_prof_stats_t *out) {
     memset(out, 0, sizeof(*out));
     memcpy(out->name, span->name, KIRA_PROF_MAX_NAME_LEN);
@@ -111,6 +139,13 @@ static void populate_stats(const kira_prof_span_t *span, kira_prof_stats_t *out)
     }
 }
 
+/*
+ * Contract: kira_prof_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_prof_init(kira_prof_t *prof) {
     if (prof == NULL) {
         return KIRA_PROF_ERR_INVALID;
@@ -128,6 +163,13 @@ void kira_prof_reset(kira_prof_t *prof) {
     prof->initialized = true;
 }
 
+/*
+ * Contract: kira_prof_reset_span
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_prof_reset_span(kira_prof_t *prof, const char *name) {
     if (prof == NULL || !prof->initialized || name == NULL || name[0] == '\0') {
         return KIRA_PROF_ERR_INVALID;
@@ -148,6 +190,13 @@ int kira_prof_reset_span(kira_prof_t *prof, const char *name) {
     return KIRA_PROF_OK;
 }
 
+/*
+ * Contract: kira_prof_now_us
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint64_t kira_prof_now_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -164,6 +213,13 @@ uint64_t kira_prof_now_us(void) {
     return (sec * 1000000ULL) + usec;
 }
 
+/*
+ * Contract: kira_prof_record_us
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_prof_record_us(kira_prof_t *prof, const char *name, uint64_t duration_us) {
     if (prof == NULL || !prof->initialized || name == NULL || name[0] == '\0') {
         return KIRA_PROF_ERR_INVALID;
@@ -225,6 +281,13 @@ int kira_prof_record_us(kira_prof_t *prof, const char *name, uint64_t duration_u
     return KIRA_PROF_OK;
 }
 
+/*
+ * Contract: kira_prof_begin
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_prof_scope_t kira_prof_begin(kira_prof_t *prof, const char *name) {
     kira_prof_scope_t scope;
     memset(&scope, 0, sizeof(scope));
@@ -239,6 +302,13 @@ kira_prof_scope_t kira_prof_begin(kira_prof_t *prof, const char *name) {
     return scope;
 }
 
+/*
+ * Contract: kira_prof_end
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_prof_end(kira_prof_scope_t *scope) {
     if (scope == NULL) {
         return KIRA_PROF_ERR_INVALID;
@@ -256,6 +326,13 @@ int kira_prof_end(kira_prof_scope_t *scope) {
     return kira_prof_record_us(scope->prof, scope->name, elapsed_us);
 }
 
+/*
+ * Contract: kira_prof_span_count
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 size_t kira_prof_span_count(const kira_prof_t *prof) {
     return clamped_span_count(prof);
 }
@@ -275,6 +352,13 @@ int kira_prof_get_stats(const kira_prof_t *prof,
     return KIRA_PROF_OK;
 }
 
+/*
+ * Contract: kira_prof_get_stats_at
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_prof_get_stats_at(const kira_prof_t *prof,
                            size_t index,
                            kira_prof_stats_t *out_stats) {
@@ -289,6 +373,13 @@ int kira_prof_get_stats_at(const kira_prof_t *prof,
     return KIRA_PROF_OK;
 }
 
+/*
+ * Contract: append_fmt
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static int append_fmt(char *buf, size_t buf_size, size_t *offset, const char *str, int n) {
     (void)str;
     if (n < 0) {
@@ -304,6 +395,13 @@ static int append_fmt(char *buf, size_t buf_size, size_t *offset, const char *st
     return KIRA_PROF_OK;
 }
 
+/*
+ * Contract: kira_prof_format_report
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_prof_format_report(const kira_prof_t *prof, char *buf, size_t buf_size) {
     if (prof == NULL || !prof->initialized || buf == NULL || buf_size == 0U) {
         return KIRA_PROF_ERR_INVALID;

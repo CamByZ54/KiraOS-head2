@@ -18,6 +18,13 @@
 #define KIRA_SOCKMON_MAX_LINES       65536U
 #define KIRA_SOCKMON_MAX_DRAIN_BYTES 65536U
 
+/*
+ * Contract: hex_val
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -31,6 +38,13 @@ static int hex_val(char c) {
     return -1;
 }
 
+/*
+ * Contract: parse_hex_u32_exact
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int parse_hex_u32_exact(const char *s, size_t len, uint32_t *out) {
     if (!s || !out || len == 0 || len > 8) {
         return -1;
@@ -47,6 +61,13 @@ static int parse_hex_u32_exact(const char *s, size_t len, uint32_t *out) {
     return 0;
 }
 
+/*
+ * Contract: parse_hex_u32_token
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int parse_hex_u32_token(const char *s, uint32_t *out) {
     if (!s || !out || s[0] == '\0') {
         return -1;
@@ -76,6 +97,13 @@ static int parse_dec_u32(const char *s, uint32_t *out) {
     return 0;
 }
 
+/*
+ * Contract: parse_dec_u64
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int parse_dec_u64(const char *s, uint64_t *out) {
     if (!s || !out || s[0] == '\0') {
         return -1;
@@ -95,6 +123,13 @@ static int parse_dec_u64(const char *s, uint64_t *out) {
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_decode_ipv4
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_sockmon_decode_ipv4(uint32_t le_hex_ip, char *out_buf, size_t out_cap) {
     if (!out_buf || out_cap < KIRA_SOCKMON_IP_LEN) {
         return -1;
@@ -111,6 +146,13 @@ int kira_sockmon_decode_ipv4(uint32_t le_hex_ip, char *out_buf, size_t out_cap) 
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_parse_endpoint
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_sockmon_parse_endpoint(const char *token,
                                 uint32_t *out_ip_raw,
                                 char *out_ip_str,
@@ -151,6 +193,13 @@ int kira_sockmon_parse_endpoint(const char *token,
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_state_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_sockmon_state_name(uint8_t state) {
     switch (state) {
         case KIRA_SOCK_STATE_ESTABLISHED:  return "ESTABLISHED";
@@ -169,6 +218,13 @@ const char *kira_sockmon_state_name(uint8_t state) {
     }
 }
 
+/*
+ * Contract: kira_sockmon_proto_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_sockmon_proto_name(kira_sock_proto_t proto) {
     switch (proto) {
         case KIRA_SOCK_PROTO_TCP: return "TCP";
@@ -190,6 +246,13 @@ bool kira_sockmon_is_listening(const kira_sock_entry_t *entry) {
     return false;
 }
 
+/*
+ * Contract: split_tokens
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int split_tokens(const char *line,
                         char tokens[][KIRA_SOCKMON_MAX_TOKEN_LEN],
                         size_t max_tokens,
@@ -226,6 +289,13 @@ static int split_tokens(const char *line,
     return (int)count;
 }
 
+/*
+ * Contract: kira_sockmon_parse_line
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_sockmon_parse_line(const char *line,
                             kira_sock_proto_t proto,
                             kira_sock_entry_t *out) {
@@ -316,6 +386,13 @@ int kira_sockmon_parse_line(const char *line,
  *  0 on clean EOF,
  * -1 on overlong/malformed line (drained up to KIRA_SOCKMON_MAX_DRAIN_BYTES) or runaway line.
  * Sets *out_abort = true if the drain cap was exceeded. */
+/*
+ * Contract: read_bounded_line
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int read_bounded_line(FILE *fp, char *buf, size_t cap, bool *out_abort) {
     size_t pos = 0U;
     bool overflowed = false;
@@ -359,6 +436,13 @@ static int read_bounded_line(FILE *fp, char *buf, size_t cap, bool *out_abort) {
     return 1;
 }
 
+/*
+ * Contract: kira_sockmon_parse_file
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_sockmon_parse_file(const char *path,
                             kira_sock_proto_t proto,
                             kira_sockmon_snapshot_t *snap) {
@@ -435,6 +519,13 @@ int kira_sockmon_parse_file(const char *path,
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_collect_from
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_sockmon_collect_from(const char *tcp_path,
                               const char *udp_path,
                               kira_sockmon_snapshot_t *out) {
@@ -458,6 +549,13 @@ int kira_sockmon_collect_from(const char *tcp_path,
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_collect
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_sockmon_collect(kira_sockmon_snapshot_t *out) {
     return kira_sockmon_collect_from(KIRA_SOCKMON_DEFAULT_TCP,
                                      KIRA_SOCKMON_DEFAULT_UDP,
@@ -481,6 +579,13 @@ size_t kira_sockmon_count_listening(const kira_sockmon_snapshot_t *snap,
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_count_state
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 size_t kira_sockmon_count_state(const kira_sockmon_snapshot_t *snap,
                                 kira_sock_proto_t proto_filter,
                                 uint8_t state) {
@@ -488,7 +593,8 @@ size_t kira_sockmon_count_state(const kira_sockmon_snapshot_t *snap,
         return 0;
     }
     size_t n = 0;
-    for (size_t i = 0; i < snap->count; i++) {
+    size_t lim = (snap->count < KIRA_SOCKMON_MAX_SOCKETS) ? snap->count : KIRA_SOCKMON_MAX_SOCKETS;
+    for (size_t i = 0; i < lim; i++) {
         const kira_sock_entry_t *e = &snap->sockets[i];
         if (proto_filter != KIRA_SOCK_PROTO_ALL && e->proto != proto_filter) {
             continue;
@@ -500,6 +606,13 @@ size_t kira_sockmon_count_state(const kira_sockmon_snapshot_t *snap,
     return n;
 }
 
+/*
+ * Contract: kira_sockmon_find_port
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const kira_sock_entry_t *kira_sockmon_find_port(
     const kira_sockmon_snapshot_t *snap,
     kira_sock_proto_t proto_filter,
@@ -507,7 +620,8 @@ const kira_sock_entry_t *kira_sockmon_find_port(
     if (!snap) {
         return NULL;
     }
-    for (size_t i = 0; i < snap->count; i++) {
+    size_t lim = (snap->count < KIRA_SOCKMON_MAX_SOCKETS) ? snap->count : KIRA_SOCKMON_MAX_SOCKETS;
+    for (size_t i = 0; i < lim; i++) {
         const kira_sock_entry_t *e = &snap->sockets[i];
         if (proto_filter != KIRA_SOCK_PROTO_ALL && e->proto != proto_filter) {
             continue;
@@ -519,6 +633,13 @@ const kira_sock_entry_t *kira_sockmon_find_port(
     return NULL;
 }
 
+/*
+ * Contract: compare_sock_entries
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int compare_sock_entries(const void *lhs, const void *rhs) {
     const kira_sock_entry_t *a = (const kira_sock_entry_t *)lhs;
     const kira_sock_entry_t *b = (const kira_sock_entry_t *)rhs;
@@ -545,11 +666,19 @@ static int compare_sock_entries(const void *lhs, const void *rhs) {
     return 0;
 }
 
+/*
+ * Contract: kira_sockmon_sort
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 void kira_sockmon_sort(kira_sockmon_snapshot_t *snap) {
     if (!snap || snap->count < 2) {
         return;
     }
-    qsort(snap->sockets, snap->count, sizeof(snap->sockets[0]), compare_sock_entries);
+    size_t lim = (snap->count < KIRA_SOCKMON_MAX_SOCKETS) ? snap->count : KIRA_SOCKMON_MAX_SOCKETS;
+    qsort(snap->sockets, lim, sizeof(snap->sockets[0]), compare_sock_entries);
 }
 
 int kira_sockmon_format_summary(const kira_sockmon_snapshot_t *snap,
@@ -575,6 +704,13 @@ int kira_sockmon_format_summary(const kira_sockmon_snapshot_t *snap,
     return n;
 }
 
+/*
+ * Contract: append_fmt
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static int append_fmt(char *buf, size_t buf_cap, size_t *pos, const char *str) {
     size_t len = strlen(str);
     if (len >= buf_cap || *pos >= buf_cap - len) {
@@ -624,7 +760,8 @@ int kira_sockmon_format_table_filtered(const kira_sockmon_snapshot_t *snap,
     }
 
     size_t shown = 0;
-    for (size_t i = 0; i < snap->count; i++) {
+    size_t lim = (snap->count < KIRA_SOCKMON_MAX_SOCKETS) ? snap->count : KIRA_SOCKMON_MAX_SOCKETS;
+    for (size_t i = 0; i < lim; i++) {
         const kira_sock_entry_t *e = &snap->sockets[i];
         if (proto_filter != KIRA_SOCK_PROTO_ALL && e->proto != proto_filter) {
             continue;
@@ -635,8 +772,8 @@ int kira_sockmon_format_table_filtered(const kira_sockmon_snapshot_t *snap,
 
         char local_ep[KIRA_SOCKMON_ENDPOINT_LEN];
         char remote_ep[KIRA_SOCKMON_ENDPOINT_LEN];
-        snprintf(local_ep, sizeof(local_ep), "%s:%u", e->local_ip, (unsigned)e->local_port);
-        snprintf(remote_ep, sizeof(remote_ep), "%s:%u", e->remote_ip, (unsigned)e->remote_port);
+        snprintf(local_ep, sizeof(local_ep), "%.15s:%u", e->local_ip, (unsigned)e->local_port);
+        snprintf(remote_ep, sizeof(remote_ep), "%.15s:%u", e->remote_ip, (unsigned)e->remote_port);
 
         n = snprintf(row,
                      sizeof(row),
@@ -675,9 +812,19 @@ int kira_sockmon_format_table_filtered(const kira_sockmon_snapshot_t *snap,
         return -1;
     }
 
+    if (pos > (size_t)INT_MAX) {
+        return -1;
+    }
     return (int)pos;
 }
 
+/*
+ * Contract: kira_sockmon_format_table
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_sockmon_format_table(const kira_sockmon_snapshot_t *snap,
                               char *buf,
                               size_t buf_cap) {

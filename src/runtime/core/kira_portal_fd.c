@@ -354,13 +354,9 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -err;
     }
 
-    if (S_ISDIR(st.st_mode)) {
+    if (S_ISDIR(st.st_mode) || !S_ISREG(st.st_mode)) {
         close(fd);
         return -EISDIR;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        close(fd);
-        return -EINVAL;
     }
 
     return fd;

@@ -566,6 +566,11 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
         }
 
         if (cd_index && cd_index->count < cd_index->capacity) {
+            if (cd_cursor > (size_t)UINT32_MAX - 46U) {
+                memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
+                return KIRA_IPA_ERR_BAD_ZIP;
+            }
             kira_ipa_cd_entry_t *ce = &cd_index->entries[cd_index->count++];
             ce->lfh_offset  = lfh_off;
             ce->comp_size   = comp_sz;

@@ -395,7 +395,12 @@ int kira_ldso_resolve_soname(const char *soname,
 
     memset(out_res, 0, sizeof(*out_res));
 
-    /* If soname contains '/', probe directly (expanding $ORIGIN if origin_dir provided) */
+    if ((soname[0] == '.' && soname[1] == '\0') ||
+        (soname[0] == '.' && soname[1] == '.' && soname[2] == '\0')) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    /* If soname contains '/', probe directly (expanding $ORIGIN when permitted) */
     if (strchr(soname, '/') != NULL) {
         const char *sp = soname;
         while (*sp != '\0') {
@@ -408,13 +413,23 @@ int kira_ldso_resolve_soname(const char *soname,
         }
         char direct[KIRA_LDSO_MAX_PATH_LEN];
         int rc;
-        if (origin_dir != NULL) {
+        bool allow_origin = !is_secure || (origin_dir != NULL && origin_dir[0] == '/');
+        if (allow_origin && origin_dir != NULL) {
             rc = kira_ldso_expand_origin(soname, origin_dir, direct, sizeof(direct));
         } else {
             rc = kira_ldso_copy_str(direct, sizeof(direct), soname);
         }
         if (rc != KIRA_LDSO_OK) {
             return rc;
+        }
+        sp = direct;
+        while (*sp != '\0') {
+            while (*sp == '/') sp++;
+            const char *seg = sp;
+            while (*sp != '\0' && *sp != '/') sp++;
+            if ((size_t)(sp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+                return KIRA_LDSO_ERR_ARGS;
+            }
         }
         if (probe(direct, probe_ctx)) {
             rc = kira_ldso_copy_str(out_res->resolved_path,
@@ -490,7 +505,7 @@ void kira_ldso_graph_init(kira_ldso_graph_t *graph) {
  *   effects:    Pure read-only inspection.
  */
 int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname) {
-    if (!graph || !soname || soname[0] == '\0') {
+    if (!graph || !soname || soname[0] == '\0' || graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return -1;
     }
     char first_ch = soname[0];
@@ -767,7 +782,7 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
     if (out_cycle_len) {
         *out_cycle_len = 0;
     }
-    if (!graph || graph->dso_count == 0) {
+    if (!graph || graph->dso_count == 0 || graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return false;
     }
 
@@ -839,7 +854,7 @@ int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
                                       int *out_order,
                                       size_t max_out,
                                       size_t *out_count) {
-    if (!graph || !out_order || !out_count) {
+    if (!graph || !out_order || !out_count || graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return KIRA_LDSO_ERR_ARGS;
     }
     if (graph->dso_count > max_out) {
@@ -915,7 +930,7 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
                                        int *out_order,
                                        size_t max_out,
                                        size_t *out_count) {
-    if (!graph || !out_order || !out_count) {
+    if (!graph || !out_order || !out_count || graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return KIRA_LDSO_ERR_ARGS;
     }
     if (graph->dso_count > max_out) {

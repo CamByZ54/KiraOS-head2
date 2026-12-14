@@ -206,6 +206,13 @@ static int parse_string(json_parser_t *p, char *dst, size_t cap, bool reject_nul
     return KIRA_PWA_ERR_MALFORMED_JSON;
 }
 
+/*
+ * Contract: parse_number
+ *   requires:   p != NULL && p->src != NULL.
+ *   ensures:    Validates RFC 8259 number syntax and advances p->pos.
+ *   terminates: Always terminates in O(p->len - p->pos).
+ *   effects:    Advances p->pos.
+ */
 static int parse_number(json_parser_t *p) {
     if (p->pos >= p->len) {
         return KIRA_PWA_ERR_MALFORMED_JSON;
@@ -269,6 +276,13 @@ static int parse_literal(json_parser_t *p, const char *lit, size_t lit_len) {
 
 static int skip_value(json_parser_t *p);
 
+/*
+ * Contract: skip_array
+ *   requires:   p != NULL && p->src != NULL.
+ *   ensures:    Validates and skips a JSON array respecting KIRA_PWA_MAX_DEPTH.
+ *   terminates: Always terminates in O(p->len - p->pos).
+ *   effects:    Advances p->pos.
+ */
 static int skip_array(json_parser_t *p) {
     if (p->depth >= KIRA_PWA_MAX_DEPTH) {
         return KIRA_PWA_ERR_MALFORMED_JSON;
@@ -308,6 +322,13 @@ static int skip_array(json_parser_t *p) {
     }
 }
 
+/*
+ * Contract: skip_object
+ *   requires:   p != NULL && p->src != NULL.
+ *   ensures:    Validates and skips a JSON object respecting KIRA_PWA_MAX_DEPTH.
+ *   terminates: Always terminates in O(p->len - p->pos).
+ *   effects:    Advances p->pos.
+ */
 static int skip_object(json_parser_t *p) {
     if (p->depth >= KIRA_PWA_MAX_DEPTH) {
         return KIRA_PWA_ERR_MALFORMED_JSON;
@@ -361,6 +382,13 @@ static int skip_object(json_parser_t *p) {
     }
 }
 
+/*
+ * Contract: skip_value
+ *   requires:   p != NULL && p->src != NULL.
+ *   ensures:    Validates and skips any RFC 8259 JSON value.
+ *   terminates: Always terminates in O(p->len - p->pos).
+ *   effects:    Advances p->pos.
+ */
 static int skip_value(json_parser_t *p) {
     skip_ws(p);
     if (p->pos >= p->len) {
@@ -1901,7 +1929,9 @@ static bool validate_strict_profile_dir(const char *profile_dir) {
     if (profile_dir == NULL || profile_dir[0] != '/' || profile_dir[1] == '\0') {
         return false;
     }
-    if (strstr(profile_dir, "..") != NULL) {
+    size_t len = strlen(profile_dir);
+    if (strstr(profile_dir, "..") != NULL ||
+        has_dot_or_dotdot_path_segment(profile_dir, len)) {
         return false;
     }
     bool has_non_slash = false;

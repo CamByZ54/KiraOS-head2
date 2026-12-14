@@ -109,12 +109,27 @@ typedef struct {
  * containing all top-level key-value / section entries.
  * Caller must release *out_root with kira_vdf_free().
  */
+/*
+ * Contract: kira_vdf_parse / kira_vdf_free
+ *   requires:   out_root != NULL; data != NULL when len > 0.
+ *   ensures:    parses bounded VDF text (depth <= KIRA_VDF_MAX_DEPTH, nodes <= KIRA_VDF_MAX_NODES,
+ *               token <= KIRA_VDF_MAX_TOKEN) and rejects embedded NUL bytes; free is iterative.
+ *   terminates: bounded by len and KIRA_VDF_MAX_NODES.
+ *   effects:    allocates/frees AST heap memory; mutates *out_root.
+ */
 int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root);
 
 /* Recursively free a VDF DOM node tree (safe on NULL). */
 void kira_vdf_free(kira_vdf_node_t *root);
 
 /* Case-insensitive child lookup within an object node. Returns NULL if absent. */
+/*
+ * Contract: kira_vdf_find / kira_vdf_get_string / kira_vdf_get_u64 / kira_vdf_get_u32
+ *   requires:   out_val != NULL for numeric getters; obj and key non-NULL for match.
+ *   ensures:    case-insensitive child lookup; base-10 integer parsing with overflow rejection.
+ *   terminates: bounded by direct child count of obj.
+ *   effects:    writes *out_val on success only.
+ */
 const kira_vdf_node_t *kira_vdf_find(const kira_vdf_node_t *obj, const char *key);
 
 /* Case-insensitive string value lookup. Returns NULL if absent or not a string. */
@@ -129,6 +144,13 @@ int kira_vdf_get_u32(const kira_vdf_node_t *obj, const char *key, uint32_t *out_
 /*
  * Parse a Steam appmanifest_<appid>.acf text buffer into out_app.
  * Requires an "AppState" object with at least a valid numeric "appid".
+ */
+/*
+ * Contract: kira_vdf_parse_appmanifest / kira_vdf_app_is_installed / kira_vdf_parse_libraryfolders / strerror
+ *   requires:   data != NULL when len > 0; output struct != NULL.
+ *   ensures:    rejects '..' path traversal in installdir/library paths; validates numeric IDs.
+ *   terminates: bounded by len and KIRA_VDF_MAX_LIBRARIES.
+ *   effects:    mutates output struct; returns static error string from strerror.
  */
 int kira_vdf_parse_appmanifest(const char *data, size_t len,
                                kira_vdf_appmanifest_t *out_app);

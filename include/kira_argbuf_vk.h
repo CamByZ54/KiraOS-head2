@@ -188,34 +188,76 @@ typedef struct {
     uint32_t                vk_binding;
 } kira_argbuf_resolved_t;
 
-/* Retrieve a built-in GPU vendor hardware descriptor-size profile */
+/*
+ * Contract: kira_argbuf_get_profile
+ *   requires:   out_profile != NULL, id < KIRA_ARGBUF_PROFILE_COUNT.
+ *   ensures:    copies built-in vendor hardware descriptor profile into *out_profile.
+ *   terminates: O(1)
+ *   effects:    writes *out_profile.
+ */
 int kira_argbuf_get_profile(kira_argbuf_vendor_profile_id_t id,
                             kira_argbuf_hw_profile_t *out_profile);
 
-/* Select hardware profile from PCI vendor ID, driver string, and extension support */
+/*
+ * Contract: kira_argbuf_select_profile
+ *   requires:   out_profile != NULL (driver_name may be NULL).
+ *   ensures:    selects matching hardware descriptor profile and applies ext_descriptor_buffer.
+ *   terminates: O(strlen(driver_name))
+ *   effects:    writes *out_profile.
+ */
 int kira_argbuf_select_profile(uint32_t vendor_id,
                                const char *driver_name,
                                bool ext_descriptor_buffer,
                                kira_argbuf_hw_profile_t *out_profile);
 
-/* Validate hardware descriptor-size profile invariants */
+/*
+ * Contract: kira_argbuf_validate_profile
+ *   requires:   profile != NULL.
+ *   ensures:    returns KIRA_ARGBUF_OK iff descriptor sizes, alignment, and heap caps are valid.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_validate_profile(const kira_argbuf_hw_profile_t *profile);
 
-/* Validate power-of-two alignment and address/offset divisibility */
+/*
+ * Contract: kira_argbuf_validate_alignment
+ *   requires:   none.
+ *   ensures:    returns KIRA_ARGBUF_OK iff alignment is power-of-two in [4, 4096] and divides addr_or_offset.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_validate_alignment(uint64_t addr_or_offset, uint32_t alignment);
 
-/* Compute SPIR-V specialization constants & select descriptor_buffer vs indexing mode */
+/*
+ * Contract: kira_argbuf_compute_spec_consts
+ *   requires:   profile != NULL, out_spec != NULL.
+ *   ensures:    validates profile and computes SPIR-V specialization word counts.
+ *   terminates: O(1)
+ *   effects:    writes *out_spec.
+ */
 int kira_argbuf_compute_spec_consts(const kira_argbuf_hw_profile_t *profile,
                                     kira_argbuf_spec_consts_t *out_spec);
 
-/* Overflow-safe descriptor span calculation (raw bytes and aligned bytes) */
+/*
+ * Contract: kira_argbuf_calc_span
+ *   requires:   out_raw_bytes != NULL, out_aligned_bytes != NULL.
+ *   ensures:    computes raw and aligned descriptor byte spans with 64-bit overflow checks.
+ *   terminates: O(1)
+ *   effects:    writes *out_raw_bytes and *out_aligned_bytes.
+ */
 int kira_argbuf_calc_span(uint32_t desc_bytes,
                           uint32_t array_count,
                           uint32_t alignment,
                           uint64_t *out_raw_bytes,
                           uint64_t *out_aligned_bytes);
 
-/* Bindless heap & descriptor-buffer bounds check */
+/*
+ * Contract: kira_argbuf_check_heap_bounds
+ *   requires:   profile != NULL.
+ *   ensures:    returns KIRA_ARGBUF_OK iff byte range and slot range fit within profile limits without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_check_heap_bounds(const kira_argbuf_hw_profile_t *profile,
                                   kira_argbuf_heap_kind_t heap_kind,
                                   uint64_t byte_offset,
@@ -223,7 +265,13 @@ int kira_argbuf_check_heap_bounds(const kira_argbuf_hw_profile_t *profile,
                                   uint32_t slot_index,
                                   uint32_t slot_count);
 
-/* Build contiguous Vulkan descriptor-buffer (or descriptor-indexing fallback) layout */
+/*
+ * Contract: kira_argbuf_build_layout
+ *   requires:   profile != NULL, out_layout != NULL, (entry_count == 0 || entries != NULL).
+ *   ensures:    validates all entries, VA alignments, and heap bounds; builds *out_layout.
+ *   terminates: O(entry_count^2) bounded by KIRA_ARGBUF_MAX_ENTRIES (64).
+ *   effects:    writes *out_layout.
+ */
 int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
                              const kira_argbuf_metal_entry_t *entries,
                              size_t entry_count,
@@ -231,7 +279,13 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
                              uint64_t sampler_heap_base_va,
                              kira_argbuf_layout_t *out_layout);
 
-/* Resolve a single (stage, metal_arg_id, array_elem) with full bounds validation */
+/*
+ * Contract: kira_argbuf_resolve_element
+ *   requires:   layout != NULL, profile != NULL, out_res != NULL.
+ *   ensures:    resolves (stage, metal_arg_id, array_elem) with overflow and heap-bounds verification.
+ *   terminates: O(layout->slot_count) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    writes *out_res.
+ */
 int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
                                 const kira_argbuf_hw_profile_t *profile,
                                 kira_argbuf_stage_t stage,
@@ -239,18 +293,36 @@ int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
                                 uint32_t array_elem,
                                 kira_argbuf_resolved_t *out_res);
 
-/* Bind a parent Metal heap ID to an existing mapped slot */
+/*
+ * Contract: kira_argbuf_bind_slot_heap
+ *   requires:   layout != NULL.
+ *   ensures:    sets heap_id on matching (stage, metal_arg_id) slot or returns KIRA_ARGBUF_ERR_NOT_FOUND.
+ *   terminates: O(layout->slot_count) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    mutates matching slot's heap_id in *layout.
+ */
 int kira_argbuf_bind_slot_heap(kira_argbuf_layout_t *layout,
                                kira_argbuf_stage_t stage,
                                uint32_t metal_arg_id,
                                uint64_t heap_id);
 
-/* Fail-closed residency validation for all resource slots (exempts samplers) */
+/*
+ * Contract: kira_argbuf_validate_residency
+ *   requires:   layout != NULL, rset != NULL.
+ *   ensures:    returns KIRA_ARGBUF_OK iff every non-sampler resource slot is resident in rset.
+ *   terminates: O(layout->slot_count * rset->count)
+ *   effects:    writes *out_fault_slot (if non-NULL) on failure.
+ */
 int kira_argbuf_validate_residency(const kira_argbuf_layout_t *layout,
                                    const kira_metal_residency_set_t *rset,
                                    uint32_t *out_fault_slot);
 
-/* Module self-test: returns 0 on pass, negative on failure */
+/*
+ * Contract: kira_argbuf_vk_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all argument-buffer profile, layout, overflow, and residency checks pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-only)
+ */
 int kira_argbuf_vk_selftest(void);
 
 #ifdef __cplusplus

@@ -1260,14 +1260,35 @@ int kira_reg_delete_section(kira_reg_t *reg, const char *section) {
     return KIRA_REG_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_reg_has_section
+ *   requires:   none (returns false if reg or section is NULL).
+ *   ensures:    returns true iff section exists in *reg (case-insensitive ASCII).
+ *   terminates: linear scan of reg->section_count.
+ *   effects:    none (pure).
+ */
 bool kira_reg_has_section(const kira_reg_t *reg, const char *section) {
     return reg_find_section(reg, section) != NULL;
 }
 
+/*
+ * Contract: kira_reg_section_count
+ *   requires:   none (returns 0 if reg == NULL).
+ *   ensures:    returns reg->section_count.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 size_t kira_reg_section_count(const kira_reg_t *reg) {
     return reg ? reg->section_count : 0;
 }
 
+/*
+ * Contract: kira_reg_value_count
+ *   requires:   none (returns 0 if reg or section is NULL or not found).
+ *   ensures:    returns number of values in matching section.
+ *   terminates: linear scan of reg->section_count.
+ *   effects:    none (pure).
+ */
 size_t kira_reg_value_count(const kira_reg_t *reg, const char *section) {
     kira_reg_section_t *sec = reg_find_section(reg, section);
     return sec ? sec->value_count : 0;
@@ -1610,6 +1631,13 @@ fail_tmp:
  * Error Descriptions
  * ========================================================================= */
 
+/*
+ * Contract: kira_reg_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated error string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_reg_strerror(int code) {
     switch (code) {
         case KIRA_REG_OK:            return "ok";
@@ -1989,6 +2017,13 @@ static inline uint32_t reg_rotl32(uint32_t x, uint32_t r) {
     return (x << r) | (x >> (32u - r));
 }
 
+/*
+ * Contract: kira_hive_fnv1a_32
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 32-bit FNV-1a hash of data[0..len) (offset basis if empty).
+ *   terminates: linear scan of len bytes.
+ *   effects:    none (pure).
+ */
 uint32_t kira_hive_fnv1a_32(const void *data, size_t len) {
     uint32_t h = 2166136261u;
     if (!data || len == 0u) {
@@ -2002,6 +2037,13 @@ uint32_t kira_hive_fnv1a_32(const void *data, size_t len) {
     return h;
 }
 
+/*
+ * Contract: kira_hive_xxh32
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 32-bit XXH32 hash of data[0..len) with seed.
+ *   terminates: linear scan of len bytes.
+ *   effects:    none (pure).
+ */
 uint32_t kira_hive_xxh32(const void *data, size_t len, uint32_t seed) {
     const uint32_t P1 = 0x9E3779B1u;
     const uint32_t P2 = 0x85EBCA77u;
@@ -2084,6 +2126,13 @@ static uint32_t reg_hive_compute_crc(const kira_hive_kv_t *hive,
     return ~crc;
 }
 
+/*
+ * Contract: kira_hive_init
+ *   requires:   hive != NULL (no-op if NULL).
+ *   ensures:    initializes legacy sealed KV hive and seals superblock 0 with CRC32C.
+ *   terminates: O(1).
+ *   effects:    mutates *hive; issues hugepage advisory.
+ */
 void kira_hive_init(kira_hive_kv_t *hive) {
     if (!hive) {
         return;
@@ -2095,6 +2144,13 @@ void kira_hive_init(kira_hive_kv_t *hive) {
     hive->super[0].crc32c = reg_hive_compute_crc(hive, &hive->super[0], 0u, 0u);
 }
 
+/*
+ * Contract: kira_hive_write_cell
+ *   requires:   hive != NULL && val != NULL && key_hash != 0 && 0 < val_len <= KIRA_HIVE_ARENA_BYTES.
+ *   ensures:    verifies active superblock CRC32C, appends cell, and flips sealed superblock.
+ *   terminates: O(cell_count + used_bytes).
+ *   effects:    mutates *hive.
+ */
 int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len) {
     if (!hive || !val || key_hash == 0u || val_len == 0u || val_len > KIRA_HIVE_ARENA_BYTES) {
         return KIRA_REG_ERR_ARGS;
@@ -2133,6 +2189,13 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_hive_read_serial
+ *   requires:   hive != NULL && out_buf != NULL && out_len != NULL && key_hash != 0.
+ *   ensures:    verifies superblock CRC32C, checks bounds, and copies latest matching cell into out_buf.
+ *   terminates: O(cell_count + used_bytes).
+ *   effects:    writes *out_buf and *out_len on success.
+ */
 int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *out_buf, uint32_t cap, uint32_t *out_len) {
     if (!hive || !out_buf || !out_len || key_hash == 0u) {
         return KIRA_REG_ERR_ARGS;
@@ -2166,6 +2229,13 @@ int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *o
     return KIRA_REG_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_sealed_hive_selftest
+ *   requires:   none.
+ *   ensures:    exercises sealed KV hive v1 write, read, and tamper rejection; returns 0 on pass.
+ *   terminates: bounded selftest.
+ *   effects:    uses stack-local kira_hive_kv_t only.
+ */
 int kira_sealed_hive_selftest(void) {
     kira_hive_kv_t hive;
     kira_hive_init(&hive);

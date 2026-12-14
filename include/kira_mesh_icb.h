@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /*
- * KiraOS Wave 39 Team 3 (N144 Kira-MeshICB) - macOS/iOS Metal-to-Vulkan
+ * Kira-MeshICB - macOS/iOS Metal-to-Vulkan
  * Indirect Command Buffer (ICB) + Mesh Shader Pipeline Lowering.
  *
  * Validates Metal 3 Object/Mesh shader dispatch descriptors against hardware
@@ -90,10 +90,23 @@ typedef struct {
     bool     valid;          /* True for active draw commands, false for NOPs */
 } kira_vk_dgc_cmd_t;
 
-/* Validate a Metal 3 mesh/object dispatch descriptor against hardware limits */
+/*
+ * Contract: kira_mesh_validate_desc
+ *   requires:   desc != NULL.
+ *   ensures:    returns KIRA_MESH_ICB_OK iff vertex/primitive/threadgroup limits, pipeline_hash,
+ *               and 3D grid products are valid without 64-bit overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_mesh_validate_desc(const kira_mesh_dispatch_desc_t *desc);
 
-/* Lower a batch of Metal ICB commands into Vulkan DGC mesh-task indirect records */
+/*
+ * Contract: kira_mesh_icb_lower_batch
+ *   requires:   out_written != NULL, (count == 0 || (in_cmds != NULL && out_cmds != NULL)).
+ *   ensures:    atomically validates count <= KIRA_ICB_MAX_CMDS and lowers all commands into out_cmds.
+ *   terminates: O(count), bounded by KIRA_ICB_MAX_CMDS.
+ *   effects:    writes out_cmds[0..count-1] and *out_written.
+ */
 int kira_mesh_icb_lower_batch(const kira_icb_cmd_t *in_cmds,
                               size_t count,
                               uint32_t max_argbuf_slots,
@@ -101,10 +114,22 @@ int kira_mesh_icb_lower_batch(const kira_icb_cmd_t *in_cmds,
                               size_t out_cap,
                               size_t *out_written);
 
-/* Compute deterministic 64-bit FNV-1a digest over a lowered command stream */
+/*
+ * Contract: kira_mesh_icb_stream_digest
+ *   requires:   cmds != NULL or count == 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over cmds[0..count-1] (0 if cmds == NULL).
+ *   terminates: O(count)
+ *   effects:    none (pure)
+ */
 uint64_t kira_mesh_icb_stream_digest(const kira_vk_dgc_cmd_t *cmds, size_t count);
 
-/* Module self-test: returns 0 on pass, negative on failure */
+/*
+ * Contract: kira_mesh_icb_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all mesh/ICB validation and lowering checks pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-only)
+ */
 int kira_mesh_icb_selftest(void);
 
 #ifdef __cplusplus

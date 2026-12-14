@@ -475,7 +475,8 @@ static int kira_axml_handle_start_element(const uint8_t *chunk,
     uint16_t attr_count = kira_axml_rd_u16(ext + 12);
 
     if (attr_count > 0U) {
-        if (attr_size < KIRA_AXML_ATTR_ITEM_SIZE) {
+        if (attr_start < KIRA_AXML_ATTR_EXT_SIZE ||
+            attr_size < KIRA_AXML_ATTR_ITEM_SIZE) {
             return KIRA_AXML_ERR_FORMAT;
         }
         size_t attrs_off = ext_off + (size_t)attr_start;

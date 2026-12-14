@@ -10,12 +10,12 @@ extern "C" {
 #endif
 
 /*
- * N133 Kira-ObjTable: Unified Fixed-Slot Cross-OS Handle Table
+ * Kira-ObjTable: Unified Fixed-Slot Cross-OS Handle Table
  *
  * Clean-room unified object handle manager bridging:
  *   - Windows NT Handles (FILE, SECTION, EVENT, MUTANT, TOKEN)
- *   - Darwin Mach Port Rights (N123 Kira-MachBridge SEND/RECEIVE/SEND_ONCE)
- *   - Android Binder References (N120 Kira-BinderBox node/ref descriptors)
+ *   - Darwin Mach Port Rights (Kira-MachBridge SEND/RECEIVE/SEND_ONCE)
+ *   - Android Binder References (Kira-BinderBox node/ref descriptors)
  *   - Linux File Descriptors (fd / pidfd / memfd)
  *
  * Security & Runtime Guarantees:

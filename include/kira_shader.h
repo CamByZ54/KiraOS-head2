@@ -94,7 +94,7 @@ typedef struct {
     bool                initialized;
 } kira_shader_cache_t;
 
-/* RFC-W20-T3-B: Cgroup-capped shader replay policy (<= 2 GiB). */
+/* Cgroup-capped shader replay policy (<= 2 GiB). */
 typedef struct {
     uint64_t cgroup_memory_max;
     uint32_t worker_timeout_ms;
@@ -102,7 +102,7 @@ typedef struct {
     bool     prefer_gpl_dxvk;
 } kira_shader_replay_policy_t;
 
-/* Validates a shader replay policy against RFC-W20-T3-B bounds:
+/* Validates a shader replay policy against bounded cgroup/worker limits:
  * - policy != NULL
  * - 0 < cgroup_memory_max <= KIRA_SHADER_REPLAY_MAX_BYTES (2 GiB)
  * - 0 < worker_timeout_ms <= 60000U
@@ -208,7 +208,7 @@ uint64_t kira_shader_bytes_to_evict(uint64_t current_bytes,
                                     uint64_t cap_bytes);
 
 
-/* ---------- N100 (CAP-ICD / MNSV): Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
+/* ---------- Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
 
 /* Per-capsule GPU ICD policy enforcing hardware acceleration and VRAM caps. */
 typedef struct {
@@ -240,7 +240,7 @@ int kira_shader_icd_policy_check(const kira_icd_policy_t *pol,
                                  bool is_software_icd,
                                  uint32_t requested_vram_mb);
 
-/* Wave 32 N100 self-test verifying cross-capsule & cross-API vault key
+/* Self-test verifying cross-capsule & cross-API vault key
  * isolation, software ICD rejection, and VRAM cap enforcement.
  * Returns 0 on success, negative error code on failure. */
 int kira_shader_w32_selftest(void);

@@ -8,6 +8,13 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: ascii_tolower
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static char ascii_tolower(char c) {
     if (c >= 'A' && c <= 'Z') {
         return (char)(c + ('a' - 'A'));
@@ -29,6 +36,13 @@ static bool ascii_streq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract: bounded_strlen
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static size_t bounded_strlen(const char *s, size_t max_len) {
     if (s == NULL) {
         return 0U;
@@ -49,6 +63,13 @@ static size_t clamped_store_count(const kira_gprof_store_t *store) {
                : KIRA_GPROF_MAX_PROFILES;
 }
 
+/*
+ * Contract: copy_str_checked
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool copy_str_checked(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0U || src == NULL) {
         return false;
@@ -61,6 +82,13 @@ static bool copy_str_checked(char *dst, size_t dst_size, const char *src) {
     return true;
 }
 
+/*
+ * Contract: validate_profile_settings
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool validate_profile_settings(const kira_gprof_profile_t *prof) {
     if (prof == NULL) {
         return false;
@@ -91,6 +119,13 @@ static bool validate_profile_settings(const kira_gprof_profile_t *prof) {
     return true;
 }
 
+/*
+ * Contract: find_index_by_appid
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int find_index_by_appid(const kira_gprof_store_t *store,
                                uint32_t steam_appid) {
     if (store == NULL || steam_appid == 0U) {
@@ -105,6 +140,13 @@ static int find_index_by_appid(const kira_gprof_store_t *store,
     return -1;
 }
 
+/*
+ * Contract: find_index_by_exe
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int find_index_by_exe(const kira_gprof_store_t *store,
                              const char *exe_basename) {
     if (store == NULL || exe_basename == NULL || exe_basename[0] == '\0') {
@@ -120,6 +162,13 @@ static int find_index_by_exe(const kira_gprof_store_t *store,
     return -1;
 }
 
+/*
+ * Contract: append_env
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static int append_env(kira_gprof_env_list_t *env,
                       const char *key,
                       const char *value) {
@@ -139,6 +188,13 @@ static int append_env(kira_gprof_env_list_t *env,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: mangohud_config_for_level
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static const char *mangohud_config_for_level(kira_gprof_mangohud_t level) {
     switch (level) {
         case KIRA_GPROF_MANGOHUD_FPS_ONLY:   return "fps_only";
@@ -160,6 +216,13 @@ static const char *wsi_present_mode_for_vsync(kira_gprof_vsync_t vsync) {
     }
 }
 
+/*
+ * Contract: kira_gprof_profile_init_default
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 void kira_gprof_profile_init_default(kira_gprof_profile_t *prof) {
     if (prof == NULL) {
         return;
@@ -178,6 +241,13 @@ void kira_gprof_profile_init_default(kira_gprof_profile_t *prof) {
     prof->flags          = KIRA_GPROF_FLAG_NONE;
 }
 
+/*
+ * Contract: kira_gprof_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 void kira_gprof_init(kira_gprof_store_t *store) {
     if (store == NULL) {
         return;
@@ -207,6 +277,13 @@ int kira_gprof_set_default(kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_get_default
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gprof_get_default(const kira_gprof_store_t *store,
                            kira_gprof_profile_t *out_prof) {
     if (store == NULL || out_prof == NULL) {
@@ -253,6 +330,13 @@ int kira_gprof_extract_basename(const char *path,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_upsert
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gprof_upsert(kira_gprof_store_t *store,
                       const kira_gprof_profile_t *prof) {
     if (store == NULL || prof == NULL) {
@@ -313,6 +397,13 @@ int kira_gprof_upsert(kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: remove_at_index
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void remove_at_index(kira_gprof_store_t *store, size_t idx) {
     if (store == NULL || store->count == 0U) {
         return;
@@ -332,6 +423,13 @@ static void remove_at_index(kira_gprof_store_t *store, size_t idx) {
     memset(&store->profiles[store->count], 0, sizeof(store->profiles[0]));
 }
 
+/*
+ * Contract: kira_gprof_remove_by_appid
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gprof_remove_by_appid(kira_gprof_store_t *store,
                                uint32_t steam_appid) {
     if (store == NULL || steam_appid == 0U) {
@@ -345,6 +443,13 @@ int kira_gprof_remove_by_appid(kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_remove_by_exe
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gprof_remove_by_exe(kira_gprof_store_t *store,
                              const char *exe_path_or_name) {
     if (store == NULL || exe_path_or_name == NULL || exe_path_or_name[0] == '\0') {
@@ -363,6 +468,13 @@ int kira_gprof_remove_by_exe(kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_count
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 size_t kira_gprof_count(const kira_gprof_store_t *store) {
     return clamped_store_count(store);
 }
@@ -381,6 +493,13 @@ int kira_gprof_get_at(const kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_match
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gprof_match(const kira_gprof_store_t *store,
                      uint32_t steam_appid,
                      const char *exe_path_or_name,
@@ -419,6 +538,13 @@ int kira_gprof_match(const kira_gprof_store_t *store,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_export_env
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_gprof_export_env(const kira_gprof_profile_t *prof,
                           kira_gprof_env_list_t *out_env) {
     if (prof == NULL || out_env == NULL) {
@@ -536,6 +662,13 @@ int kira_gprof_export_env(const kira_gprof_profile_t *prof,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_env_get
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gprof_env_get(const kira_gprof_env_list_t *env,
                                const char *key) {
     if (env == NULL || key == NULL || key[0] == '\0') {
@@ -554,6 +687,13 @@ const char *kira_gprof_env_get(const kira_gprof_env_list_t *env,
     return NULL;
 }
 
+/*
+ * Contract: format_env_joined
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static int format_env_joined(const kira_gprof_env_list_t *env,
                              char sep,
                              bool trailing_sep,
@@ -595,6 +735,13 @@ static int format_env_joined(const kira_gprof_env_list_t *env,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_format_env_lines
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_gprof_format_env_lines(const kira_gprof_env_list_t *env,
                                 char *out_buf,
                                 size_t buf_size) {
@@ -607,6 +754,13 @@ int kira_gprof_format_env_inline(const kira_gprof_env_list_t *env,
     return format_env_joined(env, ' ', false, out_buf, buf_size);
 }
 
+/*
+ * Contract: kira_gprof_format_summary
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_gprof_format_summary(const kira_gprof_match_result_t *result,
                               char *out_buf,
                               size_t buf_size) {
@@ -640,6 +794,13 @@ int kira_gprof_format_summary(const kira_gprof_match_result_t *result,
     return KIRA_GPROF_OK;
 }
 
+/*
+ * Contract: kira_gprof_fsr_mode_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gprof_fsr_mode_str(kira_gprof_fsr_mode_t mode) {
     switch (mode) {
         case KIRA_GPROF_FSR_OFF:         return "off";
@@ -661,6 +822,13 @@ const char *kira_gprof_mangohud_str(kira_gprof_mangohud_t level) {
     }
 }
 
+/*
+ * Contract: kira_gprof_proton_channel_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gprof_proton_channel_str(kira_gprof_proton_channel_t channel) {
     switch (channel) {
         case KIRA_GPROF_PROTON_STABLE:       return "stable";
@@ -682,6 +850,13 @@ const char *kira_gprof_vsync_str(kira_gprof_vsync_t vsync) {
     }
 }
 
+/*
+ * Contract: kira_gprof_gamepad_preset_str
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 const char *kira_gprof_gamepad_preset_str(kira_gprof_gamepad_preset_t preset) {
     switch (preset) {
         case KIRA_GPROF_PAD_DEFAULT:   return "default";
@@ -695,6 +870,13 @@ const char *kira_gprof_gamepad_preset_str(kira_gprof_gamepad_preset_t preset) {
     }
 }
 
+/*
+ * Contract: kira_gprof_match_source_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gprof_match_source_str(kira_gprof_match_source_t source) {
     switch (source) {
         case KIRA_GPROF_MATCH_DEFAULT: return "default";

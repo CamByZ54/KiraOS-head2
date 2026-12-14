@@ -149,7 +149,7 @@ int kira_cgroup_format_summary(const kira_cgroup_info_t *info,
                                char *buf,
                                size_t buf_size);
 
-/* Z4 KiraAppFreeze (RFC-W25-T3):
+/* Z4 KiraAppFreeze:
  * Writes "1" to `cgroup.kill` under `dirfd` to atomically kill all tasks
  * in the cgroup. Returns 0 on success, -1 on error. */
 int kira_cgroup_kill(int dirfd);

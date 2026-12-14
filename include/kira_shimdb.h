@@ -113,6 +113,13 @@ typedef struct {
 } kira_shim_plan_t;
 
 /* Compute case-insensitive FNV-1a 32-bit hash of a PE basename. */
+/*
+ * Contract: kira_shimdb_hash_basename / kira_shimdb_crc32c_basename / kira_shimdb_hash64_basename
+ *   requires:   path_or_name != NULL and free of '..' traversal segments or control chars.
+ *   ensures:    returns deterministic ASCII-lowercased basename hash, or 0 on invalid/traversal input.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN.
+ *   effects:    none (pure).
+ */
 uint32_t kira_shimdb_hash_basename(const char *path_or_name);
 
 /* Compute case-insensitive CRC32C (Castagnoli) of a PE basename. */
@@ -126,6 +133,13 @@ bool kira_shimdb_match_pe_attr(const kira_shim_pe_attr_t *expected,
                                const kira_shim_pe_attr_t *actual);
 
 /* Look up compatibility shims for a Windows PE executable and host RAM (MiB). */
+/*
+ * Contract: kira_shimdb_lookup / kira_shimdb_apply / kira_shimdb_count / selftests
+ *   requires:   exe_path != NULL && out_plan != NULL (plus pe_info != NULL for apply).
+ *   ensures:    fail-closed rejection of traversal/control chars/malformed headers; populates *out_plan.
+ *   terminates: O(1) open-addressing probe / bounded table scan.
+ *   effects:    mutates *out_plan (and *pe_info / env_buf when provided).
+ */
 int kira_shimdb_lookup(const char *exe_path, uint32_t host_ram_mib,
                        uint32_t gfx_api_mask, kira_shim_plan_t *out);
 

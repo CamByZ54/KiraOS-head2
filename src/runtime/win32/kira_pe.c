@@ -1350,6 +1350,11 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
             return KIRA_PE_ERR_SECTIONS;
         }
 
+        if ((uint64_t)s->virtual_address > UINT64_MAX - info->image_base) {
+            memset(plan, 0, sizeof(*plan));
+            return KIRA_PE_ERR_SECTIONS;
+        }
+
         kira_pe_map_region_t *r = &plan->regions[plan->region_count];
         r->va_start  = info->image_base + (uint64_t)s->virtual_address;
         r->rva_start = s->virtual_address;
@@ -1359,6 +1364,10 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
         r->init_prot = PROT_READ | PROT_WRITE;
 
         if (is_exec) {
+            if (aligned_sz > UINT32_MAX - plan->total_rx_bytes) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_PE_ERR_SECTIONS;
+            }
             r->final_prot = PROT_READ | PROT_EXEC;
             r->flags     |= KIRA_PE_REGION_SEAL_RO_RX;
             if ((info->guard_flags & KIRA_PE_GUARD_CF_INSTRUMENTED) != 0U) {
@@ -1367,9 +1376,17 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
             plan->total_rx_bytes += aligned_sz;
             plan->mseal_eligible  = true;
         } else if (is_write) {
+            if (aligned_sz > UINT32_MAX - plan->total_rw_bytes) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_PE_ERR_SECTIONS;
+            }
             r->final_prot = PROT_READ | PROT_WRITE;
             plan->total_rw_bytes += aligned_sz;
         } else {
+            if (aligned_sz > UINT32_MAX - plan->total_ro_bytes) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_PE_ERR_SECTIONS;
+            }
             r->final_prot = PROT_READ;
             r->flags     |= KIRA_PE_REGION_SEAL_RO_RX;
             plan->total_ro_bytes += aligned_sz;
@@ -1381,7 +1398,8 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
         }
         if (info->has_iat_dir && info->iat_isolated &&
             info->iat_rva >= s->virtual_address &&
-            info->iat_rva + info->iat_size <= s->virtual_address + span) {
+            (uint64_t)info->iat_rva + (uint64_t)info->iat_size <=
+                (uint64_t)s->virtual_address + (uint64_t)span) {
             r->flags |= KIRA_PE_REGION_IAT_ISOLATED;
             /* Enforce RO sealing on isolated IAT region */
             r->final_prot = PROT_READ;

@@ -326,19 +326,49 @@ typedef struct {
 } kira_pe_map_plan_t;
 
 /* Core parsing */
+/*
+ * Contract: kira_pe_parse / kira_pe_parse_file
+ *   requires:   out != NULL; buf != NULL when len > 0 (or path != NULL && path[0] != '\0').
+ *   ensures:    zero-initializes *out, validates DOS/COFF/PE32+ headers, sections, imports,
+ *               security directories, and returns KIRA_PE_OK or negative KIRA_PE_ERR_* code.
+ *   terminates: bounded by len, number of sections, and bounded directory walks.
+ *   effects:    mutates *out (kira_pe_parse_file reads filesystem with O_NOFOLLOW).
+ */
 int  kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out);
 int  kira_pe_parse_file(const char *path, kira_pe_info_t *out);
 
 /* Section & RVA helpers */
+/*
+ * Contract: kira_pe_find_section / kira_pe_rva_to_offset / kira_pe_known_dll_bit
+ *   requires:   info != NULL (out_offset != NULL for rva_to_offset); dll_name != NULL.
+ *   ensures:    pure bounded lookup/translation without integer overflow; returns NULL/false/0 on miss.
+ *   terminates: bounded by info->num_sections and fixed known-DLL table.
+ *   effects:    writes *out_offset on success only.
+ */
 const kira_pe_section_t *kira_pe_find_section(const kira_pe_info_t *info, const char *name);
 bool kira_pe_rva_to_offset(const kira_pe_info_t *info, uint32_t rva, size_t *out_offset);
 uint32_t kira_pe_known_dll_bit(const char *dll_name);
 
 /* Classification, routing & security */
+/*
+ * Contract: kira_pe_classify / kira_pe_get_security
+ *   requires:   info != NULL (and out != NULL for get_security).
+ *   ensures:    classifies app class, execution route, and security flags deterministically.
+ *   terminates: O(1) / bounded by imported DLL bitmask.
+ *   effects:    mutates *info or *out.
+ */
 void kira_pe_classify(kira_pe_info_t *info);
 void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out);
 
 /* Strict W^X + mseal(2) mapping plan */
+/*
+ * Contract: kira_pe_build_map_plan / kira_pe_apply_map_plan / kira_pe_selftest_layer3
+ *   requires:   info != NULL && plan != NULL (and image_base_ptr != NULL for apply_map_plan).
+ *   ensures:    enforces W^X (rejects RWX with KIRA_PE_ERR_WX_VIOLATION), guards uint32/uint64
+ *               overflows, and applies mprotect + mseal transitions cleanly.
+ *   terminates: bounded by info->num_sections (<= KIRA_PE_MAX_SECTIONS).
+ *   effects:    mutates *plan (apply_map_plan issues mprotect/madvise/mseal syscalls).
+ */
 int  kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
                             kira_pe_map_plan_t *plan);
 int  kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
@@ -348,6 +378,13 @@ int  kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
 int  kira_pe_selftest_layer3(void);
 
 /* Human-readable string helpers */
+/*
+ * Contract: kira_pe_*_str / kira_pe_strerror / kira_pe_format_gfx_apis
+ *   requires:   out_buf != NULL && out_cap > 0 for kira_pe_format_gfx_apis.
+ *   ensures:    returns static non-NULL string or writes NUL-terminated formatted API list.
+ *   terminates: O(1).
+ *   effects:    pure (format_gfx_apis writes out_buf[0..out_cap)).
+ */
 const char *kira_pe_machine_str(uint16_t machine);
 const char *kira_pe_format_str(kira_pe_format_t format);
 const char *kira_pe_subsystem_str(uint16_t subsystem);

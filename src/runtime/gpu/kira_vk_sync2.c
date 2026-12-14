@@ -373,6 +373,13 @@ const char *kira_vksync_hazard_name(kira_vksync_hazard_t hazard) {
  * Part 1: Monotonic 64-bit Timeline Semaphore Pool
  * ========================================================================= */
 
+/*
+ * Contract: kira_vksync_sem_pool_init
+ *   requires:   pool != NULL (no-op if NULL).
+ *   ensures:    zero-initializes semaphore pool state.
+ *   terminates: always (constant-time).
+ *   effects:    zeroes *pool.
+ */
 void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     if (pool == NULL) {
         return;
@@ -380,6 +387,13 @@ void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     memset(pool, 0, sizeof(*pool));
 }
 
+/*
+ * Contract: kira_vksync_sem_create
+ *   requires:   pool != NULL && out_sem_id != NULL.
+ *   ensures:    allocates a timeline semaphore slot with initial_value or returns CAPACITY.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_SEMAPHORES) worst-case steps.
+ *   effects:    mutates pool slot, active_count, and writes *out_sem_id.
+ */
 kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
                                             uint64_t initial_value,
                                             const char *name,
@@ -410,6 +424,13 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_ERR_CAPACITY;
 }
 
+/*
+ * Contract: kira_vksync_sem_destroy
+ *   requires:   pool != NULL.
+ *   ensures:    deactivates semaphore slot and cancels armed waiters on OK.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
+ *   effects:    mutates pool slot, active_count, and waiters.
+ */
 kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
                                              uint32_t sem_id) {
     if (pool == NULL) {
@@ -435,6 +456,14 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_signal
+ *   requires:   pool != NULL.
+ *   ensures:    enforces strict monotonic timeline advance (rejects non-monotonic or poisoned)
+ *               and dispatches satisfied waiters.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
+ *   effects:    updates semaphore value and invokes ready waiter callbacks.
+ */
 kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             uint64_t value) {
@@ -462,6 +491,13 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_submit_pending
+ *   requires:   pool != NULL.
+ *   ensures:    registers a pending submit value >= current and pending_value without poisoning.
+ *   terminates: always (constant-time).
+ *   effects:    updates semaphore pending_value.
+ */
 kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool,
                                                     uint32_t sem_id,
                                                     uint64_t value) {
@@ -486,6 +522,13 @@ kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_materialize
+ *   requires:   pool != NULL.
+ *   ensures:    advances semaphore value to >= pending_value and wakes ready waiters.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
+ *   effects:    updates semaphore value and invokes waiter callbacks.
+ */
 kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
                                                  uint32_t sem_id,
                                                  uint64_t materialized_value) {
@@ -510,6 +553,13 @@ kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_poison
+ *   requires:   pool != NULL && err_status < 0.
+ *   ensures:    marks semaphore poisoned and notifies armed waiters with error status.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
+ *   effects:    sets poison flag/status and dispatches waiters.
+ */
 kira_vksync_status_t kira_vksync_sem_poison(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             kira_vksync_status_t reason) {
@@ -707,6 +757,13 @@ uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
     return expired;
 }
 
+/*
+ * Contract: kira_vksync_drm_point_validate
+ *   requires:   pt != NULL.
+ *   ensures:    validates syncobj handle, timeline point, and monotonic constraints.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 kira_vksync_status_t kira_vksync_drm_point_validate(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt) {
@@ -753,6 +810,13 @@ kira_vksync_status_t kira_vksync_drm_point_validate(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_drm_point_is_ready
+ *   requires:   pt != NULL.
+ *   ensures:    returns true iff point is valid, non-poisoned, and signaled >= point.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 bool kira_vksync_drm_point_is_ready(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt) {
@@ -772,6 +836,13 @@ bool kira_vksync_drm_point_is_ready(
  * Part 2: HugePage-Backed Graph Arena & Render-Graph Construction API
  * ========================================================================= */
 
+/*
+ * Contract: kira_vksync_graph_arena_create
+ *   requires:   arena != NULL.
+ *   ensures:    allocates HugePage-backed graph and schedule buffers.
+ *   terminates: always (constant-time).
+ *   effects:    allocates memory via kira_huge_alloc and initializes *arena.
+ */
 kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *arena) {
     if (arena == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
@@ -794,6 +865,13 @@ kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *a
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_arena_destroy
+ *   requires:   arena != NULL (no-op if NULL).
+ *   ensures:    frees HugePage-backed graph and schedule buffers and zeroes *arena.
+ *   terminates: always (constant-time).
+ *   effects:    frees memory via kira_huge_free.
+ */
 void kira_vksync_graph_arena_destroy(kira_vksync_graph_arena_t *arena) {
     if (arena == NULL) {
         return;
@@ -1250,6 +1328,13 @@ static void vksync_compute_schedule_sha256(
     vksync_sha256_final(&ctx, out_digest);
 }
 
+/*
+ * Contract: kira_vksync_schedule_verify_digest
+ *   requires:   schedule != NULL.
+ *   ensures:    returns true iff schedule bounds are valid and SHA-256 digest matches.
+ *   terminates: always, in O(ordered_count + barrier_count + queue_sync_count) steps.
+ *   effects:    none (pure).
+ */
 bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule) {
     if (schedule == NULL) {
         return false;
@@ -1259,6 +1344,14 @@ bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule) 
     return vksync_ct_memcmp(expected, schedule->schedule_sha256, KIRA_VKSYNC_SHA256_SIZE) == 0;
 }
 
+/*
+ * Contract: kira_vksync_graph_compile
+ *   requires:   graph != NULL && out_schedule != NULL.
+ *   ensures:    detects cycles/deadlocks, resolves hazards into barriers and queue syncs,
+ *               topologically orders passes, and signs schedule_sha256.
+ *   terminates: always, bounded by O(pass_count^2 + resource_count * pass_count).
+ *   effects:    allocates/frees HugePage workspace and writes *out_schedule.
+ */
 kira_vksync_status_t kira_vksync_graph_compile(
     const kira_vksync_graph_t *graph,
     kira_vksync_sem_pool_t *sem_pool,
@@ -1851,6 +1944,14 @@ compile_out:
     return ws_ret_st;
 }
 
+/*
+ * Contract: kira_vksync_schedule_execute
+ *   requires:   graph != NULL && schedule != NULL && sem_pool != NULL.
+ *   ensures:    validates pass/barrier/queue-sync bounds, checks semaphore waits and poison,
+ *               and executes passes in compiled order.
+ *   terminates: always, bounded by O(ordered_count * (waits + signals + queue_syncs)).
+ *   effects:    signals timeline semaphores in sem_pool.
+ */
 kira_vksync_status_t kira_vksync_schedule_execute(
     const kira_vksync_graph_t *graph,
     const kira_vksync_schedule_t *schedule,
@@ -1870,6 +1971,14 @@ kira_vksync_status_t kira_vksync_schedule_execute(
 
     bool executed[KIRA_VKSYNC_MAX_PASSES];
     memset(executed, 0, sizeof(executed));
+
+    for (uint32_t bi = 0; bi < schedule->barrier_count; ++bi) {
+        const kira_vksync_barrier2_t *b = &schedule->barriers[bi];
+        if (b->dst_pass >= graph->pass_count ||
+            (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count)) {
+            return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+    }
 
     for (uint32_t qi = 0; qi < schedule->queue_sync_count; ++qi) {
         const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];

@@ -21,6 +21,13 @@ static char kira_ascii_tolower(char c) {
     return c;
 }
 
+/*
+ * Contract: kira_is_label_char
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static bool kira_is_label_char(char c) {
     return (c >= 'a' && c <= 'z') ||
            (c >= 'A' && c <= 'Z') ||
@@ -223,6 +230,13 @@ static int kira_bailiwick_match_norm(const char *norm_q, size_t q_len, const cha
     return -EACCES;
 }
 
+/*
+ * Contract: kira_horizon_validate_bailiwick
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) {
     char norm_q[128];
     size_t q_len;
@@ -315,7 +329,10 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
     if (tbl == NULL || cache == NULL || qname == NULL || out_lease == NULL) {
         return -EINVAL;
     }
-    if (tbl->hdr.route_count > KIRA_HORIZON_MAX_ROUTES) {
+    if (tbl->hdr.magic != KIRA_HORIZON_MAGIC ||
+        tbl->hdr.version != KIRA_HORIZON_VERSION ||
+        tbl->hdr.route_count > KIRA_HORIZON_MAX_ROUTES ||
+        cache->count > KIRA_HORIZON_CACHE_SLOTS) {
         return -EINVAL;
     }
 

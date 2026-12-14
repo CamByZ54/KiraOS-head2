@@ -155,6 +155,13 @@ static uint64_t get_u64_le(const uint8_t *p) {
 
 /* ---------- Hashing & CRC32 ---------- */
 
+/*
+ * Contract: kira_shader_hash_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 64-bit FNV-1a hash (0 on NULL data).
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
 uint64_t kira_shader_hash_fnv1a64(const void *data, size_t len) {
     const uint8_t *bytes = (const uint8_t *)data;
     uint64_t h = 14695981039346656037ULL;
@@ -168,6 +175,13 @@ uint64_t kira_shader_hash_fnv1a64(const void *data, size_t len) {
     return h;
 }
 
+/*
+ * Contract: kira_shader_crc32
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns IEEE 802.3 CRC32 checksum (0 on NULL data).
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
 uint32_t kira_shader_crc32(const void *data, size_t len) {
     const uint8_t *bytes = (const uint8_t *)data;
     uint32_t crc = 0xffffffffu;
@@ -186,6 +200,13 @@ uint32_t kira_shader_crc32(const void *data, size_t len) {
 
 /* ---------- Key utilities ---------- */
 
+/*
+ * Contract: kira_shader_make_key
+ *   requires:   out != NULL.
+ *   ensures:    zero-initializes *out and copies bounded NUL-terminated driver_tag.
+ *   terminates: always, in O(KIRA_SHADER_TAG_MAX) steps.
+ *   effects:    writes *out only.
+ */
 void kira_shader_make_key(kira_shader_key_t *out,
                           uint64_t pipeline_hash,
                           uint32_t vendor_id,
@@ -494,6 +515,13 @@ uint64_t kira_shader_bytes_to_evict(uint64_t current_bytes,
     return incoming_bytes - headroom;
 }
 
+/*
+ * Contract: kira_shader_replay_policy_validate
+ *   requires:   policy != NULL.
+ *   ensures:    returns 0 iff memory, timeout, and worker limits are within bounds.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 int kira_shader_replay_policy_validate(const kira_shader_replay_policy_t *policy) {
     if (!policy) {
         return -1;
@@ -686,6 +714,13 @@ int kira_shader_cache_get(kira_shader_cache_t *cache,
     return 1;
 }
 
+/*
+ * Contract: kira_shader_cache_peek
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    returns 1 and copies entry to *out if found, 0 if absent, -1 on invalid args.
+ *   terminates: always, in O(bucket_count) worst-case probes.
+ *   effects:    writes *out on hit; does not mutate LRU order or stats.
+ */
 int kira_shader_cache_peek(const kira_shader_cache_t *cache,
                            const kira_shader_key_t *key,
                            kira_shader_entry_t *out) {
@@ -703,6 +738,13 @@ int kira_shader_cache_peek(const kira_shader_cache_t *cache,
     return 1;
 }
 
+/*
+ * Contract: kira_shader_cache_remove
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    removes matching entry if present (returning 1), 0 if absent, -1 on invalid args.
+ *   terminates: always, in O(bucket_count) worst-case probes.
+ *   effects:    mutates cache buckets, LRU list, and invalidation counter on hit.
+ */
 int kira_shader_cache_remove(kira_shader_cache_t *cache,
                              const kira_shader_key_t *key) {
     if (!cache || !cache->initialized || !key || !is_safe_driver_tag(key->driver_tag)) {
@@ -719,6 +761,13 @@ int kira_shader_cache_remove(kira_shader_cache_t *cache,
     return 1;
 }
 
+/*
+ * Contract: kira_shader_cache_invalidate_driver
+ *   requires:   cache != NULL && cache->initialized.
+ *   ensures:    removes all entries matching vendor_id/driver_tag; returns removed count.
+ *   terminates: always, in O(cache->count) iterations.
+ *   effects:    mutates cache buckets, LRU list, and invalidation counter.
+ */
 size_t kira_shader_cache_invalidate_driver(kira_shader_cache_t *cache,
                                            uint32_t vendor_id,
                                            const char *driver_tag) {
@@ -1042,6 +1091,11 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
 
     free(payload);
 
+    if (staged.count != entry_cnt) {
+        kira_shader_cache_destroy(&staged);
+        return -11;
+    }
+
     staged.access_seq = access_seq;
     staged.stats.hits = hits;
     staged.stats.misses = misses;
@@ -1058,7 +1112,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
     return 0;
 }
 
-/* ---------- N100 (CAP-ICD / MNSV): Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
+/* ---------- Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
 
 static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
@@ -1246,6 +1300,13 @@ int kira_shader_icd_policy_check(const kira_icd_policy_t *pol,
     return 0;
 }
 
+/*
+ * Contract: kira_shader_w32_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff vault key isolation and ICD policy checks pass.
+ *   terminates: always (fixed test sequence).
+ *   effects:    none (stack-local only).
+ */
 int kira_shader_w32_selftest(void) {
     const uint32_t vendor_id = 0x1002u;
     const uint32_t driver_ver = 0x00240100u;

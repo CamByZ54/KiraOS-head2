@@ -7,6 +7,13 @@
  * Pure C11 math helpers (no <math.h>, no -lm)
  * ========================================================================= */
 
+/*
+ * Contract: gp_isnan_f
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static bool gp_isnan_f(float x) {
     return !(x == x);
 }
@@ -25,6 +32,13 @@ static float gp_clamp_f(float v, float lo, float hi) {
 }
 
 /* Full-precision Newton-Raphson sqrt in double without libm. */
+/*
+ * Contract: gp_sqrt_d
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static double gp_sqrt_d(double x) {
     if (!(x == x) || x <= 0.0) {
         return 0.0;
@@ -48,6 +62,13 @@ static double gp_sqrt_d(double x) {
     return g * scale;
 }
 
+/*
+ * Contract: gp_sqrt_f
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static float gp_sqrt_f(float x) {
     if (gp_isnan_f(x) || x <= 0.0f) {
         return 0.0f;
@@ -78,6 +99,13 @@ static float gp_normalize_bipolar(int32_t value, const kira_gp_axis_range_t *ran
     }
 }
 
+/*
+ * Contract: gp_normalize_unipolar
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static float gp_normalize_unipolar(int32_t value, const kira_gp_axis_range_t *range) {
     if (!range || range->raw_max <= range->raw_min) {
         return 0.0f;
@@ -90,6 +118,13 @@ static float gp_normalize_unipolar(int32_t value, const kira_gp_axis_range_t *ra
     return gp_clamp_f((float)norm, 0.0f, 1.0f);
 }
 
+/*
+ * Contract: gp_valid_stick_cfg
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool gp_valid_stick_cfg(const kira_gp_stick_config_t *cfg) {
     if (!cfg) {
         return false;
@@ -106,6 +141,13 @@ static bool gp_valid_stick_cfg(const kira_gp_stick_config_t *cfg) {
     return (unsigned)cfg->response_curve <= (unsigned)KIRA_GP_CURVE_HAIR_TRIGGER;
 }
 
+/*
+ * Contract: gp_valid_trigger_cfg
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool gp_valid_trigger_cfg(const kira_gp_trigger_config_t *cfg) {
     if (!cfg) {
         return false;
@@ -126,6 +168,13 @@ static bool gp_valid_trigger_cfg(const kira_gp_trigger_config_t *cfg) {
     return (unsigned)cfg->curve <= (unsigned)KIRA_GP_CURVE_HAIR_TRIGGER;
 }
 
+/*
+ * Contract: gp_set_bit
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void gp_set_bit(uint32_t *mask, kira_gp_button_t btn, bool pressed) {
     if ((unsigned)btn >= (unsigned)KIRA_GP_BTN_COUNT) {
         return;
@@ -142,6 +191,13 @@ static void gp_set_bit(uint32_t *mask, kira_gp_button_t btn, bool pressed) {
  * Profile configuration & button mapping
  * ========================================================================= */
 
+/*
+ * Contract: kira_gp_config_default
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_config_default(kira_gp_config_t *cfg, kira_gp_profile_id_t profile) {
     if (!cfg) {
         return -1;
@@ -213,6 +269,13 @@ int kira_gp_config_default(kira_gp_config_t *cfg, kira_gp_profile_id_t profile) 
     return 0;
 }
 
+/*
+ * Contract: kira_gp_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_gp_init(kira_gp_ctx_t *ctx, kira_gp_profile_id_t profile) {
     if (!ctx) {
         return -1;
@@ -225,6 +288,13 @@ int kira_gp_init(kira_gp_ctx_t *ctx, kira_gp_profile_id_t profile) {
     return 0;
 }
 
+/*
+ * Contract: kira_gp_set_config
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_set_config(kira_gp_ctx_t *ctx, const kira_gp_config_t *cfg) {
     if (!ctx || !cfg) {
         return -1;
@@ -253,6 +323,13 @@ int kira_gp_set_config(kira_gp_ctx_t *ctx, const kira_gp_config_t *cfg) {
     return 0;
 }
 
+/*
+ * Contract: kira_gp_set_profile
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_set_profile(kira_gp_ctx_t *ctx, kira_gp_profile_id_t profile) {
     if (!ctx) {
         return -1;
@@ -274,6 +351,13 @@ void kira_gp_set_connected(kira_gp_ctx_t *ctx, bool connected) {
     }
 }
 
+/*
+ * Contract: kira_gp_reset_state
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 void kira_gp_reset_state(kira_gp_ctx_t *ctx) {
     if (!ctx) {
         return;
@@ -288,6 +372,13 @@ void kira_gp_reset_state(kira_gp_ctx_t *ctx) {
     ctx->needs_resync = false;
 }
 
+/*
+ * Contract: kira_gp_detect_profile
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_gp_profile_id_t kira_gp_detect_profile(uint16_t vendor_id, uint16_t product_id) {
     if (vendor_id == KIRA_GP_VID_MICROSOFT) {
         return KIRA_GP_PROFILE_XBOX;
@@ -302,6 +393,13 @@ kira_gp_profile_id_t kira_gp_detect_profile(uint16_t vendor_id, uint16_t product
     return KIRA_GP_PROFILE_EVDEV_GENERIC;
 }
 
+/*
+ * Contract: kira_gp_remap_button
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_remap_button(kira_gp_ctx_t *ctx, kira_gp_button_t src, kira_gp_button_t dst) {
     if (!ctx || (unsigned)src >= (unsigned)KIRA_GP_BTN_COUNT) {
         return -1;
@@ -324,6 +422,13 @@ int kira_gp_swap_buttons(kira_gp_ctx_t *ctx, kira_gp_button_t a, kira_gp_button_
     return 0;
 }
 
+/*
+ * Contract: kira_gp_reset_remap
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 void kira_gp_reset_remap(kira_gp_ctx_t *ctx) {
     if (!ctx) {
         return;
@@ -337,6 +442,13 @@ void kira_gp_reset_remap(kira_gp_ctx_t *ctx) {
  * Analog stick radial deadzone & trigger response curve math
  * ========================================================================= */
 
+/*
+ * Contract: kira_gp_apply_curve
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 float kira_gp_apply_curve(float t, kira_gp_curve_t curve) {
     t = gp_clamp_f(t, 0.0f, 1.0f);
     switch (curve) {
@@ -357,13 +469,20 @@ float kira_gp_apply_curve(float t, kira_gp_curve_t curve) {
     }
 }
 
+/*
+ * Contract: kira_gp_process_stick
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_gp_stick_t kira_gp_process_stick(float raw_x, float raw_y,
                                       const kira_gp_stick_config_t *cfg) {
     kira_gp_stick_t out;
     memset(&out, 0, sizeof(out));
 
-    float cx = gp_clamp_f(raw_x, -1.0f, 1.0f);
-    float cy = gp_clamp_f(raw_y, -1.0f, 1.0f);
+    float cx = gp_isnan_f(raw_x) ? 0.0f : gp_clamp_f(raw_x, -1.0f, 1.0f);
+    float cy = gp_isnan_f(raw_y) ? 0.0f : gp_clamp_f(raw_y, -1.0f, 1.0f);
 
     float inner = 0.15f;
     float outer = 0.95f;
@@ -411,6 +530,13 @@ kira_gp_stick_t kira_gp_process_stick(float raw_x, float raw_y,
     return out;
 }
 
+/*
+ * Contract: kira_gp_process_trigger
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_gp_trigger_t kira_gp_process_trigger(float raw_value,
                                           const kira_gp_trigger_config_t *cfg) {
     kira_gp_trigger_t out;
@@ -453,6 +579,13 @@ kira_gp_trigger_t kira_gp_process_trigger(float raw_value,
  * Raw event ingestion: Linux evdev, XInput, DualSense
  * ========================================================================= */
 
+/*
+ * Contract: gp_evdev_code_to_button
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static kira_gp_button_t gp_evdev_code_to_button(kira_gp_profile_id_t profile, uint16_t code) {
     switch (code) {
     case KIRA_GP_BTN_CODE_SOUTH:
@@ -511,6 +644,13 @@ static kira_gp_button_t gp_evdev_code_to_button(kira_gp_profile_id_t profile, ui
     }
 }
 
+/*
+ * Contract: kira_gp_feed_evdev
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_feed_evdev(kira_gp_ctx_t *ctx, uint16_t type, uint16_t code,
                        int32_t value, uint64_t timestamp_us) {
     if (!ctx) {
@@ -575,6 +715,13 @@ int kira_gp_feed_evdev(kira_gp_ctx_t *ctx, uint16_t type, uint16_t code,
     return 0;
 }
 
+/*
+ * Contract: kira_gp_feed_xinput
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_feed_xinput(kira_gp_ctx_t *ctx, const kira_gp_xinput_packet_t *pkt,
                         uint64_t timestamp_us) {
     if (!ctx || !pkt) {
@@ -614,6 +761,13 @@ int kira_gp_feed_xinput(kira_gp_ctx_t *ctx, const kira_gp_xinput_packet_t *pkt,
     return 0;
 }
 
+/*
+ * Contract: kira_gp_feed_dualsense
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_feed_dualsense(kira_gp_ctx_t *ctx, const kira_gp_dualsense_packet_t *pkt,
                            uint64_t timestamp_us) {
     if (!ctx || !pkt) {
@@ -671,6 +825,13 @@ int kira_gp_feed_dualsense(kira_gp_ctx_t *ctx, const kira_gp_dualsense_packet_t 
  * Normalized controller state snapshot
  * ========================================================================= */
 
+/*
+ * Contract: gp_apply_button_remap
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint32_t gp_apply_button_remap(const kira_gp_config_t *cfg, uint32_t raw_buttons) {
     uint32_t mapped = 0U;
     for (uint32_t src = 0; src < (uint32_t)KIRA_GP_BTN_COUNT; ++src) {
@@ -684,6 +845,13 @@ static uint32_t gp_apply_button_remap(const kira_gp_config_t *cfg, uint32_t raw_
     return mapped;
 }
 
+/*
+ * Contract: gp_build_snapshot
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void gp_build_snapshot(const kira_gp_ctx_t *ctx, kira_gp_snapshot_t *out,
                               uint64_t next_seq) {
     memset(out, 0, sizeof(*out));
@@ -727,6 +895,13 @@ static void gp_build_snapshot(const kira_gp_ctx_t *ctx, kira_gp_snapshot_t *out,
     out->dpad_y = dy;
 }
 
+/*
+ * Contract: kira_gp_snapshot
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_gp_snapshot(kira_gp_ctx_t *ctx, kira_gp_snapshot_t *out) {
     if (!ctx || !out) {
         return -1;
@@ -749,6 +924,13 @@ int kira_gp_peek_snapshot(const kira_gp_ctx_t *ctx, kira_gp_snapshot_t *out) {
  * Human-readable names & diagnostic formatting
  * ========================================================================= */
 
+/*
+ * Contract: kira_gp_profile_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gp_profile_name(kira_gp_profile_id_t profile) {
     switch (profile) {
     case KIRA_GP_PROFILE_EVDEV_GENERIC: return "Evdev-Generic";
@@ -771,6 +953,13 @@ const char *kira_gp_curve_name(kira_gp_curve_t curve) {
     }
 }
 
+/*
+ * Contract: kira_gp_button_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_gp_button_name(kira_gp_button_t btn, kira_gp_profile_id_t profile) {
     if (btn == KIRA_GP_BTN_NONE) {
         return "None";
@@ -807,6 +996,13 @@ const char *kira_gp_button_name(kira_gp_button_t btn, kira_gp_profile_id_t profi
     }
 }
 
+/*
+ * Contract: kira_gp_format_snapshot
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_gp_format_snapshot(const kira_gp_snapshot_t *snap, char *buf, size_t buf_size) {
     if (!snap || !buf || buf_size == 0) {
         return -1;

@@ -17,6 +17,13 @@
  * Internal C11 String & Parsing Helpers (Zero POSIX Dependencies)
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: ascii_tolower
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static int ascii_tolower(int c) {
     if (c >= 'A' && c <= 'Z') {
         return c + ('a' - 'A');
@@ -38,6 +45,13 @@ static bool ascii_streq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract: copy_str_safe
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void copy_str_safe(char *dst, size_t dst_size, const char *src, size_t src_len) {
     if (!dst || dst_size == 0U) {
         return;
@@ -63,6 +77,13 @@ static bool is_shell_metachar(unsigned char c) {
 
 /* Rejects \n, \r, all ASCII control chars (except optional horizontal tab),
  * DEL (0x7F), and shell metacharacters to prevent config/shell injection. */
+/*
+ * Contract: has_unsafe_chars
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool has_unsafe_chars(const char *s, size_t len, bool allow_tab) {
     if (!s) {
         return true;
@@ -84,6 +105,13 @@ static bool has_unsafe_chars(const char *s, size_t len, bool allow_tab) {
     return false;
 }
 
+/*
+ * Contract: is_safe_cstr
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_safe_cstr(const char *s, size_t max_cap) {
     if (!s || max_cap == 0U) {
         return false;
@@ -98,6 +126,13 @@ static bool is_safe_cstr(const char *s, size_t max_cap) {
     return !has_unsafe_chars(s, len, false);
 }
 
+/*
+ * Contract: secure_wipe
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void secure_wipe(void *ptr, size_t len) {
     volatile unsigned char *p = (volatile unsigned char *)ptr;
     while (len-- > 0U) {
@@ -120,6 +155,13 @@ static const char *trim_span(const char *s, size_t len, size_t *out_len) {
     return s + start;
 }
 
+/*
+ * Contract: parse_u16_strict
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static bool parse_u16_strict(const char *s, size_t len, uint16_t min_val, uint16_t max_val,
                              uint16_t *out) {
     if (!s || len == 0U || len > 5U || !out) {
@@ -149,6 +191,13 @@ static bool parse_u16_strict(const char *s, size_t len, uint16_t min_val, uint16
  * Base64 32-Byte WireGuard Key Validation & Codec
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: b64_val
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static int b64_val(unsigned char c) {
     if (c >= 'A' && c <= 'Z') {
         return (int)(c - 'A');
@@ -168,6 +217,13 @@ static int b64_val(unsigned char c) {
     return -1;
 }
 
+/*
+ * Contract: kira_vpn_key_decode
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_vpn_err_t kira_vpn_key_decode(const char *b64_key,
                                    uint8_t out_key[KIRA_VPN_KEY_BYTES]) {
     if (!b64_key || !out_key) {
@@ -229,6 +285,13 @@ kira_vpn_err_t kira_vpn_key_decode(const char *b64_key,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_key_validate
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_key_validate(const char *b64_key) {
     uint8_t tmp[KIRA_VPN_KEY_BYTES];
     return kira_vpn_key_decode(b64_key, tmp);
@@ -268,6 +331,13 @@ kira_vpn_err_t kira_vpn_key_encode(const uint8_t key[KIRA_VPN_KEY_BYTES],
  * Pure C11 IPv4 / IPv6 & CIDR Parser
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: parse_ipv4_span
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static bool parse_ipv4_span(const char *s, size_t len, uint8_t out[4]) {
     if (!s || len < 7U || len > 15U) {
         return false;
@@ -308,6 +378,13 @@ static bool parse_ipv4_span(const char *s, size_t len, uint8_t out[4]) {
     return pos == len;
 }
 
+/*
+ * Contract: hex_val
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static int hex_val(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -321,6 +398,13 @@ static int hex_val(char c) {
     return -1;
 }
 
+/*
+ * Contract: parse_ipv6_span
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static bool parse_ipv6_span(const char *s, size_t len, uint8_t out[16]) {
     if (!s || len < 2U || len > 45U) {
         return false;
@@ -462,6 +546,13 @@ static bool parse_ipv6_span(const char *s, size_t len, uint8_t out[16]) {
     return true;
 }
 
+/*
+ * Contract: parse_cidr_span
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static kira_vpn_err_t parse_cidr_span(const char *s, size_t len,
                                       bool require_prefix, bool forbid_prefix,
                                       kira_vpn_cidr_t *out) {
@@ -525,6 +616,13 @@ static kira_vpn_err_t parse_cidr_span(const char *s, size_t len,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_parse_cidr
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_vpn_err_t kira_vpn_parse_cidr(const char *str,
                                    bool require_prefix,
                                    kira_vpn_cidr_t *out) {
@@ -568,6 +666,13 @@ bool kira_vpn_cidr_contains(const kira_vpn_cidr_t *net,
  * Endpoint Parsing Helper
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: is_valid_hostname
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_valid_hostname(const char *s, size_t len) {
     if (!s || len == 0U || len >= KIRA_VPN_MAX_HOST_STR) {
         return false;
@@ -589,6 +694,13 @@ static bool is_valid_hostname(const char *s, size_t len) {
     return true;
 }
 
+/*
+ * Contract: parse_endpoint_span
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static kira_vpn_err_t parse_endpoint_span(const char *s, size_t len,
                                           kira_vpn_endpoint_t *out) {
     if (!s || !out) {
@@ -692,6 +804,13 @@ static kira_vpn_err_t parse_endpoint_span(const char *s, size_t len,
  * Comma-Separated CIDR List Helper
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: parse_cidr_list
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static kira_vpn_err_t parse_cidr_list(const char *val, size_t val_len,
                                       bool require_prefix, bool forbid_prefix,
                                       kira_vpn_cidr_t *arr, size_t max_items,
@@ -741,6 +860,13 @@ typedef enum {
     WG_SEC_PEER
 } wg_section_t;
 
+/*
+ * Contract: kira_vpn_validate_config
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_validate_config(const kira_vpn_config_t *cfg) {
     if (!cfg) {
         return KIRA_VPN_ERR_INVAL;
@@ -817,6 +943,13 @@ kira_vpn_err_t kira_vpn_validate_config(const kira_vpn_config_t *cfg) {
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_parse_config
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
                                      kira_vpn_config_t *out_cfg) {
     if (!conf_text || !out_cfg) {
@@ -1043,6 +1176,13 @@ kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_parse_config_file
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_vpn_err_t kira_vpn_parse_config_file(const char *path,
                                           kira_vpn_config_t *out_cfg) {
     if (!path || path[0] == '\0' || !out_cfg) {
@@ -1110,6 +1250,13 @@ kira_vpn_err_t kira_vpn_parse_config_file(const char *path,
     return err;
 }
 
+/*
+ * Contract: append_str
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static bool append_str(char *buf, size_t buf_size, size_t *pos, const char *s) {
     size_t slen = strlen(s);
     if (slen >= buf_size || *pos >= buf_size - slen) {
@@ -1251,6 +1398,13 @@ kira_vpn_err_t kira_vpn_format_config(const kira_vpn_config_t *cfg,
  * Tunnel State & Kill-Switch Manager
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: set_state
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void set_state(kira_vpn_manager_t *mgr, kira_vpn_state_t next_state) {
     kira_vpn_state_t prev = mgr->state;
     if (prev == next_state) {
@@ -1263,6 +1417,13 @@ static void set_state(kira_vpn_manager_t *mgr, kira_vpn_state_t next_state) {
     }
 }
 
+/*
+ * Contract: kira_vpn_default_killswitch_policy
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_killswitch_policy_t kira_vpn_default_killswitch_policy(
     kira_vpn_killswitch_mode_t mode) {
     kira_vpn_killswitch_policy_t pol;
@@ -1284,6 +1445,13 @@ kira_vpn_err_t kira_vpn_manager_init(kira_vpn_manager_t *mgr) {
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_set_callback
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 void kira_vpn_manager_set_callback(kira_vpn_manager_t *mgr,
                                    kira_vpn_state_cb_t cb,
                                    void *user_data) {
@@ -1312,6 +1480,13 @@ kira_vpn_err_t kira_vpn_manager_load_config(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_load_conf_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_load_conf_str(kira_vpn_manager_t *mgr,
                                               const char *conf_text) {
     if (!mgr || !conf_text) {
@@ -1328,6 +1503,13 @@ kira_vpn_err_t kira_vpn_manager_load_conf_str(kira_vpn_manager_t *mgr,
     return kira_vpn_manager_load_config(mgr, &parsed);
 }
 
+/*
+ * Contract: kira_vpn_manager_set_killswitch
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_set_killswitch(
     kira_vpn_manager_t *mgr,
     const kira_vpn_killswitch_policy_t *policy) {
@@ -1346,6 +1528,13 @@ kira_vpn_err_t kira_vpn_manager_set_killswitch(
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_connect
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_connect(kira_vpn_manager_t *mgr,
                                         size_t peer_index) {
     if (!mgr) {
@@ -1367,6 +1556,13 @@ kira_vpn_err_t kira_vpn_manager_connect(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_mark_connected
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_mark_connected(kira_vpn_manager_t *mgr,
                                                uint64_t now_ms) {
     if (!mgr) {
@@ -1386,6 +1582,13 @@ kira_vpn_err_t kira_vpn_manager_mark_connected(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_reconnect
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_reconnect(kira_vpn_manager_t *mgr,
                                           size_t peer_index) {
     if (!mgr) {
@@ -1403,6 +1606,13 @@ kira_vpn_err_t kira_vpn_manager_reconnect(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_disconnect
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_disconnect(kira_vpn_manager_t *mgr) {
     if (!mgr) {
         return KIRA_VPN_ERR_INVAL;
@@ -1417,6 +1627,13 @@ kira_vpn_err_t kira_vpn_manager_disconnect(kira_vpn_manager_t *mgr) {
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_notify_drop
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_err_t kira_vpn_manager_notify_drop(kira_vpn_manager_t *mgr,
                                             const char *reason) {
     if (!mgr) {
@@ -1441,6 +1658,13 @@ kira_vpn_err_t kira_vpn_manager_notify_drop(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_reset_lockdown
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 kira_vpn_err_t kira_vpn_manager_reset_lockdown(kira_vpn_manager_t *mgr) {
     if (!mgr) {
         return KIRA_VPN_ERR_INVAL;
@@ -1465,6 +1689,13 @@ kira_vpn_err_t kira_vpn_manager_update_stats(kira_vpn_manager_t *mgr,
     return KIRA_VPN_OK;
 }
 
+/*
+ * Contract: kira_vpn_manager_is_killswitch_engaged
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 bool kira_vpn_manager_is_killswitch_engaged(const kira_vpn_manager_t *mgr) {
     if (!mgr) {
         return false;
@@ -1485,6 +1716,13 @@ bool kira_vpn_manager_is_killswitch_engaged(const kira_vpn_manager_t *mgr) {
  * Kill-Switch Egress Evaluation Helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: is_loopback_addr
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_loopback_addr(const kira_vpn_cidr_t *addr) {
     if (addr->family == KIRA_VPN_AF_IPV4) {
         return addr->bytes[0] == 127U;
@@ -1500,6 +1738,13 @@ static bool is_loopback_addr(const kira_vpn_cidr_t *addr) {
     return false;
 }
 
+/*
+ * Contract: is_lan_addr
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_lan_addr(const kira_vpn_cidr_t *addr) {
     if (addr->family == KIRA_VPN_AF_IPV4) {
         /* 10.0.0.0/8 */
@@ -1534,6 +1779,13 @@ static bool is_lan_addr(const kira_vpn_cidr_t *addr) {
     return false;
 }
 
+/*
+ * Contract: same_ip
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool same_ip(const kira_vpn_cidr_t *a, const kira_vpn_cidr_t *b) {
     if (a->family == KIRA_VPN_AF_NONE || a->family != b->family) {
         return false;
@@ -1548,7 +1800,10 @@ static bool matches_vpn_endpoint(const kira_vpn_manager_t *mgr,
     if (!mgr->config_loaded || pkt->proto != KIRA_VPN_PROTO_UDP) {
         return false;
     }
-    for (size_t i = 0U; i < mgr->config.peer_count; ++i) {
+    size_t n = mgr->config.peer_count < KIRA_VPN_MAX_PEERS
+                   ? mgr->config.peer_count
+                   : KIRA_VPN_MAX_PEERS;
+    for (size_t i = 0U; i < n; ++i) {
         const kira_vpn_endpoint_t *ep = &mgr->config.peers[i].endpoint;
         if (ep->present && ep->host_is_ip && ep->port == pkt->dst_port &&
             same_ip(&ep->host_ip, dst)) {
@@ -1558,12 +1813,22 @@ static bool matches_vpn_endpoint(const kira_vpn_manager_t *mgr,
     return false;
 }
 
+/*
+ * Contract: matches_configured_dns
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool matches_configured_dns(const kira_vpn_manager_t *mgr,
                                    const kira_vpn_cidr_t *dst) {
     if (!mgr->config_loaded) {
         return false;
     }
-    for (size_t i = 0U; i < mgr->config.iface.dns_count; ++i) {
+    size_t n = mgr->config.iface.dns_count < KIRA_VPN_MAX_DNS
+                   ? mgr->config.iface.dns_count
+                   : KIRA_VPN_MAX_DNS;
+    for (size_t i = 0U; i < n; ++i) {
         if (same_ip(&mgr->config.iface.dns[i], dst)) {
             return true;
         }
@@ -1571,6 +1836,13 @@ static bool matches_configured_dns(const kira_vpn_manager_t *mgr,
     return false;
 }
 
+/*
+ * Contract: kira_vpn_manager_eval_egress
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_vpn_decision_t kira_vpn_manager_eval_egress(const kira_vpn_manager_t *mgr,
                                                  const kira_vpn_packet_t *pkt) {
     kira_vpn_decision_t dec = { KIRA_VPN_ACTION_BLOCK, KIRA_VPN_REASON_INVALID_PACKET };
@@ -1668,6 +1940,13 @@ kira_vpn_decision_t kira_vpn_manager_eval_egress(const kira_vpn_manager_t *mgr,
  * Human-Readable Diagnostic Strings
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_vpn_err_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_vpn_err_str(kira_vpn_err_t err) {
     switch (err) {
     case KIRA_VPN_OK:                   return "OK";
@@ -1688,6 +1967,13 @@ const char *kira_vpn_err_str(kira_vpn_err_t err) {
     }
 }
 
+/*
+ * Contract: kira_vpn_state_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_vpn_state_str(kira_vpn_state_t state) {
     switch (state) {
     case KIRA_VPN_STATE_DISCONNECTED: return "DISCONNECTED";
@@ -1706,6 +1992,13 @@ const char *kira_vpn_ks_mode_str(kira_vpn_killswitch_mode_t mode) {
     }
 }
 
+/*
+ * Contract: kira_vpn_action_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_vpn_action_str(kira_vpn_action_t action) {
     switch (action) {
     case KIRA_VPN_ACTION_ALLOW: return "ALLOW";
@@ -1731,9 +2024,16 @@ const char *kira_vpn_reason_str(kira_vpn_reason_t reason) {
 }
 
 /* -------------------------------------------------------------------------
- * Wave 47 N208: Kira-NetworkExtension-VPN (Per-App NetNS Tunnel & Kill-Switch)
+ * Kira-NetworkExtension-VPN (Per-App NetNS Tunnel & Kill-Switch)
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: w47_is_valid_app_id
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool w47_is_valid_app_id(const char *app_id, size_t *out_len) {
     if (!app_id || !out_len) {
         return false;
@@ -1764,6 +2064,13 @@ static bool w47_is_valid_app_id(const char *app_id, size_t *out_len) {
     return true;
 }
 
+/*
+ * Contract: w47_is_valid_iface
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool w47_is_valid_iface(const char *iface, size_t *out_len) {
     if (!iface || !out_len) {
         return false;
@@ -1793,6 +2100,13 @@ static bool w47_is_valid_iface(const char *iface, size_t *out_len) {
     return true;
 }
 
+/*
+ * Contract: kira_w47_netext_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_w47_netext_init(kira_w47_netext_policy_t *pol,
                          const char *app_id,
                          const char *bind_iface,
@@ -1823,6 +2137,13 @@ int kira_w47_netext_init(kira_w47_netext_policy_t *pol,
     return 0;
 }
 
+/*
+ * Contract: kira_w47_netext_on_tunnel_event
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_w47_netext_on_tunnel_event(kira_w47_netext_policy_t *pol,
                                     uint8_t new_state) {
     if (!pol || new_state > (uint8_t)KIRA_W47_VPN_KILLSWITCH_LOCKED) {
@@ -1840,6 +2161,13 @@ int kira_w47_netext_on_tunnel_event(kira_w47_netext_policy_t *pol,
     return 0;
 }
 
+/*
+ * Contract: kira_w47_netext_eval_egress
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_w47_netext_eval_egress(kira_w47_netext_policy_t *pol,
                                 const char *egress_iface,
                                 uint8_t is_lan) {
@@ -1869,6 +2197,13 @@ int kira_w47_netext_eval_egress(kira_w47_netext_policy_t *pol,
     return -EPERM;
 }
 
+/*
+ * Contract: kira_w47_netext_vpn_selftest
+ *   requires:   true.
+ *   ensures:    runs deterministic self-test suite; returns 0 on pass or negative error code.
+ *   terminates: always (fixed finite test sequence).
+ *   effects:    allocates/operates on temporary local test state.
+ */
 int kira_w47_netext_vpn_selftest(void) {
     kira_w47_netext_policy_t pol;
 

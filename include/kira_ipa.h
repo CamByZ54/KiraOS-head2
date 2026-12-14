@@ -208,34 +208,40 @@ typedef struct {
 } kira_ipa_staged_bundle_t;
 
 /*
- * Strict Zip-Slip validator for raw ZIP entry names (not necessarily NUL-terminated).
- * Rejects empty/oversized names, embedded NUL, leading '/' or '\', backslashes,
- * control characters, overlong UTF-8 prefixes, Windows drive prefixes, and '.' / '..'.
- * Returns 1 if safe, 0 if unsafe.
+ * Contract: kira_ipa_is_safe_entry
+ *   requires:   name may be NULL or non-NUL-terminated of length len.
+ *   ensures:    returns 1 iff name is a safe relative path (< KIRA_IPA_PATH_MAX) free of traversal.
+ *   terminates: O(len) bounded by KIRA_IPA_PATH_MAX.
+ *   effects:    none (pure)
  */
 int kira_ipa_is_safe_entry(const uint8_t *name, size_t len);
 
 /*
- * Scans an in-memory .ipa ZIP buffer via EOCD (0x06054b50) and CDFH (0x02014b50).
- * Rejects any archive containing a Zip-Slip path (KIRA_IPA_ERR_ZIP_SLIP) or zip-bomb.
- * Locates Payload/<App>.app/Info.plist and the bundle main executable.
- * Returns KIRA_IPA_OK on success or a negative KIRA_IPA_ERR_* code.
+ * Contract: kira_ipa_scan_buffer
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates EOCD/CDFH/LFH, Zip-Slip, zip-bomb limits, and single Payload/<App>.app/.
+ *   terminates: bounded by len_eocd_scan + KIRA_IPA_MAX_CD_ENTRIES.
+ *   effects:    writes *out (zeroed on error).
  */
 int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out);
 
 /*
- * Scans an in-memory .ipa ZIP buffer and records all validated Central Directory
- * entries in a 2 MiB MADV_HUGEPAGE-backed kira_ipa_cd_index_t arena.
- * Caller must release cd_index via kira_ipa_cd_index_free() on success.
+ * Contract: kira_ipa_scan_buffer_indexed
+ *   requires:   buf != NULL, out != NULL, cd_index != NULL.
+ *   ensures:    scans .ipa ZIP buffer and populates *out and 2 MiB MADV_HUGEPAGE *cd_index.
+ *   terminates: bounded by len_eocd_scan + KIRA_IPA_MAX_CD_ENTRIES.
+ *   effects:    writes *out and allocates cd_index->arena.
  */
 int kira_ipa_scan_buffer_indexed(const uint8_t *buf, size_t len,
                                  kira_ipa_info_t *out,
                                  kira_ipa_cd_index_t *cd_index);
 
 /*
- * Looks up an entry by exact relative path inside an indexed Central Directory.
- * Returns KIRA_IPA_OK if found, KIRA_IPA_ERR_NO_EXECUTABLE if not found, or
- * KIRA_IPA_ERR_ARGS on invalid arguments.
+ * Contract: kira_ipa_find_cd_entry
+ *   requires:   ipa_buf != NULL, cd_index != NULL, rel_path != NULL, out_entry != NULL.
+ *   ensures:    sets *out_entry to matching non-directory CD entry or NULL if not found.
+ *   terminates: O(cd_index->count)
+ *   effects:    writes *out_entry.
  */
 int kira_ipa_find_cd_entry(const uint8_t *ipa_buf, size_t ipa_len,
                            const kira_ipa_cd_index_t *cd_index,
@@ -243,24 +249,31 @@ int kira_ipa_find_cd_entry(const uint8_t *ipa_buf, size_t ipa_len,
                            const kira_ipa_cd_entry_t **out_entry);
 
 /*
- * Releases the 2 MiB MADV_HUGEPAGE arena owned by cd_index.
+ * Contract: kira_ipa_cd_index_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases cd_index->arena and zeroes *cd_index.
+ *   terminates: O(1)
+ *   effects:    frees/unmaps cd_index->arena.
  */
 void kira_ipa_cd_index_free(kira_ipa_cd_index_t *cd_index);
 
 /*
- * Extracts a pointer and length to a stored (uncompressed, method 0) entry's
- * payload inside an .ipa ZIP buffer using its Local File Header offset.
- * Returns KIRA_IPA_OK on success or a negative KIRA_IPA_ERR_* code.
+ * Contract: kira_ipa_get_stored_payload
+ *   requires:   buf != NULL, out_data != NULL, out_len != NULL.
+ *   ensures:    validates LFH, Zip-Slip, and bounds; returns zero-copy pointer to stored payload.
+ *   terminates: O(fname_len)
+ *   effects:    writes *out_data and *out_len.
  */
 int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
                                 uint32_t lfh_offset, uint32_t expected_size,
                                 const uint8_t **out_data, size_t *out_len);
 
 /*
- * Extracts a ZIP entry (method-0 stored copy or method-8 Deflate via optional
- * caller-provided inflate_cb) into out_buf with strict Zip-Slip, zip-bomb,
- * size-cap, and integer-overflow guards.
- * Returns KIRA_IPA_OK on success or a negative KIRA_IPA_ERR_* code.
+ * Contract: kira_ipa_extract_entry
+ *   requires:   buf != NULL, out_buf != NULL, out_len != NULL, out_cap >= expected_uncomp_size.
+ *   ensures:    validates LFH, Zip-Slip, zip-bomb ratio, and extracts/inflates into out_buf.
+ *   terminates: bounded by expected_comp_size and inflate_cb.
+ *   effects:    writes out_buf and *out_len.
  */
 int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
                            uint32_t lfh_offset,
@@ -272,9 +285,11 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
                            void *user_ctx);
 
 /*
- * Convenience helper to extract Payload/<App>.app/Info.plist from a scanned
- * .ipa buffer into out_buf (ready for plist parsing).
- * Returns KIRA_IPA_OK on success or a negative KIRA_IPA_ERR_* code.
+ * Contract: kira_ipa_extract_info_plist
+ *   requires:   ipa_buf != NULL, info != NULL, out_buf != NULL, out_len != NULL.
+ *   ensures:    extracts Info.plist into out_buf[0..out_cap-1].
+ *   terminates: bounded by info->info_plist_uncomp_size.
+ *   effects:    writes out_buf and *out_len.
  */
 int kira_ipa_extract_info_plist(const uint8_t *ipa_buf, size_t ipa_len,
                                 const kira_ipa_info_t *info,
@@ -284,16 +299,22 @@ int kira_ipa_extract_info_plist(const uint8_t *ipa_buf, size_t ipa_len,
                                 void *user_ctx);
 
 /*
- * Parses CFBundleExecutable (and optionally CFBundleIdentifier) from an XML
- * or Apple binary (bplist00) Info.plist buffer, rejecting traversal or invalid names.
+ * Contract: kira_ipa_parse_info_plist_executable
+ *   requires:   plist_buf != NULL, exec_out != NULL, exec_cap > 0.
+ *   ensures:    extracts & validates CFBundleExecutable (no '/', no '..') from XML or bplist00.
+ *   terminates: O(plist_len)
+ *   effects:    writes exec_out and optional bundle_id_out.
  */
 int kira_ipa_parse_info_plist_executable(const uint8_t *plist_buf, size_t plist_len,
                                          char *exec_out, size_t exec_cap,
                                          char *bundle_id_out, size_t bundle_id_cap);
 
 /*
- * Extracts the scanned main executable from an .ipa buffer into out_buf and
- * validates it as a non-FairPlay-encrypted Mach-O binary.
+ * Contract: kira_ipa_extract_executable
+ *   requires:   ipa_buf != NULL, info != NULL, out_buf != NULL, out_len != NULL.
+ *   ensures:    extracts executable and inspects Mach-O (failing closed on FairPlay cryptid != 0).
+ *   terminates: bounded by info->exec_uncomp_size and KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes out_buf, *out_len, and *out_macho (if non-NULL).
  */
 int kira_ipa_extract_executable(const uint8_t *ipa_buf, size_t ipa_len,
                                 const kira_ipa_info_t *info,
@@ -304,47 +325,51 @@ int kira_ipa_extract_executable(const uint8_t *ipa_buf, size_t ipa_len,
                                 kira_ipa_macho_info_t *out_macho);
 
 /*
- * Full .ipa execution preparation pipeline:
- *   1. Scans Central Directory into a 2 MiB MADV_HUGEPAGE arena.
- *   2. Stages Info.plist into a 2 MiB MADV_HUGEPAGE arena and validates CFBundleExecutable.
- *   3. Resolves Payload/<App>.app/<CFBundleExecutable> in the CD index.
- *   4. Stages the Mach-O binary into a 2 MiB MADV_HUGEPAGE arena and inspects it
- *      (failing closed on FairPlay encryption or invalid Mach-O).
- * Caller must release out_bundle via kira_ipa_staged_bundle_free() on success.
+ * Contract: kira_ipa_prepare_launch
+ *   requires:   ipa_buf != NULL, out_bundle != NULL.
+ *   ensures:    scans CD, stages Info.plist & Mach-O in 2 MiB MADV_HUGEPAGE arenas, fails closed on DRM.
+ *   terminates: bounded by KIRA_IPA_MAX_CD_ENTRIES and KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    allocates hugepage arenas in *out_bundle (freed on error).
  */
 int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
                             kira_ipa_inflate_fn inflate_cb, void *user_ctx,
                             kira_ipa_staged_bundle_t *out_bundle);
 
 /*
- * Releases all 2 MiB MADV_HUGEPAGE arenas owned by bundle.
+ * Contract: kira_ipa_staged_bundle_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases plist_arena and exec_arena and zeroes *bundle.
+ *   terminates: O(1)
+ *   effects:    frees/unmaps arenas in *bundle.
  */
 void kira_ipa_staged_bundle_free(kira_ipa_staged_bundle_t *bundle);
 
 /*
- * Inspects a Mach-O (32-bit, 64-bit, or Universal Fat) binary buffer.
- * Detects ARM64 / x86_64 architectures, LC_BUILD_VERSION (0x32),
- * LC_DYLD_CHAINED_FIXUPS (0x80000034), and LC_CODE_SIGNATURE (0x1D), and fails
- * closed with KIRA_IPA_ERR_FAIRPLAY_ENCRYPTED if LC_ENCRYPTION_INFO (0x21) or
- * LC_ENCRYPTION_INFO_64 (0x2C) reports cryptid != 0 in any slice.
+ * Contract: kira_ipa_inspect_macho
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    inspects Thin/Fat Mach-O slices, rejects overlaps, and fails closed on FairPlay.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
  */
 int kira_ipa_inspect_macho(const uint8_t *buf, size_t len,
                            kira_ipa_macho_info_t *out);
 
 /*
- * Extracts a zero-copy pointer and length to the embedded CS_SLOT_ENTITLEMENTS
- * (0x5 / 0xFADE7171) XML plist blob inside a Mach-O's LC_CODE_SIGNATURE
- * SuperBlob (0xFADE0CC0).
- * Returns KIRA_IPA_OK on success, KIRA_IPA_ERR_NO_ENTITLEMENTS if absent,
- * or a negative KIRA_IPA_ERR_* code on malformed input.
+ * Contract: kira_ipa_extract_entitlements
+ *   requires:   macho_buf != NULL, out_plist != NULL, out_len != NULL.
+ *   ensures:    extracts zero-copy pointer to embedded entitlements plist in CS_SuperBlob.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_plist and *out_len.
  */
 int kira_ipa_extract_entitlements(const uint8_t *macho_buf, size_t macho_len,
                                   const uint8_t **out_plist, size_t *out_len);
 
 /*
- * Builds an execution & user-mode translation plan (Native, FEX, or QEMU-user)
- * for the inspected Mach-O binary on the given host architecture.
- * Fails closed with KIRA_IPA_ERR_FAIRPLAY_ENCRYPTED if FairPlay DRM is active.
+ * Contract: kira_ipa_build_translation_plan
+ *   requires:   macho != NULL, out_plan != NULL.
+ *   ensures:    selects Native/FEX/QEMU-user translation plan; fails closed on FairPlay DRM.
+ *   terminates: O(1)
+ *   effects:    writes *out_plan.
  */
 int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
                                     kira_ipa_host_arch_t host_arch,
@@ -352,17 +377,37 @@ int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
                                     kira_ipa_translation_plan_t *out_plan);
 
 /*
- * Built-in self-test covering EOCD/CDFH scanning, Zip-Slip & zip-bomb rejection,
- * hugepage CD indexing, Info.plist CFBundleExecutable validation (XML + bplist00),
- * entry/plist/entitlements/executable extraction, Mach-O load-command detection,
- * FairPlay fail-closed detection, and ARM64/x86_64 translation planning.
- * Returns 0 on pass, negative on failure.
+ * Contract: kira_ipa_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all IPA, Zip-Slip, bplist, Mach-O, and FairPlay tests pass.
+ *   terminates: O(1)
+ *   effects:    allocates/frees temporary test arenas.
  */
 int kira_ipa_selftest(void);
 
-/* Strict Payload/<App>.app/ path-traversal guard, ARM64 iOS Mach-O validator, and loader selftest. */
+/*
+ * Contract: kira_ipa_validate_payload_entry
+ *   requires:   name != NULL, app_out != NULL, app_cap > 0.
+ *   ensures:    returns KIRA_IPA_OK iff name is a safe Payload/<App>.app/ entry.
+ *   terminates: O(len)
+ *   effects:    writes app_out.
+ */
 int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_out, size_t app_cap);
+/*
+ * Contract: kira_ipa_validate_arm64_ios_macho
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates ARM64 iOS Mach-O slice and build_minos within [min_ios, max_ios].
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
+ */
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios, uint32_t max_ios, kira_ipa_macho_info_t *out);
+/*
+ * Contract: kira_ipa_loader_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff payload entry and ARM64 iOS Mach-O validation tests pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-only)
+ */
 int kira_ipa_loader_selftest(void);
 
 #ifdef __cplusplus

@@ -158,7 +158,7 @@ int kira_pwa_build_chromium_cmd(const char *https_url,
 /* Returns a human-readable error message for a kira_pwa_err_t code. */
 const char *kira_pwa_strerror(int err);
 
-/* Wave 21 L6: Lacros-Free PWA fscrypt v2 Per-Profile Locking */
+/* Lacros-Free PWA fscrypt v2 Per-Profile Locking */
 typedef struct {
     bool     fs_supports_fscrypt_v2;
     bool     fallback_warn;

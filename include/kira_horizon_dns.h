@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /*
- * KiraOS v0.1.0-alpha — N45 Kira-HorizonDNS (Team 3 RFC-W27-T3)
+ * KiraOS v0.1.0-alpha — Kira-HorizonDNS
  * Pure C11 split-horizon DNS policy, anti-rebinding guard, bailiwick
  * validator, and zero-heap epoch-tagged resolution cache.
  */

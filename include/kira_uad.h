@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /*
- * KiraOS v0.1.0-alpha — Wave 32 (N94: CST-UAD)
+ * KiraOS v0.1.0-alpha — CST-UAD
  * Universal App Dispatcher + Hybrid Disposable Capsule/MicroVM Tiering.
  * First-class format/runtime descriptors for Native Kira, Linux (ELF64/AppImage/
  * DEB/RPM), Windows (PE/MSI/MSIX), Android (APK/AAB/XAPK), macOS (DMG/PKG/APP/
@@ -144,7 +144,7 @@ int kira_uad_build_envelope(kira_uad_format_t fmt,
                             kira_exec_envelope_t *out);
 
 /*
- * Wave 32 self-test verifying all formats, zero-TOCTOU FD classification,
+ * Self-test verifying all formats, zero-TOCTOU FD classification,
  * Apple runtime descriptors/hints, monotonic capability attenuation, postinst
  * blocking, and Capsule vs MicroVM isolation tiering.
  * Returns 0 on pass, negative error code on failure.

@@ -393,7 +393,7 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
             case KIRA_ELFDYN_PT_LOAD:
                 if (!range_in_bounds(p_offset, p_filesz, len) ||
                     p_filesz > p_memsz ||
-                    (p_filesz > 0 && p_vaddr > UINT64_MAX - p_filesz)) {
+                    (p_memsz > 0 && p_vaddr > UINT64_MAX - p_memsz)) {
                     return KIRA_ELFDYN_ERR_SEG_BOUNDS;
                 }
                 if (out->load_seg_count < KIRA_ELFDYN_MAX_LOAD_SEGS) {

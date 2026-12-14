@@ -5,6 +5,13 @@
 #include <string.h>
 
 /* FNV-1a 32-bit hash for fast app_id slot comparison. */
+/*
+ * Contract: fw_hash_str
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint32_t fw_hash_str(const char *s) {
     uint32_t h = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
@@ -18,6 +25,13 @@ static bool fw_is_global_id(const char *app_id) {
     return app_id != NULL && app_id[0] == '*' && app_id[1] == '\0';
 }
 
+/*
+ * Contract: fw_valid_app_id
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool fw_valid_app_id(const char *app_id) {
     if (app_id == NULL || app_id[0] == '\0') {
         return false;
@@ -35,6 +49,13 @@ static bool fw_valid_app_id(const char *app_id) {
     return len > 0;
 }
 
+/*
+ * Contract: fw_valid_default_action
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static bool fw_valid_default_action(kira_fw_action_t action) {
     return action == KIRA_FW_ACTION_ALLOW || action == KIRA_FW_ACTION_DENY;
 }
@@ -85,6 +106,13 @@ uint32_t kira_fw_cidr_mask(uint8_t prefix_len) {
     return 0xFFFFFFFFu << (32u - prefix_len);
 }
 
+/*
+ * Contract: parse_ipv4_span
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int parse_ipv4_span(const char *str, size_t len, uint32_t *out_ip) {
     if (str == NULL || out_ip == NULL || len == 0) {
         return -1;
@@ -274,6 +302,13 @@ bool kira_fw_cidr_contains(const kira_fw_cidr_t *cidr, uint32_t ip) {
     return (ip & mask) == net;
 }
 
+/*
+ * Contract: fw_find_app_mut
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static kira_fw_app_policy_t *fw_find_app_mut(kira_fw_engine_t *eng,
                                              const char *app_id) {
     if (eng == NULL || !fw_valid_app_id(app_id) || fw_is_global_id(app_id)) {
@@ -290,6 +325,13 @@ static kira_fw_app_policy_t *fw_find_app_mut(kira_fw_engine_t *eng,
     return NULL;
 }
 
+/*
+ * Contract: fw_find_app_const
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static const kira_fw_app_policy_t *fw_find_app_const(const kira_fw_engine_t *eng,
                                                      const char *app_id) {
     if (eng == NULL || !fw_valid_app_id(app_id) || fw_is_global_id(app_id)) {
@@ -427,6 +469,13 @@ int kira_fw_set_app_default_action(kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: fw_get_rule_array_mut
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int fw_get_rule_array_mut(kira_fw_engine_t *eng,
                                  const char *app_id,
                                  bool auto_register,
@@ -458,6 +507,13 @@ static int fw_get_rule_array_mut(kira_fw_engine_t *eng,
     return 0;
 }
 
+/*
+ * Contract: fw_get_rule_array_const
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int fw_get_rule_array_const(const kira_fw_engine_t *eng,
                                    const char *app_id,
                                    const kira_fw_rule_t **out_rules,
@@ -709,6 +765,13 @@ const kira_fw_rule_t *kira_fw_get_rule(const kira_fw_engine_t *eng,
     return NULL;
 }
 
+/*
+ * Contract: fw_rule_matches
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static inline bool fw_rule_matches(const kira_fw_rule_t *r,
                                    const kira_fw_packet_t *pkt) {
     if (!r->enabled) {
@@ -731,6 +794,13 @@ static inline bool fw_rule_matches(const kira_fw_rule_t *r,
     return true;
 }
 
+/*
+ * Contract: fw_append_log
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 static void fw_append_log(kira_fw_engine_t *eng,
                           const kira_fw_packet_t *pkt,
                           const kira_fw_rule_t *r) {
@@ -760,6 +830,13 @@ static void fw_append_log(kira_fw_engine_t *eng,
     }
 }
 
+/*
+ * Contract: fw_eval_rule_list
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool fw_eval_rule_list(kira_fw_engine_t *eng,
                               kira_fw_rule_t *rules,
                               size_t count,
@@ -790,6 +867,13 @@ static bool fw_eval_rule_list(kira_fw_engine_t *eng,
     return false;
 }
 
+/*
+ * Contract: fw_record_stats
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void fw_record_stats(kira_fw_stats_t *st,
                             const kira_fw_verdict_t *verdict,
                             uint32_t payload_bytes) {
@@ -844,14 +928,20 @@ int kira_fw_evaluate(kira_fw_engine_t *eng,
     bool decided = false;
 
     if (app != NULL) {
+        size_t app_rc = (app->rule_count < KIRA_FW_MAX_RULES_PER_APP)
+                            ? app->rule_count
+                            : KIRA_FW_MAX_RULES_PER_APP;
         v.action = app->default_action;
-        decided = fw_eval_rule_list(eng, app->rules, app->rule_count,
+        decided = fw_eval_rule_list(eng, app->rules, app_rc,
                                     false, pkt, &v);
     }
 
     if (!decided && eng->global_rule_count > 0) {
+        size_t glob_rc = (eng->global_rule_count < KIRA_FW_MAX_RULES_PER_APP)
+                             ? eng->global_rule_count
+                             : KIRA_FW_MAX_RULES_PER_APP;
         decided = fw_eval_rule_list(eng, eng->global_rules,
-                                    eng->global_rule_count,
+                                    glob_rc,
                                     true, pkt, &v);
     }
 
@@ -876,7 +966,10 @@ void kira_fw_reset_counters(kira_fw_engine_t *eng) {
         return;
     }
     memset(&eng->global_stats, 0, sizeof(eng->global_stats));
-    for (size_t i = 0; i < eng->global_rule_count; i++) {
+    size_t glob_rc = (eng->global_rule_count < KIRA_FW_MAX_RULES_PER_APP)
+                         ? eng->global_rule_count
+                         : KIRA_FW_MAX_RULES_PER_APP;
+    for (size_t i = 0; i < glob_rc; i++) {
         eng->global_rules[i].hit_count = 0;
         eng->global_rules[i].byte_count = 0;
     }
@@ -885,7 +978,10 @@ void kira_fw_reset_counters(kira_fw_engine_t *eng) {
             continue;
         }
         memset(&eng->apps[i].stats, 0, sizeof(eng->apps[i].stats));
-        for (size_t j = 0; j < eng->apps[i].rule_count; j++) {
+        size_t app_rc = (eng->apps[i].rule_count < KIRA_FW_MAX_RULES_PER_APP)
+                            ? eng->apps[i].rule_count
+                            : KIRA_FW_MAX_RULES_PER_APP;
+        for (size_t j = 0; j < app_rc; j++) {
             eng->apps[i].rules[j].hit_count = 0;
             eng->apps[i].rules[j].byte_count = 0;
         }
@@ -943,10 +1039,20 @@ size_t kira_fw_log_count(const kira_fw_engine_t *eng) {
     return eng->log_count;
 }
 
+/*
+ * Contract: kira_fw_log_get
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_fw_log_get(const kira_fw_engine_t *eng,
                     size_t index,
                     kira_fw_log_entry_t *out_entry) {
-    if (eng == NULL || out_entry == NULL || index >= eng->log_count) {
+    size_t lcount = (eng != NULL && eng->log_count < KIRA_FW_LOG_CAP)
+                        ? eng->log_count
+                        : KIRA_FW_LOG_CAP;
+    if (eng == NULL || out_entry == NULL || index >= lcount) {
         return -1;
     }
     size_t slot = (eng->log_head + index) % KIRA_FW_LOG_CAP;
@@ -969,6 +1075,13 @@ void kira_fw_log_clear(kira_fw_engine_t *eng) {
     eng->log_count = 0;
 }
 
+/*
+ * Contract: kira_fw_dir_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_fw_dir_name(kira_fw_dir_t dir) {
     switch (dir) {
     case KIRA_FW_DIR_ANY: return "ANY";

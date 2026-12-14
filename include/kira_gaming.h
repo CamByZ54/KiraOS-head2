@@ -133,11 +133,26 @@ typedef struct {
 } kira_launch_plan_t;
 
 /* Vendor & runner naming helpers */
+/*
+ * Contract: kira_gpu_vendor_from_id / kira_gpu_vendor_name / kira_game_runner_name
+ *   requires:   none.
+ *   ensures:    pure enum/name mapping returning non-NULL static strings.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_gpu_vendor_t kira_gpu_vendor_from_id(uint16_t vendor_id);
 const char       *kira_gpu_vendor_name(kira_gpu_vendor_t vendor);
 const char       *kira_game_runner_name(kira_game_runner_t runner);
 
 /* Individual subsystem scanners */
+/*
+ * Contract: kira_gaming_scan_* / pick_* / detect / build_launch_plan / format_*
+ *   requires:   non-NULL output arrays/structs; exe_path != NULL && exe_path[0] != '\0' for launch plan.
+ *   ensures:    bounded sysfs/ICD/tool discovery, safe environment/argv construction without shell
+ *               metacharacters, and truncation-safe report formatting.
+ *   terminates: bounded by KIRA_GAMING_MAX_GPUS / MAX_ICDS / MAX_ENV / MAX_ARGV.
+ *   effects:    reads sysfs/filesystem on scan/detect; mutates output structs/buffers.
+ */
 size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
                              kira_gpu_info_t *out_gpus,
                              size_t max_gpus);
@@ -172,16 +187,24 @@ int    kira_gaming_format_plan(const kira_launch_plan_t *plan,
                                size_t buf_cap);
 
 /* Proton/Wine synchronization backend selection and shader/cache path validation */
+/*
+ * Contract: kira_gaming_select_sync_backend / validate_*_cache_path / futex_waitv_bounded / selftests
+ *   requires:   path != NULL for validators; v != NULL && 0 < nr_waiters <= 64 for futex_waitv_bounded.
+ *   ensures:    rejects '..' traversal, control characters, and shell metacharacters in cache paths;
+ *               enforces bounded waiter count on futex_waitv wrapper.
+ *   terminates: bounded by 256 bytes (path) / 64 waiters.
+ *   effects:    none (pure) except futex_waitv probe/syscall and selftests.
+ */
 kira_sync_backend_t kira_gaming_select_sync_backend(int has_dev_ntsync,
                                                     int has_futex_waitv);
 const char         *kira_gaming_sync_backend_name(kira_sync_backend_t b);
 int                 kira_gaming_validate_cache_path(const char *path);
 
-/* Wave 29 Gaming Runtime Hardening */
+/* Gaming Runtime Hardening */
 int                 kira_gaming_validate_shader_cache_path(const char *path);
 int                 kira_gaming_w29_selftest(void);
 
-/* Wave 30 RFC-W30-T3 P1 Gaming Slice: futex_waitv probe + bounded wrapper */
+/* futex_waitv probe + bounded wrapper */
 #define KIRA_FUTEX_WAITV_MAX    16U
 #define KIRA_FUTEX_WAITV_MAX_MS 5000U
 

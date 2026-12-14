@@ -122,6 +122,13 @@ static bool kira_vkmem_align_up(uint64_t value, uint64_t alignment, uint64_t *ou
     return true;
 }
 
+/*
+ * Contract: kira_vkmem_pages_conflict
+ *   requires:   gran is 0 or a power of 2.
+ *   ensures:    returns true iff two adjacent allocations share a bufferImageGranularity page.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static bool kira_vkmem_pages_conflict(
     uint64_t left_end,
     uint64_t right_start,
@@ -1240,6 +1247,13 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
  * Built-in Layer-3 self-test: verifies 32-bucket bitmap, O(1) hash lookup,
  * <= 64 KiB buddy fast path, chained 2 MiB metadata arenas, and 0-float
  * Q16.16 / basis-points telemetry.
+ */
+/*
+ * Contract: kira_vkmem_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_VKMEM_OK iff allocator, buddy cache, and telemetry invariants pass.
+ *   terminates: always (fixed test sequence).
+ *   effects:    allocates and frees a temporary 64 MiB pool.
  */
 kira_vkmem_status_t kira_vkmem_selftest(void) {
     kira_vkmem_pool_t pool;

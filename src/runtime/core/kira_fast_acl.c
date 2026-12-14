@@ -266,6 +266,13 @@ void kira_acl_init(kira_acl_t *acl, uint32_t flags) {
     acl->flags = flags | KIRA_ACL_DENY_FIRST;
 }
 
+/*
+ * Contract: kira_acl_add_ace
+ *   requires:   acl != NULL, valid effect, match_kind, and non-zero cap_mask <= KIRA_ACL_CAP_ALL.
+ *   ensures:    appends ACE if ace_count < KIRA_ACL_MAX_ACES; returns OK, ERR_FULL, or ERR_ARGS.
+ *   terminates: always (O(1)).
+ *   effects:    mutates acl->aces and acl->ace_count.
+ */
 kira_acl_err_t kira_acl_add_ace(kira_acl_t *acl,
                                 kira_acl_effect_t effect,
                                 kira_acl_match_kind_t match_kind,
@@ -414,7 +421,7 @@ kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
         if (slen == 1U && seg[0] == '.') {
             continue;
         }
-        if (wpos + 1U + slen >= out_cap) {
+        if (slen >= out_cap || wpos >= out_cap - 1U - slen) {
             return KIRA_ACL_ERR_PATH_TOO_LONG;
         }
         out_buf[wpos++] = '/';

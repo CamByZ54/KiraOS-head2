@@ -157,6 +157,13 @@ static size_t abins_bounded_strlen(const char *s, size_t max_len) {
     return n;
 }
 
+/*
+ * Contract: abins_env_matches_var
+ *   requires:   entry and var are NULL or NUL-terminated strings; var_len == strlen(var).
+ *   ensures:    returns true iff entry starts with var[0..var_len-1] followed by '=' or '\0'.
+ *   terminates: always, in at most var_len iterations.
+ *   effects:    pure; read-only scan.
+ */
 static bool abins_env_matches_var(const char *entry, const char *var, size_t var_len) {
     if (entry == NULL || var == NULL) {
         return false;
@@ -172,7 +179,8 @@ static bool abins_env_matches_var(const char *entry, const char *var, size_t var
 /*
  * Contract: abins_env_is_clean
  *   requires:   envp is NULL, or an aligned array of at most KIRA_ABINS_MAX_ENV_SCAN C-strings.
- *   ensures:    returns true iff envp is NULL or aligned with env_count <= KIRA_ABINS_MAX_ENV_SCAN
+ *   ensures:    returns true iff envp is NULL or aligned with env_count <= KIRA_ABINS_MAX_ENV_SCAN,
+ *               terminates within KIRA_ABINS_MAX_ENV_SCAN when env_count == 0,
  *               and contains neither LD_PRELOAD nor DYLD_INSERT_LIBRARIES.
  *   terminates: always, in at most KIRA_ABINS_MAX_ENV_SCAN iterations.
  *   effects:    pure; read-only scan.
@@ -188,9 +196,11 @@ static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
         return false;
     }
     size_t limit = (env_count > 0u) ? env_count : KIRA_ABINS_MAX_ENV_SCAN;
+    bool saw_null = false;
     for (size_t i = 0u; i < limit; ++i) {
         const char *e = envp[i];
         if (e == NULL) {
+            saw_null = true;
             break;
         }
         if (abins_env_matches_var(e, "LD_PRELOAD", 10u) ||
@@ -198,15 +208,18 @@ static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
             return false;
         }
     }
+    if (env_count == 0u && !saw_null) {
+        return false;
+    }
     return true;
 }
 
 /*
  * Contract: abins_path_is_confined
  *   requires:   path is NULL or a readable NUL-terminated string.
- *   ensures:    returns true iff path is non-NULL, absolute (starts with '/'),
- *               strictly shorter than ABINS_PATH_MAX, contains no '\\' separator,
- *               and contains no ".." traversal path segment.
+ *   ensures:    returns true iff path is non-NULL, canonical absolute (starts with '/',
+ *               no trailing '/', no "//", no '\\', no ASCII control/DEL bytes),
+ *               strictly shorter than ABINS_PATH_MAX, and contains no "." or ".." segments.
  *   terminates: always, in at most ABINS_PATH_MAX iterations.
  *   effects:    pure; read-only scan.
  */
@@ -216,27 +229,41 @@ static bool abins_path_is_confined(const char *path) {
     }
 
     size_t path_len = abins_bounded_strlen(path, ABINS_PATH_MAX);
-    if (path_len == 0u || path_len >= ABINS_PATH_MAX) {
+    if (path_len < 2u || path_len >= ABINS_PATH_MAX) {
+        return false;
+    }
+    if (path[path_len - 1u] == '/') {
         return false;
     }
 
     size_t i = 0u;
     while (i < path_len) {
-        if (path[i] == '\\') {
+        unsigned char ch = (unsigned char)path[i];
+        if (ch < 0x20u || ch == 0x7fu || ch == (unsigned char)'\\') {
             return false;
         }
-        if (path[i] == '/') {
+        if (ch == (unsigned char)'/') {
+            if (i + 1u < path_len && path[i + 1u] == '/') {
+                return false;
+            }
             ++i;
             continue;
         }
         size_t seg_start = i;
-        while (i < path_len && path[i] != '/' && path[i] != '\\') {
+        while (i < path_len) {
+            unsigned char sc = (unsigned char)path[i];
+            if (sc < 0x20u || sc == 0x7fu || sc == (unsigned char)'\\') {
+                return false;
+            }
+            if (sc == (unsigned char)'/') {
+                break;
+            }
             ++i;
         }
-        if (i < path_len && path[i] == '\\') {
+        size_t seg_len = i - seg_start;
+        if (seg_len == 1u && path[seg_start] == '.') {
             return false;
         }
-        size_t seg_len = i - seg_start;
         if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
             return false;
         }
@@ -245,6 +272,62 @@ static bool abins_path_is_confined(const char *path) {
     return true;
 }
 
+/*
+ * Contract: abins_lib_name_is_valid
+ *   requires:   name is NULL or a readable NUL-terminated string; out_len may be NULL or writable.
+ *   ensures:    returns true iff name is non-NULL, non-empty, strictly shorter than
+ *               KIRA_ABINS_NAME_MAX, contains no '\\', no ASCII control/DEL bytes,
+ *               and no ".." path segment; writes strlen(name) to *out_len when non-NULL.
+ *   terminates: always, in at most KIRA_ABINS_NAME_MAX iterations.
+ *   effects:    mutates *out_len (if non-NULL) only on true.
+ */
+static bool abins_lib_name_is_valid(const char *name, size_t *out_len) {
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    size_t name_len = abins_bounded_strlen(name, KIRA_ABINS_NAME_MAX);
+    if (name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
+        return false;
+    }
+    size_t i = 0u;
+    while (i < name_len) {
+        unsigned char ch = (unsigned char)name[i];
+        if (ch < 0x20u || ch == 0x7fu || ch == (unsigned char)'\\') {
+            return false;
+        }
+        if (ch == (unsigned char)'/') {
+            ++i;
+            continue;
+        }
+        size_t seg_start = i;
+        while (i < name_len) {
+            unsigned char sc = (unsigned char)name[i];
+            if (sc < 0x20u || sc == 0x7fu || sc == (unsigned char)'\\') {
+                return false;
+            }
+            if (sc == (unsigned char)'/') {
+                break;
+            }
+            ++i;
+        }
+        size_t seg_len = i - seg_start;
+        if (seg_len == 2u && name[seg_start] == '.' && name[seg_start + 1u] == '.') {
+            return false;
+        }
+    }
+    if (out_len != NULL) {
+        *out_len = name_len;
+    }
+    return true;
+}
+
+/*
+ * Contract: abins_ct_diff
+ *   requires:   a and b are NULL or readable for len bytes.
+ *   ensures:    returns 0 iff a != NULL, b != NULL, and a[0..len-1] == b[0..len-1] in constant time.
+ *   terminates: always, in len iterations.
+ *   effects:    pure; read-only scan.
+ */
 static uint8_t abins_ct_diff(const uint8_t *a, const uint8_t *b, size_t len) {
     if (a == NULL || b == NULL) {
         return 0xffu;
@@ -256,6 +339,13 @@ static uint8_t abins_ct_diff(const uint8_t *a, const uint8_t *b, size_t len) {
     return diff;
 }
 
+/*
+ * Contract: abins_table_lookup
+ *   requires:   table has cap entries (cap power-of-2); name has length name_len < KIRA_ABINS_NAME_MAX.
+ *   ensures:    returns matching occupied slot pointer or NULL if absent/invalid.
+ *   terminates: always, in at most cap probe steps.
+ *   effects:    pure; read-only lookup.
+ */
 static const kira_abins_lib_t *abins_table_lookup(const kira_abins_lib_t *table,
                                                   uint32_t cap,
                                                   uint32_t ns_id,
@@ -285,6 +375,15 @@ static const kira_abins_lib_t *abins_table_lookup(const kira_abins_lib_t *table,
     return NULL;
 }
 
+/*
+ * Contract: abins_table_insert
+ *   requires:   table has cap entries (cap power-of-2); count != NULL with *count <= cap;
+ *               name has length name_len < KIRA_ABINS_NAME_MAX; sha256_prefix != NULL.
+ *   ensures:    inserts entry into first empty slot on KIRA_ABINS_OK and increments *count;
+ *               returns KIRA_ABINS_ERR_EXISTS, KIRA_ABINS_ERR_FULL, or KIRA_ABINS_ERR_INVAL on failure.
+ *   terminates: always, in at most cap probe steps.
+ *   effects:    mutates at most one slot in table and *count on KIRA_ABINS_OK.
+ */
 static int abins_table_insert(kira_abins_lib_t *table,
                               uint32_t cap,
                               uint32_t *count,
@@ -459,15 +558,12 @@ int kira_abins_register_lib(kira_abins_ctx_t *ctx,
     if ((ctx->ns_present_mask & (1u << ns_id)) == 0u) {
         return KIRA_ABINS_ERR_NS_UNKNOWN;
     }
-    if (name == NULL || name[0] == '\0' || sha256_prefix == NULL) {
-        return KIRA_ABINS_ERR_INVAL;
-    }
-    if ((flags & ~KIRA_ABINS_FLAG_ALL) != 0u) {
+    if (sha256_prefix == NULL || (flags & ~KIRA_ABINS_FLAG_ALL) != 0u) {
         return KIRA_ABINS_ERR_INVAL;
     }
 
-    size_t name_len = abins_bounded_strlen(name, KIRA_ABINS_NAME_MAX);
-    if (name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
+    size_t name_len = 0u;
+    if (!abins_lib_name_is_valid(name, &name_len)) {
         return KIRA_ABINS_ERR_INVAL;
     }
 
@@ -504,15 +600,15 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
     if (!abins_ctx_is_valid(ctx)) {
         return NULL;
     }
-    if (ns_id >= KIRA_ABINS_MAX_NS || name == NULL || name[0] == '\0') {
+    if (ns_id >= KIRA_ABINS_MAX_NS) {
         return NULL;
     }
     if ((ctx->ns_present_mask & (1u << ns_id)) == 0u) {
         return NULL;
     }
 
-    size_t name_len = abins_bounded_strlen(name, KIRA_ABINS_NAME_MAX);
-    if (name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
+    size_t name_len = 0u;
+    if (!abins_lib_name_is_valid(name, &name_len)) {
         return NULL;
     }
 
@@ -556,11 +652,7 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
         !abins_ptr_is_aligned(req, _Alignof(kira_abins_open_req_t))) {
         return KIRA_ABINS_ERR_INVAL;
     }
-    if (req->lib_name == NULL || req->lib_name[0] == '\0') {
-        return KIRA_ABINS_ERR_INVAL;
-    }
-    size_t lib_name_len = abins_bounded_strlen(req->lib_name, KIRA_ABINS_NAME_MAX);
-    if (lib_name_len == 0u || lib_name_len >= KIRA_ABINS_NAME_MAX) {
+    if (!abins_lib_name_is_valid(req->lib_name, NULL)) {
         return KIRA_ABINS_ERR_INVAL;
     }
 
@@ -595,7 +687,8 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
 
     const kira_abins_ns_t *caller = &ctx->namespaces[req->caller_ns];
     const kira_abins_ns_t *target = &ctx->namespaces[req->target_ns];
-    if (caller->ns_id != req->caller_ns || target->ns_id != req->target_ns) {
+    if (caller->ns_id != req->caller_ns || target->ns_id != req->target_ns ||
+        ((caller->flags | target->flags) & ~KIRA_ABINS_FLAG_ALL) != 0u) {
         return KIRA_ABINS_ERR_INVAL;
     }
     if (req->caller_ns != req->target_ns &&
@@ -607,6 +700,10 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
     const kira_abins_lib_t *lib = kira_abins_lookup_lib(ctx, req->target_ns, req->lib_name);
     if (lib == NULL) {
         return KIRA_ABINS_ERR_NOT_FOUND;
+    }
+
+    if ((lib->flags & ~KIRA_ABINS_FLAG_ALL) != 0u) {
+        return KIRA_ABINS_ERR_INVAL;
     }
 
     /* 7. Enforce KIRA_ABINS_FLAG_NO_WEAK tombstone */
@@ -640,11 +737,7 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
                                         const kira_abins_open_req_t *req) {
     if (!abins_ctx_is_valid(ctx) ||
         !abins_ptr_is_aligned(req, _Alignof(kira_abins_open_req_t)) ||
-        req->lib_name == NULL || req->lib_name[0] == '\0') {
-        return (int8_t)127;
-    }
-    size_t lib_name_len = abins_bounded_strlen(req->lib_name, KIRA_ABINS_NAME_MAX);
-    if (lib_name_len == 0u || lib_name_len >= KIRA_ABINS_NAME_MAX) {
+        !abins_lib_name_is_valid(req->lib_name, NULL)) {
         return (int8_t)127;
     }
 
@@ -707,6 +800,14 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
     return (int8_t)score;
 }
 
+/*
+ * Contract: kira_abins_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff external >64-entry table registration/lookup and INT8
+ *               anomaly scoring checks pass; otherwise returns positive step code.
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
+ */
 int kira_abins_layer3_selftest(void) {
     const uint8_t key[16] = {
         0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u,

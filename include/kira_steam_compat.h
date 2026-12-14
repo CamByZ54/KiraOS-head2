@@ -20,7 +20,6 @@ extern "C" {
 /* Buffer and parser limits */
 #define KIRA_STEAM_MAX_NAME       256U
 #define KIRA_STEAM_MAX_PATH       512U
-#define KIRA_STEAM_MAX_ACF_SIZE   (4U * 1024U * 1024U)
 #define KIRA_STEAM_MAX_DEPTH      32U
 
 /* Status / error codes */
@@ -72,6 +71,14 @@ typedef struct {
  *
  * Returns KIRA_STEAM_OK on success, or a negative KIRA_STEAM_ERR_* code.
  */
+/*
+ * Contract: kira_steam_parse_acf / kira_steam_parse_acf_file
+ *   requires:   acf_text != NULL (or acf_path != NULL) && out != NULL.
+ *   ensures:    zero-initializes *out, parses bounded VDF/ACF fields, rejects '..' traversal in
+ *               installdir, and opens files with O_NOFOLLOW + kira_huge_alloc (no 4 MiB cap).
+ *   terminates: bounded by input length and KIRA_STEAM_MAX_DEPTH.
+ *   effects:    mutates *out (parse_acf_file reads filesystem via fd).
+ */
 int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out);
 
 /*
@@ -81,6 +88,14 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out);
  *
  * Returns the number of games parsed (>= 0), or a negative KIRA_STEAM_ERR_*
  * code on invalid arguments or directory open failure.
+ */
+/*
+ * Contract: kira_steam_scan_steamapps / build_launch_cmd / is_fully_installed / shell_escape
+ *   requires:   dir_path != NULL && out != NULL (or valid game/paths/dst buffers).
+ *   ensures:    validates paths against '..' traversal, scans with O_NOFOLLOW, and escapes
+ *               shell metacharacters without buffer overflow.
+ *   terminates: bounded by max_games and path lengths.
+ *   effects:    reads filesystem on scan_steamapps; mutates *out / out_cmd / dst.
  */
 int kira_steam_scan_steamapps(const char *dir_path,
                               kira_steam_game_t *out,
@@ -136,6 +151,14 @@ int kira_steam_compat_validate_appid_str(const char *appid_str,
  * Returns KIRA_STEAM_OK on success, KIRA_STEAM_ERR_ARGS on NULL/empty,
  * KIRA_STEAM_ERR_UNSAFE on traversal or forbidden chars, or
  * KIRA_STEAM_ERR_BUFSIZE if the path exceeds KIRA_STEAM_MAX_PATH - 1.
+ */
+/*
+ * Contract: kira_steam_compat_validate_prefix_path / apply_prefix_hardening / prefix_hardened_ok
+ *   requires:   prefix_path != NULL && prefix_path[0] != '\0'.
+ *   ensures:    rejects '..' traversal, control chars, shell metacharacters, and symlinks;
+ *               applies/verifies hardened 0700 prefix layout.
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH.
+ *   effects:    validate/hardened_ok inspect path/stat; apply_prefix_hardening creates dirs/sentinel.
  */
 int kira_steam_compat_validate_prefix_path(const char *prefix_path);
 

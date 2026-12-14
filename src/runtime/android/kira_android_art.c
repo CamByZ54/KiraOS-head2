@@ -642,6 +642,12 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_ART_ERR_ARGS;
     }
+    for (const char *p = path; *p != '\0'; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20U || c == 0x7FU) {
+            return KIRA_ART_ERR_ARGS;
+        }
+    }
     memset(out, 0, sizeof(*out));
 
     int fd;
@@ -929,15 +935,30 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
             out->rejected_path_traversal = true;
             return -EPERM;
         }
+        if (name_len >= 2U &&
+            (((name[0] >= (uint8_t)'A' && name[0] <= (uint8_t)'Z') ||
+              (name[0] >= (uint8_t)'a' && name[0] <= (uint8_t)'z')) &&
+             name[1] == (uint8_t)':')) {
+            out->rejected_path_traversal = true;
+            return -EPERM;
+        }
         for (size_t i = 0U; i < (size_t)name_len; ++i) {
             uint8_t c = name[i];
             if (c == 0U || c == (uint8_t)'\\' || c < 0x20U || c == 0x7FU) {
                 out->rejected_path_traversal = true;
                 return -EPERM;
             }
-            if (c == (uint8_t)'.' && i + 1U < (size_t)name_len && name[i + 1U] == (uint8_t)'.') {
-                out->rejected_path_traversal = true;
-                return -EPERM;
+            if (c == (uint8_t)'.') {
+                if (i + 1U < (size_t)name_len && name[i + 1U] == (uint8_t)'.') {
+                    out->rejected_path_traversal = true;
+                    return -EPERM;
+                }
+                bool seg_start = (i == 0U || name[i - 1U] == (uint8_t)'/');
+                bool seg_end = (i + 1U == (size_t)name_len || name[i + 1U] == (uint8_t)'/');
+                if (seg_start && seg_end) {
+                    out->rejected_path_traversal = true;
+                    return -EPERM;
+                }
             }
         }
 

@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /*
- * N127 Android 16 QPR2 GPU IOCTL Allowlist & Malformed-Command Filter
+ * Android 16 QPR2 GPU IOCTL Allowlist & Malformed-Command Filter
  * for DRM, KGSL (Adreno), and VirtIO-GPU render nodes.
  * Validates Linux _IOC(dir, type, nr, size) bitfields, blocks privileged
  * modesetting/master & deprecated/profiling IOCTLs from unprivileged app

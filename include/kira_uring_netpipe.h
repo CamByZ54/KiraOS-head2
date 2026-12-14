@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /*
- * KiraOS N169 Kira-UringNetPipe
+ * KiraOS Kira-UringNetPipe
  *
  * Pure ISO C11, 0 B static .bss (all state in caller-owned kira_unp_ctx_t),
  * zero heap allocations, zero libm dependencies.

@@ -401,6 +401,13 @@ kira_vkdesc_status_t kira_vkdesc_free_set(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_reset_pool
+ *   requires:   pool != NULL && pool->initialized.
+ *   ensures:    frees all sets, bumps slot generations, and restores per-type capacities.
+ *   terminates: always, in O(max_sets) steps.
+ *   effects:    resets pool allocations, free stack, and increments total_resets.
+ */
 kira_vkdesc_status_t kira_vkdesc_reset_pool(kira_vkdesc_pool_t *pool)
 {
     if (!pool || !pool->initialized || !pool->slots || !pool->free_stack) {
@@ -432,6 +439,13 @@ kira_vkdesc_status_t kira_vkdesc_reset_pool(kira_vkdesc_pool_t *pool)
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_set_is_valid
+ *   requires:   pool != NULL && pool->initialized.
+ *   ensures:    returns true iff handle index is in-bounds, live, and generation matches.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 bool kira_vkdesc_set_is_valid(
     const kira_vkdesc_pool_t *pool,
     kira_vkdesc_set_handle_t set)
@@ -449,6 +463,13 @@ bool kira_vkdesc_set_is_valid(
     return slot->occupied && (slot->generation == gen);
 }
 
+/*
+ * Contract: kira_vkdesc_get_set_info
+ *   requires:   pool != NULL && pool->initialized && out_info != NULL.
+ *   ensures:    populates *out_info for valid handle or returns STALE_HANDLE.
+ *   terminates: always (constant-time).
+ *   effects:    writes *out_info on OK.
+ */
 kira_vkdesc_status_t kira_vkdesc_get_set_info(
     const kira_vkdesc_pool_t *pool,
     kira_vkdesc_set_handle_t set,
@@ -473,6 +494,13 @@ kira_vkdesc_status_t kira_vkdesc_get_set_info(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_pool_get_stats
+ *   requires:   pool != NULL && pool->initialized && out_stats != NULL.
+ *   ensures:    writes current pool statistics and per-type remaining counts.
+ *   terminates: always, in O(KIRA_VKDESC_TYPE_COUNT) steps.
+ *   effects:    writes *out_stats.
+ */
 kira_vkdesc_status_t kira_vkdesc_pool_get_stats(
     const kira_vkdesc_pool_t *pool,
     kira_vkdesc_pool_stats_t *out_stats)
@@ -502,6 +530,13 @@ kira_vkdesc_status_t kira_vkdesc_pool_get_stats(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_pool_verify
+ *   requires:   pool != NULL && pool->initialized.
+ *   ensures:    returns OK iff live_sets, free_stack, and per-type budgets are consistent.
+ *   terminates: always, in O(max_sets) steps.
+ *   effects:    none (pure).
+ */
 kira_vkdesc_status_t kira_vkdesc_pool_verify(const kira_vkdesc_pool_t *pool)
 {
     if (!pool || !pool->initialized || !pool->slots || !pool->free_stack) {
@@ -718,6 +753,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_free(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_is_valid
+ *   requires:   table != NULL && table->initialized.
+ *   ensures:    returns true iff bindless handle index is in-bounds, occupied, and gen matches.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 bool kira_vkdesc_bindless_is_valid(
     const kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_handle_t handle)
@@ -737,6 +779,13 @@ bool kira_vkdesc_bindless_is_valid(
     return slot->occupied && (slot->generation == gen);
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_get
+ *   requires:   table != NULL && table->initialized && out_entry != NULL.
+ *   ensures:    copies entry to *out_entry for valid handle or returns STALE_HANDLE.
+ *   terminates: always (constant-time).
+ *   effects:    writes *out_entry on OK.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_get(
     const kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_handle_t handle,
@@ -755,6 +804,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_get(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_update
+ *   requires:   table != NULL && table->initialized && entry != NULL with valid type and resource_id.
+ *   ensures:    updates live slot entry and per-type counters without underflow.
+ *   terminates: always (constant-time).
+ *   effects:    mutates slot entry, per_type_live, and total_updates.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_update(
     kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_handle_t handle,
@@ -777,6 +833,10 @@ kira_vkdesc_status_t kira_vkdesc_bindless_update(
     kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
 
     if (slot->entry.type != entry->type) {
+        if (!kira_vkdesc_type_valid(slot->entry.type) ||
+            table->per_type_live[slot->entry.type] == 0u) {
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
         table->per_type_live[slot->entry.type]--;
         table->per_type_live[entry->type]++;
     }
@@ -786,6 +846,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_update(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_reset
+ *   requires:   table != NULL && table->initialized.
+ *   ensures:    clears all live bindless slots, bumps generations, and rebuilds free stack.
+ *   terminates: always, in O(capacity) steps.
+ *   effects:    mutates table slots, free stack, and increments total_resets.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_reset(
     kira_vkdesc_bindless_table_t *table)
 {
@@ -811,6 +878,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_reset(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_get_stats
+ *   requires:   table != NULL && table->initialized && out_stats != NULL.
+ *   ensures:    writes current bindless table statistics.
+ *   terminates: always, in O(KIRA_VKDESC_TYPE_COUNT) steps.
+ *   effects:    writes *out_stats.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_get_stats(
     const kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_stats_t *out_stats)
@@ -835,6 +909,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_get_stats(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_verify
+ *   requires:   table != NULL && table->initialized.
+ *   ensures:    returns OK iff live_slots, free_stack, and per_type_live invariants hold.
+ *   terminates: always, in O(capacity) steps.
+ *   effects:    none (pure).
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_verify(
     const kira_vkdesc_bindless_table_t *table)
 {

@@ -95,7 +95,7 @@ void kira_fhr_ring_destroy(int memfd, kira_fhr_shm_t *shm) {
  *   effects:    mutates shm->inputs and shm->in_head.
  */
 int kira_fhr_ring_push_input(kira_fhr_shm_t *shm, const kira_fhr_input_ev_t *ev) {
-    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
+    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC || shm->version != KIRA_FHR_VERSION) {
         return -EINVAL;
     }
 
@@ -119,7 +119,7 @@ int kira_fhr_ring_push_input(kira_fhr_shm_t *shm, const kira_fhr_input_ev_t *ev)
  *   effects:    writes *out_ev and mutates shm->in_tail.
  */
 int kira_fhr_ring_pop_input(kira_fhr_shm_t *shm, kira_fhr_input_ev_t *out_ev) {
-    if (!shm || !out_ev || shm->magic != KIRA_FHR_MAGIC) {
+    if (!shm || !out_ev || shm->magic != KIRA_FHR_MAGIC || shm->version != KIRA_FHR_VERSION) {
         return -EINVAL;
     }
 
@@ -143,7 +143,7 @@ int kira_fhr_ring_pop_input(kira_fhr_shm_t *shm, kira_fhr_input_ev_t *out_ev) {
  *   effects:    mutates shm->focus_epoch, shm->inputs, and shm->in_head.
  */
 int kira_fhr_ring_emit_focus_neutral(kira_fhr_shm_t *shm, uint64_t now_ns) {
-    if (!shm || shm->magic != KIRA_FHR_MAGIC) {
+    if (!shm || shm->magic != KIRA_FHR_MAGIC || shm->version != KIRA_FHR_VERSION) {
         return -EINVAL;
     }
 
@@ -176,7 +176,7 @@ int kira_fhr_ring_emit_focus_neutral(kira_fhr_shm_t *shm, uint64_t now_ns) {
  *   effects:    mutates shm->haptics, shm->last_haptic_ns, and shm->hap_head.
  */
 int kira_fhr_ring_push_haptic(kira_fhr_shm_t *shm, const kira_fhr_haptic_ev_t *ev) {
-    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
+    if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC || shm->version != KIRA_FHR_VERSION) {
         return -EINVAL;
     }
 

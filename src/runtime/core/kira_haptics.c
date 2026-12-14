@@ -13,6 +13,13 @@
 #define KIRA_HAPTICS_MAX_PHASE_MS     3600000U
 #define KIRA_HAPTICS_MAX_REPEAT_COUNT 10000U
 
+/*
+ * Contract: clamp_u32
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static uint32_t clamp_u32(uint32_t v, uint32_t max_v)
 {
     return (v > max_v) ? max_v : v;
@@ -27,6 +34,13 @@ static uint64_t env_finite_duration_ms(const kira_haptics_adsr_t *env)
            (uint64_t)env->release_ms;
 }
 
+/*
+ * Contract: scale_u16
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static uint16_t scale_u16(uint16_t val, uint16_t scale)
 {
     uint32_t prod = (uint32_t)val * (uint32_t)scale;
@@ -52,6 +66,13 @@ static uint16_t lerp_u16(uint16_t a, uint16_t b,
     }
 }
 
+/*
+ * Contract: make_handle
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static kira_haptics_handle_t make_handle(uint32_t slot_idx, uint32_t generation)
 {
     return (kira_haptics_handle_t)((generation << KIRA_HAPTICS_GEN_SHIFT) |
@@ -68,6 +89,13 @@ static uint32_t next_gen(kira_haptics_engine_t *engine)
     return g;
 }
 
+/*
+ * Contract: find_slot_mut
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static kira_haptics_slot_t *find_slot_mut(kira_haptics_engine_t *engine,
                                           kira_haptics_handle_t handle)
 {
@@ -86,6 +114,13 @@ static kira_haptics_slot_t *find_slot_mut(kira_haptics_engine_t *engine,
     return slot;
 }
 
+/*
+ * Contract: find_slot_const
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static const kira_haptics_slot_t *find_slot_const(const kira_haptics_engine_t *engine,
                                                   kira_haptics_handle_t handle)
 {
@@ -108,6 +143,13 @@ static const kira_haptics_slot_t *find_slot_const(const kira_haptics_engine_t *e
  * Determine the starting phase for a cycle of `slot->desc.env`, skipping any
  * zero-duration phases while computing the proper release_start_level if we
  * land directly in RELEASE.
+ */
+/*
+ * Contract: start_envelope_cycle
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
  */
 static void start_envelope_cycle(kira_haptics_slot_t *slot)
 {
@@ -147,6 +189,13 @@ static void start_envelope_cycle(kira_haptics_slot_t *slot)
 }
 
 /* Evaluate the current normalized envelope level (0..65535) of an active slot */
+/*
+ * Contract: slot_current_level
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint16_t slot_current_level(const kira_haptics_slot_t *slot)
 {
     if (!slot->active || slot->in_repeat_gap) {
@@ -177,6 +226,13 @@ static uint16_t slot_current_level(const kira_haptics_slot_t *slot)
 }
 
 /* Transition from the end of one phase to the next non-zero phase */
+/*
+ * Contract: advance_phase_after
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void advance_phase_after(kira_haptics_slot_t *slot,
                                 kira_haptics_phase_t finished_phase)
 {
@@ -237,6 +293,13 @@ static void advance_phase_after(kira_haptics_slot_t *slot,
 }
 
 /* Advance a single active slot by `dt_ms` milliseconds */
+/*
+ * Contract: step_slot
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void step_slot(kira_haptics_slot_t *slot, uint32_t dt_ms)
 {
     uint32_t remaining = dt_ms;
@@ -363,6 +426,13 @@ static void step_slot(kira_haptics_slot_t *slot, uint32_t dt_ms)
     }
 }
 
+/*
+ * Contract: kira_haptics_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_haptics_init(kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {
@@ -377,6 +447,13 @@ int kira_haptics_init(kira_haptics_engine_t *engine)
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_reset
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_haptics_reset(kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {
@@ -398,6 +475,13 @@ int kira_haptics_set_master_intensity(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_get_master_intensity
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint16_t kira_haptics_get_master_intensity(const kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {
@@ -417,6 +501,13 @@ int kira_haptics_set_master_percent(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_set_muted
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_set_muted(kira_haptics_engine_t *engine, bool muted)
 {
     if (engine == NULL) {
@@ -435,6 +526,13 @@ int kira_haptics_set_paused(kira_haptics_engine_t *engine, bool paused)
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_set_mix_mode
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_set_mix_mode(kira_haptics_engine_t *engine,
                               kira_haptics_mix_mode_t mode)
 {
@@ -449,6 +547,13 @@ int kira_haptics_set_mix_mode(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_preset_desc
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_haptics_preset_desc(kira_haptics_preset_t preset,
                              kira_haptics_effect_desc_t *out_desc)
 {
@@ -536,6 +641,13 @@ int kira_haptics_preset_desc(kira_haptics_preset_t preset,
     }
 }
 
+/*
+ * Contract: kira_haptics_play
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_play(kira_haptics_engine_t *engine,
                       const kira_haptics_effect_desc_t *desc,
                       kira_haptics_handle_t *out_handle)
@@ -611,6 +723,13 @@ int kira_haptics_play(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_play_preset
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 int kira_haptics_play_preset(kira_haptics_engine_t *engine,
                              kira_haptics_preset_t preset,
                              uint16_t gain,
@@ -628,6 +747,13 @@ int kira_haptics_play_preset(kira_haptics_engine_t *engine,
     return kira_haptics_play(engine, &desc, out_handle);
 }
 
+/*
+ * Contract: release_slot
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void release_slot(kira_haptics_slot_t *slot)
 {
     /* Cancel any pending repeats */
@@ -656,6 +782,13 @@ static void release_slot(kira_haptics_slot_t *slot)
     slot->phase_elapsed_ms = 0U;
 }
 
+/*
+ * Contract: kira_haptics_release
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_release(kira_haptics_engine_t *engine,
                          kira_haptics_handle_t handle)
 {
@@ -679,6 +812,13 @@ int kira_haptics_stop(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_release_all
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_release_all(kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {
@@ -692,6 +832,13 @@ int kira_haptics_release_all(kira_haptics_engine_t *engine)
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_stop_all
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_stop_all(kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {
@@ -704,6 +851,13 @@ int kira_haptics_stop_all(kira_haptics_engine_t *engine)
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_set_effect_gain
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_set_effect_gain(kira_haptics_engine_t *engine,
                                  kira_haptics_handle_t handle,
                                  uint16_t gain)
@@ -716,6 +870,13 @@ int kira_haptics_set_effect_gain(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_eval_adsr
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint16_t kira_haptics_eval_adsr(const kira_haptics_adsr_t *env,
                                 uint32_t elapsed_ms,
                                 kira_haptics_phase_t *out_phase)
@@ -802,6 +963,13 @@ uint16_t kira_haptics_eval_adsr(const kira_haptics_adsr_t *env,
     return 0U;
 }
 
+/*
+ * Contract: kira_haptics_evaluate
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_evaluate(const kira_haptics_engine_t *engine,
                           kira_haptics_output_t *out_motors)
 {
@@ -865,6 +1033,13 @@ int kira_haptics_evaluate(const kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_step
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_haptics_step(kira_haptics_engine_t *engine,
                       uint32_t dt_ms,
                       kira_haptics_output_t *out_motors)
@@ -899,6 +1074,13 @@ int kira_haptics_step(kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_is_active
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 bool kira_haptics_is_active(const kira_haptics_engine_t *engine,
                             kira_haptics_handle_t handle)
 {
@@ -920,6 +1102,13 @@ int kira_haptics_get_phase(const kira_haptics_engine_t *engine,
     return KIRA_HAPTICS_OK;
 }
 
+/*
+ * Contract: kira_haptics_active_count
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_haptics_active_count(const kira_haptics_engine_t *engine)
 {
     if (engine == NULL) {

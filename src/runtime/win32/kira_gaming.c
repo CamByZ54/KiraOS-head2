@@ -550,6 +550,13 @@ static bool plan_push_env(kira_launch_plan_t *plan, const char *key, const char 
     return true;
 }
 
+/*
+ * Contract: kira_gpu_vendor_from_id
+ *   requires:   none.
+ *   ensures:    maps PCI vendor ID to kira_gpu_vendor_t enum (or KIRA_GPU_VENDOR_OTHER/UNKNOWN).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_gpu_vendor_t kira_gpu_vendor_from_id(uint16_t vendor_id) {
     switch (vendor_id) {
         case KIRA_PCI_VENDOR_NVIDIA: return KIRA_GPU_VENDOR_NVIDIA;
@@ -561,6 +568,13 @@ kira_gpu_vendor_t kira_gpu_vendor_from_id(uint16_t vendor_id) {
     }
 }
 
+/*
+ * Contract: kira_gpu_vendor_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static vendor name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_gpu_vendor_name(kira_gpu_vendor_t vendor) {
     switch (vendor) {
         case KIRA_GPU_VENDOR_NVIDIA: return "NVIDIA";
@@ -572,6 +586,13 @@ const char *kira_gpu_vendor_name(kira_gpu_vendor_t vendor) {
     }
 }
 
+/*
+ * Contract: kira_game_runner_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static runner name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_game_runner_name(kira_game_runner_t runner) {
     switch (runner) {
         case KIRA_RUNNER_PROTON: return "Proton";
@@ -744,6 +765,13 @@ size_t kira_gaming_scan_vulkan_icds(const char *vulkan_icd_dir,
     return count;
 }
 
+/*
+ * Contract: kira_gaming_scan_tools
+ *   requires:   out != NULL (no-op if NULL); bin_search_path optional.
+ *   ensures:    probes known gaming helper binaries without shell execution and populates *out.
+ *   terminates: bounded by PATH entry count and fixed tool list.
+ *   effects:    reads filesystem via access(); mutates *out.
+ */
 void kira_gaming_scan_tools(const char *bin_search_path,
                             kira_gaming_tools_t *out_tools) {
     if (!out_tools) {
@@ -786,6 +814,13 @@ static int gpu_priority_score(const kira_gpu_info_t *gpu) {
     return score;
 }
 
+/*
+ * Contract: kira_gaming_pick_primary_gpu
+ *   requires:   gpus != NULL when count > 0.
+ *   ensures:    returns index in [0, count) of best GPU (discrete preferred) or -1 if none.
+ *   terminates: bounded by min(count, KIRA_GAMING_MAX_GPUS).
+ *   effects:    none (pure).
+ */
 int kira_gaming_pick_primary_gpu(const kira_gpu_info_t *gpus, size_t count) {
     if (!gpus || count == 0) {
         return -1;
@@ -803,6 +838,13 @@ int kira_gaming_pick_primary_gpu(const kira_gpu_info_t *gpus, size_t count) {
     return best_idx;
 }
 
+/*
+ * Contract: kira_gaming_pick_vulkan_icd
+ *   requires:   env != NULL (returns -1 if NULL).
+ *   ensures:    returns index in [0, env->icd_count) matching primary GPU vendor or -1.
+ *   terminates: bounded by min(env->icd_count, KIRA_GAMING_MAX_ICDS).
+ *   effects:    none (pure).
+ */
 int kira_gaming_pick_vulkan_icd(const kira_gaming_env_t *env) {
     if (!env || env->icd_count == 0 || env->icd_count > KIRA_GAMING_MAX_ICDS) {
         return -1;
@@ -1085,6 +1127,13 @@ int kira_gaming_build_launch_plan(const kira_gaming_env_t *env,
     return KIRA_GAMING_OK;
 }
 
+/*
+ * Contract: kira_gaming_format_report
+ *   requires:   env != NULL && buf != NULL && buf_cap > 0.
+ *   ensures:    writes NUL-terminated summary into buf[0..buf_cap) without truncation overflow.
+ *   terminates: bounded by gpu_count and icd_count.
+ *   effects:    mutates buf[0..buf_cap).
+ */
 int kira_gaming_format_report(const kira_gaming_env_t *env,
                               char *buf,
                               size_t buf_cap) {
@@ -1153,6 +1202,13 @@ int kira_gaming_format_report(const kira_gaming_env_t *env,
     return KIRA_GAMING_OK;
 }
 
+/*
+ * Contract: kira_gaming_format_plan
+ *   requires:   plan != NULL && buf != NULL && buf_cap > 0.
+ *   ensures:    writes NUL-terminated launch plan summary into buf[0..buf_cap).
+ *   terminates: bounded by env_count and argv_count.
+ *   effects:    mutates buf[0..buf_cap).
+ */
 int kira_gaming_format_plan(const kira_launch_plan_t *plan,
                             char *buf,
                             size_t buf_cap) {
@@ -1202,6 +1258,13 @@ int kira_gaming_format_plan(const kira_launch_plan_t *plan,
     return KIRA_GAMING_OK;
 }
 
+/*
+ * Contract: kira_gaming_select_sync_backend
+ *   requires:   none.
+ *   ensures:    selects highest-priority available sync backend (NTSYNC -> FSYNC -> ESYNC -> NONE).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_sync_backend_t kira_gaming_select_sync_backend(int has_dev_ntsync,
                                                     int has_futex_waitv) {
     if (has_dev_ntsync) {
@@ -1213,6 +1276,13 @@ kira_sync_backend_t kira_gaming_select_sync_backend(int has_dev_ntsync,
     return KIRA_SYNC_ESYNC;
 }
 
+/*
+ * Contract: kira_gaming_sync_backend_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static backend name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_gaming_sync_backend_name(kira_sync_backend_t b) {
     switch (b) {
         case KIRA_SYNC_NTSYNC: return "ntsync";
@@ -1222,6 +1292,14 @@ const char *kira_gaming_sync_backend_name(kira_sync_backend_t b) {
     }
 }
 
+/*
+ * Contract: kira_gaming_validate_cache_path
+ *   requires:   path != NULL.
+ *   ensures:    returns 0 iff path is non-empty, <= 255 bytes, and free of '..' traversal,
+ *               control characters, and shell metacharacters; -1 otherwise.
+ *   terminates: bounded by 256 bytes.
+ *   effects:    none (pure).
+ */
 int kira_gaming_validate_cache_path(const char *path) {
     if (!path || path[0] == '\0') {
         return KIRA_GAMING_ERR_INVALID_ARG;
@@ -1322,6 +1400,13 @@ int kira_gaming_w29_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_gaming_probe_futex_waitv
+ *   requires:   none.
+ *   ensures:    returns 1 if SYS_futex_waitv is supported by host kernel, 0 otherwise.
+ *   terminates: O(1).
+ *   effects:    issues one zero-count probe syscall; no user state mutation.
+ */
 int kira_gaming_probe_futex_waitv(void) {
     errno = 0;
     long rc = syscall(SYS_futex_waitv, NULL, 0U, 0U, NULL, 0);

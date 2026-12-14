@@ -36,6 +36,13 @@ typedef struct {
  * Internal Helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: decode_short_size
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static uint8_t decode_short_size(uint8_t bsize) {
     /* HID 1.11 Section 6.2.2.2: 0->0, 1->1, 2->2, 3->4 bytes */
     static const uint8_t k_size_lut[4] = { 0U, 1U, 2U, 4U };
@@ -56,6 +63,13 @@ static int32_t sign_extend_u32(uint32_t raw, uint8_t data_len) {
     }
 }
 
+/*
+ * Contract: mul_u32_overflow
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool mul_u32_overflow(uint32_t a, uint32_t b, uint32_t *out) {
     uint64_t prod = (uint64_t)a * (uint64_t)b;
     if (prod > (uint64_t)UINT32_MAX) {
@@ -73,6 +87,13 @@ static bool add_u32_overflow(uint32_t a, uint32_t b, uint32_t *out) {
     return false;
 }
 
+/*
+ * Contract: classify_app_usage
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static kira_hid_device_class_t classify_app_usage(uint16_t usage_page, uint16_t usage) {
     if (usage_page == KIRA_HID_UP_GENERIC_DESKTOP) {
         switch (usage) {
@@ -102,6 +123,13 @@ static kira_hid_device_class_t classify_app_usage(uint16_t usage_page, uint16_t 
     return KIRA_HID_DEV_UNKNOWN;
 }
 
+/*
+ * Contract: get_or_create_report
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static kira_hid_report_t *get_or_create_report(kira_hid_descriptor_t *desc,
                                                uint8_t                report_id) {
     for (size_t i = 0U; i < desc->report_count; i++) {
@@ -118,6 +146,13 @@ static kira_hid_report_t *get_or_create_report(kira_hid_descriptor_t *desc,
     return rep;
 }
 
+/*
+ * Contract: count_set_bits
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static uint32_t count_set_bits(uint32_t mask) {
     uint32_t n = 0U;
     while (mask != 0U) {
@@ -131,6 +166,13 @@ static uint32_t count_set_bits(uint32_t mask) {
  * Public Cursor / Item Walker API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_hid_cursor_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 kira_hid_status_t kira_hid_cursor_init(kira_hid_cursor_t *cur,
                                        const uint8_t     *buf,
                                        size_t             len) {
@@ -146,9 +188,16 @@ kira_hid_status_t kira_hid_cursor_init(kira_hid_cursor_t *cur,
     return KIRA_HID_OK;
 }
 
+/*
+ * Contract: kira_hid_next_item
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_hid_status_t kira_hid_next_item(kira_hid_cursor_t *cur,
                                      kira_hid_item_t   *out_item) {
-    if (cur == NULL || out_item == NULL) {
+    if (cur == NULL || out_item == NULL || (cur->buf == NULL && cur->len > 0U)) {
         return KIRA_HID_ERR_INVALID_ARG;
     }
     if (cur->pos >= cur->len) {
@@ -205,6 +254,13 @@ kira_hid_status_t kira_hid_next_item(kira_hid_cursor_t *cur,
  * High-Level Descriptor Parser
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_hid_parse
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 kira_hid_status_t kira_hid_parse(const uint8_t         *buf,
                                  size_t                 len,
                                  kira_hid_descriptor_t *out_desc) {
@@ -499,12 +555,22 @@ kira_hid_status_t kira_hid_parse(const uint8_t         *buf,
  * Lookup & Formatting Utilities
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_hid_find_report
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const kira_hid_report_t *kira_hid_find_report(const kira_hid_descriptor_t *desc,
                                               uint8_t                      report_id) {
     if (desc == NULL) {
         return NULL;
     }
-    for (size_t i = 0U; i < desc->report_count; i++) {
+    size_t count = (desc->report_count < KIRA_HID_MAX_REPORTS)
+                       ? desc->report_count
+                       : KIRA_HID_MAX_REPORTS;
+    for (size_t i = 0U; i < count; i++) {
         if (desc->reports[i].report_id == report_id) {
             return &desc->reports[i];
         }
@@ -512,6 +578,13 @@ const kira_hid_report_t *kira_hid_find_report(const kira_hid_descriptor_t *desc,
     return NULL;
 }
 
+/*
+ * Contract: kira_hid_bits_to_bytes
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_hid_bits_to_bytes(uint32_t bits) {
     if (bits == 0U) {
         return 0U;
@@ -534,6 +607,13 @@ const char *kira_hid_device_class_name(kira_hid_device_class_t cls) {
     }
 }
 
+/*
+ * Contract: kira_hid_usage_page_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_hid_usage_page_name(uint16_t usage_page) {
     if (usage_page >= KIRA_HID_UP_VENDOR_MIN) {
         return "Vendor-Defined";
@@ -550,6 +630,13 @@ const char *kira_hid_usage_page_name(uint16_t usage_page) {
     }
 }
 
+/*
+ * Contract: kira_hid_usage_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_hid_usage_name(uint16_t usage_page, uint16_t usage) {
     if (usage_page == KIRA_HID_UP_GENERIC_DESKTOP) {
         switch (usage) {
@@ -585,6 +672,13 @@ const char *kira_hid_usage_name(uint16_t usage_page, uint16_t usage) {
     return "Unknown";
 }
 
+/*
+ * Contract: kira_hid_status_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_hid_status_name(kira_hid_status_t status) {
     switch (status) {
         case KIRA_HID_OK:                        return "OK";

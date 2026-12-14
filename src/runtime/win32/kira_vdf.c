@@ -209,6 +209,13 @@ static int node_add_child(kira_vdf_node_t *parent, kira_vdf_node_t *child) {
     return KIRA_VDF_OK;
 }
 
+/*
+ * Contract: kira_vdf_free
+ *   requires:   root == NULL or root is a valid tree from kira_vdf_parse().
+ *   ensures:    iteratively frees all nodes, keys, and string values without recursion.
+ *   terminates: bounded by total allocated node count.
+ *   effects:    releases heap memory.
+ */
 void kira_vdf_free(kira_vdf_node_t *root) {
     if (!root) {
         return;
@@ -516,6 +523,13 @@ const kira_vdf_node_t *kira_vdf_find(const kira_vdf_node_t *obj, const char *key
     return NULL;
 }
 
+/*
+ * Contract: kira_vdf_get_string
+ *   requires:   none (returns NULL if obj or key is NULL or not an object).
+ *   ensures:    returns pointer to NUL-terminated string value for matching key, or NULL.
+ *   terminates: bounded by direct child count of obj.
+ *   effects:    none (pure).
+ */
 const char *kira_vdf_get_string(const kira_vdf_node_t *obj, const char *key) {
     const kira_vdf_node_t *node = kira_vdf_find(obj, key);
     if (!node || node->type != KIRA_VDF_NODE_STRING) {
@@ -524,6 +538,13 @@ const char *kira_vdf_get_string(const kira_vdf_node_t *obj, const char *key) {
     return node->value;
 }
 
+/*
+ * Contract: kira_vdf_get_u64
+ *   requires:   out_val != NULL; obj and key valid.
+ *   ensures:    parses base-10 uint64_t without overflow into *out_val on 0; -1 otherwise.
+ *   terminates: bounded by child lookup + decimal digit count.
+ *   effects:    writes *out_val on success.
+ */
 int kira_vdf_get_u64(const kira_vdf_node_t *obj, const char *key, uint64_t *out_val) {
     if (!obj || !key || !out_val) {
         return KIRA_VDF_ERR_ARGS;
@@ -535,6 +556,13 @@ int kira_vdf_get_u64(const kira_vdf_node_t *obj, const char *key, uint64_t *out_
     return parse_u64_strict(s, out_val);
 }
 
+/*
+ * Contract: kira_vdf_get_u32
+ *   requires:   out_val != NULL; obj and key valid.
+ *   ensures:    parses base-10 uint32_t without overflow into *out_val on 0; -1 otherwise.
+ *   terminates: bounded by child lookup + decimal digit count.
+ *   effects:    writes *out_val on success.
+ */
 int kira_vdf_get_u32(const kira_vdf_node_t *obj, const char *key, uint32_t *out_val) {
     if (!obj || !key || !out_val) {
         return KIRA_VDF_ERR_ARGS;
@@ -632,6 +660,13 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
     return KIRA_VDF_OK;
 }
 
+/*
+ * Contract: kira_vdf_app_is_installed
+ *   requires:   none (returns 0 if app == NULL).
+ *   ensures:    returns 1 iff appid > 0, installdir non-empty, and state_flags has KIRA_STEAM_STATE_INSTALLED.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 int kira_vdf_app_is_installed(const kira_vdf_appmanifest_t *app) {
     if (!app) {
         return 0;
@@ -740,6 +775,13 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
     return KIRA_VDF_OK;
 }
 
+/*
+ * Contract: kira_vdf_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated error string for err.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_vdf_strerror(int err) {
     switch (err) {
         case KIRA_VDF_OK:            return "ok";

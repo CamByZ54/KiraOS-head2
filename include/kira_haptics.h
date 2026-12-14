@@ -1,5 +1,5 @@
 #ifndef KIRA_HAPTICS_H
-#define KIRA_H
+#define KIRA_HAPTICS_H
 
 #include <stdbool.h>
 #include <stddef.h>

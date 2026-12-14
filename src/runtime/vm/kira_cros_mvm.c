@@ -24,6 +24,12 @@ static bool mvm_is_hugepage_aligned_region(uint64_t base, uint64_t size) {
     return ((base & hp_mask) == 0ULL) && ((size & hp_mask) == 0ULL);
 }
 
+/*
+ * requires: true
+ * ensures:  returns min(a + b, UINT64_MAX) without unsigned wraparound
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     if (a > UINT64_MAX - b) {
         return UINT64_MAX;
@@ -31,13 +37,25 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
     return a + b;
 }
 
+/*
+ * requires: out_len != NULL; path is NUL-terminated or NULL
+ * ensures:  returns KIRA_MVM_OK and sets *out_len < KIRA_MVM_PATH_MAX - 1
+ *           iff path is absolute, non-root, free of control/backslash chars
+ *           and '..' traversal segments; otherwise returns error
+ * terminates: O(min(strlen(path), KIRA_MVM_PATH_MAX))
+ * effects:  writes *out_len on KIRA_MVM_OK
+ */
 static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
+    if (out_len == NULL) {
+        return KIRA_MVM_ERR_INVALID;
+    }
     if (path == NULL || path[0] != '/') {
         return KIRA_MVM_ERR_INVALID_PATH;
     }
 
     size_t len = 0u;
     size_t seg_start = 1u;
+    bool has_non_slash = false;
 
     while (path[len] != '\0') {
         unsigned char c = (unsigned char)path[len];
@@ -46,6 +64,9 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
         }
         if (c < 0x20u || c == 0x7Fu || c == (unsigned char)'\\') {
             return KIRA_MVM_ERR_INVALID_PATH;
+        }
+        if (c != (unsigned char)'/') {
+            has_non_slash = true;
         }
 
         if (c == (unsigned char)'/' && len > 0u) {
@@ -58,8 +79,8 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
         len++;
     }
 
-    /* Reject bare root "/" */
-    if (len <= 1u) {
+    /* Reject bare root "/" and slash-only paths such as "///" */
+    if (len <= 1u || !has_non_slash) {
         return KIRA_MVM_ERR_INVALID_PATH;
     }
 
@@ -75,6 +96,12 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
     return KIRA_MVM_OK;
 }
 
+/*
+ * requires: digest != NULL (KIRA_MVM_DIGEST_LEN bytes)
+ * ensures:  returns true iff all KIRA_MVM_DIGEST_LEN bytes are 0
+ * terminates: O(KIRA_MVM_DIGEST_LEN)
+ * effects:  none (pure)
+ */
 static bool digest_is_all_zero(const uint8_t digest[KIRA_MVM_DIGEST_LEN]) {
     uint8_t acc = 0u;
     for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
@@ -83,6 +110,12 @@ static bool digest_is_all_zero(const uint8_t digest[KIRA_MVM_DIGEST_LEN]) {
     return acc == 0u;
 }
 
+/*
+ * requires: a != NULL && b != NULL (KIRA_MVM_DIGEST_LEN bytes each)
+ * ensures:  constant-time equality check over KIRA_MVM_DIGEST_LEN bytes
+ * terminates: O(KIRA_MVM_DIGEST_LEN)
+ * effects:  none (pure)
+ */
 static bool digest_ct_equal(const uint8_t a[KIRA_MVM_DIGEST_LEN],
                             const uint8_t b[KIRA_MVM_DIGEST_LEN]) {
     uint8_t diff = 0u;
@@ -145,6 +178,7 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     }
 
     if (ctx == NULL || ctx->magic != KIRA_MVM_CTX_MAGIC ||
+        ctx->host_ram_mib < KIRA_MVM_MIN_HOST_RAM_MIB ||
         req == NULL || out_decision == NULL) {
         return KIRA_MVM_ERR_INVALID;
     }
@@ -202,10 +236,11 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
             return KIRA_MVM_ERR_MAX_GUESTS;
         }
         guest->active = 1u;
-    guest->vboot.verified = 0u;
-    guest->vboot.dm_verity_ok = 0u;
         ctx->active_guests++;
     }
+    /* Invalidate any prior vBoot verification whenever slot is (re-)gated */
+    guest->vboot.verified     = 0u;
+    guest->vboot.dm_verity_ok = 0u;
 
     memcpy(guest->rootfs_path, req->rootfs_path, path_len);
     guest->rootfs_path[path_len] = '\0';
@@ -263,7 +298,9 @@ kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
 
     /* Enforce TPM 2.0 NV monotonic anti-rollback floors */
     if (key_ver < vboot->floor_key_ver || kern_ver < vboot->floor_kern_ver) {
-        vboot->rollback_blocks++;
+        if (vboot->rollback_blocks < UINT32_MAX) {
+            vboot->rollback_blocks++;
+        }
         vboot->dm_verity_ok = 0u;
         return KIRA_MVM_ERR_ROLLBACK;
     }
@@ -299,7 +336,9 @@ kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
     if (vboot->tries_remaining == 0u) {
         vboot->slot_index ^= 1u;
         vboot->tries_remaining = reset_tries;
-        vboot->slot_switches++;
+        if (vboot->slot_switches < UINT32_MAX) {
+            vboot->slot_switches++;
+        }
     }
 
     return KIRA_MVM_OK;
@@ -370,6 +409,12 @@ uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon) {
     return target;
 }
 
+/*
+ * requires: true
+ * ensures:  returns 0 iff all microVM policy, vBoot, and balloon checks pass
+ * terminates: O(1)
+ * effects:  stack-local test state only; zero heap, zero static .bss
+ */
 int kira_mvm_selftest(void) {
     kira_mvm_ctx_t ctx;
     kira_mvm_cap_decision_t dec;
@@ -600,9 +645,15 @@ int kira_mvm_selftest(void) {
 }
 
 /*
- * Wave 47 N211 Kira-CrOS-VirtioFS-Sandbox
+ * Kira-CrOS-VirtioFS-Sandbox
  */
 
+/*
+ * requires: map != NULL (or returns -1)
+ * ensures:  returns 0 iff count > 0, host_id != 0, and no uint32_t wraparound
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static int w47_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
     if (map == NULL || map->count == 0u) {
         return -1;
@@ -621,6 +672,12 @@ static int w47_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
     return 0;
 }
 
+/*
+ * requires: seg != NULL when seg_len > 0
+ * ensures:  returns true iff first path segment is etc, sys, dev, proc, or root
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool w47_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) {
     if (seg_len == 3u && (memcmp(seg, "etc", 3u) == 0 ||
                           memcmp(seg, "sys", 3u) == 0 ||
@@ -634,6 +691,13 @@ static bool w47_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) 
     return false;
 }
 
+/*
+ * requires: shared_dir != NULL (256-byte buffer)
+ * ensures:  returns 0 iff NUL-terminated within 256 bytes, absolute, non-root,
+ *           no control/backslash chars, no '..' segments, no forbidden root dir
+ * terminates: O(256)
+ * effects:  none (pure)
+ */
 static int w47_virtiofs_validate_shared_dir(const char shared_dir[256]) {
     if (shared_dir == NULL || shared_dir[0] != '/') {
         return -10;
@@ -730,6 +794,12 @@ int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg) {
     return 0;
 }
 
+/*
+ * requires: true
+ * ensures:  returns 0 iff all virtiofs sandbox validation checks pass
+ * terminates: O(1)
+ * effects:  stack-local test state only; zero heap, zero static .bss
+ */
 int kira_w47_virtiofs_sandbox_selftest(void) {
     kira_w47_virtiofs_cfg_t cfg;
 
@@ -846,10 +916,22 @@ int kira_w47_virtiofs_sandbox_selftest(void) {
 
 #include <errno.h>
 
+/*
+ * requires: true
+ * ensures:  returns true iff vmm != NULL and magic == KIRA_TRAPVMM_MAGIC
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool trapvmm_is_valid_ctx(const kira_trapvmm_t *vmm) {
     return (vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC);
 }
 
+/*
+ * requires: a_base <= a_end and b_base <= b_end
+ * ensures:  returns true iff half-open [a_base, a_end) and [b_base, b_end) overlap
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool trapvmm_ranges_overlap(uint64_t a_base,
                                    uint64_t a_end,
                                    uint64_t b_base,
@@ -857,6 +939,12 @@ static bool trapvmm_ranges_overlap(uint64_t a_base,
     return (a_base < b_end && b_base < a_end);
 }
 
+/*
+ * requires: base <= end
+ * ensures:  returns true iff [base, end) overlaps legacy PIC/PIT/IDE/VGA PIO ports
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool trapvmm_is_legacy_blocked_pio(uint64_t base, uint64_t end) {
     /*
      * Block legacy 8259A PIC, 8254 PIT, legacy IDE, and legacy VGA PIO ports:
@@ -887,6 +975,12 @@ static bool trapvmm_is_legacy_blocked_pio(uint64_t base, uint64_t end) {
     return false;
 }
 
+/*
+ * requires: true
+ * ensures:  returns true iff msr_index is a security-sensitive host MSR
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool trapvmm_is_privileged_msr(uint32_t msr_index) {
     if (msr_index == 0x0000003Au) { /* IA32_FEATURE_CONTROL */
         return true;
@@ -909,6 +1003,12 @@ static bool trapvmm_is_privileged_msr(uint32_t msr_index) {
     return false;
 }
 
+/*
+ * requires: true
+ * ensures:  returns true iff hc_id is in the paravirtualized hypercall allowlist
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 static bool trapvmm_is_allowed_hypercall(uint64_t hc_id) {
     return (hc_id == KIRA_TRAPVMM_HC_YIELD ||
             hc_id == KIRA_TRAPVMM_HC_CLOCK_SYNC ||
@@ -1108,6 +1208,9 @@ int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
             continue;
         }
         if (r->space == (uint32_t)space) {
+            if (r->size == 0u || r->base > UINT64_MAX - r->size) {
+                return -EOVERFLOW;
+            }
             uint64_t r_end = r->base + r->size;
             if (trapvmm_ranges_overlap(base, end, r->base, r_end)) {
                 return -EEXIST;
@@ -1258,7 +1361,8 @@ static int trapvmm_dispatch_mmio_pio(kira_trapvmm_t *vmm,
 
     for (uint32_t i = 0u; i < KIRA_TRAPVMM_MAX_REGIONS; ++i) {
         const kira_trapvmm_region_t *r = &vmm->regions[i];
-        if (r->active == 0u || r->space != (uint32_t)space) {
+        if (r->active == 0u || r->space != (uint32_t)space ||
+            r->size == 0u || r->base > UINT64_MAX - r->size) {
             continue;
         }
         uint64_t r_end = r->base + r->size;
@@ -1283,7 +1387,9 @@ static int trapvmm_dispatch_mmio_pio(kira_trapvmm_t *vmm,
             if ((r->access_mask & KIRA_TRAPVMM_ACCESS_COALESCE) != 0u &&
                 rw == KIRA_TRAPVMM_ACCESS_WRITE) {
                 vmm->stats.coalesced_exits++;
-                vmm->coalesce_pending++;
+                if (vmm->coalesce_pending < UINT32_MAX) {
+                    vmm->coalesce_pending++;
+                }
                 if (vmm->coalesce_watermark > 0u &&
                     vmm->coalesce_pending >= vmm->coalesce_watermark) {
                     vmm->coalesce_pending = 0u;
@@ -1436,6 +1542,12 @@ int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed) {
     return 0;
 }
 
+/*
+ * requires: true
+ * ensures:  returns 0 iff all Tier 1/Tier 2 policy and trap-dispatch checks pass
+ * terminates: O(1)
+ * effects:  stack-local test state only; zero heap, zero static .bss
+ */
 int kira_trapvmm_selftest(void) {
     kira_trapvmm_t vmm;
     kira_trapvmm_dispatch_result_t res;
@@ -1575,6 +1687,12 @@ int8_t kira_mvm_syscall_anomaly_score_i8(uint32_t syscall_nr,
     return (int8_t)score;
 }
 
+/*
+ * requires: true
+ * ensures:  returns 0 iff all seccomp syscall anomaly scorer checks pass
+ * terminates: O(1)
+ * effects:  none (pure)
+ */
 int kira_seccomp_anomaly_selftest(void) {
     /* Baseline active seccomp with clean syscall -> 0 */
     if (kira_mvm_syscall_anomaly_score_i8(1u, 0u, 0u, true) != 0) {

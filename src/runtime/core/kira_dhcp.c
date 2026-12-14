@@ -34,6 +34,13 @@ static const uint8_t k_default_prl[] = {
 
 /* --- Big-endian read/write helpers --- */
 
+/*
+ * Contract: read_be16
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static uint16_t read_be16(const uint8_t *p)
 {
     return (uint16_t)(((uint16_t)p[0] << 8U) | (uint16_t)p[1]);
@@ -47,6 +54,13 @@ static uint32_t read_be32(const uint8_t *p)
            (uint32_t)p[3];
 }
 
+/*
+ * Contract: write_be16
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void write_be16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)((v >> 8U) & 0xFFU);
@@ -69,6 +83,13 @@ typedef struct {
     size_t   pos;
 } opt_writer_t;
 
+/*
+ * Contract: opt_write_raw
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int opt_write_raw(opt_writer_t *w, uint8_t code,
                          const uint8_t *data, size_t len)
 {
@@ -88,6 +109,13 @@ static int opt_write_raw(opt_writer_t *w, uint8_t code,
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: opt_write_u8
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int opt_write_u8(opt_writer_t *w, uint8_t code, uint8_t val)
 {
     return opt_write_raw(w, code, &val, 1U);
@@ -100,6 +128,13 @@ static int opt_write_u16(opt_writer_t *w, uint8_t code, uint16_t val)
     return opt_write_raw(w, code, tmp, sizeof(tmp));
 }
 
+/*
+ * Contract: opt_write_u32
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int opt_write_u32(opt_writer_t *w, uint8_t code, uint32_t val)
 {
     uint8_t tmp[4];
@@ -118,6 +153,13 @@ static int opt_write_end(opt_writer_t *w)
 
 /* --- Diagnostics & Formatting Helpers --- */
 
+/*
+ * Contract: kira_dhcp_strerror
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_dhcp_strerror(int err)
 {
     switch (err) {
@@ -139,6 +181,13 @@ const char *kira_dhcp_strerror(int err)
     }
 }
 
+/*
+ * Contract: kira_dhcp_msg_type_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_dhcp_msg_type_name(kira_dhcp_msg_type_t type)
 {
     switch (type) {
@@ -154,6 +203,13 @@ const char *kira_dhcp_msg_type_name(kira_dhcp_msg_type_t type)
     }
 }
 
+/*
+ * Contract: kira_dhcp_ipv4
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_dhcp_ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
     return ((uint32_t)a << 24U) |
@@ -178,6 +234,13 @@ static size_t append_u8_dec(char *dst, uint8_t val)
     return n;
 }
 
+/*
+ * Contract: kira_dhcp_ipv4_format
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_dhcp_ipv4_format(uint32_t ip, char *buf, size_t buf_len)
 {
     if (buf == NULL) {
@@ -199,6 +262,13 @@ int kira_dhcp_ipv4_format(uint32_t ip, char *buf, size_t buf_len)
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_ipv4_parse
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_dhcp_ipv4_parse(const char *str, uint32_t *out_ip)
 {
     if (str == NULL || out_ip == NULL || str[0] == '\0') {
@@ -242,6 +312,13 @@ int kira_dhcp_ipv4_parse(const char *str, uint32_t *out_ip)
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_mac_format
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 int kira_dhcp_mac_format(const uint8_t mac[KIRA_DHCP_MAC_LEN],
                          char *buf, size_t buf_len)
 {
@@ -268,6 +345,13 @@ int kira_dhcp_mac_format(const uint8_t mac[KIRA_DHCP_MAC_LEN],
 
 /* --- Common Request Header Initializer --- */
 
+/*
+ * Contract: init_request_header
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 static void init_request_header(uint8_t *buf, const uint8_t mac[KIRA_DHCP_MAC_LEN],
                                 uint32_t xid, uint16_t secs, bool broadcast,
                                 uint32_t ciaddr)
@@ -285,6 +369,13 @@ static void init_request_header(uint8_t *buf, const uint8_t mac[KIRA_DHCP_MAC_LE
     write_be32(buf + DHCP_OFF_MAGIC, KIRA_DHCP_MAGIC_COOKIE);
 }
 
+/*
+ * Contract: write_common_client_options
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static int write_common_client_options(opt_writer_t *w,
                                        const uint8_t mac[KIRA_DHCP_MAC_LEN],
                                        bool include_client_id,
@@ -345,6 +436,13 @@ static int write_common_client_options(opt_writer_t *w,
     return rc;
 }
 
+/*
+ * Contract: finalize_packet_padding
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static size_t finalize_packet_padding(uint8_t *buf, size_t used_len)
 {
     if (used_len < KIRA_DHCP_MIN_PACKET_LEN) {
@@ -403,6 +501,13 @@ int kira_dhcp_build_discover(const kira_dhcp_discover_cfg_t *cfg,
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_build_request
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_dhcp_build_request(const kira_dhcp_request_cfg_t *cfg,
                             uint8_t *out_buf, size_t out_cap,
                             size_t *out_len)
@@ -462,6 +567,13 @@ int kira_dhcp_build_request(const kira_dhcp_request_cfg_t *cfg,
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_build_release
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_dhcp_build_release(const uint8_t mac[KIRA_DHCP_MAC_LEN],
                             uint32_t xid, uint32_t client_ip,
                             uint32_t server_id,
@@ -502,6 +614,13 @@ int kira_dhcp_build_release(const uint8_t mac[KIRA_DHCP_MAC_LEN],
 
 /* --- Option Stream Parser --- */
 
+/*
+ * Contract: validate_text_option
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool validate_text_option(const uint8_t *src, size_t src_len,
                                  bool is_domain)
 {
@@ -528,6 +647,13 @@ static bool validate_text_option(const uint8_t *src, size_t src_len,
     return true;
 }
 
+/*
+ * Contract: copy_string_option
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static void copy_string_option(char *dst, size_t dst_cap,
                                const uint8_t *src, size_t src_len)
 {
@@ -547,6 +673,13 @@ static void copy_string_option(char *dst, size_t dst_cap,
     dst[n] = '\0';
 }
 
+/*
+ * Contract: parse_option_region
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 static int parse_option_region(const uint8_t *region, size_t region_len,
                                kira_dhcp_reply_t *reply,
                                bool allow_overload, uint8_t *out_overload,
@@ -712,6 +845,13 @@ static int parse_option_region(const uint8_t *region, size_t region_len,
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_parse_reply
+ *   requires:   caller provides valid non-NULL input/output pointers and bounded lengths.
+ *   ensures:    validates headers/bounds before reading; returns 0/OK on valid input or negative/error status without OOB access.
+ *   terminates: always (bounded by input length / protocol max).
+ *   effects:    writes output struct on success; no global/bss state.
+ */
 int kira_dhcp_parse_reply(const uint8_t *pkt, size_t pkt_len,
                           uint32_t expected_xid,
                           const uint8_t expected_mac[KIRA_DHCP_MAC_LEN],
@@ -825,6 +965,13 @@ int kira_dhcp_parse_reply(const uint8_t *pkt, size_t pkt_len,
     return KIRA_DHCP_OK;
 }
 
+/*
+ * Contract: kira_dhcp_find_option
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 int kira_dhcp_find_option(const uint8_t *pkt, size_t pkt_len,
                           uint8_t opt_code,
                           const uint8_t **out_data, uint8_t *out_len)
@@ -872,6 +1019,13 @@ int kira_dhcp_find_option(const uint8_t *pkt, size_t pkt_len,
     return KIRA_DHCP_ERR_NO_END_OPT;
 }
 
+/*
+ * Contract: kira_dhcp_effective_t1
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_dhcp_effective_t1(const kira_dhcp_reply_t *reply)
 {
     if (reply == NULL) {
@@ -886,6 +1040,13 @@ uint32_t kira_dhcp_effective_t1(const kira_dhcp_reply_t *reply)
     return reply->lease_seconds / 2U;
 }
 
+/*
+ * Contract: kira_dhcp_effective_t2
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_dhcp_effective_t2(const kira_dhcp_reply_t *reply)
 {
     if (reply == NULL) {

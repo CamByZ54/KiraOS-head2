@@ -100,6 +100,15 @@ static void kira_fb_pc_history_push(kira_fb_unwind_ctx_t *ctx, uint64_t pc) {
     }
 }
 
+/*
+ * Contract: kira_fb_table_register
+ *   requires:   seqlock, count, entries, entry non-NULL; capacity > 0; sealed == 0.
+ *   ensures:    inserts validated entry in sorted text_start order with no range overlap,
+ *               updating *count and seqlock; returns KIRA_FB_ERR_INVALID on malformed entry
+ *               or corrupted count > capacity.
+ *   terminates: always, in at most 2 * capacity iterations.
+ *   effects:    mutates *seqlock, *count, and entries[0 .. *count].
+ */
 static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
                                             uint32_t *count,
                                             uint32_t capacity,
@@ -133,7 +142,10 @@ static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
         return KIRA_FB_ERR_INVALID;
     }
     cur_count = *count;
-    if (cur_count >= capacity) {
+    if (cur_count > capacity) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (cur_count == capacity) {
         return KIRA_FB_ERR_FULL;
     }
 
@@ -169,6 +181,13 @@ static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
     return KIRA_FB_OK;
 }
 
+/*
+ * Contract: kira_fb_table_seal
+ *   requires:   seqlock != NULL, sealed != NULL.
+ *   ensures:    sets *sealed = 1 under seqlock protection and returns KIRA_FB_OK.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates *seqlock and *sealed.
+ */
 static kira_fb_err_t kira_fb_table_seal(kira_fb_atomic_u64_t *seqlock, uint32_t *sealed) {
     uint64_t seq;
 
@@ -189,6 +208,16 @@ static kira_fb_err_t kira_fb_table_seal(kira_fb_atomic_u64_t *seqlock, uint32_t 
     return KIRA_FB_OK;
 }
 
+/*
+ * Contract: kira_fb_table_lookup
+ *   requires:   seqlock, entries, out_entry non-NULL; pc != 0ULL; capacity > 0.
+ *   ensures:    performs lock-free seqlock binary search over entries[0 .. count-1];
+ *               returns KIRA_FB_OK with *out_entry populated on match, KIRA_FB_ERR_NOT_FOUND
+ *               if absent, KIRA_FB_ERR_CONTENDED on retry exhaustion, or KIRA_FB_ERR_INVALID
+ *               on malformed header/entry.
+ *   terminates: always, in at most KIRA_FB_SEQLOCK_MAX_RETRIES * log2(capacity + 1) steps.
+ *   effects:    mutates *out_entry only on KIRA_FB_OK.
+ */
 static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
                                           uint32_t count,
                                           uint32_t capacity,
@@ -208,6 +237,7 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
         uint32_t lo;
         uint32_t hi;
         bool found = false;
+        bool malformed = false;
         kira_fb_unwind_entry_t candidate;
 
         if ((s1 & 1ULL) != 0ULL) {
@@ -217,7 +247,8 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
         memset(&candidate, 0, sizeof(candidate));
         n = count;
         if (n > capacity) {
-            n = capacity;
+            malformed = true;
+            n = 0u;
         }
 
         lo = 0u;
@@ -227,6 +258,7 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
             uint64_t start = entries[mid].text_start;
             uint64_t end = entries[mid].text_end;
             if (start == 0ULL || start >= end) {
+                malformed = true;
                 break;
             }
             if (pc < start) {
@@ -243,6 +275,9 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
         atomic_thread_fence(memory_order_acquire);
         s2 = atomic_load_explicit(seqlock, memory_order_relaxed);
         if (s1 == s2) {
+            if (malformed) {
+                return KIRA_FB_ERR_INVALID;
+            }
             if (found) {
                 *out_entry = candidate;
                 return KIRA_FB_OK;
@@ -360,6 +395,13 @@ kira_fb_err_t kira_fb_arena_view_init(kira_fb_arena_view_t *view,
     return KIRA_FB_OK;
 }
 
+/*
+ * Contract: kira_fb_arena_view_register
+ *   requires:   view != NULL, entry != NULL.
+ *   ensures:    registers entry in view->entries in sorted non-overlapping order under seqlock.
+ *   terminates: always, in at most 2 * view->capacity iterations.
+ *   effects:    mutates *view and view->entries on KIRA_FB_OK.
+ */
 kira_fb_err_t kira_fb_arena_view_register(kira_fb_arena_view_t *view,
                                           const kira_fb_unwind_entry_t *entry) {
     if (view == NULL) {
@@ -370,6 +412,13 @@ kira_fb_err_t kira_fb_arena_view_register(kira_fb_arena_view_t *view,
                                   view->entries, entry);
 }
 
+/*
+ * Contract: kira_fb_arena_view_seal
+ *   requires:   view != NULL.
+ *   ensures:    marks view->sealed = 1 under seqlock protection and returns KIRA_FB_OK.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates view->seqlock and view->sealed.
+ */
 kira_fb_err_t kira_fb_arena_view_seal(kira_fb_arena_view_t *view) {
     if (view == NULL) {
         return KIRA_FB_ERR_INVALID;
@@ -377,6 +426,13 @@ kira_fb_err_t kira_fb_arena_view_seal(kira_fb_arena_view_t *view) {
     return kira_fb_table_seal(&view->seqlock, &view->sealed);
 }
 
+/*
+ * Contract: kira_fb_arena_view_lookup
+ *   requires:   view != NULL, out_entry != NULL, pc != 0ULL.
+ *   ensures:    performs lock-free seqlock binary search over view->entries.
+ *   terminates: always, in at most KIRA_FB_SEQLOCK_MAX_RETRIES * log2(view->capacity + 1) steps.
+ *   effects:    mutates *out_entry only on KIRA_FB_OK.
+ */
 kira_fb_err_t kira_fb_arena_view_lookup(const kira_fb_arena_view_t *view,
                                         uint64_t pc,
                                         kira_fb_unwind_entry_t *out_entry) {
@@ -563,6 +619,9 @@ kira_fb_err_t kira_fb_prepare_user_dispatch(const kira_fb_user_dispatch_req_t *r
     }
 
     if (req->fault_rec != NULL) {
+        if (req->fault_rec->posix_sig <= 0) {
+            return KIRA_FB_ERR_INVALID;
+        }
         if ((req->fault_rec->fault_flags & KIRA_FB_FAULT_FLAG_FATAL) != 0u ||
             req->fault_rec->ntstatus == KIRA_FB_NTSTATUS_NONCONTINUABLE) {
             return KIRA_FB_ERR_UNSUPPORTED;
@@ -685,6 +744,15 @@ kira_fb_err_t kira_fb_unwind_ctx_set_sehop(kira_fb_unwind_ctx_t *ctx,
     return KIRA_FB_OK;
 }
 
+/*
+ * Contract: kira_fb_step_unwind_impl
+ *   requires:   seqlock, entries, ctx, step non-NULL; capacity > 0.
+ *   ensures:    verifies ctx->flags, ctx->current_pc != 0, nested/depth caps, stack bounds,
+ *               monotonic SP, PC cycle detection, table lookup, SEHOP, and shadow stack.
+ *               Mutates *ctx and *out_entry only on KIRA_FB_OK.
+ *   terminates: always, bounded by kira_fb_pc_seen and kira_fb_table_lookup.
+ *   effects:    mutates *ctx and optional *out_entry only on KIRA_FB_OK.
+ */
 static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqlock,
                                                uint32_t count,
                                                uint32_t capacity,
@@ -703,7 +771,9 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
         ctx == NULL || step == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u) {
+    if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u ||
+        (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u ||
+        ctx->current_pc == 0ULL) {
         return KIRA_FB_ERR_INVALID;
     }
 
@@ -836,6 +906,13 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
                                     ctx, step, out_entry);
 }
 
+/*
+ * Contract: kira_fb_step_unwind_view
+ *   requires:   view != NULL, ctx != NULL, step != NULL.
+ *   ensures:    executes fail-closed unwind step verification against external view->entries.
+ *   terminates: always, bounded by kira_fb_pc_seen and kira_fb_table_lookup.
+ *   effects:    mutates *ctx and optional *out_entry only on KIRA_FB_OK.
+ */
 kira_fb_err_t kira_fb_step_unwind_view(const kira_fb_arena_view_t *view,
                                        kira_fb_unwind_ctx_t *ctx,
                                        const kira_fb_step_in_t *step,
@@ -866,7 +943,9 @@ int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
     int32_t score = 0;
     bool end_of_chain = (step->step_flags & KIRA_FB_STEP_FLAG_END_OF_CHAIN) != 0u;
 
-    if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u) {
+    if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u ||
+        (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u ||
+        ctx->current_pc == 0ULL) {
         score += 64;
     }
     if (ctx->nested_faults > KIRA_FB_MAX_NESTED_FAULTS) {
@@ -937,6 +1016,14 @@ int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
     return (int8_t)score;
 }
 
+/*
+ * Contract: kira_fb_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff external arena view (> 64 entries), continuable SIGSYS,
+ *               SUD exclusion/dispatch probe, and INT8 unwind scorer checks pass.
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
+ */
 int kira_fb_layer3_selftest(void) {
     kira_fb_unwind_entry_t ext_entries[128];
     kira_fb_arena_view_t view;
@@ -1064,6 +1151,14 @@ int kira_fb_layer3_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_fb_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all arena, signal mapping, unwind verifier, SEHOP,
+ *               shadow-stack, depth limit, and external view checks pass.
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
+ */
 int kira_fb_selftest(void) {
     kira_fb_arena_t arena;
     kira_fb_unwind_entry_t e_macho;

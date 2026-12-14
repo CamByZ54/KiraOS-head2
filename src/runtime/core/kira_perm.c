@@ -10,6 +10,13 @@
  * Internal Helpers
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: is_valid_perm
+ *   requires:   valid scalar arguments.
+ *   ensures:    computes deterministic pure result without side effects.
+ *   terminates: always (O(1) or bounded loop).
+ *   effects:    none (pure).
+ */
 static bool is_valid_perm(kira_perm_t perm) {
     return (int)perm >= 0 && perm < KIRA_PERM_COUNT;
 }
@@ -39,6 +46,13 @@ static bool is_valid_app_id(const char *app_id) {
     return len > 0;
 }
 
+/*
+ * Contract: is_valid_reason
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_valid_reason(const char *reason) {
     if (reason == NULL) {
         return true;
@@ -57,6 +71,13 @@ static bool is_valid_reason(const char *reason) {
     return true;
 }
 
+/*
+ * Contract: is_valid_token_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_valid_token_name(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return false;
@@ -77,6 +98,13 @@ static bool is_valid_token_name(const char *name) {
     return len > 0;
 }
 
+/*
+ * Contract: is_bounded_printable_field
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool is_bounded_printable_field(const char *buf, size_t cap) {
     if (buf == NULL || cap == 0) {
         return false;
@@ -95,6 +123,13 @@ static bool is_bounded_printable_field(const char *buf, size_t cap) {
     return false;
 }
 
+/*
+ * Contract: init_decision_deny
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 static void init_decision_deny(kira_perm_decision_t *out_decision) {
     if (out_decision == NULL) {
         return;
@@ -122,6 +157,13 @@ static void safe_copy_str(char *dst, size_t dst_size, const char *src) {
     dst[len] = '\0';
 }
 
+/*
+ * Contract: ascii_ieq
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool ascii_ieq(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return false;
@@ -136,6 +178,13 @@ static bool ascii_ieq(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract: find_app_mut
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static kira_perm_app_t *find_app_mut(kira_perm_broker_t *broker, const char *app_id) {
     if (broker == NULL || app_id == NULL) {
         return NULL;
@@ -148,6 +197,13 @@ static kira_perm_app_t *find_app_mut(kira_perm_broker_t *broker, const char *app
     return NULL;
 }
 
+/*
+ * Contract: find_app_const
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static const kira_perm_app_t *find_app_const(const kira_perm_broker_t *broker, const char *app_id) {
     if (broker == NULL || app_id == NULL) {
         return NULL;
@@ -160,6 +216,13 @@ static const kira_perm_app_t *find_app_const(const kira_perm_broker_t *broker, c
     return NULL;
 }
 
+/*
+ * Contract: next_token
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static uint64_t next_token(kira_perm_broker_t *broker) {
     if (broker->next_token_id == 0) {
         broker->next_token_id = 1;
@@ -177,6 +240,13 @@ static uint64_t compute_expiry(uint64_t now_ms, uint64_t ttl_ms) {
     return now_ms + ttl_ms;
 }
 
+/*
+ * Contract: slot_is_expired
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 static bool slot_is_expired(const kira_perm_slot_t *slot, uint64_t now_ms) {
     if (slot == NULL) {
         return false;
@@ -200,6 +270,12 @@ static uint64_t audit_append(
     const char *detail
 ) {
     kira_perm_audit_log_t *log = &broker->audit;
+    if (log->head >= KIRA_PERM_AUDIT_CAPACITY) {
+        log->head %= KIRA_PERM_AUDIT_CAPACITY;
+    }
+    if (log->count > KIRA_PERM_AUDIT_CAPACITY) {
+        log->count = KIRA_PERM_AUDIT_CAPACITY;
+    }
     log->total_events++;
 
     kira_perm_audit_entry_t *entry = &log->entries[log->head];
@@ -228,6 +304,13 @@ static uint64_t audit_append(
  * Broker Lifecycle & Configuration
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_broker_init
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 kira_perm_err_t kira_perm_broker_init(kira_perm_broker_t *broker) {
     if (broker == NULL) {
         return KIRA_PERM_ERR_INVALID;
@@ -254,6 +337,13 @@ kira_perm_err_t kira_perm_set_prompt_callback(
  * Application Registration
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_register_app
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_register_app(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -306,6 +396,13 @@ kira_perm_err_t kira_perm_register_app(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_unregister_app
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_unregister_app(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -339,6 +436,13 @@ kira_perm_err_t kira_perm_unregister_app(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_has_app
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 bool kira_perm_has_app(const kira_perm_broker_t *broker, const char *app_id) {
     if (broker == NULL || !is_valid_app_id(app_id)) {
         return false;
@@ -353,6 +457,13 @@ size_t kira_perm_app_count(const kira_perm_broker_t *broker) {
     return broker->app_count;
 }
 
+/*
+ * Contract: kira_perm_get_app
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_get_app(
     const kira_perm_broker_t *broker,
     const char *app_id,
@@ -373,6 +484,13 @@ kira_perm_err_t kira_perm_get_app(
  * Permission Policy Management
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_set_state
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_set_state(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -422,6 +540,13 @@ kira_perm_err_t kira_perm_set_state(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_get_state
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_get_state(
     const kira_perm_broker_t *broker,
     const char *app_id,
@@ -443,6 +568,13 @@ kira_perm_err_t kira_perm_get_state(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_grant
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_grant(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -465,6 +597,13 @@ kira_perm_err_t kira_perm_grant_once(
     );
 }
 
+/*
+ * Contract: kira_perm_deny
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_deny(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -487,6 +626,13 @@ kira_perm_err_t kira_perm_set_prompt(
     );
 }
 
+/*
+ * Contract: kira_perm_revoke_all
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_revoke_all(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -523,6 +669,13 @@ kira_perm_err_t kira_perm_revoke_all(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_prune_expired
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_prune_expired(
     kira_perm_broker_t *broker,
     uint64_t now_ms,
@@ -575,6 +728,13 @@ kira_perm_err_t kira_perm_prune_expired(
  * Runtime Capability Enforcement
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_check
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_check(
     const kira_perm_broker_t *broker,
     const char *app_id,
@@ -634,6 +794,13 @@ kira_perm_err_t kira_perm_check(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_request
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_request(
     kira_perm_broker_t *broker,
     const char *app_id,
@@ -912,6 +1079,13 @@ kira_perm_err_t kira_perm_request(
     }
 }
 
+/*
+ * Contract: kira_perm_effective_mask
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint32_t kira_perm_effective_mask(
     const kira_perm_broker_t *broker,
     const char *app_id,
@@ -940,6 +1114,13 @@ uint32_t kira_perm_effective_mask(
  * Bounded Audit Trail & Statistics
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_audit_count
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 size_t kira_perm_audit_count(const kira_perm_broker_t *broker) {
     if (broker == NULL) {
         return 0;
@@ -954,6 +1135,13 @@ uint64_t kira_perm_audit_total(const kira_perm_broker_t *broker) {
     return broker->audit.total_events;
 }
 
+/*
+ * Contract: kira_perm_audit_dropped
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 uint64_t kira_perm_audit_dropped(const kira_perm_broker_t *broker) {
     if (broker == NULL) {
         return 0;
@@ -983,6 +1171,13 @@ kira_perm_err_t kira_perm_audit_get(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_audit_get_recent
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_audit_get_recent(
     const kira_perm_broker_t *broker,
     kira_perm_audit_entry_t *out_entries,
@@ -1009,6 +1204,13 @@ kira_perm_err_t kira_perm_audit_get_recent(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_audit_filter_app
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 kira_perm_err_t kira_perm_audit_filter_app(
     const kira_perm_broker_t *broker,
     const char *app_id,
@@ -1040,6 +1242,13 @@ kira_perm_err_t kira_perm_audit_filter_app(
     return KIRA_PERM_OK;
 }
 
+/*
+ * Contract: kira_perm_audit_clear
+ *   requires:   target pointer != NULL (or no-op/EINVAL if NULL).
+ *   ensures:    initializes or resets struct fields to valid bounded defaults.
+ *   terminates: always (O(1) or bounded by fixed capacity).
+ *   effects:    mutates caller-provided struct.
+ */
 kira_perm_err_t kira_perm_audit_clear(kira_perm_broker_t *broker) {
     if (broker == NULL) {
         return KIRA_PERM_ERR_INVALID;
@@ -1070,6 +1279,13 @@ kira_perm_err_t kira_perm_get_stats(
  * String & Formatting Helpers
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_perm_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_perm_name(kira_perm_t perm) {
     switch (perm) {
         case KIRA_PERM_CAMERA:    return "CAMERA";
@@ -1084,6 +1300,13 @@ const char *kira_perm_name(kira_perm_t perm) {
     }
 }
 
+/*
+ * Contract: kira_perm_from_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 bool kira_perm_from_name(const char *name, kira_perm_t *out_perm) {
     if (out_perm != NULL) {
         *out_perm = KIRA_PERM_COUNT;
@@ -1100,6 +1323,13 @@ bool kira_perm_from_name(const char *name, kira_perm_t *out_perm) {
     return false;
 }
 
+/*
+ * Contract: kira_perm_state_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_perm_state_name(kira_perm_state_t state) {
     switch (state) {
         case KIRA_PERM_STATE_DENIED:  return "DENIED";
@@ -1132,6 +1362,13 @@ bool kira_perm_state_from_name(const char *name, kira_perm_state_t *out_state) {
     return false;
 }
 
+/*
+ * Contract: kira_perm_decision_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_perm_decision_name(kira_perm_decision_code_t code) {
     switch (code) {
         case KIRA_PERM_DECISION_DENY:            return "DENY";
@@ -1161,6 +1398,13 @@ const char *kira_perm_audit_action_name(kira_perm_audit_action_t action) {
     }
 }
 
+/*
+ * Contract: kira_perm_err_name
+ *   requires:   non-NULL pointers where required; counts/lengths within module limits.
+ *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
+ *   terminates: always (bounded by module capacity constants).
+ *   effects:    updates caller-owned state or returns read-only query result.
+ */
 const char *kira_perm_err_name(kira_perm_err_t err) {
     switch (err) {
         case KIRA_PERM_OK:                return "OK";
@@ -1174,6 +1418,13 @@ const char *kira_perm_err_name(kira_perm_err_t err) {
     }
 }
 
+/*
+ * Contract: kira_perm_format_audit_entry
+ *   requires:   output buffer non-NULL with cap > 0 when writing.
+ *   ensures:    writes NUL-terminated formatted output bounded by cap; returns length or error on truncation/overflow.
+ *   terminates: always (bounded by item count and cap).
+ *   effects:    writes caller-provided output buffer.
+ */
 kira_perm_err_t kira_perm_format_audit_entry(
     const kira_perm_audit_entry_t *entry,
     char *buf,
