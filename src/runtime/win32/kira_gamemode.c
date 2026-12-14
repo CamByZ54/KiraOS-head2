@@ -99,6 +99,13 @@ void kira_gm_reset(kira_gm_manager_t *mgr) {
     memset(mgr, 0, sizeof(*mgr));
 }
 
+/*
+ * Contract: kira_gm_register_pid
+ *   requires:   mgr != NULL and pid > 1.
+ *   ensures:    registers unique PID up to KIRA_GM_MAX_CLIENTS and updates active state.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
+ *   effects:    mutates *mgr only.
+ */
 int kira_gm_register_pid(kira_gm_manager_t *mgr,
                          int32_t pid,
                          const char *app_name,
@@ -236,6 +243,13 @@ uint16_t kira_gm_ioprio_encode(kira_gm_ioprio_class_t cls, uint8_t level) {
     return (uint16_t)((c << 13) | l);
 }
 
+/*
+ * Contract: kira_gm_compute_plan
+ *   requires:   topo != NULL, out_plan != NULL, and 1 <= topo->total_cores <= KIRA_GM_MAX_CORES.
+ *   ensures:    synthesizes deterministic CPU/IO/GPU/compositor plan for active or idle state.
+ *   terminates: constant time (bounded by KIRA_GM_MAX_CORES).
+ *   effects:    writes *out_plan only.
+ */
 int kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
                          bool active,
                          kira_gm_plan_t *out_plan) {
@@ -817,6 +831,13 @@ bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx) {
 
 /* --- RFC-W25-T3 shader-cache & launch-env policy helpers --- */
 
+/*
+ * Contract: kira_gamemode_validate_shader_cache
+ *   requires:   dir != NULL and max_gb in [KIRA_GM_SHADER_CACHE_MIN_GB, KIRA_GM_SHADER_CACHE_MAX_GB].
+ *   ensures:    rejects relative paths, control/DEL bytes, oversized paths, '..', and /tmp segments.
+ *   terminates: bounded by 4096 characters.
+ *   effects:    none (read-only validation).
+ */
 int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb) {
     if (dir == NULL || dir[0] != '/' || dir[1] == '\0') {
         return KIRA_GM_ERR_INVALID;
@@ -890,6 +911,13 @@ void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns) {
     s->frames_reported = 0u;
 }
 
+/*
+ * Contract: kira_gm_adpf_report_frame
+ *   requires:   s != NULL.
+ *   ensures:    updates uclamp_min/uclamp_max within [0, KIRA_GM_UCLAMP_MAX] without overflow.
+ *   terminates: constant time.
+ *   effects:    mutates *s only.
+ */
 int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
                               uint64_t actual_ns,
                               bool thermal_throttled) {
@@ -909,13 +937,17 @@ int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
     s->uclamp_max = KIRA_GM_UCLAMP_MAX;
 
     if (s->target_ns > 0u) {
-        if ((unsigned __int128)actual_ns * 100U > (unsigned __int128)s->target_ns * 85U) {
+        uint64_t q = s->target_ns / 20ULL;
+        uint64_t r = s->target_ns % 20ULL;
+        uint64_t thresh_hi = q * 17ULL + (r * 17ULL) / 20ULL;
+        uint64_t thresh_lo = q * 11ULL + (r * 11ULL + 19ULL) / 20ULL;
+        if (actual_ns > thresh_hi) {
             if (s->uclamp_min >= 768u - 64u) {
                 s->uclamp_min = 768u;
             } else {
                 s->uclamp_min += 64u;
             }
-        } else if ((unsigned __int128)actual_ns * 100U < (unsigned __int128)s->target_ns * 55U) {
+        } else if (actual_ns < thresh_lo) {
             if (s->uclamp_min > 32u) {
                 s->uclamp_min -= 32u;
             } else {
@@ -927,6 +959,13 @@ int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_apply_uclamp
+ *   requires:   pid >= 0, pid != 1, uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   ensures:    applies sched_setattr uclamp or returns 1 on unprivileged/unsupported kernels.
+ *   terminates: constant time.
+ *   effects:    invokes SYS_sched_setattr for target pid.
+ */
 int kira_gm_apply_uclamp(pid_t pid, uint32_t uclamp_min, uint32_t uclamp_max) {
     if (pid < 0 || pid == 1 || uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
         return -EINVAL;

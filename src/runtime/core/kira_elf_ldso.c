@@ -77,6 +77,17 @@ static void kira_ldso_audit_path_list(const char *path_list,
     }
 }
 
+/*
+ * Audit DT_RUNPATH / DT_RPATH strings for security hazards (empty, relative, $ORIGIN).
+ *
+ * Contract:
+ *   requires:   out == NULL || out is writable; dt_runpath/dt_rpath == NULL || NUL-terminated.
+ *   ensures:    Returns KIRA_LDSO_ERR_ARGS if out == NULL; otherwise populates *out
+ *               and sets out->safe iff no RPATH, empty segment, relative path, or
+ *               untrusted $ORIGIN under AT_SECURE is present.
+ *   terminates: Always terminates in O(strlen(dt_rpath) + strlen(dt_runpath)) time.
+ *   effects:    Mutates only *out; no allocation or I/O.
+ */
 int kira_ldso_audit_runpath(const char *dt_runpath,
                             const char *dt_rpath,
                             bool is_secure,
@@ -109,7 +120,7 @@ static int kira_ldso_copy_str(char *dst, size_t dst_cap, const char *src) {
         return KIRA_LDSO_ERR_ARGS;
     }
     size_t len = strlen(src);
-    if (len + 1U > dst_cap) {
+    if (len >= dst_cap) {
         return KIRA_LDSO_ERR_OVERFLOW;
     }
     memcpy(dst, src, len + 1U);
@@ -126,9 +137,8 @@ static int kira_ldso_join_path(const char *dir,
     size_t dir_len = strlen(dir);
     size_t name_len = strlen(name);
     bool need_slash = (dir_len > 0 && dir[dir_len - 1U] != '/');
-    size_t total = dir_len + (need_slash ? 1U : 0U) + name_len;
-
-    if (total + 1U > out_cap) {
+    size_t slash_sz = need_slash ? 1U : 0U;
+    if (dir_len >= out_cap || slash_sz >= out_cap - dir_len || name_len >= out_cap - dir_len - slash_sz) {
         return KIRA_LDSO_ERR_OVERFLOW;
     }
 
@@ -148,6 +158,16 @@ static int kira_ldso_join_path(const char *dir,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Extract directory component of a POSIX path into out_buf.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; out_buf == NULL || writable for out_cap.
+ *   ensures:    Writes NUL-terminated dirname to out_buf on KIRA_LDSO_OK; returns
+ *               KIRA_LDSO_ERR_ARGS or KIRA_LDSO_ERR_OVERFLOW on invalid args/capacity.
+ *   terminates: Always terminates in O(strlen(path)) time.
+ *   effects:    Mutates only out_buf[0..out_cap-1].
+ */
 int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap) {
     if (!path || !out_buf || out_cap == 0) {
         return KIRA_LDSO_ERR_ARGS;
@@ -179,7 +199,7 @@ int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap) {
         dir_len--;
     }
 
-    if (dir_len + 1U > out_cap) {
+    if (dir_len >= out_cap) {
         return KIRA_LDSO_ERR_OVERFLOW;
     }
     memcpy(out_buf, path, dir_len);
@@ -187,6 +207,15 @@ int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap) {
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Expand $ORIGIN and ${ORIGIN} tokens in pattern using origin_dir.
+ *
+ * Contract:
+ *   requires:   pattern/origin_dir == NULL || NUL-terminated; out_buf writable for out_cap.
+ *   ensures:    Expands tokens into out_buf without overflow on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(strlen(pattern) * strlen(origin_dir)) bounded time.
+ *   effects:    Mutates only out_buf[0..out_cap-1].
+ */
 int kira_ldso_expand_origin(const char *pattern,
                             const char *origin_dir,
                             char *out_buf,
@@ -215,7 +244,7 @@ int kira_ldso_expand_origin(const char *pattern,
         }
 
         if (matched) {
-            if (out_pos + origin_len + 1U > out_cap) {
+            if (out_pos >= out_cap || origin_len >= out_cap - out_pos) {
                 return KIRA_LDSO_ERR_OVERFLOW;
             }
             if (origin_len > 0) {
@@ -224,7 +253,7 @@ int kira_ldso_expand_origin(const char *pattern,
             }
             i += token_len;
         } else {
-            if (out_pos + 2U > out_cap) {
+            if (out_pos >= out_cap || (out_cap - out_pos) < 2U) {
                 return KIRA_LDSO_ERR_OVERFLOW;
             }
             out_buf[out_pos++] = pattern[i++];
@@ -253,7 +282,7 @@ static int kira_ldso_append_colon_paths(const char *colon_list,
             if (out_list->count >= KIRA_LDSO_MAX_SEARCH_DIRS) {
                 return KIRA_LDSO_ERR_TOO_MANY;
             }
-            if (seg_len + 1U > KIRA_LDSO_MAX_PATH_LEN) {
+            if (seg_len >= KIRA_LDSO_MAX_PATH_LEN) {
                 return KIRA_LDSO_ERR_OVERFLOW;
             }
 
@@ -285,6 +314,16 @@ static int kira_ldso_append_colon_paths(const char *colon_list,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Construct ordered ELF shared-library search path list (RUNPATH, LD_LIBRARY_PATH, default).
+ *
+ * Contract:
+ *   requires:   out_list == NULL || writable; string args == NULL || NUL-terminated.
+ *   ensures:    Enforces AT_SECURE rules (ignores LD_LIBRARY_PATH, restricts $ORIGIN);
+ *               populates out_list without exceeding KIRA_LDSO_MAX_SEARCH_DIRS.
+ *   terminates: Always terminates in O(total_path_len) time.
+ *   effects:    Mutates only *out_list.
+ */
 int kira_ldso_build_search_paths(const char *dt_runpath,
                                  const char *ld_library_path,
                                  const char *origin_dir,
@@ -332,6 +371,16 @@ int kira_ldso_build_search_paths(const char *dt_runpath,
     return rc;
 }
 
+/*
+ * Resolve a DT_NEEDED soname using search paths and caller-supplied probe callback.
+ *
+ * Contract:
+ *   requires:   soname/out_res/probe valid; string args == NULL || NUL-terminated.
+ *   ensures:    Rejects '..' traversal segments in direct paths; returns KIRA_LDSO_OK
+ *               with *out_res populated on first match, else KIRA_LDSO_ERR_*.
+ *   terminates: Always terminates in O(KIRA_LDSO_MAX_SEARCH_DIRS) probe calls.
+ *   effects:    Invokes probe() callback and mutates *out_res.
+ */
 int kira_ldso_resolve_soname(const char *soname,
                              const char *dt_runpath,
                              const char *ld_library_path,
@@ -348,6 +397,15 @@ int kira_ldso_resolve_soname(const char *soname,
 
     /* If soname contains '/', probe directly (expanding $ORIGIN if origin_dir provided) */
     if (strchr(soname, '/') != NULL) {
+        const char *sp = soname;
+        while (*sp != '\0') {
+            while (*sp == '/') sp++;
+            const char *seg = sp;
+            while (*sp != '\0' && *sp != '/') sp++;
+            if ((size_t)(sp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+                return KIRA_LDSO_ERR_ARGS;
+            }
+        }
         char direct[KIRA_LDSO_MAX_PATH_LEN];
         int rc;
         if (origin_dir != NULL) {
@@ -405,6 +463,15 @@ int kira_ldso_resolve_soname(const char *soname,
     return KIRA_LDSO_ERR_NOT_FOUND;
 }
 
+/*
+ * Initialize an empty dynamic-linker DSO dependency graph.
+ *
+ * Contract:
+ *   requires:   graph == NULL || graph is writable.
+ *   ensures:    Zeroes *graph and sets root_index = -1 when graph != NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *graph.
+ */
 void kira_ldso_graph_init(kira_ldso_graph_t *graph) {
     if (!graph) {
         return;
@@ -413,6 +480,15 @@ void kira_ldso_graph_init(kira_ldso_graph_t *graph) {
     graph->root_index = -1;
 }
 
+/*
+ * Find a DSO index in graph by exact SONAME match.
+ *
+ * Contract:
+ *   requires:   graph == NULL || readable; soname == NULL || NUL-terminated.
+ *   ensures:    Returns index in [0..graph->dso_count-1] on match, else -1.
+ *   terminates: Always terminates in O(dso_count) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname) {
     if (!graph || !soname || soname[0] == '\0') {
         return -1;
@@ -425,6 +501,15 @@ int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname)
     return -1;
 }
 
+/*
+ * Add a DSO node to the dependency graph.
+ *
+ * Contract:
+ *   requires:   graph writable; soname NUL-terminated; out_index == NULL || writable.
+ *   ensures:    Rejects duplicates and capacity overflow; appends DSO and sets *out_index.
+ *   terminates: Always terminates in O(dso_count) time.
+ *   effects:    Mutates *graph and optional *out_index.
+ */
 int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
                             const char *soname,
                             const char *resolved_path,
@@ -475,6 +560,15 @@ int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Record a DT_NEEDED edge on an existing DSO node in graph.
+ *
+ * Contract:
+ *   requires:   graph writable; needed_soname == NULL || NUL-terminated.
+ *   ensures:    Validates dso_idx and capacity, then appends needed_soname.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates graph->dsos[dso_idx].
+ */
 int kira_ldso_graph_add_needed(kira_ldso_graph_t *graph,
                                int dso_idx,
                                const char *needed_soname) {
@@ -500,6 +594,15 @@ int kira_ldso_graph_add_needed(kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Register a defined symbol on an existing DSO node in graph.
+ *
+ * Contract:
+ *   requires:   graph writable; name == NULL || NUL-terminated.
+ *   ensures:    Validates dso_idx and symbol capacity, then appends symbol metadata.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates graph->dsos[dso_idx].
+ */
 int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
                                int dso_idx,
                                const char *name,
@@ -587,6 +690,16 @@ static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
     return false;
 }
 
+/*
+ * Detect whether the DSO DT_NEEDED graph contains a dependency cycle.
+ *
+ * Contract:
+ *   requires:   graph == NULL || readable; out_cycle_nodes/out_cycle_len == NULL || writable.
+ *   ensures:    Returns true iff a directed cycle exists, copying up to max_cycle_nodes
+ *               node indices when requested.
+ *   terminates: Always terminates in O(V * (V + E)) time (V <= KIRA_LDSO_MAX_DSOS).
+ *   effects:    Mutates only optional out_cycle_nodes and *out_cycle_len.
+ */
 bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
                                   int *out_cycle_nodes,
                                   size_t max_cycle_nodes,
@@ -649,6 +762,15 @@ static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
     }
 }
 
+/*
+ * Compute breadth-first ELF symbol lookup order starting from root DSO.
+ *
+ * Contract:
+ *   requires:   graph readable; out_order[0..max_out-1] and out_count writable.
+ *   ensures:    Writes dso_count indices in BFS order into out_order on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(V * (V + E)) time.
+ *   effects:    Mutates out_order and *out_count.
+ */
 int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
                                       int *out_order,
                                       size_t max_out,
@@ -711,6 +833,16 @@ static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Compute topological post-order initialization sequence (dependencies before dependents).
+ *
+ * Contract:
+ *   requires:   graph readable; out_order[0..max_out-1] and out_count writable.
+ *   ensures:    Returns KIRA_LDSO_ERR_CYCLE or KIRA_LDSO_ERR_MISSING_DEP on invalid DAG;
+ *               otherwise populates out_order in init order.
+ *   terminates: Always terminates in O(V * (V + E)) time.
+ *   effects:    Mutates out_order and *out_count.
+ */
 int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
                                        int *out_order,
                                        size_t max_out,
@@ -754,6 +886,15 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Compute finalization sequence (exact reverse of initialization order).
+ *
+ * Contract:
+ *   requires:   graph readable; out_order[0..max_out-1] and out_count writable.
+ *   ensures:    Returns KIRA_LDSO_OK with out_order reversed from init order.
+ *   terminates: Always terminates in O(V * (V + E)) time.
+ *   effects:    Mutates out_order and *out_count.
+ */
 int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
                                        int *out_order,
                                        size_t max_out,
@@ -824,6 +965,16 @@ static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_ERR_NOT_FOUND;
 }
 
+/*
+ * Resolve a symbol across the DSO graph in BFS load order (strong beats weak).
+ *
+ * Contract:
+ *   requires:   graph readable; sym_name NUL-terminated; out_res writable.
+ *   ensures:    Returns KIRA_LDSO_OK with *out_res populated on first strong match or
+ *               first weak match if no strong match exists; else KIRA_LDSO_ERR_NOT_FOUND.
+ *   terminates: Always terminates in O(V * S) time.
+ *   effects:    Mutates only *out_res.
+ */
 int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                              const char *sym_name,
                              kira_ldso_sym_result_t *out_res) {
@@ -843,6 +994,15 @@ int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                                               0U, sym_name, out_res);
 }
 
+/*
+ * Resolve a symbol using RTLD_NEXT semantics starting after caller_dso_idx in BFS order.
+ *
+ * Contract:
+ *   requires:   graph readable; sym_name NUL-terminated; out_res writable.
+ *   ensures:    Validates caller_dso_idx and searches BFS ranks > caller_rank.
+ *   terminates: Always terminates in O(V * S) time.
+ *   effects:    Mutates only *out_res.
+ */
 int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
                                   int caller_dso_idx,
                                   const char *sym_name,
@@ -877,6 +1037,15 @@ int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
                                               caller_rank + 1U, sym_name, out_res);
 }
 
+/*
+ * Map a KIRA_LDSO_* status code to a static human-readable string.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL NUL-terminated static string literal.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 const char *kira_ldso_strerror(int err) {
     switch (err) {
     case KIRA_LDSO_OK:              return "ok";

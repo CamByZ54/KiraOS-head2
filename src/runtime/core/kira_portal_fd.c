@@ -190,6 +190,14 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
     }
 }
 
+/*
+ * Contract: kira_portal_open_beneath
+ *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), safe relative rel_path.
+ *   ensures:    opens regular file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
+ *               when available); rejects symlinks and non-regular files (-EISDIR); returns fd >= 0 or -errno.
+ *   terminates: always (bounded by path components).
+ *   effects:    opens fd on success.
+ */
 int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     if (dirfd < 0 && dirfd != AT_FDCWD) {
         return -EBADF;
@@ -243,6 +251,13 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     return fd;
 }
 
+/*
+ * Contract: kira_portal_grant_fd
+ *   requires:   sock_seqpacket >= 0, fd_to_send >= 0, ttl_sec > 0.
+ *   ensures:    sends fd_to_send via SCM_RIGHTS with KPFD header over sock_seqpacket; returns 0 or -errno/-EIO.
+ *   terminates: always (O(1) syscall).
+ *   effects:    sends SCM_RIGHTS message on sock_seqpacket.
+ */
 int kira_portal_grant_fd(int sock_seqpacket, int fd_to_send, uint32_t ttl_sec) {
     if (sock_seqpacket < 0 || fd_to_send < 0 || ttl_sec == 0U) {
         return -EINVAL;
@@ -301,6 +316,14 @@ int kira_portal_grant_fd(int sock_seqpacket, int fd_to_send, uint32_t ttl_sec) {
     return 0;
 }
 
+/*
+ * Contract: kira_portal_recv_fd
+ *   requires:   sock_seqpacket >= 0 && out != NULL.
+ *   ensures:    verifies SO_PEERCRED, receives exactly 1 FD and valid KPFD header (closing extra FDs on error),
+ *               and checks actual fcntl access mode; writes *out on 0 or returns negative errno.
+ *   terminates: always (bounded by received cmsg count).
+ *   effects:    receives FD from sock_seqpacket and writes *out.
+ */
 int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     if (sock_seqpacket < 0 || out == NULL) {
         return -EINVAL;
@@ -416,6 +439,13 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     return 0;
 }
 
+/*
+ * Contract: kira_portal_register_secctx
+ *   requires:   sockfd >= 0, listen_fd >= 0, close_fd >= 0, req != NULL with valid app_id/sandbox_engine/instance_id.
+ *   ensures:    sends validated secctx request and 2 FDs via SCM_RIGHTS over sockfd; returns 0 or negative errno.
+ *   terminates: always (O(1) syscall).
+ *   effects:    sends SCM_RIGHTS message on sockfd.
+ */
 int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
                                 const kira_portal_secctx_req_t *req) {
     if (sockfd < 0 || listen_fd < 0 || close_fd < 0 || req == NULL) {
@@ -481,6 +511,14 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
     return 0;
 }
 
+/*
+ * Contract: kira_portal_recv_secctx
+ *   requires:   sockfd >= 0, out_req != NULL, out_listen_fd != NULL, out_close_fd != NULL.
+ *   ensures:    receives secctx wire message and exactly 2 FDs, validating magic, version, and strings;
+ *               closes received FDs on any validation failure (-EBADMSG/-ECONNRESET).
+ *   terminates: always (bounded by received cmsg count).
+ *   effects:    receives FDs from sockfd and writes *out_req, *out_listen_fd, *out_close_fd.
+ */
 int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
                             int *out_listen_fd, int *out_close_fd) {
     if (sockfd < 0 || out_req == NULL ||
@@ -634,6 +672,13 @@ static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
     return 0;
 }
 
+/*
+ * Contract: kira_portal_commit_tmpfile
+ *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), valid single-component dest_name, (len == 0 || data != NULL).
+ *   ensures:    atomically writes, fsyncs, and links data as dest_name beneath dirfd via O_TMPFILE or fallback; returns 0 or -errno.
+ *   terminates: always (bounded by len and fallback attempts).
+ *   effects:    creates and links file beneath dirfd.
+ */
 int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
                                const void *data, size_t len) {
     if (dirfd < 0 && dirfd != AT_FDCWD) {
@@ -689,6 +734,13 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
     return rc;
 }
 
+/*
+ * Contract: kira_portal_run_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff symlink/dir rejection, SCM_RIGHTS roundtrip, and O_TMPFILE commit checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates and cleans up temporary directory and files.
+ */
 int kira_portal_run_selftest(void) {
     char tmpdir[PATH_MAX];
     char *created = NULL;
@@ -945,6 +997,13 @@ static int picker_hex_val(char c) {
     return -1;
 }
 
+/*
+ * Contract: kira_picker_reset_all
+ *   requires:   true.
+ *   ensures:    closes all active picker lease FDs and zeros g_picker_leases.
+ *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
+ *   effects:    closes open lease FDs and clears g_picker_leases.
+ */
 void kira_picker_reset_all(void) {
     for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
         if (g_picker_leases[i].in_use != 0U && g_picker_leases[i].ro_fd >= 0) {
@@ -954,6 +1013,13 @@ void kira_picker_reset_all(void) {
     memset(g_picker_leases, 0, sizeof(g_picker_leases));
 }
 
+/*
+ * Contract: kira_picker_sweep_expired
+ *   requires:   true.
+ *   ensures:    closes and clears all active picker leases with now_ns >= expires_ns.
+ *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
+ *   effects:    closes expired lease FDs and mutates g_picker_leases.
+ */
 void kira_picker_sweep_expired(uint64_t now_ns) {
     for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
         if (g_picker_leases[i].in_use != 0U && now_ns >= g_picker_leases[i].expires_ns) {
@@ -965,6 +1031,14 @@ void kira_picker_sweep_expired(uint64_t now_ns) {
     }
 }
 
+/*
+ * Contract: kira_picker_mint_uri
+ *   requires:   root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
+ *   ensures:    opens rel_path beneath root_dirfd, verifies known media header, mints random kira-media:// URI
+ *               bound to peer_uid, and stores lease in g_picker_leases; returns 0 or negative errno.
+ *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
+ *   effects:    opens media fd, mutates g_picker_leases, writes uri_out and optional *kind_out.
+ */
 int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid,
                          uint32_t ttl_sec, uint8_t single_shot, char uri_out[64],
                          kira_media_kind_t *kind_out) {
@@ -1024,6 +1098,14 @@ int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid
     return 0;
 }
 
+/*
+ * Contract: kira_picker_redeem_fd
+ *   requires:   sock_seqpacket >= 0, uri != NULL.
+ *   ensures:    constant-time matches token, verifies SO_PEERCRED uid == lease->peer_uid (-EACCES),
+ *               grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or negative errno.
+ *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
+ *   effects:    grants FD on sock_seqpacket and may close/clear single-shot lease.
+ */
 int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
     if (sock_seqpacket < 0 || uri == NULL) {
         return -EINVAL;
@@ -1098,6 +1180,13 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
     return 0;
 }
 
+/*
+ * Contract: kira_picker_w30_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff mint/redeem, single-shot replay, UID check, symlink rejection, and capacity checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates/cleans temporary files and socketpair; resets g_picker_leases.
+ */
 int kira_picker_w30_selftest(void) {
     char tmpdir[PATH_MAX];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/kira_picker_st_XXXXXX");

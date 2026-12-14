@@ -60,6 +60,9 @@ static int is_ascii_digit(unsigned char c) {
 }
 
 static char *vdf_strndup(const char *src, size_t n) {
+    if (n == SIZE_MAX || (!src && n > 0U)) {
+        return NULL;
+    }
     char *copy = (char *)malloc(n + 1U);
     if (!copy) {
         return NULL;
@@ -105,6 +108,48 @@ static int parse_u32_strict(const char *s, uint32_t *out_val) {
     }
     *out_val = (uint32_t)v;
     return KIRA_VDF_OK;
+}
+
+/* Reject '..' path traversal segments and control characters. */
+static int vdf_has_no_traversal(const char *p) {
+    if (!p || p[0] == '\0') {
+        return 0;
+    }
+    const char *seg = p;
+    for (const char *cur = p; ; cur++) {
+        unsigned char uc = (unsigned char)*cur;
+        if (uc != '\0' && (uc < 0x20U || uc == 0x7FU)) {
+            return 0;
+        }
+        if (uc == '\0' || uc == '/' || uc == '\\') {
+            size_t seg_len = (size_t)(cur - seg);
+            if (seg_len == 2U && seg[0] == '.' && seg[1] == '.') {
+                return 0;
+            }
+            if (uc == '\0') {
+                break;
+            }
+            seg = cur + 1;
+        }
+    }
+    return 1;
+}
+
+/* Validate relative subdirectory name/subpath (no leading root, drive, '..' or ctrl chars). */
+static int vdf_is_safe_rel_subpath(const char *p) {
+    if (!vdf_has_no_traversal(p)) {
+        return 0;
+    }
+    if (p[0] == '/' || p[0] == '\\') {
+        return 0;
+    }
+    unsigned char c0 = (unsigned char)p[0];
+    if (((c0 >= (unsigned char)'A' && c0 <= (unsigned char)'Z') ||
+         (c0 >= (unsigned char)'a' && c0 <= (unsigned char)'z')) &&
+        p[1] == ':') {
+        return 0;
+    }
+    return 1;
 }
 
 /* Safe bounded string copy; always NUL-terminates dst if dst_size > 0 */
@@ -407,6 +452,14 @@ static int parse_object_body(kira_vdf_lexer_t *lex, kira_vdf_node_t *parent,
     }
 }
 
+/*
+ * Contract: kira_vdf_parse
+ *   requires:   out_root != NULL; data != NULL when len > 0.
+ *   ensures:    parses KeyValues buffer within KIRA_VDF_MAX_DEPTH, KIRA_VDF_MAX_TOKEN,
+ *               and KIRA_VDF_MAX_NODES; sets *out_root on success or NULL on error.
+ *   terminates: bounded by input length len and recursion depth <= KIRA_VDF_MAX_DEPTH.
+ *   effects:    allocates DOM tree in *out_root (caller frees via kira_vdf_free).
+ */
 int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
     if (!out_root || (!data && len > 0U)) {
         return KIRA_VDF_ERR_ARGS;
@@ -493,6 +546,14 @@ int kira_vdf_get_u32(const kira_vdf_node_t *obj, const char *key, uint32_t *out_
     return parse_u32_strict(s, out_val);
 }
 
+/*
+ * Contract: kira_vdf_parse_appmanifest
+ *   requires:   data != NULL && len > 0 && out_app != NULL.
+ *   ensures:    validates AppState numeric fields without overflow, rejects path
+ *               traversal or absolute installdir, and populates *out_app.
+ *   terminates: bounded by input length len and fixed field extraction.
+ *   effects:    writes *out_app; temporary DOM freed before return.
+ */
 int kira_vdf_parse_appmanifest(const char *data, size_t len,
                                kira_vdf_appmanifest_t *out_app) {
     if (!data || len == 0U || !out_app) {
@@ -531,6 +592,10 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
 
     const char *installdir = kira_vdf_get_string(appstate, "installdir");
     if (installdir) {
+        if (installdir[0] != '\0' && !vdf_is_safe_rel_subpath(installdir)) {
+            kira_vdf_free(root);
+            return KIRA_VDF_ERR_FORMAT;
+        }
         rc = copy_bounded(out_app->installdir, sizeof(out_app->installdir), installdir);
         if (rc != KIRA_VDF_OK) {
             kira_vdf_free(root);
@@ -574,6 +639,14 @@ int kira_vdf_app_is_installed(const kira_vdf_appmanifest_t *app) {
     return (app->state_flags & KIRA_STEAM_STATE_FULLY_INSTALLED) != 0U ? 1 : 0;
 }
 
+/*
+ * Contract: kira_vdf_parse_libraryfolders
+ *   requires:   data != NULL && len > 0 && out_libs != NULL.
+ *   ensures:    parses up to KIRA_VDF_MAX_LIBRARIES slots, rejects '..' traversal
+ *               and control characters in library paths, and populates *out_libs.
+ *   terminates: bounded by input length len and libraryfolders child count.
+ *   effects:    writes *out_libs; temporary DOM freed before return.
+ */
 int kira_vdf_parse_libraryfolders(const char *data, size_t len,
                                   kira_vdf_library_list_t *out_libs) {
     if (!data || len == 0U || !out_libs) {
@@ -616,7 +689,7 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
 
         if (entry->type == KIRA_VDF_NODE_OBJECT) {
             const char *path = kira_vdf_get_string(entry, "path");
-            if (!path || path[0] == '\0') {
+            if (!path || !vdf_has_no_traversal(path)) {
                 kira_vdf_free(root);
                 return KIRA_VDF_ERR_FORMAT;
             }
@@ -649,7 +722,7 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
             }
         } else {
             /* Legacy Steam libraryfolders.vdf format: "1" "/path/to/library" */
-            if (!entry->value || entry->value[0] == '\0') {
+            if (!entry->value || !vdf_has_no_traversal(entry->value)) {
                 kira_vdf_free(root);
                 return KIRA_VDF_ERR_FORMAT;
             }

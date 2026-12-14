@@ -9,6 +9,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_android_art_module
+ *   requires:   non-NULL VDEX/OAT/DM buffer or path and valid output struct.
+ *   ensures:    validates headers, section bounds, Adler-32, and ZIP-bomb/traversal limits.
+ *   terminates: bounded by section/KV counts and buffer length.
+ *   effects:    writes parsed ART/DM header or verdict struct only.
+ */
+
 /* Little-endian helpers (strict aliasing & alignment safe) */
 static uint32_t kira_art_read_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
@@ -783,7 +791,7 @@ const char *kira_art_strerror(int err) {
     }
 }
 
-/* --- Wave 21 L5b: ART .dm Baseline Profile ZIP-Bomb-Guarded Validator --- */
+/* --- ART .dm Baseline Profile ZIP-Bomb-Guarded Validator --- */
 
 static uint16_t kira_art_read_le16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0]) | ((uint16_t)p[1] << 8));
@@ -833,13 +841,21 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
 
         const uint8_t *name = zip_buf + pos + 30U;
 
-        /* Path traversal check: leading '/' or '\' or any ".." sequence */
-        if (name_len > 0U && (name[0] == '/' || name[0] == '\\')) {
+        /* Path traversal check: empty name, leading '/', NUL, '\\', control chars, or '..' */
+        if (name_len == 0U) {
+            return -EINVAL;
+        }
+        if (name[0] == '/') {
             out->rejected_path_traversal = true;
             return -EPERM;
         }
-        for (size_t i = 0U; i + 1U < (size_t)name_len; ++i) {
-            if (name[i] == '.' && name[i + 1U] == '.') {
+        for (size_t i = 0U; i < (size_t)name_len; ++i) {
+            uint8_t c = name[i];
+            if (c == 0U || c == (uint8_t)'\\' || c < 0x20U || c == 0x7FU) {
+                out->rejected_path_traversal = true;
+                return -EPERM;
+            }
+            if (c == (uint8_t)'.' && i + 1U < (size_t)name_len && name[i + 1U] == (uint8_t)'.') {
                 out->rejected_path_traversal = true;
                 return -EPERM;
             }

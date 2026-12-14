@@ -12,6 +12,15 @@
 
 #define KIRA_FHR_RING_MASK (KIRA_FHR_RING_CAP - 1U)
 
+/*
+ * Contract: kira_fhr_ring_create
+ *   requires:   out_memfd != NULL && out_shm != NULL.
+ *   ensures:    on 0, creates a sealed memfd of KIRA_FHR_SHM_SIZE bytes mapped RW,
+ *               initializes header/rings, and writes *out_memfd and *out_shm;
+ *               on error, sets *out_memfd = -1, *out_shm = NULL (if non-NULL) and returns -errno/-EINVAL.
+ *   terminates: always (O(1) bounded syscalls and memset).
+ *   effects:    allocates memfd and mmap region; writes *out_memfd, *out_shm.
+ */
 int kira_fhr_ring_create(int *out_memfd, kira_fhr_shm_t **out_shm) {
     if (!out_memfd || !out_shm) {
         return -EINVAL;
@@ -61,6 +70,13 @@ int kira_fhr_ring_create(int *out_memfd, kira_fhr_shm_t **out_shm) {
     return 0;
 }
 
+/*
+ * Contract: kira_fhr_ring_destroy
+ *   requires:   shm == NULL, MAP_FAILED, or valid KIRA_FHR_SHM_SIZE mapping; memfd < 0 or open fd.
+ *   ensures:    unmaps shm if valid and closes memfd if >= 0.
+ *   terminates: always (O(1)).
+ *   effects:    releases mmap region and closes memfd.
+ */
 void kira_fhr_ring_destroy(int memfd, kira_fhr_shm_t *shm) {
     if (shm && shm != MAP_FAILED) {
         (void)munmap(shm, KIRA_FHR_SHM_SIZE);
@@ -70,6 +86,14 @@ void kira_fhr_ring_destroy(int memfd, kira_fhr_shm_t *shm) {
     }
 }
 
+/*
+ * Contract: kira_fhr_ring_push_input
+ *   requires:   shm != NULL with shm->magic == KIRA_FHR_MAGIC, ev != NULL.
+ *   ensures:    returns -EINVAL on invalid args/magic, -EAGAIN if ring full,
+ *               or 0 after writing *ev and advancing in_head with release semantics.
+ *   terminates: always (O(1)).
+ *   effects:    mutates shm->inputs and shm->in_head.
+ */
 int kira_fhr_ring_push_input(kira_fhr_shm_t *shm, const kira_fhr_input_ev_t *ev) {
     if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
         return -EINVAL;
@@ -86,6 +110,14 @@ int kira_fhr_ring_push_input(kira_fhr_shm_t *shm, const kira_fhr_input_ev_t *ev)
     return 0;
 }
 
+/*
+ * Contract: kira_fhr_ring_pop_input
+ *   requires:   shm != NULL with shm->magic == KIRA_FHR_MAGIC, out_ev != NULL.
+ *   ensures:    returns -EINVAL on invalid args/magic, -EAGAIN if ring empty,
+ *               or 0 after reading *out_ev and advancing in_tail with release semantics.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_ev and mutates shm->in_tail.
+ */
 int kira_fhr_ring_pop_input(kira_fhr_shm_t *shm, kira_fhr_input_ev_t *out_ev) {
     if (!shm || !out_ev || shm->magic != KIRA_FHR_MAGIC) {
         return -EINVAL;
@@ -102,6 +134,14 @@ int kira_fhr_ring_pop_input(kira_fhr_shm_t *shm, kira_fhr_input_ev_t *out_ev) {
     return 0;
 }
 
+/*
+ * Contract: kira_fhr_ring_emit_focus_neutral
+ *   requires:   shm != NULL with shm->magic == KIRA_FHR_MAGIC.
+ *   ensures:    returns -EINVAL on invalid args/magic, -EAGAIN if ring full,
+ *               or 0 after incrementing focus_epoch and pushing KIRA_EV_FOCUS_NEUTRAL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates shm->focus_epoch, shm->inputs, and shm->in_head.
+ */
 int kira_fhr_ring_emit_focus_neutral(kira_fhr_shm_t *shm, uint64_t now_ns) {
     if (!shm || shm->magic != KIRA_FHR_MAGIC) {
         return -EINVAL;
@@ -127,6 +167,14 @@ int kira_fhr_ring_emit_focus_neutral(kira_fhr_shm_t *shm, uint64_t now_ns) {
     return 0;
 }
 
+/*
+ * Contract: kira_fhr_ring_push_haptic
+ *   requires:   shm != NULL with shm->magic == KIRA_FHR_MAGIC, ev != NULL.
+ *   ensures:    enforces KIRA_FHR_HAPTIC_MIN_INTERVAL_NS rate limit (-EBUSY) and
+ *               ring capacity (-EAGAIN); on 0, enqueues *ev and updates last_haptic_ns.
+ *   terminates: always (O(1)).
+ *   effects:    mutates shm->haptics, shm->last_haptic_ns, and shm->hap_head.
+ */
 int kira_fhr_ring_push_haptic(kira_fhr_shm_t *shm, const kira_fhr_haptic_ev_t *ev) {
     if (!shm || !ev || shm->magic != KIRA_FHR_MAGIC) {
         return -EINVAL;
@@ -152,6 +200,14 @@ int kira_fhr_ring_push_haptic(kira_fhr_shm_t *shm, const kira_fhr_haptic_ev_t *e
     return 0;
 }
 
+/*
+ * Contract: kira_fhr_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff memfd ring creation, push/pop, focus_epoch, and
+ *               haptic rate-limiting checks all succeed; negative errno otherwise.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates and destroys a temporary memfd/mmap ring.
+ */
 int kira_fhr_selftest(void) {
     int memfd = -1;
     kira_fhr_shm_t *shm = NULL;

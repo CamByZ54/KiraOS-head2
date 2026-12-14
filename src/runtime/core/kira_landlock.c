@@ -135,6 +135,13 @@ static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
  * ABI Bitmasks (Linux Landlock ABI v1..v6)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_abi_fs_mask
+ *   requires:   true.
+ *   ensures:    returns supported Landlock filesystem access bitmask for abi_version, or 0 if unsupported.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint64_t kira_ll_abi_fs_mask(uint32_t abi_version) {
     switch (abi_version) {
         case KIRA_LL_ABI_V1:
@@ -160,6 +167,13 @@ uint64_t kira_ll_abi_fs_mask(uint32_t abi_version) {
     }
 }
 
+/*
+ * Contract: kira_ll_abi_net_mask
+ *   requires:   true.
+ *   ensures:    returns supported Landlock network access bitmask for abi_version (0 for ABI < v4).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint64_t kira_ll_abi_net_mask(uint32_t abi_version) {
     switch (abi_version) {
         case KIRA_LL_ABI_V1:
@@ -183,6 +197,13 @@ uint64_t kira_ll_abi_net_mask(uint32_t abi_version) {
     }
 }
 
+/*
+ * Contract: kira_ll_abi_scope_mask
+ *   requires:   true.
+ *   ensures:    returns supported Landlock IPC scope bitmask for abi_version (0 for ABI < v6).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint64_t kira_ll_abi_scope_mask(uint32_t abi_version) {
     switch (abi_version) {
         case KIRA_LL_ABI_V1:
@@ -409,6 +430,13 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
  * Core Ruleset Lifecycle & Rule Registration
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_ruleset_init
+ *   requires:   true.
+ *   ensures:    returns initialized ruleset with valid=true iff abi_version in [KIRA_LL_ABI_MIN, KIRA_LL_ABI_MAX].
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 kira_ll_ruleset_t kira_ll_ruleset_init(uint32_t abi_version) {
     kira_ll_ruleset_t rs;
     memset(&rs, 0, sizeof(rs));
@@ -426,6 +454,13 @@ kira_ll_ruleset_t kira_ll_ruleset_init(uint32_t abi_version) {
     return rs;
 }
 
+/*
+ * Contract: kira_ll_ruleset_init_scoped
+ *   requires:   rs != NULL, abi_version in [KIRA_LL_ABI_MIN, KIRA_LL_ABI_MAX], non-zero handled mask.
+ *   ensures:    initializes *rs with validated handled_fs/handled_net; returns KIRA_LL_OK or error.
+ *   terminates: always (O(1)).
+ *   effects:    writes *rs.
+ */
 int kira_ll_ruleset_init_scoped(kira_ll_ruleset_t *rs,
                                 uint32_t abi_version,
                                 uint64_t handled_fs,
@@ -548,6 +583,13 @@ static int kira_ll_add_path_rule_impl(kira_ll_ruleset_t *rs,
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_add_path_rule
+ *   requires:   rs != NULL, path != NULL, rights != 0.
+ *   ensures:    delegates to kira_ll_add_path_rule_impl with rule_flags == 0.
+ *   terminates: always (bounded by KIRA_LL_MAX_PATH_RULES + path length).
+ *   effects:    mutates *rs on KIRA_LL_OK.
+ */
 int kira_ll_add_path_rule(kira_ll_ruleset_t *rs, const char *path, uint64_t rights) {
     return kira_ll_add_path_rule_impl(rs, path, rights, 0U);
 }
@@ -698,6 +740,13 @@ kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
  * Stacked Landlock Domain (Monotonic Privilege Reduction)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_domain_init
+ *   requires:   dom == NULL or writable kira_ll_domain_t.
+ *   ensures:    zero-initializes *dom if non-NULL.
+ *   terminates: always (O(1)).
+ *   effects:    writes *dom.
+ */
 void kira_ll_domain_init(kira_ll_domain_t *dom) {
     if (dom == NULL) {
         return;
@@ -765,6 +814,14 @@ kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
     return KIRA_LL_ALLOW;
 }
 
+/*
+ * Contract: kira_ll_domain_check_net
+ *   requires:   dom != NULL && dom->depth <= KIRA_LL_MAX_DOMAIN_DEPTH.
+ *   ensures:    evaluates stacked rulesets in dom; returns DENY_INVALID on malformed state,
+ *               ALLOW iff every handling layer allows, else DENY.
+ *   terminates: always (bounded by KIRA_LL_MAX_DOMAIN_DEPTH * KIRA_LL_MAX_NET_RULES).
+ *   effects:    none (pure read-only).
+ */
 kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
                                             uint16_t port,
                                             uint64_t req_rights) {
@@ -1242,6 +1299,13 @@ static int kira_ll_format_flags(uint64_t rights,
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_format_fs_rights
+ *   requires:   buf != NULL && buf_cap > 0.
+ *   ensures:    formats FS rights bitmask into buf; returns KIRA_LL_OK or KIRA_LL_ERR_ARGS/BUFSIZE.
+ *   terminates: always (bounded by KIRA_LL_FS_FLAG_TABLE size).
+ *   effects:    writes buf.
+ */
 int kira_ll_format_fs_rights(uint64_t rights, char *buf, size_t buf_cap) {
     return kira_ll_format_flags(rights,
                                 KIRA_LL_FS_FLAG_TABLE,
@@ -1250,6 +1314,13 @@ int kira_ll_format_fs_rights(uint64_t rights, char *buf, size_t buf_cap) {
                                 buf_cap);
 }
 
+/*
+ * Contract: kira_ll_format_net_rights
+ *   requires:   buf != NULL && buf_cap > 0.
+ *   ensures:    formats net rights bitmask into buf; returns KIRA_LL_OK or KIRA_LL_ERR_ARGS/BUFSIZE.
+ *   terminates: always (bounded by KIRA_LL_NET_FLAG_TABLE size).
+ *   effects:    writes buf.
+ */
 int kira_ll_format_net_rights(uint64_t rights, char *buf, size_t buf_cap) {
     return kira_ll_format_flags(rights,
                                 KIRA_LL_NET_FLAG_TABLE,
@@ -1262,6 +1333,13 @@ int kira_ll_format_net_rights(uint64_t rights, char *buf, size_t buf_cap) {
  * KiraNetCapsule TCP Egress/Bind Port Scoping (Landlock ABI v4+)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_validate_tcp_rules
+ *   requires:   count == 0 || rules != NULL; count <= KIRA_LL_MAX_CAPSULE_TCP_RULES.
+ *   ensures:    returns KIRA_LL_OK iff every rule has port != 0 and allow_connect || allow_bind.
+ *   terminates: always (bounded by KIRA_LL_MAX_CAPSULE_TCP_RULES).
+ *   effects:    none (pure read-only).
+ */
 int kira_ll_validate_tcp_rules(const kira_ll_tcp_rule_t *rules, size_t count) {
     if (count > KIRA_LL_MAX_CAPSULE_TCP_RULES) {
         return KIRA_LL_ERR_FULL;
@@ -1284,6 +1362,13 @@ int kira_ll_validate_tcp_rules(const kira_ll_tcp_rule_t *rules, size_t count) {
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_supports_tcp_scoping
+ *   requires:   true.
+ *   ensures:    returns 1 iff detected_abi_version >= KIRA_LL_ABI_V4, else 0.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 int kira_ll_supports_tcp_scoping(int detected_abi_version) {
     return (detected_abi_version >= (int)KIRA_LL_ABI_V4) ? 1 : 0;
 }
@@ -1324,6 +1409,13 @@ int kira_ll_build_capsule_tcp_policy(const kira_ll_tcp_rule_t *rules,
  * Landlock ABI v6 IPC Scope Flags & Portal Root Guard
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_landlock_v6_ipc_scope_flags
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_ABI_V6_SCOPE_MASK iff abi_version >= KIRA_LL_ABI_V6, else 0.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint64_t kira_landlock_v6_ipc_scope_flags(int abi_version) {
     if (abi_version >= (int)KIRA_LL_ABI_V6) {
         return KIRA_LL_ABI_V6_SCOPE_MASK; /* 0x3ULL: ABSTRACT_UNIX_SOCKET | SIGNAL */
@@ -1422,6 +1514,13 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
  * Landlock ABI v7-v9 Delta (RFC-W29-T1 M1)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_select_restrict_flags
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON iff debug_audit && effective_abi >= KIRA_LL_ABI_V7, else 0.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 uint32_t kira_ll_select_restrict_flags(uint32_t effective_abi, bool debug_audit) {
     if (debug_audit && effective_abi >= KIRA_LL_ABI_V7) {
         return KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON;
@@ -1429,6 +1528,13 @@ uint32_t kira_ll_select_restrict_flags(uint32_t effective_abi, bool debug_audit)
     return 0U;
 }
 
+/*
+ * Contract: kira_ll_add_path_rule_ex
+ *   requires:   rs != NULL && path != NULL && rights != 0.
+ *   ensures:    masks KIRA_LL_RULE_FLAG_QUIET when rs->abi_version < KIRA_LL_ABI_V8 and adds path rule.
+ *   terminates: always (bounded by KIRA_LL_MAX_PATH_RULES + path length).
+ *   effects:    mutates *rs on KIRA_LL_OK.
+ */
 int kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
                              const char *path,
                              uint64_t rights,
@@ -1445,6 +1551,13 @@ int kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
     return kira_ll_add_path_rule_impl(rs, path, rights, effective_flags);
 }
 
+/*
+ * Contract: kira_ll_w29_selftest
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_OK iff ABI v6..v9 restrict flags, QUIET masking, and plan clamping checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    allocates and frees temporary ruleset pool.
+ */
 int kira_ll_w29_selftest(void) {
     if (KIRA_LL_ABI_MAX != KIRA_LL_ABI_V9) {
         return -1;
@@ -1551,6 +1664,13 @@ int kira_ll_w29_selftest(void) {
  * (Pure C11, 0 B static BSS, zero heap allocations)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_landlock_pin_loopback_tcp
+ *   requires:   ruleset_fd >= 0, port != 0, (allow_bind || allow_connect).
+ *   ensures:    invokes landlock_add_rule(NET_PORT) for port; degrades cleanly (0) if ABI < v4 or disabled.
+ *   terminates: always (O(1) syscall).
+ *   effects:    adds rule to ruleset_fd on Linux.
+ */
 int kira_landlock_pin_loopback_tcp(int ruleset_fd,
                                    uint16_t port,
                                    bool allow_bind,
@@ -1590,6 +1710,13 @@ int kira_landlock_pin_loopback_tcp(int ruleset_fd,
 #endif
 }
 
+/*
+ * Contract: kira_landlock_ssrf_is_loopback_callback
+ *   requires:   host == NULL or NUL-terminated host string.
+ *   ensures:    returns true iff port != 0, port == allowed_ai_port, and host is strictly 127.0.0.1, ::1, [::1], or localhost.
+ *   terminates: always (bounded by 16 chars).
+ *   effects:    none (pure).
+ */
 bool kira_landlock_ssrf_is_loopback_callback(const char *host,
                                              uint16_t port,
                                              uint16_t allowed_ai_port) {
@@ -1624,6 +1751,13 @@ bool kira_landlock_ssrf_is_loopback_callback(const char *host,
     return false;
 }
 
+/*
+ * Contract: kira_landlock_w31_selftest
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_OK iff SSRF loopback allowlist/denylist and pin_loopback_tcp arg checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    none.
+ */
 int kira_landlock_w31_selftest(void) {
     const uint16_t ai_port = 8791U;
 

@@ -74,6 +74,17 @@ static bool copy_bounded_cstr(const uint8_t *base,
     return true;
 }
 
+/*
+ * Translate a virtual address to a file offset using parsed PT_LOAD segments.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable; out_offset/out_avail writable when non-NULL.
+ *   ensures:    Returns true and sets *out_offset (and *out_avail if non-NULL) iff
+ *               vaddr falls within a PT_LOAD [p_vaddr, p_vaddr + p_filesz) range
+ *               without p_offset + delta overflow; otherwise returns false.
+ *   terminates: Always terminates in O(load_seg_count) time (<= KIRA_ELFDYN_MAX_LOAD_SEGS).
+ *   effects:    Writes *out_offset and optional *out_avail on match; no I/O.
+ */
 bool kira_elfdyn_vaddr_to_offset(const kira_elfdyn_info_t *info,
                                  uint64_t vaddr,
                                  uint64_t *out_offset,
@@ -282,6 +293,17 @@ static int parse_dynamic_section(const uint8_t *buf,
     return KIRA_ELFDYN_OK;
 }
 
+/*
+ * Parse ELF64 headers, program headers, PT_DYNAMIC tags, and hardening flags.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] is readable; out == NULL || *out is writable.
+ *   ensures:    Zero-initializes *out when non-NULL; returns KIRA_ELFDYN_OK iff ELF64
+ *               header, program headers, PT_DYNAMIC, and DT_STRTAB strings are all
+ *               within bounds without integer overflow; otherwise KIRA_ELFDYN_ERR_*.
+ *   terminates: Always terminates in O(e_phnum + dynamic_entry_count + needed_count) time.
+ *   effects:    Writes *out; no heap allocation or I/O.
+ */
 int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *out) {
     if (!buf || !out) {
         return KIRA_ELFDYN_ERR_ARGS;
@@ -436,6 +458,16 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
     return KIRA_ELFDYN_OK;
 }
 
+/*
+ * Read an ELF64 regular file from disk and parse its dynamic metadata.
+ *
+ * Contract:
+ *   requires:   path == NULL || path is NUL-terminated; out == NULL || *out is writable.
+ *   ensures:    Verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
+ *               returns KIRA_ELFDYN_OK and populates *out on success, or KIRA_ELFDYN_ERR_*.
+ *   terminates: Always terminates bounded by KIRA_ELFDYN_MAX_FILE_BYTES.
+ *   effects:    Opens/reads/closes path, allocates temporary heap buffer, writes *out.
+ */
 int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
     if (!path || path[0] == '\0' || !out) {
         return KIRA_ELFDYN_ERR_ARGS;
@@ -519,6 +551,16 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
     return rc;
 }
 
+/*
+ * Check whether lib_name is present in the parsed DT_NEEDED list.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable; lib_name == NULL || NUL-terminated.
+ *   ensures:    Returns true iff info != NULL, lib_name != NULL, and an entry in
+ *               info->needed[0..needed_count-1] equals lib_name.
+ *   terminates: Always terminates in O(needed_count) time (<= KIRA_ELFDYN_MAX_NEEDED).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
+ */
 bool kira_elfdyn_has_needed(const kira_elfdyn_info_t *info, const char *lib_name) {
     if (!info || !lib_name) {
         return false;
@@ -535,6 +577,15 @@ bool kira_elfdyn_has_needed(const kira_elfdyn_info_t *info, const char *lib_name
     return false;
 }
 
+/*
+ * Derive the effective RELRO protection level from parsed dynamic flags.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable.
+ *   ensures:    Returns NONE if !info or !has_relro, FULL if has_bind_now, else PARTIAL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
+ */
 kira_elfdyn_relro_t kira_elfdyn_relro_level(const kira_elfdyn_info_t *info) {
     if (!info || !info->security.has_relro) {
         return KIRA_ELFDYN_RELRO_NONE;
@@ -545,6 +596,15 @@ kira_elfdyn_relro_t kira_elfdyn_relro_level(const kira_elfdyn_info_t *info) {
     return KIRA_ELFDYN_RELRO_PARTIAL;
 }
 
+/*
+ * Map a KIRA_ELFDYN_* status code to a static human-readable description.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elfdyn_strerror(int err) {
     switch (err) {
         case KIRA_ELFDYN_OK:             return "ok";
@@ -566,6 +626,15 @@ const char *kira_elfdyn_strerror(int err) {
     }
 }
 
+/*
+ * Return the symbolic ELF e_type name for a 16-bit ELF object type.
+ *
+ * Contract:
+ *   requires:   Any uint16_t e_type value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elfdyn_etype_name(uint16_t e_type) {
     switch (e_type) {
         case KIRA_ELFDYN_ET_NONE: return "ET_NONE";
@@ -577,6 +646,15 @@ const char *kira_elfdyn_etype_name(uint16_t e_type) {
     }
 }
 
+/*
+ * Return the symbolic ELF e_machine name for a 16-bit machine architecture.
+ *
+ * Contract:
+ *   requires:   Any uint16_t e_machine value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elfdyn_machine_name(uint16_t e_machine) {
     switch (e_machine) {
         case 3u:   return "EM_386";

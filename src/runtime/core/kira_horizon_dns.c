@@ -7,6 +7,13 @@
 #define KIRA_QNAME_MAX_LEN 127U
 #define KIRA_LABEL_MAX_LEN 63U
 
+/*
+ * Contract: kira_ascii_tolower
+ *   requires:   true.
+ *   ensures:    returns ASCII lowercase of c if 'A'..'Z', else c unchanged.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static char kira_ascii_tolower(char c) {
     if (c >= 'A' && c <= 'Z') {
         return (char)(c + ('a' - 'A'));
@@ -22,6 +29,13 @@ static bool kira_is_label_char(char c) {
            c == '_';
 }
 
+/*
+ * Contract: kira_to_be32
+ *   requires:   true.
+ *   ensures:    returns big-endian 32-bit byte representation of host_val.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static uint32_t kira_to_be32(uint32_t host_val) {
     uint8_t bytes[4];
     uint32_t out = 0U;
@@ -38,6 +52,14 @@ static uint32_t kira_to_be32(uint32_t host_val) {
  * Rejects NULL, empty, leading/double dots, overlong labels (>63), overlong
  * names (>127), leading/trailing hyphens in labels, and invalid characters.
  * Returns normalized length (>0) on success, or 0 on invalid input.
+ */
+/*
+ * Contract: kira_normalize_dns_name
+ *   requires:   src != NULL, dst != NULL, dst_cap >= 2.
+ *   ensures:    validates and lowercases src (stripping single trailing '.') into dst;
+ *               returns normalized length in [1, min(dst_cap-1, KIRA_QNAME_MAX_LEN)], or 0 on invalid input.
+ *   terminates: always (bounded by strlen(src)).
+ *   effects:    writes dst[0..len] on success.
  */
 static size_t kira_normalize_dns_name(const char *src, char *dst, size_t dst_cap) {
     size_t raw_len;
@@ -98,6 +120,14 @@ static size_t kira_normalize_dns_name(const char *src, char *dst, size_t dst_cap
     return len;
 }
 
+/*
+ * Contract: kira_horizon_cidr_match
+ *   requires:   true.
+ *   ensures:    returns false if prefix_len > 32, true if prefix_len == 0,
+ *               else true iff ipv4_host_order and net_host_order match in top prefix_len bits.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 bool kira_horizon_cidr_match(uint32_t ipv4_host_order,
                              uint32_t net_host_order,
                              uint8_t prefix_len) {
@@ -118,6 +148,14 @@ bool kira_horizon_cidr_match(uint32_t ipv4_host_order,
     return (ipv4_host_order & mask) == (net_host_order & mask);
 }
 
+/*
+ * Contract: kira_horizon_is_rebinding_ip
+ *   requires:   true.
+ *   ensures:    returns true iff ipv4_host_order falls in RFC1918, loopback,
+ *               link-local, CGNAT (RFC6598), or 0.0.0.0/8.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 bool kira_horizon_is_rebinding_ip(uint32_t ipv4_host_order) {
     /* RFC 1918: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 */
     if (kira_horizon_cidr_match(ipv4_host_order, 0x0A000000U, 8U) ||
@@ -144,6 +182,14 @@ bool kira_horizon_is_rebinding_ip(uint32_t ipv4_host_order) {
     return false;
 }
 
+/*
+ * Contract: kira_horizon_validate_bailiwick
+ *   requires:   qname != NULL && zone_suffix != NULL.
+ *   ensures:    returns 0 iff normalized qname equals or is a strict subdomain of zone_suffix;
+ *               returns -EACCES otherwise.
+ *   terminates: always (bounded by qname and zone_suffix lengths).
+ *   effects:    none (pure).
+ */
 int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) {
     char norm_q[128];
     char norm_z[128];
@@ -180,6 +226,13 @@ int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) 
     return -EACCES;
 }
 
+/*
+ * Contract: kira_find_matching_route
+ *   requires:   tbl != NULL, norm_qname != NULL.
+ *   ensures:    returns longest-suffix matching route in tbl->routes[0..count-1], or NULL if none.
+ *   terminates: always (bounded by KIRA_HORIZON_MAX_ROUTES).
+ *   effects:    none (pure read-only).
+ */
 static const kira_horizon_route_t *kira_find_matching_route(
     const kira_horizon_table_t *tbl,
     const char *norm_qname) {
@@ -217,6 +270,15 @@ static const kira_horizon_route_t *kira_find_matching_route(
     return best;
 }
 
+/*
+ * Contract: kira_horizon_resolve
+ *   requires:   tbl != NULL, cache != NULL, qname != NULL, out_lease != NULL,
+ *               tbl->hdr.route_count <= KIRA_HORIZON_MAX_ROUTES.
+ *   ensures:    enforces DNS rebinding block (-EACCES) unless allow_private_suffix && matched_route;
+ *               clamps TTL to KIRA_HORIZON_MAX_TTL_SEC with saturating expiry; updates cache and *out_lease on 0.
+ *   terminates: always (bounded by KIRA_HORIZON_MAX_ROUTES and KIRA_HORIZON_CACHE_SLOTS).
+ *   effects:    mutates *cache and *out_lease.
+ */
 int kira_horizon_resolve(const kira_horizon_table_t *tbl,
                          kira_horizon_cache_t *cache,
                          const char *qname,
@@ -266,7 +328,9 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
         const kira_horizon_cache_slot_t *s = &cache->slots[i];
 
         if (s->valid != 0U) {
-            if (strcmp(s->qname, norm_q) == 0) {
+            const char *snul = (const char *)memchr(s->qname, '\0', sizeof(s->qname));
+            size_t s_qlen = (snul != NULL) ? (size_t)(snul - s->qname) : sizeof(s->qname);
+            if (s_qlen == q_len && memcmp(s->qname, norm_q, q_len) == 0) {
                 if (s->epoch == tbl->hdr.horizon_epoch && s->expires_ns > now_ns) {
                     uint32_t cached_host =
                         ((s->ipv4_be & 0x000000FFU) << 24) |
@@ -336,6 +400,13 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
     return 0;
 }
 
+/*
+ * Contract: kira_horizon_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff CIDR, rebinding, bailiwick, cache hit, and epoch invalidation checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    none outside local stack frame.
+ */
 int kira_horizon_selftest(void) {
     kira_horizon_table_t tbl;
     kira_horizon_cache_t cache;

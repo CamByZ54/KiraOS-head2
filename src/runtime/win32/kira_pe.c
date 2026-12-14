@@ -412,10 +412,10 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
 
 /*
  * Contract: kira_pe_parse
- *   requires:   out != NULL; buf != NULL when len > 0.
+ *   requires:   buf != NULL && out != NULL.
  *   ensures:    validates DOS/NT/Optional PE32/PE32+ headers and section bounds
  *               without integer overflow; returns 0 on valid PE or < 0 on reject.
- *   terminates: bounded by PE section count.
+ *   terminates: bounded by PE section count and capped import descriptors.
  *   effects:    writes *out only; zero heap allocation.
  */
 int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
@@ -594,11 +594,21 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
     return KIRA_PE_OK;
 }
 
+/*
+ * Contract: kira_pe_parse_file
+ *   requires:   path != NULL && path[0] != '\0' && out != NULL.
+ *   ensures:    opens regular file without following symlinks, reads up to
+ *               KIRA_PE_MAX_FILE_SIZE, and delegates to kira_pe_parse.
+ *   terminates: bounded by file size <= KIRA_PE_MAX_FILE_SIZE.
+ *   effects:    reads filesystem via fd, allocates temporary buffer, writes *out.
+ */
 int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
-    if (path == NULL || out == NULL) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_PE_ERR_ARGS;
     }
-    memset(out, 0, sizeof(*out));
 
     int fd;
     do {

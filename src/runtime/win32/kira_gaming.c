@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "kira_gaming.h"
 
@@ -578,6 +580,13 @@ const char *kira_game_runner_name(kira_game_runner_t runner) {
     }
 }
 
+/*
+ * Contract: kira_gaming_scan_gpus
+ *   requires:   out_gpus != NULL and max_gpus > 0.
+ *   ensures:    scans PCI sysfs display devices, bounds reads, and sorts deterministically by BDF.
+ *   terminates: bounded by directory entries and max_gpus.
+ *   effects:    reads sysfs files and writes out_gpus[0..count).
+ */
 size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
                              kira_gpu_info_t *out_gpus,
                              size_t max_gpus) {
@@ -655,6 +664,14 @@ size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
     return count;
 }
 
+/*
+ * Contract: kira_gaming_scan_vulkan_icds
+ *   requires:   out_icds != NULL and max_icds > 0.
+ *   ensures:    reads regular .json ICD files via openat(O_NOFOLLOW), rejects control bytes,
+ *               and sorts deterministically by filename.
+ *   terminates: bounded by directory entries and max_icds.
+ *   effects:    reads ICD JSON files and writes out_icds[0..count).
+ */
 size_t kira_gaming_scan_vulkan_icds(const char *vulkan_icd_dir,
                                     kira_vulkan_icd_t *out_icds,
                                     size_t max_icds) {
@@ -832,6 +849,13 @@ int kira_gaming_pick_vulkan_icd(const kira_gaming_env_t *env) {
     return 0;
 }
 
+/*
+ * Contract: kira_gaming_detect
+ *   requires:   out_env != NULL.
+ *   ensures:    populates GPU, Vulkan ICD, and runner tool discovery into *out_env.
+ *   terminates: bounded by KIRA_GAMING_MAX_GPUS and KIRA_GAMING_MAX_ICDS.
+ *   effects:    reads sysfs/ICD/PATH entries and writes *out_env.
+ */
 int kira_gaming_detect(const kira_gaming_probe_cfg_t *cfg,
                        kira_gaming_env_t *out_env) {
     if (!out_env) {
@@ -860,6 +884,14 @@ int kira_gaming_detect(const kira_gaming_probe_cfg_t *cfg,
     return KIRA_GAMING_OK;
 }
 
+/*
+ * Contract: kira_gaming_build_launch_plan
+ *   requires:   env != NULL, req != NULL, out_plan != NULL, valid counts and .exe path.
+ *   ensures:    validates paths/args against control bytes and '..' traversal before
+ *               assembling bounded argv and env arrays.
+ *   terminates: bounded by KIRA_GAMING_MAX_ARGV and KIRA_GAMING_MAX_ENV.
+ *   effects:    writes *out_plan only.
+ */
 int kira_gaming_build_launch_plan(const kira_gaming_env_t *env,
                                   const kira_game_launch_req_t *req,
                                   kira_launch_plan_t *out_plan) {
@@ -1203,6 +1235,14 @@ int kira_gaming_validate_cache_path(const char *path) {
     return KIRA_GAMING_OK;
 }
 
+/*
+ * Contract: kira_gaming_validate_shader_cache_path
+ *   requires:   path != NULL.
+ *   ensures:    accepts only absolute non-symlink paths without control/metachars,
+ *               '.' / '..' segments, or /tmp, /var/tmp, /dev/shm prefixes.
+ *   terminates: bounded by strlen(path).
+ *   effects:    calls lstat(path) only.
+ */
 int kira_gaming_validate_shader_cache_path(const char *path) {
     if (!path || path[0] != '/') {
         return -EINVAL;
@@ -1288,6 +1328,14 @@ int kira_gaming_probe_futex_waitv(void) {
     return (rc == -1 && errno == EINVAL) ? 1 : 0;
 }
 
+/*
+ * Contract: kira_gaming_futex_waitv_bounded
+ *   requires:   v != NULL, 1 <= nr <= KIRA_FUTEX_WAITV_MAX, 1 <= max_ms <= KIRA_FUTEX_WAITV_MAX_MS,
+ *               and v[i].reserved == 0 for all i < nr.
+ *   ensures:    invokes SYS_futex_waitv with a bounded CLOCK_MONOTONIC deadline.
+ *   terminates: bounded by max_ms timeout.
+ *   effects:    reads monotonic clock and invokes SYS_futex_waitv.
+ */
 int kira_gaming_futex_waitv_bounded(const kira_futex_waitv_t *v,
                                     uint32_t nr,
                                     uint32_t max_ms) {

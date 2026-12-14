@@ -2,6 +2,15 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_argbuf_vk_module
+ *   requires:   non-NULL hardware profile, entry table, and output layout.
+ *   ensures:    validates descriptor sizes, alignment, and heap bounds with
+ *               overflow-checked offset/slot math and residency verification.
+ *   terminates: bounded by entry_count <= KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    updates caller-provided layout/resolved structs only.
+ */
+
 /* Portable overflow-checked arithmetic helpers */
 static bool mul_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #if defined(__GNUC__) || defined(__clang__)

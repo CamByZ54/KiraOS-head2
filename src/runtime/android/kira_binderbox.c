@@ -107,7 +107,7 @@ int kira_bbox_audit_elf64_align(const uint8_t *buf, size_t len,
         return KIRA_BBOX_ERR_BAD_ELF;
     }
     uint64_t total_ph = (uint64_t)phentsize * (uint64_t)phnum;
-    if (phoff > (uint64_t)len || total_ph > (uint64_t)len - phoff) {
+    if (phoff < ELF64_EHDR_SIZE || phoff > (uint64_t)len || total_ph > (uint64_t)len - phoff) {
         return KIRA_BBOX_ERR_BAD_ELF;
     }
 

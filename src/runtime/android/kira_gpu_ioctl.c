@@ -2,6 +2,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_gpu_ioctl_module
+ *   requires:   non-NULL GPU filter/policy/decoded pointers and valid _IOC command word.
+ *   ensures:    fail-closed IOCTL allowlisting with size, direction, and pointer-wrap checks.
+ *   terminates: bounded linear scan of static ROM allowlist.
+ *   effects:    updates filter allow/deny counters and decoded output struct only.
+ */
+
 /* Allowlist rule flags */
 #define GPU_F_NONE    0x00u
 #define GPU_F_PRIV    0x01u /* Requires privileged_master (modeset/master) */

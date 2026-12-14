@@ -2,6 +2,15 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_mesh_icb_module
+ *   requires:   non-NULL mesh dispatch descriptor or ICB command batch.
+ *   ensures:    atomically validates vertex/primitive/threadgroup/argbuf bounds
+ *               and lowers valid commands into Vulkan DGC records.
+ *   terminates: bounded by count <= KIRA_ICB_MAX_CMDS.
+ *   effects:    updates caller-provided output command buffer and count only.
+ */
+
 /* 64-bit FNV-1a constants */
 #define KIRA_MESH_FNV1A_OFFSET_BASIS 0xCBF29CE484222325ULL
 #define KIRA_MESH_FNV1A_PRIME        0x00000100000001B3ULL

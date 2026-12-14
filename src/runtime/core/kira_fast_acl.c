@@ -177,6 +177,13 @@ static bool kira_acl_token_matches_ace(const kira_acl_token_t *tok,
  * Token & ACL Lifecycle
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_acl_token_init
+ *   requires:   tok == NULL or writable kira_acl_token_t.
+ *   ensures:    zero-initializes *tok, sets principal_id, masks restricted_mask, and copies valid app_domain.
+ *   terminates: always (O(strlen(app_domain))).
+ *   effects:    writes *tok if non-NULL.
+ */
 void kira_acl_token_init(kira_acl_token_t *tok,
                          uint32_t principal_id,
                          uint32_t restricted_mask,
@@ -195,6 +202,13 @@ void kira_acl_token_init(kira_acl_token_t *tok,
     }
 }
 
+/*
+ * Contract: kira_acl_token_add_group
+ *   requires:   tok != NULL && tok->group_count <= KIRA_ACL_MAX_GROUPS.
+ *   ensures:    adds group_id if not already present and capacity remains; returns OK, ERR_FULL, or ERR_ARGS.
+ *   terminates: always (bounded by KIRA_ACL_MAX_GROUPS).
+ *   effects:    mutates tok->group_ids and tok->group_count.
+ */
 kira_acl_err_t kira_acl_token_add_group(kira_acl_token_t *tok, uint32_t group_id) {
     if (tok == NULL || tok->group_count > KIRA_ACL_MAX_GROUPS) {
         return KIRA_ACL_ERR_ARGS;
@@ -211,6 +225,13 @@ kira_acl_err_t kira_acl_token_add_group(kira_acl_token_t *tok, uint32_t group_id
     return KIRA_ACL_OK;
 }
 
+/*
+ * Contract: kira_acl_init
+ *   requires:   acl == NULL or writable kira_acl_t.
+ *   ensures:    zero-initializes *acl with KIRA_ACL_DENY_FIRST enforced.
+ *   terminates: always (O(1)).
+ *   effects:    writes *acl if non-NULL.
+ */
 void kira_acl_init(kira_acl_t *acl, uint32_t flags) {
     if (acl == NULL) {
         return;
@@ -318,6 +339,14 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
  * Strict Path Normalization (rejects relative paths, control chars, '..')
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_acl_normalize_path
+ *   requires:   raw_path != NULL, out_buf != NULL, out_cap >= 2.
+ *   ensures:    normalizes absolute raw_path into out_buf, rejecting relative paths, control chars,
+ *               '..', and overflow; writes *out_len if non-NULL.
+ *   terminates: always (O(strlen(raw_path))).
+ *   effects:    writes out_buf and optional *out_len.
+ */
 kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
                                        char *out_buf,
                                        size_t out_cap,
@@ -379,6 +408,13 @@ kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
  * Pathname AF_UNIX Socket Residual Gate + Preference Domain Isolation
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_acl_unix_gate_init
+ *   requires:   gate == NULL or writable kira_acl_unix_gate_t.
+ *   ensures:    zero-initializes *gate with gate_flags and KIRA_ACL_DENY_FIRST inner ACL.
+ *   terminates: always (O(1)).
+ *   effects:    writes *gate if non-NULL.
+ */
 void kira_acl_unix_gate_init(kira_acl_unix_gate_t *gate, uint32_t gate_flags) {
     if (gate == NULL) {
         return;
@@ -388,6 +424,13 @@ void kira_acl_unix_gate_init(kira_acl_unix_gate_t *gate, uint32_t gate_flags) {
     kira_acl_init(&gate->acl, KIRA_ACL_DENY_FIRST);
 }
 
+/*
+ * Contract: kira_acl_unix_gate_add_rule
+ *   requires:   gate != NULL, path_prefix != NULL, valid cap_mask and effect.
+ *   ensures:    normalizes path_prefix and appends socket rule if < KIRA_ACL_MAX_SOCK_RULES; returns OK or error.
+ *   terminates: always (O(strlen(path_prefix))).
+ *   effects:    mutates gate->sock_rules and gate->sock_rule_count.
+ */
 kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
                                            kira_acl_effect_t effect,
                                            const char *path_prefix,
@@ -559,6 +602,13 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
     return kira_acl_evaluate(acl, tok, desired_cap, NULL);
 }
 
+/*
+ * Contract: kira_fast_acl_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain, and bitmask checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    none outside stack frame.
+ */
 int kira_fast_acl_selftest(void) {
     kira_acl_token_t tok;
     kira_acl_token_init(&tok, 1000U, KIRA_ACL_CAP_ALL, "org.kiraos.notes");

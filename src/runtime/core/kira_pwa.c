@@ -664,6 +664,16 @@ static int validate_contained_path(const char *path) {
     return KIRA_PWA_OK;
 }
 
+/*
+ * Validate a PWA URL (https:// or loopback http://, no userinfo, no '..' traversal).
+ *
+ * Contract:
+ *   requires:   url == NULL || NUL-terminated.
+ *   ensures:    Returns KIRA_PWA_OK iff url is bounded, free of unsafe/control chars,
+ *               uses https:// or loopback http://, and has no '..' path segments.
+ *   terminates: Always terminates in O(min(strlen(url), KIRA_PWA_ARG_BUF_MAX)) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_pwa_validate_url(const char *url) {
     if (url == NULL) {
         return KIRA_PWA_ERR_INVALID_ARG;
@@ -780,6 +790,15 @@ int kira_pwa_validate_url(const char *url) {
     return KIRA_PWA_ERR_UNSAFE_VALUE;
 }
 
+/*
+ * Validate a PWA launch URL, additionally rejecting leading '-' flag injection.
+ *
+ * Contract:
+ *   requires:   url == NULL || NUL-terminated.
+ *   ensures:    Rejects NULL, empty, leading '-', or invalid URLs per kira_pwa_validate_url().
+ *   terminates: Always terminates in O(min(strlen(url), KIRA_PWA_ARG_BUF_MAX)) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_pwa_validate_app_url(const char *url) {
     if (url == NULL) {
         return KIRA_PWA_ERR_INVALID_ARG;
@@ -878,6 +897,16 @@ static bool same_origin(const pwa_parsed_url_t *a, const pwa_parsed_url_t *b) {
     return true;
 }
 
+/*
+ * Check whether start_url is same-origin and path-prefix-contained within scope.
+ *
+ * Contract:
+ *   requires:   start_url/scope == NULL || NUL-terminated.
+ *   ensures:    Returns true iff both URLs are valid, same-origin, scope has no
+ *               query/fragment, and start_url path matches scope on segment boundary.
+ *   terminates: Always terminates in O(strlen(start_url) + strlen(scope)) time.
+ *   effects:    Pure read-only inspection.
+ */
 bool kira_pwa_validate_scope_match(const char *start_url, const char *scope) {
     if (start_url == NULL || scope == NULL) {
         return false;
@@ -914,6 +943,15 @@ bool kira_pwa_validate_scope_match(const char *start_url, const char *scope) {
     return true;
 }
 
+/*
+ * Validate a CSS hex theme color (#RGB, #RGBA, #RRGGBB, or #RRGGBBAA).
+ *
+ * Contract:
+ *   requires:   color == NULL || NUL-terminated.
+ *   ensures:    Returns true iff color matches #[0-9A-Fa-f]{3,4,6,8}.
+ *   terminates: Always terminates in O(strlen(color)) time.
+ *   effects:    Pure read-only inspection.
+ */
 bool kira_pwa_validate_theme_color(const char *color) {
     if (color == NULL || color[0] != '#') {
         return false;
@@ -938,6 +976,16 @@ static bool is_profile_id_char(unsigned char c) {
            c == '_' || c == '-';
 }
 
+/*
+ * Validate a PWA profile identifier against traversal, leading '-', and length bounds.
+ *
+ * Contract:
+ *   requires:   id == NULL || NUL-terminated.
+ *   ensures:    Returns KIRA_PWA_OK iff 1 <= strlen(id) <= KIRA_PWA_PROFILE_ID_MAX,
+ *               id[0] != '-', and all chars are [A-Za-z0-9_-].
+ *   terminates: Always terminates in O(strlen(id)) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_pwa_validate_profile_id(const char *id) {
     if (id == NULL) {
         return KIRA_PWA_ERR_INVALID_ARG;
@@ -957,6 +1005,15 @@ int kira_pwa_validate_profile_id(const char *id) {
     return KIRA_PWA_OK;
 }
 
+/*
+ * Resolve a safe, contained Chromium user-data-dir path from root and profile_id.
+ *
+ * Contract:
+ *   requires:   profile_root == NULL || NUL-terminated; profile_id NUL-terminated; out_dir writable.
+ *   ensures:    Validates root containment and profile_id, then writes <root>/<id> into out_dir.
+ *   terminates: Always terminates in O(strlen(root) + strlen(profile_id)) time.
+ *   effects:    Mutates only out_dir[0..out_cap-1].
+ */
 int kira_pwa_resolve_profile_dir(const char *profile_root,
                                  const char *profile_id,
                                  char *out_dir,
@@ -997,6 +1054,15 @@ int kira_pwa_resolve_profile_dir(const char *profile_root,
     return KIRA_PWA_OK;
 }
 
+/*
+ * Initialize a kira_pwa_manifest_t structure to default browser display mode.
+ *
+ * Contract:
+ *   requires:   out == NULL || out is writable.
+ *   ensures:    Zeroes *out and sets display = KIRA_PWA_DISPLAY_BROWSER when non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *out.
+ */
 void kira_pwa_manifest_init(kira_pwa_manifest_t *out) {
     if (out == NULL) {
         return;
@@ -1005,6 +1071,15 @@ void kira_pwa_manifest_init(kira_pwa_manifest_t *out) {
     out->display = KIRA_PWA_DISPLAY_BROWSER;
 }
 
+/*
+ * Convert a kira_pwa_display_t enum to its W3C manifest string representation.
+ *
+ * Contract:
+ *   requires:   Any kira_pwa_display_t value.
+ *   ensures:    Returns a non-NULL static string literal.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function.
+ */
 const char *kira_pwa_display_to_string(kira_pwa_display_t display) {
     switch (display) {
         case KIRA_PWA_DISPLAY_BROWSER:    return "browser";
@@ -1015,6 +1090,15 @@ const char *kira_pwa_display_to_string(kira_pwa_display_t display) {
     }
 }
 
+/*
+ * Parse a W3C PWA display mode string (case-insensitive) into kira_pwa_display_t.
+ *
+ * Contract:
+ *   requires:   str == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Returns KIRA_PWA_OK and sets *out for standalone/fullscreen/minimal-ui/browser.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *out on success.
+ */
 int kira_pwa_parse_display(const char *str, kira_pwa_display_t *out) {
     if (str == NULL || out == NULL) {
         return KIRA_PWA_ERR_INVALID_ARG;
@@ -1038,6 +1122,16 @@ int kira_pwa_parse_display(const char *str, kira_pwa_display_t *out) {
     return KIRA_PWA_ERR_INVALID_MANIFEST;
 }
 
+/*
+ * Parse and validate an RFC 8259 PWA manifest JSON buffer into kira_pwa_manifest_t.
+ *
+ * Contract:
+ *   requires:   json == NULL || json[0..json_len-1] readable; out == NULL || writable.
+ *   ensures:    Enforces KIRA_PWA_MAX_FILE_SIZE, nesting depth <= KIRA_PWA_MAX_DEPTH,
+ *               rejects embedded NULs and unsafe characters, and populates *out on KIRA_PWA_OK.
+ *   terminates: Always terminates in O(json_len) time.
+ *   effects:    Mutates only *out on success.
+ */
 int kira_pwa_parse_json(const char *json, size_t json_len, kira_pwa_manifest_t *out) {
     if (json == NULL || out == NULL || json_len == 0U) {
         return KIRA_PWA_ERR_INVALID_ARG;
@@ -1189,9 +1283,33 @@ int kira_pwa_parse_json(const char *json, size_t json_len, kira_pwa_manifest_t *
     return KIRA_PWA_OK;
 }
 
+/*
+ * Open, read, and parse a PWA manifest JSON file safely (O_NOFOLLOW + S_ISREG).
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Rejects control chars, '..' path segments, symlinks, non-regular
+ *               files, and oversized files; parses JSON via kira_pwa_parse_json().
+ *   terminates: Always terminates in O(file_size) time (bounded by KIRA_PWA_MAX_FILE_SIZE).
+ *   effects:    Read-only file I/O, temporary heap allocation, mutates *out.
+ */
 int kira_pwa_parse_file(const char *path, kira_pwa_manifest_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_PWA_ERR_INVALID_ARG;
+    }
+    size_t path_len = 0U;
+    while (path[path_len] != '\0') {
+        if (path_len >= 4095U) {
+            return KIRA_PWA_ERR_OVERFLOW;
+        }
+        unsigned char c = (unsigned char)path[path_len];
+        if (c < 0x20U || c == 0x7FU) {
+            return KIRA_PWA_ERR_UNSAFE_VALUE;
+        }
+        path_len++;
+    }
+    if (has_dotdot_path_segment(path, path_len)) {
+        return KIRA_PWA_ERR_UNSAFE_VALUE;
     }
 
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -1478,6 +1596,16 @@ static int argv_push(kira_pwa_argv_t *out, const char *arg) {
     return KIRA_PWA_OK;
 }
 
+/*
+ * Build a sanitized Chromium argv vector for launching a validated PWA manifest.
+ *
+ * Contract:
+ *   requires:   manifest readable; opts == NULL || readable; out_argv writable.
+ *   ensures:    Validates start_url, scope, browser path, profile_dir containment,
+ *               and theme color; populates out_argv->argv[] without overflow.
+ *   terminates: Always terminates in O(KIRA_PWA_ARGV_MAX) time.
+ *   effects:    Mutates *out_argv; may read lockdown web config if lockdown_jitless is set.
+ */
 int kira_pwa_build_argv(const kira_pwa_manifest_t *manifest,
                         const kira_pwa_launch_opts_t *opts,
                         kira_pwa_argv_t *out_argv) {
@@ -1707,6 +1835,15 @@ static bool is_static_safe_flag(const char *arg) {
            strcmp(arg, "--disable-gpu") == 0;
 }
 
+/*
+ * Format a shell-safe Chromium PWA launch command string from manifest and options.
+ *
+ * Contract:
+ *   requires:   manifest readable; opts == NULL || readable; out_cmd writable for out_cap.
+ *   ensures:    Builds argv via kira_pwa_build_argv() and POSIX-quotes dynamic arguments.
+ *   terminates: Always terminates in O(KIRA_PWA_ARGV_MAX) time.
+ *   effects:    Mutates out_cmd[0..out_cap-1].
+ */
 int kira_pwa_format_launch_cmd(const kira_pwa_manifest_t *manifest,
                                const kira_pwa_launch_opts_t *opts,
                                char *out_cmd,
@@ -1781,6 +1918,16 @@ static bool validate_strict_profile_dir(const char *profile_dir) {
     return has_non_slash;
 }
 
+/*
+ * Format a minimal strict HTTPS Chromium command line with validated profile_dir.
+ *
+ * Contract:
+ *   requires:   https_url/profile_dir == NULL || NUL-terminated; out_buf writable for out_cap.
+ *   ensures:    Returns 0 iff https_url is strict https:// and profile_dir is clean absolute path;
+ *               returns -1 and clears out_buf[0] otherwise.
+ *   terminates: Always terminates in O(strlen(https_url) + strlen(profile_dir)) time.
+ *   effects:    Mutates out_buf[0..out_cap-1].
+ */
 int kira_pwa_build_chromium_cmd(const char *https_url,
                                 const char *profile_dir,
                                 char *out_buf,
@@ -1806,6 +1953,15 @@ int kira_pwa_build_chromium_cmd(const char *https_url,
     return 0;
 }
 
+/*
+ * Map a KIRA_PWA_* status code to a static human-readable string.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static string literal.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function.
+ */
 const char *kira_pwa_strerror(int err) {
     switch (err) {
         case KIRA_PWA_OK:                   return "ok";
@@ -1834,6 +1990,16 @@ static const char *pwa_fs_magic_name(uint64_t magic) {
     }
 }
 
+/*
+ * Probe whether profile_dir resides on a filesystem supporting fscrypt v2 (ext4/f2fs).
+ *
+ * Contract:
+ *   requires:   profile_dir == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Rejects control chars, '..' segments, symlinks, and non-directories;
+ *               populates *out via fstatfs() on O_NOFOLLOW | O_DIRECTORY fd.
+ *   terminates: Always terminates in O(strlen(profile_dir)) time.
+ *   effects:    Read-only directory open/fstatfs; mutates *out.
+ */
 int kira_pwa_probe_fscrypt_v2(const char *profile_dir, kira_pwa_fscrypt_status_t *out) {
     if (profile_dir == NULL || profile_dir[0] == '\0' || out == NULL) {
         return -EINVAL;
@@ -1886,6 +2052,16 @@ int kira_pwa_probe_fscrypt_v2(const char *profile_dir, kira_pwa_fscrypt_status_t
     return 0;
 }
 
+/*
+ * Build a PWA profile lock/teardown plan based on fscrypt_active status.
+ *
+ * Contract:
+ *   requires:   out == NULL || writable.
+ *   ensures:    Returns -EINVAL if out == NULL; otherwise sets cgroup_kill_first,
+ *               evict_fscrypt_v2_key = fscrypt_active, and require_populated_zero.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *out.
+ */
 int kira_pwa_build_lock_plan(bool fscrypt_active, kira_pwa_lock_plan_t *out) {
     if (out == NULL) {
         return -EINVAL;
@@ -1896,6 +2072,15 @@ int kira_pwa_build_lock_plan(bool fscrypt_active, kira_pwa_lock_plan_t *out) {
     return 0;
 }
 
+/*
+ * Run self-tests for fscrypt v2 probing and PWA profile lock plan construction.
+ *
+ * Contract:
+ *   requires:   /tmp exists and is an accessible directory.
+ *   ensures:    Returns 0 iff all assertions pass; negative error code otherwise.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Read-only fstatfs probe on /tmp.
+ */
 int kira_pwa_w28_selftest(void) {
     kira_pwa_fscrypt_status_t st;
     if (kira_pwa_probe_fscrypt_v2(NULL, &st) != -EINVAL) {
@@ -1970,6 +2155,16 @@ static int pwa_validate_secure_context(const char *url) {
     return KIRA_PWA_ERR_UNSAFE_VALUE;
 }
 
+/*
+ * Validate that start_url (and optional scope) use a secure context and match scope.
+ *
+ * Contract:
+ *   requires:   start_url/scope == NULL || NUL-terminated.
+ *   ensures:    Returns KIRA_PWA_OK iff start_url and optional scope are https:// or
+ *               loopback http://localhost|127.0.0.1 and scope matches start_url.
+ *   terminates: Always terminates in O(strlen(start_url) + strlen(scope)) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_pwa_validate_origin_scope(const char *start_url, const char *scope) {
     int rc = pwa_validate_secure_context(start_url);
     if (rc != KIRA_PWA_OK) {
@@ -1987,6 +2182,15 @@ int kira_pwa_validate_origin_scope(const char *start_url, const char *scope) {
     return KIRA_PWA_OK;
 }
 
+/*
+ * Run self-tests for PWA secure-context and origin/scope confinement validation.
+ *
+ * Contract:
+ *   requires:   None.
+ *   ensures:    Returns 0 iff all origin/scope validation test cases pass.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 int kira_pwa_origin_selftest(void) {
     if (kira_pwa_validate_origin_scope("https://app.example.com/ui/home",
                                        "https://app.example.com/ui/") != KIRA_PWA_OK) return -1;

@@ -93,10 +93,10 @@ size_t kira_shimdb_count(void) {
 
 /*
  * Contract: kira_shimdb_lookup
- *   requires:   exe_name != NULL and out != NULL (or returns negative error).
+ *   requires:   exe_path != NULL && exe_path[0] != '\0' && out != NULL.
  *   ensures:    bounded case-insensitive shim match against static AppCompat table.
  *   terminates: bounded by static shim entry count.
- *   effects:    writes *out only.
+ *   effects:    writes *out only; zero heap allocation.
  */
 int kira_shimdb_lookup(const char *exe_path, uint32_t host_ram_mib,
                        uint32_t gfx_api_mask, kira_shim_plan_t *out) {

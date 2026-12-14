@@ -72,6 +72,14 @@ static inline bool kira_vkdesc_type_valid(kira_vkdesc_type_t type)
  * Descriptor Pool & Set Layout Implementation
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_vkdesc_pool_init
+ *   requires:   pool != NULL, config != NULL, config->max_sets > 0, total capacity > 0.
+ *   ensures:    overflow-checks slot allocation and initializes descriptor pool state;
+ *               returns KIRA_VKDESC_OK on success or error without leaking memory.
+ *   terminates: always, in O(config->max_sets) time.
+ *   effects:    allocates pool->slots and pool->free_stack and mutates *pool.
+ */
 kira_vkdesc_status_t kira_vkdesc_pool_init(
     kira_vkdesc_pool_t *pool,
     const kira_vkdesc_pool_config_t *config)
@@ -150,6 +158,14 @@ void kira_vkdesc_pool_destroy(kira_vkdesc_pool_t *pool)
     memset(pool, 0, sizeof(*pool));
 }
 
+/*
+ * Contract: kira_vkdesc_validate_layout
+ *   requires:   layout != NULL, layout->bindings != NULL, layout->binding_count > 0.
+ *   ensures:    verifies binding uniqueness, valid types/stages/flags, variable-count
+ *               placement, and overflow-free per-type descriptor sums.
+ *   terminates: always, in O(binding_count^2) time.
+ *   effects:    writes out_type_totals if non-NULL; no pool mutation.
+ */
 kira_vkdesc_status_t kira_vkdesc_validate_layout(
     const kira_vkdesc_set_layout_t *layout,
     uint32_t out_type_totals[KIRA_VKDESC_TYPE_COUNT])
@@ -229,6 +245,14 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_alloc_set
+ *   requires:   pool != NULL && pool->initialized && layout != NULL && out_set != NULL.
+ *   ensures:    atomically checks capacity and overflow before mutating pool state;
+ *               returns generational set handle on KIRA_VKDESC_OK.
+ *   terminates: always, in O(binding_count^2) time.
+ *   effects:    mutates *pool and *out_set.
+ */
 kira_vkdesc_status_t kira_vkdesc_alloc_set(
     kira_vkdesc_pool_t *pool,
     const kira_vkdesc_set_layout_t *layout,
@@ -314,6 +338,14 @@ kira_vkdesc_status_t kira_vkdesc_alloc_set(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_free_set
+ *   requires:   pool != NULL && pool->initialized.
+ *   ensures:    validates handle generation/bounds and FREE_DESCRIPTOR_SET flag,
+ *               returns descriptor counts, and bumps slot generation to prevent UAF.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *pool on KIRA_VKDESC_OK.
+ */
 kira_vkdesc_status_t kira_vkdesc_free_set(
     kira_vkdesc_pool_t *pool,
     kira_vkdesc_set_handle_t set)
@@ -541,6 +573,13 @@ kira_vkdesc_status_t kira_vkdesc_pool_verify(const kira_vkdesc_pool_t *pool)
  * Bindless Generational Slot Table Implementation
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_vkdesc_bindless_init
+ *   requires:   table != NULL, 1 <= capacity <= KIRA_VKDESC_BINDLESS_MAX_SLOTS.
+ *   ensures:    allocates and initializes generational bindless slot table.
+ *   terminates: always, in O(capacity) time.
+ *   effects:    allocates table->slots and table->free_stack and mutates *table.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_init(
     kira_vkdesc_bindless_table_t *table,
     uint32_t capacity)
@@ -588,6 +627,13 @@ void kira_vkdesc_bindless_destroy(kira_vkdesc_bindless_table_t *table)
     memset(table, 0, sizeof(*table));
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_alloc
+ *   requires:   table != NULL && table->initialized && entry != NULL && out_handle != NULL.
+ *   ensures:    allocates free slot if available and returns (generation << 16) | idx.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *table and *out_handle.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_alloc(
     kira_vkdesc_bindless_table_t *table,
     const kira_vkdesc_bindless_entry_t *entry,
@@ -621,6 +667,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_alloc(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_free
+ *   requires:   table != NULL && table->initialized.
+ *   ensures:    rejects invalid or stale handles; frees slot and advances generation.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *table.
+ */
 kira_vkdesc_status_t kira_vkdesc_bindless_free(
     kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_handle_t handle)

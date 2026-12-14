@@ -2,6 +2,15 @@
 
 #include "kira_scene_fsm.h"
 
+/*
+ * Contract: kira_scene_fsm_module
+ *   requires:   non-NULL scene table/settings and valid scene_id/PID/cgroup_dir.
+ *   ensures:    enforces legal UIScene FSM transitions, bounded slot/RSS math,
+ *               and traversal-safe cgroup/POSIX freeze operations.
+ *   terminates: bounded by KIRA_SCENE_MAX_SLOTS and fixed-size I/O buffers.
+ *   effects:    updates scene table/settings and target cgroup/process state.
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -418,27 +427,44 @@ int kira_scene_refresh_rss(kira_scene_table_t *tbl, uint32_t scene_id) {
     return 0;
 }
 
-int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze) {
+static bool is_valid_cgroup_dir(const char *cgroup_dir) {
     if (cgroup_dir == NULL || cgroup_dir[0] == '\0') {
+        return false;
+    }
+    if (strstr(cgroup_dir, "..") != NULL) {
+        return false;
+    }
+    for (size_t i = 0U; cgroup_dir[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)cgroup_dir[i];
+        if (c < 0x20U || c == 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze) {
+    if (!is_valid_cgroup_dir(cgroup_dir)) {
         return -EINVAL;
     }
     if (freeze != 0 && freeze != 1) {
         return -EINVAL;
     }
-
-    char freeze_path[256];
-    int path_len = snprintf(freeze_path, sizeof(freeze_path), "%s/cgroup.freeze", cgroup_dir);
-    if (path_len <= 0) {
-        return -EINVAL;
-    }
-    if ((size_t)path_len >= sizeof(freeze_path)) {
+    if (strlen(cgroup_dir) + sizeof("/cgroup.freeze") > 256U) {
         return -ENAMETOOLONG;
     }
 
-    int fd = open(freeze_path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
+    int dir_fd = open(cgroup_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir_fd < 0) {
         int err = errno;
         return (err > 0) ? -err : -EACCES;
+    }
+
+    int fd = openat(dir_fd, "cgroup.freeze", O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    int open_err = errno;
+    (void)close(dir_fd);
+    if (fd < 0) {
+        return (open_err > 0) ? -open_err : -EACCES;
     }
 
     const char *val = (freeze == 1) ? "1\n" : "0\n";

@@ -67,6 +67,15 @@ static inline void kira_elfsym_wr64(uint8_t *p, uint64_t v) {
 }
 
 /* Exact standard GNU hash: h = 5381; h = h * 33 + c */
+/*
+ * Compute the standard 32-bit ELF DT_GNU_HASH (djb2) digest for name.
+ *
+ * Contract:
+ *   requires:   name == NULL || name is NUL-terminated.
+ *   ensures:    Returns 0 if name == NULL, else the unsigned 32-bit GNU hash.
+ *   terminates: Always terminates in O(strlen(name)) time.
+ *   effects:    Pure read-only computation; no memory mutations or I/O.
+ */
 uint32_t kira_elfsym_gnu_hash(const char *name) {
     if (!name) {
         return 0u;
@@ -79,6 +88,15 @@ uint32_t kira_elfsym_gnu_hash(const char *name) {
 }
 
 /* Exact standard System V ABI ELF hash */
+/*
+ * Compute the standard 32-bit ELF SysV DT_HASH digest for name.
+ *
+ * Contract:
+ *   requires:   name == NULL || name is NUL-terminated.
+ *   ensures:    Returns 0 if name == NULL, else the unsigned 32-bit SysV hash.
+ *   terminates: Always terminates in O(strlen(name)) time.
+ *   effects:    Pure read-only computation; no memory mutations or I/O.
+ */
 uint32_t kira_elfsym_sysv_hash(const char *name) {
     if (!name) {
         return 0u;
@@ -95,6 +113,16 @@ uint32_t kira_elfsym_sysv_hash(const char *name) {
     return h;
 }
 
+/*
+ * Decode a little-endian 24-byte Elf64_Sym entry from buf.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] readable; out == NULL || *out writable.
+ *   ensures:    Returns KIRA_ELFSYM_OK and populates *out iff buf != NULL, out != NULL,
+ *               and len >= KIRA_ELFSYM_SYM_SIZE; else KIRA_ELFSYM_ERR_ARGS/BOUNDS.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes *out on success; no heap allocation or I/O.
+ */
 int kira_elfsym_decode_sym(const uint8_t *buf, size_t len, kira_elfsym_sym_t *out) {
     if (!buf || !out) {
         return KIRA_ELFSYM_ERR_ARGS;
@@ -111,6 +139,16 @@ int kira_elfsym_decode_sym(const uint8_t *buf, size_t len, kira_elfsym_sym_t *ou
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Encode a kira_elfsym_sym_t into little-endian 24-byte Elf64_Sym format.
+ *
+ * Contract:
+ *   requires:   in == NULL || *in readable; buf == NULL || buf[0..len-1] writable.
+ *   ensures:    Returns KIRA_ELFSYM_OK and writes 24 bytes iff in != NULL, buf != NULL,
+ *               and len >= KIRA_ELFSYM_SYM_SIZE; else KIRA_ELFSYM_ERR_ARGS/BOUNDS.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes buf[0..23] on success; no heap allocation or I/O.
+ */
 int kira_elfsym_encode_sym(const kira_elfsym_sym_t *in, uint8_t *buf, size_t len) {
     if (!in || !buf) {
         return KIRA_ELFSYM_ERR_ARGS;
@@ -127,6 +165,16 @@ int kira_elfsym_encode_sym(const kira_elfsym_sym_t *in, uint8_t *buf, size_t len
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Parse and validate the 16-byte DT_GNU_HASH header.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] readable; out == NULL || *out writable.
+ *   ensures:    Returns KIRA_ELFSYM_OK iff len >= KIRA_ELFSYM_GNU_HEADER_SIZE and
+ *               nbuckets > 0 and bloom_size > 0; else KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes *out on success; no heap allocation or I/O.
+ */
 int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
                                  kira_elfsym_gnu_header_t *out) {
     if (!buf || !out) {
@@ -146,6 +194,16 @@ int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Parse and validate the 8-byte SysV DT_HASH header.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] readable; out == NULL || *out writable.
+ *   ensures:    Returns KIRA_ELFSYM_OK iff len >= KIRA_ELFSYM_SYSV_HEADER_SIZE and
+ *               nbucket > 0; else KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes *out on success; no heap allocation or I/O.
+ */
 int kira_elfsym_parse_sysv_header(const uint8_t *buf, size_t len,
                                   kira_elfsym_sysv_header_t *out) {
     if (!buf || !out) {
@@ -163,6 +221,15 @@ int kira_elfsym_parse_sysv_header(const uint8_t *buf, size_t len,
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Initialize an empty symbol table builder.
+ *
+ * Contract:
+ *   requires:   b == NULL || *b is writable.
+ *   ensures:    If b != NULL, sets names=NULL, syms=NULL, count=0, capacity=0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *b if non-NULL; no heap allocation or I/O.
+ */
 void kira_elfsym_builder_init(kira_elfsym_builder_t *b) {
     if (!b) {
         return;
@@ -173,6 +240,15 @@ void kira_elfsym_builder_init(kira_elfsym_builder_t *b) {
     b->capacity = 0u;
 }
 
+/*
+ * Release all heap memory owned by a symbol table builder and reset it.
+ *
+ * Contract:
+ *   requires:   b == NULL || *b was initialized by kira_elfsym_builder_init.
+ *   ensures:    Frees all stored symbol names, arrays, and zeroes builder fields.
+ *   terminates: Always terminates in O(b->count) time.
+ *   effects:    Frees heap allocations and mutates *b.
+ */
 void kira_elfsym_builder_free(kira_elfsym_builder_t *b) {
     if (!b) {
         return;
@@ -200,6 +276,16 @@ static char *kira_elfsym_strdup(const char *s) {
     return copy;
 }
 
+/*
+ * Append a symbol definition to a symbol table builder.
+ *
+ * Contract:
+ *   requires:   b == NULL || *b is initialized; in == NULL || (*in readable, in->name NUL-terminated).
+ *   ensures:    Duplicates in->name and appends symbol with overflow-checked capacity
+ *               growth; returns KIRA_ELFSYM_OK or KIRA_ELFSYM_ERR_ARGS/OVERFLOW/NOMEM.
+ *   terminates: Always terminates in amortized O(1) + O(strlen(in->name)) time.
+ *   effects:    Allocates/reallocates heap buffers and mutates *b.
+ */
 int kira_elfsym_builder_add(kira_elfsym_builder_t *b, const kira_elfsym_input_t *in) {
     if (!b || !in || !in->name) {
         return KIRA_ELFSYM_ERR_ARGS;
@@ -306,6 +392,15 @@ static uint64_t kira_elfsym_bloom_mask(uint32_t hash, uint32_t bloom_shift) {
     return (1ULL << bit1) | (1ULL << bit2);
 }
 
+/*
+ * Release all heap-allocated ELF symbol/hash tables owned by img.
+ *
+ * Contract:
+ *   requires:   img == NULL || *img was populated by kira_elfsym_builder_build or zeroed.
+ *   ensures:    Frees dynsym, dynstr, gnu_hash, sysv_hash and zeroes *img.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Frees heap allocations and mutates *img.
+ */
 void kira_elfsym_image_free(kira_elfsym_image_t *img) {
     if (!img) {
         return;
@@ -317,6 +412,16 @@ void kira_elfsym_image_free(kira_elfsym_image_t *img) {
     memset(img, 0, sizeof(*img));
 }
 
+/*
+ * Build .dynsym, .dynstr, DT_GNU_HASH, and SysV DT_HASH tables from builder b.
+ *
+ * Contract:
+ *   requires:   b == NULL || *b is valid; opts == NULL || *opts readable; out writable if non-NULL.
+ *   ensures:    Partitions symbols into unhashed/hashed, computes overflow-safe table
+ *               sizes, and populates *out with heap buffers on KIRA_ELFSYM_OK.
+ *   terminates: Always terminates in O(count log count) time.
+ *   effects:    Allocates temporary and output heap buffers; mutates *out.
+ */
 int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
                               const kira_elfsym_build_opts_t *opts,
                               kira_elfsym_image_t *out) {
@@ -600,6 +705,15 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Construct a non-owning read-only view over a built kira_elfsym_image_t.
+ *
+ * Contract:
+ *   requires:   img == NULL || *img is readable.
+ *   ensures:    Returns a zeroed view if img == NULL, else a view aliasing img buffers.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only projection; no heap allocation or I/O.
+ */
 kira_elfsym_view_t kira_elfsym_view_from_image(const kira_elfsym_image_t *img) {
     kira_elfsym_view_t v;
     memset(&v, 0, sizeof(v));
@@ -637,6 +751,16 @@ static int kira_elfsym_dynstr_eq(const uint8_t *dynstr, size_t dynstr_len,
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Resolve the NUL-terminated symbol name for sym_idx in view.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; out_name writable if non-NULL.
+ *   ensures:    Verifies sym_idx < nsyms and NUL termination within .dynstr; on
+ *               KIRA_ELFSYM_OK sets *out_name into view->dynstr; else KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates in O(dynstr_len - st_name) time.
+ *   effects:    Writes *out_name on success; no heap allocation or I/O.
+ */
 int kira_elfsym_get_sym_name(const kira_elfsym_view_t *view,
                              uint32_t sym_idx,
                              const char **out_name) {
@@ -664,6 +788,17 @@ int kira_elfsym_get_sym_name(const kira_elfsym_view_t *view,
     return KIRA_ELFSYM_OK;
 }
 
+/*
+ * Look up symbol name in view using the DT_GNU_HASH bloom filter and chains.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; name == NULL || NUL-terminated;
+ *               out_idx, out_sym, out_stats writable when non-NULL.
+ *   ensures:    Validates all table extents without overflow; returns KIRA_ELFSYM_OK
+ *               on exact match, KIRA_ELFSYM_ERR_NOT_FOUND, or KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates bounded by chain_avail_entries.
+ *   effects:    Writes optional out_idx, out_sym, out_stats; no heap allocation or I/O.
+ */
 int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
                            const char *name,
                            uint32_t *out_idx,
@@ -782,6 +917,17 @@ int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
     return KIRA_ELFSYM_ERR_NOT_FOUND;
 }
 
+/*
+ * Look up symbol name in view using the SysV DT_HASH bucket and chain table.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; name == NULL || NUL-terminated;
+ *               out_idx, out_sym, out_stats writable when non-NULL.
+ *   ensures:    Validates extents and walks chains bounded by hdr.nchain (cycle-safe);
+ *               returns KIRA_ELFSYM_OK, KIRA_ELFSYM_ERR_NOT_FOUND, or KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates in at most hdr.nchain chain steps.
+ *   effects:    Writes optional out_idx, out_sym, out_stats; no heap allocation or I/O.
+ */
 int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
                             const char *name,
                             uint32_t *out_idx,
@@ -871,6 +1017,16 @@ int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
     return KIRA_ELFSYM_ERR_NOT_FOUND;
 }
 
+/*
+ * Look up symbol name in view, preferring DT_GNU_HASH and falling back to SysV.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; name == NULL || NUL-terminated.
+ *   ensures:    Dispatches to kira_elfsym_lookup_gnu if gnu_hash is present, else
+ *               kira_elfsym_lookup_sysv if sysv_hash is present, else KIRA_ELFSYM_ERR_ARGS.
+ *   terminates: Always terminates bounded by hash table size.
+ *   effects:    Writes optional out_idx, out_sym, out_stats; no heap allocation or I/O.
+ */
 int kira_elfsym_lookup(const kira_elfsym_view_t *view,
                        const char *name,
                        uint32_t *out_idx,
@@ -888,6 +1044,15 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
     return KIRA_ELFSYM_ERR_ARGS;
 }
 
+/*
+ * Map a KIRA_ELFSYM_* status code to a static human-readable description.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elfsym_strerror(int err) {
     switch (err) {
         case KIRA_ELFSYM_OK:              return "OK";

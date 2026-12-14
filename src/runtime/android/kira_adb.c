@@ -2,6 +2,14 @@
 
 #include <string.h>
 
+/*
+ * Contract: kira_adb_module
+ *   requires:   non-NULL frame/header/decoder pointers and bounded payload lengths.
+ *   ensures:    validates ADB header magic, length bounds, and payload checksums fail-closed.
+ *   terminates: linear scan of bounded payload or stream input.
+ *   effects:    updates caller-provided header/message/decoder buffers only.
+ */
+
 /* -------------------------------------------------------------------------
  * Internal Little-Endian Wire Helpers & Input Validation
  * ------------------------------------------------------------------------- */

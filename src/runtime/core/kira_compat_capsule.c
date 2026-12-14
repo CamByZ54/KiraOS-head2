@@ -13,6 +13,13 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+/*
+ * Contract: put_le32
+ *   requires:   dst points to >= 4 writable bytes.
+ *   ensures:    writes v in little-endian byte order to dst[0..3].
+ *   terminates: always (O(1)).
+ *   effects:    writes dst[0..3].
+ */
 static void put_le32(uint8_t *dst, uint32_t v)
 {
     dst[0] = (uint8_t)(v & 0xFFU);
@@ -21,6 +28,13 @@ static void put_le32(uint8_t *dst, uint32_t v)
     dst[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: put_le64
+ *   requires:   dst points to >= 8 writable bytes.
+ *   ensures:    writes v in little-endian byte order to dst[0..7].
+ *   terminates: always (O(1)).
+ *   effects:    writes dst[0..7].
+ */
 static void put_le64(uint8_t *dst, uint64_t v)
 {
     dst[0] = (uint8_t)(v & 0xFFU);
@@ -33,6 +47,13 @@ static void put_le64(uint8_t *dst, uint64_t v)
     dst[7] = (uint8_t)((v >> 56) & 0xFFU);
 }
 
+/*
+ * Contract: is_valid_rule_kind
+ *   requires:   true.
+ *   ensures:    returns 1 iff kind is ERRNO_STUB, ENV_LOCK, or ADDFD_RO; 0 otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static int is_valid_rule_kind(uint32_t kind)
 {
     return (kind == (uint32_t)KIRA_COMPAT_ERRNO_STUB ||
@@ -70,6 +91,14 @@ static int validate_capsule_bounds(const kira_compat_capsule_t *cap)
     return 0;
 }
 
+/*
+ * Contract: kira_compat_build_transcript
+ *   requires:   cap == NULL or readable; (out == NULL && out_cap == 0) or out[0..out_cap-1] writable.
+ *   ensures:    returns exact transcript byte length when out == NULL or out_cap >= needed;
+ *               returns 0 on invalid/unterminated fields or insufficient out_cap.
+ *   terminates: always (bounded by KIRA_COMPAT_MAX_RULES).
+ *   effects:    writes out[0..needed-1] when out != NULL and out_cap >= needed.
+ */
 size_t kira_compat_build_transcript(const kira_compat_capsule_t *cap,
                                     uint8_t *out, size_t out_cap)
 {
@@ -153,6 +182,14 @@ size_t kira_compat_build_transcript(const kira_compat_capsule_t *cap,
     return pos;
 }
 
+/*
+ * Contract: kira_compat_verify_capsule
+ *   requires:   cap != NULL && pubkey != NULL.
+ *   ensures:    returns -EINVAL on malformed bounds, -EBADMSG on Ed25519 verification failure,
+ *               or 0 iff capsule transcript signature verifies under pubkey; scrubs transcript.
+ *   terminates: always (bounded by KIRA_COMPAT_MAX_RULES + Ed25519 verify).
+ *   effects:    none outside stack frame.
+ */
 int kira_compat_verify_capsule(const kira_compat_capsule_t *cap,
                                const uint8_t pubkey[32])
 {
@@ -178,6 +215,14 @@ int kira_compat_verify_capsule(const kira_compat_capsule_t *cap,
     return (valid == 1) ? 0 : -EBADMSG;
 }
 
+/*
+ * Contract: is_safe_rel_path
+ *   requires:   path == NULL or NUL-terminated string.
+ *   ensures:    returns 1 iff path is non-NULL, non-empty, relative (not starting with '/'),
+ *               and contains no '..' path segment; 0 otherwise.
+ *   terminates: always (O(strlen(path))).
+ *   effects:    none (pure).
+ */
 static int is_safe_rel_path(const char *path)
 {
     if (!path || path[0] == '\0' || path[0] == '/') {
@@ -201,6 +246,13 @@ static int is_safe_rel_path(const char *path)
     return 1;
 }
 
+/*
+ * Contract: default_notif_valid
+ *   requires:   notif_fd >= 0 for valid ioctl.
+ *   ensures:    returns 0 iff SECCOMP_IOCTL_NOTIF_ID_VALID succeeds for notif_id; negative errno otherwise.
+ *   terminates: always (O(1) ioctl).
+ *   effects:    queries kernel seccomp notification validity.
+ */
 static int default_notif_valid(int notif_fd, uint64_t notif_id)
 {
     uint64_t id = notif_id;
@@ -213,6 +265,14 @@ static int default_notif_valid(int notif_fd, uint64_t notif_id)
     return 0;
 }
 
+/*
+ * Contract: kira_compat_handle_addfd
+ *   requires:   rel_path is a safe relative path, root_dirfd >= 0, out_fd != NULL.
+ *   ensures:    validates rel_path against traversal, checks notif_id pre-open and post-open (TOCTOU guard),
+ *               opens O_RDONLY beneath root_dirfd with no symlinks, and sets *out_fd on 0; -1 on error.
+ *   terminates: always (O(strlen(rel_path)) + bounded syscalls).
+ *   effects:    writes *out_fd and opens/closes fd on TOCTOU failure.
+ */
 int kira_compat_handle_addfd(int notif_fd, uint64_t notif_id,
                              int root_dirfd, const char *rel_path,
                              kira_compat_notif_valid_fn valid_fn,
@@ -291,6 +351,13 @@ static int selftest_toctou_race(int notif_fd, uint64_t notif_id)
     return (g_selftest_toctou_calls == 1) ? 0 : -ENOENT;
 }
 
+/*
+ * Contract: kira_compat_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff Ed25519 capsule signing/tamper, addfd, TOCTOU guard, and traversal rejection pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    opens /proc/self temporarily for addfd self-test.
+ */
 int kira_compat_selftest(void)
 {
     /* 1. Generate deterministic test Ed25519 keypair. */
@@ -394,6 +461,13 @@ int kira_compat_selftest(void)
 
 /* ---- RFC-W27-T3 (N46): Kira-ActMap Zero-XML Sealed memfd ---- */
 
+/*
+ * Contract: is_valid_actmap_target
+ *   requires:   true.
+ *   ensures:    returns 1 iff kind is LINUX_ELF, PROTON_PE, or ANDROID_PWA.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static int is_valid_actmap_target(uint32_t kind)
 {
     return (kind == (uint32_t)KIRA_ACTMAP_LINUX_ELF ||
@@ -412,6 +486,13 @@ static int has_control_chars(const char *s, size_t len)
     return 0;
 }
 
+/*
+ * Contract: is_safe_actmap_path
+ *   requires:   path points to NUL-terminated string of length len.
+ *   ensures:    returns 1 iff len > 0, no control chars in path[0..len-1], and no '..' substring.
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
 static int is_safe_actmap_path(const char *path, size_t len)
 {
     if (len == 0U) {
@@ -426,6 +507,14 @@ static int is_safe_actmap_path(const char *path, size_t len)
     return 1;
 }
 
+/*
+ * Contract: kira_actmap_build_transcript
+ *   requires:   map == NULL or readable; (out == NULL && out_cap == 0) or out[0..out_cap-1] writable.
+ *   ensures:    returns exact transcript byte length when out == NULL or out_cap >= needed;
+ *               returns 0 on invalid/unterminated fields or insufficient out_cap.
+ *   terminates: always (bounded by KIRA_ACTMAP_MAX_ENTRIES).
+ *   effects:    writes out[0..needed-1] when out != NULL and out_cap >= needed.
+ */
 size_t kira_actmap_build_transcript(const kira_actmap_t *map,
                                     uint8_t *out, size_t out_cap)
 {
@@ -525,6 +614,13 @@ size_t kira_actmap_build_transcript(const kira_actmap_t *map,
     return pos;
 }
 
+/*
+ * Contract: write_all_fd
+ *   requires:   fd >= 0; buf points to len readable bytes.
+ *   ensures:    returns 0 iff all len bytes are written (retrying EINTR); returns -errno/-EIO on failure.
+ *   terminates: always (each non-EINTR write advances off >= 1 or fails).
+ *   effects:    writes to fd.
+ */
 static int write_all_fd(int fd, const uint8_t *buf, size_t len)
 {
     size_t off = 0U;
@@ -544,6 +640,14 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len)
     return 0;
 }
 
+/*
+ * Contract: kira_actmap_verify_and_seal_memfd
+ *   requires:   map != NULL, pubkey != NULL, out_memfd != NULL.
+ *   ensures:    validates magic, version, target_kind, epoch >= min_epoch, entry bounds/paths,
+ *               and Ed25519 signature; on 0, returns sealed read-only memfd in *out_memfd.
+ *   terminates: always (bounded by KIRA_ACTMAP_MAX_ENTRIES + Ed25519 verify + memfd write).
+ *   effects:    creates and seals memfd; writes *out_memfd.
+ */
 int kira_actmap_verify_and_seal_memfd(const kira_actmap_t *map,
                                       const uint8_t pubkey[32],
                                       uint64_t min_epoch,
@@ -636,6 +740,13 @@ int kira_actmap_verify_and_seal_memfd(const kira_actmap_t *map,
     return 0;
 }
 
+/*
+ * Contract: kira_actmap_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff actmap signing, sealed memfd write-protect, tamper, traversal, and rollback checks pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates and closes a temporary sealed memfd.
+ */
 int kira_actmap_selftest(void)
 {
     /* 1. Generate deterministic test Ed25519 keypair. */

@@ -439,6 +439,14 @@ static uint64_t clamp_max_bytes(uint64_t max_bytes) {
     return max_bytes;
 }
 
+/*
+ * Contract: kira_shader_validate_spirv_hdr
+ *   requires:   buf != NULL with at least len readable bytes.
+ *   ensures:    returns 0 iff len >= 20, len % 4 == 0, and LE magic == 0x07230203u;
+ *               returns negative error (-1..-4) on NULL/truncated/unaligned/bad magic.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
 int kira_shader_validate_spirv_hdr(const uint8_t *buf, size_t len) {
     if (!buf) {
         return -1;
@@ -455,6 +463,14 @@ int kira_shader_validate_spirv_hdr(const uint8_t *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: kira_shader_bytes_to_evict
+ *   requires:   true (any uint64_t arguments).
+ *   ensures:    returns exact bytes to evict so current_bytes + incoming_bytes fits
+ *               within clamped cap_bytes without uint64_t underflow or overflow.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 uint64_t kira_shader_bytes_to_evict(uint64_t current_bytes,
                                     uint64_t incoming_bytes,
                                     uint64_t cap_bytes) {
@@ -497,6 +513,14 @@ int kira_shader_replay_policy_validate(const kira_shader_replay_policy_t *policy
     return 0;
 }
 
+/*
+ * Contract: kira_shader_cache_init
+ *   requires:   cache != NULL; capacity <= KIRA_SHADER_MAX_CAP (0 uses default).
+ *   ensures:    on 0, initializes open-addressed hash table and LRU pool with
+ *               clamped max_bytes; returns negative on invalid args or OOM.
+ *   terminates: always, in O(capacity + bucket_count) time.
+ *   effects:    allocates nodes and buckets on heap and mutates *cache.
+ */
 int kira_shader_cache_init(kira_shader_cache_t *cache,
                            size_t capacity,
                            uint64_t max_bytes) {
@@ -549,6 +573,14 @@ void kira_shader_cache_clear(kira_shader_cache_t *cache) {
 
 /* ---------- Core Cache Operations ---------- */
 
+/*
+ * Contract: kira_shader_cache_put
+ *   requires:   cache != NULL && cache->initialized && entry != NULL.
+ *   ensures:    inserts or updates entry if blob_size <= max_bytes and driver_tag/api
+ *               are valid, evicting LRU tail entries as needed to respect caps.
+ *   terminates: always, bounded by cache->count evictions and bucket_count probes.
+ *   effects:    mutates *cache nodes, buckets, LRU list, and stats.
+ */
 int kira_shader_cache_put(kira_shader_cache_t *cache,
                           const kira_shader_entry_t *entry) {
     if (!cache || !cache->initialized || !entry) {
@@ -621,6 +653,14 @@ int kira_shader_cache_put(kira_shader_cache_t *cache,
     return 0;
 }
 
+/*
+ * Contract: kira_shader_cache_get
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    returns 1 and promotes entry to MRU (writing *out if non-NULL) on hit,
+ *               0 on miss, or -1 on invalid arguments.
+ *   terminates: always, in at most cache->bucket_count probe steps.
+ *   effects:    updates *cache stats, LRU order, and optional *out.
+ */
 int kira_shader_cache_get(kira_shader_cache_t *cache,
                           const kira_shader_key_t *key,
                           kira_shader_entry_t *out) {
@@ -777,11 +817,22 @@ static void deserialize_entry(const uint8_t *src, kira_shader_entry_t *e) {
     e->label[KIRA_SHADER_LABEL_MAX - 1u] = '\0';
 }
 
+/*
+ * Contract: kira_shader_cache_save
+ *   requires:   cache != NULL && cache->initialized && is_safe_cache_path(path).
+ *   ensures:    rejects path traversal (".."), leading '-', and symlinks (O_NOFOLLOW);
+ *               writes CRC32-protected binary index atomically when temp path fits.
+ *   terminates: always, in O(cache->count) time.
+ *   effects:    creates/renames index file at path; temporary heap buffer freed before return.
+ */
 int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
     if (!cache || !cache->initialized || !is_safe_cache_path(path)) {
         return -1;
     }
 
+    if (cache->count > SIZE_MAX / KIRA_INDEX_RECORD_SIZE) {
+        return -3;
+    }
     size_t payload_bytes = cache->count * KIRA_INDEX_RECORD_SIZE;
     uint8_t *payload = NULL;
     if (payload_bytes > 0u) {
@@ -878,6 +929,14 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
     return rc;
 }
 
+/*
+ * Contract: kira_shader_cache_load
+ *   requires:   cache != NULL && is_safe_cache_path(path).
+ *   ensures:    opens path with O_NOFOLLOW, validates 64-byte header, exact file size,
+ *               and CRC32 before staging; *cache is untouched on any error.
+ *   terminates: always, in O(entry_cnt) time.
+ *   effects:    reads file at path and replaces *cache on 0.
+ */
 int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
     if (!cache || !is_safe_cache_path(path)) {
         return -1;
@@ -1119,6 +1178,13 @@ static bool is_valid_shader_api(kira_shader_api_t api) {
     return v >= (int)KIRA_SHADER_API_VULKAN && v <= (int)KIRA_SHADER_API_ZINK_GL;
 }
 
+/*
+ * Contract: kira_shader_compute_vault_key
+ *   requires:   out_key != NULL (32 writable bytes); api_origin is a valid shader API.
+ *   ensures:    writes deterministic domain-separated SHA-256 vault key to out_key.
+ *   terminates: always (fixed 48-byte SHA-256 compression).
+ *   effects:    writes out_key[0..31] only.
+ */
 int kira_shader_compute_vault_key(uint32_t capsule_id,
                                   kira_shader_api_t api_origin,
                                   uint32_t vendor_id,
@@ -1157,6 +1223,14 @@ int kira_shader_compute_vault_key(uint32_t capsule_id,
     return 0;
 }
 
+/*
+ * Contract: kira_shader_icd_policy_check
+ *   requires:   pol != NULL with valid api_origin.
+ *   ensures:    returns 0 iff software fallback is permitted when is_software_icd is true
+ *               and requested_vram_mb <= pol->max_vram_mb; negative errno otherwise.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 int kira_shader_icd_policy_check(const kira_icd_policy_t *pol,
                                  bool is_software_icd,
                                  uint32_t requested_vram_mb) {
