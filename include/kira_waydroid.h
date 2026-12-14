@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/ioctl.h>
+#include "kira_hugepage.h"
 #include "kira_mglru_psi.h"
 
 #define KIRA_WAYDROID_VERSION         "1.6.0"
@@ -26,8 +27,49 @@
 #define KIRA_WAYDROID_APK_MAX_BYTES   (512ULL * 1024ULL * 1024ULL)
 #define KIRA_WAYDROID_APK_MAX_ENTRIES 65535U
 
-/* Scoped binderfs isolation limits (RFC-W20-T3-A) */
+/* Scoped binderfs isolation limits */
 #define KIRA_WAYDROID_BINDERFS_MAX_NODES 8U
+
+/* Page-size alignment constants (4 KiB legacy, 16 KiB Android 15+ target) */
+#define KIRA_WAYDROID_PAGE_SIZE_4K    4096U
+#define KIRA_WAYDROID_PAGE_SIZE_16K   16384U
+
+/* Minimum staging arena size backed by 2 MiB MADV_HUGEPAGE mapping */
+#define KIRA_WAYDROID_STAGING_MIN_BYTES KIRA_HUGEPAGE_SIZE
+
+/* Linux capability bit positions for Android container confinement */
+#define KIRA_WAYDROID_CAP_CHOWN             (1ULL << 0)
+#define KIRA_WAYDROID_CAP_DAC_OVERRIDE      (1ULL << 1)
+#define KIRA_WAYDROID_CAP_FOWNER            (1ULL << 3)
+#define KIRA_WAYDROID_CAP_FSETID            (1ULL << 4)
+#define KIRA_WAYDROID_CAP_KILL              (1ULL << 5)
+#define KIRA_WAYDROID_CAP_SETGID            (1ULL << 6)
+#define KIRA_WAYDROID_CAP_SETUID            (1ULL << 7)
+#define KIRA_WAYDROID_CAP_NET_BIND_SERVICE  (1ULL << 10)
+#define KIRA_WAYDROID_CAP_NET_ADMIN         (1ULL << 12)
+#define KIRA_WAYDROID_CAP_NET_RAW           (1ULL << 13)
+#define KIRA_WAYDROID_CAP_IPC_LOCK          (1ULL << 14)
+#define KIRA_WAYDROID_CAP_SYS_MODULE        (1ULL << 16)
+#define KIRA_WAYDROID_CAP_SYS_RAWIO         (1ULL << 17)
+#define KIRA_WAYDROID_CAP_SYS_CHROOT        (1ULL << 18)
+#define KIRA_WAYDROID_CAP_SYS_PTRACE        (1ULL << 19)
+#define KIRA_WAYDROID_CAP_SYS_ADMIN         (1ULL << 21)
+#define KIRA_WAYDROID_CAP_MKNOD             (1ULL << 27)
+#define KIRA_WAYDROID_CAP_AUDIT_WRITE       (1ULL << 29)
+
+/* Confined Android runtime capability allow-list and forbidden mask */
+#define KIRA_WAYDROID_CAP_SAFE_MASK                                         \
+    (KIRA_WAYDROID_CAP_CHOWN | KIRA_WAYDROID_CAP_FOWNER |                   \
+     KIRA_WAYDROID_CAP_FSETID | KIRA_WAYDROID_CAP_KILL |                    \
+     KIRA_WAYDROID_CAP_NET_BIND_SERVICE | KIRA_WAYDROID_CAP_IPC_LOCK)
+
+#define KIRA_WAYDROID_CAP_FORBIDDEN_MASK                                    \
+    (KIRA_WAYDROID_CAP_DAC_OVERRIDE | KIRA_WAYDROID_CAP_SETGID |            \
+     KIRA_WAYDROID_CAP_SETUID | KIRA_WAYDROID_CAP_NET_ADMIN |               \
+     KIRA_WAYDROID_CAP_NET_RAW | KIRA_WAYDROID_CAP_SYS_MODULE |             \
+     KIRA_WAYDROID_CAP_SYS_RAWIO | KIRA_WAYDROID_CAP_SYS_CHROOT |           \
+     KIRA_WAYDROID_CAP_SYS_PTRACE | KIRA_WAYDROID_CAP_SYS_ADMIN |           \
+     KIRA_WAYDROID_CAP_MKNOD | KIRA_WAYDROID_CAP_AUDIT_WRITE)
 
 /* Standard Waydroid property keys */
 #define KIRA_WAYDROID_PROP_MULTI_WINDOWS       "persist.waydroid.multi_windows"
@@ -130,29 +172,64 @@ typedef struct {
     bool     allow_privileged_lxc_in_session;
 } kira_waydroid_isolation_t;
 
+typedef struct {
+    char            pkg[KIRA_WAYDROID_PKG_MAX];
+    char            apk_path[KIRA_WAYDROID_PATH_MAX];
+    char            rootfs_path[KIRA_WAYDROID_PATH_MAX];
+    char            binder_node[KIRA_WAYDROID_PATH_MAX];
+    uint32_t        page_size;
+    uint32_t        session_uid;
+    uint32_t        session_gid;
+    uint64_t        cap_mask;
+    bool            no_new_privs;
+    bool            memfd_enforced;
+    bool            ashmem_forbidden;
+    bool            binderfs_isolated;
+    kira_huge_buf_t staging_arena;
+    size_t          staging_capacity;
+    size_t          staging_used;
+} kira_waydroid_launch_plan_t;
+
 /* -------------------------------------------------------------------------
  * Configuration (waydroid.cfg INI) API
  * ------------------------------------------------------------------------- */
 
-/* Initializes a configuration struct to empty defaults. */
+/*
+ * Initializes a configuration struct to empty defaults.
+ * requires:   cfg may be NULL (no-op) or valid pointer to kira_waydroid_cfg_t.
+ * ensures:    all fields zeroed when cfg != NULL.
+ * terminates: O(1)
+ * effects:    writes *cfg.
+ */
 void kira_waydroid_cfg_init(kira_waydroid_cfg_t *cfg);
 
 /*
  * Parses Waydroid INI configuration text (e.g. /var/lib/waydroid/waydroid.cfg).
- * Extracts [waydroid] keys (arch, images_path, binder, vendor_type) and
- * [properties] key-value pairs. Ignores '#' and ';' comments and blank lines.
+ * requires:   cfg != NULL; ini_text != NULL when ini_len > 0.
+ * ensures:    returns KIRA_WAYDROID_OK on valid INI, or negative error code.
+ * terminates: O(ini_len)
+ * effects:    mutates *cfg.
  */
 kira_waydroid_err_t kira_waydroid_cfg_parse(kira_waydroid_cfg_t *cfg,
                                             const char *ini_text,
                                             size_t ini_len);
 
 /*
- * Validates that all 4 required [waydroid] properties (arch, images_path,
- * binder, vendor_type) are present and contain safe, well-formed values.
+ * Validates that all 4 required [waydroid] properties are present and safe.
+ * requires:   cfg != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff all core fields and props are valid.
+ * terminates: O(cfg->prop_count)
+ * effects:    none (read-only).
  */
 kira_waydroid_err_t kira_waydroid_cfg_validate(const kira_waydroid_cfg_t *cfg);
 
-/* Looks up a property value in cfg->props by key. Returns NULL if absent. */
+/*
+ * Looks up a property value in cfg->props by key. Returns NULL if absent.
+ * requires:   cfg != NULL, key != NULL.
+ * ensures:    returns pointer into cfg->props[i].value or NULL.
+ * terminates: O(cfg->prop_count)
+ * effects:    none (read-only).
+ */
 const char *kira_waydroid_cfg_get_prop(const kira_waydroid_cfg_t *cfg,
                                        const char *key);
 
@@ -216,7 +293,8 @@ bool kira_waydroid_validate_mime(const char *mime);
  * - Opens with O_RDONLY | O_NOFOLLOW | O_CLOEXEC, verifies regular file and
  *   bounded size (<= KIRA_WAYDROID_APK_MAX_BYTES).
  * - Verifies ZIP local header magic (PK\x03\x04) and parses the ZIP Central
- *   Directory (PK\x05\x06 EOCD -> PK\x01\x02 entries).
+ *   Directory (PK\x05\x06 EOCD -> PK\x01\x02 entries) using 2 MiB hugepage
+ *   arenas for large directories.
  * - Rejects zip-slip entry paths containing '..' path components, leading '/',
  *   backslashes, control chars, or embedded NUL bytes.
  * - Verifies AndroidManifest.xml exists and counts classes*.dex and lib/ entries.
@@ -330,7 +408,7 @@ kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
                                                    size_t out_cap);
 
 /* -------------------------------------------------------------------------
- * Scoped binderfs & Split-Privilege Wayland Socket Isolation API (RFC-W20-T3-A)
+ * Scoped binderfs & Split-Privilege Wayland Socket Isolation API
  * ------------------------------------------------------------------------- */
 
 /*
@@ -345,7 +423,7 @@ kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
 int kira_waydroid_validate_isolation(const kira_waydroid_isolation_t *iso);
 
 /* -------------------------------------------------------------------------
- * Waydroid Android APK Binder Bridge Hardening API (Team 3 Wave 20)
+ * Waydroid Android APK Binder Bridge Hardening API
  * ------------------------------------------------------------------------- */
 
 /*
@@ -364,7 +442,59 @@ int kira_waydroid_validate_apk_bridge(const char *binder_node,
                                       const char *install_dir);
 
 /* -------------------------------------------------------------------------
- * Wave 21 L5a: Waydroid 0 MiB Idle Teardown + Private binderfs + memfd
+ * Runtime Launch Hardening, 16 KiB Alignment & 2 MiB Staging Arena API
+ * ------------------------------------------------------------------------- */
+
+/* Returns true iff value is non-zero and 16 KiB (16384-byte) aligned. */
+bool kira_waydroid_is_16k_aligned(uint64_t value);
+
+/*
+ * Validates binderfs / ashmem / memfd runtime IPC policy:
+ * - binder_node must be a safe "/dev/binderfs/<node>" or "/dev/binder[0-9]*" path.
+ * - memfd_enforced must be true.
+ * - ashmem_path must be NULL/empty (or not "/dev/ashmem") when memfd is enforced.
+ */
+kira_waydroid_err_t kira_waydroid_validate_ipc_runtime(const char *binder_node,
+                                                       const char *ashmem_path,
+                                                       bool memfd_enforced);
+
+/*
+ * Validates Android container capability confinement:
+ * - Requires no_new_privs == true, uid != 0, gid != 0.
+ * - Rejects any bit in KIRA_WAYDROID_CAP_FORBIDDEN_MASK or outside
+ *   KIRA_WAYDROID_CAP_SAFE_MASK.
+ */
+kira_waydroid_err_t kira_waydroid_validate_caps(uint64_t cap_mask,
+                                                bool no_new_privs,
+                                                uint32_t uid,
+                                                uint32_t gid);
+
+/*
+ * Initializes a launch-plan descriptor and allocates its staging arena
+ * (at least KIRA_WAYDROID_STAGING_MIN_BYTES = 2 MiB via kira_huge_alloc,
+ * with no 4 MiB cap).
+ */
+kira_waydroid_err_t kira_waydroid_launch_plan_init(kira_waydroid_launch_plan_t *plan,
+                                                   size_t arena_bytes);
+
+/* Releases the launch-plan staging arena via kira_huge_free and zeroes *plan. */
+void kira_waydroid_launch_plan_free(kira_waydroid_launch_plan_t *plan);
+
+/*
+ * Validates a complete Waydroid launch plan:
+ * - package name, optional apk_path, canonical rootfs_path (no traversal)
+ * - binderfs isolation, memfd enforcement, ashmem prohibition
+ * - 16 KiB page-size alignment
+ * - capability confinement and unprivileged UID/GID
+ * - valid >= 2 MiB MADV_HUGEPAGE staging arena bounds
+ */
+kira_waydroid_err_t kira_waydroid_launch_plan_validate(const kira_waydroid_launch_plan_t *plan);
+
+/* Runs the comprehensive Waydroid runtime and hardening selftest suite. */
+int kira_waydroid_selftest(void);
+
+/* -------------------------------------------------------------------------
+ * Waydroid 0 MiB Idle Teardown + Private binderfs + memfd
  * ------------------------------------------------------------------------- */
 
 typedef struct {
@@ -394,7 +524,7 @@ int kira_wd_w28_selftest(void);
 
 
 /* -------------------------------------------------------------------------
- * Wave 29 M5: Dynamic BINDER_CTL_ADD Allocator (Linux 6.18+/7.4 Rust Binder)
+ * Dynamic BINDER_CTL_ADD Allocator (Linux 6.18+/7.4 Rust Binder)
  * ------------------------------------------------------------------------- */
 
 #define KIRA_WD_MAX_BINDER_NODES 8U
@@ -422,7 +552,7 @@ int kira_wd_w29_selftest(void);
 
 
 /* -------------------------------------------------------------------------
- * Wave 30 P5 Part B: Parent-Side PSI-v2 Throttled readahead(2) Prefetcher
+ * Parent-Side PSI-v2 Throttled readahead(2) Prefetcher
  * ------------------------------------------------------------------------- */
 
 #define KIRA_PREFETCH_MAX_EXTENTS 8U
@@ -450,7 +580,7 @@ int kira_wd_w30_selftest(void);
 
 
 /* -------------------------------------------------------------------------
- * Wave 31 Q5: Kira-BinderFreezeGuard (Two-Phase Binder + Cgroup v2 Freeze)
+ * Kira-BinderFreezeGuard (Two-Phase Binder + Cgroup v2 Freeze)
  * ------------------------------------------------------------------------- */
 
 #define KIRA_WD_FREEZE_DEFAULT_TIMEOUT_MS 100U
@@ -493,7 +623,7 @@ int kira_wd_w31_selftest(void);
 
 
 /* -------------------------------------------------------------------------
- * Wave 47 N210: Kira-Waydroid-GPUFence (Explicit Sync Timeline Handoff)
+ * Kira-Waydroid-GPUFence (Explicit Sync Timeline Handoff)
  * ------------------------------------------------------------------------- */
 
 #define KIRA_W47_GPUFENCE_MIN_TIMEOUT_MS 1U

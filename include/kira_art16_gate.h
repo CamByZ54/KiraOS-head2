@@ -2,11 +2,14 @@
  * KiraOS v0.1.0-alpha — Kira-ART16Gate
  * Android 15-17 16 KiB ELF/RELRO + .dm DexMetadata + gbm_gralloc Page-Alignment Gate
  *
- * Pure ISO C11, 0 B static .bss, 0 heap allocations, overflow-checked.
+ * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE backing for large payloads,
+ * no 4 MiB cap, overflow-checked.
  */
 
 #ifndef KIRA_ART16_GATE_H
 #define KIRA_ART16_GATE_H
+
+#include "kira_hugepage.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,11 +20,12 @@ extern "C" {
 #endif
 
 /* 16 KiB Android 15-17 page alignment constants */
-#define KIRA_ART16_PAGE_SIZE      16384U
-#define KIRA_ART16_PAGE_MASK      (KIRA_ART16_PAGE_SIZE - 1U)
-#define KIRA_ART16_MAX_PHNUM      128U
-#define KIRA_ART16_DM_MAX_ENTRIES 256U
-#define KIRA_ART16_DM_MAX_UNCOMP  (16U * 1024U * 1024U)
+#define KIRA_ART16_PAGE_SIZE       16384U
+#define KIRA_ART16_PAGE_MASK       (KIRA_ART16_PAGE_SIZE - 1U)
+#define KIRA_ART16_MAX_PHNUM       128U
+#define KIRA_ART16_DM_MAX_ENTRIES  1024U
+#define KIRA_ART16_DM_MAX_UNCOMP   (64ULL * 1024ULL * 1024ULL)
+#define KIRA_ART16_APK_MAX_ENTRIES 1048576U
 
 /* Verification status codes */
 typedef enum {
@@ -45,58 +49,82 @@ typedef struct {
     bool                cross_segment_overlap;
     bool                p_align_congruent;
     kira_art16_status_t status;
+    uint32_t            apk_so_count;
+    bool                hugepage_backed;
 } kira_art16_report_t;
 
 /*
- * Verifies an ELF64 little-endian binary for Android 15-17 16 KiB page-size compliance:
- *   - ELF64 magic (\x7fELF, ELFCLASS64, ELFDATA2LSB, EV_CURRENT) and bounds-checked phdr table
- *   - Every PT_LOAD segment has p_align >= 16384 (power of two),
- *     (p_offset % 16384) == (p_vaddr % 16384), and full (p_offset % p_align) == (p_vaddr % p_align)
- *   - No two non-empty PT_LOAD segments share a 16 KiB virtual page
- *   - Any PT_GNU_RELRO segment lies within a valid PT_LOAD segment and either
- *     ends on a 16 KiB boundary or occupies the full remainder of its writable PT_LOAD
+ * Contract: kira_art16_verify_elf64
+ *   requires:   elf != NULL (returns ERR_INVAL otherwise), len >= 64, out may be NULL.
+ *   ensures:    validates ELF64 LE magic, phdr table bounds, PT_LOAD >= 16 KiB
+ *               alignment, 16 KiB congruence, cross-segment 16 KiB non-overlap,
+ *               and PT_GNU_RELRO containment/boundary/file-offset invariants.
+ *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
  */
 kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                                             size_t len,
                                             kira_art16_report_t *out);
 
 /*
- * Strict Layer-3 ELF64 verifier: runs kira_art16_verify_elf64 and additionally
- * enforces full p_align congruence ((p_offset % p_align) == (p_vaddr % p_align))
- * on every PT_LOAD segment.
+ * Contract: kira_art16_verify_elf64_strict
+ *   requires:   elf != NULL, len >= 64, out may be NULL.
+ *   ensures:    runs kira_art16_verify_elf64 and additionally requires full
+ *               p_align congruence ((p_offset % p_align) == (p_vaddr % p_align))
+ *               on every PT_LOAD segment.
+ *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
  */
 kira_art16_status_t kira_art16_verify_elf64_strict(const uint8_t *elf,
                                                    size_t len,
                                                    kira_art16_report_t *out);
 
 /*
- * Verifies that an APK-embedded native shared library (.so) can be mmap()'d directly:
- *   - page_size must be a non-zero power of two
- *   - compression_method must be 0 (STORED / uncompressed)
- *   - zip_data_offset % page_size == 0
+ * Contract: kira_art16_verify_apk_so_offset
+ *   requires:   page_size > 0 and exact power of two (returns ERR_INVAL otherwise).
+ *   ensures:    returns KIRA_ART16_OK iff compression_method == 0 (STORED) and
+ *               (zip_data_offset % page_size) == 0.
+ *   terminates: O(1).
+ *   effects:    none (pure).
  */
 kira_art16_status_t kira_art16_verify_apk_so_offset(uint64_t zip_data_offset,
                                                     uint32_t compression_method,
                                                     uint32_t page_size);
 
 /*
- * Validates an Android ART .dm (DexMetadata) ZIP container header:
- *   - Bounds-checked ZIP Local File Header walk (rejects path traversal and zip bombs)
- *   - Locates primary.prof or baseline.prof and checks ART binary profile magic
- *     ("pro\0" + version "009\0" / "010\0" / "015\0") when stored uncompressed
- *   - Verifies IEEE 802.3 CRC32 integrity of stored payload and matches expected_dex_crc32
- *     when expected_dex_crc32 != 0
+ * Contract: kira_art16_verify_apk
+ *   requires:   apk != NULL, len >= 30, out may be NULL.
+ *   ensures:    walks ZIP Local File Headers without a 4 MiB size cap, rejects
+ *               path traversal and truncated/Zip64-streaming entries, and verifies
+ *               every .so entry is STORED, 16 KiB-aligned, and passes
+ *               kira_art16_verify_elf64_strict.
+ *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
+                                          size_t len,
+                                          kira_art16_report_t *out);
+
+/*
+ * Contract: kira_art16_verify_dm_header
+ *   requires:   dm != NULL, len > 0.
+ *   ensures:    bounds-checks ZIP Local File Headers, rejects path traversal and
+ *               uncompressed totals > KIRA_ART16_DM_MAX_UNCOMP, validates ART
+ *               profile magic ("pro\0" + 009/010/015) and IEEE 802.3 CRC32.
+ *   terminates: bounded by KIRA_ART16_DM_MAX_ENTRIES and len.
+ *   effects:    none (pure).
  */
 kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
                                                 size_t len,
                                                 uint32_t expected_dex_crc32);
 
 /*
- * Validates gbm_gralloc / minigbm buffer stride and 16 KiB allocation alignment
- * using 64-bit overflow-safe arithmetic:
- *   - width, height, bpp > 0
- *   - stride_bytes >= (uint64_t)width * bpp and stride_bytes % bpp == 0
- *   - alloc_size > 0, 16 KiB aligned, and >= align_up_16k((uint64_t)stride_bytes * height)
+ * Contract: kira_art16_verify_gralloc_stride
+ *   requires:   width > 0, height > 0, bpp > 0 (returns ERR_INVAL otherwise).
+ *   ensures:    verifies overflow-safe stride >= width * bpp, stride % bpp == 0,
+ *               and 16 KiB-aligned alloc_size >= align_up_16k(stride * height).
+ *   terminates: O(1).
+ *   effects:    none (pure).
  */
 kira_art16_status_t kira_art16_verify_gralloc_stride(uint32_t width,
                                                      uint32_t height,
@@ -105,20 +133,88 @@ kira_art16_status_t kira_art16_verify_gralloc_stride(uint32_t width,
                                                      uint64_t alloc_size);
 
 /*
- * Computes standard IEEE 802.3 CRC32 (table-free, 0 B .bss) for .dm verification.
+ * Contract: kira_art16_crc32
+ *   requires:   data != NULL when len > 0 (returns 0 if data == NULL).
+ *   ensures:    returns standard IEEE 802.3 CRC32 over data[0..len).
+ *   terminates: O(len).
+ *   effects:    none (pure, 0 B .bss).
  */
 uint32_t kira_art16_crc32(const uint8_t *data, size_t len);
 
 /*
- * Runs built-in self-tests covering ELF64 16 KiB alignment, RELRO bounds,
- * APK .so ZIP offsets, .dm headers, and gralloc stride checks.
- * Returns 0 on success, non-zero on failure.
+ * Contract: kira_art16_alloc_huge_buffer
+ *   requires:   len > 0, out != NULL.
+ *   ensures:    allocates a buffer via kira_huge_alloc (2 MiB MADV_HUGEPAGE mmap
+ *               when len >= KIRA_HUGEPAGE_SIZE, no 4 MiB cap) and satisfies
+ *               kira_huge_truss_buf_valid(out, len) on success.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    populates *out with mapped or heap buffer metadata.
+ */
+bool kira_art16_alloc_huge_buffer(size_t len,
+                                  bool zero_init,
+                                  kira_huge_buf_t *out);
+
+/*
+ * Contract: kira_art16_free_huge_buffer
+ *   requires:   buf may be NULL or initialized by kira_art16_alloc_huge_buffer.
+ *   ensures:    releases mapping/heap backing and zeroes *buf.
+ *   terminates: O(1).
+ *   effects:    unmaps or frees buffer memory and resets *buf fields.
+ */
+void kira_art16_free_huge_buffer(kira_huge_buf_t *buf);
+
+/*
+ * Contract: kira_art16_verify_apk_huge
+ *   requires:   buf != NULL, len >= 30, kira_huge_truss_buf_valid(buf, len).
+ *   ensures:    verifies APK/ELF64-in-APK inside hugepage-backed buffer and
+ *               records hugepage_backed status in *out when out != NULL.
+ *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
+ *   effects:    writes *out if out != NULL.
+ */
+kira_art16_status_t kira_art16_verify_apk_huge(const kira_huge_buf_t *buf,
+                                               size_t len,
+                                               kira_art16_report_t *out);
+
+/*
+ * Contract: kira_art16_verify_elf64_huge
+ *   requires:   buf != NULL, len >= 64, kira_huge_truss_buf_valid(buf, len).
+ *   ensures:    runs kira_art16_verify_elf64_strict on hugepage-backed buffer
+ *               and records hugepage_backed status in *out when out != NULL.
+ *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
+ *   effects:    writes *out if out != NULL.
+ */
+kira_art16_status_t kira_art16_verify_elf64_huge(const kira_huge_buf_t *buf,
+                                                 size_t len,
+                                                 kira_art16_report_t *out);
+
+/*
+ * Contract: kira_art16_verify_dm_huge
+ *   requires:   buf != NULL, len > 0, kira_huge_truss_buf_valid(buf, len).
+ *   ensures:    runs kira_art16_verify_dm_header on hugepage-backed buffer.
+ *   terminates: bounded by KIRA_ART16_DM_MAX_ENTRIES and len.
+ *   effects:    none (pure).
+ */
+kira_art16_status_t kira_art16_verify_dm_huge(const kira_huge_buf_t *buf,
+                                              size_t len,
+                                              uint32_t expected_dex_crc32);
+
+/*
+ * Contract: kira_art16_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, gralloc, hugepage,
+ *               and Layer-3 self-tests pass.
+ *   terminates: O(1) fixed test suite.
+ *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
 int kira_art16_selftest(void);
 
 /*
- * Runs Layer-3 self-tests for cross-segment 16 KiB page overlap and full
- * p_align congruence. Returns 0 on success, non-zero on failure.
+ * Contract: kira_art16_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff cross-segment overlap, p_align congruence,
+ *               hardened RELRO, and >4 MiB hugepage APK/ELF64 checks pass.
+ *   terminates: O(1) fixed test suite.
+ *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
 int kira_art16_layer3_selftest(void);
 

@@ -19,14 +19,6 @@
 #if defined(__has_include)
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
-
-/*
- * Contract: kira_portal_fd_module
- *   requires:   valid fd >= 0 and non-NULL portal request.
- *   ensures:    enforces O_NOFOLLOW/memfd seal verification before passing FDs.
- *   terminates: constant time.
- *   effects:    updates portal audit state only.
- */
 #define KIRA_HAVE_LINUX_OPENAT2_H 1
 #endif
 #endif
@@ -37,6 +29,10 @@ struct open_how {
     uint64_t mode;
     uint64_t resolve;
 };
+#endif
+
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02ULL
 #endif
 
 #ifndef RESOLVE_NO_SYMLINKS
@@ -59,7 +55,12 @@ struct open_how {
 #define MSG_CMSG_CLOEXEC 0x40000000
 #endif
 
-#define KIRA_PORTAL_WIRE_MAGIC 0x4B504644U /* "KPFD" */
+#ifndef NAME_MAX
+#define NAME_MAX 255
+#endif
+
+#define KIRA_PORTAL_WIRE_MAGIC   0x4B504644U /* "KPFD" */
+#define KIRA_PICKER_STATE_MAGIC  0x4B504252U /* "KPBR" */
 
 typedef struct {
     uint32_t magic;
@@ -68,9 +69,44 @@ typedef struct {
     uint8_t  reserved[3];
 } kira_portal_wire_msg_t;
 
+typedef struct {
+    uint32_t        magic;
+    uint32_t        initialized;
+    kira_huge_buf_t arena;
+    uint64_t        prng_seq;
+} kira_picker_global_state_t;
+
+/* Non-zero initialized so the module contributes 0 B to .bss. */
+static kira_picker_global_state_t g_picker_state = {
+    .magic = KIRA_PICKER_STATE_MAGIC,
+    .initialized = 0U,
+    .arena = { NULL, 0U, false },
+    .prng_seq = 0x9E3779B97F4A7C15ULL
+};
+
+/*
+ * Contract: validate_rel_path
+ *   requires:   rel_path may be NULL or a NUL-terminated string.
+ *   ensures:    returns 0 iff rel_path is non-empty, < PATH_MAX, not absolute, contains no empty/'.'/'..'
+ *               segments, and contains no ASCII control characters; otherwise returns -EINVAL/-ENAMETOOLONG.
+ *   terminates: always (bounded by PATH_MAX).
+ *   effects:    none (pure).
+ */
 static int validate_rel_path(const char *rel_path) {
     if (rel_path == NULL || rel_path[0] == '\0' || rel_path[0] == '/') {
         return -EINVAL;
+    }
+
+    size_t total_len = strnlen(rel_path, PATH_MAX);
+    if (total_len >= PATH_MAX) {
+        return -ENAMETOOLONG;
+    }
+
+    for (size_t i = 0; i < total_len; i++) {
+        unsigned char c = (unsigned char)rel_path[i];
+        if (c < 0x20U || c == 0x7FU) {
+            return -EINVAL;
+        }
     }
 
     const char *p = rel_path;
@@ -78,7 +114,11 @@ static int validate_rel_path(const char *rel_path) {
         const char *slash = strchr(p, '/');
         size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
 
-        if (seg_len == 2 && p[0] == '.' && p[1] == '.') {
+        if (seg_len == 0U || seg_len > NAME_MAX) {
+            return (seg_len == 0U) ? -EINVAL : -ENAMETOOLONG;
+        }
+        if ((seg_len == 1U && p[0] == '.') ||
+            (seg_len == 2U && p[0] == '.' && p[1] == '.')) {
             return -EINVAL;
         }
 
@@ -86,11 +126,22 @@ static int validate_rel_path(const char *rel_path) {
             break;
         }
         p = slash + 1;
+        if (*p == '\0') {
+            return -EINVAL;
+        }
     }
 
     return 0;
 }
 
+/*
+ * Contract: validate_secctx_str
+ *   requires:   buf may be NULL; cap is buffer capacity in bytes; allow_empty is 0 or 1.
+ *   ensures:    returns string length >= 0 iff buf is NUL-terminated within cap, satisfies non-empty
+ *               constraint, and contains no control characters, '/', '\\', or ".."; else returns -EINVAL.
+ *   terminates: always (bounded by cap).
+ *   effects:    none (pure).
+ */
 static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
     if (buf == NULL || cap == 0U) {
         return -EINVAL;
@@ -106,7 +157,10 @@ static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
 
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)buf[i];
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == '/' || c == '\\') {
+            return -EINVAL;
+        }
+        if (c == '.' && i + 1U < len && buf[i + 1U] == '.') {
             return -EINVAL;
         }
     }
@@ -114,6 +168,41 @@ static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
     return (int)len;
 }
 
+/*
+ * Contract: validate_dest_name
+ *   requires:   dest_name may be NULL or a NUL-terminated single filename component.
+ *   ensures:    returns 0 iff dest_name is non-empty, <= NAME_MAX, has no '/', is not '.' or '..',
+ *               and contains no control characters; otherwise returns -EINVAL/-ENAMETOOLONG.
+ *   terminates: always (bounded by NAME_MAX + 1).
+ *   effects:    none (pure).
+ */
+static int validate_dest_name(const char *dest_name) {
+    if (dest_name == NULL || dest_name[0] == '\0') {
+        return -EINVAL;
+    }
+    size_t len = strnlen(dest_name, NAME_MAX + 1U);
+    if (len > NAME_MAX) {
+        return -ENAMETOOLONG;
+    }
+    if (strcmp(dest_name, ".") == 0 || strcmp(dest_name, "..") == 0) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)dest_name[i];
+        if (c < 0x20U || c == 0x7FU || c == '/') {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Contract: write_all_fd
+ *   requires:   fd >= 0 and (len == 0 || data != NULL).
+ *   ensures:    writes all len bytes to fd retrying EINTR, returning 0 on complete write or -errno/-EIO.
+ *   terminates: always (monotonically advances written up to len, or exits on error).
+ *   effects:    writes to fd.
+ */
 static int write_all_fd(int fd, const void *data, size_t len) {
     const uint8_t *buf = (const uint8_t *)data;
     size_t written = 0;
@@ -134,6 +223,13 @@ static int write_all_fd(int fd, const void *data, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: read_all_fd
+ *   requires:   fd >= 0 and (max_len == 0 || buf != NULL).
+ *   ensures:    reads up to max_len bytes or EOF from fd into buf; writes *out_len if non-NULL; returns 0 or -errno.
+ *   terminates: always (monotonically advances total up to max_len, or exits on EOF/error).
+ *   effects:    reads from fd and writes to buf and *out_len.
+ */
 static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
     uint8_t *dst = (uint8_t *)buf;
     size_t total = 0;
@@ -157,30 +253,44 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
     return 0;
 }
 
+/*
+ * Contract: open_beneath_fallback
+ *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path validated by validate_rel_path.
+ *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and
+ *               opens final component with open_flags|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
+ *   terminates: always (bounded by number of '/' components in rel_path).
+ *   effects:    opens and closes intermediate directory fds; returns final fd on success.
+ */
 static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags) {
     int cur_dir = dirfd;
     int owned_dir = -1;
     const char *p = rel_path;
-    char comp[256];
+    char comp[NAME_MAX + 1];
 
     for (;;) {
         const char *slash = strchr(p, '/');
         if (slash == NULL) {
-            int fd = openat(cur_dir, p, open_flags);
+            int fd = openat(cur_dir, p, open_flags | O_NOFOLLOW | O_CLOEXEC);
             int err = (fd < 0) ? errno : 0;
-            if (owned_dir >= 0) close(owned_dir);
+            if (owned_dir >= 0) {
+                close(owned_dir);
+            }
             return (fd < 0) ? -err : fd;
         }
         size_t clen = (size_t)(slash - p);
         if (clen == 0U || clen >= sizeof(comp)) {
-            if (owned_dir >= 0) close(owned_dir);
+            if (owned_dir >= 0) {
+                close(owned_dir);
+            }
             return -EINVAL;
         }
         memcpy(comp, p, clen);
         comp[clen] = '\0';
         int next_dir = openat(cur_dir, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         int err = (next_dir < 0) ? errno : 0;
-        if (owned_dir >= 0) close(owned_dir);
+        if (owned_dir >= 0) {
+            close(owned_dir);
+        }
         if (next_dir < 0) {
             return -err;
         }
@@ -193,8 +303,9 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
 /*
  * Contract: kira_portal_open_beneath
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), safe relative rel_path.
- *   ensures:    opens regular file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2 RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS
- *               when available); rejects symlinks and non-regular files (-EISDIR); returns fd >= 0 or -errno.
+ *   ensures:    opens regular file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2
+ *               RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS when available);
+ *               rejects symlinks and non-regular files (-EISDIR for dirs); returns fd >= 0 or -errno.
  *   terminates: always (bounded by path components).
  *   effects:    opens fd on success.
  */
@@ -216,7 +327,7 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     memset(&how, 0, sizeof(how));
     how.flags = (uint64_t)(unsigned int)open_flags;
     how.mode = 0;
-    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
 
     long sys_ret = syscall(SYS_openat2, dirfd, rel_path, &how, sizeof(how));
     if (sys_ret >= 0) {
@@ -243,9 +354,13 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -err;
     }
 
-    if (S_ISDIR(st.st_mode) || !S_ISREG(st.st_mode)) {
+    if (S_ISDIR(st.st_mode)) {
         close(fd);
         return -EISDIR;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
     }
 
     return fd;
@@ -442,7 +557,7 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
 /*
  * Contract: kira_portal_register_secctx
  *   requires:   sockfd >= 0, listen_fd >= 0, close_fd >= 0, req != NULL with valid app_id/sandbox_engine/instance_id.
- *   ensures:    sends validated secctx request and 2 FDs via SCM_RIGHTS over sockfd; returns 0 or negative errno.
+ *   ensures:    validates req fields/magic/version and sends secctx request and 2 FDs via SCM_RIGHTS; returns 0 or -errno.
  *   terminates: always (O(1) syscall).
  *   effects:    sends SCM_RIGHTS message on sockfd.
  */
@@ -450,6 +565,13 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
                                 const kira_portal_secctx_req_t *req) {
     if (sockfd < 0 || listen_fd < 0 || close_fd < 0 || req == NULL) {
         return -EINVAL;
+    }
+    if ((req->magic != 0U && req->magic != KIRA_PORTAL_SECCTX_MAGIC) ||
+        (req->version != 0U && req->version != KIRA_PORTAL_SECCTX_VERSION)) {
+        return -EINVAL;
+    }
+    if (fcntl(listen_fd, F_GETFD) < 0 || fcntl(close_fd, F_GETFD) < 0) {
+        return -EBADF;
     }
 
     int app_len = validate_secctx_str(req->app_id, sizeof(req->app_id), 0);
@@ -513,8 +635,8 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
 /*
  * Contract: kira_portal_recv_secctx
  *   requires:   sockfd >= 0, out_req != NULL, out_listen_fd != NULL, out_close_fd != NULL.
- *   ensures:    receives secctx wire message and exactly 2 FDs, validating magic, version, and strings;
- *               closes received FDs on any validation failure (-EBADMSG/-ECONNRESET).
+ *   ensures:    receives secctx wire message and exactly 2 FDs, validating magic, version, allow_screencopy,
+ *               and strings; closes received FDs on any validation failure (-EBADMSG/-ECONNRESET).
  *   terminates: always (bounded by received cmsg count).
  *   effects:    receives FDs from sockfd and writes *out_req, *out_listen_fd, *out_close_fd.
  */
@@ -600,6 +722,7 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
         (size_t)recvd != sizeof(wire) ||
         wire.magic != KIRA_PORTAL_SECCTX_MAGIC ||
         wire.version != KIRA_PORTAL_SECCTX_VERSION ||
+        wire.allow_screencopy > 1U ||
         total_fds != 2U ||
         got_fds[0] < 0 || got_fds[1] < 0 ||
         validate_secctx_str(wire.app_id, sizeof(wire.app_id), 0) < 0 ||
@@ -620,6 +743,14 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     return 0;
 }
 
+/*
+ * Contract: commit_via_fallback_tmp
+ *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), validated dest_name, (len == 0 || data != NULL).
+ *   ensures:    creates O_EXCL temp file beneath dirfd, writes & fsyncs data, links to dest_name,
+ *               and unlinks temp name; returns 0 or negative errno.
+ *   terminates: always (at most 64 temp-name attempts).
+ *   effects:    creates, writes, links, and unlinks files beneath dirfd.
+ */
 static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
                                    const void *data, size_t len) {
     char tmp_name[128];
@@ -674,7 +805,8 @@ static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
 /*
  * Contract: kira_portal_commit_tmpfile
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), valid single-component dest_name, (len == 0 || data != NULL).
- *   ensures:    atomically writes, fsyncs, and links data as dest_name beneath dirfd via O_TMPFILE or fallback; returns 0 or -errno.
+ *   ensures:    atomically writes, fsyncs, and links data as dest_name beneath dirfd via O_TMPFILE or fallback;
+ *               returns 0 or -errno.
  *   terminates: always (bounded by len and fallback attempts).
  *   effects:    creates and links file beneath dirfd.
  */
@@ -683,13 +815,9 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
     if (dirfd < 0 && dirfd != AT_FDCWD) {
         return -EBADF;
     }
-    if (dest_name == NULL || dest_name[0] == '\0') {
-        return -EINVAL;
-    }
-    if (strchr(dest_name, '/') != NULL ||
-        strcmp(dest_name, ".") == 0 ||
-        strcmp(dest_name, "..") == 0) {
-        return -EINVAL;
+    int name_rc = validate_dest_name(dest_name);
+    if (name_rc < 0) {
+        return name_rc;
     }
     if (len > 0 && data == NULL) {
         return -EINVAL;
@@ -733,12 +861,574 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
     return rc;
 }
 
+/* ============================================================================
+ * Scoped URI-FD Media Picker & Hugepage Container Lease Broker
+ * 0 B static .bss; supports >= 2 MiB MADV_HUGEPAGE arenas (no 4 MiB cap).
+ * ============================================================================ */
+
+/*
+ * Contract: picker_now_mono_ns
+ *   requires:   true.
+ *   ensures:    returns monotonic clock timestamp in nanoseconds, or 0ULL on clock failure.
+ *   terminates: always (O(1) syscall).
+ *   effects:    none.
+ */
+static uint64_t picker_now_mono_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+/*
+ * Contract: picker_detect_media
+ *   requires:   ro_fd >= 0.
+ *   ensures:    reads up to 12 header bytes via pread and returns detected kira_media_kind_t or KIRA_MEDIA_UNKNOWN.
+ *   terminates: always (bounded by 12 bytes).
+ *   effects:    reads from ro_fd without altering file offset.
+ */
+static kira_media_kind_t picker_detect_media(int ro_fd) {
+    uint8_t hdr[12];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t n = pread(ro_fd, hdr + got, sizeof(hdr) - got, (off_t)got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return KIRA_MEDIA_UNKNOWN;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+
+    if (got >= 3U && hdr[0] == 0xFFU && hdr[1] == 0xD8U && hdr[2] == 0xFFU) {
+        return KIRA_MEDIA_JPEG;
+    }
+    if (got >= 8U && memcmp(hdr, "\x89PNG\r\n\x1a\n", 8) == 0) {
+        return KIRA_MEDIA_PNG;
+    }
+    if (got >= 12U && memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WEBP", 4) == 0) {
+        return KIRA_MEDIA_WEBP;
+    }
+    if (got >= 8U && memcmp(hdr + 4, "ftyp", 4) == 0) {
+        return KIRA_MEDIA_ISOBMFF;
+    }
+    return KIRA_MEDIA_UNKNOWN;
+}
+
+/*
+ * Contract: picker_gen_token
+ *   requires:   out != NULL with at least 16 writable bytes.
+ *   ensures:    fills out[0..15] with random token bytes via getrandom or monotonic/PRNG fallback.
+ *   terminates: always (bounded by 16 bytes).
+ *   effects:    writes out[0..15] and may advance g_picker_state.prng_seq.
+ */
+static void picker_gen_token(uint8_t out[16]) {
+    size_t got = 0;
+#ifdef SYS_getrandom
+    while (got < 16U) {
+        long r = syscall(SYS_getrandom, out + got, 16U - got, 0U);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        got += (size_t)r;
+    }
+#endif
+    if (got < 16U) {
+        uint64_t s0 = picker_now_mono_ns() ^
+                      ((uint64_t)(unsigned int)getpid() << 32) ^
+                      (++g_picker_state.prng_seq);
+        uint64_t s1 = (s0 * 0xBF58476D1CE4E5B9ULL) ^
+                      (s0 >> 27) ^
+                      (++g_picker_state.prng_seq);
+        memcpy(out, &s0, 8);
+        memcpy(out + 8, &s1, 8);
+    }
+}
+
+/*
+ * Contract: picker_hex_val
+ *   requires:   true.
+ *   ensures:    returns 0..15 for ASCII hex digit c, or -1 otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static int picker_hex_val(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F') {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+/*
+ * Contract: picker_parse_uri
+ *   requires:   uri != NULL, tok_out != NULL (16 bytes).
+ *   ensures:    validates exact "kira-media://<32-hex>" format (45 bytes) and decodes into tok_out;
+ *               returns 0 on valid URI or -EINVAL otherwise.
+ *   terminates: always (O(1)).
+ *   effects:    writes tok_out[0..15] on success.
+ */
+static int picker_parse_uri(const char *uri, uint8_t tok_out[16]) {
+    if (uri == NULL || tok_out == NULL) {
+        return -EINVAL;
+    }
+    if (strncmp(uri, "kira-media://", 13) != 0 || strnlen(uri, 46U) != 45U) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < 16U; i++) {
+        int hi = picker_hex_val(uri[13U + i * 2U]);
+        int lo = picker_hex_val(uri[13U + i * 2U + 1U]);
+        if (hi < 0 || lo < 0) {
+            return -EINVAL;
+        }
+        tok_out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+/*
+ * Contract: broker_leases_ptr
+ *   requires:   broker != NULL.
+ *   ensures:    returns typed lease array pointer iff broker is valid and initialized, else NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_picker_lease_t *broker_leases_ptr(const kira_portal_broker_t *broker) {
+    if (broker == NULL || broker->magic != KIRA_PORTAL_BROKER_MAGIC ||
+        broker->arena.ptr == NULL || broker->capacity == 0U) {
+        return NULL;
+    }
+    return (kira_picker_lease_t *)broker->arena.ptr;
+}
+
+/*
+ * Contract: broker_sweep_impl
+ *   requires:   leases != NULL || capacity == 0.
+ *   ensures:    closes and clears all active leases with now_ns >= expires_ns and updates *active_count.
+ *   terminates: always (O(capacity)).
+ *   effects:    closes expired lease FDs, zeros expired slots, and decrements *active_count.
+ */
+static void broker_sweep_impl(kira_picker_lease_t *leases, size_t capacity,
+                              size_t *active_count, uint64_t now_ns) {
+    if (leases == NULL || capacity == 0U) {
+        return;
+    }
+    for (size_t i = 0; i < capacity; i++) {
+        if (leases[i].in_use != 0U && now_ns >= leases[i].expires_ns) {
+            if (leases[i].ro_fd >= 0) {
+                close(leases[i].ro_fd);
+            }
+            memset(&leases[i], 0, sizeof(leases[i]));
+            if (active_count != NULL && *active_count > 0U) {
+                (*active_count)--;
+            }
+        }
+    }
+}
+
+/*
+ * Contract: broker_mint_impl
+ *   requires:   leases != NULL, capacity > 0, root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
+ *   ensures:    sweeps expired leases, opens regular media file beneath root_dirfd, mints random kira-media://
+ *               URI bound to peer_uid, and stores lease; returns 0 or negative errno.
+ *   terminates: always (O(capacity)).
+ *   effects:    opens media fd, mutates leases and *active_count, writes uri_out and optional *kind_out.
+ */
+static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
+                            size_t *active_count, int root_dirfd,
+                            const char *rel_path, uint32_t peer_uid,
+                            uint32_t ttl_sec, uint8_t single_shot,
+                            char uri_out[64], kira_media_kind_t *kind_out) {
+    if (leases == NULL || capacity == 0U || root_dirfd < 0 ||
+        rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U || uri_out == NULL) {
+        return -EINVAL;
+    }
+
+    uint64_t now_ns = picker_now_mono_ns();
+    kira_picker_lease_t *slot = NULL;
+    for (size_t i = 0; i < capacity; i++) {
+        if (leases[i].in_use != 0U && now_ns >= leases[i].expires_ns) {
+            if (leases[i].ro_fd >= 0) {
+                close(leases[i].ro_fd);
+            }
+            memset(&leases[i], 0, sizeof(leases[i]));
+            if (active_count != NULL && *active_count > 0U) {
+                (*active_count)--;
+            }
+        }
+        if (slot == NULL && leases[i].in_use == 0U) {
+            slot = &leases[i];
+        }
+    }
+    if (slot == NULL) {
+        return -ENOSPC;
+    }
+
+    int ro_fd = kira_portal_open_beneath(root_dirfd, rel_path, 0);
+    if (ro_fd < 0) {
+        return ro_fd;
+    }
+
+    kira_media_kind_t kind = picker_detect_media(ro_fd);
+    if (kind == KIRA_MEDIA_UNKNOWN) {
+        close(ro_fd);
+        return -EINVAL;
+    }
+
+    uint8_t tok[16];
+    picker_gen_token(tok);
+
+    static const char kHex[] = "0123456789abcdef";
+    memcpy(uri_out, "kira-media://", 13);
+    for (size_t i = 0; i < 16U; i++) {
+        uri_out[13U + i * 2U] = kHex[(tok[i] >> 4) & 0x0FU];
+        uri_out[13U + i * 2U + 1U] = kHex[tok[i] & 0x0FU];
+    }
+    uri_out[45] = '\0';
+
+    uint64_t ttl_ns = (uint64_t)ttl_sec * 1000000000ULL;
+    uint64_t expires_ns = (now_ns <= UINT64_MAX - ttl_ns) ? (now_ns + ttl_ns) : UINT64_MAX;
+
+    memset(slot, 0, sizeof(*slot));
+    memcpy(slot->token, tok, sizeof(tok));
+    slot->expires_ns = expires_ns;
+    slot->ro_fd = ro_fd;
+    slot->peer_uid = peer_uid;
+    slot->media_kind = (uint8_t)kind;
+    slot->single_shot = single_shot ? 1U : 0U;
+    slot->in_use = 1U;
+    if (active_count != NULL) {
+        (*active_count)++;
+    }
+
+    if (kind_out != NULL) {
+        *kind_out = kind;
+    }
+    return 0;
+}
+
+/*
+ * Contract: broker_redeem_impl
+ *   requires:   leases != NULL, capacity > 0, sock_seqpacket >= 0, uri != NULL.
+ *   ensures:    validates URI, constant-time matches token, checks SO_PEERCRED uid == lease->peer_uid (-EACCES),
+ *               verifies O_RDONLY, grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or -errno.
+ *   terminates: always (O(capacity)).
+ *   effects:    grants FD on sock_seqpacket and may close/clear single-shot lease.
+ */
+static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
+                              size_t *active_count, int sock_seqpacket,
+                              const char *uri) {
+    if (leases == NULL || capacity == 0U || sock_seqpacket < 0 || uri == NULL) {
+        return -EINVAL;
+    }
+
+    uint8_t want_tok[16];
+    int parse_rc = picker_parse_uri(uri, want_tok);
+    if (parse_rc < 0) {
+        return parse_rc;
+    }
+
+    uint64_t now_ns = picker_now_mono_ns();
+    broker_sweep_impl(leases, capacity, active_count, now_ns);
+
+    kira_picker_lease_t *lease = NULL;
+    for (size_t i = 0; i < capacity; i++) {
+        if (leases[i].in_use == 0U) {
+            continue;
+        }
+        uint8_t diff = 0U;
+        for (size_t j = 0; j < 16U; j++) {
+            diff |= (uint8_t)(leases[i].token[j] ^ want_tok[j]);
+        }
+        if (diff == 0U) {
+            lease = &leases[i];
+            break;
+        }
+    }
+    if (lease == NULL) {
+        return -ENOENT;
+    }
+
+    struct ucred cred;
+    memset(&cred, 0, sizeof(cred));
+    socklen_t clen = (socklen_t)sizeof(cred);
+    if (getsockopt(sock_seqpacket, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0) {
+        return -errno;
+    }
+    if (clen != (socklen_t)sizeof(cred) || cred.pid <= 0 ||
+        cred.uid != lease->peer_uid) {
+        return -EACCES;
+    }
+
+    int fl = fcntl(lease->ro_fd, F_GETFL);
+    if (fl < 0 || (fl & O_ACCMODE) != O_RDONLY) {
+        return -EPERM;
+    }
+
+    if (lseek(lease->ro_fd, 0, SEEK_SET) < 0) {
+        return -errno;
+    }
+
+    uint64_t rem_ns = (lease->expires_ns > now_ns) ? (lease->expires_ns - now_ns) : 0ULL;
+    uint32_t ttl_rem = (uint32_t)((rem_ns + 999999999ULL) / 1000000000ULL);
+    if (ttl_rem == 0U) {
+        ttl_rem = 1U;
+    }
+
+    int rc = kira_portal_grant_fd(sock_seqpacket, lease->ro_fd, ttl_rem);
+    if (rc < 0) {
+        return rc;
+    }
+
+    if (lease->single_shot != 0U) {
+        if (lease->ro_fd >= 0) {
+            close(lease->ro_fd);
+        }
+        memset(lease, 0, sizeof(*lease));
+        if (active_count != NULL && *active_count > 0U) {
+            (*active_count)--;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Contract: picker_ensure_default_arena
+ *   requires:   true.
+ *   ensures:    returns pointer to KIRA_PICKER_MAX_LEASES lease slots in g_picker_state.arena, or NULL on OOM.
+ *   terminates: always (O(1)).
+ *   effects:    may allocate g_picker_state.arena via kira_huge_alloc.
+ */
+static kira_picker_lease_t *picker_ensure_default_arena(void) {
+    if (g_picker_state.initialized != 0U && g_picker_state.arena.ptr != NULL) {
+        return (kira_picker_lease_t *)g_picker_state.arena.ptr;
+    }
+    size_t bytes = (size_t)KIRA_PICKER_MAX_LEASES * sizeof(kira_picker_lease_t);
+    if (!kira_huge_alloc(bytes, true, &g_picker_state.arena)) {
+        return NULL;
+    }
+    g_picker_state.initialized = 1U;
+    return (kira_picker_lease_t *)g_picker_state.arena.ptr;
+}
+
+/*
+ * Contract: kira_portal_broker_init
+ *   requires:   broker != NULL.
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE lease table via kira_huge_alloc (no 4 MiB cap) and
+ *               initializes broker->capacity and broker->magic; returns 0 or -EINVAL/-EOVERFLOW/-ENOMEM.
+ *   terminates: always (O(1) mmap/madvise).
+ *   effects:    allocates hugepage arena and writes *broker.
+ */
+int kira_portal_broker_init(kira_portal_broker_t *broker, size_t min_leases) {
+    if (broker == NULL) {
+        return -EINVAL;
+    }
+    memset(broker, 0, sizeof(*broker));
+
+    size_t bytes = KIRA_HUGEPAGE_SIZE;
+    if (min_leases > 0U) {
+        if (min_leases > (SIZE_MAX / sizeof(kira_picker_lease_t))) {
+            return -EOVERFLOW;
+        }
+        size_t req_bytes = min_leases * sizeof(kira_picker_lease_t);
+        if (req_bytes > bytes) {
+            bytes = req_bytes;
+        }
+    }
+
+    if (!kira_huge_alloc(bytes, true, &broker->arena)) {
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&broker->arena, bytes)) {
+        kira_huge_free(&broker->arena);
+        return -ENOMEM;
+    }
+
+    size_t total_bytes = (broker->arena.mapped_len > 0U) ? broker->arena.mapped_len : bytes;
+    broker->capacity = total_bytes / sizeof(kira_picker_lease_t);
+    broker->active_count = 0U;
+    broker->magic = KIRA_PORTAL_BROKER_MAGIC;
+    return 0;
+}
+
+/*
+ * Contract: kira_portal_broker_destroy
+ *   requires:   broker may be NULL or initialized kira_portal_broker_t.
+ *   ensures:    closes all active lease FDs, frees hugepage arena via kira_huge_free, and zeros *broker.
+ *   terminates: always (O(broker->capacity)).
+ *   effects:    closes open lease FDs, unmaps/frees arena, clears *broker.
+ */
+void kira_portal_broker_destroy(kira_portal_broker_t *broker) {
+    if (broker == NULL) {
+        return;
+    }
+    kira_picker_lease_t *leases = broker_leases_ptr(broker);
+    if (leases != NULL) {
+        for (size_t i = 0; i < broker->capacity; i++) {
+            if (leases[i].in_use != 0U && leases[i].ro_fd >= 0) {
+                close(leases[i].ro_fd);
+            }
+        }
+    }
+    kira_huge_free(&broker->arena);
+    memset(broker, 0, sizeof(*broker));
+}
+
+/*
+ * Contract: kira_portal_broker_sweep
+ *   requires:   broker may be NULL or initialized kira_portal_broker_t.
+ *   ensures:    closes and clears all active leases in broker with now_ns >= expires_ns.
+ *   terminates: always (O(broker->capacity)).
+ *   effects:    closes expired lease FDs and updates broker->active_count.
+ */
+void kira_portal_broker_sweep(kira_portal_broker_t *broker, uint64_t now_ns) {
+    kira_picker_lease_t *leases = broker_leases_ptr(broker);
+    if (leases == NULL) {
+        return;
+    }
+    broker_sweep_impl(leases, broker->capacity, &broker->active_count, now_ns);
+}
+
+/*
+ * Contract: kira_portal_broker_mint_uri
+ *   requires:   broker initialized, root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
+ *   ensures:    mints scoped kira-media:// URI backed by broker's hugepage lease table; returns 0 or -errno.
+ *   terminates: always (O(broker->capacity)).
+ *   effects:    opens media fd, mutates broker lease table, writes uri_out and optional *kind_out.
+ */
+int kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
+                                const char *rel_path, uint32_t peer_uid,
+                                uint32_t ttl_sec, uint8_t single_shot,
+                                char uri_out[64], kira_media_kind_t *kind_out) {
+    kira_picker_lease_t *leases = broker_leases_ptr(broker);
+    if (leases == NULL) {
+        return -EINVAL;
+    }
+    return broker_mint_impl(leases, broker->capacity, &broker->active_count,
+                            root_dirfd, rel_path, peer_uid, ttl_sec,
+                            single_shot, uri_out, kind_out);
+}
+
+/*
+ * Contract: kira_portal_broker_redeem_fd
+ *   requires:   broker initialized, sock_seqpacket >= 0, uri != NULL.
+ *   ensures:    validates URI and SO_PEERCRED uid, grants ro_fd via SCM_RIGHTS; returns 0 or negative errno.
+ *   terminates: always (O(broker->capacity)).
+ *   effects:    grants FD on sock_seqpacket and may revoke single-shot lease.
+ */
+int kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacket,
+                                 const char *uri) {
+    kira_picker_lease_t *leases = broker_leases_ptr(broker);
+    if (leases == NULL) {
+        return -EINVAL;
+    }
+    return broker_redeem_impl(leases, broker->capacity, &broker->active_count,
+                              sock_seqpacket, uri);
+}
+
+/*
+ * Contract: kira_picker_reset_all
+ *   requires:   true.
+ *   ensures:    closes all active picker lease FDs and frees default picker arena.
+ *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
+ *   effects:    closes open lease FDs and frees g_picker_state.arena.
+ */
+void kira_picker_reset_all(void) {
+    if (g_picker_state.initialized != 0U && g_picker_state.arena.ptr != NULL) {
+        kira_picker_lease_t *leases = (kira_picker_lease_t *)g_picker_state.arena.ptr;
+        for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
+            if (leases[i].in_use != 0U && leases[i].ro_fd >= 0) {
+                close(leases[i].ro_fd);
+            }
+        }
+        kira_huge_free(&g_picker_state.arena);
+    }
+    g_picker_state.initialized = 0U;
+}
+
+/*
+ * Contract: kira_picker_sweep_expired
+ *   requires:   true.
+ *   ensures:    closes and clears all active picker leases with now_ns >= expires_ns.
+ *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
+ *   effects:    closes expired lease FDs and mutates default picker arena.
+ */
+void kira_picker_sweep_expired(uint64_t now_ns) {
+    if (g_picker_state.initialized == 0U || g_picker_state.arena.ptr == NULL) {
+        return;
+    }
+    broker_sweep_impl((kira_picker_lease_t *)g_picker_state.arena.ptr,
+                      KIRA_PICKER_MAX_LEASES, NULL, now_ns);
+}
+
+/*
+ * Contract: kira_picker_mint_uri
+ *   requires:   root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
+ *   ensures:    opens rel_path beneath root_dirfd, verifies known media header, mints random kira-media:// URI
+ *               bound to peer_uid, and stores lease in default picker arena; returns 0 or negative errno.
+ *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
+ *   effects:    opens media fd, mutates default picker arena, writes uri_out and optional *kind_out.
+ */
+int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid,
+                         uint32_t ttl_sec, uint8_t single_shot, char uri_out[64],
+                         kira_media_kind_t *kind_out) {
+    if (root_dirfd < 0 || rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U ||
+        uri_out == NULL) {
+        return -EINVAL;
+    }
+    kira_picker_lease_t *leases = picker_ensure_default_arena();
+    if (leases == NULL) {
+        return -ENOMEM;
+    }
+    return broker_mint_impl(leases, KIRA_PICKER_MAX_LEASES, NULL,
+                            root_dirfd, rel_path, peer_uid, ttl_sec,
+                            single_shot, uri_out, kind_out);
+}
+
+/*
+ * Contract: kira_picker_redeem_fd
+ *   requires:   sock_seqpacket >= 0, uri != NULL.
+ *   ensures:    constant-time matches token, verifies SO_PEERCRED uid == lease->peer_uid (-EACCES),
+ *               grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or negative errno.
+ *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
+ *   effects:    grants FD on sock_seqpacket and may close/clear single-shot lease.
+ */
+int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
+    if (sock_seqpacket < 0 || uri == NULL) {
+        return -EINVAL;
+    }
+    uint8_t want_tok[16];
+    int parse_rc = picker_parse_uri(uri, want_tok);
+    if (parse_rc < 0) {
+        return parse_rc;
+    }
+    if (g_picker_state.initialized == 0U || g_picker_state.arena.ptr == NULL) {
+        return -ENOENT;
+    }
+    return broker_redeem_impl((kira_picker_lease_t *)g_picker_state.arena.ptr,
+                              KIRA_PICKER_MAX_LEASES, NULL, sock_seqpacket, uri);
+}
+
 /*
  * Contract: kira_portal_run_selftest
  *   requires:   true.
- *   ensures:    returns 0 iff symlink/dir rejection, SCM_RIGHTS roundtrip, and O_TMPFILE commit checks pass.
+ *   ensures:    returns 0 iff symlink/dir/traversal rejection, secctx validation & roundtrip,
+ *               SCM_RIGHTS grant/recv roundtrip, and O_TMPFILE commit checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    creates and cleans up temporary directory and files.
+ *   effects:    creates and cleans up temporary directory, files, and socketpairs.
  */
 int kira_portal_run_selftest(void) {
     char tmpdir[PATH_MAX];
@@ -765,15 +1455,17 @@ int kira_portal_run_selftest(void) {
     }
 
     int sp[2] = { -1, -1 };
+    int sec_sp[2] = { -1, -1 };
     int rc = 0;
     int opened_fd = -1;
     int commit_fd = -1;
+    int rx_listen = -1;
+    int rx_close = -1;
     kira_portal_grant_t grant;
     grant.fd = -1;
     grant.grant_ttl_sec = 0;
     grant.writable = 0;
 
-    /* 1. Prepare regular file, subdirectory, and symlink inside tmpdir. */
     static const char kSeedPayload[] = "kira-portal-fd-seed-v0.1.0-alpha";
     static const char kCommitPayload[] = "kira-portal-atomic-tmpfile-commit-payload";
 
@@ -799,7 +1491,7 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 2. Verify symlink rejection. */
+    /* 1. Verify symlink rejection. */
     int sym_fd = kira_portal_open_beneath(dirfd, "link_to_seed.txt", 0);
     if (sym_fd >= 0) {
         close(sym_fd);
@@ -807,7 +1499,7 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 3. Verify directory FD rejection (S_ISDIR -> -EISDIR). */
+    /* 2. Verify directory FD rejection (S_ISDIR -> -EISDIR). */
     int sub_fd = kira_portal_open_beneath(dirfd, "subdir", 0);
     if (sub_fd >= 0) {
         close(sub_fd);
@@ -815,6 +1507,33 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
     if (sub_fd != -EISDIR) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+
+    /* 3. Verify path traversal and malformed relative path rejection. */
+    static const char *const kBadPaths[] = {
+        "/etc/passwd",
+        "../seed.txt",
+        "subdir/../seed.txt",
+        "subdir//seed.txt",
+        "seed.txt/",
+        ".",
+        ""
+    };
+    for (size_t i = 0; i < sizeof(kBadPaths) / sizeof(kBadPaths[0]); i++) {
+        int bad_fd = kira_portal_open_beneath(dirfd, kBadPaths[i], 0);
+        if (bad_fd >= 0) {
+            close(bad_fd);
+            rc = -EPERM;
+            goto cleanup;
+        }
+        if (bad_fd != -EINVAL) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+    if (kira_portal_open_beneath(dirfd, NULL, 0) != -EINVAL) {
         rc = -EPROTO;
         goto cleanup;
     }
@@ -859,7 +1578,46 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 5. Verify kira_portal_commit_tmpfile atomic commit + readback. */
+    /* 5. Verify secctx validation and SCM_RIGHTS roundtrip. */
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sec_sp) < 0) {
+        rc = -errno;
+        goto cleanup;
+    }
+    kira_portal_secctx_req_t bad_secctx;
+    memset(&bad_secctx, 0, sizeof(bad_secctx));
+    snprintf(bad_secctx.app_id, sizeof(bad_secctx.app_id), "../bad");
+    snprintf(bad_secctx.sandbox_engine, sizeof(bad_secctx.sandbox_engine), "bwrap");
+    if (kira_portal_register_secctx(sec_sp[0], opened_fd, grant.fd, &bad_secctx) != -EINVAL) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+
+    kira_portal_secctx_req_t sec_req;
+    memset(&sec_req, 0, sizeof(sec_req));
+    sec_req.magic = KIRA_PORTAL_SECCTX_MAGIC;
+    sec_req.version = KIRA_PORTAL_SECCTX_VERSION;
+    snprintf(sec_req.app_id, sizeof(sec_req.app_id), "org.kiraos.PortalTest");
+    snprintf(sec_req.sandbox_engine, sizeof(sec_req.sandbox_engine), "kira-sandbox");
+    snprintf(sec_req.instance_id, sizeof(sec_req.instance_id), "inst-01");
+    sec_req.allow_screencopy = 0U;
+
+    rc = kira_portal_register_secctx(sec_sp[0], opened_fd, grant.fd, &sec_req);
+    if (rc < 0) {
+        goto cleanup;
+    }
+    kira_portal_secctx_req_t rx_sec;
+    rc = kira_portal_recv_secctx(sec_sp[1], &rx_sec, &rx_listen, &rx_close);
+    if (rc < 0) {
+        goto cleanup;
+    }
+    if (rx_listen < 0 || rx_close < 0 ||
+        strcmp(rx_sec.app_id, "org.kiraos.PortalTest") != 0 ||
+        strcmp(rx_sec.sandbox_engine, "kira-sandbox") != 0) {
+        rc = -EBADMSG;
+        goto cleanup;
+    }
+
+    /* 6. Verify kira_portal_commit_tmpfile atomic commit + readback. */
     rc = kira_portal_commit_tmpfile(dirfd, "committed.bin",
                                     kCommitPayload, sizeof(kCommitPayload) - 1U);
     if (rc < 0) {
@@ -887,6 +1645,12 @@ int kira_portal_run_selftest(void) {
     rc = 0;
 
 cleanup:
+    if (rx_listen >= 0) {
+        close(rx_listen);
+    }
+    if (rx_close >= 0) {
+        close(rx_close);
+    }
     if (commit_fd >= 0) {
         close(commit_fd);
     }
@@ -895,6 +1659,12 @@ cleanup:
     }
     if (opened_fd >= 0) {
         close(opened_fd);
+    }
+    if (sec_sp[0] >= 0) {
+        close(sec_sp[0]);
+    }
+    if (sec_sp[1] >= 0) {
+        close(sec_sp[1]);
     }
     if (sp[0] >= 0) {
         close(sp[0]);
@@ -913,281 +1683,13 @@ cleanup:
     return rc;
 }
 
-/* ============================================================================
- * RFC-W30-T3 P5 Part A — Android Scoped URI-FD Media Picker Broker
- * 1,024 B static BSS (16 x 64 B), 0 B heap
- * ============================================================================ */
-
-static kira_picker_lease_t g_picker_leases[KIRA_PICKER_MAX_LEASES];
-
-static uint64_t picker_now_mono_ns(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return 0ULL;
-    }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
-}
-
-static kira_media_kind_t picker_detect_media(int ro_fd) {
-    uint8_t hdr[12];
-    size_t got = 0;
-    while (got < sizeof(hdr)) {
-        ssize_t n = pread(ro_fd, hdr + got, sizeof(hdr) - got, (off_t)got);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return KIRA_MEDIA_UNKNOWN;
-        }
-        if (n == 0) {
-            break;
-        }
-        got += (size_t)n;
-    }
-
-    if (got >= 3U && hdr[0] == 0xFFU && hdr[1] == 0xD8U && hdr[2] == 0xFFU) {
-        return KIRA_MEDIA_JPEG;
-    }
-    if (got >= 8U && memcmp(hdr, "\x89PNG\r\n\x1a\n", 8) == 0) {
-        return KIRA_MEDIA_PNG;
-    }
-    if (got >= 12U && memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WEBP", 4) == 0) {
-        return KIRA_MEDIA_WEBP;
-    }
-    if (got >= 8U && memcmp(hdr + 4, "ftyp", 4) == 0) {
-        return KIRA_MEDIA_ISOBMFF;
-    }
-    return KIRA_MEDIA_UNKNOWN;
-}
-
-static void picker_gen_token(uint8_t out[16]) {
-    size_t got = 0;
-#ifdef SYS_getrandom
-    while (got < 16U) {
-        long r = syscall(SYS_getrandom, out + got, 16U - got, 0U);
-        if (r < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        got += (size_t)r;
-    }
-#endif
-    if (got < 16U) {
-        static uint64_t seq = 0x9E3779B97F4A7C15ULL;
-        uint64_t s0 = picker_now_mono_ns() ^ ((uint64_t)(unsigned int)getpid() << 32) ^ (++seq);
-        uint64_t s1 = (s0 * 0xBF58476D1CE4E5B9ULL) ^ (s0 >> 27) ^ (++seq);
-        memcpy(out, &s0, 8);
-        memcpy(out + 8, &s1, 8);
-    }
-}
-
-static int picker_hex_val(char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return 10 + (c - 'a');
-    }
-    if (c >= 'A' && c <= 'F') {
-        return 10 + (c - 'A');
-    }
-    return -1;
-}
-
-/*
- * Contract: kira_picker_reset_all
- *   requires:   true.
- *   ensures:    closes all active picker lease FDs and zeros g_picker_leases.
- *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
- *   effects:    closes open lease FDs and clears g_picker_leases.
- */
-void kira_picker_reset_all(void) {
-    for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
-        if (g_picker_leases[i].in_use != 0U && g_picker_leases[i].ro_fd >= 0) {
-            close(g_picker_leases[i].ro_fd);
-        }
-    }
-    memset(g_picker_leases, 0, sizeof(g_picker_leases));
-}
-
-/*
- * Contract: kira_picker_sweep_expired
- *   requires:   true.
- *   ensures:    closes and clears all active picker leases with now_ns >= expires_ns.
- *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
- *   effects:    closes expired lease FDs and mutates g_picker_leases.
- */
-void kira_picker_sweep_expired(uint64_t now_ns) {
-    for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
-        if (g_picker_leases[i].in_use != 0U && now_ns >= g_picker_leases[i].expires_ns) {
-            if (g_picker_leases[i].ro_fd >= 0) {
-                close(g_picker_leases[i].ro_fd);
-            }
-            memset(&g_picker_leases[i], 0, sizeof(g_picker_leases[i]));
-        }
-    }
-}
-
-/*
- * Contract: kira_picker_mint_uri
- *   requires:   root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
- *   ensures:    opens rel_path beneath root_dirfd, verifies known media header, mints random kira-media:// URI
- *               bound to peer_uid, and stores lease in g_picker_leases; returns 0 or negative errno.
- *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
- *   effects:    opens media fd, mutates g_picker_leases, writes uri_out and optional *kind_out.
- */
-int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid,
-                         uint32_t ttl_sec, uint8_t single_shot, char uri_out[64],
-                         kira_media_kind_t *kind_out) {
-    if (root_dirfd < 0 || rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U ||
-        uri_out == NULL) {
-        return -EINVAL;
-    }
-
-    uint64_t now_ns = picker_now_mono_ns();
-    kira_picker_lease_t *slot = NULL;
-    for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
-        if (g_picker_leases[i].in_use != 0U && now_ns >= g_picker_leases[i].expires_ns) {
-            if (g_picker_leases[i].ro_fd >= 0) {
-                close(g_picker_leases[i].ro_fd);
-            }
-            memset(&g_picker_leases[i], 0, sizeof(g_picker_leases[i]));
-        }
-        if (slot == NULL && g_picker_leases[i].in_use == 0U) {
-            slot = &g_picker_leases[i];
-        }
-    }
-    if (slot == NULL) {
-        return -ENOSPC;
-    }
-
-    int ro_fd = kira_portal_open_beneath(root_dirfd, rel_path, 0);
-    if (ro_fd < 0) {
-        return ro_fd;
-    }
-
-    kira_media_kind_t kind = picker_detect_media(ro_fd);
-    if (kind == KIRA_MEDIA_UNKNOWN) {
-        close(ro_fd);
-        return -EINVAL;
-    }
-
-    uint8_t tok[16];
-    picker_gen_token(tok);
-
-    static const char kHex[] = "0123456789abcdef";
-    memcpy(uri_out, "kira-media://", 13);
-    for (size_t i = 0; i < 16U; i++) {
-        uri_out[13U + i * 2U] = kHex[(tok[i] >> 4) & 0x0FU];
-        uri_out[13U + i * 2U + 1U] = kHex[tok[i] & 0x0FU];
-    }
-    uri_out[45] = '\0';
-
-    memset(slot, 0, sizeof(*slot));
-    memcpy(slot->token, tok, sizeof(tok));
-    slot->expires_ns = now_ns + (uint64_t)ttl_sec * 1000000000ULL;
-    slot->ro_fd = ro_fd;
-    slot->peer_uid = peer_uid;
-    slot->media_kind = (uint8_t)kind;
-    slot->single_shot = single_shot ? 1U : 0U;
-    slot->in_use = 1U;
-
-    if (kind_out != NULL) {
-        *kind_out = kind;
-    }
-    return 0;
-}
-
-/*
- * Contract: kira_picker_redeem_fd
- *   requires:   sock_seqpacket >= 0, uri != NULL.
- *   ensures:    constant-time matches token, verifies SO_PEERCRED uid == lease->peer_uid (-EACCES),
- *               grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or negative errno.
- *   terminates: always (bounded by KIRA_PICKER_MAX_LEASES).
- *   effects:    grants FD on sock_seqpacket and may close/clear single-shot lease.
- */
-int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
-    if (sock_seqpacket < 0 || uri == NULL) {
-        return -EINVAL;
-    }
-    if (strncmp(uri, "kira-media://", 13) != 0 || strnlen(uri, 46U) != 45U) {
-        return -EINVAL;
-    }
-
-    uint8_t want_tok[16];
-    for (size_t i = 0; i < 16U; i++) {
-        int hi = picker_hex_val(uri[13U + i * 2U]);
-        int lo = picker_hex_val(uri[13U + i * 2U + 1U]);
-        if (hi < 0 || lo < 0) {
-            return -EINVAL;
-        }
-        want_tok[i] = (uint8_t)((hi << 4) | lo);
-    }
-
-    uint64_t now_ns = picker_now_mono_ns();
-    kira_picker_sweep_expired(now_ns);
-
-    kira_picker_lease_t *lease = NULL;
-    for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
-        if (g_picker_leases[i].in_use == 0U) {
-            continue;
-        }
-        uint8_t diff = 0U;
-        for (size_t j = 0; j < 16U; j++) {
-            diff |= (uint8_t)(g_picker_leases[i].token[j] ^ want_tok[j]);
-        }
-        if (diff == 0U) {
-            lease = &g_picker_leases[i];
-            break;
-        }
-    }
-    if (lease == NULL) {
-        return -ENOENT;
-    }
-
-    struct ucred cred;
-    memset(&cred, 0, sizeof(cred));
-    socklen_t clen = (socklen_t)sizeof(cred);
-    if (getsockopt(sock_seqpacket, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0) {
-        return -errno;
-    }
-    if (clen != (socklen_t)sizeof(cred) || cred.pid <= 0 ||
-        cred.uid != lease->peer_uid) {
-        return -EACCES;
-    }
-
-    if (lseek(lease->ro_fd, 0, SEEK_SET) < 0) {
-        return -errno;
-    }
-
-    uint64_t rem_ns = (lease->expires_ns > now_ns) ? (lease->expires_ns - now_ns) : 0ULL;
-    uint32_t ttl_rem = (uint32_t)((rem_ns + 999999999ULL) / 1000000000ULL);
-    if (ttl_rem == 0U) {
-        ttl_rem = 1U;
-    }
-
-    int rc = kira_portal_grant_fd(sock_seqpacket, lease->ro_fd, ttl_rem);
-    if (rc < 0) {
-        return rc;
-    }
-
-    if (lease->single_shot != 0U) {
-        if (lease->ro_fd >= 0) {
-            close(lease->ro_fd);
-        }
-        memset(lease, 0, sizeof(*lease));
-    }
-    return 0;
-}
-
 /*
  * Contract: kira_picker_w30_selftest
  *   requires:   true.
- *   ensures:    returns 0 iff mint/redeem, single-shot replay, UID check, symlink rejection, and capacity checks pass.
+ *   ensures:    returns 0 iff mint/redeem, single-shot replay, UID check, symlink/URI rejection,
+ *               capacity check, and 2 MiB MADV_HUGEPAGE broker tests pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    creates/cleans temporary files and socketpair; resets g_picker_leases.
+ *   effects:    creates/cleans temporary files and socketpair; resets default picker arena.
  */
 int kira_picker_w30_selftest(void) {
     char tmpdir[PATH_MAX];
@@ -1206,6 +1708,9 @@ int kira_picker_w30_selftest(void) {
     int sv[2] = { -1, -1 };
     int rc = 0;
     kira_portal_grant_t grant = { .fd = -1, .grant_ttl_sec = 0U, .writable = 0U };
+    kira_portal_broker_t huge_broker;
+    memset(&huge_broker, 0, sizeof(huge_broker));
+
     uint32_t my_uid = (uint32_t)getuid();
     char uri[64];
     kira_media_kind_t kind = KIRA_MEDIA_UNKNOWN;
@@ -1260,20 +1765,28 @@ int kira_picker_w30_selftest(void) {
         goto cleanup;
     }
 
-    /* 3. Wrong-UID SO_PEERCRED must return -EACCES */
+    /* 3. Malformed picker URI rejection */
+    if (kira_picker_redeem_fd(sv[0], "http://127.0.0.1/photo.jpg") != -EINVAL ||
+        kira_picker_redeem_fd(sv[0], "kira-media://short") != -EINVAL ||
+        kira_picker_redeem_fd(sv[0], "kira-media://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") != -EINVAL) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+
+    /* 4. Wrong-UID SO_PEERCRED must return -EACCES */
     rc = kira_picker_mint_uri(dirfd, "photo.jpg", my_uid + 1U, 60U, 1U, uri, NULL);
     if (rc != 0 || kira_picker_redeem_fd(sv[0], uri) != -EACCES) {
         rc = -EACCES;
         goto cleanup;
     }
 
-    /* 4. Symlink rejection */
+    /* 5. Symlink rejection */
     if (kira_picker_mint_uri(dirfd, "sym.jpg", my_uid, 60U, 1U, uri, NULL) >= 0) {
         rc = -EPERM;
         goto cleanup;
     }
 
-    /* 5. 17th lease must return -ENOSPC */
+    /* 6. 17th lease must return -ENOSPC */
     kira_picker_reset_all();
     for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
         if (kira_picker_mint_uri(dirfd, "photo.jpg", my_uid, 60U, 0U, uri, NULL) != 0) {
@@ -1286,9 +1799,51 @@ int kira_picker_w30_selftest(void) {
         goto cleanup;
     }
 
+    /* 7. 2 MiB MADV_HUGEPAGE large container session broker */
+    rc = kira_portal_broker_init(&huge_broker, 0U);
+    if (rc != 0 ||
+        huge_broker.capacity < (KIRA_HUGEPAGE_SIZE / sizeof(kira_picker_lease_t)) ||
+        !kira_huge_truss_buf_valid(&huge_broker.arena, KIRA_HUGEPAGE_SIZE)) {
+        rc = (rc != 0) ? rc : -ENOMEM;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < 32U; i++) {
+        rc = kira_portal_broker_mint_uri(&huge_broker, dirfd, "photo.jpg",
+                                         my_uid, 60U, (i == 31U) ? 1U : 0U,
+                                         uri, &kind);
+        if (rc != 0 || kind != KIRA_MEDIA_JPEG) {
+            rc = (rc != 0) ? rc : -EPROTO;
+            goto cleanup;
+        }
+    }
+    if (huge_broker.active_count != 32U) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+    rc = kira_portal_broker_redeem_fd(&huge_broker, sv[0], uri);
+    if (rc != 0 || huge_broker.active_count != 31U) {
+        rc = (rc != 0) ? rc : -EPROTO;
+        goto cleanup;
+    }
+    rc = kira_portal_recv_fd(sv[1], &grant);
+    if (rc != 0 || grant.fd < 0) {
+        rc = (rc != 0) ? rc : -EIO;
+        goto cleanup;
+    }
+    close(grant.fd);
+    grant.fd = -1;
+
+    kira_portal_broker_sweep(&huge_broker, UINT64_MAX);
+    if (huge_broker.active_count != 0U) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+    kira_portal_broker_destroy(&huge_broker);
+
     rc = 0;
 
 cleanup:
+    kira_portal_broker_destroy(&huge_broker);
     kira_picker_reset_all();
     if (grant.fd >= 0) {
         close(grant.fd);

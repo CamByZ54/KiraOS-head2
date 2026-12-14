@@ -12,7 +12,8 @@
  * Pure C11, 100% self-contained, zero external libraries, zero heap allocations.
  *
  * Implements:
- *   - Linux Landlock ABI v1-v6 access-rights & IPC scope bitmasks
+ *   - Linux Landlock ABI v1-v9 access-rights, flags & IPC scope bitmasks
+ *   - 0-float INT8 Landlock LSM policy risk scorer
  *     (filesystem, TCP network, ABI v5 IOCTL_DEV, ABI v6 IPC scoping)
  *   - Strict ABI v4/v5/v6 enforcement / explicit degradation reporting
  *   - Strict path normalization with '..' traversal rejection
@@ -268,7 +269,7 @@ int kira_ll_build_capsule_tcp_policy(const kira_ll_tcp_rule_t *rules,
 uint64_t kira_landlock_v6_ipc_scope_flags(int abi_version);
 int      kira_landlock_validate_portal_root(const char *root_dir, int writable);
 
-/* Landlock ABI v7-v9 delta (RFC-W29-T1 M1) */
+/* Landlock ABI v7-v9 delta */
 uint32_t kira_ll_select_restrict_flags(uint32_t effective_abi, bool debug_audit);
 int      kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
                                   const char *path,
@@ -276,7 +277,7 @@ int      kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
                                   uint32_t rule_flags);
 int      kira_ll_w29_selftest(void);
 
-/* Linux 6.7+ Landlock ABI v4 network rule constants (RFC-W31-T3 N84 Kira-LanGate) */
+/* Linux 6.7+ Landlock ABI v4 network rule constants (Kira-LanGate) */
 #ifndef LANDLOCK_ACCESS_NET_BIND_TCP
 #define LANDLOCK_ACCESS_NET_BIND_TCP     (1ULL << 0)
 #endif
@@ -292,7 +293,7 @@ struct kira_landlock_net_port_attr {
     uint64_t port;
 };
 
-/* RFC-W31-T3 N84 Kira-LanGate Part B: ABI v4+ TCP loopback pin & SSRF guard */
+/* Kira-LanGate: ABI v4+ TCP loopback pin & SSRF guard */
 int  kira_landlock_pin_loopback_tcp(int ruleset_fd,
                                     uint16_t port,
                                     bool allow_bind,
@@ -301,6 +302,44 @@ bool kira_landlock_ssrf_is_loopback_callback(const char *host,
                                              uint16_t port,
                                              uint16_t allowed_ai_port);
 int  kira_landlock_w31_selftest(void);
+
+/* Deep ABI v1..v9 ruleset validation (header, masks, paths, ports, flags) */
+int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs);
+
+/* 0-float INT8 Landlock LSM policy risk scorer */
+typedef enum {
+    KIRA_LL_RISK_LOW      = 0,  /* score in [0, 24]   */
+    KIRA_LL_RISK_MODERATE = 1,  /* score in [25, 49]  */
+    KIRA_LL_RISK_HIGH     = 2,  /* score in [50, 74]  */
+    KIRA_LL_RISK_CRITICAL = 3   /* score in [75, 100] */
+} kira_ll_risk_level_t;
+
+#define KIRA_LL_RISK_FLAG_INVALID_RULESET   (1U << 0)
+#define KIRA_LL_RISK_FLAG_ROOT_WRITE        (1U << 1)
+#define KIRA_LL_RISK_FLAG_ROOT_EXEC         (1U << 2)
+#define KIRA_LL_RISK_FLAG_SENSITIVE_WRITE   (1U << 3)
+#define KIRA_LL_RISK_FLAG_RWX_RULE          (1U << 4)
+#define KIRA_LL_RISK_FLAG_IOCTL_DEV         (1U << 5)
+#define KIRA_LL_RISK_FLAG_NET_UNSCOPED      (1U << 6)
+#define KIRA_LL_RISK_FLAG_NET_PRIV_BIND     (1U << 7)
+#define KIRA_LL_RISK_FLAG_NET_WIDE_EGRESS   (1U << 8)
+#define KIRA_LL_RISK_FLAG_NO_IPC_SCOPE      (1U << 9)
+
+typedef struct {
+    int8_t               score;
+    kira_ll_risk_level_t level;
+    uint32_t             flags;
+    uint16_t             rwx_rule_count;
+    uint16_t             root_rule_count;
+    uint16_t             sensitive_path_count;
+    uint16_t             net_priv_bind_count;
+} kira_ll_risk_report_t;
+
+int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
+                               kira_ll_risk_report_t *out_report);
+int kira_ll_score_domain_risk(const kira_ll_domain_t *dom,
+                              kira_ll_risk_report_t *out_report);
+int kira_ll_risk_selftest(void);
 
 #ifdef __cplusplus
 }

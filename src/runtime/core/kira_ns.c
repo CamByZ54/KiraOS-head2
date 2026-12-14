@@ -123,6 +123,42 @@
 #define SYS_clone3 435
 #endif
 #endif
+
+#ifndef CLONE_NEWCGROUP
+#define CLONE_NEWCGROUP 0x02000000
+#endif
+
+#ifndef MS_BIND
+#define MS_BIND 4096UL
+#endif
+
+#ifndef MS_REC
+#define MS_REC 16384UL
+#endif
+
+#ifndef MS_PRIVATE
+#define MS_PRIVATE (1UL << 18)
+#endif
+
+#ifndef SYS_mount
+#ifdef __NR_mount
+#define SYS_mount __NR_mount
+#elif defined(__x86_64__)
+#define SYS_mount 165
+#elif defined(__aarch64__) || defined(__riscv)
+#define SYS_mount 40
+#endif
+#endif
+
+#ifndef SYS_pivot_root
+#ifdef __NR_pivot_root
+#define SYS_pivot_root __NR_pivot_root
+#elif defined(__x86_64__)
+#define SYS_pivot_root 155
+#elif defined(__aarch64__) || defined(__riscv)
+#define SYS_pivot_root 41
+#endif
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,6 +199,13 @@ const char *kira_ns_type_name(kira_ns_type_t type) {
     return k_ns_names[type];
 }
 
+/*
+ * Contract: kira_ns_parse_target_inode
+ *   requires:   target != NULL && out_inode != NULL.
+ *   ensures:    parses "<prefix>:[<inode>]" into *out_inode; returns 0 on valid format, -1 otherwise.
+ *   terminates: always (bounded by target string length).
+ *   effects:    writes *out_inode on success.
+ */
 int kira_ns_parse_target_inode(const char *target,
                                const char *expected_prefix,
                                uint64_t *out_inode) {
@@ -272,6 +315,13 @@ int kira_ns_inspect_self(kira_ns_snapshot_t *out) {
     return kira_ns_inspect_dir("/proc/self/ns", (int32_t)getpid(), out);
 }
 
+/*
+ * Contract: kira_ns_diff
+ *   requires:   true.
+ *   ensures:    returns bitmask of namespaces differing in presence or inode between a and b, or 0 if NULL.
+ *   terminates: always (bounded by KIRA_NS_COUNT).
+ *   effects:    none (pure).
+ */
 uint32_t kira_ns_diff(const kira_ns_snapshot_t *a, const kira_ns_snapshot_t *b) {
     if (a == NULL || b == NULL) {
         return 0U;
@@ -287,6 +337,13 @@ uint32_t kira_ns_diff(const kira_ns_snapshot_t *a, const kira_ns_snapshot_t *b) 
     return diff_mask;
 }
 
+/*
+ * Contract: read_int64_file
+ *   requires:   path != NULL && out_val != NULL.
+ *   ensures:    reads a single signed 64-bit integer from path into *out_val; returns 0 or -1.
+ *   terminates: always (bounded 64-byte read).
+ *   effects:    opens/reads/closes path; writes *out_val on 0.
+ */
 static int read_int64_file(const char *path, int64_t *out_val) {
     if (path == NULL || out_val == NULL) {
         return -1;
@@ -374,6 +431,13 @@ int kira_ns_check_userns_from(const char *proc_sys_root,
     return 0;
 }
 
+/*
+ * Contract: write_all_fd
+ *   requires:   fd >= 0 && (len == 0 || buf != NULL).
+ *   ensures:    writes exactly len bytes to fd handling EINTR; returns 0 on full write, -1 on error/EOF.
+ *   terminates: always (bounded by len bytes).
+ *   effects:    writes to file descriptor fd.
+ */
 static int write_all_fd(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t remaining = len;
@@ -394,6 +458,13 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: read_all_fd
+ *   requires:   fd >= 0 && (len == 0 || buf != NULL).
+ *   ensures:    reads exactly len bytes from fd handling EINTR; returns 0 on full read, -1 on error/EOF.
+ *   terminates: always (bounded by len bytes).
+ *   effects:    reads from fd and writes buf.
+ */
 static int read_all_fd(int fd, void *buf, size_t len) {
     uint8_t *p = (uint8_t *)buf;
     size_t remaining = len;
@@ -546,6 +617,13 @@ bool kira_ns_validate_app_id(const char *app_id) {
     return len > 0U;
 }
 
+/*
+ * Contract: has_control_chars
+ *   requires:   s == NULL or NUL-terminated string.
+ *   ensures:    returns true iff s is NULL or contains ASCII control chars (< 0x20 or 0x7f).
+ *   terminates: always (bounded by string length).
+ *   effects:    none (pure).
+ */
 static bool has_control_chars(const char *s) {
     if (s == NULL) {
         return true;
@@ -559,6 +637,13 @@ static bool has_control_chars(const char *s) {
     return false;
 }
 
+/*
+ * Contract: mkdir_p
+ *   requires:   path != NULL && path[0] == '/'.
+ *   ensures:    creates missing directory components and verifies each is a directory via lstat; returns 0 or -1.
+ *   terminates: always (bounded by KIRA_NS_PATH_MAX).
+ *   effects:    creates directories on filesystem.
+ */
 static int mkdir_p(const char *path, mode_t mode) {
     if (path == NULL || path[0] != '/') {
         return -1;
@@ -600,8 +685,14 @@ static int mkdir_p(const char *path, mode_t mode) {
     return 0;
 }
 
-/* Resolves an absolute path lexically AND follows symlinks along existing
- * prefixes (including dangling symlinks) so symlink escapes are always caught. */
+/*
+ * Contract: resolve_canonical_path
+ *   requires:   input_path != NULL && input_path[0] == '/' && out != NULL && out_size >= 2.
+ *   ensures:    resolves input_path lexically and follows existing symlinks up to KIRA_NS_MAX_SYMLINK_HOPS;
+ *               returns 0 and writes canonical path to out, or -1 on error/loop.
+ *   terminates: always (bounded by path length and KIRA_NS_MAX_SYMLINK_HOPS).
+ *   effects:    read-only lstat/readlink syscalls; writes out on 0.
+ */
 static int resolve_canonical_path(const char *input_path,
                                   char *out,
                                   size_t out_size,
@@ -715,6 +806,13 @@ static int resolve_canonical_path(const char *input_path,
     return 0;
 }
 
+/*
+ * Contract: path_is_within
+ *   requires:   canon_root != NULL && canon_cand != NULL (canonicalized absolute paths).
+ *   ensures:    returns true iff canon_cand equals canon_root or is a strict descendant path.
+ *   terminates: always (bounded by strlen).
+ *   effects:    none (pure).
+ */
 static bool path_is_within(const char *canon_root, const char *canon_cand) {
     size_t rlen = strlen(canon_root);
     size_t clen = strlen(canon_cand);
@@ -979,6 +1077,13 @@ int kira_ns_jail_create(const char *base_dir,
     return 0;
 }
 
+/*
+ * Contract: is_real_dir_confined
+ *   requires:   jail_dir != NULL && dir_path != NULL.
+ *   ensures:    returns true iff dir_path is an actual directory (lstat S_ISDIR) confined within jail_dir.
+ *   terminates: always (bounded by path resolution).
+ *   effects:    read-only lstat/readlink syscalls.
+ */
 static bool is_real_dir_confined(const char *jail_dir, const char *dir_path) {
     struct stat st;
     if (lstat(dir_path, &st) != 0) {
@@ -1040,6 +1145,13 @@ int kira_ns_jail_verify(const kira_ns_jail_t *jail) {
     return 0;
 }
 
+/*
+ * Contract: remove_dir_contents_fd
+ *   requires:   dirfd >= 0 (open directory descriptor).
+ *   ensures:    recursively unlinks directory entries using O_NOFOLLOW without following symlinks; returns 0 or -1.
+ *   terminates: always (bounded by finite directory tree).
+ *   effects:    unlinks files and directories under dirfd.
+ */
 static int remove_dir_contents_fd(int dirfd) {
     int dup_fd = dup(dirfd);
     if (dup_fd < 0) {
@@ -1089,6 +1201,13 @@ static int remove_dir_contents_fd(int dirfd) {
     return rc;
 }
 
+/*
+ * Contract: path_depth
+ *   requires:   path != NULL.
+ *   ensures:    returns number of non-empty '/' separated path components.
+ *   terminates: always (bounded by strlen(path)).
+ *   effects:    none (pure).
+ */
 static int path_depth(const char *path) {
     int depth = 0;
     const char *p = path;
@@ -1156,6 +1275,9 @@ int kira_ns_format_id_map(uint32_t inside_id,
                           char *out_buf,
                           size_t out_size) {
     if (length == 0U || out_buf == NULL || out_size == 0U) {
+        return -1;
+    }
+    if (inside_id > UINT32_MAX - length || outside_id > UINT32_MAX - length) {
         return -1;
     }
     int n = snprintf(out_buf, out_size, "%u %u %u\n",
@@ -1326,6 +1448,14 @@ typedef struct {
 _Static_assert(sizeof(kira_mount_attr_abi_t) == 32U,
                "kira_mount_attr_abi_t must match Linux MOUNT_ATTR_SIZE_VER0");
 
+/*
+ * Contract: validate_relpath_beneath
+ *   requires:   relpath == NULL or NUL-terminated string.
+ *   ensures:    returns 0 iff relpath is non-empty, relative, control-char-free, and contains no '..' segments;
+ *               else -EINVAL or -EXDEV.
+ *   terminates: always (bounded by strlen(relpath)).
+ *   effects:    none (pure).
+ */
 static int validate_relpath_beneath(const char *relpath) {
     if (relpath == NULL || relpath[0] == '\0') {
         return -EINVAL;
@@ -1586,10 +1716,14 @@ int kira_ns_w29_selftest(void) {
         return -1;
     }
 
+    if (kira_ns_hardening_selftest() != 0) {
+        return -1;
+    }
+
     return 0;
 }
 
-/* ==================== W30 N69: Kira-MountArk ==================== */
+/* ==================== Kira-MountArk ==================== */
 
 /*
  * Contract: kira_ns_mountark_validate_slot_name
@@ -1817,5 +1951,526 @@ int kira_ns_mountark_w30_selftest(void) {
             return -1;
         }
     }
+    return 0;
+}
+
+/* ==================== Hardened Isolation & 0-Float INT8 Risk Scorer ==================== */
+
+/*
+ * Contract: kira_ns_unshare_isolated
+ *   requires:   ns_flags != 0 and contains only valid KIRA_NS_FLAG_* bits.
+ *   ensures:    maps flags to Linux CLONE_NEW* bits and invokes unshare(); returns 0 or -errno.
+ *   terminates: always (O(1) syscall).
+ *   effects:    disassociates caller process from requested kernel namespaces on 0.
+ */
+int kira_ns_unshare_isolated(uint32_t ns_flags) {
+    uint32_t allowed_mask = KIRA_NS_POLICY_HARDENED;
+    if (ns_flags == 0U || (ns_flags & ~allowed_mask) != 0U) {
+        return -EINVAL;
+    }
+
+    int clone_flags = 0;
+    if ((ns_flags & KIRA_NS_FLAG_USER) != 0U) {
+        clone_flags |= CLONE_NEWUSER;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_MNT) != 0U) {
+        clone_flags |= CLONE_NEWNS;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_PID) != 0U) {
+        clone_flags |= CLONE_NEWPID;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_NET) != 0U) {
+        clone_flags |= CLONE_NEWNET;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_UTS) != 0U) {
+        clone_flags |= CLONE_NEWUTS;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_IPC) != 0U) {
+        clone_flags |= CLONE_NEWIPC;
+    }
+    if ((ns_flags & KIRA_NS_FLAG_CGROUP) != 0U) {
+        clone_flags |= CLONE_NEWCGROUP;
+    }
+
+    errno = 0;
+    if (unshare(clone_flags) != 0) {
+        int saved_errno = (errno != 0) ? errno : EPERM;
+        return -saved_errno;
+    }
+    return 0;
+}
+
+/*
+ * Contract: write_proc_file_nofollow
+ *   requires:   dirfd >= 0, filename != NULL, data != NULL, len > 0.
+ *   ensures:    opens filename under dirfd with O_WRONLY|O_NOFOLLOW|O_CLOEXEC and writes len bytes;
+ *               returns 0 or -errno.
+ *   terminates: always (bounded by len bytes).
+ *   effects:    writes kernel procfs or test file under dirfd.
+ */
+static int write_proc_file_nofollow(int dirfd,
+                                    const char *filename,
+                                    const char *data,
+                                    size_t len) {
+    if (dirfd < 0 || filename == NULL || data == NULL || len == 0U) {
+        return -EINVAL;
+    }
+    errno = 0;
+    int fd = openat(dirfd, filename, O_WRONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        return -saved_errno;
+    }
+    int wrc = write_all_fd(fd, data, len);
+    int w_errno = errno;
+    close(fd);
+    if (wrc != 0) {
+        return -((w_errno != 0) ? w_errno : EIO);
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_write_id_maps_at
+ *   requires:   proc_pid_dir != NULL && proc_pid_dir[0] == '/', uid_len > 0, gid_len > 0,
+ *               no uint32_t overflow in inside/outside ID ranges.
+ *   ensures:    writes "deny\n" to setgroups BEFORE writing gid_map when deny_setgroups is true;
+ *               formats and writes uid_map and gid_map via O_NOFOLLOW; returns 0 or -errno.
+ *   terminates: always (O(1) bounded file writes).
+ *   effects:    writes setgroups, uid_map, and gid_map under proc_pid_dir.
+ */
+int kira_ns_write_id_maps_at(const char *proc_pid_dir,
+                             uint32_t inside_uid,
+                             uint32_t outside_uid,
+                             uint32_t uid_len,
+                             uint32_t inside_gid,
+                             uint32_t outside_gid,
+                             uint32_t gid_len,
+                             bool deny_setgroups) {
+    if (proc_pid_dir == NULL || proc_pid_dir[0] != '/' ||
+        has_control_chars(proc_pid_dir)) {
+        return -EINVAL;
+    }
+
+    char uid_line[64];
+    int ulen = kira_ns_format_id_map(inside_uid, outside_uid, uid_len,
+                                     uid_line, sizeof(uid_line));
+    if (ulen <= 0) {
+        return -EOVERFLOW;
+    }
+
+    char gid_line[64];
+    int glen = kira_ns_format_id_map(inside_gid, outside_gid, gid_len,
+                                     gid_line, sizeof(gid_line));
+    if (glen <= 0) {
+        return -EOVERFLOW;
+    }
+
+    errno = 0;
+    int dirfd = open(proc_pid_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dirfd < 0) {
+        int saved_errno = (errno != 0) ? errno : ENOENT;
+        return -saved_errno;
+    }
+
+    /* Mandatory Linux security ordering: setgroups="deny" MUST precede gid_map */
+    if (deny_setgroups) {
+        int src = write_proc_file_nofollow(dirfd, "setgroups", "deny\n", 5U);
+        if (src != 0) {
+            close(dirfd);
+            return src;
+        }
+    }
+
+    int urc = write_proc_file_nofollow(dirfd, "uid_map", uid_line, (size_t)ulen);
+    if (urc != 0) {
+        close(dirfd);
+        return urc;
+    }
+
+    int grc = write_proc_file_nofollow(dirfd, "gid_map", gid_line, (size_t)glen);
+    close(dirfd);
+    return grc;
+}
+
+/*
+ * Contract: kira_ns_harden_mount_ns
+ *   requires:   new_root != NULL (abs, != "/", real dir), put_old_rel != NULL (safe relative path).
+ *   ensures:    applies MS_REC|MS_PRIVATE on "/", bind-mounts new_root onto itself, calls pivot_root,
+ *               chdir("/"), and detaches old root via MNT_DETACH; returns 0 or -errno.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    mutates caller mount namespace and current working directory.
+ */
+int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
+    if (new_root == NULL || new_root[0] != '/' ||
+        strcmp(new_root, "/") == 0 || has_control_chars(new_root)) {
+        return -EINVAL;
+    }
+    int vrc = validate_relpath_beneath(put_old_rel);
+    if (vrc != 0) {
+        return vrc;
+    }
+
+    struct stat st;
+    if (lstat(new_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -ENOTDIR;
+    }
+
+#if defined(SYS_mount) && defined(SYS_pivot_root) && defined(SYS_umount2)
+    errno = 0;
+    if (syscall(SYS_mount, NULL, "/", NULL,
+                (unsigned long)(MS_REC | MS_PRIVATE), NULL) != 0) {
+        int saved_errno = (errno != 0) ? errno : EPERM;
+        return -saved_errno;
+    }
+
+    errno = 0;
+    if (syscall(SYS_mount, new_root, new_root, NULL,
+                (unsigned long)(MS_BIND | MS_REC), NULL) != 0) {
+        int saved_errno = (errno != 0) ? errno : EPERM;
+        return -saved_errno;
+    }
+
+    if (chdir(new_root) != 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        return -saved_errno;
+    }
+
+    errno = 0;
+    if (syscall(SYS_pivot_root, ".", put_old_rel) != 0) {
+        int saved_errno = (errno != 0) ? errno : EPERM;
+        return -saved_errno;
+    }
+
+    if (chdir("/") != 0) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        return -saved_errno;
+    }
+
+    char old_mount[KIRA_NS_PATH_MAX];
+    int n = snprintf(old_mount, sizeof(old_mount), "/%s", put_old_rel);
+    if (n < 0 || (size_t)n >= sizeof(old_mount)) {
+        return -ENAMETOOLONG;
+    }
+
+    errno = 0;
+    if (syscall(SYS_umount2, old_mount, (int)MNT_DETACH) != 0) {
+        int saved_errno = (errno != 0) ? errno : EPERM;
+        return -saved_errno;
+    }
+    return 0;
+#else
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ns_score_escape_risk_i8
+ *   requires:   profile != NULL (or returns -1).
+ *   ensures:    computes 0-float INT8 risk score in [0, 100] and populates *out_findings_mask if non-NULL.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_findings_mask if non-NULL.
+ */
+int8_t kira_ns_score_escape_risk_i8(const kira_ns_risk_profile_t *profile,
+                                    uint32_t *out_findings_mask) {
+    if (out_findings_mask != NULL) {
+        *out_findings_mask = 0U;
+    }
+    if (profile == NULL) {
+        return (int8_t)-1;
+    }
+
+    int32_t score = 0;
+    uint32_t findings = 0U;
+
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_USER) == 0U) {
+        score += 20;
+        findings |= KIRA_NS_RISK_NO_USERNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_MNT) == 0U) {
+        score += 15;
+        findings |= KIRA_NS_RISK_NO_MNTNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_PID) == 0U) {
+        score += 10;
+        findings |= KIRA_NS_RISK_NO_PIDNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_NET) == 0U) {
+        score += 8;
+        findings |= KIRA_NS_RISK_NO_NETNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_IPC) == 0U) {
+        score += 5;
+        findings |= KIRA_NS_RISK_NO_IPCNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_UTS) == 0U) {
+        score += 3;
+        findings |= KIRA_NS_RISK_NO_UTSNS;
+    }
+    if ((profile->isolated_ns_mask & KIRA_NS_FLAG_CGROUP) == 0U) {
+        score += 5;
+        findings |= KIRA_NS_RISK_NO_CGROUPNS;
+    }
+
+    if (!profile->setgroups_denied) {
+        score += 8;
+        findings |= KIRA_NS_RISK_SETGROUPS_OPEN;
+    }
+    if (!profile->id_map_overflow_safe) {
+        score += 8;
+        findings |= KIRA_NS_RISK_IDMAP_UNSAFE;
+    }
+    if (!profile->mount_private_rec) {
+        score += 6;
+        findings |= KIRA_NS_RISK_MOUNT_SHARED;
+    }
+    if (!profile->pivot_root_active) {
+        score += 6;
+        findings |= KIRA_NS_RISK_NO_PIVOT_ROOT;
+    }
+    if (!profile->no_new_privs) {
+        score += 4;
+        findings |= KIRA_NS_RISK_NO_NO_NEW_PRIVS;
+    }
+    if (!profile->seccomp_active) {
+        score += 4;
+    }
+    if (profile->host_proc_or_sys_rw) {
+        score += 8;
+        findings |= KIRA_NS_RISK_HOST_PROC_RW;
+    }
+    if (profile->cap_bounding_remaining > 0U) {
+        int32_t cap_pen = (int32_t)profile->cap_bounding_remaining / 4;
+        if (cap_pen < 1) {
+            cap_pen = 1;
+        }
+        if (cap_pen > 10) {
+            cap_pen = 10;
+        }
+        score += cap_pen;
+        findings |= KIRA_NS_RISK_CAPS_RETAINED;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 100) {
+        score = 100;
+    }
+
+    if (out_findings_mask != NULL) {
+        *out_findings_mask = findings;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_ns_score_snapshot_risk_i8
+ *   requires:   host_snap != NULL && target_snap != NULL (or returns -1).
+ *   ensures:    computes 0-float INT8 risk score in [0, 100] from namespace diff and posture flags.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+int8_t kira_ns_score_snapshot_risk_i8(const kira_ns_snapshot_t *host_snap,
+                                      const kira_ns_snapshot_t *target_snap,
+                                      bool cgroup_isolated,
+                                      bool pivot_active,
+                                      bool setgroups_denied) {
+    if (host_snap == NULL || target_snap == NULL) {
+        return (int8_t)-1;
+    }
+
+    uint32_t diff_mask = kira_ns_diff(host_snap, target_snap);
+    if (cgroup_isolated) {
+        diff_mask |= KIRA_NS_FLAG_CGROUP;
+    }
+
+    kira_ns_risk_profile_t prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.isolated_ns_mask = diff_mask;
+    prof.setgroups_denied = setgroups_denied;
+    prof.id_map_overflow_safe = ((diff_mask & KIRA_NS_FLAG_USER) != 0U);
+    prof.mount_private_rec = pivot_active;
+    prof.pivot_root_active = pivot_active;
+    prof.seccomp_active = false;
+    prof.no_new_privs = true;
+    prof.host_proc_or_sys_rw = !pivot_active;
+    prof.cap_bounding_remaining = 0U;
+
+    return kira_ns_score_escape_risk_i8(&prof, NULL);
+}
+
+/*
+ * Contract: kira_ns_hardening_selftest
+ *   requires:   true.
+ *   ensures:    verifies id_map overflow rejection, setgroups=deny ordering before gid_map,
+ *               unshare/mount hardening guards, and 0-float INT8 risk scorer; returns 0 or -1.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates and removes a temporary directory under /tmp.
+ */
+int kira_ns_hardening_selftest(void) {
+    /* 1. uid_map / gid_map uint32_t overflow checks */
+    char buf[64];
+    if (kira_ns_format_id_map(0U, 1000U, 1U, buf, sizeof(buf)) <= 0 ||
+        strcmp(buf, "0 1000 1\n") != 0) {
+        return -1;
+    }
+    if (kira_ns_format_id_map(UINT32_MAX, 0U, 1U, buf, sizeof(buf)) != -1 ||
+        kira_ns_format_id_map(0U, UINT32_MAX, 1U, buf, sizeof(buf)) != -1 ||
+        kira_ns_format_id_map(100U, 1000U, UINT32_MAX - 50U, buf, sizeof(buf)) != -1) {
+        return -1;
+    }
+
+    /* 2. Deterministic setgroups="deny" ordering & O_NOFOLLOW check in /tmp */
+    char tmp_dir[128];
+    int n = snprintf(tmp_dir, sizeof(tmp_dir),
+                     "/tmp/kira_ns_idmap_selftest_%ld", (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmp_dir)) {
+        return -1;
+    }
+    if (mkdir_p(tmp_dir, 0700) != 0) {
+        return -1;
+    }
+
+    /* Create regular files for setgroups, uid_map, gid_map */
+    const char *names[3] = { "setgroups", "uid_map", "gid_map" };
+    for (size_t i = 0; i < 3U; i++) {
+        char fpath[256];
+        int fn = snprintf(fpath, sizeof(fpath), "%s/%s", tmp_dir, names[i]);
+        if (fn < 0 || (size_t)fn >= sizeof(fpath)) {
+            return -1;
+        }
+        int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) {
+            return -1;
+        }
+        close(fd);
+    }
+
+    int wrc = kira_ns_write_id_maps_at(tmp_dir, 0U, 1000U, 1U,
+                                       0U, 1000U, 1U, true);
+    if (wrc != 0) {
+        return -1;
+    }
+
+    /* Verify setgroups contains "deny\n" */
+    char sg_path[256];
+    snprintf(sg_path, sizeof(sg_path), "%s/setgroups", tmp_dir);
+    int sfd = open(sg_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) {
+        return -1;
+    }
+    char sg_buf[16];
+    ssize_t sg_r = read(sfd, sg_buf, sizeof(sg_buf) - 1U);
+    close(sfd);
+    if (sg_r <= 0) {
+        return -1;
+    }
+    sg_buf[sg_r] = '\0';
+    if (strcmp(sg_buf, "deny\n") != 0) {
+        return -1;
+    }
+
+    /* Overflow must fail-closed before touching files */
+    if (kira_ns_write_id_maps_at(tmp_dir, UINT32_MAX, 1000U, 1U,
+                                 0U, 1000U, 1U, true) != -EOVERFLOW) {
+        return -1;
+    }
+
+    /* Missing setgroups must abort BEFORE writing gid_map */
+    unlink(sg_path);
+    char gid_path[256];
+    snprintf(gid_path, sizeof(gid_path), "%s/gid_map", tmp_dir);
+    if (unlink(gid_path) != 0) {
+        return -1;
+    }
+    int gfd = open(gid_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (gfd < 0) {
+        return -1;
+    }
+    close(gfd);
+    if (kira_ns_write_id_maps_at(tmp_dir, 0U, 1000U, 1U,
+                                 0U, 1000U, 1U, true) >= 0) {
+        return -1;
+    }
+    struct stat gst;
+    if (lstat(gid_path, &gst) != 0 || gst.st_size != 0) {
+        return -1;
+    }
+
+    /* Cleanup temp files */
+    for (size_t i = 0; i < 3U; i++) {
+        char fpath[256];
+        snprintf(fpath, sizeof(fpath), "%s/%s", tmp_dir, names[i]);
+        unlink(fpath);
+    }
+    rmdir(tmp_dir);
+
+    /* 3. Unshare & mount hardening argument validation */
+    if (kira_ns_unshare_isolated(0U) != -EINVAL ||
+        kira_ns_unshare_isolated(1U << 30) != -EINVAL) {
+        return -1;
+    }
+    if (kira_ns_harden_mount_ns(NULL, "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("/", "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("relative/root", "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("/tmp", "../escape") != -EXDEV ||
+        kira_ns_harden_mount_ns("/tmp", "/abs") != -EXDEV) {
+        return -1;
+    }
+
+    /* 4. 0-float INT8 namespace-escape risk scorer */
+    uint32_t findings = 0U;
+    if (kira_ns_score_escape_risk_i8(NULL, &findings) != (int8_t)-1 ||
+        findings != 0U) {
+        return -1;
+    }
+
+    kira_ns_risk_profile_t hardened;
+    memset(&hardened, 0, sizeof(hardened));
+    hardened.isolated_ns_mask = KIRA_NS_POLICY_HARDENED;
+    hardened.setgroups_denied = true;
+    hardened.id_map_overflow_safe = true;
+    hardened.mount_private_rec = true;
+    hardened.pivot_root_active = true;
+    hardened.seccomp_active = true;
+    hardened.no_new_privs = true;
+    hardened.host_proc_or_sys_rw = false;
+    hardened.cap_bounding_remaining = 0U;
+    if (kira_ns_score_escape_risk_i8(&hardened, &findings) != 0 ||
+        findings != 0U) {
+        return -1;
+    }
+
+    kira_ns_risk_profile_t exposed;
+    memset(&exposed, 0, sizeof(exposed));
+    exposed.cap_bounding_remaining = 40U;
+    exposed.host_proc_or_sys_rw = true;
+    int8_t exposed_score = kira_ns_score_escape_risk_i8(&exposed, &findings);
+    if (exposed_score != 100 ||
+        (findings & KIRA_NS_RISK_NO_USERNS) == 0U ||
+        (findings & KIRA_NS_RISK_SETGROUPS_OPEN) == 0U ||
+        (findings & KIRA_NS_RISK_NO_PIVOT_ROOT) == 0U) {
+        return -1;
+    }
+
+    kira_ns_snapshot_t snap_a;
+    memset(&snap_a, 0, sizeof(snap_a));
+    for (int i = 0; i < KIRA_NS_COUNT; i++) {
+        snap_a.entries[i].type = (kira_ns_type_t)i;
+        snap_a.entries[i].present = true;
+        snap_a.entries[i].inode = 1000ULL + (uint64_t)i;
+    }
+    kira_ns_snapshot_t snap_b = snap_a;
+    int8_t same_score = kira_ns_score_snapshot_risk_i8(&snap_a, &snap_b,
+                                                       false, false, false);
+    for (int i = 0; i < KIRA_NS_COUNT; i++) {
+        snap_b.entries[i].inode += 100ULL;
+    }
+    int8_t iso_score = kira_ns_score_snapshot_risk_i8(&snap_a, &snap_b,
+                                                      true, true, true);
+    if (same_score <= iso_score || iso_score < 0 || same_score > 100) {
+        return -1;
+    }
+
     return 0;
 }

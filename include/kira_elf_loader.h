@@ -40,6 +40,7 @@ extern "C" {
 #define KIRA_ELR_ERR_BOUNDS         -9
 #define KIRA_ELR_ERR_WX            -10
 #define KIRA_ELR_ERR_EXEC_STACK    -11
+#define KIRA_ELR_ERR_NOMEM         -12
 
 /* ELF64 Program Header types */
 #define KIRA_ELR_PT_NULL            0x00000000U
@@ -131,6 +132,17 @@ typedef struct {
     uint64_t a_val;
 } kira_elr_auxv_t;
 
+/* Real ELF64 execution arena backed by kira_huge_alloc (2 MiB MADV_HUGEPAGE) */
+typedef struct {
+    uint8_t *base;            /* Mapped arena host pointer */
+    size_t   arena_size;      /* Usable byte span (>= plan->total_span) */
+    size_t   mapped_len;      /* Underlying mmap length (> 0 iff mmap-backed) */
+    uint64_t base_vaddr;      /* Lowest mapped virtual address (plan->min_vaddr) */
+    uint64_t end_vaddr;       /* End virtual address (base_vaddr + arena_size) */
+    bool     hugepage_hint;   /* True iff 2 MiB MADV_HUGEPAGE advisory succeeded */
+    bool     wx_enforced;     /* True iff W^X validation passed before mapping */
+} kira_elr_arena_t;
+
 /*
  * Convert ELF p_flags (PF_R/PF_W/PF_X) to POSIX PROT_* bitmask
  * (KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC).
@@ -191,6 +203,24 @@ int kira_elr_build_stack(uint8_t *stack_buf,
  * PT_GNU_STACK enforcement.
  */
 int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum);
+
+/*
+ * Map a W^X-validated ELF64 execution arena using kira_huge_alloc (2 MiB
+ * MADV_HUGEPAGE when prefer_hugepage is true or total_span >= 2 MiB, with
+ * no 4 MiB cap). If phdrs == NULL && phnum == 0, program headers are parsed
+ * directly from elf_buf[0..elf_sz-1].
+ */
+int kira_elr_map_elf_arena(const uint8_t *elf_buf,
+                           size_t elf_sz,
+                           const kira_elr_phdr_t *phdrs,
+                           size_t phnum,
+                           uint64_t pie_base,
+                           bool prefer_hugepage,
+                           kira_elr_arena_t *arena,
+                           kira_elr_plan_t *out_plan);
+
+/* Release an execution arena mapped by kira_elr_map_elf_arena(). */
+void kira_elr_unmap_arena(kira_elr_arena_t *arena);
 
 /* Run in-place ELF64 W^X and program-header safety self-test (0 on pass). */
 int kira_elf_wx_selftest(void);

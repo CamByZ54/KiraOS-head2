@@ -29,18 +29,46 @@
  * Internal pure-C11 helpers (strict ASCII, no locale-dependent ctype)
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: wd_is_ascii_alpha
+ *   requires:   any unsigned char value
+ *   ensures:    returns true iff c is in [A-Za-z]
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool wd_is_ascii_alpha(unsigned char c) {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
+/*
+ * Contract: wd_is_ascii_digit
+ *   requires:   any unsigned char value
+ *   ensures:    returns true iff c is in [0-9]
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool wd_is_ascii_digit(unsigned char c) {
     return c >= '0' && c <= '9';
 }
 
+/*
+ * Contract: wd_is_ascii_alnum
+ *   requires:   any unsigned char value
+ *   ensures:    returns true iff c is ASCII alphanumeric
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool wd_is_ascii_alnum(unsigned char c) {
     return wd_is_ascii_alpha(c) || wd_is_ascii_digit(c);
 }
 
+/*
+ * Contract: wd_ascii_tolower
+ *   requires:   any int character value
+ *   ensures:    returns lowercase ASCII equivalent if c in [A-Z], else c
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static int wd_ascii_tolower(int c) {
     if (c >= 'A' && c <= 'Z') {
         return c + ('a' - 'A');
@@ -48,6 +76,13 @@ static int wd_ascii_tolower(int c) {
     return c;
 }
 
+/*
+ * Contract: wd_streq_nocase
+ *   requires:   a and b may be NULL or NUL-terminated strings
+ *   ensures:    returns true iff both are non-NULL and ASCII case-insensitive equal
+ *   terminates: O(min(|a|, |b|))
+ *   effects:    none (read-only)
+ */
 static bool wd_streq_nocase(const char *a, const char *b) {
     if (!a || !b) {
         return false;
@@ -62,6 +97,13 @@ static bool wd_streq_nocase(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract: wd_is_nul_terminated
+ *   requires:   buf may be NULL or point to at least cap bytes
+ *   ensures:    returns true iff buf != NULL, cap > 0, and NUL exists within cap bytes
+ *   terminates: O(cap)
+ *   effects:    none (read-only)
+ */
 static bool wd_is_nul_terminated(const char *buf, size_t cap) {
     if (!buf || cap == 0U) {
         return false;
@@ -69,6 +111,13 @@ static bool wd_is_nul_terminated(const char *buf, size_t cap) {
     return memchr(buf, '\0', cap) != NULL;
 }
 
+/*
+ * Contract: wd_copy_str
+ *   requires:   dst != NULL with dst_cap > 0; src != NULL when src_len > 0
+ *   ensures:    copies src_len non-NUL bytes and NUL-terminates dst, or returns false
+ *   terminates: O(src_len)
+ *   effects:    writes dst[0..src_len]
+ */
 static bool wd_copy_str(char *dst, size_t dst_cap, const char *src, size_t src_len) {
     if (!dst || dst_cap == 0U || (!src && src_len > 0U)) {
         return false;
@@ -87,10 +136,24 @@ static bool wd_copy_str(char *dst, size_t dst_cap, const char *src, size_t src_l
     return true;
 }
 
+/*
+ * Contract: wd_is_space
+ *   requires:   any char value
+ *   ensures:    returns true iff c is ASCII space, tab, CR, or LF
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool wd_is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+/*
+ * Contract: wd_trim_slice
+ *   requires:   in != NULL when len > 0; out_start != NULL; out_len != NULL
+ *   ensures:    sets *out_start and *out_len to whitespace-trimmed subslice
+ *   terminates: O(len)
+ *   effects:    writes *out_start and *out_len
+ */
 static void wd_trim_slice(const char *in, size_t len, const char **out_start, size_t *out_len) {
     size_t start = 0U;
     size_t end = len;
@@ -104,6 +167,13 @@ static void wd_trim_slice(const char *in, size_t len, const char **out_start, si
     *out_len = end - start;
 }
 
+/*
+ * Contract: wd_strip_quotes
+ *   requires:   start != NULL, *start != NULL when *len > 0, len != NULL
+ *   ensures:    strips matching outer single or double quotes if *len >= 2
+ *   terminates: O(1)
+ *   effects:    writes *start and *len
+ */
 static void wd_strip_quotes(const char **start, size_t *len) {
     if (*len >= 2U) {
         char first = (*start)[0];
@@ -115,6 +185,13 @@ static void wd_strip_quotes(const char **start, size_t *len) {
     }
 }
 
+/*
+ * Contract: wd_is_shell_metachar
+ *   requires:   any char value
+ *   ensures:    returns true iff c is a shell metacharacter or whitespace
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool wd_is_shell_metachar(char c) {
     switch (c) {
         case ';':
@@ -148,6 +225,13 @@ static bool wd_is_shell_metachar(char c) {
     }
 }
 
+/*
+ * Contract: wd_is_safe_path
+ *   requires:   path may be NULL or NUL-terminated string
+ *   ensures:    returns true iff path is canonical absolute, < PATH_MAX, no '..'/'.'/'//'/metachars
+ *   terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
 static bool wd_is_safe_path(const char *path) {
     size_t len;
     if (!path || path[0] != '/') {
@@ -183,6 +267,13 @@ static bool wd_is_safe_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: wd_is_safe_local_path
+ *   requires:   path may be NULL or NUL-terminated string
+ *   ensures:    returns true iff path is safe local relative or absolute path without '..' or metachars
+ *   terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
 static bool wd_is_safe_local_path(const char *path) {
     if (!path || path[0] == '\0' || path[0] == '-') {
         return false;
@@ -209,10 +300,24 @@ static bool wd_is_safe_local_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: wd_is_safe_socket_path
+ *   requires:   path may be NULL or NUL-terminated string
+ *   ensures:    returns true iff path is a safe UNIX socket path
+ *   terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
 static bool wd_is_safe_socket_path(const char *path) {
     return wd_is_safe_local_path(path);
 }
 
+/*
+ * Contract: wd_is_safe_token
+ *   requires:   s may be NULL or NUL-terminated within max_len
+ *   ensures:    returns true iff s is non-empty safe token not starting with '-' or '.'
+ *   terminates: O(max_len)
+ *   effects:    none (read-only)
+ */
 static bool wd_is_safe_token(const char *s, size_t max_len) {
     size_t len;
     if (!s || max_len == 0U || s[0] == '\0') {
@@ -238,6 +343,13 @@ static bool wd_is_safe_token(const char *s, size_t max_len) {
     return true;
 }
 
+/*
+ * Contract: wd_parse_u32
+ *   requires:   s != NULL, out != NULL
+ *   ensures:    parses unsigned decimal uint32_t without overflow into *out
+ *   terminates: O(strlen(s))
+ *   effects:    writes *out on success
+ */
 static bool wd_parse_u32(const char *s, uint32_t *out) {
     uint64_t val = 0U;
     if (!s || s[0] == '\0' || !out) {
@@ -256,10 +368,24 @@ static bool wd_parse_u32(const char *s, uint32_t *out) {
     return true;
 }
 
+/*
+ * Contract: wd_read_le16
+ *   requires:   p points to at least 2 readable bytes
+ *   ensures:    returns little-endian uint16_t decoded from p[0..1]
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
 static uint16_t wd_read_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8U));
 }
 
+/*
+ * Contract: wd_read_le32
+ *   requires:   p points to at least 4 readable bytes
+ *   ensures:    returns little-endian uint32_t decoded from p[0..3]
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
 static uint32_t wd_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8U) |
@@ -267,6 +393,13 @@ static uint32_t wd_read_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24U);
 }
 
+/*
+ * Contract: wd_pread_all
+ *   requires:   fd >= 0, buf != NULL with capacity >= len
+ *   ensures:    reads exactly len bytes from offset (retrying EINTR) or returns false
+ *   terminates: O(len)
+ *   effects:    reads from fd; writes buf[0..len-1]
+ */
 static bool wd_pread_all(int fd, uint8_t *buf, size_t len, uint64_t offset) {
     size_t done = 0U;
     if (offset > (uint64_t)INT64_MAX || (uint64_t)len > (uint64_t)INT64_MAX - offset) {
@@ -288,6 +421,13 @@ static bool wd_pread_all(int fd, uint8_t *buf, size_t len, uint64_t offset) {
     return true;
 }
 
+/*
+ * Contract: wd_zip_entry_is_safe
+ *   requires:   name != NULL when name_len > 0
+ *   ensures:    returns true iff ZIP entry path has no traversal, drive prefix, backslash, or ctrl chars
+ *   terminates: O(name_len)
+ *   effects:    none (read-only)
+ */
 static bool wd_zip_entry_is_safe(const uint8_t *name, size_t name_len) {
     size_t seg_start = 0U;
 
@@ -326,6 +466,13 @@ static bool wd_zip_entry_is_safe(const uint8_t *name, size_t name_len) {
     return true;
 }
 
+/*
+ * Contract: wd_record_offending_entry
+ *   requires:   dst != NULL with dst_cap > 0; name != NULL when name_len > 0
+ *   ensures:    sanitizes and copies offending entry name into dst
+ *   terminates: O(min(name_len, dst_cap))
+ *   effects:    writes dst
+ */
 static void wd_record_offending_entry(char *dst, size_t dst_cap,
                                       const uint8_t *name, size_t name_len) {
     size_t copy_len;
@@ -340,6 +487,13 @@ static void wd_record_offending_entry(char *dst, size_t dst_cap,
     dst[copy_len] = '\0';
 }
 
+/*
+ * Contract: wd_is_root_dex_entry
+ *   requires:   name != NULL when name_len > 0
+ *   ensures:    returns true iff name matches root-level classes*.dex
+ *   terminates: O(name_len)
+ *   effects:    none (read-only)
+ */
 static bool wd_is_root_dex_entry(const uint8_t *name, size_t name_len) {
     /* Matches root-level classes*.dex (e.g. classes.dex, classes2.dex) */
     if (name_len < 11U) {
@@ -357,6 +511,13 @@ static bool wd_is_root_dex_entry(const uint8_t *name, size_t name_len) {
     return true;
 }
 
+/*
+ * Contract: wd_is_native_lib_entry
+ *   requires:   name != NULL when name_len > 0
+ *   ensures:    returns true iff name is a non-directory file under lib/
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
 static bool wd_is_native_lib_entry(const uint8_t *name, size_t name_len) {
     if (name_len <= 4U) {
         return false;
@@ -371,6 +532,13 @@ static bool wd_is_native_lib_entry(const uint8_t *name, size_t name_len) {
     return true;
 }
 
+/*
+ * Contract: wd_cfg_set_prop
+ *   requires:   cfg != NULL; key and val valid slices
+ *   ensures:    validates and inserts or updates property in cfg->props
+ *   terminates: O(cfg->prop_count)
+ *   effects:    mutates cfg->props and cfg->prop_count
+ */
 static kira_waydroid_err_t wd_cfg_set_prop(kira_waydroid_cfg_t *cfg,
                                            const char *key,
                                            size_t key_len,
@@ -417,6 +585,13 @@ static kira_waydroid_err_t wd_cfg_set_prop(kira_waydroid_cfg_t *cfg,
  * Configuration (waydroid.cfg INI) API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_cfg_init
+ *   requires:   cfg may be NULL or valid pointer
+ *   ensures:    zero-initializes *cfg when non-NULL
+ *   terminates: O(1)
+ *   effects:    writes *cfg
+ */
 void kira_waydroid_cfg_init(kira_waydroid_cfg_t *cfg) {
     if (!cfg) {
         return;
@@ -424,6 +599,13 @@ void kira_waydroid_cfg_init(kira_waydroid_cfg_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
 }
 
+/*
+ * Contract: kira_waydroid_cfg_parse
+ *   requires:   cfg != NULL; ini_text != NULL when ini_len > 0
+ *   ensures:    parses INI into *cfg or returns negative kira_waydroid_err_t
+ *   terminates: O(ini_len)
+ *   effects:    mutates *cfg
+ */
 kira_waydroid_err_t kira_waydroid_cfg_parse(kira_waydroid_cfg_t *cfg,
                                             const char *ini_text,
                                             size_t ini_len) {
@@ -559,6 +741,13 @@ kira_waydroid_err_t kira_waydroid_cfg_parse(kira_waydroid_cfg_t *cfg,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_cfg_validate
+ *   requires:   cfg != NULL
+ *   ensures:    returns KIRA_WAYDROID_OK iff all 4 core fields and all props are safe
+ *   terminates: O(cfg->prop_count)
+ *   effects:    none (read-only)
+ */
 kira_waydroid_err_t kira_waydroid_cfg_validate(const kira_waydroid_cfg_t *cfg) {
     if (!cfg) {
         return KIRA_WAYDROID_ERR_INVALID_ARG;
@@ -590,6 +779,13 @@ kira_waydroid_err_t kira_waydroid_cfg_validate(const kira_waydroid_cfg_t *cfg) {
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_cfg_get_prop
+ *   requires:   cfg != NULL, key != NULL
+ *   ensures:    returns value string for key or NULL if not found
+ *   terminates: O(cfg->prop_count)
+ *   effects:    none (read-only)
+ */
 const char *kira_waydroid_cfg_get_prop(const kira_waydroid_cfg_t *cfg, const char *key) {
     size_t count;
     if (!cfg || !key) {
@@ -610,6 +806,13 @@ const char *kira_waydroid_cfg_get_prop(const kira_waydroid_cfg_t *cfg, const cha
  * Session State Machine API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_state_str
+ *   requires:   any kira_waydroid_state_t enum value
+ *   ensures:    returns static uppercase state string
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 const char *kira_waydroid_state_str(kira_waydroid_state_t state) {
     switch (state) {
         case KIRA_WAYDROID_STATE_STOPPED:  return "STOPPED";
@@ -620,6 +823,13 @@ const char *kira_waydroid_state_str(kira_waydroid_state_t state) {
     }
 }
 
+/*
+ * Contract: kira_waydroid_state_parse
+ *   requires:   str != NULL, out_state != NULL
+ *   ensures:    parses state string into *out_state or returns KIRA_WAYDROID_ERR_PARSE
+ *   terminates: O(1)
+ *   effects:    writes *out_state on success
+ */
 kira_waydroid_err_t kira_waydroid_state_parse(const char *str,
                                               kira_waydroid_state_t *out_state) {
     if (!str || !out_state) {
@@ -644,6 +854,13 @@ kira_waydroid_err_t kira_waydroid_state_parse(const char *str,
     return KIRA_WAYDROID_ERR_PARSE;
 }
 
+/*
+ * Contract: kira_waydroid_state_can_transition
+ *   requires:   valid or invalid state enum values
+ *   ensures:    returns true iff transition from -> to is permitted by state machine
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 bool kira_waydroid_state_can_transition(kira_waydroid_state_t from,
                                         kira_waydroid_state_t to) {
     if (from == to) {
@@ -670,6 +887,13 @@ bool kira_waydroid_state_can_transition(kira_waydroid_state_t from,
  * Input Validation API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_validate_package
+ *   requires:   pkg may be NULL or NUL-terminated string
+ *   ensures:    returns true iff pkg is a valid Android package identifier
+ *   terminates: O(min(strlen(pkg), KIRA_WAYDROID_PKG_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_package(const char *pkg) {
     size_t len;
     size_t seg_len = 0U;
@@ -717,6 +941,13 @@ bool kira_waydroid_validate_package(const char *pkg) {
     return true;
 }
 
+/*
+ * Contract: kira_waydroid_valid_pkg_name
+ *   requires:   pkg may be NULL or NUL-terminated string
+ *   ensures:    returns true iff pkg matches strict Android package syntax <= 128 chars
+ *   terminates: O(min(strlen(pkg), KIRA_WAYDROID_PKG_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_valid_pkg_name(const char *pkg) {
     size_t len;
     size_t seg_len = 0U;
@@ -757,6 +988,13 @@ bool kira_waydroid_valid_pkg_name(const char *pkg) {
     return seg_len > 0U && dot_count > 0U;
 }
 
+/*
+ * Contract: kira_waydroid_valid_apk_path
+ *   requires:   path may be NULL or NUL-terminated string
+ *   ensures:    returns true iff path is a safe .apk path without traversal or metachars
+ *   terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_valid_apk_path(const char *path) {
     size_t len;
 
@@ -782,6 +1020,21 @@ bool kira_waydroid_valid_apk_path(const char *path) {
         if (c == '.' && i + 1U < len && path[i + 1U] == '.') {
             return false;
         }
+        if (c == '/' && i + 1U < len && path[i + 1U] == '/') {
+            return false;
+        }
+        if (i > 0U && c == '/' && i + 2U < len &&
+            path[i + 1U] == '.' && path[i + 2U] == '/') {
+            return false;
+        }
+        if (c == '%' && i + 5U < len &&
+            (path[i + 1U] == '2') &&
+            (path[i + 2U] == 'e' || path[i + 2U] == 'E') &&
+            (path[i + 3U] == '%') &&
+            (path[i + 4U] == '2') &&
+            (path[i + 5U] == 'e' || path[i + 5U] == 'E')) {
+            return false;
+        }
     }
 
     if (!wd_streq_nocase(path + (len - 4U), ".apk")) {
@@ -793,6 +1046,13 @@ bool kira_waydroid_valid_apk_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: kira_waydroid_validate_prop_key
+ *   requires:   key may be NULL or NUL-terminated string
+ *   ensures:    returns true iff key is a safe Waydroid property key
+ *   terminates: O(min(strlen(key), KIRA_WAYDROID_PROP_KEY_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_prop_key(const char *key) {
     size_t len;
     if (!key || key[0] == '\0') {
@@ -820,6 +1080,13 @@ bool kira_waydroid_validate_prop_key(const char *key) {
     return true;
 }
 
+/*
+ * Contract: kira_waydroid_validate_prop_value
+ *   requires:   value may be NULL or NUL-terminated string
+ *   ensures:    returns true iff value contains no whitespace, control, or shell chars
+ *   terminates: O(min(strlen(value), KIRA_WAYDROID_PROP_VAL_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_prop_value(const char *value) {
     size_t len;
     if (!value || value[0] == '\0') {
@@ -841,6 +1108,13 @@ bool kira_waydroid_validate_prop_value(const char *value) {
     return true;
 }
 
+/*
+ * Contract: kira_waydroid_validate_action
+ *   requires:   action may be NULL or NUL-terminated string
+ *   ensures:    returns true iff action is a valid dotted Android intent action
+ *   terminates: O(min(strlen(action), KIRA_WAYDROID_ACTION_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_action(const char *action) {
     size_t len;
     size_t dot_count = 0U;
@@ -876,6 +1150,13 @@ bool kira_waydroid_validate_action(const char *action) {
     return seg_len > 0U && dot_count > 0U;
 }
 
+/*
+ * Contract: kira_waydroid_validate_uri
+ *   requires:   uri may be NULL or NUL-terminated string
+ *   ensures:    returns true iff uri is a safe RFC 3986 URI without shell metachars
+ *   terminates: O(min(strlen(uri), KIRA_WAYDROID_URI_MAX))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_uri(const char *uri) {
     size_t len;
     size_t colon_pos = 0U;
@@ -926,6 +1207,13 @@ bool kira_waydroid_validate_uri(const char *uri) {
     return true;
 }
 
+/*
+ * Contract: kira_waydroid_validate_mime
+ *   requires:   mime may be NULL or NUL-terminated string
+ *   ensures:    returns true iff mime matches type/subtype syntax
+ *   terminates: O(min(strlen(mime), 64))
+ *   effects:    none (read-only)
+ */
 bool kira_waydroid_validate_mime(const char *mime) {
     size_t len;
     const char *slash = NULL;
@@ -971,6 +1259,13 @@ bool kira_waydroid_validate_mime(const char *mime) {
  * APK Pre-Flight Validation API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_validate_apk_file
+ *   requires:   apk_path != NULL; out may be NULL
+ *   ensures:    validates APK ZIP structure, rejects zip-slip, populates *out if non-NULL
+ *   terminates: O(file_size_tail + cd_entries)
+ *   effects:    opens/reads apk_path; allocates temporary hugepage/heap arenas; writes *out
+ */
 kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                                                     kira_waydroid_apk_check_t *out) {
     kira_waydroid_apk_check_t local_check;
@@ -981,6 +1276,8 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
     uint64_t file_size = 0U;
     size_t tail_len = 0U;
     uint64_t tail_off = 0U;
+    kira_huge_buf_t tail_arena = { NULL, 0U, false };
+    kira_huge_buf_t cd_arena = { NULL, 0U, false };
     uint8_t *tail_buf = NULL;
     uint8_t *cd_buf = NULL;
     bool eocd_found = false;
@@ -1047,11 +1344,11 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                    ? (size_t)file_size
                    : (size_t)(22U + 65535U);
     tail_off = file_size - (uint64_t)tail_len;
-    tail_buf = (uint8_t *)malloc(tail_len);
-    if (!tail_buf) {
+    if (!kira_huge_alloc(tail_len, false, &tail_arena)) {
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
     }
+    tail_buf = (uint8_t *)tail_arena.ptr;
     if (!wd_pread_all(fd, tail_buf, tail_len, tail_off)) {
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
@@ -1096,11 +1393,11 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
         goto cleanup;
     }
 
-    cd_buf = (uint8_t *)malloc((size_t)cd_size);
-    if (!cd_buf) {
+    if (!kira_huge_alloc((size_t)cd_size, false, &cd_arena)) {
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
     }
+    cd_buf = (uint8_t *)cd_arena.ptr;
     if (!wd_pread_all(fd, cd_buf, (size_t)cd_size, (uint64_t)cd_offset)) {
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
@@ -1205,8 +1502,8 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
     res = KIRA_WAYDROID_OK;
 
 cleanup:
-    free(cd_buf);
-    free(tail_buf);
+    kira_huge_free(&cd_arena);
+    kira_huge_free(&tail_arena);
     if (fd >= 0) {
         close(fd);
     }
@@ -1217,6 +1514,13 @@ cleanup:
  * Safe Command Formatting API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_format_app_launch
+ *   requires:   pkg != NULL, out != NULL, out_cap > 0
+ *   ensures:    formats validated 'waydroid app launch <pkg>' command into out
+ *   terminates: O(strlen(pkg))
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_app_launch(const char *pkg,
                                                     char *out,
                                                     size_t out_cap) {
@@ -1234,6 +1538,13 @@ kira_waydroid_err_t kira_waydroid_format_app_launch(const char *pkg,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_format_app_install
+ *   requires:   apk_path != NULL, out != NULL, out_cap > 0
+ *   ensures:    formats validated 'waydroid app install <apk_path>' command into out
+ *   terminates: O(strlen(apk_path))
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_app_install(const char *apk_path,
                                                      char *out,
                                                      size_t out_cap) {
@@ -1256,6 +1567,13 @@ kira_waydroid_err_t kira_waydroid_format_app_install(const char *apk_path,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_format_prop_set
+ *   requires:   key != NULL, value != NULL, out != NULL, out_cap > 0
+ *   ensures:    formats validated 'waydroid prop set <key> <value>' into out
+ *   terminates: O(strlen(key) + strlen(value))
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_prop_set(const char *key,
                                                   const char *value,
                                                   char *out,
@@ -1274,6 +1592,13 @@ kira_waydroid_err_t kira_waydroid_format_prop_set(const char *key,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_format_prop_get
+ *   requires:   key != NULL, out != NULL, out_cap > 0
+ *   ensures:    formats validated 'waydroid prop get <key>' into out
+ *   terminates: O(strlen(key))
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_prop_get(const char *key,
                                                   char *out,
                                                   size_t out_cap) {
@@ -1291,6 +1616,13 @@ kira_waydroid_err_t kira_waydroid_format_prop_get(const char *key,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_format_multi_window
+ *   requires:   out != NULL, out_cap > 0
+ *   ensures:    formats multi_windows property command into out
+ *   terminates: O(1)
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_multi_window(bool enabled,
                                                       char *out,
                                                       size_t out_cap) {
@@ -1300,6 +1632,13 @@ kira_waydroid_err_t kira_waydroid_format_multi_window(bool enabled,
                                          out_cap);
 }
 
+/*
+ * Contract: kira_waydroid_format_window_size
+ *   requires:   out_width_cmd != NULL, out_height_cmd != NULL, width in [240,7680], height in [240,4320]
+ *   ensures:    formats width and height property commands
+ *   terminates: O(1)
+ *   effects:    writes out_width_cmd and out_height_cmd
+ */
 kira_waydroid_err_t kira_waydroid_format_window_size(uint32_t width,
                                                      uint32_t height,
                                                      char *out_width_cmd,
@@ -1329,6 +1668,13 @@ kira_waydroid_err_t kira_waydroid_format_window_size(uint32_t width,
                                          out_height_cmd, height_cap);
 }
 
+/*
+ * Contract: kira_waydroid_format_session_cmd
+ *   requires:   out != NULL, out_cap > 0, valid cmd enum
+ *   ensures:    formats lifecycle command string into out
+ *   terminates: O(1)
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_session_cmd(kira_waydroid_session_cmd_t cmd,
                                                      char *out,
                                                      size_t out_cap) {
@@ -1368,6 +1714,13 @@ kira_waydroid_err_t kira_waydroid_format_session_cmd(kira_waydroid_session_cmd_t
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_format_intent_cmd
+ *   requires:   intent != NULL, out != NULL, out_cap > 0
+ *   ensures:    formats validated Waydroid intent bridge command into out
+ *   terminates: O(1)
+ *   effects:    writes out
+ */
 kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t *intent,
                                                     char *out,
                                                     size_t out_cap) {
@@ -1457,6 +1810,13 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
  * Controller API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_ctrl_init
+ *   requires:   ctrl may be NULL or valid pointer
+ *   ensures:    initializes *ctrl to STOPPED state with zeroed counters
+ *   terminates: O(1)
+ *   effects:    writes *ctrl
+ */
 void kira_waydroid_ctrl_init(kira_waydroid_ctrl_t *ctrl) {
     if (!ctrl) {
         return;
@@ -1466,6 +1826,13 @@ void kira_waydroid_ctrl_init(kira_waydroid_ctrl_t *ctrl) {
     ctrl->state = KIRA_WAYDROID_STATE_STOPPED;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_load_cfg
+ *   requires:   ctrl != NULL; ini_text != NULL when ini_len > 0
+ *   ensures:    parses, validates, and applies INI configuration to *ctrl
+ *   terminates: O(ini_len)
+ *   effects:    mutates *ctrl on success
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_load_cfg(kira_waydroid_ctrl_t *ctrl,
                                                 const char *ini_text,
                                                 size_t ini_len) {
@@ -1510,6 +1877,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_load_cfg(kira_waydroid_ctrl_t *ctrl,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_set_state
+ *   requires:   ctrl != NULL
+ *   ensures:    transitions ctrl->state to next_state if legal
+ *   terminates: O(1)
+ *   effects:    mutates *ctrl on state change
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_set_state(kira_waydroid_ctrl_t *ctrl,
                                                  kira_waydroid_state_t next_state) {
     if (!ctrl) {
@@ -1528,6 +1902,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_set_state(kira_waydroid_ctrl_t *ctrl,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_sync_status
+ *   requires:   ctrl != NULL; status_text != NULL when status_len > 0
+ *   ensures:    parses status output and synchronizes ctrl state/ip/vendor_type
+ *   terminates: O(status_len)
+ *   effects:    mutates *ctrl
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_sync_status(kira_waydroid_ctrl_t *ctrl,
                                                    const char *status_text,
                                                    size_t status_len) {
@@ -1628,6 +2009,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_sync_status(kira_waydroid_ctrl_t *ctrl,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_set_multi_window
+ *   requires:   ctrl != NULL, out_cmd != NULL, out_cap > 0
+ *   ensures:    formats command and updates ctrl->multi_windows
+ *   terminates: O(1)
+ *   effects:    writes out_cmd and ctrl->multi_windows
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_set_multi_window(kira_waydroid_ctrl_t *ctrl,
                                                         bool enabled,
                                                         char *out_cmd,
@@ -1644,6 +2032,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_set_multi_window(kira_waydroid_ctrl_t *ct
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_launch_app
+ *   requires:   ctrl != NULL, pkg != NULL, out_cmd != NULL, out_cap > 0, state == RUNNING
+ *   ensures:    formats app launch command and increments launch_count
+ *   terminates: O(strlen(pkg))
+ *   effects:    writes out_cmd and increments ctrl->launch_count
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_launch_app(kira_waydroid_ctrl_t *ctrl,
                                                   const char *pkg,
                                                   char *out_cmd,
@@ -1663,6 +2058,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_launch_app(kira_waydroid_ctrl_t *ctrl,
     return KIRA_WAYDROID_OK;
 }
 
+/*
+ * Contract: kira_waydroid_ctrl_send_intent
+ *   requires:   ctrl != NULL, intent != NULL, out_cmd != NULL, out_cap > 0, state == RUNNING
+ *   ensures:    formats intent command and increments intent_count
+ *   terminates: O(1)
+ *   effects:    writes out_cmd and increments ctrl->intent_count
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
                                                    const kira_waydroid_intent_t *intent,
                                                    char *out_cmd,
@@ -1686,6 +2088,13 @@ kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
  * Scoped binderfs & Split-Privilege Wayland Socket Isolation API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_waydroid_validate_isolation
+ *   requires:   iso != NULL
+ *   ensures:    returns 0 iff binderfs nodes, split_privilege, and Wayland socket ownership are valid
+ *   terminates: O(1) syscall
+ *   effects:    lstat() on iso->wl_socket_path if non-empty
+ */
 int kira_waydroid_validate_isolation(const kira_waydroid_isolation_t *iso) {
     if (!iso) {
         return KIRA_WAYDROID_ERR_INVALID_ARG;
@@ -1728,6 +2137,13 @@ int kira_waydroid_validate_isolation(const kira_waydroid_isolation_t *iso) {
  * Waydroid Android APK Binder Bridge Hardening API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: wd_has_unsafe_path_chars_or_dotdot
+ *   requires:   path != NULL when len > 0
+ *   ensures:    returns true iff path contains control/metachars, '//', '..', or '.' segments
+ *   terminates: O(len)
+ *   effects:    none (read-only)
+ */
 static bool wd_has_unsafe_path_chars_or_dotdot(const char *path, size_t len) {
     for (size_t i = 0U; i < len; i++) {
         unsigned char c = (unsigned char)path[i];
@@ -1750,6 +2166,13 @@ static bool wd_has_unsafe_path_chars_or_dotdot(const char *path, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_waydroid_validate_apk_bridge
+ *   requires:   binder_node != NULL, apk_abi != NULL, install_dir != NULL
+ *   ensures:    returns 0 iff binder_node, ABI/NDK gate, and install_dir are safe
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
 int kira_waydroid_validate_apk_bridge(const char *binder_node,
                                       const char *apk_abi,
                                       int has_ndk_translation,
@@ -1822,6 +2245,13 @@ int kira_waydroid_validate_apk_bridge(const char *binder_node,
  * Waydroid 0 MiB Idle Teardown + Private binderfs + memfd
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_wd_plan_zero_idle_teardown
+ *   requires:   out != NULL
+ *   ensures:    populates idle teardown plan with 90s grace and cgroup-kill policy
+ *   terminates: O(1)
+ *   effects:    writes *out
+ */
 int kira_wd_plan_zero_idle_teardown(uint32_t idle_sec,
                                     bool active_windows,
                                     kira_wd_idle_teardown_plan_t *out) {
@@ -1838,6 +2268,13 @@ int kira_wd_plan_zero_idle_teardown(uint32_t idle_sec,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_probe_binderfs
+ *   requires:   out != NULL; features_dir may be NULL
+ *   ensures:    probes binderfs/rust_binder presence and sets memfd/suspend flags
+ *   terminates: O(1) syscall
+ *   effects:    open()/openat() on features_dir; writes *out
+ */
 int kira_wd_probe_binderfs(const char *features_dir,
                            kira_wd_binderfs_probe_t *out) {
     if (!out) {
@@ -1872,6 +2309,13 @@ int kira_wd_probe_binderfs(const char *features_dir,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_w28_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff idle teardown and binderfs probe checks pass
+ *   terminates: O(1)
+ *   effects:    probes nonexistent path; no persistent state
+ */
 int kira_wd_w28_selftest(void) {
     kira_wd_idle_teardown_plan_t plan;
     kira_wd_binderfs_probe_t probe;
@@ -1922,7 +2366,7 @@ int kira_wd_w28_selftest(void) {
         return -1;
     }
 
-    if (kira_wd_probe_binderfs("/nonexistent/kira_wd_binderfs_w28", &probe) != 0 ||
+    if (kira_wd_probe_binderfs("/nonexistent/kira_wd_binderfs_missing", &probe) != 0 ||
         !probe.memfd_enforced ||
         !probe.suspend_action_none ||
         probe.binderfs_present ||
@@ -1937,8 +2381,20 @@ int kira_wd_w28_selftest(void) {
  * Dynamic BINDER_CTL_ADD Allocator (Linux 6.18+/7.4 Rust Binder)
  * ------------------------------------------------------------------------- */
 
-static uint32_t g_wd_binder_nodes_allocated = 0U;
+typedef struct {
+    uint32_t magic;
+    uint32_t binder_nodes_allocated;
+} wd_runtime_state_t;
 
+static wd_runtime_state_t g_wd_state = { 0x4B574431U, 0U };
+
+/*
+ * Contract: kira_wd_validate_binder_name
+ *   requires:   name may be NULL or NUL-terminated string
+ *   ensures:    returns 0 iff name is 1..31 chars of [A-Za-z0-9_-] not starting with '-'
+ *   terminates: O(KIRA_WD_BINDER_NAME_MAX)
+ *   effects:    none (read-only)
+ */
 int kira_wd_validate_binder_name(const char *name) {
     size_t len = 0U;
 
@@ -1961,6 +2417,13 @@ int kira_wd_validate_binder_name(const char *name) {
     return 0;
 }
 
+/*
+ * Contract: kira_wd_binder_ctl_add
+ *   requires:   binder_ctl_path != NULL, node_name != NULL
+ *   ensures:    allocates dynamic binder node via BINDER_CTL_ADD ioctl or returns -errno
+ *   terminates: O(1) syscall
+ *   effects:    opens binder_ctl_path; increments g_wd_state.binder_nodes_allocated on success
+ */
 int kira_wd_binder_ctl_add(const char *binder_ctl_path,
                            const char *node_name,
                            uint32_t *out_major,
@@ -1982,7 +2445,7 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
         return -EINVAL;
     }
 
-    if (g_wd_binder_nodes_allocated >= KIRA_WD_MAX_BINDER_NODES) {
+    if (g_wd_state.binder_nodes_allocated >= KIRA_WD_MAX_BINDER_NODES) {
         return -ENOSPC;
     }
 
@@ -2017,7 +2480,7 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
     }
 
     (void)close(fd);
-    g_wd_binder_nodes_allocated++;
+    g_wd_state.binder_nodes_allocated++;
 
     if (out_major) {
         *out_major = dev.major;
@@ -2029,6 +2492,13 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_w29_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff binder name validation and ctl_add error paths pass
+ *   terminates: O(1)
+ *   effects:    opens /dev/null briefly
+ */
 int kira_wd_w29_selftest(void) {
     char max_name[KIRA_WD_BINDER_NAME_MAX + 1U];
     uint32_t major = 0U;
@@ -2069,7 +2539,7 @@ int kira_wd_w29_selftest(void) {
     if (kira_wd_binder_ctl_add(NULL, "kira-binder0", &major, &minor) != -EINVAL ||
         kira_wd_binder_ctl_add("/dev/null", NULL, &major, &minor) != -EINVAL ||
         kira_wd_binder_ctl_add("/dev/null", "../evil", &major, &minor) != -EINVAL ||
-        kira_wd_binder_ctl_add("/nonexistent/kira_wd_binder_ctl_w29",
+        kira_wd_binder_ctl_add("/nonexistent/kira_wd_binder_ctl_missing",
                                "kira-binder0", &major, &minor) != -ENOENT) {
         return -1;
     }
@@ -2087,6 +2557,13 @@ int kira_wd_w29_selftest(void) {
  * Parent-Side PSI-v2 Throttled readahead(2) Prefetcher
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: wd_parse_psi_bp
+ *   requires:   buf != NULL, prefix != NULL, out_bp != NULL
+ *   ensures:    parses avg10 PSI percentage into basis points [0..10000] in *out_bp
+ *   terminates: O(strlen(buf))
+ *   effects:    writes *out_bp on success
+ */
 static bool wd_parse_psi_bp(const char *buf, const char *prefix, uint32_t *out_bp) {
     const char *p = buf;
     size_t plen = strlen(prefix);
@@ -2129,6 +2606,13 @@ static bool wd_parse_psi_bp(const char *buf, const char *prefix, uint32_t *out_b
     return false;
 }
 
+/*
+ * Contract: kira_wd_probe_psi_mem
+ *   requires:   psi_path may be NULL (defaults to /proc/pressure/memory)
+ *   ensures:    reads PSI memory pressure and classifies level
+ *   terminates: O(1) syscall
+ *   effects:    opens/reads psi_path; writes optional outputs
+ */
 int kira_wd_probe_psi_mem(const char *psi_path,
                           uint32_t *some_bp,
                           uint32_t *full_bp,
@@ -2173,6 +2657,13 @@ int kira_wd_probe_psi_mem(const char *psi_path,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_prefetch_profile
+ *   requires:   base_dirfd >= 0, rel_file != NULL, n_ext <= KIRA_PREFETCH_MAX_EXTENTS
+ *   ensures:    issues PSI-throttled readahead(2) bounded by 15 ms and budget
+ *   terminates: O(n_ext)
+ *   effects:    openat()/readahead() on rel_file; writes *bytes_queued_out
+ */
 int kira_wd_prefetch_profile(int base_dirfd,
                              const char *rel_file,
                              const kira_prefetch_extent_t *ext,
@@ -2244,10 +2735,17 @@ int kira_wd_prefetch_profile(int base_dirfd,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_w30_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff PSI probe and readahead prefetcher tests pass
+ *   terminates: O(1)
+ *   effects:    creates and cleans up temporary directory under /tmp
+ */
 int kira_wd_w30_selftest(void) {
     char dir[96], psi_p[128], dat_p[128], sub_p[128], lnk_p[128];
     int rc = -1, dirfd = -1;
-    snprintf(dir, sizeof(dir), "/tmp/kira_wd_w30_%ld", (long)getpid());
+    snprintf(dir, sizeof(dir), "/tmp/kira_wd_prefetch_%ld", (long)getpid());
     snprintf(psi_p, sizeof(psi_p), "%s/psi", dir);
     snprintf(dat_p, sizeof(dat_p), "%s/prof.bin", dir);
     snprintf(sub_p, sizeof(sub_p), "%s/sub", dir);
@@ -2280,7 +2778,7 @@ int kira_wd_w30_selftest(void) {
         s_bp != 1525U || f_bp != 150U || lvl != KIRA_MGLRU_PSI_ELEVATED) {
         goto cleanup;
     }
-    if (kira_wd_probe_psi_mem("/nonexistent/kira_wd_psi_w30", &s_bp, &f_bp, &lvl) != -ENOENT ||
+    if (kira_wd_probe_psi_mem("/nonexistent/kira_wd_psi_missing", &s_bp, &f_bp, &lvl) != -ENOENT ||
         s_bp != 0U || f_bp != 0U || lvl != KIRA_MGLRU_PSI_NONE) {
         goto cleanup;
     }
@@ -2327,6 +2825,13 @@ cleanup:
  * Kira-BinderFreezeGuard (Two-Phase Binder + Cgroup v2 Freeze)
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: wd_write_cgroup_freeze
+ *   requires:   path != NULL, state_ch in {'0', '1'}
+ *   ensures:    writes single byte to regular cgroup.freeze file (O_NOFOLLOW)
+ *   terminates: O(1) syscall
+ *   effects:    opens and writes 1 byte to path
+ */
 static int wd_write_cgroup_freeze(const char *path, char state_ch) {
     struct stat st;
     int fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -2350,6 +2855,13 @@ static int wd_write_cgroup_freeze(const char *path, char state_ch) {
     return 0;
 }
 
+/*
+ * Contract: kira_wd_binder_freeze_two_phase
+ *   requires:   cgroup_freeze_path != NULL, pid > 1
+ *   ensures:    freezes binder transactions then cgroup, rolling back on failure
+ *   terminates: O(1) syscall
+ *   effects:    ioctl() on binder_fd; writes cgroup_freeze_path and *out
+ */
 int kira_wd_binder_freeze_two_phase(int binder_fd,
                                     const char *cgroup_freeze_path,
                                     uint32_t pid,
@@ -2426,6 +2938,13 @@ int kira_wd_binder_freeze_two_phase(int binder_fd,
     return 0;
 }
 
+/*
+ * Contract: kira_wd_binder_thaw
+ *   requires:   cgroup_freeze_path != NULL, pid > 1
+ *   ensures:    thaws cgroup then binder transactions
+ *   terminates: O(1) syscall
+ *   effects:    writes cgroup_freeze_path; ioctl() on binder_fd
+ */
 int kira_wd_binder_thaw(int binder_fd,
                         const char *cgroup_freeze_path,
                         uint32_t pid) {
@@ -2452,6 +2971,13 @@ int kira_wd_binder_thaw(int binder_fd,
     return (cg_rc != 0) ? cg_rc : binder_rc;
 }
 
+/*
+ * Contract: kira_wd_w31_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff two-phase freeze, rollback, and thaw tests pass
+ *   terminates: O(1)
+ *   effects:    creates and cleans up temporary file under /tmp
+ */
 int kira_wd_w31_selftest(void) {
     char tmp_path[96];
     char state_ch = '\0';
@@ -2460,7 +2986,7 @@ int kira_wd_w31_selftest(void) {
     int rc = -1;
     int f = -1;
 
-    snprintf(tmp_path, sizeof(tmp_path), "/tmp/kira_wd_w31_cg_%u", self_pid);
+    snprintf(tmp_path, sizeof(tmp_path), "/tmp/kira_wd_freeze_cg_%u", self_pid);
     (void)unlink(tmp_path);
 
     /* Argument validation */
@@ -2484,7 +3010,7 @@ int kira_wd_w31_selftest(void) {
     }
 
     /* Phase 2 failure on non-existent cgroup path triggers rollback */
-    if (kira_wd_binder_freeze_two_phase(-1, "/nonexistent/kira_wd_w31_freeze",
+    if (kira_wd_binder_freeze_two_phase(-1, "/nonexistent/kira_wd_freeze_missing",
                                         self_pid, 5000U, &res) != -ENOENT ||
         res.frozen || !res.rolled_back ||
         res.timeout_ms != KIRA_WD_FREEZE_MAX_TIMEOUT_MS ||
@@ -2533,6 +3059,13 @@ cleanup:
  * Kira-Waydroid-GPUFence (Explicit Sync Timeline Handoff)
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_w47_gpufence_init
+ *   requires:   tl != NULL
+ *   ensures:    initializes GPU fence timeline with clamped max_timeout_ms
+ *   terminates: O(1)
+ *   effects:    writes *tl
+ */
 int kira_w47_gpufence_init(kira_w47_gpufence_timeline_t *tl,
                            uint32_t max_timeout_ms) {
     if (!tl) {
@@ -2548,6 +3081,13 @@ int kira_w47_gpufence_init(kira_w47_gpufence_timeline_t *tl,
     return 0;
 }
 
+/*
+ * Contract: kira_w47_gpufence_submit
+ *   requires:   tl != NULL, acquire_fd >= -1, sync_point > tl->pending_point
+ *   ensures:    advances tl->pending_point to sync_point
+ *   terminates: O(1)
+ *   effects:    writes tl->pending_point
+ */
 int kira_w47_gpufence_submit(kira_w47_gpufence_timeline_t *tl,
                              uint64_t sync_point,
                              int acquire_fd) {
@@ -2568,6 +3108,13 @@ int kira_w47_gpufence_submit(kira_w47_gpufence_timeline_t *tl,
     return 0;
 }
 
+/*
+ * Contract: kira_w47_gpufence_signal
+ *   requires:   tl != NULL, tl->last_signaled < sync_point <= tl->pending_point
+ *   ensures:    updates last_signaled and records completion or -ETIMEDOUT drop
+ *   terminates: O(1)
+ *   effects:    mutates *tl
+ */
 int kira_w47_gpufence_signal(kira_w47_gpufence_timeline_t *tl,
                              uint64_t sync_point,
                              uint32_t waited_ms) {
@@ -2594,6 +3141,13 @@ int kira_w47_gpufence_signal(kira_w47_gpufence_timeline_t *tl,
     return 0;
 }
 
+/*
+ * Contract: kira_w47_waydroid_gpufence_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff GPU fence timeline handoff and timeout tests pass
+ *   terminates: O(1)
+ *   effects:    none
+ */
 int kira_w47_waydroid_gpufence_selftest(void) {
     kira_w47_gpufence_timeline_t tl;
 
@@ -2666,5 +3220,312 @@ int kira_w47_waydroid_gpufence_selftest(void) {
         return -1;
     }
 
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Runtime Launch Hardening, 16 KiB Alignment & 2 MiB Staging Arena API
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_waydroid_is_16k_aligned
+ *   requires:   any uint64_t value
+ *   ensures:    returns true iff value > 0 and (value % 16384) == 0
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+bool kira_waydroid_is_16k_aligned(uint64_t value) {
+    return value >= (uint64_t)KIRA_WAYDROID_PAGE_SIZE_16K &&
+           (value & ((uint64_t)KIRA_WAYDROID_PAGE_SIZE_16K - 1ULL)) == 0ULL;
+}
+
+/*
+ * Contract: kira_waydroid_validate_ipc_runtime
+ *   requires:   binder_node != NULL; ashmem_path may be NULL
+ *   ensures:    returns KIRA_WAYDROID_OK iff binderfs node is safe, memfd is
+ *               enforced, and legacy /dev/ashmem is not active
+ *   terminates: O(min(strlen(binder_node), KIRA_WAYDROID_PATH_MAX))
+ *   effects:    none (read-only)
+ */
+kira_waydroid_err_t kira_waydroid_validate_ipc_runtime(const char *binder_node,
+                                                       const char *ashmem_path,
+                                                       bool memfd_enforced) {
+    size_t binder_len;
+
+    if (!binder_node || binder_node[0] == '\0') {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    if (!memfd_enforced) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_nul_terminated(binder_node, KIRA_WAYDROID_PATH_MAX)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    binder_len = strlen(binder_node);
+    if (binder_len < 11U || binder_len >= KIRA_WAYDROID_PATH_MAX ||
+        wd_has_unsafe_path_chars_or_dotdot(binder_node, binder_len) ||
+        binder_node[binder_len - 1U] == '/') {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (strncmp(binder_node, "/dev/binderfs/", 14U) == 0) {
+        if (binder_len <= 14U || binder_node[14U] == '-') {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+    } else if (strncmp(binder_node, "/dev/binder", 11U) == 0) {
+        for (size_t i = 11U; i < binder_len; i++) {
+            if (!wd_is_ascii_digit((unsigned char)binder_node[i])) {
+                return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+            }
+        }
+    } else {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    if (ashmem_path && ashmem_path[0] != '\0') {
+        if (!wd_is_nul_terminated(ashmem_path, KIRA_WAYDROID_PATH_MAX)) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+        /* Legacy /dev/ashmem must remain disabled when memfd is enforced */
+        if (strcmp(ashmem_path, "/dev/ashmem") == 0 ||
+            strstr(ashmem_path, "ashmem") != NULL) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+    }
+
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_validate_caps
+ *   requires:   any cap_mask, no_new_privs, uid, gid
+ *   ensures:    returns KIRA_WAYDROID_OK iff no_new_privs is true, uid/gid != 0,
+ *               and cap_mask is confined within KIRA_WAYDROID_CAP_SAFE_MASK
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_waydroid_err_t kira_waydroid_validate_caps(uint64_t cap_mask,
+                                                bool no_new_privs,
+                                                uint32_t uid,
+                                                uint32_t gid) {
+    if (!no_new_privs || uid == 0U || gid == 0U) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if ((cap_mask & KIRA_WAYDROID_CAP_FORBIDDEN_MASK) != 0ULL) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if ((cap_mask & ~KIRA_WAYDROID_CAP_SAFE_MASK) != 0ULL) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_launch_plan_init
+ *   requires:   plan != NULL
+ *   ensures:    initializes *plan and backs staging_arena with >= 2 MiB
+ *               MADV_HUGEPAGE allocation (no 4 MiB cap)
+ *   terminates: O(1) syscall
+ *   effects:    allocates anonymous hugepage/heap arena; writes *plan
+ */
+kira_waydroid_err_t kira_waydroid_launch_plan_init(kira_waydroid_launch_plan_t *plan,
+                                                   size_t arena_bytes) {
+    size_t target_bytes;
+
+    if (!plan) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    memset(plan, 0, sizeof(*plan));
+
+    if (arena_bytes > (size_t)KIRA_WAYDROID_APK_MAX_BYTES) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+
+    target_bytes = (arena_bytes < KIRA_WAYDROID_STAGING_MIN_BYTES)
+                       ? KIRA_WAYDROID_STAGING_MIN_BYTES
+                       : arena_bytes;
+
+    if (!kira_huge_alloc(target_bytes, true, &plan->staging_arena)) {
+        return KIRA_WAYDROID_ERR_IO;
+    }
+    if (!kira_huge_truss_buf_valid(&plan->staging_arena, target_bytes)) {
+        kira_huge_free(&plan->staging_arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    plan->page_size = KIRA_WAYDROID_PAGE_SIZE_16K;
+    plan->no_new_privs = true;
+    plan->memfd_enforced = true;
+    plan->ashmem_forbidden = true;
+    plan->binderfs_isolated = true;
+    plan->staging_capacity = (plan->staging_arena.mapped_len > 0U)
+                                 ? plan->staging_arena.mapped_len
+                                 : target_bytes;
+    plan->staging_used = 0U;
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_launch_plan_free
+ *   requires:   plan may be NULL or initialized launch plan
+ *   ensures:    releases staging_arena and zeroes *plan
+ *   terminates: O(1) syscall
+ *   effects:    munmap/free on staging_arena; zeroes *plan
+ */
+void kira_waydroid_launch_plan_free(kira_waydroid_launch_plan_t *plan) {
+    if (!plan) {
+        return;
+    }
+    kira_huge_free(&plan->staging_arena);
+    memset(plan, 0, sizeof(*plan));
+}
+
+/*
+ * Contract: kira_waydroid_launch_plan_validate
+ *   requires:   plan != NULL
+ *   ensures:    returns KIRA_WAYDROID_OK iff package, paths, IPC, 16 KiB page
+ *               alignment, capability confinement, and hugepage arena are valid
+ *   terminates: O(PATH_MAX)
+ *   effects:    none (read-only)
+ */
+kira_waydroid_err_t kira_waydroid_launch_plan_validate(const kira_waydroid_launch_plan_t *plan) {
+    kira_waydroid_err_t err;
+
+    if (!plan) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    if (!kira_waydroid_valid_pkg_name(plan->pkg)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (plan->apk_path[0] != '\0') {
+        if (!wd_is_safe_path(plan->apk_path) ||
+            !kira_waydroid_valid_apk_path(plan->apk_path)) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+    }
+    if (!wd_is_safe_path(plan->rootfs_path) ||
+        strstr(plan->rootfs_path, "/data/local/tmp") != NULL) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!plan->binderfs_isolated || !plan->ashmem_forbidden) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    err = kira_waydroid_validate_ipc_runtime(plan->binder_node,
+                                             NULL,
+                                             plan->memfd_enforced);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (!kira_waydroid_is_16k_aligned((uint64_t)plan->page_size)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    err = kira_waydroid_validate_caps(plan->cap_mask,
+                                      plan->no_new_privs,
+                                      plan->session_uid,
+                                      plan->session_gid);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (!kira_huge_truss_buf_valid(&plan->staging_arena,
+                                   KIRA_WAYDROID_STAGING_MIN_BYTES)) {
+        return KIRA_WAYDROID_ERR_INVALID_STATE;
+    }
+    if (plan->staging_capacity < KIRA_WAYDROID_STAGING_MIN_BYTES ||
+        plan->staging_used > plan->staging_capacity) {
+        return KIRA_WAYDROID_ERR_INVALID_STATE;
+    }
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_selftest
+ *   requires:   none
+ *   ensures:    returns 0 iff all Waydroid subsystem, hugepage arena (> 4 MiB),
+ *               16 KiB alignment, IPC, and capability confinement tests pass
+ *   terminates: bounded
+ *   effects:    allocates/frees temporary arenas and /tmp test files
+ */
+int kira_waydroid_selftest(void) {
+    kira_waydroid_launch_plan_t plan;
+
+    if (kira_wd_w28_selftest() != 0 ||
+        kira_wd_w29_selftest() != 0 ||
+        kira_wd_w30_selftest() != 0 ||
+        kira_wd_w31_selftest() != 0 ||
+        kira_w47_waydroid_gpufence_selftest() != 0) {
+        return -1;
+    }
+
+    /* 16 KiB page-size alignment predicate */
+    if (kira_waydroid_is_16k_aligned(0ULL) ||
+        kira_waydroid_is_16k_aligned(4096ULL) ||
+        kira_waydroid_is_16k_aligned(16385ULL) ||
+        !kira_waydroid_is_16k_aligned(16384ULL) ||
+        !kira_waydroid_is_16k_aligned(65536ULL)) {
+        return -1;
+    }
+
+    /* binderfs / ashmem / memfd runtime IPC checks */
+    if (kira_waydroid_validate_ipc_runtime("/dev/binderfs/anbox0", NULL, true) != KIRA_WAYDROID_OK ||
+        kira_waydroid_validate_ipc_runtime("/dev/binder0", "", true) != KIRA_WAYDROID_OK ||
+        kira_waydroid_validate_ipc_runtime("/dev/binderfs/anbox0", "/dev/ashmem", true) != KIRA_WAYDROID_ERR_UNSAFE_INPUT ||
+        kira_waydroid_validate_ipc_runtime("/dev/binderfs/anbox0", NULL, false) != KIRA_WAYDROID_ERR_UNSAFE_INPUT ||
+        kira_waydroid_validate_ipc_runtime("/dev/binderfs/../evil", NULL, true) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        return -1;
+    }
+
+    /* Capability confinement checks */
+    if (kira_waydroid_validate_caps(KIRA_WAYDROID_CAP_NET_BIND_SERVICE, true, 1000U, 1000U) != KIRA_WAYDROID_OK ||
+        kira_waydroid_validate_caps(KIRA_WAYDROID_CAP_SYS_ADMIN, true, 1000U, 1000U) != KIRA_WAYDROID_ERR_UNSAFE_INPUT ||
+        kira_waydroid_validate_caps(KIRA_WAYDROID_CAP_NET_BIND_SERVICE, false, 1000U, 1000U) != KIRA_WAYDROID_ERR_UNSAFE_INPUT ||
+        kira_waydroid_validate_caps(KIRA_WAYDROID_CAP_NET_BIND_SERVICE, true, 0U, 1000U) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        return -1;
+    }
+
+    /* URL-encoded and double-slash APK path traversal checks */
+    if (kira_waydroid_valid_apk_path("/var/lib/waydroid/%2e%2e/evil.apk") ||
+        kira_waydroid_valid_apk_path("/var/lib/waydroid//evil.apk") ||
+        kira_waydroid_valid_apk_path("/var/lib/waydroid/./evil.apk")) {
+        return -1;
+    }
+
+    /* 2 MiB MADV_HUGEPAGE staging arena > 4 MiB (verifying no 4 MiB cap) */
+    if (kira_waydroid_launch_plan_init(&plan, 6U * 1024U * 1024U) != KIRA_WAYDROID_OK) {
+        return -1;
+    }
+    if (plan.staging_capacity < 6U * 1024U * 1024U ||
+        !kira_huge_truss_is_aligned(plan.staging_arena.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+
+    (void)wd_copy_str(plan.pkg, sizeof(plan.pkg), "org.kiraos.app", 14U);
+    (void)wd_copy_str(plan.apk_path, sizeof(plan.apk_path), "/var/lib/waydroid/apps/demo.apk", 31U);
+    (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path), "/var/lib/waydroid/rootfs", 24U);
+    (void)wd_copy_str(plan.binder_node, sizeof(plan.binder_node), "/dev/binderfs/kira0", 19U);
+    plan.session_uid = 1000U;
+    plan.session_gid = 1000U;
+    plan.cap_mask = KIRA_WAYDROID_CAP_NET_BIND_SERVICE | KIRA_WAYDROID_CAP_KILL;
+
+    if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_OK) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+
+    /* Reject 4 KiB page_size when 16 KiB alignment is required */
+    plan.page_size = KIRA_WAYDROID_PAGE_SIZE_4K;
+    if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+    plan.page_size = KIRA_WAYDROID_PAGE_SIZE_16K;
+
+    /* Reject rootfs path traversal */
+    (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path), "/var/lib/../etc", 15U);
+    if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+
+    kira_waydroid_launch_plan_free(&plan);
     return 0;
 }

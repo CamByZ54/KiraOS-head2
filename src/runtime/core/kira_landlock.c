@@ -25,6 +25,13 @@
  * Internal portable C11 helpers (zero heap, zero non-C11 extensions)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_ieq_n
+ *   requires:   a != NULL (when a_len > 0) and b is NUL-terminated.
+ *   ensures:    returns true iff a[0..a_len) equals b ASCII case-insensitively.
+ *   terminates: always (O(min(a_len, strlen(b)))).
+ *   effects:    none (pure).
+ */
 static bool kira_ll_ieq_n(const char *a, size_t a_len, const char *b) {
     size_t b_len = strlen(b);
     if (a_len != b_len) {
@@ -94,12 +101,12 @@ static bool kira_ll_is_symlink_path(const char *norm_path) {
 }
 
 /*
- * Contract: kira_ll_ruleset_is_well_formed
+ * Contract: kira_ll_ruleset_is_well_formed_header
  *   requires:   rs may be NULL or point to a kira_ll_ruleset_t.
  *   ensures:    returns true iff rs != NULL, rs->valid is true, abi_version is
- *               within [KIRA_LL_ABI_MIN, KIRA_LL_ABI_MAX], rule counts are
- *               within static bounds, and handled/scoped masks fit the ABI.
- *   terminates: constant time.
+ *               within [KIRA_LL_ABI_MIN, KIRA_LL_ABI_MAX], and handled/scoped
+ *               masks fit the ABI.
+ *   terminates: always (O(1)).
  *   effects:    none (pure).
  */
 static bool kira_ll_ruleset_is_well_formed_header(const kira_ll_ruleset_t *rs) {
@@ -121,6 +128,14 @@ static bool kira_ll_ruleset_is_well_formed_header(const kira_ll_ruleset_t *rs) {
     return true;
 }
 
+/*
+ * Contract: kira_ll_ruleset_is_well_formed
+ *   requires:   rs may be NULL or point to a kira_ll_ruleset_t.
+ *   ensures:    returns true iff header is well-formed and rule counts are
+ *               within [0, KIRA_LL_MAX_PATH_RULES / KIRA_LL_MAX_NET_RULES].
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
     if (!kira_ll_ruleset_is_well_formed_header(rs)) {
         return false;
@@ -133,7 +148,7 @@ static bool kira_ll_ruleset_is_well_formed(const kira_ll_ruleset_t *rs) {
 }
 
 /* --------------------------------------------------------------------------
- * ABI Bitmasks (Linux Landlock ABI v1..v6)
+ * ABI Bitmasks (Linux Landlock ABI v1..v9)
  * -------------------------------------------------------------------------- */
 
 /*
@@ -227,7 +242,7 @@ uint64_t kira_ll_abi_scope_mask(uint32_t abi_version) {
 }
 
 /* --------------------------------------------------------------------------
- * Strict ABI Negotiation & Fail-Closed Enforcement (RFC-W13 & RFC-W20-T3-A)
+ * Strict ABI Negotiation & Fail-Closed Enforcement
  * -------------------------------------------------------------------------- */
 
 /*
@@ -294,7 +309,7 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
     }
     memset(out_plan, 0, sizeof(*out_plan));
 
-    if (!kira_ll_ruleset_is_well_formed(rs) || kernel_abi < (int)KIRA_LL_ABI_MIN) {
+    if (kira_ll_validate_ruleset(rs) != KIRA_LL_OK || kernel_abi < (int)KIRA_LL_ABI_MIN) {
         out_plan->status = KIRA_LL_ABI_STATUS_UNSUPPORTED;
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
@@ -640,7 +655,7 @@ int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) 
     if (rs->handled_net == 0ULL) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
-    if (rights == 0ULL) {
+    if (port == 0U || rights == 0ULL) {
         return KIRA_LL_ERR_ARGS;
     }
     if ((rights & ~rs->handled_net) != 0ULL) {
@@ -670,6 +685,76 @@ int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) 
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_validate_ruleset
+ *   requires:   rs may be NULL.
+ *   ensures:    returns KIRA_LL_OK iff rs is non-NULL, valid, within ABI v1..v9,
+ *               has at least one handled/scoped mask, has bounded rule counts,
+ *               and every path/net rule passes normalization, port, flag, and
+ *               right-mask checks; otherwise returns a negative KIRA_LL_ERR_*.
+ *   terminates: always (bounded by KIRA_LL_MAX_PATH_RULES * KIRA_LL_MAX_PATH_LEN + KIRA_LL_MAX_NET_RULES).
+ *   effects:    none (pure read-only).
+ */
+int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs) {
+    if (rs == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    if (!kira_ll_ruleset_is_well_formed_header(rs)) {
+        return KIRA_LL_ERR_UNSUPPORTED_ABI;
+    }
+    if (rs->handled_fs == 0ULL && rs->handled_net == 0ULL && rs->scoped == 0ULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    if (rs->path_rule_count > KIRA_LL_MAX_PATH_RULES ||
+        rs->net_rule_count > KIRA_LL_MAX_NET_RULES) {
+        return KIRA_LL_ERR_FULL;
+    }
+
+    char norm[KIRA_LL_MAX_PATH_LEN];
+    for (size_t i = 0U; i < rs->path_rule_count; ++i) {
+        const kira_ll_path_rule_t *pr = &rs->path_rules[i];
+        if (pr->path_len == 0U || pr->path_len >= KIRA_LL_MAX_PATH_LEN) {
+            return KIRA_LL_ERR_INVALID_PATH;
+        }
+        if (pr->path[0] != '/' || pr->path[pr->path_len] != '\0') {
+            return KIRA_LL_ERR_INVALID_PATH;
+        }
+        if (memchr(pr->path, '\0', pr->path_len) != NULL) {
+            return KIRA_LL_ERR_INVALID_PATH;
+        }
+        size_t norm_len = 0U;
+        int rc = kira_ll_normalize_path(pr->path, norm, sizeof(norm), &norm_len);
+        if (rc != KIRA_LL_OK) {
+            return rc;
+        }
+        if (norm_len != pr->path_len || memcmp(norm, pr->path, norm_len + 1U) != 0) {
+            return KIRA_LL_ERR_INVALID_PATH;
+        }
+        if (pr->allowed_access == 0ULL || (pr->allowed_access & ~rs->handled_fs) != 0ULL) {
+            return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+        }
+        if ((pr->rule_flags & ~KIRA_LL_RULE_FLAG_QUIET) != 0U) {
+            return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+        }
+        if (rs->abi_version < KIRA_LL_ABI_V8 &&
+            (pr->rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
+            return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+        }
+    }
+
+    for (size_t i = 0U; i < rs->net_rule_count; ++i) {
+        const kira_ll_net_rule_t *nr = &rs->net_rules[i];
+        if (nr->port == 0U) {
+            return KIRA_LL_ERR_ARGS;
+        }
+        if (nr->allowed_access == 0ULL || (nr->allowed_access & ~rs->handled_net) != 0ULL) {
+            return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+        }
+    }
+
+    return KIRA_LL_OK;
+}
+
 /* --------------------------------------------------------------------------
  * Core Policy Evaluation (Ancestor Union Match & Port Match)
  * -------------------------------------------------------------------------- */
@@ -678,11 +763,11 @@ int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights) 
  * Contract: kira_ll_check_path
  *   requires:   rs and target_path may be NULL (fail-closed).
  *   ensures:    returns KIRA_LL_DENY_INVALID for malformed rulesets/paths;
- *               returns KIRA_LL_DENY_TRAVERSAL for '..' traversal or symlink
- *               targets; returns KIRA_LL_ALLOW iff every handled requested
- *               right is covered by the union of matching ancestor rules.
+ *               returns KIRA_LL_DENY_TRAVERSAL for '..' traversal;
+ *               returns KIRA_LL_ALLOW iff every handled requested right is
+ *               covered by the union of matching ancestor rules.
  *   terminates: path normalization + at most KIRA_LL_MAX_PATH_RULES iterations.
- *   effects:    read-only lstat(2) check on normalized target path on Linux.
+ *   effects:    none (pure read-only).
  */
 kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
                                       const char *target_path,
@@ -747,6 +832,9 @@ kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
     if (effective_req == 0ULL) {
         return KIRA_LL_ALLOW;
     }
+    if (port == 0U) {
+        return KIRA_LL_DENY_INVALID;
+    }
 
     size_t rule_count = rs->net_rule_count;
     if (rule_count > KIRA_LL_MAX_NET_RULES) {
@@ -794,8 +882,9 @@ int kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *
     if (dom == NULL || rs == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
-    if (!kira_ll_ruleset_is_well_formed(rs)) {
-        return KIRA_LL_ERR_UNSUPPORTED_ABI;
+    int val_rc = kira_ll_validate_ruleset(rs);
+    if (val_rc != KIRA_LL_OK) {
+        return val_rc;
     }
     if (dom->layer_count >= KIRA_LL_MAX_DOMAIN_LAYERS) {
         return KIRA_LL_ERR_FULL;
@@ -810,7 +899,7 @@ int kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *
  *   ensures:    normalizes target_path (rejecting traversal/control/NUL bytes)
  *               and returns KIRA_LL_ALLOW iff every layer in dom allows it.
  *   terminates: path normalization + at most KIRA_LL_MAX_DOMAIN_LAYERS layers.
- *   effects:    read-only lstat(2) via kira_ll_check_path on Linux.
+ *   effects:    none (pure read-only).
  */
 kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
                                              const char *target_path,
@@ -844,10 +933,10 @@ kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
 
 /*
  * Contract: kira_ll_domain_check_net
- *   requires:   dom != NULL && dom->depth <= KIRA_LL_MAX_DOMAIN_DEPTH.
+ *   requires:   dom != NULL && dom->layer_count <= KIRA_LL_MAX_DOMAIN_LAYERS.
  *   ensures:    evaluates stacked rulesets in dom; returns DENY_INVALID on malformed state,
  *               ALLOW iff every handling layer allows, else DENY.
- *   terminates: always (bounded by KIRA_LL_MAX_DOMAIN_DEPTH * KIRA_LL_MAX_NET_RULES).
+ *   terminates: always (bounded by KIRA_LL_MAX_DOMAIN_LAYERS * KIRA_LL_MAX_NET_RULES).
  *   effects:    none (pure read-only).
  */
 kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
@@ -908,6 +997,13 @@ static const kira_ll_flag_entry_t KIRA_LL_SCOPE_FLAG_TABLE[] = {
     { "signal",               KIRA_LL_SCOPE_SIGNAL               }
 };
 
+/*
+ * Contract: kira_ll_parse_fs_rights_expr
+ *   requires:   expr != NULL (when len > 0) and out_mask != NULL.
+ *   ensures:    parses '|'/',' separated FS right tokens into *out_mask on KIRA_LL_OK.
+ *   terminates: always (linear scan of expr).
+ *   effects:    writes *out_mask on KIRA_LL_OK.
+ */
 static int kira_ll_parse_fs_rights_expr(const char *expr, size_t len, uint64_t *out_mask) {
     uint64_t mask = 0ULL;
     size_t i = 0U;
@@ -956,6 +1052,13 @@ static int kira_ll_parse_fs_rights_expr(const char *expr, size_t len, uint64_t *
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_parse_net_rights_expr
+ *   requires:   expr != NULL (when len > 0) and out_mask != NULL.
+ *   ensures:    parses '|'/',' separated network right tokens into *out_mask on KIRA_LL_OK.
+ *   terminates: always (linear scan of expr).
+ *   effects:    writes *out_mask on KIRA_LL_OK.
+ */
 static int kira_ll_parse_net_rights_expr(const char *expr, size_t len, uint64_t *out_mask) {
     uint64_t mask = 0ULL;
     size_t i = 0U;
@@ -1002,6 +1105,13 @@ static int kira_ll_parse_net_rights_expr(const char *expr, size_t len, uint64_t 
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_parse_scope_expr
+ *   requires:   expr != NULL (when len > 0) and out_mask != NULL.
+ *   ensures:    parses '|'/',' separated IPC scope tokens into *out_mask on KIRA_LL_OK.
+ *   terminates: always (linear scan of expr).
+ *   effects:    writes *out_mask on KIRA_LL_OK.
+ */
 static int kira_ll_parse_scope_expr(const char *expr, size_t len, uint64_t *out_mask) {
     uint64_t mask = 0ULL;
     size_t i = 0U;
@@ -1048,6 +1158,13 @@ static int kira_ll_parse_scope_expr(const char *expr, size_t len, uint64_t *out_
     return KIRA_LL_OK;
 }
 
+/*
+ * Contract: kira_ll_parse_u32
+ *   requires:   s != NULL (when len > 0) and out_val != NULL.
+ *   ensures:    returns true iff s[0..len) is a non-empty decimal uint32_t, storing it in *out_val.
+ *   terminates: always (linear scan of len chars).
+ *   effects:    writes *out_val on true.
+ */
 static bool kira_ll_parse_u32(const char *s, size_t len, uint32_t *out_val) {
     if (len == 0U) {
         return false;
@@ -1066,6 +1183,13 @@ static bool kira_ll_parse_u32(const char *s, size_t len, uint32_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: kira_ll_next_token
+ *   requires:   line != NULL (when line_len > 0), cursor != NULL, tok_out != NULL.
+ *   ensures:    advances *cursor past whitespace and returns next token length (0 at EOL/'#').
+ *   terminates: always (bounded by line_len).
+ *   effects:    updates *cursor and *tok_out.
+ */
 static size_t kira_ll_next_token(const char *line, size_t line_len, size_t *cursor, const char **tok_out) {
     size_t i = *cursor;
     while (i < line_len && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
@@ -1102,7 +1226,9 @@ int kira_ll_compile_policy(const char *policy_text,
     }
 
     kira_huge_buf_t arena;
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena)) {
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
         return KIRA_LL_ERR_BUFSIZE;
     }
     kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)arena.ptr;
@@ -1228,7 +1354,8 @@ int kira_ll_compile_policy(const char *policy_text,
 
             uint32_t port_u32 = 0U;
             if (l_port == 0U || l_rights == 0U || lextra != 0U ||
-                !kira_ll_parse_u32(t_port, l_port, &port_u32) || port_u32 > 65535U) {
+                !kira_ll_parse_u32(t_port, l_port, &port_u32) ||
+                port_u32 == 0U || port_u32 > 65535U) {
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
@@ -1308,6 +1435,13 @@ int kira_ll_compile_policy(const char *policy_text,
  * Human-Readable Rights Formatters
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_ll_format_flags
+ *   requires:   table != NULL (when table_len > 0), buf != NULL, buf_cap > 0.
+ *   ensures:    writes '|'-delimited matching flag names or "none" into buf on KIRA_LL_OK.
+ *   terminates: always (bounded by table_len).
+ *   effects:    writes buf.
+ */
 static int kira_ll_format_flags(uint64_t rights,
                                 const kira_ll_flag_entry_t *table,
                                 size_t table_len,
@@ -1425,6 +1559,13 @@ int kira_ll_supports_tcp_scoping(int detected_abi_version) {
     return (detected_abi_version >= (int)KIRA_LL_ABI_V4) ? 1 : 0;
 }
 
+/*
+ * Contract: kira_ll_build_capsule_tcp_policy
+ *   requires:   handled_access_net_out != NULL; count == 0 || rules != NULL.
+ *   ensures:    validates TCP rules and populates *handled_access_net_out for ABI >= v4 (0 if < v4).
+ *   terminates: always (bounded by KIRA_LL_MAX_CAPSULE_TCP_RULES).
+ *   effects:    writes *handled_access_net_out.
+ */
 int kira_ll_build_capsule_tcp_policy(const kira_ll_tcp_rule_t *rules,
                                      size_t count,
                                      int detected_abi_version,
@@ -1569,7 +1710,7 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
 }
 
 /* --------------------------------------------------------------------------
- * Landlock ABI v7-v9 Delta (RFC-W29-T1 M1)
+ * Landlock ABI v7-v9 Delta
  * -------------------------------------------------------------------------- */
 
 /*
@@ -1605,6 +1746,9 @@ int kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
     if (rs->abi_version < KIRA_LL_ABI_V8) {
         effective_flags &= ~KIRA_LL_RULE_FLAG_QUIET;
     }
+    if ((effective_flags & ~KIRA_LL_RULE_FLAG_QUIET) != 0U) {
+        return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+    }
 
     return kira_ll_add_path_rule_impl(rs, path, rights, effective_flags);
 }
@@ -1614,7 +1758,7 @@ int kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
  *   requires:   true.
  *   ensures:    returns KIRA_LL_OK iff ABI v6..v9 restrict flags, QUIET masking, and plan clamping checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    allocates and frees temporary ruleset pool.
+ *   effects:    allocates and frees a 2 MiB MADV_HUGEPAGE arena.
  */
 int kira_ll_w29_selftest(void) {
     if (KIRA_LL_ABI_MAX != KIRA_LL_ABI_V9) {
@@ -1639,11 +1783,14 @@ int kira_ll_w29_selftest(void) {
         return -5;
     }
 
-    /* 2. Verify KIRA_LL_RULE_FLAG_QUIET masking on v6/v7 vs preservation on v8/v9 */
-    kira_ll_ruleset_t *rs_pool = (kira_ll_ruleset_t *)calloc(4U, sizeof(*rs_pool));
-    if (rs_pool == NULL) {
+    /* 2. Verify KIRA_LL_RULE_FLAG_QUIET masking on v6/v7 vs preservation on v8/v9 inside 2 MiB HugePage arena */
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
         return -99;
     }
+    kira_ll_ruleset_t *rs_pool = (kira_ll_ruleset_t *)arena.ptr;
     (void)kira_ll_ruleset_init_at(&rs_pool[0], KIRA_LL_ABI_V6);
     (void)kira_ll_ruleset_init_at(&rs_pool[1], KIRA_LL_ABI_V7);
     (void)kira_ll_ruleset_init_at(&rs_pool[2], KIRA_LL_ABI_V8);
@@ -1654,33 +1801,33 @@ int kira_ll_w29_selftest(void) {
 #define rs_v9 (rs_pool[3])
 
     if (!rs_v6.valid || !rs_v7.valid || !rs_v8.valid || !rs_v9.valid) {
-        { free(rs_pool); return -6; }
+        { kira_huge_free(&arena); return -6; }
     }
 
     if (kira_ll_add_path_rule_ex(&rs_v6, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v6.path_rule_count != 1U ||
         (rs_v6.path_rules[0].rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
-        { free(rs_pool); return -7; }
+        { kira_huge_free(&arena); return -7; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v7, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v7.path_rule_count != 1U ||
         (rs_v7.path_rules[0].rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
-        { free(rs_pool); return -8; }
+        { kira_huge_free(&arena); return -8; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v8, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v8.path_rule_count != 1U ||
         rs_v8.path_rules[0].rule_flags != KIRA_LL_RULE_FLAG_QUIET) {
-        { free(rs_pool); return -9; }
+        { kira_huge_free(&arena); return -9; }
     }
     if (kira_ll_add_path_rule_ex(&rs_v9, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
         rs_v9.path_rule_count != 1U ||
         rs_v9.path_rules[0].rule_flags != KIRA_LL_RULE_FLAG_QUIET) {
-        { free(rs_pool); return -10; }
+        { kira_huge_free(&arena); return -10; }
     }
 
     if (kira_ll_check_path(&rs_v8, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW ||
         kira_ll_check_path(&rs_v9, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW) {
-        { free(rs_pool); return -11; }
+        { kira_huge_free(&arena); return -11; }
     }
 
     /* 3. Verify enforcement plan negotiation across v6..v9 + future v10 clamp */
@@ -1688,27 +1835,27 @@ int kira_ll_w29_selftest(void) {
     if (kira_ll_prepare_enforcement(&rs_v9, 6, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V6 ||
         kira_ll_select_restrict_flags(plan.effective_abi, true) != 0U) {
-        { free(rs_pool); return -12; }
+        { kira_huge_free(&arena); return -12; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 7, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V7 ||
         kira_ll_select_restrict_flags(plan.effective_abi, true) != KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON) {
-        { free(rs_pool); return -13; }
+        { kira_huge_free(&arena); return -13; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 8, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V8) {
-        { free(rs_pool); return -14; }
+        { kira_huge_free(&arena); return -14; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 9, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V9) {
-        { free(rs_pool); return -15; }
+        { kira_huge_free(&arena); return -15; }
     }
     if (kira_ll_prepare_enforcement(&rs_v9, 10, true, &plan) != KIRA_LL_OK ||
         plan.effective_abi != KIRA_LL_ABI_V9) {
-        { free(rs_pool); return -16; }
+        { kira_huge_free(&arena); return -16; }
     }
 
-    free(rs_pool);
+    kira_huge_free(&arena);
     return KIRA_LL_OK;
 }
 #undef rs_v6
@@ -1717,7 +1864,7 @@ int kira_ll_w29_selftest(void) {
 #undef rs_v9
 
 /* --------------------------------------------------------------------------
- * RFC-W31-T3 N84 Kira-LanGate Part B:
+ * Kira-LanGate:
  * Landlock ABI v4+ TCP Loopback-Port Pin & kira-ai Callback SSRF Guard
  * (Pure C11, 0 B static BSS, zero heap allocations)
  * -------------------------------------------------------------------------- */
@@ -1880,13 +2027,327 @@ int kira_landlock_w31_selftest(void) {
     return KIRA_LL_OK;
 }
 
+/* --------------------------------------------------------------------------
+ * 0-Float INT8 Landlock LSM Policy Risk Scorer
+ * -------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_ll_risk_clamp_i8
+ *   requires:   true.
+ *   ensures:    returns val clamped to [0, 100] as int8_t.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static int8_t kira_ll_risk_clamp_i8(int32_t val) {
+    if (val <= 0) {
+        return 0;
+    }
+    if (val >= 100) {
+        return 100;
+    }
+    return (int8_t)val;
+}
+
+/*
+ * Contract: kira_ll_risk_band
+ *   requires:   score in [0, 100].
+ *   ensures:    maps integer score to LOW/MODERATE/HIGH/CRITICAL band.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_ll_risk_level_t kira_ll_risk_band(int8_t score) {
+    if (score >= 75) {
+        return KIRA_LL_RISK_CRITICAL;
+    }
+    if (score >= 50) {
+        return KIRA_LL_RISK_HIGH;
+    }
+    if (score >= 25) {
+        return KIRA_LL_RISK_MODERATE;
+    }
+    return KIRA_LL_RISK_LOW;
+}
+
+/*
+ * Contract: kira_ll_score_ruleset_risk
+ *   requires:   out_report != NULL.
+ *   ensures:    evaluates rs using 0-float INT8 arithmetic; sets score in [0, 100],
+ *               risk level, and finding flags; fails closed (score=100, CRITICAL)
+ *               if rs is NULL or fails kira_ll_validate_ruleset.
+ *   terminates: always (bounded by KIRA_LL_MAX_PATH_RULES + KIRA_LL_MAX_NET_RULES).
+ *   effects:    writes *out_report.
+ */
+int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
+                               kira_ll_risk_report_t *out_report) {
+    if (out_report == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    memset(out_report, 0, sizeof(*out_report));
+
+    int val_rc = kira_ll_validate_ruleset(rs);
+    if (val_rc != KIRA_LL_OK) {
+        out_report->score = 100;
+        out_report->level = KIRA_LL_RISK_CRITICAL;
+        out_report->flags = KIRA_LL_RISK_FLAG_INVALID_RULESET;
+        return val_rc;
+    }
+
+    static const char *const KIRA_LL_RISK_SENSITIVE_ROOTS[] = {
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/boot"
+    };
+    const size_t sensitive_count =
+        sizeof(KIRA_LL_RISK_SENSITIVE_ROOTS) / sizeof(KIRA_LL_RISK_SENSITIVE_ROOTS[0]);
+
+    const uint64_t write_mask =
+        KIRA_LL_FS_WRITE_FILE | KIRA_LL_FS_REMOVE_DIR | KIRA_LL_FS_REMOVE_FILE |
+        KIRA_LL_FS_MAKE_CHAR | KIRA_LL_FS_MAKE_DIR | KIRA_LL_FS_MAKE_REG |
+        KIRA_LL_FS_MAKE_SOCK | KIRA_LL_FS_MAKE_FIFO | KIRA_LL_FS_MAKE_BLOCK |
+        KIRA_LL_FS_MAKE_SYM | KIRA_LL_FS_REFER | KIRA_LL_FS_TRUNCATE |
+        KIRA_LL_FS_IOCTL_DEV;
+
+    int32_t acc = 0;
+
+    for (size_t i = 0U; i < rs->path_rule_count; ++i) {
+        const kira_ll_path_rule_t *pr = &rs->path_rules[i];
+        uint64_t allowed = pr->allowed_access;
+
+        if (pr->path_len == 1U && pr->path[0] == '/') {
+            if (out_report->root_rule_count < UINT16_MAX) {
+                ++out_report->root_rule_count;
+            }
+            if ((allowed & write_mask) != 0ULL) {
+                out_report->flags |= KIRA_LL_RISK_FLAG_ROOT_WRITE;
+                acc += 45;
+            }
+            if ((allowed & KIRA_LL_FS_EXECUTE) != 0ULL) {
+                out_report->flags |= KIRA_LL_RISK_FLAG_ROOT_EXEC;
+                acc += 25;
+            } else if ((allowed & (KIRA_LL_FS_READ_FILE | KIRA_LL_FS_READ_DIR)) != 0ULL) {
+                acc += 5;
+            }
+        }
+
+        for (size_t s = 0U; s < sensitive_count; ++s) {
+            const char *sroot = KIRA_LL_RISK_SENSITIVE_ROOTS[s];
+            if (kira_ll_is_ancestor(sroot, strlen(sroot), pr->path, pr->path_len) &&
+                (allowed & write_mask) != 0ULL) {
+                out_report->flags |= KIRA_LL_RISK_FLAG_SENSITIVE_WRITE;
+                if (out_report->sensitive_path_count < UINT16_MAX) {
+                    ++out_report->sensitive_path_count;
+                }
+                acc += 30;
+                break;
+            }
+        }
+
+        if ((allowed & KIRA_LL_FS_WRITE_FILE) != 0ULL &&
+            (allowed & KIRA_LL_FS_EXECUTE) != 0ULL) {
+            out_report->flags |= KIRA_LL_RISK_FLAG_RWX_RULE;
+            if (out_report->rwx_rule_count < UINT16_MAX) {
+                ++out_report->rwx_rule_count;
+            }
+            acc += 20;
+        }
+
+        if ((allowed & KIRA_LL_FS_IOCTL_DEV) != 0ULL) {
+            out_report->flags |= KIRA_LL_RISK_FLAG_IOCTL_DEV;
+            acc += 15;
+        }
+    }
+
+    if (rs->abi_version < KIRA_LL_ABI_V4 || rs->handled_net == 0ULL) {
+        out_report->flags |= KIRA_LL_RISK_FLAG_NET_UNSCOPED;
+        acc += 15;
+    } else {
+        for (size_t i = 0U; i < rs->net_rule_count; ++i) {
+            const kira_ll_net_rule_t *nr = &rs->net_rules[i];
+            if ((nr->allowed_access & KIRA_LL_NET_BIND_TCP) != 0ULL && nr->port < 1024U) {
+                out_report->flags |= KIRA_LL_RISK_FLAG_NET_PRIV_BIND;
+                if (out_report->net_priv_bind_count < UINT16_MAX) {
+                    ++out_report->net_priv_bind_count;
+                }
+                acc += 15;
+            }
+        }
+        if (rs->net_rule_count > 8U) {
+            out_report->flags |= KIRA_LL_RISK_FLAG_NET_WIDE_EGRESS;
+            acc += 10;
+        }
+    }
+
+    if (rs->abi_version < KIRA_LL_ABI_V6 || rs->scoped != KIRA_LL_ABI_V6_SCOPE_MASK) {
+        out_report->flags |= KIRA_LL_RISK_FLAG_NO_IPC_SCOPE;
+        acc += 10;
+    }
+
+    out_report->score = kira_ll_risk_clamp_i8(acc);
+    out_report->level = kira_ll_risk_band(out_report->score);
+    return KIRA_LL_OK;
+}
+
+/*
+ * Contract: kira_ll_score_domain_risk
+ *   requires:   out_report != NULL.
+ *   ensures:    scores each layer of dom via 0-float INT8 scorer and selects the
+ *               minimum-risk layer (reflecting monotonic Landlock intersection);
+ *               fails closed (score=100, CRITICAL) on NULL/empty/invalid domain.
+ *   terminates: always (bounded by KIRA_LL_MAX_DOMAIN_LAYERS).
+ *   effects:    writes *out_report.
+ */
+int kira_ll_score_domain_risk(const kira_ll_domain_t *dom,
+                              kira_ll_risk_report_t *out_report) {
+    if (out_report == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    memset(out_report, 0, sizeof(*out_report));
+
+    if (dom == NULL || dom->layer_count == 0U ||
+        dom->layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
+        out_report->score = 100;
+        out_report->level = KIRA_LL_RISK_CRITICAL;
+        out_report->flags = KIRA_LL_RISK_FLAG_INVALID_RULESET;
+        return (dom == NULL || dom->layer_count == 0U)
+                   ? KIRA_LL_ERR_ARGS
+                   : KIRA_LL_ERR_FULL;
+    }
+
+    kira_ll_risk_report_t best;
+    memset(&best, 0, sizeof(best));
+    best.score = 101;
+
+    for (size_t i = 0U; i < dom->layer_count; ++i) {
+        kira_ll_risk_report_t layer_rep;
+        int rc = kira_ll_score_ruleset_risk(&dom->layers[i], &layer_rep);
+        if (rc != KIRA_LL_OK) {
+            *out_report = layer_rep;
+            return rc;
+        }
+        if (layer_rep.score < best.score) {
+            best = layer_rep;
+        }
+    }
+
+    *out_report = best;
+    return KIRA_LL_OK;
+}
+
+/*
+ * Contract: kira_ll_risk_selftest
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_OK iff 0-float INT8 risk scorer and deep ABI v1..v9
+ *               validation checks pass inside a 2 MiB MADV_HUGEPAGE arena.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    allocates and frees a 2 MiB MADV_HUGEPAGE arena.
+ */
+int kira_ll_risk_selftest(void) {
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
+        return -1;
+    }
+
+    kira_ll_ruleset_t *pool = (kira_ll_ruleset_t *)arena.ptr;
+    kira_ll_risk_report_t rep;
+
+    /* 1. Strict low-risk ABI v9 ruleset */
+    if (kira_ll_ruleset_init_at(&pool[0], KIRA_LL_ABI_V9) != KIRA_LL_OK ||
+        kira_ll_add_path_rule_ex(&pool[0], "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
+        kira_ll_add_path_rule(&pool[0], "/tmp/work", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) != KIRA_LL_OK ||
+        kira_ll_add_net_rule(&pool[0], 443U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_OK) {
+        kira_huge_free(&arena);
+        return -2;
+    }
+    if (kira_ll_score_ruleset_risk(&pool[0], &rep) != KIRA_LL_OK ||
+        rep.level != KIRA_LL_RISK_LOW || rep.score != 0 || rep.flags != 0U) {
+        kira_huge_free(&arena);
+        return -3;
+    }
+
+    /* 2. Overly permissive root RWX + sensitive write + privileged bind -> CRITICAL */
+    if (kira_ll_ruleset_init_at(&pool[1], KIRA_LL_ABI_V6) != KIRA_LL_OK ||
+        kira_ll_add_path_rule(&pool[1], "/", KIRA_LL_FS_RW) != KIRA_LL_OK ||
+        kira_ll_add_path_rule(&pool[1], "/etc", KIRA_LL_FS_WRITE_FILE) != KIRA_LL_OK ||
+        kira_ll_add_net_rule(&pool[1], 80U, KIRA_LL_NET_BIND_TCP) != KIRA_LL_OK) {
+        kira_huge_free(&arena);
+        return -4;
+    }
+    if (kira_ll_score_ruleset_risk(&pool[1], &rep) != KIRA_LL_OK ||
+        rep.level != KIRA_LL_RISK_CRITICAL || rep.score != 100 ||
+        (rep.flags & KIRA_LL_RISK_FLAG_ROOT_WRITE) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_ROOT_EXEC) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_RWX_RULE) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_SENSITIVE_WRITE) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_NET_PRIV_BIND) == 0U) {
+        kira_huge_free(&arena);
+        return -5;
+    }
+
+    /* 3. Unscoped ABI v3 ruleset with RWX rule */
+    if (kira_ll_ruleset_init_at(&pool[2], KIRA_LL_ABI_V3) != KIRA_LL_OK ||
+        kira_ll_add_path_rule(&pool[2], "/tmp/bin", KIRA_LL_FS_WRITE_FILE | KIRA_LL_FS_EXECUTE) != KIRA_LL_OK) {
+        kira_huge_free(&arena);
+        return -6;
+    }
+    if (kira_ll_score_ruleset_risk(&pool[2], &rep) != KIRA_LL_OK ||
+        (rep.flags & KIRA_LL_RISK_FLAG_NET_UNSCOPED) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_NO_IPC_SCOPE) == 0U ||
+        (rep.flags & KIRA_LL_RISK_FLAG_RWX_RULE) == 0U ||
+        rep.rwx_rule_count != 1U) {
+        kira_huge_free(&arena);
+        return -7;
+    }
+
+    /* 4. Domain stacking reduces risk monotonically */
+    kira_ll_domain_t *dom = (kira_ll_domain_t *)(void *)(pool + 4);
+    kira_ll_domain_init(dom);
+    if (kira_ll_domain_push_ruleset(dom, &pool[1]) != KIRA_LL_OK ||
+        kira_ll_domain_push_ruleset(dom, &pool[0]) != KIRA_LL_OK ||
+        kira_ll_score_domain_risk(dom, &rep) != KIRA_LL_OK ||
+        rep.level != KIRA_LL_RISK_LOW || rep.score != 0) {
+        kira_huge_free(&arena);
+        return -8;
+    }
+
+    /* 5. Corrupted ruleset fails closed in validation and risk scorer */
+    pool[3] = pool[0];
+    pool[3].path_rules[0].path[1] = '.';
+    pool[3].path_rules[0].path[2] = '.';
+    pool[3].path_rules[0].path[3] = '\0';
+    pool[3].path_rules[0].path_len = 3U;
+    if (kira_ll_validate_ruleset(&pool[3]) == KIRA_LL_OK ||
+        kira_ll_score_ruleset_risk(&pool[3], &rep) == KIRA_LL_OK ||
+        rep.score != 100 || rep.level != KIRA_LL_RISK_CRITICAL ||
+        (rep.flags & KIRA_LL_RISK_FLAG_INVALID_RULESET) == 0U) {
+        kira_huge_free(&arena);
+        return -9;
+    }
+
+    kira_huge_free(&arena);
+    return KIRA_LL_OK;
+}
+
+/*
+ * Contract: kira_ll_hugepage_init_selftest
+ *   requires:   true.
+ *   ensures:    returns KIRA_LL_OK iff 2 MiB MADV_HUGEPAGE ruleset init, ABI v1..v9
+ *               validation, port/flag hardening, and INT8 risk scorer selftests pass.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    allocates and frees a 2 MiB MADV_HUGEPAGE arena.
+ */
 int kira_ll_hugepage_init_selftest(void) {
     if (kira_ll_ruleset_init_at(NULL, KIRA_LL_ABI_V8) != KIRA_LL_ERR_ARGS) {
         return -1;
     }
 
     kira_huge_buf_t arena;
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena)) {
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
         return -2;
     }
     kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)arena.ptr;
@@ -1894,7 +2355,7 @@ int kira_ll_hugepage_init_selftest(void) {
         kira_huge_free(&arena);
         return -3;
     }
-    if (kira_ll_ruleset_init_at(rs, KIRA_LL_ABI_V8) != KIRA_LL_OK || !rs->valid) {
+    if (kira_ll_ruleset_init_at(rs, KIRA_LL_ABI_V9) != KIRA_LL_OK || !rs->valid) {
         kira_huge_free(&arena);
         return -4;
     }
@@ -1903,6 +2364,23 @@ int kira_ll_hugepage_init_selftest(void) {
         kira_huge_free(&arena);
         return -5;
     }
+    if (kira_ll_add_path_rule_ex(rs, "/tmp", KIRA_LL_FS_RO, 0x80000000U) != KIRA_LL_ERR_UNSUPPORTED_RIGHT) {
+        kira_huge_free(&arena);
+        return -6;
+    }
+    if (kira_ll_add_net_rule(rs, 0U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_ERR_ARGS ||
+        kira_ll_check_net(rs, 0U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -7;
+    }
+    if (kira_ll_validate_ruleset(rs) != KIRA_LL_OK) {
+        kira_huge_free(&arena);
+        return -8;
+    }
     kira_huge_free(&arena);
+
+    if (kira_ll_risk_selftest() != KIRA_LL_OK) {
+        return -9;
+    }
     return KIRA_LL_OK;
 }

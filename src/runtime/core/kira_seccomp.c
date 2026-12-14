@@ -1,7 +1,11 @@
 /*
  * KiraOS v2.0.0 Declarative Seccomp-BPF Policy Bytecode Compiler
- * Pure C11, 100% self-contained, zero external libraries, zero heap allocations.
+ * Pure C11, 100% self-contained, zero external libraries, zero .bss.
  */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include "kira_seccomp.h"
 
@@ -122,9 +126,9 @@ static bool cmp_is_valid(const kira_seccomp_arg_cmp_t *cmp) {
 
 /*
  * Contract:
- *   requires:   a and b are NULL or NUL-terminated strings
- *   ensures:    returns true iff a != NULL, b != NULL, and a equals b ASCII case-insensitively
- *   terminates: always (O(min(strlen(a), strlen(b))))
+ *   requires:   true
+ *   ensures:    returns lowercase ASCII byte for 'A'..'Z', otherwise returns c unchanged
+ *   terminates: always (O(1))
  *   effects:    none (pure)
  */
 static inline unsigned char ascii_tolower(unsigned char c) {
@@ -133,6 +137,13 @@ static inline unsigned char ascii_tolower(unsigned char c) {
                : c;
 }
 
+/*
+ * Contract:
+ *   requires:   a and b are NULL or NUL-terminated strings
+ *   ensures:    returns true iff a != NULL, b != NULL, and a equals b ASCII case-insensitively
+ *   terminates: always (O(min(strlen(a), strlen(b))))
+ *   effects:    none (pure)
+ */
 static bool ascii_ieq(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return false;
@@ -166,6 +177,23 @@ static bool ascii_ieq_n(const char *a, size_t a_len, const char *b) {
         i++;
     }
     return i == a_len && b[i] == '\0';
+}
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns val rounded up to align (power of 2), or 0 on invalid align/overflow
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static size_t align_up_pow2(size_t val, size_t align) {
+    if (align == 0U || (align & (align - 1U)) != 0U) {
+        return 0U;
+    }
+    if (val > SIZE_MAX - (align - 1U)) {
+        return 0U;
+    }
+    return (val + (align - 1U)) & ~(align - 1U);
 }
 
 /* -------------------------------------------------------------------------
@@ -583,10 +611,10 @@ static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
 
 /*
  * Contract:
- *   requires:   policy and text are NULL or valid pointers; err_line_out == NULL or writable size_t
- *   ensures:    *policy is updated atomically only on KIRA_SECCOMP_OK; on error *err_line_out is 1-based line
- *   terminates: always (O(strlen(text)))
- *   effects:    writes *policy on success or *err_line_out on parse/rule error
+ *   requires:   line_start readable for line_len bytes; all output pointers non-NULL
+ *   ensures:    parses one policy line into directive/rule outputs or returns KIRA_SECCOMP_ERR_PARSE
+ *   terminates: always (O(line_len))
+ *   effects:    writes *has_tokens, *is_rule_out, and corresponding directive/rule outputs
  */
 static int parse_policy_line(const char *line_start,
                              size_t line_len,
@@ -669,6 +697,13 @@ static int parse_policy_line(const char *line_start,
     return KIRA_SECCOMP_OK;
 }
 
+/*
+ * Contract:
+ *   requires:   policy and text are NULL or valid pointers; err_line_out == NULL or writable size_t
+ *   ensures:    *policy is updated atomically only on KIRA_SECCOMP_OK; on error *err_line_out is 1-based line
+ *   terminates: always (O(strlen(text)))
+ *   effects:    writes *policy on success or *err_line_out on parse/rule error
+ */
 int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
                               const char *text,
                               size_t *err_line_out) {
@@ -1029,6 +1064,121 @@ int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
     prog_out->len = (unsigned short)len;
     prog_out->filter = insn_buf;
     return KIRA_SECCOMP_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * 2 MiB MADV_HUGEPAGE policy & BPF-arena compile helpers
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract:
+ *   requires:   arena == NULL or points to writable kira_seccomp_arena_t
+ *   ensures:    on KIRA_SECCOMP_OK, arena->buf is backed by >= 2 MiB (no 4 MiB cap) via kira_huge_alloc,
+ *               arena->policy is initialized, and arena->insns has >= 1 sock_filter capacity
+ *   terminates: always (O(1))
+ *   effects:    allocates hugepage/heap memory in arena->buf and initializes *arena
+ */
+int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
+                            size_t arena_bytes,
+                            uint32_t arch,
+                            kira_seccomp_action_t default_action) {
+    if (arena == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (!action_is_valid(default_action)) {
+        return KIRA_SECCOMP_ERR_INVALID_ACTION;
+    }
+
+    memset(arena, 0, sizeof(*arena));
+
+    size_t alloc_bytes = (arena_bytes < KIRA_HUGEPAGE_SIZE)
+                             ? KIRA_HUGEPAGE_SIZE
+                             : arena_bytes;
+    const size_t policy_aligned = align_up_pow2(sizeof(kira_seccomp_policy_t), 64U);
+    if (policy_aligned == 0U || alloc_bytes <= policy_aligned + sizeof(struct sock_filter)) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+
+    if (!kira_huge_alloc(alloc_bytes, true, &arena->buf)) {
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, alloc_bytes)) {
+        kira_huge_free(&arena->buf);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    uint8_t *base = (uint8_t *)arena->buf.ptr;
+    size_t total_len = (arena->buf.mapped_len > 0U) ? arena->buf.mapped_len : alloc_bytes;
+    arena->policy = (kira_seccomp_policy_t *)(void *)base;
+    arena->insns = (struct sock_filter *)(void *)(base + policy_aligned);
+    arena->insn_cap = (total_len - policy_aligned) / sizeof(struct sock_filter);
+    arena->insn_len = 0U;
+
+    int rc = kira_seccomp_policy_init(arena->policy, arch, default_action);
+    if (rc != KIRA_SECCOMP_OK) {
+        kira_seccomp_arena_free(arena);
+        return rc;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   arena == NULL or initialized via kira_seccomp_arena_init
+ *   ensures:    on KIRA_SECCOMP_OK, arena->insns[0..arena->insn_len-1] is compiled, verified,
+ *               and arena->fprog points to arena->insns
+ *   terminates: always (bounded by kira_seccomp_compile_fprog)
+ *   effects:    writes arena->insns, arena->insn_len, and arena->fprog
+ */
+int kira_seccomp_arena_compile(kira_seccomp_arena_t *arena) {
+    if (arena == NULL || arena->policy == NULL || arena->insns == NULL || arena->insn_cap == 0U) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    int rc = kira_seccomp_compile_fprog(arena->policy,
+                                        arena->insns,
+                                        arena->insn_cap,
+                                        &arena->fprog);
+    if (rc != KIRA_SECCOMP_OK) {
+        arena->insn_len = 0U;
+        return rc;
+    }
+    arena->insn_len = (size_t)arena->fprog.len;
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   arena initialized; policy_text != NULL; err_line_out == NULL or writable
+ *   ensures:    on KIRA_SECCOMP_OK, policy_text is parsed into arena->policy and compiled into arena->insns
+ *   terminates: always (bounded by policy_text length + rule count)
+ *   effects:    writes *arena->policy, arena->insns, arena->insn_len, arena->fprog, or *err_line_out
+ */
+int kira_seccomp_arena_parse_and_compile(kira_seccomp_arena_t *arena,
+                                         const char *policy_text,
+                                         size_t *err_line_out) {
+    if (arena == NULL || arena->policy == NULL || policy_text == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    int rc = kira_seccomp_policy_parse(arena->policy, policy_text, err_line_out);
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    return kira_seccomp_arena_compile(arena);
+}
+
+/*
+ * Contract:
+ *   requires:   arena == NULL or points to kira_seccomp_arena_t
+ *   ensures:    releases arena->buf via kira_huge_free and zeroes *arena
+ *   terminates: always (O(1))
+ *   effects:    unmaps/frees arena->buf and zeroes *arena if non-NULL
+ */
+void kira_seccomp_arena_free(kira_seccomp_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    memset(arena, 0, sizeof(*arena));
 }
 
 /* -------------------------------------------------------------------------
@@ -1484,12 +1634,13 @@ const char *kira_seccomp_strerror(int err) {
         case KIRA_SECCOMP_ERR_VERIFY:          return "BPF static verification failed";
         case KIRA_SECCOMP_ERR_PARSE:           return "Declarative policy parse error";
         case KIRA_SECCOMP_ERR_EVAL:            return "Software BPF interpreter fault";
+        case KIRA_SECCOMP_ERR_NOMEM:           return "HugePage arena allocation failed";
         default:                               return "Unknown seccomp error";
     }
 }
 
 /* -------------------------------------------------------------------------
- * RFC-W26-T3 Q1: madvise(2) args[2] policy evaluator & BPF filter builder
+ * madvise(2) args[2] policy evaluator & BPF filter builder
  * ------------------------------------------------------------------------- */
 
 /*
@@ -1550,14 +1701,14 @@ int kira_seccomp_build_madvise_bpf(void *out_insns,
     /* [4]  If nr != __NR_madvise, jump to [14] RET ALLOW */
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), (uint32_t)__NR_madvise, 0U, 9U);
 
-    /* [2]  Load args[2] upper 32 bits */
+    /* [5]  Load args[2] upper 32 bits */
     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), hi_off);
-    /* [3]  If hi32 != 0, jump to [12] RET KILL_PROCESS */
+    /* [6]  If hi32 != 0, jump to [15] RET KILL_PROCESS */
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0U, 0U, 8U);
 
-    /* [4]  Load args[2] lower 32 bits */
+    /* [7]  Load args[2] lower 32 bits */
     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), lo_off);
-    /* [5..10] Allowlist: {0, 4, 8, 10, 102, 103} -> [11] RET ALLOW; else [12] RET KILL_PROCESS */
+    /* [8..13] Allowlist: {0, 4, 8, 10, 102, 103} -> [14] RET ALLOW; else [15] RET KILL_PROCESS */
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 0U,   5U, 0U);
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 4U,   4U, 0U);
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 8U,   3U, 0U);
@@ -1565,9 +1716,9 @@ int kira_seccomp_build_madvise_bpf(void *out_insns,
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 102U, 1U, 0U);
     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 103U, 0U, 1U);
 
-    /* [11] Allow */
+    /* [14] Allow */
     emit_stmt(&em, (uint16_t)(BPF_RET | BPF_K), SECCOMP_RET_ALLOW);
-    /* [12] Kill process */
+    /* [15] Kill process */
     emit_stmt(&em, (uint16_t)(BPF_RET | BPF_K), SECCOMP_RET_KILL_PROCESS);
 
     if (em.err != KIRA_SECCOMP_OK) {
@@ -1584,7 +1735,7 @@ int kira_seccomp_build_madvise_bpf(void *out_insns,
 }
 
 /* -------------------------------------------------------------------------
- * RFC-W27-T3 K1: io_uring -ENOSYS vs CVE Filter profile reconciliation
+ * io_uring -ENOSYS vs CVE Filter profile reconciliation
  * ------------------------------------------------------------------------- */
 
 /*
@@ -1602,10 +1753,94 @@ kira_uring_policy_t kira_seccomp_uring_policy_for_profile(const char *profile) {
 }
 
 /* -------------------------------------------------------------------------
- * 0-float INT8 syscall-anomaly risk scorer
+ * 0-float INT8 LSM/syscall anomaly risk scorer & sequence guard
  * ------------------------------------------------------------------------- */
 
-int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data);
+enum {
+    KIRA_PHASE_PTRACE   = 1U << 0,
+    KIRA_PHASE_BPF      = 1U << 1,
+    KIRA_PHASE_KEXEC    = 1U << 2,
+    KIRA_PHASE_UFFD     = 1U << 3,
+    KIRA_PHASE_IOURING  = 1U << 4,
+    KIRA_PHASE_MOUNT    = 1U << 5,
+    KIRA_PHASE_MEM_EXEC = 1U << 6
+};
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns clamped INT8 score in [0, 127]
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static int8_t clamp_score_i8(int32_t score) {
+    if (score < 0) {
+        return 0;
+    }
+    if (score > 127) {
+        return 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns bitmask of KIRA_PHASE_* flags corresponding to normalized syscall nr & args
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static uint16_t classify_syscall_phase(int32_t nr, const struct seccomp_data *data) {
+    uint16_t ph = 0U;
+    switch (nr) {
+        case 101: /* ptrace */
+        case 311: /* process_vm_writev */
+            ph |= (uint16_t)KIRA_PHASE_PTRACE;
+            break;
+        case 317: /* seccomp */
+        case 321: /* bpf */
+            ph |= (uint16_t)KIRA_PHASE_BPF;
+            break;
+        case 169: /* reboot */
+        case 246: /* kexec_load */
+        case 320: /* kexec_file_load */
+            ph |= (uint16_t)KIRA_PHASE_KEXEC;
+            break;
+        case 323: /* userfaultfd */
+            ph |= (uint16_t)KIRA_PHASE_UFFD;
+            break;
+        case 425: /* io_uring_setup */
+        case 426: /* io_uring_enter */
+        case 427: /* io_uring_register */
+            ph |= (uint16_t)KIRA_PHASE_IOURING;
+            break;
+        case 155: /* pivot_root */
+        case 165: /* mount */
+        case 166: /* umount2 */
+        case 428: /* open_tree */
+        case 429: /* move_mount */
+        case 430: /* fsopen */
+        case 431: /* fsconfig */
+        case 432: /* fsmount */
+        case 442: /* mount_setattr */
+            ph |= (uint16_t)KIRA_PHASE_MOUNT;
+            break;
+        case 59:  /* execve */
+        case 319: /* memfd_create */
+        case 322: /* execveat */
+            ph |= (uint16_t)KIRA_PHASE_MEM_EXEC;
+            break;
+        case 9:   /* mmap */
+        case 10:  /* mprotect */
+            if (data != NULL && (data->args[2] & 0x6ULL) == 0x6ULL) {
+                ph |= (uint16_t)KIRA_PHASE_MEM_EXEC;
+            }
+            break;
+        default:
+            break;
+    }
+    return ph;
+}
 
 /*
  * Contract:
@@ -1631,25 +1866,50 @@ int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
 
     const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
     switch (nr) {
+        case 246: /* kexec_load */
+        case 320: /* kexec_file_load */
+            score += 55;
+            break;
         case 101: /* ptrace */
+        case 155: /* pivot_root */
         case 165: /* mount */
         case 166: /* umount2 */
         case 169: /* reboot */
+        case 175: /* init_module */
+        case 176: /* delete_module */
+        case 313: /* finit_module */
         case 317: /* seccomp */
         case 321: /* bpf */
+        case 323: /* userfaultfd */
+        case 425: /* io_uring_setup */
+        case 426: /* io_uring_enter */
+        case 427: /* io_uring_register */
+        case 428: /* open_tree */
+        case 429: /* move_mount */
+        case 432: /* fsmount */
+        case 442: /* mount_setattr */
             score += 45;
             break;
         case 59:  /* execve */
+        case 298: /* perf_event_open */
+        case 311: /* process_vm_writev */
         case 319: /* memfd_create */
         case 322: /* execveat */
+        case 430: /* fsopen */
+        case 431: /* fsconfig */
             score += 35;
             break;
+        case 9:   /* mmap */
         case 10:  /* mprotect */
+            score += ((data->args[2] & 0x6ULL) == 0x6ULL) ? 40 : 15;
+            break;
         case 56:  /* clone */
         case 57:  /* fork */
         case 58:  /* vfork */
         case 157: /* prctl */
         case 158: /* arch_prctl */
+        case 250: /* keyctl */
+        case 310: /* process_vm_readv */
         case 435: /* clone3 */
             score += 20;
             break;
@@ -1673,10 +1933,256 @@ int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
             break;
     }
 
-    if (score < 0) {
-        score = 0;
-    } else if (score > 127) {
-        score = 127;
+    return clamp_score_i8(score);
+}
+
+/*
+ * Contract:
+ *   requires:   guard == NULL or points to writable kira_seccomp_anomaly_guard_t
+ *   ensures:    zeroes all fields of *guard when non-NULL
+ *   terminates: always (O(1))
+ *   effects:    writes *guard if non-NULL
+ */
+void kira_seccomp_anomaly_guard_init(kira_seccomp_anomaly_guard_t *guard) {
+    if (guard == NULL) {
+        return;
     }
-    return (int8_t)score;
+    memset(guard, 0, sizeof(*guard));
+}
+
+/*
+ * Contract:
+ *   requires:   guard and data are NULL or valid pointers
+ *   ensures:    returns bounded INT8 risk score in [0, 127] (127 on NULL);
+ *               escalates score on ptrace, bpf, kexec, userfaultfd, io_uring, mount/pivot_root sequences
+ *   terminates: always (bounded by KIRA_SECCOMP_SEQ_WINDOW)
+ *   effects:    updates *guard ring buffer, phase flags, and peak_score
+ */
+int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
+                                       const struct seccomp_data *data) {
+    if (guard == NULL || data == NULL) {
+        return 127;
+    }
+
+    int32_t score = (int32_t)kira_seccomp_syscall_anomaly_score_i8(data);
+    const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
+    const uint16_t cur_phase = classify_syscall_phase(nr, data);
+    const uint16_t prev_phases = guard->phases;
+
+    /* Check recent window for direct high-risk sequence transitions */
+    bool had_mount = false;
+    bool had_uffd = false;
+    bool had_uring_setup = false;
+    bool had_ptrace = false;
+    bool had_bpf = false;
+    bool had_memfd = false;
+
+    const size_t n = (guard->count < KIRA_SECCOMP_SEQ_WINDOW)
+                         ? (size_t)guard->count
+                         : (size_t)KIRA_SECCOMP_SEQ_WINDOW;
+    for (size_t i = 0U; i < n; ++i) {
+        int32_t prev_nr = guard->recent_nrs[i];
+        if (prev_nr == 165 || prev_nr == 428 || prev_nr == 429 || prev_nr == 432) {
+            had_mount = true;
+        } else if (prev_nr == 323) {
+            had_uffd = true;
+        } else if (prev_nr == 425) {
+            had_uring_setup = true;
+        } else if (prev_nr == 101 || prev_nr == 311) {
+            had_ptrace = true;
+        } else if (prev_nr == 321 || prev_nr == 317) {
+            had_bpf = true;
+        } else if (prev_nr == 319) {
+            had_memfd = true;
+        }
+    }
+
+    /* Escalate on mount -> pivot_root / umount2 container-escape sequence */
+    if ((had_mount || (prev_phases & KIRA_PHASE_MOUNT) != 0U) &&
+        (nr == 155 || nr == 166 || nr == 429)) {
+        score += 45;
+    }
+    /* Escalate on userfaultfd -> mmap/mprotect/ioctl/ptrace race sequence */
+    if ((had_uffd || (prev_phases & KIRA_PHASE_UFFD) != 0U) &&
+        (nr == 9 || nr == 10 || nr == 16 || nr == 101)) {
+        score += 40;
+    }
+    /* Escalate on io_uring_setup -> io_uring_enter/io_uring_register sequence */
+    if ((had_uring_setup || (prev_phases & KIRA_PHASE_IOURING) != 0U) &&
+        (nr == 426 || nr == 427)) {
+        score += 40;
+    }
+    /* Escalate on ptrace -> memfd_create/execve/execveat/mprotect injection sequence */
+    if ((had_ptrace || (prev_phases & KIRA_PHASE_PTRACE) != 0U) &&
+        ((cur_phase & KIRA_PHASE_MEM_EXEC) != 0U || nr == 10)) {
+        score += 45;
+    }
+    /* Escalate on bpf/seccomp -> ptrace/kexec/mount kernel-bypass sequence */
+    if ((had_bpf || (prev_phases & KIRA_PHASE_BPF) != 0U) &&
+        ((cur_phase & (KIRA_PHASE_PTRACE | KIRA_PHASE_KEXEC | KIRA_PHASE_MOUNT)) != 0U)) {
+        score += 45;
+    }
+    /* Escalate on memfd_create -> execveat fileless execution sequence */
+    if (had_memfd && nr == 322) {
+        score += 45;
+    }
+
+    guard->recent_nrs[guard->head % KIRA_SECCOMP_SEQ_WINDOW] = nr;
+    guard->head = (uint8_t)((guard->head + 1U) % KIRA_SECCOMP_SEQ_WINDOW);
+    if (guard->count < KIRA_SECCOMP_SEQ_WINDOW) {
+        guard->count++;
+    }
+    guard->phases |= cur_phase;
+
+    int8_t clamped = clamp_score_i8(score);
+    if (clamped > guard->peak_score) {
+        guard->peak_score = clamped;
+    }
+    return clamped;
+}
+
+/* -------------------------------------------------------------------------
+ * Built-in self-test (arena-backed, zero >=64 KiB stack frames)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns KIRA_SECCOMP_OK iff all arena, compiler, verifier, eval, madvise, uring,
+ *               and INT8 anomaly guard self-tests pass
+ *   terminates: always
+ *   effects:    temporarily allocates/frees 2 MiB+ MADV_HUGEPAGE arenas via kira_seccomp_arena_*
+ */
+int kira_seccomp_selftest(void) {
+    kira_seccomp_arena_t arena;
+    int rc = kira_seccomp_arena_init(&arena, 0U, (uint32_t)AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL());
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    if (arena.buf.mapped_len != 0U && arena.buf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    const char *policy_txt =
+        "arch x86_64\n"
+        "default KILL\n"
+        "allow read\n"
+        "allow write\n"
+        "errno(1) openat\n";
+    rc = kira_seccomp_arena_parse_and_compile(&arena, policy_txt, NULL);
+    if (rc != KIRA_SECCOMP_OK || arena.insn_len == 0U || arena.fprog.filter != arena.insns) {
+        kira_seccomp_arena_free(&arena);
+        return (rc != KIRA_SECCOMP_OK) ? rc : KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    struct seccomp_data sd;
+    uint32_t ret = 0U;
+    memset(&sd, 0, sizeof(sd));
+    sd.arch = (uint32_t)AUDIT_ARCH_X86_64;
+    sd.nr = 0; /* read */
+    rc = kira_seccomp_eval(arena.insns, arena.insn_len, &sd, &ret, NULL);
+    if (rc != KIRA_SECCOMP_OK || ret != SECCOMP_RET_ALLOW) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    sd.nr = 257; /* openat */
+    rc = kira_seccomp_eval(arena.insns, arena.insn_len, &sd, &ret, NULL);
+    if (rc != KIRA_SECCOMP_OK || ret != (SECCOMP_RET_ERRNO | 1U)) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    kira_seccomp_arena_free(&arena);
+
+    /* Verify > 4 MiB arena (6 MiB) has no 4 MiB cap */
+    rc = kira_seccomp_arena_init(&arena, (size_t)6U * 1024U * 1024U,
+                                     (uint32_t)AUDIT_ARCH_X86_64, KIRA_SECCOMP_ALLOW());
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    if (arena.buf.mapped_len != 0U && arena.buf.mapped_len < (size_t)6U * 1024U * 1024U) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    for (int32_t i = 0; i < (int32_t)KIRA_SECCOMP_MAX_RULES; ++i) {
+        rc = kira_seccomp_policy_add_rule(arena.policy, i, KIRA_SECCOMP_ERRNO((uint16_t)(i + 1)));
+        if (rc != KIRA_SECCOMP_OK) {
+            kira_seccomp_arena_free(&arena);
+            return rc;
+        }
+    }
+    rc = kira_seccomp_arena_compile(&arena);
+    if (rc != KIRA_SECCOMP_OK || arena.insn_len < 512U) {
+        kira_seccomp_arena_free(&arena);
+        return (rc != KIRA_SECCOMP_OK) ? rc : KIRA_SECCOMP_ERR_VERIFY;
+    }
+    kira_seccomp_arena_free(&arena);
+
+    /* Verify 0-float INT8 LSM/syscall anomaly guard & sequence escalations */
+    if (kira_seccomp_syscall_anomaly_score_i8(NULL) != 127) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    memset(&sd, 0, sizeof(sd));
+    sd.arch = (uint32_t)AUDIT_ARCH_X86_64;
+    sd.nr = 0; /* read */
+    if (kira_seccomp_syscall_anomaly_score_i8(&sd) != 0) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 246; /* kexec_load */
+    if (kira_seccomp_syscall_anomaly_score_i8(&sd) < 50) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 323; /* userfaultfd */
+    if (kira_seccomp_syscall_anomaly_score_i8(&sd) < 40) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 425; /* io_uring_setup */
+    if (kira_seccomp_syscall_anomaly_score_i8(&sd) < 40) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Sequence 1: mount -> pivot_root */
+    kira_seccomp_anomaly_guard_t guard;
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd.nr = 165; /* mount */
+    int8_t s_mount = kira_seccomp_anomaly_guard_step(&guard, &sd);
+    sd.nr = 155; /* pivot_root */
+    int8_t s_pivot = kira_seccomp_anomaly_guard_step(&guard, &sd);
+    if (s_mount < 40 || s_pivot < 80) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Sequence 2: bpf -> ptrace -> execve */
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd.nr = 321; /* bpf */
+    (void)kira_seccomp_anomaly_guard_step(&guard, &sd);
+    sd.nr = 101; /* ptrace */
+    int8_t s_ptrace = kira_seccomp_anomaly_guard_step(&guard, &sd);
+    sd.nr = 59; /* execve */
+    int8_t s_exec = kira_seccomp_anomaly_guard_step(&guard, &sd);
+    if (s_ptrace < 80 || s_exec < 75 || guard.peak_score < 80) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Sequence 3: io_uring_setup -> io_uring_enter */
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd.nr = 425; /* io_uring_setup */
+    (void)kira_seccomp_anomaly_guard_step(&guard, &sd);
+    sd.nr = 426; /* io_uring_enter */
+    if (kira_seccomp_anomaly_guard_step(&guard, &sd) < 80) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Sequence 4: userfaultfd -> mprotect(RWX) */
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd.nr = 323; /* userfaultfd */
+    (void)kira_seccomp_anomaly_guard_step(&guard, &sd);
+    sd.nr = 10; /* mprotect */
+    sd.args[2] = 0x6ULL; /* PROT_WRITE | PROT_EXEC */
+    if (kira_seccomp_anomaly_guard_step(&guard, &sd) < 75) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    return KIRA_SECCOMP_OK;
 }

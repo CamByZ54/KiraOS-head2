@@ -4,12 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
- * KiraPortalFD (RFC-W23-T3 Y4) — KiraOS v0.1.0-alpha
+ * KiraPortalFD — KiraOS v0.1.0-alpha
  * Zero-FUSE AF_UNIX SOCK_SEQPACKET + openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)
  * + SCM_RIGHTS + O_TMPFILE / linkat(AT_EMPTY_PATH) file-descriptor portal.
  */
@@ -18,6 +20,8 @@ extern "C" {
 
 #define KIRA_PORTAL_SECCTX_MAGIC    0x53435458U /* "SCTX" */
 #define KIRA_PORTAL_SECCTX_VERSION  1U
+
+#define KIRA_PORTAL_BROKER_MAGIC    0x4B50424BU /* "KPBK" */
 
 typedef struct {
     int      fd;
@@ -67,9 +71,9 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
                                const void *data, size_t len);
 
 /*
- * Register a sandbox security context (K2 SCM_RIGHTS SecCtx Helper) by
- * atomically sending the request payload alongside two file descriptors
- * (listen_fd and close_fd) over an AF_UNIX socket via SCM_RIGHTS + MSG_NOSIGNAL.
+ * Register a sandbox security context by atomically sending the request payload
+ * alongside two file descriptors (listen_fd and close_fd) over an AF_UNIX
+ * socket via SCM_RIGHTS + MSG_NOSIGNAL.
  * Returns 0 on success, or negative errno on error.
  */
 int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
@@ -87,14 +91,14 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
 
 /*
  * End-to-end live selftest verifying symlink rejection, directory FD
- * rejection (S_ISDIR), SCM_RIGHTS grant/recv roundtrip, and O_TMPFILE atomic
- * commit + readback.
+ * rejection (S_ISDIR), path traversal rejection, secctx validation/roundtrip,
+ * SCM_RIGHTS grant/recv roundtrip, and O_TMPFILE atomic commit + readback.
  * Returns 0 on success, or negative error code on failure.
  */
 int kira_portal_run_selftest(void);
 
 /*
- * Android Scoped URI-FD Media Picker Broker (RFC-W30-T3 P5 Part A)
+ * Android Scoped URI-FD Media Picker Broker
  */
 #define KIRA_PICKER_MAX_LEASES 16U
 
@@ -119,6 +123,14 @@ typedef struct {
 
 _Static_assert(sizeof(kira_picker_lease_t) == 64U, "kira_picker_lease_t == 64B");
 
+typedef struct {
+    kira_huge_buf_t arena;
+    size_t          capacity;
+    size_t          active_count;
+    uint32_t        magic;
+    uint32_t        reserved;
+} kira_portal_broker_t;
+
 void kira_picker_reset_all(void);
 int  kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid,
                           uint32_t ttl_sec, uint8_t single_shot, char uri_out[64],
@@ -126,6 +138,20 @@ int  kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_ui
 int  kira_picker_redeem_fd(int sock_seqpacket, const char *uri);
 void kira_picker_sweep_expired(uint64_t now_ns);
 int  kira_picker_w30_selftest(void);
+
+/*
+ * Hugepage-backed FD-broker lease table for large container sessions.
+ * Allocates >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc (no 4 MiB cap).
+ */
+int  kira_portal_broker_init(kira_portal_broker_t *broker, size_t min_leases);
+void kira_portal_broker_destroy(kira_portal_broker_t *broker);
+void kira_portal_broker_sweep(kira_portal_broker_t *broker, uint64_t now_ns);
+int  kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
+                                 const char *rel_path, uint32_t peer_uid,
+                                 uint32_t ttl_sec, uint8_t single_shot,
+                                 char uri_out[64], kira_media_kind_t *kind_out);
+int  kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacket,
+                                  const char *uri);
 
 #ifdef __cplusplus
 }

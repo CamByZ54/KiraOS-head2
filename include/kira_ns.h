@@ -23,18 +23,22 @@ typedef enum {
 } kira_ns_type_t;
 
 /* Bitmask flags for namespace isolation policies and diffing */
-#define KIRA_NS_FLAG_MNT   (1U << KIRA_NS_MNT)
-#define KIRA_NS_FLAG_PID   (1U << KIRA_NS_PID)
-#define KIRA_NS_FLAG_NET   (1U << KIRA_NS_NET)
-#define KIRA_NS_FLAG_UTS   (1U << KIRA_NS_UTS)
-#define KIRA_NS_FLAG_IPC   (1U << KIRA_NS_IPC)
-#define KIRA_NS_FLAG_USER  (1U << KIRA_NS_USER)
+#define KIRA_NS_FLAG_MNT    (1U << KIRA_NS_MNT)
+#define KIRA_NS_FLAG_PID    (1U << KIRA_NS_PID)
+#define KIRA_NS_FLAG_NET    (1U << KIRA_NS_NET)
+#define KIRA_NS_FLAG_UTS    (1U << KIRA_NS_UTS)
+#define KIRA_NS_FLAG_IPC    (1U << KIRA_NS_IPC)
+#define KIRA_NS_FLAG_USER   (1U << KIRA_NS_USER)
+#define KIRA_NS_FLAG_CGROUP (1U << 6)
 
 #define KIRA_NS_POLICY_STANDARD \
     (KIRA_NS_FLAG_MNT | KIRA_NS_FLAG_PID | KIRA_NS_FLAG_UTS | KIRA_NS_FLAG_IPC | KIRA_NS_FLAG_USER)
 
 #define KIRA_NS_POLICY_STRICT \
     (KIRA_NS_POLICY_STANDARD | KIRA_NS_FLAG_NET)
+
+#define KIRA_NS_POLICY_HARDENED \
+    (KIRA_NS_POLICY_STRICT | KIRA_NS_FLAG_CGROUP)
 
 /* Single Linux namespace entry (e.g., /proc/self/ns/mnt -> "mnt:[4026532219]") */
 typedef struct {
@@ -161,6 +165,7 @@ int kira_ns_jail_destroy(kira_ns_jail_t *jail);
 
 /* Formats a Linux /proc/<pid>/uid_map or gid_map mapping line:
  * "<inside_id> <outside_id> <length>\n".
+ * Rejects length == 0 or uint32_t overflow (inside_id + length / outside_id + length).
  * Returns number of bytes written (excluding NUL), or -1 on error. */
 int kira_ns_format_id_map(uint32_t inside_id,
                           uint32_t outside_id,
@@ -188,7 +193,7 @@ int kira_ns_probe_clone3_cgroup(void);
 pid_t kira_ns_clone_into_cgroup(int cg_fd, uint64_t extra_flags, int *out_pidfd);
 
 
-/* W29 M1: Fail-closed idmapped bind-mount request (beneath src_parent_dirfd) */
+/* Fail-closed idmapped bind-mount request (beneath src_parent_dirfd) */
 typedef struct {
     int         src_parent_dirfd;
     const char *src_relpath;
@@ -215,13 +220,13 @@ int kira_ns_format_tmpfs_noswap_opts(size_t size_mb,
                                      char *out_buf,
                                      size_t out_cap);
 
-/* Runs W29 M1 self-tests covering fail-closed idmap validation rejections
- * ('../', '/etc', negative dirfd) and tmpfs noswap option formatting.
+/* Runs idmap and tmpfs noswap self-tests covering fail-closed validation
+ * rejections ('../', '/etc', negative dirfd) and hardening checks.
  * Returns 0 on success, -1 on failure. */
 int kira_ns_w29_selftest(void);
 
 
-/* W30 N69: Kira-MountArk kernel mount attach & tombstone swap flags */
+/* Kira-MountArk kernel mount attach & tombstone swap flags */
 #define KIRA_MOUNTARK_FLAG_NOSUID (1U << 0)
 #define KIRA_MOUNTARK_FLAG_NODEV  (1U << 1)
 #define KIRA_MOUNTARK_FLAG_NOEXEC (1U << 2)
@@ -248,7 +253,78 @@ int kira_ns_mountark_tombstone_swap(int tombstone_tmpl_fd,
                                     int target_dirfd,
                                     const char *slot_name);
 
-/* Runs W30 N69 MountArk self-tests. Returns 0 on success, -1 on failure. */
+/* Runs MountArk self-tests. Returns 0 on success, -1 on failure. */
 int kira_ns_mountark_w30_selftest(void);
+
+
+/* Namespace-escape risk findings bitmask (0-float INT8 scorer) */
+#define KIRA_NS_RISK_NO_USERNS       (1U << 0)
+#define KIRA_NS_RISK_NO_MNTNS        (1U << 1)
+#define KIRA_NS_RISK_NO_PIDNS        (1U << 2)
+#define KIRA_NS_RISK_NO_NETNS        (1U << 3)
+#define KIRA_NS_RISK_NO_IPCNS        (1U << 4)
+#define KIRA_NS_RISK_NO_UTSNS        (1U << 5)
+#define KIRA_NS_RISK_NO_CGROUPNS     (1U << 6)
+#define KIRA_NS_RISK_SETGROUPS_OPEN  (1U << 7)
+#define KIRA_NS_RISK_IDMAP_UNSAFE    (1U << 8)
+#define KIRA_NS_RISK_MOUNT_SHARED    (1U << 9)
+#define KIRA_NS_RISK_NO_PIVOT_ROOT   (1U << 10)
+#define KIRA_NS_RISK_NO_NO_NEW_PRIVS (1U << 11)
+#define KIRA_NS_RISK_HOST_PROC_RW    (1U << 12)
+#define KIRA_NS_RISK_CAPS_RETAINED   (1U << 13)
+
+/* Hardening posture profile for 0-float INT8 namespace-escape risk scoring */
+typedef struct {
+    uint32_t isolated_ns_mask;       /* Bitmask of KIRA_NS_FLAG_* isolated */
+    bool     setgroups_denied;       /* /proc/<pid>/setgroups == "deny" */
+    bool     id_map_overflow_safe;   /* Non-root outside IDs & no u32 wrap */
+    bool     mount_private_rec;      /* MS_REC | MS_PRIVATE applied */
+    bool     pivot_root_active;      /* pivot_root + old_root MNT_DETACH */
+    bool     seccomp_active;         /* Seccomp syscall filter active */
+    bool     no_new_privs;           /* PR_SET_NO_NEW_PRIVS enabled */
+    bool     host_proc_or_sys_rw;    /* Host /proc or /sys writable */
+    uint8_t  cap_bounding_remaining; /* Remaining bounding caps (0..64) */
+} kira_ns_risk_profile_t;
+
+/* Unshares the caller into the requested KIRA_NS_FLAG_* namespaces
+ * (user/mnt/pid/net/uts/ipc/cgroup). Rejects 0 or unknown bits with -EINVAL.
+ * Returns 0 on success or -errno (< 0) on failure. */
+int kira_ns_unshare_isolated(uint32_t ns_flags);
+
+/* Writes /proc/<pid>/setgroups ("deny" first when deny_setgroups is true),
+ * uid_map, and gid_map under proc_pid_dir (e.g. "/proc/self") with O_NOFOLLOW
+ * and uint32_t overflow validation. Returns 0 on success or -errno (< 0). */
+int kira_ns_write_id_maps_at(const char *proc_pid_dir,
+                             uint32_t inside_uid,
+                             uint32_t outside_uid,
+                             uint32_t uid_len,
+                             uint32_t inside_gid,
+                             uint32_t outside_gid,
+                             uint32_t gid_len,
+                             bool deny_setgroups);
+
+/* Hardens mount namespace isolation by remounting "/" as MS_REC | MS_PRIVATE,
+ * bind-mounting new_root onto itself if needed, and pivoting root via
+ * pivot_root(".", put_old_rel) + umount2(put_old_rel, MNT_DETACH).
+ * Rejects invalid/unsafe paths with -EINVAL or -EXDEV; returns -errno on failure. */
+int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel);
+
+/* Computes a 0-float INT8 namespace-escape risk score in [0, 100]
+ * (0 = maximally hardened, 100 = unisolated). Returns -1 if profile is NULL. */
+int8_t kira_ns_score_escape_risk_i8(const kira_ns_risk_profile_t *profile,
+                                    uint32_t *out_findings_mask);
+
+/* Convenience 0-float INT8 scorer comparing host_snap vs target_snap plus
+ * cgroup/pivot/setgroups posture. Returns [0, 100] or -1 on NULL inputs. */
+int8_t kira_ns_score_snapshot_risk_i8(const kira_ns_snapshot_t *host_snap,
+                                      const kira_ns_snapshot_t *target_snap,
+                                      bool cgroup_isolated,
+                                      bool pivot_active,
+                                      bool setgroups_denied);
+
+/* Runs hardening self-tests (id_map overflow/setgroups ordering, mount/pivot
+ * validation, unshare flag validation, and 0-float INT8 risk scorer).
+ * Returns 0 on success, -1 on failure. */
+int kira_ns_hardening_selftest(void);
 
 #endif /* KIRA_NS_H */
