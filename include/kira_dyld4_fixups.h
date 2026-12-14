@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -14,7 +16,9 @@ extern "C" {
  * Kira-Dyld4Fixups — Clean-Room macOS/iOS Mach-O dyld4 Chained Fixups,
  * FairPlay Fail-Closed Gate, Bundle Confinement, and Entitlement Verifier.
  *
- * Pure ISO C11, 0 B static .bss (caller-owned structs only), zero heap, zero libm.
+ * Pure ISO C11, 0 B static .bss (caller-owned structs only), zero libm.
+ * Supports 2 MiB MADV_HUGEPAGE arenas via kira_huge_alloc for large fixup
+ * and import tables without any 4 MiB cap.
  * Strictly uses kira_dyld4_* / KIRA_DYLD4_* prefix to avoid collisions with
  * kira_dyld_cache.h and kira_macho.h.
  */
@@ -44,13 +48,15 @@ extern "C" {
 #define KIRA_DYLD4_ERR_CLOSURE       -15
 #define KIRA_DYLD4_ERR_UNRESOLVED    -16
 #define KIRA_DYLD4_ERR_TRUST_DOMAIN  -17
+#define KIRA_DYLD4_ERR_PAC_DIVERSITY -18
+#define KIRA_DYLD4_ERR_NOMEM         -19
 
 /* dyld4 chained fixups header constants */
 #define KIRA_DYLD4_FIXUPS_HDR_SIZE        28U
 #define KIRA_DYLD4_FIXUPS_VERSION_0        0U
 #define KIRA_DYLD4_SYMBOLS_UNCOMPRESSED    0U
-#define KIRA_DYLD4_MAX_IMPORTS         65536U
-#define KIRA_DYLD4_MAX_CHAIN_STEPS     65536U
+#define KIRA_DYLD4_MAX_IMPORTS       1048576U
+#define KIRA_DYLD4_MAX_CHAIN_STEPS   1048576U
 
 /* dyld4 starts-in-segment, prebuilt closure & rpath policy constants */
 #define KIRA_DYLD4_PTR_START_NONE        0xFFFFU
@@ -63,6 +69,13 @@ extern "C" {
 #define KIRA_DYLD4_PREBUILT_VERSION      1U
 #define KIRA_DYLD4_MAX_PREBUILT_DEPS     32U
 #define KIRA_DYLD4_MAX_PERMITTED_PREFIX  4U
+
+/* ARM64E PAC key bitmask for diversity validation */
+#define KIRA_DYLD4_PAC_KEY_IA            (1U << 0)
+#define KIRA_DYLD4_PAC_KEY_IB            (1U << 1)
+#define KIRA_DYLD4_PAC_KEY_DA            (1U << 2)
+#define KIRA_DYLD4_PAC_KEY_DB            (1U << 3)
+#define KIRA_DYLD4_PAC_KEYS_ALL          0x0FU
 
 /* Closure & DynLoad-Isolation policy bitmask */
 #define KIRA_DYLD4_POLICY_HAS_CACHE        (1U << 0)
@@ -171,6 +184,55 @@ typedef struct {
     int64_t  addend;
 } kira_dyld4_import_t;
 
+/* Materialized import table backed by 2 MiB MADV_HUGEPAGE arena when large */
+typedef struct {
+    kira_huge_buf_t      arena;
+    kira_dyld4_import_t *entries;
+    uint32_t             count;
+    bool                 uses_hugepage;
+} kira_dyld4_import_table_t;
+
+/* Post-fixup RO_CONST segment seal (SipHash-2-4 128-bit) */
+typedef struct {
+    uint64_t segment_offset;
+    uint64_t segment_size;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+    uint32_t fixups_applied;
+    uint32_t auth_slots_verified;
+    bool     sealed;
+} kira_dyld4_ro_const_seal_t;
+
+/* arm64e PAC tuple digest: (key, addr_div, diversity, slot_va, target_va) */
+typedef struct {
+    uint8_t  key;
+    bool     addr_div;
+    uint16_t diversity;
+    uint64_t slot_va;
+    uint64_t target_va;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_dyld4_pac_tuple_t;
+
+/* Mapped Mach-O segment descriptor for multi-segment fixup application */
+typedef struct {
+    uint8_t *seg_mem;
+    size_t   seg_len;
+    uint64_t seg_vmaddr;
+    uint64_t seg_fileoff;
+    bool     is_ro_const;
+} kira_dyld4_mapped_segment_t;
+
+/* Aggregated report from mapped Mach-O segment fixup application */
+typedef struct {
+    uint32_t seg_count;
+    uint32_t segments_patched;
+    uint32_t fixups_applied;
+    uint32_t auth_slots_verified;
+    uint32_t ro_const_sealed_count;
+    bool     import_arena_hugepage;
+} kira_dyld4_fixup_report_t;
+
 /* Prebuilt closure loader record authenticated by SipHash-2-4 128-bit MAC */
 typedef struct {
     uint32_t version;
@@ -228,6 +290,16 @@ int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
                             kira_dyld4_decoded_ptr_t *out_ptr);
 
 /*
+ * Validate ARM64E PAC diversity policy on an authenticated decoded pointer.
+ * Checks key membership in allowed_keys_mask, optional addr_div requirement,
+ * and optional rejection of zero diversity when !addr_div.
+ */
+int kira_dyld4_validate_pac_diversity(const kira_dyld4_decoded_ptr_t *dec,
+                                      uint8_t allowed_keys_mask,
+                                      bool require_addr_div,
+                                      bool reject_zero_diversity);
+
+/*
  * Walk and validate a full chained pointer list starting at start_offset within
  * region[0..region_size), enforcing strict forward progression and max_steps.
  * Writes decoded node count to out_count if non-NULL.
@@ -267,6 +339,40 @@ int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
                            char *out_name, size_t out_name_sz);
 
 /*
+ * Materialize an import table into a 2 MiB MADV_HUGEPAGE-capable arena via
+ * kira_huge_alloc (without any 4 MiB cap) and validate all symbol offsets.
+ */
+int kira_dyld4_import_table_build(const uint8_t *fixups_buf, size_t fixups_len,
+                                  const kira_dyld4_fixups_hdr_t *hdr,
+                                  kira_dyld4_import_table_t *out_table);
+void kira_dyld4_import_table_free(kira_dyld4_import_table_t *table);
+
+/*
+ * Allocate and release a fixup/segment arena backed by 2 MiB MADV_HUGEPAGE
+ * when byte_len >= KIRA_HUGEPAGE_SIZE (with clean fallback below 2 MiB).
+ */
+int kira_dyld4_arena_alloc_fixups(size_t byte_len, kira_huge_buf_t *out_arena);
+void kira_dyld4_arena_free(kira_huge_buf_t *arena);
+
+/*
+ * Apply a single real fixup slot at slot_offset in seg_mem[0..seg_len),
+ * enforcing target/slide bounds, overflow checks, and optional PAC tuple digest.
+ */
+int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
+                                     size_t slot_offset,
+                                     uint64_t image_base_vmaddr,
+                                     uint64_t image_size,
+                                     uint64_t slide,
+                                     const uint8_t *fixups_buf, size_t fixups_len,
+                                     const kira_dyld4_fixups_hdr_t *hdr,
+                                     const kira_dyld4_seg_starts_t *seg_starts,
+                                     kira_dyld4_resolve_sym_fn resolver,
+                                     void *resolver_ctx,
+                                     const uint8_t *boot_nonce,
+                                     kira_dyld4_decoded_ptr_t *out_dec,
+                                     uint64_t *out_written_val);
+
+/*
  * Apply all chained fixups (NONE, single, and MULTI overflow chains) for one
  * mapped segment buffer seg_mem[0..seg_len).
  */
@@ -279,6 +385,25 @@ int kira_dyld4_apply_segment_fixups(uint8_t *seg_mem, size_t seg_len,
                                     void *resolver_ctx,
                                     uint32_t *out_applied,
                                     uint32_t *out_auth_slots);
+
+/*
+ * Apply chained fixups across all mapped Mach-O segments in a loaded image,
+ * using a 2 MiB MADV_HUGEPAGE import table when large and optionally sealing
+ * immutable RO_CONST segments.
+ */
+int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
+                                     uint32_t seg_count,
+                                     uint64_t image_base_vmaddr,
+                                     uint64_t image_size,
+                                     uint64_t slide,
+                                     const uint8_t *fixups_buf,
+                                     size_t fixups_len,
+                                     kira_dyld4_resolve_sym_fn resolver,
+                                     void *resolver_ctx,
+                                     const uint8_t *boot_nonce,
+                                     kira_dyld4_ro_const_seal_t *out_seals,
+                                     uint32_t max_seals,
+                                     kira_dyld4_fixup_report_t *out_report);
 
 /*
  * Build a SipHash-2-4 128-bit MAC authenticated prebuilt closure loader record.
@@ -351,28 +476,6 @@ int kira_dyld4_validate_fixup_bounds(const kira_dyld4_seg_starts_t *seg_starts,
                                      uint64_t image_size, uint64_t slide,
                                      uint32_t max_imports, uint64_t *out_resolved_target);
 int kira_dyld4_fixups_bounds_selftest(void);
-
-/* Post-fixup RO_CONST segment seal (SipHash-2-4 128-bit) */
-typedef struct {
-    uint64_t segment_offset;
-    uint64_t segment_size;
-    uint64_t digest_lo;
-    uint64_t digest_hi;
-    uint32_t fixups_applied;
-    uint32_t auth_slots_verified;
-    bool     sealed;
-} kira_dyld4_ro_const_seal_t;
-
-/* arm64e PAC tuple digest: (key, addr_div, diversity, slot_va, target_va) */
-typedef struct {
-    uint8_t  key;
-    bool     addr_div;
-    uint16_t diversity;
-    uint64_t slot_va;
-    uint64_t target_va;
-    uint64_t digest_lo;
-    uint64_t digest_hi;
-} kira_dyld4_pac_tuple_t;
 
 /* Apply chained fixups for one chunked page window [win_start_page, win_start_page + win_page_count). */
 int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,

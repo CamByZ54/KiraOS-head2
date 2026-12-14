@@ -1,6 +1,8 @@
 #ifndef KIRA_IOS_UIKIT_BRIDGE_H
 #define KIRA_IOS_UIKIT_BRIDGE_H
 
+#include "kira_hugepage.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -8,7 +10,8 @@
 /*
  * KiraOS Clean-Room iOS UIKit CAMetalLayer DMA-BUF & UITouch -> Wayland Bridge
  *
- * Pure C11, zero heap allocations, 0 B BSS, no external dependencies beyond libc.
+ * Pure ISO C11, 0 B BSS, 2 MiB MADV_HUGEPAGE arena backing for large layer and
+ * touch queues, formal contracts on all functions.
  */
 
 #ifdef __cplusplus
@@ -28,10 +31,18 @@ extern "C" {
 #define KIRA_UIKIT_SCALE_2X            2U
 #define KIRA_UIKIT_SCALE_3X            3U
 
+/* Supported display DPI bounds */
+#define KIRA_UIKIT_MIN_DPI             72U
+#define KIRA_UIKIT_MAX_DPI             960U
+
 /* Maximum simultaneous UITouch slot index (0..9) */
 #define KIRA_UITOUCH_MAX_ID            9U
 #define KIRA_UITOUCH_BATCH_MAX         (KIRA_UITOUCH_MAX_ID + 1U)
 #define KIRA_WL_TOUCH_BATCH_CAP        (KIRA_UITOUCH_BATCH_MAX + 1U)
+
+/* Default arena capacities (unbounded above 4 MiB up to SIZE_MAX) */
+#define KIRA_UIKIT_ARENA_DEFAULT_LAYERS  256U
+#define KIRA_UIKIT_ARENA_DEFAULT_TOUCHES 65536U
 
 /* Little-endian 32-bit DRM FourCC constructor */
 #define KIRA_CAMETAL_FOURCC(a, b, c, d)                                       \
@@ -152,21 +163,92 @@ typedef struct {
     uint32_t bpp;
 } kira_cg_surface_t;
 
+/* UIKit safe-area insets in logical points */
+typedef struct {
+    uint32_t top_pt;
+    uint32_t bottom_pt;
+    uint32_t left_pt;
+    uint32_t right_pt;
+} kira_uikit_safe_area_t;
+
+/* Resolved display metrics, scale factor, DPI, and pixel safe-area bounds */
+typedef struct {
+    uint32_t               width_px;
+    uint32_t               height_px;
+    uint32_t               scale_factor;
+    uint32_t               dpi;
+    kira_uikit_safe_area_t safe_area_pt;
+    kira_cg_rect_t         safe_rect_px;
+} kira_uikit_display_metrics_t;
+
+/* UIKit / Aluminium-OS scene lifecycle states */
+typedef enum {
+    KIRA_UIKIT_STATE_UNINITIALIZED = 0,
+    KIRA_UIKIT_STATE_LAUNCHING     = 1,
+    KIRA_UIKIT_STATE_INACTIVE      = 2,
+    KIRA_UIKIT_STATE_ACTIVE        = 3,
+    KIRA_UIKIT_STATE_BACKGROUND    = 4,
+    KIRA_UIKIT_STATE_SUSPENDED     = 5,
+    KIRA_UIKIT_STATE_TERMINATED    = 6
+} kira_uikit_lifecycle_state_t;
+
+/* UIKit / Aluminium-OS scene lifecycle transition events */
+typedef enum {
+    KIRA_UIKIT_EV_DID_FINISH_LAUNCHING  = 0,
+    KIRA_UIKIT_EV_DID_BECOME_ACTIVE     = 1,
+    KIRA_UIKIT_EV_WILL_RESIGN_ACTIVE    = 2,
+    KIRA_UIKIT_EV_DID_ENTER_BACKGROUND  = 3,
+    KIRA_UIKIT_EV_WILL_ENTER_FOREGROUND = 4,
+    KIRA_UIKIT_EV_DID_SUSPEND           = 5,
+    KIRA_UIKIT_EV_WILL_TERMINATE        = 6
+} kira_uikit_lifecycle_event_t;
+
+/* UIWindow / CALayer entry stored inside the HugePage-backed bridge arena */
+typedef struct {
+    uint64_t                   layer_id;
+    kira_cametal_surface_t     surface;
+    kira_uikit_resolved_view_t view;
+    uint32_t                   z_order;
+    bool                       visible;
+    bool                       needs_display;
+} kira_uikit_layer_desc_t;
+
+/* 2 MiB MADV_HUGEPAGE-backed arena for UIWindow/CALayer descriptors and wl_touch ring */
+typedef struct {
+    kira_huge_buf_t              backing;
+    kira_uikit_layer_desc_t     *layers;
+    kira_wl_touch_msg_t         *touch_ring;
+    uint32_t                     layer_cap;
+    uint32_t                     layer_count;
+    uint32_t                     touch_cap;
+    uint32_t                     touch_head;
+    uint32_t                     touch_tail;
+    uint32_t                     touch_count;
+    size_t                       total_bytes;
+    uint64_t                     dropped_touches;
+    kira_uikit_lifecycle_state_t lifecycle_state;
+    kira_uikit_display_metrics_t display;
+    bool                         display_configured;
+} kira_uikit_bridge_arena_t;
+
 /*
- * Validate a CAMetalLayer DMA-BUF surface descriptor.
- * Checks dimensions (1..8192), overflow-safe stride >= width * 4 and buffer
- * size bounds, supported DRM FourCC (ARGB8888/XRGB8888/ABGR8888), and valid
- * dma-buf file descriptor (>= 0).
- * Returns 0 on success or a negative errno value (-EINVAL, -EOVERFLOW, -EBADF).
+ * Contract: kira_cametal_validate_surface
+ *   requires:   s != NULL pointing to a valid kira_cametal_surface_t.
+ *   ensures:    returns 0 iff dimensions in [1..8192], FourCC supported,
+ *               dmabuf_fd >= 0, sdr_nits <= 10000, and stride/size overflow-safe;
+ *               otherwise returns -EINVAL, -EOVERFLOW, or -EBADF.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
  */
 int kira_cametal_validate_surface(const kira_cametal_surface_t *s);
 
 /*
- * Translate a UIKit UITouch event into a Wayland wl_touch wire message.
- * Validates inputs, clamps coordinates to [0, surface_w] x [0, surface_h],
- * converts Q16.16 coordinates to Wayland wl_fixed_t (24.8), and maps phase
- * to WL_TOUCH_DOWN / WL_TOUCH_MOTION / WL_TOUCH_UP / WL_TOUCH_CANCEL.
- * Returns 0 on success or a negative errno value (-EINVAL).
+ * Contract: kira_uikit_translate_touch
+ *   requires:   in != NULL, out != NULL, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out on error; on 0, clamps coordinates to [0, surface_w] x
+ *               [0, surface_h], converts Q16.16 to wl_fixed_t (24.8), and maps phase.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
  */
 int kira_uikit_translate_touch(const kira_uitouch_event_t *in,
                                uint32_t surface_w,
@@ -174,9 +256,12 @@ int kira_uikit_translate_touch(const kira_uitouch_event_t *in,
                                kira_wl_touch_msg_t *out);
 
 /*
- * Validate adaptive frame-pacing bounds within 10-120 Hz and compute the
- * corresponding frame period in nanoseconds.
- * Returns 0 on success or -EINVAL on invalid arguments/bounds.
+ * Contract: kira_uikit_validate_frame_pacing
+ *   requires:   out_period_ns != NULL; min_hz, max_hz, preferred_hz in [10..120].
+ *   ensures:    zeroes *out_period_ns on error; on 0, min_hz <= preferred_hz <= max_hz
+ *               and *out_period_ns == 1000000000ULL / preferred_hz.
+ *   terminates: O(1)
+ *   effects:    writes *out_period_ns only.
  */
 int kira_uikit_validate_frame_pacing(uint32_t min_hz,
                                      uint32_t max_hz,
@@ -184,10 +269,12 @@ int kira_uikit_validate_frame_pacing(uint32_t min_hz,
                                      uint64_t *out_period_ns);
 
 /*
- * Validate and clamp a UIKit view descriptor against surface_w x surface_h,
- * resolving Q16.16 origins, clamped pixel extents, and 10-120 Hz frame pacing.
- * Zeroes *out on any error.
- * Returns 0 on success or -EINVAL on invalid arguments/geometry/refresh.
+ * Contract: kira_uikit_validate_view_desc
+ *   requires:   desc != NULL, out != NULL, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out on error; on 0, populates clamped Q16.16 origin,
+ *               pixel extents within surface bounds, and validated frame pacing.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
  */
 int kira_uikit_validate_view_desc(const kira_uikit_view_desc_t *desc,
                                   uint32_t surface_w,
@@ -195,11 +282,13 @@ int kira_uikit_validate_view_desc(const kira_uikit_view_desc_t *desc,
                                   kira_uikit_resolved_view_t *out);
 
 /*
- * Batch 1..KIRA_UITOUCH_BATCH_MAX UIKit UITouch events into Wayland wl_touch
- * messages scaled by @1x/@2x/@3x (scale_factor in {1, 2, 3}), clamped to
- * [0, surface_w] x [0, surface_h], and terminated with KIRA_WL_TOUCH_FRAME.
- * Zeroes *out_batch on any error.
- * Returns 0 on success or -EINVAL on invalid arguments/scale/count.
+ * Contract: kira_uikit_batch_touch_frame
+ *   requires:   events != NULL, out_batch != NULL, event_count in [1..10],
+ *               scale_factor in {1, 2, 3}, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out_batch on error; on 0, scales all touches by scale_factor,
+ *               clamps to surface bounds, and appends KIRA_WL_TOUCH_FRAME.
+ *   terminates: O(event_count), bounded by KIRA_UITOUCH_BATCH_MAX
+ *   effects:    writes *out_batch only.
  */
 int kira_uikit_batch_touch_frame(const kira_uitouch_event_t *events,
                                  uint32_t event_count,
@@ -210,18 +299,24 @@ int kira_uikit_batch_touch_frame(const kira_uitouch_event_t *events,
                                  kira_wl_touch_batch_t *out_batch);
 
 /*
- * Validate a dirty rectangle against a CoreGraphics backing surface and clamp
- * its extent to surface bounds. Rejects zero-area or out-of-range origins.
- * Returns 0 on success or a negative errno value (-EINVAL, -EOVERFLOW, -ERANGE).
+ * Contract: kira_cg_validate_dirty_rect
+ *   requires:   surf != NULL, rect != NULL.
+ *   ensures:    zeroes *out_clamped (if non-NULL) on error; on 0, verifies non-zero
+ *               rect with origin inside surf and writes clamped rect to *out_clamped.
+ *   terminates: O(1)
+ *   effects:    writes *out_clamped (if non-NULL) only.
  */
 int kira_cg_validate_dirty_rect(const kira_cg_surface_t *surf,
                                 const kira_cg_rect_t *rect,
                                 kira_cg_rect_t *out_clamped);
 
 /*
- * Compute overflow-safe clipped source and destination rectangles plus row
- * byte count for blitting dirty_rect from src to (dst_x, dst_y) on dst.
- * Returns 0 on success or a negative errno value (-EINVAL, -EOVERFLOW, -ERANGE).
+ * Contract: kira_cg_compute_blit_bounds
+ *   requires:   src != NULL, dst != NULL, dirty != NULL.
+ *   ensures:    zeroes non-NULL outputs on error; on 0, computes overflow-safe
+ *               clipped source/destination rects and row_bytes for same-bpp blit.
+ *   terminates: O(1)
+ *   effects:    writes non-NULL out_src_rect, out_dst_rect, out_row_bytes only.
  */
 int kira_cg_compute_blit_bounds(const kira_cg_surface_t *src,
                                 const kira_cg_surface_t *dst,
@@ -233,10 +328,131 @@ int kira_cg_compute_blit_bounds(const kira_cg_surface_t *src,
                                 size_t *out_row_bytes);
 
 /*
- * Execute built-in self-test covering surface validation, touch translation,
- * view descriptor & frame pacing validation, @1x/@2x/@3x touch-frame batching,
- * and dirty-rect blitting bounds.
- * Returns 0 on pass, negative error code on failure.
+ * Contract: kira_uikit_resolve_display_metrics
+ *   requires:   out != NULL, width_px/height_px in [1..8192], scale_factor in {1,2,3},
+ *               dpi in [72..960].
+ *   ensures:    zeroes *out on error; on 0, converts point safe-area insets to pixels
+ *               without overflow and guarantees safe_rect_px has >= 1x1 extent.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_resolve_display_metrics(uint32_t width_px,
+                                       uint32_t height_px,
+                                       uint32_t scale_factor,
+                                       uint32_t dpi,
+                                       const kira_uikit_safe_area_t *safe_insets_pt,
+                                       kira_uikit_display_metrics_t *out);
+
+/*
+ * Contract: kira_uikit_transform_touch_safe
+ *   requires:   in != NULL, metrics != NULL, out != NULL.
+ *   ensures:    zeroes *out on error; on 0, scales touch by metrics->scale_factor
+ *               and clamps to safe_rect_px (if clamp_to_safe_area) or full surface.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_transform_touch_safe(const kira_uitouch_event_t *in,
+                                    const kira_uikit_display_metrics_t *metrics,
+                                    bool clamp_to_safe_area,
+                                    kira_wl_touch_msg_t *out);
+
+/*
+ * Contract: kira_uikit_lifecycle_transition
+ *   requires:   out_next != NULL; current and event are valid enum values.
+ *   ensures:    on 0, *out_next holds the valid successor lifecycle state;
+ *               returns -EINVAL on invalid args/enums, -EPERM on disallowed transition.
+ *   terminates: O(1)
+ *   effects:    writes *out_next only.
+ */
+int kira_uikit_lifecycle_transition(kira_uikit_lifecycle_state_t current,
+                                    kira_uikit_lifecycle_event_t event,
+                                    kira_uikit_lifecycle_state_t *out_next);
+
+/*
+ * Contract: kira_uikit_arena_init
+ *   requires:   arena != NULL; layer_cap > 0 || touch_cap > 0.
+ *   ensures:    zeroes *arena on error; on 0, backs layer and touch arrays via
+ *               kira_huge_alloc (2 MiB MADV_HUGEPAGE when >= 2 MiB or prefer_hugepage),
+ *               with no 4 MiB cap.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into arena->backing and initializes *arena.
+ */
+int kira_uikit_arena_init(kira_uikit_bridge_arena_t *arena,
+                          uint32_t layer_cap,
+                          uint32_t touch_cap,
+                          bool prefer_hugepage);
+
+/*
+ * Contract: kira_uikit_arena_destroy
+ *   requires:   none (safe on NULL or already-destroyed arena).
+ *   ensures:    releases backing via kira_huge_free and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    frees arena->backing and zeroes *arena.
+ */
+void kira_uikit_arena_destroy(kira_uikit_bridge_arena_t *arena);
+
+/*
+ * Contract: kira_uikit_arena_set_display
+ *   requires:   arena != NULL, metrics != NULL.
+ *   ensures:    validates metrics and stores display configuration in arena.
+ *   terminates: O(1)
+ *   effects:    updates arena->display and arena->display_configured on 0.
+ */
+int kira_uikit_arena_set_display(kira_uikit_bridge_arena_t *arena,
+                                 const kira_uikit_display_metrics_t *metrics);
+
+/*
+ * Contract: kira_uikit_arena_step_lifecycle
+ *   requires:   arena != NULL.
+ *   ensures:    advances arena->lifecycle_state via kira_uikit_lifecycle_transition;
+ *               flushes pending touch ring on transition out of ACTIVE/INACTIVE.
+ *   terminates: O(1)
+ *   effects:    updates arena->lifecycle_state and touch queue cursors on 0.
+ */
+int kira_uikit_arena_step_lifecycle(kira_uikit_bridge_arena_t *arena,
+                                    kira_uikit_lifecycle_event_t event);
+
+/*
+ * Contract: kira_uikit_arena_upsert_layer
+ *   requires:   arena != NULL, layer != NULL, layer->layer_id != 0.
+ *   ensures:    validates layer surface and view bounds; updates matching layer_id
+ *               or appends up to layer_cap (returns -ENOSPC if full).
+ *   terminates: O(layer_count)
+ *   effects:    writes into arena->layers and updates arena->layer_count.
+ */
+int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
+                                  const kira_uikit_layer_desc_t *layer);
+
+/*
+ * Contract: kira_uikit_arena_enqueue_touch
+ *   requires:   arena != NULL, ev != NULL.
+ *   ensures:    requires ACTIVE lifecycle state and configured display; transforms
+ *               and enqueues touch into arena->touch_ring (-ENOSPC if full).
+ *   terminates: O(1)
+ *   effects:    writes into arena->touch_ring or increments dropped_touches.
+ */
+int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
+                                   const kira_uitouch_event_t *ev,
+                                   bool clamp_to_safe_area);
+
+/*
+ * Contract: kira_uikit_arena_dequeue_touch
+ *   requires:   arena != NULL, out_msg != NULL.
+ *   ensures:    zeroes *out_msg and returns -EAGAIN if empty; otherwise pops FIFO
+ *               message into *out_msg and returns 0.
+ *   terminates: O(1)
+ *   effects:    writes *out_msg and advances arena->touch_head / touch_count.
+ */
+int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
+                                   kira_wl_touch_msg_t *out_msg);
+
+/*
+ * Contract: kira_ios_uikit_bridge_selftest
+ *   requires:   none.
+ *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
+ *               lifecycle FSM, and 2 MiB+ MADV_HUGEPAGE arena paths; returns 0 on pass.
+ *   terminates: bounded by fixed test vectors.
+ *   effects:    allocates and frees temporary test arenas; 0 B persistent side effects.
  */
 int kira_ios_uikit_bridge_selftest(void);
 

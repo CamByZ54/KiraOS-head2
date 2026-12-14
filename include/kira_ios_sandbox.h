@@ -5,13 +5,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 /*
  * KiraOS Clean-Room Darwin/iOS App Sandbox & DataClass Vault
  * Maps iOS entitlement keys into Landlock v5/v6 + UserNS + KiraPortalFD
  * capability bitmasks with strict deny-dominant intersection, kernel-atomic
  * openat2() container confinement, ambient FD scrubbing via close_range(),
- * and a 4-class fscrypt v2 BFU/AFU keybag state machine.
- * Pure C11, zero heap allocations, 0 B .bss, 0 B .data.
+ * 2 MiB MADV_HUGEPAGE rule/path arenas, and a 4-class fscrypt v2 BFU/AFU
+ * keybag state machine.
+ * Pure C11, 0 B .bss, 0 B .data, zero >= 64 KiB stack frames.
  */
 
 #ifdef __cplusplus
@@ -26,6 +29,8 @@ extern "C" {
 #define KIRA_IOS_SB_ERR_DENIED           -4
 #define KIRA_IOS_SB_ERR_NOT_GRANTED      -5
 #define KIRA_IOS_SB_ERR_UNSUPPORTED      -6
+#define KIRA_IOS_SB_ERR_NOMEM            -7
+#define KIRA_IOS_SB_ERR_FULL             -8
 
 /* DataClass Vault status / error codes */
 #define KIRA_IOS_VAULT_OK                 0
@@ -104,6 +109,10 @@ extern "C" {
 /* Maximum App Group dirfds bound to a single container ruleset */
 #define KIRA_IOS_MAX_APP_GROUPS           8U
 
+/* 2 MiB HugePage arena sizing and entry limits (no 4 MiB cap) */
+#define KIRA_IOS_ARENA_MIN_BYTES          KIRA_HUGEPAGE_SIZE
+#define KIRA_IOS_ARENA_TARGET_MAX         512U
+
 /* iOS Data Protection classes (Class A strictest .. Class D least strict) */
 typedef enum {
     KIRA_IOS_DP_CLASS_A = 1, /* NSFileProtectionComplete */
@@ -145,11 +154,54 @@ typedef struct {
     uint8_t  default_dp_class;
 } kira_ios_sandbox_policy_t;
 
+/* HugePage-backed sandbox rule & container path arena types */
+typedef enum {
+    KIRA_IOS_RULE_NONE       = 0,
+    KIRA_IOS_RULE_FS_PATH    = 1,
+    KIRA_IOS_RULE_APP_GROUP  = 2,
+    KIRA_IOS_RULE_KEYCHAIN   = 3,
+    KIRA_IOS_RULE_NET_PORT   = 4,
+    KIRA_IOS_RULE_PORTAL_CAP = 5
+} kira_ios_rule_kind_t;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t flags;
+    uint64_t allow_mask;
+    uint64_t deny_mask;
+    int32_t  dirfd;
+    uint8_t  dp_class;
+    uint8_t  reserved[3];
+    char     target[KIRA_IOS_ARENA_TARGET_MAX];
+} kira_ios_arena_rule_t;
+
+typedef struct {
+    uint32_t flags;
+    int32_t  dirfd;
+    char     root[KIRA_IOS_ARENA_TARGET_MAX];
+    char     subpath[KIRA_IOS_ARENA_TARGET_MAX];
+} kira_ios_arena_path_t;
+
+typedef struct {
+    kira_huge_buf_t        backing;
+    kira_ios_arena_rule_t *rules;
+    size_t                 rule_count;
+    size_t                 rule_capacity;
+    kira_ios_arena_path_t *paths;
+    size_t                 path_count;
+    size_t                 path_capacity;
+    uint64_t               arena_bytes;
+} kira_ios_sandbox_arena_t;
+
 /*
  * Initializes a strict fail-closed baseline iOS sandbox policy:
  * Landlock v6 IPC-scoped, full UserNS isolation (including UNSHARE_NET),
  * container-local read/exec baseline, Class C default data protection,
  * and zero network or device portal grants.
+ * requires:   policy != NULL.
+ * ensures:    *policy holds fail-closed defaults on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    writes *policy.
  */
 int kira_ios_sandbox_init_default(kira_ios_sandbox_policy_t *policy);
 
@@ -158,6 +210,10 @@ int kira_ios_sandbox_init_default(kira_ios_sandbox_policy_t *policy);
  * capability bitmasks. Unknown keys fail closed (KIRA_IOS_SB_ERR_UNKNOWN_KEY).
  * Attempting to disable com.apple.security.app-sandbox fails closed
  * (KIRA_IOS_SB_ERR_SANDBOX_REQUIRED).
+ * requires:   policy != NULL, key != NULL, key[0] != '\0'.
+ * ensures:    policy capability and deny/allow masks reflect entitlement or fail closed.
+ * terminates: O(|key|)
+ * effects:    mutates *policy.
  */
 int kira_ios_sandbox_apply_entitlement(kira_ios_sandbox_policy_t *policy,
                                        const char *key,
@@ -166,6 +222,10 @@ int kira_ios_sandbox_apply_entitlement(kira_ios_sandbox_policy_t *policy,
 /*
  * Applies a batch of iOS entitlement key-value entries to a policy atomically.
  * Stops and returns the first error encountered without mutating policy.
+ * requires:   policy != NULL, (count == 0 || entries != NULL).
+ * ensures:    all entries applied atomically on KIRA_IOS_SB_OK; *policy unchanged on error.
+ * terminates: O(count * max|key|)
+ * effects:    mutates *policy on success only.
  */
 int kira_ios_sandbox_apply_entitlements(kira_ios_sandbox_policy_t *policy,
                                         const kira_ios_entitlement_kv_t *entries,
@@ -173,20 +233,52 @@ int kira_ios_sandbox_apply_entitlements(kira_ios_sandbox_policy_t *policy,
 
 /*
  * Parses an Apple NSFileProtection* string into kira_ios_dp_class_t.
+ * requires:   protection_str != NULL, out_class != NULL, protection_str[0] != '\0'.
+ * ensures:    *out_class set to matching DP class on KIRA_IOS_SB_OK.
+ * terminates: O(|protection_str|)
+ * effects:    writes *out_class on success.
  */
 int kira_ios_sandbox_parse_dp_class(const char *protection_str,
                                     kira_ios_dp_class_t *out_class);
 
 /*
  * Applies com.apple.developer.default-data-protection value to policy.
+ * requires:   policy != NULL, protection_str != NULL.
+ * ensures:    policy->default_dp_class updated and DATA_PROTECTION flag set on KIRA_IOS_SB_OK.
+ * terminates: O(|protection_str|)
+ * effects:    mutates *policy on success.
  */
 int kira_ios_sandbox_apply_data_protection(kira_ios_sandbox_policy_t *policy,
                                            const char *protection_str);
 
 /*
  * Validates an iOS App Group identifier (group.<id> or <TEAMID>.group.<id>).
+ * requires:   none (NULL returns false).
+ * ensures:    returns true iff group_id conforms to App Group syntax with no traversal.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    none (pure).
  */
 bool kira_ios_sandbox_validate_app_group_id(const char *group_id);
+
+/*
+ * Validates an iOS Keychain Access Group identifier (<10-char-TeamID>.<id>),
+ * rejecting wildcards ('*', '?'), traversal segments, and control characters.
+ * requires:   none (NULL returns false).
+ * ensures:    returns true iff group_id is a concrete TeamID-prefixed Keychain group.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    none (pure).
+ */
+bool kira_ios_sandbox_validate_keychain_group_id(const char *group_id);
+
+/*
+ * Verifies internal consistency of a sandbox policy's entitlement flags,
+ * deny-dominant capability masks, Landlock ABI floor, and UserNS isolation.
+ * requires:   policy != NULL.
+ * ensures:    returns KIRA_IOS_SB_OK iff all fail-closed invariants hold.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+int kira_ios_sandbox_verify_policy(const kira_ios_sandbox_policy_t *policy);
 
 /*
  * Computes the strict deny-dominant intersection of two sandbox policies:
@@ -194,6 +286,10 @@ bool kira_ios_sandbox_validate_app_group_id(const char *group_id);
  *   - allow masks intersect and strip denies ((a.allow & b.allow) & ~out.deny)
  *   - restriction/isolation masks union (IPC scope, UserNS isolation, sandbox_enforced)
  *   - enforces KIRA_IOS_USERNS_UNSHARE_NET whenever all network rights are denied.
+ * requires:   a != NULL, b != NULL, out != NULL.
+ * ensures:    *out satisfies deny-dominant intersection and kira_ios_sandbox_verify_policy.
+ * terminates: O(1)
+ * effects:    writes *out.
  */
 int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
                                const kira_ios_sandbox_policy_t *b,
@@ -201,8 +297,11 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
 
 /*
  * Built-in self-test verifying entitlement mapping, deny-dominant intersection,
- * Landlock ABI mask degradation, and Data Protection class mapping.
- * Returns 0 on pass, negative on failure.
+ * Landlock ABI mask degradation, Keychain/App Group validation, and policy invariants.
+ * requires:   none.
+ * ensures:    returns 0 on pass, negative on failure.
+ * terminates: bounded finite test suite.
+ * effects:    stack-local tests only; no process-global mutation.
  */
 int kira_ios_sandbox_selftest(void);
 
@@ -213,10 +312,33 @@ int kira_ios_sandbox_selftest(void);
 #define KIRA_IOS_PRIV_ENT_PRIVATE_API    (1U << 2)
 #define KIRA_IOS_PRIV_ENT_NO_SANDBOX     (1U << 3)
 
+/*
+ * Guards a relative container subpath against traversal and reserved paths.
+ * requires:   rel_path != NULL (NULL returns KIRA_IOS_SB_ERR_ARGS).
+ * ensures:    returns KIRA_IOS_SB_OK iff subpath stays inside Documents/, Library/, or tmp/.
+ * terminates: O(min(|rel_path|, 4096))
+ * effects:    none (pure).
+ */
 int kira_ios_sandbox_guard_container_path(const char *rel_path);
+
+/*
+ * Guards privileged entitlements and release-build debug flags fail-closed.
+ * requires:   ent_key == NULL or ent_key[0] != '\0'.
+ * ensures:    returns KIRA_IOS_SB_ERR_DENIED if any forbidden/unknown entitlement is present.
+ * terminates: O(|ent_key|)
+ * effects:    none (pure).
+ */
 int kira_ios_sandbox_guard_entitlements(uint32_t priv_flags,
                                         bool is_release_build,
                                         const char *ent_key);
+
+/*
+ * Built-in self-test for container path and privileged entitlement guards.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative on failure.
+ * terminates: O(1)
+ * effects:    none.
+ */
 int kira_ios_sandbox_policy_selftest(void);
 
 /* ============================================================================
@@ -237,10 +359,28 @@ typedef struct kira_ios_container_policy {
 } kira_ios_container_policy_t;
 
 /*
+ * Canonicalizes a container or App Group root path:
+ *   - Rejects traversal, control bytes, percent-encoded bypasses, and empty segments
+ *   - Strips a single trailing '/' if present
+ *   - Normalizes /var/mobile/... to /private/var/mobile/...
+ *   - Verifies allowed base prefix and container/App Group ID syntax.
+ * requires:   raw_root != NULL, out_canon != NULL, out_cap > 0.
+ * ensures:    out_canon holds canonical NUL-terminated root on KIRA_IOS_SB_OK.
+ * terminates: O(min(|raw_root|, 4096))
+ * effects:    writes out_canon[0..out_cap-1].
+ */
+int kira_ios_container_canonicalize_root(const char *raw_root,
+                                         char *out_canon,
+                                         size_t out_cap);
+
+/*
  * Validates that rel_subpath is non-empty, relative (no leading '/'),
  * contains no '..' traversal segments or control bytes, and stays strictly
  * inside Documents/, Library/, or tmp/ under an allowed container_root.
- * Returns 0 on valid path, negative on rejection.
+ * requires:   container_root != NULL, rel_subpath != NULL.
+ * ensures:    returns KIRA_IOS_SB_OK iff container_root and rel_subpath are confined.
+ * terminates: O(min(|container_root| + |rel_subpath|, 8192))
+ * effects:    none (pure).
  */
 int kira_ios_container_validate_path(const char *container_root,
                                      const char *rel_subpath);
@@ -250,7 +390,10 @@ int kira_ios_container_validate_path(const char *container_root,
  *   - Enforces KIRA_IOS_CONTAINER_ENT_SANDBOX mandatory baseline
  *   - Unconditionally denies KIRA_IOS_CONTAINER_ENT_PRIVILEGED
  *   - Verifies requested_ent is a non-zero subset of pol->granted_ents.
- * Returns 0 if permitted, negative if denied.
+ * requires:   pol != NULL, requested_ent != 0.
+ * ensures:    returns KIRA_IOS_SB_OK iff permitted; negative error otherwise.
+ * terminates: O(1)
+ * effects:    none (read-only).
  */
 int kira_ios_container_check_entitlement(const kira_ios_container_policy_t *pol,
                                          uint32_t requested_ent);
@@ -258,7 +401,10 @@ int kira_ios_container_check_entitlement(const kira_ios_container_policy_t *pol,
 /*
  * Opens a pinned O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC handle to
  * container_root after verifying it is an allowed container directory.
- * Returns fd >= 0 on success, negative error code on failure.
+ * requires:   container_root != NULL.
+ * ensures:    returns dirfd >= 0 on success, negative error code on failure.
+ * terminates: O(min(|container_root|, 4096)) + open/fstat syscalls.
+ * effects:    opens a directory file descriptor on success.
  */
 int kira_ios_container_open_root_dirfd(const char *container_root);
 
@@ -266,7 +412,10 @@ int kira_ios_container_open_root_dirfd(const char *container_root);
  * Kernel-atomic container subpath open using openat2() with
  * RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS and
  * O_CLOEXEC | O_NOFOLLOW. Fails closed (-ENOSYS) if openat2 is unavailable.
- * Returns fd >= 0 on success, negative error code on failure.
+ * requires:   container_dirfd >= 0, rel_subpath != NULL.
+ * ensures:    returns fd >= 0 strictly beneath container_dirfd, or negative -errno.
+ * terminates: O(min(|rel_subpath|, 4096)) + fstat/openat2 syscalls.
+ * effects:    opens a file descriptor beneath container_dirfd on success.
  */
 int kira_ios_container_openat_confined(int container_dirfd,
                                        const char *rel_subpath,
@@ -275,19 +424,31 @@ int kira_ios_container_openat_confined(int container_dirfd,
 /*
  * Scrubs ambient file descriptors starting at first_fd using close_range().
  * When cloexec_only is true, sets CLOSE_RANGE_CLOEXEC; otherwise closes FDs.
- * Returns 0 on success, negative -errno on failure.
+ * requires:   none.
+ * ensures:    FDs >= first_fd are closed or marked CLOEXEC on KIRA_IOS_SB_OK.
+ * terminates: O(1) syscall.
+ * effects:    modifies process FD table via close_range().
  */
 int kira_ios_sandbox_scrub_fds(unsigned int first_fd, bool cloexec_only);
 
 /*
  * Probes the running kernel's Landlock ABI version via
- * LANDLOCK_CREATE_RULESET_VERSION. Returns ABI >= 1 or negative -errno.
+ * LANDLOCK_CREATE_RULESET_VERSION.
+ * requires:   none.
+ * ensures:    returns ABI >= 1 or negative -errno.
+ * terminates: O(1) syscall.
+ * effects:    none (kernel query).
  */
 int kira_ios_sandbox_probe_landlock_abi(void);
 
 /*
  * Computes ABI-degraded Landlock handled masks (FS, Net, IPC scope) for
  * kernel_abi (v1..v6+) without mutating process sandbox state.
+ * requires:   pol != NULL, kernel_abi > 0, out_fs_handled != NULL,
+ *             out_net_handled != NULL, out_scoped != NULL.
+ * ensures:    outputs populated for kernel_abi on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    writes *out_fs_handled, *out_net_handled, *out_scoped.
  */
 int kira_ios_sandbox_build_landlock_ruleset(const kira_ios_sandbox_policy_t *pol,
                                             uint32_t kernel_abi,
@@ -302,6 +463,11 @@ int kira_ios_sandbox_build_landlock_ruleset(const kira_ios_sandbox_policy_t *pol
  *      and verified app_group_dirfds[]
  *   3. Scrubs ambient FDs >= 3 via close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)
  *   4. Sets PR_SET_NO_NEW_PRIVS and calls landlock_restrict_self().
+ * requires:   pol != NULL, container_dirfd >= 0, group_count <= KIRA_IOS_MAX_APP_GROUPS,
+ *             (group_count == 0 || app_group_dirfds != NULL).
+ * ensures:    calling thread is Landlock-confined on KIRA_IOS_SB_OK.
+ * terminates: O(group_count) + bounded Landlock/prctl/close_range syscalls.
+ * effects:    restricts calling thread's Landlock/no_new_privs and FD CLOEXEC state.
  */
 int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
                                       int container_dirfd,
@@ -309,8 +475,88 @@ int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
                                       size_t group_count);
 
 /*
- * Built-in container path, openat2 confinement, entitlement matrix, and
- * DataClass Vault BFU/AFU FSM self-test. Returns 0 on PASS, negative on fail.
+ * Initializes a 2 MiB+ MADV_HUGEPAGE sandbox rule & container path arena
+ * via kira_huge_alloc() with no 4 MiB cap and zero >= 64 KiB stack frames.
+ * requires:   arena != NULL.
+ * ensures:    arena->backing holds >= max(min_bytes, 2 MiB) MADV_HUGEPAGE memory
+ *             partitioned into rules[] and paths[] on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    allocates hugepage-backed memory into *arena.
+ */
+int kira_ios_sandbox_arena_init(kira_ios_sandbox_arena_t *arena, size_t min_bytes);
+
+/*
+ * Scrubs sensitive rule/path entries and frees the HugePage arena.
+ * requires:   none (safe on NULL or already-destroyed arena).
+ * ensures:    arena->backing.ptr == NULL, rule_count == 0, path_count == 0.
+ * terminates: O(arena_bytes) for explicit_bzero + O(1) munmap/free.
+ * effects:    zeroes and releases arena backing memory.
+ */
+void kira_ios_sandbox_arena_destroy(kira_ios_sandbox_arena_t *arena);
+
+/*
+ * Appends a sandbox rule entry into the HugePage-backed rule table.
+ * requires:   arena != NULL, arena->rules != NULL, target != NULL.
+ * ensures:    rule appended with allow_mask & ~deny_mask on KIRA_IOS_SB_OK.
+ * terminates: O(min(|target|, KIRA_IOS_ARENA_TARGET_MAX))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_rule(kira_ios_sandbox_arena_t *arena,
+                                    kira_ios_rule_kind_t kind,
+                                    uint32_t flags,
+                                    uint64_t allow_mask,
+                                    uint64_t deny_mask,
+                                    int32_t dirfd,
+                                    kira_ios_dp_class_t dp_class,
+                                    const char *target);
+
+/*
+ * Canonicalizes container_root, validates rel_subpath, and records the
+ * confined path entry in the HugePage-backed container path set.
+ * requires:   arena != NULL, arena->paths != NULL, container_root != NULL.
+ * ensures:    canonicalized root and validated subpath stored on KIRA_IOS_SB_OK.
+ * terminates: O(min(|container_root| + |rel_subpath|, 4096))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_container_path(kira_ios_sandbox_arena_t *arena,
+                                              const char *container_root,
+                                              const char *rel_subpath,
+                                              uint32_t flags,
+                                              int32_t dirfd);
+
+/*
+ * Validates App Group entitlement grant, group_id syntax, and canonicalizes
+ * group_root, recording both a rule and path entry in the HugePage arena.
+ * requires:   arena != NULL, policy != NULL, group_id != NULL, group_root != NULL.
+ * ensures:    App Group entry recorded iff policy grants APP_GROUPS and syntax is valid.
+ * terminates: O(min(|group_id| + |group_root|, 4096))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_app_group(kira_ios_sandbox_arena_t *arena,
+                                         const kira_ios_sandbox_policy_t *policy,
+                                         const char *group_id,
+                                         const char *group_root,
+                                         int32_t dirfd);
+
+/*
+ * Validates Keychain Access Group entitlement grant and TeamID-prefixed group_id,
+ * recording a Keychain portal rule in the HugePage arena.
+ * requires:   arena != NULL, policy != NULL, group_id != NULL.
+ * ensures:    Keychain rule recorded iff policy grants KEYCHAIN_GROUPS and syntax is valid.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_keychain_group(kira_ios_sandbox_arena_t *arena,
+                                              const kira_ios_sandbox_policy_t *policy,
+                                              const char *group_id);
+
+/*
+ * Built-in container path, openat2 confinement, entitlement matrix,
+ * 2 MiB+ HugePage arena, and DataClass Vault BFU/AFU FSM self-test.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on PASS, negative on fail.
+ * terminates: bounded finite test suite.
+ * effects:    creates/removes temporary /tmp test dir and hugepage arena.
  */
 int kira_ios_container_selftest(void);
 
@@ -343,6 +589,10 @@ typedef struct {
 /*
  * Initializes a caller-owned 4-class keybag in KIRA_IOS_LOCK_BFU state
  * with only Class D active.
+ * requires:   kb != NULL.
+ * ensures:    *kb zeroed and initialized in BFU with Class D loaded on KIRA_IOS_VAULT_OK.
+ * terminates: O(1)
+ * effects:    writes *kb.
  */
 int kira_ios_vault_init(kira_ios_vault_keybag_t *kb,
                         bool tpm2_backed,
@@ -355,6 +605,10 @@ int kira_ios_vault_init(kira_ios_vault_keybag_t *kb,
  *   - Scrubs temporary stack key buffers via explicit_bzero() on every path
  *   - Returns KIRA_IOS_VAULT_ERR_FILES_BUSY fail-closed if Class A eviction
  *     reports FSCRYPT_KEY_REMOVAL_STATUS_FLAG_FILES_BUSY.
+ * requires:   kb != NULL.
+ * ensures:    state and slot keys updated atomically or fail closed without stale state.
+ * terminates: O(1)
+ * effects:    mutates *kb and kernel fscrypt keyring when fscrypt_v2_ready.
  */
 int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
                                          kira_ios_lock_state_t next_state,
@@ -364,7 +618,10 @@ int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
 
 /*
  * Evaluates the Apple Class A-D access matrix for the current lock state.
- * Returns KIRA_IOS_VAULT_OK if permitted, negative error code otherwise.
+ * requires:   kb != NULL.
+ * ensures:    returns KIRA_IOS_VAULT_OK iff access is permitted in kb->lock_state.
+ * terminates: O(1)
+ * effects:    none (read-only).
  */
 int kira_ios_vault_check_access(const kira_ios_vault_keybag_t *kb,
                                 kira_ios_dp_class_t dp_class,
@@ -375,6 +632,10 @@ int kira_ios_vault_check_access(const kira_ios_vault_keybag_t *kb,
  * Cryptographically shreds all 4 class key slots via explicit_bzero(),
  * evicts loaded kernel fscrypt keys if container_dirfd >= 0, and permanently
  * marks the keybag shredded (including Class D).
+ * requires:   kb != NULL.
+ * ensures:    all 4 key slots zeroed, kb->shredded == true, kb->lock_state == BFU.
+ * terminates: O(1)
+ * effects:    zeroes *kb and evicts kernel fscrypt keys when fscrypt_v2_ready.
  */
 int kira_ios_vault_shred_all(kira_ios_vault_keybag_t *kb, int container_dirfd);
 

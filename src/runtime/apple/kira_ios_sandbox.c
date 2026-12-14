@@ -21,14 +21,6 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
-
-/*
- * Contract: kira_ios_sandbox_module
- *   requires:   non-NULL iOS container/entitlement profile.
- *   ensures:    enforces fail-closed iOS seatbelt-to-Landlock/seccomp mapping.
- *   terminates: bounded by entitlement rule count.
- *   effects:    writes sandbox plan struct only.
- */
 #endif
 
 #define KIRA_IOS_CONTAINER_ENT_ALLOWED_MASK \
@@ -76,6 +68,13 @@ typedef struct __attribute__((packed)) {
     int32_t  parent_fd;
 } kira_ios_ll_path_beneath_attr_t;
 
+/*
+ * Synchronizes UserNS network namespace isolation with Landlock network allow mask.
+ * requires:   p != NULL.
+ * ensures:    KIRA_IOS_USERNS_UNSHARE_NET is set iff p->landlock_net_allow == 0.
+ * terminates: O(1)
+ * effects:    mutates p->userns_isolation.
+ */
 static void sync_net_namespace(kira_ios_sandbox_policy_t *p) {
     if (p->landlock_net_allow == 0ULL) {
         p->userns_isolation |= KIRA_IOS_USERNS_UNSHARE_NET;
@@ -84,6 +83,13 @@ static void sync_net_namespace(kira_ios_sandbox_policy_t *p) {
     }
 }
 
+/*
+ * Contract: kira_ios_sandbox_init_default
+ * requires:   policy != NULL.
+ * ensures:    *policy holds fail-closed defaults on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    writes *policy.
+ */
 int kira_ios_sandbox_init_default(kira_ios_sandbox_policy_t *policy) {
     if (!policy) {
         return KIRA_IOS_SB_ERR_ARGS;
@@ -107,6 +113,13 @@ int kira_ios_sandbox_init_default(kira_ios_sandbox_policy_t *policy) {
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_parse_dp_class
+ * requires:   protection_str != NULL, out_class != NULL, protection_str[0] != '\0'.
+ * ensures:    *out_class set to matching DP class on KIRA_IOS_SB_OK.
+ * terminates: O(|protection_str|)
+ * effects:    writes *out_class on success.
+ */
 int kira_ios_sandbox_parse_dp_class(const char *protection_str,
                                     kira_ios_dp_class_t *out_class) {
     if (!protection_str || !out_class || protection_str[0] == '\0') {
@@ -131,6 +144,13 @@ int kira_ios_sandbox_parse_dp_class(const char *protection_str,
     return KIRA_IOS_SB_ERR_UNKNOWN_KEY;
 }
 
+/*
+ * Contract: kira_ios_sandbox_apply_data_protection
+ * requires:   policy != NULL, protection_str != NULL.
+ * ensures:    policy->default_dp_class updated and DATA_PROTECTION flag set on KIRA_IOS_SB_OK.
+ * terminates: O(|protection_str|)
+ * effects:    mutates *policy on success.
+ */
 int kira_ios_sandbox_apply_data_protection(kira_ios_sandbox_policy_t *policy,
                                            const char *protection_str) {
     kira_ios_dp_class_t cls = KIRA_IOS_DP_CLASS_C;
@@ -138,6 +158,9 @@ int kira_ios_sandbox_apply_data_protection(kira_ios_sandbox_policy_t *policy,
 
     if (!policy || !protection_str) {
         return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (!policy->sandbox_enforced) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
     }
     rc = kira_ios_sandbox_parse_dp_class(protection_str, &cls);
     if (rc != KIRA_IOS_SB_OK) {
@@ -148,6 +171,13 @@ int kira_ios_sandbox_apply_data_protection(kira_ios_sandbox_policy_t *policy,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_validate_app_group_id
+ * requires:   none (NULL returns false).
+ * ensures:    returns true iff group_id conforms to App Group syntax with no traversal.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    none (pure).
+ */
 bool kira_ios_sandbox_validate_app_group_id(const char *group_id) {
     size_t len = 0u;
     const char *group_part = NULL;
@@ -200,6 +230,67 @@ bool kira_ios_sandbox_validate_app_group_id(const char *group_id) {
     return (group_part != NULL && group_part[0] != '\0' && group_part[0] != '.');
 }
 
+/*
+ * Contract: kira_ios_sandbox_validate_keychain_group_id
+ * requires:   none (NULL returns false).
+ * ensures:    returns true iff group_id is a concrete TeamID-prefixed Keychain group.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    none (pure).
+ */
+bool kira_ios_sandbox_validate_keychain_group_id(const char *group_id) {
+    size_t len = 0u;
+    const char *dot = NULL;
+    const char *id_part = NULL;
+
+    if (!group_id || group_id[0] == '\0') {
+        return false;
+    }
+
+    for (; group_id[len] != '\0'; len++) {
+        unsigned char c = (unsigned char)group_id[len];
+        if (len >= 128u) {
+            return false;
+        }
+        /* Reject wildcards ('*', '?'), slashes, percent, and control bytes */
+        bool ok = (c >= 'A' && c <= 'Z') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '-' || c == '_';
+        if (!ok) {
+            return false;
+        }
+        if (c == '.' && group_id[len + 1u] == '.') {
+            return false;
+        }
+    }
+
+    if (len < 12u || group_id[len - 1u] == '.') {
+        return false;
+    }
+
+    /* Require concrete 10-character uppercase alphanumeric TeamID prefix */
+    dot = strchr(group_id, '.');
+    if (!dot || (size_t)(dot - group_id) != 10u) {
+        return false;
+    }
+    for (size_t i = 0u; i < 10u; i++) {
+        unsigned char c = (unsigned char)group_id[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) {
+            return false;
+        }
+    }
+
+    id_part = dot + 1;
+    return (id_part[0] != '\0' && id_part[0] != '.');
+}
+
+/*
+ * Contract: kira_ios_sandbox_apply_entitlement
+ * requires:   policy != NULL, key != NULL, key[0] != '\0'.
+ * ensures:    policy capability and deny/allow masks reflect entitlement or fail closed.
+ * terminates: O(|key|)
+ * effects:    mutates *policy.
+ */
 int kira_ios_sandbox_apply_entitlement(kira_ios_sandbox_policy_t *policy,
                                        const char *key,
                                        bool granted) {
@@ -218,6 +309,11 @@ int kira_ios_sandbox_apply_entitlement(kira_ios_sandbox_policy_t *policy,
             return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
         }
         return KIRA_IOS_SB_OK;
+    }
+
+    /* Fail closed if App Sandbox baseline has not been established */
+    if (!policy->sandbox_enforced) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
     }
 
     if (strcmp(key, "com.apple.security.network.client") == 0) {
@@ -357,6 +453,13 @@ int kira_ios_sandbox_apply_entitlement(kira_ios_sandbox_policy_t *policy,
     return KIRA_IOS_SB_ERR_UNKNOWN_KEY;
 }
 
+/*
+ * Contract: kira_ios_sandbox_apply_entitlements
+ * requires:   policy != NULL, (count == 0 || entries != NULL).
+ * ensures:    all entries applied atomically on KIRA_IOS_SB_OK; *policy unchanged on error.
+ * terminates: O(count * max|key|)
+ * effects:    mutates *policy on success only.
+ */
 int kira_ios_sandbox_apply_entitlements(kira_ios_sandbox_policy_t *policy,
                                         const kira_ios_entitlement_kv_t *entries,
                                         size_t count) {
@@ -379,6 +482,94 @@ int kira_ios_sandbox_apply_entitlements(kira_ios_sandbox_policy_t *policy,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_verify_policy
+ * requires:   policy != NULL.
+ * ensures:    returns KIRA_IOS_SB_OK iff all fail-closed invariants hold.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+int kira_ios_sandbox_verify_policy(const kira_ios_sandbox_policy_t *policy) {
+    if (!policy) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (!policy->sandbox_enforced ||
+        (policy->entitlement_flags & KIRA_IOS_ENT_APP_SANDBOX) == 0U) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+    if (policy->landlock_abi_version < KIRA_IOS_LANDLOCK_ABI_V5) {
+        return KIRA_IOS_SB_ERR_UNSUPPORTED;
+    }
+    if ((policy->landlock_fs_allow & policy->landlock_fs_deny) != 0ULL ||
+        (policy->landlock_net_allow & policy->landlock_net_deny) != 0ULL ||
+        (policy->portal_cap_allow & policy->portal_cap_deny) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if ((policy->landlock_ipc_scope & KIRA_IOS_LL_SCOPE_V6_MASK) != KIRA_IOS_LL_SCOPE_V6_MASK ||
+        (policy->userns_isolation & KIRA_IOS_USERNS_BASE_ISOLATION) != KIRA_IOS_USERNS_BASE_ISOLATION) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (policy->landlock_net_allow == 0ULL &&
+        (policy->userns_isolation & KIRA_IOS_USERNS_UNSHARE_NET) == 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    /* Bidirectional entitlement-to-capability bitmask enforcement */
+    bool ent_nc = (policy->entitlement_flags & KIRA_IOS_ENT_NET_CLIENT) != 0U;
+    bool cap_nc = (policy->portal_cap_allow & KIRA_IOS_PORTAL_NET_CLIENT) != 0U &&
+                  (policy->landlock_net_allow & KIRA_IOS_LL_NET_CONNECT_TCP) != 0ULL;
+    if (ent_nc != cap_nc) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    bool ent_ns = (policy->entitlement_flags & KIRA_IOS_ENT_NET_SERVER) != 0U;
+    bool cap_ns = (policy->portal_cap_allow & KIRA_IOS_PORTAL_NET_SERVER) != 0U &&
+                  (policy->landlock_net_allow & KIRA_IOS_LL_NET_BIND_TCP) != 0ULL;
+    if (ent_ns != cap_ns) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (((policy->entitlement_flags & KIRA_IOS_ENT_DEVICE_CAMERA) != 0U) !=
+        ((policy->portal_cap_allow & KIRA_IOS_PORTAL_CAMERA_FD) != 0U)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (((policy->entitlement_flags & KIRA_IOS_ENT_DEVICE_MICROPHONE) != 0U) !=
+        ((policy->portal_cap_allow & KIRA_IOS_PORTAL_MIC_FD) != 0U)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (((policy->entitlement_flags & KIRA_IOS_ENT_FILES_USER_RO) != 0U) !=
+        ((policy->portal_cap_allow & KIRA_IOS_PORTAL_FILES_RO_FD) != 0U)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    bool ent_kc = (policy->entitlement_flags & KIRA_IOS_ENT_KEYCHAIN_GROUPS) != 0U;
+    bool cap_kc = (policy->portal_cap_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0U;
+    if (ent_kc != cap_kc || (ent_kc && policy->keychain_group_count == 0U)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    bool ent_ag = (policy->entitlement_flags & KIRA_IOS_ENT_APP_GROUPS) != 0U;
+    bool cap_ag = (policy->portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) != 0U;
+    if (ent_ag != cap_ag ||
+        (ent_ag && (policy->app_group_count == 0U || policy->app_group_count > KIRA_IOS_MAX_APP_GROUPS))) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (policy->default_dp_class < (uint8_t)KIRA_IOS_DP_CLASS_A ||
+        policy->default_dp_class > (uint8_t)KIRA_IOS_DP_CLASS_D) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_intersect
+ * requires:   a != NULL, b != NULL, out != NULL.
+ * ensures:    *out satisfies deny-dominant intersection and kira_ios_sandbox_verify_policy.
+ * terminates: O(1)
+ * effects:    writes *out.
+ */
 int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
                                const kira_ios_sandbox_policy_t *b,
                                kira_ios_sandbox_policy_t *out) {
@@ -423,10 +614,14 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
     if ((res.portal_cap_allow & KIRA_IOS_PORTAL_NET_CLIENT) == 0U ||
         (res.landlock_net_allow & KIRA_IOS_LL_NET_CONNECT_TCP) == 0ULL) {
         res.entitlement_flags &= ~KIRA_IOS_ENT_NET_CLIENT;
+        res.portal_cap_allow  &= ~KIRA_IOS_PORTAL_NET_CLIENT;
+        res.landlock_net_allow &= ~KIRA_IOS_LL_NET_CONNECT_TCP;
     }
     if ((res.portal_cap_allow & KIRA_IOS_PORTAL_NET_SERVER) == 0U ||
         (res.landlock_net_allow & KIRA_IOS_LL_NET_BIND_TCP) == 0ULL) {
         res.entitlement_flags &= ~KIRA_IOS_ENT_NET_SERVER;
+        res.portal_cap_allow  &= ~KIRA_IOS_PORTAL_NET_SERVER;
+        res.landlock_net_allow &= ~KIRA_IOS_LL_NET_BIND_TCP;
     }
     if ((res.portal_cap_allow & KIRA_IOS_PORTAL_CAMERA_FD) == 0U) {
         res.entitlement_flags &= ~KIRA_IOS_ENT_DEVICE_CAMERA;
@@ -444,6 +639,10 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
         res.keychain_group_count = (a->keychain_group_count < b->keychain_group_count)
                                        ? a->keychain_group_count
                                        : b->keychain_group_count;
+        if (res.keychain_group_count == 0U) {
+            res.entitlement_flags &= ~KIRA_IOS_ENT_KEYCHAIN_GROUPS;
+            res.portal_cap_allow  &= ~KIRA_IOS_PORTAL_KEYCHAIN_FD;
+        }
     }
     if ((res.portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) == 0U) {
         res.entitlement_flags &= ~KIRA_IOS_ENT_APP_GROUPS;
@@ -452,6 +651,10 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
         res.app_group_count = (a->app_group_count < b->app_group_count)
                                   ? a->app_group_count
                                   : b->app_group_count;
+        if (res.app_group_count == 0U) {
+            res.entitlement_flags &= ~KIRA_IOS_ENT_APP_GROUPS;
+            res.portal_cap_allow  &= ~KIRA_IOS_PORTAL_APP_GROUPS_FD;
+        }
     }
 
     /* Stricter Data Protection class dominates (Class A=1 < Class D=4) */
@@ -469,10 +672,18 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_selftest
+ * requires:   none.
+ * ensures:    returns 0 on pass, negative on failure.
+ * terminates: bounded finite test suite.
+ * effects:    stack-local tests only; no process-global mutation.
+ */
 int kira_ios_sandbox_selftest(void) {
     kira_ios_sandbox_policy_t app_req;
     kira_ios_sandbox_policy_t host_cap;
     kira_ios_sandbox_policy_t eff;
+    kira_ios_sandbox_policy_t uninit_pol;
     kira_ios_dp_class_t dp = KIRA_IOS_DP_CLASS_D;
     uint64_t fs_h = 0ULL;
     uint64_t net_h = 0ULL;
@@ -502,7 +713,10 @@ int kira_ios_sandbox_selftest(void) {
         return -3;
     }
 
-    if (kira_ios_sandbox_intersect(&app_req, &host_cap, &eff) != KIRA_IOS_SB_OK) {
+    if (kira_ios_sandbox_intersect(&app_req, &host_cap, &eff) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_verify_policy(&app_req) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_verify_policy(&host_cap) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_verify_policy(&eff) != KIRA_IOS_SB_OK) {
         return -4;
     }
 
@@ -520,12 +734,16 @@ int kira_ios_sandbox_selftest(void) {
         return -7;
     }
 
-    /* Disabling app-sandbox and unknown keys must fail closed */
+    /* Disabling app-sandbox, unknown keys, and uninitialized sandbox must fail closed */
     if (kira_ios_sandbox_apply_entitlement(&eff, "com.apple.security.app-sandbox", false) != KIRA_IOS_SB_ERR_SANDBOX_REQUIRED) {
         return -8;
     }
     if (kira_ios_sandbox_apply_entitlement(&eff, "com.apple.private.unlisted", true) != KIRA_IOS_SB_ERR_UNKNOWN_KEY) {
         return -9;
+    }
+    memset(&uninit_pol, 0, sizeof(uninit_pol));
+    if (kira_ios_sandbox_apply_entitlement(&uninit_pol, "com.apple.security.network.client", true) != KIRA_IOS_SB_ERR_SANDBOX_REQUIRED) {
+        return -16;
     }
 
     /* Batch apply must be atomic on error (no partial privilege grant) */
@@ -542,7 +760,7 @@ int kira_ios_sandbox_selftest(void) {
         return -11;
     }
 
-    /* Data Protection parser and App Group ID validation */
+    /* Data Protection parser, App Group ID, and Keychain Group ID validation */
     if (kira_ios_sandbox_parse_dp_class("NSFileProtectionCompleteUnlessOpen", &dp) != KIRA_IOS_SB_OK ||
         dp != KIRA_IOS_DP_CLASS_B ||
         kira_ios_sandbox_parse_dp_class("NSFileProtectionInvalid", &dp) != KIRA_IOS_SB_ERR_UNKNOWN_KEY) {
@@ -553,6 +771,20 @@ int kira_ios_sandbox_selftest(void) {
         kira_ios_sandbox_validate_app_group_id("group..escape") ||
         kira_ios_sandbox_validate_app_group_id("badprefix.com.kira")) {
         return -13;
+    }
+    if (!kira_ios_sandbox_validate_keychain_group_id("AB12CD34EF.com.kira.keychain") ||
+        kira_ios_sandbox_validate_keychain_group_id("AB12CD34EF.*") ||
+        kira_ios_sandbox_validate_keychain_group_id("com.kira.keychain") ||
+        kira_ios_sandbox_validate_keychain_group_id("AB12CD34EF..escape") ||
+        kira_ios_sandbox_validate_keychain_group_id(NULL)) {
+        return -17;
+    }
+
+    /* Policy verifier must reject tampered capability/entitlement mismatches */
+    kira_ios_sandbox_policy_t tampered = eff;
+    tampered.entitlement_flags |= KIRA_IOS_ENT_DEVICE_CAMERA;
+    if (kira_ios_sandbox_verify_policy(&tampered) == KIRA_IOS_SB_OK) {
+        return -18;
     }
 
     /* Landlock ABI v5/v6 mask degradation checks */
@@ -576,6 +808,13 @@ int kira_ios_sandbox_selftest(void) {
  * iOS App Container & App Group Boundary Hardening
  * ============================================================================ */
 
+/*
+ * Converts an ASCII uppercase character to lowercase.
+ * requires:   none.
+ * ensures:    returns lowercase ASCII equivalent if c in ['A'..'Z'], else c.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static unsigned char ios_ascii_tolower(unsigned char c) {
     if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
         return (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'));
@@ -583,6 +822,13 @@ static unsigned char ios_ascii_tolower(unsigned char c) {
     return c;
 }
 
+/*
+ * Case-insensitive equality check between a segment slice and a string literal.
+ * requires:   seg != NULL, lit != NULL.
+ * ensures:    returns true iff seg[0..seg_len) matches lit[0..lit_len) ignoring ASCII case.
+ * terminates: O(lit_len)
+ * effects:    none (pure).
+ */
 static bool ios_segment_eq_ci(const char *seg, size_t seg_len,
                               const char *lit, size_t lit_len) {
     if (seg_len != lit_len) {
@@ -597,6 +843,14 @@ static bool ios_segment_eq_ci(const char *seg, size_t seg_len,
     return true;
 }
 
+/*
+ * Scans a path for control bytes, traversal segments ('.', '..'), empty segments,
+ * backslashes, and percent-encoded NUL/dot/slash bypasses (%00, %2e, %2f, %5c).
+ * requires:   path != NULL.
+ * ensures:    returns 0 and sets *out_len (if non-NULL) iff path is free of traversal/ctrl.
+ * terminates: O(min(|path|, 4096))
+ * effects:    writes *out_len if non-NULL.
+ */
 static int ios_path_has_ctrl_or_traversal(const char *path,
                                           bool reject_empty_segs,
                                           size_t *out_len) {
@@ -625,9 +879,15 @@ static int ios_path_has_ctrl_or_traversal(const char *path,
         } else if (c < 0x20u || c == 0x7fu || c == '\\') {
             return -1;
         } else if (c == '%' && (i + 2u) < 4096u &&
-                   path[i + 1u] == '0' && path[i + 2u] == '0') {
-            /* Block percent-encoded NUL byte injection */
-            return -1;
+                   path[i + 1u] != '\0' && path[i + 2u] != '\0') {
+            unsigned char h1 = ios_ascii_tolower((unsigned char)path[i + 1u]);
+            unsigned char h2 = ios_ascii_tolower((unsigned char)path[i + 2u]);
+            if ((h1 == '0' && h2 == '0') ||
+                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c')) {
+                /* Block percent-encoded NUL, '.', '/', and '\\' bypasses */
+                return -1;
+            }
         }
     }
 
@@ -637,6 +897,14 @@ static int ios_path_has_ctrl_or_traversal(const char *path,
     return 0;
 }
 
+/*
+ * Validates a single container identifier segment (ASCII alphanumeric start,
+ * no '..', max 255 chars).
+ * requires:   id != NULL.
+ * ensures:    returns true iff id[0..len) is a safe single container identifier.
+ * terminates: O(min(len, 255))
+ * effects:    none (pure).
+ */
 static bool ios_is_valid_container_id(const char *id, size_t len) {
     if (len == 0u || len > 255u) {
         return false;
@@ -664,29 +932,53 @@ static bool ios_is_valid_container_id(const char *id, size_t len) {
     return true;
 }
 
+/*
+ * Checks whether container_root matches an allowed iOS container or App Group base
+ * with a single valid container/group identifier segment.
+ * requires:   container_root != NULL.
+ * ensures:    returns true iff container_root is confined to an allowed root prefix.
+ * terminates: O(min(root_len, 255))
+ * effects:    none (pure).
+ */
 static bool ios_is_allowed_container_root(const char *container_root, size_t root_len) {
     static const struct {
         char   prefix[49];
         size_t len;
+        bool   is_app_group;
     } allowed_bases[] = {
-        { "/var/mobile/Containers/Data/Application/",         40u },
-        { "/private/var/mobile/Containers/Data/Application/", 48u },
-        { "/var/mobile/Containers/Shared/AppGroup/",          39u },
-        { "/private/var/mobile/Containers/Shared/AppGroup/",  47u },
-        { "/var/kira/ios/containers/",                        25u },
-        { "/var/kira/ios/app-groups/",                        25u },
+        { "/var/mobile/Containers/Data/Application/",         40u, false },
+        { "/private/var/mobile/Containers/Data/Application/", 48u, false },
+        { "/var/mobile/Containers/Shared/AppGroup/",          39u, true  },
+        { "/private/var/mobile/Containers/Shared/AppGroup/",  47u, true  },
+        { "/var/kira/ios/containers/",                        25u, false },
+        { "/var/kira/ios/app-groups/",                        25u, true  },
     };
 
     for (size_t i = 0u; i < (sizeof(allowed_bases) / sizeof(allowed_bases[0])); i++) {
         size_t plen = allowed_bases[i].len;
         if (root_len > plen && memcmp(container_root, allowed_bases[i].prefix, plen) == 0) {
-            /* Enforce a single strict container/app-group identifier segment (no cross-app escape) */
-            return ios_is_valid_container_id(container_root + plen, root_len - plen);
+            const char *id = container_root + plen;
+            size_t id_len = root_len - plen;
+            if (!ios_is_valid_container_id(id, id_len)) {
+                return false;
+            }
+            if (allowed_bases[i].is_app_group) {
+                return kira_ios_sandbox_validate_app_group_id(id);
+            }
+            return true;
         }
     }
     return false;
 }
 
+/*
+ * Validates that rel_subpath is a safe relative path strictly inside
+ * Documents/, Library/ (excluding Keychains), or tmp/.
+ * requires:   none (NULL returns KIRA_IOS_SB_ERR_ARGS).
+ * ensures:    returns KIRA_IOS_SB_OK and sets *out_len (if non-NULL) iff confined.
+ * terminates: O(min(|rel_subpath|, 4096))
+ * effects:    writes *out_len if non-NULL.
+ */
 static int ios_validate_rel_subpath(const char *rel_subpath, size_t *out_len) {
     size_t rel_len = 0u;
     size_t prefix_len = 0u;
@@ -733,6 +1025,83 @@ static int ios_validate_rel_subpath(const char *rel_subpath, size_t *out_len) {
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_container_canonicalize_root
+ * requires:   raw_root != NULL, out_canon != NULL, out_cap > 0.
+ * ensures:    out_canon holds canonical NUL-terminated root on KIRA_IOS_SB_OK.
+ * terminates: O(min(|raw_root|, 4096))
+ * effects:    writes out_canon[0..out_cap-1].
+ */
+int kira_ios_container_canonicalize_root(const char *raw_root,
+                                         char *out_canon,
+                                         size_t out_cap) {
+    size_t tail_len = 0u;
+    size_t raw_len = 0u;
+    bool has_trailing_slash = false;
+    bool prepend_private = false;
+    size_t total_len = 0u;
+
+    if (!raw_root || !out_canon || out_cap == 0u || raw_root[0] != '/') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    raw_len = strnlen(raw_root, 4096u);
+    if (raw_len <= 1u || raw_len >= 4096u) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (raw_root[raw_len - 1u] == '/') {
+        has_trailing_slash = true;
+        raw_len--;
+    }
+    if (raw_len <= 1u) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    /* Validate segments without allowing trailing or repeated slashes */
+    if (ios_path_has_ctrl_or_traversal(raw_root + 1u, !has_trailing_slash, &tail_len) != 0) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (has_trailing_slash) {
+        /* Re-verify there are no empty internal segments when trailing slash was stripped */
+        for (size_t i = 0u; i + 1u < raw_len; i++) {
+            if (raw_root[i] == '/' && raw_root[i + 1u] == '/') {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+        }
+    }
+
+    if (strncmp(raw_root, "/var/mobile/", 12u) == 0) {
+        prepend_private = true;
+    }
+
+    total_len = raw_len + (prepend_private ? 8u : 0u);
+    if (total_len + 1u > out_cap) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    if (prepend_private) {
+        memcpy(out_canon, "/private", 8u);
+        memcpy(out_canon + 8u, raw_root, raw_len);
+    } else {
+        memcpy(out_canon, raw_root, raw_len);
+    }
+    out_canon[total_len] = '\0';
+
+    if (!ios_is_allowed_container_root(out_canon, total_len)) {
+        out_canon[0] = '\0';
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_container_validate_path
+ * requires:   container_root != NULL, rel_subpath != NULL.
+ * ensures:    returns KIRA_IOS_SB_OK iff container_root and rel_subpath are confined.
+ * terminates: O(min(|container_root| + |rel_subpath|, 8192))
+ * effects:    none (pure).
+ */
 int kira_ios_container_validate_path(const char *container_root,
                                      const char *rel_subpath) {
     size_t root_tail_len = 0u;
@@ -768,6 +1137,13 @@ int kira_ios_container_validate_path(const char *container_root,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_container_check_entitlement
+ * requires:   pol != NULL, requested_ent != 0.
+ * ensures:    returns KIRA_IOS_SB_OK iff permitted; negative error otherwise.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
 int kira_ios_container_check_entitlement(const kira_ios_container_policy_t *pol,
                                          uint32_t requested_ent) {
     uint32_t effective_granted;
@@ -800,6 +1176,13 @@ int kira_ios_container_check_entitlement(const kira_ios_container_policy_t *pol,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Verifies via fstat() that fd refers to a directory.
+ * requires:   none (fd < 0 returns false).
+ * ensures:    returns true iff fstat(fd) succeeds and S_ISDIR(st.st_mode).
+ * terminates: O(1) syscall.
+ * effects:    none (kernel stat query).
+ */
 static bool ios_fd_is_directory(int fd) {
     struct stat st;
     if (fd < 0) {
@@ -811,6 +1194,13 @@ static bool ios_fd_is_directory(int fd) {
     return S_ISDIR(st.st_mode);
 }
 
+/*
+ * Contract: kira_ios_container_open_root_dirfd
+ * requires:   container_root != NULL.
+ * ensures:    returns dirfd >= 0 on success, negative error code on failure.
+ * terminates: O(min(|container_root|, 4096)) + open/fstat syscalls.
+ * effects:    opens a directory file descriptor on success.
+ */
 int kira_ios_container_open_root_dirfd(const char *container_root) {
     size_t root_tail_len = 0u;
     size_t root_len = 0u;
@@ -839,10 +1229,20 @@ int kira_ios_container_open_root_dirfd(const char *container_root) {
     return fd;
 }
 
+/*
+ * Contract: kira_ios_container_openat_confined
+ * requires:   container_dirfd >= 0, rel_subpath != NULL.
+ * ensures:    returns fd >= 0 strictly beneath container_dirfd, or negative -errno.
+ * terminates: O(min(|rel_subpath|, 4096)) + fstat/openat2 syscalls.
+ * effects:    opens a file descriptor beneath container_dirfd on success.
+ */
 int kira_ios_container_openat_confined(int container_dirfd,
                                        const char *rel_subpath,
                                        int flags) {
     if (container_dirfd < 0 || ios_validate_rel_subpath(rel_subpath, NULL) != KIRA_IOS_SB_OK) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if ((flags & O_PATH) != 0 || ((flags & O_DIRECTORY) != 0 && (flags & O_CREAT) != 0)) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
     if (!ios_fd_is_directory(container_dirfd)) {
@@ -877,6 +1277,13 @@ int kira_ios_container_openat_confined(int container_dirfd,
 #endif
 }
 
+/*
+ * Contract: kira_ios_sandbox_scrub_fds
+ * requires:   none.
+ * ensures:    FDs >= first_fd are closed or marked CLOEXEC on KIRA_IOS_SB_OK.
+ * terminates: O(1) syscall.
+ * effects:    modifies process FD table via close_range().
+ */
 int kira_ios_sandbox_scrub_fds(unsigned int first_fd, bool cloexec_only) {
 #if defined(__linux__) && defined(SYS_close_range)
     unsigned int flags = cloexec_only ? CLOSE_RANGE_CLOEXEC : 0U;
@@ -893,6 +1300,13 @@ int kira_ios_sandbox_scrub_fds(unsigned int first_fd, bool cloexec_only) {
 #endif
 }
 
+/*
+ * Contract: kira_ios_sandbox_probe_landlock_abi
+ * requires:   none.
+ * ensures:    returns ABI >= 1 or negative -errno.
+ * terminates: O(1) syscall.
+ * effects:    none (kernel query).
+ */
 int kira_ios_sandbox_probe_landlock_abi(void) {
 #if defined(__linux__) && defined(SYS_landlock_create_ruleset)
     long abi = syscall(SYS_landlock_create_ruleset,
@@ -909,6 +1323,14 @@ int kira_ios_sandbox_probe_landlock_abi(void) {
 #endif
 }
 
+/*
+ * Contract: kira_ios_sandbox_build_landlock_ruleset
+ * requires:   pol != NULL, kernel_abi > 0, out_fs_handled != NULL,
+ *             out_net_handled != NULL, out_scoped != NULL.
+ * ensures:    outputs populated for kernel_abi on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    writes *out_fs_handled, *out_net_handled, *out_scoped.
+ */
 int kira_ios_sandbox_build_landlock_ruleset(const kira_ios_sandbox_policy_t *pol,
                                             uint32_t kernel_abi,
                                             uint64_t *out_fs_handled,
@@ -950,6 +1372,14 @@ int kira_ios_sandbox_build_landlock_ruleset(const kira_ios_sandbox_policy_t *pol
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_enforce_landlock
+ * requires:   pol != NULL, container_dirfd >= 0, group_count <= KIRA_IOS_MAX_APP_GROUPS,
+ *             (group_count == 0 || app_group_dirfds != NULL).
+ * ensures:    calling thread is Landlock-confined on KIRA_IOS_SB_OK.
+ * terminates: O(group_count) + bounded Landlock/prctl/close_range syscalls.
+ * effects:    restricts calling thread's Landlock/no_new_privs and FD CLOEXEC state.
+ */
 int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
                                       int container_dirfd,
                                       const int *app_group_dirfds,
@@ -1066,9 +1496,279 @@ int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
 }
 
 /* ============================================================================
+ * 2 MiB+ MADV_HUGEPAGE Sandbox Rule & Container Path Set Arena
+ * ============================================================================ */
+
+/*
+ * Contract: kira_ios_sandbox_arena_init
+ * requires:   arena != NULL.
+ * ensures:    arena->backing holds >= max(min_bytes, 2 MiB) MADV_HUGEPAGE memory
+ *             partitioned into rules[] and paths[] on KIRA_IOS_SB_OK.
+ * terminates: O(1)
+ * effects:    allocates hugepage-backed memory into *arena.
+ */
+int kira_ios_sandbox_arena_init(kira_ios_sandbox_arena_t *arena, size_t min_bytes) {
+    size_t req_bytes;
+    size_t half_bytes;
+    uintptr_t base_addr;
+    uintptr_t path_addr;
+
+    if (!arena) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    req_bytes = (min_bytes < KIRA_IOS_ARENA_MIN_BYTES)
+                    ? KIRA_IOS_ARENA_MIN_BYTES
+                    : kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (req_bytes == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    if (!kira_huge_alloc(req_bytes, true, &arena->backing) ||
+        !kira_huge_truss_buf_valid(&arena->backing, req_bytes)) {
+        kira_huge_free(&arena->backing);
+        return KIRA_IOS_SB_ERR_NOMEM;
+    }
+
+    arena->arena_bytes = (uint64_t)((arena->backing.mapped_len > 0U)
+                                        ? arena->backing.mapped_len
+                                        : req_bytes);
+    half_bytes = (size_t)(arena->arena_bytes / 2U);
+    /* Align second partition to 16 bytes */
+    half_bytes &= ~(size_t)15U;
+
+    base_addr = (uintptr_t)arena->backing.ptr;
+    path_addr = base_addr + half_bytes;
+
+    arena->rules         = (kira_ios_arena_rule_t *)(void *)base_addr;
+    arena->rule_count    = 0U;
+    arena->rule_capacity = half_bytes / sizeof(kira_ios_arena_rule_t);
+    arena->paths         = (kira_ios_arena_path_t *)(void *)path_addr;
+    arena->path_count    = 0U;
+    arena->path_capacity = ((size_t)arena->arena_bytes - half_bytes) / sizeof(kira_ios_arena_path_t);
+
+    if (arena->rule_capacity == 0U || arena->path_capacity == 0U) {
+        kira_huge_free(&arena->backing);
+        memset(arena, 0, sizeof(*arena));
+        return KIRA_IOS_SB_ERR_NOMEM;
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_arena_destroy
+ * requires:   none (safe on NULL or already-destroyed arena).
+ * ensures:    arena->backing.ptr == NULL, rule_count == 0, path_count == 0.
+ * terminates: O(arena_bytes) for explicit_bzero + O(1) munmap/free.
+ * effects:    zeroes and releases arena backing memory.
+ */
+void kira_ios_sandbox_arena_destroy(kira_ios_sandbox_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    if (arena->backing.ptr != NULL && arena->arena_bytes > 0U) {
+        explicit_bzero(arena->backing.ptr, (size_t)arena->arena_bytes);
+    }
+    kira_huge_free(&arena->backing);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_ios_sandbox_arena_add_rule
+ * requires:   arena != NULL, arena->rules != NULL, target != NULL.
+ * ensures:    rule appended with allow_mask & ~deny_mask on KIRA_IOS_SB_OK.
+ * terminates: O(min(|target|, KIRA_IOS_ARENA_TARGET_MAX))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_rule(kira_ios_sandbox_arena_t *arena,
+                                    kira_ios_rule_kind_t kind,
+                                    uint32_t flags,
+                                    uint64_t allow_mask,
+                                    uint64_t deny_mask,
+                                    int32_t dirfd,
+                                    kira_ios_dp_class_t dp_class,
+                                    const char *target) {
+    size_t tlen;
+    kira_ios_arena_rule_t *slot;
+
+    if (!arena || !arena->rules || !target || target[0] == '\0' ||
+        kind <= KIRA_IOS_RULE_NONE || kind > KIRA_IOS_RULE_PORTAL_CAP) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (dp_class < KIRA_IOS_DP_CLASS_A || dp_class > KIRA_IOS_DP_CLASS_D) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (arena->rule_count >= arena->rule_capacity) {
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    tlen = strnlen(target, KIRA_IOS_ARENA_TARGET_MAX);
+    if (tlen >= KIRA_IOS_ARENA_TARGET_MAX) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    slot = &arena->rules[arena->rule_count];
+    memset(slot, 0, sizeof(*slot));
+    slot->kind       = (uint32_t)kind;
+    slot->flags      = flags;
+    slot->deny_mask  = deny_mask;
+    slot->allow_mask = allow_mask & ~deny_mask;
+    slot->dirfd      = dirfd;
+    slot->dp_class   = (uint8_t)dp_class;
+    memcpy(slot->target, target, tlen);
+    slot->target[tlen] = '\0';
+
+    arena->rule_count++;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_arena_add_container_path
+ * requires:   arena != NULL, arena->paths != NULL, container_root != NULL.
+ * ensures:    canonicalized root and validated subpath stored on KIRA_IOS_SB_OK.
+ * terminates: O(min(|container_root| + |rel_subpath|, 4096))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_container_path(kira_ios_sandbox_arena_t *arena,
+                                              const char *container_root,
+                                              const char *rel_subpath,
+                                              uint32_t flags,
+                                              int32_t dirfd) {
+    kira_ios_arena_path_t *slot;
+    size_t slen = 0U;
+
+    if (!arena || !arena->paths || !container_root) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (arena->path_count >= arena->path_capacity) {
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    slot = &arena->paths[arena->path_count];
+    memset(slot, 0, sizeof(*slot));
+
+    if (kira_ios_container_canonicalize_root(container_root, slot->root, sizeof(slot->root)) != KIRA_IOS_SB_OK) {
+        memset(slot, 0, sizeof(*slot));
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    if (rel_subpath != NULL) {
+        if (ios_validate_rel_subpath(rel_subpath, &slen) != KIRA_IOS_SB_OK ||
+            slen >= sizeof(slot->subpath)) {
+            memset(slot, 0, sizeof(*slot));
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        memcpy(slot->subpath, rel_subpath, slen);
+        slot->subpath[slen] = '\0';
+    }
+
+    slot->flags = flags;
+    slot->dirfd = dirfd;
+    arena->path_count++;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_arena_add_app_group
+ * requires:   arena != NULL, policy != NULL, group_id != NULL, group_root != NULL.
+ * ensures:    App Group entry recorded iff policy grants APP_GROUPS and syntax is valid.
+ * terminates: O(min(|group_id| + |group_root|, 4096))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_app_group(kira_ios_sandbox_arena_t *arena,
+                                         const kira_ios_sandbox_policy_t *policy,
+                                         const char *group_id,
+                                         const char *group_root,
+                                         int32_t dirfd) {
+    int rc;
+
+    if (!arena || !policy || !group_id || !group_root) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (!policy->sandbox_enforced) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+    if ((policy->portal_cap_deny & KIRA_IOS_PORTAL_APP_GROUPS_FD) != 0U ||
+        (policy->portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) == 0U ||
+        (policy->entitlement_flags & KIRA_IOS_ENT_APP_GROUPS) == 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (!kira_ios_sandbox_validate_app_group_id(group_id)) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    rc = kira_ios_sandbox_arena_add_container_path(arena,
+                                                   group_root,
+                                                   NULL,
+                                                   KIRA_IOS_PORTAL_APP_GROUPS_FD,
+                                                   dirfd);
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+
+    rc = kira_ios_sandbox_arena_add_rule(arena,
+                                         KIRA_IOS_RULE_APP_GROUP,
+                                         KIRA_IOS_PORTAL_APP_GROUPS_FD,
+                                         policy->landlock_fs_allow,
+                                         policy->landlock_fs_deny,
+                                         dirfd,
+                                         (kira_ios_dp_class_t)policy->default_dp_class,
+                                         group_id);
+    if (rc != KIRA_IOS_SB_OK) {
+        arena->path_count--;
+        memset(&arena->paths[arena->path_count], 0, sizeof(arena->paths[0]));
+        return rc;
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_arena_add_keychain_group
+ * requires:   arena != NULL, policy != NULL, group_id != NULL.
+ * ensures:    Keychain rule recorded iff policy grants KEYCHAIN_GROUPS and syntax is valid.
+ * terminates: O(min(|group_id|, 128))
+ * effects:    mutates *arena.
+ */
+int kira_ios_sandbox_arena_add_keychain_group(kira_ios_sandbox_arena_t *arena,
+                                              const kira_ios_sandbox_policy_t *policy,
+                                              const char *group_id) {
+    if (!arena || !policy || !group_id) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (!policy->sandbox_enforced) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+    if ((policy->portal_cap_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0U ||
+        (policy->portal_cap_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) == 0U ||
+        (policy->entitlement_flags & KIRA_IOS_ENT_KEYCHAIN_GROUPS) == 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (!kira_ios_sandbox_validate_keychain_group_id(group_id)) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    return kira_ios_sandbox_arena_add_rule(arena,
+                                           KIRA_IOS_RULE_KEYCHAIN,
+                                           KIRA_IOS_PORTAL_KEYCHAIN_FD,
+                                           (uint64_t)KIRA_IOS_PORTAL_KEYCHAIN_FD,
+                                           (uint64_t)policy->portal_cap_deny,
+                                           -1,
+                                           (kira_ios_dp_class_t)policy->default_dp_class,
+                                           group_id);
+}
+
+/* ============================================================================
  * 4-Class fscrypt v2 BFU/AFU Keybag State Machine (0 B .bss, 0 B .data)
  * ============================================================================ */
 
+/*
+ * Maps Data Protection class enum to keybag slot index [0..3].
+ * requires:   none.
+ * ensures:    returns slot index < 4 for valid Class A..D, else KIRA_IOS_VAULT_NUM_CLASSES.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static size_t ios_vault_slot_index(kira_ios_dp_class_t dp_class) {
     switch (dp_class) {
         case KIRA_IOS_DP_CLASS_A: return 0U;
@@ -1085,6 +1785,14 @@ typedef union {
     uint8_t                    bytes[sizeof(struct fscrypt_add_key_arg) + KIRA_IOS_VAULT_RAW_KEY_LEN];
 } kira_ios_fscrypt_add_buf_t;
 
+/*
+ * Adds an fscrypt v2 key to the kernel keyring for container_dirfd and scrubs stack buffer.
+ * requires:   slot != NULL, raw_key != NULL, raw_key_len == KIRA_IOS_VAULT_RAW_KEY_LEN,
+ *             container_dirfd is a directory FD.
+ * ensures:    slot->key_id populated on KIRA_IOS_VAULT_OK; stack buffer scrubbed via explicit_bzero.
+ * terminates: O(1) ioctl + mlock/munlock.
+ * effects:    updates kernel fscrypt keyring and slot->key_id.
+ */
 static int ios_vault_fscrypt_add_key(int container_dirfd,
                                      kira_ios_class_key_slot_t *slot,
                                      const uint8_t *raw_key,
@@ -1124,6 +1832,13 @@ static int ios_vault_fscrypt_add_key(int container_dirfd,
     return rc;
 }
 
+/*
+ * Evicts an fscrypt v2 key from container_dirfd, failing closed on FILES_BUSY.
+ * requires:   slot != NULL, container_dirfd is a directory FD.
+ * ensures:    returns KIRA_IOS_VAULT_ERR_FILES_BUSY if open files still hold the key.
+ * terminates: O(1) ioctl.
+ * effects:    updates kernel fscrypt keyring and slot->evict_pending_busy.
+ */
 static int ios_vault_fscrypt_remove_key(int container_dirfd,
                                         kira_ios_class_key_slot_t *slot) {
     struct fscrypt_remove_key_arg rm;
@@ -1154,6 +1869,13 @@ static int ios_vault_fscrypt_remove_key(int container_dirfd,
 }
 #endif
 
+/*
+ * Contract: kira_ios_vault_init
+ * requires:   kb != NULL.
+ * ensures:    *kb zeroed and initialized in BFU with Class D loaded on KIRA_IOS_VAULT_OK.
+ * terminates: O(1)
+ * effects:    writes *kb.
+ */
 int kira_ios_vault_init(kira_ios_vault_keybag_t *kb,
                         bool tpm2_backed,
                         bool fscrypt_v2_ready) {
@@ -1178,6 +1900,13 @@ int kira_ios_vault_init(kira_ios_vault_keybag_t *kb,
     return KIRA_IOS_VAULT_OK;
 }
 
+/*
+ * Contract: kira_ios_vault_transition_lock_state
+ * requires:   kb != NULL.
+ * ensures:    state and slot keys updated atomically or fail closed without stale state.
+ * terminates: O(1)
+ * effects:    mutates *kb and kernel fscrypt keyring when fscrypt_v2_ready.
+ */
 int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
                                          kira_ios_lock_state_t next_state,
                                          int container_dirfd,
@@ -1298,6 +2027,13 @@ int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
     return KIRA_IOS_VAULT_ERR_STATE;
 }
 
+/*
+ * Contract: kira_ios_vault_check_access
+ * requires:   kb != NULL.
+ * ensures:    returns KIRA_IOS_VAULT_OK iff access is permitted in kb->lock_state.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
 int kira_ios_vault_check_access(const kira_ios_vault_keybag_t *kb,
                                 kira_ios_dp_class_t dp_class,
                                 bool is_write,
@@ -1360,6 +2096,13 @@ int kira_ios_vault_check_access(const kira_ios_vault_keybag_t *kb,
     }
 }
 
+/*
+ * Contract: kira_ios_vault_shred_all
+ * requires:   kb != NULL.
+ * ensures:    all 4 key slots zeroed, kb->shredded == true, kb->lock_state == BFU.
+ * terminates: O(1)
+ * effects:    zeroes *kb and evicts kernel fscrypt keys when fscrypt_v2_ready.
+ */
 int kira_ios_vault_shred_all(kira_ios_vault_keybag_t *kb, int container_dirfd) {
     int first_busy_rc = KIRA_IOS_VAULT_OK;
 
@@ -1398,6 +2141,13 @@ int kira_ios_vault_shred_all(kira_ios_vault_keybag_t *kb, int container_dirfd) {
     return first_busy_rc;
 }
 
+/*
+ * Tests kernel-atomic openat2() symlink/traversal rejection in a temporary /tmp dir.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error code on failure.
+ * terminates: O(1) bounded temp directory operations.
+ * effects:    creates and removes temporary directory under /tmp.
+ */
 static int selftest_openat2_confinement(void) {
     char tmpl[] = "/tmp/kira_ios_sb_XXXXXX";
     char docs_dir[64];
@@ -1451,7 +2201,6 @@ static int selftest_openat2_confinement(void) {
     /* Regular file inside Documents/ opens cleanly via openat2 */
     fd = kira_ios_container_openat_confined(dirfd, "Documents/ok.txt", O_RDONLY);
     if (fd < 0) {
-        /* Fail closed if openat2 failed unexpectedly on a Linux kernel supporting it */
         rc = -26;
         goto cleanup;
     }
@@ -1466,9 +2215,10 @@ static int selftest_openat2_confinement(void) {
         goto cleanup;
     }
 
-    /* Traversal & Keychains subpath MUST fail closed */
+    /* Traversal, Keychains subpath, and O_PATH flag MUST fail closed */
     if (kira_ios_container_openat_confined(dirfd, "Documents/../etc/passwd", O_RDONLY) >= 0 ||
-        kira_ios_container_openat_confined(dirfd, "Library/Keychains/db", O_RDONLY) >= 0) {
+        kira_ios_container_openat_confined(dirfd, "Library/Keychains/db", O_RDONLY) >= 0 ||
+        kira_ios_container_openat_confined(dirfd, "Documents/ok.txt", O_PATH) >= 0) {
         rc = -28;
         goto cleanup;
     }
@@ -1484,6 +2234,13 @@ cleanup:
     return rc;
 }
 
+/*
+ * Tests the 4-class fscrypt v2 BFU/UNLOCKED/AFU keybag state machine.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_VAULT_OK on pass, negative error code on failure.
+ * terminates: O(1)
+ * effects:    stack-local tests only.
+ */
 static int selftest_vault_fsm(void) {
     kira_ios_vault_keybag_t kb;
 
@@ -1558,6 +2315,125 @@ static int selftest_vault_fsm(void) {
     return KIRA_IOS_VAULT_OK;
 }
 
+/*
+ * Tests 2 MiB and >4 MiB MADV_HUGEPAGE sandbox rule & container path arenas.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error code on failure.
+ * terminates: bounded finite arena allocation and rule/path insertion checks.
+ * effects:    allocates and frees temporary hugepage arenas.
+ */
+static int selftest_hugepage_arena(void) {
+    kira_ios_sandbox_arena_t arena;
+    kira_ios_sandbox_policy_t pol;
+    kira_ios_sandbox_policy_t no_groups_pol;
+    char canon[256];
+
+    if (kira_ios_sandbox_init_default(&pol) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_init_default(&no_groups_pol) != KIRA_IOS_SB_OK) {
+        return -50;
+    }
+    if (kira_ios_sandbox_apply_entitlement(&pol, "com.apple.security.application-groups", true) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&pol, "keychain-access-groups", true) != KIRA_IOS_SB_OK) {
+        return -51;
+    }
+
+    /* 1. Default 2 MiB MADV_HUGEPAGE arena */
+    if (kira_ios_sandbox_arena_init(&arena, 0U) != KIRA_IOS_SB_OK) {
+        return -52;
+    }
+    if (!kira_huge_truss_buf_valid(&arena.backing, KIRA_HUGEPAGE_SIZE) ||
+        arena.arena_bytes < (uint64_t)KIRA_HUGEPAGE_SIZE ||
+        arena.rule_capacity == 0U ||
+        arena.path_capacity == 0U) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -53;
+    }
+
+    if (kira_ios_sandbox_arena_add_container_path(
+            &arena,
+            "/var/mobile/Containers/Data/Application/app-uuid-1/",
+            "Documents/save.dat",
+            KIRA_IOS_LL_FS_READ_FILE | KIRA_IOS_LL_FS_WRITE_FILE,
+            -1) != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -54;
+    }
+    if (strcmp(arena.paths[0].root, "/private/var/mobile/Containers/Data/Application/app-uuid-1") != 0 ||
+        strcmp(arena.paths[0].subpath, "Documents/save.dat") != 0) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -55;
+    }
+
+    if (kira_ios_sandbox_arena_add_app_group(
+            &arena,
+            &pol,
+            "group.com.kira.shared",
+            "/var/mobile/Containers/Shared/AppGroup/group.com.kira.shared",
+            -1) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_arena_add_keychain_group(
+            &arena,
+            &pol,
+            "AB12CD34EF.com.kira.keychain") != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -56;
+    }
+
+    /* Ungranted App Group / Keychain Group and wildcard Keychain MUST fail closed */
+    if (kira_ios_sandbox_arena_add_app_group(
+            &arena,
+            &no_groups_pol,
+            "group.com.kira.shared",
+            "/var/mobile/Containers/Shared/AppGroup/group.com.kira.shared",
+            -1) != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_arena_add_keychain_group(
+            &arena,
+            &no_groups_pol,
+            "AB12CD34EF.com.kira.keychain") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_arena_add_keychain_group(
+            &arena,
+            &pol,
+            "AB12CD34EF.*") != KIRA_IOS_SB_ERR_ARGS) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -57;
+    }
+
+    kira_ios_sandbox_arena_destroy(&arena);
+    if (arena.backing.ptr != NULL || arena.rule_count != 0U || arena.path_count != 0U) {
+        return -58;
+    }
+
+    /* 2. Verify > 4 MiB (6 MiB) MADV_HUGEPAGE arena allocation (no 4 MiB cap) */
+    if (kira_ios_sandbox_arena_init(&arena, 6U * 1024U * 1024U) != KIRA_IOS_SB_OK) {
+        return -59;
+    }
+    if (!kira_huge_truss_buf_valid(&arena.backing, 6U * 1024U * 1024U) ||
+        arena.arena_bytes < (uint64_t)(6U * 1024U * 1024U)) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -60;
+    }
+    kira_ios_sandbox_arena_destroy(&arena);
+
+    /* 3. Verify root canonicalizer rejects percent-encoded traversal and bad AppGroup */
+    if (kira_ios_container_canonicalize_root("/var/mobile/Containers/Shared/AppGroup/group.com.kira.shared/",
+                                             canon, sizeof(canon)) != KIRA_IOS_SB_OK ||
+        strcmp(canon, "/private/var/mobile/Containers/Shared/AppGroup/group.com.kira.shared") != 0 ||
+        kira_ios_container_canonicalize_root("/var/mobile/Containers/Shared/AppGroup/not-a-group",
+                                             canon, sizeof(canon)) == KIRA_IOS_SB_OK ||
+        kira_ios_container_canonicalize_root("/var/mobile/Containers/Data/Application/%2e%2e",
+                                             canon, sizeof(canon)) == KIRA_IOS_SB_OK) {
+        return -61;
+    }
+
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_container_selftest
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on PASS, negative on fail.
+ * terminates: bounded finite test suite.
+ * effects:    creates/removes temporary /tmp test dir and hugepage arena.
+ */
 int kira_ios_container_selftest(void) {
     const char *root = "/var/kira/ios/containers/app-selftest";
     const char *app_group_root = "/var/mobile/Containers/Shared/AppGroup/group.com.kira.shared";
@@ -1586,6 +2462,8 @@ int kira_ios_container_selftest(void) {
         kira_ios_container_validate_path(root, "Documents/save.dat/") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path(root, "Documents\\escape") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path(root, "Documents/bad%00nul") == KIRA_IOS_SB_OK ||
+        kira_ios_container_validate_path(root, "Documents/%2e%2e/escape") == KIRA_IOS_SB_OK ||
+        kira_ios_container_validate_path(root, "Documents/sub%2fescape") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path(root, "System/Library/Core") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path(root, "Library/Keychains/keychain-2.db") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path(root, "Library/keychains/db") == KIRA_IOS_SB_OK ||
@@ -1600,6 +2478,7 @@ int kira_ios_container_selftest(void) {
         kira_ios_container_validate_path("/var/mobile/Library/Keychains", "Library/Caches/k") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path("/var/mobile/Containers/Data/Application", "Documents/x") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path("/var/mobile/Containers/Shared/AppGroup", "Documents/x") == KIRA_IOS_SB_OK ||
+        kira_ios_container_validate_path("/var/mobile/Containers/Shared/AppGroup/invalid-id", "Documents/x") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path("/var/mobile/Containers/Data/Application/app-a/Documents", "tmp/x") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path("/var/mobile/Containers/Data/Application/app-a/../app-b", "tmp/x") == KIRA_IOS_SB_OK ||
         kira_ios_container_validate_path("/var/kira/ios/containers//app-selftest", "tmp/work") == KIRA_IOS_SB_OK ||
@@ -1673,9 +2552,22 @@ int kira_ios_container_selftest(void) {
         return rc;
     }
 
+    /* 2 MiB+ MADV_HUGEPAGE arena & root canonicalization selftest */
+    rc = selftest_hugepage_arena();
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_guard_container_path
+ * requires:   rel_path != NULL (NULL returns KIRA_IOS_SB_ERR_ARGS).
+ * ensures:    returns KIRA_IOS_SB_OK iff subpath stays inside Documents/, Library/, or tmp/.
+ * terminates: O(min(|rel_path|, 4096))
+ * effects:    none (pure).
+ */
 int kira_ios_sandbox_guard_container_path(const char *rel_path) {
     if (!rel_path) {
         return KIRA_IOS_SB_ERR_ARGS;
@@ -1685,6 +2577,13 @@ int kira_ios_sandbox_guard_container_path(const char *rel_path) {
                : KIRA_IOS_SB_ERR_DENIED;
 }
 
+/*
+ * Contract: kira_ios_sandbox_guard_entitlements
+ * requires:   ent_key == NULL or ent_key[0] != '\0'.
+ * ensures:    returns KIRA_IOS_SB_ERR_DENIED if any forbidden/unknown entitlement is present.
+ * terminates: O(|ent_key|)
+ * effects:    none (pure).
+ */
 int kira_ios_sandbox_guard_entitlements(uint32_t priv_flags,
                                         bool is_release_build,
                                         const char *ent_key) {
@@ -1706,7 +2605,12 @@ int kira_ios_sandbox_guard_entitlements(uint32_t priv_flags,
         if (strcmp(ent_key, "task_for_pid-allow") == 0 ||
             strcmp(ent_key, "com.apple.system-task-ports") == 0 ||
             strcmp(ent_key, "platform-application") == 0 ||
-            strncmp(ent_key, "com.apple.private.", 18U) == 0) {
+            strcmp(ent_key, "com.apple.security.cs.allow-jit") == 0 ||
+            strcmp(ent_key, "com.apple.security.cs.allow-unsigned-executable-memory") == 0 ||
+            strcmp(ent_key, "com.apple.security.cs.disable-library-validation") == 0 ||
+            strncmp(ent_key, "com.apple.private.", 18U) == 0 ||
+            strncmp(ent_key, "com.apple.rootless.", 19U) == 0 ||
+            strncmp(ent_key, "com.apple.developer.kernel.", 27U) == 0) {
             return KIRA_IOS_SB_ERR_DENIED;
         }
         if (is_release_build &&
@@ -1718,6 +2622,13 @@ int kira_ios_sandbox_guard_entitlements(uint32_t priv_flags,
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Contract: kira_ios_sandbox_policy_selftest
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative on failure.
+ * terminates: O(1)
+ * effects:    none.
+ */
 int kira_ios_sandbox_policy_selftest(void) {
     if (kira_ios_sandbox_guard_container_path("Documents/notes.txt") != KIRA_IOS_SB_OK ||
         kira_ios_sandbox_guard_container_path("Library/Caches/img.bin") != KIRA_IOS_SB_OK ||
@@ -1725,6 +2636,7 @@ int kira_ios_sandbox_policy_selftest(void) {
         return -1;
     }
     if (kira_ios_sandbox_guard_container_path("Documents/../etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_container_path("Documents/%2e%2e/etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("../tmp/escape") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("/Documents/abs.txt") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("System/Library/Core") != KIRA_IOS_SB_ERR_DENIED ||
@@ -1740,6 +2652,8 @@ int kira_ios_sandbox_policy_selftest(void) {
         kira_ios_sandbox_guard_entitlements((1U << 15), false, NULL) != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "task_for_pid-allow") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.private.security.no-sandbox") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.security.cs.allow-jit") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.rootless.storage.example") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "get-task-allow") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.security.get-task-allow") != KIRA_IOS_SB_ERR_DENIED) {
         return -3;
@@ -1751,6 +2665,13 @@ int kira_ios_sandbox_policy_selftest(void) {
     return KIRA_IOS_SB_OK;
 }
 
+/*
+ * Backward-compatibility alias for kira_ios_container_selftest().
+ * requires:   none.
+ * ensures:    returns kira_ios_container_selftest().
+ * terminates: bounded finite test suite.
+ * effects:    delegates to kira_ios_container_selftest().
+ */
 int kira_w47_ios_container_selftest(void) {
     return kira_ios_container_selftest();
 }

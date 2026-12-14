@@ -1,16 +1,19 @@
 /*
- * KiraOS Apple Runtime — Mach Port Bridge & Authenticated XPC Transport
+ * KiraOS Apple Runtime — Mach Port Bridge, HugePage Arena & XPC Transport
  *
  * Implements:
  * - Clean-room Mach port table, bootstrap check-in/lookup, fail-closed
  *   task_for_pid(), and POSIX signal-to-Mach exception translation.
+ * - 2 MiB MADV_HUGEPAGE-backed Mach port and OOL-descriptor arenas (no 4 MiB cap)
+ *   with generation-tagged port handles preventing UAF/ABA, Mach message
+ *   header/OOL size validation, and reply-port disposition enforcement.
  * - Authenticated XPC transport over AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS with
  *   Linux 6.9+ pidfs verification (fstatfs PID_FS_MAGIC), /proc/self/fdinfo
  *   PID binding verification, /proc/<pid>/stat starttime fallback, and strict
  *   capability gating.
  *
- * Constraints: ISO C11, zero static .bss, zero heap allocations, no VLAs,
- * bounded stack usage (< 4096 B per function).
+ * Constraints: ISO C11, zero static .bss, no VLAs, bounded stack usage
+ * (< 4096 B per function, zero >= 64 KiB stack frames).
  */
 
 #ifndef _GNU_SOURCE
@@ -29,14 +32,6 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
-/*
- * Contract: kira_mach_bridge_module
- *   requires:   non-NULL Mach port/voucher message descriptor.
- *   ensures:    enforces port-right bounds and zero OOB descriptor overflow.
- *   terminates: bounded by descriptor count.
- *   effects:    updates Mach bridge port table only.
- */
-
 #define KIRA_MACH_PORT_MIN       0x100u
 #define KIRA_MACH_PORT_MAX       (UINT32_MAX - 1u)
 #define KIRA_MACH_TASK_SELF_PORT 0x10u
@@ -44,10 +39,31 @@
     (KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND |                          \
      KIRA_MACH_RIGHT_SEND_ONCE)
 
+#define KIRA_ANON_INODE_FS_MAGIC 0x09041934UL
+#define KIRA_XPC_MAX_PAYLOAD     65536u
+#define KIRA_XPC_CAP_ALL                                                       \
+    (KIRA_XPC_CAP_IPC | KIRA_XPC_CAP_SHM | KIRA_XPC_CAP_GPU |                  \
+     KIRA_XPC_CAP_SANDBOX)
+
+/*
+ * Check whether a legacy table port handle is within valid non-reserved bounds.
+ * requires:   none
+ * ensures:    returns true iff port in [KIRA_MACH_PORT_MIN, KIRA_MACH_PORT_MAX].
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static bool is_valid_port_handle(uint32_t port) {
     return port >= KIRA_MACH_PORT_MIN && port <= KIRA_MACH_PORT_MAX;
 }
 
+/*
+ * Validate a Mach bootstrap service name string.
+ * requires:   none
+ * ensures:    returns true iff s is non-NULL, non-empty, <= KIRA_MACH_SVC_NAME_MAX - 1,
+ *             and contains only [A-Za-z0-9._-].
+ * terminates: O(KIRA_MACH_SVC_NAME_MAX)
+ * effects:    none (pure).
+ */
 static bool is_valid_svc_name(const char *s) {
     if (s == NULL || s[0] == '\0') {
         return false;
@@ -67,6 +83,13 @@ static bool is_valid_svc_name(const char *s) {
     return len > 0u;
 }
 
+/*
+ * Find an active port entry by service name in a fixed Mach port table.
+ * requires:   none
+ * ensures:    returns pointer to matching active slot or NULL.
+ * terminates: O(KIRA_MACH_MAX_PORTS)
+ * effects:    none (read-only).
+ */
 static kira_mach_port_t *find_by_name(kira_mach_table_t *tbl, const char *svc) {
     if (tbl == NULL || svc == NULL) {
         return NULL;
@@ -81,6 +104,13 @@ static kira_mach_port_t *find_by_name(kira_mach_table_t *tbl, const char *svc) {
     return NULL;
 }
 
+/*
+ * Find an active port entry by port handle in a fixed Mach port table.
+ * requires:   none
+ * ensures:    returns pointer to matching active slot or NULL.
+ * terminates: O(KIRA_MACH_MAX_PORTS)
+ * effects:    none (read-only).
+ */
 static kira_mach_port_t *find_by_port(kira_mach_table_t *tbl, uint32_t port) {
     if (tbl == NULL || !is_valid_port_handle(port)) {
         return NULL;
@@ -93,6 +123,13 @@ static kira_mach_port_t *find_by_port(kira_mach_table_t *tbl, uint32_t port) {
     return NULL;
 }
 
+/*
+ * Initialize fixed-size Mach port table.
+ * requires:   tbl != NULL (no-op if NULL).
+ * ensures:    all slots zeroed, active_ports == 0, next_port_name == KIRA_MACH_PORT_MIN.
+ * terminates: O(1)
+ * effects:    mutates *tbl.
+ */
 void kira_mach_init(kira_mach_table_t *tbl) {
     if (tbl == NULL) {
         return;
@@ -101,6 +138,13 @@ void kira_mach_init(kira_mach_table_t *tbl) {
     tbl->next_port_name = KIRA_MACH_PORT_MIN;
 }
 
+/*
+ * Register a bootstrap service and allocate its RECEIVE+SEND port.
+ * requires:   tbl != NULL, out_port != NULL, owner_pid > 0, valid service_name.
+ * ensures:    on KIRA_MACH_OK, *out_port holds the new port handle and active_ports increments.
+ * terminates: O(KIRA_MACH_MAX_PORTS)
+ * effects:    mutates *tbl and *out_port.
+ */
 kira_mach_err_t kira_mach_bootstrap_check_in(kira_mach_table_t *tbl,
                                              const char *service_name,
                                              uint32_t owner_uid,
@@ -161,6 +205,13 @@ kira_mach_err_t kira_mach_bootstrap_check_in(kira_mach_table_t *tbl,
     return KIRA_MACH_OK;
 }
 
+/*
+ * Look up an active bootstrap service port with UID isolation.
+ * requires:   tbl != NULL, out_port != NULL, valid service_name.
+ * ensures:    on KIRA_MACH_OK, *out_port holds the port handle and send_refs increments.
+ * terminates: O(KIRA_MACH_MAX_PORTS)
+ * effects:    mutates matched port's send_refs and *out_port.
+ */
 kira_mach_err_t kira_mach_bootstrap_look_up(kira_mach_table_t *tbl,
                                             const char *service_name,
                                             uint32_t caller_uid,
@@ -192,6 +243,13 @@ kira_mach_err_t kira_mach_bootstrap_look_up(kira_mach_table_t *tbl,
     return KIRA_MACH_OK;
 }
 
+/*
+ * Resolve task port for pid, failing closed on cross-UID or non-self queries.
+ * requires:   tbl != NULL, out_task_port != NULL, caller_pid > 0, target_pid > 0.
+ * ensures:    returns KIRA_MACH_OK with self task port iff UID and PID match; else EPERM.
+ * terminates: O(1)
+ * effects:    increments tbl->denied_tfp on denial; writes *out_task_port on success.
+ */
 kira_mach_err_t kira_mach_task_for_pid(kira_mach_table_t *tbl,
                                        uint32_t caller_uid,
                                        int32_t caller_pid,
@@ -208,10 +266,17 @@ kira_mach_err_t kira_mach_task_for_pid(kira_mach_table_t *tbl,
         }
         return KIRA_MACH_ERR_EPERM;
     }
-    *out_task_port = KIRA_MACH_TASK_SELF_PORT; /* synthetic mach_task_self() port */
+    *out_task_port = KIRA_MACH_TASK_SELF_PORT;
     return KIRA_MACH_OK;
 }
 
+/*
+ * Translate a Linux signal number into a synthetic Mach exception type.
+ * requires:   out_exc_type != NULL.
+ * ensures:    maps SIGSEGV/SIGBUS/SIGILL/SIGFPE to KIRA_MACH_EXC_*; else INVALID.
+ * terminates: O(1)
+ * effects:    writes *out_exc_type on success.
+ */
 kira_mach_err_t kira_mach_signal_to_exception(int linux_sig,
                                               uint32_t *out_exc_type) {
     if (out_exc_type == NULL) {
@@ -233,6 +298,13 @@ kira_mach_err_t kira_mach_signal_to_exception(int linux_sig,
     return KIRA_MACH_ERR_INVALID;
 }
 
+/*
+ * Deliver a translated Linux signal exception to a RECEIVE-capable Mach port.
+ * requires:   tbl != NULL, valid port_name, supported linux_sig.
+ * ensures:    increments target port's exc_count on KIRA_MACH_OK.
+ * terminates: O(KIRA_MACH_MAX_PORTS)
+ * effects:    mutates target port's exc_count.
+ */
 kira_mach_err_t kira_mach_deliver_exception(kira_mach_table_t *tbl,
                                             uint32_t port_name,
                                             int linux_sig) {
@@ -261,6 +333,597 @@ kira_mach_err_t kira_mach_deliver_exception(kira_mach_table_t *tbl,
     return KIRA_MACH_OK;
 }
 
+/* ============================================================================
+ * HugePage Arena, Generation-Tagged Ports, Mach Message & OOL Hardening
+ * ============================================================================ */
+
+/*
+ * Bump a 12-bit port generation counter in [1, KIRA_MACH_HANDLE_GEN_MAX].
+ * requires:   none
+ * ensures:    returns next generation in [1, KIRA_MACH_HANDLE_GEN_MAX], never 0.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint32_t next_port_gen(uint32_t gen) {
+    if (gen == 0u || gen >= KIRA_MACH_HANDLE_GEN_MAX) {
+        return 1u;
+    }
+    return gen + 1u;
+}
+
+/*
+ * Encode a slot index and generation tag into a 32-bit Mach port handle.
+ * requires:   slot_idx < KIRA_MACH_HANDLE_INDEX_MASK - 1, gen in [1, KIRA_MACH_HANDLE_GEN_MAX].
+ * ensures:    returns non-zero handle distinct from 0, TASK_SELF, and UINT32_MAX.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint32_t encode_port_handle(uint32_t slot_idx, uint32_t gen) {
+    uint32_t g = (gen & KIRA_MACH_HANDLE_GEN_MASK);
+    if (g == 0u) {
+        g = 1u;
+    }
+    uint32_t idx_part = (slot_idx + 1u) & KIRA_MACH_HANDLE_INDEX_MASK;
+    return (g << KIRA_MACH_HANDLE_GEN_SHIFT) | idx_part;
+}
+
+/*
+ * Check whether a disposition code is valid for a Mach remote port.
+ * requires:   none
+ * ensures:    returns true iff disp is a valid send/send-once remote disposition.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool is_valid_remote_disp(uint32_t disp) {
+    return disp == KIRA_MACH_MSG_TYPE_MOVE_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE ||
+           disp == KIRA_MACH_MSG_TYPE_COPY_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MAKE_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE;
+}
+
+/*
+ * Check whether a disposition code is valid for a Mach local/reply port.
+ * requires:   none
+ * ensures:    returns true iff disp is a valid reply-port disposition (never MOVE_RECEIVE).
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool is_valid_reply_disp(uint32_t disp) {
+    return disp == KIRA_MACH_MSG_TYPE_MOVE_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE ||
+           disp == KIRA_MACH_MSG_TYPE_COPY_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MAKE_SEND ||
+           disp == KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE;
+}
+
+/*
+ * Verify that held port rights satisfy a requested Mach port disposition.
+ * requires:   entry != NULL.
+ * ensures:    returns KIRA_MACH_OK iff entry->rights_mask and refcounts permit disp.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t check_port_disp_rights(const kira_mach_arena_port_t *entry,
+                                              uint32_t disp) {
+    if (entry == NULL || !entry->active) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    if ((entry->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    switch (disp) {
+    case KIRA_MACH_MSG_TYPE_MAKE_SEND:
+    case KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE:
+        return ((entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) != 0u)
+                   ? KIRA_MACH_OK
+                   : KIRA_MACH_ERR_NO_RIGHT;
+    case KIRA_MACH_MSG_TYPE_COPY_SEND:
+    case KIRA_MACH_MSG_TYPE_MOVE_SEND:
+        return ((entry->rights_mask & KIRA_MACH_RIGHT_SEND) != 0u &&
+                entry->send_refs > 0u)
+                   ? KIRA_MACH_OK
+                   : KIRA_MACH_ERR_NO_RIGHT;
+    case KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE:
+        return ((entry->rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) != 0u)
+                   ? KIRA_MACH_OK
+                   : KIRA_MACH_ERR_NO_RIGHT;
+    default:
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+}
+
+/*
+ * Initialize a 2 MiB MADV_HUGEPAGE-backed Mach port and OOL-descriptor arena.
+ * requires:   arena != NULL; port_capacity <= KIRA_MACH_HANDLE_INDEX_MASK - 1.
+ * ensures:    allocates >= 2 MiB MADV_HUGEPAGE backing (no 4 MiB cap) and initializes tables.
+ * terminates: O(1) syscall + page zeroing
+ * effects:    maps anonymous HugePage arena via kira_huge_alloc; mutates *arena.
+ */
+kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
+                                     uint32_t port_capacity,
+                                     uint32_t ool_capacity) {
+    if (arena == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    uint32_t pcap = (port_capacity == 0u) ? KIRA_MACH_ARENA_DEFAULT_PORTS : port_capacity;
+    uint32_t ocap = (ool_capacity == 0u) ? KIRA_MACH_ARENA_DEFAULT_OOLS : ool_capacity;
+
+    if (pcap > (KIRA_MACH_HANDLE_INDEX_MASK - 1u)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    size_t port_bytes = (size_t)pcap * sizeof(kira_mach_arena_port_t);
+    if (port_bytes / sizeof(kira_mach_arena_port_t) != (size_t)pcap) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t ool_offset = kira_huge_align_up(port_bytes, 64u);
+    if (ool_offset == 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t ool_bytes = (size_t)ocap * sizeof(kira_mach_ool_desc_t);
+    if (ool_bytes / sizeof(kira_mach_ool_desc_t) != (size_t)ocap) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (ool_offset > SIZE_MAX - ool_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t total_bytes = ool_offset + ool_bytes;
+    size_t alloc_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
+
+    if (!kira_huge_alloc(alloc_bytes, true, &arena->backing)) {
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->backing, alloc_bytes)) {
+        kira_huge_free(&arena->backing);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    arena->ports = (kira_mach_arena_port_t *)arena->backing.ptr;
+    arena->ool_descs = (kira_mach_ool_desc_t *)((uint8_t *)arena->backing.ptr + ool_offset);
+    arena->port_capacity = pcap;
+    arena->ool_capacity = ocap;
+    arena->next_gen_seed = 1u;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Destroy a HugePage-backed Mach arena and release its memory mapping.
+ * requires:   none (no-op if arena == NULL).
+ * ensures:    unmaps/frees arena->backing and zeroes *arena.
+ * terminates: O(1)
+ * effects:    unmaps memory via kira_huge_free; mutates *arena.
+ */
+void kira_mach_arena_destroy(kira_mach_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->backing);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Allocate a generation-tagged port in a HugePage-backed Mach arena.
+ * requires:   arena != NULL, arena->ports != NULL, owner_pid > 0, out_port != NULL,
+ *             rights_mask non-zero and within valid right bits.
+ * ensures:    returns KIRA_MACH_OK and encodes (generation << 20) | (slot + 1) in *out_port.
+ * terminates: O(arena->port_capacity)
+ * effects:    mutates *arena and *out_port.
+ */
+kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
+                                           const char *service_name,
+                                           uint32_t owner_uid,
+                                           int32_t owner_pid,
+                                           uint32_t rights_mask,
+                                           uint32_t *out_port) {
+    if (arena == NULL || arena->ports == NULL || out_port == NULL ||
+        owner_pid <= 0 || rights_mask == 0u ||
+        (rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (service_name != NULL && !is_valid_svc_name(service_name)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (arena->active_ports >= arena->port_capacity) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    int32_t free_idx = -1;
+    for (uint32_t i = 0u; i < arena->port_capacity; ++i) {
+        kira_mach_arena_port_t *p = &arena->ports[i];
+        if (p->active) {
+            if (service_name != NULL &&
+                p->service_name[0] != '\0' &&
+                p->service_name[KIRA_MACH_SVC_NAME_MAX - 1u] == '\0' &&
+                strncmp(p->service_name, service_name, KIRA_MACH_SVC_NAME_MAX) == 0) {
+                return KIRA_MACH_ERR_EXISTS;
+            }
+        } else if (free_idx < 0) {
+            free_idx = (int32_t)i;
+        }
+    }
+    if (free_idx < 0) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    uint32_t idx = (uint32_t)free_idx;
+    kira_mach_arena_port_t *slot = &arena->ports[idx];
+    uint32_t gen = slot->generation;
+    if (gen == 0u || gen > KIRA_MACH_HANDLE_GEN_MAX) {
+        gen = next_port_gen(arena->next_gen_seed);
+        arena->next_gen_seed = gen;
+    }
+
+    memset(slot, 0, sizeof(*slot));
+    slot->generation = gen;
+    slot->port_name = encode_port_handle(idx, gen);
+    slot->owner_uid = owner_uid;
+    slot->owner_pid = owner_pid;
+    slot->rights_mask = rights_mask;
+    slot->send_refs = ((rights_mask & KIRA_MACH_RIGHT_SEND) != 0u) ? 1u : 0u;
+    slot->active = 1u;
+    if (service_name != NULL) {
+        size_t nlen = strlen(service_name);
+        memcpy(slot->service_name, service_name, nlen + 1u);
+    }
+
+    arena->active_ports++;
+    *out_port = slot->port_name;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Resolve a generation-tagged port handle, rejecting stale UAF/ABA handles.
+ * requires:   arena != NULL, arena->ports != NULL, out_entry != NULL.
+ * ensures:    returns KIRA_MACH_OK iff slot is active and generation matches handle;
+ *             returns KIRA_MACH_ERR_GUARD on generation mismatch (UAF/ABA).
+ * terminates: O(1)
+ * effects:    writes *out_entry on success.
+ */
+kira_mach_err_t kira_mach_arena_port_lookup(kira_mach_arena_t *arena,
+                                            uint32_t port_name,
+                                            kira_mach_arena_port_t **out_entry) {
+    if (arena == NULL || arena->ports == NULL || out_entry == NULL || port_name == 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint32_t idx_raw = port_name & KIRA_MACH_HANDLE_INDEX_MASK;
+    uint32_t gen = (port_name >> KIRA_MACH_HANDLE_GEN_SHIFT) & KIRA_MACH_HANDLE_GEN_MASK;
+    if (idx_raw == 0u || gen == 0u || gen > KIRA_MACH_HANDLE_GEN_MAX) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    uint32_t idx = idx_raw - 1u;
+    if (idx >= arena->port_capacity) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+
+    kira_mach_arena_port_t *slot = &arena->ports[idx];
+    if (slot->generation != gen) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if (!slot->active || slot->port_name != port_name) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    *out_entry = slot;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Deallocate a port handle and bump its slot generation tag to invalidate stale refs.
+ * requires:   arena != NULL, arena->ports != NULL.
+ * ensures:    clears slot, increments generation (1..4094), decrements active_ports.
+ * terminates: O(1)
+ * effects:    mutates slot and arena->active_ports.
+ */
+kira_mach_err_t kira_mach_arena_port_dealloc(kira_mach_arena_t *arena,
+                                             uint32_t port_name,
+                                             uint32_t caller_uid) {
+    kira_mach_arena_port_t *slot = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, port_name, &slot);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (caller_uid != 0u && slot->owner_uid != caller_uid) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    uint32_t bumped_gen = next_port_gen(slot->generation);
+    memset(slot, 0, sizeof(*slot));
+    slot->generation = bumped_gen;
+    if (arena->active_ports > 0u) {
+        arena->active_ports--;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Register an OOL descriptor in the HugePage-backed arena OOL table.
+ * requires:   arena != NULL, arena->ool_descs != NULL, out_slot != NULL, valid owner_port.
+ * ensures:    validates address+size non-wrapping (no 4 MiB cap) and stores OOL entry.
+ * terminates: O(arena->ool_capacity)
+ * effects:    mutates arena->ool_descs, arena->active_ools, and *out_slot.
+ */
+kira_mach_err_t kira_mach_arena_ool_register(kira_mach_arena_t *arena,
+                                             uint32_t owner_port,
+                                             uint64_t addr,
+                                             uint64_t size,
+                                             uint32_t disposition,
+                                             uint32_t flags,
+                                             uint32_t *out_slot) {
+    if (arena == NULL || arena->ool_descs == NULL || out_slot == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_arena_port_t *owner = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, owner_port, &owner);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (size > 0u && (addr == 0u || addr > UINT64_MAX - size)) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (disposition != 0u && !is_valid_remote_disp(disposition)) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+    if (arena->active_ools >= arena->ool_capacity) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    for (uint32_t i = 0u; i < arena->ool_capacity; ++i) {
+        if (!arena->ool_descs[i].in_use) {
+            kira_mach_ool_desc_t *d = &arena->ool_descs[i];
+            memset(d, 0, sizeof(*d));
+            d->addr = addr;
+            d->size = size;
+            d->owner_port = owner_port;
+            d->disposition = disposition;
+            d->flags = flags;
+            d->in_use = 1u;
+            arena->active_ools++;
+            *out_slot = i;
+            return KIRA_MACH_OK;
+        }
+    }
+    return KIRA_MACH_ERR_FULL;
+}
+
+/*
+ * Release an OOL descriptor slot owned by owner_port.
+ * requires:   arena != NULL, arena->ool_descs != NULL, slot < arena->ool_capacity.
+ * ensures:    clears OOL slot and decrements active_ools iff owner_port matches.
+ * terminates: O(1)
+ * effects:    mutates arena->ool_descs[slot] and arena->active_ools.
+ */
+kira_mach_err_t kira_mach_arena_ool_release(kira_mach_arena_t *arena,
+                                            uint32_t slot,
+                                            uint32_t owner_port) {
+    if (arena == NULL || arena->ool_descs == NULL || slot >= arena->ool_capacity) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_ool_desc_t *d = &arena->ool_descs[slot];
+    if (!d->in_use) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    if (d->owner_port != owner_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+    memset(d, 0, sizeof(*d));
+    if (arena->active_ools > 0u) {
+        arena->active_ools--;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate a Mach message header, size alignment/bounds, and port dispositions.
+ * requires:   hdr != NULL, max_msg_size >= sizeof(kira_mach_msg_header_t).
+ * ensures:    verifies msgh_bits, 4-byte aligned size <= max_msg_size (no 4 MiB cap),
+ *             valid remote disposition, and valid reply-port disposition.
+ * terminates: O(1)
+ * effects:    none (pure validation).
+ */
+kira_mach_err_t kira_mach_validate_msg_header(const kira_mach_msg_header_t *hdr,
+                                              size_t max_msg_size) {
+    if (hdr == NULL || max_msg_size < sizeof(kira_mach_msg_header_t)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((hdr->msgh_bits & ~KIRA_MACH_MSGH_BITS_USER_MASK) != 0u) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+    if ((size_t)hdr->msgh_size < sizeof(kira_mach_msg_header_t) ||
+        (size_t)hdr->msgh_size > max_msg_size ||
+        (hdr->msgh_size & 3u) != 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+
+    uint32_t remote_disp = hdr->msgh_bits & KIRA_MACH_MSGH_BITS_REMOTE_MASK;
+    if (hdr->msgh_remote_port == 0u || !is_valid_remote_disp(remote_disp)) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+
+    uint32_t local_disp =
+        (hdr->msgh_bits & KIRA_MACH_MSGH_BITS_LOCAL_MASK) >> KIRA_MACH_MSGH_BITS_LOCAL_SHIFT;
+    if (hdr->msgh_local_port == 0u) {
+        if (local_disp != 0u) {
+            return KIRA_MACH_ERR_DISPOSITION;
+        }
+    } else if (!is_valid_reply_disp(local_disp)) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+
+    uint32_t voucher_disp =
+        (hdr->msgh_bits & KIRA_MACH_MSGH_BITS_VOUCHER_MASK) >> KIRA_MACH_MSGH_BITS_VOUCHER_SHIFT;
+    if (hdr->msgh_voucher_port == 0u) {
+        if (voucher_disp != 0u) {
+            return KIRA_MACH_ERR_DISPOSITION;
+        }
+    } else if (voucher_disp != KIRA_MACH_MSG_TYPE_MOVE_SEND &&
+               voucher_disp != KIRA_MACH_MSG_TYPE_COPY_SEND) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate a Mach OOL or OOL-ports message descriptor.
+ * requires:   desc != NULL.
+ * ensures:    verifies type, copy/deallocate flags, non-wrapping [address, address + size),
+ *             and port-count * sizeof(uint32_t) consistency for OOL_PORTS.
+ * terminates: O(1)
+ * effects:    none (pure validation).
+ */
+kira_mach_err_t kira_mach_validate_ool_desc(const kira_mach_ool_msg_desc_t *desc) {
+    if (desc == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (desc->deallocate > 1u || desc->copy > KIRA_MACH_OOL_ALLOCATE) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (desc->type != KIRA_MACH_DESC_OOL && desc->type != KIRA_MACH_DESC_OOL_PORTS) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (desc->size > 0u) {
+        if (desc->copy != KIRA_MACH_OOL_ALLOCATE && desc->address == 0u) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        if (desc->address > UINT64_MAX - desc->size) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+    }
+    if (desc->type == KIRA_MACH_DESC_OOL_PORTS) {
+        if (!is_valid_remote_disp((uint32_t)desc->disposition)) {
+            return KIRA_MACH_ERR_DISPOSITION;
+        }
+        uint64_t expected_bytes = (uint64_t)desc->count * (uint64_t)sizeof(uint32_t);
+        if (desc->size != expected_bytes) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+    } else if (desc->count != 0u || desc->disposition != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate a Mach message header together with its OOL descriptor array.
+ * requires:   hdr != NULL; descs != NULL when desc_count > 0.
+ * ensures:    enforces COMPLEX bit consistency, overflow-safe body size, and all OOL descs.
+ * terminates: O(desc_count)
+ * effects:    none (pure validation).
+ */
+kira_mach_err_t kira_mach_validate_complex_msg(const kira_mach_msg_header_t *hdr,
+                                               size_t max_msg_size,
+                                               const kira_mach_ool_msg_desc_t *descs,
+                                               uint32_t desc_count) {
+    kira_mach_err_t rc = kira_mach_validate_msg_header(hdr, max_msg_size);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    bool is_complex = (hdr->msgh_bits & KIRA_MACH_MSGH_BITS_COMPLEX) != 0u;
+    if (!is_complex) {
+        if (desc_count != 0u) {
+            return KIRA_MACH_ERR_INVALID;
+        }
+        return KIRA_MACH_OK;
+    }
+    if (desc_count == 0u || descs == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    size_t descs_bytes = (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t);
+    if (descs_bytes / sizeof(kira_mach_ool_msg_desc_t) != (size_t)desc_count) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t base_bytes = sizeof(kira_mach_msg_header_t) + sizeof(uint32_t);
+    if (descs_bytes > SIZE_MAX - base_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t min_complex_bytes = base_bytes + descs_bytes;
+    if ((size_t)hdr->msgh_size < min_complex_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    for (uint32_t i = 0u; i < desc_count; ++i) {
+        rc = kira_mach_validate_ool_desc(&descs[i]);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate a Mach message against live arena ports, generation tags, and reply-port state.
+ * requires:   arena != NULL, hdr != NULL.
+ * ensures:    enforces header/OOL validity, generation-checked remote/reply ports,
+ *             held port rights for dispositions, and single-use SEND_ONCE reply consumption.
+ * terminates: O(desc_count)
+ * effects:    updates reply_consumed on SEND_ONCE when consume_reply is true;
+ *             increments arena->rejected_msgs on failure.
+ */
+kira_mach_err_t kira_mach_arena_validate_msg(kira_mach_arena_t *arena,
+                                             const kira_mach_msg_header_t *hdr,
+                                             size_t max_msg_size,
+                                             const kira_mach_ool_msg_desc_t *descs,
+                                             uint32_t desc_count,
+                                             bool consume_reply) {
+    if (arena == NULL || hdr == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_err_t rc =
+        kira_mach_validate_complex_msg(hdr, max_msg_size, descs, desc_count);
+    if (rc != KIRA_MACH_OK) {
+        arena->rejected_msgs++;
+        return rc;
+    }
+
+    uint32_t remote_disp = hdr->msgh_bits & KIRA_MACH_MSGH_BITS_REMOTE_MASK;
+    kira_mach_arena_port_t *remote_entry = NULL;
+    rc = kira_mach_arena_port_lookup(arena, hdr->msgh_remote_port, &remote_entry);
+    if (rc != KIRA_MACH_OK) {
+        arena->rejected_msgs++;
+        return rc;
+    }
+    rc = check_port_disp_rights(remote_entry, remote_disp);
+    if (rc != KIRA_MACH_OK) {
+        arena->rejected_msgs++;
+        return rc;
+    }
+
+    uint32_t local_disp =
+        (hdr->msgh_bits & KIRA_MACH_MSGH_BITS_LOCAL_MASK) >> KIRA_MACH_MSGH_BITS_LOCAL_SHIFT;
+    if (hdr->msgh_local_port != 0u) {
+        kira_mach_arena_port_t *reply_entry = NULL;
+        rc = kira_mach_arena_port_lookup(arena, hdr->msgh_local_port, &reply_entry);
+        if (rc != KIRA_MACH_OK) {
+            arena->rejected_msgs++;
+            return rc;
+        }
+        rc = check_port_disp_rights(reply_entry, local_disp);
+        if (rc != KIRA_MACH_OK) {
+            arena->rejected_msgs++;
+            return rc;
+        }
+        if (local_disp == KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE ||
+            local_disp == KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE) {
+            if (reply_entry->reply_consumed != 0u) {
+                arena->rejected_msgs++;
+                return KIRA_MACH_ERR_DISPOSITION;
+            }
+            if (consume_reply) {
+                reply_entry->reply_consumed = 1u;
+            }
+        }
+    }
+
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Run Mach bridge, HugePage arena, generation tag, and message validation selftest.
+ * requires:   none
+ * ensures:    returns 0 iff all checks pass; negative error code otherwise.
+ * terminates: bounded
+ * effects:    allocates and frees temporary 2 MiB HugePage arena; no persistent state.
+ */
 int kira_mach_bridge_selftest(void) {
     kira_mach_table_t tbl;
     kira_mach_init(&tbl);
@@ -327,6 +990,137 @@ int kira_mach_bridge_selftest(void) {
     }
     entry->exc_count = saved_exc;
 
+    /* 2 MiB MADV_HUGEPAGE arena + generation tags + OOL + Mach message/reply-port hardening */
+    kira_mach_arena_t arena;
+    if (kira_mach_arena_init(&arena, 0u, 0u) != KIRA_MACH_OK) {
+        return -14;
+    }
+    if (arena.backing.mapped_len < KIRA_HUGEPAGE_SIZE ||
+        (((uintptr_t)arena.backing.ptr) & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u) {
+        kira_mach_arena_destroy(&arena);
+        return -15;
+    }
+
+    uint32_t srv_port = 0u, reply_port = 0u;
+    if (kira_mach_arena_port_alloc(&arena, "com.apple.dock", 1000u, 300,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                   &srv_port) != KIRA_MACH_OK ||
+        kira_mach_arena_port_alloc(&arena, NULL, 1000u, 300,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND_ONCE,
+                                   &reply_port) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -16;
+    }
+
+    /* UAF / ABA check: dealloc reply_port, realloc same slot, stale handle must fail GUARD */
+    uint32_t stale_reply = reply_port;
+    if (kira_mach_arena_port_dealloc(&arena, reply_port, 1000u) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -17;
+    }
+    kira_mach_arena_port_t *tmp_entry = NULL;
+    if (kira_mach_arena_port_lookup(&arena, stale_reply, &tmp_entry) != KIRA_MACH_ERR_GUARD) {
+        kira_mach_arena_destroy(&arena);
+        return -18;
+    }
+    uint32_t new_reply = 0u;
+    if (kira_mach_arena_port_alloc(&arena, NULL, 1000u, 300,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND_ONCE,
+                                   &new_reply) != KIRA_MACH_OK ||
+        new_reply == stale_reply ||
+        kira_mach_arena_port_lookup(&arena, stale_reply, &tmp_entry) != KIRA_MACH_ERR_GUARD) {
+        kira_mach_arena_destroy(&arena);
+        return -19;
+    }
+
+    /* Large OOL (> 4 MiB, no 4 MiB cap) + wraparound rejection */
+    uint32_t ool_slot = 0u;
+    size_t large_ool_sz = (size_t)64u * 1024u * 1024u;
+    if (kira_mach_arena_ool_register(&arena, srv_port, 0x10000000ULL,
+                                     (uint64_t)large_ool_sz,
+                                     KIRA_MACH_MSG_TYPE_COPY_SEND, 0u,
+                                     &ool_slot) != KIRA_MACH_OK ||
+        kira_mach_arena_ool_register(&arena, srv_port, UINT64_MAX - 16ULL, 64ULL,
+                                     0u, 0u, &ool_slot) != KIRA_MACH_ERR_MSG_SIZE ||
+        kira_mach_arena_ool_release(&arena, ool_slot, new_reply) != KIRA_MACH_ERR_EPERM ||
+        kira_mach_arena_ool_release(&arena, ool_slot, srv_port) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -20;
+    }
+
+    /* Valid complex Mach message (> 4 MiB max_msg_size, no 4 MiB cap) + SEND_ONCE reply consumption */
+    kira_mach_ool_msg_desc_t ool_desc;
+    memset(&ool_desc, 0, sizeof(ool_desc));
+    ool_desc.address = 0x20000000ULL;
+    ool_desc.size = (uint64_t)large_ool_sz;
+    ool_desc.copy = KIRA_MACH_OOL_VIRTUAL;
+    ool_desc.type = KIRA_MACH_DESC_OOL;
+
+    kira_mach_msg_header_t msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msgh_bits = KIRA_MACH_MSGH_BITS_COMPLEX |
+                    KIRA_MACH_MSG_TYPE_COPY_SEND |
+                    (KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE << KIRA_MACH_MSGH_BITS_LOCAL_SHIFT);
+    msg.msgh_size = (uint32_t)(sizeof(msg) + sizeof(uint32_t) + sizeof(ool_desc));
+    msg.msgh_remote_port = srv_port;
+    msg.msgh_local_port = new_reply;
+    msg.msgh_id = 42;
+
+    if (kira_mach_arena_validate_msg(&arena, &msg, (size_t)16u * 1024u * 1024u,
+                                     &ool_desc, 1u, true) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -21;
+    }
+    /* Second SEND_ONCE reply on same reply port must fail disposition check */
+    if (kira_mach_arena_validate_msg(&arena, &msg, (size_t)16u * 1024u * 1024u,
+                                     &ool_desc, 1u, true) != KIRA_MACH_ERR_DISPOSITION) {
+        kira_mach_arena_destroy(&arena);
+        return -22;
+    }
+
+    /* Invalid header / reply-port disposition / OOL size checks */
+    kira_mach_msg_header_t bad_hdr = msg;
+    bad_hdr.msgh_bits |= (1u << 28);
+    if (kira_mach_validate_msg_header(&bad_hdr, 4096u) != KIRA_MACH_ERR_DISPOSITION) {
+        kira_mach_arena_destroy(&arena);
+        return -23;
+    }
+    bad_hdr = msg;
+    bad_hdr.msgh_bits = KIRA_MACH_MSG_TYPE_COPY_SEND |
+                        (KIRA_MACH_MSG_TYPE_MOVE_RECEIVE << KIRA_MACH_MSGH_BITS_LOCAL_SHIFT);
+    if (kira_mach_validate_msg_header(&bad_hdr, 4096u) != KIRA_MACH_ERR_DISPOSITION) {
+        kira_mach_arena_destroy(&arena);
+        return -24;
+    }
+    bad_hdr = msg;
+    bad_hdr.msgh_size += 1u; /* unaligned */
+    if (kira_mach_validate_msg_header(&bad_hdr, 4096u) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_arena_destroy(&arena);
+        return -25;
+    }
+    kira_mach_ool_msg_desc_t bad_ool = ool_desc;
+    bad_ool.type = KIRA_MACH_DESC_OOL_PORTS;
+    bad_ool.disposition = KIRA_MACH_MSG_TYPE_COPY_SEND;
+    bad_ool.count = 4u;
+    bad_ool.size = 12u; /* mismatch: 4 * 4 != 12 */
+    if (kira_mach_validate_ool_desc(&bad_ool) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_arena_destroy(&arena);
+        return -26;
+    }
+
+    kira_mach_arena_destroy(&arena);
+
+    /* Verify > 4 MiB arena allocation works (no 4 MiB cap) */
+    kira_mach_arena_t big_arena;
+    if (kira_mach_arena_init(&big_arena, 65536u, 65536u) != KIRA_MACH_OK) {
+        return -27;
+    }
+    if (big_arena.backing.mapped_len <= (size_t)4u * 1024u * 1024u) {
+        kira_mach_arena_destroy(&big_arena);
+        return -28;
+    }
+    kira_mach_arena_destroy(&big_arena);
+
     return 0;
 }
 
@@ -334,12 +1128,13 @@ int kira_mach_bridge_selftest(void) {
  * Authenticated XPC Transport (AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS + pidfd)
  * ============================================================================ */
 
-#define KIRA_ANON_INODE_FS_MAGIC 0x09041934UL
-#define KIRA_XPC_MAX_PAYLOAD     65536u
-#define KIRA_XPC_CAP_ALL                                                       \
-    (KIRA_W47_XPC_CAP_IPC | KIRA_W47_XPC_CAP_SHM | KIRA_W47_XPC_CAP_GPU |      \
-     KIRA_W47_XPC_CAP_SANDBOX)
-
+/*
+ * Read process starttime ticks (field 22) from /proc/<pid>/stat.
+ * requires:   pid > 0, out_ticks != NULL.
+ * ensures:    returns 0 and writes *out_ticks on success; negative errno on failure.
+ * terminates: bounded I/O (< 512 B read)
+ * effects:    opens, reads, and closes /proc/<pid>/stat; mutates *out_ticks.
+ */
 static int read_proc_starttime(int32_t pid, uint64_t *out_ticks) {
     if (pid <= 0 || out_ticks == NULL) {
         return -EINVAL;
@@ -415,6 +1210,13 @@ static int read_proc_starttime(int32_t pid, uint64_t *out_ticks) {
     return 0;
 }
 
+/*
+ * Read the Pid: field from /proc/self/fdinfo/<pidfd>.
+ * requires:   pidfd >= 0, out_pid != NULL.
+ * ensures:    returns 0 and writes positive *out_pid iff fdinfo contains valid Pid:.
+ * terminates: bounded I/O (< 512 B read)
+ * effects:    opens, reads, and closes /proc/self/fdinfo/<pidfd>; mutates *out_pid.
+ */
 static int read_pidfd_pid(int pidfd, int32_t *out_pid) {
     if (pidfd < 0 || out_pid == NULL) {
         return -EINVAL;
@@ -481,9 +1283,16 @@ static int read_pidfd_pid(int pidfd, int32_t *out_pid) {
     return -EINVAL;
 }
 
-int kira_w47_xpc_verify_pidfd(int pidfd,
-                              int32_t expected_pid,
-                              kira_w47_xpc_peer_t *out) {
+/*
+ * Verify a pidfd against expected_pid via fstatfs and /proc/self/fdinfo.
+ * requires:   out != NULL, expected_pid > 0, pidfd >= 0.
+ * ensures:    returns 0 iff pidfd matches expected_pid and is pidfs or anon_inodefs.
+ * terminates: bounded I/O
+ * effects:    reads /proc/self/fdinfo/<pidfd> and /proc/<pid>/stat; mutates *out.
+ */
+int kira_xpc_verify_pidfd(int pidfd,
+                          int32_t expected_pid,
+                          kira_xpc_peer_t *out) {
     if (out == NULL || expected_pid <= 0) {
         return -EINVAL;
     }
@@ -500,7 +1309,7 @@ int kira_w47_xpc_verify_pidfd(int pidfd,
     }
 
     unsigned long fs_magic = (unsigned long)stfs.f_type;
-    bool is_pidfs = (fs_magic == (unsigned long)KIRA_W47_PIDFS_MAGIC);
+    bool is_pidfs = (fs_magic == (unsigned long)KIRA_XPC_PIDFS_MAGIC);
     bool is_anon_inode = (fs_magic == KIRA_ANON_INODE_FS_MAGIC);
     if (!is_pidfs && !is_anon_inode) {
         return -EINVAL;
@@ -514,7 +1323,6 @@ int kira_w47_xpc_verify_pidfd(int pidfd,
         }
     } else if (fdinfo_rc == -ENOENT || fdinfo_rc == -EACCES ||
                fdinfo_rc == -EPERM || fdinfo_rc == -ENOTDIR) {
-        /* If /proc is mounted, failure to read fdinfo is an error; otherwise only pidfs suffices */
         if (access("/proc/self/stat", F_OK) == 0 || !is_pidfs) {
             return fdinfo_rc;
         }
@@ -527,10 +1335,8 @@ int kira_w47_xpc_verify_pidfd(int pidfd,
     if (prc == 0) {
         out->starttime_ticks = ticks;
     } else if (is_pidfs) {
-        /* Opportunistically omit starttime_ticks if /proc/<pid>/stat is unavailable */
         out->starttime_ticks = 0u;
     } else {
-        /* On < 6.9 anon_inodefs, require valid starttime (do not silently ignore missing PID) */
         return (prc == -ENOENT) ? -ESRCH : prc;
     }
 
@@ -540,8 +1346,15 @@ int kira_w47_xpc_verify_pidfd(int pidfd,
     return 0;
 }
 
-int kira_w47_xpc_check_caps(const kira_w47_xpc_peer_t *peer,
-                            uint32_t required_caps) {
+/*
+ * Check that a verified XPC peer holds all required capability bits.
+ * requires:   peer != NULL, peer->pid > 0, required_caps != 0.
+ * ensures:    returns 0 iff peer->caps and required_caps are valid and peer holds all bits.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+int kira_xpc_check_caps(const kira_xpc_peer_t *peer,
+                        uint32_t required_caps) {
     if (peer == NULL || peer->pid <= 0 || required_caps == 0u) {
         return -EINVAL;
     }
@@ -556,6 +1369,13 @@ int kira_w47_xpc_check_caps(const kira_w47_xpc_peer_t *peer,
     return 0;
 }
 
+/*
+ * Close all SCM_RIGHTS file descriptors received inside a bounded msghdr buffer.
+ * requires:   msg != NULL when control_cap > 0.
+ * ensures:    closes every valid FD within [msg_control, msg_control + control_cap).
+ * terminates: O(control_cap)
+ * effects:    closes file descriptors.
+ */
 static void close_received_fds(struct msghdr *msg, size_t control_cap) {
     if (msg == NULL || msg->msg_control == NULL || msg->msg_controllen == 0u ||
         control_cap == 0u) {
@@ -597,14 +1417,21 @@ static void close_received_fds(struct msghdr *msg, size_t control_cap) {
     }
 }
 
-int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
-                                     const void *payload,
-                                     size_t len,
-                                     const int *fds,
-                                     size_t nfds,
-                                     uint8_t *out_buf,
-                                     size_t out_cap,
-                                     size_t *out_len) {
+/*
+ * Send a SOCK_SEQPACKET XPC message with optional SCM_RIGHTS FDs and optional reply.
+ * requires:   sock_fd >= 0 (AF_UNIX SOCK_SEQPACKET), payload != NULL, 0 < len <= max.
+ * ensures:    sends payload + nfds FDs, optionally receives reply and closes received FDs.
+ * terminates: bounded by socket send/recv
+ * effects:    performs socket I/O and closes any received FDs; mutates *out_buf and *out_len.
+ */
+int kira_xpc_send_recv_seqpacket(int sock_fd,
+                                 const void *payload,
+                                 size_t len,
+                                 const int *fds,
+                                 size_t nfds,
+                                 uint8_t *out_buf,
+                                 size_t out_cap,
+                                 size_t *out_len) {
     if (out_len != NULL) {
         *out_len = 0u;
     }
@@ -614,7 +1441,7 @@ int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
     if (payload == NULL || len == 0u || len > KIRA_XPC_MAX_PAYLOAD) {
         return -EINVAL;
     }
-    if (nfds > KIRA_W47_XPC_MAX_FDS || (nfds > 0u && fds == NULL)) {
+    if (nfds > KIRA_XPC_MAX_FDS || (nfds > 0u && fds == NULL)) {
         return -EINVAL;
     }
     if ((out_buf == NULL && out_cap > 0u) ||
@@ -658,7 +1485,7 @@ int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
 
     union {
         struct cmsghdr align;
-        uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_W47_XPC_MAX_FDS)];
+        uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_XPC_MAX_FDS)];
     } cmsg_send;
     memset(&cmsg_send, 0, sizeof(cmsg_send));
 
@@ -706,7 +1533,7 @@ int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
 
         union {
             struct cmsghdr align;
-            uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_W47_XPC_MAX_FDS)];
+            uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_XPC_MAX_FDS)];
         } cmsg_recv;
         memset(&cmsg_recv, 0, sizeof(cmsg_recv));
 
@@ -738,7 +1565,14 @@ int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
     return 0;
 }
 
-int kira_w47_mach_xpc_selftest(void) {
+/*
+ * Run XPC SOCK_SEQPACKET, SCM_RIGHTS, pidfd, and capability gating selftest.
+ * requires:   none
+ * ensures:    returns 0 iff all XPC transport checks pass.
+ * terminates: bounded
+ * effects:    creates and closes temporary socketpair/pipe2/pidfd descriptors.
+ */
+int kira_xpc_selftest(void) {
     int sv[2] = { -1, -1 };
     int pfd[2] = { -1, -1 };
     int recv_fd = -1;
@@ -769,14 +1603,14 @@ int kira_w47_mach_xpc_selftest(void) {
     const char req_msg[7] = { 'X', 'P', 'C', '_', 'R', 'E', 'Q' };
     uint8_t reply_buf[32];
     size_t reply_len = 0u;
-    if (kira_w47_xpc_send_recv_seqpacket(sv[0],
-                                         req_msg,
-                                         sizeof(req_msg),
-                                         &pfd[0],
-                                         1u,
-                                         reply_buf,
-                                         sizeof(reply_buf),
-                                         &reply_len) != 0) {
+    if (kira_xpc_send_recv_seqpacket(sv[0],
+                                     req_msg,
+                                     sizeof(req_msg),
+                                     &pfd[0],
+                                     1u,
+                                     reply_buf,
+                                     sizeof(reply_buf),
+                                     &reply_len) != 0) {
         rc = -5;
         goto cleanup;
     }
@@ -794,7 +1628,7 @@ int kira_w47_mach_xpc_selftest(void) {
 
     union {
         struct cmsghdr align;
-        uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_W47_XPC_MAX_FDS)];
+        uint8_t buf[CMSG_SPACE(sizeof(int) * KIRA_XPC_MAX_FDS)];
     } rx_cmsg;
     memset(&rx_cmsg, 0, sizeof(rx_cmsg));
 
@@ -834,67 +1668,66 @@ int kira_w47_mach_xpc_selftest(void) {
 
     /* Bounds & descriptor rejection: OOL count, message/reply size, cyclic fd, NULL buffers */
     int too_many[5] = { pfd[0], pfd[0], pfd[0], pfd[0], pfd[0] };
-    if (kira_w47_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
-                                         too_many, 5u, NULL, 0u, NULL) >= 0) {
+    if (kira_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
+                                     too_many, 5u, NULL, 0u, NULL) >= 0) {
         rc = -10;
         goto cleanup;
     }
-    if (kira_w47_xpc_send_recv_seqpacket(sv[0], req_msg, 0u,
-                                         NULL, 0u, NULL, 0u, NULL) >= 0 ||
-        kira_w47_xpc_send_recv_seqpacket(sv[0], NULL, sizeof(req_msg),
-                                         NULL, 0u, NULL, 0u, NULL) >= 0 ||
-        kira_w47_xpc_send_recv_seqpacket(sv[0], req_msg, KIRA_XPC_MAX_PAYLOAD + 1u,
-                                         NULL, 0u, NULL, 0u, NULL) >= 0 ||
-        kira_w47_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
-                                         NULL, 0u, reply_buf, KIRA_XPC_MAX_PAYLOAD + 1u, &reply_len) >= 0 ||
-        kira_w47_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
-                                         &sv[0], 1u, NULL, 0u, NULL) >= 0) {
+    if (kira_xpc_send_recv_seqpacket(sv[0], req_msg, 0u,
+                                     NULL, 0u, NULL, 0u, NULL) >= 0 ||
+        kira_xpc_send_recv_seqpacket(sv[0], NULL, sizeof(req_msg),
+                                     NULL, 0u, NULL, 0u, NULL) >= 0 ||
+        kira_xpc_send_recv_seqpacket(sv[0], req_msg, KIRA_XPC_MAX_PAYLOAD + 1u,
+                                     NULL, 0u, NULL, 0u, NULL) >= 0 ||
+        kira_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
+                                     NULL, 0u, reply_buf, KIRA_XPC_MAX_PAYLOAD + 1u, &reply_len) >= 0 ||
+        kira_xpc_send_recv_seqpacket(sv[0], req_msg, sizeof(req_msg),
+                                     &sv[0], 1u, NULL, 0u, NULL) >= 0) {
         rc = -11;
         goto cleanup;
     }
 
     /* pidfd / fallback verification */
     int32_t self_pid = (int32_t)getpid();
-    kira_w47_xpc_peer_t peer;
+    kira_xpc_peer_t peer;
     memset(&peer, 0, sizeof(peer));
 
 #ifdef SYS_pidfd_open
     pidfd = (int)syscall(SYS_pidfd_open, self_pid, 0u);
 #endif
     if (pidfd >= 0) {
-        if (kira_w47_xpc_verify_pidfd(pidfd, self_pid, &peer) != 0 ||
+        if (kira_xpc_verify_pidfd(pidfd, self_pid, &peer) != 0 ||
             peer.pid != self_pid) {
             rc = -12;
             goto cleanup;
         }
     } else {
-        /* Fallback check if pidfd_open is unavailable in host kernel/sandbox */
         peer.pid = self_pid;
         (void)read_proc_starttime(self_pid, &peer.starttime_ticks);
     }
 
-    if (kira_w47_xpc_verify_pidfd(-1, self_pid, &peer) >= 0 || peer.pid != 0 ||
-        kira_w47_xpc_verify_pidfd(pfd[0], self_pid, &peer) >= 0 || peer.pid != 0) {
+    if (kira_xpc_verify_pidfd(-1, self_pid, &peer) >= 0 || peer.pid != 0 ||
+        kira_xpc_verify_pidfd(pfd[0], self_pid, &peer) >= 0 || peer.pid != 0) {
         rc = -13;
         goto cleanup;
     }
 
     /* Capability bitmask allow/deny checks */
     peer.pid = self_pid;
-    peer.caps = KIRA_W47_XPC_CAP_IPC | KIRA_W47_XPC_CAP_SHM;
-    if (kira_w47_xpc_check_caps(&peer, KIRA_W47_XPC_CAP_IPC) != 0 ||
-        kira_w47_xpc_check_caps(&peer, KIRA_W47_XPC_CAP_IPC | KIRA_W47_XPC_CAP_SHM) != 0) {
+    peer.caps = KIRA_XPC_CAP_IPC | KIRA_XPC_CAP_SHM;
+    if (kira_xpc_check_caps(&peer, KIRA_XPC_CAP_IPC) != 0 ||
+        kira_xpc_check_caps(&peer, KIRA_XPC_CAP_IPC | KIRA_XPC_CAP_SHM) != 0) {
         rc = -14;
         goto cleanup;
     }
-    kira_w47_xpc_peer_t bad_caps = peer;
+    kira_xpc_peer_t bad_caps = peer;
     bad_caps.caps |= (1u << 20);
-    if (kira_w47_xpc_check_caps(&peer, KIRA_W47_XPC_CAP_GPU) >= 0 ||
-        kira_w47_xpc_check_caps(&peer, KIRA_W47_XPC_CAP_IPC | KIRA_W47_XPC_CAP_SANDBOX) >= 0 ||
-        kira_w47_xpc_check_caps(&peer, 0u) >= 0 ||
-        kira_w47_xpc_check_caps(&peer, (1u << 10)) >= 0 ||
-        kira_w47_xpc_check_caps(&bad_caps, KIRA_W47_XPC_CAP_IPC) >= 0 ||
-        kira_w47_xpc_check_caps(NULL, KIRA_W47_XPC_CAP_IPC) >= 0) {
+    if (kira_xpc_check_caps(&peer, KIRA_XPC_CAP_GPU) >= 0 ||
+        kira_xpc_check_caps(&peer, KIRA_XPC_CAP_IPC | KIRA_XPC_CAP_SANDBOX) >= 0 ||
+        kira_xpc_check_caps(&peer, 0u) >= 0 ||
+        kira_xpc_check_caps(&peer, (1u << 10)) >= 0 ||
+        kira_xpc_check_caps(&bad_caps, KIRA_XPC_CAP_IPC) >= 0 ||
+        kira_xpc_check_caps(NULL, KIRA_XPC_CAP_IPC) >= 0) {
         rc = -15;
         goto cleanup;
     }
@@ -919,4 +1752,59 @@ cleanup:
         close(sv[1]);
     }
     return rc;
+}
+
+/*
+ * Compatibility wrapper for kira_xpc_verify_pidfd.
+ * requires:   out != NULL, expected_pid > 0, pidfd >= 0.
+ * ensures:    delegates to kira_xpc_verify_pidfd.
+ * terminates: bounded I/O
+ * effects:    reads procfs and mutates *out.
+ */
+int kira_w47_xpc_verify_pidfd(int pidfd,
+                              int32_t expected_pid,
+                              kira_w47_xpc_peer_t *out) {
+    return kira_xpc_verify_pidfd(pidfd, expected_pid, out);
+}
+
+/*
+ * Compatibility wrapper for kira_xpc_check_caps.
+ * requires:   peer != NULL, peer->pid > 0, required_caps != 0.
+ * ensures:    delegates to kira_xpc_check_caps.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+int kira_w47_xpc_check_caps(const kira_w47_xpc_peer_t *peer,
+                            uint32_t required_caps) {
+    return kira_xpc_check_caps(peer, required_caps);
+}
+
+/*
+ * Compatibility wrapper for kira_xpc_send_recv_seqpacket.
+ * requires:   sock_fd >= 0, payload != NULL, 0 < len <= KIRA_XPC_MAX_PAYLOAD.
+ * ensures:    delegates to kira_xpc_send_recv_seqpacket.
+ * terminates: bounded by socket send/recv
+ * effects:    performs socket I/O and closes any received FDs.
+ */
+int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
+                                     const void *payload,
+                                     size_t len,
+                                     const int *fds,
+                                     size_t nfds,
+                                     uint8_t *out_buf,
+                                     size_t out_cap,
+                                     size_t *out_len) {
+    return kira_xpc_send_recv_seqpacket(sock_fd, payload, len, fds, nfds,
+                                        out_buf, out_cap, out_len);
+}
+
+/*
+ * Compatibility wrapper for kira_xpc_selftest.
+ * requires:   none
+ * ensures:    delegates to kira_xpc_selftest.
+ * terminates: bounded
+ * effects:    creates and closes temporary descriptors.
+ */
+int kira_w47_mach_xpc_selftest(void) {
+    return kira_xpc_selftest();
 }

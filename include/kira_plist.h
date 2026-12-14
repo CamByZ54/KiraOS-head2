@@ -11,8 +11,8 @@ extern "C" {
 
 #define KIRA_PLIST_MAX_STR        256u
 #define KIRA_PLIST_MAX_DEPTH      32u
-#define KIRA_PLIST_MAX_BYTES      (4u * 1024u * 1024u)
-#define KIRA_PLIST_MAX_OBJS       65536u
+#define KIRA_PLIST_MAX_BYTES      ((size_t)256u * 1024u * 1024u)
+#define KIRA_PLIST_MAX_OBJS       1048576u
 #define KIRA_PLIST_MAX_ENT_GROUPS 8u
 #define KIRA_PLIST_ENT_GROUP_LEN  64u
 
@@ -51,9 +51,35 @@ typedef struct {
     uint32_t entry_count;
 } kira_plist_entitlements_t;
 
+/*
+ * Contract: kira_plist_parse_buf
+ *   requires:   buf != NULL, out != NULL, 0 < len <= KIRA_PLIST_MAX_BYTES.
+ *   ensures:    returns KIRA_PLIST_OK and populates *out on valid XML or bplist00
+ *               Info.plist; otherwise zero-initializes *out and returns < 0.
+ *   terminates: bounded by input len, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    writes *out; may allocate/free a 2 MiB MADV_HUGEPAGE arena.
+ */
 int kira_plist_parse_buf(const uint8_t *buf, size_t len, kira_plist_info_t *out);
+
+/*
+ * Contract: kira_plist_parse_entitlements
+ *   requires:   buf != NULL, out != NULL, 0 < len <= KIRA_PLIST_MAX_BYTES.
+ *   ensures:    returns KIRA_PLIST_OK and populates *out on valid XML or bplist00
+ *               entitlements plist; otherwise zero-initializes *out and returns < 0.
+ *   terminates: bounded by input len, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    writes *out; may allocate/free a 2 MiB MADV_HUGEPAGE arena.
+ */
 int kira_plist_parse_entitlements(const uint8_t *buf, size_t len,
                                   kira_plist_entitlements_t *out);
+
+/*
+ * Contract: kira_plist_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all XML, bplist00, hugepage arena, cycle, overflow,
+ *               depth, and UTF-8/NUL-byte hardening checks pass; < 0 otherwise.
+ *   terminates: O(test_cases), bounded.
+ *   effects:    allocates/frees temporary 2 MiB MADV_HUGEPAGE test arenas.
+ */
 int kira_plist_selftest(void);
 
 #ifdef __cplusplus

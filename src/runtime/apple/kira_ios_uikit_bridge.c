@@ -1,3 +1,10 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "kira_ios_uikit_bridge.h"
 
 #include <errno.h>
@@ -8,10 +15,11 @@
 
 /*
  * Contract: kira_ios_uikit_bridge_module
- *   requires:   non-NULL UIKit surface/event descriptor.
- *   ensures:    validates scale factor, safe-area insets, and event bounds.
- *   terminates: constant time.
- *   effects:    updates UIKit bridge state only.
+ *   requires:   non-NULL UIKit surface, view, display, or arena descriptor.
+ *   ensures:    validates scale factor, DPI, safe-area insets, lifecycle transitions,
+ *               touch bounds, and 2 MiB MADV_HUGEPAGE arena invariants.
+ *   terminates: bounded O(1) or O(layer_count) per operation.
+ *   effects:    updates caller-provided outputs or arena state only; 0 B BSS.
  */
 
 #define KIRA_CAMETAL_BPP              4U
@@ -20,27 +28,87 @@
 #define KIRA_UIKIT_NS_PER_SEC         1000000000ULL
 #define KIRA_UIKIT_Q16_SCALE          65536.0
 #define KIRA_CG_MAX_BPP               16U
+#define KIRA_UIKIT_ARENA_ALIGN        64U
 
+/*
+ * Contract: is_valid_fourcc
+ *   requires:   none.
+ *   ensures:    returns true iff fourcc is ARGB8888, XRGB8888, or ABGR8888.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_valid_fourcc(uint32_t fourcc) {
     return fourcc == KIRA_CAMETAL_FOURCC_ARGB8888 ||
            fourcc == KIRA_CAMETAL_FOURCC_XRGB8888 ||
            fourcc == KIRA_CAMETAL_FOURCC_ABGR8888;
 }
 
+/*
+ * Contract: is_valid_dim
+ *   requires:   none.
+ *   ensures:    returns true iff dim is in [KIRA_CAMETAL_MIN_DIM, KIRA_CAMETAL_MAX_DIM].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_valid_dim(uint32_t dim) {
     return dim >= KIRA_CAMETAL_MIN_DIM && dim <= KIRA_CAMETAL_MAX_DIM;
 }
 
+/*
+ * Contract: is_valid_refresh_hz
+ *   requires:   none.
+ *   ensures:    returns true iff hz is in [KIRA_UIKIT_MIN_REFRESH_HZ, KIRA_UIKIT_MAX_REFRESH_HZ].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_valid_refresh_hz(uint32_t hz) {
     return hz >= KIRA_UIKIT_MIN_REFRESH_HZ && hz <= KIRA_UIKIT_MAX_REFRESH_HZ;
 }
 
+/*
+ * Contract: is_valid_scale_factor
+ *   requires:   none.
+ *   ensures:    returns true iff scale is 1, 2, or 3.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_valid_scale_factor(uint32_t scale) {
     return scale == KIRA_UIKIT_SCALE_1X ||
            scale == KIRA_UIKIT_SCALE_2X ||
            scale == KIRA_UIKIT_SCALE_3X;
 }
 
+/*
+ * Contract: is_valid_dpi
+ *   requires:   none.
+ *   ensures:    returns true iff dpi is in [KIRA_UIKIT_MIN_DPI, KIRA_UIKIT_MAX_DPI].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool is_valid_dpi(uint32_t dpi) {
+    return dpi >= KIRA_UIKIT_MIN_DPI && dpi <= KIRA_UIKIT_MAX_DPI;
+}
+
+/*
+ * Contract: is_valid_lifecycle_state
+ *   requires:   none.
+ *   ensures:    returns true iff state is a defined kira_uikit_lifecycle_state_t value.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool is_valid_lifecycle_state(kira_uikit_lifecycle_state_t state) {
+    return state >= KIRA_UIKIT_STATE_UNINITIALIZED &&
+           state <= KIRA_UIKIT_STATE_TERMINATED;
+}
+
+/*
+ * Contract: map_touch_phase
+ *   requires:   out_opcode != NULL.
+ *   ensures:    on 0, *out_opcode holds the matching KIRA_WL_TOUCH_* opcode;
+ *               otherwise returns -EINVAL.
+ *   terminates: O(1)
+ *   effects:    writes *out_opcode on success.
+ */
 static int map_touch_phase(kira_uitouch_phase_t phase, uint32_t *out_opcode) {
     if (out_opcode == NULL) {
         return -EINVAL;
@@ -64,33 +132,75 @@ static int map_touch_phase(kira_uitouch_phase_t phase, uint32_t *out_opcode) {
     }
 }
 
-static int32_t clamp_q16_i64_to_fixed24_8(int64_t val, uint32_t max_dim) {
-    if (max_dim > KIRA_CAMETAL_MAX_DIM) {
-        max_dim = KIRA_CAMETAL_MAX_DIM;
+/*
+ * Contract: clamp_q16_i64_range_to_fixed24_8
+ *   requires:   min_px <= max_px <= KIRA_CAMETAL_MAX_DIM.
+ *   ensures:    clamps Q16.16 coordinate val to [min_px, max_px] and converts
+ *               to rounded wl_fixed_t (24.8) without signed overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int32_t clamp_q16_i64_range_to_fixed24_8(int64_t val,
+                                                uint32_t min_px,
+                                                uint32_t max_px) {
+    if (max_px > KIRA_CAMETAL_MAX_DIM) {
+        max_px = KIRA_CAMETAL_MAX_DIM;
+    }
+    if (min_px > max_px) {
+        min_px = max_px;
     }
 
-    int64_t max_q16 = (int64_t)((uint64_t)max_dim << 16);
+    int64_t min_q16 = (int64_t)((uint64_t)min_px << 16);
+    int64_t max_q16 = (int64_t)((uint64_t)max_px << 16);
 
-    if (val <= 0) {
-        return 0;
-    }
-    if (val > max_q16) {
+    if (val <= min_q16) {
+        val = min_q16;
+    } else if (val > max_q16) {
         val = max_q16;
     }
 
     uint64_t fixed = ((uint64_t)val + 128ULL) >> 8;
-    uint64_t max_fixed = (uint64_t)max_dim << 8;
-    if (fixed > max_fixed) {
+    uint64_t min_fixed = (uint64_t)min_px << 8;
+    uint64_t max_fixed = (uint64_t)max_px << 8;
+    if (fixed < min_fixed) {
+        fixed = min_fixed;
+    } else if (fixed > max_fixed) {
         fixed = max_fixed;
     }
 
     return (int32_t)fixed;
 }
 
+/*
+ * Contract: clamp_q16_i64_to_fixed24_8
+ *   requires:   none.
+ *   ensures:    clamps Q16.16 coordinate val to [0, min(max_dim, KIRA_CAMETAL_MAX_DIM)]
+ *               and returns wl_fixed_t (24.8).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int32_t clamp_q16_i64_to_fixed24_8(int64_t val, uint32_t max_dim) {
+    return clamp_q16_i64_range_to_fixed24_8(val, 0U, max_dim);
+}
+
+/*
+ * Contract: clamp_q16_to_fixed24_8
+ *   requires:   none.
+ *   ensures:    clamps 32-bit Q16.16 coordinate to [0, max_dim] in wl_fixed_t (24.8).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static int32_t clamp_q16_to_fixed24_8(int32_t coord_q16, uint32_t max_dim) {
     return clamp_q16_i64_to_fixed24_8((int64_t)coord_q16, max_dim);
 }
 
+/*
+ * Contract: clamp_cgfloat_to_q16
+ *   requires:   out_q16 != NULL, max_dim in [1..8192], coord is finite.
+ *   ensures:    zeroes *out_q16 on error; on 0, *out_q16 is in [0, max_dim << 16].
+ *   terminates: O(1)
+ *   effects:    writes *out_q16.
+ */
 static int clamp_cgfloat_to_q16(double coord, uint32_t max_dim, int32_t *out_q16) {
     if (out_q16 == NULL) {
         return -EINVAL;
@@ -129,6 +239,14 @@ static int clamp_cgfloat_to_q16(double coord, uint32_t max_dim, int32_t *out_q16
     return 0;
 }
 
+/*
+ * Contract: validate_frame_pacing_fp
+ *   requires:   out_hz != NULL, out_period_ns != NULL, preferred_hz finite in [10..120].
+ *   ensures:    zeroes outputs on error; on 0, *out_hz in [10..120] and
+ *               *out_period_ns == 1000000000ULL / *out_hz.
+ *   terminates: O(1)
+ *   effects:    writes *out_hz and *out_period_ns.
+ */
 static int validate_frame_pacing_fp(double preferred_hz,
                                     uint32_t *out_hz,
                                     uint64_t *out_period_ns) {
@@ -168,6 +286,14 @@ static int validate_frame_pacing_fp(double preferred_hz,
     return 0;
 }
 
+/*
+ * Contract: validate_cg_surface
+ *   requires:   s != NULL.
+ *   ensures:    returns 0 iff s has valid dimensions, bpp in [1..16], aligned
+ *               stride >= width * bpp, and stride * height <= UINT32_MAX.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
 static int validate_cg_surface(const kira_cg_surface_t *s) {
     if (s == NULL) {
         return -EINVAL;
@@ -194,6 +320,45 @@ static int validate_cg_surface(const kira_cg_surface_t *s) {
     return 0;
 }
 
+/*
+ * Contract: validate_display_metrics_struct
+ *   requires:   m != NULL.
+ *   ensures:    returns 0 iff m has valid dims, scale_factor in {1,2,3}, dpi in
+ *               [72..960], and safe_rect_px is non-empty and inside width_px x height_px.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
+static int validate_display_metrics_struct(const kira_uikit_display_metrics_t *m) {
+    if (m == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_dim(m->width_px) || !is_valid_dim(m->height_px)) {
+        return -EINVAL;
+    }
+    if (!is_valid_scale_factor(m->scale_factor) || !is_valid_dpi(m->dpi)) {
+        return -EINVAL;
+    }
+    if (m->safe_rect_px.width == 0U || m->safe_rect_px.height == 0U) {
+        return -EINVAL;
+    }
+    if (m->safe_rect_px.x >= m->width_px || m->safe_rect_px.y >= m->height_px) {
+        return -ERANGE;
+    }
+    if (m->safe_rect_px.width > (m->width_px - m->safe_rect_px.x) ||
+        m->safe_rect_px.height > (m->height_px - m->safe_rect_px.y)) {
+        return -ERANGE;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_validate_frame_pacing
+ *   requires:   out_period_ns != NULL; min_hz, max_hz, preferred_hz in [10..120].
+ *   ensures:    zeroes *out_period_ns on error; on 0, min_hz <= preferred_hz <= max_hz
+ *               and *out_period_ns == 1000000000ULL / preferred_hz.
+ *   terminates: O(1)
+ *   effects:    writes *out_period_ns only.
+ */
 int kira_uikit_validate_frame_pacing(uint32_t min_hz,
                                      uint32_t max_hz,
                                      uint32_t preferred_hz,
@@ -216,6 +381,14 @@ int kira_uikit_validate_frame_pacing(uint32_t min_hz,
     return 0;
 }
 
+/*
+ * Contract: kira_uikit_validate_view_desc
+ *   requires:   desc != NULL, out != NULL, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out on error; on 0, populates clamped Q16.16 origin,
+ *               pixel extents within surface bounds, and validated frame pacing.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
 int kira_uikit_validate_view_desc(const kira_uikit_view_desc_t *desc,
                                   uint32_t surface_w,
                                   uint32_t surface_h,
@@ -301,6 +474,15 @@ int kira_uikit_validate_view_desc(const kira_uikit_view_desc_t *desc,
     return 0;
 }
 
+/*
+ * Contract: kira_cametal_validate_surface
+ *   requires:   s != NULL pointing to a valid kira_cametal_surface_t.
+ *   ensures:    returns 0 iff dimensions in [1..8192], FourCC supported,
+ *               dmabuf_fd >= 0, sdr_nits <= 10000, and stride/size overflow-safe;
+ *               otherwise returns -EINVAL, -EOVERFLOW, or -EBADF.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
 int kira_cametal_validate_surface(const kira_cametal_surface_t *s) {
     if (s == NULL) {
         return -EINVAL;
@@ -335,6 +517,14 @@ int kira_cametal_validate_surface(const kira_cametal_surface_t *s) {
     return 0;
 }
 
+/*
+ * Contract: kira_uikit_translate_touch
+ *   requires:   in != NULL, out != NULL, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out on error; on 0, clamps coordinates to [0, surface_w] x
+ *               [0, surface_h], converts Q16.16 to wl_fixed_t (24.8), and maps phase.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
 int kira_uikit_translate_touch(const kira_uitouch_event_t *in,
                                uint32_t surface_w,
                                uint32_t surface_h,
@@ -366,6 +556,15 @@ int kira_uikit_translate_touch(const kira_uitouch_event_t *in,
     return 0;
 }
 
+/*
+ * Contract: kira_uikit_batch_touch_frame
+ *   requires:   events != NULL, out_batch != NULL, event_count in [1..10],
+ *               scale_factor in {1, 2, 3}, surface_w/h in [1..8192].
+ *   ensures:    zeroes *out_batch on error; on 0, scales all touches by scale_factor,
+ *               clamps to surface bounds, and appends KIRA_WL_TOUCH_FRAME.
+ *   terminates: O(event_count), bounded by KIRA_UITOUCH_BATCH_MAX
+ *   effects:    writes *out_batch only.
+ */
 int kira_uikit_batch_touch_frame(const kira_uitouch_event_t *events,
                                  uint32_t event_count,
                                  uint32_t scale_factor,
@@ -422,6 +621,14 @@ int kira_uikit_batch_touch_frame(const kira_uitouch_event_t *events,
     return 0;
 }
 
+/*
+ * Contract: kira_cg_validate_dirty_rect
+ *   requires:   surf != NULL, rect != NULL.
+ *   ensures:    zeroes *out_clamped (if non-NULL) on error; on 0, verifies non-zero
+ *               rect with origin inside surf and writes clamped rect to *out_clamped.
+ *   terminates: O(1)
+ *   effects:    writes *out_clamped (if non-NULL) only.
+ */
 int kira_cg_validate_dirty_rect(const kira_cg_surface_t *surf,
                                 const kira_cg_rect_t *rect,
                                 kira_cg_rect_t *out_clamped) {
@@ -454,6 +661,14 @@ int kira_cg_validate_dirty_rect(const kira_cg_surface_t *surf,
     return 0;
 }
 
+/*
+ * Contract: kira_cg_compute_blit_bounds
+ *   requires:   src != NULL, dst != NULL, dirty != NULL.
+ *   ensures:    zeroes non-NULL outputs on error; on 0, computes overflow-safe
+ *               clipped source/destination rects and row_bytes for same-bpp blit.
+ *   terminates: O(1)
+ *   effects:    writes non-NULL out_src_rect, out_dst_rect, out_row_bytes only.
+ */
 int kira_cg_compute_blit_bounds(const kira_cg_surface_t *src,
                                 const kira_cg_surface_t *dst,
                                 const kira_cg_rect_t *dirty,
@@ -527,6 +742,485 @@ int kira_cg_compute_blit_bounds(const kira_cg_surface_t *src,
     return 0;
 }
 
+/*
+ * Contract: kira_uikit_resolve_display_metrics
+ *   requires:   out != NULL, width_px/height_px in [1..8192], scale_factor in {1,2,3},
+ *               dpi in [72..960].
+ *   ensures:    zeroes *out on error; on 0, converts point safe-area insets to pixels
+ *               without overflow and guarantees safe_rect_px has >= 1x1 extent.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_resolve_display_metrics(uint32_t width_px,
+                                       uint32_t height_px,
+                                       uint32_t scale_factor,
+                                       uint32_t dpi,
+                                       const kira_uikit_safe_area_t *safe_insets_pt,
+                                       kira_uikit_display_metrics_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (out == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_dim(width_px) || !is_valid_dim(height_px)) {
+        return -EINVAL;
+    }
+    if (!is_valid_scale_factor(scale_factor) || !is_valid_dpi(dpi)) {
+        return -EINVAL;
+    }
+
+    kira_uikit_safe_area_t insets = { 0U, 0U, 0U, 0U };
+    if (safe_insets_pt != NULL) {
+        insets = *safe_insets_pt;
+    }
+
+    uint64_t top_px64    = (uint64_t)insets.top_pt * (uint64_t)scale_factor;
+    uint64_t bottom_px64 = (uint64_t)insets.bottom_pt * (uint64_t)scale_factor;
+    uint64_t left_px64   = (uint64_t)insets.left_pt * (uint64_t)scale_factor;
+    uint64_t right_px64  = (uint64_t)insets.right_pt * (uint64_t)scale_factor;
+
+    if (top_px64 >= (uint64_t)height_px || bottom_px64 >= (uint64_t)height_px ||
+        left_px64 >= (uint64_t)width_px || right_px64 >= (uint64_t)width_px) {
+        return -ERANGE;
+    }
+    if ((top_px64 + bottom_px64) >= (uint64_t)height_px ||
+        (left_px64 + right_px64) >= (uint64_t)width_px) {
+        return -ERANGE;
+    }
+
+    out->width_px            = width_px;
+    out->height_px           = height_px;
+    out->scale_factor        = scale_factor;
+    out->dpi                 = dpi;
+    out->safe_area_pt        = insets;
+    out->safe_rect_px.x      = (uint32_t)left_px64;
+    out->safe_rect_px.y      = (uint32_t)top_px64;
+    out->safe_rect_px.width  = width_px - (uint32_t)(left_px64 + right_px64);
+    out->safe_rect_px.height = height_px - (uint32_t)(top_px64 + bottom_px64);
+
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_transform_touch_safe
+ *   requires:   in != NULL, metrics != NULL, out != NULL.
+ *   ensures:    zeroes *out on error; on 0, scales touch by metrics->scale_factor
+ *               and clamps to safe_rect_px (if clamp_to_safe_area) or full surface.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_transform_touch_safe(const kira_uitouch_event_t *in,
+                                    const kira_uikit_display_metrics_t *metrics,
+                                    bool clamp_to_safe_area,
+                                    kira_wl_touch_msg_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (in == NULL || metrics == NULL || out == NULL) {
+        return -EINVAL;
+    }
+    int rc = validate_display_metrics_struct(metrics);
+    if (rc != 0) {
+        return rc;
+    }
+    if (in->touch_id > KIRA_UITOUCH_MAX_ID) {
+        return -EINVAL;
+    }
+
+    uint32_t opcode = 0U;
+    if (map_touch_phase(in->phase, &opcode) != 0) {
+        return -EINVAL;
+    }
+
+    uint32_t min_x = 0U;
+    uint32_t max_x = metrics->width_px;
+    uint32_t min_y = 0U;
+    uint32_t max_y = metrics->height_px;
+    if (clamp_to_safe_area) {
+        min_x = metrics->safe_rect_px.x;
+        max_x = metrics->safe_rect_px.x + metrics->safe_rect_px.width;
+        min_y = metrics->safe_rect_px.y;
+        max_y = metrics->safe_rect_px.y + metrics->safe_rect_px.height;
+    }
+
+    int64_t scaled_x_q16 = (int64_t)in->x_q16 * (int64_t)metrics->scale_factor;
+    int64_t scaled_y_q16 = (int64_t)in->y_q16 * (int64_t)metrics->scale_factor;
+
+    out->wl_opcode   = opcode;
+    out->id          = (int32_t)in->touch_id;
+    out->x_fixed24_8 = clamp_q16_i64_range_to_fixed24_8(scaled_x_q16, min_x, max_x);
+    out->y_fixed24_8 = clamp_q16_i64_range_to_fixed24_8(scaled_y_q16, min_y, max_y);
+    out->time_ms     = in->timestamp_ms;
+
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_lifecycle_transition
+ *   requires:   out_next != NULL; current and event are valid enum values.
+ *   ensures:    on 0, *out_next holds the valid successor lifecycle state;
+ *               returns -EINVAL on invalid args/enums, -EPERM on disallowed transition.
+ *   terminates: O(1)
+ *   effects:    writes *out_next only.
+ */
+int kira_uikit_lifecycle_transition(kira_uikit_lifecycle_state_t current,
+                                    kira_uikit_lifecycle_event_t event,
+                                    kira_uikit_lifecycle_state_t *out_next) {
+    if (out_next == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_lifecycle_state(current)) {
+        return -EINVAL;
+    }
+    if (event < KIRA_UIKIT_EV_DID_FINISH_LAUNCHING ||
+        event > KIRA_UIKIT_EV_WILL_TERMINATE) {
+        return -EINVAL;
+    }
+
+    switch (current) {
+    case KIRA_UIKIT_STATE_UNINITIALIZED:
+    case KIRA_UIKIT_STATE_LAUNCHING:
+        if (event == KIRA_UIKIT_EV_DID_FINISH_LAUNCHING) {
+            *out_next = KIRA_UIKIT_STATE_INACTIVE;
+            return 0;
+        }
+        if (current == KIRA_UIKIT_STATE_LAUNCHING &&
+            event == KIRA_UIKIT_EV_WILL_TERMINATE) {
+            *out_next = KIRA_UIKIT_STATE_TERMINATED;
+            return 0;
+        }
+        return -EPERM;
+
+    case KIRA_UIKIT_STATE_INACTIVE:
+        if (event == KIRA_UIKIT_EV_DID_BECOME_ACTIVE) {
+            *out_next = KIRA_UIKIT_STATE_ACTIVE;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_DID_ENTER_BACKGROUND) {
+            *out_next = KIRA_UIKIT_STATE_BACKGROUND;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_WILL_TERMINATE) {
+            *out_next = KIRA_UIKIT_STATE_TERMINATED;
+            return 0;
+        }
+        return -EPERM;
+
+    case KIRA_UIKIT_STATE_ACTIVE:
+        if (event == KIRA_UIKIT_EV_WILL_RESIGN_ACTIVE) {
+            *out_next = KIRA_UIKIT_STATE_INACTIVE;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_WILL_TERMINATE) {
+            *out_next = KIRA_UIKIT_STATE_TERMINATED;
+            return 0;
+        }
+        return -EPERM;
+
+    case KIRA_UIKIT_STATE_BACKGROUND:
+        if (event == KIRA_UIKIT_EV_WILL_ENTER_FOREGROUND) {
+            *out_next = KIRA_UIKIT_STATE_INACTIVE;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_DID_SUSPEND) {
+            *out_next = KIRA_UIKIT_STATE_SUSPENDED;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_WILL_TERMINATE) {
+            *out_next = KIRA_UIKIT_STATE_TERMINATED;
+            return 0;
+        }
+        return -EPERM;
+
+    case KIRA_UIKIT_STATE_SUSPENDED:
+        if (event == KIRA_UIKIT_EV_WILL_ENTER_FOREGROUND) {
+            *out_next = KIRA_UIKIT_STATE_INACTIVE;
+            return 0;
+        }
+        if (event == KIRA_UIKIT_EV_WILL_TERMINATE) {
+            *out_next = KIRA_UIKIT_STATE_TERMINATED;
+            return 0;
+        }
+        return -EPERM;
+
+    case KIRA_UIKIT_STATE_TERMINATED:
+    default:
+        return -EPERM;
+    }
+}
+
+/*
+ * Contract: kira_uikit_arena_init
+ *   requires:   arena != NULL; layer_cap > 0 || touch_cap > 0.
+ *   ensures:    zeroes *arena on error; on 0, backs layer and touch arrays via
+ *               kira_huge_alloc (2 MiB MADV_HUGEPAGE when >= 2 MiB or prefer_hugepage),
+ *               with no 4 MiB cap.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into arena->backing and initializes *arena.
+ */
+int kira_uikit_arena_init(kira_uikit_bridge_arena_t *arena,
+                          uint32_t layer_cap,
+                          uint32_t touch_cap,
+                          bool prefer_hugepage) {
+    if (arena == NULL) {
+        return -EINVAL;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    if (layer_cap == 0U && touch_cap == 0U) {
+        return -EINVAL;
+    }
+
+    uint64_t raw_layer_bytes64 = (uint64_t)layer_cap * (uint64_t)sizeof(kira_uikit_layer_desc_t);
+#if SIZE_MAX < UINT64_MAX
+    if (raw_layer_bytes64 > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+#endif
+    size_t raw_layer_bytes = (size_t)raw_layer_bytes64;
+    size_t layer_bytes = kira_huge_align_up(raw_layer_bytes, KIRA_UIKIT_ARENA_ALIGN);
+    if (raw_layer_bytes > 0U && layer_bytes == 0U) {
+        return -EOVERFLOW;
+    }
+
+    uint64_t raw_touch_bytes64 = (uint64_t)touch_cap * (uint64_t)sizeof(kira_wl_touch_msg_t);
+#if SIZE_MAX < UINT64_MAX
+    if (raw_touch_bytes64 > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+#endif
+    size_t raw_touch_bytes = (size_t)raw_touch_bytes64;
+    size_t touch_bytes = kira_huge_align_up(raw_touch_bytes, KIRA_UIKIT_ARENA_ALIGN);
+    if (raw_touch_bytes > 0U && touch_bytes == 0U) {
+        return -EOVERFLOW;
+    }
+
+    if (layer_bytes > SIZE_MAX - touch_bytes) {
+        return -EOVERFLOW;
+    }
+    size_t total_bytes = layer_bytes + touch_bytes;
+    if (total_bytes == 0U) {
+        return -EINVAL;
+    }
+
+    size_t alloc_bytes = total_bytes;
+    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
+        alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    if (!kira_huge_alloc(alloc_bytes, true, &arena->backing)) {
+        memset(arena, 0, sizeof(*arena));
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->backing, alloc_bytes)) {
+        kira_huge_free(&arena->backing);
+        memset(arena, 0, sizeof(*arena));
+        return -ENOMEM;
+    }
+
+    uint8_t *base = (uint8_t *)arena->backing.ptr;
+    arena->layers          = (layer_cap > 0U) ? (kira_uikit_layer_desc_t *)(void *)base : NULL;
+    arena->touch_ring      = (touch_cap > 0U) ? (kira_wl_touch_msg_t *)(void *)(base + layer_bytes) : NULL;
+    arena->layer_cap       = layer_cap;
+    arena->touch_cap       = touch_cap;
+    arena->total_bytes     = total_bytes;
+    arena->lifecycle_state = KIRA_UIKIT_STATE_LAUNCHING;
+
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_arena_destroy
+ *   requires:   none (safe on NULL or already-destroyed arena).
+ *   ensures:    releases backing via kira_huge_free and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    frees arena->backing and zeroes *arena.
+ */
+void kira_uikit_arena_destroy(kira_uikit_bridge_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->backing);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_uikit_arena_set_display
+ *   requires:   arena != NULL, metrics != NULL.
+ *   ensures:    validates metrics and stores display configuration in arena.
+ *   terminates: O(1)
+ *   effects:    updates arena->display and arena->display_configured on 0.
+ */
+int kira_uikit_arena_set_display(kira_uikit_bridge_arena_t *arena,
+                                 const kira_uikit_display_metrics_t *metrics) {
+    if (arena == NULL || metrics == NULL) {
+        return -EINVAL;
+    }
+    int rc = validate_display_metrics_struct(metrics);
+    if (rc != 0) {
+        return rc;
+    }
+    arena->display            = *metrics;
+    arena->display_configured = true;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_arena_step_lifecycle
+ *   requires:   arena != NULL.
+ *   ensures:    advances arena->lifecycle_state via kira_uikit_lifecycle_transition;
+ *               flushes pending touch ring on transition out of ACTIVE/INACTIVE.
+ *   terminates: O(1)
+ *   effects:    updates arena->lifecycle_state and touch queue cursors on 0.
+ */
+int kira_uikit_arena_step_lifecycle(kira_uikit_bridge_arena_t *arena,
+                                    kira_uikit_lifecycle_event_t event) {
+    if (arena == NULL) {
+        return -EINVAL;
+    }
+    kira_uikit_lifecycle_state_t next = arena->lifecycle_state;
+    int rc = kira_uikit_lifecycle_transition(arena->lifecycle_state, event, &next);
+    if (rc != 0) {
+        return rc;
+    }
+
+    arena->lifecycle_state = next;
+    if (next == KIRA_UIKIT_STATE_BACKGROUND ||
+        next == KIRA_UIKIT_STATE_SUSPENDED ||
+        next == KIRA_UIKIT_STATE_TERMINATED) {
+        arena->touch_head  = 0U;
+        arena->touch_tail  = 0U;
+        arena->touch_count = 0U;
+    }
+    if (next == KIRA_UIKIT_STATE_TERMINATED) {
+        arena->layer_count = 0U;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_arena_upsert_layer
+ *   requires:   arena != NULL, layer != NULL, layer->layer_id != 0.
+ *   ensures:    validates layer surface and view bounds; updates matching layer_id
+ *               or appends up to layer_cap (returns -ENOSPC if full).
+ *   terminates: O(layer_count)
+ *   effects:    writes into arena->layers and updates arena->layer_count.
+ */
+int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
+                                  const kira_uikit_layer_desc_t *layer) {
+    if (arena == NULL || layer == NULL || arena->layers == NULL) {
+        return -EINVAL;
+    }
+    if (layer->layer_id == 0ULL) {
+        return -EINVAL;
+    }
+
+    int rc = kira_cametal_validate_surface(&layer->surface);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!is_valid_dim(layer->view.width_px) || !is_valid_dim(layer->view.height_px) ||
+        !is_valid_refresh_hz(layer->view.refresh_hz)) {
+        return -EINVAL;
+    }
+    if (layer->view.frame_period_ns != (KIRA_UIKIT_NS_PER_SEC / (uint64_t)layer->view.refresh_hz)) {
+        return -EINVAL;
+    }
+    if (arena->display_configured) {
+        if (layer->view.width_px > arena->display.width_px ||
+            layer->view.height_px > arena->display.height_px) {
+            return -ERANGE;
+        }
+    }
+
+    for (uint32_t i = 0U; i < arena->layer_count; ++i) {
+        if (arena->layers[i].layer_id == layer->layer_id) {
+            arena->layers[i] = *layer;
+            return 0;
+        }
+    }
+
+    if (arena->layer_count >= arena->layer_cap) {
+        return -ENOSPC;
+    }
+    arena->layers[arena->layer_count] = *layer;
+    arena->layer_count++;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_arena_enqueue_touch
+ *   requires:   arena != NULL, ev != NULL.
+ *   ensures:    requires ACTIVE lifecycle state and configured display; transforms
+ *               and enqueues touch into arena->touch_ring (-ENOSPC if full).
+ *   terminates: O(1)
+ *   effects:    writes into arena->touch_ring or increments dropped_touches.
+ */
+int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
+                                   const kira_uitouch_event_t *ev,
+                                   bool clamp_to_safe_area) {
+    if (arena == NULL || ev == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
+        return -EINVAL;
+    }
+    if (arena->lifecycle_state != KIRA_UIKIT_STATE_ACTIVE) {
+        return -EPERM;
+    }
+    if (!arena->display_configured) {
+        return -EINVAL;
+    }
+
+    kira_wl_touch_msg_t msg;
+    int rc = kira_uikit_transform_touch_safe(ev, &arena->display, clamp_to_safe_area, &msg);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (arena->touch_count >= arena->touch_cap) {
+        arena->dropped_touches++;
+        return -ENOSPC;
+    }
+
+    arena->touch_ring[arena->touch_tail] = msg;
+    arena->touch_tail = (arena->touch_tail + 1U) % arena->touch_cap;
+    arena->touch_count++;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_arena_dequeue_touch
+ *   requires:   arena != NULL, out_msg != NULL.
+ *   ensures:    zeroes *out_msg and returns -EAGAIN if empty; otherwise pops FIFO
+ *               message into *out_msg and returns 0.
+ *   terminates: O(1)
+ *   effects:    writes *out_msg and advances arena->touch_head / touch_count.
+ */
+int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
+                                   kira_wl_touch_msg_t *out_msg) {
+    if (out_msg != NULL) {
+        memset(out_msg, 0, sizeof(*out_msg));
+    }
+    if (arena == NULL || out_msg == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
+        return -EINVAL;
+    }
+    if (arena->touch_count == 0U) {
+        return -EAGAIN;
+    }
+
+    *out_msg = arena->touch_ring[arena->touch_head];
+    arena->touch_head = (arena->touch_head + 1U) % arena->touch_cap;
+    arena->touch_count--;
+    return 0;
+}
+
+/*
+ * Contract: kira_ios_uikit_bridge_selftest
+ *   requires:   none.
+ *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
+ *               lifecycle FSM, and 2 MiB+ MADV_HUGEPAGE arena paths; returns 0 on pass.
+ *   terminates: bounded by fixed test vectors.
+ *   effects:    allocates and frees temporary test arenas; 0 B persistent side effects.
+ */
 int kira_ios_uikit_bridge_selftest(void) {
     kira_cametal_surface_t surf = {
         .width         = 1920U,
@@ -841,6 +1535,167 @@ int kira_ios_uikit_bridge_selftest(void) {
         kira_cg_compute_blit_bounds(&cg_src, &cg_dst, &dirty, 1024U, 0U,
                                     &clamped_src, &clamped_dst, &row_bytes) != -ERANGE) {
         return -37;
+    }
+
+    /* Safe-area, scale, and DPI resolution */
+    kira_uikit_safe_area_t insets = {
+        .top_pt    = 59U,
+        .bottom_pt = 34U,
+        .left_pt   = 0U,
+        .right_pt  = 0U
+    };
+    kira_uikit_display_metrics_t metrics;
+    if (kira_uikit_resolve_display_metrics(1179U, 2556U, KIRA_UIKIT_SCALE_3X,
+                                           460U, &insets, &metrics) != 0 ||
+        metrics.safe_rect_px.x != 0U ||
+        metrics.safe_rect_px.y != 177U ||
+        metrics.safe_rect_px.width != 1179U ||
+        metrics.safe_rect_px.height != (2556U - 177U - 102U)) {
+        return -38;
+    }
+
+    /* Safe-area overflow / excessive inset and invalid DPI/scale rejection */
+    kira_uikit_safe_area_t bad_insets = { .top_pt = 500U, .bottom_pt = 500U, .left_pt = 0U, .right_pt = 0U };
+    if (kira_uikit_resolve_display_metrics(1179U, 2556U, KIRA_UIKIT_SCALE_3X,
+                                           460U, &bad_insets, &metrics) != -ERANGE ||
+        kira_uikit_resolve_display_metrics(1179U, 2556U, 4U,
+                                           460U, &insets, &metrics) != -EINVAL ||
+        kira_uikit_resolve_display_metrics(1179U, 2556U, KIRA_UIKIT_SCALE_3X,
+                                           KIRA_UIKIT_MIN_DPI - 1U, &insets, &metrics) != -EINVAL ||
+        kira_uikit_resolve_display_metrics(1179U, 2556U, KIRA_UIKIT_SCALE_3X,
+                                           KIRA_UIKIT_MAX_DPI + 1U, &insets, &metrics) != -EINVAL) {
+        return -39;
+    }
+
+    /* Re-resolve valid metrics and test safe-area touch clamping */
+    if (kira_uikit_resolve_display_metrics(1179U, 2556U, KIRA_UIKIT_SCALE_3X,
+                                           460U, &insets, &metrics) != 0) {
+        return -40;
+    }
+    kira_uitouch_event_t safe_ev = {
+        .touch_id     = 2U,
+        .x_q16        = (100 << 16),
+        .y_q16        = (10 << 16), /* 30 px scaled < 177 px top safe inset */
+        .pressure_q16 = 65536U,
+        .phase        = KIRA_UITOUCH_PHASE_BEGAN,
+        .timestamp_ms = 900U
+    };
+    if (kira_uikit_transform_touch_safe(&safe_ev, &metrics, true, &msg) != 0 ||
+        msg.x_fixed24_8 != (300 << 8) ||
+        msg.y_fixed24_8 != (177 << 8)) {
+        return -41;
+    }
+    if (kira_uikit_transform_touch_safe(&safe_ev, &metrics, false, &msg) != 0 ||
+        msg.y_fixed24_8 != (30 << 8)) {
+        return -42;
+    }
+
+    /* Lifecycle FSM transition validation */
+    kira_uikit_lifecycle_state_t st = KIRA_UIKIT_STATE_UNINITIALIZED;
+    if (kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_BECOME_ACTIVE, &st) != -EPERM ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_FINISH_LAUNCHING, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_INACTIVE ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_BECOME_ACTIVE, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_ACTIVE ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_WILL_RESIGN_ACTIVE, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_INACTIVE ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_ENTER_BACKGROUND, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_BACKGROUND ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_SUSPEND, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_SUSPENDED ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_WILL_ENTER_FOREGROUND, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_INACTIVE ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_WILL_TERMINATE, &st) != 0 ||
+        st != KIRA_UIKIT_STATE_TERMINATED ||
+        kira_uikit_lifecycle_transition(st, KIRA_UIKIT_EV_DID_FINISH_LAUNCHING, &st) != -EPERM) {
+        return -43;
+    }
+
+    /* 2 MiB+ MADV_HUGEPAGE arena (> 4 MiB, proving no 4 MiB cap) */
+    kira_uikit_bridge_arena_t arena;
+    if (kira_uikit_arena_init(&arena, 256U, 262144U, true) != 0) {
+        return -44;
+    }
+    if (arena.total_bytes <= (4U * 1024U * 1024U) ||
+        !kira_huge_truss_buf_valid(&arena.backing, arena.total_bytes)) {
+        kira_uikit_arena_destroy(&arena);
+        return -45;
+    }
+    if (kira_uikit_arena_set_display(&arena, &metrics) != 0) {
+        kira_uikit_arena_destroy(&arena);
+        return -46;
+    }
+
+    /* Reject touch enqueue before ACTIVE */
+    if (kira_uikit_arena_enqueue_touch(&arena, &safe_ev, true) != -EPERM) {
+        kira_uikit_arena_destroy(&arena);
+        return -47;
+    }
+    if (kira_uikit_arena_step_lifecycle(&arena, KIRA_UIKIT_EV_DID_FINISH_LAUNCHING) != 0 ||
+        kira_uikit_arena_step_lifecycle(&arena, KIRA_UIKIT_EV_DID_BECOME_ACTIVE) != 0) {
+        kira_uikit_arena_destroy(&arena);
+        return -48;
+    }
+
+    /* Layer upsert + touch enqueue/dequeue + background flush */
+    kira_uikit_layer_desc_t layer = {
+        .layer_id      = 101ULL,
+        .surface       = {
+            .width         = 1179U,
+            .height        = 2556U,
+            .stride        = 1179U * 4U,
+            .drm_fourcc    = KIRA_CAMETAL_FOURCC_ARGB8888,
+            .dmabuf_fd     = 4,
+            .present_count = 1ULL,
+            .opaque        = true,
+            .sdr_nits      = 600U
+        },
+        .view          = {
+            .origin_x_q16    = 0,
+            .origin_y_q16    = 0,
+            .width_px        = 1179U,
+            .height_px       = 2556U,
+            .refresh_hz      = 120U,
+            .frame_period_ns = 8333333ULL
+        },
+        .z_order       = 1U,
+        .visible       = true,
+        .needs_display = true
+    };
+    if (kira_uikit_arena_upsert_layer(&arena, &layer) != 0 ||
+        arena.layer_count != 1U) {
+        kira_uikit_arena_destroy(&arena);
+        return -49;
+    }
+    layer.z_order = 2U;
+    if (kira_uikit_arena_upsert_layer(&arena, &layer) != 0 ||
+        arena.layer_count != 1U ||
+        arena.layers[0].z_order != 2U) {
+        kira_uikit_arena_destroy(&arena);
+        return -50;
+    }
+
+    if (kira_uikit_arena_enqueue_touch(&arena, &safe_ev, true) != 0 ||
+        arena.touch_count != 1U ||
+        kira_uikit_arena_dequeue_touch(&arena, &msg) != 0 ||
+        msg.y_fixed24_8 != (177 << 8) ||
+        arena.touch_count != 0U ||
+        kira_uikit_arena_dequeue_touch(&arena, &msg) != -EAGAIN) {
+        kira_uikit_arena_destroy(&arena);
+        return -51;
+    }
+
+    if (kira_uikit_arena_enqueue_touch(&arena, &safe_ev, true) != 0 ||
+        kira_uikit_arena_step_lifecycle(&arena, KIRA_UIKIT_EV_WILL_RESIGN_ACTIVE) != 0 ||
+        kira_uikit_arena_step_lifecycle(&arena, KIRA_UIKIT_EV_DID_ENTER_BACKGROUND) != 0 ||
+        arena.touch_count != 0U) {
+        kira_uikit_arena_destroy(&arena);
+        return -52;
+    }
+
+    kira_uikit_arena_destroy(&arena);
+    if (arena.backing.ptr != NULL || arena.layers != NULL) {
+        return -53;
     }
 
     return 0;

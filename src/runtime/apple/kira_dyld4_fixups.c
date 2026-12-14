@@ -1,3 +1,7 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "kira_dyld4_fixups.h"
 
 #include <string.h>
@@ -6,20 +10,34 @@
  * Contract: kira_dyld4_fixups_module
  *   requires:   non-NULL chained-fixups payload and bounded segment table.
  *   ensures:    validates LC_DYLD_CHAINED_FIXUPS pointer chains and page_starts
- *               offsets without out-of-bounds reads.
+ *               offsets without out-of-bounds reads, cycles, or integer wraps.
  *   terminates: bounded by page_count and chain length.
- *   effects:    writes fixup summary struct only.
+ *   effects:    writes caller-owned fixup targets, reports, and HugePage arenas.
  */
 
 /*
  * Kira-Dyld4Fixups Implementation
- * Pure ISO C11, 0 B static .bss, zero malloc/free, zero libm.
+ * Pure ISO C11, 0 B static .bss, zero libm, 2 MiB MADV_HUGEPAGE arena support.
  */
 
+/*
+ * Contract: kira_dyld4_read_u16_le
+ *   requires:   p != NULL and points to >= 2 readable bytes.
+ *   ensures:    returns little-endian uint16_t decoded from p[0..1].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint16_t kira_dyld4_read_u16_le(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0]) | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Contract: kira_dyld4_read_u32_le
+ *   requires:   p != NULL and points to >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t decoded from p[0..3].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t kira_dyld4_read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -27,6 +45,13 @@ static uint32_t kira_dyld4_read_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: kira_dyld4_read_u64_le
+ *   requires:   p != NULL and points to >= 8 readable bytes.
+ *   ensures:    returns little-endian uint64_t decoded from p[0..7].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t kira_dyld4_read_u64_le(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
@@ -38,11 +63,25 @@ static uint64_t kira_dyld4_read_u64_le(const uint8_t *p) {
            ((uint64_t)p[7] << 56);
 }
 
+/*
+ * Contract: kira_dyld4_write_u16_le
+ *   requires:   p != NULL and points to >= 2 writable bytes.
+ *   ensures:    stores v in little-endian order into p[0..1].
+ *   terminates: O(1)
+ *   effects:    writes 2 bytes at p.
+ */
 static void kira_dyld4_write_u16_le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: kira_dyld4_write_u32_le
+ *   requires:   p != NULL and points to >= 4 writable bytes.
+ *   ensures:    stores v in little-endian order into p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes 4 bytes at p.
+ */
 static void kira_dyld4_write_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -50,6 +89,13 @@ static void kira_dyld4_write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: kira_dyld4_write_u64_le
+ *   requires:   p != NULL and points to >= 8 writable bytes.
+ *   ensures:    stores v in little-endian order into p[0..7].
+ *   terminates: O(1)
+ *   effects:    writes 8 bytes at p.
+ */
 static void kira_dyld4_write_u64_le(uint8_t *p, uint64_t v) {
     p[0] = (uint8_t)(v & 0xFFULL);
     p[1] = (uint8_t)((v >> 8) & 0xFFULL);
@@ -61,6 +107,13 @@ static void kira_dyld4_write_u64_le(uint8_t *p, uint64_t v) {
     p[7] = (uint8_t)((v >> 56) & 0xFFULL);
 }
 
+/*
+ * Contract: kira_dyld4_bounded_strlen
+ *   requires:   s != NULL and readable up to max_len or NUL terminator.
+ *   ensures:    returns min(strlen(s), max_len).
+ *   terminates: O(max_len)
+ *   effects:    none (pure)
+ */
 static size_t kira_dyld4_bounded_strlen(const char *s, size_t max_len) {
     size_t i = 0U;
     while (i < max_len && s[i] != '\0') {
@@ -69,6 +122,13 @@ static size_t kira_dyld4_bounded_strlen(const char *s, size_t max_len) {
     return i;
 }
 
+/*
+ * Contract: kira_dyld4_mem_contains
+ *   requires:   haystack[0..hay_len) and needle[0..needle_len) are readable when > 0.
+ *   ensures:    returns true iff needle_len > 0 and needle appears in haystack.
+ *   terminates: O(hay_len * needle_len)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_mem_contains(const char *haystack, size_t hay_len,
                                     const char *needle, size_t needle_len) {
     size_t i;
@@ -84,6 +144,13 @@ static bool kira_dyld4_mem_contains(const char *haystack, size_t hay_len,
     return false;
 }
 
+/*
+ * Contract: kira_dyld4_path_has_dotdot
+ *   requires:   path[0..len) is readable.
+ *   ensures:    returns true iff any slash-delimited segment equals "..".
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_path_has_dotdot(const char *path, size_t len) {
     size_t i = 0U;
     while (i < len) {
@@ -102,6 +169,13 @@ static bool kira_dyld4_path_has_dotdot(const char *path, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_dyld4_has_bundle_anchor
+ *   requires:   root[0..len) is readable.
+ *   ensures:    returns true iff root contains a ".app" or ".ipa" bundle component.
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_has_bundle_anchor(const char *root, size_t len) {
     size_t i;
     if (len < 4U) {
@@ -120,6 +194,13 @@ static bool kira_dyld4_has_bundle_anchor(const char *root, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_dyld4_is_valid_ptr_format
+ *   requires:   none
+ *   ensures:    returns true iff fmt is a supported dyld4 chained pointer format.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_is_valid_ptr_format(uint16_t fmt) {
     return fmt == (uint16_t)KIRA_DYLD4_PTR_ARM64E ||
            fmt == (uint16_t)KIRA_DYLD4_PTR_64 ||
@@ -128,6 +209,13 @@ static bool kira_dyld4_is_valid_ptr_format(uint16_t fmt) {
            fmt == (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24;
 }
 
+/*
+ * Contract: kira_dyld4_is_safe_path_chars
+ *   requires:   s[0..len) is readable.
+ *   ensures:    returns true iff s contains no control chars, DEL, '\\', or "..".
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_is_safe_path_chars(const char *s, size_t len) {
     size_t i;
     for (i = 0U; i < len; i++) {
@@ -139,6 +227,13 @@ static bool kira_dyld4_is_safe_path_chars(const char *s, size_t len) {
     return !kira_dyld4_path_has_dotdot(s, len);
 }
 
+/*
+ * Contract: kira_dyld4_rotl64
+ *   requires:   0 < b < 64.
+ *   ensures:    returns x rotated left by b bits.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t kira_dyld4_rotl64(uint64_t x, unsigned int b) {
     return (x << b) | (x >> (64U - b));
 }
@@ -161,6 +256,14 @@ static uint64_t kira_dyld4_rotl64(uint64_t x, unsigned int b) {
         (v2) = kira_dyld4_rotl64((v2), 32U); \
     } while (0)
 
+/*
+ * Contract: kira_dyld4_siphash24_128
+ *   requires:   key != NULL (16B), out_lo != NULL, out_hi != NULL,
+ *               and data != NULL when len > 0.
+ *   ensures:    computes 128-bit SipHash-2-4 tag into *out_lo and *out_hi.
+ *   terminates: O(len)
+ *   effects:    writes *out_lo and *out_hi.
+ */
 static void kira_dyld4_siphash24_128(const uint8_t key[16],
                                      const uint8_t *data, size_t len,
                                      uint64_t *out_lo, uint64_t *out_hi) {
@@ -227,6 +330,13 @@ static void kira_dyld4_siphash24_128(const uint8_t key[16],
     *out_hi = v0 ^ v1 ^ v2 ^ v3;
 }
 
+/*
+ * Contract: kira_dyld4_compute_prebuilt_mac
+ *   requires:   loader != NULL, out_lo != NULL, out_hi != NULL.
+ *   ensures:    computes 128-bit SipHash-2-4 MAC over prebuilt loader fields.
+ *   terminates: O(KIRA_DYLD4_MAX_PREBUILT_DEPS)
+ *   effects:    writes *out_lo and *out_hi.
+ */
 static void kira_dyld4_compute_prebuilt_mac(const kira_dyld4_prebuilt_loader_t *loader,
                                             uint64_t *out_lo, uint64_t *out_hi) {
     uint8_t msg[4U + 16U + 16U + 4U + 4U + KIRA_DYLD4_MAX_PREBUILT_DEPS * 4U + 4U + 4U + 1U];
@@ -257,6 +367,13 @@ static void kira_dyld4_compute_prebuilt_mac(const kira_dyld4_prebuilt_loader_t *
     kira_dyld4_siphash24_128(loader->boot_nonce, msg, pos, out_lo, out_hi);
 }
 
+/*
+ * Contract: kira_dyld4_import_entry_size
+ *   requires:   none
+ *   ensures:    returns 4, 8, or 16 for valid formats, or 0 otherwise.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 size_t kira_dyld4_import_entry_size(uint32_t imports_format) {
     switch (imports_format) {
     case KIRA_DYLD4_CHAINED_IMPORT:
@@ -270,6 +387,14 @@ size_t kira_dyld4_import_entry_size(uint32_t imports_format) {
     }
 }
 
+/*
+ * Contract: kira_dyld4_parse_fixups_header
+ *   requires:   out_hdr != NULL, buf != NULL when len > 0.
+ *   ensures:    on KIRA_DYLD4_OK, *out_hdr has validated offsets with no overlap
+ *               or integer overflow; on error, *out_hdr is zeroed.
+ *   terminates: O(1)
+ *   effects:    writes *out_hdr.
+ */
 int kira_dyld4_parse_fixups_header(const uint8_t *buf, size_t len,
                                    kira_dyld4_fixups_hdr_t *out_hdr) {
     kira_dyld4_fixups_hdr_t hdr;
@@ -361,6 +486,15 @@ int kira_dyld4_parse_fixups_header(const uint8_t *buf, size_t len,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_decode_ptr64
+ *   requires:   out_ptr != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, *out_ptr contains decoded fields, reserved bits == 0,
+ *               ordinal < max_imports (when is_bind && max_imports > 0), and
+ *               next_offset > cur_offset with >= 8B remaining in region_size when has_next.
+ *   terminates: O(1)
+ *   effects:    writes *out_ptr.
+ */
 int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
                             kira_dyld4_ptr_format_t fmt,
                             size_t cur_offset,
@@ -475,6 +609,47 @@ int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_validate_pac_diversity
+ *   requires:   dec != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff dec is authenticated, key <= 3 is permitted
+ *               by allowed_keys_mask, and diversity/addr_div constraints hold.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+int kira_dyld4_validate_pac_diversity(const kira_dyld4_decoded_ptr_t *dec,
+                                      uint8_t allowed_keys_mask,
+                                      bool require_addr_div,
+                                      bool reject_zero_diversity) {
+    uint8_t key_bit;
+
+    if (dec == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (!dec->is_auth || dec->key > 3U) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    key_bit = (uint8_t)(1U << dec->key);
+    if ((allowed_keys_mask & key_bit) == 0U) {
+        return KIRA_DYLD4_ERR_PAC_DIVERSITY;
+    }
+    if (require_addr_div && !dec->addr_div) {
+        return KIRA_DYLD4_ERR_PAC_DIVERSITY;
+    }
+    if (reject_zero_diversity && !dec->addr_div && dec->diversity == 0U) {
+        return KIRA_DYLD4_ERR_PAC_DIVERSITY;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_validate_chain
+ *   requires:   region != NULL, region[0..region_size) is readable.
+ *   ensures:    returns KIRA_DYLD4_OK iff chain starting at start_offset terminates
+ *               within limit steps with strictly increasing offsets and valid nodes.
+ *   terminates: bounded by min(max_steps, KIRA_DYLD4_MAX_CHAIN_STEPS)
+ *   effects:    writes *out_count when non-NULL.
+ */
 int kira_dyld4_validate_chain(const uint8_t *region,
                               size_t region_size,
                               size_t start_offset,
@@ -522,6 +697,14 @@ int kira_dyld4_validate_chain(const uint8_t *region,
     return KIRA_DYLD4_ERR_CHAIN_CYCLE;
 }
 
+/*
+ * Contract: kira_dyld4_parse_starts_in_image
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_seg_count != NULL.
+ *   ensures:    validates seg_count <= KIRA_DYLD4_MAX_SEGMENTS and all non-zero
+ *               seg_info_offset entries lie strictly after the offset table.
+ *   terminates: O(seg_count)
+ *   effects:    writes *out_seg_count.
+ */
 int kira_dyld4_parse_starts_in_image(const uint8_t *fixups_buf, size_t fixups_len,
                                      const kira_dyld4_fixups_hdr_t *hdr,
                                      uint32_t *out_seg_count) {
@@ -566,6 +749,14 @@ int kira_dyld4_parse_starts_in_image(const uint8_t *fixups_buf, size_t fixups_le
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_parse_starts_in_segment
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_seg != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, *out_seg is zeroed (when seg_off == 0) or holds
+ *               validated page_size, pointer_format, and page_starts bounds.
+ *   terminates: O(seg_count)
+ *   effects:    writes *out_seg.
+ */
 int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_len,
                                        const kira_dyld4_fixups_hdr_t *hdr,
                                        uint32_t seg_index,
@@ -609,7 +800,6 @@ int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_
     seg.page_count         = kira_dyld4_read_u16_le(fixups_buf + seg_abs + 20U);
     seg.page_starts_offset = seg_abs + 22U;
 
-
     if (!kira_dyld4_is_valid_ptr_format(seg.pointer_format)) {
         return KIRA_DYLD4_ERR_FORMAT;
     }
@@ -627,6 +817,14 @@ int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_read_import
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_imp != NULL,
+ *               out_name_sz > 0 when out_name != NULL.
+ *   ensures:    decodes import entry `ordinal` and copies NUL-terminated symbol name.
+ *   terminates: O(sym_len) bounded by fixups_len
+ *   effects:    writes *out_imp and out_name[0..sym_len].
+ */
 int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
                            const kira_dyld4_fixups_hdr_t *hdr,
                            uint32_t ordinal,
@@ -719,9 +917,277 @@ int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_arena_alloc_fixups
+ *   requires:   byte_len > 0, out_arena != NULL.
+ *   ensures:    allocates zeroed arena using 2 MiB MADV_HUGEPAGE when
+ *               byte_len >= KIRA_HUGEPAGE_SIZE (no 4 MiB cap).
+ *   terminates: O(1)
+ *   effects:    allocates memory/mmap into *out_arena.
+ */
+int kira_dyld4_arena_alloc_fixups(size_t byte_len, kira_huge_buf_t *out_arena) {
+    if (out_arena == NULL || byte_len == 0U) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (!kira_huge_alloc(byte_len, true, out_arena)) {
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_arena_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases arena mapping/heap memory and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps or frees *arena.
+ */
+void kira_dyld4_arena_free(kira_huge_buf_t *arena) {
+    kira_huge_free(arena);
+}
+
+/*
+ * Contract: kira_dyld4_import_table_build
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_table != NULL.
+ *   ensures:    materializes all hdr->imports_count entries into a 2 MiB
+ *               MADV_HUGEPAGE-capable arena and validates symbol NUL termination.
+ *   terminates: O(hdr->imports_count)
+ *   effects:    allocates out_table->arena and writes *out_table.
+ */
+int kira_dyld4_import_table_build(const uint8_t *fixups_buf, size_t fixups_len,
+                                  const kira_dyld4_fixups_hdr_t *hdr,
+                                  kira_dyld4_import_table_t *out_table) {
+    uint32_t i;
+    size_t alloc_bytes;
+
+    if (out_table == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(out_table, 0, sizeof(*out_table));
+
+    if (fixups_buf == NULL || hdr == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (hdr->imports_count > KIRA_DYLD4_MAX_IMPORTS) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    if (hdr->imports_count == 0U) {
+        return KIRA_DYLD4_OK;
+    }
+
+    alloc_bytes = (size_t)hdr->imports_count * sizeof(kira_dyld4_import_t);
+    if (!kira_huge_alloc(alloc_bytes, true, &out_table->arena)) {
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    out_table->entries = (kira_dyld4_import_t *)out_table->arena.ptr;
+    out_table->count = hdr->imports_count;
+    out_table->uses_hugepage = (out_table->arena.mapped_len >= KIRA_HUGEPAGE_SIZE);
+
+    for (i = 0U; i < hdr->imports_count; i++) {
+        int rc = kira_dyld4_read_import(fixups_buf, fixups_len, hdr, i,
+                                        &out_table->entries[i], NULL, 0U);
+        if (rc != KIRA_DYLD4_OK) {
+            kira_dyld4_import_table_free(out_table);
+            return rc;
+        }
+    }
+
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_import_table_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    frees import table arena and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    releases table->arena.
+ */
+void kira_dyld4_import_table_free(kira_dyld4_import_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->arena);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: kira_dyld4_compute_slot_value
+ *   requires:   dec != NULL, hdr != NULL, fixups_buf != NULL, out_val != NULL.
+ *   ensures:    resolves bind or rebase target with uint64_t overflow protection
+ *               and max_valid_pointer enforcement.
+ *   terminates: O(1) + resolver callback
+ *   effects:    writes *out_val.
+ */
+static int kira_dyld4_compute_slot_value(const kira_dyld4_decoded_ptr_t *dec,
+                                         uint64_t image_base_vmaddr,
+                                         uint64_t slide,
+                                         uint32_t max_valid_pointer,
+                                         const uint8_t *fixups_buf,
+                                         size_t fixups_len,
+                                         const kira_dyld4_fixups_hdr_t *hdr,
+                                         kira_dyld4_ptr_format_t fmt,
+                                         kira_dyld4_resolve_sym_fn resolver,
+                                         void *resolver_ctx,
+                                         uint64_t *out_val) {
+    uint64_t val = 0ULL;
+
+    if (dec->is_bind) {
+        kira_dyld4_import_t imp;
+        char sym_name[256];
+        uint64_t sym_addr = 0ULL;
+        int rc;
+
+        rc = kira_dyld4_read_import(fixups_buf, fixups_len, hdr,
+                                    dec->ordinal, &imp,
+                                    sym_name, sizeof(sym_name));
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        if (resolver == NULL) {
+            return KIRA_DYLD4_ERR_UNRESOLVED;
+        }
+        rc = resolver(resolver_ctx, imp.lib_ordinal, sym_name,
+                      imp.weak_import, &sym_addr);
+        if (rc != KIRA_DYLD4_OK) {
+            if (imp.weak_import) {
+                val = 0ULL;
+            } else {
+                return KIRA_DYLD4_ERR_UNRESOLVED;
+            }
+        } else {
+            val = sym_addr + (uint64_t)imp.addend + (uint64_t)dec->addend;
+        }
+    } else {
+        if (max_valid_pointer != 0U && dec->target > (uint64_t)max_valid_pointer) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if (fmt == KIRA_DYLD4_PTR_64_OFFSET ||
+            fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND ||
+            fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND24 ||
+            (fmt == KIRA_DYLD4_PTR_ARM64E && dec->is_auth)) {
+            if (dec->target > UINT64_MAX - image_base_vmaddr) {
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            val = image_base_vmaddr + dec->target;
+            if (slide > UINT64_MAX - val) {
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            val += slide;
+        } else {
+            if (slide > UINT64_MAX - dec->target) {
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            val = dec->target + slide;
+        }
+        if (!dec->is_auth) {
+            val |= ((uint64_t)dec->high8 << 56);
+        }
+    }
+
+    *out_val = val;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_apply_real_fixup_slot
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    decodes slot at slot_offset, validates image bounds and slide
+ *               overflow, optionally computes PAC tuple digest, and writes the
+ *               relocated 64-bit value into seg_mem + slot_offset.
+ *   terminates: O(1) + resolver callback
+ *   effects:    updates seg_mem[slot_offset..slot_offset+8) and optional outputs.
+ */
+int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
+                                     size_t slot_offset,
+                                     uint64_t image_base_vmaddr,
+                                     uint64_t image_size,
+                                     uint64_t slide,
+                                     const uint8_t *fixups_buf, size_t fixups_len,
+                                     const kira_dyld4_fixups_hdr_t *hdr,
+                                     const kira_dyld4_seg_starts_t *seg_starts,
+                                     kira_dyld4_resolve_sym_fn resolver,
+                                     void *resolver_ctx,
+                                     const uint8_t *boot_nonce,
+                                     kira_dyld4_decoded_ptr_t *out_dec,
+                                     uint64_t *out_written_val) {
+    kira_dyld4_decoded_ptr_t dec;
+    uint64_t raw;
+    uint64_t val = 0ULL;
+    kira_dyld4_ptr_format_t fmt;
+    int rc;
+
+    if (out_dec != NULL) {
+        memset(out_dec, 0, sizeof(*out_dec));
+    }
+    if (out_written_val != NULL) {
+        *out_written_val = 0ULL;
+    }
+    if (seg_mem == NULL || fixups_buf == NULL || hdr == NULL || seg_starts == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (slot_offset > seg_len || (seg_len - slot_offset) < 8U) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    fmt = (kira_dyld4_ptr_format_t)seg_starts->pointer_format;
+    raw = kira_dyld4_read_u64_le(seg_mem + slot_offset);
+    rc = kira_dyld4_decode_ptr64(raw, fmt, slot_offset, seg_len,
+                                  hdr->imports_count, &dec);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+
+    if (image_size > 0ULL && !dec.is_bind) {
+        rc = kira_dyld4_validate_fixup_bounds(seg_starts, &dec, fmt,
+                                             image_base_vmaddr, image_size,
+                                             slide, hdr->imports_count, NULL);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+    }
+
+    rc = kira_dyld4_compute_slot_value(&dec, image_base_vmaddr, slide,
+                                       seg_starts->max_valid_pointer,
+                                       fixups_buf, fixups_len, hdr, fmt,
+                                       resolver, resolver_ctx, &val);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+
+    if (dec.is_auth && boot_nonce != NULL) {
+        kira_dyld4_pac_tuple_t pac;
+        uint64_t slot_va = image_base_vmaddr + slide + seg_starts->segment_offset + (uint64_t)slot_offset;
+        rc = kira_dyld4_pac_tuple_digest(boot_nonce, &dec, slot_va, val, &pac);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+    }
+
+    kira_dyld4_write_u64_le(seg_mem + slot_offset, val);
+
+    if (out_dec != NULL) {
+        *out_dec = dec;
+    }
+    if (out_written_val != NULL) {
+        *out_written_val = val;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_apply_chain_at
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL,
+ *               io_applied != NULL, io_auth_slots != NULL.
+ *   ensures:    walks and patches a chained fixup list starting at start_off
+ *               with strict forward progression and bounded step count.
+ *   terminates: bounded by KIRA_DYLD4_MAX_CHAIN_STEPS
+ *   effects:    updates seg_mem, *io_applied, and *io_auth_slots.
+ */
 static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
                                      size_t start_off,
                                      uint64_t image_base_vmaddr, uint64_t slide,
+                                     uint32_t max_valid_pointer,
                                      const uint8_t *fixups_buf, size_t fixups_len,
                                      const kira_dyld4_fixups_hdr_t *hdr,
                                      kira_dyld4_ptr_format_t fmt,
@@ -746,43 +1212,12 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
             return rc;
         }
 
-        if (dec.is_bind) {
-            kira_dyld4_import_t imp;
-            char sym_name[256];
-            uint64_t sym_addr = 0ULL;
-
-            rc = kira_dyld4_read_import(fixups_buf, fixups_len, hdr,
-                                        dec.ordinal, &imp,
-                                        sym_name, sizeof(sym_name));
-            if (rc != KIRA_DYLD4_OK) {
-                return rc;
-            }
-            if (resolver == NULL) {
-                return KIRA_DYLD4_ERR_UNRESOLVED;
-            }
-            rc = resolver(resolver_ctx, imp.lib_ordinal, sym_name,
-                          imp.weak_import, &sym_addr);
-            if (rc != KIRA_DYLD4_OK) {
-                if (imp.weak_import) {
-                    val = 0ULL;
-                } else {
-                    return KIRA_DYLD4_ERR_UNRESOLVED;
-                }
-            } else {
-                val = sym_addr + (uint64_t)imp.addend + (uint64_t)dec.addend;
-            }
-        } else {
-            if (fmt == KIRA_DYLD4_PTR_64_OFFSET ||
-                fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND ||
-                fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND24 ||
-                (fmt == KIRA_DYLD4_PTR_ARM64E && dec.is_auth)) {
-                val = image_base_vmaddr + dec.target + slide;
-            } else {
-                val = dec.target + slide;
-            }
-            if (!dec.is_auth) {
-                val |= ((uint64_t)dec.high8 << 56);
-            }
+        rc = kira_dyld4_compute_slot_value(&dec, image_base_vmaddr, slide,
+                                           max_valid_pointer,
+                                           fixups_buf, fixups_len, hdr, fmt,
+                                           resolver, resolver_ctx, &val);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
         }
 
         if (dec.is_auth) {
@@ -804,6 +1239,15 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
     return KIRA_DYLD4_ERR_CHAIN_CYCLE;
 }
 
+/*
+ * Contract: kira_dyld4_apply_segment_fixups_window
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL,
+ *               0 < win_page_count <= KIRA_DYLD4_PAGE_WINDOW_SIZE.
+ *   ensures:    applies all single and MULTI overflow chains in [win_start_page,
+ *               win_start_page + win_page_count) with monotonic MULTI offsets.
+ *   terminates: bounded by win_page_count * KIRA_DYLD4_MAX_MULTI_PER_PAGE * chain length
+ *   effects:    updates seg_mem, *io_applied, and *io_auth_slots.
+ */
 int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                                            uint64_t image_base_vmaddr, uint64_t slide,
                                            const uint8_t *fixups_buf, size_t fixups_len,
@@ -861,7 +1305,12 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
         if ((page_start & KIRA_DYLD4_PTR_START_MULTI) != 0U) {
             uint32_t idx = (uint32_t)(page_start & 0x7FFFU);
             uint32_t multi_steps = 0U;
+            uint16_t prev_in_page_off = 0U;
             bool done = false;
+
+            if (idx < (uint32_t)seg_starts->page_count) {
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
 
             while (multi_steps < KIRA_DYLD4_MAX_MULTI_PER_PAGE) {
                 uint16_t sub;
@@ -881,6 +1330,13 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 is_last = (sub & KIRA_DYLD4_PTR_START_LAST) != 0U;
                 in_page_off = (uint16_t)(sub & 0x7FFFU);
 
+                if (multi_steps > 0U && in_page_off <= prev_in_page_off) {
+                    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+                }
+                if (multi_steps > 0U && (uint32_t)(in_page_off - prev_in_page_off) < 8U) {
+                    return KIRA_DYLD4_ERR_BOUNDS;
+                }
+
                 if ((size_t)in_page_off >= (size_t)seg_starts->page_size ||
                     page_base > seg_len ||
                     (size_t)in_page_off > (seg_len - page_base)) {
@@ -891,6 +1347,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 rc = kira_dyld4_apply_chain_at(
                     seg_mem, seg_len, start_off,
                     image_base_vmaddr, slide,
+                    seg_starts->max_valid_pointer,
                     fixups_buf, fixups_len, hdr,
                     (kira_dyld4_ptr_format_t)seg_starts->pointer_format,
                     resolver, resolver_ctx, &applied, &auth_slots);
@@ -898,6 +1355,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                     return rc;
                 }
 
+                prev_in_page_off = in_page_off;
                 multi_steps++;
                 if (is_last) {
                     done = true;
@@ -922,6 +1380,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
             rc = kira_dyld4_apply_chain_at(
                 seg_mem, seg_len, start_off,
                 image_base_vmaddr, slide,
+                seg_starts->max_valid_pointer,
                 fixups_buf, fixups_len, hdr,
                 (kira_dyld4_ptr_format_t)seg_starts->pointer_format,
                 resolver, resolver_ctx, &applied, &auth_slots);
@@ -940,6 +1399,13 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_apply_segment_fixups
+ *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL.
+ *   ensures:    processes all pages of seg_starts in bounded 256-page windows.
+ *   terminates: O(seg_starts->page_count) windows
+ *   effects:    updates seg_mem and optional out_applied/out_auth_slots.
+ */
 int kira_dyld4_apply_segment_fixups(uint8_t *seg_mem, size_t seg_len,
                                     uint64_t image_base_vmaddr, uint64_t slide,
                                     const uint8_t *fixups_buf, size_t fixups_len,
@@ -993,6 +1459,143 @@ int kira_dyld4_apply_segment_fixups(uint8_t *seg_mem, size_t seg_len,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_apply_mapped_segments
+ *   requires:   segments != NULL, seg_count > 0, fixups_buf != NULL.
+ *   ensures:    parses fixups header and starts_in_image, validates import table
+ *               (using 2 MiB MADV_HUGEPAGE arena when large), patches all mapped
+ *               segments, and seals RO_CONST segments if boot_nonce != NULL.
+ *   terminates: O(seg_count * page_count)
+ *   effects:    patches segments[i].seg_mem, writes out_seals and out_report.
+ */
+int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
+                                     uint32_t seg_count,
+                                     uint64_t image_base_vmaddr,
+                                     uint64_t image_size,
+                                     uint64_t slide,
+                                     const uint8_t *fixups_buf,
+                                     size_t fixups_len,
+                                     kira_dyld4_resolve_sym_fn resolver,
+                                     void *resolver_ctx,
+                                     const uint8_t *boot_nonce,
+                                     kira_dyld4_ro_const_seal_t *out_seals,
+                                     uint32_t max_seals,
+                                     kira_dyld4_fixup_report_t *out_report) {
+    kira_dyld4_fixups_hdr_t hdr;
+    kira_dyld4_import_table_t imp_table;
+    uint32_t fixup_seg_count = 0U;
+    uint32_t i;
+    kira_dyld4_fixup_report_t report;
+    int rc;
+
+    memset(&report, 0, sizeof(report));
+    memset(&imp_table, 0, sizeof(imp_table));
+    if (out_report != NULL) {
+        memset(out_report, 0, sizeof(*out_report));
+    }
+    if (segments == NULL || seg_count == 0U || fixups_buf == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (seg_count > KIRA_DYLD4_MAX_SEGMENTS) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    if (slide > UINT64_MAX - image_base_vmaddr) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    rc = kira_dyld4_parse_fixups_header(fixups_buf, fixups_len, &hdr);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    rc = kira_dyld4_parse_starts_in_image(fixups_buf, fixups_len, &hdr, &fixup_seg_count);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    if (fixup_seg_count > seg_count) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    rc = kira_dyld4_import_table_build(fixups_buf, fixups_len, &hdr, &imp_table);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    report.seg_count = fixup_seg_count;
+    report.import_arena_hugepage = imp_table.uses_hugepage;
+
+    for (i = 0U; i < fixup_seg_count; i++) {
+        kira_dyld4_seg_starts_t seg_starts;
+        uint32_t seg_applied = 0U;
+        uint32_t seg_auth = 0U;
+
+        if (segments[i].seg_mem == NULL || segments[i].seg_len == 0U) {
+            kira_dyld4_import_table_free(&imp_table);
+            return KIRA_DYLD4_ERR_ARG;
+        }
+        rc = kira_dyld4_parse_starts_in_segment(fixups_buf, fixups_len, &hdr, i, &seg_starts);
+        if (rc != KIRA_DYLD4_OK) {
+            kira_dyld4_import_table_free(&imp_table);
+            return rc;
+        }
+        if (seg_starts.page_count > 0U) {
+            if (image_size > 0ULL &&
+                ((uint64_t)seg_starts.page_count * (uint64_t)seg_starts.page_size) >
+                    segments[i].seg_len) {
+                kira_dyld4_import_table_free(&imp_table);
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
+            rc = kira_dyld4_apply_segment_fixups(segments[i].seg_mem,
+                                                segments[i].seg_len,
+                                                image_base_vmaddr,
+                                                slide,
+                                                fixups_buf,
+                                                fixups_len,
+                                                &hdr,
+                                                &seg_starts,
+                                                resolver,
+                                                resolver_ctx,
+                                                &seg_applied,
+                                                &seg_auth);
+            if (rc != KIRA_DYLD4_OK) {
+                kira_dyld4_import_table_free(&imp_table);
+                return rc;
+            }
+            report.segments_patched++;
+            report.fixups_applied += seg_applied;
+            report.auth_slots_verified += seg_auth;
+        }
+
+        if (segments[i].is_ro_const && boot_nonce != NULL &&
+            out_seals != NULL && report.ro_const_sealed_count < max_seals) {
+            rc = kira_dyld4_seal_ro_const(segments[i].seg_mem,
+                                          segments[i].seg_len,
+                                          segments[i].seg_fileoff,
+                                          boot_nonce,
+                                          seg_applied,
+                                          seg_auth,
+                                          &out_seals[report.ro_const_sealed_count]);
+            if (rc != KIRA_DYLD4_OK) {
+                kira_dyld4_import_table_free(&imp_table);
+                return rc;
+            }
+            report.ro_const_sealed_count++;
+        }
+    }
+
+    kira_dyld4_import_table_free(&imp_table);
+    if (out_report != NULL) {
+        *out_report = report;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_closure_policy_ok
+ *   requires:   none
+ *   ensures:    returns true iff cache is present, no forbidden env/interpose
+ *               flags are set, and RO_CONST is sealed.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool kira_dyld4_closure_policy_ok(uint32_t policy_flags, bool ro_const_sealed) {
     uint32_t forbidden = KIRA_DYLD4_POLICY_INSERT_LIBS |
                          KIRA_DYLD4_POLICY_ENV_PATHS |
@@ -1007,6 +1610,14 @@ static bool kira_dyld4_closure_policy_ok(uint32_t policy_flags, bool ro_const_se
     return ro_const_sealed;
 }
 
+/*
+ * Contract: kira_dyld4_prebuilt_build
+ *   requires:   image_uuid != NULL, cache_uuid != NULL, boot_nonce != NULL, out_loader != NULL.
+ *   ensures:    builds SipHash-2-4 128-bit MAC authenticated prebuilt loader record
+ *               when closure policy and dependency bounds pass.
+ *   terminates: O(KIRA_DYLD4_MAX_PREBUILT_DEPS)
+ *   effects:    writes *out_loader.
+ */
 int kira_dyld4_prebuilt_build(const uint8_t image_uuid[16],
                               const uint8_t cache_uuid[16],
                               const uint8_t boot_nonce[16],
@@ -1054,6 +1665,14 @@ int kira_dyld4_prebuilt_build(const uint8_t image_uuid[16],
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_prebuilt_validate
+ *   requires:   loader != NULL, image_uuid != NULL, cache_uuid != NULL, boot_nonce != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff policy, version, UUIDs, trust domain,
+ *               and constant-time SipHash-2-4 128-bit MAC all match.
+ *   terminates: O(KIRA_DYLD4_MAX_PREBUILT_DEPS)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_prebuilt_validate(const kira_dyld4_prebuilt_loader_t *loader,
                                  const uint8_t image_uuid[16],
                                  const uint8_t cache_uuid[16],
@@ -1090,6 +1709,13 @@ int kira_dyld4_prebuilt_validate(const kira_dyld4_prebuilt_loader_t *loader,
     return (diff == 0ULL) ? KIRA_DYLD4_OK : KIRA_DYLD4_ERR_CLOSURE;
 }
 
+/*
+ * Contract: kira_dyld4_join_dir_rel
+ *   requires:   dir != NULL, rel != NULL, out_buf != NULL, out_buf_sz > 0.
+ *   ensures:    safely joins absolute dir and relative rel without traversal or overflow.
+ *   terminates: O(KIRA_DYLD4_MAX_PATH)
+ *   effects:    writes out_buf[0..total].
+ */
 static int kira_dyld4_join_dir_rel(const char *dir, const char *rel,
                                    char *out_buf, size_t out_buf_sz) {
     size_t dir_len;
@@ -1134,6 +1760,14 @@ static int kira_dyld4_join_dir_rel(const char *dir, const char *rel,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_check_rpath_candidate
+ *   requires:   candidate != NULL, policy != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff candidate is an absolute safe path
+ *               matching policy->permitted_prefixes (when permitted_count > 0).
+ *   terminates: O(KIRA_DYLD4_MAX_PATH + policy->permitted_count)
+ *   effects:    none (pure)
+ */
 static int kira_dyld4_check_rpath_candidate(const char *candidate,
                                             const kira_dyld4_rpath_policy_t *policy) {
     size_t len = kira_dyld4_bounded_strlen(candidate, KIRA_DYLD4_MAX_PATH + 1U);
@@ -1171,6 +1805,14 @@ static int kira_dyld4_check_rpath_candidate(const char *candidate,
     return KIRA_DYLD4_ERR_POLICY;
 }
 
+/*
+ * Contract: kira_dyld4_resolve_rpath
+ *   requires:   dylib_install_name != NULL, policy != NULL, out_path != NULL, out_path_sz > 0.
+ *   ensures:    resolves @loader_path, @executable_path, @rpath, or absolute path
+ *               under hardened runtime trust-domain and prefix policy.
+ *   terminates: O(rpath_count * KIRA_DYLD4_MAX_PATH)
+ *   effects:    writes out_path.
+ */
 int kira_dyld4_resolve_rpath(const char *dylib_install_name,
                              const char *loader_dir,
                              const char *exec_dir,
@@ -1317,6 +1959,14 @@ int kira_dyld4_resolve_rpath(const char *dylib_install_name,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_check_fairplay_failclosed
+ *   requires:   macho_buf != NULL when macho_len > 0.
+ *   ensures:    returns KIRA_DYLD4_OK ONLY when all load commands are in-bounds
+ *               and no LC_ENCRYPTION_INFO(_64) has cryptid != 0.
+ *   terminates: O(ncmds) bounded by KIRA_DYLD4_MACHO_MAX_LOAD_CMDS
+ *   effects:    writes *out_info when non-NULL.
+ */
 int kira_dyld4_check_fairplay_failclosed(const uint8_t *macho_buf,
                                          size_t macho_len,
                                          kira_dyld4_fairplay_info_t *out_info) {
@@ -1415,6 +2065,13 @@ int kira_dyld4_check_fairplay_failclosed(const uint8_t *macho_buf,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_verify_bundle_confinement
+ *   requires:   bundle_root != NULL, rel_path != NULL.
+ *   ensures:    enforces O_NOFOLLOW, .app/.ipa anchor, and rejects traversal/escapes.
+ *   terminates: O(KIRA_DYLD4_MAX_PATH)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_verify_bundle_confinement(const char *bundle_root,
                                          const char *rel_path,
                                          uint32_t open_flags) {
@@ -1471,6 +2128,14 @@ int kira_dyld4_verify_bundle_confinement(const char *bundle_root,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_verify_entitlements
+ *   requires:   entitlements_xml != NULL when entitlements_len > 0.
+ *   ensures:    rejects embedded NULs, entity/DOCTYPE smuggling, skip-library-validation,
+ *               and get-task-allow in release mode.
+ *   terminates: O(entitlements_len)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_verify_entitlements(const char *entitlements_xml,
                                    size_t entitlements_len,
                                    kira_dyld4_build_mode_t mode) {
@@ -1521,6 +2186,14 @@ typedef struct {
     uint64_t    addr;
 } kira_dyld4_selftest_sym_t;
 
+/*
+ * Contract: kira_dyld4_selftest_resolver
+ *   requires:   ctx points to NULL-terminated kira_dyld4_selftest_sym_t table,
+ *               sym_name != NULL, out_addr != NULL.
+ *   ensures:    resolves matching symbol address or returns KIRA_DYLD4_ERR_UNRESOLVED.
+ *   terminates: O(table_len)
+ *   effects:    writes *out_addr on match.
+ */
 static int kira_dyld4_selftest_resolver(void *ctx,
                                         int32_t lib_ordinal,
                                         const char *sym_name,
@@ -1543,6 +2216,14 @@ static int kira_dyld4_selftest_resolver(void *ctx,
     return KIRA_DYLD4_ERR_UNRESOLVED;
 }
 
+/*
+ * Contract: kira_dyld4_fixups_selftest
+ *   requires:   none
+ *   ensures:    returns KIRA_DYLD4_OK (0) iff all header, pointer decode,
+ *               FairPlay, bundle confinement, entitlement, and closure tests pass.
+ *   terminates: O(1)
+ *   effects:    local stack buffers only (0 B static .bss, < 16 KiB stack).
+ */
 int kira_dyld4_fixups_selftest(void) {
     /* 1. Test dyld4 chained fixups header parsing across IMPORT, ADDEND, ADDEND64 */
     {
@@ -1803,21 +2484,6 @@ int kira_dyld4_fixups_selftest(void) {
 
     /* 6. Test parse_starts_in_image/segment, read_import, and apply_segment_fixups */
     {
-        /*
-         * Layout of fixups_buf (160 bytes):
-         *   0..27  : fixups header
-         *   28..39 : starts_in_image (seg_count=2, off[0]=0, off[1]=12)
-         *   40..71 : starts_in_segment (22B hdr + 3*2B page_start + 2*2B multi_list = 32B)
-         *            page_count=3, page_size=64:
-         *              page 0: NONE (0xFFFF)
-         *              page 1: 8
-         *              page 2: MULTI | 3 -> idx 3: [4, LAST | 24]
-         *   72..95 : imports (3 * 8B ADDEND entries)
-         *              0: lib=1, weak=0, name_off=0  ("_printf"), addend=0
-         *              1: lib=-2, weak=1, name_off=8 ("_opt"), addend=16
-         *              2: lib=1, weak=0, name_off=13 ("_missing"), addend=0
-         *   96..127: symbols ("_printf\0_opt\0_missing\0")
-         */
         uint8_t fixups_buf[160];
         uint8_t seg_mem[192]; /* 3 pages * 64B */
         kira_dyld4_fixups_hdr_t hdr;
@@ -1898,12 +2564,7 @@ int kira_dyld4_fixups_selftest(void) {
             return -605;
         }
 
-        /* Populate seg_mem chains:
-         * page 1 + 8  (72):  auth bind ord=0, next=1 (delta=8 -> 80)
-         * page 1 + 16 (80):  unauth rebase target=0x200, high8=0x11, next=0
-         * page 2 + 4  (132): unauth bind ord=1 (weak unresolved -> 0), next=0
-         * page 2 + 24 (152): auth rebase target=0x300, next=0
-         */
+        /* Populate seg_mem chains */
         kira_dyld4_write_u64_le(seg_mem + 72U,
             (1ULL << 63) | (1ULL << 62) | (1ULL << 51) | 0ULL);
         kira_dyld4_write_u64_le(seg_mem + 80U,
@@ -2023,6 +2684,14 @@ int kira_dyld4_fixups_selftest(void) {
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_validate_fixup_bounds
+ *   requires:   seg_starts != NULL, dec != NULL.
+ *   ensures:    validates page_size (4096/16384), segment_offset alignment,
+ *               slide overflow, max_valid_pointer, and target within image_size.
+ *   terminates: O(1)
+ *   effects:    writes *out_resolved_target when non-NULL and !dec->is_bind.
+ */
 int kira_dyld4_validate_fixup_bounds(const kira_dyld4_seg_starts_t *seg_starts,
                                      const kira_dyld4_decoded_ptr_t *dec,
                                      kira_dyld4_ptr_format_t fmt, uint64_t image_base_vmaddr,
@@ -2066,6 +2735,13 @@ int kira_dyld4_validate_fixup_bounds(const kira_dyld4_seg_starts_t *seg_starts,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_fixups_bounds_selftest
+ *   requires:   none
+ *   ensures:    returns KIRA_DYLD4_OK (0) iff all fixup bounds checks pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-local)
+ */
 int kira_dyld4_fixups_bounds_selftest(void) {
     kira_dyld4_seg_starts_t seg = { 0U, 16384U, (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND, 0x4000ULL, 0U, 2U, 0U };
     kira_dyld4_decoded_ptr_t dec;
@@ -2104,6 +2780,14 @@ int kira_dyld4_fixups_bounds_selftest(void) {
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_ro_const_mac
+ *   requires:   seg_mem != NULL, seg_len > 0, boot_nonce != NULL,
+ *               out_lo != NULL, out_hi != NULL.
+ *   ensures:    computes 128-bit SipHash-2-4 MAC over segment metadata + payload.
+ *   terminates: O(seg_len)
+ *   effects:    writes *out_lo and *out_hi.
+ */
 static void kira_dyld4_ro_const_mac(const uint8_t *seg_mem, size_t seg_len,
                                     uint64_t segment_offset,
                                     uint32_t fixups_applied,
@@ -2132,6 +2816,13 @@ static void kira_dyld4_ro_const_mac(const uint8_t *seg_mem, size_t seg_len,
     }
 }
 
+/*
+ * Contract: kira_dyld4_seal_ro_const
+ *   requires:   seg_mem != NULL, seg_len > 0, boot_nonce != NULL, out_seal != NULL.
+ *   ensures:    computes and stores immutable RO_CONST SipHash-2-4 128-bit seal.
+ *   terminates: O(seg_len)
+ *   effects:    writes *out_seal.
+ */
 int kira_dyld4_seal_ro_const(const uint8_t *seg_mem, size_t seg_len,
                              uint64_t segment_offset,
                              const uint8_t boot_nonce[16],
@@ -2156,6 +2847,13 @@ int kira_dyld4_seal_ro_const(const uint8_t *seg_mem, size_t seg_len,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_verify_ro_const_seal
+ *   requires:   seg_mem != NULL, seg_len > 0, boot_nonce != NULL, seal != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff seal->sealed and 128-bit MAC matches.
+ *   terminates: O(seg_len)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_verify_ro_const_seal(const uint8_t *seg_mem, size_t seg_len,
                                     const uint8_t boot_nonce[16],
                                     const kira_dyld4_ro_const_seal_t *seal) {
@@ -2176,6 +2874,14 @@ int kira_dyld4_verify_ro_const_seal(const uint8_t *seg_mem, size_t seg_len,
     return (diff == 0ULL) ? KIRA_DYLD4_OK : KIRA_DYLD4_ERR_CLOSURE;
 }
 
+/*
+ * Contract: kira_dyld4_compute_pac_tuple_mac
+ *   requires:   boot_nonce != NULL, out_lo != NULL, out_hi != NULL.
+ *   ensures:    computes SipHash-2-4 128-bit MAC over (key, addr_div, diversity,
+ *               slot_va, target_va).
+ *   terminates: O(1)
+ *   effects:    writes *out_lo and *out_hi.
+ */
 static void kira_dyld4_compute_pac_tuple_mac(const uint8_t boot_nonce[16],
                                              uint8_t key,
                                              bool addr_div,
@@ -2193,6 +2899,14 @@ static void kira_dyld4_compute_pac_tuple_mac(const uint8_t boot_nonce[16],
     kira_dyld4_siphash24_128(boot_nonce, msg, sizeof(msg), out_lo, out_hi);
 }
 
+/*
+ * Contract: kira_dyld4_pac_tuple_digest
+ *   requires:   boot_nonce != NULL, dec != NULL, out_tuple != NULL.
+ *   ensures:    populates *out_tuple with authenticated PAC tuple MAC when
+ *               dec->is_auth && dec->key <= 3.
+ *   terminates: O(1)
+ *   effects:    writes *out_tuple.
+ */
 int kira_dyld4_pac_tuple_digest(const uint8_t boot_nonce[16],
                                 const kira_dyld4_decoded_ptr_t *dec,
                                 uint64_t slot_va,
@@ -2223,6 +2937,13 @@ int kira_dyld4_pac_tuple_digest(const uint8_t boot_nonce[16],
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_pac_tuple_verify
+ *   requires:   boot_nonce != NULL, tuple != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff tuple->key <= 3 and 128-bit MAC matches.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
                                 const kira_dyld4_pac_tuple_t *tuple) {
     uint64_t exp_lo = 0ULL, exp_hi = 0ULL;
@@ -2246,6 +2967,15 @@ int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
     return (diff == 0ULL) ? KIRA_DYLD4_OK : KIRA_DYLD4_ERR_CLOSURE;
 }
 
+/*
+ * Contract: kira_dyld4_layer3_selftest
+ *   requires:   none
+ *   ensures:    returns KIRA_DYLD4_OK (0) iff chunked page windows, malformed chain
+ *               rejections, PAC tuple & diversity checks, RO_CONST sealing, and
+ *               2 MiB MADV_HUGEPAGE arena mapped-segment fixup application all pass.
+ *   terminates: bounded
+ *   effects:    allocates and frees temporary 2 MiB HugePage arena; 0 B .bss.
+ */
 int kira_dyld4_layer3_selftest(void) {
     static const uint8_t k_nonce[16] = {
         0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
@@ -2323,7 +3053,7 @@ int kira_dyld4_layer3_selftest(void) {
         }
     }
 
-    /* 3. arm64e PAC tuple digest & tamper detection */
+    /* 3. arm64e PAC tuple digest, tamper detection, and PAC diversity checks */
     {
         kira_dyld4_decoded_ptr_t dec;
         kira_dyld4_pac_tuple_t pac;
@@ -2334,15 +3064,223 @@ int kira_dyld4_layer3_selftest(void) {
         dec.diversity = 0xCAFEU;
         dec.target    = 0x4000ULL;
 
+        if (kira_dyld4_validate_pac_diversity(&dec, KIRA_DYLD4_PAC_KEY_DA, true, true) != KIRA_DYLD4_OK) {
+            return -905;
+        }
+        if (kira_dyld4_validate_pac_diversity(&dec, KIRA_DYLD4_PAC_KEY_IA, true, true) !=
+            KIRA_DYLD4_ERR_PAC_DIVERSITY) {
+            return -906;
+        }
         if (kira_dyld4_pac_tuple_digest(k_nonce, &dec, 0x100008010ULL,
                                         0x100004000ULL, &pac) != KIRA_DYLD4_OK ||
             kira_dyld4_pac_tuple_verify(k_nonce, &pac) != KIRA_DYLD4_OK) {
-            return -905;
+            return -907;
         }
         pac.diversity ^= 1U;
         if (kira_dyld4_pac_tuple_verify(k_nonce, &pac) != KIRA_DYLD4_ERR_CLOSURE) {
-            return -906;
+            return -908;
         }
+        dec.addr_div = false;
+        dec.diversity = 0U;
+        if (kira_dyld4_validate_pac_diversity(&dec, KIRA_DYLD4_PAC_KEYS_ALL, false, true) !=
+            KIRA_DYLD4_ERR_PAC_DIVERSITY) {
+            return -909;
+        }
+    }
+
+    /* 4. Malformed chains: overlapping next=1 on PTR_64, OOB next, reserved bits, non-monotonic MULTI */
+    {
+        uint8_t region[64];
+        kira_dyld4_decoded_ptr_t dec;
+        uint32_t count = 0U;
+        uint64_t ptr64_overlap = (1ULL << 51) | 0x1000ULL; /* next=1 * stride=4 -> 4B < 8B */
+        uint64_t ptr64_rsvd_bind = (1ULL << 63) | (1ULL << 40) | 1ULL;
+        uint64_t ptr64_rsvd_rebase = (1ULL << 46) | 0x100ULL;
+
+        memset(region, 0, sizeof(region));
+        kira_dyld4_write_u64_le(region + 0U, ptr64_overlap);
+        if (kira_dyld4_validate_chain(region, sizeof(region), 0U,
+                                      KIRA_DYLD4_PTR_64, 16U, 32U, &count) != KIRA_DYLD4_ERR_BOUNDS) {
+            return -910;
+        }
+        if (kira_dyld4_decode_ptr64(ptr64_rsvd_bind, KIRA_DYLD4_PTR_64, 0U,
+                                    sizeof(region), 16U, &dec) != KIRA_DYLD4_ERR_FORMAT) {
+            return -911;
+        }
+        if (kira_dyld4_decode_ptr64(ptr64_rsvd_rebase, KIRA_DYLD4_PTR_64, 0U,
+                                    sizeof(region), 16U, &dec) != KIRA_DYLD4_ERR_FORMAT) {
+            return -912;
+        }
+
+        /* Non-monotonic MULTI overflow list must fail closed */
+        {
+            uint8_t bad_fixups[128];
+            uint8_t seg_buf[128];
+            kira_dyld4_fixups_hdr_t hdr;
+            kira_dyld4_seg_starts_t seg;
+            uint32_t applied = 0U, auth = 0U;
+
+            memset(bad_fixups, 0, sizeof(bad_fixups));
+            memset(seg_buf, 0, sizeof(seg_buf));
+
+            kira_dyld4_write_u32_le(bad_fixups + 0U, 0U);
+            kira_dyld4_write_u32_le(bad_fixups + 4U, 28U);
+            kira_dyld4_write_u32_le(bad_fixups + 8U, 96U);
+            kira_dyld4_write_u32_le(bad_fixups + 12U, 96U);
+            kira_dyld4_write_u32_le(bad_fixups + 16U, 0U);
+            kira_dyld4_write_u32_le(bad_fixups + 20U, KIRA_DYLD4_CHAINED_IMPORT);
+            kira_dyld4_write_u32_le(bad_fixups + 24U, 0U);
+
+            kira_dyld4_write_u32_le(bad_fixups + 28U, 1U);
+            kira_dyld4_write_u32_le(bad_fixups + 32U, 8U);
+
+            kira_dyld4_write_u32_le(bad_fixups + 36U, 28U); /* 22 + 1*2 + 2*2 = 28 */
+            kira_dyld4_write_u16_le(bad_fixups + 40U, 64U);
+            kira_dyld4_write_u16_le(bad_fixups + 42U, (uint16_t)KIRA_DYLD4_PTR_64_OFFSET);
+            kira_dyld4_write_u64_le(bad_fixups + 44U, 0x4000ULL);
+            kira_dyld4_write_u32_le(bad_fixups + 52U, 0U);
+            kira_dyld4_write_u16_le(bad_fixups + 56U, 1U);
+            kira_dyld4_write_u16_le(bad_fixups + 58U, (uint16_t)(KIRA_DYLD4_PTR_START_MULTI | 1U));
+            kira_dyld4_write_u16_le(bad_fixups + 60U, 16U);
+            kira_dyld4_write_u16_le(bad_fixups + 62U, (uint16_t)(KIRA_DYLD4_PTR_START_LAST | 8U)); /* non-monotonic */
+
+            if (kira_dyld4_parse_fixups_header(bad_fixups, sizeof(bad_fixups), &hdr) != KIRA_DYLD4_OK ||
+                kira_dyld4_parse_starts_in_segment(bad_fixups, sizeof(bad_fixups), &hdr, 0U, &seg) != KIRA_DYLD4_OK) {
+                return -913;
+            }
+            if (kira_dyld4_apply_segment_fixups(seg_buf, sizeof(seg_buf),
+                                                0x100000000ULL, 0x1000ULL,
+                                                bad_fixups, sizeof(bad_fixups),
+                                                &hdr, &seg, NULL, NULL,
+                                                &applied, &auth) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
+                return -914;
+            }
+        }
+    }
+
+    /* 5. 2 MiB MADV_HUGEPAGE arena fixup application + real-fixup slot + mapped segments */
+    {
+        kira_huge_buf_t seg_arena;
+        uint8_t fixups[128];
+        kira_dyld4_fixups_hdr_t hdr;
+        kira_dyld4_seg_starts_t seg_starts;
+        kira_dyld4_mapped_segment_t mapped[2];
+        kira_dyld4_ro_const_seal_t seals[1];
+        kira_dyld4_fixup_report_t report;
+        kira_dyld4_decoded_ptr_t slot_dec;
+        uint64_t slot_written = 0ULL;
+        static const kira_dyld4_selftest_sym_t k_syms[] = {
+            { "_dyld_stub", 0x80004000ULL },
+            { NULL, 0ULL }
+        };
+
+        if (kira_dyld4_arena_alloc_fixups(KIRA_HUGEPAGE_SIZE, &seg_arena) != KIRA_DYLD4_OK) {
+            return -915;
+        }
+        if (!kira_huge_truss_buf_valid(&seg_arena, KIRA_HUGEPAGE_SIZE)) {
+            kira_dyld4_arena_free(&seg_arena);
+            return -916;
+        }
+
+        memset(fixups, 0, sizeof(fixups));
+        /* Header: 1 import at 80, symbol "_dyld_stub" at 88 */
+        kira_dyld4_write_u32_le(fixups + 0U, 0U);
+        kira_dyld4_write_u32_le(fixups + 4U, 28U);
+        kira_dyld4_write_u32_le(fixups + 8U, 80U);
+        kira_dyld4_write_u32_le(fixups + 12U, 88U);
+        kira_dyld4_write_u32_le(fixups + 16U, 1U);
+        kira_dyld4_write_u32_le(fixups + 20U, KIRA_DYLD4_CHAINED_IMPORT_ADDEND);
+        kira_dyld4_write_u32_le(fixups + 24U, 0U);
+
+        /* starts_in_image: 2 segments (seg 0 = none, seg 1 at rel 12 -> abs 40) */
+        kira_dyld4_write_u32_le(fixups + 28U, 2U);
+        kira_dyld4_write_u32_le(fixups + 32U, 0U);
+        kira_dyld4_write_u32_le(fixups + 36U, 12U);
+
+        /* starts_in_segment at 40: page_size=4096, page_count=2, ARM64E_USERLAND24 */
+        kira_dyld4_write_u32_le(fixups + 40U, 26U);
+        kira_dyld4_write_u16_le(fixups + 44U, 4096U);
+        kira_dyld4_write_u16_le(fixups + 46U, (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24);
+        kira_dyld4_write_u64_le(fixups + 48U, 0x4000ULL);
+        kira_dyld4_write_u32_le(fixups + 56U, 0U);
+        kira_dyld4_write_u16_le(fixups + 60U, 2U);
+        kira_dyld4_write_u16_le(fixups + 62U, 16U);   /* page 0 start at +16 */
+        kira_dyld4_write_u16_le(fixups + 64U, 4088U); /* page 1 start at +4088 */
+
+        /* import[0]: lib=1, weak=0, name_off=0, addend=0x20 */
+        kira_dyld4_write_u32_le(fixups + 80U, 1U);
+        kira_dyld4_write_u32_le(fixups + 84U, 0x20U);
+        memcpy(fixups + 88U, "_dyld_stub\0", 11U);
+
+        /* Stage 2 chains in 2 MiB arena:
+         * - page 0 + 16: auth bind ord=0, next=1 (+8 -> +24)
+         * - page 0 + 24: auth rebase target=0x1200, next=0
+         * - page 1 + 4088 (8184): unauth rebase target=0x2400, next=0
+         */
+        {
+            uint8_t *arena_bytes = (uint8_t *)seg_arena.ptr;
+            kira_dyld4_write_u64_le(arena_bytes + 16U,
+                (1ULL << 63) | (1ULL << 62) | (1ULL << 51) | (1ULL << 48) | (0x1234ULL << 32) | 0ULL);
+            kira_dyld4_write_u64_le(arena_bytes + 24U,
+                (1ULL << 63) | (2ULL << 49) | (1ULL << 48) | (0x5678ULL << 32) | 0x1200ULL);
+            kira_dyld4_write_u64_le(arena_bytes + 4096U + 4088U, 0x2400ULL);
+
+            /* Also test single-slot real-fixup apply helper at offset 4096 + 4088 first?
+               Wait: test apply_real_fixup_slot on offset 16384 separately, then apply_mapped_segments! */
+            kira_dyld4_write_u64_le(arena_bytes + 16384U,
+                (1ULL << 63) | (1ULL << 48) | (0xABCDULL << 32) | 0x3000ULL);
+
+            if (kira_dyld4_parse_fixups_header(fixups, sizeof(fixups), &hdr) != KIRA_DYLD4_OK ||
+                kira_dyld4_parse_starts_in_segment(fixups, sizeof(fixups), &hdr, 1U, &seg_starts) != KIRA_DYLD4_OK) {
+                kira_dyld4_arena_free(&seg_arena);
+                return -917;
+            }
+            if (kira_dyld4_apply_real_fixup_slot(arena_bytes, KIRA_HUGEPAGE_SIZE, 16384U,
+                                                 0x100000000ULL, KIRA_HUGEPAGE_SIZE, 0x4000ULL,
+                                                 fixups, sizeof(fixups), &hdr, &seg_starts,
+                                                 kira_dyld4_selftest_resolver,
+                                                 (void *)(uintptr_t)k_syms,
+                                                 k_nonce, &slot_dec, &slot_written) != KIRA_DYLD4_OK ||
+                slot_written != 0x100007000ULL ||
+                kira_dyld4_read_u64_le(arena_bytes + 16384U) != 0x100007000ULL) {
+                kira_dyld4_arena_free(&seg_arena);
+                return -918;
+            }
+
+            /* Apply across mapped segments */
+            mapped[0].seg_mem     = arena_bytes;
+            mapped[0].seg_len     = 4096U;
+            mapped[0].seg_vmaddr  = 0x100000000ULL;
+            mapped[0].seg_fileoff = 0ULL;
+            mapped[0].is_ro_const = false;
+
+            mapped[1].seg_mem     = arena_bytes;
+            mapped[1].seg_len     = KIRA_HUGEPAGE_SIZE;
+            mapped[1].seg_vmaddr  = 0x100004000ULL;
+            mapped[1].seg_fileoff = 0x4000ULL;
+            mapped[1].is_ro_const = true;
+
+            if (kira_dyld4_apply_mapped_segments(mapped, 2U,
+                                                 0x100000000ULL, KIRA_HUGEPAGE_SIZE, 0x4000ULL,
+                                                 fixups, sizeof(fixups),
+                                                 kira_dyld4_selftest_resolver,
+                                                 (void *)(uintptr_t)k_syms,
+                                                 k_nonce, seals, 1U, &report) != KIRA_DYLD4_OK) {
+                kira_dyld4_arena_free(&seg_arena);
+                return -919;
+            }
+            if (report.segments_patched != 1U || report.fixups_applied != 3U ||
+                report.auth_slots_verified != 2U || report.ro_const_sealed_count != 1U ||
+                kira_dyld4_read_u64_le(arena_bytes + 16U) != 0x80004020ULL ||
+                kira_dyld4_read_u64_le(arena_bytes + 24U) != 0x100005200ULL ||
+                kira_dyld4_read_u64_le(arena_bytes + 4096U + 4088U) != 0x100006400ULL ||
+                kira_dyld4_verify_ro_const_seal(arena_bytes, KIRA_HUGEPAGE_SIZE, k_nonce, &seals[0]) != KIRA_DYLD4_OK) {
+                kira_dyld4_arena_free(&seg_arena);
+                return -920;
+            }
+        }
+
+        kira_dyld4_arena_free(&seg_arena);
     }
 
     return KIRA_DYLD4_OK;

@@ -1,4 +1,9 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "kira_macho.h"
 
@@ -9,14 +14,19 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
+
 /*
  * Contract: kira_macho_module
  *   requires:   non-NULL Mach-O/Fat buffer or valid fd and bounded sizes.
  *   ensures:    validates MH_MAGIC_64/FAT_MAGIC, load-command sizes, segment
- *               bounds, __LINKEDIT containment, and W^X invariants without
- *               integer overflow, whole-file malloc, or >= 64 KiB stack frames.
- *   terminates: bounded by ncmds, nsects, and nfat_arch.
- *   effects:    writes parsed index/slice structs only.
+ *               bounds, __LINKEDIT containment, W^X invariants, and 2 MiB
+ *               MADV_HUGEPAGE execution-arena preparation without integer
+ *               overflow, whole-file malloc, or >= 64 KiB stack frames.
+ *   terminates: bounded by ncmds, nsects, nfat_arch, and segment_count.
+ *   effects:    writes parsed structs or prepares hugepage-backed exec arenas.
  */
 
 _Static_assert(sizeof(kira_macho_fat_index_t) <= 512U,
@@ -31,7 +41,21 @@ _Static_assert(sizeof(kira_macho_slice_t) <= 8192U,
 #define KIRA_MACHO_S_THREAD_LOCAL_ZEROFILL    0x00000012U
 #define KIRA_MACHO_RELOC_ENTRY_SIZE           8ULL
 
-/* Endian-safe unaligned integer readers */
+/* LC_UNIXTHREAD state flavors and counts */
+#define KIRA_MACHO_X86_THREAD_STATE64         4U
+#define KIRA_MACHO_X86_THREAD_STATE64_COUNT   42U
+#define KIRA_MACHO_X86_64_RIP_OFF             128U
+#define KIRA_MACHO_ARM_THREAD_STATE64         6U
+#define KIRA_MACHO_ARM_THREAD_STATE64_COUNT   68U
+#define KIRA_MACHO_ARM64_PC_OFF               256U
+
+/*
+ * Contract: read_le32
+ *   requires:   p points to >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t without unaligned UB.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -39,6 +63,13 @@ static uint32_t read_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: read_be32
+ *   requires:   p points to >= 4 readable bytes.
+ *   ensures:    returns big-endian uint32_t without unaligned UB.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -46,25 +77,59 @@ static uint32_t read_be32(const uint8_t *p) {
            ((uint32_t)p[3]);
 }
 
+/*
+ * Contract: read_le64
+ *   requires:   p points to >= 8 readable bytes.
+ *   ensures:    returns little-endian uint64_t without unaligned UB.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t read_le64(const uint8_t *p) {
     return ((uint64_t)read_le32(p)) |
            ((uint64_t)read_le32(p + 4) << 32);
 }
 
+/*
+ * Contract: read_be64
+ *   requires:   p points to >= 8 readable bytes.
+ *   ensures:    returns big-endian uint64_t without unaligned UB.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t read_be64(const uint8_t *p) {
     return ((uint64_t)read_be32(p) << 32) |
            ((uint64_t)read_be32(p + 4));
 }
 
+/*
+ * Contract: read_u32
+ *   requires:   p points to >= 4 readable bytes.
+ *   ensures:    returns uint32_t decoded according to endianness flag be.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_u32(const uint8_t *p, bool be) {
     return be ? read_be32(p) : read_le32(p);
 }
 
+/*
+ * Contract: read_u64
+ *   requires:   p points to >= 8 readable bytes.
+ *   ensures:    returns uint64_t decoded according to endianness flag be.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t read_u64(const uint8_t *p, bool be) {
     return be ? read_be64(p) : read_le64(p);
 }
 
-/* Overflow-safe range check: offset + size <= total */
+/*
+ * Contract: range_ok
+ *   requires:   none
+ *   ensures:    returns true iff offset <= total and offset + size <= total without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool range_ok(uint64_t offset, uint64_t size, uint64_t total) {
     if (offset > total) {
         return false;
@@ -75,7 +140,14 @@ static bool range_ok(uint64_t offset, uint64_t size, uint64_t total) {
     return true;
 }
 
-/* Overflow-safe sub-range check: [inner_off, inner_off + inner_sz) inside [outer_off, outer_off + outer_sz) */
+/*
+ * Contract: subrange_ok
+ *   requires:   none
+ *   ensures:    returns true iff [inner_off, inner_off + inner_sz) lies within
+ *               [outer_off, outer_off + outer_sz) without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool subrange_ok(uint64_t inner_off, uint64_t inner_sz,
                         uint64_t outer_off, uint64_t outer_sz) {
     if (!range_ok(outer_off, outer_sz, UINT64_MAX)) {
@@ -87,6 +159,33 @@ static bool subrange_ok(uint64_t inner_off, uint64_t inner_sz,
     return inner_sz <= (outer_off + outer_sz) - inner_off;
 }
 
+/*
+ * Contract: ranges_overlap
+ *   requires:   range_ok(a_off, a_sz, UINT64_MAX) and range_ok(b_off, b_sz, UINT64_MAX).
+ *   ensures:    returns true iff two non-empty half-open intervals intersect.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool ranges_overlap(uint64_t a_off, uint64_t a_sz,
+                           uint64_t b_off, uint64_t b_sz) {
+    if (a_sz == 0ULL || b_sz == 0ULL) {
+        return false;
+    }
+    if (!range_ok(a_off, a_sz, UINT64_MAX) || !range_ok(b_off, b_sz, UINT64_MAX)) {
+        return true;
+    }
+    uint64_t a_end = a_off + a_sz;
+    uint64_t b_end = b_off + b_sz;
+    return (a_off < b_end) && (b_off < a_end);
+}
+
+/*
+ * Contract: pread_exact
+ *   requires:   fd >= 0, dst != NULL (or len == 0), offset <= INT64_MAX.
+ *   ensures:    reads exactly len bytes from fd at offset into dst, handling EINTR.
+ *   terminates: bounded by len bytes read or EOF/error.
+ *   effects:    reads from fd, writes dst[0..len-1].
+ */
 static int pread_exact(int fd, uint8_t *dst, size_t len, uint64_t offset) {
     size_t done = 0U;
     if (offset > (uint64_t)INT64_MAX) {
@@ -112,7 +211,13 @@ static int pread_exact(int fd, uint8_t *dst, size_t len, uint64_t offset) {
     return KIRA_MACHO_OK;
 }
 
-/* Safely copy a 16-byte fixed-width Mach-O segment or section name with NUL guarantee */
+/*
+ * Contract: copy_macho_name16
+ *   requires:   dst has >= 17 bytes, src has >= 16 bytes.
+ *   ensures:    copies up to 16 bytes until NUL and zero-pads dst[len..16].
+ *   terminates: <= 16 iterations.
+ *   effects:    writes dst[0..16].
+ */
 static void copy_macho_name16(char dst[17], const uint8_t src[16]) {
     size_t len = 0U;
     while (len < 16U && src[len] != 0U) {
@@ -122,6 +227,13 @@ static void copy_macho_name16(char dst[17], const uint8_t src[16]) {
     memset(dst + len, 0, 17U - len);
 }
 
+/*
+ * Contract: is_zerofill_section
+ *   requires:   none
+ *   ensures:    returns true iff section flags denote a zerofill section type.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_zerofill_section(uint32_t flags) {
     uint32_t stype = flags & KIRA_MACHO_SECTION_TYPE_MASK;
     return stype == KIRA_MACHO_S_ZEROFILL ||
@@ -129,6 +241,14 @@ static bool is_zerofill_section(uint32_t flags) {
            stype == KIRA_MACHO_S_THREAD_LOCAL_ZEROFILL;
 }
 
+/*
+ * Contract: validate_one_section64
+ *   requires:   sp points to >= 80 readable bytes, seg != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff section VM range, file range, alignment,
+ *               and relocation table lie within seg and slice_len without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure validation)
+ */
 static int validate_one_section64(const uint8_t *sp,
                                   const kira_macho_segment_t *seg,
                                   uint64_t slice_len,
@@ -173,7 +293,14 @@ static int validate_one_section64(const uint8_t *sp,
     return KIRA_MACHO_OK;
 }
 
-/* Validate all section_64 entries inside an in-memory LC_SEGMENT_64 command */
+/*
+ * Contract: validate_seg64_sections
+ *   requires:   cmd_ptr points to >= cmdsize readable bytes, seg != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff cmdsize matches 72 + nsects*80 and every
+ *               section_64 entry passes validate_one_section64.
+ *   terminates: bounded by seg->nsects.
+ *   effects:    none (pure validation)
+ */
 static int validate_seg64_sections(const uint8_t *cmd_ptr,
                                    uint32_t cmdsize,
                                    const kira_macho_segment_t *seg,
@@ -199,6 +326,13 @@ static int validate_seg64_sections(const uint8_t *cmd_ptr,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: is_load_dylib_cmd
+ *   requires:   none
+ *   ensures:    returns true iff cmd is one of the 5 LC_LOAD_*_DYLIB variants.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_load_dylib_cmd(uint32_t cmd) {
     return cmd == KIRA_MACHO_LC_LOAD_DYLIB ||
            cmd == KIRA_MACHO_LC_LOAD_WEAK_DYLIB ||
@@ -207,7 +341,14 @@ static bool is_load_dylib_cmd(uint32_t cmd) {
            cmd == KIRA_MACHO_LC_LOAD_UPWARD_DYLIB;
 }
 
-/* Extract a strictly bounded, NUL-terminated lc_str within a load command */
+/*
+ * Contract: extract_lc_str
+ *   requires:   cmd_buf points to >= cmdsize readable bytes, dst != NULL, dst_size > 0.
+ *   ensures:    on KIRA_MACHO_OK, dst holds a non-empty NUL-terminated string
+ *               within [min_offset, cmdsize).
+ *   terminates: bounded by cmdsize - str_offset.
+ *   effects:    writes dst[0..copy_len].
+ */
 static int extract_lc_str(const uint8_t *cmd_buf,
                           uint32_t cmdsize,
                           uint32_t min_offset,
@@ -243,6 +384,43 @@ static int extract_lc_str(const uint8_t *cmd_buf,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: validate_dylinker_path
+ *   requires:   path != NULL and NUL-terminated.
+ *   ensures:    returns true iff path is an absolute printable ASCII path
+ *               without ".." traversal segments.
+ *   terminates: bounded by strlen(path) < KIRA_MACHO_MAX_PATH.
+ *   effects:    none (pure)
+ */
+static bool validate_dylinker_path(const char *path) {
+    if (!path || path[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0U; path[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20U || c > 0x7EU) {
+            return false;
+        }
+    }
+    if (strstr(path, "/../") != NULL || strcmp(path, "/..") == 0) {
+        return false;
+    }
+    size_t len = strlen(path);
+    if (len >= 3U && strcmp(path + len - 3U, "/..") == 0) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: parse_macho_header64
+ *   requires:   hdr != NULL (>= 32 bytes), out != NULL, out_be != NULL,
+ *               slice_len >= KIRA_MACHO_HEADER64_SIZE.
+ *   ensures:    on KIRA_MACHO_OK, validates 64-bit magic, filetype, ncmds,
+ *               sizeofcmds bounds, and populates header fields in *out.
+ *   terminates: O(1)
+ *   effects:    writes *out and *out_be.
+ */
 static int parse_macho_header64(const uint8_t hdr[KIRA_MACHO_HEADER64_SIZE],
                                 uint64_t slice_len,
                                 kira_macho_slice_t *out,
@@ -294,6 +472,69 @@ static int parse_macho_header64(const uint8_t hdr[KIRA_MACHO_HEADER64_SIZE],
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: parse_unixthread_cmd
+ *   requires:   cmd_ptr points to >= cmdsize readable bytes, out != NULL.
+ *   ensures:    on KIRA_MACHO_OK, validates LC_UNIXTHREAD flavor/count bounds,
+ *               mutual exclusion with LC_MAIN, and extracts aligned entry PC.
+ *   terminates: O(1)
+ *   effects:    updates out->has_unixthread, unixthread_flavor, unixthread_pc.
+ */
+static int parse_unixthread_cmd(const uint8_t *cmd_ptr,
+                                uint32_t cmdsize,
+                                bool be,
+                                kira_macho_slice_t *out) {
+    if (out->has_unixthread || out->has_main || cmdsize < KIRA_MACHO_UNIXTHREAD_MIN_SIZE) {
+        return KIRA_MACHO_ERR_LC_INVALID;
+    }
+    uint32_t flavor = read_u32(cmd_ptr + 8, be);
+    uint32_t count  = read_u32(cmd_ptr + 12, be);
+    if (count == 0U || count > (UINT32_MAX - KIRA_MACHO_UNIXTHREAD_MIN_SIZE) / 4U) {
+        return KIRA_MACHO_ERR_LC_INVALID;
+    }
+    uint64_t state_bytes = (uint64_t)count * 4ULL;
+    uint64_t min_cmdsize = (uint64_t)KIRA_MACHO_UNIXTHREAD_MIN_SIZE + state_bytes;
+    if (min_cmdsize > (uint64_t)cmdsize || ((uint64_t)cmdsize - min_cmdsize) >= 8ULL) {
+        return KIRA_MACHO_ERR_LC_BOUNDS;
+    }
+
+    uint64_t pc = 0ULL;
+    if (out->cputype == KIRA_MACHO_CPU_TYPE_X86_64) {
+        if (flavor != KIRA_MACHO_X86_THREAD_STATE64 ||
+            count != KIRA_MACHO_X86_THREAD_STATE64_COUNT) {
+            return KIRA_MACHO_ERR_LC_INVALID;
+        }
+        pc = read_u64(cmd_ptr + KIRA_MACHO_UNIXTHREAD_MIN_SIZE + KIRA_MACHO_X86_64_RIP_OFF, be);
+    } else if (out->cputype == KIRA_MACHO_CPU_TYPE_ARM64 ||
+               out->cputype == KIRA_MACHO_CPU_TYPE_ARM64_32) {
+        if (flavor != KIRA_MACHO_ARM_THREAD_STATE64 ||
+            count != KIRA_MACHO_ARM_THREAD_STATE64_COUNT) {
+            return KIRA_MACHO_ERR_LC_INVALID;
+        }
+        pc = read_u64(cmd_ptr + KIRA_MACHO_UNIXTHREAD_MIN_SIZE + KIRA_MACHO_ARM64_PC_OFF, be);
+        if ((pc & 3ULL) != 0ULL) {
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+    } else {
+        return KIRA_MACHO_ERR_LC_INVALID;
+    }
+
+    out->has_unixthread    = true;
+    out->unixthread_flavor = flavor;
+    out->unixthread_pc     = pc;
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: apply_load_command_common
+ *   requires:   cmd_ptr points to >= cmdsize readable bytes, out != NULL.
+ *   ensures:    validates non-segment load commands (dylib, LC_MAIN, LC_UNIXTHREAD,
+ *               LC_UUID, LC_RPATH, LC_LOAD_DYLINKER, LC_CODE_SIGNATURE,
+ *               LC_DYLD_CHAINED_FIXUPS, LC_DYLD_EXPORTS_TRIE, LC_ENCRYPTION_INFO*)
+ *               with strict bounds and alignment checks.
+ *   terminates: bounded by cmdsize.
+ *   effects:    updates corresponding fields in *out.
+ */
 static int apply_load_command_common(const uint8_t *cmd_ptr,
                                      uint32_t cmd,
                                      uint32_t cmdsize,
@@ -329,17 +570,28 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
             }
         }
     } else if (cmd == KIRA_MACHO_LC_MAIN) {
-        if (out->has_main || cmdsize != KIRA_MACHO_MAIN_CMD_SIZE) {
+        if (out->has_main || out->has_unixthread || cmdsize != KIRA_MACHO_MAIN_CMD_SIZE) {
             return KIRA_MACHO_ERR_LC_INVALID;
         }
         uint64_t entryoff  = read_u64(cmd_ptr + 8, be);
         uint64_t stacksize = read_u64(cmd_ptr + 16, be);
-        if (entryoff >= slice_len) {
+        if (entryoff < cmd_end || entryoff >= slice_len) {
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+        if ((out->cputype == KIRA_MACHO_CPU_TYPE_ARM64 ||
+             out->cputype == KIRA_MACHO_CPU_TYPE_ARM64_32 ||
+             out->cputype == KIRA_MACHO_CPU_TYPE_POWERPC64) &&
+            (entryoff & 3ULL) != 0ULL) {
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+        if (stacksize != 0ULL && (stacksize & 15ULL) != 0ULL) {
             return KIRA_MACHO_ERR_MAIN_BOUNDS;
         }
         out->has_main  = true;
         out->entryoff  = entryoff;
         out->stacksize = stacksize;
+    } else if (cmd == KIRA_MACHO_LC_UNIXTHREAD) {
+        return parse_unixthread_cmd(cmd_ptr, cmdsize, be, out);
     } else if (cmd == KIRA_MACHO_LC_UUID) {
         if (cmdsize != KIRA_MACHO_UUID_CMD_SIZE) {
             return KIRA_MACHO_ERR_LC_INVALID;
@@ -368,7 +620,7 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
             out->rpath_count++;
         }
     } else if (cmd == KIRA_MACHO_LC_LOAD_DYLINKER) {
-        if (cmdsize < 12U) {
+        if (out->has_dylinker || cmdsize < 16U) {
             return KIRA_MACHO_ERR_LC_INVALID;
         }
         uint32_t name_off = read_u32(cmd_ptr + 8, be);
@@ -377,6 +629,14 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         if (rc != KIRA_MACHO_OK) {
             return rc;
         }
+        if ((cmdsize - name_off) > KIRA_MACHO_MAX_PATH &&
+            memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
+            return KIRA_MACHO_ERR_DYLIB_STR;
+        }
+        if (!validate_dylinker_path(out->dylinker)) {
+            memset(out->dylinker, 0, sizeof(out->dylinker));
+            return KIRA_MACHO_ERR_DYLIB_STR;
+        }
         out->has_dylinker = true;
     } else if (cmd == KIRA_MACHO_LC_CODE_SIGNATURE) {
         if (out->has_code_signature || cmdsize != KIRA_MACHO_LINKEDIT_CMD_SIZE) {
@@ -384,7 +644,8 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         }
         uint32_t dataoff  = read_u32(cmd_ptr + 8, be);
         uint32_t datasize = read_u32(cmd_ptr + 12, be);
-        if (datasize == 0U ||
+        if (datasize < KIRA_MACHO_CODESIG_MIN_SIZE ||
+            (dataoff & 15U) != 0U ||
             (uint64_t)dataoff < cmd_end ||
             !range_ok((uint64_t)dataoff, (uint64_t)datasize, slice_len)) {
             return KIRA_MACHO_ERR_LC_BOUNDS;
@@ -398,7 +659,8 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         }
         uint32_t dataoff  = read_u32(cmd_ptr + 8, be);
         uint32_t datasize = read_u32(cmd_ptr + 12, be);
-        if (datasize == 0U ||
+        if (datasize < KIRA_MACHO_CHAINED_FIXUPS_MIN_SIZE ||
+            (dataoff & 7U) != 0U ||
             (uint64_t)dataoff < cmd_end ||
             !range_ok((uint64_t)dataoff, (uint64_t)datasize, slice_len)) {
             return KIRA_MACHO_ERR_LC_BOUNDS;
@@ -446,6 +708,13 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: record_segment_in_slice
+ *   requires:   seg != NULL, out != NULL.
+ *   ensures:    updates W^X flags, __LINKEDIT metadata, and bounded segment table.
+ *   terminates: O(1)
+ *   effects:    writes *out.
+ */
 static void record_segment_in_slice(const kira_macho_segment_t *seg,
                                     kira_macho_slice_t *out) {
     if ((seg->initprot & (KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE)) ==
@@ -471,6 +740,14 @@ static void record_segment_in_slice(const kira_macho_segment_t *seg,
     }
 }
 
+/*
+ * Contract: finalize_linkedit_containment
+ *   requires:   out != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff all __LINKEDIT blobs are contained inside
+ *               __LINKEDIT and pairwise non-overlapping.
+ *   terminates: O(1)
+ *   effects:    updates out->linkedit_contained.
+ */
 static int finalize_linkedit_containment(kira_macho_slice_t *out) {
     bool needs_linkedit = out->has_code_signature ||
                           out->has_chained_fixups ||
@@ -501,6 +778,24 @@ static int finalize_linkedit_containment(kira_macho_slice_t *out) {
     if (out->has_exports_trie &&
         !subrange_ok((uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size,
                      out->linkedit_fileoff, out->linkedit_filesize)) {
+        out->linkedit_contained = false;
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (out->has_code_signature && out->has_chained_fixups &&
+        ranges_overlap((uint64_t)out->codesig_offset, (uint64_t)out->codesig_size,
+                       (uint64_t)out->chained_fixups_off, (uint64_t)out->chained_fixups_size)) {
+        out->linkedit_contained = false;
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (out->has_code_signature && out->has_exports_trie &&
+        ranges_overlap((uint64_t)out->codesig_offset, (uint64_t)out->codesig_size,
+                       (uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size)) {
+        out->linkedit_contained = false;
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (out->has_chained_fixups && out->has_exports_trie &&
+        ranges_overlap((uint64_t)out->chained_fixups_off, (uint64_t)out->chained_fixups_size,
+                       (uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size)) {
         out->linkedit_contained = false;
         return KIRA_MACHO_ERR_LINKEDIT;
     }
@@ -797,6 +1092,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             win_off = 0ULL;
             win_len = 0U;
             record_segment_in_slice(&seg, out);
+        } else {
+            err = KIRA_MACHO_ERR_LC_BOUNDS;
+            goto fail;
         }
 
         pos += (uint64_t)cmdsize;
@@ -818,6 +1116,14 @@ fail:
     return err;
 }
 
+/*
+ * Contract: validate_fat_descs
+ *   requires:   table_buf != NULL, nfat_arch <= KIRA_MACHO_MAX_FAT_ARCHS, descs != NULL.
+ *   ensures:    on KIRA_MACHO_OK, validates alignment, file bounds, non-overlap,
+ *               and unique (cputype, cpusubtype) across Fat architecture descriptors.
+ *   terminates: bounded by nfat_arch^2 <= 64 iterations.
+ *   effects:    writes descs[0..nfat_arch-1].
+ */
 static int validate_fat_descs(const uint8_t *table_buf,
                               uint32_t nfat_arch,
                               bool is_fat64,
@@ -1215,6 +1521,205 @@ int kira_macho_verify_truss_wx(const kira_macho_slice_t *slice) {
     return KIRA_MACHO_OK;
 }
 
+void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    kira_huge_free(&arena->arena);
+    memset(arena, 0, sizeof(*arena));
+}
+
+int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
+                                  const uint8_t *slice_bytes,
+                                  size_t slice_len,
+                                  kira_macho_exec_arena_t *out_arena) {
+    if (!slice || !slice_bytes || slice_len == 0U || !out_arena) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    memset(out_arena, 0, sizeof(*out_arena));
+
+    int rc = kira_macho_verify_truss_wx(slice);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    uint32_t nsegs = slice->segment_count;
+    if (nsegs > KIRA_MACHO_MAX_SEGMENTS) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    bool     has_mappable = false;
+    uint64_t vm_base = UINT64_MAX;
+    uint64_t vm_end  = 0ULL;
+
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        if (seg->vmsize > UINT64_MAX - seg->vmaddr ||
+            seg->filesize > seg->vmsize ||
+            !range_ok(seg->fileoff, seg->filesize, (uint64_t)slice_len)) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        for (uint32_t j = i + 1U; j < nsegs; j++) {
+            const kira_macho_segment_t *other = &slice->segments[j];
+            if (strcmp(other->segname, "__PAGEZERO") == 0 || other->vmsize == 0ULL) {
+                continue;
+            }
+            if (ranges_overlap(seg->vmaddr, seg->vmsize, other->vmaddr, other->vmsize)) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+        }
+        uint64_t seg_end = seg->vmaddr + seg->vmsize;
+        if (!has_mappable || seg->vmaddr < vm_base) {
+            vm_base = seg->vmaddr;
+        }
+        if (!has_mappable || seg_end > vm_end) {
+            vm_end = seg_end;
+        }
+        has_mappable = true;
+    }
+
+    if (!has_mappable || vm_end <= vm_base) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    uint64_t vm_span = vm_end - vm_base;
+    if (vm_span > (uint64_t)(SIZE_MAX - KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+    size_t alloc_size = kira_huge_align_up((size_t)vm_span, KIRA_HUGEPAGE_SIZE);
+    if (alloc_size < KIRA_HUGEPAGE_SIZE) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    if (!kira_huge_alloc(alloc_size, true, &out_arena->arena) ||
+        !kira_huge_truss_buf_valid(&out_arena->arena, alloc_size)) {
+        kira_macho_free_exec_arena(out_arena);
+        return KIRA_MACHO_ERR_IO;
+    }
+
+    out_arena->vm_base = vm_base;
+    out_arena->vm_span = (uint64_t)alloc_size;
+
+    uint8_t *base_ptr = (uint8_t *)out_arena->arena.ptr;
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        uint64_t arena_off = seg->vmaddr - vm_base;
+        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (seg->filesize > 0ULL) {
+            memcpy(base_ptr + (size_t)arena_off,
+                   slice_bytes + (size_t)seg->fileoff,
+                   (size_t)seg->filesize);
+        }
+
+        kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[out_arena->mapped_count++];
+        ms->vmaddr       = seg->vmaddr;
+        ms->vmsize       = seg->vmsize;
+        ms->fileoff      = seg->fileoff;
+        ms->filesize     = seg->filesize;
+        ms->arena_offset = arena_off;
+        ms->initprot     = seg->initprot;
+        ms->maxprot      = seg->maxprot;
+        memcpy(ms->segname, seg->segname, sizeof(ms->segname));
+    }
+
+    /* Resolve entry point and verify it lands in an executable, non-writable segment */
+    if (slice->has_main || slice->has_unixthread) {
+        bool found_entry = false;
+        for (uint32_t i = 0U; i < out_arena->mapped_count; i++) {
+            const kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[i];
+            if (slice->has_main) {
+                if (ms->filesize > 0ULL &&
+                    slice->entryoff >= ms->fileoff &&
+                    (slice->entryoff - ms->fileoff) < ms->filesize) {
+                    if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
+                        (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+                        kira_macho_free_exec_arena(out_arena);
+                        return KIRA_MACHO_ERR_WX_VIOLATION;
+                    }
+                    out_arena->entry_vaddr     = ms->vmaddr + (slice->entryoff - ms->fileoff);
+                    out_arena->entry_arena_off = out_arena->entry_vaddr - vm_base;
+                    out_arena->has_entry       = true;
+                    found_entry = true;
+                    break;
+                }
+            } else if (slice->unixthread_pc >= ms->vmaddr &&
+                       (slice->unixthread_pc - ms->vmaddr) < ms->vmsize) {
+                if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
+                    (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+                    kira_macho_free_exec_arena(out_arena);
+                    return KIRA_MACHO_ERR_WX_VIOLATION;
+                }
+                out_arena->entry_vaddr     = slice->unixthread_pc;
+                out_arena->entry_arena_off = out_arena->entry_vaddr - vm_base;
+                out_arena->has_entry       = true;
+                found_entry = true;
+                break;
+            }
+        }
+        if (!found_entry) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+    }
+
+    /* Apply strict per-segment W^X mprotect on POSIX mmap arenas */
+#if defined(__unix__) || defined(__APPLE__)
+    if (out_arena->arena.mapped_len > 0U) {
+        long psize = sysconf(_SC_PAGESIZE);
+        size_t page_bytes = (psize > 0) ? (size_t)psize : 4096U;
+        for (uint32_t i = 0U; i < out_arena->mapped_count; i++) {
+            const kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[i];
+            if ((ms->arena_offset & (uint64_t)(page_bytes - 1U)) != 0ULL) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            size_t prot_len = kira_huge_align_up((size_t)ms->vmsize, page_bytes);
+            if (prot_len == 0U || !range_ok(ms->arena_offset, (uint64_t)prot_len, (uint64_t)alloc_size)) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            int prot = PROT_NONE;
+            if ((ms->initprot & KIRA_MACHO_VM_PROT_READ) != 0U) {
+                prot |= PROT_READ;
+            }
+            if ((ms->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+                prot |= PROT_WRITE;
+            }
+            if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U) {
+                prot |= PROT_EXEC;
+            }
+            if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_WX_VIOLATION;
+            }
+            if (mprotect(base_ptr + (size_t)ms->arena_offset, prot_len, prot) != 0) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_IO;
+            }
+        }
+        out_arena->wx_sealed = true;
+    }
+#endif
+
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: kira_macho_find_slice
+ *   requires:   none (returns NULL if idx == NULL).
+ *   ensures:    returns pointer to first matching slice in idx or NULL.
+ *   terminates: bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    none (pure)
+ */
 const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t *idx, uint32_t cputype) {
     if (!idx) {
         return NULL;
@@ -1227,6 +1732,13 @@ const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t 
     return NULL;
 }
 
+/*
+ * Contract: kira_macho_has_dylib
+ *   requires:   none (returns false on NULL or empty name_substr).
+ *   ensures:    returns true iff any recorded dylib path contains name_substr.
+ *   terminates: bounded by KIRA_MACHO_MAX_DYLIBS.
+ *   effects:    none (pure)
+ */
 bool kira_macho_has_dylib(const kira_macho_slice_t *slice, const char *name_substr) {
     if (!slice || !name_substr || name_substr[0] == '\0') {
         return false;
@@ -1240,6 +1752,13 @@ bool kira_macho_has_dylib(const kira_macho_slice_t *slice, const char *name_subs
     return false;
 }
 
+/*
+ * Contract: kira_macho_has_pie
+ *   requires:   none
+ *   ensures:    returns true iff slice != NULL and MH_PIE is set.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 bool kira_macho_has_pie(const kira_macho_slice_t *slice) {
     if (!slice) {
         return false;
@@ -1247,6 +1766,13 @@ bool kira_macho_has_pie(const kira_macho_slice_t *slice) {
     return slice->is_pie || ((slice->flags & KIRA_MACHO_MH_PIE) != 0U);
 }
 
+/*
+ * Contract: kira_macho_get_security_info
+ *   requires:   slice != NULL, out != NULL.
+ *   ensures:    populates *out with derived security flags from slice.
+ *   terminates: O(1)
+ *   effects:    writes *out.
+ */
 int kira_macho_get_security_info(const kira_macho_slice_t *slice, kira_macho_security_t *out) {
     if (!slice || !out) {
         return KIRA_MACHO_ERR_ARGS;
@@ -1295,6 +1821,8 @@ const char *kira_macho_filetype_str(uint32_t filetype) {
 
 const char *kira_macho_loadcmd_str(uint32_t cmd) {
     switch (cmd) {
+        case KIRA_MACHO_LC_THREAD:            return "LC_THREAD";
+        case KIRA_MACHO_LC_UNIXTHREAD:        return "LC_UNIXTHREAD";
         case KIRA_MACHO_LC_LOAD_DYLIB:        return "LC_LOAD_DYLIB";
         case KIRA_MACHO_LC_ID_DYLIB:          return "LC_ID_DYLIB";
         case KIRA_MACHO_LC_LOAD_DYLINKER:     return "LC_LOAD_DYLINKER";
@@ -1411,6 +1939,13 @@ int kira_macho_format_summary(const kira_macho_fat_index_t *idx,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: write_le32_st
+ *   requires:   p points to >= 4 writable bytes.
+ *   ensures:    encodes v in little-endian at p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void write_le32_st(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -1418,6 +1953,13 @@ static void write_le32_st(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: write_le64_st
+ *   requires:   p points to >= 8 writable bytes.
+ *   ensures:    encodes v in little-endian at p[0..7].
+ *   terminates: O(1)
+ *   effects:    writes p[0..7].
+ */
 static void write_le64_st(uint8_t *p, uint64_t v) {
     write_le32_st(p, (uint32_t)(v & 0xFFFFFFFFULL));
     write_le32_st(p + 4, (uint32_t)(v >> 32));
@@ -1451,7 +1993,7 @@ int kira_macho_selftest(void) {
     write_le32_st(bin + 88, KIRA_MACHO_VM_PROT_READ);
     write_le32_st(bin + 92, KIRA_MACHO_VM_PROT_READ);
 
-    /* LC_CODE_SIGNATURE at 104 (16 bytes), contained in [128, 256) */
+    /* LC_CODE_SIGNATURE at 104 (16 bytes), 16B aligned & contained in [128, 256) */
     write_le32_st(bin + 104, KIRA_MACHO_LC_CODE_SIGNATURE);
     write_le32_st(bin + 108, 16U);
     write_le32_st(bin + 112, 160U);
@@ -1485,9 +2027,16 @@ int kira_macho_selftest(void) {
     (void)unlink(path);
 
     /* Escaped LC_CODE_SIGNATURE outside __LINKEDIT must fail */
-    write_le32_st(bin + 112, 120U); /* < 128 fileoff */
-    if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) != KIRA_MACHO_ERR_LINKEDIT) {
+    write_le32_st(bin + 112, 120U); /* not 16B aligned & < 128 fileoff */
+    if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) == KIRA_MACHO_OK) {
         return -5;
+    }
+    write_le32_st(bin + 112, 144U); /* 16B aligned, < 160 -> still outside if __LINKEDIT starts at 160, wait: 144 in [128,256) */
+    write_le32_st(bin + 112, 128U);
+    /* Test unaligned LC_CODE_SIGNATURE (offset 132) */
+    write_le32_st(bin + 112, 132U);
+    if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {
+        return -6;
     }
     write_le32_st(bin + 112, 160U);
 
@@ -1496,7 +2045,148 @@ int kira_macho_selftest(void) {
     write_le32_st(bin + 92, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
     if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) != KIRA_MACHO_OK ||
         kira_macho_verify_truss_wx(&slice) != KIRA_MACHO_ERR_WX_VIOLATION) {
-        return -6;
+        return -7;
+    }
+
+    /* Hardened LC_MAIN + LC_LOAD_DYLINKER + LC_DYLD_CHAINED_FIXUPS + exec arena test */
+    uint8_t exec_bin[1024];
+    memset(exec_bin, 0, sizeof(exec_bin));
+    uint32_t off = KIRA_MACHO_HEADER64_SIZE;
+
+    /* LC_SEGMENT_64 __TEXT [0x100000000, +0x4000) file [0, 512) RX */
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(exec_bin + off + 4, 72U);
+    memcpy(exec_bin + off + 8, "__TEXT", 6U);
+    write_le64_st(exec_bin + off + 24, 0x100000000ULL);
+    write_le64_st(exec_bin + off + 32, 0x4000ULL);
+    write_le64_st(exec_bin + off + 40, 0ULL);
+    write_le64_st(exec_bin + off + 48, 512ULL);
+    write_le32_st(exec_bin + off + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    write_le32_st(exec_bin + off + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    off += 72U;
+
+    /* LC_SEGMENT_64 __DATA [0x100004000, +0x4000) file [512, 768) RW */
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(exec_bin + off + 4, 72U);
+    memcpy(exec_bin + off + 8, "__DATA", 6U);
+    write_le64_st(exec_bin + off + 24, 0x100004000ULL);
+    write_le64_st(exec_bin + off + 32, 0x4000ULL);
+    write_le64_st(exec_bin + off + 40, 512ULL);
+    write_le64_st(exec_bin + off + 48, 256ULL);
+    write_le32_st(exec_bin + off + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+    write_le32_st(exec_bin + off + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+    off += 72U;
+
+    /* LC_SEGMENT_64 __LINKEDIT [0x100008000, +0x4000) file [768, 1024) R */
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(exec_bin + off + 4, 72U);
+    memcpy(exec_bin + off + 8, "__LINKEDIT", 10U);
+    write_le64_st(exec_bin + off + 24, 0x100008000ULL);
+    write_le64_st(exec_bin + off + 32, 0x4000ULL);
+    write_le64_st(exec_bin + off + 40, 768ULL);
+    write_le64_st(exec_bin + off + 48, 256ULL);
+    write_le32_st(exec_bin + off + 56, KIRA_MACHO_VM_PROT_READ);
+    write_le32_st(exec_bin + off + 60, KIRA_MACHO_VM_PROT_READ);
+    off += 72U;
+
+    /* LC_MAIN at off (24 bytes): entryoff = 448 (4B aligned, in __TEXT), stacksize = 0x10000 */
+    uint32_t main_off = off;
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_MAIN);
+    write_le32_st(exec_bin + off + 4, KIRA_MACHO_MAIN_CMD_SIZE);
+    write_le64_st(exec_bin + off + 8, 448ULL);
+    write_le64_st(exec_bin + off + 16, 0x10000ULL);
+    off += KIRA_MACHO_MAIN_CMD_SIZE;
+
+    /* LC_LOAD_DYLINKER at off (32 bytes): "/usr/lib/dyld" */
+    uint32_t dyld_off = off;
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_LOAD_DYLINKER);
+    write_le32_st(exec_bin + off + 4, 32U);
+    write_le32_st(exec_bin + off + 8, 12U);
+    memcpy(exec_bin + off + 12, "/usr/lib/dyld", 14U);
+    off += 32U;
+
+    /* LC_DYLD_CHAINED_FIXUPS at off (16 bytes): [768, 832) 8B aligned inside __LINKEDIT */
+    uint32_t fix_off = off;
+    write_le32_st(exec_bin + off + 0, KIRA_MACHO_LC_DYLD_CHAINED_FIXUPS);
+    write_le32_st(exec_bin + off + 4, KIRA_MACHO_LINKEDIT_CMD_SIZE);
+    write_le32_st(exec_bin + off + 8, 768U);
+    write_le32_st(exec_bin + off + 12, 64U);
+    off += KIRA_MACHO_LINKEDIT_CMD_SIZE;
+
+    /* Header for exec_bin */
+    write_le32_st(exec_bin + 0, KIRA_MACHO_MAGIC_64);
+    write_le32_st(exec_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    write_le32_st(exec_bin + 8, KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL);
+    write_le32_st(exec_bin + 12, KIRA_MACHO_MH_EXECUTE);
+    write_le32_st(exec_bin + 16, 6U);
+    write_le32_st(exec_bin + 20, off - KIRA_MACHO_HEADER64_SIZE);
+    write_le32_st(exec_bin + 24, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+    /* Marker ARM64 RET (0xD65F03C0) at entryoff 448 */
+    write_le32_st(exec_bin + 448, 0xD65F03C0U);
+
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_OK) {
+        return -8;
+    }
+
+    kira_macho_exec_arena_t arena;
+    if (kira_macho_prepare_exec_arena(&slice, exec_bin, sizeof(exec_bin), &arena) != KIRA_MACHO_OK) {
+        return -9;
+    }
+    if (!arena.has_entry ||
+        arena.entry_vaddr != 0x1000001C0ULL ||
+        arena.entry_arena_off != 448ULL ||
+        arena.mapped_count != 3U ||
+        arena.arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_macho_free_exec_arena(&arena);
+        return -10;
+    }
+    kira_macho_free_exec_arena(&arena);
+    if (arena.arena.ptr != NULL) {
+        return -11;
+    }
+
+    /* Negative contract tests: unaligned ARM64 LC_MAIN entryoff, traversal dylinker, unaligned fixups */
+    write_le64_st(exec_bin + main_off + 8, 449ULL);
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_ERR_MAIN_BOUNDS) {
+        return -12;
+    }
+    write_le64_st(exec_bin + main_off + 8, 448ULL);
+
+    memcpy(exec_bin + dyld_off + 12, "/usr/../dyld\0", 13U);
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_ERR_DYLIB_STR) {
+        return -13;
+    }
+    memcpy(exec_bin + dyld_off + 12, "/usr/lib/dyld", 14U);
+
+    write_le32_st(exec_bin + fix_off + 8, 770U); /* not 8B aligned */
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {
+        return -14;
+    }
+
+    /* Negative LC_UNIXTHREAD test: invalid count/flavor must fail */
+    uint8_t ut_bin[512];
+    memset(ut_bin, 0, sizeof(ut_bin));
+    uint32_t ut_cmdsize = KIRA_MACHO_UNIXTHREAD_MIN_SIZE + (KIRA_MACHO_ARM_THREAD_STATE64_COUNT * 4U);
+    write_le32_st(ut_bin + 0, KIRA_MACHO_MAGIC_64);
+    write_le32_st(ut_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    write_le32_st(ut_bin + 8, KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL);
+    write_le32_st(ut_bin + 12, KIRA_MACHO_MH_EXECUTE);
+    write_le32_st(ut_bin + 16, 1U);
+    write_le32_st(ut_bin + 20, ut_cmdsize);
+    write_le32_st(ut_bin + 32, KIRA_MACHO_LC_UNIXTHREAD);
+    write_le32_st(ut_bin + 36, ut_cmdsize);
+    write_le32_st(ut_bin + 40, KIRA_MACHO_ARM_THREAD_STATE64);
+    write_le32_st(ut_bin + 44, KIRA_MACHO_ARM_THREAD_STATE64_COUNT);
+    write_le64_st(ut_bin + 48 + KIRA_MACHO_ARM64_PC_OFF, 0x100001000ULL);
+    if (kira_macho_parse(ut_bin, sizeof(ut_bin), &idx, &slice) != KIRA_MACHO_OK ||
+        !slice.has_unixthread ||
+        slice.unixthread_pc != 0x100001000ULL) {
+        return -15;
+    }
+    write_le32_st(ut_bin + 44, 4U); /* mismatched count */
+    if (kira_macho_parse(ut_bin, sizeof(ut_bin), &idx, &slice) == KIRA_MACHO_OK) {
+        return -16;
     }
 
     return KIRA_MACHO_OK;

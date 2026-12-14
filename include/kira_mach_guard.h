@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,10 +14,11 @@ extern "C" {
 /*
  * Kira-MachGuard
  * macOS/iOS Darwin Syscall User Dispatch (SUD) Validator, Mach Capability Port
- * Rights & Revocation Table, SIP/Secure-Enclave Vault Boundary Guard, and
- * FairPlay Fail-Closed Exec Gate.
+ * Rights & Revocation Table, SIP/Secure-Enclave Vault Boundary Guard,
+ * W^X / VM_PROT & Entitlement Gate, FairPlay Fail-Closed Exec Gate,
+ * 2 MiB HugePage Policy/Audit Arena, and 0-Float INT8 Trap Anomaly Scorer.
  *
- * Pure ISO C11, 0 B static .bss, 0 B static .data, zero heap allocations.
+ * Pure ISO C11, 0 B static .bss, 0 B static .data, zero >=64 KiB stack frames.
  * Note: Uses `kira_mg_sud_region_t` to avoid symbol collision with
  * `kira_sud_region_t` in `include/kira_darwin_abi.h`.
  */
@@ -39,6 +42,9 @@ extern "C" {
 #define KIRA_MG_SUD_BLOCK           1U
 
 /* Canonical XNU Mach trap numbers (negative integers) */
+#define KIRA_MG_TRAP_VM_ALLOCATE                  (-10)
+#define KIRA_MG_TRAP_VM_DEALLOCATE                (-12)
+#define KIRA_MG_TRAP_VM_PROTECT                   (-14)
 #define KIRA_MG_TRAP_MACH_REPLY_PORT              (-26)
 #define KIRA_MG_TRAP_THREAD_SELF                  (-27)
 #define KIRA_MG_TRAP_TASK_SELF                    (-28)
@@ -56,6 +62,8 @@ extern "C" {
 #define KIRA_MG_TRAP_TASK_NAME_FOR_PID            (-44)
 #define KIRA_MG_TRAP_TASK_FOR_PID                 (-45)
 #define KIRA_MG_TRAP_PID_FOR_TASK                 (-46)
+#define KIRA_MG_TRAP_THREAD_GET_STATE             (-47)
+#define KIRA_MG_TRAP_THREAD_SET_STATE             (-48)
 #define KIRA_MG_TRAP_SWTCH_PRI                    (-59)
 #define KIRA_MG_TRAP_SWTCH                        (-60)
 #define KIRA_MG_TRAP_THREAD_SWITCH                (-61)
@@ -102,6 +110,45 @@ extern "C" {
 #define KIRA_MG_VAULT_CLASS_C       3U
 #define KIRA_MG_VAULT_CLASS_D       4U
 
+/* Darwin VM_PROT bitmask for W^X and page-protection enforcement */
+#define KIRA_MG_VM_PROT_NONE        0x00U
+#define KIRA_MG_VM_PROT_READ        0x01U
+#define KIRA_MG_VM_PROT_WRITE       0x02U
+#define KIRA_MG_VM_PROT_EXECUTE     0x04U
+#define KIRA_MG_VM_PROT_COPY        0x10U
+#define KIRA_MG_VM_PROT_ALL         (KIRA_MG_VM_PROT_READ |    \
+                                     KIRA_MG_VM_PROT_WRITE |   \
+                                     KIRA_MG_VM_PROT_EXECUTE | \
+                                     KIRA_MG_VM_PROT_COPY)
+
+/* Code-signing & hardened-runtime entitlement bitmask */
+#define KIRA_MG_ENT_NONE            0U
+#define KIRA_MG_ENT_JIT             (1U << 0)
+#define KIRA_MG_ENT_UNSIGNED_EXEC   (1U << 1)
+#define KIRA_MG_ENT_TASK_FOR_PID    (1U << 2)
+#define KIRA_MG_ENT_DYLIB_ENV       (1U << 3)
+#define KIRA_MG_ENT_PLATFORM_BINARY (1U << 4)
+#define KIRA_MG_ENT_ALL             (KIRA_MG_ENT_JIT |           \
+                                     KIRA_MG_ENT_UNSIGNED_EXEC | \
+                                     KIRA_MG_ENT_TASK_FOR_PID |  \
+                                     KIRA_MG_ENT_DYLIB_ENV |     \
+                                     KIRA_MG_ENT_PLATFORM_BINARY)
+
+/* 2 MiB HugePage guard policy & audit arena constants (no 4 MiB cap) */
+#define KIRA_MG_ARENA_MAGIC         0x4B4D4741U /* "KMGA" */
+#define KIRA_MG_ARENA_VERSION       1U
+#define KIRA_MG_AUDIT_KIND_TRAP     1U
+#define KIRA_MG_AUDIT_KIND_BSD      2U
+#define KIRA_MG_AUDIT_KIND_VM_PROT  3U
+#define KIRA_MG_AUDIT_KIND_PORT     4U
+#define KIRA_MG_AUDIT_KIND_ANOMALY  5U
+
+/* 0-float INT8 anomaly scoring constants for Darwin/Mach trap sequences */
+#define KIRA_MG_SEQ_WINDOW          16U
+#define KIRA_MG_SEQ_MAGIC           0x4B4D4753U /* "KMGS" */
+#define KIRA_MG_ANOMALY_DEFAULT_THR 64U
+#define KIRA_MG_ANOMALY_MAX_SCORE   127U
+
 /* Guard enforcement verdicts */
 typedef enum {
     KIRA_MG_ALLOW = 0,
@@ -111,7 +158,10 @@ typedef enum {
     KIRA_MG_DENY_SUD_RANGE,
     KIRA_MG_DENY_REVOKED,
     KIRA_MG_DENY_SIP_BOUNDARY,
-    KIRA_MG_DENY_VAULT_BOUNDARY
+    KIRA_MG_DENY_VAULT_BOUNDARY,
+    KIRA_MG_DENY_WX_VIOLATION,
+    KIRA_MG_DENY_ENTITLEMENT,
+    KIRA_MG_DENY_ANOMALY
 } kira_mg_verdict_t;
 
 /*
@@ -146,48 +196,129 @@ typedef struct {
     kira_mg_port_entry_t entries[KIRA_MG_PORT_TABLE_MAX];
 } kira_mg_port_table_t;
 
+/* Audit event record stored inside a 2 MiB+ HugePage guard arena */
+typedef struct {
+    uint64_t seq_id;
+    uint32_t event_kind;
+    int32_t  code;
+    uint32_t verdict;
+    uint32_t caller_domain;
+    uint8_t  anomaly_score;
+    uint8_t  _pad[7];
+} kira_mg_audit_event_t;
+
+/* Header placed at offset 0 of a 2 MiB+ HugePage guard policy/audit arena */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t entitlement_mask;
+    uint32_t sip_enforced;
+    uint64_t arena_bytes;
+    uint64_t total_events;
+    uint64_t deny_events;
+    uint64_t wx_violations;
+    uint64_t anomaly_alerts;
+    uint32_t audit_capacity;
+    uint32_t audit_head;
+    uint32_t audit_count;
+    uint32_t _pad;
+} kira_mg_arena_header_t;
+
+/* Caller-owned handle to a 2 MiB+ MADV_HUGEPAGE policy/audit arena */
+typedef struct {
+    kira_huge_buf_t buf;
+    uint64_t        usable_bytes;
+} kira_mg_arena_t;
+
+/* 0-float INT8 trap-sequence anomaly tracker (caller-owned, ~96 B) */
+typedef struct {
+    uint32_t magic;
+    uint8_t  threshold;
+    uint8_t  head;
+    uint8_t  count;
+    uint8_t  last_score;
+    uint32_t consecutive_denies;
+    uint32_t total_probes;
+    int32_t  window_traps[KIRA_MG_SEQ_WINDOW];
+} kira_mg_seq_tracker_t;
+
 /*
- * Strict allowlist validator for Darwin/Mach negative trap numbers.
- * Allows safe IPC/self/semaphore/timing traps; denies privileged traps
- * such as task_for_pid (-45), pid_for_task (-46), host_priv (-30), and
- * all unknown or non-negative trap numbers.
+ * Contract: kira_mach_guard_check_trap
+ *   requires:   none (all int32_t inputs accepted)
+ *   ensures:    returns KIRA_MG_ALLOW iff trap_num is in the safe Mach trap
+ *               allowlist; returns KIRA_MG_DENY_TRAP otherwise (fail-closed).
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_trap(int32_t trap_num);
 
 /*
- * Validates class-qualified Darwin BSD syscall numbers (0x02000000 class mask).
- * Denies invalid classes, out-of-range numbers, and privileged syscalls
- * (ptrace, reboot, chroot, swapon, unmount, mount, fmount).
+ * Contract: kira_mach_guard_check_trap_entitled
+ *   requires:   none
+ *   ensures:    returns KIRA_MG_ALLOW if trap_num is in the base allowlist or
+ *               the caller holds KIRA_MG_ENT_PLATFORM_BINARY in a trusted
+ *               SIP/SEP domain for task_name_for_pid / task_for_pid; otherwise
+ *               returns KIRA_MG_DENY_ENTITLEMENT or KIRA_MG_DENY_TRAP.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_trap_entitled(int32_t trap_num,
+                                                      uint32_t entitlements,
+                                                      uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_check_bsd
+ *   requires:   none
+ *   ensures:    returns KIRA_MG_ALLOW iff bsd_num carries KIRA_MG_BSD_CLASS,
+ *               has 1 <= nr <= KIRA_MG_BSD_MAX_NR, and is not a denied
+ *               privileged syscall; returns KIRA_MG_DENY_TRAP otherwise.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_bsd(uint32_t bsd_num);
 
 /*
- * Verifies that `held_rights` satisfies every bit in `required_rights`
- * within the valid KIRA_MPORT_RIGHT_* bitmask. Fails closed on zero or
- * unknown right bits.
+ * Contract: kira_mach_guard_check_port_rights
+ *   requires:   none
+ *   ensures:    returns KIRA_MG_ALLOW iff required_rights != 0, both masks use
+ *               only KIRA_MPORT_RIGHT_ALL bits, and (held & required) == required;
+ *               returns KIRA_MG_DENY_RIGHTS otherwise.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_port_rights(uint32_t held_rights,
                                                     uint32_t required_rights);
 
 /*
- * Overflow-safe SUD program-counter separation check.
- * Host dispatcher PCs within [start, end) bypass SUD (KIRA_MG_ALLOW).
- * Guest PCs outside [start, end) trap (KIRA_MG_DENY_SUD_RANGE) when
- * selector_state == KIRA_MG_SUD_BLOCK. Fails closed on NULL/invalid regions.
+ * Contract: kira_mach_guard_check_sud_pc
+ *   requires:   host_region may be NULL (fails closed)
+ *   ensures:    overflow-safe [start, end) check; returns KIRA_MG_ALLOW if pc
+ *               is inside host_region or selector_state == KIRA_MG_SUD_ALLOW;
+ *               returns KIRA_MG_DENY_SUD_RANGE on invalid args or guest trap.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_sud_pc(const kira_mg_sud_region_t *host_region,
                                                uintptr_t pc);
 
 /*
- * Strict fail-closed FairPlay encryption guard for Mach-O LC_ENCRYPTION_INFO*.
- * Only cryptid == 0 (unencrypted binary) is allowed; any non-zero cryptid
- * returns KIRA_MG_DENY_FAIRPLAY.
+ * Contract: kira_mach_guard_check_fairplay
+ *   requires:   none
+ *   ensures:    returns KIRA_MG_ALLOW iff cryptid == 0U; otherwise returns
+ *               KIRA_MG_DENY_FAIRPLAY.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_fairplay(uint32_t cryptid);
 
 /*
- * Combined Mach IPC authorization gate: verifies FairPlay cleartext status,
- * Mach trap allowlist, and capability port rights in a single entry point.
+ * Contract: kira_mach_guard_authorize_ipc
+ *   requires:   none
+ *   ensures:    enforces FairPlay cleartext, Mach trap allowlist, and port
+ *               rights in strict order, returning the first denial verdict or
+ *               KIRA_MG_ALLOW.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_authorize_ipc(int32_t trap_num,
                                                 uint32_t held_rights,
@@ -195,18 +326,24 @@ kira_mg_verdict_t kira_mach_guard_authorize_ipc(int32_t trap_num,
                                                 uint32_t cryptid);
 
 /*
- * Enforces SIP (System Integrity Protection) and Secure-Enclave domain
- * boundaries. Secure-Enclave targets strictly require SEP caller domain;
- * SIP-protected targets require SIP system caller domain when SIP is enforced.
+ * Contract: kira_mach_guard_check_sip_boundary
+ *   requires:   none
+ *   ensures:    fails closed on zero or unknown domain bits; enforces SEP
+ *               unconditionally and SIP_SYSTEM when sip_enforced is true.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_sip_boundary(bool sip_enforced,
                                                      uint32_t target_domain,
                                                      uint32_t caller_domain);
 
 /*
- * Enforces Secure-Enclave / Data Protection Class A-D vault boundary rules
- * across BFU, UNLOCKED, and AFU lock states. Fails closed when shredded or
- * given invalid states/classes/domains.
+ * Contract: kira_mach_guard_check_vault_boundary
+ *   requires:   none
+ *   ensures:    enforces Data Protection Class A-D access rules across BFU,
+ *               UNLOCKED, and AFU states; fails closed if shredded or invalid.
+ *   terminates: O(1)
+ *   effects:    none (pure)
  */
 kira_mg_verdict_t kira_mach_guard_check_vault_boundary(uint32_t lock_state,
                                                        uint32_t dp_class,
@@ -215,13 +352,40 @@ kira_mg_verdict_t kira_mach_guard_check_vault_boundary(uint32_t lock_state,
                                                        bool is_already_open,
                                                        bool shredded);
 
-/* Initializes a caller-owned capability port guard table. Returns 0 or -1. */
+/*
+ * Contract: kira_mach_guard_check_vm_prot
+ *   requires:   none
+ *   ensures:    enforces strict W^X (never simultaneous WRITE+EXECUTE), checks
+ *               next_prot <= max_prot, validates known VM_PROT/entitlement/domain
+ *               bits, and requires JIT/UNSIGNED_EXEC/PLATFORM_BINARY for W->X
+ *               or dynamic RX transitions in sandboxed/user domains.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_vm_prot(uint32_t cur_prot,
+                                                uint32_t max_prot,
+                                                uint32_t next_prot,
+                                                uint32_t entitlements,
+                                                uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_port_table_init
+ *   requires:   table != NULL
+ *   ensures:    initializes caller-owned port table with magic and sip_enforced;
+ *               returns 0 on success or -1 if table == NULL.
+ *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
+ *   effects:    zeroes and initializes *table
+ */
 int kira_mach_guard_port_table_init(kira_mg_port_table_t *table,
                                     bool sip_enforced);
 
 /*
- * Registers a Mach capability port with monotonic generation tracking.
- * Returns 0 on success, -1 on invalid args, -2 if full, -3 if port exists.
+ * Contract: kira_mach_guard_port_register
+ *   requires:   valid initialized table, port_name != 0, valid rights & domains
+ *   ensures:    assigns a free slot with monotonic generation; returns 0 on
+ *               success, -1 invalid args, -2 table full, -3 duplicate active.
+ *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
+ *   effects:    mutates *table and optionally *out_generation
  */
 int kira_mach_guard_port_register(kira_mg_port_table_t *table,
                                   uint32_t port_name,
@@ -231,9 +395,12 @@ int kira_mach_guard_port_register(kira_mg_port_table_t *table,
                                   uint32_t *out_generation);
 
 /*
- * Validates a capability port against generation, revocation, SIP/SEP domain
- * boundaries, UID ownership, and required rights. Auto-revokes SEND_ONCE
- * rights upon successful validation.
+ * Contract: kira_mach_guard_port_validate
+ *   requires:   valid initialized table
+ *   ensures:    validates generation, revocation, SIP/SEP boundary, UID, and
+ *               rights; consumes SEND_ONCE on success.
+ *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
+ *   effects:    may clear SEND_ONCE and mark slot revoked in *table
  */
 kira_mg_verdict_t kira_mach_guard_port_validate(kira_mg_port_table_t *table,
                                                 uint32_t port_name,
@@ -243,21 +410,124 @@ kira_mg_verdict_t kira_mach_guard_port_validate(kira_mg_port_table_t *table,
                                                 uint32_t caller_domain_flags);
 
 /*
- * Revokes a registered capability port (matching expected_generation if
- * non-zero). Returns 0 on success, negative error code on failure.
+ * Contract: kira_mach_guard_port_revoke
+ *   requires:   valid initialized table, port_name != 0
+ *   ensures:    marks matching active port revoked; returns 0 on success, -1
+ *               invalid args, -2 not found.
+ *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
+ *   effects:    mutates matching slot and active_count in *table
  */
 int kira_mach_guard_port_revoke(kira_mg_port_table_t *table,
                                 uint32_t port_name,
                                 uint32_t expected_generation);
 
 /*
- * Bulk-revokes all active capability ports matching `domain_mask`.
- * Returns the number of ports revoked.
+ * Contract: kira_mach_guard_port_revoke_domain
+ *   requires:   valid initialized table, valid non-zero domain_mask
+ *   ensures:    revokes all active ports intersecting domain_mask and returns
+ *               count of newly revoked ports.
+ *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
+ *   effects:    mutates matching slots and active_count in *table
  */
 uint32_t kira_mach_guard_port_revoke_domain(kira_mg_port_table_t *table,
                                             uint32_t domain_mask);
 
-/* Module self-test: returns 0 on pass, negative error code on failure. */
+/*
+ * Contract: kira_mach_guard_arena_init
+ *   requires:   arena != NULL, valid entitlement_mask subset of KIRA_MG_ENT_ALL
+ *   ensures:    allocates >= 2 MiB (KIRA_HUGEPAGE_SIZE, no 4 MiB cap) arena via
+ *               kira_huge_alloc and initializes policy/audit header; returns 0
+ *               on success or -1 on invalid args / allocation failure.
+ *   terminates: O(1)
+ *   effects:    allocates virtual memory via kira_huge_alloc and populates *arena
+ */
+int kira_mach_guard_arena_init(kira_mg_arena_t *arena,
+                               size_t min_bytes,
+                               uint32_t entitlement_mask,
+                               bool sip_enforced);
+
+/*
+ * Contract: kira_mach_guard_arena_destroy
+ *   requires:   arena may be NULL
+ *   ensures:    releases HugePage arena via kira_huge_free and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees arena memory
+ */
+void kira_mach_guard_arena_destroy(kira_mg_arena_t *arena);
+
+/*
+ * Contract: kira_mach_guard_arena_record_audit
+ *   requires:   initialized valid arena
+ *   ensures:    appends an audit event to the HugePage ring buffer and updates
+ *               monotonic counters; returns 0 on success or -1 if invalid.
+ *   terminates: O(1)
+ *   effects:    mutates header and ring slot inside arena->buf.ptr
+ */
+int kira_mach_guard_arena_record_audit(kira_mg_arena_t *arena,
+                                       uint32_t event_kind,
+                                       int32_t code,
+                                       kira_mg_verdict_t verdict,
+                                       uint32_t caller_domain,
+                                       uint8_t anomaly_score);
+
+/*
+ * Contract: kira_mach_guard_arena_audit_count
+ *   requires:   arena may be NULL
+ *   ensures:    returns number of retained audit events in the ring buffer (0 if
+ *               arena is NULL or invalid).
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
+uint32_t kira_mach_guard_arena_audit_count(const kira_mg_arena_t *arena);
+
+/*
+ * Contract: kira_mach_guard_arena_get_audit
+ *   requires:   valid arena, out_event != NULL, index < audit_count
+ *   ensures:    copies the indexed audit event (0 = oldest retained) into
+ *               *out_event and returns 0, or -1 on invalid args/bounds.
+ *   terminates: O(1)
+ *   effects:    writes *out_event
+ */
+int kira_mach_guard_arena_get_audit(const kira_mg_arena_t *arena,
+                                    uint32_t index,
+                                    kira_mg_audit_event_t *out_event);
+
+/*
+ * Contract: kira_mach_guard_seq_init
+ *   requires:   tracker != NULL
+ *   ensures:    initializes 0-float INT8 trap-sequence anomaly tracker with
+ *               clamped threshold in [1, KIRA_MG_ANOMALY_MAX_SCORE]; returns 0
+ *               on success or -1 if tracker == NULL.
+ *   terminates: O(KIRA_MG_SEQ_WINDOW)
+ *   effects:    zeroes and initializes *tracker
+ */
+int kira_mach_guard_seq_init(kira_mg_seq_tracker_t *tracker, uint8_t threshold);
+
+/*
+ * Contract: kira_mach_guard_seq_score_trap
+ *   requires:   valid initialized tracker
+ *   ensures:    computes 0-float INT8-quantized anomaly score in [0, 127],
+ *               updates sliding window and *out_score (if non-NULL), and
+ *               returns KIRA_MG_DENY_ANOMALY when score >= threshold, else the
+ *               underlying trap verdict.
+ *   terminates: O(KIRA_MG_SEQ_WINDOW)
+ *   effects:    mutates *tracker and optionally *out_score
+ */
+kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
+                                                 int32_t trap_num,
+                                                 uint32_t caller_domain,
+                                                 uint8_t *out_score);
+
+/*
+ * Contract: kira_mach_guard_selftest
+ *   requires:   none
+ *   ensures:    exercises all guard paths (traps, BSD, port rights, SUD PC,
+ *               FairPlay, IPC gate, SIP/SEP vault, W^X/VM_PROT, 2 MiB HugePage
+ *               arena, and 0-float INT8 anomaly scoring); returns 0 on pass or
+ *               a negative diagnostic code on failure.
+ *   terminates: O(1) bounded
+ *   effects:    uses stack-local state and temporary 2 MiB HugePage arena
+ */
 int kira_mach_guard_selftest(void);
 
 #ifdef __cplusplus

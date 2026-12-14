@@ -5,11 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 /*
- * KiraOS Mach-O 64-bit & Universal Fat Binary Inspector (Layer-3 Streaming)
+ * KiraOS Mach-O 64-bit & Universal Fat Binary Inspector & Exec Arena Prep
  * Pure ISO C11, 0 B .bss, <= 512 B fat index, <= 8 KiB single-slice view,
  * 16 KiB pread streaming (zero whole-file malloc, no 4 MiB / 64 MiB caps),
- * __LINKEDIT containment proof, and fail-closed W^X verification.
+ * __LINKEDIT containment proof, fail-closed W^X verification, and
+ * 2 MiB MADV_HUGEPAGE segment-mapping execution arena preparation.
  */
 
 #ifdef __cplusplus
@@ -45,19 +48,22 @@ extern "C" {
 #define KIRA_MACHO_FAT_CIGAM_64        0xBFBAFECAU /* Universal Fat 64-bit swapped */
 
 /* Structural sizes */
-#define KIRA_MACHO_HEADER64_SIZE       32U
-#define KIRA_MACHO_FAT_HEADER_SIZE      8U
-#define KIRA_MACHO_FAT_ARCH_SIZE       20U
-#define KIRA_MACHO_FAT_ARCH64_SIZE     32U
-#define KIRA_MACHO_LC_HEADER_SIZE       8U
-#define KIRA_MACHO_DYLIB_CMD_MIN_SIZE  24U
-#define KIRA_MACHO_MAIN_CMD_SIZE       24U
-#define KIRA_MACHO_SEG64_CMD_MIN_SIZE  72U
-#define KIRA_MACHO_SECT64_SIZE         80U
-#define KIRA_MACHO_UUID_CMD_SIZE       24U
-#define KIRA_MACHO_LINKEDIT_CMD_SIZE   16U
-#define KIRA_MACHO_ENC_INFO_SIZE       20U
-#define KIRA_MACHO_ENC_INFO_64_SIZE    24U
+#define KIRA_MACHO_HEADER64_SIZE           32U
+#define KIRA_MACHO_FAT_HEADER_SIZE          8U
+#define KIRA_MACHO_FAT_ARCH_SIZE           20U
+#define KIRA_MACHO_FAT_ARCH64_SIZE         32U
+#define KIRA_MACHO_LC_HEADER_SIZE           8U
+#define KIRA_MACHO_DYLIB_CMD_MIN_SIZE      24U
+#define KIRA_MACHO_MAIN_CMD_SIZE           24U
+#define KIRA_MACHO_SEG64_CMD_MIN_SIZE      72U
+#define KIRA_MACHO_SECT64_SIZE             80U
+#define KIRA_MACHO_UUID_CMD_SIZE           24U
+#define KIRA_MACHO_LINKEDIT_CMD_SIZE       16U
+#define KIRA_MACHO_ENC_INFO_SIZE           20U
+#define KIRA_MACHO_ENC_INFO_64_SIZE        24U
+#define KIRA_MACHO_UNIXTHREAD_MIN_SIZE     16U
+#define KIRA_MACHO_CODESIG_MIN_SIZE        12U
+#define KIRA_MACHO_CHAINED_FIXUPS_MIN_SIZE 28U
 
 /* Bounded view & streaming constants (no whole-file size cap) */
 #define KIRA_MACHO_MAX_FAT_ARCHS        8U
@@ -112,6 +118,8 @@ extern "C" {
 
 /* Load command constants */
 #define KIRA_MACHO_LC_REQ_DYLD         0x80000000U
+#define KIRA_MACHO_LC_THREAD           0x00000004U
+#define KIRA_MACHO_LC_UNIXTHREAD       0x00000005U
 #define KIRA_MACHO_LC_LOAD_DYLIB       0x0000000CU
 #define KIRA_MACHO_LC_ID_DYLIB         0x0000000DU
 #define KIRA_MACHO_LC_LOAD_DYLINKER    0x0000000EU
@@ -171,7 +179,7 @@ typedef struct {
     uint32_t filetype;
 } kira_macho_fat_arch_t;
 
-/* Lightweight <= 512 B Fat/Thin container index (replaces ~108 KiB image struct) */
+/* Lightweight <= 512 B Fat/Thin container index */
 typedef struct {
     kira_macho_format_t   format;
     bool                  is_fat;
@@ -202,6 +210,11 @@ typedef struct {
     bool     has_main;
     uint64_t entryoff;
     uint64_t stacksize;
+
+    /* LC_UNIXTHREAD legacy entry point */
+    bool     has_unixthread;
+    uint32_t unixthread_flavor;
+    uint64_t unixthread_pc;
 
     /* LC_ID_DYLIB install name (for MH_DYLIB) */
     bool     has_id_dylib;
@@ -263,34 +276,132 @@ typedef struct {
     bool linkedit_contained;
 } kira_macho_security_t;
 
-/* Detect container format from initial magic bytes */
+typedef struct {
+    uint64_t vmaddr;
+    uint64_t vmsize;
+    uint64_t fileoff;
+    uint64_t filesize;
+    uint64_t arena_offset;
+    uint32_t initprot;
+    uint32_t maxprot;
+    char     segname[17];
+} kira_macho_mapped_seg_t;
+
+/* 2 MiB MADV_HUGEPAGE execution arena for a verified Mach-O 64-bit slice */
+typedef struct {
+    kira_huge_buf_t         arena;
+    uint64_t                vm_base;
+    uint64_t                vm_span;
+    uint64_t                entry_vaddr;
+    uint64_t                entry_arena_off;
+    bool                    has_entry;
+    bool                    wx_sealed;
+    uint32_t                mapped_count;
+    kira_macho_mapped_seg_t mapped_segs[KIRA_MACHO_MAX_SEGMENTS];
+} kira_macho_exec_arena_t;
+
+/*
+ * Contract: kira_macho_detect_format
+ *   requires:   buf != NULL or len == 0.
+ *   ensures:    returns container format from 4-byte magic or KIRA_MACHO_FMT_UNKNOWN.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 kira_macho_format_t kira_macho_detect_format(const uint8_t *buf, size_t len);
 
-/* Parse Fat/Thin container index from an in-memory buffer */
+/*
+ * Contract: kira_macho_parse_fat_index
+ *   requires:   buf != NULL, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, out_idx describes validated Fat/Thin slice bounds.
+ *   terminates: bounded by nfat_arch <= KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    writes *out_idx only.
+ */
 int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_index_t *out_idx);
 
-/* Parse Fat/Thin container index from an open file descriptor via pread */
+/*
+ * Contract: kira_macho_parse_fat_index_fd
+ *   requires:   fd >= 0, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, out_idx describes validated Fat/Thin slice bounds via pread.
+ *   terminates: bounded by nfat_arch <= KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    reads fd via pread, writes *out_idx only.
+ */
 int kira_macho_parse_fat_index_fd(int fd, uint64_t file_size, kira_macho_fat_index_t *out_idx);
 
-/* Parse a single Mach-O 64-bit binary (thin slice) from an in-memory buffer */
+/*
+ * Contract: kira_macho_parse_slice
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out holds validated 64-bit Mach-O slice metadata.
+ *   terminates: bounded by ncmds <= KIRA_MACHO_MAX_LOAD_CMDS and nsects.
+ *   effects:    writes *out only.
+ */
 int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *out);
 
-/* Stream-parse a single Mach-O 64-bit slice from fd using 16 KiB pread windows */
+/*
+ * Contract: kira_macho_parse_slice_fd
+ *   requires:   fd >= 0, out != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out holds validated 64-bit Mach-O slice metadata
+ *               streamed in 16 KiB pread windows.
+ *   terminates: bounded by ncmds <= KIRA_MACHO_MAX_LOAD_CMDS and nsects.
+ *   effects:    reads fd via pread, writes *out only.
+ */
 int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size, kira_macho_slice_t *out);
 
-/* Parse either a thin Mach-O 64-bit or Universal Fat buffer into fat index + primary slice */
+/*
+ * Contract: kira_macho_parse
+ *   requires:   buf != NULL, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out_idx and optional *out_primary are validated.
+ *   terminates: bounded by slice_count, ncmds, and nsects.
+ *   effects:    writes *out_idx and *out_primary (if non-NULL).
+ */
 int kira_macho_parse(const uint8_t *buf,
                      size_t len,
                      kira_macho_fat_index_t *out_idx,
                      kira_macho_slice_t *out_primary);
 
-/* Stream-parse a Mach-O or Universal Fat binary from disk via 16 KiB pread (zero 64 MiB malloc) */
+/*
+ * Contract: kira_macho_parse_file
+ *   requires:   path != NULL, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out_idx and optional *out_primary are stream-parsed
+ *               from regular file at path without whole-file allocation.
+ *   terminates: bounded by slice_count, ncmds, and nsects.
+ *   effects:    opens/reads/closes regular file, writes *out_idx and *out_primary.
+ */
 int kira_macho_parse_file(const char *path,
                           kira_macho_fat_index_t *out_idx,
                           kira_macho_slice_t *out_primary);
 
-/* Fail-closed W^X and __LINKEDIT containment verification */
+/*
+ * Contract: kira_macho_verify_truss_wx
+ *   requires:   slice != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff no W^X segment, no stack exec, __LINKEDIT
+ *               is non-writable/non-executable, and linkedit metadata is contained.
+ *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    none (pure read-only verification).
+ */
 int kira_macho_verify_truss_wx(const kira_macho_slice_t *slice);
+
+/*
+ * Contract: kira_macho_prepare_exec_arena
+ *   requires:   slice != NULL, slice_bytes != NULL, slice_len > 0, out_arena != NULL.
+ *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, copies file-backed
+ *               segments, resolves executable entry point, and applies W^X mprotect.
+ *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    allocates hugepage-backed arena, writes *out_arena, calls mprotect.
+ */
+int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
+                                  const uint8_t *slice_bytes,
+                                  size_t slice_len,
+                                  kira_macho_exec_arena_t *out_arena);
+
+/*
+ * Contract: kira_macho_free_exec_arena
+ *   requires:   arena may be NULL or initialized by kira_macho_prepare_exec_arena.
+ *   ensures:    releases backing hugepage/heap buffer and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees arena->arena and clears *arena.
+ */
+void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena);
 
 /* Query helpers */
 const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t *idx, uint32_t cputype);

@@ -1,22 +1,43 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 /*
  * Contract: kira_ipa_module
- *   requires:   non-NULL IPA/ZIP buffer or validated path without traversal.
- *   ensures:    verifies Payload/<app>.app/Info.plist and Mach-O binary containment.
- *   terminates: bounded by ZIP entry count.
- *   effects:    writes IPA inspection result only.
+ *   requires:   non-NULL IPA/ZIP/Mach-O buffer or validated path without traversal.
+ *   ensures:    verifies Payload/<app>.app/Info.plist, CFBundleExecutable, zip-bomb
+ *               limits, and Mach-O binary containment using 2 MiB MADV_HUGEPAGE arenas.
+ *   terminates: bounded by ZIP entry count, load-command count, and plist length.
+ *   effects:    writes caller outputs or allocates/frees hugepage arenas on demand.
  */
 #include "kira_ipa.h"
 
 #include <string.h>
 
-#define KIRA_IPA_INFO_PLIST_MAX_BYTES (4U * 1024U * 1024U)
 #define KIRA_IPA_CS_MAX_BLOBS         64U
+#define KIRA_IPA_BPLIST_TRAILER_SIZE  32U
 
-/* Little-endian / big-endian integer readers */
+/*
+ * Contract: rd_le16
+ *   requires:   p != NULL with at least 2 readable bytes.
+ *   ensures:    returns unsigned 16-bit little-endian value at p.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint16_t rd_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Contract: rd_le32
+ *   requires:   p != NULL with at least 4 readable bytes.
+ *   ensures:    returns unsigned 32-bit little-endian value at p.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -24,6 +45,24 @@ static uint32_t rd_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: rd_be16
+ *   requires:   p != NULL with at least 2 readable bytes.
+ *   ensures:    returns unsigned 16-bit big-endian value at p.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint16_t rd_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+/*
+ * Contract: rd_be32
+ *   requires:   p != NULL with at least 4 readable bytes.
+ *   ensures:    returns unsigned 32-bit big-endian value at p.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -31,14 +70,36 @@ static uint32_t rd_be32(const uint8_t *p) {
            (uint32_t)p[3];
 }
 
+/*
+ * Contract: rd_be64
+ *   requires:   p != NULL with at least 8 readable bytes.
+ *   ensures:    returns unsigned 64-bit big-endian value at p.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t rd_be64(const uint8_t *p) {
     return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4);
 }
 
+/*
+ * Contract: rd_u32
+ *   requires:   p != NULL with at least 4 readable bytes.
+ *   ensures:    returns big-endian uint32 if be is true, else little-endian uint32.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t rd_u32(const uint8_t *p, bool be) {
     return be ? rd_be32(p) : rd_le32(p);
 }
 
+/*
+ * Contract: u64_ranges_overlap
+ *   requires:   none.
+ *   ensures:    returns true iff non-empty intervals [a_off, a_off+a_len) and
+ *               [b_off, b_off+b_len) overlap without 64-bit overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool u64_ranges_overlap(uint64_t a_off, uint64_t a_len,
                                uint64_t b_off, uint64_t b_len) {
     if (a_len == 0U || b_len == 0U) {
@@ -50,9 +111,16 @@ static bool u64_ranges_overlap(uint64_t a_off, uint64_t a_len,
     return (a_off - b_off) < b_len;
 }
 
+/*
+ * Contract: copy_str
+ *   requires:   none (handles NULL dst/src or zero dst_cap safely).
+ *   ensures:    dst is NUL-terminated and truncated to at most dst_cap - 1 bytes.
+ *   terminates: O(min(strlen(src), dst_cap))
+ *   effects:    writes dst[0..dst_cap-1].
+ */
 static void copy_str(char *dst, size_t dst_cap, const char *src) {
     size_t n;
-    if (!dst || dst_cap == 0) {
+    if (!dst || dst_cap == 0U) {
         return;
     }
     if (!src) {
@@ -67,6 +135,64 @@ static void copy_str(char *dst, size_t dst_cap, const char *src) {
     dst[n] = '\0';
 }
 
+/*
+ * Contract: alloc_huge_stage_arena
+ *   requires:   out != NULL, needed > 0.
+ *   ensures:    on true, out->ptr != NULL and mapped size >= max(needed, 2 MiB)
+ *               backed by kira_huge_alloc (MADV_HUGEPAGE on POSIX).
+ *   terminates: O(1) syscall
+ *   effects:    allocates virtual memory into *out.
+ */
+static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out) {
+    size_t alloc_sz;
+    if (!out || needed == 0U) {
+        return false;
+    }
+    alloc_sz = (needed < KIRA_HUGEPAGE_SIZE)
+             ? KIRA_HUGEPAGE_SIZE
+             : kira_huge_align_up(needed, KIRA_HUGEPAGE_SIZE);
+    if (alloc_sz == 0U) {
+        return false;
+    }
+    return kira_huge_alloc(alloc_sz, true, out);
+}
+
+/*
+ * Contract: is_zip_bomb_entry
+ *   requires:   none.
+ *   ensures:    returns true iff entry sizes exceed KIRA_IPA_EXTRACT_MAX_BYTES or
+ *               Deflate compression ratio exceeds KIRA_IPA_MAX_DEFLATE_RATIO.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool is_zip_bomb_entry(uint16_t method, uint32_t comp_sz,
+                              uint32_t uncomp_sz, size_t archive_len) {
+    if (comp_sz > KIRA_IPA_EXTRACT_MAX_BYTES ||
+        uncomp_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return true;
+    }
+    if ((uint64_t)comp_sz > (uint64_t)archive_len) {
+        return true;
+    }
+    if (method == 8U && uncomp_sz > (1024U * 1024U)) {
+        if (comp_sz == 0U) {
+            return true;
+        }
+        if ((uint64_t)uncomp_sz > (uint64_t)comp_sz * (uint64_t)KIRA_IPA_MAX_DEFLATE_RATIO) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_ipa_is_safe_entry
+ *   requires:   name may be NULL or non-NUL-terminated of length len.
+ *   ensures:    returns 1 iff name is a non-empty relative path (< KIRA_IPA_PATH_MAX)
+ *               free of traversal, drive prefixes, control chars, NUL, and overlong UTF-8.
+ *   terminates: O(len), bounded by KIRA_IPA_PATH_MAX.
+ *   effects:    none (pure)
+ */
 int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
     size_t i = 0;
     size_t comp_start = 0;
@@ -92,6 +218,10 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
             if (c == '\0' || c == '\\' || c == ':' || c < 0x20U || c == 0x7FU) {
                 return 0;
             }
+            /* Reject invalid/overlong UTF-8 lead bytes (0xC0, 0xC1, 0xF5..0xFF) */
+            if (c == 0xC0U || c == 0xC1U || c >= 0xF5U) {
+                return 0;
+            }
             /* Reject UTF-8 C1 control sequences (U+0080..U+009F) */
             if (c == 0xC2U && (i + 1U) < len &&
                 name[i + 1U] >= 0x80U && name[i + 1U] <= 0x9FU) {
@@ -115,6 +245,13 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
     return 1;
 }
 
+/*
+ * Contract: has_suffix
+ *   requires:   s != NULL, sfx != NULL (NUL-terminated).
+ *   ensures:    returns true iff s[0..slen) ends with sfx.
+ *   terminates: O(strlen(sfx))
+ *   effects:    none (pure)
+ */
 static bool has_suffix(const char *s, size_t slen, const char *sfx) {
     size_t xlen = strlen(sfx);
     if (slen < xlen) {
@@ -124,8 +261,12 @@ static bool has_suffix(const char *s, size_t slen, const char *sfx) {
 }
 
 /*
- * Parse "Payload/<App>.app/<rest>" from a validated entry name.
- * Returns true if under Payload/<App>.app/ and outputs app_name and rest.
+ * Contract: parse_payload_entry
+ *   requires:   name != NULL, app_out != NULL, app_cap > 0, rest_out != NULL, rest_len_out != NULL.
+ *   ensures:    returns true iff name matches "Payload/<App>.app/<rest>" with a safe
+ *               non-empty <App> name, writing NUL-terminated <App> to app_out.
+ *   terminates: O(len)
+ *   effects:    writes app_out, *rest_out, and *rest_len_out on true.
  */
 static bool parse_payload_entry(const uint8_t *name, size_t len,
                                 char *app_out, size_t app_cap,
@@ -152,7 +293,7 @@ static bool parse_payload_entry(const uint8_t *name, size_t len,
     if (app_len == 0U || app_len >= app_cap) {
         return false;
     }
-    /* Reject hidden/dot-prefixed or trailing dot/space bundle names (e.g. "..app", "...app") */
+    /* Reject hidden/dot-prefixed or trailing dot/space bundle names */
     if (p[0] == '.' || p[app_len - 1U] == '.' || p[app_len - 1U] == ' ' ||
         !kira_ipa_is_safe_entry((const uint8_t *)p, app_len)) {
         return false;
@@ -165,7 +306,18 @@ static bool parse_payload_entry(const uint8_t *name, size_t len,
     return true;
 }
 
-int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
+/*
+ * Contract: scan_buffer_impl
+ *   requires:   buf != NULL, out != NULL; cd_index may be NULL.
+ *   ensures:    validates EOCD, CDFH, LFH consistency, Zip-Slip, zip-bomb limits,
+ *               and single Payload/<App>.app/ bundle; populates *out and optional
+ *               2 MiB MADV_HUGEPAGE-backed *cd_index; zeroes outputs on error.
+ *   terminates: O(len_eocd_scan + total_entries) bounded by KIRA_IPA_MAX_CD_ENTRIES.
+ *   effects:    writes *out; allocates cd_index->arena via kira_huge_alloc if non-NULL.
+ */
+static int scan_buffer_impl(const uint8_t *buf, size_t len,
+                            kira_ipa_info_t *out,
+                            kira_ipa_cd_index_t *cd_index) {
     size_t min_eocd_pos;
     size_t pos;
     bool found_eocd = false;
@@ -180,11 +332,15 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
     uint16_t i;
     bool found_payload = false;
     bool has_exact_exec = false;
+    uint64_t total_uncomp_bytes = 0U;
 
     if (!buf || !out) {
         return KIRA_IPA_ERR_ARGS;
     }
     memset(out, 0, sizeof(*out));
+    if (cd_index) {
+        memset(cd_index, 0, sizeof(*cd_index));
+    }
     if (len < 22U) {
         return KIRA_IPA_ERR_TRUNCATED;
     }
@@ -226,6 +382,18 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
 
+    if (cd_index) {
+        size_t needed = (total_entries > 0U)
+                      ? ((size_t)total_entries * sizeof(kira_ipa_cd_entry_t))
+                      : sizeof(kira_ipa_cd_entry_t);
+        if (!alloc_huge_stage_arena(needed, &cd_index->arena)) {
+            return KIRA_IPA_ERR_OOM;
+        }
+        cd_index->entries = (kira_ipa_cd_entry_t *)cd_index->arena.ptr;
+        cd_index->capacity = (uint32_t)(needed / sizeof(kira_ipa_cd_entry_t));
+        cd_index->count = 0U;
+    }
+
     cd_cursor = (size_t)cd_offset;
     cd_end = (size_t)cd_offset + (size_t)cd_size;
 
@@ -252,10 +420,12 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
 
         if (cd_end - cd_cursor < 46U) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_BAD_ZIP;
         }
         if (rd_le32(buf + cd_cursor) != KIRA_IPA_ZIP_SIG_CDFH) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_BAD_ZIP;
         }
 
@@ -273,14 +443,16 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
 
         if (cd_end - cd_cursor - 46U < (size_t)fname_len + (size_t)extra_len + (size_t)cmt_len) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_BAD_ZIP;
         }
         next_cursor = cd_cursor + 46U + (size_t)fname_len + (size_t)extra_len + (size_t)cmt_len;
         fname = buf + cd_cursor + 46U;
 
-        /* Strict fail-closed Zip-Slip rejection on EVERY entry (including Unix/Darwin symlinks & special files) */
+        /* Strict fail-closed Zip-Slip rejection on EVERY entry */
         if (!kira_ipa_is_safe_entry(fname, fname_len)) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_ZIP_SLIP;
         }
         host_os = (uint8_t)(ver_made >> 8);
@@ -291,6 +463,7 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
             ((host_os == 3U || host_os == 19U) &&
              posix_type != 0U && posix_type != 0x8000U && posix_type != 0x4000U)) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_ZIP_SLIP;
         }
 
@@ -304,7 +477,27 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
             (method == 8U && comp_sz == 0U && uncomp_sz > 0U) ||
             (is_dir_entry && (comp_sz != 0U || uncomp_sz != 0U))) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_BAD_ZIP;
+        }
+
+        /* Zip-bomb ratio & aggregate uncompressed byte guard */
+        if (is_zip_bomb_entry(method, comp_sz, uncomp_sz, len)) {
+            memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
+            return KIRA_IPA_ERR_ZIP_BOMB;
+        }
+        if ((uint64_t)uncomp_sz > UINT64_MAX - total_uncomp_bytes) {
+            memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
+            return KIRA_IPA_ERR_ZIP_BOMB;
+        }
+        total_uncomp_bytes += (uint64_t)uncomp_sz;
+        if (total_uncomp_bytes > 64ULL * 1024ULL * 1024ULL &&
+            total_uncomp_bytes > (uint64_t)len * (uint64_t)KIRA_IPA_MAX_DEFLATE_RATIO) {
+            memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
+            return KIRA_IPA_ERR_ZIP_BOMB;
         }
 
         /* Cross-check LFH against CDFH when local file records precede the Central Directory */
@@ -322,6 +515,7 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
                 ((size_t)cd_offset - (size_t)lfh_off) < 30U ||
                 rd_le32(buf + lfh_off) != KIRA_IPA_ZIP_SIG_LFH) {
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_BAD_ZIP;
             }
             lfh_flags     = rd_le16(buf + lfh_off + 6U);
@@ -336,10 +530,12 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
             if (lfh_var_len > (size_t)cd_offset - lfh_data_off ||
                 (size_t)comp_sz > (size_t)cd_offset - (lfh_data_off + lfh_var_len)) {
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_BAD_ZIP;
             }
             if (!kira_ipa_is_safe_entry(buf + lfh_data_off, lfh_fname_len)) {
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_ZIP_SLIP;
             }
             if ((lfh_flags & (0x0001U | 0x0040U | 0x2000U)) != 0U ||
@@ -348,21 +544,37 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
                 lfh_fname_len != fname_len ||
                 memcmp(buf + lfh_data_off, fname, fname_len) != 0) {
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_BAD_ZIP;
             }
             if ((lfh_flags & 0x0008U) == 0U) {
                 if (lfh_comp_sz != comp_sz || lfh_uncomp_sz != uncomp_sz) {
                     memset(out, 0, sizeof(*out));
+                    kira_ipa_cd_index_free(cd_index);
                     return KIRA_IPA_ERR_BAD_ZIP;
                 }
             } else if ((lfh_comp_sz != 0U && lfh_comp_sz != comp_sz) ||
                        (lfh_uncomp_sz != 0U && lfh_uncomp_sz != uncomp_sz)) {
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_BAD_ZIP;
             }
         } else if (lfh_off != 0U || comp_sz != 0U || uncomp_sz != 0U) {
             memset(out, 0, sizeof(*out));
+            kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_BAD_ZIP;
+        }
+
+        if (cd_index && cd_index->count < cd_index->capacity) {
+            kira_ipa_cd_entry_t *ce = &cd_index->entries[cd_index->count++];
+            ce->lfh_offset  = lfh_off;
+            ce->comp_size   = comp_sz;
+            ce->uncomp_size = uncomp_sz;
+            ce->name_offset = (uint32_t)(cd_cursor + 46U);
+            ce->name_len    = fname_len;
+            ce->method      = method;
+            ce->gp_flags    = gp_flags;
+            ce->is_dir      = is_dir_entry;
         }
 
         if (parse_payload_entry(fname, fname_len, app_name, sizeof(app_name), &rest, &rest_len)) {
@@ -372,14 +584,16 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
             } else if (strcmp(out->app_name, app_name) != 0) {
                 /* Fail closed on ambiguous multiple .app bundles under Payload/ */
                 memset(out, 0, sizeof(*out));
+                kira_ipa_cd_index_free(cd_index);
                 return KIRA_IPA_ERR_BAD_ZIP;
             }
             if (!is_dir_entry && rest_len > 0) {
                 if (rest_len == 10U && memcmp(rest, "Info.plist", 10U) == 0) {
                     if (out->has_info_plist ||
-                        uncomp_sz > KIRA_IPA_INFO_PLIST_MAX_BYTES ||
-                        comp_sz > KIRA_IPA_INFO_PLIST_MAX_BYTES) {
+                        uncomp_sz > KIRA_IPA_EXTRACT_MAX_BYTES ||
+                        comp_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
                         memset(out, 0, sizeof(*out));
+                        kira_ipa_cd_index_free(cd_index);
                         return KIRA_IPA_ERR_BAD_ZIP;
                     }
                     out->has_info_plist = true;
@@ -399,6 +613,7 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
                                      !has_suffix(rest, rest_len, ".mobileprovision");
                     if (exact_match && has_exact_exec) {
                         memset(out, 0, sizeof(*out));
+                        kira_ipa_cd_index_free(cd_index);
                         return KIRA_IPA_ERR_BAD_ZIP;
                     }
                     if (exact_match || (!out->has_executable && non_asset)) {
@@ -422,6 +637,7 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
 
     if (cd_cursor != cd_end) {
         memset(out, 0, sizeof(*out));
+        kira_ipa_cd_index_free(cd_index);
         return KIRA_IPA_ERR_BAD_ZIP;
     }
 
@@ -442,6 +658,97 @@ int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_scan_buffer
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    scans .ipa ZIP buffer and writes bundle metadata to *out.
+ *   terminates: O(len_eocd_scan + total_entries).
+ *   effects:    writes *out.
+ */
+int kira_ipa_scan_buffer(const uint8_t *buf, size_t len, kira_ipa_info_t *out) {
+    return scan_buffer_impl(buf, len, out, NULL);
+}
+
+/*
+ * Contract: kira_ipa_scan_buffer_indexed
+ *   requires:   buf != NULL, out != NULL, cd_index != NULL.
+ *   ensures:    scans .ipa ZIP buffer into *out and populates *cd_index in a
+ *               2 MiB MADV_HUGEPAGE arena; frees arena on failure.
+ *   terminates: O(len_eocd_scan + total_entries).
+ *   effects:    writes *out and allocates cd_index->arena.
+ */
+int kira_ipa_scan_buffer_indexed(const uint8_t *buf, size_t len,
+                                 kira_ipa_info_t *out,
+                                 kira_ipa_cd_index_t *cd_index) {
+    if (!cd_index) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    return scan_buffer_impl(buf, len, out, cd_index);
+}
+
+/*
+ * Contract: kira_ipa_find_cd_entry
+ *   requires:   ipa_buf != NULL, cd_index != NULL, rel_path != NULL, out_entry != NULL.
+ *   ensures:    finds exact entry matching rel_path in cd_index and writes *out_entry.
+ *   terminates: O(cd_index->count)
+ *   effects:    writes *out_entry.
+ */
+int kira_ipa_find_cd_entry(const uint8_t *ipa_buf, size_t ipa_len,
+                           const kira_ipa_cd_index_t *cd_index,
+                           const char *rel_path,
+                           const kira_ipa_cd_entry_t **out_entry) {
+    size_t target_len;
+    uint32_t i;
+
+    if (out_entry) {
+        *out_entry = NULL;
+    }
+    if (!ipa_buf || !cd_index || !rel_path || !out_entry) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    target_len = strlen(rel_path);
+    if (target_len == 0U || target_len >= KIRA_IPA_PATH_MAX) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    for (i = 0; i < cd_index->count; i++) {
+        const kira_ipa_cd_entry_t *ce = &cd_index->entries[i];
+        if (!ce->is_dir &&
+            (size_t)ce->name_len == target_len &&
+            (size_t)ce->name_offset <= ipa_len &&
+            (size_t)ce->name_len <= ipa_len - (size_t)ce->name_offset &&
+            memcmp(ipa_buf + ce->name_offset, rel_path, target_len) == 0) {
+            *out_entry = ce;
+            return KIRA_IPA_OK;
+        }
+    }
+    return KIRA_IPA_ERR_NO_EXECUTABLE;
+}
+
+/*
+ * Contract: kira_ipa_cd_index_free
+ *   requires:   none (handles NULL safely).
+ *   ensures:    releases 2 MiB MADV_HUGEPAGE arena and zeroes cd_index.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees cd_index->arena.
+ */
+void kira_ipa_cd_index_free(kira_ipa_cd_index_t *cd_index) {
+    if (!cd_index) {
+        return;
+    }
+    kira_huge_free(&cd_index->arena);
+    cd_index->entries = NULL;
+    cd_index->count = 0U;
+    cd_index->capacity = 0U;
+}
+
+/*
+ * Contract: kira_ipa_get_stored_payload
+ *   requires:   buf != NULL, out_data != NULL, out_len != NULL.
+ *   ensures:    returns zero-copy pointer and length to method-0 stored ZIP entry.
+ *   terminates: O(fname_len)
+ *   effects:    writes *out_data and *out_len.
+ */
 int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
                                 uint32_t lfh_offset, uint32_t expected_size,
                                 const uint8_t **out_data, size_t *out_len) {
@@ -513,6 +820,13 @@ int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_extract_entry
+ *   requires:   buf != NULL, out_buf != NULL, out_len != NULL, out_cap >= expected_uncomp_size.
+ *   ensures:    validates LFH, Zip-Slip, zip-bomb ratio, and copies/inflates entry into out_buf.
+ *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
+ *   effects:    writes out_buf[0..*out_len-1] and *out_len.
+ */
 int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
                            uint32_t lfh_offset,
                            uint32_t expected_comp_size,
@@ -571,6 +885,9 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
     if (method == 8U && expected_comp_size == 0U && expected_uncomp_size > 0U) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
+    if (is_zip_bomb_entry(method, expected_comp_size, expected_uncomp_size, len)) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
 
     has_data_desc = ((gp_flags & 0x0008U) != 0U);
     if (has_data_desc) {
@@ -626,6 +943,13 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
     }
 }
 
+/*
+ * Contract: kira_ipa_extract_info_plist
+ *   requires:   ipa_buf != NULL, info != NULL, out_buf != NULL, out_len != NULL.
+ *   ensures:    extracts Payload/<App>.app/Info.plist into out_buf[0..out_cap-1].
+ *   terminates: bounded by info->info_plist_uncomp_size.
+ *   effects:    writes out_buf and *out_len.
+ */
 int kira_ipa_extract_info_plist(const uint8_t *ipa_buf, size_t ipa_len,
                                 const kira_ipa_info_t *info,
                                 uint8_t *out_buf, size_t out_cap,
@@ -641,8 +965,8 @@ int kira_ipa_extract_info_plist(const uint8_t *ipa_buf, size_t ipa_len,
     if (!info->valid_zip || !info->has_info_plist) {
         return KIRA_IPA_ERR_NO_INFO_PLIST;
     }
-    if (info->info_plist_comp_size > KIRA_IPA_INFO_PLIST_MAX_BYTES ||
-        info->info_plist_uncomp_size > KIRA_IPA_INFO_PLIST_MAX_BYTES) {
+    if (info->info_plist_comp_size > KIRA_IPA_EXTRACT_MAX_BYTES ||
+        info->info_plist_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
     return kira_ipa_extract_entry(ipa_buf, ipa_len,
@@ -653,6 +977,621 @@ int kira_ipa_extract_info_plist(const uint8_t *ipa_buf, size_t ipa_len,
                                   inflate_cb, user_ctx);
 }
 
+/*
+ * Contract: is_xml_ws
+ *   requires:   none.
+ *   ensures:    returns true iff c is ASCII XML whitespace.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool is_xml_ws(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+/*
+ * Contract: is_valid_bundle_exec_name
+ *   requires:   name != NULL.
+ *   ensures:    returns true iff name[0..len) is a single safe relative filename
+ *               (no '/', no traversal, no control bytes, 0 < len < KIRA_IPA_APP_NAME_MAX).
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
+static bool is_valid_bundle_exec_name(const char *name, size_t len) {
+    if (!name || len == 0U || len >= KIRA_IPA_APP_NAME_MAX) {
+        return false;
+    }
+    if (memchr(name, '/', len) != NULL) {
+        return false;
+    }
+    if (name[0] == '.' && (len == 1U || (len == 2U && name[1] == '.'))) {
+        return false;
+    }
+    return kira_ipa_is_safe_entry((const uint8_t *)name, len) == 1;
+}
+
+/*
+ * Contract: decode_xml_string
+ *   requires:   src != NULL, dst != NULL, dst_cap > 0.
+ *   ensures:    copies src[0..slen) into dst decoding basic XML entities and
+ *               rejecting embedded NUL or truncation.
+ *   terminates: O(slen)
+ *   effects:    writes dst and *out_len.
+ */
+static bool decode_xml_string(const uint8_t *src, size_t slen,
+                              char *dst, size_t dst_cap, size_t *out_len) {
+    size_t i = 0U;
+    size_t w = 0U;
+
+    while (i < slen) {
+        uint8_t c = src[i];
+        if (c == '\0' || w + 1U >= dst_cap) {
+            return false;
+        }
+        if (c == '&') {
+            if (slen - i >= 5U && memcmp(src + i, "&amp;", 5U) == 0) {
+                dst[w++] = '&';
+                i += 5U;
+                continue;
+            }
+            if (slen - i >= 4U && memcmp(src + i, "&lt;", 4U) == 0) {
+                dst[w++] = '<';
+                i += 4U;
+                continue;
+            }
+            if (slen - i >= 4U && memcmp(src + i, "&gt;", 4U) == 0) {
+                dst[w++] = '>';
+                i += 4U;
+                continue;
+            }
+            if (slen - i >= 6U && memcmp(src + i, "&quot;", 6U) == 0) {
+                dst[w++] = '"';
+                i += 6U;
+                continue;
+            }
+            if (slen - i >= 6U && memcmp(src + i, "&apos;", 6U) == 0) {
+                dst[w++] = '\'';
+                i += 6U;
+                continue;
+            }
+            return false;
+        }
+        dst[w++] = (char)c;
+        i++;
+    }
+    dst[w] = '\0';
+    *out_len = w;
+    return true;
+}
+
+/*
+ * Contract: xml_find_key_string
+ *   requires:   xml != NULL, key != NULL, out != NULL, out_cap > 0.
+ *   ensures:    searches XML plist for <key>key</key> followed by <string>...</string>
+ *               and writes decoded string into out; returns KIRA_IPA_OK or error.
+ *   terminates: O(xml_len)
+ *   effects:    writes out[0..out_cap-1].
+ */
+static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
+                               const char *key, char *out, size_t out_cap) {
+    size_t key_len = strlen(key);
+    size_t pos = 0U;
+
+    out[0] = '\0';
+    while (pos + 5U < xml_len) {
+        if (xml[pos] == '<' && xml[pos + 1U] == '!' &&
+            pos + 4U <= xml_len && memcmp(xml + pos, "<!--", 4U) == 0) {
+            size_t cend = pos + 4U;
+            while (cend + 3U <= xml_len && memcmp(xml + cend, "-->", 3U) != 0) {
+                cend++;
+            }
+            if (cend + 3U > xml_len) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            pos = cend + 3U;
+            continue;
+        }
+        if (pos + 5U + key_len + 6U <= xml_len &&
+            memcmp(xml + pos, "<key>", 5U) == 0 &&
+            memcmp(xml + pos + 5U, key, key_len) == 0 &&
+            memcmp(xml + pos + 5U + key_len, "</key>", 6U) == 0) {
+            size_t vpos = pos + 5U + key_len + 6U;
+            size_t vstart;
+            size_t vend;
+            size_t decoded_len = 0U;
+
+            while (vpos < xml_len && is_xml_ws(xml[vpos])) {
+                vpos++;
+            }
+            if (vpos + 8U > xml_len || memcmp(xml + vpos, "<string>", 8U) != 0) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            vstart = vpos + 8U;
+            vend = vstart;
+            while (vend + 9U <= xml_len && memcmp(xml + vend, "</string>", 9U) != 0) {
+                if (xml[vend] == '<') {
+                    return KIRA_IPA_ERR_INVALID_PLIST;
+                }
+                vend++;
+            }
+            if (vend + 9U > xml_len) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            if (!decode_xml_string(xml + vstart, vend - vstart, out, out_cap, &decoded_len)) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            return KIRA_IPA_OK;
+        }
+        pos++;
+    }
+    return KIRA_IPA_ERR_INVALID_PLIST;
+}
+
+/*
+ * Contract: bplist_read_uint_be
+ *   requires:   p != NULL, width in {1, 2, 4, 8}, out != NULL.
+ *   ensures:    reads big-endian integer of width bytes into *out.
+ *   terminates: O(width)
+ *   effects:    writes *out.
+ */
+static bool bplist_read_uint_be(const uint8_t *p, uint8_t width, uint64_t *out) {
+    uint64_t v = 0U;
+    uint8_t i;
+    if (width != 1U && width != 2U && width != 4U && width != 8U) {
+        return false;
+    }
+    for (i = 0U; i < width; i++) {
+        v = (v << 8) | (uint64_t)p[i];
+    }
+    *out = v;
+    return true;
+}
+
+/*
+ * Contract: bplist_read_obj_len
+ *   requires:   buf != NULL, obj_off < off_tbl_off, out_len != NULL, out_hdr != NULL.
+ *   ensures:    decodes bplist00 object length nibble and optional extended int length.
+ *   terminates: O(1)
+ *   effects:    writes *out_len and *out_hdr.
+ */
+static bool bplist_read_obj_len(const uint8_t *buf, size_t off_tbl_off,
+                                size_t obj_off, uint64_t *out_len, size_t *out_hdr) {
+    uint8_t info;
+    if (obj_off >= off_tbl_off) {
+        return false;
+    }
+    info = buf[obj_off] & 0x0FU;
+    if (info < 0x0FU) {
+        *out_len = (uint64_t)info;
+        *out_hdr = 1U;
+        return true;
+    }
+    if (obj_off + 2U > off_tbl_off) {
+        return false;
+    }
+    {
+        uint8_t int_marker = buf[obj_off + 1U];
+        uint8_t pow2 = int_marker & 0x0FU;
+        uint8_t int_bytes;
+        uint64_t ext_len = 0U;
+        if ((int_marker & 0xF0U) != 0x10U || pow2 > 3U) {
+            return false;
+        }
+        int_bytes = (uint8_t)(1U << pow2);
+        if ((size_t)int_bytes > off_tbl_off - (obj_off + 2U)) {
+            return false;
+        }
+        if (!bplist_read_uint_be(buf + obj_off + 2U, int_bytes, &ext_len)) {
+            return false;
+        }
+        *out_len = ext_len;
+        *out_hdr = 2U + (size_t)int_bytes;
+        return true;
+    }
+}
+
+/*
+ * Contract: bplist_read_string_obj
+ *   requires:   buf != NULL, obj_idx < num_objs, out != NULL, out_cap > 0.
+ *   ensures:    decodes ASCII (0x5x) or ASCII-subset UTF-16BE (0x6x) bplist string into out.
+ *   terminates: O(min(str_len, out_cap))
+ *   effects:    writes out[0..out_cap-1].
+ */
+static bool bplist_read_string_obj(const uint8_t *buf, size_t off_tbl_off,
+                                   uint8_t off_sz, uint64_t num_objs,
+                                   uint64_t obj_idx, char *out, size_t out_cap) {
+    uint64_t obj_off64 = 0U;
+    size_t obj_off;
+    uint8_t tag;
+    uint64_t slen64 = 0U;
+    size_t hdr_sz = 0U;
+    size_t slen;
+    size_t i;
+
+    if (obj_idx >= num_objs) {
+        return false;
+    }
+    if (!bplist_read_uint_be(buf + off_tbl_off + (size_t)obj_idx * off_sz, off_sz, &obj_off64) ||
+        obj_off64 < 8U || obj_off64 >= off_tbl_off) {
+        return false;
+    }
+    obj_off = (size_t)obj_off64;
+    tag = buf[obj_off] & 0xF0U;
+    if (tag != 0x50U && tag != 0x60U) {
+        return false;
+    }
+    if (!bplist_read_obj_len(buf, off_tbl_off, obj_off, &slen64, &hdr_sz)) {
+        return false;
+    }
+    if (slen64 >= (uint64_t)out_cap) {
+        return false;
+    }
+    slen = (size_t)slen64;
+    if (tag == 0x50U) {
+        if (slen > off_tbl_off - (obj_off + hdr_sz)) {
+            return false;
+        }
+        for (i = 0U; i < slen; i++) {
+            uint8_t c = buf[obj_off + hdr_sz + i];
+            if (c == '\0') {
+                return false;
+            }
+            out[i] = (char)c;
+        }
+        out[slen] = '\0';
+        return true;
+    }
+    /* UTF-16BE string (0x6x): 2 bytes per code unit */
+    if (slen > (off_tbl_off - (obj_off + hdr_sz)) / 2U) {
+        return false;
+    }
+    for (i = 0U; i < slen; i++) {
+        uint16_t u = rd_be16(buf + obj_off + hdr_sz + i * 2U);
+        if (u == 0U || u > 0x7FU) {
+            return false;
+        }
+        out[i] = (char)(u & 0x7FU);
+    }
+    out[slen] = '\0';
+    return true;
+}
+
+/*
+ * Contract: bplist_parse_keys
+ *   requires:   buf != NULL, plist_len >= 40, exec_out != NULL, exec_cap > 0.
+ *   ensures:    extracts CFBundleExecutable (required) and optional CFBundleIdentifier
+ *               from an Apple bplist00 root dictionary with strict bounds checks.
+ *   terminates: O(dict_count)
+ *   effects:    writes exec_out and optional bundle_id_out.
+ */
+static int bplist_parse_keys(const uint8_t *buf, size_t plist_len,
+                             char *exec_out, size_t exec_cap,
+                             char *bundle_id_out, size_t bundle_id_cap) {
+    const uint8_t *tr;
+    uint8_t off_sz;
+    uint8_t ref_sz;
+    uint64_t num_objs;
+    uint64_t top_obj;
+    uint64_t off_tbl_off64;
+    size_t off_tbl_off;
+    size_t trailer_off;
+    uint64_t root_off64 = 0U;
+    size_t root_off;
+    uint64_t dict_cnt64 = 0U;
+    size_t hdr_sz = 0U;
+    size_t refs_off;
+    uint64_t i;
+    bool got_exec = false;
+
+    if (plist_len < 8U + KIRA_IPA_BPLIST_TRAILER_SIZE) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+    trailer_off = plist_len - KIRA_IPA_BPLIST_TRAILER_SIZE;
+    tr = buf + trailer_off;
+    off_sz        = tr[6];
+    ref_sz        = tr[7];
+    num_objs      = rd_be64(tr + 8U);
+    top_obj       = rd_be64(tr + 16U);
+    off_tbl_off64 = rd_be64(tr + 24U);
+
+    if ((off_sz != 1U && off_sz != 2U && off_sz != 4U && off_sz != 8U) ||
+        (ref_sz != 1U && ref_sz != 2U && ref_sz != 4U && ref_sz != 8U) ||
+        num_objs == 0U || top_obj >= num_objs ||
+        off_tbl_off64 < 8U || off_tbl_off64 >= (uint64_t)trailer_off) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+    off_tbl_off = (size_t)off_tbl_off64;
+    if (num_objs > (uint64_t)(trailer_off - off_tbl_off) / (uint64_t)off_sz) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+
+    if (!bplist_read_uint_be(buf + off_tbl_off + (size_t)top_obj * off_sz, off_sz, &root_off64) ||
+        root_off64 < 8U || root_off64 >= off_tbl_off) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+    root_off = (size_t)root_off64;
+    if ((buf[root_off] & 0xF0U) != 0xD0U) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+    if (!bplist_read_obj_len(buf, off_tbl_off, root_off, &dict_cnt64, &hdr_sz) ||
+        dict_cnt64 > 4096U) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+    refs_off = root_off + hdr_sz;
+    if (dict_cnt64 > (uint64_t)(off_tbl_off - refs_off) / (2ULL * (uint64_t)ref_sz)) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+
+    for (i = 0U; i < dict_cnt64; i++) {
+        uint64_t k_ref = 0U;
+        uint64_t v_ref = 0U;
+        char kbuf[64];
+
+        if (!bplist_read_uint_be(buf + refs_off + (size_t)i * ref_sz, ref_sz, &k_ref) ||
+            !bplist_read_uint_be(buf + refs_off + (size_t)(dict_cnt64 + i) * ref_sz, ref_sz, &v_ref)) {
+            return KIRA_IPA_ERR_INVALID_PLIST;
+        }
+        if (!bplist_read_string_obj(buf, off_tbl_off, off_sz, num_objs, k_ref, kbuf, sizeof(kbuf))) {
+            continue;
+        }
+        if (strcmp(kbuf, "CFBundleExecutable") == 0) {
+            if (!bplist_read_string_obj(buf, off_tbl_off, off_sz, num_objs, v_ref, exec_out, exec_cap)) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            got_exec = true;
+        } else if (bundle_id_out && bundle_id_cap > 0U &&
+                   strcmp(kbuf, "CFBundleIdentifier") == 0) {
+            (void)bplist_read_string_obj(buf, off_tbl_off, off_sz, num_objs, v_ref,
+                                         bundle_id_out, bundle_id_cap);
+        }
+    }
+
+    return got_exec ? KIRA_IPA_OK : KIRA_IPA_ERR_INVALID_PLIST;
+}
+
+/*
+ * Contract: kira_ipa_parse_info_plist_executable
+ *   requires:   plist_buf != NULL, exec_out != NULL, exec_cap > 0.
+ *   ensures:    extracts and validates CFBundleExecutable (no '/', no traversal)
+ *               from XML or binary (bplist00) Info.plist; optionally writes CFBundleIdentifier.
+ *   terminates: O(plist_len)
+ *   effects:    writes exec_out and optional bundle_id_out.
+ */
+int kira_ipa_parse_info_plist_executable(const uint8_t *plist_buf, size_t plist_len,
+                                         char *exec_out, size_t exec_cap,
+                                         char *bundle_id_out, size_t bundle_id_cap) {
+    int rc;
+
+    if (exec_out && exec_cap > 0U) {
+        exec_out[0] = '\0';
+    }
+    if (bundle_id_out && bundle_id_cap > 0U) {
+        bundle_id_out[0] = '\0';
+    }
+    if (!plist_buf || plist_len == 0U || !exec_out || exec_cap == 0U) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    if (plist_len >= 8U && memcmp(plist_buf, "bplist00", 8U) == 0) {
+        rc = bplist_parse_keys(plist_buf, plist_len, exec_out, exec_cap,
+                               bundle_id_out, bundle_id_cap);
+    } else {
+        rc = xml_find_key_string(plist_buf, plist_len, "CFBundleExecutable",
+                                 exec_out, exec_cap);
+        if (rc == KIRA_IPA_OK && bundle_id_out && bundle_id_cap > 0U) {
+            (void)xml_find_key_string(plist_buf, plist_len, "CFBundleIdentifier",
+                                      bundle_id_out, bundle_id_cap);
+        }
+    }
+
+    if (rc != KIRA_IPA_OK) {
+        exec_out[0] = '\0';
+        return rc;
+    }
+    if (!is_valid_bundle_exec_name(exec_out, strlen(exec_out))) {
+        exec_out[0] = '\0';
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_extract_executable
+ *   requires:   ipa_buf != NULL, info != NULL, out_buf != NULL, out_len != NULL.
+ *   ensures:    extracts Payload/<App>.app/<exec> into out_buf and validates Mach-O
+ *               (failing closed on FairPlay cryptid != 0 or malformed Mach-O).
+ *   terminates: bounded by info->exec_uncomp_size and Mach-O load-command count.
+ *   effects:    writes out_buf, *out_len, and optional *out_macho.
+ */
+int kira_ipa_extract_executable(const uint8_t *ipa_buf, size_t ipa_len,
+                                const kira_ipa_info_t *info,
+                                uint8_t *out_buf, size_t out_cap,
+                                size_t *out_len,
+                                kira_ipa_inflate_fn inflate_cb,
+                                void *user_ctx,
+                                kira_ipa_macho_info_t *out_macho) {
+    kira_ipa_macho_info_t mi;
+    int rc;
+
+    if (out_len) {
+        *out_len = 0U;
+    }
+    if (out_macho) {
+        memset(out_macho, 0, sizeof(*out_macho));
+    }
+    if (!ipa_buf || !info || !out_buf || !out_len) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (!info->valid_zip || !info->has_executable) {
+        return KIRA_IPA_ERR_NO_EXECUTABLE;
+    }
+    rc = kira_ipa_extract_entry(ipa_buf, ipa_len,
+                                info->exec_lfh_offset,
+                                info->exec_comp_size,
+                                info->exec_uncomp_size,
+                                out_buf, out_cap, out_len,
+                                inflate_cb, user_ctx);
+    if (rc != KIRA_IPA_OK) {
+        return rc;
+    }
+    memset(&mi, 0, sizeof(mi));
+    rc = kira_ipa_inspect_macho(out_buf, *out_len, &mi);
+    if (out_macho) {
+        *out_macho = mi;
+    }
+    return rc;
+}
+
+/*
+ * Contract: kira_ipa_prepare_launch
+ *   requires:   ipa_buf != NULL, out_bundle != NULL.
+ *   ensures:    stages Info.plist & CFBundleExecutable Mach-O binary into 2 MiB
+ *               MADV_HUGEPAGE arenas, validates CFBundleExecutable match & Mach-O;
+ *               cleans up all arenas on failure.
+ *   terminates: bounded by ZIP entry count, plist length, and Mach-O load commands.
+ *   effects:    writes *out_bundle and allocates plist_arena & exec_arena.
+ */
+int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
+                            kira_ipa_inflate_fn inflate_cb, void *user_ctx,
+                            kira_ipa_staged_bundle_t *out_bundle) {
+    kira_ipa_cd_index_t cd_index;
+    const kira_ipa_cd_entry_t *exec_entry = NULL;
+    char expected_exec_path[KIRA_IPA_PATH_MAX];
+    size_t app_len;
+    size_t exec_name_len;
+    int rc;
+
+    if (!ipa_buf || !out_bundle) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    memset(out_bundle, 0, sizeof(*out_bundle));
+    memset(&cd_index, 0, sizeof(cd_index));
+
+    rc = kira_ipa_scan_buffer_indexed(ipa_buf, ipa_len, &out_bundle->ipa_info, &cd_index);
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
+
+    if (!alloc_huge_stage_arena(
+            out_bundle->ipa_info.info_plist_uncomp_size > 0U
+                ? (size_t)out_bundle->ipa_info.info_plist_uncomp_size
+                : 1U,
+            &out_bundle->plist_arena)) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_OOM;
+    }
+
+    rc = kira_ipa_extract_info_plist(ipa_buf, ipa_len, &out_bundle->ipa_info,
+                                     (uint8_t *)out_bundle->plist_arena.ptr,
+                                     out_bundle->plist_arena.mapped_len > 0U
+                                         ? out_bundle->plist_arena.mapped_len
+                                         : KIRA_HUGEPAGE_SIZE,
+                                     &out_bundle->plist_len,
+                                     inflate_cb, user_ctx);
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
+
+    rc = kira_ipa_parse_info_plist_executable(
+             (const uint8_t *)out_bundle->plist_arena.ptr,
+             out_bundle->plist_len,
+             out_bundle->cf_bundle_executable,
+             sizeof(out_bundle->cf_bundle_executable),
+             out_bundle->cf_bundle_identifier,
+             sizeof(out_bundle->cf_bundle_identifier));
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
+
+    /* Build Payload/<App>.app/<CFBundleExecutable> and resolve in CD index */
+    app_len = strlen(out_bundle->ipa_info.app_name);
+    exec_name_len = strlen(out_bundle->cf_bundle_executable);
+    if (8U + app_len + 5U + exec_name_len >= sizeof(expected_exec_path)) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+    memcpy(expected_exec_path, "Payload/", 8U);
+    memcpy(expected_exec_path + 8U, out_bundle->ipa_info.app_name, app_len);
+    memcpy(expected_exec_path + 8U + app_len, ".app/", 5U);
+    memcpy(expected_exec_path + 8U + app_len + 5U,
+           out_bundle->cf_bundle_executable, exec_name_len);
+    expected_exec_path[8U + app_len + 5U + exec_name_len] = '\0';
+
+    rc = kira_ipa_find_cd_entry(ipa_buf, ipa_len, &cd_index,
+                                expected_exec_path, &exec_entry);
+    if (rc != KIRA_IPA_OK || !exec_entry) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_NO_EXECUTABLE;
+    }
+
+    /* Bind ipa_info.exec_* to the Info.plist CFBundleExecutable entry */
+    copy_str(out_bundle->ipa_info.exec_path, sizeof(out_bundle->ipa_info.exec_path),
+             expected_exec_path);
+    out_bundle->ipa_info.exec_lfh_offset  = exec_entry->lfh_offset;
+    out_bundle->ipa_info.exec_comp_size   = exec_entry->comp_size;
+    out_bundle->ipa_info.exec_uncomp_size = exec_entry->uncomp_size;
+    out_bundle->ipa_info.exec_method      = exec_entry->method;
+    out_bundle->ipa_info.has_executable   = true;
+
+    kira_ipa_cd_index_free(&cd_index);
+
+    if (!alloc_huge_stage_arena(
+            out_bundle->ipa_info.exec_uncomp_size > 0U
+                ? (size_t)out_bundle->ipa_info.exec_uncomp_size
+                : 1U,
+            &out_bundle->exec_arena)) {
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_OOM;
+    }
+
+    rc = kira_ipa_extract_executable(
+             ipa_buf, ipa_len, &out_bundle->ipa_info,
+             (uint8_t *)out_bundle->exec_arena.ptr,
+             out_bundle->exec_arena.mapped_len > 0U
+                 ? out_bundle->exec_arena.mapped_len
+                 : KIRA_HUGEPAGE_SIZE,
+             &out_bundle->exec_len,
+             inflate_cb, user_ctx,
+             &out_bundle->macho_info);
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
+
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_staged_bundle_free
+ *   requires:   none (handles NULL safely).
+ *   ensures:    releases plist_arena and exec_arena via kira_huge_free and zeroes bundle.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees bundle arenas.
+ */
+void kira_ipa_staged_bundle_free(kira_ipa_staged_bundle_t *bundle) {
+    if (!bundle) {
+        return;
+    }
+    kira_huge_free(&bundle->plist_arena);
+    kira_huge_free(&bundle->exec_arena);
+    memset(bundle, 0, sizeof(*bundle));
+}
+
+/*
+ * Contract: cpu_to_arch_flag
+ *   requires:   none.
+ *   ensures:    maps Mach-O CPU_TYPE_* to KIRA_IPA_ARCH_* bitflag.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t cpu_to_arch_flag(uint32_t cputype) {
     switch (cputype) {
         case KIRA_IPA_CPU_TYPE_ARM64:  return KIRA_IPA_ARCH_ARM64;
@@ -663,6 +1602,14 @@ static uint32_t cpu_to_arch_flag(uint32_t cputype) {
     }
 }
 
+/*
+ * Contract: inspect_macho_slice
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    parses 32/64-bit Mach-O header and load commands up to ncmds,
+ *               populating *out; fails closed on FairPlay cryptid != 0.
+ *   terminates: bounded by ncmds <= KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
+ */
 static int inspect_macho_slice(const uint8_t *buf, size_t len,
                                bool check_cputype, uint32_t expected_cputype,
                                kira_ipa_macho_info_t *out) {
@@ -814,6 +1761,14 @@ static int inspect_macho_slice(const uint8_t *buf, size_t len,
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_inspect_macho
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    inspects thin or Universal Fat Mach-O binary, rejecting overlapping
+ *               slices and failing closed on FairPlay cryptid != 0.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
+ */
 int kira_ipa_inspect_macho(const uint8_t *buf, size_t len,
                            kira_ipa_macho_info_t *out) {
     uint32_t magic_be;
@@ -890,6 +1845,14 @@ int kira_ipa_inspect_macho(const uint8_t *buf, size_t len,
     return rc;
 }
 
+/*
+ * Contract: extract_entitlements_from_slice
+ *   requires:   slice != NULL, out_plist != NULL, out_len != NULL.
+ *   ensures:    locates CSSLOT_ENTITLEMENTS (0x5 / 0xFADE7171) inside LC_CODE_SIGNATURE
+ *               SuperBlob and outputs zero-copy pointer/length.
+ *   terminates: bounded by KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_plist and *out_len.
+ */
 static int extract_entitlements_from_slice(const uint8_t *slice, size_t slice_len,
                                            bool check_cputype, uint32_t expected_cpu,
                                            const uint8_t **out_plist, size_t *out_len) {
@@ -960,6 +1923,13 @@ static int extract_entitlements_from_slice(const uint8_t *slice, size_t slice_le
     return KIRA_IPA_ERR_NO_ENTITLEMENTS;
 }
 
+/*
+ * Contract: kira_ipa_extract_entitlements
+ *   requires:   macho_buf != NULL, out_plist != NULL, out_len != NULL.
+ *   ensures:    extracts embedded entitlements plist from thin or Fat Mach-O.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_plist and *out_len.
+ */
 int kira_ipa_extract_entitlements(const uint8_t *macho_buf, size_t macho_len,
                                   const uint8_t **out_plist, size_t *out_len) {
     uint32_t magic_be;
@@ -1037,6 +2007,14 @@ int kira_ipa_extract_entitlements(const uint8_t *macho_buf, size_t macho_len,
                                            out_plist, out_len);
 }
 
+/*
+ * Contract: kira_ipa_build_translation_plan
+ *   requires:   macho != NULL, out_plan != NULL.
+ *   ensures:    selects Native, FEX, or QEMU-user translator; fails closed on
+ *               invalid Mach-O or FairPlay DRM (cryptid != 0).
+ *   terminates: O(1)
+ *   effects:    writes *out_plan.
+ */
 int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
                                     kira_ipa_host_arch_t host_arch,
                                     bool prefer_fex,
@@ -1110,12 +2088,25 @@ int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
     return KIRA_IPA_ERR_UNSUPPORTED_ARCH;
 }
 
-/* Compact helpers for selftest LE/BE writes */
+/*
+ * Contract: wr_le16
+ *   requires:   p != NULL with at least 2 writable bytes.
+ *   ensures:    writes 16-bit little-endian v at p.
+ *   terminates: O(1)
+ *   effects:    writes p[0..1].
+ */
 static void wr_le16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: wr_le32
+ *   requires:   p != NULL with at least 4 writable bytes.
+ *   ensures:    writes 32-bit little-endian v at p.
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void wr_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -1123,6 +2114,13 @@ static void wr_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: wr_be32
+ *   requires:   p != NULL with at least 4 writable bytes.
+ *   ensures:    writes 32-bit big-endian v at p.
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void wr_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)((v >> 24) & 0xFFU);
     p[1] = (uint8_t)((v >> 16) & 0xFFU);
@@ -1130,6 +2128,25 @@ static void wr_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v & 0xFFU);
 }
 
+/*
+ * Contract: wr_be64
+ *   requires:   p != NULL with at least 8 writable bytes.
+ *   ensures:    writes 64-bit big-endian v at p.
+ *   terminates: O(1)
+ *   effects:    writes p[0..7].
+ */
+static void wr_be64(uint8_t *p, uint64_t v) {
+    wr_be32(p, (uint32_t)(v >> 32));
+    wr_be32(p + 4U, (uint32_t)(v & 0xFFFFFFFFU));
+}
+
+/*
+ * Contract: selftest_mock_inflate
+ *   requires:   out_buf != NULL, out_written != NULL.
+ *   ensures:    copies 5-byte expected payload from user_ctx into out_buf for selftest.
+ *   terminates: O(1)
+ *   effects:    writes out_buf[0..4] and *out_written.
+ */
 static int selftest_mock_inflate(const uint8_t *comp_data, size_t comp_len,
                                  uint8_t *out_buf, size_t out_cap,
                                  size_t *out_written, void *user_ctx) {
@@ -1144,6 +2161,16 @@ static int selftest_mock_inflate(const uint8_t *comp_data, size_t comp_len,
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_selftest
+ *   requires:   none.
+ *   ensures:    runs self-tests for Zip-Slip, zip-bomb, hugepage CD indexing,
+ *               Info.plist CFBundleExecutable (XML & bplist00), Mach-O & FairPlay,
+ *               entitlements, translation planning, and kira_ipa_prepare_launch;
+ *               returns 0 on pass, negative on failure.
+ *   terminates: O(1)
+ *   effects:    allocates and frees temporary 2 MiB MADV_HUGEPAGE test arenas.
+ */
 int kira_ipa_selftest(void) {
     /* 1. Zip-Slip checks */
     const uint8_t nul_path[12] = {'P','a','y','/','a','\0','b','.','t','x','t','x'};
@@ -1167,8 +2194,12 @@ int kira_ipa_selftest(void) {
     }
     {
         const uint8_t c1_path[12] = {'P','a','y','/',0xC2U,0x85U,'a','.','t','x','t','x'};
+        const uint8_t overlong_path[12] = {'P','a','y','/',0xC0U,0xAFU,'a','.','t','x','t','x'};
         if (kira_ipa_is_safe_entry(c1_path, sizeof(c1_path)) != 0) {
             return -20;
+        }
+        if (kira_ipa_is_safe_entry(overlong_path, sizeof(overlong_path)) != 0) {
+            return -34;
         }
         if (kira_ipa_is_safe_entry((const uint8_t *)"Payload/Demo.app/a:stream", 25) != 0) {
             return -21;
@@ -1286,7 +2317,7 @@ int kira_ipa_selftest(void) {
         wr_le32(macho + 80, (uint32_t)cs_off);
         wr_le32(macho + 84, (uint32_t)sb_len);
 
-        /* CS_SuperBlob at cs_off: header (12) + 1 index (8) + CS_GenericBlob (8 + ent_len) */
+        /* CS_SuperBlob at cs_off */
         wr_be32(macho + cs_off + 0U,  KIRA_IPA_CSMAGIC_EMBEDDED_SIGNATURE);
         wr_be32(macho + cs_off + 4U,  (uint32_t)sb_len);
         wr_be32(macho + cs_off + 8U,  1U);
@@ -1371,8 +2402,8 @@ int kira_ipa_selftest(void) {
         wr_le32(zip + 38U, 0U);
 
         /* Oversized Info.plist must fail closed with zeroed output */
-        wr_le32(zip + 20U, KIRA_IPA_INFO_PLIST_MAX_BYTES + 1U);
-        wr_le32(zip + 24U, KIRA_IPA_INFO_PLIST_MAX_BYTES + 1U);
+        wr_le32(zip + 20U, KIRA_IPA_EXTRACT_MAX_BYTES + 1U);
+        wr_le32(zip + 24U, KIRA_IPA_EXTRACT_MAX_BYTES + 1U);
         if (kira_ipa_scan_buffer(zip, off, &info) != KIRA_IPA_ERR_BAD_ZIP || info.valid_zip) {
             return -14;
         }
@@ -1392,7 +2423,7 @@ int kira_ipa_selftest(void) {
         kira_ipa_info_t info;
         size_t off = 0U;
 
-        /* Stored method-0 LFH + CDFH + EOCD */
+        /* Stored method-0 LFH */
         memset(zip, 0, sizeof(zip));
         wr_le32(zip + off, KIRA_IPA_ZIP_SIG_LFH);
         wr_le32(zip + off + 18U, (uint32_t)plen);
@@ -1441,6 +2472,18 @@ int kira_ipa_selftest(void) {
                                    selftest_mock_inflate, (void *)inflated_expected) != KIRA_IPA_OK ||
             out_len != 5U || memcmp(out_buf, inflated_expected, 5U) != 0) {
             return -33;
+        }
+
+        /* Zip-bomb ratio guard (>1024:1 Deflate expansion) */
+        wr_le32(zip + 18U, 10U);
+        wr_le32(zip + 22U, 32U * 1024U * 1024U);
+        {
+            uint8_t dummy_dst[1];
+            if (kira_ipa_extract_entry(zip, off, 0U, 10U, 32U * 1024U * 1024U,
+                                       dummy_dst, 32U * 1024U * 1024U, &out_len,
+                                       NULL, NULL) != KIRA_IPA_ERR_ZIP_BOMB) {
+                return -35;
+            }
         }
     }
 
@@ -1519,10 +2562,179 @@ int kira_ipa_selftest(void) {
         }
     }
 
+    /* 5. Info.plist CFBundleExecutable parsing (XML + bplist00 + traversal rejection) */
+    {
+        static const char xml_ok[] =
+            "<?xml version=\"1.0\"?><plist><dict>"
+            "<key>CFBundleIdentifier</key><string>org.kiraos.Demo</string>"
+            "<key>CFBundleExecutable</key><string>DemoBin</string>"
+            "</dict></plist>";
+        static const char xml_bad[] =
+            "<plist><dict><key>CFBundleExecutable</key><string>../Evil</string></dict></plist>";
+        char exec_name[KIRA_IPA_APP_NAME_MAX];
+        char bundle_id[KIRA_IPA_APP_NAME_MAX];
+        uint8_t bplist[160];
+        size_t bp_off;
+
+        if (kira_ipa_parse_info_plist_executable(
+                (const uint8_t *)xml_ok, sizeof(xml_ok) - 1U,
+                exec_name, sizeof(exec_name),
+                bundle_id, sizeof(bundle_id)) != KIRA_IPA_OK ||
+            strcmp(exec_name, "DemoBin") != 0 ||
+            strcmp(bundle_id, "org.kiraos.Demo") != 0) {
+            return -36;
+        }
+        if (kira_ipa_parse_info_plist_executable(
+                (const uint8_t *)xml_bad, sizeof(xml_bad) - 1U,
+                exec_name, sizeof(exec_name), NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP) {
+            return -37;
+        }
+
+        /* Minimal bplist00: root dict (1 pair) -> "CFBundleExecutable" : "BinApp" */
+        memset(bplist, 0, sizeof(bplist));
+        memcpy(bplist, "bplist00", 8U);
+        bp_off = 8U;
+        /* obj 0 at 8: dict count=1, k_ref=1, v_ref=2 */
+        bplist[bp_off++] = 0xD1U;
+        bplist[bp_off++] = 0x01U;
+        bplist[bp_off++] = 0x02U;
+        /* obj 1 at 11: ASCII string "CFBundleExecutable" (len 18 = 0x5F 0x10 18) */
+        bplist[bp_off++] = 0x5FU;
+        bplist[bp_off++] = 0x10U;
+        bplist[bp_off++] = 18U;
+        memcpy(bplist + bp_off, "CFBundleExecutable", 18U);
+        bp_off += 18U;
+        /* obj 2 at 32: ASCII string "BinApp" (len 6 = 0x56) */
+        bplist[bp_off++] = 0x56U;
+        memcpy(bplist + bp_off, "BinApp", 6U);
+        bp_off += 6U;
+        /* offset table at bp_off (39): 3 x 1-byte offsets: 8, 11, 32 */
+        {
+            size_t ot_off = bp_off;
+            bplist[bp_off++] = 8U;
+            bplist[bp_off++] = 11U;
+            bplist[bp_off++] = 32U;
+            /* 32-byte trailer */
+            bplist[bp_off + 6U] = 1U; /* offset_int_size */
+            bplist[bp_off + 7U] = 1U; /* object_ref_size */
+            wr_be64(bplist + bp_off + 8U,  3ULL);
+            wr_be64(bplist + bp_off + 16U, 0ULL);
+            wr_be64(bplist + bp_off + 24U, (uint64_t)ot_off);
+            bp_off += KIRA_IPA_BPLIST_TRAILER_SIZE;
+        }
+        if (kira_ipa_parse_info_plist_executable(
+                bplist, bp_off, exec_name, sizeof(exec_name), NULL, 0U) != KIRA_IPA_OK ||
+            strcmp(exec_name, "BinApp") != 0) {
+            return -38;
+        }
+    }
+
+    /* 6. End-to-end kira_ipa_prepare_launch with 2 MiB MADV_HUGEPAGE arenas */
+    {
+        static const char plist_xml[] =
+            "<plist><dict>"
+            "<key>CFBundleIdentifier</key><string>org.kiraos.LaunchTest</string>"
+            "<key>CFBundleExecutable</key><string>LaunchBin</string>"
+            "</dict></plist>";
+        const char *n_plist = "Payload/LaunchTest.app/Info.plist";
+        const char *n_exec  = "Payload/LaunchTest.app/LaunchBin";
+        size_t lp = strlen(n_plist);
+        size_t le = strlen(n_exec);
+        size_t plen = sizeof(plist_xml) - 1U;
+        uint8_t macho[56];
+        uint8_t zip[512];
+        size_t off = 0U;
+        size_t lfh1_off;
+        size_t lfh2_off;
+        size_t cd_off;
+        kira_ipa_staged_bundle_t bundle;
+
+        memset(macho, 0, sizeof(macho));
+        wr_le32(macho + 0,  KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(macho + 4,  KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(macho + 16, 1U);
+        wr_le32(macho + 20, 24U);
+        wr_le32(macho + 32, KIRA_IPA_LC_BUILD_VERSION);
+        wr_le32(macho + 36, 24U);
+        wr_le32(macho + 40, KIRA_IPA_PLATFORM_IOS);
+        wr_le32(macho + 44, KIRA_IPA_IOS_VER(16, 0, 0));
+        wr_le32(macho + 48, KIRA_IPA_IOS_VER(17, 0, 0));
+
+        memset(zip, 0, sizeof(zip));
+        /* LFH 1: Info.plist */
+        lfh1_off = off;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_LFH);
+        wr_le32(zip + off + 18U, (uint32_t)plen);
+        wr_le32(zip + off + 22U, (uint32_t)plen);
+        wr_le16(zip + off + 26U, (uint16_t)lp);
+        memcpy(zip + off + 30U, n_plist, lp);
+        memcpy(zip + off + 30U + lp, plist_xml, plen);
+        off += 30U + lp + plen;
+
+        /* LFH 2: LaunchBin Mach-O */
+        lfh2_off = off;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_LFH);
+        wr_le32(zip + off + 18U, (uint32_t)sizeof(macho));
+        wr_le32(zip + off + 22U, (uint32_t)sizeof(macho));
+        wr_le16(zip + off + 26U, (uint16_t)le);
+        memcpy(zip + off + 30U, n_exec, le);
+        memcpy(zip + off + 30U + le, macho, sizeof(macho));
+        off += 30U + le + sizeof(macho);
+
+        cd_off = off;
+        /* CDFH 1 */
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_CDFH);
+        wr_le32(zip + off + 20U, (uint32_t)plen);
+        wr_le32(zip + off + 24U, (uint32_t)plen);
+        wr_le16(zip + off + 28U, (uint16_t)lp);
+        wr_le32(zip + off + 42U, (uint32_t)lfh1_off);
+        memcpy(zip + off + 46U, n_plist, lp);
+        off += 46U + lp;
+
+        /* CDFH 2 */
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_CDFH);
+        wr_le32(zip + off + 20U, (uint32_t)sizeof(macho));
+        wr_le32(zip + off + 24U, (uint32_t)sizeof(macho));
+        wr_le16(zip + off + 28U, (uint16_t)le);
+        wr_le32(zip + off + 42U, (uint32_t)lfh2_off);
+        memcpy(zip + off + 46U, n_exec, le);
+        off += 46U + le;
+
+        /* EOCD */
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_EOCD);
+        wr_le16(zip + off + 8U,  2U);
+        wr_le16(zip + off + 10U, 2U);
+        wr_le32(zip + off + 12U, (uint32_t)(off - cd_off));
+        wr_le32(zip + off + 16U, (uint32_t)cd_off);
+        off += 22U;
+
+        if (kira_ipa_prepare_launch(zip, off, NULL, NULL, &bundle) != KIRA_IPA_OK) {
+            return -39;
+        }
+        if (strcmp(bundle.cf_bundle_executable, "LaunchBin") != 0 ||
+            strcmp(bundle.cf_bundle_identifier, "org.kiraos.LaunchTest") != 0 ||
+            bundle.plist_len != plen ||
+            bundle.exec_len != sizeof(macho) ||
+            !bundle.macho_info.valid_macho ||
+            bundle.macho_info.build_platform != KIRA_IPA_PLATFORM_IOS ||
+            bundle.exec_arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+            kira_ipa_staged_bundle_free(&bundle);
+            return -40;
+        }
+        kira_ipa_staged_bundle_free(&bundle);
+    }
+
     return 0;
 }
 
-
+/*
+ * Contract: kira_ipa_validate_payload_entry
+ *   requires:   name != NULL; if app_out != NULL then app_cap > 0.
+ *   ensures:    validates entry is safe and under Payload/<App>.app/, writing <App>
+ *               to app_out if provided.
+ *   terminates: O(len)
+ *   effects:    writes app_out if non-NULL.
+ */
 int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_out, size_t app_cap) {
     char app_buf[KIRA_IPA_APP_NAME_MAX];
     const char *rest = NULL;
@@ -1537,6 +2749,13 @@ int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_o
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_validate_arm64_ios_macho
+ *   requires:   buf != NULL; if max_ios != 0 then min_ios <= max_ios.
+ *   ensures:    verifies Mach-O is non-encrypted ARM64 iOS binary within [min_ios, max_ios].
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    writes *out if non-NULL.
+ */
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios,
                                       uint32_t max_ios, kira_ipa_macho_info_t *out) {
     kira_ipa_macho_info_t mi;
@@ -1553,6 +2772,14 @@ int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t m
     return KIRA_IPA_OK;
 }
 
+/*
+ * Contract: kira_ipa_loader_selftest
+ *   requires:   none.
+ *   ensures:    runs kira_ipa_selftest() plus Payload/<App>.app/ and ARM64 iOS
+ *               Mach-O version/platform validation checks; returns 0 on pass.
+ *   terminates: O(1)
+ *   effects:    none beyond kira_ipa_selftest().
+ */
 int kira_ipa_loader_selftest(void) {
     char app[32];
     uint8_t macho[56];
