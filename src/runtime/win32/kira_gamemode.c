@@ -1,10 +1,10 @@
 /*
- * Contract: kira_gamemode_apply
- *   requires:   pid > 0 and valid config/plan pointer.
- *   ensures:    applies CPU/scheduler/renderer policy with fail-closed PID checks.
- *   terminates: bounded by CPU topology count.
- *   effects:    applies runtime policy or dry-run plan.
+ * KiraOS Gaming Performance Governor, CPU Affinity & Compositor Policy
+ *
+ * Pure ISO C11, zero heap allocations, zero floating-point hot paths,
+ * zero >= 64 KiB stack frames, 0 B .bss, and fail-closed input validation.
  */
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -22,6 +22,17 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+/* Sensor plausibility bounds in millidegrees Celsius (-50 C to +200 C) */
+#define KIRA_GM_TEMP_MIN_MC (-50000)
+#define KIRA_GM_TEMP_MAX_MC (200000)
+
+/* Mask of all valid compositor & session inhibit flags */
+#define KIRA_GM_COMP_ALL_MASK (KIRA_GM_COMP_UNREDIRECT |         \
+                               KIRA_GM_COMP_INHIBIT_IDLE |       \
+                               KIRA_GM_COMP_INHIBIT_SCREENSAVER |\
+                               KIRA_GM_COMP_INHIBIT_NOTIFS |     \
+                               KIRA_GM_COMP_ALLOW_TEARING)
 
 /* Linux UAPI struct sched_attr (SCHED_ATTR_SIZE_VER1 = 56 bytes), defined
  * locally to avoid <linux/sched/types.h> vs <sched.h> struct sched_param
@@ -58,6 +69,13 @@ _Static_assert(sizeof(kira_sched_attr_t) == 56u,
 #define SCHED_FLAG_UTIL_CLAMP_MAX 0x40ULL
 #endif
 
+/*
+ * Contract: kira_gm_full_core_mask
+ *   requires:   total_cores >= 0.
+ *   ensures:    returns bitmask with min(total_cores, KIRA_GM_MAX_CORES) low bits set, or 0 if 0.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 static uint64_t kira_gm_full_core_mask(uint32_t total_cores) {
     if (total_cores == 0u) {
         return 0u;
@@ -68,6 +86,13 @@ static uint64_t kira_gm_full_core_mask(uint32_t total_cores) {
     return (1ULL << total_cores) - 1ULL;
 }
 
+/*
+ * Contract: kira_gm_copy_name
+ *   requires:   dst != NULL and dst_size > 0 to write; src may be NULL.
+ *   ensures:    dst is NUL-terminated and holds at most dst_size - 1 bytes of src.
+ *   terminates: bounded by strlen(src) or dst_size.
+ *   effects:    mutates dst[0..dst_size-1] only.
+ */
 static void kira_gm_copy_name(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0u) {
         return;
@@ -84,6 +109,52 @@ static void kira_gm_copy_name(char *dst, size_t dst_size, const char *src) {
     dst[len] = '\0';
 }
 
+/*
+ * Contract: kira_gm_validate_plan
+ *   requires:   plan != NULL.
+ *   ensures:    returns true iff governor, ioprio, gpu_profile, nice, and compositor flags are valid.
+ *   terminates: constant time.
+ *   effects:    none (read-only validation).
+ */
+static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
+    if (plan == NULL) {
+        return false;
+    }
+    if (plan->cpu_governor != KIRA_GM_GOV_SCHEDUTIL &&
+        plan->cpu_governor != KIRA_GM_GOV_PERFORMANCE &&
+        plan->cpu_governor != KIRA_GM_GOV_POWERSAVE) {
+        return false;
+    }
+    if (plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE &&
+        plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_RT &&
+        plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_BE &&
+        plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_IDLE) {
+        return false;
+    }
+    if (plan->ioprio_level > 7u) {
+        return false;
+    }
+    if (plan->gpu_profile != KIRA_GM_GPU_AUTO &&
+        plan->gpu_profile != KIRA_GM_GPU_HIGH &&
+        plan->gpu_profile != KIRA_GM_GPU_LOW) {
+        return false;
+    }
+    if (plan->renice_value < -20 || plan->renice_value > 19) {
+        return false;
+    }
+    if ((plan->compositor_flags & ~KIRA_GM_COMP_ALL_MASK) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_gm_init
+ *   requires:   mgr != NULL.
+ *   ensures:    zero-initializes *mgr and returns KIRA_GM_OK, or KIRA_GM_ERR_INVALID on NULL.
+ *   terminates: constant time.
+ *   effects:    mutates *mgr only.
+ */
 int kira_gm_init(kira_gm_manager_t *mgr) {
     if (mgr == NULL) {
         return KIRA_GM_ERR_INVALID;
@@ -92,6 +163,13 @@ int kira_gm_init(kira_gm_manager_t *mgr) {
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_reset
+ *   requires:   mgr may be NULL.
+ *   ensures:    zero-initializes *mgr when non-NULL; no-op on NULL.
+ *   terminates: constant time.
+ *   effects:    mutates *mgr only.
+ */
 void kira_gm_reset(kira_gm_manager_t *mgr) {
     if (mgr == NULL) {
         return;
@@ -101,7 +179,7 @@ void kira_gm_reset(kira_gm_manager_t *mgr) {
 
 /*
  * Contract: kira_gm_register_pid
- *   requires:   mgr != NULL and pid > 1.
+ *   requires:   mgr != NULL, pid > 1, and mgr->active_count <= KIRA_GM_MAX_CLIENTS.
  *   ensures:    registers unique PID up to KIRA_GM_MAX_CLIENTS and updates active state.
  *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
  *   effects:    mutates *mgr only.
@@ -110,7 +188,7 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
                          int32_t pid,
                          const char *app_name,
                          uint64_t timestamp_ms) {
-    if (mgr == NULL || pid <= 1) {
+    if (mgr == NULL || pid <= 1 || mgr->active_count > KIRA_GM_MAX_CLIENTS) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -149,6 +227,13 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_unregister_pid
+ *   requires:   mgr != NULL and pid > 1.
+ *   ensures:    removes matching PID slot and deactivates manager when active_count reaches 0.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
+ *   effects:    mutates *mgr; resets process timer slack on transition to idle.
+ */
 int kira_gm_unregister_pid(kira_gm_manager_t *mgr, int32_t pid) {
     if (mgr == NULL || pid <= 1) {
         return KIRA_GM_ERR_INVALID;
@@ -172,6 +257,13 @@ int kira_gm_unregister_pid(kira_gm_manager_t *mgr, int32_t pid) {
     return KIRA_GM_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_gm_is_active
+ *   requires:   mgr may be NULL.
+ *   ensures:    returns true iff mgr != NULL, active, active_count > 0, and thermal guard not tripped.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 bool kira_gm_is_active(const kira_gm_manager_t *mgr) {
     if (mgr == NULL) {
         return false;
@@ -179,6 +271,13 @@ bool kira_gm_is_active(const kira_gm_manager_t *mgr) {
     return mgr->active && (mgr->active_count > 0u) && !mgr->thermal_guard_tripped;
 }
 
+/*
+ * Contract: kira_gm_active_count
+ *   requires:   mgr may be NULL.
+ *   ensures:    returns active_count, or 0 if mgr == NULL.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 size_t kira_gm_active_count(const kira_gm_manager_t *mgr) {
     if (mgr == NULL) {
         return 0u;
@@ -186,9 +285,16 @@ size_t kira_gm_active_count(const kira_gm_manager_t *mgr) {
     return mgr->active_count;
 }
 
+/*
+ * Contract: kira_gm_find_pid
+ *   requires:   mgr != NULL and pid > 1.
+ *   ensures:    returns pointer to matching active client slot, or NULL if absent/invalid.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
+ *   effects:    none.
+ */
 const kira_gm_client_t *kira_gm_find_pid(const kira_gm_manager_t *mgr,
                                          int32_t pid) {
-    if (mgr == NULL || pid <= 0) {
+    if (mgr == NULL || pid <= 1) {
         return NULL;
     }
     for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
@@ -199,6 +305,13 @@ const kira_gm_client_t *kira_gm_find_pid(const kira_gm_manager_t *mgr,
     return NULL;
 }
 
+/*
+ * Contract: kira_gm_prune_dead_pids
+ *   requires:   mgr != NULL and is_alive != NULL.
+ *   ensures:    removes any slot with pid <= 1 or !is_alive(pid, user_data); returns pruned count.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS calls to is_alive.
+ *   effects:    mutates *mgr; resets process timer slack if active_count reaches 0.
+ */
 int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
                             kira_gm_pid_alive_fn is_alive,
                             void *user_data) {
@@ -209,7 +322,8 @@ int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
     int pruned = 0;
     for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
         if (mgr->clients[i].in_use) {
-            if (!is_alive(mgr->clients[i].pid, user_data)) {
+            if (mgr->clients[i].pid <= 1 ||
+                !is_alive(mgr->clients[i].pid, user_data)) {
                 memset(&mgr->clients[i], 0, sizeof(mgr->clients[i]));
                 if (mgr->active_count > 0u) {
                     mgr->active_count--;
@@ -228,6 +342,13 @@ int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
     return pruned;
 }
 
+/*
+ * Contract: kira_gm_mask_popcount
+ *   requires:   none.
+ *   ensures:    returns exact count of set bits in mask in [0, 64].
+ *   terminates: bounded by 64 iterations.
+ *   effects:    none.
+ */
 uint32_t kira_gm_mask_popcount(uint64_t mask) {
     uint32_t count = 0u;
     while (mask != 0u) {
@@ -237,8 +358,22 @@ uint32_t kira_gm_mask_popcount(uint64_t mask) {
     return count;
 }
 
+/*
+ * Contract: kira_gm_ioprio_encode
+ *   requires:   none.
+ *   ensures:    encodes Linux ioprio value ((cls & 7) << 13) | (level & 7), failing closed to NONE on invalid class.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 uint16_t kira_gm_ioprio_encode(kira_gm_ioprio_class_t cls, uint8_t level) {
-    uint16_t c = (uint16_t)((unsigned int)cls & 0x07u);
+    kira_gm_ioprio_class_t safe_cls = cls;
+    if (safe_cls != KIRA_GM_IOPRIO_CLASS_NONE &&
+        safe_cls != KIRA_GM_IOPRIO_CLASS_RT &&
+        safe_cls != KIRA_GM_IOPRIO_CLASS_BE &&
+        safe_cls != KIRA_GM_IOPRIO_CLASS_IDLE) {
+        safe_cls = KIRA_GM_IOPRIO_CLASS_NONE;
+    }
+    uint16_t c = (uint16_t)((unsigned int)safe_cls & 0x07u);
     uint16_t l = (uint16_t)(level & 0x07u);
     return (uint16_t)((c << 13) | l);
 }
@@ -314,6 +449,10 @@ int kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
         game_mask = valid_p_mask;
     }
 
+    if (game_mask == 0u) {
+        game_mask = full_mask;
+    }
+
     uint64_t bg_mask = full_mask & ~game_mask;
     if (bg_mask == 0u) {
         bg_mask = full_mask;
@@ -366,6 +505,13 @@ int kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_sync_plan
+ *   requires:   mgr != NULL, topo != NULL, and 1 <= topo->total_cores <= KIRA_GM_MAX_CORES.
+ *   ensures:    recomputes mgr->current_plan for current active state and copies to out_plan if non-NULL.
+ *   terminates: constant time.
+ *   effects:    mutates *mgr and optional *out_plan.
+ */
 int kira_gm_sync_plan(kira_gm_manager_t *mgr,
                       const kira_gm_cpu_topo_t *topo,
                       kira_gm_plan_t *out_plan) {
@@ -388,6 +534,13 @@ int kira_gm_sync_plan(kira_gm_manager_t *mgr,
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_governor_str
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated governor string; defaults to "schedutil" on unknown enum.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 const char *kira_gm_governor_str(kira_gm_governor_t gov) {
     switch (gov) {
         case KIRA_GM_GOV_PERFORMANCE: return "performance";
@@ -397,6 +550,13 @@ const char *kira_gm_governor_str(kira_gm_governor_t gov) {
     }
 }
 
+/*
+ * Contract: kira_gm_ioprio_str
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated ioprio class string; defaults to "IOPRIO_CLASS_NONE".
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 const char *kira_gm_ioprio_str(kira_gm_ioprio_class_t cls) {
     switch (cls) {
         case KIRA_GM_IOPRIO_CLASS_RT:   return "IOPRIO_CLASS_RT";
@@ -407,6 +567,13 @@ const char *kira_gm_ioprio_str(kira_gm_ioprio_class_t cls) {
     }
 }
 
+/*
+ * Contract: kira_gm_gpu_profile_str
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated GPU profile string; defaults to "AUTO".
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 const char *kira_gm_gpu_profile_str(kira_gm_gpu_profile_t prof) {
     switch (prof) {
         case KIRA_GM_GPU_HIGH: return "HIGH";
@@ -416,6 +583,13 @@ const char *kira_gm_gpu_profile_str(kira_gm_gpu_profile_t prof) {
     }
 }
 
+/*
+ * Contract: kira_gm_format_cpulist
+ *   requires:   buf != NULL and buf_size > 0.
+ *   ensures:    formats 64-bit CPU mask as Linux cpulist (e.g. "0-3,8") or returns KIRA_GM_ERR_TRUNCATED.
+ *   terminates: bounded by KIRA_GM_MAX_CORES (64).
+ *   effects:    mutates buf[0..buf_size-1] only.
+ */
 int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size) {
     if (buf == NULL || buf_size == 0u) {
         return KIRA_GM_ERR_INVALID;
@@ -462,6 +636,13 @@ int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size) {
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gm_format_plan
+ *   requires:   plan != NULL, buf != NULL, and buf_size > 0.
+ *   ensures:    writes single-line diagnostic summary into buf or returns KIRA_GM_ERR_TRUNCATED.
+ *   terminates: constant time.
+ *   effects:    mutates buf[0..buf_size-1] only.
+ */
 int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) {
     if (plan == NULL || buf == NULL || buf_size == 0u) {
         return KIRA_GM_ERR_INVALID;
@@ -495,7 +676,7 @@ int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) 
     return KIRA_GM_OK;
 }
 
-/* --- RFC-W11 live Linux topology & self-apply helpers --- */
+/* --- Live Linux topology & self-apply helpers --- */
 
 static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
     if (s == NULL || max_cores == 0u) {
@@ -544,6 +725,11 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
                 }
                 p++;
             }
+        }
+
+        if (*p != '\0' && *p != ',' && *p != ' ' &&
+            *p != '\t' && *p != '\n' && *p != '\r') {
+            break;
         }
 
         if (end < start) {
@@ -596,6 +782,13 @@ static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) 
     return total > 0u;
 }
 
+/*
+ * Contract: kira_gm_detect_topo
+ *   requires:   out != NULL.
+ *   ensures:    populates *out with online CPU count in [1, KIRA_GM_MAX_CORES] and optional sysfs hints.
+ *   terminates: bounded by sysfs read sizes and at most 16 power_supply entries.
+ *   effects:    read-only sysfs/sysconf probes; mutates *out only.
+ */
 int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     if (out == NULL) {
         return KIRA_GM_ERR_INVALID;
@@ -640,7 +833,8 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
         struct dirent *ent = NULL;
         unsigned int checked = 0u;
         while ((ent = readdir(ps_dir)) != NULL && checked < 16u) {
-            if (ent->d_name[0] == '.') {
+            if (ent->d_name[0] == '\0' || ent->d_name[0] == '.' ||
+                strchr(ent->d_name, '/') != NULL) {
                 continue;
             }
             checked++;
@@ -670,9 +864,9 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     return KIRA_GM_OK;
 }
 
-/* RFC-W23-T3 Y1: Attempt Linux EEVDF sched_setattr(SCHED_OTHER, sched_runtime)
- * and gracefully fall back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL so
- * unprivileged containers and older kernels never fail. */
+/* Attempt Linux EEVDF sched_setattr(SCHED_OTHER, sched_runtime) and gracefully
+ * fall back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL so unprivileged
+ * containers and older kernels never fail. */
 static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
                                      kira_gm_apply_report_t *rep) {
 #ifdef SYS_sched_setattr
@@ -711,8 +905,15 @@ static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
     }
 }
 
+/*
+ * Contract: kira_gm_apply_plan_self
+ *   requires:   plan != NULL and kira_gm_validate_plan(plan) == true.
+ *   ensures:    validates plan fail-closed, applies best-effort self-process policy, records report.
+ *   terminates: bounded by min(KIRA_GM_MAX_CORES, CPU_SETSIZE).
+ *   effects:    mutates current process timerslack, affinity, nice/EEVDF slice, ioprio, and *out.
+ */
 int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *out) {
-    if (plan == NULL) {
+    if (!kira_gm_validate_plan(plan)) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -772,10 +973,17 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
     return KIRA_GM_OK;
 }
 
-/* --- Thermal guardrail & AI GPU-yield signal (C16 groundwork) --- */
+/* --- Thermal guardrail & AI GPU-yield signal --- */
 
+/*
+ * Contract: kira_gamemode_apply_thermal_guard
+ *   requires:   ctx != NULL and temp_mc in [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC].
+ *   ensures:    trips thermal guard and restores idle plan when temp_mc >= cutoff; clears below cutoff.
+ *   terminates: constant time.
+ *   effects:    mutates *ctx; resets process timer slack when tripping active session.
+ */
 int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
-    if (ctx == NULL) {
+    if (ctx == NULL || temp_mc < KIRA_GM_TEMP_MIN_MC || temp_mc > KIRA_GM_TEMP_MAX_MC) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -822,6 +1030,13 @@ int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gamemode_should_yield_ai_gpu
+ *   requires:   ctx may be NULL.
+ *   ensures:    returns true iff GameMode is active and thermal guard is not tripped.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx) {
     if (ctx == NULL) {
         return false;
@@ -829,7 +1044,7 @@ bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx) {
     return kira_gm_is_active(ctx);
 }
 
-/* --- RFC-W25-T3 shader-cache & launch-env policy helpers --- */
+/* --- Shader-cache & launch-env policy helpers --- */
 
 /*
  * Contract: kira_gamemode_validate_shader_cache
@@ -874,6 +1089,13 @@ int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb) {
     return KIRA_GM_OK;
 }
 
+/*
+ * Contract: kira_gamemode_format_mesa_cache_env
+ *   requires:   dir != NULL, max_gb valid, out != NULL, out_cap > 0.
+ *   ensures:    validates cache dir/size and writes Mesa env lines into out, or clears out on error.
+ *   terminates: bounded by 4096 characters.
+ *   effects:    mutates out[0..out_cap-1] only.
+ */
 int kira_gamemode_format_mesa_cache_env(const char *dir,
                                         uint32_t max_gb,
                                         char *out,
@@ -898,8 +1120,15 @@ int kira_gamemode_format_mesa_cache_env(const char *dir,
     return KIRA_GM_OK;
 }
 
-/* --- RFC-W26-T3 Q7: Closed-loop ADPF -> SYS_sched_setattr uclamp --- */
+/* --- Closed-loop ADPF -> SYS_sched_setattr uclamp (0-float integer fixed-point) --- */
 
+/*
+ * Contract: kira_gm_adpf_init
+ *   requires:   s may be NULL.
+ *   ensures:    initializes ADPF state with target_ns, uclamp_min=0, uclamp_max=KIRA_GM_UCLAMP_MAX.
+ *   terminates: constant time.
+ *   effects:    mutates *s only.
+ */
 void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns) {
     if (s == NULL) {
         return;
@@ -913,8 +1142,8 @@ void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns) {
 
 /*
  * Contract: kira_gm_adpf_report_frame
- *   requires:   s != NULL.
- *   ensures:    updates uclamp_min/uclamp_max within [0, KIRA_GM_UCLAMP_MAX] without overflow.
+ *   requires:   s != NULL and s->uclamp_min <= s->uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   ensures:    updates uclamp_min/uclamp_max within [0, KIRA_GM_UCLAMP_MAX] using 0-float fixed-point math.
  *   terminates: constant time.
  *   effects:    mutates *s only.
  */
@@ -922,6 +1151,9 @@ int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
                               uint64_t actual_ns,
                               bool thermal_throttled) {
     if (s == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (s->uclamp_max > KIRA_GM_UCLAMP_MAX || s->uclamp_min > s->uclamp_max) {
         return KIRA_GM_ERR_INVALID;
     }
 

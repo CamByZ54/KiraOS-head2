@@ -14,6 +14,21 @@
 
 #include <string.h>
 
+typedef struct {
+    const uint32_t *words;
+    const uint8_t  *bytes;
+    bool            swap;
+    bool            is_be;
+} kira_spv_reader_t;
+
+/*
+ * Contract: kira_spv_read_u32_le
+ *   requires:   p != NULL and points to at least 4 readable bytes.
+ *   ensures:    decodes a little-endian 32-bit unsigned integer without alignment
+ *               assumptions or signed shift UB.
+ *   terminates: constant time O(1).
+ *   effects:    pure read; no memory mutation.
+ */
 static uint32_t kira_spv_read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -21,6 +36,14 @@ static uint32_t kira_spv_read_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: kira_spv_read_u32_be
+ *   requires:   p != NULL and points to at least 4 readable bytes.
+ *   ensures:    decodes a big-endian 32-bit unsigned integer without alignment
+ *               assumptions or signed shift UB.
+ *   terminates: constant time O(1).
+ *   effects:    pure read; no memory mutation.
+ */
 static uint32_t kira_spv_read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -35,9 +58,21 @@ static uint32_t kira_spv_bswap32(uint32_t v) {
            ((v & 0xFF000000u) >> 24);
 }
 
-static uint32_t kira_spv_fetch_word(const uint32_t *words, size_t idx, bool swap) {
-    uint32_t w = words[idx];
-    return swap ? kira_spv_bswap32(w) : w;
+/*
+ * Contract: kira_spv_fetch_word
+ *   requires:   r != NULL, (r->words != NULL || r->bytes != NULL), and idx < word_count.
+ *   ensures:    returns the host-endian 32-bit SPIR-V word at index idx without
+ *               unaligned pointer dereference or integer overflow.
+ *   terminates: constant time O(1).
+ *   effects:    pure read; no memory mutation.
+ */
+static uint32_t kira_spv_fetch_word(const kira_spv_reader_t *r, size_t idx) {
+    if (r->words != NULL) {
+        uint32_t w = r->words[idx];
+        return r->swap ? kira_spv_bswap32(w) : w;
+    }
+    const uint8_t *p = r->bytes + (idx * 4u);
+    return r->is_be ? kira_spv_read_u32_be(p) : kira_spv_read_u32_le(p);
 }
 
 static uint32_t kira_spv_cap_to_bit(uint32_t cap) {
@@ -57,19 +92,16 @@ static bool kira_spv_id_valid(uint32_t id, uint32_t bound) {
 }
 
 /*
- * Decode or validate a SPIR-V Literal String starting at words[start_idx]
- * within an instruction ending at inst_end (exclusive). Each 32-bit word packs
- * 4 UTF-8 bytes in little-endian order; the string is NUL-terminated and padded
- * to a 32-bit word boundary.
- *
- * When dst == NULL, operates in validate-only mode (enforcing strict inst_end
- * bounds and NUL termination without copying).
- *
- * Returns KIRA_SPV_OK and sets *out_next_idx (if non-NULL) to the word index
- * immediately following the NUL-terminated string word.
+ * Contract: kira_spv_decode_literal_string
+ *   requires:   r != NULL; start_idx and inst_end bound a valid instruction slice
+ *               within the underlying stream; dst != NULL implies dst_cap > 0.
+ *   ensures:    validates NUL-terminated UTF-8 literal string within [start_idx, inst_end),
+ *               optionally copying into dst[0..dst_cap) without buffer overflow, and
+ *               writes *out_next_idx = terminating_word + 1 on KIRA_SPV_OK.
+ *   terminates: bounded linear scan over words[start_idx..inst_end) (<= 65535 words).
+ *   effects:    writes dst (when non-NULL) and *out_next_idx (when non-NULL) only.
  */
-static kira_spv_status_t kira_spv_decode_literal_string(const uint32_t *words,
-                                                        bool swap,
+static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t *r,
                                                         size_t start_idx,
                                                         size_t inst_end,
                                                         char *dst,
@@ -84,7 +116,7 @@ static kira_spv_status_t kira_spv_decode_literal_string(const uint32_t *words,
 
     size_t out_len = 0u;
     for (size_t wi = start_idx; wi < inst_end; ++wi) {
-        uint32_t w = kira_spv_fetch_word(words, wi, swap);
+        uint32_t w = kira_spv_fetch_word(r, wi);
         for (unsigned byte_i = 0u; byte_i < 4u; ++byte_i) {
             uint8_t ch = (uint8_t)((w >> (byte_i * 8u)) & 0xFFu);
             if (ch == 0u) {
@@ -113,16 +145,25 @@ static kira_spv_status_t kira_spv_decode_literal_string(const uint32_t *words,
     return KIRA_SPV_ERR_MALFORMED_STRING;
 }
 
-static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
+/*
+ * Contract: kira_spv_parse_stream_impl
+ *   requires:   r != NULL, word_count >= KIRA_SPV_HEADER_WORDS, out != NULL (zeroed).
+ *   ensures:    validates SPIR-V header (magic, version, bound, schema) and every
+ *               instruction word_count (wc >= 1, pos + wc <= word_count) without
+ *               integer overflow; populates *out on KIRA_SPV_OK.
+ *   terminates: bounded linear scan of word_count words; pos strictly increases by wc >= 1.
+ *   effects:    writes *out only; zero heap allocation and zero floating-point ops.
+ */
+static kira_spv_status_t kira_spv_parse_stream_impl(const kira_spv_reader_t *r,
                                                     size_t word_count,
-                                                    bool swap,
+                                                    bool byte_swapped,
                                                     kira_spv_module_t *out) {
-    uint32_t magic = kira_spv_fetch_word(words, 0u, swap);
+    uint32_t magic = kira_spv_fetch_word(r, 0u);
     if (magic != KIRA_SPV_MAGIC) {
         return KIRA_SPV_ERR_BAD_MAGIC;
     }
 
-    uint32_t version = kira_spv_fetch_word(words, 1u, swap);
+    uint32_t version = kira_spv_fetch_word(r, 1u);
     /* Per SPIR-V spec, top byte (bits 24..31) and low byte (bits 0..7) must be 0 */
     if ((version & 0xFF0000FFu) != 0u) {
         return KIRA_SPV_ERR_BAD_VERSION;
@@ -133,9 +174,9 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
         return KIRA_SPV_ERR_BAD_VERSION;
     }
 
-    uint32_t generator = kira_spv_fetch_word(words, 2u, swap);
-    uint32_t bound     = kira_spv_fetch_word(words, 3u, swap);
-    uint32_t schema    = kira_spv_fetch_word(words, 4u, swap);
+    uint32_t generator = kira_spv_fetch_word(r, 2u);
+    uint32_t bound     = kira_spv_fetch_word(r, 3u);
+    uint32_t schema    = kira_spv_fetch_word(r, 4u);
 
     if (bound == 0u || bound > KIRA_SPV_MAX_BOUND) {
         return KIRA_SPV_ERR_BAD_ID;
@@ -153,12 +194,12 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
     out->header.generator_version = (uint16_t)(generator & 0xFFFFu);
     out->header.bound             = bound;
     out->header.schema            = schema;
-    out->header.byte_swapped      = swap;
+    out->header.byte_swapped      = byte_swapped;
     out->word_count               = word_count;
 
     size_t pos = KIRA_SPV_HEADER_WORDS;
     while (pos < word_count) {
-        uint32_t inst_word = kira_spv_fetch_word(words, pos, swap);
+        uint32_t inst_word = kira_spv_fetch_word(r, pos);
         uint32_t wc = (inst_word >> 16) & 0xFFFFu;
         uint32_t op = inst_word & 0xFFFFu;
 
@@ -184,13 +225,13 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 if (wc < 3u) {
                     return KIRA_SPV_ERR_MALFORMED_INST;
                 }
-                uint32_t result_id = kira_spv_fetch_word(words, pos + 1u, swap);
+                uint32_t result_id = kira_spv_fetch_word(r, pos + 1u);
                 if (!kira_spv_id_valid(result_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
                 }
                 size_t next_idx = 0u;
                 kira_spv_status_t st = kira_spv_decode_literal_string(
-                    words, swap, pos + 2u, inst_end, NULL, 0u, &next_idx);
+                    r, pos + 2u, inst_end, NULL, 0u, &next_idx);
                 if (st != KIRA_SPV_OK) {
                     return st;
                 }
@@ -204,7 +245,7 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 if (wc != 2u) {
                     return KIRA_SPV_ERR_MALFORMED_INST;
                 }
-                uint32_t cap = kira_spv_fetch_word(words, pos + 1u, swap);
+                uint32_t cap = kira_spv_fetch_word(r, pos + 1u);
                 out->capability_mask |= kira_spv_cap_to_bit(cap);
                 if (out->capability_count >= KIRA_SPV_MAX_CAPABILITIES) {
                     return KIRA_SPV_ERR_OVERFLOW;
@@ -220,8 +261,8 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 if (out->entry_point_count >= KIRA_SPV_MAX_ENTRY_POINTS) {
                     return KIRA_SPV_ERR_OVERFLOW;
                 }
-                uint32_t exec_model = kira_spv_fetch_word(words, pos + 1u, swap);
-                uint32_t entry_id   = kira_spv_fetch_word(words, pos + 2u, swap);
+                uint32_t exec_model = kira_spv_fetch_word(r, pos + 1u);
+                uint32_t entry_id   = kira_spv_fetch_word(r, pos + 2u);
                 if (!kira_spv_id_valid(entry_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
                 }
@@ -233,14 +274,14 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
 
                 size_t next_idx = 0u;
                 kira_spv_status_t st = kira_spv_decode_literal_string(
-                    words, swap, pos + 3u, inst_end,
+                    r, pos + 3u, inst_end,
                     ep->name, sizeof(ep->name), &next_idx);
                 if (st != KIRA_SPV_OK) {
                     return st;
                 }
 
                 for (size_t ii = next_idx; ii < inst_end; ++ii) {
-                    uint32_t iface_id = kira_spv_fetch_word(words, ii, swap);
+                    uint32_t iface_id = kira_spv_fetch_word(r, ii);
                     if (!kira_spv_id_valid(iface_id, bound)) {
                         return KIRA_SPV_ERR_BAD_ID;
                     }
@@ -257,8 +298,8 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 if (wc < 3u) {
                     return KIRA_SPV_ERR_MALFORMED_INST;
                 }
-                uint32_t entry_id = kira_spv_fetch_word(words, pos + 1u, swap);
-                uint32_t mode     = kira_spv_fetch_word(words, pos + 2u, swap);
+                uint32_t entry_id = kira_spv_fetch_word(r, pos + 1u);
+                uint32_t mode     = kira_spv_fetch_word(r, pos + 2u);
                 if (!kira_spv_id_valid(entry_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
                 }
@@ -269,9 +310,9 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                     for (size_t e = 0u; e < out->entry_point_count; ++e) {
                         if (out->entry_points[e].entry_id == entry_id) {
                             out->entry_points[e].has_local_size = true;
-                            out->entry_points[e].local_size[0] = kira_spv_fetch_word(words, pos + 3u, swap);
-                            out->entry_points[e].local_size[1] = kira_spv_fetch_word(words, pos + 4u, swap);
-                            out->entry_points[e].local_size[2] = kira_spv_fetch_word(words, pos + 5u, swap);
+                            out->entry_points[e].local_size[0] = kira_spv_fetch_word(r, pos + 3u);
+                            out->entry_points[e].local_size[1] = kira_spv_fetch_word(r, pos + 4u);
+                            out->entry_points[e].local_size[2] = kira_spv_fetch_word(r, pos + 5u);
                             break;
                         }
                     }
@@ -283,8 +324,8 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 if (wc < 3u) {
                     return KIRA_SPV_ERR_MALFORMED_INST;
                 }
-                uint32_t target_id  = kira_spv_fetch_word(words, pos + 1u, swap);
-                uint32_t decoration = kira_spv_fetch_word(words, pos + 2u, swap);
+                uint32_t target_id  = kira_spv_fetch_word(r, pos + 1u);
+                uint32_t decoration = kira_spv_fetch_word(r, pos + 2u);
                 if (!kira_spv_id_valid(target_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
                 }
@@ -301,7 +342,7 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
                 dec->target_id   = target_id;
                 dec->decoration  = decoration;
                 dec->has_literal = (wc >= 4u);
-                dec->literal     = (wc >= 4u) ? kira_spv_fetch_word(words, pos + 3u, swap) : 0u;
+                dec->literal     = (wc >= 4u) ? kira_spv_fetch_word(r, pos + 3u) : 0u;
                 break;
             }
 
@@ -316,11 +357,19 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const uint32_t *words,
     return KIRA_SPV_OK;
 }
 
-static kira_spv_status_t kira_spv_parse_stream(const uint32_t *words,
+/*
+ * Contract: kira_spv_parse_stream
+ *   requires:   r != NULL, (r->words != NULL || r->bytes != NULL), out != NULL.
+ *   ensures:    zero-initializes *out; on KIRA_SPV_OK *out holds validated header,
+ *               capabilities, entry points, and decorations; on error *out is zeroed.
+ *   terminates: bounded linear scan of word_count words; each instruction advances pos >= 1.
+ *   effects:    writes *out only; zero heap allocation and zero static/BSS state.
+ */
+static kira_spv_status_t kira_spv_parse_stream(const kira_spv_reader_t *r,
                                                size_t word_count,
-                                               bool swap,
+                                               bool byte_swapped,
                                                kira_spv_module_t *out) {
-    if (!words || !out) {
+    if (!r || (!r->words && !r->bytes) || !out) {
         return KIRA_SPV_ERR_INVALID_ARG;
     }
     if (word_count < KIRA_SPV_HEADER_WORDS) {
@@ -328,13 +377,21 @@ static kira_spv_status_t kira_spv_parse_stream(const uint32_t *words,
     }
 
     memset(out, 0, sizeof(*out));
-    kira_spv_status_t st = kira_spv_parse_stream_impl(words, word_count, swap, out);
+    kira_spv_status_t st = kira_spv_parse_stream_impl(r, word_count, byte_swapped, out);
     if (st != KIRA_SPV_OK) {
         memset(out, 0, sizeof(*out));
     }
     return st;
 }
 
+/*
+ * Contract: kira_spv_parse_words
+ *   requires:   words != NULL, out != NULL.
+ *   ensures:    detects host vs. swapped endianness from magic 0x07230203 and
+ *               validates words[0..word_count) via bounded streaming inspection.
+ *   terminates: linear scan of words[0..word_count).
+ *   effects:    writes *out only; zero heap allocation and zero static/BSS state.
+ */
 kira_spv_status_t kira_spv_parse_words(const uint32_t *words,
                                        size_t word_count,
                                        kira_spv_module_t *out) {
@@ -354,9 +411,25 @@ kira_spv_status_t kira_spv_parse_words(const uint32_t *words,
         return KIRA_SPV_ERR_BAD_MAGIC;
     }
 
-    return kira_spv_parse_stream(words, word_count, swap, out);
+    kira_spv_reader_t reader = {
+        .words = words,
+        .bytes = NULL,
+        .swap  = swap,
+        .is_be = false
+    };
+    return kira_spv_parse_stream(&reader, word_count, swap, out);
 }
 
+/*
+ * Contract: kira_spv_parse_bytes
+ *   requires:   bytes != NULL, out != NULL; byte_len is the byte length of bytes.
+ *   ensures:    rejects byte_len < 20, unaligned byte_len % 4 != 0, or bad magic;
+ *               otherwise validates and parses the full byte stream of arbitrary size
+ *               with strict word-count, overflow, and instruction-length checks.
+ *   terminates: linear scan of bytes[0..byte_len) in 4-byte words; pos advances >= 1/inst.
+ *   effects:    writes *out only; zero heap allocation, zero large stack frames,
+ *               and zero static/BSS state.
+ */
 kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
                                        size_t byte_len,
                                        kira_spv_module_t *out) {
@@ -381,24 +454,16 @@ kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
         return KIRA_SPV_ERR_BAD_MAGIC;
     }
 
-    /* Decode into a stack/chunked view safely without assuming alignment of `bytes`.
-     * For modules up to 4096 words (16 KiB) decode on stack; otherwise reject overflow. */
+    /* Stream directly from unaligned byte input without stack scratch buffers
+     * or arbitrary module size limits. */
     size_t word_count = byte_len / 4u;
-    if (word_count > 4096u) {
-        return KIRA_SPV_ERR_OVERFLOW;
-    }
-
-    uint32_t scratch[4096];
-    for (size_t i = 0u; i < word_count; ++i) {
-        scratch[i] = is_be ? kira_spv_read_u32_be(bytes + i * 4u)
-                           : kira_spv_read_u32_le(bytes + i * 4u);
-    }
-
-    kira_spv_status_t st = kira_spv_parse_stream(scratch, word_count, false, out);
-    if (st == KIRA_SPV_OK) {
-        out->header.byte_swapped = is_be;
-    }
-    return st;
+    kira_spv_reader_t reader = {
+        .words = NULL,
+        .bytes = bytes,
+        .swap  = false,
+        .is_be = is_be
+    };
+    return kira_spv_parse_stream(&reader, word_count, is_be, out);
 }
 
 bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability) {

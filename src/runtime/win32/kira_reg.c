@@ -3,11 +3,11 @@
 #endif
 
 #include "kira_reg.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -366,6 +366,13 @@ static int reg_section_set_raw(kira_reg_section_t *sec, const char *name, const 
  * Lifecycle
  * ========================================================================= */
 
+/*
+ * Contract: kira_reg_init
+ *   requires:   reg != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *reg to an empty registry document.
+ *   terminates: O(1).
+ *   effects:    mutates *reg only.
+ */
 void kira_reg_init(kira_reg_t *reg) {
     if (!reg) {
         return;
@@ -373,6 +380,13 @@ void kira_reg_init(kira_reg_t *reg) {
     memset(reg, 0, sizeof(*reg));
 }
 
+/*
+ * Contract: kira_reg_free
+ *   requires:   reg != NULL (no-op if NULL).
+ *   ensures:    frees all owned strings/sections/values and zeroes *reg.
+ *   terminates: bounded by section_count and value_count.
+ *   effects:    releases heap allocations; mutates *reg.
+ */
 void kira_reg_free(kira_reg_t *reg) {
     if (!reg) {
         return;
@@ -979,12 +993,19 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
     }
 
     size_t expected = (size_t)st.st_size;
-    char *buf = (char *)malloc(expected + 1);
-    if (!buf) {
+    if (expected > SIZE_MAX - 1U) {
+        close(fd);
+        reg_set_error(err, KIRA_REG_ERR_OVERFLOW, 0, 0, "file size overflow");
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    kira_huge_buf_t file_buf;
+    if (!kira_huge_alloc(expected + 1U, false, &file_buf)) {
         close(fd);
         reg_set_error(err, KIRA_REG_ERR_NOMEM, 0, 0, "out of memory");
         return KIRA_REG_ERR_NOMEM;
     }
+    char *buf = (char *)file_buf.ptr;
 
     size_t total = 0;
     while (total < expected) {
@@ -993,7 +1014,7 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
             if (errno == EINTR) {
                 continue;
             }
-            free(buf);
+            kira_huge_free(&file_buf);
             close(fd);
             reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "failed to read file");
             return KIRA_REG_ERR_IO;
@@ -1005,14 +1026,14 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
     }
     close(fd);
     if (total != expected) {
-        free(buf);
+        kira_huge_free(&file_buf);
         reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "short read on registry file");
         return KIRA_REG_ERR_IO;
     }
     buf[total] = '\0';
 
     int rc = kira_reg_parse(reg, buf, total, err);
-    free(buf);
+    kira_huge_free(&file_buf);
     return rc;
 }
 
@@ -1020,6 +1041,13 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
  * Query & Edit API
  * ========================================================================= */
 
+/*
+ * Contract: kira_reg_get_str
+ *   requires:   reg != NULL && section != NULL && out_val != NULL.
+ *   ensures:    sets *out_val to non-NULL string on KIRA_REG_OK; leaves *out_val untouched on error.
+ *   terminates: linear scan of sections and values.
+ *   effects:    mutates *out_val on success only.
+ */
 int kira_reg_get_str(const kira_reg_t *reg, const char *section, const char *name,
                      const char **out_val) {
     if (!reg || !section || !out_val) {
@@ -1040,6 +1068,13 @@ int kira_reg_get_str(const kira_reg_t *reg, const char *section, const char *nam
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_set_str
+ *   requires:   reg != NULL && section != NULL && section[0] != '\0' && val != NULL.
+ *   ensures:    stores a heap copy of val under section/name as KIRA_REG_SZ.
+ *   terminates: linear lookup plus bounded allocation.
+ *   effects:    mutates *reg; allocates heap memory.
+ */
 int kira_reg_set_str(kira_reg_t *reg, const char *section, const char *name,
                      const char *val) {
     if (!reg || !section || section[0] == '\0' || !val) {
@@ -1066,6 +1101,13 @@ int kira_reg_set_str(kira_reg_t *reg, const char *section, const char *name,
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_get_dword
+ *   requires:   reg != NULL && section != NULL && out_val != NULL.
+ *   ensures:    writes 32-bit DWORD value to *out_val on KIRA_REG_OK.
+ *   terminates: linear scan of sections and values.
+ *   effects:    mutates *out_val on success only.
+ */
 int kira_reg_get_dword(const kira_reg_t *reg, const char *section, const char *name,
                        uint32_t *out_val) {
     if (!reg || !section || !out_val) {
@@ -1086,6 +1128,13 @@ int kira_reg_get_dword(const kira_reg_t *reg, const char *section, const char *n
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_set_dword
+ *   requires:   reg != NULL && section != NULL && section[0] != '\0'.
+ *   ensures:    stores 32-bit DWORD val under section/name as KIRA_REG_DWORD.
+ *   terminates: linear lookup plus bounded allocation.
+ *   effects:    mutates *reg.
+ */
 int kira_reg_set_dword(kira_reg_t *reg, const char *section, const char *name,
                        uint32_t val) {
     if (!reg || !section || section[0] == '\0') {
@@ -1106,6 +1155,13 @@ int kira_reg_set_dword(kira_reg_t *reg, const char *section, const char *name,
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_get_type
+ *   requires:   reg != NULL && section != NULL && out_type != NULL.
+ *   ensures:    writes value type to *out_type on KIRA_REG_OK.
+ *   terminates: linear scan of sections and values.
+ *   effects:    mutates *out_type on success only.
+ */
 int kira_reg_get_type(const kira_reg_t *reg, const char *section, const char *name,
                       kira_reg_type_t *out_type) {
     if (!reg || !section || !out_type) {
@@ -1123,6 +1179,13 @@ int kira_reg_get_type(const kira_reg_t *reg, const char *section, const char *na
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_reg_delete_value
+ *   requires:   reg != NULL && section != NULL.
+ *   ensures:    removes matching value and shifts remaining entries without gaps.
+ *   terminates: linear scan of sections and values.
+ *   effects:    mutates *reg and frees deleted value memory.
+ */
 int kira_reg_delete_value(kira_reg_t *reg, const char *section, const char *name) {
     if (!reg || !section) {
         return KIRA_REG_ERR_ARGS;
@@ -1146,6 +1209,13 @@ int kira_reg_delete_value(kira_reg_t *reg, const char *section, const char *name
     return KIRA_REG_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_reg_delete_section
+ *   requires:   reg != NULL && section != NULL.
+ *   ensures:    removes matching section and frees all its values.
+ *   terminates: linear scan of sections.
+ *   effects:    mutates *reg and frees deleted section memory.
+ */
 int kira_reg_delete_section(kira_reg_t *reg, const char *section) {
     if (!reg || !section) {
         return KIRA_REG_ERR_ARGS;
@@ -1219,8 +1289,24 @@ static int reg_buf_push_quoted(reg_buf_t *b, const char *s) {
     return reg_buf_push_char(b, '"');
 }
 
+/*
+ * Contract: kira_reg_serialize
+ *   requires:   reg != NULL && out_buf != NULL; sections/values arrays valid when counts > 0.
+ *   ensures:    on KIRA_REG_OK, *out_buf is NUL-terminated heap string; on error, *out_buf == NULL.
+ *   terminates: linear traversal of reg->sections and each section's values.
+ *   effects:    allocates *out_buf; mutates *out_buf and optional *out_len.
+ */
 int kira_reg_serialize(const kira_reg_t *reg, char **out_buf, size_t *out_len) {
+    if (out_buf) {
+        *out_buf = NULL;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
     if (!reg || !out_buf) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (reg->section_count > 0U && !reg->sections) {
         return KIRA_REG_ERR_ARGS;
     }
 
@@ -1246,6 +1332,10 @@ int kira_reg_serialize(const kira_reg_t *reg, char **out_buf, size_t *out_len) {
 
     for (size_t i = 0; i < reg->section_count; i++) {
         const kira_reg_section_t *sec = &reg->sections[i];
+        if (sec->value_count > 0U && !sec->values) {
+            rc = KIRA_REG_ERR_ARGS;
+            goto fail;
+        }
         rc = reg_buf_push_str(&b, "\n[");
         if (rc != KIRA_REG_OK) goto fail;
         rc = reg_buf_push_escaped_section(&b, sec->path ? sec->path : "");
@@ -1346,9 +1436,15 @@ static void reg_fsync_parent_dir(const char *path) {
     free(dir_alloc);
 }
 
+/*
+ * Contract: kira_reg_write_file
+ *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
+ *   ensures:    atomically writes serialized registry via O_EXCL/O_NOFOLLOW temp file + fsync + rename;
+ *               refuses pre-existing symlinks or non-regular files; zero static .bss state.
+ *   terminates: bounded by 16 temp-file creation attempts and serialized length.
+ *   effects:    writes filesystem; zero static mutable state.
+ */
 int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
-    static _Atomic unsigned long g_reg_tmp_seq = 0;
-
     if (!reg || !path || path[0] == '\0') {
         return KIRA_REG_ERR_ARGS;
     }
@@ -1385,7 +1481,8 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
     int fd = -1;
     unsigned long pid = (unsigned long)getpid();
     for (int attempt = 0; attempt < 16; attempt++) {
-        unsigned long seq = atomic_fetch_add_explicit(&g_reg_tmp_seq, 1UL, memory_order_relaxed);
+        unsigned long seq = ((unsigned long)(uintptr_t)&fd >> 4) ^
+                            ((unsigned long)attempt * 2654435761UL);
         int n = snprintf(tmp_path, tmp_cap, "%s.tmp.%lu.%lu", path, pid, seq);
         if (n < 0 || (size_t)n >= tmp_cap) {
             free(tmp_path);
@@ -1478,12 +1575,11 @@ const char *kira_reg_strerror(int code) {
     }
 }
 
-uint32_t kira_hive_crc32c(const void *data, size_t len) {
+static uint32_t reg_crc32c_update(uint32_t crc, const void *data, size_t len) {
     if (!data || len == 0u) {
-        return 0u;
+        return crc;
     }
     const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0u; i < len; ++i) {
         crc ^= (uint32_t)p[i];
         for (int b = 0; b < 8; ++b) {
@@ -1491,42 +1587,96 @@ uint32_t kira_hive_crc32c(const void *data, size_t len) {
             crc = (crc >> 1) ^ (0x82F63B78u & mask);
         }
     }
+    return crc;
+}
+
+/*
+ * Contract: kira_hive_crc32c
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns Castagnoli CRC32C of data[0..len), or 0 if data == NULL or len == 0.
+ *   terminates: linear scan of len bytes.
+ *   effects:    pure; no state mutation.
+ */
+uint32_t kira_hive_crc32c(const void *data, size_t len) {
+    if (!data || len == 0u) {
+        return 0u;
+    }
+    return ~reg_crc32c_update(0xFFFFFFFFu, data, len);
+}
+
+/*
+ * Contract: reg_hive_compute_crc
+ *   requires:   hive != NULL && super != NULL &&
+ *               cell_count <= KIRA_HIVE_MAX_CELLS && used_bytes <= KIRA_HIVE_ARENA_BYTES.
+ *   ensures:    computes CRC32C covering superblock header (epoch + used_bytes),
+ *               cell_count, cells[0..cell_count), and arena[0..used_bytes).
+ *   terminates: bounded by KIRA_HIVE_MAX_CELLS and KIRA_HIVE_ARENA_BYTES.
+ *   effects:    pure; no state mutation.
+ */
+static uint32_t reg_hive_compute_crc(const kira_hive_kv_t *hive,
+                                     const kira_hive_super_t *super,
+                                     uint32_t cell_count,
+                                     uint32_t used_bytes) {
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = reg_crc32c_update(crc, super, offsetof(kira_hive_super_t, crc32c));
+    crc = reg_crc32c_update(crc, &cell_count, sizeof(cell_count));
+    if (cell_count > 0u) {
+        crc = reg_crc32c_update(crc, hive->cells,
+                                (size_t)cell_count * sizeof(kira_hive_cell_t));
+    }
+    if (used_bytes > 0u) {
+        crc = reg_crc32c_update(crc, hive->arena, (size_t)used_bytes);
+    }
     return ~crc;
 }
 
+/*
+ * Contract: kira_hive_init
+ *   requires:   hive != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *hive, advises 2 MiB hugepage backing on arena when >= 2 MiB,
+ *               and seals initial super[0] at epoch 1 with full-state CRC32C.
+ *   terminates: O(1).
+ *   effects:    mutates *hive; optional MADV_HUGEPAGE advisory.
+ */
 void kira_hive_init(kira_hive_kv_t *hive) {
-    if (!hive) return;
+    if (!hive) {
+        return;
+    }
     memset(hive, 0, sizeof(*hive));
+    (void)kira_huge_advise_region((void *)hive->arena, sizeof(hive->arena));
     hive->super[0].epoch = 1u;
-    hive->super[0].crc32c = kira_hive_crc32c(&hive->super[0], offsetof(kira_hive_super_t, crc32c));
+    hive->super[0].used_bytes = 0u;
+    hive->super[0].crc32c = reg_hive_compute_crc(hive, &hive->super[0], 0u, 0u);
 }
 
 /*
  * Contract: kira_hive_write_cell
  *   requires:   hive != NULL && val != NULL && key_hash != 0 && 0 < val_len <= KIRA_HIVE_ARENA_BYTES.
- *   ensures:    verifies active superblock CRC32C and arena/cell bounds without overflow,
- *               commits cell atomically via odd/even serial and flipped superblock.
- *   terminates: O(1) cell append (CRC32C over fixed superblock header).
+ *   ensures:    fail-closed verification of active_super, cell_count, used_bytes, and full CRC32C
+ *               (superblock + cell_count + cells[] + arena[0..used_bytes)); commits cell atomically
+ *               via odd/even serial and flipped superblock with updated full CRC32C.
+ *   terminates: bounded by KIRA_HIVE_MAX_CELLS and KIRA_HIVE_ARENA_BYTES.
  *   effects:    mutates *hive only; zero heap allocation.
  */
 int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *val, uint32_t val_len) {
     if (!hive || !val || key_hash == 0u || val_len == 0u || val_len > KIRA_HIVE_ARENA_BYTES) {
         return KIRA_REG_ERR_ARGS;
     }
-    if (hive->active_super > 1u) {
-        return KIRA_REG_ERR_ARGS;
+    if (hive->active_super > 1u || hive->cell_count > KIRA_HIVE_MAX_CELLS) {
+        return KIRA_REG_ERR_OVERFLOW;
     }
     const kira_hive_super_t *cur = &hive->super[hive->active_super];
-    if (cur->crc32c != kira_hive_crc32c(cur, offsetof(kira_hive_super_t, crc32c))) {
+    uint32_t used = cur->used_bytes;
+    if (used > KIRA_HIVE_ARENA_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (cur->crc32c != reg_hive_compute_crc(hive, cur, hive->cell_count, used)) {
         return KIRA_REG_ERR_IO;
     }
-    uint32_t used = cur->used_bytes;
-    if (used > KIRA_HIVE_ARENA_BYTES || val_len > KIRA_HIVE_ARENA_BYTES - used) {
+    if (val_len > KIRA_HIVE_ARENA_BYTES - used || hive->cell_count >= KIRA_HIVE_MAX_CELLS) {
         return KIRA_REG_ERR_NOMEM;
     }
-    if (hive->cell_count >= KIRA_HIVE_MAX_CELLS) {
-        return KIRA_REG_ERR_NOMEM;
-    }
+
     uint32_t idx = hive->cell_count++;
     kira_hive_cell_t *cell = &hive->cells[idx];
     cell->serial += 1u; /* odd = write in progress */
@@ -1537,9 +1687,11 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
     cell->serial += 1u; /* even = committed */
 
     uint32_t next_slot = (hive->active_super ^ 1u) & 1u;
+    uint32_t next_used = used + val_len;
     hive->super[next_slot].epoch = cur->epoch + 1u;
-    hive->super[next_slot].used_bytes = used + val_len;
-    hive->super[next_slot].crc32c = kira_hive_crc32c(&hive->super[next_slot], offsetof(kira_hive_super_t, crc32c));
+    hive->super[next_slot].used_bytes = next_used;
+    hive->super[next_slot].crc32c = reg_hive_compute_crc(
+        hive, &hive->super[next_slot], hive->cell_count, next_used);
     hive->active_super = next_slot;
     return KIRA_REG_OK;
 }
@@ -1547,8 +1699,9 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
 /*
  * Contract: kira_hive_read_serial
  *   requires:   hive != NULL && out_buf != NULL && out_len != NULL && key_hash != 0.
- *   ensures:    validates superblock CRC32C, cell_count <= KIRA_HIVE_MAX_CELLS, even serial,
- *               and overflow-safe arena bounds before copying into out_buf[0..cap).
+ *   ensures:    fail-closed validation of active_super, cell_count <= KIRA_HIVE_MAX_CELLS,
+ *               used_bytes <= KIRA_HIVE_ARENA_BYTES, full CRC32C (superblock + cells[] + arena[]),
+ *               even serial, and overflow-safe arena bounds before copying into out_buf[0..cap).
  *   terminates: bounded by cell_count <= KIRA_HIVE_MAX_CELLS.
  *   effects:    writes *out_buf and *out_len only; zero heap allocation.
  */
@@ -1560,14 +1713,21 @@ int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *o
         return KIRA_REG_ERR_OVERFLOW;
     }
     const kira_hive_super_t *cur = &hive->super[hive->active_super];
-    if (cur->crc32c != kira_hive_crc32c(cur, offsetof(kira_hive_super_t, crc32c))) {
+    if (cur->used_bytes > KIRA_HIVE_ARENA_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (cur->crc32c != reg_hive_compute_crc(hive, cur, hive->cell_count, cur->used_bytes)) {
         return KIRA_REG_ERR_IO;
     }
     for (uint32_t i = hive->cell_count; i > 0u; --i) {
         const kira_hive_cell_t *c = &hive->cells[i - 1u];
         if (c->key_hash == key_hash) {
-            if ((c->serial & 1u) != 0u) return KIRA_REG_ERR_IO;
-            if (c->offset > KIRA_HIVE_ARENA_BYTES || c->len > KIRA_HIVE_ARENA_BYTES - c->offset || c->len > cap) {
+            if ((c->serial & 1u) != 0u) {
+                return KIRA_REG_ERR_IO;
+            }
+            if (c->offset > cur->used_bytes ||
+                c->len > cur->used_bytes - c->offset ||
+                c->len > cap) {
                 return KIRA_REG_ERR_OVERFLOW;
             }
             memcpy(out_buf, hive->arena + c->offset, c->len);
@@ -1578,6 +1738,13 @@ int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *o
     return KIRA_REG_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_sealed_hive_selftest
+ *   requires:   none.
+ *   ensures:    verifies sealed hive write, read, full-state CRC32C, and tamper rejection.
+ *   terminates: O(1) bounded selftest.
+ *   effects:    stack-only (~5 KiB); zero heap or static .bss allocation.
+ */
 int kira_sealed_hive_selftest(void) {
     kira_hive_kv_t hive;
     kira_hive_init(&hive);
@@ -1591,10 +1758,22 @@ int kira_sealed_hive_selftest(void) {
         out_len != (uint32_t)sizeof(msg) || memcmp(out, msg, sizeof(msg)) != 0) {
         return -2;
     }
-    /* Corrupt active superblock CRC check */
-    uint32_t check = kira_hive_crc32c(&hive.super[hive.active_super], offsetof(kira_hive_super_t, crc32c));
+    uint32_t check = reg_hive_compute_crc(
+        &hive, &hive.super[hive.active_super],
+        hive.cell_count, hive.super[hive.active_super].used_bytes);
     if (check != hive.super[hive.active_super].crc32c) {
         return -3;
     }
+    /* Verify tamper detection over arena[] and cells[] */
+    hive.arena[0] ^= 0x5Au;
+    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
+        return -4;
+    }
+    hive.arena[0] ^= 0x5Au;
+    hive.cells[0].len ^= 0x1u;
+    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
+        return -5;
+    }
+    hive.cells[0].len ^= 0x1u;
     return 0;
 }

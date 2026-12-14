@@ -1,8 +1,12 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 
 #include "kira_dxvk.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -159,6 +163,13 @@ kira_dxvk_status_t kira_dxvk_validate_env_str(const char *s) {
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_validate_cache_budget
+ *   requires:   budget_bytes is an unsigned 64-bit byte count.
+ *   ensures:    accepts budgets <= KIRA_DXVK_MAX_CACHE_BYTES (2 GiB); fails closed otherwise.
+ *   terminates: constant time.
+ *   effects:    none (read-only validation).
+ */
 kira_dxvk_status_t kira_dxvk_validate_cache_budget(uint64_t budget_bytes) {
     if (budget_bytes > KIRA_DXVK_MAX_CACHE_BYTES) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
@@ -313,6 +324,13 @@ kira_dxvk_status_t kira_dxvk_sha1(const uint8_t *data,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_sha1_to_hex
+ *   requires:   hash != NULL and out_hex != NULL (capacity >= KIRA_DXVK_SHA1_HEX_SIZE).
+ *   ensures:    writes 40 lowercase hex chars + NUL into out_hex.
+ *   terminates: bounded by KIRA_DXVK_SHA1_DIGEST_SIZE (20) iterations.
+ *   effects:    writes out_hex only.
+ */
 kira_dxvk_status_t kira_dxvk_sha1_to_hex(const uint8_t hash[KIRA_DXVK_SHA1_DIGEST_SIZE],
                                          char out_hex[KIRA_DXVK_SHA1_HEX_SIZE]) {
     static const char hex_digits[] = "0123456789abcdef";
@@ -331,6 +349,14 @@ kira_dxvk_status_t kira_dxvk_sha1_to_hex(const uint8_t hash[KIRA_DXVK_SHA1_DIGES
 /* DXVK / VKD3D-Proton State-Cache Header & Stream Implementation             */
 /* ========================================================================== */
 
+/*
+ * Contract: header_values_valid
+ *   requires:   none.
+ *   ensures:    returns true iff version != 0 and entry_size is within
+ *               [KIRA_DXVK_ENTRY_HEADER_SIZE, KIRA_DXVK_CACHE_MAX_ENTRY_HDR_SIZE].
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 static bool header_values_valid(uint32_t version, uint32_t entry_size) {
     if (version == 0U) {
         return false;
@@ -353,6 +379,9 @@ static bool header_values_valid(uint32_t version, uint32_t entry_size) {
 kira_dxvk_status_t kira_dxvk_cache_header_parse(const uint8_t *buf,
                                                 size_t len,
                                                 kira_dxvk_cache_header_t *out_hdr) {
+    if (out_hdr != NULL) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+    }
     if (buf == NULL || out_hdr == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
@@ -382,10 +411,20 @@ kira_dxvk_status_t kira_dxvk_cache_header_parse(const uint8_t *buf,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_cache_header_build
+ *   requires:   hdr != NULL, out_buf != NULL, out_cap >= KIRA_DXVK_CACHE_HEADER_SIZE.
+ *   ensures:    validates header fields, serializes 12-byte DXVK header, sets *out_written.
+ *   terminates: constant time.
+ *   effects:    writes out_buf[0..12) and optional *out_written only.
+ */
 kira_dxvk_status_t kira_dxvk_cache_header_build(const kira_dxvk_cache_header_t *hdr,
                                                 uint8_t *out_buf,
                                                 size_t out_cap,
                                                 size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0U;
+    }
     if (hdr == NULL || out_buf == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
@@ -420,14 +459,15 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
                                            size_t len,
                                            bool verify_hashes,
                                            kira_dxvk_cache_report_t *out_report) {
+    if (out_report != NULL) {
+        memset(out_report, 0, sizeof(*out_report));
+    }
     if (buf == NULL || out_report == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
     if ((uint64_t)len > KIRA_DXVK_MAX_CACHE_BYTES) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
-
-    memset(out_report, 0, sizeof(*out_report));
 
     kira_dxvk_status_t st = kira_dxvk_cache_header_parse(buf, len, &out_report->header);
     if (st != KIRA_DXVK_OK) {
@@ -463,12 +503,21 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
             out_report->failed_entry_index = entry_idx;
             return KIRA_DXVK_ERR_TRUNCATED;
         }
+        if (entry_idx == UINT32_MAX) {
+            out_report->failed_entry_index = entry_idx;
+            return KIRA_DXVK_ERR_TABLE_FULL;
+        }
+        if ((size_t)entry.data_size > SIZE_MAX - out_report->total_payload_bytes) {
+            out_report->failed_entry_index = entry_idx;
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
 
         const uint8_t *payload = buf + offset;
         if (verify_hashes) {
             uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
             st = kira_dxvk_sha1(payload, (size_t)entry.data_size, computed);
             if (st != KIRA_DXVK_OK) {
+                out_report->failed_entry_index = entry_idx;
                 return st;
             }
             if (!ct_equal_20(computed, entry.sha1)) {
@@ -487,15 +536,6 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
             out_report->compute_pipeline_count++;
         } else {
             out_report->graphics_pipeline_count++;
-        }
-
-        if (entry_idx == UINT32_MAX) {
-            out_report->failed_entry_index = entry_idx;
-            return KIRA_DXVK_ERR_TABLE_FULL;
-        }
-        if ((size_t)entry.data_size > SIZE_MAX - out_report->total_payload_bytes) {
-            out_report->failed_entry_index = entry_idx;
-            return KIRA_DXVK_ERR_INVALID_VALUE;
         }
 
         out_report->pipeline_entry_count++;
@@ -524,7 +564,8 @@ static bool cache_same_regular_inode(const char *path, const struct stat *expect
  *   ensures:    reads regular file with O_NOFOLLOW, validates cache stream, and
  *               optionally quarantines corrupt files without overwriting targets.
  *   terminates: bounded by KIRA_DXVK_CACHE_MAX_FILE_BYTES and 64 quarantine attempts.
- *   effects:    reads cache_path; may link/unlink or rename cache_path if quarantine_on_error.
+ *   effects:    reads cache_path into a 2 MiB MADV_HUGEPAGE staging arena when >= 2 MiB;
+ *               may link/unlink or rename cache_path if quarantine_on_error.
  */
 kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                                                   bool verify_hashes,
@@ -574,7 +615,8 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         return KIRA_DXVK_ERR_IO;
     }
 
-    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_CACHE_MAX_FILE_BYTES) {
+    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_CACHE_MAX_FILE_BYTES ||
+        (uint64_t)sb.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
         if (out != NULL) {
             out->status = KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
@@ -583,16 +625,17 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
     }
 
     size_t file_len = (size_t)sb.st_size;
+    kira_huge_buf_t stage_arena = { NULL, 0U, false };
     uint8_t *buf = NULL;
     if (file_len > 0U) {
-        buf = (uint8_t *)malloc(file_len);
-        if (buf == NULL) {
+        if (!kira_huge_alloc(file_len, false, &stage_arena) || stage_arena.ptr == NULL) {
             close(fd);
             if (out != NULL) {
                 out->status = KIRA_DXVK_ERR_IO;
             }
             return KIRA_DXVK_ERR_IO;
         }
+        buf = (uint8_t *)stage_arena.ptr;
         size_t total_read = 0U;
         while (total_read < file_len) {
             ssize_t r = read(fd, buf + total_read, file_len - total_read);
@@ -600,7 +643,7 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                 if (errno == EINTR) {
                     continue;
                 }
-                free(buf);
+                kira_huge_free(&stage_arena);
                 close(fd);
                 if (out != NULL) {
                     out->status = KIRA_DXVK_ERR_IO;
@@ -608,7 +651,7 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                 return KIRA_DXVK_ERR_IO;
             }
             if (r == 0) {
-                free(buf);
+                kira_huge_free(&stage_arena);
                 close(fd);
                 if (out != NULL) {
                     out->status = KIRA_DXVK_ERR_IO;
@@ -682,7 +725,7 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         }
     }
 
-    free(buf);
+    kira_huge_free(&stage_arena);
 
     if (st == KIRA_DXVK_OK) {
         if (out != NULL) {
@@ -782,11 +825,22 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
     return st;
 }
 
+/*
+ * Contract: kira_dxvk_cache_builder_init
+ *   requires:   builder != NULL, buf != NULL, cap >= KIRA_DXVK_CACHE_HEADER_SIZE.
+ *   ensures:    writes 12-byte DXVK header into buf and initializes builder state;
+ *               zeros *builder on any error.
+ *   terminates: constant time.
+ *   effects:    writes *builder and buf[0..12).
+ */
 kira_dxvk_status_t kira_dxvk_cache_builder_init(kira_dxvk_cache_builder_t *builder,
                                                 uint8_t *buf,
                                                 size_t cap,
                                                 uint32_t version,
                                                 uint32_t entry_size) {
+    if (builder != NULL) {
+        memset(builder, 0, sizeof(*builder));
+    }
     if (builder == NULL || buf == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
@@ -817,6 +871,14 @@ kira_dxvk_status_t kira_dxvk_cache_builder_init(kira_dxvk_cache_builder_t *build
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_cache_builder_add_entry
+ *   requires:   initialized builder (len >= KIRA_DXVK_CACHE_HEADER_SIZE),
+ *               payload != NULL if payload_len > 0, payload_len <= UINT32_MAX.
+ *   ensures:    appends entry header + SHA-1 + payload within builder->cap without overflow.
+ *   terminates: bounded by SHA-1 block count over payload_len.
+ *   effects:    writes builder->buf[builder->len..builder->len+needed), updates builder, optional out_sha1.
+ */
 kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *builder,
                                                      uint8_t stage_mask,
                                                      uint8_t flags,
@@ -846,7 +908,9 @@ kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *
     }
     needed += payload_len;
 
-    if (builder->len > builder->cap || (builder->cap - builder->len) < needed) {
+    if (builder->len < KIRA_DXVK_CACHE_HEADER_SIZE ||
+        builder->len > builder->cap ||
+        (builder->cap - builder->len) < needed) {
         return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1053,6 +1117,13 @@ static bool validate_feature_level(const char *s, bool d3d12_only) {
     return false;
 }
 
+/*
+ * Contract: validate_swapchain_bounds
+ *   requires:   none.
+ *   ensures:    checks dimensions, buffer_count, bpp, and overflow-safe total bytes <= 2 GiB.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 static bool validate_swapchain_bounds(uint32_t width,
                                       uint32_t height,
                                       uint32_t buffer_count,
@@ -1081,6 +1152,13 @@ static bool validate_swapchain_bounds(uint32_t width,
     return true;
 }
 
+/*
+ * Contract: parse_swapchain_resolution
+ *   requires:   s != NULL, out_w != NULL, out_h != NULL.
+ *   ensures:    parses "<W>x<H>" or "<W>x<H>@<Hz>" with strict integer & refresh bounds.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_w and *out_h on success only.
+ */
 static bool parse_swapchain_resolution(const char *s,
                                        uint32_t *out_w,
                                        uint32_t *out_h) {
@@ -1371,6 +1449,13 @@ static kira_dxvk_status_t apply_typed_field(kira_dxvk_conf_t *conf,
 /* dxvk.conf Public API Implementation                                        */
 /* ========================================================================== */
 
+/*
+ * Contract: kira_dxvk_conf_init
+ *   requires:   conf != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *conf.
+ *   terminates: constant time.
+ *   effects:    writes *conf.
+ */
 void kira_dxvk_conf_init(kira_dxvk_conf_t *conf) {
     if (conf == NULL) {
         return;
@@ -1378,6 +1463,13 @@ void kira_dxvk_conf_init(kira_dxvk_conf_t *conf) {
     memset(conf, 0, sizeof(*conf));
 }
 
+/*
+ * Contract: kira_dxvk_conf_set
+ *   requires:   conf != NULL, key != NULL, value != NULL, entry_count <= KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   ensures:    validates key/value safety and typed bounds before updating *conf.
+ *   terminates: bounded by KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    updates *conf on success only.
+ */
 kira_dxvk_status_t kira_dxvk_conf_set(kira_dxvk_conf_t *conf,
                                       const char *key,
                                       const char *value) {
@@ -1429,6 +1521,13 @@ kira_dxvk_status_t kira_dxvk_conf_set(kira_dxvk_conf_t *conf,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_conf_get
+ *   requires:   conf != NULL, key != NULL, entry_count <= KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   ensures:    returns NUL-terminated value pointer for matching key, or NULL.
+ *   terminates: bounded by KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    none (read-only lookup).
+ */
 const char *kira_dxvk_conf_get(const kira_dxvk_conf_t *conf, const char *key) {
     if (conf == NULL || key == NULL || conf->entry_count > KIRA_DXVK_CONF_MAX_ENTRIES) {
         return NULL;
@@ -1471,6 +1570,10 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
     size_t line_no = 0U;
 
     while (pos < text_len) {
+        if (line_no == SIZE_MAX) {
+            out_conf->error_line = line_no;
+            return KIRA_DXVK_ERR_PARSE;
+        }
         line_no++;
         size_t line_start = pos;
         while (pos < text_len && text[pos] != '\n') {
@@ -1565,6 +1668,13 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_conf_merge
+ *   requires:   base != NULL, override_profile != NULL, out_merged != NULL.
+ *   ensures:    merges base then override_profile into *out_merged (aliasing-safe).
+ *   terminates: bounded by 2 * KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    writes *out_merged on success only.
+ */
 kira_dxvk_status_t kira_dxvk_conf_merge(const kira_dxvk_conf_t *base,
                                         const kira_dxvk_conf_t *override_profile,
                                         kira_dxvk_conf_t *out_merged) {
@@ -1607,10 +1717,20 @@ kira_dxvk_status_t kira_dxvk_conf_merge(const kira_dxvk_conf_t *base,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_conf_serialize
+ *   requires:   conf != NULL, out_buf != NULL, out_cap > 0.
+ *   ensures:    writes canonical "key = value\n" lines within out_cap or clears out_buf[0].
+ *   terminates: bounded by KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    writes out_buf and optional *out_len.
+ */
 kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
                                             char *out_buf,
                                             size_t out_cap,
                                             size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
     if (conf == NULL || out_buf == NULL || out_cap == 0U ||
         conf->entry_count > KIRA_DXVK_CONF_MAX_ENTRIES) {
         return KIRA_DXVK_ERR_INVALID_ARG;
@@ -1654,6 +1774,13 @@ kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
 /* Linux 6.12+ Gaming Sync Mode & Shader-Cache Hardening                      */
 /* ========================================================================== */
 
+/*
+ * Contract: kira_dxvk_detect_sync_mode
+ *   requires:   none.
+ *   ensures:    selects NTSYNC > FSYNC > ESYNC (nofile >= 524288) > NONE.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 kira_dxvk_sync_mode_t kira_dxvk_detect_sync_mode(bool has_ntsync_dev,
                                                  bool has_futex_waitv,
                                                  uint32_t nofile_limit) {
@@ -1762,6 +1889,13 @@ kira_dxvk_status_t kira_dxvk_validate_compat(const kira_dxvk_compat_req_t *req) 
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_compat_selftest
+ *   requires:   none.
+ *   ensures:    verifies DX11/DX12 capability and cache-budget validation cases; returns 0 on pass.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 int kira_dxvk_compat_selftest(void) {
     const uint64_t mib256 = 256ULL * 1024ULL * 1024ULL;
     const uint64_t gib1   = 1024ULL * 1024ULL * 1024ULL;
