@@ -3,6 +3,14 @@
 #include <limits.h>
 #include <string.h>
 
+/*
+ * Contract: kira_plist_module
+ *   requires:   non-NULL bplist00/XML plist buffer and bounded len.
+ *   ensures:    validates bplist00 trailer, offset-table bounds, and recursion depth.
+ *   terminates: bounded by object count and max depth.
+ *   effects:    writes parsed plist tree/summary only.
+ */
+
 /* ---------------- Common helpers ---------------- */
 
 static void plist_store_kv(kira_plist_info_t *out, const char *key, const char *val) {

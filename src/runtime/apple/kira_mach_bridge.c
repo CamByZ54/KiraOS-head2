@@ -29,6 +29,14 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_mach_bridge_module
+ *   requires:   non-NULL Mach port/voucher message descriptor.
+ *   ensures:    enforces port-right bounds and zero OOB descriptor overflow.
+ *   terminates: bounded by descriptor count.
+ *   effects:    updates Mach bridge port table only.
+ */
+
 #define KIRA_MACH_PORT_MIN       0x100u
 #define KIRA_MACH_PORT_MAX       (UINT32_MAX - 1u)
 #define KIRA_MACH_TASK_SELF_PORT 0x10u

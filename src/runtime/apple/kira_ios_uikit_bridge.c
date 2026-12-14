@@ -6,6 +6,14 @@
 #include <stddef.h>
 #include <string.h>
 
+/*
+ * Contract: kira_ios_uikit_bridge_module
+ *   requires:   non-NULL UIKit surface/event descriptor.
+ *   ensures:    validates scale factor, safe-area insets, and event bounds.
+ *   terminates: constant time.
+ *   effects:    updates UIKit bridge state only.
+ */
+
 #define KIRA_CAMETAL_BPP              4U
 #define KIRA_CAMETAL_MAX_SDR_NITS     10000U
 

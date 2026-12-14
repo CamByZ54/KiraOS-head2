@@ -3,6 +3,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Contract: kira_dyld_cache_module
+ *   requires:   non-NULL dyld_shared_cache header and bounded len.
+ *   ensures:    validates cache magic, mappingCount, and imageCount bounds.
+ *   terminates: bounded by mapping/image header counts.
+ *   effects:    writes cache metadata struct only.
+ */
+
 /* Clean-room dyld_v1 shared cache binary layout offsets (little-endian). */
 #define DYLD_OFF_MAGIC                0u
 #define DYLD_OFF_MAP_OFFSET           16u

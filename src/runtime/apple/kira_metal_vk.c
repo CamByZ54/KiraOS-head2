@@ -16,6 +16,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+/*
+ * Contract: kira_metal_vk_module
+ *   requires:   non-NULL Metal/ArgumentBuffer descriptor and Vulkan target.
+ *   ensures:    translates Metal argument-buffer & heap bindings to Vulkan with
+ *               bounded descriptor indices.
+ *   terminates: bounded by resource binding count.
+ *   effects:    updates translation descriptor only.
+ */
+
 #define KIRA_METAL_SHADER_STAGE_ALL_MASK \
     ((uint32_t)(KIRA_SHADER_STAGE_VERTEX | KIRA_SHADER_STAGE_FRAGMENT | \
                 KIRA_SHADER_STAGE_COMPUTE | KIRA_SHADER_STAGE_GEOMETRY | \

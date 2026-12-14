@@ -4,6 +4,14 @@
 #include <string.h>
 
 /*
+ * Contract: kira_mach_guard_module
+ *   requires:   valid Mach guard handle/region descriptor.
+ *   ensures:    enforces guard-page/PAC-tag bounds with fail-closed traps.
+ *   terminates: constant time.
+ *   effects:    updates guard metadata only.
+ */
+
+/*
  * Kira-MachGuard implementation.
  * Pure ISO C11, 0 B static .bss, 0 B static .data, zero dynamic allocation,
  * strict fail-closed validation.

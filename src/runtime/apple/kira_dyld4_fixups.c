@@ -3,6 +3,15 @@
 #include <string.h>
 
 /*
+ * Contract: kira_dyld4_fixups_module
+ *   requires:   non-NULL chained-fixups payload and bounded segment table.
+ *   ensures:    validates LC_DYLD_CHAINED_FIXUPS pointer chains and page_starts
+ *               offsets without out-of-bounds reads.
+ *   terminates: bounded by page_count and chain length.
+ *   effects:    writes fixup summary struct only.
+ */
+
+/*
  * Kira-Dyld4Fixups Implementation
  * Pure ISO C11, 0 B static .bss, zero malloc/free, zero libm.
  */
