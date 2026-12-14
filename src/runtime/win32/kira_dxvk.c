@@ -687,8 +687,11 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         st = KIRA_DXVK_ERR_TRUNCATED;
         corrupt_offset = (size_t)file_len;
     } else {
+        const size_t ring_cap = (file_len >= (uint64_t)KIRA_HUGEPAGE_SIZE)
+                                    ? KIRA_HUGEPAGE_SIZE
+                                    : (size_t)file_len;
         kira_huge_buf_t stage_arena = { 0 };
-        if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &stage_arena) ||
+        if (!kira_huge_alloc(ring_cap, false, &stage_arena) ||
             stage_arena.ptr == NULL) {
             close(fd);
             if (out != NULL) {
@@ -698,7 +701,6 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         }
 
         uint8_t *ring = (uint8_t *)stage_arena.ptr;
-        const size_t ring_cap = KIRA_HUGEPAGE_SIZE;
         size_t ring_pos = 0U;
         size_t ring_len = 0U;
         uint64_t file_offset = 0ULL;

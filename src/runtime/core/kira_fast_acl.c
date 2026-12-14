@@ -4,7 +4,6 @@
 
 #include "kira_fast_acl.h"
 
-#include <ctype.h>
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -24,12 +23,32 @@ static bool kira_acl_is_ancestor(const char *prefix, size_t prefix_len,
     return (target_len == prefix_len) || (target[prefix_len] == '/');
 }
 
-static bool kira_acl_contains_ci(const char *haystack, const char *needle) {
-    size_t nlen = strlen(needle);
-    for (const char *h = haystack; *h != '\0'; ++h) {
+static inline unsigned char kira_acl_ascii_tolower(unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
+               ? (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'))
+               : c;
+}
+
+static inline bool kira_acl_ascii_isalnum(unsigned char c) {
+    return (c >= (unsigned char)'0' && c <= (unsigned char)'9') ||
+           (c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
+           (c >= (unsigned char)'a' && c <= (unsigned char)'z');
+}
+
+static bool kira_acl_contains_ci_n(const char *haystack, size_t hlen,
+                                   const char *needle, size_t nlen) {
+    if (nlen == 0U) {
+        return true;
+    }
+    if (nlen > hlen) {
+        return false;
+    }
+    const size_t limit = hlen - nlen;
+    for (size_t pos = 0U; pos <= limit; ++pos) {
         size_t i = 0U;
-        while (i < nlen && h[i] != '\0' &&
-               tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) {
+        while (i < nlen &&
+               kira_acl_ascii_tolower((unsigned char)haystack[pos + i]) ==
+                   kira_acl_ascii_tolower((unsigned char)needle[i])) {
             ++i;
         }
         if (i == nlen) {
@@ -46,7 +65,7 @@ static bool kira_acl_domain_valid(const char *dom, size_t len) {
     }
     for (size_t i = 0U; i < len; ++i) {
         unsigned char c = (unsigned char)dom[i];
-        if (!isalnum(c) && c != '.' && c != '-' && c != '_') {
+        if (!kira_acl_ascii_isalnum(c) && c != '.' && c != '-' && c != '_') {
             return false;
         }
         if (c == '.' && i + 1U < len && dom[i + 1U] == '.') {
@@ -84,18 +103,23 @@ static const char KIRA_ACL_RESIDUAL_SUBSTR[] =
     "s.gpg-agent\0";
 
 static bool kira_acl_is_residual_denied_sock(const char *norm, size_t norm_len) {
-    for (const char *p = KIRA_ACL_RESIDUAL_EXACT; *p != '\0'; p += strlen(p) + 1U) {
-        if (kira_acl_is_ancestor(p, strlen(p), norm, norm_len)) {
+    for (const char *p = KIRA_ACL_RESIDUAL_EXACT; *p != '\0'; ) {
+        size_t plen = strlen(p);
+        if (kira_acl_is_ancestor(p, plen, norm, norm_len)) {
             return true;
         }
+        p += plen + 1U;
     }
-    for (const char *p = KIRA_ACL_RESIDUAL_SUBSTR; *p != '\0'; p += strlen(p) + 1U) {
-        if (kira_acl_contains_ci(norm, p)) {
+    for (const char *p = KIRA_ACL_RESIDUAL_SUBSTR; *p != '\0'; ) {
+        size_t plen = strlen(p);
+        if (kira_acl_contains_ci_n(norm, norm_len, p, plen)) {
             return true;
         }
+        p += plen + 1U;
     }
     /* OpenSSH temp agent pattern: /tmp/ssh-XXXXXX/agent.<pid> */
-    return kira_acl_contains_ci(norm, "/ssh-") && kira_acl_contains_ci(norm, "/agent.");
+    return kira_acl_contains_ci_n(norm, norm_len, "/ssh-", 5U) &&
+           kira_acl_contains_ci_n(norm, norm_len, "/agent.", 7U);
 }
 
 /* Walk every path prefix component with lstat() to detect symlinks. */
@@ -104,11 +128,12 @@ static bool kira_acl_path_has_symlink(const char *norm, size_t norm_len) {
     if (norm_len == 0U || norm_len >= sizeof(probe)) {
         return true;
     }
+    memcpy(probe, norm, norm_len + 1U);
     for (size_t i = 1U; i <= norm_len; ++i) {
-        if (i != norm_len && norm[i] != '/') {
+        if (i != norm_len && probe[i] != '/') {
             continue;
         }
-        memcpy(probe, norm, i);
+        char saved = probe[i];
         probe[i] = '\0';
 
         struct stat st;
@@ -122,6 +147,7 @@ static bool kira_acl_path_has_symlink(const char *norm, size_t norm_len) {
             }
             return true;
         }
+        probe[i] = saved;
     }
     return false;
 }
@@ -311,10 +337,13 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
             !kira_acl_cap_mask_valid(ace->cap_mask)) {
             return KIRA_ACL_DECISION_DENY_INVALID;
         }
+        uint32_t ace_caps = ace->cap_mask & KIRA_ACL_CAP_ALL;
+        if (out_granted == NULL && (ace_caps & desired_mask) == 0U) {
+            continue;
+        }
         if (!kira_acl_token_matches_ace(tok, ace)) {
             continue;
         }
-        uint32_t ace_caps = ace->cap_mask & KIRA_ACL_CAP_ALL;
         if (ace->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
             denied |= ace_caps;
         } else {
@@ -461,12 +490,12 @@ kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
 static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_t *tok,
                                                            const char *norm,
                                                            size_t norm_len) {
-    if (kira_acl_contains_ci(norm, "/cfprefsd")) {
+    if (kira_acl_contains_ci_n(norm, norm_len, "/cfprefsd", 9U)) {
         return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
     }
 
     static const char PREF_DIRS[] = "/run/kira/prefs/\0/var/run/kira/prefs/\0";
-    for (const char *dir = PREF_DIRS; *dir != '\0'; dir += strlen(dir) + 1U) {
+    for (const char *dir = PREF_DIRS; *dir != '\0'; ) {
         size_t dlen = strlen(dir);
         if (norm_len > dlen && memcmp(norm, dir, dlen) == 0) {
             const char *rest = norm + dlen;
@@ -484,6 +513,7 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
             }
             return KIRA_ACL_DECISION_ALLOW;
         }
+        dir += dlen + 1U;
     }
     return KIRA_ACL_DECISION_ALLOW;
 }

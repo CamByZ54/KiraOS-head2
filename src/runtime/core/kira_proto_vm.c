@@ -145,6 +145,7 @@ kira_pvm_err_t kira_pvm_map(kira_proto_vm_t *vm,
 
     uint64_t new_end = base + size;
     int32_t free_slot = -1;
+    uint32_t seen_active = 0u;
 
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         const kira_pvm_vad_t *r = &vm->regions[i];
@@ -159,8 +160,15 @@ kira_pvm_err_t kira_pvm_map(kira_proto_vm_t *vm,
                 }
                 return KIRA_PVM_ERR_OVERLAP;
             }
+            seen_active++;
+            if (free_slot >= 0 && seen_active >= vm->active_regions) {
+                break;
+            }
         } else if (free_slot < 0) {
             free_slot = (int32_t)i;
+            if (seen_active >= vm->active_regions) {
+                break;
+            }
         }
     }
 
@@ -218,9 +226,17 @@ kira_pvm_err_t kira_pvm_unmap(kira_proto_vm_t *vm, uint64_t base) {
     if (vm == NULL || base == 0u) {
         return KIRA_PVM_ERR_INVALID;
     }
+    if (vm->active_regions == 0u) {
+        return KIRA_PVM_ERR_NOT_FOUND;
+    }
+    uint32_t seen_active = 0u;
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         kira_pvm_vad_t *r = &vm->regions[i];
-        if (r->active && r->base == base) {
+        if (!r->active) {
+            continue;
+        }
+        seen_active++;
+        if (r->base == base) {
             if ((r->flags & KIRA_PVM_FLAG_SEALED) != 0u) {
                 return KIRA_PVM_ERR_SEALED;
             }
@@ -238,6 +254,9 @@ kira_pvm_err_t kira_pvm_unmap(kira_proto_vm_t *vm, uint64_t base) {
             }
             memset(r, 0, sizeof(*r));
             return KIRA_PVM_OK;
+        }
+        if (seen_active >= vm->active_regions) {
+            break;
         }
     }
     return KIRA_PVM_ERR_NOT_FOUND;
@@ -262,14 +281,25 @@ kira_pvm_err_t kira_pvm_mprotect(kira_proto_vm_t *vm, uint64_t base, uint32_t ne
         }
         return KIRA_PVM_ERR_WX_VIOLATION;
     }
+    if (vm->active_regions == 0u) {
+        return KIRA_PVM_ERR_NOT_FOUND;
+    }
+    uint32_t seen_active = 0u;
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         kira_pvm_vad_t *r = &vm->regions[i];
-        if (r->active && r->base == base) {
+        if (!r->active) {
+            continue;
+        }
+        seen_active++;
+        if (r->base == base) {
             if ((r->flags & KIRA_PVM_FLAG_SEALED) != 0u) {
                 return KIRA_PVM_ERR_SEALED;
             }
             r->prot = new_prot;
             return KIRA_PVM_OK;
+        }
+        if (seen_active >= vm->active_regions) {
+            break;
         }
     }
     return KIRA_PVM_ERR_NOT_FOUND;
@@ -284,14 +314,22 @@ kira_pvm_err_t kira_pvm_mprotect(kira_proto_vm_t *vm, uint64_t base, uint32_t ne
  *   effects:    none (read-only).
  */
 const kira_pvm_vad_t *kira_pvm_find(const kira_proto_vm_t *vm, uint64_t addr) {
-    if (vm == NULL || addr == 0u) {
+    if (vm == NULL || addr == 0u || vm->active_regions == 0u) {
         return NULL;
     }
+    uint32_t seen_active = 0u;
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         const kira_pvm_vad_t *r = &vm->regions[i];
-        if (r->active && r->size > 0u && r->base <= UINT64_MAX - r->size &&
+        if (!r->active) {
+            continue;
+        }
+        seen_active++;
+        if (r->size > 0u && r->base <= UINT64_MAX - r->size &&
             addr >= r->base && (addr - r->base) < r->size) {
             return r;
+        }
+        if (seen_active >= vm->active_regions) {
+            break;
         }
     }
     return NULL;
@@ -315,10 +353,21 @@ kira_pvm_err_t kira_pvm_cow_fault(kira_proto_vm_t *vm,
         return KIRA_PVM_ERR_INVALID;
     }
 
+    if (vm->active_regions == 0u) {
+        return KIRA_PVM_ERR_NOT_FOUND;
+    }
+    uint32_t seen_active = 0u;
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         kira_pvm_vad_t *r = &vm->regions[i];
-        if (!r->active || r->size == 0u || r->base > UINT64_MAX - r->size ||
+        if (!r->active) {
+            continue;
+        }
+        seen_active++;
+        if (r->size == 0u || r->base > UINT64_MAX - r->size ||
             fault_addr < r->base || (fault_addr - r->base) >= r->size) {
+            if (seen_active >= vm->active_regions) {
+                break;
+            }
             continue;
         }
         if ((r->flags & KIRA_PVM_FLAG_COW) == 0u || (r->prot & KIRA_PVM_PROT_WRITE) == 0u) {
@@ -404,14 +453,22 @@ kira_pvm_err_t kira_pvm_recommend_hints(const kira_proto_vm_t *vm,
     }
 
     *out_count = 0u;
-    if (band == KIRA_PVM_PRESSURE_NORMAL) {
+    if (band == KIRA_PVM_PRESSURE_NORMAL || vm->active_regions == 0u) {
         return KIRA_PVM_OK;
     }
 
     size_t emitted = 0u;
+    uint32_t seen_active = 0u;
     for (uint32_t i = 0u; i < KIRA_PVM_MAX_REGIONS; ++i) {
         const kira_pvm_vad_t *r = &vm->regions[i];
-        if (!r->active || (r->flags & KIRA_PVM_FLAG_PINNED) != 0u) {
+        if (!r->active) {
+            continue;
+        }
+        seen_active++;
+        if ((r->flags & KIRA_PVM_FLAG_PINNED) != 0u) {
+            if (seen_active >= vm->active_regions) {
+                break;
+            }
             continue;
         }
 
@@ -448,6 +505,9 @@ kira_pvm_err_t kira_pvm_recommend_hints(const kira_proto_vm_t *vm,
                 out_hints[emitted].advice            = advice;
             }
             emitted++;
+        }
+        if (seen_active >= vm->active_regions) {
+            break;
         }
     }
 

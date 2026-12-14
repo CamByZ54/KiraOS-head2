@@ -127,12 +127,18 @@ static bool cmp_is_valid(const kira_seccomp_arg_cmp_t *cmp) {
  *   terminates: always (O(min(strlen(a), strlen(b))))
  *   effects:    none (pure)
  */
+static inline unsigned char ascii_tolower(unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
+               ? (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'))
+               : c;
+}
+
 static bool ascii_ieq(const char *a, const char *b) {
     if (a == NULL || b == NULL) {
         return false;
     }
     while (*a != '\0' && *b != '\0') {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+        if (ascii_tolower((unsigned char)*a) != ascii_tolower((unsigned char)*b)) {
             return false;
         }
         a++;
@@ -154,7 +160,7 @@ static bool ascii_ieq_n(const char *a, size_t a_len, const char *b) {
         return false;
     }
     while (i < a_len && b[i] != '\0') {
-        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) {
+        if (ascii_tolower((unsigned char)a[i]) != ascii_tolower((unsigned char)b[i])) {
             return false;
         }
         i++;
@@ -167,8 +173,8 @@ static bool ascii_ieq_n(const char *a, size_t a_len, const char *b) {
  * ------------------------------------------------------------------------- */
 
 typedef struct {
-    const char *name;
-    int32_t     nr;
+    char    name[16];
+    int32_t nr;
 } syscall_entry_t;
 
 static const syscall_entry_t k_x86_64_syscalls[] = {
@@ -239,11 +245,11 @@ static const syscall_entry_t k_x86_64_syscalls[] = {
     { "unlink",         87 },
     { "readlink",       89 },
     { "chmod",          90 },
+    { "ptrace",        101 },
     { "getuid",        102 },
     { "getgid",        104 },
     { "geteuid",       107 },
     { "getegid",       108 },
-    { "ptrace",        101 },
     { "prctl",         157 },
     { "arch_prctl",    158 },
     { "mount",         165 },
@@ -307,10 +313,21 @@ int32_t kira_seccomp_syscall_nr_x86_64(const char *name) {
  *   effects:    none (pure)
  */
 const char *kira_seccomp_syscall_name_x86_64(int32_t nr) {
-    const size_t count = sizeof(k_x86_64_syscalls) / sizeof(k_x86_64_syscalls[0]);
-    for (size_t i = 0U; i < count; ++i) {
-        if (k_x86_64_syscalls[i].nr == nr) {
-            return k_x86_64_syscalls[i].name;
+    if (nr < 0) {
+        return NULL;
+    }
+    size_t lo = 0U;
+    size_t hi = sizeof(k_x86_64_syscalls) / sizeof(k_x86_64_syscalls[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2U;
+        int32_t mid_nr = k_x86_64_syscalls[mid].nr;
+        if (mid_nr == nr) {
+            return k_x86_64_syscalls[mid].name;
+        }
+        if (mid_nr < nr) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
         }
     }
     return NULL;
@@ -571,6 +588,87 @@ static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
  *   terminates: always (O(strlen(text)))
  *   effects:    writes *policy on success or *err_line_out on parse/rule error
  */
+static int parse_policy_line(const char *line_start,
+                             size_t line_len,
+                             bool *has_tokens,
+                             uint32_t *arch_io,
+                             kira_seccomp_action_t *default_io,
+                             kira_seccomp_action_t *arch_act_io,
+                             bool *is_rule_out,
+                             int32_t *nr_out,
+                             kira_seccomp_action_t *rule_act_out) {
+    char buf[256];
+    *has_tokens = false;
+    *is_rule_out = false;
+    if (line_len >= sizeof(buf)) {
+        return KIRA_SECCOMP_ERR_PARSE;
+    }
+    memcpy(buf, line_start, line_len);
+    buf[line_len] = '\0';
+
+    char *hash = strchr(buf, '#');
+    if (hash != NULL) {
+        *hash = '\0';
+    }
+
+    char *toks[3] = { NULL, NULL, NULL };
+    size_t ntok = 0U;
+    char *cur = buf;
+    while (*cur != '\0') {
+        while (*cur != '\0' && isspace((unsigned char)*cur)) {
+            cur++;
+        }
+        if (*cur == '\0') {
+            break;
+        }
+        if (ntok >= 3U) {
+            return KIRA_SECCOMP_ERR_PARSE;
+        }
+        toks[ntok++] = cur;
+        while (*cur != '\0' && !isspace((unsigned char)*cur)) {
+            cur++;
+        }
+        if (*cur != '\0') {
+            *cur++ = '\0';
+        }
+    }
+
+    if (ntok == 0U) {
+        return KIRA_SECCOMP_OK;
+    }
+    if (ntok != 2U) {
+        return KIRA_SECCOMP_ERR_PARSE;
+    }
+    *has_tokens = true;
+
+    if (ascii_ieq(toks[0], "arch")) {
+        if (ascii_ieq(toks[1], "x86_64") || ascii_ieq(toks[1], "AUDIT_ARCH_X86_64")) {
+            *arch_io = (uint32_t)AUDIT_ARCH_X86_64;
+        } else {
+            uint32_t custom_arch = 0U;
+            if (!parse_u32_token(toks[1], &custom_arch) || custom_arch == 0U) {
+                return KIRA_SECCOMP_ERR_PARSE;
+            }
+            *arch_io = custom_arch;
+        }
+    } else if (ascii_ieq(toks[0], "default")) {
+        if (!parse_action_token(toks[1], default_io)) {
+            return KIRA_SECCOMP_ERR_PARSE;
+        }
+    } else if (ascii_ieq(toks[0], "arch_action")) {
+        if (!parse_action_token(toks[1], arch_act_io)) {
+            return KIRA_SECCOMP_ERR_PARSE;
+        }
+    } else {
+        if (!parse_action_token(toks[0], rule_act_out) ||
+            !parse_syscall_token(toks[1], nr_out)) {
+            return KIRA_SECCOMP_ERR_PARSE;
+        }
+        *is_rule_out = true;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
 int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
                               const char *text,
                               size_t *err_line_out) {
@@ -578,15 +676,15 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
         return KIRA_SECCOMP_ERR_ARGS;
     }
 
-    kira_seccomp_policy_t tmp;
-    int rc = kira_seccomp_policy_init(&tmp, (uint32_t)AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL());
-    if (rc != KIRA_SECCOMP_OK) {
-        return rc;
-    }
+    uint32_t parsed_arch = (uint32_t)AUDIT_ARCH_X86_64;
+    kira_seccomp_action_t parsed_default = KIRA_SECCOMP_KILL();
+    kira_seccomp_action_t parsed_arch_act = KIRA_SECCOMP_KILL();
+    int32_t seen_nrs[KIRA_SECCOMP_MAX_RULES];
+    size_t rule_count = 0U;
 
+    /* Pass 1: validate syntax, capacity, and uniqueness on minimal stack */
     const char *p = text;
     size_t line_no = 0U;
-
     while (*p != '\0') {
         line_no++;
         const char *line_start = p;
@@ -598,109 +696,80 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
             p++;
         }
 
-        /* Copy line into local buffer, stripping comments and trailing whitespace */
-        char buf[256];
-        if (line_len >= sizeof(buf)) {
+        bool has_tokens = false;
+        bool is_rule = false;
+        int32_t nr = -1;
+        kira_seccomp_action_t rule_act = KIRA_SECCOMP_KILL();
+        int rc = parse_policy_line(line_start, line_len, &has_tokens,
+                                   &parsed_arch, &parsed_default, &parsed_arch_act,
+                                   &is_rule, &nr, &rule_act);
+        if (rc != KIRA_SECCOMP_OK) {
             if (err_line_out != NULL) {
                 *err_line_out = line_no;
             }
-            return KIRA_SECCOMP_ERR_PARSE;
+            return rc;
         }
-        memcpy(buf, line_start, line_len);
-        buf[line_len] = '\0';
-
-        char *hash = strchr(buf, '#');
-        if (hash != NULL) {
-            *hash = '\0';
-        }
-
-        /* Tokenize up to 3 whitespace-separated tokens */
-        char *toks[3] = { NULL, NULL, NULL };
-        size_t ntok = 0U;
-        char *cur = buf;
-        while (*cur != '\0') {
-            while (*cur != '\0' && isspace((unsigned char)*cur)) {
-                cur++;
-            }
-            if (*cur == '\0') {
-                break;
-            }
-            if (ntok >= 3U) {
+        if (has_tokens && is_rule) {
+            if (nr < 0) {
                 if (err_line_out != NULL) {
                     *err_line_out = line_no;
                 }
-                return KIRA_SECCOMP_ERR_PARSE;
+                return KIRA_SECCOMP_ERR_INVALID_SYSCALL;
             }
-            toks[ntok++] = cur;
-            while (*cur != '\0' && !isspace((unsigned char)*cur)) {
-                cur++;
+            if (rule_count >= KIRA_SECCOMP_MAX_RULES) {
+                if (err_line_out != NULL) {
+                    *err_line_out = line_no;
+                }
+                return KIRA_SECCOMP_ERR_FULL;
             }
-            if (*cur != '\0') {
-                *cur++ = '\0';
-            }
-        }
-
-        if (ntok == 0U) {
-            continue;
-        }
-        if (ntok != 2U) {
-            if (err_line_out != NULL) {
-                *err_line_out = line_no;
-            }
-            return KIRA_SECCOMP_ERR_PARSE;
-        }
-
-        if (ascii_ieq(toks[0], "arch")) {
-            if (ascii_ieq(toks[1], "x86_64") || ascii_ieq(toks[1], "AUDIT_ARCH_X86_64")) {
-                tmp.arch = (uint32_t)AUDIT_ARCH_X86_64;
-            } else {
-                uint32_t custom_arch = 0U;
-                if (!parse_u32_token(toks[1], &custom_arch) || custom_arch == 0U) {
+            for (size_t i = 0U; i < rule_count; ++i) {
+                if (seen_nrs[i] == nr) {
                     if (err_line_out != NULL) {
                         *err_line_out = line_no;
                     }
-                    return KIRA_SECCOMP_ERR_PARSE;
+                    return KIRA_SECCOMP_ERR_DUPLICATE;
                 }
-                tmp.arch = custom_arch;
             }
-        } else if (ascii_ieq(toks[0], "default")) {
-            kira_seccomp_action_t act;
-            if (!parse_action_token(toks[1], &act)) {
-                if (err_line_out != NULL) {
-                    *err_line_out = line_no;
-                }
-                return KIRA_SECCOMP_ERR_PARSE;
-            }
-            tmp.default_action = act;
-        } else if (ascii_ieq(toks[0], "arch_action")) {
-            kira_seccomp_action_t act;
-            if (!parse_action_token(toks[1], &act)) {
-                if (err_line_out != NULL) {
-                    *err_line_out = line_no;
-                }
-                return KIRA_SECCOMP_ERR_PARSE;
-            }
-            tmp.arch_mismatch_action = act;
-        } else {
-            kira_seccomp_action_t act;
-            int32_t nr = -1;
-            if (!parse_action_token(toks[0], &act) || !parse_syscall_token(toks[1], &nr)) {
-                if (err_line_out != NULL) {
-                    *err_line_out = line_no;
-                }
-                return KIRA_SECCOMP_ERR_PARSE;
-            }
-            rc = kira_seccomp_policy_add_rule(&tmp, nr, act);
-            if (rc != KIRA_SECCOMP_OK) {
-                if (err_line_out != NULL) {
-                    *err_line_out = line_no;
-                }
-                return rc;
-            }
+            seen_nrs[rule_count++] = nr;
         }
     }
 
-    *policy = tmp;
+    /* Pass 2: initialize and populate caller-owned policy atomically */
+    int irc = kira_seccomp_policy_init(policy, parsed_arch, parsed_default);
+    if (irc != KIRA_SECCOMP_OK) {
+        return irc;
+    }
+    policy->arch_mismatch_action = parsed_arch_act;
+
+    p = text;
+    while (*p != '\0') {
+        const char *line_start = p;
+        while (*p != '\0' && *p != '\n') {
+            p++;
+        }
+        size_t line_len = (size_t)(p - line_start);
+        if (*p == '\n') {
+            p++;
+        }
+
+        bool has_tokens = false;
+        bool is_rule = false;
+        int32_t nr = -1;
+        kira_seccomp_action_t rule_act = KIRA_SECCOMP_KILL();
+        uint32_t dummy_arch = parsed_arch;
+        kira_seccomp_action_t dummy_def = parsed_default;
+        kira_seccomp_action_t dummy_aa = parsed_arch_act;
+        (void)parse_policy_line(line_start, line_len, &has_tokens,
+                                &dummy_arch, &dummy_def, &dummy_aa,
+                                &is_rule, &nr, &rule_act);
+        if (has_tokens && is_rule) {
+            kira_seccomp_rule_t *r = &policy->rules[policy->rule_count++];
+            r->syscall_nr = nr;
+            r->action = rule_act;
+            r->cmp_count = 0U;
+        }
+    }
+
     return KIRA_SECCOMP_OK;
 }
 
@@ -1126,7 +1195,7 @@ int kira_seccomp_eval(const struct sock_filter *insns,
     uint32_t A = 0U;
     uint32_t X = 0U;
     uint32_t M[BPF_MEMWORDS];
-    memset(M, 0, sizeof(M));
+    bool mem_inited = false;
 
     const uint8_t *raw = (const uint8_t *)data;
     size_t pc = 0U;
@@ -1161,6 +1230,10 @@ int kira_seccomp_eval(const struct sock_filter *insns,
                 if (k >= BPF_MEMWORDS) {
                     return KIRA_SECCOMP_ERR_EVAL;
                 }
+                if (!mem_inited) {
+                    memset(M, 0, sizeof(M));
+                    mem_inited = true;
+                }
                 A = M[k];
                 pc++;
                 break;
@@ -1176,6 +1249,10 @@ int kira_seccomp_eval(const struct sock_filter *insns,
                 if (k >= BPF_MEMWORDS) {
                     return KIRA_SECCOMP_ERR_EVAL;
                 }
+                if (!mem_inited) {
+                    memset(M, 0, sizeof(M));
+                    mem_inited = true;
+                }
                 X = M[k];
                 pc++;
                 break;
@@ -1185,12 +1262,20 @@ int kira_seccomp_eval(const struct sock_filter *insns,
                 if (k >= BPF_MEMWORDS) {
                     return KIRA_SECCOMP_ERR_EVAL;
                 }
+                if (!mem_inited) {
+                    memset(M, 0, sizeof(M));
+                    mem_inited = true;
+                }
                 M[k] = A;
                 pc++;
                 break;
             case BPF_STX:
                 if (k >= BPF_MEMWORDS) {
                     return KIRA_SECCOMP_ERR_EVAL;
+                }
+                if (!mem_inited) {
+                    memset(M, 0, sizeof(M));
+                    mem_inited = true;
                 }
                 M[k] = X;
                 pc++;

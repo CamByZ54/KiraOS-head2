@@ -48,22 +48,22 @@ struct kira_vkmem_block {
     struct kira_vkmem_block *hash_next;
 };
 
-static bool kira_vkmem_is_power_of_two(uint64_t value) {
+static inline bool kira_vkmem_is_power_of_two(uint64_t value) {
     return (value != 0u) && ((value & (value - 1u)) == 0u);
 }
 
-static bool kira_vkmem_valid_type(kira_vkmem_suballoc_type_t type) {
+static inline bool kira_vkmem_valid_type(kira_vkmem_suballoc_type_t type) {
     return (type == KIRA_VKMEM_TYPE_BUFFER) || (type == KIRA_VKMEM_TYPE_IMAGE);
 }
 
-static bool kira_vkmem_types_conflict(
+static inline bool kira_vkmem_types_conflict(
     kira_vkmem_suballoc_type_t a,
     kira_vkmem_suballoc_type_t b) {
     return a != b;
 }
 
 /* Portable ISO C11 O(1) count-trailing-zeros for non-zero uint32_t */
-static uint32_t kira_vkmem_ctz32(uint32_t x) {
+static inline uint32_t kira_vkmem_ctz32(uint32_t x) {
     uint32_t n = 0u;
     if ((x & 0x0000FFFFu) == 0u) { n += 16u; x >>= 16u; }
     if ((x & 0x000000FFu) == 0u) { n += 8u;  x >>= 8u;  }
@@ -74,7 +74,7 @@ static uint32_t kira_vkmem_ctz32(uint32_t x) {
 }
 
 /* Portable ISO C11 O(1) floor(log2(x)) for non-zero uint64_t */
-static uint32_t kira_vkmem_msb64(uint64_t x) {
+static inline uint32_t kira_vkmem_msb64(uint64_t x) {
     uint32_t r = 0u;
     if (x >= (UINT64_C(1) << 32)) { x >>= 32; r += 32u; }
     if (x >= (UINT64_C(1) << 16)) { x >>= 16; r += 16u; }
@@ -85,7 +85,7 @@ static uint32_t kira_vkmem_msb64(uint64_t x) {
     return r;
 }
 
-static uint32_t kira_vkmem_size_to_bucket(uint64_t sz) {
+static inline uint32_t kira_vkmem_size_to_bucket(uint64_t sz) {
     if (sz <= 1u) {
         return 0u;
     }
@@ -94,7 +94,7 @@ static uint32_t kira_vkmem_size_to_bucket(uint64_t sz) {
 }
 
 /* Ceil(log2(sz)) clamped to [0, KIRA_VKMEM_BUDDY_ORDERS - 1] for sz <= 64 KiB */
-static uint32_t kira_vkmem_size_to_order_ceil(uint64_t sz) {
+static inline uint32_t kira_vkmem_size_to_order_ceil(uint64_t sz) {
     if (sz <= 1u) {
         return 0u;
     }
@@ -320,7 +320,7 @@ static void kira_vkmem_bucket_remove(
 
 /* ---- O(1) alloc_id Intrusive Hash Table ---- */
 
-static size_t kira_vkmem_hash_slot(uint64_t alloc_id, size_t cap) {
+static inline size_t kira_vkmem_hash_slot(uint64_t alloc_id, size_t cap) {
     uint64_t h = alloc_id * UINT64_C(0x9E3779B97F4A7C15);
     h ^= h >> 30u;
     h *= UINT64_C(0xBF58476D1CE4E5B9);
@@ -590,18 +590,49 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
 
-    kira_vkmem_block_t *initial = kira_vkmem_block_alloc(pool);
-    if (initial == NULL) {
-        return KIRA_VKMEM_ERR_HOST_OOM;
-    }
-
-    kira_vkmem_block_t *curr = pool->head;
-    while (curr != NULL) {
-        kira_vkmem_block_t *next = curr->next;
-        if (curr != initial) {
-            kira_vkmem_block_free(pool, curr);
+    kira_vkmem_block_t *initial = NULL;
+    if (pool->arenas != NULL && pool->arenas->buf.ptr != NULL && pool->arenas->capacity > 0u) {
+        /* Free any heap-allocated fallback blocks */
+        kira_vkmem_block_t *curr = pool->head;
+        while (curr != NULL) {
+            kira_vkmem_block_t *next = curr->next;
+            if (!curr->from_arena) {
+                free(curr);
+            }
+            curr = next;
         }
-        curr = next;
+        /* Release secondary 2 MiB metadata arenas and MADV_DONTNEED-trim the primary arena */
+        kira_vkmem_arena_t *extra = pool->arenas->next;
+        while (extra != NULL) {
+            kira_vkmem_arena_t *next_extra = extra->next;
+            kira_huge_free(&extra->buf);
+            free(extra);
+            extra = next_extra;
+        }
+        pool->arenas->next = NULL;
+        pool->arena_count = 1u;
+        pool->node_free_list = NULL;
+        if (pool->arenas->buf.mapped_len > 0u) {
+            (void)kira_huge_dontneed(pool->arenas->buf.ptr, pool->arenas->buf.mapped_len);
+        }
+        pool->arenas->used = 1u;
+        initial = &((kira_vkmem_block_t *)pool->arenas->buf.ptr)[0];
+        memset(initial, 0, sizeof(*initial));
+        initial->from_arena = true;
+    } else {
+        initial = kira_vkmem_block_alloc(pool);
+        if (initial == NULL) {
+            return KIRA_VKMEM_ERR_HOST_OOM;
+        }
+
+        kira_vkmem_block_t *curr = pool->head;
+        while (curr != NULL) {
+            kira_vkmem_block_t *next = curr->next;
+            if (curr != initial) {
+                kira_vkmem_block_free(pool, curr);
+            }
+            curr = next;
+        }
     }
 
     memset(pool->free_buckets, 0, sizeof(pool->free_buckets));

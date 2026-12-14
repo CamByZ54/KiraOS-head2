@@ -493,8 +493,10 @@ int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname)
     if (!graph || !soname || soname[0] == '\0') {
         return -1;
     }
+    char first_ch = soname[0];
     for (size_t i = 0; i < graph->dso_count; i++) {
-        if (strcmp(graph->dsos[i].soname, soname) == 0) {
+        if (graph->dsos[i].soname[0] == first_ch &&
+            strcmp(graph->dsos[i].soname, soname) == 0) {
             return (int)i;
         }
     }
@@ -641,7 +643,65 @@ int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
 #define KIRA_LDSO_COLOR_GRAY  1U
 #define KIRA_LDSO_COLOR_BLACK 2U
 
+/* Stack-local O(1) SONAME -> DSO index hash map (KIRA_LDSO_MAX_DSOS == 64) */
+#define KIRA_LDSO_HASH_CAP 128U
+
+typedef struct {
+    uint32_t hashes[KIRA_LDSO_HASH_CAP];
+    int8_t   slots[KIRA_LDSO_HASH_CAP];
+} kira_ldso_dso_map_t;
+
+static uint32_t kira_ldso_soname_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint32_t)(*p);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static void kira_ldso_dso_map_build(const kira_ldso_graph_t *graph,
+                                    kira_ldso_dso_map_t *map) {
+    memset(map->slots, -1, sizeof(map->slots));
+    size_t count = graph->dso_count;
+    if (count > KIRA_LDSO_MAX_DSOS) {
+        count = KIRA_LDSO_MAX_DSOS;
+    }
+    for (size_t i = 0; i < count; i++) {
+        uint32_t h = kira_ldso_soname_hash(graph->dsos[i].soname);
+        size_t pos = (size_t)(h & (KIRA_LDSO_HASH_CAP - 1U));
+        while (map->slots[pos] >= 0) {
+            pos = (pos + 1U) & (KIRA_LDSO_HASH_CAP - 1U);
+        }
+        map->hashes[pos] = h;
+        map->slots[pos] = (int8_t)i;
+    }
+}
+
+static int kira_ldso_dso_map_find(const kira_ldso_graph_t *graph,
+                                  const kira_ldso_dso_map_t *map,
+                                  const char *soname) {
+    if (!soname || soname[0] == '\0') {
+        return -1;
+    }
+    uint32_t h = kira_ldso_soname_hash(soname);
+    size_t pos = (size_t)(h & (KIRA_LDSO_HASH_CAP - 1U));
+    for (size_t probe = 0; probe < KIRA_LDSO_HASH_CAP; probe++) {
+        int8_t idx = map->slots[pos];
+        if (idx < 0) {
+            return -1;
+        }
+        if (map->hashes[pos] == h &&
+            strcmp(graph->dsos[idx].soname, soname) == 0) {
+            return (int)idx;
+        }
+        pos = (pos + 1U) & (KIRA_LDSO_HASH_CAP - 1U);
+    }
+    return -1;
+}
+
 static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
+                                     const kira_ldso_dso_map_t *dso_map,
                                      int u,
                                      uint8_t *color,
                                      int *stack,
@@ -654,7 +714,7 @@ static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
 
     const kira_ldso_dso_t *dso = &graph->dsos[u];
     for (size_t k = 0; k < dso->needed_count; k++) {
-        int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+        int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
         if (v < 0) {
             continue;
         }
@@ -677,7 +737,7 @@ static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
             return true;
         }
         if (color[v] == KIRA_LDSO_COLOR_WHITE) {
-            if (kira_ldso_dfs_find_cycle(graph, v, color, stack, stack_len,
+            if (kira_ldso_dfs_find_cycle(graph, dso_map, v, color, stack, stack_len,
                                          out_cycle_nodes, max_cycle_nodes,
                                          out_cycle_len)) {
                 return true;
@@ -711,13 +771,16 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
         return false;
     }
 
+    kira_ldso_dso_map_t dso_map;
+    kira_ldso_dso_map_build(graph, &dso_map);
+
     uint8_t color[KIRA_LDSO_MAX_DSOS];
     int stack[KIRA_LDSO_MAX_DSOS];
     size_t stack_len = 0;
     memset(color, 0, sizeof(color));
 
     if (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count) {
-        if (kira_ldso_dfs_find_cycle(graph, graph->root_index, color, stack, &stack_len,
+        if (kira_ldso_dfs_find_cycle(graph, &dso_map, graph->root_index, color, stack, &stack_len,
                                      out_cycle_nodes, max_cycle_nodes, out_cycle_len)) {
             return true;
         }
@@ -725,7 +788,7 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
 
     for (size_t i = 0; i < graph->dso_count; i++) {
         if (color[i] == KIRA_LDSO_COLOR_WHITE) {
-            if (kira_ldso_dfs_find_cycle(graph, (int)i, color, stack, &stack_len,
+            if (kira_ldso_dfs_find_cycle(graph, &dso_map, (int)i, color, stack, &stack_len,
                                          out_cycle_nodes, max_cycle_nodes, out_cycle_len)) {
                 return true;
             }
@@ -736,6 +799,7 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
 }
 
 static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
+                               const kira_ldso_dso_map_t *dso_map,
                                int start_idx,
                                bool *visited,
                                int *out_order,
@@ -753,7 +817,7 @@ static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
 
         const kira_ldso_dso_t *dso = &graph->dsos[u];
         for (size_t k = 0; k < dso->needed_count; k++) {
-            int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+            int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
             if (v >= 0 && !visited[v]) {
                 visited[v] = true;
                 queue[tail++] = v;
@@ -787,17 +851,20 @@ int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
         return KIRA_LDSO_OK;
     }
 
+    kira_ldso_dso_map_t dso_map;
+    kira_ldso_dso_map_build(graph, &dso_map);
+
     bool visited[KIRA_LDSO_MAX_DSOS];
     memset(visited, 0, sizeof(visited));
 
     int start = (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count)
                 ? graph->root_index
                 : 0;
-    kira_ldso_bfs_from(graph, start, visited, out_order, out_count);
+    kira_ldso_bfs_from(graph, &dso_map, start, visited, out_order, out_count);
 
     for (size_t i = 0; i < graph->dso_count; i++) {
         if (!visited[i]) {
-            kira_ldso_bfs_from(graph, (int)i, visited, out_order, out_count);
+            kira_ldso_bfs_from(graph, &dso_map, (int)i, visited, out_order, out_count);
         }
     }
 
@@ -805,6 +872,7 @@ int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
 }
 
 static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
+                                   const kira_ldso_dso_map_t *dso_map,
                                    int u,
                                    uint8_t *color,
                                    int *out_order,
@@ -813,7 +881,7 @@ static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
 
     const kira_ldso_dso_t *dso = &graph->dsos[u];
     for (size_t k = 0; k < dso->needed_count; k++) {
-        int v = kira_ldso_graph_find_dso(graph, dso->needed[k]);
+        int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
         if (v < 0) {
             return KIRA_LDSO_ERR_MISSING_DEP;
         }
@@ -821,7 +889,7 @@ static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
             return KIRA_LDSO_ERR_CYCLE;
         }
         if (color[v] == KIRA_LDSO_COLOR_WHITE) {
-            int rc = kira_ldso_dfs_postorder(graph, v, color, out_order, out_count);
+            int rc = kira_ldso_dfs_postorder(graph, dso_map, v, color, out_order, out_count);
             if (rc != KIRA_LDSO_OK) {
                 return rc;
             }
@@ -859,6 +927,9 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
         return KIRA_LDSO_OK;
     }
 
+    kira_ldso_dso_map_t dso_map;
+    kira_ldso_dso_map_build(graph, &dso_map);
+
     uint8_t color[KIRA_LDSO_MAX_DSOS];
     memset(color, 0, sizeof(color));
 
@@ -867,7 +938,7 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
                : 0;
 
     /* Visit non-root components first if disconnected, then root last so root finishes last */
-    int rc = kira_ldso_dfs_postorder(graph, root, color, out_order, out_count);
+    int rc = kira_ldso_dfs_postorder(graph, &dso_map, root, color, out_order, out_count);
     if (rc != KIRA_LDSO_OK) {
         *out_count = 0;
         return rc;
@@ -875,7 +946,7 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
 
     for (size_t i = 0; i < graph->dso_count; i++) {
         if (color[i] == KIRA_LDSO_COLOR_WHITE) {
-            rc = kira_ldso_dfs_postorder(graph, (int)i, color, out_order, out_count);
+            rc = kira_ldso_dfs_postorder(graph, &dso_map, (int)i, color, out_order, out_count);
             if (rc != KIRA_LDSO_OK) {
                 *out_count = 0;
                 return rc;
@@ -913,15 +984,36 @@ int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+static void kira_ldso_fill_sym_result(const kira_ldso_dso_t *dso,
+                                      const kira_ldso_symbol_t *sym,
+                                      int dso_idx,
+                                      size_t bfs_rank,
+                                      kira_ldso_sym_result_t *out_res) {
+    memset(out_res, 0, sizeof(*out_res));
+    out_res->dso_index = dso_idx;
+    out_res->bfs_rank = bfs_rank;
+    (void)kira_ldso_copy_str(out_res->soname, sizeof(out_res->soname), dso->soname);
+    (void)kira_ldso_copy_str(out_res->symbol_name, sizeof(out_res->symbol_name), sym->name);
+    out_res->sym_value = sym->value;
+    out_res->resolved_addr = dso->base_addr + sym->value;
+    out_res->size = sym->size;
+    out_res->bind = sym->bind;
+}
+
 static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
                                               const int *bfs_order,
                                               size_t bfs_count,
                                               size_t start_rank,
                                               const char *sym_name,
                                               kira_ldso_sym_result_t *out_res) {
+    size_t sym_len = strlen(sym_name);
+    if (sym_len >= KIRA_LDSO_MAX_NAME_LEN) {
+        return KIRA_LDSO_ERR_NOT_FOUND;
+    }
+    char first_ch = sym_name[0];
+
     bool found_weak = false;
     kira_ldso_sym_result_t weak_candidate;
-    memset(&weak_candidate, 0, sizeof(weak_candidate));
 
     for (size_t rank = start_rank; rank < bfs_count; rank++) {
         int idx = bfs_order[rank];
@@ -929,30 +1021,19 @@ static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
 
         for (size_t s = 0; s < dso->symbol_count; s++) {
             const kira_ldso_symbol_t *sym = &dso->symbols[s];
-            if (!sym->is_defined || sym->bind == KIRA_LDSO_BIND_LOCAL) {
+            if (!sym->is_defined ||
+                sym->bind == KIRA_LDSO_BIND_LOCAL ||
+                sym->name[0] != first_ch ||
+                memcmp(sym->name, sym_name, sym_len + 1U) != 0) {
                 continue;
             }
-            if (strcmp(sym->name, sym_name) != 0) {
-                continue;
-            }
-
-            kira_ldso_sym_result_t match;
-            memset(&match, 0, sizeof(match));
-            match.dso_index = idx;
-            match.bfs_rank = rank;
-            (void)kira_ldso_copy_str(match.soname, sizeof(match.soname), dso->soname);
-            (void)kira_ldso_copy_str(match.symbol_name, sizeof(match.symbol_name), sym->name);
-            match.sym_value = sym->value;
-            match.resolved_addr = dso->base_addr + sym->value;
-            match.size = sym->size;
-            match.bind = sym->bind;
 
             if (sym->bind == KIRA_LDSO_BIND_STRONG) {
-                *out_res = match;
+                kira_ldso_fill_sym_result(dso, sym, idx, rank, out_res);
                 return KIRA_LDSO_OK;
             }
             if (sym->bind == KIRA_LDSO_BIND_WEAK && !found_weak) {
-                weak_candidate = match;
+                kira_ldso_fill_sym_result(dso, sym, idx, rank, &weak_candidate);
                 found_weak = true;
             }
         }
@@ -980,6 +1061,30 @@ int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                              kira_ldso_sym_result_t *out_res) {
     if (!graph || !sym_name || sym_name[0] == '\0' || !out_res) {
         return KIRA_LDSO_ERR_ARGS;
+    }
+
+    size_t sym_len = strlen(sym_name);
+    if (sym_len >= KIRA_LDSO_MAX_NAME_LEN) {
+        return KIRA_LDSO_ERR_NOT_FOUND;
+    }
+
+    /* Fast path: check BFS rank 0 (root DSO) for a strong match without running BFS */
+    if (graph->dso_count > 0) {
+        int start = (graph->root_index >= 0 && (size_t)graph->root_index < graph->dso_count)
+                    ? graph->root_index
+                    : 0;
+        const kira_ldso_dso_t *root_dso = &graph->dsos[start];
+        char first_ch = sym_name[0];
+        for (size_t s = 0; s < root_dso->symbol_count; s++) {
+            const kira_ldso_symbol_t *sym = &root_dso->symbols[s];
+            if (sym->is_defined &&
+                sym->bind == KIRA_LDSO_BIND_STRONG &&
+                sym->name[0] == first_ch &&
+                memcmp(sym->name, sym_name, sym_len + 1U) == 0) {
+                kira_ldso_fill_sym_result(root_dso, sym, start, 0U, out_res);
+                return KIRA_LDSO_OK;
+            }
+        }
     }
 
     int bfs_order[KIRA_LDSO_MAX_DSOS];

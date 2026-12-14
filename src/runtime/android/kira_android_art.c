@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -316,18 +317,38 @@ int kira_art_vdex_read_checksums(const uint8_t                *buf,
 
 /* --- OAT Implementation --- */
 
-uint32_t kira_art_oat_adler32(const uint8_t *data, size_t len) {
+static void kira_art_adler32_update(const uint8_t *data, size_t len, uint32_t *pa, uint32_t *pb) {
     const uint32_t mod_adler = 65521U;
+    const size_t   nmax      = 5552U;
+    uint32_t a = *pa;
+    uint32_t b = *pb;
+    size_t   pos = 0U;
+
+    while (pos < len) {
+        size_t chunk = len - pos;
+        if (chunk > nmax) {
+            chunk = nmax;
+        }
+        for (size_t i = 0U; i < chunk; ++i) {
+            a += data[pos + i];
+            b += a;
+        }
+        a %= mod_adler;
+        b %= mod_adler;
+        pos += chunk;
+    }
+    *pa = a;
+    *pb = b;
+}
+
+uint32_t kira_art_oat_adler32(const uint8_t *data, size_t len) {
     uint32_t a = 1U;
     uint32_t b = 0U;
 
     if (data == NULL) {
         return 1U;
     }
-    for (size_t i = 0; i < len; ++i) {
-        a = (a + data[i]) % mod_adler;
-        b = (b + a) % mod_adler;
-    }
+    kira_art_adler32_update(data, len, &a, &b);
     return (b << 16) | a;
 }
 
@@ -337,10 +358,19 @@ static uint32_t kira_art_oat_header_checksum(const uint8_t *buf, size_t total_he
     uint32_t a = 1U;
     uint32_t b = 0U;
 
-    for (size_t i = 0; i < total_header_len; ++i) {
-        uint8_t byte_val = (i >= 8U && i < 12U) ? 0U : buf[i];
-        a = (a + byte_val) % mod_adler;
-        b = (b + a) % mod_adler;
+    if (total_header_len <= 8U) {
+        kira_art_adler32_update(buf, total_header_len, &a, &b);
+        return (b << 16) | a;
+    }
+
+    kira_art_adler32_update(buf, 8U, &a, &b);
+
+    size_t zero_end = (total_header_len < 12U) ? total_header_len : 12U;
+    size_t zero_cnt = zero_end - 8U;
+    b = (b + (uint32_t)zero_cnt * a) % mod_adler;
+
+    if (total_header_len > 12U) {
+        kira_art_adler32_update(buf + 12U, total_header_len - 12U, &a, &b);
     }
     return (b << 16) | a;
 }
@@ -637,7 +667,34 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
         return KIRA_ART_ERR_CAPACITY;
     }
 
-    size_t read_cap = (size_t)st.st_size + 1U;
+    size_t file_len = (size_t)st.st_size;
+    void *mapped = mmap(NULL, file_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped != MAP_FAILED) {
+        (void)close(fd);
+        if (file_len >= KIRA_HUGEPAGE_SIZE) {
+            (void)kira_huge_advise_region(mapped, file_len);
+        }
+        const uint8_t *buf = (const uint8_t *)mapped;
+        int rc = KIRA_ART_ERR_BAD_MAGIC;
+        if (memcmp(buf, "vdex", 4U) == 0) {
+            rc = kira_art_vdex_parse(buf, file_len, &out->vdex);
+            if (rc == KIRA_ART_OK) {
+                out->format    = KIRA_ART_FORMAT_VDEX;
+                out->file_size = file_len;
+            }
+        } else if (memcmp(buf, "oat\n", 4U) == 0) {
+            rc = kira_art_oat_parse(buf, file_len, &out->oat);
+            if (rc == KIRA_ART_OK) {
+                out->format             = KIRA_ART_FORMAT_OAT;
+                out->file_size          = file_len;
+                out->oat_checksum_valid = kira_art_oat_verify_checksum(buf, file_len);
+            }
+        }
+        (void)munmap(mapped, file_len);
+        return rc;
+    }
+
+    size_t read_cap = file_len + 1U;
     kira_huge_buf_t huge_buf;
     if (!kira_huge_alloc(read_cap, false, &huge_buf) || huge_buf.ptr == NULL) {
         (void)close(fd);

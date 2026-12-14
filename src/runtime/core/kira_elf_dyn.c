@@ -1,13 +1,20 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 
 #include "kira_elf_dyn.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -490,10 +497,27 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
         return KIRA_ELFDYN_ERR_TOO_LARGE;
     }
 
+#if defined(__unix__) || defined(__APPLE__)
+    /* Fast zero-copy read-only mmap path: avoids full-file private RSS allocation */
+    if (st.st_size > 0) {
+        size_t map_len = (size_t)st.st_size;
+        void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+            if (map_len >= KIRA_HUGEPAGE_SIZE) {
+                (void)kira_huge_advise_region(mapped, map_len);
+            }
+            int rc = kira_elfdyn_parse_buf((const uint8_t *)mapped, map_len, out);
+            (void)munmap(mapped, map_len);
+            close(fd);
+            return rc;
+        }
+    }
+#endif
+
     size_t cap = (st.st_size > 0) ? (size_t)st.st_size : 64u;
     size_t total = 0;
-    uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) {
+    kira_huge_buf_t hbuf;
+    if (!kira_huge_alloc(cap, false, &hbuf)) {
         close(fd);
         return KIRA_ELFDYN_ERR_NOMEM;
     }
@@ -506,7 +530,7 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
                 do {
                     probe = read(fd, &extra, 1u);
                 } while (probe < 0 && errno == EINTR);
-                free(buf);
+                kira_huge_free(&hbuf);
                 close(fd);
                 if (probe < 0) {
                     return KIRA_ELFDYN_ERR_IO;
@@ -519,22 +543,36 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
             size_t next_cap = (cap > KIRA_ELFDYN_MAX_FILE_BYTES / 2u)
                                   ? KIRA_ELFDYN_MAX_FILE_BYTES
                                   : cap * 2u;
-            uint8_t *grown = (uint8_t *)realloc(buf, next_cap);
-            if (!grown) {
-                free(buf);
-                close(fd);
-                return KIRA_ELFDYN_ERR_NOMEM;
+            if (hbuf.mapped_len > 0u || next_cap >= KIRA_HUGEPAGE_SIZE) {
+                kira_huge_buf_t next_buf;
+                if (!kira_huge_alloc(next_cap, false, &next_buf)) {
+                    kira_huge_free(&hbuf);
+                    close(fd);
+                    return KIRA_ELFDYN_ERR_NOMEM;
+                }
+                if (total > 0u) {
+                    memcpy(next_buf.ptr, hbuf.ptr, total);
+                }
+                kira_huge_free(&hbuf);
+                hbuf = next_buf;
+            } else {
+                uint8_t *grown = (uint8_t *)realloc(hbuf.ptr, next_cap);
+                if (!grown) {
+                    kira_huge_free(&hbuf);
+                    close(fd);
+                    return KIRA_ELFDYN_ERR_NOMEM;
+                }
+                hbuf.ptr = grown;
             }
-            buf = grown;
             cap = next_cap;
         }
 
-        ssize_t n = read(fd, buf + total, cap - total);
+        ssize_t n = read(fd, (uint8_t *)hbuf.ptr + total, cap - total);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            free(buf);
+            kira_huge_free(&hbuf);
             close(fd);
             return KIRA_ELFDYN_ERR_IO;
         }
@@ -546,8 +584,8 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
 
     close(fd);
 
-    int rc = kira_elfdyn_parse_buf(buf, total, out);
-    free(buf);
+    int rc = kira_elfdyn_parse_buf((const uint8_t *)hbuf.ptr, total, out);
+    kira_huge_free(&hbuf);
     return rc;
 }
 

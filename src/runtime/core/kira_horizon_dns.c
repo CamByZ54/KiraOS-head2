@@ -190,14 +190,12 @@ bool kira_horizon_is_rebinding_ip(uint32_t ipv4_host_order) {
  *   terminates: always (bounded by qname and zone_suffix lengths).
  *   effects:    none (pure).
  */
-int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) {
-    char norm_q[128];
+static int kira_bailiwick_match_norm(const char *norm_q, size_t q_len, const char *zone_suffix) {
     char norm_z[128];
     const char *z_in = zone_suffix;
-    size_t q_len;
     size_t z_len;
 
-    if (qname == NULL || zone_suffix == NULL) {
+    if (zone_suffix == NULL || q_len == 0U) {
         return -EACCES;
     }
 
@@ -205,9 +203,8 @@ int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) 
         z_in++;
     }
 
-    q_len = kira_normalize_dns_name(qname, norm_q, sizeof(norm_q));
     z_len = kira_normalize_dns_name(z_in, norm_z, sizeof(norm_z));
-    if (q_len == 0U || z_len == 0U) {
+    if (z_len == 0U) {
         return -EACCES;
     }
 
@@ -226,16 +223,33 @@ int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) 
     return -EACCES;
 }
 
+int kira_horizon_validate_bailiwick(const char *qname, const char *zone_suffix) {
+    char norm_q[128];
+    size_t q_len;
+
+    if (qname == NULL || zone_suffix == NULL) {
+        return -EACCES;
+    }
+
+    q_len = kira_normalize_dns_name(qname, norm_q, sizeof(norm_q));
+    if (q_len == 0U) {
+        return -EACCES;
+    }
+
+    return kira_bailiwick_match_norm(norm_q, q_len, zone_suffix);
+}
+
 /*
  * Contract: kira_find_matching_route
- *   requires:   tbl != NULL, norm_qname != NULL.
+ *   requires:   tbl != NULL, norm_qname != NULL, q_len > 0.
  *   ensures:    returns longest-suffix matching route in tbl->routes[0..count-1], or NULL if none.
  *   terminates: always (bounded by KIRA_HORIZON_MAX_ROUTES).
  *   effects:    none (pure read-only).
  */
 static const kira_horizon_route_t *kira_find_matching_route(
     const kira_horizon_table_t *tbl,
-    const char *norm_qname) {
+    const char *norm_qname,
+    size_t q_len) {
     const kira_horizon_route_t *best = NULL;
     size_t best_len = 0U;
     uint32_t count = tbl->hdr.route_count;
@@ -247,19 +261,16 @@ static const kira_horizon_route_t *kira_find_matching_route(
     for (uint32_t i = 0U; i < count; i++) {
         const kira_horizon_route_t *r = &tbl->routes[i];
         char suffix_buf[49];
-        size_t slen = 0U;
-
-        while (slen < sizeof(r->suffix) && r->suffix[slen] != '\0') {
-            suffix_buf[slen] = r->suffix[slen];
-            slen++;
-        }
-        suffix_buf[slen] = '\0';
+        const char *snul = (const char *)memchr(r->suffix, '\0', sizeof(r->suffix));
+        size_t slen = (snul != NULL) ? (size_t)(snul - r->suffix) : sizeof(r->suffix);
 
         if (slen == 0U) {
             continue;
         }
+        memcpy(suffix_buf, r->suffix, slen);
+        suffix_buf[slen] = '\0';
 
-        if (kira_horizon_validate_bailiwick(norm_qname, suffix_buf) == 0) {
+        if (kira_bailiwick_match_norm(norm_qname, q_len, suffix_buf) == 0) {
             if (best == NULL || slen > best_len) {
                 best = r;
                 best_len = slen;
@@ -313,7 +324,7 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
         return -EINVAL;
     }
 
-    matched_route = kira_find_matching_route(tbl, norm_q);
+    matched_route = kira_find_matching_route(tbl, norm_q, q_len);
     dst_port = (matched_route != NULL) ? matched_route->port : 0U;
 
     /* Block DNS rebinding unless private suffix is explicitly allowed & matched */
@@ -323,14 +334,18 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
         }
     }
 
+    /* Fast-path empty cache without scanning 256 slots */
+    if (cache->count == 0U) {
+        target_idx = 0U;
+    } else {
     /* Scan 256-slot cache for an active hit or candidate replacement slot */
     for (uint32_t i = 0U; i < KIRA_HORIZON_CACHE_SLOTS; i++) {
         const kira_horizon_cache_slot_t *s = &cache->slots[i];
 
         if (s->valid != 0U) {
-            const char *snul = (const char *)memchr(s->qname, '\0', sizeof(s->qname));
-            size_t s_qlen = (snul != NULL) ? (size_t)(snul - s->qname) : sizeof(s->qname);
-            if (s_qlen == q_len && memcmp(s->qname, norm_q, q_len) == 0) {
+            if (s->qname[0] == norm_q[0] &&
+                s->qname[q_len] == '\0' &&
+                memcmp(s->qname, norm_q, q_len) == 0) {
                 if (s->epoch == tbl->hdr.horizon_epoch && s->expires_ns > now_ns) {
                     uint32_t cached_host =
                         ((s->ipv4_be & 0x000000FFU) << 24) |
@@ -364,6 +379,7 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
             free_idx = i;
         }
     }
+    }
 
     if (target_idx == KIRA_HORIZON_CACHE_SLOTS) {
         if (free_idx != KIRA_HORIZON_CACHE_SLOTS) {
@@ -384,12 +400,12 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
         cache->count++;
     }
 
-    memset(&cache->slots[target_idx], 0, sizeof(cache->slots[target_idx]));
-    memcpy(cache->slots[target_idx].qname, norm_q, q_len + 1U);
-    cache->slots[target_idx].ipv4_be = ipv4_be;
-    cache->slots[target_idx].expires_ns = expires_ns;
-    cache->slots[target_idx].epoch = tbl->hdr.horizon_epoch;
-    cache->slots[target_idx].valid = 1U;
+    kira_horizon_cache_slot_t *dst = &cache->slots[target_idx];
+    memcpy(dst->qname, norm_q, q_len + 1U);
+    dst->ipv4_be = ipv4_be;
+    dst->expires_ns = expires_ns;
+    dst->epoch = tbl->hdr.horizon_epoch;
+    dst->valid = 1U;
 
     out_lease->dst_ipv4_be = ipv4_be;
     out_lease->dst_port = dst_port;

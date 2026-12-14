@@ -435,12 +435,7 @@ uint32_t kira_shimdb_crc32c_basename(const char *path_or_name) {
  *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
  *   effects:    none (pure, zero BSS).
  */
-uint64_t kira_shimdb_hash64_basename(const char *path_or_name) {
-    size_t base_len = 0u;
-    const char *base = extract_bounded_basename(path_or_name, &base_len);
-    if (!base || base_len == 0u) {
-        return 0u;
-    }
+static uint64_t hash64_lower_span(const char *base, size_t base_len) {
     uint32_t fnv = 2166136261u;
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0u; i < base_len; i++) {
@@ -450,6 +445,27 @@ uint64_t kira_shimdb_hash64_basename(const char *path_or_name) {
         crc = crc32c_update_byte(crc, ch);
     }
     return ((uint64_t)fnv << 32) | (uint64_t)(~crc);
+}
+
+static bool copy_bounded_str(char *dst, size_t dst_cap, const char *src) {
+    if (!dst || dst_cap == 0u || !src) {
+        return false;
+    }
+    size_t len = bounded_strnlen(src, dst_cap);
+    if (len >= dst_cap) {
+        return false;
+    }
+    memcpy(dst, src, len + 1u);
+    return true;
+}
+
+uint64_t kira_shimdb_hash64_basename(const char *path_or_name) {
+    size_t base_len = 0u;
+    const char *base = extract_bounded_basename(path_or_name, &base_len);
+    if (!base || base_len == 0u) {
+        return 0u;
+    }
+    return hash64_lower_span(base, base_len);
 }
 
 /*
@@ -579,7 +595,7 @@ int kira_shimdb_lookup_pinned(const char *exe_path,
         return -1;
     }
 
-    uint64_t key64 = kira_shimdb_hash64_basename(base);
+    uint64_t key64 = hash64_lower_span(base, base_len);
     if (key64 == 0u) {
         return -1;
     }
@@ -600,10 +616,9 @@ int kira_shimdb_lookup_pinned(const char *exe_path,
                                                    pe_attr);
             }
             if (pin_ok) {
-                int n_ov = snprintf(out->dll_overrides,
-                                    sizeof(out->dll_overrides), "%s",
-                                    k_shimdb_entries[u_idx].dll_overrides);
-                if (n_ov < 0 || (size_t)n_ov >= sizeof(out->dll_overrides)) {
+                if (!copy_bounded_str(out->dll_overrides,
+                                      sizeof(out->dll_overrides),
+                                      k_shimdb_entries[u_idx].dll_overrides)) {
                     memset(out, 0, sizeof(*out));
                     return -1;
                 }
@@ -691,7 +706,7 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
     if (!base || base_len == 0u) {
         return -1;
     }
-    uint64_t key64 = kira_shimdb_hash64_basename(base);
+    uint64_t key64 = hash64_lower_span(base, base_len);
     if (key64 == 0u) {
         return -1;
     }
@@ -761,9 +776,8 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
                     pin_ok = kira_shimdb_match_pe_attr(&rec.pe_attr, pe_attr);
                 }
                 if (pin_ok) {
-                    int n_ov = snprintf(out->dll_overrides,
-                                        sizeof(out->dll_overrides), "%s", rec_ov);
-                    if (n_ov < 0 || (size_t)n_ov >= sizeof(out->dll_overrides)) {
+                    if (!copy_bounded_str(out->dll_overrides,
+                                          sizeof(out->dll_overrides), rec_ov)) {
                         memset(out, 0, sizeof(*out));
                         return -1;
                     }

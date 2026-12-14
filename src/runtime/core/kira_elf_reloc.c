@@ -1,4 +1,9 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "kira_elf_reloc.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
 
@@ -241,6 +246,13 @@ static int kira_reloc_eval_one(uint8_t *image,
  *   terminates: Always terminates in O(1) time.
  *   effects:    Writes *out on success; no heap allocation or I/O.
  */
+static inline void kira_reloc_decode_unchecked(const uint8_t *buf, kira_reloc_rela_t *out) {
+    out->r_offset = kira_reloc_rd64_le(buf);
+    out->r_info   = kira_reloc_rd64_le(buf + 8);
+    uint64_t raw_addend = kira_reloc_rd64_le(buf + 16);
+    memcpy(&out->r_addend, &raw_addend, sizeof(out->r_addend));
+}
+
 int kira_reloc_decode_entry(const uint8_t *buf, size_t len, kira_reloc_rela_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_RELOC_ERR_ARGS;
@@ -248,10 +260,7 @@ int kira_reloc_decode_entry(const uint8_t *buf, size_t len, kira_reloc_rela_t *o
     if (len < KIRA_RELOC_ENTRY_SIZE) {
         return KIRA_RELOC_ERR_TRUNCATED;
     }
-    out->r_offset = kira_reloc_rd64_le(buf);
-    out->r_info   = kira_reloc_rd64_le(buf + 8);
-    uint64_t raw_addend = kira_reloc_rd64_le(buf + 16);
-    memcpy(&out->r_addend, &raw_addend, sizeof(out->r_addend));
+    kira_reloc_decode_unchecked(buf, out);
     return KIRA_RELOC_OK;
 }
 
@@ -366,6 +375,9 @@ int kira_reloc_apply_table(uint8_t *image,
         }
         return KIRA_RELOC_ERR_ARGS;
     }
+    if (count > 0u && image_size >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_advise_region(image, image_size);
+    }
     return kira_reloc_run_table(image, image_size, base_addr, entries, count, sym_fn, user, out_stats);
 }
 
@@ -403,33 +415,20 @@ int kira_reloc_apply_raw_table(uint8_t *image,
         return KIRA_RELOC_ERR_ALIGN;
     }
 
+    if (rela_size > 0u && image_size >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_advise_region(image, image_size);
+    }
+
     size_t count = rela_size / KIRA_RELOC_ENTRY_SIZE;
     kira_reloc_stats_t st;
     memset(&st, 0, sizeof(st));
     st.total_entries = count;
     st.error_code = KIRA_RELOC_OK;
 
-    for (size_t i = 0; i < count; ++i) {
-        size_t entry_off = i * KIRA_RELOC_ENTRY_SIZE;
-        if (entry_off > rela_size || KIRA_RELOC_ENTRY_SIZE > rela_size - entry_off) {
-            st.failed_index = i;
-            st.error_code = KIRA_RELOC_ERR_TRUNCATED;
-            if (out_stats != NULL) {
-                *out_stats = st;
-            }
-            return KIRA_RELOC_ERR_TRUNCATED;
-        }
+    const uint8_t *p = rela_bytes;
+    for (size_t i = 0; i < count; ++i, p += KIRA_RELOC_ENTRY_SIZE) {
         kira_reloc_rela_t entry;
-        int drc = kira_reloc_decode_entry(rela_bytes + entry_off,
-                                          KIRA_RELOC_ENTRY_SIZE, &entry);
-        if (drc != KIRA_RELOC_OK) {
-            st.failed_index = i;
-            st.error_code = drc;
-            if (out_stats != NULL) {
-                *out_stats = st;
-            }
-            return drc;
-        }
+        kira_reloc_decode_unchecked(p, &entry);
         uint32_t type = kira_reloc_info_type(entry.r_info);
         int rc = kira_reloc_eval_one(image, image_size, base_addr, &entry, sym_fn, user);
         if (rc != KIRA_RELOC_OK) {

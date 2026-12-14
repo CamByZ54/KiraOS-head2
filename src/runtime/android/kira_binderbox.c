@@ -55,8 +55,9 @@ int kira_bbox_validate_binderfs_path(const char *dev_path) {
     if (len == 0U || dev_path[len - 1U] == '/') {
         return KIRA_BBOX_ERR_PATH_UNSAFE;
     }
-    const char *pfx = "/dev/binderfs/";
-    if (strncmp(dev_path, pfx, strlen(pfx)) == 0 && dev_path[strlen(pfx)] != '\0') {
+    static const char pfx[] = "/dev/binderfs/";
+    const size_t pfx_len = sizeof(pfx) - 1U;
+    if (strncmp(dev_path, pfx, pfx_len) == 0 && dev_path[pfx_len] != '\0') {
         return KIRA_BBOX_OK;
     }
     if (strcmp(dev_path, "/dev/anbox-binder") == 0 ||
@@ -181,8 +182,9 @@ int kira_bbox_view_table_insert(kira_bbox_view_table_t *tbl,
         return KIRA_BBOX_ERR_ARG;
     }
 
-    for (uint32_t i = tbl->count; i > lo; --i) {
-        tbl->entries[i] = tbl->entries[i - 1U];
+    if (lo < tbl->count) {
+        memmove(&tbl->entries[lo + 1U], &tbl->entries[lo],
+                (size_t)(tbl->count - lo) * sizeof(tbl->entries[0]));
     }
     tbl->entries[lo] = *entry;
     tbl->count++;

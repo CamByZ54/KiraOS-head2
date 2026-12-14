@@ -99,9 +99,6 @@ static kira_obj_err_t resolve_slot_const(const kira_obj_table_t *tbl,
     }
 
     uint32_t idx = raw_idx - 1u;
-    if (idx >= KIRA_OBJ_MAX_SLOTS) {
-        return KIRA_OBJ_ERR_INVALID;
-    }
     const kira_obj_entry_t *e = &tbl->slots[idx];
     if (!e->active) {
         return (e->gen_id != 0u) ? KIRA_OBJ_ERR_STALE_HANDLE : KIRA_OBJ_ERR_NOT_FOUND;
@@ -199,6 +196,10 @@ kira_obj_err_t kira_obj_alloc(kira_obj_table_t *tbl,
         object_id == 0u || granted_mask == 0u ||
         (granted_mask & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
         return KIRA_OBJ_ERR_INVALID;
+    }
+
+    if (tbl->active_count >= KIRA_OBJ_MAX_SLOTS) {
+        return KIRA_OBJ_ERR_FULL;
     }
 
     for (uint32_t i = 0u; i < KIRA_OBJ_MAX_SLOTS; ++i) {
@@ -498,10 +499,18 @@ kira_obj_err_t kira_obj_revoke_object(kira_obj_table_t *tbl,
         return KIRA_OBJ_ERR_INVALID;
     }
     uint32_t revoked = 0u;
-    for (uint32_t i = 0u; i < KIRA_OBJ_MAX_SLOTS; ++i) {
-        if (tbl->slots[i].active && tbl->slots[i].object_id == object_id) {
-            deactivate_slot(tbl, i);
-            revoked++;
+    const uint32_t initial_active = tbl->active_count;
+    if (initial_active == 0u) {
+        return KIRA_OBJ_OK;
+    }
+    uint32_t seen_active = 0u;
+    for (uint32_t i = 0u; i < KIRA_OBJ_MAX_SLOTS && seen_active < initial_active; ++i) {
+        if (tbl->slots[i].active) {
+            seen_active++;
+            if (tbl->slots[i].object_id == object_id) {
+                deactivate_slot(tbl, i);
+                revoked++;
+            }
         }
     }
     if (out_revoked != NULL) {
@@ -522,10 +531,18 @@ uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
     if (tbl == NULL || object_id == 0u) {
         return 0u;
     }
+    const uint32_t initial_active = tbl->active_count;
+    if (initial_active == 0u) {
+        return 0u;
+    }
     uint32_t count = 0u;
-    for (uint32_t i = 0u; i < KIRA_OBJ_MAX_SLOTS; ++i) {
-        if (tbl->slots[i].active && tbl->slots[i].object_id == object_id) {
-            count++;
+    uint32_t seen_active = 0u;
+    for (uint32_t i = 0u; i < KIRA_OBJ_MAX_SLOTS && seen_active < initial_active; ++i) {
+        if (tbl->slots[i].active) {
+            seen_active++;
+            if (tbl->slots[i].object_id == object_id) {
+                count++;
+            }
         }
     }
     return count;

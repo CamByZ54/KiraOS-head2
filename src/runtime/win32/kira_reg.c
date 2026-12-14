@@ -228,26 +228,24 @@ static const char *reg_normalize_value_name(const char *name) {
 
 /* Unescape Wine section path: collapses "\\" to "\" so logical paths use single backslashes. */
 static char *reg_unescape_section_path(const char *raw, size_t len) {
-    reg_buf_t buf;
-    reg_buf_init(&buf);
-    for (size_t i = 0; i < len; i++) {
-        if (raw[i] == '\\' && i + 1 < len && raw[i + 1] == '\\') {
-            if (reg_buf_push_char(&buf, '\\') != KIRA_REG_OK) {
-                reg_buf_free(&buf);
-                return NULL;
-            }
+    if (len == 0U || memchr(raw, '\\', len) == NULL) {
+        return reg_strndup(raw, len);
+    }
+    char *out = (char *)malloc(len + 1U);
+    if (!out) {
+        return NULL;
+    }
+    size_t j = 0U;
+    for (size_t i = 0U; i < len; i++) {
+        if (raw[i] == '\\' && i + 1U < len && raw[i + 1U] == '\\') {
+            out[j++] = '\\';
             i++;
         } else {
-            if (reg_buf_push_char(&buf, raw[i]) != KIRA_REG_OK) {
-                reg_buf_free(&buf);
-                return NULL;
-            }
+            out[j++] = raw[i];
         }
     }
-    if (!buf.data) {
-        return reg_strdup("");
-    }
-    return buf.data;
+    out[j] = '\0';
+    return out;
 }
 
 static kira_reg_section_t *reg_find_section(const kira_reg_t *reg, const char *path) {
@@ -416,8 +414,32 @@ static int reg_parse_quoted_string(const char *s, size_t len, size_t *pos,
     }
     (*pos)++; /* skip opening quote */
 
+    /* Fast path: scan unescaped span directly to closing quote */
+    size_t span_start = *pos;
+    while (*pos < len && s[*pos] != '"' && s[*pos] != '\\') {
+        (*pos)++;
+    }
+    if (*pos < len && s[*pos] == '"') {
+        size_t span_len = *pos - span_start;
+        (*pos)++; /* skip closing quote */
+        *out_str = reg_strndup(s + span_start, span_len);
+        if (!*out_str) {
+            reg_set_error(err, KIRA_REG_ERR_NOMEM, line, *pos + 1, "out of memory");
+            return KIRA_REG_ERR_NOMEM;
+        }
+        return KIRA_REG_OK;
+    }
+
     reg_buf_t buf;
     reg_buf_init(&buf);
+    if (*pos > span_start) {
+        int rc = reg_buf_push_mem(&buf, s + span_start, *pos - span_start);
+        if (rc != KIRA_REG_OK) {
+            reg_buf_free(&buf);
+            reg_set_error(err, rc, line, *pos + 1, "out of memory");
+            return rc;
+        }
+    }
 
     while (*pos < len) {
         char c = s[*pos];
@@ -486,13 +508,17 @@ static int reg_parse_quoted_string(const char *s, size_t len, size_t *pos,
             }
             (*pos)++;
         } else {
-            int rc = reg_buf_push_char(&buf, c);
+            size_t run_start = *pos;
+            (*pos)++;
+            while (*pos < len && s[*pos] != '"' && s[*pos] != '\\') {
+                (*pos)++;
+            }
+            int rc = reg_buf_push_mem(&buf, s + run_start, *pos - run_start);
             if (rc != KIRA_REG_OK) {
                 reg_buf_free(&buf);
                 reg_set_error(err, rc, line, *pos + 1, "out of memory");
                 return rc;
             }
-            (*pos)++;
         }
     }
 
@@ -1252,17 +1278,24 @@ size_t kira_reg_value_count(const kira_reg_t *reg, const char *section) {
  * ========================================================================= */
 
 static int reg_buf_push_escaped_section(reg_buf_t *b, const char *path) {
-    for (const char *p = path; *p; p++) {
+    const char *p = path;
+    while (*p != '\0') {
+        const char *run = p;
+        while (*p != '\0' && *p != '\\') {
+            p++;
+        }
+        if (p > run) {
+            int rc = reg_buf_push_mem(b, run, (size_t)(p - run));
+            if (rc != KIRA_REG_OK) {
+                return rc;
+            }
+        }
         if (*p == '\\') {
             int rc = reg_buf_push_mem(b, "\\\\", 2);
             if (rc != KIRA_REG_OK) {
                 return rc;
             }
-        } else {
-            int rc = reg_buf_push_char(b, *p);
-            if (rc != KIRA_REG_OK) {
-                return rc;
-            }
+            p++;
         }
     }
     return KIRA_REG_OK;
@@ -1273,7 +1306,22 @@ static int reg_buf_push_quoted(reg_buf_t *b, const char *s) {
     if (rc != KIRA_REG_OK) {
         return rc;
     }
-    for (const char *p = s; *p; p++) {
+    const char *p = s;
+    while (*p != '\0') {
+        const char *run = p;
+        while (*p != '\0' && *p != '\\' && *p != '"' &&
+               *p != '\n' && *p != '\r' && *p != '\t') {
+            p++;
+        }
+        if (p > run) {
+            rc = reg_buf_push_mem(b, run, (size_t)(p - run));
+            if (rc != KIRA_REG_OK) {
+                return rc;
+            }
+        }
+        if (*p == '\0') {
+            break;
+        }
         switch (*p) {
             case '\\': rc = reg_buf_push_mem(b, "\\\\", 2); break;
             case '"':  rc = reg_buf_push_mem(b, "\\\"", 2); break;
@@ -1285,6 +1333,7 @@ static int reg_buf_push_quoted(reg_buf_t *b, const char *s) {
         if (rc != KIRA_REG_OK) {
             return rc;
         }
+        p++;
     }
     return reg_buf_push_char(b, '"');
 }

@@ -1,4 +1,9 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "kira_elf_loader.h"
+#include "kira_hugepage.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -539,22 +544,38 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
         }
     }
 
-    /* Materialize segments: zero mapped pages, copy file bytes, zero BSS */
+    /* Materialize segments: advise 2 MiB THP on >=2 MiB mappings, zero padding/BSS, copy file bytes */
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
         size_t map_off = (size_t)(seg->map_vaddr - mem_base_vaddr);
-        memset(mem_buf + map_off, 0, (size_t)seg->map_size);
+        size_t map_len = (size_t)seg->map_size;
 
-        if (seg->copy_bytes > 0ULL) {
-            size_t dst_off = (size_t)(seg->vaddr - mem_base_vaddr);
-            memmove(mem_buf + dst_off,
-                    elf_buf + (size_t)seg->raw_file_offset,
-                    (size_t)seg->copy_bytes);
+        if (seg->map_size >= (uint64_t)KIRA_HUGEPAGE_SIZE) {
+            (void)kira_huge_advise_region(mem_buf + map_off, map_len);
         }
 
-        if (seg->bss_zero_len > 0ULL) {
-            size_t bss_off = (size_t)(seg->bss_zero_start - mem_base_vaddr);
-            memset(mem_buf + bss_off, 0, (size_t)seg->bss_zero_len);
+        if (seg->copy_bytes == 0ULL) {
+            memset(mem_buf + map_off, 0, map_len);
+        } else {
+            size_t dst_off = (size_t)(seg->vaddr - mem_base_vaddr);
+            size_t copy_len = (size_t)seg->copy_bytes;
+            size_t seg_end_off = map_off + map_len;
+            size_t copy_end_off = dst_off + copy_len;
+
+            if (dst_off > map_off) {
+                memset(mem_buf + map_off, 0, dst_off - map_off);
+            }
+            memmove(mem_buf + dst_off,
+                    elf_buf + (size_t)seg->raw_file_offset,
+                    copy_len);
+            if (copy_end_off < seg_end_off) {
+                memset(mem_buf + copy_end_off, 0, seg_end_off - copy_end_off);
+            }
+            if (seg->bss_zero_len > 0ULL &&
+                seg->bss_zero_start < seg->vaddr + seg->copy_bytes) {
+                size_t bss_off = (size_t)(seg->bss_zero_start - mem_base_vaddr);
+                memset(mem_buf + bss_off, 0, (size_t)seg->bss_zero_len);
+            }
         }
     }
 

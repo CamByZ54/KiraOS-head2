@@ -1,4 +1,12 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "kira_elf_sym.h"
+#include "kira_hugepage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -76,15 +84,42 @@ static inline void kira_elfsym_wr64(uint8_t *p, uint64_t v) {
  *   terminates: Always terminates in O(strlen(name)) time.
  *   effects:    Pure read-only computation; no memory mutations or I/O.
  */
+static inline uint32_t kira_elfsym_gnu_hash_len(const char *name, size_t *out_len) {
+    uint32_t h = 5381u;
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p != '\0') {
+        h = (h << 5) + h + (uint32_t)(*p);
+        ++p;
+    }
+    if (out_len) {
+        *out_len = (size_t)(p - (const unsigned char *)name);
+    }
+    return h;
+}
+
+static inline uint32_t kira_elfsym_sysv_hash_len(const char *name, size_t *out_len) {
+    uint32_t h = 0u;
+    const unsigned char *p = (const unsigned char *)name;
+    while (*p != '\0') {
+        h = (h << 4) + (uint32_t)(*p);
+        uint32_t g = h & 0xF0000000u;
+        if (g != 0u) {
+            h ^= (g >> 24);
+        }
+        h &= ~g;
+        ++p;
+    }
+    if (out_len) {
+        *out_len = (size_t)(p - (const unsigned char *)name);
+    }
+    return h;
+}
+
 uint32_t kira_elfsym_gnu_hash(const char *name) {
     if (!name) {
         return 0u;
     }
-    uint32_t h = 5381u;
-    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; ++p) {
-        h = (h << 5) + h + (uint32_t)(*p);
-    }
-    return h;
+    return kira_elfsym_gnu_hash_len(name, NULL);
 }
 
 /* Exact standard System V ABI ELF hash */
@@ -101,16 +136,7 @@ uint32_t kira_elfsym_sysv_hash(const char *name) {
     if (!name) {
         return 0u;
     }
-    uint32_t h = 0u;
-    for (const unsigned char *p = (const unsigned char *)name; *p != '\0'; ++p) {
-        h = (h << 4) + (uint32_t)(*p);
-        uint32_t g = h & 0xF0000000u;
-        if (g != 0u) {
-            h ^= (g >> 24);
-        }
-        h &= ~g;
-    }
-    return h;
+    return kira_elfsym_sysv_hash_len(name, NULL);
 }
 
 /*
@@ -370,10 +396,26 @@ static uint32_t kira_elfsym_next_pow2(uint32_t v) {
 }
 
 typedef struct {
-    size_t   orig_idx;
+    uint32_t orig_idx;
     uint32_t gnu_hash;
     uint32_t bucket;
 } kira_elfsym_sort_item_t;
+
+/* Allocate zero-initialized output buffer; advise 2 MiB THP for >= 2 MiB tables. */
+static uint8_t *kira_elfsym_alloc_zeroed_output(size_t size) {
+    if (size >= KIRA_HUGEPAGE_SIZE) {
+        size_t aligned_sz = kira_huge_align_up(size, KIRA_HUGEPAGE_SIZE);
+        if (aligned_sz != 0u) {
+            uint8_t *p = (uint8_t *)aligned_alloc(KIRA_HUGEPAGE_SIZE, aligned_sz);
+            if (p) {
+                (void)kira_huge_advise_region(p, aligned_sz);
+                memset(p, 0, size);
+                return p;
+            }
+        }
+    }
+    return (uint8_t *)calloc(1u, size);
+}
 
 static int kira_elfsym_cmp_bucket(const void *a, const void *b) {
     const kira_elfsym_sort_item_t *ia = (const kira_elfsym_sort_item_t *)a;
@@ -497,59 +539,48 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
         return KIRA_ELFSYM_ERR_OVERFLOW;
     }
 
-    /* Collect unhashed and hashed indices */
-    size_t *unhashed_idx = NULL;
+    /* Collect unhashed directly into final_order[0..unhashed_cnt-1] and hashed into hashed_items */
+    kira_huge_buf_t hashed_buf = {NULL, 0u, false};
+    kira_huge_buf_t order_buf  = {NULL, 0u, false};
     kira_elfsym_sort_item_t *hashed_items = NULL;
     uint32_t *final_order = NULL; /* maps final sym_idx [1..nsyms-1] -> builder idx */
 
-    if (unhashed_cnt > 0u) {
-        size_t bytes = 0u;
-        if (!kira_elfsym_mul_size(unhashed_cnt, sizeof(size_t), &bytes)) {
-            return KIRA_ELFSYM_ERR_OVERFLOW;
-        }
-        unhashed_idx = (size_t *)malloc(bytes);
-        if (!unhashed_idx) {
-            return KIRA_ELFSYM_ERR_NOMEM;
-        }
-    }
     if (hashed_cnt > 0u) {
         size_t bytes = 0u;
         if (!kira_elfsym_mul_size(hashed_cnt, sizeof(kira_elfsym_sort_item_t), &bytes)) {
-            free(unhashed_idx);
             return KIRA_ELFSYM_ERR_OVERFLOW;
         }
-        hashed_items = (kira_elfsym_sort_item_t *)malloc(bytes);
-        if (!hashed_items) {
-            free(unhashed_idx);
+        if (!kira_huge_alloc(bytes, false, &hashed_buf)) {
             return KIRA_ELFSYM_ERR_NOMEM;
         }
+        hashed_items = (kira_elfsym_sort_item_t *)hashed_buf.ptr;
     }
     if (b->count > 0u) {
         size_t bytes = 0u;
         if (!kira_elfsym_mul_size(b->count, sizeof(uint32_t), &bytes)) {
-            free(unhashed_idx);
-            free(hashed_items);
+            kira_huge_free(&hashed_buf);
             return KIRA_ELFSYM_ERR_OVERFLOW;
         }
-        final_order = (uint32_t *)malloc(bytes);
-        if (!final_order) {
-            free(unhashed_idx);
-            free(hashed_items);
+        if (!kira_huge_alloc(bytes, false, &order_buf)) {
+            kira_huge_free(&hashed_buf);
             return KIRA_ELFSYM_ERR_NOMEM;
         }
+        final_order = (uint32_t *)order_buf.ptr;
     }
 
     size_t u_pos = 0u;
     size_t h_pos = 0u;
+    bool nbuckets_pow2 = kira_huge_truss_is_pow2((size_t)nbuckets);
+    uint32_t nbuckets_mask = nbuckets - 1u;
     for (size_t i = 0; i < b->count; ++i) {
         if (kira_elfsym_is_gnu_hashed(&b->syms[i], b->names[i])) {
             uint32_t h = kira_elfsym_gnu_hash(b->names[i]);
-            hashed_items[h_pos].orig_idx = i;
+            hashed_items[h_pos].orig_idx = (uint32_t)i;
             hashed_items[h_pos].gnu_hash = h;
-            hashed_items[h_pos].bucket   = h % nbuckets;
+            hashed_items[h_pos].bucket   = nbuckets_pow2 ? (h & nbuckets_mask) : (h % nbuckets);
             h_pos++;
         } else {
-            unhashed_idx[u_pos++] = i;
+            final_order[u_pos++] = (uint32_t)i;
         }
     }
 
@@ -558,11 +589,8 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
               kira_elfsym_cmp_bucket);
     }
 
-    for (size_t i = 0; i < unhashed_cnt; ++i) {
-        final_order[i] = (uint32_t)unhashed_idx[i];
-    }
     for (size_t i = 0; i < hashed_cnt; ++i) {
-        final_order[unhashed_cnt + i] = (uint32_t)hashed_items[i].orig_idx;
+        final_order[unhashed_cnt + i] = hashed_items[i].orig_idx;
     }
 
     /* Calculate .dynstr size: starts with NUL byte at offset 0; bounded by UINT32_MAX for st_name */
@@ -572,24 +600,22 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
         if (nm[0] != '\0') {
             size_t slen = strlen(nm) + 1u;
             if (slen > (size_t)UINT32_MAX - dynstr_len) {
-                free(unhashed_idx);
-                free(hashed_items);
-                free(final_order);
+                kira_huge_free(&hashed_buf);
+                kira_huge_free(&order_buf);
                 return KIRA_ELFSYM_ERR_OVERFLOW;
             }
             dynstr_len += slen;
         }
     }
 
-    uint8_t *dynsym    = (uint8_t *)calloc(1u, dynsym_len);
-    uint8_t *dynstr    = (uint8_t *)calloc(1u, dynstr_len);
-    uint8_t *gnu_hash  = (uint8_t *)calloc(1u, gnu_hash_len);
-    uint8_t *sysv_hash = (uint8_t *)calloc(1u, sysv_hash_len);
+    uint8_t *dynsym    = kira_elfsym_alloc_zeroed_output(dynsym_len);
+    uint8_t *dynstr    = kira_elfsym_alloc_zeroed_output(dynstr_len);
+    uint8_t *gnu_hash  = kira_elfsym_alloc_zeroed_output(gnu_hash_len);
+    uint8_t *sysv_hash = kira_elfsym_alloc_zeroed_output(sysv_hash_len);
 
     if (!dynsym || !dynstr || !gnu_hash || !sysv_hash) {
-        free(unhashed_idx);
-        free(hashed_items);
-        free(final_order);
+        kira_huge_free(&hashed_buf);
+        kira_huge_free(&order_buf);
         free(dynsym);
         free(dynstr);
         free(gnu_hash);
@@ -625,13 +651,15 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
     uint8_t *bucket_ptr = bloom_ptr + bloom_bytes;
     uint8_t *chain_ptr  = bucket_ptr + gnu_bucket_bytes;
 
+    bool bloom_pow2 = kira_huge_truss_is_pow2((size_t)bloom_size);
+    uint32_t bloom_mask = bloom_size - 1u;
     for (size_t i = 0; i < hashed_cnt; ++i) {
         uint32_t sym_idx = symoffset + (uint32_t)i;
         uint32_t h       = hashed_items[i].gnu_hash;
         uint32_t bucket  = hashed_items[i].bucket;
 
         /* Update 64-bit bloom filter */
-        uint32_t word_idx = (h / 64u) % bloom_size;
+        uint32_t word_idx = bloom_pow2 ? ((h >> 6) & bloom_mask) : ((h / 64u) % bloom_size);
         uint64_t word = kira_elfsym_rd64(bloom_ptr + (size_t)word_idx * 8u);
         word |= kira_elfsym_bloom_mask(h, bloom_shift);
         kira_elfsym_wr64(bloom_ptr + (size_t)word_idx * 8u, word);
@@ -655,17 +683,27 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
     uint8_t *sv_bucket_ptr = sysv_hash + KIRA_ELFSYM_SYSV_HEADER_SIZE;
     uint8_t *sv_chain_ptr  = sv_bucket_ptr + sysv_bucket_bytes;
 
-    uint32_t *sv_tail = (uint32_t *)calloc(sysv_nbucket, sizeof(uint32_t));
-    if (!sv_tail) {
-        free(unhashed_idx);
-        free(hashed_items);
-        free(final_order);
+    size_t sv_tail_bytes = 0u;
+    if (!kira_elfsym_mul_size((size_t)sysv_nbucket, sizeof(uint32_t), &sv_tail_bytes)) {
+        kira_huge_free(&hashed_buf);
+        kira_huge_free(&order_buf);
+        free(dynsym);
+        free(dynstr);
+        free(gnu_hash);
+        free(sysv_hash);
+        return KIRA_ELFSYM_ERR_OVERFLOW;
+    }
+    kira_huge_buf_t sv_tail_buf = {NULL, 0u, false};
+    if (!kira_huge_alloc(sv_tail_bytes, true, &sv_tail_buf)) {
+        kira_huge_free(&hashed_buf);
+        kira_huge_free(&order_buf);
         free(dynsym);
         free(dynstr);
         free(gnu_hash);
         free(sysv_hash);
         return KIRA_ELFSYM_ERR_NOMEM;
     }
+    uint32_t *sv_tail = (uint32_t *)sv_tail_buf.ptr;
 
     for (uint32_t sym_idx = 1u; sym_idx < nsyms; ++sym_idx) {
         const char *nm = b->names[final_order[sym_idx - 1u]];
@@ -682,10 +720,9 @@ int kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
         sv_tail[bucket] = sym_idx;
     }
 
-    free(sv_tail);
-    free(unhashed_idx);
-    free(hashed_items);
-    free(final_order);
+    kira_huge_free(&sv_tail_buf);
+    kira_huge_free(&hashed_buf);
+    kira_huge_free(&order_buf);
 
     out->dynsym               = dynsym;
     out->dynsym_len           = dynsym_len;
@@ -734,20 +771,22 @@ kira_elfsym_view_t kira_elfsym_view_from_image(const kira_elfsym_image_t *img) {
 /* Safe bounded C-string compare against .dynstr[st_name..dynstr_len) */
 static int kira_elfsym_dynstr_eq(const uint8_t *dynstr, size_t dynstr_len,
                                  uint32_t st_name, const char *target,
-                                 bool *out_eq) {
+                                 size_t target_len, bool *out_eq) {
     if ((size_t)st_name >= dynstr_len) {
         return KIRA_ELFSYM_ERR_CORRUPT;
     }
     const uint8_t *p = dynstr + (size_t)st_name;
     size_t max_len = dynstr_len - (size_t)st_name;
+    /* Single-pass match when bounded buffer can hold target + NUL */
+    if (max_len > target_len && memcmp(p, target, target_len + 1u) == 0) {
+        *out_eq = true;
+        return KIRA_ELFSYM_OK;
+    }
     /* Verify NUL termination strictly within dynstr bounds */
-    const uint8_t *nul = (const uint8_t *)memchr(p, '\0', max_len);
-    if (!nul) {
+    if (!memchr(p, '\0', max_len)) {
         return KIRA_ELFSYM_ERR_CORRUPT;
     }
-    size_t str_len = (size_t)(nul - p);
-    size_t target_len = strlen(target);
-    *out_eq = (str_len == target_len && (str_len == 0u || memcmp(p, target, str_len) == 0));
+    *out_eq = false;
     return KIRA_ELFSYM_OK;
 }
 
@@ -842,11 +881,14 @@ int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
         (view->gnu_hash_len - KIRA_ELFSYM_GNU_HEADER_SIZE - bloom_bytes - bucket_bytes) / 4u;
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;
 
-    uint32_t h = kira_elfsym_gnu_hash(name);
+    size_t name_len = 0u;
+    uint32_t h = kira_elfsym_gnu_hash_len(name, &name_len);
     stats.hash_value = h;
 
     /* Step 1: O(1) 64-bit Bloom filter test */
-    uint32_t word_idx = (h / 64u) % hdr.bloom_size;
+    uint32_t word_idx = kira_huge_truss_is_pow2((size_t)hdr.bloom_size)
+                            ? ((h >> 6) & (hdr.bloom_size - 1u))
+                            : ((h / 64u) % hdr.bloom_size);
     uint64_t word = kira_elfsym_rd64(bloom_ptr + (size_t)word_idx * 8u);
     uint64_t mask = kira_elfsym_bloom_mask(h, hdr.bloom_shift);
     if ((word & mask) != mask) {
@@ -856,7 +898,10 @@ int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
     }
 
     /* Step 2: Bucket lookup */
-    uint32_t sym_idx = kira_elfsym_rd32(bucket_ptr + (size_t)(h % hdr.nbuckets) * 4u);
+    uint32_t bucket_idx = kira_huge_truss_is_pow2((size_t)hdr.nbuckets)
+                              ? (h & (hdr.nbuckets - 1u))
+                              : (h % hdr.nbuckets);
+    uint32_t sym_idx = kira_elfsym_rd32(bucket_ptr + (size_t)bucket_idx * 4u);
     if (sym_idx == 0u) {
         stats.bucket_empty = true;
         if (out_stats) *out_stats = stats;
@@ -890,7 +935,7 @@ int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
             bool eq = false;
             stats.strcmp_calls++;
             rc = kira_elfsym_dynstr_eq(view->dynstr, view->dynstr_len,
-                                       sym.st_name, name, &eq);
+                                       sym.st_name, name, name_len, &eq);
             if (rc != KIRA_ELFSYM_OK) {
                 if (out_stats) *out_stats = stats;
                 return rc;
@@ -967,7 +1012,8 @@ int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
     const uint8_t *chain_ptr  = bucket_ptr + bucket_bytes;
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;
 
-    uint32_t h = kira_elfsym_sysv_hash(name);
+    size_t name_len = 0u;
+    uint32_t h = kira_elfsym_sysv_hash_len(name, &name_len);
     stats.hash_value = h;
 
     uint32_t sym_idx = kira_elfsym_rd32(bucket_ptr + (size_t)(h % hdr.nbucket) * 4u);
@@ -998,7 +1044,7 @@ int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
         bool eq = false;
         stats.strcmp_calls++;
         rc = kira_elfsym_dynstr_eq(view->dynstr, view->dynstr_len,
-                                   sym.st_name, name, &eq);
+                                   sym.st_name, name, name_len, &eq);
         if (rc != KIRA_ELFSYM_OK) {
             if (out_stats) *out_stats = stats;
             return rc;

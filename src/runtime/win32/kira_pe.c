@@ -289,12 +289,28 @@ uint32_t kira_pe_known_dll_bit(const char *dll_name) {
  *   effects:    mutates info->known_dlls_mask, info->gfx_api_mask, and flags.
  */
 static void tag_imported_dll(kira_pe_info_t *info, const char *dll) {
-    info->known_dlls_mask |= kira_pe_known_dll_bit(dll);
+    uint32_t kd_bit = kira_pe_known_dll_bit(dll);
+    if (kd_bit != KIRA_PE_KNOWNDLL_NONE) {
+        info->known_dlls_mask |= kd_bit;
+        if (kd_bit == KIRA_PE_KNOWNDLL_D3D12) {
+            info->gfx_api_mask |= KIRA_PE_GFX_D3D12;
+        } else if (kd_bit == KIRA_PE_KNOWNDLL_D3D11) {
+            info->gfx_api_mask |= KIRA_PE_GFX_D3D11;
+        } else if (kd_bit == KIRA_PE_KNOWNDLL_DXGI) {
+            info->gfx_api_mask |= KIRA_PE_GFX_DXGI;
+        } else if (kd_bit == KIRA_PE_KNOWNDLL_VULKAN1) {
+            info->gfx_api_mask |= KIRA_PE_GFX_VULKAN;
+        } else if (kd_bit == KIRA_PE_KNOWNDLL_OPENGL32) {
+            info->gfx_api_mask |= KIRA_PE_GFX_OPENGL;
+        } else if (kd_bit == KIRA_PE_KNOWNDLL_USER32 ||
+                   kd_bit == KIRA_PE_KNOWNDLL_GDI32) {
+            info->has_win32_gui = true;
+        }
+        return;
+    }
 
-    if (ascii_ieq(dll, "d3d12.dll") || ascii_ieq(dll, "d3d12core.dll")) {
+    if (ascii_ieq(dll, "d3d12core.dll")) {
         info->gfx_api_mask |= KIRA_PE_GFX_D3D12;
-    } else if (ascii_ieq(dll, "d3d11.dll")) {
-        info->gfx_api_mask |= KIRA_PE_GFX_D3D11;
     } else if (ascii_ieq(dll, "d3d10.dll") ||
                ascii_ieq(dll, "d3d10_1.dll") ||
                ascii_ieq(dll, "d3d10core.dll")) {
@@ -303,12 +319,6 @@ static void tag_imported_dll(kira_pe_info_t *info, const char *dll) {
         info->gfx_api_mask |= KIRA_PE_GFX_D3D9;
     } else if (ascii_ieq(dll, "d3d8.dll")) {
         info->gfx_api_mask |= KIRA_PE_GFX_D3D8;
-    } else if (ascii_ieq(dll, "dxgi.dll")) {
-        info->gfx_api_mask |= KIRA_PE_GFX_DXGI;
-    } else if (ascii_ieq(dll, "vulkan-1.dll")) {
-        info->gfx_api_mask |= KIRA_PE_GFX_VULKAN;
-    } else if (ascii_ieq(dll, "opengl32.dll")) {
-        info->gfx_api_mask |= KIRA_PE_GFX_OPENGL;
     } else if (ascii_ieq(dll, "ddraw.dll")) {
         info->gfx_api_mask |= KIRA_PE_GFX_DDRAW;
     } else if (ascii_istarts_with(dll, "xinput") ||
@@ -318,9 +328,7 @@ static void tag_imported_dll(kira_pe_info_t *info, const char *dll) {
     } else if (ascii_istarts_with(dll, "xaudio2") ||
                ascii_ieq(dll, "dsound.dll")) {
         info->has_game_audio = true;
-    } else if (ascii_ieq(dll, "user32.dll") ||
-               ascii_ieq(dll, "gdi32.dll") ||
-               ascii_ieq(dll, "comdlg32.dll")) {
+    } else if (ascii_ieq(dll, "comdlg32.dll")) {
         info->has_win32_gui = true;
     } else if (ascii_ieq(dll, "mscoree.dll")) {
         info->has_clr_runtime = true;
@@ -339,13 +347,12 @@ static void record_import(kira_pe_info_t *info, const char *dll) {
     if (dll[0] == '\0') {
         return;
     }
-    tag_imported_dll(info, dll);
-
     for (size_t i = 0U; i < info->import_count; i++) {
         if (ascii_ieq(info->imports[i], dll)) {
             return;
         }
     }
+    tag_imported_dll(info, dll);
     if (info->import_count < KIRA_PE_MAX_IMPORTS) {
         size_t n = strlen(dll);
         if (n >= KIRA_PE_DLL_NAME_MAX) {

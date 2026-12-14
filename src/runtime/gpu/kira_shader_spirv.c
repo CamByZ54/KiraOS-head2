@@ -31,7 +31,7 @@ typedef struct {
  *   terminates: constant time O(1).
  *   effects:    pure read; no memory mutation.
  */
-static uint32_t kira_spv_read_u32_le(const uint8_t *p) {
+static inline uint32_t kira_spv_read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) |
@@ -46,14 +46,14 @@ static uint32_t kira_spv_read_u32_le(const uint8_t *p) {
  *   terminates: constant time O(1).
  *   effects:    pure read; no memory mutation.
  */
-static uint32_t kira_spv_read_u32_be(const uint8_t *p) {
+static inline uint32_t kira_spv_read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) |
            ((uint32_t)p[3]);
 }
 
-static uint32_t kira_spv_bswap32(uint32_t v) {
+static inline uint32_t kira_spv_bswap32(uint32_t v) {
     return ((v & 0x000000FFu) << 24) |
            ((v & 0x0000FF00u) << 8)  |
            ((v & 0x00FF0000u) >> 8)  |
@@ -68,7 +68,7 @@ static uint32_t kira_spv_bswap32(uint32_t v) {
  *   terminates: constant time O(1).
  *   effects:    pure read; no memory mutation.
  */
-static uint32_t kira_spv_fetch_word(const kira_spv_reader_t *r, size_t idx) {
+static inline uint32_t kira_spv_fetch_word(const kira_spv_reader_t *r, size_t idx) {
     if (r->words != NULL) {
         uint32_t w = r->words[idx];
         return r->swap ? kira_spv_bswap32(w) : w;
@@ -77,7 +77,7 @@ static uint32_t kira_spv_fetch_word(const kira_spv_reader_t *r, size_t idx) {
     return r->is_be ? kira_spv_read_u32_be(p) : kira_spv_read_u32_le(p);
 }
 
-static uint32_t kira_spv_cap_to_bit(uint32_t cap) {
+static inline uint32_t kira_spv_cap_to_bit(uint32_t cap) {
     switch (cap) {
         case KIRA_SPV_CAP_MATRIX:       return KIRA_SPV_CAP_BIT_MATRIX;
         case KIRA_SPV_CAP_SHADER:       return KIRA_SPV_CAP_BIT_SHADER;
@@ -89,7 +89,7 @@ static uint32_t kira_spv_cap_to_bit(uint32_t cap) {
     }
 }
 
-static bool kira_spv_id_valid(uint32_t id, uint32_t bound) {
+static inline bool kira_spv_id_valid(uint32_t id, uint32_t bound) {
     return id != 0u && id < bound;
 }
 
@@ -216,10 +216,12 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
     const size_t inst_end = pos + (size_t)wc;
 
     kira_spv_visit_info_t visit;
-    memset(&visit, 0, sizeof(visit));
-    visit.opcode      = op;
-    visit.word_count  = wc;
-    visit.word_offset = word_offset;
+    if (visitor != NULL) {
+        memset(&visit, 0, sizeof(visit));
+        visit.opcode      = op;
+        visit.word_count  = wc;
+        visit.word_offset = word_offset;
+    }
 
     char literal_buf[KIRA_SPV_ENTRY_NAME_MAX];
     literal_buf[0] = '\0';
@@ -874,6 +876,10 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
 bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability) {
     if (!mod) {
         return false;
+    }
+    uint32_t bit = kira_spv_cap_to_bit(capability);
+    if (bit != 0u) {
+        return (mod->capability_mask & bit) != 0u;
     }
     for (size_t i = 0u; i < mod->capability_count; ++i) {
         if (mod->capabilities[i] == capability) {

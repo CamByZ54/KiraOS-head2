@@ -662,13 +662,19 @@ kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
 
 uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
                                         uint64_t now_ns) {
-    if (pool == NULL) {
+    if (pool == NULL || pool->active_count == 0u) {
         return 0u;
     }
     uint32_t expired = 0u;
-    for (uint32_t i = 0u; i < KIRA_VKSYNC_MAX_SEMAPHORES; ++i) {
+    uint32_t seen_active = 0u;
+    const uint32_t target_active = pool->active_count;
+    for (uint32_t i = 0u; i < KIRA_VKSYNC_MAX_SEMAPHORES && seen_active < target_active; ++i) {
         kira_vksync_sem_t *sem = &pool->slots[i];
-        if (!sem->active || sem->waiter_head == NULL) {
+        if (!sem->active) {
+            continue;
+        }
+        seen_active++;
+        if (sem->waiter_head == NULL) {
             continue;
         }
         kira_vksync_waiter_t *cur = sem->waiter_head;
@@ -804,6 +810,10 @@ void kira_vksync_graph_arena_destroy(kira_vksync_graph_arena_t *arena) {
 void kira_vksync_graph_arena_reset(kira_vksync_graph_arena_t *arena) {
     if (arena == NULL || arena->magic != KIRA_VKSYNC_GRAPH_ARENA_MAGIC ||
         arena->graph == NULL) {
+        return;
+    }
+    if (arena->mapped_len > 0u &&
+        kira_huge_dontneed(arena->arena_ptr, arena->mapped_len)) {
         return;
     }
     memset(arena->graph, 0, sizeof(*arena->graph));
@@ -1105,6 +1115,17 @@ static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
     edge_dst_stage[src][dst] |= dst_stage;
 }
 
+static inline uint32_t vksync_ctz64(uint64_t x) {
+    uint32_t n = 0u;
+    if ((x & UINT64_C(0x00000000FFFFFFFF)) == 0u) { n += 32u; x >>= 32u; }
+    if ((x & UINT64_C(0x000000000000FFFF)) == 0u) { n += 16u; x >>= 16u; }
+    if ((x & UINT64_C(0x00000000000000FF)) == 0u) { n += 8u;  x >>= 8u;  }
+    if ((x & UINT64_C(0x000000000000000F)) == 0u) { n += 4u;  x >>= 4u;  }
+    if ((x & UINT64_C(0x0000000000000003)) == 0u) { n += 2u;  x >>= 2u;  }
+    if ((x & UINT64_C(0x0000000000000001)) == 0u) { n += 1u; }
+    return n;
+}
+
 static kira_vksync_status_t kahn_topo_sort(
     uint32_t n,
     bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
@@ -1134,17 +1155,16 @@ static kira_vksync_status_t kahn_topo_sort(
         }
     }
 
+    uint64_t ready_mask = 0u;
+    for (uint32_t p = 0; p < n; ++p) {
+        if (in_deg[p] == 0u) {
+            ready_mask |= (UINT64_C(1) << p);
+        }
+    }
+
     uint32_t ordered_count = 0u;
     while (ordered_count < n) {
-        uint32_t next_pass = KIRA_VKSYNC_INVALID_ID;
-        for (uint32_t p = 0; p < n; ++p) {
-            if (!visited[p] && in_deg[p] == 0u) {
-                next_pass = p;
-                break;
-            }
-        }
-
-        if (next_pass == KIRA_VKSYNC_INVALID_ID) {
+        if (ready_mask == 0u) {
             *out_cycle_count = 0u;
             for (uint32_t p = 0; p < n; ++p) {
                 if (!visited[p]) {
@@ -1154,13 +1174,17 @@ static kira_vksync_status_t kahn_topo_sort(
             return KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
         }
 
+        uint32_t next_pass = vksync_ctz64(ready_mask);
+        ready_mask &= (ready_mask - UINT64_C(1));
         visited[next_pass] = true;
         out_rank[next_pass] = ordered_count;
         out_order[ordered_count++] = next_pass;
 
         for (uint32_t v = 0; v < n; ++v) {
             if (adj[next_pass][v] && in_deg[v] > 0u) {
-                in_deg[v]--;
+                if (--in_deg[v] == 0u && !visited[v]) {
+                    ready_mask |= (UINT64_C(1) << v);
+                }
             }
         }
     }

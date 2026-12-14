@@ -765,6 +765,8 @@ int kira_steam_scan_steamapps(const char *dir_path,
 
     size_t count = 0U;
     struct dirent *ent = NULL;
+    kira_huge_buf_t stage_buf = { 0 };
+    size_t stage_cap = 0U;
 
     while ((ent = readdir(dir)) != NULL) {
         if (count >= max_games || count >= (size_t)INT_MAX) {
@@ -794,13 +796,18 @@ int kira_steam_scan_steamapps(const char *dir_path,
         }
 
         size_t file_sz = (size_t)st.st_size;
-        kira_huge_buf_t huge_buf;
-        if (!kira_huge_alloc(file_sz + 1U, false, &huge_buf)) {
-            close(fd);
-            closedir(dir);
-            return KIRA_STEAM_ERR_NOMEM;
+        size_t needed = file_sz + 1U;
+        if (needed > stage_cap) {
+            kira_huge_free(&stage_buf);
+            stage_cap = 0U;
+            if (!kira_huge_alloc(needed, false, &stage_buf)) {
+                close(fd);
+                closedir(dir);
+                return KIRA_STEAM_ERR_NOMEM;
+            }
+            stage_cap = (stage_buf.mapped_len > 0U) ? stage_buf.mapped_len : needed;
         }
-        char *buf = (char *)huge_buf.ptr;
+        char *buf = (char *)stage_buf.ptr;
 
         size_t total = 0U;
         bool read_ok = true;
@@ -821,7 +828,6 @@ int kira_steam_scan_steamapps(const char *dir_path,
         close(fd);
 
         if (!read_ok || total != file_sz) {
-            kira_huge_free(&huge_buf);
             continue;
         }
         buf[total] = '\0';
@@ -832,9 +838,9 @@ int kira_steam_scan_steamapps(const char *dir_path,
             kira_steam_copy_str(parsed.steamapps_dir, sizeof(parsed.steamapps_dir), clean_dir);
             out[count++] = parsed;
         }
-        kira_huge_free(&huge_buf);
     }
 
+    kira_huge_free(&stage_buf);
     closedir(dir);
 
     if (count > 1U) {

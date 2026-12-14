@@ -300,8 +300,8 @@ static size_t kira_vkpipe_choose_buckets(size_t max_entries) {
     return target;
 }
 
-static size_t kira_vkpipe_slab_bucket_idx(const kira_vkpipe_slab_store_t *store,
-                                          const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE]) {
+static inline size_t kira_vkpipe_slab_bucket_idx(const kira_vkpipe_slab_store_t *store,
+                                                 const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE]) {
     uint64_t lo = kira_vkpipe_read_le64(key_sha256);
     uint64_t mixed = lo ^ (lo >> 33u);
     return (size_t)(mixed & (uint64_t)(store->bucket_count - 1u));
@@ -353,10 +353,12 @@ static void *kira_vkpipe_slab_alloc_bytes(kira_vkpipe_slab_store_t *store, size_
 static kira_vkpipe_slab_entry_t *kira_vkpipe_slab_find(
     const kira_vkpipe_slab_store_t *store,
     const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE]) {
+    uint64_t key_lo = kira_vkpipe_read_le64(key_sha256);
     size_t idx = kira_vkpipe_slab_bucket_idx(store, key_sha256);
     kira_vkpipe_slab_entry_t *cur = store->buckets[idx];
     while (cur != NULL) {
-        if (kira_ct_memcmp(cur->key_sha256, key_sha256, KIRA_SHA256_DIGEST_SIZE) == 0) {
+        if (kira_vkpipe_read_le64(cur->key_sha256) == key_lo &&
+            memcmp(cur->key_sha256, key_sha256, KIRA_SHA256_DIGEST_SIZE) == 0) {
             return cur;
         }
         cur = cur->hash_next;
@@ -415,6 +417,33 @@ static void kira_vkpipe_slab_hash_unlink(kira_vkpipe_slab_store_t *store,
     }
 }
 
+static void kira_vkpipe_slab_trim_empty(kira_vkpipe_slab_store_t *store) {
+    if (store == NULL || store->entry_count != 0u || store->slab_head == NULL) {
+        return;
+    }
+    kira_vkpipe_slab_t *head = store->slab_head;
+    kira_vkpipe_slab_t *extra = head->next;
+    while (extra != NULL) {
+        kira_vkpipe_slab_t *next = extra->next;
+        kira_huge_buf_t arena_copy = extra->arena;
+        kira_huge_free(&arena_copy);
+        extra = next;
+    }
+    head->next = NULL;
+    size_t header_sz = kira_huge_align_up(sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
+    head->used = header_sz;
+#if defined(__unix__) || defined(__APPLE__)
+    if (head->arena.mapped_len > 0u) {
+        long psize = sysconf(_SC_PAGESIZE);
+        size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+        if (header_sz <= page_bytes && head->arena.mapped_len > page_bytes) {
+            (void)kira_huge_dontneed((uint8_t *)head->arena.ptr + page_bytes,
+                                     head->arena.mapped_len - page_bytes);
+        }
+    }
+#endif
+}
+
 static void kira_vkpipe_slab_evict_tail(kira_vkpipe_slab_store_t *store) {
     kira_vkpipe_slab_entry_t *victim = store->lru_tail;
     if (victim == NULL) {
@@ -425,6 +454,9 @@ static void kira_vkpipe_slab_evict_tail(kira_vkpipe_slab_store_t *store) {
     store->entry_count--;
     store->used_bytes -= victim->blob_size;
     store->evictions++;
+    if (store->entry_count == 0u) {
+        kira_vkpipe_slab_trim_empty(store);
+    }
 }
 
 kira_vkpipe_status_t kira_vkpipe_slab_init(

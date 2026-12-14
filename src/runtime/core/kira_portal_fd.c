@@ -111,7 +111,7 @@ static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
         }
     }
 
-    return 0;
+    return (int)len;
 }
 
 static int write_all_fd(int fd, const void *data, size_t len) {
@@ -452,9 +452,10 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
         return -EINVAL;
     }
 
-    if (validate_secctx_str(req->app_id, sizeof(req->app_id), 0) < 0 ||
-        validate_secctx_str(req->sandbox_engine, sizeof(req->sandbox_engine), 0) < 0 ||
-        validate_secctx_str(req->instance_id, sizeof(req->instance_id), 1) < 0) {
+    int app_len = validate_secctx_str(req->app_id, sizeof(req->app_id), 0);
+    int eng_len = validate_secctx_str(req->sandbox_engine, sizeof(req->sandbox_engine), 0);
+    int inst_len = validate_secctx_str(req->instance_id, sizeof(req->instance_id), 1);
+    if (app_len < 0 || eng_len < 0 || inst_len < 0) {
         return -EINVAL;
     }
 
@@ -462,11 +463,9 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
     memset(&wire, 0, sizeof(wire));
     wire.magic = KIRA_PORTAL_SECCTX_MAGIC;
     wire.version = KIRA_PORTAL_SECCTX_VERSION;
-    memcpy(wire.app_id, req->app_id, strnlen(req->app_id, sizeof(req->app_id)));
-    memcpy(wire.sandbox_engine, req->sandbox_engine,
-           strnlen(req->sandbox_engine, sizeof(req->sandbox_engine)));
-    memcpy(wire.instance_id, req->instance_id,
-           strnlen(req->instance_id, sizeof(req->instance_id)));
+    memcpy(wire.app_id, req->app_id, (size_t)app_len);
+    memcpy(wire.sandbox_engine, req->sandbox_engine, (size_t)eng_len);
+    memcpy(wire.instance_id, req->instance_id, (size_t)inst_len);
     wire.allow_screencopy = req->allow_screencopy ? 1U : 0U;
 
     struct iovec iov;
@@ -1048,13 +1047,16 @@ int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid
     }
 
     uint64_t now_ns = picker_now_mono_ns();
-    kira_picker_sweep_expired(now_ns);
-
     kira_picker_lease_t *slot = NULL;
     for (size_t i = 0; i < KIRA_PICKER_MAX_LEASES; i++) {
-        if (g_picker_leases[i].in_use == 0U) {
+        if (g_picker_leases[i].in_use != 0U && now_ns >= g_picker_leases[i].expires_ns) {
+            if (g_picker_leases[i].ro_fd >= 0) {
+                close(g_picker_leases[i].ro_fd);
+            }
+            memset(&g_picker_leases[i], 0, sizeof(g_picker_leases[i]));
+        }
+        if (slot == NULL && g_picker_leases[i].in_use == 0U) {
             slot = &g_picker_leases[i];
-            break;
         }
     }
     if (slot == NULL) {
@@ -1110,7 +1112,7 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
     if (sock_seqpacket < 0 || uri == NULL) {
         return -EINVAL;
     }
-    if (strncmp(uri, "kira-media://", 13) != 0 || strlen(uri) != 45U) {
+    if (strncmp(uri, "kira-media://", 13) != 0 || strnlen(uri, 46U) != 45U) {
         return -EINVAL;
     }
 

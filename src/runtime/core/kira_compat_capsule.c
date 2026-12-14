@@ -117,7 +117,9 @@ size_t kira_compat_build_transcript(const kira_compat_capsule_t *cap,
         return 0U;
     }
 
-    /* Precompute exact required transcript size. */
+    /* Precompute exact required transcript size and cache lengths. */
+    uint16_t key_lens[KIRA_COMPAT_MAX_RULES];
+    uint16_t val_lens[KIRA_COMPAT_MAX_RULES];
     size_t needed = KIRA_COMPAT_DOMAIN_SEP_LEN + 4U + 4U + app_len + 4U;
     for (uint32_t i = 0U; i < cap->rule_count; i++) {
         size_t key_len = strnlen(cap->rules[i].key, sizeof(cap->rules[i].key));
@@ -126,6 +128,8 @@ size_t kira_compat_build_transcript(const kira_compat_capsule_t *cap,
             val_len >= sizeof(cap->rules[i].value)) {
             return 0U;
         }
+        key_lens[i] = (uint16_t)key_len;
+        val_lens[i] = (uint16_t)val_len;
         needed += 4U + 4U + 4U + key_len + 4U + val_len;
     }
 
@@ -155,8 +159,8 @@ size_t kira_compat_build_transcript(const kira_compat_capsule_t *cap,
 
     for (uint32_t i = 0U; i < cap->rule_count; i++) {
         const kira_compat_rule_t *r = &cap->rules[i];
-        size_t key_len = strnlen(r->key, sizeof(r->key));
-        size_t val_len = strnlen(r->value, sizeof(r->value));
+        size_t key_len = key_lens[i];
+        size_t val_len = val_lens[i];
 
         put_le32(out + pos, r->kind);
         pos += 4U;
@@ -210,7 +214,7 @@ int kira_compat_verify_capsule(const kira_compat_capsule_t *cap,
     }
 
     int valid = kira_ed25519_verify(pubkey, transcript, tlen, cap->sig);
-    kira_ed25519_memzero(transcript, sizeof(transcript));
+    kira_ed25519_memzero(transcript, tlen);
 
     return (valid == 1) ? 0 : -EBADMSG;
 }
@@ -533,7 +537,9 @@ size_t kira_actmap_build_transcript(const kira_actmap_t *map,
         return 0U;
     }
 
-    /* Precompute exact required transcript size. */
+    /* Precompute exact required transcript size and cache lengths. */
+    uint16_t soname_lens[KIRA_ACTMAP_MAX_ENTRIES];
+    uint16_t path_lens[KIRA_ACTMAP_MAX_ENTRIES];
     size_t needed = KIRA_ACTMAP_DOMAIN_SEP_LEN +
                     4U + magic_len +
                     4U + /* version */
@@ -549,6 +555,8 @@ size_t kira_actmap_build_transcript(const kira_actmap_t *map,
             path_len >= sizeof(e->resolved_path)) {
             return 0U;
         }
+        soname_lens[i] = (uint16_t)soname_len;
+        path_lens[i] = (uint16_t)path_len;
         needed += 4U + soname_len +
                   4U + path_len +
                   KIRA_ACTMAP_SHA256_SIZE +
@@ -587,8 +595,8 @@ size_t kira_actmap_build_transcript(const kira_actmap_t *map,
 
     for (uint32_t i = 0U; i < map->entry_count; i++) {
         const kira_actmap_entry_t *e = &map->entries[i];
-        size_t soname_len = strnlen(e->soname, sizeof(e->soname));
-        size_t path_len = strnlen(e->resolved_path, sizeof(e->resolved_path));
+        size_t soname_len = soname_lens[i];
+        size_t path_len = path_lens[i];
 
         put_le32(out + pos, (uint32_t)soname_len);
         pos += 4U;
@@ -707,7 +715,7 @@ int kira_actmap_verify_and_seal_memfd(const kira_actmap_t *map,
     }
 
     int valid = kira_ed25519_verify(pubkey, transcript, tlen, map->sig);
-    kira_ed25519_memzero(transcript, sizeof(transcript));
+    kira_ed25519_memzero(transcript, tlen);
     if (valid != 1) {
         return -EBADMSG;
     }
@@ -789,7 +797,7 @@ int kira_actmap_selftest(void)
     }
 
     kira_ed25519_sign(seed, pubkey, transcript, tlen, map.sig);
-    kira_ed25519_memzero(transcript, sizeof(transcript));
+    kira_ed25519_memzero(transcript, tlen);
 
     /* 3. Verify and seal memfd, then confirm write fails with EPERM. */
     int memfd = -1;
@@ -813,10 +821,10 @@ int kira_actmap_selftest(void)
     }
 
     /* 4. Tampered entry must fail with -EBADMSG. */
-    kira_actmap_t tampered = map;
-    tampered.entries[0].flags ^= 0xFFU;
+    kira_actmap_t work = map;
+    work.entries[0].flags ^= 0xFFU;
     memfd = -1;
-    rc = kira_actmap_verify_and_seal_memfd(&tampered, pubkey, 42ULL, &memfd);
+    rc = kira_actmap_verify_and_seal_memfd(&work, pubkey, 42ULL, &memfd);
     if (rc != -EBADMSG || memfd != -1) {
         kira_ed25519_memzero(seed, sizeof(seed));
         if (memfd >= 0) {
@@ -826,21 +834,21 @@ int kira_actmap_selftest(void)
     }
 
     /* 5. '..' path traversal must fail with -EACCES (even if signed). */
-    kira_actmap_t traversal = map;
-    memset(traversal.entries[0].resolved_path, 0,
-           sizeof(traversal.entries[0].resolved_path));
-    memcpy(traversal.entries[0].resolved_path,
+    work = map;
+    memset(work.entries[0].resolved_path, 0,
+           sizeof(work.entries[0].resolved_path));
+    memcpy(work.entries[0].resolved_path,
            "/usr/lib/../etc/evil.so", 23U);
-    tlen = kira_actmap_build_transcript(&traversal, transcript,
+    tlen = kira_actmap_build_transcript(&work, transcript,
                                         sizeof(transcript));
     if (tlen > 0U) {
-        kira_ed25519_sign(seed, pubkey, transcript, tlen, traversal.sig);
-        kira_ed25519_memzero(transcript, sizeof(transcript));
+        kira_ed25519_sign(seed, pubkey, transcript, tlen, work.sig);
+        kira_ed25519_memzero(transcript, tlen);
     }
     kira_ed25519_memzero(seed, sizeof(seed));
 
     memfd = -1;
-    rc = kira_actmap_verify_and_seal_memfd(&traversal, pubkey, 42ULL, &memfd);
+    rc = kira_actmap_verify_and_seal_memfd(&work, pubkey, 42ULL, &memfd);
     if (rc != -EACCES || memfd != -1) {
         if (memfd >= 0) {
             close(memfd);

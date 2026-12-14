@@ -350,12 +350,10 @@ int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
  *   effects:    none.
  */
 uint32_t kira_gm_mask_popcount(uint64_t mask) {
-    uint32_t count = 0u;
-    while (mask != 0u) {
-        mask &= (mask - 1u);
-        count++;
-    }
-    return count;
+    mask -= (mask >> 1) & 0x5555555555555555ULL;
+    mask = (mask & 0x3333333333333333ULL) + ((mask >> 2) & 0x3333333333333333ULL);
+    mask = (mask + (mask >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (uint32_t)((mask * 0x0101010101010101ULL) >> 56);
 }
 
 /*
