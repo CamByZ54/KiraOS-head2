@@ -292,7 +292,7 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
 
     size_t desc_off = 0U;
     if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) || desc_off >= len) {
-        return KIRA_PE_ERR_OPT_HEADER;
+        return KIRA_PE_OK;
     }
     if (dir_size != 0U && (dir_size < 20U || !range_ok(len, desc_off, (size_t)dir_size))) {
         return KIRA_PE_ERR_OPT_HEADER;
