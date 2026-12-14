@@ -23,10 +23,36 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#define KIRA_STEAM_HAS_LINUX_OPENAT2_H 1
+#endif
+#endif
+#ifndef RESOLVE_NO_MAGICLINKS
+#define RESOLVE_NO_MAGICLINKS 0x02ULL
+#endif
+#ifndef RESOLVE_NO_SYMLINKS
+#define RESOLVE_NO_SYMLINKS 0x04ULL
+#endif
+#ifndef RESOLVE_BENEATH
+#define RESOLVE_BENEATH 0x08ULL
+#endif
+#endif /* __linux__ */
+
 /* -------------------------------------------------------------------------
  * Internal helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_steam_ascii_strcasecmp
+ *   requires:   a != NULL && b != NULL.
+ *   ensures:    returns <0, 0, or >0 comparing a and b ASCII case-insensitively.
+ *   terminates: bounded by min(strlen(a), strlen(b)).
+ *   effects:    none (pure read-only comparison).
+ */
 static int kira_steam_ascii_strcasecmp(const char *a, const char *b) {
     while (*a != '\0' && *b != '\0') {
         unsigned char ca = (unsigned char)tolower((unsigned char)*a);
@@ -41,6 +67,14 @@ static int kira_steam_ascii_strcasecmp(const char *a, const char *b) {
            (int)(unsigned char)tolower((unsigned char)*b);
 }
 
+/*
+ * Contract: kira_steam_parse_u64
+ *   requires:   s != NULL, out != NULL.
+ *   ensures:    accepts non-empty ASCII decimal digits within [0, UINT64_MAX]
+ *               and stores result in *out; rejects signs/whitespace/overflow.
+ *   terminates: bounded by strlen(s).
+ *   effects:    mutates *out on success only.
+ */
 static int kira_steam_parse_u64(const char *s, uint64_t *out) {
     if (s == NULL || *s == '\0' || out == NULL) {
         return KIRA_STEAM_ERR_FORMAT;
@@ -60,8 +94,16 @@ static int kira_steam_parse_u64(const char *s, uint64_t *out) {
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_parse_u32
+ *   requires:   s != NULL, out != NULL.
+ *   ensures:    accepts non-empty ASCII decimal digits within [0, UINT32_MAX]
+ *               and stores result in *out.
+ *   terminates: bounded by strlen(s).
+ *   effects:    mutates *out on success only.
+ */
 static int kira_steam_parse_u32(const char *s, uint32_t *out) {
-    uint64_t tmp = 0;
+    uint64_t tmp = 0U;
     int rc = kira_steam_parse_u64(s, &tmp);
     if (rc != KIRA_STEAM_OK || tmp > (uint64_t)UINT32_MAX) {
         return KIRA_STEAM_ERR_FORMAT;
@@ -70,6 +112,14 @@ static int kira_steam_parse_u32(const char *s, uint32_t *out) {
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_copy_str
+ *   requires:   dst != NULL && dst_sz > 0 (otherwise no-op).
+ *   ensures:    copies up to dst_sz - 1 bytes from src (or "" if src == NULL)
+ *               and always NUL-terminates dst.
+ *   terminates: bounded by min(strlen(src), dst_sz).
+ *   effects:    mutates dst[0..dst_sz).
+ */
 static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
     if (dst == NULL || dst_sz == 0U) {
         return;
@@ -86,7 +136,14 @@ static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
     dst[len] = '\0';
 }
 
-/* Strip trailing '/' characters (preserving "/" if root); reject truncation. */
+/*
+ * Contract: kira_steam_trim_trailing_slashes
+ *   requires:   src != NULL, dst != NULL, dst_sz > 0.
+ *   ensures:    strips trailing '/' characters (preserving "/" for root) and
+ *               rejects truncation with KIRA_STEAM_ERR_BUFSIZE.
+ *   terminates: bounded by strlen(src).
+ *   effects:    mutates dst[0..dst_sz).
+ */
 static int kira_steam_trim_trailing_slashes(const char *src, char *dst, size_t dst_sz) {
     if (src == NULL || dst == NULL || dst_sz == 0U) {
         return KIRA_STEAM_ERR_ARGS;
@@ -104,6 +161,13 @@ static int kira_steam_trim_trailing_slashes(const char *src, char *dst, size_t d
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_ends_with
+ *   requires:   str != NULL && suffix != NULL.
+ *   ensures:    returns true iff str ends with suffix.
+ *   terminates: bounded by strlen(str) + strlen(suffix).
+ *   effects:    none (pure read-only predicate).
+ */
 static bool kira_steam_ends_with(const char *str, const char *suffix) {
     size_t slen = strlen(str);
     size_t suflen = strlen(suffix);
@@ -199,6 +263,76 @@ static bool kira_steam_is_safe_display_name(const char *name) {
 }
 
 /*
+ * Contract: kira_steam_openat2_nosym
+ *   requires:   path != NULL && out_fd != NULL; dirfd >= 0 or dirfd == AT_FDCWD.
+ *   ensures:    opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS (and
+ *               RESOLVE_BENEATH when dirfd != AT_FDCWD), falling back to
+ *               openat(..., O_NOFOLLOW | O_CLOEXEC) only on ENOSYS/non-Linux;
+ *               maps symlink/traversal errors to KIRA_STEAM_ERR_UNSAFE.
+ *   terminates: O(1) syscall with EINTR retry.
+ *   effects:    opens kernel file descriptor stored in *out_fd on success.
+ */
+static int kira_steam_openat2_nosym(int dirfd,
+                                    const char *path,
+                                    int flags,
+                                    uint64_t resolve_flags,
+                                    int *out_fd) {
+    if (path == NULL || path[0] == '\0' || out_fd == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_fd = -1;
+
+#if defined(__linux__) && defined(SYS_openat2)
+#ifdef KIRA_STEAM_HAS_LINUX_OPENAT2_H
+    struct open_how how;
+#else
+    struct {
+        uint64_t flags;
+        uint64_t mode;
+        uint64_t resolve;
+    } how;
+#endif
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(unsigned int)(flags | O_CLOEXEC);
+    how.mode = 0U;
+    how.resolve = resolve_flags | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    if (dirfd != AT_FDCWD) {
+        how.resolve |= RESOLVE_BENEATH;
+    }
+
+    long rc;
+    do {
+        rc = syscall(SYS_openat2, dirfd, path, &how, sizeof(how));
+    } while (rc < 0 && errno == EINTR);
+    if (rc >= 0) {
+        *out_fd = (int)rc;
+        return KIRA_STEAM_OK;
+    }
+    if (errno != ENOSYS) {
+        if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) {
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        return KIRA_STEAM_ERR_IO;
+    }
+#else
+    (void)resolve_flags;
+#endif
+
+    int fd;
+    do {
+        fd = openat(dirfd, path, flags | O_NOFOLLOW | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == ELOOP || errno == ENOTDIR) {
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        return KIRA_STEAM_ERR_IO;
+    }
+    *out_fd = fd;
+    return KIRA_STEAM_OK;
+}
+
+/*
  * Contract: kira_steam_dosdevices_z_isolated
  *   requires:   parent_fd >= 0 is an O_NOFOLLOW-pinned directory descriptor;
  *               subname != NULL ("dosdevices").
@@ -261,6 +395,13 @@ typedef struct {
     const char *p;
 } kira_acf_lexer_t;
 
+/*
+ * Contract: kira_acf_skip_ws
+ *   requires:   lex != NULL && lex->p != NULL.
+ *   ensures:    advances lex->p past ASCII whitespace and '//' line comments.
+ *   terminates: bounded by remaining input length.
+ *   effects:    advances lex->p only.
+ */
 static void kira_acf_skip_ws(kira_acf_lexer_t *lex) {
     for (;;) {
         while (*lex->p == ' ' || *lex->p == '\t' || *lex->p == '\r' || *lex->p == '\n') {
@@ -411,6 +552,179 @@ static int kira_acf_skip_object(kira_acf_lexer_t *lex, unsigned int depth) {
             return KIRA_STEAM_ERR_SYNTAX;
         }
     }
+}
+
+/* -------------------------------------------------------------------------
+ * Launch path resolution & streaming helpers (keeps stack frames < 512 B)
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    char clean_proton[KIRA_STEAM_MAX_PATH];
+    char clean_compat[KIRA_STEAM_MAX_PATH];
+    char clean_steamapps[KIRA_STEAM_MAX_PATH];
+    char proton_dir[KIRA_STEAM_MAX_PATH];
+    char raw_compat_data[KIRA_STEAM_MAX_PATH + 32U];
+    char raw_client_path[KIRA_STEAM_MAX_PATH];
+    char raw_proton_bin[KIRA_STEAM_MAX_PATH + 16U];
+    char raw_target[KIRA_STEAM_TARGET_MAX];
+} kira_steam_launch_scratch_t;
+
+/*
+ * Contract: kira_steam_resolve_launch_paths
+ *   requires:   game, proton_path, compatdata_root, sc != NULL.
+ *   ensures:    validates game/proton/compatdata inputs, normalizes trailing
+ *               slashes, derives compatdata, client install, proton bin/dir,
+ *               and target game paths, and re-validates all outputs.
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH.
+ *   effects:    mutates *sc only.
+ */
+static int kira_steam_resolve_launch_paths(const kira_steam_game_t *game,
+                                           const char *proton_path,
+                                           const char *compatdata_root,
+                                           kira_steam_launch_scratch_t *sc) {
+    if (game == NULL || proton_path == NULL || compatdata_root == NULL || sc == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    if (proton_path[0] == '\0' || compatdata_root[0] == '\0' ||
+        game->appid == 0U || game->installdir[0] == '\0') {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+
+    if (!kira_steam_is_safe_installdir(game->installdir) ||
+        !kira_steam_is_safe_path(proton_path) ||
+        !kira_steam_is_safe_path(compatdata_root) ||
+        (game->steamapps_dir[0] != '\0' && !kira_steam_is_safe_path(game->steamapps_dir))) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    if (kira_steam_trim_trailing_slashes(proton_path, sc->clean_proton, sizeof(sc->clean_proton)) != KIRA_STEAM_OK ||
+        kira_steam_trim_trailing_slashes(compatdata_root, sc->clean_compat, sizeof(sc->clean_compat)) != KIRA_STEAM_OK ||
+        kira_steam_trim_trailing_slashes(game->steamapps_dir, sc->clean_steamapps, sizeof(sc->clean_steamapps)) != KIRA_STEAM_OK) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    /* 1. STEAM_COMPAT_DATA_PATH = <compatdata_root>/<appid> */
+    int n = (strcmp(sc->clean_compat, "/") == 0)
+                ? snprintf(sc->raw_compat_data, sizeof(sc->raw_compat_data), "/%u", game->appid)
+                : snprintf(sc->raw_compat_data, sizeof(sc->raw_compat_data), "%s/%u", sc->clean_compat, game->appid);
+    if (n < 0 || (size_t)n >= sizeof(sc->raw_compat_data)) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    /* 2. STEAM_COMPAT_CLIENT_INSTALL_PATH */
+    if (sc->clean_steamapps[0] != '\0' && kira_steam_ends_with(sc->clean_steamapps, "/steamapps")) {
+        size_t base_len = strlen(sc->clean_steamapps) - (sizeof("/steamapps") - 1U);
+        if (base_len == 0U) {
+            kira_steam_copy_str(sc->raw_client_path, sizeof(sc->raw_client_path), "/");
+        } else {
+            if (base_len >= sizeof(sc->raw_client_path)) {
+                return KIRA_STEAM_ERR_BUFSIZE;
+            }
+            memcpy(sc->raw_client_path, sc->clean_steamapps, base_len);
+            sc->raw_client_path[base_len] = '\0';
+        }
+    } else if (kira_steam_ends_with(sc->clean_compat, "/steamapps/compatdata")) {
+        size_t base_len = strlen(sc->clean_compat) - (sizeof("/steamapps/compatdata") - 1U);
+        if (base_len == 0U) {
+            kira_steam_copy_str(sc->raw_client_path, sizeof(sc->raw_client_path), "/");
+        } else {
+            if (base_len >= sizeof(sc->raw_client_path)) {
+                return KIRA_STEAM_ERR_BUFSIZE;
+            }
+            memcpy(sc->raw_client_path, sc->clean_compat, base_len);
+            sc->raw_client_path[base_len] = '\0';
+        }
+    } else {
+        kira_steam_copy_str(sc->raw_client_path, sizeof(sc->raw_client_path), "/usr/share/steam");
+    }
+
+    /* 3. Proton executable & parent directory */
+    if (kira_steam_ends_with(sc->clean_proton, "/proton")) {
+        n = snprintf(sc->raw_proton_bin, sizeof(sc->raw_proton_bin), "%s", sc->clean_proton);
+        size_t dir_len = strlen(sc->clean_proton) - (sizeof("/proton") - 1U);
+        if (dir_len == 0U) {
+            kira_steam_copy_str(sc->proton_dir, sizeof(sc->proton_dir), "/");
+        } else {
+            if (dir_len >= sizeof(sc->proton_dir)) {
+                return KIRA_STEAM_ERR_BUFSIZE;
+            }
+            memcpy(sc->proton_dir, sc->clean_proton, dir_len);
+            sc->proton_dir[dir_len] = '\0';
+        }
+    } else if (strcmp(sc->clean_proton, "/") == 0) {
+        n = snprintf(sc->raw_proton_bin, sizeof(sc->raw_proton_bin), "/proton");
+        kira_steam_copy_str(sc->proton_dir, sizeof(sc->proton_dir), "/");
+    } else {
+        n = snprintf(sc->raw_proton_bin, sizeof(sc->raw_proton_bin), "%s/proton", sc->clean_proton);
+        kira_steam_copy_str(sc->proton_dir, sizeof(sc->proton_dir), sc->clean_proton);
+    }
+    if (n < 0 || (size_t)n >= sizeof(sc->raw_proton_bin)) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    /* 4. Target game directory */
+    if (sc->clean_steamapps[0] != '\0') {
+        n = (strcmp(sc->clean_steamapps, "/") == 0)
+                ? snprintf(sc->raw_target, sizeof(sc->raw_target), "/common/%s", game->installdir)
+                : snprintf(sc->raw_target, sizeof(sc->raw_target), "%s/common/%s", sc->clean_steamapps, game->installdir);
+    } else if (kira_steam_ends_with(sc->clean_compat, "/compatdata")) {
+        size_t base_len = strlen(sc->clean_compat) - (sizeof("/compatdata") - 1U);
+        n = snprintf(sc->raw_target, sizeof(sc->raw_target),
+                     "%.*s/common/%s", (int)base_len, sc->clean_compat, game->installdir);
+    } else {
+        n = snprintf(sc->raw_target, sizeof(sc->raw_target), "common/%s", game->installdir);
+    }
+    if (n < 0 || (size_t)n >= sizeof(sc->raw_target)) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    if (!kira_steam_is_safe_path(sc->raw_compat_data) ||
+        !kira_steam_is_safe_path(sc->raw_client_path) ||
+        !kira_steam_is_safe_path(sc->raw_proton_bin) ||
+        !kira_steam_is_safe_path(sc->raw_target)) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_append_str
+ *   requires:   dst != NULL, pos != NULL, lit != NULL, *pos < dst_sz.
+ *   ensures:    appends lit to dst[*pos..dst_sz) with NUL termination, or
+ *               returns KIRA_STEAM_ERR_BUFSIZE without overflow.
+ *   terminates: bounded by strlen(lit).
+ *   effects:    mutates dst and *pos.
+ */
+static int kira_steam_append_str(char *dst, size_t dst_sz, size_t *pos, const char *lit) {
+    size_t lit_len = strlen(lit);
+    if (*pos >= dst_sz || lit_len >= dst_sz - *pos) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    memcpy(dst + *pos, lit, lit_len);
+    *pos += lit_len;
+    dst[*pos] = '\0';
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_append_escaped
+ *   requires:   dst != NULL, pos != NULL, src != NULL, *pos < dst_sz.
+ *   ensures:    appends shell-escaped src directly into dst[*pos..dst_sz),
+ *               rejecting control/non-ASCII bytes with KIRA_STEAM_ERR_UNSAFE.
+ *   terminates: bounded by strlen(src).
+ *   effects:    mutates dst and *pos.
+ */
+static int kira_steam_append_escaped(char *dst, size_t dst_sz, size_t *pos, const char *src) {
+    if (*pos >= dst_sz) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    int rc = kira_steam_shell_escape(src, dst + *pos, dst_sz - *pos);
+    if (rc != KIRA_STEAM_OK) {
+        return rc;
+    }
+    *pos += strlen(dst + *pos);
+    return KIRA_STEAM_OK;
 }
 
 /* -------------------------------------------------------------------------
@@ -707,6 +1021,13 @@ static bool kira_steam_is_manifest_filename(const char *filename, uint32_t *out_
     return kira_steam_compat_validate_appid_str(id_buf, out_appid) == KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_cmp_game_appid
+ *   requires:   a != NULL && b != NULL (both pointing to kira_steam_game_t).
+ *   ensures:    returns -1, 0, or 1 ordering games ascending by appid.
+ *   terminates: O(1).
+ *   effects:    none (pure qsort comparator).
+ */
 static int kira_steam_cmp_game_appid(const void *a, const void *b) {
     const kira_steam_game_t *ga = (const kira_steam_game_t *)a;
     const kira_steam_game_t *gb = (const kira_steam_game_t *)b;
@@ -909,10 +1230,10 @@ int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz) {
  * Contract: kira_steam_build_launch_cmd
  *   requires:   game, proton_path, compatdata_root, out_cmd != NULL; cmd_sz > 0.
  *   ensures:    validates paths/installdir against traversal/control bytes,
- *               re-validates constructed paths, and escapes shell metacharacters
- *               inside double quotes.
+ *               re-validates constructed paths, escapes shell metacharacters
+ *               inside double quotes, and keeps stack frame < 512 B.
  *   terminates: bounded by KIRA_STEAM_MAX_PATH.
- *   effects:    writes out_cmd only.
+ *   effects:    allocates temporary scratch via kira_huge_alloc; writes out_cmd.
  */
 int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
                                 const char *proton_path,
@@ -925,134 +1246,248 @@ int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
     }
     out_cmd[0] = '\0';
 
-    if (proton_path[0] == '\0' || compatdata_root[0] == '\0' ||
-        game->appid == 0U || game->installdir[0] == '\0') {
+    kira_huge_buf_t scratch_buf = { 0 };
+    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf)) {
+        return KIRA_STEAM_ERR_NOMEM;
+    }
+    kira_steam_launch_scratch_t *sc = (kira_steam_launch_scratch_t *)scratch_buf.ptr;
+
+    int rc = kira_steam_resolve_launch_paths(game, proton_path, compatdata_root, sc);
+    if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        return rc;
+    }
+
+    size_t pos = 0U;
+    rc = kira_steam_append_str(out_cmd, cmd_sz, &pos, "STEAM_COMPAT_DATA_PATH=\"");
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_escaped(out_cmd, cmd_sz, &pos, sc->raw_compat_data);
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_str(out_cmd, cmd_sz, &pos, "\" STEAM_COMPAT_CLIENT_INSTALL_PATH=\"");
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_escaped(out_cmd, cmd_sz, &pos, sc->raw_client_path);
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_str(out_cmd, cmd_sz, &pos, "\" \"");
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_escaped(out_cmd, cmd_sz, &pos, sc->raw_proton_bin);
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_str(out_cmd, cmd_sz, &pos, "\" run \"");
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_escaped(out_cmd, cmd_sz, &pos, sc->raw_target);
+    }
+    if (rc == KIRA_STEAM_OK) {
+        rc = kira_steam_append_str(out_cmd, cmd_sz, &pos, "\"");
+    }
+
+    kira_huge_free(&scratch_buf);
+    if (rc != KIRA_STEAM_OK) {
+        out_cmd[0] = '\0';
+        return rc;
+    }
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_launch_desc_close
+ *   requires:   desc may be NULL or a valid kira_steam_launch_desc_t pointer.
+ *   ensures:    closes any open file descriptors (>= 0), resets all FDs to -1,
+ *               and clears argv/envp pointers.
+ *   terminates: O(1).
+ *   effects:    closes FDs and mutates *desc.
+ */
+void kira_steam_launch_desc_close(kira_steam_launch_desc_t *desc) {
+    if (desc == NULL) {
+        return;
+    }
+    if (desc->proton_bin_fd >= 0) {
+        close(desc->proton_bin_fd);
+    }
+    if (desc->proton_dir_fd >= 0) {
+        close(desc->proton_dir_fd);
+    }
+    if (desc->compatdata_fd >= 0) {
+        close(desc->compatdata_fd);
+    }
+    if (desc->game_dir_fd >= 0) {
+        close(desc->game_dir_fd);
+    }
+    memset(desc, 0, sizeof(*desc));
+    desc->proton_dir_fd = -1;
+    desc->proton_bin_fd = -1;
+    desc->compatdata_fd = -1;
+    desc->game_dir_fd = -1;
+}
+
+/*
+ * Contract: kira_steam_build_launch_desc
+ *   requires:   game, proton_path, compatdata_root, out_desc != NULL.
+ *   ensures:    resolves launch paths, populates execve-ready argv/envp arrays,
+ *               and pins proton_dir_fd, proton_bin_fd, compatdata_fd, and
+ *               game_dir_fd using openat2(RESOLVE_NO_SYMLINKS) (fail-closed on
+ *               symlinks or invalid file types).
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH and 4 open/fstat sequences.
+ *   effects:    allocates temporary scratch via kira_huge_alloc; opens FDs and
+ *               mutates *out_desc (closes all FDs on failure).
+ */
+int kira_steam_build_launch_desc(const kira_steam_game_t *game,
+                                 const char *proton_path,
+                                 const char *compatdata_root,
+                                 kira_steam_launch_desc_t *out_desc) {
+    if (game == NULL || proton_path == NULL || compatdata_root == NULL || out_desc == NULL) {
         return KIRA_STEAM_ERR_ARGS;
     }
 
-    if (!kira_steam_is_safe_installdir(game->installdir) ||
-        !kira_steam_is_safe_path(proton_path) ||
-        !kira_steam_is_safe_path(compatdata_root) ||
-        (game->steamapps_dir[0] != '\0' && !kira_steam_is_safe_path(game->steamapps_dir))) {
+    memset(out_desc, 0, sizeof(*out_desc));
+    out_desc->proton_dir_fd = -1;
+    out_desc->proton_bin_fd = -1;
+    out_desc->compatdata_fd = -1;
+    out_desc->game_dir_fd = -1;
+
+    kira_huge_buf_t scratch_buf = { 0 };
+    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf)) {
+        return KIRA_STEAM_ERR_NOMEM;
+    }
+    kira_steam_launch_scratch_t *sc = (kira_steam_launch_scratch_t *)scratch_buf.ptr;
+
+    int rc = kira_steam_resolve_launch_paths(game, proton_path, compatdata_root, sc);
+    if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        return rc;
+    }
+
+    int n = snprintf(out_desc->proton_bin, sizeof(out_desc->proton_bin), "%s", sc->raw_proton_bin);
+    if (n < 0 || (size_t)n >= sizeof(out_desc->proton_bin)) {
+        kira_huge_free(&scratch_buf);
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    n = snprintf(out_desc->game_target, sizeof(out_desc->game_target), "%s", sc->raw_target);
+    if (n < 0 || (size_t)n >= sizeof(out_desc->game_target)) {
+        kira_huge_free(&scratch_buf);
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    n = snprintf(out_desc->env_compat_data, sizeof(out_desc->env_compat_data),
+                 "STEAM_COMPAT_DATA_PATH=%s", sc->raw_compat_data);
+    if (n < 0 || (size_t)n >= sizeof(out_desc->env_compat_data)) {
+        kira_huge_free(&scratch_buf);
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    n = snprintf(out_desc->env_client_install, sizeof(out_desc->env_client_install),
+                 "STEAM_COMPAT_CLIENT_INSTALL_PATH=%s", sc->raw_client_path);
+    if (n < 0 || (size_t)n >= sizeof(out_desc->env_client_install)) {
+        kira_huge_free(&scratch_buf);
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    /* 1. Pin Proton directory & binary with openat2(RESOLVE_NO_SYMLINKS) */
+    rc = kira_steam_openat2_nosym(AT_FDCWD, sc->proton_dir, O_RDONLY | O_DIRECTORY, 0U,
+                                  &out_desc->proton_dir_fd);
+    if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
+        return rc;
+    }
+    struct stat st;
+    if (fstat(out_desc->proton_dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_UNSAFE;
     }
 
-    char clean_proton[KIRA_STEAM_MAX_PATH];
-    char clean_compat[KIRA_STEAM_MAX_PATH];
-    char clean_steamapps[KIRA_STEAM_MAX_PATH];
-
-    if (kira_steam_trim_trailing_slashes(proton_path, clean_proton, sizeof(clean_proton)) != KIRA_STEAM_OK ||
-        kira_steam_trim_trailing_slashes(compatdata_root, clean_compat, sizeof(clean_compat)) != KIRA_STEAM_OK ||
-        kira_steam_trim_trailing_slashes(game->steamapps_dir, clean_steamapps, sizeof(clean_steamapps)) != KIRA_STEAM_OK) {
-        return KIRA_STEAM_ERR_BUFSIZE;
+    rc = kira_steam_openat2_nosym(out_desc->proton_dir_fd, "proton", O_RDONLY, 0U,
+                                  &out_desc->proton_bin_fd);
+    if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
+        return rc;
     }
-
-    /* 1. STEAM_COMPAT_DATA_PATH = <compatdata_root>/<appid> */
-    char raw_compat_data[KIRA_STEAM_MAX_PATH + 32U];
-    int n = (strcmp(clean_compat, "/") == 0)
-                ? snprintf(raw_compat_data, sizeof(raw_compat_data), "/%u", game->appid)
-                : snprintf(raw_compat_data, sizeof(raw_compat_data), "%s/%u", clean_compat, game->appid);
-    if (n < 0 || (size_t)n >= sizeof(raw_compat_data)) {
-        return KIRA_STEAM_ERR_BUFSIZE;
-    }
-
-    /* 2. STEAM_COMPAT_CLIENT_INSTALL_PATH */
-    char raw_client_path[KIRA_STEAM_MAX_PATH];
-    if (clean_steamapps[0] != '\0' && kira_steam_ends_with(clean_steamapps, "/steamapps")) {
-        size_t base_len = strlen(clean_steamapps) - (sizeof("/steamapps") - 1U);
-        if (base_len == 0U) {
-            kira_steam_copy_str(raw_client_path, sizeof(raw_client_path), "/");
-        } else {
-            if (base_len >= sizeof(raw_client_path)) {
-                return KIRA_STEAM_ERR_BUFSIZE;
-            }
-            memcpy(raw_client_path, clean_steamapps, base_len);
-            raw_client_path[base_len] = '\0';
-        }
-    } else if (kira_steam_ends_with(clean_compat, "/steamapps/compatdata")) {
-        size_t base_len = strlen(clean_compat) - (sizeof("/steamapps/compatdata") - 1U);
-        if (base_len == 0U) {
-            kira_steam_copy_str(raw_client_path, sizeof(raw_client_path), "/");
-        } else {
-            if (base_len >= sizeof(raw_client_path)) {
-                return KIRA_STEAM_ERR_BUFSIZE;
-            }
-            memcpy(raw_client_path, clean_compat, base_len);
-            raw_client_path[base_len] = '\0';
-        }
-    } else {
-        kira_steam_copy_str(raw_client_path, sizeof(raw_client_path), "/usr/share/steam");
-    }
-
-    /* 3. Proton executable: <proton_path>/proton (avoid duplicate /proton) */
-    char raw_proton_bin[KIRA_STEAM_MAX_PATH + 16U];
-    if (kira_steam_ends_with(clean_proton, "/proton")) {
-        n = snprintf(raw_proton_bin, sizeof(raw_proton_bin), "%s", clean_proton);
-    } else if (strcmp(clean_proton, "/") == 0) {
-        n = snprintf(raw_proton_bin, sizeof(raw_proton_bin), "/proton");
-    } else {
-        n = snprintf(raw_proton_bin, sizeof(raw_proton_bin), "%s/proton", clean_proton);
-    }
-    if (n < 0 || (size_t)n >= sizeof(raw_proton_bin)) {
-        return KIRA_STEAM_ERR_BUFSIZE;
-    }
-
-    /* 4. Target game directory */
-    char raw_target[KIRA_STEAM_MAX_PATH * 2U];
-    if (clean_steamapps[0] != '\0') {
-        n = (strcmp(clean_steamapps, "/") == 0)
-                ? snprintf(raw_target, sizeof(raw_target), "/common/%s", game->installdir)
-                : snprintf(raw_target, sizeof(raw_target), "%s/common/%s", clean_steamapps, game->installdir);
-    } else if (kira_steam_ends_with(clean_compat, "/compatdata")) {
-        size_t base_len = strlen(clean_compat) - (sizeof("/compatdata") - 1U);
-        n = snprintf(raw_target, sizeof(raw_target),
-                     "%.*s/common/%s", (int)base_len, clean_compat, game->installdir);
-    } else {
-        n = snprintf(raw_target, sizeof(raw_target), "common/%s", game->installdir);
-    }
-    if (n < 0 || (size_t)n >= sizeof(raw_target)) {
-        return KIRA_STEAM_ERR_BUFSIZE;
-    }
-
-    if (!kira_steam_is_safe_path(raw_compat_data) ||
-        !kira_steam_is_safe_path(raw_client_path) ||
-        !kira_steam_is_safe_path(raw_proton_bin) ||
-        !kira_steam_is_safe_path(raw_target)) {
+    if (fstat(out_desc->proton_bin_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_UNSAFE;
     }
 
-    /* Shell-escape all four components for safe double-quoted expansion */
-    char esc_compat[KIRA_STEAM_MAX_PATH * 2U];
-    char esc_client[KIRA_STEAM_MAX_PATH * 2U];
-    char esc_proton[KIRA_STEAM_MAX_PATH * 2U];
-    char esc_target[KIRA_STEAM_MAX_PATH * 3U];
-
-    int rc = kira_steam_shell_escape(raw_compat_data, esc_compat, sizeof(esc_compat));
+    /* 2. Pin compatdata/<appid> directory beneath compatdata_root */
+    int compat_root_fd = -1;
+    rc = kira_steam_openat2_nosym(AT_FDCWD, sc->clean_compat, O_RDONLY | O_DIRECTORY, 0U,
+                                  &compat_root_fd);
     if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return rc;
     }
-    rc = kira_steam_shell_escape(raw_client_path, esc_client, sizeof(esc_client));
-    if (rc != KIRA_STEAM_OK) {
-        return rc;
-    }
-    rc = kira_steam_shell_escape(raw_proton_bin, esc_proton, sizeof(esc_proton));
-    if (rc != KIRA_STEAM_OK) {
-        return rc;
-    }
-    rc = kira_steam_shell_escape(raw_target, esc_target, sizeof(esc_target));
-    if (rc != KIRA_STEAM_OK) {
-        return rc;
-    }
-
-    n = snprintf(out_cmd, cmd_sz,
-                 "STEAM_COMPAT_DATA_PATH=\"%s\" "
-                 "STEAM_COMPAT_CLIENT_INSTALL_PATH=\"%s\" "
-                 "\"%s\" run \"%s\"",
-                 esc_compat, esc_client, esc_proton, esc_target);
-    if (n < 0 || (size_t)n >= cmd_sz) {
-        out_cmd[0] = '\0';
+    char appid_rel[32];
+    n = snprintf(appid_rel, sizeof(appid_rel), "%u", game->appid);
+    if (n <= 0 || (size_t)n >= sizeof(appid_rel)) {
+        close(compat_root_fd);
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_BUFSIZE;
     }
+    rc = kira_steam_openat2_nosym(compat_root_fd, appid_rel, O_RDONLY | O_DIRECTORY, 0U,
+                                  &out_desc->compatdata_fd);
+    close(compat_root_fd);
+    if (rc != KIRA_STEAM_OK) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
+        return rc;
+    }
+    if (fstat(out_desc->compatdata_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    /* 3. Pin game install directory with RESOLVE_NO_SYMLINKS */
+    if (sc->clean_steamapps[0] != '\0') {
+        int steamapps_fd = -1;
+        rc = kira_steam_openat2_nosym(AT_FDCWD, sc->clean_steamapps, O_RDONLY | O_DIRECTORY, 0U,
+                                      &steamapps_fd);
+        if (rc != KIRA_STEAM_OK) {
+            kira_huge_free(&scratch_buf);
+            kira_steam_launch_desc_close(out_desc);
+            return rc;
+        }
+        int common_fd = -1;
+        rc = kira_steam_openat2_nosym(steamapps_fd, "common", O_RDONLY | O_DIRECTORY, 0U,
+                                      &common_fd);
+        close(steamapps_fd);
+        if (rc != KIRA_STEAM_OK) {
+            kira_huge_free(&scratch_buf);
+            kira_steam_launch_desc_close(out_desc);
+            return rc;
+        }
+        rc = kira_steam_openat2_nosym(common_fd, game->installdir, O_RDONLY | O_DIRECTORY, 0U,
+                                      &out_desc->game_dir_fd);
+        close(common_fd);
+    } else {
+        rc = kira_steam_openat2_nosym(AT_FDCWD, sc->raw_target, O_RDONLY | O_DIRECTORY, 0U,
+                                      &out_desc->game_dir_fd);
+    }
+    kira_huge_free(&scratch_buf);
+
+    if (rc != KIRA_STEAM_OK) {
+        kira_steam_launch_desc_close(out_desc);
+        return rc;
+    }
+    if (fstat(out_desc->game_dir_fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        kira_steam_launch_desc_close(out_desc);
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    out_desc->argv[0] = out_desc->proton_bin;
+    out_desc->argv[1] = "run";
+    out_desc->argv[2] = out_desc->game_target;
+    out_desc->argv[3] = NULL;
+
+    out_desc->envp[0] = out_desc->env_compat_data;
+    out_desc->envp[1] = out_desc->env_client_install;
+    out_desc->envp[2] = NULL;
 
     return KIRA_STEAM_OK;
 }
@@ -1106,4 +1541,171 @@ int kira_steam_resolve_compat_verdict(kira_anticheat_t ac,
     out->eevdf_slice_ns = KIRA_STEAM_EEVDF_SLICE_NS;
     kira_steam_copy_str(out->runtime_note, sizeof(out->runtime_note), note);
     return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_compat_selftest
+ *   requires:   none.
+ *   ensures:    verifies HugePage advise, shrunk launch_cmd, structured argv/envp,
+ *               openat2(RESOLVE_NO_SYMLINKS) FD pinning, and symlink rejection.
+ *   terminates: bounded by temp directory creation, checks, and cleanup.
+ *   effects:    creates and removes temporary files/dirs under /tmp.
+ */
+int kira_steam_compat_selftest(void) {
+    if (!kira_huge_selftest()) {
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    char tmpl[] = "/tmp/kira_steam_st_XXXXXX";
+    char *root = mkdtemp(tmpl);
+    if (root == NULL) {
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    int result = KIRA_STEAM_ERR_IO;
+    char proton_dir[256];
+    char proton_bin[256];
+    char proton_evil[256];
+    char steamapps[256];
+    char common_dir[256];
+    char game_dir[256];
+    char sym_game_dir[256];
+    char compat_dir[256];
+    char app_compat[256];
+    char sym_compat[256];
+
+    if (snprintf(proton_dir, sizeof(proton_dir), "%s/proton_dir", root) >= (int)sizeof(proton_dir) ||
+        snprintf(proton_bin, sizeof(proton_bin), "%s/proton", proton_dir) >= (int)sizeof(proton_bin) ||
+        snprintf(proton_evil, sizeof(proton_evil), "%s/evil_proton", root) >= (int)sizeof(proton_evil) ||
+        snprintf(steamapps, sizeof(steamapps), "%s/steamapps", root) >= (int)sizeof(steamapps) ||
+        snprintf(common_dir, sizeof(common_dir), "%s/common", steamapps) >= (int)sizeof(common_dir) ||
+        snprintf(game_dir, sizeof(game_dir), "%s/TestGame", common_dir) >= (int)sizeof(game_dir) ||
+        snprintf(sym_game_dir, sizeof(sym_game_dir), "%s/SymGame", common_dir) >= (int)sizeof(sym_game_dir) ||
+        snprintf(compat_dir, sizeof(compat_dir), "%s/compatdata", steamapps) >= (int)sizeof(compat_dir) ||
+        snprintf(app_compat, sizeof(app_compat), "%s/620", compat_dir) >= (int)sizeof(app_compat) ||
+        snprintf(sym_compat, sizeof(sym_compat), "%s/621", compat_dir) >= (int)sizeof(sym_compat)) {
+        rmdir(root);
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
+    if (mkdir(proton_dir, 0755) != 0 ||
+        mkdir(steamapps, 0755) != 0 ||
+        mkdir(common_dir, 0755) != 0 ||
+        mkdir(game_dir, 0755) != 0 ||
+        mkdir(compat_dir, 0755) != 0 ||
+        mkdir(app_compat, 0700) != 0) {
+        goto cleanup;
+    }
+
+    {
+        FILE *fp = fopen(proton_bin, "wb");
+        if (fp == NULL) {
+            goto cleanup;
+        }
+        (void)fwrite("#!/bin/sh\n", 1U, 10U, fp);
+        (void)fclose(fp);
+
+        fp = fopen(proton_evil, "wb");
+        if (fp == NULL) {
+            goto cleanup;
+        }
+        (void)fwrite("#!/bin/sh\n", 1U, 10U, fp);
+        (void)fclose(fp);
+    }
+
+    if (symlink(game_dir, sym_game_dir) != 0 ||
+        symlink(app_compat, sym_compat) != 0) {
+        goto cleanup;
+    }
+
+    kira_steam_game_t g;
+    memset(&g, 0, sizeof(g));
+    g.appid = 620U;
+    kira_steam_copy_str(g.name, sizeof(g.name), "Portal 2");
+    kira_steam_copy_str(g.installdir, sizeof(g.installdir), "TestGame");
+    kira_steam_copy_str(g.steamapps_dir, sizeof(g.steamapps_dir), steamapps);
+    g.state_flags = KIRA_STEAM_STATE_FULLY_INSTALLED;
+    g.is_fully_installed = true;
+
+    char cmd[1024];
+    if (kira_steam_build_launch_cmd(&g, proton_dir, compat_dir, cmd, sizeof(cmd)) != KIRA_STEAM_OK) {
+        result = KIRA_STEAM_ERR_FORMAT;
+        goto cleanup;
+    }
+    if (strstr(cmd, "STEAM_COMPAT_DATA_PATH=") == NULL ||
+        strstr(cmd, "STEAM_COMPAT_CLIENT_INSTALL_PATH=") == NULL ||
+        strstr(cmd, "\" run \"") == NULL) {
+        result = KIRA_STEAM_ERR_FORMAT;
+        goto cleanup;
+    }
+
+    kira_steam_launch_desc_t desc;
+    int rc = kira_steam_build_launch_desc(&g, proton_dir, compat_dir, &desc);
+    if (rc != KIRA_STEAM_OK ||
+        desc.proton_dir_fd < 0 || desc.proton_bin_fd < 0 ||
+        desc.compatdata_fd < 0 || desc.game_dir_fd < 0 ||
+        desc.argv[0] != desc.proton_bin ||
+        strcmp(desc.argv[1], "run") != 0 ||
+        desc.argv[2] != desc.game_target ||
+        desc.argv[3] != NULL ||
+        desc.envp[0] != desc.env_compat_data ||
+        desc.envp[1] != desc.env_client_install ||
+        desc.envp[2] != NULL ||
+        strncmp(desc.envp[0], "STEAM_COMPAT_DATA_PATH=", 23U) != 0 ||
+        strncmp(desc.envp[1], "STEAM_COMPAT_CLIENT_INSTALL_PATH=", 33U) != 0) {
+        kira_steam_launch_desc_close(&desc);
+        result = KIRA_STEAM_ERR_IO;
+        goto cleanup;
+    }
+    kira_steam_launch_desc_close(&desc);
+    if (desc.proton_dir_fd != -1 || desc.proton_bin_fd != -1 ||
+        desc.compatdata_fd != -1 || desc.game_dir_fd != -1 ||
+        desc.argv[0] != NULL || desc.envp[0] != NULL) {
+        result = KIRA_STEAM_ERR_IO;
+        goto cleanup;
+    }
+
+    /* Symlinked game installdir must be rejected by openat2(RESOLVE_NO_SYMLINKS) */
+    kira_steam_copy_str(g.installdir, sizeof(g.installdir), "SymGame");
+    if (kira_steam_build_launch_desc(&g, proton_dir, compat_dir, &desc) != KIRA_STEAM_ERR_UNSAFE) {
+        kira_steam_launch_desc_close(&desc);
+        result = KIRA_STEAM_ERR_UNSAFE;
+        goto cleanup;
+    }
+    kira_steam_copy_str(g.installdir, sizeof(g.installdir), "TestGame");
+
+    /* Symlinked compatdata/<appid> must be rejected */
+    g.appid = 621U;
+    if (kira_steam_build_launch_desc(&g, proton_dir, compat_dir, &desc) != KIRA_STEAM_ERR_UNSAFE) {
+        kira_steam_launch_desc_close(&desc);
+        result = KIRA_STEAM_ERR_UNSAFE;
+        goto cleanup;
+    }
+    g.appid = 620U;
+
+    /* Symlinked proton binary must be rejected */
+    if (unlink(proton_bin) != 0 || symlink(proton_evil, proton_bin) != 0) {
+        goto cleanup;
+    }
+    if (kira_steam_build_launch_desc(&g, proton_dir, compat_dir, &desc) != KIRA_STEAM_ERR_UNSAFE) {
+        kira_steam_launch_desc_close(&desc);
+        result = KIRA_STEAM_ERR_UNSAFE;
+        goto cleanup;
+    }
+
+    result = KIRA_STEAM_OK;
+
+cleanup:
+    (void)unlink(proton_bin);
+    (void)unlink(proton_evil);
+    (void)unlink(sym_game_dir);
+    (void)unlink(sym_compat);
+    (void)rmdir(app_compat);
+    (void)rmdir(compat_dir);
+    (void)rmdir(game_dir);
+    (void)rmdir(common_dir);
+    (void)rmdir(steamapps);
+    (void)rmdir(proton_dir);
+    (void)rmdir(root);
+    return result;
 }

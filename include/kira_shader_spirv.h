@@ -219,12 +219,24 @@ typedef struct {
     uint32_t  next_id;
 } kira_spv_builder_t;
 
-/* Version packing helper */
+/*
+ * Contract: kira_spv_make_version
+ *   requires:   none.
+ *   ensures:    packs (major << 16) | (minor << 8) with top and bottom bytes zero.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_spv_make_version(uint8_t major, uint8_t minor) {
     return ((uint32_t)major << 16) | ((uint32_t)minor << 8);
 }
 
-/* Instruction header packing helper */
+/*
+ * Contract: kira_spv_make_inst_word
+ *   requires:   none.
+ *   ensures:    packs ((uint32_t)word_count << 16) | (uint32_t)opcode.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_spv_make_inst_word(uint16_t word_count, uint16_t opcode) {
     return ((uint32_t)word_count << 16) | (uint32_t)opcode;
 }
@@ -256,7 +268,14 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
                                     void *user_data,
                                     kira_spv_module_t *out);
 
-/* Layer-3 self-test (returns 0 on pass) */
+/*
+ * Contract: kira_shader_spirv_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all SPIR-V bound, metadata, builder, and 2 MiB
+ *               HugePage fd-streaming selftests pass; non-zero negative code otherwise.
+ *   terminates: bounded finite test suite execution.
+ *   effects:    allocates/frees a temporary 2 MiB HugePage ring and pipe fd.
+ */
 int kira_shader_spirv_layer3_selftest(void);
 
 /* Inspection & query helpers */
@@ -270,9 +289,40 @@ bool kira_spv_get_decoration(const kira_spv_module_t *mod,
                              uint32_t decoration,
                              uint32_t *out_literal);
 
+/*
+ * Contract: kira_spv_exec_model_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated execution model name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_exec_model_name(uint32_t execution_model);
+
+/*
+ * Contract: kira_spv_capability_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated SPIR-V capability name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_capability_name(uint32_t capability);
+
+/*
+ * Contract: kira_spv_decoration_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated SPIR-V decoration name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_decoration_name(uint32_t decoration);
+
+/*
+ * Contract: kira_spv_status_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated status diagnostic string.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_status_str(kira_spv_status_t status);
 
 /* Synthetic SPIR-V Builder API */

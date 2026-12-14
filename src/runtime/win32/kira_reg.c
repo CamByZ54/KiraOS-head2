@@ -13,9 +13,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#ifndef KIRA_REG_MAX_FILE_SIZE
-#define KIRA_REG_MAX_FILE_SIZE (16U * 1024U * 1024U)
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
 #endif
 
 /* =========================================================================
@@ -402,8 +401,14 @@ void kira_reg_free(kira_reg_t *reg) {
  * Parser Implementation
  * ========================================================================= */
 
-/* Parse a double-quoted string starting at s[*pos] == '"'.
- * Advances *pos past the closing '"'. Returns heap-allocated unescaped string.
+/*
+ * Contract: reg_parse_quoted_string
+ *   requires:   s != NULL && pos != NULL && out_str != NULL; *pos <= len.
+ *   ensures:    if s[*pos] == '"', decodes escapes (rejecting embedded \x00 NUL),
+ *               advances *pos past closing '"', and sets *out_str to heap-allocated
+ *               NUL-terminated string; on error leaves *out_str unset and sets *err.
+ *   terminates: linear scan of s[*pos..len).
+ *   effects:    advances *pos, allocates *out_str on success, mutates optional *err.
  */
 static int reg_parse_quoted_string(const char *s, size_t len, size_t *pos,
                                    size_t line, kira_reg_error_t *err,
@@ -540,7 +545,15 @@ static size_t reg_trim_right(const char *s, size_t len) {
     return len;
 }
 
-/* Read one logical line (advancing *offset past \n). Handles \r\n and \n. */
+/*
+ * Contract: reg_next_raw_line
+ *   requires:   offset != NULL && out_start != NULL && out_len != NULL;
+ *               input != NULL when *offset < len; *offset <= len.
+ *   ensures:    sets *out_start and *out_len to the next line excluding trailing
+ *               '\n' or "\r\n", and advances *offset past '\n' (or to len).
+ *   terminates: linear scan from *offset to next '\n' or len.
+ *   effects:    mutates *offset, *out_start, and *out_len.
+ */
 static void reg_next_raw_line(const char *input, size_t len, size_t *offset,
                               const char **out_start, size_t *out_len) {
     size_t start = *offset;
@@ -557,6 +570,14 @@ static void reg_next_raw_line(const char *input, size_t len, size_t *offset,
     *offset = (cur < len) ? (cur + 1) : len;
 }
 
+/*
+ * Contract: reg_is_valid_header
+ *   requires:   line != NULL when len > 0.
+ *   ensures:    returns true iff line[0..len) matches a recognized .reg header
+ *               ("WINE REGISTRY Version 2", "Windows Registry Editor Version 5.00", or "REGEDIT4").
+ *   terminates: O(1) (at most 36-byte case-insensitive comparison).
+ *   effects:    none (pure).
+ */
 static bool reg_is_valid_header(const char *line, size_t len) {
     if (len == 23 && reg_strncasecmp(line, "WINE REGISTRY Version 2", 23) == 0) {
         return true;
@@ -977,10 +998,11 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
 /*
  * Contract: kira_reg_parse_file
  *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
- *   ensures:    opens regular file without following symlinks, reads up to
- *               KIRA_REG_MAX_FILE_SIZE without truncation, and parses into *reg.
- *   terminates: bounded by file size <= KIRA_REG_MAX_FILE_SIZE.
- *   effects:    reads filesystem via fd; mutates *reg and optional *err.
+ *   ensures:    opens regular file without following symlinks (O_NOFOLLOW | O_NONBLOCK),
+ *               maps non-empty streams via mmap + kira_huge_advise_region (with
+ *               kira_huge_alloc + read fallback), and parses into *reg without truncation.
+ *   terminates: bounded by regular file size (< SIZE_MAX).
+ *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
  */
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err) {
     if (!reg || !path || path[0] == '\0') {
@@ -1012,18 +1034,28 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "not a regular file");
         return KIRA_REG_ERR_IO;
     }
-    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)KIRA_REG_MAX_FILE_SIZE) {
-        close(fd);
-        reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "file exceeds maximum allowed size");
-        return KIRA_REG_ERR_IO;
-    }
-
-    size_t expected = (size_t)st.st_size;
-    if (expected > SIZE_MAX - 1U) {
+    if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)(SIZE_MAX - 1U)) {
         close(fd);
         reg_set_error(err, KIRA_REG_ERR_OVERFLOW, 0, 0, "file size overflow");
         return KIRA_REG_ERR_OVERFLOW;
     }
+
+    size_t expected = (size_t)st.st_size;
+    if (expected == 0U) {
+        close(fd);
+        return kira_reg_parse(reg, "", 0U, err);
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    void *mapped = mmap(NULL, expected, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped != MAP_FAILED) {
+        close(fd);
+        (void)kira_huge_advise_region(mapped, expected);
+        int rc = kira_reg_parse(reg, (const char *)mapped, expected, err);
+        (void)munmap(mapped, expected);
+        return rc;
+    }
+#endif
 
     kira_huge_buf_t file_buf;
     if (!kira_huge_alloc(expected + 1U, false, &file_buf)) {
@@ -1057,6 +1089,7 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         return KIRA_REG_ERR_IO;
     }
     buf[total] = '\0';
+    (void)kira_huge_advise_region(file_buf.ptr, expected);
 
     int rc = kira_reg_parse(reg, buf, total, err);
     kira_huge_free(&file_buf);
@@ -2109,6 +2142,15 @@ uint32_t kira_hive_xxh32(const void *data, size_t len, uint32_t seed) {
  * Legacy Sealed KV Hive (v1 Compatibility)
  * ========================================================================= */
 
+/*
+ * Contract: reg_hive_compute_crc
+ *   requires:   hive != NULL && super != NULL; cell_count <= KIRA_HIVE_MAX_CELLS;
+ *               used_bytes <= KIRA_HIVE_ARENA_BYTES.
+ *   ensures:    computes Castagnoli CRC32C over superblock prefix, cell_count,
+ *               active cells, and used arena bytes.
+ *   terminates: O(cell_count + used_bytes).
+ *   effects:    none (pure).
+ */
 static uint32_t reg_hive_compute_crc(const kira_hive_kv_t *hive,
                                      const kira_hive_super_t *super,
                                      uint32_t cell_count,
@@ -2234,38 +2276,50 @@ int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *o
  *   requires:   none.
  *   ensures:    exercises sealed KV hive v1 write, read, and tamper rejection; returns 0 on pass.
  *   terminates: bounded selftest.
- *   effects:    uses stack-local kira_hive_kv_t only.
+ *   effects:    allocates/frees kira_hive_kv_t via kira_huge_alloc/kira_huge_free (< 64 KiB stack).
  */
 int kira_sealed_hive_selftest(void) {
-    kira_hive_kv_t hive;
-    kira_hive_init(&hive);
+    kira_huge_buf_t hive_buf;
+    if (!kira_huge_alloc(sizeof(kira_hive_kv_t), true, &hive_buf)) {
+        return -10;
+    }
+    kira_hive_kv_t *hive = (kira_hive_kv_t *)hive_buf.ptr;
+    kira_hive_init(hive);
     const char msg[] = "KiraHiveOK";
     char out[32];
     uint32_t out_len = 0u;
-    if (kira_hive_write_cell(&hive, 0xABCD1234u, msg, (uint32_t)sizeof(msg)) != KIRA_REG_OK) {
-        return -1;
+    int rc = 0;
+    if (kira_hive_write_cell(hive, 0xABCD1234u, msg, (uint32_t)sizeof(msg)) != KIRA_REG_OK) {
+        rc = -1;
+        goto cleanup;
     }
-    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_OK ||
+    if (kira_hive_read_serial(hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_OK ||
         out_len != (uint32_t)sizeof(msg) || memcmp(out, msg, sizeof(msg)) != 0) {
-        return -2;
+        rc = -2;
+        goto cleanup;
     }
     uint32_t check = reg_hive_compute_crc(
-        &hive, &hive.super[hive.active_super],
-        hive.cell_count, hive.super[hive.active_super].used_bytes);
-    if (check != hive.super[hive.active_super].crc32c) {
-        return -3;
+        hive, &hive->super[hive->active_super],
+        hive->cell_count, hive->super[hive->active_super].used_bytes);
+    if (check != hive->super[hive->active_super].crc32c) {
+        rc = -3;
+        goto cleanup;
     }
-    hive.arena[0] ^= 0x5Au;
-    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
-        return -4;
+    hive->arena[0] ^= 0x5Au;
+    if (kira_hive_read_serial(hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
+        rc = -4;
+        goto cleanup;
     }
-    hive.arena[0] ^= 0x5Au;
-    hive.cells[0].len ^= 0x1u;
-    if (kira_hive_read_serial(&hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
-        return -5;
+    hive->arena[0] ^= 0x5Au;
+    hive->cells[0].len ^= 0x1u;
+    if (kira_hive_read_serial(hive, 0xABCD1234u, out, (uint32_t)sizeof(out), &out_len) != KIRA_REG_ERR_IO) {
+        rc = -5;
+        goto cleanup;
     }
-    hive.cells[0].len ^= 0x1u;
-    return 0;
+    hive->cells[0].len ^= 0x1u;
+cleanup:
+    kira_huge_free(&hive_buf);
+    return rc;
 }
 
 /* =========================================================================
@@ -2335,6 +2389,15 @@ static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
     return ~crc;
 }
 
+/*
+ * Contract: reg_hive_v2_alloc_bin
+ *   requires:   hive != NULL; min_bytes > 0.
+ *   ensures:    allocates a >= 2 MiB HugePage-advised bin via kira_huge_alloc,
+ *               initializes its CRC32C-sealed header, and appends it to hive->bins;
+ *               returns KIRA_REG_OK or negative error without partial bin_count bump.
+ *   terminates: O(1) amortized (bin array growth + single mmap/alloc).
+ *   effects:    mutates *hive (reallocs hive->bins, maps HugePage bin via kira_huge_alloc).
+ */
 static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
     size_t req = KIRA_HIVE_V2_BIN_BYTES;
     if ((size_t)min_bytes > req) {

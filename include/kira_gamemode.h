@@ -28,7 +28,8 @@
  *       * EEVDF 2ms scheduler slice (`eevdf_slice_ns`) and `game.slice`
  *         cgroup v2 weight (`cgroup_weight`)
  *   - Linux cpulist formatter and diagnostic plan formatter.
- *   - Live Linux topology detection and self-apply helpers.
+ *   - Live Linux topology detection, self-apply, and pidfd/cgroup v2
+ *     target-process enforcement helpers.
  *   - Thermal cutoff guardrail (92.0°C / 92000 mC) and AI GPU-yield signal.
  */
 
@@ -51,6 +52,8 @@ extern "C" {
 #define KIRA_GM_EEVDF_SLICE_MAX_NS      100000000ULL
 #define KIRA_GM_CGROUP_WEIGHT_ACTIVE    400U
 #define KIRA_GM_CGROUP_WEIGHT_IDLE      100U
+#define KIRA_GM_CGROUP_WEIGHT_MIN       1U
+#define KIRA_GM_CGROUP_WEIGHT_MAX       10000U
 
 /* Status / error codes */
 #define KIRA_GM_OK                  0
@@ -154,11 +157,11 @@ typedef bool (*kira_gm_pid_alive_fn)(int32_t pid, void *user_data);
 /* --- Session manager lifecycle & multi-client tracking --- */
 
 /*
- * Contract: kira_gm_init / reset / register_pid / unregister_pid / reap_dead / is_active / active_count
- *   requires:   mgr != NULL; pid > 0 for register/unregister.
+ * Contract: kira_gm_init / reset / register_pid / unregister_pid / prune_dead_pids / is_active / active_count / find_pid
+ *   requires:   mgr != NULL; pid > 1 for register/unregister/find; is_alive != NULL for prune.
  *   ensures:    maintains bounded active PID table (<= KIRA_GM_MAX_CLIENTS) without duplicates or leaks.
  *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
- *   effects:    mutates *mgr.
+ *   effects:    mutates *mgr (unregister/prune may reset process timer slack on transition to idle).
  */
 int    kira_gm_init(kira_gm_manager_t *mgr);
 void   kira_gm_reset(kira_gm_manager_t *mgr);
@@ -185,12 +188,11 @@ int    kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
 /* --- Performance profile synthesizer --- */
 
 /*
- * Contract: kira_gm_compute_plan / mask_popcount / ioprio_encode / *_str / format_* / detect_topo / apply_*
- *   requires:   non-NULL input/output pointers; buf_size > 0 for formatters.
- *   ensures:    builds bounded CPU/IO/GPU/scheduler plan, formats without truncation overflow, and
- *               validates cache paths against '..' traversal and control/shell chars.
- *   terminates: bounded by fixed CPU/client/path limits.
- *   effects:    mutates output structs/buffers (detect_topo/apply_plan_self read/apply OS state).
+ * Contract: kira_gm_compute_plan / sync_plan
+ *   requires:   non-NULL input/output pointers; 1 <= topo->total_cores <= KIRA_GM_MAX_CORES.
+ *   ensures:    builds deterministic CPU/IO/GPU/compositor/scheduler plan for active or idle state.
+ *   terminates: constant time (bounded by KIRA_GM_MAX_CORES).
+ *   effects:    mutates *out_plan (and *mgr for sync_plan).
  */
 int    kira_gm_compute_plan(const kira_gm_cpu_topo_t *topo,
                             bool active,
@@ -202,6 +204,13 @@ int    kira_gm_sync_plan(kira_gm_manager_t *mgr,
 
 /* --- Helpers & formatting --- */
 
+/*
+ * Contract: kira_gm_mask_popcount / ioprio_encode / *_str / format_cpulist / format_plan
+ *   requires:   non-NULL input/output pointers; buf_size > 0 for formatters.
+ *   ensures:    computes exact bit counts/encodings and formats strings without buffer overflow.
+ *   terminates: bounded by KIRA_GM_MAX_CORES (64) or constant time.
+ *   effects:    mutates buf[0..buf_size-1] for formatters; none for pure helpers.
+ */
 uint32_t    kira_gm_mask_popcount(uint64_t mask);
 uint16_t    kira_gm_ioprio_encode(kira_gm_ioprio_class_t cls, uint8_t level);
 const char *kira_gm_governor_str(kira_gm_governor_t gov);
@@ -211,7 +220,7 @@ const char *kira_gm_gpu_profile_str(kira_gm_gpu_profile_t prof);
 int kira_gm_format_cpulist(uint64_t mask, char *buf, size_t buf_size);
 int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size);
 
-/* --- Live Linux topology & self-apply helpers --- */
+/* --- Live Linux topology, self-apply & target-process enforcement helpers --- */
 
 typedef struct {
     bool affinity_applied;
@@ -222,11 +231,44 @@ typedef struct {
     bool eevdf_slice_applied;
 } kira_gm_apply_report_t;
 
+typedef struct {
+    bool pidfd_opened;
+    bool cgroup_weight_applied;
+    bool uclamp_applied;
+    bool affinity_applied;
+    bool ioprio_applied;
+    bool nice_applied;
+    bool eevdf_slice_applied;
+    bool fallback_unprivileged;
+    int  last_errno;
+} kira_gm_target_report_t;
+
+/*
+ * Contract: kira_gm_detect_topo / apply_plan_self / apply_plan_target
+ *   requires:   non-NULL input/output pointers; valid plan; pid >= 0 and pid != 1;
+ *               uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX for target apply.
+ *   ensures:    probes online topology or enforces scheduler, cgroup v2 cpu.weight, and uclamp
+ *               on self or pidfd-pinned target process with safe fallback when unprivileged.
+ *   terminates: bounded by KIRA_GM_MAX_CORES, 16 power_supply entries, and fixed sysfs/procfs reads.
+ *   effects:    reads sysfs/procfs; mutates process/cgroup scheduling attributes and *out on apply.
+ */
 int kira_gm_detect_topo(kira_gm_cpu_topo_t *out);
 int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *out);
+int kira_gm_apply_plan_target(pid_t pid,
+                              const kira_gm_plan_t *plan,
+                              uint32_t uclamp_min,
+                              uint32_t uclamp_max,
+                              kira_gm_target_report_t *out);
 
-/* --- Thermal guardrail & AI GPU-yield signal (C16 groundwork) --- */
+/* --- Thermal guardrail & AI GPU-yield signal --- */
 
+/*
+ * Contract: kira_gamemode_apply_thermal_guard / should_yield_ai_gpu
+ *   requires:   ctx != NULL and temp_mc in [-50000, 200000] for apply_thermal_guard.
+ *   ensures:    trips thermal guard at >= KIRA_GAMEMODE_THERMAL_CUTOFF_MC and yields AI GPU iff active.
+ *   terminates: constant time.
+ *   effects:    mutates *ctx and process timer slack on trip; none for should_yield_ai_gpu.
+ */
 int  kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc);
 bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx);
 
@@ -235,6 +277,13 @@ bool kira_gamemode_should_yield_ai_gpu(const kira_gamemode_t *ctx);
 #define KIRA_GM_SHADER_CACHE_MIN_GB 1u
 #define KIRA_GM_SHADER_CACHE_MAX_GB 64u
 
+/*
+ * Contract: kira_gamemode_validate_shader_cache / format_mesa_cache_env
+ *   requires:   dir != NULL, max_gb in [1, 64]; out != NULL and out_cap > 0 for formatter.
+ *   ensures:    rejects relative paths, '..', /tmp, and control chars; formats env safely.
+ *   terminates: bounded by 4096 characters.
+ *   effects:    mutates out[0..out_cap-1] for formatter; none for validator.
+ */
 int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb);
 int kira_gamemode_format_mesa_cache_env(const char *dir,
                                         uint32_t max_gb,
@@ -253,6 +302,13 @@ typedef struct {
     uint64_t frames_reported;
 } kira_gm_adpf_t;
 
+/*
+ * Contract: kira_gm_adpf_init / adpf_report_frame / apply_uclamp
+ *   requires:   s != NULL for report_frame; pid >= 0, pid != 1, uclamp_min <= uclamp_max <= 1024.
+ *   ensures:    updates uclamp bounds via 0-float fixed-point math and applies SYS_sched_setattr.
+ *   terminates: constant time.
+ *   effects:    mutates *s for ADPF helpers; invokes SYS_sched_setattr for apply_uclamp.
+ */
 void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns);
 int  kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
                                uint64_t actual_ns,

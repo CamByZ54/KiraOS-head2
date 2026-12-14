@@ -22,6 +22,12 @@ extern "C" {
 #define KIRA_STEAM_MAX_PATH       512U
 #define KIRA_STEAM_MAX_DEPTH      32U
 
+/* Structured execve launch descriptor limits */
+#define KIRA_STEAM_ENV_MAX        (KIRA_STEAM_MAX_PATH + 64U)
+#define KIRA_STEAM_TARGET_MAX     (KIRA_STEAM_MAX_PATH * 2U)
+#define KIRA_STEAM_ARGV_COUNT     4U
+#define KIRA_STEAM_ENVP_COUNT     3U
+
 /* Status / error codes */
 #define KIRA_STEAM_OK             0
 #define KIRA_STEAM_ERR_ARGS      -1
@@ -65,19 +71,33 @@ typedef struct {
 } kira_steam_game_t;
 
 /*
+ * Structured, shell-free Proton launch descriptor with openat2(RESOLVE_NO_SYMLINKS)
+ * FD-pinned targets and execve-ready argv/envp arrays.
+ */
+typedef struct {
+    int         proton_dir_fd;
+    int         proton_bin_fd;
+    int         compatdata_fd;
+    int         game_dir_fd;
+    char        proton_bin[KIRA_STEAM_MAX_PATH + 16U];
+    char        game_target[KIRA_STEAM_TARGET_MAX];
+    char        env_compat_data[KIRA_STEAM_ENV_MAX];
+    char        env_client_install[KIRA_STEAM_ENV_MAX];
+    const char *argv[KIRA_STEAM_ARGV_COUNT];
+    const char *envp[KIRA_STEAM_ENVP_COUNT];
+} kira_steam_launch_desc_t;
+
+/*
  * Parse a Steam "AppState" ACF manifest string into `out`.
  * Extracts: appid, name, installdir, StateFlags (setting is_fully_installed
  * when (StateFlags & 4) != 0), SizeOnDisk, and LastPlayed.
  *
- * Returns KIRA_STEAM_OK on success, or a negative KIRA_STEAM_ERR_* code.
- */
-/*
- * Contract: kira_steam_parse_acf / kira_steam_parse_acf_file
- *   requires:   acf_text != NULL (or acf_path != NULL) && out != NULL.
- *   ensures:    zero-initializes *out, parses bounded VDF/ACF fields, rejects '..' traversal in
- *               installdir, and opens files with O_NOFOLLOW + kira_huge_alloc (no 4 MiB cap).
- *   terminates: bounded by input length and KIRA_STEAM_MAX_DEPTH.
- *   effects:    mutates *out (parse_acf_file reads filesystem via fd).
+ * Contract: kira_steam_parse_acf
+ *   requires:   acf_text != NULL && out != NULL.
+ *   ensures:    zero-initializes *out, parses bounded VDF/ACF fields, and
+ *               rejects '..' traversal or control bytes in installdir/name.
+ *   terminates: bounded by strlen(acf_text) and KIRA_STEAM_MAX_DEPTH.
+ *   effects:    mutates *out only.
  */
 int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out);
 
@@ -86,16 +106,12 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out);
  * `max_games` entries into `out` (sorted deterministically by appid).
  * Invalid or unreadable manifest files are skipped without aborting the scan.
  *
- * Returns the number of games parsed (>= 0), or a negative KIRA_STEAM_ERR_*
- * code on invalid arguments or directory open failure.
- */
-/*
- * Contract: kira_steam_scan_steamapps / build_launch_cmd / is_fully_installed / shell_escape
- *   requires:   dir_path != NULL && out != NULL (or valid game/paths/dst buffers).
- *   ensures:    validates paths against '..' traversal, scans with O_NOFOLLOW, and escapes
- *               shell metacharacters without buffer overflow.
- *   terminates: bounded by max_games and path lengths.
- *   effects:    reads filesystem on scan_steamapps; mutates *out / out_cmd / dst.
+ * Contract: kira_steam_scan_steamapps
+ *   requires:   dir_path != NULL; out != NULL when max_games > 0.
+ *   ensures:    validates dir_path against '..' traversal, scans with O_NOFOLLOW
+ *               and kira_huge_alloc (no 4 MiB cap), and sorts by appid.
+ *   terminates: bounded by directory entries and max_games.
+ *   effects:    reads filesystem; writes out[0..count).
  */
 int kira_steam_scan_steamapps(const char *dir_path,
                               kira_steam_game_t *out,
@@ -107,10 +123,13 @@ int kira_steam_scan_steamapps(const char *dir_path,
  *   STEAM_COMPAT_CLIENT_INSTALL_PATH="<steam_root>"
  *   "<proton_path>/proton" run "<game_install_path>"
  *
- * Rejects control characters, path traversal in installdir, and escapes
- * shell metacharacters inside double quotes.
- *
- * Returns KIRA_STEAM_OK on success, or a negative KIRA_STEAM_ERR_* code.
+ * Contract: kira_steam_build_launch_cmd
+ *   requires:   game, proton_path, compatdata_root, out_cmd != NULL; cmd_sz > 0.
+ *   ensures:    validates paths/installdir against traversal/control bytes,
+ *               escapes shell metacharacters inside double quotes, and keeps
+ *               stack frame bounded well below 64 KiB.
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH.
+ *   effects:    temporary heap/hugepage scratch allocation; mutates out_cmd.
  */
 int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
                                 const char *proton_path,
@@ -119,7 +138,41 @@ int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
                                 size_t cmd_sz);
 
 /*
+ * Build a structured, shell-free Proton launch descriptor with execve-ready
+ * argv/envp arrays and openat2(RESOLVE_NO_SYMLINKS) FD-pinned descriptors.
+ *
+ * Contract: kira_steam_build_launch_desc
+ *   requires:   game, proton_path, compatdata_root, out_desc != NULL.
+ *   ensures:    validates paths, populates out_desc->argv/envp, and pins
+ *               proton_dir_fd, proton_bin_fd, compatdata_fd, and game_dir_fd
+ *               with openat2(RESOLVE_NO_SYMLINKS) (fail-closed on symlinks).
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH and 4 open/stat sequences.
+ *   effects:    opens pinned file descriptors and mutates *out_desc.
+ */
+int kira_steam_build_launch_desc(const kira_steam_game_t *game,
+                                 const char *proton_path,
+                                 const char *compatdata_root,
+                                 kira_steam_launch_desc_t *out_desc);
+
+/*
+ * Close all open file descriptors in `desc` and reset fields to safe defaults.
+ *
+ * Contract: kira_steam_launch_desc_close
+ *   requires:   desc may be NULL or a valid kira_steam_launch_desc_t pointer.
+ *   ensures:    closes any FD >= 0, resets all FDs to -1, and clears argv/envp.
+ *   terminates: O(1).
+ *   effects:    closes open file descriptors and mutates *desc.
+ */
+void kira_steam_launch_desc_close(kira_steam_launch_desc_t *desc);
+
+/*
  * Returns true if `game` is non-NULL and has STATE_FULLY_INSTALLED (bit 4) set.
+ *
+ * Contract: kira_steam_is_fully_installed
+ *   requires:   game may be NULL or a valid kira_steam_game_t pointer.
+ *   ensures:    returns true iff game != NULL, appid != 0, and bit 4 is set.
+ *   terminates: O(1).
+ *   effects:    none (pure read-only predicate).
  */
 bool kira_steam_is_fully_installed(const kira_steam_game_t *game);
 
@@ -127,18 +180,23 @@ bool kira_steam_is_fully_installed(const kira_steam_game_t *game);
  * Safely escape `src` for inclusion inside POSIX double quotes ("...").
  * Escapes `"`, `\`, `$`, and `` ` ``, and rejects ASCII control characters.
  *
- * Returns KIRA_STEAM_OK on success, KIRA_STEAM_ERR_UNSAFE on forbidden chars,
- * or KIRA_STEAM_ERR_BUFSIZE if `dst` is too small.
+ * Contract: kira_steam_shell_escape
+ *   requires:   src != NULL, dst != NULL, dst_sz > 0.
+ *   ensures:    rejects control/non-ASCII bytes; escapes '"', '\\', '$', '`'.
+ *   terminates: bounded by strlen(src).
+ *   effects:    mutates dst[0..dst_sz) only.
  */
 int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz);
 
 /*
  * Validate a Steam AppID string: must be a non-empty ASCII decimal integer
- * in [1, UINT32_MAX] (rejects AppID 0, whitespace, signs, and non-numeric
- * characters). If `out_appid` is non-NULL, stores the parsed value on success.
+ * in [1, UINT32_MAX].
  *
- * Returns KIRA_STEAM_OK on success, KIRA_STEAM_ERR_ARGS on NULL `appid_str`,
- * or KIRA_STEAM_ERR_FORMAT on invalid/zero/non-numeric strings.
+ * Contract: kira_steam_compat_validate_appid_str
+ *   requires:   appid_str != NULL (or returns KIRA_STEAM_ERR_ARGS).
+ *   ensures:    accepts [1, UINT32_MAX] decimal integers; writes *out_appid if non-NULL.
+ *   terminates: bounded by strlen(appid_str).
+ *   effects:    mutates *out_appid on success when non-NULL.
  */
 int kira_steam_compat_validate_appid_str(const char *appid_str,
                                          uint32_t *out_appid);
@@ -148,30 +206,25 @@ int kira_steam_compat_validate_appid_str(const char *appid_str,
  * backslashes, ASCII control chars (< 0x20), DEL/non-ASCII (>= 0x7F),
  * and oversized length (>= KIRA_STEAM_MAX_PATH).
  *
- * Returns KIRA_STEAM_OK on success, KIRA_STEAM_ERR_ARGS on NULL/empty,
- * KIRA_STEAM_ERR_UNSAFE on traversal or forbidden chars, or
- * KIRA_STEAM_ERR_BUFSIZE if the path exceeds KIRA_STEAM_MAX_PATH - 1.
- */
-/*
- * Contract: kira_steam_compat_validate_prefix_path / apply_prefix_hardening / prefix_hardened_ok
+ * Contract: kira_steam_compat_validate_prefix_path
  *   requires:   prefix_path != NULL && prefix_path[0] != '\0'.
- *   ensures:    rejects '..' traversal, control chars, shell metacharacters, and symlinks;
- *               applies/verifies hardened 0700 prefix layout.
- *   terminates: bounded by KIRA_STEAM_MAX_PATH.
- *   effects:    validate/hardened_ok inspect path/stat; apply_prefix_hardening creates dirs/sentinel.
+ *   ensures:    rejects '..' traversal, control/non-ASCII/backslash bytes, and
+ *               paths >= KIRA_STEAM_MAX_PATH.
+ *   terminates: bounded by strlen(prefix_path).
+ *   effects:    none (pure read-only validation).
  */
 int kira_steam_compat_validate_prefix_path(const char *prefix_path);
 
 /*
  * Verify that a Steam compatdata / Proton / Wine prefix directory at
- * `prefix_path` is hardened:
- *   - `prefix_path` passes prefix path validation (no `..` or control chars)
- *   - `prefix_path` is a real directory (not a symlink) with exact mode 0700
- *   - Neither `<prefix_path>/dosdevices/z:` (or `Z:`) nor
- *     `<prefix_path>/pfx/dosdevices/z:` (or `Z:`) exists (no host root exposure)
- *   - Intermediate `pfx` / `dosdevices` entries, if present, are not symlinks
+ * `prefix_path` is hardened (0700, non-symlink, no dosdevices/z: exposure).
  *
- * Returns true if hardened, false otherwise.
+ * Contract: kira_steam_compat_prefix_hardened_ok
+ *   requires:   prefix_path != NULL.
+ *   ensures:    returns true iff prefix_path is an O_NOFOLLOW 0700 directory
+ *               without dosdevices/z: or pfx/dosdevices/z: exposure.
+ *   terminates: O(1) filesystem checks.
+ *   effects:    read-only open/fstat/fstatat calls.
  */
 bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path);
 
@@ -196,19 +249,30 @@ typedef struct {
 
 /*
  * Resolve Steam Play / Proton compatibility verdict for an anticheat profile.
- *   - KIRA_AC_KERNEL_ONLY: always sets launchable = 0 (honest fail; kernel-only
- *     Windows anticheat is never claimed to work on Linux).
- *   - KIRA_AC_EAC / KIRA_AC_BATTLEYE: launchable = (has_linux_ac_so != 0).
- *   - KIRA_AC_NONE: launchable = 1.
- * Sets eevdf_slice_ns = 2000000ULL and needs_ntsync = (has_ntsync != 0).
  *
- * Returns KIRA_STEAM_OK on success, or KIRA_STEAM_ERR_ARGS on NULL `out` or
- * unrecognized `ac` enum value.
+ * Contract: kira_steam_resolve_compat_verdict
+ *   requires:   out != NULL; ac is a valid kira_anticheat_t enumerator.
+ *   ensures:    populates deterministic verdict with launchable=0 for
+ *               KIRA_AC_KERNEL_ONLY or missing Linux anticheat runtime.
+ *   terminates: O(1).
+ *   effects:    mutates *out only.
  */
 int kira_steam_resolve_compat_verdict(kira_anticheat_t ac,
                                       int has_linux_ac_so,
                                       int has_ntsync,
                                       kira_compat_verdict_t *out);
+
+/*
+ * Run built-in self-test covering HugePage advise, launch command shrinking,
+ * structured argv/envp launch descriptor, and openat2(RESOLVE_NO_SYMLINKS).
+ *
+ * Contract: kira_steam_compat_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_STEAM_OK iff all internal hardening checks pass.
+ *   terminates: bounded by temp directory setup, test checks, and cleanup.
+ *   effects:    creates and removes temporary directory under /tmp.
+ */
+int kira_steam_compat_selftest(void);
 
 #ifdef __cplusplus
 }

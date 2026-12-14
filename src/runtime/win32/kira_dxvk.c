@@ -1106,6 +1106,14 @@ static bool conf_token_safe(const char *s, size_t len) {
     return true;
 }
 
+/*
+ * Contract: parse_uint64_strict
+ *   requires:   s != NULL, out_val != NULL.
+ *   ensures:    parses an unsigned base-10 uint64_t without leading whitespace/sign
+ *               or trailing characters; writes *out_val on true only.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on success and may update errno via strtoull.
+ */
 static bool parse_uint64_strict(const char *s, uint64_t *out_val) {
     if (s == NULL || *s == '\0' || out_val == NULL) {
         return false;
@@ -1123,6 +1131,14 @@ static bool parse_uint64_strict(const char *s, uint64_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: parse_int32_strict
+ *   requires:   s != NULL, out_val != NULL.
+ *   ensures:    parses a base-10 int32_t within [INT32_MIN, INT32_MAX] without leading
+ *               whitespace or trailing characters; writes *out_val on true only.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on success and may update errno via strtol.
+ */
 static bool parse_int32_strict(const char *s, int32_t *out_val) {
     if (s == NULL || *s == '\0' || out_val == NULL) {
         return false;
@@ -1370,6 +1386,14 @@ static uint32_t conf_effective_swapchain_buffers(const kira_dxvk_conf_t *conf) {
     return KIRA_DXVK_SWAPCHAIN_DEFAULT_BUFFERS;
 }
 
+/*
+ * Contract: validate_conf_swapchain_cross_bounds
+ *   requires:   conf != NULL, buffer_count in [1, KIRA_DXVK_SWAPCHAIN_MAX_BUFFERS].
+ *   ensures:    validates backBufferWidth/Height and resolution keys against
+ *               buffer_count and KIRA_DXVK_SWAPCHAIN_MAX_BYTES without overflow.
+ *   terminates: bounded by 4 resolution keys * KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    none (read-only validation).
+ */
 static bool validate_conf_swapchain_cross_bounds(const kira_dxvk_conf_t *conf,
                                                  uint32_t buffer_count) {
     const char *w_str = kira_dxvk_conf_get(conf, "dxgi.backBufferWidth");
@@ -1428,6 +1452,14 @@ static void apply_vk_extension_fallbacks(kira_dxvk_conf_t *conf, uint32_t vk_ext
     }
 }
 
+/*
+ * Contract: apply_typed_field
+ *   requires:   conf != NULL, key != NULL, value != NULL.
+ *   ensures:    validates known typed dxvk.conf keys against strict integer/bool/tristate/
+ *               feature-level/budget/swapchain bounds and applies Vulkan extension fallbacks.
+ *   terminates: bounded by KIRA_DXVK_CONF_MAX_ENTRIES and fixed key comparisons.
+ *   effects:    mutates typed fields of *conf on valid known keys.
+ */
 static kira_dxvk_status_t apply_typed_field(kira_dxvk_conf_t *conf,
                                             const char *key,
                                             const char *value) {
@@ -1714,12 +1746,20 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
         return KIRA_DXVK_OK;
     }
 
+    char *scratch = (char *)malloc(KIRA_DXVK_CONF_KEY_MAX + KIRA_DXVK_CONF_VAL_MAX);
+    if (scratch == NULL) {
+        return KIRA_DXVK_ERR_IO;
+    }
+    char *key_buf = scratch;
+    char *val_buf = scratch + KIRA_DXVK_CONF_KEY_MAX;
+
     size_t pos = 0U;
     size_t line_no = 0U;
 
     while (pos < text_len) {
         if (line_no == SIZE_MAX) {
             out_conf->error_line = line_no;
+            free(scratch);
             return KIRA_DXVK_ERR_PARSE;
         }
         line_no++;
@@ -1765,6 +1805,7 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
         }
         if (eq_pos == line_end) {
             out_conf->error_line = line_no;
+            free(scratch);
             return KIRA_DXVK_ERR_PARSE;
         }
 
@@ -1791,16 +1832,16 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
             klen >= KIRA_DXVK_CONF_KEY_MAX ||
             vlen >= KIRA_DXVK_CONF_VAL_MAX) {
             out_conf->error_line = line_no;
+            free(scratch);
             return KIRA_DXVK_ERR_PARSE;
         }
         if (memchr(text + k_start, '\0', klen) != NULL ||
             memchr(text + v_start, '\0', vlen) != NULL) {
             out_conf->error_line = line_no;
+            free(scratch);
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
 
-        char key_buf[KIRA_DXVK_CONF_KEY_MAX];
-        char val_buf[KIRA_DXVK_CONF_VAL_MAX];
         memcpy(key_buf, text + k_start, klen);
         key_buf[klen] = '\0';
         memcpy(val_buf, text + v_start, vlen);
@@ -1809,10 +1850,12 @@ kira_dxvk_status_t kira_dxvk_conf_parse(const char *text,
         kira_dxvk_status_t st = kira_dxvk_conf_set(out_conf, key_buf, val_buf);
         if (st != KIRA_DXVK_OK) {
             out_conf->error_line = line_no;
+            free(scratch);
             return st;
         }
     }
 
+    free(scratch);
     return KIRA_DXVK_OK;
 }
 
@@ -1832,18 +1875,23 @@ kira_dxvk_status_t kira_dxvk_conf_merge(const kira_dxvk_conf_t *base,
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
 
-    kira_dxvk_conf_t merged;
-    kira_dxvk_conf_init(&merged);
+    kira_dxvk_conf_t *merged = (kira_dxvk_conf_t *)calloc(1U, sizeof(*merged));
+    if (merged == NULL) {
+        return KIRA_DXVK_ERR_IO;
+    }
+    kira_dxvk_conf_init(merged);
 
     for (size_t i = 0U; i < base->entry_count; ++i) {
         if (strnlen(base->entries[i].key, KIRA_DXVK_CONF_KEY_MAX) >= KIRA_DXVK_CONF_KEY_MAX ||
             strnlen(base->entries[i].value, KIRA_DXVK_CONF_VAL_MAX) >= KIRA_DXVK_CONF_VAL_MAX) {
+            free(merged);
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
-        kira_dxvk_status_t st = kira_dxvk_conf_set(&merged,
+        kira_dxvk_status_t st = kira_dxvk_conf_set(merged,
                                                    base->entries[i].key,
                                                    base->entries[i].value);
         if (st != KIRA_DXVK_OK) {
+            free(merged);
             return st;
         }
     }
@@ -1851,17 +1899,20 @@ kira_dxvk_status_t kira_dxvk_conf_merge(const kira_dxvk_conf_t *base,
     for (size_t i = 0U; i < override_profile->entry_count; ++i) {
         if (strnlen(override_profile->entries[i].key, KIRA_DXVK_CONF_KEY_MAX) >= KIRA_DXVK_CONF_KEY_MAX ||
             strnlen(override_profile->entries[i].value, KIRA_DXVK_CONF_VAL_MAX) >= KIRA_DXVK_CONF_VAL_MAX) {
+            free(merged);
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
-        kira_dxvk_status_t st = kira_dxvk_conf_set(&merged,
+        kira_dxvk_status_t st = kira_dxvk_conf_set(merged,
                                                    override_profile->entries[i].key,
                                                    override_profile->entries[i].value);
         if (st != KIRA_DXVK_OK) {
+            free(merged);
             return st;
         }
     }
 
-    *out_merged = merged;
+    *out_merged = *merged;
+    free(merged);
     return KIRA_DXVK_OK;
 }
 
@@ -2103,6 +2154,13 @@ typedef struct {
     bool     finalized;
 } kira_dxvk_pso_key_t;
 
+/*
+ * Contract: kira_dxvk_pso_key_init
+ *   requires:   key != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *key and sets render_state_prod = 1.
+ *   terminates: O(1).
+ *   effects:    writes *key.
+ */
 static void kira_dxvk_pso_key_init(kira_dxvk_pso_key_t *key) {
     if (key == NULL) {
         return;
@@ -2111,6 +2169,13 @@ static void kira_dxvk_pso_key_init(kira_dxvk_pso_key_t *key) {
     key->render_state_prod = 1ULL;
 }
 
+/*
+ * Contract: kira_dxvk_pso_key_add_stage
+ *   requires:   key != NULL, spirv_sha1 != NULL, stage_bit is a single-bit mask in [0..7].
+ *   ensures:    hashes spirv_sha1 into stage_hashes[slot], sets stage_mask bit, clears finalized.
+ *   terminates: bounded by 8 stage checks + 20 SHA-1 digest bytes.
+ *   effects:    mutates *key on success only.
+ */
 static kira_dxvk_status_t kira_dxvk_pso_key_add_stage(
     kira_dxvk_pso_key_t *key,
     uint8_t stage_bit,
@@ -2140,6 +2205,14 @@ static kira_dxvk_status_t kira_dxvk_pso_key_add_stage(
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_pso_key_add_state
+ *   requires:   key != NULL.
+ *   ensures:    folds (state_tag, state_val) via commutative xor/add/odd-mul accumulators,
+ *               increments state_count, and clears finalized.
+ *   terminates: O(1).
+ *   effects:    mutates *key.
+ */
 static kira_dxvk_status_t kira_dxvk_pso_key_add_state(kira_dxvk_pso_key_t *key,
                                                       uint32_t state_tag,
                                                       uint32_t state_val) {
@@ -2157,6 +2230,13 @@ static kira_dxvk_status_t kira_dxvk_pso_key_add_state(kira_dxvk_pso_key_t *key,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: kira_dxvk_pso_key_set_layout
+ *   requires:   key != NULL (no-op if NULL).
+ *   ensures:    records layout_crc32c and clears finalized.
+ *   terminates: O(1).
+ *   effects:    mutates *key.
+ */
 static void kira_dxvk_pso_key_set_layout(kira_dxvk_pso_key_t *key, uint32_t layout_crc) {
     if (key == NULL) {
         return;
@@ -2165,6 +2245,13 @@ static void kira_dxvk_pso_key_set_layout(kira_dxvk_pso_key_t *key, uint32_t layo
     key->finalized = false;
 }
 
+/*
+ * Contract: kira_dxvk_pso_key_finalize
+ *   requires:   key != NULL (no-op if NULL).
+ *   ensures:    computes 128-bit order-independent (digest_lo, digest_hi) and sets finalized = true.
+ *   terminates: bounded by 8 stage slots.
+ *   effects:    mutates *key.
+ */
 static void kira_dxvk_pso_key_finalize(kira_dxvk_pso_key_t *key) {
     if (key == NULL) {
         return;
@@ -2184,6 +2271,13 @@ static void kira_dxvk_pso_key_finalize(kira_dxvk_pso_key_t *key) {
     key->finalized = true;
 }
 
+/*
+ * Contract: kira_dxvk_pso_key_equal
+ *   requires:   a != NULL, b != NULL, both finalized (returns false otherwise).
+ *   ensures:    returns true iff digests, stage_mask, state_count, and layout_crc32c match.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_dxvk_pso_key_equal(const kira_dxvk_pso_key_t *a,
                                     const kira_dxvk_pso_key_t *b) {
     if (a == NULL || b == NULL || !a->finalized || !b->finalized) {
@@ -2290,8 +2384,14 @@ static kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
     return KIRA_DXVK_OK;
 }
 
-int kira_dxvk_layer3_selftest(void);
-
+/*
+ * Contract: kira_dxvk_layer3_selftest
+ *   requires:   none.
+ *   ensures:    verifies incremental SHA-1, order-independent PSO key hashing,
+ *               and generation-tagged state handles (0 = pass).
+ *   terminates: bounded by fixed test iterations (192 B SHA-1, 128 state slots).
+ *   effects:    allocates and frees a bounded kira_dxvk_state_table_t on heap.
+ */
 int kira_dxvk_layer3_selftest(void) {
     /* 1. Incremental SHA-1 vs one-shot SHA-1 across chunk boundaries */
     uint8_t msg[192];
@@ -2344,33 +2444,46 @@ int kira_dxvk_layer3_selftest(void) {
     }
 
     /* 3. Generation-tagged state handles (ABA / stale handle rejection) */
-    kira_dxvk_state_table_t tbl;
-    kira_dxvk_state_table_init(&tbl);
+    kira_dxvk_state_table_t *tbl = (kira_dxvk_state_table_t *)calloc(1U, sizeof(*tbl));
+    if (tbl == NULL) {
+        return -12;
+    }
+    kira_dxvk_state_table_init(tbl);
+    int rc = 0;
     kira_dxvk_state_handle_t h1 = { 0U, 0U };
-    if (kira_dxvk_state_create(&tbl, &k1, &h1) != KIRA_DXVK_OK) {
-        return -5;
+    if (kira_dxvk_state_create(tbl, &k1, &h1) != KIRA_DXVK_OK) {
+        rc = -5;
+        goto cleanup;
     }
     kira_dxvk_pso_key_t looked_up;
-    if (!kira_dxvk_state_lookup(&tbl, h1, &looked_up) ||
+    if (!kira_dxvk_state_lookup(tbl, h1, &looked_up) ||
         !kira_dxvk_pso_key_equal(&looked_up, &k1)) {
-        return -6;
+        rc = -6;
+        goto cleanup;
     }
-    if (kira_dxvk_state_destroy(&tbl, h1) != KIRA_DXVK_OK) {
-        return -7;
+    if (kira_dxvk_state_destroy(tbl, h1) != KIRA_DXVK_OK) {
+        rc = -7;
+        goto cleanup;
     }
-    if (kira_dxvk_state_lookup(&tbl, h1, NULL)) {
-        return -8;
+    if (kira_dxvk_state_lookup(tbl, h1, NULL)) {
+        rc = -8;
+        goto cleanup;
     }
     kira_dxvk_state_handle_t h2 = { 0U, 0U };
-    if (kira_dxvk_state_create(&tbl, &k2, &h2) != KIRA_DXVK_OK) {
-        return -9;
+    if (kira_dxvk_state_create(tbl, &k2, &h2) != KIRA_DXVK_OK) {
+        rc = -9;
+        goto cleanup;
     }
     if (h2.index != h1.index || h2.generation == h1.generation) {
-        return -10;
+        rc = -10;
+        goto cleanup;
     }
-    if (kira_dxvk_state_lookup(&tbl, h1, NULL) ||
-        !kira_dxvk_state_lookup(&tbl, h2, NULL)) {
-        return -11;
+    if (kira_dxvk_state_lookup(tbl, h1, NULL) ||
+        !kira_dxvk_state_lookup(tbl, h2, NULL)) {
+        rc = -11;
+        goto cleanup;
     }
-    return 0;
+cleanup:
+    free(tbl);
+    return rc;
 }

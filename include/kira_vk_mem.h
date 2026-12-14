@@ -31,6 +31,7 @@ extern "C" {
 #define KIRA_VKMEM_BUDDY_MAX_BYTES   ((uint64_t)65536u)
 #define KIRA_VKMEM_BUDDY_ORDERS      17u /* 2^0 .. 2^16 (1 B .. 64 KiB) */
 #define KIRA_VKMEM_HASH_INLINE_CAP   64u
+#define KIRA_VKMEM_HUGEPAGE_ALIGN    ((uint64_t)2097152u) /* 2 MiB HugePage alignment */
 #define KIRA_VKMEM_Q16_ONE           UINT32_C(65536)
 #define KIRA_VKMEM_BPS_ONE           UINT32_C(10000)
 
@@ -135,21 +136,51 @@ typedef struct {
     bool initialized;
 } kira_vkmem_pool_t;
 
-/* Initialize a GPU memory block pool with the given configuration. */
+/*
+ * Contract: kira_vkmem_pool_init
+ *   requires:   pool != NULL, config != NULL, config->total_size > 0,
+ *               config->buffer_image_granularity == 0 or power-of-two.
+ *   ensures:    on KIRA_VKMEM_OK, pool is initialized with a single contiguous
+ *               free block [0, total_size), 32-bucket bitmap, O(1) hash table,
+ *               and chained 2 MiB MADV_HUGEPAGE arenas when enabled.
+ *   terminates: O(1).
+ *   effects:    allocates initial metadata node/arena and initializes *pool.
+ */
 kira_vkmem_status_t kira_vkmem_pool_init(
     kira_vkmem_pool_t *pool,
     const kira_vkmem_pool_config_t *config);
 
-/* Reset all allocations in the pool back to a single contiguous free block. */
+/*
+ * Contract: kira_vkmem_pool_reset
+ *   requires:   pool != NULL, pool->initialized == true.
+ *   ensures:    on KIRA_VKMEM_OK, all prior blocks are released and pool holds
+ *               a single free block [0, pool->total_size); on HOST_OOM, pool is
+ *               unmodified.
+ *   terminates: bounded by current block and extra arena count.
+ *   effects:    resets pool block list, buckets, hash table, and counters.
+ */
 kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool);
 
-/* Destroy the pool and release all internal bookkeeping memory. */
+/*
+ * Contract: kira_vkmem_pool_destroy
+ *   requires:   none (NULL-safe).
+ *   ensures:    all block metadata, hash table, and hugepage backing arenas are
+ *               freed and *pool is zeroed.
+ *   terminates: bounded by current block and arena count.
+ *   effects:    frees host memory/mappings and zeroes *pool.
+ */
 void kira_vkmem_pool_destroy(kira_vkmem_pool_t *pool);
 
 /*
- * Sub-allocate `size` bytes with power-of-two `alignment` using O(1)
- * <= 64 KiB buddy/slab fast path, 32-bucket bitmap best-fit search, and
- * automatic `bufferImageGranularity` page-boundary protection.
+ * Contract: kira_vkmem_alloc
+ *   requires:   pool != NULL, pool->initialized, out_alloc != NULL, size > 0,
+ *               alignment is a power-of-two, valid suballoc_type.
+ *   ensures:    overflow-safe aligned sub-allocation within pool capacity
+ *               with bufferImageGranularity isolation; uses O(1) <= 64 KiB
+ *               buddy/slab fast path and 32-bucket bitmap best-fit; on error,
+ *               pool is unmodified.
+ *   terminates: O(1) fast path or bounded by matching free bucket blocks.
+ *   effects:    updates pool buckets, hash table, counters, and *out_alloc.
  */
 kira_vkmem_status_t kira_vkmem_alloc(
     kira_vkmem_pool_t *pool,
@@ -159,33 +190,63 @@ kira_vkmem_status_t kira_vkmem_alloc(
     kira_vkmem_alloc_t *out_alloc);
 
 /*
- * Free an existing allocation by `alloc_id` in O(1) via hash table lookup
- * and immediately coalesce any adjacent left and/or right free blocks.
+ * Contract: kira_vkmem_free
+ *   requires:   pool != NULL, pool->initialized, alloc_id != KIRA_VKMEM_INVALID_ID.
+ *   ensures:    matching active block is found in O(1), freed, and immediately
+ *               coalesced with adjacent left/right free blocks without overflow.
+ *   terminates: O(1) expected.
+ *   effects:    updates pool hash table, buckets, block list, and counters.
  */
 kira_vkmem_status_t kira_vkmem_free(
     kira_vkmem_pool_t *pool,
     uint64_t alloc_id);
 
-/* Look up an active allocation descriptor by `alloc_id` in O(1). */
+/*
+ * Contract: kira_vkmem_find_alloc
+ *   requires:   pool != NULL, pool->initialized, out_alloc != NULL,
+ *               alloc_id != KIRA_VKMEM_INVALID_ID.
+ *   ensures:    on KIRA_VKMEM_OK, *out_alloc describes the active allocation.
+ *   terminates: O(1) expected via hash table lookup.
+ *   effects:    writes *out_alloc on success only.
+ */
 kira_vkmem_status_t kira_vkmem_find_alloc(
     const kira_vkmem_pool_t *pool,
     uint64_t alloc_id,
     kira_vkmem_alloc_t *out_alloc);
 
-/* Collect current fragmentation, utilization, and granularity telemetry (0-float). */
+/*
+ * Contract: kira_vkmem_get_stats
+ *   requires:   pool != NULL, pool->initialized, out_stats != NULL.
+ *   ensures:    populates *out_stats with exact byte counts and 0-float
+ *               Q16.16 fixed-point and basis-points (bps) utilization &
+ *               external fragmentation.
+ *   terminates: bounded by highest/lowest non-empty free bucket occupancy.
+ *   effects:    writes *out_stats.
+ */
 kira_vkmem_status_t kira_vkmem_get_stats(
     const kira_vkmem_pool_t *pool,
     kira_vkmem_stats_t *out_stats);
 
 /*
- * Verify all internal pool invariants: contiguous [0, total_size) coverage,
- * doubly-linked symmetry, 32-bucket/bitmap consistency, alloc_id hash table
- * consistency, zero uncoalesced adjacent free blocks, and zero
- * `bufferImageGranularity` page conflicts between adjacent BUFFER/IMAGE blocks.
+ * Contract: kira_vkmem_validate
+ *   requires:   pool != NULL, pool->initialized.
+ *   ensures:    verifies contiguous [0, total_size) coverage, doubly-linked
+ *               symmetry, 32-bucket/bitmap, buddy cache, hash table, arena
+ *               backing, coalescing, alignment, and bufferImageGranularity.
+ *   terminates: bounded by block, bucket, arena, and buddy-cache counts.
+ *   effects:    none (read-only).
  */
 kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool);
 
-/* Run built-in Layer-3 self-tests for buckets, hash table, arenas, buddy, and Q16.16/bps stats. */
+/*
+ * Contract: kira_vkmem_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_VKMEM_OK iff 2 MiB HugePage alignment, > 4 MiB
+ *               suballocation, overflow-safe splitting, coalescing, 0-float
+ *               Q16.16/bps telemetry, and deterministic replay checks pass.
+ *   terminates: always (fixed deterministic test sequence).
+ *   effects:    allocates and frees temporary test pools.
+ */
 kira_vkmem_status_t kira_vkmem_selftest(void);
 
 #ifdef __cplusplus

@@ -342,7 +342,7 @@ int  kira_pe_parse_file(const char *path, kira_pe_info_t *out);
  * Contract: kira_pe_find_section / kira_pe_rva_to_offset / kira_pe_known_dll_bit
  *   requires:   info != NULL (out_offset != NULL for rva_to_offset); dll_name != NULL.
  *   ensures:    pure bounded lookup/translation without integer overflow; returns NULL/false/0 on miss.
- *   terminates: bounded by info->num_sections and fixed known-DLL table.
+ *   terminates: bounded by info->section_count and fixed known-DLL table.
  *   effects:    writes *out_offset on success only.
  */
 const kira_pe_section_t *kira_pe_find_section(const kira_pe_info_t *info, const char *name);
@@ -366,7 +366,7 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out);
  *   requires:   info != NULL && plan != NULL (and image_base_ptr != NULL for apply_map_plan).
  *   ensures:    enforces W^X (rejects RWX with KIRA_PE_ERR_WX_VIOLATION), guards uint32/uint64
  *               overflows, and applies mprotect + mseal transitions cleanly.
- *   terminates: bounded by info->num_sections (<= KIRA_PE_MAX_SECTIONS).
+ *   terminates: bounded by info->section_count (<= KIRA_PE_MAX_SECTIONS).
  *   effects:    mutates *plan (apply_map_plan issues mprotect/madvise/mseal syscalls).
  */
 int  kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,

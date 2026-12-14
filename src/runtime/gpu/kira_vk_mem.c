@@ -6,9 +6,9 @@
  *   - 32 power-of-two segregated free buckets + uint32_t occupancy bitmap
  *   - <= 64 KiB integer buddy/slab fast path (orders 0..16)
  *   - O(1) intrusive open-chained hash table keyed by `alloc_id`
- *   - Chained multi-2 MiB MADV_HUGEPAGE metadata arenas
- *   - Strict power-of-two alignment and Vulkan `bufferImageGranularity`
- *     page-boundary isolation between BUFFER and IMAGE allocations
+ *   - Chained multi-2 MiB MADV_HUGEPAGE metadata arenas (no 4 MiB cap)
+ *   - Strict power-of-two alignment (including 2 MiB HugePage alignment) and
+ *     Vulkan `bufferImageGranularity` page-boundary isolation
  *   - Immediate bidirectional free-block coalescing
  *   - Pure integer Q16.16 and basis-points (bps) telemetry (0-float)
  */
@@ -48,22 +48,54 @@ struct kira_vkmem_block {
     struct kira_vkmem_block *hash_next;
 };
 
+/*
+ * Contract: kira_vkmem_is_power_of_two
+ *   requires:   none.
+ *   ensures:    returns true iff value != 0 and value is an exact power of two.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline bool kira_vkmem_is_power_of_two(uint64_t value) {
     return (value != 0u) && ((value & (value - 1u)) == 0u);
 }
 
+/*
+ * Contract: kira_vkmem_valid_type
+ *   requires:   none.
+ *   ensures:    returns true iff type is KIRA_VKMEM_TYPE_BUFFER or KIRA_VKMEM_TYPE_IMAGE.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline bool kira_vkmem_valid_type(kira_vkmem_suballoc_type_t type) {
     return (type == KIRA_VKMEM_TYPE_BUFFER) || (type == KIRA_VKMEM_TYPE_IMAGE);
 }
 
+/*
+ * Contract: kira_vkmem_types_conflict
+ *   requires:   none.
+ *   ensures:    returns true iff adjacent allocations of classes a and b require
+ *               bufferImageGranularity page separation.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline bool kira_vkmem_types_conflict(
     kira_vkmem_suballoc_type_t a,
     kira_vkmem_suballoc_type_t b) {
     return a != b;
 }
 
-/* Portable ISO C11 O(1) count-trailing-zeros for non-zero uint32_t */
+/*
+ * Contract: kira_vkmem_ctz32
+ *   requires:   none.
+ *   ensures:    returns 32 if x == 0; otherwise returns exact count of
+ *               trailing zero bits in [0, 31] using portable ISO C11.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkmem_ctz32(uint32_t x) {
+    if (x == 0u) {
+        return 32u;
+    }
     uint32_t n = 0u;
     if ((x & 0x0000FFFFu) == 0u) { n += 16u; x >>= 16u; }
     if ((x & 0x000000FFu) == 0u) { n += 8u;  x >>= 8u;  }
@@ -73,7 +105,14 @@ static inline uint32_t kira_vkmem_ctz32(uint32_t x) {
     return n;
 }
 
-/* Portable ISO C11 O(1) floor(log2(x)) for non-zero uint64_t */
+/*
+ * Contract: kira_vkmem_msb64
+ *   requires:   none.
+ *   ensures:    returns 0 if x <= 1; otherwise returns floor(log2(x)) in [1, 63]
+ *               using portable ISO C11.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkmem_msb64(uint64_t x) {
     uint32_t r = 0u;
     if (x >= (UINT64_C(1) << 32)) { x >>= 32; r += 32u; }
@@ -85,6 +124,13 @@ static inline uint32_t kira_vkmem_msb64(uint64_t x) {
     return r;
 }
 
+/*
+ * Contract: kira_vkmem_size_to_bucket
+ *   requires:   none.
+ *   ensures:    returns segregated free-bucket index in [0, KIRA_VKMEM_NUM_BUCKETS - 1].
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkmem_size_to_bucket(uint64_t sz) {
     if (sz <= 1u) {
         return 0u;
@@ -93,7 +139,13 @@ static inline uint32_t kira_vkmem_size_to_bucket(uint64_t sz) {
     return (msb >= KIRA_VKMEM_NUM_BUCKETS) ? (KIRA_VKMEM_NUM_BUCKETS - 1u) : msb;
 }
 
-/* Ceil(log2(sz)) clamped to [0, KIRA_VKMEM_BUDDY_ORDERS - 1] for sz <= 64 KiB */
+/*
+ * Contract: kira_vkmem_size_to_order_ceil
+ *   requires:   none.
+ *   ensures:    returns ceil(log2(sz)) clamped to [0, KIRA_VKMEM_BUDDY_ORDERS - 1].
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkmem_size_to_order_ceil(uint64_t sz) {
     if (sz <= 1u) {
         return 0u;
@@ -123,10 +175,50 @@ static bool kira_vkmem_align_up(uint64_t value, uint64_t alignment, uint64_t *ou
 }
 
 /*
+ * Contract: kira_vkmem_split_range
+ *   requires:   out_leading_size != NULL, out_trailing_offset != NULL,
+ *               out_trailing_size != NULL, alloc_size > 0.
+ *   ensures:    on true, [alloc_offset, alloc_offset + alloc_size) lies within
+ *               [block_offset, block_offset + block_size) without uint64_t
+ *               overflow, and *out_leading_size + alloc_size + *out_trailing_size
+ *               == block_size; on false, outputs are unmodified.
+ *   terminates: O(1) immediate return.
+ *   effects:    writes *out_leading_size, *out_trailing_offset, and
+ *               *out_trailing_size on success only.
+ */
+static bool kira_vkmem_split_range(
+    uint64_t block_offset,
+    uint64_t block_size,
+    uint64_t alloc_offset,
+    uint64_t alloc_size,
+    uint64_t *out_leading_size,
+    uint64_t *out_trailing_offset,
+    uint64_t *out_trailing_size) {
+    if (out_leading_size == NULL || out_trailing_offset == NULL ||
+        out_trailing_size == NULL || alloc_size == 0u) {
+        return false;
+    }
+    if (block_size > UINT64_MAX - block_offset ||
+        alloc_offset < block_offset ||
+        alloc_size > UINT64_MAX - alloc_offset) {
+        return false;
+    }
+    uint64_t block_end = block_offset + block_size;
+    uint64_t trailing_offset = alloc_offset + alloc_size;
+    if (trailing_offset > block_end) {
+        return false;
+    }
+    *out_leading_size = alloc_offset - block_offset;
+    *out_trailing_offset = trailing_offset;
+    *out_trailing_size = block_end - trailing_offset;
+    return true;
+}
+
+/*
  * Contract: kira_vkmem_pages_conflict
- *   requires:   gran is 0 or a power of 2.
+ *   requires:   granularity is 0 or a power of 2.
  *   ensures:    returns true iff two adjacent allocations share a bufferImageGranularity page.
- *   terminates: always (constant-time).
+ *   terminates: O(1) immediate return.
  *   effects:    none (pure).
  */
 static bool kira_vkmem_pages_conflict(
@@ -143,8 +235,8 @@ static bool kira_vkmem_pages_conflict(
 
 /*
  * Contract: kira_vkmem_ratio_scaled
- *   requires:   scale > 0.
- *   ensures:    returns floor((num * scale) / den) in [0, scale]
+ *   requires:   none.
+ *   ensures:    returns floor((num * scale) / den) clamped to [0, scale]
  *               using pure integer arithmetic with zero uint64_t overflow.
  *   terminates: bounded by <= 64 right-shift iterations.
  *   effects:    none (pure).
@@ -166,17 +258,28 @@ static uint32_t kira_vkmem_ratio_scaled(uint64_t num, uint64_t den, uint32_t sca
     if (d == 0u) {
         return 0u;
     }
-    return (uint32_t)((n * s) / d);
+    uint64_t q = (n * s) / d;
+    return (q > s) ? scale : (uint32_t)q;
 }
 
 /* ---- Chained Multi-2 MiB Metadata Arenas ---- */
 
+/*
+ * Contract: kira_vkmem_arena_create
+ *   requires:   none.
+ *   ensures:    on non-NULL return, arena->buf satisfies kira_huge_truss_buf_valid
+ *               for KIRA_HUGEPAGE_SIZE (2 MiB) and arena->capacity > 0.
+ *   terminates: O(1).
+ *   effects:    allocates arena struct and 2 MiB HugePage-advised backing buffer.
+ */
 static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
     kira_vkmem_arena_t *arena = (kira_vkmem_arena_t *)calloc(1u, sizeof(*arena));
     if (arena == NULL) {
         return NULL;
     }
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena->buf)) {
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena->buf) ||
+        !kira_huge_truss_buf_valid(&arena->buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena->buf);
         free(arena);
         return NULL;
     }
@@ -188,6 +291,15 @@ static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
     return arena;
 }
 
+/*
+ * Contract: kira_vkmem_arena_destroy_all
+ *   requires:   pool != NULL.
+ *   ensures:    all chained 2 MiB metadata arenas are unmapped/freed and
+ *               pool->arenas == NULL, pool->arena_count == 0,
+ *               pool->node_free_list == NULL.
+ *   terminates: bounded by pool->arena_count.
+ *   effects:    frees arena buffers and structs; updates pool arena fields.
+ */
 static void kira_vkmem_arena_destroy_all(kira_vkmem_pool_t *pool) {
     kira_vkmem_arena_t *curr = pool->arenas;
     while (curr != NULL) {
@@ -201,6 +313,16 @@ static void kira_vkmem_arena_destroy_all(kira_vkmem_pool_t *pool) {
     pool->node_free_list = NULL;
 }
 
+/*
+ * Contract: kira_vkmem_block_alloc
+ *   requires:   none (pool may be NULL for standalone fallback).
+ *   ensures:    returns zero-initialized block node from node_free_list,
+ *               active 2 MiB arena, newly chained 2 MiB arena, or calloc
+ *               fallback; returns NULL on host OOM.
+ *   terminates: O(1).
+ *   effects:    may pop pool->node_free_list, bump arena->used, chain a new
+ *               2 MiB arena, or allocate from host heap.
+ */
 static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
     if (pool != NULL) {
         if (pool->node_free_list != NULL) {
@@ -247,6 +369,14 @@ static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
     return heap_node;
 }
 
+/*
+ * Contract: kira_vkmem_block_free
+ *   requires:   none (node may be NULL).
+ *   ensures:    arena-backed nodes are pushed onto pool->node_free_list;
+ *               heap-backed nodes are freed via free().
+ *   terminates: O(1) immediate return.
+ *   effects:    updates pool->node_free_list or frees host heap memory.
+ */
 static void kira_vkmem_block_free(kira_vkmem_pool_t *pool, kira_vkmem_block_t *node) {
     if (node == NULL) {
         return;
@@ -261,6 +391,14 @@ static void kira_vkmem_block_free(kira_vkmem_pool_t *pool, kira_vkmem_block_t *n
 
 /* ---- 32 Power-of-Two Free Buckets + Bitmap + <= 64 KiB Buddy Cache ---- */
 
+/*
+ * Contract: kira_vkmem_buddy_cache_invalidate
+ *   requires:   pool != NULL, blk != NULL.
+ *   ensures:    if blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES, any buddy_cache slot
+ *               pointing to blk is cleared to NULL.
+ *   terminates: O(1) immediate return.
+ *   effects:    updates pool->buddy_cache[0..1][ord] when matching blk.
+ */
 static void kira_vkmem_buddy_cache_invalidate(
     kira_vkmem_pool_t *pool,
     const kira_vkmem_block_t *blk) {
@@ -275,6 +413,14 @@ static void kira_vkmem_buddy_cache_invalidate(
     }
 }
 
+/*
+ * Contract: kira_vkmem_buddy_cache_record
+ *   requires:   pool != NULL, blk != NULL, !blk->in_use, blk->in_bucket.
+ *   ensures:    if blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES, records blk in
+ *               both per-type buddy_cache slots for its ceiling order.
+ *   terminates: O(1) immediate return.
+ *   effects:    updates pool->buddy_cache[0..1][ord].
+ */
 static void kira_vkmem_buddy_cache_record(
     kira_vkmem_pool_t *pool,
     kira_vkmem_block_t *blk) {
@@ -285,6 +431,15 @@ static void kira_vkmem_buddy_cache_record(
     }
 }
 
+/*
+ * Contract: kira_vkmem_bucket_insert
+ *   requires:   pool != NULL, blk != NULL, !blk->in_use, !blk->in_bucket.
+ *   ensures:    inserts blk at head of its power-of-two free bucket, sets
+ *               blk->in_bucket = true, sets bitmap bit, and updates buddy_cache.
+ *   terminates: O(1) immediate return.
+ *   effects:    mutates pool->free_buckets, pool->free_bitmap, pool->buddy_cache,
+ *               and blk->bucket_idx/in_bucket/free_prev/free_next.
+ */
 static void kira_vkmem_bucket_insert(
     kira_vkmem_pool_t *pool,
     kira_vkmem_block_t *blk) {
@@ -301,6 +456,16 @@ static void kira_vkmem_bucket_insert(
     kira_vkmem_buddy_cache_record(pool, blk);
 }
 
+/*
+ * Contract: kira_vkmem_bucket_remove
+ *   requires:   pool != NULL, blk != NULL.
+ *   ensures:    if blk->in_bucket, unlinks blk from its free bucket, clears
+ *               bitmap bit if bucket becomes empty, invalidates buddy_cache,
+ *               and sets blk->in_bucket = false.
+ *   terminates: O(1) immediate return.
+ *   effects:    mutates pool->free_buckets, pool->free_bitmap, pool->buddy_cache,
+ *               and blk->in_bucket/free_prev/free_next.
+ */
 static void kira_vkmem_bucket_remove(
     kira_vkmem_pool_t *pool,
     kira_vkmem_block_t *blk) {
@@ -327,7 +492,18 @@ static void kira_vkmem_bucket_remove(
 
 /* ---- O(1) alloc_id Intrusive Hash Table ---- */
 
+/*
+ * Contract: kira_vkmem_hash_slot
+ *   requires:   cap is 0 or a power of two.
+ *   ensures:    returns 0 if cap == 0; otherwise returns deterministic bucket
+ *               index in [0, cap - 1].
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
 static inline size_t kira_vkmem_hash_slot(uint64_t alloc_id, size_t cap) {
+    if (cap == 0u) {
+        return 0u;
+    }
     uint64_t h = alloc_id * UINT64_C(0x9E3779B97F4A7C15);
     h ^= h >> 30u;
     h *= UINT64_C(0xBF58476D1CE4E5B9);
@@ -335,8 +511,17 @@ static inline size_t kira_vkmem_hash_slot(uint64_t alloc_id, size_t cap) {
     return (size_t)(h & (uint64_t)(cap - 1u));
 }
 
+/*
+ * Contract: kira_vkmem_hash_grow
+ *   requires:   pool != NULL, pool->hash_buckets != NULL, pool->hash_cap > 0.
+ *   ensures:    on allocation success, doubles hash_cap and rehashes all active
+ *               entries; on OOM, preserves existing hash table unchanged.
+ *   terminates: bounded by pool->hash_cap + pool->alloc_count.
+ *   effects:    may allocate new bucket array, free old heap bucket array, and
+ *               update pool->hash_buckets/pool->hash_cap.
+ */
 static void kira_vkmem_hash_grow(kira_vkmem_pool_t *pool) {
-    if (pool->hash_cap > (SIZE_MAX / 2u)) {
+    if (pool->hash_cap == 0u || pool->hash_cap > (SIZE_MAX / 2u)) {
         return;
     }
     size_t new_cap = pool->hash_cap * 2u;
@@ -362,6 +547,14 @@ static void kira_vkmem_hash_grow(kira_vkmem_pool_t *pool) {
     pool->hash_cap = new_cap;
 }
 
+/*
+ * Contract: kira_vkmem_hash_insert
+ *   requires:   pool != NULL, blk != NULL, blk->in_use,
+ *               blk->alloc_id != KIRA_VKMEM_INVALID_ID.
+ *   ensures:    blk is reachable via kira_vkmem_hash_find(pool, blk->alloc_id).
+ *   terminates: O(1) amortized.
+ *   effects:    may grow hash table and inserts blk into bucket chain.
+ */
 static void kira_vkmem_hash_insert(
     kira_vkmem_pool_t *pool,
     kira_vkmem_block_t *blk) {
@@ -373,6 +566,13 @@ static void kira_vkmem_hash_insert(
     pool->hash_buckets[slot] = blk;
 }
 
+/*
+ * Contract: kira_vkmem_hash_find
+ *   requires:   pool != NULL.
+ *   ensures:    returns active block matching alloc_id, or NULL if absent.
+ *   terminates: O(1) expected (bounded by bucket chain length).
+ *   effects:    none (read-only).
+ */
 static kira_vkmem_block_t *kira_vkmem_hash_find(
     const kira_vkmem_pool_t *pool,
     uint64_t alloc_id) {
@@ -390,6 +590,13 @@ static kira_vkmem_block_t *kira_vkmem_hash_find(
     return NULL;
 }
 
+/*
+ * Contract: kira_vkmem_hash_remove
+ *   requires:   pool != NULL, blk != NULL.
+ *   ensures:    unlinks blk from its hash bucket chain and clears blk->hash_next.
+ *   terminates: O(1) expected (bounded by bucket chain length).
+ *   effects:    updates pool->hash_buckets[slot] chain and blk->hash_next.
+ */
 static void kira_vkmem_hash_remove(
     kira_vkmem_pool_t *pool,
     const kira_vkmem_block_t *blk) {
@@ -498,6 +705,14 @@ static bool kira_vkmem_try_fit(
     return true;
 }
 
+/*
+ * Contract: kira_vkmem_free_all_blocks
+ *   requires:   pool != NULL.
+ *   ensures:    all heap-allocated blocks, heap hash table, and 2 MiB arenas
+ *               are released; pool->head/tail/hash_buckets/arenas are NULL.
+ *   terminates: bounded by block count and arena count.
+ *   effects:    frees host memory and unmaps 2 MiB arenas.
+ */
 static void kira_vkmem_free_all_blocks(kira_vkmem_pool_t *pool) {
     kira_vkmem_block_t *curr = pool->head;
     while (curr != NULL) {
@@ -589,7 +804,7 @@ kira_vkmem_status_t kira_vkmem_pool_init(
  *   ensures:    on KIRA_VKMEM_OK, all prior blocks are released and pool holds
  *               a single free block [0, pool->total_size); on HOST_OOM, pool is
  *               unmodified.
- *   terminates: bounded by current block count.
+ *   terminates: bounded by current block and extra arena count.
  *   effects:    resets pool block list, buckets, hash table, and counters.
  */
 kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
@@ -801,18 +1016,16 @@ kira_vkmem_status_t kira_vkmem_alloc(
         return KIRA_VKMEM_ERR_OUT_OF_MEMORY;
     }
 
-    if (best_offset < best_block->offset ||
-        best_block->size > UINT64_MAX - best_block->offset ||
-        size > UINT64_MAX - best_offset) {
+    uint64_t leading_size = 0u;
+    uint64_t trailing_offset = 0u;
+    uint64_t trailing_size = 0u;
+    if (!kira_vkmem_split_range(best_block->offset, best_block->size,
+                                best_offset, size,
+                                &leading_size, &trailing_offset, &trailing_size) ||
+        trailing_offset > pool->total_size ||
+        trailing_size > pool->total_size - trailing_offset) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
-    uint64_t leading_size = best_offset - best_block->offset;
-    uint64_t block_end = best_block->offset + best_block->size;
-    uint64_t trailing_offset = best_offset + size;
-    if (trailing_offset > block_end) {
-        return KIRA_VKMEM_ERR_CORRUPTED;
-    }
-    uint64_t trailing_size = block_end - trailing_offset;
 
     /* Pre-allocate split nodes before mutating the list (strong exception safety) */
     kira_vkmem_block_t *lead_node = NULL;
@@ -1119,10 +1332,10 @@ kira_vkmem_status_t kira_vkmem_get_stats(
  * Contract: kira_vkmem_validate
  *   requires:   pool != NULL, pool->initialized.
  *   ensures:    verifies contiguous [0, total_size) coverage, doubly-linked
- *               list symmetry, 32-bucket/bitmap consistency, alloc_id hash
- *               table consistency, coalescing invariant, alignment, and
- *               bufferImageGranularity isolation.
- *   terminates: bounded by block count in pool->head + bucket/hash entries.
+ *               list symmetry, 32-bucket/bitmap consistency, buddy_cache
+ *               validity, alloc_id hash table consistency, 2 MiB arena backing,
+ *               coalescing invariant, alignment, and bufferImageGranularity.
+ *   terminates: bounded by block, bucket, arena, and buddy-cache counts.
  *   effects:    none (read-only).
  */
 kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
@@ -1130,7 +1343,10 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
     if (pool->total_size == 0u ||
-        !kira_vkmem_is_power_of_two(pool->buffer_image_granularity)) {
+        pool->next_alloc_id == KIRA_VKMEM_INVALID_ID ||
+        !kira_vkmem_is_power_of_two(pool->buffer_image_granularity) ||
+        pool->hash_buckets == NULL || pool->hash_cap == 0u ||
+        !kira_vkmem_is_power_of_two((uint64_t)pool->hash_cap)) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
     if (pool->used_bytes > pool->total_size || pool->free_bytes > pool->total_size ||
@@ -1240,25 +1456,133 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
 
+    /* Verify <= 64 KiB buddy lookaside cache entries point to live free bucket blocks */
+    for (uint32_t t = 0u; t < 2u; ++t) {
+        for (uint32_t ord = 0u; ord < KIRA_VKMEM_BUDDY_ORDERS; ++ord) {
+            const kira_vkmem_block_t *cached = pool->buddy_cache[t][ord];
+            if (cached != NULL) {
+                if (cached->in_use || !cached->in_bucket ||
+                    cached->size > KIRA_VKMEM_BUDDY_MAX_BYTES ||
+                    kira_vkmem_size_to_order_ceil(cached->size) != ord) {
+                    return KIRA_VKMEM_ERR_CORRUPTED;
+                }
+            }
+        }
+    }
+
+    /* Verify chained 2 MiB metadata arenas */
+    uint32_t counted_arenas = 0u;
+    for (const kira_vkmem_arena_t *arena = pool->arenas;
+         arena != NULL;
+         arena = arena->next) {
+        if (arena->used > arena->capacity ||
+            !kira_huge_truss_buf_valid(&arena->buf, KIRA_HUGEPAGE_SIZE)) {
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        if (counted_arenas == UINT32_MAX) {
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        counted_arenas += 1u;
+    }
+    if (counted_arenas != pool->arena_count) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
     return KIRA_VKMEM_OK;
 }
 
 /*
- * Built-in Layer-3 self-test: verifies 32-bucket bitmap, O(1) hash lookup,
- * <= 64 KiB buddy fast path, chained 2 MiB metadata arenas, and 0-float
- * Q16.16 / basis-points telemetry.
+ * Contract: kira_vkmem_selftest_replay_pass
+ *   requires:   pool != NULL, pool->initialized, out_stats != NULL.
+ *   ensures:    executes a deterministic 48-step LCG alloc/free sequence,
+ *               validates all pool invariants at each step, and writes final
+ *               telemetry to *out_stats.
+ *   terminates: always (48 fixed iterations + cleanup).
+ *   effects:    mutates *pool and writes *out_stats.
  */
+static kira_vkmem_status_t kira_vkmem_selftest_replay_pass(
+    kira_vkmem_pool_t *pool,
+    kira_vkmem_stats_t *out_stats) {
+    enum { KIRA_REPLAY_SLOTS = 16, KIRA_REPLAY_STEPS = 48 };
+    uint64_t active_ids[KIRA_REPLAY_SLOTS];
+    memset(active_ids, 0, sizeof(active_ids));
+
+    uint32_t rng = UINT32_C(0x13572468);
+    for (uint32_t step = 0u; step < KIRA_REPLAY_STEPS; ++step) {
+        rng = rng * UINT32_C(1664525) + UINT32_C(1013904223);
+        uint32_t slot = (rng >> 16) % KIRA_REPLAY_SLOTS;
+
+        if (active_ids[slot] != KIRA_VKMEM_INVALID_ID) {
+            if (kira_vkmem_free(pool, active_ids[slot]) != KIRA_VKMEM_OK) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+            active_ids[slot] = KIRA_VKMEM_INVALID_ID;
+        } else {
+            uint32_t kind = (rng >> 8) & 3u;
+            uint64_t sz = 0u;
+            uint64_t align = 0u;
+            kira_vkmem_suballoc_type_t tp =
+                ((rng & 1u) == 0u) ? KIRA_VKMEM_TYPE_BUFFER : KIRA_VKMEM_TYPE_IMAGE;
+
+            if (kind == 0u) {
+                sz = UINT64_C(4096) * ((uint64_t)((rng >> 20) & 7u) + 1u);
+                align = 256u;
+            } else if (kind == 1u) {
+                sz = UINT64_C(65536);
+                align = 4096u;
+            } else if (kind == 2u) {
+                sz = UINT64_C(5) * 1024u * 1024u; /* > 4 MiB suballocation */
+                align = KIRA_VKMEM_HUGEPAGE_ALIGN; /* 2 MiB HugePage alignment */
+            } else {
+                sz = UINT64_C(2) * 1024u * 1024u + 512u;
+                align = 4096u;
+            }
+
+            kira_vkmem_alloc_t res;
+            kira_vkmem_status_t st = kira_vkmem_alloc(pool, sz, align, tp, &res);
+            if (st == KIRA_VKMEM_OK) {
+                if ((res.offset & (align - 1u)) != 0u) {
+                    return KIRA_VKMEM_ERR_CORRUPTED;
+                }
+                active_ids[slot] = res.alloc_id;
+            } else if (st != KIRA_VKMEM_ERR_OUT_OF_MEMORY) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+        }
+
+        if (kira_vkmem_validate(pool) != KIRA_VKMEM_OK) {
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+    }
+
+    if (kira_vkmem_get_stats(pool, out_stats) != KIRA_VKMEM_OK) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    for (uint32_t i = 0u; i < KIRA_REPLAY_SLOTS; ++i) {
+        if (active_ids[i] != KIRA_VKMEM_INVALID_ID) {
+            if (kira_vkmem_free(pool, active_ids[i]) != KIRA_VKMEM_OK) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+        }
+    }
+    return kira_vkmem_validate(pool);
+}
+
 /*
  * Contract: kira_vkmem_selftest
  *   requires:   none.
- *   ensures:    returns KIRA_VKMEM_OK iff allocator, buddy cache, and telemetry invariants pass.
- *   terminates: always (fixed test sequence).
- *   effects:    allocates and frees a temporary 64 MiB pool.
+ *   ensures:    returns KIRA_VKMEM_OK iff 2 MiB HugePage arena & alignment,
+ *               > 4 MiB suballocations, overflow/error guards, bufferImageGranularity
+ *               isolation, <= 64 KiB buddy fast path, coalescing, 0-float
+ *               Q16.16/bps telemetry, and deterministic replay checks all pass.
+ *   terminates: always (fixed deterministic test sequence).
+ *   effects:    allocates and frees a temporary 128 MiB pool.
  */
 kira_vkmem_status_t kira_vkmem_selftest(void) {
     kira_vkmem_pool_t pool;
     kira_vkmem_pool_config_t cfg = {
-        .total_size = UINT64_C(64) * 1024u * 1024u, /* 64 MiB (no 4 MiB cap) */
+        .total_size = UINT64_C(128) * 1024u * 1024u, /* 128 MiB (no 4 MiB cap) */
         .buffer_image_granularity = 4096u,
         .heap_flags = KIRA_VKMEM_HEAP_DEVICE_LOCAL | KIRA_VKMEM_HEAP_HOST_VISIBLE
     };
@@ -1267,11 +1591,53 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         return st;
     }
 
-    /* Exercise <= 64 KiB buddy fast path, hash lookup, and coalescing */
+    /* 1. Verify 2 MiB HugePage metadata arena and > 4 MiB + 2 MiB-aligned suballocations */
+    if (pool.arena_count < 1u || pool.arenas == NULL ||
+        !kira_huge_truss_buf_valid(&pool.arenas->buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    kira_vkmem_alloc_t h1, h2, h3;
+    if (kira_vkmem_alloc(&pool, UINT64_C(6) * 1024u * 1024u, KIRA_VKMEM_HUGEPAGE_ALIGN,
+                         KIRA_VKMEM_TYPE_BUFFER, &h1) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, UINT64_C(24) * 1024u * 1024u, KIRA_VKMEM_HUGEPAGE_ALIGN,
+                         KIRA_VKMEM_TYPE_BUFFER, &h2) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, UINT64_C(32) * 1024u * 1024u, KIRA_VKMEM_HUGEPAGE_ALIGN,
+                         KIRA_VKMEM_TYPE_IMAGE, &h3) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    if ((h1.offset & (KIRA_VKMEM_HUGEPAGE_ALIGN - 1u)) != 0u ||
+        (h2.offset & (KIRA_VKMEM_HUGEPAGE_ALIGN - 1u)) != 0u ||
+        (h3.offset & (KIRA_VKMEM_HUGEPAGE_ALIGN - 1u)) != 0u) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* 2. Verify overflow/invalid-input guards preserve pool invariants */
+    kira_vkmem_alloc_t bad_alloc;
+    if (kira_vkmem_alloc(&pool, 0u, 256u, KIRA_VKMEM_TYPE_BUFFER, &bad_alloc) !=
+            KIRA_VKMEM_ERR_INVALID_ARG ||
+        kira_vkmem_alloc(&pool, 4096u, 3u, KIRA_VKMEM_TYPE_BUFFER, &bad_alloc) !=
+            KIRA_VKMEM_ERR_INVALID_ALIGNMENT ||
+        kira_vkmem_alloc(&pool, UINT64_MAX, 4096u, KIRA_VKMEM_TYPE_BUFFER, &bad_alloc) !=
+            KIRA_VKMEM_ERR_OUT_OF_MEMORY ||
+        kira_vkmem_free(&pool, KIRA_VKMEM_INVALID_ID) != KIRA_VKMEM_ERR_INVALID_ARG ||
+        kira_vkmem_free(&pool, UINT64_C(0xDEADBEEF)) != KIRA_VKMEM_ERR_NOT_FOUND) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* 3. Verify <= 64 KiB buddy fast path, granularity padding, and coalescing */
     kira_vkmem_alloc_t a1, a2, a3;
     if (kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &a1) != KIRA_VKMEM_OK ||
-        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &a2) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, 1024u, 256u, KIRA_VKMEM_TYPE_BUFFER, &a2) != KIRA_VKMEM_OK ||
         kira_vkmem_alloc(&pool, 8192u, 4096u, KIRA_VKMEM_TYPE_IMAGE, &a3) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    if (a3.offset < ((a2.offset + a2.size - 1u) / 4096u + 1u) * 4096u) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
@@ -1285,7 +1651,18 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
 
     /* Free a1 and re-allocate 4096 to hit buddy_cache O(1) fast path */
     if (kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_ERR_NOT_FOUND ||
         kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &a1) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    if (kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, a2.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, a3.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, h1.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, h3.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, h2.alloc_id) != KIRA_VKMEM_OK) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
@@ -1293,16 +1670,52 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
     kira_vkmem_stats_t stats;
     if (kira_vkmem_get_stats(&pool, &stats) != KIRA_VKMEM_OK ||
         stats.buddy_fast_hits == 0u ||
-        stats.arena_count < 1u ||
-        stats.utilization_q16 > KIRA_VKMEM_Q16_ONE ||
-        stats.utilization_bps > KIRA_VKMEM_BPS_ONE) {
+        stats.total_coalesce_ops == 0u ||
+        stats.free_block_count != 1u ||
+        stats.used_bytes != 0u ||
+        stats.utilization_q16 != 0u ||
+        stats.utilization_bps != 0u ||
+        stats.external_fragmentation_q16 != 0u ||
+        stats.external_fragmentation_bps != 0u) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
 
-    if (kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_OK ||
-        kira_vkmem_free(&pool, a2.alloc_id) != KIRA_VKMEM_OK ||
-        kira_vkmem_free(&pool, a3.alloc_id) != KIRA_VKMEM_OK) {
+    /* 4. Exact 50% Q16.16 / basis-points telemetry check after pool_reset */
+    if (kira_vkmem_pool_reset(&pool) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    kira_vkmem_alloc_t half_alloc;
+    if (kira_vkmem_alloc(&pool, UINT64_C(64) * 1024u * 1024u, KIRA_VKMEM_HUGEPAGE_ALIGN,
+                         KIRA_VKMEM_TYPE_BUFFER, &half_alloc) != KIRA_VKMEM_OK ||
+        kira_vkmem_get_stats(&pool, &stats) != KIRA_VKMEM_OK ||
+        stats.utilization_q16 != (KIRA_VKMEM_Q16_ONE / 2u) ||
+        stats.utilization_bps != (KIRA_VKMEM_BPS_ONE / 2u) ||
+        stats.external_fragmentation_q16 != 0u ||
+        stats.external_fragmentation_bps != 0u) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* 5. Deterministic replayable workload across pool_reset */
+    kira_vkmem_stats_t replay_a, replay_b;
+    if (kira_vkmem_pool_reset(&pool) != KIRA_VKMEM_OK ||
+        kira_vkmem_selftest_replay_pass(&pool, &replay_a) != KIRA_VKMEM_OK ||
+        kira_vkmem_pool_reset(&pool) != KIRA_VKMEM_OK ||
+        kira_vkmem_selftest_replay_pass(&pool, &replay_b) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    if (replay_a.used_bytes != replay_b.used_bytes ||
+        replay_a.free_bytes != replay_b.free_bytes ||
+        replay_a.alloc_count != replay_b.alloc_count ||
+        replay_a.free_block_count != replay_b.free_block_count ||
+        replay_a.utilization_q16 != replay_b.utilization_q16 ||
+        replay_a.utilization_bps != replay_b.utilization_bps ||
+        replay_a.external_fragmentation_q16 != replay_b.external_fragmentation_q16 ||
+        replay_a.external_fragmentation_bps != replay_b.external_fragmentation_bps ||
+        replay_a.total_coalesce_ops != replay_b.total_coalesce_ops) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }

@@ -53,6 +53,13 @@ static inline uint32_t kira_spv_read_u32_be(const uint8_t *p) {
            ((uint32_t)p[3]);
 }
 
+/*
+ * Contract: kira_spv_bswap32
+ *   requires:   none.
+ *   ensures:    returns byte-swapped 32-bit unsigned value of v.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_spv_bswap32(uint32_t v) {
     return ((v & 0x000000FFu) << 24) |
            ((v & 0x0000FF00u) << 8)  |
@@ -77,6 +84,13 @@ static inline uint32_t kira_spv_fetch_word(const kira_spv_reader_t *r, size_t id
     return r->is_be ? kira_spv_read_u32_be(p) : kira_spv_read_u32_le(p);
 }
 
+/*
+ * Contract: kira_spv_cap_to_bit
+ *   requires:   none.
+ *   ensures:    returns capability bitmask flag for known capability, or 0u.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_spv_cap_to_bit(uint32_t cap) {
     switch (cap) {
         case KIRA_SPV_CAP_MATRIX:       return KIRA_SPV_CAP_BIT_MATRIX;
@@ -89,10 +103,24 @@ static inline uint32_t kira_spv_cap_to_bit(uint32_t cap) {
     }
 }
 
+/*
+ * Contract: kira_spv_id_valid
+ *   requires:   none (bound is full uint32_t SPIR-V ID bound).
+ *   ensures:    returns true iff 0 < id && id < bound (0-float INT8-safe).
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static inline bool kira_spv_id_valid(uint32_t id, uint32_t bound) {
     return id != 0u && id < bound;
 }
 
+/*
+ * Contract: kira_spv_addr_model_valid
+ *   requires:   none.
+ *   ensures:    returns true iff addr_model is a supported Khronos SPIR-V addressing model.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_spv_addr_model_valid(uint32_t addr_model) {
     return addr_model == KIRA_SPV_ADDR_LOGICAL ||
            addr_model == KIRA_SPV_ADDR_PHYSICAL32 ||
@@ -100,6 +128,13 @@ static bool kira_spv_addr_model_valid(uint32_t addr_model) {
            addr_model == KIRA_SPV_ADDR_PHYSICAL_STORAGE_64;
 }
 
+/*
+ * Contract: kira_spv_mem_model_valid
+ *   requires:   none.
+ *   ensures:    returns true iff mem_model is a supported Khronos SPIR-V memory model.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_spv_mem_model_valid(uint32_t mem_model) {
     return mem_model == KIRA_SPV_MEM_SIMPLE ||
            mem_model == KIRA_SPV_MEM_GLSL450 ||
@@ -230,9 +265,8 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
     const uint32_t bound = out->header.bound;
     const size_t inst_end = pos + (size_t)wc;
 
-    kira_spv_visit_info_t visit;
+    kira_spv_visit_info_t visit = { 0 };
     if (visitor != NULL) {
-        memset(&visit, 0, sizeof(visit));
         visit.opcode      = op;
         visit.word_count  = wc;
         visit.word_offset = word_offset;
@@ -720,6 +754,17 @@ kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
     return kira_spv_parse_bytes_ex(bytes, byte_len, NULL, NULL, out);
 }
 
+/*
+ * Contract: spv_fd_fill_until
+ *   requires:   fd >= 0, ring != NULL, ring_cap == KIRA_HUGEPAGE_SIZE,
+ *               buf_pos != NULL, buf_len != NULL, out_eof != NULL,
+ *               *buf_pos <= *buf_len <= ring_cap.
+ *   ensures:    returns KIRA_SPV_ERR_OVERFLOW if needed_bytes > ring_cap;
+ *               otherwise shifts unread bytes to ring[0] and reads from fd
+ *               until *buf_len >= needed_bytes, EOF, or I/O error.
+ *   terminates: bounded by fd read progress (EOF or needed_bytes reached).
+ *   effects:    reads fd, mutates ring[0..ring_cap), *buf_pos, *buf_len, *out_eof.
+ */
 static kira_spv_status_t spv_fd_fill_until(int fd,
                                            uint8_t *ring,
                                            size_t ring_cap,
@@ -776,7 +821,9 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     memset(out, 0, sizeof(*out));
 
     kira_huge_buf_t ring_arena = { 0 };
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &ring_arena) || ring_arena.ptr == NULL) {
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &ring_arena) ||
+        !kira_huge_truss_buf_valid(&ring_arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&ring_arena);
         return KIRA_SPV_ERR_IO;
     }
     uint8_t *ring = (uint8_t *)ring_arena.ptr;
@@ -975,6 +1022,13 @@ bool kira_spv_get_decoration(const kira_spv_module_t *mod,
     return false;
 }
 
+/*
+ * Contract: kira_spv_exec_model_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated SPIR-V execution model name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_exec_model_name(uint32_t execution_model) {
     switch (execution_model) {
         case KIRA_SPV_EXEC_VERTEX:                  return "Vertex";
@@ -988,6 +1042,13 @@ const char *kira_spv_exec_model_name(uint32_t execution_model) {
     }
 }
 
+/*
+ * Contract: kira_spv_capability_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated SPIR-V capability name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_capability_name(uint32_t capability) {
     switch (capability) {
         case KIRA_SPV_CAP_MATRIX:         return "Matrix";
@@ -1005,6 +1066,13 @@ const char *kira_spv_capability_name(uint32_t capability) {
     }
 }
 
+/*
+ * Contract: kira_spv_decoration_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated SPIR-V decoration name.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_decoration_name(uint32_t decoration) {
     switch (decoration) {
         case KIRA_SPV_DEC_BLOCK:          return "Block";
@@ -1018,6 +1086,13 @@ const char *kira_spv_decoration_name(uint32_t decoration) {
     }
 }
 
+/*
+ * Contract: kira_spv_status_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated status diagnostic string.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_spv_status_str(kira_spv_status_t status) {
     switch (status) {
         case KIRA_SPV_OK:                   return "OK";
@@ -1305,6 +1380,14 @@ typedef struct {
     uint32_t visited_extensions;
 } kira_spv_test_visitor_ctx_t;
 
+/*
+ * Contract: spv_test_visitor_cb
+ *   requires:   info != NULL && user_data != NULL (kira_spv_test_visitor_ctx_t *).
+ *   ensures:    increments visited_total and opcode-specific counters; returns KIRA_SPV_OK
+ *               or KIRA_SPV_ERR_INVALID_ARG if info or user_data is NULL.
+ *   terminates: constant time O(1).
+ *   effects:    mutates *(kira_spv_test_visitor_ctx_t *)user_data.
+ */
 static kira_spv_status_t spv_test_visitor_cb(const kira_spv_visit_info_t *info,
                                              void *user_data) {
     kira_spv_test_visitor_ctx_t *ctx = (kira_spv_test_visitor_ctx_t *)user_data;
@@ -1320,6 +1403,16 @@ static kira_spv_status_t spv_test_visitor_cb(const kira_spv_visit_info_t *info,
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_shader_spirv_layer3_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff struct size, full uint32_t bound (no 4 MiB cap),
+ *               OpExtension/OpMemoryModel/OpExecutionModeId/OpSpecConstant,
+ *               >256 decoration overflow telemetry, name/status helpers, and
+ *               2 MiB HugePage fd-streaming pass; negative code on failure.
+ *   terminates: bounded finite selftest execution.
+ *   effects:    allocates/frees 2 MiB HugePage buffers and temporary pipe fd.
+ */
 int kira_shader_spirv_layer3_selftest(void) {
     if (sizeof(kira_spv_module_t) > 16384u) {
         return -1;
@@ -1457,6 +1550,16 @@ int kira_shader_spirv_layer3_selftest(void) {
         mod.location_decoration_count != 300u ||
         vctx.visited_decorates != 300u) {
         return -13;
+    }
+
+    /* 4. Verify string helpers and 0-float INT8-safe ID/model validators */
+    if (strcmp(kira_spv_capability_name(KIRA_SPV_CAP_SHADER), "Shader") != 0 ||
+        strcmp(kira_spv_decoration_name(KIRA_SPV_DEC_LOCATION), "Location") != 0 ||
+        strcmp(kira_spv_status_str(KIRA_SPV_OK), "OK") != 0 ||
+        kira_spv_id_valid(0u, KIRA_SPV_MAX_BOUND) ||
+        !kira_spv_id_valid(1u, KIRA_SPV_MAX_BOUND) ||
+        kira_spv_id_valid(KIRA_SPV_MAX_BOUND, KIRA_SPV_MAX_BOUND)) {
+        return -14;
     }
 
     return 0;

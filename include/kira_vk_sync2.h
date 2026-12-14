@@ -181,6 +181,20 @@ struct kira_vksync_waiter {
     void *user_ctx;
 };
 
+typedef kira_vksync_status_t (*kira_vksync_timeline_signal_hook_t)(
+    uint32_t sem_id,
+    uint64_t value,
+    int event_fd,
+    void *user_ctx);
+
+typedef kira_vksync_status_t (*kira_vksync_timeline_wait_hook_t)(
+    uint32_t sem_id,
+    uint64_t wait_value,
+    uint64_t timeout_ns,
+    bool wait_avail,
+    int event_fd,
+    void *user_ctx);
+
 typedef struct {
     bool active;
     uint32_t id;
@@ -188,6 +202,11 @@ typedef struct {
     uint64_t materialized_value;
     uint64_t signal_count;
     int32_t poison_status;
+    bool has_event_fd;
+    int event_fd;
+    kira_vksync_timeline_signal_hook_t signal_hook;
+    kira_vksync_timeline_wait_hook_t wait_hook;
+    void *hook_ctx;
     kira_vksync_waiter_t *waiter_head;
     char name[KIRA_VKSYNC_NAME_MAX];
 } kira_vksync_sem_t;
@@ -269,6 +288,27 @@ kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
 uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
                                         uint64_t now_ns);
 
+/*
+ * Attach or detach an eventfd (>= 0 to attach, < 0 to detach) and optional
+ * external timeline signal/wait hooks (e.g., DRM syncobj bridge).
+ */
+kira_vksync_status_t kira_vksync_sem_attach_eventfd(kira_vksync_sem_pool_t *pool,
+                                                    uint32_t sem_id,
+                                                    int event_fd);
+
+kira_vksync_status_t kira_vksync_sem_set_timeline_hooks(
+    kira_vksync_sem_pool_t *pool,
+    uint32_t sem_id,
+    kira_vksync_timeline_signal_hook_t signal_hook,
+    kira_vksync_timeline_wait_hook_t wait_hook,
+    void *hook_ctx);
+
+kira_vksync_status_t kira_vksync_sem_wait_eventfd(kira_vksync_sem_pool_t *pool,
+                                                  uint32_t sem_id,
+                                                  uint64_t wait_value,
+                                                  uint64_t timeout_ns,
+                                                  bool wait_avail);
+
 /* =========================================================================
  * Part 1b: DRM Syncobj Timeline Point Validation
  * ========================================================================= */
@@ -303,6 +343,15 @@ kira_vksync_status_t kira_vksync_drm_point_validate(
 bool kira_vksync_drm_point_is_ready(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt);
+
+kira_vksync_status_t kira_vksync_drm_point_signal(
+    kira_vksync_sem_pool_t *pool,
+    const kira_vksync_drm_point_t *pt);
+
+kira_vksync_status_t kira_vksync_drm_point_wait(
+    kira_vksync_sem_pool_t *pool,
+    const kira_vksync_drm_point_t *pt,
+    uint64_t timeout_ns);
 
 /* =========================================================================
  * Part 2: Multi-Queue Render-Graph & Barrier Dependency Scheduler

@@ -241,9 +241,9 @@ kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *
 /*
  * Contract: kira_dxvk_conf_*
  *   requires:   conf != NULL (plus valid key/value/text/out pointers as applicable).
- *   ensures:    bounded key-value storage (<= KIRA_DXVK_MAX_CONF_ENTRIES), NUL/control-char rejection,
+ *   ensures:    bounded key-value storage (<= KIRA_DXVK_CONF_MAX_ENTRIES), NUL/control-char rejection,
  *               and overflow-safe serialization into caller buffer.
- *   terminates: bounded by text_len and KIRA_DXVK_MAX_CONF_ENTRIES.
+ *   terminates: bounded by text_len and KIRA_DXVK_CONF_MAX_ENTRIES.
  *   effects:    mutates *conf or *out_len / *buf.
  */
 void kira_dxvk_conf_init(kira_dxvk_conf_t *conf);
@@ -283,7 +283,7 @@ kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
  * Contract: kira_dxvk_validate_env_str / kira_dxvk_validate_cache_budget / kira_dxvk_build_launch_env
  *   requires:   cache_dir != NULL && out_env != NULL (for build_launch_env).
  *   ensures:    rejects '..' traversal, control chars, shell metacharacters, and excessive cache budgets.
- *   terminates: bounded by string length (<= KIRA_DXVK_MAX_ENV_VAL_LEN).
+ *   terminates: bounded by string length (<= KIRA_DXVK_ENV_STR_MAX).
  *   effects:    mutates *out_env on success.
  */
 kira_dxvk_status_t kira_dxvk_validate_env_str(const char *s);
@@ -367,6 +367,16 @@ kira_dxvk_status_t kira_dxvk_validate_compat(const kira_dxvk_compat_req_t *req);
 
 /* Self-test for DX11/DX12 Vulkan capability and cache budget guard (0 = pass). */
 int kira_dxvk_compat_selftest(void);
+
+/*
+ * Contract: kira_dxvk_layer3_selftest
+ *   requires:   none.
+ *   ensures:    verifies incremental SHA-1, order-independent PSO key hashing,
+ *               and generation-tagged state handles (0 = pass).
+ *   terminates: bounded by fixed test iterations (192 B SHA-1, 128 state slots).
+ *   effects:    allocates and frees a bounded kira_dxvk_state_table_t on heap.
+ */
+int kira_dxvk_layer3_selftest(void);
 
 #ifdef __cplusplus
 }

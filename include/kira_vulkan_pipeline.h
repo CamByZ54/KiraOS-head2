@@ -6,11 +6,11 @@
  *     validator (VK_PIPELINE_CACHE_HEADER_VERSION_ONE: headerSize == 32,
  *     headerVersion == 1, vendorID, deviceID, pipelineCacheUUID[16]) with
  *     GPU compatibility checking (kira_vkpipe_hdr_matches_gpu)
- *   - Bounded FNV-1a 64-bit keyed LRU Shader Pipeline Store with O(1) hash
+ *   - Bounded 2 MiB HugePage-slab-backed LRU Shader Pipeline Store with O(1) hash
  *     lookup, O(1) doubly-linked LRU promotion/eviction, strict byte-budget
  *     and entry-count caps, and hit/miss/eviction telemetry counters
  *   - Integrity-checked binary serialization & deserialization carrying the
- *     32-byte Khronos header followed by FNV-1a 64-bit verified pipeline blobs
+ *     32-byte Khronos header followed by SHA-256 / HMAC-SHA256 verified blobs
  */
 
 #ifndef KIRA_VULKAN_PIPELINE_H
@@ -19,6 +19,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "kira_hugepage.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -104,22 +106,26 @@ typedef struct kira_vkpipe_entry {
     struct kira_vkpipe_entry *hash_next;
 } kira_vkpipe_entry_t;
 
-/* Bounded FNV-1a 64-bit keyed LRU Shader Pipeline Store */
+struct kira_vkpipe_slab;
+
+/* Bounded 2 MiB HugePage-slab-backed LRU Shader Pipeline Store */
 typedef struct kira_vkpipe_cache {
-    kira_vkpipe_header_t   header;
-    kira_vkpipe_entry_t  **buckets;
-    size_t                 bucket_count;
-    kira_vkpipe_entry_t   *lru_head; /* Most recently used */
-    kira_vkpipe_entry_t   *lru_tail; /* Least recently used */
-    size_t                 entry_count;
-    size_t                 max_entries;
-    size_t                 used_bytes;
-    size_t                 max_bytes;
-    uint64_t               hits;
-    uint64_t               misses;
-    uint64_t               puts;
-    uint64_t               updates;
-    uint64_t               evictions;
+    kira_vkpipe_header_t     header;
+    kira_huge_buf_t          bucket_arena;
+    kira_vkpipe_entry_t    **buckets;
+    size_t                   bucket_count;
+    struct kira_vkpipe_slab *slab_head;
+    kira_vkpipe_entry_t     *lru_head; /* Most recently used */
+    kira_vkpipe_entry_t     *lru_tail; /* Least recently used */
+    size_t                   entry_count;
+    size_t                   max_entries;
+    size_t                   used_bytes;
+    size_t                   max_bytes;
+    uint64_t                 hits;
+    uint64_t                 misses;
+    uint64_t                 puts;
+    uint64_t                 updates;
+    uint64_t                 evictions;
 } kira_vkpipe_cache_t;
 
 /* --------------------------------------------------------------------------

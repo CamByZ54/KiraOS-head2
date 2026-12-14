@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -67,6 +68,12 @@ _Static_assert(sizeof(kira_sched_attr_t) == 56u,
 #endif
 #ifndef SCHED_FLAG_UTIL_CLAMP_MAX
 #define SCHED_FLAG_UTIL_CLAMP_MAX 0x40ULL
+#endif
+
+#ifndef SYS_pidfd_open
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
+#define SYS_pidfd_open 434
+#endif
 #endif
 
 /*
@@ -676,6 +683,13 @@ int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) 
 
 /* --- Live Linux topology & self-apply helpers --- */
 
+/*
+ * Contract: kira_gm_parse_cpulist
+ *   requires:   s may be NULL; max_cores >= 0.
+ *   ensures:    returns 64-bit CPU bitmask of parsed ranges clamped to min(max_cores, KIRA_GM_MAX_CORES).
+ *   terminates: bounded by strlen(s) and at most KIRA_GM_MAX_CORES bits per range.
+ *   effects:    none (read-only parsing).
+ */
 static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
     if (s == NULL || max_cores == 0u) {
         return 0u;
@@ -744,6 +758,13 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
     return mask;
 }
 
+/*
+ * Contract: kira_gm_read_sysfs_file
+ *   requires:   path != NULL, buf != NULL, buf_sz >= 2.
+ *   ensures:    reads up to buf_sz - 1 bytes from regular file without following symlinks; NUL-terminates buf.
+ *   terminates: bounded by buf_sz - 1 bytes (retries only on EINTR).
+ *   effects:    read-only sysfs/procfs probe; mutates buf[0..buf_sz-1] only.
+ */
 static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) {
     if (path == NULL || buf == NULL || buf_sz < 2u) {
         return false;
@@ -862,11 +883,20 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     return KIRA_GM_OK;
 }
 
-/* Attempt Linux EEVDF sched_setattr(SCHED_OTHER, sched_runtime) and gracefully
- * fall back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL so unprivileged
- * containers and older kernels never fail. */
-static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
-                                     kira_gm_apply_report_t *rep) {
+/*
+ * Contract: kira_gm_apply_sched_pid
+ *   requires:   pid >= 0, plan != NULL, rep != NULL.
+ *   ensures:    applies EEVDF sched_setattr or falls back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL.
+ *   terminates: constant time (at most two syscalls).
+ *   effects:    mutates target process scheduler attributes and *rep.
+ */
+static void kira_gm_apply_sched_pid(pid_t pid,
+                                    const kira_gm_plan_t *plan,
+                                    kira_gm_apply_report_t *rep) {
+    if (pid < 0 || plan == NULL || rep == NULL) {
+        return;
+    }
+
 #ifdef SYS_sched_setattr
     if (plan->eevdf_slice_ns >= KIRA_GM_EEVDF_SLICE_MIN_NS &&
         plan->eevdf_slice_ns <= KIRA_GM_EEVDF_SLICE_MAX_NS) {
@@ -879,7 +909,7 @@ static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
         attr.sched_runtime = plan->eevdf_slice_ns;
 
         errno = 0;
-        if (syscall(SYS_sched_setattr, 0, &attr, 0U) == 0) {
+        if (syscall(SYS_sched_setattr, pid, &attr, 0U) == 0) {
             rep->eevdf_slice_applied = true;
             rep->nice_applied = true;
             return;
@@ -895,12 +925,24 @@ static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
 #endif
 
     errno = 0;
-    if (setpriority(PRIO_PROCESS, 0, (int)plan->renice_value) == 0) {
+    if (setpriority(PRIO_PROCESS, (id_t)pid, (int)plan->renice_value) == 0) {
         rep->nice_applied = true;
     } else {
         int err = errno;
         rep->last_errno = err;
     }
+}
+
+/*
+ * Contract: kira_gm_apply_sched_self
+ *   requires:   plan != NULL and rep != NULL.
+ *   ensures:    applies EEVDF sched_setattr on current process with setpriority() fallback on unprivileged kernels.
+ *   terminates: constant time (at most two syscalls).
+ *   effects:    mutates current process scheduler attributes and *rep.
+ */
+static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
+                                     kira_gm_apply_report_t *rep) {
+    kira_gm_apply_sched_pid(0, plan, rep);
 }
 
 /*
@@ -964,6 +1006,398 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
         }
     }
 #endif
+
+    if (out != NULL) {
+        *out = rep;
+    }
+    return KIRA_GM_OK;
+}
+
+/*
+ * Contract: kira_gm_pidfd_open
+ *   requires:   pid > 1.
+ *   ensures:    returns non-negative pidfd on success, or negative -errno on failure/unsupported.
+ *   terminates: constant time (single syscall).
+ *   effects:    opens a pidfd in the kernel process table.
+ */
+static int kira_gm_pidfd_open(pid_t pid) {
+    if (pid <= 1) {
+        return -EINVAL;
+    }
+#ifdef SYS_pidfd_open
+    errno = 0;
+    long fd = syscall(SYS_pidfd_open, pid, 0U);
+    if (fd >= 0L) {
+        return (int)fd;
+    }
+    int err = errno;
+    return (err > 0) ? -err : -EINVAL;
+#else
+    (void)pid;
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_gm_write_sysfs_file
+ *   requires:   path != NULL, data != NULL, len > 0.
+ *   ensures:    writes len bytes to regular file at path without following symlinks; records errno on failure.
+ *   terminates: bounded by len bytes (retries only on EINTR).
+ *   effects:    mutates target sysfs/cgroup file on success; mutates *out_errno if non-NULL.
+ */
+static bool kira_gm_write_sysfs_file(const char *path,
+                                     const char *data,
+                                     size_t len,
+                                     int *out_errno) {
+    if (path == NULL || data == NULL || len == 0u) {
+        if (out_errno != NULL) {
+            *out_errno = EINVAL;
+        }
+        return false;
+    }
+
+    int fd;
+    do {
+        fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+
+    if (fd < 0) {
+        if (out_errno != NULL) {
+            *out_errno = errno;
+        }
+        return false;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int err = (errno != 0) ? errno : EINVAL;
+        close(fd);
+        if (out_errno != NULL) {
+            *out_errno = err;
+        }
+        return false;
+    }
+
+    size_t written = 0u;
+    while (written < len) {
+        ssize_t n = write(fd, data + written, len - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int err = errno;
+            close(fd);
+            if (out_errno != NULL) {
+                *out_errno = err;
+            }
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            if (out_errno != NULL) {
+                *out_errno = EIO;
+            }
+            return false;
+        }
+        written += (size_t)n;
+    }
+
+    close(fd);
+    return true;
+}
+
+/*
+ * Contract: kira_gm_read_cgroup_v2_path
+ *   requires:   pid > 1, out_rel != NULL, out_cap >= 2.
+ *   ensures:    extracts unified cgroup v2 relative path from /proc/<pid>/cgroup, rejecting '..' and control chars.
+ *   terminates: bounded by 1024-byte procfs read.
+ *   effects:    read-only procfs probe; mutates out_rel[0..out_cap-1] only.
+ */
+static bool kira_gm_read_cgroup_v2_path(pid_t pid, char *out_rel, size_t out_cap) {
+    if (pid <= 1 || out_rel == NULL || out_cap < 2u) {
+        return false;
+    }
+    out_rel[0] = '\0';
+
+    char proc_path[64];
+    int np = snprintf(proc_path, sizeof(proc_path), "/proc/%ld/cgroup", (long)pid);
+    if (np < 0 || (size_t)np >= sizeof(proc_path)) {
+        return false;
+    }
+
+    char buf[1024];
+    if (!kira_gm_read_sysfs_file(proc_path, buf, sizeof(buf))) {
+        return false;
+    }
+
+    const char *p = buf;
+    while (*p != '\0') {
+        const char *line_end = strchr(p, '\n');
+        size_t line_len = (line_end != NULL) ? (size_t)(line_end - p) : strlen(p);
+        while (line_len > 0u && p[line_len - 1u] == '\r') {
+            line_len--;
+        }
+
+        if (line_len >= 4u && p[0] == '0' && p[1] == ':' && p[2] == ':' && p[3] == '/') {
+            const char *rel = p + 3;
+            size_t rel_len = line_len - 3u;
+            if (rel_len >= out_cap) {
+                return false;
+            }
+            for (size_t i = 0u; i < rel_len; ++i) {
+                unsigned char ch = (unsigned char)rel[i];
+                if (ch < 0x20u || ch == 0x7Fu) {
+                    return false;
+                }
+                if (i + 1u < rel_len && rel[i] == '.' && rel[i + 1u] == '.') {
+                    return false;
+                }
+            }
+            memcpy(out_rel, rel, rel_len);
+            out_rel[rel_len] = '\0';
+            return true;
+        }
+
+        if (line_end == NULL) {
+            break;
+        }
+        p = line_end + 1;
+    }
+
+    return false;
+}
+
+/*
+ * Contract: kira_gm_format_uclamp_pct
+ *   requires:   uclamp_val <= KIRA_GM_UCLAMP_MAX, buf != NULL, buf_cap >= 8.
+ *   ensures:    formats 0-float fixed-point percentage ("0\n", "XX.YY\n", or "max\n") for cgroup v2 uclamp.
+ *   terminates: constant time.
+ *   effects:    mutates buf[0..buf_cap-1] only.
+ */
+static int kira_gm_format_uclamp_pct(uint32_t uclamp_val, char *buf, size_t buf_cap) {
+    if (buf == NULL || buf_cap < 8u || uclamp_val > KIRA_GM_UCLAMP_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    int n;
+    if (uclamp_val >= KIRA_GM_UCLAMP_MAX) {
+        n = snprintf(buf, buf_cap, "max\n");
+    } else if (uclamp_val == 0u) {
+        n = snprintf(buf, buf_cap, "0\n");
+    } else {
+        uint32_t bp = (uclamp_val * 10000u + (KIRA_GM_UCLAMP_MAX / 2u)) / KIRA_GM_UCLAMP_MAX;
+        n = snprintf(buf, buf_cap, "%u.%02u\n", (unsigned int)(bp / 100u), (unsigned int)(bp % 100u));
+    }
+    if (n < 0 || (size_t)n >= buf_cap) {
+        return KIRA_GM_ERR_TRUNCATED;
+    }
+    return KIRA_GM_OK;
+}
+
+/*
+ * Contract: kira_gm_apply_cgroup_v2_target
+ *   requires:   pid > 1, uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX, rep != NULL.
+ *   ensures:    writes cgroup v2 cpu.weight and cpu.uclamp.{min,max} when permitted, or marks safe fallback.
+ *   terminates: bounded by fixed procfs/sysfs file I/O.
+ *   effects:    mutates cgroup v2 control files if writable and updates *rep.
+ */
+static void kira_gm_apply_cgroup_v2_target(pid_t pid,
+                                           uint32_t cgroup_weight,
+                                           uint32_t uclamp_min,
+                                           uint32_t uclamp_max,
+                                           kira_gm_target_report_t *rep) {
+    if (pid <= 1 || rep == NULL ||
+        uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return;
+    }
+
+    char rel[256];
+    if (!kira_gm_read_cgroup_v2_path(pid, rel, sizeof(rel))) {
+        rep->fallback_unprivileged = true;
+        return;
+    }
+
+    const char *sub = (strcmp(rel, "/") == 0) ? "" : rel;
+
+    uint32_t weight = cgroup_weight;
+    if (weight == 0u) {
+        weight = KIRA_GM_CGROUP_WEIGHT_IDLE;
+    } else if (weight < KIRA_GM_CGROUP_WEIGHT_MIN) {
+        weight = KIRA_GM_CGROUP_WEIGHT_MIN;
+    } else if (weight > KIRA_GM_CGROUP_WEIGHT_MAX) {
+        weight = KIRA_GM_CGROUP_WEIGHT_MAX;
+    }
+
+    char cg_path[320];
+    char val_buf[32];
+    int n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.weight", sub);
+    int n_val = snprintf(val_buf, sizeof(val_buf), "%u\n", (unsigned int)weight);
+    if (n_path > 0 && (size_t)n_path < sizeof(cg_path) &&
+        n_val > 0 && (size_t)n_val < sizeof(val_buf)) {
+        int err = 0;
+        if (kira_gm_write_sysfs_file(cg_path, val_buf, (size_t)n_val, &err)) {
+            rep->cgroup_weight_applied = true;
+        } else {
+            rep->fallback_unprivileged = true;
+            if (err != 0) {
+                rep->last_errno = err;
+            }
+        }
+    }
+
+    char umax_buf[16];
+    char umin_buf[16];
+    if (kira_gm_format_uclamp_pct(uclamp_max, umax_buf, sizeof(umax_buf)) == KIRA_GM_OK &&
+        kira_gm_format_uclamp_pct(uclamp_min, umin_buf, sizeof(umin_buf)) == KIRA_GM_OK) {
+        int err_max = 0;
+        int err_min = 0;
+        bool ok_max = false;
+        bool ok_min = false;
+
+        n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.uclamp.max", sub);
+        if (n_path > 0 && (size_t)n_path < sizeof(cg_path)) {
+            ok_max = kira_gm_write_sysfs_file(cg_path, umax_buf, strlen(umax_buf), &err_max);
+        }
+
+        n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.uclamp.min", sub);
+        if (n_path > 0 && (size_t)n_path < sizeof(cg_path)) {
+            ok_min = kira_gm_write_sysfs_file(cg_path, umin_buf, strlen(umin_buf), &err_min);
+        }
+
+        if (ok_max && ok_min) {
+            rep->uclamp_applied = true;
+        } else {
+            rep->fallback_unprivileged = true;
+            if (err_max != 0) {
+                rep->last_errno = err_max;
+            } else if (err_min != 0) {
+                rep->last_errno = err_min;
+            }
+        }
+    }
+}
+
+/*
+ * Contract: kira_gm_apply_plan_target
+ *   requires:   pid >= 0, pid != 1, kira_gm_validate_plan(plan), uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   ensures:    pins target via pidfd_open, enforces affinity/sched/ioprio/uclamp/cgroup v2 cpu.weight,
+ *               and falls back safely when unprivileged; returns KIRA_GM_ERR_NOT_FOUND if pid is dead.
+ *   terminates: bounded by min(KIRA_GM_MAX_CORES, CPU_SETSIZE) and fixed sysfs/procfs I/O.
+ *   effects:    mutates target process/cgroup scheduling state and *out (if non-NULL).
+ */
+int kira_gm_apply_plan_target(pid_t pid,
+                              const kira_gm_plan_t *plan,
+                              uint32_t uclamp_min,
+                              uint32_t uclamp_max,
+                              kira_gm_target_report_t *out) {
+    if (pid < 0 || pid == 1 || !kira_gm_validate_plan(plan) ||
+        uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    pid_t target_pid = (pid == 0) ? getpid() : pid;
+    if (target_pid <= 1) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    kira_gm_target_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+
+    int pidfd = kira_gm_pidfd_open(target_pid);
+    if (pidfd >= 0) {
+        rep.pidfd_opened = true;
+    } else {
+        int err = -pidfd;
+        if (err == ESRCH) {
+            return KIRA_GM_ERR_NOT_FOUND;
+        }
+        rep.fallback_unprivileged = true;
+        rep.last_errno = err;
+        errno = 0;
+        if (kill(target_pid, 0) != 0 && errno == ESRCH) {
+            return KIRA_GM_ERR_NOT_FOUND;
+        }
+    }
+
+    /* 1. CPU affinity pinning */
+    if (plan->cpu_affinity_mask != 0u) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        for (uint32_t cpu = 0u; cpu < KIRA_GM_MAX_CORES && cpu < (uint32_t)CPU_SETSIZE; ++cpu) {
+            if (((plan->cpu_affinity_mask >> cpu) & 1ULL) != 0ULL) {
+                CPU_SET(cpu, &cpuset);
+            }
+        }
+        errno = 0;
+        if (sched_setaffinity(target_pid, sizeof(cpuset), &cpuset) == 0) {
+            rep.affinity_applied = true;
+        } else {
+            int err = errno;
+            rep.last_errno = err;
+            if (err == EPERM || err == EACCES) {
+                rep.fallback_unprivileged = true;
+            }
+        }
+    }
+
+    /* 2. EEVDF slice / nice enforcement */
+    kira_gm_apply_report_t sched_rep;
+    memset(&sched_rep, 0, sizeof(sched_rep));
+    kira_gm_apply_sched_pid(target_pid, plan, &sched_rep);
+    rep.eevdf_slice_applied = sched_rep.eevdf_slice_applied;
+    rep.nice_applied = sched_rep.nice_applied;
+    if (sched_rep.last_errno != 0) {
+        rep.last_errno = sched_rep.last_errno;
+        if (sched_rep.last_errno == EPERM ||
+            sched_rep.last_errno == EACCES ||
+            sched_rep.last_errno == ENOSYS) {
+            rep.fallback_unprivileged = true;
+        }
+    }
+
+    /* 3. Linux I/O priority */
+#ifdef SYS_ioprio_set
+    {
+        uint16_t ioprio_val = plan->ioprio_encoded;
+        if (ioprio_val == 0u && plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE) {
+            ioprio_val = kira_gm_ioprio_encode(plan->ioprio_class, plan->ioprio_level);
+        }
+        if (ioprio_val != 0u) {
+            errno = 0;
+            if (syscall(SYS_ioprio_set, 1, (int)target_pid, (int)ioprio_val) == 0) {
+                rep.ioprio_applied = true;
+            } else {
+                int err = errno;
+                rep.last_errno = err;
+                if (err == EPERM || err == EACCES || err == ENOSYS) {
+                    rep.fallback_unprivileged = true;
+                }
+            }
+        }
+    }
+#endif
+
+    /* 4. Per-task uclamp via SYS_sched_setattr */
+    int rc_uclamp = kira_gm_apply_uclamp(target_pid, uclamp_min, uclamp_max);
+    if (rc_uclamp == 0) {
+        rep.uclamp_applied = true;
+    } else if (rc_uclamp == 1) {
+        rep.fallback_unprivileged = true;
+    } else if (rc_uclamp == -ESRCH) {
+        if (pidfd >= 0) {
+            close(pidfd);
+        }
+        return KIRA_GM_ERR_NOT_FOUND;
+    } else if (rc_uclamp < 0) {
+        rep.last_errno = -rc_uclamp;
+    }
+
+    /* 5. Cgroup v2 cpu.weight & cpu.uclamp.{min,max} */
+    kira_gm_apply_cgroup_v2_target(target_pid, plan->cgroup_weight,
+                                   uclamp_min, uclamp_max, &rep);
+
+    if (pidfd >= 0) {
+        close(pidfd);
+    }
 
     if (out != NULL) {
         *out = rep;
@@ -1225,3 +1659,114 @@ int kira_gm_apply_uclamp(pid_t pid, uint32_t uclamp_min, uint32_t uclamp_max) {
     return 1;
 #endif
 }
+
+
+#ifdef KIRA_GAMEMODE_SELFTEST
+
+#define GM_ST_ASSERT(cond) do {                                             \
+    if (!(cond)) {                                                          \
+        fprintf(stderr, "SELFTEST FAIL %s:%d: %s\n",                      \
+                __FILE__, __LINE__, #cond);                                 \
+        return 1;                                                           \
+    }                                                                       \
+} while (0)
+
+/*
+ * Contract: kira_gm_selftest_alive_cb
+ *   requires:   pid >= 0.
+ *   ensures:    returns true iff pid != 4242.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
+static bool kira_gm_selftest_alive_cb(int32_t pid, void *user_data) {
+    (void)user_data;
+    return pid != 4242;
+}
+
+/*
+ * Contract: main (KIRA_GAMEMODE_SELFTEST)
+ *   requires:   none.
+ *   ensures:    exercises cpulist parsing, ADPF 0-float uclamp, thermal guard, and pidfd/cgroup v2 target apply.
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    probes/applies non-destructive self-process scheduling attributes and writes PASS/FAIL to stdio.
+ */
+int main(void) {
+    /* 1. cpulist parser hardening */
+    GM_ST_ASSERT(kira_gm_parse_cpulist(NULL, 16u) == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3", 0u) == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3,8", 16u) == 0x010FULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("3-0", 16u) == 0x000FULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-127", 8u) == 0x00FFULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1;bad", 8u) == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1,bad", 8u) == 0x0003ULL);
+
+    /* 2. uclamp percentage formatter (0-float fixed-point) */
+    char pct[16];
+    GM_ST_ASSERT(kira_gm_format_uclamp_pct(0u, pct, sizeof(pct)) == KIRA_GM_OK);
+    GM_ST_ASSERT(strcmp(pct, "0\n") == 0);
+    GM_ST_ASSERT(kira_gm_format_uclamp_pct(512u, pct, sizeof(pct)) == KIRA_GM_OK);
+    GM_ST_ASSERT(strcmp(pct, "50.00\n") == 0);
+    GM_ST_ASSERT(kira_gm_format_uclamp_pct(1024u, pct, sizeof(pct)) == KIRA_GM_OK);
+    GM_ST_ASSERT(strcmp(pct, "max\n") == 0);
+    GM_ST_ASSERT(kira_gm_format_uclamp_pct(1025u, pct, sizeof(pct)) == KIRA_GM_ERR_INVALID);
+
+    /* 3. Session lifecycle & plan synthesis */
+    kira_gm_manager_t mgr;
+    GM_ST_ASSERT(kira_gm_init(&mgr) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_register_pid(&mgr, 4242, "selftest_dead", 10u) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_register_pid(&mgr, 4243, "selftest_live", 20u) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_is_active(&mgr));
+    GM_ST_ASSERT(kira_gm_prune_dead_pids(&mgr, kira_gm_selftest_alive_cb, NULL) == 1);
+    GM_ST_ASSERT(kira_gm_active_count(&mgr) == 1u);
+
+    kira_gm_cpu_topo_t topo;
+    GM_ST_ASSERT(kira_gm_detect_topo(&topo) == KIRA_GM_OK);
+    GM_ST_ASSERT(topo.total_cores >= 1u && topo.total_cores <= KIRA_GM_MAX_CORES);
+
+    kira_gm_plan_t plan;
+    GM_ST_ASSERT(kira_gm_sync_plan(&mgr, &topo, &plan) == KIRA_GM_OK);
+    GM_ST_ASSERT(plan.active);
+    GM_ST_ASSERT(plan.cgroup_weight == KIRA_GM_CGROUP_WEIGHT_ACTIVE);
+
+    /* 4. Self-apply & target-process pidfd/cgroup v2 enforcement */
+    kira_gm_apply_report_t self_rep;
+    GM_ST_ASSERT(kira_gm_apply_plan_self(&plan, &self_rep) == KIRA_GM_OK);
+
+    kira_gm_target_report_t tgt_rep;
+    GM_ST_ASSERT(kira_gm_apply_plan_target(-1, &plan, 0u, 1024u, &tgt_rep) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(1, &plan, 0u, 1024u, &tgt_rep) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(0, NULL, 0u, 1024u, &tgt_rep) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(0, &plan, 600u, 500u, &tgt_rep) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(0, &plan, 0u, 1025u, &tgt_rep) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(9999999, &plan, 0u, 1024u, &tgt_rep) == KIRA_GM_ERR_NOT_FOUND);
+
+    GM_ST_ASSERT(kira_gm_apply_plan_target(0, &plan, 128u, 1024u, &tgt_rep) == KIRA_GM_OK);
+    GM_ST_ASSERT(tgt_rep.pidfd_opened || tgt_rep.fallback_unprivileged);
+
+    kira_gm_plan_t idle_plan;
+    GM_ST_ASSERT(kira_gm_compute_plan(&topo, false, &idle_plan) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_apply_plan_target(getpid(), &idle_plan, 0u, 1024u, &tgt_rep) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_apply_plan_self(&idle_plan, &self_rep) == KIRA_GM_OK);
+
+    /* 5. ADPF 0-float fixed-point & thermal guard */
+    kira_gm_adpf_t adpf;
+    kira_gm_adpf_init(&adpf, 10000000ULL);
+    GM_ST_ASSERT(kira_gm_adpf_report_frame(&adpf, 9000000ULL, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(adpf.uclamp_min == 64u);
+    GM_ST_ASSERT(kira_gm_adpf_report_frame(&adpf, 9000000ULL, true) == KIRA_GM_OK);
+    GM_ST_ASSERT(adpf.uclamp_min == 0u && adpf.uclamp_max == 512u);
+
+    GM_ST_ASSERT(kira_gamemode_apply_thermal_guard(&mgr, KIRA_GAMEMODE_THERMAL_CUTOFF_MC) == KIRA_GM_OK);
+    GM_ST_ASSERT(!kira_gamemode_should_yield_ai_gpu(&mgr));
+    GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/kira/shaders", 8u) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/../etc", 8u) == KIRA_GM_ERR_INVALID);
+
+    printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s)\n",
+           tgt_rep.pidfd_opened ? "yes" : "no",
+           tgt_rep.cgroup_weight_applied ? "yes" : "no",
+           tgt_rep.uclamp_applied ? "yes" : "no",
+           tgt_rep.fallback_unprivileged ? "yes" : "no");
+    return 0;
+}
+
+#endif /* KIRA_GAMEMODE_SELFTEST */

@@ -50,6 +50,11 @@ extern "C" {
 #define KIRA_SHIMDB_BLOB_MAGIC          0x4244534Bu
 #define KIRA_SHIMDB_BLOB_VERSION        1u
 
+/* Fixed inline capacities for static shim entries (zero pointer relocations). */
+#define KIRA_SHIM_ENTRY_PATTERN_CAP     64u
+#define KIRA_SHIM_ENTRY_OVERRIDE_CAP    128u
+#define KIRA_SHIM_ENTRY_NOTE_CAP        128u
+
 typedef struct {
     uint64_t file_size;          /* PE file size in bytes */
     uint32_t checksum;           /* PE OptionalHeader.CheckSum */
@@ -97,11 +102,11 @@ typedef struct {
 } kira_shimdb_blob_rec_t;
 
 typedef struct {
-    const char *exe_pattern;     /* lowercase basename match (e.g., "gta5.exe") */
-    uint32_t    quirk_flags;     /* KIRA_SHIM_* bitmask */
-    const char *dll_overrides;   /* optional WINEDLLOVERRIDES fragment */
-    uint16_t    max_ram_mib;     /* 0 = unlimited, else soft cap hint */
-    const char *note;            /* concise rationale */
+    const char exe_pattern[KIRA_SHIM_ENTRY_PATTERN_CAP];     /* lowercase basename match */
+    uint32_t   quirk_flags;                                  /* KIRA_SHIM_* bitmask */
+    const char dll_overrides[KIRA_SHIM_ENTRY_OVERRIDE_CAP];  /* optional WINEDLLOVERRIDES */
+    uint16_t   max_ram_mib;                                  /* 0 = unlimited, else soft cap */
+    const char note[KIRA_SHIM_ENTRY_NOTE_CAP];               /* concise rationale */
 } kira_shim_entry_t;
 
 typedef struct {
@@ -112,71 +117,150 @@ typedef struct {
     char        env_summary[256];
 } kira_shim_plan_t;
 
-/* Compute case-insensitive FNV-1a 32-bit hash of a PE basename. */
 /*
- * Contract: kira_shimdb_hash_basename / kira_shimdb_crc32c_basename / kira_shimdb_hash64_basename
- *   requires:   path_or_name != NULL and free of '..' traversal segments or control chars.
- *   ensures:    returns deterministic ASCII-lowercased basename hash, or 0 on invalid/traversal input.
- *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN.
+ * Contract: kira_shimdb_hash_basename
+ *   requires:   path_or_name may be NULL or an untrusted path/basename string.
+ *   ensures:    returns deterministic ASCII-lowercased FNV-1a 32-bit hash of the
+ *               validated basename, or 0u (fail-closed) on invalid/traversal input.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
  *   effects:    none (pure).
  */
 uint32_t kira_shimdb_hash_basename(const char *path_or_name);
 
-/* Compute case-insensitive CRC32C (Castagnoli) of a PE basename. */
+/*
+ * Contract: kira_shimdb_crc32c_basename
+ *   requires:   path_or_name may be NULL or an untrusted path/basename string.
+ *   ensures:    returns deterministic ASCII-lowercased Castagnoli CRC32C of the
+ *               validated basename, or 0u (fail-closed) on invalid/traversal input.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
+ *   effects:    none (pure).
+ */
 uint32_t kira_shimdb_crc32c_basename(const char *path_or_name);
 
-/* Compute 64-bit composite key ((fnv1a << 32) | crc32c) of a PE basename. */
+/*
+ * Contract: kira_shimdb_hash64_basename
+ *   requires:   path_or_name may be NULL or an untrusted path/basename string.
+ *   ensures:    returns ((uint64_t)fnv1a << 32) | crc32c of the validated
+ *               lowercase basename, or 0ULL (fail-closed) on invalid/traversal input.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
+ *   effects:    none (pure).
+ */
 uint64_t kira_shimdb_hash64_basename(const char *path_or_name);
 
-/* Match actual PE attributes against expected pin mask (true on match). */
+/*
+ * Contract: kira_shimdb_match_pe_attr
+ *   requires:   expected and actual may be NULL.
+ *   ensures:    returns true iff expected != NULL, pin_mask is valid, and
+ *               either pin_mask == 0 or actual != NULL and every pinned field
+ *               matches; fail-closed (false) on unknown pin_mask bits.
+ *   terminates: O(1) (fixed 16-byte SHA-256 prefix compare).
+ *   effects:    none (pure).
+ */
 bool kira_shimdb_match_pe_attr(const kira_shim_pe_attr_t *expected,
                                const kira_shim_pe_attr_t *actual);
 
-/* Look up compatibility shims for a Windows PE executable and host RAM (MiB). */
 /*
- * Contract: kira_shimdb_lookup / kira_shimdb_apply / kira_shimdb_count / selftests
- *   requires:   exe_path != NULL && out_plan != NULL (plus pe_info != NULL for apply).
- *   ensures:    fail-closed rejection of traversal/control chars/malformed headers; populates *out_plan.
- *   terminates: O(1) open-addressing probe / bounded table scan.
- *   effects:    mutates *out_plan (and *pe_info / env_buf when provided).
+ * Contract: kira_shimdb_lookup
+ *   requires:   exe_path != NULL && out != NULL.
+ *   ensures:    fail-closed rejection of traversal/control chars/overlong paths;
+ *               returns 0 with populated *out on success, -1 with zeroed *out on error.
+ *   terminates: O(log N) over static sorted index + fixed string maxima.
+ *   effects:    mutates *out only; zero heap; zero BSS.
  */
 int kira_shimdb_lookup(const char *exe_path, uint32_t host_ram_mib,
                        uint32_t gfx_api_mask, kira_shim_plan_t *out);
 
-/* Look up compatibility shims with optional PE attribute/hash pinning. */
+/*
+ * Contract: kira_shimdb_lookup_pinned
+ *   requires:   exe_path != NULL && out != NULL; pe_attr may be NULL.
+ *   ensures:    O(log N) lookup via sorted 64-bit index, basename verification,
+ *               and optional PE attribute pinning; returns 0 on valid plan, -1 fail-closed.
+ *   terminates: O(log N) index search + bounded string checks.
+ *   effects:    mutates *out only; zero heap; zero BSS.
+ */
 int kira_shimdb_lookup_pinned(const char *exe_path,
                               const kira_shim_pe_attr_t *pe_attr,
                               uint32_t host_ram_mib, uint32_t gfx_api_mask,
                               kira_shim_plan_t *out);
 
-/* Unbounded O(log N) lookup against an external SDB binary blob (no 4 MiB cap). */
+/*
+ * Contract: kira_shimdb_lookup_blob
+ *   requires:   blob != NULL, blob_len >= sizeof(kira_shimdb_blob_hdr_t),
+ *               exe_path != NULL, out != NULL (unbounded blob size, no 4 MiB cap).
+ *   ensures:    validates blob header CRC32C and 64-bit offsets, performs O(log N)
+ *               lookup on sorted 64-bit keys, verifies basename + PE pin, and
+ *               populates *out; returns -1 (fail-closed) on any corruption.
+ *   terminates: O(log record_count) + bounded string checks.
+ *   effects:    mutates *out only; zero heap; zero BSS.
+ */
 int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
                             const char *exe_path,
                             const kira_shim_pe_attr_t *pe_attr,
                             uint32_t host_ram_mib, uint32_t gfx_api_mask,
                             kira_shim_plan_t *out);
 
-/* Initialize a 16 B version-lie state from a resolved shim plan. */
+/*
+ * Contract: kira_shimdb_init_ver_lie
+ *   requires:   plan != NULL && out != NULL.
+ *   ensures:    initializes 16 B kira_shim_ver_lie_t from plan->quirk_flags;
+ *               returns 0 on valid plan, -1 (zeroing *out) on invalid inputs.
+ *   terminates: O(1) unconditional.
+ *   effects:    mutates *out only.
+ */
 int kira_shimdb_init_ver_lie(const kira_shim_plan_t *plan,
                              kira_shim_ver_lie_t *out);
 
-/* Advance fake_query_budget and emit effective version-lie (0=lie, 1=real, -1=err). */
+/*
+ * Contract: kira_shimdb_step_ver_lie
+ *   requires:   lie != NULL && out_effective != NULL.
+ *   ensures:    returns 0 with spoofed version when active and budget > 0,
+ *               1 with real host NT version when inactive or exhausted, or -1 on error.
+ *   terminates: O(1) unconditional.
+ *   effects:    mutates *lie (budget/flags) and *out_effective.
+ */
 int kira_shimdb_step_ver_lie(kira_shim_ver_lie_t *lie,
                              kira_shim_ver_lie_t *out_effective);
 
-/* Pure 0-float INT8 AppCompat risk scorer in [0, 127] (fail-closed 127). */
+/*
+ * Contract: kira_shimdb_risk_score_i8
+ *   requires:   plan != NULL (else fail-closed 127); pe_attr and ver_lie optional.
+ *   ensures:    pure 0-float INT8 risk score clamped to [0, 127]; returns 127
+ *               (fail-closed) on NULL plan, unknown masks, or invalid overrides.
+ *   terminates: bounded by fixed flag checks and override validation.
+ *   effects:    none (pure, zero float, zero BSS).
+ */
 int8_t kira_shimdb_risk_score_i8(const kira_shim_plan_t *plan,
                                  const kira_shim_pe_attr_t *pe_attr,
                                  const kira_shim_ver_lie_t *ver_lie,
                                  uint32_t host_ram_mib);
 
-/* Return number of built-in shim profiles. */
+/*
+ * Contract: kira_shimdb_count
+ *   requires:   none.
+ *   ensures:    returns exact static count of built-in shim profiles.
+ *   terminates: O(1) unconditional.
+ *   effects:    none (pure).
+ */
 size_t kira_shimdb_count(void);
 
-/* Built-in selftest (0 on pass). */
+/*
+ * Contract: kira_shimdb_selftest
+ *   requires:   none.
+ *   ensures:    validates static SDB records, pattern hash uniqueness, lookups,
+ *               fail-closed negative checks, and layer3 checks; returns 0 on pass.
+ *   terminates: O(N^2) over static table + fixed test cases.
+ *   effects:    stack-local only (< 8 KiB frame, zero heap, zero BSS).
+ */
 int kira_shimdb_selftest(void);
 
-/* Layer-3 selftest covering PE pinning, 64-bit O(log N) index, blob, ver-lie, INT8 scorer. */
+/*
+ * Contract: kira_shimdb_layer3_selftest
+ *   requires:   none.
+ *   ensures:    validates sorted 64-bit index, PE pinning, unbounded SDB blob
+ *               lookup, 16 B version-lie countdown, and 0-float INT8 scorer.
+ *   terminates: bounded by static table size and fixed test cases.
+ *   effects:    stack-local only (< 4 KiB frame, zero heap, zero BSS).
+ */
 int kira_shimdb_layer3_selftest(void);
 
 #ifdef __cplusplus

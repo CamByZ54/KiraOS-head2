@@ -241,8 +241,8 @@ uint32_t kira_pe_known_dll_bit(const char *dll_name) {
         return KIRA_PE_KNOWNDLL_NONE;
     }
     static const struct {
-        const char *name;
-        uint32_t    bit;
+        char     name[16];
+        uint32_t bit;
     } k_known_dlls[] = {
         { "ntdll.dll",      KIRA_PE_KNOWNDLL_NTDLL },
         { "kernel32.dll",   KIRA_PE_KNOWNDLL_KERNEL32 },
@@ -602,6 +602,10 @@ static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_i
         }
     }
 
+    if (gf_table_va == 0ULL && gf_count > 0ULL) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
     uint32_t gf_rva = 0U;
     if (gf_table_va != 0ULL) {
         if (gf_table_va < info->image_base) {
@@ -637,7 +641,9 @@ static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_i
             return KIRA_PE_ERR_OPT_HEADER;
         }
         xfg_rva = (uint32_t)delta;
-        if (info->size_of_image > 0U && xfg_rva >= info->size_of_image) {
+        if (info->size_of_image > 0U &&
+            (info->size_of_image < (uint32_t)ptr_sz ||
+             xfg_rva > info->size_of_image - (uint32_t)ptr_sz)) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         size_t xfg_off = 0U;
@@ -1285,8 +1291,15 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
 /* Strict W^X + mseal(2) mapping plan                                         */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Contract: align_up_u32
+ *   requires:   align is 0 or a power of two.
+ *   ensures:    returns val rounded up to align, or 0 on align == 0 or uint32 overflow.
+ *   terminates: constant time.
+ *   effects:    none.
+ */
 static uint32_t align_up_u32(uint32_t val, uint32_t align) {
-    if (align == 0U || val > UINT32_MAX - (align - 1U)) {
+    if (!kira_huge_truss_is_pow2((size_t)align) || val > UINT32_MAX - (align - 1U)) {
         return 0U;
     }
     return (val + (align - 1U)) & ~(align - 1U);
@@ -1311,7 +1324,7 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
     if (page_size == 0U) {
         page_size = 4096U;
     }
-    if ((page_size & (page_size - 1U)) != 0U || page_size < 4096U) {
+    if (!kira_huge_truss_is_pow2((size_t)page_size) || page_size < 4096U) {
         return KIRA_PE_ERR_ARGS;
     }
     if (info->has_iat_dir && !info->iat_isolated) {
@@ -1350,7 +1363,8 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
             return KIRA_PE_ERR_SECTIONS;
         }
 
-        if ((uint64_t)s->virtual_address > UINT64_MAX - info->image_base) {
+        if ((uint64_t)s->virtual_address > UINT64_MAX - info->image_base ||
+            (uint64_t)s->virtual_address + (uint64_t)aligned_sz > (uint64_t)UINT32_MAX) {
             memset(plan, 0, sizeof(*plan));
             return KIRA_PE_ERR_SECTIONS;
         }
@@ -1428,17 +1442,23 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
  */
 int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
                            size_t image_bytes, bool apply_mseal) {
-    if (plan == NULL || image_base_ptr == NULL || image_bytes == 0U ||
-        !plan->wx_enforced || plan->page_size == 0U) {
+    if (plan == NULL || !kira_huge_truss_range_valid(image_base_ptr, image_bytes) ||
+        !plan->wx_enforced || !kira_huge_truss_is_pow2((size_t)plan->page_size) ||
+        plan->page_size < 4096U) {
         return KIRA_PE_ERR_ARGS;
     }
 
-    uintptr_t base_addr = (uintptr_t)image_base_ptr;
-    if ((base_addr & (uintptr_t)(plan->page_size - 1U)) != 0U) {
+    if (!kira_huge_truss_is_aligned(image_base_ptr, (size_t)plan->page_size)) {
         return KIRA_PE_ERR_ARGS;
     }
 
-    plan->hugepage_advised    = kira_huge_advise_region(image_base_ptr, image_bytes);
+    if (image_bytes >= KIRA_HUGEPAGE_SIZE &&
+        kira_huge_truss_is_aligned(image_base_ptr, KIRA_HUGEPAGE_SIZE)) {
+        plan->hugepage_advised = kira_huge_advise_tier(image_base_ptr, image_bytes,
+                                                       KIRA_HUGE_TIER_2M);
+    } else {
+        plan->hugepage_advised = kira_huge_advise_region(image_base_ptr, image_bytes);
+    }
     plan->sealed_region_count = 0U;
     plan->mseal_applied       = false;
 
@@ -1449,7 +1469,8 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
 
     for (size_t i = 0U; i < count; i++) {
         const kira_pe_map_region_t *r = &plan->regions[i];
-        if ((r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+        if ((r->init_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
             return KIRA_PE_ERR_WX_VIOLATION;
         }
         if ((size_t)r->rva_start > image_bytes ||
@@ -1943,8 +1964,8 @@ size_t kira_pe_format_gfx_apis(uint32_t gfx_api_mask, char *out_buf, size_t out_
         return 0U;
     }
     static const struct {
-        uint32_t    bit;
-        const char *label;
+        uint32_t bit;
+        char     label[12];
     } table[] = {
         { KIRA_PE_GFX_D3D12,  "D3D12" },
         { KIRA_PE_GFX_D3D11,  "D3D11" },
@@ -1990,11 +2011,25 @@ size_t kira_pe_format_gfx_apis(uint32_t gfx_api_mask, char *out_buf, size_t out_
 /* Layer-3 Self-Test                                                          */
 /* -------------------------------------------------------------------------- */
 
+/*
+ * Contract: wr_u16_le
+ *   requires:   buf != NULL and buf[off .. off + 1] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 1].
+ */
 static void wr_u16_le(uint8_t *buf, size_t off, uint16_t v) {
     buf[off + 0U] = (uint8_t)(v & 0xFFU);
     buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: wr_u32_le
+ *   requires:   buf != NULL and buf[off .. off + 3] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 3].
+ */
 static void wr_u32_le(uint8_t *buf, size_t off, uint32_t v) {
     buf[off + 0U] = (uint8_t)(v & 0xFFU);
     buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
@@ -2002,6 +2037,13 @@ static void wr_u32_le(uint8_t *buf, size_t off, uint32_t v) {
     buf[off + 3U] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: wr_u64_le
+ *   requires:   buf != NULL and buf[off .. off + 7] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 7].
+ */
 static void wr_u64_le(uint8_t *buf, size_t off, uint64_t v) {
     wr_u32_le(buf, off + 0U, (uint32_t)(v & 0xFFFFFFFFULL));
     wr_u32_le(buf, off + 4U, (uint32_t)(v >> 32));
@@ -2135,10 +2177,20 @@ int kira_pe_selftest_layer3(void) {
         return -7;
     }
 
+    /* 2 MiB HugePage alignment check in kira_pe_build_map_plan */
+    kira_pe_map_plan_t hp_plan;
+    if (kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &hp_plan) != KIRA_PE_OK ||
+        hp_plan.page_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        hp_plan.region_count != 2U ||
+        hp_plan.regions[0].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        hp_plan.regions[1].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE) {
+        return -8;
+    }
+
     /* Negative W^X test: RWE section must be rejected by kira_pe_build_map_plan */
     info.sections[0].characteristics |= KIRA_PE_SCN_MEM_WRITE;
     if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_ERR_WX_VIOLATION) {
-        return -8;
+        return -9;
     }
 
     return 0;

@@ -95,9 +95,10 @@ void kira_reg_free(kira_reg_t *reg);
  * Contract: kira_reg_parse / kira_reg_parse_file
  *   requires:   reg != NULL; input != NULL when len > 0 (or path != NULL && path[0] != '\0').
  *   ensures:    rejects embedded NUL bytes, checks timestamp/DWORD overflows, opens files with
- *               O_NOFOLLOW | O_NONBLOCK, and populates *reg or cleans up on error.
- *   terminates: bounded by input len (<= KIRA_REG_MAX_FILE_SIZE for files).
- *   effects:    mutates *reg and optional *err (parse_file reads filesystem).
+ *               O_NOFOLLOW | O_NONBLOCK, maps large streams via mmap + kira_huge_advise_region,
+ *               and populates *reg or cleans up on error.
+ *   terminates: bounded by input len or regular file size (< SIZE_MAX).
+ *   effects:    mutates *reg and optional *err (parse_file reads filesystem / maps fd).
  */
 int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err);
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err);
@@ -150,8 +151,8 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path);
 /* Error description */
 const char *kira_reg_strerror(int code);
 
-/* Transacted offset-only Sealed KV Hive (0 B static .bss) */
-#define KIRA_HIVE_ARENA_BYTES 4096u
+/* Transacted offset-only Sealed KV Hive (2 MiB HugePage-advisable arena; 0 B static .bss) */
+#define KIRA_HIVE_ARENA_BYTES (2u * 1024u * 1024u)
 #define KIRA_HIVE_MAX_CELLS   64u
 
 typedef struct {

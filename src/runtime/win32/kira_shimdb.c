@@ -13,6 +13,10 @@ _Static_assert(sizeof(kira_shim_pe_attr_t) <= 64u,
                "kira_shim_pe_attr_t must be <= 64 B");
 _Static_assert(sizeof(kira_shim_ver_lie_t) == 16u,
                "kira_shim_ver_lie_t must be exactly 16 B");
+_Static_assert(KIRA_SHIM_ENTRY_PATTERN_CAP <= KIRA_SHIMDB_MAX_BASENAME_LEN,
+               "entry pattern cap must fit basename bound");
+_Static_assert(KIRA_SHIM_ENTRY_NOTE_CAP <= KIRA_SHIMDB_MAX_NOTE_LEN,
+               "entry note cap must fit note bound");
 
 /* Exhaustive mask of valid NT/Win32 shim dispatch flags. */
 #define KIRA_SHIM_KNOWN_MASK                                              \
@@ -313,15 +317,15 @@ static bool validate_dll_overrides_str(const char *overrides, size_t max_buf_siz
  *   effects:    none (pure).
  */
 static bool validate_shim_entry(const kira_shim_entry_t *entry) {
-    if (!entry || !entry->exe_pattern || !entry->dll_overrides || !entry->note) {
+    if (!entry) {
         return false;
     }
     if ((entry->quirk_flags & ~KIRA_SHIM_KNOWN_MASK) != 0u) {
         return false;
     }
 
-    size_t pat_len = bounded_strnlen(entry->exe_pattern, KIRA_SHIMDB_MAX_BASENAME_LEN);
-    if (pat_len == 0u || pat_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+    size_t pat_len = bounded_strnlen(entry->exe_pattern, sizeof(entry->exe_pattern));
+    if (pat_len == 0u || pat_len >= sizeof(entry->exe_pattern)) {
         return false;
     }
     for (size_t i = 0u; i < pat_len; i++) {
@@ -331,13 +335,16 @@ static bool validate_shim_entry(const kira_shim_entry_t *entry) {
         }
     }
 
-    if (!validate_dll_overrides_str(entry->dll_overrides,
-                                    sizeof(((kira_shim_plan_t *)0)->dll_overrides))) {
+    size_t ov_bound = sizeof(entry->dll_overrides) <
+                      sizeof(((kira_shim_plan_t *)0)->dll_overrides)
+                          ? sizeof(entry->dll_overrides)
+                          : sizeof(((kira_shim_plan_t *)0)->dll_overrides);
+    if (!validate_dll_overrides_str(entry->dll_overrides, ov_bound)) {
         return false;
     }
 
-    size_t note_len = bounded_strnlen(entry->note, KIRA_SHIMDB_MAX_NOTE_LEN);
-    if (note_len >= KIRA_SHIMDB_MAX_NOTE_LEN) {
+    size_t note_len = bounded_strnlen(entry->note, sizeof(entry->note));
+    if (note_len >= sizeof(entry->note)) {
         return false;
     }
     for (size_t i = 0u; i < note_len; i++) {
@@ -437,11 +444,11 @@ uint32_t kira_shimdb_crc32c_basename(const char *path_or_name) {
 }
 
 /*
- * Contract: kira_shimdb_hash64_basename
- *   requires:   path_or_name may be NULL or an untrusted path/basename string.
- *   ensures:    returns ((uint64_t)fnv1a << 32) | crc32c of the validated
- *               lowercase basename, or 0u (fail-closed) on invalid input.
- *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
+ * Contract: hash64_lower_span
+ *   requires:   base != NULL when base_len > 0; base_len < KIRA_SHIMDB_MAX_BASENAME_LEN.
+ *   ensures:    returns ((uint64_t)fnv1a << 32) | crc32c over ASCII-lowercased
+ *               base[0..base_len-1].
+ *   terminates: bounded by base_len iterations.
  *   effects:    none (pure, zero BSS).
  */
 static uint64_t hash64_lower_span(const char *base, size_t base_len) {
@@ -456,6 +463,14 @@ static uint64_t hash64_lower_span(const char *base, size_t base_len) {
     return ((uint64_t)fnv << 32) | (uint64_t)(~crc);
 }
 
+/*
+ * Contract: copy_bounded_str
+ *   requires:   dst != NULL, dst_cap > 0, src != NULL.
+ *   ensures:    copies NUL-terminated src into dst iff strlen(src) < dst_cap and
+ *               returns true; returns false without partial write otherwise.
+ *   terminates: bounded by dst_cap iterations.
+ *   effects:    writes dst[0..len] on success.
+ */
 static bool copy_bounded_str(char *dst, size_t dst_cap, const char *src) {
     if (!dst || dst_cap == 0u || !src) {
         return false;
@@ -468,6 +483,14 @@ static bool copy_bounded_str(char *dst, size_t dst_cap, const char *src) {
     return true;
 }
 
+/*
+ * Contract: kira_shimdb_hash64_basename
+ *   requires:   path_or_name may be NULL or an untrusted path/basename string.
+ *   ensures:    returns ((uint64_t)fnv1a << 32) | crc32c of the validated
+ *               lowercase basename, or 0ULL (fail-closed) on invalid input.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN + KIRA_SHIMDB_MAX_BASENAME_LEN.
+ *   effects:    none (pure, zero BSS).
+ */
 uint64_t kira_shimdb_hash64_basename(const char *path_or_name) {
     size_t base_len = 0u;
     const char *base = extract_bounded_basename(path_or_name, &base_len);
@@ -618,7 +641,7 @@ int kira_shimdb_lookup_pinned(const char *exe_path,
             return -1;
         }
         if (ascii_streq_ci_bounded(base, k_shimdb_entries[u_idx].exe_pattern,
-                                   KIRA_SHIMDB_MAX_BASENAME_LEN)) {
+                                   sizeof(k_shimdb_entries[u_idx].exe_pattern))) {
             bool pin_ok = true;
             if (pe_attr != NULL) {
                 pin_ok = kira_shimdb_match_pe_attr(&k_shimdb_entry_pins[u_idx],
