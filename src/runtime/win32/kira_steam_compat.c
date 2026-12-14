@@ -1,15 +1,16 @@
 /*
- * Contract: kira_steam_compat_resolve
- *   requires:   app_id/env inputs validated for traversal and control bytes.
- *   ensures:    populates deterministic Proton/DXVK compatibility profile.
- *   terminates: bounded table lookup.
- *   effects:    writes output profile struct only.
+ * KiraOS Steam AppManifest (.acf) Library Scanner & Proton Launch Resolver
+ * Pure ISO C11, hardened fail-closed validation, 0 B .bss, < 64 KiB stack.
  */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 
 #include "kira_steam_compat.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -70,7 +71,7 @@ static int kira_steam_parse_u32(const char *s, uint32_t *out) {
 }
 
 static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
-    if (dst == NULL || dst_sz == 0) {
+    if (dst == NULL || dst_sz == 0U) {
         return;
     }
     if (src == NULL) {
@@ -113,10 +114,12 @@ static bool kira_steam_ends_with(const char *str, const char *suffix) {
 }
 
 /*
- * Validate library, compatdata, and tool paths against:
- * - ASCII control characters (< 0x20) and DEL / non-ASCII (>= 0x7F)
- * - Backslashes ('\\')
- * - ".." path traversal segments
+ * Contract: kira_steam_is_safe_path
+ *   requires:   path may be NULL or a NUL-terminated string.
+ *   ensures:    returns true iff path is non-empty, contains only printable
+ *               7-bit ASCII excluding '\\', and contains no ".." segments.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure read-only predicate).
  */
 static bool kira_steam_is_safe_path(const char *path) {
     if (path == NULL || path[0] == '\0') {
@@ -141,6 +144,15 @@ static bool kira_steam_is_safe_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: kira_steam_is_safe_installdir
+ *   requires:   dir may be NULL or a NUL-terminated string.
+ *   ensures:    returns true iff dir is a relative, traversal-free directory
+ *               name with no leading '/', no '\\', no "." or ".." segments,
+ *               and no control or non-ASCII bytes.
+ *   terminates: bounded by strlen(dir).
+ *   effects:    none (pure read-only predicate).
+ */
 static bool kira_steam_is_safe_installdir(const char *dir) {
     if (dir == NULL || dir[0] == '\0') {
         return false;
@@ -148,39 +160,88 @@ static bool kira_steam_is_safe_installdir(const char *dir) {
     if (dir[0] == '/' || dir[0] == '\\') {
         return false;
     }
-    return kira_steam_is_safe_path(dir);
+    if (!kira_steam_is_safe_path(dir)) {
+        return false;
+    }
+    const char *p = dir;
+    while (*p != '\0') {
+        if (p[0] == '.') {
+            bool at_start = (p == dir) || (p[-1] == '/');
+            bool at_end = (p[1] == '\0') || (p[1] == '/');
+            if (at_start && at_end) {
+                return false;
+            }
+        }
+        p++;
+    }
+    return true;
 }
 
 /*
- * Verify that `dosdevices_dir` (if present) is not a symlink and does not
- * contain a `z:` or `Z:` entry exposing the host root filesystem.
+ * Contract: kira_steam_is_safe_display_name
+ *   requires:   name != NULL.
+ *   ensures:    returns true iff name contains no ASCII control bytes (< 0x20)
+ *               and no DEL byte (0x7F).
+ *   terminates: bounded by strlen(name).
+ *   effects:    none (pure read-only predicate).
  */
-static bool kira_steam_dosdevices_z_isolated(const char *dosdevices_dir) {
+static bool kira_steam_is_safe_display_name(const char *name) {
+    if (name == NULL) {
+        return false;
+    }
+    for (const char *p = name; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c < 0x20U || c == 0x7FU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_steam_dosdevices_z_isolated
+ *   requires:   parent_fd >= 0 is an O_NOFOLLOW-pinned directory descriptor;
+ *               subname != NULL ("dosdevices").
+ *   ensures:    returns true iff subname is absent (ENOENT) or is a real
+ *               non-symlink directory opened with O_NOFOLLOW that contains
+ *               neither "z:" nor "Z:".
+ *   terminates: constant time (at most 2 fstatat checks).
+ *   effects:    read-only directory descriptor and fstatat() checks.
+ */
+static bool kira_steam_dosdevices_z_isolated(int parent_fd, const char *subname) {
     struct stat st;
-    if (lstat(dosdevices_dir, &st) != 0) {
+    if (fstatat(parent_fd, subname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return (errno == ENOENT || errno == ENOTDIR);
     }
     if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
         return false;
     }
 
+    int dos_fd;
+    do {
+        dos_fd = openat(parent_fd, subname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (dos_fd < 0 && errno == EINTR);
+    if (dos_fd < 0) {
+        return false;
+    }
+
     static const char *const z_entries[2] = { "z:", "Z:" };
+    bool isolated = true;
     for (size_t i = 0U; i < 2U; i++) {
-        char z_path[KIRA_STEAM_MAX_PATH + 32U];
-        int n = snprintf(z_path, sizeof(z_path), "%s/%s", dosdevices_dir, z_entries[i]);
-        if (n < 0 || (size_t)n >= sizeof(z_path)) {
-            return false;
-        }
         struct stat zst;
-        if (lstat(z_path, &zst) == 0) {
+        if (fstatat(dos_fd, z_entries[i], &zst, AT_SYMLINK_NOFOLLOW) == 0) {
             /* dosdevices/z: (or Z:) exists -> host root exposure */
-            return false;
+            isolated = false;
+            break;
         }
         if (errno != ENOENT && errno != ENOTDIR) {
-            return false;
+            isolated = false;
+            break;
         }
     }
-    return true;
+
+    close(dos_fd);
+    return isolated;
 }
 
 /* -------------------------------------------------------------------------
@@ -216,6 +277,14 @@ static void kira_acf_skip_ws(kira_acf_lexer_t *lex) {
     }
 }
 
+/*
+ * Contract: kira_acf_next_token
+ *   requires:   lex != NULL && lex->p != NULL; if buf_sz > 0 then buf != NULL.
+ *   ensures:    advances lex->p by one ACF token; NUL-terminates buf when
+ *               provided and rejects unterminated strings or oversized tokens.
+ *   terminates: bounded by remaining input length.
+ *   effects:    advances lex->p and writes buf[0..buf_sz).
+ */
 static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size_t buf_sz) {
     kira_acf_skip_ws(lex);
 
@@ -232,7 +301,7 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
         return TOK_RBRACE;
     }
 
-    size_t out_len = 0;
+    size_t out_len = 0U;
     bool truncated = false;
     if (c == '"') {
         lex->p++; /* consume opening quote */
@@ -272,7 +341,9 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
         }
         lex->p++; /* consume closing quote */
         if (truncated) {
-            buf[0] = '\0';
+            if (buf != NULL && buf_sz > 0U) {
+                buf[0] = '\0';
+            }
             return TOK_TRUNCATED;
         }
         if (buf != NULL && buf_sz > 0U) {
@@ -298,7 +369,9 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
         }
     }
     if (truncated) {
-        buf[0] = '\0';
+        if (buf != NULL && buf_sz > 0U) {
+            buf[0] = '\0';
+        }
         return TOK_TRUNCATED;
     }
     if (buf != NULL && buf_sz > 0U) {
@@ -307,12 +380,20 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
     return TOK_STRING;
 }
 
+/*
+ * Contract: kira_acf_skip_object
+ *   requires:   lex != NULL; depth <= KIRA_STEAM_MAX_DEPTH + 1.
+ *   ensures:    consumes balanced nested KeyValues block or fails closed with
+ *               KIRA_STEAM_ERR_SYNTAX on depth overflow or malformed syntax.
+ *   terminates: bounded by remaining tokens and KIRA_STEAM_MAX_DEPTH.
+ *   effects:    advances lex->p only.
+ */
 static int kira_acf_skip_object(kira_acf_lexer_t *lex, unsigned int depth) {
     if (depth > KIRA_STEAM_MAX_DEPTH) {
         return KIRA_STEAM_ERR_SYNTAX;
     }
     for (;;) {
-        kira_acf_tok_t tok = kira_acf_next_token(lex, NULL, 0);
+        kira_acf_tok_t tok = kira_acf_next_token(lex, NULL, 0U);
         if (tok == TOK_RBRACE) {
             return KIRA_STEAM_OK;
         }
@@ -320,7 +401,7 @@ static int kira_acf_skip_object(kira_acf_lexer_t *lex, unsigned int depth) {
             return KIRA_STEAM_ERR_SYNTAX;
         }
         /* Value or nested object */
-        kira_acf_tok_t val = kira_acf_next_token(lex, NULL, 0);
+        kira_acf_tok_t val = kira_acf_next_token(lex, NULL, 0U);
         if (val == TOK_LBRACE) {
             int rc = kira_acf_skip_object(lex, depth + 1U);
             if (rc != KIRA_STEAM_OK) {
@@ -336,6 +417,14 @@ static int kira_acf_skip_object(kira_acf_lexer_t *lex, unsigned int depth) {
  * Public API
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_steam_compat_validate_appid_str
+ *   requires:   appid_str != NULL (or returns KIRA_STEAM_ERR_ARGS).
+ *   ensures:    accepts only non-empty ASCII decimal integers in [1, UINT32_MAX];
+ *               writes *out_appid iff valid and out_appid != NULL.
+ *   terminates: bounded by strlen(appid_str).
+ *   effects:    writes *out_appid on success only.
+ */
 int kira_steam_compat_validate_appid_str(const char *appid_str,
                                          uint32_t *out_appid) {
     if (appid_str == NULL) {
@@ -376,10 +465,10 @@ int kira_steam_compat_validate_prefix_path(const char *prefix_path) {
 /*
  * Contract: kira_steam_compat_prefix_hardened_ok
  *   requires:   prefix_path != NULL.
- *   ensures:    verifies path safety, 0700 non-symlink directory, and absence of
- *               dosdevices/z: or pfx/dosdevices/z: host root exposure.
+ *   ensures:    verifies path safety, O_NOFOLLOW-pinned 0700 directory, and
+ *               absence of dosdevices/z: or pfx/dosdevices/z: host exposure.
  *   terminates: constant time.
- *   effects:    performs lstat() checks only.
+ *   effects:    performs O_NOFOLLOW open/fstat/fstatat checks only.
  */
 bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
     if (kira_steam_compat_validate_prefix_path(prefix_path) != KIRA_STEAM_OK) {
@@ -394,58 +483,63 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
         return false;
     }
 
+    int pfx_root_fd;
+    do {
+        pfx_root_fd = open(clean_prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (pfx_root_fd < 0 && errno == EINTR);
+    if (pfx_root_fd < 0) {
+        return false;
+    }
+
     struct stat st;
-    if (lstat(clean_prefix, &st) != 0) {
-        return false;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        return false;
-    }
-    if ((st.st_mode & 07777U) != 0700U) {
+    if (fstat(pfx_root_fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        (st.st_mode & 07777U) != 0700U) {
+        close(pfx_root_fd);
         return false;
     }
 
     /* Check <prefix_path>/dosdevices/z: (direct Wine prefix layout) */
-    char direct_dos[KIRA_STEAM_MAX_PATH + 32U];
-    int n = snprintf(direct_dos, sizeof(direct_dos), "%s/dosdevices", clean_prefix);
-    if (n < 0 || (size_t)n >= sizeof(direct_dos)) {
-        return false;
-    }
-    if (!kira_steam_dosdevices_z_isolated(direct_dos)) {
+    if (!kira_steam_dosdevices_z_isolated(pfx_root_fd, "dosdevices")) {
+        close(pfx_root_fd);
         return false;
     }
 
     /* Check <prefix_path>/pfx/dosdevices/z: (Proton compatdata layout) */
-    char pfx_dir[KIRA_STEAM_MAX_PATH + 16U];
-    n = snprintf(pfx_dir, sizeof(pfx_dir), "%s/pfx", clean_prefix);
-    if (n < 0 || (size_t)n >= sizeof(pfx_dir)) {
-        return false;
-    }
     struct stat pfx_st;
-    if (lstat(pfx_dir, &pfx_st) == 0) {
+    if (fstatat(pfx_root_fd, "pfx", &pfx_st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (S_ISLNK(pfx_st.st_mode) || !S_ISDIR(pfx_st.st_mode)) {
+            close(pfx_root_fd);
             return false;
         }
-        char pfx_dos[KIRA_STEAM_MAX_PATH + 32U];
-        n = snprintf(pfx_dos, sizeof(pfx_dos), "%s/dosdevices", pfx_dir);
-        if (n < 0 || (size_t)n >= sizeof(pfx_dos)) {
+        int pfx_sub_fd;
+        do {
+            pfx_sub_fd = openat(pfx_root_fd, "pfx", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (pfx_sub_fd < 0 && errno == EINTR);
+        if (pfx_sub_fd < 0) {
+            close(pfx_root_fd);
             return false;
         }
-        if (!kira_steam_dosdevices_z_isolated(pfx_dos)) {
+        bool ok = kira_steam_dosdevices_z_isolated(pfx_sub_fd, "dosdevices");
+        close(pfx_sub_fd);
+        if (!ok) {
+            close(pfx_root_fd);
             return false;
         }
     } else if (errno != ENOENT && errno != ENOTDIR) {
+        close(pfx_root_fd);
         return false;
     }
 
+    close(pfx_root_fd);
     return true;
 }
 
 /*
  * Contract: kira_steam_parse_acf
  *   requires:   acf_text != NULL and out != NULL.
- *   ensures:    parses AppState fields with bounded token buffers, depth <= KIRA_STEAM_MAX_DEPTH,
- *               and safe installdir validation.
+ *   ensures:    parses AppState fields fail-closed with bounded token buffers,
+ *               depth <= KIRA_STEAM_MAX_DEPTH, strict trailing-EOF check,
+ *               control-byte-free name, and safe relative installdir.
  *   terminates: bounded by strlen(acf_text).
  *   effects:    writes *out only.
  */
@@ -478,7 +572,7 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
         return KIRA_STEAM_ERR_FORMAT;
     }
 
-    if (kira_acf_next_token(&lex, NULL, 0) != TOK_LBRACE) {
+    if (kira_acf_next_token(&lex, NULL, 0U) != TOK_LBRACE) {
         return KIRA_STEAM_ERR_SYNTAX;
     }
 
@@ -517,7 +611,7 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
         }
 
         if (kira_steam_ascii_strcasecmp(key, "appid") == 0) {
-            uint32_t appid = 0;
+            uint32_t appid = 0U;
             int rc = kira_steam_compat_validate_appid_str(val, &appid);
             if (rc != KIRA_STEAM_OK) {
                 return KIRA_STEAM_ERR_FORMAT;
@@ -528,6 +622,9 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
             if (strlen(val) >= sizeof(out->name)) {
                 return KIRA_STEAM_ERR_BUFSIZE;
             }
+            if (!kira_steam_is_safe_display_name(val)) {
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
             kira_steam_copy_str(out->name, sizeof(out->name), val);
             has_name = (out->name[0] != '\0');
         } else if (kira_steam_ascii_strcasecmp(key, "installdir") == 0) {
@@ -537,7 +634,7 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
             kira_steam_copy_str(out->installdir, sizeof(out->installdir), val);
             has_installdir = (out->installdir[0] != '\0');
         } else if (kira_steam_ascii_strcasecmp(key, "StateFlags") == 0) {
-            uint32_t flags = 0;
+            uint32_t flags = 0U;
             int rc = kira_steam_parse_u32(val, &flags);
             if (rc != KIRA_STEAM_OK) {
                 return KIRA_STEAM_ERR_FORMAT;
@@ -546,20 +643,24 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
             out->is_fully_installed =
                 ((flags & KIRA_STEAM_COMPAT_STATE_FULLY_INSTALLED) != 0U);
         } else if (kira_steam_ascii_strcasecmp(key, "SizeOnDisk") == 0) {
-            uint64_t sz = 0;
+            uint64_t sz = 0U;
             int rc = kira_steam_parse_u64(val, &sz);
             if (rc != KIRA_STEAM_OK) {
                 return KIRA_STEAM_ERR_FORMAT;
             }
             out->size_on_disk = sz;
         } else if (kira_steam_ascii_strcasecmp(key, "LastPlayed") == 0) {
-            uint64_t lp = 0;
+            uint64_t lp = 0U;
             int rc = kira_steam_parse_u64(val, &lp);
             if (rc != KIRA_STEAM_OK) {
                 return KIRA_STEAM_ERR_FORMAT;
             }
             out->last_played = lp;
         }
+    }
+
+    if (kira_acf_next_token(&lex, NULL, 0U) != TOK_EOF) {
+        return KIRA_STEAM_ERR_SYNTAX;
     }
 
     if (!has_appid || !has_name || !has_installdir) {
@@ -569,7 +670,16 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
     return KIRA_STEAM_OK;
 }
 
-static bool kira_steam_is_manifest_filename(const char *filename) {
+/*
+ * Contract: kira_steam_is_manifest_filename
+ *   requires:   filename != NULL.
+ *   ensures:    returns true iff filename matches "appmanifest_<appid>.acf"
+ *               with a valid non-zero uint32_t AppID, and outputs it when
+ *               out_appid != NULL.
+ *   terminates: bounded by strlen(filename).
+ *   effects:    writes *out_appid on success when non-NULL.
+ */
+static bool kira_steam_is_manifest_filename(const char *filename, uint32_t *out_appid) {
     static const char prefix[] = "appmanifest_";
     static const char suffix[] = ".acf";
     const size_t pre_len = sizeof(prefix) - 1U;
@@ -585,16 +695,16 @@ static bool kira_steam_is_manifest_filename(const char *filename) {
     if (memcmp(filename + len - suf_len, suffix, suf_len) != 0) {
         return false;
     }
-    bool has_nonzero = false;
-    for (size_t i = pre_len; i < len - suf_len; i++) {
-        if (filename[i] < '0' || filename[i] > '9') {
-            return false;
-        }
-        if (filename[i] != '0') {
-            has_nonzero = true;
-        }
+
+    size_t id_len = len - pre_len - suf_len;
+    if (id_len == 0U || id_len >= 32U) {
+        return false;
     }
-    return has_nonzero;
+    char id_buf[32];
+    memcpy(id_buf, filename + pre_len, id_len);
+    id_buf[id_len] = '\0';
+
+    return kira_steam_compat_validate_appid_str(id_buf, out_appid) == KIRA_STEAM_OK;
 }
 
 static int kira_steam_cmp_game_appid(const void *a, const void *b) {
@@ -612,8 +722,10 @@ static int kira_steam_cmp_game_appid(const void *a, const void *b) {
 /*
  * Contract: kira_steam_scan_steamapps
  *   requires:   dir_path != NULL; out != NULL if max_games > 0.
- *   ensures:    reads regular appmanifest_*.acf files via openat(O_NOFOLLOW) bounded by
- *               KIRA_STEAM_MAX_ACF_SIZE and sorts results deterministically by appid.
+ *   ensures:    opens dir_path with O_NOFOLLOW, reads regular appmanifest_*.acf
+ *               files via openat(O_NOFOLLOW) with kira_huge_alloc (no 4 MiB cap),
+ *               verifies filename AppID == manifest AppID, and sorts results
+ *               deterministically by appid.
  *   terminates: bounded by directory entries and max_games.
  *   effects:    reads manifest files and writes out[0..count).
  */
@@ -632,8 +744,17 @@ int kira_steam_scan_steamapps(const char *dir_path,
         return KIRA_STEAM_ERR_BUFSIZE;
     }
 
-    DIR *dir = opendir(clean_dir);
+    int root_fd;
+    do {
+        root_fd = open(clean_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (root_fd < 0 && errno == EINTR);
+    if (root_fd < 0) {
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    DIR *dir = fdopendir(root_fd);
     if (dir == NULL) {
+        close(root_fd);
         return KIRA_STEAM_ERR_IO;
     }
     int dfd = dirfd(dir);
@@ -642,14 +763,15 @@ int kira_steam_scan_steamapps(const char *dir_path,
         return KIRA_STEAM_ERR_IO;
     }
 
-    size_t count = 0;
+    size_t count = 0U;
     struct dirent *ent = NULL;
 
     while ((ent = readdir(dir)) != NULL) {
         if (count >= max_games || count >= (size_t)INT_MAX) {
             break;
         }
-        if (!kira_steam_is_manifest_filename(ent->d_name)) {
+        uint32_t expected_appid = 0U;
+        if (!kira_steam_is_manifest_filename(ent->d_name, &expected_appid)) {
             continue;
         }
 
@@ -666,18 +788,19 @@ int kira_steam_scan_steamapps(const char *dir_path,
             close(fd);
             continue;
         }
-        if (st.st_size <= 0 || (uint64_t)st.st_size > KIRA_STEAM_MAX_ACF_SIZE) {
+        if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)(SIZE_MAX - 1U)) {
             close(fd);
             continue;
         }
 
         size_t file_sz = (size_t)st.st_size;
-        char *buf = (char *)malloc(file_sz + 1U);
-        if (buf == NULL) {
+        kira_huge_buf_t huge_buf;
+        if (!kira_huge_alloc(file_sz + 1U, false, &huge_buf)) {
             close(fd);
             closedir(dir);
             return KIRA_STEAM_ERR_NOMEM;
         }
+        char *buf = (char *)huge_buf.ptr;
 
         size_t total = 0U;
         bool read_ok = true;
@@ -697,18 +820,19 @@ int kira_steam_scan_steamapps(const char *dir_path,
         }
         close(fd);
 
-        if (!read_ok) {
-            free(buf);
+        if (!read_ok || total != file_sz) {
+            kira_huge_free(&huge_buf);
             continue;
         }
         buf[total] = '\0';
 
         kira_steam_game_t parsed;
-        if (kira_steam_parse_acf(buf, &parsed) == KIRA_STEAM_OK) {
+        if (kira_steam_parse_acf(buf, &parsed) == KIRA_STEAM_OK &&
+            parsed.appid == expected_appid) {
             kira_steam_copy_str(parsed.steamapps_dir, sizeof(parsed.steamapps_dir), clean_dir);
             out[count++] = parsed;
         }
-        free(buf);
+        kira_huge_free(&huge_buf);
     }
 
     closedir(dir);
@@ -720,6 +844,14 @@ int kira_steam_scan_steamapps(const char *dir_path,
     return (int)count;
 }
 
+/*
+ * Contract: kira_steam_is_fully_installed
+ *   requires:   game may be NULL or a valid kira_steam_game_t pointer.
+ *   ensures:    returns true iff game != NULL, appid != 0, and
+ *               KIRA_STEAM_COMPAT_STATE_FULLY_INSTALLED is set.
+ *   terminates: constant time.
+ *   effects:    none (pure read-only predicate).
+ */
 bool kira_steam_is_fully_installed(const kira_steam_game_t *game) {
     if (game == NULL || game->appid == 0U) {
         return false;
@@ -727,12 +859,20 @@ bool kira_steam_is_fully_installed(const kira_steam_game_t *game) {
     return (game->state_flags & KIRA_STEAM_COMPAT_STATE_FULLY_INSTALLED) != 0U;
 }
 
+/*
+ * Contract: kira_steam_shell_escape
+ *   requires:   src != NULL, dst != NULL, dst_sz > 0.
+ *   ensures:    rejects ASCII control chars (< 0x20) and DEL/non-ASCII (>= 0x7F);
+ *               escapes '"', '\\', '$', '`' for POSIX double-quoted strings.
+ *   terminates: bounded by strlen(src).
+ *   effects:    writes dst[0..dst_sz) only.
+ */
 int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz) {
     if (src == NULL || dst == NULL || dst_sz == 0U) {
         return KIRA_STEAM_ERR_ARGS;
     }
 
-    size_t pos = 0;
+    size_t pos = 0U;
     for (const char *p = src; *p != '\0'; p++) {
         unsigned char c = (unsigned char)*p;
         /* Reject ASCII control chars (< 0x20) and DEL / non-ASCII (>= 0x7F) */
@@ -762,8 +902,9 @@ int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz) {
 /*
  * Contract: kira_steam_build_launch_cmd
  *   requires:   game, proton_path, compatdata_root, out_cmd != NULL; cmd_sz > 0.
- *   ensures:    validates paths/installdir against traversal/control bytes and escapes
- *               shell metacharacters inside double quotes.
+ *   ensures:    validates paths/installdir against traversal/control bytes,
+ *               re-validates constructed paths, and escapes shell metacharacters
+ *               inside double quotes.
  *   terminates: bounded by KIRA_STEAM_MAX_PATH.
  *   effects:    writes out_cmd only.
  */
@@ -867,6 +1008,13 @@ int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
         return KIRA_STEAM_ERR_BUFSIZE;
     }
 
+    if (!kira_steam_is_safe_path(raw_compat_data) ||
+        !kira_steam_is_safe_path(raw_client_path) ||
+        !kira_steam_is_safe_path(raw_proton_bin) ||
+        !kira_steam_is_safe_path(raw_target)) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
     /* Shell-escape all four components for safe double-quoted expansion */
     char esc_compat[KIRA_STEAM_MAX_PATH * 2U];
     char esc_client[KIRA_STEAM_MAX_PATH * 2U];
@@ -903,6 +1051,15 @@ int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
     return KIRA_STEAM_OK;
 }
 
+/*
+ * Contract: kira_steam_resolve_compat_verdict
+ *   requires:   out != NULL; ac is a valid kira_anticheat_t enumerator.
+ *   ensures:    populates deterministic Proton/anticheat compatibility verdict
+ *               with fail-closed launchable=0 for KIRA_AC_KERNEL_ONLY or missing
+ *               Linux anticheat runtime.
+ *   terminates: constant time.
+ *   effects:    writes *out only.
+ */
 int kira_steam_resolve_compat_verdict(kira_anticheat_t ac,
                                       int has_linux_ac_so,
                                       int has_ntsync,

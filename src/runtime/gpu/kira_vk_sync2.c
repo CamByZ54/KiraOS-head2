@@ -1,16 +1,10 @@
 /*
- * Contract: kira_vk_sync2_validate
- *   requires:   dep != NULL.
- *   ensures:    validates timeline semaphore & synchronization2 stage/access masks.
- *   terminates: bounded by barrier count.
- *   effects:    none (pure validation).
- */
-/*
  * KiraOS v3.0.0 - Vulkan Timeline Semaphore (VK_KHR_timeline_semaphore) &
  * Render-Graph Barrier Dependency Scheduler (VK_KHR_synchronization2)
  */
 
 #include "kira_vk_sync2.h"
+#include "kira_hugepage.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +13,13 @@
  * Internal helpers
  * ========================================================================= */
 
+/*
+ * Contract: copy_name
+ *   requires:   dst != NULL, fallback != NULL.
+ *   ensures:    dst is NUL-terminated and bounded by KIRA_VKSYNC_NAME_MAX.
+ *   terminates: O(KIRA_VKSYNC_NAME_MAX).
+ *   effects:    writes dst[0..KIRA_VKSYNC_NAME_MAX-1].
+ */
 static void copy_name(char dst[KIRA_VKSYNC_NAME_MAX], const char *src, const char *fallback) {
     const char *text = (src != NULL && src[0] != '\0') ? src : fallback;
     size_t len = strlen(text);
@@ -29,6 +30,13 @@ static void copy_name(char dst[KIRA_VKSYNC_NAME_MAX], const char *src, const cha
     dst[len] = '\0';
 }
 
+/*
+ * Contract: kira_vksync_stage_valid_for_queue
+ *   requires:   none (fail-closed on unknown queue).
+ *   ensures:    returns true iff all bits in stage_mask are valid for queue.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,
                                        kira_vksync_stage2_t stage_mask) {
     const kira_vksync_stage2_t common_stages =
@@ -72,6 +80,13 @@ bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,
     }
 }
 
+/*
+ * Contract: kira_vksync_status_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated status string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_vksync_status_str(kira_vksync_status_t status) {
     switch (status) {
         case KIRA_VKSYNC_OK:                   return "OK";
@@ -86,6 +101,13 @@ const char *kira_vksync_status_str(kira_vksync_status_t status) {
     }
 }
 
+/*
+ * Contract: kira_vksync_queue_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated queue name.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_vksync_queue_name(kira_vksync_queue_t queue) {
     switch (queue) {
         case KIRA_VKSYNC_QUEUE_GRAPHICS: return "GRAPHICS";
@@ -95,6 +117,13 @@ const char *kira_vksync_queue_name(kira_vksync_queue_t queue) {
     }
 }
 
+/*
+ * Contract: kira_vksync_hazard_name
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated hazard name.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_vksync_hazard_name(kira_vksync_hazard_t hazard) {
     switch (hazard) {
         case KIRA_VKSYNC_HAZARD_NONE:   return "NONE";
@@ -110,6 +139,13 @@ const char *kira_vksync_hazard_name(kira_vksync_hazard_t hazard) {
  * Part 1: Monotonic 64-bit Timeline Semaphore Pool
  * ========================================================================= */
 
+/*
+ * Contract: kira_vksync_sem_pool_init
+ *   requires:   pool may be NULL (no-op) or valid writable storage.
+ *   ensures:    all slots cleared and active_count == 0 when pool != NULL.
+ *   terminates: O(KIRA_VKSYNC_MAX_SEMAPHORES).
+ *   effects:    zeroes *pool.
+ */
 void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     if (pool == NULL) {
         return;
@@ -117,11 +153,22 @@ void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     memset(pool, 0, sizeof(*pool));
 }
 
+/*
+ * Contract: kira_vksync_sem_create
+ *   requires:   pool != NULL, out_sem_id != NULL.
+ *   ensures:    allocates an inactive slot < KIRA_VKSYNC_MAX_SEMAPHORES or
+ *               fails closed with ERR_INVALID_ARG / ERR_CAPACITY.
+ *   terminates: bounded by KIRA_VKSYNC_MAX_SEMAPHORES.
+ *   effects:    updates pool->slots[*out_sem_id], pool->active_count, *out_sem_id.
+ */
 kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
                                             uint64_t initial_value,
                                             const char *name,
                                             uint32_t *out_sem_id) {
     if (pool == NULL || out_sem_id == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
@@ -141,6 +188,13 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_ERR_CAPACITY;
 }
 
+/*
+ * Contract: kira_vksync_sem_destroy
+ *   requires:   pool != NULL, sem_id < KIRA_VKSYNC_MAX_SEMAPHORES and active.
+ *   ensures:    slot is zeroed and active_count decremented, or fails closed.
+ *   terminates: O(1).
+ *   effects:    zeroes pool->slots[sem_id] and decrements pool->active_count.
+ */
 kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
                                              uint32_t sem_id) {
     if (pool == NULL) {
@@ -156,6 +210,14 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_signal
+ *   requires:   pool != NULL, sem_id active, value > current sem->value.
+ *   ensures:    strictly monotonic advance of sem->value; rejects regressions
+ *               or duplicate values with ERR_NON_MONOTONIC.
+ *   terminates: O(1).
+ *   effects:    updates pool->slots[sem_id].value and signal_count on OK.
+ */
 kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             uint64_t value) {
@@ -178,6 +240,13 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_query
+ *   requires:   pool != NULL, out_value != NULL, sem_id active.
+ *   ensures:    *out_value receives current timeline value, or fails closed.
+ *   terminates: O(1).
+ *   effects:    writes *out_value on OK.
+ */
 kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
                                            uint32_t sem_id,
                                            uint64_t *out_value) {
@@ -191,6 +260,14 @@ kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_sem_is_signaled
+ *   requires:   pool != NULL, sem_id < KIRA_VKSYNC_MAX_SEMAPHORES, slot active.
+ *   ensures:    returns true iff slot is valid, active, and value >= wait_value;
+ *               fails closed (returns false) on invalid pool or sem_id.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_vksync_sem_is_signaled(const kira_vksync_sem_pool_t *pool,
                                  uint32_t sem_id,
                                  uint64_t wait_value) {
@@ -203,6 +280,14 @@ bool kira_vksync_sem_is_signaled(const kira_vksync_sem_pool_t *pool,
     return pool->slots[sem_id].value >= wait_value;
 }
 
+/*
+ * Contract: kira_vksync_sem_wait_all
+ *   requires:   pool != NULL; if count > 0, sem_ids != NULL and wait_values != NULL.
+ *   ensures:    returns true iff all count waits are satisfied; fails closed
+ *               (false) on NULL args or any unsatisfied/invalid semaphore.
+ *   terminates: bounded by count.
+ *   effects:    none (pure).
+ */
 bool kira_vksync_sem_wait_all(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
@@ -224,6 +309,14 @@ bool kira_vksync_sem_wait_all(const kira_vksync_sem_pool_t *pool,
     return true;
 }
 
+/*
+ * Contract: kira_vksync_sem_wait_any
+ *   requires:   pool != NULL, count > 0, sem_ids != NULL, wait_values != NULL.
+ *   ensures:    returns true iff at least one wait is valid, active, and signaled;
+ *               fails closed (false) on invalid arguments or zero waits.
+ *   terminates: bounded by count.
+ *   effects:    none (pure).
+ */
 bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
@@ -239,10 +332,23 @@ bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
     return false;
 }
 
+/*
+ * Contract: kira_vksync_drm_point_validate
+ *   requires:   pool != NULL, pt != NULL, pool->active_count <= KIRA_VKSYNC_MAX_SEMAPHORES.
+ *   ensures:    fail-closed DMA-BUF/DRM syncobj bounds & timeline validation:
+ *               rejects zero syncobj_handle, unknown flags, WAIT_AVAIL on signal,
+ *               out-of-range/inactive sem_id, non-zero binary point, zero
+ *               timeline signal point, and non-monotonic timeline signals.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_vksync_status_t kira_vksync_drm_point_validate(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt) {
     if (pool == NULL || pt == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (pt->syncobj_handle == 0u) {
@@ -283,6 +389,13 @@ kira_vksync_status_t kira_vksync_drm_point_validate(
  * Part 2: Render-Graph Construction API
  * ========================================================================= */
 
+/*
+ * Contract: kira_vksync_graph_init
+ *   requires:   graph may be NULL (no-op) or valid caller-provided storage.
+ *   ensures:    zero-initializes *graph when graph != NULL.
+ *   terminates: O(sizeof(*graph)).
+ *   effects:    zeroes *graph.
+ */
 void kira_vksync_graph_init(kira_vksync_graph_t *graph) {
     if (graph == NULL) {
         return;
@@ -290,6 +403,13 @@ void kira_vksync_graph_init(kira_vksync_graph_t *graph) {
     memset(graph, 0, sizeof(*graph));
 }
 
+/*
+ * Contract: kira_vksync_graph_add_resource
+ *   requires:   graph != NULL, out_res_id != NULL, valid type/queue/layout.
+ *   ensures:    registers resource within KIRA_VKSYNC_MAX_RESOURCES or fails closed.
+ *   terminates: O(1).
+ *   effects:    appends to graph->resources and writes *out_res_id on OK.
+ */
 kira_vksync_status_t kira_vksync_graph_add_resource(
     kira_vksync_graph_t *graph,
     const char *name,
@@ -301,6 +421,10 @@ kira_vksync_status_t kira_vksync_graph_add_resource(
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (type != KIRA_VKSYNC_RES_BUFFER && type != KIRA_VKSYNC_RES_IMAGE) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (type == KIRA_VKSYNC_RES_IMAGE &&
+        (uint32_t)initial_layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if ((uint32_t)initial_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
@@ -324,6 +448,13 @@ kira_vksync_status_t kira_vksync_graph_add_resource(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_add_pass
+ *   requires:   graph != NULL, out_pass_id != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT.
+ *   ensures:    registers pass within KIRA_VKSYNC_MAX_PASSES or fails closed.
+ *   terminates: O(1).
+ *   effects:    appends to graph->passes and writes *out_pass_id on OK.
+ */
 kira_vksync_status_t kira_vksync_graph_add_pass(
     kira_vksync_graph_t *graph,
     const char *name,
@@ -350,6 +481,13 @@ kira_vksync_status_t kira_vksync_graph_add_pass(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_pass_use_resource
+ *   requires:   graph != NULL, valid pass_id and resource_id, valid usage/stage/layout.
+ *   ensures:    appends resource usage to pass or fails closed on invalid stage/bounds.
+ *   terminates: O(1).
+ *   effects:    updates graph->passes[pass_id].uses.
+ */
 kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -369,6 +507,10 @@ kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     if (usage != KIRA_VKSYNC_USAGE_READ &&
         usage != KIRA_VKSYNC_USAGE_WRITE &&
         usage != KIRA_VKSYNC_USAGE_READ_WRITE) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (graph->resources[resource_id].type == KIRA_VKSYNC_RES_IMAGE &&
+        (uint32_t)layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
@@ -391,6 +533,13 @@ kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_add_dependency
+ *   requires:   graph != NULL, src_pass_id < pass_count, dst_pass_id < pass_count.
+ *   ensures:    records explicit pass dependency or fails closed on bounds/capacity.
+ *   terminates: O(1).
+ *   effects:    appends to graph->explicit_deps.
+ */
 kira_vksync_status_t kira_vksync_graph_add_dependency(
     kira_vksync_graph_t *graph,
     uint32_t src_pass_id,
@@ -410,6 +559,13 @@ kira_vksync_status_t kira_vksync_graph_add_dependency(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_pass_wait_sem
+ *   requires:   graph != NULL, sem_id != KIRA_VKSYNC_INVALID_ID, valid pass_id/stage.
+ *   ensures:    records timeline semaphore wait op or fails closed.
+ *   terminates: O(1).
+ *   effects:    appends to graph->passes[pass_id].waits.
+ */
 kira_vksync_status_t kira_vksync_graph_pass_wait_sem(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -438,6 +594,13 @@ kira_vksync_status_t kira_vksync_graph_pass_wait_sem(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_pass_signal_sem
+ *   requires:   graph != NULL, sem_id != KIRA_VKSYNC_INVALID_ID, valid pass_id/stage.
+ *   ensures:    records timeline semaphore signal op or fails closed.
+ *   terminates: O(1).
+ *   effects:    appends to graph->passes[pass_id].signals.
+ */
 kira_vksync_status_t kira_vksync_graph_pass_signal_sem(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -488,6 +651,13 @@ typedef struct {
     kira_vksync_layout_t reader_layouts[KIRA_VKSYNC_MAX_PASSES];
 } res_tracker_t;
 
+/*
+ * Contract: hazard_priority
+ *   requires:   none.
+ *   ensures:    returns deterministic priority rank in [0, 4].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int hazard_priority(kira_vksync_hazard_t h) {
     switch (h) {
         case KIRA_VKSYNC_HAZARD_RAW:    return 4;
@@ -498,6 +668,13 @@ static int hazard_priority(kira_vksync_hazard_t h) {
     }
 }
 
+/*
+ * Contract: emit_or_coalesce_barrier
+ *   requires:   sched != NULL, cand != NULL, sched->barrier_count <= KIRA_VKSYNC_MAX_BARRIERS.
+ *   ensures:    coalesces matching barrier or appends within KIRA_VKSYNC_MAX_BARRIERS.
+ *   terminates: bounded by KIRA_VKSYNC_MAX_BARRIERS.
+ *   effects:    updates sched->barriers, sched->barrier_count, or sched->coalesced_count.
+ */
 static kira_vksync_status_t emit_or_coalesce_barrier(
     kira_vksync_schedule_t *sched,
     const kira_vksync_barrier2_t *cand) {
@@ -538,6 +715,13 @@ static kira_vksync_status_t emit_or_coalesce_barrier(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: add_edge
+ *   requires:   adj, edge_src_stage, edge_dst_stage != NULL; src, dst < KIRA_VKSYNC_MAX_PASSES.
+ *   ensures:    records directed edge src -> dst and accumulates stage masks; ignores OOB.
+ *   terminates: O(1).
+ *   effects:    updates adj[src][dst], edge_src_stage[src][dst], edge_dst_stage[src][dst].
+ */
 static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
                      kira_vksync_stage2_t edge_src_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
                      kira_vksync_stage2_t edge_dst_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
@@ -553,6 +737,16 @@ static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
     edge_dst_stage[src][dst] |= dst_stage;
 }
 
+/*
+ * Contract: kahn_topo_sort
+ *   requires:   n <= KIRA_VKSYNC_MAX_PASSES; adj, out_order, out_rank,
+ *               out_cycle_passes, out_cycle_count != NULL.
+ *   ensures:    produces valid topological permutation in out_order[0..n-1] and
+ *               ranks in out_rank[0..n-1], or fails closed with ERR_CYCLE_DEADLOCK
+ *               populating out_cycle_passes[0..*out_cycle_count-1].
+ *   terminates: O(n^2) bounded by KIRA_VKSYNC_MAX_PASSES^2.
+ *   effects:    writes out_order, out_rank, out_cycle_passes, *out_cycle_count.
+ */
 static kira_vksync_status_t kahn_topo_sort(
     uint32_t n,
     bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
@@ -560,7 +754,12 @@ static kira_vksync_status_t kahn_topo_sort(
     uint32_t out_rank[KIRA_VKSYNC_MAX_PASSES],
     uint32_t out_cycle_passes[KIRA_VKSYNC_MAX_PASSES],
     uint32_t *out_cycle_count) {
-    if (n > KIRA_VKSYNC_MAX_PASSES || out_cycle_count == NULL) {
+    if (n > KIRA_VKSYNC_MAX_PASSES ||
+        adj == NULL ||
+        out_order == NULL ||
+        out_rank == NULL ||
+        out_cycle_passes == NULL ||
+        out_cycle_count == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     uint32_t in_deg[KIRA_VKSYNC_MAX_PASSES];
@@ -612,6 +811,15 @@ static kira_vksync_status_t kahn_topo_sort(
     return KIRA_VKSYNC_OK;
 }
 
+/*
+ * Contract: kira_vksync_graph_compile
+ *   requires:   graph != NULL, out_schedule != NULL; sem_pool optional (NULL allowed).
+ *   ensures:    fail-closed validation of all pass stages, resource bounds,
+ *               timeline semaphore waits/monotonicity, and DAG acyclicity;
+ *               allocates large compile workspace via kira_huge_alloc (< 64 KiB stack).
+ *   terminates: bounded by KIRA_VKSYNC_MAX_PASSES^2 and KIRA_VKSYNC_MAX_BARRIERS.
+ *   effects:    writes *out_schedule; may create cross-queue semaphores in *sem_pool.
+ */
 kira_vksync_status_t kira_vksync_graph_compile(
     const kira_vksync_graph_t *graph,
     kira_vksync_sem_pool_t *sem_pool,
@@ -633,7 +841,15 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
     const uint32_t n = graph->pass_count;
     for (uint32_t r = 0; r < graph->resource_count; ++r) {
-        if ((uint32_t)graph->resources[r].initial_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+        const kira_vksync_resource_t *res = &graph->resources[r];
+        if (res->type != KIRA_VKSYNC_RES_BUFFER && res->type != KIRA_VKSYNC_RES_IMAGE) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+        if (res->type == KIRA_VKSYNC_RES_IMAGE &&
+            (uint32_t)res->initial_layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+        if ((uint32_t)res->initial_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
             return KIRA_VKSYNC_ERR_INVALID_ARG;
         }
     }
@@ -648,8 +864,37 @@ kira_vksync_status_t kira_vksync_graph_compile(
             return KIRA_VKSYNC_ERR_CAPACITY;
         }
         for (uint32_t u = 0; u < pass->use_count; ++u) {
-            if (pass->uses[u].resource_id >= graph->resource_count) {
+            const kira_vksync_res_use_t *use = &pass->uses[u];
+            if (use->resource_id >= graph->resource_count) {
                 return KIRA_VKSYNC_ERR_NOT_FOUND;
+            }
+            if (use->usage != KIRA_VKSYNC_USAGE_READ &&
+                use->usage != KIRA_VKSYNC_USAGE_WRITE &&
+                use->usage != KIRA_VKSYNC_USAGE_READ_WRITE) {
+                return KIRA_VKSYNC_ERR_INVALID_ARG;
+            }
+            if (!kira_vksync_stage_valid_for_queue(pass->queue, use->stage_mask)) {
+                return KIRA_VKSYNC_ERR_INVALID_STAGE;
+            }
+            if (graph->resources[use->resource_id].type == KIRA_VKSYNC_RES_IMAGE &&
+                (uint32_t)use->layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC) {
+                return KIRA_VKSYNC_ERR_INVALID_ARG;
+            }
+        }
+        for (uint32_t wi = 0; wi < pass->wait_count; ++wi) {
+            if (pass->waits[wi].sem_id == KIRA_VKSYNC_INVALID_ID) {
+                return KIRA_VKSYNC_ERR_INVALID_ARG;
+            }
+            if (!kira_vksync_stage_valid_for_queue(pass->queue, pass->waits[wi].stage_mask)) {
+                return KIRA_VKSYNC_ERR_INVALID_STAGE;
+            }
+        }
+        for (uint32_t si = 0; si < pass->signal_count; ++si) {
+            if (pass->signals[si].sem_id == KIRA_VKSYNC_INVALID_ID) {
+                return KIRA_VKSYNC_ERR_INVALID_ARG;
+            }
+            if (!kira_vksync_stage_valid_for_queue(pass->queue, pass->signals[si].stage_mask)) {
+                return KIRA_VKSYNC_ERR_INVALID_STAGE;
             }
         }
     }
@@ -675,10 +920,12 @@ kira_vksync_status_t kira_vksync_graph_compile(
         res_tracker_t trackers[KIRA_VKSYNC_MAX_RESOURCES];
         sem_sim_entry_t sim_sems[KIRA_VKSYNC_MAX_PASSES * KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS];
     } vksync_compile_ws_t;
-    vksync_compile_ws_t *ws = (vksync_compile_ws_t *)calloc(1U, sizeof(*ws));
-    if (ws == NULL) {
+
+    kira_huge_buf_t ws_buf;
+    if (!kira_huge_alloc(sizeof(vksync_compile_ws_t), true, &ws_buf)) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
+    vksync_compile_ws_t *ws = (vksync_compile_ws_t *)ws_buf.ptr;
     #define adj (ws->adj)
     #define edge_src_stage (ws->edge_src_stage)
     #define edge_dst_stage (ws->edge_dst_stage)
@@ -875,8 +1122,11 @@ kira_vksync_status_t kira_vksync_graph_compile(
                 }
                 /* Else: RAR with identical layout -> zero barriers emitted! */
 
-                /* Record this pass as an active reader */
-                if (tr->reader_count < KIRA_VKSYNC_MAX_PASSES) {
+                /* Record this pass as an active reader (fail-closed on capacity) */
+                if (tr->reader_count >= KIRA_VKSYNC_MAX_PASSES) {
+                    { ws_ret_st = KIRA_VKSYNC_ERR_CAPACITY; goto compile_out; }
+                }
+                {
                     uint32_t ri = tr->reader_count++;
                     tr->reader_passes[ri] = p;
                     tr->reader_stages[ri] = use->stage_mask;
@@ -1027,7 +1277,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
      * at compile time before mutating sem_pool).
      */
     {
-        /* sim_sems backed by heap workspace */
+        /* sim_sems backed by heap/hugepage workspace */
         uint32_t sim_sem_count = 0u;
 
         for (uint32_t idx = 0; idx < n; ++idx) {
@@ -1046,6 +1296,9 @@ kira_vksync_status_t kira_vksync_graph_compile(
                     }
                 }
                 if (found_idx == UINT32_MAX) {
+                    if (sim_sem_count >= KIRA_VKSYNC_MAX_PASSES * KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS) {
+                        { ws_ret_st = KIRA_VKSYNC_ERR_CAPACITY; goto compile_out; }
+                    }
                     if (sem_pool != NULL) {
                         uint64_t cur_val = 0u;
                         kira_vksync_status_t qst =
@@ -1163,10 +1416,18 @@ compile_out:
     #undef edge_dst_stage
     #undef trackers
     #undef sim_sems
-    free(ws);
+    kira_huge_free(&ws_buf);
     return ws_ret_st;
 }
 
+/*
+ * Contract: kira_vksync_schedule_execute
+ *   requires:   graph != NULL, schedule != NULL, sem_pool != NULL.
+ *   ensures:    fail-closed execution: validates schedule bounds, unique pass
+ *               ordering, wait satisfaction, and strictly monotonic signal updates.
+ *   terminates: bounded by ordered_count * (MAX_SEM_OPS_PER_PASS + MAX_SEM_TRANSFERS).
+ *   effects:    advances timeline semaphores in *sem_pool monotonically.
+ */
 kira_vksync_status_t kira_vksync_schedule_execute(
     const kira_vksync_graph_t *graph,
     const kira_vksync_schedule_t *schedule,
@@ -1180,12 +1441,30 @@ kira_vksync_status_t kira_vksync_schedule_execute(
         schedule->queue_sync_count > KIRA_VKSYNC_MAX_SEM_TRANSFERS) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
+    if (schedule->ordered_count != graph->pass_count) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    bool executed[KIRA_VKSYNC_MAX_PASSES];
+    memset(executed, 0, sizeof(executed));
+
+    for (uint32_t qi = 0; qi < schedule->queue_sync_count; ++qi) {
+        const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];
+        if (qs->src_pass >= graph->pass_count || qs->dst_pass >= graph->pass_count) {
+            return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+    }
 
     for (uint32_t i = 0; i < schedule->ordered_count; ++i) {
         const uint32_t p = schedule->ordered_passes[i];
         if (p >= graph->pass_count) {
             return KIRA_VKSYNC_ERR_NOT_FOUND;
         }
+        if (executed[p]) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+        executed[p] = true;
+
         const kira_vksync_pass_t *pass = &graph->passes[p];
         if (pass->wait_count > KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS ||
             pass->signal_count > KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS) {
