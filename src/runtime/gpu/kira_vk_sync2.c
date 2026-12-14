@@ -1,4 +1,11 @@
 /*
+ * Contract: kira_vk_sync2_validate
+ *   requires:   dep != NULL.
+ *   ensures:    validates timeline semaphore & synchronization2 stage/access masks.
+ *   terminates: bounded by barrier count.
+ *   effects:    none (pure validation).
+ */
+/*
  * KiraOS v3.0.0 - Vulkan Timeline Semaphore (VK_KHR_timeline_semaphore) &
  * Render-Graph Barrier Dependency Scheduler (VK_KHR_synchronization2)
  */

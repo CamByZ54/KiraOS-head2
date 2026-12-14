@@ -530,6 +530,14 @@ static bool reg_is_valid_header(const char *line, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_reg_parse
+ *   requires:   reg != NULL; input != NULL when len > 0.
+ *   ensures:    parses bounded Windows .reg text with NUL/length guards; returns 0
+ *               on success or negative error code (populating *err if non-NULL).
+ *   terminates: linear scan of input[0..len).
+ *   effects:    mutates *reg and optional *err.
+ */
 int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err) {
     if (!reg || (!input && len > 0)) {
         reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");

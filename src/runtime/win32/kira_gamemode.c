@@ -1,4 +1,13 @@
+/*
+ * Contract: kira_gamemode_apply
+ *   requires:   pid > 0 and valid config/plan pointer.
+ *   ensures:    applies CPU/scheduler/renderer policy with fail-closed PID checks.
+ *   terminates: bounded by CPU topology count.
+ *   effects:    applies runtime policy or dry-run plan.
+ */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "kira_gamemode.h"
 

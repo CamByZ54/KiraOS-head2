@@ -320,6 +320,14 @@ static bool header_values_valid(uint32_t version, uint32_t entry_size) {
     return true;
 }
 
+/*
+ * Contract: kira_dxvk_cache_header_parse
+ *   requires:   buf != NULL and hdr != NULL.
+ *   ensures:    validates DXVK state-cache magic/version/entry bounds; fails closed
+ *               on truncated or malformed headers.
+ *   terminates: constant time.
+ *   effects:    writes *hdr only.
+ */
 kira_dxvk_status_t kira_dxvk_cache_header_parse(const uint8_t *buf,
                                                 size_t len,
                                                 kira_dxvk_cache_header_t *out_hdr) {
