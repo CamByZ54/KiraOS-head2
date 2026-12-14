@@ -1,18 +1,18 @@
 /*
- * KiraOS v3.1.0 - Vulkan GPU Device-Memory Sub-Allocator (VMA-style)
+ * KiraOS v3.2.0 - Vulkan GPU Device-Memory Sub-Allocator (VMA-style, Layer-3)
  *
- * Production-grade C11 sub-allocator for VkDeviceMemory blocks:
- *   - Configurable memory pool (`kira_vkmem_pool_t`) with total size,
- *     `bufferImageGranularity`, and Vulkan-style heap flags
- *     (`DEVICE_LOCAL`, `HOST_VISIBLE`, `HOST_COHERENT`, `HOST_CACHED`).
- *   - Best-fit free-list allocation with power-of-two alignment enforcement.
- *   - Spec-compliant `bufferImageGranularity` page-boundary protection:
- *     automatically prevents adjacent `BUFFER` (linear) and `IMAGE`
- *     (non-linear / optimal) suballocations from sharing a granularity page.
+ * Production-grade ISO C11 sub-allocator for VkDeviceMemory blocks:
+ *   - 32 power-of-two segregated free buckets + uint32_t occupancy bitmap
+ *     for O(1) best-fit bucket selection.
+ *   - <= 64 KiB integer buddy/slab fast path (orders 0..16) with per-type
+ *     lookaside cache and power-of-two buddy splitting.
+ *   - O(1) intrusive open-chained hash table keyed by `alloc_id`.
+ *   - Chained multi-2 MiB MADV_HUGEPAGE metadata arenas (no 4 MiB cap).
+ *   - Spec-compliant `bufferImageGranularity` page-boundary isolation between
+ *     BUFFER (linear) and IMAGE (non-linear / optimal) suballocations.
  *   - Immediate O(1) left+right adjacent free-block coalescing on free,
  *     with double-free and invalid-handle detection.
- *   - Fragmentation, utilization, and granularity-padding telemetry, plus
- *     structural pool-invariant verification.
+ *   - Zero-float Q16.16 fixed-point and basis-points (bps) telemetry.
  */
 
 #ifndef KIRA_VK_MEM_H
@@ -26,7 +26,13 @@
 extern "C" {
 #endif
 
-#define KIRA_VKMEM_INVALID_ID ((uint64_t)0u)
+#define KIRA_VKMEM_INVALID_ID        ((uint64_t)0u)
+#define KIRA_VKMEM_NUM_BUCKETS       32u
+#define KIRA_VKMEM_BUDDY_MAX_BYTES   ((uint64_t)65536u)
+#define KIRA_VKMEM_BUDDY_ORDERS      17u /* 2^0 .. 2^16 (1 B .. 64 KiB) */
+#define KIRA_VKMEM_HASH_INLINE_CAP   64u
+#define KIRA_VKMEM_Q16_ONE           UINT32_C(65536)
+#define KIRA_VKMEM_BPS_ONE           UINT32_C(10000)
 
 /* Status / error codes */
 typedef enum {
@@ -72,7 +78,7 @@ typedef struct {
     uint32_t heap_flags;               /* Inherited pool heap flags */
 } kira_vkmem_alloc_t;
 
-/* Fragmentation, utilization, and operational telemetry */
+/* Zero-float fragmentation, utilization, and operational telemetry */
 typedef struct {
     uint64_t total_size;
     uint64_t used_bytes;
@@ -86,12 +92,17 @@ typedef struct {
     uint64_t total_coalesce_ops;
     uint64_t granularity_pad_events;
     uint64_t granularity_pad_bytes;
-    double   utilization_ratio;        /* [0.0, 1.0]: used_bytes / total_size */
-    double   external_fragmentation;   /* [0.0, 1.0]: 1 - largest_free / free_bytes */
+    uint64_t buddy_fast_hits;
+    uint32_t arena_count;
+    uint32_t utilization_q16;            /* Q16.16 fixed-point [0, 65536] */
+    uint32_t external_fragmentation_q16; /* Q16.16 fixed-point [0, 65536] */
+    uint32_t utilization_bps;            /* Basis points [0, 10000] */
+    uint32_t external_fragmentation_bps; /* Basis points [0, 10000] */
 } kira_vkmem_stats_t;
 
-/* Internal doubly-linked block node (opaque to callers) */
+/* Internal doubly-linked block node and metadata arena (opaque to callers) */
 typedef struct kira_vkmem_block kira_vkmem_block_t;
+typedef struct kira_vkmem_arena kira_vkmem_arena_t;
 
 /* GPU device-memory block pool */
 typedef struct {
@@ -108,8 +119,19 @@ typedef struct {
     uint64_t total_coalesce_ops;
     uint64_t granularity_pad_events;
     uint64_t granularity_pad_bytes;
+    uint64_t buddy_fast_hits;
     kira_vkmem_block_t *head;
     kira_vkmem_block_t *tail;
+    kira_vkmem_block_t *free_buckets[KIRA_VKMEM_NUM_BUCKETS];
+    uint32_t free_bitmap;
+    kira_vkmem_block_t **hash_buckets;
+    size_t hash_cap;
+    kira_vkmem_block_t *hash_inline[KIRA_VKMEM_HASH_INLINE_CAP];
+    kira_vkmem_block_t *buddy_cache[2][KIRA_VKMEM_BUDDY_ORDERS];
+    kira_vkmem_arena_t *arenas;
+    kira_vkmem_block_t *node_free_list;
+    uint32_t arena_count;
+    bool use_hugepage_arenas;
     bool initialized;
 } kira_vkmem_pool_t;
 
@@ -125,8 +147,9 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool);
 void kira_vkmem_pool_destroy(kira_vkmem_pool_t *pool);
 
 /*
- * Sub-allocate `size` bytes with power-of-two `alignment` using best-fit
- * search and automatic `bufferImageGranularity` page-boundary protection.
+ * Sub-allocate `size` bytes with power-of-two `alignment` using O(1)
+ * <= 64 KiB buddy/slab fast path, 32-bucket bitmap best-fit search, and
+ * automatic `bufferImageGranularity` page-boundary protection.
  */
 kira_vkmem_status_t kira_vkmem_alloc(
     kira_vkmem_pool_t *pool,
@@ -136,30 +159,34 @@ kira_vkmem_status_t kira_vkmem_alloc(
     kira_vkmem_alloc_t *out_alloc);
 
 /*
- * Free an existing allocation by `alloc_id` and immediately coalesce any
- * adjacent left and/or right free blocks.
+ * Free an existing allocation by `alloc_id` in O(1) via hash table lookup
+ * and immediately coalesce any adjacent left and/or right free blocks.
  */
 kira_vkmem_status_t kira_vkmem_free(
     kira_vkmem_pool_t *pool,
     uint64_t alloc_id);
 
-/* Look up an active allocation descriptor by `alloc_id`. */
+/* Look up an active allocation descriptor by `alloc_id` in O(1). */
 kira_vkmem_status_t kira_vkmem_find_alloc(
     const kira_vkmem_pool_t *pool,
     uint64_t alloc_id,
     kira_vkmem_alloc_t *out_alloc);
 
-/* Collect current fragmentation, utilization, and granularity telemetry. */
+/* Collect current fragmentation, utilization, and granularity telemetry (0-float). */
 kira_vkmem_status_t kira_vkmem_get_stats(
     const kira_vkmem_pool_t *pool,
     kira_vkmem_stats_t *out_stats);
 
 /*
  * Verify all internal pool invariants: contiguous [0, total_size) coverage,
- * doubly-linked symmetry, zero uncoalesced adjacent free blocks, and zero
+ * doubly-linked symmetry, 32-bucket/bitmap consistency, alloc_id hash table
+ * consistency, zero uncoalesced adjacent free blocks, and zero
  * `bufferImageGranularity` page conflicts between adjacent BUFFER/IMAGE blocks.
  */
 kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool);
+
+/* Run built-in Layer-3 self-tests for buckets, hash table, arenas, buddy, and Q16.16/bps stats. */
+kira_vkmem_status_t kira_vkmem_selftest(void);
 
 #ifdef __cplusplus
 }

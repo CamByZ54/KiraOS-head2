@@ -3,14 +3,177 @@
  * Render-Graph Barrier Dependency Scheduler (VK_KHR_synchronization2)
  */
 
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
 #include "kira_vk_sync2.h"
 #include "kira_hugepage.h"
 
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(kira_vksync_graph_arena_t) <= 64u,
+               "kira_vksync_graph_arena_t handle must stay <= 64 B");
+
 /* =========================================================================
- * Internal helpers
+ * Self-Contained FIPS 180-4 SHA-256 & Constant-Time Helpers
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t total_len;
+    uint8_t  buffer[64];
+    size_t   buffer_len;
+} vksync_sha256_ctx_t;
+
+static inline uint32_t vksync_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+static void vksync_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void vksync_write_le64(uint8_t *p, uint64_t v) {
+    vksync_write_le32(p + 0u, (uint32_t)(v & 0xFFFFFFFFu));
+    vksync_write_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+static void vksync_sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        size_t j = (size_t)i * 4u;
+        w[i] = ((uint32_t)block[j] << 24) |
+               ((uint32_t)block[j + 1u] << 16) |
+               ((uint32_t)block[j + 2u] << 8) |
+               ((uint32_t)block[j + 3u]);
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = vksync_rotr32(w[i - 15u], 7u) ^ vksync_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = vksync_rotr32(w[i - 2u], 17u) ^ vksync_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        uint32_t S1 = vksync_rotr32(e, 6u) ^ vksync_rotr32(e, 11u) ^ vksync_rotr32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = vksync_rotr32(a, 2u) ^ vksync_rotr32(a, 13u) ^ vksync_rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+static void vksync_sha256_init(vksync_sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+    ctx->total_len = 0u;
+    ctx->buffer_len = 0u;
+}
+
+static void vksync_sha256_update(vksync_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (data == NULL || len == 0u) {
+        return;
+    }
+    ctx->total_len += (uint64_t)len;
+    size_t off = 0u;
+    if (ctx->buffer_len > 0u) {
+        size_t need = 64u - ctx->buffer_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->buffer + ctx->buffer_len, data, take);
+        ctx->buffer_len += take;
+        off += take;
+        if (ctx->buffer_len == 64u) {
+            vksync_sha256_transform(ctx->state, ctx->buffer);
+            ctx->buffer_len = 0u;
+        }
+    }
+    while (off + 64u <= len) {
+        vksync_sha256_transform(ctx->state, data + off);
+        off += 64u;
+    }
+    if (off < len) {
+        ctx->buffer_len = len - off;
+        memcpy(ctx->buffer, data + off, ctx->buffer_len);
+    }
+}
+
+static void vksync_sha256_final(vksync_sha256_ctx_t *ctx, uint8_t out[KIRA_VKSYNC_SHA256_SIZE]) {
+    uint64_t bit_len = ctx->total_len * 8ULL;
+    ctx->buffer[ctx->buffer_len++] = 0x80u;
+    if (ctx->buffer_len > 56u) {
+        while (ctx->buffer_len < 64u) {
+            ctx->buffer[ctx->buffer_len++] = 0u;
+        }
+        vksync_sha256_transform(ctx->state, ctx->buffer);
+        ctx->buffer_len = 0u;
+    }
+    while (ctx->buffer_len < 56u) {
+        ctx->buffer[ctx->buffer_len++] = 0u;
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        ctx->buffer[56u + i] = (uint8_t)((bit_len >> ((7u - i) * 8u)) & 0xFFu);
+    }
+    vksync_sha256_transform(ctx->state, ctx->buffer);
+
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)((ctx->state[i] >> 24) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((ctx->state[i] >> 16) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((ctx->state[i] >> 8) & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(ctx->state[i] & 0xFFu);
+    }
+}
+
+static int vksync_ct_memcmp(const void *a, const void *b, size_t len) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        diff |= (uint8_t)(pa[i] ^ pb[i]);
+    }
+    return (diff == 0u) ? 0 : 1;
+}
+
+/* =========================================================================
+ * Internal Helpers & Intrusive Waiter Ring Operations
  * ========================================================================= */
 
 /*
@@ -28,6 +191,75 @@ static void copy_name(char dst[KIRA_VKSYNC_NAME_MAX], const char *src, const cha
     }
     memcpy(dst, text, len);
     dst[len] = '\0';
+}
+
+static void waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
+    if (sem->waiter_head == NULL) {
+        w->next = w;
+        w->prev = w;
+        sem->waiter_head = w;
+    } else {
+        kira_vksync_waiter_t *head = sem->waiter_head;
+        kira_vksync_waiter_t *tail = head->prev;
+        w->next = head;
+        w->prev = tail;
+        tail->next = w;
+        head->prev = w;
+    }
+}
+
+static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
+    if (sem->waiter_head == NULL || w->next == NULL || w->prev == NULL) {
+        return;
+    }
+    if (w->next == w) {
+        sem->waiter_head = NULL;
+    } else {
+        w->prev->next = w->next;
+        w->next->prev = w->prev;
+        if (sem->waiter_head == w) {
+            sem->waiter_head = w->next;
+        }
+    }
+    w->next = NULL;
+    w->prev = NULL;
+}
+
+static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
+    if (sem->waiter_head == NULL) {
+        return;
+    }
+    const bool poisoned = (sem->poison_status != KIRA_VKSYNC_OK);
+    kira_vksync_waiter_t *cur = sem->waiter_head;
+    size_t guard = 0u;
+    /* Bound iteration by a generous safety ceiling */
+    while (cur != NULL && sem->waiter_head != NULL && guard < 4096u) {
+        kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
+        bool wrapped = (next == sem->waiter_head);
+        uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
+
+        if (poisoned || obs_val >= cur->wait_value) {
+            waiter_ring_unlink(sem, cur);
+            cur->completed = true;
+            cur->result = poisoned ? (kira_vksync_status_t)sem->poison_status : KIRA_VKSYNC_OK;
+            if (cur->callback != NULL) {
+                cur->callback(cur, cur->result, obs_val, cur->user_ctx);
+            }
+            if (sem->waiter_head == NULL) {
+                break;
+            }
+            if (wrapped && cur == sem->waiter_head) {
+                break;
+            }
+            cur = sem->waiter_head;
+        } else {
+            if (wrapped || next == NULL) {
+                break;
+            }
+            cur = next;
+        }
+        guard++;
+    }
 }
 
 /*
@@ -97,6 +329,8 @@ const char *kira_vksync_status_str(kira_vksync_status_t status) {
         case KIRA_VKSYNC_ERR_CYCLE_DEADLOCK:   return "ERR_CYCLE_DEADLOCK";
         case KIRA_VKSYNC_ERR_UNSATISFIED_WAIT: return "ERR_UNSATISFIED_WAIT";
         case KIRA_VKSYNC_ERR_INVALID_STAGE:    return "ERR_INVALID_STAGE";
+        case KIRA_VKSYNC_ERR_POISONED:         return "ERR_POISONED";
+        case KIRA_VKSYNC_ERR_TIMEOUT:          return "ERR_TIMEOUT";
         default:                               return "ERR_UNKNOWN";
     }
 }
@@ -139,13 +373,6 @@ const char *kira_vksync_hazard_name(kira_vksync_hazard_t hazard) {
  * Part 1: Monotonic 64-bit Timeline Semaphore Pool
  * ========================================================================= */
 
-/*
- * Contract: kira_vksync_sem_pool_init
- *   requires:   pool may be NULL (no-op) or valid writable storage.
- *   ensures:    all slots cleared and active_count == 0 when pool != NULL.
- *   terminates: O(KIRA_VKSYNC_MAX_SEMAPHORES).
- *   effects:    zeroes *pool.
- */
 void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     if (pool == NULL) {
         return;
@@ -153,14 +380,6 @@ void kira_vksync_sem_pool_init(kira_vksync_sem_pool_t *pool) {
     memset(pool, 0, sizeof(*pool));
 }
 
-/*
- * Contract: kira_vksync_sem_create
- *   requires:   pool != NULL, out_sem_id != NULL.
- *   ensures:    allocates an inactive slot < KIRA_VKSYNC_MAX_SEMAPHORES or
- *               fails closed with ERR_INVALID_ARG / ERR_CAPACITY.
- *   terminates: bounded by KIRA_VKSYNC_MAX_SEMAPHORES.
- *   effects:    updates pool->slots[*out_sem_id], pool->active_count, *out_sem_id.
- */
 kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
                                             uint64_t initial_value,
                                             const char *name,
@@ -178,7 +397,10 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
             sem->active = true;
             sem->id = i;
             sem->value = initial_value;
+            sem->materialized_value = initial_value;
             sem->signal_count = 0u;
+            sem->poison_status = KIRA_VKSYNC_OK;
+            sem->waiter_head = NULL;
             copy_name(sem->name, name, "timeline_sem");
             pool->active_count++;
             *out_sem_id = i;
@@ -188,13 +410,6 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_ERR_CAPACITY;
 }
 
-/*
- * Contract: kira_vksync_sem_destroy
- *   requires:   pool != NULL, sem_id < KIRA_VKSYNC_MAX_SEMAPHORES and active.
- *   ensures:    slot is zeroed and active_count decremented, or fails closed.
- *   terminates: O(1).
- *   effects:    zeroes pool->slots[sem_id] and decrements pool->active_count.
- */
 kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
                                              uint32_t sem_id) {
     if (pool == NULL) {
@@ -203,21 +418,23 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
     if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
         return KIRA_VKSYNC_ERR_NOT_FOUND;
     }
-    memset(&pool->slots[sem_id], 0, sizeof(pool->slots[sem_id]));
+    kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    while (sem->waiter_head != NULL) {
+        kira_vksync_waiter_t *w = sem->waiter_head;
+        waiter_ring_unlink(sem, w);
+        w->completed = true;
+        w->result = KIRA_VKSYNC_ERR_NOT_FOUND;
+        if (w->callback != NULL) {
+            w->callback(w, KIRA_VKSYNC_ERR_NOT_FOUND, sem->value, w->user_ctx);
+        }
+    }
+    memset(sem, 0, sizeof(*sem));
     if (pool->active_count > 0u) {
         pool->active_count--;
     }
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_sem_signal
- *   requires:   pool != NULL, sem_id active, value > current sem->value.
- *   ensures:    strictly monotonic advance of sem->value; rejects regressions
- *               or duplicate values with ERR_NON_MONOTONIC.
- *   terminates: O(1).
- *   effects:    updates pool->slots[sem_id].value and signal_count on OK.
- */
 kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             uint64_t value) {
@@ -229,7 +446,35 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
     }
 
     kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    if (sem->poison_status != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
     /* VK_KHR_timeline_semaphore requires strictly monotonically increasing signals */
+    if (value <= sem->value) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+    }
+    sem->value = value;
+    sem->materialized_value = value;
+    if (sem->signal_count < UINT64_MAX) {
+        sem->signal_count++;
+    }
+    waiter_ring_dispatch(sem);
+    return KIRA_VKSYNC_OK;
+}
+
+kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool,
+                                                    uint32_t sem_id,
+                                                    uint64_t value) {
+    if (pool == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    if (sem->poison_status != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
     if (value <= sem->value) {
         return KIRA_VKSYNC_ERR_NON_MONOTONIC;
     }
@@ -237,16 +482,62 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
     if (sem->signal_count < UINT64_MAX) {
         sem->signal_count++;
     }
+    waiter_ring_dispatch(sem);
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_sem_query
- *   requires:   pool != NULL, out_value != NULL, sem_id active.
- *   ensures:    *out_value receives current timeline value, or fails closed.
- *   terminates: O(1).
- *   effects:    writes *out_value on OK.
- */
+kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
+                                                 uint32_t sem_id,
+                                                 uint64_t materialized_value) {
+    if (pool == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    if (sem->poison_status != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+    if (materialized_value > sem->value) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (materialized_value <= sem->materialized_value) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+    }
+    sem->materialized_value = materialized_value;
+    waiter_ring_dispatch(sem);
+    return KIRA_VKSYNC_OK;
+}
+
+kira_vksync_status_t kira_vksync_sem_poison(kira_vksync_sem_pool_t *pool,
+                                            uint32_t sem_id,
+                                            kira_vksync_status_t reason) {
+    if (pool == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    sem->poison_status = (reason != KIRA_VKSYNC_OK) ? (int32_t)reason : (int32_t)KIRA_VKSYNC_ERR_POISONED;
+    waiter_ring_dispatch(sem);
+    return KIRA_VKSYNC_OK;
+}
+
+kira_vksync_status_t kira_vksync_sem_query_poison(const kira_vksync_sem_pool_t *pool,
+                                                  uint32_t sem_id,
+                                                  int32_t *out_poison_status) {
+    if (pool == NULL || out_poison_status == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    *out_poison_status = pool->slots[sem_id].poison_status;
+    return KIRA_VKSYNC_OK;
+}
+
 kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
                                            uint32_t sem_id,
                                            uint64_t *out_value) {
@@ -260,34 +551,19 @@ kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_sem_is_signaled
- *   requires:   pool != NULL, sem_id < KIRA_VKSYNC_MAX_SEMAPHORES, slot active.
- *   ensures:    returns true iff slot is valid, active, and value >= wait_value;
- *               fails closed (returns false) on invalid pool or sem_id.
- *   terminates: O(1).
- *   effects:    none (pure).
- */
 bool kira_vksync_sem_is_signaled(const kira_vksync_sem_pool_t *pool,
                                  uint32_t sem_id,
                                  uint64_t wait_value) {
     if (pool == NULL || sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES) {
         return false;
     }
-    if (!pool->slots[sem_id].active) {
+    const kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    if (!sem->active || sem->poison_status != KIRA_VKSYNC_OK) {
         return false;
     }
-    return pool->slots[sem_id].value >= wait_value;
+    return sem->value >= wait_value;
 }
 
-/*
- * Contract: kira_vksync_sem_wait_all
- *   requires:   pool != NULL; if count > 0, sem_ids != NULL and wait_values != NULL.
- *   ensures:    returns true iff all count waits are satisfied; fails closed
- *               (false) on NULL args or any unsatisfied/invalid semaphore.
- *   terminates: bounded by count.
- *   effects:    none (pure).
- */
 bool kira_vksync_sem_wait_all(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
@@ -309,14 +585,6 @@ bool kira_vksync_sem_wait_all(const kira_vksync_sem_pool_t *pool,
     return true;
 }
 
-/*
- * Contract: kira_vksync_sem_wait_any
- *   requires:   pool != NULL, count > 0, sem_ids != NULL, wait_values != NULL.
- *   ensures:    returns true iff at least one wait is valid, active, and signaled;
- *               fails closed (false) on invalid arguments or zero waits.
- *   terminates: bounded by count.
- *   effects:    none (pure).
- */
 bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
@@ -332,16 +600,107 @@ bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
     return false;
 }
 
-/*
- * Contract: kira_vksync_drm_point_validate
- *   requires:   pool != NULL, pt != NULL, pool->active_count <= KIRA_VKSYNC_MAX_SEMAPHORES.
- *   ensures:    fail-closed DMA-BUF/DRM syncobj bounds & timeline validation:
- *               rejects zero syncobj_handle, unknown flags, WAIT_AVAIL on signal,
- *               out-of-range/inactive sem_id, non-zero binary point, zero
- *               timeline signal point, and non-monotonic timeline signals.
- *   terminates: O(1).
- *   effects:    none (pure).
- */
+kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
+                                              uint32_t sem_id,
+                                              uint64_t wait_value,
+                                              uint64_t deadline_ns,
+                                              bool wait_avail,
+                                              kira_vksync_wait_cb_t cb,
+                                              void *user_ctx,
+                                              kira_vksync_waiter_t *out_waiter) {
+    if (pool == NULL || out_waiter == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+
+    kira_vksync_sem_t *sem = &pool->slots[sem_id];
+    memset(out_waiter, 0, sizeof(*out_waiter));
+    out_waiter->sem_id = sem_id;
+    out_waiter->wait_value = wait_value;
+    out_waiter->deadline_ns = deadline_ns;
+    out_waiter->wait_avail = wait_avail;
+    out_waiter->callback = cb;
+    out_waiter->user_ctx = user_ctx;
+
+    uint64_t obs_val = wait_avail ? sem->materialized_value : sem->value;
+    if (sem->poison_status != KIRA_VKSYNC_OK) {
+        out_waiter->completed = true;
+        out_waiter->result = KIRA_VKSYNC_ERR_POISONED;
+        if (cb != NULL) {
+            cb(out_waiter, KIRA_VKSYNC_ERR_POISONED, obs_val, user_ctx);
+        }
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+
+    if (obs_val >= wait_value) {
+        out_waiter->completed = true;
+        out_waiter->result = KIRA_VKSYNC_OK;
+        if (cb != NULL) {
+            cb(out_waiter, KIRA_VKSYNC_OK, obs_val, user_ctx);
+        }
+        return KIRA_VKSYNC_OK;
+    }
+
+    waiter_ring_push(sem, out_waiter);
+    return KIRA_VKSYNC_OK;
+}
+
+kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
+                                                 kira_vksync_waiter_t *waiter) {
+    if (pool == NULL || waiter == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (waiter->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES ||
+        !pool->slots[waiter->sem_id].active) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    waiter_ring_unlink(&pool->slots[waiter->sem_id], waiter);
+    return KIRA_VKSYNC_OK;
+}
+
+uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
+                                        uint64_t now_ns) {
+    if (pool == NULL) {
+        return 0u;
+    }
+    uint32_t expired = 0u;
+    for (uint32_t i = 0u; i < KIRA_VKSYNC_MAX_SEMAPHORES; ++i) {
+        kira_vksync_sem_t *sem = &pool->slots[i];
+        if (!sem->active || sem->waiter_head == NULL) {
+            continue;
+        }
+        kira_vksync_waiter_t *cur = sem->waiter_head;
+        size_t guard = 0u;
+        while (cur != NULL && sem->waiter_head != NULL && guard < 4096u) {
+            kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
+            bool wrapped = (next == sem->waiter_head);
+            if (cur->deadline_ns > 0u && now_ns >= cur->deadline_ns) {
+                uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
+                waiter_ring_unlink(sem, cur);
+                cur->completed = true;
+                cur->result = KIRA_VKSYNC_ERR_TIMEOUT;
+                expired++;
+                if (cur->callback != NULL) {
+                    cur->callback(cur, KIRA_VKSYNC_ERR_TIMEOUT, obs_val, cur->user_ctx);
+                }
+                if (sem->waiter_head == NULL || wrapped) {
+                    break;
+                }
+                cur = sem->waiter_head;
+            } else {
+                if (wrapped || next == NULL) {
+                    break;
+                }
+                cur = next;
+            }
+            guard++;
+        }
+    }
+    return expired;
+}
+
 kira_vksync_status_t kira_vksync_drm_point_validate(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt) {
@@ -362,6 +721,9 @@ kira_vksync_status_t kira_vksync_drm_point_validate(
     }
     if (pt->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[pt->sem_id].active) {
         return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    if (pool->slots[pt->sem_id].poison_status != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_POISONED;
     }
 
     const bool is_binary = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_BINARY) != 0u;
@@ -385,17 +747,86 @@ kira_vksync_status_t kira_vksync_drm_point_validate(
     return KIRA_VKSYNC_OK;
 }
 
+bool kira_vksync_drm_point_is_ready(
+    const kira_vksync_sem_pool_t *pool,
+    const kira_vksync_drm_point_t *pt) {
+    if (kira_vksync_drm_point_validate(pool, pt) != KIRA_VKSYNC_OK) {
+        return false;
+    }
+    if (pt->is_signal) {
+        return true;
+    }
+    const kira_vksync_sem_t *sem = &pool->slots[pt->sem_id];
+    const bool wait_avail = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_WAIT_AVAIL) != 0u;
+    const uint64_t obs_val = wait_avail ? sem->materialized_value : sem->value;
+    return obs_val >= pt->point;
+}
+
 /* =========================================================================
- * Part 2: Render-Graph Construction API
+ * Part 2: HugePage-Backed Graph Arena & Render-Graph Construction API
  * ========================================================================= */
 
-/*
- * Contract: kira_vksync_graph_init
- *   requires:   graph may be NULL (no-op) or valid caller-provided storage.
- *   ensures:    zero-initializes *graph when graph != NULL.
- *   terminates: O(sizeof(*graph)).
- *   effects:    zeroes *graph.
- */
+kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(arena, 0, sizeof(*arena));
+    size_t alloc_sz = (sizeof(kira_vksync_graph_t) < KIRA_HUGEPAGE_SIZE)
+                          ? KIRA_HUGEPAGE_SIZE
+                          : sizeof(kira_vksync_graph_t);
+    kira_huge_buf_t buf = {0};
+    if (!kira_huge_alloc(alloc_sz, true, &buf)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    arena->arena_ptr = buf.ptr;
+    arena->mapped_len = buf.mapped_len;
+    arena->hugepage_hint = buf.hugepage_hint;
+    arena->tier = (uint32_t)kira_huge_select_tier(buf.mapped_len);
+    arena->graph = (kira_vksync_graph_t *)buf.ptr;
+    arena->magic = KIRA_VKSYNC_GRAPH_ARENA_MAGIC;
+    arena->flags = buf.hugepage_hint ? 1u : 0u;
+    return KIRA_VKSYNC_OK;
+}
+
+void kira_vksync_graph_arena_destroy(kira_vksync_graph_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_buf_t buf = {
+        arena->arena_ptr,
+        arena->mapped_len,
+        arena->hugepage_hint
+    };
+    kira_huge_free(&buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+void kira_vksync_graph_arena_reset(kira_vksync_graph_arena_t *arena) {
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_GRAPH_ARENA_MAGIC ||
+        arena->graph == NULL) {
+        return;
+    }
+    memset(arena->graph, 0, sizeof(*arena->graph));
+}
+
+kira_vksync_graph_t *kira_vksync_graph_arena_ptr(const kira_vksync_graph_arena_t *arena) {
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_GRAPH_ARENA_MAGIC) {
+        return NULL;
+    }
+    return arena->graph;
+}
+
+kira_vksync_status_t kira_vksync_graph_arena_compile(
+    const kira_vksync_graph_arena_t *arena,
+    kira_vksync_sem_pool_t *sem_pool,
+    kira_vksync_schedule_t *out_schedule) {
+    const kira_vksync_graph_t *g = kira_vksync_graph_arena_ptr(arena);
+    if (g == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    return kira_vksync_graph_compile(g, sem_pool, out_schedule);
+}
+
 void kira_vksync_graph_init(kira_vksync_graph_t *graph) {
     if (graph == NULL) {
         return;
@@ -403,13 +834,6 @@ void kira_vksync_graph_init(kira_vksync_graph_t *graph) {
     memset(graph, 0, sizeof(*graph));
 }
 
-/*
- * Contract: kira_vksync_graph_add_resource
- *   requires:   graph != NULL, out_res_id != NULL, valid type/queue/layout.
- *   ensures:    registers resource within KIRA_VKSYNC_MAX_RESOURCES or fails closed.
- *   terminates: O(1).
- *   effects:    appends to graph->resources and writes *out_res_id on OK.
- */
 kira_vksync_status_t kira_vksync_graph_add_resource(
     kira_vksync_graph_t *graph,
     const char *name,
@@ -448,13 +872,6 @@ kira_vksync_status_t kira_vksync_graph_add_resource(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_add_pass
- *   requires:   graph != NULL, out_pass_id != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT.
- *   ensures:    registers pass within KIRA_VKSYNC_MAX_PASSES or fails closed.
- *   terminates: O(1).
- *   effects:    appends to graph->passes and writes *out_pass_id on OK.
- */
 kira_vksync_status_t kira_vksync_graph_add_pass(
     kira_vksync_graph_t *graph,
     const char *name,
@@ -481,13 +898,6 @@ kira_vksync_status_t kira_vksync_graph_add_pass(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_pass_use_resource
- *   requires:   graph != NULL, valid pass_id and resource_id, valid usage/stage/layout.
- *   ensures:    appends resource usage to pass or fails closed on invalid stage/bounds.
- *   terminates: O(1).
- *   effects:    updates graph->passes[pass_id].uses.
- */
 kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -533,13 +943,6 @@ kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_add_dependency
- *   requires:   graph != NULL, src_pass_id < pass_count, dst_pass_id < pass_count.
- *   ensures:    records explicit pass dependency or fails closed on bounds/capacity.
- *   terminates: O(1).
- *   effects:    appends to graph->explicit_deps.
- */
 kira_vksync_status_t kira_vksync_graph_add_dependency(
     kira_vksync_graph_t *graph,
     uint32_t src_pass_id,
@@ -559,13 +962,6 @@ kira_vksync_status_t kira_vksync_graph_add_dependency(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_pass_wait_sem
- *   requires:   graph != NULL, sem_id != KIRA_VKSYNC_INVALID_ID, valid pass_id/stage.
- *   ensures:    records timeline semaphore wait op or fails closed.
- *   terminates: O(1).
- *   effects:    appends to graph->passes[pass_id].waits.
- */
 kira_vksync_status_t kira_vksync_graph_pass_wait_sem(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -594,13 +990,6 @@ kira_vksync_status_t kira_vksync_graph_pass_wait_sem(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_pass_signal_sem
- *   requires:   graph != NULL, sem_id != KIRA_VKSYNC_INVALID_ID, valid pass_id/stage.
- *   ensures:    records timeline semaphore signal op or fails closed.
- *   terminates: O(1).
- *   effects:    appends to graph->passes[pass_id].signals.
- */
 kira_vksync_status_t kira_vksync_graph_pass_signal_sem(
     kira_vksync_graph_t *graph,
     uint32_t pass_id,
@@ -631,7 +1020,8 @@ kira_vksync_status_t kira_vksync_graph_pass_signal_sem(
 
 /* =========================================================================
  * Part 3: Render-Graph Compiler (Hazard Analysis, Cycle Detection,
- *         Topological Sort, Minimal Barrier Coalescing & Cross-Queue Sync)
+ *         Topological Sort, Minimal Barrier Coalescing, Split Barriers,
+ *         Cross-Queue Sync & Schedule SHA-256 Digest)
  * ========================================================================= */
 
 typedef struct {
@@ -651,13 +1041,6 @@ typedef struct {
     kira_vksync_layout_t reader_layouts[KIRA_VKSYNC_MAX_PASSES];
 } res_tracker_t;
 
-/*
- * Contract: hazard_priority
- *   requires:   none.
- *   ensures:    returns deterministic priority rank in [0, 4].
- *   terminates: O(1).
- *   effects:    none (pure).
- */
 static int hazard_priority(kira_vksync_hazard_t h) {
     switch (h) {
         case KIRA_VKSYNC_HAZARD_RAW:    return 4;
@@ -668,13 +1051,6 @@ static int hazard_priority(kira_vksync_hazard_t h) {
     }
 }
 
-/*
- * Contract: emit_or_coalesce_barrier
- *   requires:   sched != NULL, cand != NULL, sched->barrier_count <= KIRA_VKSYNC_MAX_BARRIERS.
- *   ensures:    coalesces matching barrier or appends within KIRA_VKSYNC_MAX_BARRIERS.
- *   terminates: bounded by KIRA_VKSYNC_MAX_BARRIERS.
- *   effects:    updates sched->barriers, sched->barrier_count, or sched->coalesced_count.
- */
 static kira_vksync_status_t emit_or_coalesce_barrier(
     kira_vksync_schedule_t *sched,
     const kira_vksync_barrier2_t *cand) {
@@ -684,10 +1060,6 @@ static kira_vksync_status_t emit_or_coalesce_barrier(
     if (sched->barrier_count > KIRA_VKSYNC_MAX_BARRIERS) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    /*
-     * Coalesce barriers targeting the same (dst_pass, resource_id, layouts, queues)
-     * by OR-ing stage and access bitmasks to keep emitted sync2 barriers minimal.
-     */
     for (uint32_t i = 0; i < sched->barrier_count; ++i) {
         kira_vksync_barrier2_t *b = &sched->barriers[i];
         if (b->dst_pass == cand->dst_pass &&
@@ -711,17 +1083,13 @@ static kira_vksync_status_t emit_or_coalesce_barrier(
     if (sched->barrier_count >= KIRA_VKSYNC_MAX_BARRIERS) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    sched->barriers[sched->barrier_count++] = *cand;
+    sched->barriers[sched->barrier_count] = *cand;
+    sched->barriers[sched->barrier_count].is_split_barrier = false;
+    sched->barriers[sched->barrier_count].split_event_id = KIRA_VKSYNC_INVALID_ID;
+    sched->barrier_count++;
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: add_edge
- *   requires:   adj, edge_src_stage, edge_dst_stage != NULL; src, dst < KIRA_VKSYNC_MAX_PASSES.
- *   ensures:    records directed edge src -> dst and accumulates stage masks; ignores OOB.
- *   terminates: O(1).
- *   effects:    updates adj[src][dst], edge_src_stage[src][dst], edge_dst_stage[src][dst].
- */
 static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
                      kira_vksync_stage2_t edge_src_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
                      kira_vksync_stage2_t edge_dst_stage[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
@@ -737,16 +1105,6 @@ static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
     edge_dst_stage[src][dst] |= dst_stage;
 }
 
-/*
- * Contract: kahn_topo_sort
- *   requires:   n <= KIRA_VKSYNC_MAX_PASSES; adj, out_order, out_rank,
- *               out_cycle_passes, out_cycle_count != NULL.
- *   ensures:    produces valid topological permutation in out_order[0..n-1] and
- *               ranks in out_rank[0..n-1], or fails closed with ERR_CYCLE_DEADLOCK
- *               populating out_cycle_passes[0..*out_cycle_count-1].
- *   terminates: O(n^2) bounded by KIRA_VKSYNC_MAX_PASSES^2.
- *   effects:    writes out_order, out_rank, out_cycle_passes, *out_cycle_count.
- */
 static kira_vksync_status_t kahn_topo_sort(
     uint32_t n,
     bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
@@ -787,7 +1145,6 @@ static kira_vksync_status_t kahn_topo_sort(
         }
 
         if (next_pass == KIRA_VKSYNC_INVALID_ID) {
-            /* Cycle deadlock detected: record all blocked/cyclic passes */
             *out_cycle_count = 0u;
             for (uint32_t p = 0; p < n; ++p) {
                 if (!visited[p]) {
@@ -811,15 +1168,73 @@ static kira_vksync_status_t kahn_topo_sort(
     return KIRA_VKSYNC_OK;
 }
 
-/*
- * Contract: kira_vksync_graph_compile
- *   requires:   graph != NULL, out_schedule != NULL; sem_pool optional (NULL allowed).
- *   ensures:    fail-closed validation of all pass stages, resource bounds,
- *               timeline semaphore waits/monotonicity, and DAG acyclicity;
- *               allocates large compile workspace via kira_huge_alloc (< 64 KiB stack).
- *   terminates: bounded by KIRA_VKSYNC_MAX_PASSES^2 and KIRA_VKSYNC_MAX_BARRIERS.
- *   effects:    writes *out_schedule; may create cross-queue semaphores in *sem_pool.
- */
+static void vksync_compute_schedule_sha256(
+    const kira_vksync_schedule_t *sched,
+    uint8_t out_digest[KIRA_VKSYNC_SHA256_SIZE]) {
+    static const uint8_t domain_tag[20] = "KIRA-VKSYNC-SCHED-V1";
+    vksync_sha256_ctx_t ctx;
+    vksync_sha256_init(&ctx);
+    vksync_sha256_update(&ctx, domain_tag, sizeof(domain_tag));
+
+    uint8_t hdr_buf[24];
+    vksync_write_le32(hdr_buf + 0u, sched->ordered_count);
+    vksync_write_le32(hdr_buf + 4u, sched->barrier_count);
+    vksync_write_le32(hdr_buf + 8u, sched->queue_sync_count);
+    vksync_write_le32(hdr_buf + 12u, sched->raw_count);
+    vksync_write_le32(hdr_buf + 16u, sched->war_count);
+    vksync_write_le32(hdr_buf + 20u, sched->split_barrier_count);
+    vksync_sha256_update(&ctx, hdr_buf, sizeof(hdr_buf));
+
+    for (uint32_t i = 0u; i < sched->ordered_count && i < KIRA_VKSYNC_MAX_PASSES; ++i) {
+        uint8_t pbuf[4];
+        vksync_write_le32(pbuf, sched->ordered_passes[i]);
+        vksync_sha256_update(&ctx, pbuf, sizeof(pbuf));
+    }
+
+    for (uint32_t i = 0u; i < sched->barrier_count && i < KIRA_VKSYNC_MAX_BARRIERS; ++i) {
+        const kira_vksync_barrier2_t *b = &sched->barriers[i];
+        uint8_t bbuf[64];
+        vksync_write_le32(bbuf + 0u, b->src_pass);
+        vksync_write_le32(bbuf + 4u, b->dst_pass);
+        vksync_write_le32(bbuf + 8u, b->resource_id);
+        vksync_write_le32(bbuf + 12u, (uint32_t)b->hazard);
+        vksync_write_le64(bbuf + 16u, b->src_stage_mask);
+        vksync_write_le64(bbuf + 24u, b->src_access_mask);
+        vksync_write_le64(bbuf + 32u, b->dst_stage_mask);
+        vksync_write_le64(bbuf + 40u, b->dst_access_mask);
+        vksync_write_le32(bbuf + 48u, (uint32_t)b->old_layout);
+        vksync_write_le32(bbuf + 52u, (uint32_t)b->new_layout);
+        vksync_write_le32(bbuf + 56u, b->is_split_barrier ? 1u : 0u);
+        vksync_write_le32(bbuf + 60u, b->split_event_id);
+        vksync_sha256_update(&ctx, bbuf, sizeof(bbuf));
+    }
+
+    for (uint32_t i = 0u; i < sched->queue_sync_count && i < KIRA_VKSYNC_MAX_SEM_TRANSFERS; ++i) {
+        const kira_vksync_queue_sync_t *qs = &sched->queue_syncs[i];
+        uint8_t qbuf[40];
+        vksync_write_le32(qbuf + 0u, qs->src_pass);
+        vksync_write_le32(qbuf + 4u, qs->dst_pass);
+        vksync_write_le32(qbuf + 8u, (uint32_t)qs->src_queue);
+        vksync_write_le32(qbuf + 12u, (uint32_t)qs->dst_queue);
+        vksync_write_le32(qbuf + 16u, qs->sem_id);
+        vksync_write_le32(qbuf + 20u, 0u);
+        vksync_write_le64(qbuf + 24u, qs->signal_value);
+        vksync_write_le64(qbuf + 32u, qs->src_stage_mask ^ qs->dst_stage_mask);
+        vksync_sha256_update(&ctx, qbuf, sizeof(qbuf));
+    }
+
+    vksync_sha256_final(&ctx, out_digest);
+}
+
+bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule) {
+    if (schedule == NULL) {
+        return false;
+    }
+    uint8_t expected[KIRA_VKSYNC_SHA256_SIZE];
+    vksync_compute_schedule_sha256(schedule, expected);
+    return vksync_ct_memcmp(expected, schedule->schedule_sha256, KIRA_VKSYNC_SHA256_SIZE) == 0;
+}
+
 kira_vksync_status_t kira_vksync_graph_compile(
     const kira_vksync_graph_t *graph,
     kira_vksync_sem_pool_t *sem_pool,
@@ -906,6 +1321,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
     }
 
     if (n == 0u) {
+        vksync_compute_schedule_sha256(out_schedule, out_schedule->schedule_sha256);
         return KIRA_VKSYNC_OK;
     }
 
@@ -933,13 +1349,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
     #define sim_sems (ws->sim_sems)
     kira_vksync_status_t ws_ret_st = KIRA_VKSYNC_OK;
 
-    /*
-     * Phase 1: Explicit pass-to-pass dependencies.
-     * Collect explicit & semaphore ordering constraints BEFORE resource hazard
-     * tracking so reverse-registered DAGs (e.g. explicit pass[1] -> pass[0]
-     * touching the same resource) orient hazard edges along the declared DAG
-     * order rather than raw registration index order.
-     */
+    /* Phase 1: Explicit pass-to-pass dependencies */
     for (uint32_t i = 0; i < graph->explicit_dep_count; ++i) {
         const uint32_t src = graph->explicit_deps[i].src_pass;
         const uint32_t dst = graph->explicit_deps[i].dst_pass;
@@ -957,6 +1367,14 @@ kira_vksync_status_t kira_vksync_graph_compile(
 
             bool already_signaled = false;
             if (sem_pool != NULL) {
+                int32_t p_status = KIRA_VKSYNC_OK;
+                kira_vksync_status_t pst = kira_vksync_sem_query_poison(sem_pool, w->sem_id, &p_status);
+                if (pst != KIRA_VKSYNC_OK) {
+                    { ws_ret_st = pst; goto compile_out; }
+                }
+                if (p_status != KIRA_VKSYNC_OK) {
+                    { ws_ret_st = KIRA_VKSYNC_ERR_POISONED; goto compile_out; }
+                }
                 uint64_t cur_val = 0u;
                 kira_vksync_status_t qst = kira_vksync_sem_query(sem_pool, w->sem_id, &cur_val);
                 if (qst != KIRA_VKSYNC_OK) {
@@ -971,7 +1389,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                 continue;
             }
 
-            /* Find earliest producer pass signaling sem_id to >= w->value */
             uint32_t best_src = KIRA_VKSYNC_INVALID_ID;
             uint64_t best_val = UINT64_MAX;
             kira_vksync_stage2_t best_src_stage = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
@@ -999,12 +1416,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
         }
     }
 
-    /*
-     * Phase 3: Preliminary Kahn's topological sort over explicit & semaphore
-     * dependencies. Detects genuine explicit/semaphore cycles immediately and
-     * establishes a dependency-respecting evaluation order (breaking ties by
-     * lowest pass index) for resource hazard tracking.
-     */
+    /* Phase 3: Preliminary Kahn's topological sort */
     uint32_t eval_order[KIRA_VKSYNC_MAX_PASSES];
     uint32_t eval_rank[KIRA_VKSYNC_MAX_PASSES];
     kira_vksync_status_t pre_st = kahn_topo_sort(
@@ -1014,13 +1426,12 @@ kira_vksync_status_t kira_vksync_graph_compile(
         { ws_ret_st = pre_st; goto compile_out; }
     }
 
-    /* Initialize per-resource hazard trackers (zeroed in ws) */
     for (uint32_t r = 0; r < graph->resource_count; ++r) {
         trackers[r].current_layout = graph->resources[r].initial_layout;
         trackers[r].current_queue = graph->resources[r].initial_queue;
     }
 
-    /* Phase 4: Resource hazard tracking (RAW, WAR, WAW, layout transitions) in eval_order */
+    /* Phase 4: Resource hazard tracking (RAW, WAR, WAW, layout transitions) */
     for (uint32_t ord = 0; ord < n; ++ord) {
         const uint32_t p = eval_order[ord];
         const kira_vksync_pass_t *pass = &graph->passes[p];
@@ -1036,7 +1447,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
             const bool is_image = (res->type == KIRA_VKSYNC_RES_IMAGE);
 
             if (is_read && !is_write) {
-                /* Pure read */
                 if (tr->has_writer && tr->last_writer_pass != p) {
                     const kira_vksync_queue_t src_q = graph->passes[tr->last_writer_pass].queue;
                     add_edge(adj, edge_src_stage, edge_dst_stage,
@@ -1097,7 +1507,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         }
                         tr->reader_count = 0u;
                     } else {
-                        /* Initial layout transition before first read */
                         kira_vksync_barrier2_t b;
                         memset(&b, 0, sizeof(b));
                         b.src_pass = KIRA_VKSYNC_INVALID_ID;
@@ -1120,9 +1529,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         }
                     }
                 }
-                /* Else: RAR with identical layout -> zero barriers emitted! */
 
-                /* Record this pass as an active reader (fail-closed on capacity) */
                 if (tr->reader_count >= KIRA_VKSYNC_MAX_PASSES) {
                     { ws_ret_st = KIRA_VKSYNC_ERR_CAPACITY; goto compile_out; }
                 }
@@ -1137,9 +1544,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
                 tr->current_layout = use->layout;
                 tr->current_queue = pass->queue;
             } else if (is_write) {
-                /* Write or Read-Write */
                 if (tr->reader_count > 0u) {
-                    /* WAR against all active readers since the last write */
                     for (uint32_t ri = 0; ri < tr->reader_count; ++ri) {
                         uint32_t rp = tr->reader_passes[ri];
                         if (rp == p) {
@@ -1159,12 +1564,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         b.resource_id = use->resource_id;
                         b.hazard = KIRA_VKSYNC_HAZARD_WAR;
                         b.src_stage_mask = tr->reader_stages[ri];
-                        /*
-                         * Minimal Vulkan sync2 WAR optimization:
-                         * Pure WAR on same layout/queue needs execution dependency only
-                         * (src_access = NONE, dst_access = NONE unless also reading or
-                         * transitioning layout).
-                         */
                         b.src_access_mask = KIRA_VKSYNC_ACCESS2_NONE;
                         b.dst_stage_mask = use->stage_mask;
                         b.dst_access_mask = (layout_changed || queue_changed || is_read)
@@ -1182,7 +1581,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         }
                     }
                 } else if (tr->has_writer && tr->last_writer_pass != p) {
-                    /* WAW (and RAW if READ_WRITE) against last writer */
                     const kira_vksync_queue_t src_q = graph->passes[tr->last_writer_pass].queue;
                     add_edge(adj, edge_src_stage, edge_dst_stage,
                              tr->last_writer_pass, p,
@@ -1213,7 +1611,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         { ws_ret_st = st; goto compile_out; }
                     }
                 } else if (is_image && tr->current_layout != use->layout) {
-                    /* Initial layout transition before first write */
                     kira_vksync_barrier2_t b;
                     memset(&b, 0, sizeof(b));
                     b.src_pass = KIRA_VKSYNC_INVALID_ID;
@@ -1236,7 +1633,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
                     }
                 }
 
-                /* Update writer state & clear previous readers */
                 tr->has_writer = true;
                 tr->last_writer_pass = p;
                 tr->last_writer_stage = use->stage_mask;
@@ -1258,7 +1654,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
     }
     out_schedule->ordered_count = n;
 
-    /* Phase 5: Sort emitted barriers by topological execution rank of dst_pass */
+    /* Sort emitted barriers by topological execution rank of dst_pass */
     for (uint32_t i = 1u; i < out_schedule->barrier_count; ++i) {
         kira_vksync_barrier2_t key = out_schedule->barriers[i];
         uint32_t key_rank = topo_rank[key.dst_pass];
@@ -1270,14 +1666,21 @@ kira_vksync_status_t kira_vksync_graph_compile(
         out_schedule->barriers[j] = key;
     }
 
-    /*
-     * Phase 5b: Verify strict monotonic progression of all explicit timeline
-     * semaphore signals in topological execution order (catches regressions,
-     * duplicate signals, and signals against UINT64_MAX-saturated semaphores
-     * at compile time before mutating sem_pool).
-     */
+    /* Synthesize split barriers (SetEvent2/WaitEvents2) for non-adjacent same-queue deps */
+    for (uint32_t i = 0u; i < out_schedule->barrier_count; ++i) {
+        kira_vksync_barrier2_t *b = &out_schedule->barriers[i];
+        if (b->src_pass != KIRA_VKSYNC_INVALID_ID &&
+            b->src_pass < n &&
+            b->dst_pass < n &&
+            !b->is_queue_transfer &&
+            topo_rank[b->dst_pass] > topo_rank[b->src_pass] + 1u) {
+            b->is_split_barrier = true;
+            b->split_event_id = out_schedule->split_barrier_count++;
+        }
+    }
+
+    /* Phase 5b: Verify strict monotonic progression of explicit semaphore signals */
     {
-        /* sim_sems backed by heap/hugepage workspace */
         uint32_t sim_sem_count = 0u;
 
         for (uint32_t idx = 0; idx < n; ++idx) {
@@ -1300,6 +1703,15 @@ kira_vksync_status_t kira_vksync_graph_compile(
                         { ws_ret_st = KIRA_VKSYNC_ERR_CAPACITY; goto compile_out; }
                     }
                     if (sem_pool != NULL) {
+                        int32_t p_status = KIRA_VKSYNC_OK;
+                        kira_vksync_status_t pst =
+                            kira_vksync_sem_query_poison(sem_pool, sig->sem_id, &p_status);
+                        if (pst != KIRA_VKSYNC_OK) {
+                            { ws_ret_st = pst; goto compile_out; }
+                        }
+                        if (p_status != KIRA_VKSYNC_OK) {
+                            { ws_ret_st = KIRA_VKSYNC_ERR_POISONED; goto compile_out; }
+                        }
                         uint64_t cur_val = 0u;
                         kira_vksync_status_t qst =
                             kira_vksync_sem_query(sem_pool, sig->sem_id, &cur_val);
@@ -1323,12 +1735,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
         }
     }
 
-    /*
-     * Phase 6: Synthesize minimal cross-queue timeline semaphore syncs.
-     * Each queue gets at most one timeline semaphore; each pass with outgoing
-     * cross-queue edges advances its queue's timeline counter by 1, and each
-     * consumer waits on the maximum required timeline value from each source queue.
-     */
+    /* Phase 6: Synthesize minimal cross-queue timeline semaphore syncs */
     uint64_t queue_timeline[KIRA_VKSYNC_QUEUE_COUNT] = { 0u, 0u, 0u };
     uint64_t pass_signal_val[KIRA_VKSYNC_MAX_PASSES];
     memset(pass_signal_val, 0, sizeof(pass_signal_val));
@@ -1370,7 +1777,6 @@ kira_vksync_status_t kira_vksync_graph_compile(
         const uint32_t dst = out_schedule->ordered_passes[idx];
         const kira_vksync_queue_t dst_q = graph->passes[dst].queue;
 
-        /* For each foreign source queue, pick only the highest timeline value needed */
         for (uint32_t sq = 0; sq < KIRA_VKSYNC_QUEUE_COUNT; ++sq) {
             if ((kira_vksync_queue_t)sq == dst_q) {
                 continue;
@@ -1409,6 +1815,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
         }
     }
 
+    vksync_compute_schedule_sha256(out_schedule, out_schedule->schedule_sha256);
     { ws_ret_st = KIRA_VKSYNC_OK; goto compile_out; }
 compile_out:
     #undef adj
@@ -1420,14 +1827,6 @@ compile_out:
     return ws_ret_st;
 }
 
-/*
- * Contract: kira_vksync_schedule_execute
- *   requires:   graph != NULL, schedule != NULL, sem_pool != NULL.
- *   ensures:    fail-closed execution: validates schedule bounds, unique pass
- *               ordering, wait satisfaction, and strictly monotonic signal updates.
- *   terminates: bounded by ordered_count * (MAX_SEM_OPS_PER_PASS + MAX_SEM_TRANSFERS).
- *   effects:    advances timeline semaphores in *sem_pool monotonically.
- */
 kira_vksync_status_t kira_vksync_schedule_execute(
     const kira_vksync_graph_t *graph,
     const kira_vksync_schedule_t *schedule,
@@ -1471,25 +1870,32 @@ kira_vksync_status_t kira_vksync_schedule_execute(
             return KIRA_VKSYNC_ERR_CAPACITY;
         }
 
-        /* 1. Verify all explicit timeline semaphore waits are satisfied */
         for (uint32_t wi = 0; wi < pass->wait_count; ++wi) {
             const kira_vksync_sem_op_t *w = &pass->waits[wi];
+            int32_t p_status = KIRA_VKSYNC_OK;
+            if (kira_vksync_sem_query_poison(sem_pool, w->sem_id, &p_status) == KIRA_VKSYNC_OK &&
+                p_status != KIRA_VKSYNC_OK) {
+                return KIRA_VKSYNC_ERR_POISONED;
+            }
             if (!kira_vksync_sem_is_signaled(sem_pool, w->sem_id, w->value)) {
                 return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
             }
         }
 
-        /* 2. Verify all synthesized cross-queue timeline waits are satisfied */
         for (uint32_t qi = 0; qi < schedule->queue_sync_count; ++qi) {
             const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];
             if (qs->dst_pass == p) {
+                int32_t p_status = KIRA_VKSYNC_OK;
+                if (kira_vksync_sem_query_poison(sem_pool, qs->sem_id, &p_status) == KIRA_VKSYNC_OK &&
+                    p_status != KIRA_VKSYNC_OK) {
+                    return KIRA_VKSYNC_ERR_POISONED;
+                }
                 if (!kira_vksync_sem_is_signaled(sem_pool, qs->sem_id, qs->signal_value)) {
                     return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
                 }
             }
         }
 
-        /* 3. Signal explicit pass output semaphores monotonically */
         for (uint32_t si = 0; si < pass->signal_count; ++si) {
             const kira_vksync_sem_op_t *s = &pass->signals[si];
             kira_vksync_status_t st = kira_vksync_sem_signal(sem_pool, s->sem_id, s->value);
@@ -1498,7 +1904,6 @@ kira_vksync_status_t kira_vksync_schedule_execute(
             }
         }
 
-        /* 4. Signal synthesized cross-queue semaphore for this pass (once per pass) */
         bool signaled_queue_sem = false;
         for (uint32_t qi = 0; qi < schedule->queue_sync_count; ++qi) {
             const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];
@@ -1511,6 +1916,122 @@ kira_vksync_status_t kira_vksync_schedule_execute(
                 signaled_queue_sem = true;
             }
         }
+    }
+
+    return KIRA_VKSYNC_OK;
+}
+
+/* =========================================================================
+ * Built-in Layer-3 Selftest
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t calls;
+    kira_vksync_status_t last_status;
+    uint64_t last_val;
+} vksync_selftest_cb_ctx_t;
+
+static void vksync_selftest_wait_cb(kira_vksync_waiter_t *waiter,
+                                    kira_vksync_status_t status,
+                                    uint64_t current_value,
+                                    void *user_ctx) {
+    (void)waiter;
+    vksync_selftest_cb_ctx_t *ctx = (vksync_selftest_cb_ctx_t *)user_ctx;
+    if (ctx != NULL) {
+        ctx->calls++;
+        ctx->last_status = status;
+        ctx->last_val = current_value;
+    }
+}
+
+kira_vksync_status_t kira_vksync_selftest_layer3(void) {
+    kira_vksync_sem_pool_t pool;
+    kira_vksync_sem_pool_init(&pool);
+
+    uint32_t sem_id = KIRA_VKSYNC_INVALID_ID;
+    if (kira_vksync_sem_create(&pool, 0u, "sync_test", &sem_id) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    /* 1. Pending vs materialized_value (WAIT_AVAIL) + intrusive waiter ring */
+    vksync_selftest_cb_ctx_t cb_avail = { 0u, KIRA_VKSYNC_OK, 0u };
+    vksync_selftest_cb_ctx_t cb_timeout = { 0u, KIRA_VKSYNC_OK, 0u };
+    kira_vksync_waiter_t w_avail;
+    kira_vksync_waiter_t w_timeout;
+
+    if (kira_vksync_sem_wait_arm(&pool, sem_id, 5u, 0u, true,
+                                 vksync_selftest_wait_cb, &cb_avail, &w_avail) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (kira_vksync_sem_wait_arm(&pool, sem_id, 99u, 1000u, false,
+                                 vksync_selftest_wait_cb, &cb_timeout, &w_timeout) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    if (kira_vksync_sem_submit_pending(&pool, sem_id, 5u) != KIRA_VKSYNC_OK ||
+        cb_avail.calls != 0u) {
+        return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+    }
+    if (kira_vksync_sem_materialize(&pool, sem_id, 5u) != KIRA_VKSYNC_OK ||
+        cb_avail.calls != 1u || cb_avail.last_status != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+    }
+    if (kira_vksync_sem_poll_deadlines(&pool, 1000u) != 1u ||
+        cb_timeout.calls != 1u || cb_timeout.last_status != KIRA_VKSYNC_ERR_TIMEOUT) {
+        return KIRA_VKSYNC_ERR_TIMEOUT;
+    }
+
+    /* 2. Poison propagation */
+    uint32_t poison_sem = KIRA_VKSYNC_INVALID_ID;
+    if (kira_vksync_sem_create(&pool, 1u, "poison_test", &poison_sem) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    vksync_selftest_cb_ctx_t cb_poison = { 0u, KIRA_VKSYNC_OK, 0u };
+    kira_vksync_waiter_t w_poison;
+    if (kira_vksync_sem_wait_arm(&pool, poison_sem, 10u, 0u, false,
+                                 vksync_selftest_wait_cb, &cb_poison, &w_poison) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (kira_vksync_sem_poison(&pool, poison_sem, KIRA_VKSYNC_ERR_POISONED) != KIRA_VKSYNC_OK ||
+        cb_poison.calls != 1u || cb_poison.last_status != KIRA_VKSYNC_ERR_POISONED ||
+        kira_vksync_sem_signal(&pool, poison_sem, 2u) != KIRA_VKSYNC_ERR_POISONED) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+
+    /* 3. HugePage Graph Arena (<= 64 B handle), split barriers, schedule_sha256[32] */
+    kira_vksync_graph_arena_t arena;
+    if (kira_vksync_graph_arena_create(&arena) != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    kira_vksync_graph_t *g = kira_vksync_graph_arena_ptr(&arena);
+    uint32_t r_buf = 0u, p0 = 0u, p1 = 0u, p2 = 0u;
+    if (kira_vksync_graph_add_resource(g, "buf", KIRA_VKSYNC_RES_BUFFER,
+                                       KIRA_VKSYNC_LAYOUT_UNDEFINED,
+                                       KIRA_VKSYNC_QUEUE_GRAPHICS, &r_buf) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_add_pass(g, "p0", KIRA_VKSYNC_QUEUE_GRAPHICS, &p0) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_add_pass(g, "p1", KIRA_VKSYNC_QUEUE_GRAPHICS, &p1) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_add_pass(g, "p2", KIRA_VKSYNC_QUEUE_GRAPHICS, &p2) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_pass_use_resource(g, p0, r_buf, KIRA_VKSYNC_USAGE_WRITE,
+                                            KIRA_VKSYNC_STAGE2_VERTEX_SHADER,
+                                            KIRA_VKSYNC_ACCESS2_SHADER_WRITE,
+                                            KIRA_VKSYNC_LAYOUT_UNDEFINED) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_pass_use_resource(g, p2, r_buf, KIRA_VKSYNC_USAGE_READ,
+                                            KIRA_VKSYNC_STAGE2_FRAGMENT_SHADER,
+                                            KIRA_VKSYNC_ACCESS2_SHADER_READ,
+                                            KIRA_VKSYNC_LAYOUT_UNDEFINED) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_add_dependency(g, p0, p1) != KIRA_VKSYNC_OK ||
+        kira_vksync_graph_add_dependency(g, p1, p2) != KIRA_VKSYNC_OK) {
+        kira_vksync_graph_arena_destroy(&arena);
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    kira_vksync_schedule_t sched;
+    kira_vksync_status_t cst = kira_vksync_graph_arena_compile(&arena, NULL, &sched);
+    kira_vksync_graph_arena_destroy(&arena);
+    if (cst != KIRA_VKSYNC_OK ||
+        sched.split_barrier_count == 0u ||
+        !kira_vksync_schedule_verify_digest(&sched)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
     return KIRA_VKSYNC_OK;

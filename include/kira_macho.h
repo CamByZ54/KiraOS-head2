@@ -6,15 +6,10 @@
 #include <stdint.h>
 
 /*
- * KiraOS v1.8.0 Mach-O 64-bit & Universal Fat Binary Inspector
- * Pure C11, 100% self-contained, zero external libraries.
- *
- * Parses Mach-O 64-bit binaries (0xFEEDFACF, little-endian and big-endian) and
- * Universal Fat binaries (0xCAFEBABE / 0xCAFEBABF) with strict bounds and
- * integer-overflow checking: validates headers, CPU architectures (x86_64,
- * ARM64, etc.), file types (MH_EXECUTE, MH_DYLIB, etc.), and load commands
- * including LC_LOAD_DYLIB (plus weak/reexport/lazy/upward/id dylibs), LC_MAIN,
- * LC_SEGMENT_64, LC_UUID, LC_RPATH, LC_LOAD_DYLINKER, and LC_CODE_SIGNATURE.
+ * KiraOS Mach-O 64-bit & Universal Fat Binary Inspector (Layer-3 Streaming)
+ * Pure ISO C11, 0 B .bss, <= 512 B fat index, <= 8 KiB single-slice view,
+ * 16 KiB pread streaming (zero whole-file malloc, no 4 MiB / 64 MiB caps),
+ * __LINKEDIT containment proof, and fail-closed W^X verification.
  */
 
 #ifdef __cplusplus
@@ -38,6 +33,8 @@ extern "C" {
 #define KIRA_MACHO_ERR_FAT_MISMATCH   -13
 #define KIRA_MACHO_ERR_IO             -14
 #define KIRA_MACHO_ERR_TOO_LARGE      -15
+#define KIRA_MACHO_ERR_WX_VIOLATION   -16
+#define KIRA_MACHO_ERR_LINKEDIT       -17
 
 /* Magic numbers */
 #define KIRA_MACHO_MAGIC_64            0xFEEDFACFU /* Mach-O 64-bit */
@@ -62,14 +59,14 @@ extern "C" {
 #define KIRA_MACHO_ENC_INFO_SIZE       20U
 #define KIRA_MACHO_ENC_INFO_64_SIZE    24U
 
-/* Limits */
+/* Bounded view & streaming constants (no whole-file size cap) */
 #define KIRA_MACHO_MAX_FAT_ARCHS        8U
-#define KIRA_MACHO_MAX_DYLIBS          32U
+#define KIRA_MACHO_MAX_DYLIBS          16U
 #define KIRA_MACHO_MAX_SEGMENTS        16U
-#define KIRA_MACHO_MAX_RPATHS          16U
+#define KIRA_MACHO_MAX_RPATHS           4U
 #define KIRA_MACHO_MAX_PATH           256U
 #define KIRA_MACHO_MAX_LOAD_CMDS     4096U
-#define KIRA_MACHO_MAX_FILE_SIZE   (64U * 1024U * 1024U) /* 64 MiB */
+#define KIRA_MACHO_STREAM_BUF_SIZE  16384U /* 16 KiB pread streaming window */
 
 /* CPU architecture masks & types */
 #define KIRA_MACHO_CPU_ARCH_ABI64      0x01000000U
@@ -164,8 +161,28 @@ typedef struct {
     uint32_t flags;
 } kira_macho_segment_t;
 
+/* Compact Fat architecture descriptor (32 bytes) */
 typedef struct {
-    /* Slice location within parent buffer (0 and full len for thin binaries) */
+    uint64_t slice_offset;
+    uint64_t slice_size;
+    uint32_t cputype;
+    uint32_t cpusubtype;
+    uint32_t align;
+    uint32_t filetype;
+} kira_macho_fat_arch_t;
+
+/* Lightweight <= 512 B Fat/Thin container index (replaces ~108 KiB image struct) */
+typedef struct {
+    kira_macho_format_t   format;
+    bool                  is_fat;
+    uint32_t              slice_count;
+    uint64_t              file_size;
+    kira_macho_fat_arch_t slices[KIRA_MACHO_MAX_FAT_ARCHS];
+} kira_macho_fat_index_t;
+
+/* Single-slice view (<= 8 KiB) */
+typedef struct {
+    /* Slice location within parent container */
     uint64_t slice_offset;
     uint64_t slice_size;
     uint32_t slice_align;
@@ -214,6 +231,10 @@ typedef struct {
     bool     has_wx_segment;
     bool     allows_stack_exec;
     bool     no_heap_exec;
+    bool     has_linkedit;
+    bool     linkedit_contained;
+    uint64_t linkedit_fileoff;
+    uint64_t linkedit_filesize;
 
     /* LC_RPATH entries */
     uint32_t total_rpath_count;
@@ -234,34 +255,45 @@ typedef struct {
 } kira_macho_slice_t;
 
 typedef struct {
-    kira_macho_format_t format;
-    bool                is_fat;
-    uint32_t            slice_count;
-    kira_macho_slice_t  slices[KIRA_MACHO_MAX_FAT_ARCHS];
-} kira_macho_image_t;
-
-typedef struct {
     bool has_pie;
     bool no_heap_exec;
     bool allows_stack_exec;
     bool has_code_signature;
     bool has_wx_segment;
+    bool linkedit_contained;
 } kira_macho_security_t;
 
 /* Detect container format from initial magic bytes */
 kira_macho_format_t kira_macho_detect_format(const uint8_t *buf, size_t len);
 
-/* Parse a single Mach-O 64-bit binary (thin slice) */
+/* Parse Fat/Thin container index from an in-memory buffer */
+int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_index_t *out_idx);
+
+/* Parse Fat/Thin container index from an open file descriptor via pread */
+int kira_macho_parse_fat_index_fd(int fd, uint64_t file_size, kira_macho_fat_index_t *out_idx);
+
+/* Parse a single Mach-O 64-bit binary (thin slice) from an in-memory buffer */
 int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *out);
 
-/* Parse either a thin Mach-O 64-bit binary or a Universal Fat binary */
-int kira_macho_parse(const uint8_t *buf, size_t len, kira_macho_image_t *out);
+/* Stream-parse a single Mach-O 64-bit slice from fd using 16 KiB pread windows */
+int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size, kira_macho_slice_t *out);
 
-/* Read and parse a Mach-O or Universal Fat binary from disk */
-int kira_macho_parse_file(const char *path, kira_macho_image_t *out);
+/* Parse either a thin Mach-O 64-bit or Universal Fat buffer into fat index + primary slice */
+int kira_macho_parse(const uint8_t *buf,
+                     size_t len,
+                     kira_macho_fat_index_t *out_idx,
+                     kira_macho_slice_t *out_primary);
+
+/* Stream-parse a Mach-O or Universal Fat binary from disk via 16 KiB pread (zero 64 MiB malloc) */
+int kira_macho_parse_file(const char *path,
+                          kira_macho_fat_index_t *out_idx,
+                          kira_macho_slice_t *out_primary);
+
+/* Fail-closed W^X and __LINKEDIT containment verification */
+int kira_macho_verify_truss_wx(const kira_macho_slice_t *slice);
 
 /* Query helpers */
-const kira_macho_slice_t *kira_macho_find_slice(const kira_macho_image_t *img, uint32_t cputype);
+const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t *idx, uint32_t cputype);
 bool kira_macho_has_dylib(const kira_macho_slice_t *slice, const char *name_substr);
 
 /* Security-summary helpers */
@@ -274,7 +306,13 @@ const char *kira_macho_filetype_str(uint32_t filetype);
 const char *kira_macho_loadcmd_str(uint32_t cmd);
 const char *kira_macho_strerror(int err);
 int kira_macho_format_version(uint32_t packed, char *buf, size_t buf_size);
-int kira_macho_format_summary(const kira_macho_image_t *img, char *buf, size_t buf_size);
+int kira_macho_format_summary(const kira_macho_fat_index_t *idx,
+                              const kira_macho_slice_t *primary,
+                              char *buf,
+                              size_t buf_size);
+
+/* Built-in selftest suite; returns 0 on PASS */
+int kira_macho_selftest(void);
 
 #ifdef __cplusplus
 }

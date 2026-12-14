@@ -5,16 +5,20 @@
  * Production-grade C11 graphics synchronization subsystem:
  *   - Monotonic 64-bit timeline semaphore pool:
  *       create, destroy, signal (strictly monotonic; rejects decreases),
- *       query, is_signaled, wait_all, wait_any
+ *       pending/materialized tracking, poison propagation, intrusive waiter
+ *       ring with deadline/callback, query, is_signaled, wait_all, wait_any
  *   - Multi-queue Render-Graph pass scheduler (GRAPHICS, COMPUTE, TRANSFER):
+ *       - 2 MiB HugePage-backed graph arena (<= 64 B stack handle)
  *       - Buffer & image resource tracking with layout transitions
  *       - Automatic RAW, WAR, and WAW hazard detection across passes
  *       - Cyclic wait deadlock detection (resource, explicit, and timeline
  *         semaphore cycles) with cycle-member diagnostics
  *       - Deterministic topological pass ordering (Kahn's algorithm)
  *       - Minimal VK_PIPELINE_STAGE_2 / VK_ACCESS_2 barrier emission
- *         (execution-only WAR barriers, zero-barrier RAR, barrier coalescing)
+ *         (execution-only WAR barriers, zero-barrier RAR, barrier coalescing,
+ *          and split barriers for non-adjacent same-queue dependencies)
  *       - Automatic cross-queue timeline semaphore signal/wait synthesis
+ *       - Full 256-bit schedule_sha256[32] integrity digest
  *       - End-to-end schedule execution verifier against a semaphore pool
  */
 
@@ -39,8 +43,10 @@ extern "C" {
 #define KIRA_VKSYNC_MAX_BARRIERS          256u
 #define KIRA_VKSYNC_MAX_SEM_TRANSFERS     128u
 #define KIRA_VKSYNC_NAME_MAX              32u
+#define KIRA_VKSYNC_SHA256_SIZE           32u
 
 #define KIRA_VKSYNC_INVALID_ID            UINT32_MAX
+#define KIRA_VKSYNC_GRAPH_ARENA_MAGIC     0x4B564741u /* "KVGA" */
 
 /* Status / error codes */
 typedef enum {
@@ -51,7 +57,9 @@ typedef enum {
     KIRA_VKSYNC_ERR_NON_MONOTONIC = -4,
     KIRA_VKSYNC_ERR_CYCLE_DEADLOCK = -5,
     KIRA_VKSYNC_ERR_UNSATISFIED_WAIT = -6,
-    KIRA_VKSYNC_ERR_INVALID_STAGE = -7
+    KIRA_VKSYNC_ERR_INVALID_STAGE = -7,
+    KIRA_VKSYNC_ERR_POISONED = -8,
+    KIRA_VKSYNC_ERR_TIMEOUT = -9
 } kira_vksync_status_t;
 
 /* Queue families supported by the multi-queue render-graph scheduler */
@@ -152,11 +160,35 @@ typedef uint64_t kira_vksync_access2_t;
  * Part 1: Monotonic 64-bit Timeline Semaphore Pool (VK_KHR_timeline_semaphore)
  * ========================================================================= */
 
+typedef struct kira_vksync_waiter kira_vksync_waiter_t;
+
+typedef void (*kira_vksync_wait_cb_t)(kira_vksync_waiter_t *waiter,
+                                      kira_vksync_status_t status,
+                                      uint64_t current_value,
+                                      void *user_ctx);
+
+/* Intrusive waiter node linked into semaphore waiter rings */
+struct kira_vksync_waiter {
+    struct kira_vksync_waiter *next;
+    struct kira_vksync_waiter *prev;
+    uint32_t sem_id;
+    uint64_t wait_value;
+    uint64_t deadline_ns; /* 0 = unbounded, >0 = monotonic ns deadline */
+    bool wait_avail;      /* true = require materialized_value >= wait_value */
+    bool completed;
+    kira_vksync_status_t result;
+    kira_vksync_wait_cb_t callback;
+    void *user_ctx;
+};
+
 typedef struct {
     bool active;
     uint32_t id;
     uint64_t value;
+    uint64_t materialized_value;
     uint64_t signal_count;
+    int32_t poison_status;
+    kira_vksync_waiter_t *waiter_head;
     char name[KIRA_VKSYNC_NAME_MAX];
 } kira_vksync_sem_t;
 
@@ -176,13 +208,33 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
                                              uint32_t sem_id);
 
 /*
- * Monotonically advance timeline semaphore to `value`.
+ * Monotonically advance timeline semaphore to `value` (and materialize it).
  * Rejects any decrease (value < current) or non-advancing signal (value == current)
- * with KIRA_VKSYNC_ERR_NON_MONOTONIC.
+ * with KIRA_VKSYNC_ERR_NON_MONOTONIC, or KIRA_VKSYNC_ERR_POISONED if poisoned.
  */
 kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
                                             uint64_t value);
+
+/*
+ * Advance pending timeline value without immediately advancing materialized_value,
+ * then materialize asynchronously via kira_vksync_sem_materialize().
+ */
+kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool,
+                                                    uint32_t sem_id,
+                                                    uint64_t value);
+
+kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
+                                                 uint32_t sem_id,
+                                                 uint64_t materialized_value);
+
+kira_vksync_status_t kira_vksync_sem_poison(kira_vksync_sem_pool_t *pool,
+                                            uint32_t sem_id,
+                                            kira_vksync_status_t reason);
+
+kira_vksync_status_t kira_vksync_sem_query_poison(const kira_vksync_sem_pool_t *pool,
+                                                  uint32_t sem_id,
+                                                  int32_t *out_poison_status);
 
 kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
                                            uint32_t sem_id,
@@ -202,8 +254,23 @@ bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
                               const uint64_t *wait_values,
                               size_t count);
 
+kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
+                                              uint32_t sem_id,
+                                              uint64_t wait_value,
+                                              uint64_t deadline_ns,
+                                              bool wait_avail,
+                                              kira_vksync_wait_cb_t cb,
+                                              void *user_ctx,
+                                              kira_vksync_waiter_t *out_waiter);
+
+kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
+                                                 kira_vksync_waiter_t *waiter);
+
+uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
+                                        uint64_t now_ns);
+
 /* =========================================================================
- * Part 1b: DRM Syncobj Timeline Point Validation (RFC-W13 T3-W13-B)
+ * Part 1b: DRM Syncobj Timeline Point Validation
  * ========================================================================= */
 
 #define KIRA_VKSYNC_DRM_POINT_FLAG_TIMELINE   (0u)
@@ -224,11 +291,16 @@ typedef struct {
  * Validate a DRM syncobj timeline/binary point against a semaphore pool:
  *   - Rejects NULL args, zero syncobj_handle, or invalid flags with ERR_INVALID_ARG.
  *   - Rejects out-of-range or inactive sem_id with ERR_NOT_FOUND.
+ *   - Rejects poisoned semaphores with ERR_POISONED.
  *   - Enforces binary (point == 0) vs timeline (signal point > 0) semantics.
  *   - Enforces strict monotonicity (pt->point > current_value) for timeline signals,
  *     rejecting regressing or duplicate signal points with ERR_NON_MONOTONIC.
  */
 kira_vksync_status_t kira_vksync_drm_point_validate(
+    const kira_vksync_sem_pool_t *pool,
+    const kira_vksync_drm_point_t *pt);
+
+bool kira_vksync_drm_point_is_ready(
     const kira_vksync_sem_pool_t *pool,
     const kira_vksync_drm_point_t *pt);
 
@@ -289,6 +361,17 @@ typedef struct {
     uint32_t explicit_dep_count;
 } kira_vksync_graph_t;
 
+/* Compact <= 64 B handle owning a 2 MiB HugePage-backed render graph */
+typedef struct {
+    void *arena_ptr;
+    size_t mapped_len;
+    bool hugepage_hint;
+    uint32_t tier;
+    kira_vksync_graph_t *graph;
+    uint32_t magic;
+    uint32_t flags;
+} kira_vksync_graph_arena_t;
+
 /* Emitted minimal VK_KHR_synchronization2 barrier (emitted before dst_pass) */
 typedef struct {
     uint32_t src_pass;
@@ -307,6 +390,8 @@ typedef struct {
     kira_vksync_queue_t src_queue;
     kira_vksync_queue_t dst_queue;
     bool is_queue_transfer;
+    bool is_split_barrier;
+    uint32_t split_event_id;
 } kira_vksync_barrier2_t;
 
 /* Synthesized cross-queue timeline semaphore synchronization */
@@ -340,11 +425,25 @@ typedef struct {
     uint32_t war_count;
     uint32_t waw_count;
     uint32_t coalesced_count;
+    uint32_t split_barrier_count;
 
     /* Deadlock diagnostics (populated when compile returns CYCLE_DEADLOCK) */
     uint32_t cycle_passes[KIRA_VKSYNC_MAX_PASSES];
     uint32_t cycle_pass_count;
+
+    /* Full 256-bit deterministic SHA-256 digest of compiled schedule */
+    uint8_t schedule_sha256[KIRA_VKSYNC_SHA256_SIZE];
 } kira_vksync_schedule_t;
+
+/* HugePage-backed render-graph arena API (<= 64 B stack handle) */
+kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *arena);
+void kira_vksync_graph_arena_destroy(kira_vksync_graph_arena_t *arena);
+void kira_vksync_graph_arena_reset(kira_vksync_graph_arena_t *arena);
+kira_vksync_graph_t *kira_vksync_graph_arena_ptr(const kira_vksync_graph_arena_t *arena);
+kira_vksync_status_t kira_vksync_graph_arena_compile(
+    const kira_vksync_graph_arena_t *arena,
+    kira_vksync_sem_pool_t *sem_pool,
+    kira_vksync_schedule_t *out_schedule);
 
 /* Render-graph construction API */
 void kira_vksync_graph_init(kira_vksync_graph_t *graph);
@@ -395,16 +494,13 @@ kira_vksync_status_t kira_vksync_graph_pass_signal_sem(
  * Compile the render-graph into a topologically ordered schedule with minimal
  * VK_PIPELINE_STAGE_2 / VK_ACCESS_2 barriers and cross-queue timeline
  * semaphore synchronizations.
- *
- * `sem_pool` is optional (may be NULL if no timeline semaphores are used and
- * cross-queue semaphores should use synthetic IDs); when provided, cross-queue
- * timeline semaphores are created in `sem_pool` and explicit semaphore waits
- * are validated against current pool values + producer pass signals.
  */
 kira_vksync_status_t kira_vksync_graph_compile(
     const kira_vksync_graph_t *graph,
     kira_vksync_sem_pool_t *sem_pool,
     kira_vksync_schedule_t *out_schedule);
+
+bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule);
 
 /*
  * Execute a compiled schedule against a timeline semaphore pool:
@@ -415,6 +511,9 @@ kira_vksync_status_t kira_vksync_schedule_execute(
     const kira_vksync_graph_t *graph,
     const kira_vksync_schedule_t *schedule,
     kira_vksync_sem_pool_t *sem_pool);
+
+/* Built-in Layer-3 selftest */
+kira_vksync_status_t kira_vksync_selftest_layer3(void);
 
 /* Utility & diagnostics helpers */
 bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,

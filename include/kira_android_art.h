@@ -37,6 +37,7 @@ extern "C" {
 #define KIRA_ART_ERR_BAD_CHECKSUM   -10
 #define KIRA_ART_ERR_OVERLAP        -11
 #define KIRA_ART_ERR_IO             -12
+#define KIRA_ART_ERR_BAD_ALIGN      -13
 
 /* Binary format constants */
 #define KIRA_ART_VDEX_MAGIC_LEN       4U
@@ -47,13 +48,14 @@ extern "C" {
 #define KIRA_ART_OAT_MAGIC_LEN        4U
 #define KIRA_ART_OAT_VERSION_LEN      4U
 #define KIRA_ART_OAT_HEADER_SIZE      64U
+#define KIRA_ART_OAT_EXEC_ALIGN       16384U
 
 /* Limits */
 #define KIRA_ART_VDEX_MAX_SECTIONS      16U
 #define KIRA_ART_OAT_MAX_KV_PAIRS       64U
 #define KIRA_ART_OAT_KV_KEY_MAX         64U
 #define KIRA_ART_OAT_KV_VAL_MAX         256U
-#define KIRA_ART_MAX_FILE_INSPECT_BYTES (1024U * 1024U)
+#define KIRA_ART_MAX_FILE_INSPECT_BYTES ((size_t)64U * 1024U * 1024U)
 
 /* Detected ART binary artifact format */
 typedef enum {
@@ -148,6 +150,7 @@ typedef struct {
     kira_art_oat_kv_t kv_pairs[KIRA_ART_OAT_MAX_KV_PAIRS];
     size_t            kv_count;
     size_t            header_total_size;
+    bool              executable_offset_16k_aligned;
 } kira_art_oat_header_t;
 
 /* Input key-value pair for synthetic OAT builder */
@@ -212,6 +215,10 @@ int kira_art_vdex_read_checksums(const uint8_t                *buf,
 
 int kira_art_oat_parse(const uint8_t *buf, size_t len, kira_art_oat_header_t *out);
 
+int kira_art_oat_verify_16k_exec(const kira_art_oat_header_t *hdr);
+
+int kira_art_oat_parse_16k(const uint8_t *buf, size_t len, kira_art_oat_header_t *out);
+
 int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
                        uint8_t                         *out_buf,
                        size_t                           out_cap,
@@ -245,7 +252,7 @@ const char *kira_art_compiler_filter_name(kira_art_compiler_filter_t filter);
 
 const char *kira_art_strerror(int err);
 
-/* --- Wave 21 L5b: ART .dm Baseline Profile ZIP-Bomb-Guarded Validator --- */
+/* --- ART .dm Baseline Profile ZIP-Bomb-Guarded Validator --- */
 
 #define KIRA_ART_DM_MAX_UNCOMP_BYTES (16U * 1024U * 1024U)
 #define KIRA_ART_DM_MAX_RATIO        32U
@@ -265,6 +272,7 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
                                  kira_art_dm_verdict_t *out);
 
 int kira_art_w28_selftest(void);
+int kira_art_layer3_selftest(void);
 
 #ifdef __cplusplus
 }

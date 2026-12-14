@@ -6,14 +6,15 @@
 #include <stdint.h>
 
 /*
- * KiraOS v1.0.0 Windows PE32 / PE32+ (.exe/.dll) Header & Graphics API Inspector
- * Pure C11, 100% self-contained, zero external libraries.
+ * KiraOS Windows PE32 / PE32+ (.exe/.dll) Header, Security & Map-Plan Inspector
+ * Pure ISO C11, 100% self-contained, zero external libraries.
  *
  * Parses DOS MZ headers, PE signatures, COFF file headers (x86/x64/ARM64),
  * Optional Headers (PE32 vs PE32+, entry RVA, subsystem GUI/CUI, image base,
- * data directories), section tables (.text, .rdata, .rsrc, etc.), and
- * Import / Delay-Import descriptors to classify Windows games and applications
- * for Proton / DXVK / VKD3D-Proton / Wine compatibility routing.
+ * data directories), section tables (.text, .rdata, .rsrc, etc.),
+ * Import / Delay-Import / Bound-Import / IAT / Load-Config (CFG/XFG)
+ * descriptors, KnownDlls pre-resolved bitmask, and strict W^X + mseal(2)
+ * mapping plans.
  */
 
 /* Standard PE signatures and magic constants */
@@ -76,9 +77,61 @@
 #define KIRA_PE_DIR_BASERELOC          5U
 #define KIRA_PE_DIR_DEBUG              6U
 #define KIRA_PE_DIR_TLS                9U
+#define KIRA_PE_DIR_LOAD_CONFIG        10U
+#define KIRA_PE_DIR_BOUND_IMPORT       11U
+#define KIRA_PE_DIR_IAT                12U
 #define KIRA_PE_DIR_DELAY_IMPORT       13U
 #define KIRA_PE_DIR_CLR_RUNTIME        14U
 #define KIRA_PE_MAX_DATA_DIRS          16U
+
+/* Load Config GuardFlags (IMAGE_GUARD_*) */
+#define KIRA_PE_GUARD_CF_INSTRUMENTED                  0x00000100U
+#define KIRA_PE_GUARD_CFW_INSTRUMENTED                 0x00000200U
+#define KIRA_PE_GUARD_CF_FUNCTION_TABLE_PRESENT        0x00000400U
+#define KIRA_PE_GUARD_SECURITY_COOKIE_UNUSED           0x00000800U
+#define KIRA_PE_GUARD_PROTECT_DELAYLOAD_IAT            0x00001000U
+#define KIRA_PE_GUARD_DELAYLOAD_IAT_IN_OWN_SECTION     0x00002000U
+#define KIRA_PE_GUARD_CF_EXPORT_SUPPRESSION_PRESENT    0x00004000U
+#define KIRA_PE_GUARD_CF_ENABLE_EXPORT_SUPPRESSION     0x00008000U
+#define KIRA_PE_GUARD_CF_LONGJUMP_TABLE_PRESENT        0x00010000U
+#define KIRA_PE_GUARD_RF_INSTRUMENTED                  0x00020000U
+#define KIRA_PE_GUARD_RF_ENABLE                        0x00040000U
+#define KIRA_PE_GUARD_RF_STRICT                        0x00080000U
+#define KIRA_PE_GUARD_RETPOLINE_PRESENT                0x00100000U
+#define KIRA_PE_GUARD_EH_CONTINUATION_TABLE_PRESENT    0x00400000U
+#define KIRA_PE_GUARD_XFG_ENABLED                      0x00800000U
+#define KIRA_PE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK      0xF0000000U
+#define KIRA_PE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT     28U
+
+/* KnownDlls pre-resolved bitmask */
+#define KIRA_PE_KNOWNDLL_NONE          0x00000000U
+#define KIRA_PE_KNOWNDLL_NTDLL         (1U << 0)
+#define KIRA_PE_KNOWNDLL_KERNEL32      (1U << 1)
+#define KIRA_PE_KNOWNDLL_KERNELBASE    (1U << 2)
+#define KIRA_PE_KNOWNDLL_USER32        (1U << 3)
+#define KIRA_PE_KNOWNDLL_GDI32         (1U << 4)
+#define KIRA_PE_KNOWNDLL_ADVAPI32      (1U << 5)
+#define KIRA_PE_KNOWNDLL_SHELL32       (1U << 6)
+#define KIRA_PE_KNOWNDLL_OLE32         (1U << 7)
+#define KIRA_PE_KNOWNDLL_OLEAUT32      (1U << 8)
+#define KIRA_PE_KNOWNDLL_MSVCRT        (1U << 9)
+#define KIRA_PE_KNOWNDLL_UCRTBASE      (1U << 10)
+#define KIRA_PE_KNOWNDLL_WS2_32        (1U << 11)
+#define KIRA_PE_KNOWNDLL_RPCRT4        (1U << 12)
+#define KIRA_PE_KNOWNDLL_SECHOST       (1U << 13)
+#define KIRA_PE_KNOWNDLL_COMBASE       (1U << 14)
+#define KIRA_PE_KNOWNDLL_BCRYPT        (1U << 15)
+#define KIRA_PE_KNOWNDLL_CRYPT32       (1U << 16)
+#define KIRA_PE_KNOWNDLL_SHLWAPI       (1U << 17)
+#define KIRA_PE_KNOWNDLL_WINMM         (1U << 18)
+#define KIRA_PE_KNOWNDLL_IMM32         (1U << 19)
+#define KIRA_PE_KNOWNDLL_SETUPAPI      (1U << 20)
+#define KIRA_PE_KNOWNDLL_VERSION       (1U << 21)
+#define KIRA_PE_KNOWNDLL_DXGI          (1U << 22)
+#define KIRA_PE_KNOWNDLL_D3D11         (1U << 23)
+#define KIRA_PE_KNOWNDLL_D3D12         (1U << 24)
+#define KIRA_PE_KNOWNDLL_VULKAN1       (1U << 25)
+#define KIRA_PE_KNOWNDLL_OPENGL32      (1U << 26)
 
 /* Graphics API detection bitmask */
 #define KIRA_PE_GFX_NONE               0x0000U
@@ -92,11 +145,16 @@
 #define KIRA_PE_GFX_OPENGL             (1U << 7)
 #define KIRA_PE_GFX_DDRAW              (1U << 8)
 
-/* Limits */
+/* Limits (no artificial file-size cap; PE files are mmap'd read-only) */
 #define KIRA_PE_MAX_SECTIONS           64U
 #define KIRA_PE_MAX_IMPORTS            64U
 #define KIRA_PE_DLL_NAME_MAX           64U
-#define KIRA_PE_MAX_FILE_SIZE          (64U * 1024U * 1024U)
+
+/* Map-plan region flags */
+#define KIRA_PE_REGION_SEAL_RO_RX      (1U << 0)
+#define KIRA_PE_REGION_IAT_ISOLATED    (1U << 1)
+#define KIRA_PE_REGION_CFG_PROTECTED   (1U << 2)
+#define KIRA_PE_REGION_DISCARDABLE     (1U << 3)
 
 /* Status / error codes */
 #define KIRA_PE_OK                     0
@@ -110,10 +168,11 @@
 #define KIRA_PE_ERR_SECTIONS          -8
 #define KIRA_PE_ERR_IO                -9
 #define KIRA_PE_ERR_TOO_LARGE         -10
+#define KIRA_PE_ERR_WX_VIOLATION      -11
 
 typedef enum {
-    KIRA_PE_FMT_UNKNOWN = 0,
-    KIRA_PE_FMT_PE32    = 1,
+    KIRA_PE_FMT_UNKNOWN   = 0,
+    KIRA_PE_FMT_PE32      = 1,
     KIRA_PE_FMT_PE32_PLUS = 2
 } kira_pe_format_t;
 
@@ -190,13 +249,28 @@ typedef struct {
     bool               has_idata_section;
     bool               has_clr_runtime;
 
-    /* Imported DLLs & Graphics API classification */
+    /* Imported DLLs, KnownDlls bitmask & Graphics API classification */
     char               imports[KIRA_PE_MAX_IMPORTS][KIRA_PE_DLL_NAME_MAX];
     size_t             import_count;
+    uint32_t           known_dlls_mask;
     uint32_t           gfx_api_mask;
     bool               has_game_input;   /* XInput / DirectInput */
     bool               has_game_audio;   /* XAudio2 / DirectSound */
     bool               has_win32_gui;    /* user32 / gdi32 */
+
+    /* Load Config (CFG/XFG), Bound Import & IAT Isolation metadata */
+    bool               has_load_config;
+    uint32_t           guard_flags;
+    uint32_t           guard_cf_function_table_rva;
+    uint32_t           guard_cf_function_count;
+    uint32_t           guard_xfg_check_rva;
+    bool               guard_xfg_enabled;
+    bool               has_bound_import;
+    uint32_t           bound_import_count;
+    bool               has_iat_dir;
+    uint32_t           iat_rva;
+    uint32_t           iat_size;
+    bool               iat_isolated;
 
     /* Proton / DXVK / VKD3D routing result */
     kira_pe_app_class_t app_class;
@@ -204,13 +278,52 @@ typedef struct {
 } kira_pe_info_t;
 
 typedef struct {
-    bool nx_compat;
-    bool dynamic_base;
-    bool high_entropy;
-    bool guard_cf;
-    bool no_seh;
-    bool has_wx_section;
+    bool     nx_compat;
+    bool     dynamic_base;
+    bool     high_entropy;
+    bool     guard_cf;
+    bool     guard_xfg;
+    bool     guard_rf;
+    bool     guard_eh_cont;
+    bool     no_seh;
+    bool     has_wx_section;
+    bool     iat_isolated;
+    uint32_t guard_flags;
 } kira_pe_security_t;
+
+/* Compact (~3.1 KiB) strict W^X + mseal(2) mapping plan */
+typedef struct {
+    uint64_t va_start;
+    uint32_t rva_start;
+    uint32_t file_off;
+    uint32_t virt_size;
+    uint32_t raw_size;
+    uint32_t init_prot;
+    uint32_t final_prot;
+    uint32_t flags;
+    char     name[12];
+} kira_pe_map_region_t;
+
+typedef struct {
+    uint64_t             image_base;
+    uint32_t             image_size;
+    uint32_t             page_size;
+    uint32_t             entry_rva;
+    uint32_t             known_dlls_mask;
+    uint32_t             guard_flags;
+    uint32_t             iat_rva;
+    uint32_t             iat_size;
+    uint32_t             region_count;
+    uint32_t             sealed_region_count;
+    uint32_t             total_ro_bytes;
+    uint32_t             total_rx_bytes;
+    uint32_t             total_rw_bytes;
+    bool                 wx_enforced;
+    bool                 mseal_eligible;
+    bool                 mseal_applied;
+    bool                 hugepage_advised;
+    kira_pe_map_region_t regions[KIRA_PE_MAX_SECTIONS];
+} kira_pe_map_plan_t;
 
 /* Core parsing */
 int  kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out);
@@ -219,10 +332,20 @@ int  kira_pe_parse_file(const char *path, kira_pe_info_t *out);
 /* Section & RVA helpers */
 const kira_pe_section_t *kira_pe_find_section(const kira_pe_info_t *info, const char *name);
 bool kira_pe_rva_to_offset(const kira_pe_info_t *info, uint32_t rva, size_t *out_offset);
+uint32_t kira_pe_known_dll_bit(const char *dll_name);
 
 /* Classification, routing & security */
 void kira_pe_classify(kira_pe_info_t *info);
 void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out);
+
+/* Strict W^X + mseal(2) mapping plan */
+int  kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
+                            kira_pe_map_plan_t *plan);
+int  kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
+                            size_t image_bytes, bool apply_mseal);
+
+/* Self-test */
+int  kira_pe_selftest_layer3(void);
 
 /* Human-readable string helpers */
 const char *kira_pe_machine_str(uint16_t machine);

@@ -14,8 +14,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+/*
+ * Resolve Linux mseal(2) syscall number:
+ *   1. Prefer <sys/syscall.h> SYS_mseal / __NR_mseal when available.
+ *   2. Fall back to syscall 462 on x86_64 and arm64 (Linux 6.10+ ABI).
+ */
+#ifndef KIRA_PE_SYS_MSEAL
+#  ifdef SYS_mseal
+#    define KIRA_PE_SYS_MSEAL SYS_mseal
+#  elif defined(__NR_mseal)
+#    define KIRA_PE_SYS_MSEAL __NR_mseal
+#  elif defined(__x86_64__) || defined(__aarch64__)
+#    define KIRA_PE_SYS_MSEAL 462
+#  else
+#    define KIRA_PE_SYS_MSEAL (-1)
+#  endif
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* Internal safe binary readers & ASCII helpers                               */
@@ -185,19 +204,93 @@ static bool check_cstr_terminated(const uint8_t *buf, size_t len, size_t off, si
     return false;
 }
 
+/*
+ * Contract: kira_pe_invoke_mseal
+ *   requires:   true.
+ *   ensures:    invokes Linux mseal(2) if supported by the kernel ABI, or sets
+ *               errno = ENOSYS and returns -1 on unsupported platforms.
+ *   terminates: constant time syscall.
+ *   effects:    seals VMA range [addr, addr + len) on success.
+ */
+static long kira_pe_invoke_mseal(void *addr, size_t len, unsigned long flags) {
+#if KIRA_PE_SYS_MSEAL < 0
+    (void)addr;
+    (void)len;
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#else
+    return syscall(KIRA_PE_SYS_MSEAL, addr, len, flags);
+#endif
+}
+
 /* -------------------------------------------------------------------------- */
-/* Import recording & Graphics API tagging                                    */
+/* KnownDlls pre-resolved bitmask, Import recording & Graphics API tagging    */
 /* -------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_pe_known_dll_bit
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns KIRA_PE_KNOWNDLL_* bit for recognized core Windows
+ *               KnownDlls (case-insensitive ASCII), or KIRA_PE_KNOWNDLL_NONE.
+ *   terminates: bounded by 27 static table entries.
+ *   effects:    none.
+ */
+uint32_t kira_pe_known_dll_bit(const char *dll_name) {
+    if (dll_name == NULL || dll_name[0] == '\0') {
+        return KIRA_PE_KNOWNDLL_NONE;
+    }
+    static const struct {
+        const char *name;
+        uint32_t    bit;
+    } k_known_dlls[] = {
+        { "ntdll.dll",      KIRA_PE_KNOWNDLL_NTDLL },
+        { "kernel32.dll",   KIRA_PE_KNOWNDLL_KERNEL32 },
+        { "kernelbase.dll", KIRA_PE_KNOWNDLL_KERNELBASE },
+        { "user32.dll",     KIRA_PE_KNOWNDLL_USER32 },
+        { "gdi32.dll",      KIRA_PE_KNOWNDLL_GDI32 },
+        { "advapi32.dll",   KIRA_PE_KNOWNDLL_ADVAPI32 },
+        { "shell32.dll",    KIRA_PE_KNOWNDLL_SHELL32 },
+        { "ole32.dll",      KIRA_PE_KNOWNDLL_OLE32 },
+        { "oleaut32.dll",   KIRA_PE_KNOWNDLL_OLEAUT32 },
+        { "msvcrt.dll",     KIRA_PE_KNOWNDLL_MSVCRT },
+        { "ucrtbase.dll",   KIRA_PE_KNOWNDLL_UCRTBASE },
+        { "ws2_32.dll",     KIRA_PE_KNOWNDLL_WS2_32 },
+        { "rpcrt4.dll",     KIRA_PE_KNOWNDLL_RPCRT4 },
+        { "sechost.dll",    KIRA_PE_KNOWNDLL_SECHOST },
+        { "combase.dll",    KIRA_PE_KNOWNDLL_COMBASE },
+        { "bcrypt.dll",     KIRA_PE_KNOWNDLL_BCRYPT },
+        { "crypt32.dll",    KIRA_PE_KNOWNDLL_CRYPT32 },
+        { "shlwapi.dll",    KIRA_PE_KNOWNDLL_SHLWAPI },
+        { "winmm.dll",      KIRA_PE_KNOWNDLL_WINMM },
+        { "imm32.dll",      KIRA_PE_KNOWNDLL_IMM32 },
+        { "setupapi.dll",   KIRA_PE_KNOWNDLL_SETUPAPI },
+        { "version.dll",    KIRA_PE_KNOWNDLL_VERSION },
+        { "dxgi.dll",       KIRA_PE_KNOWNDLL_DXGI },
+        { "d3d11.dll",      KIRA_PE_KNOWNDLL_D3D11 },
+        { "d3d12.dll",      KIRA_PE_KNOWNDLL_D3D12 },
+        { "vulkan-1.dll",   KIRA_PE_KNOWNDLL_VULKAN1 },
+        { "opengl32.dll",   KIRA_PE_KNOWNDLL_OPENGL32 }
+    };
+    for (size_t i = 0U; i < sizeof(k_known_dlls) / sizeof(k_known_dlls[0]); i++) {
+        if (ascii_ieq(dll_name, k_known_dlls[i].name)) {
+            return k_known_dlls[i].bit;
+        }
+    }
+    return KIRA_PE_KNOWNDLL_NONE;
+}
 
 /*
  * Contract: tag_imported_dll
  *   requires:   info != NULL && dll != NULL.
- *   ensures:    updates info->gfx_api_mask and subsystem feature flags for
- *               recognized graphics/input/audio/GUI/CLR DLL names.
+ *   ensures:    updates info->known_dlls_mask, info->gfx_api_mask, and
+ *               subsystem feature flags for recognized DLL names.
  *   terminates: constant number of string comparisons.
- *   effects:    mutates info->gfx_api_mask and feature booleans.
+ *   effects:    mutates info->known_dlls_mask, info->gfx_api_mask, and flags.
  */
 static void tag_imported_dll(kira_pe_info_t *info, const char *dll) {
+    info->known_dlls_mask |= kira_pe_known_dll_bit(dll);
+
     if (ascii_ieq(dll, "d3d12.dll") || ascii_ieq(dll, "d3d12core.dll")) {
         info->gfx_api_mask |= KIRA_PE_GFX_D3D12;
     } else if (ascii_ieq(dll, "d3d11.dll")) {
@@ -428,6 +521,272 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
         }
         record_import(info, dll_name);
     }
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: parse_load_config_directory
+ *   requires:   buf != NULL && info != NULL.
+ *   ensures:    returns KIRA_PE_OK iff DIR_LOAD_CONFIG (10) is absent or its
+ *               Size, GuardFlags, GuardCFFunctionTable/Count, and
+ *               GuardXFGCheckFunctionPointer lie strictly within bounds;
+ *               populates info->guard_* fields on presence.
+ *   terminates: constant time.
+ *   effects:    mutates info->has_load_config and guard_* fields.
+ */
+static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_info_t *info) {
+    if (info->num_data_dirs <= KIRA_PE_DIR_LOAD_CONFIG) {
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_LOAD_CONFIG].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_LOAD_CONFIG].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t lc_off = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &lc_off) ||
+        !range_ok(len, lc_off, 4U)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (dir_size != 0U && (dir_size < 4U || !range_ok(len, lc_off, (size_t)dir_size))) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint32_t struct_size = rd_u32_le(buf, lc_off);
+    if (struct_size < 4U || !range_ok(len, lc_off, (size_t)struct_size)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint64_t gf_table_va = 0ULL;
+    uint64_t gf_count    = 0ULL;
+    uint32_t guard_flags = 0U;
+    uint64_t xfg_chk_va  = 0ULL;
+    size_t   ptr_sz      = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+
+    if (info->format == KIRA_PE_FMT_PE32_PLUS) {
+        if (struct_size >= 0x88U) {
+            gf_table_va = rd_u64_le(buf, lc_off + 0x80U);
+        }
+        if (struct_size >= 0x90U) {
+            gf_count = rd_u64_le(buf, lc_off + 0x88U);
+        }
+        if (struct_size >= 0x94U) {
+            guard_flags = rd_u32_le(buf, lc_off + 0x90U);
+        }
+        if (struct_size >= 0x120U) {
+            xfg_chk_va = rd_u64_le(buf, lc_off + 0x118U);
+        }
+    } else {
+        if (struct_size >= 0x54U) {
+            gf_table_va = (uint64_t)rd_u32_le(buf, lc_off + 0x50U);
+        }
+        if (struct_size >= 0x58U) {
+            gf_count = (uint64_t)rd_u32_le(buf, lc_off + 0x54U);
+        }
+        if (struct_size >= 0x5CU) {
+            guard_flags = rd_u32_le(buf, lc_off + 0x58U);
+        }
+        if (struct_size >= 0xBCU) {
+            xfg_chk_va = (uint64_t)rd_u32_le(buf, lc_off + 0xB8U);
+        }
+    }
+
+    uint32_t gf_rva = 0U;
+    if (gf_table_va != 0ULL) {
+        if (gf_table_va < info->image_base) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint64_t delta = gf_table_va - info->image_base;
+        if (delta > 0xFFFFFFFFULL) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        gf_rva = (uint32_t)delta;
+        if (gf_count > 0ULL) {
+            size_t extra = (size_t)((guard_flags & KIRA_PE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK) >>
+                                    KIRA_PE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT);
+            size_t stride = 4U + extra;
+            if (gf_count > (uint64_t)(SIZE_MAX / stride)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            size_t gf_off = 0U;
+            if (!kira_pe_rva_to_offset(info, gf_rva, &gf_off) ||
+                !range_ok(len, gf_off, (size_t)gf_count * stride)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+        }
+    }
+
+    uint32_t xfg_rva = 0U;
+    if (xfg_chk_va != 0ULL) {
+        if (xfg_chk_va < info->image_base) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint64_t delta = xfg_chk_va - info->image_base;
+        if (delta > 0xFFFFFFFFULL) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        xfg_rva = (uint32_t)delta;
+        if (info->size_of_image > 0U && xfg_rva >= info->size_of_image) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        size_t xfg_off = 0U;
+        if (kira_pe_rva_to_offset(info, xfg_rva, &xfg_off) &&
+            !range_ok(len, xfg_off, ptr_sz)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    }
+
+    info->has_load_config             = true;
+    info->guard_flags                 = guard_flags;
+    info->guard_cf_function_table_rva = gf_rva;
+    info->guard_cf_function_count     = (gf_count > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : (uint32_t)gf_count;
+    info->guard_xfg_check_rva         = xfg_rva;
+    info->guard_xfg_enabled           = (guard_flags & KIRA_PE_GUARD_XFG_ENABLED) != 0U;
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: parse_bound_import_directory
+ *   requires:   buf != NULL && info != NULL.
+ *   ensures:    returns KIRA_PE_OK iff DIR_BOUND_IMPORT (11) is absent or all
+ *               8-byte descriptors, forwarder refs, and module name strings
+ *               fit strictly within [bi_off, bi_off + dir_size) and [0, len).
+ *   terminates: bounded by dir_size / 8 iterations.
+ *   effects:    populates info->has_bound_import, bound_import_count, and
+ *               records bound DLL names / KnownDlls bits.
+ */
+static int parse_bound_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t *info) {
+    if (info->num_data_dirs <= KIRA_PE_DIR_BOUND_IMPORT) {
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_BOUND_IMPORT].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_BOUND_IMPORT].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U || dir_size < 8U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t bi_off = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &bi_off)) {
+        if ((size_t)dir_rva < len && info->size_of_headers == 0U) {
+            bi_off = (size_t)dir_rva;
+        } else {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    }
+    if (!range_ok(len, bi_off, (size_t)dir_size)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t total = (size_t)dir_size;
+    size_t pos   = 0U;
+    size_t bound_end = bi_off + total;
+
+    while (pos + 8U <= total) {
+        uint32_t tds      = rd_u32_le(buf, bi_off + pos + 0U);
+        uint16_t mod_off  = rd_u16_le(buf, bi_off + pos + 4U);
+        uint16_t num_fwds = rd_u16_le(buf, bi_off + pos + 6U);
+        pos += 8U;
+
+        if (tds == 0U && mod_off == 0U && num_fwds == 0U) {
+            break;
+        }
+        if ((size_t)mod_off >= total) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        char dll_name[KIRA_PE_DLL_NAME_MAX];
+        if (!read_cstr_safe(buf, bound_end, bi_off + (size_t)mod_off,
+                            dll_name, sizeof(dll_name))) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        record_import(info, dll_name);
+        info->bound_import_count++;
+
+        uint64_t fwd_bytes = (uint64_t)num_fwds * 8ULL;
+        if (fwd_bytes > (uint64_t)(total - pos)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        for (uint16_t f = 0U; f < num_fwds; f++) {
+            uint16_t fwd_mod_off = rd_u16_le(buf, bi_off + pos + 4U);
+            pos += 8U;
+            if ((size_t)fwd_mod_off >= total) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            if (!check_cstr_terminated(buf, bound_end, bi_off + (size_t)fwd_mod_off,
+                                       KIRA_PE_DLL_NAME_MAX)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+        }
+    }
+
+    info->has_bound_import = true;
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: validate_iat_directory
+ *   requires:   info != NULL.
+ *   ensures:    returns KIRA_PE_OK iff DIR_IAT (12) is absent or its RVA+size
+ *               lie within image bounds; sets info->iat_isolated iff the IAT
+ *               resides strictly inside a single non-executable section.
+ *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    mutates info->has_iat_dir, iat_rva, iat_size, iat_isolated.
+ */
+static int validate_iat_directory(kira_pe_info_t *info) {
+    if (info->num_data_dirs <= KIRA_PE_DIR_IAT) {
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_IAT].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_IAT].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U || dir_size == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (dir_rva > UINT32_MAX - dir_size) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    uint32_t dir_end = dir_rva + dir_size;
+    if (info->size_of_image > 0U && dir_end > info->size_of_image) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t count = info->section_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+    size_t containing = 0U;
+    bool   exec_overlap = false;
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        uint32_t span = (s->raw_size > s->virtual_size) ? s->raw_size : s->virtual_size;
+        if (span == 0U || s->virtual_address > UINT32_MAX - span) {
+            continue;
+        }
+        uint32_t s_start = s->virtual_address;
+        uint32_t s_end   = s_start + span;
+        if (dir_end <= s_start || dir_rva >= s_end) {
+            continue;
+        }
+        if ((s->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U) {
+            exec_overlap = true;
+        }
+        if (dir_rva >= s_start && dir_end <= s_end) {
+            containing++;
+        }
+    }
+
+    info->has_iat_dir  = true;
+    info->iat_rva      = dir_rva;
+    info->iat_size     = dir_size;
+    info->iat_isolated = (containing == 1U) && !exec_overlap;
     return KIRA_PE_OK;
 }
 
@@ -876,7 +1235,8 @@ void kira_pe_classify(kira_pe_info_t *info) {
  * Contract: kira_pe_get_security
  *   requires:   true (NULL-safe).
  *   ensures:    zero-initializes *out (if non-NULL) and populates mitigation
- *               flags plus W+X section detection from *info.
+ *               flags (DEP/ASLR/CFG/XFG/RF/EH-Cont/IAT isolation) plus W+X
+ *               section detection from *info.
  *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
  *   effects:    writes *out.
  */
@@ -889,11 +1249,17 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
         return;
     }
 
-    out->nx_compat    = (info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) != 0U;
-    out->dynamic_base = (info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) != 0U;
-    out->high_entropy = (info->dll_characteristics & KIRA_PE_DLLCHAR_HIGH_ENTROPY) != 0U;
-    out->guard_cf     = (info->dll_characteristics & KIRA_PE_DLLCHAR_GUARD_CF) != 0U;
-    out->no_seh       = (info->dll_characteristics & KIRA_PE_DLLCHAR_NO_SEH) != 0U;
+    out->nx_compat     = (info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) != 0U;
+    out->dynamic_base  = (info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) != 0U;
+    out->high_entropy  = (info->dll_characteristics & KIRA_PE_DLLCHAR_HIGH_ENTROPY) != 0U;
+    out->guard_cf      = (info->dll_characteristics & KIRA_PE_DLLCHAR_GUARD_CF) != 0U ||
+                         ((info->guard_flags & KIRA_PE_GUARD_CF_INSTRUMENTED) != 0U);
+    out->guard_xfg     = info->guard_xfg_enabled;
+    out->guard_rf      = (info->guard_flags & KIRA_PE_GUARD_RF_INSTRUMENTED) != 0U;
+    out->guard_eh_cont = (info->guard_flags & KIRA_PE_GUARD_EH_CONTINUATION_TABLE_PRESENT) != 0U;
+    out->no_seh        = (info->dll_characteristics & KIRA_PE_DLLCHAR_NO_SEH) != 0U;
+    out->iat_isolated  = info->iat_isolated;
+    out->guard_flags   = info->guard_flags;
 
     size_t count = info->section_count;
     if (count > KIRA_PE_MAX_SECTIONS) {
@@ -909,6 +1275,190 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Strict W^X + mseal(2) mapping plan                                         */
+/* -------------------------------------------------------------------------- */
+
+static uint32_t align_up_u32(uint32_t val, uint32_t align) {
+    if (align == 0U || val > UINT32_MAX - (align - 1U)) {
+        return 0U;
+    }
+    return (val + (align - 1U)) & ~(align - 1U);
+}
+
+/*
+ * Contract: kira_pe_build_map_plan
+ *   requires:   info != NULL && plan != NULL.
+ *   ensures:    constructs a deterministic strict-W^X mapping plan in *plan
+ *               (~3.1 KiB); rejects any W+X section or non-isolated executable
+ *               IAT with KIRA_PE_ERR_WX_VIOLATION.
+ *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    writes *plan; zero heap allocation, zero syscalls.
+ */
+int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
+                           kira_pe_map_plan_t *plan) {
+    if (info == NULL || plan == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(plan, 0, sizeof(*plan));
+
+    if (page_size == 0U) {
+        page_size = 4096U;
+    }
+    if ((page_size & (page_size - 1U)) != 0U || page_size < 4096U) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (info->has_iat_dir && !info->iat_isolated) {
+        return KIRA_PE_ERR_WX_VIOLATION;
+    }
+
+    plan->image_base      = info->image_base;
+    plan->image_size      = info->size_of_image;
+    plan->page_size       = page_size;
+    plan->entry_rva       = info->entry_rva;
+    plan->known_dlls_mask = info->known_dlls_mask;
+    plan->guard_flags     = info->guard_flags;
+    plan->iat_rva         = info->iat_rva;
+    plan->iat_size        = info->iat_size;
+    plan->wx_enforced     = true;
+
+    size_t count = info->section_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        bool is_exec  = (s->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U;
+        bool is_write = (s->characteristics & KIRA_PE_SCN_MEM_WRITE) != 0U;
+
+        if (is_exec && is_write) {
+            memset(plan, 0, sizeof(*plan));
+            return KIRA_PE_ERR_WX_VIOLATION;
+        }
+
+        uint32_t span = (s->virtual_size > s->raw_size) ? s->virtual_size : s->raw_size;
+        uint32_t aligned_sz = (span == 0U) ? page_size : align_up_u32(span, page_size);
+        if (aligned_sz == 0U) {
+            memset(plan, 0, sizeof(*plan));
+            return KIRA_PE_ERR_SECTIONS;
+        }
+
+        kira_pe_map_region_t *r = &plan->regions[plan->region_count];
+        r->va_start  = info->image_base + (uint64_t)s->virtual_address;
+        r->rva_start = s->virtual_address;
+        r->file_off  = s->raw_offset;
+        r->virt_size = aligned_sz;
+        r->raw_size  = s->raw_size;
+        r->init_prot = PROT_READ | PROT_WRITE;
+
+        if (is_exec) {
+            r->final_prot = PROT_READ | PROT_EXEC;
+            r->flags     |= KIRA_PE_REGION_SEAL_RO_RX;
+            if ((info->guard_flags & KIRA_PE_GUARD_CF_INSTRUMENTED) != 0U) {
+                r->flags |= KIRA_PE_REGION_CFG_PROTECTED;
+            }
+            plan->total_rx_bytes += aligned_sz;
+            plan->mseal_eligible  = true;
+        } else if (is_write) {
+            r->final_prot = PROT_READ | PROT_WRITE;
+            plan->total_rw_bytes += aligned_sz;
+        } else {
+            r->final_prot = PROT_READ;
+            r->flags     |= KIRA_PE_REGION_SEAL_RO_RX;
+            plan->total_ro_bytes += aligned_sz;
+            plan->mseal_eligible  = true;
+        }
+
+        if ((s->characteristics & KIRA_PE_SCN_MEM_DISCARDABLE) != 0U) {
+            r->flags |= KIRA_PE_REGION_DISCARDABLE;
+        }
+        if (info->has_iat_dir && info->iat_isolated &&
+            info->iat_rva >= s->virtual_address &&
+            info->iat_rva + info->iat_size <= s->virtual_address + span) {
+            r->flags |= KIRA_PE_REGION_IAT_ISOLATED;
+            /* Enforce RO sealing on isolated IAT region */
+            r->final_prot = PROT_READ;
+            r->flags     |= KIRA_PE_REGION_SEAL_RO_RX;
+            plan->mseal_eligible = true;
+        }
+
+        memcpy(r->name, s->name, 9U);
+        r->name[9] = '\0';
+        plan->region_count++;
+    }
+
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_apply_map_plan
+ *   requires:   plan != NULL && image_base_ptr != NULL && image_bytes > 0.
+ *   ensures:    enforces strict W^X mprotect() transitions for every planned
+ *               region within [image_base_ptr, image_base_ptr + image_bytes),
+ *               issues 2 MiB MADV_HUGEPAGE advisory when eligible, and applies
+ *               mseal(2) to RO/RX regions when apply_mseal is true (degrading
+ *               gracefully on ENOSYS/EPERM).
+ *   terminates: bounded by plan->region_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    updates VMA protections and seals RO/RX VMAs.
+ */
+int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
+                           size_t image_bytes, bool apply_mseal) {
+    if (plan == NULL || image_base_ptr == NULL || image_bytes == 0U ||
+        !plan->wx_enforced || plan->page_size == 0U) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    uintptr_t base_addr = (uintptr_t)image_base_ptr;
+    if ((base_addr & (uintptr_t)(plan->page_size - 1U)) != 0U) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    plan->hugepage_advised    = kira_huge_advise_region(image_base_ptr, image_bytes);
+    plan->sealed_region_count = 0U;
+    plan->mseal_applied       = false;
+
+    size_t count = plan->region_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_map_region_t *r = &plan->regions[i];
+        if ((r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+            return KIRA_PE_ERR_WX_VIOLATION;
+        }
+        if ((size_t)r->rva_start > image_bytes ||
+            (size_t)r->virt_size > image_bytes - (size_t)r->rva_start) {
+            return KIRA_PE_ERR_SECTIONS;
+        }
+        size_t page_mask = (size_t)plan->page_size - 1U;
+        size_t off_down  = (size_t)r->rva_start & ~page_mask;
+        size_t delta     = (size_t)r->rva_start - off_down;
+        size_t prot_len  = ((size_t)r->virt_size + delta + page_mask) & ~page_mask;
+        if (prot_len == 0U || off_down > image_bytes || prot_len > image_bytes - off_down) {
+            return KIRA_PE_ERR_SECTIONS;
+        }
+
+        void *region_addr = (void *)((uint8_t *)image_base_ptr + off_down);
+        if (mprotect(region_addr, prot_len, (int)r->final_prot) != 0) {
+            return KIRA_PE_ERR_IO;
+        }
+
+        if (apply_mseal && (r->flags & KIRA_PE_REGION_SEAL_RO_RX) != 0U &&
+            (r->final_prot & PROT_WRITE) == 0U) {
+            if (kira_pe_invoke_mseal(region_addr, prot_len, 0UL) == 0) {
+                plan->sealed_region_count++;
+                plan->mseal_applied = true;
+            } else if (errno != ENOSYS && errno != EPERM) {
+                return KIRA_PE_ERR_IO;
+            }
+        }
+    }
+
+    return KIRA_PE_OK;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Core PE parser                                                             */
 /* -------------------------------------------------------------------------- */
 
@@ -916,9 +1466,10 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
  * Contract: kira_pe_parse
  *   requires:   buf != NULL && out != NULL.
  *   ensures:    validates DOS/NT/COFF/Optional PE32/PE32+ headers, section
- *               table, and export/import/delay-import/reloc/TLS/.pdata/
- *               Authenticode directories fail-closed without integer overflow;
- *               returns KIRA_PE_OK on valid PE or < 0 on reject.
+ *               table, and export/import/delay-import/bound-import/IAT/
+ *               load-config/reloc/TLS/.pdata/Authenticode directories
+ *               fail-closed without integer overflow; returns KIRA_PE_OK on
+ *               valid PE or < 0 on reject.
  *   terminates: bounded by section count, directory bounds, and capped imports.
  *   effects:    writes *out only; zero heap allocation.
  */
@@ -1131,7 +1682,7 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
     }
     out->section_count = raw_sections;
 
-    /* 6. Fail-closed Data Directory validation & Import/Delay-Import parsing */
+    /* 6. Fail-closed Data Directory validation & parsing */
     int dir_rc = validate_export_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
         return dir_rc;
@@ -1141,6 +1692,18 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
         return dir_rc;
     }
     dir_rc = parse_delay_import_directory(buf, len, out);
+    if (dir_rc != KIRA_PE_OK) {
+        return dir_rc;
+    }
+    dir_rc = parse_load_config_directory(buf, len, out);
+    if (dir_rc != KIRA_PE_OK) {
+        return dir_rc;
+    }
+    dir_rc = parse_bound_import_directory(buf, len, out);
+    if (dir_rc != KIRA_PE_OK) {
+        return dir_rc;
+    }
+    dir_rc = validate_iat_directory(out);
     if (dir_rc != KIRA_PE_OK) {
         return dir_rc;
     }
@@ -1170,12 +1733,12 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
 /*
  * Contract: kira_pe_parse_file
  *   requires:   path != NULL && path[0] != '\0' && out != NULL.
- *   ensures:    opens regular file without following symlinks, stages up to
- *               KIRA_PE_MAX_FILE_SIZE in a 2 MiB MADV_HUGEPAGE arena (with
- *               clean munmap/release), and delegates to kira_pe_parse.
- *   terminates: bounded by file size <= KIRA_PE_MAX_FILE_SIZE.
- *   effects:    reads filesystem via fd, allocates/maps & frees staging arena,
- *               writes *out.
+ *   ensures:    opens regular file without following symlinks, maps it
+ *               read-only via mmap(2) with no artificial file-size cap, issues
+ *               2 MiB MADV_HUGEPAGE advisory via kira_huge_advise_region, and
+ *               delegates to kira_pe_parse before munmap(2).
+ *   terminates: bounded by file size <= SIZE_MAX.
+ *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
  */
 int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
     if (out != NULL) {
@@ -1194,54 +1757,29 @@ int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
     }
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
         return KIRA_PE_ERR_IO;
     }
-    if (st.st_size < 0) {
-        close(fd);
-        return KIRA_PE_ERR_IO;
-    }
-    if ((uint64_t)st.st_size > (uint64_t)KIRA_PE_MAX_FILE_SIZE ||
-        (uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+    if ((uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
         return KIRA_PE_ERR_TOO_LARGE;
     }
+    if (st.st_size == 0) {
+        close(fd);
+        return KIRA_PE_ERR_TRUNCATED;
+    }
 
     size_t len = (size_t)st.st_size;
-    size_t alloc_len = (len > 0U) ? len : 1U;
-    kira_huge_buf_t staging;
-    if (!kira_huge_alloc(alloc_len, false, &staging)) {
-        close(fd);
-        return KIRA_PE_ERR_IO;
-    }
-    uint8_t *buf = (uint8_t *)staging.ptr;
-
-    size_t total = 0U;
-    while (total < len) {
-        ssize_t n = read(fd, buf + total, len - total);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            kira_huge_free(&staging);
-            close(fd);
-            return KIRA_PE_ERR_IO;
-        }
-        if (n == 0) {
-            break;
-        }
-        total += (size_t)n;
-    }
+    void *mapped = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-
-    if (total != len) {
-        kira_huge_free(&staging);
+    if (mapped == MAP_FAILED) {
         return KIRA_PE_ERR_IO;
     }
 
-    int rc = kira_pe_parse(buf, len, out);
-    kira_huge_free(&staging);
+    (void)kira_huge_advise_region(mapped, len);
+    int rc = kira_pe_parse((const uint8_t *)mapped, len, out);
+    (void)munmap(mapped, len);
     return rc;
 }
 
@@ -1351,18 +1889,19 @@ const char *kira_pe_route_str(kira_pe_route_t route) {
  */
 const char *kira_pe_strerror(int err) {
     switch (err) {
-        case KIRA_PE_OK:            return "OK";
-        case KIRA_PE_ERR_ARGS:      return "Invalid arguments";
-        case KIRA_PE_ERR_TRUNCATED: return "Buffer truncated";
-        case KIRA_PE_ERR_DOS_MAGIC: return "Invalid DOS MZ header";
-        case KIRA_PE_ERR_PE_OFFSET: return "Invalid or out-of-bounds PE offset";
-        case KIRA_PE_ERR_PE_MAGIC:  return "Invalid PE signature";
-        case KIRA_PE_ERR_OPT_HEADER:return "Invalid or truncated Optional Header";
-        case KIRA_PE_ERR_OPT_MAGIC: return "Unsupported Optional Header magic";
-        case KIRA_PE_ERR_SECTIONS:  return "Section table out of bounds";
-        case KIRA_PE_ERR_IO:        return "File I/O error";
-        case KIRA_PE_ERR_TOO_LARGE: return "File exceeds maximum size";
-        default:                    return "Unknown PE error";
+        case KIRA_PE_OK:               return "OK";
+        case KIRA_PE_ERR_ARGS:         return "Invalid arguments";
+        case KIRA_PE_ERR_TRUNCATED:    return "Buffer truncated";
+        case KIRA_PE_ERR_DOS_MAGIC:    return "Invalid DOS MZ header";
+        case KIRA_PE_ERR_PE_OFFSET:    return "Invalid or out-of-bounds PE offset";
+        case KIRA_PE_ERR_PE_MAGIC:     return "Invalid PE signature";
+        case KIRA_PE_ERR_OPT_HEADER:   return "Invalid or truncated Optional Header";
+        case KIRA_PE_ERR_OPT_MAGIC:    return "Unsupported Optional Header magic";
+        case KIRA_PE_ERR_SECTIONS:     return "Section table out of bounds";
+        case KIRA_PE_ERR_IO:           return "File I/O error";
+        case KIRA_PE_ERR_TOO_LARGE:    return "File exceeds maximum size";
+        case KIRA_PE_ERR_WX_VIOLATION: return "Strict W^X or IAT isolation violation";
+        default:                       return "Unknown PE error";
     }
 }
 
@@ -1420,4 +1959,162 @@ size_t kira_pe_format_gfx_apis(uint32_t gfx_api_mask, char *out_buf, size_t out_
         pos += (size_t)written;
     }
     return pos;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layer-3 Self-Test                                                          */
+/* -------------------------------------------------------------------------- */
+
+static void wr_u16_le(uint8_t *buf, size_t off, uint16_t v) {
+    buf[off + 0U] = (uint8_t)(v & 0xFFU);
+    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void wr_u32_le(uint8_t *buf, size_t off, uint32_t v) {
+    buf[off + 0U] = (uint8_t)(v & 0xFFU);
+    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+    buf[off + 2U] = (uint8_t)((v >> 16) & 0xFFU);
+    buf[off + 3U] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void wr_u64_le(uint8_t *buf, size_t off, uint64_t v) {
+    wr_u32_le(buf, off + 0U, (uint32_t)(v & 0xFFFFFFFFULL));
+    wr_u32_le(buf, off + 4U, (uint32_t)(v >> 32));
+}
+
+/*
+ * Contract: kira_pe_selftest_layer3
+ *   requires:   true.
+ *   ensures:    exercises PE32+ LoadConfig (CFG/XFG), BoundImport, IAT
+ *               isolation, KnownDlls bitmask, kira_pe_map_plan_t W^X + mseal,
+ *               and mmap-backed kira_pe_parse_file; returns 0 on pass or < 0.
+ *   terminates: constant time.
+ *   effects:    creates/unlinks a temporary file under /tmp and maps a small
+ *               anonymous VMA to test mprotect/mseal.
+ */
+int kira_pe_selftest_layer3(void) {
+    if (sizeof(kira_pe_map_plan_t) > 4096U) {
+        return -1;
+    }
+
+    uint8_t pe[2048];
+    memset(pe, 0, sizeof(pe));
+
+    /* DOS + PE headers at 0x80 */
+    wr_u16_le(pe, 0x00U, KIRA_PE_DOS_MAGIC);
+    wr_u32_le(pe, 0x3CU, 0x80U);
+    wr_u32_le(pe, 0x80U, KIRA_PE_NT_SIGNATURE);
+
+    /* COFF header (20B at 0x84): AMD64, 2 sections, 240B Optional Header */
+    wr_u16_le(pe, 0x84U, KIRA_PE_MACHINE_AMD64);
+    wr_u16_le(pe, 0x86U, 2U);
+    wr_u16_le(pe, 0x94U, 240U);
+    wr_u16_le(pe, 0x96U, KIRA_PE_CHAR_EXECUTABLE_IMAGE | KIRA_PE_CHAR_LARGE_ADDR_AWARE);
+
+    /* Optional Header PE32+ (at 0x98, DataDirs at 0x98 + 112 = 0x108) */
+    const uint64_t image_base = 0x140000000ULL;
+    wr_u16_le(pe, 0x98U + 0U, KIRA_PE_MAGIC_PE32_PLUS);
+    wr_u32_le(pe, 0x98U + 16U, 0x1000U); /* entry_rva */
+    wr_u64_le(pe, 0x98U + 24U, image_base);
+    wr_u32_le(pe, 0x98U + 32U, 0x1000U); /* section_alignment */
+    wr_u32_le(pe, 0x98U + 36U, 0x0200U); /* file_alignment */
+    wr_u32_le(pe, 0x98U + 56U, 0x3000U); /* size_of_image */
+    wr_u32_le(pe, 0x98U + 60U, 0x0400U); /* size_of_headers */
+    wr_u16_le(pe, 0x98U + 68U, KIRA_PE_SUBSYS_WINDOWS_GUI);
+    wr_u16_le(pe, 0x98U + 70U,
+              KIRA_PE_DLLCHAR_NX_COMPAT | KIRA_PE_DLLCHAR_DYNAMIC_BASE |
+              KIRA_PE_DLLCHAR_HIGH_ENTROPY | KIRA_PE_DLLCHAR_GUARD_CF);
+    wr_u32_le(pe, 0x98U + 108U, KIRA_PE_MAX_DATA_DIRS);
+
+    /* DIR_LOAD_CONFIG (10) at RVA 0x2000 (file 0x600), size 0x120 */
+    wr_u32_le(pe, 0x108U + 10U * 8U + 0U, 0x2000U);
+    wr_u32_le(pe, 0x108U + 10U * 8U + 4U, 0x0120U);
+
+    /* DIR_BOUND_IMPORT (11) inside headers at 0x0280, size 0x28 */
+    wr_u32_le(pe, 0x108U + 11U * 8U + 0U, 0x0280U);
+    wr_u32_le(pe, 0x108U + 11U * 8U + 4U, 0x0028U);
+
+    /* DIR_IAT (12) inside .rdata at RVA 0x2180, size 0x10 */
+    wr_u32_le(pe, 0x108U + 12U * 8U + 0U, 0x2180U);
+    wr_u32_le(pe, 0x108U + 12U * 8U + 4U, 0x0010U);
+
+    /* Section 0: .text (RVA 0x1000, raw 0x400, 0x200B, RX) */
+    size_t s0 = 0x98U + 240U;
+    memcpy(pe + s0, ".text\0\0\0", 8U);
+    wr_u32_le(pe, s0 + 8U, 0x0200U);
+    wr_u32_le(pe, s0 + 12U, 0x1000U);
+    wr_u32_le(pe, s0 + 16U, 0x0200U);
+    wr_u32_le(pe, s0 + 20U, 0x0400U);
+    wr_u32_le(pe, s0 + 36U, KIRA_PE_SCN_CNT_CODE | KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_EXECUTE);
+
+    /* Section 1: .rdata (RVA 0x2000, raw 0x600, 0x200B, RO) */
+    size_t s1 = s0 + 40U;
+    memcpy(pe + s1, ".rdata\0\0", 8U);
+    wr_u32_le(pe, s1 + 8U, 0x0200U);
+    wr_u32_le(pe, s1 + 12U, 0x2000U);
+    wr_u32_le(pe, s1 + 16U, 0x0200U);
+    wr_u32_le(pe, s1 + 20U, 0x0600U);
+    wr_u32_le(pe, s1 + 36U, KIRA_PE_SCN_CNT_INIT_DATA | KIRA_PE_SCN_MEM_READ);
+
+    /* Bound import descriptor at 0x0280 -> "ntdll.dll" at 0x0290 */
+    wr_u32_le(pe, 0x0280U + 0U, 0x65000000U);
+    wr_u16_le(pe, 0x0280U + 4U, 0x0010U);
+    wr_u16_le(pe, 0x0280U + 6U, 0U);
+    memcpy(pe + 0x0290U, "ntdll.dll", 10U);
+
+    /* Load Config at 0x0600: Size=0x120, 2-entry CFG table at 0x2140, XFG ptr at 0x2160 */
+    wr_u32_le(pe, 0x0600U + 0x00U, 0x0120U);
+    wr_u64_le(pe, 0x0600U + 0x80U, image_base + 0x2140U);
+    wr_u64_le(pe, 0x0600U + 0x88U, 2ULL);
+    wr_u32_le(pe, 0x0600U + 0x90U,
+              KIRA_PE_GUARD_CF_INSTRUMENTED |
+              KIRA_PE_GUARD_CF_FUNCTION_TABLE_PRESENT |
+              KIRA_PE_GUARD_XFG_ENABLED);
+    wr_u64_le(pe, 0x0600U + 0x118U, image_base + 0x2160U);
+
+    kira_pe_info_t info;
+    if (kira_pe_parse(pe, sizeof(pe), &info) != KIRA_PE_OK) {
+        return -2;
+    }
+    if (!info.has_load_config || !info.guard_xfg_enabled ||
+        info.guard_cf_function_count != 2U || info.guard_xfg_check_rva != 0x2160U ||
+        !info.has_bound_import || info.bound_import_count != 1U ||
+        !info.has_iat_dir || !info.iat_isolated ||
+        (info.known_dlls_mask & KIRA_PE_KNOWNDLL_NTDLL) == 0U) {
+        return -3;
+    }
+
+    kira_pe_security_t sec;
+    kira_pe_get_security(&info, &sec);
+    if (!sec.guard_cf || !sec.guard_xfg || !sec.iat_isolated || sec.has_wx_section) {
+        return -4;
+    }
+
+    kira_pe_map_plan_t plan;
+    if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_OK ||
+        !plan.wx_enforced || plan.region_count != 2U) {
+        return -5;
+    }
+
+    /* Apply strict W^X + mseal(2) on an anonymous 12 KiB mapping */
+    void *vma = mmap(NULL, 0x3000U, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (vma == MAP_FAILED) {
+        return -6;
+    }
+    int apply_rc = kira_pe_apply_map_plan(&plan, vma, 0x3000U, true);
+    if (!plan.mseal_applied) {
+        (void)munmap(vma, 0x3000U);
+    }
+    if (apply_rc != KIRA_PE_OK) {
+        return -7;
+    }
+
+    /* Negative W^X test: RWE section must be rejected by kira_pe_build_map_plan */
+    info.sections[0].characteristics |= KIRA_PE_SCN_MEM_WRITE;
+    if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_ERR_WX_VIOLATION) {
+        return -8;
+    }
+
+    return 0;
 }

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * KiraOS v0.1.0-alpha — RFC-W39 N149 Kira-ART16Gate
+ * KiraOS v0.1.0-alpha — Kira-ART16Gate
  * Android 15-17 16 KiB ELF/RELRO + .dm DexMetadata + gbm_gralloc Page-Alignment Gate
  *
  * Pure ISO C11, 0 B static .bss, 0 heap allocations, overflow-checked.
@@ -42,20 +42,32 @@ typedef struct {
     bool                zip_offset_aligned;
     bool                dm_valid;
     bool                gralloc_stride_ok;
+    bool                cross_segment_overlap;
+    bool                p_align_congruent;
     kira_art16_status_t status;
 } kira_art16_report_t;
 
 /*
  * Verifies an ELF64 little-endian binary for Android 15-17 16 KiB page-size compliance:
  *   - ELF64 magic (\x7fELF, ELFCLASS64, ELFDATA2LSB, EV_CURRENT) and bounds-checked phdr table
- *   - Every PT_LOAD segment has p_align >= 16384 (power of two) and
- *     (p_offset % 16384) == (p_vaddr % 16384)
+ *   - Every PT_LOAD segment has p_align >= 16384 (power of two),
+ *     (p_offset % 16384) == (p_vaddr % 16384), and full (p_offset % p_align) == (p_vaddr % p_align)
+ *   - No two non-empty PT_LOAD segments share a 16 KiB virtual page
  *   - Any PT_GNU_RELRO segment lies within a valid PT_LOAD segment and either
  *     ends on a 16 KiB boundary or occupies the full remainder of its writable PT_LOAD
  */
 kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                                             size_t len,
                                             kira_art16_report_t *out);
+
+/*
+ * Strict Layer-3 ELF64 verifier: runs kira_art16_verify_elf64 and additionally
+ * enforces full p_align congruence ((p_offset % p_align) == (p_vaddr % p_align))
+ * on every PT_LOAD segment.
+ */
+kira_art16_status_t kira_art16_verify_elf64_strict(const uint8_t *elf,
+                                                   size_t len,
+                                                   kira_art16_report_t *out);
 
 /*
  * Verifies that an APK-embedded native shared library (.so) can be mmap()'d directly:
@@ -103,6 +115,12 @@ uint32_t kira_art16_crc32(const uint8_t *data, size_t len);
  * Returns 0 on success, non-zero on failure.
  */
 int kira_art16_selftest(void);
+
+/*
+ * Runs Layer-3 self-tests for cross-segment 16 KiB page overlap and full
+ * p_align congruence. Returns 0 on success, non-zero on failure.
+ */
+int kira_art16_layer3_selftest(void);
 
 #ifdef __cplusplus
 }

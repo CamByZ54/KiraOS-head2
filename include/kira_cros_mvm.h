@@ -451,6 +451,15 @@ int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed);
 /* Self-contained unit test suite for Kira-TrapVMM; returns 0 on PASS. */
 int kira_trapvmm_selftest(void);
 
+/*
+ * 0-float INT8 seccomp syscall anomaly scorer (returns [0, 127], fail-closed 127).
+ */
+int8_t kira_mvm_syscall_anomaly_score_i8(uint32_t syscall_nr,
+                                             uint32_t unknown_streak,
+                                             uint32_t arg_anomaly_bits,
+                                             bool seccomp_active);
+int kira_seccomp_anomaly_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif

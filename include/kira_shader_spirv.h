@@ -1,15 +1,18 @@
 /*
- * KiraOS v2.7.0 - Khronos SPIR-V Binary Shader Module Inspector & Synthetic Builder
+ * KiraOS - Khronos SPIR-V Binary Shader Module Inspector & Synthetic Builder
  *
  * Production-grade C11 subsystem for Vulkan gaming in KiraOS:
- *   - Real Khronos SPIR-V binary word-stream & byte-stream parser
- *     (magic 0x07230203, endian-aware byte decoding, version (major<<16)|(minor<<8),
- *      generator ID, bound, schema == 0)
+ *   - Real Khronos SPIR-V binary word-stream, byte-stream, and 2 MiB HugePage
+ *     file-descriptor streaming parser (magic 0x07230203, endian-aware decoding,
+ *     version (major<<16)|(minor<<8), generator ID, full uint32_t bound, schema == 0)
  *   - Strict instruction-stream walker ((word_count << 16) | opcode) with
  *     overflow-safe bounds validation (rejects word_count == 0, truncated
  *     instructions, unterminated UTF-8 strings, out-of-bound IDs)
- *   - Extracts OpCapability (17), OpEntryPoint (15), OpExecutionMode (16),
- *     and OpDecorate (71: Location=30, Binding=33, DescriptorSet=34, etc.)
+ *   - Validates OpExtension (10), OpMemoryModel (14), OpEntryPoint (15),
+ *     OpExecutionMode (16), OpExecutionModeId (331), OpCapability (17),
+ *     OpSpecConstant{True,False,,Composite} (48..51), and OpDecorate (71)
+ *   - Visitor callback (kira_spv_visitor_fn) + summary counters eliminating
+ *     decorations[256] overflow failures
  *   - Synthetic SPIR-V module builder for compute/fragment/vertex shader pipelines
  */
 
@@ -31,12 +34,31 @@ extern "C" {
 #define KIRA_SPV_HEADER_BYTES        20u
 
 /* Khronos SPIR-V opcodes */
-#define KIRA_SPV_OP_NOP              0u
-#define KIRA_SPV_OP_STRING           7u
-#define KIRA_SPV_OP_ENTRY_POINT      15u
-#define KIRA_SPV_OP_EXECUTION_MODE   16u
-#define KIRA_SPV_OP_CAPABILITY       17u
-#define KIRA_SPV_OP_DECORATE         71u
+#define KIRA_SPV_OP_NOP                     0u
+#define KIRA_SPV_OP_STRING                  7u
+#define KIRA_SPV_OP_EXTENSION               10u
+#define KIRA_SPV_OP_MEMORY_MODEL            14u
+#define KIRA_SPV_OP_ENTRY_POINT             15u
+#define KIRA_SPV_OP_EXECUTION_MODE          16u
+#define KIRA_SPV_OP_CAPABILITY              17u
+#define KIRA_SPV_OP_SPEC_CONSTANT_TRUE      48u
+#define KIRA_SPV_OP_SPEC_CONSTANT_FALSE     49u
+#define KIRA_SPV_OP_SPEC_CONSTANT           50u
+#define KIRA_SPV_OP_SPEC_CONSTANT_COMPOSITE 51u
+#define KIRA_SPV_OP_DECORATE                71u
+#define KIRA_SPV_OP_EXECUTION_MODE_ID       331u
+
+/* Khronos SPIR-V Addressing Models (OpMemoryModel operand 0) */
+#define KIRA_SPV_ADDR_LOGICAL               0u
+#define KIRA_SPV_ADDR_PHYSICAL32            1u
+#define KIRA_SPV_ADDR_PHYSICAL64            2u
+#define KIRA_SPV_ADDR_PHYSICAL_STORAGE_64   5348u
+
+/* Khronos SPIR-V Memory Models (OpMemoryModel operand 1) */
+#define KIRA_SPV_MEM_SIMPLE                 0u
+#define KIRA_SPV_MEM_GLSL450                1u
+#define KIRA_SPV_MEM_OPENCL                 2u
+#define KIRA_SPV_MEM_VULKAN                 3u
 
 /* Khronos SPIR-V Capabilities (OpCapability operand) */
 #define KIRA_SPV_CAP_MATRIX          0u
@@ -71,6 +93,7 @@ extern "C" {
 /* Khronos SPIR-V Execution Modes (OpExecutionMode operand 1) */
 #define KIRA_SPV_MODE_ORIGIN_UPPER_LEFT       7u
 #define KIRA_SPV_MODE_LOCAL_SIZE              17u
+#define KIRA_SPV_MODE_LOCAL_SIZE_ID           38u
 
 /* Khronos SPIR-V Decorations (OpDecorate operand 1) */
 #define KIRA_SPV_DEC_BLOCK                    2u
@@ -81,13 +104,13 @@ extern "C" {
 #define KIRA_SPV_DEC_BINDING                  33u
 #define KIRA_SPV_DEC_DESCRIPTOR_SET           34u
 
-/* Fixed static table capacities (zero heap allocation) */
+/* Inline cache capacities & full uint32_t SPIR-V ID bound (no 4 MiB cap) */
 #define KIRA_SPV_MAX_CAPABILITIES     64u
 #define KIRA_SPV_MAX_ENTRY_POINTS     16u
 #define KIRA_SPV_MAX_DECORATIONS      256u
 #define KIRA_SPV_ENTRY_NAME_MAX       128u
 #define KIRA_SPV_MAX_INTERFACES       32u
-#define KIRA_SPV_MAX_BOUND            (4u * 1024u * 1024u)
+#define KIRA_SPV_MAX_BOUND            UINT32_MAX
 
 /* Status / error codes */
 typedef enum {
@@ -103,7 +126,8 @@ typedef enum {
     KIRA_SPV_ERR_MALFORMED_INST = -9,
     KIRA_SPV_ERR_MALFORMED_STRING = -10,
     KIRA_SPV_ERR_BAD_ID = -11,
-    KIRA_SPV_ERR_OVERFLOW = -12
+    KIRA_SPV_ERR_OVERFLOW = -12,
+    KIRA_SPV_ERR_IO = -13
 } kira_spv_status_t;
 
 /* Parsed SPIR-V header */
@@ -131,7 +155,7 @@ typedef struct {
     uint32_t local_size[3];
 } kira_spv_entry_point_t;
 
-/* Parsed OpDecorate record */
+/* Parsed OpDecorate record (inline cache up to KIRA_SPV_MAX_DECORATIONS) */
 typedef struct {
     uint32_t target_id;
     uint32_t decoration;
@@ -139,7 +163,21 @@ typedef struct {
     uint32_t literal;
 } kira_spv_decoration_t;
 
-/* Complete parsed SPIR-V module inspection result */
+/* Streaming instruction visitor event */
+typedef struct {
+    uint16_t    opcode;
+    uint16_t    word_count;
+    size_t      word_offset;
+    uint32_t    arg0;
+    uint32_t    arg1;
+    uint32_t    arg2;
+    const char *literal_str;
+} kira_spv_visit_info_t;
+
+typedef kira_spv_status_t (*kira_spv_visitor_fn)(const kira_spv_visit_info_t *info,
+                                                 void *user_data);
+
+/* Complete parsed SPIR-V module inspection result (~9 KiB struct) */
 typedef struct {
     kira_spv_header_t      header;
     size_t                 word_count;
@@ -154,6 +192,20 @@ typedef struct {
 
     kira_spv_decoration_t  decorations[KIRA_SPV_MAX_DECORATIONS];
     size_t                 decoration_count;
+
+    /* Summary counters (unbounded decoration & metadata telemetry) */
+    uint32_t               total_decoration_count;
+    uint32_t               overflow_decoration_count;
+    uint32_t               location_decoration_count;
+    uint32_t               binding_decoration_count;
+    uint32_t               descriptor_set_decoration_count;
+    uint32_t               builtin_decoration_count;
+    uint32_t               extension_count;
+    uint32_t               spec_constant_count;
+    uint32_t               execution_mode_id_count;
+    bool                   has_memory_model;
+    uint32_t               addressing_model;
+    uint32_t               memory_model;
 } kira_spv_module_t;
 
 /* Synthetic SPIR-V binary module builder */
@@ -185,6 +237,27 @@ kira_spv_status_t kira_spv_parse_words(const uint32_t *words,
 kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
                                        size_t byte_len,
                                        kira_spv_module_t *out);
+
+kira_spv_status_t kira_spv_parse_words_ex(const uint32_t *words,
+                                          size_t word_count,
+                                          kira_spv_visitor_fn visitor,
+                                          void *user_data,
+                                          kira_spv_module_t *out);
+
+kira_spv_status_t kira_spv_parse_bytes_ex(const uint8_t *bytes,
+                                          size_t byte_len,
+                                          kira_spv_visitor_fn visitor,
+                                          void *user_data,
+                                          kira_spv_module_t *out);
+
+/* Stream SPIR-V binary directly from a file descriptor via 2 MiB HugePage ring */
+kira_spv_status_t kira_spv_parse_fd(int fd,
+                                    kira_spv_visitor_fn visitor,
+                                    void *user_data,
+                                    kira_spv_module_t *out);
+
+/* Layer-3 self-test (returns 0 on pass) */
+int kira_shader_spirv_layer3_selftest(void);
 
 /* Inspection & query helpers */
 bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability);

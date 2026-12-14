@@ -10,9 +10,10 @@ extern "C" {
 #endif
 
 /*
- * N160 Kira-AbiNamespace
+ * Kira-AbiNamespace
  * Multi-ABI isolated library namespace graph, SipHash-2-4 keyed lookup table,
- * and fail-closed dynamic library open policy gate.
+ * caller-owned external segment/library table support, fail-closed dynamic
+ * library open policy gate, and 0-float INT8 anomaly scorer.
  *
  * Pure ISO C11, 0 B static .bss (all state in caller-owned kira_abins_ctx_t),
  * zero dynamic allocations, zero libm dependencies.
@@ -80,13 +81,16 @@ typedef struct {
 
 /* Caller-owned ABI namespace context (0 B static .bss) */
 typedef struct {
-    uint32_t         magic;
-    uint32_t         ns_present_mask;
-    uint32_t         lib_count;
-    uint32_t         reserved;
-    uint8_t          sip_key[16];
-    kira_abins_ns_t  namespaces[KIRA_ABINS_MAX_NS];
-    kira_abins_lib_t libs[KIRA_ABINS_MAX_LIBS];
+    uint32_t          magic;
+    uint32_t          ns_present_mask;
+    uint32_t          lib_count;
+    uint32_t          ext_lib_cap;
+    uint32_t          ext_lib_count;
+    uint32_t          reserved;
+    uint8_t           sip_key[16];
+    kira_abins_ns_t   namespaces[KIRA_ABINS_MAX_NS];
+    kira_abins_lib_t  libs[KIRA_ABINS_MAX_LIBS];
+    kira_abins_lib_t *ext_libs; /* Optional caller-owned external table (power-of-2 capacity) */
 } kira_abins_ctx_t;
 
 /* Library open policy validation request */
@@ -117,6 +121,15 @@ uint64_t kira_abins_siphash24(const uint8_t *data, size_t len, const uint8_t key
 int kira_abins_ctx_init(kira_abins_ctx_t *ctx, const uint8_t key[16]);
 
 /*
+ * Attaches (or detaches when ext_libs == NULL and ext_lib_cap == 0) a caller-owned
+ * external library table to remove the 64-entry inline table cap with no 4 MiB limit.
+ * `ext_lib_cap` must be a non-zero power of two when `ext_libs != NULL`.
+ */
+int kira_abins_ctx_set_ext_libs(kira_abins_ctx_t *ctx,
+                                kira_abins_lib_t *ext_libs,
+                                uint32_t ext_lib_cap);
+
+/*
  * Registers or updates an isolated namespace slot [0..31] with a non-transitive
  * direct reachability bitmask (`allow_mask`) and policy flags.
  */
@@ -127,7 +140,7 @@ int kira_abins_register_ns(kira_abins_ctx_t *ctx,
 
 /*
  * Registers a pinned library entry in `ns_id` inside the caller-owned
- * SipHash-2-4 open-addressed table (max 64 entries).
+ * SipHash-2-4 open-addressed table (uses `ext_libs` when attached, else inline 64-slot table).
  */
 int kira_abins_register_lib(kira_abins_ctx_t *ctx,
                             uint32_t ns_id,
@@ -158,12 +171,27 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
                                     const kira_abins_open_req_t *req);
 
 /*
+ * 0-float INT8 open-policy anomaly scorer returning [0, 127] (fail-closed 127 on invalid args).
+ * 0 indicates a clean, pinned, 1-hop confined open; higher values quantify policy/integrity risk.
+ */
+int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
+                                        const kira_abins_open_req_t *req);
+
+/*
  * Built-in unit self-test covering SipHash-2-4 test vectors, non-transitive
  * namespace isolation, KIRA_ABINS_FLAG_NO_WEAK tombstone, env injection,
- * permission/O_NOFOLLOW/traversal checks, and SHA-256/team_id pinning.
+ * permission/O_NOFOLLOW/traversal checks, SHA-256/team_id pinning,
+ * external table (> 64 entries), and INT8 anomaly scoring.
  * Returns 0 on PASS, non-zero on failure.
  */
 int kira_abins_selftest(void);
+
+/*
+ * Dedicated Layer-3 self-test covering >64-entry caller-owned `ext_libs`
+ * registration/lookup and 0-float INT8 open-policy anomaly scoring.
+ * Returns 0 on PASS, non-zero on failure.
+ */
+int kira_abins_layer3_selftest(void);
 
 #ifdef __cplusplus
 }

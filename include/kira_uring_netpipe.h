@@ -45,6 +45,11 @@ extern "C" {
 /* Zero-copy send threshold */
 #define KIRA_UNP_SEND_ZC_MIN_BYTES       4096u
 
+/* io_uring_register(2) opcode for registered ring FDs (Linux 5.18+) */
+#ifndef KIRA_UNP_IORING_REGISTER_RING_FDS
+#define KIRA_UNP_IORING_REGISTER_RING_FDS 20u
+#endif
+
 /* Landlock ABI v1..v8 scope & TSYNC capability bits */
 #define KIRA_UNP_LL_ABI_MIN              1u
 #define KIRA_UNP_LL_ABI_SCOPE_MIN        6u

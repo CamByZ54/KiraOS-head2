@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * KiraOS v0.1.0-alpha — RFC-W39 N149 Kira-ART16Gate Implementation
+ * KiraOS v0.1.0-alpha — Kira-ART16Gate Implementation
  * Android 15-17 16 KiB ELF/RELRO + .dm DexMetadata + gbm_gralloc Page-Alignment Gate
  *
  * Pure ISO C11, 0 B static .bss, 0 heap allocations, overflow-checked.
@@ -12,7 +12,8 @@
 /*
  * Contract: kira_art16_gate_module
  *   requires:   non-NULL ELF/APK buffer and len >= ELF header size.
- *   ensures:    verifies 16 KiB page alignment (p_align >= 16384) and RELRO bounds.
+ *   ensures:    verifies 16 KiB page alignment (p_align >= 16384), full p_align congruence,
+ *               cross-segment 16 KiB non-overlap, and RELRO bounds.
  *   terminates: bounded by program header count.
  *   effects:    writes output gate result only.
  */
@@ -191,8 +192,14 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
     bool     has_relro     = false;
     uint64_t relro_start   = 0ULL;
     uint64_t relro_end     = 0ULL;
+    uint64_t load_starts[KIRA_ART16_MAX_PHNUM];
+    uint64_t load_ends[KIRA_ART16_MAX_PHNUM];
+    uint32_t load_range_count = 0U;
 
-    /* Pass 1: inspect PT_LOAD segments and capture PT_GNU_RELRO */
+    rep.p_align_congruent     = true;
+    rep.cross_segment_overlap = false;
+
+    /* Pass 1: inspect PT_LOAD segments (16 KiB + full p_align congruence + page overlap) and capture PT_GNU_RELRO */
     for (uint16_t i = 0U; i < phnum; ++i) {
         const uint8_t *ph = elf + (size_t)phoff + (size_t)i * (size_t)phentsz;
         uint32_t p_type   = art16_rd32le(ph + 0U);
@@ -216,12 +223,42 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
             }
             rep.pt_load_count++;
 
-            if (p_align < (uint64_t)KIRA_ART16_PAGE_SIZE || !art16_is_pow2_u64(p_align)) {
+            bool pow2_16k = (p_align >= (uint64_t)KIRA_ART16_PAGE_SIZE) && art16_is_pow2_u64(p_align);
+            if (!pow2_16k) {
                 load_align_ok = false;
+                rep.p_align_congruent = false;
+            } else {
+                if ((p_offset & (p_align - 1ULL)) != (p_vaddr & (p_align - 1ULL))) {
+                    rep.p_align_congruent = false;
+                }
             }
             if ((p_offset % (uint64_t)KIRA_ART16_PAGE_SIZE) !=
                 (p_vaddr % (uint64_t)KIRA_ART16_PAGE_SIZE)) {
+                rep.p_align_congruent = false;
                 load_align_ok = false;
+            }
+
+            if (p_memsz > 0ULL) {
+                uint64_t raw_end = p_vaddr + p_memsz;
+                if (raw_end > UINT64_MAX - (uint64_t)KIRA_ART16_PAGE_MASK) {
+                    if (out != NULL) {
+                        *out = rep;
+                    }
+                    return KIRA_ART16_ERR_INVAL;
+                }
+                uint64_t va_start = p_vaddr & ~(uint64_t)KIRA_ART16_PAGE_MASK;
+                uint64_t va_end   = (raw_end + (uint64_t)KIRA_ART16_PAGE_MASK) & ~(uint64_t)KIRA_ART16_PAGE_MASK;
+
+                for (uint32_t k = 0U; k < load_range_count; ++k) {
+                    if (va_start < load_ends[k] && load_starts[k] < va_end) {
+                        rep.cross_segment_overlap = true;
+                        load_align_ok = false;
+                        break;
+                    }
+                }
+                load_starts[load_range_count] = va_start;
+                load_ends[load_range_count]   = va_end;
+                load_range_count++;
             }
         } else if (p_type == KIRA_PT_GNU_RELRO) {
             if (has_relro || p_memsz == 0ULL || p_vaddr > UINT64_MAX - p_memsz) {
@@ -290,6 +327,21 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
         *out = rep;
     }
     return rep.status;
+}
+
+kira_art16_status_t kira_art16_verify_elf64_strict(const uint8_t *elf,
+                                                   size_t len,
+                                                   kira_art16_report_t *out) {
+    kira_art16_report_t rep;
+    kira_art16_status_t rc = kira_art16_verify_elf64(elf, len, &rep);
+    if (rc == KIRA_ART16_OK && !rep.p_align_congruent) {
+        rep.status = KIRA_ART16_ERR_ALIGN_LOAD;
+        rc = KIRA_ART16_ERR_ALIGN_LOAD;
+    }
+    if (out != NULL) {
+        *out = rep;
+    }
+    return rc;
 }
 
 kira_art16_status_t kira_art16_verify_apk_so_offset(uint64_t zip_data_offset,
@@ -478,6 +530,46 @@ static void art16_build_selftest_elf(uint8_t buf[256],
     art16_wr64le(ph2 + 48U, 1ULL);
 }
 
+int kira_art16_layer3_selftest(void) {
+    uint8_t elf[256];
+    kira_art16_report_t rep;
+
+    /* 1. Cross-segment 16 KiB page overlap: PHDR0 [0x0000, 0x2000), PHDR1 [0x3000, 0x7000) */
+    art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
+    art16_wr64le(elf + 64U + 32U, 0x2000ULL);  /* ph0 p_filesz */
+    art16_wr64le(elf + 64U + 40U, 0x2000ULL);  /* ph0 p_memsz */
+    art16_wr64le(elf + 120U + 8U, 0x3000ULL);  /* ph1 p_offset */
+    art16_wr64le(elf + 120U + 16U, 0x3000ULL); /* ph1 p_vaddr (same 16 KiB page [0, 0x4000)) */
+    art16_wr64le(elf + 120U + 32U, 0x4000ULL);
+    art16_wr64le(elf + 120U + 40U, 0x4000ULL);
+    art16_wr64le(elf + 176U + 16U, 0x3000ULL); /* relro inside ph1 */
+    art16_wr64le(elf + 176U + 40U, 0x4000ULL);
+    if (kira_art16_verify_elf64(elf, sizeof(elf), &rep) != KIRA_ART16_ERR_ALIGN_LOAD ||
+        !rep.cross_segment_overlap) {
+        return -1;
+    }
+
+    /* 2. Full p_align congruence failure: p_align=64 KiB, p_offset=0x4000, p_vaddr=0x8000 */
+    art16_build_selftest_elf(elf, 0x10000ULL, 0x4000ULL);
+    if (kira_art16_verify_elf64_strict(elf, sizeof(elf), &rep) != KIRA_ART16_ERR_ALIGN_LOAD ||
+        rep.p_align_congruent || rep.cross_segment_overlap) {
+        return -2;
+    }
+
+    /* 3. Valid 64 KiB p_align congruence: p_offset=0x10000, p_vaddr=0x20000 */
+    art16_build_selftest_elf(elf, 0x10000ULL, 0x8000ULL);
+    art16_wr64le(elf + 120U + 8U, 0x10000ULL);
+    art16_wr64le(elf + 120U + 16U, 0x20000ULL);
+    art16_wr64le(elf + 176U + 8U, 0x10000ULL);
+    art16_wr64le(elf + 176U + 16U, 0x20000ULL);
+    if (kira_art16_verify_elf64_strict(elf, sizeof(elf), &rep) != KIRA_ART16_OK ||
+        !rep.p_align_congruent || rep.cross_segment_overlap) {
+        return -3;
+    }
+
+    return 0;
+}
+
 int kira_art16_selftest(void) {
     uint8_t elf[256];
     kira_art16_report_t rep;
@@ -485,7 +577,8 @@ int kira_art16_selftest(void) {
     /* 1. Valid 16 KiB aligned ELF64 + aligned RELRO (0x8000 + 0x4000 = 0xC000) */
     art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
     if (kira_art16_verify_elf64(elf, sizeof(elf), &rep) != KIRA_ART16_OK ||
-        rep.pt_load_count != 2U || rep.min_load_align != 0x4000ULL || !rep.relro_aligned) {
+        rep.pt_load_count != 2U || rep.min_load_align != 0x4000ULL || !rep.relro_aligned ||
+        !rep.p_align_congruent || rep.cross_segment_overlap) {
         return -1;
     }
 
@@ -536,6 +629,10 @@ int kira_art16_selftest(void) {
         kira_art16_verify_gralloc_stride(1920U, 1080U, 4U, 7680U, 8294400ULL) != KIRA_ART16_ERR_GRALLOC_STRIDE ||
         kira_art16_verify_gralloc_stride(0xFFFFFFFFU, 0xFFFFFFFFU, 4U, 0xFFFFFFFFU, 16384ULL) != KIRA_ART16_ERR_GRALLOC_STRIDE) {
         return -6;
+    }
+
+    if (kira_art16_layer3_selftest() != 0) {
+        return -7;
     }
 
     return 0;

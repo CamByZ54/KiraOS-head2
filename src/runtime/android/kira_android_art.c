@@ -1,6 +1,8 @@
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_android_art.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -466,9 +468,28 @@ int kira_art_oat_parse(const uint8_t *buf, size_t len, kira_art_oat_header_t *ou
         pos = val_start + val_len + 1U;
     }
 
-    out->kv_count          = count;
-    out->header_total_size = header_total;
+    out->kv_count                       = count;
+    out->header_total_size              = header_total;
+    out->executable_offset_16k_aligned  = ((out->executable_offset % KIRA_ART_OAT_EXEC_ALIGN) == 0U);
     return KIRA_ART_OK;
+}
+
+int kira_art_oat_verify_16k_exec(const kira_art_oat_header_t *hdr) {
+    if (hdr == NULL) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    if ((hdr->executable_offset % KIRA_ART_OAT_EXEC_ALIGN) != 0U) {
+        return KIRA_ART_ERR_BAD_ALIGN;
+    }
+    return KIRA_ART_OK;
+}
+
+int kira_art_oat_parse_16k(const uint8_t *buf, size_t len, kira_art_oat_header_t *out) {
+    int rc = kira_art_oat_parse(buf, len, out);
+    if (rc != KIRA_ART_OK) {
+        return rc;
+    }
+    return kira_art_oat_verify_16k_exec(out);
 }
 
 int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
@@ -617,11 +638,12 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
     }
 
     size_t read_cap = (size_t)st.st_size + 1U;
-    uint8_t *buf = (uint8_t *)malloc(read_cap);
-    if (buf == NULL) {
+    kira_huge_buf_t huge_buf;
+    if (!kira_huge_alloc(read_cap, false, &huge_buf) || huge_buf.ptr == NULL) {
         (void)close(fd);
         return KIRA_ART_ERR_IO;
     }
+    uint8_t *buf = (uint8_t *)huge_buf.ptr;
 
     size_t total = 0U;
     while (total < read_cap) {
@@ -630,7 +652,7 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
             if (errno == EINTR) {
                 continue;
             }
-            free(buf);
+            kira_huge_free(&huge_buf);
             (void)close(fd);
             return KIRA_ART_ERR_IO;
         }
@@ -642,11 +664,11 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
     (void)close(fd);
 
     if (total > KIRA_ART_MAX_FILE_INSPECT_BYTES) {
-        free(buf);
+        kira_huge_free(&huge_buf);
         return KIRA_ART_ERR_CAPACITY;
     }
     if (total < 4U) {
-        free(buf);
+        kira_huge_free(&huge_buf);
         return KIRA_ART_ERR_TRUNCATED;
     }
 
@@ -666,7 +688,7 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
         }
     }
 
-    free(buf);
+    kira_huge_free(&huge_buf);
     return rc;
 }
 
@@ -787,6 +809,7 @@ const char *kira_art_strerror(int err) {
         case KIRA_ART_ERR_BAD_CHECKSUM:  return "checksum mismatch";
         case KIRA_ART_ERR_OVERLAP:       return "overlapping or duplicate section";
         case KIRA_ART_ERR_IO:            return "file I/O or unsafe path error";
+        case KIRA_ART_ERR_BAD_ALIGN:     return "executable_offset not 16 KiB aligned";
         default:                         return "unknown error";
     }
 }
@@ -964,6 +987,59 @@ int kira_art_w28_selftest(void) {
     }
     rc = kira_art_validate_dm_profile(buf, n, &v);
     if (rc != -EFBIG || !v.rejected_zip_bomb || v.valid) {
+        return -6;
+    }
+
+    if (kira_art_layer3_selftest() != 0) {
+        return -7;
+    }
+
+    return 0;
+}
+
+int kira_art_layer3_selftest(void) {
+    /* 1. Verify lifted file inspect cap (> 1 MiB, > 4 MiB) and 2 MiB HugePage allocation */
+    if (KIRA_ART_MAX_FILE_INSPECT_BYTES <= (size_t)4U * 1024U * 1024U) {
+        return -1;
+    }
+    kira_huge_buf_t hbuf;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &hbuf) ||
+        hbuf.ptr == NULL || hbuf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_huge_free(&hbuf);
+        return -2;
+    }
+    kira_huge_free(&hbuf);
+
+    /* 2. Enforce OAT executable_offset % 16384 == 0 */
+    uint8_t oat_buf[256];
+    size_t oat_len = 0U;
+    const kira_art_oat_kv_input_t kv = {"compiler-filter", "speed"};
+    kira_art_oat_build_spec_t spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.version = "238";
+    spec.instruction_set = KIRA_ART_ISA_ARM64;
+    spec.dex_file_count = 1U;
+    spec.executable_offset = 0x1000U; /* 4 KiB misaligned */
+    spec.kv_pairs = &kv;
+    spec.kv_count = 1U;
+    spec.compute_adler32 = true;
+    if (kira_art_oat_build(&spec, oat_buf, sizeof(oat_buf), &oat_len) != KIRA_ART_OK) {
+        return -3;
+    }
+
+    kira_art_oat_header_t hdr;
+    if (kira_art_oat_parse_16k(oat_buf, oat_len, &hdr) != KIRA_ART_ERR_BAD_ALIGN ||
+        hdr.executable_offset_16k_aligned) {
+        return -4;
+    }
+
+    spec.executable_offset = 0x4000U; /* 16 KiB aligned */
+    if (kira_art_oat_build(&spec, oat_buf, sizeof(oat_buf), &oat_len) != KIRA_ART_OK) {
+        return -5;
+    }
+    if (kira_art_oat_parse_16k(oat_buf, oat_len, &hdr) != KIRA_ART_OK ||
+        !hdr.executable_offset_16k_aligned ||
+        kira_art_oat_verify_16k_exec(&hdr) != KIRA_ART_OK) {
         return -6;
     }
 

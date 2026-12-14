@@ -151,6 +151,88 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
 int kira_hive_read_serial(const kira_hive_kv_t *hive, uint32_t key_hash, void *out_buf, uint32_t cap, uint32_t *out_len);
 int kira_sealed_hive_selftest(void);
 
+/* =========================================================================
+ * Layer-3 HugePage Bin Cache Hive (kira_hive_v2_t)
+ *   - ~96 B handle managing unbounded 2 MiB MADV_HUGEPAGE bins via kira_huge_alloc
+ *   - Per-bin bin_crc32c + directory dir_crc32c integrity headers
+ *   - Slicing-by-8 / __SSE4_2__ Castagnoli CRC32C
+ *   - Iterative kira_hive_verify() (zero recursion)
+ *   - O(1) dual FNV-1a / XXH32 open-addressing hash index
+ * ========================================================================= */
+#define KIRA_HIVE_V2_MAGIC          0x4B49524856320001ULL
+#define KIRA_HIVE_BIN_MAGIC         0x4E42484Bu
+#define KIRA_HIVE_CELL_MAGIC        0x4C43484Bu
+#define KIRA_HIVE_V2_BIN_BYTES      (2u * 1024u * 1024u)
+#define KIRA_HIVE_V2_INIT_INDEX_CAP 4096u
+
+typedef struct {
+    uint32_t magic;       /* KIRA_HIVE_BIN_MAGIC */
+    uint32_t bin_id;
+    uint32_t capacity;    /* total mapped bytes in bin (>= 2 MiB) */
+    uint32_t used_bytes;  /* bytes used including this header */
+    uint32_t cell_count;
+    uint32_t bin_crc32c;  /* CRC32C over bin header (excluding bin_crc32c) + payload */
+    uint64_t epoch;
+} kira_hive_bin_hdr_t;
+
+typedef struct {
+    uint32_t magic;       /* KIRA_HIVE_CELL_MAGIC */
+    uint32_t key_hash;    /* FNV-1a 32-bit hash (non-zero) */
+    uint32_t xxh32_hash;  /* XXH32 32-bit hash */
+    uint32_t val_len;
+    uint32_t serial;      /* even = committed, odd = write in progress */
+    uint32_t cell_crc32c; /* CRC32C over key_hash, xxh32_hash, val_len, payload */
+} kira_hive_cell_v2_t;
+
+typedef struct {
+    uint32_t key_hash;    /* FNV-1a 32-bit (0 = empty) */
+    uint32_t xxh32_hash;  /* XXH32 32-bit */
+    uint32_t bin_id;
+    uint32_t cell_offset; /* byte offset of kira_hive_cell_v2_t in bin */
+    uint32_t val_len;
+    uint32_t serial;
+} kira_hive_idx_slot_t;
+
+typedef struct {
+    void    *ptr;
+    size_t   mapped_len;
+    uint32_t capacity;
+    uint32_t used_bytes;
+    uint32_t cell_count;
+    uint32_t bin_crc32c;
+    bool     hugepage_hint;
+} kira_hive_bin_t;
+
+typedef struct {
+    uint64_t         magic;
+    uint64_t         epoch;
+    void            *dir_ptr;
+    size_t           dir_mapped_len;
+    kira_hive_bin_t *bins;
+    uint32_t         bin_count;
+    uint32_t         bin_cap;
+    uint32_t         cell_count;
+    uint32_t         index_cap;
+    uint32_t         index_mask;
+    uint32_t         index_used;
+    uint32_t         dir_crc32c;
+    uint32_t         flags;
+    uint64_t         total_payload_bytes;
+    uint64_t         total_allocated_bytes;
+    bool             dir_hugepage_hint;
+} kira_hive_v2_t;
+
+uint32_t kira_hive_fnv1a_32(const void *data, size_t len);
+uint32_t kira_hive_xxh32(const void *data, size_t len, uint32_t seed);
+int kira_hive_v2_init(kira_hive_v2_t *hive);
+void kira_hive_v2_free(kira_hive_v2_t *hive);
+int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
+                     const void *val, uint32_t val_len);
+int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len,
+                     void *out_buf, uint32_t cap, uint32_t *out_len);
+int kira_hive_verify(const kira_hive_v2_t *hive);
+int kira_hive_v2_selftest(void);
+
 #ifdef __cplusplus
 }
 #endif

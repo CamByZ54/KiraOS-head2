@@ -265,6 +265,89 @@ static void sha1_process_block(uint32_t state[5], const uint8_t block[64]) {
     state[4] += e;
 }
 
+typedef struct {
+    uint32_t state[5];
+    uint64_t total_bytes;
+    uint8_t  block[64];
+    size_t   block_len;
+} kira_dxvk_sha1_ctx_t;
+
+static void sha1_ctx_init(kira_dxvk_sha1_ctx_t *ctx) {
+    ctx->state[0] = 0x67452301U;
+    ctx->state[1] = 0xEFCDAB89U;
+    ctx->state[2] = 0x98BADCFEU;
+    ctx->state[3] = 0x10325476U;
+    ctx->state[4] = 0xC3D2E1F0U;
+    ctx->total_bytes = 0ULL;
+    ctx->block_len = 0U;
+}
+
+static kira_dxvk_status_t sha1_ctx_update(kira_dxvk_sha1_ctx_t *ctx,
+                                          const uint8_t *data,
+                                          size_t len) {
+    if (ctx == NULL || (data == NULL && len > 0U)) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (len == 0U) {
+        return KIRA_DXVK_OK;
+    }
+    if ((uint64_t)len > (UINT64_MAX / 8ULL) - ctx->total_bytes) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    ctx->total_bytes += (uint64_t)len;
+
+    size_t offset = 0U;
+    if (ctx->block_len > 0U) {
+        size_t need = 64U - ctx->block_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->block + ctx->block_len, data, take);
+        ctx->block_len += take;
+        offset += take;
+        if (ctx->block_len == 64U) {
+            sha1_process_block(ctx->state, ctx->block);
+            ctx->block_len = 0U;
+        }
+    }
+
+    while (len - offset >= 64U) {
+        sha1_process_block(ctx->state, data + offset);
+        offset += 64U;
+    }
+
+    size_t rem = len - offset;
+    if (rem > 0U) {
+        memcpy(ctx->block, data + offset, rem);
+        ctx->block_len = rem;
+    }
+    return KIRA_DXVK_OK;
+}
+
+static void sha1_ctx_final(kira_dxvk_sha1_ctx_t *ctx,
+                           uint8_t out_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = ctx->block_len;
+    if (rem > 0U) {
+        memcpy(tail, ctx->block, rem);
+    }
+    tail[rem] = 0x80U;
+
+    size_t pad_blocks = (rem + 1U + 8U <= 64U) ? 1U : 2U;
+    size_t total_tail = pad_blocks * 64U;
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+    write_u32_be(tail + total_tail - 8U, (uint32_t)(bit_len >> 32));
+    write_u32_be(tail + total_tail - 4U, (uint32_t)(bit_len & 0xFFFFFFFFULL));
+
+    sha1_process_block(ctx->state, tail);
+    if (pad_blocks == 2U) {
+        sha1_process_block(ctx->state, tail + 64U);
+    }
+
+    for (size_t i = 0U; i < 5U; ++i) {
+        write_u32_be(out_hash + (i * 4U), ctx->state[i]);
+    }
+}
+
 /*
  * Contract: kira_dxvk_sha1
  *   requires:   out_hash != NULL; data != NULL if len > 0; len <= UINT64_MAX / 8.
@@ -285,42 +368,13 @@ kira_dxvk_status_t kira_dxvk_sha1(const uint8_t *data,
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
 
-    uint32_t state[5] = {
-        0x67452301U,
-        0xEFCDAB89U,
-        0x98BADCFEU,
-        0x10325476U,
-        0xC3D2E1F0U
-    };
-
-    size_t offset = 0U;
-    while (len - offset >= 64U) {
-        sha1_process_block(state, data + offset);
-        offset += 64U;
+    kira_dxvk_sha1_ctx_t ctx;
+    sha1_ctx_init(&ctx);
+    kira_dxvk_status_t st = sha1_ctx_update(&ctx, data, len);
+    if (st != KIRA_DXVK_OK) {
+        return st;
     }
-
-    uint8_t tail[128];
-    memset(tail, 0, sizeof(tail));
-    size_t rem = len - offset;
-    if (rem > 0U) {
-        memcpy(tail, data + offset, rem);
-    }
-    tail[rem] = 0x80U;
-
-    size_t pad_blocks = (rem + 1U + 8U <= 64U) ? 1U : 2U;
-    size_t total_tail = pad_blocks * 64U;
-    uint64_t bit_len = (uint64_t)len * 8ULL;
-    write_u32_be(tail + total_tail - 8U, (uint32_t)(bit_len >> 32));
-    write_u32_be(tail + total_tail - 4U, (uint32_t)(bit_len & 0xFFFFFFFFULL));
-
-    sha1_process_block(state, tail);
-    if (pad_blocks == 2U) {
-        sha1_process_block(state, tail + 64U);
-    }
-
-    for (size_t i = 0U; i < 5U; ++i) {
-        write_u32_be(out_hash + (i * 4U), state[i]);
-    }
+    sha1_ctx_final(&ctx, out_hash);
     return KIRA_DXVK_OK;
 }
 
@@ -615,8 +669,7 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         return KIRA_DXVK_ERR_IO;
     }
 
-    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_CACHE_MAX_FILE_BYTES ||
-        (uint64_t)sb.st_size > (uint64_t)SIZE_MAX) {
+    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_MAX_CACHE_BYTES) {
         close(fd);
         if (out != NULL) {
             out->status = KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
@@ -624,108 +677,201 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
     }
 
-    size_t file_len = (size_t)sb.st_size;
-    kira_huge_buf_t stage_arena = { NULL, 0U, false };
-    uint8_t *buf = NULL;
-    if (file_len > 0U) {
-        if (!kira_huge_alloc(file_len, false, &stage_arena) || stage_arena.ptr == NULL) {
+    const uint64_t file_len = (uint64_t)sb.st_size;
+    kira_dxvk_status_t st = KIRA_DXVK_OK;
+    uint32_t entries_checked = 0U;
+    size_t corrupt_offset = 0U;
+
+    if (file_len < (uint64_t)KIRA_DXVK_CACHE_HEADER_SIZE) {
+        close(fd);
+        st = KIRA_DXVK_ERR_TRUNCATED;
+        corrupt_offset = (size_t)file_len;
+    } else {
+        kira_huge_buf_t stage_arena = { 0 };
+        if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &stage_arena) ||
+            stage_arena.ptr == NULL) {
             close(fd);
             if (out != NULL) {
                 out->status = KIRA_DXVK_ERR_IO;
             }
             return KIRA_DXVK_ERR_IO;
         }
-        buf = (uint8_t *)stage_arena.ptr;
-        size_t total_read = 0U;
-        while (total_read < file_len) {
-            ssize_t r = read(fd, buf + total_read, file_len - total_read);
+
+        uint8_t *ring = (uint8_t *)stage_arena.ptr;
+        const size_t ring_cap = KIRA_HUGEPAGE_SIZE;
+        size_t ring_pos = 0U;
+        size_t ring_len = 0U;
+        uint64_t file_offset = 0ULL;
+        bool io_err = false;
+        bool eof = false;
+
+        /* Fill initial window for header */
+        while (ring_len < KIRA_DXVK_CACHE_HEADER_SIZE && !eof) {
+            ssize_t r = read(fd, ring + ring_len, ring_cap - ring_len);
             if (r < 0) {
                 if (errno == EINTR) {
                     continue;
                 }
-                kira_huge_free(&stage_arena);
-                close(fd);
-                if (out != NULL) {
-                    out->status = KIRA_DXVK_ERR_IO;
-                }
-                return KIRA_DXVK_ERR_IO;
+                io_err = true;
+                break;
             }
             if (r == 0) {
-                kira_huge_free(&stage_arena);
-                close(fd);
-                if (out != NULL) {
-                    out->status = KIRA_DXVK_ERR_IO;
-                }
-                return KIRA_DXVK_ERR_IO;
+                eof = true;
+                break;
             }
-            total_read += (size_t)r;
+            ring_len += (size_t)r;
         }
-    }
-    close(fd);
 
-    kira_dxvk_status_t st = KIRA_DXVK_OK;
-    uint32_t entries_checked = 0U;
-    size_t corrupt_offset = 0U;
+        if (io_err) {
+            st = KIRA_DXVK_ERR_IO;
+        } else if (ring_len < KIRA_DXVK_CACHE_HEADER_SIZE) {
+            st = KIRA_DXVK_ERR_TRUNCATED;
+            corrupt_offset = ring_len;
+        } else {
+            kira_dxvk_cache_header_t hdr;
+            st = kira_dxvk_cache_header_parse(ring, ring_len, &hdr);
+            if (st == KIRA_DXVK_ERR_BAD_MAGIC) {
+                corrupt_offset = 0U;
+            } else if (st == KIRA_DXVK_ERR_INVALID_HEADER) {
+                corrupt_offset = 4U;
+            } else if (st == KIRA_DXVK_OK) {
+                const uint32_t entry_hdr_size = hdr.entry_size;
+                ring_pos = KIRA_DXVK_CACHE_HEADER_SIZE;
+                file_offset = (uint64_t)KIRA_DXVK_CACHE_HEADER_SIZE;
 
-    if (file_len < KIRA_DXVK_CACHE_HEADER_SIZE) {
-        st = KIRA_DXVK_ERR_TRUNCATED;
-        corrupt_offset = file_len;
-    } else {
-        kira_dxvk_cache_header_t hdr;
-        st = kira_dxvk_cache_header_parse(buf, file_len, &hdr);
-        if (st == KIRA_DXVK_ERR_BAD_MAGIC) {
-            corrupt_offset = 0U;
-        } else if (st == KIRA_DXVK_ERR_INVALID_HEADER) {
-            corrupt_offset = 4U;
-        } else if (st == KIRA_DXVK_OK) {
-            const uint32_t entry_hdr_size = hdr.entry_size;
-            size_t offset = KIRA_DXVK_CACHE_HEADER_SIZE;
+                while (file_offset < file_len) {
+                    uint64_t entry_start = file_offset;
+                    if ((file_len - file_offset) < (uint64_t)entry_hdr_size) {
+                        st = KIRA_DXVK_ERR_TRUNCATED;
+                        corrupt_offset = (size_t)entry_start;
+                        break;
+                    }
 
-            while (offset < file_len) {
-                size_t entry_start = offset;
-                if ((file_len - offset) < (size_t)entry_hdr_size) {
-                    st = KIRA_DXVK_ERR_TRUNCATED;
-                    corrupt_offset = entry_start;
-                    break;
-                }
+                    /* Ensure entry_hdr_size bytes are contiguous in the 2 MiB ring */
+                    if ((ring_len - ring_pos) < (size_t)entry_hdr_size) {
+                        size_t avail = ring_len - ring_pos;
+                        if (avail > 0U && ring_pos > 0U) {
+                            memmove(ring, ring + ring_pos, avail);
+                        }
+                        ring_pos = 0U;
+                        ring_len = avail;
+                        while (ring_len < (size_t)entry_hdr_size && !eof) {
+                            ssize_t r = read(fd, ring + ring_len, ring_cap - ring_len);
+                            if (r < 0) {
+                                if (errno == EINTR) {
+                                    continue;
+                                }
+                                io_err = true;
+                                break;
+                            }
+                            if (r == 0) {
+                                eof = true;
+                                break;
+                            }
+                            ring_len += (size_t)r;
+                        }
+                        if (io_err) {
+                            st = KIRA_DXVK_ERR_IO;
+                            break;
+                        }
+                        if ((ring_len - ring_pos) < (size_t)entry_hdr_size) {
+                            st = KIRA_DXVK_ERR_TRUNCATED;
+                            corrupt_offset = (size_t)entry_start;
+                            break;
+                        }
+                    }
 
-                const uint8_t *eh = buf + offset;
-                uint32_t data_size = read_u32_le(eh + 4U);
-                const uint8_t *expected_sha1 = eh + 8U;
-                offset += (size_t)entry_hdr_size;
+                    const uint8_t *eh = ring + ring_pos;
+                    uint32_t data_size = read_u32_le(eh + 4U);
+                    uint8_t expected_sha1[KIRA_DXVK_SHA1_DIGEST_SIZE];
+                    memcpy(expected_sha1, eh + 8U, KIRA_DXVK_SHA1_DIGEST_SIZE);
 
-                if ((file_len - offset) < (size_t)data_size) {
-                    st = KIRA_DXVK_ERR_TRUNCATED;
-                    corrupt_offset = offset;
-                    break;
-                }
+                    ring_pos += (size_t)entry_hdr_size;
+                    file_offset += (uint64_t)entry_hdr_size;
+                    uint64_t payload_start = file_offset;
 
-                if (verify_hashes) {
-                    uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
-                    st = kira_dxvk_sha1(buf + offset, (size_t)data_size, computed);
+                    if ((file_len - file_offset) < (uint64_t)data_size) {
+                        st = KIRA_DXVK_ERR_TRUNCATED;
+                        corrupt_offset = (size_t)payload_start;
+                        break;
+                    }
+
+                    kira_dxvk_sha1_ctx_t sha_ctx;
+                    if (verify_hashes) {
+                        sha1_ctx_init(&sha_ctx);
+                    }
+
+                    uint64_t rem_payload = (uint64_t)data_size;
+                    while (rem_payload > 0ULL) {
+                        if (ring_pos == ring_len) {
+                            ring_pos = 0U;
+                            ring_len = 0U;
+                            ssize_t r = read(fd, ring, ring_cap);
+                            if (r < 0) {
+                                if (errno == EINTR) {
+                                    continue;
+                                }
+                                io_err = true;
+                                break;
+                            }
+                            if (r == 0) {
+                                eof = true;
+                                break;
+                            }
+                            ring_len = (size_t)r;
+                        }
+                        size_t avail = ring_len - ring_pos;
+                        size_t chunk = ((uint64_t)avail < rem_payload)
+                                           ? avail
+                                           : (size_t)rem_payload;
+                        if (verify_hashes) {
+                            st = sha1_ctx_update(&sha_ctx, ring + ring_pos, chunk);
+                            if (st != KIRA_DXVK_OK) {
+                                corrupt_offset = (size_t)payload_start;
+                                break;
+                            }
+                        }
+                        ring_pos += chunk;
+                        file_offset += (uint64_t)chunk;
+                        rem_payload -= (uint64_t)chunk;
+                    }
+
+                    if (io_err) {
+                        st = KIRA_DXVK_ERR_IO;
+                        break;
+                    }
                     if (st != KIRA_DXVK_OK) {
-                        corrupt_offset = offset;
                         break;
                     }
-                    if (!ct_equal_20(computed, expected_sha1)) {
-                        st = KIRA_DXVK_ERR_HASH_MISMATCH;
-                        corrupt_offset = offset;
+                    if (rem_payload > 0ULL) {
+                        st = KIRA_DXVK_ERR_TRUNCATED;
+                        corrupt_offset = (size_t)file_offset;
                         break;
                     }
-                }
 
-                if (entries_checked == UINT32_MAX) {
-                    st = KIRA_DXVK_ERR_TABLE_FULL;
-                    corrupt_offset = entry_start;
-                    break;
+                    if (verify_hashes) {
+                        uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
+                        sha1_ctx_final(&sha_ctx, computed);
+                        if (!ct_equal_20(computed, expected_sha1)) {
+                            st = KIRA_DXVK_ERR_HASH_MISMATCH;
+                            corrupt_offset = (size_t)payload_start;
+                            break;
+                        }
+                    }
+
+                    if (entries_checked == UINT32_MAX) {
+                        st = KIRA_DXVK_ERR_TABLE_FULL;
+                        corrupt_offset = (size_t)entry_start;
+                        break;
+                    }
+                    entries_checked++;
                 }
-                entries_checked++;
-                offset += (size_t)data_size;
             }
         }
-    }
 
-    kira_huge_free(&stage_arena);
+        kira_huge_free(&stage_arena);
+        close(fd);
+    }
 
     if (st == KIRA_DXVK_OK) {
         if (out != NULL) {
@@ -1914,5 +2060,301 @@ int kira_dxvk_compat_selftest(void) {
     if (kira_dxvk_validate_compat(&no_tl) != KIRA_DXVK_ERR_INVALID_VALUE) return -6;
     if (kira_dxvk_validate_compat(&over_bg) != KIRA_DXVK_ERR_INVALID_VALUE) return -7;
     if (kira_dxvk_validate_compat(&over_mx) != KIRA_DXVK_ERR_INVALID_VALUE) return -8;
+    return 0;
+}
+
+/* ========================================================================== */
+/* Order-Independent PSO Key & Generation-Tagged State Handles                */
+/* ========================================================================== */
+
+static uint64_t dxvk_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+typedef struct {
+    uint64_t stage_hashes[8];
+    uint32_t stage_mask;
+    uint32_t state_count;
+    uint64_t render_state_xor;
+    uint64_t render_state_sum;
+    uint64_t render_state_prod;
+    uint32_t layout_crc32c;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+    bool     finalized;
+} kira_dxvk_pso_key_t;
+
+static void kira_dxvk_pso_key_init(kira_dxvk_pso_key_t *key) {
+    if (key == NULL) {
+        return;
+    }
+    memset(key, 0, sizeof(*key));
+    key->render_state_prod = 1ULL;
+}
+
+static kira_dxvk_status_t kira_dxvk_pso_key_add_stage(
+    kira_dxvk_pso_key_t *key,
+    uint8_t stage_bit,
+    const uint8_t spirv_sha1[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
+    if (key == NULL || spirv_sha1 == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    uint32_t slot = 8U;
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        if (stage_bit == (uint8_t)(1U << i)) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 8U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0U; i < KIRA_DXVK_SHA1_DIGEST_SIZE; ++i) {
+        h ^= (uint64_t)spirv_sha1[i];
+        h *= 0x100000001B3ULL;
+    }
+    key->stage_hashes[slot] = dxvk_splitmix64(h ^ (uint64_t)slot);
+    key->stage_mask |= (uint32_t)stage_bit;
+    key->finalized = false;
+    return KIRA_DXVK_OK;
+}
+
+static kira_dxvk_status_t kira_dxvk_pso_key_add_state(kira_dxvk_pso_key_t *key,
+                                                      uint32_t state_tag,
+                                                      uint32_t state_val) {
+    if (key == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    uint64_t token = ((uint64_t)state_tag << 32) | (uint64_t)state_val;
+    uint64_t mixed = dxvk_splitmix64(token);
+    uint64_t odd_mixed = mixed | 1ULL;
+    key->render_state_xor  ^= mixed;
+    key->render_state_sum  += mixed;
+    key->render_state_prod *= odd_mixed;
+    key->state_count++;
+    key->finalized = false;
+    return KIRA_DXVK_OK;
+}
+
+static void kira_dxvk_pso_key_set_layout(kira_dxvk_pso_key_t *key, uint32_t layout_crc) {
+    if (key == NULL) {
+        return;
+    }
+    key->layout_crc32c = layout_crc;
+    key->finalized = false;
+}
+
+static void kira_dxvk_pso_key_finalize(kira_dxvk_pso_key_t *key) {
+    if (key == NULL) {
+        return;
+    }
+    uint64_t lo = dxvk_splitmix64(((uint64_t)key->stage_mask << 32) | (uint64_t)key->state_count);
+    uint64_t hi = dxvk_splitmix64((uint64_t)key->layout_crc32c ^ key->render_state_xor);
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        if ((key->stage_mask & (1U << i)) != 0U) {
+            lo = dxvk_splitmix64(lo ^ key->stage_hashes[i]);
+            hi = dxvk_splitmix64(hi + key->stage_hashes[i]);
+        }
+    }
+    lo = dxvk_splitmix64(lo ^ key->render_state_sum);
+    hi = dxvk_splitmix64(hi ^ key->render_state_prod);
+    key->digest_lo = lo;
+    key->digest_hi = hi;
+    key->finalized = true;
+}
+
+static bool kira_dxvk_pso_key_equal(const kira_dxvk_pso_key_t *a,
+                                    const kira_dxvk_pso_key_t *b) {
+    if (a == NULL || b == NULL || !a->finalized || !b->finalized) {
+        return false;
+    }
+    return a->digest_lo == b->digest_lo &&
+           a->digest_hi == b->digest_hi &&
+           a->stage_mask == b->stage_mask &&
+           a->state_count == b->state_count &&
+           a->layout_crc32c == b->layout_crc32c;
+}
+
+/* Generation-tagged state handles (zero .bss, < 64 KiB caller-owned table) */
+#define KIRA_DXVK_STATE_SLOTS    128U
+#define KIRA_DXVK_HANDLE_VALID   (1U << 0)
+#define KIRA_DXVK_HANDLE_DESTROY (1U << 1)
+
+typedef struct {
+    uint32_t index;
+    uint32_t generation;
+} kira_dxvk_state_handle_t;
+
+typedef struct {
+    uint32_t            generation;
+    uint32_t            flags;
+    kira_dxvk_pso_key_t pso_key;
+} kira_dxvk_state_slot_t;
+
+typedef struct {
+    kira_dxvk_state_slot_t slots[KIRA_DXVK_STATE_SLOTS];
+    uint32_t               active_count;
+} kira_dxvk_state_table_t;
+
+static void kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl) {
+    if (tbl == NULL) {
+        return;
+    }
+    memset(tbl, 0, sizeof(*tbl));
+    for (uint32_t i = 0U; i < KIRA_DXVK_STATE_SLOTS; ++i) {
+        tbl->slots[i].generation = 1U;
+    }
+}
+
+static kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
+                                                 const kira_dxvk_pso_key_t *key,
+                                                 kira_dxvk_state_handle_t *out_handle) {
+    if (tbl == NULL || key == NULL || out_handle == NULL || !key->finalized) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0U; i < KIRA_DXVK_STATE_SLOTS; ++i) {
+        if ((tbl->slots[i].flags & KIRA_DXVK_HANDLE_VALID) == 0U) {
+            if (tbl->slots[i].generation == 0U) {
+                tbl->slots[i].generation = 1U;
+            }
+            tbl->slots[i].flags = KIRA_DXVK_HANDLE_VALID;
+            tbl->slots[i].pso_key = *key;
+            tbl->active_count++;
+            out_handle->index = i;
+            out_handle->generation = tbl->slots[i].generation;
+            return KIRA_DXVK_OK;
+        }
+    }
+    return KIRA_DXVK_ERR_TABLE_FULL;
+}
+
+static bool kira_dxvk_state_lookup(const kira_dxvk_state_table_t *tbl,
+                                   kira_dxvk_state_handle_t handle,
+                                   kira_dxvk_pso_key_t *out_key) {
+    if (tbl == NULL || handle.index >= KIRA_DXVK_STATE_SLOTS || handle.generation == 0U) {
+        return false;
+    }
+    const kira_dxvk_state_slot_t *slot = &tbl->slots[handle.index];
+    if ((slot->flags & KIRA_DXVK_HANDLE_VALID) == 0U ||
+        (slot->flags & KIRA_DXVK_HANDLE_DESTROY) != 0U ||
+        slot->generation != handle.generation) {
+        return false;
+    }
+    if (out_key != NULL) {
+        *out_key = slot->pso_key;
+    }
+    return true;
+}
+
+static kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
+                                                  kira_dxvk_state_handle_t handle) {
+    if (tbl == NULL || handle.index >= KIRA_DXVK_STATE_SLOTS || handle.generation == 0U) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    kira_dxvk_state_slot_t *slot = &tbl->slots[handle.index];
+    if ((slot->flags & KIRA_DXVK_HANDLE_VALID) == 0U ||
+        (slot->flags & KIRA_DXVK_HANDLE_DESTROY) != 0U ||
+        slot->generation != handle.generation) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    slot->flags = KIRA_DXVK_HANDLE_DESTROY;
+    slot->generation++;
+    if (slot->generation == 0U) {
+        slot->generation = 1U;
+    }
+    memset(&slot->pso_key, 0, sizeof(slot->pso_key));
+    if (tbl->active_count > 0U) {
+        tbl->active_count--;
+    }
+    return KIRA_DXVK_OK;
+}
+
+int kira_dxvk_layer3_selftest(void);
+
+int kira_dxvk_layer3_selftest(void) {
+    /* 1. Incremental SHA-1 vs one-shot SHA-1 across chunk boundaries */
+    uint8_t msg[192];
+    for (size_t i = 0U; i < sizeof(msg); ++i) {
+        msg[i] = (uint8_t)((i * 37U) ^ 0x5AU);
+    }
+    uint8_t oneshot[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    if (kira_dxvk_sha1(msg, sizeof(msg), oneshot) != KIRA_DXVK_OK) {
+        return -1;
+    }
+    kira_dxvk_sha1_ctx_t ctx;
+    sha1_ctx_init(&ctx);
+    if (sha1_ctx_update(&ctx, msg, 13U) != KIRA_DXVK_OK ||
+        sha1_ctx_update(&ctx, msg + 13U, 71U) != KIRA_DXVK_OK ||
+        sha1_ctx_update(&ctx, msg + 84U, sizeof(msg) - 84U) != KIRA_DXVK_OK) {
+        return -2;
+    }
+    uint8_t incr[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    sha1_ctx_final(&ctx, incr);
+    if (!ct_equal_20(oneshot, incr)) {
+        return -3;
+    }
+
+    /* 2. Order-independent PSO key */
+    uint8_t vs_sha[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    uint8_t fs_sha[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    memset(vs_sha, 0x11, sizeof(vs_sha));
+    memset(fs_sha, 0x22, sizeof(fs_sha));
+
+    kira_dxvk_pso_key_t k1;
+    kira_dxvk_pso_key_init(&k1);
+    (void)kira_dxvk_pso_key_add_stage(&k1, KIRA_DXVK_STAGE_VS, vs_sha);
+    (void)kira_dxvk_pso_key_add_stage(&k1, KIRA_DXVK_STAGE_FS, fs_sha);
+    (void)kira_dxvk_pso_key_add_state(&k1, 10U, 1U);
+    (void)kira_dxvk_pso_key_add_state(&k1, 20U, 2U);
+    kira_dxvk_pso_key_set_layout(&k1, 0xABCD1234U);
+    kira_dxvk_pso_key_finalize(&k1);
+
+    kira_dxvk_pso_key_t k2;
+    kira_dxvk_pso_key_init(&k2);
+    (void)kira_dxvk_pso_key_add_state(&k2, 20U, 2U);
+    (void)kira_dxvk_pso_key_add_stage(&k2, KIRA_DXVK_STAGE_FS, fs_sha);
+    (void)kira_dxvk_pso_key_add_state(&k2, 10U, 1U);
+    (void)kira_dxvk_pso_key_add_stage(&k2, KIRA_DXVK_STAGE_VS, vs_sha);
+    kira_dxvk_pso_key_set_layout(&k2, 0xABCD1234U);
+    kira_dxvk_pso_key_finalize(&k2);
+
+    if (!kira_dxvk_pso_key_equal(&k1, &k2)) {
+        return -4;
+    }
+
+    /* 3. Generation-tagged state handles (ABA / stale handle rejection) */
+    kira_dxvk_state_table_t tbl;
+    kira_dxvk_state_table_init(&tbl);
+    kira_dxvk_state_handle_t h1 = { 0U, 0U };
+    if (kira_dxvk_state_create(&tbl, &k1, &h1) != KIRA_DXVK_OK) {
+        return -5;
+    }
+    kira_dxvk_pso_key_t looked_up;
+    if (!kira_dxvk_state_lookup(&tbl, h1, &looked_up) ||
+        !kira_dxvk_pso_key_equal(&looked_up, &k1)) {
+        return -6;
+    }
+    if (kira_dxvk_state_destroy(&tbl, h1) != KIRA_DXVK_OK) {
+        return -7;
+    }
+    if (kira_dxvk_state_lookup(&tbl, h1, NULL)) {
+        return -8;
+    }
+    kira_dxvk_state_handle_t h2 = { 0U, 0U };
+    if (kira_dxvk_state_create(&tbl, &k2, &h2) != KIRA_DXVK_OK) {
+        return -9;
+    }
+    if (h2.index != h1.index || h2.generation == h1.generation) {
+        return -10;
+    }
+    if (kira_dxvk_state_lookup(&tbl, h1, NULL) ||
+        !kira_dxvk_state_lookup(&tbl, h2, NULL)) {
+        return -11;
+    }
     return 0;
 }

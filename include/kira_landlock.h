@@ -43,6 +43,9 @@ extern "C" {
 /* Linux Landlock ABI v7+ restrict_self flags & ABI v8+ rule flags */
 #define KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON (1U << 1)   /* ABI v7 */
 #define KIRA_LL_RULE_FLAG_QUIET          (1U << 0)   /* ABI v8 */
+#ifndef LANDLOCK_RESTRICT_SELF_TSYNC
+#define LANDLOCK_RESTRICT_SELF_TSYNC     (1U << 3)   /* ABI v8 */
+#endif
 
 /* Linux Landlock Filesystem Access Rights (matching <linux/landlock.h>) */
 #define KIRA_LL_FS_EXECUTE               (1ULL << 0)   /* ABI v1 */
@@ -209,6 +212,8 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
 
 /* Core ruleset lifecycle & rule registration */
 kira_ll_ruleset_t kira_ll_ruleset_init(uint32_t abi_version);
+int kira_ll_ruleset_init_at(kira_ll_ruleset_t *rs, uint32_t abi_version);
+int kira_ll_hugepage_init_selftest(void);
 int kira_ll_ruleset_init_scoped(kira_ll_ruleset_t *rs,
                                 uint32_t abi_version,
                                 uint64_t handled_fs,

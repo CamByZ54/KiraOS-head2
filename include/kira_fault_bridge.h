@@ -18,14 +18,15 @@ extern "C" {
 #endif
 
 /*
- * N161 Kira-FaultBridge: Cross-OS deterministic fault translation and unwind
+ * Kira-FaultBridge: Cross-OS deterministic fault translation and unwind
  * verification bridge for KiraOS.
  * - Unifies Mach-O compact unwind, Windows PE .pdata, ELF .eh_frame, and JIT FDE
- * - Lock-free 64-bit seqlock arena (up to 64 entries, sealable/immutable)
- * - Translates POSIX signals to Darwin Mach exceptions and Windows NTSTATUS
- * - Deterministic unwind verifier: stack bounds, 8-slot PC cycle detector,
- *   depth 256 / nested 4 limits, SEHOP sentinel check, and CET/ARM64 GCS
- *   shadow-stack step validation
+ * - Lock-free 64-bit seqlock arena (inline 64-entry arena + caller-owned external
+ *   kira_fb_arena_view_t with no 64-entry or 4 MiB limit)
+ * - Translates POSIX signals (including continuable SYSCALL_USER_DISPATCH SIGSYS)
+ *   to Darwin Mach exceptions and Windows NTSTATUS
+ * - Deterministic unwind verifier, KiDispatchException-style user dispatch probe,
+ *   and 0-float INT8 unwind anomaly scorer
  * Pure ISO C11, 0 B static .bss, zero heap allocations, zero libm.
  */
 
@@ -52,6 +53,7 @@ extern "C" {
 #define KIRA_FB_FPE_FLTINV         7
 #define KIRA_FB_BUS_ADRALN         1
 #define KIRA_FB_BUS_ADRERR         2
+#define KIRA_FB_SYS_USER_DISPATCH  2
 
 /* Darwin/XNU Mach exception types (strictly kira_fb_ prefixed) */
 #define KIRA_FB_MACH_EXC_NONE            0u
@@ -65,6 +67,7 @@ extern "C" {
 #define KIRA_FB_MACH_CODE_NONE               0u
 #define KIRA_FB_MACH_KERN_INVALID_ADDRESS    1u
 #define KIRA_FB_MACH_KERN_PROTECTION_FAILURE 2u
+#define KIRA_FB_MACH_CODE_SYSCALL_DISPATCH   2u
 
 /* Windows NTSTATUS exception codes */
 #define KIRA_FB_NTSTATUS_ACCESS_VIOLATION       0xC0000005u
@@ -75,6 +78,7 @@ extern "C" {
 #define KIRA_FB_NTSTATUS_INTEGER_DIVIDE_BY_ZERO 0xC0000094u
 #define KIRA_FB_NTSTATUS_DATATYPE_MISALIGNMENT  0x80000002u
 #define KIRA_FB_NTSTATUS_BREAKPOINT             0x80000003u
+#define KIRA_FB_NTSTATUS_SYSCALL_DISPATCH       0x4000001Eu
 
 /* Unwind entry capability / enforcement flags */
 #define KIRA_FB_ENTRY_FLAG_NONE    0u
@@ -88,6 +92,8 @@ extern "C" {
 #define KIRA_FB_FAULT_FLAG_INSTRUCTION (1u << 1)
 #define KIRA_FB_FAULT_FLAG_ARITHMETIC  (1u << 2)
 #define KIRA_FB_FAULT_FLAG_FATAL       (1u << 3)
+#define KIRA_FB_FAULT_FLAG_SYSCALL     (1u << 4)
+#define KIRA_FB_FAULT_FLAG_CONTINUABLE (1u << 5)
 
 /* Unwind verifier context flags */
 #define KIRA_FB_CTX_FLAG_NONE         0u
@@ -140,6 +146,16 @@ typedef struct {
     kira_fb_unwind_entry_t entries[KIRA_FB_MAX_UNWIND_ENTRIES];
 } kira_fb_arena_t;
 
+/* Caller-owned external unwind table view (no 64-entry or 4 MiB cap) */
+typedef struct {
+    kira_fb_atomic_u64_t    seqlock;
+    uint32_t                count;
+    uint32_t                capacity;
+    uint32_t                sealed;
+    uint32_t                reserved;
+    kira_fb_unwind_entry_t *entries;
+} kira_fb_arena_view_t;
+
 typedef struct {
     int32_t  posix_sig;
     int32_t  posix_code;
@@ -150,6 +166,37 @@ typedef struct {
     uint64_t fault_pc;
     uint64_t fault_addr;
 } kira_fb_record_t;
+
+/* SYSCALL_USER_DISPATCH exclusion region bounds [excl_start, excl_end) */
+typedef struct {
+    uint64_t excl_start;
+    uint64_t excl_end;
+    uint64_t selector_addr;
+    uint8_t  selector_val;
+    uint8_t  reserved[7];
+} kira_fb_sud_bounds_t;
+
+typedef struct {
+    uint64_t                    stack_low_limit;
+    uint64_t                    stack_high_limit;
+    uint64_t                    user_sp;
+    uint64_t                    fault_pc;
+    uint64_t                    handler_pc;
+    uint32_t                    frame_size;
+    uint32_t                    sp_align;
+    const kira_fb_record_t     *fault_rec;
+    const kira_fb_sud_bounds_t *sud_bounds;
+} kira_fb_user_dispatch_req_t;
+
+typedef struct {
+    uint64_t prepared_sp;
+    uint64_t frame_addr;
+    uint64_t handler_pc;
+    uint32_t aligned_frame_size;
+    uint32_t continuable;
+    uint32_t pc_in_sud_exclusion;
+    uint32_t reserved;
+} kira_fb_user_dispatch_plan_t;
 
 typedef struct {
     uint64_t stack_low_limit;
@@ -178,7 +225,7 @@ typedef struct {
     uint32_t step_flags;
 } kira_fb_step_in_t;
 
-/* Caller-owned unwind metadata arena API */
+/* Caller-owned inline unwind metadata arena API */
 kira_fb_err_t kira_fb_arena_init(kira_fb_arena_t *arena);
 
 kira_fb_err_t kira_fb_arena_register(kira_fb_arena_t *arena,
@@ -190,12 +237,32 @@ kira_fb_err_t kira_fb_arena_lookup(const kira_fb_arena_t *arena,
                                    uint64_t pc,
                                    kira_fb_unwind_entry_t *out_entry);
 
+/* Caller-owned external unwind table view API (unbounded capacity) */
+kira_fb_err_t kira_fb_arena_view_init(kira_fb_arena_view_t *view,
+                                          kira_fb_unwind_entry_t *entries,
+                                          uint32_t capacity);
+
+kira_fb_err_t kira_fb_arena_view_register(kira_fb_arena_view_t *view,
+                                          const kira_fb_unwind_entry_t *entry);
+
+kira_fb_err_t kira_fb_arena_view_seal(kira_fb_arena_view_t *view);
+
+kira_fb_err_t kira_fb_arena_view_lookup(const kira_fb_arena_view_t *view,
+                                        uint64_t pc,
+                                        kira_fb_unwind_entry_t *out_entry);
+
 /* Cross-OS POSIX signal -> Darwin Mach + Windows NTSTATUS mapper */
 kira_fb_err_t kira_fb_map_posix_signal(int posix_sig,
                                        int posix_code,
                                        uint64_t fault_pc,
                                        uint64_t fault_addr,
                                        kira_fb_record_t *out_rec);
+
+/* SYSCALL_USER_DISPATCH exclusion bounds helper and KiDispatchException user-stack/alignment probe */
+bool kira_fb_sud_pc_excluded(const kira_fb_sud_bounds_t *sud, uint64_t pc);
+
+kira_fb_err_t kira_fb_prepare_user_dispatch(const kira_fb_user_dispatch_req_t *req,
+                                            kira_fb_user_dispatch_plan_t *out_plan);
 
 /* Deterministic unwind verifier API */
 kira_fb_err_t kira_fb_unwind_ctx_init(kira_fb_unwind_ctx_t *ctx,
@@ -219,8 +286,20 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
                                   const kira_fb_step_in_t *step,
                                   kira_fb_unwind_entry_t *out_entry);
 
+kira_fb_err_t kira_fb_step_unwind_view(const kira_fb_arena_view_t *view,
+                                       kira_fb_unwind_ctx_t *ctx,
+                                       const kira_fb_step_in_t *step,
+                                       kira_fb_unwind_entry_t *out_entry);
+
+/* 0-float INT8 unwind anomaly scorer returning [0, 127] (fail-closed 127 on invalid args) */
+int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
+                                       const kira_fb_step_in_t *step);
+
 /* Self-test suite: returns 0 on PASS, negative error code on FAIL */
 int kira_fb_selftest(void);
+
+/* Dedicated Layer-3 self-test: returns 0 on PASS, negative error code on FAIL */
+int kira_fb_layer3_selftest(void);
 
 #ifdef __cplusplus
 }

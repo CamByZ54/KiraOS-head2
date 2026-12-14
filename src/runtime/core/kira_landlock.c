@@ -3,6 +3,7 @@
 #endif
 
 #include "kira_landlock.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -452,6 +453,33 @@ kira_ll_ruleset_t kira_ll_ruleset_init(uint32_t abi_version) {
     rs.handled_net = kira_ll_abi_net_mask(abi_version);
     rs.scoped = kira_ll_abi_scope_mask(abi_version);
     return rs;
+}
+
+/*
+ * Contract: kira_ll_ruleset_init_at
+ *   requires:   rs points to caller-owned (e.g. 2 MiB HugePage) storage.
+ *   ensures:    zeroes *rs and initializes ABI v1..v9 masks in place with < 4 KiB
+ *               stack frame; returns KIRA_LL_OK or negative error.
+ *   terminates: always (O(1)).
+ *   effects:    writes *rs.
+ */
+int kira_ll_ruleset_init_at(kira_ll_ruleset_t *rs, uint32_t abi_version) {
+    if (rs == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    memset(rs, 0, sizeof(*rs));
+
+    if (abi_version < KIRA_LL_ABI_MIN || abi_version > KIRA_LL_ABI_MAX) {
+        rs->valid = false;
+        return KIRA_LL_ERR_UNSUPPORTED_ABI;
+    }
+
+    rs->abi_version = abi_version;
+    rs->valid = true;
+    rs->handled_fs = kira_ll_abi_fs_mask(abi_version);
+    rs->handled_net = kira_ll_abi_net_mask(abi_version);
+    rs->scoped = kira_ll_abi_scope_mask(abi_version);
+    return KIRA_LL_OK;
 }
 
 /*
@@ -1073,8 +1101,17 @@ int kira_ll_compile_policy(const char *policy_text,
         return KIRA_LL_ERR_ARGS;
     }
 
-    kira_ll_ruleset_t rs = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
-    rs.scoped = 0ULL; /* DSL scope directives are explicit opt-in */
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena)) {
+        return KIRA_LL_ERR_BUFSIZE;
+    }
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)arena.ptr;
+    int rc_out = kira_ll_ruleset_init_at(rs, KIRA_LL_ABI_V6);
+    if (rc_out != KIRA_LL_OK) {
+        kira_huge_free(&arena);
+        return rc_out;
+    }
+    rs->scoped = 0ULL; /* DSL scope directives are explicit opt-in */
     bool seen_rule = false;
     bool seen_abi = false;
     size_t line_no = 0U;
@@ -1103,6 +1140,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_PARSE;
             }
             const char *t1 = NULL;
@@ -1114,16 +1152,17 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_PARSE;
             }
-            rs = kira_ll_ruleset_init(ver);
-            if (!rs.valid) {
+            if (kira_ll_ruleset_init_at(rs, ver) != KIRA_LL_OK || !rs->valid) {
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_UNSUPPORTED_ABI;
             }
-            rs.scoped = 0ULL; /* DSL scope directives are explicit opt-in */
+            rs->scoped = 0ULL; /* DSL scope directives are explicit opt-in */
             seen_abi = true;
         } else if (kira_ll_ieq_n(t0, l0, "fs")) {
             seen_rule = true;
@@ -1138,6 +1177,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_PARSE;
             }
 
@@ -1145,6 +1185,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_INVALID_PATH;
             }
             char path_buf[KIRA_LL_MAX_PATH_LEN];
@@ -1154,6 +1195,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_INVALID_PATH;
             }
 
@@ -1163,14 +1205,16 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
 
-            rc = kira_ll_add_path_rule(&rs, path_buf, rights);
+            rc = kira_ll_add_path_rule(rs, path_buf, rights);
             if (rc != KIRA_LL_OK) {
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
         } else if (kira_ll_ieq_n(t0, l0, "net")) {
@@ -1188,6 +1232,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_PARSE;
             }
 
@@ -1197,14 +1242,16 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
 
-            rc = kira_ll_add_net_rule(&rs, (uint16_t)port_u32, rights);
+            rc = kira_ll_add_net_rule(rs, (uint16_t)port_u32, rights);
             if (rc != KIRA_LL_OK) {
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
         } else if (kira_ll_ieq_n(t0, l0, "scope")) {
@@ -1218,6 +1265,7 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return KIRA_LL_ERR_PARSE;
             }
 
@@ -1227,25 +1275,29 @@ int kira_ll_compile_policy(const char *policy_text,
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
 
-            rc = kira_ll_ruleset_set_scope(&rs, rs.scoped | scope_mask);
+            rc = kira_ll_ruleset_set_scope(rs, rs->scoped | scope_mask);
             if (rc != KIRA_LL_OK) {
                 if (out_error_line != NULL) {
                     *out_error_line = line_no;
                 }
+                kira_huge_free(&arena);
                 return rc;
             }
         } else {
             if (out_error_line != NULL) {
                 *out_error_line = line_no;
             }
+            kira_huge_free(&arena);
             return KIRA_LL_ERR_PARSE;
         }
     }
 
-    *out_rs = rs;
+    memcpy(out_rs, rs, sizeof(*out_rs));
+    kira_huge_free(&arena);
     if (out_error_line != NULL) {
         *out_error_line = 0U;
     }
@@ -1475,7 +1527,10 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
         /* Also resolve the deepest existing ancestor via realpath(3) to catch
          * symlinked parent directories pointing into blocked writable roots. */
         char probe[KIRA_LL_MAX_PATH_LEN];
-        char resolved[KIRA_LL_PATH_MAX];
+        char *resolved = (char *)malloc(KIRA_LL_PATH_MAX);
+        if (resolved == NULL) {
+            return -1;
+        }
         memcpy(probe, norm, norm_len + 1U);
         size_t probe_len = norm_len;
 
@@ -1483,11 +1538,13 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
             if (realpath(probe, resolved) != NULL) {
                 size_t res_len = strlen(resolved);
                 if (probe_len > 1U && res_len == 1U && resolved[0] == '/') {
+                    free(resolved);
                     return -1;
                 }
                 for (size_t i = 0U; i < blocked_count; ++i) {
                     const char *blocked = KIRA_LL_BLOCKED_WRITABLE_ROOTS[i];
                     if (kira_ll_is_ancestor(blocked, strlen(blocked), resolved, res_len)) {
+                        free(resolved);
                         return -1;
                     }
                 }
@@ -1504,6 +1561,7 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
             }
             probe[probe_len] = '\0';
         }
+        free(resolved);
 #endif
     }
 
@@ -1586,10 +1644,10 @@ int kira_ll_w29_selftest(void) {
     if (rs_pool == NULL) {
         return -99;
     }
-    rs_pool[0] = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
-    rs_pool[1] = kira_ll_ruleset_init(KIRA_LL_ABI_V7);
-    rs_pool[2] = kira_ll_ruleset_init(KIRA_LL_ABI_V8);
-    rs_pool[3] = kira_ll_ruleset_init(KIRA_LL_ABI_V9);
+    (void)kira_ll_ruleset_init_at(&rs_pool[0], KIRA_LL_ABI_V6);
+    (void)kira_ll_ruleset_init_at(&rs_pool[1], KIRA_LL_ABI_V7);
+    (void)kira_ll_ruleset_init_at(&rs_pool[2], KIRA_LL_ABI_V8);
+    (void)kira_ll_ruleset_init_at(&rs_pool[3], KIRA_LL_ABI_V9);
 #define rs_v6 (rs_pool[0])
 #define rs_v7 (rs_pool[1])
 #define rs_v8 (rs_pool[2])
@@ -1819,5 +1877,32 @@ int kira_landlock_w31_selftest(void) {
         return -7;
     }
 
+    return KIRA_LL_OK;
+}
+
+int kira_ll_hugepage_init_selftest(void) {
+    if (kira_ll_ruleset_init_at(NULL, KIRA_LL_ABI_V8) != KIRA_LL_ERR_ARGS) {
+        return -1;
+    }
+
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena)) {
+        return -2;
+    }
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)arena.ptr;
+    if (kira_ll_ruleset_init_at(rs, 0U) != KIRA_LL_ERR_UNSUPPORTED_ABI || rs->valid) {
+        kira_huge_free(&arena);
+        return -3;
+    }
+    if (kira_ll_ruleset_init_at(rs, KIRA_LL_ABI_V8) != KIRA_LL_OK || !rs->valid) {
+        kira_huge_free(&arena);
+        return -4;
+    }
+    if (kira_ll_add_path_rule_ex(rs, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) != KIRA_LL_OK ||
+        kira_ll_check_path(rs, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_ALLOW) {
+        kira_huge_free(&arena);
+        return -5;
+    }
+    kira_huge_free(&arena);
     return KIRA_LL_OK;
 }

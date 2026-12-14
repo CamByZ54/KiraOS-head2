@@ -43,6 +43,8 @@
 #include "kira_gamemode.h"
 #include "kira_gaming.h"
 #include "kira_landlock.h"
+#include "kira_hugepage.h"
+#include "kira_uring_netpipe.h"
 #include "kira_portal_fd.h"
 #include "kira_macho.h"
 #include "kira_oci_image.h"
@@ -958,7 +960,9 @@ static size_t kira_gamemode_resume_pids(const pid_t *suspended, size_t count) {
 }
 
 __attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
-    kira_gaming_env_t genv;
+    kira_gaming_env_t *genv_ptr = (kira_gaming_env_t *)calloc(1U, sizeof(*genv_ptr));
+    if (!genv_ptr) return 1;
+    #define genv (*genv_ptr)
     kira_gaming_detect(NULL, &genv);
     bool has_dxvk = detect_dxvk_available(&genv);
     bool has_vkd3d = detect_vkd3d_available(&genv);
@@ -1036,6 +1040,8 @@ __attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
            resolved_renderer,
            use_wined3d ? 1 : 0,
            dxvk_async ? 1 : 0);
+    #undef genv
+    free(genv_ptr);
     return 0;
 }
 
@@ -1099,7 +1105,9 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
         "KIRA_LANDLOCK_ABI=3"
     };
 
-    kira_gaming_env_t plan_genv;
+    kira_gaming_env_t *plan_genv_ptr = (kira_gaming_env_t *)calloc(1U, sizeof(*plan_genv_ptr));
+    if (!plan_genv_ptr) return 1;
+    #define plan_genv (*plan_genv_ptr)
     kira_gaming_detect(NULL, &plan_genv);
     bool plan_use_wined3d = false;
     bool plan_dxvk_async = false;
@@ -1108,7 +1116,9 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
                                       &plan_use_wined3d, &plan_dxvk_async);
     const char *plan_renderer_label = kira_run_game_renderer_label(plan_use_wined3d);
 
-    char win_env_storage[8][KIRA_WINE_PATH_MAX + 32U];
+    char (*win_env_storage)[KIRA_WINE_PATH_MAX + 32U] =
+        (char (*)[KIRA_WINE_PATH_MAX + 32U])calloc(8U, KIRA_WINE_PATH_MAX + 32U);
+    if (!win_env_storage) { free(plan_genv_ptr); return 1; }
     const char *win_env_resolved[8];
     size_t win_env_count = 0U;
 
@@ -1417,6 +1427,9 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
         printf(" %s", env_list[i]);
     }
     printf("\n");
+    free(win_env_storage);
+    #undef plan_genv
+    free(plan_genv_ptr);
     return 0;
 }
 
@@ -1553,8 +1566,7 @@ __attribute__((noinline)) static int build_profile_app_ruleset(kira_sec_profile_
         target_abi < KIRA_LL_ABI_V4) {
         target_abi = KIRA_LL_ABI_V4;
     }
-    *rs = kira_ll_ruleset_init(target_abi);
-    if (!rs->valid) return -1;
+    if (kira_ll_ruleset_init_at(rs, target_abi) != KIRA_LL_OK || !rs->valid) return -1;
 
     if (profile == KIRA_PROFILE_WORKER) {
         if (kira_ll_ruleset_set_scope(rs, KIRA_LL_ABI_V6_SCOPE_MASK) != KIRA_LL_OK) {
@@ -1905,14 +1917,20 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
 #endif
     };
 
-    kira_seccomp_policy_t pol;
-    if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
+    kira_huge_buf_t pol_arena;
+    if (!kira_huge_alloc(sizeof(kira_seccomp_policy_t), true, &pol_arena)) {
         return -4;
+    }
+    kira_seccomp_policy_t *pol_ptr = (kira_seccomp_policy_t *)pol_arena.ptr;
+    #define pol (*pol_ptr)
+    if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
+        kira_huge_free(&pol_arena);
+        { kira_huge_free(&pol_arena); return -4; }
     }
     for (size_t i = 0; i < sizeof(k_worker_allow_syscalls) / sizeof(k_worker_allow_syscalls[0]); ++i) {
         int rc = kira_seccomp_policy_add_rule(&pol, k_worker_allow_syscalls[i], KIRA_SECCOMP_ALLOW());
         if (rc != KIRA_SECCOMP_OK && rc != KIRA_SECCOMP_ERR_DUPLICATE) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
     }
 #ifdef __NR_madvise
@@ -1941,11 +1959,11 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
         int rc = kira_seccomp_policy_add_rule_args(&pol, __NR_madvise,
                                                    KIRA_SECCOMP_ALLOW(), &cmp, 1U);
         if (rc != KIRA_SECCOMP_OK) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
     }
     if (kira_seccomp_policy_add_rule(&pol, __NR_madvise, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
-        return -4;
+        { kira_huge_free(&pol_arena); return -4; }
     }
 #endif
     /* RFC-W29-T3 (M4): BlastDoor PROT_EXEC BPF arg-filter for __NR_mmap and __NR_mprotect.
@@ -1979,26 +1997,28 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
 #ifdef __NR_mmap
         if (kira_seccomp_policy_add_rule_args(&pol, __NR_mmap, KIRA_SECCOMP_ALLOW(),
                                               &prot_noexec_cmp, 1U) != KIRA_SECCOMP_OK) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
         if (kira_seccomp_policy_add_rule(&pol, __NR_mmap, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
 #endif
 #ifdef __NR_mprotect
         if (kira_seccomp_policy_add_rule_args(&pol, __NR_mprotect, KIRA_SECCOMP_ALLOW(),
                                               &prot_noexec_cmp, 1U) != KIRA_SECCOMP_OK) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
         if (kira_seccomp_policy_add_rule(&pol, __NR_mprotect, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
 #endif
     }
 
     if (kira_seccomp_compile_fprog(&pol, insns, insn_cap, prog) != KIRA_SECCOMP_OK) {
-        return -4;
+        { kira_huge_free(&pol_arena); return -4; }
     }
+    #undef pol
+    kira_huge_free(&pol_arena);
     return 0;
 }
 
@@ -2052,31 +2072,42 @@ __attribute__((noinline)) static int apply_app_seccomp(kira_sec_profile_t profil
     const kira_run_syscall_rule_t *extra_rules = NULL;
     const size_t extra_count = get_profile_extra_seccomp_rules(profile, &extra_rules);
 
-    kira_seccomp_policy_t pol;
-    if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_ALLOW()) != KIRA_SECCOMP_OK) {
+    if (kira_mvm_syscall_anomaly_score_i8(0u, 0u, 0u, true) != 0) {
         return -4;
+    }
+    kira_huge_buf_t pol_arena;
+    if (!kira_huge_alloc(sizeof(kira_seccomp_policy_t), true, &pol_arena)) {
+        return -4;
+    }
+    kira_seccomp_policy_t *pol_ptr = (kira_seccomp_policy_t *)pol_arena.ptr;
+    #define pol (*pol_ptr)
+    if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_ALLOW()) != KIRA_SECCOMP_OK) {
+        kira_huge_free(&pol_arena);
+        { kira_huge_free(&pol_arena); return -4; }
     }
     for (size_t i = 0; i < base_count; ++i) {
         int rc = kira_seccomp_policy_add_rule(&pol, (int32_t)k_kernel_escape_syscalls[i].nr,
                                               KIRA_SECCOMP_ERRNO(EPERM));
         if (rc != KIRA_SECCOMP_OK && rc != KIRA_SECCOMP_ERR_DUPLICATE) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
     }
     for (size_t i = 0; i < extra_count; ++i) {
         int rc = kira_seccomp_policy_add_rule(&pol, (int32_t)extra_rules[i].nr,
                                               KIRA_SECCOMP_ERRNO(EPERM));
         if (rc != KIRA_SECCOMP_OK && rc != KIRA_SECCOMP_ERR_DUPLICATE) {
-            return -4;
+            { kira_huge_free(&pol_arena); return -4; }
         }
     }
 
     struct sock_filter insns[256];
     struct sock_fprog prog;
     if (kira_seccomp_compile_fprog(&pol, insns, 256, &prog) != KIRA_SECCOMP_OK) {
-        return -4;
+        { kira_huge_free(&pol_arena); return -4; }
     }
 
+    #undef pol
+    kira_huge_free(&pol_arena);
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
 #ifdef __NR_seccomp
     if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER,
@@ -2178,7 +2209,7 @@ static int apply_app_rlimits(kira_sec_profile_t profile, const kira_rlimits_t *l
     return 0;
 }
 
-/* RUN-W3-1 / RUN-W4-1 / RUN-W5-1: Linux kernel Landlock LSM enforcement
+/* Linux kernel Landlock LSM enforcement
  * (ABI v1-v5 FS + ABI v4+ TCP net ports; fail-open only on ENOSYS/EOPNOTSUPP) */
 #if defined(__linux__)
 typedef struct {
@@ -2396,7 +2427,12 @@ static int kira_landlock_enforce_ex(const kira_ll_ruleset_t *rs, bool require_la
         return -1;
     }
 
-    if (syscall(__NR_landlock_restrict_self, ruleset_fd, 0) != 0) {
+    uint32_t restrict_flags = (abi >= (long)KIRA_LL_ABI_V8) ? LANDLOCK_RESTRICT_SELF_TSYNC : 0U;
+    long restrict_rc = syscall(__NR_landlock_restrict_self, ruleset_fd, restrict_flags);
+    if (restrict_rc != 0 && restrict_flags != 0U && (errno == EINVAL || errno == ENOSYS)) {
+        restrict_rc = syscall(__NR_landlock_restrict_self, ruleset_fd, 0);
+    }
+    if (restrict_rc != 0) {
         int saved_errno = errno;
         close(ruleset_fd);
         errno = saved_errno;
@@ -2423,6 +2459,38 @@ static int kira_landlock_enforce_ex(const kira_ll_ruleset_t *rs, bool require_la
 
 static int kira_landlock_enforce(const kira_ll_ruleset_t *rs) {
     return kira_landlock_enforce_ex(rs, g_require_landlock);
+}
+
+#ifndef IORING_REGISTER_RING_FDS
+#define IORING_REGISTER_RING_FDS KIRA_UNP_IORING_REGISTER_RING_FDS
+#endif
+
+static int kira_run_uring_register_ring_fd(int ring_fd, kira_unp_ctx_t *unp_ctx, const kira_unp_caps_t *caps) {
+    if (unp_ctx == NULL || caps == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    int rc = kira_unp_select_backend(unp_ctx, caps);
+    if (rc != KIRA_UNP_OK) {
+        return rc;
+    }
+    if (unp_ctx->backend < KIRA_UNP_BACKEND_URING_REG || ring_fd < 0) {
+        return 0;
+    }
+#if defined(__linux__) && defined(__NR_io_uring_register)
+    struct {
+        uint32_t offset;
+        uint32_t resv;
+        uint64_t data;
+        uint64_t tags;
+    } ring_up;
+    memset(&ring_up, 0, sizeof(ring_up));
+    ring_up.offset = 0U;
+    ring_up.data = (uint64_t)(uintptr_t)&ring_fd;
+    return (int)syscall(__NR_io_uring_register, ring_fd, IORING_REGISTER_RING_FDS, &ring_up, 1U);
+#else
+    (void)ring_fd;
+    return 0;
+#endif
 }
 
 /* RFC-W21-T3-A: Empty Landlock v6 ruleset (zero path/net rules, IPC scoped) */
@@ -2543,10 +2611,15 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
                                          kira_sec_profile_t profile,
                                          const kira_rlimits_t *limits,
                                          const char *extra_ro_path) {
-    kira_ll_ruleset_t ll_rs;
+    kira_ll_ruleset_t *ll_rs_ptr = (kira_ll_ruleset_t *)calloc(1U, sizeof(*ll_rs_ptr));
+    if (!ll_rs_ptr) {
+        return -4;
+    }
+    #define ll_rs (*ll_rs_ptr)
     if (build_profile_app_ruleset(profile, &ll_rs) != 0) {
         fprintf(stderr, "[kira-run] Landlock ruleset initialization failed (profile=%s)\n",
                 sec_profile_name(profile));
+        free(ll_rs_ptr);
         return -4;
     }
     if (extra_ro_path && extra_ro_path[0] != '\0') {
@@ -2556,17 +2629,20 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
             char cwd[KIRA_LL_MAX_PATH_LEN];
             if (!getcwd(cwd, sizeof(cwd))) {
                 fprintf(stderr, "[kira-run] Landlock failed to resolve cwd for '%s'\n", extra_ro_path);
+                free(ll_rs_ptr);
                 return -4;
             }
             int en = snprintf(abs_extra, sizeof(abs_extra), "%s/%s", cwd, extra_ro_path);
             if (en < 0 || (size_t)en >= sizeof(abs_extra)) {
                 fprintf(stderr, "[kira-run] Landlock extra path too long: '%s'\n", extra_ro_path);
+                free(ll_rs_ptr);
                 return -4;
             }
             ll_extra = abs_extra;
         }
         if (kira_ll_add_path_rule(&ll_rs, ll_extra, KIRA_LL_FS_RO) != KIRA_LL_OK) {
             fprintf(stderr, "[kira-run] Landlock rejected package path rule '%s'\n", ll_extra);
+            free(ll_rs_ptr);
             return -5;
         }
     }
@@ -2574,6 +2650,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
     if (dec != KIRA_LL_ALLOW) {
         fprintf(stderr, "[kira-run] Landlock policy DENIED exec of '%s' (profile=%s, decision=%d)\n",
                 path ? path : "(null)", sec_profile_name(profile), (int)dec);
+        free(ll_rs_ptr);
         return -5;
     }
 
@@ -2590,6 +2667,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
                         "[kira-run] Landlock ABI unavailable (abi=%ld) for profile '%s' under --require-landlock; failing closed\n",
                         host_ll_abi, sec_profile_name(profile));
             }
+            free(ll_rs_ptr);
             return -7;
         }
     }
@@ -2605,6 +2683,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
     pid_t pid = fork();
     if (pid < 0) {
         (void)kira_gamemode_resume_pids(suspended_pids, suspended_count);
+        free(ll_rs_ptr);
         return -1;
     }
     if (pid == 0) {
@@ -2673,6 +2752,8 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile_ex(const char *p
         wr = waitpid(pid, &st, 0);
     } while (wr < 0 && errno == EINTR);
     (void)kira_gamemode_resume_pids(suspended_pids, suspended_count);
+    free(ll_rs_ptr);
+    #undef ll_rs
     if (wr < 0) return -2;
     return WIFEXITED(st) ? WEXITSTATUS(st) : -3;
 }
@@ -2694,13 +2775,20 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path
         return -5;
     }
     /* Validate Landlock policy before opening path so disallowed paths return -5 */
-    kira_ll_ruleset_t ll_rs;
-    if (build_profile_app_ruleset(profile, &ll_rs) != 0) {
-        fprintf(stderr, "[kira-run] Landlock ruleset initialization failed (profile=%s)\n",
-                sec_profile_name(profile));
+    kira_huge_buf_t ll_arena;
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &ll_arena)) {
         return -4;
     }
-    kira_ll_decision_t dec = validate_app_exec_path(&ll_rs, path);
+    kira_ll_ruleset_t *ll_rs_ptr = (kira_ll_ruleset_t *)ll_arena.ptr;
+    kira_ll_decision_t dec = KIRA_LL_DENY;
+    if (build_profile_app_ruleset(profile, ll_rs_ptr) != 0) {
+        fprintf(stderr, "[kira-run] Landlock ruleset initialization failed (profile=%s)\n",
+                sec_profile_name(profile));
+        kira_huge_free(&ll_arena);
+        return -4;
+    }
+    dec = validate_app_exec_path(ll_rs_ptr, path);
+    kira_huge_free(&ll_arena);
     if (dec != KIRA_LL_ALLOW) {
         fprintf(stderr, "[kira-run] Landlock policy DENIED exec of '%s' (profile=%s, decision=%d)\n",
                 path, sec_profile_name(profile), (int)dec);
@@ -3042,7 +3130,15 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     const char *detected_bin = find_chromium_bin();
     const char *browser_bin = detected_bin ? detected_bin : "/usr/bin/chromium";
 
-    kira_pwa_manifest_t manifest;
+    kira_pwa_manifest_t *manifest_ptr = (kira_pwa_manifest_t *)calloc(1U, sizeof(*manifest_ptr));
+    kira_pwa_launch_opts_t *opts_ptr = (kira_pwa_launch_opts_t *)calloc(1U, sizeof(*opts_ptr));
+    if (!manifest_ptr || !opts_ptr) {
+        free(manifest_ptr);
+        free(opts_ptr);
+        return 1;
+    }
+    #define manifest (*manifest_ptr)
+    #define opts (*opts_ptr)
     kira_pwa_manifest_init(&manifest);
     snprintf(manifest.name, sizeof(manifest.name), "%s", slug);
     manifest.has_name = true;
@@ -3055,7 +3151,6 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     manifest.display = KIRA_PWA_DISPLAY_STANDALONE;
     manifest.has_display = true;
 
-    kira_pwa_launch_opts_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.browser_bin   = browser_bin;
     opts.profile_root  = KIRA_PWA_DEFAULT_PROFILES;
@@ -3066,7 +3161,9 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     if (env_lw && strcmp(env_lw, "1") == 0) lockdown = true;
     const char *env_ng = getenv("KIRA_PWA_DISABLE_GPU");
     if (env_ng && strcmp(env_ng, "1") == 0) disable_gpu = true;
-    kira_lw_policy_t lw_pol;
+    kira_lw_policy_t *lw_pol_ptr = (kira_lw_policy_t *)calloc(1U, sizeof(*lw_pol_ptr));
+    if (!lw_pol_ptr) { free(manifest_ptr); free(opts_ptr); return 1; }
+    #define lw_pol (*lw_pol_ptr)
     kira_lw_policy_init(&lw_pol, lockdown, disable_gpu);
     if (lockdown) {
         (void)kira_lw_load_root_config(&lw_pol, NULL);
@@ -3074,12 +3171,14 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     opts.lockdown_jitless = lockdown;
     opts.disable_gpu      = disable_gpu;
 
-    kira_pwa_argv_t pwa_argv;
+    kira_pwa_argv_t *pwa_argv_ptr = (kira_pwa_argv_t *)calloc(1U, sizeof(*pwa_argv_ptr));
+    if (!pwa_argv_ptr) { free(manifest_ptr); free(opts_ptr); return 1; }
+    #define pwa_argv (*pwa_argv_ptr)
     int argv_rc = kira_pwa_build_argv(&manifest, &opts, &pwa_argv);
     if (argv_rc != KIRA_PWA_OK || pwa_argv.argc == 0U) {
         fprintf(stderr, "[kira-run] Rejected PWA launch configuration: %s\n",
                 kira_pwa_strerror(argv_rc));
-        return 1;
+        { free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 1; }
     }
 
     char *argv_exec[KIRA_PWA_ARGV_MAX + 3U];
@@ -3093,15 +3192,16 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     argv_exec[exec_argc] = NULL;
 
     if (dry_run) {
-        char cmdline[KIRA_PWA_ARG_BUF_MAX];
+        char *cmdline = (char *)calloc(1U, KIRA_PWA_ARG_BUF_MAX);
+        if (!cmdline) { free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 1; }
         size_t pos = 0U;
         cmdline[0] = '\0';
         for (size_t i = 0U; i < exec_argc; ++i) {
-            int wn = snprintf(cmdline + pos, sizeof(cmdline) - pos,
+            int wn = snprintf(cmdline + pos, KIRA_PWA_ARG_BUF_MAX - pos,
                               "%s%s", (i > 0U) ? " " : "", argv_exec[i]);
-            if (wn < 0 || (size_t)wn >= sizeof(cmdline) - pos) {
+            if (wn < 0 || (size_t)wn >= KIRA_PWA_ARG_BUF_MAX - pos) {
                 fprintf(stderr, "[kira-run] PWA command line exceeds buffer limit\n");
-                return 1;
+                { free(cmdline); free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 1; }
             }
             pos += (size_t)wn;
         }
@@ -3120,7 +3220,7 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
             printf("  \"command\": ");
             print_json_string(cmdline);
             printf("\n}\n");
-            return 0;
+            { free(cmdline); free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 0; }
         }
         printf("[kira-run] PWA Launch Plan (v%s, dry-run)\n", KIRA_RUN_VERSION);
         printf("  URL       : %s\n", url);
@@ -3128,12 +3228,12 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
         printf("  Runtime   : Chromium Ozone\n");
         printf("  Sandbox   : Chromium-SiteIsolation+Seccomp-BPF\n");
         printf("  Command   : %s\n", cmdline);
-        return 0;
+        { free(cmdline); free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 0; }
     }
 
     if (!detected_bin) {
         fprintf(stderr, "[kira-run] Chromium binary not found (tried /usr/bin/chromium, /usr/bin/chromium-browser, /usr/bin/google-chrome)\n");
-        return 1;
+        { free(lw_pol_ptr); free(pwa_argv_ptr); free(manifest_ptr); free(opts_ptr); return 1; }
     }
 
     g_pwa_lw_pol = (lockdown && disable_gpu) ? &lw_pol : NULL;
@@ -3141,10 +3241,17 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     int exec_rc = exec_sandboxed_elf_profile(detected_bin, argv_exec, KIRA_PROFILE_PWA, NULL);
     g_pwa_lw_pol = NULL;
     g_pwa_lw_url = NULL;
+    #undef manifest
+    #undef opts
+    #undef lw_pol
+    #undef pwa_argv
+    free(lw_pol_ptr); free(pwa_argv_ptr);
+    free(manifest_ptr);
+    free(opts_ptr);
     return (exec_rc < 0) ? 1 : exec_rc;
 }
 
-static int selftest_landlock_policy(void) {
+__attribute__((noinline)) static int selftest_landlock_policy(void) {
     typedef struct {
         kira_ll_ruleset_t rs;
         kira_ll_ruleset_t gaming_rs;
@@ -3335,7 +3442,7 @@ __attribute__((noinline)) static int selftest_seccomp_enforcement(void) {
     return 0;
 }
 
-static int selftest_rlimit_enforcement(void) {
+__attribute__((noinline)) static int selftest_rlimit_enforcement(void) {
     uint64_t val = 0;
     if (parse_u64_range("16", KIRA_RLIMIT_MEM_MB_MIN, KIRA_RLIMIT_MEM_MB_MAX, &val) != 0 || val != 16ULL) return -1;
     if (parse_u64_range("65536", KIRA_RLIMIT_MEM_MB_MIN, KIRA_RLIMIT_MEM_MB_MAX, &val) != 0 || val != 65536ULL) return -2;
@@ -3405,7 +3512,7 @@ static int selftest_rlimit_enforcement(void) {
     return (WIFEXITED(gst) && WEXITSTATUS(gst) == 0) ? 0 : -17;
 }
 
-static int selftest_exec_pkg(void) {
+__attribute__((noinline)) static int selftest_exec_pkg(void) {
     /* Strict <app_id> validation checks */
     if (validate_pkg_app_id("a") != 0) return -1;
     if (validate_pkg_app_id("com.kira.hello_world-1") != 0) return -2;
@@ -3425,8 +3532,8 @@ static int selftest_exec_pkg(void) {
     /* Live --exec-pkg sandboxed execution test via temporary atomic store */
     char ai_rel[KIRA_LL_MAX_PATH_LEN];
     if (resolve_kira_ai_path(ai_rel, sizeof(ai_rel)) != 0) return -15;
-    char ai_abs[4096];
-    if (realpath(ai_rel, ai_abs) == NULL) return -16;
+    char *ai_abs = realpath(ai_rel, NULL);
+    if (ai_abs == NULL) return -16;
 
     char store_tmpl[KIRA_LL_MAX_PATH_LEN];
     char self_dir[KIRA_LL_MAX_PATH_LEN];
@@ -3458,6 +3565,7 @@ static int selftest_exec_pkg(void) {
         n3 < 0 || (size_t)n3 >= sizeof(payload_file) ||
         n4 < 0 || (size_t)n4 >= sizeof(sym_app_dir) ||
         n5 < 0 || (size_t)n5 >= sizeof(sym_payload_link)) {
+        free(ai_abs);
         (void)rmdir(store_root);
         return -18;
     }
@@ -3476,9 +3584,10 @@ static int selftest_exec_pkg(void) {
             if (dst_fd >= 0) close(dst_fd);
             rc = -21;
         } else {
-            uint8_t copy_buf[8192];
-            for (;;) {
-                ssize_t r = read(src_fd, copy_buf, sizeof(copy_buf));
+            uint8_t *copy_buf = (uint8_t *)malloc(8192U);
+            if (!copy_buf) { rc = -21; }
+            for (; copy_buf != NULL;) {
+                ssize_t r = read(src_fd, copy_buf, 8192U);
                 if (r < 0) {
                     if (errno == EINTR) continue;
                     rc = -21;
@@ -3497,6 +3606,7 @@ static int selftest_exec_pkg(void) {
                 }
                 if (rc != 0) break;
             }
+            free(copy_buf);
             close(src_fd);
             if (close(dst_fd) != 0 && rc == 0) rc = -21;
         }
@@ -3525,6 +3635,7 @@ static int selftest_exec_pkg(void) {
     (void)unlink(payload_file);
     (void)rmdir(app_dir);
     (void)rmdir(active_dir);
+    free(ai_abs);
     (void)rmdir(store_root);
     return rc;
 }
@@ -3923,7 +4034,10 @@ static bool pe_has_wx_section(const kira_pe_info_t *pe) {
  */
 __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json) {
     typedef union {
-        kira_macho_image_t img;
+        struct {
+            kira_macho_fat_index_t idx;
+            kira_macho_slice_t     primary;
+        } macho;
         kira_elfdyn_info_t dyn;
         kira_pe_info_t pe;
         kira_art_file_info_t art;
@@ -3932,11 +4046,11 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     if (!iws) {
         return 1;
     }
-    #define img (iws->img)
     #define dyn (iws->dyn)
     #define pe (iws->pe)
     #define art (iws->art)
     int ci_rc = 0;
+    uint8_t *buf = NULL;
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing file path for --inspect\n");
         { ci_rc = 1; goto ci_out; }
@@ -3961,7 +4075,8 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     }
     uint64_t size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
 
-    uint8_t buf[4096];
+    buf = (uint8_t *)calloc(1U, 4096U);
+    if (!buf) { close(fd); ci_rc = 1; goto ci_out; }
     size_t n = 0;
     while (n < sizeof(buf)) {
         ssize_t r = read(fd, buf + n, sizeof(buf) - n);
@@ -4185,24 +4300,23 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
             bool has_code_signature = false;
 
             if (is_macho_64_or_fat) {
-                /* img in iws */
-                memset(&img, 0, sizeof(img));
-                int m_rc = kira_macho_parse_file(path, &img);
+                memset(&iws->macho, 0, sizeof(iws->macho));
+                int m_rc = kira_macho_parse_file(path, &iws->macho.idx, &iws->macho.primary);
                 if (m_rc != KIRA_MACHO_OK) {
                     fprintf(stderr, "[kira-run] Mach-O inspection failed on '%s': %s\n",
                             path, kira_macho_strerror(m_rc));
                     { ci_rc = 1; goto ci_out; }
                 }
-                if (img.slice_count == 0) {
+                if (iws->macho.idx.slice_count == 0) {
                     fprintf(stderr, "[kira-run] Mach-O image '%s' contains no valid slices\n", path);
                     { ci_rc = 1; goto ci_out; }
                 }
 
-                is_fat = img.is_fat;
-                slice_count = img.slice_count;
+                is_fat = iws->macho.idx.is_fat;
+                slice_count = iws->macho.idx.slice_count;
                 size_t used = 0;
-                for (uint32_t i = 0; i < img.slice_count && i < KIRA_MACHO_MAX_FAT_ARCHS; ++i) {
-                    const char *cname = kira_macho_cputype_str(img.slices[i].cputype);
+                for (uint32_t i = 0; i < iws->macho.idx.slice_count && i < KIRA_MACHO_MAX_FAT_ARCHS; ++i) {
+                    const char *cname = kira_macho_cputype_str(iws->macho.idx.slices[i].cputype);
                     int w = snprintf(arch_buf + used, sizeof(arch_buf) - used, "%s%s",
                                      (i > 0) ? "+" : "", cname);
                     if (w > 0 && (size_t)w < sizeof(arch_buf) - used) {
@@ -4213,7 +4327,7 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
                     snprintf(arch_buf, sizeof(arch_buf), "unknown");
                 }
 
-                const kira_macho_slice_t *primary = &img.slices[0];
+                const kira_macho_slice_t *primary = &iws->macho.primary;
                 is_64bit = (primary->magic == KIRA_MACHO_MAGIC_64) ||
                            ((primary->cputype & KIRA_MACHO_CPU_ARCH_ABI64) != 0u);
                 filetype_str = kira_macho_filetype_str(primary->filetype);
@@ -4429,7 +4543,7 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     fprintf(stderr, "[kira-run] Unknown or truncated binary format in '%s' (%zu bytes read)\n", path, n);
     { ci_rc = 1; goto ci_out; }
 ci_out:
-    #undef img
+    free(buf);
     #undef dyn
     #undef pe
     #undef art
@@ -4524,14 +4638,23 @@ __attribute__((noinline)) static void probe_sandbox_readiness(kira_sec_profile_t
         out->rlimit_core = rl_core.rlim_cur;
     }
 
-    kira_ll_ruleset_t rs;
-    out->ruleset_valid = (build_profile_app_ruleset(profile, &rs) == 0);
+    kira_huge_buf_t ll_arena;
+    uint64_t rs_handled_net = 0ULL;
+    out->ruleset_valid = false;
+    if (kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &ll_arena)) {
+        kira_ll_ruleset_t *rs_ptr = (kira_ll_ruleset_t *)ll_arena.ptr;
+        out->ruleset_valid = (build_profile_app_ruleset(profile, rs_ptr) == 0);
+        if (out->ruleset_valid) {
+            rs_handled_net = rs_ptr->handled_net;
+        }
+        kira_huge_free(&ll_arena);
+    }
     bool abi_policy_ok = out->ruleset_valid &&
                          (kira_landlock_check_abi_policy(out->landlock_abi,
-                                                         rs.handled_net,
+                                                         rs_handled_net,
                                                          g_require_landlock) == 0);
     out->degraded = (out->landlock_abi < 0) ||
-                    (out->ruleset_valid && rs.handled_net != 0ULL &&
+                    (out->ruleset_valid && rs_handled_net != 0ULL &&
                      out->landlock_abi < (long)KIRA_LL_ABI_V4);
 
     out->ready = out->seccomp_available && out->has_nofile && out->has_core && out->ruleset_valid &&
@@ -4602,7 +4725,7 @@ __attribute__((noinline)) static int cmd_check_sandbox(kira_sec_profile_t profil
     return chk.ready ? 0 : 1;
 }
 
-static int selftest_w11_hardening(void) {
+__attribute__((noinline)) static int selftest_w11_hardening(void) {
     /* 1. Verify kira_drop_all_caps() executes cleanly in child */
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -4627,16 +4750,18 @@ static int selftest_w11_hardening(void) {
     /* 3. Verify --exec rejects symlinks via O_NOFOLLOW + fexecve() */
     char ai_rel[KIRA_LL_MAX_PATH_LEN];
     if (resolve_kira_ai_path(ai_rel, sizeof(ai_rel)) != 0) return -4;
-    char ai_abs[4096];
-    if (realpath(ai_rel, ai_abs) == NULL) return -5;
+    char *ai_abs = realpath(ai_rel, NULL);
+    if (ai_abs == NULL) return -5;
     char self_dir[KIRA_LL_MAX_PATH_LEN];
-    if (resolve_self_dir(self_dir, sizeof(self_dir)) != 0) return -6;
+    if (resolve_self_dir(self_dir, sizeof(self_dir)) != 0) { free(ai_abs); return -6; }
     char sym_path[KIRA_LL_MAX_PATH_LEN];
     int sn = snprintf(sym_path, sizeof(sym_path), "%s/.kira_run_w11_sym_%ld",
                       self_dir, (long)getpid());
-    if (sn <= 0 || (size_t)sn >= sizeof(sym_path)) return -7;
+    if (sn <= 0 || (size_t)sn >= sizeof(sym_path)) { free(ai_abs); return -7; }
     (void)unlink(sym_path);
-    if (symlink(ai_abs, sym_path) != 0) return -8;
+    int sym_rc_ln = symlink(ai_abs, sym_path);
+    free(ai_abs);
+    if (sym_rc_ln != 0) return -8;
     char *sym_argv[] = { sym_path, "--query", "system status", NULL };
     int sym_rc = exec_sandboxed_elf_profile(sym_path, sym_argv, KIRA_PROFILE_STRICT, NULL);
     (void)unlink(sym_path);
@@ -4644,7 +4769,7 @@ static int selftest_w11_hardening(void) {
     return 0;
 }
 
-static int selftest_w12_integration(void) {
+__attribute__((noinline)) static int selftest_w12_integration(void) {
     /* 1. Verify kira_gm_detect_topo() -> kira_gm_compute_plan() -> kira_gm_apply_plan_self() */
     kira_gm_cpu_topo_t topo;
     if (kira_gm_detect_topo(&topo) != KIRA_GM_OK || topo.total_cores < 1u) return -1;
@@ -4667,21 +4792,23 @@ static int selftest_w12_integration(void) {
     if (wr < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -4;
 
     /* 2. Verify --require-landlock fail-closed behavior when landlock_abi < 0 */
-    kira_ll_ruleset_t rs;
-    if (build_profile_app_ruleset(KIRA_PROFILE_PWA, &rs) != 0) return -5;
+    kira_ll_ruleset_t *rs_ptr = (kira_ll_ruleset_t *)calloc(1U, sizeof(*rs_ptr));
+    if (!rs_ptr) return -5;
+    #define rs (*rs_ptr)
+    if (build_profile_app_ruleset(KIRA_PROFILE_PWA, &rs) != 0) { free(rs_ptr); return -5; }
     long ll_abi = probe_landlock_abi();
     if (ll_abi < 0) {
-        if (kira_landlock_enforce_ex(&rs, false) != 0) return -6;
+        if (kira_landlock_enforce_ex(&rs, false) != 0) { free(rs_ptr); return -6; }
         errno = 0;
         int fail_rc = kira_landlock_enforce_ex(&rs, true);
-        if (fail_rc != -2 || errno != ENOSYS) return -7;
+        if (fail_rc != -2 || errno != ENOSYS) { free(rs_ptr); return -7; }
     } else if (ll_abi < (long)KIRA_LL_ABI_V4) {
         errno = 0;
         int fail_rc = kira_landlock_enforce_ex(&rs, true);
-        if (fail_rc != -3 || errno != EOPNOTSUPP) return -7;
+        if (fail_rc != -3 || errno != EOPNOTSUPP) { free(rs_ptr); return -7; }
     } else {
         pid_t ll_pid = fork();
-        if (ll_pid < 0) return -8;
+        if (ll_pid < 0) { free(rs_ptr); return -8; }
         if (ll_pid == 0) {
             if (kira_landlock_enforce_ex(&rs, true) != 0) _exit(12);
             _exit(0);
@@ -4690,9 +4817,11 @@ static int selftest_w12_integration(void) {
         do {
             wr = waitpid(ll_pid, &ll_st, 0);
         } while (wr < 0 && errno == EINTR);
-        if (wr < 0 || !WIFEXITED(ll_st) || WEXITSTATUS(ll_st) != 0) return -9;
+        if (wr < 0 || !WIFEXITED(ll_st) || WEXITSTATUS(ll_st) != 0) { free(rs_ptr); return -9; }
     }
+    free(rs_ptr);
     return 0;
+#undef rs
 }
 
 __attribute__((noinline)) static int selftest_w13_policy_honesty(void) {
@@ -4744,7 +4873,7 @@ out:
     return rc;
 }
 
-static int selftest_w21_worker_blastdoor(void) {
+__attribute__((noinline)) static int selftest_w21_worker_blastdoor(void) {
     /* 1. Verify kira_worker_next_backoff_ms() bounded exponential backoff (10s..1200s, overflow-safe) */
     if (kira_worker_next_backoff_ms(0U) != 10000U) return -1;
     if (kira_worker_next_backoff_ms(1U) != 20000U) return -2;
@@ -6322,7 +6451,52 @@ __attribute__((noinline)) static int cmd_inspect_bundle(const char *path, bool a
     return 0;
 }
 
-static int selftest_gamemode_renderer_and_suspend(void) {
+
+
+extern int kira_dxvk_layer3_selftest(void);
+extern int kira_vksync_selftest_layer3(void);
+extern int kira_vkpipe_selftest_layer3(void);
+extern int kira_hive_v2_selftest(void);
+extern int kira_shader_spirv_layer3_selftest(void);
+extern int kira_vkmem_selftest(void);
+extern int kira_dyld4_layer3_selftest(void);
+
+__attribute__((noinline)) static int selftest_layer3_runtime_all(void) {
+    if (kira_pe_selftest_layer3() != 0) return -1;
+    if (kira_hive_v2_selftest() != 0) return -2;
+    if (kira_dxvk_layer3_selftest() != 0) return -3;
+    if (kira_shader_spirv_layer3_selftest() != 0) return -4;
+    if (kira_vksync_selftest_layer3() != 0) return -5;
+    if (kira_vkpipe_selftest_layer3() != 0) return -6;
+    if (!kira_huge_selftest()) return -7;
+    if (kira_vkmem_selftest() != 0) return -8;
+    if (kira_dyld4_layer3_selftest() != 0) return -9;
+    if (kira_metal_vk_bda_selftest() != 0) return -10;
+    return 0;
+}
+
+__attribute__((noinline)) static int selftest_layer3_sandbox_uring_mvm(void) {
+    if (kira_ll_hugepage_init_selftest() != KIRA_LL_OK) return -1;
+    if (kira_unp_selftest() != KIRA_UNP_OK) return -2;
+    if (kira_seccomp_anomaly_selftest() != 0) return -3;
+
+    kira_unp_ctx_t unp_ctx;
+    if (kira_unp_init(&unp_ctx) != KIRA_UNP_OK) return -4;
+    kira_unp_caps_t caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.has_registered_ring = true;
+    caps.landlock_abi = KIRA_UNP_LL_ABI_MAX;
+    if (kira_run_uring_register_ring_fd(-1, &unp_ctx, &caps) != 0 ||
+        unp_ctx.backend != KIRA_UNP_BACKEND_URING_REG) {
+        return -5;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) static int selftest_gamemode_renderer_and_suspend(void) {
     bool use_wined3d = false;
     bool dxvk_async = false;
     const char *r = NULL;
@@ -6401,7 +6575,7 @@ static int selftest_gamemode_renderer_and_suspend(void) {
     return 0;
 }
 
-static int run_w32_selftest(void) {
+__attribute__((noinline)) static int run_w32_selftest(void) {
     int uad_rc = kira_uad_w32_selftest();
     if (uad_rc != 0) {
         fprintf(stderr, "[kira-run] --w32-selftest FAIL (N94_cst_uad=%d)\n", uad_rc);
@@ -7570,7 +7744,7 @@ int main(int argc, char **argv) {
         if (rt34_rc != 0) return 1;
 
         int w47_xpc_rc = kira_w47_mach_xpc_selftest();
-        int w47_m4_rc = kira_w47_metal4_cache_selftest();
+        int w47_m4_rc = kira_metal4_cache_selftest();
         int w47_ios_rc = kira_w47_ios_container_selftest();
         int w47_vpn_rc = kira_w47_netext_vpn_selftest();
         int w47_vfs_rc = kira_w47_virtiofs_sandbox_selftest();
@@ -7581,6 +7755,16 @@ int main(int argc, char **argv) {
                w47_xpc_rc, w47_m4_rc, w47_ios_rc, w47_vpn_rc, w47_vfs_rc, w47_gpu_rc,
                w47_t3_rc == 0 ? "PASS" : "FAIL", w47_t3_rc);
         if (w47_t3_rc != 0) return 1;
+
+        int l3_rc = selftest_layer3_sandbox_uring_mvm();
+        printf("[kira-run] Layer-3 Sandbox/HugePage/Uring/MVM selftest: %s (rc=%d)\n",
+               l3_rc == 0 ? "PASS" : "FAIL", l3_rc);
+        if (l3_rc != 0) return 1;
+
+        int l3_all_rc = selftest_layer3_runtime_all();
+        printf("[kira-run] Layer-3 PE/Hive/DXVK/SPIRV/Sync2/Pipe/Huge/VkMem/Dyld4/MetalBDA selftest: %s (rc=%d)\n",
+               l3_all_rc == 0 ? "PASS" : "FAIL", l3_all_rc);
+        if (l3_all_rc != 0) return 1;
 
         int gm_dc_rc = selftest_gamemode_renderer_and_suspend();
         printf("[kira-run] Low-RAM Dual-Core GameMode selftest (renderer auto/dxvk/wined3d + SIGSTOP/SIGCONT PID guard): %s (rc=%d)\n",

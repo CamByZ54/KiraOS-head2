@@ -100,13 +100,10 @@ int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
         return KIRA_UNP_ERR_INVAL;
     }
 
-    /* Reset backend-derived state before evaluating caps */
-    ctx->backend = KIRA_UNP_BACKEND_EPOLL;
-    ctx->effective_setup_flags = 0u;
-    ctx->effective_sqe_flags = 0u;
-    ctx->has_send_zc = false;
-    ctx->send_zc_enabled = false;
-    ctx->has_provided_buf_ring = caps->has_provided_buf_ring;
+    /* Validate landlock_abi and forbidden flags BEFORE mutating *ctx */
+    if (caps->landlock_abi > KIRA_UNP_LL_ABI_MAX) {
+        return KIRA_UNP_ERR_INVAL;
+    }
 
     /* Hard invariant 1: SQPOLL is strictly forbidden */
     if ((caps->uring_setup_flags & KIRA_UNP_SETUP_SQPOLL) != 0u) {
@@ -118,6 +115,17 @@ int kira_unp_select_backend(kira_unp_ctx_t *ctx, const kira_unp_caps_t *caps) {
         (((caps->sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u) ||
          caps->has_provided_buf_ring)) {
         return KIRA_UNP_ERR_FORBIDDEN_ASYNC_PBUF;
+    }
+
+    /* Validation passed; reset backend-derived state before applying caps */
+    ctx->backend = KIRA_UNP_BACKEND_EPOLL;
+    ctx->effective_setup_flags = 0u;
+    ctx->effective_sqe_flags = 0u;
+    ctx->has_send_zc = false;
+    ctx->send_zc_enabled = false;
+    ctx->has_provided_buf_ring = caps->has_provided_buf_ring;
+    if (caps->landlock_abi != 0u) {
+        (void)kira_unp_landlock_mask(ctx, caps->landlock_abi, KIRA_UNP_LL_ALL_MASK);
     }
 
     /*
@@ -557,6 +565,31 @@ int kira_unp_selftest(void) {
     ctx.spa.sample_rate_hz = 1u;
     if (kira_unp_spa_latency_us(&ctx) != 256000000u) {
         return -25;
+    }
+
+    /* 10. Validate flags/landlock_abi before mutating *ctx on error */
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.has_registered_ring = true;
+    caps.landlock_abi = KIRA_UNP_LL_ABI_MAX;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_REG) ||
+        (ctx.landlock_abi != KIRA_UNP_LL_ABI_MAX)) {
+        return -26;
+    }
+    caps.uring_setup_flags = KIRA_UNP_SETUP_SQPOLL;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_ERR_FORBIDDEN_SQPOLL) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_REG)) {
+        return -27;
+    }
+    caps.uring_setup_flags = 0u;
+    caps.landlock_abi = KIRA_UNP_LL_ABI_MAX + 1u;
+    if ((kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_ERR_INVAL) ||
+        (ctx.backend != KIRA_UNP_BACKEND_URING_REG) ||
+        (ctx.landlock_abi != KIRA_UNP_LL_ABI_MAX)) {
+        return -28;
     }
 
     return KIRA_UNP_OK;

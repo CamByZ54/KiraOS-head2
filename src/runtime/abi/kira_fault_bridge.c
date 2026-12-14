@@ -3,7 +3,7 @@
 #include <string.h>
 
 /*
- * N161 Kira-FaultBridge implementation.
+ * Kira-FaultBridge implementation.
  * Pure ISO C11, 0 B static .bss, zero heap allocations, zero libm.
  */
 
@@ -100,6 +100,160 @@ static void kira_fb_pc_history_push(kira_fb_unwind_ctx_t *ctx, uint64_t pc) {
     }
 }
 
+static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
+                                            uint32_t *count,
+                                            uint32_t capacity,
+                                            uint32_t sealed,
+                                            kira_fb_unwind_entry_t *entries,
+                                            const kira_fb_unwind_entry_t *entry) {
+    uint64_t seq;
+    uint32_t i;
+    uint32_t insert_pos;
+    uint32_t cur_count;
+
+    if (seqlock == NULL || count == NULL || entries == NULL || entry == NULL || capacity == 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (sealed != 0u) {
+        return KIRA_FB_ERR_SEALED;
+    }
+    if (!kira_fb_kind_is_valid(entry->kind)) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if ((entry->flags & ~KIRA_FB_VALID_ENTRY_FLAGS) != 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (entry->text_start == 0ULL || entry->text_start >= entry->text_end) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (entry->unwind_table == 0ULL || entry->unwind_size == 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (entry->unwind_table > UINT64_MAX - (uint64_t)entry->unwind_size) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    cur_count = *count;
+    if (cur_count >= capacity) {
+        return KIRA_FB_ERR_FULL;
+    }
+
+    /* Check for overlapping [text_start, text_end) ranges and find sorted slot */
+    insert_pos = cur_count;
+    for (i = 0u; i < cur_count; ++i) {
+        const kira_fb_unwind_entry_t *cur = &entries[i];
+        if (entry->text_start < cur->text_end && cur->text_start < entry->text_end) {
+            return KIRA_FB_ERR_OVERLAP;
+        }
+        if (insert_pos == cur_count && entry->text_start < cur->text_start) {
+            insert_pos = i;
+        }
+    }
+
+    if (insert_pos > cur_count) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    /* 64-bit seqlock writer begin (odd sequence) */
+    seq = atomic_load_explicit(seqlock, memory_order_relaxed);
+    atomic_store_explicit(seqlock, seq + 1ULL, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+
+    for (i = cur_count; i > insert_pos; --i) {
+        entries[i] = entries[i - 1u];
+    }
+    entries[insert_pos] = *entry;
+    *count = cur_count + 1u;
+
+    /* 64-bit seqlock writer end (even sequence) */
+    atomic_store_explicit(seqlock, seq + 2ULL, memory_order_release);
+    return KIRA_FB_OK;
+}
+
+static kira_fb_err_t kira_fb_table_seal(kira_fb_atomic_u64_t *seqlock, uint32_t *sealed) {
+    uint64_t seq;
+
+    if (seqlock == NULL || sealed == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (*sealed != 0u) {
+        return KIRA_FB_OK;
+    }
+
+    seq = atomic_load_explicit(seqlock, memory_order_relaxed);
+    atomic_store_explicit(seqlock, seq + 1ULL, memory_order_release);
+    atomic_thread_fence(memory_order_release);
+
+    *sealed = 1u;
+
+    atomic_store_explicit(seqlock, seq + 2ULL, memory_order_release);
+    return KIRA_FB_OK;
+}
+
+static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
+                                          uint32_t count,
+                                          uint32_t capacity,
+                                          const kira_fb_unwind_entry_t *entries,
+                                          uint64_t pc,
+                                          kira_fb_unwind_entry_t *out_entry) {
+    uint32_t attempt;
+
+    if (seqlock == NULL || entries == NULL || out_entry == NULL || pc == 0ULL || capacity == 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    for (attempt = 0u; attempt < KIRA_FB_SEQLOCK_MAX_RETRIES; ++attempt) {
+        uint64_t s1 = atomic_load_explicit(seqlock, memory_order_acquire);
+        uint64_t s2;
+        uint32_t n;
+        uint32_t lo;
+        uint32_t hi;
+        bool found = false;
+        kira_fb_unwind_entry_t candidate;
+
+        if ((s1 & 1ULL) != 0ULL) {
+            continue;
+        }
+
+        memset(&candidate, 0, sizeof(candidate));
+        n = count;
+        if (n > capacity) {
+            n = capacity;
+        }
+
+        lo = 0u;
+        hi = n;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) / 2u);
+            uint64_t start = entries[mid].text_start;
+            uint64_t end = entries[mid].text_end;
+            if (start == 0ULL || start >= end) {
+                break;
+            }
+            if (pc < start) {
+                hi = mid;
+            } else if (pc >= end) {
+                lo = mid + 1u;
+            } else {
+                candidate = entries[mid];
+                found = true;
+                break;
+            }
+        }
+
+        atomic_thread_fence(memory_order_acquire);
+        s2 = atomic_load_explicit(seqlock, memory_order_relaxed);
+        if (s1 == s2) {
+            if (found) {
+                *out_entry = candidate;
+                return KIRA_FB_OK;
+            }
+            return KIRA_FB_ERR_NOT_FOUND;
+        }
+    }
+
+    return KIRA_FB_ERR_CONTENDED;
+}
+
 /*
  * Contract:
  *   requires: arena points to caller-owned storage of sizeof(kira_fb_arena_t) or is NULL.
@@ -134,65 +288,12 @@ kira_fb_err_t kira_fb_arena_init(kira_fb_arena_t *arena) {
  */
 kira_fb_err_t kira_fb_arena_register(kira_fb_arena_t *arena,
                                      const kira_fb_unwind_entry_t *entry) {
-    uint64_t seq;
-    uint32_t i;
-    uint32_t insert_pos;
-
-    if (arena == NULL || entry == NULL) {
+    if (arena == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    if (arena->sealed != 0u) {
-        return KIRA_FB_ERR_SEALED;
-    }
-    if (!kira_fb_kind_is_valid(entry->kind)) {
-        return KIRA_FB_ERR_INVALID;
-    }
-    if ((entry->flags & ~KIRA_FB_VALID_ENTRY_FLAGS) != 0u) {
-        return KIRA_FB_ERR_INVALID;
-    }
-    if (entry->text_start == 0ULL || entry->text_start >= entry->text_end) {
-        return KIRA_FB_ERR_INVALID;
-    }
-    if (entry->unwind_table == 0ULL || entry->unwind_size == 0u) {
-        return KIRA_FB_ERR_INVALID;
-    }
-    if (entry->unwind_table > UINT64_MAX - (uint64_t)entry->unwind_size) {
-        return KIRA_FB_ERR_INVALID;
-    }
-    if (arena->count >= KIRA_FB_MAX_UNWIND_ENTRIES) {
-        return KIRA_FB_ERR_FULL;
-    }
-
-    /* Check for overlapping [text_start, text_end) ranges and find sorted slot */
-    insert_pos = arena->count;
-    for (i = 0u; i < arena->count; ++i) {
-        const kira_fb_unwind_entry_t *cur = &arena->entries[i];
-        if (entry->text_start < cur->text_end && cur->text_start < entry->text_end) {
-            return KIRA_FB_ERR_OVERLAP;
-        }
-        if (insert_pos == arena->count && entry->text_start < cur->text_start) {
-            insert_pos = i;
-        }
-    }
-
-    if (insert_pos > arena->count) {
-        return KIRA_FB_ERR_INVALID;
-    }
-
-    /* 64-bit seqlock writer begin (odd sequence) */
-    seq = atomic_load_explicit(&arena->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&arena->seqlock, seq + 1ULL, memory_order_release);
-    atomic_thread_fence(memory_order_release);
-
-    for (i = arena->count; i > insert_pos; --i) {
-        arena->entries[i] = arena->entries[i - 1u];
-    }
-    arena->entries[insert_pos] = *entry;
-    arena->count++;
-
-    /* 64-bit seqlock writer end (even sequence) */
-    atomic_store_explicit(&arena->seqlock, seq + 2ULL, memory_order_release);
-    return KIRA_FB_OK;
+    return kira_fb_table_register(&arena->seqlock, &arena->count,
+                                  KIRA_FB_MAX_UNWIND_ENTRIES, arena->sealed,
+                                  arena->entries, entry);
 }
 
 /*
@@ -203,23 +304,10 @@ kira_fb_err_t kira_fb_arena_register(kira_fb_arena_t *arena,
  *   effects:  mutates arena->seqlock and arena->sealed.
  */
 kira_fb_err_t kira_fb_arena_seal(kira_fb_arena_t *arena) {
-    uint64_t seq;
-
     if (arena == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    if (arena->sealed != 0u) {
-        return KIRA_FB_OK;
-    }
-
-    seq = atomic_load_explicit(&arena->seqlock, memory_order_relaxed);
-    atomic_store_explicit(&arena->seqlock, seq + 1ULL, memory_order_release);
-    atomic_thread_fence(memory_order_release);
-
-    arena->sealed = 1u;
-
-    atomic_store_explicit(&arena->seqlock, seq + 2ULL, memory_order_release);
-    return KIRA_FB_OK;
+    return kira_fb_table_seal(&arena->seqlock, &arena->sealed);
 }
 
 /*
@@ -235,63 +323,69 @@ kira_fb_err_t kira_fb_arena_seal(kira_fb_arena_t *arena) {
 kira_fb_err_t kira_fb_arena_lookup(const kira_fb_arena_t *arena,
                                    uint64_t pc,
                                    kira_fb_unwind_entry_t *out_entry) {
-    uint32_t attempt;
-
-    if (arena == NULL || out_entry == NULL || pc == 0ULL) {
+    if (arena == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
+    return kira_fb_table_lookup(&arena->seqlock, arena->count,
+                                KIRA_FB_MAX_UNWIND_ENTRIES, arena->entries,
+                                pc, out_entry);
+}
 
-    for (attempt = 0u; attempt < KIRA_FB_SEQLOCK_MAX_RETRIES; ++attempt) {
-        uint64_t s1 = atomic_load_explicit(&arena->seqlock, memory_order_acquire);
-        uint64_t s2;
-        uint32_t n;
-        uint32_t lo;
-        uint32_t hi;
-        bool found = false;
-        kira_fb_unwind_entry_t candidate;
-
-        if ((s1 & 1ULL) != 0ULL) {
-            continue;
-        }
-
-        memset(&candidate, 0, sizeof(candidate));
-        n = arena->count;
-        if (n > KIRA_FB_MAX_UNWIND_ENTRIES) {
-            n = KIRA_FB_MAX_UNWIND_ENTRIES;
-        }
-
-        lo = 0u;
-        hi = n;
-        while (lo < hi) {
-            uint32_t mid = lo + ((hi - lo) / 2u);
-            uint64_t start = arena->entries[mid].text_start;
-            uint64_t end = arena->entries[mid].text_end;
-            if (start == 0ULL || start >= end) {
-                break;
-            }
-            if (pc < start) {
-                hi = mid;
-            } else if (pc >= end) {
-                lo = mid + 1u;
-            } else {
-                candidate = arena->entries[mid];
-                found = true;
-                break;
-            }
-        }
-
-        atomic_thread_fence(memory_order_acquire);
-        s2 = atomic_load_explicit(&arena->seqlock, memory_order_relaxed);
-        if (s1 == s2) {
-            if (found) {
-                *out_entry = candidate;
-                return KIRA_FB_OK;
-            }
-            return KIRA_FB_ERR_NOT_FOUND;
-        }
+/*
+ * Contract: kira_fb_arena_view_init
+ *   requires: view != NULL, entries != NULL, capacity > 0 (and capacity * sizeof(*entries) fits size_t).
+ *   ensures:  zeroes *view and entries[0 .. capacity-1], initializes seqlock = 0,
+ *             removes the 64-entry cap with no 4 MiB limit.
+ *   terminates: always, in O(capacity) time.
+ *   effects:  mutates *view and entries[0 .. capacity-1].
+ */
+kira_fb_err_t kira_fb_arena_view_init(kira_fb_arena_view_t *view,
+                                          kira_fb_unwind_entry_t *entries,
+                                          uint32_t capacity) {
+    if (view == NULL || entries == NULL || capacity == 0u) {
+        return KIRA_FB_ERR_INVALID;
     }
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)capacity > (SIZE_MAX / sizeof(kira_fb_unwind_entry_t))) {
+        return KIRA_FB_ERR_INVALID;
+    }
+#endif
+    memset(view, 0, sizeof(*view));
+    memset(entries, 0, (size_t)capacity * sizeof(kira_fb_unwind_entry_t));
+    atomic_init(&view->seqlock, 0ULL);
+    view->count = 0u;
+    view->capacity = capacity;
+    view->sealed = 0u;
+    view->entries = entries;
+    return KIRA_FB_OK;
+}
 
-    return KIRA_FB_ERR_CONTENDED;
+kira_fb_err_t kira_fb_arena_view_register(kira_fb_arena_view_t *view,
+                                          const kira_fb_unwind_entry_t *entry) {
+    if (view == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    return kira_fb_table_register(&view->seqlock, &view->count,
+                                  view->capacity, view->sealed,
+                                  view->entries, entry);
+}
+
+kira_fb_err_t kira_fb_arena_view_seal(kira_fb_arena_view_t *view) {
+    if (view == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    return kira_fb_table_seal(&view->seqlock, &view->sealed);
+}
+
+kira_fb_err_t kira_fb_arena_view_lookup(const kira_fb_arena_view_t *view,
+                                        uint64_t pc,
+                                        kira_fb_unwind_entry_t *out_entry) {
+    if (view == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    return kira_fb_table_lookup(&view->seqlock, view->count,
+                                view->capacity, view->entries,
+                                pc, out_entry);
 }
 
 /*
@@ -305,6 +399,8 @@ kira_fb_err_t kira_fb_arena_lookup(const kira_fb_arena_t *arena,
  *             if posix_sig is in {ILL, TRAP, ABRT, BUS, FPE, SEGV, SYS}, populates
  *             *out_rec with deterministic Darwin Mach exception type/code, Windows
  *             NTSTATUS, fault_flags, fault_pc, and fault_addr, and returns KIRA_FB_OK.
+ *             For KIRA_FB_SIG_SYS with KIRA_FB_SYS_USER_DISPATCH, maps to continuable
+ *             syscall-dispatch semantics instead of fatal termination.
  *             otherwise zeroes *out_rec and returns KIRA_FB_ERR_UNSUPPORTED.
  *   terminates: always, in O(1) time (branch-bounded switch, no loops).
  *   effects:  mutates *out_rec only; zero heap allocations, zero global/static state.
@@ -372,8 +468,20 @@ kira_fb_err_t kira_fb_map_posix_signal(int posix_sig,
             rec.fault_flags = KIRA_FB_FAULT_FLAG_INSTRUCTION;
             break;
 
-        case KIRA_FB_SIG_ABRT:
         case KIRA_FB_SIG_SYS:
+            rec.mach_exc_type = KIRA_FB_MACH_EXC_SOFTWARE;
+            if (posix_code == KIRA_FB_SYS_USER_DISPATCH) {
+                rec.mach_exc_code = KIRA_FB_MACH_CODE_SYSCALL_DISPATCH;
+                rec.ntstatus = KIRA_FB_NTSTATUS_SYSCALL_DISPATCH;
+                rec.fault_flags = KIRA_FB_FAULT_FLAG_SYSCALL | KIRA_FB_FAULT_FLAG_CONTINUABLE;
+            } else {
+                rec.mach_exc_code = KIRA_FB_MACH_CODE_NONE;
+                rec.ntstatus = KIRA_FB_NTSTATUS_NONCONTINUABLE;
+                rec.fault_flags = KIRA_FB_FAULT_FLAG_FATAL;
+            }
+            break;
+
+        case KIRA_FB_SIG_ABRT:
             rec.mach_exc_type = KIRA_FB_MACH_EXC_SOFTWARE;
             rec.mach_exc_code = KIRA_FB_MACH_CODE_NONE;
             rec.ntstatus = KIRA_FB_NTSTATUS_NONCONTINUABLE;
@@ -386,6 +494,104 @@ kira_fb_err_t kira_fb_map_posix_signal(int posix_sig,
     }
 
     *out_rec = rec;
+    return KIRA_FB_OK;
+}
+
+/*
+ * Contract: kira_fb_sud_pc_excluded
+ *   requires:   sud is NULL or points to a valid kira_fb_sud_bounds_t.
+ *   ensures:    returns true iff sud != NULL, sud->excl_start != 0, sud->excl_start < sud->excl_end,
+ *               and pc in [sud->excl_start, sud->excl_end).
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
+bool kira_fb_sud_pc_excluded(const kira_fb_sud_bounds_t *sud, uint64_t pc) {
+    if (sud == NULL || sud->excl_start == 0ULL || sud->excl_start >= sud->excl_end) {
+        return false;
+    }
+    return (pc >= sud->excl_start) && (pc < sud->excl_end);
+}
+
+/*
+ * Contract: kira_fb_prepare_user_dispatch
+ *   requires:   req != NULL, out_plan != NULL.
+ *   ensures:    KiDispatchException-style user-stack, alignment, continuability, and
+ *               SYSCALL_USER_DISPATCH exclusion-region probe. On KIRA_FB_OK, populates
+ *               *out_plan with aligned prepared_sp, frame_addr, handler_pc, and
+ *               continuable = 1. Rejects non-continuable faults, stack underflow/bounds,
+ *               unaligned stack pointers, and SIGSYS SYS_USER_DISPATCH inside excl_region.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates *out_plan only.
+ */
+kira_fb_err_t kira_fb_prepare_user_dispatch(const kira_fb_user_dispatch_req_t *req,
+                                            kira_fb_user_dispatch_plan_t *out_plan) {
+    uint32_t align;
+    uint32_t aligned_size;
+    uint64_t candidate_sp;
+    uint32_t pc_in_excl = 0u;
+
+    if (req == NULL || out_plan == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    memset(out_plan, 0, sizeof(*out_plan));
+
+    if (req->fault_pc == 0ULL || req->handler_pc == 0ULL || req->frame_size == 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    align = (req->sp_align == 0u) ? 16u : req->sp_align;
+    if (align < 8u || align > 4096u || (align & (align - 1u)) != 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    if (!kira_fb_sp_in_bounds(req->user_sp, req->stack_low_limit, req->stack_high_limit) ||
+        !kira_fb_addr_aligned_8(req->user_sp)) {
+        return KIRA_FB_ERR_STACK_BOUNDS;
+    }
+
+    if (req->frame_size > UINT32_MAX - (align - 1u)) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    aligned_size = (req->frame_size + (align - 1u)) & ~(align - 1u);
+
+    if (req->user_sp < (uint64_t)aligned_size) {
+        return KIRA_FB_ERR_STACK_BOUNDS;
+    }
+    candidate_sp = (req->user_sp - (uint64_t)aligned_size) & ~((uint64_t)align - 1ULL);
+    if (!kira_fb_sp_in_bounds(candidate_sp, req->stack_low_limit, req->stack_high_limit)) {
+        return KIRA_FB_ERR_STACK_BOUNDS;
+    }
+
+    if (req->fault_rec != NULL) {
+        if ((req->fault_rec->fault_flags & KIRA_FB_FAULT_FLAG_FATAL) != 0u ||
+            req->fault_rec->ntstatus == KIRA_FB_NTSTATUS_NONCONTINUABLE) {
+            return KIRA_FB_ERR_UNSUPPORTED;
+        }
+    }
+
+    if (req->sud_bounds != NULL) {
+        if (req->sud_bounds->excl_start != 0ULL || req->sud_bounds->excl_end != 0ULL) {
+            if (req->sud_bounds->excl_start == 0ULL ||
+                req->sud_bounds->excl_start >= req->sud_bounds->excl_end) {
+                return KIRA_FB_ERR_INVALID;
+            }
+            if (kira_fb_sud_pc_excluded(req->sud_bounds, req->fault_pc)) {
+                pc_in_excl = 1u;
+                if (req->fault_rec != NULL &&
+                    req->fault_rec->posix_sig == KIRA_FB_SIG_SYS &&
+                    req->fault_rec->posix_code == KIRA_FB_SYS_USER_DISPATCH) {
+                    return KIRA_FB_ERR_INVALID;
+                }
+            }
+        }
+    }
+
+    out_plan->prepared_sp = candidate_sp;
+    out_plan->frame_addr = candidate_sp;
+    out_plan->handler_pc = req->handler_pc;
+    out_plan->aligned_frame_size = aligned_size;
+    out_plan->continuable = 1u;
+    out_plan->pc_in_sud_exclusion = pc_in_excl;
     return KIRA_FB_OK;
 }
 
@@ -479,23 +685,13 @@ kira_fb_err_t kira_fb_unwind_ctx_set_sehop(kira_fb_unwind_ctx_t *ctx,
     return KIRA_FB_OK;
 }
 
-/*
- * Contract (Fault Unwind Step Verification):
- *   requires: arena != NULL, ctx != NULL, step != NULL;
- *             step->step_flags uses only KIRA_FB_VALID_STEP_FLAGS.
- *   ensures:  fail-closed verification of nested fault limit, depth limit, stack bounds &
- *             alignment & strict monotonic SP progression, PC cycle detection over
- *             pc_history[KIRA_FB_PC_HISTORY_LEN], arena lookup, SEHOP chain/sentinel integrity,
- *             and CET/ARM64 GCS shadow-stack monotonic SSP & return-PC match.
- *             On error, *ctx is unmodified; on KIRA_FB_OK, *ctx is updated atomically
- *             and *out_entry (if non-NULL) receives the resolved unwind entry.
- *   terminates: always, bounded by kira_fb_pc_seen and kira_fb_arena_lookup.
- *   effects:  mutates *ctx and optional *out_entry only on KIRA_FB_OK.
- */
-kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
-                                  kira_fb_unwind_ctx_t *ctx,
-                                  const kira_fb_step_in_t *step,
-                                  kira_fb_unwind_entry_t *out_entry) {
+static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqlock,
+                                               uint32_t count,
+                                               uint32_t capacity,
+                                               const kira_fb_unwind_entry_t *entries,
+                                               kira_fb_unwind_ctx_t *ctx,
+                                               const kira_fb_step_in_t *step,
+                                               kira_fb_unwind_entry_t *out_entry) {
     kira_fb_unwind_entry_t resolved;
     bool has_resolved = false;
     bool end_of_chain;
@@ -503,7 +699,8 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
     bool enforce_shadow;
     bool step_hit_sentinel = false;
 
-    if (arena == NULL || ctx == NULL || step == NULL) {
+    if (seqlock == NULL || entries == NULL || capacity == 0u ||
+        ctx == NULL || step == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
     if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u) {
@@ -530,7 +727,7 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
     end_of_chain = (step->step_flags & KIRA_FB_STEP_FLAG_END_OF_CHAIN) != 0u;
     memset(&resolved, 0, sizeof(resolved));
 
-    /* 3. PC validity, 8-slot pc_history[8] cycle check, and arena lookup */
+    /* 3. PC validity, 8-slot pc_history[8] cycle check, and table lookup */
     if (!end_of_chain) {
         kira_fb_err_t lookup_rc;
 
@@ -541,7 +738,8 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
             return KIRA_FB_ERR_CYCLE;
         }
 
-        lookup_rc = kira_fb_arena_lookup(arena, step->next_pc, &resolved);
+        lookup_rc = kira_fb_table_lookup(seqlock, count, capacity, entries,
+                                         step->next_pc, &resolved);
         if (lookup_rc != KIRA_FB_OK) {
             return lookup_rc;
         }
@@ -611,6 +809,259 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
         *out_entry = resolved;
     }
     return KIRA_FB_OK;
+}
+
+/*
+ * Contract (Fault Unwind Step Verification):
+ *   requires: arena != NULL, ctx != NULL, step != NULL;
+ *             step->step_flags uses only KIRA_FB_VALID_STEP_FLAGS.
+ *   ensures:  fail-closed verification of nested fault limit, depth limit, stack bounds &
+ *             alignment & strict monotonic SP progression, PC cycle detection over
+ *             pc_history[KIRA_FB_PC_HISTORY_LEN], arena lookup, SEHOP chain/sentinel integrity,
+ *             and CET/ARM64 GCS shadow-stack monotonic SSP & return-PC match.
+ *             On error, *ctx is unmodified; on KIRA_FB_OK, *ctx is updated atomically
+ *             and *out_entry (if non-NULL) receives the resolved unwind entry.
+ *   terminates: always, bounded by kira_fb_pc_seen and kira_fb_arena_lookup.
+ *   effects:  mutates *ctx and optional *out_entry only on KIRA_FB_OK.
+ */
+kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
+                                  kira_fb_unwind_ctx_t *ctx,
+                                  const kira_fb_step_in_t *step,
+                                  kira_fb_unwind_entry_t *out_entry) {
+    if (arena == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    return kira_fb_step_unwind_impl(&arena->seqlock, arena->count,
+                                    KIRA_FB_MAX_UNWIND_ENTRIES, arena->entries,
+                                    ctx, step, out_entry);
+}
+
+kira_fb_err_t kira_fb_step_unwind_view(const kira_fb_arena_view_t *view,
+                                       kira_fb_unwind_ctx_t *ctx,
+                                       const kira_fb_step_in_t *step,
+                                       kira_fb_unwind_entry_t *out_entry) {
+    if (view == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    return kira_fb_step_unwind_impl(&view->seqlock, view->count,
+                                    view->capacity, view->entries,
+                                    ctx, step, out_entry);
+}
+
+/*
+ * Contract: kira_fb_score_unwind_anomaly_i8
+ *   requires:   ctx and step may be NULL or point to valid structures.
+ *   ensures:    0-float deterministic INT8 anomaly scorer returning [0, 127]
+ *               (fail-closed 127 on NULL inputs). Returns 0 for a clean, bounded,
+ *               acyclic unwind step with valid shadow-stack/SEHOP invariants.
+ *   terminates: always, bounded by kira_fb_pc_seen.
+ *   effects:    pure; zero floating-point operations, zero mutations.
+ */
+int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
+                                       const kira_fb_step_in_t *step) {
+    if (ctx == NULL || step == NULL) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    bool end_of_chain = (step->step_flags & KIRA_FB_STEP_FLAG_END_OF_CHAIN) != 0u;
+
+    if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u) {
+        score += 64;
+    }
+    if (ctx->nested_faults > KIRA_FB_MAX_NESTED_FAULTS) {
+        score += 48;
+    } else if (ctx->nested_faults == KIRA_FB_MAX_NESTED_FAULTS) {
+        score += 12;
+    }
+    if (ctx->depth >= KIRA_FB_MAX_UNWIND_DEPTH) {
+        score += 48;
+    } else if (ctx->depth >= (KIRA_FB_MAX_UNWIND_DEPTH * 3u) / 4u) {
+        score += 8;
+    }
+
+    if (!kira_fb_sp_in_bounds(ctx->current_sp, ctx->stack_low_limit, ctx->stack_high_limit) ||
+        !kira_fb_addr_aligned_8(ctx->current_sp) ||
+        !kira_fb_sp_in_bounds(step->next_sp, ctx->stack_low_limit, ctx->stack_high_limit) ||
+        !kira_fb_addr_aligned_8(step->next_sp) ||
+        step->next_sp <= ctx->current_sp) {
+        score += 64;
+    }
+
+    if (!end_of_chain) {
+        if (step->next_pc == 0ULL) {
+            score += 48;
+        } else if (kira_fb_pc_seen(ctx, step->next_pc)) {
+            score += 64;
+        }
+    }
+
+    if ((ctx->flags & KIRA_FB_CTX_FLAG_SHADOW_STACK) != 0u) {
+        if (!kira_fb_sp_in_bounds(ctx->current_ssp, ctx->ssp_low_limit, ctx->ssp_high_limit) ||
+            !kira_fb_addr_aligned_8(ctx->current_ssp) ||
+            !kira_fb_sp_in_bounds(step->next_ssp, ctx->ssp_low_limit, ctx->ssp_high_limit) ||
+            !kira_fb_addr_aligned_8(step->next_ssp) ||
+            step->next_ssp <= ctx->current_ssp) {
+            score += 64;
+        }
+        if (!end_of_chain && step->shadow_return_pc != step->next_pc) {
+            score += 64;
+        }
+    }
+
+    if ((ctx->flags & KIRA_FB_CTX_FLAG_SEHOP) != 0u) {
+        uint64_t expected_sentinel = (ctx->sehop_sentinel_addr != 0ULL)
+                                         ? ctx->sehop_sentinel_addr
+                                         : KIRA_FB_SEHOP_SENTINEL;
+        bool is_sentinel = (step->seh_next_record == expected_sentinel) ||
+                           (step->seh_next_record == KIRA_FB_SEHOP_SENTINEL);
+        if (!is_sentinel) {
+            if (end_of_chain) {
+                if (ctx->sehop_verified == 0u) {
+                    score += 48;
+                }
+            } else if (step->seh_next_record == 0ULL ||
+                       !kira_fb_sp_in_bounds(step->seh_next_record,
+                                             ctx->stack_low_limit,
+                                             ctx->stack_high_limit) ||
+                       !kira_fb_addr_aligned_8(step->seh_next_record) ||
+                       step->seh_next_record < ctx->current_sp) {
+                score += 48;
+            }
+        }
+    }
+
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+int kira_fb_layer3_selftest(void) {
+    kira_fb_unwind_entry_t ext_entries[128];
+    kira_fb_arena_view_t view;
+    kira_fb_unwind_entry_t found;
+    kira_fb_record_t rec;
+    kira_fb_sud_bounds_t sud;
+    kira_fb_user_dispatch_req_t dreq;
+    kira_fb_user_dispatch_plan_t dplan;
+    kira_fb_unwind_ctx_t ctx;
+    kira_fb_step_in_t step;
+    uint32_t i;
+
+    /* 1. External arena view (> 64 entries, no 4 MiB limit) */
+    if (kira_fb_arena_view_init(&view, ext_entries, 128u) != KIRA_FB_OK) {
+        return -101;
+    }
+    for (i = 0u; i < 100u; ++i) {
+        uint32_t idx = 99u - i; /* Register in reverse order to test sorted insertion */
+        kira_fb_unwind_entry_t e;
+        memset(&e, 0, sizeof(e));
+        e.text_start = 0x1000000ULL + ((uint64_t)idx * 0x10000ULL);
+        e.text_end = e.text_start + 0x8000ULL;
+        e.unwind_table = 0x9000000ULL + ((uint64_t)idx * 0x1000ULL);
+        e.unwind_size = 512u;
+        e.image_id = idx + 1u;
+        e.kind = KIRA_FB_UNWIND_ELF_EHFRAME;
+        e.flags = KIRA_FB_ENTRY_FLAG_CET_SS;
+        if (kira_fb_arena_view_register(&view, &e) != KIRA_FB_OK) {
+            return -102;
+        }
+    }
+    if (view.count != 100u || kira_fb_arena_view_seal(&view) != KIRA_FB_OK) {
+        return -103;
+    }
+    if (kira_fb_arena_view_lookup(&view, 0x1000000ULL + (99ULL * 0x10000ULL) + 0x100ULL, &found) != KIRA_FB_OK ||
+        found.image_id != 100u) {
+        return -104;
+    }
+
+    /* 2. Continuable SIGSYS (KIRA_FB_SYS_USER_DISPATCH) vs fatal generic SIGSYS */
+    if (kira_fb_map_posix_signal(KIRA_FB_SIG_SYS, KIRA_FB_SYS_USER_DISPATCH,
+                                 0x1200000ULL, 0ULL, &rec) != KIRA_FB_OK ||
+        rec.ntstatus != KIRA_FB_NTSTATUS_SYSCALL_DISPATCH ||
+        (rec.fault_flags & KIRA_FB_FAULT_FLAG_CONTINUABLE) == 0u ||
+        (rec.fault_flags & KIRA_FB_FAULT_FLAG_SYSCALL) == 0u ||
+        (rec.fault_flags & KIRA_FB_FAULT_FLAG_FATAL) != 0u) {
+        return -105;
+    }
+
+    /* 3. SYSCALL_USER_DISPATCH exclusion bounds + kira_fb_prepare_user_dispatch */
+    memset(&sud, 0, sizeof(sud));
+    sud.excl_start = 0x7FFF0000ULL;
+    sud.excl_end = 0x7FFF8000ULL;
+    if (!kira_fb_sud_pc_excluded(&sud, 0x7FFF1000ULL) ||
+        kira_fb_sud_pc_excluded(&sud, 0x7FFF8000ULL)) {
+        return -106;
+    }
+
+    memset(&dreq, 0, sizeof(dreq));
+    dreq.stack_low_limit = 0x600000ULL;
+    dreq.stack_high_limit = 0x620000ULL;
+    dreq.user_sp = 0x610008ULL;
+    dreq.fault_pc = 0x1200000ULL;
+    dreq.handler_pc = 0x7FFF0100ULL;
+    dreq.frame_size = 136u;
+    dreq.sp_align = 16u;
+    dreq.fault_rec = &rec;
+    dreq.sud_bounds = &sud;
+
+    if (kira_fb_prepare_user_dispatch(&dreq, &dplan) != KIRA_FB_OK ||
+        dplan.continuable != 1u ||
+        (dplan.prepared_sp & 15ULL) != 0ULL ||
+        dplan.aligned_frame_size != 144u ||
+        dplan.pc_in_sud_exclusion != 0u) {
+        return -107;
+    }
+
+    /* SIGSYS SYS_USER_DISPATCH originating inside exclusion region must be rejected */
+    dreq.fault_pc = 0x7FFF2000ULL;
+    if (kira_fb_prepare_user_dispatch(&dreq, &dplan) != KIRA_FB_ERR_INVALID) {
+        return -108;
+    }
+
+    /* Fatal/noncontinuable signal must be rejected by user dispatch probe */
+    dreq.fault_pc = 0x1200000ULL;
+    if (kira_fb_map_posix_signal(KIRA_FB_SIG_SYS, KIRA_FB_SI_CODE_GENERIC,
+                                 0x1200000ULL, 0ULL, &rec) != KIRA_FB_OK ||
+        rec.ntstatus != KIRA_FB_NTSTATUS_NONCONTINUABLE ||
+        kira_fb_prepare_user_dispatch(&dreq, &dplan) != KIRA_FB_ERR_UNSUPPORTED) {
+        return -109;
+    }
+
+    /* 4. Unwind view step + 0-float INT8 unwind anomaly scorer */
+    if (kira_fb_unwind_ctx_init(&ctx, 0x700000ULL, 0x710000ULL,
+                                0x1000100ULL, 0x700100ULL, 0u,
+                                KIRA_FB_CTX_FLAG_SHADOW_STACK) != KIRA_FB_OK ||
+        kira_fb_unwind_ctx_set_shadow_stack(&ctx, 0x800000ULL, 0x810000ULL, 0x800100ULL) != KIRA_FB_OK) {
+        return -110;
+    }
+    memset(&step, 0, sizeof(step));
+    step.next_pc = 0x1640100ULL; /* entry index 100 (0x1000000 + 100*0x10000? no, 0x1000000 + 100*0x10000 is 0x1640000; use 99*0x10000 = 0x1630100) */
+    step.next_pc = 0x1000000ULL + (99ULL * 0x10000ULL) + 0x100ULL;
+    step.next_sp = 0x700140ULL;
+    step.next_ssp = 0x800108ULL;
+    step.shadow_return_pc = step.next_pc;
+
+    if (kira_fb_score_unwind_anomaly_i8(&ctx, &step) != 0) {
+        return -111;
+    }
+    if (kira_fb_step_unwind_view(&view, &ctx, &step, &found) != KIRA_FB_OK ||
+        found.image_id != 100u) {
+        return -112;
+    }
+
+    /* Cycle / shadow-stack mismatch must score >= 64; NULL must fail-closed 127 */
+    step.next_pc = 0x1000100ULL;
+    if (kira_fb_score_unwind_anomaly_i8(&ctx, &step) < 64) {
+        return -113;
+    }
+    if (kira_fb_score_unwind_anomaly_i8(NULL, &step) != 127 ||
+        kira_fb_score_unwind_anomaly_i8(&ctx, NULL) != 127) {
+        return -114;
+    }
+
+    return 0;
 }
 
 int kira_fb_selftest(void) {
@@ -853,5 +1304,5 @@ int kira_fb_selftest(void) {
         return -28;
     }
 
-    return 0;
+    return kira_fb_layer3_selftest();
 }

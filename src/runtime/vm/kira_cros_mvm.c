@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "kira_cros_mvm.h"
 #include "kira_hugepage.h"
 
@@ -1526,5 +1530,67 @@ int kira_trapvmm_selftest(void) {
         return -12;
     }
 
+    return 0;
+}
+
+/*
+ * Contract: kira_mvm_syscall_anomaly_score_i8
+ *   requires:   true (any uint32_t inputs and bool seccomp_active).
+ *   ensures:    computes a 0-float INT8 anomaly score in [0, 127] (fail-closed
+ *               127 on high-risk unguarded/anomalous syscall patterns).
+ *   terminates: always (bounded 8-iteration bit-count loop).
+ *   effects:    none (pure integer function).
+ */
+int8_t kira_mvm_syscall_anomaly_score_i8(uint32_t syscall_nr,
+                                             uint32_t unknown_streak,
+                                             uint32_t arg_anomaly_bits,
+                                             bool seccomp_active) {
+    int32_t score = 0;
+
+    if (!seccomp_active) {
+        score += 48;
+    }
+
+    uint32_t streak_clamped = (unknown_streak > 8u) ? 8u : unknown_streak;
+    score += (int32_t)streak_clamped * 12;
+
+    uint32_t bits = arg_anomaly_bits & 0xFFu;
+    int32_t arg_hits = 0;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if ((bits & (1u << i)) != 0u) {
+            arg_hits++;
+        }
+    }
+    score += arg_hits * 16;
+
+    if (syscall_nr > 512u) {
+        score += 24;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+int kira_seccomp_anomaly_selftest(void) {
+    /* Baseline active seccomp with clean syscall -> 0 */
+    if (kira_mvm_syscall_anomaly_score_i8(1u, 0u, 0u, true) != 0) {
+        return -1;
+    }
+    /* Missing seccomp adds +48 */
+    if (kira_mvm_syscall_anomaly_score_i8(1u, 0u, 0u, false) != 48) {
+        return -2;
+    }
+    /* Unknown streak + arg anomalies + high syscall nr clamp at 127 */
+    if (kira_mvm_syscall_anomaly_score_i8(999u, 6u, 0x0Fu, false) != 127) {
+        return -3;
+    }
+    /* Active seccomp with 2 arg flags -> 32 */
+    if (kira_mvm_syscall_anomaly_score_i8(9u, 0u, 0x03u, true) != 32) {
+        return -4;
+    }
     return 0;
 }

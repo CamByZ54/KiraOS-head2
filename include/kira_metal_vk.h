@@ -40,6 +40,9 @@ extern "C" {
 #define KIRA_METAL_ERR_BAD_LAYOUT      -14
 #define KIRA_METAL_ERR_BAD_RENDER_PASS -15
 #define KIRA_METAL_ERR_BAD_PACE        -16
+#define KIRA_METAL_ERR_BDA_UNRESIDENT  -17
+#define KIRA_METAL_ERR_BDA_BOUNDS      -18
+#define KIRA_METAL_ERR_BDA_CYCLE       -19
 
 /* .metallib container constants */
 #define KIRA_METAL_MTLB_MAGIC          0x424C544DU /* "MTLB" little-endian */
@@ -374,50 +377,48 @@ int kira_metal_vk_selftest(void);
 /*
  * Kira-Metal4-ShaderCache
  * Content-addressed precompiled SPIR-V / Fossilize pipeline cache with
- * atomic flock + O_NOFOLLOW .tmp + fsync + rename persistence.
+ * atomic flock + O_NOFOLLOW .tmp + fsync + rename persistence (no 1 MiB / 4 MiB cap).
  */
-#define KIRA_W47_METAL4_CACHE_MAGIC     0x4B4D3443u /* "KM4C" */
-#define KIRA_W47_METAL4_CACHE_VERSION   1u
-#define KIRA_W47_METAL4_SPIRV_MAGIC     0x07230203u
-#define KIRA_W47_METAL4_CACHE_MAX_BYTES (1024u * 1024u) /* 1 MiB */
-#define KIRA_W47_METAL4_CACHE_MAX_WORDS (KIRA_W47_METAL4_CACHE_MAX_BYTES / sizeof(uint32_t))
+#define KIRA_METAL4_CACHE_MAGIC     0x4B4D3443u /* "KM4C" */
+#define KIRA_METAL4_CACHE_VERSION   1u
+#define KIRA_METAL4_SPIRV_MAGIC     0x07230203u
 
-typedef struct kira_w47_metal4_cache_header {
-    uint32_t magic;        /* KIRA_W47_METAL4_CACHE_MAGIC ("KM4C") */
-    uint32_t version;      /* KIRA_W47_METAL4_CACHE_VERSION (1) */
+typedef struct kira_metal4_cache_header {
+    uint32_t magic;        /* KIRA_METAL4_CACHE_MAGIC ("KM4C") */
+    uint32_t version;      /* KIRA_METAL4_CACHE_VERSION (1) */
     uint32_t spirv_len;    /* Byte length of SPIR-V payload */
     uint8_t  key_hash[32]; /* 256-bit content-addressed pipeline digest */
     uint32_t crc32;        /* IEEE 802.3 CRC-32 of SPIR-V payload */
-} kira_w47_metal4_cache_header_t;
+} kira_metal4_cache_header_t;
 
-typedef struct kira_w47_metal4_cache_entry {
+typedef struct kira_metal4_cache_entry {
     uint32_t magic;
     uint32_t version;
     uint64_t pipeline_key;
     uint32_t spirv_words;
     uint32_t payload_crc;
-} kira_w47_metal4_cache_entry_t;
+} kira_metal4_cache_entry_t;
 
 /* Deterministic 64-bit FNV-1a content address for MSL/SPIR-V + pipeline flags */
-uint64_t kira_w47_metal4_pipeline_key(const void *msl_or_spirv,
-                                      size_t len,
-                                      uint32_t pipeline_flags);
+uint64_t kira_metal4_pipeline_key(const void *msl_or_spirv,
+                                  size_t len,
+                                  uint32_t pipeline_flags);
 
 /* Atomic flock + O_NOFOLLOW .tmp + fsync + rename SPIR-V cache store */
-int kira_w47_metal4_cache_store(const char *cache_dir,
-                                uint64_t key,
-                                const uint32_t *spirv,
-                                size_t word_count);
+int kira_metal4_cache_store(const char *cache_dir,
+                            uint64_t key,
+                            const uint32_t *spirv,
+                            size_t word_count);
 
 /* Warm SPIR-V cache loader verifying magic, key, SPIR-V header, and CRC-32 */
-int kira_w47_metal4_cache_load(const char *cache_dir,
-                               uint64_t key,
-                               uint32_t *out_spirv,
-                               size_t max_words,
-                               size_t *out_words);
+int kira_metal4_cache_load(const char *cache_dir,
+                           uint64_t key,
+                           uint32_t *out_spirv,
+                           size_t max_words,
+                           size_t *out_words);
 
-/* Self-test: store -> warm load, corruption rejection, invalid SPIR-V rejection */
-int kira_w47_metal4_cache_selftest(void);
+/* Self-test: store -> warm load (> 1 MiB), corruption rejection, invalid SPIR-V rejection */
+int kira_metal4_cache_selftest(void);
 
 /* Metal-to-Vulkan pipeline descriptor & compute threadgroup validation */
 #define KIRA_METAL_VK_MAX_PUSH_CONST_BYTES 128U
@@ -431,6 +432,36 @@ typedef struct {
 int kira_metal_vk_validate_pipeline(const kira_metal_vk_pipeline_desc_t *desc,
                                     uint32_t *out_tg_invocations);
 int kira_metal_vk_pipeline_selftest(void);
+
+/* =========================================================================
+ * Module D: Tier-2 Nested MTLBuffer BDA (Buffer Device Address) Residency
+ * ========================================================================= */
+#define KIRA_METAL_MAX_BDA_DEPTH 4U
+
+typedef struct {
+    uint64_t gpu_res_id;
+    uint64_t heap_id;
+    uint64_t bda_base;   /* 64-bit GPU virtual address (non-zero, 4-byte aligned) */
+    uint64_t byte_size;  /* Allocation size in bytes (> 0) */
+    uint32_t depth;      /* Nesting level (0 = root argbuf, 1..KIRA_METAL_MAX_BDA_DEPTH) */
+    bool     is_arg_buf; /* True if this buffer may host nested BDA pointers */
+} kira_metal_bda_region_t;
+
+typedef struct {
+    uint64_t parent_res_id; /* Containing Tier-2 argument buffer */
+    uint64_t target_bda;    /* Dereferenced 64-bit BDA */
+    uint64_t access_size;   /* Accessed byte range (> 0) */
+    uint32_t depth;         /* Dereference nesting depth (1..KIRA_METAL_MAX_BDA_DEPTH) */
+} kira_metal_bda_ref_t;
+
+int kira_metal_vk_validate_bda_residency(
+        const kira_metal_residency_set_t *set,
+        const kira_metal_bda_region_t *regions,
+        size_t region_count,
+        const kira_metal_bda_ref_t *refs,
+        size_t ref_count,
+        uint32_t *out_validated_refs);
+int kira_metal_vk_bda_selftest(void);
 
 #ifdef __cplusplus
 }

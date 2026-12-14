@@ -57,7 +57,8 @@ extern "C" {
 #define KIRA_DYLD4_PTR_START_MULTI       0x8000U
 #define KIRA_DYLD4_PTR_START_LAST        0x8000U
 #define KIRA_DYLD4_MAX_SEGMENTS          64U
-#define KIRA_DYLD4_MAX_PAGES             4096U
+#define KIRA_DYLD4_PAGE_WINDOW_SIZE      256U
+#define KIRA_DYLD4_MAX_SEG_PAGES         65535U
 #define KIRA_DYLD4_MAX_MULTI_PER_PAGE    64U
 #define KIRA_DYLD4_PREBUILT_VERSION      1U
 #define KIRA_DYLD4_MAX_PREBUILT_DEPS     32U
@@ -351,8 +352,66 @@ int kira_dyld4_validate_fixup_bounds(const kira_dyld4_seg_starts_t *seg_starts,
                                      uint32_t max_imports, uint64_t *out_resolved_target);
 int kira_dyld4_fixups_bounds_selftest(void);
 
-/* Built-in selftest suite; returns 0 on PASS. */
+/* Post-fixup RO_CONST segment seal (SipHash-2-4 128-bit) */
+typedef struct {
+    uint64_t segment_offset;
+    uint64_t segment_size;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+    uint32_t fixups_applied;
+    uint32_t auth_slots_verified;
+    bool     sealed;
+} kira_dyld4_ro_const_seal_t;
+
+/* arm64e PAC tuple digest: (key, addr_div, diversity, slot_va, target_va) */
+typedef struct {
+    uint8_t  key;
+    bool     addr_div;
+    uint16_t diversity;
+    uint64_t slot_va;
+    uint64_t target_va;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_dyld4_pac_tuple_t;
+
+/* Apply chained fixups for one chunked page window [win_start_page, win_start_page + win_page_count). */
+int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
+                                           uint64_t image_base_vmaddr, uint64_t slide,
+                                           const uint8_t *fixups_buf, size_t fixups_len,
+                                           const kira_dyld4_fixups_hdr_t *hdr,
+                                           const kira_dyld4_seg_starts_t *seg_starts,
+                                           uint32_t win_start_page,
+                                           uint32_t win_page_count,
+                                           kira_dyld4_resolve_sym_fn resolver,
+                                           void *resolver_ctx,
+                                           uint32_t *io_applied,
+                                           uint32_t *io_auth_slots);
+
+/* Compute and seal an immutable RO_CONST segment digest after fixups complete. */
+int kira_dyld4_seal_ro_const(const uint8_t *seg_mem, size_t seg_len,
+                             uint64_t segment_offset,
+                             const uint8_t boot_nonce[16],
+                             uint32_t fixups_applied,
+                             uint32_t auth_slots_verified,
+                             kira_dyld4_ro_const_seal_t *out_seal);
+
+/* Constant-time verification of a sealed RO_CONST segment. */
+int kira_dyld4_verify_ro_const_seal(const uint8_t *seg_mem, size_t seg_len,
+                                    const uint8_t boot_nonce[16],
+                                    const kira_dyld4_ro_const_seal_t *seal);
+
+/* Compute and verify arm64e PAC tuple digest. */
+int kira_dyld4_pac_tuple_digest(const uint8_t boot_nonce[16],
+                                const kira_dyld4_decoded_ptr_t *dec,
+                                uint64_t slot_va,
+                                uint64_t resolved_target_va,
+                                kira_dyld4_pac_tuple_t *out_tuple);
+int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
+                                const kira_dyld4_pac_tuple_t *tuple);
+
+/* Built-in selftest suites; return 0 on PASS. */
 int kira_dyld4_fixups_selftest(void);
+int kira_dyld4_layer3_selftest(void);
 
 #ifdef __cplusplus
 }
