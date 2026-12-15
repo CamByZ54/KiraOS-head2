@@ -521,6 +521,10 @@ int kira_adb_stream_feed(kira_adb_stream_decoder_t *dec,
     if (consumed != NULL) {
         *consumed = 0U;
     }
+    if (dec->hdr_pos > KIRA_ADB_HEADER_SIZE) {
+        kira_adb_stream_reset(dec);
+        return KIRA_ADB_ERR_PROTOCOL;
+    }
 
     while (offset < len || (dec->state == KIRA_ADB_STREAM_PAYLOAD &&
                             dec->cur_hdr.data_length == 0U)) {
@@ -580,6 +584,14 @@ int kira_adb_stream_feed(kira_adb_stream_decoder_t *dec,
 
         if (dec->state == KIRA_ADB_STREAM_PAYLOAD) {
             size_t target = (size_t)dec->cur_hdr.data_length;
+            if (target > dec->payload_cap || dec->payload_pos > target ||
+                (target > 0U && dec->payload_buf == NULL)) {
+                kira_adb_stream_reset(dec);
+                if (consumed != NULL) {
+                    *consumed = offset;
+                }
+                return KIRA_ADB_ERR_PROTOCOL;
+            }
             size_t need   = target - dec->payload_pos;
             size_t take   = (len - offset < need) ? (len - offset) : need;
             if (take > 0U) {

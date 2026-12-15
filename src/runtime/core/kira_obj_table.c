@@ -871,6 +871,9 @@ static uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
         return 0u;
     }
     kira_l3_defer_q_t *q = mgr->defer_q;
+    if (q->head >= KIRA_L3_DEFER_CAP || q->count > KIRA_L3_DEFER_CAP) {
+        return 0u;
+    }
     uint32_t drained = 0u;
     while (q->count > 0u) {
         uint64_t gidx = q->ring[q->head];

@@ -311,7 +311,7 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
 
     if (elf_buf == NULL || elf_len < WART_ELF64_HDR_SIZE) {
         if (ctx != NULL) {
-            ctx->elf_audits_failed++;
+            if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
             ctx->elf16k_audited = false;
         }
         if (out_report != NULL) {
@@ -325,7 +325,7 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
         elf_buf[4] != WART_ELF_CLASS_64 || elf_buf[5] != WART_ELF_DATA_LSB ||
         elf_buf[6] != WART_ELF_VER_CURRENT) {
         if (ctx != NULL) {
-            ctx->elf_audits_failed++;
+            if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
             ctx->elf16k_audited = false;
         }
         if (out_report != NULL) {
@@ -335,14 +335,16 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
     }
 
     uint64_t phoff   = wart_rd64le(elf_buf + 32u);
+    uint16_t ehsize  = wart_rd16le(elf_buf + 52u);
     uint16_t phentsz = wart_rd16le(elf_buf + 54u);
     uint16_t phnum   = wart_rd16le(elf_buf + 56u);
 
-    if (phentsz < WART_ELF64_PHDR_MIN || phnum == 0u || phnum > KIRA_WART_MAX_PHNUM ||
+    if ((ehsize != 0u && ehsize < WART_ELF64_HDR_SIZE) ||
+        phentsz < WART_ELF64_PHDR_MIN || phnum == 0u || phnum > KIRA_WART_MAX_PHNUM ||
         phoff < (uint64_t)WART_ELF64_HDR_SIZE || phoff > (uint64_t)elf_len ||
         (uint64_t)phnum * (uint64_t)phentsz > (uint64_t)elf_len - phoff) {
         if (ctx != NULL) {
-            ctx->elf_audits_failed++;
+            if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
             ctx->elf16k_audited = false;
         }
         if (out_report != NULL) {
@@ -368,7 +370,7 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
                 p_offset > UINT64_MAX - p_filesz ||
                 p_filesz > p_memsz) {
                 if (ctx != NULL) {
-                    ctx->elf_audits_failed++;
+                    if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
                     ctx->elf16k_audited = false;
                 }
                 if (out_report != NULL) {
@@ -391,7 +393,7 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
             if (rep.has_relro || p_memsz == 0ULL || p_vaddr > UINT64_MAX - p_memsz ||
                 p_offset > UINT64_MAX - p_filesz || p_filesz > p_memsz) {
                 if (ctx != NULL) {
-                    ctx->elf_audits_failed++;
+                    if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
                     ctx->elf16k_audited = false;
                 }
                 if (out_report != NULL) {
@@ -409,7 +411,7 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
 
     if (rep.pt_load_count == 0u) {
         if (ctx != NULL) {
-            ctx->elf_audits_failed++;
+            if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
             ctx->elf16k_audited = false;
         }
         if (out_report != NULL) {
@@ -429,10 +431,10 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
 
     if (ctx != NULL) {
         if (rc == KIRA_WART_OK) {
-            ctx->elf_audits_passed++;
+            if (ctx->elf_audits_passed < UINT32_MAX) ctx->elf_audits_passed++;
             ctx->elf16k_audited = true;
         } else {
-            ctx->elf_audits_failed++;
+            if (ctx->elf_audits_failed < UINT32_MAX) ctx->elf_audits_failed++;
             ctx->elf16k_audited = false;
         }
     }
@@ -484,7 +486,7 @@ kira_wart_rc_t kira_wart_validate_dmabuf(
     out->disconnect_wayland   = false;
 
     if (ctx != NULL) {
-        ctx->dmabuf_fallbacks++;
+        if (ctx->dmabuf_fallbacks < UINT32_MAX) ctx->dmabuf_fallbacks++;
     }
 
     return KIRA_WART_FALLBACK_LINEAR;

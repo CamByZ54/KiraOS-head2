@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #define KIRA_SHADER_INDEX_MAGIC     "KSHD"
 #define KIRA_SHADER_INDEX_VERSION   1u
 #define KIRA_SHADER_DEFAULT_CAP     256u
@@ -80,6 +82,8 @@ typedef struct kira_shader_node kira_shader_node_t;
 typedef struct {
     kira_shader_node_t *nodes;
     int32_t            *buckets;
+    kira_huge_buf_t     nodes_buf;
+    kira_huge_buf_t     buckets_buf;
     size_t              bucket_count;
     size_t              tombstones;
     size_t              capacity;

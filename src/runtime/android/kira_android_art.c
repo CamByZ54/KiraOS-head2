@@ -110,6 +110,13 @@ static bool kira_art_oat_offset_valid(uint32_t offset,
 
 /* --- VDEX Implementation --- */
 
+/*
+ * Contract: kira_art_vdex_parse
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates VDEX magic, 3-digit version, section bounds, and non-overlap.
+ *   terminates: bounded by KIRA_ART_VDEX_MAX_SECTIONS (16).
+ *   effects:    writes *out (zeroed on error).
+ */
 int kira_art_vdex_parse(const uint8_t *buf, size_t len, kira_art_vdex_header_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_ART_ERR_ARGS;
@@ -375,6 +382,13 @@ static uint32_t kira_art_oat_header_checksum(const uint8_t *buf, size_t total_he
     return (b << 16) | a;
 }
 
+/*
+ * Contract: kira_art_oat_parse
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates OAT magic, version, ISA, trampoline offsets, and NUL-terminated KV store.
+ *   terminates: bounded by key_value_store_size and KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    writes *out (zeroed on error).
+ */
 int kira_art_oat_parse(const uint8_t *buf, size_t len, kira_art_oat_header_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_ART_ERR_ARGS;
@@ -638,6 +652,14 @@ bool kira_art_oat_verify_checksum(const uint8_t *buf, size_t len) {
 
 /* --- Safe On-Disk File Inspection --- */
 
+/*
+ * Contract: kira_art_parse_file
+ *   requires:   non-NULL, non-empty path without control chars; out != NULL.
+ *   ensures:    opens regular file (O_NOFOLLOW) up to KIRA_ART_MAX_FILE_INSPECT_BYTES (64 MiB),
+ *               uses MADV_HUGEPAGE for >= 2 MiB mappings, and parses VDEX/OAT header.
+ *   terminates: bounded by KIRA_ART_MAX_FILE_INSPECT_BYTES.
+ *   effects:    reads/maps file and writes *out.
+ */
 int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_ART_ERR_ARGS;
@@ -888,6 +910,13 @@ static void kira_art_write_le16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: kira_art_validate_dm_profile
+ *   requires:   zip_buf != NULL, out != NULL, zip_len >= 30.
+ *   ensures:    validates ZIP local headers against path traversal and 32x / 16 MiB ZIP-bomb limits.
+ *   terminates: bounded by zip_len (strictly advancing pos >= 30 per iteration).
+ *   effects:    writes *out.
+ */
 int kira_art_validate_dm_profile(const uint8_t *zip_buf,
                                  size_t         zip_len,
                                  kira_art_dm_verdict_t *out) {

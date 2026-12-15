@@ -504,7 +504,7 @@ const kira_bbox_memfd_view_t *kira_bbox_view_table_find(const kira_bbox_view_tab
  *   effects:    updates kernel seal state on fd; writes *out_seals if non-NULL.
  */
 int kira_bbox_memfd_apply_seals(int fd, uint32_t seals, uint32_t *out_seals) {
-    if (fd < 0 || seals == 0U) {
+    if (fd < 0 || seals == 0U || (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
     int kseals = 0;

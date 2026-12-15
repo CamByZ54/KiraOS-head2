@@ -179,6 +179,7 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
 
     if (ctx == NULL || ctx->magic != KIRA_MVM_CTX_MAGIC ||
         ctx->host_ram_mib < KIRA_MVM_MIN_HOST_RAM_MIB ||
+        ctx->active_guests > KIRA_MVM_MAX_GUESTS ||
         req == NULL || out_decision == NULL) {
         return KIRA_MVM_ERR_INVALID;
     }
@@ -711,7 +712,7 @@ static bool mvm_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) 
 /*
  * requires: shared_dir != NULL (256-byte buffer)
  * ensures:  returns 0 iff NUL-terminated within 256 bytes, absolute, non-root,
- *           no control/backslash chars, no '..' segments, no forbidden root dir
+ *           no control/backslash chars, no '.' or '..' segments, no forbidden root dir
  * terminates: O(256)
  * effects:  none (pure)
  */
@@ -748,9 +749,10 @@ static int mvm_virtiofs_validate_shared_dir(const char shared_dir[256]) {
         }
         size_t seg_len = i - seg_start;
 
-        /* Reject any '..' path traversal component */
-        if (seg_len == 2u && shared_dir[seg_start] == '.' &&
-            shared_dir[seg_start + 1u] == '.') {
+        /* Reject any '.' or '..' path traversal component */
+        if ((seg_len == 1u && shared_dir[seg_start] == '.') ||
+            (seg_len == 2u && shared_dir[seg_start] == '.' &&
+             shared_dir[seg_start + 1u] == '.')) {
             return -13;
         }
 
@@ -889,6 +891,7 @@ int kira_w47_virtiofs_sandbox_selftest(void) {
         "/sys",
         "/dev",
         "/root",
+        "/./etc",
         "/home/user/../etc",
         "/home/user/..",
         "home/user/shared"
@@ -940,7 +943,11 @@ int kira_w47_virtiofs_sandbox_selftest(void) {
  * effects:  none (pure)
  */
 static bool trapvmm_is_valid_ctx(const kira_trapvmm_t *vmm) {
-    return (vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC);
+    return (vmm != NULL &&
+            vmm->magic == KIRA_TRAPVMM_MAGIC &&
+            (uint32_t)vmm->tier <= (uint32_t)KIRA_TRAPVMM_TIER2_FULL_VMM &&
+            vmm->region_count <= KIRA_TRAPVMM_MAX_REGIONS &&
+            vmm->msr_allow_count <= KIRA_TRAPVMM_MAX_MSR_ALLOW);
 }
 
 /*
@@ -953,6 +960,9 @@ static bool trapvmm_ranges_overlap(uint64_t a_base,
                                    uint64_t a_end,
                                    uint64_t b_base,
                                    uint64_t b_end) {
+    if (a_base > a_end || b_base > b_end) {
+        return false;
+    }
     return (a_base < b_end && b_base < a_end);
 }
 
@@ -963,6 +973,9 @@ static bool trapvmm_ranges_overlap(uint64_t a_base,
  * effects:  none (pure)
  */
 static bool trapvmm_is_legacy_blocked_pio(uint64_t base, uint64_t end) {
+    if (base > end) {
+        return true;
+    }
     /*
      * Block legacy 8259A PIC, 8254 PIT, legacy IDE, and legacy VGA PIO ports:
      * Kira-TrapVMM enforces strictly paravirtualized virtio devices and
@@ -1580,9 +1593,11 @@ static int8_t trapvmm_score_exit_anomaly_i8(const kira_trapvmm_t *vmm) {
     if (vmm->stats.rejected_unmapped > 4ULL) {
         score += 24;
     }
+    uint64_t rejected_sum = sat_add_u64(vmm->stats.rejected_privileged,
+                                        vmm->stats.rejected_access_violation);
     if (vmm->stats.total_exits >= 16ULL &&
-        (vmm->stats.rejected_privileged + vmm->stats.rejected_access_violation) * 4ULL >=
-            vmm->stats.total_exits) {
+        (rejected_sum > (UINT64_MAX / 4ULL) ||
+         (rejected_sum * 4ULL) >= vmm->stats.total_exits)) {
         score += 24;
     }
     if (score < 0) {

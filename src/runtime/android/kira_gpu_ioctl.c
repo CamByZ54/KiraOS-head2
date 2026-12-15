@@ -187,8 +187,7 @@ kira_gpu_verdict_t kira_gpu_ioctl_check(kira_gpu_filter_t *f,
     if (d.dir != KIRA_IOC_NONE) {
         if (arg_ptr < KIRA_GPU_MIN_USER_ADDR ||
             arg_ptr >= KIRA_GPU_MAX_USER_ADDR ||
-            arg_ptr + (uint64_t)d.size < arg_ptr ||
-            arg_ptr + (uint64_t)d.size > KIRA_GPU_MAX_USER_ADDR) {
+            (uint64_t)d.size > (KIRA_GPU_MAX_USER_ADDR - arg_ptr)) {
             return record_deny(f, KIRA_GPU_DENY_BAD_POINTER, &f->denied_pointer);
         }
     } else if (arg_ptr != 0u) {

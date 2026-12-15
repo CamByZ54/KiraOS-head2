@@ -37,10 +37,25 @@ typedef struct {
     size_t   buffer_len;
 } vksync_sha256_ctx_t;
 
+/*
+ * Contract: vksync_rotr32
+ *   requires:   none (n is reduced modulo 32).
+ *   ensures:    rotates 32-bit word x right by (n & 31) bits without shift UB.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t vksync_rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32u - n));
+    n &= 31u;
+    return (n == 0u) ? x : ((x >> n) | (x << (32u - n)));
 }
 
+/*
+ * Contract: vksync_write_le32
+ *   requires:   p != NULL with at least 4 writable bytes.
+ *   ensures:    encodes v as 4 little-endian bytes at p[0..3].
+ *   terminates: always (constant-time).
+ *   effects:    writes p[0..3].
+ */
 static void vksync_write_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -48,6 +63,13 @@ static void vksync_write_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+/*
+ * Contract: vksync_write_le64
+ *   requires:   p != NULL with at least 8 writable bytes.
+ *   ensures:    encodes v as 8 little-endian bytes at p[0..7].
+ *   terminates: always (constant-time).
+ *   effects:    writes p[0..7].
+ */
 static void vksync_write_le64(uint8_t *p, uint64_t v) {
     vksync_write_le32(p + 0u, (uint32_t)(v & 0xFFFFFFFFu));
     vksync_write_le32(p + 4u, (uint32_t)(v >> 32));
@@ -1781,7 +1803,17 @@ static void add_edge(bool adj[KIRA_VKSYNC_MAX_PASSES][KIRA_VKSYNC_MAX_PASSES],
     edge_dst_stage[src][dst] |= dst_stage;
 }
 
+/*
+ * Contract: vksync_ctz64
+ *   requires:   none.
+ *   ensures:    returns number of trailing zero bits in x, or 64 if x == 0.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t vksync_ctz64(uint64_t x) {
+    if (x == 0u) {
+        return 64u;
+    }
     uint32_t n = 0u;
     if ((x & UINT64_C(0x00000000FFFFFFFF)) == 0u) { n += 32u; x >>= 32u; }
     if ((x & UINT64_C(0x000000000000FFFF)) == 0u) { n += 16u; x >>= 16u; }

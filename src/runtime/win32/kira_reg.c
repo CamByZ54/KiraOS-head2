@@ -1172,8 +1172,40 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
  *   terminates: bounded by regular file size (< SIZE_MAX).
  *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
  */
+/*
+ * Contract: reg_is_safe_path
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff path is non-empty, has no ASCII control chars,
+ *               and contains no '..' path-traversal segments.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
+static bool reg_is_safe_path(const char *path) {
+    if (!path || path[0] == '\0') {
+        return false;
+    }
+    const char *seg = path;
+    for (const char *cur = path; ; cur++) {
+        unsigned char uc = (unsigned char)*cur;
+        if (uc != '\0' && (uc < 0x20U || uc == 0x7FU)) {
+            return false;
+        }
+        if (uc == '\0' || uc == '/' || uc == '\\') {
+            size_t seg_len = (size_t)(cur - seg);
+            if (seg_len == 2U && seg[0] == '.' && seg[1] == '.') {
+                return false;
+            }
+            if (uc == '\0') {
+                break;
+            }
+            seg = cur + 1;
+        }
+    }
+    return true;
+}
+
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err) {
-    if (!reg || !path || path[0] == '\0') {
+    if (!reg || !reg_is_safe_path(path)) {
         reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");
         return KIRA_REG_ERR_ARGS;
     }
@@ -1737,7 +1769,7 @@ static void reg_fsync_parent_dir(const char *path) {
  *   effects:    writes filesystem; zero static mutable state.
  */
 int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
-    if (!reg || !path || path[0] == '\0') {
+    if (!reg || !reg_is_safe_path(path)) {
         return KIRA_REG_ERR_ARGS;
     }
 

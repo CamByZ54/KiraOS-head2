@@ -789,7 +789,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
 
     kira_vkpipe_slab_entry_t *existing = kira_vkpipe_slab_find(store, key_sha256);
     if (existing != NULL) {
-        store->used_bytes -= existing->blob_size;
+        store->used_bytes = (store->used_bytes >= existing->blob_size)
+                                ? (store->used_bytes - existing->blob_size)
+                                : 0u;
         existing->blob = copy;
         existing->blob_size = blob_size;
         existing->stage_mask = stage_mask;
@@ -800,6 +802,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
         kira_vkpipe_slab_lru_promote(store, existing);
         while ((store->used_bytes > store->max_bytes ||
                 blob_size > store->max_bytes - store->used_bytes) &&
+               store->lru_tail != NULL &&
                store->lru_tail != existing) {
             kira_vkpipe_slab_evict_tail(store);
         }
@@ -1418,7 +1421,9 @@ kira_vkpipe_status_t kira_vkpipe_put(
 
     kira_vkpipe_entry_t *existing = kira_vkpipe_find_entry(cache, key);
     if (existing != NULL) {
-        cache->used_bytes -= existing->blob_size;
+        cache->used_bytes = (cache->used_bytes >= existing->blob_size)
+                                ? (cache->used_bytes - existing->blob_size)
+                                : 0u;
 
         existing->blob       = copy;
         existing->blob_size  = blob_size;
@@ -1430,6 +1435,7 @@ kira_vkpipe_status_t kira_vkpipe_put(
 
         while ((cache->used_bytes > cache->max_bytes ||
                 blob_size > cache->max_bytes - cache->used_bytes) &&
+               cache->lru_tail != NULL &&
                cache->lru_tail != existing) {
             kira_vkpipe_evict_tail(cache);
         }

@@ -21,6 +21,13 @@ static bool is_valid_perm(kira_perm_t perm) {
     return (int)perm >= 0 && perm < KIRA_PERM_COUNT;
 }
 
+/*
+ * Contract: is_valid_state
+ *   requires:   true.
+ *   ensures:    returns true iff state is DENIED, GRANTED, ONCE, or PROMPT.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool is_valid_state(kira_perm_state_t state) {
     return state == KIRA_PERM_STATE_DENIED ||
            state == KIRA_PERM_STATE_GRANTED ||
@@ -28,6 +35,13 @@ static bool is_valid_state(kira_perm_state_t state) {
            state == KIRA_PERM_STATE_PROMPT;
 }
 
+/*
+ * Contract: is_valid_app_id
+ *   requires:   app_id == NULL or NUL-terminated string.
+ *   ensures:    returns true iff app_id is 1..KIRA_PERM_APP_ID_MAX-1 printable non-space ASCII bytes.
+ *   terminates: always (bounded by KIRA_PERM_APP_ID_MAX).
+ *   effects:    none (pure).
+ */
 static bool is_valid_app_id(const char *app_id) {
     if (app_id == NULL || app_id[0] == '\0') {
         return false;
@@ -141,6 +155,13 @@ static void init_decision_deny(kira_perm_decision_t *out_decision) {
     out_decision->next_state = KIRA_PERM_STATE_DENIED;
 }
 
+/*
+ * Contract: safe_copy_str
+ *   requires:   dst == NULL or writable for dst_size bytes.
+ *   ensures:    copies up to dst_size-1 bytes from src (or "" if NULL) and NUL-terminates dst.
+ *   terminates: always (bounded by strlen(src)).
+ *   effects:    writes dst[0..dst_size-1] if dst != NULL and dst_size > 0.
+ */
 static void safe_copy_str(char *dst, size_t dst_size, const char *src) {
     if (dst == NULL || dst_size == 0) {
         return;
@@ -230,6 +251,13 @@ static uint64_t next_token(kira_perm_broker_t *broker) {
     return broker->next_token_id++;
 }
 
+/*
+ * Contract: compute_expiry
+ *   requires:   true.
+ *   ensures:    returns 0 if ttl_ms == 0, else saturating now_ms + ttl_ms.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static uint64_t compute_expiry(uint64_t now_ms, uint64_t ttl_ms) {
     if (ttl_ms == 0) {
         return 0;
@@ -257,6 +285,13 @@ static bool slot_is_expired(const kira_perm_slot_t *slot, uint64_t now_ms) {
     return slot->expires_at_ms > 0 && now_ms >= slot->expires_at_ms;
 }
 
+/*
+ * Contract: audit_append
+ *   requires:   broker != NULL.
+ *   ensures:    appends bounded audit entry to broker->audit ring, incrementing total_events and dropped on wrap.
+ *   terminates: always (O(1)).
+ *   effects:    mutates broker->audit.
+ */
 static uint64_t audit_append(
     kira_perm_broker_t *broker,
     uint64_t timestamp_ms,

@@ -97,21 +97,55 @@ typedef struct {
     uint32_t          denied_pointer;
 } kira_gpu_filter_t;
 
-/* Populate hardened production policy for an unprivileged Android app capsule. */
+/*
+ * Populate hardened production policy for an unprivileged Android app capsule.
+ * requires:   pol != NULL (no-op if NULL).
+ * ensures:    sets pol->node_type, disables privileged_master/debug_mode, and
+ *             sets max_payload_bytes = KIRA_GPU_DEFAULT_MAX_PAYLOAD.
+ * terminates: O(1).
+ * effects:    writes *pol when pol != NULL.
+ */
 void kira_gpu_policy_default(kira_gpu_policy_t *pol, kira_gpu_node_t node);
 
-/* Initialize GPU IOCTL filter instance (NULL policy -> unprivileged DRM render). */
+/*
+ * Initialize GPU IOCTL filter instance (NULL policy -> unprivileged DRM render).
+ * requires:   f != NULL; if pol != NULL, pol->node_type is valid and
+ *             pol->max_payload_bytes <= KIRA_IOC_SIZEMASK.
+ * ensures:    zeros *f, copies/defaults policy, and returns KIRA_GPU_ALLOW on success.
+ * terminates: O(1).
+ * effects:    writes *f only (0 B .bss).
+ */
 int kira_gpu_filter_init(kira_gpu_filter_t *f, const kira_gpu_policy_t *pol);
 
-/* Decode raw 32-bit Linux IOCTL command into its 4 bitfields. */
+/*
+ * Decode raw 32-bit Linux IOCTL command into its 4 bitfields.
+ * requires:   out != NULL.
+ * ensures:    populates out->{dir,type,nr,size} and returns KIRA_GPU_ALLOW.
+ * terminates: O(1).
+ * effects:    writes *out only.
+ */
 int kira_gpu_ioctl_decode(uint32_t cmd, kira_gpu_ioc_decoded_t *out);
 
-/* Evaluate a GPU IOCTL command + user payload pointer against the active policy. */
+/*
+ * Evaluate a GPU IOCTL command + user payload pointer against the active policy.
+ * requires:   f != NULL.
+ * ensures:    validates _IOC dir/size invariants, payload cap, canonical user VA
+ *             bounds without wrap-around, vendor magic, and static ROM allowlist;
+ *             fails closed on any violation and updates filter counters.
+ * terminates: O(1) bounded scan of k_gpu_rules.
+ * effects:    updates *f counters only (0 B .bss).
+ */
 kira_gpu_verdict_t kira_gpu_ioctl_check(kira_gpu_filter_t *f,
                                         uint32_t cmd,
                                         uint64_t arg_ptr);
 
-/* Built-in selftest (returns 0 on pass). */
+/*
+ * Built-in selftest (returns 0 on pass).
+ * requires:   none.
+ * ensures:    returns 0 iff allowlist, master-deny, malformed-ioc, and unknown-vendor checks pass.
+ * terminates: O(1).
+ * effects:    temporary stack filter only (0 B .bss).
+ */
 int kira_gpu_ioctl_selftest(void);
 
 #ifdef __cplusplus

@@ -972,6 +972,14 @@ static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
     return rc;
 }
 
+/*
+ * Contract: bplist_parse_top_dict
+ *   requires:   buf != NULL, tr != NULL, count_out != NULL, keys_start_out != NULL, vals_start_out != NULL.
+ *   ensures:    validates bplist00 header/trailer/DAG and top-level dictionary bounds; writes *count_out,
+ *               *keys_start_out, and *vals_start_out on KIRA_PLIST_OK.
+ *   terminates: O(V + E).
+ *   effects:    mutates *tr, *count_out, *keys_start_out, *vals_start_out.
+ */
 static int bplist_parse_top_dict(const uint8_t *buf, size_t len, bplist_trailer_t *tr,
                                  uint64_t *count_out, uint64_t *keys_start_out,
                                  uint64_t *vals_start_out) {

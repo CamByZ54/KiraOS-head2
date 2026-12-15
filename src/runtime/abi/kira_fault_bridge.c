@@ -333,7 +333,15 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
                 lo = mid + 1u;
             } else {
                 candidate = entries[mid];
-                found = true;
+                if (!kira_fb_kind_is_valid(candidate.kind) ||
+                    (candidate.flags & ~KIRA_FB_VALID_ENTRY_FLAGS) != 0u ||
+                    candidate.unwind_table == 0ULL ||
+                    candidate.unwind_size == 0u ||
+                    candidate.unwind_table > UINT64_MAX - (uint64_t)candidate.unwind_size) {
+                    malformed = true;
+                } else {
+                    found = true;
+                }
                 break;
             }
         }
@@ -1150,7 +1158,10 @@ static kira_fb_err_t kira_fb_veh_ring_register(kira_fb_veh_ring_t *ring,
     if (ring->sealed != 0u) {
         return KIRA_FB_ERR_SEALED;
     }
-    if (ring->count >= KIRA_FB_VEH_MAX_SLOTS) {
+    if (ring->count > KIRA_FB_VEH_MAX_SLOTS) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (ring->count == KIRA_FB_VEH_MAX_SLOTS) {
         return KIRA_FB_ERR_FULL;
     }
 
@@ -1188,7 +1199,8 @@ static kira_fb_err_t kira_fb_veh_ring_register(kira_fb_veh_ring_t *ring,
 static int kira_fb_veh_ring_dispatch(const kira_fb_veh_ring_t *ring,
                                      const kira_fb_record_t *rec,
                                      uint32_t stage) {
-    if (ring == NULL || rec == NULL) {
+    if (ring == NULL || rec == NULL ||
+        (stage != KIRA_FB_VEH_STAGE_PRE && stage != KIRA_FB_VEH_STAGE_POST)) {
         return KIRA_FB_ERR_INVALID;
     }
     kira_fb_veh_slot_t snap[KIRA_FB_VEH_MAX_SLOTS];
@@ -1237,7 +1249,7 @@ static int kira_fb_veh_ring_dispatch(const kira_fb_veh_ring_t *ring,
 static kira_fb_err_t kira_fb_altstack_init(kira_fb_altstack_t *alt,
                                            uint64_t low,
                                            uint64_t high) {
-    if (alt == NULL || low == 0ULL || low >= high ||
+    if (alt == NULL || low == 0ULL || low >= high || (high - low) < 16ULL ||
         !kira_fb_addr_aligned_8(low) || !kira_fb_addr_aligned_8(high)) {
         return KIRA_FB_ERR_INVALID;
     }
@@ -1259,7 +1271,10 @@ static kira_fb_err_t kira_fb_altstack_init(kira_fb_altstack_t *alt,
 static kira_fb_err_t kira_fb_altstack_pivot_once(kira_fb_altstack_t *alt,
                                                  kira_fb_unwind_ctx_t *ctx) {
     if (alt == NULL || ctx == NULL || alt->armed == 0u ||
-        alt->alt_low == 0ULL || alt->alt_low >= alt->alt_high) {
+        alt->alt_low == 0ULL || alt->alt_low >= alt->alt_high ||
+        (alt->alt_high - alt->alt_low) < 16ULL ||
+        !kira_fb_addr_aligned_8(alt->alt_low) ||
+        !kira_fb_addr_aligned_8(alt->alt_high)) {
         return KIRA_FB_ERR_INVALID;
     }
     if (alt->pivoted != 0u) {
@@ -1308,7 +1323,8 @@ static kira_fb_err_t kira_fb_ehcont_view_init(kira_fb_ehcont_view_t *view,
  */
 static bool kira_fb_ehcont_view_contains(const kira_fb_ehcont_view_t *view,
                                          uint64_t target_pc) {
-    if (view == NULL || view->targets == NULL || target_pc == 0ULL) {
+    if (view == NULL || view->targets == NULL || view->capacity == 0u ||
+        target_pc == 0ULL) {
         return false;
     }
     for (uint32_t attempt = 0u; attempt < KIRA_FB_SEQLOCK_MAX_RETRIES; ++attempt) {

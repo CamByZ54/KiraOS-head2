@@ -120,6 +120,14 @@ static bool is_safe_entry_name(const char *name, size_t len) {
     return true;
 }
 
+/*
+ * Contract: kira_apk_is_safe_zip_entry
+ *   requires:   none (returns 0 if entry_name == NULL).
+ *   ensures:    returns 1 iff entry_name is a safe relative ZIP path (no leading '/'/'\',
+ *               drive prefix, control chars, "//", "..", or "." segments, len <= 4096).
+ *   terminates: bounded by ZIP_MAX_ENTRY_NAME + 1 iterations.
+ *   effects:    none (pure).
+ */
 int kira_apk_is_safe_zip_entry(const char *entry_name) {
     if (!entry_name) {
         return 0;
@@ -134,6 +142,13 @@ int kira_apk_is_safe_zip_entry(const char *entry_name) {
     return is_safe_entry_name(entry_name, len) ? 1 : 0;
 }
 
+/*
+ * Contract: kira_apk_validate_package_id
+ *   requires:   none (returns KIRA_APK_ERR_ARGS if pkg_id == NULL or empty).
+ *   ensures:    returns KIRA_APK_OK iff pkg_id is valid reverse-DNS (<= 128 chars, >= 2 segments).
+ *   terminates: bounded by KIRA_APK_PKG_ID_MAX + 1 iterations.
+ *   effects:    none (pure).
+ */
 int kira_apk_validate_package_id(const char *pkg_id) {
     if (!pkg_id || pkg_id[0] == '\0') {
         return KIRA_APK_ERR_ARGS;
@@ -582,6 +597,14 @@ static int scan_local_headers(FILE *fp, uint64_t file_size, kira_apk_info_t *inf
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_apk_inspect
+ *   requires:   apk_path != NULL, non-empty, no control chars; out_info != NULL.
+ *   ensures:    opens regular file (O_NOFOLLOW), scans Central Directory or LFH with
+ *               Zip-Slip/symlink/overflow guards, and populates *out_info (zeroed on error).
+ *   terminates: bounded by entry count / file size.
+ *   effects:    reads file descriptor and writes *out_info.
+ */
 int kira_apk_inspect(const char *apk_path, kira_apk_info_t *out_info) {
     if (!apk_path || apk_path[0] == '\0' || !out_info || has_control_chars(apk_path)) {
         return KIRA_APK_ERR_ARGS;
@@ -784,6 +807,14 @@ int kira_waydroid_session_cmd(const char *action, char *out_buf, size_t out_cap)
 static uint64_t read_u64_le(const uint8_t *p) { return (uint64_t)read_u32_le(p) | ((uint64_t)read_u32_le(p + 4) << 32); }
 static void put_u32_le(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
+/*
+ * Contract: kira_apk_verify_signing_block
+ *   requires:   buf != NULL.
+ *   ensures:    verifies EOCD, Central Directory, APK Sig Block 42 magic/size symmetry,
+ *               and bounded V2/V3 pair lengths without pointer/integer overflow.
+ *   terminates: bounded by APK_SIG_MAX_PAIRS (64) and ZIP comment window.
+ *   effects:    writes *out_sig_flags if non-NULL.
+ */
 int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_sig_flags) {
     if (!buf) return KIRA_APK_ERR_ARGS;
     if (out_sig_flags) *out_sig_flags = KIRA_APK_SIG_NONE;

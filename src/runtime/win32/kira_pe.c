@@ -1960,11 +1960,43 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
  *   terminates: bounded by file size <= SIZE_MAX.
  *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
  */
+/*
+ * Contract: pe_is_safe_path
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff path is non-empty, has no ASCII control chars,
+ *               and contains no '..' path-traversal segments.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
+static bool pe_is_safe_path(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+    const char *seg = path;
+    for (const char *cur = path; ; cur++) {
+        unsigned char uc = (unsigned char)*cur;
+        if (uc != '\0' && (uc < 0x20U || uc == 0x7FU)) {
+            return false;
+        }
+        if (uc == '\0' || uc == '/' || uc == '\\') {
+            size_t seg_len = (size_t)(cur - seg);
+            if (seg_len == 2U && seg[0] == '.' && seg[1] == '.') {
+                return false;
+            }
+            if (uc == '\0') {
+                break;
+            }
+            seg = cur + 1;
+        }
+    }
+    return true;
+}
+
 int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
     if (out != NULL) {
         memset(out, 0, sizeof(*out));
     }
-    if (path == NULL || path[0] == '\0' || out == NULL) {
+    if (!pe_is_safe_path(path) || out == NULL) {
         return KIRA_PE_ERR_ARGS;
     }
 

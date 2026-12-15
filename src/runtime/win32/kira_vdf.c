@@ -220,15 +220,58 @@ void kira_vdf_free(kira_vdf_node_t *root) {
     if (!root) {
         return;
     }
-    free(root->key);
-    free(root->value);
-    if (root->children) {
-        for (size_t i = 0U; i < root->child_count; i++) {
-            kira_vdf_free(root->children[i]);
+    kira_vdf_node_t *inline_stack[64];
+    kira_vdf_node_t **stack = inline_stack;
+    size_t cap = sizeof(inline_stack) / sizeof(inline_stack[0]);
+    size_t sp = 0U;
+    stack[sp++] = root;
+
+    while (sp > 0U) {
+        kira_vdf_node_t *cur = stack[--sp];
+        if (!cur) {
+            continue;
         }
-        free(root->children);
+        if (cur->children) {
+            for (size_t i = 0U; i < cur->child_count; i++) {
+                kira_vdf_node_t *ch = cur->children[i];
+                if (!ch) {
+                    continue;
+                }
+                if (sp == cap) {
+                    size_t new_cap = (cap <= SIZE_MAX / 2U) ? (cap * 2U) : 0U;
+                    if (new_cap == 0U || new_cap > SIZE_MAX / sizeof(kira_vdf_node_t *)) {
+                        /* Fallback only if worklist cannot grow */
+                        kira_vdf_free(ch);
+                        continue;
+                    }
+                    kira_vdf_node_t **grown = NULL;
+                    if (stack == inline_stack) {
+                        grown = (kira_vdf_node_t **)malloc(new_cap * sizeof(kira_vdf_node_t *));
+                        if (grown) {
+                            memcpy(grown, inline_stack, sp * sizeof(kira_vdf_node_t *));
+                        }
+                    } else {
+                        grown = (kira_vdf_node_t **)realloc(stack, new_cap * sizeof(kira_vdf_node_t *));
+                    }
+                    if (!grown) {
+                        kira_vdf_free(ch);
+                        continue;
+                    }
+                    stack = grown;
+                    cap = new_cap;
+                }
+                stack[sp++] = ch;
+            }
+            free(cur->children);
+        }
+        free(cur->key);
+        free(cur->value);
+        free(cur);
     }
-    free(root);
+
+    if (stack != inline_stack) {
+        free(stack);
+    }
 }
 
 /* Lexer: skip whitespace and // line comments */
@@ -510,6 +553,13 @@ int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
     return KIRA_VDF_OK;
 }
 
+/*
+ * Contract: kira_vdf_find
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns direct child node matching key case-insensitively, or NULL.
+ *   terminates: bounded by obj->child_count.
+ *   effects:    none (pure).
+ */
 const kira_vdf_node_t *kira_vdf_find(const kira_vdf_node_t *obj, const char *key) {
     if (!obj || obj->type != KIRA_VDF_NODE_OBJECT || !key) {
         return NULL;
@@ -663,7 +713,7 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
 /*
  * Contract: kira_vdf_app_is_installed
  *   requires:   none (returns 0 if app == NULL).
- *   ensures:    returns 1 iff appid > 0, installdir non-empty, and state_flags has KIRA_STEAM_STATE_INSTALLED.
+ *   ensures:    returns 1 iff app != NULL and state_flags has KIRA_STEAM_STATE_FULLY_INSTALLED.
  *   terminates: O(1).
  *   effects:    none (pure).
  */

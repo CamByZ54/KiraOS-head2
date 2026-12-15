@@ -132,6 +132,29 @@ static void test_macho_adversarial(void) {
     wr_le64(seg_ovf + 64, 0x2000ULL);             /* vmsize wraps UINT64_MAX */
     ADV_CHECK(kira_macho_parse_slice(seg_ovf, sizeof(seg_ovf), &slice) == KIRA_MACHO_ERR_SEG_BOUNDS,
               "LC_SEGMENT_64 vmaddr+vmsize overflow must fail");
+
+    /* 6. Fat64 truncated & nfat_arch overflow */
+    uint8_t fat64_trunc[16];
+    memset(fat64_trunc, 0, sizeof(fat64_trunc));
+    wr_be32(fat64_trunc + 0, KIRA_MACHO_FAT_MAGIC_64);
+    wr_be32(fat64_trunc + 4, 0x10000000U);
+    ADV_CHECK(kira_macho_parse_fat_index(fat64_trunc, sizeof(fat64_trunc), &idx) != KIRA_MACHO_OK,
+              "Fat64 Mach-O nfat_arch overflow must fail");
+
+    /* 7. LC_SEGMENT_64 fileoff + filesize overflow */
+    wr_le64(seg_ovf + 56, 0x100000000ULL);
+    wr_le64(seg_ovf + 64, 0x1000ULL);
+    wr_le64(seg_ovf + 72, 0xFFFFFFFFFFFFF800ULL); /* fileoff */
+    wr_le64(seg_ovf + 80, 0x1000ULL);             /* filesize wraps */
+    ADV_CHECK(kira_macho_parse_slice(seg_ovf, sizeof(seg_ovf), &slice) != KIRA_MACHO_OK,
+              "LC_SEGMENT_64 fileoff+filesize overflow must fail");
+
+    /* 8. LC_SEGMENT_64 nsects overflow (> cmdsize) */
+    wr_le64(seg_ovf + 72, 0ULL);
+    wr_le64(seg_ovf + 80, 64ULL);
+    wr_le32(seg_ovf + 96, 0xFFFFFFFFU); /* nsects */
+    ADV_CHECK(kira_macho_parse_slice(seg_ovf, sizeof(seg_ovf), &slice) != KIRA_MACHO_OK,
+              "LC_SEGMENT_64 nsects overflow must fail");
 }
 
 static void test_ipa_adversarial(void) {
@@ -213,6 +236,17 @@ static void test_ipa_adversarial(void) {
     wr_le32(zip_buf + 22U, 100000000U);
     ADV_CHECK(kira_ipa_scan_buffer(zip_buf, eocd_off + 22U, &info) == KIRA_IPA_ERR_ZIP_BOMB,
               "ZIP bomb ratio must be rejected");
+
+    /* 6. EOCD cd_offset + cd_size overflow / out-of-bounds */
+    wr_le32(zip_buf + eocd_off + 12U, 0xFFFFFF00U); /* cd_sz */
+    wr_le32(zip_buf + eocd_off + 16U, 0x00000200U); /* cd_off wraps 32-bit or exceeds buf */
+    ADV_CHECK(kira_ipa_scan_buffer(zip_buf, eocd_off + 22U, &info) != KIRA_IPA_OK,
+              "ZIP EOCD cd_offset+cd_size overflow must fail");
+
+    /* 7. Valid relative path acceptance */
+    const char *good_path = "Payload/MyApp.app/Info.plist";
+    ADV_CHECK(kira_ipa_is_safe_entry((const uint8_t *)good_path, strlen(good_path)) == 1,
+              "valid Payload relative path must be accepted");
 }
 
 static void test_plist_adversarial(void) {
@@ -245,6 +279,32 @@ static void test_plist_adversarial(void) {
     const uint8_t xml_nul[] = "<plist><dict><key>CFBundleIdentifier</key><string>a\0b</string></dict></plist>";
     ADV_CHECK(kira_plist_parse_buf(xml_nul, sizeof(xml_nul) - 1U, &pinfo) != KIRA_PLIST_OK,
               "XML plist with embedded NUL must fail");
+
+    /* 4. bplist00 cycle detection: array at obj 0 references obj 0 */
+    uint8_t bp_cyc[43];
+    memset(bp_cyc, 0, sizeof(bp_cyc));
+    memcpy(bp_cyc, "bplist00", 8U);
+    bp_cyc[8] = 0xA1U; /* 1-element array */
+    bp_cyc[9] = 0x00U; /* ref to obj 0 (self-cycle) */
+    bp_cyc[10] = 8U;   /* offset table: obj 0 at offset 8 */
+    uint8_t *ctr = bp_cyc + 11U;
+    ctr[6] = 1U;       /* offset_int_size = 1 */
+    ctr[7] = 1U;       /* object_ref_size = 1 */
+    wr_be64(ctr + 8U, 1ULL);   /* num_objects = 1 */
+    wr_be64(ctr + 16U, 0ULL);  /* top_object = 0 */
+    wr_be64(ctr + 24U, 10ULL); /* offset_table_offset = 10 */
+    ADV_CHECK(kira_plist_parse_buf(bp_cyc, sizeof(bp_cyc), &pinfo) != KIRA_PLIST_OK,
+              "bplist00 self-referential cycle must fail");
+
+    /* 5. bplist00 invalid offset_int_size = 3 */
+    ctr[6] = 3U;
+    ADV_CHECK(kira_plist_parse_buf(bp_cyc, sizeof(bp_cyc), &pinfo) != KIRA_PLIST_OK,
+              "bplist00 invalid offset_int_size (3) must fail");
+
+    /* 6. XML plist unclosed tag / malformed */
+    const char *xml_unclosed = "<plist><dict><key>CFBundleIdentifier</key><string>com.kira.test";
+    ADV_CHECK(kira_plist_parse_buf((const uint8_t *)xml_unclosed, strlen(xml_unclosed), &pinfo) != KIRA_PLIST_OK,
+              "XML plist with unclosed tags must fail");
 }
 
 static void test_dyld4_and_cache_adversarial(void) {
@@ -311,6 +371,47 @@ static void test_dyld4_and_cache_adversarial(void) {
               "truncated dyld_cache header must fail");
     ADV_CHECK(kira_dyld_validate_subcache_suffix("../evil", 8U) == KIRA_DYLD_ERR_SUFFIX,
               "dyld_cache subcache suffix traversal must fail");
+    ADV_CHECK(kira_dyld_validate_subcache_suffix("a", 2U) == KIRA_DYLD_ERR_SUFFIX,
+              "dyld_cache subcache suffix without leading dot must fail");
+    ADV_CHECK(kira_dyld_validate_subcache_suffix("./evil", 7U) == KIRA_DYLD_ERR_SUFFIX,
+              "dyld_cache subcache suffix with slash must fail");
+    ADV_CHECK(kira_dyld_validate_subcache_suffix(".01", 4U) == KIRA_DYLD_OK,
+              "dyld_cache valid subcache suffix '.01' must pass");
+
+    /* 7. dyld_cache mappingCount integer overflow */
+    uint8_t cache_ovf[512];
+    memset(cache_ovf, 0, sizeof(cache_ovf));
+    memcpy(cache_ovf, "dyld_v1   arm64", 15U);
+    wr_le32(cache_ovf + 16U, 400U);        /* mappingOffset */
+    wr_le32(cache_ovf + 20U, 0xFFFFFFFFU); /* mappingCount overflow */
+    ADV_CHECK(kira_dyld_parse_header(cache_ovf, sizeof(cache_ovf), &chdr, cmaps, 4U) != KIRA_DYLD_OK,
+              "dyld_cache mappingCount overflow must fail");
+
+    /* 8. dyld4 exports trie cycle & ULEB128 overflow */
+    const uint8_t dyld4_uleb_ovf[10] = {
+        0x80U, 0x80U, 0x80U, 0x80U, 0x80U,
+        0x80U, 0x80U, 0x80U, 0x80U, 0x02U
+    };
+    size_t dpos = 0U;
+    uint64_t dval = 0U;
+    ADV_CHECK(kira_dyld4_read_uleb128(dyld4_uleb_ovf, sizeof(dyld4_uleb_ovf), &dpos, &dval) == KIRA_DYLD4_ERR_OVERFLOW,
+              "dyld4 ULEB128 64-bit overflow must fail");
+    const uint8_t dyld4_trie_cyc[5] = { 0x00U, 0x01U, 'a', 0x00U, 0U };
+    kira_dyld4_export_info_t dsym;
+    ADV_CHECK(kira_dyld4_exports_trie_lookup(dyld4_trie_cyc, sizeof(dyld4_trie_cyc), "aa", &dsym) == KIRA_DYLD4_ERR_CHAIN_CYCLE,
+              "dyld4 exports trie cycle must fail");
+
+    /* 9. dyld4 chained fixups chain step cap / cycle guard */
+    uint8_t chain_reg[32];
+    memset(chain_reg, 0, sizeof(chain_reg));
+    /* next = 2 (4-byte stride -> +8 bytes), 4 slots in 32 bytes, cap max_steps = 2 */
+    for (size_t s = 0U; s < 4U; s++) {
+        wr_le64(chain_reg + s * 8U, (2ULL << 51)); /* next=2 at bit 51 */
+    }
+    uint32_t chain_cnt = 0U;
+    ADV_CHECK(kira_dyld4_validate_chain(chain_reg, sizeof(chain_reg), 0U,
+                                        KIRA_DYLD4_PTR_64, 16U, 2U, &chain_cnt) != KIRA_DYLD4_OK,
+              "dyld4 chain exceeding max_steps must fail");
 }
 
 static void test_mac_bundle_darwin_trie_adversarial(void) {
@@ -363,6 +464,29 @@ static void test_mac_bundle_darwin_trie_adversarial(void) {
               "export trie cycle must fail");
 }
 
+static void test_ios_sandbox_and_metal_adversarial(void) {
+    /* 1. iOS sandbox container path traversal & canonicalization */
+    ADV_CHECK(kira_ios_container_validate_path("/var/mobile/Containers/Data/Application/1234", "../etc/passwd") != KIRA_IOS_SB_OK,
+              "iOS container '..' traversal must fail");
+    ADV_CHECK(kira_ios_container_validate_path("/private/var/mobile/Library/Keychains", "Documents/x") != KIRA_IOS_SB_OK,
+              "iOS Keychains container root must be rejected");
+    ADV_CHECK(kira_ios_sandbox_guard_container_path("Documents/../../secret") != KIRA_IOS_SB_OK,
+              "iOS sandbox guard traversal must fail");
+    ADV_CHECK(kira_ios_sandbox_guard_container_path("Documents/notes.txt") == KIRA_IOS_SB_OK,
+              "iOS sandbox guard valid Documents/ path must pass");
+
+    char canon[256];
+    ADV_CHECK(kira_ios_container_canonicalize_root("/etc/../var/mobile/Containers/Data/Application/A", canon, sizeof(canon)) != KIRA_IOS_SB_OK,
+              "iOS container canonicalize '..' must fail");
+
+    /* 2. Metal .metallib truncated & bad magic */
+    uint8_t mtlb_trunc[8];
+    memset(mtlb_trunc, 0, sizeof(mtlb_trunc));
+    kira_metal_mtlb_t mtlb;
+    ADV_CHECK(kira_metal_mtlb_parse(mtlb_trunc, sizeof(mtlb_trunc), &mtlb) != KIRA_METAL_OK,
+              "truncated .metallib header must fail");
+}
+
 static void test_replayable_prng_fuzz(void) {
     uint32_t seed = 0xA991E001U;
     uint8_t buf[256];
@@ -398,6 +522,12 @@ static void test_replayable_prng_fuzz(void) {
 
         kira_trie_sym_t sym;
         (void)kira_trie_lookup_symbol(buf, len, "_main", &sym);
+
+        kira_dyld4_export_info_t dsym;
+        (void)kira_dyld4_exports_trie_lookup(buf, len, "_main", &dsym);
+
+        kira_metal_mtlb_t mtlb;
+        (void)kira_metal_mtlb_parse(buf, len, &mtlb);
     }
     ADV_CHECK(1, "replayable PRNG fuzzing (512 iterations x 8 parsers) completed safely");
 }
@@ -431,6 +561,7 @@ int main(void) {
     test_plist_adversarial();
     test_dyld4_and_cache_adversarial();
     test_mac_bundle_darwin_trie_adversarial();
+    test_ios_sandbox_and_metal_adversarial();
     test_replayable_prng_fuzz();
     test_module_selftests();
 

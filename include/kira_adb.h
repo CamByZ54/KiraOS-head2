@@ -97,22 +97,59 @@ typedef struct {
  * Utility & Validation Functions
  * ------------------------------------------------------------------------- */
 
-/* Return human-readable string for a KIRA_ADB_* status code. */
+/*
+ * Return human-readable string for a KIRA_ADB_* status code.
+ * requires:   none.
+ * ensures:    returns non-NULL static string literal.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
 const char *kira_adb_strerror(int err);
 
-/* Return true if command is one of the 7 standard ADB commands. */
+/*
+ * Return true if command is one of the 7 standard ADB commands.
+ * requires:   none.
+ * ensures:    returns true iff command is SYNC/CNXN/AUTH/OPEN/OKAY/CLSE/WRTE.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
 bool kira_adb_command_is_valid(uint32_t command);
 
-/* Return 4-char ASCII name ("CNXN", "AUTH", ...) or "UNKNOWN". */
+/*
+ * Return 4-char ASCII name ("CNXN", "AUTH", ...) or "UNKNOWN".
+ * requires:   none.
+ * ensures:    returns non-NULL static string literal.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
 const char *kira_adb_command_name(uint32_t command);
 
-/* Compute the expected magic field: command ^ 0xFFFFFFFFU. */
+/*
+ * Compute the expected magic field: command ^ 0xFFFFFFFFU.
+ * requires:   none.
+ * ensures:    returns command ^ KIRA_ADB_MAGIC_MASK.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
 uint32_t kira_adb_command_magic(uint32_t command);
 
-/* Compute the ADB unsigned 32-bit byte-sum checksum over payload bytes. */
+/*
+ * Compute the ADB unsigned 32-bit byte-sum checksum over payload bytes.
+ * requires:   data != NULL when len > 0 (NULL/0 returns 0).
+ * ensures:    returns wrapping 32-bit sum of data[0..len).
+ * terminates: O(len).
+ * effects:    none (pure).
+ */
 uint32_t kira_adb_checksum(const uint8_t *data, size_t len);
 
-/* Initialize a header struct with computed data_check and magic. */
+/*
+ * Initialize a header struct with computed data_check and magic.
+ * requires:   hdr != NULL, (payload != NULL || payload_len == 0),
+ *             valid command, payload_len <= KIRA_ADB_MAXDATA_MAX.
+ * ensures:    populates *hdr and returns KIRA_ADB_OK on valid input.
+ * terminates: O(payload_len).
+ * effects:    writes *hdr only.
+ */
 int kira_adb_header_init(kira_adb_header_t *hdr,
                          uint32_t command,
                          uint32_t arg0,
@@ -120,10 +157,22 @@ int kira_adb_header_init(kira_adb_header_t *hdr,
                          const uint8_t *payload,
                          size_t payload_len);
 
-/* Validate header command and magic == (command ^ 0xFFFFFFFFU). */
+/*
+ * Validate header command, magic == (command ^ 0xFFFFFFFFU), and data_length bound.
+ * requires:   hdr != NULL.
+ * ensures:    returns KIRA_ADB_OK iff command, magic, and data_length <= KIRA_ADB_MAXDATA_MAX are valid.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
 int kira_adb_header_validate(const kira_adb_header_t *hdr);
 
-/* Verify payload length and unsigned byte-sum checksum against header. */
+/*
+ * Verify payload length and unsigned byte-sum checksum against header.
+ * requires:   hdr != NULL, (payload != NULL || payload_len == 0).
+ * ensures:    returns KIRA_ADB_OK iff payload_len == hdr->data_length and checksum matches.
+ * terminates: O(payload_len).
+ * effects:    none (pure).
+ */
 int kira_adb_verify_payload(const kira_adb_header_t *hdr,
                             const uint8_t *payload,
                             size_t payload_len);
@@ -132,18 +181,34 @@ int kira_adb_verify_payload(const kira_adb_header_t *hdr,
  * Header & Frame Codec
  * ------------------------------------------------------------------------- */
 
-/* Encode a validated 24-byte ADB header in little-endian wire order. */
+/*
+ * Encode a validated 24-byte ADB header in little-endian wire order.
+ * requires:   hdr != NULL, out_buf != NULL (at least 24 writable bytes).
+ * ensures:    validates *hdr and writes 24 little-endian bytes to out_buf on KIRA_ADB_OK.
+ * terminates: O(1).
+ * effects:    writes out_buf[0..23].
+ */
 int kira_adb_encode_header(const kira_adb_header_t *hdr,
                            uint8_t out_buf[KIRA_ADB_HEADER_SIZE]);
 
-/* Decode and validate a 24-byte little-endian ADB header from raw bytes. */
+/*
+ * Decode and validate a 24-byte little-endian ADB header from raw bytes.
+ * requires:   in_buf != NULL, out_hdr != NULL, in_len >= KIRA_ADB_HEADER_SIZE.
+ * ensures:    decodes and validates header; writes *out_hdr iff KIRA_ADB_OK.
+ * terminates: O(1).
+ * effects:    writes *out_hdr on KIRA_ADB_OK.
+ */
 int kira_adb_decode_header(const uint8_t *in_buf,
                            size_t in_len,
                            kira_adb_header_t *out_hdr);
 
 /*
  * Encode a complete ADB frame (24-byte header + payload) into out_buf.
- * Automatically computes data_check (byte sum) and magic (command ^ 0xFFFFFFFFU).
+ * requires:   out_buf != NULL, (payload != NULL || payload_len == 0),
+ *             payload_len <= KIRA_ADB_MAXDATA_MAX, out_cap >= 24 + payload_len.
+ * ensures:    writes header + payload to out_buf and *out_written when non-NULL.
+ * terminates: O(payload_len).
+ * effects:    writes out_buf[0..24+payload_len) and *out_written.
  */
 int kira_adb_encode_frame(uint32_t command,
                           uint32_t arg0,
@@ -156,8 +221,11 @@ int kira_adb_encode_frame(uint32_t command,
 
 /*
  * Decode and verify a complete ADB frame from in_buf (zero-copy payload view).
- * If max_payload > 0, rejects frames with data_length > max_payload.
- * Returns KIRA_ADB_ERR_INCOMPLETE if fewer than (24 + data_length) bytes exist.
+ * requires:   in_buf != NULL, out_msg != NULL.
+ * ensures:    validates header, effective payload limit, and checksum without wrap;
+ *             returns KIRA_ADB_ERR_INCOMPLETE if truncated.
+ * terminates: O(data_length).
+ * effects:    writes *out_msg and *out_consumed (if non-NULL) on KIRA_ADB_OK.
  */
 int kira_adb_decode_frame(const uint8_t *in_buf,
                           size_t in_len,
@@ -169,7 +237,13 @@ int kira_adb_decode_frame(const uint8_t *in_buf,
  * Standard ADB Command Frame Builders
  * ------------------------------------------------------------------------- */
 
-/* CNXN(version, maxdata, system-identity-string) */
+/*
+ * Build CNXN(version, maxdata, system-identity-string) frame.
+ * requires:   system_identity != NULL, out_buf != NULL, 0 < maxdata <= KIRA_ADB_MAXDATA_MAX.
+ * ensures:    rejects control chars/shell metacharacters and encodes valid CNXN frame.
+ * terminates: O(strlen(system_identity)).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_cnxn(uint32_t version,
                         uint32_t maxdata,
                         const char *system_identity,
@@ -177,7 +251,13 @@ int kira_adb_build_cnxn(uint32_t version,
                         size_t out_cap,
                         size_t *out_written);
 
-/* AUTH(type, 0, data) where type is KIRA_ADB_AUTH_{TOKEN,SIGNATURE,RSAPUBLICKEY} */
+/*
+ * Build AUTH(type, 0, data) frame.
+ * requires:   auth_type in {TOKEN, SIGNATURE, RSAPUBLICKEY}, out_buf != NULL.
+ * ensures:    encodes AUTH frame on valid auth_type and payload bounds.
+ * terminates: O(data_len).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_auth(uint32_t auth_type,
                         const uint8_t *data,
                         size_t data_len,
@@ -185,21 +265,39 @@ int kira_adb_build_auth(uint32_t auth_type,
                         size_t out_cap,
                         size_t *out_written);
 
-/* OPEN(local_id, 0, destination\0) - includes trailing NUL per ADB spec */
+/*
+ * Build OPEN(local_id, 0, destination\0) frame.
+ * requires:   local_id != 0, destination != NULL, out_buf != NULL.
+ * ensures:    rejects control/metacharacters and encodes NUL-terminated OPEN frame.
+ * terminates: O(strlen(destination)).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_open(uint32_t local_id,
                         const char *destination,
                         uint8_t *out_buf,
                         size_t out_cap,
                         size_t *out_written);
 
-/* OKAY(local_id, remote_id) - zero payload */
+/*
+ * Build OKAY(local_id, remote_id) zero-payload frame.
+ * requires:   local_id != 0, remote_id != 0, out_buf != NULL.
+ * ensures:    encodes 24-byte OKAY frame.
+ * terminates: O(1).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_okay(uint32_t local_id,
                         uint32_t remote_id,
                         uint8_t *out_buf,
                         size_t out_cap,
                         size_t *out_written);
 
-/* WRTE(local_id, remote_id, data) */
+/*
+ * Build WRTE(local_id, remote_id, data) frame.
+ * requires:   local_id != 0, remote_id != 0, out_buf != NULL.
+ * ensures:    encodes WRTE frame with verified payload checksum.
+ * terminates: O(data_len).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_wrte(uint32_t local_id,
                         uint32_t remote_id,
                         const uint8_t *data,
@@ -208,14 +306,26 @@ int kira_adb_build_wrte(uint32_t local_id,
                         size_t out_cap,
                         size_t *out_written);
 
-/* CLSE(local_id, remote_id) - zero payload */
+/*
+ * Build CLSE(local_id, remote_id) zero-payload frame.
+ * requires:   remote_id != 0, out_buf != NULL.
+ * ensures:    encodes 24-byte CLSE frame.
+ * terminates: O(1).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_clse(uint32_t local_id,
                         uint32_t remote_id,
                         uint8_t *out_buf,
                         size_t out_cap,
                         size_t *out_written);
 
-/* SYNC(online, sequence) - zero payload */
+/*
+ * Build SYNC(online, sequence) zero-payload frame.
+ * requires:   out_buf != NULL.
+ * ensures:    encodes 24-byte SYNC frame.
+ * terminates: O(1).
+ * effects:    writes out_buf and *out_written (if non-NULL).
+ */
 int kira_adb_build_sync(uint32_t online,
                         uint32_t sequence,
                         uint8_t *out_buf,
@@ -226,24 +336,33 @@ int kira_adb_build_sync(uint32_t online,
  * Incremental Byte-Stream Decoder
  * ------------------------------------------------------------------------- */
 
-/* Initialize incremental decoder with caller-owned payload assembly buffer. */
+/*
+ * Initialize incremental decoder with caller-owned payload assembly buffer.
+ * requires:   dec != NULL, (payload_buf != NULL || payload_cap == 0).
+ * ensures:    resets *dec to KIRA_ADB_STREAM_HEADER and binds payload buffer.
+ * terminates: O(1).
+ * effects:    initializes *dec.
+ */
 int kira_adb_stream_init(kira_adb_stream_decoder_t *dec,
                          uint8_t *payload_buf,
                          size_t payload_cap);
 
-/* Reset stream decoder state to await the next 24-byte header. */
+/*
+ * Reset stream decoder state to await the next 24-byte header.
+ * requires:   dec may be NULL (no-op).
+ * ensures:    resets hdr_pos, payload_pos, cur_hdr, and state to HEADER.
+ * terminates: O(1).
+ * effects:    mutates *dec when non-NULL.
+ */
 void kira_adb_stream_reset(kira_adb_stream_decoder_t *dec);
 
 /*
  * Feed arbitrary bytes from a transport into the stream decoder.
- * Advances *consumed by the number of input bytes consumed.
- * Returns:
- *   KIRA_ADB_OK             - Complete, verified message populated in out_msg
- *                             (dec is automatically reset for the next frame;
- *                              out_msg->payload points into dec->payload_buf).
- *   KIRA_ADB_ERR_INCOMPLETE - More bytes required to finish current frame.
- *   Other KIRA_ADB_ERR_*    - Protocol, magic, checksum, or capacity error
- *                             (dec is reset on error).
+ * requires:   dec != NULL, out_msg != NULL, (data != NULL || len == 0).
+ * ensures:    advances *consumed (if non-NULL); validates state invariants, header,
+ *             payload capacity, and checksum; resets *dec on completion or error.
+ * terminates: O(len).
+ * effects:    mutates *dec, dec->payload_buf, *out_msg, and *consumed.
  */
 int kira_adb_stream_feed(kira_adb_stream_decoder_t *dec,
                          const uint8_t *data,

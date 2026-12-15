@@ -145,6 +145,13 @@ const char *kira_aab_strerror(int err) {
     }
 }
 
+/*
+ * Contract: kira_aab_path_is_safe
+ *   requires:   none (returns false if path == NULL or empty).
+ *   ensures:    rejects leading '-', "..", control bytes, and POSIX shell metacharacters.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
 bool kira_aab_path_is_safe(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return false;
@@ -179,6 +186,43 @@ bool kira_aab_path_is_safe(const char *path) {
                 return false;
             default:
                 break;
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_aab_split_filename_is_safe
+ *   requires:   none (returns false if name == NULL or empty).
+ *   ensures:    enforces kira_aab_path_is_safe(name) and additionally rejects ZIP-slip
+ *               vectors: leading '/', Windows drive prefix, "//", and "." segments.
+ *   terminates: O(strlen(name)).
+ *   effects:    none (pure).
+ */
+static bool kira_aab_split_filename_is_safe(const char *name) {
+    if (!kira_aab_path_is_safe(name)) {
+        return false;
+    }
+    if (name[0] == '/') {
+        return false;
+    }
+    size_t len = strlen(name);
+    if (len >= 2U &&
+        (((unsigned char)name[0] >= 'A' && (unsigned char)name[0] <= 'Z') ||
+         ((unsigned char)name[0] >= 'a' && (unsigned char)name[0] <= 'z')) &&
+        name[1] == ':') {
+        return false;
+    }
+    for (size_t i = 0U; i < len; i++) {
+        if (name[i] == '/' && (i + 1U) < len && name[i + 1U] == '/') {
+            return false;
+        }
+        if (name[i] == '.') {
+            bool seg_start = (i == 0U || name[i - 1U] == '/');
+            bool seg_end = (i + 1U == len || name[i + 1U] == '/');
+            if (seg_start && seg_end) {
+                return false;
+            }
         }
     }
     return true;
@@ -377,12 +421,23 @@ static bool kira_aab_ends_with_ci(const char *str, const char *suffix) {
     return kira_aab_strcasecmp(str + (slen - suflen), suffix) == 0;
 }
 
+/*
+ * Contract: kira_aab_parse_split_filename
+ *   requires:   filename != NULL, out != NULL, filename[0] != '\0'.
+ *   ensures:    rejects ZIP-slip/unsafe filenames and overlong paths (>= KIRA_AAB_NAME_MAX)
+ *               without silent truncation, classifying base/ABI/DPI/locale/feature splits.
+ *   terminates: O(strlen(filename)).
+ *   effects:    writes *out on KIRA_AAB_OK.
+ */
 int kira_aab_parse_split_filename(const char *filename, kira_aab_split_t *out) {
     if (filename == NULL || out == NULL || filename[0] == '\0') {
         return KIRA_AAB_ERR_ARGS;
     }
-    if (!kira_aab_path_is_safe(filename)) {
+    if (!kira_aab_split_filename_is_safe(filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
+    }
+    if (strlen(filename) >= KIRA_AAB_NAME_MAX) {
+        return KIRA_AAB_ERR_FORMAT;
     }
 
     /* Strip any directory prefix when classifying, but preserve filename */
@@ -464,7 +519,7 @@ int kira_aab_catalog_add_split(kira_aab_catalog_t *cat, const kira_aab_split_t *
     if (cat == NULL || split == NULL || split->filename[0] == '\0') {
         return KIRA_AAB_ERR_ARGS;
     }
-    if (!kira_aab_path_is_safe(split->filename)) {
+    if (!kira_aab_split_filename_is_safe(split->filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     if (cat->split_count >= KIRA_AAB_MAX_SPLITS) {
@@ -511,7 +566,7 @@ static int kira_aab_append_selected(kira_aab_selection_t     *out,
     if (idx >= cat->split_count || idx >= KIRA_AAB_MAX_SPLITS) {
         return KIRA_AAB_ERR_CAPACITY;
     }
-    if (!kira_aab_path_is_safe(cat->splits[idx].filename)) {
+    if (!kira_aab_split_filename_is_safe(cat->splits[idx].filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     if (kira_aab_selection_contains_idx(picked_indices, out->count, idx)) {
@@ -531,6 +586,14 @@ static int kira_aab_append_selected(kira_aab_selection_t     *out,
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_select_splits
+ *   requires:   device != NULL, catalog != NULL, out != NULL; sdk_version > 0, screen_dpi > 0.
+ *   ensures:    selects base + compatible ABI + closest DPI + matching locales with overflow-safe
+ *               total_bytes accumulation.
+ *   terminates: bounded by KIRA_AAB_MAX_SPLITS, KIRA_AAB_MAX_ABIS, KIRA_AAB_MAX_LOCALES.
+ *   effects:    writes *out.
+ */
 int kira_aab_select_splits(const kira_aab_device_t  *device,
                            const kira_aab_catalog_t *catalog,
                            kira_aab_selection_t     *out) {
@@ -700,6 +763,14 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_format_waydroid_install_cmd
+ *   requires:   sel != NULL, buf != NULL, buf_size > 0, sel->count in [1..KIRA_AAB_MAX_SPLITS].
+ *   ensures:    validates dir_prefix and all split filenames against traversal/shell injection;
+ *               clears buf[0] on error.
+ *   terminates: bounded by sel->count <= KIRA_AAB_MAX_SPLITS.
+ *   effects:    writes buf[0..buf_size-1].
+ */
 int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
                                          const char                 *dir_prefix,
                                          char                       *buf,
@@ -716,13 +787,14 @@ int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     for (size_t i = 0U; i < sel->count; i++) {
-        if (!kira_aab_path_is_safe(sel->splits[i].filename)) {
+        if (!kira_aab_split_filename_is_safe(sel->splits[i].filename)) {
             return KIRA_AAB_ERR_UNSAFE_INPUT;
         }
     }
 
     int written = snprintf(buf, buf_size, "waydroid app install");
     if (written < 0 || (size_t)written >= buf_size) {
+        buf[0] = '\0';
         return KIRA_AAB_ERR_BUF_TOO_SMALL;
     }
     size_t pos = (size_t)written;
@@ -740,6 +812,7 @@ int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
             n = snprintf(buf + pos, buf_size - pos, " %s", sel->splits[i].filename);
         }
         if (n < 0 || (size_t)n >= buf_size - pos) {
+            buf[0] = '\0';
             return KIRA_AAB_ERR_BUF_TOO_SMALL;
         }
         pos += (size_t)n;

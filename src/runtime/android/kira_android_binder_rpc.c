@@ -534,6 +534,13 @@ static kira_intent_err_t parse_authority(
     return url_decode_n(auth, host_len, out_intent->host, KIRA_INTENT_MAX_HOST_LEN);
 }
 
+/*
+ * Contract: kira_intent_parse_uri
+ *   requires:   uri != NULL, out_intent != NULL.
+ *   ensures:    parses intent: URI and #Intent;...;end directives without NUL smuggling or overflow.
+ *   terminates: O(strlen(uri)).
+ *   effects:    writes *out_intent.
+ */
 kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_intent) {
     if (!uri || !out_intent) {
         return KIRA_INTENT_ERR_INVAL;
@@ -749,6 +756,13 @@ kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_inte
     return KIRA_INTENT_OK;
 }
 
+/*
+ * Contract: kira_intent_format_uri
+ *   requires:   intent != NULL, out_buf != NULL, buf_size > 0.
+ *   ensures:    serializes canonical intent: URI into out_buf without buffer overflow.
+ *   terminates: bounded by intent->category_count and intent->extra_count.
+ *   effects:    writes out_buf[0..buf_size-1].
+ */
 kira_intent_err_t kira_intent_format_uri(
     const kira_intent_t *intent,
     char *out_buf,
@@ -1309,6 +1323,13 @@ static bool resolution_outranks(
     return a->filter_index < b->filter_index;
 }
 
+/*
+ * Contract: kira_intent_resolve_all
+ *   requires:   reg != NULL, intent != NULL, out_count != NULL.
+ *   ensures:    returns all matching filters sorted by priority/specificity/order up to max_results.
+ *   terminates: bounded by KIRA_INTENT_MAX_FILTERS (64).
+ *   effects:    writes out_list and *out_count.
+ */
 kira_intent_err_t kira_intent_resolve_all(
     const kira_intent_registry_t *reg,
     const kira_intent_t *intent,
@@ -1362,6 +1383,13 @@ kira_intent_err_t kira_intent_resolve_all(
     return KIRA_INTENT_OK;
 }
 
+/*
+ * Contract: kira_intent_resolve
+ *   requires:   reg != NULL, intent != NULL, out_res != NULL.
+ *   ensures:    selects highest-priority, highest-specificity matching filter deterministically.
+ *   terminates: bounded by KIRA_INTENT_MAX_FILTERS (64).
+ *   effects:    writes *out_res on KIRA_INTENT_OK.
+ */
 kira_intent_err_t kira_intent_resolve(
     const kira_intent_registry_t *reg,
     const kira_intent_t *intent,

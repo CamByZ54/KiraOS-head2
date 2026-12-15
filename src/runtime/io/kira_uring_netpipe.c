@@ -462,6 +462,31 @@ static void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
 }
 
 /*
+ * Contract: kira_l3_ring_is_valid
+ *   requires:   ring may be NULL or point to a kira_l3_ring_t.
+ *   ensures:    returns true iff ring carries KIRA_L3_RING_MAGIC, power-of-two
+ *               cap_bytes >= KIRA_L3_RING_MIN_CAP, matching mask, and valid
+ *               backing arena spanning at least cap_bytes without wraparound.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_l3_ring_is_valid(const kira_l3_ring_t *ring) {
+    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC) {
+        return false;
+    }
+    if (ring->cap_bytes < KIRA_L3_RING_MIN_CAP ||
+        !kira_huge_truss_is_pow2(ring->cap_bytes) ||
+        ring->mask != (ring->cap_bytes - 1u)) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->arena, ring->cap_bytes) ||
+        !kira_huge_truss_range_valid(ring->arena.ptr, ring->cap_bytes)) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_l3_ring_pressure_q7
  *   requires:   ring != NULL and initialized with power-of-two cap_bytes > 0.
  *   ensures:    returns 0-float INT8 Q7 pressure in [0, 127] as
@@ -470,7 +495,7 @@ static void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
  *   effects:    none (pure atomic acquire load of head and tail).
  */
 static int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
-    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC || ring->cap_bytes == 0u) {
+    if (!kira_l3_ring_is_valid(ring)) {
         return (int8_t)127;
     }
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
@@ -517,8 +542,7 @@ static kira_l3_bp_action_t kira_l3_ring_backpressure_action(const kira_l3_ring_t
  *   effects:    mutates ring->arena.ptr and ring->head.
  */
 static size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t len) {
-    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC ||
-        ring->arena.ptr == NULL || src == NULL || len == 0u) {
+    if (!kira_l3_ring_is_valid(ring) || src == NULL || len == 0u) {
         return 0u;
     }
     size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
@@ -553,14 +577,13 @@ static size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t l
  *   effects:    mutates dst and ring->tail.
  */
 static size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
-    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC ||
-        ring->arena.ptr == NULL || dst == NULL || len == 0u) {
+    if (!kira_l3_ring_is_valid(ring) || dst == NULL || len == 0u) {
         return 0u;
     }
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t used = head - tail;
-    if (used == 0u) {
+    if (used == 0u || used > ring->cap_bytes) {
         return 0u;
     }
     size_t to_read = (len < used) ? len : used;
@@ -589,12 +612,15 @@ static size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
  *   effects:    optional MADV_DONTNEED advisory when idle and empty.
  */
 static bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx_t *unp) {
-    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC || unp == NULL) {
+    if (!kira_l3_ring_is_valid(ring) || unp == NULL) {
         return false;
     }
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     size_t used = head - tail;
+    if (used > ring->cap_bytes) {
+        return false;
+    }
     if (used == 0u && ring->arena.mapped_len >= KIRA_HUGEPAGE_SIZE) {
         (void)kira_huge_dontneed(ring->arena.ptr, ring->arena.mapped_len);
         return false;
@@ -872,6 +898,14 @@ int kira_unp_selftest(void) {
     if (kira_l3_ring_backpressure_action(&ring) != KIRA_L3_BP_BACKPRESSURE) {
         kira_l3_ring_destroy(&ring);
         return -36;
+    }
+    /* Corrupted ring header (head - tail > cap_bytes) must fail closed */
+    atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE + 4096u, memory_order_relaxed);
+    if (kira_l3_ring_read(&ring, out_blk, sizeof(out_blk)) != 0u ||
+        kira_l3_ring_pressure_q7(&ring) != 127) {
+        kira_l3_ring_destroy(&ring);
+        return -37;
     }
     kira_l3_ring_destroy(&ring);
 

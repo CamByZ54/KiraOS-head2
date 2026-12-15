@@ -112,8 +112,19 @@ int kira_mesh_validate_desc(const kira_mesh_dispatch_desc_t *desc) {
     return KIRA_MESH_ICB_OK;
 }
 
+/*
+ * Contract: validate_icb_cmd
+ *   requires:   cmd != NULL.
+ *   ensures:    validates cmd_type, pipeline_id, argbuf_slot < max_argbuf_slots, and mesh_desc.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static int validate_icb_cmd(const kira_icb_cmd_t *cmd, uint32_t max_argbuf_slots) {
     int rc;
+
+    if (cmd == NULL) {
+        return KIRA_MESH_ICB_ERR_ARGS;
+    }
 
     switch (cmd->cmd_type) {
         case KIRA_ICB_CMD_NOP:

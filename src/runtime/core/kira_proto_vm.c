@@ -753,6 +753,9 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
     for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
         for (uint32_t i = 0u; i < a->count; ++i) {
             const kira_l3_pvm_vad_t *r = &a->vads[i];
+            if (r->size == 0u || r->base > UINT64_MAX - r->size) {
+                return KIRA_PVM_ERR_OVERFLOW;
+            }
             if (intervals_overlap(base, new_end, r->base, r->base + r->size)) {
                 if (l3->overlap_rejects < UINT32_MAX) {
                     l3->overlap_rejects++;
@@ -796,6 +799,13 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
     uint64_t priv_dirty = (!is_reserve_only && shared == 0u && (prot & KIRA_PVM_PROT_WRITE) != 0u)
                               ? size
                               : 0u;
+
+    if (l3->total_mapped_bytes > UINT64_MAX - size ||
+        l3->total_committed_bytes > UINT64_MAX - committed ||
+        l3->total_shared_bytes > UINT64_MAX - shared ||
+        l3->total_private_dirty_bytes > UINT64_MAX - priv_dirty) {
+        return KIRA_PVM_ERR_OVERFLOW;
+    }
 
     kira_l3_pvm_vad_t *v = &target->vads[pos];
     memset(v, 0, sizeof(*v));
@@ -869,18 +879,33 @@ static kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
     /* Demand-zero RESERVE -> COMMIT transition */
     if ((v->flags & KIRA_L3_PVM_FLAG_RESERVE) != 0u &&
         (v->flags & KIRA_L3_PVM_FLAG_COMMIT) == 0u) {
+        if (v->committed_bytes > v->size) {
+            return KIRA_PVM_ERR_OVERFLOW;
+        }
         uint64_t add_commit = (fault_bytes > (v->size - v->committed_bytes))
                                   ? (v->size - v->committed_bytes)
                                   : fault_bytes;
-        v->committed_bytes += add_commit;
-        l3->total_committed_bytes += add_commit;
+        if (v->committed_bytes > UINT64_MAX - add_commit ||
+            l3->total_committed_bytes > UINT64_MAX - add_commit) {
+            return KIRA_PVM_ERR_OVERFLOW;
+        }
         if ((v->flags & (KIRA_PVM_FLAG_SHARED | KIRA_PVM_FLAG_COW)) != 0u) {
+            if (v->shared_bytes > UINT64_MAX - add_commit ||
+                l3->total_shared_bytes > UINT64_MAX - add_commit) {
+                return KIRA_PVM_ERR_OVERFLOW;
+            }
             v->shared_bytes += add_commit;
             l3->total_shared_bytes += add_commit;
         } else if ((v->prot & KIRA_PVM_PROT_WRITE) != 0u) {
+            if (v->private_dirty_bytes > UINT64_MAX - add_commit ||
+                l3->total_private_dirty_bytes > UINT64_MAX - add_commit) {
+                return KIRA_PVM_ERR_OVERFLOW;
+            }
             v->private_dirty_bytes += add_commit;
             l3->total_private_dirty_bytes += add_commit;
         }
+        v->committed_bytes += add_commit;
+        l3->total_committed_bytes += add_commit;
         if (v->committed_bytes == v->size) {
             v->flags = (v->flags & ~KIRA_L3_PVM_FLAG_RESERVE) | KIRA_L3_PVM_FLAG_COMMIT;
         }
@@ -889,6 +914,10 @@ static kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
 
     if ((v->flags & KIRA_PVM_FLAG_COW) != 0u && (v->prot & KIRA_PVM_PROT_WRITE) != 0u) {
         uint64_t newly_priv = (fault_bytes > v->shared_bytes) ? v->shared_bytes : fault_bytes;
+        if (v->private_dirty_bytes > UINT64_MAX - newly_priv ||
+            l3->total_private_dirty_bytes > UINT64_MAX - newly_priv) {
+            return KIRA_PVM_ERR_OVERFLOW;
+        }
         v->shared_bytes -= newly_priv;
         v->private_dirty_bytes += newly_priv;
         l3->total_shared_bytes = (l3->total_shared_bytes >= newly_priv)

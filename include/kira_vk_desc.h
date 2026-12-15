@@ -22,6 +22,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -155,6 +157,8 @@ typedef struct {
     uint32_t                pool_epoch;
     kira_vkdesc_set_slot_t *slots;
     uint32_t               *free_stack;
+    kira_huge_buf_t         slots_buf;
+    kira_huge_buf_t         free_stack_buf;
     uint32_t                free_top;
     bool                    initialized;
 } kira_vkdesc_pool_t;
@@ -195,6 +199,8 @@ typedef struct {
     uint64_t                     stale_checks;
     kira_vkdesc_bindless_slot_t *slots;
     uint16_t                    *free_stack;
+    kira_huge_buf_t              slots_buf;
+    kira_huge_buf_t              free_stack_buf;
     uint32_t                     free_top;
     bool                         initialized;
 } kira_vkdesc_bindless_table_t;

@@ -926,7 +926,7 @@ int kira_cgroup_format_summary(const kira_cgroup_info_t *info,
 }
 
 /* =========================================================================
- * Z4 KiraAppFreeze
+ * KiraAppFreeze
  * ========================================================================= */
 
 /*
@@ -963,6 +963,13 @@ static uint64_t monotonic_now_ms(void) {
     return ((uint64_t)ts.tv_sec * 1000ULL) + ((uint64_t)ts.tv_nsec / 1000000ULL);
 }
 
+/*
+ * Contract: read_cgroup_frozen_state
+ *   requires:   ev_fd >= 0, frozen_out != NULL.
+ *   ensures:    reads cgroup.events from offset 0 and parses "frozen <0|1>" into *frozen_out; returns 0 or -1.
+ *   terminates: always (bounded by 511-byte read and line scan).
+ *   effects:    seeks/reads ev_fd and writes *frozen_out on 0.
+ */
 static int read_cgroup_frozen_state(int ev_fd, int *frozen_out) {
     if (ev_fd < 0 || !frozen_out) {
         return -1;

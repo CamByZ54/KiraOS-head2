@@ -378,17 +378,27 @@ int kira_scene_sample_proc_rss_kb(int32_t pid, uint64_t *out_rss_kb) {
     buf[total] = '\0';
 
     /* /proc/<pid>/statm format: "<size_pages> <resident_pages> ..." */
+    if (buf[0] < '0' || buf[0] > '9') {
+        return -EPROTO;
+    }
     char *end1 = NULL;
     errno = 0;
     (void)strtoull(buf, &end1, 10);
     if (errno != 0 || end1 == buf || (*end1 != ' ' && *end1 != '\t')) {
         return -EPROTO;
     }
+    const char *p2 = end1;
+    while (*p2 == ' ' || *p2 == '\t') {
+        p2++;
+    }
+    if (*p2 < '0' || *p2 > '9') {
+        return -EPROTO;
+    }
 
     char *end2 = NULL;
     errno = 0;
-    unsigned long long resident_pages = strtoull(end1, &end2, 10);
-    if (errno != 0 || end2 == end1) {
+    unsigned long long resident_pages = strtoull(p2, &end2, 10);
+    if (errno != 0 || end2 == p2) {
         return -EPROTO;
     }
 
@@ -427,6 +437,13 @@ int kira_scene_refresh_rss(kira_scene_table_t *tbl, uint32_t scene_id) {
     return 0;
 }
 
+/*
+ * Contract: is_valid_cgroup_dir
+ *   requires:   none.
+ *   ensures:    returns true iff cgroup_dir is non-empty, free of '..', '\\', and control bytes.
+ *   terminates: O(min(strlen(cgroup_dir), 256))
+ *   effects:    none (pure)
+ */
 static bool is_valid_cgroup_dir(const char *cgroup_dir) {
     if (cgroup_dir == NULL || cgroup_dir[0] == '\0') {
         return false;
@@ -434,9 +451,9 @@ static bool is_valid_cgroup_dir(const char *cgroup_dir) {
     if (strstr(cgroup_dir, "..") != NULL) {
         return false;
     }
-    for (size_t i = 0U; cgroup_dir[i] != '\0'; ++i) {
+    for (size_t i = 0U; i < 256U && cgroup_dir[i] != '\0'; ++i) {
         unsigned char c = (unsigned char)cgroup_dir[i];
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == (unsigned char)'\\') {
             return false;
         }
     }
@@ -450,7 +467,8 @@ int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze) {
     if (freeze != 0 && freeze != 1) {
         return -EINVAL;
     }
-    if (strlen(cgroup_dir) + sizeof("/cgroup.freeze") > 256U) {
+    size_t dir_len = strnlen(cgroup_dir, 256U);
+    if (dir_len > 256U - sizeof("/cgroup.freeze")) {
         return -ENAMETOOLONG;
     }
 

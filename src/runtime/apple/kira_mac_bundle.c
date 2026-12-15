@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_mac_bundle.h"
+#include "kira_hugepage.h"
 
 /*
  * Contract: kira_mac_bundle_module
@@ -163,7 +164,7 @@ static void mb_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 #endif
 
 #define KIRA_CODE_RESOURCES_MIN_BYTES  32u
-#define KIRA_CODE_RESOURCES_MAX_BYTES  (1024u * 1024u)
+#define KIRA_CODE_RESOURCES_MAX_BYTES  (16u * 1024u * 1024u)
 
 #define KIRA_BUNDLE_PATH_MAX           4096u
 #define KIRA_BUNDLE_COMPONENT_MAX      255u
@@ -181,8 +182,8 @@ static void mb_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 
 #define KIRA_LC_CODE_SIGNATURE         0x0000001Du
 #define KIRA_MACHO_MAX_LOAD_CMDS       4096u
-#define KIRA_CS_MAX_SUPERBLOB_BYTES    (4u * 1024u * 1024u)
-#define KIRA_CS_MAX_CD_BYTES           (512u * 1024u)
+#define KIRA_CS_MAX_SUPERBLOB_BYTES    (64u * 1024u * 1024u)
+#define KIRA_CS_MAX_CD_BYTES           (16u * 1024u * 1024u)
 #define KIRA_CS_MAX_SPECIAL_SLOTS      64u
 #define KIRA_CS_CD_HDR_MIN_BYTES       44u
 
@@ -250,7 +251,18 @@ static bool is_all_zero_32(const uint8_t buf[32]) {
 
 /* ---------------- Path & FD confinement helpers ---------------- */
 
+/*
+ * Contract: validate_bundle_path
+ *   requires:   p != NULL.
+ *   ensures:    rejects empty paths, control chars, '\\', '..' traversal, >255B components,
+ *               and paths whose derived Contents subpaths exceed KIRA_BUNDLE_PATH_MAX.
+ *   terminates: O(min(strlen(p), KIRA_BUNDLE_PATH_MAX))
+ *   effects:    writes *out_len (if non-NULL).
+ */
 static int validate_bundle_path(const char *p, size_t *out_len) {
+    if (p == NULL) {
+        return KIRA_BUNDLE_ERR_INVAL;
+    }
     size_t len = 0u;
     const char *s = p;
     while (*s != '\0') {
@@ -397,6 +409,13 @@ static bool pread_exact_fd(int fd, uint8_t *buf, size_t len, uint64_t offset) {
     return true;
 }
 
+/*
+ * Contract: validate_exec_macho_header
+ *   requires:   exec_fd >= 0.
+ *   ensures:    validates Thin Mach-O magic or Fat Mach-O arch table bounds & non-overlap.
+ *   terminates: bounded by nfat_arch <= KIRA_MACHO_FAT_MAX_ARCHS.
+ *   effects:    preads exec_fd.
+ */
 static bool validate_exec_macho_header(int exec_fd, uint64_t exec_size) {
     if (exec_size < 4u) {
         return false;
@@ -488,31 +507,40 @@ static bool fd_has_quarantine_xattr(int fd) {
     return false;
 }
 
-static int read_fd_all(int fd, size_t expected_size, uint8_t **buf_out) {
-    if (expected_size == 0u || expected_size > KIRA_PLIST_MAX_BYTES || buf_out == NULL) {
+/*
+ * Contract: read_fd_all
+ *   requires:   fd >= 0, 0 < expected_size <= KIRA_PLIST_MAX_BYTES, hbuf_out != NULL.
+ *   ensures:    reads exact expected_size bytes into *hbuf_out (2 MiB MADV_HUGEPAGE when >= 2 MiB)
+ *               and rejects TOCTOU file growth.
+ *   terminates: O(expected_size)
+ *   effects:    reads fd; allocates *hbuf_out.
+ */
+static int read_fd_all(int fd, size_t expected_size, kira_huge_buf_t *hbuf_out) {
+    if (fd < 0 || expected_size == 0u || expected_size > KIRA_PLIST_MAX_BYTES || hbuf_out == NULL) {
         return KIRA_BUNDLE_ERR_INVAL;
     }
-    uint8_t *buf = (uint8_t *)malloc(expected_size);
-    if (buf == NULL) {
+    kira_huge_buf_t hbuf;
+    if (!kira_huge_alloc(expected_size, false, &hbuf)) {
         return KIRA_BUNDLE_ERR_OVERFLOW;
     }
+    uint8_t *buf = (uint8_t *)hbuf.ptr;
     size_t got = 0u;
     while (got < expected_size) {
         ssize_t n = read(fd, buf + got, expected_size - got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            free(buf);
+            kira_huge_free(&hbuf);
             return KIRA_BUNDLE_ERR_INVAL;
         }
         if (n == 0) break;
         if ((size_t)n > expected_size - got) {
-            free(buf);
+            kira_huge_free(&hbuf);
             return KIRA_BUNDLE_ERR_OVERFLOW;
         }
         got += (size_t)n;
     }
     if (got != expected_size) {
-        free(buf);
+        kira_huge_free(&hbuf);
         return KIRA_BUNDLE_ERR_FORMAT;
     }
     /* Detect TOCTOU file growth past the bounded stat size */
@@ -521,28 +549,39 @@ static int read_fd_all(int fd, size_t expected_size, uint8_t **buf_out) {
         ssize_t tail = read(fd, &extra, 1u);
         if (tail < 0) {
             if (errno == EINTR) continue;
-            free(buf);
+            kira_huge_free(&hbuf);
             return KIRA_BUNDLE_ERR_INVAL;
         }
         if (tail > 0) {
-            free(buf);
+            kira_huge_free(&hbuf);
             return KIRA_BUNDLE_ERR_OVERFLOW;
         }
         break;
     }
-    *buf_out = buf;
+    *hbuf_out = hbuf;
     return KIRA_BUNDLE_OK;
 }
 
 /* Validate Contents/_CodeSignature/CodeResources as a bounded XML plist
  * containing Apple seal dictionary markers, returning the pinned buffer for
  * CDHash special-slot (-3) verification without re-reading. */
-static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len_out) {
-    if (buf_out != NULL) {
-        *buf_out = NULL;
+/*
+ * Contract: validate_code_resources_fd
+ *   requires:   cr_fd >= 0.
+ *   ensures:    reads bounded CodeResources XML plist, verifies Apple seal dict keys,
+ *               and returns pinned buffer in *hbuf_out (2 MiB MADV_HUGEPAGE when >= 2 MiB).
+ *   terminates: O(file_size) bounded by KIRA_CODE_RESOURCES_MAX_BYTES.
+ *   effects:    reads cr_fd; allocates *hbuf_out (if non-NULL).
+ */
+static bool validate_code_resources_fd(int cr_fd, kira_huge_buf_t *hbuf_out, size_t *len_out) {
+    if (hbuf_out != NULL) {
+        memset(hbuf_out, 0, sizeof(*hbuf_out));
     }
     if (len_out != NULL) {
         *len_out = 0u;
+    }
+    if (cr_fd < 0) {
+        return false;
     }
 
     struct stat cs_st;
@@ -562,27 +601,28 @@ static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len
     if (!checked_add_size(sz, 1u, &alloc_sz)) {
         return false;
     }
-    char *text = (char *)malloc(alloc_sz);
-    if (text == NULL) {
+    kira_huge_buf_t hbuf;
+    if (!kira_huge_alloc(alloc_sz, false, &hbuf)) {
         return false;
     }
+    char *text = (char *)hbuf.ptr;
     size_t got = 0u;
     while (got < sz) {
         ssize_t n = read(cr_fd, text + got, sz - got);
         if (n < 0) {
             if (errno == EINTR) continue;
-            free(text);
+            kira_huge_free(&hbuf);
             return false;
         }
         if (n == 0) break;
         if ((size_t)n > sz - got) {
-            free(text);
+            kira_huge_free(&hbuf);
             return false;
         }
         got += (size_t)n;
     }
     if (got != sz) {
-        free(text);
+        kira_huge_free(&hbuf);
         return false;
     }
     /* Reject TOCTOU file growth past the bounded stat size */
@@ -591,11 +631,11 @@ static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len
         ssize_t tail = read(cr_fd, &extra, 1u);
         if (tail < 0) {
             if (errno == EINTR) continue;
-            free(text);
+            kira_huge_free(&hbuf);
             return false;
         }
         if (tail > 0) {
-            free(text);
+            kira_huge_free(&hbuf);
             return false;
         }
         break;
@@ -604,7 +644,7 @@ static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len
 
     /* Reject embedded NUL and illegal XML control bytes */
     if (has_illegal_xml_bytes((const uint8_t *)text, sz)) {
-        free(text);
+        kira_huge_free(&hbuf);
         return false;
     }
 
@@ -612,7 +652,7 @@ static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len
     kira_plist_info_t cr_plist;
     if (kira_plist_parse_buf((const uint8_t *)text, sz, &cr_plist) != KIRA_PLIST_OK ||
         cr_plist.is_binary) {
-        free(text);
+        kira_huge_free(&hbuf);
         return false;
     }
 
@@ -633,21 +673,28 @@ static bool validate_code_resources_fd(int cr_fd, uint8_t **buf_out, size_t *len
     }
 
     if (!valid) {
-        free(text);
+        kira_huge_free(&hbuf);
         return false;
     }
 
-    if (buf_out != NULL && len_out != NULL) {
-        *buf_out = (uint8_t *)text;
+    if (hbuf_out != NULL && len_out != NULL) {
+        *hbuf_out = hbuf;
         *len_out = sz;
     } else {
-        free(text);
+        kira_huge_free(&hbuf);
     }
     return true;
 }
 
 /* ---------------- FD-Pinned Mach-O CDHash, fs-verity & CoW Clone ---------------- */
 
+/*
+ * Contract: resolve_macho_slice
+ *   requires:   exec_fd >= 0, slice_off_out != NULL, slice_size_out != NULL.
+ *   ensures:    resolves Thin Mach-O or first Fat Mach-O slice with bounds & overlap checks.
+ *   terminates: bounded by KIRA_MACHO_FAT_MAX_ARCHS.
+ *   effects:    preads exec_fd; writes *slice_off_out and *slice_size_out.
+ */
 static int resolve_macho_slice(int exec_fd, uint64_t exec_size,
                                uint64_t *slice_off_out, uint64_t *slice_size_out) {
     if (exec_size < 4u) {
@@ -773,6 +820,7 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
     }
 
     uint8_t hdr[32];
+    memset(hdr, 0, sizeof(hdr));
     if (slice_size < 28u || !pread_exact_fd(exec_fd, hdr, 28u, slice_off)) {
         return KIRA_BUNDLE_ERR_FORMAT;
     }
@@ -979,12 +1027,13 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
         return KIRA_BUNDLE_ERR_OVERFLOW;
     }
 
-    uint8_t *cd_buf = (uint8_t *)malloc((size_t)cd_length);
-    if (cd_buf == NULL) {
+    kira_huge_buf_t cd_hbuf;
+    if (!kira_huge_alloc((size_t)cd_length, false, &cd_hbuf)) {
         return KIRA_BUNDLE_ERR_OVERFLOW;
     }
+    uint8_t *cd_buf = (uint8_t *)cd_hbuf.ptr;
     if (!pread_exact_fd(exec_fd, cd_buf, (size_t)cd_length, cd_file_off)) {
-        free(cd_buf);
+        kira_huge_free(&cd_hbuf);
         return KIRA_BUNDLE_ERR_FORMAT;
     }
 
@@ -995,17 +1044,17 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
         uint64_t chunk = (remain < page_bytes) ? remain : page_bytes;
         uint64_t abs_page_off = 0u;
         if (!checked_add_u64(slice_off, rel_page_off, &abs_page_off)) {
-            free(cd_buf);
+            kira_huge_free(&cd_hbuf);
             return KIRA_BUNDLE_ERR_OVERFLOW;
         }
         uint8_t page_digest[KIRA_SHA256_DIGEST_SIZE];
         if (!sha256_fd_range(exec_fd, abs_page_off, chunk, page_digest)) {
-            free(cd_buf);
+            kira_huge_free(&cd_hbuf);
             return KIRA_BUNDLE_ERR_FORMAT;
         }
         const uint8_t *expected_slot = cd_buf + (size_t)cd_hash_offset + (size_t)slot * 32u;
         if (mb_ct_memcmp(page_digest, expected_slot, 32u) != 0) {
-            free(cd_buf);
+            kira_huge_free(&cd_hbuf);
             return KIRA_BUNDLE_ERR_FORMAT;
         }
     }
@@ -1016,7 +1065,7 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
     mb_sha256(plist_buf, plist_len, plist_digest);
     if (is_all_zero_32(slot_plist) ||
         mb_ct_memcmp(plist_digest, slot_plist, 32u) != 0) {
-        free(cd_buf);
+        kira_huge_free(&cd_hbuf);
         return KIRA_BUNDLE_ERR_FORMAT;
     }
 
@@ -1026,14 +1075,14 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
     mb_sha256(cr_buf, cr_len, cr_digest);
     if (is_all_zero_32(slot_cr) ||
         mb_ct_memcmp(cr_digest, slot_cr, 32u) != 0) {
-        free(cd_buf);
+        kira_huge_free(&cd_hbuf);
         return KIRA_BUNDLE_ERR_FORMAT;
     }
 
     /* Compute final SHA-256 CDHash over the verified CodeDirectory blob */
     uint8_t computed_cdhash[KIRA_SHA256_DIGEST_SIZE];
     mb_sha256(cd_buf, (size_t)cd_length, computed_cdhash);
-    free(cd_buf);
+    kira_huge_free(&cd_hbuf);
 
     /* Post-hash TOCTOU inode and size cross-check on pinned exec_fd */
     struct stat st_after;
@@ -1241,8 +1290,9 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
     int plist_fd    = -1;
     int macos_fd    = -1;
     int exec_fd     = -1;
+    kira_huge_buf_t plist_hbuf = { NULL, 0u, false };
+    kira_huge_buf_t cr_hbuf    = { NULL, 0u, false };
     uint8_t *plist_buf = NULL;
-    uint8_t *cr_buf    = NULL;
     size_t   cr_len    = 0u;
     bool cs_quarantined = false;
     int rc = KIRA_BUNDLE_OK;
@@ -1270,10 +1320,11 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
     }
 
     size_t plist_size = (size_t)st.st_size;
-    rc = read_fd_all(plist_fd, plist_size, &plist_buf);
+    rc = read_fd_all(plist_fd, plist_size, &plist_hbuf);
     if (rc != KIRA_BUNDLE_OK) {
         goto cleanup;
     }
+    plist_buf = (uint8_t *)plist_hbuf.ptr;
 
     /* Reject embedded NUL and illegal control bytes in XML Info.plist */
     bool is_bplist = (plist_size >= 8u && memcmp(plist_buf, "bplist00", 8u) == 0);
@@ -1369,11 +1420,11 @@ int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
             if (fd_has_quarantine_xattr(cr_fd)) {
                 cs_quarantined = true;
             }
-            if (validate_code_resources_fd(cr_fd, &cr_buf, &cr_len)) {
+            if (validate_code_resources_fd(cr_fd, &cr_hbuf, &cr_len)) {
                 int cd_rc = kira_mac_bundle_verify_cdhash_fd(
                     exec_fd, out->exec_size,
                     plist_buf, plist_size,
-                    cr_buf, cr_len,
+                    (const uint8_t *)cr_hbuf.ptr, cr_len,
                     out->cdhash, &out->code_resources_sealed);
                 out->has_valid_cdhash = (cd_rc == KIRA_BUNDLE_OK);
                 if (out->has_valid_cdhash && out->code_resources_sealed) {
@@ -1409,8 +1460,8 @@ cleanup:
         memset(out, 0, sizeof(*out));
         out->gk_decision = KIRA_GK_DENY;
     }
-    free(cr_buf);
-    free(plist_buf);
+    kira_huge_free(&cr_hbuf);
+    kira_huge_free(&plist_hbuf);
     if (exec_fd >= 0) close(exec_fd);
     if (macos_fd >= 0) close(macos_fd);
     if (plist_fd >= 0) close(plist_fd);
@@ -1976,6 +2027,13 @@ int kira_mac_bundle_validate_executable_name(const char *exec_name) {
     }
     return (len == 1u && exec_name[0] == '.') ? KIRA_BUNDLE_ERR_TRAVERSAL : KIRA_BUNDLE_OK;
 }
+/*
+ * Contract: macho_inspect_slice
+ *   requires:   s != NULL, cpu_out != NULL, has_cs != NULL.
+ *   ensures:    validates Mach-O header, load-command bounds, and LC_CODE_SIGNATURE bounds.
+ *   terminates: bounded by ncmds <= KIRA_MACHO_MAX_LOAD_CMDS.
+ *   effects:    writes *cpu_out and *has_cs.
+ */
 static int macho_inspect_slice(const uint8_t *s, uint64_t sz, uint32_t *cpu_out, bool *has_cs) {
     if (sz < 28u) return KIRA_BUNDLE_ERR_FORMAT;
     uint32_t m = be32(s);
@@ -2014,12 +2072,19 @@ int kira_mac_bundle_select_macho_slice(const uint8_t *buf, size_t buf_len, uint3
         uint32_t nfat = read_u32_e(buf + 4, be); uint64_t esz = f64 ? 32u : 20u, tend = 0u;
         if (nfat == 0u || nfat > KIRA_MACHO_FAT_MAX_ARCHS || !checked_add_u64(8u, (uint64_t)nfat * esz, &tend) || tend > buf_len)
             return KIRA_BUNDLE_ERR_OVERFLOW;
+        uint64_t starts[KIRA_MACHO_FAT_MAX_ARCHS];
+        uint64_t ends[KIRA_MACHO_FAT_MAX_ARCHS];
         for (uint32_t i = 0u; i < nfat; i++) {
             const uint8_t *e = buf + 8u + (size_t)i * (size_t)esz;
             uint32_t cpu = read_u32_e(e, be); uint64_t end = 0u;
             uint64_t off = f64 ? read_u64_e(e + 8, be) : (uint64_t)read_u32_e(e + 8, be);
             uint64_t sz  = f64 ? read_u64_e(e + 16, be) : (uint64_t)read_u32_e(e + 12, be);
             if (off < tend || sz < 28u || !checked_add_u64(off, sz, &end) || end > buf_len) return KIRA_BUNDLE_ERR_OVERFLOW;
+            for (uint32_t j = 0u; j < i; j++) {
+                if (off < ends[j] && starts[j] < end) return KIRA_BUNDLE_ERR_FORMAT;
+            }
+            starts[i] = off;
+            ends[i] = end;
             if (cpu == pref || (!found && cpu == alt)) {
                 if (macho_inspect_slice(buf + off, sz, &scpu, &has_cs) != KIRA_BUNDLE_OK || scpu != cpu) return KIRA_BUNDLE_ERR_FORMAT;
                 *out = (kira_mac_macho_slice_t){ cpu, off, sz, has_cs }; found = true;

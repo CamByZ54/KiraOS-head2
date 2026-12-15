@@ -91,6 +91,14 @@ static bool kira_axml_validate_package_name(const char *pkg) {
  * Chunk header reader
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_axml_read_chunk_header
+ *   requires:   buf != NULL, out_hdr != NULL.
+ *   ensures:    validates offset <= len, >= 8-byte header, header_size >= 8,
+ *               size >= header_size, and size <= len - offset.
+ *   terminates: O(1).
+ *   effects:    writes *out_hdr on KIRA_AXML_OK.
+ */
 int kira_axml_read_chunk_header(const uint8_t *buf, size_t len, size_t offset,
                                 kira_axml_chunk_header_t *out_hdr) {
     if (!buf || !out_hdr) {
@@ -282,6 +290,14 @@ static int kira_axml_decode_pool_utf16(const uint8_t *data, size_t avail,
     return KIRA_AXML_OK;
 }
 
+/*
+ * Contract: kira_axml_parse_string_pool
+ *   requires:   chunk != NULL, out_pool != NULL.
+ *   ensures:    validates RES_STRING_POOL_TYPE header, offset tables, and decodes
+ *               UTF-8/UTF-16LE strings <= KIRA_AXML_MAX_STRINGS without embedded NULs.
+ *   terminates: bounded by string_count <= KIRA_AXML_MAX_STRINGS and chunk_len.
+ *   effects:    allocates out_pool->strings and writes *out_pool.
+ */
 int kira_axml_parse_string_pool(const uint8_t *chunk, size_t chunk_len,
                                 kira_axml_string_pool_t *out_pool) {
     if (!chunk || !out_pool) {
@@ -581,6 +597,14 @@ static int kira_axml_handle_start_element(const uint8_t *chunk,
  * Full AXML Manifest Parser
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_axml_parse_manifest
+ *   requires:   buf != NULL, out_manifest != NULL.
+ *   ensures:    validates RES_XML_TYPE container, StringPool, ResourceMap, and manifest
+ *               elements/attributes with strict chunk bounds; zeroes *out_manifest on error.
+ *   terminates: bounded by root chunk size.
+ *   effects:    writes *out_manifest.
+ */
 int kira_axml_parse_manifest(const uint8_t *buf, size_t len,
                              kira_axml_manifest_t *out_manifest) {
     if (!buf || !out_manifest) {
@@ -930,6 +954,14 @@ static void kira_axml_emit_end_elem(kira_axml_buf_t *b, uint32_t line,
     kira_axml_buf_push_i32(b, name);
 }
 
+/*
+ * Contract: kira_axml_build_synthetic
+ *   requires:   spec != NULL, out_len != NULL.
+ *   ensures:    encodes valid RES_XML_TYPE AXML buffer with 32-bit size guard and writes
+ *               required size to *out_len.
+ *   terminates: bounded by spec->permission_count <= KIRA_AXML_MAX_PERMISSIONS.
+ *   effects:    writes *out_len and out_buf[0..*out_len-1] when capacity suffices.
+ */
 int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
                               bool use_utf8_pool,
                               uint8_t *out_buf, size_t out_cap,
@@ -1125,6 +1157,8 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
     int rc = KIRA_AXML_OK;
     if (str_data.oom || out.oom) {
         rc = KIRA_AXML_ERR_NOMEM;
+    } else if (out.len > UINT32_MAX || str_data.len > UINT32_MAX - (KIRA_AXML_STRING_POOL_HDR_SZ + st.count * 4U)) {
+        rc = KIRA_AXML_ERR_BOUNDS;
     } else {
         /* Patch total size in root RES_XML_TYPE chunk header */
         kira_axml_wr_u32(out.data + 4, (uint32_t)out.len);

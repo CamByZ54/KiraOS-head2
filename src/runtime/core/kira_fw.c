@@ -21,6 +21,13 @@ static uint32_t fw_hash_str(const char *s) {
     return h;
 }
 
+/*
+ * Contract: fw_is_global_id
+ *   requires:   app_id == NULL or NUL-terminated string.
+ *   ensures:    returns true iff app_id equals "*".
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool fw_is_global_id(const char *app_id) {
     return app_id != NULL && app_id[0] == '*' && app_id[1] == '\0';
 }
@@ -60,6 +67,13 @@ static bool fw_valid_default_action(kira_fw_action_t action) {
     return action == KIRA_FW_ACTION_ALLOW || action == KIRA_FW_ACTION_DENY;
 }
 
+/*
+ * Contract: fw_valid_rule_spec
+ *   requires:   spec == NULL or readable kira_fw_rule_spec_t.
+ *   ensures:    returns true iff direction, proto, action, CIDR prefix (<= 32), and port range are valid.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool fw_valid_rule_spec(const kira_fw_rule_spec_t *spec) {
     if (spec == NULL) {
         return false;
@@ -804,6 +818,12 @@ static inline bool fw_rule_matches(const kira_fw_rule_t *r,
 static void fw_append_log(kira_fw_engine_t *eng,
                           const kira_fw_packet_t *pkt,
                           const kira_fw_rule_t *r) {
+    if (eng->log_head >= KIRA_FW_LOG_CAP) {
+        eng->log_head %= KIRA_FW_LOG_CAP;
+    }
+    if (eng->log_count > KIRA_FW_LOG_CAP) {
+        eng->log_count = KIRA_FW_LOG_CAP;
+    }
     size_t slot_idx;
     if (eng->log_count < KIRA_FW_LOG_CAP) {
         slot_idx = (eng->log_head + eng->log_count) % KIRA_FW_LOG_CAP;

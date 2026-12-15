@@ -117,7 +117,7 @@ int kira_mesh_icb_lower_batch(const kira_icb_cmd_t *in_cmds,
 /*
  * Contract: kira_mesh_icb_stream_digest
  *   requires:   cmds != NULL or count == 0.
- *   ensures:    returns deterministic 64-bit FNV-1a digest over cmds[0..count-1] (0 if cmds == NULL).
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over cmds[0..count-1] (FNV-1a offset basis if cmds == NULL or count == 0).
  *   terminates: O(count)
  *   effects:    none (pure)
  */

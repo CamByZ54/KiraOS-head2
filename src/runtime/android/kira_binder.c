@@ -446,7 +446,7 @@ kira_binder_status_t kira_binder_parcel_read_string16(kira_binder_parcel_t *p,
         utf8_len += cp_to_utf8(cp, tmp);
     }
 
-    if (utf8_len + 1U > out_cap) {
+    if (utf8_len >= out_cap) {
         return KIRA_BINDER_ERR_OVERFLOW;
     }
 
@@ -624,7 +624,8 @@ kira_binder_status_t kira_binder_txn_encode(const kira_binder_txn_t *txn,
         return KIRA_BINDER_ERR_INVAL;
     }
     size_t data_size = txn->payload.size;
-    if ((data_size & 3U) != 0U || data_size > KIRA_BINDER_MAX_BYTES_LEN) {
+    if (data_size > txn->payload.cap ||
+        (data_size & 3U) != 0U || data_size > KIRA_BINDER_MAX_BYTES_LEN) {
         return KIRA_BINDER_ERR_MALFORMED;
     }
     if (data_size > 0U && !txn->payload.data) {
@@ -786,7 +787,9 @@ kira_binder_status_t kira_binder_sm_remove(kira_binder_sm_t *sm, const char *nam
         return KIRA_BINDER_ERR_NOT_FOUND;
     }
     memset(&sm->entries[idx], 0, sizeof(sm->entries[idx]));
-    sm->count--;
+    if (sm->count > 0U) {
+        sm->count--;
+    }
     return KIRA_BINDER_OK;
 }
 

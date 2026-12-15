@@ -617,12 +617,14 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
                 do {
                     probe = read(fd, &extra, 1u);
                 } while (probe < 0 && errno == EINTR);
-                kira_huge_free(&hbuf);
-                close(fd);
                 if (probe < 0) {
+                    kira_huge_free(&hbuf);
+                    close(fd);
                     return KIRA_ELFDYN_ERR_IO;
                 }
                 if (probe > 0) {
+                    kira_huge_free(&hbuf);
+                    close(fd);
                     return KIRA_ELFDYN_ERR_TOO_LARGE;
                 }
                 break;

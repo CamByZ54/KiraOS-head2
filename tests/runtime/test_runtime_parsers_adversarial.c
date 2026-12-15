@@ -5,7 +5,7 @@
  * Mach-O 64 / Fat (src/runtime/apple/kira_macho.c), and Android DEX
  * (src/runtime/android/kira_dex.c) against:
  *   1. Targeted deterministic adversarial edge cases:
- *      - Truncated headers (0 bytes through header_size - 1)
+ *      - Truncated headers (0 bytes through header_size - 1, Thin64 & Fat64)
  *      - UINT64_MAX / UINT32_MAX / INT32_MAX offset and size overflows
  *      - Overlapping and RWE (W+X) segments / sections / fat slices
  *      - Invalid section, program header, load command, and fat arch counts
@@ -30,17 +30,19 @@
 
 #define FUZZ_ITERS_PER_PARSER 1500U
 #define FUZZ_MAX_BUF_LEN      2048U
+#define ADV_RNG_SEED          0x9E3779B97F4A7C15ULL
 
 /* Static output structs keep harness stack frames well below 64 KiB */
 static kira_elf_info_t       g_elf_info;
 static kira_elf_16k_report_t g_elf_16k;
 static kira_pe_info_t        g_pe_info;
 static kira_pe_security_t    g_pe_sec;
-static kira_macho_image_t    g_macho_img;
+static kira_macho_fat_index_t g_macho_idx;
+static kira_macho_slice_t     g_macho_slice;
 static kira_macho_security_t g_macho_sec;
 static kira_dex_info_t       g_dex_info;
 
-static uint64_t g_rng_state = 0x9E3779B97F4A7C15ULL;
+static uint64_t g_rng_state = ADV_RNG_SEED;
 static uint64_t g_targeted_checks = 0U;
 static uint64_t g_fuzz_total_runs = 0U;
 static uint64_t g_fuzz_accepted = 0U;
@@ -428,7 +430,7 @@ static void test_targeted_pe32plus(void) {
     kira_pe_get_security(&g_pe_info, &g_pe_sec);
     CHECK(!g_pe_sec.nx_compat && g_pe_sec.has_wx_section);
 
-    /* 4. Invalid section count & data directory count */
+    /* 4. Invalid section count, SizeOfOptionalHeader & data directory count */
     memcpy(buf, seed, seed_len);
     wr_le16(buf + 0x80U + 4U + 2U, KIRA_PE_MAX_SECTIONS + 1U);
     CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_ERR_SECTIONS);
@@ -438,6 +440,10 @@ static void test_targeted_pe32plus(void) {
     CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_ERR_SECTIONS);
 
     memcpy(buf, seed, seed_len);
+    wr_le16(buf + 0x80U + 4U + 16U, 0xFFFFU);
+    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) < 0);
+
+    memcpy(buf, seed, seed_len);
     wr_le32(buf + 0x80U + 24U + 108U, 0xFFFFFFFFU);
     CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_ERR_OPT_HEADER);
 }
@@ -445,57 +451,76 @@ static void test_targeted_pe32plus(void) {
 static void test_targeted_macho64(void) {
     uint8_t seed[512];
     size_t seed_len = build_seed_macho64(seed, sizeof(seed));
-    CHECK(kira_macho_parse(seed, seed_len, &g_macho_img) == KIRA_MACHO_OK);
-    CHECK(kira_macho_get_security_info(&g_macho_img.slices[0], &g_macho_sec) == KIRA_MACHO_OK);
+    CHECK(kira_macho_parse(seed, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_OK);
+    CHECK(kira_macho_get_security_info(&g_macho_slice, &g_macho_sec) == KIRA_MACHO_OK);
     CHECK(g_macho_sec.has_pie && !g_macho_sec.has_wx_segment && !g_macho_sec.allows_stack_exec);
+    CHECK(kira_macho_verify_truss_wx(&g_macho_slice) == KIRA_MACHO_OK);
 
-    /* 1. Truncated headers (0..31 bytes) */
+    /* 1. Truncated headers (0..31 bytes for Thin64, 0..7 bytes for Fat32/Fat64) */
     for (size_t t = 0U; t < KIRA_MACHO_HEADER64_SIZE; t++) {
         uint8_t *tmp = (uint8_t *)malloc(t > 0U ? t : 1U);
         CHECK(tmp != NULL);
         if (t > 0U) {
             memcpy(tmp, seed, t);
         }
-        int rc = kira_macho_parse(tmp, t, &g_macho_img);
+        int rc = kira_macho_parse(tmp, t, &g_macho_idx, &g_macho_slice);
         CHECK(rc == KIRA_MACHO_ERR_TRUNCATED);
         free(tmp);
     }
 
-    /* 2. UINT64_MAX vmaddr/vmsize/fileoff/entryoff overflows */
+    uint8_t fat_hdr[8];
+    wr_be32(fat_hdr, KIRA_MACHO_FAT_MAGIC_64);
+    wr_be32(fat_hdr + 4U, 1U);
+    for (size_t t = 0U; t < KIRA_MACHO_FAT_HEADER_SIZE; t++) {
+        uint8_t *tmp = (uint8_t *)malloc(t > 0U ? t : 1U);
+        CHECK(tmp != NULL);
+        if (t > 0U) {
+            memcpy(tmp, fat_hdr, t);
+        }
+        CHECK(kira_macho_parse(tmp, t, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_TRUNCATED);
+        free(tmp);
+    }
+
+    /* 2. UINT64_MAX vmaddr/vmsize/fileoff/entryoff & sizeofcmds overflows */
     uint8_t buf[512];
     uint8_t *lc0 = buf + KIRA_MACHO_HEADER64_SIZE;
 
     memcpy(buf, seed, seed_len);
     wr_le64(lc0 + 24, UINT64_MAX - 8ULL);
     wr_le64(lc0 + 32, 64ULL);
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_ERR_SEG_BOUNDS);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_SEG_BOUNDS);
 
     memcpy(buf, seed, seed_len);
     wr_le64(lc0 + 40, UINT64_MAX);
     wr_le64(lc0 + 48, 16ULL);
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_ERR_SEG_BOUNDS);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_SEG_BOUNDS);
 
     memcpy(buf, seed, seed_len);
     wr_le64(lc0 + 152U + 8U, UINT64_MAX); /* LC_MAIN entryoff */
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_ERR_MAIN_BOUNDS);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_MAIN_BOUNDS);
+
+    memcpy(buf, seed, seed_len);
+    wr_le32(buf + 20, UINT32_MAX); /* sizeofcmds overflow */
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     /* 3. RWE segment + executable stack flag */
     memcpy(buf, seed, seed_len);
     wr_le32(buf + 24, KIRA_MACHO_MH_ALLOW_STACK_EXECUTION);
     wr_le32(lc0 + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE);
     wr_le32(lc0 + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE);
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_OK);
-    CHECK(g_macho_img.slices[0].has_wx_segment);
-    CHECK(g_macho_img.slices[0].allows_stack_exec);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_OK);
+    CHECK(g_macho_slice.has_wx_segment);
+    CHECK(g_macho_slice.allows_stack_exec);
+    CHECK(kira_macho_verify_truss_wx(&g_macho_slice) == KIRA_MACHO_ERR_WX_VIOLATION);
 
     /* 4. Invalid ncmds, nsects, and Fat64 overlapping / UINT64_MAX slices */
     memcpy(buf, seed, seed_len);
     wr_le32(buf + 16, KIRA_MACHO_MAX_LOAD_CMDS + 1U);
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     memcpy(buf, seed, seed_len);
     wr_le32(lc0 + 64, 0xFFFFFFFFU); /* nsects */
-    CHECK(kira_macho_parse(buf, seed_len, &g_macho_img) == KIRA_MACHO_ERR_SEG_BOUNDS);
+    CHECK(kira_macho_parse(buf, seed_len, &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_SEG_BOUNDS);
 
     /* Fat64 overlapping slices */
     uint8_t fat[1024];
@@ -514,11 +539,11 @@ static void test_targeted_macho64(void) {
     wr_be64(fat + 48, 256ULL);
     wr_be64(fat + 56, 512ULL);
     wr_be32(fat + 64, 12U);
-    CHECK(kira_macho_parse(fat, sizeof(fat), &g_macho_img) == KIRA_MACHO_ERR_FAT_OVERLAP);
+    CHECK(kira_macho_parse(fat, sizeof(fat), &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_FAT_OVERLAP);
 
     /* Fat64 UINT64_MAX offset */
     wr_be64(fat + 48, UINT64_MAX);
-    CHECK(kira_macho_parse(fat, sizeof(fat), &g_macho_img) == KIRA_MACHO_ERR_FAT_BOUNDS);
+    CHECK(kira_macho_parse(fat, sizeof(fat), &g_macho_idx, &g_macho_slice) == KIRA_MACHO_ERR_FAT_BOUNDS);
 }
 
 static void test_targeted_dex(void) {
@@ -556,6 +581,11 @@ static void test_targeted_dex(void) {
     wr_le32(buf + 100, UINT32_MAX); /* class_defs_off */
     wr_le32(buf + 8, kira_dex_adler32(buf + 12, seed_len - 12U));
     CHECK(kira_dex_parse(buf, seed_len, &g_dex_info) == KIRA_DEX_ERR_SECTION_BOUNDS);
+
+    memcpy(buf, seed, seed_len);
+    wr_le32(buf + 36, 0xFFFFFFFFU); /* header_size overflow */
+    wr_le32(buf + 8, kira_dex_adler32(buf + 12, seed_len - 12U));
+    CHECK(kira_dex_parse(buf, seed_len, &g_dex_info) < 0);
 
     /* 3. Invalid ULEB128 (>5 bytes / 32-bit overflow / truncated) */
     const uint8_t uleb_ovf[5] = { 0x80U, 0x80U, 0x80U, 0x80U, 0x10U };
@@ -750,7 +780,7 @@ static void fuzz_macho64(void) {
     wr_le32(seed_fat + 128U + thin_len + 4U, KIRA_MACHO_CPU_TYPE_X86_64);
     wr_le32(seed_fat + 128U + thin_len + 8U, KIRA_MACHO_CPU_SUBTYPE_X86_64_ALL);
 
-    CHECK(kira_macho_parse(seed_fat, sizeof(seed_fat), &g_macho_img) == KIRA_MACHO_OK);
+    CHECK(kira_macho_parse(seed_fat, sizeof(seed_fat), &g_macho_idx, &g_macho_slice) == KIRA_MACHO_OK);
 
     uint8_t work[FUZZ_MAX_BUF_LEN];
     for (uint32_t i = 0U; i < FUZZ_ITERS_PER_PARSER; i++) {
@@ -768,12 +798,20 @@ static void fuzz_macho64(void) {
             memcpy(exact, work, mlen);
         }
 
-        int rc = kira_macho_parse(exact, mlen, &g_macho_img);
+        int rc = kira_macho_parse(exact, mlen, &g_macho_idx, &g_macho_slice);
         if (rc == KIRA_MACHO_OK) {
             g_fuzz_accepted++;
-            CHECK(g_macho_img.slice_count <= KIRA_MACHO_MAX_FAT_ARCHS);
-            for (uint32_t s = 0U; s < g_macho_img.slice_count; s++) {
-                (void)kira_macho_get_security_info(&g_macho_img.slices[s], &g_macho_sec);
+            CHECK(g_macho_idx.slice_count <= KIRA_MACHO_MAX_FAT_ARCHS);
+            (void)kira_macho_get_security_info(&g_macho_slice, &g_macho_sec);
+            (void)kira_macho_verify_truss_wx(&g_macho_slice);
+            for (uint32_t s = 0U; s < g_macho_idx.slice_count; s++) {
+                uint64_t off = g_macho_idx.slices[s].slice_offset;
+                uint64_t sz = g_macho_idx.slices[s].slice_size;
+                if (off <= (uint64_t)mlen && sz <= (uint64_t)mlen - off) {
+                    if (kira_macho_parse_slice(exact + (size_t)off, (size_t)sz, &g_macho_slice) == KIRA_MACHO_OK) {
+                        (void)kira_macho_get_security_info(&g_macho_slice, &g_macho_sec);
+                    }
+                }
             }
         } else {
             g_fuzz_rejected++;
@@ -841,9 +879,11 @@ int main(void) {
     fuzz_macho64();
     fuzz_dex();
 
-    printf("PASS runtime_parsers_adversarial: targeted_checks=%" PRIu64
+    printf("PASS runtime_parsers_adversarial (seed=0x%016" PRIX64 "):"
+           " targeted_checks=%" PRIu64
            " fuzz_runs=%" PRIu64 " (ELF64=%u PE32+=%u MachO64=%u DEX=%u)"
            " accepted=%" PRIu64 " rejected=%" PRIu64 "\n",
+           (uint64_t)ADV_RNG_SEED,
            g_targeted_checks,
            g_fuzz_total_runs,
            FUZZ_ITERS_PER_PARSER,

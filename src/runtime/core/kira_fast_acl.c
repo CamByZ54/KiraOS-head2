@@ -640,9 +640,11 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
                 return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
             }
             size_t dom_len = rlen - 5U;
+            size_t tok_dom_len = strnlen(tok->app_domain, sizeof(tok->app_domain));
             if (!kira_acl_domain_valid(rest, dom_len) ||
-                tok->app_domain[0] == '\0' ||
-                strlen(tok->app_domain) != dom_len ||
+                tok_dom_len == 0U ||
+                tok_dom_len >= sizeof(tok->app_domain) ||
+                tok_dom_len != dom_len ||
                 memcmp(tok->app_domain, rest, dom_len) != 0) {
                 return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
             }
@@ -755,7 +757,9 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
         !kira_acl_domain_valid(target_domain, strlen(target_domain))) {
         return KIRA_ACL_DECISION_DENY_INVALID;
     }
-    if (tok->app_domain[0] == '\0' || strcmp(tok->app_domain, target_domain) != 0) {
+    size_t tok_dom_len = strnlen(tok->app_domain, sizeof(tok->app_domain));
+    if (tok_dom_len == 0U || tok_dom_len >= sizeof(tok->app_domain) ||
+        strcmp(tok->app_domain, target_domain) != 0) {
         return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
     }
     return kira_acl_evaluate(acl, tok, desired_cap, NULL);

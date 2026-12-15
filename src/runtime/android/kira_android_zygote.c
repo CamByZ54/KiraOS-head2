@@ -60,15 +60,40 @@ static bool kira_zygote_has_ctrl_chars(const char *s, size_t len) {
 static bool kira_zygote_path_has_dotdot(const char *path, size_t len) {
     size_t pos = 0U;
     while (pos < len) {
+        if (path[pos] == '\\') {
+            return true;
+        }
         while (pos < len && path[pos] == '/') {
             ++pos;
         }
         size_t start = pos;
         while (pos < len && path[pos] != '/') {
+            if (path[pos] == '\\') {
+                return true;
+            }
             ++pos;
         }
         size_t seg_len = pos - start;
         if (seg_len == 2U && path[start] == '.' && path[start + 1U] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_zygote_has_path_sep_or_dotdot
+ *   requires:   s != NULL when len > 0.
+ *   ensures:    returns true iff s[0..len) contains '/', '\\', or "..".
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
+static bool kira_zygote_has_path_sep_or_dotdot(const char *s, size_t len) {
+    for (size_t i = 0U; i < len; ++i) {
+        if (s[i] == '/' || s[i] == '\\') {
+            return true;
+        }
+        if (s[i] == '.' && i + 1U < len && s[i + 1U] == '.') {
             return true;
         }
     }
@@ -460,7 +485,8 @@ int kira_zygote_parse_spawn_args(const char *raw_cmd,
             }
             has_nice_name = true;
         } else if (kira_zygote_starts_with(line, line_len, "--package-name=", &plen)) {
-            if (has_package_name) {
+            if (has_package_name ||
+                kira_zygote_has_path_sep_or_dotdot(line + plen, line_len - plen)) {
                 return KIRA_ZYGOTE_ERR_SYNTAX;
             }
             rc = kira_zygote_copy_str(line + plen, line_len - plen,
@@ -517,7 +543,8 @@ int kira_zygote_parse_spawn_args(const char *raw_cmd,
             }
             has_app_data_dir = true;
         } else if (kira_zygote_starts_with(line, line_len, "--instruction-set=", &plen)) {
-            if (has_instruction_set) {
+            if (has_instruction_set ||
+                kira_zygote_has_path_sep_or_dotdot(line + plen, line_len - plen)) {
                 return KIRA_ZYGOTE_ERR_SYNTAX;
             }
             rc = kira_zygote_copy_str(line + plen, line_len - plen,

@@ -4,6 +4,7 @@
 #include "kira_exec_pe64.h"
 #include "kira_hugepage.h"
 #include "kira_pe.h"
+#include "../../src/runtime/win32/kira_pe.c"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -498,12 +499,184 @@ static void test_large_2mib_hugepage_and_ordinals(void) {
     free(pe);
 }
 
+
+static void test_adversarial_pe_headers_and_directories(void) {
+    const size_t pe_len = 0x800U;
+    uint8_t *pe = (uint8_t *)calloc(1U, pe_len);
+    EXPECT(pe != NULL, "calloc adversarial header PE buffer");
+    if (pe == NULL) {
+        return;
+    }
+
+    const test_sec_spec_t valid_sec[1] = {
+        { ".text", 0x1000U, 0x200U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE }
+    };
+    kira_pe64_image_t img;
+
+    /* 1. Overlapping sections in VA space */
+    const test_sec_spec_t overlap_secs[2] = {
+        { ".text", 0x1000U, 0x1500U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE },
+        { ".data", 0x2000U, 0x200U, 0x600U, 0x200U,
+          KIRA_PE64_SCN_CNT_INITIALIZED_DATA | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_WRITE }
+    };
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x3000U, overlap_secs, 2U, 0U, 0U, 0U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject overlapping section virtual ranges");
+
+    /* 2. Section VA inside PE headers (header-overwrite attack) */
+    memset(pe, 0, pe_len);
+    const test_sec_spec_t hdr_sec[1] = {
+        { ".text", 0x0200U, 0x200U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE }
+    };
+    write_pe64_headers(pe, 0x0200U, 0x140000000ULL, 0x2000U, hdr_sec, 1U, 0U, 0U, 0U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject section VA overlapping PE headers");
+
+    /* 3. Integer overflow in section raw_offset + raw_size */
+    memset(pe, 0, pe_len);
+    const test_sec_spec_t raw_ovf[1] = {
+        { ".text", 0x1000U, 0x200U, 0xFFFFFF00U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE }
+    };
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x2000U, raw_ovf, 1U, 0U, 0U, 0U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject section raw_offset + raw_size uint32 overflow");
+
+    /* 4. Integer overflow in section virtual_address + virtual_size */
+    memset(pe, 0, pe_len);
+    const test_sec_spec_t va_ovf[1] = {
+        { ".text", 0xFFFFF000U, 0x2000U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE }
+    };
+    write_pe64_headers(pe, 0xFFFFF000U, 0x140000000ULL, 0x2000U, va_ovf, 1U, 0U, 0U, 0U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject section virtual_address + virtual_size uint32 overflow");
+
+    /* 5. Non-power-of-two section_alignment */
+    memset(pe, 0, pe_len);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x2000U, valid_sec, 1U, 0U, 0U, 0U, 0U);
+    put_u32(pe, 0x98U + 32U, 0x1800U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject non-power-of-two section_alignment");
+
+    /* 6. Unaligned section virtual_address */
+    memset(pe, 0, pe_len);
+    const test_sec_spec_t unaligned_sec[1] = {
+        { ".text", 0x1004U, 0x200U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE }
+    };
+    write_pe64_headers(pe, 0x1004U, 0x140000000ULL, 0x2000U, unaligned_sec, 1U, 0U, 0U, 0U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject unaligned section virtual_address");
+
+    /* 7. Negative e_lfanew (high bit set) & zero sections */
+    memset(pe, 0, pe_len);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x2000U, valid_sec, 1U, 0U, 0U, 0U, 0U);
+    put_u32(pe, 0x3CU, 0x80000080U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BAD_LFANEW,
+           "reject negative signed e_lfanew");
+
+    memset(pe, 0, pe_len);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x2000U, valid_sec, 1U, 0U, 0U, 0U, 0U);
+    put_u16(pe, 0x84U + 2U, 0U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BAD_SECTIONS,
+           "reject zero section count");
+
+    free(pe);
+}
+
+static void test_adversarial_reloc_and_import_attacks(void) {
+    const size_t pe_len = 0xA00U;
+    uint8_t *pe = (uint8_t *)calloc(1U, pe_len);
+    EXPECT(pe != NULL, "calloc adversarial reloc/import PE buffer");
+    if (pe == NULL) {
+        return;
+    }
+
+    const test_sec_spec_t secs[2] = {
+        { ".text",  0x1000U, 0x200U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE },
+        { ".rdata", 0x2000U, 0x400U, 0x600U, 0x400U,
+          KIRA_PE64_SCN_CNT_INITIALIZED_DATA | KIRA_PE64_SCN_MEM_READ }
+    };
+    const uint8_t ret_stub[] = { 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3 };
+    kira_pe64_image_t img;
+
+    /* 1. Truncated relocation block (block_size = 4 < 8) */
+    memset(pe, 0, pe_len);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x3000U, secs, 2U, 0U, 0U, 0x2000U, 8U);
+    memcpy(pe + 0x400U, ret_stub, sizeof(ret_stub));
+    put_u32(pe, 0x600U, 0x2000U);
+    put_u32(pe, 0x604U, 4U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject relocation block_size < 8");
+
+    /* 2. Odd relocation block_size */
+    put_u32(pe, 0x604U, 11U);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x3000U, secs, 2U, 0U, 0U, 0x2000U, 12U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_BOUNDS,
+           "reject odd relocation block_size");
+
+    /* 3. Relocation target RVA outside all sections */
+    memset(pe + 0x600U, 0, 0x400U);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x3000U, secs, 2U, 0U, 0U, 0x2000U, 12U);
+    put_u32(pe, 0x600U, 0x2800U); /* beyond .rdata end (0x2400) */
+    put_u32(pe, 0x604U, 12U);
+    put_u16(pe, 0x608U, (uint16_t)((KIRA_PE64_REL_BASED_DIR64 << 12) | 0x000U));
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_RELOC,
+           "reject out-of-section DIR64 relocation target");
+
+    /* 4. Import descriptor with ordinal #0 (invalid) */
+    memset(pe, 0, pe_len);
+    write_pe64_headers(pe, 0x1000U, 0x140000000ULL, 0x3000U, secs, 2U, 0x2000U, 40U, 0U, 0U);
+    memcpy(pe + 0x400U, ret_stub, sizeof(ret_stub));
+    put_u32(pe, 0x600U + 0x00U, 0x2080U);
+    put_u32(pe, 0x600U + 0x0CU, 0x2180U);
+    put_u32(pe, 0x600U + 0x10U, 0x2100U);
+    put_u64(pe, 0x600U + 0x80U, (1ULL << 63)); /* ordinal #0 */
+    memcpy(pe + 0x600U + 0x180U, "KERNEL32.dll", 13U);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_IMPORT,
+           "reject ordinal #0 import");
+
+    /* 5. Import descriptor with OOB hint/name RVA */
+    put_u64(pe, 0x600U + 0x80U, 0x2FFFF0ULL);
+    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_IMPORT,
+           "reject out-of-bounds import hint/name RVA");
+
+    free(pe);
+}
+
+static void test_layer3_pe_compat_and_path_traversal(void) {
+    kira_pe_info_t info;
+    EXPECT(kira_pe_parse(NULL, 0U, &info) == KIRA_PE_ERR_ARGS,
+           "kira_pe_parse rejects NULL buffer");
+    EXPECT(kira_pe_parse_file(NULL, &info) == KIRA_PE_ERR_ARGS,
+           "kira_pe_parse_file rejects NULL path");
+    EXPECT(kira_pe_parse_file("/tmp/../etc/passwd", &info) == KIRA_PE_ERR_ARGS,
+           "kira_pe_parse_file rejects .. path traversal");
+    EXPECT(kira_pe_parse_file("bad\x01.exe", &info) == KIRA_PE_ERR_ARGS,
+           "kira_pe_parse_file rejects control character in path");
+
+    const uint8_t sample[] = { 0x4DU, 0x5AU, 0x90U, 0x00U };
+    uint64_t h1 = kira_pe_hash_bytes_fast(sample, sizeof(sample));
+    uint64_t h2 = kira_pe_hash_bytes_fast(sample, sizeof(sample));
+    EXPECT(h1 != 0ULL && h1 == h2, "kira_pe_hash_bytes_fast is deterministic and non-zero");
+    EXPECT(kira_pe_truss_anomaly_score_i8(NULL) == 127,
+           "kira_pe_truss_anomaly_score_i8(NULL) == 127");
+}
+
 int main(void) {
     test_live_entry_const_and_math();
     test_dir64_reloc_and_section_perms();
     test_iat_resolution_and_live_stubs();
     test_security_and_validation_rejections();
     test_large_2mib_hugepage_and_ordinals();
+    test_adversarial_pe_headers_and_directories();
+    test_adversarial_reloc_and_import_attacks();
+    test_layer3_pe_compat_and_path_traversal();
 
     printf("test_exec_pe64: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -20,7 +20,7 @@ extern "C" {
 #define KIRA_CS_SLOT_CODEDIRECTORY   0x00000000U
 #define KIRA_CS_HASH_TYPE_SHA256     2U
 #define KIRA_CS_MAX_SUPERBLOB_BLOBS  32U
-#define KIRA_CS_MAX_CODE_SLOTS       4096U
+#define KIRA_CS_MAX_CODE_SLOTS       65536U
 
 /* SIP-grade read-only and cryptographic seal boundary flags */
 #define KIRA_BUNDLE_SIP_RDONLY_MOUNT    (1U << 0)

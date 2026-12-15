@@ -189,6 +189,9 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
         }
 
         if (c == '\\') {
+            if (*j->p == '\0') {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             char esc = *j->p++;
             switch (esc) {
                 case '"':  out_ch = '"';  break;
@@ -241,7 +244,7 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
                         out_ch = (char)cp;
                     } else if (cp < 0x800U) {
                         if (dst != NULL) {
-                            if (len + 2U >= cap) {
+                            if (len >= cap || (cap - len) <= 2U) {
                                 return KIRA_OCI_ERR_STR_TOO_LONG;
                             }
                             dst[len++] = (char)(0xC0U | (cp >> 6));
@@ -250,7 +253,7 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
                         continue;
                     } else if (cp < 0x10000U) {
                         if (dst != NULL) {
-                            if (len + 3U >= cap) {
+                            if (len >= cap || (cap - len) <= 3U) {
                                 return KIRA_OCI_ERR_STR_TOO_LONG;
                             }
                             dst[len++] = (char)(0xE0U | (cp >> 12));
@@ -260,7 +263,7 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
                         continue;
                     } else {
                         if (dst != NULL) {
-                            if (len + 4U >= cap) {
+                            if (len >= cap || (cap - len) <= 4U) {
                                 return KIRA_OCI_ERR_STR_TOO_LONG;
                             }
                             dst[len++] = (char)(0xF0U | (cp >> 18));
@@ -278,7 +281,7 @@ static int json_parse_string(kira_oci_json_t *j, char *dst, size_t cap) {
         }
 
         if (dst != NULL) {
-            if (len + 1U >= cap) {
+            if (len >= cap || (cap - len) <= 1U) {
                 return KIRA_OCI_ERR_STR_TOO_LONG;
             }
             dst[len++] = out_ch;
@@ -530,7 +533,7 @@ static int validate_ref_name(const char *ref) {
         return 0;
     }
     for (size_t i = 0U; ref[i] != '\0'; i++) {
-        if (ref[i] == '.' && ref[i + 1U] == '.') {
+        if (ref[i] == '\\' || (ref[i] == '.' && ref[i + 1U] == '.')) {
             return 0;
         }
     }

@@ -397,7 +397,8 @@ static const kira_abins_lib_t *abins_table_lookup(const kira_abins_lib_t *table,
                                                   uint64_t name_hash,
                                                   const char *name,
                                                   size_t name_len) {
-    if (table == NULL || !abins_is_pow2_u32(cap)) {
+    if (table == NULL || !abins_is_pow2_u32(cap) ||
+        name == NULL || name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
         return NULL;
     }
     uint32_t mask = cap - 1u;
@@ -439,7 +440,9 @@ static int abins_table_insert(kira_abins_lib_t *table,
                               const uint8_t sha256_prefix[KIRA_ABINS_SHA256_PREFIX_LEN],
                               uint64_t team_id_hash,
                               uint32_t flags) {
-    if (table == NULL || count == NULL || !abins_is_pow2_u32(cap)) {
+    if (table == NULL || count == NULL || !abins_is_pow2_u32(cap) ||
+        sha256_prefix == NULL || name == NULL ||
+        name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
         return KIRA_ABINS_ERR_INVAL;
     }
     if (*count > cap) {

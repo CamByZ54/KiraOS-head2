@@ -71,6 +71,13 @@ static uint32_t read_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: has_darwin_token_prefix
+ *   requires:   s != NULL, token != NULL.
+ *   ensures:    returns true iff s[0..len-1] equals token or starts with "<token>/".
+ *   terminates: O(strlen(token))
+ *   effects:    none (pure)
+ */
 static bool has_darwin_token_prefix(const char *s, size_t len, const char *token) {
     size_t tlen;
     if (s == NULL || token == NULL) {
@@ -83,6 +90,13 @@ static bool has_darwin_token_prefix(const char *s, size_t len, const char *token
     return len == tlen || s[tlen] == '/';
 }
 
+/*
+ * Contract: has_dotdot_segment
+ *   requires:   none.
+ *   ensures:    returns true iff s == NULL or any '/' / '\\' delimited segment is "..".
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
 static bool has_dotdot_segment(const char *s, size_t len) {
     size_t i = 0U;
     if (s == NULL) {
@@ -103,6 +117,14 @@ static bool has_dotdot_segment(const char *s, size_t len) {
     return false;
 }
 
+/*
+ * Contract: has_embedded_nul
+ *   requires:   none.
+ *   ensures:    returns true iff buf == NULL, path_len >= max_scan, buf[0..path_len-1] has NUL,
+ *               or trailing padding bytes buf[path_len+1..max_scan-1] are non-zero.
+ *   terminates: O(max_scan)
+ *   effects:    none (pure)
+ */
 static bool has_embedded_nul(const uint8_t *buf, size_t path_len, size_t max_scan) {
     if (buf == NULL || path_len >= max_scan) {
         return true;
@@ -438,10 +460,20 @@ int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
     }
     for (uint32_t i = 0U; i < seg_count; i++) {
         uint32_t seg_off = read_u32_le(hdr + starts_offset + 4U + i * 4U);
-        if (seg_off != 0U &&
-            (seg_off < seg_table_end || (seg_off & 3U) != 0U ||
-             starts_avail < 22U || seg_off > starts_avail - 22U)) {
-            return KIRA_DARWIN_ERR_BOUNDS;
+        if (seg_off != 0U) {
+            if (seg_off < seg_table_end || (seg_off & 3U) != 0U ||
+                starts_avail < 22U || seg_off > starts_avail - 22U) {
+                return KIRA_DARWIN_ERR_BOUNDS;
+            }
+            if (imports_count > 0U) {
+                uint32_t imports_bytes = imports_count * entry_size;
+                uint32_t abs_seg_start = starts_offset + seg_off;
+                uint32_t abs_seg_end = abs_seg_start + 22U;
+                if (abs_seg_start < imports_offset + imports_bytes &&
+                    imports_offset < abs_seg_end) {
+                    return KIRA_DARWIN_ERR_BOUNDS;
+                }
+            }
         }
     }
 

@@ -34,6 +34,13 @@ struct kira_vkdesc_bindless_slot {
     kira_vkdesc_bindless_entry_t entry;
 };
 
+/*
+ * Contract: kira_vkdesc_set_pack
+ *   requires:   none.
+ *   ensures:    packs 32-bit generation (upper) and 32-bit index (lower) into 64-bit handle.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline kira_vkdesc_set_handle_t kira_vkdesc_set_pack(
     uint32_t generation,
     uint32_t index)
@@ -41,27 +48,62 @@ static inline kira_vkdesc_set_handle_t kira_vkdesc_set_pack(
     return ((uint64_t)generation << 32) | (uint64_t)index;
 }
 
+/*
+ * Contract: kira_vkdesc_set_index
+ *   requires:   none.
+ *   ensures:    extracts lower 32-bit slot index from handle.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkdesc_set_index(kira_vkdesc_set_handle_t handle)
 {
     return (uint32_t)(handle & 0xFFFFFFFFu);
 }
 
+/*
+ * Contract: kira_vkdesc_set_generation
+ *   requires:   none.
+ *   ensures:    extracts upper 32-bit generation from handle.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkdesc_set_generation(
     kira_vkdesc_set_handle_t handle)
 {
     return (uint32_t)((handle >> 32) & 0xFFFFFFFFu);
 }
 
+/*
+ * Contract: kira_vkdesc_next_gen32
+ *   requires:   none.
+ *   ensures:    advances 32-bit generation counter, wrapping past 0 to 1.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t kira_vkdesc_next_gen32(uint32_t gen)
 {
     return (gen == UINT32_MAX) ? 1u : (gen + 1u);
 }
 
+/*
+ * Contract: kira_vkdesc_next_gen16
+ *   requires:   none.
+ *   ensures:    advances 16-bit generation counter, wrapping past 0 to 1.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint16_t kira_vkdesc_next_gen16(uint16_t gen)
 {
     return (gen == UINT16_MAX) ? 1u : (uint16_t)(gen + 1u);
 }
 
+/*
+ * Contract: kira_vkdesc_type_valid
+ *   requires:   none.
+ *   ensures:    returns true iff type is within [0, KIRA_VKDESC_TYPE_COUNT).
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline bool kira_vkdesc_type_valid(kira_vkdesc_type_t type)
 {
     return (type >= KIRA_VKDESC_TYPE_UNIFORM_BUFFER) &&
@@ -108,25 +150,30 @@ kira_vkdesc_status_t kira_vkdesc_pool_init(
     }
 
     size_t max_sets_sz = (size_t)config->max_sets;
-    if (max_sets_sz > SIZE_MAX / sizeof(kira_vkdesc_set_slot_t)) {
+    if (max_sets_sz > SIZE_MAX / sizeof(kira_vkdesc_set_slot_t) ||
+        max_sets_sz > SIZE_MAX / sizeof(uint32_t)) {
         return KIRA_VKDESC_ERR_OVERFLOW;
     }
 
     memset(pool, 0, sizeof(*pool));
 
-    pool->slots = (kira_vkdesc_set_slot_t *)calloc(
-        (size_t)config->max_sets, sizeof(kira_vkdesc_set_slot_t));
-    if (!pool->slots) {
+    size_t slots_bytes = max_sets_sz * sizeof(kira_vkdesc_set_slot_t);
+    if (!kira_huge_alloc(slots_bytes, true, &pool->slots_buf) ||
+        !kira_huge_truss_buf_valid(&pool->slots_buf, slots_bytes)) {
+        kira_huge_free(&pool->slots_buf);
         return KIRA_VKDESC_ERR_HOST_OOM;
     }
+    pool->slots = (kira_vkdesc_set_slot_t *)pool->slots_buf.ptr;
 
-    pool->free_stack = (uint32_t *)calloc(
-        (size_t)config->max_sets, sizeof(uint32_t));
-    if (!pool->free_stack) {
-        free(pool->slots);
+    size_t stack_bytes = max_sets_sz * sizeof(uint32_t);
+    if (!kira_huge_alloc(stack_bytes, true, &pool->free_stack_buf) ||
+        !kira_huge_truss_buf_valid(&pool->free_stack_buf, stack_bytes)) {
+        kira_huge_free(&pool->free_stack_buf);
+        kira_huge_free(&pool->slots_buf);
         pool->slots = NULL;
         return KIRA_VKDESC_ERR_HOST_OOM;
     }
+    pool->free_stack = (uint32_t *)pool->free_stack_buf.ptr;
 
     pool->max_sets = config->max_sets;
     pool->flags = config->flags;
@@ -148,13 +195,20 @@ kira_vkdesc_status_t kira_vkdesc_pool_init(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_pool_destroy
+ *   requires:   none (safe on NULL or zeroed pool).
+ *   ensures:    releases pool slot/free-stack backing memory and zeroes *pool.
+ *   terminates: always (constant-time).
+ *   effects:    frees backing buffers via kira_huge_free and mutates *pool.
+ */
 void kira_vkdesc_pool_destroy(kira_vkdesc_pool_t *pool)
 {
     if (!pool) {
         return;
     }
-    free(pool->slots);
-    free(pool->free_stack);
+    kira_huge_free(&pool->slots_buf);
+    kira_huge_free(&pool->free_stack_buf);
     memset(pool, 0, sizeof(*pool));
 }
 
@@ -587,19 +641,23 @@ kira_vkdesc_status_t kira_vkdesc_pool_verify(const kira_vkdesc_pool_t *pool)
     }
 
     /* Verify every free-stack entry points to a distinct, unoccupied slot */
-    bool *seen = (bool *)calloc((size_t)pool->max_sets, sizeof(bool));
-    if (!seen) {
+    kira_huge_buf_t seen_buf = { 0 };
+    size_t seen_bytes = (size_t)pool->max_sets * sizeof(bool);
+    if (!kira_huge_alloc(seen_bytes, true, &seen_buf) ||
+        !kira_huge_truss_buf_valid(&seen_buf, seen_bytes)) {
+        kira_huge_free(&seen_buf);
         return KIRA_VKDESC_ERR_HOST_OOM;
     }
+    bool *seen = (bool *)seen_buf.ptr;
     for (uint32_t i = 0u; i < pool->free_top; ++i) {
         uint32_t idx = pool->free_stack[i];
         if (idx >= pool->max_sets || seen[idx] || pool->slots[idx].occupied) {
-            free(seen);
+            kira_huge_free(&seen_buf);
             return KIRA_VKDESC_ERR_CORRUPTED;
         }
         seen[idx] = true;
     }
-    free(seen);
+    kira_huge_free(&seen_buf);
 
     return KIRA_VKDESC_OK;
 }
@@ -624,21 +682,31 @@ kira_vkdesc_status_t kira_vkdesc_bindless_init(
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
 
-    memset(table, 0, sizeof(*table));
-
-    table->slots = (kira_vkdesc_bindless_slot_t *)calloc(
-        (size_t)capacity, sizeof(kira_vkdesc_bindless_slot_t));
-    if (!table->slots) {
-        return KIRA_VKDESC_ERR_HOST_OOM;
+    size_t cap_sz = (size_t)capacity;
+    if (cap_sz > SIZE_MAX / sizeof(kira_vkdesc_bindless_slot_t) ||
+        cap_sz > SIZE_MAX / sizeof(uint16_t)) {
+        return KIRA_VKDESC_ERR_OVERFLOW;
     }
 
-    table->free_stack = (uint16_t *)malloc(
-        (size_t)capacity * sizeof(uint16_t));
-    if (!table->free_stack) {
-        free(table->slots);
+    memset(table, 0, sizeof(*table));
+
+    size_t slots_bytes = cap_sz * sizeof(kira_vkdesc_bindless_slot_t);
+    if (!kira_huge_alloc(slots_bytes, true, &table->slots_buf) ||
+        !kira_huge_truss_buf_valid(&table->slots_buf, slots_bytes)) {
+        kira_huge_free(&table->slots_buf);
+        return KIRA_VKDESC_ERR_HOST_OOM;
+    }
+    table->slots = (kira_vkdesc_bindless_slot_t *)table->slots_buf.ptr;
+
+    size_t stack_bytes = cap_sz * sizeof(uint16_t);
+    if (!kira_huge_alloc(stack_bytes, false, &table->free_stack_buf) ||
+        !kira_huge_truss_buf_valid(&table->free_stack_buf, stack_bytes)) {
+        kira_huge_free(&table->free_stack_buf);
+        kira_huge_free(&table->slots_buf);
         table->slots = NULL;
         return KIRA_VKDESC_ERR_HOST_OOM;
     }
+    table->free_stack = (uint16_t *)table->free_stack_buf.ptr;
 
     table->capacity = capacity;
     for (uint32_t i = 0u; i < capacity; ++i) {
@@ -652,13 +720,20 @@ kira_vkdesc_status_t kira_vkdesc_bindless_init(
     return KIRA_VKDESC_OK;
 }
 
+/*
+ * Contract: kira_vkdesc_bindless_destroy
+ *   requires:   none (safe on NULL or zeroed table).
+ *   ensures:    releases bindless slot/free-stack backing memory and zeroes *table.
+ *   terminates: always (constant-time).
+ *   effects:    frees backing buffers via kira_huge_free and mutates *table.
+ */
 void kira_vkdesc_bindless_destroy(kira_vkdesc_bindless_table_t *table)
 {
     if (!table) {
         return;
     }
-    free(table->slots);
-    free(table->free_stack);
+    kira_huge_free(&table->slots_buf);
+    kira_huge_free(&table->free_stack_buf);
     memset(table, 0, sizeof(*table));
 }
 
@@ -980,6 +1055,13 @@ kira_vkdesc_status_t kira_vkdesc_bindless_verify(
  * Diagnostic string helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_vkdesc_type_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated descriptor type name or "UNKNOWN".
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 const char *kira_vkdesc_type_name(kira_vkdesc_type_t type)
 {
     switch (type) {
@@ -998,6 +1080,13 @@ const char *kira_vkdesc_type_name(kira_vkdesc_type_t type)
     }
 }
 
+/*
+ * Contract: kira_vkdesc_status_str
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated status string or "ERR_UNKNOWN".
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 const char *kira_vkdesc_status_str(kira_vkdesc_status_t status)
 {
     switch (status) {

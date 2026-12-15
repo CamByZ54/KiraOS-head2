@@ -374,6 +374,26 @@ int  kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
 int  kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
                             size_t image_bytes, bool apply_mseal);
 
+/* Integrity hashing & 0-float INT8 anomaly scoring */
+/*
+ * Contract: kira_pe_hash_bytes_fast
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns deterministic 64-bit hash over data[0..len).
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
+uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len);
+
+/*
+ * Contract: kira_pe_truss_anomaly_score_i8
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns 0-float INT8 anomaly score in [0, 127]; returns 127 on NULL
+ *               or >= 64 on W+X section, non-isolated IAT, or structural anomalies.
+ *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    none (pure).
+ */
+int8_t   kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info);
+
 /* Self-test */
 int  kira_pe_selftest_layer3(void);
 

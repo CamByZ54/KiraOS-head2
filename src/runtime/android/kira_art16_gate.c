@@ -696,12 +696,18 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
             break;
         }
 
+        uint16_t gp_flags  = art16_rd16le(dm + pos + 6U);
         uint16_t method    = art16_rd16le(dm + pos + 8U);
         uint32_t lfh_crc32 = art16_rd32le(dm + pos + 14U);
         uint32_t comp_sz   = art16_rd32le(dm + pos + 18U);
         uint32_t uncomp_sz = art16_rd32le(dm + pos + 22U);
         uint16_t name_len  = art16_rd16le(dm + pos + 26U);
         uint16_t extra_len = art16_rd16le(dm + pos + 28U);
+
+        if (comp_sz == 0xFFFFFFFFU || uncomp_sz == 0xFFFFFFFFU ||
+            ((gp_flags & KIRA_ZIP_FLAG_DATA_DSC) != 0U && comp_sz == 0U)) {
+            return KIRA_ART16_ERR_DM_CORRUPT;
+        }
 
         size_t meta_len = (size_t)name_len + (size_t)extra_len;
         if (meta_len > len - (pos + KIRA_ZIP_LFH_SIZE)) {

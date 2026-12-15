@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_dex.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -171,6 +172,13 @@ bool kira_dex_detect(const uint8_t *buf, size_t len) {
     return (parse_magic_version(buf, len, NULL) == KIRA_DEX_OK);
 }
 
+/*
+ * Contract: kira_dex_decode_uleb128
+ *   requires:   buf != NULL, out_val != NULL, off <= len.
+ *   ensures:    decodes <= 5-byte ULEB128 without 32-bit overflow or buffer overrun.
+ *   terminates: at most KIRA_DEX_ULEB128_MAX_BYTES (5) iterations.
+ *   effects:    writes *out_val and optionally *out_consumed.
+ */
 int kira_dex_decode_uleb128(const uint8_t *buf,
                             size_t len,
                             size_t off,
@@ -285,6 +293,13 @@ static int parse_header_fields(const uint8_t *buf, size_t len, kira_dex_info_t *
     return KIRA_DEX_OK;
 }
 
+/*
+ * Contract: kira_dex_parse_header_only
+ *   requires:   buf != NULL, out != NULL, len >= KIRA_DEX_HEADER_SIZE.
+ *   ensures:    validates 112-byte DEX header, endian tag, and section table bounds.
+ *   terminates: O(1).
+ *   effects:    writes *out.
+ */
 int kira_dex_parse_header_only(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
     int rc = parse_header_fields(buf, len, out);
     if (rc != KIRA_DEX_OK) {
@@ -294,6 +309,13 @@ int kira_dex_parse_header_only(const uint8_t *buf, size_t len, kira_dex_info_t *
     return validate_section_tables(out);
 }
 
+/*
+ * Contract: kira_dex_parse
+ *   requires:   buf != NULL, out != NULL, len >= KIRA_DEX_HEADER_SIZE.
+ *   ensures:    validates DEX header, file_size <= len, Adler-32 over [12..file_size), and section bounds.
+ *   terminates: O(file_size).
+ *   effects:    writes *out.
+ */
 int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
     int rc = parse_header_fields(buf, len, out);
     if (rc != KIRA_DEX_OK) {
@@ -316,6 +338,14 @@ int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
     return validate_section_tables(out);
 }
 
+/*
+ * Contract: kira_dex_parse_file
+ *   requires:   non-NULL, non-empty path without control chars; out != NULL.
+ *   ensures:    reads regular file (no symlinks) up to KIRA_DEX_MAX_FILE_SIZE using
+ *               2 MiB MADV_HUGEPAGE backing for >= 2 MiB DEX files, then validates DEX.
+ *   terminates: bounded by KIRA_DEX_MAX_FILE_SIZE.
+ *   effects:    reads file descriptor, maps/frees hugepage buffer, writes *out.
+ */
 int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_DEX_ERR_ARGS;
@@ -359,11 +389,14 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
         return KIRA_DEX_ERR_TRUNCATED;
     }
 
-    uint8_t *buf = (uint8_t *)malloc(len);
-    if (buf == NULL) {
+    kira_huge_buf_t huge_buf;
+    if (!kira_huge_alloc(len, false, &huge_buf) ||
+        !kira_huge_truss_buf_valid(&huge_buf, len)) {
+        kira_huge_free(&huge_buf);
         close(fd);
         return KIRA_DEX_ERR_IO;
     }
+    uint8_t *buf = (uint8_t *)huge_buf.ptr;
 
     size_t total = 0U;
     while (total < len) {
@@ -372,12 +405,12 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
             if (errno == EINTR) {
                 continue;
             }
-            free(buf);
+            kira_huge_free(&huge_buf);
             close(fd);
             return KIRA_DEX_ERR_IO;
         }
         if (n == 0) {
-            free(buf);
+            kira_huge_free(&huge_buf);
             close(fd);
             return KIRA_DEX_ERR_IO;
         }
@@ -386,7 +419,7 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
     close(fd);
 
     int rc = kira_dex_parse(buf, len, out);
-    free(buf);
+    kira_huge_free(&huge_buf);
     return rc;
 }
 

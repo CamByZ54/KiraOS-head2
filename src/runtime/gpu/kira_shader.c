@@ -28,6 +28,13 @@ struct kira_shader_node {
 
 static bool is_valid_shader_api(kira_shader_api_t api);
 
+/*
+ * Contract: bounded_strlen
+ *   requires:   none (returns 0 if s == NULL).
+ *   ensures:    returns min(strlen(s), max_len) without reading past max_len.
+ *   terminates: always, in O(max_len) steps.
+ *   effects:    none (pure).
+ */
 static size_t bounded_strlen(const char *s, size_t max_len) {
     size_t n = 0u;
     if (!s) {
@@ -41,6 +48,14 @@ static size_t bounded_strlen(const char *s, size_t max_len) {
 
 /* Reject "..", leading '-', and ASCII control chars in driver_tag cache keys.
  * Empty string "" is permitted (normalized default when driver_tag is NULL). */
+/*
+ * Contract: is_safe_driver_tag
+ *   requires:   none.
+ *   ensures:    returns true iff tag is NULL, empty, or NUL-terminated within
+ *               KIRA_SHADER_TAG_MAX without leading '-', '..', or control chars.
+ *   terminates: always, in O(KIRA_SHADER_TAG_MAX) steps.
+ *   effects:    none (pure).
+ */
 static bool is_safe_driver_tag(const char *tag) {
     if (!tag) {
         return false;
@@ -64,7 +79,14 @@ static bool is_safe_driver_tag(const char *tag) {
     return true;
 }
 
-/* Reject NULL/empty, "..", leading '-', and ASCII control chars in file paths. */
+/*
+ * Contract: is_safe_cache_path
+ *   requires:   none.
+ *   ensures:    returns true iff path is non-NULL, non-empty, does not start with '-',
+ *               and contains no ".." traversal segment or ASCII control characters.
+ *   terminates: always, in O(strlen(path)) steps.
+ *   effects:    none (pure).
+ */
 static bool is_safe_cache_path(const char *path) {
     if (!path || path[0] == '\0' || path[0] == '-') {
         return false;
@@ -81,6 +103,13 @@ static bool is_safe_cache_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: write_all_fd
+ *   requires:   fd >= 0; buf != NULL when len > 0.
+ *   ensures:    writes exactly len bytes to fd (retrying EINTR) or returns -1 on error.
+ *   terminates: always, bounded by I/O completion or error.
+ *   effects:    writes to file descriptor fd.
+ */
 static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0u;
     while (off < len) {
@@ -99,6 +128,13 @@ static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: read_exact_fd
+ *   requires:   fd >= 0; buf != NULL when len > 0.
+ *   ensures:    reads exactly len bytes from fd (retrying EINTR) or returns -1 on EOF/error.
+ *   terminates: always, bounded by I/O completion or EOF/error.
+ *   effects:    reads from file descriptor fd and writes buf[0..len-1].
+ */
 static int read_exact_fd(int fd, uint8_t *buf, size_t len) {
     size_t off = 0u;
     while (off < len) {
@@ -117,6 +153,13 @@ static int read_exact_fd(int fd, uint8_t *buf, size_t len) {
     return 0;
 }
 
+/*
+ * Contract: put_u32_le
+ *   requires:   p != NULL with at least 4 writable bytes.
+ *   ensures:    encodes v as 4 little-endian bytes at p[0..3].
+ *   terminates: always (constant-time).
+ *   effects:    writes p[0..3].
+ */
 static void put_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xffu);
     p[1] = (uint8_t)((v >> 8) & 0xffu);
@@ -124,6 +167,13 @@ static void put_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xffu);
 }
 
+/*
+ * Contract: put_u64_le
+ *   requires:   p != NULL with at least 8 writable bytes.
+ *   ensures:    encodes v as 8 little-endian bytes at p[0..7].
+ *   terminates: always (constant-time).
+ *   effects:    writes p[0..7].
+ */
 static void put_u64_le(uint8_t *p, uint64_t v) {
     p[0] = (uint8_t)(v & 0xffu);
     p[1] = (uint8_t)((v >> 8) & 0xffu);
@@ -135,6 +185,13 @@ static void put_u64_le(uint8_t *p, uint64_t v) {
     p[7] = (uint8_t)((v >> 56) & 0xffu);
 }
 
+/*
+ * Contract: get_u32_le
+ *   requires:   p != NULL with at least 4 readable bytes.
+ *   ensures:    decodes 4 little-endian bytes at p[0..3] to uint32_t.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static uint32_t get_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -142,6 +199,13 @@ static uint32_t get_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: get_u64_le
+ *   requires:   p != NULL with at least 8 readable bytes.
+ *   ensures:    decodes 8 little-endian bytes at p[0..7] to uint64_t.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static uint64_t get_u64_le(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
@@ -226,6 +290,13 @@ void kira_shader_make_key(kira_shader_key_t *out,
     }
 }
 
+/*
+ * Contract: kira_shader_api_str
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated API string or "Unknown".
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 const char *kira_shader_api_str(kira_shader_api_t api) {
     switch (api) {
         case KIRA_SHADER_API_VULKAN:      return "Vulkan";
@@ -239,6 +310,13 @@ const char *kira_shader_api_str(kira_shader_api_t api) {
     }
 }
 
+/*
+ * Contract: hash_key
+ *   requires:   key != NULL.
+ *   ensures:    computes 64-bit FNV-1a mix over pipeline_hash, vendor, driver_version, and tag.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static uint64_t hash_key(const kira_shader_key_t *key) {
     uint64_t h = key->pipeline_hash;
     h ^= ((uint64_t)key->vendor_id << 32) | (uint64_t)key->driver_version;
@@ -254,6 +332,13 @@ static uint64_t hash_key(const kira_shader_key_t *key) {
     return h;
 }
 
+/*
+ * Contract: keys_equal
+ *   requires:   a != NULL && b != NULL.
+ *   ensures:    returns true iff all composite key fields match identically.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static bool keys_equal(const kira_shader_key_t *a, const kira_shader_key_t *b) {
     if (a->pipeline_hash != b->pipeline_hash ||
         a->vendor_id != b->vendor_id ||
@@ -263,6 +348,13 @@ static bool keys_equal(const kira_shader_key_t *a, const kira_shader_key_t *b) {
     return strncmp(a->driver_tag, b->driver_tag, KIRA_SHADER_TAG_MAX) == 0;
 }
 
+/*
+ * Contract: next_pow2
+ *   requires:   none.
+ *   ensures:    returns smallest power of two >= max(v, 16), saturating safely.
+ *   terminates: always (bounded by bit width of size_t).
+ *   effects:    none (pure).
+ */
 static size_t next_pow2(size_t v) {
     size_t p = 16u;
     while (p < v && p <= (SIZE_MAX >> 1)) {
@@ -273,6 +365,13 @@ static size_t next_pow2(size_t v) {
 
 /* ---------- Intrusive LRU list operations ---------- */
 
+/*
+ * Contract: lru_unlink
+ *   requires:   cache != NULL && 0 <= idx < (int32_t)cache->capacity.
+ *   ensures:    unlinks node idx from doubly-linked LRU list.
+ *   terminates: always (constant-time).
+ *   effects:    mutates LRU pointers in cache and cache->nodes.
+ */
 static void lru_unlink(kira_shader_cache_t *cache, int32_t idx) {
     kira_shader_node_t *n = &cache->nodes[idx];
     if (n->prev != -1) {
@@ -289,6 +388,13 @@ static void lru_unlink(kira_shader_cache_t *cache, int32_t idx) {
     n->next = -1;
 }
 
+/*
+ * Contract: lru_push_front
+ *   requires:   cache != NULL && 0 <= idx < (int32_t)cache->capacity.
+ *   ensures:    inserts node idx at cache->lru_head (MRU).
+ *   terminates: always (constant-time).
+ *   effects:    mutates LRU pointers in cache and cache->nodes.
+ */
 static void lru_push_front(kira_shader_cache_t *cache, int32_t idx) {
     kira_shader_node_t *n = &cache->nodes[idx];
     n->prev = -1;
@@ -301,6 +407,13 @@ static void lru_push_front(kira_shader_cache_t *cache, int32_t idx) {
     cache->lru_head = idx;
 }
 
+/*
+ * Contract: lru_promote
+ *   requires:   cache != NULL && 0 <= idx < (int32_t)cache->capacity.
+ *   ensures:    moves node idx to cache->lru_head (MRU).
+ *   terminates: always (constant-time).
+ *   effects:    mutates LRU pointers in cache and cache->nodes.
+ */
 static void lru_promote(kira_shader_cache_t *cache, int32_t idx) {
     if (cache->lru_head == idx) {
         return;
@@ -311,6 +424,13 @@ static void lru_promote(kira_shader_cache_t *cache, int32_t idx) {
 
 /* ---------- Open-addressing hash table operations ---------- */
 
+/*
+ * Contract: rehash_table
+ *   requires:   cache != NULL && cache->buckets != NULL && cache->bucket_count > 0.
+ *   ensures:    clears tombstones and re-inserts all in-use nodes into buckets.
+ *   terminates: always, in O(bucket_count + capacity) steps.
+ *   effects:    mutates cache->buckets and cache->tombstones.
+ */
 static void rehash_table(kira_shader_cache_t *cache) {
     for (size_t i = 0; i < cache->bucket_count; ++i) {
         cache->buckets[i] = KIRA_BUCKET_EMPTY;
@@ -327,6 +447,13 @@ static void rehash_table(kira_shader_cache_t *cache) {
     }
 }
 
+/*
+ * Contract: find_bucket
+ *   requires:   cache != NULL && cache->buckets != NULL && key != NULL.
+ *   ensures:    returns node index on match (writing *out_bucket if non-NULL), or -1.
+ *   terminates: always, bounded by cache->bucket_count probes.
+ *   effects:    writes *out_bucket if non-NULL.
+ */
 static int32_t find_bucket(const kira_shader_cache_t *cache,
                            const kira_shader_key_t *key,
                            size_t *out_bucket) {
@@ -350,6 +477,13 @@ static int32_t find_bucket(const kira_shader_cache_t *cache,
     return -1;
 }
 
+/*
+ * Contract: insert_bucket
+ *   requires:   cache != NULL && cache->buckets != NULL && 0 <= node_idx < capacity.
+ *   ensures:    rehashes if load/tombstones high, then inserts node_idx into open-addressed table.
+ *   terminates: always, bounded by cache->bucket_count probes.
+ *   effects:    mutates cache->buckets and cache->tombstones.
+ */
 static void insert_bucket(kira_shader_cache_t *cache,
                           const kira_shader_key_t *key,
                           int32_t node_idx) {
@@ -381,6 +515,13 @@ static void insert_bucket(kira_shader_cache_t *cache,
     }
 }
 
+/*
+ * Contract: release_node
+ *   requires:   cache != NULL && 0 <= idx < capacity && bucket_pos < bucket_count.
+ *   ensures:    marks bucket tombstone, unlinks LRU, decrements counters, and pushes to free list.
+ *   terminates: always (constant-time).
+ *   effects:    mutates cache->buckets, cache->nodes, and cache counters.
+ */
 static void release_node(kira_shader_cache_t *cache, int32_t idx, size_t bucket_pos) {
     kira_shader_node_t *n = &cache->nodes[idx];
     cache->buckets[bucket_pos] = KIRA_BUCKET_TOMBSTONE;
@@ -399,6 +540,14 @@ static void release_node(kira_shader_cache_t *cache, int32_t idx, size_t bucket_
     cache->free_head = idx;
 }
 
+/*
+ * Contract: evict_lru_tail
+ *   requires:   cache != NULL.
+ *   ensures:    evicts least-recently-used node (skipping protected_idx if needed) and returns true,
+ *               or returns false if no evictable node exists.
+ *   terminates: always, bounded by 2 node checks and O(bucket_count) lookup.
+ *   effects:    mutates cache state and increments stats.evictions on eviction.
+ */
 static bool evict_lru_tail(kira_shader_cache_t *cache, int32_t protected_idx) {
     int32_t victim = cache->lru_tail;
     if (victim == protected_idx) {
@@ -417,6 +566,13 @@ static bool evict_lru_tail(kira_shader_cache_t *cache, int32_t protected_idx) {
     return true;
 }
 
+/*
+ * Contract: alloc_node
+ *   requires:   cache != NULL.
+ *   ensures:    pops a free node index from free_head or returns -1 if empty.
+ *   terminates: always (constant-time).
+ *   effects:    mutates cache->free_head and popped node's next pointer.
+ */
 static int32_t alloc_node(kira_shader_cache_t *cache) {
     if (cache->free_head == -1) {
         return -1;
@@ -432,6 +588,13 @@ static int32_t alloc_node(kira_shader_cache_t *cache) {
 
 /* ---------- Lifecycle API ---------- */
 
+/*
+ * Contract: reset_pools
+ *   requires:   cache != NULL && cache->nodes != NULL && cache->buckets != NULL.
+ *   ensures:    resets all buckets, free list, LRU pointers, and stats to empty state.
+ *   terminates: always, in O(bucket_count + capacity) steps.
+ *   effects:    mutates *cache.
+ */
 static void reset_pools(kira_shader_cache_t *cache) {
     for (size_t i = 0; i < cache->capacity; ++i) {
         memset(&cache->nodes[i], 0, sizeof(cache->nodes[i]));
@@ -453,6 +616,13 @@ static void reset_pools(kira_shader_cache_t *cache) {
     memset(&cache->stats, 0, sizeof(cache->stats));
 }
 
+/*
+ * Contract: clamp_max_bytes
+ *   requires:   none.
+ *   ensures:    maps 0 or > KIRA_SHADER_REPLAY_MAX_BYTES to KIRA_SHADER_REPLAY_MAX_BYTES.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static uint64_t clamp_max_bytes(uint64_t max_bytes) {
     if (max_bytes == 0u || max_bytes > KIRA_SHADER_REPLAY_MAX_BYTES) {
         return KIRA_SHADER_REPLAY_MAX_BYTES;
@@ -564,17 +734,27 @@ int kira_shader_cache_init(kira_shader_cache_t *cache,
 
     memset(cache, 0, sizeof(*cache));
     size_t bcount = next_pow2(capacity * 2u);
+    if (capacity > SIZE_MAX / sizeof(kira_shader_node_t) ||
+        bcount > SIZE_MAX / sizeof(int32_t)) {
+        return -2;
+    }
 
-    kira_shader_node_t *nodes = (kira_shader_node_t *)calloc(capacity, sizeof(*nodes));
-    int32_t *buckets = (int32_t *)malloc(bcount * sizeof(*buckets));
-    if (!nodes || !buckets) {
-        free(nodes);
-        free(buckets);
+    size_t nodes_bytes = capacity * sizeof(kira_shader_node_t);
+    if (!kira_huge_alloc(nodes_bytes, true, &cache->nodes_buf) ||
+        !kira_huge_truss_buf_valid(&cache->nodes_buf, nodes_bytes)) {
+        kira_huge_free(&cache->nodes_buf);
+        return -3;
+    }
+    size_t buckets_bytes = bcount * sizeof(int32_t);
+    if (!kira_huge_alloc(buckets_bytes, false, &cache->buckets_buf) ||
+        !kira_huge_truss_buf_valid(&cache->buckets_buf, buckets_bytes)) {
+        kira_huge_free(&cache->buckets_buf);
+        kira_huge_free(&cache->nodes_buf);
         return -3;
     }
 
-    cache->nodes = nodes;
-    cache->buckets = buckets;
+    cache->nodes = (kira_shader_node_t *)cache->nodes_buf.ptr;
+    cache->buckets = (int32_t *)cache->buckets_buf.ptr;
     cache->bucket_count = bcount;
     cache->capacity = capacity;
     cache->max_bytes = clamp_max_bytes(max_bytes);
@@ -583,15 +763,29 @@ int kira_shader_cache_init(kira_shader_cache_t *cache,
     return 0;
 }
 
+/*
+ * Contract: kira_shader_cache_destroy
+ *   requires:   none (safe on NULL or zeroed cache).
+ *   ensures:    frees nodes and buckets via kira_huge_free and zeroes *cache.
+ *   terminates: always (constant-time).
+ *   effects:    frees backing memory and mutates *cache.
+ */
 void kira_shader_cache_destroy(kira_shader_cache_t *cache) {
     if (!cache) {
         return;
     }
-    free(cache->nodes);
-    free(cache->buckets);
+    kira_huge_free(&cache->nodes_buf);
+    kira_huge_free(&cache->buckets_buf);
     memset(cache, 0, sizeof(*cache));
 }
 
+/*
+ * Contract: kira_shader_cache_clear
+ *   requires:   cache != NULL && cache->initialized (no-op otherwise).
+ *   ensures:    clears all cached entries while preserving capacity and max_bytes.
+ *   terminates: always, in O(bucket_count + capacity) steps.
+ *   effects:    mutates *cache.
+ */
 void kira_shader_cache_clear(kira_shader_cache_t *cache) {
     if (!cache || !cache->initialized) {
         return;
@@ -799,6 +993,13 @@ size_t kira_shader_cache_invalidate_driver(kira_shader_cache_t *cache,
     return removed;
 }
 
+/*
+ * Contract: kira_shader_cache_get_stats
+ *   requires:   cache != NULL && cache->initialized && out != NULL.
+ *   ensures:    writes live entry/byte counts and hit/miss/eviction counters to *out.
+ *   terminates: always (constant-time).
+ *   effects:    writes *out.
+ */
 void kira_shader_cache_get_stats(const kira_shader_cache_t *cache,
                                  kira_shader_stats_t *out) {
     if (!out) {
@@ -815,6 +1016,13 @@ void kira_shader_cache_get_stats(const kira_shader_cache_t *cache,
     out->capacity = cache->capacity;
 }
 
+/*
+ * Contract: kira_shader_cache_hit_rate
+ *   requires:   cache != NULL && cache->initialized (returns 0.0 otherwise).
+ *   ensures:    returns hits / (hits + misses) in [0.0, 1.0], or 0.0 if total == 0.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache) {
     if (!cache || !cache->initialized || cache->stats.lookups == 0u) {
         return 0.0;
@@ -824,6 +1032,13 @@ double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache) {
 
 /* ---------- Binary Disk Index Persistence ---------- */
 
+/*
+ * Contract: serialize_entry
+ *   requires:   dst != NULL (KIRA_INDEX_RECORD_SIZE writable bytes) && e != NULL.
+ *   ensures:    encodes *e deterministically in little-endian record layout.
+ *   terminates: always (constant-time).
+ *   effects:    writes dst[0..KIRA_INDEX_RECORD_SIZE-1].
+ */
 static void serialize_entry(uint8_t *dst, const kira_shader_entry_t *e) {
     memset(dst, 0, KIRA_INDEX_RECORD_SIZE);
     put_u64_le(dst + 0u,  e->key.pipeline_hash);
@@ -845,6 +1060,13 @@ static void serialize_entry(uint8_t *dst, const kira_shader_entry_t *e) {
     memcpy(dst + 128u, e->label, lbl_len);
 }
 
+/*
+ * Contract: deserialize_entry
+ *   requires:   src != NULL (KIRA_INDEX_RECORD_SIZE readable bytes) && e != NULL.
+ *   ensures:    decodes little-endian record into *e with NUL-terminated strings.
+ *   terminates: always (constant-time).
+ *   effects:    writes *e.
+ */
 static void deserialize_entry(const uint8_t *src, kira_shader_entry_t *e) {
     memset(e, 0, sizeof(*e));
     e->key.pipeline_hash  = get_u64_le(src + 0u);
@@ -883,16 +1105,19 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
         return -3;
     }
     size_t payload_bytes = cache->count * KIRA_INDEX_RECORD_SIZE;
+    kira_huge_buf_t payload_buf = { 0 };
     uint8_t *payload = NULL;
     if (payload_bytes > 0u) {
-        payload = (uint8_t *)malloc(payload_bytes);
-        if (!payload) {
+        if (!kira_huge_alloc(payload_bytes, false, &payload_buf) ||
+            !kira_huge_truss_buf_valid(&payload_buf, payload_bytes)) {
+            kira_huge_free(&payload_buf);
             return -2;
         }
+        payload = (uint8_t *)payload_buf.ptr;
         size_t i = 0u;
         for (int32_t cur = cache->lru_head; cur != -1; cur = cache->nodes[cur].next) {
             if (i >= cache->count) {
-                free(payload);
+                kira_huge_free(&payload_buf);
                 return -3;
             }
             serialize_entry(payload + (i * KIRA_INDEX_RECORD_SIZE),
@@ -900,7 +1125,7 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
             i++;
         }
         if (i != cache->count) {
-            free(payload);
+            kira_huge_free(&payload_buf);
             return -3;
         }
     }
@@ -924,32 +1149,28 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
     char tmp_path[1024];
     int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.tmp",
                       path, (unsigned long)getpid());
-    bool use_atomic = (tn > 0 && (size_t)tn < sizeof(tmp_path));
-
-    int fd = -1;
-    if (use_atomic) {
-        struct stat dst_st;
-        if (lstat(path, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
-            free(payload);
-            return -4;
-        }
-        (void)unlink(tmp_path);
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    } else {
-        fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        kira_huge_free(&payload_buf);
+        return -4;
     }
+
+    struct stat dst_st;
+    if (lstat(path, &dst_st) == 0 && (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
+        kira_huge_free(&payload_buf);
+        return -4;
+    }
+    (void)unlink(tmp_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
-        free(payload);
+        kira_huge_free(&payload_buf);
         return -4;
     }
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         close(fd);
-        if (use_atomic) {
-            (void)unlink(tmp_path);
-        }
-        free(payload);
+        (void)unlink(tmp_path);
+        kira_huge_free(&payload_buf);
         return -4;
     }
 
@@ -966,15 +1187,13 @@ int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path) {
     if (close(fd) != 0 && rc == 0) {
         rc = -6;
     }
-    if (use_atomic) {
-        if (rc == 0 && rename(tmp_path, path) != 0) {
-            rc = -6;
-        }
-        if (rc != 0) {
-            (void)unlink(tmp_path);
-        }
+    if (rc == 0 && rename(tmp_path, path) != 0) {
+        rc = -6;
     }
-    free(payload);
+    if (rc != 0) {
+        (void)unlink(tmp_path);
+    }
+    kira_huge_free(&payload_buf);
     return rc;
 }
 
@@ -1035,6 +1254,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
         return -6;
     }
 
+    /* entry_cnt <= KIRA_SHADER_MAX_CAP (16384), so payload_bytes <= 6 MiB */
     size_t payload_bytes = (size_t)entry_cnt * KIRA_INDEX_RECORD_SIZE;
     if (st.st_size < 0 ||
         (uint64_t)st.st_size != (uint64_t)KIRA_INDEX_HEADER_SIZE + (uint64_t)payload_bytes) {
@@ -1042,15 +1262,18 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
         return -8;
     }
 
+    kira_huge_buf_t payload_buf = { 0 };
     uint8_t *payload = NULL;
     if (payload_bytes > 0u) {
-        payload = (uint8_t *)malloc(payload_bytes);
-        if (!payload) {
+        if (!kira_huge_alloc(payload_bytes, false, &payload_buf) ||
+            !kira_huge_truss_buf_valid(&payload_buf, payload_bytes)) {
+            kira_huge_free(&payload_buf);
             close(fd);
             return -7;
         }
+        payload = (uint8_t *)payload_buf.ptr;
         if (read_exact_fd(fd, payload, payload_bytes) != 0) {
-            free(payload);
+            kira_huge_free(&payload_buf);
             close(fd);
             return -8;
         }
@@ -1059,7 +1282,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
 
     uint32_t calc_crc = (payload_bytes > 0u) ? kira_shader_crc32(payload, payload_bytes) : 0u;
     if (calc_crc != saved_crc) {
-        free(payload);
+        kira_huge_free(&payload_buf);
         return -9;
     }
 
@@ -1067,7 +1290,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
     kira_shader_cache_t staged;
     int irc = kira_shader_cache_init(&staged, file_cap, max_bytes);
     if (irc != 0) {
-        free(payload);
+        kira_huge_free(&payload_buf);
         return -10;
     }
 
@@ -1079,7 +1302,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
         uint64_t saved_seq = e.last_access_seq;
         if (kira_shader_cache_put(&staged, &e) != 0) {
             kira_shader_cache_destroy(&staged);
-            free(payload);
+            kira_huge_free(&payload_buf);
             return -11;
         }
         /* Restore exact per-entry last_access_seq. */
@@ -1114,10 +1337,24 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
 
 /* ---------- Multi-API GPU ICD Policy & Merkle Shader Vault ---------- */
 
+/*
+ * Contract: sha256_rotr
+ *   requires:   0 < n < 32.
+ *   ensures:    rotates 32-bit word x right by n bits without UB.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static inline uint32_t sha256_rotr(uint32_t x, uint32_t n) {
     return (x >> n) | (x << (32u - n));
 }
 
+/*
+ * Contract: sha256_transform
+ *   requires:   state != NULL && block != NULL.
+ *   ensures:    performs one FIPS 180-4 SHA-256 compression step on state.
+ *   terminates: always (64 fixed rounds).
+ *   effects:    mutates state[0..7].
+ */
 static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     static const uint32_t k[64] = {
         0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
@@ -1188,6 +1425,13 @@ static void sha256_transform(uint32_t state[8], const uint8_t block[64]) {
     state[7] += h;
 }
 
+/*
+ * Contract: sha256_digest
+ *   requires:   out != NULL; data != NULL when len > 0.
+ *   ensures:    writes 32-byte SHA-256 digest of data[0..len-1] to out.
+ *   terminates: always, in O(len) steps.
+ *   effects:    writes out[0..31].
+ */
 static void sha256_digest(const uint8_t *data, size_t len, uint8_t out[32]) {
     uint32_t state[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -1227,6 +1471,13 @@ static void sha256_digest(const uint8_t *data, size_t len, uint8_t out[32]) {
     }
 }
 
+/*
+ * Contract: is_valid_shader_api
+ *   requires:   none.
+ *   ensures:    returns true iff api is a known kira_shader_api_t enumerator.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static bool is_valid_shader_api(kira_shader_api_t api) {
     int v = (int)api;
     return v >= (int)KIRA_SHADER_API_VULKAN && v <= (int)KIRA_SHADER_API_ZINK_GL;
