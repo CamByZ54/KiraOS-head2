@@ -70,6 +70,21 @@ extern "C" {
 #define KIRA_DYLD4_MAX_PREBUILT_DEPS     32U
 #define KIRA_DYLD4_MAX_PERMITTED_PREFIX  4U
 
+/* Bounded ULEB128 and dyld4 exports trie constants */
+#define KIRA_DYLD4_ULEB128_MAX_BYTES     10U
+#define KIRA_DYLD4_MAX_TRIE_DEPTH        256U
+#define KIRA_DYLD4_MAX_EXPORTS           1048576U
+#define KIRA_DYLD4_MAX_EXPORT_NAME       256U
+
+#define KIRA_DYLD4_EXPORT_KIND_MASK         0x03ULL
+#define KIRA_DYLD4_EXPORT_KIND_REGULAR      0x00ULL
+#define KIRA_DYLD4_EXPORT_KIND_THREAD_LOCAL 0x01ULL
+#define KIRA_DYLD4_EXPORT_KIND_ABSOLUTE     0x02ULL
+#define KIRA_DYLD4_EXPORT_WEAK_DEFINITION   0x04ULL
+#define KIRA_DYLD4_EXPORT_REEXPORT          0x08ULL
+#define KIRA_DYLD4_EXPORT_STUB_AND_RESOLVER 0x10ULL
+#define KIRA_DYLD4_EXPORT_VALID_FLAGS_MASK  0x1FULL
+
 /* ARM64E PAC key bitmask for diversity validation */
 #define KIRA_DYLD4_PAC_KEY_IA            (1U << 0)
 #define KIRA_DYLD4_PAC_KEY_IB            (1U << 1)
@@ -256,6 +271,33 @@ typedef struct {
     uint32_t permitted_count;
     const char *permitted_prefixes[KIRA_DYLD4_MAX_PERMITTED_PREFIX];
 } kira_dyld4_rpath_policy_t;
+
+/* Decoded dyld4 exports trie symbol metadata */
+typedef struct {
+    uint64_t flags;
+    uint64_t address;
+    uint64_t resolver_offset;
+    uint64_t reexport_ordinal;
+    bool     is_reexport;
+    bool     is_weak;
+    bool     has_resolver;
+    char     import_name[KIRA_DYLD4_MAX_EXPORT_NAME];
+} kira_dyld4_export_info_t;
+
+/* Materialized exports trie entry */
+typedef struct {
+    uint32_t                 node_offset;
+    kira_dyld4_export_info_t info;
+    char                     symbol_name[KIRA_DYLD4_MAX_EXPORT_NAME];
+} kira_dyld4_export_entry_t;
+
+/* Materialized exports table backed by 2 MiB MADV_HUGEPAGE arena when large */
+typedef struct {
+    kira_huge_buf_t            arena;
+    kira_dyld4_export_entry_t *entries;
+    uint32_t                   count;
+    bool                       uses_hugepage;
+} kira_dyld4_export_table_t;
 
 /* Caller-provided symbol resolution callback for chained binds */
 typedef int (*kira_dyld4_resolve_sym_fn)(void *ctx,
@@ -620,6 +662,62 @@ int kira_dyld4_pac_tuple_digest(const uint8_t boot_nonce[16],
  */
 int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
                                 const kira_dyld4_pac_tuple_t *tuple);
+
+/*
+ * Contract: kira_dyld4_read_uleb128
+ *   requires:   buf != NULL when len > 0, io_off != NULL, out_val != NULL.
+ *   ensures:    decodes <= 10-byte ULEB128 without 64-bit shift overflow and advances *io_off.
+ *   terminates: O(1) bounded by KIRA_DYLD4_ULEB128_MAX_BYTES.
+ *   effects:    writes *out_val and *io_off.
+ */
+int kira_dyld4_read_uleb128(const uint8_t *buf, size_t len,
+                            size_t *io_off, uint64_t *out_val);
+
+/*
+ * Contract: kira_dyld4_exports_trie_lookup
+ *   requires:   trie != NULL, trie_len > 0, symbol_name != NULL, out_info != NULL.
+ *   ensures:    walks exports trie iteratively with cycle detection and bounded ULEB128 decoding.
+ *   terminates: bounded by KIRA_DYLD4_MAX_TRIE_DEPTH and trie_len.
+ *   effects:    writes *out_info.
+ */
+int kira_dyld4_exports_trie_lookup(const uint8_t *trie, size_t trie_len,
+                                   const char *symbol_name,
+                                   kira_dyld4_export_info_t *out_info);
+
+/*
+ * Contract: kira_dyld4_exports_trie_resolve_addr
+ *   requires:   trie != NULL, trie_len > 0, symbol_name != NULL, out_addr != NULL.
+ *   ensures:    resolves non-reexport symbol address with image bounds and overflow checks.
+ *   terminates: bounded by KIRA_DYLD4_MAX_TRIE_DEPTH and trie_len.
+ *   effects:    writes *out_addr and optional *out_info.
+ */
+int kira_dyld4_exports_trie_resolve_addr(const uint8_t *trie, size_t trie_len,
+                                         const char *symbol_name,
+                                         uint64_t image_base_vmaddr,
+                                         uint64_t image_size,
+                                         uint64_t slide,
+                                         kira_dyld4_export_info_t *out_info,
+                                         uint64_t *out_addr);
+
+/*
+ * Contract: kira_dyld4_exports_trie_table_build
+ *   requires:   trie != NULL, trie_len > 0, out_table != NULL.
+ *   ensures:    validates and materializes all exported symbols into a 2 MiB MADV_HUGEPAGE-capable arena.
+ *   terminates: bounded by trie_len and min(max_exports, KIRA_DYLD4_MAX_EXPORTS).
+ *   effects:    allocates out_table->arena and writes *out_table.
+ */
+int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
+                                        uint32_t max_exports,
+                                        kira_dyld4_export_table_t *out_table);
+
+/*
+ * Contract: kira_dyld4_exports_trie_table_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    frees export table arena and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    releases table->arena.
+ */
+void kira_dyld4_exports_trie_table_free(kira_dyld4_export_table_t *table);
 
 /*
  * Contract: kira_dyld4_fixups_selftest

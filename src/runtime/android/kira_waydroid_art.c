@@ -1,3 +1,10 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 /* SPDX-License-Identifier: MIT
  * KiraOS v0.1.0-alpha — Kira-WaydroidART Implementation
  * 16 KiB-Page-Aware Waydroid + Android ART Runtime Guard
@@ -6,6 +13,7 @@
  */
 
 #include "kira_waydroid_art.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
 
@@ -27,10 +35,24 @@
 #define WART_PT_GNU_RELRO      0x6474E552u
 
 /* Strict-aliasing-safe little-endian readers */
+/*
+ * Contract: wart_rd16le
+ *   requires:   p != NULL with >= 2 readable bytes.
+ *   ensures:    returns little-endian uint16_t without unaligned cast.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint16_t wart_rd16le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Contract: wart_rd32le
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t without unaligned cast.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint32_t wart_rd32le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -38,16 +60,37 @@ static uint32_t wart_rd32le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: wart_rd64le
+ *   requires:   p != NULL with >= 8 readable bytes.
+ *   ensures:    returns little-endian uint64_t without unaligned cast.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint64_t wart_rd64le(const uint8_t *p) {
     return (uint64_t)wart_rd32le(p) | ((uint64_t)wart_rd32le(p + 4) << 32);
 }
 
 /* Little-endian writers for self-test ELF synthesis */
+/*
+ * Contract: wart_wr16le
+ *   requires:   p != NULL with >= 2 writable bytes.
+ *   ensures:    writes v in little-endian order to p[0..1].
+ *   terminates: O(1).
+ *   effects:    writes p[0..1].
+ */
 static void wart_wr16le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
+/*
+ * Contract: wart_wr32le
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    writes v in little-endian order to p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
 static void wart_wr32le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -55,15 +98,37 @@ static void wart_wr32le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+/*
+ * Contract: wart_wr64le
+ *   requires:   p != NULL with >= 8 writable bytes.
+ *   ensures:    writes v in little-endian order to p[0..7].
+ *   terminates: O(1).
+ *   effects:    writes p[0..7].
+ */
 static void wart_wr64le(uint8_t *p, uint64_t v) {
     wart_wr32le(p, (uint32_t)(v & 0xFFFFFFFFULL));
     wart_wr32le(p + 4, (uint32_t)(v >> 32));
 }
 
+/*
+ * Contract: wart_is_pow2_u64
+ *   requires:   none.
+ *   ensures:    returns true iff v != 0 and v is a power of two.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool wart_is_pow2_u64(uint64_t v) {
     return v != 0ULL && (v & (v - 1ULL)) == 0ULL;
 }
 
+/*
+ * Contract: wart_path_is_clean
+ *   requires:   path != NULL (NULL returns false).
+ *   ensures:    returns true iff path is absolute, NUL-terminated within
+ *               KIRA_WART_MAX_PATH_LEN, free of control/backslash/./.. segments.
+ *   terminates: O(min(strlen(path), KIRA_WART_MAX_PATH_LEN)).
+ *   effects:    writes *out_len on true when non-NULL.
+ */
 static bool wart_path_is_clean(const char *path, size_t *out_len) {
     if (path == NULL) {
         return false;
@@ -106,6 +171,13 @@ static bool wart_path_is_clean(const char *path, size_t *out_len) {
     return true;
 }
 
+/*
+ * Contract: wart_node_matches_under_root
+ *   requires:   root != NULL, expected_leaf != NULL, root_len < KIRA_WART_MAX_PATH_LEN.
+ *   ensures:    returns true iff node equals "<root>/<expected_leaf>" cleanly.
+ *   terminates: O(KIRA_WART_MAX_PATH_LEN).
+ *   effects:    none (pure).
+ */
 static bool wart_node_matches_under_root(const char *root,
                                          size_t root_len,
                                          const char *node,
@@ -133,6 +205,13 @@ static bool wart_node_matches_under_root(const char *root,
     return true;
 }
 
+/*
+ * Contract: kira_wart_init
+ *   requires:   ctx != NULL, host_ram_mib > 0.
+ *   ensures:    initializes *ctx with cgroupv2 slice budgets or returns ERR_BUDGET (< 2048 MiB).
+ *   terminates: O(1).
+ *   effects:    zeros and initializes *ctx (0 B .bss).
+ */
 kira_wart_rc_t kira_wart_init(kira_wart_ctx_t *ctx, uint32_t host_ram_mib) {
     if (ctx == NULL || host_ram_mib == 0u) {
         return KIRA_WART_ERR_ARG;
@@ -166,6 +245,14 @@ kira_wart_rc_t kira_wart_init(kira_wart_ctx_t *ctx, uint32_t host_ram_mib) {
     return KIRA_WART_OK;
 }
 
+/*
+ * Contract: kira_wart_verify_binderfs_isolation
+ *   requires:   ctx != NULL, ctx->initialized, cfg != NULL.
+ *   ensures:    sets ctx->binderfs_isolated iff private mount ns, parent binder-control
+ *               unmounted before pivot_root, and binder/hwbinder/vndbinder confined.
+ *   terminates: O(KIRA_WART_MAX_PATH_LEN).
+ *   effects:    updates ctx->binderfs_isolated.
+ */
 kira_wart_rc_t kira_wart_verify_binderfs_isolation(
     kira_wart_ctx_t *ctx,
     const kira_wart_binderfs_cfg_t *cfg) {
@@ -207,6 +294,14 @@ kira_wart_rc_t kira_wart_verify_binderfs_isolation(
     return KIRA_WART_OK;
 }
 
+/*
+ * Contract: kira_wart_audit_elf16k
+ *   requires:   elf_buf != NULL, elf_len >= WART_ELF64_HDR_SIZE.
+ *   ensures:    validates ELF64 LE PT_LOAD 16 KiB alignment/congruence and PT_GNU_RELRO
+ *               16 KiB end alignment; updates ctx audit counters if ctx != NULL.
+ *   terminates: O(phnum), bounded by KIRA_WART_MAX_PHNUM.
+ *   effects:    updates *ctx audit fields and *out_report if non-NULL.
+ */
 kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
                                       const uint8_t *elf_buf,
                                       size_t elf_len,
@@ -348,6 +443,14 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
     return rc;
 }
 
+/*
+ * Contract: kira_wart_validate_dmabuf
+ *   requires:   out != NULL, drm_format != 0, tranches != NULL when tranche_count > 0.
+ *   ensures:    selects exact tranche match or recoverable XRGB8888 linear fallback
+ *               with disconnect_wayland == false.
+ *   terminates: O(tranche_count).
+ *   effects:    writes *out and increments ctx->dmabuf_fallbacks on fallback.
+ */
 kira_wart_rc_t kira_wart_validate_dmabuf(
     kira_wart_ctx_t *ctx,
     const kira_wart_dmabuf_tranche_t *tranches,
@@ -387,6 +490,13 @@ kira_wart_rc_t kira_wart_validate_dmabuf(
     return KIRA_WART_FALLBACK_LINEAR;
 }
 
+/*
+ * Contract: kira_wart_should_freeze
+ *   requires:   none.
+ *   ensures:    returns true iff idle_ms >= KIRA_WART_FREEZE_IDLE_MS or ai_inference_active.
+ *   terminates: O(1).
+ *   effects:    updates ctx->frozen if ctx != NULL.
+ */
 bool kira_wart_should_freeze(kira_wart_ctx_t *ctx,
                              uint64_t idle_ms,
                              bool ai_inference_active) {
@@ -398,6 +508,51 @@ bool kira_wart_should_freeze(kira_wart_ctx_t *ctx,
 }
 
 /* Helper: construct a minimal ELF64 image with 2 PT_LOAD + 1 PT_GNU_RELRO */
+/*
+ * Contract: wart_score_launch_anomaly_i8
+ *   requires:   none (NULL or uninitialized ctx fails closed with 127).
+ *   ensures:    returns 0-float INT8 Waydroid/ART launch anomaly score in [0, 127].
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t wart_score_launch_anomaly_i8(const kira_wart_ctx_t *ctx,
+                                           const kira_wart_elf16k_report_t *rep) {
+    if (ctx == NULL || !ctx->initialized) {
+        return 127;
+    }
+    int32_t score = 0;
+    if (!ctx->binderfs_isolated) {
+        score += 48;
+    }
+    if (rep != NULL) {
+        if (!rep->pt_load_ok) {
+            score += 32;
+        }
+        if (rep->has_relro && !rep->relro_ok) {
+            score += 32;
+        }
+    }
+    if (ctx->dmabuf_fallbacks > 4u) {
+        score += 16;
+    }
+    if (ctx->elf_audits_failed > 0u) {
+        score += 24;
+    }
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: wart_build_test_elf
+ *   requires:   buf != NULL with >= 256 writable bytes.
+ *   ensures:    synthesizes ELF64 LE test image with 2 PT_LOAD + 1 PT_GNU_RELRO.
+ *   terminates: O(1).
+ *   effects:    writes buf[0..255].
+ */
 static void wart_build_test_elf(uint8_t buf[256],
                                 uint64_t load_align,
                                 uint64_t relro_vaddr,
@@ -445,6 +600,14 @@ static void wart_build_test_elf(uint8_t buf[256],
     wart_wr64le(ph2 + 48u, 1ULL);
 }
 
+/*
+ * Contract: kira_wart_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff RAM budget, binderfs, ELF 16 KiB, dmabuf, freeze,
+ *               2 MiB HugePage (>4 MiB), and 0-float INT8 guard checks pass.
+ *   terminates: O(1).
+ *   effects:    temporary stack and hugepage allocations freed before return (0 B .bss).
+ */
 int kira_wart_selftest(void) {
     kira_wart_ctx_t ctx;
 
@@ -560,6 +723,38 @@ int kira_wart_selftest(void) {
     wart_wr64le(elf + 32u, 16ULL);
     if (kira_wart_audit_elf16k(&ctx, elf, sizeof(elf), &rep) != KIRA_WART_ERR_BAD_ELF) {
         return -17;
+    }
+
+    /* 6. > 4 MiB (6 MiB) 2 MiB MADV_HUGEPAGE arena + 0-float INT8 anomaly guard */
+    const size_t huge_bytes = (size_t)6u * 1024u * 1024u;
+    kira_huge_buf_t huge_elf;
+    if (!kira_huge_alloc_tier(huge_bytes, KIRA_HUGE_TIER_2M, true, &huge_elf)) {
+        return -18;
+    }
+    if (!kira_huge_truss_buf_valid(&huge_elf, huge_bytes) ||
+        huge_elf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_huge_free(&huge_elf);
+        return -19;
+    }
+    wart_build_test_elf((uint8_t *)huge_elf.ptr, (uint64_t)KIRA_WART_PAGE_16K, 0x8000ULL, 0x4000ULL);
+    if (kira_wart_audit_elf16k(&ctx, (const uint8_t *)huge_elf.ptr, huge_bytes, &rep) != KIRA_WART_OK ||
+        !rep.dex2oat_ready) {
+        kira_huge_free(&huge_elf);
+        return -20;
+    }
+    kira_huge_free(&huge_elf);
+
+    if (wart_score_launch_anomaly_i8(NULL, NULL) != 127) {
+        return -21;
+    }
+    ctx.binderfs_isolated = true;
+    ctx.elf_audits_failed = 0u;
+    if (wart_score_launch_anomaly_i8(&ctx, &rep) != 0) {
+        return -22;
+    }
+    ctx.binderfs_isolated = false;
+    if (wart_score_launch_anomaly_i8(&ctx, &rep) < 48) {
+        return -23;
     }
 
     return 0;

@@ -2,6 +2,8 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_exec_pe64.h"
+#include "kira_hugepage.h"
+#include "kira_pe.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -445,11 +447,63 @@ static void test_security_and_validation_rejections(void) {
     free(pe);
 }
 
+static void test_large_2mib_hugepage_and_ordinals(void) {
+    /* 1. Verify Layer-3 PE selftest passes */
+    EXPECT(kira_pe_selftest_layer3() == 0, "kira_pe_selftest_layer3() passes");
+
+    /* 2. Verify ordinal & expanded KnownDlls import resolution */
+    uint64_t addr = 0U;
+    EXPECT(kira_exec_pe64_resolve_import("kernel32.dll", "#1", &addr) == KIRA_PE64_OK && addr != 0U,
+           "resolve kernel32.dll ordinal #1 (GetCurrentProcessId)");
+    EXPECT(kira_exec_pe64_resolve_import("kernel32.dll", "GetCurrentThreadId", &addr) == KIRA_PE64_OK && addr != 0U,
+           "resolve kernel32.dll!GetCurrentThreadId");
+    EXPECT(kira_exec_pe64_resolve_import("kernel32.dll", "QueryPerformanceCounter", &addr) == KIRA_PE64_OK && addr != 0U,
+           "resolve kernel32.dll!QueryPerformanceCounter");
+    EXPECT(kira_exec_pe64_resolve_import("ntdll.dll", "RtlExitUserProcess", &addr) == KIRA_PE64_OK && addr != 0U,
+           "resolve ntdll.dll!RtlExitUserProcess");
+
+    /* 3. Load & execute a 6 MiB PE32+ image (NO 4 MiB cap; 2 MiB HugePage tier) */
+    const size_t pe_len = 0x800U;
+    uint8_t *pe = (uint8_t *)calloc(1U, pe_len);
+    EXPECT(pe != NULL, "calloc 6 MiB virtual PE32+ header buffer");
+    if (pe == NULL) {
+        return;
+    }
+
+    const test_sec_spec_t secs[2] = {
+        { ".text", 0x1000U, 0x200U, 0x400U, 0x200U,
+          KIRA_PE64_SCN_CNT_CODE | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_EXECUTE },
+        { ".data", 0x2000U, 0x5FE000U, 0x600U, 0x200U,
+          KIRA_PE64_SCN_CNT_INITIALIZED_DATA | KIRA_PE64_SCN_MEM_READ | KIRA_PE64_SCN_MEM_WRITE }
+    };
+    write_pe64_headers(pe, 0x1000U, 0x0000000140000000ULL, 0x00600000U,
+                       secs, 2U, 0U, 0U, 0U, 0U);
+
+    /* mov rax, 0x600000; ret */
+    const uint8_t code[] = { 0xB8, 0x00, 0x00, 0x60, 0x00, 0xC3 };
+    memcpy(pe + 0x400U, code, sizeof(code));
+
+    kira_pe64_image_t img;
+    kira_pe64_status_t st = kira_exec_pe64_load(pe, pe_len, &img);
+    EXPECT(st == KIRA_PE64_OK, "load 6 MiB PE32+ image (no 4 MiB cap)");
+    EXPECT(img.mapped_size >= 0x00600000U, "mapped_size >= 6 MiB");
+    EXPECT(((uintptr_t)img.base & (KIRA_HUGEPAGE_SIZE - 1U)) == 0U,
+           "6 MiB PE32+ image base is 2 MiB HugePage aligned");
+
+    uint64_t ret = 0U;
+    st = kira_exec_pe64_call_entry(&img, 0U, 0U, 0U, 0U, &ret);
+    EXPECT(st == KIRA_PE64_OK && ret == 0x600000ULL, "6 MiB PE32+ entry returned 0x600000");
+
+    kira_exec_pe64_unload(&img);
+    free(pe);
+}
+
 int main(void) {
     test_live_entry_const_and_math();
     test_dir64_reloc_and_section_perms();
     test_iat_resolution_and_live_stubs();
     test_security_and_validation_rejections();
+    test_large_2mib_hugepage_and_ordinals();
 
     printf("test_exec_pe64: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

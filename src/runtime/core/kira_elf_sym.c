@@ -401,8 +401,56 @@ typedef struct {
     uint32_t bucket;
 } kira_elfsym_sort_item_t;
 
-/* Allocate zero-initialized output buffer; advise 2 MiB THP for >= 2 MiB tables. */
+/*
+ * Score ELF64 symbol/hash view anomalies using 0-float INT8 arithmetic.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL/corrupt/missing tables).
+ *               Returns 0 for a clean DT_GNU_HASH-backed lookup with <= 16 probes.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static int8_t elfsym_view_anomaly_guard_i8(const kira_elfsym_view_t *view,
+                                           uint32_t chain_probes,
+                                           bool corrupt) {
+    if (view == NULL || view->dynsym == NULL || view->dynstr == NULL || corrupt) {
+        return (int8_t)127;
+    }
+    if (view->gnu_hash == NULL && view->sysv_hash == NULL) {
+        return (int8_t)127;
+    }
+    int32_t score = 0;
+    if (view->gnu_hash == NULL) {
+        score += 24;
+    }
+    if (chain_probes > 16u) {
+        score += 32;
+    }
+    if ((view->dynsym_len % KIRA_ELFSYM_SYM_SIZE) != 0u) {
+        score += 48;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Allocate zero-initialized output buffer; advise 2 MiB THP for >= 2 MiB tables.
+ *
+ * Contract:
+ *   requires:   Any size_t allocation size.
+ *   ensures:    Returns zeroed heap buffer (2 MiB aligned + MADV_HUGEPAGE when
+ *               size >= KIRA_HUGEPAGE_SIZE) or NULL on OOM.
+ *   terminates: Always terminates in O(size) time.
+ *   effects:    Allocates heap memory via aligned_alloc or calloc.
+ */
 static uint8_t *kira_elfsym_alloc_zeroed_output(size_t size) {
+    if (size == 0u) {
+        size = 1u;
+    }
     if (size >= KIRA_HUGEPAGE_SIZE) {
         size_t aligned_sz = kira_huge_align_up(size, KIRA_HUGEPAGE_SIZE);
         if (aligned_sz != 0u) {
@@ -1016,7 +1064,10 @@ int kira_elfsym_lookup_sysv(const kira_elfsym_view_t *view,
     uint32_t h = kira_elfsym_sysv_hash_len(name, &name_len);
     stats.hash_value = h;
 
-    uint32_t sym_idx = kira_elfsym_rd32(bucket_ptr + (size_t)(h % hdr.nbucket) * 4u);
+    uint32_t bucket_idx = kira_huge_truss_is_pow2((size_t)hdr.nbucket)
+                              ? (h & (hdr.nbucket - 1u))
+                              : (h % hdr.nbucket);
+    uint32_t sym_idx = kira_elfsym_rd32(bucket_ptr + (size_t)bucket_idx * 4u);
     if (sym_idx == KIRA_ELFSYM_STN_UNDEF) {
         stats.bucket_empty = true;
         if (out_stats) *out_stats = stats;
@@ -1078,7 +1129,7 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
                        uint32_t *out_idx,
                        kira_elfsym_sym_t *out_sym,
                        kira_elfsym_lookup_stats_t *out_stats) {
-    if (!view || !name) {
+    if (!view || !name || elfsym_view_anomaly_guard_i8(view, 0u, false) == (int8_t)127) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
     if (view->gnu_hash && view->gnu_hash_len >= KIRA_ELFSYM_GNU_HEADER_SIZE) {

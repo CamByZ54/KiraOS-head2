@@ -1,6 +1,42 @@
 #include "kira_uring_netpipe.h"
+#include "kira_hugepage.h"
 
+#include <stdatomic.h>
 #include <string.h>
+
+#define KIRA_L3_RING_MAGIC        0x4B4C3352u /* "KL3R" */
+#define KIRA_L3_RING_MIN_CAP      4096u
+#define KIRA_L3_Q7_IDLE_SHRINK    16
+#define KIRA_L3_Q7_FLUSH_BATCH    96
+#define KIRA_L3_Q7_BACKPRESSURE   120
+
+typedef enum {
+    KIRA_L3_BP_NONE         = 0,
+    KIRA_L3_BP_IDLE_SHRINK  = 1,
+    KIRA_L3_BP_FLUSH_BATCH  = 2,
+    KIRA_L3_BP_BACKPRESSURE = 3
+} kira_l3_bp_action_t;
+
+typedef struct {
+    uint32_t        magic;
+    uint32_t        flags;
+    size_t          cap_bytes; /* Unbounded power-of-two >= 4096 (no 4 MiB cap) */
+    size_t          mask;
+    kira_huge_buf_t arena;
+    _Alignas(64) _Atomic size_t head;
+    _Alignas(64) _Atomic size_t tail;
+} kira_l3_ring_t;
+
+_Static_assert(sizeof(kira_unp_ctx_t) < 65536u,
+               "kira_unp_ctx_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_unp_caps_t) < 65536u,
+               "kira_unp_caps_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_unp_spa_t) < 65536u,
+               "kira_unp_spa_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_l3_ring_t) < 4096u,
+               "kira_l3_ring_t descriptor must stay < 4 KiB");
+_Static_assert(sizeof(kira_l3_ring_t) < 65536u,
+               "kira_l3_ring_t must stay below 64 KiB stack frame limit");
 
 /*
  * Contract: kira_unp_valid_quantum
@@ -381,6 +417,192 @@ const char *kira_unp_backend_name(kira_unp_backend_t backend) {
 }
 
 /*
+ * Contract: kira_l3_ring_init_huge
+ *   requires:   ring != NULL; cap_bytes is a power of two >= KIRA_L3_RING_MIN_CAP (4096).
+ *               No 4 MiB cap is imposed.
+ *   ensures:    allocates 2 MiB HugePage tier arena via kira_huge_alloc_tier, verifies
+ *               kira_huge_truss_buf_valid, initializes cacheline-padded atomic head/tail = 0.
+ *   terminates: always, in O(1) syscall time.
+ *   effects:    mutates *ring; allocates HugePage-backed anonymous arena.
+ */
+static int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
+    if (ring == NULL || cap_bytes < KIRA_L3_RING_MIN_CAP ||
+        !kira_huge_truss_is_pow2(cap_bytes)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    memset(ring, 0, sizeof(*ring));
+    if (!kira_huge_alloc_tier(cap_bytes, KIRA_HUGE_TIER_2M, true, &ring->arena)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->arena, cap_bytes)) {
+        kira_huge_free(&ring->arena);
+        return KIRA_UNP_ERR_INVAL;
+    }
+    ring->magic = KIRA_L3_RING_MAGIC;
+    ring->cap_bytes = cap_bytes;
+    ring->mask = cap_bytes - 1u;
+    atomic_init(&ring->head, 0u);
+    atomic_init(&ring->tail, 0u);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_ring_destroy
+ *   requires:   ring may be NULL or initialized.
+ *   ensures:    releases HugePage arena via kira_huge_free and zeroes *ring.
+ *   terminates: always, in O(1) time.
+ *   effects:    frees ring->arena and clears *ring.
+ */
+static void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->arena);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: kira_l3_ring_pressure_q7
+ *   requires:   ring != NULL and initialized with power-of-two cap_bytes > 0.
+ *   ensures:    returns 0-float INT8 Q7 pressure in [0, 127] as
+ *               (used_bytes * 127ULL) / cap_bytes, or 127 fail-closed on invalid ring.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure atomic acquire load of head and tail).
+ */
+static int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
+    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC || ring->cap_bytes == 0u) {
+        return (int8_t)127;
+    }
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t used = head - tail;
+    if (used > ring->cap_bytes) {
+        return (int8_t)127;
+    }
+    uint64_t q7 = ((uint64_t)used * 127ULL) / (uint64_t)ring->cap_bytes;
+    if (q7 > 127ULL) {
+        q7 = 127ULL;
+    }
+    return (int8_t)q7;
+}
+
+/*
+ * Contract: kira_l3_ring_backpressure_action
+ *   requires:   ring != NULL (or NULL for fail-closed BACKPRESSURE).
+ *   ensures:    maps Q7 pressure to {BACKPRESSURE (>=120), FLUSH_BATCH (>=96),
+ *               IDLE_SHRINK (<16), NONE}.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (read-only).
+ */
+static kira_l3_bp_action_t kira_l3_ring_backpressure_action(const kira_l3_ring_t *ring) {
+    int8_t q7 = kira_l3_ring_pressure_q7(ring);
+    if (q7 >= KIRA_L3_Q7_BACKPRESSURE) {
+        return KIRA_L3_BP_BACKPRESSURE;
+    }
+    if (q7 >= KIRA_L3_Q7_FLUSH_BATCH) {
+        return KIRA_L3_BP_FLUSH_BATCH;
+    }
+    if (q7 < KIRA_L3_Q7_IDLE_SHRINK) {
+        return KIRA_L3_BP_IDLE_SHRINK;
+    }
+    return KIRA_L3_BP_NONE;
+}
+
+/*
+ * Contract: kira_l3_ring_write
+ *   requires:   ring != NULL, src != NULL (len readable bytes).
+ *   ensures:    copies up to min(len, free_space) bytes in at most 2 contiguous
+ *               wraparound memcpy segments and publishes head with memory_order_release.
+ *   terminates: always, in O(1) memcpy segments.
+ *   effects:    mutates ring->arena.ptr and ring->head.
+ */
+static size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t len) {
+    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC ||
+        ring->arena.ptr == NULL || src == NULL || len == 0u) {
+        return 0u;
+    }
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t used = head - tail;
+    if (used >= ring->cap_bytes) {
+        return 0u;
+    }
+    size_t avail = ring->cap_bytes - used;
+    size_t to_write = (len < avail) ? len : avail;
+    size_t off = head & ring->mask;
+    size_t first = ring->cap_bytes - off;
+    if (first > to_write) {
+        first = to_write;
+    }
+    uint8_t *dst = (uint8_t *)ring->arena.ptr;
+    const uint8_t *s = (const uint8_t *)src;
+    memcpy(dst + off, s, first);
+    if (to_write > first) {
+        memcpy(dst, s + first, to_write - first);
+    }
+    atomic_store_explicit(&ring->head, head + to_write, memory_order_release);
+    return to_write;
+}
+
+/*
+ * Contract: kira_l3_ring_read
+ *   requires:   ring != NULL, dst != NULL (len writable bytes).
+ *   ensures:    copies up to min(len, used_bytes) bytes in at most 2 contiguous
+ *               wraparound memcpy segments and publishes tail with memory_order_release.
+ *   terminates: always, in O(1) memcpy segments.
+ *   effects:    mutates dst and ring->tail.
+ */
+static size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
+    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC ||
+        ring->arena.ptr == NULL || dst == NULL || len == 0u) {
+        return 0u;
+    }
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t used = head - tail;
+    if (used == 0u) {
+        return 0u;
+    }
+    size_t to_read = (len < used) ? len : used;
+    size_t off = tail & ring->mask;
+    size_t first = ring->cap_bytes - off;
+    if (first > to_read) {
+        first = to_read;
+    }
+    const uint8_t *src = (const uint8_t *)ring->arena.ptr;
+    uint8_t *d = (uint8_t *)dst;
+    memcpy(d, src + off, first);
+    if (to_read > first) {
+        memcpy(d + first, src, to_read - first);
+    }
+    atomic_store_explicit(&ring->tail, tail + to_read, memory_order_release);
+    return to_read;
+}
+
+/*
+ * Contract: kira_l3_ring_bridge_send_zc
+ *   requires:   ring != NULL, unp != NULL.
+ *   ensures:    returns true iff ring has >= KIRA_UNP_SEND_ZC_MIN_BYTES (4096) queued
+ *               or Q7 pressure >= 96 (FLUSH_BATCH) and kira_unp_should_send_zc(unp, used) holds.
+ *               Issues kira_huge_dontneed when ring is empty and mapped_len >= KIRA_HUGEPAGE_SIZE.
+ *   terminates: always, in O(1) time.
+ *   effects:    optional MADV_DONTNEED advisory when idle and empty.
+ */
+static bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx_t *unp) {
+    if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC || unp == NULL) {
+        return false;
+    }
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t used = head - tail;
+    if (used == 0u && ring->arena.mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_dontneed(ring->arena.ptr, ring->arena.mapped_len);
+        return false;
+    }
+    return kira_unp_should_send_zc(unp, used);
+}
+
+/*
  * Contract: kira_unp_selftest
  *   requires:   true (self-contained; allocates only small stack structs < 1 KiB).
  *   ensures:    verifies initialization, EPOLL fallback, SQPOLL prohibition,
@@ -598,6 +820,60 @@ int kira_unp_selftest(void) {
         (ctx.landlock_abi != KIRA_UNP_LL_ABI_MAX)) {
         return -28;
     }
+
+    /* 11. R8 Layer-3 2 MiB HugePage SPSC ring, 2-segment wraparound, Q7 backpressure, SEND_ZC */
+    kira_l3_ring_t ring;
+    if (kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK) {
+        return -29;
+    }
+    uint8_t blk[4096];
+    memset(blk, 0xA5, sizeof(blk));
+
+    /* Advance head/tail near end of 2 MiB ring to exercise 2-segment wraparound memcpy */
+    atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE - 2048u, memory_order_relaxed);
+    atomic_store_explicit(&ring.tail, KIRA_HUGEPAGE_SIZE - 2048u, memory_order_relaxed);
+    if (kira_l3_ring_write(&ring, blk, sizeof(blk)) != sizeof(blk)) {
+        kira_l3_ring_destroy(&ring);
+        return -30;
+    }
+    if (kira_l3_ring_backpressure_action(&ring) != KIRA_L3_BP_IDLE_SHRINK) {
+        kira_l3_ring_destroy(&ring);
+        return -31;
+    }
+    /* Enable send_zc on ctx and verify 4096-byte SEND_ZC bridge */
+    caps.uring_setup_flags = 0u;
+    caps.landlock_abi = KIRA_UNP_LL_ABI_MAX;
+    caps.has_send_zc = true;
+    caps.payload_bytes = 4096u;
+    if (kira_unp_select_backend(&ctx, &caps) != KIRA_UNP_OK ||
+        !kira_l3_ring_bridge_send_zc(&ring, &ctx)) {
+        kira_l3_ring_destroy(&ring);
+        return -32;
+    }
+    uint8_t out_blk[4096];
+    if (kira_l3_ring_read(&ring, out_blk, sizeof(out_blk)) != sizeof(out_blk) ||
+        memcmp(blk, out_blk, sizeof(blk)) != 0) {
+        kira_l3_ring_destroy(&ring);
+        return -33;
+    }
+    /* Empty ring triggers idle MADV_DONTNEED and returns false for SEND_ZC */
+    if (kira_l3_ring_bridge_send_zc(&ring, &ctx)) {
+        kira_l3_ring_destroy(&ring);
+        return -34;
+    }
+    /* Simulate >= 96 and >= 120 Q7 pressure thresholds */
+    atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring.head, (KIRA_HUGEPAGE_SIZE * 3u) / 4u + 65536u, memory_order_relaxed);
+    if (kira_l3_ring_backpressure_action(&ring) != KIRA_L3_BP_FLUSH_BATCH) {
+        kira_l3_ring_destroy(&ring);
+        return -35;
+    }
+    atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE - 4096u, memory_order_relaxed);
+    if (kira_l3_ring_backpressure_action(&ring) != KIRA_L3_BP_BACKPRESSURE) {
+        kira_l3_ring_destroy(&ring);
+        return -36;
+    }
+    kira_l3_ring_destroy(&ring);
 
     return KIRA_UNP_OK;
 }

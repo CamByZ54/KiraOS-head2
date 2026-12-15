@@ -64,6 +64,11 @@ extern "C" {
 #define KIRA_MACHO_UNIXTHREAD_MIN_SIZE     16U
 #define KIRA_MACHO_CODESIG_MIN_SIZE        12U
 #define KIRA_MACHO_CHAINED_FIXUPS_MIN_SIZE 28U
+#define KIRA_MACHO_SYMTAB_CMD_SIZE         24U
+#define KIRA_MACHO_DYSYMTAB_CMD_SIZE       80U
+#define KIRA_MACHO_NLIST64_SIZE            16U
+#define KIRA_MACHO_DYNLIB_MOD64_SIZE       56U
+#define KIRA_MACHO_RELOC_SIZE               8U
 
 /* Bounded view & streaming constants (no whole-file size cap) */
 #define KIRA_MACHO_MAX_FAT_ARCHS        8U
@@ -118,8 +123,10 @@ extern "C" {
 
 /* Load command constants */
 #define KIRA_MACHO_LC_REQ_DYLD         0x80000000U
+#define KIRA_MACHO_LC_SYMTAB           0x00000002U
 #define KIRA_MACHO_LC_THREAD           0x00000004U
 #define KIRA_MACHO_LC_UNIXTHREAD       0x00000005U
+#define KIRA_MACHO_LC_DYSYMTAB         0x0000000BU
 #define KIRA_MACHO_LC_LOAD_DYLIB       0x0000000CU
 #define KIRA_MACHO_LC_ID_DYLIB         0x0000000DU
 #define KIRA_MACHO_LC_LOAD_DYLINKER    0x0000000EU
@@ -265,6 +272,24 @@ typedef struct {
     uint32_t cryptoff;
     uint32_t cryptsize;
     uint32_t cryptid;
+
+    /* LC_SYMTAB symbol & string table */
+    bool     has_symtab;
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+
+    /* LC_DYSYMTAB dynamic symbol table */
+    bool     has_dysymtab;
+    uint32_t ilocalsym;
+    uint32_t nlocalsym;
+    uint32_t iextdefsym;
+    uint32_t nextdefsym;
+    uint32_t iundefsym;
+    uint32_t nundefsym;
+    uint32_t indirectsymoff;
+    uint32_t nindirectsyms;
 } kira_macho_slice_t;
 
 typedef struct {
@@ -395,6 +420,19 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
                                   kira_macho_exec_arena_t *out_arena);
 
 /*
+ * Contract: kira_macho_prepare_exec_arena_fd
+ *   requires:   slice != NULL, fd >= 0, out_arena != NULL.
+ *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, streams file-backed
+ *               segments via pread, resolves executable entry point, and applies W^X mprotect.
+ *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS and segment filesize.
+ *   effects:    reads fd via pread, allocates hugepage-backed arena, writes *out_arena, calls mprotect.
+ */
+int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
+                                     int fd,
+                                     kira_macho_exec_arena_t *out_arena);
+
+/*
  * Contract: kira_macho_free_exec_arena
  *   requires:   arena may be NULL or initialized by kira_macho_prepare_exec_arena.
  *   ensures:    releases backing hugepage/heap buffer and zeroes *arena.
@@ -403,26 +441,117 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
  */
 void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena);
 
-/* Query helpers */
+/*
+ * Contract: kira_macho_find_slice
+ *   requires:   none (returns NULL if idx == NULL).
+ *   ensures:    returns pointer to first matching slice in idx or NULL.
+ *   terminates: bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    none (pure)
+ */
 const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t *idx, uint32_t cputype);
+
+/*
+ * Contract: kira_macho_find_slice_exact
+ *   requires:   none (returns NULL if idx == NULL).
+ *   ensures:    returns exact (cputype, cpusubtype) match if present, else first cputype match, or NULL.
+ *   terminates: bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    none (pure)
+ */
+const kira_macho_fat_arch_t *kira_macho_find_slice_exact(const kira_macho_fat_index_t *idx,
+                                                         uint32_t cputype,
+                                                         uint32_t cpusubtype);
+
+/*
+ * Contract: kira_macho_has_dylib
+ *   requires:   none (returns false on NULL or empty name_substr).
+ *   ensures:    returns true iff any recorded dylib path contains name_substr.
+ *   terminates: bounded by KIRA_MACHO_MAX_DYLIBS.
+ *   effects:    none (pure)
+ */
 bool kira_macho_has_dylib(const kira_macho_slice_t *slice, const char *name_substr);
 
-/* Security-summary helpers */
+/*
+ * Contract: kira_macho_has_pie
+ *   requires:   none
+ *   ensures:    returns true iff slice != NULL and MH_PIE is set.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 bool kira_macho_has_pie(const kira_macho_slice_t *slice);
+
+/*
+ * Contract: kira_macho_get_security_info
+ *   requires:   slice != NULL, out != NULL.
+ *   ensures:    populates *out with derived security flags from slice.
+ *   terminates: O(1)
+ *   effects:    writes *out.
+ */
 int kira_macho_get_security_info(const kira_macho_slice_t *slice, kira_macho_security_t *out);
 
-/* Human-readable formatters */
+/*
+ * Contract: kira_macho_cputype_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O cputype.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_cputype_str(uint32_t cputype);
+
+/*
+ * Contract: kira_macho_filetype_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O filetype.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_filetype_str(uint32_t filetype);
+
+/*
+ * Contract: kira_macho_loadcmd_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O load command.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_loadcmd_str(uint32_t cmd);
+
+/*
+ * Contract: kira_macho_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static error string for err.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_strerror(int err);
+
+/*
+ * Contract: kira_macho_format_version
+ *   requires:   buf != NULL, buf_size > 0.
+ *   ensures:    formats packed X.Y.Z version into buf as NUL-terminated string.
+ *   terminates: O(1)
+ *   effects:    writes buf.
+ */
 int kira_macho_format_version(uint32_t packed, char *buf, size_t buf_size);
+
+/*
+ * Contract: kira_macho_format_summary
+ *   requires:   idx != NULL, buf != NULL, buf_size > 0.
+ *   ensures:    formats human-readable Fat/Thin summary into buf.
+ *   terminates: bounded by idx->slice_count <= KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    writes buf.
+ */
 int kira_macho_format_summary(const kira_macho_fat_index_t *idx,
                               const kira_macho_slice_t *primary,
                               char *buf,
                               size_t buf_size);
 
-/* Built-in selftest suite; returns 0 on PASS */
+/*
+ * Contract: kira_macho_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass.
+ *   terminates: bounded deterministic test suite.
+ *   effects:    creates/unlinks temporary file in /tmp and allocates/frees test arena.
+ */
 int kira_macho_selftest(void);
 
 #ifdef __cplusplus

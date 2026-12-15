@@ -1372,6 +1372,39 @@ kira_spv_status_t kira_spv_builder_finalize(kira_spv_builder_t *b,
     return KIRA_SPV_OK;
 }
 
+/* ========================= 0-Float INT8 Anomaly Guard ========================= */
+
+/*
+ * Contract: kira_spv_module_anomaly_i8
+ *   requires:   none (fail-closed 127 on NULL or invalid SPIR-V header).
+ *   ensures:    returns deterministic 0-float INT8 Q7 complexity/anomaly score
+ *               in [0, 127] without floating-point operations.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t kira_spv_module_anomaly_i8(const kira_spv_module_t *mod) {
+    if (mod == NULL || mod->header.magic != KIRA_SPV_MAGIC ||
+        mod->header.bound == 0u || mod->header.schema != 0u) {
+        return 127;
+    }
+    uint32_t score = 0u;
+    if (!mod->has_memory_model) {
+        score += 16u;
+    }
+    if (mod->header.byte_swapped) {
+        score += 8u;
+    }
+    if (mod->overflow_decoration_count > 0u) {
+        uint32_t ovf = (mod->overflow_decoration_count > 32u)
+                           ? 32u
+                           : mod->overflow_decoration_count;
+        score += ovf;
+    }
+    score += (uint32_t)((mod->capability_count * 24u) / KIRA_SPV_MAX_CAPABILITIES);
+    score += (uint32_t)((mod->entry_point_count * 24u) / KIRA_SPV_MAX_ENTRY_POINTS);
+    return (score > 127u) ? (int8_t)127 : (int8_t)score;
+}
+
 /* ========================= Layer-3 Selftest ========================= */
 
 typedef struct {
@@ -1558,7 +1591,9 @@ int kira_shader_spirv_layer3_selftest(void) {
         strcmp(kira_spv_status_str(KIRA_SPV_OK), "OK") != 0 ||
         kira_spv_id_valid(0u, KIRA_SPV_MAX_BOUND) ||
         !kira_spv_id_valid(1u, KIRA_SPV_MAX_BOUND) ||
-        kira_spv_id_valid(KIRA_SPV_MAX_BOUND, KIRA_SPV_MAX_BOUND)) {
+        kira_spv_id_valid(KIRA_SPV_MAX_BOUND, KIRA_SPV_MAX_BOUND) ||
+        kira_spv_module_anomaly_i8(NULL) != 127 ||
+        kira_spv_module_anomaly_i8(&mod) >= 64) {
         return -14;
     }
 

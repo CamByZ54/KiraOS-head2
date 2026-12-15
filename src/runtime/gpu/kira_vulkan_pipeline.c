@@ -447,8 +447,10 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
     size_t needed = (aligned > KIRA_HUGEPAGE_SIZE - header_sz)
                         ? (header_sz + aligned)
                         : KIRA_HUGEPAGE_SIZE;
-    kira_huge_buf_t buf;
-    if (!kira_huge_alloc(needed, true, &buf)) {
+    kira_huge_buf_t buf = { 0 };
+    if (!kira_huge_alloc(needed, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, needed)) {
+        kira_huge_free(&buf);
         return NULL;
     }
 
@@ -722,7 +724,10 @@ kira_vkpipe_status_t kira_vkpipe_slab_init(
     memcpy(store->header.pipeline_cache_uuid, uuid, KIRA_VKPIPE_UUID_SIZE);
 
     size_t bcount = kira_vkpipe_choose_buckets(max_entries);
-    if (!kira_huge_alloc(bcount * sizeof(kira_vkpipe_slab_entry_t *), true, &store->bucket_arena)) {
+    size_t bbytes = bcount * sizeof(kira_vkpipe_slab_entry_t *);
+    if (!kira_huge_alloc_tier(bbytes, KIRA_HUGE_TIER_64K, true, &store->bucket_arena) ||
+        !kira_huge_truss_buf_valid(&store->bucket_arena, bbytes)) {
+        kira_huge_free(&store->bucket_arena);
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     store->buckets = (kira_vkpipe_slab_entry_t **)store->bucket_arena.ptr;
@@ -1318,7 +1323,10 @@ kira_vkpipe_status_t kira_vkpipe_init(
     memcpy(cache->header.pipeline_cache_uuid, uuid, KIRA_VKPIPE_UUID_SIZE);
 
     size_t bcount = kira_vkpipe_choose_buckets(max_entries);
-    if (!kira_huge_alloc(bcount * sizeof(kira_vkpipe_entry_t *), true, &cache->bucket_arena)) {
+    size_t bbytes = bcount * sizeof(kira_vkpipe_entry_t *);
+    if (!kira_huge_alloc_tier(bbytes, KIRA_HUGE_TIER_64K, true, &cache->bucket_arena) ||
+        !kira_huge_truss_buf_valid(&cache->bucket_arena, bbytes)) {
+        kira_huge_free(&cache->bucket_arena);
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
 
@@ -1857,6 +1865,56 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
 }
 
 /* --------------------------------------------------------------------------
+ * 0-Float INT8 Cache Pressure & Anomaly Guards
+ * -------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_vkpipe_slab_pressure_i8
+ *   requires:   none (fail-closed 127 on NULL or invariant violation).
+ *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
+    if (store == NULL || store->max_entries == 0u || store->max_bytes == 0u ||
+        store->entry_count > store->max_entries ||
+        store->used_bytes > store->max_bytes) {
+        return 127;
+    }
+    uint64_t byte_q7 = (store->used_bytes <= (UINT64_MAX / 95u))
+                           ? ((store->used_bytes * 95u) / store->max_bytes)
+                           : 95u;
+    uint64_t ent_q7 = (store->entry_count <= (UINT64_MAX / 32u))
+                          ? ((store->entry_count * 32u) / store->max_entries)
+                          : 32u;
+    uint64_t total = byte_q7 + ent_q7;
+    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+}
+
+/*
+ * Contract: kira_vkpipe_cache_pressure_i8
+ *   requires:   none (fail-closed 127 on NULL or invariant violation).
+ *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache) {
+    if (cache == NULL || cache->max_entries == 0u || cache->max_bytes == 0u ||
+        cache->entry_count > cache->max_entries ||
+        cache->used_bytes > cache->max_bytes) {
+        return 127;
+    }
+    uint64_t byte_q7 = (cache->used_bytes <= (UINT64_MAX / 95u))
+                           ? ((cache->used_bytes * 95u) / cache->max_bytes)
+                           : 95u;
+    uint64_t ent_q7 = (cache->entry_count <= (UINT64_MAX / 32u))
+                          ? ((cache->entry_count * 32u) / cache->max_entries)
+                          : 32u;
+    uint64_t total = byte_q7 + ent_q7;
+    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+}
+
+/* --------------------------------------------------------------------------
  * Built-in Layer-3 Selftest
  * -------------------------------------------------------------------------- */
 
@@ -1934,6 +1992,14 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
+
+    if (kira_vkpipe_slab_pressure_i8(NULL) != 127 ||
+        kira_vkpipe_cache_pressure_i8(NULL) != 127 ||
+        kira_vkpipe_slab_pressure_i8(&store) >= 64) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
     kira_vkpipe_slab_destroy(&dst);

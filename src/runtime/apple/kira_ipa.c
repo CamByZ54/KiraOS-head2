@@ -137,15 +137,19 @@ static void copy_str(char *dst, size_t dst_cap, const char *src) {
 
 /*
  * Contract: alloc_huge_stage_arena
- *   requires:   out != NULL, needed > 0.
- *   ensures:    on true, out->ptr != NULL and mapped size >= max(needed, 2 MiB)
- *               backed by kira_huge_alloc (MADV_HUGEPAGE on POSIX).
+ *   requires:   out != NULL, needed > 0, needed <= KIRA_IPA_EXTRACT_MAX_BYTES.
+ *   ensures:    on true, out->ptr != NULL and allocated size >= max(needed, 2 MiB)
+ *               backed by kira_huge_alloc (MADV_HUGEPAGE on POSIX, no 4 MiB cap);
+ *               writes allocated capacity to *out_cap if non-NULL.
  *   terminates: O(1) syscall
- *   effects:    allocates virtual memory into *out.
+ *   effects:    allocates virtual memory into *out and writes *out_cap.
  */
-static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out) {
+static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *out_cap) {
     size_t alloc_sz;
-    if (!out || needed == 0U) {
+    if (out_cap) {
+        *out_cap = 0U;
+    }
+    if (!out || needed == 0U || needed > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return false;
     }
     alloc_sz = (needed < KIRA_HUGEPAGE_SIZE)
@@ -154,7 +158,15 @@ static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out) {
     if (alloc_sz == 0U) {
         return false;
     }
-    return kira_huge_alloc(alloc_sz, true, out);
+    if (!kira_huge_alloc(alloc_sz, true, out) ||
+        !kira_huge_truss_buf_valid(out, alloc_sz)) {
+        kira_huge_free(out);
+        return false;
+    }
+    if (out_cap) {
+        *out_cap = (out->mapped_len > 0U) ? out->mapped_len : alloc_sz;
+    }
+    return true;
 }
 
 /*
@@ -227,6 +239,16 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
                 name[i + 1U] >= 0x80U && name[i + 1U] <= 0x9FU) {
                 return 0;
             }
+            /* Reject overlong 3-byte UTF-8, UTF-16 surrogates, overlong 4-byte, and >U+10FFFF */
+            if ((i + 1U) < len) {
+                uint8_t c1 = name[i + 1U];
+                if ((c == 0xE0U && c1 < 0xA0U) ||
+                    (c == 0xEDU && c1 >= 0xA0U) ||
+                    (c == 0xF0U && c1 < 0x90U) ||
+                    (c == 0xF4U && c1 >= 0x90U)) {
+                    return 0;
+                }
+            }
         }
         if (c == '/') {
             size_t comp_len = i - comp_start;
@@ -253,7 +275,11 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
  *   effects:    none (pure)
  */
 static bool has_suffix(const char *s, size_t slen, const char *sfx) {
-    size_t xlen = strlen(sfx);
+    size_t xlen;
+    if (!s || !sfx) {
+        return false;
+    }
+    xlen = strlen(sfx);
     if (slen < xlen) {
         return false;
     }
@@ -277,6 +303,9 @@ static bool parse_payload_entry(const uint8_t *name, size_t len,
     size_t dir_len;
     size_t app_len;
 
+    if (!name || !app_out || app_cap == 0U || !rest_out || !rest_len_out) {
+        return false;
+    }
     if (len <= 8U || memcmp(s, "Payload/", 8U) != 0) {
         return false;
     }
@@ -386,11 +415,12 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
         size_t needed = (total_entries > 0U)
                       ? ((size_t)total_entries * sizeof(kira_ipa_cd_entry_t))
                       : sizeof(kira_ipa_cd_entry_t);
-        if (!alloc_huge_stage_arena(needed, &cd_index->arena)) {
+        size_t arena_cap = 0U;
+        if (!alloc_huge_stage_arena(needed, &cd_index->arena, &arena_cap)) {
             return KIRA_IPA_ERR_OOM;
         }
         cd_index->entries = (kira_ipa_cd_entry_t *)cd_index->arena.ptr;
-        cd_index->capacity = (uint32_t)(needed / sizeof(kira_ipa_cd_entry_t));
+        cd_index->capacity = (uint32_t)(arena_cap / sizeof(kira_ipa_cd_entry_t));
         cd_index->count = 0U;
     }
 
@@ -615,6 +645,12 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
                                      !has_suffix(rest, rest_len, ".png") &&
                                      !has_suffix(rest, rest_len, ".car") &&
                                      !has_suffix(rest, rest_len, ".nib") &&
+                                     !has_suffix(rest, rest_len, ".strings") &&
+                                     !has_suffix(rest, rest_len, ".json") &&
+                                     !has_suffix(rest, rest_len, ".ttf") &&
+                                     !has_suffix(rest, rest_len, ".otf") &&
+                                     !has_suffix(rest, rest_len, ".cer") &&
+                                     !has_suffix(rest, rest_len, ".der") &&
                                      !has_suffix(rest, rest_len, ".mobileprovision");
                     if (exact_match && has_exact_exec) {
                         memset(out, 0, sizeof(*out));
@@ -949,6 +985,52 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
 }
 
 /*
+ * Contract: kira_ipa_extract_entry_huge
+ *   requires:   buf != NULL, out_arena != NULL, out_len != NULL.
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) and
+ *               extracts/inflates the ZIP entry into it; frees arena on error.
+ *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
+ *   effects:    allocates out_arena via kira_huge_alloc and writes *out_len.
+ */
+int kira_ipa_extract_entry_huge(const uint8_t *buf, size_t len,
+                                uint32_t lfh_offset,
+                                uint32_t expected_comp_size,
+                                uint32_t expected_uncomp_size,
+                                kira_huge_buf_t *out_arena,
+                                size_t *out_len,
+                                kira_ipa_inflate_fn inflate_cb,
+                                void *user_ctx) {
+    size_t arena_cap = 0U;
+    size_t needed;
+    int rc;
+
+    if (out_len) {
+        *out_len = 0U;
+    }
+    if (!buf || !out_arena || !out_len) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    memset(out_arena, 0, sizeof(*out_arena));
+    if (expected_uncomp_size == 0xFFFFFFFFU ||
+        expected_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_BAD_ZIP;
+    }
+    needed = (expected_uncomp_size > 0U) ? (size_t)expected_uncomp_size : 1U;
+    if (!alloc_huge_stage_arena(needed, out_arena, &arena_cap)) {
+        return KIRA_IPA_ERR_OOM;
+    }
+    rc = kira_ipa_extract_entry(buf, len, lfh_offset,
+                                expected_comp_size, expected_uncomp_size,
+                                (uint8_t *)out_arena->ptr, arena_cap,
+                                out_len, inflate_cb, user_ctx);
+    if (rc != KIRA_IPA_OK) {
+        kira_huge_free(out_arena);
+        *out_len = 0U;
+    }
+    return rc;
+}
+
+/*
  * Contract: kira_ipa_extract_info_plist
  *   requires:   ipa_buf != NULL, info != NULL, out_buf != NULL, out_len != NULL.
  *   ensures:    extracts Payload/<App>.app/Info.plist into out_buf[0..out_cap-1].
@@ -1026,6 +1108,9 @@ static bool decode_xml_string(const uint8_t *src, size_t slen,
                               char *dst, size_t dst_cap, size_t *out_len) {
     size_t i = 0U;
     size_t w = 0U;
+    if (!src || !dst || dst_cap == 0U || !out_len) {
+        return false;
+    }
 
     while (i < slen) {
         uint8_t c = src[i];
@@ -1078,8 +1163,12 @@ static bool decode_xml_string(const uint8_t *src, size_t slen,
  */
 static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
                                const char *key, char *out, size_t out_cap) {
-    size_t key_len = strlen(key);
+    size_t key_len;
     size_t pos = 0U;
+    if (!xml || !key || !out || out_cap == 0U) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    key_len = strlen(key);
 
     out[0] = '\0';
     while (pos + 5U < xml_len) {
@@ -1141,7 +1230,7 @@ static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
 static bool bplist_read_uint_be(const uint8_t *p, uint8_t width, uint64_t *out) {
     uint64_t v = 0U;
     uint8_t i;
-    if (width != 1U && width != 2U && width != 4U && width != 8U) {
+    if (!p || !out || (width != 1U && width != 2U && width != 4U && width != 8U)) {
         return false;
     }
     for (i = 0U; i < width; i++) {
@@ -1161,7 +1250,7 @@ static bool bplist_read_uint_be(const uint8_t *p, uint8_t width, uint64_t *out) 
 static bool bplist_read_obj_len(const uint8_t *buf, size_t off_tbl_off,
                                 size_t obj_off, uint64_t *out_len, size_t *out_hdr) {
     uint8_t info;
-    if (obj_off >= off_tbl_off) {
+    if (!buf || !out_len || !out_hdr || obj_off >= off_tbl_off) {
         return false;
     }
     info = buf[obj_off] & 0x0FU;
@@ -1212,7 +1301,7 @@ static bool bplist_read_string_obj(const uint8_t *buf, size_t off_tbl_off,
     size_t slen;
     size_t i;
 
-    if (obj_idx >= num_objs) {
+    if (!buf || !out || out_cap == 0U || obj_idx >= num_objs) {
         return false;
     }
     if (!bplist_read_uint_be(buf + off_tbl_off + (size_t)obj_idx * off_sz, off_sz, &obj_off64) ||
@@ -1287,6 +1376,9 @@ static int bplist_parse_keys(const uint8_t *buf, size_t plist_len,
     uint64_t i;
     bool got_exec = false;
 
+    if (!buf || !exec_out || exec_cap == 0U) {
+        return KIRA_IPA_ERR_ARGS;
+    }
     if (plist_len < 8U + KIRA_IPA_BPLIST_TRAILER_SIZE) {
         return KIRA_IPA_ERR_INVALID_PLIST;
     }
@@ -1339,7 +1431,8 @@ static int bplist_parse_keys(const uint8_t *buf, size_t plist_len,
             continue;
         }
         if (strcmp(kbuf, "CFBundleExecutable") == 0) {
-            if (!bplist_read_string_obj(buf, off_tbl_off, off_sz, num_objs, v_ref, exec_out, exec_cap)) {
+            if (got_exec ||
+                !bplist_read_string_obj(buf, off_tbl_off, off_sz, num_objs, v_ref, exec_out, exec_cap)) {
                 return KIRA_IPA_ERR_INVALID_PLIST;
             }
             got_exec = true;
@@ -1463,6 +1556,8 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     char expected_exec_path[KIRA_IPA_PATH_MAX];
     size_t app_len;
     size_t exec_name_len;
+    size_t plist_cap = 0U;
+    size_t exec_cap = 0U;
     int rc;
 
     if (!ipa_buf || !out_bundle) {
@@ -1482,7 +1577,7 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
             out_bundle->ipa_info.info_plist_uncomp_size > 0U
                 ? (size_t)out_bundle->ipa_info.info_plist_uncomp_size
                 : 1U,
-            &out_bundle->plist_arena)) {
+            &out_bundle->plist_arena, &plist_cap)) {
         kira_ipa_cd_index_free(&cd_index);
         kira_ipa_staged_bundle_free(out_bundle);
         return KIRA_IPA_ERR_OOM;
@@ -1490,9 +1585,7 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
 
     rc = kira_ipa_extract_info_plist(ipa_buf, ipa_len, &out_bundle->ipa_info,
                                      (uint8_t *)out_bundle->plist_arena.ptr,
-                                     out_bundle->plist_arena.mapped_len > 0U
-                                         ? out_bundle->plist_arena.mapped_len
-                                         : KIRA_HUGEPAGE_SIZE,
+                                     plist_cap,
                                      &out_bundle->plist_len,
                                      inflate_cb, user_ctx);
     if (rc != KIRA_IPA_OK) {
@@ -1552,7 +1645,7 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
             out_bundle->ipa_info.exec_uncomp_size > 0U
                 ? (size_t)out_bundle->ipa_info.exec_uncomp_size
                 : 1U,
-            &out_bundle->exec_arena)) {
+            &out_bundle->exec_arena, &exec_cap)) {
         kira_ipa_staged_bundle_free(out_bundle);
         return KIRA_IPA_ERR_OOM;
     }
@@ -1560,9 +1653,7 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     rc = kira_ipa_extract_executable(
              ipa_buf, ipa_len, &out_bundle->ipa_info,
              (uint8_t *)out_bundle->exec_arena.ptr,
-             out_bundle->exec_arena.mapped_len > 0U
-                 ? out_bundle->exec_arena.mapped_len
-                 : KIRA_HUGEPAGE_SIZE,
+             exec_cap,
              &out_bundle->exec_len,
              inflate_cb, user_ctx,
              &out_bundle->macho_info);
@@ -1630,6 +1721,9 @@ static int inspect_macho_slice(const uint8_t *buf, size_t len,
     uint32_t aflag;
     uint32_t cmd_align;
 
+    if (!buf || !out) {
+        return KIRA_IPA_ERR_ARGS;
+    }
     if (len < 28U) {
         return KIRA_IPA_ERR_TRUNCATED;
     }
@@ -1870,6 +1964,9 @@ static int extract_entitlements_from_slice(const uint8_t *slice, size_t slice_le
     uint32_t i;
     int rc;
 
+    if (!slice || !out_plist || !out_len) {
+        return KIRA_IPA_ERR_ARGS;
+    }
     memset(&mi, 0, sizeof(mi));
     rc = inspect_macho_slice(slice, slice_len, check_cputype, expected_cpu, &mi);
     if (rc != KIRA_IPA_OK && rc != KIRA_IPA_ERR_FAIRPLAY_ENCRYPTED) {
@@ -2094,6 +2191,331 @@ int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
 }
 
 /*
+ * Contract: inspect_codesig_from_slice
+ *   requires:   slice != NULL, out_cs != NULL.
+ *   ensures:    parses LC_CODE_SIGNATURE CS_SuperBlob, CS_CodeDirectory, entitlements,
+ *               and CMS signature wrapper bounds; zeroes *out_cs on error.
+ *   terminates: bounded by KIRA_IPA_MAX_LOAD_CMDS and KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_cs and optional *out_ent_plist / *out_ent_len.
+ */
+static int inspect_codesig_from_slice(const uint8_t *slice, size_t slice_len,
+                                      bool check_cputype, uint32_t expected_cpu,
+                                      kira_ipa_codesig_info_t *out_cs,
+                                      const uint8_t **out_ent_plist,
+                                      size_t *out_ent_len) {
+    kira_ipa_macho_info_t mi;
+    const uint8_t *sb;
+    size_t sb_cap;
+    uint32_t sb_magic;
+    uint32_t sb_len;
+    uint32_t count;
+    uint32_t i;
+    int rc;
+
+    if (!slice || !out_cs) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    memset(out_cs, 0, sizeof(*out_cs));
+    if (out_ent_plist) {
+        *out_ent_plist = NULL;
+    }
+    if (out_ent_len) {
+        *out_ent_len = 0U;
+    }
+
+    memset(&mi, 0, sizeof(mi));
+    rc = inspect_macho_slice(slice, slice_len, check_cputype, expected_cpu, &mi);
+    if (rc != KIRA_IPA_OK && rc != KIRA_IPA_ERR_FAIRPLAY_ENCRYPTED) {
+        return rc;
+    }
+    if (!mi.has_code_signature) {
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+    if ((size_t)mi.codesig_dataoff > slice_len ||
+        (size_t)mi.codesig_datasize > slice_len - (size_t)mi.codesig_dataoff) {
+        return KIRA_IPA_ERR_TRUNCATED;
+    }
+    if (mi.codesig_datasize < 12U) {
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+
+    sb = slice + (size_t)mi.codesig_dataoff;
+    sb_cap = (size_t)mi.codesig_datasize;
+    sb_magic = rd_be32(sb);
+    sb_len   = rd_be32(sb + 4U);
+    count    = rd_be32(sb + 8U);
+
+    if (sb_magic != KIRA_IPA_CSMAGIC_EMBEDDED_SIGNATURE ||
+        sb_len < 12U || (size_t)sb_len > sb_cap ||
+        count > KIRA_IPA_CS_MAX_BLOBS ||
+        (size_t)count > (size_t)(sb_len - 12U) / 8U) {
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+
+    out_cs->has_superblob = true;
+    out_cs->superblob_len = sb_len;
+    out_cs->blob_count    = count;
+
+    for (i = 0U; i < count; i++) {
+        const uint8_t *idx = sb + 12U + (size_t)i * 8U;
+        uint32_t slot_type = rd_be32(idx);
+        uint32_t slot_off  = rd_be32(idx + 4U);
+        const uint8_t *blob;
+        uint32_t blob_magic;
+        uint32_t blob_len;
+
+        if (slot_off < 12U + count * 8U || slot_off > sb_len || (sb_len - slot_off) < 8U) {
+            memset(out_cs, 0, sizeof(*out_cs));
+            return KIRA_IPA_ERR_BAD_CODESIG;
+        }
+        blob = sb + (size_t)slot_off;
+        blob_magic = rd_be32(blob);
+        blob_len   = rd_be32(blob + 4U);
+        if (blob_len < 8U || blob_len > (sb_len - slot_off)) {
+            memset(out_cs, 0, sizeof(*out_cs));
+            return KIRA_IPA_ERR_BAD_CODESIG;
+        }
+
+        if (slot_type == KIRA_IPA_CSSLOT_CODEDIRECTORY) {
+            uint32_t ident_off;
+            if (blob_magic != KIRA_IPA_CSMAGIC_CODEDIRECTORY || blob_len < 44U) {
+                memset(out_cs, 0, sizeof(*out_cs));
+                return KIRA_IPA_ERR_BAD_CODESIG;
+            }
+            out_cs->has_code_directory = true;
+            out_cs->cd_version    = rd_be32(blob + 8U);
+            out_cs->cd_flags      = rd_be32(blob + 12U);
+            ident_off             = rd_be32(blob + 20U);
+            out_cs->cd_code_limit = rd_be32(blob + 32U);
+            out_cs->cd_hash_size  = (uint32_t)blob[36U];
+            out_cs->cd_hash_type  = (uint32_t)blob[37U];
+            if (ident_off >= 44U && ident_off < blob_len) {
+                size_t max_id = (size_t)(blob_len - ident_off);
+                const uint8_t *nul = (const uint8_t *)memchr(blob + ident_off, '\0', max_id);
+                size_t id_len = nul ? (size_t)(nul - (blob + ident_off)) : max_id;
+                if (id_len >= sizeof(out_cs->signing_id)) {
+                    id_len = sizeof(out_cs->signing_id) - 1U;
+                }
+                memcpy(out_cs->signing_id, blob + ident_off, id_len);
+                out_cs->signing_id[id_len] = '\0';
+            }
+        } else if (slot_type == KIRA_IPA_CSSLOT_ENTITLEMENTS) {
+            if (blob_magic != KIRA_IPA_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
+                memset(out_cs, 0, sizeof(*out_cs));
+                return KIRA_IPA_ERR_BAD_CODESIG;
+            }
+            out_cs->has_entitlements    = true;
+            out_cs->entitlements_offset = mi.codesig_dataoff + slot_off + 8U;
+            out_cs->entitlements_len    = blob_len - 8U;
+            if (out_ent_plist) {
+                *out_ent_plist = blob + 8U;
+            }
+            if (out_ent_len) {
+                *out_ent_len = (size_t)(blob_len - 8U);
+            }
+        } else if (slot_type == KIRA_IPA_CSSLOT_SIGNATURESLOT) {
+            if (blob_magic != KIRA_IPA_CSMAGIC_BLOBWRAPPER) {
+                memset(out_cs, 0, sizeof(*out_cs));
+                return KIRA_IPA_ERR_BAD_CODESIG;
+            }
+            out_cs->has_cms_signature = true;
+        }
+    }
+
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_inspect_codesig
+ *   requires:   macho_buf != NULL, out_cs != NULL.
+ *   ensures:    parses LC_CODE_SIGNATURE SuperBlob from thin or Fat Mach-O;
+ *               zeroes *out_cs on error.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_cs.
+ */
+int kira_ipa_inspect_codesig(const uint8_t *macho_buf, size_t macho_len,
+                             kira_ipa_codesig_info_t *out_cs) {
+    uint32_t magic_be;
+
+    if (out_cs) {
+        memset(out_cs, 0, sizeof(*out_cs));
+    }
+    if (!macho_buf || !out_cs) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (macho_len < 8U) {
+        return KIRA_IPA_ERR_TRUNCATED;
+    }
+
+    magic_be = rd_be32(macho_buf);
+    if (magic_be == KIRA_IPA_FAT_MAGIC_32 || magic_be == KIRA_IPA_FAT_MAGIC_64) {
+        bool fat64 = (magic_be == KIRA_IPA_FAT_MAGIC_64);
+        uint32_t nfat = rd_be32(macho_buf + 4U);
+        size_t entry_sz = fat64 ? 32U : 20U;
+        uint64_t min_slice_off;
+        uint64_t seen_off[KIRA_IPA_MAX_FAT_ARCHS];
+        uint64_t seen_sz[KIRA_IPA_MAX_FAT_ARCHS];
+        uint32_t i;
+        uint32_t j;
+
+        if (nfat == 0U || nfat > KIRA_IPA_MAX_FAT_ARCHS) {
+            return KIRA_IPA_ERR_MACHO_INVALID;
+        }
+        if ((size_t)nfat * entry_sz > macho_len - 8U) {
+            return KIRA_IPA_ERR_TRUNCATED;
+        }
+        min_slice_off = 8U + (uint64_t)nfat * (uint64_t)entry_sz;
+
+        for (i = 0U; i < nfat; i++) {
+            const uint8_t *e = macho_buf + 8U + (size_t)i * entry_sz;
+            uint32_t fat_cpu   = rd_be32(e + 0U);
+            uint64_t slice_off = fat64 ? rd_be64(e + 8U) : (uint64_t)rd_be32(e + 8U);
+            uint64_t slice_sz  = fat64 ? rd_be64(e + 16U) : (uint64_t)rd_be32(e + 12U);
+            int rc;
+
+            if (slice_off < min_slice_off) {
+                return KIRA_IPA_ERR_MACHO_INVALID;
+            }
+            if (slice_off > (uint64_t)macho_len || slice_sz > (uint64_t)macho_len - slice_off ||
+                slice_sz < 28U) {
+                return KIRA_IPA_ERR_TRUNCATED;
+            }
+            for (j = 0U; j < i; j++) {
+                if (u64_ranges_overlap(slice_off, slice_sz, seen_off[j], seen_sz[j])) {
+                    return KIRA_IPA_ERR_MACHO_INVALID;
+                }
+            }
+            seen_off[i] = slice_off;
+            seen_sz[i]  = slice_sz;
+
+            rc = inspect_codesig_from_slice(macho_buf + (size_t)slice_off,
+                                            (size_t)slice_sz, true, fat_cpu,
+                                            out_cs, NULL, NULL);
+            if (rc == KIRA_IPA_OK) {
+                return KIRA_IPA_OK;
+            }
+            if (rc != KIRA_IPA_ERR_BAD_CODESIG) {
+                return rc;
+            }
+        }
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+
+    return inspect_codesig_from_slice(macho_buf, macho_len, false, 0U,
+                                      out_cs, NULL, NULL);
+}
+
+/*
+ * Contract: kira_ipa_verify_codesig_with_hook
+ *   requires:   macho_buf != NULL.
+ *   ensures:    validates CodeSignature structure (if present) and invokes verify_cb
+ *               with parsed metadata and optional entitlements plist.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS and verify_cb.
+ *   effects:    writes *out_cs if non-NULL; invokes verify_cb if non-NULL.
+ */
+int kira_ipa_verify_codesig_with_hook(const uint8_t *macho_buf, size_t macho_len,
+                                      kira_ipa_codesig_verify_fn verify_cb,
+                                      void *user_ctx,
+                                      kira_ipa_codesig_info_t *out_cs) {
+    kira_ipa_codesig_info_t local_cs;
+    const uint8_t *ent_plist = NULL;
+    size_t ent_len = 0U;
+    int rc;
+
+    if (out_cs) {
+        memset(out_cs, 0, sizeof(*out_cs));
+    }
+    if (!macho_buf) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    rc = kira_ipa_inspect_codesig(macho_buf, macho_len, &local_cs);
+    if (rc != KIRA_IPA_OK) {
+        return rc;
+    }
+    if (local_cs.has_entitlements) {
+        int ent_rc = kira_ipa_extract_entitlements(macho_buf, macho_len, &ent_plist, &ent_len);
+        if (ent_rc != KIRA_IPA_OK) {
+            return ent_rc;
+        }
+    }
+    if (out_cs) {
+        *out_cs = local_cs;
+    }
+    if (verify_cb) {
+        int hook_rc = verify_cb(macho_buf, macho_len, &local_cs, ent_plist, ent_len, user_ctx);
+        if (hook_rc != KIRA_IPA_OK) {
+            return (hook_rc < 0) ? hook_rc : KIRA_IPA_ERR_BAD_CODESIG;
+        }
+    }
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_setup_execution
+ *   requires:   ipa_buf != NULL, out_bundle != NULL, out_plan != NULL.
+ *   ensures:    stages bundle in 2 MiB MADV_HUGEPAGE arenas, validates Mach-O/FairPlay,
+ *               runs optional CodeSignature/entitlements hook, and builds translation plan;
+ *               frees arenas on failure.
+ *   terminates: bounded by KIRA_IPA_MAX_CD_ENTRIES and KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    allocates arenas in *out_bundle; writes *out_cs (if non-NULL) and *out_plan.
+ */
+int kira_ipa_setup_execution(const uint8_t *ipa_buf, size_t ipa_len,
+                             kira_ipa_host_arch_t host_arch,
+                             bool prefer_fex,
+                             kira_ipa_inflate_fn inflate_cb, void *inflate_ctx,
+                             kira_ipa_codesig_verify_fn verify_cb, void *verify_ctx,
+                             kira_ipa_staged_bundle_t *out_bundle,
+                             kira_ipa_codesig_info_t *out_cs,
+                             kira_ipa_translation_plan_t *out_plan) {
+    kira_ipa_codesig_info_t local_cs;
+    int rc;
+
+    if (out_cs) {
+        memset(out_cs, 0, sizeof(*out_cs));
+    }
+    if (out_plan) {
+        memset(out_plan, 0, sizeof(*out_plan));
+    }
+    if (!ipa_buf || !out_bundle || !out_plan) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    rc = kira_ipa_prepare_launch(ipa_buf, ipa_len, inflate_cb, inflate_ctx, out_bundle);
+    if (rc != KIRA_IPA_OK) {
+        return rc;
+    }
+
+    memset(&local_cs, 0, sizeof(local_cs));
+    if (out_bundle->macho_info.has_code_signature) {
+        rc = kira_ipa_verify_codesig_with_hook((const uint8_t *)out_bundle->exec_arena.ptr,
+                                               out_bundle->exec_len,
+                                               verify_cb, verify_ctx, &local_cs);
+        if (rc != KIRA_IPA_OK) {
+            kira_ipa_staged_bundle_free(out_bundle);
+            return rc;
+        }
+        if (out_cs) {
+            *out_cs = local_cs;
+        }
+    } else if (verify_cb) {
+        rc = verify_cb((const uint8_t *)out_bundle->exec_arena.ptr,
+                       out_bundle->exec_len, &local_cs, NULL, 0U, verify_ctx);
+        if (rc != KIRA_IPA_OK) {
+            kira_ipa_staged_bundle_free(out_bundle);
+            return (rc < 0) ? rc : KIRA_IPA_ERR_BAD_CODESIG;
+        }
+    }
+
+    rc = kira_ipa_build_translation_plan(&out_bundle->macho_info, host_arch, prefer_fex, out_plan);
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
+    return KIRA_IPA_OK;
+}
+
+/*
  * Contract: wr_le16
  *   requires:   p != NULL with at least 2 writable bytes.
  *   ensures:    writes 16-bit little-endian v at p.
@@ -2167,11 +2589,54 @@ static int selftest_mock_inflate(const uint8_t *comp_data, size_t comp_len,
 }
 
 /*
+ * Contract: kira_ipa_int8_anomaly_score
+ *   requires:   none.
+ *   ensures:    returns 0-float INT8 quantized anomaly score clamped to [0, 127].
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
+static uint8_t kira_ipa_int8_anomaly_score(uint32_t zip_slip_probes,
+                                           uint32_t zip_bomb_probes,
+                                           uint32_t invalid_macho_probes,
+                                           uint32_t sig_rejects) {
+    uint32_t s = zip_slip_probes * 32U + zip_bomb_probes * 32U +
+                 invalid_macho_probes * 16U + sig_rejects * 24U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
+/*
+ * Contract: selftest_codesig_hook
+ *   requires:   cs_info != NULL.
+ *   ensures:    verifies CodeDirectory & signing_id match expected test policy.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int selftest_codesig_hook(const uint8_t *macho_buf, size_t macho_len,
+                                 const kira_ipa_codesig_info_t *cs_info,
+                                 const uint8_t *entitlements_plist,
+                                 size_t entitlements_len,
+                                 void *user_ctx) {
+    const char *expected_id = (const char *)user_ctx;
+    (void)macho_buf;
+    (void)macho_len;
+    (void)entitlements_plist;
+    (void)entitlements_len;
+    if (!cs_info || !cs_info->has_code_directory) {
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+    if (expected_id && strcmp(cs_info->signing_id, expected_id) != 0) {
+        return KIRA_IPA_ERR_BAD_CODESIG;
+    }
+    return KIRA_IPA_OK;
+}
+
+/*
  * Contract: kira_ipa_selftest
  *   requires:   none.
  *   ensures:    runs self-tests for Zip-Slip, zip-bomb, hugepage CD indexing,
  *               Info.plist CFBundleExecutable (XML & bplist00), Mach-O & FairPlay,
- *               entitlements, translation planning, and kira_ipa_prepare_launch;
+ *               entitlements, CodeSignature hooks, >4 MiB hugepage arenas,
+ *               translation planning, and kira_ipa_setup_execution;
  *               returns 0 on pass, negative on failure.
  *   terminates: O(1)
  *   effects:    allocates and frees temporary 2 MiB MADV_HUGEPAGE test arenas.
@@ -2727,6 +3192,154 @@ int kira_ipa_selftest(void) {
             return -40;
         }
         kira_ipa_staged_bundle_free(&bundle);
+    }
+
+    /* 7. Overlong 3-byte UTF-8 path rejection & >4 MiB 2 MiB-aligned hugepage arena */
+    {
+        const uint8_t overlong3[10] = {'P','a','y','/',0xE0U,0x80U,0xAFU,'a','b','c'};
+        kira_huge_buf_t arena5m;
+        size_t cap5m = 0U;
+        if (kira_ipa_is_safe_entry(overlong3, sizeof(overlong3)) != 0) {
+            return -42;
+        }
+        if (!alloc_huge_stage_arena(5U * 1024U * 1024U, &arena5m, &cap5m) ||
+            cap5m < 6U * 1024U * 1024U) {
+            kira_huge_free(&arena5m);
+            return -43;
+        }
+        kira_huge_free(&arena5m);
+    }
+
+    /* 8. CodeSignature CodeDirectory + verification hook + kira_ipa_setup_execution */
+    {
+        static const char plist_xml[] =
+            "<plist><dict>"
+            "<key>CFBundleIdentifier</key><string>org.kiraos.SignedApp</string>"
+            "<key>CFBundleExecutable</key><string>SignedBin</string>"
+            "</dict></plist>";
+        static const char ent_xml[] = "<plist><dict><key>get-task-allow</key><false/></dict></plist>";
+        static const char sign_id[] = "org.kiraos.SignedApp";
+        const char *n_plist = "Payload/SignedApp.app/Info.plist";
+        const char *n_exec  = "Payload/SignedApp.app/SignedBin";
+        size_t lp = strlen(n_plist);
+        size_t le = strlen(n_exec);
+        size_t plen = sizeof(plist_xml) - 1U;
+        size_t ent_len = sizeof(ent_xml) - 1U;
+        size_t sid_len = sizeof(sign_id);
+        uint8_t macho[256];
+        uint8_t zip[1024];
+        size_t cs_off = 72U;
+        size_t cd_rel = 28U;
+        size_t cd_len = 44U + sid_len;
+        size_t ent_rel = cd_rel + cd_len;
+        size_t ent_blob_len = 8U + ent_len;
+        size_t sb_len = ent_rel + ent_blob_len;
+        size_t macho_len = cs_off + sb_len;
+        size_t off = 0U;
+        size_t lfh1_off, lfh2_off, cd_off;
+        kira_ipa_staged_bundle_t bundle;
+        kira_ipa_codesig_info_t cs_info;
+        kira_ipa_translation_plan_t plan;
+
+        memset(macho, 0, sizeof(macho));
+        wr_le32(macho + 0,  KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(macho + 4,  KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(macho + 16, 2U);
+        wr_le32(macho + 20, 40U);
+        wr_le32(macho + 32, KIRA_IPA_LC_BUILD_VERSION);
+        wr_le32(macho + 36, 24U);
+        wr_le32(macho + 40, KIRA_IPA_PLATFORM_IOS);
+        wr_le32(macho + 44, KIRA_IPA_IOS_VER(16, 0, 0));
+        wr_le32(macho + 48, KIRA_IPA_IOS_VER(17, 0, 0));
+        wr_le32(macho + 56, KIRA_IPA_LC_CODE_SIGNATURE);
+        wr_le32(macho + 60, 16U);
+        wr_le32(macho + 64, (uint32_t)cs_off);
+        wr_le32(macho + 68, (uint32_t)sb_len);
+        wr_be32(macho + cs_off + 0U,  KIRA_IPA_CSMAGIC_EMBEDDED_SIGNATURE);
+        wr_be32(macho + cs_off + 4U,  (uint32_t)sb_len);
+        wr_be32(macho + cs_off + 8U,  2U);
+        wr_be32(macho + cs_off + 12U, KIRA_IPA_CSSLOT_CODEDIRECTORY);
+        wr_be32(macho + cs_off + 16U, (uint32_t)cd_rel);
+        wr_be32(macho + cs_off + 20U, KIRA_IPA_CSSLOT_ENTITLEMENTS);
+        wr_be32(macho + cs_off + 24U, (uint32_t)ent_rel);
+        wr_be32(macho + cs_off + cd_rel + 0U,  KIRA_IPA_CSMAGIC_CODEDIRECTORY);
+        wr_be32(macho + cs_off + cd_rel + 4U,  (uint32_t)cd_len);
+        wr_be32(macho + cs_off + cd_rel + 8U,  0x00020400U);
+        wr_be32(macho + cs_off + cd_rel + 20U, 44U);
+        wr_be32(macho + cs_off + cd_rel + 32U, (uint32_t)cs_off);
+        macho[cs_off + cd_rel + 36U] = 32U;
+        macho[cs_off + cd_rel + 37U] = 2U;
+        memcpy(macho + cs_off + cd_rel + 44U, sign_id, sid_len);
+        wr_be32(macho + cs_off + ent_rel + 0U, KIRA_IPA_CSMAGIC_EMBEDDED_ENTITLEMENTS);
+        wr_be32(macho + cs_off + ent_rel + 4U, (uint32_t)ent_blob_len);
+        memcpy(macho + cs_off + ent_rel + 8U, ent_xml, ent_len);
+
+        memset(zip, 0, sizeof(zip));
+        lfh1_off = off;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_LFH);
+        wr_le32(zip + off + 18U, (uint32_t)plen);
+        wr_le32(zip + off + 22U, (uint32_t)plen);
+        wr_le16(zip + off + 26U, (uint16_t)lp);
+        memcpy(zip + off + 30U, n_plist, lp);
+        memcpy(zip + off + 30U + lp, plist_xml, plen);
+        off += 30U + lp + plen;
+        lfh2_off = off;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_LFH);
+        wr_le32(zip + off + 18U, (uint32_t)macho_len);
+        wr_le32(zip + off + 22U, (uint32_t)macho_len);
+        wr_le16(zip + off + 26U, (uint16_t)le);
+        memcpy(zip + off + 30U, n_exec, le);
+        memcpy(zip + off + 30U + le, macho, macho_len);
+        off += 30U + le + macho_len;
+        cd_off = off;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_CDFH);
+        wr_le32(zip + off + 20U, (uint32_t)plen);
+        wr_le32(zip + off + 24U, (uint32_t)plen);
+        wr_le16(zip + off + 28U, (uint16_t)lp);
+        wr_le32(zip + off + 42U, (uint32_t)lfh1_off);
+        memcpy(zip + off + 46U, n_plist, lp);
+        off += 46U + lp;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_CDFH);
+        wr_le32(zip + off + 20U, (uint32_t)macho_len);
+        wr_le32(zip + off + 24U, (uint32_t)macho_len);
+        wr_le16(zip + off + 28U, (uint16_t)le);
+        wr_le32(zip + off + 42U, (uint32_t)lfh2_off);
+        memcpy(zip + off + 46U, n_exec, le);
+        off += 46U + le;
+        wr_le32(zip + off, KIRA_IPA_ZIP_SIG_EOCD);
+        wr_le16(zip + off + 8U,  2U);
+        wr_le16(zip + off + 10U, 2U);
+        wr_le32(zip + off + 12U, (uint32_t)(off - cd_off));
+        wr_le32(zip + off + 16U, (uint32_t)cd_off);
+        off += 22U;
+
+        if (kira_ipa_setup_execution(zip, off, KIRA_IPA_HOST_X86_64, true,
+                                     NULL, NULL,
+                                     selftest_codesig_hook, (void *)sign_id,
+                                     &bundle, &cs_info, &plan) != KIRA_IPA_OK) {
+            return -44;
+        }
+        if (!cs_info.has_code_directory || !cs_info.has_entitlements ||
+            strcmp(cs_info.signing_id, sign_id) != 0 ||
+            plan.translator != KIRA_IPA_TRANS_QEMU_USER) {
+            kira_ipa_staged_bundle_free(&bundle);
+            return -45;
+        }
+        kira_ipa_staged_bundle_free(&bundle);
+
+        if (kira_ipa_setup_execution(zip, off, KIRA_IPA_HOST_X86_64, true,
+                                     NULL, NULL,
+                                     selftest_codesig_hook, (void *)"org.kiraos.Wrong",
+                                     &bundle, &cs_info, &plan) != KIRA_IPA_ERR_BAD_CODESIG) {
+            kira_ipa_staged_bundle_free(&bundle);
+            return -46;
+        }
+    }
+
+    if (kira_ipa_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
+        kira_ipa_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
+        kira_ipa_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
+        return -41;
     }
 
     return 0;

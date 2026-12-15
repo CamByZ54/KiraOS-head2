@@ -11,8 +11,16 @@
  * Pure C11 x86_64 ELF64 RELA Dynamic Relocation Engine for KiraOS v2.7.0.
  */
 
-/* Little-endian serialization helpers (strict-aliasing & unaligned safe) */
-static uint64_t kira_reloc_rd64_le(const uint8_t *p) {
+/*
+ * Read a 64-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..7] is readable.
+ *   ensures:    Returns decoded little-endian uint64_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint64_t kira_reloc_rd64_le(const uint8_t *p) {
     return ((uint64_t)p[0])       |
            ((uint64_t)p[1] << 8)  |
            ((uint64_t)p[2] << 16) |
@@ -23,14 +31,32 @@ static uint64_t kira_reloc_rd64_le(const uint8_t *p) {
            ((uint64_t)p[7] << 56);
 }
 
-static void kira_reloc_wr32_le(uint8_t *p, uint32_t v) {
+/*
+ * Write a 32-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..3] is writable.
+ *   ensures:    Encodes v in little-endian order at p[0..3].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates p[0..3] only.
+ */
+static inline void kira_reloc_wr32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static void kira_reloc_wr64_le(uint8_t *p, uint64_t v) {
+/*
+ * Write a 64-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..7] is writable.
+ *   ensures:    Encodes v in little-endian order at p[0..7].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates p[0..7] only.
+ */
+static inline void kira_reloc_wr64_le(uint8_t *p, uint64_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
     p[2] = (uint8_t)((v >> 16) & 0xFFu);
@@ -41,8 +67,16 @@ static void kira_reloc_wr64_le(uint8_t *p, uint64_t v) {
     p[7] = (uint8_t)((v >> 56) & 0xFFu);
 }
 
-/* Overflow-safe bounds check for writing `width` bytes at `r_offset` */
-static bool kira_reloc_in_bounds(uint64_t r_offset, size_t width, size_t image_size) {
+/*
+ * Overflow-safe bounds check for writing `width` bytes at `r_offset`.
+ *
+ * Contract:
+ *   requires:   Any uint64_t r_offset and size_t width, image_size.
+ *   ensures:    Returns true iff [r_offset, r_offset + width) <= image_size without wrap.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static inline bool kira_reloc_in_bounds(uint64_t r_offset, size_t width, size_t image_size) {
     if (r_offset > (uint64_t)image_size) {
         return false;
     }
@@ -61,7 +95,16 @@ typedef struct {
     uint64_t lo;
 } kira_reloc_i128_t;
 
-static kira_reloc_i128_t kira_reloc_add_u64_i64(uint64_t u, int64_t s) {
+/*
+ * Add unsigned 64-bit u and signed 64-bit s in exact 128-bit arithmetic.
+ *
+ * Contract:
+ *   requires:   Any uint64_t u and int64_t s.
+ *   ensures:    Returns exact 128-bit sum u + s with zero signed overflow UB.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static inline kira_reloc_i128_t kira_reloc_add_u64_i64(uint64_t u, int64_t s) {
     kira_reloc_i128_t r;
     uint64_t su = (uint64_t)s;
     r.lo = u + su;
@@ -70,7 +113,16 @@ static kira_reloc_i128_t kira_reloc_add_u64_i64(uint64_t u, int64_t s) {
     return r;
 }
 
-static kira_reloc_i128_t kira_reloc_sub_i128_u64(kira_reloc_i128_t a, uint64_t u) {
+/*
+ * Subtract unsigned 64-bit u from signed 128-bit a in exact 128-bit arithmetic.
+ *
+ * Contract:
+ *   requires:   Any kira_reloc_i128_t a and uint64_t u.
+ *   ensures:    Returns exact 128-bit difference a - u.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static inline kira_reloc_i128_t kira_reloc_sub_i128_u64(kira_reloc_i128_t a, uint64_t u) {
     kira_reloc_i128_t r;
     int64_t borrow = (a.lo < u) ? 1 : 0;
     r.lo = a.lo - u;
@@ -78,7 +130,16 @@ static kira_reloc_i128_t kira_reloc_sub_i128_u64(kira_reloc_i128_t a, uint64_t u
     return r;
 }
 
-static bool kira_reloc_fits_u32(kira_reloc_i128_t v, uint32_t *out) {
+/*
+ * Check whether 128-bit value v fits in unsigned 32-bit range [0, UINT32_MAX].
+ *
+ * Contract:
+ *   requires:   out != NULL is writable.
+ *   ensures:    Returns true and writes *out iff 0 <= v <= 0xFFFFFFFF.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out on true return.
+ */
+static inline bool kira_reloc_fits_u32(kira_reloc_i128_t v, uint32_t *out) {
     if (v.hi == 0 && v.lo <= 0xFFFFFFFFULL) {
         *out = (uint32_t)v.lo;
         return true;
@@ -86,7 +147,16 @@ static bool kira_reloc_fits_u32(kira_reloc_i128_t v, uint32_t *out) {
     return false;
 }
 
-static bool kira_reloc_fits_i32(kira_reloc_i128_t v, uint32_t *out_bits) {
+/*
+ * Check whether 128-bit value v fits in signed 32-bit range [INT32_MIN, INT32_MAX].
+ *
+ * Contract:
+ *   requires:   out_bits != NULL is writable.
+ *   ensures:    Returns true and writes two's-complement *out_bits iff v fits in int32_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_bits on true return.
+ */
+static inline bool kira_reloc_fits_i32(kira_reloc_i128_t v, uint32_t *out_bits) {
     if ((v.hi == 0 && v.lo <= 0x7FFFFFFFULL) ||
         (v.hi == -1 && v.lo >= 0xFFFFFFFF80000000ULL)) {
         *out_bits = (uint32_t)v.lo;
@@ -95,9 +165,86 @@ static bool kira_reloc_fits_i32(kira_reloc_i128_t v, uint32_t *out_bits) {
     return false;
 }
 
-/* Core evaluation / application of a single relocation entry.
- * If `image == NULL`, runs in dry-run validation mode without writing. */
-static int kira_reloc_eval_one(uint8_t *image,
+/*
+ * Score an Elf64_Rela relocation entry for anomalies using 0-float INT8 math.
+ *
+ * Contract:
+ *   requires:   entry == NULL || *entry is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL/unsupported/out-of-bounds/address-wrap).
+ *               Returns 0 for a clean, aligned, in-bounds relocation entry.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static inline int8_t reloc_entry_anomaly_guard_i8(const kira_reloc_rela_t *entry,
+                                                  size_t image_size,
+                                                  uint64_t base_addr) {
+    if (entry == NULL) {
+        return (int8_t)127;
+    }
+    uint32_t type = kira_reloc_info_type(entry->r_info);
+    if (type == KIRA_RELOC_X86_64_NONE) {
+        return 0;
+    }
+
+    size_t width = 0u;
+    bool needs_sym = false;
+    switch (type) {
+    case KIRA_RELOC_X86_64_64:
+    case KIRA_RELOC_X86_64_GLOB_DAT:
+    case KIRA_RELOC_X86_64_JUMP_SLOT:
+        width = 8u;
+        needs_sym = true;
+        break;
+    case KIRA_RELOC_X86_64_RELATIVE:
+        width = 8u;
+        break;
+    case KIRA_RELOC_X86_64_PC32:
+    case KIRA_RELOC_X86_64_32:
+    case KIRA_RELOC_X86_64_32S:
+        width = 4u;
+        needs_sym = true;
+        break;
+    default:
+        return (int8_t)127;
+    }
+
+    if (!kira_reloc_in_bounds(entry->r_offset, width, image_size)) {
+        return (int8_t)127;
+    }
+    if (entry->r_offset > UINT64_MAX - base_addr ||
+        (uint64_t)width > UINT64_MAX - (base_addr + entry->r_offset)) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    if (width == 8u && (entry->r_offset & 7ULL) != 0ULL) {
+        score += 16;
+    } else if (width == 4u && (entry->r_offset & 3ULL) != 0ULL) {
+        score += 16;
+    }
+    if (needs_sym && kira_reloc_info_sym(entry->r_info) == 0u) {
+        score += 24;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Core evaluation / application of a single relocation entry.
+ * If `image == NULL`, runs in dry-run validation mode without writing.
+ *
+ * Contract:
+ *   requires:   image == NULL || image[0..image_size-1] writable;
+ *               entry == NULL || *entry readable.
+ *   ensures:    Applies or validates one x86_64 RELA entry with 128-bit overflow
+ *               and bounds checks; returns KIRA_RELOC_OK or KIRA_RELOC_ERR_*.
+ *   terminates: Always terminates in O(1) time plus one sym_fn call if needed.
+ *   effects:    Mutates image at r_offset when image != NULL; invokes sym_fn if needed.
+ */
+static inline int kira_reloc_eval_one(uint8_t *image,
                                size_t image_size,
                                uint64_t base_addr,
                                const kira_reloc_rela_t *entry,
@@ -311,6 +458,16 @@ int kira_reloc_apply_one(uint8_t *image,
     return kira_reloc_eval_one(image, image_size, base_addr, entry, sym_fn, user);
 }
 
+/*
+ * Internal table runner for applying or dry-run validating count RELA entries.
+ *
+ * Contract:
+ *   requires:   image == NULL || image[0..image_size-1] writable;
+ *               entries[0..count-1] readable when count > 0; out_stats == NULL || writable.
+ *   ensures:    Stops at first error (recording stats) or processes all count entries.
+ *   terminates: Always terminates in O(count) time.
+ *   effects:    Mutates image (when non-NULL) and *out_stats (when non-NULL).
+ */
 static int kira_reloc_run_table(uint8_t *image,
                                 size_t image_size,
                                 uint64_t base_addr,

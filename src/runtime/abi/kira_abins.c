@@ -1,4 +1,5 @@
 #include "kira_abins.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
 
@@ -18,9 +19,24 @@ _Static_assert(KIRA_ABINS_NAME_MAX >= 2u,
                "KIRA_ABINS_NAME_MAX must accommodate at least 1 char + NUL");
 _Static_assert(KIRA_ABINS_SHA256_PREFIX_LEN == 8u,
                "KIRA_ABINS_SHA256_PREFIX_LEN must be 8 bytes");
+_Static_assert(sizeof(kira_abins_ns_t) < 65536u,
+               "kira_abins_ns_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_abins_lib_t) < 65536u,
+               "kira_abins_lib_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_abins_open_req_t) < 65536u,
+               "kira_abins_open_req_t must stay below 64 KiB stack frame limit");
 _Static_assert(sizeof(kira_abins_ctx_t) < 65536u,
                "kira_abins_ctx_t must stay well below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_abins_lib_t[128]) < 65536u,
+               "selftest ext_libs[128] must stay below 64 KiB stack frame limit");
 
+/*
+ * Contract: abins_ptr_is_aligned
+ *   requires:   align is a power of two.
+ *   ensures:    returns true iff ptr != NULL and (uintptr_t)ptr % align == 0.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
 static inline bool abins_ptr_is_aligned(const void *ptr, size_t align) {
     if (ptr == NULL || align == 0u || (align & (align - 1u)) != 0u) {
         return false;
@@ -28,10 +44,25 @@ static inline bool abins_ptr_is_aligned(const void *ptr, size_t align) {
     return (((uintptr_t)ptr) & (uintptr_t)(align - 1u)) == 0u;
 }
 
+/*
+ * Contract: abins_is_pow2_u32
+ *   requires:   none.
+ *   ensures:    returns true iff v > 0 and v is an exact power of two.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
 static inline bool abins_is_pow2_u32(uint32_t v) {
     return (v > 0u) && ((v & (v - 1u)) == 0u);
 }
 
+/*
+ * Contract: abins_ctx_is_valid
+ *   requires:   ctx may be NULL or point to a kira_abins_ctx_t.
+ *   ensures:    returns true iff ctx is aligned, carries KIRA_ABINS_MAGIC,
+ *               has lib_count <= KIRA_ABINS_MAX_LIBS, and has consistent ext_libs.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only check).
+ */
 static inline bool abins_ctx_is_valid(const kira_abins_ctx_t *ctx) {
     if (!abins_ptr_is_aligned(ctx, _Alignof(kira_abins_ctx_t)) ||
         ctx->magic != KIRA_ABINS_MAGIC ||
@@ -49,6 +80,13 @@ static inline bool abins_ctx_is_valid(const kira_abins_ctx_t *ctx) {
     return true;
 }
 
+/*
+ * Contract: abins_rotl64
+ *   requires:   none.
+ *   ensures:    returns x rotated left by (b & 63u) bits without UB.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
 static inline uint64_t abins_rotl64(uint64_t x, unsigned int b) {
     b &= 63u;
     if (b == 0u) {
@@ -57,6 +95,13 @@ static inline uint64_t abins_rotl64(uint64_t x, unsigned int b) {
     return (x << b) | (x >> (64u - b));
 }
 
+/*
+ * Contract: abins_load64_le
+ *   requires:   p != NULL with 8 readable bytes.
+ *   ensures:    returns little-endian uint64_t decoded from p[0..7].
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
 static inline uint64_t abins_load64_le(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
@@ -801,6 +846,64 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
 }
 
 /*
+ * Contract: abins_ext_libs_bind_huge
+ *   requires:   ctx is valid; buf is a valid kira_huge_buf_t with at least
+ *               sizeof(kira_abins_lib_t) bytes (supports 2 MiB+ arenas, no 4 MiB cap).
+ *   ensures:    computes the largest power-of-two entry capacity fitting within
+ *               buf->mapped_len (or KIRA_HUGEPAGE_SIZE if heap-backed when >= 2 MiB)
+ *               and binds buf->ptr to ctx->ext_libs via kira_abins_ctx_set_ext_libs.
+ *   terminates: always, in at most 32 bit-shift iterations.
+ *   effects:    mutates *ctx and zeroes bound table entries on KIRA_ABINS_OK.
+ */
+static int abins_ext_libs_bind_huge(kira_abins_ctx_t *ctx,
+                                    const kira_huge_buf_t *buf,
+                                    size_t buf_bytes) {
+    if (!abins_ctx_is_valid(ctx) ||
+        !kira_huge_truss_buf_valid(buf, sizeof(kira_abins_lib_t))) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    size_t span = (buf->mapped_len > 0u) ? buf->mapped_len : buf_bytes;
+    if (span < sizeof(kira_abins_lib_t) ||
+        !kira_huge_truss_range_valid(buf->ptr, span)) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    size_t max_entries = span / sizeof(kira_abins_lib_t);
+    if (max_entries == 0u) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    uint32_t cap_pow2 = 1u;
+    while ((size_t)cap_pow2 <= (max_entries >> 1u) && cap_pow2 <= (UINT32_MAX >> 1u)) {
+        cap_pow2 <<= 1u;
+    }
+    return kira_abins_ctx_set_ext_libs(ctx, (kira_abins_lib_t *)buf->ptr, cap_pow2);
+}
+
+/*
+ * Contract: abins_score_dispatch_guard_i8
+ *   requires:   ctx and req may be NULL; load_q7 in [0, 127].
+ *   ensures:    0-float INT8 dispatch + Q7 backpressure guard returning [0, 127].
+ *               Fail-closed 127 on invalid args or severe backpressure (load_q7 >= 120);
+ *               adds +16 pressure penalty when load_q7 >= 96.
+ *   terminates: always, bounded by kira_abins_score_open_anomaly_i8.
+ *   effects:    pure; zero floating-point operations, zero mutations.
+ */
+static int8_t abins_score_dispatch_guard_i8(const kira_abins_ctx_t *ctx,
+                                            const kira_abins_open_req_t *req,
+                                            int8_t load_q7) {
+    if (load_q7 < 0 || load_q7 >= 120) {
+        return (int8_t)127;
+    }
+    int32_t base = (int32_t)kira_abins_score_open_anomaly_i8(ctx, req);
+    if (load_q7 >= 96) {
+        base += 16;
+    }
+    if (base > 127) {
+        base = 127;
+    }
+    return (int8_t)base;
+}
+
+/*
  * Contract: kira_abins_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff external >64-entry table registration/lookup and INT8
@@ -897,6 +1000,35 @@ int kira_abins_layer3_selftest(void) {
         kira_abins_score_open_anomaly_i8(&ctx, NULL) != 127) {
         return 112;
     }
+
+    /* 0-float INT8 Q7 dispatch/backpressure guard checks */
+    req.envp = clean_env;
+    if (abins_score_dispatch_guard_i8(&ctx, &req, 0) != 0 ||
+        abins_score_dispatch_guard_i8(&ctx, &req, 96) != 16 ||
+        abins_score_dispatch_guard_i8(&ctx, &req, 120) != 127 ||
+        abins_score_dispatch_guard_i8(&ctx, &req, -1) != 127) {
+        return 113;
+    }
+
+    /* 2 MiB HugePage arena binding (no 4 MiB cap) */
+    kira_huge_buf_t huge_buf;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
+        return 114;
+    }
+    if (abins_ext_libs_bind_huge(&ctx, &huge_buf, KIRA_HUGEPAGE_SIZE) != KIRA_ABINS_OK ||
+        ctx.ext_lib_cap < 1024u) {
+        kira_huge_free(&huge_buf);
+        return 115;
+    }
+    if (kira_abins_register_lib(&ctx, KIRA_ABINS_NS_LINUX_ELF, "libhuge.so",
+                                l99->sha256_prefix, l99->team_id_hash,
+                                KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_lookup_lib(&ctx, KIRA_ABINS_NS_LINUX_ELF, "libhuge.so") == NULL) {
+        kira_huge_free(&huge_buf);
+        return 116;
+    }
+    (void)kira_abins_ctx_set_ext_libs(&ctx, NULL, 0u);
+    kira_huge_free(&huge_buf);
 
     return 0;
 }

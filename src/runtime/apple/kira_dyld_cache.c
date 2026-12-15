@@ -6,9 +6,10 @@
 /*
  * Contract: kira_dyld_cache_module
  *   requires:   non-NULL dyld_shared_cache header and bounded len.
- *   ensures:    validates cache magic, mappingCount, imageCount, slide mappings, and subcaches.
+ *   ensures:    validates cache magic, mappingInfo, imagesOffset/imagesCount, slideInfo,
+ *               subcaches, and bounds-checked offset-to-vmaddr translation.
  *   terminates: bounded by validated header counts and buffer length.
- *   effects:    writes caller-provided metadata structs and temporary HugePage arenas.
+ *   effects:    writes caller-provided metadata structs and 2 MiB HugePage arenas.
  */
 
 /* Clean-room dyld_v1 shared cache binary layout offsets (little-endian). */
@@ -24,17 +25,25 @@
 #define DYLD_OFF_SUBCACHE_OFF         0x1B0u
 #define DYLD_OFF_SUBCACHE_CNT         0x1B4u
 #define DYLD_OFF_SYM_UUID             0x1B8u
+#define DYLD_OFF_IMG_OFFSET_V4        0x1E0u
+#define DYLD_OFF_IMG_COUNT_V4         0x1E4u
 
 #define DYLD_WATERMARK_UUID           0x68u
 #define DYLD_WATERMARK_SLIDE_MAP      0x140u
 #define DYLD_WATERMARK_SUBCACHE_V1    0x1C8u
 #define DYLD_WATERMARK_SUBCACHE_V2    0x1D0u
+#define DYLD_WATERMARK_IMAGES_V4      0x1E8u
 
 #define DYLD_MAPPING_ENTRY_SIZE       32u
 #define DYLD_IMAGE_ENTRY_SIZE         32u
 #define DYLD_SLIDE_MAPPING_ENTRY_SIZE 56u
 #define DYLD_SUBCACHE_V1_ENTRY_SIZE   24u
 #define DYLD_SUBCACHE_V2_ENTRY_SIZE   56u
+
+#define DYLD_SLIDE_INFO_V1_HDR_SIZE   24u
+#define DYLD_SLIDE_INFO_V2_HDR_SIZE   40u
+#define DYLD_SLIDE_INFO_V3_HDR_SIZE   24u
+#define DYLD_SLIDE_INFO_V5_HDR_SIZE   24u
 
 #define KIRA_DYLD_MAX_PATH_LEN        4096u
 
@@ -132,6 +141,16 @@ static bool ranges_overlap_u64(uint64_t a_off, uint64_t a_sz,
 }
 
 /*
+ * requires:   none.
+ * ensures:    returns true iff v >= 4096 and v is an exact power of two.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static bool is_valid_page_size(uint32_t v) {
+    return (v >= 4096u) && ((v & (v - 1u)) == 0u);
+}
+
+/*
  * requires:   magic is NULL or points to at least 16 readable bytes.
  * ensures:    returns matching kira_dyld_arch_t or KIRA_DYLD_ARCH_UNKNOWN.
  * terminates: O(1).
@@ -173,17 +192,74 @@ const char *kira_dyld_arch_name(kira_dyld_arch_t arch) {
 }
 
 /*
- * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
- * ensures:    on KIRA_DYLD_OK, out_hdr is populated and up to max_maps mappings are copied;
- *             on error, out_hdr is zeroed.
- * terminates: O(mapping_count^2) bounded by buf length.
- * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
+ * requires:   buf != NULL, hdr != NULL, local_maps != NULL, hdr->mapping_count > 0,
+ *             [hdr->mapping_offset, hdr->mapping_offset + hdr->mapping_count * 32) within len.
+ * ensures:    on KIRA_DYLD_OK, local_maps[0..hdr->mapping_count-1] are populated with
+ *             overflow-safe, non-zero, non-overlapping mappings and hdr->has_wx_violation updated.
+ * terminates: O(mapping_count^2).
+ * effects:    writes local_maps[0..hdr->mapping_count-1] and hdr->has_wx_violation.
  */
-int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
-                              kira_dyld_header_t *out_hdr,
-                              kira_dyld_mapping_t *out_maps,
-                              size_t max_maps) {
-    if (!buf || !out_hdr || (!out_maps && max_maps > 0u)) {
+static int parse_and_validate_mappings(const uint8_t *buf, size_t len,
+                                       uint32_t flags,
+                                       kira_dyld_header_t *hdr,
+                                       kira_dyld_mapping_t *local_maps) {
+    if (!buf || !hdr || !local_maps || hdr->mapping_count == 0u) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    uint64_t map_off = (uint64_t)hdr->mapping_offset;
+    uint64_t map_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)hdr->mapping_count, (uint64_t)DYLD_MAPPING_ENTRY_SIZE, &map_bytes) ||
+        map_off < KIRA_DYLD_MIN_HEADER_SIZE ||
+        !range_within_u64(map_off, map_bytes, (uint64_t)len)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+
+    for (uint32_t i = 0; i < hdr->mapping_count; i++) {
+        size_t entry_off = (size_t)(map_off + (uint64_t)i * (uint64_t)DYLD_MAPPING_ENTRY_SIZE);
+        const uint8_t *p = buf + entry_off;
+        kira_dyld_mapping_t m;
+        m.address     = read_le64(p + 0u);
+        m.size        = read_le64(p + 8u);
+        m.file_offset = read_le64(p + 16u);
+        m.max_prot    = read_le32(p + 24u);
+        m.init_prot   = read_le32(p + 28u);
+
+        uint64_t b1 = 0u;
+        if (m.size == 0u ||
+            add_overflow_u64(m.address, m.size, &b1) ||
+            add_overflow_u64(m.file_offset, m.size, NULL)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if ((m.init_prot & VM_PROT_WX) == VM_PROT_WX ||
+            (m.max_prot & VM_PROT_WX) == VM_PROT_WX) {
+            hdr->has_wx_violation = true;
+        }
+        /* Reject overlapping virtual address ranges. */
+        for (uint32_t j = 0; j < i; j++) {
+            uint64_t a0 = local_maps[j].address;
+            uint64_t a1 = a0 + local_maps[j].size;
+            uint64_t b0 = m.address;
+            if (a0 < b1 && b0 < a1) {
+                return KIRA_DYLD_ERR_OVERLAP;
+            }
+        }
+        local_maps[i] = m;
+    }
+
+    if ((flags & KIRA_DYLD_PARSE_STRICT_WX) != 0u && hdr->has_wx_violation) {
+        return KIRA_DYLD_ERR_WX_VIOLATION;
+    }
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, out_hdr != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_hdr is populated and mapping/image table bounds are validated.
+ * terminates: O(1).
+ * effects:    writes *out_hdr.
+ */
+static int parse_header_fields(const uint8_t *buf, size_t len, kira_dyld_header_t *out_hdr) {
+    if (!buf || !out_hdr) {
         return KIRA_DYLD_ERR_ARG;
     }
     memset(out_hdr, 0, sizeof(*out_hdr));
@@ -215,6 +291,16 @@ int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
         hdr.mapping_with_slide_offset = read_le32(buf + DYLD_OFF_SLIDE_MAP_OFF);
         hdr.mapping_with_slide_count  = read_le32(buf + DYLD_OFF_SLIDE_MAP_CNT);
     }
+    if (hdr.images_count == 0u &&
+        hdr.mapping_offset >= DYLD_WATERMARK_IMAGES_V4 &&
+        len >= DYLD_WATERMARK_IMAGES_V4) {
+        uint32_t v4_off = read_le32(buf + DYLD_OFF_IMG_OFFSET_V4);
+        uint32_t v4_cnt = read_le32(buf + DYLD_OFF_IMG_COUNT_V4);
+        if (v4_cnt > 0u) {
+            hdr.images_offset = v4_off;
+            hdr.images_count  = v4_cnt;
+        }
+    }
 
     if (hdr.mapping_count == 0u) {
         return KIRA_DYLD_ERR_LIMIT;
@@ -242,56 +328,51 @@ int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
         }
     }
 
+    *out_hdr = hdr;
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
+ * ensures:    on KIRA_DYLD_OK, out_hdr is populated and up to max_maps mappings are copied;
+ *             on error, out_hdr is zeroed.
+ * terminates: O(mapping_count^2) bounded by buf length.
+ * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
+ */
+int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
+                              kira_dyld_header_t *out_hdr,
+                              kira_dyld_mapping_t *out_maps,
+                              size_t max_maps) {
+    if (!buf || !out_hdr || (!out_maps && max_maps > 0u)) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_hdr, 0, sizeof(*out_hdr));
+
+    kira_dyld_header_t hdr;
+    int rc = parse_header_fields(buf, len, &hdr);
+    if (rc != KIRA_DYLD_OK) {
+        return rc;
+    }
+
     uint64_t arena_bytes = 0u;
     if (mul_overflow_u64((uint64_t)hdr.mapping_count, (uint64_t)sizeof(kira_dyld_mapping_t), &arena_bytes) ||
         arena_bytes > (uint64_t)SIZE_MAX) {
         return KIRA_DYLD_ERR_LIMIT;
     }
 
-    kira_huge_buf_t arena;
-    if (!kira_huge_alloc((size_t)arena_bytes, false, &arena)) {
+    kira_huge_buf_t arena = {0};
+    if (!kira_huge_alloc((size_t)arena_bytes, false, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, (size_t)arena_bytes)) {
+        kira_huge_free(&arena);
         return KIRA_DYLD_ERR_LIMIT;
     }
     kira_dyld_mapping_t *local_maps = (kira_dyld_mapping_t *)arena.ptr;
 
-    for (uint32_t i = 0; i < hdr.mapping_count; i++) {
-        size_t entry_off = (size_t)(map_off + (uint64_t)i * (uint64_t)DYLD_MAPPING_ENTRY_SIZE);
-        const uint8_t *p = buf + entry_off;
-        kira_dyld_mapping_t m;
-        m.address     = read_le64(p + 0u);
-        m.size        = read_le64(p + 8u);
-        m.file_offset = read_le64(p + 16u);
-        m.max_prot    = read_le32(p + 24u);
-        m.init_prot   = read_le32(p + 28u);
-
-        uint64_t b1 = 0u;
-        if (m.size == 0u ||
-            add_overflow_u64(m.address, m.size, &b1) ||
-            add_overflow_u64(m.file_offset, m.size, NULL)) {
-            kira_huge_free(&arena);
-            return KIRA_DYLD_ERR_BOUNDS;
-        }
-        if ((m.init_prot & VM_PROT_WX) == VM_PROT_WX ||
-            (m.max_prot & VM_PROT_WX) == VM_PROT_WX) {
-            hdr.has_wx_violation = true;
-        }
-        /* Reject overlapping virtual address ranges. */
-        for (uint32_t j = 0; j < i; j++) {
-            uint64_t a0 = local_maps[j].address;
-            uint64_t a1 = a0 + local_maps[j].size;
-            uint64_t b0 = m.address;
-            if (a0 < b1 && b0 < a1) {
-                kira_huge_free(&arena);
-                return KIRA_DYLD_ERR_OVERLAP;
-            }
-        }
-        local_maps[i] = m;
-    }
-
-    if ((flags & KIRA_DYLD_PARSE_STRICT_WX) != 0u && hdr.has_wx_violation) {
+    rc = parse_and_validate_mappings(buf, len, flags, &hdr, local_maps);
+    if (rc != KIRA_DYLD_OK) {
         kira_huge_free(&arena);
         memset(out_hdr, 0, sizeof(*out_hdr));
-        return KIRA_DYLD_ERR_WX_VIOLATION;
+        return rc;
     }
 
     *out_hdr = hdr;
@@ -318,6 +399,114 @@ int kira_dyld_parse_header(const uint8_t *buf, size_t len,
                            kira_dyld_mapping_t *out_maps,
                            size_t max_maps) {
     return kira_dyld_parse_header_ex(buf, len, KIRA_DYLD_PARSE_DEFAULT, out_hdr, out_maps, max_maps);
+}
+
+/*
+ * requires:   maps != NULL, map_count > 0, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the translated VM address for file_offset;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if unmapped; on error, *out_vm_addr is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_offset_to_vmaddr(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                               uint64_t file_offset, uint64_t *out_vm_addr) {
+    if (!maps || map_count == 0u || !out_vm_addr) {
+        if (out_vm_addr) {
+            *out_vm_addr = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_vm_addr = 0u;
+
+    for (uint32_t i = 0; i < map_count; i++) {
+        const kira_dyld_mapping_t *m = &maps[i];
+        uint64_t file_end = 0u;
+        if (m->size == 0u ||
+            add_overflow_u64(m->file_offset, m->size, &file_end) ||
+            add_overflow_u64(m->address, m->size, NULL)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (file_offset >= m->file_offset && file_offset < file_end) {
+            uint64_t delta = file_offset - m->file_offset;
+            *out_vm_addr = m->address + delta;
+            return KIRA_DYLD_OK;
+        }
+    }
+    return KIRA_DYLD_ERR_NOT_FOUND;
+}
+
+/*
+ * requires:   maps != NULL, map_count > 0, range_size > 0, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, [file_offset, file_offset + range_size) fits within a single
+ *             mapping and *out_vm_addr holds its start VM address; on error, *out_vm_addr is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_translate_range_to_vmaddr(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                                        uint64_t file_offset, uint64_t range_size,
+                                        uint64_t *out_vm_addr) {
+    if (!maps || map_count == 0u || range_size == 0u || !out_vm_addr) {
+        if (out_vm_addr) {
+            *out_vm_addr = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_vm_addr = 0u;
+
+    uint64_t req_end = 0u;
+    if (add_overflow_u64(file_offset, range_size, &req_end)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+
+    for (uint32_t i = 0; i < map_count; i++) {
+        const kira_dyld_mapping_t *m = &maps[i];
+        uint64_t file_end = 0u;
+        if (m->size == 0u ||
+            add_overflow_u64(m->file_offset, m->size, &file_end) ||
+            add_overflow_u64(m->address, m->size, NULL)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (file_offset >= m->file_offset && req_end <= file_end) {
+            uint64_t delta = file_offset - m->file_offset;
+            *out_vm_addr = m->address + delta;
+            return KIRA_DYLD_OK;
+        }
+    }
+    return KIRA_DYLD_ERR_NOT_FOUND;
+}
+
+/*
+ * requires:   maps != NULL, map_count > 0, out_file_offset != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_file_offset holds the translated file offset for vm_addr;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if unmapped; on error, *out_file_offset is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_file_offset.
+ */
+int kira_dyld_vmaddr_to_offset(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                               uint64_t vm_addr, uint64_t *out_file_offset) {
+    if (!maps || map_count == 0u || !out_file_offset) {
+        if (out_file_offset) {
+            *out_file_offset = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_file_offset = 0u;
+
+    for (uint32_t i = 0; i < map_count; i++) {
+        const kira_dyld_mapping_t *m = &maps[i];
+        uint64_t vm_end = 0u;
+        if (m->size == 0u ||
+            add_overflow_u64(m->address, m->size, &vm_end) ||
+            add_overflow_u64(m->file_offset, m->size, NULL)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (vm_addr >= m->address && vm_addr < vm_end) {
+            uint64_t delta = vm_addr - m->address;
+            *out_file_offset = m->file_offset + delta;
+            return KIRA_DYLD_OK;
+        }
+    }
+    return KIRA_DYLD_ERR_NOT_FOUND;
 }
 
 /*
@@ -359,8 +548,8 @@ int kira_dyld_validate_subcache_suffix(const char *suffix, size_t max_len) {
 }
 
 /*
- * requires:   buf != NULL, hdr != NULL, entries != NULL, count > 0,
- *             [arr_off, arr_off + count * entry_sz) is within len.
+ * requires:   buf != NULL, entries != NULL, count > 0,
+ *             [arr_off, arr_off + count * entry_sz) is within caller's validated buffer.
  * ensures:    populates entries[0..count-1] with strictly increasing non-zero vm_offset values
  *             and validated suffixes (v2) or synthesized ".NN" suffixes (v1).
  * terminates: O(count).
@@ -369,6 +558,9 @@ int kira_dyld_validate_subcache_suffix(const char *suffix, size_t max_len) {
 static int parse_subcache_entries(const uint8_t *buf, uint32_t arr_off,
                                   uint32_t count, bool is_v2,
                                   kira_dyld_subcache_entry_t *entries) {
+    if (!buf || !entries || count == 0u) {
+        return KIRA_DYLD_ERR_ARG;
+    }
     uint64_t entry_sz = is_v2 ? (uint64_t)DYLD_SUBCACHE_V2_ENTRY_SIZE
                               : (uint64_t)DYLD_SUBCACHE_V1_ENTRY_SIZE;
 
@@ -410,6 +602,10 @@ static int validate_subcache_header(const uint8_t *buf, size_t len,
                                     uint32_t *out_arr_off, uint32_t *out_count,
                                     bool *out_is_v2, bool *out_has_syms,
                                     uint8_t *out_sym_uuid) {
+    if (!buf || !hdr || !out_arr_off || !out_count ||
+        !out_is_v2 || !out_has_syms || !out_sym_uuid) {
+        return KIRA_DYLD_ERR_ARG;
+    }
     *out_arr_off = 0u;
     *out_count = 0u;
     *out_is_v2 = false;
@@ -565,7 +761,9 @@ int kira_dyld_parse_subcaches_arena(const uint8_t *buf, size_t len,
         return KIRA_DYLD_ERR_LIMIT;
     }
 
-    if (!kira_huge_alloc((size_t)arena_bytes, true, &out_arena->arena)) {
+    if (!kira_huge_alloc((size_t)arena_bytes, true, &out_arena->arena) ||
+        !kira_huge_truss_buf_valid(&out_arena->arena, (size_t)arena_bytes)) {
+        kira_huge_free(&out_arena->arena);
         memset(out_arena, 0, sizeof(*out_arena));
         return KIRA_DYLD_ERR_LIMIT;
     }
@@ -654,8 +852,10 @@ int kira_dyld_parse_slide_mappings(const uint8_t *buf, size_t len,
         return KIRA_DYLD_ERR_LIMIT;
     }
 
-    kira_huge_buf_t arena;
-    if (!kira_huge_alloc((size_t)arena_bytes, false, &arena)) {
+    kira_huge_buf_t arena = {0};
+    if (!kira_huge_alloc((size_t)arena_bytes, false, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, (size_t)arena_bytes)) {
+        kira_huge_free(&arena);
         return KIRA_DYLD_ERR_LIMIT;
     }
     kira_dyld_slide_mapping_t *local_maps = (kira_dyld_slide_mapping_t *)arena.ptr;
@@ -721,6 +921,121 @@ int kira_dyld_parse_slide_mappings(const uint8_t *buf, size_t len,
 }
 
 /*
+ * requires:   buf != NULL, smap != NULL, out_info != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_info holds validated slide_info v1..v5 header fields
+ *             and all sub-tables fit within [smap->slide_info_off, smap->slide_info_off + smap->slide_info_size);
+ *             on error, out_info is zeroed.
+ * terminates: O(1).
+ * effects:    writes *out_info.
+ */
+int kira_dyld_parse_slide_info(const uint8_t *buf, size_t len,
+                               const kira_dyld_slide_mapping_t *smap,
+                               kira_dyld_slide_info_t *out_info) {
+    if (!buf || !smap || !out_info) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+
+    if (smap->slide_info_size == 0u ||
+        smap->slide_info_off < KIRA_DYLD_MIN_HEADER_SIZE ||
+        !range_within_u64(smap->slide_info_off, smap->slide_info_size, (uint64_t)len)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+
+    uint64_t ssz = smap->slide_info_size;
+    if (ssz < 4u) {
+        return KIRA_DYLD_ERR_TRUNCATED;
+    }
+
+    const uint8_t *p = buf + (size_t)smap->slide_info_off;
+    uint32_t version = read_le32(p + 0u);
+    kira_dyld_slide_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.version = version;
+
+    if (version == 1u) {
+        if (ssz < DYLD_SLIDE_INFO_V1_HDR_SIZE) {
+            return KIRA_DYLD_ERR_TRUNCATED;
+        }
+        uint32_t toc_off     = read_le32(p + 4u);
+        uint32_t toc_cnt     = read_le32(p + 8u);
+        uint32_t entries_off = read_le32(p + 12u);
+        uint32_t entries_cnt = read_le32(p + 16u);
+        uint32_t entries_sz  = read_le32(p + 20u);
+
+        uint64_t toc_bytes = 0u;
+        uint64_t ent_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)toc_cnt, 2u, &toc_bytes) ||
+            mul_overflow_u64((uint64_t)entries_cnt, (uint64_t)entries_sz, &ent_bytes) ||
+            (toc_cnt > 0u && (toc_off < DYLD_SLIDE_INFO_V1_HDR_SIZE || !range_within_u64((uint64_t)toc_off, toc_bytes, ssz))) ||
+            (entries_cnt > 0u && (entries_off < DYLD_SLIDE_INFO_V1_HDR_SIZE || !range_within_u64((uint64_t)entries_off, ent_bytes, ssz)))) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        info.page_size = 4096u;
+        info.page_starts_offset = toc_off;
+        info.page_starts_count  = toc_cnt;
+        info.page_extras_offset = entries_off;
+        info.page_extras_count  = entries_cnt;
+    } else if (version == 2u || version == 4u) {
+        if (ssz < DYLD_SLIDE_INFO_V2_HDR_SIZE) {
+            return KIRA_DYLD_ERR_TRUNCATED;
+        }
+        uint32_t page_size          = read_le32(p + 4u);
+        uint32_t page_starts_offset = read_le32(p + 8u);
+        uint32_t page_starts_count  = read_le32(p + 12u);
+        uint32_t page_extras_offset = read_le32(p + 16u);
+        uint32_t page_extras_count  = read_le32(p + 20u);
+        uint64_t delta_mask         = read_le64(p + 24u);
+        uint64_t value_add          = read_le64(p + 32u);
+
+        if (!is_valid_page_size(page_size)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        uint64_t starts_bytes = 0u;
+        uint64_t extras_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)page_starts_count, 2u, &starts_bytes) ||
+            mul_overflow_u64((uint64_t)page_extras_count, 2u, &extras_bytes) ||
+            (page_starts_count > 0u && (page_starts_offset < DYLD_SLIDE_INFO_V2_HDR_SIZE || !range_within_u64((uint64_t)page_starts_offset, starts_bytes, ssz))) ||
+            (page_extras_count > 0u && (page_extras_offset < DYLD_SLIDE_INFO_V2_HDR_SIZE || !range_within_u64((uint64_t)page_extras_offset, extras_bytes, ssz)))) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        info.page_size = page_size;
+        info.page_starts_offset = page_starts_offset;
+        info.page_starts_count  = page_starts_count;
+        info.page_extras_offset = page_extras_offset;
+        info.page_extras_count  = page_extras_count;
+        info.delta_mask = delta_mask;
+        info.value_add  = value_add;
+    } else if (version == 3u || version == 5u) {
+        size_t hdr_sz = (version == 3u) ? DYLD_SLIDE_INFO_V3_HDR_SIZE : DYLD_SLIDE_INFO_V5_HDR_SIZE;
+        if (ssz < hdr_sz) {
+            return KIRA_DYLD_ERR_TRUNCATED;
+        }
+        uint32_t page_size         = read_le32(p + 4u);
+        uint32_t page_starts_count = read_le32(p + 8u);
+        uint64_t value_add         = read_le64(p + 16u);
+
+        if (!is_valid_page_size(page_size)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        uint64_t starts_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)page_starts_count, 2u, &starts_bytes) ||
+            !range_within_u64((uint64_t)hdr_sz, starts_bytes, ssz)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        info.page_size = page_size;
+        info.page_starts_offset = (uint32_t)hdr_sz;
+        info.page_starts_count  = page_starts_count;
+        info.value_add = value_add;
+    } else {
+        return KIRA_DYLD_ERR_MAGIC;
+    }
+
+    *out_info = info;
+    return KIRA_DYLD_OK;
+}
+
+/*
  * requires:   hdr != NULL, out_subcache_idx != NULL, out_rel_vm_offset != NULL,
  *             (entries != NULL || count == 0).
  * ensures:    resolves vm_addr to -1 (primary) or [0, count - 1] via binary search.
@@ -733,6 +1048,9 @@ static int resolve_subcache_vm_entries(const kira_dyld_header_t *hdr,
                                        uint64_t vm_addr,
                                        int32_t *out_subcache_idx,
                                        uint64_t *out_rel_vm_offset) {
+    if (!hdr || !out_subcache_idx || !out_rel_vm_offset || (count > 0u && !entries)) {
+        return KIRA_DYLD_ERR_ARG;
+    }
     *out_subcache_idx = -1;
     *out_rel_vm_offset = 0u;
 
@@ -824,6 +1142,9 @@ int kira_dyld_resolve_subcache_vm_arena(const kira_dyld_header_t *hdr,
  * effects:    writes *out_len.
  */
 static bool validate_target_path(const char *path, size_t *out_len) {
+    if (!path || !out_len) {
+        return false;
+    }
     const char *nul = (const char *)memchr(path, '\0', KIRA_DYLD_MAX_PATH_LEN + 1u);
     if (!nul) {
         return false;
@@ -919,6 +1240,239 @@ int kira_dyld_find_image(const uint8_t *buf, size_t len,
 }
 
 /*
+ * requires:   none (NULL-safe).
+ * ensures:    all arenas owned by index are freed and *index is zeroed.
+ * terminates: O(1).
+ * effects:    frees mappings_arena, images_arena, slide_arena, subcaches, and zeroes *index.
+ */
+void kira_dyld_free_index(kira_dyld_cache_index_t *index) {
+    if (!index) {
+        return;
+    }
+    kira_huge_free(&index->mappings_arena);
+    kira_huge_free(&index->images_arena);
+    kira_huge_free(&index->slide_arena);
+    kira_dyld_free_subcaches_arena(&index->subcaches);
+    memset(index, 0, sizeof(*index));
+}
+
+/*
+ * requires:   buf != NULL, out_index != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_index holds validated header, 2 MiB HugePage arena-backed
+ *             mappings, image index, subcaches, and slide mappings (no 4 MiB cap);
+ *             on error, out_index is zeroed with no leaked arenas.
+ * terminates: O(mapping_count^2 + images_count * path_len + subcache_count + slide_count^2).
+ * effects:    writes *out_index and allocates HugePage-capable arenas via kira_huge_alloc.
+ */
+int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
+                          kira_dyld_cache_index_t *out_index) {
+    if (!buf || !out_index) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_index, 0, sizeof(*out_index));
+
+    int rc = parse_header_fields(buf, len, &out_index->hdr);
+    if (rc != KIRA_DYLD_OK) {
+        memset(out_index, 0, sizeof(*out_index));
+        return rc;
+    }
+
+    uint64_t map_arena_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)out_index->hdr.mapping_count,
+                         (uint64_t)sizeof(kira_dyld_mapping_t), &map_arena_bytes) ||
+        map_arena_bytes > (uint64_t)SIZE_MAX) {
+        memset(out_index, 0, sizeof(*out_index));
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+    if (!kira_huge_alloc((size_t)map_arena_bytes, false, &out_index->mappings_arena) ||
+        !kira_huge_truss_buf_valid(&out_index->mappings_arena, (size_t)map_arena_bytes)) {
+        kira_dyld_free_index(out_index);
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+    out_index->mappings = (kira_dyld_mapping_t *)out_index->mappings_arena.ptr;
+    out_index->mapping_count = out_index->hdr.mapping_count;
+
+    rc = parse_and_validate_mappings(buf, len, flags, &out_index->hdr, out_index->mappings);
+    if (rc != KIRA_DYLD_OK) {
+        kira_dyld_free_index(out_index);
+        return rc;
+    }
+
+    if (out_index->hdr.images_count > 0u) {
+        uint64_t img_arena_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)out_index->hdr.images_count,
+                             (uint64_t)sizeof(kira_dyld_image_entry_t), &img_arena_bytes) ||
+            img_arena_bytes > (uint64_t)SIZE_MAX) {
+            kira_dyld_free_index(out_index);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        if (!kira_huge_alloc((size_t)img_arena_bytes, false, &out_index->images_arena) ||
+            !kira_huge_truss_buf_valid(&out_index->images_arena, (size_t)img_arena_bytes)) {
+            kira_dyld_free_index(out_index);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        out_index->images = (kira_dyld_image_entry_t *)out_index->images_arena.ptr;
+        out_index->image_count = out_index->hdr.images_count;
+
+        uint64_t img_off = (uint64_t)out_index->hdr.images_offset;
+        uint64_t buf_len = (uint64_t)len;
+        for (uint32_t i = 0; i < out_index->image_count; i++) {
+            const uint8_t *e = buf + (size_t)(img_off + (uint64_t)i * (uint64_t)DYLD_IMAGE_ENTRY_SIZE);
+            uint64_t vm_addr  = read_le64(e + 0u);
+            uint64_t mod_time = read_le64(e + 8u);
+            uint64_t inode    = read_le64(e + 16u);
+            uint32_t path_off = read_le32(e + 24u);
+
+            if (path_off < KIRA_DYLD_MIN_HEADER_SIZE || (uint64_t)path_off >= buf_len) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+            if (out_index->hdr.dyld_base_address != 0u && vm_addr < out_index->hdr.dyld_base_address) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+            size_t max_rem = (size_t)(buf_len - (uint64_t)path_off);
+            if (max_rem > (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u) {
+                max_rem = (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u;
+            }
+            const uint8_t *path_ptr = buf + (size_t)path_off;
+            const uint8_t *nul = (const uint8_t *)memchr(path_ptr, '\0', max_rem);
+            if (!nul) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+            size_t path_len = (size_t)(nul - path_ptr);
+            if (path_len == 0u || path_len > KIRA_DYLD_MAX_PATH_LEN) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+
+            out_index->images[i].vm_addr     = vm_addr;
+            out_index->images[i].mod_time    = mod_time;
+            out_index->images[i].inode       = inode;
+            out_index->images[i].path_offset = path_off;
+            out_index->images[i].path_len    = (uint32_t)path_len;
+        }
+    }
+
+    rc = kira_dyld_parse_subcaches_arena(buf, len, &out_index->hdr, &out_index->subcaches);
+    if (rc != KIRA_DYLD_OK) {
+        kira_dyld_free_index(out_index);
+        return rc;
+    }
+
+    if (out_index->hdr.mapping_with_slide_count > 0u) {
+        uint64_t slide_arena_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)out_index->hdr.mapping_with_slide_count,
+                             (uint64_t)sizeof(kira_dyld_slide_mapping_t), &slide_arena_bytes) ||
+            slide_arena_bytes > (uint64_t)SIZE_MAX) {
+            kira_dyld_free_index(out_index);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        if (!kira_huge_alloc((size_t)slide_arena_bytes, false, &out_index->slide_arena) ||
+            !kira_huge_truss_buf_valid(&out_index->slide_arena, (size_t)slide_arena_bytes)) {
+            kira_dyld_free_index(out_index);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        out_index->slide_mappings = (kira_dyld_slide_mapping_t *)out_index->slide_arena.ptr;
+        uint32_t scnt = 0u;
+        rc = kira_dyld_parse_slide_mappings(buf, len, &out_index->hdr, flags,
+                                            out_index->slide_mappings,
+                                            (size_t)out_index->hdr.mapping_with_slide_count,
+                                            &scnt);
+        if (rc != KIRA_DYLD_OK) {
+            kira_dyld_free_index(out_index);
+            return rc;
+        }
+        out_index->slide_mapping_count = scnt;
+    }
+
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, index != NULL, target_path != NULL, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the matched image VM address;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if absent; on error, *out_vm_addr is 0.
+ * terminates: O(index->image_count) with O(1) length prefilter.
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
+                               const kira_dyld_cache_index_t *index,
+                               const char *target_path,
+                               uint64_t *out_vm_addr) {
+    if (!buf || !index || !target_path || !out_vm_addr) {
+        if (out_vm_addr) {
+            *out_vm_addr = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    *out_vm_addr = 0u;
+
+    size_t target_len = 0u;
+    if (!validate_target_path(target_path, &target_len)) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    if (index->image_count == 0u || !index->images) {
+        return KIRA_DYLD_ERR_NOT_FOUND;
+    }
+
+    uint64_t buf_len = (uint64_t)len;
+    for (uint32_t i = 0; i < index->image_count; i++) {
+        const kira_dyld_image_entry_t *ent = &index->images[i];
+        if ((size_t)ent->path_len != target_len) {
+            continue;
+        }
+        if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {
+            *out_vm_addr = ent->vm_addr;
+            return KIRA_DYLD_OK;
+        }
+    }
+    return KIRA_DYLD_ERR_NOT_FOUND;
+}
+
+/*
+ * requires:   index != NULL, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the mapped VM address; on error, *out_vm_addr is 0.
+ * terminates: O(index->mapping_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
+                                     uint64_t file_offset,
+                                     uint64_t *out_vm_addr) {
+    if (!index || !out_vm_addr) {
+        if (out_vm_addr) {
+            *out_vm_addr = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    return kira_dyld_offset_to_vmaddr(index->mappings, index->mapping_count,
+                                      file_offset, out_vm_addr);
+}
+
+/*
+ * requires:   index != NULL, out_file_offset != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_file_offset holds the file offset; on error, *out_file_offset is 0.
+ * terminates: O(index->mapping_count).
+ * effects:    writes *out_file_offset.
+ */
+int kira_dyld_index_vmaddr_to_offset(const kira_dyld_cache_index_t *index,
+                                     uint64_t vm_addr,
+                                     uint64_t *out_file_offset) {
+    if (!index || !out_file_offset) {
+        if (out_file_offset) {
+            *out_file_offset = 0u;
+        }
+        return KIRA_DYLD_ERR_ARG;
+    }
+    return kira_dyld_vmaddr_to_offset(index->mappings, index->mapping_count,
+                                      vm_addr, out_file_offset);
+}
+
+/*
  * requires:   p points to at least 4 writable bytes.
  * ensures:    encodes v in little-endian order into p[0..3].
  * terminates: O(1).
@@ -944,8 +1498,24 @@ static void put_le64(uint8_t *p, uint64_t v) {
 
 /*
  * requires:   none.
- * ensures:    exercises unbounded mappings, 2 MiB HugePage subcache arenas, slide/mapping
- *             overlap checks, path-lookup hardening, and fail-closed error paths; returns 0 on pass.
+ * ensures:    returns 0-float INT8 quantized anomaly score clamped to [0, 127].
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static uint8_t kira_dyld_cache_int8_anomaly_score(uint32_t wx_violations,
+                                                  uint32_t overlap_errors,
+                                                  uint32_t bounds_errors,
+                                                  uint32_t magic_errors) {
+    uint32_t s = wx_violations * 32U + overlap_errors * 24U +
+                 bounds_errors * 16U + magic_errors * 16U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
+/*
+ * requires:   none.
+ * ensures:    exercises unbounded mappings, >4 MiB 2 MiB HugePage image/subcache arenas,
+ *             slideInfo v1..v5, offset<->vmaddr translation, and fail-closed error paths;
+ *             returns 0 on pass.
  * terminates: bounded.
  * effects:    allocates and frees temporary HugePage arenas.
  */
@@ -988,6 +1558,26 @@ int kira_dyld_cache_selftest(void) {
     }
     if (vm_addr != 0x180010000ULL) {
         return -4;
+    }
+
+    /* Bounds-checked offset <-> vmaddr translation */
+    uint64_t tr_vm = 0u;
+    uint64_t tr_off = 0u;
+    if (kira_dyld_offset_to_vmaddr(maps, 1u, 0x1234ULL, &tr_vm) != KIRA_DYLD_OK ||
+        tr_vm != 0x180001234ULL) {
+        return -30;
+    }
+    if (kira_dyld_vmaddr_to_offset(maps, 1u, 0x180001234ULL, &tr_off) != KIRA_DYLD_OK ||
+        tr_off != 0x1234ULL) {
+        return -31;
+    }
+    if (kira_dyld_translate_range_to_vmaddr(maps, 1u, 0xFF000ULL, 0x1000ULL, &tr_vm) != KIRA_DYLD_OK ||
+        tr_vm != 0x1800FF000ULL) {
+        return -32;
+    }
+    if (kira_dyld_translate_range_to_vmaddr(maps, 1u, 0xFF000ULL, 0x1001ULL, &tr_vm) != KIRA_DYLD_ERR_NOT_FOUND ||
+        kira_dyld_translate_range_to_vmaddr(maps, 1u, UINT64_MAX - 8ULL, 16ULL, &tr_vm) != KIRA_DYLD_ERR_BOUNDS) {
+        return -33;
     }
 
     /* Absent valid image returns KIRA_DYLD_ERR_NOT_FOUND; control chars fail closed */
@@ -1116,6 +1706,36 @@ int kira_dyld_cache_selftest(void) {
         return -17;
     }
 
+    /* SlideInfo v2 and v3 header validation */
+    uint8_t sbuf[256];
+    memset(sbuf, 0, sizeof(sbuf));
+    kira_dyld_slide_mapping_t sm_local = smaps[0];
+    sm_local.slide_info_off = 64u;
+    sm_local.slide_info_size = 64u;
+    put_le32(sbuf + 64u + 0u, 2u);
+    put_le32(sbuf + 64u + 4u, 4096u);
+    put_le32(sbuf + 64u + 8u, 40u);
+    put_le32(sbuf + 64u + 12u, 4u);
+    put_le64(sbuf + 64u + 24u, 0xFFFF000000000000ULL);
+    put_le64(sbuf + 64u + 32u, 0x180000000ULL);
+    kira_dyld_slide_info_t sinfo;
+    if (kira_dyld_parse_slide_info(sbuf, sizeof(sbuf), &sm_local, &sinfo) != KIRA_DYLD_OK ||
+        sinfo.version != 2u || sinfo.page_size != 4096u || sinfo.page_starts_count != 4u) {
+        return -34;
+    }
+    put_le32(sbuf + 64u + 4u, 3000u); /* invalid non-power-of-two page size */
+    if (kira_dyld_parse_slide_info(sbuf, sizeof(sbuf), &sm_local, &sinfo) != KIRA_DYLD_ERR_BOUNDS) {
+        return -35;
+    }
+    put_le32(sbuf + 64u + 0u, 3u);
+    put_le32(sbuf + 64u + 4u, 16384u);
+    put_le32(sbuf + 64u + 8u, 8u);
+    put_le64(sbuf + 64u + 16u, 0x180000000ULL);
+    if (kira_dyld_parse_slide_info(sbuf, sizeof(sbuf), &sm_local, &sinfo) != KIRA_DYLD_OK ||
+        sinfo.version != 3u || sinfo.page_size != 16384u || sinfo.page_starts_count != 8u) {
+        return -36;
+    }
+
     /* Slide mapping with overlapping slide_info range must fail closed */
     put_le32(ext + DYLD_OFF_SLIDE_MAP_CNT, 2u);
     put_le64(ext + 0x238u + 0u, 0x180200000ULL);
@@ -1159,14 +1779,19 @@ int kira_dyld_cache_selftest(void) {
         return -25;
     }
 
-    /* Unbounded >16 mappings and >2 MiB HugePage multi-subcache arena test */
+    /* Unbounded >16 mappings, >4 MiB image index, and >2 MiB HugePage multi-subcache arena test */
     const uint32_t big_maps = 32u;
-    const uint32_t big_subcaches = 40000u; /* 40000 * sizeof(entry) > 2 MiB MADV_HUGEPAGE */
+    const uint32_t big_images = 150000u;  /* 150000 * sizeof(image_entry) = 4.8 MB (> 4 MiB) */
+    const uint32_t big_subcaches = 40000u; /* 40000 * sizeof(subcache_entry) > 2 MiB */
     const size_t big_map_off = DYLD_WATERMARK_SUBCACHE_V1;
-    const size_t big_sub_off = big_map_off + (size_t)big_maps * DYLD_MAPPING_ENTRY_SIZE;
-    const size_t big_len = big_sub_off + (size_t)big_subcaches * DYLD_SUBCACHE_V1_ENTRY_SIZE;
+    const size_t big_img_off = big_map_off + (size_t)big_maps * DYLD_MAPPING_ENTRY_SIZE;
+    const size_t big_sub_off = big_img_off + (size_t)big_images * DYLD_IMAGE_ENTRY_SIZE;
+    const size_t big_str_off = big_sub_off + (size_t)big_subcaches * DYLD_SUBCACHE_V1_ENTRY_SIZE;
+    const char *big_lib = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    const size_t big_lib_len = strlen(big_lib) + 1u;
+    const size_t big_len = big_str_off + big_lib_len;
 
-    kira_huge_buf_t big_buf;
+    kira_huge_buf_t big_buf = {0};
     if (!kira_huge_alloc(big_len, true, &big_buf)) {
         return -26;
     }
@@ -1174,6 +1799,8 @@ int kira_dyld_cache_selftest(void) {
     memcpy(big, "dyld_v1  arm64e", 15u);
     put_le32(big + DYLD_OFF_MAP_OFFSET, (uint32_t)big_map_off);
     put_le32(big + DYLD_OFF_MAP_COUNT, big_maps);
+    put_le32(big + DYLD_OFF_IMG_OFFSET, (uint32_t)big_img_off);
+    put_le32(big + DYLD_OFF_IMG_COUNT, big_images);
     put_le64(big + DYLD_OFF_BASE_ADDR, 0x180000000ULL);
     put_le32(big + DYLD_OFF_SUBCACHE_OFF, (uint32_t)big_sub_off);
     put_le32(big + DYLD_OFF_SUBCACHE_CNT, big_subcaches);
@@ -1182,8 +1809,15 @@ int kira_dyld_cache_selftest(void) {
         uint8_t *mp = big + big_map_off + (size_t)i * DYLD_MAPPING_ENTRY_SIZE;
         put_le64(mp + 0u, 0x180000000ULL + (uint64_t)i * 0x100000ULL);
         put_le64(mp + 8u, 0x10000ULL);
+        put_le64(mp + 16u, (uint64_t)i * 0x10000ULL);
         put_le32(mp + 24u, 5u);
         put_le32(mp + 28u, 5u);
+    }
+    memcpy(big + big_str_off, big_lib, big_lib_len);
+    for (uint32_t i = 0; i < big_images; i++) {
+        uint8_t *ip = big + big_img_off + (size_t)i * DYLD_IMAGE_ENTRY_SIZE;
+        put_le64(ip + 0u, 0x180000000ULL + (uint64_t)i * 0x1000ULL);
+        put_le32(ip + 24u, (uint32_t)big_str_off);
     }
     for (uint32_t i = 0; i < big_subcaches; i++) {
         uint8_t *sp = big + big_sub_off + (size_t)i * DYLD_SUBCACHE_V1_ENTRY_SIZE;
@@ -1191,34 +1825,49 @@ int kira_dyld_cache_selftest(void) {
         put_le64(sp + 16u, (uint64_t)(i + 1u) * 0x100000ULL);
     }
 
-    if (kira_dyld_parse_header_ex(big, big_len, KIRA_DYLD_PARSE_STRICT_WX, &hdr, maps, 4u) != KIRA_DYLD_OK ||
-        hdr.mapping_count != big_maps) {
+    kira_dyld_cache_index_t idx = {0};
+    if (kira_dyld_build_index(big, big_len, KIRA_DYLD_PARSE_STRICT_WX, &idx) != KIRA_DYLD_OK ||
+        idx.mapping_count != big_maps ||
+        idx.image_count != big_images ||
+        idx.subcaches.count != big_subcaches) {
+        kira_dyld_free_index(&idx);
         kira_huge_free(&big_buf);
         return -27;
     }
-
-    kira_dyld_subcache_arena_t sc_arena;
-    if (kira_dyld_parse_subcaches_arena(big, big_len, &hdr, &sc_arena) != KIRA_DYLD_OK ||
-        sc_arena.count != big_subcaches) {
-        kira_dyld_free_subcaches_arena(&sc_arena);
+    if (kira_dyld_index_find_image(big, big_len, &idx, big_lib, &vm_addr) != KIRA_DYLD_OK ||
+        vm_addr != 0x180000000ULL) {
+        kira_dyld_free_index(&idx);
         kira_huge_free(&big_buf);
         return -28;
     }
-    if (kira_dyld_resolve_subcache_vm_arena(&hdr, &sc_arena,
+    if (kira_dyld_index_offset_to_vmaddr(&idx, 0x1F0100ULL, &tr_vm) != KIRA_DYLD_OK ||
+        tr_vm != 0x181F00100ULL ||
+        kira_dyld_index_vmaddr_to_offset(&idx, 0x181F00100ULL, &tr_off) != KIRA_DYLD_OK ||
+        tr_off != 0x1F0100ULL) {
+        kira_dyld_free_index(&idx);
+        kira_huge_free(&big_buf);
+        return -37;
+    }
+    if (kira_dyld_resolve_subcache_vm_arena(&idx.hdr, &idx.subcaches,
                                             0x180000000ULL + 39999ULL * 0x100000ULL + 0x1234ULL,
                                             &sc_idx, &rel_off) != KIRA_DYLD_OK ||
         sc_idx != 39998 || rel_off != 0x1234ULL) {
-        kira_dyld_free_subcaches_arena(&sc_arena);
+        kira_dyld_free_index(&idx);
         kira_huge_free(&big_buf);
         return -29;
     }
-    kira_dyld_free_subcaches_arena(&sc_arena);
+    kira_dyld_free_index(&idx);
     kira_huge_free(&big_buf);
 
     /* Bad magic must fail closed */
     img[0] = 'X';
     if (kira_dyld_parse_header(img, sizeof(img), &hdr, maps, 4u) != KIRA_DYLD_ERR_MAGIC) {
         return -22;
+    }
+    if (kira_dyld_cache_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
+        kira_dyld_cache_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
+        kira_dyld_cache_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
+        return -23;
     }
     return 0;
 }

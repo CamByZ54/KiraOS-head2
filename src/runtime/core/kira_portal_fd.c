@@ -69,11 +69,68 @@ typedef struct {
     uint8_t  reserved[3];
 } kira_portal_wire_msg_t;
 
+#define KIRA_L3_BTREE_MAGIC       0x494E4458U /* "INDX" */
+#define KIRA_L3_BTREE_ORDER       16U
+#define KIRA_L3_FS_ANOMALY_BLOCK  64
+
+typedef struct {
+    uint64_t vcn;
+    uint64_t lcn;
+    uint32_t cluster_count;
+    uint32_t cow_flags;
+} kira_l3_mcb_run_t;
+
+_Static_assert(sizeof(kira_l3_mcb_run_t) == 24U, "kira_l3_mcb_run_t == 24B");
+
+typedef struct {
+    uint32_t          magic;
+    uint16_t          level;
+    uint16_t          key_count;
+    uint64_t          lsn;
+    uint32_t          cow_refcnt;
+    uint32_t          crc32c;
+    kira_l3_mcb_run_t runs[KIRA_L3_BTREE_ORDER];
+    uint64_t          children[13];
+} kira_l3_btree_node_t;
+
+_Static_assert(sizeof(kira_l3_btree_node_t) == 512U, "kira_l3_btree_node_t == 512B");
+
+typedef struct {
+    uint64_t lsn;
+    uint64_t timestamp_ns;
+    uint64_t file_id;
+    uint32_t reason_flags;
+    uint32_t page_order_bytes;
+    uint32_t crc32c;
+    uint32_t uid;
+    int8_t   anomaly_i8;
+    uint8_t  pad[23];
+} kira_l3_usn_event_t;
+
+_Static_assert(sizeof(kira_l3_usn_event_t) == 64U, "kira_l3_usn_event_t == 64B");
+
+typedef struct {
+    kira_huge_buf_t node_arena;
+    kira_huge_buf_t usn_arena;
+    size_t          node_cap;
+    size_t          node_used;
+    size_t          usn_cap;
+    size_t          usn_head;
+    uint64_t        next_lsn;
+    uint32_t        page_order_bytes;
+    uint32_t        magic;
+} kira_l3_fs_journal_t;
+
 typedef struct {
     uint32_t        magic;
     uint32_t        initialized;
     kira_huge_buf_t arena;
     uint64_t        prng_seq;
+    uint64_t        usn_seq;
+    uint32_t        symlink_hits;
+    uint32_t        traversal_hits;
+    uint32_t        uid_mismatch_hits;
+    uint32_t        tmpfile_failures;
 } kira_picker_global_state_t;
 
 /* Non-zero initialized so the module contributes 0 B to .bss. */
@@ -81,11 +138,173 @@ static kira_picker_global_state_t g_picker_state = {
     .magic = KIRA_PICKER_STATE_MAGIC,
     .initialized = 0U,
     .arena = { NULL, 0U, false },
-    .prng_seq = 0x9E3779B97F4A7C15ULL
+    .prng_seq = 0x9E3779B97F4A7C15ULL,
+    .usn_seq = 1ULL,
+    .symlink_hits = 0U,
+    .traversal_hits = 0U,
+    .uid_mismatch_hits = 0U,
+    .tmpfile_failures = 0U
 };
 
 /*
- * Contract: validate_rel_path
+ * Truss contract (0-float INT8 FS anomaly gate):
+ *   requires:   true.
+ *   ensures:    returns deterministic INT8 anomaly score in [0, 127];
+ *               >= 64 triggers fail-closed blocking of kira_portal_broker_mint_uri().
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t kira_l3_score_fs_anomaly_i8(uint32_t symlink_hits,
+                                          uint32_t traversal_hits,
+                                          uint32_t uid_mismatch_hits,
+                                          uint32_t tmpfile_failures) {
+    uint32_t s = (symlink_hits > 4U ? 4U : symlink_hits) * 16U +
+                 (traversal_hits > 4U ? 4U : traversal_hits) * 16U +
+                 (uid_mismatch_hits > 4U ? 4U : uid_mismatch_hits) * 16U +
+                 (tmpfile_failures > 4U ? 4U : tmpfile_failures) * 16U;
+    if (s > 127U) {
+        s = 127U;
+    }
+    return (int8_t)s;
+}
+
+/*
+ * Truss contract (ISO C11 CRC32C):
+ *   requires:   len == 0 || data != NULL.
+ *   ensures:    returns Castagnoli CRC32C checksum over data[0..len).
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_l3_crc32c(uint32_t seed, const void *data, size_t len) {
+    uint32_t crc = ~seed;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= p[i];
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1U);
+            crc = (crc >> 1) ^ (0x82F63B78U & mask);
+        }
+    }
+    return ~crc;
+}
+
+/*
+ * Truss contract:
+ *   requires:   j != NULL.
+ *   ensures:    frees 2 MiB HugePage node_arena and usn_arena and zeroes *j.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps arenas and clears *j.
+ */
+static void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j) {
+    if (j == NULL) {
+        return;
+    }
+    kira_huge_free(&j->node_arena);
+    kira_huge_free(&j->usn_arena);
+    memset(j, 0, sizeof(*j));
+}
+
+/*
+ * Truss contract:
+ *   requires:   j != NULL.
+ *   ensures:    allocates >= 2 MiB HugePage node_arena (512 B INDX nodes) and
+ *               usn_arena (64 B USN events) with 16 KiB page-order parity (no 4 MiB cap).
+ *   terminates: always (O(1)).
+ *   effects:    allocates HugePage arenas and writes *j.
+ */
+static int kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes) {
+    if (j == NULL) {
+        return -EINVAL;
+    }
+    memset(j, 0, sizeof(*j));
+    size_t node_bytes = KIRA_HUGEPAGE_SIZE;
+    if (min_nodes > 0U) {
+        if (min_nodes > SIZE_MAX / sizeof(kira_l3_btree_node_t)) {
+            return -EOVERFLOW;
+        }
+        size_t req = min_nodes * sizeof(kira_l3_btree_node_t);
+        if (req > node_bytes) {
+            node_bytes = req;
+        }
+    }
+    if (!kira_huge_alloc_tier(node_bytes, KIRA_HUGE_TIER_2M, true, &j->node_arena) ||
+        !kira_huge_truss_buf_valid(&j->node_arena, node_bytes)) {
+        kira_l3_fs_journal_destroy(j);
+        return -ENOMEM;
+    }
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &j->usn_arena) ||
+        !kira_huge_truss_buf_valid(&j->usn_arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_l3_fs_journal_destroy(j);
+        return -ENOMEM;
+    }
+    long psize = sysconf(_SC_PAGESIZE);
+    j->page_order_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+    j->node_cap = ((j->node_arena.mapped_len > 0U) ? j->node_arena.mapped_len : node_bytes) /
+                  sizeof(kira_l3_btree_node_t);
+    j->usn_cap = ((j->usn_arena.mapped_len > 0U) ? j->usn_arena.mapped_len : KIRA_HUGEPAGE_SIZE) /
+                 sizeof(kira_l3_usn_event_t);
+    j->next_lsn = 1ULL;
+    j->magic = KIRA_L3_BTREE_MAGIC;
+    return 0;
+}
+
+/*
+ * Truss contract (MCB extent CoW clone):
+ *   requires:   src != NULL, dst != NULL, dst_lcn > 0.
+ *   ensures:    clones 24 B VCN->LCN run with updated CoW LCN and cow_flags bit 0 set.
+ *   terminates: always (O(1)).
+ *   effects:    writes *dst.
+ */
+static int kira_l3_mcb_clone_cow(const kira_l3_mcb_run_t *src,
+                                 kira_l3_mcb_run_t *dst,
+                                 uint64_t dst_lcn) {
+    if (src == NULL || dst == NULL || src->cluster_count == 0U || dst_lcn == 0U) {
+        return -EINVAL;
+    }
+    dst->vcn = src->vcn;
+    dst->lcn = dst_lcn;
+    dst->cluster_count = src->cluster_count;
+    dst->cow_flags = src->cow_flags | 1U;
+    return 0;
+}
+
+/*
+ * Truss contract (USN journal append):
+ *   requires:   j != NULL && j->magic == KIRA_L3_BTREE_MAGIC && j->usn_arena.ptr != NULL.
+ *   ensures:    appends 64 B CRC32C-authenticated USN event into 2 MiB usn_arena ring.
+ *   terminates: always (O(1)).
+ *   effects:    mutates j->usn_arena, j->usn_head, and j->next_lsn.
+ */
+static int kira_l3_usn_append(kira_l3_fs_journal_t *j,
+                              uint64_t file_id,
+                              uint32_t reason_flags,
+                              uint32_t uid,
+                              uint64_t timestamp_ns) {
+    if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
+        j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
+        return -EINVAL;
+    }
+    kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)j->usn_arena.ptr;
+    kira_l3_usn_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.lsn = j->next_lsn++;
+    ev.timestamp_ns = timestamp_ns;
+    ev.file_id = file_id;
+    ev.reason_flags = reason_flags;
+    ev.page_order_bytes = j->page_order_bytes;
+    ev.uid = uid;
+    ev.anomaly_i8 = kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
+                                                g_picker_state.traversal_hits,
+                                                g_picker_state.uid_mismatch_hits,
+                                                g_picker_state.tmpfile_failures);
+    ev.crc32c = kira_l3_crc32c(0U, &ev, offsetof(kira_l3_usn_event_t, crc32c));
+    events[j->usn_head % j->usn_cap] = ev;
+    j->usn_head++;
+    return 0;
+}
+
+/*
+ * Truss contract: validate_rel_path
  *   requires:   rel_path may be NULL or a NUL-terminated string.
  *   ensures:    returns 0 iff rel_path is non-empty, < PATH_MAX, not absolute, contains no empty/'.'/'..'
  *               segments, and contains no ASCII control characters; otherwise returns -EINVAL/-ENAMETOOLONG.
@@ -135,7 +354,7 @@ static int validate_rel_path(const char *rel_path) {
 }
 
 /*
- * Contract: validate_secctx_str
+ * Truss contract: validate_secctx_str
  *   requires:   buf may be NULL; cap is buffer capacity in bytes; allow_empty is 0 or 1.
  *   ensures:    returns string length >= 0 iff buf is NUL-terminated within cap, satisfies non-empty
  *               constraint, and contains no control characters, '/', '\\', or ".."; else returns -EINVAL.
@@ -169,7 +388,7 @@ static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
 }
 
 /*
- * Contract: validate_dest_name
+ * Truss contract: validate_dest_name
  *   requires:   dest_name may be NULL or a NUL-terminated single filename component.
  *   ensures:    returns 0 iff dest_name is non-empty, <= NAME_MAX, has no '/', is not '.' or '..',
  *               and contains no control characters; otherwise returns -EINVAL/-ENAMETOOLONG.
@@ -197,7 +416,7 @@ static int validate_dest_name(const char *dest_name) {
 }
 
 /*
- * Contract: write_all_fd
+ * Truss contract: write_all_fd
  *   requires:   fd >= 0 and (len == 0 || data != NULL).
  *   ensures:    writes all len bytes to fd retrying EINTR, returning 0 on complete write or -errno/-EIO.
  *   terminates: always (monotonically advances written up to len, or exits on error).
@@ -224,7 +443,7 @@ static int write_all_fd(int fd, const void *data, size_t len) {
 }
 
 /*
- * Contract: read_all_fd
+ * Truss contract: read_all_fd
  *   requires:   fd >= 0 and (max_len == 0 || buf != NULL).
  *   ensures:    reads up to max_len bytes or EOF from fd into buf; writes *out_len if non-NULL; returns 0 or -errno.
  *   terminates: always (monotonically advances total up to max_len, or exits on EOF/error).
@@ -254,7 +473,7 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
 }
 
 /*
- * Contract: open_beneath_fallback
+ * Truss contract: open_beneath_fallback
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path validated by validate_rel_path.
  *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and
  *               opens final component with open_flags|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
@@ -301,7 +520,7 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
 }
 
 /*
- * Contract: kira_portal_open_beneath
+ * Truss contract: kira_portal_open_beneath
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), safe relative rel_path.
  *   ensures:    opens regular file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2
  *               RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS when available);
@@ -316,6 +535,9 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
 
     int rc = validate_rel_path(rel_path);
     if (rc < 0) {
+        if (g_picker_state.traversal_hits < UINT32_MAX) {
+            g_picker_state.traversal_hits++;
+        }
         return rc;
     }
 
@@ -338,7 +560,11 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
             return fd;
         }
     } else {
-        return -errno;
+        int err = errno;
+        if (err == ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
+            g_picker_state.symlink_hits++;
+        }
+        return -err;
     }
 #else
     fd = open_beneath_fallback(dirfd, rel_path, open_flags);
@@ -363,7 +589,7 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
 }
 
 /*
- * Contract: kira_portal_grant_fd
+ * Truss contract: kira_portal_grant_fd
  *   requires:   sock_seqpacket >= 0, fd_to_send >= 0, ttl_sec > 0.
  *   ensures:    sends fd_to_send via SCM_RIGHTS with KPFD header over sock_seqpacket; returns 0 or -errno/-EIO.
  *   terminates: always (O(1) syscall).
@@ -428,7 +654,7 @@ int kira_portal_grant_fd(int sock_seqpacket, int fd_to_send, uint32_t ttl_sec) {
 }
 
 /*
- * Contract: kira_portal_recv_fd
+ * Truss contract: kira_portal_recv_fd
  *   requires:   sock_seqpacket >= 0 && out != NULL.
  *   ensures:    verifies SO_PEERCRED, receives exactly 1 FD and valid KPFD header (closing extra FDs on error),
  *               and checks actual fcntl access mode; writes *out on 0 or returns negative errno.
@@ -551,7 +777,7 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
 }
 
 /*
- * Contract: kira_portal_register_secctx
+ * Truss contract: kira_portal_register_secctx
  *   requires:   sockfd >= 0, listen_fd >= 0, close_fd >= 0, req != NULL with valid app_id/sandbox_engine/instance_id.
  *   ensures:    validates req fields/magic/version and sends secctx request and 2 FDs via SCM_RIGHTS; returns 0 or -errno.
  *   terminates: always (O(1) syscall).
@@ -629,7 +855,7 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
 }
 
 /*
- * Contract: kira_portal_recv_secctx
+ * Truss contract: kira_portal_recv_secctx
  *   requires:   sockfd >= 0, out_req != NULL, out_listen_fd != NULL, out_close_fd != NULL.
  *   ensures:    receives secctx wire message and exactly 2 FDs, validating magic, version, allow_screencopy,
  *               and strings; closes received FDs on any validation failure (-EBADMSG/-ECONNRESET).
@@ -740,7 +966,7 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
 }
 
 /*
- * Contract: commit_via_fallback_tmp
+ * Truss contract: commit_via_fallback_tmp
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), validated dest_name, (len == 0 || data != NULL).
  *   ensures:    creates O_EXCL temp file beneath dirfd, writes & fsyncs data, links to dest_name,
  *               and unlinks temp name; returns 0 or negative errno.
@@ -799,7 +1025,7 @@ static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
 }
 
 /*
- * Contract: kira_portal_commit_tmpfile
+ * Truss contract: kira_portal_commit_tmpfile
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), valid single-component dest_name, (len == 0 || data != NULL).
  *   ensures:    atomically writes, fsyncs, and links data as dest_name beneath dirfd via O_TMPFILE or fallback;
  *               returns 0 or -errno.
@@ -853,6 +1079,11 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
     if (close(fd) < 0 && rc == 0) {
         rc = -errno;
     }
+    if (rc == 0) {
+        g_picker_state.usn_seq++;
+    } else if (rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
+        g_picker_state.tmpfile_failures++;
+    }
 
     return rc;
 }
@@ -863,7 +1094,7 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
  * ============================================================================ */
 
 /*
- * Contract: picker_now_mono_ns
+ * Truss contract: picker_now_mono_ns
  *   requires:   true.
  *   ensures:    returns monotonic clock timestamp in nanoseconds, or 0ULL on clock failure.
  *   terminates: always (O(1) syscall).
@@ -878,7 +1109,7 @@ static uint64_t picker_now_mono_ns(void) {
 }
 
 /*
- * Contract: picker_detect_media
+ * Truss contract: picker_detect_media
  *   requires:   ro_fd >= 0.
  *   ensures:    reads up to 12 header bytes via pread and returns detected kira_media_kind_t or KIRA_MEDIA_UNKNOWN.
  *   terminates: always (bounded by 12 bytes).
@@ -917,7 +1148,7 @@ static kira_media_kind_t picker_detect_media(int ro_fd) {
 }
 
 /*
- * Contract: picker_gen_token
+ * Truss contract: picker_gen_token
  *   requires:   out != NULL with at least 16 writable bytes.
  *   ensures:    fills out[0..15] with random token bytes via getrandom or monotonic/PRNG fallback.
  *   terminates: always (bounded by 16 bytes).
@@ -950,7 +1181,7 @@ static void picker_gen_token(uint8_t out[16]) {
 }
 
 /*
- * Contract: picker_hex_val
+ * Truss contract: picker_hex_val
  *   requires:   true.
  *   ensures:    returns 0..15 for ASCII hex digit c, or -1 otherwise.
  *   terminates: always (O(1)).
@@ -970,7 +1201,7 @@ static int picker_hex_val(char c) {
 }
 
 /*
- * Contract: picker_parse_uri
+ * Truss contract: picker_parse_uri
  *   requires:   uri != NULL, tok_out != NULL (16 bytes).
  *   ensures:    validates exact "kira-media://<32-hex>" format (45 bytes) and decodes into tok_out;
  *               returns 0 on valid URI or -EINVAL otherwise.
@@ -996,7 +1227,7 @@ static int picker_parse_uri(const char *uri, uint8_t tok_out[16]) {
 }
 
 /*
- * Contract: broker_leases_ptr
+ * Truss contract: broker_leases_ptr
  *   requires:   broker != NULL.
  *   ensures:    returns typed lease array pointer iff broker is valid and initialized, else NULL.
  *   terminates: always (O(1)).
@@ -1011,7 +1242,7 @@ static kira_picker_lease_t *broker_leases_ptr(const kira_portal_broker_t *broker
 }
 
 /*
- * Contract: broker_sweep_impl
+ * Truss contract: broker_sweep_impl
  *   requires:   leases != NULL || capacity == 0.
  *   ensures:    closes and clears all active leases with now_ns >= expires_ns and updates *active_count.
  *   terminates: always (O(capacity)).
@@ -1022,21 +1253,29 @@ static void broker_sweep_impl(kira_picker_lease_t *leases, size_t capacity,
     if (leases == NULL || capacity == 0U) {
         return;
     }
-    for (size_t i = 0; i < capacity; i++) {
-        if (leases[i].in_use != 0U && now_ns >= leases[i].expires_ns) {
-            if (leases[i].ro_fd >= 0) {
-                close(leases[i].ro_fd);
-            }
-            memset(&leases[i], 0, sizeof(leases[i]));
-            if (active_count != NULL && *active_count > 0U) {
-                (*active_count)--;
+    if (active_count != NULL && *active_count == 0U) {
+        return;
+    }
+    size_t seen = 0U;
+    size_t target = (active_count != NULL) ? *active_count : capacity;
+    for (size_t i = 0; i < capacity && seen < target; i++) {
+        if (leases[i].in_use != 0U) {
+            seen++;
+            if (now_ns >= leases[i].expires_ns) {
+                if (leases[i].ro_fd >= 0) {
+                    close(leases[i].ro_fd);
+                }
+                memset(&leases[i], 0, sizeof(leases[i]));
+                if (active_count != NULL && *active_count > 0U) {
+                    (*active_count)--;
+                }
             }
         }
     }
 }
 
 /*
- * Contract: broker_mint_impl
+ * Truss contract: broker_mint_impl
  *   requires:   leases != NULL, capacity > 0, root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
  *   ensures:    sweeps expired leases, opens regular media file beneath root_dirfd, mints random kira-media://
  *               URI bound to peer_uid, and stores lease; returns 0 or negative errno.
@@ -1117,7 +1356,7 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
 }
 
 /*
- * Contract: broker_redeem_impl
+ * Truss contract: broker_redeem_impl
  *   requires:   leases != NULL, capacity > 0, sock_seqpacket >= 0, uri != NULL.
  *   ensures:    validates URI, constant-time matches token, checks SO_PEERCRED uid == lease->peer_uid (-EACCES),
  *               verifies O_RDONLY, grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or -errno.
@@ -1166,6 +1405,9 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
     }
     if (clen != (socklen_t)sizeof(cred) || cred.pid <= 0 ||
         cred.uid != lease->peer_uid) {
+        if (g_picker_state.uid_mismatch_hits < UINT32_MAX) {
+            g_picker_state.uid_mismatch_hits++;
+        }
         return -EACCES;
     }
 
@@ -1202,7 +1444,7 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
 }
 
 /*
- * Contract: picker_ensure_default_arena
+ * Truss contract: picker_ensure_default_arena
  *   requires:   true.
  *   ensures:    returns pointer to KIRA_PICKER_MAX_LEASES lease slots in g_picker_state.arena, or NULL on OOM.
  *   terminates: always (O(1)).
@@ -1221,7 +1463,7 @@ static kira_picker_lease_t *picker_ensure_default_arena(void) {
 }
 
 /*
- * Contract: kira_portal_broker_init
+ * Truss contract: kira_portal_broker_init
  *   requires:   broker != NULL.
  *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE lease table via kira_huge_alloc (no 4 MiB cap) and
  *               initializes broker->capacity and broker->magic; returns 0 or -EINVAL/-EOVERFLOW/-ENOMEM.
@@ -1257,11 +1499,15 @@ int kira_portal_broker_init(kira_portal_broker_t *broker, size_t min_leases) {
     broker->capacity = total_bytes / sizeof(kira_picker_lease_t);
     broker->active_count = 0U;
     broker->magic = KIRA_PORTAL_BROKER_MAGIC;
+    g_picker_state.symlink_hits = 0U;
+    g_picker_state.traversal_hits = 0U;
+    g_picker_state.uid_mismatch_hits = 0U;
+    g_picker_state.tmpfile_failures = 0U;
     return 0;
 }
 
 /*
- * Contract: kira_portal_broker_destroy
+ * Truss contract: kira_portal_broker_destroy
  *   requires:   broker may be NULL or initialized kira_portal_broker_t.
  *   ensures:    closes all active lease FDs, frees hugepage arena via kira_huge_free, and zeros *broker.
  *   terminates: always (O(broker->capacity)).
@@ -1284,7 +1530,7 @@ void kira_portal_broker_destroy(kira_portal_broker_t *broker) {
 }
 
 /*
- * Contract: kira_portal_broker_sweep
+ * Truss contract: kira_portal_broker_sweep
  *   requires:   broker may be NULL or initialized kira_portal_broker_t.
  *   ensures:    closes and clears all active leases in broker with now_ns >= expires_ns.
  *   terminates: always (O(broker->capacity)).
@@ -1299,7 +1545,7 @@ void kira_portal_broker_sweep(kira_portal_broker_t *broker, uint64_t now_ns) {
 }
 
 /*
- * Contract: kira_portal_broker_mint_uri
+ * Truss contract: kira_portal_broker_mint_uri
  *   requires:   broker initialized, root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
  *   ensures:    mints scoped kira-media:// URI backed by broker's hugepage lease table; returns 0 or -errno.
  *   terminates: always (O(broker->capacity)).
@@ -1313,13 +1559,23 @@ int kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
     if (leases == NULL) {
         return -EINVAL;
     }
-    return broker_mint_impl(leases, broker->capacity, &broker->active_count,
-                            root_dirfd, rel_path, peer_uid, ttl_sec,
-                            single_shot, uri_out, kind_out);
+    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
+                                    g_picker_state.traversal_hits,
+                                    g_picker_state.uid_mismatch_hits,
+                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
+        return -EACCES;
+    }
+    int rc = broker_mint_impl(leases, broker->capacity, &broker->active_count,
+                              root_dirfd, rel_path, peer_uid, ttl_sec,
+                              single_shot, uri_out, kind_out);
+    if (rc == 0) {
+        g_picker_state.usn_seq++;
+    }
+    return rc;
 }
 
 /*
- * Contract: kira_portal_broker_redeem_fd
+ * Truss contract: kira_portal_broker_redeem_fd
  *   requires:   broker initialized, sock_seqpacket >= 0, uri != NULL.
  *   ensures:    validates URI and SO_PEERCRED uid, grants ro_fd via SCM_RIGHTS; returns 0 or negative errno.
  *   terminates: always (O(broker->capacity)).
@@ -1336,7 +1592,7 @@ int kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacke
 }
 
 /*
- * Contract: kira_picker_reset_all
+ * Truss contract: kira_picker_reset_all
  *   requires:   true.
  *   ensures:    closes all active picker lease FDs and frees default picker arena.
  *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
@@ -1353,10 +1609,14 @@ void kira_picker_reset_all(void) {
         kira_huge_free(&g_picker_state.arena);
     }
     g_picker_state.initialized = 0U;
+    g_picker_state.symlink_hits = 0U;
+    g_picker_state.traversal_hits = 0U;
+    g_picker_state.uid_mismatch_hits = 0U;
+    g_picker_state.tmpfile_failures = 0U;
 }
 
 /*
- * Contract: kira_picker_sweep_expired
+ * Truss contract: kira_picker_sweep_expired
  *   requires:   true.
  *   ensures:    closes and clears all active picker leases with now_ns >= expires_ns.
  *   terminates: always (O(KIRA_PICKER_MAX_LEASES)).
@@ -1371,7 +1631,7 @@ void kira_picker_sweep_expired(uint64_t now_ns) {
 }
 
 /*
- * Contract: kira_picker_mint_uri
+ * Truss contract: kira_picker_mint_uri
  *   requires:   root_dirfd >= 0, rel_path != NULL, ttl_sec in [1, 120], uri_out != NULL.
  *   ensures:    opens rel_path beneath root_dirfd, verifies known media header, mints random kira-media:// URI
  *               bound to peer_uid, and stores lease in default picker arena; returns 0 or negative errno.
@@ -1395,7 +1655,7 @@ int kira_picker_mint_uri(int root_dirfd, const char *rel_path, uint32_t peer_uid
 }
 
 /*
- * Contract: kira_picker_redeem_fd
+ * Truss contract: kira_picker_redeem_fd
  *   requires:   sock_seqpacket >= 0, uri != NULL.
  *   ensures:    constant-time matches token, verifies SO_PEERCRED uid == lease->peer_uid (-EACCES),
  *               grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or negative errno.
@@ -1419,7 +1679,7 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
 }
 
 /*
- * Contract: kira_portal_run_selftest
+ * Truss contract: kira_portal_run_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff symlink/dir/traversal rejection, secctx validation & roundtrip,
  *               SCM_RIGHTS grant/recv roundtrip, and O_TMPFILE commit checks pass.
@@ -1638,6 +1898,30 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
+    /* 7. Verify R9 Layer-3 2 MiB HugePage USN journal, MCB CoW, and INT8 FS anomaly gate */
+    {
+        kira_l3_fs_journal_t l3j;
+        if (kira_l3_fs_journal_init(&l3j, 0U) != 0) {
+            rc = -ENOMEM;
+            goto cleanup;
+        }
+        kira_l3_mcb_run_t src_run = { .vcn = 0ULL, .lcn = 100ULL, .cluster_count = 8U, .cow_flags = 0U };
+        kira_l3_mcb_run_t dst_run;
+        if (kira_l3_mcb_clone_cow(&src_run, &dst_run, 200ULL) != 0 ||
+            dst_run.lcn != 200ULL || (dst_run.cow_flags & 1U) == 0U ||
+            kira_l3_usn_append(&l3j, 0x1001ULL, 1U, (uint32_t)getuid(), picker_now_mono_ns()) != 0 ||
+            l3j.next_lsn != 2ULL) {
+            kira_l3_fs_journal_destroy(&l3j);
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        kira_l3_fs_journal_destroy(&l3j);
+        if (kira_l3_score_fs_anomaly_i8(4U, 0U, 0U, 0U) < KIRA_L3_FS_ANOMALY_BLOCK) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+
     rc = 0;
 
 cleanup:
@@ -1680,7 +1964,7 @@ cleanup:
 }
 
 /*
- * Contract: kira_picker_w30_selftest
+ * Truss contract: kira_picker_w30_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff mint/redeem, single-shot replay, UID check, symlink/URI rejection,
  *               capacity check, and 2 MiB MADV_HUGEPAGE broker tests pass.

@@ -9,6 +9,11 @@
 
 #include "kira_seccomp.h"
 
+_Static_assert(sizeof(kira_seccomp_policy_t) < 65536U,
+               "kira_seccomp_policy_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_seccomp_arena_t) < 65536U,
+               "kira_seccomp_arena_t must remain below 64 KiB stack limit");
+
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
@@ -1099,7 +1104,7 @@ int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
         return KIRA_SECCOMP_ERR_ARGS;
     }
 
-    if (!kira_huge_alloc(alloc_bytes, true, &arena->buf)) {
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf)) {
         return KIRA_SECCOMP_ERR_NOMEM;
     }
     if (!kira_huge_truss_buf_valid(&arena->buf, alloc_bytes)) {

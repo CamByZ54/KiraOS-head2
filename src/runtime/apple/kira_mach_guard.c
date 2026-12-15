@@ -10,8 +10,10 @@
 /*
  * Kira-MachGuard implementation.
  * Pure ISO C11, 0 B static .bss, 0 B static .data, zero >=64 KiB stack frames,
- * strict fail-closed validation, 2 MiB MADV_HUGEPAGE policy/audit arenas,
- * W^X/VM_PROT/entitlement enforcement, and 0-float INT8 trap anomaly scoring.
+ * strict fail-closed validation, 2 MiB+ MADV_HUGEPAGE policy/audit arenas,
+ * Mach port/disposition/voucher/audit-token/OOL bounds, W^X/VM_PROT/segment/
+ * PAC/hardened-runtime enforcement, anti-TOCTOU copy-in validation, and
+ * 0-float INT8 trap anomaly scoring.
  */
 
 /*
@@ -37,6 +39,9 @@ static bool port_table_valid(const kira_mg_port_table_t *table) {
  *   effects:    mutates table->next_generation
  */
 static uint32_t next_generation_value(kira_mg_port_table_t *table) {
+    if (table == NULL) {
+        return 1U;
+    }
     uint32_t gen = table->next_generation;
     if (gen == 0U || gen == UINT32_MAX) {
         gen = 1U;
@@ -260,6 +265,45 @@ kira_mg_verdict_t kira_mach_guard_check_port_rights(uint32_t held_rights,
 }
 
 /*
+ * Contract: kira_mach_guard_check_port_disposition
+ *   requires:   none
+ *   ensures:    validates Mach IPC port disposition against held_rights;
+ *               rejects COPY_RECEIVE and unknown dispositions fail-closed.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_port_disposition(uint32_t disposition,
+                                                         uint32_t held_rights) {
+    if ((held_rights & ~KIRA_MPORT_RIGHT_ALL) != 0U) {
+        return KIRA_MG_DENY_RIGHTS;
+    }
+
+    uint32_t needed = 0U;
+    switch (disposition) {
+        case KIRA_MG_DISP_MOVE_RECEIVE:
+        case KIRA_MG_DISP_MAKE_SEND:
+        case KIRA_MG_DISP_MAKE_SEND_ONCE:
+            needed = KIRA_MPORT_RIGHT_RECEIVE;
+            break;
+
+        case KIRA_MG_DISP_MOVE_SEND:
+        case KIRA_MG_DISP_COPY_SEND:
+            needed = KIRA_MPORT_RIGHT_SEND;
+            break;
+
+        case KIRA_MG_DISP_MOVE_SEND_ONCE:
+            needed = KIRA_MPORT_RIGHT_SEND_ONCE;
+            break;
+
+        case KIRA_MG_DISP_COPY_RECEIVE:
+        default:
+            return KIRA_MG_DENY_RIGHTS;
+    }
+
+    return kira_mach_guard_check_port_rights(held_rights, needed);
+}
+
+/*
  * Contract: kira_mach_guard_check_sud_pc
  *   requires:   host_region may be NULL
  *   ensures:    performs overflow-safe [start, end) check; returns KIRA_MG_ALLOW
@@ -327,6 +371,179 @@ kira_mg_verdict_t kira_mach_guard_authorize_ipc(int32_t trap_num,
         return v;
     }
     return kira_mach_guard_check_port_rights(held_rights, required_rights);
+}
+
+/*
+ * Contract: kira_mach_guard_verify_audit_token
+ *   requires:   token may be NULL (fails closed)
+ *   ensures:    verifies Darwin audit_token_t fields (auid, euid, pid, asid,
+ *               pidversion) against caller_domain and entitlements; rejects
+ *               pidversion == 0, pid == 0 without SIP+PLATFORM_BINARY, and
+ *               euid/pid mismatches.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_verify_audit_token(const kira_mg_audit_token_t *token,
+                                                     uint32_t expected_euid,
+                                                     uint32_t expected_pid,
+                                                     uint32_t caller_domain,
+                                                     uint32_t entitlements) {
+    if (token == NULL) {
+        return KIRA_MG_DENY_AUDIT_TOKEN;
+    }
+    if (caller_domain == 0U || (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+    if ((entitlements & ~KIRA_MG_ENT_ALL) != 0U) {
+        return KIRA_MG_DENY_ENTITLEMENT;
+    }
+
+    uint32_t auid       = token->val[0];
+    uint32_t euid       = token->val[1];
+    uint32_t pid        = token->val[5];
+    uint32_t asid       = token->val[6];
+    uint32_t pidversion = token->val[7];
+
+    if (pidversion == 0U) {
+        return KIRA_MG_DENY_AUDIT_TOKEN;
+    }
+
+    bool sip_platform =
+        ((caller_domain & KIRA_MG_DOMAIN_SIP_SYSTEM) != 0U) &&
+        ((entitlements & KIRA_MG_ENT_PLATFORM_BINARY) != 0U);
+
+    if (pid == 0U && !sip_platform) {
+        return KIRA_MG_DENY_AUDIT_TOKEN;
+    }
+    if (expected_pid != 0U && pid != expected_pid) {
+        return KIRA_MG_DENY_AUDIT_TOKEN;
+    }
+    if (euid != expected_euid && !sip_platform) {
+        return KIRA_MG_DENY_AUDIT_TOKEN;
+    }
+
+    if ((caller_domain & (KIRA_MG_DOMAIN_USER | KIRA_MG_DOMAIN_APP_SANDBOX)) != 0U) {
+        if (asid == 0U) {
+            return KIRA_MG_DENY_AUDIT_TOKEN;
+        }
+        if ((caller_domain & KIRA_MG_DOMAIN_APP_SANDBOX) != 0U &&
+            auid == UINT32_MAX) {
+            return KIRA_MG_DENY_AUDIT_TOKEN;
+        }
+    }
+
+    return KIRA_MG_ALLOW;
+}
+
+/*
+ * Contract: kira_mach_guard_verify_voucher
+ *   requires:   voucher may be NULL (fails closed)
+ *   ensures:    verifies Mach voucher lifecycle state, non-zero handle and
+ *               generation, bounded depth, cycle freedom, priority invariant,
+ *               ownership/domain, and required_rights.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_verify_voucher(const kira_mg_voucher_desc_t *voucher,
+                                                 uint32_t caller_pid,
+                                                 uint32_t caller_domain,
+                                                 uint32_t required_rights) {
+    if (voucher == NULL) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (caller_domain == 0U || (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+    if (voucher->handle == 0U || voucher->generation == 0U) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (voucher->state != KIRA_MG_VOUCHER_ALIVE) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (voucher->depth > KIRA_MG_VOUCHER_MAX_DEPTH) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (voucher->parent_handle == voucher->handle) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (voucher->eff_prio < voucher->base_prio) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+
+    bool trusted_domain =
+        (caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
+    if (voucher->owner_pid != caller_pid && !trusted_domain) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+
+    return kira_mach_guard_check_port_rights(voucher->rights, required_rights);
+}
+
+/*
+ * Contract: kira_mach_guard_check_ool_desc
+ *   requires:   ool may be NULL (fails closed), max_ool_bytes > 0
+ *   ensures:    validates OOL address/size non-zero, overflow-safe [addr, addr+size),
+ *               size <= max_ool_bytes, power-of-two/page alignment, valid copy
+ *               strategy, and W^X / entitlement bounds on OOL protection.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_ool_desc(const kira_mg_ool_desc_t *ool,
+                                                 size_t max_ool_bytes,
+                                                 uint32_t entitlements,
+                                                 uint32_t caller_domain) {
+    if (ool == NULL || max_ool_bytes == 0U) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+    if (caller_domain == 0U || (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+    if ((entitlements & ~KIRA_MG_ENT_ALL) != 0U) {
+        return KIRA_MG_DENY_ENTITLEMENT;
+    }
+
+    if (ool->addr == 0U || ool->size == 0U || ool->size > max_ool_bytes) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+    if (ool->size > (size_t)(UINTPTR_MAX - ool->addr)) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+    if (ool->copy_strategy > KIRA_MG_OOL_COPY_ALLOCATE) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+
+    size_t eff_align = (ool->alignment == 0U) ? 1U : ool->alignment;
+    if (!kira_huge_truss_is_pow2(eff_align)) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+    if (ool->copy_strategy == KIRA_MG_OOL_COPY_VIRTUAL &&
+        eff_align < KIRA_MG_OOL_PAGE_SIZE) {
+        eff_align = KIRA_MG_OOL_PAGE_SIZE;
+    }
+    if ((ool->addr & (uintptr_t)(eff_align - 1U)) != 0U) {
+        return KIRA_MG_DENY_OOL_BOUNDS;
+    }
+
+    if ((ool->protection & ~KIRA_MG_VM_PROT_ALL) != 0U) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+    uint32_t wx_bits = KIRA_MG_VM_PROT_WRITE | KIRA_MG_VM_PROT_EXECUTE;
+    if ((ool->protection & wx_bits) == wx_bits) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+    if ((ool->protection & KIRA_MG_VM_PROT_EXECUTE) != 0U) {
+        bool sandbox_or_user =
+            (caller_domain & (KIRA_MG_DOMAIN_USER | KIRA_MG_DOMAIN_APP_SANDBOX)) != 0U;
+        bool exec_entitled =
+            (entitlements & (KIRA_MG_ENT_JIT |
+                             KIRA_MG_ENT_UNSIGNED_EXEC |
+                             KIRA_MG_ENT_PLATFORM_BINARY)) != 0U;
+        if (sandbox_or_user && !exec_entitled) {
+            return KIRA_MG_DENY_ENTITLEMENT;
+        }
+    }
+
+    return KIRA_MG_ALLOW;
 }
 
 /*
@@ -477,6 +694,207 @@ kira_mg_verdict_t kira_mach_guard_check_vm_prot(uint32_t cur_prot,
         (caller_domain & (KIRA_MG_DOMAIN_USER | KIRA_MG_DOMAIN_APP_SANDBOX)) != 0U;
     if (adding_exec && sandbox_or_user && !exec_entitled) {
         return KIRA_MG_DENY_ENTITLEMENT;
+    }
+
+    return KIRA_MG_ALLOW;
+}
+
+/*
+ * Contract: kira_mach_guard_check_segment_wx
+ *   requires:   seg may be NULL (fails closed)
+ *   ensures:    enforces page alignment, overflow-safe [vmaddr, vmaddr+vmsize),
+ *               strict W^X on initprot/maxprot, non-writable code segments, and
+ *               non-executable data segments.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_segment_wx(const kira_mg_segment_desc_t *seg,
+                                                   uint32_t entitlements,
+                                                   uint32_t caller_domain) {
+    if (seg == NULL) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+    if (seg->vmaddr == 0U || seg->vmsize == 0U ||
+        seg->vmsize > (size_t)(UINTPTR_MAX - seg->vmaddr)) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+    if ((seg->vmaddr & (uintptr_t)(KIRA_MG_OOL_PAGE_SIZE - 1U)) != 0U ||
+        (seg->vmsize & (size_t)(KIRA_MG_OOL_PAGE_SIZE - 1U)) != 0U) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+
+    kira_mg_verdict_t pv = kira_mach_guard_check_vm_prot(
+        seg->initprot, seg->maxprot, seg->initprot, entitlements, caller_domain);
+    if (pv != KIRA_MG_ALLOW) {
+        return pv;
+    }
+
+    uint32_t wx_bits = KIRA_MG_VM_PROT_WRITE | KIRA_MG_VM_PROT_EXECUTE;
+    if ((seg->maxprot & wx_bits) == wx_bits &&
+        (entitlements & KIRA_MG_ENT_JIT) == 0U) {
+        return KIRA_MG_DENY_WX_VIOLATION;
+    }
+
+    if (seg->is_code_segment) {
+        if ((seg->initprot & KIRA_MG_VM_PROT_WRITE) != 0U) {
+            return KIRA_MG_DENY_WX_VIOLATION;
+        }
+        if ((seg->initprot & (KIRA_MG_VM_PROT_READ | KIRA_MG_VM_PROT_EXECUTE)) !=
+            (KIRA_MG_VM_PROT_READ | KIRA_MG_VM_PROT_EXECUTE)) {
+            return KIRA_MG_DENY_WX_VIOLATION;
+        }
+        if ((seg->maxprot & KIRA_MG_VM_PROT_WRITE) != 0U &&
+            (entitlements & KIRA_MG_ENT_JIT) == 0U) {
+            return KIRA_MG_DENY_WX_VIOLATION;
+        }
+    } else {
+        if ((seg->initprot & KIRA_MG_VM_PROT_EXECUTE) != 0U) {
+            return KIRA_MG_DENY_WX_VIOLATION;
+        }
+    }
+
+    return KIRA_MG_ALLOW;
+}
+
+/*
+ * Contract: kira_mach_guard_check_pac_and_hardened_runtime
+ *   requires:   none
+ *   ensures:    enforces Hardened Runtime flags (blocks DYLIB_ENV,
+ *               UNSIGNED_EXEC under LIBRARY_VALIDATION, and JIT under
+ *               DISABLE_EXEC_MEM) and validates ARM64e PAC signature bits
+ *               and context tag when KIRA_MG_HR_PAC_ARM64E is set.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_pac_and_hardened_runtime(uint64_t signed_ptr,
+                                                                 uint64_t expected_ctx_tag,
+                                                                 uint32_t hr_flags,
+                                                                 uint32_t entitlements,
+                                                                 uint32_t caller_domain) {
+    if ((hr_flags & ~KIRA_MG_HR_ALL) != 0U) {
+        return KIRA_MG_DENY_HARDENED_RT;
+    }
+    if ((entitlements & ~KIRA_MG_ENT_ALL) != 0U) {
+        return KIRA_MG_DENY_ENTITLEMENT;
+    }
+    if (caller_domain == 0U || (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+
+    bool hardened =
+        (hr_flags & (KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_RESTRICT)) != 0U;
+
+    if (hardened) {
+        if ((entitlements & KIRA_MG_ENT_DYLIB_ENV) != 0U) {
+            bool allow_env =
+                ((hr_flags & KIRA_MG_HR_ALLOW_DYLD_ENV) != 0U) &&
+                ((caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM |
+                                   KIRA_MG_DOMAIN_APP_SANDBOX)) == 0U);
+            if (!allow_env) {
+                return KIRA_MG_DENY_HARDENED_RT;
+            }
+        }
+        if ((hr_flags & KIRA_MG_HR_LIBRARY_VALIDATION) != 0U &&
+            (entitlements & KIRA_MG_ENT_UNSIGNED_EXEC) != 0U) {
+            return KIRA_MG_DENY_HARDENED_RT;
+        }
+        if ((hr_flags & KIRA_MG_HR_DISABLE_EXEC_MEM) != 0U &&
+            (entitlements & KIRA_MG_ENT_JIT) != 0U) {
+            return KIRA_MG_DENY_HARDENED_RT;
+        }
+    }
+
+    if ((hr_flags & KIRA_MG_HR_PAC_ARM64E) != 0U) {
+        if (signed_ptr == 0U) {
+            return KIRA_MG_DENY_PAC_AUTH;
+        }
+        uint64_t va_low = signed_ptr & 0x0000FFFFFFFFFFFFULL;
+        if (va_low == 0U) {
+            return KIRA_MG_DENY_PAC_AUTH;
+        }
+        /* Upper PAC auth bits [63:48] excluding bit 55 (VA/canonical selector) */
+        uint16_t pac_bits = (uint16_t)((signed_ptr >> 48) & 0xFF7FU);
+        if (pac_bits == 0U) {
+            return KIRA_MG_DENY_PAC_AUTH;
+        }
+        if (expected_ctx_tag != 0U) {
+            uint16_t exp_bits = (uint16_t)(expected_ctx_tag & 0xFF7FU);
+            if (pac_bits != exp_bits) {
+                return KIRA_MG_DENY_PAC_AUTH;
+            }
+        }
+    }
+
+    return KIRA_MG_ALLOW;
+}
+
+/*
+ * Contract: kira_mach_guard_copyin_validate
+ *   requires:   user_src != NULL, kernel_dst != NULL, 0 < len <= max_len,
+ *               disjoint [user_src, user_src+len) and [kernel_dst, kernel_dst+len)
+ *   ensures:    performs single-pass anti-TOCTOU volatile copy-in from user_src
+ *               to kernel_dst and validates magic/version solely from kernel_dst;
+ *               zeroes kernel_dst on any validation failure.
+ *   terminates: O(len)
+ *   effects:    writes kernel_dst[0..len-1]
+ */
+kira_mg_verdict_t kira_mach_guard_copyin_validate(const void *user_src,
+                                                  void *kernel_dst,
+                                                  size_t len,
+                                                  size_t max_len,
+                                                  uint32_t expected_magic,
+                                                  size_t magic_offset,
+                                                  uint32_t expected_version,
+                                                  size_t version_offset) {
+    if (user_src == NULL || kernel_dst == NULL || len == 0U || max_len == 0U ||
+        len > max_len || user_src == kernel_dst) {
+        return KIRA_MG_DENY_TOCTOU;
+    }
+    if (!kira_huge_truss_range_valid(user_src, len) ||
+        !kira_huge_truss_range_valid(kernel_dst, len)) {
+        return KIRA_MG_DENY_TOCTOU;
+    }
+
+    uintptr_t src_addr = (uintptr_t)user_src;
+    uintptr_t dst_addr = (uintptr_t)kernel_dst;
+    bool disjoint = (src_addr < dst_addr && (dst_addr - src_addr) >= len) ||
+                    (dst_addr < src_addr && (src_addr - dst_addr) >= len);
+    if (!disjoint) {
+        return KIRA_MG_DENY_TOCTOU;
+    }
+
+    if (expected_magic != 0U &&
+        (len < sizeof(uint32_t) || magic_offset > len - sizeof(uint32_t))) {
+        return KIRA_MG_DENY_TOCTOU;
+    }
+    if (expected_version != 0U &&
+        (len < sizeof(uint32_t) || version_offset > len - sizeof(uint32_t))) {
+        return KIRA_MG_DENY_TOCTOU;
+    }
+
+    /* Single-pass volatile copy-in prevents compiler double-fetch on user_src */
+    const volatile uint8_t *vsrc = (const volatile uint8_t *)user_src;
+    uint8_t *dst = (uint8_t *)kernel_dst;
+    for (size_t i = 0U; i < len; ++i) {
+        dst[i] = vsrc[i];
+    }
+
+    if (expected_magic != 0U) {
+        uint32_t got_magic = 0U;
+        memcpy(&got_magic, dst + magic_offset, sizeof(uint32_t));
+        if (got_magic != expected_magic) {
+            memset(dst, 0, len);
+            return KIRA_MG_DENY_TOCTOU;
+        }
+    }
+
+    if (expected_version != 0U) {
+        uint32_t got_version = 0U;
+        memcpy(&got_version, dst + version_offset, sizeof(uint32_t));
+        if (got_version != expected_version) {
+            memset(dst, 0, len);
+            return KIRA_MG_DENY_TOCTOU;
+        }
     }
 
     return KIRA_MG_ALLOW;
@@ -999,11 +1417,13 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
 /*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
- *   ensures:    verifies all MachGuard subsystems (traps, BSD, port rights,
- *               SUD PC, FairPlay, IPC gate, SIP/SEP vault, W^X/VM_PROT,
- *               2 MiB HugePage arena, and 0-float INT8 anomaly scoring).
+ *   ensures:    verifies all MachGuard subsystems (traps, BSD, port rights &
+ *               dispositions, SUD PC, FairPlay, IPC gate, audit token, voucher,
+ *               OOL bounds, SIP/SEP vault, W^X/VM_PROT/segment, PAC/hardened
+ *               runtime, anti-TOCTOU copy-in, 2 MiB+ HugePage arena with no
+ *               4 MiB cap, and 0-float INT8 anomaly scoring).
  *   terminates: O(1) bounded
- *   effects:    uses stack-local state and temporary 2 MiB HugePage arena
+ *   effects:    uses stack-local state and temporary 2 MiB+ HugePage arenas
  */
 int kira_mach_guard_selftest(void) {
     /* 1. Mach trap allow/deny checks */
@@ -1062,7 +1482,7 @@ int kira_mach_guard_selftest(void) {
         return -17;
     }
 
-    /* 3. Mach port rights bitmask */
+    /* 3. Mach port rights bitmask & disposition validation */
     if (kira_mach_guard_check_port_rights(KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE,
                                           KIRA_MPORT_RIGHT_SEND) != KIRA_MG_ALLOW) {
         return -18;
@@ -1073,6 +1493,14 @@ int kira_mach_guard_selftest(void) {
     }
     if (kira_mach_guard_check_port_rights(KIRA_MPORT_RIGHT_ALL, 0U) != KIRA_MG_DENY_RIGHTS) {
         return -20;
+    }
+    if (kira_mach_guard_check_port_disposition(KIRA_MG_DISP_COPY_SEND,
+                                               KIRA_MPORT_RIGHT_SEND) != KIRA_MG_ALLOW ||
+        kira_mach_guard_check_port_disposition(KIRA_MG_DISP_MAKE_SEND,
+                                               KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_RIGHTS ||
+        kira_mach_guard_check_port_disposition(KIRA_MG_DISP_COPY_RECEIVE,
+                                               KIRA_MPORT_RIGHT_ALL) != KIRA_MG_DENY_RIGHTS) {
+        return -60;
     }
 
     /* 4. SUD host/guest PC separation */
@@ -1224,7 +1652,7 @@ int kira_mach_guard_selftest(void) {
         return -47;
     }
 
-    /* 9. W^X / VM_PROT & entitled trap enforcement */
+    /* 9. W^X / VM_PROT, segment protection, & entitled trap enforcement */
     uint32_t rw = KIRA_MG_VM_PROT_READ | KIRA_MG_VM_PROT_WRITE;
     uint32_t rx = KIRA_MG_VM_PROT_READ | KIRA_MG_VM_PROT_EXECUTE;
     uint32_t rwx = rw | KIRA_MG_VM_PROT_EXECUTE;
@@ -1251,7 +1679,127 @@ int kira_mach_guard_selftest(void) {
         return -52;
     }
 
-    /* 10. 0-float INT8 trap-sequence anomaly scoring */
+    kira_mg_segment_desc_t seg_text = {
+        .vmaddr = (uintptr_t)0x100004000ULL,
+        .vmsize = 0x10000U,
+        .initprot = rx,
+        .maxprot = rx,
+        .is_code_segment = true
+    };
+    if (kira_mach_guard_check_segment_wx(&seg_text, KIRA_MG_ENT_NONE,
+                                         KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW) {
+        return -61;
+    }
+    kira_mg_segment_desc_t seg_bad_text = seg_text;
+    seg_bad_text.initprot = rw;
+    seg_bad_text.maxprot = rwx;
+    if (kira_mach_guard_check_segment_wx(&seg_bad_text, KIRA_MG_ENT_NONE,
+                                         KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_WX_VIOLATION) {
+        return -62;
+    }
+
+    /* 10. Audit token, Mach voucher, & OOL memory bounds verification */
+    kira_mg_audit_token_t tok = {
+        .val = { 501U, 501U, 20U, 501U, 20U, 4242U, 100001U, 17U }
+    };
+    if (kira_mach_guard_verify_audit_token(&tok, 501U, 4242U,
+                                           KIRA_MG_DOMAIN_APP_SANDBOX,
+                                           KIRA_MG_ENT_NONE) != KIRA_MG_ALLOW) {
+        return -63;
+    }
+    tok.val[7] = 0U; /* zero pidversion -> stale/forged */
+    if (kira_mach_guard_verify_audit_token(&tok, 501U, 4242U,
+                                           KIRA_MG_DOMAIN_APP_SANDBOX,
+                                           KIRA_MG_ENT_NONE) != KIRA_MG_DENY_AUDIT_TOKEN) {
+        return -64;
+    }
+
+    kira_mg_voucher_desc_t vch = {
+        .handle = 0x11U,
+        .parent_handle = 0x01U,
+        .generation = 2U,
+        .owner_pid = 4242U,
+        .rights = KIRA_MPORT_RIGHT_SEND,
+        .state = KIRA_MG_VOUCHER_ALIVE,
+        .depth = 1U,
+        .base_prio = 31U,
+        .eff_prio = 47U
+    };
+    if (kira_mach_guard_verify_voucher(&vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       KIRA_MPORT_RIGHT_SEND) != KIRA_MG_ALLOW) {
+        return -65;
+    }
+    vch.parent_handle = vch.handle; /* self-cycle */
+    if (kira_mach_guard_verify_voucher(&vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_VOUCHER) {
+        return -66;
+    }
+
+    kira_mg_ool_desc_t ool = {
+        .addr = (uintptr_t)0x20000000U,
+        .size = 8192U,
+        .alignment = KIRA_MG_OOL_PAGE_SIZE,
+        .copy_strategy = KIRA_MG_OOL_COPY_VIRTUAL,
+        .protection = rw,
+        .deallocate = false
+    };
+    if (kira_mach_guard_check_ool_desc(&ool, KIRA_MG_OOL_DEFAULT_MAX,
+                                       KIRA_MG_ENT_NONE,
+                                       KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW) {
+        return -67;
+    }
+    ool.addr = (uintptr_t)0x20000010U; /* unaligned for VIRTUAL copy */
+    if (kira_mach_guard_check_ool_desc(&ool, KIRA_MG_OOL_DEFAULT_MAX,
+                                       KIRA_MG_ENT_NONE,
+                                       KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_OOL_BOUNDS) {
+        return -68;
+    }
+
+    /* 11. PAC & Hardened Runtime enforcement */
+    uint64_t pac_ptr = 0xA531000100004000ULL;
+    if (kira_mach_guard_check_pac_and_hardened_runtime(
+            pac_ptr, 0xA531U,
+            KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_LIBRARY_VALIDATION | KIRA_MG_HR_PAC_ARM64E,
+            KIRA_MG_ENT_NONE, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW) {
+        return -69;
+    }
+    if (kira_mach_guard_check_pac_and_hardened_runtime(
+            0x0000000100004000ULL, 0xA531U,
+            KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_PAC_ARM64E,
+            KIRA_MG_ENT_NONE, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_PAC_AUTH) {
+        return -70;
+    }
+    if (kira_mach_guard_check_pac_and_hardened_runtime(
+            pac_ptr, 0xA531U,
+            KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_ALLOW_DYLD_ENV,
+            KIRA_MG_ENT_DYLIB_ENV, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_HARDENED_RT) {
+        return -71;
+    }
+
+    /* 12. Anti-TOCTOU copy-in validation */
+    typedef struct {
+        uint32_t magic;
+        uint32_t version;
+        uint64_t payload;
+    } test_copyin_msg_t;
+    test_copyin_msg_t u_msg = { 0x4B4D4754U, 1U, 0xCAFEBABEULL };
+    test_copyin_msg_t k_msg;
+    memset(&k_msg, 0, sizeof(k_msg));
+    if (kira_mach_guard_copyin_validate(&u_msg, &k_msg, sizeof(k_msg), sizeof(k_msg),
+                                        0x4B4D4754U, 0U,
+                                        1U, offsetof(test_copyin_msg_t, version)) != KIRA_MG_ALLOW ||
+        k_msg.payload != 0xCAFEBABEULL) {
+        return -72;
+    }
+    u_msg.magic = 0xBAD00000U;
+    if (kira_mach_guard_copyin_validate(&u_msg, &k_msg, sizeof(k_msg), sizeof(k_msg),
+                                        0x4B4D4754U, 0U,
+                                        1U, offsetof(test_copyin_msg_t, version)) != KIRA_MG_DENY_TOCTOU ||
+        k_msg.payload != 0U) {
+        return -73;
+    }
+
+    /* 13. 0-float INT8 trap-sequence anomaly scoring */
     kira_mg_seq_tracker_t seq;
     uint8_t score = 0U;
     if (kira_mach_guard_seq_init(&seq, KIRA_MG_ANOMALY_DEFAULT_THR) != 0) {
@@ -1270,12 +1818,12 @@ int kira_mach_guard_selftest(void) {
         return -55;
     }
 
-    /* 11. 2 MiB MADV_HUGEPAGE policy/audit arena (no 4 MiB cap) */
+    /* 14. 2 MiB+ MADV_HUGEPAGE policy/audit arena (verify no 4 MiB cap) */
     kira_mg_arena_t arena;
-    if (kira_mach_guard_arena_init(&arena, 0U, KIRA_MG_ENT_JIT, true) != 0) {
+    if (kira_mach_guard_arena_init(&arena, 3U * KIRA_HUGEPAGE_SIZE, KIRA_MG_ENT_JIT, true) != 0) {
         return -56;
     }
-    if (arena.usable_bytes < KIRA_HUGEPAGE_SIZE) {
+    if (arena.usable_bytes < 3U * KIRA_HUGEPAGE_SIZE) {
         kira_mach_guard_arena_destroy(&arena);
         return -57;
     }

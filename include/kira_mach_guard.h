@@ -14,9 +14,11 @@ extern "C" {
 /*
  * Kira-MachGuard
  * macOS/iOS Darwin Syscall User Dispatch (SUD) Validator, Mach Capability Port
- * Rights & Revocation Table, SIP/Secure-Enclave Vault Boundary Guard,
- * W^X / VM_PROT & Entitlement Gate, FairPlay Fail-Closed Exec Gate,
- * 2 MiB HugePage Policy/Audit Arena, and 0-Float INT8 Trap Anomaly Scorer.
+ * Rights & Disposition Guard, Voucher & Audit Token Verifier, OOL Bounds Gate,
+ * SIP/Secure-Enclave Vault Boundary Guard, W^X / VM_PROT / Segment / PAC &
+ * Hardened Runtime Enforcement, Anti-TOCTOU Copy-In Validator, FairPlay
+ * Fail-Closed Exec Gate, 2 MiB HugePage Policy/Audit Arena (no 4 MiB cap),
+ * and 0-Float INT8 Trap Anomaly Scorer.
  *
  * Pure ISO C11, 0 B static .bss, 0 B static .data, zero >=64 KiB stack frames.
  * Note: Uses `kira_mg_sud_region_t` to avoid symbol collision with
@@ -30,6 +32,15 @@ extern "C" {
 #define KIRA_MPORT_RIGHT_ALL        (KIRA_MPORT_RIGHT_SEND | \
                                      KIRA_MPORT_RIGHT_RECEIVE | \
                                      KIRA_MPORT_RIGHT_SEND_ONCE)
+
+/* Canonical XNU Mach IPC port disposition constants (MACH_MSG_TYPE_*) */
+#define KIRA_MG_DISP_MOVE_RECEIVE   16U
+#define KIRA_MG_DISP_MOVE_SEND      17U
+#define KIRA_MG_DISP_MOVE_SEND_ONCE 18U
+#define KIRA_MG_DISP_COPY_SEND      19U
+#define KIRA_MG_DISP_MAKE_SEND      20U
+#define KIRA_MG_DISP_MAKE_SEND_ONCE 21U
+#define KIRA_MG_DISP_COPY_RECEIVE   22U
 
 /* Darwin BSD syscall class and number masks */
 #define KIRA_MG_BSD_CLASS_MASK      0xFF000000U
@@ -134,6 +145,34 @@ extern "C" {
                                      KIRA_MG_ENT_DYLIB_ENV |     \
                                      KIRA_MG_ENT_PLATFORM_BINARY)
 
+/* Hardened Runtime & ARM64e PAC enforcement flags */
+#define KIRA_MG_HR_NONE               0U
+#define KIRA_MG_HR_HARDENED_RUNTIME   (1U << 0)
+#define KIRA_MG_HR_RESTRICT           (1U << 1)
+#define KIRA_MG_HR_LIBRARY_VALIDATION (1U << 2)
+#define KIRA_MG_HR_DISABLE_EXEC_MEM   (1U << 3)
+#define KIRA_MG_HR_ALLOW_DYLD_ENV     (1U << 4)
+#define KIRA_MG_HR_PAC_ARM64E         (1U << 5)
+#define KIRA_MG_HR_ALL                (KIRA_MG_HR_HARDENED_RUNTIME |   \
+                                       KIRA_MG_HR_RESTRICT |           \
+                                       KIRA_MG_HR_LIBRARY_VALIDATION | \
+                                       KIRA_MG_HR_DISABLE_EXEC_MEM |   \
+                                       KIRA_MG_HR_ALLOW_DYLD_ENV |     \
+                                       KIRA_MG_HR_PAC_ARM64E)
+
+/* Mach voucher lifecycle & bounds */
+#define KIRA_MG_VOUCHER_FREE      0U
+#define KIRA_MG_VOUCHER_ALIVE     1U
+#define KIRA_MG_VOUCHER_DEAD      2U
+#define KIRA_MG_VOUCHER_MAX_DEPTH 8U
+
+/* Mach OOL memory descriptor copy strategies & bounds */
+#define KIRA_MG_OOL_COPY_PHYSICAL 0U
+#define KIRA_MG_OOL_COPY_VIRTUAL  1U
+#define KIRA_MG_OOL_COPY_ALLOCATE 2U
+#define KIRA_MG_OOL_PAGE_SIZE     4096U
+#define KIRA_MG_OOL_DEFAULT_MAX   ((size_t)64U * 1024U * 1024U)
+
 /* 2 MiB HugePage guard policy & audit arena constants (no 4 MiB cap) */
 #define KIRA_MG_ARENA_MAGIC         0x4B4D4741U /* "KMGA" */
 #define KIRA_MG_ARENA_VERSION       1U
@@ -142,6 +181,10 @@ extern "C" {
 #define KIRA_MG_AUDIT_KIND_VM_PROT  3U
 #define KIRA_MG_AUDIT_KIND_PORT     4U
 #define KIRA_MG_AUDIT_KIND_ANOMALY  5U
+#define KIRA_MG_AUDIT_KIND_VOUCHER  6U
+#define KIRA_MG_AUDIT_KIND_OOL      7U
+#define KIRA_MG_AUDIT_KIND_PAC_HR   8U
+#define KIRA_MG_AUDIT_KIND_COPYIN   9U
 
 /* 0-float INT8 anomaly scoring constants for Darwin/Mach trap sequences */
 #define KIRA_MG_SEQ_WINDOW          16U
@@ -161,7 +204,13 @@ typedef enum {
     KIRA_MG_DENY_VAULT_BOUNDARY,
     KIRA_MG_DENY_WX_VIOLATION,
     KIRA_MG_DENY_ENTITLEMENT,
-    KIRA_MG_DENY_ANOMALY
+    KIRA_MG_DENY_ANOMALY,
+    KIRA_MG_DENY_VOUCHER,
+    KIRA_MG_DENY_AUDIT_TOKEN,
+    KIRA_MG_DENY_OOL_BOUNDS,
+    KIRA_MG_DENY_PAC_AUTH,
+    KIRA_MG_DENY_HARDENED_RT,
+    KIRA_MG_DENY_TOCTOU
 } kira_mg_verdict_t;
 
 /*
@@ -195,6 +244,47 @@ typedef struct {
     bool                 sip_enforced;
     kira_mg_port_entry_t entries[KIRA_MG_PORT_TABLE_MAX];
 } kira_mg_port_table_t;
+
+/*
+ * Canonical 32-byte Darwin audit_token_t layout:
+ * val[0]=auid, val[1]=euid, val[2]=egid, val[3]=ruid,
+ * val[4]=rgid, val[5]=pid,  val[6]=asid, val[7]=pidversion
+ */
+typedef struct {
+    uint32_t val[8];
+} kira_mg_audit_token_t;
+
+/* Mach IPC voucher descriptor for capability & PI-boost validation */
+typedef struct {
+    uint32_t handle;
+    uint32_t parent_handle;
+    uint32_t generation;
+    uint32_t owner_pid;
+    uint32_t rights;
+    uint8_t  state;
+    uint8_t  depth;
+    uint8_t  base_prio;
+    uint8_t  eff_prio;
+} kira_mg_voucher_desc_t;
+
+/* Mach IPC Out-Of-Line (OOL) memory descriptor */
+typedef struct {
+    uintptr_t addr;
+    size_t    size;
+    size_t    alignment;      /* 0 -> default (page for VIRTUAL, 1 otherwise) */
+    uint32_t  copy_strategy;  /* KIRA_MG_OOL_COPY_* */
+    uint32_t  protection;     /* KIRA_MG_VM_PROT_* */
+    bool      deallocate;
+} kira_mg_ool_desc_t;
+
+/* Mach-O / VM segment descriptor for W^X segment protection enforcement */
+typedef struct {
+    uintptr_t vmaddr;
+    size_t    vmsize;
+    uint32_t  initprot;
+    uint32_t  maxprot;
+    bool      is_code_segment;
+} kira_mg_segment_desc_t;
 
 /* Audit event record stored inside a 2 MiB+ HugePage guard arena */
 typedef struct {
@@ -290,6 +380,18 @@ kira_mg_verdict_t kira_mach_guard_check_port_rights(uint32_t held_rights,
                                                     uint32_t required_rights);
 
 /*
+ * Contract: kira_mach_guard_check_port_disposition
+ *   requires:   none
+ *   ensures:    validates Mach IPC port disposition (MOVE_RECEIVE/MOVE_SEND/
+ *               MOVE_SEND_ONCE/COPY_SEND/MAKE_SEND/MAKE_SEND_ONCE) against
+ *               held_rights; rejects COPY_RECEIVE and unknown dispositions.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_port_disposition(uint32_t disposition,
+                                                         uint32_t held_rights);
+
+/*
  * Contract: kira_mach_guard_check_sud_pc
  *   requires:   host_region may be NULL (fails closed)
  *   ensures:    overflow-safe [start, end) check; returns KIRA_MG_ALLOW if pc
@@ -324,6 +426,49 @@ kira_mg_verdict_t kira_mach_guard_authorize_ipc(int32_t trap_num,
                                                 uint32_t held_rights,
                                                 uint32_t required_rights,
                                                 uint32_t cryptid);
+
+/*
+ * Contract: kira_mach_guard_verify_audit_token
+ *   requires:   token may be NULL (fails closed)
+ *   ensures:    verifies Darwin audit_token_t (euid, pid, pidversion, asid,
+ *               auid) against caller_domain and entitlements; fails closed on
+ *               NULL, pidversion==0, or pid==0 without SIP+PLATFORM_BINARY.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_verify_audit_token(const kira_mg_audit_token_t *token,
+                                                     uint32_t expected_euid,
+                                                     uint32_t expected_pid,
+                                                     uint32_t caller_domain,
+                                                     uint32_t entitlements);
+
+/*
+ * Contract: kira_mach_guard_verify_voucher
+ *   requires:   voucher may be NULL (fails closed)
+ *   ensures:    verifies Mach voucher lifecycle state, non-zero handle and
+ *               generation, bounded depth, cycle freedom, priority invariant,
+ *               ownership/domain, and required_rights.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_verify_voucher(const kira_mg_voucher_desc_t *voucher,
+                                                 uint32_t caller_pid,
+                                                 uint32_t caller_domain,
+                                                 uint32_t required_rights);
+
+/*
+ * Contract: kira_mach_guard_check_ool_desc
+ *   requires:   ool may be NULL (fails closed), max_ool_bytes > 0
+ *   ensures:    validates OOL address/size non-zero, overflow-safe [addr, addr+size),
+ *               size <= max_ool_bytes, power-of-two/page alignment, valid copy
+ *               strategy, and W^X / entitlement bounds on OOL protection.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_ool_desc(const kira_mg_ool_desc_t *ool,
+                                                 size_t max_ool_bytes,
+                                                 uint32_t entitlements,
+                                                 uint32_t caller_domain);
 
 /*
  * Contract: kira_mach_guard_check_sip_boundary
@@ -367,6 +512,54 @@ kira_mg_verdict_t kira_mach_guard_check_vm_prot(uint32_t cur_prot,
                                                 uint32_t next_prot,
                                                 uint32_t entitlements,
                                                 uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_check_segment_wx
+ *   requires:   seg may be NULL (fails closed)
+ *   ensures:    enforces page alignment, overflow-safe [vmaddr, vmaddr+vmsize),
+ *               strict W^X on initprot/maxprot, non-writable code segments, and
+ *               non-executable data segments.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_segment_wx(const kira_mg_segment_desc_t *seg,
+                                                   uint32_t entitlements,
+                                                   uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_check_pac_and_hardened_runtime
+ *   requires:   none
+ *   ensures:    enforces Hardened Runtime restrictions (blocks DYLIB_ENV,
+ *               UNSIGNED_EXEC under LIBRARY_VALIDATION, and JIT under
+ *               DISABLE_EXEC_MEM) and validates ARM64e PAC pointer signature bits
+ *               and context tag when KIRA_MG_HR_PAC_ARM64E is set.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+kira_mg_verdict_t kira_mach_guard_check_pac_and_hardened_runtime(uint64_t signed_ptr,
+                                                                 uint64_t expected_ctx_tag,
+                                                                 uint32_t hr_flags,
+                                                                 uint32_t entitlements,
+                                                                 uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_copyin_validate
+ *   requires:   user_src != NULL, kernel_dst != NULL, 0 < len <= max_len,
+ *               disjoint [user_src, user_src+len) and [kernel_dst, kernel_dst+len)
+ *   ensures:    performs single-pass anti-TOCTOU volatile copy-in from user_src
+ *               to kernel_dst and validates magic/version solely from kernel_dst;
+ *               zeroes kernel_dst on any validation failure.
+ *   terminates: O(len)
+ *   effects:    writes kernel_dst[0..len-1]
+ */
+kira_mg_verdict_t kira_mach_guard_copyin_validate(const void *user_src,
+                                                  void *kernel_dst,
+                                                  size_t len,
+                                                  size_t max_len,
+                                                  uint32_t expected_magic,
+                                                  size_t magic_offset,
+                                                  uint32_t expected_version,
+                                                  size_t version_offset);
 
 /*
  * Contract: kira_mach_guard_port_table_init
@@ -521,12 +714,13 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
 /*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
- *   ensures:    exercises all guard paths (traps, BSD, port rights, SUD PC,
- *               FairPlay, IPC gate, SIP/SEP vault, W^X/VM_PROT, 2 MiB HugePage
- *               arena, and 0-float INT8 anomaly scoring); returns 0 on pass or
- *               a negative diagnostic code on failure.
+ *   ensures:    exercises all guard paths (traps, BSD, port rights/dispositions,
+ *               SUD PC, FairPlay, IPC gate, audit token, voucher, OOL bounds,
+ *               SIP/SEP vault, W^X/VM_PROT/segment, PAC/hardened runtime,
+ *               anti-TOCTOU copy-in, 2 MiB+ HugePage arena, and 0-float INT8
+ *               anomaly scoring); returns 0 on pass or negative error code.
  *   terminates: O(1) bounded
- *   effects:    uses stack-local state and temporary 2 MiB HugePage arena
+ *   effects:    uses stack-local state and temporary 2 MiB+ HugePage arena
  */
 int kira_mach_guard_selftest(void);
 

@@ -1127,9 +1127,17 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
     if (layer->view.frame_period_ns != (KIRA_UIKIT_NS_PER_SEC / (uint64_t)layer->view.refresh_hz)) {
         return -EINVAL;
     }
+    if (layer->view.origin_x_q16 < 0 || layer->view.origin_y_q16 < 0) {
+        return -ERANGE;
+    }
     if (arena->display_configured) {
-        if (layer->view.width_px > arena->display.width_px ||
-            layer->view.height_px > arena->display.height_px) {
+        uint32_t ox_px = (uint32_t)((uint64_t)layer->view.origin_x_q16 >> 16);
+        uint32_t oy_px = (uint32_t)((uint64_t)layer->view.origin_y_q16 >> 16);
+        if (ox_px > arena->display.width_px || oy_px > arena->display.height_px) {
+            return -ERANGE;
+        }
+        if (layer->view.width_px > (arena->display.width_px - ox_px) ||
+            layer->view.height_px > (arena->display.height_px - oy_px)) {
             return -ERANGE;
         }
     }
@@ -1210,6 +1218,953 @@ int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
     *out_msg = arena->touch_ring[arena->touch_head];
     arena->touch_head = (arena->touch_head + 1U) % arena->touch_cap;
     arena->touch_count--;
+    return 0;
+}
+
+/*
+ * Contract: is_valid_node_kind
+ *   requires:   none.
+ *   ensures:    returns true iff kind is a defined kira_uikit_node_kind_t value.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool is_valid_node_kind(kira_uikit_node_kind_t kind) {
+    return kind >= KIRA_UIKIT_NODE_WINDOW &&
+           kind <= KIRA_UIKIT_NODE_SWIFTUI_HOST;
+}
+
+/*
+ * Contract: is_valid_resolved_view
+ *   requires:   v != NULL.
+ *   ensures:    returns true iff v has non-negative origin, valid dimensions,
+ *               valid refresh_hz in [10..120], and matching frame_period_ns.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
+static bool is_valid_resolved_view(const kira_uikit_resolved_view_t *v) {
+    if (v == NULL) {
+        return false;
+    }
+    if (v->origin_x_q16 < 0 || v->origin_y_q16 < 0) {
+        return false;
+    }
+    if (!is_valid_dim(v->width_px) || !is_valid_dim(v->height_px)) {
+        return false;
+    }
+    if (!is_valid_refresh_hz(v->refresh_hz)) {
+        return false;
+    }
+    if (v->frame_period_ns != (KIRA_UIKIT_NS_PER_SEC / (uint64_t)v->refresh_hz)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: node_effectively_visible
+ *   requires:   table != NULL, idx < table->count.
+ *   ensures:    walks ancestor chain up to KIRA_UIKIT_MAX_HIERARCHY_DEPTH;
+ *               returns true iff node and all ancestors are visible with opacity > 0.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    none (pure read)
+ */
+static bool node_effectively_visible(const kira_uikit_layer_table_t *table, uint32_t idx) {
+    if (table == NULL || table->nodes == NULL || idx >= table->count) {
+        return false;
+    }
+    uint32_t cur = idx;
+    for (uint32_t depth = 0U; depth < KIRA_UIKIT_MAX_HIERARCHY_DEPTH; ++depth) {
+        const kira_uikit_layer_node_t *n = &table->nodes[cur];
+        if (!n->visible || n->opacity_q16 == 0U) {
+            return false;
+        }
+        if (n->parent_id == 0ULL) {
+            return true;
+        }
+        uint32_t pidx = 0U;
+        if (kira_uikit_layer_table_find(table, n->parent_id, &pidx) != 0) {
+            return false;
+        }
+        cur = pidx;
+    }
+    return false;
+}
+
+/*
+ * Contract: node_contains_point
+ *   requires:   node != NULL.
+ *   ensures:    returns true iff pixel coordinate (x_px, y_px) falls within
+ *               [origin_px, origin_px + extent_px) for node->frame.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
+static bool node_contains_point(const kira_uikit_layer_node_t *node,
+                                uint32_t x_px,
+                                uint32_t y_px) {
+    if (node == NULL || node->frame.origin_x_q16 < 0 || node->frame.origin_y_q16 < 0) {
+        return false;
+    }
+    uint32_t nx = (uint32_t)((uint64_t)node->frame.origin_x_q16 >> 16);
+    uint32_t ny = (uint32_t)((uint64_t)node->frame.origin_y_q16 >> 16);
+    if (x_px < nx || y_px < ny) {
+        return false;
+    }
+    return ((x_px - nx) < node->frame.width_px) &&
+           ((y_px - ny) < node->frame.height_px);
+}
+
+/*
+ * Contract: is_descendant_of
+ *   requires:   table != NULL, candidate_id != 0, ancestor_id != 0.
+ *   ensures:    returns true iff candidate_id == ancestor_id or ancestor_id lies
+ *               on candidate_id's parent chain within KIRA_UIKIT_MAX_HIERARCHY_DEPTH.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    none (pure read)
+ */
+static bool is_descendant_of(const kira_uikit_layer_table_t *table,
+                             uint64_t candidate_id,
+                             uint64_t ancestor_id) {
+    if (table == NULL || candidate_id == 0ULL || ancestor_id == 0ULL) {
+        return false;
+    }
+    uint64_t cur_id = candidate_id;
+    for (uint32_t depth = 0U; depth < KIRA_UIKIT_MAX_HIERARCHY_DEPTH; ++depth) {
+        if (cur_id == ancestor_id) {
+            return true;
+        }
+        uint32_t idx = 0U;
+        if (kira_uikit_layer_table_find(table, cur_id, &idx) != 0) {
+            return false;
+        }
+        cur_id = table->nodes[idx].parent_id;
+        if (cur_id == 0ULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: isqrt_u64
+ *   requires:   none.
+ *   ensures:    returns floor(sqrt(val)) without floating-point or overflow.
+ *   terminates: <= 32 iterations
+ *   effects:    none (pure)
+ */
+static uint32_t isqrt_u64(uint64_t val) {
+    uint64_t res = 0ULL;
+    uint64_t bit = (uint64_t)1ULL << 62;
+    while (bit > val) {
+        bit >>= 2;
+    }
+    while (bit != 0ULL) {
+        if (val >= res + bit) {
+            val -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)res;
+}
+
+/*
+ * Contract: kira_uikit_arena_find_layer
+ *   requires:   arena != NULL, out_index != NULL, layer_id != 0.
+ *   ensures:    zeroes *out_index on error; on 0, *out_index < arena->layer_count
+ *               and arena->layers[*out_index].layer_id == layer_id; returns -ENOENT if absent.
+ *   terminates: O(layer_count)
+ *   effects:    writes *out_index only.
+ */
+int kira_uikit_arena_find_layer(const kira_uikit_bridge_arena_t *arena,
+                                uint64_t layer_id,
+                                uint32_t *out_index) {
+    if (out_index != NULL) {
+        *out_index = 0U;
+    }
+    if (arena == NULL || out_index == NULL || arena->layers == NULL || layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0U; i < arena->layer_count; ++i) {
+        if (arena->layers[i].layer_id == layer_id) {
+            *out_index = i;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+/*
+ * Contract: kira_uikit_arena_remove_layer
+ *   requires:   arena != NULL, layer_id != 0.
+ *   ensures:    removes matching layer_id preserving table bounds and decrements
+ *               arena->layer_count; returns -ENOENT if not found.
+ *   terminates: O(layer_count)
+ *   effects:    updates arena->layers and arena->layer_count.
+ */
+int kira_uikit_arena_remove_layer(kira_uikit_bridge_arena_t *arena,
+                                  uint64_t layer_id) {
+    if (arena == NULL || arena->layers == NULL || layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    uint32_t idx = 0U;
+    int rc = kira_uikit_arena_find_layer(arena, layer_id, &idx);
+    if (rc != 0) {
+        return rc;
+    }
+    uint32_t last = arena->layer_count - 1U;
+    if (idx < last) {
+        arena->layers[idx] = arena->layers[last];
+    }
+    memset(&arena->layers[last], 0, sizeof(arena->layers[last]));
+    arena->layer_count = last;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_init
+ *   requires:   table != NULL, capacity > 0.
+ *   ensures:    zeroes *table on error; on 0, backs table->nodes with 2 MiB
+ *               MADV_HUGEPAGE memory via kira_huge_alloc (no 4 MiB cap).
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into table->backing and initializes *table.
+ */
+int kira_uikit_layer_table_init(kira_uikit_layer_table_t *table,
+                                uint32_t capacity,
+                                bool prefer_hugepage) {
+    if (table == NULL) {
+        return -EINVAL;
+    }
+    memset(table, 0, sizeof(*table));
+    if (capacity == 0U) {
+        return -EINVAL;
+    }
+
+    uint64_t raw_bytes64 = (uint64_t)capacity * (uint64_t)sizeof(kira_uikit_layer_node_t);
+#if SIZE_MAX < UINT64_MAX
+    if (raw_bytes64 > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+#endif
+    size_t raw_bytes = (size_t)raw_bytes64;
+    size_t total_bytes = kira_huge_align_up(raw_bytes, KIRA_UIKIT_ARENA_ALIGN);
+    if (total_bytes == 0U) {
+        return -EOVERFLOW;
+    }
+
+    size_t alloc_bytes = total_bytes;
+    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
+        alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    if (!kira_huge_alloc(alloc_bytes, true, &table->backing)) {
+        memset(table, 0, sizeof(*table));
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&table->backing, alloc_bytes)) {
+        kira_huge_free(&table->backing);
+        memset(table, 0, sizeof(*table));
+        return -ENOMEM;
+    }
+
+    table->nodes       = (kira_uikit_layer_node_t *)table->backing.ptr;
+    table->capacity    = capacity;
+    table->count       = 0U;
+    table->total_bytes = total_bytes;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_destroy
+ *   requires:   none (safe on NULL or already-destroyed table).
+ *   ensures:    releases table->backing via kira_huge_free and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    frees table->backing and zeroes *table.
+ */
+void kira_uikit_layer_table_destroy(kira_uikit_layer_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->backing);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: kira_uikit_layer_table_find
+ *   requires:   table != NULL, out_index != NULL, layer_id != 0.
+ *   ensures:    zeroes *out_index on error; on 0, *out_index < table->count and
+ *               table->nodes[*out_index].layer_id == layer_id; -ENOENT if absent.
+ *   terminates: O(table->count)
+ *   effects:    writes *out_index only.
+ */
+int kira_uikit_layer_table_find(const kira_uikit_layer_table_t *table,
+                                uint64_t layer_id,
+                                uint32_t *out_index) {
+    if (out_index != NULL) {
+        *out_index = 0U;
+    }
+    if (table == NULL || out_index == NULL || table->nodes == NULL || layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0U; i < table->count; ++i) {
+        if (table->nodes[i].layer_id == layer_id) {
+            *out_index = i;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_upsert
+ *   requires:   table != NULL, node != NULL, node->layer_id != 0.
+ *   ensures:    validates node kind, opacity <= 65536, surface (if has_surface),
+ *               parent existence, and acyclic hierarchy <= KIRA_UIKIT_MAX_HIERARCHY_DEPTH;
+ *               updates existing node or appends up to table->capacity (-ENOSPC if full).
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    writes into table->nodes and updates table->count.
+ */
+int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
+                                  const kira_uikit_layer_node_t *node) {
+    if (table == NULL || node == NULL || table->nodes == NULL) {
+        return -EINVAL;
+    }
+    if (node->layer_id == 0ULL || node->window_id == 0ULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_node_kind(node->kind)) {
+        return -EINVAL;
+    }
+    if (node->opacity_q16 > KIRA_UIKIT_OPACITY_ONE_Q16) {
+        return -EINVAL;
+    }
+    if (!is_valid_resolved_view(&node->frame)) {
+        return -EINVAL;
+    }
+    if (node->has_surface) {
+        int rc = kira_cametal_validate_surface(&node->surface);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (node->parent_id == node->layer_id) {
+        return -EINVAL;
+    }
+
+    if (node->parent_id != 0ULL) {
+        uint32_t pidx = 0U;
+        if (kira_uikit_layer_table_find(table, node->parent_id, &pidx) != 0) {
+            return -ENOENT;
+        }
+        if (is_descendant_of(table, node->parent_id, node->layer_id)) {
+            return -EINVAL;
+        }
+        uint32_t depth = 1U;
+        uint64_t cur = node->parent_id;
+        while (cur != 0ULL) {
+            uint32_t cidx = 0U;
+            if (kira_uikit_layer_table_find(table, cur, &cidx) != 0) {
+                return -ENOENT;
+            }
+            cur = table->nodes[cidx].parent_id;
+            depth++;
+            if (depth > KIRA_UIKIT_MAX_HIERARCHY_DEPTH) {
+                return -ELOOP;
+            }
+        }
+    }
+
+    uint32_t existing = 0U;
+    if (kira_uikit_layer_table_find(table, node->layer_id, &existing) == 0) {
+        table->nodes[existing] = *node;
+        return 0;
+    }
+
+    if (table->count >= table->capacity) {
+        return -ENOSPC;
+    }
+    table->nodes[table->count] = *node;
+    table->count++;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_remove
+ *   requires:   table != NULL, layer_id != 0.
+ *   ensures:    removes layer_id (and descendants if cascade_children is true);
+ *               returns -EBUSY if non-cascading removal has children, -ENOENT if absent.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    compacts table->nodes and updates table->count.
+ */
+int kira_uikit_layer_table_remove(kira_uikit_layer_table_t *table,
+                                  uint64_t layer_id,
+                                  bool cascade_children) {
+    if (table == NULL || table->nodes == NULL || layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    uint32_t target_idx = 0U;
+    if (kira_uikit_layer_table_find(table, layer_id, &target_idx) != 0) {
+        return -ENOENT;
+    }
+
+    if (!cascade_children) {
+        for (uint32_t i = 0U; i < table->count; ++i) {
+            if (table->nodes[i].parent_id == layer_id) {
+                return -EBUSY;
+            }
+        }
+        uint32_t last = table->count - 1U;
+        if (target_idx < last) {
+            table->nodes[target_idx] = table->nodes[last];
+        }
+        memset(&table->nodes[last], 0, sizeof(table->nodes[last]));
+        table->count = last;
+        return 0;
+    }
+
+    uint32_t write_idx = 0U;
+    for (uint32_t i = 0U; i < table->count; ++i) {
+        if (!is_descendant_of(table, table->nodes[i].layer_id, layer_id)) {
+            if (write_idx != i) {
+                table->nodes[write_idx] = table->nodes[i];
+            }
+            write_idx++;
+        }
+    }
+    for (uint32_t i = write_idx; i < table->count; ++i) {
+        memset(&table->nodes[i], 0, sizeof(table->nodes[i]));
+    }
+    table->count = write_idx;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_hit_test
+ *   requires:   table != NULL, out_layer_id != NULL.
+ *   ensures:    zeroes *out_layer_id on error or miss (-ENOENT); on 0, *out_layer_id
+ *               is the highest-z visible, interactive node containing (x_px, y_px).
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    writes *out_layer_id only.
+ */
+int kira_uikit_layer_table_hit_test(const kira_uikit_layer_table_t *table,
+                                    uint32_t x_px,
+                                    uint32_t y_px,
+                                    uint64_t *out_layer_id) {
+    if (out_layer_id != NULL) {
+        *out_layer_id = 0ULL;
+    }
+    if (table == NULL || out_layer_id == NULL || table->nodes == NULL) {
+        return -EINVAL;
+    }
+
+    bool found = false;
+    uint32_t best_z = 0U;
+    uint64_t best_id = 0ULL;
+    uint32_t best_idx = 0U;
+
+    for (uint32_t i = 0U; i < table->count; ++i) {
+        const kira_uikit_layer_node_t *n = &table->nodes[i];
+        if (!n->user_interaction_enabled) {
+            continue;
+        }
+        if (!node_effectively_visible(table, i)) {
+            continue;
+        }
+        if (!node_contains_point(n, x_px, y_px)) {
+            continue;
+        }
+        /* Check clipping ancestors */
+        bool clipped_out = false;
+        uint64_t pid = n->parent_id;
+        for (uint32_t d = 0U; d < KIRA_UIKIT_MAX_HIERARCHY_DEPTH && pid != 0ULL; ++d) {
+            uint32_t pidx = 0U;
+            if (kira_uikit_layer_table_find(table, pid, &pidx) != 0) {
+                clipped_out = true;
+                break;
+            }
+            const kira_uikit_layer_node_t *anc = &table->nodes[pidx];
+            if (anc->clips_to_bounds && !node_contains_point(anc, x_px, y_px)) {
+                clipped_out = true;
+                break;
+            }
+            pid = anc->parent_id;
+        }
+        if (clipped_out) {
+            continue;
+        }
+
+        if (!found || n->z_order > best_z ||
+            (n->z_order == best_z && i > best_idx)) {
+            found    = true;
+            best_z   = n->z_order;
+            best_id  = n->layer_id;
+            best_idx = i;
+        }
+    }
+
+    if (!found) {
+        return -ENOENT;
+    }
+    *out_layer_id = best_id;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_layer_table_build_commit_list
+ *   requires:   table != NULL, out_indices != NULL, out_count != NULL, max_indices > 0.
+ *   ensures:    zeroes *out_count on error; on 0, populates out_indices with visible
+ *               surface/dirty node indices sorted by (window_id, z_order, layer_id).
+ *   terminates: O(table->count^2)
+ *   effects:    writes out_indices and *out_count only.
+ */
+int kira_uikit_layer_table_build_commit_list(const kira_uikit_layer_table_t *table,
+                                             uint32_t *out_indices,
+                                             uint32_t max_indices,
+                                             uint32_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (table == NULL || out_indices == NULL || out_count == NULL ||
+        table->nodes == NULL || max_indices == 0U) {
+        return -EINVAL;
+    }
+
+    uint32_t n = 0U;
+    for (uint32_t i = 0U; i < table->count; ++i) {
+        const kira_uikit_layer_node_t *node = &table->nodes[i];
+        if (!node_effectively_visible(table, i)) {
+            continue;
+        }
+        if (!node->has_surface && !node->needs_display) {
+            continue;
+        }
+        if (n >= max_indices) {
+            *out_count = 0U;
+            return -ENOSPC;
+        }
+        out_indices[n++] = i;
+    }
+
+    /* Insertion sort by (window_id, z_order, layer_id) */
+    for (uint32_t i = 1U; i < n; ++i) {
+        uint32_t key_idx = out_indices[i];
+        const kira_uikit_layer_node_t *key = &table->nodes[key_idx];
+        uint32_t j = i;
+        while (j > 0U) {
+            const kira_uikit_layer_node_t *prev = &table->nodes[out_indices[j - 1U]];
+            bool greater = false;
+            if (prev->window_id > key->window_id) {
+                greater = true;
+            } else if (prev->window_id == key->window_id) {
+                if (prev->z_order > key->z_order) {
+                    greater = true;
+                } else if (prev->z_order == key->z_order &&
+                           prev->layer_id > key->layer_id) {
+                    greater = true;
+                }
+            }
+            if (!greater) {
+                break;
+            }
+            out_indices[j] = out_indices[j - 1U];
+            j--;
+        }
+        out_indices[j] = key_idx;
+    }
+
+    *out_count = n;
+    return 0;
+}
+
+/*
+ * Contract: kira_cadisplaylink_init
+ *   requires:   link != NULL; min_hz, max_hz, preferred_hz in [10..120].
+ *   ensures:    zeroes *link on error; on 0, configures ProMotion bounds and period.
+ *   terminates: O(1)
+ *   effects:    initializes *link.
+ */
+int kira_cadisplaylink_init(kira_cadisplaylink_t *link,
+                            uint32_t min_hz,
+                            uint32_t max_hz,
+                            uint32_t preferred_hz) {
+    if (link == NULL) {
+        return -EINVAL;
+    }
+    memset(link, 0, sizeof(*link));
+
+    uint64_t period_ns = 0ULL;
+    int rc = kira_uikit_validate_frame_pacing(min_hz, max_hz, preferred_hz, &period_ns);
+    if (rc != 0) {
+        return rc;
+    }
+
+    link->min_hz          = min_hz;
+    link->max_hz          = max_hz;
+    link->preferred_hz    = preferred_hz;
+    link->frame_period_ns = period_ns;
+    link->paused          = false;
+    return 0;
+}
+
+/*
+ * Contract: kira_cadisplaylink_set_preferred_hz
+ *   requires:   link != NULL, preferred_hz in [link->min_hz..link->max_hz].
+ *   ensures:    updates link->preferred_hz and link->frame_period_ns atomically on 0.
+ *   terminates: O(1)
+ *   effects:    updates *link on 0.
+ */
+int kira_cadisplaylink_set_preferred_hz(kira_cadisplaylink_t *link,
+                                        uint32_t preferred_hz) {
+    if (link == NULL) {
+        return -EINVAL;
+    }
+    uint64_t period_ns = 0ULL;
+    int rc = kira_uikit_validate_frame_pacing(link->min_hz,
+                                              link->max_hz,
+                                              preferred_hz,
+                                              &period_ns);
+    if (rc != 0) {
+        return rc;
+    }
+    link->preferred_hz    = preferred_hz;
+    link->frame_period_ns = period_ns;
+    return 0;
+}
+
+/*
+ * Contract: kira_cadisplaylink_step
+ *   requires:   link != NULL, out_frame_due != NULL, out_deadline_ns != NULL.
+ *   ensures:    zeroes outputs on error; on 0, advances RunLoop CADisplayLink state,
+ *               records dropped frames if now_ns skipped intervals, and computes next deadline.
+ *   terminates: O(1)
+ *   effects:    updates *link, *out_frame_due, and *out_deadline_ns.
+ */
+int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
+                            uint64_t now_ns,
+                            bool *out_frame_due,
+                            uint64_t *out_deadline_ns) {
+    if (out_frame_due != NULL) {
+        *out_frame_due = false;
+    }
+    if (out_deadline_ns != NULL) {
+        *out_deadline_ns = 0ULL;
+    }
+    if (link == NULL || out_frame_due == NULL || out_deadline_ns == NULL) {
+        return -EINVAL;
+    }
+    if (link->frame_period_ns == 0ULL ||
+        !is_valid_refresh_hz(link->preferred_hz)) {
+        return -EINVAL;
+    }
+    if (link->paused) {
+        *out_frame_due   = false;
+        *out_deadline_ns = link->target_timestamp_ns;
+        return 0;
+    }
+
+    if (link->frame_index == 0ULL && link->last_vsync_ns == 0ULL) {
+        link->last_vsync_ns       = now_ns;
+        link->target_timestamp_ns = (now_ns <= UINT64_MAX - link->frame_period_ns)
+                                    ? (now_ns + link->frame_period_ns)
+                                    : UINT64_MAX;
+        link->frame_index         = 1ULL;
+        *out_frame_due            = true;
+        *out_deadline_ns          = link->target_timestamp_ns;
+        return 0;
+    }
+
+    if (now_ns < link->target_timestamp_ns) {
+        *out_frame_due   = false;
+        *out_deadline_ns = link->target_timestamp_ns;
+        return 0;
+    }
+
+    uint64_t elapsed = now_ns - link->last_vsync_ns;
+    uint64_t intervals = elapsed / link->frame_period_ns;
+    if (intervals > 1ULL) {
+        link->dropped_frames += (intervals - 1ULL);
+    }
+
+    link->last_vsync_ns       = now_ns;
+    link->target_timestamp_ns = (now_ns <= UINT64_MAX - link->frame_period_ns)
+                                ? (now_ns + link->frame_period_ns)
+                                : UINT64_MAX;
+    link->frame_index++;
+    *out_frame_due   = true;
+    *out_deadline_ns = link->target_timestamp_ns;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_resolve_safe_view_layout
+ *   requires:   metrics != NULL, view_pt != NULL, out != NULL.
+ *   ensures:    zeroes *out on error; on 0, scales logical point view_pt by
+ *               metrics->scale_factor and clamps to safe_rect_px (if respect_safe_area)
+ *               or full display bounds.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_resolve_safe_view_layout(const kira_uikit_display_metrics_t *metrics,
+                                        const kira_uikit_view_desc_t *view_pt,
+                                        bool respect_safe_area,
+                                        kira_uikit_resolved_view_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (metrics == NULL || view_pt == NULL || out == NULL) {
+        return -EINVAL;
+    }
+    int rc = validate_display_metrics_struct(metrics);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!isfinite(view_pt->origin_x) || !isfinite(view_pt->origin_y) ||
+        !isfinite(view_pt->width) || !isfinite(view_pt->height)) {
+        return -EINVAL;
+    }
+    if (view_pt->width <= 0.0 || view_pt->height <= 0.0) {
+        return -EINVAL;
+    }
+
+    double scale = (double)metrics->scale_factor;
+    uint32_t min_x = respect_safe_area ? metrics->safe_rect_px.x : 0U;
+    uint32_t min_y = respect_safe_area ? metrics->safe_rect_px.y : 0U;
+    uint32_t bound_w = respect_safe_area ? metrics->safe_rect_px.width : metrics->width_px;
+    uint32_t bound_h = respect_safe_area ? metrics->safe_rect_px.height : metrics->height_px;
+
+    kira_uikit_view_desc_t local_pt = *view_pt;
+    local_pt.origin_x = view_pt->origin_x * scale;
+    local_pt.origin_y = view_pt->origin_y * scale;
+    local_pt.width    = view_pt->width * scale;
+    local_pt.height   = view_pt->height * scale;
+
+    if (local_pt.origin_x < 0.0) {
+        local_pt.origin_x = 0.0;
+    }
+    if (local_pt.origin_y < 0.0) {
+        local_pt.origin_y = 0.0;
+    }
+
+    kira_uikit_resolved_view_t rel;
+    rc = kira_uikit_validate_view_desc(&local_pt, bound_w, bound_h, &rel);
+    if (rc != 0) {
+        return rc;
+    }
+
+    out->origin_x_q16    = rel.origin_x_q16 + (int32_t)((uint64_t)min_x << 16);
+    out->origin_y_q16    = rel.origin_y_q16 + (int32_t)((uint64_t)min_y << 16);
+    out->width_px        = rel.width_px;
+    out->height_px       = rel.height_px;
+    out->refresh_hz      = rel.refresh_hz;
+    out->frame_period_ns = rel.frame_period_ns;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_gesture_init
+ *   requires:   tracker != NULL.
+ *   ensures:    zeroes *tracker and sets scale_q16 to KIRA_UIKIT_OPACITY_ONE_Q16 (1.0).
+ *   terminates: O(1)
+ *   effects:    initializes *tracker.
+ */
+int kira_uikit_gesture_init(kira_uikit_gesture_tracker_t *tracker) {
+    if (tracker == NULL) {
+        return -EINVAL;
+    }
+    memset(tracker, 0, sizeof(*tracker));
+    tracker->scale_q16 = KIRA_UIKIT_OPACITY_ONE_Q16;
+    return 0;
+}
+
+/*
+ * Contract: kira_uikit_gesture_process_touch
+ *   requires:   tracker != NULL, table != NULL, metrics != NULL, ev != NULL.
+ *   ensures:    validates inputs and dispatches touch through hit-testing and
+ *               tap/pan/pinch gesture recognizer state machine; writes non-NULL outputs.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    updates *tracker and non-NULL out_state, out_kind, out_target_layer.
+ */
+int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
+                                     const kira_uikit_layer_table_t *table,
+                                     const kira_uikit_display_metrics_t *metrics,
+                                     const kira_uitouch_event_t *ev,
+                                     kira_uikit_gesture_state_t *out_state,
+                                     kira_uikit_gesture_kind_t *out_kind,
+                                     uint64_t *out_target_layer) {
+    if (tracker == NULL || table == NULL || metrics == NULL || ev == NULL) {
+        return -EINVAL;
+    }
+    int rc = validate_display_metrics_struct(metrics);
+    if (rc != 0) {
+        return rc;
+    }
+    if (ev->touch_id > KIRA_UITOUCH_MAX_ID) {
+        return -EINVAL;
+    }
+    uint32_t opcode = 0U;
+    if (map_touch_phase(ev->phase, &opcode) != 0) {
+        return -EINVAL;
+    }
+    (void)opcode;
+
+    int64_t sx_q16 = (int64_t)ev->x_q16 * (int64_t)metrics->scale_factor;
+    int64_t sy_q16 = (int64_t)ev->y_q16 * (int64_t)metrics->scale_factor;
+    if (sx_q16 < 0) {
+        sx_q16 = 0;
+    }
+    if (sy_q16 < 0) {
+        sy_q16 = 0;
+    }
+    int64_t max_x_q16 = (int64_t)((uint64_t)metrics->width_px << 16);
+    int64_t max_y_q16 = (int64_t)((uint64_t)metrics->height_px << 16);
+    if (sx_q16 > max_x_q16) {
+        sx_q16 = max_x_q16;
+    }
+    if (sy_q16 > max_y_q16) {
+        sy_q16 = max_y_q16;
+    }
+
+    uint32_t px = (uint32_t)((uint64_t)sx_q16 >> 16);
+    uint32_t py = (uint32_t)((uint64_t)sy_q16 >> 16);
+    kira_uikit_touch_slot_t *slot = &tracker->slots[ev->touch_id];
+
+    if (ev->phase == KIRA_UITOUCH_PHASE_BEGAN) {
+        uint64_t hit_id = 0ULL;
+        (void)kira_uikit_layer_table_hit_test(table, px, py, &hit_id);
+
+        if (!slot->active) {
+            tracker->active_count++;
+        }
+        slot->active          = true;
+        slot->touch_id        = ev->touch_id;
+        slot->target_layer_id = hit_id;
+        slot->start_x_q16     = (int32_t)sx_q16;
+        slot->start_y_q16     = (int32_t)sy_q16;
+        slot->cur_x_q16       = (int32_t)sx_q16;
+        slot->cur_y_q16       = (int32_t)sy_q16;
+        slot->start_time_ms   = ev->timestamp_ms;
+        slot->cur_time_ms     = ev->timestamp_ms;
+
+        if (tracker->active_count == 1U) {
+            tracker->primary_layer_id  = hit_id;
+            tracker->kind              = KIRA_UIKIT_GESTURE_TAP;
+            tracker->state             = KIRA_UIKIT_GESTURE_POSSIBLE;
+            tracker->translation_x_q16 = 0;
+            tracker->translation_y_q16 = 0;
+            tracker->initial_span_px   = 0U;
+            tracker->scale_q16         = KIRA_UIKIT_OPACITY_ONE_Q16;
+        } else if (tracker->active_count == 2U) {
+            /* Compute initial 2-finger pinch span */
+            int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            uint32_t found = 0U;
+            for (uint32_t i = 0U; i < KIRA_UITOUCH_BATCH_MAX && found < 2U; ++i) {
+                if (tracker->slots[i].active) {
+                    if (found == 0U) {
+                        x0 = tracker->slots[i].cur_x_q16 >> 16;
+                        y0 = tracker->slots[i].cur_y_q16 >> 16;
+                    } else {
+                        x1 = tracker->slots[i].cur_x_q16 >> 16;
+                        y1 = tracker->slots[i].cur_y_q16 >> 16;
+                    }
+                    found++;
+                }
+            }
+            if (found == 2U) {
+                int64_t dx = (int64_t)x1 - (int64_t)x0;
+                int64_t dy = (int64_t)y1 - (int64_t)y0;
+                uint64_t dist2 = (uint64_t)(dx * dx + dy * dy);
+                uint32_t span = isqrt_u64(dist2);
+                tracker->initial_span_px = (span > 0U) ? span : 1U;
+                tracker->kind            = KIRA_UIKIT_GESTURE_PINCH;
+                tracker->state           = KIRA_UIKIT_GESTURE_BEGAN;
+                tracker->scale_q16       = KIRA_UIKIT_OPACITY_ONE_Q16;
+            }
+        }
+    } else if (ev->phase == KIRA_UITOUCH_PHASE_MOVED ||
+               ev->phase == KIRA_UITOUCH_PHASE_STATIONARY) {
+        if (!slot->active) {
+            return -ENOENT;
+        }
+        slot->cur_x_q16   = (int32_t)sx_q16;
+        slot->cur_y_q16   = (int32_t)sy_q16;
+        slot->cur_time_ms = ev->timestamp_ms;
+
+        if (tracker->active_count >= 2U && tracker->kind == KIRA_UIKIT_GESTURE_PINCH) {
+            int32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+            uint32_t found = 0U;
+            for (uint32_t i = 0U; i < KIRA_UITOUCH_BATCH_MAX && found < 2U; ++i) {
+                if (tracker->slots[i].active) {
+                    if (found == 0U) {
+                        x0 = tracker->slots[i].cur_x_q16 >> 16;
+                        y0 = tracker->slots[i].cur_y_q16 >> 16;
+                    } else {
+                        x1 = tracker->slots[i].cur_x_q16 >> 16;
+                        y1 = tracker->slots[i].cur_y_q16 >> 16;
+                    }
+                    found++;
+                }
+            }
+            if (found == 2U && tracker->initial_span_px > 0U) {
+                int64_t dx = (int64_t)x1 - (int64_t)x0;
+                int64_t dy = (int64_t)y1 - (int64_t)y0;
+                uint32_t cur_span = isqrt_u64((uint64_t)(dx * dx + dy * dy));
+                uint64_t scale64 = ((uint64_t)cur_span << 16) / (uint64_t)tracker->initial_span_px;
+                tracker->scale_q16 = (scale64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)scale64;
+                tracker->state     = KIRA_UIKIT_GESTURE_CHANGED;
+            }
+        } else {
+            int64_t dx_q16 = (int64_t)slot->cur_x_q16 - (int64_t)slot->start_x_q16;
+            int64_t dy_q16 = (int64_t)slot->cur_y_q16 - (int64_t)slot->start_y_q16;
+            tracker->translation_x_q16 = (int32_t)dx_q16;
+            tracker->translation_y_q16 = (int32_t)dy_q16;
+
+            int64_t adx = (dx_q16 < 0) ? -dx_q16 : dx_q16;
+            int64_t ady = (dy_q16 < 0) ? -dy_q16 : dy_q16;
+            int64_t thresh = (int64_t)KIRA_UIKIT_PAN_THRESHOLD_Q16 * (int64_t)metrics->scale_factor;
+            if (adx >= thresh || ady >= thresh) {
+                if (tracker->kind != KIRA_UIKIT_GESTURE_PAN) {
+                    tracker->kind  = KIRA_UIKIT_GESTURE_PAN;
+                    tracker->state = KIRA_UIKIT_GESTURE_BEGAN;
+                } else {
+                    tracker->state = KIRA_UIKIT_GESTURE_CHANGED;
+                }
+            }
+        }
+    } else if (ev->phase == KIRA_UITOUCH_PHASE_ENDED) {
+        if (!slot->active) {
+            return -ENOENT;
+        }
+        slot->cur_x_q16   = (int32_t)sx_q16;
+        slot->cur_y_q16   = (int32_t)sy_q16;
+        slot->cur_time_ms = ev->timestamp_ms;
+        slot->active      = false;
+        if (tracker->active_count > 0U) {
+            tracker->active_count--;
+        }
+        if (tracker->active_count == 0U) {
+            tracker->state = KIRA_UIKIT_GESTURE_ENDED;
+        }
+    } else {
+        /* KIRA_UITOUCH_PHASE_CANCELLED */
+        if (slot->active) {
+            slot->active = false;
+            if (tracker->active_count > 0U) {
+                tracker->active_count--;
+            }
+        }
+        tracker->state = KIRA_UIKIT_GESTURE_CANCELLED;
+    }
+
+    if (out_state != NULL) {
+        *out_state = tracker->state;
+    }
+    if (out_kind != NULL) {
+        *out_kind = tracker->kind;
+    }
+    if (out_target_layer != NULL) {
+        *out_target_layer = tracker->primary_layer_id;
+    }
     return 0;
 }
 
@@ -1693,10 +2648,177 @@ int kira_ios_uikit_bridge_selftest(void) {
         return -52;
     }
 
-    kira_uikit_arena_destroy(&arena);
-    if (arena.backing.ptr != NULL || arena.layers != NULL) {
+    uint32_t found_idx = 999U;
+    if (kira_uikit_arena_find_layer(&arena, 101ULL, &found_idx) != 0 || found_idx != 0U ||
+        kira_uikit_arena_remove_layer(&arena, 101ULL) != 0 || arena.layer_count != 0U ||
+        kira_uikit_arena_find_layer(&arena, 101ULL, &found_idx) != -ENOENT) {
+        kira_uikit_arena_destroy(&arena);
         return -53;
     }
 
+    kira_uikit_arena_destroy(&arena);
+    if (arena.backing.ptr != NULL || arena.layers != NULL) {
+        return -54;
+    }
+
+    /* Hierarchical UIWindow/UIView/CALayer/SwiftUI table (> 4 MiB, 2 MiB MADV_HUGEPAGE) */
+    kira_uikit_layer_table_t ltable;
+    if (kira_uikit_layer_table_init(&ltable, 40000U, true) != 0) {
+        return -55;
+    }
+    if (ltable.total_bytes <= (4U * 1024U * 1024U) ||
+        !kira_huge_truss_buf_valid(&ltable.backing, ltable.total_bytes)) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -56;
+    }
+
+    kira_uikit_layer_node_t win_node = {
+        .layer_id                 = 1ULL,
+        .parent_id                = 0ULL,
+        .window_id                = 1ULL,
+        .kind                     = KIRA_UIKIT_NODE_WINDOW,
+        .frame                    = { 0, 0, 1179U, 2556U, 120U, 8333333ULL },
+        .surface                  = { 1179U, 2556U, 1179U * 4U, KIRA_CAMETAL_FOURCC_ARGB8888, 5, 1ULL, true, 400U },
+        .has_surface              = true,
+        .z_order                  = 0U,
+        .opacity_q16              = KIRA_UIKIT_OPACITY_ONE_Q16,
+        .corner_radius_q16        = 0U,
+        .visible                  = true,
+        .clips_to_bounds          = true,
+        .user_interaction_enabled = true,
+        .needs_layout             = false,
+        .needs_display            = true,
+        .dirty_rect               = { 0U, 0U, 1179U, 2556U }
+    };
+    kira_uikit_layer_node_t swiftui_node = {
+        .layer_id                 = 2ULL,
+        .parent_id                = 1ULL,
+        .window_id                = 1ULL,
+        .kind                     = KIRA_UIKIT_NODE_SWIFTUI_HOST,
+        .frame                    = { (100 << 16), (200 << 16), 400U, 400U, 120U, 8333333ULL },
+        .has_surface              = false,
+        .z_order                  = 5U,
+        .opacity_q16              = KIRA_UIKIT_OPACITY_ONE_Q16,
+        .corner_radius_q16        = (12U << 16),
+        .visible                  = true,
+        .clips_to_bounds          = true,
+        .user_interaction_enabled = true,
+        .needs_layout             = false,
+        .needs_display            = true,
+        .dirty_rect               = { 0U, 0U, 400U, 400U }
+    };
+    if (kira_uikit_layer_table_upsert(&ltable, &win_node) != 0 ||
+        kira_uikit_layer_table_upsert(&ltable, &swiftui_node) != 0 ||
+        ltable.count != 2U) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -57;
+    }
+
+    /* Cycle and invalid opacity guards */
+    win_node.parent_id = 2ULL;
+    if (kira_uikit_layer_table_upsert(&ltable, &win_node) != -EINVAL) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -58;
+    }
+    win_node.parent_id = 0ULL;
+    swiftui_node.opacity_q16 = KIRA_UIKIT_OPACITY_ONE_Q16 + 1U;
+    if (kira_uikit_layer_table_upsert(&ltable, &swiftui_node) != -EINVAL) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -59;
+    }
+
+    /* Hit-testing & commit list */
+    uint64_t hit_id = 0ULL;
+    if (kira_uikit_layer_table_hit_test(&ltable, 250U, 350U, &hit_id) != 0 ||
+        hit_id != 2ULL ||
+        kira_uikit_layer_table_hit_test(&ltable, 50U, 50U, &hit_id) != 0 ||
+        hit_id != 1ULL ||
+        kira_uikit_layer_table_hit_test(&ltable, 2000U, 50U, &hit_id) != -ENOENT) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -60;
+    }
+
+    uint32_t commit_indices[4];
+    uint32_t commit_count = 0U;
+    if (kira_uikit_layer_table_build_commit_list(&ltable, commit_indices, 4U, &commit_count) != 0 ||
+        commit_count != 2U || commit_indices[0] != 0U || commit_indices[1] != 1U) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -61;
+    }
+
+    /* CADisplayLink RunLoop frame pacing */
+    kira_cadisplaylink_t dlink;
+    bool frame_due = false;
+    uint64_t deadline_ns = 0ULL;
+    if (kira_cadisplaylink_init(&dlink, 10U, 120U, 120U) != 0 ||
+        kira_cadisplaylink_step(&dlink, 1000000ULL, &frame_due, &deadline_ns) != 0 ||
+        !frame_due || dlink.frame_index != 1ULL ||
+        kira_cadisplaylink_step(&dlink, 2000000ULL, &frame_due, &deadline_ns) != 0 ||
+        frame_due ||
+        kira_cadisplaylink_step(&dlink, 30000000ULL, &frame_due, &deadline_ns) != 0 ||
+        !frame_due || dlink.dropped_frames == 0ULL) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -62;
+    }
+
+    /* Safe-area view layout propagation at @3x */
+    kira_uikit_view_desc_t pt_view = {
+        .origin_x             = 10.0,
+        .origin_y             = 10.0,
+        .width                = 100.0,
+        .height               = 50.0,
+        .min_refresh_hz       = 10U,
+        .max_refresh_hz       = 120U,
+        .preferred_refresh_hz = 60U
+    };
+    kira_uikit_resolved_view_t safe_view;
+    if (kira_uikit_resolve_safe_view_layout(&metrics, &pt_view, true, &safe_view) != 0 ||
+        safe_view.origin_x_q16 != (30 << 16) ||
+        safe_view.origin_y_q16 != ((177 + 30) << 16) ||
+        safe_view.width_px != 300U || safe_view.height_px != 150U) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -63;
+    }
+
+    /* Gesture recognizer dispatch (Tap -> Pan -> Pinch) */
+    kira_uikit_gesture_tracker_t gtracker;
+    kira_uikit_gesture_state_t gstate = KIRA_UIKIT_GESTURE_POSSIBLE;
+    kira_uikit_gesture_kind_t gkind = KIRA_UIKIT_GESTURE_NONE;
+    uint64_t gtarget = 0ULL;
+    if (kira_uikit_gesture_init(&gtracker) != 0) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -64;
+    }
+    kira_uitouch_event_t g_began = {
+        .touch_id = 0U, .x_q16 = (80 << 16), .y_q16 = (100 << 16),
+        .pressure_q16 = 65536U, .phase = KIRA_UITOUCH_PHASE_BEGAN, .timestamp_ms = 100U
+    };
+    kira_uitouch_event_t g_move = {
+        .touch_id = 0U, .x_q16 = (110 << 16), .y_q16 = (100 << 16),
+        .pressure_q16 = 65536U, .phase = KIRA_UITOUCH_PHASE_MOVED, .timestamp_ms = 116U
+    };
+    kira_uitouch_event_t g_end = {
+        .touch_id = 0U, .x_q16 = (110 << 16), .y_q16 = (100 << 16),
+        .pressure_q16 = 0U, .phase = KIRA_UITOUCH_PHASE_ENDED, .timestamp_ms = 132U
+    };
+    if (kira_uikit_gesture_process_touch(&gtracker, &ltable, &metrics, &g_began, &gstate, &gkind, &gtarget) != 0 ||
+        gtarget != 2ULL ||
+        kira_uikit_gesture_process_touch(&gtracker, &ltable, &metrics, &g_move, &gstate, &gkind, &gtarget) != 0 ||
+        gkind != KIRA_UIKIT_GESTURE_PAN || gstate != KIRA_UIKIT_GESTURE_BEGAN ||
+        kira_uikit_gesture_process_touch(&gtracker, &ltable, &metrics, &g_end, &gstate, &gkind, &gtarget) != 0 ||
+        gstate != KIRA_UIKIT_GESTURE_ENDED) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -65;
+    }
+
+    /* Non-cascading remove must return -EBUSY when children exist; cascade removes subtree */
+    if (kira_uikit_layer_table_remove(&ltable, 1ULL, false) != -EBUSY ||
+        kira_uikit_layer_table_remove(&ltable, 1ULL, true) != 0 ||
+        ltable.count != 0U) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -66;
+    }
+
+    kira_uikit_layer_table_destroy(&ltable);
     return 0;
 }

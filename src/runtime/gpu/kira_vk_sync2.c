@@ -23,6 +23,8 @@
 
 _Static_assert(sizeof(kira_vksync_graph_arena_t) <= 64u,
                "kira_vksync_graph_arena_t handle must stay <= 64 B");
+_Static_assert(_Alignof(kira_vksync_waiter_t) >= 4u,
+               "kira_vksync_waiter_t must be >= 4-byte aligned for ring lock");
 
 /* =========================================================================
  * Self-Contained FIPS 180-4 SHA-256 & Constant-Time Helpers
@@ -280,46 +282,92 @@ static void vksync_drain_eventfd(int fd) {
 #endif
 }
 
+#define KIRA_VKSYNC_RING_LOCK_BIT ((uintptr_t)1u)
+#define KIRA_VKSYNC_DISPATCH_BATCH 64u
+
+/*
+ * Contract: waiter_ring_lock
+ *   requires:   sem != NULL.
+ *   ensures:    acquires single-word atomic lock bit on sem->waiter_head and
+ *               returns the unlocked head pointer.
+ *   terminates: bounded by concurrent ring holder release.
+ *   effects:    sets bit 0 on sem->waiter_head via acquire CAS.
+ */
+static kira_vksync_waiter_t *waiter_ring_lock(kira_vksync_sem_t *sem) {
+    uintptr_t cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
+    for (;;) {
+        if ((cur & KIRA_VKSYNC_RING_LOCK_BIT) != 0u) {
+            cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
+            continue;
+        }
+        uintptr_t locked = cur | KIRA_VKSYNC_RING_LOCK_BIT;
+        if (__atomic_compare_exchange_n((uintptr_t *)&sem->waiter_head, &cur, locked,
+                                          true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return (kira_vksync_waiter_t *)cur;
+        }
+    }
+}
+
+/*
+ * Contract: waiter_ring_unlock
+ *   requires:   sem != NULL, (uintptr_t)head aligned >= 4 bytes.
+ *   ensures:    stores unlocked head pointer and clears ring lock bit.
+ *   terminates: always (constant-time).
+ *   effects:    releases sem->waiter_head via release store.
+ */
+static void waiter_ring_unlock(kira_vksync_sem_t *sem, kira_vksync_waiter_t *head) {
+    uintptr_t clean = ((uintptr_t)head) & ~KIRA_VKSYNC_RING_LOCK_BIT;
+    __atomic_store_n((uintptr_t *)&sem->waiter_head, clean, __ATOMIC_RELEASE);
+}
+
 /*
  * Contract: waiter_ring_push
- *   requires:   sem != NULL && w != NULL.
- *   ensures:    appends w to intrusive doubly-linked circular waiter ring.
+ *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL.
+ *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock.
  *   terminates: always (constant-time).
  *   effects:    mutates sem->waiter_head and w->next/prev.
  */
 static void waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
-    if (sem->waiter_head == NULL) {
+    if (w->next != NULL || w->prev != NULL) {
+        return;
+    }
+    kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+    if (head == NULL) {
         w->next = w;
         w->prev = w;
-        sem->waiter_head = w;
+        head = w;
     } else {
-        kira_vksync_waiter_t *head = sem->waiter_head;
         kira_vksync_waiter_t *tail = head->prev;
         w->next = head;
         w->prev = tail;
         tail->next = w;
         head->prev = w;
     }
+    waiter_ring_unlock(sem, head);
 }
 
 /*
- * Contract: waiter_ring_unlink
- *   requires:   sem != NULL && w != NULL.
- *   ensures:    removes w from sem's waiter ring and clears w->next/prev.
+ * Contract: waiter_ring_unlink_locked
+ *   requires:   head_inout != NULL && sem != NULL && w != NULL.
+ *   ensures:    removes w from *head_inout ring if linked and clears w->next/prev.
  *   terminates: always (constant-time).
- *   effects:    mutates sem->waiter_head and adjacent waiter links.
+ *   effects:    mutates *head_inout and adjacent waiter links.
  */
-static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
-    if (sem->waiter_head == NULL || w->next == NULL || w->prev == NULL) {
+static void waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
+                                      const kira_vksync_sem_t *sem,
+                                      kira_vksync_waiter_t *w) {
+    if (*head_inout == NULL || w->next == NULL || w->prev == NULL || w->sem_id != sem->id) {
         return;
     }
     if (w->next == w) {
-        sem->waiter_head = NULL;
+        if (*head_inout == w) {
+            *head_inout = NULL;
+        }
     } else {
         w->prev->next = w->next;
         w->next->prev = w->prev;
-        if (sem->waiter_head == w) {
-            sem->waiter_head = w->next;
+        if (*head_inout == w) {
+            *head_inout = w->next;
         }
     }
     w->next = NULL;
@@ -327,47 +375,83 @@ static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) 
 }
 
 /*
+ * Contract: waiter_ring_unlink
+ *   requires:   sem != NULL && w != NULL.
+ *   ensures:    safely removes w from sem's waiter ring under ring lock.
+ *   terminates: always (constant-time).
+ *   effects:    mutates sem->waiter_head and adjacent waiter links.
+ */
+static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
+    kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+    waiter_ring_unlink_locked(&head, sem, w);
+    waiter_ring_unlock(sem, head);
+}
+
+/*
  * Contract: waiter_ring_dispatch
  *   requires:   sem != NULL.
- *   ensures:    unlinks and completes all waiters satisfied by sem->value/materialized_value
- *               or failed by poison_status.
+ *   ensures:    under ring lock, unlinks all waiters satisfied by sem->value /
+ *               materialized_value or failed by poison_status, then invokes
+ *               callbacks outside the lock (reentrancy-safe).
  *   terminates: always, bounded by 4096 ring iterations.
  *   effects:    mutates sem->waiter_head, waiter states, and invokes callbacks.
  */
 static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
-    if (sem->waiter_head == NULL) {
+    uintptr_t raw = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_ACQUIRE);
+    if ((raw & ~KIRA_VKSYNC_RING_LOCK_BIT) == 0u) {
         return;
     }
-    const bool poisoned = (sem->poison_status != KIRA_VKSYNC_OK);
-    kira_vksync_waiter_t *cur = sem->waiter_head;
-    size_t guard = 0u;
-    /* Bound iteration by a generous safety ceiling */
-    while (cur != NULL && sem->waiter_head != NULL && guard < 4096u) {
-        kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
-        bool wrapped = (next == sem->waiter_head);
-        uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
 
-        if (poisoned || obs_val >= cur->wait_value) {
-            waiter_ring_unlink(sem, cur);
-            cur->completed = true;
-            cur->result = poisoned ? (kira_vksync_status_t)sem->poison_status : KIRA_VKSYNC_OK;
-            if (cur->callback != NULL) {
-                cur->callback(cur, cur->result, obs_val, cur->user_ctx);
+    size_t total_guard = 0u;
+    while (total_guard < 4096u) {
+        kira_vksync_waiter_t *batch[KIRA_VKSYNC_DISPATCH_BATCH];
+        uint64_t batch_vals[KIRA_VKSYNC_DISPATCH_BATCH];
+        size_t batch_count = 0u;
+
+        kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+        const bool poisoned = (sem->poison_status != KIRA_VKSYNC_OK);
+        const kira_vksync_status_t fail_st = (kira_vksync_status_t)sem->poison_status;
+        kira_vksync_waiter_t *cur = head;
+        size_t pass_guard = 0u;
+
+        while (cur != NULL && head != NULL &&
+               batch_count < KIRA_VKSYNC_DISPATCH_BATCH &&
+               pass_guard < 4096u) {
+            kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
+            bool wrapped = (next == head);
+            uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
+
+            if (poisoned || obs_val >= cur->wait_value) {
+                waiter_ring_unlink_locked(&head, sem, cur);
+                cur->completed = true;
+                cur->result = poisoned ? fail_st : KIRA_VKSYNC_OK;
+                batch[batch_count] = cur;
+                batch_vals[batch_count] = obs_val;
+                batch_count++;
+                if (head == NULL || wrapped) {
+                    break;
+                }
+                cur = head;
+            } else {
+                if (wrapped || next == NULL) {
+                    break;
+                }
+                cur = next;
             }
-            if (sem->waiter_head == NULL) {
-                break;
-            }
-            if (wrapped && cur == sem->waiter_head) {
-                break;
-            }
-            cur = sem->waiter_head;
-        } else {
-            if (wrapped || next == NULL) {
-                break;
-            }
-            cur = next;
+            pass_guard++;
+            total_guard++;
         }
-        guard++;
+        waiter_ring_unlock(sem, head);
+
+        for (size_t i = 0u; i < batch_count; ++i) {
+            if (batch[i]->callback != NULL) {
+                batch[i]->callback(batch[i], batch[i]->result, batch_vals[i],
+                                   batch[i]->user_ctx);
+            }
+        }
+        if (batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
+            break;
+        }
     }
 }
 
@@ -554,13 +638,27 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
         return KIRA_VKSYNC_ERR_NOT_FOUND;
     }
     kira_vksync_sem_t *sem = &pool->slots[sem_id];
-    while (sem->waiter_head != NULL) {
-        kira_vksync_waiter_t *w = sem->waiter_head;
-        waiter_ring_unlink(sem, w);
-        w->completed = true;
-        w->result = KIRA_VKSYNC_ERR_NOT_FOUND;
-        if (w->callback != NULL) {
-            w->callback(w, KIRA_VKSYNC_ERR_NOT_FOUND, sem->value, w->user_ctx);
+    const uint64_t cur_val = sem->value;
+    for (size_t guard = 0u; guard < 4096u; ++guard) {
+        kira_vksync_waiter_t *batch[KIRA_VKSYNC_DISPATCH_BATCH];
+        size_t batch_count = 0u;
+        kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+        while (head != NULL && batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
+            kira_vksync_waiter_t *w = head;
+            waiter_ring_unlink_locked(&head, sem, w);
+            w->completed = true;
+            w->result = KIRA_VKSYNC_ERR_NOT_FOUND;
+            batch[batch_count++] = w;
+        }
+        waiter_ring_unlock(sem, head);
+        for (size_t i = 0u; i < batch_count; ++i) {
+            if (batch[i]->callback != NULL) {
+                batch[i]->callback(batch[i], KIRA_VKSYNC_ERR_NOT_FOUND,
+                                   cur_val, batch[i]->user_ctx);
+            }
+        }
+        if (batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
+            break;
         }
     }
     memset(sem, 0, sizeof(*sem));
@@ -910,34 +1008,57 @@ uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
             continue;
         }
         seen_active++;
-        if (sem->waiter_head == NULL) {
+        uintptr_t raw_head = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_ACQUIRE);
+        if ((raw_head & ~KIRA_VKSYNC_RING_LOCK_BIT) == 0u) {
             continue;
         }
-        kira_vksync_waiter_t *cur = sem->waiter_head;
-        size_t guard = 0u;
-        while (cur != NULL && sem->waiter_head != NULL && guard < 4096u) {
-            kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
-            bool wrapped = (next == sem->waiter_head);
-            if (cur->deadline_ns > 0u && now_ns >= cur->deadline_ns) {
-                uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
-                waiter_ring_unlink(sem, cur);
-                cur->completed = true;
-                cur->result = KIRA_VKSYNC_ERR_TIMEOUT;
-                expired++;
-                if (cur->callback != NULL) {
-                    cur->callback(cur, KIRA_VKSYNC_ERR_TIMEOUT, obs_val, cur->user_ctx);
+        size_t total_guard = 0u;
+        while (total_guard < 4096u) {
+            kira_vksync_waiter_t *batch[KIRA_VKSYNC_DISPATCH_BATCH];
+            uint64_t batch_vals[KIRA_VKSYNC_DISPATCH_BATCH];
+            size_t batch_count = 0u;
+
+            kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+            kira_vksync_waiter_t *cur = head;
+            size_t pass_guard = 0u;
+            while (cur != NULL && head != NULL &&
+                   batch_count < KIRA_VKSYNC_DISPATCH_BATCH &&
+                   pass_guard < 4096u) {
+                kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
+                bool wrapped = (next == head);
+                if (cur->deadline_ns > 0u && now_ns >= cur->deadline_ns) {
+                    uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
+                    waiter_ring_unlink_locked(&head, sem, cur);
+                    cur->completed = true;
+                    cur->result = KIRA_VKSYNC_ERR_TIMEOUT;
+                    batch[batch_count] = cur;
+                    batch_vals[batch_count] = obs_val;
+                    batch_count++;
+                    expired++;
+                    if (head == NULL || wrapped) {
+                        break;
+                    }
+                    cur = head;
+                } else {
+                    if (wrapped || next == NULL) {
+                        break;
+                    }
+                    cur = next;
                 }
-                if (sem->waiter_head == NULL || wrapped) {
-                    break;
-                }
-                cur = sem->waiter_head;
-            } else {
-                if (wrapped || next == NULL) {
-                    break;
-                }
-                cur = next;
+                pass_guard++;
+                total_guard++;
             }
-            guard++;
+            waiter_ring_unlock(sem, head);
+
+            for (size_t bi = 0u; bi < batch_count; ++bi) {
+                if (batch[bi]->callback != NULL) {
+                    batch[bi]->callback(batch[bi], KIRA_VKSYNC_ERR_TIMEOUT,
+                                        batch_vals[bi], batch[bi]->user_ctx);
+                }
+            }
+            if (batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
+                break;
+            }
         }
     }
     return expired;
@@ -1145,9 +1266,11 @@ bool kira_vksync_drm_point_is_ready(
         return true;
     }
     const kira_vksync_sem_t *sem = &pool->slots[pt->sem_id];
+    const bool is_binary = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_BINARY) != 0u;
     const bool wait_avail = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_WAIT_AVAIL) != 0u;
     const uint64_t obs_val = wait_avail ? sem->materialized_value : sem->value;
-    return obs_val >= pt->point;
+    const uint64_t target_val = is_binary ? 1ULL : pt->point;
+    return obs_val >= target_val;
 }
 
 /*
@@ -1198,8 +1321,10 @@ kira_vksync_status_t kira_vksync_drm_point_wait(
     if (vst != KIRA_VKSYNC_OK) {
         return vst;
     }
+    const bool is_binary = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_BINARY) != 0u;
     const bool wait_avail = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_WAIT_AVAIL) != 0u;
-    return kira_vksync_sem_wait_eventfd(pool, pt->sem_id, pt->point, timeout_ns, wait_avail);
+    const uint64_t target_val = is_binary ? 1ULL : pt->point;
+    return kira_vksync_sem_wait_eventfd(pool, pt->sem_id, target_val, timeout_ns, wait_avail);
 }
 
 /* =========================================================================
@@ -1222,7 +1347,9 @@ kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *a
                           ? KIRA_HUGEPAGE_SIZE
                           : sizeof(kira_vksync_graph_t);
     kira_huge_buf_t buf = {0};
-    if (!kira_huge_alloc(alloc_sz, true, &buf)) {
+    if (!kira_huge_alloc(alloc_sz, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, alloc_sz)) {
+        kira_huge_free(&buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
     arena->arena_ptr = buf.ptr;
@@ -1929,8 +2056,10 @@ kira_vksync_status_t kira_vksync_graph_compile(
         sem_sim_entry_t sim_sems[KIRA_VKSYNC_MAX_PASSES * KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS];
     } vksync_compile_ws_t;
 
-    kira_huge_buf_t ws_buf;
-    if (!kira_huge_alloc(sizeof(vksync_compile_ws_t), true, &ws_buf)) {
+    kira_huge_buf_t ws_buf = { 0 };
+    if (!kira_huge_alloc_tier(sizeof(vksync_compile_ws_t), KIRA_HUGE_TIER_2M, true, &ws_buf) ||
+        !kira_huge_truss_buf_valid(&ws_buf, sizeof(vksync_compile_ws_t))) {
+        kira_huge_free(&ws_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
     vksync_compile_ws_t *ws = (vksync_compile_ws_t *)ws_buf.ptr;
@@ -2530,6 +2659,59 @@ kira_vksync_status_t kira_vksync_schedule_execute(
 }
 
 /* =========================================================================
+ * 0-Float INT8 Pressure & Anomaly Guards
+ * ========================================================================= */
+
+/*
+ * Contract: vksync_pool_pressure_i8
+ *   requires:   none (fail-closed 127 on NULL or corrupted pool).
+ *   ensures:    returns deterministic 0-float INT8 Q7 pressure/anomaly score
+ *               in [0, 127] reflecting semaphore slot saturation & poisoning.
+ *   terminates: always, in O(KIRA_VKSYNC_MAX_SEMAPHORES) steps.
+ *   effects:    none (pure).
+ */
+static int8_t vksync_pool_pressure_i8(const kira_vksync_sem_pool_t *pool) {
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
+        return 127;
+    }
+    uint32_t poisoned = 0u;
+    for (uint32_t i = 0u; i < KIRA_VKSYNC_MAX_SEMAPHORES; ++i) {
+        if (pool->slots[i].active && pool->slots[i].poison_status != KIRA_VKSYNC_OK) {
+            poisoned++;
+        }
+    }
+    uint32_t sat_q7 = (pool->active_count * 95u) / KIRA_VKSYNC_MAX_SEMAPHORES;
+    uint32_t pois_q7 = (poisoned * 32u);
+    uint32_t total = sat_q7 + pois_q7;
+    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+}
+
+/*
+ * Contract: vksync_schedule_anomaly_i8
+ *   requires:   none (fail-closed 127 on NULL, cycle deadlock, or overflow).
+ *   ensures:    returns deterministic 0-float INT8 Q7 anomaly score in [0, 127]
+ *               for compiled render-graph schedule pressure.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t vksync_schedule_anomaly_i8(const kira_vksync_graph_t *graph,
+                                         const kira_vksync_schedule_t *sched) {
+    if (graph == NULL || sched == NULL ||
+        graph->pass_count > KIRA_VKSYNC_MAX_PASSES ||
+        sched->ordered_count > KIRA_VKSYNC_MAX_PASSES ||
+        sched->barrier_count > KIRA_VKSYNC_MAX_BARRIERS ||
+        sched->queue_sync_count > KIRA_VKSYNC_MAX_SEM_TRANSFERS ||
+        sched->cycle_pass_count > 0u) {
+        return 127;
+    }
+    uint32_t pass_q7 = (sched->ordered_count * 40u) / KIRA_VKSYNC_MAX_PASSES;
+    uint32_t bar_q7 = (sched->barrier_count * 55u) / KIRA_VKSYNC_MAX_BARRIERS;
+    uint32_t qs_q7 = (sched->queue_sync_count * 32u) / KIRA_VKSYNC_MAX_SEM_TRANSFERS;
+    uint32_t total = pass_q7 + bar_q7 + qs_q7;
+    return (total > 127u) ? (int8_t)127 : (int8_t)total;
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -2797,10 +2979,20 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
     }
 
     kira_vksync_status_t cst = kira_vksync_graph_arena_compile(&arena, NULL, sched);
+    int8_t sched_anom = (cst == KIRA_VKSYNC_OK) ? vksync_schedule_anomaly_i8(g, sched) : 127;
     kira_vksync_graph_arena_destroy(&arena);
     if (cst != KIRA_VKSYNC_OK ||
         sched->split_barrier_count == 0u ||
         !kira_vksync_schedule_verify_digest(sched)) {
+        ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+        goto out;
+    }
+
+    /* 4. Verify 0-float INT8 pressure/anomaly guards */
+    if (vksync_pool_pressure_i8(NULL) != 127 ||
+        vksync_pool_pressure_i8(pool) < 0 ||
+        vksync_schedule_anomaly_i8(NULL, sched) != 127 ||
+        sched_anom >= 64) {
         ret = KIRA_VKSYNC_ERR_INVALID_ARG;
         goto out;
     }

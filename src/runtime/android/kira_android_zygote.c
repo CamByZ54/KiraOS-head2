@@ -1,4 +1,12 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "kira_android_zygote.h"
+#include "kira_hugepage.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -14,10 +22,24 @@
 
 /* ---- Internal helpers ---- */
 
+/*
+ * Contract: kira_zygote_is_digit
+ *   requires:   none.
+ *   ensures:    returns true iff c is an ASCII decimal digit ['0'..'9'].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_is_digit(char c) {
     return (c >= '0' && c <= '9');
 }
 
+/*
+ * Contract: kira_zygote_has_ctrl_chars
+ *   requires:   s != NULL when len > 0.
+ *   ensures:    returns true iff s[0..len) contains ASCII control chars (< 0x20 or 0x7F).
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_has_ctrl_chars(const char *s, size_t len) {
     for (size_t i = 0; i < len; ++i) {
         unsigned char c = (unsigned char)s[i];
@@ -28,6 +50,13 @@ static bool kira_zygote_has_ctrl_chars(const char *s, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_zygote_path_has_dotdot
+ *   requires:   path != NULL when len > 0.
+ *   ensures:    returns true iff any slash-delimited segment of path[0..len) is "..".
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_path_has_dotdot(const char *path, size_t len) {
     size_t pos = 0U;
     while (pos < len) {
@@ -46,6 +75,13 @@ static bool kira_zygote_path_has_dotdot(const char *path, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_zygote_parse_u32_dec
+ *   requires:   s != NULL, out != NULL, len > 0.
+ *   ensures:    parses unsigned decimal into *out on KIRA_ZYGOTE_OK; rejects overflow/syntax.
+ *   terminates: O(len).
+ *   effects:    writes *out on KIRA_ZYGOTE_OK.
+ */
 static int kira_zygote_parse_u32_dec(const char *s, size_t len, uint32_t *out) {
     if (s == NULL || out == NULL || len == 0U) {
         return KIRA_ZYGOTE_ERR_SYNTAX;
@@ -64,6 +100,13 @@ static int kira_zygote_parse_u32_dec(const char *s, size_t len, uint32_t *out) {
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_parse_u64_auto
+ *   requires:   s != NULL, out != NULL, len > 0.
+ *   ensures:    parses decimal or 0x hex uint64_t into *out on KIRA_ZYGOTE_OK.
+ *   terminates: O(len).
+ *   effects:    writes *out on KIRA_ZYGOTE_OK.
+ */
 static int kira_zygote_parse_u64_auto(const char *s, size_t len, uint64_t *out) {
     if (s == NULL || out == NULL || len == 0U) {
         return KIRA_ZYGOTE_ERR_SYNTAX;
@@ -105,6 +148,13 @@ static int kira_zygote_parse_u64_auto(const char *s, size_t len, uint64_t *out) 
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_parse_u32_auto
+ *   requires:   s != NULL, out != NULL, len > 0.
+ *   ensures:    parses decimal or 0x hex uint32_t into *out on KIRA_ZYGOTE_OK.
+ *   terminates: O(len).
+ *   effects:    writes *out on KIRA_ZYGOTE_OK.
+ */
 static int kira_zygote_parse_u32_auto(const char *s, size_t len, uint32_t *out) {
     uint64_t v = 0U;
     int rc = kira_zygote_parse_u64_auto(s, len, &v);
@@ -118,6 +168,13 @@ static int kira_zygote_parse_u32_auto(const char *s, size_t len, uint32_t *out) 
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_copy_str
+ *   requires:   src != NULL, dst != NULL, dst_size > 0.
+ *   ensures:    copies non-empty control-free string into dst with NUL termination.
+ *   terminates: O(len).
+ *   effects:    writes dst[0..len].
+ */
 static int kira_zygote_copy_str(const char *src, size_t len, char *dst, size_t dst_size) {
     if (src == NULL || dst == NULL || dst_size == 0U) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -136,6 +193,13 @@ static int kira_zygote_copy_str(const char *src, size_t len, char *dst, size_t d
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_starts_with
+ *   requires:   line != NULL when line_len > 0, prefix != NULL.
+ *   ensures:    returns true iff line starts with prefix; sets *out_prefix_len if non-NULL.
+ *   terminates: O(strlen(prefix)).
+ *   effects:    writes *out_prefix_len on match when non-NULL.
+ */
 static bool kira_zygote_starts_with(const char *line, size_t line_len,
                                     const char *prefix, size_t *out_prefix_len) {
     size_t plen = strlen(prefix);
@@ -151,11 +215,25 @@ static bool kira_zygote_starts_with(const char *line, size_t line_len,
     return false;
 }
 
+/*
+ * Contract: kira_zygote_str_eq
+ *   requires:   line != NULL when line_len > 0, lit != NULL.
+ *   ensures:    returns true iff line[0..line_len) equals lit exactly.
+ *   terminates: O(strlen(lit)).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_str_eq(const char *line, size_t line_len, const char *lit) {
     size_t llen = strlen(lit);
     return (line_len == llen && memcmp(line, lit, llen) == 0);
 }
 
+/*
+ * Contract: kira_zygote_parse_groups_list
+ *   requires:   val != NULL when len > 0, req != NULL.
+ *   ensures:    parses comma-separated GIDs (<= KIRA_ZYGOTE_MAX_GROUPS) into req->groups.
+ *   terminates: O(len).
+ *   effects:    mutates req->groups and req->group_count.
+ */
 static int kira_zygote_parse_groups_list(const char *val, size_t len,
                                          kira_zygote_spawn_req_t *req) {
     req->group_count = 0U;
@@ -194,6 +272,13 @@ static int kira_zygote_parse_groups_list(const char *val, size_t len,
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_parse_caps_pair
+ *   requires:   val != NULL when len > 0, req != NULL.
+ *   ensures:    parses eff,perm capability pair into req on KIRA_ZYGOTE_OK.
+ *   terminates: O(len).
+ *   effects:    mutates req->requested_cap_* and req->has_requested_caps.
+ */
 static int kira_zygote_parse_caps_pair(const char *val, size_t len,
                                        kira_zygote_spawn_req_t *req) {
     const char *comma = memchr(val, ',', len);
@@ -218,6 +303,13 @@ static int kira_zygote_parse_caps_pair(const char *val, size_t len,
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_seinfo_has_token
+ *   requires:   none (NULL returns false).
+ *   ensures:    returns true iff colon-delimited seinfo contains exact token.
+ *   terminates: O(strlen(seinfo)).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_seinfo_has_token(const char *seinfo, const char *token) {
     if (seinfo == NULL || token == NULL || seinfo[0] == '\0') {
         return false;
@@ -240,6 +332,14 @@ static bool kira_zygote_seinfo_has_token(const char *seinfo, const char *token) 
 
 /* ---- Zygote newline-delimited command parser ---- */
 
+/*
+ * Contract: kira_zygote_parse_spawn_args
+ *   requires:   raw_cmd != NULL, out_req != NULL, raw_len > 0.
+ *   ensures:    rejects embedded NULs, control chars, duplicate flags, and '..' traversal;
+ *               populates *out_req with <= KIRA_ZYGOTE_MAX_ARGS parsed arguments.
+ *   terminates: O(raw_len).
+ *   effects:    writes *out_req only (0 B .bss).
+ */
 int kira_zygote_parse_spawn_args(const char *raw_cmd,
                                  size_t raw_len,
                                  kira_zygote_spawn_req_t *out_req) {
@@ -491,6 +591,13 @@ int kira_zygote_parse_spawn_args(const char *raw_cmd,
 
 /* ---- Multi-user Android UID allocator & utilities ---- */
 
+/*
+ * Contract: kira_zygote_uid_compose
+ *   requires:   out_uid != NULL, user_id <= KIRA_ZYGOTE_MAX_USER_ID, app_id <= KIRA_ZYGOTE_MAX_APP_ID.
+ *   ensures:    writes user_id * 100000 + 10000 + app_id to *out_uid on KIRA_ZYGOTE_OK.
+ *   terminates: O(1).
+ *   effects:    writes *out_uid.
+ */
 int kira_zygote_uid_compose(uint32_t user_id, uint32_t app_id, uint32_t *out_uid) {
     if (out_uid == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -502,6 +609,13 @@ int kira_zygote_uid_compose(uint32_t user_id, uint32_t app_id, uint32_t *out_uid
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_uid_decompose
+ *   requires:   uid / KIRA_ZYGOTE_PER_USER_RANGE <= KIRA_ZYGOTE_MAX_USER_ID.
+ *   ensures:    extracts user_id, app_id, and is_app into non-NULL out pointers.
+ *   terminates: O(1).
+ *   effects:    writes non-NULL out pointers.
+ */
 int kira_zygote_uid_decompose(uint32_t uid,
                               uint32_t *out_user_id,
                               uint32_t *out_app_id,
@@ -525,6 +639,13 @@ int kira_zygote_uid_decompose(uint32_t uid,
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_uid_validate_untrusted
+ *   requires:   none.
+ *   ensures:    returns KIRA_ZYGOTE_OK iff uid belongs to unprivileged app range [10000..19999].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 int kira_zygote_uid_validate_untrusted(uint32_t uid) {
     uint32_t user_id = uid / KIRA_ZYGOTE_PER_USER_RANGE;
     uint32_t local_uid = uid % KIRA_ZYGOTE_PER_USER_RANGE;
@@ -540,6 +661,13 @@ int kira_zygote_uid_validate_untrusted(uint32_t uid) {
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_format_uid_name
+ *   requires:   buf != NULL, buf_size > 0.
+ *   ensures:    formats canonical u<user>_a<app> or u<user>_i<iso> into buf without truncation.
+ *   terminates: O(1).
+ *   effects:    writes buf[0..buf_size).
+ */
 int kira_zygote_format_uid_name(uint32_t uid, char *buf, size_t buf_size) {
     if (buf == NULL || buf_size == 0U) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -571,6 +699,13 @@ int kira_zygote_format_uid_name(uint32_t uid, char *buf, size_t buf_size) {
     return written;
 }
 
+/*
+ * Contract: kira_zygote_uid_alloc_init
+ *   requires:   alloc != NULL, user_id <= KIRA_ZYGOTE_MAX_USER_ID.
+ *   ensures:    zeros *alloc and binds alloc->user_id = user_id.
+ *   terminates: O(1).
+ *   effects:    zeros *alloc.
+ */
 int kira_zygote_uid_alloc_init(kira_zygote_uid_allocator_t *alloc, uint32_t user_id) {
     if (alloc == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -583,6 +718,13 @@ int kira_zygote_uid_alloc_init(kira_zygote_uid_allocator_t *alloc, uint32_t user
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_uid_alloc
+ *   requires:   alloc != NULL, out_uid != NULL.
+ *   ensures:    allocates next free app UID in alloc->user_id bitmap or returns ERR_FULL.
+ *   terminates: O(KIRA_ZYGOTE_MAX_APP_ID + 1).
+ *   effects:    mutates *alloc and writes *out_uid.
+ */
 int kira_zygote_uid_alloc(kira_zygote_uid_allocator_t *alloc, uint32_t *out_uid) {
     if (alloc == NULL || out_uid == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -607,6 +749,13 @@ int kira_zygote_uid_alloc(kira_zygote_uid_allocator_t *alloc, uint32_t *out_uid)
     return KIRA_ZYGOTE_ERR_FULL;
 }
 
+/*
+ * Contract: kira_zygote_uid_reserve
+ *   requires:   alloc != NULL.
+ *   ensures:    marks uid reserved in alloc->bitmap iff untrusted, same user, and unallocated.
+ *   terminates: O(1).
+ *   effects:    mutates *alloc.
+ */
 int kira_zygote_uid_reserve(kira_zygote_uid_allocator_t *alloc, uint32_t uid) {
     if (alloc == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -634,6 +783,13 @@ int kira_zygote_uid_reserve(kira_zygote_uid_allocator_t *alloc, uint32_t uid) {
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_uid_free
+ *   requires:   alloc != NULL.
+ *   ensures:    clears uid bit in alloc->bitmap iff untrusted, same user, and allocated.
+ *   terminates: O(1).
+ *   effects:    mutates *alloc.
+ */
 int kira_zygote_uid_free(kira_zygote_uid_allocator_t *alloc, uint32_t uid) {
     if (alloc == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
@@ -666,6 +822,13 @@ int kira_zygote_uid_free(kira_zygote_uid_allocator_t *alloc, uint32_t uid) {
 
 /* ---- Linux capability drop & sandbox planner ---- */
 
+/*
+ * Contract: kira_zygote_is_group_allowed
+ *   requires:   none.
+ *   ensures:    denies all groups for isolated apps and privileged GIDs; allows safe app groups.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_is_group_allowed(uint32_t gid,
                                          uint32_t user_id,
                                          kira_zygote_proc_class_t proc_class) {
@@ -714,6 +877,13 @@ static bool kira_zygote_is_group_allowed(uint32_t gid,
     return false;
 }
 
+/*
+ * Contract: kira_zygote_group_present
+ *   requires:   groups != NULL when count > 0.
+ *   ensures:    returns true iff gid appears in groups[0..count).
+ *   terminates: O(count).
+ *   effects:    none (pure).
+ */
 static bool kira_zygote_group_present(const uint32_t *groups, size_t count, uint32_t gid) {
     for (size_t i = 0; i < count; ++i) {
         if (groups[i] == gid) {
@@ -723,6 +893,14 @@ static bool kira_zygote_group_present(const uint32_t *groups, size_t count, uint
     return false;
 }
 
+/*
+ * Contract: kira_zygote_plan_sandbox_policy
+ *   requires:   req != NULL, out_plan != NULL.
+ *   ensures:    drops all Linux capabilities for non-system_server apps, enforces no_new_privs
+ *               and seccomp, filters supplementary GIDs, and rejects '..' app_data_dir traversal.
+ *   terminates: O(min(req->group_count, KIRA_ZYGOTE_MAX_GROUPS)).
+ *   effects:    writes *out_plan only (0 B .bss).
+ */
 int kira_zygote_plan_sandbox_policy(const kira_zygote_spawn_req_t *req,
                                     bool allow_priv_app,
                                     kira_zygote_sandbox_plan_t *out_plan) {
@@ -918,11 +1096,26 @@ int kira_zygote_plan_sandbox_policy(const kira_zygote_spawn_req_t *req,
     return KIRA_ZYGOTE_OK;
 }
 
+/*
+ * Contract: kira_zygote_plan_sandbox
+ *   requires:   req != NULL, out_plan != NULL.
+ *   ensures:    delegates to kira_zygote_plan_sandbox_policy(req, false, out_plan).
+ *   terminates: O(min(req->group_count, KIRA_ZYGOTE_MAX_GROUPS)).
+ *   effects:    writes *out_plan only.
+ */
 int kira_zygote_plan_sandbox(const kira_zygote_spawn_req_t *req,
                              kira_zygote_sandbox_plan_t *out_plan) {
     return kira_zygote_plan_sandbox_policy(req, false, out_plan);
 }
 
+/*
+ * Contract: kira_zygote_plan_verify_unprivileged
+ *   requires:   none (NULL returns false).
+ *   ensures:    returns true iff plan is non-system_server, UID/GID >= 10000, no_new_privs &&
+ *               seccomp_enabled, and all Linux capability masks are zeroed.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_zygote_plan_verify_unprivileged(const kira_zygote_sandbox_plan_t *plan) {
     if (plan == NULL) {
         return false;
@@ -954,4 +1147,112 @@ bool kira_zygote_plan_verify_unprivileged(const kira_zygote_sandbox_plan_t *plan
         return false;
     }
     return true;
+}
+
+/*
+ * Contract: kira_zygote_score_spawn_anomaly_i8
+ *   requires:   none (NULL req fails closed with 127).
+ *   ensures:    returns 0-float INT8 anomaly score in [0, 127] evaluating privilege
+ *               escalation attempts, verifier disablement, debug flags, and mount scope.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t kira_zygote_score_spawn_anomaly_i8(const kira_zygote_spawn_req_t *req,
+                                                 bool allow_priv_app) {
+    if (req == NULL) {
+        return 127;
+    }
+
+    int32_t score = 0;
+    if (!req->is_system_server && req->has_requested_caps &&
+        (req->requested_cap_effective != 0U || req->requested_cap_permitted != 0U)) {
+        score += 48;
+    }
+    if (!allow_priv_app && kira_zygote_seinfo_has_token(req->seinfo, "privapp")) {
+        score += 48;
+    }
+    if ((req->runtime_flags & KIRA_ZYGOTE_RFLAG_DISABLE_VERIFIER) != 0U) {
+        score += 24;
+    }
+    if ((req->runtime_flags &
+         (KIRA_ZYGOTE_RFLAG_DEBUG_ENABLE_JDWP | KIRA_ZYGOTE_RFLAG_DEBUG_NATIVE_DEBUGGABLE)) != 0U) {
+        score += 16;
+    }
+    if (req->mount_external == KIRA_ZYGOTE_MOUNT_EXTERNAL_FULL) {
+        score += 16;
+    }
+    if (!req->is_system_server && (!req->has_uid || !req->has_gid)) {
+        score += 16;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_android_zygote_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff 0-float INT8 spawn anomaly guard and >4 MiB 2 MiB
+ *               MADV_HUGEPAGE arena spawn parsing checks pass.
+ *   terminates: O(1).
+ *   effects:    temporary hugepage arena freed before return (0 B .bss).
+ */
+int kira_android_zygote_selftest(void) {
+    if (kira_zygote_score_spawn_anomaly_i8(NULL, false) != 127) {
+        return -1;
+    }
+
+    /* Allocate > 4 MiB (6 MiB) 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) */
+    const size_t arena_bytes = (size_t)6U * 1024U * 1024U;
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc_tier(arena_bytes, KIRA_HUGE_TIER_2M, true, &arena)) {
+        return -2;
+    }
+    if (!kira_huge_truss_buf_valid(&arena, arena_bytes) ||
+        arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_huge_free(&arena);
+        return -3;
+    }
+
+    static const char clean_cmd[] =
+        "--setuid=10042\n"
+        "--setgid=10042\n"
+        "--nice-name=com.kira.app\n"
+        "--seinfo=default\n"
+        "android.app.ActivityThread\n";
+    size_t cmd_len = sizeof(clean_cmd) - 1U;
+    memcpy(arena.ptr, clean_cmd, cmd_len);
+
+    kira_zygote_spawn_req_t req;
+    if (kira_zygote_parse_spawn_args((const char *)arena.ptr, cmd_len, &req) != KIRA_ZYGOTE_OK) {
+        kira_huge_free(&arena);
+        return -4;
+    }
+    if (kira_zygote_score_spawn_anomaly_i8(&req, false) != 0) {
+        kira_huge_free(&arena);
+        return -5;
+    }
+
+    kira_zygote_sandbox_plan_t plan;
+    if (kira_zygote_plan_sandbox(&req, &plan) != KIRA_ZYGOTE_OK ||
+        !kira_zygote_plan_verify_unprivileged(&plan)) {
+        kira_huge_free(&arena);
+        return -6;
+    }
+
+    /* Hostile capability + privapp request must score >= 96 */
+    req.has_requested_caps = true;
+    req.requested_cap_effective = KIRA_ZYGOTE_CAP_CRITICAL_FORBIDDEN_MASK;
+    memcpy(req.seinfo, "privapp:targetSdkVersion=35", sizeof("privapp:targetSdkVersion=35"));
+    if (kira_zygote_score_spawn_anomaly_i8(&req, false) < 96) {
+        kira_huge_free(&arena);
+        return -7;
+    }
+
+    kira_huge_free(&arena);
+    return 0;
 }

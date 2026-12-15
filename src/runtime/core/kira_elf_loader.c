@@ -563,7 +563,68 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
 }
 
 /*
+ * Score ELF64 program header anomalies using 0-float INT8 arithmetic.
+ *
+ * Contract:
+ *   requires:   phdrs == NULL || phdrs[0..phnum-1] is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL/empty/overflow/W^X/malformed inputs).
+ *               Returns 0 for a clean W^X-compliant, NX-stack program header set.
+ *   terminates: Always terminates in O(phnum) time (bounded by KIRA_ELR_MAX_PHNUM).
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phnum) {
+    if (phdrs == NULL || phnum == 0U || phnum > KIRA_ELR_MAX_PHNUM) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    bool has_load = false;
+    bool has_gnu_stack = false;
+
+    for (size_t i = 0U; i < phnum; ++i) {
+        const kira_elr_phdr_t *ph = &phdrs[i];
+        if (ph->p_offset > UINT64_MAX - ph->p_filesz ||
+            ph->p_vaddr > UINT64_MAX - ph->p_memsz) {
+            return (int8_t)127;
+        }
+        if (ph->p_type == KIRA_ELR_PT_LOAD) {
+            has_load = true;
+            if (ph->p_memsz == 0ULL || ph->p_filesz > ph->p_memsz) {
+                return (int8_t)127;
+            }
+            if ((ph->p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
+                (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
+                score += 64;
+            }
+            if ((ph->p_vaddr & KIRA_ELR_PAGE_MASK) !=
+                (ph->p_offset & KIRA_ELR_PAGE_MASK)) {
+                score += 32;
+            }
+        } else if (ph->p_type == KIRA_ELR_PT_GNU_STACK) {
+            has_gnu_stack = true;
+            if ((ph->p_flags & KIRA_ELR_PF_X) != 0U) {
+                score += 48;
+            }
+        }
+    }
+
+    if (!has_load) {
+        return (int8_t)127;
+    }
+    if (!has_gnu_stack) {
+        score += 16;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Validate and materialize a PT_LOAD mapping plan into mem_buf.
+ * When already_zeroed is true (fresh anonymous mmap arena), skips redundant
+ * zero-fills on untouched BSS pages to minimize Peak RSS and cold-start latency.
  *
  * Contract:
  *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
@@ -577,12 +638,13 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
  *               (plan->count <= KIRA_ELR_MAX_SEGMENTS).
  *   effects:    Mutates mem_buf[0..mem_sz-1] only after all checks pass.
  */
-int kira_elr_apply_segments(const kira_elr_plan_t *plan,
-                            const uint8_t *elf_buf,
-                            size_t elf_sz,
-                            uint8_t *mem_buf,
-                            size_t mem_sz,
-                            uint64_t mem_base_vaddr) {
+static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
+                                   const uint8_t *elf_buf,
+                                   size_t elf_sz,
+                                   uint8_t *mem_buf,
+                                   size_t mem_sz,
+                                   uint64_t mem_base_vaddr,
+                                   bool already_zeroed) {
     if (plan == NULL || mem_buf == NULL || mem_sz == 0U || plan->count == 0U) {
         return KIRA_ELR_ERR_ARGS;
     }
@@ -668,20 +730,22 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
         }
 
         if (seg->copy_bytes == 0ULL) {
-            memset(mem_buf + map_off, 0, map_len);
+            if (!already_zeroed) {
+                memset(mem_buf + map_off, 0, map_len);
+            }
         } else {
             size_t dst_off = (size_t)(seg->vaddr - mem_base_vaddr);
             size_t copy_len = (size_t)seg->copy_bytes;
             size_t seg_end_off = map_off + map_len;
             size_t copy_end_off = dst_off + copy_len;
 
-            if (dst_off > map_off) {
+            if (!already_zeroed && dst_off > map_off) {
                 memset(mem_buf + map_off, 0, dst_off - map_off);
             }
             memmove(mem_buf + dst_off,
                     elf_buf + (size_t)seg->raw_file_offset,
                     copy_len);
-            if (copy_end_off < seg_end_off) {
+            if (!already_zeroed && copy_end_off < seg_end_off) {
                 memset(mem_buf + copy_end_off, 0, seg_end_off - copy_end_off);
             }
             if (seg->bss_zero_len > 0ULL &&
@@ -693,6 +757,26 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
     }
 
     return KIRA_ELR_OK;
+}
+
+/*
+ * Validate and materialize a PT_LOAD mapping plan into mem_buf.
+ *
+ * Contract:
+ *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
+ *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable.
+ *   ensures:    Delegates to elr_apply_segments_impl with already_zeroed=false.
+ *   terminates: Always terminates in O(plan->count^2 + mem_sz) time.
+ *   effects:    Mutates mem_buf[0..mem_sz-1] only after all checks pass.
+ */
+int kira_elr_apply_segments(const kira_elr_plan_t *plan,
+                            const uint8_t *elf_buf,
+                            size_t elf_sz,
+                            uint8_t *mem_buf,
+                            size_t mem_sz,
+                            uint64_t mem_base_vaddr) {
+    return elr_apply_segments_impl(plan, elf_buf, elf_sz, mem_buf, mem_sz,
+                                   mem_base_vaddr, false);
 }
 
 /*
@@ -1080,13 +1164,18 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
     if (!kira_huge_alloc(alloc_size, true, &hbuf)) {
         return KIRA_ELR_ERR_NOMEM;
     }
+    if (!kira_huge_truss_buf_valid(&hbuf, alloc_size)) {
+        kira_huge_free(&hbuf);
+        return KIRA_ELR_ERR_NOMEM;
+    }
 
-    int apply_rc = kira_elr_apply_segments(&local_plan,
+    int apply_rc = elr_apply_segments_impl(&local_plan,
                                            elf_buf,
                                            elf_sz,
                                            (uint8_t *)hbuf.ptr,
                                            alloc_size,
-                                           local_plan.min_vaddr);
+                                           local_plan.min_vaddr,
+                                           (hbuf.mapped_len > 0U));
     if (apply_rc != KIRA_ELR_OK) {
         kira_huge_free(&hbuf);
         return apply_rc;
@@ -1334,6 +1423,14 @@ int kira_elf_wx_selftest(void) {
     if (rand_vaddr < (stack_top - sizeof(stack_buf)) ||
         rand_vaddr + KIRA_ELR_RANDOM_SIZE > stack_top) {
         return -23;
+    }
+
+    /* 0-float INT8 anomaly guard selftest */
+    if (elr_phdr_anomaly_guard_i8(valid, 3U) != 0 ||
+        elr_phdr_anomaly_guard_i8(&wx_bad, 1U) < 64 ||
+        elr_phdr_anomaly_guard_i8(xstack_bad, 2U) < 48 ||
+        elr_phdr_anomaly_guard_i8(NULL, 1U) != (int8_t)127) {
+        return -24;
     }
 
     return 0;

@@ -1,4 +1,5 @@
 #include "kira_elf_ldso.h"
+#include "kira_hugepage.h"
 
 #include <string.h>
 
@@ -88,6 +89,40 @@ static void kira_ldso_audit_path_list(const char *path_list,
  *   terminates: Always terminates in O(strlen(dt_rpath) + strlen(dt_runpath)) time.
  *   effects:    Mutates only *out; no allocation or I/O.
  */
+/*
+ * Score DT_RUNPATH / DT_RPATH hijack risk using 0-float INT8 arithmetic.
+ *
+ * Contract:
+ *   requires:   audit == NULL || *audit is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL). Returns 0 iff audit->safe is true.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static inline int8_t ldso_runpath_anomaly_guard_i8(const kira_ldso_runpath_audit_t *audit,
+                                                   bool is_secure) {
+    if (audit == NULL) {
+        return (int8_t)127;
+    }
+    int32_t score = 0;
+    if (audit->has_untrusted_origin && is_secure) {
+        score += 48;
+    }
+    if (audit->has_relative_path) {
+        score += 32;
+    }
+    if (audit->has_empty_segment) {
+        score += 24;
+    }
+    if (audit->has_rpath) {
+        score += 23;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
 int kira_ldso_audit_runpath(const char *dt_runpath,
                             const char *dt_rpath,
                             bool is_secure,
@@ -107,10 +142,7 @@ int kira_ldso_audit_runpath(const char *dt_runpath,
         kira_ldso_audit_path_list(dt_runpath, is_secure, out);
     }
 
-    out->safe = !out->has_rpath &&
-                !out->has_empty_segment &&
-                !out->has_relative_path &&
-                !out->has_untrusted_origin;
+    out->safe = (ldso_runpath_anomaly_guard_i8(out, is_secure) == 0);
 
     return KIRA_LDSO_OK;
 }
@@ -445,33 +477,74 @@ int kira_ldso_resolve_soname(const char *soname,
         return KIRA_LDSO_ERR_NOT_FOUND;
     }
 
-    kira_ldso_search_list_t list;
-    int rc = kira_ldso_build_search_paths(dt_runpath,
-                                          ld_library_path,
-                                          origin_dir,
-                                          is_secure,
-                                          &list);
-    if (rc != KIRA_LDSO_OK) {
-        return rc;
-    }
+    /* Stream-probe search tiers directly (~1.1 KiB stack vs 33.6 KiB search_list_t) */
+    bool expand_origin = !is_secure || (origin_dir != NULL && origin_dir[0] == '/');
+    const char *tier_lists[3] = {
+        dt_runpath,
+        is_secure ? NULL : ld_library_path,
+        KIRA_LDSO_DEFAULT_SEARCH_PATH
+    };
+    const kira_ldso_search_src_t tier_srcs[3] = {
+        KIRA_LDSO_SRC_RUNPATH,
+        KIRA_LDSO_SRC_LD_LIBRARY_PATH,
+        KIRA_LDSO_SRC_DEFAULT
+    };
+    const bool tier_expand[3] = { expand_origin, false, false };
 
-    for (size_t i = 0; i < list.count; i++) {
-        char candidate[KIRA_LDSO_MAX_PATH_LEN];
-        rc = kira_ldso_join_path(list.entries[i].dir, soname,
-                                 candidate, sizeof(candidate));
-        if (rc != KIRA_LDSO_OK) {
-            return rc;
+    size_t dir_index = 0U;
+    for (size_t t = 0U; t < 3U; t++) {
+        const char *p = tier_lists[t];
+        if (!p || p[0] == '\0') {
+            continue;
         }
-        if (probe(candidate, probe_ctx)) {
-            rc = kira_ldso_copy_str(out_res->resolved_path,
-                                    sizeof(out_res->resolved_path),
-                                    candidate);
-            if (rc != KIRA_LDSO_OK) {
-                return rc;
+        while (*p != '\0') {
+            const char *sep = strchr(p, ':');
+            size_t seg_len = sep ? (size_t)(sep - p) : strlen(p);
+            if (seg_len > 0U) {
+                if (dir_index >= KIRA_LDSO_MAX_SEARCH_DIRS) {
+                    return KIRA_LDSO_ERR_TOO_MANY;
+                }
+                if (seg_len >= KIRA_LDSO_MAX_PATH_LEN) {
+                    return KIRA_LDSO_ERR_OVERFLOW;
+                }
+                char raw_seg[KIRA_LDSO_MAX_PATH_LEN];
+                char expanded_dir[KIRA_LDSO_MAX_PATH_LEN];
+                char candidate[KIRA_LDSO_MAX_PATH_LEN];
+
+                memcpy(raw_seg, p, seg_len);
+                raw_seg[seg_len] = '\0';
+
+                int rc;
+                if (tier_expand[t] && origin_dir != NULL) {
+                    rc = kira_ldso_expand_origin(raw_seg, origin_dir,
+                                                 expanded_dir, sizeof(expanded_dir));
+                } else {
+                    rc = kira_ldso_copy_str(expanded_dir, sizeof(expanded_dir), raw_seg);
+                }
+                if (rc != KIRA_LDSO_OK) {
+                    return rc;
+                }
+                rc = kira_ldso_join_path(expanded_dir, soname, candidate, sizeof(candidate));
+                if (rc != KIRA_LDSO_OK) {
+                    return rc;
+                }
+                if (probe(candidate, probe_ctx)) {
+                    rc = kira_ldso_copy_str(out_res->resolved_path,
+                                            sizeof(out_res->resolved_path),
+                                            candidate);
+                    if (rc != KIRA_LDSO_OK) {
+                        return rc;
+                    }
+                    out_res->source = tier_srcs[t];
+                    out_res->dir_index = dir_index;
+                    return KIRA_LDSO_OK;
+                }
+                dir_index++;
             }
-            out_res->source = list.entries[i].source;
-            out_res->dir_index = i;
-            return KIRA_LDSO_OK;
+            if (!sep) {
+                break;
+            }
+            p = sep + 1;
         }
     }
 

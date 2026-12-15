@@ -12,6 +12,13 @@
  * Internal pure C11 helpers (0 B data, 0 B BSS, zero heap)
  * -------------------------------------------------------------------------- */
 
+/*
+ * Truss contract:
+ *   requires:   prefix != NULL, target != NULL.
+ *   ensures:    returns true iff target is equal to prefix or a strict path descendant.
+ *   terminates: always (O(prefix_len)).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_is_ancestor(const char *prefix, size_t prefix_len,
                                  const char *target, size_t target_len) {
     if (prefix_len == 1U && prefix[0] == '/') {
@@ -23,18 +30,39 @@ static bool kira_acl_is_ancestor(const char *prefix, size_t prefix_len,
     return (target_len == prefix_len) || (target[prefix_len] == '/');
 }
 
+/*
+ * Truss contract:
+ *   requires:   true.
+ *   ensures:    converts ASCII 'A'..'Z' to 'a'..'z'; leaves all other bytes unchanged.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline unsigned char kira_acl_ascii_tolower(unsigned char c) {
     return (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
                ? (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'))
                : c;
 }
 
+/*
+ * Truss contract:
+ *   requires:   true.
+ *   ensures:    returns true iff c is ASCII alphanumeric.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static inline bool kira_acl_ascii_isalnum(unsigned char c) {
     return (c >= (unsigned char)'0' && c <= (unsigned char)'9') ||
            (c >= (unsigned char)'A' && c <= (unsigned char)'Z') ||
            (c >= (unsigned char)'a' && c <= (unsigned char)'z');
 }
 
+/*
+ * Truss contract:
+ *   requires:   (nlen == 0) || (haystack != NULL && needle != NULL).
+ *   ensures:    returns true iff needle[0..nlen) occurs case-insensitively in haystack[0..hlen).
+ *   terminates: always (bounded by (hlen - nlen + 1) * nlen).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_contains_ci_n(const char *haystack, size_t hlen,
                                    const char *needle, size_t nlen) {
     if (nlen == 0U) {
@@ -58,6 +86,14 @@ static bool kira_acl_contains_ci_n(const char *haystack, size_t hlen,
     return false;
 }
 
+/*
+ * Truss contract:
+ *   requires:   dom == NULL or readable for len bytes.
+ *   ensures:    returns true iff dom is a valid non-empty reverse-DNS domain < KIRA_ACL_MAX_DOMAIN_LEN
+ *               with no leading/trailing/consecutive dots.
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_domain_valid(const char *dom, size_t len) {
     if (dom == NULL || len == 0U || len >= KIRA_ACL_MAX_DOMAIN_LEN ||
         dom[0] == '.' || dom[len - 1U] == '.') {
@@ -75,54 +111,77 @@ static bool kira_acl_domain_valid(const char *dom, size_t len) {
     return true;
 }
 
+typedef struct {
+    char    str[36];
+    uint8_t len;
+} kira_acl_lit_t;
+
 /*
  * Hardcoded Landlock ABI 6 pathname AF_UNIX residual denylist.
- * Stored as double-NUL-terminated flat strings in .rodata (0 B .data, 0 B .bss).
+ * Pre-sized .rodata entries avoid repeated runtime strlen() calls (0 B .bss).
  */
-static const char KIRA_ACL_RESIDUAL_EXACT[] =
-    "/var/run/docker.sock\0"
-    "/run/docker.sock\0"
-    "/var/run/containerd/containerd.sock\0"
-    "/run/containerd/containerd.sock\0"
-    "/var/run/podman/podman.sock\0"
-    "/run/podman/podman.sock\0"
-    "/run/systemd/private\0"
-    "/var/run/systemd/private\0"
-    "/run/dbus/system_bus_socket\0"
-    "/var/run/dbus/system_bus_socket\0"
-    "/run/libvirt/libvirt-sock\0"
-    "/run/libvirt/libvirt-sock\0";
+static const kira_acl_lit_t KIRA_ACL_RESIDUAL_EXACT[] = {
+    { "/var/run/docker.sock",               20U },
+    { "/run/docker.sock",                   16U },
+    { "/var/run/containerd/containerd.sock",35U },
+    { "/run/containerd/containerd.sock",    31U },
+    { "/var/run/podman/podman.sock",        27U },
+    { "/run/podman/podman.sock",            23U },
+    { "/run/systemd/private",               20U },
+    { "/var/run/systemd/private",           24U },
+    { "/run/dbus/system_bus_socket",        27U },
+    { "/var/run/dbus/system_bus_socket",    31U },
+    { "/run/libvirt/libvirt-sock",          25U },
+    { "/var/run/libvirt/libvirt-sock",      29U }
+};
 
-static const char KIRA_ACL_RESIDUAL_SUBSTR[] =
-    "ssh-agent\0"
-    "ssh_agent\0"
-    "openssh_agent\0"
-    "/keyring/ssh\0"
-    "/gcr/ssh\0"
-    "gpg-agent\0"
-    "s.gpg-agent\0";
+static const kira_acl_lit_t KIRA_ACL_RESIDUAL_SUBSTR[] = {
+    { "ssh-agent",     9U },
+    { "ssh_agent",     9U },
+    { "openssh_agent",13U },
+    { "/keyring/ssh", 12U },
+    { "/gcr/ssh",      8U },
+    { "gpg-agent",     9U },
+    { "s.gpg-agent",  11U }
+};
 
+/*
+ * Truss contract:
+ *   requires:   norm != NULL for norm_len bytes.
+ *   ensures:    returns true iff norm matches any hardcoded Landlock ABI 6 residual socket path/pattern.
+ *   terminates: always (fixed finite table scan).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_is_residual_denied_sock(const char *norm, size_t norm_len) {
-    for (const char *p = KIRA_ACL_RESIDUAL_EXACT; *p != '\0'; ) {
-        size_t plen = strlen(p);
-        if (kira_acl_is_ancestor(p, plen, norm, norm_len)) {
+    const size_t exact_n = sizeof(KIRA_ACL_RESIDUAL_EXACT) / sizeof(KIRA_ACL_RESIDUAL_EXACT[0]);
+    for (size_t i = 0U; i < exact_n; ++i) {
+        if (kira_acl_is_ancestor(KIRA_ACL_RESIDUAL_EXACT[i].str,
+                                 (size_t)KIRA_ACL_RESIDUAL_EXACT[i].len,
+                                 norm, norm_len)) {
             return true;
         }
-        p += plen + 1U;
     }
-    for (const char *p = KIRA_ACL_RESIDUAL_SUBSTR; *p != '\0'; ) {
-        size_t plen = strlen(p);
-        if (kira_acl_contains_ci_n(norm, norm_len, p, plen)) {
+    const size_t sub_n = sizeof(KIRA_ACL_RESIDUAL_SUBSTR) / sizeof(KIRA_ACL_RESIDUAL_SUBSTR[0]);
+    for (size_t i = 0U; i < sub_n; ++i) {
+        if (kira_acl_contains_ci_n(norm, norm_len,
+                                   KIRA_ACL_RESIDUAL_SUBSTR[i].str,
+                                   (size_t)KIRA_ACL_RESIDUAL_SUBSTR[i].len)) {
             return true;
         }
-        p += plen + 1U;
     }
     /* OpenSSH temp agent pattern: /tmp/ssh-XXXXXX/agent.<pid> */
     return kira_acl_contains_ci_n(norm, norm_len, "/ssh-", 5U) &&
            kira_acl_contains_ci_n(norm, norm_len, "/agent.", 7U);
 }
 
-/* Walk every path prefix component with lstat() to detect symlinks. */
+/*
+ * Truss contract:
+ *   requires:   norm != NULL, norm_len > 0 && norm_len < KIRA_ACL_MAX_PATH_LEN.
+ *   ensures:    walks every path prefix component with lstat(); returns true if any component
+ *               is a symlink or fails with an unexpected error (fail-closed).
+ *   terminates: always (bounded by norm_len < KIRA_ACL_MAX_PATH_LEN).
+ *   effects:    read-only lstat() syscalls.
+ */
 static bool kira_acl_path_has_symlink(const char *norm, size_t norm_len) {
     char probe[KIRA_ACL_MAX_PATH_LEN];
     if (norm_len == 0U || norm_len >= sizeof(probe)) {
@@ -152,15 +211,36 @@ static bool kira_acl_path_has_symlink(const char *norm, size_t norm_len) {
     return false;
 }
 
+/*
+ * Truss contract:
+ *   requires:   true.
+ *   ensures:    returns true iff mask != 0 and (mask & ~KIRA_ACL_CAP_ALL) == 0.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_cap_mask_valid(uint32_t mask) {
     return mask != 0U && (mask & ~KIRA_ACL_CAP_ALL) == 0U;
 }
 
+/*
+ * Truss contract:
+ *   requires:   true.
+ *   ensures:    returns true iff effect is DENY or ALLOW.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_effect_valid(uint8_t effect) {
     return effect == (uint8_t)KIRA_ACL_EFFECT_DENY ||
            effect == (uint8_t)KIRA_ACL_EFFECT_ALLOW;
 }
 
+/*
+ * Truss contract:
+ *   requires:   true.
+ *   ensures:    returns true iff match_kind is ANY, PRINCIPAL, or GROUP.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static bool kira_acl_match_kind_valid(uint8_t match_kind) {
     return match_kind == (uint8_t)KIRA_ACL_MATCH_ANY ||
            match_kind == (uint8_t)KIRA_ACL_MATCH_PRINCIPAL ||
@@ -168,7 +248,46 @@ static bool kira_acl_match_kind_valid(uint8_t match_kind) {
 }
 
 /*
- * Contract: kira_acl_token_matches_ace
+ * Truss contract (0-float INT8 ACL anomaly scorer):
+ *   requires:   true.
+ *   ensures:    returns deterministic INT8 anomaly score in [0, 127]; 0 on ALLOW with 0 prior denies.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t kira_acl_score_anomaly_i8(kira_acl_decision_t dec, uint32_t prior_denies) {
+    uint32_t base = 0U;
+    switch (dec) {
+    case KIRA_ACL_DECISION_ALLOW:
+        base = 0U;
+        break;
+    case KIRA_ACL_DECISION_DENY_DEFAULT:
+        base = 16U;
+        break;
+    case KIRA_ACL_DECISION_DENY_EXPLICIT:
+    case KIRA_ACL_DECISION_DENY_RESTRICTED:
+        base = 32U;
+        break;
+    case KIRA_ACL_DECISION_DENY_SYMLINK:
+    case KIRA_ACL_DECISION_DENY_TRAVERSAL:
+        base = 64U;
+        break;
+    case KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK:
+    case KIRA_ACL_DECISION_DENY_PREF_DOMAIN:
+    case KIRA_ACL_DECISION_DENY_INVALID:
+    default:
+        base = 80U;
+        break;
+    }
+    uint32_t hist = (prior_denies > 8U ? 8U : prior_denies) * 8U;
+    uint32_t total = base + hist;
+    if (total > 127U) {
+        total = 127U;
+    }
+    return (int8_t)total;
+}
+
+/*
+ * Truss contract: kira_acl_token_matches_ace
  *   requires:   tok != NULL && ace != NULL
  *               tok->group_count <= KIRA_ACL_MAX_GROUPS
  *               ace->match_kind in {KIRA_ACL_MATCH_ANY, KIRA_ACL_MATCH_PRINCIPAL, KIRA_ACL_MATCH_GROUP}
@@ -204,7 +323,7 @@ static bool kira_acl_token_matches_ace(const kira_acl_token_t *tok,
  * -------------------------------------------------------------------------- */
 
 /*
- * Contract: kira_acl_token_init
+ * Truss contract: kira_acl_token_init
  *   requires:   tok == NULL or writable kira_acl_token_t.
  *   ensures:    zero-initializes *tok, sets principal_id, masks restricted_mask, and copies valid app_domain.
  *   terminates: always (O(strlen(app_domain))).
@@ -229,7 +348,7 @@ void kira_acl_token_init(kira_acl_token_t *tok,
 }
 
 /*
- * Contract: kira_acl_token_add_group
+ * Truss contract: kira_acl_token_add_group
  *   requires:   tok != NULL && tok->group_count <= KIRA_ACL_MAX_GROUPS.
  *   ensures:    adds group_id if not already present and capacity remains; returns OK, ERR_FULL, or ERR_ARGS.
  *   terminates: always (bounded by KIRA_ACL_MAX_GROUPS).
@@ -252,7 +371,7 @@ kira_acl_err_t kira_acl_token_add_group(kira_acl_token_t *tok, uint32_t group_id
 }
 
 /*
- * Contract: kira_acl_init
+ * Truss contract: kira_acl_init
  *   requires:   acl == NULL or writable kira_acl_t.
  *   ensures:    zero-initializes *acl with KIRA_ACL_DENY_FIRST enforced.
  *   terminates: always (O(1)).
@@ -267,7 +386,7 @@ void kira_acl_init(kira_acl_t *acl, uint32_t flags) {
 }
 
 /*
- * Contract: kira_acl_add_ace
+ * Truss contract: kira_acl_add_ace
  *   requires:   acl != NULL, valid effect, match_kind, and non-zero cap_mask <= KIRA_ACL_CAP_ALL.
  *   ensures:    appends ACE if ace_count < KIRA_ACL_MAX_ACES; returns OK, ERR_FULL, or ERR_ARGS.
  *   terminates: always (O(1)).
@@ -300,19 +419,14 @@ kira_acl_err_t kira_acl_add_ace(kira_acl_t *acl,
  * -------------------------------------------------------------------------- */
 
 /*
- * Contract: kira_acl_evaluate
+ * Truss contract: kira_acl_evaluate
  *   requires:   acl != NULL && tok != NULL
  *               acl->ace_count <= KIRA_ACL_MAX_ACES
  *               tok->group_count <= KIRA_ACL_MAX_GROUPS
  *               desired_mask != 0U && (desired_mask & ~KIRA_ACL_CAP_ALL) == 0U
- *               for all i < acl->ace_count: valid effect, match_kind, and non-zero cap_mask <= KIRA_ACL_CAP_ALL
  *   ensures:    out_granted != NULL ==> *out_granted == 0U on DENY_INVALID / DENY_RESTRICTED / DENY_EXPLICIT,
- *                 and *out_granted == (allowed & ~denied & tok->restricted_mask & KIRA_ACL_CAP_ALL) otherwise
- *               returns KIRA_ACL_DECISION_DENY_INVALID on any NULL or malformed ACL/token/mask/ACE
- *               returns KIRA_ACL_DECISION_DENY_RESTRICTED iff desired_mask is not a subset of (tok->restricted_mask & KIRA_ACL_CAP_ALL)
- *               returns KIRA_ACL_DECISION_DENY_EXPLICIT iff any matching DENY ACE overlaps desired_mask
- *               returns KIRA_ACL_DECISION_ALLOW iff all bits of desired_mask are granted and none are denied or restricted
- *               returns KIRA_ACL_DECISION_DENY_DEFAULT otherwise
+ *                 and *out_granted == (allowed & ~denied & tok->restricted_mask & KIRA_ACL_CAP_ALL) otherwise;
+ *               returns DENY_INVALID, DENY_RESTRICTED, DENY_EXPLICIT, ALLOW, or DENY_DEFAULT.
  *   terminates: always (bounded by KIRA_ACL_MAX_ACES * KIRA_ACL_MAX_GROUPS)
  *   effects:    writes *out_granted if non-NULL; no heap allocations, no global state mutation
  */
@@ -332,6 +446,9 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
     uint32_t subject_ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
     if ((desired_mask & ~subject_ceiling) != 0U) {
         return KIRA_ACL_DECISION_DENY_RESTRICTED;
+    }
+    if (acl->ace_count == 0U) {
+        return KIRA_ACL_DECISION_DENY_DEFAULT;
     }
 
     uint32_t denied = 0U;
@@ -376,7 +493,7 @@ kira_acl_decision_t kira_acl_evaluate(const kira_acl_t *acl,
  * -------------------------------------------------------------------------- */
 
 /*
- * Contract: kira_acl_normalize_path
+ * Truss contract: kira_acl_normalize_path
  *   requires:   raw_path != NULL, out_buf != NULL, out_cap >= 2.
  *   ensures:    normalizes absolute raw_path into out_buf, rejecting relative paths, control chars,
  *               '..', and overflow; writes *out_len if non-NULL.
@@ -445,7 +562,7 @@ kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
  * -------------------------------------------------------------------------- */
 
 /*
- * Contract: kira_acl_unix_gate_init
+ * Truss contract: kira_acl_unix_gate_init
  *   requires:   gate == NULL or writable kira_acl_unix_gate_t.
  *   ensures:    zero-initializes *gate with gate_flags and KIRA_ACL_DENY_FIRST inner ACL.
  *   terminates: always (O(1)).
@@ -461,7 +578,7 @@ void kira_acl_unix_gate_init(kira_acl_unix_gate_t *gate, uint32_t gate_flags) {
 }
 
 /*
- * Contract: kira_acl_unix_gate_add_rule
+ * Truss contract: kira_acl_unix_gate_add_rule
  *   requires:   gate != NULL, path_prefix != NULL, valid cap_mask and effect.
  *   ensures:    normalizes path_prefix and appends socket rule if < KIRA_ACL_MAX_SOCK_RULES; returns OK or error.
  *   terminates: always (O(strlen(path_prefix))).
@@ -494,6 +611,14 @@ kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
     return KIRA_ACL_OK;
 }
 
+/*
+ * Truss contract:
+ *   requires:   tok != NULL, norm != NULL for norm_len bytes.
+ *   ensures:    rejects /cfprefsd and cross-app /run/kira/prefs/<domain>.sock accesses;
+ *               returns ALLOW iff preference socket path matches tok->app_domain or is non-pref.
+ *   terminates: always (O(norm_len)).
+ *   effects:    none (pure).
+ */
 static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_t *tok,
                                                            const char *norm,
                                                            size_t norm_len) {
@@ -501,10 +626,13 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
         return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
     }
 
-    static const char PREF_DIRS[] = "/run/kira/prefs/\0/var/run/kira/prefs/\0";
-    for (const char *dir = PREF_DIRS; *dir != '\0'; ) {
-        size_t dlen = strlen(dir);
-        if (norm_len > dlen && memcmp(norm, dir, dlen) == 0) {
+    static const kira_acl_lit_t PREF_DIRS[] = {
+        { "/run/kira/prefs/",     16U },
+        { "/var/run/kira/prefs/", 20U }
+    };
+    for (size_t i = 0U; i < 2U; ++i) {
+        size_t dlen = (size_t)PREF_DIRS[i].len;
+        if (norm_len > dlen && memcmp(norm, PREF_DIRS[i].str, dlen) == 0) {
             const char *rest = norm + dlen;
             size_t rlen = norm_len - dlen;
             if (memchr(rest, '/', rlen) != NULL || rlen <= 5U ||
@@ -520,13 +648,12 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
             }
             return KIRA_ACL_DECISION_ALLOW;
         }
-        dir += dlen + 1U;
     }
     return KIRA_ACL_DECISION_ALLOW;
 }
 
 /*
- * Contract: kira_acl_check_unix_socket
+ * Truss contract: kira_acl_check_unix_socket
  *   requires:   gate != NULL && tok != NULL && sock_path != NULL
  *               gate->sock_rule_count <= KIRA_ACL_MAX_SOCK_RULES
  *               desired_cap != 0U && (desired_cap & ~(KIRA_ACL_CAP_UNIX_CONNECT | KIRA_ACL_CAP_UNIX_BIND)) == 0U
@@ -557,12 +684,10 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
         return KIRA_ACL_DECISION_DENY_INVALID;
     }
 
-    /* 1. Hardcoded Landlock ABI 6 pathname AF_UNIX residual denylist */
     if (kira_acl_is_residual_denied_sock(norm, norm_len)) {
         return KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK;
     }
 
-    /* 2. Cross-app preference socket isolation */
     if ((gate->gate_flags & KIRA_ACL_GATE_STRICT_PREF) != 0U) {
         kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(tok, norm, norm_len);
         if (pref_dec != KIRA_ACL_DECISION_ALLOW) {
@@ -570,19 +695,16 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
         }
     }
 
-    /* 3. Symlink rejection across all path prefix components */
     if ((gate->gate_flags & KIRA_ACL_GATE_NO_SYMLINKS) != 0U &&
         kira_acl_path_has_symlink(norm, norm_len)) {
         return KIRA_ACL_DECISION_DENY_SYMLINK;
     }
 
-    /* 4. Capability bitmask ACL check (deny-first) */
     kira_acl_decision_t cap_dec = kira_acl_evaluate(&gate->acl, tok, desired_cap, NULL);
     if (cap_dec != KIRA_ACL_DECISION_ALLOW) {
         return cap_dec;
     }
 
-    /* 5. Socket path rules evaluation (deny-first, default-deny) */
     uint32_t path_denied = 0U;
     uint32_t path_allowed = 0U;
     for (uint8_t i = 0U; i < gate->sock_rule_count; ++i) {
@@ -615,7 +737,7 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
 }
 
 /*
- * Contract: kira_acl_check_pref_domain
+ * Truss contract: kira_acl_check_pref_domain
  *   requires:   acl != NULL && tok != NULL && target_domain != NULL
  *               desired_cap != 0U && (desired_cap & ~(KIRA_ACL_CAP_PREF_READ | KIRA_ACL_CAP_PREF_WRITE)) == 0U
  *   ensures:    returns DENY_INVALID on invalid args, cap mask, or domain syntax;
@@ -640,9 +762,10 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
 }
 
 /*
- * Contract: kira_fast_acl_selftest
+ * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
- *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain, and bitmask checks pass.
+ *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain,
+ *               bitmask, and 0-float INT8 anomaly scorer checks pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    none outside stack frame.
  */
@@ -678,6 +801,11 @@ int kira_fast_acl_selftest(void) {
     if (kira_acl_evaluate(&gate.acl, &tok, (1U << 31), &granted) != KIRA_ACL_DECISION_DENY_INVALID ||
         granted != 0U) {
         return -3;
+    }
+
+    if (kira_acl_score_anomaly_i8(KIRA_ACL_DECISION_ALLOW, 0U) != 0 ||
+        kira_acl_score_anomaly_i8(KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK, 8U) != 127) {
+        return -4;
     }
     return 0;
 }

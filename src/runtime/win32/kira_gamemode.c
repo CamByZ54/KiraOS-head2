@@ -10,10 +10,12 @@
 #endif
 
 #include "kira_gamemode.h"
+#include "kira_hugepage.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -1039,17 +1041,18 @@ static int kira_gm_pidfd_open(pid_t pid) {
 }
 
 /*
- * Contract: kira_gm_write_sysfs_file
- *   requires:   path != NULL, data != NULL, len > 0.
- *   ensures:    writes len bytes to regular file at path without following symlinks; records errno on failure.
+ * Contract: kira_gm_write_sysfs_file_at
+ *   requires:   dir_fd >= 0, name != NULL, data != NULL, len > 0.
+ *   ensures:    writes len bytes to regular file at dir_fd/name via openat(O_NOFOLLOW); records errno on failure.
  *   terminates: bounded by len bytes (retries only on EINTR).
  *   effects:    mutates target sysfs/cgroup file on success; mutates *out_errno if non-NULL.
  */
-static bool kira_gm_write_sysfs_file(const char *path,
-                                     const char *data,
-                                     size_t len,
-                                     int *out_errno) {
-    if (path == NULL || data == NULL || len == 0u) {
+static bool kira_gm_write_sysfs_file_at(int dir_fd,
+                                        const char *name,
+                                        const char *data,
+                                        size_t len,
+                                        int *out_errno) {
+    if (dir_fd < 0 || name == NULL || name[0] == '\0' || data == NULL || len == 0u) {
         if (out_errno != NULL) {
             *out_errno = EINVAL;
         }
@@ -1058,7 +1061,7 @@ static bool kira_gm_write_sysfs_file(const char *path,
 
     int fd;
     do {
-        fd = open(path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        fd = openat(dir_fd, name, O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
 
     if (fd < 0) {
@@ -1227,14 +1230,28 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
         weight = KIRA_GM_CGROUP_WEIGHT_MAX;
     }
 
-    char cg_path[320];
+    char cg_dir[320];
+    int n_dir = snprintf(cg_dir, sizeof(cg_dir), "/sys/fs/cgroup%s", sub);
+    if (n_dir <= 0 || (size_t)n_dir >= sizeof(cg_dir)) {
+        rep->fallback_unprivileged = true;
+        return;
+    }
+
+    int cg_dir_fd;
+    do {
+        cg_dir_fd = open(cg_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (cg_dir_fd < 0 && errno == EINTR);
+    if (cg_dir_fd < 0) {
+        rep->fallback_unprivileged = true;
+        rep->last_errno = errno;
+        return;
+    }
+
     char val_buf[32];
-    int n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.weight", sub);
     int n_val = snprintf(val_buf, sizeof(val_buf), "%u\n", (unsigned int)weight);
-    if (n_path > 0 && (size_t)n_path < sizeof(cg_path) &&
-        n_val > 0 && (size_t)n_val < sizeof(val_buf)) {
+    if (n_val > 0 && (size_t)n_val < sizeof(val_buf)) {
         int err = 0;
-        if (kira_gm_write_sysfs_file(cg_path, val_buf, (size_t)n_val, &err)) {
+        if (kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.weight", val_buf, (size_t)n_val, &err)) {
             rep->cgroup_weight_applied = true;
         } else {
             rep->fallback_unprivileged = true;
@@ -1250,18 +1267,10 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
         kira_gm_format_uclamp_pct(uclamp_min, umin_buf, sizeof(umin_buf)) == KIRA_GM_OK) {
         int err_max = 0;
         int err_min = 0;
-        bool ok_max = false;
-        bool ok_min = false;
-
-        n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.uclamp.max", sub);
-        if (n_path > 0 && (size_t)n_path < sizeof(cg_path)) {
-            ok_max = kira_gm_write_sysfs_file(cg_path, umax_buf, strlen(umax_buf), &err_max);
-        }
-
-        n_path = snprintf(cg_path, sizeof(cg_path), "/sys/fs/cgroup%s/cpu.uclamp.min", sub);
-        if (n_path > 0 && (size_t)n_path < sizeof(cg_path)) {
-            ok_min = kira_gm_write_sysfs_file(cg_path, umin_buf, strlen(umin_buf), &err_min);
-        }
+        bool ok_max = kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.uclamp.max",
+                                                  umax_buf, strlen(umax_buf), &err_max);
+        bool ok_min = kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.uclamp.min",
+                                                  umin_buf, strlen(umin_buf), &err_min);
 
         if (ok_max && ok_min) {
             rep->uclamp_applied = true;
@@ -1274,6 +1283,8 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
             }
         }
     }
+
+    close(cg_dir_fd);
 }
 
 /*
@@ -1660,6 +1671,97 @@ int kira_gm_apply_uclamp(pid_t pid, uint32_t uclamp_min, uint32_t uclamp_max) {
 #endif
 }
 
+
+/*
+ * Contract: kira_gm_thermal_headroom_i8
+ *   requires:   none.
+ *   ensures:    computes 0-float INT8 Q7 thermal pressure score in [0, 127]
+ *               (0 = cool, >= 64 = throttle, 127 = cutoff/invalid sensor).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+int8_t kira_gm_thermal_headroom_i8(int32_t temp_mc,
+                                   bool on_battery,
+                                   uint32_t active_clients) {
+    if (temp_mc < KIRA_GM_TEMP_MIN_MC || temp_mc > KIRA_GM_TEMP_MAX_MC ||
+        temp_mc >= KIRA_GAMEMODE_THERMAL_CUTOFF_MC) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    if (temp_mc >= 72000) {
+        score += ((temp_mc - 72000) * 80) / (KIRA_GAMEMODE_THERMAL_CUTOFF_MC - 72000);
+    }
+    if (on_battery) {
+        score += 16;
+    }
+    if (active_clients > 1u) {
+        uint32_t extra = active_clients - 1u;
+        if (extra > 8u) {
+            extra = 8u;
+        }
+        score += (int32_t)(extra * 2u);
+    }
+
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_gm_apply_plan_batch_l3
+ *   requires:   pids != NULL, pid_count > 0, kira_gm_validate_plan(plan),
+ *               uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   ensures:    applies plan across pids[0..pid_count), backing >= 16-entry
+ *               staging via 2 MiB HugePage arena (no 4 MiB cap) and returning
+ *               count of successfully targeted PIDs.
+ *   terminates: bounded by pid_count.
+ *   effects:    may allocate/free HugePage arena; mutates target processes and out_reports.
+ */
+int kira_gm_apply_plan_batch_l3(const pid_t *pids,
+                                size_t pid_count,
+                                const kira_gm_plan_t *plan,
+                                uint32_t uclamp_min,
+                                uint32_t uclamp_max,
+                                kira_gm_target_report_t *out_reports) {
+    if (pids == NULL || pid_count == 0u || !kira_gm_validate_plan(plan) ||
+        uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    if (pid_count > (size_t)INT_MAX || pid_count > SIZE_MAX / sizeof(kira_gm_target_report_t)) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    kira_huge_buf_t arena = { 0 };
+    kira_gm_target_report_t *reps = out_reports;
+    if (reps == NULL) {
+        size_t bytes = pid_count * sizeof(kira_gm_target_report_t);
+        if (!kira_huge_alloc_tier(bytes,
+                                  (pid_count >= 16u) ? KIRA_HUGE_TIER_2M : KIRA_HUGE_TIER_NONE,
+                                  true,
+                                  &arena) ||
+            !kira_huge_truss_buf_valid(&arena, bytes)) {
+            kira_huge_free(&arena);
+            return KIRA_GM_ERR_INVALID;
+        }
+        reps = (kira_gm_target_report_t *)arena.ptr;
+    }
+
+    int applied_count = 0;
+    for (size_t i = 0u; i < pid_count; ++i) {
+        if (kira_gm_apply_plan_target(pids[i], plan, uclamp_min, uclamp_max, &reps[i]) == KIRA_GM_OK) {
+            applied_count++;
+        }
+    }
+
+    kira_huge_free(&arena);
+    return applied_count;
+}
 
 #ifdef KIRA_GAMEMODE_SELFTEST
 

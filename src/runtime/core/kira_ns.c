@@ -1,6 +1,12 @@
 #define _GNU_SOURCE
 
 #include "kira_ns.h"
+#include "kira_hugepage.h"
+
+_Static_assert(sizeof(kira_ns_snapshot_t) < 65536U,
+               "kira_ns_snapshot_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_jail_t) < 65536U,
+               "kira_ns_jail_t must remain below 64 KiB stack limit");
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2305,7 +2311,7 @@ int8_t kira_ns_score_snapshot_risk_i8(const kira_ns_snapshot_t *host_snap,
  *   ensures:    verifies id_map overflow rejection, setgroups=deny ordering before gid_map,
  *               unshare/mount hardening guards, and 0-float INT8 risk scorer; returns 0 or -1.
  *   terminates: always (fixed finite sequence).
- *   effects:    creates and removes a temporary directory under /tmp.
+ *   effects:    creates/removes a temporary directory under /tmp and a 2 MiB MADV_HUGEPAGE arena.
  */
 int kira_ns_hardening_selftest(void) {
     /* 1. uid_map / gid_map uint32_t overflow checks */
@@ -2453,21 +2459,29 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
 
-    kira_ns_snapshot_t snap_a;
-    memset(&snap_a, 0, sizeof(snap_a));
-    for (int i = 0; i < KIRA_NS_COUNT; i++) {
-        snap_a.entries[i].type = (kira_ns_type_t)i;
-        snap_a.entries[i].present = true;
-        snap_a.entries[i].inode = 1000ULL + (uint64_t)i;
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
+        return -1;
     }
-    kira_ns_snapshot_t snap_b = snap_a;
-    int8_t same_score = kira_ns_score_snapshot_risk_i8(&snap_a, &snap_b,
+    kira_ns_snapshot_t *snaps = (kira_ns_snapshot_t *)arena.ptr;
+    kira_ns_snapshot_t *snap_a = &snaps[0];
+    kira_ns_snapshot_t *snap_b = &snaps[1];
+    for (int i = 0; i < KIRA_NS_COUNT; i++) {
+        snap_a->entries[i].type = (kira_ns_type_t)i;
+        snap_a->entries[i].present = true;
+        snap_a->entries[i].inode = 1000ULL + (uint64_t)i;
+    }
+    *snap_b = *snap_a;
+    int8_t same_score = kira_ns_score_snapshot_risk_i8(snap_a, snap_b,
                                                        false, false, false);
     for (int i = 0; i < KIRA_NS_COUNT; i++) {
-        snap_b.entries[i].inode += 100ULL;
+        snap_b->entries[i].inode += 100ULL;
     }
-    int8_t iso_score = kira_ns_score_snapshot_risk_i8(&snap_a, &snap_b,
+    int8_t iso_score = kira_ns_score_snapshot_risk_i8(snap_a, snap_b,
                                                       true, true, true);
+    kira_huge_free(&arena);
     if (same_score <= iso_score || iso_score < 0 || same_score > 100) {
         return -1;
     }

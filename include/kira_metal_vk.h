@@ -429,17 +429,44 @@ typedef struct {
     bool               full_surface_damage;
 } kira_metal_present_pace_t;
 
+/*
+ * Validate VK_KHR_dynamic_rendering pass descriptor.
+ * requires:   rp != NULL.
+ * ensures:    verifies non-zero dimensions, <= 8 non-aliasing color attachments, valid load/store ops.
+ * terminates: O(color_count)
+ * effects:    none (pure)
+ */
 int kira_metal_vk_validate_dyn_render(const kira_metal_dyn_render_t *rp);
+/*
+ * Initialize ProMotion VRR present pace descriptor.
+ * requires:   pace != NULL, viewport_w > 0, viewport_h > 0, target_present_ns > 0.
+ * ensures:    zeroes *pace and validates VRR frame duration bounds when vrr_enabled.
+ * terminates: O(1)
+ * effects:    writes *pace only.
+ */
 int kira_metal_present_pace_init(kira_metal_present_pace_t *pace,
                                  int32_t viewport_w,
                                  int32_t viewport_h,
                                  uint64_t target_present_ns,
                                  uint64_t min_frame_duration_ns,
                                  bool vrr_enabled);
+/*
+ * Clamp and append a damage rectangle to a present pace descriptor.
+ * requires:   pace != NULL, pace->viewport_w > 0, pace->viewport_h > 0.
+ * ensures:    clamps rect to viewport or promotes to full_surface_damage if > 8 rects.
+ * terminates: O(1)
+ * effects:    mutates *pace.
+ */
 int kira_metal_present_pace_add_damage(kira_metal_present_pace_t *pace,
                                        kira_damage_rect_t rect);
 
-/* Module self-test: returns 0 on pass, non-zero on failure */
+/*
+ * Module self-test: returns 0 on pass, non-zero on failure.
+ * requires:   none
+ * ensures:    exercises all Metal-to-Vulkan translation, validation, and arena subsystems.
+ * terminates: bounded
+ * effects:    allocates and frees temporary test resources.
+ */
 int kira_metal_vk_selftest(void);
 
 /*
@@ -467,7 +494,13 @@ typedef struct kira_metal4_cache_entry {
     uint32_t payload_crc;
 } kira_metal4_cache_entry_t;
 
-/* Deterministic 64-bit FNV-1a content address for MSL/SPIR-V + pipeline flags */
+/*
+ * Deterministic 64-bit FNV-1a content address for MSL/SPIR-V + pipeline flags.
+ * requires:   msl_or_spirv != NULL when len > 0.
+ * ensures:    returns deterministic 64-bit FNV-1a key.
+ * terminates: O(len)
+ * effects:    none (pure)
+ */
 uint64_t kira_metal4_pipeline_key(const void *msl_or_spirv,
                                   size_t len,
                                   uint32_t pipeline_flags);
@@ -497,7 +530,13 @@ int kira_metal4_cache_load(const char *cache_dir,
                            size_t max_words,
                            size_t *out_words);
 
-/* Self-test: store -> warm load (> 4 MiB), corruption rejection, invalid SPIR-V rejection */
+/*
+ * Self-test: store -> warm load (> 4 MiB), corruption rejection, invalid SPIR-V rejection.
+ * requires:   none
+ * ensures:    returns 0 iff all shader cache tests pass.
+ * terminates: bounded
+ * effects:    uses temporary /tmp directory and 2 MiB hugepage buffers.
+ */
 int kira_metal4_cache_selftest(void);
 
 /* Metal-to-Vulkan pipeline descriptor & compute threadgroup validation */
@@ -520,6 +559,13 @@ typedef struct {
  */
 int kira_metal_vk_validate_pipeline(const kira_metal_vk_pipeline_desc_t *desc,
                                     uint32_t *out_tg_invocations);
+/*
+ * Pipeline validation self-test.
+ * requires:   none
+ * ensures:    returns 0 iff pipeline descriptor & threadgroup validation checks pass.
+ * terminates: O(1)
+ * effects:    none
+ */
 int kira_metal_vk_pipeline_selftest(void);
 
 /* =========================================================================
@@ -558,6 +604,13 @@ int kira_metal_vk_validate_bda_residency(
         const kira_metal_bda_ref_t *refs,
         size_t ref_count,
         uint32_t *out_validated_refs);
+/*
+ * Tier-2 BDA residency self-test.
+ * requires:   none
+ * ensures:    returns 0 iff BDA residency and DAG cycle checks pass.
+ * terminates: O(1)
+ * effects:    allocates and frees temporary residency set.
+ */
 int kira_metal_vk_bda_selftest(void);
 
 /* =========================================================================
@@ -671,8 +724,652 @@ int  kira_metal_vk_trans_table_add_binding(kira_metal_vk_trans_table_t *tbl,
                                            const kira_metal_binding_t *in_binding,
                                            bool enforce_stage_limits);
 
-/* Self-test for 2 MiB MADV_HUGEPAGE arena & unbounded Metal translation tables */
+/*
+ * Self-test for 2 MiB MADV_HUGEPAGE arena & unbounded Metal translation tables.
+ * requires:   none
+ * ensures:    returns 0 iff > 4 MiB multi-slab arena and unbounded tables pass.
+ * terminates: bounded
+ * effects:    allocates and frees temporary 2 MiB hugepage arena.
+ */
 int  kira_metal_vk_trans_table_selftest(void);
+
+
+/* =========================================================================
+ * Module F: Metal-to-Vulkan Runtime Translation Layer (0 B .bss)
+ *           MTLDevice / MTLCommandQueue / MTLCommandBuffer /
+ *           MTLRenderCommandEncoder / MTLComputeCommandEncoder /
+ *           MTLBuffer / MTLTexture / MTLLibrary / MTLComputePipelineState,
+ *           AIR/SPIR-V IR Descriptor Validation, Bounds-Checked Resource
+ *           Tables, and 2 MiB MADV_HUGEPAGE Command Ring Buffers
+ * ========================================================================= */
+
+#define KIRA_METAL_ERR_INVALID_HANDLE  -21
+#define KIRA_METAL_ERR_BAD_STATE       -22
+#define KIRA_METAL_ERR_BAD_IR          -23
+
+typedef uint32_t kira_metal_handle_t;
+#define KIRA_METAL_INVALID_HANDLE      0U
+
+#define KIRA_METAL_AIR_BITCODE_MAGIC   0xDEC04342U /* 'B','C',0xC0,0xDE little-endian */
+#define KIRA_METAL_DEFAULT_BUF_CAP     256U
+#define KIRA_METAL_DEFAULT_TEX_CAP     256U
+#define KIRA_METAL_DEFAULT_LIB_CAP     64U
+#define KIRA_METAL_DEFAULT_PSO_CAP     128U
+#define KIRA_METAL_DEFAULT_QUEUE_CAP   16U
+#define KIRA_METAL_CMD_RING_MIN_BYTES  KIRA_HUGEPAGE_SIZE /* 2 MiB MADV_HUGEPAGE */
+#define KIRA_METAL_LABEL_MAX           64U
+
+/* Metal storage & usage modes */
+typedef enum {
+    KIRA_METAL_STORAGE_SHARED  = 0,
+    KIRA_METAL_STORAGE_MANAGED = 1,
+    KIRA_METAL_STORAGE_PRIVATE = 2
+} kira_metal_storage_mode_t;
+
+/* Clean-room Vulkan memory property flags */
+#define KIRA_VK_MEM_DEVICE_LOCAL       (1U << 0)
+#define KIRA_VK_MEM_HOST_VISIBLE       (1U << 1)
+#define KIRA_VK_MEM_HOST_COHERENT      (1U << 2)
+#define KIRA_VK_MEM_HOST_CACHED        (1U << 3)
+
+/* Clean-room Vulkan buffer usage flags */
+#define KIRA_VK_BUF_USAGE_TRANSFER_SRC (1U << 0)
+#define KIRA_VK_BUF_USAGE_TRANSFER_DST (1U << 1)
+#define KIRA_VK_BUF_USAGE_UNIFORM      (1U << 4)
+#define KIRA_VK_BUF_USAGE_STORAGE      (1U << 5)
+#define KIRA_VK_BUF_USAGE_INDEX        (1U << 6)
+#define KIRA_VK_BUF_USAGE_VERTEX       (1U << 7)
+#define KIRA_VK_BUF_USAGE_BDA          (1U << 17)
+
+/* Metal texture types & pixel formats */
+typedef enum {
+    KIRA_METAL_TEX_1D       = 0,
+    KIRA_METAL_TEX_2D       = 1,
+    KIRA_METAL_TEX_3D       = 2,
+    KIRA_METAL_TEX_CUBE     = 3,
+    KIRA_METAL_TEX_2D_ARRAY = 4
+} kira_metal_tex_type_t;
+
+typedef enum {
+    KIRA_METAL_PF_INVALID       = 0,
+    KIRA_METAL_PF_RGBA8_UNORM   = 70,
+    KIRA_METAL_PF_BGRA8_UNORM   = 80,
+    KIRA_METAL_PF_RGBA16_FLOAT  = 115,
+    KIRA_METAL_PF_R32_FLOAT     = 55,
+    KIRA_METAL_PF_RGBA32_FLOAT  = 125,
+    KIRA_METAL_PF_DEPTH32_FLOAT = 252,
+    KIRA_METAL_PF_DEPTH24_STENCIL8 = 255
+} kira_metal_pixel_format_t;
+
+#define KIRA_METAL_TEX_USAGE_READ          (1U << 0)
+#define KIRA_METAL_TEX_USAGE_WRITE         (1U << 1)
+#define KIRA_METAL_TEX_USAGE_RENDER_TARGET (1U << 2)
+#define KIRA_METAL_TEX_USAGE_ALL_MASK      0x07U
+
+/* Clean-room Vulkan VkFormat numeric equivalents */
+#define KIRA_VK_FORMAT_UNDEFINED           0U
+#define KIRA_VK_FORMAT_R8G8B8A8_UNORM      37U
+#define KIRA_VK_FORMAT_B8G8R8A8_UNORM      44U
+#define KIRA_VK_FORMAT_R32_SFLOAT          100U
+#define KIRA_VK_FORMAT_R16G16B16A16_SFLOAT 97U
+#define KIRA_VK_FORMAT_R32G32B32A32_SFLOAT 109U
+#define KIRA_VK_FORMAT_D32_SFLOAT          126U
+#define KIRA_VK_FORMAT_D24_UNORM_S8_UINT   129U
+
+/* Mapped MTLBuffer */
+typedef struct {
+    kira_metal_handle_t       handle;
+    uint64_t                  gpu_res_id;
+    uint64_t                  heap_id;
+    uint64_t                  byte_length;
+    uint64_t                  bda_address;
+    kira_metal_storage_mode_t storage_mode;
+    uint32_t                  vk_mem_flags;
+    uint32_t                  vk_usage_flags;
+    kira_huge_buf_t           host_backing;
+    bool                      has_host_backing;
+    bool                      in_use;
+} kira_metal_buffer_t;
+
+/* Mapped MTLTexture */
+typedef struct {
+    kira_metal_handle_t       handle;
+    uint64_t                  gpu_res_id;
+    uint64_t                  heap_id;
+    kira_metal_tex_type_t     tex_type;
+    kira_metal_pixel_format_t pixel_format;
+    uint32_t                  vk_format;
+    uint32_t                  width;
+    uint32_t                  height;
+    uint32_t                  depth;
+    uint32_t                  mipmap_levels;
+    uint32_t                  sample_count;
+    uint32_t                  metal_usage;
+    uint32_t                  vk_image_usage;
+    kira_vksync_layout_t      current_layout;
+    bool                      in_use;
+} kira_metal_texture_t;
+
+/* Shader IR / AIR-to-SPIR-V validation report */
+typedef struct {
+    bool     air_header_valid;
+    bool     spirv_header_valid;
+    bool     descriptors_valid;
+    uint32_t spirv_version;
+    uint32_t id_bound;
+    uint32_t entry_point_count;
+    uint32_t capability_count;
+    uint32_t descriptor_set_mask;
+    uint32_t max_binding_index;
+    uint32_t validated_bindings;
+} kira_metal_ir_validation_report_t;
+
+/* Mapped MTLLibrary */
+typedef struct {
+    kira_metal_handle_t          handle;
+    kira_metal_vk_trans_table_t  trans_table;
+    bool                         air_verified;
+    bool                         spirv_verified;
+    uint32_t                     spirv_word_count;
+    bool                         in_use;
+} kira_metal_library_t;
+
+/* Mapped MTLComputePipelineState */
+typedef struct {
+    kira_metal_handle_t            handle;
+    kira_metal_handle_t            library_handle;
+    kira_metal_fn_entry_t          fn_entry;
+    kira_metal_vk_layout_t         layout;
+    kira_metal_vk_pipeline_desc_t  pipeline_desc;
+    kira_metal_vk_cache_key_t      cache_key;
+    uint32_t                       max_total_threads;
+    uint32_t                       thread_execution_width;
+    bool                           in_use;
+} kira_metal_compute_pso_t;
+
+/* Mapped MTLRenderPipelineState */
+typedef struct {
+    kira_metal_handle_t       handle;
+    kira_metal_handle_t       library_handle;
+    char                      vertex_fn[KIRA_METAL_FN_NAME_MAX];
+    char                      fragment_fn[KIRA_METAL_FN_NAME_MAX];
+    kira_metal_vk_layout_t    layout;
+    kira_metal_vk_cache_key_t cache_key;
+    uint32_t                  color_count;
+    uint32_t                  color_vk_formats[KIRA_METAL_MAX_COLOR_ATTACHMENTS];
+    uint32_t                  depth_vk_format;
+    uint32_t                  sample_count;
+    bool                      in_use;
+} kira_metal_render_pso_t;
+
+/* Command ring buffer opcodes */
+typedef enum {
+    KIRA_METAL_CMD_NOP               = 0,
+    KIRA_METAL_CMD_BEGIN_RENDERING   = 1,
+    KIRA_METAL_CMD_SET_RENDER_PSO    = 2,
+    KIRA_METAL_CMD_SET_VERTEX_BUF    = 3,
+    KIRA_METAL_CMD_SET_FRAG_TEX      = 4,
+    KIRA_METAL_CMD_DRAW_PRIMITIVES   = 5,
+    KIRA_METAL_CMD_END_RENDERING     = 6,
+    KIRA_METAL_CMD_BEGIN_COMPUTE     = 7,
+    KIRA_METAL_CMD_SET_COMPUTE_PSO   = 8,
+    KIRA_METAL_CMD_SET_COMPUTE_BUF   = 9,
+    KIRA_METAL_CMD_DISPATCH_TG       = 10,
+    KIRA_METAL_CMD_END_COMPUTE       = 11,
+    KIRA_METAL_CMD_BARRIER           = 12,
+    KIRA_METAL_CMD_WAIT_EVENT        = 13,
+    KIRA_METAL_CMD_SIGNAL_EVENT      = 14
+} kira_metal_cmd_opcode_t;
+
+/* Fixed 64-byte Vulkan command packet */
+typedef struct {
+    uint32_t opcode;
+    uint32_t flags;
+    uint64_t args[7];
+} kira_metal_cmd_packet_t;
+
+/* 2 MiB MADV_HUGEPAGE-backed command ring buffer (no 4 MiB cap) */
+typedef struct {
+    kira_huge_buf_t          backing;
+    kira_metal_cmd_packet_t *packets;
+    size_t                   capacity;
+    size_t                   head;
+    size_t                   tail;
+    size_t                   count;
+    uint64_t                 total_pushed;
+    uint64_t                 total_popped;
+} kira_metal_cmd_ring_t;
+
+typedef enum {
+    KIRA_METAL_ENC_NONE    = 0,
+    KIRA_METAL_ENC_RENDER  = 1,
+    KIRA_METAL_ENC_COMPUTE = 2
+} kira_metal_encoder_kind_t;
+
+typedef enum {
+    KIRA_METAL_CMDBUF_CREATED   = 0,
+    KIRA_METAL_CMDBUF_ENCODING  = 1,
+    KIRA_METAL_CMDBUF_COMMITTED = 2,
+    KIRA_METAL_CMDBUF_COMPLETED = 3,
+    KIRA_METAL_CMDBUF_ERROR     = 4
+} kira_metal_cmdbuf_state_t;
+
+/* Mapped MTLCommandQueue */
+typedef struct {
+    kira_metal_handle_t    handle;
+    char                   label[KIRA_METAL_LABEL_MAX];
+    kira_vksync_sem_pool_t sem_pool;
+    uint64_t               submit_seq;
+    uint64_t               completed_seq;
+    bool                   in_use;
+} kira_metal_cmd_queue_t;
+
+/* Mapped MTLCommandBuffer */
+typedef struct {
+    kira_metal_handle_t       handle;
+    kira_metal_handle_t       queue_handle;
+    kira_metal_cmdbuf_state_t state;
+    kira_metal_encoder_kind_t active_encoder;
+    kira_metal_cmd_ring_t     ring;
+    uint32_t                  wait_count;
+    uint32_t                  signal_count;
+    int                       error_code;
+} kira_metal_cmd_buffer_t;
+
+/* Mapped MTLRenderCommandEncoder */
+typedef struct {
+    kira_metal_cmd_buffer_t *cmd_buf;
+    kira_metal_dyn_render_t  render_pass;
+    kira_metal_handle_t      bound_pso;
+    kira_metal_handle_t      bound_buffers[KIRA_METAL_MAX_BUFFERS];
+    uint64_t                 bound_buffer_offsets[KIRA_METAL_MAX_BUFFERS];
+    kira_metal_handle_t      bound_textures[KIRA_METAL_MAX_TEXTURES];
+    uint32_t                 draw_count;
+    bool                     ended;
+} kira_metal_render_encoder_t;
+
+/* Mapped MTLComputeCommandEncoder */
+typedef struct {
+    kira_metal_cmd_buffer_t *cmd_buf;
+    kira_metal_handle_t      bound_pso;
+    kira_metal_handle_t      bound_buffers[KIRA_METAL_MAX_BUFFERS];
+    uint64_t                 bound_buffer_offsets[KIRA_METAL_MAX_BUFFERS];
+    uint32_t                 dispatch_count;
+    bool                     ended;
+} kira_metal_compute_encoder_t;
+
+/* Mapped MTLDevice with 2 MiB MADV_HUGEPAGE resource/command arenas */
+typedef struct {
+    uint32_t                   vendor_id;
+    uint32_t                   device_id;
+    uint32_t                   driver_version;
+    char                       driver_name[KIRA_METAL_LABEL_MAX];
+    bool                       is_software_renderer;
+    bool                       unified_memory;
+    uint64_t                   max_buffer_length;
+    uint32_t                   max_threads_per_tg;
+    uint32_t                   next_gen;
+    uint64_t                   next_res_id;
+    kira_metal_vk_arena_t      resource_arena;
+    kira_metal_vk_arena_t      command_arena;
+    kira_metal_residency_set_t residency_set;
+    kira_metal_buffer_t       *buffers;
+    uint32_t                   buffer_cap;
+    kira_metal_texture_t      *textures;
+    uint32_t                   texture_cap;
+    kira_metal_library_t      *libraries;
+    uint32_t                   library_cap;
+    kira_metal_compute_pso_t  *compute_psos;
+    uint32_t                   compute_pso_cap;
+    kira_metal_render_pso_t   *render_psos;
+    uint32_t                   render_pso_cap;
+    kira_metal_cmd_queue_t    *queues;
+    uint32_t                   queue_cap;
+    bool                       initialized;
+} kira_metal_device_t;
+
+/*
+ * Initialize an MTLDevice backed by 2 MiB MADV_HUGEPAGE resource and command arenas.
+ * requires:   dev != NULL.
+ * ensures:    allocates bounds-checked resource tables from 2 MiB hugepage arenas; zeroes *dev on error.
+ * terminates: O(1)
+ * effects:    allocates hugepage-backed arenas and initializes *dev.
+ */
+int kira_metal_device_init(kira_metal_device_t *dev,
+                           uint32_t vendor_id,
+                           uint32_t device_id,
+                           uint32_t driver_version,
+                           const char *driver_name,
+                           bool unified_memory);
+
+/*
+ * Destroy MTLDevice, releasing all host-backed buffers, libraries, and 2 MiB hugepage arenas.
+ * requires:   none (safe on NULL).
+ * ensures:    frees all arenas and zeroes *dev.
+ * terminates: O(buffer_cap + library_cap + slab_count)
+ * effects:    frees memory and zeroes *dev.
+ */
+void kira_metal_device_destroy(kira_metal_device_t *dev);
+
+/*
+ * Create a bounds-checked MTLBuffer mapped to Vulkan memory/usage flags (no 4 MiB cap).
+ * requires:   dev != NULL, dev->initialized, byte_length > 0, out_handle != NULL.
+ * ensures:    allocates slot in bounds-checked buffer table; optionally allocates 2 MiB hugepage host backing.
+ * terminates: O(buffer_cap)
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_buffer(kira_metal_device_t *dev,
+                                 uint64_t byte_length,
+                                 kira_metal_storage_mode_t storage_mode,
+                                 uint64_t heap_id,
+                                 bool alloc_host_backing,
+                                 kira_metal_handle_t *out_handle);
+
+/*
+ * Lookup a bounds-checked MTLBuffer by generation-tagged handle.
+ * requires:   dev != NULL, dev->initialized.
+ * ensures:    returns pointer to active buffer or NULL if invalid/stale/out-of-bounds.
+ * terminates: O(1)
+ * effects:    none (pure)
+ */
+const kira_metal_buffer_t *kira_metal_device_get_buffer(const kira_metal_device_t *dev,
+                                                        kira_metal_handle_t handle);
+
+/*
+ * Destroy an MTLBuffer and release any host backing.
+ * requires:   dev != NULL, dev->initialized.
+ * ensures:    invalidates handle and frees host backing if present.
+ * terminates: O(1)
+ * effects:    mutates *dev.
+ */
+int kira_metal_device_destroy_buffer(kira_metal_device_t *dev,
+                                     kira_metal_handle_t handle);
+
+/*
+ * Bounds-checked host write into an MTLBuffer.
+ * requires:   dev != NULL, src != NULL when len > 0.
+ * ensures:    verifies host-visible storage, host backing, and [offset, offset+len) <= byte_length.
+ * terminates: O(len)
+ * effects:    writes buffer host backing.
+ */
+int kira_metal_buffer_write(kira_metal_device_t *dev,
+                            kira_metal_handle_t handle,
+                            uint64_t offset,
+                            const void *src,
+                            size_t len);
+
+/*
+ * Bounds-checked host read from an MTLBuffer.
+ * requires:   dev != NULL, dst != NULL when len > 0.
+ * ensures:    verifies host-visible storage, host backing, and [offset, offset+len) <= byte_length.
+ * terminates: O(len)
+ * effects:    writes dst[0..len-1].
+ */
+int kira_metal_buffer_read(const kira_metal_device_t *dev,
+                           kira_metal_handle_t handle,
+                           uint64_t offset,
+                           void *dst,
+                           size_t len);
+
+/*
+ * Create a bounds-checked MTLTexture mapped to Vulkan VkFormat and VkImageUsageFlags.
+ * requires:   dev != NULL, dev->initialized, width > 0, height > 0, depth > 0, out_handle != NULL.
+ * ensures:    maps pixel_format to Vulkan format and initializes layout to UNDEFINED.
+ * terminates: O(texture_cap)
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_texture(kira_metal_device_t *dev,
+                                  kira_metal_tex_type_t tex_type,
+                                  kira_metal_pixel_format_t pixel_format,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  uint32_t depth,
+                                  uint32_t mipmap_levels,
+                                  uint32_t sample_count,
+                                  uint32_t metal_usage,
+                                  uint64_t heap_id,
+                                  kira_metal_handle_t *out_handle);
+
+/*
+ * Lookup a bounds-checked MTLTexture by generation-tagged handle.
+ * requires:   dev != NULL, dev->initialized.
+ * ensures:    returns pointer to active texture or NULL if invalid/stale/out-of-bounds.
+ * terminates: O(1)
+ * effects:    none (pure)
+ */
+const kira_metal_texture_t *kira_metal_device_get_texture(const kira_metal_device_t *dev,
+                                                          kira_metal_handle_t handle);
+
+/*
+ * Validate shader IR (LLVM/AIR bitcode header and/or SPIR-V instruction stream & descriptors).
+ * requires:   out_report != NULL; at least one of air_bytes or spirv_words non-NULL.
+ * ensures:    bounds-checks every SPIR-V opcode word_count, validates DescriptorSet/Binding
+ *             decorations against optional layout, and zeroes *out_report on invalid input.
+ * terminates: O(spirv_word_count * binding_count)
+ * effects:    writes *out_report only.
+ */
+int kira_metal_ir_validate_air_and_spirv(const uint8_t *air_bytes,
+                                         size_t air_len,
+                                         const uint32_t *spirv_words,
+                                         size_t spirv_word_count,
+                                         const kira_metal_vk_layout_t *layout,
+                                         kira_metal_ir_validation_report_t *out_report);
+
+/*
+ * Create an MTLLibrary from .metallib container bytes into a 2 MiB HugePage translation table.
+ * requires:   dev != NULL, dev->initialized, mtlb_bytes != NULL, mtlb_len >= header, out_handle != NULL.
+ * ensures:    demuxes unbounded .metallib functions into library's 2 MiB hugepage trans_table.
+ * terminates: bounded by mtlb_len and fn_count.
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_library_with_data(kira_metal_device_t *dev,
+                                            const uint8_t *mtlb_bytes,
+                                            size_t mtlb_len,
+                                            kira_metal_handle_t *out_handle);
+
+/*
+ * Find a named function entry inside an MTLLibrary.
+ * requires:   dev != NULL, fn_name != NULL, out_fn != NULL.
+ * ensures:    copies matching kira_metal_fn_entry_t to *out_fn or returns KIRA_METAL_ERR_BAD_RECORD.
+ * terminates: O(fn_count)
+ * effects:    writes *out_fn.
+ */
+int kira_metal_library_find_function(const kira_metal_device_t *dev,
+                                     kira_metal_handle_t lib_handle,
+                                     const char *fn_name,
+                                     kira_metal_fn_entry_t *out_fn);
+
+/*
+ * Create an MTLComputePipelineState from an MTLLibrary kernel function, AIR/SPIR-V IR, and bindings.
+ * requires:   dev != NULL, fn_name != NULL, out_handle != NULL.
+ * ensures:    validates kernel function, descriptor layout, optional SPIR-V IR, threadgroup bounds,
+ *             and derives L1/L2 shader cache key.
+ * terminates: bounded by fn_count + spirv_word_count + binding_count^2.
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_compute_pipeline(kira_metal_device_t *dev,
+                                           kira_metal_handle_t lib_handle,
+                                           const char *fn_name,
+                                           const kira_metal_binding_t *bindings,
+                                           size_t binding_count,
+                                           const uint32_t *spirv_words,
+                                           size_t spirv_word_count,
+                                           uint32_t push_constant_bytes,
+                                           uint32_t tg_x,
+                                           uint32_t tg_y,
+                                           uint32_t tg_z,
+                                           kira_metal_handle_t *out_handle);
+
+/*
+ * Create an MTLRenderPipelineState from an MTLLibrary vertex/fragment pair and attachments.
+ * requires:   dev != NULL, vertex_fn != NULL, fragment_fn != NULL, out_handle != NULL.
+ * ensures:    validates vertex/fragment entries, descriptor layout, color/depth VkFormats, and cache key.
+ * terminates: bounded by fn_count + binding_count^2.
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_render_pipeline(kira_metal_device_t *dev,
+                                          kira_metal_handle_t lib_handle,
+                                          const char *vertex_fn,
+                                          const char *fragment_fn,
+                                          const kira_metal_binding_t *bindings,
+                                          size_t binding_count,
+                                          uint32_t color_count,
+                                          const kira_metal_pixel_format_t *color_formats,
+                                          kira_metal_pixel_format_t depth_format,
+                                          uint32_t sample_count,
+                                          kira_metal_handle_t *out_handle);
+
+/*
+ * Initialize a 2 MiB MADV_HUGEPAGE-backed command ring buffer (no 4 MiB cap).
+ * requires:   ring != NULL.
+ * ensures:    allocates >= max(min_bytes, 2 MiB) hugepage-backed packet ring buffer.
+ * terminates: O(1)
+ * effects:    allocates hugepage buffer and initializes *ring.
+ */
+int kira_metal_cmd_ring_init(kira_metal_cmd_ring_t *ring, size_t min_bytes);
+
+/*
+ * Push a 64-byte command packet into the bounds-checked command ring buffer.
+ * requires:   ring != NULL, ring->packets != NULL, pkt != NULL.
+ * ensures:    appends *pkt if count < capacity; returns KIRA_METAL_ERR_TOO_MANY if full.
+ * terminates: O(1)
+ * effects:    mutates *ring.
+ */
+int kira_metal_cmd_ring_push(kira_metal_cmd_ring_t *ring,
+                             const kira_metal_cmd_packet_t *pkt);
+
+/*
+ * Pop the oldest 64-byte command packet from the command ring buffer.
+ * requires:   ring != NULL, ring->packets != NULL, out_pkt != NULL.
+ * ensures:    writes oldest packet to *out_pkt and advances head, or returns KIRA_METAL_ERR_TRUNCATED.
+ * terminates: O(1)
+ * effects:    mutates *ring and writes *out_pkt.
+ */
+int kira_metal_cmd_ring_pop(kira_metal_cmd_ring_t *ring,
+                            kira_metal_cmd_packet_t *out_pkt);
+
+/*
+ * Destroy a command ring buffer and release its 2 MiB hugepage backing.
+ * requires:   none (safe on NULL).
+ * ensures:    frees hugepage backing and zeroes *ring.
+ * terminates: O(1)
+ * effects:    frees memory and zeroes *ring.
+ */
+void kira_metal_cmd_ring_destroy(kira_metal_cmd_ring_t *ring);
+
+/*
+ * Create an MTLCommandQueue on an MTLDevice.
+ * requires:   dev != NULL, dev->initialized, out_handle != NULL.
+ * ensures:    initializes timeline semaphore pool and returns queue handle.
+ * terminates: O(queue_cap)
+ * effects:    mutates *dev and writes *out_handle.
+ */
+int kira_metal_device_new_command_queue(kira_metal_device_t *dev,
+                                        const char *label,
+                                        kira_metal_handle_t *out_handle);
+
+/*
+ * Create an MTLCommandBuffer with a 2 MiB MADV_HUGEPAGE command ring buffer.
+ * requires:   dev != NULL, cmd_buf != NULL.
+ * ensures:    validates queue_handle and initializes command ring buffer.
+ * terminates: O(1)
+ * effects:    allocates 2 MiB hugepage command ring and initializes *cmd_buf.
+ */
+int kira_metal_cmd_buffer_create(kira_metal_device_t *dev,
+                                 kira_metal_handle_t queue_handle,
+                                 size_t ring_bytes,
+                                 kira_metal_cmd_buffer_t *cmd_buf);
+
+/*
+ * Destroy an MTLCommandBuffer and its 2 MiB hugepage command ring buffer.
+ * requires:   none (safe on NULL).
+ * ensures:    frees command ring and zeroes *cmd_buf.
+ * terminates: O(1)
+ * effects:    frees memory and zeroes *cmd_buf.
+ */
+void kira_metal_cmd_buffer_destroy(kira_metal_cmd_buffer_t *cmd_buf);
+
+/*
+ * Begin an MTLRenderCommandEncoder on an MTLCommandBuffer.
+ * requires:   cmd_buf != NULL, rp != NULL, out_enc != NULL.
+ * ensures:    validates dynamic rendering descriptor and emits BEGIN_RENDERING packet.
+ * terminates: O(color_count)
+ * effects:    mutates *cmd_buf and initializes *out_enc.
+ */
+int kira_metal_render_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
+                                    const kira_metal_dyn_render_t *rp,
+                                    kira_metal_render_encoder_t *out_enc);
+
+/*
+ * Bind an MTLRenderPipelineState and/or vertex MTLBuffer on an active render encoder.
+ * requires:   enc != NULL, dev != NULL, !enc->ended.
+ * ensures:    bounds-checks handle and buffer slot/offset, then records command packet.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
+int kira_metal_render_encoder_set_pipeline(kira_metal_render_encoder_t *enc,
+                                           const kira_metal_device_t *dev,
+                                           kira_metal_handle_t render_pso_handle);
+int kira_metal_render_encoder_set_vertex_buffer(kira_metal_render_encoder_t *enc,
+                                                const kira_metal_device_t *dev,
+                                                kira_metal_handle_t buf_handle,
+                                                uint64_t offset,
+                                                uint32_t index);
+int kira_metal_render_encoder_set_fragment_texture(kira_metal_render_encoder_t *enc,
+                                                   const kira_metal_device_t *dev,
+                                                   kira_metal_handle_t tex_handle,
+                                                   uint32_t index);
+int kira_metal_render_encoder_draw_primitives(kira_metal_render_encoder_t *enc,
+                                              uint32_t vertex_start,
+                                              uint32_t vertex_count,
+                                              uint32_t instance_count);
+int kira_metal_render_encoder_end(kira_metal_render_encoder_t *enc);
+
+/*
+ * Begin, encode, and end an MTLComputeCommandEncoder on an MTLCommandBuffer.
+ * requires:   cmd_buf != NULL, out_enc != NULL (for begin); enc != NULL, dev != NULL (for encode).
+ * ensures:    bounds-checks PSO, buffer slots/offsets, and threadgroup dimensions <= 1024.
+ * terminates: O(1)
+ * effects:    mutates *enc and cmd_buf->ring.
+ */
+int kira_metal_compute_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
+                                     kira_metal_compute_encoder_t *out_enc);
+int kira_metal_compute_encoder_set_pipeline(kira_metal_compute_encoder_t *enc,
+                                            const kira_metal_device_t *dev,
+                                            kira_metal_handle_t compute_pso_handle);
+int kira_metal_compute_encoder_set_buffer(kira_metal_compute_encoder_t *enc,
+                                          const kira_metal_device_t *dev,
+                                          kira_metal_handle_t buf_handle,
+                                          uint64_t offset,
+                                          uint32_t index);
+int kira_metal_compute_encoder_dispatch(kira_metal_compute_encoder_t *enc,
+                                        const kira_metal_device_t *dev,
+                                        uint32_t grid_x,
+                                        uint32_t grid_y,
+                                        uint32_t grid_z,
+                                        uint32_t tg_x,
+                                        uint32_t tg_y,
+                                        uint32_t tg_z);
+int kira_metal_compute_encoder_end(kira_metal_compute_encoder_t *enc);
+
+/*
+ * Commit and submit an MTLCommandBuffer to its MTLCommandQueue, draining its ring buffer.
+ * requires:   dev != NULL, cmd_buf != NULL.
+ * ensures:    rejects open encoders, drains all packets, advances queue submit_seq & completed_seq.
+ * terminates: O(cmd_buf->ring.count)
+ * effects:    mutates *dev and *cmd_buf.
+ */
+int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
+                                kira_metal_cmd_buffer_t *cmd_buf);
+
+/*
+ * Self-test for Module F Metal-to-Vulkan runtime translation layer.
+ * requires:   none
+ * ensures:    returns 0 iff device, resource tables, IR validation, encoders, and >4 MiB ring pass.
+ * terminates: bounded
+ * effects:    allocates and frees temporary 2 MiB hugepage device/ring buffers.
+ */
+int kira_metal_vk_runtime_selftest(void);
 
 #ifdef __cplusplus
 }

@@ -446,6 +446,286 @@ int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
 int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
                                    kira_wl_touch_msg_t *out_msg);
 
+/* Maximum UIWindow/UIView/CALayer hierarchy depth & opacity/gesture constants */
+#define KIRA_UIKIT_MAX_HIERARCHY_DEPTH 64U
+#define KIRA_UIKIT_OPACITY_ONE_Q16     65536U
+#define KIRA_UIKIT_PAN_THRESHOLD_Q16   (8U << 16)
+
+/* UIKit / CoreAnimation / SwiftUI node kind */
+typedef enum {
+    KIRA_UIKIT_NODE_WINDOW       = 0,
+    KIRA_UIKIT_NODE_VIEW         = 1,
+    KIRA_UIKIT_NODE_CALAYER      = 2,
+    KIRA_UIKIT_NODE_SWIFTUI_HOST = 3
+} kira_uikit_node_kind_t;
+
+/* Hierarchical UIWindow / UIView / CALayer / SwiftUI host node */
+typedef struct {
+    uint64_t                   layer_id;
+    uint64_t                   parent_id;
+    uint64_t                   window_id;
+    kira_uikit_node_kind_t     kind;
+    kira_uikit_resolved_view_t frame;
+    kira_cametal_surface_t     surface;
+    bool                       has_surface;
+    uint32_t                   z_order;
+    uint32_t                   opacity_q16;
+    uint32_t                   corner_radius_q16;
+    bool                       visible;
+    bool                       clips_to_bounds;
+    bool                       user_interaction_enabled;
+    bool                       needs_layout;
+    bool                       needs_display;
+    kira_cg_rect_t             dirty_rect;
+} kira_uikit_layer_node_t;
+
+/* 2 MiB MADV_HUGEPAGE-backed hierarchical layer/surface table (no 4 MiB cap) */
+typedef struct {
+    kira_huge_buf_t          backing;
+    kira_uikit_layer_node_t *nodes;
+    uint32_t                 capacity;
+    uint32_t                 count;
+    size_t                   total_bytes;
+} kira_uikit_layer_table_t;
+
+/* CoreAnimation CADisplayLink / RunLoop frame-pacing state */
+typedef struct {
+    uint32_t min_hz;
+    uint32_t max_hz;
+    uint32_t preferred_hz;
+    uint64_t frame_period_ns;
+    uint64_t target_timestamp_ns;
+    uint64_t last_vsync_ns;
+    uint64_t frame_index;
+    uint64_t dropped_frames;
+    bool     paused;
+} kira_cadisplaylink_t;
+
+/* UIKit UIGestureRecognizer kinds */
+typedef enum {
+    KIRA_UIKIT_GESTURE_NONE  = 0,
+    KIRA_UIKIT_GESTURE_TAP   = 1,
+    KIRA_UIKIT_GESTURE_PAN   = 2,
+    KIRA_UIKIT_GESTURE_PINCH = 3,
+    KIRA_UIKIT_GESTURE_SWIPE = 4
+} kira_uikit_gesture_kind_t;
+
+/* UIKit UIGestureRecognizer state machine */
+typedef enum {
+    KIRA_UIKIT_GESTURE_POSSIBLE  = 0,
+    KIRA_UIKIT_GESTURE_BEGAN     = 1,
+    KIRA_UIKIT_GESTURE_CHANGED   = 2,
+    KIRA_UIKIT_GESTURE_ENDED     = 3,
+    KIRA_UIKIT_GESTURE_CANCELLED = 4,
+    KIRA_UIKIT_GESTURE_FAILED    = 5
+} kira_uikit_gesture_state_t;
+
+/* Active touch slot for multi-touch gesture dispatch */
+typedef struct {
+    bool     active;
+    uint32_t touch_id;
+    uint64_t target_layer_id;
+    int32_t  start_x_q16;
+    int32_t  start_y_q16;
+    int32_t  cur_x_q16;
+    int32_t  cur_y_q16;
+    uint32_t start_time_ms;
+    uint32_t cur_time_ms;
+} kira_uikit_touch_slot_t;
+
+/* Multi-touch gesture recognizer tracker */
+typedef struct {
+    kira_uikit_touch_slot_t    slots[KIRA_UITOUCH_BATCH_MAX];
+    uint32_t                   active_count;
+    uint64_t                   primary_layer_id;
+    kira_uikit_gesture_kind_t  kind;
+    kira_uikit_gesture_state_t state;
+    int32_t                    translation_x_q16;
+    int32_t                    translation_y_q16;
+    uint32_t                   initial_span_px;
+    uint32_t                   scale_q16;
+} kira_uikit_gesture_tracker_t;
+
+/*
+ * Contract: kira_uikit_arena_find_layer
+ *   requires:   arena != NULL, out_index != NULL, layer_id != 0.
+ *   ensures:    zeroes *out_index on error; on 0, *out_index < arena->layer_count
+ *               and arena->layers[*out_index].layer_id == layer_id; returns -ENOENT if absent.
+ *   terminates: O(layer_count)
+ *   effects:    writes *out_index only.
+ */
+int kira_uikit_arena_find_layer(const kira_uikit_bridge_arena_t *arena,
+                                uint64_t layer_id,
+                                uint32_t *out_index);
+
+/*
+ * Contract: kira_uikit_arena_remove_layer
+ *   requires:   arena != NULL, layer_id != 0.
+ *   ensures:    removes matching layer_id preserving table bounds and decrements
+ *               arena->layer_count; returns -ENOENT if not found.
+ *   terminates: O(layer_count)
+ *   effects:    updates arena->layers and arena->layer_count.
+ */
+int kira_uikit_arena_remove_layer(kira_uikit_bridge_arena_t *arena,
+                                  uint64_t layer_id);
+
+/*
+ * Contract: kira_uikit_layer_table_init
+ *   requires:   table != NULL, capacity > 0.
+ *   ensures:    zeroes *table on error; on 0, backs table->nodes with 2 MiB
+ *               MADV_HUGEPAGE memory via kira_huge_alloc (no 4 MiB cap).
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into table->backing and initializes *table.
+ */
+int kira_uikit_layer_table_init(kira_uikit_layer_table_t *table,
+                                uint32_t capacity,
+                                bool prefer_hugepage);
+
+/*
+ * Contract: kira_uikit_layer_table_destroy
+ *   requires:   none (safe on NULL or already-destroyed table).
+ *   ensures:    releases table->backing via kira_huge_free and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    frees table->backing and zeroes *table.
+ */
+void kira_uikit_layer_table_destroy(kira_uikit_layer_table_t *table);
+
+/*
+ * Contract: kira_uikit_layer_table_find
+ *   requires:   table != NULL, out_index != NULL, layer_id != 0.
+ *   ensures:    zeroes *out_index on error; on 0, *out_index < table->count and
+ *               table->nodes[*out_index].layer_id == layer_id; -ENOENT if absent.
+ *   terminates: O(table->count)
+ *   effects:    writes *out_index only.
+ */
+int kira_uikit_layer_table_find(const kira_uikit_layer_table_t *table,
+                                uint64_t layer_id,
+                                uint32_t *out_index);
+
+/*
+ * Contract: kira_uikit_layer_table_upsert
+ *   requires:   table != NULL, node != NULL, node->layer_id != 0.
+ *   ensures:    validates node kind, opacity <= 65536, surface (if has_surface),
+ *               parent existence, and acyclic hierarchy <= KIRA_UIKIT_MAX_HIERARCHY_DEPTH;
+ *               updates existing node or appends up to table->capacity (-ENOSPC if full).
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    writes into table->nodes and updates table->count.
+ */
+int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
+                                  const kira_uikit_layer_node_t *node);
+
+/*
+ * Contract: kira_uikit_layer_table_remove
+ *   requires:   table != NULL, layer_id != 0.
+ *   ensures:    removes layer_id (and descendants if cascade_children is true);
+ *               returns -EBUSY if non-cascading removal has children, -ENOENT if absent.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    compacts table->nodes and updates table->count.
+ */
+int kira_uikit_layer_table_remove(kira_uikit_layer_table_t *table,
+                                  uint64_t layer_id,
+                                  bool cascade_children);
+
+/*
+ * Contract: kira_uikit_layer_table_hit_test
+ *   requires:   table != NULL, out_layer_id != NULL.
+ *   ensures:    zeroes *out_layer_id on error or miss (-ENOENT); on 0, *out_layer_id
+ *               is the highest-z visible, interactive node containing (x_px, y_px).
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    writes *out_layer_id only.
+ */
+int kira_uikit_layer_table_hit_test(const kira_uikit_layer_table_t *table,
+                                    uint32_t x_px,
+                                    uint32_t y_px,
+                                    uint64_t *out_layer_id);
+
+/*
+ * Contract: kira_uikit_layer_table_build_commit_list
+ *   requires:   table != NULL, out_indices != NULL, out_count != NULL, max_indices > 0.
+ *   ensures:    zeroes *out_count on error; on 0, populates out_indices with visible
+ *               surface/dirty node indices sorted by (window_id, z_order, layer_id).
+ *   terminates: O(table->count^2)
+ *   effects:    writes out_indices and *out_count only.
+ */
+int kira_uikit_layer_table_build_commit_list(const kira_uikit_layer_table_t *table,
+                                             uint32_t *out_indices,
+                                             uint32_t max_indices,
+                                             uint32_t *out_count);
+
+/*
+ * Contract: kira_cadisplaylink_init
+ *   requires:   link != NULL; min_hz, max_hz, preferred_hz in [10..120].
+ *   ensures:    zeroes *link on error; on 0, configures ProMotion bounds and period.
+ *   terminates: O(1)
+ *   effects:    initializes *link.
+ */
+int kira_cadisplaylink_init(kira_cadisplaylink_t *link,
+                            uint32_t min_hz,
+                            uint32_t max_hz,
+                            uint32_t preferred_hz);
+
+/*
+ * Contract: kira_cadisplaylink_set_preferred_hz
+ *   requires:   link != NULL, preferred_hz in [link->min_hz..link->max_hz].
+ *   ensures:    updates link->preferred_hz and link->frame_period_ns atomically on 0.
+ *   terminates: O(1)
+ *   effects:    updates *link on 0.
+ */
+int kira_cadisplaylink_set_preferred_hz(kira_cadisplaylink_t *link,
+                                        uint32_t preferred_hz);
+
+/*
+ * Contract: kira_cadisplaylink_step
+ *   requires:   link != NULL, out_frame_due != NULL, out_deadline_ns != NULL.
+ *   ensures:    zeroes outputs on error; on 0, advances RunLoop CADisplayLink state,
+ *               records dropped frames if now_ns skipped intervals, and computes next deadline.
+ *   terminates: O(1)
+ *   effects:    updates *link, *out_frame_due, and *out_deadline_ns.
+ */
+int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
+                            uint64_t now_ns,
+                            bool *out_frame_due,
+                            uint64_t *out_deadline_ns);
+
+/*
+ * Contract: kira_uikit_resolve_safe_view_layout
+ *   requires:   metrics != NULL, view_pt != NULL, out != NULL.
+ *   ensures:    zeroes *out on error; on 0, scales logical point view_pt by
+ *               metrics->scale_factor and clamps to safe_rect_px (if respect_safe_area)
+ *               or full display bounds.
+ *   terminates: O(1)
+ *   effects:    writes *out only.
+ */
+int kira_uikit_resolve_safe_view_layout(const kira_uikit_display_metrics_t *metrics,
+                                        const kira_uikit_view_desc_t *view_pt,
+                                        bool respect_safe_area,
+                                        kira_uikit_resolved_view_t *out);
+
+/*
+ * Contract: kira_uikit_gesture_init
+ *   requires:   tracker != NULL.
+ *   ensures:    zeroes *tracker and sets scale_q16 to KIRA_UIKIT_OPACITY_ONE_Q16 (1.0).
+ *   terminates: O(1)
+ *   effects:    initializes *tracker.
+ */
+int kira_uikit_gesture_init(kira_uikit_gesture_tracker_t *tracker);
+
+/*
+ * Contract: kira_uikit_gesture_process_touch
+ *   requires:   tracker != NULL, table != NULL, metrics != NULL, ev != NULL.
+ *   ensures:    validates inputs and dispatches touch through hit-testing and
+ *               tap/pan/pinch gesture recognizer state machine; writes non-NULL outputs.
+ *   terminates: O(table->count * KIRA_UIKIT_MAX_HIERARCHY_DEPTH)
+ *   effects:    updates *tracker and non-NULL out_state, out_kind, out_target_layer.
+ */
+int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
+                                     const kira_uikit_layer_table_t *table,
+                                     const kira_uikit_display_metrics_t *metrics,
+                                     const kira_uitouch_event_t *ev,
+                                     kira_uikit_gesture_state_t *out_state,
+                                     kira_uikit_gesture_kind_t *out_kind,
+                                     uint64_t *out_target_layer);
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.

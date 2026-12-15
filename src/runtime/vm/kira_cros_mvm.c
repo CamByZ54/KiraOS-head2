@@ -641,6 +641,23 @@ int kira_mvm_selftest(void) {
         return -29;
     }
 
+    /* 7. > 4 MiB (6 MiB) 2 MiB MADV_HUGEPAGE guest RAM arena + MADV_DONTNEED balloon reclaim */
+    const size_t guest_arena_bytes = (size_t)6U * 1024U * 1024U;
+    kira_huge_buf_t guest_arena;
+    if (!kira_huge_alloc_tier(guest_arena_bytes, KIRA_HUGE_TIER_2M, true, &guest_arena)) {
+        return -30;
+    }
+    if (!kira_huge_truss_buf_valid(&guest_arena, guest_arena_bytes) ||
+        guest_arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_huge_free(&guest_arena);
+        return -31;
+    }
+    if (!kira_huge_dontneed(guest_arena.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&guest_arena);
+        return -32;
+    }
+    kira_huge_free(&guest_arena);
+
     return 0;
 }
 
@@ -654,7 +671,7 @@ int kira_mvm_selftest(void) {
  * terminates: O(1)
  * effects:  none (pure)
  */
-static int w47_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
+static int mvm_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
     if (map == NULL || map->count == 0u) {
         return -1;
     }
@@ -678,7 +695,7 @@ static int w47_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
  * terminates: O(1)
  * effects:  none (pure)
  */
-static bool w47_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) {
+static bool mvm_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) {
     if (seg_len == 3u && (memcmp(seg, "etc", 3u) == 0 ||
                           memcmp(seg, "sys", 3u) == 0 ||
                           memcmp(seg, "dev", 3u) == 0)) {
@@ -698,7 +715,7 @@ static bool w47_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) 
  * terminates: O(256)
  * effects:  none (pure)
  */
-static int w47_virtiofs_validate_shared_dir(const char shared_dir[256]) {
+static int mvm_virtiofs_validate_shared_dir(const char shared_dir[256]) {
     if (shared_dir == NULL || shared_dir[0] != '/') {
         return -10;
     }
@@ -739,7 +756,7 @@ static int w47_virtiofs_validate_shared_dir(const char shared_dir[256]) {
 
         if (!found_first_seg) {
             found_first_seg = true;
-            if (w47_virtiofs_is_forbidden_root_seg(&shared_dir[seg_start], seg_len)) {
+            if (mvm_virtiofs_is_forbidden_root_seg(&shared_dir[seg_start], seg_len)) {
                 return -14;
             }
         }
@@ -767,17 +784,17 @@ int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg) {
         return -1;
     }
 
-    int rc = w47_virtiofs_validate_shared_dir(cfg->shared_dir);
+    int rc = mvm_virtiofs_validate_shared_dir(cfg->shared_dir);
     if (rc != 0) {
         return rc;
     }
 
-    rc = w47_virtiofs_validate_idmap(&cfg->uid_map);
+    rc = mvm_virtiofs_validate_idmap(&cfg->uid_map);
     if (rc != 0) {
         return -20 + rc;
     }
 
-    rc = w47_virtiofs_validate_idmap(&cfg->gid_map);
+    rc = mvm_virtiofs_validate_idmap(&cfg->gid_map);
     if (rc != 0) {
         return -30 + rc;
     }
@@ -1543,6 +1560,40 @@ int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed) {
 }
 
 /*
+ * Contract: trapvmm_score_exit_anomaly_i8
+ *   requires:   none (invalid/NULL vmm fails closed with 127).
+ *   ensures:    returns 0-float INT8 VM-exit anomaly score in [0, 127].
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t trapvmm_score_exit_anomaly_i8(const kira_trapvmm_t *vmm) {
+    if (!trapvmm_is_valid_ctx(vmm)) {
+        return 127;
+    }
+    int32_t score = 0;
+    if (vmm->stats.rejected_privileged > 0ULL) {
+        score += 48;
+    }
+    if (vmm->stats.rejected_access_violation > 0ULL) {
+        score += 32;
+    }
+    if (vmm->stats.rejected_unmapped > 4ULL) {
+        score += 24;
+    }
+    if (vmm->stats.total_exits >= 16ULL &&
+        (vmm->stats.rejected_privileged + vmm->stats.rejected_access_violation) * 4ULL >=
+            vmm->stats.total_exits) {
+        score += 24;
+    }
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * requires: true
  * ensures:  returns 0 iff all Tier 1/Tier 2 policy and trap-dispatch checks pass
  * terminates: O(1)
@@ -1640,6 +1691,20 @@ int kira_trapvmm_selftest(void) {
     uint32_t flushed = 0u;
     if (kira_trapvmm_flush_coalesced(&vmm, &flushed) != 0 || flushed != 1u) {
         return -12;
+    }
+
+    /* 5. 0-float INT8 TrapVMM exit anomaly scorer */
+    if (trapvmm_score_exit_anomaly_i8(NULL) != 127) {
+        return -13;
+    }
+    if (trapvmm_score_exit_anomaly_i8(&vmm) < 48) {
+        return -14;
+    }
+    vmm.stats.rejected_privileged = 0u;
+    vmm.stats.rejected_access_violation = 0u;
+    vmm.stats.rejected_unmapped = 0u;
+    if (trapvmm_score_exit_anomaly_i8(&vmm) != 0) {
+        return -15;
     }
 
     return 0;

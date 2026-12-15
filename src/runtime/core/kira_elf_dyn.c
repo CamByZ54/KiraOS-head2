@@ -23,19 +23,45 @@
 #define ELF64_PHDR_SIZE   56u
 #define ELF64_DYN_SIZE    16u
 
-/* Little-endian unaligned readers */
-static uint16_t read_u16_le(const uint8_t *p) {
+/*
+ * Read a 16-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..1] is readable.
+ *   ensures:    Returns decoded uint16_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint16_t read_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static uint32_t read_u32_le(const uint8_t *p) {
+/*
+ * Read a 32-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..3] is readable.
+ *   ensures:    Returns decoded uint32_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint32_t read_u32_le(const uint8_t *p) {
     return (uint32_t)p[0]
          | ((uint32_t)p[1] << 8)
          | ((uint32_t)p[2] << 16)
          | ((uint32_t)p[3] << 24);
 }
 
-static uint64_t read_u64_le(const uint8_t *p) {
+/*
+ * Read a 64-bit unsigned integer in little-endian order (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..7] is readable.
+ *   ensures:    Returns decoded uint64_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint64_t read_u64_le(const uint8_t *p) {
     return (uint64_t)p[0]
          | ((uint64_t)p[1] << 8)
          | ((uint64_t)p[2] << 16)
@@ -46,8 +72,16 @@ static uint64_t read_u64_le(const uint8_t *p) {
          | ((uint64_t)p[7] << 56);
 }
 
-/* Overflow-safe range check: offset + size <= total */
-static bool range_in_bounds(uint64_t offset, uint64_t size, size_t total) {
+/*
+ * Overflow-safe range check: offset + size <= total.
+ *
+ * Contract:
+ *   requires:   Any uint64_t offset, size and size_t total.
+ *   ensures:    Returns true iff offset <= total and size <= total - offset.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static inline bool range_in_bounds(uint64_t offset, uint64_t size, size_t total) {
     if (offset > (uint64_t)total) {
         return false;
     }
@@ -57,7 +91,51 @@ static bool range_in_bounds(uint64_t offset, uint64_t size, size_t total) {
     return true;
 }
 
-/* Copy a NUL-terminated string from a strictly bounded byte slice into dst. */
+/*
+ * Score ELF64 dynamic hardening posture using 0-float INT8 arithmetic.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL). Returns 0 for PIE + Full RELRO + NX stack + no RPATH.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static inline int8_t elfdyn_security_anomaly_guard_i8(const kira_elfdyn_info_t *info) {
+    if (info == NULL) {
+        return (int8_t)127;
+    }
+    int32_t score = 0;
+    if (info->has_rpath) {
+        score += 32;
+    }
+    if (!info->security.has_nx_stack) {
+        score += 32;
+    }
+    if (!info->security.has_relro) {
+        score += 24;
+    }
+    if (!info->security.has_bind_now) {
+        score += 16;
+    }
+    if (info->e_type == KIRA_ELFDYN_ET_EXEC && !info->security.is_pie) {
+        score += 16;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Copy a NUL-terminated string from a strictly bounded byte slice into dst.
+ *
+ * Contract:
+ *   requires:   base == NULL || base[0..max_bytes-1] readable; dst == NULL || writable.
+ *   ensures:    Returns true iff NUL terminator found within max_bytes and dst populated.
+ *   terminates: Always terminates in O(max_bytes) time.
+ *   effects:    Mutates dst[0..dst_cap-1] on success.
+ */
 static bool copy_bounded_cstr(const uint8_t *base,
                               size_t max_bytes,
                               char *dst,
@@ -126,6 +204,15 @@ bool kira_elfdyn_vaddr_to_offset(const kira_elfdyn_info_t *info,
     return false;
 }
 
+/*
+ * Parse PT_DYNAMIC tags and resolve DT_STRTAB strings (DT_NEEDED/SONAME/RPATH/RUNPATH).
+ *
+ * Contract:
+ *   requires:   buf[0..len-1] readable; out != NULL with valid dynamic_offset/filesz.
+ *   ensures:    Populates dynamic metadata and strings within bounds; returns KIRA_ELFDYN_OK or ERR_*.
+ *   terminates: Always terminates in O(dynamic_filesz / 16 + needed_count) time.
+ *   effects:    Mutates *out only; no heap allocation or I/O.
+ */
 static int parse_dynamic_section(const uint8_t *buf,
                                  size_t len,
                                  kira_elfdyn_info_t *out) {

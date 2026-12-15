@@ -21,6 +21,13 @@
  * Internal Utilities (Strict C11, Zero External Dependencies)
  * ========================================================================= */
 
+/*
+ * Contract: reg_set_error
+ *   requires:   err may be NULL; msg may be NULL.
+ *   ensures:    populates *err with code, line, col, and bounded NUL-terminated msg.
+ *   terminates: O(min(strlen(msg), sizeof(err->message))).
+ *   effects:    mutates *err if non-NULL.
+ */
 static void reg_set_error(kira_reg_error_t *err, int code, size_t line, size_t col,
                           const char *msg) {
     if (!err) {
@@ -41,6 +48,13 @@ static void reg_set_error(kira_reg_error_t *err, int code, size_t line, size_t c
     }
 }
 
+/*
+ * Contract: reg_strndup
+ *   requires:   s != NULL when n > 0; n < SIZE_MAX.
+ *   ensures:    returns heap-allocated NUL-terminated copy of s[0..n) or NULL.
+ *   terminates: O(n).
+ *   effects:    allocates n + 1 bytes on heap.
+ */
 static char *reg_strndup(const char *s, size_t n) {
     if ((!s && n > 0) || n == SIZE_MAX) {
         return NULL;
@@ -56,6 +70,13 @@ static char *reg_strndup(const char *s, size_t n) {
     return copy;
 }
 
+/*
+ * Contract: reg_strdup
+ *   requires:   s may be NULL.
+ *   ensures:    returns heap-allocated NUL-terminated copy of s or NULL.
+ *   terminates: O(strlen(s)).
+ *   effects:    allocates strlen(s) + 1 bytes on heap.
+ */
 static char *reg_strdup(const char *s) {
     if (!s) {
         return NULL;
@@ -63,6 +84,13 @@ static char *reg_strdup(const char *s) {
     return reg_strndup(s, strlen(s));
 }
 
+/*
+ * Contract: reg_tolower_ascii
+ *   requires:   any unsigned char c.
+ *   ensures:    returns ASCII-lowercased codepoint.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int reg_tolower_ascii(unsigned char c) {
     if (c >= 'A' && c <= 'Z') {
         return (int)(c + ('a' - 'A'));
@@ -70,6 +98,13 @@ static int reg_tolower_ascii(unsigned char c) {
     return (int)c;
 }
 
+/*
+ * Contract: reg_strcasecmp
+ *   requires:   a and b may be NULL or NUL-terminated strings.
+ *   ensures:    returns < 0, 0, or > 0 under ASCII case-folding.
+ *   terminates: O(min(strlen(a), strlen(b))).
+ *   effects:    none (pure).
+ */
 static int reg_strcasecmp(const char *a, const char *b) {
     if (a == b) {
         return 0;
@@ -92,6 +127,13 @@ static int reg_strcasecmp(const char *a, const char *b) {
     return reg_tolower_ascii((unsigned char)*a) - reg_tolower_ascii((unsigned char)*b);
 }
 
+/*
+ * Contract: reg_strncasecmp
+ *   requires:   a != NULL && b != NULL when n > 0.
+ *   ensures:    returns < 0, 0, or > 0 over at most n bytes (ASCII case-insensitive).
+ *   terminates: bounded by n iterations.
+ *   effects:    none (pure).
+ */
 static int reg_strncasecmp(const char *a, const char *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
         int ca = reg_tolower_ascii((unsigned char)a[i]);
@@ -103,6 +145,13 @@ static int reg_strncasecmp(const char *a, const char *b, size_t n) {
     return 0;
 }
 
+/*
+ * Contract: reg_hex_val
+ *   requires:   any char c.
+ *   ensures:    returns [0, 15] for hex digits, else -1.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int reg_hex_val(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -123,12 +172,26 @@ typedef struct {
     size_t cap;
 } reg_buf_t;
 
+/*
+ * Contract: reg_buf_init
+ *   requires:   b != NULL.
+ *   ensures:    zero-initializes dynamic byte buffer *b.
+ *   terminates: O(1).
+ *   effects:    mutates *b.
+ */
 static void reg_buf_init(reg_buf_t *b) {
     b->data = NULL;
     b->len = 0;
     b->cap = 0;
 }
 
+/*
+ * Contract: reg_buf_free
+ *   requires:   b != NULL.
+ *   ensures:    frees b->data and resets *b to empty.
+ *   terminates: O(1).
+ *   effects:    frees heap memory; mutates *b.
+ */
 static void reg_buf_free(reg_buf_t *b) {
     free(b->data);
     b->data = NULL;
@@ -136,6 +199,13 @@ static void reg_buf_free(reg_buf_t *b) {
     b->cap = 0;
 }
 
+/*
+ * Contract: reg_buf_reserve
+ *   requires:   b != NULL.
+ *   ensures:    ensures capacity >= b->len + extra + 1 with overflow check.
+ *   terminates: O(1) amortized (doubling).
+ *   effects:    reallocs b->data; mutates *b.
+ */
 static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
     if (b->len >= SIZE_MAX || extra > SIZE_MAX - 1U - b->len) {
         return KIRA_REG_ERR_OVERFLOW;
@@ -161,6 +231,13 @@ static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_buf_push_char
+ *   requires:   b != NULL.
+ *   ensures:    appends c and NUL-terminator to *b, or returns error.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *b (may realloc).
+ */
 static int reg_buf_push_char(reg_buf_t *b, char c) {
     int rc = reg_buf_reserve(b, 1);
     if (rc != KIRA_REG_OK) {
@@ -171,6 +248,13 @@ static int reg_buf_push_char(reg_buf_t *b, char c) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_buf_push_mem
+ *   requires:   b != NULL; s != NULL when n > 0.
+ *   ensures:    appends n bytes from s and NUL-terminates *b.
+ *   terminates: O(n).
+ *   effects:    mutates *b (may realloc).
+ */
 static int reg_buf_push_mem(reg_buf_t *b, const char *s, size_t n) {
     int rc = reg_buf_reserve(b, n);
     if (rc != KIRA_REG_OK) {
@@ -184,6 +268,13 @@ static int reg_buf_push_mem(reg_buf_t *b, const char *s, size_t n) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_buf_push_str
+ *   requires:   b != NULL && s != NULL.
+ *   ensures:    appends NUL-terminated s to *b.
+ *   terminates: O(strlen(s)).
+ *   effects:    mutates *b (may realloc).
+ */
 static int reg_buf_push_str(reg_buf_t *b, const char *s) {
     return reg_buf_push_mem(b, s, strlen(s));
 }
@@ -192,6 +283,13 @@ static int reg_buf_push_str(reg_buf_t *b, const char *s) {
  * Section / Value Storage Helpers
  * ========================================================================= */
 
+/*
+ * Contract: reg_value_free
+ *   requires:   v may be NULL.
+ *   ensures:    frees v->name and v->str_val and zeroes fields.
+ *   terminates: O(1).
+ *   effects:    frees heap memory; mutates *v.
+ */
 static void reg_value_free(kira_reg_value_t *v) {
     if (!v) {
         return;
@@ -203,6 +301,13 @@ static void reg_value_free(kira_reg_value_t *v) {
     v->dword_val = 0;
 }
 
+/*
+ * Contract: reg_section_free
+ *   requires:   sec may be NULL.
+ *   ensures:    frees sec->path and all sec->values[0..value_count).
+ *   terminates: O(sec->value_count).
+ *   effects:    frees heap memory; mutates *sec.
+ */
 static void reg_section_free(kira_reg_section_t *sec) {
     if (!sec) {
         return;
@@ -218,6 +323,13 @@ static void reg_section_free(kira_reg_section_t *sec) {
     sec->value_cap = 0;
 }
 
+/*
+ * Contract: reg_normalize_value_name
+ *   requires:   name may be NULL.
+ *   ensures:    maps NULL or "@" to "", otherwise returns name unchanged.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static const char *reg_normalize_value_name(const char *name) {
     if (!name || (name[0] == '@' && name[1] == '\0')) {
         return "";
@@ -226,6 +338,13 @@ static const char *reg_normalize_value_name(const char *name) {
 }
 
 /* Unescape Wine section path: collapses "\\" to "\" so logical paths use single backslashes. */
+/*
+ * Contract: reg_unescape_section_path
+ *   requires:   raw != NULL when len > 0.
+ *   ensures:    collapses "\\\\" to "\\" in heap-allocated NUL-terminated path.
+ *   terminates: O(len).
+ *   effects:    allocates <= len + 1 bytes on heap.
+ */
 static char *reg_unescape_section_path(const char *raw, size_t len) {
     if (len == 0U || memchr(raw, '\\', len) == NULL) {
         return reg_strndup(raw, len);
@@ -247,6 +366,13 @@ static char *reg_unescape_section_path(const char *raw, size_t len) {
     return out;
 }
 
+/*
+ * Contract: reg_find_section
+ *   requires:   reg and path may be NULL.
+ *   ensures:    returns matching section pointer (case-insensitive) or NULL.
+ *   terminates: O(reg->section_count).
+ *   effects:    none (pure).
+ */
 static kira_reg_section_t *reg_find_section(const kira_reg_t *reg, const char *path) {
     if (!reg || !path) {
         return NULL;
@@ -259,6 +385,13 @@ static kira_reg_section_t *reg_find_section(const kira_reg_t *reg, const char *p
     return NULL;
 }
 
+/*
+ * Contract: reg_get_or_create_section
+ *   requires:   reg != NULL && path != NULL.
+ *   ensures:    returns existing or newly appended section with optional timestamp, or NULL on OOM.
+ *   terminates: O(reg->section_count).
+ *   effects:    mutates *reg (may realloc reg->sections).
+ */
 static kira_reg_section_t *reg_get_or_create_section(kira_reg_t *reg, const char *path,
                                                      bool has_ts, int64_t ts) {
     kira_reg_section_t *existing = reg_find_section(reg, path);
@@ -297,6 +430,13 @@ static kira_reg_section_t *reg_get_or_create_section(kira_reg_t *reg, const char
     return sec;
 }
 
+/*
+ * Contract: reg_find_value
+ *   requires:   sec may be NULL; name may be NULL.
+ *   ensures:    returns matching value pointer (case-insensitive) or NULL.
+ *   terminates: O(sec->value_count).
+ *   effects:    none (pure).
+ */
 static kira_reg_value_t *reg_find_value(const kira_reg_section_t *sec, const char *name) {
     if (!sec) {
         return NULL;
@@ -310,6 +450,13 @@ static kira_reg_value_t *reg_find_value(const kira_reg_section_t *sec, const cha
     return NULL;
 }
 
+/*
+ * Contract: reg_get_or_create_value
+ *   requires:   sec != NULL.
+ *   ensures:    returns existing or newly appended value slot, or NULL on OOM.
+ *   terminates: O(sec->value_count).
+ *   effects:    mutates *sec (may realloc sec->values).
+ */
 static kira_reg_value_t *reg_get_or_create_value(kira_reg_section_t *sec, const char *name) {
     const char *norm = reg_normalize_value_name(name);
     kira_reg_value_t *existing = reg_find_value(sec, norm);
@@ -342,6 +489,13 @@ static kira_reg_value_t *reg_get_or_create_value(kira_reg_section_t *sec, const 
     return val;
 }
 
+/*
+ * Contract: reg_section_set_raw
+ *   requires:   sec != NULL && raw_rhs != NULL.
+ *   ensures:    stores heap copy of raw_rhs as KIRA_REG_RAW under name.
+ *   terminates: O(sec->value_count + strlen(raw_rhs)).
+ *   effects:    mutates *sec; allocates heap string.
+ */
 static int reg_section_set_raw(kira_reg_section_t *sec, const char *name, const char *raw_rhs) {
     char *copy = reg_strdup(raw_rhs);
     if (!copy) {
@@ -532,12 +686,26 @@ static int reg_parse_quoted_string(const char *s, size_t len, size_t *pos,
     return KIRA_REG_ERR_SYNTAX;
 }
 
+/*
+ * Contract: reg_skip_ws
+ *   requires:   s != NULL when *pos < len; pos != NULL.
+ *   ensures:    advances *pos past horizontal ASCII whitespace (' ', '\t').
+ *   terminates: bounded by len - *pos.
+ *   effects:    mutates *pos.
+ */
 static void reg_skip_ws(const char *s, size_t len, size_t *pos) {
     while (*pos < len && (s[*pos] == ' ' || s[*pos] == '\t')) {
         (*pos)++;
     }
 }
 
+/*
+ * Contract: reg_trim_right
+ *   requires:   s != NULL when len > 0.
+ *   ensures:    returns length excluding trailing ' ', '\t', '\r'.
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 static size_t reg_trim_right(const char *s, size_t len) {
     while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r')) {
         len--;
@@ -1331,6 +1499,13 @@ size_t kira_reg_value_count(const kira_reg_t *reg, const char *section) {
  * Serialization
  * ========================================================================= */
 
+/*
+ * Contract: reg_buf_push_escaped_section
+ *   requires:   b != NULL && path != NULL.
+ *   ensures:    appends path with '\\' escaped as "\\\\" into *b.
+ *   terminates: O(strlen(path)).
+ *   effects:    mutates *b (may realloc).
+ */
 static int reg_buf_push_escaped_section(reg_buf_t *b, const char *path) {
     const char *p = path;
     while (*p != '\0') {
@@ -1355,6 +1530,13 @@ static int reg_buf_push_escaped_section(reg_buf_t *b, const char *path) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_buf_push_quoted
+ *   requires:   b != NULL && s != NULL.
+ *   ensures:    appends s enclosed in '"' with control/quote escapes into *b.
+ *   terminates: O(strlen(s)).
+ *   effects:    mutates *b (may realloc).
+ */
 static int reg_buf_push_quoted(reg_buf_t *b, const char *s) {
     int rc = reg_buf_push_char(b, '"');
     if (rc != KIRA_REG_OK) {
@@ -1503,6 +1685,13 @@ fail:
     return rc;
 }
 
+/*
+ * Contract: reg_fsync_parent_dir
+ *   requires:   path != NULL.
+ *   ensures:    best-effort fsync of parent directory containing path.
+ *   terminates: O(1) syscall.
+ *   effects:    syncs directory metadata on filesystem.
+ */
 static void reg_fsync_parent_dir(const char *path) {
     const char *slash = strrchr(path, '/');
     char *dir_alloc = NULL;
@@ -1691,9 +1880,13 @@ const char *kira_reg_strerror(int code) {
 
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
+#define KIRA_REG_STATIC_SSE42 1
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <nmmintrin.h>
+#define KIRA_REG_RUNTIME_SSE42 1
 #endif
 
-#if !defined(__SSE4_2__)
+#if !defined(KIRA_REG_STATIC_SSE42)
 static const uint32_t reg_crc32c_tab[8][256] = {
     {
         0x00000000u, 0xF26B8303u, 0xE13B70F7u, 0x1350F3F4u, 0xC79A971Fu, 0x35F1141Cu, 0x26A1E7E8u, 0xD4CA64EBu,
@@ -1970,12 +2163,18 @@ static const uint32_t reg_crc32c_tab[8][256] = {
 };
 #endif
 
-static uint32_t reg_crc32c_update(uint32_t crc, const void *data, size_t len) {
-    if (!data || len == 0u) {
-        return crc;
-    }
-    const uint8_t *p = (const uint8_t *)data;
-#if defined(__SSE4_2__)
+#if defined(KIRA_REG_STATIC_SSE42) || defined(KIRA_REG_RUNTIME_SSE42)
+/*
+ * Contract: reg_crc32c_update_sse42
+ *   requires:   p != NULL when len > 0; CPU supports SSE4.2.
+ *   ensures:    returns updated Castagnoli CRC32C using hardware _mm_crc32_*.
+ *   terminates: linear scan of len bytes.
+ *   effects:    none (pure).
+ */
+#if defined(KIRA_REG_RUNTIME_SSE42)
+__attribute__((target("sse4.2")))
+#endif
+static uint32_t reg_crc32c_update_sse42(uint32_t crc, const uint8_t *p, size_t len) {
 #if defined(__x86_64__) || defined(_M_X64)
     uint64_t acc = (uint64_t)crc;
     while (len >= 8u) {
@@ -2001,7 +2200,30 @@ static uint32_t reg_crc32c_update(uint32_t crc, const void *data, size_t len) {
         len--;
     }
     return crc;
+}
+#endif
+
+/*
+ * Contract: reg_crc32c_update
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns updated Castagnoli CRC32C via SSE4.2 (static or CPUID-gated)
+ *               with Slicing-by-8 fallback (zero .bss).
+ *   terminates: linear scan of len bytes.
+ *   effects:    none (pure).
+ */
+static uint32_t reg_crc32c_update(uint32_t crc, const void *data, size_t len) {
+    if (!data || len == 0u) {
+        return crc;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+#if defined(KIRA_REG_STATIC_SSE42)
+    return reg_crc32c_update_sse42(crc, p, len);
 #else
+#if defined(KIRA_REG_RUNTIME_SSE42)
+    if (__builtin_cpu_supports("sse4.2")) {
+        return reg_crc32c_update_sse42(crc, p, len);
+    }
+#endif
     while (len >= 8u) {
         uint32_t lo = ((uint32_t)p[0]       | ((uint32_t)p[1] << 8) |
                        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) ^ crc;
@@ -2041,11 +2263,25 @@ uint32_t kira_hive_crc32c(const void *data, size_t len) {
     return ~reg_crc32c_update(0xFFFFFFFFu, data, len);
 }
 
+/*
+ * Contract: reg_read_le32
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    returns little-endian 32-bit unsigned integer.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t reg_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: reg_rotl32
+ *   requires:   0 < r < 32.
+ *   ensures:    returns 32-bit left rotation of x by r bits.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t reg_rotl32(uint32_t x, uint32_t r) {
     return (x << r) | (x >> (32u - r));
 }
@@ -2330,15 +2566,36 @@ _Static_assert(sizeof(kira_hive_v2_t) <= 128u, "kira_hive_v2_t handle must stay 
 _Static_assert(sizeof(kira_hive_bin_hdr_t) == 32u, "kira_hive_bin_hdr_t must be 32 B");
 _Static_assert(sizeof(kira_hive_cell_v2_t) == 24u, "kira_hive_cell_v2_t must be 24 B");
 
+/*
+ * Contract: reg_align_up8_u32
+ *   requires:   n <= UINT32_MAX - 7u.
+ *   ensures:    returns smallest multiple of 8 >= n.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static inline uint32_t reg_align_up8_u32(uint32_t n) {
     return (n + 7u) & ~7u;
 }
 
+/*
+ * Contract: reg_hive_v2_key_fnv1a
+ *   requires:   key != NULL when key_len > 0.
+ *   ensures:    returns non-zero 32-bit FNV-1a hash (remaps 0 to 1).
+ *   terminates: O(key_len).
+ *   effects:    none (pure).
+ */
 static inline uint32_t reg_hive_v2_key_fnv1a(const void *key, size_t key_len) {
     uint32_t h = kira_hive_fnv1a_32(key, key_len);
     return (h == 0u) ? 1u : h;
 }
 
+/*
+ * Contract: reg_hive_v2_compute_cell_crc
+ *   requires:   cell != NULL; payload != NULL when cell->val_len > 0.
+ *   ensures:    returns Castagnoli CRC32C over cell metadata and payload.
+ *   terminates: O(cell->val_len).
+ *   effects:    none (pure).
+ */
 static uint32_t reg_hive_v2_compute_cell_crc(const kira_hive_cell_v2_t *cell, const void *payload) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &cell->key_hash, sizeof(cell->key_hash));
@@ -2350,6 +2607,13 @@ static uint32_t reg_hive_v2_compute_cell_crc(const kira_hive_cell_v2_t *cell, co
     return ~crc;
 }
 
+/*
+ * Contract: reg_hive_v2_compute_bin_crc
+ *   requires:   hdr != NULL && bin_base != NULL; hdr->used_bytes >= sizeof(*hdr).
+ *   ensures:    returns Castagnoli CRC32C over bin header and used payload.
+ *   terminates: O(hdr->used_bytes).
+ *   effects:    none (pure).
+ */
 static uint32_t reg_hive_v2_compute_bin_crc(const kira_hive_bin_hdr_t *hdr, const uint8_t *bin_base) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &hdr->magic, sizeof(hdr->magic));
@@ -2365,6 +2629,13 @@ static uint32_t reg_hive_v2_compute_bin_crc(const kira_hive_bin_hdr_t *hdr, cons
     return ~crc;
 }
 
+/*
+ * Contract: reg_hive_v2_compute_dir_crc
+ *   requires:   hive != NULL.
+ *   ensures:    returns Castagnoli CRC32C over hive metadata, bin table, and directory index.
+ *   terminates: O(hive->bin_count + hive->index_cap).
+ *   effects:    none (pure).
+ */
 static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &hive->magic, sizeof(hive->magic));
@@ -2422,7 +2693,9 @@ static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
     }
 
     kira_huge_buf_t hbuf;
-    if (!kira_huge_alloc(req, true, &hbuf)) {
+    if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &hbuf) ||
+        !kira_huge_truss_buf_valid(&hbuf, req)) {
+        kira_huge_free(&hbuf);
         return KIRA_REG_ERR_NOMEM;
     }
 
@@ -2450,6 +2723,13 @@ static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_hive_v2_grow_index
+ *   requires:   hive != NULL && hive->dir_ptr != NULL.
+ *   ensures:    doubles index_cap in a 2 MiB HugePage arena and rehashes all slots.
+ *   terminates: O(hive->index_cap).
+ *   effects:    allocates new HugePage arena, frees old arena, mutates *hive.
+ */
 static int reg_hive_v2_grow_index(kira_hive_v2_t *hive) {
     if (hive->index_cap > UINT32_MAX / 2u) {
         return KIRA_REG_ERR_OVERFLOW;
@@ -2467,7 +2747,9 @@ static int reg_hive_v2_grow_index(kira_hive_v2_t *hive) {
     }
 
     kira_huge_buf_t new_dir;
-    if (!kira_huge_alloc(alloc_bytes, true, &new_dir)) {
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &new_dir) ||
+        !kira_huge_truss_buf_valid(&new_dir, alloc_bytes)) {
+        kira_huge_free(&new_dir);
         return KIRA_REG_ERR_NOMEM;
     }
 
@@ -2501,6 +2783,13 @@ static int reg_hive_v2_grow_index(kira_hive_v2_t *hive) {
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: reg_hive_v2_find_slot
+ *   requires:   hive != NULL && hive->dir_ptr != NULL && key_hash != 0.
+ *   ensures:    returns matching slot pointer or NULL (recording first empty slot in *out_slot_idx).
+ *   terminates: bounded by hive->index_cap.
+ *   effects:    writes optional *out_slot_idx.
+ */
 static kira_hive_idx_slot_t *reg_hive_v2_find_slot(const kira_hive_v2_t *hive,
                                                    uint32_t key_hash,
                                                    uint32_t xxh32_hash,
@@ -2541,7 +2830,9 @@ int kira_hive_v2_init(kira_hive_v2_t *hive) {
     memset(hive, 0, sizeof(*hive));
 
     kira_huge_buf_t dir_buf;
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &dir_buf)) {
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &dir_buf) ||
+        !kira_huge_truss_buf_valid(&dir_buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&dir_buf);
         return KIRA_REG_ERR_NOMEM;
     }
 
@@ -2781,15 +3072,87 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
 }
 
 /*
+ * Contract: reg_hive_v2_anomaly_score_i8
+ *   requires:   hive may be NULL.
+ *   ensures:    pure 0-float INT8 anomaly score in [0, 127]; returns 127
+ *               (fail-closed) on NULL, corrupt magic, non-pow2 index_cap,
+ *               dir_crc32c mismatch, or invalid bin metadata.
+ *   terminates: bounded by hive->bin_count.
+ *   effects:    none (pure, zero float, zero BSS).
+ */
+static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
+    if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
+        hive->bin_count == 0u || !kira_huge_truss_is_pow2((size_t)hive->index_cap) ||
+        (hive->index_cap & hive->index_mask) != 0u ||
+        hive->index_used >= hive->index_cap) {
+        return 127;
+    }
+    if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
+        return 127;
+    }
+
+    int32_t score = 0;
+    if (!hive->dir_hugepage_hint) {
+        score += 8;
+    }
+    if ((uint64_t)hive->index_used * 10ULL >= (uint64_t)hive->index_cap * 8ULL) {
+        score += 16;
+    } else if ((uint64_t)hive->index_used * 10ULL >= (uint64_t)hive->index_cap * 7ULL) {
+        score += 8;
+    }
+
+    for (uint32_t i = 0u; i < hive->bin_count; ++i) {
+        const kira_hive_bin_t *b = &hive->bins[i];
+        const uint8_t *bin_base = (const uint8_t *)b->ptr;
+        if (!bin_base || b->capacity < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+            b->used_bytes < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+            b->used_bytes > b->capacity) {
+            return 127;
+        }
+        const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
+        if (bhdr->magic != KIRA_HIVE_BIN_MAGIC || bhdr->bin_id != i ||
+            bhdr->bin_crc32c != b->bin_crc32c ||
+            bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
+            return 127;
+        }
+        if (!b->hugepage_hint) {
+            score += 4;
+        }
+    }
+
+    if (hive->bin_count > 1u && hive->total_allocated_bytes > 0u &&
+        hive->total_payload_bytes * 4ULL < hive->total_allocated_bytes) {
+        score += 10;
+    }
+
+    if (score < 0) {
+        score = 0;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_hive_verify
  *   requires:   hive != NULL.
  *   ensures:    strictly iterative (zero-recursion) verification of dir_crc32c,
  *               every bin's bin_crc32c, every committed cell's bounds/serial/cell_crc32c,
- *               and every occupied hash-index slot's consistency.
+ *               every occupied hash-index slot's consistency, and 0-float INT8 anomaly gate.
  *   terminates: bounded by bin_count, total cells, and index_cap.
  *   effects:    pure read-only verification; O(1) stack.
  */
 int kira_hive_verify(const kira_hive_v2_t *hive) {
+    if (reg_hive_v2_anomaly_score_i8(hive) >= 64) {
+        if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
+            hive->bin_count == 0u || hive->index_cap == 0u ||
+            (hive->index_cap & hive->index_mask) != 0u ||
+            hive->index_used >= hive->index_cap) {
+            return KIRA_REG_ERR_ARGS;
+        }
+        return KIRA_REG_ERR_IO;
+    }
     if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
         hive->bin_count == 0u || hive->index_cap == 0u ||
         (hive->index_cap & hive->index_mask) != 0u ||
@@ -2967,6 +3330,12 @@ int kira_hive_v2_selftest(void) {
     if (kira_hive_verify(&hive) != KIRA_REG_OK) {
         kira_hive_v2_free(&hive);
         return -12;
+    }
+    if ((hive.dir_mapped_len > 0u && !kira_huge_truss_is_aligned(hive.dir_ptr, KIRA_HUGEPAGE_SIZE)) ||
+        reg_hive_v2_anomaly_score_i8(&hive) >= 64 ||
+        reg_hive_v2_anomaly_score_i8(NULL) != 127) {
+        kira_hive_v2_free(&hive);
+        return -13;
     }
 
     kira_hive_v2_free(&hive);

@@ -23,10 +23,24 @@
 /* Internal Little-Endian & Bit Helpers                                       */
 /* ========================================================================== */
 
+/*
+ * Contract: read_u16_le
+ *   requires:   p != NULL with >= 2 readable bytes.
+ *   ensures:    returns little-endian uint16_t decoded from p[0..1].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint16_t read_u16_le(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Contract: read_u32_le
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t decoded from p[0..3].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint32_t read_u32_le(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -34,11 +48,25 @@ static uint32_t read_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: write_u16_le
+ *   requires:   p != NULL with >= 2 writable bytes.
+ *   ensures:    encodes v in little-endian order into p[0..1].
+ *   terminates: O(1).
+ *   effects:    writes p[0..1].
+ */
 static void write_u16_le(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: write_u32_le
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v in little-endian order into p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
 static void write_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -46,6 +74,13 @@ static void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: read_u32_be
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    returns big-endian uint32_t decoded from p[0..3].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint32_t read_u32_be(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -53,6 +88,13 @@ static uint32_t read_u32_be(const uint8_t *p) {
            ((uint32_t)p[3]);
 }
 
+/*
+ * Contract: write_u32_be
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v in big-endian order into p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
 static void write_u32_be(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)((v >> 24) & 0xFFU);
     p[1] = (uint8_t)((v >> 16) & 0xFFU);
@@ -60,11 +102,25 @@ static void write_u32_be(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v & 0xFFU);
 }
 
+/*
+ * Contract: rotl32
+ *   requires:   none.
+ *   ensures:    returns 32-bit left rotation of x by (n & 31) bits.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint32_t rotl32(uint32_t x, unsigned int n) {
     unsigned int shift = n & 31U;
     return (shift == 0U) ? x : ((x << shift) | (x >> (32U - shift)));
 }
 
+/*
+ * Contract: ct_equal_20
+ *   requires:   a != NULL and b != NULL (20 bytes each).
+ *   ensures:    constant-time equality comparison returning true iff a[0..19] == b[0..19].
+ *   terminates: bounded by 20 iterations.
+ *   effects:    none (pure).
+ */
 static bool ct_equal_20(const uint8_t a[20], const uint8_t b[20]) {
     uint8_t diff = 0U;
     for (size_t i = 0U; i < 20U; ++i) {
@@ -73,6 +129,13 @@ static bool ct_equal_20(const uint8_t a[20], const uint8_t b[20]) {
     return diff == 0U;
 }
 
+/*
+ * Contract: is_shell_metachar
+ *   requires:   none.
+ *   ensures:    returns true iff c is a POSIX shell metacharacter.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool is_shell_metachar(unsigned char c) {
     return c == ';' || c == '|' || c == '&' || c == '$' || c == '`' ||
            c == '<' || c == '>' || c == '(' || c == ')' ||
@@ -80,6 +143,13 @@ static bool is_shell_metachar(unsigned char c) {
            c == '"' || c == '*' || c == '?' || c == '!';
 }
 
+/*
+ * Contract: path_has_dotdot_segment
+ *   requires:   none.
+ *   ensures:    returns true iff path contains a '..' segment.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
 static bool path_has_dotdot_segment(const char *path) {
     if (path == NULL) {
         return false;
@@ -104,6 +174,13 @@ static bool path_has_dotdot_segment(const char *path) {
     return false;
 }
 
+/*
+ * Contract: skip_slashes_and_dot_segments
+ *   requires:   p != NULL.
+ *   ensures:    returns pointer past leading '/' and './' segments.
+ *   terminates: bounded by strlen(p).
+ *   effects:    none (pure).
+ */
 static const char *skip_slashes_and_dot_segments(const char *p) {
     for (;;) {
         while (*p == '/') {
@@ -117,6 +194,13 @@ static const char *skip_slashes_and_dot_segments(const char *p) {
     }
 }
 
+/*
+ * Contract: path_has_dir_segment_prefix
+ *   requires:   path != NULL, seg1 != NULL.
+ *   ensures:    returns true iff normalized leading segments match seg1(/seg2).
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
 static bool path_has_dir_segment_prefix(const char *path,
                                         const char *seg1,
                                         const char *seg2) {
@@ -219,6 +303,13 @@ int kira_dxvk_build_launch_env(const char *cache_dir,
 /* RFC 3174 / FIPS 180-4 SHA-1 Implementation                                 */
 /* ========================================================================== */
 
+/*
+ * Contract: sha1_process_block
+ *   requires:   state != NULL (5 words) and block != NULL (64 bytes).
+ *   ensures:    executes one RFC 3174 SHA-1 compression round on state.
+ *   terminates: bounded by 80 rounds.
+ *   effects:    mutates state[0..4].
+ */
 static void sha1_process_block(uint32_t state[5], const uint8_t block[64]) {
     uint32_t w[80];
     for (size_t i = 0U; i < 16U; ++i) {
@@ -272,6 +363,13 @@ typedef struct {
     size_t   block_len;
 } kira_dxvk_sha1_ctx_t;
 
+/*
+ * Contract: sha1_ctx_init
+ *   requires:   ctx != NULL.
+ *   ensures:    initializes SHA-1 IV and resets byte counters.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx.
+ */
 static void sha1_ctx_init(kira_dxvk_sha1_ctx_t *ctx) {
     ctx->state[0] = 0x67452301U;
     ctx->state[1] = 0xEFCDAB89U;
@@ -282,6 +380,13 @@ static void sha1_ctx_init(kira_dxvk_sha1_ctx_t *ctx) {
     ctx->block_len = 0U;
 }
 
+/*
+ * Contract: sha1_ctx_update
+ *   requires:   ctx != NULL; data != NULL when len > 0.
+ *   ensures:    feeds data[0..len) into SHA-1 state with overflow protection.
+ *   terminates: bounded by len / 64 block iterations.
+ *   effects:    mutates *ctx.
+ */
 static kira_dxvk_status_t sha1_ctx_update(kira_dxvk_sha1_ctx_t *ctx,
                                           const uint8_t *data,
                                           size_t len) {
@@ -322,6 +427,13 @@ static kira_dxvk_status_t sha1_ctx_update(kira_dxvk_sha1_ctx_t *ctx,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: sha1_ctx_final
+ *   requires:   ctx != NULL and out_hash != NULL (20 bytes).
+ *   ensures:    applies SHA-1 padding/length and writes 20-byte digest to out_hash.
+ *   terminates: bounded by 2 block compressions.
+ *   effects:    mutates *ctx and out_hash[0..19].
+ */
 static void sha1_ctx_final(kira_dxvk_sha1_ctx_t *ctx,
                            uint8_t out_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
     uint8_t tail[128];
@@ -601,6 +713,13 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
     return KIRA_DXVK_OK;
 }
 
+/*
+ * Contract: cache_same_regular_inode
+ *   requires:   path != NULL and expected != NULL.
+ *   ensures:    returns true iff lstat(path) is regular and matches expected st_dev/st_ino.
+ *   terminates: O(1) lstat syscall.
+ *   effects:    reads filesystem metadata.
+ */
 static bool cache_same_regular_inode(const char *path, const struct stat *expected) {
     struct stat cur;
     if (lstat(path, &cur) != 0) {
@@ -691,8 +810,12 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                                     ? KIRA_HUGEPAGE_SIZE
                                     : (size_t)file_len;
         kira_huge_buf_t stage_arena = { 0 };
-        if (!kira_huge_alloc(ring_cap, false, &stage_arena) ||
-            stage_arena.ptr == NULL) {
+        kira_huge_tier_t tier = (ring_cap >= KIRA_HUGEPAGE_SIZE)
+                                    ? KIRA_HUGE_TIER_2M
+                                    : kira_huge_select_tier(ring_cap);
+        if (!kira_huge_alloc_tier(ring_cap, tier, false, &stage_arena) ||
+            !kira_huge_truss_buf_valid(&stage_arena, ring_cap)) {
+            kira_huge_free(&stage_arena);
             close(fd);
             if (out != NULL) {
                 out->status = KIRA_DXVK_ERR_IO;
@@ -1093,6 +1216,13 @@ kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *
 /* dxvk.conf Helpers                                                          */
 /* ========================================================================== */
 
+/*
+ * Contract: conf_token_safe
+ *   requires:   s != NULL when len > 0.
+ *   ensures:    returns true iff len > 0 and s[0..len) is free of control/shell/delimiter bytes.
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 static bool conf_token_safe(const char *s, size_t len) {
     if (s == NULL || len == 0U) {
         return false;
@@ -1159,6 +1289,13 @@ static bool parse_int32_strict(const char *s, int32_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: equals_ignore_case
+ *   requires:   a != NULL and b != NULL.
+ *   ensures:    returns true iff a and b match ASCII case-insensitively.
+ *   terminates: bounded by min(strlen(a), strlen(b)).
+ *   effects:    none (pure).
+ */
 static bool equals_ignore_case(const char *a, const char *b) {
     while (*a != '\0' && *b != '\0') {
         if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
@@ -1170,6 +1307,13 @@ static bool equals_ignore_case(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/*
+ * Contract: parse_bool_strict
+ *   requires:   s != NULL and out_val != NULL.
+ *   ensures:    parses "true"/"1" or "false"/"0" into *out_val.
+ *   terminates: O(1).
+ *   effects:    writes *out_val on success.
+ */
 static bool parse_bool_strict(const char *s, bool *out_val) {
     if (s == NULL || out_val == NULL) {
         return false;
@@ -1185,6 +1329,13 @@ static bool parse_bool_strict(const char *s, bool *out_val) {
     return false;
 }
 
+/*
+ * Contract: parse_tristate_strict
+ *   requires:   s != NULL and out_val != NULL.
+ *   ensures:    parses "auto"/"true"/"1"/"false"/"0" into *out_val.
+ *   terminates: O(1).
+ *   effects:    writes *out_val on success.
+ */
 static bool parse_tristate_strict(const char *s, kira_dxvk_tristate_t *out_val) {
     if (s == NULL || out_val == NULL) {
         return false;
@@ -1226,6 +1377,13 @@ static bool parse_tristate_strict(const char *s, kira_dxvk_tristate_t *out_val) 
 #define KIRA_DXVK_VK_EXT_MESH_SHADER        (1U << 5) /* VK_EXT_mesh_shader */
 #define KIRA_DXVK_VK_EXT_RAY_TRACING        (1U << 6) /* VK_KHR_ray_tracing_pipeline / ray_query */
 
+/*
+ * Contract: parse_uint32_strict
+ *   requires:   s != NULL and out_val != NULL.
+ *   ensures:    parses unsigned base-10 uint32_t into *out_val.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on success.
+ */
 static bool parse_uint32_strict(const char *s, uint32_t *out_val) {
     uint64_t v = 0ULL;
     if (!parse_uint64_strict(s, &v) || v > (uint64_t)UINT32_MAX) {
@@ -1235,6 +1393,13 @@ static bool parse_uint32_strict(const char *s, uint32_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: parse_uint32_mask_strict
+ *   requires:   s != NULL and out_val != NULL.
+ *   ensures:    parses unsigned base-10 or 0x-hex uint32_t mask into *out_val.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on success.
+ */
 static bool parse_uint32_mask_strict(const char *s, uint32_t *out_val) {
     if (s == NULL || *s == '\0' || out_val == NULL) {
         return false;
@@ -1261,6 +1426,13 @@ static bool parse_uint32_mask_strict(const char *s, uint32_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: validate_feature_level
+ *   requires:   s != NULL.
+ *   ensures:    returns true iff s is a valid D3D11 (or D3D12 when d3d12_only) feature level.
+ *   terminates: bounded by 10 table entries.
+ *   effects:    none (pure).
+ */
 static bool validate_feature_level(const char *s, bool d3d12_only) {
     static const char d3d_levels[][5] = {
         "9_1",  "9_2",  "9_3",
@@ -1374,6 +1546,13 @@ static bool parse_swapchain_resolution(const char *s,
     return true;
 }
 
+/*
+ * Contract: conf_effective_swapchain_buffers
+ *   requires:   conf != NULL.
+ *   ensures:    returns dxgi.numBackBuffers in [1, MAX_BUFFERS] or DEFAULT_BUFFERS.
+ *   terminates: bounded by KIRA_DXVK_CONF_MAX_ENTRIES.
+ *   effects:    none (pure).
+ */
 static uint32_t conf_effective_swapchain_buffers(const kira_dxvk_conf_t *conf) {
     const char *bufs_str = kira_dxvk_conf_get(conf, "dxgi.numBackBuffers");
     if (bufs_str != NULL) {
@@ -1427,6 +1606,13 @@ static bool validate_conf_swapchain_cross_bounds(const kira_dxvk_conf_t *conf,
     return true;
 }
 
+/*
+ * Contract: apply_vk_extension_fallbacks
+ *   requires:   conf != NULL.
+ *   ensures:    disables GPL/Async/HDR/tearing overrides when corresponding Vulkan caps are absent.
+ *   terminates: O(1).
+ *   effects:    mutates *conf.
+ */
 static void apply_vk_extension_fallbacks(kira_dxvk_conf_t *conf, uint32_t vk_ext_mask) {
     /* Fall back to monolithic pipeline compilation when VK_EXT_graphics_pipeline_library is absent. */
     if ((vk_ext_mask & KIRA_DXVK_VK_EXT_GPL) == 0U) {
@@ -2134,6 +2320,13 @@ int kira_dxvk_compat_selftest(void) {
 /* Order-Independent PSO Key & Generation-Tagged State Handles                */
 /* ========================================================================== */
 
+/*
+ * Contract: dxvk_splitmix64
+ *   requires:   none.
+ *   ensures:    returns 64-bit SplitMix64 bijection of x.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint64_t dxvk_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -2311,6 +2504,13 @@ typedef struct {
     uint32_t               active_count;
 } kira_dxvk_state_table_t;
 
+/*
+ * Contract: kira_dxvk_state_table_init
+ *   requires:   tbl != NULL (no-op if NULL).
+ *   ensures:    zero-initializes *tbl and sets initial slot generations to 1.
+ *   terminates: bounded by KIRA_DXVK_STATE_SLOTS.
+ *   effects:    mutates *tbl.
+ */
 static void kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl) {
     if (tbl == NULL) {
         return;
@@ -2321,6 +2521,13 @@ static void kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl) {
     }
 }
 
+/*
+ * Contract: kira_dxvk_state_create
+ *   requires:   tbl != NULL, key != NULL, out_handle != NULL, key->finalized == true.
+ *   ensures:    allocates free slot with non-zero generation and stores *key.
+ *   terminates: bounded by KIRA_DXVK_STATE_SLOTS.
+ *   effects:    mutates *tbl and *out_handle.
+ */
 static kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
                                                  const kira_dxvk_pso_key_t *key,
                                                  kira_dxvk_state_handle_t *out_handle) {
@@ -2343,6 +2550,13 @@ static kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
     return KIRA_DXVK_ERR_TABLE_FULL;
 }
 
+/*
+ * Contract: kira_dxvk_state_lookup
+ *   requires:   tbl != NULL.
+ *   ensures:    returns true iff handle refers to an active non-destroyed slot with matching generation.
+ *   terminates: O(1).
+ *   effects:    writes *out_key if non-NULL and found.
+ */
 static bool kira_dxvk_state_lookup(const kira_dxvk_state_table_t *tbl,
                                    kira_dxvk_state_handle_t handle,
                                    kira_dxvk_pso_key_t *out_key) {
@@ -2361,6 +2575,13 @@ static bool kira_dxvk_state_lookup(const kira_dxvk_state_table_t *tbl,
     return true;
 }
 
+/*
+ * Contract: kira_dxvk_state_destroy
+ *   requires:   tbl != NULL.
+ *   ensures:    invalidates matching slot, increments generation (skipping 0), and zeros key.
+ *   terminates: O(1).
+ *   effects:    mutates *tbl.
+ */
 static kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
                                                   kira_dxvk_state_handle_t handle) {
     if (tbl == NULL || handle.index >= KIRA_DXVK_STATE_SLOTS || handle.generation == 0U) {
@@ -2486,4 +2707,111 @@ int kira_dxvk_layer3_selftest(void) {
 cleanup:
     free(tbl);
     return rc;
+}
+
+/* ========================================================================== */
+/* Layer-3 0-Float INT8 Thermal/Sync & Pipeline Pressure Guard                */
+/* ========================================================================== */
+
+#define KIRA_DXVK_TEMP_MIN_MC    (-50000)
+#define KIRA_DXVK_TEMP_MAX_MC    200000
+#define KIRA_DXVK_TEMP_CUTOFF_MC 92000
+
+/*
+ * Contract: kira_dxvk_score_pipeline_pressure_i8
+ *   requires:   req != NULL and req->pipeline_cache_budget_bytes > 0.
+ *   ensures:    computes 0-float INT8 Q7 pressure score in [0, 127] combining
+ *               cache utilization, sync backend latency, and GPU temperature;
+ *               fails closed to 127 on invalid args or >= 92 C.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+int8_t kira_dxvk_score_pipeline_pressure_i8(const kira_dxvk_compat_req_t *req,
+                                            kira_dxvk_sync_mode_t sync_mode,
+                                            int32_t gpu_temp_mc) {
+    if (req == NULL || req->pipeline_cache_budget_bytes == 0ULL ||
+        gpu_temp_mc < KIRA_DXVK_TEMP_MIN_MC || gpu_temp_mc > KIRA_DXVK_TEMP_MAX_MC ||
+        gpu_temp_mc >= KIRA_DXVK_TEMP_CUTOFF_MC) {
+        return (int8_t)127;
+    }
+
+    uint64_t capped_bytes = (req->pipeline_cache_bytes > req->pipeline_cache_budget_bytes)
+                                ? req->pipeline_cache_budget_bytes
+                                : req->pipeline_cache_bytes;
+    int32_t score = (int32_t)((capped_bytes * 48ULL) / req->pipeline_cache_budget_bytes);
+
+    switch (sync_mode) {
+        case KIRA_DXVK_SYNC_NTSYNC: break;
+        case KIRA_DXVK_SYNC_FSYNC:  score += 8;  break;
+        case KIRA_DXVK_SYNC_ESYNC:  score += 16; break;
+        case KIRA_DXVK_SYNC_NONE:   score += 32; break;
+        default:                    return (int8_t)127;
+    }
+
+    if (gpu_temp_mc >= 75000) {
+        score += ((gpu_temp_mc - 75000) * 47) / (KIRA_DXVK_TEMP_CUTOFF_MC - 75000);
+    }
+
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_dxvk_select_compiler_threads_l3
+ *   requires:   none.
+ *   ensures:    returns bounded DXVK compiler thread count in [1, KIRA_DXVK_MAX_COMPILER_THREADS]
+ *               throttled down under INT8 pressure >= 64 using 0-float arithmetic.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pressure_q7) {
+    uint32_t cores = (online_cores == 0U) ? 1U : online_cores;
+    if (cores > (uint32_t)KIRA_DXVK_MAX_COMPILER_THREADS) {
+        cores = (uint32_t)KIRA_DXVK_MAX_COMPILER_THREADS;
+    }
+    if (pressure_q7 < 0 || pressure_q7 >= 96) {
+        return 1U;
+    }
+    if (pressure_q7 >= 64) {
+        uint32_t throttled = cores / 4U;
+        return (throttled < 1U) ? 1U : throttled;
+    }
+    uint32_t active = (cores > 2U) ? (cores / 2U) : 1U;
+    return active;
+}
+
+/*
+ * Contract: kira_dxvk_l3_guard_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8 pipeline pressure guard and compiler thread scaling (0 = pass).
+ *   terminates: O(1).
+ *   effects:    none.
+ */
+int kira_dxvk_l3_guard_selftest(void) {
+    const kira_dxvk_compat_req_t req = {
+        KIRA_DXVK_API_D3D12, 1U, 3U, KIRA_DXVK_CAP_DX12_REQUIRED,
+        256ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL
+    };
+    if (kira_dxvk_score_pipeline_pressure_i8(NULL, KIRA_DXVK_SYNC_NTSYNC, 60000) != 127) {
+        return -1;
+    }
+    if (kira_dxvk_score_pipeline_pressure_i8(&req, KIRA_DXVK_SYNC_NTSYNC, 92000) != 127) {
+        return -2;
+    }
+    int8_t low_p = kira_dxvk_score_pipeline_pressure_i8(&req, KIRA_DXVK_SYNC_NTSYNC, 60000);
+    if (low_p != 12) {
+        return -3;
+    }
+    if (kira_dxvk_select_compiler_threads_l3(16U, low_p) != 8U) {
+        return -4;
+    }
+    if (kira_dxvk_select_compiler_threads_l3(16U, 96) != 1U) {
+        return -5;
+    }
+    return 0;
 }

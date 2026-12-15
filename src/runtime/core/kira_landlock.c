@@ -5,6 +5,9 @@
 #include "kira_landlock.h"
 #include "kira_hugepage.h"
 
+_Static_assert(sizeof(kira_ll_ruleset_t) < 65536U,
+               "kira_ll_ruleset_t must remain below 64 KiB stack limit");
+
 #include <ctype.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -32,19 +35,25 @@
  *   terminates: always (O(min(a_len, strlen(b)))).
  *   effects:    none (pure).
  */
+static inline unsigned char kira_ll_ascii_tolower(unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z')
+               ? (unsigned char)(c + ((unsigned char)'a' - (unsigned char)'A'))
+               : c;
+}
+
 static bool kira_ll_ieq_n(const char *a, size_t a_len, const char *b) {
-    size_t b_len = strlen(b);
-    if (a_len != b_len) {
+    if (b == NULL || (a == NULL && a_len > 0U)) {
         return false;
     }
-    for (size_t i = 0; i < a_len; ++i) {
-        unsigned char ca = (unsigned char)a[i];
-        unsigned char cb = (unsigned char)b[i];
-        if (tolower(ca) != tolower(cb)) {
+    size_t i = 0U;
+    while (i < a_len && b[i] != '\0') {
+        if (kira_ll_ascii_tolower((unsigned char)a[i]) !=
+            kira_ll_ascii_tolower((unsigned char)b[i])) {
             return false;
         }
+        ++i;
     }
-    return true;
+    return (i == a_len) && (b[i] == '\0');
 }
 
 /*
@@ -1226,7 +1235,7 @@ int kira_ll_compile_policy(const char *policy_text,
     }
 
     kira_huge_buf_t arena;
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena);
         return KIRA_LL_ERR_BUFSIZE;
@@ -2092,12 +2101,15 @@ int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
         return val_rc;
     }
 
-    static const char *const KIRA_LL_RISK_SENSITIVE_ROOTS[] = {
-        "/etc",
-        "/proc",
-        "/sys",
-        "/dev",
-        "/boot"
+    static const struct {
+        const char *path;
+        size_t      len;
+    } KIRA_LL_RISK_SENSITIVE_ROOTS[] = {
+        { "/etc",  4U },
+        { "/proc", 5U },
+        { "/sys",  4U },
+        { "/dev",  4U },
+        { "/boot", 5U }
     };
     const size_t sensitive_count =
         sizeof(KIRA_LL_RISK_SENSITIVE_ROOTS) / sizeof(KIRA_LL_RISK_SENSITIVE_ROOTS[0]);
@@ -2132,8 +2144,9 @@ int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
         }
 
         for (size_t s = 0U; s < sensitive_count; ++s) {
-            const char *sroot = KIRA_LL_RISK_SENSITIVE_ROOTS[s];
-            if (kira_ll_is_ancestor(sroot, strlen(sroot), pr->path, pr->path_len) &&
+            if (kira_ll_is_ancestor(KIRA_LL_RISK_SENSITIVE_ROOTS[s].path,
+                                    KIRA_LL_RISK_SENSITIVE_ROOTS[s].len,
+                                    pr->path, pr->path_len) &&
                 (allowed & write_mask) != 0ULL) {
                 out_report->flags |= KIRA_LL_RISK_FLAG_SENSITIVE_WRITE;
                 if (out_report->sensitive_path_count < UINT16_MAX) {

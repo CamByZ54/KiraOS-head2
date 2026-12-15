@@ -223,6 +223,10 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
         if (!out->buf.hugepage_hint) {
             out->buf.hugepage_hint =
                 kira_huge_advise_tier(out->buf.ptr, out->buf.mapped_len, KIRA_HUGE_TIER_2M);
+            if (!out->buf.hugepage_hint) {
+                out->buf.hugepage_hint =
+                    kira_huge_advise_collapse(out->buf.ptr, out->buf.mapped_len);
+            }
         }
     }
     out->requested_bytes = parcel_bytes;
@@ -309,6 +313,9 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
     uint64_t total_sg = 0U;
     for (uint32_t i = 0U; i < tx->seg_count; ++i) {
         const kira_bbox_sg_seg_t *seg = &tx->segs[i];
+        if ((seg->flags & ~KIRA_BBOX_TF_MEMFD_ZC) != 0U) {
+            return KIRA_BBOX_ERR_SG_BOUNDS;
+        }
         if (seg->length == 0U || seg->length > tx->arena_bytes) {
             return KIRA_BBOX_ERR_SG_BOUNDS;
         }

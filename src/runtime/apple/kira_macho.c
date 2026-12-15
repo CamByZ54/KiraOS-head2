@@ -703,6 +703,85 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
             out->cryptid   = cryptid;
         }
         out->has_encryption_info = true;
+    } else if (cmd == KIRA_MACHO_LC_SYMTAB) {
+        if (out->has_symtab || cmdsize != KIRA_MACHO_SYMTAB_CMD_SIZE) {
+            return KIRA_MACHO_ERR_LC_INVALID;
+        }
+        uint32_t symoff  = read_u32(cmd_ptr + 8, be);
+        uint32_t nsyms   = read_u32(cmd_ptr + 12, be);
+        uint32_t stroff  = read_u32(cmd_ptr + 16, be);
+        uint32_t strsize = read_u32(cmd_ptr + 20, be);
+        if (nsyms > 0U) {
+            uint64_t sym_bytes = (uint64_t)nsyms * (uint64_t)KIRA_MACHO_NLIST64_SIZE;
+            if ((uint64_t)symoff < cmd_end ||
+                !range_ok((uint64_t)symoff, sym_bytes, slice_len)) {
+                return KIRA_MACHO_ERR_LC_BOUNDS;
+            }
+        }
+        if (strsize > 0U) {
+            if ((uint64_t)stroff < cmd_end ||
+                !range_ok((uint64_t)stroff, (uint64_t)strsize, slice_len)) {
+                return KIRA_MACHO_ERR_LC_BOUNDS;
+            }
+        }
+        out->has_symtab = true;
+        out->symoff     = symoff;
+        out->nsyms      = nsyms;
+        out->stroff     = stroff;
+        out->strsize    = strsize;
+    } else if (cmd == KIRA_MACHO_LC_DYSYMTAB) {
+        if (out->has_dysymtab || cmdsize != KIRA_MACHO_DYSYMTAB_CMD_SIZE) {
+            return KIRA_MACHO_ERR_LC_INVALID;
+        }
+        uint32_t ilocalsym      = read_u32(cmd_ptr + 8, be);
+        uint32_t nlocalsym      = read_u32(cmd_ptr + 12, be);
+        uint32_t iextdefsym     = read_u32(cmd_ptr + 16, be);
+        uint32_t nextdefsym     = read_u32(cmd_ptr + 20, be);
+        uint32_t iundefsym      = read_u32(cmd_ptr + 24, be);
+        uint32_t nundefsym      = read_u32(cmd_ptr + 28, be);
+        uint32_t tocoff         = read_u32(cmd_ptr + 32, be);
+        uint32_t ntoc           = read_u32(cmd_ptr + 36, be);
+        uint32_t modtaboff      = read_u32(cmd_ptr + 40, be);
+        uint32_t nmodtab        = read_u32(cmd_ptr + 44, be);
+        uint32_t extrefsymoff   = read_u32(cmd_ptr + 48, be);
+        uint32_t nextrefsyms    = read_u32(cmd_ptr + 52, be);
+        uint32_t indirectsymoff = read_u32(cmd_ptr + 56, be);
+        uint32_t nindirectsyms  = read_u32(cmd_ptr + 60, be);
+        uint32_t extreloff      = read_u32(cmd_ptr + 64, be);
+        uint32_t nextrel        = read_u32(cmd_ptr + 68, be);
+        uint32_t locreloff      = read_u32(cmd_ptr + 72, be);
+        uint32_t nlocrel        = read_u32(cmd_ptr + 76, be);
+
+        const struct {
+            uint32_t off;
+            uint32_t cnt;
+            uint64_t esz;
+        } tabs[6] = {
+            { tocoff,         ntoc,          8ULL },
+            { modtaboff,      nmodtab,       (uint64_t)KIRA_MACHO_DYNLIB_MOD64_SIZE },
+            { extrefsymoff,   nextrefsyms,   4ULL },
+            { indirectsymoff, nindirectsyms, 4ULL },
+            { extreloff,      nextrel,       (uint64_t)KIRA_MACHO_RELOC_SIZE },
+            { locreloff,      nlocrel,       (uint64_t)KIRA_MACHO_RELOC_SIZE }
+        };
+        for (size_t t = 0U; t < 6U; t++) {
+            if (tabs[t].cnt > 0U) {
+                uint64_t bytes = (uint64_t)tabs[t].cnt * tabs[t].esz;
+                if ((uint64_t)tabs[t].off < cmd_end ||
+                    !range_ok((uint64_t)tabs[t].off, bytes, slice_len)) {
+                    return KIRA_MACHO_ERR_LC_BOUNDS;
+                }
+            }
+        }
+        out->has_dysymtab   = true;
+        out->ilocalsym      = ilocalsym;
+        out->nlocalsym      = nlocalsym;
+        out->iextdefsym     = iextdefsym;
+        out->nextdefsym     = nextdefsym;
+        out->iundefsym      = iundefsym;
+        out->nundefsym      = nundefsym;
+        out->indirectsymoff = indirectsymoff;
+        out->nindirectsyms  = nindirectsyms;
     }
 
     return KIRA_MACHO_OK;
@@ -711,12 +790,13 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
 /*
  * Contract: record_segment_in_slice
  *   requires:   seg != NULL, out != NULL.
- *   ensures:    updates W^X flags, __LINKEDIT metadata, and bounded segment table.
+ *   ensures:    rejects duplicate __LINKEDIT segments, updates W^X flags,
+ *               __LINKEDIT metadata, and bounded segment table.
  *   terminates: O(1)
  *   effects:    writes *out.
  */
-static void record_segment_in_slice(const kira_macho_segment_t *seg,
-                                    kira_macho_slice_t *out) {
+static int record_segment_in_slice(const kira_macho_segment_t *seg,
+                                   kira_macho_slice_t *out) {
     if ((seg->initprot & (KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE)) ==
         (KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE)) {
         out->has_wx_segment = true;
@@ -726,6 +806,9 @@ static void record_segment_in_slice(const kira_macho_segment_t *seg,
         out->has_wx_segment = true;
     }
     if (strcmp(seg->segname, "__LINKEDIT") == 0) {
+        if (out->has_linkedit) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
         out->has_linkedit      = true;
         out->linkedit_fileoff  = seg->fileoff;
         out->linkedit_filesize = seg->filesize;
@@ -738,71 +821,128 @@ static void record_segment_in_slice(const kira_macho_segment_t *seg,
     if (out->segment_count < KIRA_MACHO_MAX_SEGMENTS) {
         out->segments[out->segment_count++] = *seg;
     }
+    return KIRA_MACHO_OK;
 }
 
 /*
  * Contract: finalize_linkedit_containment
  *   requires:   out != NULL.
- *   ensures:    returns KIRA_MACHO_OK iff all __LINKEDIT blobs are contained inside
- *               __LINKEDIT and pairwise non-overlapping.
- *   terminates: O(1)
+ *   ensures:    validates LC_DYSYMTAB indices against LC_SYMTAB nsyms and returns
+ *               KIRA_MACHO_OK iff all __LINKEDIT blobs (code signature, chained
+ *               fixups, exports trie, symtab, strtab, indirectsyms) are contained
+ *               inside __LINKEDIT and pairwise non-overlapping.
+ *   terminates: O(1) (at most 6 blobs checked pairwise)
  *   effects:    updates out->linkedit_contained.
  */
 static int finalize_linkedit_containment(kira_macho_slice_t *out) {
+    if (out->has_dysymtab) {
+        bool has_sym_ranges = (out->nlocalsym > 0U || out->ilocalsym > 0U ||
+                               out->nextdefsym > 0U || out->iextdefsym > 0U ||
+                               out->nundefsym > 0U || out->iundefsym > 0U);
+        if (has_sym_ranges) {
+            if (!out->has_symtab) {
+                out->linkedit_contained = false;
+                return KIRA_MACHO_ERR_LC_BOUNDS;
+            }
+            if (out->ilocalsym > out->nsyms ||
+                out->nlocalsym > (out->nsyms - out->ilocalsym) ||
+                out->iextdefsym > out->nsyms ||
+                out->nextdefsym > (out->nsyms - out->iextdefsym) ||
+                out->iundefsym > out->nsyms ||
+                out->nundefsym > (out->nsyms - out->iundefsym)) {
+                out->linkedit_contained = false;
+                return KIRA_MACHO_ERR_LC_BOUNDS;
+            }
+        }
+    }
+
+    if (out->has_symtab && out->nsyms > 0U && out->strsize > 0U) {
+        uint64_t sym_bytes = (uint64_t)out->nsyms * (uint64_t)KIRA_MACHO_NLIST64_SIZE;
+        if (ranges_overlap((uint64_t)out->symoff, sym_bytes,
+                           (uint64_t)out->stroff, (uint64_t)out->strsize)) {
+            out->linkedit_contained = false;
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+    }
+
     bool needs_linkedit = out->has_code_signature ||
                           out->has_chained_fixups ||
                           out->has_exports_trie;
-    if (!needs_linkedit) {
-        out->linkedit_contained = !out->has_linkedit ||
-                                  range_ok(out->linkedit_fileoff,
-                                           out->linkedit_filesize,
-                                           out->slice_size);
+    if (!needs_linkedit && !out->has_linkedit) {
+        out->linkedit_contained = true;
         return KIRA_MACHO_OK;
     }
     if (!out->has_linkedit) {
         out->linkedit_contained = false;
         return KIRA_MACHO_ERR_LINKEDIT;
     }
-    if (out->has_code_signature &&
-        !subrange_ok((uint64_t)out->codesig_offset, (uint64_t)out->codesig_size,
-                     out->linkedit_fileoff, out->linkedit_filesize)) {
+    if (!range_ok(out->linkedit_fileoff, out->linkedit_filesize, out->slice_size)) {
         out->linkedit_contained = false;
         return KIRA_MACHO_ERR_LINKEDIT;
     }
-    if (out->has_chained_fixups &&
-        !subrange_ok((uint64_t)out->chained_fixups_off, (uint64_t)out->chained_fixups_size,
-                     out->linkedit_fileoff, out->linkedit_filesize)) {
-        out->linkedit_contained = false;
-        return KIRA_MACHO_ERR_LINKEDIT;
+
+    struct {
+        uint64_t off;
+        uint64_t sz;
+    } blobs[6];
+    size_t nblobs = 0U;
+
+    if (out->has_code_signature) {
+        blobs[nblobs].off = (uint64_t)out->codesig_offset;
+        blobs[nblobs].sz  = (uint64_t)out->codesig_size;
+        nblobs++;
     }
-    if (out->has_exports_trie &&
-        !subrange_ok((uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size,
-                     out->linkedit_fileoff, out->linkedit_filesize)) {
-        out->linkedit_contained = false;
-        return KIRA_MACHO_ERR_LINKEDIT;
+    if (out->has_chained_fixups) {
+        blobs[nblobs].off = (uint64_t)out->chained_fixups_off;
+        blobs[nblobs].sz  = (uint64_t)out->chained_fixups_size;
+        nblobs++;
     }
-    if (out->has_code_signature && out->has_chained_fixups &&
-        ranges_overlap((uint64_t)out->codesig_offset, (uint64_t)out->codesig_size,
-                       (uint64_t)out->chained_fixups_off, (uint64_t)out->chained_fixups_size)) {
-        out->linkedit_contained = false;
-        return KIRA_MACHO_ERR_LINKEDIT;
+    if (out->has_exports_trie) {
+        blobs[nblobs].off = (uint64_t)out->exports_trie_off;
+        blobs[nblobs].sz  = (uint64_t)out->exports_trie_size;
+        nblobs++;
     }
-    if (out->has_code_signature && out->has_exports_trie &&
-        ranges_overlap((uint64_t)out->codesig_offset, (uint64_t)out->codesig_size,
-                       (uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size)) {
-        out->linkedit_contained = false;
-        return KIRA_MACHO_ERR_LINKEDIT;
+    if (out->has_symtab && out->nsyms > 0U) {
+        blobs[nblobs].off = (uint64_t)out->symoff;
+        blobs[nblobs].sz  = (uint64_t)out->nsyms * (uint64_t)KIRA_MACHO_NLIST64_SIZE;
+        nblobs++;
     }
-    if (out->has_chained_fixups && out->has_exports_trie &&
-        ranges_overlap((uint64_t)out->chained_fixups_off, (uint64_t)out->chained_fixups_size,
-                       (uint64_t)out->exports_trie_off, (uint64_t)out->exports_trie_size)) {
-        out->linkedit_contained = false;
-        return KIRA_MACHO_ERR_LINKEDIT;
+    if (out->has_symtab && out->strsize > 0U) {
+        blobs[nblobs].off = (uint64_t)out->stroff;
+        blobs[nblobs].sz  = (uint64_t)out->strsize;
+        nblobs++;
     }
+    if (out->has_dysymtab && out->nindirectsyms > 0U) {
+        blobs[nblobs].off = (uint64_t)out->indirectsymoff;
+        blobs[nblobs].sz  = (uint64_t)out->nindirectsyms * 4ULL;
+        nblobs++;
+    }
+
+    for (size_t i = 0U; i < nblobs; i++) {
+        if (!subrange_ok(blobs[i].off, blobs[i].sz,
+                         out->linkedit_fileoff, out->linkedit_filesize)) {
+            out->linkedit_contained = false;
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        for (size_t j = i + 1U; j < nblobs; j++) {
+            if (ranges_overlap(blobs[i].off, blobs[i].sz, blobs[j].off, blobs[j].sz)) {
+                out->linkedit_contained = false;
+                return KIRA_MACHO_ERR_LINKEDIT;
+            }
+        }
+    }
+
     out->linkedit_contained = true;
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_detect_format
+ *   requires:   buf != NULL when len > 0.
+ *   ensures:    returns detected Mach-O or FAT magic format, or KIRA_MACHO_FMT_INVALID.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 kira_macho_format_t kira_macho_detect_format(const uint8_t *buf, size_t len) {
     if (!buf || len < 4U) {
         return KIRA_MACHO_FMT_UNKNOWN;
@@ -822,6 +962,13 @@ kira_macho_format_t kira_macho_detect_format(const uint8_t *buf, size_t len) {
     return KIRA_MACHO_FMT_UNKNOWN;
 }
 
+/*
+ * Contract: kira_macho_parse_slice
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates Mach-O header and load commands within len; populates *out on OK.
+ *   terminates: O(ncmds) bounded by KIRA_MACHO_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
+ */
 int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *out) {
     if (!buf || !out) {
         return KIRA_MACHO_ERR_ARGS;
@@ -893,7 +1040,10 @@ int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *o
             if (err != KIRA_MACHO_OK) {
                 goto fail;
             }
-            record_segment_in_slice(&seg, out);
+            err = record_segment_in_slice(&seg, out);
+            if (err != KIRA_MACHO_OK) {
+                goto fail;
+            }
         } else {
             err = apply_load_command_common(cmd_ptr, cmd, cmdsize, cmd_end,
                                             (uint64_t)len, be, out);
@@ -921,6 +1071,13 @@ fail:
     return err;
 }
 
+/*
+ * Contract: kira_macho_parse_slice_fd
+ *   requires:   fd >= 0, out != NULL.
+ *   ensures:    reads and validates Mach-O slice at slice_offset from fd; populates *out on OK.
+ *   terminates: O(ncmds) bounded by KIRA_MACHO_MAX_LOAD_CMDS.
+ *   effects:    pread() on fd, writes *out.
+ */
 int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size, kira_macho_slice_t *out) {
     uint8_t hdr[KIRA_MACHO_HEADER64_SIZE];
     uint8_t win[KIRA_MACHO_STREAM_BUF_SIZE]; /* 16 KiB pread streaming window */
@@ -1029,7 +1186,10 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
                 if (err != KIRA_MACHO_OK) {
                     goto fail;
                 }
-                record_segment_in_slice(&seg, out);
+                err = record_segment_in_slice(&seg, out);
+            if (err != KIRA_MACHO_OK) {
+                goto fail;
+            }
             } else {
                 err = apply_load_command_common(cmd_ptr, cmd, cmdsize, cmd_end,
                                                 slice_size, be, out);
@@ -1091,7 +1251,10 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             }
             win_off = 0ULL;
             win_len = 0U;
-            record_segment_in_slice(&seg, out);
+            err = record_segment_in_slice(&seg, out);
+            if (err != KIRA_MACHO_OK) {
+                goto fail;
+            }
         } else {
             err = KIRA_MACHO_ERR_LC_BOUNDS;
             goto fail;
@@ -1178,6 +1341,13 @@ static int validate_fat_descs(const uint8_t *table_buf,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_parse_fat_index
+ *   requires:   buf != NULL, out_idx != NULL.
+ *   ensures:    parses FAT/FAT64 header and slice descriptors with overlap checks into *out_idx.
+ *   terminates: O(nfat_arch^2) bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    writes *out_idx.
+ */
 int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_index_t *out_idx) {
     if (!buf || !out_idx) {
         return KIRA_MACHO_ERR_ARGS;
@@ -1265,6 +1435,13 @@ int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_in
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_parse_fat_index_fd
+ *   requires:   fd >= 0, out_idx != NULL.
+ *   ensures:    reads and validates FAT/FAT64 index from fd into *out_idx.
+ *   terminates: O(nfat_arch^2) bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    pread() on fd, writes *out_idx.
+ */
 int kira_macho_parse_fat_index_fd(int fd, uint64_t file_size, kira_macho_fat_index_t *out_idx) {
     uint8_t fat_buf[KIRA_MACHO_FAT_HEADER_SIZE +
                     (KIRA_MACHO_MAX_FAT_ARCHS * KIRA_MACHO_FAT_ARCH64_SIZE)];
@@ -1381,6 +1558,13 @@ int kira_macho_parse_fat_index_fd(int fd, uint64_t file_size, kira_macho_fat_ind
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_parse
+ *   requires:   buf != NULL, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out_idx and optional *out_primary are validated.
+ *   terminates: bounded by slice_count, ncmds, and nsects.
+ *   effects:    writes *out_idx and *out_primary (if non-NULL).
+ */
 int kira_macho_parse(const uint8_t *buf,
                      size_t len,
                      kira_macho_fat_index_t *out_idx,
@@ -1430,6 +1614,14 @@ int kira_macho_parse(const uint8_t *buf,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_parse_file
+ *   requires:   path != NULL, out_idx != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out_idx and optional *out_primary are stream-parsed
+ *               from regular file at path without whole-file allocation.
+ *   terminates: bounded by slice_count, ncmds, and nsects.
+ *   effects:    opens/reads/closes regular file, writes *out_idx and *out_primary.
+ */
 int kira_macho_parse_file(const char *path,
                           kira_macho_fat_index_t *out_idx,
                           kira_macho_slice_t *out_primary) {
@@ -1493,6 +1685,13 @@ int kira_macho_parse_file(const char *path,
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_verify_truss_wx
+ *   requires:   slice != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff no W^X violations and __LINKEDIT containment holds.
+ *   terminates: O(segment_count) bounded by KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    none (pure).
+ */
 int kira_macho_verify_truss_wx(const kira_macho_slice_t *slice) {
     if (!slice) {
         return KIRA_MACHO_ERR_ARGS;
@@ -1521,6 +1720,13 @@ int kira_macho_verify_truss_wx(const kira_macho_slice_t *slice) {
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_free_exec_arena
+ *   requires:   none (NULL-safe).
+ *   ensures:    frees arena->arena via kira_huge_free and zeroes *arena.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees arena memory and zeroes *arena.
+ */
 void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena) {
     if (!arena) {
         return;
@@ -1529,15 +1735,18 @@ void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena) {
     memset(arena, 0, sizeof(*arena));
 }
 
-int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
-                                  const uint8_t *slice_bytes,
-                                  size_t slice_len,
-                                  kira_macho_exec_arena_t *out_arena) {
-    if (!slice || !slice_bytes || slice_len == 0U || !out_arena) {
-        return KIRA_MACHO_ERR_ARGS;
-    }
-    memset(out_arena, 0, sizeof(*out_arena));
-
+/*
+ * Contract: prepare_exec_arena_layout
+ *   requires:   slice != NULL, slice_len > 0, out_arena != NULL, out_alloc_size != NULL.
+ *   ensures:    verifies W^X, checks segment non-overlap and bounds within slice_len,
+ *               allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc.
+ *   terminates: bounded by segment_count^2 <= 256 iterations.
+ *   effects:    allocates hugepage-backed arena and initializes out_arena->vm_base/vm_span.
+ */
+static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
+                                     uint64_t slice_len,
+                                     kira_macho_exec_arena_t *out_arena,
+                                     size_t *out_alloc_size) {
     int rc = kira_macho_verify_truss_wx(slice);
     if (rc != KIRA_MACHO_OK) {
         return rc;
@@ -1558,8 +1767,9 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
             continue;
         }
         if (seg->vmsize > UINT64_MAX - seg->vmaddr ||
+            seg->vmsize > (uint64_t)SIZE_MAX ||
             seg->filesize > seg->vmsize ||
-            !range_ok(seg->fileoff, seg->filesize, (uint64_t)slice_len)) {
+            !range_ok(seg->fileoff, seg->filesize, slice_len)) {
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
         for (uint32_t j = i + 1U; j < nsegs; j++) {
@@ -1602,36 +1812,24 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
 
     out_arena->vm_base = vm_base;
     out_arena->vm_span = (uint64_t)alloc_size;
+    *out_alloc_size = alloc_size;
+    return KIRA_MACHO_OK;
+}
 
+/*
+ * Contract: finalize_exec_arena_entry_and_wx
+ *   requires:   slice != NULL, out_arena != NULL with mapped_segs populated, alloc_size > 0.
+ *   ensures:    resolves executable non-writable entry point (if present) and applies
+ *               per-segment W^X mprotect on POSIX mmap arenas.
+ *   terminates: bounded by mapped_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    updates entry fields, calls mprotect, sets wx_sealed; frees arena on error.
+ */
+static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
+                                            kira_macho_exec_arena_t *out_arena,
+                                            size_t alloc_size) {
+    uint64_t vm_base = out_arena->vm_base;
     uint8_t *base_ptr = (uint8_t *)out_arena->arena.ptr;
-    for (uint32_t i = 0U; i < nsegs; i++) {
-        const kira_macho_segment_t *seg = &slice->segments[i];
-        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
-            continue;
-        }
-        uint64_t arena_off = seg->vmaddr - vm_base;
-        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
-            kira_macho_free_exec_arena(out_arena);
-            return KIRA_MACHO_ERR_SEG_BOUNDS;
-        }
-        if (seg->filesize > 0ULL) {
-            memcpy(base_ptr + (size_t)arena_off,
-                   slice_bytes + (size_t)seg->fileoff,
-                   (size_t)seg->filesize);
-        }
 
-        kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[out_arena->mapped_count++];
-        ms->vmaddr       = seg->vmaddr;
-        ms->vmsize       = seg->vmsize;
-        ms->fileoff      = seg->fileoff;
-        ms->filesize     = seg->filesize;
-        ms->arena_offset = arena_off;
-        ms->initprot     = seg->initprot;
-        ms->maxprot      = seg->maxprot;
-        memcpy(ms->segname, seg->segname, sizeof(ms->segname));
-    }
-
-    /* Resolve entry point and verify it lands in an executable, non-writable segment */
     if (slice->has_main || slice->has_unixthread) {
         bool found_entry = false;
         for (uint32_t i = 0U; i < out_arena->mapped_count; i++) {
@@ -1671,7 +1869,6 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
         }
     }
 
-    /* Apply strict per-segment W^X mprotect on POSIX mmap arenas */
 #if defined(__unix__) || defined(__APPLE__)
     if (out_arena->arena.mapped_len > 0U) {
         long psize = sysconf(_SC_PAGESIZE);
@@ -1681,6 +1878,10 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
             if ((ms->arena_offset & (uint64_t)(page_bytes - 1U)) != 0ULL) {
                 kira_macho_free_exec_arena(out_arena);
                 return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            if (ms->vmsize > (uint64_t)SIZE_MAX) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_TOO_LARGE;
             }
             size_t prot_len = kira_huge_align_up((size_t)ms->vmsize, page_bytes);
             if (prot_len == 0U || !range_ok(ms->arena_offset, (uint64_t)prot_len, (uint64_t)alloc_size)) {
@@ -1714,6 +1915,133 @@ int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
 }
 
 /*
+ * Contract: kira_macho_prepare_exec_arena
+ *   requires:   slice != NULL, slice_bytes != NULL, slice_len > 0, out_arena != NULL.
+ *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, copies file-backed
+ *               segments, resolves executable entry point, and applies W^X mprotect.
+ *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    allocates hugepage-backed arena, writes *out_arena, calls mprotect.
+ */
+int kira_macho_prepare_exec_arena(const kira_macho_slice_t *slice,
+                                  const uint8_t *slice_bytes,
+                                  size_t slice_len,
+                                  kira_macho_exec_arena_t *out_arena) {
+    if (!slice || !slice_bytes || slice_len == 0U || !out_arena) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    memset(out_arena, 0, sizeof(*out_arena));
+
+    size_t alloc_size = 0U;
+    int rc = prepare_exec_arena_layout(slice, (uint64_t)slice_len, out_arena, &alloc_size);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    uint8_t *base_ptr = (uint8_t *)out_arena->arena.ptr;
+    uint64_t vm_base = out_arena->vm_base;
+    for (uint32_t i = 0U; i < slice->segment_count; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        if (out_arena->mapped_count >= KIRA_MACHO_MAX_SEGMENTS) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        uint64_t arena_off = seg->vmaddr - vm_base;
+        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (seg->filesize > 0ULL) {
+            memcpy(base_ptr + (size_t)arena_off,
+                   slice_bytes + (size_t)seg->fileoff,
+                   (size_t)seg->filesize);
+        }
+
+        kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[out_arena->mapped_count++];
+        ms->vmaddr       = seg->vmaddr;
+        ms->vmsize       = seg->vmsize;
+        ms->fileoff      = seg->fileoff;
+        ms->filesize     = seg->filesize;
+        ms->arena_offset = arena_off;
+        ms->initprot     = seg->initprot;
+        ms->maxprot      = seg->maxprot;
+        memcpy(ms->segname, seg->segname, sizeof(ms->segname));
+    }
+
+    return finalize_exec_arena_entry_and_wx(slice, out_arena, alloc_size);
+}
+
+/*
+ * Contract: kira_macho_prepare_exec_arena_fd
+ *   requires:   slice != NULL, fd >= 0, out_arena != NULL.
+ *   ensures:    on KIRA_MACHO_OK, verifies W^X, checks segment non-overlap, allocates a
+ *               >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc, streams file-backed
+ *               segments via pread_exact, resolves entry point, and applies W^X mprotect.
+ *   terminates: bounded by segment_count <= KIRA_MACHO_MAX_SEGMENTS and segment filesize.
+ *   effects:    reads fd via pread, allocates hugepage-backed arena, writes *out_arena, calls mprotect.
+ */
+int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
+                                     int fd,
+                                     kira_macho_exec_arena_t *out_arena) {
+    if (!slice || fd < 0 || !out_arena || slice->slice_size == 0ULL) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    memset(out_arena, 0, sizeof(*out_arena));
+
+    size_t alloc_size = 0U;
+    int rc = prepare_exec_arena_layout(slice, slice->slice_size, out_arena, &alloc_size);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    uint8_t *base_ptr = (uint8_t *)out_arena->arena.ptr;
+    uint64_t vm_base = out_arena->vm_base;
+    for (uint32_t i = 0U; i < slice->segment_count; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        if (out_arena->mapped_count >= KIRA_MACHO_MAX_SEGMENTS) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        uint64_t arena_off = seg->vmaddr - vm_base;
+        if (!range_ok(arena_off, seg->vmsize, (uint64_t)alloc_size)) {
+            kira_macho_free_exec_arena(out_arena);
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (seg->filesize > 0ULL) {
+            if (seg->fileoff > UINT64_MAX - slice->slice_offset) {
+                kira_macho_free_exec_arena(out_arena);
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            rc = pread_exact(fd, base_ptr + (size_t)arena_off,
+                             (size_t)seg->filesize,
+                             slice->slice_offset + seg->fileoff);
+            if (rc != KIRA_MACHO_OK) {
+                kira_macho_free_exec_arena(out_arena);
+                return rc;
+            }
+        }
+
+        kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[out_arena->mapped_count++];
+        ms->vmaddr       = seg->vmaddr;
+        ms->vmsize       = seg->vmsize;
+        ms->fileoff      = seg->fileoff;
+        ms->filesize     = seg->filesize;
+        ms->arena_offset = arena_off;
+        ms->initprot     = seg->initprot;
+        ms->maxprot      = seg->maxprot;
+        memcpy(ms->segname, seg->segname, sizeof(ms->segname));
+    }
+
+    return finalize_exec_arena_entry_and_wx(slice, out_arena, alloc_size);
+}
+
+/*
  * Contract: kira_macho_find_slice
  *   requires:   none (returns NULL if idx == NULL).
  *   ensures:    returns pointer to first matching slice in idx or NULL.
@@ -1730,6 +2058,35 @@ const kira_macho_fat_arch_t *kira_macho_find_slice(const kira_macho_fat_index_t 
         }
     }
     return NULL;
+}
+
+/*
+ * Contract: kira_macho_find_slice_exact
+ *   requires:   none (returns NULL if idx == NULL).
+ *   ensures:    returns exact (cputype, cpusubtype) match if present, else first
+ *               cputype match, or NULL if no matching cputype exists.
+ *   terminates: bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    none (pure)
+ */
+const kira_macho_fat_arch_t *kira_macho_find_slice_exact(const kira_macho_fat_index_t *idx,
+                                                         uint32_t cputype,
+                                                         uint32_t cpusubtype) {
+    if (!idx) {
+        return NULL;
+    }
+    uint32_t want_sub = cpusubtype & KIRA_MACHO_CPU_SUBTYPE_MASK;
+    const kira_macho_fat_arch_t *fallback = NULL;
+    for (uint32_t i = 0U; i < idx->slice_count && i < KIRA_MACHO_MAX_FAT_ARCHS; i++) {
+        if (idx->slices[i].cputype == cputype) {
+            if ((idx->slices[i].cpusubtype & KIRA_MACHO_CPU_SUBTYPE_MASK) == want_sub) {
+                return &idx->slices[i];
+            }
+            if (!fallback) {
+                fallback = &idx->slices[i];
+            }
+        }
+    }
+    return fallback;
 }
 
 /*
@@ -1789,6 +2146,13 @@ int kira_macho_get_security_info(const kira_macho_slice_t *slice, kira_macho_sec
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_cputype_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O cputype.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_cputype_str(uint32_t cputype) {
     switch (cputype) {
         case KIRA_MACHO_CPU_TYPE_X86_64:    return "x86_64";
@@ -1802,6 +2166,13 @@ const char *kira_macho_cputype_str(uint32_t cputype) {
     }
 }
 
+/*
+ * Contract: kira_macho_filetype_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O filetype.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_filetype_str(uint32_t filetype) {
     switch (filetype) {
         case KIRA_MACHO_MH_OBJECT:      return "MH_OBJECT";
@@ -1819,10 +2190,19 @@ const char *kira_macho_filetype_str(uint32_t filetype) {
     }
 }
 
+/*
+ * Contract: kira_macho_loadcmd_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing Mach-O load command.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_loadcmd_str(uint32_t cmd) {
     switch (cmd) {
+        case KIRA_MACHO_LC_SYMTAB:            return "LC_SYMTAB";
         case KIRA_MACHO_LC_THREAD:            return "LC_THREAD";
         case KIRA_MACHO_LC_UNIXTHREAD:        return "LC_UNIXTHREAD";
+        case KIRA_MACHO_LC_DYSYMTAB:          return "LC_DYSYMTAB";
         case KIRA_MACHO_LC_LOAD_DYLIB:        return "LC_LOAD_DYLIB";
         case KIRA_MACHO_LC_ID_DYLIB:          return "LC_ID_DYLIB";
         case KIRA_MACHO_LC_LOAD_DYLINKER:     return "LC_LOAD_DYLINKER";
@@ -1843,6 +2223,13 @@ const char *kira_macho_loadcmd_str(uint32_t cmd) {
     }
 }
 
+/*
+ * Contract: kira_macho_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static error string for err.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
 const char *kira_macho_strerror(int err) {
     switch (err) {
         case KIRA_MACHO_OK:               return "OK";
@@ -1867,6 +2254,13 @@ const char *kira_macho_strerror(int err) {
     }
 }
 
+/*
+ * Contract: kira_macho_format_version
+ *   requires:   buf != NULL, buf_size > 0.
+ *   ensures:    formats packed X.Y.Z version into buf as NUL-terminated string.
+ *   terminates: O(1)
+ *   effects:    writes buf.
+ */
 int kira_macho_format_version(uint32_t packed, char *buf, size_t buf_size) {
     if (!buf || buf_size == 0U) {
         return KIRA_MACHO_ERR_ARGS;
@@ -1881,6 +2275,13 @@ int kira_macho_format_version(uint32_t packed, char *buf, size_t buf_size) {
     return KIRA_MACHO_OK;
 }
 
+/*
+ * Contract: kira_macho_format_summary
+ *   requires:   idx != NULL, buf != NULL, buf_size > 0.
+ *   ensures:    formats human-readable Fat/Thin summary into buf.
+ *   terminates: bounded by idx->slice_count <= KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    writes buf.
+ */
 int kira_macho_format_summary(const kira_macho_fat_index_t *idx,
                               const kira_macho_slice_t *primary,
                               char *buf,
@@ -1965,6 +2366,29 @@ static void write_le64_st(uint8_t *p, uint64_t v) {
     write_le32_st(p + 4, (uint32_t)(v >> 32));
 }
 
+/*
+ * Contract: kira_macho_int8_anomaly_score
+ *   requires:   none.
+ *   ensures:    returns 0-float INT8 quantized anomaly score clamped to [0, 127].
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
+static uint8_t kira_macho_int8_anomaly_score(uint32_t wx_violations,
+                                             uint32_t bounds_errors,
+                                             uint32_t traversal_probes,
+                                             uint32_t thread_rejects) {
+    uint32_t s = wx_violations * 32U + bounds_errors * 16U +
+                 traversal_probes * 24U + thread_rejects * 16U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
+/*
+ * Contract: kira_macho_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass.
+ *   terminates: bounded deterministic test suite.
+ *   effects:    creates/unlinks temporary file in /tmp and allocates/frees test arena.
+ */
 int kira_macho_selftest(void) {
     uint8_t bin[256];
     kira_macho_fat_index_t idx;
@@ -2187,6 +2611,127 @@ int kira_macho_selftest(void) {
     write_le32_st(ut_bin + 44, 4U); /* mismatched count */
     if (kira_macho_parse(ut_bin, sizeof(ut_bin), &idx, &slice) == KIRA_MACHO_OK) {
         return -16;
+    }
+
+    if (kira_macho_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
+        kira_macho_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
+        kira_macho_int8_anomaly_score(100U, 100U, 100U, 100U) != 127U) {
+        return -17;
+    }
+
+    /* LC_SYMTAB + LC_DYSYMTAB + __LINKEDIT containment & fd exec arena test */
+    uint8_t sym_bin[1024];
+    memset(sym_bin, 0, sizeof(sym_bin));
+    uint32_t soff = KIRA_MACHO_HEADER64_SIZE;
+
+    /* LC_SEGMENT_64 __TEXT [0x100000000, +0x4000) file [0, 512) RX */
+    write_le32_st(sym_bin + soff + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(sym_bin + soff + 4, 72U);
+    memcpy(sym_bin + soff + 8, "__TEXT", 6U);
+    write_le64_st(sym_bin + soff + 24, 0x100000000ULL);
+    write_le64_st(sym_bin + soff + 32, 0x4000ULL);
+    write_le64_st(sym_bin + soff + 40, 0ULL);
+    write_le64_st(sym_bin + soff + 48, 512ULL);
+    write_le32_st(sym_bin + soff + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    write_le32_st(sym_bin + soff + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    soff += 72U;
+
+    /* LC_SEGMENT_64 __LINKEDIT [0x100004000, +0x4000) file [512, 1024) R */
+    write_le32_st(sym_bin + soff + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(sym_bin + soff + 4, 72U);
+    memcpy(sym_bin + soff + 8, "__LINKEDIT", 10U);
+    write_le64_st(sym_bin + soff + 24, 0x100004000ULL);
+    write_le64_st(sym_bin + soff + 32, 0x4000ULL);
+    write_le64_st(sym_bin + soff + 40, 512ULL);
+    write_le64_st(sym_bin + soff + 48, 512ULL);
+    write_le32_st(sym_bin + soff + 56, KIRA_MACHO_VM_PROT_READ);
+    write_le32_st(sym_bin + soff + 60, KIRA_MACHO_VM_PROT_READ);
+    soff += 72U;
+
+    /* LC_SYMTAB: 4 nlist_64 entries at [512, 576), strtab at [576, 640) */
+    uint32_t symtab_off = soff;
+    write_le32_st(sym_bin + soff + 0, KIRA_MACHO_LC_SYMTAB);
+    write_le32_st(sym_bin + soff + 4, KIRA_MACHO_SYMTAB_CMD_SIZE);
+    write_le32_st(sym_bin + soff + 8, 512U);
+    write_le32_st(sym_bin + soff + 12, 4U);
+    write_le32_st(sym_bin + soff + 16, 576U);
+    write_le32_st(sym_bin + soff + 20, 64U);
+    soff += KIRA_MACHO_SYMTAB_CMD_SIZE;
+
+    /* LC_DYSYMTAB: local [0,2), extdef [2,3), undef [3,4), indirectsyms at [640, 656) */
+    uint32_t dysym_off = soff;
+    write_le32_st(sym_bin + soff + 0, KIRA_MACHO_LC_DYSYMTAB);
+    write_le32_st(sym_bin + soff + 4, KIRA_MACHO_DYSYMTAB_CMD_SIZE);
+    write_le32_st(sym_bin + soff + 8, 0U);
+    write_le32_st(sym_bin + soff + 12, 2U);
+    write_le32_st(sym_bin + soff + 16, 2U);
+    write_le32_st(sym_bin + soff + 20, 1U);
+    write_le32_st(sym_bin + soff + 24, 3U);
+    write_le32_st(sym_bin + soff + 28, 1U);
+    write_le32_st(sym_bin + soff + 56, 640U);
+    write_le32_st(sym_bin + soff + 60, 4U);
+    soff += KIRA_MACHO_DYSYMTAB_CMD_SIZE;
+
+    /* LC_MAIN at 448 */
+    write_le32_st(sym_bin + soff + 0, KIRA_MACHO_LC_MAIN);
+    write_le32_st(sym_bin + soff + 4, KIRA_MACHO_MAIN_CMD_SIZE);
+    write_le64_st(sym_bin + soff + 8, 448ULL);
+    write_le64_st(sym_bin + soff + 16, 0x10000ULL);
+    soff += KIRA_MACHO_MAIN_CMD_SIZE;
+
+    write_le32_st(sym_bin + 0, KIRA_MACHO_MAGIC_64);
+    write_le32_st(sym_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    write_le32_st(sym_bin + 8, KIRA_MACHO_CPU_SUBTYPE_ARM64E);
+    write_le32_st(sym_bin + 12, KIRA_MACHO_MH_EXECUTE);
+    write_le32_st(sym_bin + 16, 5U);
+    write_le32_st(sym_bin + 20, soff - KIRA_MACHO_HEADER64_SIZE);
+    write_le32_st(sym_bin + 24, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+    if (kira_macho_parse(sym_bin, sizeof(sym_bin), &idx, &slice) != KIRA_MACHO_OK ||
+        !slice.has_symtab || slice.nsyms != 4U ||
+        !slice.has_dysymtab || slice.nindirectsyms != 4U ||
+        !slice.linkedit_contained) {
+        return -18;
+    }
+
+    if (kira_macho_find_slice_exact(&idx, KIRA_MACHO_CPU_TYPE_ARM64,
+                                    KIRA_MACHO_CPU_SUBTYPE_ARM64E) == NULL) {
+        return -19;
+    }
+
+    /* Stream exec arena directly from fd */
+    (void)snprintf(path, sizeof(path), "/tmp/kira_macho_fd_arena_%ld.bin", (long)getpid());
+    fd = open(path, O_CREAT | O_TRUNC | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return -20;
+    }
+    if (write(fd, sym_bin, sizeof(sym_bin)) != (ssize_t)sizeof(sym_bin)) {
+        (void)close(fd);
+        (void)unlink(path);
+        return -21;
+    }
+    if (kira_macho_prepare_exec_arena_fd(&slice, fd, &arena) != KIRA_MACHO_OK ||
+        !arena.has_entry || arena.entry_vaddr != 0x1000001C0ULL) {
+        kira_macho_free_exec_arena(&arena);
+        (void)close(fd);
+        (void)unlink(path);
+        return -22;
+    }
+    kira_macho_free_exec_arena(&arena);
+    (void)close(fd);
+    (void)unlink(path);
+
+    /* Negative: LC_DYSYMTAB index out of LC_SYMTAB nsyms range */
+    write_le32_st(sym_bin + dysym_off + 28, 5U);
+    if (kira_macho_parse(sym_bin, sizeof(sym_bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {
+        return -23;
+    }
+    write_le32_st(sym_bin + dysym_off + 28, 1U);
+
+    /* Negative: LC_SYMTAB overlapping strtab inside __LINKEDIT */
+    write_le32_st(sym_bin + symtab_off + 16, 540U);
+    if (kira_macho_parse(sym_bin, sizeof(sym_bin), &idx, &slice) != KIRA_MACHO_ERR_LINKEDIT) {
+        return -24;
     }
 
     return KIRA_MACHO_OK;

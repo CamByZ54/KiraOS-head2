@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 /*
  * Resolve Linux mseal(2) syscall number:
@@ -1287,6 +1291,176 @@ void kira_pe_get_security(const kira_pe_info_t *info, kira_pe_security_t *out) {
     }
 }
 
+_Static_assert(sizeof(kira_pe_info_t) < 16384U,
+               "kira_pe_info_t must stay well below 64 KiB stack limit");
+_Static_assert(sizeof(kira_pe_map_plan_t) < 8192U,
+               "kira_pe_map_plan_t must remain compact");
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/*
+ * Contract: kira_pe_cpu_has_avx2
+ *   requires:   true.
+ *   ensures:    returns true iff CPUID reports AVX2 and OSXSAVE + XGETBV(0)
+ *               have XMM/YMM state enabled by the OS.
+ *   terminates: constant time.
+ *   effects:    none (pure CPUID/XGETBV query).
+ */
+static bool kira_pe_cpu_has_avx2(void) {
+    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    if (__get_cpuid(1U, &eax, &ebx, &ecx, &edx) == 0) {
+        return false;
+    }
+    const unsigned int osxsave_bit = (1U << 27);
+    const unsigned int avx_bit     = (1U << 28);
+    if ((ecx & (osxsave_bit | avx_bit)) != (osxsave_bit | avx_bit)) {
+        return false;
+    }
+    unsigned int xcr0_lo = 0U, xcr0_hi = 0U;
+    __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
+    (void)xcr0_hi;
+    if ((xcr0_lo & 0x6U) != 0x6U) {
+        return false;
+    }
+    if (__get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx) == 0) {
+        return false;
+    }
+    return (ebx & (1U << 5)) != 0U;
+}
+
+__attribute__((target("avx2")))
+static uint64_t kira_pe_hash_avx2(const uint8_t *data, size_t len) {
+    __m256i acc = _mm256_set1_epi64x((long long)0xCBF29CE484222325ULL);
+    const __m256i mix = _mm256_set1_epi64x((long long)0x9E3779B97F4A7C15ULL);
+    size_t i = 0U;
+    for (; i + 32U <= len; i += 32U) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(data + i));
+        acc = _mm256_xor_si256(acc, v);
+        acc = _mm256_add_epi64(acc, mix);
+        acc = _mm256_xor_si256(_mm256_slli_epi64(acc, 13), _mm256_srli_epi64(acc, 7));
+    }
+    uint64_t lanes[4];
+    _mm256_storeu_si256((__m256i *)(void *)lanes, acc);
+    uint64_t h = lanes[0] ^ (lanes[1] * 0x100000001B3ULL) ^
+                 (lanes[2] << 1) ^ (lanes[3] >> 1);
+    for (; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+#endif
+
+/*
+ * Contract: kira_pe_hash_bytes_fast
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    computes a deterministic 64-bit integrity digest over
+ *               data[0 .. len) using CPUID/XGETBV-gated AVX2 when available
+ *               and scalar FNV-1a otherwise; 0 B .bss, 0-float.
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
+uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len) {
+    if (data == NULL || len == 0U) {
+        return 0ULL;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (len >= 32U && kira_pe_cpu_has_avx2()) {
+        return kira_pe_hash_avx2(data, len);
+    }
+#endif
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_pe_truss_anomaly_score_i8
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns deterministic 0-float INT8 Q0.7 anomaly score in
+ *               [0, 127] (0 = clean, >= 64 = high-risk/reject, 127 = fail-closed
+ *               on NULL/empty input) across W^X, IAT isolation, NX_COMPAT,
+ *               DYNAMIC_BASE, section overlaps, and entry-point containment.
+ *   terminates: bounded by O(section_count^2) with section_count <= 64.
+ *   effects:    none (pure).
+ */
+int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
+    if (info == NULL || info->section_count == 0U) {
+        return 127;
+    }
+
+    int32_t score = 0;
+    size_t count = info->section_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+
+    if (info->size_of_image == 0U || info->size_of_headers > info->size_of_image) {
+        score += 24;
+    }
+    if ((info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) == 0U) {
+        score += 24;
+    }
+    if ((info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) == 0U) {
+        score += 16;
+    }
+    if (info->has_iat_dir && !info->iat_isolated) {
+        score += 32;
+    }
+
+    const uint32_t wx_mask = KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE;
+    bool has_wx = false;
+    bool has_overlap = false;
+    bool entry_ok = (info->entry_rva == 0U);
+
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_section_t *a = &info->sections[i];
+        if ((a->characteristics & wx_mask) == wx_mask) {
+            has_wx = true;
+        }
+        uint32_t a_span = (a->virtual_size > a->raw_size) ? a->virtual_size : a->raw_size;
+        if (a_span > 0U && a->virtual_address <= UINT32_MAX - a_span) {
+            uint32_t a_end = a->virtual_address + a_span;
+            if (info->entry_rva != 0U &&
+                (a->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U &&
+                info->entry_rva >= a->virtual_address &&
+                info->entry_rva < a_end) {
+                entry_ok = true;
+            }
+            for (size_t j = i + 1U; j < count; j++) {
+                const kira_pe_section_t *b = &info->sections[j];
+                uint32_t b_span = (b->virtual_size > b->raw_size) ? b->virtual_size : b->raw_size;
+                if (b_span > 0U && b->virtual_address <= UINT32_MAX - b_span) {
+                    uint32_t b_end = b->virtual_address + b_span;
+                    if (a->virtual_address < b_end && b->virtual_address < a_end) {
+                        has_overlap = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_wx) {
+        score += 64;
+    }
+    if (has_overlap) {
+        score += 48;
+    }
+    if (!entry_ok) {
+        score += 32;
+    }
+
+    if (score > 127) {
+        score = 127;
+    }
+    if (score < 0) {
+        score = 0;
+    }
+    return (int8_t)score;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Strict W^X + mseal(2) mapping plan                                         */
 /* -------------------------------------------------------------------------- */
@@ -1452,10 +1626,10 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
         return KIRA_PE_ERR_ARGS;
     }
 
-    if (image_bytes >= KIRA_HUGEPAGE_SIZE &&
-        kira_huge_truss_is_aligned(image_base_ptr, KIRA_HUGEPAGE_SIZE)) {
-        plan->hugepage_advised = kira_huge_advise_tier(image_base_ptr, image_bytes,
-                                                       KIRA_HUGE_TIER_2M);
+    kira_huge_tier_t tier = kira_huge_select_tier(image_bytes);
+    if (tier != KIRA_HUGE_TIER_NONE &&
+        kira_huge_truss_is_aligned(image_base_ptr, kira_huge_tier_bytes(tier))) {
+        plan->hugepage_advised = kira_huge_advise_tier(image_base_ptr, image_bytes, tier);
     } else {
         plan->hugepage_advised = kira_huge_advise_region(image_base_ptr, image_bytes);
     }
@@ -2187,10 +2361,24 @@ int kira_pe_selftest_layer3(void) {
         return -8;
     }
 
-    /* Negative W^X test: RWE section must be rejected by kira_pe_build_map_plan */
-    info.sections[0].characteristics |= KIRA_PE_SCN_MEM_WRITE;
-    if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_ERR_WX_VIOLATION) {
+    /* 0-float INT8 anomaly guard & fast hash checks */
+    if (kira_pe_truss_anomaly_score_i8(NULL) != 127) {
         return -9;
+    }
+    if (kira_pe_truss_anomaly_score_i8(&info) != 0) {
+        return -10;
+    }
+    if (kira_pe_hash_bytes_fast(pe, sizeof(pe)) == 0ULL) {
+        return -11;
+    }
+
+    /* Negative W^X test: RWE section must be rejected by build_map_plan and scored >= 64 */
+    info.sections[0].characteristics |= KIRA_PE_SCN_MEM_WRITE;
+    if (kira_pe_truss_anomaly_score_i8(&info) < 64) {
+        return -12;
+    }
+    if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_ERR_WX_VIOLATION) {
+        return -13;
     }
 
     return 0;

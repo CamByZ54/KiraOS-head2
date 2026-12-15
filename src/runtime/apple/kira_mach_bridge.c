@@ -1,10 +1,17 @@
 /*
- * KiraOS Apple Runtime — Mach Port Bridge, HugePage Arena & XPC Transport
+ * KiraOS Apple Runtime — Mach Port Bridge, HugePage Arena, IPC/Trap & XPC Transport
  *
  * Implements:
  * - Clean-room Mach port table, bootstrap check-in/lookup, fail-closed
  *   task_for_pid(), and POSIX signal-to-Mach exception translation.
- * - 2 MiB MADV_HUGEPAGE-backed Mach port and OOL-descriptor arenas (no 4 MiB cap)
+ * - Full XNU/Mach kernel-to-KiraOS IPC & trap bridge:
+ *   * mach_port_t right allocation/deallocation/mod_refs/insert_right/get_refs
+ *   * mach_msg send/receive/OOL descriptor transfer
+ *   * task_self / host_self / thread_self / mach_reply_port / bootstrap_look_up
+ *   * vm_allocate / vm_protect (strict W^X) / vm_deallocate
+ *   * thread_switch, futex-backed semaphore traps, monotonic clock traps
+ *   * canonical XNU negative trap dispatcher
+ * - 2 MiB MADV_HUGEPAGE-backed Mach port, OOL, and IPC arenas (no 4 MiB cap)
  *   with generation-tagged port handles preventing UAF/ABA, Mach message
  *   header/OOL size validation, and reply-port disposition enforcement.
  * - Authenticated XPC transport over AF_UNIX SOCK_SEQPACKET + SCM_RIGHTS with
@@ -24,26 +31,40 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/vfs.h>
+#include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__)
+#include <linux/futex.h>
+#endif
 
 #define KIRA_MACH_PORT_MIN       0x100u
 #define KIRA_MACH_PORT_MAX       (UINT32_MAX - 1u)
 #define KIRA_MACH_TASK_SELF_PORT 0x10u
-#define KIRA_MACH_RIGHTS_ALL                                                   \
+#define KIRA_MACH_LEGACY_RIGHTS_ALL                                            \
     (KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND |                          \
      KIRA_MACH_RIGHT_SEND_ONCE)
+#define KIRA_MACH_RIGHTS_ALL                                                   \
+    (KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND |                          \
+     KIRA_MACH_RIGHT_SEND_ONCE | KIRA_MACH_RIGHT_PORT_SET |                    \
+     KIRA_MACH_RIGHT_DEAD_NAME)
 
 #define KIRA_ANON_INODE_FS_MAGIC 0x09041934UL
 #define KIRA_XPC_MAX_PAYLOAD     65536u
 #define KIRA_XPC_CAP_ALL                                                       \
     (KIRA_XPC_CAP_IPC | KIRA_XPC_CAP_SHM | KIRA_XPC_CAP_GPU |                  \
      KIRA_XPC_CAP_SANDBOX)
+
+#define KIRA_MACH_MAX_SLEEP_MS   60000u
+#define KIRA_MACH_NSEC_PER_SEC   1000000000ULL
 
 /*
  * Check whether a legacy table port handle is within valid non-reserved bounds.
@@ -230,7 +251,7 @@ kira_mach_err_t kira_mach_bootstrap_look_up(kira_mach_table_t *tbl,
     if (p->owner_uid != 0u && p->owner_uid != caller_uid) {
         return KIRA_MACH_ERR_EPERM;
     }
-    if ((p->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u ||
+    if ((p->rights_mask & ~KIRA_MACH_LEGACY_RIGHTS_ALL) != 0u ||
         (p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u ||
         p->send_refs == 0u) {
         return KIRA_MACH_ERR_NO_RIGHT;
@@ -322,7 +343,7 @@ kira_mach_err_t kira_mach_deliver_exception(kira_mach_table_t *tbl,
     if (p->owner_pid <= 0) {
         return KIRA_MACH_ERR_INVALID;
     }
-    if ((p->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u ||
+    if ((p->rights_mask & ~KIRA_MACH_LEGACY_RIGHTS_ALL) != 0u ||
         (p->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u) {
         return KIRA_MACH_ERR_NO_RIGHT;
     }
@@ -562,6 +583,9 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
     slot->owner_pid = owner_pid;
     slot->rights_mask = rights_mask;
     slot->send_refs = ((rights_mask & KIRA_MACH_RIGHT_SEND) != 0u) ? 1u : 0u;
+    slot->receive_refs = ((rights_mask & (KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_PORT_SET)) != 0u) ? 1u : 0u;
+    slot->send_once_refs = ((rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) != 0u) ? 1u : 0u;
+    slot->dead_name_refs = ((rights_mask & KIRA_MACH_RIGHT_DEAD_NAME) != 0u) ? 1u : 0u;
     slot->active = 1u;
     if (service_name != NULL) {
         size_t nlen = strlen(service_name);
@@ -586,6 +610,9 @@ kira_mach_err_t kira_mach_arena_port_lookup(kira_mach_arena_t *arena,
                                             kira_mach_arena_port_t **out_entry) {
     if (arena == NULL || arena->ports == NULL || out_entry == NULL || port_name == 0u) {
         return KIRA_MACH_ERR_INVALID;
+    }
+    if (port_name == KIRA_MACH_PORT_DEAD) {
+        return KIRA_MACH_ERR_DEAD_NAME;
     }
     uint32_t idx_raw = port_name & KIRA_MACH_HANDLE_INDEX_MASK;
     uint32_t gen = (port_name >> KIRA_MACH_HANDLE_GEN_SHIFT) & KIRA_MACH_HANDLE_GEN_MASK;
@@ -634,6 +661,303 @@ kira_mach_err_t kira_mach_arena_port_dealloc(kira_mach_arena_t *arena,
         arena->active_ports--;
     }
     return KIRA_MACH_OK;
+}
+
+/*
+ * Helper: clear a port slot and bump its generation tag if all rights/refs are zero.
+ * requires:   arena != NULL, slot != NULL.
+ * ensures:    frees slot and bumps generation iff send/receive/send_once/dead_name refs == 0.
+ * terminates: O(1)
+ * effects:    mutates *slot and arena->active_ports.
+ */
+static void maybe_reap_port_slot(kira_mach_arena_t *arena, kira_mach_arena_port_t *slot) {
+    if (slot->send_refs == 0u &&
+        slot->receive_refs == 0u &&
+        slot->send_once_refs == 0u &&
+        slot->dead_name_refs == 0u) {
+        uint32_t bumped_gen = next_port_gen(slot->generation);
+        memset(slot, 0, sizeof(*slot));
+        slot->generation = bumped_gen;
+        if (arena->active_ports > 0u) {
+            arena->active_ports--;
+        }
+    }
+}
+
+/*
+ * Helper: adjust a uint32_t reference count by signed delta without overflow/underflow.
+ * requires:   refs != NULL.
+ * ensures:    returns KIRA_MACH_OK and updates *refs iff result stays in [0, UINT32_MAX].
+ * terminates: O(1)
+ * effects:    mutates *refs on success.
+ */
+static kira_mach_err_t adjust_u32_ref(uint32_t *refs, int32_t delta) {
+    if (refs == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (delta > 0) {
+        uint32_t add = (uint32_t)delta;
+        if (*refs > UINT32_MAX - add) {
+            return KIRA_MACH_ERR_FULL;
+        }
+        *refs += add;
+        return KIRA_MACH_OK;
+    }
+    if (delta < 0) {
+        uint32_t sub = (delta == INT32_MIN)
+                           ? ((uint32_t)INT32_MAX + 1u)
+                           : (uint32_t)(-delta);
+        if (*refs < sub) {
+            return KIRA_MACH_ERR_INVALID;
+        }
+        *refs -= sub;
+        return KIRA_MACH_OK;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Allocate a Mach port right (RECEIVE, PORT_SET, or DEAD_NAME) in the arena.
+ * requires:   arena != NULL, arena->ports != NULL, owner_pid > 0, out_port != NULL,
+ *             right_type in {RECEIVE, PORT_SET, DEAD_NAME}.
+ * ensures:    allocates generation-tagged port with initial user refcount 1.
+ * terminates: O(arena->port_capacity)
+ * effects:    mutates *arena and *out_port.
+ */
+kira_mach_err_t kira_mach_port_allocate(kira_mach_arena_t *arena,
+                                        uint32_t owner_uid,
+                                        int32_t owner_pid,
+                                        uint32_t right_type,
+                                        uint32_t *out_port) {
+    if (arena == NULL || arena->ports == NULL || owner_pid <= 0 || out_port == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint32_t rights_mask = 0u;
+    switch (right_type) {
+    case KIRA_MACH_PORT_RIGHT_RECEIVE:
+        rights_mask = KIRA_MACH_RIGHT_RECEIVE;
+        break;
+    case KIRA_MACH_PORT_RIGHT_PORT_SET:
+        rights_mask = KIRA_MACH_RIGHT_PORT_SET;
+        break;
+    case KIRA_MACH_PORT_RIGHT_DEAD_NAME:
+        rights_mask = KIRA_MACH_RIGHT_DEAD_NAME;
+        break;
+    default:
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    return kira_mach_arena_port_alloc(arena, NULL, owner_uid, owner_pid, rights_mask, out_port);
+}
+
+/*
+ * Deallocate a user reference on a Mach port, freeing the slot when no rights remain.
+ * requires:   arena != NULL, arena->ports != NULL.
+ * ensures:    decrements send/send-once/dead-name refs or deallocates slot + bumps generation.
+ * terminates: O(1)
+ * effects:    mutates port slot and arena->active_ports.
+ */
+kira_mach_err_t kira_mach_port_deallocate(kira_mach_arena_t *arena,
+                                          uint32_t port_name,
+                                          uint32_t caller_uid) {
+    kira_mach_arena_port_t *slot = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, port_name, &slot);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (caller_uid != 0u && slot->owner_uid != caller_uid) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    if (slot->send_refs > 0u) {
+        slot->send_refs--;
+        if (slot->send_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_SEND;
+        }
+    } else if (slot->send_once_refs > 0u) {
+        slot->send_once_refs--;
+        if (slot->send_once_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_SEND_ONCE;
+        }
+    } else if (slot->dead_name_refs > 0u) {
+        slot->dead_name_refs--;
+        if (slot->dead_name_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_DEAD_NAME;
+        }
+    } else if (slot->receive_refs > 0u) {
+        slot->receive_refs--;
+        if (slot->receive_refs == 0u) {
+            slot->rights_mask &= ~(KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_PORT_SET);
+        }
+    } else {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+
+    maybe_reap_port_slot(arena, slot);
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Modify user reference count for a specific Mach port right with overflow/underflow checks.
+ * requires:   arena != NULL, arena->ports != NULL, valid right_type.
+ * ensures:    adjusts refcount by delta iff no wrap/underflow; frees slot if all refs reach 0.
+ * terminates: O(1)
+ * effects:    mutates port slot and arena->active_ports.
+ */
+kira_mach_err_t kira_mach_port_mod_refs(kira_mach_arena_t *arena,
+                                        uint32_t port_name,
+                                        uint32_t caller_uid,
+                                        uint32_t right_type,
+                                        int32_t delta) {
+    kira_mach_arena_port_t *slot = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, port_name, &slot);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (caller_uid != 0u && slot->owner_uid != caller_uid) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    switch (right_type) {
+    case KIRA_MACH_PORT_RIGHT_SEND:
+        if ((slot->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        rc = adjust_u32_ref(&slot->send_refs, delta);
+        if (rc == KIRA_MACH_OK && slot->send_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_SEND;
+        }
+        break;
+    case KIRA_MACH_PORT_RIGHT_RECEIVE:
+        if ((slot->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        rc = adjust_u32_ref(&slot->receive_refs, delta);
+        if (rc == KIRA_MACH_OK && slot->receive_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_RECEIVE;
+        }
+        break;
+    case KIRA_MACH_PORT_RIGHT_SEND_ONCE:
+        if ((slot->rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        rc = adjust_u32_ref(&slot->send_once_refs, delta);
+        if (rc == KIRA_MACH_OK && slot->send_once_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_SEND_ONCE;
+        }
+        break;
+    case KIRA_MACH_PORT_RIGHT_PORT_SET:
+        if ((slot->rights_mask & KIRA_MACH_RIGHT_PORT_SET) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        rc = adjust_u32_ref(&slot->receive_refs, delta);
+        if (rc == KIRA_MACH_OK && slot->receive_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_PORT_SET;
+        }
+        break;
+    case KIRA_MACH_PORT_RIGHT_DEAD_NAME:
+        if ((slot->rights_mask & KIRA_MACH_RIGHT_DEAD_NAME) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+        rc = adjust_u32_ref(&slot->dead_name_refs, delta);
+        if (rc == KIRA_MACH_OK && slot->dead_name_refs == 0u) {
+            slot->rights_mask &= ~KIRA_MACH_RIGHT_DEAD_NAME;
+        }
+        break;
+    default:
+        return KIRA_MACH_ERR_INVALID;
+    }
+
+    if (rc == KIRA_MACH_OK) {
+        maybe_reap_port_slot(arena, slot);
+    }
+    return rc;
+}
+
+/*
+ * Insert or derive a Mach port right according to a message disposition.
+ * requires:   arena != NULL, arena->ports != NULL, valid disposition.
+ * ensures:    verifies held rights allow disposition and updates rights_mask/refs.
+ * terminates: O(1)
+ * effects:    mutates target port slot.
+ */
+kira_mach_err_t kira_mach_port_insert_right(kira_mach_arena_t *arena,
+                                            uint32_t port_name,
+                                            uint32_t caller_uid,
+                                            uint32_t disposition) {
+    kira_mach_arena_port_t *slot = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, port_name, &slot);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (caller_uid != 0u && slot->owner_uid != caller_uid) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+    rc = check_port_disp_rights(slot, disposition);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+
+    switch (disposition) {
+    case KIRA_MACH_MSG_TYPE_MAKE_SEND:
+    case KIRA_MACH_MSG_TYPE_COPY_SEND:
+        if (slot->send_refs == UINT32_MAX) {
+            return KIRA_MACH_ERR_FULL;
+        }
+        slot->rights_mask |= KIRA_MACH_RIGHT_SEND;
+        slot->send_refs++;
+        return KIRA_MACH_OK;
+    case KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE:
+        if (slot->send_once_refs == UINT32_MAX) {
+            return KIRA_MACH_ERR_FULL;
+        }
+        slot->rights_mask |= KIRA_MACH_RIGHT_SEND_ONCE;
+        slot->send_once_refs++;
+        return KIRA_MACH_OK;
+    case KIRA_MACH_MSG_TYPE_MOVE_SEND:
+    case KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE:
+        return KIRA_MACH_OK;
+    default:
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+}
+
+/*
+ * Query user reference count for a Mach port right.
+ * requires:   arena != NULL, arena->ports != NULL, out_refs != NULL, valid right_type.
+ * ensures:    writes *out_refs on KIRA_MACH_OK.
+ * terminates: O(1)
+ * effects:    writes *out_refs.
+ */
+kira_mach_err_t kira_mach_port_get_refs(kira_mach_arena_t *arena,
+                                        uint32_t port_name,
+                                        uint32_t right_type,
+                                        uint32_t *out_refs) {
+    if (out_refs == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_refs = 0u;
+    kira_mach_arena_port_t *slot = NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_lookup(arena, port_name, &slot);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    switch (right_type) {
+    case KIRA_MACH_PORT_RIGHT_SEND:
+        *out_refs = slot->send_refs;
+        return KIRA_MACH_OK;
+    case KIRA_MACH_PORT_RIGHT_RECEIVE:
+    case KIRA_MACH_PORT_RIGHT_PORT_SET:
+        *out_refs = slot->receive_refs;
+        return KIRA_MACH_OK;
+    case KIRA_MACH_PORT_RIGHT_SEND_ONCE:
+        *out_refs = slot->send_once_refs;
+        return KIRA_MACH_OK;
+    case KIRA_MACH_PORT_RIGHT_DEAD_NAME:
+        *out_refs = slot->dead_name_refs;
+        return KIRA_MACH_OK;
+    default:
+        return KIRA_MACH_ERR_INVALID;
+    }
 }
 
 /*
@@ -917,12 +1241,1053 @@ kira_mach_err_t kira_mach_arena_validate_msg(kira_mach_arena_t *arena,
     return KIRA_MACH_OK;
 }
 
+/* ============================================================================
+ * Kernel-to-KiraOS IPC & Trap Bridge (2 MiB MADV_HUGEPAGE Arenas, No 4 MiB Cap)
+ * ============================================================================ */
+
 /*
- * Run Mach bridge, HugePage arena, generation tag, and message validation selftest.
+ * Initialize a full Mach kernel-to-KiraOS IPC & trap bridge context backed by
+ * 2 MiB MADV_HUGEPAGE arenas (no 4 MiB cap).
+ * requires:   ctx != NULL, owner_pid > 0.
+ * ensures:    allocates port/OOL arena and IPC/VM/semaphore HugePage arena (>= 2 MiB),
+ *             and pins task_self, host_self, and thread_self ports.
+ * terminates: O(1) syscalls + page zeroing
+ * effects:    maps HugePage arenas via kira_huge_alloc; mutates *ctx.
+ */
+kira_mach_err_t kira_mach_bridge_ctx_init(kira_mach_bridge_ctx_t *ctx,
+                                          uint32_t owner_uid,
+                                          int32_t owner_pid,
+                                          uint32_t port_capacity,
+                                          uint32_t ool_capacity,
+                                          uint32_t msg_capacity,
+                                          size_t payload_pool_bytes) {
+    if (ctx == NULL || owner_pid <= 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(ctx, 0, sizeof(*ctx));
+
+    kira_mach_err_t rc = kira_mach_arena_init(&ctx->arena, port_capacity, ool_capacity);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+
+    uint32_t mcap = (msg_capacity == 0u) ? KIRA_MACH_IPC_DEFAULT_MSGS : msg_capacity;
+    size_t pool_req = (payload_pool_bytes == 0u) ? KIRA_MACH_IPC_DEFAULT_POOL_BYTES : payload_pool_bytes;
+    if (pool_req < (size_t)mcap * sizeof(kira_mach_msg_header_t)) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+
+    size_t slots_bytes = (size_t)mcap * sizeof(kira_mach_msg_slot_t);
+    if (slots_bytes / sizeof(kira_mach_msg_slot_t) != (size_t)mcap) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t vm_offset = kira_huge_align_up(slots_bytes, 64u);
+    size_t vm_bytes = (size_t)KIRA_MACH_VM_MAX_REGIONS * sizeof(kira_mach_vm_region_t);
+    size_t sem_offset = kira_huge_align_up(vm_offset + vm_bytes, 64u);
+    size_t sem_bytes = (size_t)KIRA_MACH_SEM_MAX_COUNT * sizeof(kira_mach_sem_t);
+    size_t pool_offset = kira_huge_align_up(sem_offset + sem_bytes, 64u);
+    if (vm_offset == 0u || sem_offset == 0u || pool_offset == 0u ||
+        pool_offset > SIZE_MAX - pool_req) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+
+    size_t total_bytes = pool_offset + pool_req;
+    size_t alloc_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
+
+    if (!kira_huge_alloc(alloc_bytes, true, &ctx->ipc_backing)) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&ctx->ipc_backing, alloc_bytes)) {
+        kira_huge_free(&ctx->ipc_backing);
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    uint8_t *base = (uint8_t *)ctx->ipc_backing.ptr;
+    ctx->msg_slots = (kira_mach_msg_slot_t *)base;
+    ctx->vm_regions = (kira_mach_vm_region_t *)(base + vm_offset);
+    ctx->sems = (kira_mach_sem_t *)(base + sem_offset);
+    ctx->payload_pool = base + pool_offset;
+    ctx->msg_capacity = mcap;
+    ctx->payload_pool_bytes = pool_req;
+    size_t stride = pool_req / (size_t)mcap;
+    ctx->slot_payload_cap = (stride > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)stride;
+    ctx->owner_uid = owner_uid;
+    ctx->owner_pid = owner_pid;
+
+    if (kira_mach_arena_port_alloc(&ctx->arena, NULL, owner_uid, owner_pid,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                   &ctx->task_self_port) != KIRA_MACH_OK ||
+        kira_mach_arena_port_alloc(&ctx->arena, NULL, 0u, owner_pid,
+                                   KIRA_MACH_RIGHT_SEND,
+                                   &ctx->host_self_port) != KIRA_MACH_OK ||
+        kira_mach_arena_port_alloc(&ctx->arena, NULL, owner_uid, owner_pid,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                   &ctx->thread_self_port) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(ctx);
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Destroy a Mach bridge context, unmapping all tracked VM regions and HugePage arenas.
+ * requires:   none (no-op if ctx == NULL).
+ * ensures:    frees all active VM regions, destroys ipc_backing and arena, zeroes *ctx.
+ * terminates: O(KIRA_MACH_VM_MAX_REGIONS)
+ * effects:    unmaps memory via kira_huge_free; mutates *ctx.
+ */
+void kira_mach_bridge_ctx_destroy(kira_mach_bridge_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->vm_regions != NULL) {
+        for (uint32_t i = 0u; i < KIRA_MACH_VM_MAX_REGIONS; ++i) {
+            if (ctx->vm_regions[i].in_use) {
+                kira_huge_free(&ctx->vm_regions[i].buf);
+            }
+        }
+    }
+    kira_huge_free(&ctx->ipc_backing);
+    kira_mach_arena_destroy(&ctx->arena);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+/*
+ * Return the pinned task_self port handle for this bridge context.
+ * requires:   ctx != NULL, out_port != NULL, ctx->task_self_port != KIRA_MACH_PORT_NULL.
+ * ensures:    writes ctx->task_self_port to *out_port.
+ * terminates: O(1)
+ * effects:    writes *out_port.
+ */
+kira_mach_err_t kira_mach_task_self(const kira_mach_bridge_ctx_t *ctx,
+                                    uint32_t *out_port) {
+    if (ctx == NULL || out_port == NULL || ctx->task_self_port == KIRA_MACH_PORT_NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_port = ctx->task_self_port;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Return the pinned host_self port handle for this bridge context.
+ * requires:   ctx != NULL, out_port != NULL, ctx->host_self_port != KIRA_MACH_PORT_NULL.
+ * ensures:    writes ctx->host_self_port to *out_port.
+ * terminates: O(1)
+ * effects:    writes *out_port.
+ */
+kira_mach_err_t kira_mach_host_self(const kira_mach_bridge_ctx_t *ctx,
+                                    uint32_t *out_port) {
+    if (ctx == NULL || out_port == NULL || ctx->host_self_port == KIRA_MACH_PORT_NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_port = ctx->host_self_port;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Return the pinned thread_self port handle for this bridge context.
+ * requires:   ctx != NULL, out_port != NULL, ctx->thread_self_port != KIRA_MACH_PORT_NULL.
+ * ensures:    writes ctx->thread_self_port to *out_port.
+ * terminates: O(1)
+ * effects:    writes *out_port.
+ */
+kira_mach_err_t kira_mach_thread_self(const kira_mach_bridge_ctx_t *ctx,
+                                      uint32_t *out_port) {
+    if (ctx == NULL || out_port == NULL || ctx->thread_self_port == KIRA_MACH_PORT_NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_port = ctx->thread_self_port;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Allocate a single-use RECEIVE | SEND_ONCE reply port in the bridge arena.
+ * requires:   ctx != NULL, out_port != NULL.
+ * ensures:    allocates generation-tagged reply port in ctx->arena.
+ * terminates: O(ctx->arena.port_capacity)
+ * effects:    mutates ctx->arena and *out_port.
+ */
+kira_mach_err_t kira_mach_reply_port(kira_mach_bridge_ctx_t *ctx,
+                                     uint32_t *out_port) {
+    if (ctx == NULL || out_port == NULL || ctx->owner_pid <= 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    return kira_mach_arena_port_alloc(&ctx->arena, NULL, ctx->owner_uid, ctx->owner_pid,
+                                      KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND_ONCE,
+                                      out_port);
+}
+
+/*
+ * Register a named bootstrap service inside the HugePage-backed bridge arena.
+ * requires:   ctx != NULL, valid service_name, out_port != NULL.
+ * ensures:    allocates RECEIVE | SEND port bound to service_name and context UID/PID.
+ * terminates: O(ctx->arena.port_capacity)
+ * effects:    mutates ctx->arena and *out_port.
+ */
+kira_mach_err_t kira_mach_arena_bootstrap_check_in(kira_mach_bridge_ctx_t *ctx,
+                                                   const char *service_name,
+                                                   uint32_t *out_port) {
+    if (ctx == NULL || out_port == NULL || ctx->owner_pid <= 0 ||
+        !is_valid_svc_name(service_name)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    return kira_mach_arena_port_alloc(&ctx->arena, service_name, ctx->owner_uid, ctx->owner_pid,
+                                      KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                      out_port);
+}
+
+/*
+ * Look up a named bootstrap service in the HugePage-backed bridge arena with UID isolation.
+ * requires:   ctx != NULL, valid service_name, out_port != NULL.
+ * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0.
+ * terminates: O(ctx->arena.port_capacity)
+ * effects:    mutates matched port's send_refs and *out_port.
+ */
+kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
+                                                  const char *service_name,
+                                                  uint32_t caller_uid,
+                                                  uint32_t *out_port) {
+    if (ctx == NULL || ctx->arena.ports == NULL || out_port == NULL ||
+        !is_valid_svc_name(service_name)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_port = KIRA_MACH_PORT_NULL;
+
+    for (uint32_t i = 0u; i < ctx->arena.port_capacity; ++i) {
+        kira_mach_arena_port_t *p = &ctx->arena.ports[i];
+        if (!p->active || p->service_name[0] == '\0' ||
+            p->service_name[KIRA_MACH_SVC_NAME_MAX - 1u] != '\0') {
+            continue;
+        }
+        if (strncmp(p->service_name, service_name, KIRA_MACH_SVC_NAME_MAX) == 0) {
+            if (p->owner_uid != 0u && p->owner_uid != caller_uid) {
+                return KIRA_MACH_ERR_EPERM;
+            }
+            if ((p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u || p->send_refs == 0u) {
+                return KIRA_MACH_ERR_NO_RIGHT;
+            }
+            if (p->send_refs == UINT32_MAX) {
+                return KIRA_MACH_ERR_FULL;
+            }
+            p->send_refs++;
+            *out_port = p->port_name;
+            return KIRA_MACH_OK;
+        }
+    }
+    return KIRA_MACH_ERR_NOT_FOUND;
+}
+
+/*
+ * Send and/or receive a Mach message (with optional OOL descriptors) via the HugePage IPC arena.
+ * requires:   ctx != NULL, msg_buf != NULL, valid option in KIRA_MACH_MSG_OPTION_MASK.
+ * ensures:    validates header/OOL descriptors/dispositions, executes send/receive atomically
+ *             against bounded queue slots, and enforces rcv_size bounds.
+ * terminates: O(ctx->msg_capacity + desc_count)
+ * effects:    mutates ctx->msg_slots, ctx->payload_pool, ctx->arena, and msg_buf.
+ */
+kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
+                              kira_mach_msg_header_t *msg_buf,
+                              uint32_t option,
+                              uint32_t send_size,
+                              uint32_t rcv_size,
+                              uint32_t rcv_name,
+                              uint32_t timeout_ms,
+                              uint32_t notify_port) {
+    (void)timeout_ms;
+    (void)notify_port;
+
+    if (ctx == NULL || msg_buf == NULL || ctx->msg_slots == NULL ||
+        ctx->payload_pool == NULL || option == 0u ||
+        (option & ~KIRA_MACH_MSG_OPTION_MASK) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+
+    if ((option & KIRA_MACH_SEND_MSG) != 0u) {
+        if (send_size < sizeof(kira_mach_msg_header_t) ||
+            (send_size & 3u) != 0u ||
+            msg_buf->msgh_size != send_size ||
+            send_size > ctx->slot_payload_cap) {
+            ctx->arena.rejected_msgs++;
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+
+        uint32_t desc_count = 0u;
+        kira_mach_ool_msg_desc_t descs[KIRA_MACH_MSG_MAX_DESCS];
+        memset(descs, 0, sizeof(descs));
+
+        if ((msg_buf->msgh_bits & KIRA_MACH_MSGH_BITS_COMPLEX) != 0u) {
+            if (send_size < sizeof(kira_mach_msg_header_t) + sizeof(uint32_t)) {
+                ctx->arena.rejected_msgs++;
+                return KIRA_MACH_ERR_MSG_SIZE;
+            }
+            const uint8_t *raw = (const uint8_t *)msg_buf;
+            memcpy(&desc_count, raw + sizeof(kira_mach_msg_header_t), sizeof(desc_count));
+            if (desc_count == 0u || desc_count > KIRA_MACH_MSG_MAX_DESCS) {
+                ctx->arena.rejected_msgs++;
+                return KIRA_MACH_ERR_MSG_SIZE;
+            }
+            size_t need = sizeof(kira_mach_msg_header_t) + sizeof(uint32_t) +
+                          (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t);
+            if ((size_t)send_size < need) {
+                ctx->arena.rejected_msgs++;
+                return KIRA_MACH_ERR_MSG_SIZE;
+            }
+            memcpy(descs, raw + sizeof(kira_mach_msg_header_t) + sizeof(uint32_t),
+                   (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t));
+        }
+
+        kira_mach_err_t rc = kira_mach_arena_validate_msg(
+            &ctx->arena, msg_buf, (size_t)ctx->slot_payload_cap,
+            (desc_count > 0u) ? descs : NULL, desc_count, true);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+
+        if (ctx->active_msgs >= ctx->msg_capacity) {
+            return KIRA_MACH_ERR_FULL;
+        }
+
+        int32_t free_idx = -1;
+        for (uint32_t i = 0u; i < ctx->msg_capacity; ++i) {
+            if (!ctx->msg_slots[i].in_use) {
+                free_idx = (int32_t)i;
+                break;
+            }
+        }
+        if (free_idx < 0) {
+            return KIRA_MACH_ERR_FULL;
+        }
+
+        for (uint32_t d = 0u; d < desc_count; ++d) {
+            if (descs[d].type == KIRA_MACH_DESC_OOL && descs[d].size > 0u) {
+                uint32_t ool_slot = 0u;
+                rc = kira_mach_arena_ool_register(&ctx->arena,
+                                                  msg_buf->msgh_remote_port,
+                                                  descs[d].address,
+                                                  descs[d].size,
+                                                  0u,
+                                                  (uint32_t)descs[d].copy,
+                                                  &ool_slot);
+                if (rc != KIRA_MACH_OK) {
+                    return rc;
+                }
+            }
+        }
+
+        uint32_t idx = (uint32_t)free_idx;
+        kira_mach_msg_slot_t *slot = &ctx->msg_slots[idx];
+        memset(slot, 0, sizeof(*slot));
+        slot->hdr = *msg_buf;
+        slot->dest_port = msg_buf->msgh_remote_port;
+        slot->reply_port = msg_buf->msgh_local_port;
+        slot->payload_offset = idx * ctx->slot_payload_cap;
+        slot->payload_len = send_size;
+        slot->desc_count = desc_count;
+        if (desc_count > 0u) {
+            memcpy(slot->descs, descs, (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t));
+        }
+        memcpy(ctx->payload_pool + slot->payload_offset, msg_buf, send_size);
+        ctx->next_seq_no++;
+        slot->seq_no = ctx->next_seq_no;
+        slot->in_use = 1u;
+        ctx->active_msgs++;
+        ctx->msgs_sent++;
+    }
+
+    if ((option & KIRA_MACH_RCV_MSG) != 0u) {
+        kira_mach_arena_port_t *rcv_entry = NULL;
+        kira_mach_err_t rc = kira_mach_arena_port_lookup(&ctx->arena, rcv_name, &rcv_entry);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+        if ((rcv_entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) == 0u) {
+            return KIRA_MACH_ERR_NO_RIGHT;
+        }
+
+        int32_t best_idx = -1;
+        uint64_t best_seq = UINT64_MAX;
+        for (uint32_t i = 0u; i < ctx->msg_capacity; ++i) {
+            if (ctx->msg_slots[i].in_use &&
+                ctx->msg_slots[i].dest_port == rcv_name &&
+                ctx->msg_slots[i].seq_no < best_seq) {
+                best_seq = ctx->msg_slots[i].seq_no;
+                best_idx = (int32_t)i;
+            }
+        }
+        if (best_idx < 0) {
+            return ((option & KIRA_MACH_RCV_TIMEOUT) != 0u)
+                       ? KIRA_MACH_ERR_TIMED_OUT
+                       : KIRA_MACH_ERR_EMPTY;
+        }
+
+        kira_mach_msg_slot_t *slot = &ctx->msg_slots[(uint32_t)best_idx];
+        if (rcv_size < slot->payload_len) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        memcpy(msg_buf, ctx->payload_pool + slot->payload_offset, slot->payload_len);
+        memset(slot, 0, sizeof(*slot));
+        if (ctx->active_msgs > 0u) {
+            ctx->active_msgs--;
+        }
+        ctx->msgs_received++;
+    }
+
+    return KIRA_MACH_OK;
+}
+
+/* ============================================================================
+ * Virtual Memory Traps (vm_allocate / vm_protect W^X / vm_deallocate)
+ * ============================================================================ */
+
+/*
+ * Allocate virtual memory for target_task (2 MiB MADV_HUGEPAGE for >= 2 MiB; no 4 MiB cap).
+ * requires:   ctx != NULL, addr_inout != NULL, size > 0.
+ * ensures:    fails closed (EPERM) if target_task != task_self_port; maps and tracks RW region.
+ * terminates: O(KIRA_MACH_VM_MAX_REGIONS)
+ * effects:    maps anonymous memory via kira_huge_alloc/mmap; mutates ctx->vm_regions & *addr_inout.
+ */
+kira_mach_err_t kira_mach_vm_allocate(kira_mach_bridge_ctx_t *ctx,
+                                      uint32_t target_task,
+                                      uint64_t *addr_inout,
+                                      uint64_t size,
+                                      uint32_t flags) {
+    if (ctx == NULL || ctx->vm_regions == NULL || addr_inout == NULL || size == 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((flags & ~KIRA_MACH_VM_FLAGS_ANYWHERE) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (target_task != ctx->task_self_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    long psize = sysconf(_SC_PAGESIZE);
+    size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+    if (size > (uint64_t)SIZE_MAX) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t aligned_size = kira_huge_align_up((size_t)size, page_bytes);
+    if (aligned_size == 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+
+    int32_t free_idx = -1;
+    for (uint32_t i = 0u; i < KIRA_MACH_VM_MAX_REGIONS; ++i) {
+        if (!ctx->vm_regions[i].in_use) {
+            free_idx = (int32_t)i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    kira_mach_vm_region_t *reg = &ctx->vm_regions[(uint32_t)free_idx];
+    memset(reg, 0, sizeof(*reg));
+
+    if (aligned_size >= KIRA_HUGEPAGE_SIZE) {
+        if (!kira_huge_alloc(aligned_size, true, &reg->buf)) {
+            return KIRA_MACH_ERR_NOMEM;
+        }
+        aligned_size = reg->buf.mapped_len;
+    } else {
+        void *p = mmap(NULL, aligned_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            return KIRA_MACH_ERR_NOMEM;
+        }
+        reg->buf.ptr = p;
+        reg->buf.mapped_len = aligned_size;
+        reg->buf.hugepage_hint = false;
+    }
+
+    reg->base_addr = (uint64_t)(uintptr_t)reg->buf.ptr;
+    reg->size = (uint64_t)aligned_size;
+    reg->owner_task = target_task;
+    reg->cur_prot = KIRA_MACH_VM_PROT_READ | KIRA_MACH_VM_PROT_WRITE;
+    reg->max_prot = KIRA_MACH_VM_PROT_ALL;
+    reg->in_use = 1u;
+    *addr_inout = reg->base_addr;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Update page protection on a tracked VM region while enforcing strict W^X.
+ * requires:   ctx != NULL, size > 0, (new_prot & ~KIRA_MACH_VM_PROT_ALL) == 0.
+ * ensures:    rejects simultaneous WRITE|EXECUTE with EPERM; applies mprotect on valid region.
+ * terminates: O(KIRA_MACH_VM_MAX_REGIONS)
+ * effects:    calls mprotect; mutates region cur_prot/max_prot or increments ctx->wx_denied.
+ */
+kira_mach_err_t kira_mach_vm_protect(kira_mach_bridge_ctx_t *ctx,
+                                     uint32_t target_task,
+                                     uint64_t addr,
+                                     uint64_t size,
+                                     bool set_maximum,
+                                     uint32_t new_prot) {
+    if (ctx == NULL || ctx->vm_regions == NULL || addr == 0u || size == 0u ||
+        (new_prot & ~KIRA_MACH_VM_PROT_ALL) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (target_task != ctx->task_self_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+    if (addr > UINT64_MAX - size) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if ((new_prot & (KIRA_MACH_VM_PROT_WRITE | KIRA_MACH_VM_PROT_EXECUTE)) ==
+        (KIRA_MACH_VM_PROT_WRITE | KIRA_MACH_VM_PROT_EXECUTE)) {
+        ctx->wx_denied++;
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    kira_mach_vm_region_t *reg = NULL;
+    uint64_t req_end = addr + size;
+    for (uint32_t i = 0u; i < KIRA_MACH_VM_MAX_REGIONS; ++i) {
+        kira_mach_vm_region_t *r = &ctx->vm_regions[i];
+        if (r->in_use && r->owner_task == target_task &&
+            addr >= r->base_addr && req_end <= r->base_addr + r->size) {
+            reg = r;
+            break;
+        }
+    }
+    if (reg == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    if ((new_prot & ~reg->max_prot) != 0u) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    int posix_prot = PROT_NONE;
+    if ((new_prot & KIRA_MACH_VM_PROT_READ) != 0u) {
+        posix_prot |= PROT_READ;
+    }
+    if ((new_prot & KIRA_MACH_VM_PROT_WRITE) != 0u) {
+        posix_prot |= PROT_WRITE;
+    }
+    if ((new_prot & KIRA_MACH_VM_PROT_EXECUTE) != 0u) {
+        posix_prot |= PROT_EXEC;
+    }
+
+    if (mprotect((void *)(uintptr_t)reg->base_addr, (size_t)reg->size, posix_prot) != 0) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    if (set_maximum) {
+        reg->max_prot = new_prot;
+    }
+    reg->cur_prot = new_prot;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Deallocate a tracked VM region owned by target_task.
+ * requires:   ctx != NULL, addr != 0, size > 0.
+ * ensures:    unmaps region via kira_huge_free and clears tracking slot.
+ * terminates: O(KIRA_MACH_VM_MAX_REGIONS)
+ * effects:    unmaps memory; mutates ctx->vm_regions.
+ */
+kira_mach_err_t kira_mach_vm_deallocate(kira_mach_bridge_ctx_t *ctx,
+                                        uint32_t target_task,
+                                        uint64_t addr,
+                                        uint64_t size) {
+    if (ctx == NULL || ctx->vm_regions == NULL || addr == 0u || size == 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (target_task != ctx->task_self_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    for (uint32_t i = 0u; i < KIRA_MACH_VM_MAX_REGIONS; ++i) {
+        kira_mach_vm_region_t *r = &ctx->vm_regions[i];
+        if (r->in_use && r->owner_task == target_task && r->base_addr == addr) {
+            kira_huge_free(&r->buf);
+            memset(r, 0, sizeof(*r));
+            return KIRA_MACH_OK;
+        }
+    }
+    return KIRA_MACH_ERR_NOT_FOUND;
+}
+
+/* ============================================================================
+ * Thread, Semaphore, Clock Traps & Unified XNU Trap Dispatcher
+ * ============================================================================ */
+
+/*
+ * Yield or depress the calling thread via POSIX sched_yield / bounded nanosleep.
+ * requires:   ctx != NULL, option in {NONE, DEPRESS, WAIT}.
+ * ensures:    performs bounded thread yield/sleep; returns KIRA_MACH_OK or INVALID.
+ * terminates: bounded by capped option_time_ms
+ * effects:    invokes sched_yield / nanosleep.
+ */
+kira_mach_err_t kira_mach_thread_switch(kira_mach_bridge_ctx_t *ctx,
+                                        uint32_t new_thread,
+                                        int32_t option,
+                                        uint32_t option_time_ms) {
+    (void)new_thread;
+    if (ctx == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (option == KIRA_MACH_SWITCH_OPTION_NONE) {
+        (void)sched_yield();
+        return KIRA_MACH_OK;
+    }
+    if (option == KIRA_MACH_SWITCH_OPTION_DEPRESS || option == KIRA_MACH_SWITCH_OPTION_WAIT) {
+        uint32_t capped = (option_time_ms > KIRA_MACH_MAX_SLEEP_MS)
+                              ? KIRA_MACH_MAX_SLEEP_MS
+                              : option_time_ms;
+        if (capped == 0u) {
+            (void)sched_yield();
+            return KIRA_MACH_OK;
+        }
+        struct timespec req;
+        req.tv_sec = (time_t)(capped / 1000u);
+        req.tv_nsec = (long)((capped % 1000u) * 1000000u);
+        (void)nanosleep(&req, NULL);
+        return KIRA_MACH_OK;
+    }
+    return KIRA_MACH_ERR_INVALID;
+}
+
+/*
+ * Helper: find an active semaphore by port handle.
+ * requires:   ctx != NULL, ctx->sems != NULL.
+ * ensures:    returns pointer to matching active semaphore slot or NULL.
+ * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * effects:    none (read-only).
+ */
+static kira_mach_sem_t *find_sem_by_port(kira_mach_bridge_ctx_t *ctx, uint32_t sem_port) {
+    if (ctx == NULL || ctx->sems == NULL || sem_port == KIRA_MACH_PORT_NULL) {
+        return NULL;
+    }
+    kira_mach_arena_port_t *entry = NULL;
+    if (kira_mach_arena_port_lookup(&ctx->arena, sem_port, &entry) != KIRA_MACH_OK) {
+        return NULL;
+    }
+    for (uint32_t i = 0u; i < KIRA_MACH_SEM_MAX_COUNT; ++i) {
+        if (ctx->sems[i].active && ctx->sems[i].port_name == sem_port) {
+            return &ctx->sems[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Create a Mach semaphore port with initial non-negative count.
+ * requires:   ctx != NULL, out_sem_port != NULL, value >= 0.
+ * ensures:    allocates semaphore slot and port handle on KIRA_MACH_OK.
+ * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * effects:    mutates ctx->sems, ctx->arena, and *out_sem_port.
+ */
+kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
+                                           uint32_t task,
+                                           uint32_t *out_sem_port,
+                                           int32_t policy,
+                                           int32_t value) {
+    if (ctx == NULL || ctx->sems == NULL || out_sem_port == NULL || value < 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (task != ctx->task_self_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+
+    int32_t free_idx = -1;
+    for (uint32_t i = 0u; i < KIRA_MACH_SEM_MAX_COUNT; ++i) {
+        if (!ctx->sems[i].active) {
+            free_idx = (int32_t)i;
+            break;
+        }
+    }
+    if (free_idx < 0) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    uint32_t port = KIRA_MACH_PORT_NULL;
+    kira_mach_err_t rc = kira_mach_arena_port_alloc(&ctx->arena, NULL, ctx->owner_uid,
+                                                    ctx->owner_pid,
+                                                    KIRA_MACH_RIGHT_SEND | KIRA_MACH_RIGHT_RECEIVE,
+                                                    &port);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+
+    kira_mach_sem_t *sem = &ctx->sems[(uint32_t)free_idx];
+    memset(sem, 0, sizeof(*sem));
+    sem->port_name = port;
+    sem->owner_task = task;
+    sem->policy = policy;
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    atomic_init(&sem->count, (uint32_t)value);
+    atomic_init(&sem->waiters, 0u);
+#else
+    sem->count = (uint32_t)value;
+    sem->waiters = 0u;
+#endif
+    sem->active = 1u;
+    *out_sem_port = port;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Destroy a Mach semaphore owned by task and invalidate its port handle.
+ * requires:   ctx != NULL.
+ * ensures:    wakes any waiters, clears semaphore slot, deallocates port.
+ * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * effects:    mutates ctx->sems and ctx->arena.
+ */
+kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
+                                            uint32_t task,
+                                            uint32_t sem_port) {
+    if (ctx == NULL || ctx->sems == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (task != ctx->task_self_port) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+    kira_mach_sem_t *sem = find_sem_by_port(ctx, sem_port);
+    if (sem == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    sem->active = 0u;
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, &sem->count, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+#endif
+    memset(sem, 0, sizeof(*sem));
+    return kira_mach_arena_port_dealloc(&ctx->arena, sem_port, ctx->owner_uid);
+}
+
+/*
+ * Signal a Mach semaphore, incrementing count and waking one waiter.
+ * requires:   ctx != NULL.
+ * ensures:    atomically increments count and issues futex wake(1).
+ * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * effects:    mutates semaphore count and invokes futex wake.
+ */
+kira_mach_err_t kira_mach_semaphore_signal(kira_mach_bridge_ctx_t *ctx,
+                                           uint32_t sem_port) {
+    kira_mach_sem_t *sem = find_sem_by_port(ctx, sem_port);
+    if (sem == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    uint32_t cur = atomic_load(&sem->count);
+    while (cur < UINT32_MAX) {
+        if (atomic_compare_exchange_weak(&sem->count, &cur, cur + 1u)) {
+            break;
+        }
+    }
+    if (cur == UINT32_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+#else
+    if (sem->count == UINT32_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    sem->count++;
+#endif
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, &sem->count, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#endif
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Signal all waiters on a Mach semaphore.
+ * requires:   ctx != NULL.
+ * ensures:    wakes all waiters via futex wake(INT32_MAX).
+ * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * effects:    mutates semaphore count and invokes futex wake.
+ */
+kira_mach_err_t kira_mach_semaphore_signal_all(kira_mach_bridge_ctx_t *ctx,
+                                               uint32_t sem_port) {
+    kira_mach_sem_t *sem = find_sem_by_port(ctx, sem_port);
+    if (sem == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    uint32_t waiters = atomic_load(&sem->waiters);
+    uint32_t add = (waiters > 0u) ? waiters : 1u;
+    uint32_t cur = atomic_load(&sem->count);
+    while (cur <= UINT32_MAX - add) {
+        if (atomic_compare_exchange_weak(&sem->count, &cur, cur + add)) {
+            break;
+        }
+    }
+#else
+    sem->count++;
+#endif
+#if defined(__linux__) && defined(SYS_futex)
+    (void)syscall(SYS_futex, &sem->count, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
+#endif
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Timed wait on a Mach semaphore with relative (sec, nsec) timeout.
+ * requires:   ctx != NULL, nsec < 1000000000u.
+ * ensures:    returns KIRA_MACH_OK on acquire, TIMED_OUT on expiry, ABORTED on destroy.
+ * terminates: bounded by (sec, nsec)
+ * effects:    mutates semaphore count/waiters and invokes futex timedwait.
+ */
+kira_mach_err_t kira_mach_semaphore_timedwait(kira_mach_bridge_ctx_t *ctx,
+                                              uint32_t sem_port,
+                                              uint32_t sec,
+                                              uint32_t nsec) {
+    if (ctx == NULL || (uint64_t)nsec >= KIRA_MACH_NSEC_PER_SEC) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_sem_t *sem = find_sem_by_port(ctx, sem_port);
+    if (sem == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    for (;;) {
+        if (!sem->active) {
+            return KIRA_MACH_ERR_ABORTED;
+        }
+        uint32_t cur = atomic_load(&sem->count);
+        while (cur > 0u) {
+            if (atomic_compare_exchange_weak(&sem->count, &cur, cur - 1u)) {
+                return KIRA_MACH_OK;
+            }
+        }
+        if (sec == 0u && nsec == 0u) {
+            return KIRA_MACH_ERR_TIMED_OUT;
+        }
+#if defined(__linux__) && defined(SYS_futex)
+        struct timespec ts;
+        ts.tv_sec = (time_t)sec;
+        ts.tv_nsec = (long)nsec;
+        atomic_fetch_add(&sem->waiters, 1u);
+        long frc = syscall(SYS_futex, &sem->count, FUTEX_WAIT_PRIVATE, 0, &ts, NULL, 0);
+        int saved_err = errno;
+        atomic_fetch_sub(&sem->waiters, 1u);
+        if (frc < 0 && saved_err == ETIMEDOUT) {
+            return KIRA_MACH_ERR_TIMED_OUT;
+        }
+#else
+        return KIRA_MACH_ERR_TIMED_OUT;
+#endif
+    }
+#else
+    if (sem->count > 0u) {
+        sem->count--;
+        return KIRA_MACH_OK;
+    }
+    return KIRA_MACH_ERR_TIMED_OUT;
+#endif
+}
+
+/*
+ * Wait on a Mach semaphore until count > 0.
+ * requires:   ctx != NULL.
+ * ensures:    atomically decrements count on success; returns ABORTED if destroyed.
+ * terminates: bounded by semaphore signal or destruction
+ * effects:    mutates semaphore count/waiters and invokes futex wait.
+ */
+kira_mach_err_t kira_mach_semaphore_wait(kira_mach_bridge_ctx_t *ctx,
+                                         uint32_t sem_port) {
+    if (ctx == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_sem_t *sem = find_sem_by_port(ctx, sem_port);
+    if (sem == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    for (;;) {
+        if (!sem->active) {
+            return KIRA_MACH_ERR_ABORTED;
+        }
+        uint32_t cur = atomic_load(&sem->count);
+        while (cur > 0u) {
+            if (atomic_compare_exchange_weak(&sem->count, &cur, cur - 1u)) {
+                return KIRA_MACH_OK;
+            }
+        }
+#if defined(__linux__) && defined(SYS_futex)
+        atomic_fetch_add(&sem->waiters, 1u);
+        (void)syscall(SYS_futex, &sem->count, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
+        atomic_fetch_sub(&sem->waiters, 1u);
+#else
+        return KIRA_MACH_ERR_TIMED_OUT;
+#endif
+    }
+#else
+    if (sem->count > 0u) {
+        sem->count--;
+        return KIRA_MACH_OK;
+    }
+    return KIRA_MACH_ERR_TIMED_OUT;
+#endif
+}
+
+/*
+ * Query Mach monotonic timebase ratio (1:1 nanoseconds on Linux CLOCK_MONOTONIC).
+ * requires:   out_numer != NULL, out_denom != NULL.
+ * ensures:    writes *out_numer = 1, *out_denom = 1.
+ * terminates: O(1)
+ * effects:    writes *out_numer and *out_denom.
+ */
+kira_mach_err_t kira_mach_timebase_info(uint32_t *out_numer,
+                                        uint32_t *out_denom) {
+    if (out_numer == NULL || out_denom == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_numer = 1u;
+    *out_denom = 1u;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Read monotonic Mach absolute time in nanoseconds.
+ * requires:   out_ns != NULL.
+ * ensures:    writes CLOCK_MONOTONIC nanoseconds to *out_ns.
+ * terminates: O(1)
+ * effects:    reads system monotonic clock; writes *out_ns.
+ */
+kira_mach_err_t kira_mach_absolute_time(uint64_t *out_ns) {
+    if (out_ns == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_ns = (uint64_t)ts.tv_sec * KIRA_MACH_NSEC_PER_SEC + (uint64_t)ts.tv_nsec;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Sleep until an absolute monotonic deadline in nanoseconds.
+ * requires:   none.
+ * ensures:    sleeps via clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME) if deadline > now.
+ * terminates: bounded by deadline_ns
+ * effects:    suspends calling thread until deadline_ns.
+ */
+kira_mach_err_t kira_mach_wait_until(uint64_t deadline_ns) {
+    uint64_t now_ns = 0u;
+    kira_mach_err_t rc = kira_mach_absolute_time(&now_ns);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (deadline_ns <= now_ns) {
+        return KIRA_MACH_OK;
+    }
+    struct timespec abs_ts;
+    abs_ts.tv_sec = (time_t)(deadline_ns / KIRA_MACH_NSEC_PER_SEC);
+    abs_ts.tv_nsec = (long)(deadline_ns % KIRA_MACH_NSEC_PER_SEC);
+    int s_rc;
+    do {
+        s_rc = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &abs_ts, NULL);
+    } while (s_rc == EINTR);
+    return (s_rc == 0) ? KIRA_MACH_OK : KIRA_MACH_ERR_INVALID;
+}
+
+/*
+ * Dispatch a canonical XNU negative Mach trap number with up to 6 register arguments.
+ * requires:   ctx != NULL, args != NULL, out_ret != NULL.
+ * ensures:    routes supported trap_nr to hardened handler; returns INVALID on unknown traps.
+ * terminates: bounded by dispatched trap
+ * effects:    depends on trap_nr; writes *out_ret.
+ */
+kira_mach_err_t kira_mach_trap_dispatch(kira_mach_bridge_ctx_t *ctx,
+                                        int32_t trap_nr,
+                                        const uint64_t args[6],
+                                        uint64_t *out_ret) {
+    if (ctx == NULL || args == NULL || out_ret == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_ret = 0u;
+    ctx->traps_dispatched++;
+
+    switch (trap_nr) {
+    case KIRA_MACH_TRAP_TASK_SELF: {
+        uint32_t p = 0u;
+        kira_mach_err_t rc = kira_mach_task_self(ctx, &p);
+        *out_ret = (uint64_t)p;
+        return rc;
+    }
+    case KIRA_MACH_TRAP_HOST_SELF: {
+        uint32_t p = 0u;
+        kira_mach_err_t rc = kira_mach_host_self(ctx, &p);
+        *out_ret = (uint64_t)p;
+        return rc;
+    }
+    case KIRA_MACH_TRAP_THREAD_SELF: {
+        uint32_t p = 0u;
+        kira_mach_err_t rc = kira_mach_thread_self(ctx, &p);
+        *out_ret = (uint64_t)p;
+        return rc;
+    }
+    case KIRA_MACH_TRAP_MACH_REPLY_PORT: {
+        uint32_t p = 0u;
+        kira_mach_err_t rc = kira_mach_reply_port(ctx, &p);
+        *out_ret = (uint64_t)p;
+        return rc;
+    }
+    case KIRA_MACH_TRAP_MACH_MSG: {
+        kira_mach_msg_header_t *hdr = (kira_mach_msg_header_t *)(uintptr_t)args[0];
+        return kira_mach_msg(ctx, hdr, (uint32_t)args[1], (uint32_t)args[2],
+                             (uint32_t)args[3], (uint32_t)args[4],
+                             (uint32_t)args[5], 0u);
+    }
+    case KIRA_MACH_TRAP_VM_ALLOCATE: {
+        uint64_t *addr_io = (uint64_t *)(uintptr_t)args[1];
+        return kira_mach_vm_allocate(ctx, (uint32_t)args[0], addr_io, args[2], (uint32_t)args[3]);
+    }
+    case KIRA_MACH_TRAP_VM_PROTECT:
+        return kira_mach_vm_protect(ctx, (uint32_t)args[0], args[1], args[2],
+                                    args[3] != 0u, (uint32_t)args[4]);
+    case KIRA_MACH_TRAP_VM_DEALLOCATE:
+        return kira_mach_vm_deallocate(ctx, (uint32_t)args[0], args[1], args[2]);
+    case KIRA_MACH_TRAP_THREAD_SWITCH:
+        return kira_mach_thread_switch(ctx, (uint32_t)args[0], (int32_t)args[1], (uint32_t)args[2]);
+    case KIRA_MACH_TRAP_SEMAPHORE_SIGNAL:
+        return kira_mach_semaphore_signal(ctx, (uint32_t)args[0]);
+    case KIRA_MACH_TRAP_SEMAPHORE_SIGNAL_ALL:
+        return kira_mach_semaphore_signal_all(ctx, (uint32_t)args[0]);
+    case KIRA_MACH_TRAP_SEMAPHORE_WAIT:
+        return kira_mach_semaphore_wait(ctx, (uint32_t)args[0]);
+    case KIRA_MACH_TRAP_SEMAPHORE_TIMEDWAIT:
+        return kira_mach_semaphore_timedwait(ctx, (uint32_t)args[0],
+                                             (uint32_t)args[1], (uint32_t)args[2]);
+    case KIRA_MACH_TRAP_TASK_FOR_PID: {
+        int32_t target_pid = (int32_t)args[1];
+        if (target_pid <= 0 || target_pid != ctx->owner_pid) {
+            ctx->arena.denied_tfp++;
+            return KIRA_MACH_ERR_EPERM;
+        }
+        *out_ret = (uint64_t)ctx->task_self_port;
+        return KIRA_MACH_OK;
+    }
+    case KIRA_MACH_TRAP_MACH_TIMEBASE_INFO: {
+        uint32_t numer = 0u, denom = 0u;
+        kira_mach_err_t rc = kira_mach_timebase_info(&numer, &denom);
+        if (rc == KIRA_MACH_OK) {
+            *out_ret = ((uint64_t)denom << 32) | (uint64_t)numer;
+        }
+        return rc;
+    }
+    case KIRA_MACH_TRAP_MACH_WAIT_UNTIL:
+        return kira_mach_wait_until(args[0]);
+    default:
+        return KIRA_MACH_ERR_INVALID;
+    }
+}
+
+/*
+ * Run Mach bridge, HugePage arena, generation tag, IPC/trap, and validation selftest.
  * requires:   none
  * ensures:    returns 0 iff all checks pass; negative error code otherwise.
  * terminates: bounded
- * effects:    allocates and frees temporary 2 MiB HugePage arena; no persistent state.
+ * effects:    allocates and frees temporary 2 MiB HugePage arenas; no persistent state.
  */
 int kira_mach_bridge_selftest(void) {
     kira_mach_table_t tbl;
@@ -1108,6 +2473,20 @@ int kira_mach_bridge_selftest(void) {
         return -26;
     }
 
+    /* mach_port_allocate / insert_right / mod_refs / get_refs / deallocate */
+    uint32_t alloc_p = 0u;
+    uint32_t refs = 0u;
+    if (kira_mach_port_allocate(&arena, 1000u, 300, KIRA_MACH_PORT_RIGHT_RECEIVE, &alloc_p) != KIRA_MACH_OK ||
+        kira_mach_port_insert_right(&arena, alloc_p, 1000u, KIRA_MACH_MSG_TYPE_MAKE_SEND) != KIRA_MACH_OK ||
+        kira_mach_port_mod_refs(&arena, alloc_p, 1000u, KIRA_MACH_PORT_RIGHT_SEND, 2) != KIRA_MACH_OK ||
+        kira_mach_port_get_refs(&arena, alloc_p, KIRA_MACH_PORT_RIGHT_SEND, &refs) != KIRA_MACH_OK ||
+        refs != 3u ||
+        kira_mach_port_mod_refs(&arena, alloc_p, 1000u, KIRA_MACH_PORT_RIGHT_SEND, -5) != KIRA_MACH_ERR_INVALID ||
+        kira_mach_port_deallocate(&arena, alloc_p, 1000u) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -29;
+    }
+
     kira_mach_arena_destroy(&arena);
 
     /* Verify > 4 MiB arena allocation works (no 4 MiB cap) */
@@ -1121,6 +2500,110 @@ int kira_mach_bridge_selftest(void) {
     }
     kira_mach_arena_destroy(&big_arena);
 
+    /* Full IPC & trap bridge context: task/host/thread/reply, bootstrap, mach_msg, VM, sem, clock */
+    kira_mach_bridge_ctx_t ctx;
+    if (kira_mach_bridge_ctx_init(&ctx, 1000u, 400, 0u, 0u, 0u, 0u) != KIRA_MACH_OK) {
+        return -30;
+    }
+    uint32_t t_self = 0u, h_self = 0u, th_self = 0u, rep_p = 0u, svc_p = 0u, svc_looked = 0u;
+    if (kira_mach_task_self(&ctx, &t_self) != KIRA_MACH_OK ||
+        kira_mach_host_self(&ctx, &h_self) != KIRA_MACH_OK ||
+        kira_mach_thread_self(&ctx, &th_self) != KIRA_MACH_OK ||
+        kira_mach_reply_port(&ctx, &rep_p) != KIRA_MACH_OK ||
+        kira_mach_arena_bootstrap_check_in(&ctx, "com.apple.launchd.test", &svc_p) != KIRA_MACH_OK ||
+        kira_mach_arena_bootstrap_look_up(&ctx, "com.apple.launchd.test", 2000u, &svc_looked) != KIRA_MACH_ERR_EPERM ||
+        kira_mach_arena_bootstrap_look_up(&ctx, "com.apple.launchd.test", 1000u, &svc_looked) != KIRA_MACH_OK ||
+        svc_looked != svc_p) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -31;
+    }
+
+    /* mach_msg send + receive with OOL descriptor (contiguous wire layout) */
+    enum { KIRA_TEST_WIRE_SZ = sizeof(kira_mach_msg_header_t) + sizeof(uint32_t) +
+                               sizeof(kira_mach_ool_msg_desc_t) + sizeof(uint32_t) };
+    union {
+        kira_mach_msg_header_t hdr;
+        uint8_t                raw[KIRA_TEST_WIRE_SZ];
+    } tx_wire, rx_wire;
+    memset(&tx_wire, 0, sizeof(tx_wire));
+    memset(&rx_wire, 0, sizeof(rx_wire));
+
+    tx_wire.hdr.msgh_bits = KIRA_MACH_MSGH_BITS_COMPLEX |
+                            KIRA_MACH_MSG_TYPE_COPY_SEND |
+                            (KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE << KIRA_MACH_MSGH_BITS_LOCAL_SHIFT);
+    tx_wire.hdr.msgh_size = (uint32_t)KIRA_TEST_WIRE_SZ;
+    tx_wire.hdr.msgh_remote_port = svc_looked;
+    tx_wire.hdr.msgh_local_port = rep_p;
+    tx_wire.hdr.msgh_id = 777;
+
+    uint32_t tx_dcount = 1u;
+    kira_mach_ool_msg_desc_t tx_desc;
+    memset(&tx_desc, 0, sizeof(tx_desc));
+    tx_desc.address = 0x30000000ULL;
+    tx_desc.size = (uint64_t)8u * 1024u * 1024u;
+    tx_desc.copy = KIRA_MACH_OOL_VIRTUAL;
+    tx_desc.type = KIRA_MACH_DESC_OOL;
+    uint32_t tx_magic = 0xCAFEBABEu;
+
+    size_t off = sizeof(kira_mach_msg_header_t);
+    memcpy(tx_wire.raw + off, &tx_dcount, sizeof(tx_dcount));
+    off += sizeof(tx_dcount);
+    memcpy(tx_wire.raw + off, &tx_desc, sizeof(tx_desc));
+    off += sizeof(tx_desc);
+    memcpy(tx_wire.raw + off, &tx_magic, sizeof(tx_magic));
+
+    uint32_t rx_magic = 0u;
+    if (kira_mach_msg(&ctx, &tx_wire.hdr, KIRA_MACH_SEND_MSG,
+                      (uint32_t)KIRA_TEST_WIRE_SZ, 0u, KIRA_MACH_PORT_NULL, 0u, 0u) != KIRA_MACH_OK ||
+        kira_mach_msg(&ctx, &rx_wire.hdr, KIRA_MACH_RCV_MSG | KIRA_MACH_RCV_TIMEOUT,
+                      0u, (uint32_t)KIRA_TEST_WIRE_SZ, svc_p, 0u, 0u) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -32;
+    }
+    memcpy(&rx_magic, rx_wire.raw + off, sizeof(rx_magic));
+    if (rx_wire.hdr.msgh_id != 777 || rx_magic != 0xCAFEBABEu ||
+        kira_mach_msg(&ctx, &rx_wire.hdr, KIRA_MACH_RCV_MSG | KIRA_MACH_RCV_TIMEOUT,
+                      0u, (uint32_t)KIRA_TEST_WIRE_SZ, svc_p, 0u, 0u) != KIRA_MACH_ERR_TIMED_OUT) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -32;
+    }
+
+    /* vm_allocate (2 MiB+ HugePage, > 4 MiB, no cap), vm_protect W^X rejection, vm_deallocate */
+    uint64_t vm_addr = 0u;
+    uint64_t vm_size = (uint64_t)6u * 1024u * 1024u;
+    if (kira_mach_vm_allocate(&ctx, t_self, &vm_addr, vm_size, KIRA_MACH_VM_FLAGS_ANYWHERE) != KIRA_MACH_OK ||
+        vm_addr == 0u ||
+        kira_mach_vm_protect(&ctx, t_self, vm_addr, vm_size, false,
+                             KIRA_MACH_VM_PROT_READ | KIRA_MACH_VM_PROT_WRITE | KIRA_MACH_VM_PROT_EXECUTE) != KIRA_MACH_ERR_EPERM ||
+        kira_mach_vm_protect(&ctx, t_self, vm_addr, vm_size, false, KIRA_MACH_VM_PROT_READ) != KIRA_MACH_OK ||
+        kira_mach_vm_deallocate(&ctx, t_self, vm_addr, vm_size) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -33;
+    }
+
+    /* Semaphore, clock, thread_switch, and trap_dispatch */
+    uint32_t sem_p = 0u;
+    uint32_t tb_num = 0u, tb_den = 0u;
+    uint64_t now_ns = 0u, trap_ret = 0u;
+    uint64_t trap_args[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+    if (kira_mach_semaphore_create(&ctx, t_self, &sem_p, 0, 0) != KIRA_MACH_OK ||
+        kira_mach_semaphore_timedwait(&ctx, sem_p, 0u, 0u) != KIRA_MACH_ERR_TIMED_OUT ||
+        kira_mach_semaphore_signal(&ctx, sem_p) != KIRA_MACH_OK ||
+        kira_mach_semaphore_wait(&ctx, sem_p) != KIRA_MACH_OK ||
+        kira_mach_semaphore_destroy(&ctx, t_self, sem_p) != KIRA_MACH_OK ||
+        kira_mach_timebase_info(&tb_num, &tb_den) != KIRA_MACH_OK ||
+        tb_num != 1u || tb_den != 1u ||
+        kira_mach_absolute_time(&now_ns) != KIRA_MACH_OK || now_ns == 0u ||
+        kira_mach_wait_until(now_ns) != KIRA_MACH_OK ||
+        kira_mach_thread_switch(&ctx, th_self, KIRA_MACH_SWITCH_OPTION_NONE, 0u) != KIRA_MACH_OK ||
+        kira_mach_trap_dispatch(&ctx, KIRA_MACH_TRAP_TASK_SELF, trap_args, &trap_ret) != KIRA_MACH_OK ||
+        trap_ret != (uint64_t)t_self ||
+        kira_mach_trap_dispatch(&ctx, -999, trap_args, &trap_ret) != KIRA_MACH_ERR_INVALID) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -34;
+    }
+
+    kira_mach_bridge_ctx_destroy(&ctx);
     return 0;
 }
 

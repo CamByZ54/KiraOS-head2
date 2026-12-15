@@ -3,6 +3,7 @@
 #endif
 
 #include "kira_gaming.h"
+#include "kira_hugepage.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -21,6 +22,18 @@
 #define SYS_futex_waitv 449
 #endif
 
+#define KIRA_GAMING_WAITV_L3_MAX    128U
+#define KIRA_GAMING_TEMP_MIN_MC     (-50000)
+#define KIRA_GAMING_TEMP_MAX_MC     200000
+#define KIRA_GAMING_TEMP_CUTOFF_MC  92000
+
+/*
+ * Contract: str_copy
+ *   requires:   dst != NULL and dst_cap > 0.
+ *   ensures:    copies src into dst with NUL termination; returns false on truncation.
+ *   terminates: bounded by strlen(src).
+ *   effects:    writes dst[0..dst_cap).
+ */
 static bool str_copy(char *dst, size_t dst_cap, const char *src) {
     if (!dst || dst_cap == 0) {
         return false;
@@ -39,6 +52,13 @@ static bool str_copy(char *dst, size_t dst_cap, const char *src) {
     return true;
 }
 
+/*
+ * Contract: path_join
+ *   requires:   out != NULL, out_cap > 0, a != NULL, b != NULL.
+ *   ensures:    joins a and b with '/' separator into out without overflow.
+ *   terminates: bounded by strlen(a) + strlen(b).
+ *   effects:    writes out[0..out_cap).
+ */
 static bool path_join(char *out, size_t out_cap, const char *a, const char *b) {
     if (!out || out_cap == 0 || !a || !b) {
         return false;
@@ -60,6 +80,13 @@ static bool path_join(char *out, size_t out_cap, const char *a, const char *b) {
     return true;
 }
 
+/*
+ * Contract: str_ends_with_ci
+ *   requires:   str != NULL and suffix != NULL.
+ *   ensures:    returns true iff str ends with ASCII case-insensitive suffix.
+ *   terminates: bounded by strlen(str) + strlen(suffix).
+ *   effects:    none (pure).
+ */
 static bool str_ends_with_ci(const char *str, const char *suffix) {
     if (!str || !suffix) {
         return false;
@@ -78,6 +105,13 @@ static bool str_ends_with_ci(const char *str, const char *suffix) {
     return true;
 }
 
+/*
+ * Contract: str_contains_ci
+ *   requires:   haystack != NULL and needle != NULL.
+ *   ensures:    returns true iff needle occurs ASCII case-insensitively in haystack.
+ *   terminates: bounded by strlen(haystack) * strlen(needle).
+ *   effects:    none (pure).
+ */
 static bool str_contains_ci(const char *haystack, const char *needle) {
     if (!haystack || !needle || needle[0] == '\0') {
         return false;
@@ -96,6 +130,13 @@ static bool str_contains_ci(const char *haystack, const char *needle) {
     return false;
 }
 
+/*
+ * Contract: has_ascii_control_char
+ *   requires:   none.
+ *   ensures:    returns true iff s contains any byte < 0x20 or 0x7F.
+ *   terminates: bounded by strlen(s).
+ *   effects:    none (pure).
+ */
 static bool has_ascii_control_char(const char *s) {
     if (!s) {
         return false;
@@ -108,6 +149,13 @@ static bool has_ascii_control_char(const char *s) {
     return false;
 }
 
+/*
+ * Contract: has_shell_metachar
+ *   requires:   none.
+ *   ensures:    returns true iff s contains ';', '|', '&', '$', or '`'.
+ *   terminates: bounded by strlen(s).
+ *   effects:    none (pure).
+ */
 static bool has_shell_metachar(const char *s) {
     if (!s) {
         return false;
@@ -121,6 +169,13 @@ static bool has_shell_metachar(const char *s) {
     return false;
 }
 
+/*
+ * Contract: path_has_dotdot_segment
+ *   requires:   none.
+ *   ensures:    returns true iff path contains a '..' directory segment.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
 static bool path_has_dotdot_segment(const char *path) {
     if (!path) {
         return false;
@@ -145,6 +200,13 @@ static bool path_has_dotdot_segment(const char *path) {
     return false;
 }
 
+/*
+ * Contract: path_has_dot_segment
+ *   requires:   none.
+ *   ensures:    returns true iff path contains a '.' directory segment.
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
 static bool path_has_dot_segment(const char *path) {
     if (!path) {
         return false;
@@ -168,6 +230,13 @@ static bool path_has_dot_segment(const char *path) {
     return false;
 }
 
+/*
+ * Contract: path_has_dir_segment_prefix
+ *   requires:   path != NULL, seg1 != NULL.
+ *   ensures:    returns true iff normalized leading segments match seg1(/seg2).
+ *   terminates: bounded by strlen(path).
+ *   effects:    none (pure).
+ */
 static bool path_has_dir_segment_prefix(const char *path,
                                         const char *seg1,
                                         const char *seg2) {
@@ -207,6 +276,13 @@ static bool path_has_dir_segment_prefix(const char *path,
     return strncmp(p, seg2, len2) == 0 && (p[len2] == '\0' || p[len2] == '/');
 }
 
+/*
+ * Contract: read_fd_small
+ *   requires:   fd >= 0, buf != NULL, buf_cap >= 2.
+ *   ensures:    reads regular file fd up to buf_cap - 1 bytes and NUL-terminates buf.
+ *   terminates: bounded by buf_cap - 1 bytes.
+ *   effects:    reads fd and mutates buf[0..buf_cap).
+ */
 static bool read_fd_small(int fd, char *buf, size_t buf_cap) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -230,6 +306,13 @@ static bool read_fd_small(int fd, char *buf, size_t buf_cap) {
     return total > 0;
 }
 
+/*
+ * Contract: read_small_file
+ *   requires:   path != NULL, buf != NULL, buf_cap >= 2.
+ *   ensures:    opens regular file with O_NOFOLLOW and reads up to buf_cap - 1 bytes.
+ *   terminates: bounded by buf_cap - 1 bytes.
+ *   effects:    reads filesystem and mutates buf[0..buf_cap).
+ */
 static bool read_small_file(const char *path, char *buf, size_t buf_cap) {
     if (!path || !buf || buf_cap < 2) {
         return false;
@@ -243,6 +326,13 @@ static bool read_small_file(const char *path, char *buf, size_t buf_cap) {
     return ok;
 }
 
+/*
+ * Contract: read_small_file_at
+ *   requires:   dir_fd >= 0, name != NULL, buf != NULL, buf_cap >= 2.
+ *   ensures:    opens regular file via openat(O_NOFOLLOW) and reads up to buf_cap - 1 bytes.
+ *   terminates: bounded by buf_cap - 1 bytes.
+ *   effects:    reads filesystem and mutates buf[0..buf_cap).
+ */
 static bool read_small_file_at(int dir_fd, const char *name, char *buf, size_t buf_cap) {
     if (dir_fd < 0 || !name || name[0] == '\0' || !buf || buf_cap < 2) {
         return false;
@@ -256,6 +346,13 @@ static bool read_small_file_at(int dir_fd, const char *name, char *buf, size_t b
     return ok;
 }
 
+/*
+ * Contract: read_hex_u32_file
+ *   requires:   path != NULL, out_val != NULL.
+ *   ensures:    parses unsigned 32-bit integer from sysfs file into *out_val.
+ *   terminates: bounded by 64 bytes.
+ *   effects:    reads sysfs file and writes *out_val on success.
+ */
 static bool read_hex_u32_file(const char *path, uint32_t *out_val) {
     if (!out_val) {
         return false;
@@ -287,6 +384,13 @@ static bool read_hex_u32_file(const char *path, uint32_t *out_val) {
     return true;
 }
 
+/*
+ * Contract: read_pci_driver_name
+ *   requires:   dev_dir != NULL, out_driver != NULL, cap > 0.
+ *   ensures:    extracts driver basename from dev_dir/driver symlink into out_driver.
+ *   terminates: O(1) readlink bounded by KIRA_GAMING_PATH_MAX.
+ *   effects:    reads symlink and writes out_driver[0..cap).
+ */
 static void read_pci_driver_name(const char *dev_dir, char *out_driver, size_t cap) {
     if (!dev_dir || !out_driver || cap == 0) {
         return;
@@ -308,6 +412,13 @@ static void read_pci_driver_name(const char *dev_dir, char *out_driver, size_t c
     str_copy(out_driver, cap, base);
 }
 
+/*
+ * Contract: json_extract_string
+ *   requires:   json != NULL, key != NULL, out != NULL, out_cap > 0.
+ *   ensures:    extracts string value for key from JSON text without overflow.
+ *   terminates: bounded by strlen(json).
+ *   effects:    writes out[0..out_cap).
+ */
 static bool json_extract_string(const char *json, const char *key,
                                 char *out, size_t out_cap) {
     if (!json || !key || !out || out_cap == 0) {
@@ -362,6 +473,13 @@ static bool json_extract_string(const char *json, const char *key,
     return false;
 }
 
+/*
+ * Contract: parse_vulkan_api_version
+ *   requires:   ver != NULL, out_major != NULL, out_minor != NULL.
+ *   ensures:    parses "<major>.<minor>[...]" into *out_major and *out_minor.
+ *   terminates: bounded by strlen(ver).
+ *   effects:    writes *out_major and *out_minor on success.
+ */
 static bool parse_vulkan_api_version(const char *ver,
                                      uint32_t *out_major,
                                      uint32_t *out_minor) {
@@ -395,6 +513,13 @@ static bool parse_vulkan_api_version(const char *ver,
     return true;
 }
 
+/*
+ * Contract: icd_supports_vulkan_1_2
+ *   requires:   icd != NULL.
+ *   ensures:    returns true iff icd is hardware and api_version >= 1.2.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool icd_supports_vulkan_1_2(const kira_vulkan_icd_t *icd) {
     if (!icd || icd->is_software) {
         return false;
@@ -410,6 +535,13 @@ static bool icd_supports_vulkan_1_2(const kira_vulkan_icd_t *icd) {
 /* Pre-Gen8 Intel GPUs (Ironlake/Sandy Bridge/Ivy Bridge/Bay Trail/Haswell,
  * including Pentium G3240 Haswell GT1 0x0402) use Mesa's crocus OpenGL driver
  * instead of iris and lack full Vulkan 1.2+/DXVK 2.x hardware support. */
+/*
+ * Contract: is_legacy_intel_gpu
+ *   requires:   gpu != NULL.
+ *   ensures:    returns true iff gpu is pre-Gen8 Intel (Ironlake..Haswell).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool is_legacy_intel_gpu(const kira_gpu_info_t *gpu) {
     if (!gpu || gpu->vendor != KIRA_GPU_VENDOR_INTEL || gpu->device_id == 0u) {
         return false;
@@ -433,6 +565,13 @@ static bool is_legacy_intel_gpu(const kira_gpu_info_t *gpu) {
     return false;
 }
 
+/*
+ * Contract: is_executable_file
+ *   requires:   path != NULL.
+ *   ensures:    returns true iff path is a regular executable file.
+ *   terminates: O(1) stat/access syscalls.
+ *   effects:    reads filesystem metadata.
+ */
 static bool is_executable_file(const char *path) {
     struct stat st;
     if (!path || path[0] == '\0') {
@@ -447,6 +586,13 @@ static bool is_executable_file(const char *path) {
     return access(path, X_OK) == 0;
 }
 
+/*
+ * Contract: find_binary_in_search_path
+ *   requires:   search_path != NULL, bin_name != NULL, out_path != NULL, out_cap > 0.
+ *   ensures:    locates first executable bin_name in colon-separated search_path.
+ *   terminates: bounded by strlen(search_path).
+ *   effects:    reads filesystem and writes out_path[0..out_cap) on success.
+ */
 static bool find_binary_in_search_path(const char *search_path,
                                        const char *bin_name,
                                        char *out_path,
@@ -477,6 +623,13 @@ static bool find_binary_in_search_path(const char *search_path,
     return false;
 }
 
+/*
+ * Contract: infer_icd_vendor
+ *   requires:   none.
+ *   ensures:    infers GPU vendor from ICD filename or library_path.
+ *   terminates: bounded by filename/lib_path lengths.
+ *   effects:    none (pure).
+ */
 static kira_gpu_vendor_t infer_icd_vendor(const char *filename, const char *lib_path) {
     if (str_contains_ci(filename, "nvidia") || str_contains_ci(lib_path, "nvidia") ||
         str_contains_ci(filename, "nvk") || str_contains_ci(lib_path, "nouveau")) {
@@ -496,6 +649,13 @@ static kira_gpu_vendor_t infer_icd_vendor(const char *filename, const char *lib_
     return KIRA_GPU_VENDOR_UNKNOWN;
 }
 
+/*
+ * Contract: is_software_icd
+ *   requires:   none.
+ *   ensures:    returns true iff ICD is Lavapipe or SwiftShader.
+ *   terminates: bounded by filename/lib_path lengths.
+ *   effects:    none (pure).
+ */
 static bool is_software_icd(const char *filename, const char *lib_path) {
     return str_contains_ci(filename, "lvp") ||
            str_contains_ci(filename, "lavapipe") ||
@@ -505,18 +665,39 @@ static bool is_software_icd(const char *filename, const char *lib_path) {
            str_contains_ci(lib_path, "swiftshader");
 }
 
+/*
+ * Contract: compare_gpus
+ *   requires:   a != NULL and b != NULL.
+ *   ensures:    orders kira_gpu_info_t entries deterministically by BDF string.
+ *   terminates: bounded by BDF length.
+ *   effects:    none (pure).
+ */
 static int compare_gpus(const void *a, const void *b) {
     const kira_gpu_info_t *ga = (const kira_gpu_info_t *)a;
     const kira_gpu_info_t *gb = (const kira_gpu_info_t *)b;
     return strcmp(ga->bdf, gb->bdf);
 }
 
+/*
+ * Contract: compare_icds
+ *   requires:   a != NULL and b != NULL.
+ *   ensures:    orders kira_vulkan_icd_t entries deterministically by filename.
+ *   terminates: bounded by filename length.
+ *   effects:    none (pure).
+ */
 static int compare_icds(const void *a, const void *b) {
     const kira_vulkan_icd_t *ia = (const kira_vulkan_icd_t *)a;
     const kira_vulkan_icd_t *ib = (const kira_vulkan_icd_t *)b;
     return strcmp(ia->filename, ib->filename);
 }
 
+/*
+ * Contract: plan_push_arg
+ *   requires:   plan != NULL, arg != NULL, plan->argc < KIRA_GAMING_MAX_ARGV.
+ *   ensures:    appends arg to plan->argv without truncation.
+ *   terminates: bounded by strlen(arg).
+ *   effects:    mutates *plan on success.
+ */
 static bool plan_push_arg(kira_launch_plan_t *plan, const char *arg) {
     if (!plan || !arg || plan->argc >= KIRA_GAMING_MAX_ARGV) {
         return false;
@@ -528,6 +709,13 @@ static bool plan_push_arg(kira_launch_plan_t *plan, const char *arg) {
     return true;
 }
 
+/*
+ * Contract: plan_push_env
+ *   requires:   plan != NULL, key != NULL, val != NULL, plan->env_count < KIRA_GAMING_MAX_ENV.
+ *   ensures:    appends "key=val" rejecting control chars and '=' in key.
+ *   terminates: bounded by strlen(key) + strlen(val).
+ *   effects:    mutates *plan on success.
+ */
 static bool plan_push_env(kira_launch_plan_t *plan, const char *key, const char *val) {
     if (!plan || !key || !val || plan->env_count >= KIRA_GAMING_MAX_ENV) {
         return false;
@@ -798,6 +986,13 @@ void kira_gaming_scan_tools(const char *bin_search_path,
         path_env, "gamemoderun", out_tools->gamemode_path, sizeof(out_tools->gamemode_path));
 }
 
+/*
+ * Contract: gpu_priority_score
+ *   requires:   gpu != NULL.
+ *   ensures:    returns deterministic integer priority score (discrete > iGPU > virtual).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int gpu_priority_score(const kira_gpu_info_t *gpu) {
     int score = 0;
     switch (gpu->vendor) {
@@ -1304,6 +1499,9 @@ int kira_gaming_validate_cache_path(const char *path) {
     if (!path || path[0] == '\0') {
         return KIRA_GAMING_ERR_INVALID_ARG;
     }
+    if (strnlen(path, KIRA_GAMING_PATH_MAX) >= KIRA_GAMING_PATH_MAX) {
+        return KIRA_GAMING_ERR_INVALID_ARG;
+    }
     if (strstr(path, "..") != NULL) {
         return KIRA_GAMING_ERR_INVALID_ARG;
     }
@@ -1354,6 +1552,13 @@ int kira_gaming_validate_shader_cache_path(const char *path) {
     return 0;
 }
 
+/*
+ * Contract: kira_gaming_w29_selftest
+ *   requires:   none.
+ *   ensures:    verifies shader-cache path traversal and unsafe-prefix rejection (0 = pass).
+ *   terminates: bounded by 14 fixed test cases.
+ *   effects:    calls lstat() on test paths.
+ */
 int kira_gaming_w29_selftest(void) {
     if (kira_gaming_validate_shader_cache_path(NULL) != -EINVAL) {
         return -1;
@@ -1454,6 +1659,13 @@ int kira_gaming_futex_waitv_bounded(const kira_futex_waitv_t *v,
     return (int)rc;
 }
 
+/*
+ * Contract: kira_gaming_w30_selftest
+ *   requires:   none.
+ *   ensures:    verifies bounded futex_waitv argument validation and probe (0 = pass).
+ *   terminates: bounded by 1 ms timeout.
+ *   effects:    invokes SYS_futex_waitv when supported.
+ */
 int kira_gaming_w30_selftest(void) {
     uint32_t futex_word = 0U;
     kira_futex_waitv_t w = { 1ULL, (uint64_t)(uintptr_t)&futex_word, 2U | 128U, 0U };
@@ -1465,6 +1677,191 @@ int kira_gaming_w30_selftest(void) {
     if (kira_gaming_probe_futex_waitv() == 1) {
         int rc = kira_gaming_futex_waitv_bounded(&w, 1U, 1U);
         if (rc != -EAGAIN && rc != -ETIMEDOUT) return -1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_gaming_probe_ntsync
+ *   requires:   none.
+ *   ensures:    returns 1 iff /dev/ntsync is accessible as a character device, 0 otherwise.
+ *   terminates: O(1) open/fstat/close.
+ *   effects:    read-only device probe.
+ */
+int kira_gaming_probe_ntsync(void) {
+    int fd = open("/dev/ntsync", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return 0;
+    }
+    struct stat st;
+    int ok = (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode)) ? 1 : 0;
+    close(fd);
+    return ok;
+}
+
+/*
+ * Contract: kira_gaming_score_sync_health_i8
+ *   requires:   none.
+ *   ensures:    computes 0-float INT8 Q7 sync/thermal health score in [0, 127]
+ *               (0 = optimal, >= 64 = throttle, 127 = fail-closed critical/invalid).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+int8_t kira_gaming_score_sync_health_i8(kira_sync_backend_t backend,
+                                        int32_t temp_mc,
+                                        uint32_t waiter_count,
+                                        bool on_battery) {
+    if (temp_mc < KIRA_GAMING_TEMP_MIN_MC || temp_mc > KIRA_GAMING_TEMP_MAX_MC ||
+        temp_mc >= KIRA_GAMING_TEMP_CUTOFF_MC || waiter_count > KIRA_GAMING_WAITV_L3_MAX) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    switch (backend) {
+        case KIRA_SYNC_NTSYNC: score = 0;  break;
+        case KIRA_SYNC_FSYNC:  score = 12; break;
+        case KIRA_SYNC_ESYNC:  score = 28; break;
+        default:               return (int8_t)127;
+    }
+
+    if (temp_mc >= 75000) {
+        score += ((temp_mc - 75000) * 48) / 17000;
+    }
+    score += (int32_t)((waiter_count * 24U) / KIRA_GAMING_WAITV_L3_MAX);
+    if (on_battery) {
+        score += 12;
+    }
+
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_gaming_backoff_us_i8
+ *   requires:   none.
+ *   ensures:    returns 0-float bounded spin/wait backoff in [10, 4000] microseconds.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+uint32_t kira_gaming_backoff_us_i8(int8_t health_q7, uint32_t attempt) {
+    uint32_t clamped_q7 = (health_q7 <= 0) ? 0U : (uint32_t)health_q7;
+    uint32_t shift = (attempt > 6U) ? 6U : attempt;
+    uint32_t base_us = 10U << shift;
+    uint32_t scaled_us = base_us + ((base_us * clamped_q7) >> 6);
+    return (scaled_us > 4000U) ? 4000U : scaled_us;
+}
+
+/*
+ * Contract: kira_gaming_wait_many_l3
+ *   requires:   v != NULL, 1 <= nr <= KIRA_GAMING_WAITV_L3_MAX (128),
+ *               1 <= max_ms <= KIRA_FUTEX_WAITV_MAX_MS, v[i].reserved == 0.
+ *   ensures:    stages <= 16 waiters on stack and 17..128 waiters in a 2 MiB
+ *               HugePage-backed arena (no 4 MiB cap) before invoking SYS_futex_waitv.
+ *   terminates: bounded by max_ms timeout.
+ *   effects:    may allocate/free HugePage arena; reads CLOCK_MONOTONIC; invokes SYS_futex_waitv.
+ */
+int kira_gaming_wait_many_l3(const kira_futex_waitv_t *v,
+                             uint32_t nr,
+                             uint32_t max_ms) {
+    if (!v || nr == 0U || nr > KIRA_GAMING_WAITV_L3_MAX ||
+        max_ms == 0U || max_ms > KIRA_FUTEX_WAITV_MAX_MS) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0U; i < nr; ++i) {
+        if (v[i].reserved != 0U) {
+            return -EINVAL;
+        }
+    }
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -errno;
+    }
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000L) {
+        return -EOVERFLOW;
+    }
+    ts.tv_sec += (time_t)(max_ms / 1000U);
+    ts.tv_nsec += (long)((max_ms % 1000U) * 1000000UL);
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+
+    if (nr <= KIRA_FUTEX_WAITV_MAX) {
+        kira_futex_waitv_t local_v[KIRA_FUTEX_WAITV_MAX];
+        memcpy(local_v, v, (size_t)nr * sizeof(kira_futex_waitv_t));
+        errno = 0;
+        long rc = syscall(SYS_futex_waitv, local_v, nr, 0U, &ts, CLOCK_MONOTONIC);
+        if (rc < 0) {
+            return (errno != 0) ? -errno : -EIO;
+        }
+        return (int)rc;
+    }
+
+    size_t bytes = (size_t)nr * sizeof(kira_futex_waitv_t);
+    kira_huge_buf_t arena = { 0 };
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, false, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, bytes)) {
+        kira_huge_free(&arena);
+        return -ENOMEM;
+    }
+    memcpy(arena.ptr, v, bytes);
+
+    errno = 0;
+    long rc = syscall(SYS_futex_waitv, arena.ptr, nr, 0U, &ts, CLOCK_MONOTONIC);
+    int saved_err = errno;
+    kira_huge_free(&arena);
+    if (rc < 0) {
+        return (saved_err != 0) ? -saved_err : -EIO;
+    }
+    return (int)rc;
+}
+
+/*
+ * Contract: kira_gaming_l3_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8 sync/thermal guard, backoff, and 128-waiter
+ *               HugePage-backed wait_many bounds (0 = pass).
+ *   terminates: bounded by 1 ms timeout.
+ *   effects:    invokes SYS_futex_waitv when supported.
+ */
+int kira_gaming_l3_selftest(void) {
+    if (kira_gaming_score_sync_health_i8(KIRA_SYNC_NTSYNC, 60000, 1U, false) != 0) {
+        return -1;
+    }
+    if (kira_gaming_score_sync_health_i8(KIRA_SYNC_NTSYNC, 92000, 1U, false) != 127) {
+        return -2;
+    }
+    if (kira_gaming_score_sync_health_i8(KIRA_SYNC_ESYNC, 85000, 64U, true) < 64) {
+        return -3;
+    }
+    if (kira_gaming_backoff_us_i8(0, 0U) != 10U ||
+        kira_gaming_backoff_us_i8(127, 10U) != 1910U) {
+        return -4;
+    }
+
+    uint32_t futex_words[128];
+    kira_futex_waitv_t waiters[128];
+    for (uint32_t i = 0U; i < 128U; ++i) {
+        futex_words[i] = 0U;
+        waiters[i].val = 1ULL;
+        waiters[i].uaddr = (uint64_t)(uintptr_t)&futex_words[i];
+        waiters[i].flags = 2U | 128U;
+        waiters[i].reserved = 0U;
+    }
+    if (kira_gaming_wait_many_l3(waiters, 129U, 1U) != -EINVAL) {
+        return -5;
+    }
+    if (kira_gaming_probe_futex_waitv() == 1) {
+        int rc = kira_gaming_wait_many_l3(waiters, 128U, 1U);
+        if (rc != -EAGAIN && rc != -ETIMEDOUT) {
+            return -6;
+        }
     }
     return 0;
 }

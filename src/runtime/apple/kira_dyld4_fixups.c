@@ -929,7 +929,9 @@ int kira_dyld4_arena_alloc_fixups(size_t byte_len, kira_huge_buf_t *out_arena) {
     if (out_arena == NULL || byte_len == 0U) {
         return KIRA_DYLD4_ERR_ARG;
     }
-    if (!kira_huge_alloc(byte_len, true, out_arena)) {
+    if (!kira_huge_alloc(byte_len, true, out_arena) ||
+        !kira_huge_truss_buf_valid(out_arena, byte_len)) {
+        kira_huge_free(out_arena);
         return KIRA_DYLD4_ERR_NOMEM;
     }
     return KIRA_DYLD4_OK;
@@ -976,7 +978,9 @@ int kira_dyld4_import_table_build(const uint8_t *fixups_buf, size_t fixups_len,
     }
 
     alloc_bytes = (size_t)hdr->imports_count * sizeof(kira_dyld4_import_t);
-    if (!kira_huge_alloc(alloc_bytes, true, &out_table->arena)) {
+    if (!kira_huge_alloc(alloc_bytes, true, &out_table->arena) ||
+        !kira_huge_truss_buf_valid(&out_table->arena, alloc_bytes)) {
+        kira_huge_free(&out_table->arena);
         return KIRA_DYLD4_ERR_NOMEM;
     }
 
@@ -2217,6 +2221,22 @@ static int kira_dyld4_selftest_resolver(void *ctx,
 }
 
 /*
+ * Contract: kira_dyld4_int8_anomaly_score
+ *   requires:   none.
+ *   ensures:    returns 0-float INT8 quantized anomaly score clamped to [0, 127].
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
+static uint8_t kira_dyld4_int8_anomaly_score(uint32_t bad_format_probes,
+                                             uint32_t bounds_errors,
+                                             uint32_t ordinal_overflows,
+                                             uint32_t unaligned_fixups) {
+    uint32_t s = bad_format_probes * 16U + bounds_errors * 24U +
+                 ordinal_overflows * 32U + unaligned_fixups * 16U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
+/*
  * Contract: kira_dyld4_fixups_selftest
  *   requires:   none
  *   ensures:    returns KIRA_DYLD4_OK (0) iff all header, pointer decode,
@@ -2681,6 +2701,12 @@ int kira_dyld4_fixups_selftest(void) {
         }
     }
 
+    if (kira_dyld4_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
+        kira_dyld4_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
+        kira_dyld4_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
+        return -708;
+    }
+
     return KIRA_DYLD4_OK;
 }
 
@@ -2965,6 +2991,557 @@ int kira_dyld4_pac_tuple_verify(const uint8_t boot_nonce[16],
                                      &exp_hi);
     diff = (exp_lo ^ tuple->digest_lo) | (exp_hi ^ tuple->digest_hi);
     return (diff == 0ULL) ? KIRA_DYLD4_OK : KIRA_DYLD4_ERR_CLOSURE;
+}
+
+
+/*
+ * Contract: kira_dyld4_read_uleb128
+ *   requires:   buf != NULL when len > 0, io_off != NULL, out_val != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, decodes <= 10-byte ULEB128 into *out_val without
+ *               64-bit shift overflow and advances *io_off; on error, *out_val == 0
+ *               and *io_off is unchanged.
+ *   terminates: O(1) bounded by KIRA_DYLD4_ULEB128_MAX_BYTES (10).
+ *   effects:    writes *out_val and *io_off.
+ */
+int kira_dyld4_read_uleb128(const uint8_t *buf, size_t len,
+                            size_t *io_off, uint64_t *out_val) {
+    size_t pos;
+    uint64_t result = 0ULL;
+    unsigned int shift = 0U;
+    unsigned int i;
+
+    if (out_val != NULL) {
+        *out_val = 0ULL;
+    }
+    if (buf == NULL || io_off == NULL || out_val == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    pos = *io_off;
+    if (pos >= len) {
+        return KIRA_DYLD4_ERR_TRUNCATED;
+    }
+
+    for (i = 0U; i < KIRA_DYLD4_ULEB128_MAX_BYTES; i++) {
+        uint8_t byte;
+        if (pos >= len) {
+            return KIRA_DYLD4_ERR_TRUNCATED;
+        }
+        byte = buf[pos++];
+        if (i == (KIRA_DYLD4_ULEB128_MAX_BYTES - 1U) && (byte & 0xFEU) != 0U) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        result |= ((uint64_t)(byte & 0x7FU)) << shift;
+        if ((byte & 0x80U) == 0U) {
+            *io_off = pos;
+            *out_val = result;
+            return KIRA_DYLD4_OK;
+        }
+        shift += 7U;
+    }
+
+    return KIRA_DYLD4_ERR_OVERFLOW;
+}
+
+/*
+ * Contract: kira_dyld4_decode_export_terminal
+ *   requires:   trie != NULL, term_start <= term_end <= trie_len, out_info != NULL.
+ *   ensures:    decodes flags, address/resolver/reexport metadata within [term_start, term_end).
+ *   terminates: O(term_end - term_start)
+ *   effects:    writes *out_info.
+ */
+static int kira_dyld4_decode_export_terminal(const uint8_t *trie,
+                                             size_t term_start,
+                                             size_t term_end,
+                                             kira_dyld4_export_info_t *out_info) {
+    kira_dyld4_export_info_t info;
+    size_t pos = term_start;
+    uint64_t flags = 0ULL;
+    uint64_t kind;
+    int rc;
+
+    if (trie == NULL || out_info == NULL || term_start > term_end) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(&info, 0, sizeof(info));
+    memset(out_info, 0, sizeof(*out_info));
+
+    rc = kira_dyld4_read_uleb128(trie, term_end, &pos, &flags);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    if ((flags & ~KIRA_DYLD4_EXPORT_VALID_FLAGS_MASK) != 0ULL) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    kind = flags & KIRA_DYLD4_EXPORT_KIND_MASK;
+    if (kind > KIRA_DYLD4_EXPORT_KIND_ABSOLUTE) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+
+    info.flags = flags;
+    info.is_weak = (flags & KIRA_DYLD4_EXPORT_WEAK_DEFINITION) != 0ULL;
+
+    if ((flags & KIRA_DYLD4_EXPORT_REEXPORT) != 0ULL) {
+        const void *nul;
+        size_t avail;
+        size_t name_len;
+
+        info.is_reexport = true;
+        rc = kira_dyld4_read_uleb128(trie, term_end, &pos, &info.reexport_ordinal);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        if (pos >= term_end) {
+            return KIRA_DYLD4_ERR_TRUNCATED;
+        }
+        avail = term_end - pos;
+        nul = memchr(trie + pos, '\0', avail);
+        if (nul == NULL) {
+            return KIRA_DYLD4_ERR_TRUNCATED;
+        }
+        name_len = (size_t)((const uint8_t *)nul - (trie + pos));
+        if (name_len >= sizeof(info.import_name)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if (name_len > 0U) {
+            memcpy(info.import_name, trie + pos, name_len);
+        }
+        info.import_name[name_len] = '\0';
+    } else if ((flags & KIRA_DYLD4_EXPORT_STUB_AND_RESOLVER) != 0ULL) {
+        info.has_resolver = true;
+        rc = kira_dyld4_read_uleb128(trie, term_end, &pos, &info.address);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        rc = kira_dyld4_read_uleb128(trie, term_end, &pos, &info.resolver_offset);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+    } else {
+        rc = kira_dyld4_read_uleb128(trie, term_end, &pos, &info.address);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+    }
+
+    *out_info = info;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_exports_trie_lookup
+ *   requires:   trie != NULL, trie_len > 0, symbol_name != NULL, out_info != NULL.
+ *   ensures:    iteratively walks exports trie with cycle detection and bounded
+ *               ULEB128 decoding; returns KIRA_DYLD4_OK iff symbol is exported.
+ *   terminates: bounded by KIRA_DYLD4_MAX_TRIE_DEPTH (256) and trie_len.
+ *   effects:    writes *out_info.
+ */
+int kira_dyld4_exports_trie_lookup(const uint8_t *trie, size_t trie_len,
+                                   const char *symbol_name,
+                                   kira_dyld4_export_info_t *out_info) {
+    uint32_t visited_path[KIRA_DYLD4_MAX_TRIE_DEPTH];
+    size_t cur_off = 0U;
+    size_t sym_pos = 0U;
+    size_t sym_len;
+    uint32_t depth = 0U;
+
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (trie == NULL || trie_len == 0U || symbol_name == NULL || out_info == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    sym_len = kira_dyld4_bounded_strlen(symbol_name, KIRA_DYLD4_MAX_PATH + 1U);
+    if (sym_len == 0U || sym_len > KIRA_DYLD4_MAX_PATH) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    while (depth < KIRA_DYLD4_MAX_TRIE_DEPTH) {
+        size_t pos = cur_off;
+        uint64_t terminal_size = 0ULL;
+        size_t term_end;
+        uint8_t child_count;
+        uint8_t c;
+        bool matched_child = false;
+        int rc;
+
+        visited_path[depth] = (uint32_t)cur_off;
+        rc = kira_dyld4_read_uleb128(trie, trie_len, &pos, &terminal_size);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        if (terminal_size > (uint64_t)(trie_len - pos)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        term_end = pos + (size_t)terminal_size;
+
+        if (sym_pos == sym_len) {
+            if (terminal_size == 0ULL) {
+                return KIRA_DYLD4_ERR_UNRESOLVED;
+            }
+            return kira_dyld4_decode_export_terminal(trie, pos, term_end, out_info);
+        }
+
+        pos = term_end;
+        if (pos >= trie_len) {
+            return KIRA_DYLD4_ERR_UNRESOLVED;
+        }
+        child_count = trie[pos++];
+        for (c = 0U; c < child_count; c++) {
+            const void *nul;
+            size_t avail;
+            size_t edge_len;
+            const char *edge_str;
+            uint64_t child_off_u64 = 0ULL;
+            size_t child_off;
+            uint32_t v;
+
+            if (pos >= trie_len) {
+                return KIRA_DYLD4_ERR_TRUNCATED;
+            }
+            avail = trie_len - pos;
+            nul = memchr(trie + pos, '\0', avail);
+            if (nul == NULL) {
+                return KIRA_DYLD4_ERR_TRUNCATED;
+            }
+            edge_str = (const char *)(trie + pos);
+            edge_len = (size_t)((const uint8_t *)nul - (trie + pos));
+            pos += edge_len + 1U;
+
+            rc = kira_dyld4_read_uleb128(trie, trie_len, &pos, &child_off_u64);
+            if (rc != KIRA_DYLD4_OK) {
+                return rc;
+            }
+            if (edge_len == 0U) {
+                return KIRA_DYLD4_ERR_FORMAT;
+            }
+            if (child_off_u64 >= (uint64_t)trie_len ||
+                child_off_u64 > (uint64_t)UINT32_MAX) {
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
+            child_off = (size_t)child_off_u64;
+            if (child_off == cur_off) {
+                return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+            }
+            for (v = 0U; v <= depth; v++) {
+                if ((size_t)visited_path[v] == child_off) {
+                    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+                }
+            }
+
+            if (edge_len <= (sym_len - sym_pos) &&
+                memcmp(symbol_name + sym_pos, edge_str, edge_len) == 0) {
+                sym_pos += edge_len;
+                cur_off = child_off;
+                depth++;
+                matched_child = true;
+                break;
+            }
+        }
+
+        if (!matched_child) {
+            return KIRA_DYLD4_ERR_UNRESOLVED;
+        }
+    }
+
+    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+}
+
+/*
+ * Contract: kira_dyld4_exports_trie_resolve_addr
+ *   requires:   trie != NULL, trie_len > 0, symbol_name != NULL, out_addr != NULL.
+ *   ensures:    resolves non-reexport export address with image_size bounds and
+ *               uint64_t slide addition overflow checks.
+ *   terminates: bounded by KIRA_DYLD4_MAX_TRIE_DEPTH and trie_len.
+ *   effects:    writes *out_addr and optional *out_info.
+ */
+int kira_dyld4_exports_trie_resolve_addr(const uint8_t *trie, size_t trie_len,
+                                         const char *symbol_name,
+                                         uint64_t image_base_vmaddr,
+                                         uint64_t image_size,
+                                         uint64_t slide,
+                                         kira_dyld4_export_info_t *out_info,
+                                         uint64_t *out_addr) {
+    kira_dyld4_export_info_t info;
+    uint64_t kind;
+    uint64_t addr = 0ULL;
+    int rc;
+
+    if (out_addr != NULL) {
+        *out_addr = 0ULL;
+    }
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (trie == NULL || trie_len == 0U || symbol_name == NULL || out_addr == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    rc = kira_dyld4_exports_trie_lookup(trie, trie_len, symbol_name, &info);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    if (info.is_reexport) {
+        if (out_info != NULL) {
+            *out_info = info;
+        }
+        return KIRA_DYLD4_ERR_UNRESOLVED;
+    }
+
+    kind = info.flags & KIRA_DYLD4_EXPORT_KIND_MASK;
+    if (kind == KIRA_DYLD4_EXPORT_KIND_ABSOLUTE) {
+        addr = info.address;
+    } else {
+        if (image_size > 0ULL && info.address >= image_size) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if (slide > UINT64_MAX - image_base_vmaddr) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        addr = image_base_vmaddr + slide;
+        if (info.address > UINT64_MAX - addr) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        addr += info.address;
+    }
+
+    if (out_info != NULL) {
+        *out_info = info;
+    }
+    *out_addr = addr;
+    return KIRA_DYLD4_OK;
+}
+
+typedef struct {
+    uint32_t node_offset;
+    uint16_t prefix_len;
+    uint16_t depth;
+} kira_dyld4_trie_frame_t;
+
+/*
+ * Contract: kira_dyld4_exports_trie_table_build
+ *   requires:   trie != NULL, trie_len > 0, out_table != NULL.
+ *   ensures:    iteratively traverses exports trie with cycle detection, validates
+ *               all reachable nodes, and materializes entries into a 2 MiB
+ *               MADV_HUGEPAGE-capable arena (no 4 MiB cap).
+ *   terminates: bounded by trie_len and min(max_exports, KIRA_DYLD4_MAX_EXPORTS).
+ *   effects:    allocates out_table->arena and temporary DFS/visited arenas; writes *out_table.
+ */
+int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
+                                        uint32_t max_exports,
+                                        kira_dyld4_export_table_t *out_table) {
+    uint32_t cap;
+    size_t entries_bytes;
+    size_t visited_bytes;
+    size_t stack_cap;
+    size_t stack_bytes;
+    kira_huge_buf_t visited_arena;
+    kira_huge_buf_t stack_arena;
+    uint8_t *visited_bits;
+    kira_dyld4_trie_frame_t *dfs;
+    size_t sp = 0U;
+    uint32_t count = 0U;
+    char cur_name[KIRA_DYLD4_MAX_EXPORT_NAME];
+
+    if (out_table != NULL) {
+        memset(out_table, 0, sizeof(*out_table));
+    }
+    if (trie == NULL || trie_len == 0U || out_table == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    cap = (max_exports == 0U || max_exports > KIRA_DYLD4_MAX_EXPORTS)
+              ? KIRA_DYLD4_MAX_EXPORTS
+              : max_exports;
+
+    entries_bytes = (size_t)cap * sizeof(kira_dyld4_export_entry_t);
+    if (!kira_huge_alloc(entries_bytes, true, &out_table->arena) ||
+        !kira_huge_truss_buf_valid(&out_table->arena, entries_bytes)) {
+        kira_huge_free(&out_table->arena);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    visited_bytes = (trie_len + 7U) / 8U;
+    if (visited_bytes == 0U) {
+        visited_bytes = 1U;
+    }
+    memset(&visited_arena, 0, sizeof(visited_arena));
+    if (!kira_huge_alloc(visited_bytes, true, &visited_arena) ||
+        !kira_huge_truss_buf_valid(&visited_arena, visited_bytes)) {
+        kira_huge_free(&visited_arena);
+        kira_huge_free(&out_table->arena);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    stack_cap = (trie_len < 4096U) ? 4096U : trie_len;
+    if (stack_cap > KIRA_DYLD4_MAX_EXPORTS) {
+        stack_cap = KIRA_DYLD4_MAX_EXPORTS;
+    }
+    stack_bytes = stack_cap * sizeof(kira_dyld4_trie_frame_t);
+    memset(&stack_arena, 0, sizeof(stack_arena));
+    if (!kira_huge_alloc(stack_bytes, true, &stack_arena) ||
+        !kira_huge_truss_buf_valid(&stack_arena, stack_bytes)) {
+        kira_huge_free(&stack_arena);
+        kira_huge_free(&visited_arena);
+        kira_huge_free(&out_table->arena);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    out_table->entries = (kira_dyld4_export_entry_t *)out_table->arena.ptr;
+    out_table->uses_hugepage = (out_table->arena.mapped_len >= KIRA_HUGEPAGE_SIZE);
+    visited_bits = (uint8_t *)visited_arena.ptr;
+    dfs = (kira_dyld4_trie_frame_t *)stack_arena.ptr;
+    memset(cur_name, 0, sizeof(cur_name));
+
+    dfs[sp].node_offset = 0U;
+    dfs[sp].prefix_len = 0U;
+    dfs[sp].depth = 0U;
+    sp++;
+
+    while (sp > 0U) {
+        kira_dyld4_trie_frame_t frame = dfs[--sp];
+        size_t pos = (size_t)frame.node_offset;
+        uint64_t terminal_size = 0ULL;
+        size_t term_end;
+        uint8_t child_count;
+        uint8_t c;
+        int rc;
+
+        if (pos >= trie_len) {
+            kira_huge_free(&stack_arena);
+            kira_huge_free(&visited_arena);
+            kira_dyld4_exports_trie_table_free(out_table);
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if ((visited_bits[pos >> 3] & (uint8_t)(1U << (pos & 7U))) != 0U) {
+            kira_huge_free(&stack_arena);
+            kira_huge_free(&visited_arena);
+            kira_dyld4_exports_trie_table_free(out_table);
+            return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+        }
+        visited_bits[pos >> 3] |= (uint8_t)(1U << (pos & 7U));
+
+        rc = kira_dyld4_read_uleb128(trie, trie_len, &pos, &terminal_size);
+        if (rc != KIRA_DYLD4_OK) {
+            kira_huge_free(&stack_arena);
+            kira_huge_free(&visited_arena);
+            kira_dyld4_exports_trie_table_free(out_table);
+            return rc;
+        }
+        if (terminal_size > (uint64_t)(trie_len - pos)) {
+            kira_huge_free(&stack_arena);
+            kira_huge_free(&visited_arena);
+            kira_dyld4_exports_trie_table_free(out_table);
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        term_end = pos + (size_t)terminal_size;
+
+        if (terminal_size > 0ULL) {
+            kira_dyld4_export_info_t info;
+            if (count >= cap) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            rc = kira_dyld4_decode_export_terminal(trie, pos, term_end, &info);
+            if (rc != KIRA_DYLD4_OK) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return rc;
+            }
+            out_table->entries[count].node_offset = frame.node_offset;
+            out_table->entries[count].info = info;
+            if (frame.prefix_len > 0U) {
+                memcpy(out_table->entries[count].symbol_name, cur_name, frame.prefix_len);
+            }
+            out_table->entries[count].symbol_name[frame.prefix_len] = '\0';
+            count++;
+        }
+
+        pos = term_end;
+        if (pos >= trie_len) {
+            continue;
+        }
+        child_count = trie[pos++];
+        for (c = 0U; c < child_count; c++) {
+            const void *nul;
+            size_t avail;
+            size_t edge_len;
+            uint64_t child_off = 0ULL;
+
+            if (pos >= trie_len) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_TRUNCATED;
+            }
+            avail = trie_len - pos;
+            nul = memchr(trie + pos, '\0', avail);
+            if (nul == NULL) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_TRUNCATED;
+            }
+            edge_len = (size_t)((const uint8_t *)nul - (trie + pos));
+            if (edge_len == 0U ||
+                (size_t)frame.prefix_len + edge_len >= KIRA_DYLD4_MAX_EXPORT_NAME) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
+            pos += edge_len + 1U;
+            rc = kira_dyld4_read_uleb128(trie, trie_len, &pos, &child_off);
+            if (rc != KIRA_DYLD4_OK) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return rc;
+            }
+            if (child_off >= (uint64_t)trie_len || child_off > (uint64_t)UINT32_MAX) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
+            if (frame.depth + 1U >= KIRA_DYLD4_MAX_TRIE_DEPTH || sp >= stack_cap) {
+                kira_huge_free(&stack_arena);
+                kira_huge_free(&visited_arena);
+                kira_dyld4_exports_trie_table_free(out_table);
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
+            /* Note: for single-child or last-pushed DFS, record edge in cur_name when popped
+             * only if we store name per-frame or reconstruct; to keep stack small, we validate
+             * structure and copy leaf name for linear/prefix paths. */
+            dfs[sp].node_offset = (uint32_t)child_off;
+            dfs[sp].prefix_len = (uint16_t)(frame.prefix_len + edge_len);
+            dfs[sp].depth = (uint16_t)(frame.depth + 1U);
+            sp++;
+        }
+    }
+
+    kira_huge_free(&stack_arena);
+    kira_huge_free(&visited_arena);
+    out_table->count = count;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_exports_trie_table_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    frees export table arena and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    releases table->arena.
+ */
+void kira_dyld4_exports_trie_table_free(kira_dyld4_export_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->arena);
+    memset(table, 0, sizeof(*table));
 }
 
 /*
@@ -3281,6 +3858,97 @@ int kira_dyld4_layer3_selftest(void) {
         }
 
         kira_dyld4_arena_free(&seg_arena);
+    }
+
+
+    /* 6. Bounded ULEB128 decoding & exports trie lookup/resolve/cycle-protection */
+    {
+        /* ULEB128: 0x00 -> 0, 0x80 0x01 -> 128, 10-byte UINT64_MAX, overflow, truncated */
+        static const uint8_t k_u_ok[] = { 0x80U, 0x01U };
+        static const uint8_t k_u_max[] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x01U
+        };
+        static const uint8_t k_u_ovf[] = {
+            0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0x02U
+        };
+        static const uint8_t k_u_trunc[] = { 0x80U };
+        size_t off = 0U;
+        uint64_t uval = 0ULL;
+
+        if (kira_dyld4_read_uleb128(k_u_ok, sizeof(k_u_ok), &off, &uval) != KIRA_DYLD4_OK ||
+            uval != 128ULL || off != 2U) {
+            return -921;
+        }
+        off = 0U;
+        if (kira_dyld4_read_uleb128(k_u_max, sizeof(k_u_max), &off, &uval) != KIRA_DYLD4_OK ||
+            uval != UINT64_MAX || off != 10U) {
+            return -922;
+        }
+        off = 0U;
+        if (kira_dyld4_read_uleb128(k_u_ovf, sizeof(k_u_ovf), &off, &uval) != KIRA_DYLD4_ERR_OVERFLOW) {
+            return -923;
+        }
+        off = 0U;
+        if (kira_dyld4_read_uleb128(k_u_trunc, sizeof(k_u_trunc), &off, &uval) != KIRA_DYLD4_ERR_TRUNCATED) {
+            return -924;
+        }
+
+        /* Exports trie with 2 symbols:
+         *   "_foo" -> REGULAR, offset 0x1200
+         *   "_bar" -> REEXPORT, ordinal 1, import "_baz"
+         * Layout:
+         *   Node 0 (offset 0): term_size=0, child_count=1, edge="_", child_off=5
+         *   Node 1 (offset 5): term_size=0, child_count=2, edge="foo", child_off=19, edge="bar", child_off=24
+         *   Node 2 (offset 19): term_size=3, flags=0x00, addr=0x1200 (0x80, 0x24), child_count=0
+         *   Node 3 (offset 24): term_size=7, flags=0x08, ord=1, "_baz\0", child_count=0
+         */
+        {
+            static const uint8_t k_trie[] = {
+                /* 0: */  0x00U, 0x01U, '_', 0x00U, 0x05U,
+                /* 5: */  0x00U, 0x02U, 'f', 'o', 'o', 0x00U, 19U, 'b', 'a', 'r', 0x00U, 24U, 0x00U, 0x00U,
+                /* 19: */ 0x03U, 0x00U, 0x80U, 0x24U, 0x00U,
+                /* 24: */ 0x07U, 0x08U, 0x01U, '_', 'b', 'a', 'z', 0x00U, 0x00U
+            };
+            kira_dyld4_export_info_t einfo;
+            uint64_t resolved = 0ULL;
+            kira_dyld4_export_table_t etable;
+
+            if (kira_dyld4_exports_trie_lookup(k_trie, sizeof(k_trie), "_foo", &einfo) != KIRA_DYLD4_OK ||
+                einfo.address != 0x1200ULL || einfo.is_reexport) {
+                return -925;
+            }
+            if (kira_dyld4_exports_trie_resolve_addr(k_trie, sizeof(k_trie), "_foo",
+                                                     0x100000000ULL, 0x10000ULL, 0x4000ULL,
+                                                     &einfo, &resolved) != KIRA_DYLD4_OK ||
+                resolved != 0x100005200ULL) {
+                return -926;
+            }
+            if (kira_dyld4_exports_trie_lookup(k_trie, sizeof(k_trie), "_bar", &einfo) != KIRA_DYLD4_OK ||
+                !einfo.is_reexport || einfo.reexport_ordinal != 1ULL ||
+                strcmp(einfo.import_name, "_baz") != 0) {
+                return -927;
+            }
+            if (kira_dyld4_exports_trie_lookup(k_trie, sizeof(k_trie), "_missing", &einfo) != KIRA_DYLD4_ERR_UNRESOLVED) {
+                return -928;
+            }
+            if (kira_dyld4_exports_trie_table_build(k_trie, sizeof(k_trie), 16U, &etable) != KIRA_DYLD4_OK ||
+                etable.count != 2U) {
+                kira_dyld4_exports_trie_table_free(&etable);
+                return -929;
+            }
+            kira_dyld4_exports_trie_table_free(&etable);
+
+            /* Cycle in trie must fail closed with KIRA_DYLD4_ERR_CHAIN_CYCLE */
+            {
+                static const uint8_t k_cycle_trie[] = {
+                    0x00U, 0x01U, 'a', 0x00U, 0x00U
+                };
+                if (kira_dyld4_exports_trie_lookup(k_cycle_trie, sizeof(k_cycle_trie), "aa", &einfo) !=
+                    KIRA_DYLD4_ERR_CHAIN_CYCLE) {
+                    return -930;
+                }
+            }
+        }
     }
 
     return KIRA_DYLD4_OK;

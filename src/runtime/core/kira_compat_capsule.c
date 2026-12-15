@@ -2,6 +2,16 @@
 
 #include "kira_compat_capsule.h"
 #include "kira_ed25519.h"
+#include "kira_hugepage.h"
+
+_Static_assert(sizeof(kira_compat_capsule_t) < 65536U,
+               "kira_compat_capsule_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_actmap_t) < 65536U,
+               "kira_actmap_t must remain below 64 KiB stack limit");
+_Static_assert(KIRA_COMPAT_TRANSCRIPT_MAX < 65536U,
+               "KIRA_COMPAT_TRANSCRIPT_MAX must remain below 64 KiB stack limit");
+_Static_assert(KIRA_ACTMAP_TRANSCRIPT_MAX < 65536U,
+               "KIRA_ACTMAP_TRANSCRIPT_MAX must remain below 64 KiB stack limit");
 
 #include <errno.h>
 #include <fcntl.h>
@@ -349,8 +359,79 @@ int kira_compat_handle_addfd(int notif_fd, uint64_t notif_id,
     return 0;
 }
 
+/* ---- 0-Float INT8 Compatibility Capsule & ActMap Anomaly Guards ---- */
+
+/*
+ * Contract: compat_clamp_i8
+ *   requires:   true.
+ *   ensures:    returns score clamped to [0, 127] as int8_t.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure, 0-float, 0 static .bss).
+ */
+static int8_t compat_clamp_i8(int32_t score)
+{
+    if (score <= 0) {
+        return 0;
+    }
+    if (score >= 127) {
+        return 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: compat_capsule_anomaly_score_i8
+ *   requires:   cap == NULL or points to readable kira_compat_capsule_t.
+ *   ensures:    returns 0-float INT8 risk score in [0, 127]; fails closed (127)
+ *               on NULL or malformed capsule bounds.
+ *   terminates: always (bounded by KIRA_COMPAT_MAX_RULES).
+ *   effects:    none (pure, 0-float, 0 static .bss).
+ */
+static int8_t compat_capsule_anomaly_score_i8(const kira_compat_capsule_t *cap)
+{
+    if (validate_capsule_bounds(cap) != 0) {
+        return 127;
+    }
+
+    int32_t score = 0;
+    for (uint32_t i = 0U; i < cap->rule_count; i++) {
+        const kira_compat_rule_t *r = &cap->rules[i];
+        if (r->kind == (uint32_t)KIRA_COMPAT_ENV_LOCK) {
+            if (strcmp(r->key, "LD_PRELOAD") == 0 ||
+                strcmp(r->key, "LD_AUDIT") == 0) {
+                score += (r->value[0] == '\0') ? 5 : 45;
+            } else if (strcmp(r->key, "LD_LIBRARY_PATH") == 0) {
+                score += 15;
+            }
+        } else if (r->kind == (uint32_t)KIRA_COMPAT_ERRNO_STUB) {
+            if (strcmp(r->key, "ptrace") == 0 ||
+                strcmp(r->key, "bpf") == 0 ||
+                strcmp(r->key, "kexec_load") == 0) {
+                score += 35;
+            } else if (strcmp(r->key, "io_uring_setup") == 0 ||
+                       strcmp(r->key, "mount") == 0) {
+                score += 15;
+            }
+        } else if (r->kind == (uint32_t)KIRA_COMPAT_ADDFD_RO) {
+            if (strstr(r->value, "..") != NULL) {
+                score += 80;
+            } else if (r->value[0] == '/') {
+                score += 5;
+            }
+        }
+    }
+    return compat_clamp_i8(score);
+}
+
 /* ---- Built-in self-test helpers ---- */
 
+/*
+ * Contract: selftest_always_valid
+ *   requires:   true.
+ *   ensures:    always returns 0 (valid notification stub for selftest).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 static int selftest_always_valid(int notif_fd, uint64_t notif_id)
 {
     (void)notif_fd;
@@ -358,6 +439,13 @@ static int selftest_always_valid(int notif_fd, uint64_t notif_id)
     return 0;
 }
 
+/*
+ * Contract: selftest_toctou_race
+ *   requires:   notif_fd is a file descriptor integer.
+ *   ensures:    returns 0 when notif_fd is unallocated, -ENOENT once allocated.
+ *   terminates: always (O(1) fcntl).
+ *   effects:    queries fd table via fcntl(F_GETFD).
+ */
 static int selftest_toctou_race(int notif_fd, uint64_t notif_id)
 {
     (void)notif_id;
@@ -368,12 +456,24 @@ static int selftest_toctou_race(int notif_fd, uint64_t notif_id)
 /*
  * Contract: kira_compat_selftest
  *   requires:   true.
- *   ensures:    returns 0 iff Ed25519 capsule signing/tamper, addfd, TOCTOU guard, and traversal rejection pass.
+ *   ensures:    returns 0 iff Ed25519 capsule signing/tamper, INT8 anomaly guard, addfd, TOCTOU guard, and traversal rejection pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    opens /proc/self temporarily for addfd self-test.
+ *   effects:    allocates/frees a 2 MiB MADV_HUGEPAGE arena and opens /proc/self temporarily.
  */
 int kira_compat_selftest(void)
 {
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
+        return -ENOMEM;
+    }
+    uint8_t *base = (uint8_t *)arena.ptr;
+    kira_compat_capsule_t *cap = (kira_compat_capsule_t *)(void *)base;
+    kira_compat_capsule_t *tampered =
+        (kira_compat_capsule_t *)(void *)(base + sizeof(kira_compat_capsule_t));
+    uint8_t *transcript = base + 2U * sizeof(kira_compat_capsule_t);
+
     /* 1. Generate deterministic test Ed25519 keypair. */
     uint8_t seed[32];
     for (size_t i = 0U; i < sizeof(seed); i++) {
@@ -382,50 +482,61 @@ int kira_compat_selftest(void)
     uint8_t pubkey[32];
     kira_ed25519_derive_public(seed, pubkey);
 
-    /* 2. Build and sign a valid capsule. */
-    kira_compat_capsule_t cap;
-    memset(&cap, 0, sizeof(cap));
-    memcpy(cap.app_id, "com.kiraos.compat.selftest", 26U);
-    cap.version = 1U;
-    cap.rule_count = 3U;
+    /* 2. Build and sign a valid capsule inside 2 MiB HugePage arena. */
+    memset(cap, 0, sizeof(*cap));
+    memcpy(cap->app_id, "com.kiraos.compat.selftest", 26U);
+    cap->version = 1U;
+    cap->rule_count = 3U;
 
-    cap.rules[0].kind = (uint32_t)KIRA_COMPAT_ERRNO_STUB;
-    cap.rules[0].err_code = -ENOSYS;
-    memcpy(cap.rules[0].key, "io_uring_setup", 14U);
-    memcpy(cap.rules[0].value, "stub", 4U);
+    cap->rules[0].kind = (uint32_t)KIRA_COMPAT_ERRNO_STUB;
+    cap->rules[0].err_code = -ENOSYS;
+    memcpy(cap->rules[0].key, "io_uring_setup", 14U);
+    memcpy(cap->rules[0].value, "stub", 4U);
 
-    cap.rules[1].kind = (uint32_t)KIRA_COMPAT_ENV_LOCK;
-    cap.rules[1].err_code = 0;
-    memcpy(cap.rules[1].key, "LD_PRELOAD", 10U);
-    memcpy(cap.rules[1].value, "", 1U);
+    cap->rules[1].kind = (uint32_t)KIRA_COMPAT_ENV_LOCK;
+    cap->rules[1].err_code = 0;
+    memcpy(cap->rules[1].key, "LD_PRELOAD", 10U);
+    memcpy(cap->rules[1].value, "", 1U);
 
-    cap.rules[2].kind = (uint32_t)KIRA_COMPAT_ADDFD_RO;
-    cap.rules[2].err_code = 0;
-    memcpy(cap.rules[2].key, "stat", 4U);
-    memcpy(cap.rules[2].value, "/proc/self", 10U);
+    cap->rules[2].kind = (uint32_t)KIRA_COMPAT_ADDFD_RO;
+    cap->rules[2].err_code = 0;
+    memcpy(cap->rules[2].key, "stat", 4U);
+    memcpy(cap->rules[2].value, "/proc/self", 10U);
 
-    uint8_t transcript[KIRA_COMPAT_TRANSCRIPT_MAX];
-    size_t tlen = kira_compat_build_transcript(&cap, transcript,
-                                               sizeof(transcript));
+    /* Verify 0-float INT8 anomaly guard (low on valid, 127 fail-closed on NULL). */
+    int8_t cap_risk = compat_capsule_anomaly_score_i8(cap);
+    if (cap_risk < 0 || cap_risk >= 64 ||
+        compat_capsule_anomaly_score_i8(NULL) != 127) {
+        kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
+        return -EFAULT;
+    }
+
+    size_t tlen = kira_compat_build_transcript(cap, transcript,
+                                               KIRA_COMPAT_TRANSCRIPT_MAX);
     if (tlen == 0U) {
         kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
         return -EINVAL;
     }
 
-    kira_ed25519_sign(seed, pubkey, transcript, tlen, cap.sig);
+    kira_ed25519_sign(seed, pubkey, transcript, tlen, cap->sig);
     kira_ed25519_memzero(seed, sizeof(seed));
 
     /* 3. Valid signature must pass. */
-    if (kira_compat_verify_capsule(&cap, pubkey) != 0) {
+    if (kira_compat_verify_capsule(cap, pubkey) != 0) {
+        kira_huge_free(&arena);
         return -EBADMSG;
     }
 
     /* 4. Tampered rule must fail with -EBADMSG. */
-    kira_compat_capsule_t tampered = cap;
-    tampered.rules[0].err_code = -EPERM;
-    if (kira_compat_verify_capsule(&tampered, pubkey) != -EBADMSG) {
+    *tampered = *cap;
+    tampered->rules[0].err_code = -EPERM;
+    if (kira_compat_verify_capsule(tampered, pubkey) != -EBADMSG) {
+        kira_huge_free(&arena);
         return -EFAULT;
     }
+    kira_huge_free(&arena);
 
     /* 5. handle_addfd valid pass, TOCTOU post-open invalidation, and '..' traversal. */
     int root_dirfd = open("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -531,6 +642,49 @@ static int is_safe_actmap_path(const char *path, size_t len)
         return 0;
     }
     return 1;
+}
+
+/*
+ * Contract: actmap_anomaly_score_i8
+ *   requires:   map == NULL or points to readable kira_actmap_t.
+ *   ensures:    returns 0-float INT8 risk score in [0, 127]; fails closed (127)
+ *               on NULL, invalid magic/target, empty entries, or epoch rollback.
+ *   terminates: always (bounded by KIRA_ACTMAP_MAX_ENTRIES).
+ *   effects:    none (pure, 0-float, 0 static .bss).
+ */
+static int8_t actmap_anomaly_score_i8(const kira_actmap_t *map, uint64_t min_epoch)
+{
+    if (!map || map->version == 0U ||
+        !is_valid_actmap_target(map->target_kind) ||
+        map->entry_count == 0U || map->entry_count > KIRA_ACTMAP_MAX_ENTRIES) {
+        return 127;
+    }
+    size_t magic_len = strnlen(map->magic, sizeof(map->magic));
+    if (magic_len >= sizeof(map->magic) ||
+        strcmp(map->magic, KIRA_ACTMAP_MAGIC) != 0) {
+        return 127;
+    }
+    if (map->epoch < min_epoch) {
+        return 127;
+    }
+
+    int32_t score = 0;
+    for (uint32_t i = 0U; i < map->entry_count; i++) {
+        const kira_actmap_entry_t *e = &map->entries[i];
+        size_t path_len = strnlen(e->resolved_path, sizeof(e->resolved_path));
+        if (path_len >= sizeof(e->resolved_path) ||
+            !is_safe_actmap_path(e->resolved_path, path_len)) {
+            score += 80;
+        }
+        uint8_t or_acc = 0U;
+        for (size_t b = 0U; b < KIRA_ACTMAP_SHA256_SIZE; b++) {
+            or_acc |= e->sha256[b];
+        }
+        if (or_acc == 0U) {
+            score += 40;
+        }
+    }
+    return compat_clamp_i8(score);
 }
 
 /*
@@ -773,12 +927,23 @@ int kira_actmap_verify_and_seal_memfd(const kira_actmap_t *map,
 /*
  * Contract: kira_actmap_selftest
  *   requires:   true.
- *   ensures:    returns 0 iff actmap signing, sealed memfd write-protect, tamper, traversal, and rollback checks pass.
+ *   ensures:    returns 0 iff actmap signing, INT8 anomaly guard, sealed memfd write-protect, tamper, traversal, and rollback checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    creates and closes a temporary sealed memfd.
+ *   effects:    allocates/frees a 2 MiB MADV_HUGEPAGE arena and creates/closes a temporary sealed memfd.
  */
 int kira_actmap_selftest(void)
 {
+    kira_huge_buf_t arena;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&arena);
+        return -ENOMEM;
+    }
+    uint8_t *base = (uint8_t *)arena.ptr;
+    kira_actmap_t *map = (kira_actmap_t *)(void *)base;
+    kira_actmap_t *work = (kira_actmap_t *)(void *)(base + sizeof(kira_actmap_t));
+    uint8_t *transcript = base + 2U * sizeof(kira_actmap_t);
+
     /* 1. Generate deterministic test Ed25519 keypair. */
     uint8_t seed[32];
     for (size_t i = 0U; i < sizeof(seed); i++) {
@@ -787,48 +952,56 @@ int kira_actmap_selftest(void)
     uint8_t pubkey[32];
     kira_ed25519_derive_public(seed, pubkey);
 
-    /* 2. Build and sign a valid KIRA-ACTMAP-V1 map. */
-    kira_actmap_t map;
-    memset(&map, 0, sizeof(map));
-    memcpy(map.magic, KIRA_ACTMAP_MAGIC, sizeof(KIRA_ACTMAP_MAGIC));
-    map.version = 1U;
-    map.target_kind = (uint32_t)KIRA_ACTMAP_LINUX_ELF;
-    map.epoch = 42ULL;
-    map.entry_count = 2U;
+    /* 2. Build and sign a valid KIRA-ACTMAP-V1 map inside 2 MiB HugePage arena. */
+    memset(map, 0, sizeof(*map));
+    memcpy(map->magic, KIRA_ACTMAP_MAGIC, sizeof(KIRA_ACTMAP_MAGIC));
+    map->version = 1U;
+    map->target_kind = (uint32_t)KIRA_ACTMAP_LINUX_ELF;
+    map->epoch = 42ULL;
+    map->entry_count = 2U;
 
-    memcpy(map.entries[0].soname, "libvulkan.so.1", 14U);
-    memcpy(map.entries[0].resolved_path, "/usr/lib/kira/libvulkan.so.1", 28U);
+    memcpy(map->entries[0].soname, "libvulkan.so.1", 14U);
+    memcpy(map->entries[0].resolved_path, "/usr/lib/kira/libvulkan.so.1", 28U);
     for (size_t i = 0U; i < KIRA_ACTMAP_SHA256_SIZE; i++) {
-        map.entries[0].sha256[i] = (uint8_t)(0x10U + i);
+        map->entries[0].sha256[i] = (uint8_t)(0x10U + i);
     }
-    map.entries[0].flags = 0x1U;
+    map->entries[0].flags = 0x1U;
 
-    memcpy(map.entries[1].soname, "libEGL.so.1", 11U);
-    memcpy(map.entries[1].resolved_path, "/usr/lib/kira/libEGL.so.1", 25U);
+    memcpy(map->entries[1].soname, "libEGL.so.1", 11U);
+    memcpy(map->entries[1].resolved_path, "/usr/lib/kira/libEGL.so.1", 25U);
     for (size_t i = 0U; i < KIRA_ACTMAP_SHA256_SIZE; i++) {
-        map.entries[1].sha256[i] = (uint8_t)(0x80U + i);
+        map->entries[1].sha256[i] = (uint8_t)(0x80U + i);
     }
-    map.entries[1].flags = 0x2U;
+    map->entries[1].flags = 0x2U;
 
-    uint8_t transcript[KIRA_ACTMAP_TRANSCRIPT_MAX];
-    size_t tlen = kira_actmap_build_transcript(&map, transcript,
-                                               sizeof(transcript));
+    if (actmap_anomaly_score_i8(map, 42ULL) != 0 ||
+        actmap_anomaly_score_i8(map, 43ULL) != 127 ||
+        actmap_anomaly_score_i8(NULL, 0ULL) != 127) {
+        kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
+        return -EFAULT;
+    }
+
+    size_t tlen = kira_actmap_build_transcript(map, transcript,
+                                               KIRA_ACTMAP_TRANSCRIPT_MAX);
     if (tlen == 0U) {
         kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
         return -EINVAL;
     }
 
-    kira_ed25519_sign(seed, pubkey, transcript, tlen, map.sig);
+    kira_ed25519_sign(seed, pubkey, transcript, tlen, map->sig);
     kira_ed25519_memzero(transcript, tlen);
 
     /* 3. Verify and seal memfd, then confirm write fails with EPERM. */
     int memfd = -1;
-    int rc = kira_actmap_verify_and_seal_memfd(&map, pubkey, 42ULL, &memfd);
+    int rc = kira_actmap_verify_and_seal_memfd(map, pubkey, 42ULL, &memfd);
     if (rc != 0 || memfd < 0) {
         kira_ed25519_memzero(seed, sizeof(seed));
         if (memfd >= 0) {
             close(memfd);
         }
+        kira_huge_free(&arena);
         return (rc != 0) ? rc : -EIO;
     }
 
@@ -839,48 +1012,57 @@ int kira_actmap_selftest(void)
     close(memfd);
     if (w != -1 || write_err != EPERM) {
         kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
         return -EFAULT;
     }
 
     /* 4. Tampered entry must fail with -EBADMSG. */
-    kira_actmap_t work = map;
-    work.entries[0].flags ^= 0xFFU;
+    *work = *map;
+    work->entries[0].flags ^= 0xFFU;
     memfd = -1;
-    rc = kira_actmap_verify_and_seal_memfd(&work, pubkey, 42ULL, &memfd);
+    rc = kira_actmap_verify_and_seal_memfd(work, pubkey, 42ULL, &memfd);
     if (rc != -EBADMSG || memfd != -1) {
         kira_ed25519_memzero(seed, sizeof(seed));
         if (memfd >= 0) {
             close(memfd);
         }
+        kira_huge_free(&arena);
         return -EFAULT;
     }
 
     /* 5. '..' path traversal must fail with -EACCES (even if signed). */
-    work = map;
-    memset(work.entries[0].resolved_path, 0,
-           sizeof(work.entries[0].resolved_path));
-    memcpy(work.entries[0].resolved_path,
+    *work = *map;
+    memset(work->entries[0].resolved_path, 0,
+           sizeof(work->entries[0].resolved_path));
+    memcpy(work->entries[0].resolved_path,
            "/usr/lib/../etc/evil.so", 23U);
-    tlen = kira_actmap_build_transcript(&work, transcript,
-                                        sizeof(transcript));
+    if (actmap_anomaly_score_i8(work, 42ULL) < 80) {
+        kira_ed25519_memzero(seed, sizeof(seed));
+        kira_huge_free(&arena);
+        return -EFAULT;
+    }
+    tlen = kira_actmap_build_transcript(work, transcript,
+                                        KIRA_ACTMAP_TRANSCRIPT_MAX);
     if (tlen > 0U) {
-        kira_ed25519_sign(seed, pubkey, transcript, tlen, work.sig);
+        kira_ed25519_sign(seed, pubkey, transcript, tlen, work->sig);
         kira_ed25519_memzero(transcript, tlen);
     }
     kira_ed25519_memzero(seed, sizeof(seed));
 
     memfd = -1;
-    rc = kira_actmap_verify_and_seal_memfd(&work, pubkey, 42ULL, &memfd);
+    rc = kira_actmap_verify_and_seal_memfd(work, pubkey, 42ULL, &memfd);
     if (rc != -EACCES || memfd != -1) {
         if (memfd >= 0) {
             close(memfd);
         }
+        kira_huge_free(&arena);
         return -EFAULT;
     }
 
     /* 6. Epoch rollback must fail with -EACCES. */
     memfd = -1;
-    rc = kira_actmap_verify_and_seal_memfd(&map, pubkey, 43ULL, &memfd);
+    rc = kira_actmap_verify_and_seal_memfd(map, pubkey, 43ULL, &memfd);
+    kira_huge_free(&arena);
     if (rc != -EACCES || memfd != -1) {
         if (memfd >= 0) {
             close(memfd);

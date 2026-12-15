@@ -14,13 +14,23 @@
 #include <unistd.h>
 
 #ifdef __linux__
+#include <linux/audit.h>
 #include <linux/close_range.h>
+#include <linux/filter.h>
 #include <linux/fscrypt.h>
 #include <linux/openat2.h>
+#include <linux/seccomp.h>
+#include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
+
+_Static_assert(sizeof(kira_ios_bpf_insn_t) == sizeof(struct sock_filter),
+               "kira_ios_bpf_insn_t must match struct sock_filter size");
+_Static_assert(_Alignof(kira_ios_bpf_insn_t) == _Alignof(struct sock_filter),
+               "kira_ios_bpf_insn_t must match struct sock_filter alignment");
 #endif
 
 #define KIRA_IOS_CONTAINER_ENT_ALLOWED_MASK \
@@ -76,6 +86,9 @@ typedef struct __attribute__((packed)) {
  * effects:    mutates p->userns_isolation.
  */
 static void sync_net_namespace(kira_ios_sandbox_policy_t *p) {
+    if (!p) {
+        return;
+    }
     if (p->landlock_net_allow == 0ULL) {
         p->userns_isolation |= KIRA_IOS_USERNS_UNSHARE_NET;
     } else {
@@ -679,6 +692,22 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
  * terminates: bounded finite test suite.
  * effects:    stack-local tests only; no process-global mutation.
  */
+/*
+ * Computes a 0-float INT8 quantized anomaly score in [0, 127].
+ * requires:   none.
+ * ensures:    returns clamped INT8 anomaly score in [0, 127].
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint8_t kira_ios_sandbox_int8_anomaly_score(uint32_t traversal_probes,
+                                                   uint32_t escape_probes,
+                                                   uint32_t denied_entitlements,
+                                                   uint32_t invalid_paths) {
+    uint32_t s = traversal_probes * 32U + escape_probes * 32U +
+                 denied_entitlements * 16U + invalid_paths * 16U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
 int kira_ios_sandbox_selftest(void) {
     kira_ios_sandbox_policy_t app_req;
     kira_ios_sandbox_policy_t host_cap;
@@ -800,6 +829,11 @@ int kira_ios_sandbox_selftest(void) {
         scoped != 0ULL) {
         return -15;
     }
+    if (kira_ios_sandbox_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
+        kira_ios_sandbox_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
+        kira_ios_sandbox_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
+        return -16;
+    }
 
     return 0;
 }
@@ -831,7 +865,7 @@ static unsigned char ios_ascii_tolower(unsigned char c) {
  */
 static bool ios_segment_eq_ci(const char *seg, size_t seg_len,
                               const char *lit, size_t lit_len) {
-    if (seg_len != lit_len) {
+    if (!seg || !lit || seg_len != lit_len) {
         return false;
     }
     for (size_t i = 0u; i < lit_len; i++) {
@@ -856,6 +890,10 @@ static int ios_path_has_ctrl_or_traversal(const char *path,
                                           size_t *out_len) {
     size_t i = 0u;
     size_t seg_start = 0u;
+
+    if (!path) {
+        return -1;
+    }
 
     for (;; i++) {
         if (i >= 4096u) {
@@ -906,7 +944,7 @@ static int ios_path_has_ctrl_or_traversal(const char *path,
  * effects:    none (pure).
  */
 static bool ios_is_valid_container_id(const char *id, size_t len) {
-    if (len == 0u || len > 255u) {
+    if (!id || len == 0u || len > 255u) {
         return false;
     }
     /* First character must be ASCII alphanumeric (blocks dot-prefixed and leading-hyphen IDs) */
@@ -941,6 +979,9 @@ static bool ios_is_valid_container_id(const char *id, size_t len) {
  * effects:    none (pure).
  */
 static bool ios_is_allowed_container_root(const char *container_root, size_t root_len) {
+    if (!container_root || root_len == 0u) {
+        return false;
+    }
     static const struct {
         char   prefix[49];
         size_t len;
@@ -1041,6 +1082,9 @@ int kira_ios_container_canonicalize_root(const char *raw_root,
     bool prepend_private = false;
     size_t total_len = 0u;
 
+    if (out_canon && out_cap > 0u) {
+        out_canon[0] = '\0';
+    }
     if (!raw_root || !out_canon || out_cap == 0u || raw_root[0] != '/') {
         return KIRA_IOS_SB_ERR_ARGS;
     }
@@ -1427,6 +1471,9 @@ int kira_ios_sandbox_enforce_landlock(const kira_ios_sandbox_policy_t *pol,
     if (rc != KIRA_IOS_SB_OK) {
         return rc;
     }
+    /* Restrict handled_access_net to denied/ungranted rights so permitted TCP
+     * client/server entitlements are not blocked without per-port rules. */
+    attr.handled_access_net &= ~(pol->landlock_net_allow & ~pol->landlock_net_deny);
 
     size_t attr_size = ((uint32_t)abi >= KIRA_IOS_LANDLOCK_ABI_V6)
                            ? sizeof(attr)
@@ -2558,6 +2605,12 @@ int kira_ios_container_selftest(void) {
         return rc;
     }
 
+    /* Seatbelt policy & 2 MiB HugePage seccomp-BPF selftest */
+    rc = kira_ios_sandbox_seccomp_seatbelt_selftest();
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+
     return KIRA_IOS_SB_OK;
 }
 
@@ -2662,6 +2715,919 @@ int kira_ios_sandbox_policy_selftest(void) {
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_GET_TASK_ALLOW, false, "get-task-allow") != KIRA_IOS_SB_OK) {
         return -4;
     }
+    return KIRA_IOS_SB_OK;
+}
+
+/* ============================================================================
+ * Seatbelt Profile Mapping & Seccomp-BPF Syscall/Capability Filtering
+ * ============================================================================ */
+
+#ifdef __linux__
+#if defined(__x86_64__)
+#define KIRA_IOS_AUDIT_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define KIRA_IOS_AUDIT_ARCH AUDIT_ARCH_AARCH64
+#else
+#define KIRA_IOS_AUDIT_ARCH 0U
+#endif
+
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS SECCOMP_RET_KILL
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1U
+#endif
+#endif /* __linux__ */
+
+/*
+ * Contract: kira_ios_sandbox_parse_seatbelt_op
+ * requires:   op_name != NULL, out_op != NULL, op_name[0] != '\0'.
+ * ensures:    *out_op set to matching operation on KIRA_IOS_SB_OK.
+ * terminates: O(|op_name|)
+ * effects:    writes *out_op on success.
+ */
+int kira_ios_sandbox_parse_seatbelt_op(const char *op_name,
+                                       kira_ios_seatbelt_op_t *out_op) {
+    if (!op_name || !out_op || op_name[0] == '\0') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (strcmp(op_name, "file-read*") == 0 || strcmp(op_name, "file-read-data") == 0) {
+        *out_op = KIRA_IOS_SB_OP_FILE_READ;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "file-write*") == 0 || strcmp(op_name, "file-write-data") == 0) {
+        *out_op = KIRA_IOS_SB_OP_FILE_WRITE;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "process-exec*") == 0 || strcmp(op_name, "process-exec") == 0) {
+        *out_op = KIRA_IOS_SB_OP_FILE_EXEC;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "network-outbound") == 0) {
+        *out_op = KIRA_IOS_SB_OP_NET_OUTBOUND;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "network-inbound") == 0) {
+        *out_op = KIRA_IOS_SB_OP_NET_INBOUND;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "mach-lookup") == 0) {
+        *out_op = KIRA_IOS_SB_OP_IPC_MACH_LOOKUP;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "ipc-posix-shm") == 0) {
+        *out_op = KIRA_IOS_SB_OP_IPC_POSIX_SHM;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "device-camera") == 0) {
+        *out_op = KIRA_IOS_SB_OP_DEVICE_CAMERA;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "device-microphone") == 0) {
+        *out_op = KIRA_IOS_SB_OP_DEVICE_MIC;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "keychain-read") == 0) {
+        *out_op = KIRA_IOS_SB_OP_KEYCHAIN_READ;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "keychain-write") == 0) {
+        *out_op = KIRA_IOS_SB_OP_KEYCHAIN_WRITE;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "process-fork") == 0) {
+        *out_op = KIRA_IOS_SB_OP_PROCESS_FORK;
+        return KIRA_IOS_SB_OK;
+    }
+    if (strcmp(op_name, "sysctl-read") == 0) {
+        *out_op = KIRA_IOS_SB_OP_SYSCTL_READ;
+        return KIRA_IOS_SB_OK;
+    }
+    return KIRA_IOS_SB_ERR_UNKNOWN_KEY;
+}
+
+/*
+ * Helper: checks whether target_opt matches a registered arena rule for kind.
+ * requires:   arena != NULL, target != NULL, out_allow != NULL, out_deny != NULL.
+ * ensures:    sets *out_allow and *out_deny with deny-dominant aggregation.
+ * terminates: O(arena->rule_count)
+ * effects:    writes *out_allow, *out_deny.
+ */
+static void ios_arena_lookup_rule(const kira_ios_sandbox_arena_t *arena,
+                                  kira_ios_rule_kind_t kind,
+                                  const char *target,
+                                  uint64_t *out_allow,
+                                  uint64_t *out_deny,
+                                  bool *out_found) {
+    uint64_t allow_acc = 0ULL;
+    uint64_t deny_acc = 0ULL;
+    bool found = false;
+
+    *out_allow = 0ULL;
+    *out_deny = 0ULL;
+    *out_found = false;
+    if (!arena || !arena->rules || !target || target[0] == '\0') {
+        return;
+    }
+
+    for (size_t i = 0U; i < arena->rule_count; i++) {
+        const kira_ios_arena_rule_t *r = &arena->rules[i];
+        if (r->kind == (uint32_t)kind && strcmp(r->target, target) == 0) {
+            found = true;
+            deny_acc |= r->deny_mask;
+            allow_acc |= r->allow_mask;
+        }
+    }
+
+    *out_allow = allow_acc & ~deny_acc;
+    *out_deny = deny_acc;
+    *out_found = found;
+}
+
+/*
+ * Contract: kira_ios_sandbox_eval_seatbelt
+ * requires:   policy != NULL, op != KIRA_IOS_SB_OP_NONE.
+ * ensures:    returns KIRA_IOS_SB_OK iff permitted by policy and arena rules;
+ *             returns negative error (fail-closed) otherwise.
+ * terminates: O(arena_opt->rule_count + arena_opt->path_count)
+ * effects:    none (read-only).
+ */
+int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
+                                   const kira_ios_sandbox_arena_t *arena_opt,
+                                   kira_ios_seatbelt_op_t op,
+                                   const char *target_opt) {
+    int rc;
+
+    if (!policy || op <= KIRA_IOS_SB_OP_NONE || op > KIRA_IOS_SB_OP_SYSCTL_READ) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    rc = kira_ios_sandbox_verify_policy(policy);
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+
+    switch (op) {
+        case KIRA_IOS_SB_OP_FILE_READ:
+        case KIRA_IOS_SB_OP_FILE_WRITE:
+        case KIRA_IOS_SB_OP_FILE_EXEC: {
+            uint64_t req_bit = (op == KIRA_IOS_SB_OP_FILE_READ)
+                                   ? KIRA_IOS_LL_FS_READ_FILE
+                                   : ((op == KIRA_IOS_SB_OP_FILE_WRITE)
+                                          ? KIRA_IOS_LL_FS_WRITE_FILE
+                                          : KIRA_IOS_LL_FS_EXECUTE);
+            if ((policy->landlock_fs_deny & req_bit) != 0ULL) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            if (target_opt != NULL) {
+                if (target_opt[0] == '\0') {
+                    return KIRA_IOS_SB_ERR_ARGS;
+                }
+                if (target_opt[0] == '/') {
+                    /* Absolute path must match a registered canonical container/App Group path */
+                    bool path_ok = false;
+                    if (arena_opt && arena_opt->paths) {
+                        for (size_t i = 0U; i < arena_opt->path_count; i++) {
+                            const kira_ios_arena_path_t *p = &arena_opt->paths[i];
+                            size_t rlen = strnlen(p->root, sizeof(p->root));
+                            if (rlen > 0U && strncmp(target_opt, p->root, rlen) == 0 &&
+                                target_opt[rlen] == '/' &&
+                                ios_validate_rel_subpath(target_opt + rlen + 1U, NULL) == KIRA_IOS_SB_OK) {
+                                path_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!path_ok) {
+                        return KIRA_IOS_SB_ERR_DENIED;
+                    }
+                } else if (ios_validate_rel_subpath(target_opt, NULL) != KIRA_IOS_SB_OK) {
+                    return KIRA_IOS_SB_ERR_DENIED;
+                }
+            }
+            if (arena_opt != NULL && target_opt != NULL) {
+                uint64_t r_allow = 0ULL;
+                uint64_t r_deny = 0ULL;
+                bool found = false;
+                ios_arena_lookup_rule(arena_opt, KIRA_IOS_RULE_FS_PATH, target_opt,
+                                      &r_allow, &r_deny, &found);
+                if (found) {
+                    if ((r_deny & req_bit) != 0ULL) {
+                        return KIRA_IOS_SB_ERR_DENIED;
+                    }
+                    if ((r_allow & req_bit) != 0ULL) {
+                        return KIRA_IOS_SB_OK;
+                    }
+                }
+            }
+            return ((policy->landlock_fs_allow & req_bit) != 0ULL)
+                       ? KIRA_IOS_SB_OK
+                       : KIRA_IOS_SB_ERR_DENIED;
+        }
+
+        case KIRA_IOS_SB_OP_NET_OUTBOUND:
+            if ((policy->entitlement_flags & KIRA_IOS_ENT_NET_CLIENT) == 0U ||
+                (policy->portal_cap_allow & KIRA_IOS_PORTAL_NET_CLIENT) == 0U ||
+                (policy->portal_cap_deny & KIRA_IOS_PORTAL_NET_CLIENT) != 0U ||
+                (policy->landlock_net_allow & KIRA_IOS_LL_NET_CONNECT_TCP) == 0ULL ||
+                (policy->landlock_net_deny & KIRA_IOS_LL_NET_CONNECT_TCP) != 0ULL ||
+                (policy->userns_isolation & KIRA_IOS_USERNS_UNSHARE_NET) != 0U) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            return KIRA_IOS_SB_OK;
+
+        case KIRA_IOS_SB_OP_NET_INBOUND:
+            if ((policy->entitlement_flags & KIRA_IOS_ENT_NET_SERVER) == 0U ||
+                (policy->portal_cap_allow & KIRA_IOS_PORTAL_NET_SERVER) == 0U ||
+                (policy->portal_cap_deny & KIRA_IOS_PORTAL_NET_SERVER) != 0U ||
+                (policy->landlock_net_allow & KIRA_IOS_LL_NET_BIND_TCP) == 0ULL ||
+                (policy->landlock_net_deny & KIRA_IOS_LL_NET_BIND_TCP) != 0ULL ||
+                (policy->userns_isolation & KIRA_IOS_USERNS_UNSHARE_NET) != 0U) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            return KIRA_IOS_SB_OK;
+
+        case KIRA_IOS_SB_OP_IPC_MACH_LOOKUP:
+        case KIRA_IOS_SB_OP_IPC_POSIX_SHM:
+            /* Scoped IPC denies arbitrary cross-app Mach/SHM unless brokered via App Group */
+            if (arena_opt != NULL && target_opt != NULL &&
+                (policy->entitlement_flags & KIRA_IOS_ENT_APP_GROUPS) != 0U &&
+                (policy->portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) != 0U) {
+                uint64_t r_allow = 0ULL;
+                uint64_t r_deny = 0ULL;
+                bool found = false;
+                ios_arena_lookup_rule(arena_opt, KIRA_IOS_RULE_APP_GROUP, target_opt,
+                                      &r_allow, &r_deny, &found);
+                if (found && r_deny == 0ULL && r_allow != 0ULL) {
+                    return KIRA_IOS_SB_OK;
+                }
+            }
+            return KIRA_IOS_SB_ERR_DENIED;
+
+        case KIRA_IOS_SB_OP_DEVICE_CAMERA:
+            return ((policy->entitlement_flags & KIRA_IOS_ENT_DEVICE_CAMERA) != 0U &&
+                    (policy->portal_cap_allow & KIRA_IOS_PORTAL_CAMERA_FD) != 0U &&
+                    (policy->portal_cap_deny & KIRA_IOS_PORTAL_CAMERA_FD) == 0U)
+                       ? KIRA_IOS_SB_OK
+                       : KIRA_IOS_SB_ERR_DENIED;
+
+        case KIRA_IOS_SB_OP_DEVICE_MIC:
+            return ((policy->entitlement_flags & KIRA_IOS_ENT_DEVICE_MICROPHONE) != 0U &&
+                    (policy->portal_cap_allow & KIRA_IOS_PORTAL_MIC_FD) != 0U &&
+                    (policy->portal_cap_deny & KIRA_IOS_PORTAL_MIC_FD) == 0U)
+                       ? KIRA_IOS_SB_OK
+                       : KIRA_IOS_SB_ERR_DENIED;
+
+        case KIRA_IOS_SB_OP_KEYCHAIN_READ:
+        case KIRA_IOS_SB_OP_KEYCHAIN_WRITE:
+            if ((policy->entitlement_flags & KIRA_IOS_ENT_KEYCHAIN_GROUPS) == 0U ||
+                (policy->portal_cap_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) == 0U ||
+                (policy->portal_cap_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0U) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            if (target_opt != NULL) {
+                if (!kira_ios_sandbox_validate_keychain_group_id(target_opt)) {
+                    return KIRA_IOS_SB_ERR_DENIED;
+                }
+                if (arena_opt != NULL) {
+                    uint64_t r_allow = 0ULL;
+                    uint64_t r_deny = 0ULL;
+                    bool found = false;
+                    ios_arena_lookup_rule(arena_opt, KIRA_IOS_RULE_KEYCHAIN, target_opt,
+                                          &r_allow, &r_deny, &found);
+                    if (!found || (r_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0ULL ||
+                        (r_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) == 0ULL) {
+                        return KIRA_IOS_SB_ERR_DENIED;
+                    }
+                }
+            }
+            return KIRA_IOS_SB_OK;
+
+        case KIRA_IOS_SB_OP_PROCESS_FORK:
+            return KIRA_IOS_SB_ERR_DENIED;
+
+        case KIRA_IOS_SB_OP_SYSCTL_READ:
+            if (target_opt != NULL &&
+                (strcmp(target_opt, "hw.ncpu") == 0 ||
+                 strcmp(target_opt, "hw.memsize") == 0 ||
+                 strcmp(target_opt, "kern.osversion") == 0)) {
+                return KIRA_IOS_SB_OK;
+            }
+            return KIRA_IOS_SB_ERR_DENIED;
+
+        default:
+            return KIRA_IOS_SB_ERR_ARGS;
+    }
+}
+
+/*
+ * Helper: appends a single cBPF instruction to out_prog with bounds checking.
+ * requires:   prog != NULL, prog->insns != NULL.
+ * ensures:    instruction appended if capacity permits; returns KIRA_IOS_SB_ERR_FULL otherwise.
+ * terminates: O(1)
+ * effects:    mutates prog->insns[prog->insn_count] and prog->insn_count.
+ */
+static int ios_bpf_emit(kira_ios_seccomp_prog_t *prog,
+                        uint16_t code,
+                        uint8_t jt,
+                        uint8_t jf,
+                        uint32_t k) {
+    if (!prog || !prog->insns || prog->insn_count >= prog->insn_capacity) {
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+    kira_ios_bpf_insn_t *ins = &prog->insns[prog->insn_count++];
+    ins->code = code;
+    ins->jt   = jt;
+    ins->jf   = jf;
+    ins->k    = k;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Contract: kira_ios_sandbox_free_seccomp
+ * requires:   none (safe on NULL or already-freed prog).
+ * ensures:    prog->backing.ptr == NULL, prog->insns == NULL, insn_count == 0.
+ * terminates: O(insn_count) + O(1) munmap/free.
+ * effects:    zeroes and releases prog backing memory.
+ */
+void kira_ios_sandbox_free_seccomp(kira_ios_seccomp_prog_t *prog) {
+    if (!prog) {
+        return;
+    }
+    if (prog->backing.ptr != NULL && prog->backing.mapped_len > 0U) {
+        explicit_bzero(prog->backing.ptr, prog->backing.mapped_len);
+    }
+    kira_huge_free(&prog->backing);
+    memset(prog, 0, sizeof(*prog));
+}
+
+/*
+ * Contract: kira_ios_sandbox_build_seccomp
+ * requires:   pol != NULL, out_prog != NULL.
+ * ensures:    out_prog->backing holds >= 2 MiB MADV_HUGEPAGE memory with valid
+ *             cBPF instructions on KIRA_IOS_SB_OK; cleaned up on error.
+ * terminates: O(1)
+ * effects:    allocates HugePage-backed memory into *out_prog.
+ */
+int kira_ios_sandbox_build_seccomp(const kira_ios_sandbox_policy_t *pol,
+                                   kira_ios_seccomp_prog_t *out_prog) {
+#ifdef __linux__
+    static const int32_t always_denied_syscalls[] = {
+#ifdef __NR_ptrace
+        __NR_ptrace,
+#endif
+#ifdef __NR_process_vm_readv
+        __NR_process_vm_readv,
+#endif
+#ifdef __NR_process_vm_writev
+        __NR_process_vm_writev,
+#endif
+#ifdef __NR_kexec_load
+        __NR_kexec_load,
+#endif
+#ifdef __NR_init_module
+        __NR_init_module,
+#endif
+#ifdef __NR_finit_module
+        __NR_finit_module,
+#endif
+#ifdef __NR_delete_module
+        __NR_delete_module,
+#endif
+#ifdef __NR_mount
+        __NR_mount,
+#endif
+#ifdef __NR_umount2
+        __NR_umount2,
+#endif
+#ifdef __NR_pivot_root
+        __NR_pivot_root,
+#endif
+#ifdef __NR_chroot
+        __NR_chroot,
+#endif
+#ifdef __NR_setns
+        __NR_setns,
+#endif
+#ifdef __NR_unshare
+        __NR_unshare,
+#endif
+#ifdef __NR_bpf
+        __NR_bpf,
+#endif
+#ifdef __NR_perf_event_open
+        __NR_perf_event_open,
+#endif
+#ifdef __NR_userfaultfd
+        __NR_userfaultfd,
+#endif
+#ifdef __NR_io_uring_setup
+        __NR_io_uring_setup,
+#endif
+#ifdef __NR_open_by_handle_at
+        __NR_open_by_handle_at,
+#endif
+#ifdef __NR_name_to_handle_at
+        __NR_name_to_handle_at,
+#endif
+#ifdef __NR_personality
+        __NR_personality,
+#endif
+#ifdef __NR_reboot
+        __NR_reboot,
+#endif
+#ifdef __NR_swapon
+        __NR_swapon,
+#endif
+#ifdef __NR_swapoff
+        __NR_swapoff,
+#endif
+#ifdef __NR_acct
+        __NR_acct,
+#endif
+#ifdef __NR_quotactl
+        __NR_quotactl,
+#endif
+#ifdef __NR_kcmp
+        __NR_kcmp,
+#endif
+#ifdef __NR_add_key
+        __NR_add_key,
+#endif
+#ifdef __NR_request_key
+        __NR_request_key,
+#endif
+#ifdef __NR_keyctl
+        __NR_keyctl,
+#endif
+#ifdef __NR_fork
+        __NR_fork,
+#endif
+#ifdef __NR_vfork
+        __NR_vfork,
+#endif
+        -1
+    };
+
+    static const int32_t ipc_denied_syscalls[] = {
+#ifdef __NR_shmget
+        __NR_shmget,
+#endif
+#ifdef __NR_shmat
+        __NR_shmat,
+#endif
+#ifdef __NR_shmdt
+        __NR_shmdt,
+#endif
+#ifdef __NR_shmctl
+        __NR_shmctl,
+#endif
+#ifdef __NR_msgget
+        __NR_msgget,
+#endif
+#ifdef __NR_msgsnd
+        __NR_msgsnd,
+#endif
+#ifdef __NR_msgrcv
+        __NR_msgrcv,
+#endif
+#ifdef __NR_msgctl
+        __NR_msgctl,
+#endif
+#ifdef __NR_semget
+        __NR_semget,
+#endif
+#ifdef __NR_semop
+        __NR_semop,
+#endif
+#ifdef __NR_semctl
+        __NR_semctl,
+#endif
+#ifdef __NR_mq_open
+        __NR_mq_open,
+#endif
+#ifdef __NR_mq_timedsend
+        __NR_mq_timedsend,
+#endif
+#ifdef __NR_mq_timedreceive
+        __NR_mq_timedreceive,
+#endif
+        -1
+    };
+
+    int rc;
+
+    if (!pol || !out_prog) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    rc = kira_ios_sandbox_verify_policy(pol);
+    if (rc != KIRA_IOS_SB_OK) {
+        return rc;
+    }
+    if (KIRA_IOS_AUDIT_ARCH == 0U) {
+        return KIRA_IOS_SB_ERR_UNSUPPORTED;
+    }
+
+    memset(out_prog, 0, sizeof(*out_prog));
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &out_prog->backing) ||
+        !kira_huge_truss_buf_valid(&out_prog->backing, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&out_prog->backing);
+        return KIRA_IOS_SB_ERR_NOMEM;
+    }
+
+    size_t cap_bytes = (out_prog->backing.mapped_len > 0U)
+                           ? out_prog->backing.mapped_len
+                           : KIRA_HUGEPAGE_SIZE;
+    out_prog->insns         = (kira_ios_bpf_insn_t *)out_prog->backing.ptr;
+    out_prog->insn_count    = 0U;
+    out_prog->insn_capacity = cap_bytes / sizeof(kira_ios_bpf_insn_t);
+    out_prog->arch          = (uint32_t)KIRA_IOS_AUDIT_ARCH;
+
+    /* 1. Verify architecture (offsetof(struct seccomp_data, arch) == 4) */
+    if (ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 4U) != KIRA_IOS_SB_OK ||
+        ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, out_prog->arch) != KIRA_IOS_SB_OK ||
+        ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_KILL_PROCESS) != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_free_seccomp(out_prog);
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    /* 2. Load syscall number (offsetof(struct seccomp_data, nr) == 0) */
+    if (ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 0U) != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_free_seccomp(out_prog);
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    /* 3. Unconditionally deny container-escape & fork syscalls with EPERM */
+    for (size_t i = 0U; always_denied_syscalls[i] >= 0; i++) {
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U,
+                         (uint32_t)always_denied_syscalls[i]) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U,
+                         SECCOMP_RET_ERRNO | (uint32_t)EPERM) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+    }
+
+    /* 4. IPC isolation: block SysV IPC & POSIX mqueue when IPC scope/unshare active */
+    if ((pol->landlock_ipc_scope & KIRA_IOS_LL_SCOPE_ABSTRACT_UNIX) != 0ULL ||
+        (pol->userns_isolation & KIRA_IOS_USERNS_UNSHARE_IPC) != 0U) {
+        for (size_t i = 0U; ipc_denied_syscalls[i] >= 0; i++) {
+            if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U,
+                             (uint32_t)ipc_denied_syscalls[i]) != KIRA_IOS_SB_OK ||
+                ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U,
+                             SECCOMP_RET_ERRNO | (uint32_t)EPERM) != KIRA_IOS_SB_OK) {
+                kira_ios_sandbox_free_seccomp(out_prog);
+                return KIRA_IOS_SB_ERR_FULL;
+            }
+        }
+    }
+
+    /* 5. Server-socket syscalls denied unless NET_SERVER is granted */
+    if ((pol->landlock_net_allow & KIRA_IOS_LL_NET_BIND_TCP) == 0ULL) {
+#ifdef __NR_listen
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U, (uint32_t)__NR_listen) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+#endif
+#ifdef __NR_accept
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U, (uint32_t)__NR_accept) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+#endif
+#ifdef __NR_accept4
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U, (uint32_t)__NR_accept4) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+#endif
+    }
+
+    /* 6. Filter socket(domain, ...) args[0] (offset 16 = offsetof(seccomp_data, args[0])) */
+#ifdef __NR_socket
+    bool any_net = (pol->landlock_net_allow & (KIRA_IOS_LL_NET_CONNECT_TCP | KIRA_IOS_LL_NET_BIND_TCP)) != 0ULL;
+    if (!any_net) {
+        /* No network entitlement: permit ONLY AF_UNIX (1); deny all others with EACCES */
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 3U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 16U) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+    } else {
+        /* Network client/server granted: allow AF_UNIX, AF_INET, AF_INET6; deny raw/netlink */
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 5U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 16U) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 3U, 0U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 2U, 0U, (uint32_t)AF_INET) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, (uint32_t)AF_INET6) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+    }
+#endif
+
+    /* 7. Default allow for container-confined syscalls */
+    if (ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_free_seccomp(out_prog);
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    return KIRA_IOS_SB_OK;
+#else
+    (void)pol;
+    (void)out_prog;
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ios_sandbox_eval_seccomp
+ * requires:   prog != NULL, prog->insns != NULL, prog->insn_count > 0, out_ret != NULL.
+ * ensures:    *out_ret holds SECCOMP_RET_* verdict on KIRA_IOS_SB_OK.
+ * terminates: O(prog->insn_count) (strictly forward-only jumps).
+ * effects:    writes *out_ret on success.
+ */
+int kira_ios_sandbox_eval_seccomp(const kira_ios_seccomp_prog_t *prog,
+                                  uint32_t arch,
+                                  int32_t syscall_nr,
+                                  const uint64_t args[6],
+                                  uint32_t *out_ret) {
+#ifdef __linux__
+    struct seccomp_data data;
+    uint32_t acc = 0U;
+    size_t pc = 0U;
+
+    if (!prog || !prog->insns || prog->insn_count == 0U || !out_ret) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    memset(&data, 0, sizeof(data));
+    data.nr   = syscall_nr;
+    data.arch = arch;
+    if (args != NULL) {
+        for (size_t i = 0U; i < 6U; i++) {
+            data.args[i] = args[i];
+        }
+    }
+
+    while (pc < prog->insn_count) {
+        const kira_ios_bpf_insn_t *ins = &prog->insns[pc];
+        if (ins->code == (BPF_LD | BPF_W | BPF_ABS)) {
+            if ((size_t)ins->k + sizeof(uint32_t) > sizeof(data)) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            memcpy(&acc, ((const uint8_t *)&data) + ins->k, sizeof(acc));
+            pc++;
+        } else if (ins->code == (BPF_JMP | BPF_JEQ | BPF_K)) {
+            size_t jump = (acc == ins->k) ? (size_t)ins->jt : (size_t)ins->jf;
+            if (pc + 1U + jump >= prog->insn_count) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            pc += 1U + jump;
+        } else if (ins->code == (BPF_RET | BPF_K)) {
+            *out_ret = ins->k;
+            return KIRA_IOS_SB_OK;
+        } else {
+            return KIRA_IOS_SB_ERR_UNSUPPORTED;
+        }
+    }
+    return KIRA_IOS_SB_ERR_DENIED;
+#else
+    (void)prog;
+    (void)arch;
+    (void)syscall_nr;
+    (void)args;
+    (void)out_ret;
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ios_sandbox_install_seccomp
+ * requires:   prog != NULL, prog->insns != NULL, prog->insn_count > 0.
+ * ensures:    calling thread's syscalls are filtered by prog on KIRA_IOS_SB_OK.
+ * terminates: O(1) syscalls.
+ * effects:    mutates calling thread's no_new_privs and seccomp filter state.
+ */
+int kira_ios_sandbox_install_seccomp(const kira_ios_seccomp_prog_t *prog) {
+#if defined(__linux__) && defined(SYS_seccomp)
+    if (!prog || !prog->insns || prog->insn_count == 0U || prog->insn_count > 4096U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
+        int err = errno;
+        return (err > 0) ? -err : -EPERM;
+    }
+
+    struct sock_fprog fprog;
+    memset(&fprog, 0, sizeof(fprog));
+    fprog.len    = (unsigned short)prog->insn_count;
+    fprog.filter = (struct sock_filter *)(void *)prog->insns;
+
+    if (syscall(SYS_seccomp, (unsigned int)SECCOMP_SET_MODE_FILTER, 0U, &fprog) < 0L) {
+        int err = errno;
+        return (err > 0) ? -err : -EPERM;
+    }
+    return KIRA_IOS_SB_OK;
+#else
+    (void)prog;
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ios_sandbox_drop_ambient_privs
+ * requires:   pol != NULL.
+ * ensures:    calling thread has no_new_privs=1, dumpable=0, and bounding caps dropped
+ *             on KIRA_IOS_SB_OK.
+ * terminates: O(1) bounded prctl syscalls.
+ * effects:    restricts calling thread's privilege/capability state.
+ */
+int kira_ios_sandbox_drop_ambient_privs(const kira_ios_sandbox_policy_t *pol) {
+    if (!pol) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (!pol->sandbox_enforced) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+
+#ifdef __linux__
+    if ((pol->userns_isolation & KIRA_IOS_USERNS_NO_NEW_PRIVS) != 0U) {
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
+            int err = errno;
+            return (err > 0) ? -err : -EPERM;
+        }
+    }
+    if ((pol->userns_isolation & KIRA_IOS_USERNS_BASE_ISOLATION) != 0U) {
+        if (prctl(PR_SET_DUMPABLE, 0L, 0L, 0L, 0L) != 0) {
+            int err = errno;
+            return (err > 0) ? -err : -EPERM;
+        }
+    }
+    if ((pol->userns_isolation & KIRA_IOS_USERNS_DROP_ALL_CAPS) != 0U) {
+        /* Drop bounding set capabilities (0..40) ignoring EINVAL for unknown cap IDs */
+        for (unsigned long cap = 0UL; cap <= 40UL; cap++) {
+            if (prctl(PR_CAPBSET_DROP, cap, 0L, 0L, 0L) != 0 && errno != EINVAL && errno != EPERM) {
+                int err = errno;
+                return (err > 0) ? -err : -EPERM;
+            }
+        }
+    }
+    return KIRA_IOS_SB_OK;
+#else
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ios_sandbox_seccomp_seatbelt_selftest
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error code on failure.
+ * terminates: bounded finite test suite.
+ * effects:    allocates/frees temporary HugePage seccomp program; no process mutation.
+ */
+int kira_ios_sandbox_seccomp_seatbelt_selftest(void) {
+    kira_ios_sandbox_policy_t no_net_pol;
+    kira_ios_sandbox_policy_t net_client_pol;
+    kira_ios_sandbox_arena_t arena;
+    kira_ios_seatbelt_op_t op = KIRA_IOS_SB_OP_NONE;
+    kira_ios_seccomp_prog_t prog;
+    uint32_t ret = 0U;
+
+    if (kira_ios_sandbox_init_default(&no_net_pol) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_init_default(&net_client_pol) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&net_client_pol, "com.apple.security.network.client", true) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&net_client_pol, "com.apple.security.application-groups", true) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&net_client_pol, "keychain-access-groups", true) != KIRA_IOS_SB_OK) {
+        return -70;
+    }
+
+    if (kira_ios_sandbox_parse_seatbelt_op("file-read*", &op) != KIRA_IOS_SB_OK ||
+        op != KIRA_IOS_SB_OP_FILE_READ ||
+        kira_ios_sandbox_parse_seatbelt_op("network-outbound", &op) != KIRA_IOS_SB_OK ||
+        op != KIRA_IOS_SB_OP_NET_OUTBOUND ||
+        kira_ios_sandbox_parse_seatbelt_op("unknown-op", &op) != KIRA_IOS_SB_ERR_UNKNOWN_KEY) {
+        return -71;
+    }
+
+    if (kira_ios_sandbox_arena_init(&arena, 0U) != KIRA_IOS_SB_OK) {
+        return -72;
+    }
+    if (kira_ios_sandbox_arena_add_container_path(
+            &arena,
+            "/var/mobile/Containers/Data/Application/app-uuid-9",
+            "Documents/config.plist",
+            KIRA_IOS_LL_FS_READ_FILE,
+            -1) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_arena_add_keychain_group(
+            &arena,
+            &net_client_pol,
+            "AB12CD34EF.com.kira.keychain") != KIRA_IOS_SB_OK) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -73;
+    }
+
+    /* Seatbelt evaluation checks */
+    if (kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_FILE_READ, "Documents/ok.txt") != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_FILE_READ,
+                                       "/private/var/mobile/Containers/Data/Application/app-uuid-9/Documents/config.plist") != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_FILE_READ, "../etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_FILE_READ, "/etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_NET_OUTBOUND, NULL) != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_eval_seatbelt(&net_client_pol, &arena, KIRA_IOS_SB_OP_NET_OUTBOUND, NULL) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_eval_seatbelt(&net_client_pol, &arena, KIRA_IOS_SB_OP_NET_INBOUND, NULL) != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_eval_seatbelt(&no_net_pol, &arena, KIRA_IOS_SB_OP_PROCESS_FORK, NULL) != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_eval_seatbelt(&net_client_pol, &arena, KIRA_IOS_SB_OP_KEYCHAIN_READ, "AB12CD34EF.com.kira.keychain") != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_eval_seatbelt(&net_client_pol, &arena, KIRA_IOS_SB_OP_KEYCHAIN_READ, "AB12CD34EF.com.other") != KIRA_IOS_SB_ERR_DENIED) {
+        kira_ios_sandbox_arena_destroy(&arena);
+        return -74;
+    }
+    kira_ios_sandbox_arena_destroy(&arena);
+
+#ifdef __linux__
+    /* Seccomp-BPF 2 MiB HugePage build & software verification */
+    if (kira_ios_sandbox_build_seccomp(&no_net_pol, &prog) != KIRA_IOS_SB_OK) {
+        return -75;
+    }
+    if (!kira_huge_truss_buf_valid(&prog.backing, KIRA_HUGEPAGE_SIZE) || prog.insn_count == 0U) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -76;
+    }
+
+    /* Wrong architecture -> KILL_PROCESS */
+    if (kira_ios_sandbox_eval_seccomp(&prog, 0x12345678U, __NR_getpid, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -77;
+    }
+    /* Safe syscall -> ALLOW */
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_getpid, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != SECCOMP_RET_ALLOW) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -78;
+    }
+    /* Container-escape & SysV IPC syscalls -> EPERM */
+#ifdef __NR_ptrace
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_ptrace, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EPERM)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -79;
+    }
+#endif
+#ifdef __NR_shmget
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_shmget, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EPERM)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -80;
+    }
+#endif
+#ifdef __NR_socket
+    /* No-net policy: AF_UNIX allowed, AF_INET denied with EACCES */
+    uint64_t unix_args[6] = { (uint64_t)AF_UNIX, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t inet_args[6] = { (uint64_t)AF_INET, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_socket, unix_args, &ret) != KIRA_IOS_SB_OK ||
+        ret != SECCOMP_RET_ALLOW ||
+        kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_socket, inet_args, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EACCES)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -81;
+    }
+#endif
+    kira_ios_sandbox_free_seccomp(&prog);
+
+    /* Net-client policy: AF_INET allowed, AF_NETLINK denied, listen() denied */
+    if (kira_ios_sandbox_build_seccomp(&net_client_pol, &prog) != KIRA_IOS_SB_OK) {
+        return -82;
+    }
+#ifdef __NR_socket
+    uint64_t inet2_args[6] = { (uint64_t)AF_INET, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t nl_args[6]    = { (uint64_t)AF_NETLINK, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_socket, inet2_args, &ret) != KIRA_IOS_SB_OK ||
+        ret != SECCOMP_RET_ALLOW ||
+        kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_socket, nl_args, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EACCES)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -83;
+    }
+#endif
+#ifdef __NR_listen
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, __NR_listen, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EACCES)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -84;
+    }
+#endif
+    kira_ios_sandbox_free_seccomp(&prog);
+#endif /* __linux__ */
+
     return KIRA_IOS_SB_OK;
 }
 

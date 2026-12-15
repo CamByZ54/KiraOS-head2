@@ -34,6 +34,7 @@ extern "C" {
 #define KIRA_IPA_ERR_ZIP_BOMB           -14
 #define KIRA_IPA_ERR_INVALID_PLIST      -15
 #define KIRA_IPA_ERR_OOM                -16
+#define KIRA_IPA_ERR_BAD_CODESIG        -17
 #define KIRA_IPA_IOS_VER(maj, min, pat) ((((uint32_t)(maj) & 0xFFFFU) << 16) | (((uint32_t)(min) & 0xFFU) << 8) | ((uint32_t)(pat) & 0xFFU))
 
 /* ZIP signatures (little-endian) */
@@ -64,9 +65,14 @@ extern "C" {
 #define KIRA_IPA_PLATFORM_IOSSIMULATOR  7U
 
 /* Apple CodeSignature SuperBlob / Slot constants (big-endian) */
+#define KIRA_IPA_CSMAGIC_REQUIREMENTS          0xFADE0C01U
+#define KIRA_IPA_CSMAGIC_CODEDIRECTORY         0xFADE0C02U
 #define KIRA_IPA_CSMAGIC_EMBEDDED_SIGNATURE    0xFADE0CC0U
 #define KIRA_IPA_CSMAGIC_EMBEDDED_ENTITLEMENTS 0xFADE7171U
+#define KIRA_IPA_CSMAGIC_BLOBWRAPPER           0xFADE0B01U
+#define KIRA_IPA_CSSLOT_CODEDIRECTORY          0x00000000U
 #define KIRA_IPA_CSSLOT_ENTITLEMENTS           0x00000005U
+#define KIRA_IPA_CSSLOT_SIGNATURESLOT          0x00010000U
 
 /* Mach-O CPU types */
 #define KIRA_IPA_CPU_TYPE_X86      0x00000007U
@@ -206,6 +212,33 @@ typedef struct {
     char                  cf_bundle_executable[KIRA_IPA_APP_NAME_MAX];
     char                  cf_bundle_identifier[KIRA_IPA_APP_NAME_MAX];
 } kira_ipa_staged_bundle_t;
+
+typedef struct {
+    bool     has_superblob;
+    bool     has_code_directory;
+    bool     has_entitlements;
+    bool     has_cms_signature;
+    uint32_t superblob_len;
+    uint32_t blob_count;
+    uint32_t cd_version;
+    uint32_t cd_flags;
+    uint32_t cd_hash_type;
+    uint32_t cd_hash_size;
+    uint32_t cd_code_limit;
+    uint32_t entitlements_offset;
+    uint32_t entitlements_len;
+    char     signing_id[KIRA_IPA_APP_NAME_MAX];
+} kira_ipa_codesig_info_t;
+
+/*
+ * Optional CodeSignature / entitlements verification hook.
+ * Returns KIRA_IPA_OK (0) to allow execution or negative KIRA_IPA_ERR_* to reject.
+ */
+typedef int (*kira_ipa_codesig_verify_fn)(const uint8_t *macho_buf, size_t macho_len,
+                                           const kira_ipa_codesig_info_t *cs_info,
+                                           const uint8_t *entitlements_plist,
+                                           size_t entitlements_len,
+                                           void *user_ctx);
 
 /*
  * Contract: kira_ipa_is_safe_entry
@@ -375,6 +408,65 @@ int kira_ipa_build_translation_plan(const kira_ipa_macho_info_t *macho,
                                     kira_ipa_host_arch_t host_arch,
                                     bool prefer_fex,
                                     kira_ipa_translation_plan_t *out_plan);
+
+/*
+ * Contract: kira_ipa_extract_entry_huge
+ *   requires:   buf != NULL, out_arena != NULL, out_len != NULL.
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) and
+ *               extracts/inflates the ZIP entry into it; frees arena on error.
+ *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
+ *   effects:    allocates out_arena via kira_huge_alloc and writes *out_len.
+ */
+int kira_ipa_extract_entry_huge(const uint8_t *buf, size_t len,
+                                uint32_t lfh_offset,
+                                uint32_t expected_comp_size,
+                                uint32_t expected_uncomp_size,
+                                kira_huge_buf_t *out_arena,
+                                size_t *out_len,
+                                kira_ipa_inflate_fn inflate_cb,
+                                void *user_ctx);
+
+/*
+ * Contract: kira_ipa_inspect_codesig
+ *   requires:   macho_buf != NULL, out_cs != NULL.
+ *   ensures:    parses LC_CODE_SIGNATURE SuperBlob, CodeDirectory, entitlements,
+ *               and CMS wrapper bounds; zeroes *out_cs on error.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS.
+ *   effects:    writes *out_cs.
+ */
+int kira_ipa_inspect_codesig(const uint8_t *macho_buf, size_t macho_len,
+                             kira_ipa_codesig_info_t *out_cs);
+
+/*
+ * Contract: kira_ipa_verify_codesig_with_hook
+ *   requires:   macho_buf != NULL.
+ *   ensures:    validates CodeSignature structure (if present) and invokes verify_cb
+ *               with parsed metadata and optional entitlements plist.
+ *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_CS_MAX_BLOBS and verify_cb.
+ *   effects:    writes *out_cs if non-NULL; invokes verify_cb if non-NULL.
+ */
+int kira_ipa_verify_codesig_with_hook(const uint8_t *macho_buf, size_t macho_len,
+                                      kira_ipa_codesig_verify_fn verify_cb,
+                                      void *user_ctx,
+                                      kira_ipa_codesig_info_t *out_cs);
+
+/*
+ * Contract: kira_ipa_setup_execution
+ *   requires:   ipa_buf != NULL, out_bundle != NULL, out_plan != NULL.
+ *   ensures:    stages bundle in 2 MiB MADV_HUGEPAGE arenas, validates Mach-O/FairPlay,
+ *               runs optional CodeSignature/entitlements hook, and builds translation plan;
+ *               frees arenas on failure.
+ *   terminates: bounded by KIRA_IPA_MAX_CD_ENTRIES and KIRA_IPA_MAX_LOAD_CMDS.
+ *   effects:    allocates arenas in *out_bundle; writes *out_cs (if non-NULL) and *out_plan.
+ */
+int kira_ipa_setup_execution(const uint8_t *ipa_buf, size_t ipa_len,
+                             kira_ipa_host_arch_t host_arch,
+                             bool prefer_fex,
+                             kira_ipa_inflate_fn inflate_cb, void *inflate_ctx,
+                             kira_ipa_codesig_verify_fn verify_cb, void *verify_ctx,
+                             kira_ipa_staged_bundle_t *out_bundle,
+                             kira_ipa_codesig_info_t *out_cs,
+                             kira_ipa_translation_plan_t *out_plan);
 
 /*
  * Contract: kira_ipa_selftest

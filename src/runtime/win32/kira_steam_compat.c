@@ -351,11 +351,9 @@ static bool kira_steam_dosdevices_z_isolated(int parent_fd, const char *subname)
         return false;
     }
 
-    int dos_fd;
-    do {
-        dos_fd = openat(parent_fd, subname, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    } while (dos_fd < 0 && errno == EINTR);
-    if (dos_fd < 0) {
+    int dos_fd = -1;
+    if (kira_steam_openat2_nosym(parent_fd, subname, O_RDONLY | O_DIRECTORY, 0U, &dos_fd) != KIRA_STEAM_OK ||
+        dos_fd < 0) {
         return false;
     }
 
@@ -797,11 +795,9 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
         return false;
     }
 
-    int pfx_root_fd;
-    do {
-        pfx_root_fd = open(clean_prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    } while (pfx_root_fd < 0 && errno == EINTR);
-    if (pfx_root_fd < 0) {
+    int pfx_root_fd = -1;
+    if (kira_steam_openat2_nosym(AT_FDCWD, clean_prefix, O_RDONLY | O_DIRECTORY, 0U, &pfx_root_fd) != KIRA_STEAM_OK ||
+        pfx_root_fd < 0) {
         return false;
     }
 
@@ -825,11 +821,9 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
             close(pfx_root_fd);
             return false;
         }
-        int pfx_sub_fd;
-        do {
-            pfx_sub_fd = openat(pfx_root_fd, "pfx", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        } while (pfx_sub_fd < 0 && errno == EINTR);
-        if (pfx_sub_fd < 0) {
+        int pfx_sub_fd = -1;
+        if (kira_steam_openat2_nosym(pfx_root_fd, "pfx", O_RDONLY | O_DIRECTORY, 0U, &pfx_sub_fd) != KIRA_STEAM_OK ||
+            pfx_sub_fd < 0) {
             close(pfx_root_fd);
             return false;
         }
@@ -1121,7 +1115,12 @@ int kira_steam_scan_steamapps(const char *dir_path,
         if (needed > stage_cap) {
             kira_huge_free(&stage_buf);
             stage_cap = 0U;
-            if (!kira_huge_alloc(needed, false, &stage_buf)) {
+            kira_huge_tier_t tier = (needed >= KIRA_HUGEPAGE_SIZE)
+                                        ? KIRA_HUGE_TIER_2M
+                                        : kira_huge_select_tier(needed);
+            if (!kira_huge_alloc_tier(needed, tier, false, &stage_buf) ||
+                !kira_huge_truss_buf_valid(&stage_buf, needed)) {
+                kira_huge_free(&stage_buf);
                 close(fd);
                 closedir(dir);
                 return KIRA_STEAM_ERR_NOMEM;
@@ -1247,7 +1246,9 @@ int kira_steam_build_launch_cmd(const kira_steam_game_t *game,
     out_cmd[0] = '\0';
 
     kira_huge_buf_t scratch_buf = { 0 };
-    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf)) {
+    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf) ||
+        !kira_huge_truss_buf_valid(&scratch_buf, sizeof(kira_steam_launch_scratch_t))) {
+        kira_huge_free(&scratch_buf);
         return KIRA_STEAM_ERR_NOMEM;
     }
     kira_steam_launch_scratch_t *sc = (kira_steam_launch_scratch_t *)scratch_buf.ptr;
@@ -1350,7 +1351,9 @@ int kira_steam_build_launch_desc(const kira_steam_game_t *game,
     out_desc->game_dir_fd = -1;
 
     kira_huge_buf_t scratch_buf = { 0 };
-    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf)) {
+    if (!kira_huge_alloc(sizeof(kira_steam_launch_scratch_t), false, &scratch_buf) ||
+        !kira_huge_truss_buf_valid(&scratch_buf, sizeof(kira_steam_launch_scratch_t))) {
+        kira_huge_free(&scratch_buf);
         return KIRA_STEAM_ERR_NOMEM;
     }
     kira_steam_launch_scratch_t *sc = (kira_steam_launch_scratch_t *)scratch_buf.ptr;
@@ -1708,4 +1711,79 @@ cleanup:
     (void)rmdir(proton_dir);
     (void)rmdir(root);
     return result;
+}
+
+/* -------------------------------------------------------------------------
+ * Layer-3 0-Float INT8 Proton Launch & Thermal/Sync Guard
+ * ------------------------------------------------------------------------- */
+
+#define KIRA_STEAM_TEMP_MIN_MC    (-50000)
+#define KIRA_STEAM_TEMP_MAX_MC    200000
+#define KIRA_STEAM_TEMP_CUTOFF_MC 92000
+
+/*
+ * Contract: kira_steam_score_launch_guard_i8
+ *   requires:   verdict != NULL.
+ *   ensures:    computes 0-float INT8 Q7 launch risk score in [0, 127]
+ *               (0 = hardened & ready, >= 64 = degraded/throttled, 127 = fail-closed block).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+int8_t kira_steam_score_launch_guard_i8(const kira_compat_verdict_t *verdict,
+                                        int32_t temp_mc,
+                                        bool prefix_hardened,
+                                        bool has_futex_waitv) {
+    if (verdict == NULL || verdict->launchable == 0 || !prefix_hardened ||
+        temp_mc < KIRA_STEAM_TEMP_MIN_MC || temp_mc > KIRA_STEAM_TEMP_MAX_MC ||
+        temp_mc >= KIRA_STEAM_TEMP_CUTOFF_MC) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    if (verdict->needs_ntsync == 0) {
+        score += has_futex_waitv ? 8 : 24;
+    }
+    if (temp_mc >= 75000) {
+        score += ((temp_mc - 75000) * 56) / (KIRA_STEAM_TEMP_CUTOFF_MC - 75000);
+    }
+
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_steam_l3_guard_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8 Proton launch guard fail-closed and ramp behavior (0 = pass).
+ *   terminates: O(1).
+ *   effects:    none.
+ */
+int kira_steam_l3_guard_selftest(void) {
+    kira_compat_verdict_t v_ok = { 1, 1, KIRA_STEAM_EEVDF_SLICE_NS, "ok" };
+    kira_compat_verdict_t v_blk = { 0, 0, KIRA_STEAM_EEVDF_SLICE_NS, "blocked" };
+
+    if (kira_steam_score_launch_guard_i8(NULL, 60000, true, true) != 127) {
+        return -1;
+    }
+    if (kira_steam_score_launch_guard_i8(&v_blk, 60000, true, true) != 127) {
+        return -2;
+    }
+    if (kira_steam_score_launch_guard_i8(&v_ok, 60000, false, true) != 127) {
+        return -3;
+    }
+    if (kira_steam_score_launch_guard_i8(&v_ok, 92000, true, true) != 127) {
+        return -4;
+    }
+    if (kira_steam_score_launch_guard_i8(&v_ok, 60000, true, true) != 0) {
+        return -5;
+    }
+    if (kira_steam_score_launch_guard_i8(&v_ok, 88000, true, false) < 40) {
+        return -6;
+    }
+    return 0;
 }

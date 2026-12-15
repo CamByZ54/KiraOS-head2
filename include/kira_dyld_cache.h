@@ -14,7 +14,7 @@ extern "C" {
 /*
  * Kira-DyldCache — Clean-Room dyld Shared Cache Header & Image Index Validator
  * Pure ISO C11, zero static mutable state (0 B .bss), bounded offset validation,
- * and 2 MiB MADV_HUGEPAGE arena support for unbounded multi-subcache tables.
+ * and 2 MiB MADV_HUGEPAGE arena support for unbounded mapping/image/subcache tables.
  */
 
 #define KIRA_DYLD_MAGIC_LEN           16u
@@ -25,7 +25,7 @@ extern "C" {
 #define KIRA_DYLD_SUBCACHE_SUFFIX_LEN 32u
 #define KIRA_DYLD_UUID_LEN            16u
 
-/* Parse flags for kira_dyld_parse_header_ex() and kira_dyld_parse_slide_mappings() */
+/* Parse flags for kira_dyld_parse_header_ex(), kira_dyld_parse_slide_mappings(), and kira_dyld_build_index() */
 #define KIRA_DYLD_PARSE_DEFAULT       0u
 #define KIRA_DYLD_PARSE_STRICT_WX     (1u << 0)
 
@@ -74,6 +74,14 @@ typedef struct {
 } kira_dyld_header_t;
 
 typedef struct {
+    uint64_t vm_addr;
+    uint64_t mod_time;
+    uint64_t inode;
+    uint32_t path_offset;
+    uint32_t path_len;
+} kira_dyld_image_entry_t;
+
+typedef struct {
     uint8_t  uuid[KIRA_DYLD_UUID_LEN];
     uint64_t vm_offset;
     char     file_suffix[KIRA_DYLD_SUBCACHE_SUFFIX_LEN];
@@ -108,6 +116,31 @@ typedef struct {
     uint32_t init_prot;
 } kira_dyld_slide_mapping_t;
 
+typedef struct {
+    uint32_t version;
+    uint32_t page_size;
+    uint32_t page_starts_offset;
+    uint32_t page_starts_count;
+    uint32_t page_extras_offset;
+    uint32_t page_extras_count;
+    uint64_t delta_mask;
+    uint64_t value_add;
+} kira_dyld_slide_info_t;
+
+typedef struct {
+    kira_dyld_header_t         hdr;
+    kira_dyld_mapping_t       *mappings;
+    uint32_t                   mapping_count;
+    kira_huge_buf_t            mappings_arena;
+    kira_dyld_image_entry_t   *images;
+    uint32_t                   image_count;
+    kira_huge_buf_t            images_arena;
+    kira_dyld_slide_mapping_t *slide_mappings;
+    uint32_t                   slide_mapping_count;
+    kira_huge_buf_t            slide_arena;
+    kira_dyld_subcache_arena_t subcaches;
+} kira_dyld_cache_index_t;
+
 /*
  * Parse and validate a dyld_v1 shared cache header and mapping table from memory.
  * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
@@ -133,6 +166,40 @@ int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
                               kira_dyld_header_t *out_hdr,
                               kira_dyld_mapping_t *out_maps,
                               size_t max_maps);
+
+/*
+ * Translate a cache file offset to its mapped VM address with overflow-safe bounds checks.
+ * requires:   maps != NULL, map_count > 0, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the mapped VM address for file_offset;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if unmapped; on error, *out_vm_addr is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_offset_to_vmaddr(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                               uint64_t file_offset, uint64_t *out_vm_addr);
+
+/*
+ * Translate a contiguous cache file range [file_offset, file_offset + range_size) to its VM address.
+ * requires:   maps != NULL, map_count > 0, range_size > 0, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, the entire range lies within a single mapping and *out_vm_addr is set;
+ *             on error, *out_vm_addr is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_translate_range_to_vmaddr(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                                        uint64_t file_offset, uint64_t range_size,
+                                        uint64_t *out_vm_addr);
+
+/*
+ * Translate a mapped VM address to its cache file offset with overflow-safe bounds checks.
+ * requires:   maps != NULL, map_count > 0, out_file_offset != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_file_offset holds the file offset for vm_addr;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if unmapped; on error, *out_file_offset is 0.
+ * terminates: O(map_count).
+ * effects:    writes *out_file_offset.
+ */
+int kira_dyld_vmaddr_to_offset(const kira_dyld_mapping_t *maps, uint32_t map_count,
+                               uint64_t vm_addr, uint64_t *out_file_offset);
 
 /*
  * Validate a subcache file suffix (leading dot, safe characters, no "..").
@@ -193,6 +260,19 @@ int kira_dyld_parse_slide_mappings(const uint8_t *buf, size_t len,
                                    uint32_t *out_count);
 
 /*
+ * Parse and validate a dyld_cache_slide_info (v1..v5) header from a slide mapping.
+ * requires:   buf != NULL, smap != NULL, out_info != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_info holds validated version, page_size, and table bounds
+ *             within [smap->slide_info_off, smap->slide_info_off + smap->slide_info_size);
+ *             on error, out_info is zeroed.
+ * terminates: O(1).
+ * effects:    writes out_info.
+ */
+int kira_dyld_parse_slide_info(const uint8_t *buf, size_t len,
+                               const kira_dyld_slide_mapping_t *smap,
+                               kira_dyld_slide_info_t *out_info);
+
+/*
  * Resolve a VM address to primary (-1) or subcache index and relative VM offset.
  * requires:   hdr != NULL, table != NULL, out_subcache_idx != NULL, out_rel_vm_offset != NULL.
  * ensures:    on KIRA_DYLD_OK, *out_subcache_idx is -1 (primary) or [0, table->count - 1].
@@ -232,6 +312,61 @@ int kira_dyld_find_image(const uint8_t *buf, size_t len,
                          uint64_t *out_vm_addr);
 
 /*
+ * Build a full 2 MiB MADV_HUGEPAGE arena-backed cache index (mappings, images, subcaches, slide mappings).
+ * requires:   buf != NULL, out_index != NULL.
+ * ensures:    on KIRA_DYLD_OK, out_index holds validated header, mappings, image index,
+ *             subcaches, and slide mappings with no artificial 4 MiB cap; on error, out_index is zeroed.
+ * terminates: O(mapping_count^2 + images_count * path_len + subcache_count + slide_count^2).
+ * effects:    writes out_index and allocates HugePage-capable arenas via kira_huge_alloc.
+ */
+int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
+                          kira_dyld_cache_index_t *out_index);
+
+/*
+ * Release all arenas owned by a kira_dyld_cache_index_t.
+ * requires:   none (NULL-safe).
+ * ensures:    all arenas are freed and *index is zeroed.
+ * terminates: O(1).
+ * effects:    frees mappings_arena, images_arena, slide_arena, subcaches, and zeroes *index.
+ */
+void kira_dyld_free_index(kira_dyld_cache_index_t *index);
+
+/*
+ * Look up an image path using a pre-validated arena-backed cache index.
+ * requires:   buf != NULL, index != NULL, target_path != NULL, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the matched image VM address;
+ *             returns KIRA_DYLD_ERR_NOT_FOUND if absent; on error, *out_vm_addr is 0.
+ * terminates: O(image_count * path_len) bounded by index->image_count.
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
+                               const kira_dyld_cache_index_t *index,
+                               const char *target_path,
+                               uint64_t *out_vm_addr);
+
+/*
+ * Translate a cache file offset to a VM address using an arena-backed cache index.
+ * requires:   index != NULL, out_vm_addr != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the mapped VM address; on error, *out_vm_addr is 0.
+ * terminates: O(index->mapping_count).
+ * effects:    writes *out_vm_addr.
+ */
+int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
+                                     uint64_t file_offset,
+                                     uint64_t *out_vm_addr);
+
+/*
+ * Translate a VM address to a cache file offset using an arena-backed cache index.
+ * requires:   index != NULL, out_file_offset != NULL.
+ * ensures:    on KIRA_DYLD_OK, *out_file_offset holds the file offset; on error, *out_file_offset is 0.
+ * terminates: O(index->mapping_count).
+ * effects:    writes *out_file_offset.
+ */
+int kira_dyld_index_vmaddr_to_offset(const kira_dyld_cache_index_t *index,
+                                     uint64_t vm_addr,
+                                     uint64_t *out_file_offset);
+
+/*
  * Return human-readable arch string.
  * requires:   none.
  * ensures:    returns static string literal for arch.
@@ -243,7 +378,7 @@ const char *kira_dyld_arch_name(kira_dyld_arch_t arch);
 /*
  * Built-in selftest (0 on pass).
  * requires:   none.
- * ensures:    returns 0 iff all parser, arena, and resolver checks pass.
+ * ensures:    returns 0 iff all parser, arena, translation, slide, and resolver checks pass.
  * terminates: bounded.
  * effects:    temporary stack and HugePage arena allocations, freed before return.
  */

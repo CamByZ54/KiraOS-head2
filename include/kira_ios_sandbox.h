@@ -639,6 +639,138 @@ int kira_ios_vault_check_access(const kira_ios_vault_keybag_t *kb,
  */
 int kira_ios_vault_shred_all(kira_ios_vault_keybag_t *kb, int container_dirfd);
 
+/* ============================================================================
+ * Seatbelt Profile Mapping & Seccomp-BPF Syscall/Capability Filtering
+ * ============================================================================ */
+
+/* Seatbelt / SBPL operation classes evaluated against iOS sandbox policy */
+typedef enum {
+    KIRA_IOS_SB_OP_NONE = 0,
+    KIRA_IOS_SB_OP_FILE_READ,
+    KIRA_IOS_SB_OP_FILE_WRITE,
+    KIRA_IOS_SB_OP_FILE_EXEC,
+    KIRA_IOS_SB_OP_NET_OUTBOUND,
+    KIRA_IOS_SB_OP_NET_INBOUND,
+    KIRA_IOS_SB_OP_IPC_MACH_LOOKUP,
+    KIRA_IOS_SB_OP_IPC_POSIX_SHM,
+    KIRA_IOS_SB_OP_DEVICE_CAMERA,
+    KIRA_IOS_SB_OP_DEVICE_MIC,
+    KIRA_IOS_SB_OP_KEYCHAIN_READ,
+    KIRA_IOS_SB_OP_KEYCHAIN_WRITE,
+    KIRA_IOS_SB_OP_PROCESS_FORK,
+    KIRA_IOS_SB_OP_SYSCTL_READ
+} kira_ios_seatbelt_op_t;
+
+/* Portable ISO C11 cBPF instruction (layout-identical to Linux struct sock_filter) */
+typedef struct {
+    uint16_t code;
+    uint8_t  jt;
+    uint8_t  jf;
+    uint32_t k;
+} kira_ios_bpf_insn_t;
+
+/* 2 MiB MADV_HUGEPAGE-backed compiled seccomp-BPF program */
+typedef struct {
+    kira_huge_buf_t       backing;
+    kira_ios_bpf_insn_t  *insns;
+    size_t                insn_count;
+    size_t                insn_capacity;
+    uint32_t              arch;
+} kira_ios_seccomp_prog_t;
+
+/*
+ * Parses a Seatbelt/SBPL operation name (e.g. "file-read*", "network-outbound",
+ * "mach-lookup") into kira_ios_seatbelt_op_t.
+ * requires:   op_name != NULL, out_op != NULL, op_name[0] != '\0'.
+ * ensures:    *out_op set to matching operation on KIRA_IOS_SB_OK.
+ * terminates: O(|op_name|)
+ * effects:    writes *out_op on success.
+ */
+int kira_ios_sandbox_parse_seatbelt_op(const char *op_name,
+                                       kira_ios_seatbelt_op_t *out_op);
+
+/*
+ * Evaluates a Seatbelt operation and optional target against policy and an
+ * optional HugePage-backed rule/path arena using strict deny-dominance.
+ * requires:   policy != NULL, op != KIRA_IOS_SB_OP_NONE.
+ * ensures:    returns KIRA_IOS_SB_OK iff permitted by policy and arena rules;
+ *             returns negative error (fail-closed) otherwise.
+ * terminates: O(arena_opt->rule_count + arena_opt->path_count)
+ * effects:    none (read-only).
+ */
+int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
+                                   const kira_ios_sandbox_arena_t *arena_opt,
+                                   kira_ios_seatbelt_op_t op,
+                                   const char *target_opt);
+
+/*
+ * Compiles policy into a 2 MiB MADV_HUGEPAGE-backed cBPF seccomp filter
+ * enforcing architecture check, container-escape syscall denial, IPC isolation,
+ * and network socket/bind/listen filtering.
+ * requires:   pol != NULL, out_prog != NULL.
+ * ensures:    out_prog->backing holds >= 2 MiB MADV_HUGEPAGE memory with valid
+ *             cBPF instructions on KIRA_IOS_SB_OK; cleaned up on error.
+ * terminates: O(1)
+ * effects:    allocates HugePage-backed memory into *out_prog.
+ */
+int kira_ios_sandbox_build_seccomp(const kira_ios_sandbox_policy_t *pol,
+                                   kira_ios_seccomp_prog_t *out_prog);
+
+/*
+ * Scrubs and frees a HugePage-backed seccomp-BPF program.
+ * requires:   none (safe on NULL or already-freed prog).
+ * ensures:    prog->backing.ptr == NULL, prog->insns == NULL, insn_count == 0.
+ * terminates: O(insn_count) + O(1) munmap/free.
+ * effects:    zeroes and releases prog backing memory.
+ */
+void kira_ios_sandbox_free_seccomp(kira_ios_seccomp_prog_t *prog);
+
+/*
+ * Evaluates a compiled seccomp-BPF program in software against (arch, syscall_nr, args)
+ * without mutating process state.
+ * requires:   prog != NULL, prog->insns != NULL, prog->insn_count > 0, out_ret != NULL.
+ * ensures:    *out_ret holds SECCOMP_RET_* verdict on KIRA_IOS_SB_OK.
+ * terminates: O(prog->insn_count) (strictly forward-only jumps).
+ * effects:    writes *out_ret on success.
+ */
+int kira_ios_sandbox_eval_seccomp(const kira_ios_seccomp_prog_t *prog,
+                                  uint32_t arch,
+                                  int32_t syscall_nr,
+                                  const uint64_t args[6],
+                                  uint32_t *out_ret);
+
+/*
+ * Installs a compiled seccomp-BPF program on the calling thread via
+ * PR_SET_NO_NEW_PRIVS and seccomp(SECCOMP_SET_MODE_FILTER).
+ * requires:   prog != NULL, prog->insns != NULL, prog->insn_count > 0.
+ * ensures:    calling thread's syscalls are filtered by prog on KIRA_IOS_SB_OK.
+ * terminates: O(1) syscalls.
+ * effects:    mutates calling thread's no_new_privs and seccomp filter state.
+ */
+int kira_ios_sandbox_install_seccomp(const kira_ios_seccomp_prog_t *prog);
+
+/*
+ * Drops ambient privileges on the calling thread: sets PR_SET_NO_NEW_PRIVS,
+ * disables core dumps (PR_SET_DUMPABLE = 0) when UserNS isolation is active,
+ * and drops bounding capabilities via PR_CAPBSET_DROP.
+ * requires:   pol != NULL.
+ * ensures:    calling thread has no_new_privs=1, dumpable=0, and bounding caps dropped
+ *             on KIRA_IOS_SB_OK.
+ * terminates: O(1) bounded prctl syscalls.
+ * effects:    restricts calling thread's privilege/capability state.
+ */
+int kira_ios_sandbox_drop_ambient_privs(const kira_ios_sandbox_policy_t *pol);
+
+/*
+ * Built-in self-test for Seatbelt policy evaluation, 2 MiB HugePage seccomp-BPF
+ * compilation, software cBPF verification, and network/IPC/escape syscall filtering.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error code on failure.
+ * terminates: bounded finite test suite.
+ * effects:    allocates/frees temporary HugePage seccomp program; no process mutation.
+ */
+int kira_ios_sandbox_seccomp_seatbelt_selftest(void);
+
 /* Backward-compatibility aliases for existing callers */
 #define KIRA_W47_IOS_ENT_SANDBOX             KIRA_IOS_CONTAINER_ENT_SANDBOX
 #define KIRA_W47_IOS_ENT_NET_CLIENT          KIRA_IOS_CONTAINER_ENT_NET_CLIENT

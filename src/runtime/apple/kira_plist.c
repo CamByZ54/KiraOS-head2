@@ -6,6 +6,8 @@
 #include "kira_hugepage.h"
 
 #include <limits.h>
+#include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /*
@@ -912,15 +914,25 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
  *   effects:    writes *tr, *count_out, *keys_start_out, *vals_start_out;
  *               allocates/frees temporary validation arena.
  */
-static int bplist_parse_top_dict(const uint8_t *buf, size_t len, bplist_trailer_t *tr,
-                                 uint64_t *count_out, uint64_t *keys_start_out,
-                                 uint64_t *vals_start_out) {
-    if (buf == NULL || tr == NULL || count_out == NULL ||
-        keys_start_out == NULL || vals_start_out == NULL) {
+/*
+ * Contract: bplist_parse_header_and_validate
+ *   requires:   buf != NULL, tr != NULL.
+ *   ensures:    validates bplist00 magic, 32-byte trailer, offset-table bounds,
+ *               and full reachable object graph (cycle/DAG-checked, depth <= KIRA_PLIST_MAX_DEPTH)
+ *               using a 2 MiB MADV_HUGEPAGE arena for large plists.
+ *   terminates: O(V + E).
+ *   effects:    writes *tr; allocates/frees temporary validation arena.
+ */
+static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
+                                            bplist_trailer_t *tr) {
+    if (buf == NULL || tr == NULL) {
         return KIRA_PLIST_ERR_INVAL;
     }
     if (len < 40u) {
         return KIRA_PLIST_ERR_TRUNCATED;
+    }
+    if (memcmp(buf, "bplist00", 8u) != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
     }
     const uint8_t *t = buf + (len - 32u);
     tr->offset_int_size     = t[6];
@@ -957,6 +969,17 @@ static int bplist_parse_top_dict(const uint8_t *buf, size_t len, bplist_trailer_
 
     rc = bplist_validate_obj(buf, tr, tr->top_object, 1u, &vctx);
     bplist_val_ctx_free(&vctx);
+    return rc;
+}
+
+static int bplist_parse_top_dict(const uint8_t *buf, size_t len, bplist_trailer_t *tr,
+                                 uint64_t *count_out, uint64_t *keys_start_out,
+                                 uint64_t *vals_start_out) {
+    if (buf == NULL || tr == NULL || count_out == NULL ||
+        keys_start_out == NULL || vals_start_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    int rc = bplist_parse_header_and_validate(buf, len, tr);
     if (rc != KIRA_PLIST_OK) {
         return rc;
     }
@@ -1494,6 +1517,303 @@ static int xml_read_text_until_close(xml_cursor_t *c, const char *tag_name,
     return xml_read_text_until_close_impl(c, tag_name, dst, dst_cap, false);
 }
 
+/* ---------------- Scalar & Base64 Helpers ---------------- */
+
+/*
+ * Contract: xml_parse_int_str
+ *   requires:   s != NULL, ival_out != NULL, uval_out != NULL, is_unsigned_out != NULL.
+ *   ensures:    parses optional whitespace + optional sign + decimal or 0x hex integer
+ *               into 64-bit signed/unsigned representation with overflow checks.
+ *   terminates: O(len).
+ *   effects:    writes *ival_out, *uval_out, *is_unsigned_out on KIRA_PLIST_OK.
+ */
+static int xml_parse_int_str(const char *s, size_t len, int64_t *ival_out,
+                             uint64_t *uval_out, bool *is_unsigned_out) {
+    if (s == NULL || ival_out == NULL || uval_out == NULL || is_unsigned_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    size_t i = 0u;
+    while (i < len && is_ws(s[i])) i++;
+    while (len > i && is_ws(s[len - 1u])) len--;
+    if (i >= len) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    bool neg = false;
+    if (s[i] == '-') {
+        neg = true;
+        i++;
+    } else if (s[i] == '+') {
+        i++;
+    }
+    if (i >= len) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1u) : UINT64_MAX;
+    uint64_t acc = 0u;
+    if (i + 2u <= len && s[i] == '0' && (s[i + 1u] == 'x' || s[i + 1u] == 'X')) {
+        i += 2u;
+        if (i >= len) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        for (; i < len; i++) {
+            char ch = s[i];
+            uint64_t d;
+            if (ch >= '0' && ch <= '9') d = (uint64_t)(ch - '0');
+            else if (ch >= 'a' && ch <= 'f') d = (uint64_t)(ch - 'a' + 10);
+            else if (ch >= 'A' && ch <= 'F') d = (uint64_t)(ch - 'A' + 10);
+            else return KIRA_PLIST_ERR_FORMAT;
+            if (acc > (limit - d) / 16u) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            acc = acc * 16u + d;
+        }
+    } else {
+        for (; i < len; i++) {
+            char ch = s[i];
+            if (ch < '0' || ch > '9') {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            uint64_t d = (uint64_t)(ch - '0');
+            if (acc > (limit - d) / 10u) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            acc = acc * 10u + d;
+        }
+    }
+    if (neg) {
+        *is_unsigned_out = false;
+        *ival_out = (acc == ((uint64_t)INT64_MAX + 1u)) ? INT64_MIN : -(int64_t)acc;
+        *uval_out = (uint64_t)(*ival_out);
+    } else if (acc > (uint64_t)INT64_MAX) {
+        *is_unsigned_out = true;
+        *ival_out = 0;
+        *uval_out = acc;
+    } else {
+        *is_unsigned_out = false;
+        *ival_out = (int64_t)acc;
+        *uval_out = acc;
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: xml_parse_real_str
+ *   requires:   s != NULL, val_out != NULL.
+ *   ensures:    parses finite/IEEE-754 floating-point literal with no trailing garbage.
+ *   terminates: O(len).
+ *   effects:    writes *val_out on KIRA_PLIST_OK.
+ */
+static int xml_parse_real_str(const char *s, size_t len, double *val_out) {
+    if (s == NULL || val_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    size_t i = 0u;
+    while (i < len && is_ws(s[i])) i++;
+    while (len > i && is_ws(s[len - 1u])) len--;
+    size_t n = len - i;
+    if (n == 0u || n >= 128u) {
+        return (n == 0u) ? KIRA_PLIST_ERR_FORMAT : KIRA_PLIST_ERR_OVERFLOW;
+    }
+    char tmp[128];
+    memcpy(tmp, s + i, n);
+    tmp[n] = '\0';
+    char *endp = NULL;
+    double v = strtod(tmp, &endp);
+    if (endp != tmp + n) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    *val_out = v;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: days_from_civil
+ *   requires:   m in [1, 12], d in [1, 31].
+ *   ensures:    returns days since 1970-01-01 using proleptic Gregorian calendar.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2u) ? 1 : 0;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153u * (m + (m > 2u ? (unsigned)-3 : 9u)) + 2u) / 5u + d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+/*
+ * Contract: civil_from_days
+ *   requires:   y_out != NULL, m_out != NULL, d_out != NULL.
+ *   ensures:    converts days since 1970-01-01 to proleptic Gregorian (year, month, day).
+ *   terminates: O(1).
+ *   effects:    writes *y_out, *m_out, *d_out.
+ */
+static void civil_from_days(int64_t z, int64_t *y_out, unsigned *m_out, unsigned *d_out) {
+    z += 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    int64_t y = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    unsigned mp = (5u * doy + 2u) / 153u;
+    unsigned d = doy - (153u * mp + 2u) / 5u + 1u;
+    unsigned m = mp + (mp < 10u ? 3u : (unsigned)-9);
+    *y_out = y + ((m <= 2u) ? 1 : 0);
+    *m_out = m;
+    *d_out = d;
+}
+
+/*
+ * Contract: parse_fixed_digits
+ *   requires:   p != NULL, out != NULL, 1 <= ndigits <= 4.
+ *   ensures:    parses exact ndigits ASCII digits into *out; returns false on non-digit.
+ *   terminates: O(ndigits).
+ *   effects:    writes *out.
+ */
+static bool parse_fixed_digits(const char *p, size_t ndigits, unsigned *out) {
+    unsigned v = 0u;
+    for (size_t i = 0u; i < ndigits; i++) {
+        if (p[i] < '0' || p[i] > '9') {
+            return false;
+        }
+        v = v * 10u + (unsigned)(p[i] - '0');
+    }
+    *out = v;
+    return true;
+}
+
+/*
+ * Contract: xml_parse_date_str
+ *   requires:   s != NULL, cf_abs_out != NULL.
+ *   ensures:    parses ISO-8601 UTC date YYYY-MM-DDTHH:MM:SS[.frac]Z into CoreFoundation
+ *               absolute time (seconds since 2001-01-01T00:00:00Z).
+ *   terminates: O(len).
+ *   effects:    writes *cf_abs_out on KIRA_PLIST_OK.
+ */
+static int xml_parse_date_str(const char *s, size_t len, double *cf_abs_out) {
+    if (s == NULL || cf_abs_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    size_t i = 0u;
+    while (i < len && is_ws(s[i])) i++;
+    while (len > i && is_ws(s[len - 1u])) len--;
+    size_t n = len - i;
+    const char *p = s + i;
+    if (n < 20u || p[4] != '-' || p[7] != '-' || p[10] != 'T' ||
+        p[13] != ':' || p[16] != ':' || p[n - 1u] != 'Z') {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    unsigned yr = 0, mo = 0, dy = 0, hr = 0, mn = 0, sc = 0;
+    if (!parse_fixed_digits(p, 4u, &yr) ||
+        !parse_fixed_digits(p + 5u, 2u, &mo) ||
+        !parse_fixed_digits(p + 8u, 2u, &dy) ||
+        !parse_fixed_digits(p + 11u, 2u, &hr) ||
+        !parse_fixed_digits(p + 14u, 2u, &mn) ||
+        !parse_fixed_digits(p + 17u, 2u, &sc)) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    if (mo < 1u || mo > 12u || dy < 1u || hr > 23u || mn > 59u || sc > 59u) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    static const unsigned mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    bool leap = ((yr % 4u == 0u && yr % 100u != 0u) || (yr % 400u == 0u));
+    unsigned max_d = mdays[mo - 1u] + ((mo == 2u && leap) ? 1u : 0u);
+    if (dy > max_d) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    double frac = 0.0;
+    if (n > 20u) {
+        if (p[19] != '.' || n == 21u) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        double scale = 0.1;
+        for (size_t k = 20u; k < n - 1u; k++) {
+            if (p[k] < '0' || p[k] > '9') {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            frac += (double)(p[k] - '0') * scale;
+            scale *= 0.1;
+        }
+    }
+    /* 2001-01-01 is 11323 days after 1970-01-01 */
+    int64_t cf_days = days_from_civil((int64_t)yr, mo, dy) - 11323;
+    *cf_abs_out = (double)cf_days * 86400.0 +
+                  (double)(hr * 3600u + mn * 60u + sc) + frac;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: b64_val
+ *   requires:   none.
+ *   ensures:    returns 0..63 for valid Base64 char, 64 for '=', -1 otherwise.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26u);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52u);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    if (c == '=') return 64;
+    return -1;
+}
+
+/*
+ * Contract: xml_validate_data_until_close
+ *   requires:   c != NULL, c->p != NULL.
+ *   ensures:    streams Base64 validation until </data> in O(1) extra space,
+ *               rejecting invalid Base64 chars, mid-stream padding, or bad lengths.
+ *   terminates: O(c->len - c->pos).
+ *   effects:    advances c->pos past </data>.
+ */
+static int xml_validate_data_until_close(xml_cursor_t *c) {
+    if (c == NULL || c->p == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint32_t q_len = 0u;
+    bool seen_pad = false;
+    uint32_t pad_cnt = 0u;
+    while (c->pos < c->len && c->p[c->pos] != '<') {
+        unsigned char uc = (unsigned char)c->p[c->pos++];
+        if (is_ws((char)uc)) {
+            continue;
+        }
+        int v = b64_val(uc);
+        if (v < 0) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        if (v == 64) {
+            seen_pad = true;
+            pad_cnt++;
+            if (pad_cnt > 2u) {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+        } else if (seen_pad) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        q_len++;
+        if (q_len == 4u) {
+            if (pad_cnt == 1u && seen_pad) {
+                /* ok at end, next non-ws must be '<' */
+            }
+            q_len = 0u;
+        }
+    }
+    if (q_len != 0u) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    char close_name[32];
+    bool is_close = false, is_self = false;
+    int rc = xml_read_tag(c, close_name, sizeof(close_name), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (!is_close || is_self || strcmp(close_name, "data") != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    return KIRA_PLIST_OK;
+}
+
 static int xml_parse_value_from_tag(xml_cursor_t *c, uint32_t depth,
                                     const char *tag, bool is_self,
                                     char *str_out, size_t str_cap, bool *got_str);
@@ -1625,12 +1945,40 @@ static int xml_parse_value_from_tag(xml_cursor_t *c, uint32_t depth,
     }
     if (strcmp(tag, "true") == 0 || strcmp(tag, "false") == 0) {
         if (is_self) return KIRA_PLIST_OK;
+        if (c->pos < c->len && c->p[c->pos] != '<') {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
         return xml_read_text_until_close(c, tag, NULL, 0u);
     }
-    if (strcmp(tag, "integer") == 0 || strcmp(tag, "real") == 0 ||
-        strcmp(tag, "data") == 0 || strcmp(tag, "date") == 0) {
+    if (strcmp(tag, "integer") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "integer", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        int64_t iv = 0;
+        uint64_t uv = 0;
+        bool is_u = false;
+        return xml_parse_int_str(sbuf, strlen(sbuf), &iv, &uv, &is_u);
+    }
+    if (strcmp(tag, "real") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "real", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        double rv = 0.0;
+        return xml_parse_real_str(sbuf, strlen(sbuf), &rv);
+    }
+    if (strcmp(tag, "date") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "date", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        double dv = 0.0;
+        return xml_parse_date_str(sbuf, strlen(sbuf), &dv);
+    }
+    if (strcmp(tag, "data") == 0) {
         if (is_self) return KIRA_PLIST_OK;
-        return xml_read_text_until_close(c, tag, NULL, 0u);
+        return xml_validate_data_until_close(c);
     }
     if (strcmp(tag, "dict") == 0) {
         if (is_self) return KIRA_PLIST_OK;
@@ -2043,6 +2391,2140 @@ int kira_plist_parse_entitlements(const uint8_t *buf, size_t len,
         memset(out, 0, sizeof(*out));
     }
     return rc;
+}
+
+
+/* ---------------- Typed Plist DOM & Arena Helpers ---------------- */
+
+/*
+ * Contract: doc_arena_grow
+ *   requires:   ptr_ref != NULL, cap_ref != NULL, arena != NULL, elem_sz > 0,
+ *               max_cap > 0, need <= max_cap.
+ *   ensures:    grows arena to >= need elements (using 2 MiB MADV_HUGEPAGE via
+ *               kira_huge_alloc when byte size >= KIRA_HUGEPAGE_SIZE), copies
+ *               *count_used existing elements, and frees the previous arena.
+ *   terminates: O(*count_used).
+ *   effects:    allocates new arena, frees old arena, updates *ptr_ref, *cap_ref, *arena.
+ */
+static int doc_arena_grow(void **ptr_ref, uint32_t *cap_ref, kira_huge_buf_t *arena,
+                          size_t elem_sz, uint32_t count_used, uint32_t need,
+                          uint32_t init_cap, uint32_t max_cap) {
+    if (ptr_ref == NULL || cap_ref == NULL || arena == NULL || elem_sz == 0u ||
+        max_cap == 0u || need > max_cap) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (need <= *cap_ref) {
+        return KIRA_PLIST_OK;
+    }
+    uint32_t new_cap = (*cap_ref == 0u) ? init_cap : *cap_ref;
+    while (new_cap < need) {
+        if (new_cap > max_cap / 2u) {
+            new_cap = max_cap;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if ((size_t)new_cap > SIZE_MAX / elem_sz) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t new_bytes = (size_t)new_cap * elem_sz;
+    kira_huge_buf_t next = { NULL, 0u, false };
+    if (!kira_huge_alloc(new_bytes, true, &next) || next.ptr == NULL) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (*ptr_ref != NULL && count_used > 0u) {
+        memcpy(next.ptr, *ptr_ref, (size_t)count_used * elem_sz);
+    }
+    if (arena->ptr != NULL) {
+        kira_huge_free(arena);
+    }
+    *arena = next;
+    *ptr_ref = next.ptr;
+    *cap_ref = new_cap;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_init
+ *   requires:   doc may be NULL (no-op).
+ *   ensures:    zero-initializes *doc with root_idx = UINT32_MAX.
+ *   terminates: O(1).
+ *   effects:    writes *doc.
+ */
+void kira_plist_doc_init(kira_plist_doc_t *doc) {
+    if (doc == NULL) {
+        return;
+    }
+    memset(doc, 0, sizeof(*doc));
+    doc->root_idx = UINT32_MAX;
+}
+
+/*
+ * Contract: kira_plist_doc_free
+ *   requires:   doc may be NULL (no-op).
+ *   ensures:    releases all arenas owned by *doc and resets *doc.
+ *   terminates: O(1).
+ *   effects:    frees nodes_arena, refs_arena, blob_arena; mutates *doc.
+ */
+void kira_plist_doc_free(kira_plist_doc_t *doc) {
+    if (doc == NULL) {
+        return;
+    }
+    kira_huge_free(&doc->nodes_arena);
+    kira_huge_free(&doc->refs_arena);
+    kira_huge_free(&doc->blob_arena);
+    memset(doc, 0, sizeof(*doc));
+    doc->root_idx = UINT32_MAX;
+}
+
+/*
+ * Contract: doc_alloc_node
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    reserves one node slot in *doc (<= KIRA_PLIST_MAX_OBJS) and returns its index.
+ *   terminates: O(1) amortized.
+ *   effects:    may grow doc->nodes_arena; increments doc->node_count; writes *idx_out.
+ */
+static int doc_alloc_node(kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (doc->node_count >= KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint32_t need = doc->node_count + 1u;
+    void *p = (void *)doc->nodes;
+    int rc = doc_arena_grow(&p, &doc->node_cap, &doc->nodes_arena,
+                            sizeof(kira_plist_node_t), doc->node_count, need,
+                            64u, KIRA_PLIST_MAX_OBJS);
+    if (rc != KIRA_PLIST_OK) {
+        return rc;
+    }
+    doc->nodes = (kira_plist_node_t *)p;
+    uint32_t idx = doc->node_count++;
+    memset(&doc->nodes[idx], 0, sizeof(kira_plist_node_t));
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_alloc_blob
+ *   requires:   doc != NULL, off_out != NULL, len <= KIRA_PLIST_MAX_BYTES.
+ *   ensures:    reserves len bytes in doc->blob_arena with overflow protection.
+ *   terminates: O(1) amortized.
+ *   effects:    may grow doc->blob_arena; advances doc->blob_size; writes *off_out.
+ */
+static int doc_alloc_blob(kira_plist_doc_t *doc, size_t len, uint32_t *off_out) {
+    if (doc == NULL || off_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (len > KIRA_PLIST_MAX_BYTES ||
+        len > (size_t)(UINT32_MAX - doc->blob_size) ||
+        (size_t)doc->blob_size + len > KIRA_PLIST_MAX_BYTES) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint32_t need = doc->blob_size + (uint32_t)len;
+    if (need > 0u) {
+        void *p = (void *)doc->blob;
+        int rc = doc_arena_grow(&p, &doc->blob_cap, &doc->blob_arena,
+                                1u, doc->blob_size, need,
+                                4096u, (uint32_t)KIRA_PLIST_MAX_BYTES);
+        if (rc != KIRA_PLIST_OK) {
+            return rc;
+        }
+        doc->blob = (uint8_t *)p;
+    }
+    *off_out = doc->blob_size;
+    doc->blob_size = need;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_alloc_refs
+ *   requires:   doc != NULL, start_out != NULL.
+ *   ensures:    reserves count uint32_t entries in doc->refs_arena without overflow.
+ *   terminates: O(1) amortized.
+ *   effects:    may grow doc->refs_arena; advances doc->ref_count; writes *start_out.
+ */
+static int doc_alloc_refs(kira_plist_doc_t *doc, uint32_t count, uint32_t *start_out) {
+    if (doc == NULL || start_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint32_t max_refs = KIRA_PLIST_MAX_OBJS * 4u;
+    if (count > max_refs - doc->ref_count) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint32_t need = doc->ref_count + count;
+    if (need > 0u) {
+        void *p = (void *)doc->refs;
+        int rc = doc_arena_grow(&p, &doc->ref_cap, &doc->refs_arena,
+                                sizeof(uint32_t), doc->ref_count, need,
+                                128u, max_refs);
+        if (rc != KIRA_PLIST_OK) {
+            return rc;
+        }
+        doc->refs = (uint32_t *)p;
+    }
+    *start_out = doc->ref_count;
+    doc->ref_count = need;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_null
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_NULL node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_null(kira_plist_doc_t *doc, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_NULL;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_bool
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_BOOL node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_bool(kira_plist_doc_t *doc, bool val, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_BOOL;
+    doc->nodes[idx].u.bval = val;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_int
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends signed KIRA_PLIST_TYPE_INT node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_int(kira_plist_doc_t *doc, int64_t val, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_INT;
+    doc->nodes[idx].flags = 0u;
+    doc->nodes[idx].u.ival = val;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_uint
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_INT node with KIRA_PLIST_INT_UNSIGNED when
+ *               val > INT64_MAX; otherwise stores signed ival.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_uint(kira_plist_doc_t *doc, uint64_t val, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_INT;
+    if (val > (uint64_t)INT64_MAX) {
+        doc->nodes[idx].flags = KIRA_PLIST_INT_UNSIGNED;
+        doc->nodes[idx].u.uval = val;
+    } else {
+        doc->nodes[idx].flags = 0u;
+        doc->nodes[idx].u.ival = (int64_t)val;
+    }
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_real
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_REAL node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_real(kira_plist_doc_t *doc, double val, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_REAL;
+    doc->nodes[idx].u.rval = val;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_date
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_DATE node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_date(kira_plist_doc_t *doc, double cf_abs_time, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_DATE;
+    doc->nodes[idx].u.rval = cf_abs_time;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_uid
+ *   requires:   doc != NULL, idx_out != NULL.
+ *   ensures:    appends KIRA_PLIST_TYPE_UID node to *doc and writes its index.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_uid(kira_plist_doc_t *doc, uint64_t uid, uint32_t *idx_out) {
+    uint32_t idx = 0u;
+    int rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_UID;
+    doc->nodes[idx].u.uval = uid;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_data
+ *   requires:   doc != NULL, idx_out != NULL, (data != NULL || len == 0),
+ *               len <= KIRA_PLIST_MAX_BYTES.
+ *   ensures:    copies data[0..len-1] into blob_arena and appends KIRA_PLIST_TYPE_DATA node.
+ *   terminates: O(len) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_data(kira_plist_doc_t *doc, const uint8_t *data, size_t len,
+                            uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL || (data == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint32_t off = 0u;
+    int rc = doc_alloc_blob(doc, len, &off);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (len > 0u) {
+        memcpy(doc->blob + off, data, len);
+    }
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_DATA;
+    doc->nodes[idx].u.bytes.offset = off;
+    doc->nodes[idx].u.bytes.length = (uint32_t)len;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_string
+ *   requires:   doc != NULL, idx_out != NULL, (str != NULL || len == 0),
+ *               len < KIRA_PLIST_MAX_BYTES; str[0..len-1] is valid NUL-free UTF-8.
+ *   ensures:    validates NUL-free UTF-8, stores NUL-terminated copy in blob_arena,
+ *               and appends KIRA_PLIST_TYPE_STRING node.
+ *   terminates: O(len) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_string(kira_plist_doc_t *doc, const char *str, size_t len,
+                              uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL || (str == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (len >= KIRA_PLIST_MAX_BYTES) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    int rc = utf8_validate_buf((const uint8_t *)str, len);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    uint32_t off = 0u;
+    rc = doc_alloc_blob(doc, len + 1u, &off);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (len > 0u) {
+        memcpy(doc->blob + off, str, len);
+    }
+    doc->blob[off + len] = '\0';
+
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_STRING;
+    doc->nodes[idx].u.bytes.offset = off;
+    doc->nodes[idx].u.bytes.length = (uint32_t)len;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_array
+ *   requires:   doc != NULL, idx_out != NULL, (elems != NULL || count == 0),
+ *               every elems[i] < doc->node_count.
+ *   ensures:    appends KIRA_PLIST_TYPE_ARRAY node referencing elems[0..count-1].
+ *   terminates: O(count) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_array(kira_plist_doc_t *doc, const uint32_t *elems,
+                             uint32_t count, uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL || (elems == NULL && count > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (elems[i] >= doc->node_count) {
+            return KIRA_PLIST_ERR_INVAL;
+        }
+    }
+    uint32_t rstart = 0u;
+    int rc = doc_alloc_refs(doc, count, &rstart);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (count > 0u) {
+        memcpy(doc->refs + rstart, elems, (size_t)count * sizeof(uint32_t));
+    }
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_ARRAY;
+    doc->nodes[idx].u.container.ref_start = rstart;
+    doc->nodes[idx].u.container.count = count;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_add_dict
+ *   requires:   doc != NULL, idx_out != NULL, ((keys != NULL && vals != NULL) || count == 0),
+ *               every keys[i] and vals[i] < doc->node_count.
+ *   ensures:    appends KIRA_PLIST_TYPE_DICT node referencing key/value pairs.
+ *   terminates: O(count) amortized.
+ *   effects:    mutates *doc and *idx_out.
+ */
+int kira_plist_doc_add_dict(kira_plist_doc_t *doc, const uint32_t *keys,
+                            const uint32_t *vals, uint32_t count, uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL ||
+        ((keys == NULL || vals == NULL) && count > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (count > UINT32_MAX / 2u) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (keys[i] >= doc->node_count || vals[i] >= doc->node_count) {
+            return KIRA_PLIST_ERR_INVAL;
+        }
+    }
+    uint32_t rstart = 0u;
+    int rc = doc_alloc_refs(doc, count * 2u, &rstart);
+    if (rc != KIRA_PLIST_OK) return rc;
+    for (uint32_t i = 0u; i < count; i++) {
+        doc->refs[rstart + i * 2u] = keys[i];
+        doc->refs[rstart + i * 2u + 1u] = vals[i];
+    }
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_DICT;
+    doc->nodes[idx].u.container.ref_start = rstart;
+    doc->nodes[idx].u.container.count = count;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_get
+ *   requires:   none.
+ *   ensures:    returns &doc->nodes[idx] iff doc != NULL && idx < doc->node_count; else NULL.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+const kira_plist_node_t *kira_plist_doc_get(const kira_plist_doc_t *doc, uint32_t idx) {
+    if (doc == NULL || doc->nodes == NULL || idx >= doc->node_count) {
+        return NULL;
+    }
+    return &doc->nodes[idx];
+}
+
+/*
+ * Contract: kira_plist_doc_get_string
+ *   requires:   none.
+ *   ensures:    returns NUL-terminated string pointer iff idx is KIRA_PLIST_TYPE_STRING
+ *               within blob bounds; else NULL.
+ *   terminates: O(1).
+ *   effects:    writes *len_out if non-NULL.
+ */
+const char *kira_plist_doc_get_string(const kira_plist_doc_t *doc, uint32_t idx,
+                                      size_t *len_out) {
+    const kira_plist_node_t *n = kira_plist_doc_get(doc, idx);
+    if (n == NULL || n->type != KIRA_PLIST_TYPE_STRING || doc->blob == NULL) {
+        return NULL;
+    }
+    uint32_t off = n->u.bytes.offset;
+    uint32_t len = n->u.bytes.length;
+    if (off > doc->blob_size || len >= doc->blob_size - off) {
+        return NULL;
+    }
+    if (len_out != NULL) {
+        *len_out = (size_t)len;
+    }
+    return (const char *)(doc->blob + off);
+}
+
+/*
+ * Contract: kira_plist_doc_get_data
+ *   requires:   none.
+ *   ensures:    returns byte pointer iff idx is KIRA_PLIST_TYPE_DATA within blob bounds.
+ *   terminates: O(1).
+ *   effects:    writes *len_out if non-NULL.
+ */
+const uint8_t *kira_plist_doc_get_data(const kira_plist_doc_t *doc, uint32_t idx,
+                                       size_t *len_out) {
+    const kira_plist_node_t *n = kira_plist_doc_get(doc, idx);
+    if (n == NULL || n->type != KIRA_PLIST_TYPE_DATA) {
+        return NULL;
+    }
+    uint32_t off = n->u.bytes.offset;
+    uint32_t len = n->u.bytes.length;
+    if (off > doc->blob_size || len > doc->blob_size - off) {
+        return NULL;
+    }
+    if (len_out != NULL) {
+        *len_out = (size_t)len;
+    }
+    if (len == 0u) {
+        return (const uint8_t *)"";
+    }
+    return doc->blob + off;
+}
+
+/*
+ * Contract: kira_plist_doc_dict_find
+ *   requires:   doc != NULL, key != NULL, val_idx_out != NULL.
+ *   ensures:    finds matching key in DICT dict_idx and writes *val_idx_out.
+ *   terminates: O(dict->u.container.count).
+ *   effects:    writes *val_idx_out on KIRA_PLIST_OK.
+ */
+int kira_plist_doc_dict_find(const kira_plist_doc_t *doc, uint32_t dict_idx,
+                             const char *key, uint32_t *val_idx_out) {
+    if (doc == NULL || key == NULL || val_idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    const kira_plist_node_t *d = kira_plist_doc_get(doc, dict_idx);
+    if (d == NULL || d->type != KIRA_PLIST_TYPE_DICT) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    uint32_t cnt = d->u.container.count;
+    uint32_t rstart = d->u.container.ref_start;
+    if (cnt > (doc->ref_count - rstart) / 2u || rstart > doc->ref_count) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t klen = strlen(key);
+    for (uint32_t i = 0u; i < cnt; i++) {
+        uint32_t k_idx = doc->refs[rstart + i * 2u];
+        size_t slen = 0u;
+        const char *ks = kira_plist_doc_get_string(doc, k_idx, &slen);
+        if (ks != NULL && slen == klen && memcmp(ks, key, klen) == 0) {
+            *val_idx_out = doc->refs[rstart + i * 2u + 1u];
+            return KIRA_PLIST_OK;
+        }
+    }
+    return KIRA_PLIST_ERR_INVAL;
+}
+
+/* ---------------- General bplist00 DOM Decoder ---------------- */
+
+/*
+ * Contract: bplist_decode_int_val
+ *   requires:   p != NULL, nbytes in {1, 2, 4, 8, 16}, ival_out != NULL,
+ *               uval_out != NULL, is_unsigned_out != NULL.
+ *   ensures:    decodes bplist00 big-endian integer safely without signed-shift UB.
+ *   terminates: O(nbytes).
+ *   effects:    writes *ival_out, *uval_out, *is_unsigned_out.
+ */
+static int bplist_decode_int_val(const uint8_t *p, uint64_t nbytes,
+                                 int64_t *ival_out, uint64_t *uval_out,
+                                 bool *is_unsigned_out) {
+    if (p == NULL || ival_out == NULL || uval_out == NULL || is_unsigned_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    *is_unsigned_out = false;
+    if (nbytes == 1u || nbytes == 2u || nbytes == 4u) {
+        uint64_t u = read_be_uint(p, (size_t)nbytes);
+        *ival_out = (int64_t)u;
+        *uval_out = u;
+        return KIRA_PLIST_OK;
+    }
+    if (nbytes == 8u) {
+        uint64_t u = read_be_uint(p, 8u);
+        *uval_out = u;
+        if (u <= (uint64_t)INT64_MAX) {
+            *ival_out = (int64_t)u;
+        } else {
+            *ival_out = -(int64_t)(~u) - 1;
+        }
+        return KIRA_PLIST_OK;
+    }
+    if (nbytes == 16u) {
+        uint64_t hi = read_be_uint(p, 8u);
+        uint64_t lo = read_be_uint(p + 8u, 8u);
+        if (hi == 0u) {
+            *uval_out = lo;
+            if (lo > (uint64_t)INT64_MAX) {
+                *is_unsigned_out = true;
+                *ival_out = 0;
+            } else {
+                *ival_out = (int64_t)lo;
+            }
+            return KIRA_PLIST_OK;
+        }
+        if (hi == UINT64_MAX && (lo & (UINT64_C(1) << 63)) != 0u) {
+            *uval_out = lo;
+            *ival_out = -(int64_t)(~lo) - 1;
+            return KIRA_PLIST_OK;
+        }
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    return KIRA_PLIST_ERR_FORMAT;
+}
+
+/*
+ * Contract: bplist_decode_real_val
+ *   requires:   p != NULL, nbytes in {4, 8}, val_out != NULL.
+ *   ensures:    decodes big-endian IEEE-754 float/double into *val_out without aliasing UB.
+ *   terminates: O(1).
+ *   effects:    writes *val_out.
+ */
+static int bplist_decode_real_val(const uint8_t *p, uint64_t nbytes, double *val_out) {
+    if (p == NULL || val_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (nbytes == 4u) {
+        uint32_t raw = (uint32_t)read_be_uint(p, 4u);
+        float f = 0.0f;
+        memcpy(&f, &raw, sizeof(f));
+        *val_out = (double)f;
+        return KIRA_PLIST_OK;
+    }
+    if (nbytes == 8u) {
+        uint64_t raw = read_be_uint(p, 8u);
+        double d = 0.0;
+        memcpy(&d, &raw, sizeof(d));
+        *val_out = d;
+        return KIRA_PLIST_OK;
+    }
+    return KIRA_PLIST_ERR_FORMAT;
+}
+
+/*
+ * Contract: doc_bplist_decode_utf16_str
+ *   requires:   doc != NULL, p != NULL or unit_count == 0, idx_out != NULL.
+ *   ensures:    converts validated NUL-free UTF-16BE units into UTF-8 blob and appends
+ *               KIRA_PLIST_TYPE_STRING node to *doc.
+ *   terminates: O(unit_count).
+ *   effects:    mutates *doc and *idx_out.
+ */
+static int doc_bplist_decode_utf16_str(kira_plist_doc_t *doc, const uint8_t *p,
+                                       uint64_t unit_count, uint32_t *idx_out) {
+    if (doc == NULL || idx_out == NULL || (p == NULL && unit_count > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (unit_count > (KIRA_PLIST_MAX_BYTES - 1u) / 3u) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t max_utf8 = (size_t)unit_count * 3u;
+    uint32_t off = 0u;
+    int rc = doc_alloc_blob(doc, max_utf8 + 1u, &off);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    size_t out_i = 0u;
+    for (uint64_t i = 0u; i < unit_count; i++) {
+        uint16_t ch = (uint16_t)read_be_uint(p + i * 2u, 2u);
+        uint32_t cp = (uint32_t)ch;
+        if (ch >= 0xD800u && ch <= 0xDBFFu) {
+            uint16_t lo_s = (uint16_t)read_be_uint(p + (i + 1u) * 2u, 2u);
+            cp = 0x10000u + ((((uint32_t)ch - 0xD800u) << 10) | ((uint32_t)lo_s - 0xDC00u));
+            i++;
+        }
+        uint8_t enc[4];
+        size_t elen = 0u;
+        utf8_encode_cp(cp, enc, &elen);
+        memcpy(doc->blob + off + out_i, enc, elen);
+        out_i += elen;
+    }
+    doc->blob[off + out_i] = '\0';
+    /* Reclaim unused UTF-8 over-reservation tail */
+    doc->blob_size = off + (uint32_t)out_i + 1u;
+
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_STRING;
+    doc->nodes[idx].u.bytes.offset = off;
+    doc->nodes[idx].u.bytes.length = (uint32_t)out_i;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_bplist_decode_obj
+ *   requires:   buf != NULL, tr != NULL, doc != NULL, obj_map != NULL, idx_out != NULL,
+ *               graph already validated acyclic with depth <= KIRA_PLIST_MAX_DEPTH.
+ *   ensures:    decodes bplist00 object obj_idx (with O(1) DAG memoization via obj_map)
+ *               into *doc and writes node index to *idx_out.
+ *   terminates: O(V + E).
+ *   effects:    mutates *doc, obj_map, and *idx_out.
+ */
+static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
+                                 kira_plist_doc_t *doc, uint32_t *obj_map,
+                                 uint64_t obj_idx, uint32_t depth, uint32_t *idx_out) {
+    if (buf == NULL || tr == NULL || doc == NULL || obj_map == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (obj_idx >= tr->num_objects) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (obj_map[obj_idx] != UINT32_MAX) {
+        *idx_out = obj_map[obj_idx];
+        return KIRA_PLIST_OK;
+    }
+
+    uint64_t off = 0u;
+    int rc = bplist_get_offset(buf, tr, obj_idx, &off);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    uint64_t limit = tr->offset_table_offset;
+    uint8_t marker = buf[off];
+    uint8_t hi = (uint8_t)(marker & 0xF0u);
+    uint8_t lo = (uint8_t)(marker & 0x0Fu);
+    uint64_t pos = off + 1u;
+    uint32_t node_idx = UINT32_MAX;
+
+    switch (hi) {
+        case 0x00u:
+            if (lo == 0x00u || lo == 0x0Fu) {
+                rc = kira_plist_doc_add_null(doc, &node_idx);
+            } else if (lo == 0x08u) {
+                rc = kira_plist_doc_add_bool(doc, false, &node_idx);
+            } else if (lo == 0x09u) {
+                rc = kira_plist_doc_add_bool(doc, true, &node_idx);
+            } else {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            break;
+        case 0x10u: {
+            uint64_t nbytes = (uint64_t)1u << lo;
+            int64_t iv = 0;
+            uint64_t uv = 0;
+            bool is_u = false;
+            rc = bplist_decode_int_val(buf + pos, nbytes, &iv, &uv, &is_u);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = is_u ? kira_plist_doc_add_uint(doc, uv, &node_idx)
+                      : kira_plist_doc_add_int(doc, iv, &node_idx);
+            break;
+        }
+        case 0x20u: {
+            uint64_t nbytes = (uint64_t)1u << lo;
+            double rv = 0.0;
+            rc = bplist_decode_real_val(buf + pos, nbytes, &rv);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = kira_plist_doc_add_real(doc, rv, &node_idx);
+            break;
+        }
+        case 0x30u: {
+            double dv = 0.0;
+            rc = bplist_decode_real_val(buf + pos, 8u, &dv);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = kira_plist_doc_add_date(doc, dv, &node_idx);
+            break;
+        }
+        case 0x40u: {
+            uint64_t count = 0u, start = 0u;
+            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = kira_plist_doc_add_data(doc, buf + start, (size_t)count, &node_idx);
+            break;
+        }
+        case 0x50u: {
+            uint64_t count = 0u, start = 0u;
+            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = kira_plist_doc_add_string(doc, (const char *)(buf + start),
+                                           (size_t)count, &node_idx);
+            break;
+        }
+        case 0x60u: {
+            uint64_t count = 0u, start = 0u;
+            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = doc_bplist_decode_utf16_str(doc, buf + start, count, &node_idx);
+            break;
+        }
+        case 0x80u: {
+            uint64_t nbytes = (uint64_t)lo + 1u;
+            uint64_t uid = 0u;
+            if (nbytes <= 8u) {
+                uid = read_be_uint(buf + pos, (size_t)nbytes);
+            } else {
+                uint64_t lead = read_be_uint(buf + pos, (size_t)(nbytes - 8u));
+                if (lead != 0u) return KIRA_PLIST_ERR_OVERFLOW;
+                uid = read_be_uint(buf + pos + (nbytes - 8u), 8u);
+            }
+            rc = kira_plist_doc_add_uid(doc, uid, &node_idx);
+            break;
+        }
+        case 0xA0u:
+        case 0xC0u: {
+            uint64_t count = 0u, start = 0u;
+            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+            if (rc != KIRA_PLIST_OK) return rc;
+            uint64_t ref_sz = (uint64_t)tr->object_ref_size;
+            if (count > tr->num_objects) return KIRA_PLIST_ERR_OVERFLOW;
+            uint32_t rstart = 0u;
+            rc = doc_alloc_refs(doc, (uint32_t)count, &rstart);
+            if (rc != KIRA_PLIST_OK) return rc;
+            for (uint64_t i = 0u; i < count; i++) {
+                uint64_t cref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
+                uint32_t c_idx = 0u;
+                rc = doc_bplist_decode_obj(buf, tr, doc, obj_map, cref, depth + 1u, &c_idx);
+                if (rc != KIRA_PLIST_OK) return rc;
+                doc->refs[rstart + (uint32_t)i] = c_idx;
+            }
+            rc = doc_alloc_node(doc, &node_idx);
+            if (rc != KIRA_PLIST_OK) return rc;
+            doc->nodes[node_idx].type = (hi == 0xC0u) ? KIRA_PLIST_TYPE_SET : KIRA_PLIST_TYPE_ARRAY;
+            doc->nodes[node_idx].u.container.ref_start = rstart;
+            doc->nodes[node_idx].u.container.count = (uint32_t)count;
+            break;
+        }
+        case 0xD0u: {
+            uint64_t count = 0u, start = 0u;
+            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+            if (rc != KIRA_PLIST_OK) return rc;
+            uint64_t ref_sz = (uint64_t)tr->object_ref_size;
+            if (count > tr->num_objects || count > UINT32_MAX / 2u) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            uint64_t vals_start = start + count * ref_sz;
+            uint32_t rstart = 0u;
+            rc = doc_alloc_refs(doc, (uint32_t)count * 2u, &rstart);
+            if (rc != KIRA_PLIST_OK) return rc;
+            for (uint64_t i = 0u; i < count; i++) {
+                uint64_t kref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
+                uint64_t vref = read_be_uint(buf + vals_start + i * ref_sz, tr->object_ref_size);
+                uint32_t k_idx = 0u, v_idx = 0u;
+                rc = doc_bplist_decode_obj(buf, tr, doc, obj_map, kref, depth + 1u, &k_idx);
+                if (rc != KIRA_PLIST_OK) return rc;
+                rc = doc_bplist_decode_obj(buf, tr, doc, obj_map, vref, depth + 1u, &v_idx);
+                if (rc != KIRA_PLIST_OK) return rc;
+                doc->refs[rstart + (uint32_t)i * 2u] = k_idx;
+                doc->refs[rstart + (uint32_t)i * 2u + 1u] = v_idx;
+            }
+            rc = doc_alloc_node(doc, &node_idx);
+            if (rc != KIRA_PLIST_OK) return rc;
+            doc->nodes[node_idx].type = KIRA_PLIST_TYPE_DICT;
+            doc->nodes[node_idx].u.container.ref_start = rstart;
+            doc->nodes[node_idx].u.container.count = (uint32_t)count;
+            break;
+        }
+        default:
+            return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    if (rc != KIRA_PLIST_OK) return rc;
+    obj_map[obj_idx] = node_idx;
+    *idx_out = node_idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_parse_bplist
+ *   requires:   buf != NULL, doc != NULL, len > 0.
+ *   ensures:    validates bplist00 and decodes full object graph into *doc.
+ *   terminates: O(V + E).
+ *   effects:    mutates *doc; uses 2 MiB MADV_HUGEPAGE arena for large object maps.
+ */
+static int doc_parse_bplist(const uint8_t *buf, size_t len, kira_plist_doc_t *doc) {
+    if (buf == NULL || doc == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    bplist_trailer_t tr;
+    int rc = bplist_parse_header_and_validate(buf, len, &tr);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    uint32_t small_map[256];
+    kira_huge_buf_t map_arena = { NULL, 0u, false };
+    uint32_t *obj_map = small_map;
+    if (tr.num_objects > 256u) {
+        size_t map_bytes = (size_t)tr.num_objects * sizeof(uint32_t);
+        size_t alloc_bytes = (map_bytes < KIRA_HUGEPAGE_SIZE && len >= KIRA_HUGEPAGE_SIZE)
+                             ? KIRA_HUGEPAGE_SIZE : map_bytes;
+        if (!kira_huge_alloc(alloc_bytes, false, &map_arena) || map_arena.ptr == NULL) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        obj_map = (uint32_t *)map_arena.ptr;
+    }
+    for (uint64_t i = 0u; i < tr.num_objects; i++) {
+        obj_map[i] = UINT32_MAX;
+    }
+
+    uint32_t root_idx = UINT32_MAX;
+    rc = doc_bplist_decode_obj(buf, &tr, doc, obj_map, tr.top_object, 1u, &root_idx);
+    if (map_arena.ptr != NULL) {
+        kira_huge_free(&map_arena);
+    }
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->root_idx = root_idx;
+    doc->is_binary = true;
+    return KIRA_PLIST_OK;
+}
+
+/* ---------------- General XML DOM Decoder ---------------- */
+
+/*
+ * Contract: doc_xml_read_string_node
+ *   requires:   c != NULL, c->p != NULL, tag_name != NULL, doc != NULL, idx_out != NULL.
+ *   ensures:    decodes arbitrary-length UTF-8 XML text (with 5 standard entities) until
+ *               </tag_name> into doc->blob_arena and appends KIRA_PLIST_TYPE_STRING node.
+ *   terminates: O(c->len - c->pos).
+ *   effects:    advances c->pos; mutates *doc and *idx_out.
+ */
+static int doc_xml_read_string_node(xml_cursor_t *c, const char *tag_name,
+                                    kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (c == NULL || c->p == NULL || tag_name == NULL || doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint32_t start_off = doc->blob_size;
+    while (c->pos < c->len && c->p[c->pos] != '<') {
+        size_t slen = 0u;
+        int rc = utf8_validate_step((const uint8_t *)(c->p + c->pos),
+                                    c->len - c->pos, &slen);
+        if (rc != KIRA_PLIST_OK) return rc;
+        if (slen > 1u) {
+            uint32_t woff = 0u;
+            rc = doc_alloc_blob(doc, slen, &woff);
+            if (rc != KIRA_PLIST_OK) return rc;
+            memcpy(doc->blob + woff, c->p + c->pos, slen);
+            c->pos += slen;
+            continue;
+        }
+        char ch = c->p[c->pos++];
+        if (is_illegal_xml_ctrl(ch)) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        if (ch == '&') {
+            if (4u <= c->len - c->pos && memcmp(c->p + c->pos, "amp;", 4u) == 0) {
+                ch = '&'; c->pos += 4u;
+            } else if (3u <= c->len - c->pos && memcmp(c->p + c->pos, "lt;", 3u) == 0) {
+                ch = '<'; c->pos += 3u;
+            } else if (3u <= c->len - c->pos && memcmp(c->p + c->pos, "gt;", 3u) == 0) {
+                ch = '>'; c->pos += 3u;
+            } else if (5u <= c->len - c->pos && memcmp(c->p + c->pos, "quot;", 5u) == 0) {
+                ch = '"'; c->pos += 5u;
+            } else if (5u <= c->len - c->pos && memcmp(c->p + c->pos, "apos;", 5u) == 0) {
+                ch = '\''; c->pos += 5u;
+            } else {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+        }
+        uint32_t woff = 0u;
+        rc = doc_alloc_blob(doc, 1u, &woff);
+        if (rc != KIRA_PLIST_OK) return rc;
+        doc->blob[woff] = (uint8_t)ch;
+    }
+    uint32_t str_len = doc->blob_size - start_off;
+    uint32_t nul_off = 0u;
+    int rc = doc_alloc_blob(doc, 1u, &nul_off);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->blob[nul_off] = '\0';
+
+    char close_name[32];
+    bool is_close = false, is_self = false;
+    rc = xml_read_tag(c, close_name, sizeof(close_name), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (!is_close || is_self || strcmp(close_name, tag_name) != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_STRING;
+    doc->nodes[idx].u.bytes.offset = start_off;
+    doc->nodes[idx].u.bytes.length = str_len;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_xml_read_data_node
+ *   requires:   c != NULL, c->p != NULL, doc != NULL, idx_out != NULL.
+ *   ensures:    decodes Base64 <data>...</data> directly into doc->blob_arena and
+ *               appends KIRA_PLIST_TYPE_DATA node.
+ *   terminates: O(c->len - c->pos).
+ *   effects:    advances c->pos; mutates *doc and *idx_out.
+ */
+static int doc_xml_read_data_node(xml_cursor_t *c, kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (c == NULL || c->p == NULL || doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint32_t start_off = doc->blob_size;
+    int q[4] = { 0, 0, 0, 0 };
+    uint32_t q_len = 0u;
+    bool seen_pad = false;
+
+    while (c->pos < c->len && c->p[c->pos] != '<') {
+        unsigned char uc = (unsigned char)c->p[c->pos++];
+        if (is_ws((char)uc)) {
+            continue;
+        }
+        int v = b64_val(uc);
+        if (v < 0) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        if (v == 64) {
+            seen_pad = true;
+        } else if (seen_pad) {
+            return KIRA_PLIST_ERR_FORMAT;
+        }
+        q[q_len++] = v;
+        if (q_len == 4u) {
+            if (q[0] == 64 || q[1] == 64) {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            if (q[2] == 64 && q[3] != 64) {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            uint8_t out3[3];
+            size_t emit = 1u;
+            out3[0] = (uint8_t)((q[0] << 2) | (q[1] >> 4));
+            if (q[2] != 64) {
+                out3[1] = (uint8_t)(((q[1] & 0x0F) << 4) | (q[2] >> 2));
+                emit = 2u;
+                if (q[3] != 64) {
+                    out3[2] = (uint8_t)(((q[2] & 0x03) << 6) | q[3]);
+                    emit = 3u;
+                }
+            }
+            uint32_t woff = 0u;
+            int rc = doc_alloc_blob(doc, emit, &woff);
+            if (rc != KIRA_PLIST_OK) return rc;
+            memcpy(doc->blob + woff, out3, emit);
+            q_len = 0u;
+        }
+    }
+    if (q_len != 0u) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    char close_name[32];
+    bool is_close = false, is_self = false;
+    int rc = xml_read_tag(c, close_name, sizeof(close_name), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (!is_close || is_self || strcmp(close_name, "data") != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    uint32_t idx = 0u;
+    rc = doc_alloc_node(doc, &idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+    doc->nodes[idx].type = KIRA_PLIST_TYPE_DATA;
+    doc->nodes[idx].u.bytes.offset = start_off;
+    doc->nodes[idx].u.bytes.length = doc->blob_size - start_off;
+    *idx_out = idx;
+    return KIRA_PLIST_OK;
+}
+
+typedef struct {
+    uint32_t        small[64];
+    uint32_t       *items;
+    uint32_t        count;
+    uint32_t        cap;
+    kira_huge_buf_t arena;
+} doc_ref_vec_t;
+
+/*
+ * Contract: doc_ref_vec_push
+ *   requires:   v != NULL.
+ *   ensures:    appends val to v, spilling from 64-entry stack buffer to
+ *               2 MiB MADV_HUGEPAGE arena when needed.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *v.
+ */
+static int doc_ref_vec_push(doc_ref_vec_t *v, uint32_t val) {
+    if (v == NULL) return KIRA_PLIST_ERR_INVAL;
+    if (v->items == NULL) {
+        v->items = v->small;
+        v->cap = 64u;
+    }
+    if (v->count >= KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (v->count == v->cap) {
+        uint32_t new_cap = (v->cap > KIRA_PLIST_MAX_OBJS / 2u)
+                           ? KIRA_PLIST_MAX_OBJS : (v->cap * 2u);
+        size_t bytes = (size_t)new_cap * sizeof(uint32_t);
+        kira_huge_buf_t next = { NULL, 0u, false };
+        if (!kira_huge_alloc(bytes, false, &next) || next.ptr == NULL) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        memcpy(next.ptr, v->items, (size_t)v->count * sizeof(uint32_t));
+        if (v->arena.ptr != NULL) {
+            kira_huge_free(&v->arena);
+        }
+        v->arena = next;
+        v->items = (uint32_t *)next.ptr;
+        v->cap = new_cap;
+    }
+    v->items[v->count++] = val;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_ref_vec_free
+ *   requires:   v may be NULL (no-op).
+ *   ensures:    releases any spilled arena owned by *v.
+ *   terminates: O(1).
+ *   effects:    frees v->arena if allocated.
+ */
+static void doc_ref_vec_free(doc_ref_vec_t *v) {
+    if (v == NULL) return;
+    if (v->arena.ptr != NULL) {
+        kira_huge_free(&v->arena);
+    }
+    v->items = NULL;
+    v->count = 0u;
+    v->cap = 0u;
+}
+
+static int doc_xml_parse_value_from_tag(xml_cursor_t *c, uint32_t depth,
+                                        const char *tag, bool is_self,
+                                        kira_plist_doc_t *doc, uint32_t *idx_out);
+
+/*
+ * Contract: doc_xml_parse_dict
+ *   requires:   c != NULL, doc != NULL, idx_out != NULL, depth >= 1.
+ *   ensures:    parses XML <dict>...</dict> up to KIRA_PLIST_MAX_DEPTH and appends
+ *               KIRA_PLIST_TYPE_DICT node to *doc.
+ *   terminates: bounded by c->len - c->pos, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    advances c->pos, c->node_count; mutates *doc and *idx_out.
+ */
+static int doc_xml_parse_dict(xml_cursor_t *c, uint32_t depth,
+                              kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (c == NULL || doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    doc_ref_vec_t keys;
+    doc_ref_vec_t vals;
+    memset(&keys, 0, sizeof(keys));
+    memset(&vals, 0, sizeof(vals));
+
+    char tag[32];
+    int rc = KIRA_PLIST_OK;
+    for (;;) {
+        bool is_close = false, is_self = false;
+        rc = xml_read_tag(c, tag, sizeof(tag), &is_close, &is_self);
+        if (rc != KIRA_PLIST_OK) break;
+        if (is_close) {
+            if (strcmp(tag, "dict") != 0) rc = KIRA_PLIST_ERR_FORMAT;
+            break;
+        }
+        if (strcmp(tag, "key") != 0 || is_self) {
+            rc = KIRA_PLIST_ERR_FORMAT;
+            break;
+        }
+        if (c->node_count >= KIRA_PLIST_MAX_OBJS) {
+            rc = KIRA_PLIST_ERR_OVERFLOW;
+            break;
+        }
+        c->node_count++;
+
+        uint32_t k_idx = 0u, v_idx = 0u;
+        rc = doc_xml_read_string_node(c, "key", doc, &k_idx);
+        if (rc != KIRA_PLIST_OK) break;
+
+        bool v_close = false, v_self = false;
+        rc = xml_read_tag(c, tag, sizeof(tag), &v_close, &v_self);
+        if (rc != KIRA_PLIST_OK) break;
+        if (v_close) {
+            rc = KIRA_PLIST_ERR_FORMAT;
+            break;
+        }
+        rc = doc_xml_parse_value_from_tag(c, depth + 1u, tag, v_self, doc, &v_idx);
+        if (rc != KIRA_PLIST_OK) break;
+
+        rc = doc_ref_vec_push(&keys, k_idx);
+        if (rc != KIRA_PLIST_OK) break;
+        rc = doc_ref_vec_push(&vals, v_idx);
+        if (rc != KIRA_PLIST_OK) break;
+    }
+
+    if (rc == KIRA_PLIST_OK) {
+        rc = kira_plist_doc_add_dict(doc, keys.items, vals.items, keys.count, idx_out);
+    }
+    doc_ref_vec_free(&keys);
+    doc_ref_vec_free(&vals);
+    return rc;
+}
+
+/*
+ * Contract: doc_xml_parse_array
+ *   requires:   c != NULL, doc != NULL, idx_out != NULL, depth >= 1.
+ *   ensures:    parses XML <array>...</array> up to KIRA_PLIST_MAX_DEPTH and appends
+ *               KIRA_PLIST_TYPE_ARRAY node to *doc.
+ *   terminates: bounded by c->len - c->pos, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    advances c->pos, c->node_count; mutates *doc and *idx_out.
+ */
+static int doc_xml_parse_array(xml_cursor_t *c, uint32_t depth,
+                               kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (c == NULL || doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    doc_ref_vec_t elems;
+    memset(&elems, 0, sizeof(elems));
+
+    char tag[32];
+    int rc = KIRA_PLIST_OK;
+    for (;;) {
+        bool is_close = false, is_self = false;
+        rc = xml_read_tag(c, tag, sizeof(tag), &is_close, &is_self);
+        if (rc != KIRA_PLIST_OK) break;
+        if (is_close) {
+            if (strcmp(tag, "array") != 0) rc = KIRA_PLIST_ERR_FORMAT;
+            break;
+        }
+        uint32_t e_idx = 0u;
+        rc = doc_xml_parse_value_from_tag(c, depth + 1u, tag, is_self, doc, &e_idx);
+        if (rc != KIRA_PLIST_OK) break;
+        rc = doc_ref_vec_push(&elems, e_idx);
+        if (rc != KIRA_PLIST_OK) break;
+    }
+
+    if (rc == KIRA_PLIST_OK) {
+        rc = kira_plist_doc_add_array(doc, elems.items, elems.count, idx_out);
+    }
+    doc_ref_vec_free(&elems);
+    return rc;
+}
+
+/*
+ * Contract: doc_xml_parse_value_from_tag
+ *   requires:   c != NULL, tag != NULL, doc != NULL, idx_out != NULL.
+ *   ensures:    parses XML plist value element matching tag into *doc and writes node index.
+ *   terminates: bounded by c->len - c->pos, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    advances c->pos, c->node_count; mutates *doc and *idx_out.
+ */
+static int doc_xml_parse_value_from_tag(xml_cursor_t *c, uint32_t depth,
+                                        const char *tag, bool is_self,
+                                        kira_plist_doc_t *doc, uint32_t *idx_out) {
+    if (c == NULL || tag == NULL || doc == NULL || idx_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (c->node_count >= KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    c->node_count++;
+
+    if (strcmp(tag, "string") == 0) {
+        if (is_self) {
+            return kira_plist_doc_add_string(doc, "", 0u, idx_out);
+        }
+        return doc_xml_read_string_node(c, "string", doc, idx_out);
+    }
+    if (strcmp(tag, "true") == 0 || strcmp(tag, "false") == 0) {
+        if (!is_self) {
+            if (c->pos < c->len && c->p[c->pos] != '<') {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            int rc = xml_read_text_until_close(c, tag, NULL, 0u);
+            if (rc != KIRA_PLIST_OK) return rc;
+        }
+        return kira_plist_doc_add_bool(doc, (strcmp(tag, "true") == 0), idx_out);
+    }
+    if (strcmp(tag, "integer") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "integer", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        int64_t iv = 0;
+        uint64_t uv = 0;
+        bool is_u = false;
+        rc = xml_parse_int_str(sbuf, strlen(sbuf), &iv, &uv, &is_u);
+        if (rc != KIRA_PLIST_OK) return rc;
+        return is_u ? kira_plist_doc_add_uint(doc, uv, idx_out)
+                    : kira_plist_doc_add_int(doc, iv, idx_out);
+    }
+    if (strcmp(tag, "real") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "real", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        double rv = 0.0;
+        rc = xml_parse_real_str(sbuf, strlen(sbuf), &rv);
+        if (rc != KIRA_PLIST_OK) return rc;
+        return kira_plist_doc_add_real(doc, rv, idx_out);
+    }
+    if (strcmp(tag, "date") == 0) {
+        if (is_self) return KIRA_PLIST_ERR_FORMAT;
+        char sbuf[128];
+        int rc = xml_read_text_until_close_impl(c, "date", sbuf, sizeof(sbuf), true);
+        if (rc != KIRA_PLIST_OK) return rc;
+        double dv = 0.0;
+        rc = xml_parse_date_str(sbuf, strlen(sbuf), &dv);
+        if (rc != KIRA_PLIST_OK) return rc;
+        return kira_plist_doc_add_date(doc, dv, idx_out);
+    }
+    if (strcmp(tag, "data") == 0) {
+        if (is_self) {
+            return kira_plist_doc_add_data(doc, NULL, 0u, idx_out);
+        }
+        return doc_xml_read_data_node(c, doc, idx_out);
+    }
+    if (strcmp(tag, "dict") == 0) {
+        if (is_self) {
+            return kira_plist_doc_add_dict(doc, NULL, NULL, 0u, idx_out);
+        }
+        return doc_xml_parse_dict(c, depth, doc, idx_out);
+    }
+    if (strcmp(tag, "array") == 0) {
+        if (is_self) {
+            return kira_plist_doc_add_array(doc, NULL, 0u, idx_out);
+        }
+        return doc_xml_parse_array(c, depth, doc, idx_out);
+    }
+    return KIRA_PLIST_ERR_FORMAT;
+}
+
+/*
+ * Contract: doc_parse_xml
+ *   requires:   buf != NULL, doc != NULL, len > 0.
+ *   ensures:    parses XML 1.0 plist root value into *doc with is_binary = false.
+ *   terminates: bounded by len, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    mutates *doc.
+ */
+static int doc_parse_xml(const uint8_t *buf, size_t len, kira_plist_doc_t *doc) {
+    if (buf == NULL || doc == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    xml_cursor_t c = { (const char *)buf, len, 0u, 0u };
+    char tag[32];
+    bool is_close = false, is_self = false;
+
+    int rc = xml_read_tag(&c, tag, sizeof(tag), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (is_close || is_self || strcmp(tag, "plist") != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    rc = xml_read_tag(&c, tag, sizeof(tag), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (is_close) return KIRA_PLIST_ERR_FORMAT;
+
+    uint32_t root_idx = UINT32_MAX;
+    rc = doc_xml_parse_value_from_tag(&c, 1u, tag, is_self, doc, &root_idx);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    rc = xml_read_tag(&c, tag, sizeof(tag), &is_close, &is_self);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (!is_close || is_self || strcmp(tag, "plist") != 0) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    rc = xml_skip_ignored(&c);
+    if (rc != KIRA_PLIST_OK) return rc;
+    if (c.pos != c.len) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    doc->root_idx = root_idx;
+    doc->is_binary = false;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_doc_parse
+ *   requires:   buf != NULL, doc != NULL, 0 < len <= KIRA_PLIST_MAX_BYTES.
+ *   ensures:    parses XML or bplist00 plist into *doc; resets *doc on error.
+ *   terminates: bounded by len, KIRA_PLIST_MAX_OBJS, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    allocates/populates *doc arenas; releases on error.
+ */
+int kira_plist_doc_parse(const uint8_t *buf, size_t len, kira_plist_doc_t *doc) {
+    if (buf == NULL || doc == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    kira_plist_doc_init(doc);
+    if (len == 0u) {
+        return KIRA_PLIST_ERR_TRUNCATED;
+    }
+    if (len > KIRA_PLIST_MAX_BYTES) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    int rc;
+    if (len >= 8u && memcmp(buf, "bplist00", 8u) == 0) {
+        rc = doc_parse_bplist(buf, len, doc);
+    } else {
+        rc = doc_parse_xml(buf, len, doc);
+    }
+    if (rc != KIRA_PLIST_OK) {
+        kira_plist_doc_free(doc);
+    }
+    return rc;
+}
+
+/* ---------------- DOM Validation & Serializers (bplist00 + XML) ---------------- */
+
+/*
+ * Contract: doc_validate_node_dfs
+ *   requires:   doc != NULL, vctx != NULL, vctx->state != NULL.
+ *   ensures:    validates acyclic reachability, bounds, and depth <= KIRA_PLIST_MAX_DEPTH
+ *               for node idx in *doc.
+ *   terminates: bounded by doc->node_count and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    updates vctx->state.
+ */
+static int doc_validate_node_dfs(const kira_plist_doc_t *doc, uint32_t idx,
+                                 uint32_t depth, bplist_val_ctx_t *vctx) {
+    if (doc == NULL || vctx == NULL || vctx->state == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (idx >= doc->node_count) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint8_t st = bplist_val_get_state(vctx, idx);
+    if (st == 1u) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (st == 2u) {
+        return KIRA_PLIST_OK;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+
+    bplist_val_set_state(vctx, idx, 1u);
+    const kira_plist_node_t *n = &doc->nodes[idx];
+
+    switch (n->type) {
+        case KIRA_PLIST_TYPE_NULL:
+        case KIRA_PLIST_TYPE_BOOL:
+        case KIRA_PLIST_TYPE_INT:
+        case KIRA_PLIST_TYPE_REAL:
+        case KIRA_PLIST_TYPE_DATE:
+        case KIRA_PLIST_TYPE_UID:
+            break;
+        case KIRA_PLIST_TYPE_DATA:
+            if (n->u.bytes.offset > doc->blob_size ||
+                n->u.bytes.length > doc->blob_size - n->u.bytes.offset) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            break;
+        case KIRA_PLIST_TYPE_STRING: {
+            if (n->u.bytes.offset > doc->blob_size ||
+                n->u.bytes.length >= doc->blob_size - n->u.bytes.offset) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            int rc = utf8_validate_buf(doc->blob + n->u.bytes.offset, n->u.bytes.length);
+            if (rc != KIRA_PLIST_OK) return rc;
+            break;
+        }
+        case KIRA_PLIST_TYPE_ARRAY:
+        case KIRA_PLIST_TYPE_SET: {
+            uint32_t rs = n->u.container.ref_start;
+            uint32_t cnt = n->u.container.count;
+            if (rs > doc->ref_count || cnt > doc->ref_count - rs) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            for (uint32_t i = 0u; i < cnt; i++) {
+                int rc = doc_validate_node_dfs(doc, doc->refs[rs + i], depth + 1u, vctx);
+                if (rc != KIRA_PLIST_OK) return rc;
+            }
+            break;
+        }
+        case KIRA_PLIST_TYPE_DICT: {
+            uint32_t rs = n->u.container.ref_start;
+            uint32_t cnt = n->u.container.count;
+            if (rs > doc->ref_count || cnt > (doc->ref_count - rs) / 2u) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            for (uint32_t i = 0u; i < cnt; i++) {
+                int rc = doc_validate_node_dfs(doc, doc->refs[rs + i * 2u], depth + 1u, vctx);
+                if (rc != KIRA_PLIST_OK) return rc;
+                rc = doc_validate_node_dfs(doc, doc->refs[rs + i * 2u + 1u], depth + 1u, vctx);
+                if (rc != KIRA_PLIST_OK) return rc;
+            }
+            break;
+        }
+        default:
+            return KIRA_PLIST_ERR_FORMAT;
+    }
+
+    bplist_val_set_state(vctx, idx, 2u);
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: doc_validate_dag
+ *   requires:   doc != NULL.
+ *   ensures:    validates doc->root_idx < doc->node_count and acyclic graph via
+ *               2 MiB MADV_HUGEPAGE arena for large docs.
+ *   terminates: O(V + E).
+ *   effects:    allocates/frees temporary validation arena.
+ */
+static int doc_validate_dag(const kira_plist_doc_t *doc) {
+    if (doc == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (doc->node_count == 0u || doc->node_count > KIRA_PLIST_MAX_OBJS ||
+        doc->root_idx >= doc->node_count || doc->nodes == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint8_t small_state[KIRA_PLIST_SMALL_STATE_BYTES];
+    bplist_val_ctx_t vctx;
+    int rc = bplist_val_ctx_init(&vctx, small_state, sizeof(small_state),
+                                 doc->node_count, (size_t)doc->blob_size);
+    if (rc != KIRA_PLIST_OK) return rc;
+    rc = doc_validate_node_dfs(doc, doc->root_idx, 1u, &vctx);
+    bplist_val_ctx_free(&vctx);
+    return rc;
+}
+
+typedef struct {
+    kira_huge_buf_t arena;
+    uint8_t        *buf;
+    size_t          len;
+    size_t          cap;
+} ser_buf_t;
+
+/*
+ * Contract: ser_ensure
+ *   requires:   s != NULL.
+ *   ensures:    ensures capacity >= s->len + extra (<= KIRA_PLIST_MAX_BYTES), using
+ *               2 MiB MADV_HUGEPAGE arenas via kira_huge_alloc for large buffers.
+ *   terminates: O(s->len).
+ *   effects:    may reallocate s->arena and update s->buf, s->cap.
+ */
+static int ser_ensure(ser_buf_t *s, size_t extra) {
+    if (s == NULL) return KIRA_PLIST_ERR_INVAL;
+    if (extra > KIRA_PLIST_MAX_BYTES || s->len > KIRA_PLIST_MAX_BYTES - extra) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t need = s->len + extra;
+    if (need <= s->cap) {
+        return KIRA_PLIST_OK;
+    }
+    size_t new_cap = (s->cap == 0u) ? 4096u : s->cap;
+    while (new_cap < need) {
+        if (new_cap > KIRA_PLIST_MAX_BYTES / 2u) {
+            new_cap = KIRA_PLIST_MAX_BYTES;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    kira_huge_buf_t next = { NULL, 0u, false };
+    if (!kira_huge_alloc(new_cap, false, &next) || next.ptr == NULL) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (s->buf != NULL && s->len > 0u) {
+        memcpy(next.ptr, s->buf, s->len);
+    }
+    if (s->arena.ptr != NULL) {
+        kira_huge_free(&s->arena);
+    }
+    s->arena = next;
+    s->buf = (uint8_t *)next.ptr;
+    s->cap = new_cap;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: ser_write_bytes
+ *   requires:   s != NULL, (data != NULL || len == 0).
+ *   ensures:    appends data[0..len-1] to *s.
+ *   terminates: O(len) amortized.
+ *   effects:    mutates *s.
+ */
+static int ser_write_bytes(ser_buf_t *s, const void *data, size_t len) {
+    if (s == NULL || (data == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (len == 0u) return KIRA_PLIST_OK;
+    int rc = ser_ensure(s, len);
+    if (rc != KIRA_PLIST_OK) return rc;
+    memcpy(s->buf + s->len, data, len);
+    s->len += len;
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: ser_write_be_uint
+ *   requires:   s != NULL, 1 <= nbytes <= 8.
+ *   ensures:    appends val in nbytes big-endian order to *s.
+ *   terminates: O(nbytes).
+ *   effects:    mutates *s.
+ */
+static int ser_write_be_uint(ser_buf_t *s, uint64_t val, size_t nbytes) {
+    if (s == NULL || nbytes == 0u || nbytes > 8u) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    uint8_t tmp[8];
+    for (size_t i = nbytes; i > 0u; i--) {
+        tmp[i - 1u] = (uint8_t)(val & 0xFFu);
+        val >>= 8;
+    }
+    return ser_write_bytes(s, tmp, nbytes);
+}
+
+/*
+ * Contract: ser_bplist_write_header_count
+ *   requires:   s != NULL, (hi & 0x0Fu) == 0.
+ *   ensures:    appends bplist00 marker (hi | lo) and extended integer count if count >= 15.
+ *   terminates: O(1).
+ *   effects:    mutates *s.
+ */
+static int ser_bplist_write_header_count(ser_buf_t *s, uint8_t hi, uint64_t count) {
+    if (s == NULL) return KIRA_PLIST_ERR_INVAL;
+    if (count < 15u) {
+        uint8_t m = (uint8_t)(hi | (uint8_t)count);
+        return ser_write_bytes(s, &m, 1u);
+    }
+    uint8_t m[2];
+    m[0] = (uint8_t)(hi | 0x0Fu);
+    if (count <= 0xFFu) {
+        m[1] = 0x10u;
+        int rc = ser_write_bytes(s, m, 2u);
+        return (rc != KIRA_PLIST_OK) ? rc : ser_write_be_uint(s, count, 1u);
+    }
+    if (count <= 0xFFFFu) {
+        m[1] = 0x11u;
+        int rc = ser_write_bytes(s, m, 2u);
+        return (rc != KIRA_PLIST_OK) ? rc : ser_write_be_uint(s, count, 2u);
+    }
+    if (count <= 0xFFFFFFFFu) {
+        m[1] = 0x12u;
+        int rc = ser_write_bytes(s, m, 2u);
+        return (rc != KIRA_PLIST_OK) ? rc : ser_write_be_uint(s, count, 4u);
+    }
+    m[1] = 0x13u;
+    int rc = ser_write_bytes(s, m, 2u);
+    return (rc != KIRA_PLIST_OK) ? rc : ser_write_be_uint(s, count, 8u);
+}
+
+/*
+ * Contract: ser_bplist_write_string
+ *   requires:   s != NULL, (str != NULL || len == 0).
+ *   ensures:    writes 0x5n ASCII string if all bytes < 0x80, or 0x6n UTF-16BE string
+ *               (with surrogate pairs for non-BMP codepoints) if non-ASCII UTF-8.
+ *   terminates: O(len).
+ *   effects:    mutates *s.
+ */
+static int ser_bplist_write_string(ser_buf_t *s, const uint8_t *str, size_t len) {
+    if (s == NULL || (str == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    bool ascii = true;
+    for (size_t i = 0u; i < len; i++) {
+        if (str[i] >= 0x80u) {
+            ascii = false;
+            break;
+        }
+    }
+    if (ascii) {
+        int rc = ser_bplist_write_header_count(s, 0x50u, (uint64_t)len);
+        if (rc != KIRA_PLIST_OK) return rc;
+        return ser_write_bytes(s, str, len);
+    }
+
+    /* Count UTF-16 code units first */
+    uint64_t u16_units = 0u;
+    size_t pos = 0u;
+    while (pos < len) {
+        size_t slen = 0u;
+        int rc = utf8_validate_step(str + pos, len - pos, &slen);
+        if (rc != KIRA_PLIST_OK) return rc;
+        u16_units += (slen == 4u) ? 2u : 1u;
+        pos += slen;
+    }
+    int rc = ser_bplist_write_header_count(s, 0x60u, u16_units);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    pos = 0u;
+    while (pos < len) {
+        uint8_t b0 = str[pos];
+        uint32_t cp = 0u;
+        size_t slen = 1u;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if (b0 <= 0xDFu) {
+            cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(str[pos + 1u] & 0x3Fu);
+            slen = 2u;
+        } else if (b0 <= 0xEFu) {
+            cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                 ((uint32_t)(str[pos + 1u] & 0x3Fu) << 6) |
+                 (uint32_t)(str[pos + 2u] & 0x3Fu);
+            slen = 3u;
+        } else {
+            cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                 ((uint32_t)(str[pos + 1u] & 0x3Fu) << 12) |
+                 ((uint32_t)(str[pos + 2u] & 0x3Fu) << 6) |
+                 (uint32_t)(str[pos + 3u] & 0x3Fu);
+            slen = 4u;
+        }
+        if (cp < 0x10000u) {
+            rc = ser_write_be_uint(s, (uint64_t)cp, 2u);
+            if (rc != KIRA_PLIST_OK) return rc;
+        } else {
+            uint32_t v = cp - 0x10000u;
+            uint16_t hi_s = (uint16_t)(0xD800u + (v >> 10));
+            uint16_t lo_s = (uint16_t)(0xDC00u + (v & 0x3FFu));
+            rc = ser_write_be_uint(s, (uint64_t)hi_s, 2u);
+            if (rc != KIRA_PLIST_OK) return rc;
+            rc = ser_write_be_uint(s, (uint64_t)lo_s, 2u);
+            if (rc != KIRA_PLIST_OK) return rc;
+        }
+        pos += slen;
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: kira_plist_serialize_bplist
+ *   requires:   doc != NULL, out != NULL, out_len != NULL, doc->node_count > 0,
+ *               doc->root_idx < doc->node_count.
+ *   ensures:    validates acyclic doc graph and serializes as bplist00 into *out
+ *               (using 2 MiB MADV_HUGEPAGE arenas for large outputs).
+ *   terminates: O(node_count + total_bytes).
+ *   effects:    allocates *out; writes *out_len; allocates/frees temp offset arena.
+ */
+int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *out,
+                                size_t *out_len) {
+    if (doc == NULL || out == NULL || out_len == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    *out_len = 0u;
+
+    int rc = doc_validate_dag(doc);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    uint8_t ref_sz = (doc->node_count <= 256u) ? 1u
+                   : (doc->node_count <= 65536u) ? 2u : 4u;
+
+    uint64_t small_offsets[128];
+    kira_huge_buf_t off_arena = { NULL, 0u, false };
+    uint64_t *offsets = small_offsets;
+    if (doc->node_count > 128u) {
+        size_t obytes = (size_t)doc->node_count * sizeof(uint64_t);
+        if (!kira_huge_alloc(obytes, false, &off_arena) || off_arena.ptr == NULL) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        offsets = (uint64_t *)off_arena.ptr;
+    }
+
+    ser_buf_t s = { { NULL, 0u, false }, NULL, 0u, 0u };
+    rc = ser_write_bytes(&s, "bplist00", 8u);
+    if (rc != KIRA_PLIST_OK) goto fail;
+
+    for (uint32_t i = 0u; i < doc->node_count; i++) {
+        offsets[i] = (uint64_t)s.len;
+        const kira_plist_node_t *n = &doc->nodes[i];
+        switch (n->type) {
+            case KIRA_PLIST_TYPE_NULL: {
+                uint8_t m = 0x00u;
+                rc = ser_write_bytes(&s, &m, 1u);
+                break;
+            }
+            case KIRA_PLIST_TYPE_BOOL: {
+                uint8_t m = n->u.bval ? 0x09u : 0x08u;
+                rc = ser_write_bytes(&s, &m, 1u);
+                break;
+            }
+            case KIRA_PLIST_TYPE_INT: {
+                if ((n->flags & KIRA_PLIST_INT_UNSIGNED) != 0u &&
+                    n->u.uval > (uint64_t)INT64_MAX) {
+                    uint8_t m = 0x14u;
+                    rc = ser_write_bytes(&s, &m, 1u);
+                    if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, 0u, 8u);
+                    if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, n->u.uval, 8u);
+                } else {
+                    int64_t iv = n->u.ival;
+                    if (iv >= 0 && iv <= 0xFF) {
+                        uint8_t m = 0x10u;
+                        rc = ser_write_bytes(&s, &m, 1u);
+                        if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)iv, 1u);
+                    } else if (iv >= 0 && iv <= 0xFFFF) {
+                        uint8_t m = 0x11u;
+                        rc = ser_write_bytes(&s, &m, 1u);
+                        if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)iv, 2u);
+                    } else if (iv >= 0 && iv <= 0xFFFFFFFFLL) {
+                        uint8_t m = 0x12u;
+                        rc = ser_write_bytes(&s, &m, 1u);
+                        if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)iv, 4u);
+                    } else {
+                        uint8_t m = 0x13u;
+                        uint64_t raw = (iv >= 0) ? (uint64_t)iv : (uint64_t)iv;
+                        rc = ser_write_bytes(&s, &m, 1u);
+                        if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, raw, 8u);
+                    }
+                }
+                break;
+            }
+            case KIRA_PLIST_TYPE_REAL:
+            case KIRA_PLIST_TYPE_DATE: {
+                uint8_t m = (n->type == KIRA_PLIST_TYPE_DATE) ? 0x33u : 0x23u;
+                uint64_t raw = 0u;
+                memcpy(&raw, &n->u.rval, sizeof(raw));
+                rc = ser_write_bytes(&s, &m, 1u);
+                if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, raw, 8u);
+                break;
+            }
+            case KIRA_PLIST_TYPE_DATA: {
+                rc = ser_bplist_write_header_count(&s, 0x40u, (uint64_t)n->u.bytes.length);
+                if (rc == KIRA_PLIST_OK && n->u.bytes.length > 0u) {
+                    rc = ser_write_bytes(&s, doc->blob + n->u.bytes.offset,
+                                         n->u.bytes.length);
+                }
+                break;
+            }
+            case KIRA_PLIST_TYPE_STRING: {
+                rc = ser_bplist_write_string(&s, doc->blob + n->u.bytes.offset,
+                                             n->u.bytes.length);
+                break;
+            }
+            case KIRA_PLIST_TYPE_UID: {
+                uint64_t u = n->u.uval;
+                size_t nb = (u <= 0xFFu) ? 1u
+                          : (u <= 0xFFFFu) ? 2u
+                          : (u <= 0xFFFFFFFFu) ? 4u : 8u;
+                uint8_t m = (uint8_t)(0x80u | (uint8_t)(nb - 1u));
+                rc = ser_write_bytes(&s, &m, 1u);
+                if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, u, nb);
+                break;
+            }
+            case KIRA_PLIST_TYPE_ARRAY:
+            case KIRA_PLIST_TYPE_SET: {
+                uint8_t hi_m = (n->type == KIRA_PLIST_TYPE_SET) ? 0xC0u : 0xA0u;
+                rc = ser_bplist_write_header_count(&s, hi_m, (uint64_t)n->u.container.count);
+                for (uint32_t j = 0u; j < n->u.container.count && rc == KIRA_PLIST_OK; j++) {
+                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j], ref_sz);
+                }
+                break;
+            }
+            case KIRA_PLIST_TYPE_DICT: {
+                uint32_t cnt = n->u.container.count;
+                rc = ser_bplist_write_header_count(&s, 0xD0u, (uint64_t)cnt);
+                for (uint32_t j = 0u; j < cnt && rc == KIRA_PLIST_OK; j++) {
+                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j * 2u],
+                                           ref_sz);
+                }
+                for (uint32_t j = 0u; j < cnt && rc == KIRA_PLIST_OK; j++) {
+                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j * 2u + 1u],
+                                           ref_sz);
+                }
+                break;
+            }
+            default:
+                rc = KIRA_PLIST_ERR_FORMAT;
+                break;
+        }
+        if (rc != KIRA_PLIST_OK) goto fail;
+    }
+
+    uint64_t off_tbl = (uint64_t)s.len;
+    uint8_t off_sz = (off_tbl <= 0xFFu) ? 1u
+                   : (off_tbl <= 0xFFFFu) ? 2u
+                   : (off_tbl <= 0xFFFFFFFFu) ? 4u : 8u;
+
+    for (uint32_t i = 0u; i < doc->node_count; i++) {
+        rc = ser_write_be_uint(&s, offsets[i], off_sz);
+        if (rc != KIRA_PLIST_OK) goto fail;
+    }
+
+    uint8_t trailer_hdr[8] = { 0, 0, 0, 0, 0, 0, off_sz, ref_sz };
+    rc = ser_write_bytes(&s, trailer_hdr, sizeof(trailer_hdr));
+    if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)doc->node_count, 8u);
+    if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)doc->root_idx, 8u);
+    if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, off_tbl, 8u);
+    if (rc != KIRA_PLIST_OK) goto fail;
+
+    if (off_arena.ptr != NULL) kira_huge_free(&off_arena);
+    *out = s.arena;
+    *out_len = s.len;
+    return KIRA_PLIST_OK;
+
+fail:
+    if (off_arena.ptr != NULL) kira_huge_free(&off_arena);
+    if (s.arena.ptr != NULL) kira_huge_free(&s.arena);
+    return rc;
+}
+
+/*
+ * Contract: ser_xml_write_escaped
+ *   requires:   s != NULL, (str != NULL || len == 0).
+ *   ensures:    appends UTF-8 string to *s with &, <, >, ", ' escaped as XML entities.
+ *   terminates: O(len).
+ *   effects:    mutates *s.
+ */
+static int ser_xml_write_escaped(ser_buf_t *s, const char *str, size_t len) {
+    if (s == NULL || (str == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    size_t chunk_start = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        const char *ent = NULL;
+        size_t ent_len = 0u;
+        switch (str[i]) {
+            case '&':  ent = "&amp;";  ent_len = 5u; break;
+            case '<':  ent = "&lt;";   ent_len = 4u; break;
+            case '>':  ent = "&gt;";   ent_len = 4u; break;
+            case '"':  ent = "&quot;"; ent_len = 6u; break;
+            case '\'': ent = "&apos;"; ent_len = 6u; break;
+            default: break;
+        }
+        if (ent != NULL) {
+            if (i > chunk_start) {
+                int rc = ser_write_bytes(s, str + chunk_start, i - chunk_start);
+                if (rc != KIRA_PLIST_OK) return rc;
+            }
+            int rc = ser_write_bytes(s, ent, ent_len);
+            if (rc != KIRA_PLIST_OK) return rc;
+            chunk_start = i + 1u;
+        }
+    }
+    if (len > chunk_start) {
+        return ser_write_bytes(s, str + chunk_start, len - chunk_start);
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: ser_xml_write_base64
+ *   requires:   s != NULL, (data != NULL || len == 0).
+ *   ensures:    appends standard Base64 encoding of data[0..len-1] to *s.
+ *   terminates: O(len).
+ *   effects:    mutates *s.
+ */
+static int ser_xml_write_base64(ser_buf_t *s, const uint8_t *data, size_t len) {
+    static const char b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (s == NULL || (data == NULL && len > 0u)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    for (size_t i = 0u; i < len; i += 3u) {
+        uint32_t a = data[i];
+        uint32_t b = (i + 1u < len) ? data[i + 1u] : 0u;
+        uint32_t c = (i + 2u < len) ? data[i + 2u] : 0u;
+        uint32_t triple = (a << 16) | (b << 8) | c;
+        char q[4];
+        q[0] = b64[(triple >> 18) & 0x3Fu];
+        q[1] = b64[(triple >> 12) & 0x3Fu];
+        q[2] = (i + 1u < len) ? b64[(triple >> 6) & 0x3Fu] : '=';
+        q[3] = (i + 2u < len) ? b64[triple & 0x3Fu] : '=';
+        int rc = ser_write_bytes(s, q, 4u);
+        if (rc != KIRA_PLIST_OK) return rc;
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: ser_xml_write_node
+ *   requires:   doc != NULL, s != NULL, emitted_nodes != NULL.
+ *   ensures:    recursively serializes node idx as Apple XML plist element,
+ *               enforcing depth <= KIRA_PLIST_MAX_DEPTH and *emitted_nodes <= KIRA_PLIST_MAX_OBJS.
+ *   terminates: bounded by KIRA_PLIST_MAX_OBJS and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    mutates *s and *emitted_nodes.
+ */
+static int ser_xml_write_node(const kira_plist_doc_t *doc, uint32_t idx, uint32_t depth,
+                              uint32_t *emitted_nodes, ser_buf_t *s) {
+    if (doc == NULL || s == NULL || emitted_nodes == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (depth > KIRA_PLIST_MAX_DEPTH) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (idx >= doc->node_count || *emitted_nodes >= KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    (*emitted_nodes)++;
+    const kira_plist_node_t *n = &doc->nodes[idx];
+
+    switch (n->type) {
+        case KIRA_PLIST_TYPE_NULL:
+            return ser_write_bytes(s, "<string></string>", 17u);
+        case KIRA_PLIST_TYPE_BOOL:
+            return n->u.bval ? ser_write_bytes(s, "<true/>", 7u)
+                             : ser_write_bytes(s, "<false/>", 8u);
+        case KIRA_PLIST_TYPE_INT: {
+            char tmp[64];
+            int wn;
+            if ((n->flags & KIRA_PLIST_INT_UNSIGNED) != 0u &&
+                n->u.uval > (uint64_t)INT64_MAX) {
+                wn = snprintf(tmp, sizeof(tmp), "<integer>%llu</integer>",
+                              (unsigned long long)n->u.uval);
+            } else {
+                wn = snprintf(tmp, sizeof(tmp), "<integer>%lld</integer>",
+                              (long long)n->u.ival);
+            }
+            if (wn < 0 || (size_t)wn >= sizeof(tmp)) return KIRA_PLIST_ERR_OVERFLOW;
+            return ser_write_bytes(s, tmp, (size_t)wn);
+        }
+        case KIRA_PLIST_TYPE_REAL: {
+            char tmp[96];
+            int wn;
+            if (isnan(n->u.rval)) {
+                wn = snprintf(tmp, sizeof(tmp), "<real>nan</real>");
+            } else if (isinf(n->u.rval)) {
+                wn = snprintf(tmp, sizeof(tmp),
+                              (n->u.rval < 0.0) ? "<real>-inf</real>" : "<real>inf</real>");
+            } else {
+                wn = snprintf(tmp, sizeof(tmp), "<real>%.17g</real>", n->u.rval);
+            }
+            if (wn < 0 || (size_t)wn >= sizeof(tmp)) return KIRA_PLIST_ERR_OVERFLOW;
+            return ser_write_bytes(s, tmp, (size_t)wn);
+        }
+        case KIRA_PLIST_TYPE_DATE: {
+            if (isnan(n->u.rval) || isinf(n->u.rval)) {
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            /* Convert CF absolute time (2001-01-01) to Unix epoch seconds */
+            int64_t cf_sec = (int64_t)n->u.rval;
+            if ((double)cf_sec > n->u.rval) cf_sec--;
+            int64_t days = (cf_sec >= 0) ? (cf_sec / 86400) : ((cf_sec - 86399) / 86400);
+            int64_t rem = cf_sec - days * 86400;
+            int64_t yr = 2001;
+            unsigned mo = 1u, dy = 1u;
+            civil_from_days(days + 11323, &yr, &mo, &dy);
+            if (yr < 0 || yr > 9999) return KIRA_PLIST_ERR_OVERFLOW;
+            unsigned hr = (unsigned)(rem / 3600);
+            unsigned mn = (unsigned)((rem % 3600) / 60);
+            unsigned sc = (unsigned)(rem % 60);
+            char tmp[48];
+            int wn = snprintf(tmp, sizeof(tmp), "<date>%04lld-%02u-%02uT%02u:%02u:%02uZ</date>",
+                              (long long)yr, mo, dy, hr, mn, sc);
+            if (wn < 0 || (size_t)wn >= sizeof(tmp)) return KIRA_PLIST_ERR_OVERFLOW;
+            return ser_write_bytes(s, tmp, (size_t)wn);
+        }
+        case KIRA_PLIST_TYPE_DATA: {
+            int rc = ser_write_bytes(s, "<data>", 6u);
+            if (rc == KIRA_PLIST_OK && n->u.bytes.length > 0u) {
+                rc = ser_xml_write_base64(s, doc->blob + n->u.bytes.offset, n->u.bytes.length);
+            }
+            if (rc == KIRA_PLIST_OK) rc = ser_write_bytes(s, "</data>", 7u);
+            return rc;
+        }
+        case KIRA_PLIST_TYPE_STRING: {
+            int rc = ser_write_bytes(s, "<string>", 8u);
+            if (rc == KIRA_PLIST_OK && n->u.bytes.length > 0u) {
+                rc = ser_xml_write_escaped(s, (const char *)(doc->blob + n->u.bytes.offset),
+                                           n->u.bytes.length);
+            }
+            if (rc == KIRA_PLIST_OK) rc = ser_write_bytes(s, "</string>", 9u);
+            return rc;
+        }
+        case KIRA_PLIST_TYPE_UID: {
+            char tmp[96];
+            int wn = snprintf(tmp, sizeof(tmp),
+                              "<dict><key>CF$UID</key><integer>%llu</integer></dict>",
+                              (unsigned long long)n->u.uval);
+            if (wn < 0 || (size_t)wn >= sizeof(tmp)) return KIRA_PLIST_ERR_OVERFLOW;
+            return ser_write_bytes(s, tmp, (size_t)wn);
+        }
+        case KIRA_PLIST_TYPE_ARRAY:
+        case KIRA_PLIST_TYPE_SET: {
+            int rc = ser_write_bytes(s, "<array>", 7u);
+            for (uint32_t i = 0u; i < n->u.container.count && rc == KIRA_PLIST_OK; i++) {
+                rc = ser_xml_write_node(doc, doc->refs[n->u.container.ref_start + i],
+                                        depth + 1u, emitted_nodes, s);
+            }
+            if (rc == KIRA_PLIST_OK) rc = ser_write_bytes(s, "</array>", 8u);
+            return rc;
+        }
+        case KIRA_PLIST_TYPE_DICT: {
+            int rc = ser_write_bytes(s, "<dict>", 6u);
+            for (uint32_t i = 0u; i < n->u.container.count && rc == KIRA_PLIST_OK; i++) {
+                uint32_t k_idx = doc->refs[n->u.container.ref_start + i * 2u];
+                uint32_t v_idx = doc->refs[n->u.container.ref_start + i * 2u + 1u];
+                const kira_plist_node_t *kn = kira_plist_doc_get(doc, k_idx);
+                if (kn == NULL || kn->type != KIRA_PLIST_TYPE_STRING) {
+                    return KIRA_PLIST_ERR_FORMAT;
+                }
+                if (*emitted_nodes >= KIRA_PLIST_MAX_OBJS) return KIRA_PLIST_ERR_OVERFLOW;
+                (*emitted_nodes)++;
+                rc = ser_write_bytes(s, "<key>", 5u);
+                if (rc == KIRA_PLIST_OK && kn->u.bytes.length > 0u) {
+                    rc = ser_xml_write_escaped(s, (const char *)(doc->blob + kn->u.bytes.offset),
+                                               kn->u.bytes.length);
+                }
+                if (rc == KIRA_PLIST_OK) rc = ser_write_bytes(s, "</key>", 6u);
+                if (rc == KIRA_PLIST_OK) {
+                    rc = ser_xml_write_node(doc, v_idx, depth + 1u, emitted_nodes, s);
+                }
+            }
+            if (rc == KIRA_PLIST_OK) rc = ser_write_bytes(s, "</dict>", 7u);
+            return rc;
+        }
+        default:
+            return KIRA_PLIST_ERR_FORMAT;
+    }
+}
+
+/*
+ * Contract: kira_plist_serialize_xml
+ *   requires:   doc != NULL, out != NULL, out_len != NULL, doc->node_count > 0,
+ *               doc->root_idx < doc->node_count.
+ *   ensures:    validates acyclic doc graph and serializes as UTF-8 Apple XML 1.0 plist
+ *               into *out (using 2 MiB MADV_HUGEPAGE arenas for large outputs).
+ *   terminates: O(V + E + total_bytes).
+ *   effects:    allocates *out; writes *out_len; allocates/frees temp validation arena.
+ */
+int kira_plist_serialize_xml(const kira_plist_doc_t *doc, kira_huge_buf_t *out,
+                             size_t *out_len) {
+    if (doc == NULL || out == NULL || out_len == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    *out_len = 0u;
+
+    int rc = doc_validate_dag(doc);
+    if (rc != KIRA_PLIST_OK) return rc;
+
+    static const char xml_hdr[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\">\n";
+    static const char xml_ftr[] = "\n</plist>\n";
+
+    ser_buf_t s = { { NULL, 0u, false }, NULL, 0u, 0u };
+    uint32_t emitted = 0u;
+
+    rc = ser_write_bytes(&s, xml_hdr, sizeof(xml_hdr) - 1u);
+    if (rc == KIRA_PLIST_OK) {
+        rc = ser_xml_write_node(doc, doc->root_idx, 1u, &emitted, &s);
+    }
+    if (rc == KIRA_PLIST_OK) {
+        rc = ser_write_bytes(&s, xml_ftr, sizeof(xml_ftr) - 1u);
+    }
+    if (rc != KIRA_PLIST_OK) {
+        if (s.arena.ptr != NULL) kira_huge_free(&s.arena);
+        return rc;
+    }
+    *out = s.arena;
+    *out_len = s.len;
+    return KIRA_PLIST_OK;
 }
 
 /* ---------------- Selftest Helpers ---------------- */
@@ -2508,6 +4990,129 @@ int kira_plist_selftest(void) {
         return -26;
     }
     kira_huge_free(&huge_test);
+
+    /* Reject malformed XML scalar values & non-empty boolean elements */
+    static const char xml_bad_int[] =
+        "<plist><dict><key>k</key><integer>12abc</integer></dict></plist>";
+    static const char xml_bad_real[] =
+        "<plist><dict><key>k</key><real>1.2.3</real></dict></plist>";
+    static const char xml_bad_date[] =
+        "<plist><dict><key>k</key><date>2026-13-01T00:00:00Z</date></dict></plist>";
+    static const char xml_bad_b64[] =
+        "<plist><dict><key>k</key><data>A===</data></dict></plist>";
+    static const char xml_bad_bool[] =
+        "<plist><dict><key>k</key><true>junk</true></dict></plist>";
+    if (kira_plist_parse_buf((const uint8_t *)xml_bad_int, sizeof(xml_bad_int) - 1u, &info) != KIRA_PLIST_ERR_FORMAT ||
+        kira_plist_parse_buf((const uint8_t *)xml_bad_real, sizeof(xml_bad_real) - 1u, &info) != KIRA_PLIST_ERR_FORMAT ||
+        kira_plist_parse_buf((const uint8_t *)xml_bad_date, sizeof(xml_bad_date) - 1u, &info) != KIRA_PLIST_ERR_FORMAT ||
+        kira_plist_parse_buf((const uint8_t *)xml_bad_b64, sizeof(xml_bad_b64) - 1u, &info) != KIRA_PLIST_ERR_FORMAT ||
+        kira_plist_parse_buf((const uint8_t *)xml_bad_bool, sizeof(xml_bad_bool) - 1u, &info) != KIRA_PLIST_ERR_FORMAT) {
+        return -27;
+    }
+
+    /* Typed DOM build + bplist00 & XML round-trip (all types: bool, int, uint, real, date, data, utf8, uid, array, dict) */
+    kira_plist_doc_t doc;
+    kira_plist_doc_init(&doc);
+    uint32_t k_arr[9], v_arr[9];
+    uint32_t arr_elem[2];
+    static const uint8_t raw_bytes[5] = { 0xDEu, 0xADu, 0xBEu, 0xEFu, 0x00u };
+    if (kira_plist_doc_add_string(&doc, "b", 1u, &k_arr[0]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_bool(&doc, true, &v_arr[0]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "i", 1u, &k_arr[1]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_int(&doc, -424242, &v_arr[1]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "u", 1u, &k_arr[2]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_uint(&doc, UINT64_C(0xFFFFFFFFFFFFFFF1), &v_arr[2]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "r", 1u, &k_arr[3]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_real(&doc, 3.25, &v_arr[3]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "dt", 2u, &k_arr[4]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_date(&doc, 800000000.0, &v_arr[4]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "d", 1u, &k_arr[5]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_data(&doc, raw_bytes, sizeof(raw_bytes), &v_arr[5]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "s", 1u, &k_arr[6]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "a<b&\xF0\x9F\x98\x80", 8u, &v_arr[6]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "uid", 3u, &k_arr[7]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_uid(&doc, 0x123456u, &v_arr[7]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_string(&doc, "arr", 3u, &k_arr[8]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_int(&doc, 7, &arr_elem[0]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_bool(&doc, false, &arr_elem[1]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_array(&doc, arr_elem, 2u, &v_arr[8]) != KIRA_PLIST_OK ||
+        kira_plist_doc_add_dict(&doc, k_arr, v_arr, 9u, &doc.root_idx) != KIRA_PLIST_OK) {
+        kira_plist_doc_free(&doc);
+        return -28;
+    }
+
+    kira_huge_buf_t bp_out = { NULL, 0u, false };
+    size_t bp_len = 0u;
+    if (kira_plist_serialize_bplist(&doc, &bp_out, &bp_len) != KIRA_PLIST_OK || bp_len < 40u) {
+        kira_plist_doc_free(&doc);
+        return -29;
+    }
+
+    kira_plist_doc_t doc2;
+    if (kira_plist_doc_parse((const uint8_t *)bp_out.ptr, bp_len, &doc2) != KIRA_PLIST_OK) {
+        kira_huge_free(&bp_out);
+        kira_plist_doc_free(&doc);
+        return -30;
+    }
+    kira_huge_free(&bp_out);
+
+    uint32_t fv = 0u;
+    size_t flen = 0u;
+    if (kira_plist_doc_dict_find(&doc2, doc2.root_idx, "i", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc2, fv)->u.ival != -424242 ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "u", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc2, fv)->u.uval != UINT64_C(0xFFFFFFFFFFFFFFF1) ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "r", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc2, fv)->u.rval != 3.25 ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "dt", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc2, fv)->u.rval != 800000000.0 ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "uid", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc2, fv)->u.uval != 0x123456u ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "d", &fv) != KIRA_PLIST_OK ||
+        memcmp(kira_plist_doc_get_data(&doc2, fv, &flen), raw_bytes, 5u) != 0 || flen != 5u ||
+        kira_plist_doc_dict_find(&doc2, doc2.root_idx, "s", &fv) != KIRA_PLIST_OK ||
+        strcmp(kira_plist_doc_get_string(&doc2, fv, &flen), "a<b&\xF0\x9F\x98\x80") != 0) {
+        kira_plist_doc_free(&doc2);
+        kira_plist_doc_free(&doc);
+        return -31;
+    }
+
+    /* XML serialize -> parse round-trip */
+    kira_huge_buf_t xml_out = { NULL, 0u, false };
+    size_t xml_len = 0u;
+    if (kira_plist_serialize_xml(&doc2, &xml_out, &xml_len) != KIRA_PLIST_OK || xml_len == 0u) {
+        kira_plist_doc_free(&doc2);
+        kira_plist_doc_free(&doc);
+        return -32;
+    }
+    kira_plist_doc_t doc3;
+    if (kira_plist_doc_parse((const uint8_t *)xml_out.ptr, xml_len, &doc3) != KIRA_PLIST_OK) {
+        kira_huge_free(&xml_out);
+        kira_plist_doc_free(&doc2);
+        kira_plist_doc_free(&doc);
+        return -33;
+    }
+    kira_huge_free(&xml_out);
+    if (kira_plist_doc_dict_find(&doc3, doc3.root_idx, "s", &fv) != KIRA_PLIST_OK ||
+        strcmp(kira_plist_doc_get_string(&doc3, fv, &flen), "a<b&\xF0\x9F\x98\x80") != 0 ||
+        kira_plist_doc_dict_find(&doc3, doc3.root_idx, "dt", &fv) != KIRA_PLIST_OK ||
+        kira_plist_doc_get(&doc3, fv)->u.rval != 800000000.0) {
+        kira_plist_doc_free(&doc3);
+        kira_plist_doc_free(&doc2);
+        kira_plist_doc_free(&doc);
+        return -34;
+    }
+    kira_plist_doc_free(&doc3);
+    kira_plist_doc_free(&doc2);
+
+    /* Cycle detection on programmatic DOM before serialization */
+    doc.refs[doc.nodes[doc.root_idx].u.container.ref_start + 1u] = doc.root_idx;
+    if (kira_plist_serialize_bplist(&doc, &bp_out, &bp_len) != KIRA_PLIST_ERR_DEPTH ||
+        kira_plist_serialize_xml(&doc, &xml_out, &xml_len) != KIRA_PLIST_ERR_DEPTH) {
+        kira_plist_doc_free(&doc);
+        return -35;
+    }
+    kira_plist_doc_free(&doc);
 
     return 0;
 }
