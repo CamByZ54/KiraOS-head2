@@ -168,11 +168,30 @@ _Static_assert(sizeof(kira_ns_jail_t) < 65536U,
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef MS_NOSUID
+#define MS_NOSUID 2UL
+#endif
+
+#ifndef MS_NODEV
+#define MS_NODEV 4UL
+#endif
+
+#ifndef MS_NOEXEC
+#define MS_NOEXEC 8UL
+#endif
+
+#ifndef PR_SET_NO_NEW_PRIVS
+#define PR_SET_NO_NEW_PRIVS 38
+#endif
 
 /*
  * Contract: kira_ns_module
@@ -318,6 +337,9 @@ int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out
  *   effects:    reads /proc/self/ns and writes *out.
  */
 int kira_ns_inspect_self(kira_ns_snapshot_t *out) {
+    if (out == NULL) {
+        return -1;
+    }
     return kira_ns_inspect_dir("/proc/self/ns", (int32_t)getpid(), out);
 }
 
@@ -445,6 +467,9 @@ int kira_ns_check_userns_from(const char *proc_sys_root,
  *   effects:    writes to file descriptor fd.
  */
 static int write_all_fd(int fd, const void *buf, size_t len) {
+    if (fd < 0 || (len > 0U && buf == NULL)) {
+        return -1;
+    }
     const uint8_t *p = (const uint8_t *)buf;
     size_t remaining = len;
     while (remaining > 0U) {
@@ -472,6 +497,9 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
  *   effects:    reads from fd and writes buf.
  */
 static int read_all_fd(int fd, void *buf, size_t len) {
+    if (fd < 0 || (len > 0U && buf == NULL)) {
+        return -1;
+    }
     uint8_t *p = (uint8_t *)buf;
     size_t remaining = len;
     while (remaining > 0U) {
@@ -820,6 +848,9 @@ static int resolve_canonical_path(const char *input_path,
  *   effects:    none (pure).
  */
 static bool path_is_within(const char *canon_root, const char *canon_cand) {
+    if (canon_root == NULL || canon_cand == NULL) {
+        return false;
+    }
     size_t rlen = strlen(canon_root);
     size_t clen = strlen(canon_cand);
     if (rlen == 0U || clen < rlen) {
@@ -946,6 +977,133 @@ int kira_ns_resolve_confined(const kira_ns_jail_t *jail,
     }
     memcpy(out_host_path, canon_target, len + 1U);
     return 0;
+}
+
+/*
+ * Contract: has_dotdot_segment
+ *   requires:   path == NULL or NUL-terminated string.
+ *   ensures:    returns true iff path is NULL or contains any ".." path component.
+ *   terminates: always (bounded by strlen(path)).
+ *   effects:    none (pure).
+ */
+static bool has_dotdot_segment(const char *path) {
+    if (path == NULL) {
+        return true;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_ns_open_confined_nofollow
+ *   requires:   jail != NULL && jail->initialized && virtual_path != NULL.
+ *   ensures:    validates confinement inside jail->root_dir, then opens each component
+ *               step-by-step via openat(..., O_NOFOLLOW | O_CLOEXEC) to prevent symlink
+ *               escapes and TOCTOU races; returns fd >= 0 or -errno (< 0).
+ *   terminates: always (bounded by path components <= KIRA_NS_PATH_MAX).
+ *   effects:    opens filesystem descriptors under jail->root_dir.
+ */
+int kira_ns_open_confined_nofollow(const kira_ns_jail_t *jail,
+                                   const char *virtual_path,
+                                   int open_flags,
+                                   mode_t mode) {
+    if (jail == NULL || !jail->initialized || virtual_path == NULL) {
+        return -EINVAL;
+    }
+    if (has_control_chars(virtual_path) || has_dotdot_segment(virtual_path)) {
+        return -EXDEV;
+    }
+
+    char canon_target[KIRA_NS_PATH_MAX];
+    if (kira_ns_resolve_confined(jail, virtual_path, canon_target,
+                                 sizeof(canon_target)) != 0) {
+        return -EXDEV;
+    }
+
+    size_t root_len = strlen(jail->root_dir);
+    if (strncmp(canon_target, jail->root_dir, root_len) != 0) {
+        return -EXDEV;
+    }
+
+    errno = 0;
+    int cur_fd = open(jail->root_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cur_fd < 0) {
+        int saved = (errno != 0) ? errno : EACCES;
+        return -saved;
+    }
+
+    const char *rel = canon_target + root_len;
+    while (*rel == '/') {
+        rel++;
+    }
+    if (*rel == '\0') {
+        if ((open_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC)) != 0) {
+            close(cur_fd);
+            return -EISDIR;
+        }
+        return cur_fd;
+    }
+
+    while (*rel != '\0') {
+        const char *seg_start = rel;
+        while (*rel != '\0' && *rel != '/') {
+            rel++;
+        }
+        size_t seg_len = (size_t)(rel - seg_start);
+        while (*rel == '/') {
+            rel++;
+        }
+        bool is_last = (*rel == '\0');
+
+        if (seg_len == 0U || seg_len >= KIRA_NS_PATH_MAX) {
+            close(cur_fd);
+            return -ENAMETOOLONG;
+        }
+        char seg[KIRA_NS_PATH_MAX];
+        memcpy(seg, seg_start, seg_len);
+        seg[seg_len] = '\0';
+
+        if (!is_last) {
+            errno = 0;
+            int next_fd = openat(cur_fd, seg,
+                                 O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int saved = errno;
+            close(cur_fd);
+            if (next_fd < 0) {
+                return -((saved != 0) ? saved : ELOOP);
+            }
+            cur_fd = next_fd;
+        } else {
+            int final_flags = open_flags | O_NOFOLLOW | O_CLOEXEC;
+            errno = 0;
+            int final_fd = openat(cur_fd, seg, final_flags, mode);
+            int saved = errno;
+            close(cur_fd);
+            if (final_fd < 0) {
+                return -((saved != 0) ? saved : EACCES);
+            }
+            return final_fd;
+        }
+    }
+
+    close(cur_fd);
+    return -EINVAL;
 }
 
 /*
@@ -1091,6 +1249,9 @@ int kira_ns_jail_create(const char *base_dir,
  *   effects:    read-only lstat/readlink syscalls.
  */
 static bool is_real_dir_confined(const char *jail_dir, const char *dir_path) {
+    if (jail_dir == NULL || dir_path == NULL) {
+        return false;
+    }
     struct stat st;
     if (lstat(dir_path, &st) != 0) {
         return false;
@@ -1159,6 +1320,9 @@ int kira_ns_jail_verify(const kira_ns_jail_t *jail) {
  *   effects:    unlinks files and directories under dirfd.
  */
 static int remove_dir_contents_fd(int dirfd) {
+    if (dirfd < 0) {
+        return -1;
+    }
     int dup_fd = dup(dirfd);
     if (dup_fd < 0) {
         return -1;
@@ -1215,6 +1379,9 @@ static int remove_dir_contents_fd(int dirfd) {
  *   effects:    none (pure).
  */
 static int path_depth(const char *path) {
+    if (path == NULL) {
+        return 0;
+    }
     int depth = 0;
     const char *p = path;
     while (*p != '\0') {
@@ -2054,7 +2221,10 @@ int kira_ns_write_id_maps_at(const char *proc_pid_dir,
                              uint32_t gid_len,
                              bool deny_setgroups) {
     if (proc_pid_dir == NULL || proc_pid_dir[0] != '/' ||
-        has_control_chars(proc_pid_dir)) {
+        has_control_chars(proc_pid_dir) || has_dotdot_segment(proc_pid_dir)) {
+        return -EINVAL;
+    }
+    if (uid_len == 0U || gid_len == 0U) {
         return -EINVAL;
     }
 
@@ -2109,7 +2279,8 @@ int kira_ns_write_id_maps_at(const char *proc_pid_dir,
  */
 int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     if (new_root == NULL || new_root[0] != '/' ||
-        strcmp(new_root, "/") == 0 || has_control_chars(new_root)) {
+        strcmp(new_root, "/") == 0 || has_control_chars(new_root) ||
+        has_dotdot_segment(new_root)) {
         return -EINVAL;
     }
     int vrc = validate_relpath_beneath(put_old_rel);
@@ -2117,9 +2288,27 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
         return vrc;
     }
 
-    struct stat st;
-    if (lstat(new_root, &st) != 0 || !S_ISDIR(st.st_mode)) {
-        return -ENOTDIR;
+    errno = 0;
+    int new_root_fd = open(new_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (new_root_fd < 0) {
+        int saved_errno = (errno != 0) ? errno : ENOTDIR;
+        return -saved_errno;
+    }
+
+    struct stat old_st;
+    if (fstatat(new_root_fd, put_old_rel, &old_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISLNK(old_st.st_mode)) {
+            close(new_root_fd);
+            return -ELOOP;
+        }
+        if (!S_ISDIR(old_st.st_mode)) {
+            close(new_root_fd);
+            return -ENOTDIR;
+        }
+    } else if (errno != ENOENT) {
+        int saved_errno = (errno != 0) ? errno : EACCES;
+        close(new_root_fd);
+        return -saved_errno;
     }
 
 #if defined(SYS_mount) && defined(SYS_pivot_root) && defined(SYS_umount2)
@@ -2127,6 +2316,7 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     if (syscall(SYS_mount, NULL, "/", NULL,
                 (unsigned long)(MS_REC | MS_PRIVATE), NULL) != 0) {
         int saved_errno = (errno != 0) ? errno : EPERM;
+        close(new_root_fd);
         return -saved_errno;
     }
 
@@ -2134,13 +2324,16 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     if (syscall(SYS_mount, new_root, new_root, NULL,
                 (unsigned long)(MS_BIND | MS_REC), NULL) != 0) {
         int saved_errno = (errno != 0) ? errno : EPERM;
+        close(new_root_fd);
         return -saved_errno;
     }
 
-    if (chdir(new_root) != 0) {
+    if (fchdir(new_root_fd) != 0) {
         int saved_errno = (errno != 0) ? errno : EACCES;
+        close(new_root_fd);
         return -saved_errno;
     }
+    close(new_root_fd);
 
     errno = 0;
     if (syscall(SYS_pivot_root, ".", put_old_rel) != 0) {
@@ -2168,6 +2361,650 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
 #else
     return -ENOSYS;
 #endif
+}
+
+/*
+ * Contract: validate_uts_name
+ *   requires:   name != NULL.
+ *   ensures:    returns true iff name is 1..64 chars of [A-Za-z0-9._-] without control chars.
+ *   terminates: always (bounded by 65 chars).
+ *   effects:    none (pure).
+ */
+static bool validate_uts_name(const char *name) {
+    if (name == NULL || name[0] == '\0' || has_control_chars(name)) {
+        return false;
+    }
+    size_t len = 0U;
+    for (; name[len] != '\0'; len++) {
+        if (len >= 64U) {
+            return false;
+        }
+        unsigned char c = (unsigned char)name[len];
+        if (!(isalnum(c) || c == (unsigned char)'.' ||
+              c == (unsigned char)'_' || c == (unsigned char)'-')) {
+            return false;
+        }
+    }
+    return len > 0U;
+}
+
+/*
+ * Contract: kira_ns_setup_uts
+ *   requires:   hostname != NULL (valid 1..64 char UTS identifier); domainname == NULL or valid.
+ *   ensures:    updates UTS hostname (and domainname if provided); returns 0 or -errno.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    mutates caller UTS namespace hostname/domainname on 0.
+ */
+int kira_ns_setup_uts(const char *hostname, const char *domainname) {
+    if (!validate_uts_name(hostname)) {
+        return -EINVAL;
+    }
+    if (domainname != NULL && domainname[0] != '\0' && !validate_uts_name(domainname)) {
+        return -EINVAL;
+    }
+
+    errno = 0;
+    if (sethostname(hostname, strlen(hostname)) != 0) {
+        int saved = (errno != 0) ? errno : EPERM;
+        return -saved;
+    }
+    if (domainname != NULL && domainname[0] != '\0') {
+        errno = 0;
+        if (setdomainname(domainname, strlen(domainname)) != 0) {
+            int saved = (errno != 0) ? errno : EPERM;
+            return -saved;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_setup_net_loopback
+ *   requires:   caller is inside an isolated network namespace (CLONE_NEWNET).
+ *   ensures:    brings up the "lo" interface with IFF_UP | IFF_RUNNING; returns 0 or -errno.
+ *   terminates: always (O(1) socket + ioctl syscalls).
+ *   effects:    mutates "lo" interface flags in current network namespace.
+ */
+int kira_ns_setup_net_loopback(void) {
+    errno = 0;
+    int sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (sock < 0) {
+        int saved = (errno != 0) ? errno : EPERM;
+        return -saved;
+    }
+
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", "lo");
+
+    errno = 0;
+    if (ioctl(sock, SIOCGIFFLAGS, &ifr) != 0) {
+        int saved = (errno != 0) ? errno : EPERM;
+        close(sock);
+        return -saved;
+    }
+
+    ifr.ifr_flags = (short)(ifr.ifr_flags | IFF_UP | IFF_RUNNING);
+    errno = 0;
+    if (ioctl(sock, SIOCSIFFLAGS, &ifr) != 0) {
+        int saved = (errno != 0) ? errno : EPERM;
+        close(sock);
+        return -saved;
+    }
+
+    close(sock);
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_setup_pid_proc
+ *   requires:   proc_mountpoint != NULL (abs, != "/", no "..", real directory via O_NOFOLLOW).
+ *   ensures:    mounts private procfs at proc_mountpoint with MS_NOSUID|MS_NODEV|MS_NOEXEC;
+ *               returns 0 or -errno.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    mounts procfs in caller mount namespace.
+ */
+int kira_ns_setup_pid_proc(const char *proc_mountpoint) {
+    if (proc_mountpoint == NULL || proc_mountpoint[0] != '/' ||
+        strcmp(proc_mountpoint, "/") == 0 ||
+        has_control_chars(proc_mountpoint) ||
+        has_dotdot_segment(proc_mountpoint)) {
+        return -EINVAL;
+    }
+
+    errno = 0;
+    int dfd = open(proc_mountpoint, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) {
+        int saved = (errno != 0) ? errno : ENOTDIR;
+        return -saved;
+    }
+    close(dfd);
+
+#ifdef SYS_mount
+    errno = 0;
+    if (syscall(SYS_mount, "proc", proc_mountpoint, "proc",
+                (unsigned long)(MS_NOSUID | MS_NODEV | MS_NOEXEC), NULL) != 0) {
+        int saved = (errno != 0) ? errno : EPERM;
+        return -saved;
+    }
+    return 0;
+#else
+    return -ENOSYS;
+#endif
+}
+
+/*
+ * Contract: kira_ns_setup_isolation
+ *   requires:   cfg != NULL, cfg->ns_flags valid non-zero KIRA_NS_FLAG_* mask,
+ *               valid uid/gid mapping lengths when KIRA_NS_FLAG_USER is set.
+ *   ensures:    executes real Linux namespace unshare, userns setgroups=deny + uid/gid map,
+ *               UTS setup, netns loopback, optional procfs + mountns pivot_root, and NO_NEW_PRIVS;
+ *               returns 0 or -errno (< 0).
+ *   terminates: always (bounded O(1) syscalls).
+ *   effects:    isolates caller process namespaces, mounts, hostname, and privileges.
+ */
+int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
+    if (cfg == NULL) {
+        return -EINVAL;
+    }
+    if (cfg->ns_flags == 0U || (cfg->ns_flags & ~KIRA_NS_POLICY_HARDENED) != 0U) {
+        return -EINVAL;
+    }
+    if ((cfg->ns_flags & KIRA_NS_FLAG_USER) != 0U &&
+        (cfg->uid_len == 0U || cfg->gid_len == 0U)) {
+        return -EINVAL;
+    }
+    if (cfg->new_root != NULL &&
+        (cfg->new_root[0] != '/' || strcmp(cfg->new_root, "/") == 0 ||
+         has_control_chars(cfg->new_root) || has_dotdot_segment(cfg->new_root))) {
+        return -EINVAL;
+    }
+
+    int rc = kira_ns_unshare_isolated(cfg->ns_flags);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if ((cfg->ns_flags & KIRA_NS_FLAG_USER) != 0U) {
+        rc = kira_ns_write_id_maps_at("/proc/self",
+                                      cfg->inside_uid, cfg->outside_uid, cfg->uid_len,
+                                      cfg->inside_gid, cfg->outside_gid, cfg->gid_len,
+                                      cfg->deny_setgroups);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if ((cfg->ns_flags & KIRA_NS_FLAG_UTS) != 0U &&
+        cfg->hostname != NULL && cfg->hostname[0] != '\0') {
+        rc = kira_ns_setup_uts(cfg->hostname, cfg->domainname);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if ((cfg->ns_flags & KIRA_NS_FLAG_NET) != 0U && cfg->bring_up_loopback) {
+        rc = kira_ns_setup_net_loopback();
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if ((cfg->ns_flags & KIRA_NS_FLAG_MNT) != 0U && cfg->new_root != NULL) {
+        if (cfg->mount_proc && (cfg->ns_flags & KIRA_NS_FLAG_PID) != 0U) {
+            char proc_path[KIRA_NS_PATH_MAX];
+            int pn = snprintf(proc_path, sizeof(proc_path), "%s/proc", cfg->new_root);
+            if (pn < 0 || (size_t)pn >= sizeof(proc_path)) {
+                return -ENAMETOOLONG;
+            }
+            rc = kira_ns_setup_pid_proc(proc_path);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        const char *put_old = (cfg->put_old_rel != NULL) ? cfg->put_old_rel : "old_root";
+        rc = kira_ns_harden_mount_ns(cfg->new_root, put_old);
+        if (rc != 0) {
+            return rc;
+        }
+    }
+
+    if (cfg->enable_no_new_privs) {
+        errno = 0;
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
+            int saved = (errno != 0) ? errno : EPERM;
+            return -saved;
+        }
+    }
+
+    return 0;
+}
+
+/* ==================== 2 MiB MADV_HUGEPAGE Arenas (No 4 MiB Cap) ==================== */
+
+/*
+ * Contract: kira_ns_mount_table_alloc
+ *   requires:   out != NULL && min_entries > 0.
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier with no 4 MiB cap;
+ *               sets out->initialized = true and out->capacity >= min_entries on 0.
+ *   terminates: always (O(1) mmap/madvise).
+ *   effects:    allocates hugepage-advised virtual memory and writes *out.
+ */
+int kira_ns_mount_table_alloc(size_t min_entries, kira_ns_mount_table_t *out) {
+    if (out == NULL || min_entries == 0U) {
+        return -EINVAL;
+    }
+    if (min_entries > SIZE_MAX / sizeof(kira_ns_mount_entry_t)) {
+        return -EOVERFLOW;
+    }
+
+    memset(out, 0, sizeof(*out));
+    size_t req_bytes = min_entries * sizeof(kira_ns_mount_entry_t);
+    size_t alloc_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &out->arena) ||
+        !kira_huge_truss_buf_valid(&out->arena, alloc_bytes)) {
+        kira_huge_free(&out->arena);
+        return -ENOMEM;
+    }
+
+    size_t actual_bytes = (out->arena.mapped_len > 0U) ? out->arena.mapped_len : alloc_bytes;
+    out->entries = (kira_ns_mount_entry_t *)out->arena.ptr;
+    out->capacity = actual_bytes / sizeof(kira_ns_mount_entry_t);
+    out->count = 0U;
+    out->shared_count = 0U;
+    out->private_count = 0U;
+    out->initialized = (out->capacity >= min_entries);
+    if (!out->initialized) {
+        kira_ns_mount_table_free(out);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/*
+ * Contract: parse_mountinfo_line
+ *   requires:   line != NULL && entry != NULL.
+ *   ensures:    parses one /proc/<pid>/mountinfo line into *entry; returns 0 on valid line or -1.
+ *   terminates: always (bounded by line length).
+ *   effects:    writes *entry.
+ */
+static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) {
+    if (line == NULL || entry == NULL || line[0] == '\0') {
+        return -1;
+    }
+    memset(entry, 0, sizeof(*entry));
+
+    int32_t mid = 0;
+    int32_t pid = 0;
+    uint32_t maj = 0U;
+    uint32_t min = 0U;
+    char mnt_pt[KIRA_NS_PATH_MAX];
+    char mnt_opts[256];
+    int consumed = 0;
+
+    if (sscanf(line, "%d %d %u:%u %*s %511s %255s %n",
+               &mid, &pid, &maj, &min, mnt_pt, mnt_opts, &consumed) < 6 ||
+        consumed <= 0) {
+        return -1;
+    }
+
+    entry->mount_id = mid;
+    entry->parent_id = pid;
+    entry->dev_major = maj;
+    entry->dev_minor = min;
+    snprintf(entry->mount_point, sizeof(entry->mount_point), "%s", mnt_pt);
+    entry->is_read_only = (strncmp(mnt_opts, "ro", 2U) == 0 &&
+                           (mnt_opts[2] == '\0' || mnt_opts[2] == ','));
+
+    const char *p = line + consumed;
+    bool found_sep = false;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        if (*p == '\0' || *p == '\n') {
+            break;
+        }
+        const char *tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') {
+            p++;
+        }
+        size_t tlen = (size_t)(p - tok);
+        if (tlen == 1U && tok[0] == '-') {
+            found_sep = true;
+            break;
+        }
+        if (tlen >= 7U && strncmp(tok, "shared:", 7U) == 0) {
+            entry->is_shared = true;
+        } else if (tlen >= 7U && strncmp(tok, "master:", 7U) == 0) {
+            entry->is_slave = true;
+        } else if (tlen == 10U && strncmp(tok, "unbindable", 10U) == 0) {
+            entry->is_unbindable = true;
+        }
+    }
+
+    if (!entry->is_shared && !entry->is_slave && !entry->is_unbindable) {
+        entry->is_private = true;
+    }
+
+    if (found_sep) {
+        while (*p == ' ' || *p == '\t') {
+            p++;
+        }
+        size_t flen = 0U;
+        while (p[flen] != '\0' && p[flen] != ' ' &&
+               p[flen] != '\t' && p[flen] != '\n' &&
+               flen + 1U < sizeof(entry->fs_type)) {
+            entry->fs_type[flen] = p[flen];
+            flen++;
+        }
+        entry->fs_type[flen] = '\0';
+    }
+
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_mount_table_parse
+ *   requires:   table != NULL && table->initialized && mountinfo_path != NULL && mountinfo_path[0] == '/'.
+ *   ensures:    opens mountinfo_path with O_NOFOLLOW, parses up to table->capacity lines using bounded
+ *               stack buffer (< 2 KiB), and updates count/shared_count/private_count; returns 0 or -errno.
+ *   terminates: always (bounded by file EOF or table->capacity).
+ *   effects:    reads mountinfo_path and writes table->entries.
+ */
+int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
+                              const char *mountinfo_path) {
+    if (table == NULL || !table->initialized || table->entries == NULL ||
+        mountinfo_path == NULL || mountinfo_path[0] != '/' ||
+        has_control_chars(mountinfo_path) || has_dotdot_segment(mountinfo_path)) {
+        return -EINVAL;
+    }
+
+    errno = 0;
+    int fd = open(mountinfo_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int saved = (errno != 0) ? errno : ENOENT;
+        return -saved;
+    }
+
+    FILE *fp = fdopen(fd, "r");
+    if (fp == NULL) {
+        int saved = (errno != 0) ? errno : ENOMEM;
+        close(fd);
+        return -saved;
+    }
+
+    table->count = 0U;
+    table->shared_count = 0U;
+    table->private_count = 0U;
+
+    char line[1536];
+    while (table->count < table->capacity &&
+           fgets(line, (int)sizeof(line), fp) != NULL) {
+        kira_ns_mount_entry_t *dst = &table->entries[table->count];
+        if (parse_mountinfo_line(line, dst) == 0) {
+            if (dst->is_shared) {
+                table->shared_count++;
+            } else if (dst->is_private) {
+                table->private_count++;
+            }
+            table->count++;
+        }
+    }
+
+    fclose(fp);
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_mount_table_free
+ *   requires:   table == NULL or valid pointer.
+ *   ensures:    releases MADV_HUGEPAGE arena and zeroes table metadata.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees arena and resets *table.
+ */
+void kira_ns_mount_table_free(kira_ns_mount_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->arena);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: kira_ns_snapshot_arena_alloc
+ *   requires:   out != NULL && min_snapshots > 0.
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena for namespace snapshots (no 4 MiB cap);
+ *               returns 0 or -errno.
+ *   terminates: always (O(1)).
+ *   effects:    allocates hugepage-advised virtual memory and writes *out.
+ */
+int kira_ns_snapshot_arena_alloc(size_t min_snapshots,
+                                 kira_ns_snapshot_arena_t *out) {
+    if (out == NULL || min_snapshots == 0U) {
+        return -EINVAL;
+    }
+    if (min_snapshots > SIZE_MAX / sizeof(kira_ns_snapshot_t)) {
+        return -EOVERFLOW;
+    }
+
+    memset(out, 0, sizeof(*out));
+    size_t req_bytes = min_snapshots * sizeof(kira_ns_snapshot_t);
+    size_t alloc_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &out->arena) ||
+        !kira_huge_truss_buf_valid(&out->arena, alloc_bytes)) {
+        kira_huge_free(&out->arena);
+        return -ENOMEM;
+    }
+
+    size_t actual_bytes = (out->arena.mapped_len > 0U) ? out->arena.mapped_len : alloc_bytes;
+    out->snapshots = (kira_ns_snapshot_t *)out->arena.ptr;
+    out->capacity = actual_bytes / sizeof(kira_ns_snapshot_t);
+    out->count = 0U;
+    out->initialized = (out->capacity >= min_snapshots);
+    if (!out->initialized) {
+        kira_ns_snapshot_arena_free(out);
+        return -ENOMEM;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_snapshot_arena_free
+ *   requires:   arena == NULL or valid pointer.
+ *   ensures:    releases MADV_HUGEPAGE arena and zeroes metadata.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees arena and resets *arena.
+ */
+void kira_ns_snapshot_arena_free(kira_ns_snapshot_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->arena);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/* ==================== 0-Float INT8 LSM / Namespace Anomaly Guard ==================== */
+
+/*
+ * Contract: kira_ns_probe_lsm_status
+ *   requires:   lsm_path != NULL, proc_status_path != NULL, out != NULL (paths absolute, no "..").
+ *   ensures:    reads active LSM list and Seccomp/NoNewPrivs from proc status with O_NOFOLLOW;
+ *               returns 0 on success or -errno (< 0) on invalid inputs.
+ *   terminates: always (bounded line reads).
+ *   effects:    reads lsm_path and proc_status_path; writes *out.
+ */
+int kira_ns_probe_lsm_status(const char *lsm_path,
+                             const char *proc_status_path,
+                             kira_ns_lsm_status_t *out) {
+    if (out == NULL || lsm_path == NULL || proc_status_path == NULL ||
+        lsm_path[0] != '/' || proc_status_path[0] != '/' ||
+        has_control_chars(lsm_path) || has_control_chars(proc_status_path) ||
+        has_dotdot_segment(lsm_path) || has_dotdot_segment(proc_status_path)) {
+        return -EINVAL;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    int lfd = open(lsm_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (lfd >= 0) {
+        char lbuf[256];
+        ssize_t n = read(lfd, lbuf, sizeof(lbuf) - 1U);
+        close(lfd);
+        if (n > 0) {
+            lbuf[n] = '\0';
+            out->parsed_lsm = true;
+            if (strstr(lbuf, "capability") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_CAPABILITY;
+            }
+            if (strstr(lbuf, "apparmor") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_APPARMOR;
+            }
+            if (strstr(lbuf, "selinux") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_SELINUX;
+            }
+            if (strstr(lbuf, "yama") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_YAMA;
+            }
+            if (strstr(lbuf, "lockdown") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_LOCKDOWN;
+            }
+            if (strstr(lbuf, "landlock") != NULL) {
+                out->active_lsm_mask |= KIRA_LSM_LANDLOCK;
+            }
+        }
+    }
+
+    int sfd = open(proc_status_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd >= 0) {
+        FILE *fp = fdopen(sfd, "r");
+        if (fp != NULL) {
+            out->parsed_status = true;
+            char line[256];
+            while (fgets(line, (int)sizeof(line), fp) != NULL) {
+                if (strncmp(line, "Seccomp:", 8U) == 0) {
+                    int val = atoi(line + 8);
+                    if (val >= 0 && val <= 2) {
+                        out->seccomp_mode = (uint8_t)val;
+                    }
+                } else if (strncmp(line, "NoNewPrivs:", 11U) == 0) {
+                    int val = atoi(line + 11);
+                    out->no_new_privs = (val != 0);
+                }
+            }
+            fclose(fp);
+        } else {
+            close(sfd);
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_lsm_anomaly_guard_i8
+ *   requires:   deny_threshold in [1, 100]; lsm != NULL && profile != NULL for ALLOW/WARN.
+ *   ensures:    computes 0-float INT8 anomaly score in [0, 100] combining LSM, seccomp,
+ *               namespace isolation, and optional mount-table propagation; fails closed
+ *               with KIRA_NS_GUARD_DENY on NULL inputs or invalid threshold.
+ *   terminates: always (O(1) integer arithmetic).
+ *   effects:    writes *out_anomaly_score and *out_anomaly_mask if non-NULL.
+ */
+kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
+    const kira_ns_lsm_status_t *lsm,
+    const kira_ns_risk_profile_t *profile,
+    const kira_ns_mount_table_t *mounts,
+    int8_t deny_threshold,
+    int8_t *out_anomaly_score,
+    uint32_t *out_anomaly_mask) {
+    if (out_anomaly_score != NULL) {
+        *out_anomaly_score = 100;
+    }
+    if (out_anomaly_mask != NULL) {
+        *out_anomaly_mask = KIRA_NS_ANOMALY_NO_LSM | KIRA_NS_ANOMALY_UNISOLATED_NS;
+    }
+    if (lsm == NULL || profile == NULL ||
+        deny_threshold < 1 || deny_threshold > 100) {
+        return KIRA_NS_GUARD_DENY;
+    }
+
+    uint32_t ns_findings = 0U;
+    int8_t ns_score = kira_ns_score_escape_risk_i8(profile, &ns_findings);
+    if (ns_score < 0) {
+        return KIRA_NS_GUARD_DENY;
+    }
+
+    /* Weight namespace posture at 50% (integer shift >> 1) + LSM/mount anomalies */
+    int32_t score = (int32_t)ns_score >> 1;
+    uint32_t anomalies = 0U;
+
+    if (lsm->active_lsm_mask == 0U) {
+        score += 20;
+        anomalies |= KIRA_NS_ANOMALY_NO_LSM;
+    } else if ((lsm->active_lsm_mask &
+                (KIRA_LSM_LANDLOCK | KIRA_LSM_APPARMOR | KIRA_LSM_SELINUX)) == 0U) {
+        score += 10;
+        anomalies |= KIRA_NS_ANOMALY_NO_SANDBOX_LSM;
+    }
+
+    if (lsm->seccomp_mode == 0U && !profile->seccomp_active) {
+        score += 12;
+        anomalies |= KIRA_NS_ANOMALY_SECCOMP_OFF;
+    }
+    if (!lsm->no_new_privs && !profile->no_new_privs) {
+        score += 10;
+        anomalies |= KIRA_NS_ANOMALY_NO_NEW_PRIVS;
+    }
+
+    if ((ns_findings & KIRA_NS_RISK_SETGROUPS_OPEN) != 0U) {
+        anomalies |= KIRA_NS_ANOMALY_SETGROUPS_OPEN;
+    }
+    if ((ns_findings & KIRA_NS_RISK_IDMAP_UNSAFE) != 0U) {
+        anomalies |= KIRA_NS_ANOMALY_IDMAP_UNSAFE;
+    }
+    if ((ns_findings & KIRA_NS_RISK_HOST_PROC_RW) != 0U) {
+        anomalies |= KIRA_NS_ANOMALY_HOST_PROC_RW;
+    }
+    if ((ns_findings & KIRA_NS_RISK_CAPS_RETAINED) != 0U) {
+        anomalies |= KIRA_NS_ANOMALY_CAPS_RETAINED;
+    }
+    if ((ns_findings & (KIRA_NS_RISK_NO_USERNS | KIRA_NS_RISK_NO_MNTNS |
+                        KIRA_NS_RISK_NO_PIDNS)) != 0U) {
+        anomalies |= KIRA_NS_ANOMALY_UNISOLATED_NS;
+    }
+
+    bool shared_mounts = !profile->mount_private_rec;
+    if (mounts != NULL && mounts->initialized && mounts->shared_count > 0U) {
+        shared_mounts = true;
+    }
+    if (shared_mounts) {
+        score += 12;
+        anomalies |= KIRA_NS_ANOMALY_SHARED_MOUNT;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 100) {
+        score = 100;
+    }
+
+    int8_t final_score = (int8_t)score;
+    if (out_anomaly_score != NULL) {
+        *out_anomaly_score = final_score;
+    }
+    if (out_anomaly_mask != NULL) {
+        *out_anomaly_mask = anomalies;
+    }
+
+    if (final_score >= deny_threshold) {
+        return KIRA_NS_GUARD_DENY;
+    }
+    if (final_score > 0) {
+        return KIRA_NS_GUARD_WARN;
+    }
+    return KIRA_NS_GUARD_ALLOW;
 }
 
 /*
@@ -2485,6 +3322,102 @@ int kira_ns_hardening_selftest(void) {
     if (same_score <= iso_score || iso_score < 0 || same_score > 100) {
         return -1;
     }
+
+    /* 5. 2 MiB MADV_HUGEPAGE mount table & snapshot arenas (> 4 MiB, no 4 MiB cap) */
+    kira_ns_mount_table_t mtable;
+    size_t large_entries = ((5U * 1024U * 1024U) / sizeof(kira_ns_mount_entry_t)) + 16U;
+    if (kira_ns_mount_table_alloc(large_entries, &mtable) != 0 ||
+        !mtable.initialized ||
+        mtable.arena.mapped_len < 5U * 1024U * 1024U ||
+        mtable.capacity < large_entries) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+    if (kira_ns_mount_table_parse(&mtable, "/proc/self/mountinfo") != 0 ||
+        mtable.count == 0U) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    kira_ns_snapshot_arena_t sarena;
+    if (kira_ns_snapshot_arena_alloc(128U, &sarena) != 0 ||
+        !sarena.initialized ||
+        sarena.arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_ns_snapshot_arena_free(&sarena);
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+    kira_ns_snapshot_arena_free(&sarena);
+
+    /* 6. UTS / PID / isolation negative-input & path-traversal guards */
+    if (kira_ns_setup_uts(NULL, NULL) != -EINVAL ||
+        kira_ns_setup_uts("", NULL) != -EINVAL ||
+        kira_ns_setup_uts("bad\nhost", NULL) != -EINVAL ||
+        kira_ns_setup_pid_proc(NULL) != -EINVAL ||
+        kira_ns_setup_pid_proc("/") != -EINVAL ||
+        kira_ns_setup_pid_proc("/tmp/../proc") != -EINVAL ||
+        kira_ns_setup_isolation(NULL) != -EINVAL) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    /* 7. 0-float INT8 LSM/namespace anomaly guard */
+    kira_ns_lsm_status_t lsm_live;
+    if (kira_ns_probe_lsm_status("/sys/kernel/security/lsm",
+                                 "/proc/self/status", &lsm_live) != 0) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    int8_t anom_score = 0;
+    uint32_t anom_mask = 0U;
+    if (kira_ns_lsm_anomaly_guard_i8(NULL, &hardened, &mtable, 50,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score != 100) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    kira_ns_lsm_status_t lsm_strong;
+    memset(&lsm_strong, 0, sizeof(lsm_strong));
+    lsm_strong.active_lsm_mask = KIRA_LSM_CAPABILITY | KIRA_LSM_LANDLOCK | KIRA_LSM_YAMA;
+    lsm_strong.seccomp_mode = 2U;
+    lsm_strong.no_new_privs = true;
+    lsm_strong.parsed_lsm = true;
+    lsm_strong.parsed_status = true;
+
+    kira_ns_mount_table_t priv_mounts;
+    if (kira_ns_mount_table_alloc(16U, &priv_mounts) != 0) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+    priv_mounts.count = 1U;
+    priv_mounts.private_count = 1U;
+    priv_mounts.shared_count = 0U;
+
+    if (kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_ALLOW ||
+        anom_score != 0 || anom_mask != 0U) {
+        kira_ns_mount_table_free(&priv_mounts);
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    kira_ns_lsm_status_t lsm_weak;
+    memset(&lsm_weak, 0, sizeof(lsm_weak));
+    if (kira_ns_lsm_anomaly_guard_i8(&lsm_weak, &exposed, &mtable, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score < 40 ||
+        (anom_mask & KIRA_NS_ANOMALY_NO_LSM) == 0U ||
+        (anom_mask & KIRA_NS_ANOMALY_SECCOMP_OFF) == 0U ||
+        (anom_mask & KIRA_NS_ANOMALY_SHARED_MOUNT) == 0U) {
+        kira_ns_mount_table_free(&priv_mounts);
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+
+    kira_ns_mount_table_free(&priv_mounts);
+    kira_ns_mount_table_free(&mtable);
 
     return 0;
 }

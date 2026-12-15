@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * KiraOS v0.1.0-alpha — Kira-ART16Gate
- * Android 15-17 16 KiB ELF/RELRO + .dm DexMetadata + gbm_gralloc Page-Alignment Gate
+ * Android 15-17 16 KiB ELF/RELRO + APK .so + .dm/.vdex/.odex + gbm_gralloc Gate
  *
- * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE backing for large payloads,
- * no 4 MiB cap, overflow-checked.
+ * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE arenas for scan tables
+ * and large payloads, no 4 MiB cap, overflow-checked.
  */
 
 #ifndef KIRA_ART16_GATE_H
@@ -20,12 +20,17 @@ extern "C" {
 #endif
 
 /* 16 KiB Android 15-17 page alignment constants */
-#define KIRA_ART16_PAGE_SIZE       16384U
-#define KIRA_ART16_PAGE_MASK       (KIRA_ART16_PAGE_SIZE - 1U)
-#define KIRA_ART16_MAX_PHNUM       128U
-#define KIRA_ART16_DM_MAX_ENTRIES  1024U
-#define KIRA_ART16_DM_MAX_UNCOMP   (64ULL * 1024ULL * 1024ULL)
-#define KIRA_ART16_APK_MAX_ENTRIES 1048576U
+#define KIRA_ART16_PAGE_SIZE         16384U
+#define KIRA_ART16_PAGE_MASK         (KIRA_ART16_PAGE_SIZE - 1U)
+#define KIRA_ART16_MAX_PHNUM         128U
+#define KIRA_ART16_DM_MAX_ENTRIES    1024U
+#define KIRA_ART16_DM_MAX_UNCOMP     (64ULL * 1024ULL * 1024ULL)
+#define KIRA_ART16_APK_MAX_ENTRIES   1048576U
+#define KIRA_ART16_VDEX_MAX_SECTIONS 32U
+#define KIRA_ART16_VDEX_HEADER_SIZE  12U
+#define KIRA_ART16_VDEX_SECTION_SIZE 12U
+#define KIRA_ART16_OAT_HEADER_SIZE   64U
+#define KIRA_ART16_SCAN_MIN_ENTRIES  65536U /* 65536 * 32 B = 2 MiB hugepage arena */
 
 /* Verification status codes */
 typedef enum {
@@ -35,7 +40,9 @@ typedef enum {
     KIRA_ART16_ERR_ALIGN_RELRO    = -3,
     KIRA_ART16_ERR_ZIP_OFFSET     = -4,
     KIRA_ART16_ERR_DM_CORRUPT     = -5,
-    KIRA_ART16_ERR_GRALLOC_STRIDE = -6
+    KIRA_ART16_ERR_GRALLOC_STRIDE = -6,
+    KIRA_ART16_ERR_VDEX_CORRUPT   = -7,
+    KIRA_ART16_ERR_ODEX_CORRUPT   = -8
 } kira_art16_status_t;
 
 /* Caller-owned verification report (0 B static .bss) */
@@ -52,6 +59,56 @@ typedef struct {
     uint32_t            apk_so_count;
     bool                hugepage_backed;
 } kira_art16_report_t;
+
+/* Parsed VDEX header summary */
+typedef struct {
+    uint32_t            verifier_version;
+    uint32_t            num_sections;
+    bool                has_checksum_section;
+    bool                has_dex_section;
+    kira_art16_status_t status;
+} kira_art16_vdex_info_t;
+
+/* Parsed .odex (OAT / ELF64-OAT) header summary */
+typedef struct {
+    uint32_t            oat_version;
+    uint32_t            isa;
+    uint32_t            dex_file_count;
+    uint32_t            executable_offset;
+    uint32_t            key_value_store_size;
+    bool                elf_container;
+    bool                exec_16k_aligned;
+    kira_art16_status_t status;
+} kira_art16_odex_info_t;
+
+/* Scan table entry kind */
+typedef enum {
+    KIRA_ART16_ENTRY_OTHER = 0,
+    KIRA_ART16_ENTRY_SO    = 1,
+    KIRA_ART16_ENTRY_DM    = 2,
+    KIRA_ART16_ENTRY_VDEX  = 3,
+    KIRA_ART16_ENTRY_ODEX  = 4
+} kira_art16_entry_kind_t;
+
+/* Single verification record stored in a 2 MiB MADV_HUGEPAGE scan table */
+typedef struct {
+    uint64_t            data_offset;
+    uint64_t            uncomp_size;
+    uint32_t            comp_size;
+    uint16_t            method;
+    uint8_t             kind;
+    uint8_t             aligned_16k;
+    kira_art16_status_t status;
+} kira_art16_scan_entry_t;
+
+/* Hugepage-backed scan/verification table (no 4 MiB cap) */
+typedef struct {
+    kira_huge_buf_t          arena;
+    kira_art16_scan_entry_t *entries;
+    size_t                   count;
+    size_t                   capacity;
+    bool                     hugepage_backed;
+} kira_art16_scan_table_t;
 
 /*
  * Contract: kira_art16_verify_elf64
@@ -106,6 +163,19 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
                                           kira_art16_report_t *out);
 
 /*
+ * Contract: kira_art16_verify_apk_with_table
+ *   requires:   apk != NULL, len >= 30, table may be NULL, out may be NULL.
+ *   ensures:    performs full APK/ELF64 16 KiB verification without a 4 MiB cap
+ *               and records verified entries into *table when table != NULL.
+ *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
+ *   effects:    appends entries to *table if non-NULL and writes *out if non-NULL.
+ */
+kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
+                                                     size_t len,
+                                                     kira_art16_scan_table_t *table,
+                                                     kira_art16_report_t *out);
+
+/*
  * Contract: kira_art16_verify_dm_header
  *   requires:   dm != NULL, len > 0.
  *   ensures:    bounds-checks ZIP Local File Headers, rejects path traversal and
@@ -117,6 +187,31 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
 kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
                                                 size_t len,
                                                 uint32_t expected_dex_crc32);
+
+/*
+ * Contract: kira_art16_verify_vdex_header
+ *   requires:   vdex != NULL, len > 0, out may be NULL.
+ *   ensures:    validates "vdex" magic, 4-byte ASCII version, section count <=
+ *               KIRA_ART16_VDEX_MAX_SECTIONS, and overflow-safe section bounds.
+ *   terminates: O(num_sections), bounded by KIRA_ART16_VDEX_MAX_SECTIONS.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_vdex_header(const uint8_t *vdex,
+                                                  size_t len,
+                                                  kira_art16_vdex_info_t *out);
+
+/*
+ * Contract: kira_art16_verify_odex_header
+ *   requires:   odex != NULL, len > 0, out may be NULL.
+ *   ensures:    validates raw "oat\n" OAT header (ISA, key-value store bounds,
+ *               16 KiB executable_offset alignment) or ELF64-wrapped .odex
+ *               via kira_art16_verify_elf64_strict.
+ *   terminates: O(phnum^2) for ELF64 .odex or O(1) for raw OAT header.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_odex_header(const uint8_t *odex,
+                                                  size_t len,
+                                                  kira_art16_odex_info_t *out);
 
 /*
  * Contract: kira_art16_verify_gralloc_stride
@@ -140,6 +235,27 @@ kira_art16_status_t kira_art16_verify_gralloc_stride(uint32_t width,
  *   effects:    none (pure, 0 B .bss).
  */
 uint32_t kira_art16_crc32(const uint8_t *data, size_t len);
+
+/*
+ * Contract: kira_art16_scan_table_init
+ *   requires:   table != NULL, min_entries > 0.
+ *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-tiered arena for at least
+ *               max(min_entries, KIRA_ART16_SCAN_MIN_ENTRIES) scan records
+ *               with no 4 MiB cap.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    initializes *table and maps/allocates table->arena.
+ */
+bool kira_art16_scan_table_init(kira_art16_scan_table_t *table,
+                                size_t min_entries);
+
+/*
+ * Contract: kira_art16_scan_table_free
+ *   requires:   table may be NULL or initialized by kira_art16_scan_table_init.
+ *   ensures:    releases arena backing and zeroes *table.
+ *   terminates: O(1).
+ *   effects:    unmaps or frees arena memory and resets *table.
+ */
+void kira_art16_scan_table_free(kira_art16_scan_table_t *table);
 
 /*
  * Contract: kira_art16_alloc_huge_buffer
@@ -201,8 +317,8 @@ kira_art16_status_t kira_art16_verify_dm_huge(const kira_huge_buf_t *buf,
 /*
  * Contract: kira_art16_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, gralloc, hugepage,
- *               and Layer-3 self-tests pass.
+ *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, .vdex, .odex,
+ *               gralloc, hugepage, and scan-table self-tests pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
@@ -212,7 +328,7 @@ int kira_art16_selftest(void);
  * Contract: kira_art16_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff cross-segment overlap, p_align congruence,
- *               hardened RELRO, and >4 MiB hugepage APK/ELF64 checks pass.
+ *               hardened RELRO, .vdex/.odex, and >4 MiB hugepage arena checks pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */

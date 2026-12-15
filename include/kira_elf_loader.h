@@ -6,10 +6,10 @@
 #include <stdint.h>
 
 /*
- * KiraOS v2.9.0 Userspace ELF64 PT_LOAD Segment Mapper &
- * Linux x86_64 Initial Process Stack (argc/argv/envp/auxv) Builder.
+ * KiraOS Userspace ELF64 PT_LOAD Segment Mapper, ASLR/PIE Base Calculator,
+ * Auxiliary Vector Builder & Linux x86_64 Initial Process Stack Builder.
  *
- * Pure C11, self-contained, zero external dependencies.
+ * Pure ISO C11, self-contained, zero external dependencies.
  * All public identifiers are prefixed with kira_elr_ / KIRA_ELR_.
  */
 
@@ -17,7 +17,7 @@
 extern "C" {
 #endif
 
-/* Page & ABI alignment constants */
+/* Page, hugepage & ABI alignment constants */
 #define KIRA_ELR_PAGE_SIZE          4096ULL
 #define KIRA_ELR_PAGE_MASK          (KIRA_ELR_PAGE_SIZE - 1ULL)
 #define KIRA_ELR_STACK_ALIGN        16ULL
@@ -26,6 +26,9 @@ extern "C" {
 #define KIRA_ELR_MAX_ENVP           1024U
 #define KIRA_ELR_MAX_AUXV           128U
 #define KIRA_ELR_RANDOM_SIZE        16U
+#define KIRA_ELR_ASLR_MIN_DEFAULT   0x0000555555600000ULL
+#define KIRA_ELR_ASLR_MAX_DEFAULT   0x00007FFF00000000ULL
+#define KIRA_ELR_USER_ADDR_MAX      0x00007FFFFFFFFFFFULL
 
 /* Status / error codes */
 #define KIRA_ELR_OK                  0
@@ -41,6 +44,18 @@ extern "C" {
 #define KIRA_ELR_ERR_WX            -10
 #define KIRA_ELR_ERR_EXEC_STACK    -11
 #define KIRA_ELR_ERR_NOMEM         -12
+
+/* ELF64 Header e_type values */
+#define KIRA_ELR_ET_NONE            0U
+#define KIRA_ELR_ET_REL             1U
+#define KIRA_ELR_ET_EXEC            2U
+#define KIRA_ELR_ET_DYN             3U
+#define KIRA_ELR_ET_CORE            4U
+
+/* ELF64 Header e_machine values */
+#define KIRA_ELR_EM_NONE            0U
+#define KIRA_ELR_EM_X86_64          62U
+#define KIRA_ELR_EM_AARCH64         183U
 
 /* ELF64 Program Header types */
 #define KIRA_ELR_PT_NULL            0x00000000U
@@ -87,6 +102,23 @@ extern "C" {
 #define KIRA_ELR_AT_RANDOM          25ULL
 #define KIRA_ELR_AT_EXECFN          31ULL
 #define KIRA_ELR_AT_SYSINFO_EHDR    33ULL
+
+/* Decoded ELF64 File Header (Elf64_Ehdr) */
+typedef struct {
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} kira_elr_ehdr_t;
 
 /* Standard ELF64 Program Header (Elf64_Phdr) */
 typedef struct {
@@ -150,6 +182,36 @@ typedef struct {
 uint32_t kira_elr_prot_from_pflags(uint32_t p_flags);
 
 /*
+ * Parse and validate a little-endian ELF64 file header (Ehdr) and program
+ * header table bounds from elf_buf[0..elf_sz-1].
+ */
+int kira_elr_parse_ehdr(const uint8_t *elf_buf,
+                        size_t elf_sz,
+                        kira_elr_ehdr_t *out_ehdr);
+
+/*
+ * Extract and validate the canonical absolute PT_INTERP interpreter path
+ * from elf_buf[0..elf_sz-1], if present.
+ */
+int kira_elr_extract_interp(const uint8_t *elf_buf,
+                            size_t elf_sz,
+                            char *out_path,
+                            size_t out_cap,
+                            bool *out_has_interp);
+
+/*
+ * Compute an aligned, overflow-safe PIE/ASLR load base for ET_DYN (or 0 for
+ * ET_EXEC) within [aslr_min, aslr_max) for an image of size total_span.
+ */
+int kira_elr_compute_pie_base(uint16_t e_type,
+                              uint64_t total_span,
+                              uint64_t align,
+                              uint64_t aslr_min,
+                              uint64_t aslr_max,
+                              bool enable_aslr,
+                              uint64_t *out_base);
+
+/*
  * Compute a validated, 4096-byte page-aligned mapping plan for all PT_LOAD
  * segments in phdrs[0..phnum-1] relocated by pie_base (0 for ET_EXEC).
  * Rejects malformed headers, misaligned vaddr/offset congruence, integer
@@ -173,18 +235,22 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
                             uint64_t mem_base_vaddr);
 
 /*
+ * Construct a standard Linux x86_64 auxiliary vector (AT_PHDR, AT_PHENT,
+ * AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_CLKTCK, AT_SECURE,
+ * AT_RANDOM, AT_EXECFN, AT_NULL) from validated Ehdr and mapping plan.
+ */
+int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
+                                const kira_elr_plan_t *plan,
+                                uint64_t interp_base,
+                                bool is_secure,
+                                kira_elr_auxv_t *out_auxv,
+                                size_t auxv_cap,
+                                size_t *out_count);
+
+/*
  * Build a 16-byte aligned Linux x86_64 System V ABI initial process stack
  * inside stack_buf[0..stack_sz-1], representing virtual addresses
  * [stack_top_vaddr - stack_sz, stack_top_vaddr).
- *
- * Writes (from low address *out_sp upward):
- *   - uint64_t argc
- *   - uint64_t argv[0..argc-1], NULL
- *   - uint64_t envp[0..envc-1], NULL
- *   - Elf64_auxv_t auxv[0..n-1], {AT_NULL, 0}
- *   - alignment padding (0 or 8 bytes)
- *   - optional 16-byte AT_RANDOM payload (auto-allocated if AT_RANDOM has a_val == 0)
- *   - NUL-terminated argv and envp string area
  *
  * Guarantees (*out_sp % 16) == 0 on success.
  */
@@ -218,6 +284,13 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
                            bool prefer_hugepage,
                            kira_elr_arena_t *arena,
                            kira_elr_plan_t *out_plan);
+
+/*
+ * Enforce per-segment W^X memory protections (PROT_READ/WRITE/EXEC) on an
+ * mmap-backed execution arena via mprotect().
+ */
+int kira_elr_protect_arena(const kira_elr_arena_t *arena,
+                           const kira_elr_plan_t *plan);
 
 /* Release an execution arena mapped by kira_elr_map_elf_arena(). */
 void kira_elr_unmap_arena(kira_elr_arena_t *arena);

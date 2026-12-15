@@ -13,6 +13,10 @@ _Static_assert(sizeof(kira_seccomp_policy_t) < 65536U,
                "kira_seccomp_policy_t must remain below 64 KiB stack limit");
 _Static_assert(sizeof(kira_seccomp_arena_t) < 65536U,
                "kira_seccomp_arena_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_seccomp_audit_arena_t) < 65536U,
+               "kira_seccomp_audit_arena_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_seccomp_anomaly_guard_t) < 65536U,
+               "kira_seccomp_anomaly_guard_t must remain below 64 KiB stack limit");
 
 #include <ctype.h>
 #include <errno.h>
@@ -20,7 +24,9 @@ _Static_assert(sizeof(kira_seccomp_arena_t) < 65536U,
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 /* Fallback definitions for older kernel UAPI headers if ever encountered */
 #ifndef SECCOMP_RET_KILL_PROCESS
@@ -37,6 +43,33 @@ _Static_assert(sizeof(kira_seccomp_arena_t) < 65536U,
 #endif
 #ifndef __NR_madvise
 #define __NR_madvise             28
+#endif
+#ifndef __NR_seccomp
+#define __NR_seccomp             317
+#endif
+#ifndef PR_SET_NO_NEW_PRIVS
+#define PR_SET_NO_NEW_PRIVS      38
+#endif
+#ifndef PR_SET_SECCOMP
+#define PR_SET_SECCOMP           22
+#endif
+#ifndef SECCOMP_MODE_FILTER
+#define SECCOMP_MODE_FILTER      2
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER  1
+#endif
+#ifndef KIRA_CLONE_NEWUSER
+#define KIRA_CLONE_NEWUSER       0x10000000ULL
+#endif
+#ifndef AUDIT_ARCH_AARCH64
+#define AUDIT_ARCH_AARCH64       0xC00000B7U
+#endif
+#ifndef AUDIT_ARCH_I386
+#define AUDIT_ARCH_I386          0x40000003U
+#endif
+#ifndef AUDIT_ARCH_ARM
+#define AUDIT_ARCH_ARM           0x40000028U
 #endif
 
 /* -------------------------------------------------------------------------
@@ -65,6 +98,9 @@ static bool host_is_little_endian(void) {
  *   effects:    none (pure)
  */
 static uint32_t arg_lo_offset(uint8_t arg_index) {
+    if (arg_index >= KIRA_SECCOMP_MAX_ARGS_COUNT) {
+        return (uint32_t)offsetof(struct seccomp_data, args);
+    }
     uint32_t base = (uint32_t)offsetof(struct seccomp_data, args)
                     + (uint32_t)arg_index * 8U;
     return host_is_little_endian() ? base : (base + 4U);
@@ -78,6 +114,9 @@ static uint32_t arg_lo_offset(uint8_t arg_index) {
  *   effects:    none (pure)
  */
 static uint32_t arg_hi_offset(uint8_t arg_index) {
+    if (arg_index >= KIRA_SECCOMP_MAX_ARGS_COUNT) {
+        return (uint32_t)offsetof(struct seccomp_data, args);
+    }
     uint32_t base = (uint32_t)offsetof(struct seccomp_data, args)
                     + (uint32_t)arg_index * 8U;
     return host_is_little_endian() ? (base + 4U) : base;
@@ -377,6 +416,28 @@ const char *kira_seccomp_syscall_name_x86_64(int32_t nr) {
  *   terminates: always (O(1))
  *   effects:    none (pure)
  */
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns true iff arch is a supported Linux AUDIT_ARCH_* identifier
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+bool kira_seccomp_arch_is_valid(uint32_t arch) {
+    switch (arch) {
+        case (uint32_t)AUDIT_ARCH_X86_64:
+        case (uint32_t)AUDIT_ARCH_AARCH64:
+        case (uint32_t)AUDIT_ARCH_I386:
+        case (uint32_t)AUDIT_ARCH_ARM:
+#ifdef AUDIT_ARCH_RISCV64
+        case (uint32_t)AUDIT_ARCH_RISCV64:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
 uint32_t kira_seccomp_action_to_ret(kira_seccomp_action_t action) {
     switch (action.kind) {
         case KIRA_SECCOMP_ACT_KILL:
@@ -412,8 +473,12 @@ int kira_seccomp_policy_init(kira_seccomp_policy_t *policy,
     if (!action_is_valid(default_action)) {
         return KIRA_SECCOMP_ERR_INVALID_ACTION;
     }
+    uint32_t resolved_arch = (arch == 0U) ? (uint32_t)AUDIT_ARCH_X86_64 : arch;
+    if (!kira_seccomp_arch_is_valid(resolved_arch)) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
     memset(policy, 0, sizeof(*policy));
-    policy->arch = (arch == 0U) ? (uint32_t)AUDIT_ARCH_X86_64 : arch;
+    policy->arch = resolved_arch;
     policy->arch_mismatch_action = KIRA_SECCOMP_KILL();
     policy->default_action = default_action;
     policy->rule_count = 0U;
@@ -630,6 +695,11 @@ static int parse_policy_line(const char *line_start,
                              bool *is_rule_out,
                              int32_t *nr_out,
                              kira_seccomp_action_t *rule_act_out) {
+    if (has_tokens == NULL || arch_io == NULL || default_io == NULL ||
+        arch_act_io == NULL || is_rule_out == NULL || nr_out == NULL ||
+        rule_act_out == NULL || (line_len > 0U && line_start == NULL)) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
     char buf[256];
     *has_tokens = false;
     *is_rule_out = false;
@@ -677,9 +747,15 @@ static int parse_policy_line(const char *line_start,
     if (ascii_ieq(toks[0], "arch")) {
         if (ascii_ieq(toks[1], "x86_64") || ascii_ieq(toks[1], "AUDIT_ARCH_X86_64")) {
             *arch_io = (uint32_t)AUDIT_ARCH_X86_64;
+        } else if (ascii_ieq(toks[1], "aarch64") || ascii_ieq(toks[1], "arm64") ||
+                   ascii_ieq(toks[1], "AUDIT_ARCH_AARCH64")) {
+            *arch_io = (uint32_t)AUDIT_ARCH_AARCH64;
+        } else if (ascii_ieq(toks[1], "i386") || ascii_ieq(toks[1], "AUDIT_ARCH_I386")) {
+            *arch_io = (uint32_t)AUDIT_ARCH_I386;
         } else {
             uint32_t custom_arch = 0U;
-            if (!parse_u32_token(toks[1], &custom_arch) || custom_arch == 0U) {
+            if (!parse_u32_token(toks[1], &custom_arch) ||
+                !kira_seccomp_arch_is_valid(custom_arch)) {
                 return KIRA_SECCOMP_ERR_PARSE;
             }
             *arch_io = custom_arch;
@@ -832,7 +908,7 @@ typedef struct {
  *   effects:    writes em->buf[em->len], increments em->len, or sets em->err
  */
 static void emit_insn(bpf_emitter_t *em, uint16_t code, uint8_t jt, uint8_t jf, uint32_t k) {
-    if (em->err != KIRA_SECCOMP_OK) {
+    if (em == NULL || em->buf == NULL || em->err != KIRA_SECCOMP_OK) {
         return;
     }
     if (em->len >= BPF_MAXINSNS) {
@@ -880,6 +956,9 @@ static void emit_jump(bpf_emitter_t *em, uint16_t code, uint32_t k, uint8_t jt, 
  *   effects:    none (pure)
  */
 static size_t cmp_insn_count(const kira_seccomp_arg_cmp_t *cmp) {
+    if (cmp == NULL) {
+        return 0U;
+    }
     switch (cmp->op) {
         case KIRA_SECCOMP_CMP_EQ:
         case KIRA_SECCOMP_CMP_NE:
@@ -1034,8 +1113,8 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
         return em.err;
     }
 
-    /* 5. Self-verify generated bytecode before returning */
-    int vrc = kira_seccomp_verify(out_insns, em.len, NULL);
+    /* 5. Strictly self-verify generated bytecode (arch + x32 + bounds) before returning */
+    int vrc = kira_seccomp_verify_filter(out_insns, em.len, policy->arch, NULL);
     if (vrc != KIRA_SECCOMP_OK) {
         return vrc;
     }
@@ -1210,6 +1289,8 @@ int kira_seccomp_verify(const struct sock_filter *insns,
         return KIRA_SECCOMP_ERR_VERIFY;
     }
 
+    uint16_t mem_written = 0U;
+
     for (size_t pc = 0U; pc < len; ++pc) {
         const struct sock_filter *f = &insns[pc];
         const uint16_t code = f->code;
@@ -1238,6 +1319,14 @@ int kira_seccomp_verify(const struct sock_filter *insns,
 
             case BPF_LD | BPF_MEM:
             case BPF_LDX | BPF_MEM:
+                if (k >= BPF_MEMWORDS || (mem_written & (uint16_t)(1U << k)) == 0U) {
+                    if (err_pc_out != NULL) {
+                        *err_pc_out = pc;
+                    }
+                    return KIRA_SECCOMP_ERR_VERIFY;
+                }
+                break;
+
             case BPF_ST:
             case BPF_STX:
                 if (k >= BPF_MEMWORDS) {
@@ -1246,6 +1335,7 @@ int kira_seccomp_verify(const struct sock_filter *insns,
                     }
                     return KIRA_SECCOMP_ERR_VERIFY;
                 }
+                mem_written |= (uint16_t)(1U << k);
                 break;
 
             case BPF_ALU | BPF_ADD | BPF_K:
@@ -1319,6 +1409,84 @@ int kira_seccomp_verify(const struct sock_filter *insns,
             *err_pc_out = len - 1U;
         }
         return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   insns == NULL or readable for len entries; err_pc_out == NULL or writable
+ *   ensures:    returns KIRA_SECCOMP_OK iff kira_seccomp_verify passes, insns[0..1] validate
+ *               expected_arch (or valid AUDIT_ARCH_*), mismatch never returns ALLOW, and
+ *               x86_64 filters reject __X32_SYSCALL_BIT (0x40000000U) prior to ALLOW
+ *   terminates: always (bounded by len <= BPF_MAXINSNS)
+ *   effects:    writes *err_pc_out on verification failure if non-NULL
+ */
+int kira_seccomp_verify_filter(const struct sock_filter *insns,
+                               size_t len,
+                               uint32_t expected_arch,
+                               size_t *err_pc_out) {
+    int vrc = kira_seccomp_verify(insns, len, err_pc_out);
+    if (vrc != KIRA_SECCOMP_OK) {
+        return vrc;
+    }
+    if (len < 4U) {
+        if (err_pc_out != NULL) {
+            *err_pc_out = 0U;
+        }
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    const uint32_t arch_off = (uint32_t)offsetof(struct seccomp_data, arch);
+    if (insns[0].code != (BPF_LD | BPF_W | BPF_ABS) || insns[0].k != arch_off) {
+        if (err_pc_out != NULL) {
+            *err_pc_out = 0U;
+        }
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+    if (insns[1].code != (BPF_JMP | BPF_JEQ | BPF_K) ||
+        !kira_seccomp_arch_is_valid(insns[1].k) ||
+        (expected_arch != 0U && insns[1].k != expected_arch)) {
+        if (err_pc_out != NULL) {
+            *err_pc_out = 1U;
+        }
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    const size_t mismatch_pc = 2U + (size_t)insns[1].jf;
+    if (mismatch_pc >= len ||
+        insns[mismatch_pc].code != (BPF_RET | BPF_K) ||
+        insns[mismatch_pc].k == SECCOMP_RET_ALLOW) {
+        if (err_pc_out != NULL) {
+            *err_pc_out = (mismatch_pc < len) ? mismatch_pc : 1U;
+        }
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    if (insns[1].k == (uint32_t)AUDIT_ARCH_X86_64) {
+        bool seen_x32_check = false;
+        for (size_t pc = 2U; pc < len; ++pc) {
+            const struct sock_filter *f = &insns[pc];
+            if ((f->code == (BPF_ALU | BPF_AND | BPF_K) ||
+                 f->code == (BPF_JMP | BPF_JGE | BPF_K) ||
+                 f->code == (BPF_JMP | BPF_JSET | BPF_K)) &&
+                f->k == (uint32_t)__X32_SYSCALL_BIT) {
+                seen_x32_check = true;
+            }
+            if (f->code == (BPF_RET | BPF_K) && f->k == SECCOMP_RET_ALLOW && !seen_x32_check) {
+                if (err_pc_out != NULL) {
+                    *err_pc_out = pc;
+                }
+                return KIRA_SECCOMP_ERR_VERIFY;
+            }
+        }
+        if (!seen_x32_check) {
+            if (err_pc_out != NULL) {
+                *err_pc_out = 2U;
+            }
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
     }
 
     return KIRA_SECCOMP_OK;
@@ -1537,6 +1705,9 @@ int kira_seccomp_eval(const struct sock_filter *insns,
  *   effects:    writes buf[0..cap-1]
  */
 static void format_seccomp_ret(uint32_t ret, char *buf, size_t cap) {
+    if (buf == NULL || cap == 0U) {
+        return;
+    }
     const uint32_t act = ret & SECCOMP_RET_ACTION_FULL;
     const uint32_t data = ret & SECCOMP_RET_DATA;
     if (act == SECCOMP_RET_ALLOW) {
@@ -1640,6 +1811,7 @@ const char *kira_seccomp_strerror(int err) {
         case KIRA_SECCOMP_ERR_PARSE:           return "Declarative policy parse error";
         case KIRA_SECCOMP_ERR_EVAL:            return "Software BPF interpreter fault";
         case KIRA_SECCOMP_ERR_NOMEM:           return "HugePage arena allocation failed";
+        case KIRA_SECCOMP_ERR_INSTALL:         return "Kernel seccomp filter installation failed";
         default:                               return "Unknown seccomp error";
     }
 }
@@ -1757,6 +1929,202 @@ kira_uring_policy_t kira_seccomp_uring_policy_for_profile(const char *profile) {
     return KIRA_URING_POLICY_ENOSYS;
 }
 
+/*
+ * Contract:
+ *   requires:   profile == NULL or NUL-terminated string
+ *   ensures:    returns matching kira_seccomp_profile_t, failing closed to KIRA_SECCOMP_PROFILE_STRICT
+ *   terminates: always (O(strlen(profile)))
+ *   effects:    none (pure)
+ */
+kira_seccomp_profile_t kira_seccomp_profile_from_name(const char *profile) {
+    if (profile == NULL) {
+        return KIRA_SECCOMP_PROFILE_STRICT;
+    }
+    if (ascii_ieq(profile, "pwa")) {
+        return KIRA_SECCOMP_PROFILE_PWA;
+    }
+    if (ascii_ieq(profile, "network")) {
+        return KIRA_SECCOMP_PROFILE_NETWORK;
+    }
+    if (ascii_ieq(profile, "gaming")) {
+        return KIRA_SECCOMP_PROFILE_GAMING;
+    }
+    if (ascii_ieq(profile, "dev")) {
+        return KIRA_SECCOMP_PROFILE_DEV;
+    }
+    return KIRA_SECCOMP_PROFILE_STRICT;
+}
+
+/*
+ * Contract:
+ *   requires:   policy == NULL or valid policy
+ *   ensures:    adds unconditional rule for syscall_nr only if no unconditional rule exists for it
+ *   terminates: always (bounded by KIRA_SECCOMP_MAX_RULES)
+ *   effects:    appends to policy->rules on KIRA_SECCOMP_OK if not already present
+ */
+static int add_rule_if_absent(kira_seccomp_policy_t *policy,
+                              int32_t syscall_nr,
+                              kira_seccomp_action_t action) {
+    if (policy == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    for (size_t i = 0U; i < policy->rule_count; ++i) {
+        if (policy->rules[i].syscall_nr == syscall_nr &&
+            policy->rules[i].cmp_count == 0U) {
+            return KIRA_SECCOMP_OK;
+        }
+    }
+    return kira_seccomp_policy_add_rule(policy, syscall_nr, action);
+}
+
+/*
+ * Contract:
+ *   requires:   policy == NULL or valid initialized policy
+ *   ensures:    gates io_uring, ptrace, bpf, mount, and userns syscalls according to profile
+ *   terminates: always (bounded by fixed subsystem syscall tables)
+ *   effects:    appends gating rules to *policy
+ */
+int kira_seccomp_policy_apply_profile_gates(kira_seccomp_policy_t *policy,
+                                            kira_seccomp_profile_t profile) {
+    if (policy == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (profile < KIRA_SECCOMP_PROFILE_STRICT || profile > KIRA_SECCOMP_PROFILE_DEV) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+
+    const kira_seccomp_action_t enosys_act = KIRA_SECCOMP_ERRNO(ENOSYS);
+    const kira_seccomp_action_t eperm_act  = KIRA_SECCOMP_ERRNO(EPERM);
+    const kira_seccomp_action_t kill_act   = KIRA_SECCOMP_KILL();
+    const kira_seccomp_action_t log_act    = KIRA_SECCOMP_LOG();
+
+    const kira_seccomp_action_t uring_setup_act =
+        (profile == KIRA_SECCOMP_PROFILE_GAMING || profile == KIRA_SECCOMP_PROFILE_DEV)
+            ? log_act : enosys_act;
+    const kira_seccomp_action_t uring_reg_act =
+        (profile == KIRA_SECCOMP_PROFILE_GAMING) ? eperm_act :
+        (profile == KIRA_SECCOMP_PROFILE_DEV)    ? log_act : enosys_act;
+    const kira_seccomp_action_t ptrace_act =
+        (profile == KIRA_SECCOMP_PROFILE_STRICT || profile == KIRA_SECCOMP_PROFILE_PWA) ? kill_act :
+        (profile == KIRA_SECCOMP_PROFILE_DEV) ? log_act : eperm_act;
+    const kira_seccomp_action_t bpf_act =
+        (profile == KIRA_SECCOMP_PROFILE_STRICT || profile == KIRA_SECCOMP_PROFILE_PWA) ? kill_act :
+        (profile == KIRA_SECCOMP_PROFILE_DEV) ? log_act : eperm_act;
+    const kira_seccomp_action_t mount_act =
+        (profile == KIRA_SECCOMP_PROFILE_DEV) ? eperm_act : kill_act;
+    const kira_seccomp_action_t userns_act =
+        (profile == KIRA_SECCOMP_PROFILE_DEV) ? log_act :
+        (profile == KIRA_SECCOMP_PROFILE_STRICT || profile == KIRA_SECCOMP_PROFILE_PWA) ? kill_act : eperm_act;
+
+    /* 1. io_uring gating (setup=425, enter=426, register=427) */
+    int rc = add_rule_if_absent(policy, 425, uring_setup_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+    rc = add_rule_if_absent(policy, 426, uring_setup_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+    rc = add_rule_if_absent(policy, 427, uring_reg_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+
+    /* 2. ptrace gating (ptrace=101, process_vm_readv=310, process_vm_writev=311) */
+    static const int32_t k_ptrace_nrs[] = { 101, 310, 311 };
+    for (size_t i = 0U; i < sizeof(k_ptrace_nrs) / sizeof(k_ptrace_nrs[0]); ++i) {
+        rc = add_rule_if_absent(policy, k_ptrace_nrs[i], ptrace_act);
+        if (rc != KIRA_SECCOMP_OK) { return rc; }
+    }
+
+    /* 3. bpf / seccomp gating (seccomp=317, bpf=321) */
+    static const int32_t k_bpf_nrs[] = { 317, 321 };
+    for (size_t i = 0U; i < sizeof(k_bpf_nrs) / sizeof(k_bpf_nrs[0]); ++i) {
+        rc = add_rule_if_absent(policy, k_bpf_nrs[i], bpf_act);
+        if (rc != KIRA_SECCOMP_OK) { return rc; }
+    }
+
+    /* 4. mount / pivot_root gating */
+    static const int32_t k_mount_nrs[] = { 155, 165, 166, 428, 429, 430, 431, 432, 442 };
+    for (size_t i = 0U; i < sizeof(k_mount_nrs) / sizeof(k_mount_nrs[0]); ++i) {
+        rc = add_rule_if_absent(policy, k_mount_nrs[i], mount_act);
+        if (rc != KIRA_SECCOMP_OK) { return rc; }
+    }
+
+    /* 5. userns gating (unshare=272, setns=308, clone(CLONE_NEWUSER)=56, clone3=435) */
+    rc = add_rule_if_absent(policy, 272, userns_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+    rc = add_rule_if_absent(policy, 308, userns_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+    kira_seccomp_arg_cmp_t clone_userns_cmp;
+    clone_userns_cmp.arg_index = 0U;
+    clone_userns_cmp.op = KIRA_SECCOMP_CMP_MASKED_EQ;
+    clone_userns_cmp.mask = KIRA_CLONE_NEWUSER;
+    clone_userns_cmp.value = KIRA_CLONE_NEWUSER;
+    rc = kira_seccomp_policy_add_rule_args(policy, 56, userns_act, &clone_userns_cmp, 1U);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+    rc = add_rule_if_absent(policy, 435, userns_act);
+    if (rc != KIRA_SECCOMP_OK) { return rc; }
+
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   profile == NULL or NUL-terminated; arena == NULL or writable kira_seccomp_arena_t
+ *   ensures:    on KIRA_SECCOMP_OK, arena holds a 2 MiB+ MADV_HUGEPAGE-backed compiled & verified filter
+ *   terminates: always (bounded by profile rules)
+ *   effects:    allocates arena->buf and writes compiled policy/bytecode into *arena
+ */
+int kira_seccomp_build_profile_bpf(const char *profile,
+                                   kira_seccomp_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    const kira_seccomp_profile_t prof = kira_seccomp_profile_from_name(profile);
+    int rc = kira_seccomp_arena_init(arena, KIRA_HUGEPAGE_SIZE,
+                                     (uint32_t)AUDIT_ARCH_X86_64, KIRA_SECCOMP_ALLOW());
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    rc = kira_seccomp_policy_apply_profile_gates(arena->policy, prof);
+    if (rc != KIRA_SECCOMP_OK) {
+        kira_seccomp_arena_free(arena);
+        return rc;
+    }
+    rc = kira_seccomp_arena_compile(arena);
+    if (rc != KIRA_SECCOMP_OK) {
+        kira_seccomp_arena_free(arena);
+        return rc;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   prog == NULL or points to valid struct sock_fprog with verified cBPF filter
+ *   ensures:    verifies prog->filter, sets PR_SET_NO_NEW_PRIVS, and installs filter via seccomp(2)/prctl(2)
+ *   terminates: always (O(prog->len) verification + 2 syscalls)
+ *   effects:    modifies calling thread/process seccomp filter state on KIRA_SECCOMP_OK
+ */
+int kira_seccomp_install_filter(const struct sock_fprog *prog, uint32_t flags) {
+    if (prog == NULL || prog->filter == NULL || prog->len == 0U || prog->len > BPF_MAXINSNS) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    int vrc = kira_seccomp_verify_filter(prog->filter, (size_t)prog->len, 0U, NULL);
+    if (vrc != KIRA_SECCOMP_OK) {
+        return vrc;
+    }
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {
+        return KIRA_SECCOMP_ERR_INSTALL;
+    }
+    long rc = syscall((long)__NR_seccomp,
+                      (unsigned long)SECCOMP_SET_MODE_FILTER,
+                      (unsigned long)flags,
+                      prog);
+    if (rc != 0 && errno == ENOSYS && flags == 0U) {
+        rc = (long)prctl(PR_SET_SECCOMP, (unsigned long)SECCOMP_MODE_FILTER, prog, 0L, 0L);
+    }
+    if (rc != 0) {
+        return KIRA_SECCOMP_ERR_INSTALL;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
 /* -------------------------------------------------------------------------
  * 0-float INT8 LSM/syscall anomaly risk scorer & sequence guard
  * ------------------------------------------------------------------------- */
@@ -1768,7 +2136,8 @@ enum {
     KIRA_PHASE_UFFD     = 1U << 3,
     KIRA_PHASE_IOURING  = 1U << 4,
     KIRA_PHASE_MOUNT    = 1U << 5,
-    KIRA_PHASE_MEM_EXEC = 1U << 6
+    KIRA_PHASE_MEM_EXEC = 1U << 6,
+    KIRA_PHASE_USERNS   = 1U << 7
 };
 
 /*
@@ -1834,6 +2203,16 @@ static uint16_t classify_syscall_phase(int32_t nr, const struct seccomp_data *da
         case 319: /* memfd_create */
         case 322: /* execveat */
             ph |= (uint16_t)KIRA_PHASE_MEM_EXEC;
+            break;
+        case 272: /* unshare */
+        case 308: /* setns */
+            ph |= (uint16_t)KIRA_PHASE_USERNS;
+            break;
+        case 56:  /* clone */
+        case 435: /* clone3 */
+            if (data != NULL && (data->args[0] & KIRA_CLONE_NEWUSER) != 0ULL) {
+                ph |= (uint16_t)KIRA_PHASE_USERNS;
+            }
             break;
         case 9:   /* mmap */
         case 10:  /* mprotect */
@@ -1908,14 +2287,20 @@ int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
         case 10:  /* mprotect */
             score += ((data->args[2] & 0x6ULL) == 0x6ULL) ? 40 : 15;
             break;
+        case 272: /* unshare */
+        case 308: /* setns */
+            score += 45;
+            break;
         case 56:  /* clone */
+        case 435: /* clone3 */
+            score += ((data->args[0] & KIRA_CLONE_NEWUSER) != 0ULL) ? 45 : 20;
+            break;
         case 57:  /* fork */
         case 58:  /* vfork */
         case 157: /* prctl */
         case 158: /* arch_prctl */
         case 250: /* keyctl */
         case 310: /* process_vm_readv */
-        case 435: /* clone3 */
             score += 20;
             break;
         case 28:  /* madvise */
@@ -2031,6 +2416,11 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
     if (had_memfd && nr == 322) {
         score += 45;
     }
+    /* Escalate on userns -> mount/bpf/ptrace privilege-escalation sequence */
+    if ((prev_phases & KIRA_PHASE_USERNS) != 0U &&
+        ((cur_phase & (KIRA_PHASE_MOUNT | KIRA_PHASE_BPF | KIRA_PHASE_PTRACE)) != 0U)) {
+        score += 45;
+    }
 
     guard->recent_nrs[guard->head % KIRA_SECCOMP_SEQ_WINDOW] = nr;
     guard->head = (uint8_t)((guard->head + 1U) % KIRA_SECCOMP_SEQ_WINDOW);
@@ -2044,6 +2434,116 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
         guard->peak_score = clamped;
     }
     return clamped;
+}
+
+/* -------------------------------------------------------------------------
+ * 2 MiB+ MADV_HUGEPAGE audit ring buffer (no 4 MiB cap)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract:
+ *   requires:   audit == NULL or points to writable kira_seccomp_audit_arena_t
+ *   ensures:    on KIRA_SECCOMP_OK, audit->buf is backed by >= 2 MiB (no 4 MiB cap) via kira_huge_alloc_tier
+ *   terminates: always (O(1))
+ *   effects:    allocates hugepage/heap memory in audit->buf and initializes *audit
+ */
+int kira_seccomp_audit_arena_init(kira_seccomp_audit_arena_t *audit,
+                                  size_t arena_bytes) {
+    if (audit == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    memset(audit, 0, sizeof(*audit));
+
+    size_t alloc_bytes = (arena_bytes < KIRA_HUGEPAGE_SIZE)
+                             ? KIRA_HUGEPAGE_SIZE
+                             : arena_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &audit->buf)) {
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&audit->buf, alloc_bytes)) {
+        kira_huge_free(&audit->buf);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    size_t total_len = (audit->buf.mapped_len > 0U) ? audit->buf.mapped_len : alloc_bytes;
+    audit->records = (kira_seccomp_audit_record_t *)audit->buf.ptr;
+    audit->cap = total_len / sizeof(kira_seccomp_audit_record_t);
+    if (audit->cap == 0U) {
+        kira_seccomp_audit_arena_free(audit);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   audit initialized; data == NULL or readable struct seccomp_data
+ *   ensures:    appends audit record into ring buffer and increments total_recorded
+ *   terminates: always (O(1))
+ *   effects:    writes audit->records[slot] and updates head/count/total_recorded
+ */
+int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
+                                    const struct seccomp_data *data,
+                                    uint32_t verdict,
+                                    int8_t anomaly_score,
+                                    kira_seccomp_profile_t profile,
+                                    uint16_t phases) {
+    if (audit == NULL || audit->records == NULL || audit->cap == 0U) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    const size_t slot = audit->head % audit->cap;
+    kira_seccomp_audit_record_t *rec = &audit->records[slot];
+    rec->seq = audit->total_recorded;
+    rec->arch = (data != NULL) ? data->arch : 0U;
+    rec->nr = (data != NULL) ? data->nr : -1;
+    rec->verdict = verdict;
+    rec->anomaly_score = anomaly_score;
+    rec->profile = (uint8_t)profile;
+    rec->phases = phases;
+
+    audit->head = (slot + 1U) % audit->cap;
+    if (audit->count < audit->cap) {
+        audit->count++;
+    }
+    audit->total_recorded++;
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   audit initialized; out_rec != NULL; index < audit->count
+ *   ensures:    on KIRA_SECCOMP_OK, *out_rec holds the index-th oldest retained audit record
+ *   terminates: always (O(1))
+ *   effects:    writes *out_rec on success
+ */
+int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
+                                 size_t index,
+                                 kira_seccomp_audit_record_t *out_rec) {
+    if (audit == NULL || audit->records == NULL || audit->cap == 0U || out_rec == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (index >= audit->count) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    size_t start = (audit->count < audit->cap) ? 0U : audit->head;
+    size_t slot = (start + index) % audit->cap;
+    *out_rec = audit->records[slot];
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   audit == NULL or points to kira_seccomp_audit_arena_t
+ *   ensures:    releases audit->buf via kira_huge_free and zeroes *audit
+ *   terminates: always (O(1))
+ *   effects:    unmaps/frees audit->buf and zeroes *audit if non-NULL
+ */
+void kira_seccomp_audit_arena_free(kira_seccomp_audit_arena_t *audit) {
+    if (audit == NULL) {
+        return;
+    }
+    kira_huge_free(&audit->buf);
+    memset(audit, 0, sizeof(*audit));
 }
 
 /* -------------------------------------------------------------------------
@@ -2188,6 +2688,70 @@ int kira_seccomp_selftest(void) {
     if (kira_seccomp_anomaly_guard_step(&guard, &sd) < 75) {
         return KIRA_SECCOMP_ERR_EVAL;
     }
+
+    /* Profile gating for io_uring/ptrace/bpf/mount/userns */
+    kira_seccomp_arena_t prof_arena;
+    rc = kira_seccomp_build_profile_bpf("strict", &prof_arena);
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    /* Strict profile: io_uring_setup -> ENOSYS, ptrace/bpf/mount/unshare -> KILL */
+    sd = (struct seccomp_data){ .arch = (uint32_t)AUDIT_ARCH_X86_64, .nr = 425 };
+    if (kira_seccomp_eval(prof_arena.insns, prof_arena.insn_len, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)ENOSYS)) {
+        kira_seccomp_arena_free(&prof_arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 101; /* ptrace */
+    if (kira_seccomp_eval(prof_arena.insns, prof_arena.insn_len, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        kira_seccomp_arena_free(&prof_arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 321; /* bpf */
+    if (kira_seccomp_eval(prof_arena.insns, prof_arena.insn_len, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        kira_seccomp_arena_free(&prof_arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 165; /* mount */
+    if (kira_seccomp_eval(prof_arena.insns, prof_arena.insn_len, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        kira_seccomp_arena_free(&prof_arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.nr = 56; /* clone(CLONE_NEWUSER) */
+    sd.args[0] = KIRA_CLONE_NEWUSER;
+    if (kira_seccomp_eval(prof_arena.insns, prof_arena.insn_len, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        kira_seccomp_arena_free(&prof_arena);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    kira_seccomp_arena_free(&prof_arena);
+
+    /* 2 MiB+ MADV_HUGEPAGE audit arena (6 MiB, no 4 MiB cap) */
+    kira_seccomp_audit_arena_t audit;
+    rc = kira_seccomp_audit_arena_init(&audit, (size_t)6U * 1024U * 1024U);
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+    if (audit.buf.mapped_len != 0U && audit.buf.mapped_len < (size_t)6U * 1024U * 1024U) {
+        kira_seccomp_audit_arena_free(&audit);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd = (struct seccomp_data){ .arch = (uint32_t)AUDIT_ARCH_X86_64, .nr = 272 }; /* unshare */
+    int8_t s_userns = kira_seccomp_anomaly_guard_step(&guard, &sd);
+    rc = kira_seccomp_audit_arena_record(&audit, &sd, SECCOMP_RET_KILL_PROCESS,
+                                         s_userns, KIRA_SECCOMP_PROFILE_STRICT, guard.phases);
+    kira_seccomp_audit_record_t rec;
+    if (rc != KIRA_SECCOMP_OK ||
+        kira_seccomp_audit_arena_get(&audit, 0U, &rec) != KIRA_SECCOMP_OK ||
+        rec.nr != 272 || rec.anomaly_score < 40) {
+        kira_seccomp_audit_arena_free(&audit);
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    kira_seccomp_audit_arena_free(&audit);
 
     return KIRA_SECCOMP_OK;
 }

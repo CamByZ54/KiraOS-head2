@@ -6,6 +6,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,7 +24,7 @@
  */
 
 /* ============================================================================
- * Volatile zeroization barrier (explicit_bzero + non-elidable fallback)
+ * Volatile zeroization barrier (explicit_bzero + volatile + C11 fence)
  * ============================================================================ */
 
 /*
@@ -41,15 +42,20 @@ void kira_aks_zeroize(void *buf, size_t len) {
     explicit_bzero(buf, len);
 #else
     volatile unsigned char *p = (volatile unsigned char *)buf;
-    while (len-- > 0U) {
+    size_t n = len;
+    while (n-- > 0U) {
         *p++ = 0U;
     }
 #endif
+    /* Volatile read-back barrier + C11 signal fence to defeat dead-store elimination */
+    volatile const unsigned char *vp = (volatile const unsigned char *)buf;
+    (void)*vp;
+    atomic_signal_fence(memory_order_seq_cst);
 }
 
 /* ============================================================================
  * Internal pure-C11 SHA-256 (FIPS 180-4) and RFC 2104 HMAC-SHA256 for
- * hardware-bound key blob digests and KeyMint attestation chain verification.
+ * hardware-bound key blob digests, sealed keystreams, and KeyMint chains.
  * ============================================================================ */
 
 #define AKS_SHA256_BLOCK_LEN 64U
@@ -67,19 +73,26 @@ typedef struct {
 } aks_hmac_sha256_ctx_t;
 
 typedef struct {
-    kira_aks_key_entry_t  *keys;
-    size_t                 key_capacity;
-    size_t                *key_count;
-    uint64_t              *next_handle;
-    uint32_t              *boot_generation;
-    bool                  *device_locked;
-    kira_aks_boot_state_t *verified_boot_state;
-    bool                  *boot_device_locked;
-    uint32_t              *os_version;
-    uint32_t              *os_patchlevel;
-    uint8_t               *root_attest_key;
-    uint64_t              *auth_allow_count;
-    uint64_t              *auth_deny_count;
+    kira_aks_key_entry_t   *keys;
+    size_t                  key_capacity;
+    size_t                 *key_count;
+    kira_aks_audit_entry_t *audit_log;
+    size_t                  audit_capacity;
+    size_t                 *audit_count;
+    size_t                 *audit_head;
+    uint64_t               *audit_seq;
+    uint64_t               *next_handle;
+    uint32_t               *boot_generation;
+    uint32_t               *anti_rollback_epoch;
+    bool                    deterministic_seed;
+    bool                   *device_locked;
+    kira_aks_boot_state_t  *verified_boot_state;
+    bool                   *boot_device_locked;
+    uint32_t               *os_version;
+    uint32_t               *os_patchlevel;
+    uint8_t                *root_attest_key;
+    uint64_t               *auth_allow_count;
+    uint64_t               *auth_deny_count;
 } aks_store_view_t;
 
 static const uint32_t aks_sha256_k[64] = {
@@ -109,7 +122,11 @@ static const uint32_t aks_sha256_k[64] = {
  * effects:    none (pure).
  */
 static inline uint32_t aks_rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32U - n));
+    uint32_t shift = n & 31U;
+    if (shift == 0U) {
+        return x;
+    }
+    return (x >> shift) | (x << (32U - shift));
 }
 
 /*
@@ -120,6 +137,9 @@ static inline uint32_t aks_rotr32(uint32_t x, uint32_t n) {
  * effects:    mutates ctx->state.
  */
 static void aks_sha256_transform(aks_sha256_ctx_t *ctx, const uint8_t block[64]) {
+    if (ctx == NULL || block == NULL) {
+        return;
+    }
     uint32_t w[64];
     for (size_t i = 0; i < 16U; ++i) {
         w[i] = ((uint32_t)block[i * 4U] << 24) |
@@ -180,6 +200,9 @@ static void aks_sha256_transform(aks_sha256_ctx_t *ctx, const uint8_t block[64])
  * effects:    writes *ctx.
  */
 static void aks_sha256_init(aks_sha256_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
     ctx->datalen = 0U;
     ctx->bitlen = 0U;
     ctx->state[0] = 0x6a09e667U;
@@ -200,6 +223,9 @@ static void aks_sha256_init(aks_sha256_ctx_t *ctx) {
  * effects:    mutates *ctx.
  */
 static void aks_sha256_update(aks_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (ctx == NULL || (len > 0U && data == NULL)) {
+        return;
+    }
     for (size_t i = 0; i < len; ++i) {
         ctx->data[ctx->datalen++] = data[i];
         if (ctx->datalen == AKS_SHA256_BLOCK_LEN) {
@@ -218,6 +244,9 @@ static void aks_sha256_update(aks_sha256_ctx_t *ctx, const uint8_t *data, size_t
  * effects:    mutates *ctx.
  */
 static void aks_sha256_update_u32(aks_sha256_ctx_t *ctx, uint32_t v) {
+    if (ctx == NULL) {
+        return;
+    }
     uint8_t b[4] = {
         (uint8_t)((v >> 24) & 0xFFU),
         (uint8_t)((v >> 16) & 0xFFU),
@@ -235,6 +264,9 @@ static void aks_sha256_update_u32(aks_sha256_ctx_t *ctx, uint32_t v) {
  * effects:    mutates *ctx.
  */
 static void aks_sha256_update_u64(aks_sha256_ctx_t *ctx, uint64_t v) {
+    if (ctx == NULL) {
+        return;
+    }
     uint8_t b[8] = {
         (uint8_t)((v >> 56) & 0xFFU),
         (uint8_t)((v >> 48) & 0xFFU),
@@ -256,8 +288,17 @@ static void aks_sha256_update_u64(aks_sha256_ctx_t *ctx, uint64_t v) {
  * effects:    writes hash[0..31] and zeroizes *ctx.
  */
 static void aks_sha256_final(aks_sha256_ctx_t *ctx, uint8_t hash[KIRA_AKS_DIGEST_LEN]) {
+    if (ctx == NULL || hash == NULL) {
+        if (ctx != NULL) {
+            kira_aks_zeroize(ctx, sizeof(*ctx));
+        }
+        return;
+    }
     size_t i = ctx->datalen;
-    ctx->bitlen += (uint64_t)ctx->datalen * 8U;
+    if (i >= AKS_SHA256_BLOCK_LEN) {
+        i = 0U;
+    }
+    ctx->bitlen += (uint64_t)i * 8U;
 
     ctx->data[i++] = 0x80U;
     if (i > 56U) {
@@ -296,6 +337,9 @@ static void aks_sha256_final(aks_sha256_ctx_t *ctx, uint8_t hash[KIRA_AKS_DIGEST
 static void aks_hmac_sha256_init(aks_hmac_sha256_ctx_t *hctx,
                                  const uint8_t *key,
                                  size_t key_len) {
+    if (hctx == NULL || (key_len > 0U && key == NULL)) {
+        return;
+    }
     uint8_t k_block[AKS_SHA256_BLOCK_LEN];
     uint8_t ipad[AKS_SHA256_BLOCK_LEN];
     memset(k_block, 0, sizeof(k_block));
@@ -331,6 +375,9 @@ static void aks_hmac_sha256_init(aks_hmac_sha256_ctx_t *hctx,
 static void aks_hmac_sha256_update(aks_hmac_sha256_ctx_t *hctx,
                                    const uint8_t *data,
                                    size_t len) {
+    if (hctx == NULL || (len > 0U && data == NULL)) {
+        return;
+    }
     aks_sha256_update(&hctx->inner, data, len);
 }
 
@@ -342,6 +389,9 @@ static void aks_hmac_sha256_update(aks_hmac_sha256_ctx_t *hctx,
  * effects:    mutates hctx->inner.
  */
 static void aks_hmac_sha256_update_u32(aks_hmac_sha256_ctx_t *hctx, uint32_t v) {
+    if (hctx == NULL) {
+        return;
+    }
     aks_sha256_update_u32(&hctx->inner, v);
 }
 
@@ -353,6 +403,9 @@ static void aks_hmac_sha256_update_u32(aks_hmac_sha256_ctx_t *hctx, uint32_t v) 
  * effects:    mutates hctx->inner.
  */
 static void aks_hmac_sha256_update_u64(aks_hmac_sha256_ctx_t *hctx, uint64_t v) {
+    if (hctx == NULL) {
+        return;
+    }
     aks_sha256_update_u64(&hctx->inner, v);
 }
 
@@ -365,6 +418,12 @@ static void aks_hmac_sha256_update_u64(aks_hmac_sha256_ctx_t *hctx, uint64_t v) 
  */
 static void aks_hmac_sha256_final(aks_hmac_sha256_ctx_t *hctx,
                                   uint8_t out[KIRA_AKS_DIGEST_LEN]) {
+    if (hctx == NULL || out == NULL) {
+        if (hctx != NULL) {
+            kira_aks_zeroize(hctx, sizeof(*hctx));
+        }
+        return;
+    }
     uint8_t inner_digest[KIRA_AKS_DIGEST_LEN];
     aks_sha256_final(&hctx->inner, inner_digest);
 
@@ -380,12 +439,18 @@ static void aks_hmac_sha256_final(aks_hmac_sha256_ctx_t *hctx,
 
 /*
  * Constant-time byte-array equality check (resistant to early-exit timing leaks).
- * requires:   a != NULL, b != NULL.
+ * requires:   a != NULL, b != NULL (when len > 0).
  * ensures:    returns true iff a[0..len-1] == b[0..len-1], scanning all len bytes.
  * terminates: O(len)
  * effects:    none (read-only).
  */
 static bool aks_consttime_eq(const uint8_t *a, const uint8_t *b, size_t len) {
+    if (len == 0U) {
+        return true;
+    }
+    if (a == NULL || b == NULL) {
+        return false;
+    }
     volatile uint8_t diff = 0U;
     for (size_t i = 0; i < len; ++i) {
         diff = (uint8_t)(diff | (uint8_t)(a[i] ^ b[i]));
@@ -405,6 +470,9 @@ static bool aks_consttime_eq(const uint8_t *a, const uint8_t *b, size_t len) {
  * effects:    writes [buf, buf + len).
  */
 static bool aks_fill_random(uint8_t *buf, size_t len) {
+    if (buf == NULL || len == 0U) {
+        return len == 0U;
+    }
     size_t offset = 0U;
 
 #if defined(__linux__)
@@ -452,6 +520,9 @@ static bool aks_fill_random(uint8_t *buf, size_t len) {
  * effects:    writes seed[0..31].
  */
 static void aks_provision_seed(const void *salt_ptr, uint8_t seed[KIRA_AKS_DIGEST_LEN]) {
+    if (seed == NULL) {
+        return;
+    }
     if (!aks_fill_random(seed, KIRA_AKS_DIGEST_LEN)) {
         static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-FALLBACK";
         struct timespec ts;
@@ -555,6 +626,20 @@ static bool aks_valid_boot_state(kira_aks_boot_state_t state) {
 }
 
 /*
+ * Validate Keystore2 KeyDescriptor domain enum value.
+ * requires:   none
+ * ensures:    returns true iff domain is a defined kira_aks_key_domain_t.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool aks_valid_domain(kira_aks_key_domain_t domain) {
+    return domain == KIRA_AKS_DOMAIN_APP ||
+           domain == KIRA_AKS_DOMAIN_GRANT ||
+           domain == KIRA_AKS_DOMAIN_SELINUX ||
+           domain == KIRA_AKS_DOMAIN_KEY_ID;
+}
+
+/*
  * Validate key authorization attributes and active/expiration window ordering.
  * requires:   none
  * ensures:    returns true iff attrs != NULL and all fields satisfy KeyMint invariants.
@@ -583,6 +668,27 @@ static bool aks_valid_attrs(const kira_aks_auth_attrs_t *attrs) {
 }
 
 /*
+ * Compute sealed key material length (in bytes) from KeyMint algorithm & key_size_bits.
+ * requires:   attrs != NULL.
+ * ensures:    returns bounded length in [16, KIRA_AKS_MAX_SEALED_KEY_LEN].
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint16_t aks_sealed_key_len_for_attrs(const kira_aks_auth_attrs_t *attrs) {
+    if (attrs == NULL || attrs->key_size_bits == 0U) {
+        return 32U;
+    }
+    size_t bytes = ((size_t)attrs->key_size_bits + 7U) / 8U;
+    if (bytes < 16U) {
+        bytes = 16U;
+    }
+    if (bytes > KIRA_AKS_MAX_SEALED_KEY_LEN) {
+        bytes = KIRA_AKS_MAX_SEALED_KEY_LEN;
+    }
+    return (uint16_t)bytes;
+}
+
+/*
  * Build a non-owning view over a fixed kira_aks_store_t.
  * requires:   store != NULL.
  * ensures:    returns aks_store_view_t bound to *store.
@@ -590,21 +696,31 @@ static bool aks_valid_attrs(const kira_aks_auth_attrs_t *attrs) {
  * effects:    none (pure).
  */
 static aks_store_view_t aks_view_from_store(kira_aks_store_t *store) {
-    aks_store_view_t v = {
-        .keys = store->keys,
-        .key_capacity = KIRA_AKS_MAX_KEYS,
-        .key_count = &store->key_count,
-        .next_handle = &store->next_handle,
-        .boot_generation = &store->boot_generation,
-        .device_locked = &store->device_locked,
-        .verified_boot_state = &store->verified_boot_state,
-        .boot_device_locked = &store->boot_device_locked,
-        .os_version = &store->os_version,
-        .os_patchlevel = &store->os_patchlevel,
-        .root_attest_key = store->root_attest_key,
-        .auth_allow_count = &store->auth_allow_count,
-        .auth_deny_count = &store->auth_deny_count
-    };
+    aks_store_view_t v;
+    memset(&v, 0, sizeof(v));
+    if (store == NULL) {
+        return v;
+    }
+    v.keys = store->keys;
+    v.key_capacity = KIRA_AKS_MAX_KEYS;
+    v.key_count = &store->key_count;
+    v.audit_log = NULL;
+    v.audit_capacity = 0U;
+    v.audit_count = NULL;
+    v.audit_head = NULL;
+    v.audit_seq = NULL;
+    v.next_handle = &store->next_handle;
+    v.boot_generation = &store->boot_generation;
+    v.anti_rollback_epoch = &store->anti_rollback_epoch;
+    v.deterministic_seed = store->deterministic_seed;
+    v.device_locked = &store->device_locked;
+    v.verified_boot_state = &store->verified_boot_state;
+    v.boot_device_locked = &store->boot_device_locked;
+    v.os_version = &store->os_version;
+    v.os_patchlevel = &store->os_patchlevel;
+    v.root_attest_key = store->root_attest_key;
+    v.auth_allow_count = &store->auth_allow_count;
+    v.auth_deny_count = &store->auth_deny_count;
     return v;
 }
 
@@ -616,39 +732,95 @@ static aks_store_view_t aks_view_from_store(kira_aks_store_t *store) {
  * effects:    none (pure).
  */
 static aks_store_view_t aks_view_from_vault(kira_aks_vault_t *vault) {
-    aks_store_view_t v = {
-        .keys = vault->keys,
-        .key_capacity = vault->key_capacity,
-        .key_count = &vault->key_count,
-        .next_handle = &vault->next_handle,
-        .boot_generation = &vault->boot_generation,
-        .device_locked = &vault->device_locked,
-        .verified_boot_state = &vault->verified_boot_state,
-        .boot_device_locked = &vault->boot_device_locked,
-        .os_version = &vault->os_version,
-        .os_patchlevel = &vault->os_patchlevel,
-        .root_attest_key = vault->root_attest_key,
-        .auth_allow_count = &vault->auth_allow_count,
-        .auth_deny_count = &vault->auth_deny_count
-    };
+    aks_store_view_t v;
+    memset(&v, 0, sizeof(v));
+    if (vault == NULL) {
+        return v;
+    }
+    v.keys = vault->keys;
+    v.key_capacity = vault->key_capacity;
+    v.key_count = &vault->key_count;
+    v.audit_log = vault->audit_log;
+    v.audit_capacity = vault->audit_capacity;
+    v.audit_count = &vault->audit_count;
+    v.audit_head = &vault->audit_head;
+    v.audit_seq = &vault->audit_seq;
+    v.next_handle = &vault->next_handle;
+    v.boot_generation = &vault->boot_generation;
+    v.anti_rollback_epoch = &vault->anti_rollback_epoch;
+    v.deterministic_seed = vault->deterministic_seed;
+    v.device_locked = &vault->device_locked;
+    v.verified_boot_state = &vault->verified_boot_state;
+    v.boot_device_locked = &vault->boot_device_locked;
+    v.os_version = &vault->os_version;
+    v.os_patchlevel = &vault->os_patchlevel;
+    v.root_attest_key = vault->root_attest_key;
+    v.auth_allow_count = &vault->auth_allow_count;
+    v.auth_deny_count = &vault->auth_deny_count;
     return v;
 }
 
 /*
- * Constant-scan lookup of (uid, alias) across all key_capacity slots.
+ * Append an audit event into the hugepage-backed circular audit ring when present.
+ * requires:   view != NULL.
+ * ensures:    if view->audit_log != NULL && view->audit_capacity > 0, records entry.
+ * terminates: O(1)
+ * effects:    updates view->audit_log ring buffer and counters.
+ */
+static void aks_view_record_audit(aks_store_view_t *view,
+                                  uint64_t timestamp_sec,
+                                  kira_aks_audit_op_t op,
+                                  kira_aks_key_domain_t domain,
+                                  uint32_t uid,
+                                  int64_t namespace_id,
+                                  uint64_t key_handle,
+                                  bool allowed,
+                                  kira_aks_deny_reason_t deny_reason) {
+    if (view == NULL || view->audit_log == NULL || view->audit_capacity == 0U ||
+        view->audit_count == NULL || view->audit_head == NULL || view->audit_seq == NULL) {
+        return;
+    }
+    size_t idx = *view->audit_head % view->audit_capacity;
+    kira_aks_audit_entry_t *e = &view->audit_log[idx];
+    e->seq = ++(*view->audit_seq);
+    e->timestamp_sec = timestamp_sec;
+    e->op = op;
+    e->domain = domain;
+    e->uid = uid;
+    e->namespace_id = namespace_id;
+    e->key_handle = key_handle;
+    e->epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 0U;
+    e->allowed = allowed;
+    e->deny_reason = deny_reason;
+
+    *view->audit_head = (idx + 1U) % view->audit_capacity;
+    if (*view->audit_count < view->audit_capacity) {
+        (*view->audit_count)++;
+    }
+}
+
+/*
+ * Constant-scan lookup of (domain, uid, namespace_id, alias) across all key_capacity slots.
  * requires:   keys != NULL (when key_capacity > 0), alias != NULL.
- * ensures:    returns slot index >= 0 iff matching (uid, alias) is in_use, else -1.
+ * ensures:    returns slot index >= 0 iff matching tuple is in_use, else -1.
  * terminates: O(key_capacity)
  * effects:    none (read-only).
  */
-static ssize_t aks_find_slot(const kira_aks_key_entry_t *keys,
-                             size_t key_capacity,
-                             uint32_t uid,
-                             const char *alias) {
+static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
+                                size_t key_capacity,
+                                kira_aks_key_domain_t domain,
+                                uint32_t uid,
+                                int64_t namespace_id,
+                                const char *alias) {
+    if (keys == NULL || alias == NULL || key_capacity == 0U) {
+        return -1;
+    }
     ssize_t found = -1;
     for (size_t i = 0U; i < key_capacity; ++i) {
         if (keys[i].in_use &&
+            keys[i].domain == domain &&
             keys[i].uid == uid &&
+            keys[i].namespace_id == namespace_id &&
             strcmp(keys[i].alias, alias) == 0) {
             if (found < 0) {
                 found = (ssize_t)i;
@@ -659,25 +831,41 @@ static ssize_t aks_find_slot(const kira_aks_key_entry_t *keys,
 }
 
 /*
- * Constant-scan check whether alias exists under a different UID.
+ * Constant-scan check whether alias exists under a different UID or namespace.
+ * Sets *out_other_uid and *out_other_ns to distinguish UID vs namespace isolation violations.
  * requires:   keys != NULL (when key_capacity > 0), alias != NULL.
- * ensures:    returns true iff another UID owns an in-use slot with alias.
+ * ensures:    outputs reflect whether alias exists under another UID or namespace.
  * terminates: O(key_capacity)
- * effects:    none (read-only).
+ * effects:    writes *out_other_uid and *out_other_ns when non-NULL.
  */
-static bool aks_alias_exists_other_uid(const kira_aks_key_entry_t *keys,
-                                       size_t key_capacity,
-                                       uint32_t caller_uid,
-                                       const char *alias) {
-    bool exists = false;
-    for (size_t i = 0U; i < key_capacity; ++i) {
-        if (keys[i].in_use &&
-            keys[i].uid != caller_uid &&
-            strcmp(keys[i].alias, alias) == 0) {
-            exists = true;
+static void aks_alias_exists_other_scope(const kira_aks_key_entry_t *keys,
+                                         size_t key_capacity,
+                                         kira_aks_key_domain_t caller_domain,
+                                         uint32_t caller_uid,
+                                         int64_t caller_ns,
+                                         const char *alias,
+                                         bool *out_other_uid,
+                                         bool *out_other_ns) {
+    bool other_uid = false;
+    bool other_ns = false;
+    if (keys != NULL && alias != NULL) {
+        for (size_t i = 0U; i < key_capacity; ++i) {
+            if (keys[i].in_use && strcmp(keys[i].alias, alias) == 0) {
+                if (keys[i].uid != caller_uid) {
+                    other_uid = true;
+                } else if (keys[i].domain != caller_domain ||
+                           keys[i].namespace_id != caller_ns) {
+                    other_ns = true;
+                }
+            }
         }
     }
-    return exists;
+    if (out_other_uid != NULL) {
+        *out_other_uid = other_uid;
+    }
+    if (out_other_ns != NULL) {
+        *out_other_ns = other_ns;
+    }
 }
 
 /*
@@ -688,6 +876,9 @@ static bool aks_alias_exists_other_uid(const kira_aks_key_entry_t *keys,
  * effects:    mutates *hctx.
  */
 static void aks_hmac_attrs(aks_hmac_sha256_ctx_t *hctx, const kira_aks_auth_attrs_t *attrs) {
+    if (hctx == NULL || attrs == NULL) {
+        return;
+    }
     aks_hmac_sha256_update_u32(hctx, attrs->purpose_mask);
     aks_hmac_sha256_update_u32(hctx, (uint32_t)attrs->security_level);
     aks_hmac_sha256_update_u32(hctx, (uint32_t)attrs->algorithm);
@@ -703,39 +894,141 @@ static void aks_hmac_attrs(aks_hmac_sha256_ctx_t *hctx, const kira_aks_auth_attr
 }
 
 /*
+ * Hardware-seal freshly provisioned key material into entry->sealed_key_blob.
+ * Uses root_attest_key + nonce + (domain, uid, namespace_id, handle) to derive
+ * a two-block HMAC-SHA256 keystream XORed with CSPRNG key material.
+ * requires:   root_attest_key != NULL, entry != NULL.
+ * ensures:    entry->sealed_key_len <= KIRA_AKS_MAX_SEALED_KEY_LEN and plaintext zeroized.
+ * terminates: O(1)
+ * effects:    populates entry->sealed_key_len, sealed_key_nonce, sealed_key_blob.
+ */
+static void aks_seal_key_material(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+                                  bool deterministic,
+                                  kira_aks_key_entry_t *entry) {
+    if (root_attest_key == NULL || entry == NULL) {
+        return;
+    }
+    static const uint8_t seal_domain[] = "KIRAOS-KEYMINT-SEAL-STREAM-V1";
+    uint16_t klen = aks_sealed_key_len_for_attrs(&entry->attrs);
+    entry->sealed_key_len = klen;
+
+    if (deterministic || !aks_fill_random(entry->sealed_key_nonce, KIRA_AKS_NONCE_LEN)) {
+        aks_hmac_sha256_ctx_t nctx;
+        uint8_t nbuf[KIRA_AKS_DIGEST_LEN];
+        aks_hmac_sha256_init(&nctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update(&nctx, seal_domain, sizeof(seal_domain) - 1U);
+        aks_hmac_sha256_update_u32(&nctx, (uint32_t)entry->domain);
+        aks_hmac_sha256_update_u32(&nctx, entry->uid);
+        aks_hmac_sha256_update_u64(&nctx, (uint64_t)entry->namespace_id);
+        aks_hmac_sha256_update_u64(&nctx, entry->key_handle);
+        aks_hmac_sha256_update_u64(&nctx, entry->created_at_sec);
+        aks_hmac_sha256_final(&nctx, nbuf);
+        memcpy(entry->sealed_key_nonce, nbuf, KIRA_AKS_NONCE_LEN);
+        kira_aks_zeroize(nbuf, sizeof(nbuf));
+    }
+
+    uint8_t plaintext_key[KIRA_AKS_MAX_SEALED_KEY_LEN];
+    if (deterministic || !aks_fill_random(plaintext_key, klen)) {
+        aks_hmac_sha256_ctx_t pctx;
+        uint8_t d1[KIRA_AKS_DIGEST_LEN];
+        uint8_t d2[KIRA_AKS_DIGEST_LEN];
+        aks_hmac_sha256_init(&pctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update(&pctx, entry->sealed_key_nonce, KIRA_AKS_NONCE_LEN);
+        aks_hmac_sha256_update_u64(&pctx, entry->key_handle);
+        aks_hmac_sha256_final(&pctx, d1);
+        aks_hmac_sha256_init(&pctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update(&pctx, d1, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update_u32(&pctx, entry->uid);
+        aks_hmac_sha256_final(&pctx, d2);
+        memcpy(plaintext_key, d1, KIRA_AKS_DIGEST_LEN);
+        memcpy(plaintext_key + KIRA_AKS_DIGEST_LEN, d2, KIRA_AKS_DIGEST_LEN);
+        kira_aks_zeroize(d1, sizeof(d1));
+        kira_aks_zeroize(d2, sizeof(d2));
+    }
+
+    /* Generate 64-byte keystream from 2 HMAC-SHA256 blocks */
+    uint8_t keystream[KIRA_AKS_MAX_SEALED_KEY_LEN];
+    for (uint32_t blk = 0U; blk < 2U; ++blk) {
+        aks_hmac_sha256_ctx_t sctx;
+        aks_hmac_sha256_init(&sctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update(&sctx, seal_domain, sizeof(seal_domain) - 1U);
+        aks_hmac_sha256_update_u32(&sctx, (uint32_t)entry->domain);
+        aks_hmac_sha256_update_u32(&sctx, entry->uid);
+        aks_hmac_sha256_update_u64(&sctx, (uint64_t)entry->namespace_id);
+        aks_hmac_sha256_update_u64(&sctx, entry->key_handle);
+        aks_hmac_sha256_update(&sctx, entry->sealed_key_nonce, KIRA_AKS_NONCE_LEN);
+        aks_hmac_sha256_update_u32(&sctx, blk);
+        aks_hmac_sha256_final(&sctx, keystream + (blk * KIRA_AKS_DIGEST_LEN));
+    }
+
+    for (size_t i = 0U; i < klen; ++i) {
+        entry->sealed_key_blob[i] = (uint8_t)(plaintext_key[i] ^ keystream[i]);
+    }
+
+    kira_aks_zeroize(plaintext_key, sizeof(plaintext_key));
+    kira_aks_zeroize(keystream, sizeof(keystream));
+}
+
+/*
  * Compute domain-separated HMAC-SHA256 key-blob integrity MAC for a slot.
- * requires:   root_attest_key != NULL, entry != NULL, out != NULL.
- * ensures:    out[0..31] holds MAC binding root_attest_key, uid, handle, alias, attrs.
- * terminates: O(alias_len)
+ * requires:   root_attest_key != NULL, entry != NULL, out != NULL,
+ *             entry->sealed_key_len <= KIRA_AKS_MAX_SEALED_KEY_LEN.
+ * ensures:    out[0..31] holds MAC binding root_attest_key, domain, uid, namespace,
+ *             handle, epoch, alias, attrs, and sealed_key_blob.
+ * terminates: O(alias_len + sealed_key_len)
  * effects:    writes out[0..31].
  */
 static void aks_compute_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                         const kira_aks_key_entry_t *entry,
                                         uint8_t out[KIRA_AKS_DIGEST_LEN]) {
-    static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-BLOB-V1";
+    if (root_attest_key == NULL || entry == NULL || out == NULL) {
+        return;
+    }
+    static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-BLOB-V2";
     aks_hmac_sha256_ctx_t hctx;
     size_t alias_len = strnlen(entry->alias, KIRA_AKS_MAX_ALIAS_LEN);
+    size_t sk_len = (entry->sealed_key_len <= KIRA_AKS_MAX_SEALED_KEY_LEN)
+                        ? (size_t)entry->sealed_key_len
+                        : 0U;
 
     aks_hmac_sha256_init(&hctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
     aks_hmac_sha256_update(&hctx, domain, sizeof(domain) - 1U);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)entry->domain);
     aks_hmac_sha256_update_u32(&hctx, entry->uid);
+    aks_hmac_sha256_update_u64(&hctx, (uint64_t)entry->namespace_id);
     aks_hmac_sha256_update_u64(&hctx, entry->key_handle);
     aks_hmac_sha256_update_u64(&hctx, entry->created_at_sec);
+    aks_hmac_sha256_update_u32(&hctx, entry->created_epoch);
+    aks_hmac_sha256_update_u32(&hctx, entry->min_allowed_epoch);
     aks_hmac_sha256_update_u32(&hctx, (uint32_t)alias_len);
     aks_hmac_sha256_update(&hctx, (const uint8_t *)entry->alias, alias_len);
     aks_hmac_attrs(&hctx, &entry->attrs);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)sk_len);
+    aks_hmac_sha256_update(&hctx, entry->sealed_key_nonce, KIRA_AKS_NONCE_LEN);
+    if (sk_len > 0U) {
+        aks_hmac_sha256_update(&hctx, entry->sealed_key_blob, sk_len);
+    }
     aks_hmac_sha256_final(&hctx, out);
 }
 
 /*
- * Verify key-blob MAC in constant time against root_attest_key.
+ * Verify key-blob MAC and structural bounds in constant time against root_attest_key.
  * requires:   root_attest_key != NULL, entry != NULL.
- * ensures:    returns true iff recomputed MAC matches entry->key_blob_digest.
- * terminates: O(alias_len)
+ * ensures:    returns true iff sealed_key_len is bounded and MAC matches entry->key_blob_digest.
+ * terminates: O(alias_len + sealed_key_len)
  * effects:    none (zeroizes temporary digest).
  */
 static bool aks_verify_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                        const kira_aks_key_entry_t *entry) {
+    if (root_attest_key == NULL || entry == NULL) {
+        return false;
+    }
+    if (entry->sealed_key_len == 0U ||
+        entry->sealed_key_len > KIRA_AKS_MAX_SEALED_KEY_LEN ||
+        !aks_valid_domain(entry->domain) ||
+        !aks_valid_attrs(&entry->attrs)) {
+        return false;
+    }
     uint8_t expected[KIRA_AKS_DIGEST_LEN];
     aks_compute_key_blob_digest(root_attest_key, entry, expected);
     bool ok = aks_consttime_eq(expected, entry->key_blob_digest, KIRA_AKS_DIGEST_LEN);
@@ -744,9 +1037,51 @@ static bool aks_verify_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DI
 }
 
 /*
+ * Compute MAC tag over an exported kira_aks_sealed_blob_t.
+ * requires:   root_attest_key != NULL, blob != NULL, out != NULL,
+ *             blob->sealed_key_len <= KIRA_AKS_MAX_SEALED_KEY_LEN.
+ * ensures:    out[0..31] holds authenticated tag binding all blob fields.
+ * terminates: O(alias_len + sealed_key_len)
+ * effects:    writes out[0..31].
+ */
+static void aks_compute_sealed_blob_mac(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+                                        const kira_aks_sealed_blob_t *blob,
+                                        uint8_t out[KIRA_AKS_DIGEST_LEN]) {
+    if (root_attest_key == NULL || blob == NULL || out == NULL) {
+        return;
+    }
+    static const uint8_t domain[] = "KIRAOS-KEYMINT-EXPORTED-BLOB-V1";
+    aks_hmac_sha256_ctx_t hctx;
+    size_t alias_len = strnlen(blob->alias, KIRA_AKS_MAX_ALIAS_LEN);
+    size_t sk_len = (blob->sealed_key_len <= KIRA_AKS_MAX_SEALED_KEY_LEN)
+                        ? (size_t)blob->sealed_key_len
+                        : 0U;
+
+    aks_hmac_sha256_init(&hctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+    aks_hmac_sha256_update(&hctx, domain, sizeof(domain) - 1U);
+    aks_hmac_sha256_update_u32(&hctx, blob->magic);
+    aks_hmac_sha256_update_u32(&hctx, blob->version);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)blob->domain);
+    aks_hmac_sha256_update_u32(&hctx, blob->uid);
+    aks_hmac_sha256_update_u64(&hctx, (uint64_t)blob->namespace_id);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)alias_len);
+    aks_hmac_sha256_update(&hctx, (const uint8_t *)blob->alias, alias_len);
+    aks_hmac_sha256_update_u64(&hctx, blob->key_handle);
+    aks_hmac_sha256_update_u32(&hctx, blob->epoch);
+    aks_hmac_sha256_update_u32(&hctx, blob->min_allowed_epoch);
+    aks_hmac_attrs(&hctx, &blob->attrs);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)sk_len);
+    aks_hmac_sha256_update(&hctx, blob->nonce, KIRA_AKS_NONCE_LEN);
+    if (sk_len > 0U) {
+        aks_hmac_sha256_update(&hctx, blob->sealed_key, sk_len);
+    }
+    aks_hmac_sha256_final(&hctx, out);
+}
+
+/*
  * Derive 2-tier hardware attestation leaf key from root_attest_key:
- *   Tier 1: boot_chain_key = HMAC(root, "KIRAOS-HW-BOOT-CHAIN-V1" || boot metadata)
- *   Tier 2: leaf_key       = HMAC(boot_chain_key, "KIRAOS-HW-LEAF-CHAIN-V1" || sec levels || uid || handle)
+ *   Tier 1: boot_chain_key = HMAC(root, "KIRAOS-HW-BOOT-CHAIN-V2" || boot metadata || epoch)
+ *   Tier 2: leaf_key       = HMAC(boot_chain_key, "KIRAOS-HW-LEAF-CHAIN-V2" || sec levels || domain || uid || ns || handle)
  * requires:   root_attest_key != NULL, attest != NULL, leaf_key_out != NULL.
  * ensures:    leaf_key_out holds derived 32-byte key; intermediate boot_chain_key zeroized.
  * terminates: O(1)
@@ -755,8 +1090,11 @@ static bool aks_verify_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DI
 static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                         const kira_aks_attestation_t *attest,
                                         uint8_t leaf_key_out[KIRA_AKS_DIGEST_LEN]) {
-    static const uint8_t boot_domain[] = "KIRAOS-HW-BOOT-CHAIN-V1";
-    static const uint8_t leaf_domain[] = "KIRAOS-HW-LEAF-CHAIN-V1";
+    if (root_attest_key == NULL || attest == NULL || leaf_key_out == NULL) {
+        return;
+    }
+    static const uint8_t boot_domain[] = "KIRAOS-HW-BOOT-CHAIN-V2";
+    static const uint8_t leaf_domain[] = "KIRAOS-HW-LEAF-CHAIN-V2";
 
     uint8_t boot_chain_key[KIRA_AKS_DIGEST_LEN];
     aks_hmac_sha256_ctx_t bctx;
@@ -768,6 +1106,7 @@ static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_D
     aks_hmac_sha256_update_u32(&bctx, attest->os_version);
     aks_hmac_sha256_update_u32(&bctx, attest->os_patchlevel);
     aks_hmac_sha256_update_u32(&bctx, attest->boot_generation);
+    aks_hmac_sha256_update_u32(&bctx, attest->anti_rollback_epoch);
     aks_hmac_sha256_final(&bctx, boot_chain_key);
 
     aks_hmac_sha256_ctx_t lctx;
@@ -775,7 +1114,9 @@ static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_D
     aks_hmac_sha256_update(&lctx, leaf_domain, sizeof(leaf_domain) - 1U);
     aks_hmac_sha256_update_u32(&lctx, (uint32_t)attest->keymint_security_level);
     aks_hmac_sha256_update_u32(&lctx, (uint32_t)attest->attestation_security_level);
+    aks_hmac_sha256_update_u32(&lctx, (uint32_t)attest->domain);
     aks_hmac_sha256_update_u32(&lctx, attest->uid);
+    aks_hmac_sha256_update_u64(&lctx, (uint64_t)attest->namespace_id);
     aks_hmac_sha256_update_u64(&lctx, attest->key_handle);
     aks_hmac_sha256_final(&lctx, leaf_key_out);
 
@@ -793,6 +1134,10 @@ static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_D
 static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                            const kira_aks_attestation_t *attest,
                                            uint8_t out[KIRA_AKS_DIGEST_LEN]) {
+    if (root_attest_key == NULL || attest == NULL || out == NULL ||
+        attest->challenge_len > KIRA_AKS_MAX_CHALLENGE_LEN) {
+        return;
+    }
     static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-ATTEST-V2";
     uint8_t leaf_key[KIRA_AKS_DIGEST_LEN];
     aks_derive_attest_chain_key(root_attest_key, attest, leaf_key);
@@ -802,7 +1147,9 @@ static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AK
 
     aks_hmac_sha256_init(&hctx, leaf_key, KIRA_AKS_DIGEST_LEN);
     aks_hmac_sha256_update(&hctx, domain, sizeof(domain) - 1U);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)attest->domain);
     aks_hmac_sha256_update_u32(&hctx, attest->uid);
+    aks_hmac_sha256_update_u64(&hctx, (uint64_t)attest->namespace_id);
     aks_hmac_sha256_update_u64(&hctx, attest->key_handle);
     aks_hmac_sha256_update_u32(&hctx, (uint32_t)alias_len);
     aks_hmac_sha256_update(&hctx, (const uint8_t *)attest->alias, alias_len);
@@ -814,6 +1161,7 @@ static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AK
     aks_hmac_sha256_update_u32(&hctx, attest->os_version);
     aks_hmac_sha256_update_u32(&hctx, attest->os_patchlevel);
     aks_hmac_sha256_update_u32(&hctx, attest->boot_generation);
+    aks_hmac_sha256_update_u32(&hctx, attest->anti_rollback_epoch);
     aks_hmac_sha256_update_u64(&hctx, attest->issued_at_sec);
     aks_hmac_attrs(&hctx, &attest->attrs);
     aks_hmac_sha256_update_u32(&hctx, (uint32_t)attest->challenge_len);
@@ -824,33 +1172,178 @@ static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AK
     kira_aks_zeroize(leaf_key, sizeof(leaf_key));
 }
 
+/*
+ * Validate bounds of a DER-encoded ASN.1 SEQUENCE TLV buffer.
+ * requires:   buf != NULL, len <= KIRA_AKS_MAX_CERT_LEN.
+ * ensures:    returns true iff buf starts with SEQUENCE (0x30) and declared DER length
+ *             matches len exactly without overflow or truncation.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+static bool aks_validate_der_bounds(const uint8_t *buf, uint16_t len) {
+    if (buf == NULL || len < 4U || len > KIRA_AKS_MAX_CERT_LEN) {
+        return false;
+    }
+    if (buf[0] != 0x30U) {
+        return false;
+    }
+    size_t hdr_len = 2U;
+    size_t body_len = 0U;
+    if ((buf[1] & 0x80U) == 0U) {
+        body_len = (size_t)buf[1];
+    } else {
+        uint8_t len_bytes = (uint8_t)(buf[1] & 0x7FU);
+        if (len_bytes == 0U || len_bytes > 2U || (size_t)len < 2U + (size_t)len_bytes) {
+            return false;
+        }
+        hdr_len = 2U + (size_t)len_bytes;
+        for (uint8_t i = 0U; i < len_bytes; ++i) {
+            body_len = (body_len << 8) | (size_t)buf[2U + i];
+        }
+        if (body_len < 128U) {
+            return false; /* non-canonical DER length */
+        }
+    }
+    return (hdr_len + body_len) == (size_t)len;
+}
+
+/*
+ * Encode a deterministic, bounds-checked DER ASN.1 SEQUENCE certificate payload
+ * for a given chain tier (0 = leaf, 1 = intermediate, 2 = hardware root).
+ * requires:   attest != NULL, cert != NULL, root_attest_key != NULL, tier < 3.
+ * ensures:    cert->der_len <= KIRA_AKS_MAX_CERT_LEN, valid DER framing, cert_mac set.
+ * terminates: O(1)
+ * effects:    writes *cert.
+ */
+static void aks_encode_der_cert_tier(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+                                     const kira_aks_attestation_t *attest,
+                                     uint32_t tier,
+                                     kira_aks_cert_entry_t *cert) {
+    if (root_attest_key == NULL || attest == NULL || cert == NULL || tier >= 3U) {
+        return;
+    }
+    memset(cert, 0, sizeof(*cert));
+
+    /* Inner payload: tier(1) | domain(4) | uid(4) | ns(8) | handle(8) | epoch(4) | boot(4) | os(4) | patch(4) | digest(32) */
+    uint8_t body[73];
+    size_t pos = 0U;
+    body[pos++] = (uint8_t)tier;
+    body[pos++] = (uint8_t)(((uint32_t)attest->domain >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)(((uint32_t)attest->domain >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)(((uint32_t)attest->domain >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)((uint32_t)attest->domain & 0xFFU);
+    body[pos++] = (uint8_t)((attest->uid >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->uid >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->uid >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)(attest->uid & 0xFFU);
+    uint64_t ns = (uint64_t)attest->namespace_id;
+    for (size_t i = 0U; i < 8U; ++i) {
+        body[pos++] = (uint8_t)((ns >> ((7U - i) * 8U)) & 0xFFU);
+    }
+    for (size_t i = 0U; i < 8U; ++i) {
+        body[pos++] = (uint8_t)((attest->key_handle >> ((7U - i) * 8U)) & 0xFFU);
+    }
+    body[pos++] = (uint8_t)((attest->anti_rollback_epoch >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->anti_rollback_epoch >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->anti_rollback_epoch >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)(attest->anti_rollback_epoch & 0xFFU);
+    body[pos++] = (uint8_t)(((uint32_t)attest->verified_boot_state >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)(((uint32_t)attest->verified_boot_state >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)(((uint32_t)attest->verified_boot_state >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)((uint32_t)attest->verified_boot_state & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_version >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_version >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_version >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)(attest->os_version & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_patchlevel >> 24) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_patchlevel >> 16) & 0xFFU);
+    body[pos++] = (uint8_t)((attest->os_patchlevel >> 8) & 0xFFU);
+    body[pos++] = (uint8_t)(attest->os_patchlevel & 0xFFU);
+    memcpy(body + pos, attest->attestation_digest, KIRA_AKS_DIGEST_LEN);
+    pos += KIRA_AKS_DIGEST_LEN;
+
+    /* Frame as ASN.1 DER SEQUENCE (0x30) + OCTET STRING (0x04) */
+    size_t inner_tlv_len = 2U + pos; /* 0x04 <len> <pos bytes> */
+    cert->der_bytes[0] = 0x30U;
+    cert->der_bytes[1] = (uint8_t)inner_tlv_len;
+    cert->der_bytes[2] = 0x04U;
+    cert->der_bytes[3] = (uint8_t)pos;
+    memcpy(&cert->der_bytes[4], body, pos);
+    cert->der_len = (uint16_t)(4U + pos);
+
+    static const uint8_t cert_domain[] = "KIRAOS-KEYMINT-CERT-ENTRY-V1";
+    aks_hmac_sha256_ctx_t cctx;
+    aks_hmac_sha256_init(&cctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+    aks_hmac_sha256_update(&cctx, cert_domain, sizeof(cert_domain) - 1U);
+    aks_hmac_sha256_update_u32(&cctx, tier);
+    aks_hmac_sha256_update_u32(&cctx, cert->der_len);
+    aks_hmac_sha256_update(&cctx, cert->der_bytes, cert->der_len);
+    aks_hmac_sha256_final(&cctx, cert->cert_mac);
+}
+
+/*
+ * Compute top-level HMAC-SHA256 digest over a kira_aks_cert_chain_t.
+ * requires:   root_attest_key != NULL, chain != NULL, out != NULL,
+ *             chain->cert_count <= KIRA_AKS_MAX_CERT_CHAIN_DEPTH.
+ * ensures:    out[0..31] holds MAC over chain header and all cert entries.
+ * terminates: O(chain->cert_count)
+ * effects:    writes out[0..31].
+ */
+static void aks_compute_cert_chain_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+                                          const kira_aks_cert_chain_t *chain,
+                                          uint8_t out[KIRA_AKS_DIGEST_LEN]) {
+    if (root_attest_key == NULL || chain == NULL || out == NULL ||
+        chain->cert_count > KIRA_AKS_MAX_CERT_CHAIN_DEPTH) {
+        return;
+    }
+    static const uint8_t domain[] = "KIRAOS-KEYMINT-CERT-CHAIN-V1";
+    aks_hmac_sha256_ctx_t hctx;
+    aks_hmac_sha256_init(&hctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+    aks_hmac_sha256_update(&hctx, domain, sizeof(domain) - 1U);
+    aks_hmac_sha256_update_u32(&hctx, chain->magic);
+    aks_hmac_sha256_update_u32(&hctx, chain->uid);
+    aks_hmac_sha256_update_u32(&hctx, (uint32_t)chain->domain);
+    aks_hmac_sha256_update_u64(&hctx, (uint64_t)chain->namespace_id);
+    aks_hmac_sha256_update_u64(&hctx, chain->key_handle);
+    aks_hmac_sha256_update_u32(&hctx, chain->anti_rollback_epoch);
+    aks_hmac_sha256_update_u32(&hctx, chain->cert_count);
+    for (uint32_t i = 0U; i < chain->cert_count; ++i) {
+        aks_hmac_sha256_update(&hctx, chain->certs[i].cert_mac, KIRA_AKS_DIGEST_LEN);
+    }
+    aks_hmac_sha256_final(&hctx, out);
+}
+
 /* ============================================================================
  * Shared view-based implementation for store & hugepage vault
  * ============================================================================ */
 
 /*
- * Register a key in a store view scoped to (uid, alias).
- * requires:   view != NULL, valid alias, valid attrs.
- * ensures:    free slot populated with key-blob MAC and *out_entry written if non-NULL.
+ * Register a key in a store view scoped to (domain, uid, namespace_id, alias).
+ * requires:   view != NULL, valid domain, valid alias, valid attrs.
+ * ensures:    free slot populated with sealed key, MAC, and audit log entry.
  * terminates: O(view->key_capacity)
- * effects:    updates view->keys, *view->key_count, *view->next_handle.
+ * effects:    updates view->keys, *view->key_count, *view->next_handle, audit_log.
  */
-static kira_aks_status_t aks_view_register_key(aks_store_view_t *view,
-                                               uint32_t uid,
-                                               const char *alias,
-                                               const kira_aks_auth_attrs_t *attrs,
-                                               uint64_t now_sec,
-                                               kira_aks_key_entry_t *out_entry) {
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias) || !aks_valid_attrs(attrs)) {
+static kira_aks_status_t aks_view_register_key_ns(aks_store_view_t *view,
+                                                  kira_aks_key_domain_t domain,
+                                                  uint32_t uid,
+                                                  int64_t namespace_id,
+                                                  const char *alias,
+                                                  const kira_aks_auth_attrs_t *attrs,
+                                                  uint64_t now_sec,
+                                                  kira_aks_key_entry_t *out_entry) {
+    if (view == NULL || view->keys == NULL || view->key_count == NULL ||
+        view->next_handle == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias) || !aks_valid_attrs(attrs)) {
         return KIRA_AKS_ERR_INVAL;
     }
-    if (aks_find_slot(view->keys, view->key_capacity, uid, alias) >= 0) {
+    if (aks_find_slot_ns(view->keys, view->key_capacity, domain, uid, namespace_id, alias) >= 0) {
         return KIRA_AKS_ERR_EXISTS;
     }
 
     ssize_t free_slot = -1;
     for (size_t i = 0U; i < view->key_capacity; ++i) {
-        if (!view->keys[i].in_use) {
+        if (!view->keys[i].in_use && view->keys[i].slot_state == KIRA_AKS_SLOT_EMPTY) {
             free_slot = (ssize_t)i;
             break;
         }
@@ -863,7 +1356,10 @@ static kira_aks_status_t aks_view_register_key(aks_store_view_t *view,
     kira_aks_zeroize(entry, sizeof(*entry));
     entry->in_use = true;
     entry->revoked = false;
+    entry->slot_state = KIRA_AKS_SLOT_ACTIVE;
+    entry->domain = domain;
     entry->uid = uid;
+    entry->namespace_id = namespace_id;
     size_t alias_len = strnlen(alias, KIRA_AKS_MAX_ALIAS_LEN - 1U);
     memcpy(entry->alias, alias, alias_len);
     entry->alias[alias_len] = '\0';
@@ -872,13 +1368,21 @@ static kira_aks_status_t aks_view_register_key(aks_store_view_t *view,
     }
     entry->key_handle = (*view->next_handle)++;
     entry->created_at_sec = now_sec;
+    uint32_t epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 1U;
+    entry->created_epoch = epoch;
+    entry->min_allowed_epoch = epoch;
     entry->attrs = *attrs;
     entry->remaining_uses_this_boot = attrs->max_uses_per_boot;
     entry->total_uses = 0U;
     entry->last_used_sec = 0U;
+
+    aks_seal_key_material(view->root_attest_key, view->deterministic_seed, entry);
     aks_compute_key_blob_digest(view->root_attest_key, entry, entry->key_blob_digest);
 
     (*view->key_count)++;
+    aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_REGISTER,
+                          domain, uid, namespace_id, entry->key_handle,
+                          true, KIRA_AKS_DENY_NONE);
     if (out_entry != NULL) {
         *out_entry = *entry;
     }
@@ -886,25 +1390,31 @@ static kira_aks_status_t aks_view_register_key(aks_store_view_t *view,
 }
 
 /*
- * Fetch a key from a store view after verifying UID match and key-blob MAC.
- * requires:   view != NULL, valid alias, out_entry != NULL.
+ * Fetch a key from a store view after verifying scope match and key-blob MAC.
+ * requires:   view != NULL, valid domain, valid alias, out_entry != NULL.
  * ensures:    returns KIRA_AKS_OK with *out_entry iff found and MAC-valid.
  * terminates: O(view->key_capacity)
  * effects:    writes *out_entry on success.
  */
-static kira_aks_status_t aks_view_get_key(const aks_store_view_t *view,
-                                          uint32_t uid,
-                                          const char *alias,
-                                          kira_aks_key_entry_t *out_entry) {
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias) || out_entry == NULL) {
+static kira_aks_status_t aks_view_get_key_ns(const aks_store_view_t *view,
+                                             kira_aks_key_domain_t domain,
+                                             uint32_t uid,
+                                             int64_t namespace_id,
+                                             const char *alias,
+                                             kira_aks_key_entry_t *out_entry) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_entry == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
-    ssize_t slot = aks_find_slot(view->keys, view->key_capacity, uid, alias);
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
     if (slot < 0) {
         return KIRA_AKS_ERR_NOT_FOUND;
     }
     const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
-    if (entry->uid != uid || !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+    if (entry->uid != uid || entry->domain != domain ||
+        entry->namespace_id != namespace_id ||
+        !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         return KIRA_AKS_ERR_DENIED;
     }
     *out_entry = *entry;
@@ -912,47 +1422,127 @@ static kira_aks_status_t aks_view_get_key(const aks_store_view_t *view,
 }
 
 /*
- * Revoke a key in a store view.
- * requires:   view != NULL, valid alias.
- * ensures:    matching slot marked revoked iff found.
+ * Transition an ACTIVE slot to SUSPENDED in a store view.
+ * requires:   view != NULL, valid domain, valid alias.
+ * ensures:    ACTIVE -> SUSPENDED; REVOKED or non-ACTIVE returns KIRA_AKS_ERR_BAD_STATE.
  * terminates: O(view->key_capacity)
- * effects:    mutates slot revoked flag.
+ * effects:    mutates slot_state and audit_log.
  */
-static kira_aks_status_t aks_view_revoke_key(aks_store_view_t *view,
-                                             uint32_t uid,
-                                             const char *alias) {
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias)) {
+static kira_aks_status_t aks_view_suspend_key_ns(aks_store_view_t *view,
+                                                 kira_aks_key_domain_t domain,
+                                                 uint32_t uid,
+                                                 int64_t namespace_id,
+                                                 const char *alias) {
+    if (view == NULL || view->keys == NULL || !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
         return KIRA_AKS_ERR_INVAL;
     }
-    ssize_t slot = aks_find_slot(view->keys, view->key_capacity, uid, alias);
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
     if (slot < 0) {
         return KIRA_AKS_ERR_NOT_FOUND;
     }
-    view->keys[(size_t)slot].revoked = true;
+    kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
+        return KIRA_AKS_ERR_BAD_STATE;
+    }
+    entry->slot_state = KIRA_AKS_SLOT_SUSPENDED;
+    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_SUSPEND,
+                          domain, uid, namespace_id, entry->key_handle,
+                          true, KIRA_AKS_DENY_NONE);
+    return KIRA_AKS_OK;
+}
+
+/*
+ * Transition a SUSPENDED slot back to ACTIVE in a store view.
+ * requires:   view != NULL, valid domain, valid alias.
+ * ensures:    SUSPENDED -> ACTIVE; REVOKED or non-SUSPENDED returns KIRA_AKS_ERR_BAD_STATE.
+ * terminates: O(view->key_capacity)
+ * effects:    mutates slot_state and audit_log.
+ */
+static kira_aks_status_t aks_view_resume_key_ns(aks_store_view_t *view,
+                                                kira_aks_key_domain_t domain,
+                                                uint32_t uid,
+                                                int64_t namespace_id,
+                                                const char *alias) {
+    if (view == NULL || view->keys == NULL || !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
+    if (slot < 0) {
+        return KIRA_AKS_ERR_NOT_FOUND;
+    }
+    kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_SUSPENDED) {
+        return KIRA_AKS_ERR_BAD_STATE;
+    }
+    entry->slot_state = KIRA_AKS_SLOT_ACTIVE;
+    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_RESUME,
+                          domain, uid, namespace_id, entry->key_handle,
+                          true, KIRA_AKS_DENY_NONE);
+    return KIRA_AKS_OK;
+}
+
+/*
+ * Permanently revoke a key in a store view.
+ * requires:   view != NULL, valid domain, valid alias.
+ * ensures:    matching slot marked REVOKED iff found.
+ * terminates: O(view->key_capacity)
+ * effects:    mutates slot revoked flag, slot_state, and audit_log.
+ */
+static kira_aks_status_t aks_view_revoke_key_ns(aks_store_view_t *view,
+                                                kira_aks_key_domain_t domain,
+                                                uint32_t uid,
+                                                int64_t namespace_id,
+                                                const char *alias) {
+    if (view == NULL || view->keys == NULL || !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
+    if (slot < 0) {
+        return KIRA_AKS_ERR_NOT_FOUND;
+    }
+    kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    entry->revoked = true;
+    entry->slot_state = KIRA_AKS_SLOT_REVOKED;
+    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_REVOKE,
+                          domain, uid, namespace_id, entry->key_handle,
+                          true, KIRA_AKS_DENY_NONE);
     return KIRA_AKS_OK;
 }
 
 /*
  * Zeroize and delete a key in a store view.
- * requires:   view != NULL, valid alias.
- * ensures:    matching slot zeroized and *view->key_count decremented iff found.
+ * requires:   view != NULL, valid domain, valid alias.
+ * ensures:    matching slot zeroized, slot_state == EMPTY, and *view->key_count decremented.
  * terminates: O(view->key_capacity)
- * effects:    zeroizes slot and decrements key_count.
+ * effects:    zeroizes slot, updates key_count and audit_log.
  */
-static kira_aks_status_t aks_view_delete_key(aks_store_view_t *view,
-                                             uint32_t uid,
-                                             const char *alias) {
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias)) {
+static kira_aks_status_t aks_view_delete_key_ns(aks_store_view_t *view,
+                                                kira_aks_key_domain_t domain,
+                                                uint32_t uid,
+                                                int64_t namespace_id,
+                                                const char *alias) {
+    if (view == NULL || view->keys == NULL || view->key_count == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
         return KIRA_AKS_ERR_INVAL;
     }
-    ssize_t slot = aks_find_slot(view->keys, view->key_capacity, uid, alias);
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
     if (slot < 0) {
         return KIRA_AKS_ERR_NOT_FOUND;
     }
+    uint64_t handle = view->keys[(size_t)slot].key_handle;
+    view->keys[(size_t)slot].slot_state = KIRA_AKS_SLOT_ZEROIZED;
     kira_aks_zeroize(&view->keys[(size_t)slot], sizeof(view->keys[(size_t)slot]));
+    /* Zeroized memory has slot_state == KIRA_AKS_SLOT_EMPTY (0) and in_use == false */
     if (*view->key_count > 0U) {
         (*view->key_count)--;
     }
+    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_DELETE,
+                          domain, uid, namespace_id, handle,
+                          true, KIRA_AKS_DENY_NONE);
     return KIRA_AKS_OK;
 }
 
@@ -964,17 +1554,23 @@ static kira_aks_status_t aks_view_delete_key(aks_store_view_t *view,
  * effects:    zeroizes matching slots and updates key_count.
  */
 static size_t aks_view_delete_all_for_uid(aks_store_view_t *view, uint32_t uid) {
-    if (view == NULL || view->keys == NULL) {
+    if (view == NULL || view->keys == NULL || view->key_count == NULL) {
         return 0U;
     }
     size_t removed = 0U;
     for (size_t i = 0U; i < view->key_capacity; ++i) {
         if (view->keys[i].in_use && view->keys[i].uid == uid) {
+            uint64_t handle = view->keys[i].key_handle;
+            kira_aks_key_domain_t dom = view->keys[i].domain;
+            int64_t ns = view->keys[i].namespace_id;
+            view->keys[i].slot_state = KIRA_AKS_SLOT_ZEROIZED;
             kira_aks_zeroize(&view->keys[i], sizeof(view->keys[i]));
             removed++;
             if (*view->key_count > 0U) {
                 (*view->key_count)--;
             }
+            aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_DELETE,
+                                  dom, uid, ns, handle, true, KIRA_AKS_DENY_NONE);
         }
     }
     return removed;
@@ -1001,24 +1597,65 @@ static size_t aks_view_count_for_uid(const aks_store_view_t *view, uint32_t uid)
 }
 
 /*
- * Evaluate KeyMint policy on a store view, enforcing UID isolation and key-blob MAC.
- * requires:   view != NULL, valid alias, single-bit purpose, decision != NULL.
+ * Advance anti-rollback epoch monotonically across a store view.
+ * requires:   view != NULL, new_epoch >= *view->anti_rollback_epoch.
+ * ensures:    updates *view->anti_rollback_epoch and rollback-resistant slot floors.
+ * terminates: O(view->key_capacity)
+ * effects:    updates epoch and rollback-resistant slots.
+ */
+static kira_aks_status_t aks_view_advance_epoch(aks_store_view_t *view, uint32_t new_epoch) {
+    if (view == NULL || view->anti_rollback_epoch == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    if (new_epoch < *view->anti_rollback_epoch) {
+        aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_EPOCH_STEP,
+                              KIRA_AKS_DOMAIN_APP, 0U, 0, 0U,
+                              false, KIRA_AKS_DENY_ROLLBACK_DETECTED);
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
+    *view->anti_rollback_epoch = new_epoch;
+    if (view->keys != NULL && view->root_attest_key != NULL) {
+        for (size_t i = 0U; i < view->key_capacity; ++i) {
+            if (view->keys[i].in_use && view->keys[i].attrs.rollback_resistant) {
+                if (view->keys[i].min_allowed_epoch < new_epoch) {
+                    view->keys[i].min_allowed_epoch = new_epoch;
+                    aks_compute_key_blob_digest(view->root_attest_key,
+                                                &view->keys[i],
+                                                view->keys[i].key_blob_digest);
+                }
+            }
+        }
+    }
+    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_EPOCH_STEP,
+                          KIRA_AKS_DOMAIN_APP, 0U, 0, 0U,
+                          true, KIRA_AKS_DENY_NONE);
+    return KIRA_AKS_OK;
+}
+
+/*
+ * Evaluate KeyMint policy on a store view, enforcing UID+namespace isolation,
+ * key-blob MAC, lifecycle state, anti-rollback epoch, lock, purpose, time, auth, usage.
+ * requires:   view != NULL, valid domain, valid alias, single-bit purpose, decision != NULL.
  * ensures:    enforces all policy gates; updates usage/audit counters; writes *decision.
  * terminates: O(view->key_capacity)
- * effects:    mutates matching slot usage counters, audit counters, and *decision.
+ * effects:    mutates matching slot usage counters, audit counters, audit_log, and *decision.
  */
-static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
-                                               uint32_t uid,
-                                               const char *alias,
-                                               uint32_t purpose,
-                                               uint64_t now_sec,
-                                               uint64_t last_user_auth_sec,
-                                               kira_aks_decision_t *decision) {
+static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
+                                                  kira_aks_key_domain_t domain,
+                                                  uint32_t uid,
+                                                  int64_t namespace_id,
+                                                  const char *alias,
+                                                  uint32_t purpose,
+                                                  uint64_t now_sec,
+                                                  uint64_t last_user_auth_sec,
+                                                  kira_aks_decision_t *decision) {
     if (decision != NULL) {
         memset(decision, 0, sizeof(*decision));
     }
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias) ||
-        decision == NULL || !aks_valid_single_purpose(purpose)) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        view->auth_allow_count == NULL || view->auth_deny_count == NULL ||
+        view->device_locked == NULL || !aks_valid_domain(domain) ||
+        !aks_valid_alias(alias) || decision == NULL || !aks_valid_single_purpose(purpose)) {
         if (decision != NULL) {
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_INVALID_ARGS;
@@ -1026,24 +1663,42 @@ static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
         return KIRA_AKS_ERR_INVAL;
     }
 
-    /* 1. Strict (uid, alias) isolation lookup */
-    ssize_t slot = aks_find_slot(view->keys, view->key_capacity, uid, alias);
+    /* 1. Strict (domain, uid, namespace_id, alias) isolation lookup */
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
     if (slot < 0) {
+        bool other_uid = false;
+        bool other_ns = false;
+        aks_alias_exists_other_scope(view->keys, view->key_capacity,
+                                     domain, uid, namespace_id, alias,
+                                     &other_uid, &other_ns);
         decision->allowed = false;
-        decision->reason = aks_alias_exists_other_uid(view->keys, view->key_capacity, uid, alias)
-                               ? KIRA_AKS_DENY_UID_ISOLATION
-                               : KIRA_AKS_DENY_KEY_NOT_FOUND;
+        if (other_uid) {
+            decision->reason = KIRA_AKS_DENY_UID_ISOLATION;
+        } else if (other_ns) {
+            decision->reason = KIRA_AKS_DENY_NAMESPACE_ISOLATION;
+        } else {
+            decision->reason = KIRA_AKS_DENY_KEY_NOT_FOUND;
+        }
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, 0U,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
     kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
 
-    /* 2. Key-blob MAC integrity & UID defense-in-depth check */
-    if (entry->uid != uid || !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+    /* 2. Key-blob MAC integrity & UID/namespace defense-in-depth check */
+    if (entry->uid != uid || entry->domain != domain ||
+        entry->namespace_id != namespace_id ||
+        !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_BLOB_TAMPERED;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
@@ -1052,36 +1707,69 @@ static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
     decision->has_use_limit = (entry->attrs.max_uses_per_boot > 0U);
     decision->remaining_uses = entry->remaining_uses_this_boot;
 
-    /* 3. Revocation check */
-    if (entry->revoked) {
+    /* 3. Lifecycle state & revocation check */
+    if (entry->revoked || entry->slot_state == KIRA_AKS_SLOT_REVOKED) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_KEY_REVOKED;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
+        return KIRA_AKS_ERR_DENIED;
+    }
+    if (entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
+        decision->allowed = false;
+        decision->reason = KIRA_AKS_DENY_KEY_SUSPENDED;
+        (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
-    /* 4. Unlocked-device policy check */
+    /* 4. Anti-rollback epoch check */
+    uint32_t cur_epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 1U;
+    if (cur_epoch < entry->min_allowed_epoch || cur_epoch < entry->created_epoch) {
+        decision->allowed = false;
+        decision->reason = KIRA_AKS_DENY_ROLLBACK_DETECTED;
+        (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
+        return KIRA_AKS_ERR_DENIED;
+    }
+
+    /* 5. Unlocked-device policy check */
     if (entry->attrs.unlocked_device_required && *view->device_locked) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_DEVICE_LOCKED;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
-    /* 5. Purpose bitmask match */
+    /* 6. Purpose bitmask match */
     if ((entry->attrs.purpose_mask & purpose) != purpose) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_PURPOSE_MISMATCH;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
-    /* 6. Active & origination time-window checks */
+    /* 7. Active & origination time-window checks */
     if (entry->attrs.active_not_before_sec > 0U &&
         now_sec < entry->attrs.active_not_before_sec) {
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_NOT_YET_ACTIVE;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
     if (entry->attrs.origination_expire_sec > 0U &&
@@ -1089,15 +1777,21 @@ static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
         decision->allowed = false;
         decision->reason = KIRA_AKS_DENY_EXPIRED;
         (*view->auth_deny_count)++;
+        aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, decision->reason);
         return KIRA_AKS_ERR_DENIED;
     }
 
-    /* 7. Biometric / PIN user authentication recency check */
+    /* 8. Biometric / PIN user authentication recency check */
     if (entry->attrs.auth_required) {
         if (last_user_auth_sec == 0U || last_user_auth_sec > now_sec) {
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_AUTH_REQUIRED;
             (*view->auth_deny_count)++;
+            aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                                  domain, uid, namespace_id, entry->key_handle,
+                                  false, decision->reason);
             return KIRA_AKS_ERR_DENIED;
         }
         uint64_t age = now_sec - last_user_auth_sec;
@@ -1106,19 +1800,25 @@ static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_AUTH_EXPIRED;
             (*view->auth_deny_count)++;
+            aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                                  domain, uid, namespace_id, entry->key_handle,
+                                  false, decision->reason);
             return KIRA_AKS_ERR_DENIED;
         }
     } else if (last_user_auth_sec > 0U && last_user_auth_sec <= now_sec) {
         decision->auth_age_sec = now_sec - last_user_auth_sec;
     }
 
-    /* 8. Monotonic per-boot usage limit check & atomic decrement */
+    /* 9. Monotonic per-boot usage limit check & atomic decrement */
     if (entry->attrs.max_uses_per_boot > 0U) {
         if (entry->remaining_uses_this_boot == 0U) {
             decision->allowed = false;
             decision->reason = KIRA_AKS_DENY_MAX_USES_EXCEEDED;
             decision->remaining_uses = 0U;
             (*view->auth_deny_count)++;
+            aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                                  domain, uid, namespace_id, entry->key_handle,
+                                  false, decision->reason);
             return KIRA_AKS_ERR_DENIED;
         }
         entry->remaining_uses_this_boot--;
@@ -1131,25 +1831,117 @@ static kira_aks_status_t aks_view_authorize_op(aks_store_view_t *view,
 
     decision->allowed = true;
     decision->reason = KIRA_AKS_DENY_NONE;
+    aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
+                          domain, uid, namespace_id, entry->key_handle,
+                          true, KIRA_AKS_DENY_NONE);
     return KIRA_AKS_OK;
 }
 
 /*
+ * Export a bounds-checked sealed key blob from a store view.
+ * requires:   view != NULL, valid domain, valid alias, out_blob != NULL.
+ * ensures:    verifies slot MAC, writes bounded *out_blob with HMAC tag.
+ * terminates: O(view->key_capacity)
+ * effects:    writes *out_blob.
+ */
+static kira_aks_status_t aks_view_export_key_blob(const aks_store_view_t *view,
+                                                  kira_aks_key_domain_t domain,
+                                                  uint32_t uid,
+                                                  int64_t namespace_id,
+                                                  const char *alias,
+                                                  kira_aks_sealed_blob_t *out_blob) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_blob == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
+    if (slot < 0) {
+        return KIRA_AKS_ERR_NOT_FOUND;
+    }
+    const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (!aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+        return KIRA_AKS_ERR_DENIED;
+    }
+    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
+        return KIRA_AKS_ERR_DENIED;
+    }
+
+    memset(out_blob, 0, sizeof(*out_blob));
+    out_blob->magic = KIRA_AKS_KEY_BLOB_MAGIC;
+    out_blob->version = KIRA_AKS_KEY_BLOB_VERSION;
+    out_blob->domain = entry->domain;
+    out_blob->uid = entry->uid;
+    out_blob->namespace_id = entry->namespace_id;
+    size_t alias_len = strnlen(entry->alias, KIRA_AKS_MAX_ALIAS_LEN - 1U);
+    memcpy(out_blob->alias, entry->alias, alias_len);
+    out_blob->alias[alias_len] = '\0';
+    out_blob->key_handle = entry->key_handle;
+    out_blob->epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : entry->created_epoch;
+    out_blob->min_allowed_epoch = entry->min_allowed_epoch;
+    out_blob->attrs = entry->attrs;
+    out_blob->sealed_key_len = entry->sealed_key_len;
+    memcpy(out_blob->nonce, entry->sealed_key_nonce, KIRA_AKS_NONCE_LEN);
+    memcpy(out_blob->sealed_key, entry->sealed_key_blob, entry->sealed_key_len);
+    aks_compute_sealed_blob_mac(view->root_attest_key, out_blob, out_blob->mac);
+    return KIRA_AKS_OK;
+}
+
+/*
+ * Verify an exported sealed key blob against root_attest_key and current epoch.
+ * requires:   root_attest_key != NULL, blob != NULL.
+ * ensures:    returns KIRA_AKS_OK iff magic, version, bounds, epoch, and MAC match.
+ * terminates: O(1)
+ * effects:    none (zeroizes expected_mac).
+ */
+static kira_aks_status_t aks_verify_sealed_blob_with_key(
+    const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+    uint32_t current_epoch,
+    const kira_aks_sealed_blob_t *blob) {
+    if (root_attest_key == NULL || blob == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    if (blob->magic != KIRA_AKS_KEY_BLOB_MAGIC ||
+        blob->version != KIRA_AKS_KEY_BLOB_VERSION ||
+        !aks_valid_domain(blob->domain) ||
+        !aks_valid_alias(blob->alias) ||
+        !aks_valid_attrs(&blob->attrs) ||
+        blob->key_handle == 0U ||
+        blob->sealed_key_len == 0U ||
+        blob->sealed_key_len > KIRA_AKS_MAX_SEALED_KEY_LEN) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    if (current_epoch < blob->min_allowed_epoch ||
+        (blob->attrs.rollback_resistant && blob->epoch < current_epoch)) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
+
+    uint8_t expected_mac[KIRA_AKS_DIGEST_LEN];
+    aks_compute_sealed_blob_mac(root_attest_key, blob, expected_mac);
+    bool ok = aks_consttime_eq(expected_mac, blob->mac, KIRA_AKS_DIGEST_LEN);
+    kira_aks_zeroize(expected_mac, sizeof(expected_mac));
+    return ok ? KIRA_AKS_OK : KIRA_AKS_ERR_DENIED;
+}
+
+/*
  * Generate a 2-tier hardware-chained attestation record from a store view.
- * requires:   view != NULL, valid alias, out_attest != NULL,
+ * requires:   view != NULL, valid domain, valid alias, out_attest != NULL,
  *             challenge_len <= KIRA_AKS_MAX_CHALLENGE_LEN.
  * ensures:    verifies key-blob MAC and writes signed *out_attest.
  * terminates: O(view->key_capacity)
  * effects:    writes *out_attest.
  */
-static kira_aks_status_t aks_view_generate_attestation(const aks_store_view_t *view,
-                                                       uint32_t uid,
-                                                       const char *alias,
-                                                       const uint8_t *challenge,
-                                                       size_t challenge_len,
-                                                       uint64_t now_sec,
-                                                       kira_aks_attestation_t *out_attest) {
-    if (view == NULL || view->keys == NULL || !aks_valid_alias(alias) || out_attest == NULL) {
+static kira_aks_status_t aks_view_generate_attestation_ns(const aks_store_view_t *view,
+                                                          kira_aks_key_domain_t domain,
+                                                          uint32_t uid,
+                                                          int64_t namespace_id,
+                                                          const char *alias,
+                                                          const uint8_t *challenge,
+                                                          size_t challenge_len,
+                                                          uint64_t now_sec,
+                                                          kira_aks_attestation_t *out_attest) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_attest == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
     if (challenge_len > KIRA_AKS_MAX_CHALLENGE_LEN ||
@@ -1157,21 +1949,26 @@ static kira_aks_status_t aks_view_generate_attestation(const aks_store_view_t *v
         return KIRA_AKS_ERR_INVAL;
     }
 
-    ssize_t slot = aks_find_slot(view->keys, view->key_capacity, uid, alias);
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
     if (slot < 0) {
         return KIRA_AKS_ERR_NOT_FOUND;
     }
 
     const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
-    if (entry->uid != uid || !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+    if (entry->uid != uid || entry->domain != domain ||
+        entry->namespace_id != namespace_id ||
+        !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         return KIRA_AKS_ERR_ATTEST_FAIL;
     }
-    if (entry->revoked) {
+    if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
         return KIRA_AKS_ERR_DENIED;
     }
 
     memset(out_attest, 0, sizeof(*out_attest));
+    out_attest->domain = entry->domain;
     out_attest->uid = entry->uid;
+    out_attest->namespace_id = entry->namespace_id;
     size_t alias_len = strnlen(entry->alias, KIRA_AKS_MAX_ALIAS_LEN - 1U);
     memcpy(out_attest->alias, entry->alias, alias_len);
     out_attest->alias[alias_len] = '\0';
@@ -1183,6 +1980,9 @@ static kira_aks_status_t aks_view_generate_attestation(const aks_store_view_t *v
     out_attest->os_version = *view->os_version;
     out_attest->os_patchlevel = *view->os_patchlevel;
     out_attest->boot_generation = *view->boot_generation;
+    out_attest->anti_rollback_epoch = (view->anti_rollback_epoch != NULL)
+                                          ? *view->anti_rollback_epoch
+                                          : 1U;
     out_attest->issued_at_sec = now_sec;
     out_attest->attrs = entry->attrs;
     out_attest->challenge_len = challenge_len;
@@ -1197,7 +1997,7 @@ static kira_aks_status_t aks_view_generate_attestation(const aks_store_view_t *v
 /*
  * Verify 2-tier hardware-chained attestation record against root_attest_key and policy.
  * requires:   root_attest_key != NULL, attest != NULL, policy != NULL.
- * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, and policy checks pass.
+ * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, epoch, and policy checks pass.
  * terminates: O(1)
  * effects:    none (zeroizes expected_digest).
  */
@@ -1216,6 +2016,7 @@ static kira_aks_status_t aks_verify_attestation_with_key(
     }
     if (attest->challenge_len > KIRA_AKS_MAX_CHALLENGE_LEN ||
         attest->key_handle == 0U ||
+        !aks_valid_domain(attest->domain) ||
         !aks_valid_alias(attest->alias) ||
         !aks_valid_security_level(attest->keymint_security_level) ||
         !aks_valid_security_level(attest->attestation_security_level) ||
@@ -1248,7 +2049,7 @@ static kira_aks_status_t aks_verify_attestation_with_key(
         return KIRA_AKS_ERR_ATTEST_FAIL;
     }
 
-    /* 4. Verify Verified Boot & bootloader lock policies */
+    /* 4. Verify Verified Boot, bootloader lock & anti-rollback policies */
     if (policy->require_verified_boot &&
         attest->verified_boot_state != KIRA_AKS_BOOT_VERIFIED) {
         return KIRA_AKS_ERR_ATTEST_FAIL;
@@ -1257,6 +2058,9 @@ static kira_aks_status_t aks_verify_attestation_with_key(
         return KIRA_AKS_ERR_ATTEST_FAIL;
     }
     if (policy->require_rollback_resistance && !attest->attrs.rollback_resistant) {
+        return KIRA_AKS_ERR_ATTEST_FAIL;
+    }
+    if (policy->min_epoch > 0U && attest->anti_rollback_epoch < policy->min_epoch) {
         return KIRA_AKS_ERR_ATTEST_FAIL;
     }
 
@@ -1273,6 +2077,94 @@ static kira_aks_status_t aks_verify_attestation_with_key(
     }
 
     return KIRA_AKS_OK;
+}
+
+/*
+ * Build a 3-certificate DER-framed attestation chain from *attest.
+ * requires:   root_attest_key != NULL, attest != NULL, out_chain != NULL.
+ * ensures:    populates leaf, intermediate, and root DER certs with MACs.
+ * terminates: O(1)
+ * effects:    writes *out_chain.
+ */
+static kira_aks_status_t aks_build_cert_chain_with_key(
+    const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+    const kira_aks_attestation_t *attest,
+    kira_aks_cert_chain_t *out_chain) {
+    if (root_attest_key == NULL || attest == NULL || out_chain == NULL ||
+        attest->key_handle == 0U || !aks_valid_domain(attest->domain)) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    memset(out_chain, 0, sizeof(*out_chain));
+    out_chain->magic = KIRA_AKS_CERT_BLOB_MAGIC;
+    out_chain->uid = attest->uid;
+    out_chain->domain = attest->domain;
+    out_chain->namespace_id = attest->namespace_id;
+    out_chain->key_handle = attest->key_handle;
+    out_chain->anti_rollback_epoch = attest->anti_rollback_epoch;
+    out_chain->cert_count = 3U;
+
+    for (uint32_t tier = 0U; tier < 3U; ++tier) {
+        aks_encode_der_cert_tier(root_attest_key, attest, tier, &out_chain->certs[tier]);
+    }
+    aks_compute_cert_chain_digest(root_attest_key, out_chain, out_chain->chain_digest);
+    return KIRA_AKS_OK;
+}
+
+/*
+ * Verify a DER-framed hardware attestation certificate chain.
+ * requires:   root_attest_key != NULL, chain != NULL.
+ * ensures:    returns KIRA_AKS_OK iff magic, depth, DER bounds, epoch, and all MACs pass.
+ * terminates: O(KIRA_AKS_MAX_CERT_CHAIN_DEPTH)
+ * effects:    none (zeroizes temporary MAC buffers).
+ */
+static kira_aks_status_t aks_verify_cert_chain_with_key(
+    const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
+    uint32_t min_epoch,
+    const kira_aks_cert_chain_t *chain,
+    uint32_t expected_uid,
+    uint64_t expected_key_handle) {
+    if (root_attest_key == NULL || chain == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    if (chain->magic != KIRA_AKS_CERT_BLOB_MAGIC ||
+        chain->cert_count == 0U ||
+        chain->cert_count > KIRA_AKS_MAX_CERT_CHAIN_DEPTH ||
+        !aks_valid_domain(chain->domain) ||
+        chain->uid != expected_uid ||
+        chain->key_handle == 0U ||
+        chain->key_handle != expected_key_handle) {
+        return KIRA_AKS_ERR_ATTEST_FAIL;
+    }
+    if (chain->anti_rollback_epoch < min_epoch) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
+
+    static const uint8_t cert_domain[] = "KIRAOS-KEYMINT-CERT-ENTRY-V1";
+    for (uint32_t tier = 0U; tier < chain->cert_count; ++tier) {
+        const kira_aks_cert_entry_t *c = &chain->certs[tier];
+        if (!aks_validate_der_bounds(c->der_bytes, c->der_len)) {
+            return KIRA_AKS_ERR_ATTEST_FAIL;
+        }
+        uint8_t expected_cert_mac[KIRA_AKS_DIGEST_LEN];
+        aks_hmac_sha256_ctx_t cctx;
+        aks_hmac_sha256_init(&cctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
+        aks_hmac_sha256_update(&cctx, cert_domain, sizeof(cert_domain) - 1U);
+        aks_hmac_sha256_update_u32(&cctx, tier);
+        aks_hmac_sha256_update_u32(&cctx, c->der_len);
+        aks_hmac_sha256_update(&cctx, c->der_bytes, c->der_len);
+        aks_hmac_sha256_final(&cctx, expected_cert_mac);
+        bool cert_ok = aks_consttime_eq(expected_cert_mac, c->cert_mac, KIRA_AKS_DIGEST_LEN);
+        kira_aks_zeroize(expected_cert_mac, sizeof(expected_cert_mac));
+        if (!cert_ok) {
+            return KIRA_AKS_ERR_ATTEST_FAIL;
+        }
+    }
+
+    uint8_t expected_chain_mac[KIRA_AKS_DIGEST_LEN];
+    aks_compute_cert_chain_digest(root_attest_key, chain, expected_chain_mac);
+    bool chain_ok = aks_consttime_eq(expected_chain_mac, chain->chain_digest, KIRA_AKS_DIGEST_LEN);
+    kira_aks_zeroize(expected_chain_mac, sizeof(expected_chain_mac));
+    return chain_ok ? KIRA_AKS_OK : KIRA_AKS_ERR_ATTEST_FAIL;
 }
 
 /* ============================================================================
@@ -1294,6 +2186,8 @@ kira_aks_status_t kira_aks_store_init_with_seed(kira_aks_store_t *store,
     kira_aks_zeroize(store, sizeof(*store));
     store->next_handle = 1U;
     store->boot_generation = 1U;
+    store->anti_rollback_epoch = 1U;
+    store->deterministic_seed = true;
     store->device_locked = false;
     store->verified_boot_state = KIRA_AKS_BOOT_VERIFIED;
     store->boot_device_locked = true;
@@ -1316,7 +2210,9 @@ void kira_aks_store_init(kira_aks_store_t *store) {
     }
     uint8_t random_seed[KIRA_AKS_DIGEST_LEN];
     aks_provision_seed(store, random_seed);
-    (void)kira_aks_store_init_with_seed(store, random_seed);
+    if (kira_aks_store_init_with_seed(store, random_seed) == KIRA_AKS_OK) {
+        store->deterministic_seed = false;
+    }
     kira_aks_zeroize(random_seed, sizeof(random_seed));
 }
 
@@ -1338,8 +2234,10 @@ void kira_aks_store_destroy(kira_aks_store_t *store) {
 
 /*
  * Configure verified boot state, bootloader lock, OS version, and patchlevel.
+ * Rejects OS version or patchlevel downgrade below current anti-rollback floor.
  * requires:   store != NULL, boot_state is a valid kira_aks_boot_state_t.
- * ensures:    returns KIRA_AKS_OK on update, or KIRA_AKS_ERR_INVAL.
+ * ensures:    returns KIRA_AKS_OK on update, KIRA_AKS_ERR_ROLLBACK on downgrade,
+ *             or KIRA_AKS_ERR_INVAL.
  * terminates: O(1)
  * effects:    updates platform metadata fields in *store.
  */
@@ -1351,11 +2249,30 @@ kira_aks_status_t kira_aks_configure_platform(kira_aks_store_t *store,
     if (store == NULL || !aks_valid_boot_state(boot_state)) {
         return KIRA_AKS_ERR_INVAL;
     }
+    if (os_version < store->os_version || os_patchlevel < store->os_patchlevel) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
     store->verified_boot_state = boot_state;
     store->boot_device_locked = boot_device_locked;
     store->os_version = os_version;
     store->os_patchlevel = os_patchlevel;
     return KIRA_AKS_OK;
+}
+
+/*
+ * Monotonically advance the anti-rollback security epoch on *store.
+ * requires:   store != NULL, new_epoch >= store->anti_rollback_epoch.
+ * ensures:    returns KIRA_AKS_OK with anti_rollback_epoch updated, or
+ *             KIRA_AKS_ERR_ROLLBACK if new_epoch < store->anti_rollback_epoch.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    updates store->anti_rollback_epoch and rollback-resistant slot floors.
+ */
+kira_aks_status_t kira_aks_advance_epoch(kira_aks_store_t *store, uint32_t new_epoch) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_store(store);
+    return aks_view_advance_epoch(&view, new_epoch);
 }
 
 /*
@@ -1394,7 +2311,7 @@ void kira_aks_on_boot_reset(kira_aks_store_t *store) {
 /*
  * Register a new hardware-backed key scoped to (uid, alias) with key-blob MAC.
  * requires:   store != NULL, valid alias, valid attrs.
- * ensures:    new slot initialized with HMAC-SHA256 key_blob_digest or error returned.
+ * ensures:    new slot initialized with sealed key material and HMAC-SHA256 MAC.
  * terminates: O(KIRA_AKS_MAX_KEYS)
  * effects:    updates *store and optionally *out_entry.
  */
@@ -1404,11 +2321,31 @@ kira_aks_status_t kira_aks_register_key(kira_aks_store_t *store,
                                         const kira_aks_auth_attrs_t *attrs,
                                         uint64_t now_sec,
                                         kira_aks_key_entry_t *out_entry) {
+    return kira_aks_register_key_ns(store, KIRA_AKS_DOMAIN_APP, uid, 0,
+                                    alias, attrs, now_sec, out_entry);
+}
+
+/*
+ * Register a new hardware-backed key scoped to (domain, uid, namespace_id, alias).
+ * requires:   store != NULL, valid domain, valid alias, valid attrs.
+ * ensures:    new slot initialized with namespace isolation and sealed key material.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    updates *store and optionally *out_entry.
+ */
+kira_aks_status_t kira_aks_register_key_ns(kira_aks_store_t *store,
+                                           kira_aks_key_domain_t domain,
+                                           uint32_t uid,
+                                           int64_t namespace_id,
+                                           const char *alias,
+                                           const kira_aks_auth_attrs_t *attrs,
+                                           uint64_t now_sec,
+                                           kira_aks_key_entry_t *out_entry) {
     if (store == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store(store);
-    return aks_view_register_key(&view, uid, alias, attrs, now_sec, out_entry);
+    return aks_view_register_key_ns(&view, domain, uid, namespace_id,
+                                    alias, attrs, now_sec, out_entry);
 }
 
 /*
@@ -1422,19 +2359,69 @@ kira_aks_status_t kira_aks_get_key(const kira_aks_store_t *store,
                                    uint32_t uid,
                                    const char *alias,
                                    kira_aks_key_entry_t *out_entry) {
+    return kira_aks_get_key_ns(store, KIRA_AKS_DOMAIN_APP, uid, 0, alias, out_entry);
+}
+
+/*
+ * Fetch a key entry scoped to (domain, uid, namespace_id, alias) after MAC check.
+ * requires:   store != NULL, valid domain, valid alias, out_entry != NULL.
+ * ensures:    returns KIRA_AKS_OK with *out_entry iff found and MAC-valid.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    writes *out_entry on success.
+ */
+kira_aks_status_t kira_aks_get_key_ns(const kira_aks_store_t *store,
+                                      kira_aks_key_domain_t domain,
+                                      uint32_t uid,
+                                      int64_t namespace_id,
+                                      const char *alias,
+                                      kira_aks_key_entry_t *out_entry) {
     if (store == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
-    return aks_view_get_key(&view, uid, alias, out_entry);
+    return aks_view_get_key_ns(&view, domain, uid, namespace_id, alias, out_entry);
+}
+
+/*
+ * Temporarily suspend an active key scoped to (uid, alias).
+ * requires:   store != NULL, valid alias.
+ * ensures:    ACTIVE slot transitions to SUSPENDED; REVOKED returns KIRA_AKS_ERR_BAD_STATE.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    mutates slot_state on matching slot.
+ */
+kira_aks_status_t kira_aks_suspend_key(kira_aks_store_t *store,
+                                       uint32_t uid,
+                                       const char *alias) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_store(store);
+    return aks_view_suspend_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
+}
+
+/*
+ * Resume a suspended key scoped to (uid, alias) back to ACTIVE.
+ * requires:   store != NULL, valid alias.
+ * ensures:    SUSPENDED slot transitions to ACTIVE; REVOKED returns KIRA_AKS_ERR_BAD_STATE.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    mutates slot_state on matching slot.
+ */
+kira_aks_status_t kira_aks_resume_key(kira_aks_store_t *store,
+                                      uint32_t uid,
+                                      const char *alias) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_store(store);
+    return aks_view_resume_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
  * Permanently revoke a key scoped to (uid, alias).
  * requires:   store != NULL, valid alias.
- * ensures:    slot marked revoked iff found.
+ * ensures:    slot marked REVOKED iff found.
  * terminates: O(KIRA_AKS_MAX_KEYS)
- * effects:    sets revoked = true on matching slot.
+ * effects:    sets revoked = true and slot_state = KIRA_AKS_SLOT_REVOKED.
  */
 kira_aks_status_t kira_aks_revoke_key(kira_aks_store_t *store,
                                       uint32_t uid,
@@ -1443,7 +2430,7 @@ kira_aks_status_t kira_aks_revoke_key(kira_aks_store_t *store,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store(store);
-    return aks_view_revoke_key(&view, uid, alias);
+    return aks_view_revoke_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
@@ -1460,7 +2447,7 @@ kira_aks_status_t kira_aks_delete_key(kira_aks_store_t *store,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store(store);
-    return aks_view_delete_key(&view, uid, alias);
+    return aks_view_delete_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
@@ -1496,8 +2483,9 @@ size_t kira_aks_count_for_uid(const kira_aks_store_t *store, uint32_t uid) {
 /*
  * Evaluate KeyMint authorization policy for (uid, alias, purpose) at now_sec.
  * requires:   store != NULL, valid alias, single-bit purpose, decision != NULL.
- * ensures:    verifies UID isolation, key-blob MAC, revocation, lock state,
- *             purpose, time window, auth recency, and per-boot usage limit.
+ * ensures:    verifies UID/namespace isolation, key-blob MAC, lifecycle state,
+ *             anti-rollback epoch, lock state, purpose, time window, auth recency,
+ *             and per-boot usage limit.
  * terminates: O(KIRA_AKS_MAX_KEYS)
  * effects:    updates usage/audit counters in *store and populates *decision.
  */
@@ -1508,6 +2496,27 @@ kira_aks_status_t kira_aks_authorize_op(kira_aks_store_t *store,
                                         uint64_t now_sec,
                                         uint64_t last_user_auth_sec,
                                         kira_aks_decision_t *decision) {
+    return kira_aks_authorize_op_ns(store, KIRA_AKS_DOMAIN_APP, uid, 0,
+                                      alias, purpose, now_sec,
+                                      last_user_auth_sec, decision);
+}
+
+/*
+ * Evaluate KeyMint authorization policy for (domain, uid, namespace_id, alias, purpose).
+ * requires:   store != NULL, valid domain, valid alias, single-bit purpose, decision != NULL.
+ * ensures:    verifies UID+namespace isolation and all KeyMint policy gates.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    updates usage/audit counters in *store and populates *decision.
+ */
+kira_aks_status_t kira_aks_authorize_op_ns(kira_aks_store_t *store,
+                                           kira_aks_key_domain_t domain,
+                                           uint32_t uid,
+                                           int64_t namespace_id,
+                                           const char *alias,
+                                           uint32_t purpose,
+                                           uint64_t now_sec,
+                                           uint64_t last_user_auth_sec,
+                                           kira_aks_decision_t *decision) {
     if (store == NULL) {
         if (decision != NULL) {
             memset(decision, 0, sizeof(*decision));
@@ -1517,7 +2526,44 @@ kira_aks_status_t kira_aks_authorize_op(kira_aks_store_t *store,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store(store);
-    return aks_view_authorize_op(&view, uid, alias, purpose, now_sec, last_user_auth_sec, decision);
+    return aks_view_authorize_op_ns(&view, domain, uid, namespace_id,
+                                    alias, purpose, now_sec,
+                                    last_user_auth_sec, decision);
+}
+
+/*
+ * Export a bounds-checked hardware-sealed key blob for (uid, alias).
+ * requires:   store != NULL, valid alias, out_blob != NULL.
+ * ensures:    verifies slot MAC and exports bounded kira_aks_sealed_blob_t with HMAC tag.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    writes *out_blob on success.
+ */
+kira_aks_status_t kira_aks_export_key_blob(const kira_aks_store_t *store,
+                                           uint32_t uid,
+                                           const char *alias,
+                                           kira_aks_sealed_blob_t *out_blob) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
+    return aks_view_export_key_blob(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias, out_blob);
+}
+
+/*
+ * Verify a sealed key blob's magic, version, bounds, anti-rollback epoch, and MAC.
+ * requires:   store != NULL, blob != NULL.
+ * ensures:    returns KIRA_AKS_OK iff all structural bounds, epoch, and MAC checks pass.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+kira_aks_status_t kira_aks_verify_key_blob(const kira_aks_store_t *store,
+                                           const kira_aks_sealed_blob_t *blob) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_verify_sealed_blob_with_key(store->root_attest_key,
+                                           store->anti_rollback_epoch,
+                                           blob);
 }
 
 /*
@@ -1539,13 +2585,15 @@ kira_aks_status_t kira_aks_generate_attestation(const kira_aks_store_t *store,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
-    return aks_view_generate_attestation(&view, uid, alias, challenge, challenge_len, now_sec, out_attest);
+    return aks_view_generate_attestation_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0,
+                                            alias, challenge, challenge_len,
+                                            now_sec, out_attest);
 }
 
 /*
- * Verify a KeyMint attestation record's 2-tier MAC chain, challenge, and policy.
+ * Verify a KeyMint attestation record's 2-tier MAC chain, challenge, epoch, and policy.
  * requires:   store != NULL, attest != NULL, policy != NULL.
- * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, and all policy checks pass.
+ * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, epoch, and policy checks pass.
  * terminates: O(1)
  * effects:    none (read-only).
  */
@@ -1562,6 +2610,43 @@ kira_aks_status_t kira_aks_verify_attestation(const kira_aks_store_t *store,
                                            expected_challenge,
                                            expected_challenge_len,
                                            policy);
+}
+
+/*
+ * Build a bounds-checked, DER-framed hardware attestation certificate chain from *attest.
+ * requires:   store != NULL, attest != NULL, out_chain != NULL.
+ * ensures:    populates 3-cert chain (leaf, intermediate, hardware root) with MAC tags.
+ * terminates: O(1)
+ * effects:    writes *out_chain.
+ */
+kira_aks_status_t kira_aks_build_cert_chain(const kira_aks_store_t *store,
+                                            const kira_aks_attestation_t *attest,
+                                            kira_aks_cert_chain_t *out_chain) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_build_cert_chain_with_key(store->root_attest_key, attest, out_chain);
+}
+
+/*
+ * Verify a hardware attestation certificate chain's bounds, DER framing, MACs, and epoch.
+ * requires:   store != NULL, chain != NULL.
+ * ensures:    returns KIRA_AKS_OK iff depth, DER bounds, epoch, and all MACs validate.
+ * terminates: O(KIRA_AKS_MAX_CERT_CHAIN_DEPTH)
+ * effects:    none (read-only).
+ */
+kira_aks_status_t kira_aks_verify_cert_chain(const kira_aks_store_t *store,
+                                             const kira_aks_cert_chain_t *chain,
+                                             uint32_t expected_uid,
+                                             uint64_t expected_key_handle) {
+    if (store == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_verify_cert_chain_with_key(store->root_attest_key,
+                                          store->anti_rollback_epoch,
+                                          chain,
+                                          expected_uid,
+                                          expected_key_handle);
 }
 
 /* ============================================================================
@@ -1586,20 +2671,28 @@ kira_aks_status_t kira_aks_vault_init_with_seed(kira_aks_vault_t *vault,
 
     size_t key_cap = (min_key_capacity == 0U) ? KIRA_AKS_VAULT_DEFAULT_KEYS : min_key_capacity;
     size_t att_cap = (min_attest_capacity == 0U) ? KIRA_AKS_VAULT_DEFAULT_ATT : min_attest_capacity;
+    size_t audit_cap = KIRA_AKS_VAULT_DEFAULT_AUDIT;
 
     if (key_cap > SIZE_MAX / sizeof(kira_aks_key_entry_t) ||
-        att_cap > SIZE_MAX / sizeof(kira_aks_attestation_t)) {
+        att_cap > SIZE_MAX / sizeof(kira_aks_attestation_t) ||
+        audit_cap > SIZE_MAX / sizeof(kira_aks_audit_entry_t)) {
         return KIRA_AKS_ERR_INVAL;
     }
 
     size_t keys_bytes = key_cap * sizeof(kira_aks_key_entry_t);
     size_t attest_bytes = att_cap * sizeof(kira_aks_attestation_t);
+    size_t audit_bytes = audit_cap * sizeof(kira_aks_audit_entry_t);
+
     size_t attest_offset = kira_huge_align_up(keys_bytes, 64U);
     if (attest_offset == 0U || attest_offset > SIZE_MAX - attest_bytes) {
         return KIRA_AKS_ERR_INVAL;
     }
+    size_t audit_offset = kira_huge_align_up(attest_offset + attest_bytes, 64U);
+    if (audit_offset == 0U || audit_offset > SIZE_MAX - audit_bytes) {
+        return KIRA_AKS_ERR_INVAL;
+    }
 
-    size_t total_bytes = attest_offset + attest_bytes;
+    size_t total_bytes = audit_offset + audit_bytes;
     size_t arena_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
 
     if (!kira_huge_alloc(arena_bytes, true, &vault->arena)) {
@@ -1618,8 +2711,15 @@ kira_aks_status_t kira_aks_vault_init_with_seed(kira_aks_vault_t *vault,
     vault->attestations = (kira_aks_attestation_t *)((uint8_t *)vault->arena.ptr + attest_offset);
     vault->attest_capacity = att_cap;
     vault->attest_count = 0U;
+    vault->audit_log = (kira_aks_audit_entry_t *)((uint8_t *)vault->arena.ptr + audit_offset);
+    vault->audit_capacity = audit_cap;
+    vault->audit_count = 0U;
+    vault->audit_head = 0U;
+    vault->audit_seq = 0U;
     vault->next_handle = 1U;
     vault->boot_generation = 1U;
+    vault->anti_rollback_epoch = 1U;
+    vault->deterministic_seed = true;
     vault->device_locked = false;
     vault->verified_boot_state = KIRA_AKS_BOOT_VERIFIED;
     vault->boot_device_locked = true;
@@ -1646,6 +2746,9 @@ kira_aks_status_t kira_aks_vault_init(kira_aks_vault_t *vault,
     aks_provision_seed(vault, random_seed);
     kira_aks_status_t st = kira_aks_vault_init_with_seed(
         vault, min_key_capacity, min_attest_capacity, random_seed);
+    if (st == KIRA_AKS_OK) {
+        vault->deterministic_seed = false;
+    }
     kira_aks_zeroize(random_seed, sizeof(random_seed));
     return st;
 }
@@ -1669,9 +2772,10 @@ void kira_aks_vault_destroy(kira_aks_vault_t *vault) {
 }
 
 /*
- * Configure platform boot/OS metadata on a vault.
+ * Configure platform boot/OS metadata on a vault (enforces anti-rollback floor).
  * requires:   vault != NULL, boot_state valid.
- * ensures:    returns KIRA_AKS_OK on update, or KIRA_AKS_ERR_INVAL.
+ * ensures:    returns KIRA_AKS_OK on update, KIRA_AKS_ERR_ROLLBACK on downgrade,
+ *             or KIRA_AKS_ERR_INVAL.
  * terminates: O(1)
  * effects:    updates *vault platform fields.
  */
@@ -1683,11 +2787,29 @@ kira_aks_status_t kira_aks_vault_configure_platform(kira_aks_vault_t *vault,
     if (vault == NULL || !aks_valid_boot_state(boot_state)) {
         return KIRA_AKS_ERR_INVAL;
     }
+    if (os_version < vault->os_version || os_patchlevel < vault->os_patchlevel) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
     vault->verified_boot_state = boot_state;
     vault->boot_device_locked = boot_device_locked;
     vault->os_version = os_version;
     vault->os_patchlevel = os_patchlevel;
     return KIRA_AKS_OK;
+}
+
+/*
+ * Monotonically advance the anti-rollback security epoch on a vault.
+ * requires:   vault != NULL, new_epoch >= vault->anti_rollback_epoch.
+ * ensures:    returns KIRA_AKS_OK with anti_rollback_epoch updated and audit logged.
+ * terminates: O(vault->key_capacity)
+ * effects:    updates vault->anti_rollback_epoch, rollback-resistant slots, and audit_log.
+ */
+kira_aks_status_t kira_aks_vault_advance_epoch(kira_aks_vault_t *vault, uint32_t new_epoch) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_vault(vault);
+    return aks_view_advance_epoch(&view, new_epoch);
 }
 
 /*
@@ -1726,9 +2848,9 @@ void kira_aks_vault_on_boot_reset(kira_aks_vault_t *vault) {
 /*
  * Register a key in the 2 MiB MADV_HUGEPAGE vault scoped to (uid, alias).
  * requires:   vault != NULL, valid alias, valid attrs.
- * ensures:    slot populated with key-blob MAC or error returned.
+ * ensures:    slot populated with key-blob MAC and audit entry logged.
  * terminates: O(vault->key_capacity)
- * effects:    updates vault->keys and optionally *out_entry.
+ * effects:    updates vault->keys, vault->audit_log, and optionally *out_entry.
  */
 kira_aks_status_t kira_aks_vault_register_key(kira_aks_vault_t *vault,
                                               uint32_t uid,
@@ -1736,11 +2858,31 @@ kira_aks_status_t kira_aks_vault_register_key(kira_aks_vault_t *vault,
                                               const kira_aks_auth_attrs_t *attrs,
                                               uint64_t now_sec,
                                               kira_aks_key_entry_t *out_entry) {
+    return kira_aks_vault_register_key_ns(vault, KIRA_AKS_DOMAIN_APP, uid, 0,
+                                          alias, attrs, now_sec, out_entry);
+}
+
+/*
+ * Register a key in the vault scoped to (domain, uid, namespace_id, alias).
+ * requires:   vault != NULL, valid domain, valid alias, valid attrs.
+ * ensures:    slot populated with namespace isolation, MAC, and audit entry.
+ * terminates: O(vault->key_capacity)
+ * effects:    updates vault->keys, vault->audit_log, and optionally *out_entry.
+ */
+kira_aks_status_t kira_aks_vault_register_key_ns(kira_aks_vault_t *vault,
+                                                 kira_aks_key_domain_t domain,
+                                                 uint32_t uid,
+                                                 int64_t namespace_id,
+                                                 const char *alias,
+                                                 const kira_aks_auth_attrs_t *attrs,
+                                                 uint64_t now_sec,
+                                                 kira_aks_key_entry_t *out_entry) {
     if (vault == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);
-    return aks_view_register_key(&view, uid, alias, attrs, now_sec, out_entry);
+    return aks_view_register_key_ns(&view, domain, uid, namespace_id,
+                                    alias, attrs, now_sec, out_entry);
 }
 
 /*
@@ -1754,19 +2896,69 @@ kira_aks_status_t kira_aks_vault_get_key(const kira_aks_vault_t *vault,
                                          uint32_t uid,
                                          const char *alias,
                                          kira_aks_key_entry_t *out_entry) {
+    return kira_aks_vault_get_key_ns(vault, KIRA_AKS_DOMAIN_APP, uid, 0, alias, out_entry);
+}
+
+/*
+ * Fetch a key from the vault scoped to (domain, uid, namespace_id, alias).
+ * requires:   vault != NULL, valid domain, valid alias, out_entry != NULL.
+ * ensures:    returns KIRA_AKS_OK iff found and MAC-valid.
+ * terminates: O(vault->key_capacity)
+ * effects:    writes *out_entry on success.
+ */
+kira_aks_status_t kira_aks_vault_get_key_ns(const kira_aks_vault_t *vault,
+                                            kira_aks_key_domain_t domain,
+                                            uint32_t uid,
+                                            int64_t namespace_id,
+                                            const char *alias,
+                                            kira_aks_key_entry_t *out_entry) {
     if (vault == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
-    return aks_view_get_key(&view, uid, alias, out_entry);
+    return aks_view_get_key_ns(&view, domain, uid, namespace_id, alias, out_entry);
+}
+
+/*
+ * Suspend an active key in the vault.
+ * requires:   vault != NULL, valid alias.
+ * ensures:    ACTIVE slot transitions to SUSPENDED and audit event logged.
+ * terminates: O(vault->key_capacity)
+ * effects:    updates matching slot and vault->audit_log.
+ */
+kira_aks_status_t kira_aks_vault_suspend_key(kira_aks_vault_t *vault,
+                                             uint32_t uid,
+                                             const char *alias) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_vault(vault);
+    return aks_view_suspend_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
+}
+
+/*
+ * Resume a suspended key in the vault.
+ * requires:   vault != NULL, valid alias.
+ * ensures:    SUSPENDED slot transitions to ACTIVE and audit event logged.
+ * terminates: O(vault->key_capacity)
+ * effects:    updates matching slot and vault->audit_log.
+ */
+kira_aks_status_t kira_aks_vault_resume_key(kira_aks_vault_t *vault,
+                                            uint32_t uid,
+                                            const char *alias) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_vault(vault);
+    return aks_view_resume_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
  * Permanently revoke a key in the vault.
  * requires:   vault != NULL, valid alias.
- * ensures:    matching slot marked revoked iff found.
+ * ensures:    matching slot marked revoked iff found and audit event logged.
  * terminates: O(vault->key_capacity)
- * effects:    updates matching slot in vault->keys.
+ * effects:    updates matching slot in vault->keys and vault->audit_log.
  */
 kira_aks_status_t kira_aks_vault_revoke_key(kira_aks_vault_t *vault,
                                             uint32_t uid,
@@ -1775,15 +2967,15 @@ kira_aks_status_t kira_aks_vault_revoke_key(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);
-    return aks_view_revoke_key(&view, uid, alias);
+    return aks_view_revoke_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
  * Zeroize and delete a key in the vault.
  * requires:   vault != NULL, valid alias.
- * ensures:    matching slot zeroized and key_count decremented iff found.
+ * ensures:    matching slot zeroized, key_count decremented, and audit event logged.
  * terminates: O(vault->key_capacity)
- * effects:    zeroizes slot and updates vault->key_count.
+ * effects:    zeroizes slot and updates vault->key_count and vault->audit_log.
  */
 kira_aks_status_t kira_aks_vault_delete_key(kira_aks_vault_t *vault,
                                             uint32_t uid,
@@ -1792,7 +2984,7 @@ kira_aks_status_t kira_aks_vault_delete_key(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);
-    return aks_view_delete_key(&view, uid, alias);
+    return aks_view_delete_key_ns(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias);
 }
 
 /*
@@ -1828,9 +3020,10 @@ size_t kira_aks_vault_count_for_uid(const kira_aks_vault_t *vault, uint32_t uid)
 /*
  * Evaluate KeyMint authorization policy for a vault key.
  * requires:   vault != NULL, valid alias, single-bit purpose, decision != NULL.
- * ensures:    enforces UID isolation, blob MAC, revocation, lock, purpose, time, auth, usage.
+ * ensures:    enforces UID/namespace isolation, blob MAC, lifecycle state,
+ *             anti-rollback epoch, lock, purpose, time, auth, usage; logs audit.
  * terminates: O(vault->key_capacity)
- * effects:    updates usage/audit counters in *vault and populates *decision.
+ * effects:    updates usage/audit counters, audit_log, and populates *decision.
  */
 kira_aks_status_t kira_aks_vault_authorize_op(kira_aks_vault_t *vault,
                                               uint32_t uid,
@@ -1839,6 +3032,27 @@ kira_aks_status_t kira_aks_vault_authorize_op(kira_aks_vault_t *vault,
                                               uint64_t now_sec,
                                               uint64_t last_user_auth_sec,
                                               kira_aks_decision_t *decision) {
+    return kira_aks_vault_authorize_op_ns(vault, KIRA_AKS_DOMAIN_APP, uid, 0,
+                                            alias, purpose, now_sec,
+                                            last_user_auth_sec, decision);
+}
+
+/*
+ * Evaluate KeyMint authorization policy for a vault key scoped to (domain, uid, namespace_id, alias).
+ * requires:   vault != NULL, valid domain, valid alias, single-bit purpose, decision != NULL.
+ * ensures:    enforces UID+namespace isolation and all KeyMint policy gates; logs audit.
+ * terminates: O(vault->key_capacity)
+ * effects:    updates usage/audit counters, audit_log, and populates *decision.
+ */
+kira_aks_status_t kira_aks_vault_authorize_op_ns(kira_aks_vault_t *vault,
+                                                 kira_aks_key_domain_t domain,
+                                                 uint32_t uid,
+                                                 int64_t namespace_id,
+                                                 const char *alias,
+                                                 uint32_t purpose,
+                                                 uint64_t now_sec,
+                                                 uint64_t last_user_auth_sec,
+                                                 kira_aks_decision_t *decision) {
     if (vault == NULL) {
         if (decision != NULL) {
             memset(decision, 0, sizeof(*decision));
@@ -1848,15 +3062,52 @@ kira_aks_status_t kira_aks_vault_authorize_op(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);
-    return aks_view_authorize_op(&view, uid, alias, purpose, now_sec, last_user_auth_sec, decision);
+    return aks_view_authorize_op_ns(&view, domain, uid, namespace_id,
+                                    alias, purpose, now_sec,
+                                    last_user_auth_sec, decision);
+}
+
+/*
+ * Export a bounds-checked sealed key blob from a vault.
+ * requires:   vault != NULL, valid alias, out_blob != NULL.
+ * ensures:    verifies slot MAC and writes bounded *out_blob.
+ * terminates: O(vault->key_capacity)
+ * effects:    writes *out_blob.
+ */
+kira_aks_status_t kira_aks_vault_export_key_blob(const kira_aks_vault_t *vault,
+                                                 uint32_t uid,
+                                                 const char *alias,
+                                                 kira_aks_sealed_blob_t *out_blob) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
+    return aks_view_export_key_blob(&view, KIRA_AKS_DOMAIN_APP, uid, 0, alias, out_blob);
+}
+
+/*
+ * Verify a sealed key blob against a vault's root key and anti-rollback epoch.
+ * requires:   vault != NULL, blob != NULL.
+ * ensures:    returns KIRA_AKS_OK iff bounds, epoch, and MAC checks pass.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+kira_aks_status_t kira_aks_vault_verify_key_blob(const kira_aks_vault_t *vault,
+                                                 const kira_aks_sealed_blob_t *blob) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_verify_sealed_blob_with_key(vault->root_attest_key,
+                                           vault->anti_rollback_epoch,
+                                           blob);
 }
 
 /*
  * Generate and archive a hardware-bound attestation record in the vault's attestation log.
  * requires:   vault != NULL, valid alias, out_attest != NULL.
- * ensures:    verifies key-blob MAC, generates 2-tier chain attestation, and appends to vault log if space.
+ * ensures:    verifies key-blob MAC, generates 2-tier chain attestation, and appends to vault log.
  * terminates: O(vault->key_capacity)
- * effects:    appends to vault->attestations and writes *out_attest.
+ * effects:    appends to vault->attestations, vault->audit_log, and writes *out_attest.
  */
 kira_aks_status_t kira_aks_vault_generate_attestation(kira_aks_vault_t *vault,
                                                       uint32_t uid,
@@ -1869,12 +3120,20 @@ kira_aks_status_t kira_aks_vault_generate_attestation(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);
-    kira_aks_status_t st = aks_view_generate_attestation(
-        &view, uid, alias, challenge, challenge_len, now_sec, out_attest);
-    if (st == KIRA_AKS_OK &&
-        vault->attestations != NULL &&
-        vault->attest_count < vault->attest_capacity) {
-        vault->attestations[vault->attest_count++] = *out_attest;
+    kira_aks_status_t st = aks_view_generate_attestation_ns(
+        &view, KIRA_AKS_DOMAIN_APP, uid, 0, alias,
+        challenge, challenge_len, now_sec, out_attest);
+    if (st == KIRA_AKS_OK) {
+        if (vault->attestations != NULL && vault->attest_count < vault->attest_capacity) {
+            vault->attestations[vault->attest_count++] = *out_attest;
+        }
+        aks_view_record_audit(&view, now_sec, KIRA_AKS_AUDIT_ATTEST,
+                              KIRA_AKS_DOMAIN_APP, uid, 0,
+                              out_attest->key_handle, true, KIRA_AKS_DENY_NONE);
+    } else {
+        aks_view_record_audit(&view, now_sec, KIRA_AKS_AUDIT_ATTEST,
+                              KIRA_AKS_DOMAIN_APP, uid, 0,
+                              0U, false, KIRA_AKS_DENY_INVALID_ARGS);
     }
     return st;
 }
@@ -1882,7 +3141,7 @@ kira_aks_status_t kira_aks_vault_generate_attestation(kira_aks_vault_t *vault,
 /*
  * Verify a KeyMint attestation record against a vault's hardware attestation chain and policy.
  * requires:   vault != NULL, attest != NULL, policy != NULL.
- * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, and policy checks pass.
+ * ensures:    returns KIRA_AKS_OK iff constant-time MAC, challenge, epoch, and policy checks pass.
  * terminates: O(1)
  * effects:    none (read-only).
  */
@@ -1899,6 +3158,82 @@ kira_aks_status_t kira_aks_vault_verify_attestation(const kira_aks_vault_t *vaul
                                            expected_challenge,
                                            expected_challenge_len,
                                            policy);
+}
+
+/*
+ * Build a bounds-checked DER-framed attestation certificate chain using vault's root key.
+ * requires:   vault != NULL, attest != NULL, out_chain != NULL.
+ * ensures:    populates 3-cert chain with DER bounds and HMAC-SHA256 signatures.
+ * terminates: O(1)
+ * effects:    writes *out_chain.
+ */
+kira_aks_status_t kira_aks_vault_build_cert_chain(const kira_aks_vault_t *vault,
+                                                  const kira_aks_attestation_t *attest,
+                                                  kira_aks_cert_chain_t *out_chain) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_build_cert_chain_with_key(vault->root_attest_key, attest, out_chain);
+}
+
+/*
+ * Verify a hardware attestation certificate chain against a vault's root key and epoch.
+ * requires:   vault != NULL, chain != NULL.
+ * ensures:    returns KIRA_AKS_OK iff depth, DER bounds, epoch, and MACs pass.
+ * terminates: O(KIRA_AKS_MAX_CERT_CHAIN_DEPTH)
+ * effects:    none (read-only).
+ */
+kira_aks_status_t kira_aks_vault_verify_cert_chain(const kira_aks_vault_t *vault,
+                                                   const kira_aks_cert_chain_t *chain,
+                                                   uint32_t expected_uid,
+                                                   uint64_t expected_key_handle) {
+    if (vault == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    return aks_verify_cert_chain_with_key(vault->root_attest_key,
+                                          vault->anti_rollback_epoch,
+                                          chain,
+                                          expected_uid,
+                                          expected_key_handle);
+}
+
+/*
+ * Return number of valid audit entries currently held in the vault's hugepage ring buffer.
+ * requires:   none (returns 0 if vault == NULL).
+ * ensures:    returns count <= vault->audit_capacity.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+size_t kira_aks_vault_get_audit_count(const kira_aks_vault_t *vault) {
+    if (vault == NULL || vault->audit_log == NULL) {
+        return 0U;
+    }
+    return vault->audit_count;
+}
+
+/*
+ * Read an audit entry by chronological index (0 = oldest retained, count-1 = newest).
+ * requires:   vault != NULL, out_entry != NULL, index < kira_aks_vault_get_audit_count(vault).
+ * ensures:    writes *out_entry and returns KIRA_AKS_OK, or KIRA_AKS_ERR_INVAL / KIRA_AKS_ERR_NOT_FOUND.
+ * terminates: O(1)
+ * effects:    writes *out_entry.
+ */
+kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
+                                                  size_t index,
+                                                  kira_aks_audit_entry_t *out_entry) {
+    if (vault == NULL || vault->audit_log == NULL ||
+        vault->audit_capacity == 0U || out_entry == NULL) {
+        return KIRA_AKS_ERR_INVAL;
+    }
+    if (index >= vault->audit_count) {
+        return KIRA_AKS_ERR_NOT_FOUND;
+    }
+    size_t oldest = (vault->audit_count < vault->audit_capacity)
+                        ? 0U
+                        : (vault->audit_head % vault->audit_capacity);
+    size_t pos = (oldest + index) % vault->audit_capacity;
+    *out_entry = vault->audit_log[pos];
+    return KIRA_AKS_OK;
 }
 
 /* ============================================================================
@@ -1930,25 +3265,29 @@ const char *kira_aks_security_level_str(kira_aks_security_level_t level) {
  */
 const char *kira_aks_deny_reason_str(kira_aks_deny_reason_t reason) {
     switch (reason) {
-        case KIRA_AKS_DENY_NONE:              return "NONE";
-        case KIRA_AKS_DENY_INVALID_ARGS:      return "INVALID_ARGS";
-        case KIRA_AKS_DENY_KEY_NOT_FOUND:     return "KEY_NOT_FOUND";
-        case KIRA_AKS_DENY_UID_ISOLATION:     return "UID_ISOLATION";
-        case KIRA_AKS_DENY_KEY_REVOKED:       return "KEY_REVOKED";
-        case KIRA_AKS_DENY_DEVICE_LOCKED:     return "DEVICE_LOCKED";
-        case KIRA_AKS_DENY_PURPOSE_MISMATCH:  return "PURPOSE_MISMATCH";
-        case KIRA_AKS_DENY_NOT_YET_ACTIVE:    return "NOT_YET_ACTIVE";
-        case KIRA_AKS_DENY_EXPIRED:           return "EXPIRED";
-        case KIRA_AKS_DENY_AUTH_REQUIRED:     return "AUTH_REQUIRED";
-        case KIRA_AKS_DENY_AUTH_EXPIRED:      return "AUTH_EXPIRED";
-        case KIRA_AKS_DENY_MAX_USES_EXCEEDED: return "MAX_USES_EXCEEDED";
-        case KIRA_AKS_DENY_BLOB_TAMPERED:     return "BLOB_TAMPERED";
-        default:                              return "UNKNOWN";
+        case KIRA_AKS_DENY_NONE:                return "NONE";
+        case KIRA_AKS_DENY_INVALID_ARGS:        return "INVALID_ARGS";
+        case KIRA_AKS_DENY_KEY_NOT_FOUND:       return "KEY_NOT_FOUND";
+        case KIRA_AKS_DENY_UID_ISOLATION:       return "UID_ISOLATION";
+        case KIRA_AKS_DENY_KEY_REVOKED:         return "KEY_REVOKED";
+        case KIRA_AKS_DENY_DEVICE_LOCKED:       return "DEVICE_LOCKED";
+        case KIRA_AKS_DENY_PURPOSE_MISMATCH:    return "PURPOSE_MISMATCH";
+        case KIRA_AKS_DENY_NOT_YET_ACTIVE:      return "NOT_YET_ACTIVE";
+        case KIRA_AKS_DENY_EXPIRED:             return "EXPIRED";
+        case KIRA_AKS_DENY_AUTH_REQUIRED:       return "AUTH_REQUIRED";
+        case KIRA_AKS_DENY_AUTH_EXPIRED:        return "AUTH_EXPIRED";
+        case KIRA_AKS_DENY_MAX_USES_EXCEEDED:   return "MAX_USES_EXCEEDED";
+        case KIRA_AKS_DENY_BLOB_TAMPERED:       return "BLOB_TAMPERED";
+        case KIRA_AKS_DENY_NAMESPACE_ISOLATION: return "NAMESPACE_ISOLATION";
+        case KIRA_AKS_DENY_KEY_SUSPENDED:       return "KEY_SUSPENDED";
+        case KIRA_AKS_DENY_ROLLBACK_DETECTED:   return "ROLLBACK_DETECTED";
+        default:                                return "UNKNOWN";
     }
 }
 
 /*
- * Run comprehensive built-in selftest (store, vault 2 MiB+ hugepages, MAC & chain hardening).
+ * Run comprehensive built-in selftest (store, vault 2 MiB+ hugepages, isolation,
+ * lifecycle, sealed blobs, DER cert chains, anti-rollback epoch, and zeroization).
  * requires:   none
  * ensures:    returns true iff all self-test assertions pass.
  * terminates: bounded
@@ -2003,7 +3342,7 @@ bool kira_aks_selftest(void) {
         return false;
     }
 
-    /* UID isolation check */
+    /* UID & SELinux namespace isolation checks */
     kira_aks_decision_t dec;
     if (kira_aks_authorize_op(store, 10002U, "selftest_key", KIRA_AKS_PURPOSE_SIGN, 101U, 0U, &dec) != KIRA_AKS_ERR_DENIED ||
         dec.reason != KIRA_AKS_DENY_UID_ISOLATION) {
@@ -2011,10 +3350,52 @@ bool kira_aks_selftest(void) {
         kira_huge_free(&store_buf);
         return false;
     }
+    if (kira_aks_authorize_op_ns(store, KIRA_AKS_DOMAIN_SELINUX, 10001U, 42,
+                                 "selftest_key", KIRA_AKS_PURPOSE_SIGN, 101U, 0U, &dec) != KIRA_AKS_ERR_DENIED ||
+        dec.reason != KIRA_AKS_DENY_NAMESPACE_ISOLATION) {
+        kira_aks_store_destroy(store);
+        kira_huge_free(&store_buf);
+        return false;
+    }
+
+    /* Key slot lifecycle: ACTIVE -> SUSPENDED -> ACTIVE -> REVOKED */
+    if (kira_aks_suspend_key(store, 10001U, "selftest_key") != KIRA_AKS_OK ||
+        kira_aks_authorize_op(store, 10001U, "selftest_key", KIRA_AKS_PURPOSE_SIGN, 101U, 0U, &dec) != KIRA_AKS_ERR_DENIED ||
+        dec.reason != KIRA_AKS_DENY_KEY_SUSPENDED ||
+        kira_aks_resume_key(store, 10001U, "selftest_key") != KIRA_AKS_OK ||
+        kira_aks_authorize_op(store, 10001U, "selftest_key", KIRA_AKS_PURPOSE_SIGN, 101U, 0U, &dec) != KIRA_AKS_OK) {
+        kira_aks_store_destroy(store);
+        kira_huge_free(&store_buf);
+        return false;
+    }
+
+    /* Sealed key blob export, verification, and tamper rejection */
+    kira_aks_sealed_blob_t blob;
+    if (kira_aks_export_key_blob(store, 10001U, "selftest_key", &blob) != KIRA_AKS_OK ||
+        kira_aks_verify_key_blob(store, &blob) != KIRA_AKS_OK) {
+        kira_aks_store_destroy(store);
+        kira_huge_free(&store_buf);
+        return false;
+    }
+    blob.sealed_key[0] ^= 0x5AU;
+    if (kira_aks_verify_key_blob(store, &blob) != KIRA_AKS_ERR_DENIED) {
+        kira_aks_store_destroy(store);
+        kira_huge_free(&store_buf);
+        return false;
+    }
+
+    /* Anti-rollback: reject OS version/patchlevel downgrade and epoch regression */
+    if (kira_aks_configure_platform(store, KIRA_AKS_BOOT_VERIFIED, true, 99U, 202612U) != KIRA_AKS_ERR_ROLLBACK ||
+        kira_aks_advance_epoch(store, 3U) != KIRA_AKS_OK ||
+        kira_aks_advance_epoch(store, 2U) != KIRA_AKS_ERR_ROLLBACK) {
+        kira_aks_store_destroy(store);
+        kira_huge_free(&store_buf);
+        return false;
+    }
 
     /* Key-blob tamper detection check */
     store->keys[0].attrs.purpose_mask |= KIRA_AKS_PURPOSE_DECRYPT;
-    if (kira_aks_authorize_op(store, 10001U, "selftest_key", KIRA_AKS_PURPOSE_SIGN, 101U, 0U, &dec) != KIRA_AKS_ERR_DENIED ||
+    if (kira_aks_authorize_op(store, 10001U, "selftest_key", KIRA_AKS_PURPOSE_SIGN, 102U, 0U, &dec) != KIRA_AKS_ERR_DENIED ||
         dec.reason != KIRA_AKS_DENY_BLOB_TAMPERED) {
         kira_aks_store_destroy(store);
         kira_huge_free(&store_buf);
@@ -2027,7 +3408,7 @@ bool kira_aks_selftest(void) {
         return false;
     }
     kira_aks_attestation_t att_tmp;
-    if (kira_aks_generate_attestation(store, 10001U, "selftest_key", NULL, 0U, 101U, &att_tmp) != KIRA_AKS_ERR_ATTEST_FAIL) {
+    if (kira_aks_generate_attestation(store, 10001U, "selftest_key", NULL, 0U, 102U, &att_tmp) != KIRA_AKS_ERR_ATTEST_FAIL) {
         kira_aks_store_destroy(store);
         kira_huge_free(&store_buf);
         return false;
@@ -2048,7 +3429,8 @@ bool kira_aks_selftest(void) {
         return false;
     }
 
-    if (kira_aks_vault_configure_platform(&vault, KIRA_AKS_BOOT_VERIFIED, true, 30100U, 202612U) != KIRA_AKS_OK) {
+    if (kira_aks_vault_configure_platform(&vault, KIRA_AKS_BOOT_VERIFIED, true, 30100U, 202612U) != KIRA_AKS_OK ||
+        kira_aks_vault_advance_epoch(&vault, 5U) != KIRA_AKS_OK) {
         kira_aks_vault_destroy(&vault);
         return false;
     }
@@ -2077,9 +3459,34 @@ bool kira_aks_selftest(void) {
         .require_rollback_resistance = true,
         .min_os_version = 30100U,
         .min_os_patchlevel = 202612U,
-        .required_purpose_mask = KIRA_AKS_PURPOSE_SIGN
+        .required_purpose_mask = KIRA_AKS_PURPOSE_SIGN,
+        .min_epoch = 5U
     };
     if (kira_aks_vault_verify_attestation(&vault, &v_att, chal, sizeof(chal) - 1U, &pol) != KIRA_AKS_OK) {
+        kira_aks_vault_destroy(&vault);
+        return false;
+    }
+
+    /* Hardware-backed DER certificate chain build, verify, and bounds-check */
+    kira_aks_cert_chain_t chain;
+    if (kira_aks_vault_build_cert_chain(&vault, &v_att, &chain) != KIRA_AKS_OK ||
+        kira_aks_vault_verify_cert_chain(&vault, &chain, 20001U, v_att.key_handle) != KIRA_AKS_OK ||
+        kira_aks_vault_verify_cert_chain(&vault, &chain, 20002U, v_att.key_handle) != KIRA_AKS_ERR_ATTEST_FAIL) {
+        kira_aks_vault_destroy(&vault);
+        return false;
+    }
+    chain.certs[0].der_len = (uint16_t)(KIRA_AKS_MAX_CERT_LEN + 1U);
+    if (kira_aks_vault_verify_cert_chain(&vault, &chain, 20001U, v_att.key_handle) != KIRA_AKS_ERR_ATTEST_FAIL) {
+        kira_aks_vault_destroy(&vault);
+        return false;
+    }
+
+    /* Audit ring buffer verification */
+    kira_aks_audit_entry_t audit_ev;
+    size_t audit_cnt = kira_aks_vault_get_audit_count(&vault);
+    if (audit_cnt < 4U ||
+        kira_aks_vault_read_audit_entry(&vault, audit_cnt - 1U, &audit_ev) != KIRA_AKS_OK ||
+        audit_ev.op != KIRA_AKS_AUDIT_ATTEST) {
         kira_aks_vault_destroy(&vault);
         return false;
     }
@@ -2093,7 +3500,8 @@ bool kira_aks_selftest(void) {
     }
 
     kira_aks_vault_destroy(&vault);
-    if (vault.arena.ptr != NULL || vault.arena.mapped_len != 0U || vault.keys != NULL) {
+    if (vault.arena.ptr != NULL || vault.arena.mapped_len != 0U || vault.keys != NULL ||
+        vault.audit_log != NULL) {
         return false;
     }
 

@@ -8,9 +8,9 @@
 #include <stdint.h>
 
 /*
- * KiraOS Android/Linux SELinux Security Context Parser,
+ * KiraOS Android/Linux SELinux Security Context Parser, SID Table,
  * Bell-LaPadula MLS Dominance Checker, Waydroid file_contexts Matcher,
- * 2 MiB HugePage Policy Arenas & 0-Float INT8 LSM/Neverallow Anomaly Scorer
+ * 2 MiB HugePage Policy/AVC Arenas & 0-Float INT8 LSM/Neverallow Anomaly Scorer
  *
  * Pure ISO C11, 100% self-contained, zero external libraries, 0 B .bss.
  *
@@ -18,11 +18,14 @@
  *   - Strict SELinux security context parsing & canonical formatting
  *     (user:role:type:mls with sensitivity s0..s15, category bitsets c0..c1023,
  *      comma lists, cA.cB category ranges, and low-high MLS clearance ranges)
+ *   - 2 MiB HugePage-backed SID <-> security context table with initial SIDs
  *   - Bell-LaPadula MLS dominance, equality, incomparability & range checks
  *   - Ordered Android/Waydroid file_contexts parser & specificity-ranked
  *     matcher (exact, prefix (/.*)?, and wildcard/glob patterns + file types)
  *   - 2 MiB MADV_HUGEPAGE (kira_huge_alloc) dynamic arenas for large
- *     SELinux file_contexts and Type Enforcement (TE) policy tables
+ *     SELinux file_contexts, Type Enforcement (TE) policy tables, and AVC cache
+ *   - Full TE policy enforcement (allow/auditallow/dontaudit/neverallow,
+ *     permissive-domain rejection, and Bell-LaPadula MLS checks)
  *   - 0-float deterministic INT8 LSM/SELinux policy anomaly & neverallow scorer
  *   - Built-in Waydroid AOSP default file_contexts ruleset (/system, /vendor,
  *     /data/app, /data/data, /dev/binder, etc.)
@@ -41,6 +44,17 @@ extern "C" {
 #define KIRA_SELINUX_MAX_CTX_STR     512U
 #define KIRA_SELINUX_MAX_MATCH_DEPTH 64U
 #define KIRA_SELINUX_MAX_MATCH_STEPS 4096U
+#define KIRA_SELINUX_AVC_PROBE_LIMIT 16U
+
+/* Well-known SELinux initial SIDs */
+#define KIRA_SELINUX_SID_INVALID            0U
+#define KIRA_SELINUX_SECINITSID_KERNEL      1U
+#define KIRA_SELINUX_SECINITSID_SECURITY    2U
+#define KIRA_SELINUX_SECINITSID_UNLABELED   3U
+#define KIRA_SELINUX_SECINITSID_INIT        4U
+#define KIRA_SELINUX_SECINITSID_ANY_SOCKET  5U
+#define KIRA_SELINUX_SECINITSID_FILE        6U
+#define KIRA_SELINUX_SID_FIRST_DYNAMIC      16U
 
 /* TE / LSM permission bitmask constants */
 #define KIRA_SELINUX_PERM_READ        (1U << 0)
@@ -61,14 +75,18 @@ extern "C" {
 #define KIRA_SELINUX_PERM_BINDER_CALL (1U << 15)
 
 typedef enum {
-    KIRA_SELINUX_OK           =  0,
-    KIRA_SELINUX_ERR_INVAL    = -1,
-    KIRA_SELINUX_ERR_SYNTAX   = -2,
-    KIRA_SELINUX_ERR_RANGE    = -3,
-    KIRA_SELINUX_ERR_OVERFLOW = -4,
-    KIRA_SELINUX_ERR_NO_MATCH = -5,
-    KIRA_SELINUX_ERR_FULL     = -6,
-    KIRA_SELINUX_ERR_NOMEM    = -7
+    KIRA_SELINUX_OK             =  0,
+    KIRA_SELINUX_ERR_INVAL      = -1,
+    KIRA_SELINUX_ERR_SYNTAX     = -2,
+    KIRA_SELINUX_ERR_RANGE      = -3,
+    KIRA_SELINUX_ERR_OVERFLOW   = -4,
+    KIRA_SELINUX_ERR_NO_MATCH   = -5,
+    KIRA_SELINUX_ERR_FULL       = -6,
+    KIRA_SELINUX_ERR_NOMEM      = -7,
+    KIRA_SELINUX_ERR_DENIED     = -8,
+    KIRA_SELINUX_ERR_NEVERALLOW = -9,
+    KIRA_SELINUX_ERR_PERMISSIVE = -10,
+    KIRA_SELINUX_ERR_MLS        = -11
 } kira_selinux_err_t;
 
 typedef enum {
@@ -92,7 +110,8 @@ typedef enum {
     KIRA_SELINUX_TE_ALLOW      = 0,
     KIRA_SELINUX_TE_AUDITALLOW = 1,
     KIRA_SELINUX_TE_DONTAUDIT  = 2,
-    KIRA_SELINUX_TE_NEVERALLOW = 3
+    KIRA_SELINUX_TE_NEVERALLOW = 3,
+    KIRA_SELINUX_TE_PERMISSIVE = 4
 } kira_selinux_te_kind_t;
 
 /* Single MLS security level: sensitivity s0..s15 + 1024-bit category set c0..c1023 */
@@ -110,6 +129,24 @@ typedef struct {
     kira_selinux_mls_level_t high;
     bool                     has_range;
 } kira_selinux_ctx_t;
+
+/* SID table entry mapping uint32_t SID <-> canonical SELinux context */
+typedef struct {
+    uint32_t           sid;
+    uint64_t           ctx_hash;
+    kira_selinux_ctx_t ctx;
+    bool               in_use;
+} kira_selinux_sid_entry_t;
+
+/* 2 MiB HugePage-backed dynamic SID table (unbounded growth, no 4 MiB cap) */
+typedef struct {
+    kira_huge_buf_t           backing;
+    kira_selinux_sid_entry_t *entries;
+    size_t                    count;
+    size_t                    capacity;
+    uint32_t                  next_sid;
+    bool                      hugepage_backed;
+} kira_selinux_sidtab_t;
 
 /* Compiled file_contexts rule */
 typedef struct {
@@ -137,7 +174,7 @@ typedef struct {
     bool                    hugepage_backed;
 } kira_selinux_fc_arena_t;
 
-/* Compiled Type Enforcement (TE) policy / neverallow rule */
+/* Compiled Type Enforcement (TE) policy / neverallow / permissive rule */
 typedef struct {
     char                   source_type[KIRA_SELINUX_MAX_IDENT];
     char                   target_type[KIRA_SELINUX_MAX_IDENT];
@@ -153,8 +190,50 @@ typedef struct {
     kira_selinux_te_rule_t *rules;
     size_t                  count;
     size_t                  capacity;
+    uint64_t                policy_seqno;
     bool                    hugepage_backed;
 } kira_selinux_te_arena_t;
+
+/* TE policy enforcement decision */
+typedef struct {
+    bool     allowed;
+    bool     neverallow_hit;
+    bool     permissive_rejected;
+    bool     mls_denied;
+    uint32_t allowed_mask;
+    uint32_t auditallow_mask;
+    uint32_t dontaudit_mask;
+    uint32_t denied_mask;
+    size_t   violation_rule_idx;
+    int      err;
+} kira_selinux_te_decision_t;
+
+/* Access Vector Cache (AVC) entry */
+typedef struct {
+    uint32_t ssid;
+    uint32_t tsid;
+    char     tclass[KIRA_SELINUX_MAX_IDENT];
+    uint32_t allowed_mask;
+    uint32_t auditallow_mask;
+    uint32_t dontaudit_mask;
+    uint32_t neverallow_mask;
+    uint64_t policy_seqno;
+    uint64_t tag_hash;
+    bool     valid;
+} kira_selinux_avc_entry_t;
+
+/* 2 MiB HugePage-backed dynamic AVC arena (no 4 MiB cap) */
+typedef struct {
+    kira_huge_buf_t           backing;
+    kira_selinux_avc_entry_t *entries;
+    size_t                    capacity;
+    size_t                    count;
+    uint64_t                  hits;
+    uint64_t                  misses;
+    uint64_t                  invalidations;
+    uint64_t                  cached_seqno;
+    bool                      hugepage_backed;
+} kira_selinux_avc_arena_t;
 
 /* LSM/SELinux policy evaluation request for 0-float INT8 anomaly scoring */
 typedef struct {
@@ -184,6 +263,25 @@ int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
                                   char *buf, size_t buf_size);
 int kira_selinux_format_ctx(const kira_selinux_ctx_t *ctx,
                             char *buf, size_t buf_size);
+
+/* ---- 2 MiB HugePage-backed SID <-> context table ---- */
+
+int  kira_selinux_sidtab_init(kira_selinux_sidtab_t *tab, size_t min_entries);
+void kira_selinux_sidtab_destroy(kira_selinux_sidtab_t *tab);
+int  kira_selinux_sidtab_reserve(kira_selinux_sidtab_t *tab, size_t min_entries);
+int  kira_selinux_sid_from_ctx(kira_selinux_sidtab_t *tab,
+                               const kira_selinux_ctx_t *ctx,
+                               uint32_t *out_sid);
+int  kira_selinux_sid_from_str(kira_selinux_sidtab_t *tab,
+                               const char *ctx_str,
+                               uint32_t *out_sid);
+int  kira_selinux_sid_to_ctx(const kira_selinux_sidtab_t *tab,
+                             uint32_t sid,
+                             kira_selinux_ctx_t *out_ctx);
+int  kira_selinux_sid_to_str(const kira_selinux_sidtab_t *tab,
+                             uint32_t sid,
+                             char *buf,
+                             size_t buf_size);
 
 /* ---- Bell-LaPadula MLS dominance & comparison ---- */
 
@@ -233,7 +331,7 @@ int  kira_selinux_fc_arena_match(const kira_selinux_fc_arena_t *arena,
                                  kira_selinux_ftype_t ftype,
                                  kira_selinux_ctx_t *out_ctx);
 
-/* ---- 2 MiB HugePage-backed TE policy & neverallow arena ---- */
+/* ---- 2 MiB HugePage-backed TE policy, neverallow & permissive-domain arena ---- */
 
 int  kira_selinux_te_arena_init(kira_selinux_te_arena_t *arena, size_t min_rules);
 void kira_selinux_te_arena_destroy(kira_selinux_te_arena_t *arena);
@@ -244,12 +342,39 @@ int  kira_selinux_te_arena_add_rule(kira_selinux_te_arena_t *arena,
                                     const char *target_type,
                                     const char *tclass,
                                     uint32_t perms_mask);
+int  kira_selinux_te_arena_add_permissive(kira_selinux_te_arena_t *arena,
+                                          const char *domain);
+bool kira_selinux_te_is_permissive(const kira_selinux_te_arena_t *arena,
+                                   const char *domain);
 bool kira_selinux_te_check_neverallow(const kira_selinux_te_arena_t *arena,
                                       const char *source_type,
                                       const char *target_type,
                                       const char *tclass,
                                       uint32_t perms_mask,
                                       size_t *out_violation_idx);
+int  kira_selinux_te_enforce(const kira_selinux_te_arena_t *arena,
+                             const kira_selinux_ctx_t *subject,
+                             const kira_selinux_ctx_t *object,
+                             const char *tclass,
+                             uint32_t requested_perms,
+                             bool reject_permissive,
+                             kira_selinux_te_decision_t *out_decision);
+
+/* ---- 2 MiB HugePage-backed Access Vector Cache (AVC) arena ---- */
+
+int  kira_selinux_avc_arena_init(kira_selinux_avc_arena_t *avc, size_t min_entries);
+void kira_selinux_avc_arena_destroy(kira_selinux_avc_arena_t *avc);
+int  kira_selinux_avc_arena_reserve(kira_selinux_avc_arena_t *avc, size_t min_entries);
+void kira_selinux_avc_invalidate(kira_selinux_avc_arena_t *avc);
+int  kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
+                               const kira_selinux_te_arena_t *te_arena,
+                               const kira_selinux_sidtab_t *sidtab,
+                               uint32_t ssid,
+                               uint32_t tsid,
+                               const char *tclass,
+                               uint32_t requested_perms,
+                               bool reject_permissive,
+                               kira_selinux_te_decision_t *out_decision);
 
 /* ---- 0-float INT8 LSM/SELinux policy anomaly & neverallow scorer ---- */
 

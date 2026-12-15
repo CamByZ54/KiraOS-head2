@@ -18,11 +18,12 @@
  * Implements:
  *   - Declarative syscall policy builder & text policy DSL parser
  *     (ALLOW, ERRNO(code), KILL, KILL_THREAD, TRAP, LOG)
- *   - Mandatory architecture verification (default: AUDIT_ARCH_X86_64)
+ *   - Mandatory architecture verification (AUDIT_ARCH_*) & x32 ABI rejection
+ *   - Profile-based gating for io_uring, ptrace, bpf, mount, and userns
  *   - Optional 64-bit syscall argument predicates (EQ, NE, MASKED_EQ)
  *   - Linux <linux/filter.h> struct sock_filter cBPF bytecode compiler
- *   - 2 MiB MADV_HUGEPAGE (kira_huge_alloc) policy & BPF-arena compile helper
- *   - Static seccomp-BPF verifier (bounds, alignment, opcodes, termination)
+ *   - 2 MiB+ MADV_HUGEPAGE (kira_huge_alloc_tier) policy, BPF, & audit arenas
+ *   - Static seccomp-BPF verifier (bounds, alignment, opcodes, init-mem, arch/x32)
  *   - Built-in software cBPF interpreter evaluating bytecode against
  *     struct seccomp_data inputs
  *   - 0-float INT8 LSM/syscall anomaly guard with sequence tracking
@@ -34,18 +35,19 @@ extern "C" {
 #endif
 
 /* Status / error codes */
-#define KIRA_SECCOMP_OK                  0
-#define KIRA_SECCOMP_ERR_ARGS           -1  /* Invalid NULL pointer or parameter */
-#define KIRA_SECCOMP_ERR_FULL           -2  /* Rule or predicate capacity exceeded */
-#define KIRA_SECCOMP_ERR_DUPLICATE      -3  /* Duplicate unconditional syscall rule */
-#define KIRA_SECCOMP_ERR_INVALID_ACTION -4  /* Unknown action or errno > 0xFFFF */
-#define KIRA_SECCOMP_ERR_INVALID_SYSCALL -5 /* Negative syscall number */
-#define KIRA_SECCOMP_ERR_BUFSIZE        -6  /* Output buffer too small */
-#define KIRA_SECCOMP_ERR_TOO_LARGE      -7  /* Exceeds BPF_MAXINSNS or jump range */
-#define KIRA_SECCOMP_ERR_VERIFY         -8  /* Static BPF verification failure */
-#define KIRA_SECCOMP_ERR_PARSE          -9  /* Declarative policy syntax error */
-#define KIRA_SECCOMP_ERR_EVAL           -10 /* Software BPF VM execution fault */
-#define KIRA_SECCOMP_ERR_NOMEM          -11 /* HugePage / arena allocation failure */
+#define KIRA_SECCOMP_OK                   0
+#define KIRA_SECCOMP_ERR_ARGS            -1  /* Invalid NULL pointer or parameter */
+#define KIRA_SECCOMP_ERR_FULL            -2  /* Rule or predicate capacity exceeded */
+#define KIRA_SECCOMP_ERR_DUPLICATE       -3  /* Duplicate unconditional syscall rule */
+#define KIRA_SECCOMP_ERR_INVALID_ACTION  -4  /* Unknown action or errno > 0xFFFF */
+#define KIRA_SECCOMP_ERR_INVALID_SYSCALL -5  /* Negative syscall number */
+#define KIRA_SECCOMP_ERR_BUFSIZE         -6  /* Output buffer too small */
+#define KIRA_SECCOMP_ERR_TOO_LARGE       -7  /* Exceeds BPF_MAXINSNS or jump range */
+#define KIRA_SECCOMP_ERR_VERIFY          -8  /* Static BPF verification failure */
+#define KIRA_SECCOMP_ERR_PARSE           -9  /* Declarative policy syntax error */
+#define KIRA_SECCOMP_ERR_EVAL            -10 /* Software BPF VM execution fault */
+#define KIRA_SECCOMP_ERR_NOMEM           -11 /* HugePage / arena allocation failure */
+#define KIRA_SECCOMP_ERR_INSTALL         -12 /* Kernel seccomp/prctl install failure */
 
 /* Static capacity limits */
 #define KIRA_SECCOMP_MAX_RULES          256U
@@ -111,7 +113,7 @@ typedef struct {
 } kira_seccomp_policy_t;
 
 /*
- * 2 MiB MADV_HUGEPAGE-backed policy & cBPF instruction arena.
+ * 2 MiB+ MADV_HUGEPAGE-backed policy & cBPF instruction arena.
  * Eliminates >=64 KiB stack frames when building and compiling large policies.
  */
 typedef struct {
@@ -133,6 +135,45 @@ typedef struct {
     uint16_t phases;
     int8_t   peak_score;
 } kira_seccomp_anomaly_guard_t;
+
+/*
+ * Sandbox security profiles for subsystem gating (io_uring, ptrace, bpf, mount, userns).
+ */
+typedef enum {
+    KIRA_SECCOMP_PROFILE_STRICT  = 0,
+    KIRA_SECCOMP_PROFILE_PWA     = 1,
+    KIRA_SECCOMP_PROFILE_NETWORK = 2,
+    KIRA_SECCOMP_PROFILE_GAMING  = 3,
+    KIRA_SECCOMP_PROFILE_DEV     = 4
+} kira_seccomp_profile_t;
+
+/*
+ * 2 MiB+ MADV_HUGEPAGE-backed seccomp/LSM anomaly audit ring buffer.
+ * No 4 MiB upper cap is enforced.
+ */
+typedef struct {
+    uint64_t seq;
+    uint32_t arch;
+    int32_t  nr;
+    uint32_t verdict;
+    int8_t   anomaly_score;
+    uint8_t  profile;
+    uint16_t phases;
+} kira_seccomp_audit_record_t;
+
+typedef struct {
+    kira_huge_buf_t              buf;
+    kira_seccomp_audit_record_t *records;
+    size_t                       cap;
+    size_t                       count;
+    size_t                       head;
+    uint64_t                     total_recorded;
+} kira_seccomp_audit_arena_t;
+
+/*
+ * Validate whether arch is a supported Linux AUDIT_ARCH_* identifier.
+ */
+bool kira_seccomp_arch_is_valid(uint32_t arch);
 
 /*
  * Convert a kira_seccomp_action_t to its Linux 32-bit SECCOMP_RET_* value.
@@ -177,7 +218,7 @@ int kira_seccomp_policy_add_rule_args(kira_seccomp_policy_t *policy,
 /*
  * Parse a declarative text policy into policy.
  * Syntax (one directive per line, '#' starts a comment, blank lines ignored):
- *   arch x86_64 | 0xC000003E
+ *   arch x86_64 | aarch64 | 0xC000003E
  *   arch_action KILL | KILL_THREAD | TRAP | LOG | ALLOW | ERRNO(n)
  *   default KILL | KILL_THREAD | TRAP | LOG | ALLOW | ERRNO(n)
  *   allow <syscall_name_or_nr>
@@ -214,7 +255,7 @@ int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
                                struct sock_fprog *prog_out);
 
 /*
- * Initialize a 2 MiB+ MADV_HUGEPAGE policy and cBPF arena via kira_huge_alloc.
+ * Initialize a 2 MiB+ MADV_HUGEPAGE policy and cBPF arena via kira_huge_alloc_tier.
  * If arena_bytes < KIRA_HUGEPAGE_SIZE (including 0), allocates KIRA_HUGEPAGE_SIZE.
  * No upper 4 MiB cap is enforced.
  */
@@ -245,7 +286,7 @@ void kira_seccomp_arena_free(kira_seccomp_arena_t *arena);
  *   - 1 <= len <= BPF_MAXINSNS (4096)
  *   - Only seccomp-permitted classic BPF opcodes
  *   - 4-byte aligned, in-bounds struct seccomp_data loads
- *   - Valid scratch memory indices (< BPF_MEMWORDS)
+ *   - Valid scratch memory indices (< BPF_MEMWORDS) with write-before-read check
  *   - Non-zero constant divisors for DIV/MOD
  *   - Strictly forward, in-bounds jump targets
  *   - Terminal instruction is BPF_RET
@@ -255,6 +296,19 @@ void kira_seccomp_arena_free(kira_seccomp_arena_t *arena);
 int kira_seccomp_verify(const struct sock_filter *insns,
                         size_t len,
                         size_t *err_pc_out);
+
+/*
+ * Strict Linux seccomp-BPF filter verifier:
+ *   - Runs kira_seccomp_verify(insns, len, err_pc_out)
+ *   - Verifies insns[0] loads seccomp_data.arch and insns[1] validates expected_arch
+ *     (or any valid AUDIT_ARCH_* when expected_arch == 0U) without ALLOW on mismatch
+ *   - For AUDIT_ARCH_X86_64, verifies x32 ABI bit (0x40000000U) rejection
+ *     precedes any SECCOMP_RET_ALLOW return
+ */
+int kira_seccomp_verify_filter(const struct sock_filter *insns,
+                               size_t len,
+                               uint32_t expected_arch,
+                               size_t *err_pc_out);
 
 /*
  * Built-in software classic BPF interpreter for seccomp-BPF programs.
@@ -324,6 +378,33 @@ typedef enum {
 kira_uring_policy_t kira_seccomp_uring_policy_for_profile(const char *profile);
 
 /*
+ * Parse profile name ("strict", "pwa", "network", "gaming", "dev") into
+ * kira_seccomp_profile_t, failing closed to KIRA_SECCOMP_PROFILE_STRICT.
+ */
+kira_seccomp_profile_t kira_seccomp_profile_from_name(const char *profile);
+
+/*
+ * Apply io_uring, ptrace, bpf, mount, and userns gating rules to policy
+ * according to the selected sandbox profile.
+ */
+int kira_seccomp_policy_apply_profile_gates(kira_seccomp_policy_t *policy,
+                                            kira_seccomp_profile_t profile);
+
+/*
+ * Initialize a 2 MiB+ MADV_HUGEPAGE arena, populate profile gating rules for
+ * io_uring/ptrace/bpf/mount/userns, and compile + strictly verify the cBPF filter.
+ */
+int kira_seccomp_build_profile_bpf(const char *profile,
+                                   kira_seccomp_arena_t *arena);
+
+/*
+ * Verify and install a compiled seccomp-BPF program into the current Linux
+ * process using PR_SET_NO_NEW_PRIVS + seccomp(SECCOMP_SET_MODE_FILTER, flags)
+ * (with prctl(PR_SET_SECCOMP) fallback when flags == 0).
+ */
+int kira_seccomp_install_filter(const struct sock_fprog *prog, uint32_t flags);
+
+/*
  * 0-float INT8 LSM/syscall anomaly risk scorer.
  * Returns a bounded risk score in [0, 127] (127 on NULL / fail-closed).
  */
@@ -336,16 +417,44 @@ void kira_seccomp_anomaly_guard_init(kira_seccomp_anomaly_guard_t *guard);
 
 /*
  * Evaluate a syscall event against the sequence guard, detecting high-risk
- * ptrace, bpf, kexec, userfaultfd, io_uring, and mount/pivot_root sequences.
+ * ptrace, bpf, kexec, userfaultfd, io_uring, mount/pivot_root, and userns sequences.
  * Returns a bounded INT8 risk score in [0, 127] (127 on NULL / fail-closed).
  */
 int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
                                        const struct seccomp_data *data);
 
 /*
+ * Initialize a 2 MiB+ MADV_HUGEPAGE audit ring buffer (no 4 MiB cap).
+ */
+int kira_seccomp_audit_arena_init(kira_seccomp_audit_arena_t *audit,
+                                  size_t arena_bytes);
+
+/*
+ * Append a seccomp/anomaly audit event into the MADV_HUGEPAGE audit ring buffer.
+ */
+int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
+                                    const struct seccomp_data *data,
+                                    uint32_t verdict,
+                                    int8_t anomaly_score,
+                                    kira_seccomp_profile_t profile,
+                                    uint16_t phases);
+
+/*
+ * Retrieve an audit record by chronological index (0 = oldest retained).
+ */
+int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
+                                 size_t index,
+                                 kira_seccomp_audit_record_t *out_rec);
+
+/*
+ * Release the MADV_HUGEPAGE audit arena backing memory and reset *audit.
+ */
+void kira_seccomp_audit_arena_free(kira_seccomp_audit_arena_t *audit);
+
+/*
  * Run built-in self-tests covering policy compilation, verification, evaluation,
- * 2 MiB MADV_HUGEPAGE arena helpers, and 0-float INT8 anomaly guards.
- * Returns KIRA_SECCOMP_OK on success or a negative KIRA_SECCOMP_ERR_* code.
+ * 2 MiB+ MADV_HUGEPAGE policy & audit arenas, profile gating, and 0-float INT8
+ * anomaly guards. Returns KIRA_SECCOMP_OK on success or a negative error code.
  */
 int kira_seccomp_selftest(void);
 

@@ -14,19 +14,30 @@ extern "C" {
 /*
  * Kira-BinderBox — 16 KiB-Page-Aware Waydroid / binderfs Isolation Profile
  * Pure ISO C11, 0 B .bss, validates ELF PT_LOAD 16 KiB alignment, Binder IPC
- * 2 MiB HugePage parcels, zero-copy scatter-gather bounds, F_SEAL_* memfd view
- * tracking, and 0-float INT8 Binder IPC anomaly scoring.
+ * 2 MiB HugePage parcels, zero-copy scatter-gather & parcel object bounds,
+ * F_SEAL_* memfd sealing & view tracking, FD-passing limits, UID/PID peer
+ * credential verification, and 0-float INT8 LSM/Binder anomaly scoring.
  */
 
 #define KIRA_BBOX_PAGE_4K           4096U
 #define KIRA_BBOX_PAGE_16K          16384U
 #define KIRA_BBOX_ZC_THRESHOLD      4096U
 #define KIRA_BBOX_MAX_PARCEL_BYTES  ((size_t)64U * 1024U * 1024U)
+#define KIRA_BBOX_TF_ACCEPT_FDS     0x10U
 #define KIRA_BBOX_TF_MEMFD_ZC       0x40U
 
 #define KIRA_BBOX_MAX_SG_IOVS       256U
 #define KIRA_BBOX_MAX_OBJECTS       1024U
+#define KIRA_BBOX_MAX_PASS_FDS      16U
 #define KIRA_BBOX_MAX_PATH_LEN      256U
+#define KIRA_BBOX_FLAT_OBJ_SIZE     24U
+
+/* Linux uapi/linux/android/binder.h flat_binder_object type tags */
+#define KIRA_BBOX_OBJ_BINDER        0x73622A85U
+#define KIRA_BBOX_OBJ_HANDLE        0x73682A85U
+#define KIRA_BBOX_OBJ_FD            0x66642A85U
+#define KIRA_BBOX_OBJ_FDA           0x66646185U
+#define KIRA_BBOX_OBJ_PTR           0x70742A85U
 
 /* Linux memfd F_SEAL_* bitmask constants */
 #define KIRA_BBOX_SEAL_SEAL         0x0001U
@@ -50,7 +61,12 @@ typedef enum {
     KIRA_BBOX_ERR_SEAL = -8,
     KIRA_BBOX_ERR_NOMEM = -9,
     KIRA_BBOX_ERR_SG_BOUNDS = -10,
-    KIRA_BBOX_ERR_ANOMALY = -11
+    KIRA_BBOX_ERR_ANOMALY = -11,
+    KIRA_BBOX_ERR_OVERFLOW = -12,
+    KIRA_BBOX_ERR_FD_LIMIT = -13,
+    KIRA_BBOX_ERR_FD_POLICY = -14,
+    KIRA_BBOX_ERR_PEER_CRED = -15,
+    KIRA_BBOX_ERR_TX_BOUNDS = -16
 } kira_bbox_rc_t;
 
 typedef struct {
@@ -106,12 +122,61 @@ typedef struct {
     const kira_bbox_sg_seg_t *segs;
 } kira_bbox_sg_tx_t;
 
+/* Binder parcel object-offset transaction descriptor */
+typedef struct {
+    const uint8_t  *data;
+    uint64_t        data_bytes;
+    const uint64_t *offsets;
+    uint32_t        offsets_count;
+    uint32_t        tx_flags;
+    uint32_t        fd_limit;
+    uint32_t        reserved;
+} kira_bbox_parcel_tx_t;
+
+/* Peer UID/PID/GID and LSM security identifier credentials */
+typedef struct {
+    uint32_t pid;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t euid;
+    uint32_t egid;
+    uint32_t lsm_sid;
+    uint32_t flags;
+} kira_bbox_peer_cred_t;
+
+/* Policy constraints for peer credential verification */
+typedef struct {
+    uint32_t min_uid;
+    uint32_t max_uid;
+    uint32_t expected_gid;
+    uint32_t expected_pid;
+    uint32_t min_lsm_sid;
+    uint8_t  allow_root;
+    uint8_t  require_uid_match;
+    uint8_t  require_lsm_sid;
+    uint8_t  reserved;
+} kira_bbox_peer_policy_t;
+
+/* Policy constraints for Binder FD passing */
+typedef struct {
+    uint32_t max_fds_per_tx;
+    uint32_t max_total_fds;
+    uint32_t current_open_fds;
+    uint32_t require_memfd_seals;
+    uint8_t  verify_kernel_fd;
+    uint8_t  reject_duplicates;
+    uint8_t  reserved[2];
+} kira_bbox_fd_policy_t;
+
 /* Binder IPC anomaly threat flags */
 typedef enum {
-    KIRA_BBOX_THREAT_NONE         = 0U,
-    KIRA_BBOX_THREAT_TX_FLOOD     = 1U << 0,
-    KIRA_BBOX_THREAT_HANDLE_SPRAY = 1U << 1,
-    KIRA_BBOX_THREAT_FS_ESCAPE    = 1U << 2
+    KIRA_BBOX_THREAT_NONE          = 0U,
+    KIRA_BBOX_THREAT_TX_FLOOD      = 1U << 0,
+    KIRA_BBOX_THREAT_HANDLE_SPRAY  = 1U << 1,
+    KIRA_BBOX_THREAT_FS_ESCAPE     = 1U << 2,
+    KIRA_BBOX_THREAT_LSM_DENY      = 1U << 3,
+    KIRA_BBOX_THREAT_PEER_MISMATCH = 1U << 4,
+    KIRA_BBOX_THREAT_UNSEALED_FD   = 1U << 5
 } kira_bbox_threat_flags_t;
 
 /* Caller-owned Binder IPC telemetry snapshot for 0-float INT8 anomaly scoring */
@@ -123,6 +188,9 @@ typedef struct {
     uint32_t fd_handle_limit;
     uint32_t binderfs_violations;
     uint32_t sg_bounds_failures;
+    uint32_t lsm_denials;
+    uint32_t peer_cred_mismatches;
+    uint32_t unsealed_fd_attempts;
 } kira_bbox_ipc_telemetry_t;
 
 /* 0-float INT8 Binder IPC anomaly score output */
@@ -134,6 +202,19 @@ typedef struct {
     uint16_t reserved;
     uint32_t threat_flags;
 } kira_bbox_anomaly_score_t;
+
+/* Composite BinderBox transaction sandbox request */
+typedef struct {
+    const char                      *binderfs_path;
+    const kira_bbox_peer_cred_t     *peer;
+    const kira_bbox_peer_policy_t   *peer_policy;
+    const kira_bbox_parcel_tx_t     *parcel_tx;
+    const kira_bbox_sg_tx_t         *sg_tx;
+    const int32_t                   *pass_fds;
+    uint32_t                         pass_fd_count;
+    const kira_bbox_fd_policy_t     *fd_policy;
+    const kira_bbox_ipc_telemetry_t *telemetry;
+} kira_bbox_sandbox_req_t;
 
 /*
  * Audit an in-memory ELF64 shared library (Android JNI .so) for 16 KiB PT_LOAD alignment.
@@ -200,6 +281,28 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out);
 bool kira_bbox_parcel_arena_valid(const kira_bbox_parcel_arena_t *arena);
 
 /*
+ * Stage bytes into an allocated parcel arena with overflow-safe bounds checks.
+ * requires:   arena != NULL (must pass kira_bbox_parcel_arena_valid), src != NULL when len > 0.
+ * ensures:    returns KIRA_BBOX_OK and copies len bytes to arena->buf.ptr + offset iff
+ *             offset + len <= arena->requested_bytes without wrap.
+ * terminates: O(len).
+ * effects:    writes arena->buf.ptr[offset .. offset + len - 1].
+ */
+int kira_bbox_parcel_arena_write(kira_bbox_parcel_arena_t *arena,
+                                 size_t offset,
+                                 const void *src,
+                                 size_t len);
+
+/*
+ * Release physical pages of a mapped parcel arena via MADV_DONTNEED without unmapping.
+ * requires:   arena != NULL and passes kira_bbox_parcel_arena_valid.
+ * ensures:    returns KIRA_BBOX_OK iff arena pages were released (or zeroed on heap fallback).
+ * terminates: O(1) syscall or O(requested_bytes) fallback.
+ * effects:    resets arena contents to zero.
+ */
+int kira_bbox_parcel_arena_reset_pages(kira_bbox_parcel_arena_t *arena);
+
+/*
  * Free a parcel arena and zero its descriptor.
  * requires:   arena == NULL or points to a valid/zeroed kira_bbox_parcel_arena_t.
  * ensures:    releases backing memory/mapping and zeros *arena.
@@ -220,15 +323,83 @@ void kira_bbox_parcel_free(kira_bbox_parcel_arena_t *arena);
 int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_bytes);
 
 /*
+ * Validate a Binder parcel's flat_binder_object offset table and FD object policy.
+ * requires:   tx != NULL.
+ * ensures:    returns KIRA_BBOX_OK iff data_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *             offsets are 8-byte aligned, strictly ascending/non-overlapping, within bounds,
+ *             carry known Binder object types, and respect FD passing flags and limits.
+ * terminates: O(min(tx->offsets_count, KIRA_BBOX_MAX_OBJECTS)).
+ * effects:    writes *out_fd_count if non-NULL (0 B .bss).
+ */
+int kira_bbox_validate_parcel_tx(const kira_bbox_parcel_tx_t *tx, uint32_t *out_fd_count);
+
+/*
+ * Validate FD-passing batch limits, duplicate FDs, and optional kernel/seal state.
+ * requires:   policy != NULL; fds != NULL when fd_count > 0.
+ * ensures:    returns KIRA_BBOX_OK iff fd_count and cumulative open FDs fit within policy
+ *             limits without integer overflow, all FDs >= 0, no duplicates (if enabled),
+ *             and kernel/memfd seals pass (if enabled).
+ * terminates: O(fd_count^2) bounded by policy->max_fds_per_tx (<= KIRA_BBOX_MAX_OBJECTS).
+ * effects:    none when verify_kernel_fd == 0; read-only fcntl queries otherwise.
+ */
+int kira_bbox_validate_fd_pass(const int32_t *fds,
+                               uint32_t fd_count,
+                               const kira_bbox_fd_policy_t *policy);
+
+/*
+ * Verify peer UID/PID/GID and LSM security identifier against policy.
+ * requires:   peer != NULL, policy != NULL.
+ * ensures:    returns KIRA_BBOX_OK iff pid > 0, root/euid rules, UID/GID ranges,
+ *             expected PID/GID, and LSM SID policy are satisfied.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
+                               const kira_bbox_peer_policy_t *policy);
+
+/*
+ * Query peer credentials from an AF_UNIX socket via SO_PEERCRED.
+ * requires:   sock_fd >= 0, out != NULL.
+ * ensures:    populates *out with peer pid/uid/gid on KIRA_BBOX_OK; fails closed otherwise.
+ * terminates: O(1) syscall.
+ * effects:    writes *out only.
+ */
+int kira_bbox_query_sock_peer_cred(int sock_fd, kira_bbox_peer_cred_t *out);
+
+/*
  * Score Binder IPC telemetry for anomalies using a 0-float INT8 linear model.
  * requires:   tel != NULL, out != NULL.
  * ensures:    populates *out with quantized INT8 features, raw_logit, risk_score in [0, 100],
  *             is_anomalous flag, and threat_flags bitmask; returns KIRA_BBOX_OK.
- * terminates: O(1) (fixed 6-feature dot product).
+ * terminates: O(1) (fixed INT8 dot product).
  * effects:    writes *out only (0 B .bss, 0 float).
  */
 int kira_bbox_score_ipc_anomaly(const kira_bbox_ipc_telemetry_t *tel,
                                 kira_bbox_anomaly_score_t *out);
+
+/*
+ * Evaluate 0-float INT8 LSM/Binder anomaly guard across telemetry and peer credentials.
+ * requires:   tel != NULL, out != NULL (peer and policy may be NULL).
+ * ensures:    computes INT8 risk score incorporating LSM denials, peer cred checks, and
+ *             unsealed FD attempts; returns KIRA_BBOX_ERR_ANOMALY if anomalous, else KIRA_BBOX_OK.
+ * terminates: O(1).
+ * effects:    writes *out only (0 B .bss, 0 float).
+ */
+int kira_bbox_lsm_guard_score(const kira_bbox_ipc_telemetry_t *tel,
+                              const kira_bbox_peer_cred_t *peer,
+                              const kira_bbox_peer_policy_t *policy,
+                              kira_bbox_anomaly_score_t *out);
+
+/*
+ * Run full BinderBox transaction sandbox validation (path, peer, parcel, SG, FD, LSM guard).
+ * requires:   req != NULL.
+ * ensures:    returns KIRA_BBOX_OK iff every provided sandbox gate passes and anomaly guard
+ *             does not flag the transaction; writes *out_score if non-NULL.
+ * terminates: bounded by parcel offsets, SG segments, and FD count limits.
+ * effects:    writes *out_score if non-NULL; read-only kernel FD queries if configured.
+ */
+int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
+                                  kira_bbox_anomaly_score_t *out_score);
 
 /*
  * Initialize a sorted non-mutating memfd view table.
@@ -260,6 +431,19 @@ const kira_bbox_memfd_view_t *kira_bbox_view_table_find(const kira_bbox_view_tab
                                                         uint64_t view_id);
 
 /*
+ * Create a cloexec sealing-enabled memfd, size it, and apply F_SEAL_* flags.
+ * requires:   name != NULL && name[0] != '\0', 0 < size_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *             seals != 0, out_fd != NULL.
+ * ensures:    on KIRA_BBOX_OK, *out_fd is an open memfd sized to size_bytes with verified seals.
+ * terminates: O(1) syscalls.
+ * effects:    creates and seals a kernel memfd; writes *out_fd.
+ */
+int kira_bbox_memfd_create_sealed(const char *name,
+                                  size_t size_bytes,
+                                  uint32_t seals,
+                                  int *out_fd);
+
+/*
  * Apply Linux F_SEAL_* seals to an open memfd descriptor.
  * requires:   fd >= 0, seals != 0.
  * ensures:    applies requested seals via fcntl(F_ADD_SEALS), verifies via F_GET_SEALS,
@@ -268,6 +452,20 @@ const kira_bbox_memfd_view_t *kira_bbox_view_table_find(const kira_bbox_view_tab
  * effects:    modifies kernel memfd seal state for fd; writes *out_seals if non-NULL.
  */
 int kira_bbox_memfd_apply_seals(int fd, uint32_t seals, uint32_t *out_seals);
+
+/*
+ * Verify kernel seals on fd and register a tracked memfd view in sorted order.
+ * requires:   tbl != NULL, fd >= 0, 0 < size_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES.
+ * ensures:    returns KIRA_BBOX_OK iff fd carries all required_seals and entry is inserted.
+ * terminates: O(log N + N) bounded by KIRA_BBOX_VIEW_MAX_ENTRIES.
+ * effects:    mutates *tbl on success; queries kernel F_GET_SEALS on fd.
+ */
+int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
+                                  uint64_t view_id,
+                                  int fd,
+                                  uint64_t size_bytes,
+                                  uint32_t required_seals,
+                                  uint32_t transport_flags);
 
 /*
  * Verify recorded F_SEAL_* flags for a tracked view_id.
@@ -284,14 +482,14 @@ int kira_bbox_memfd_verify_seals(const kira_bbox_view_table_t *tbl,
  * Run built-in BinderBox selftest suite.
  * requires:   none.
  * ensures:    returns 0 iff all BinderBox alignment, confinement, arena, scatter-gather,
- *             view table, and INT8 anomaly scorer checks pass.
+ *             parcel, FD-passing, peer credential, view table, and INT8 anomaly checks pass.
  * terminates: O(1) bounded test vectors.
  * effects:    temporary stack/heap/mmap allocations freed before return (0 B .bss).
  */
 int kira_binderbox_selftest(void);
 
 /*
- * Run Layer-3 BinderBox selftest suite.
+ * Run extended BinderBox selftest suite (HugePage arena, view table, seals, SG, INT8 guard).
  * requires:   none.
  * ensures:    returns 0 iff HugePage parcel arena, sorted view table, F_SEAL_* tracking,
  *             scatter-gather bounds, and INT8 anomaly scorer checks pass.

@@ -118,6 +118,8 @@ extern "C" {
 #define KIRA_LL_ERR_FULL                 -7  /* Rule or domain layer capacity exceeded */
 #define KIRA_LL_ERR_PARSE                -8  /* Declarative policy syntax error */
 #define KIRA_LL_ERR_BUFSIZE              -9  /* Output buffer too small */
+#define KIRA_LL_ERR_SYSCALL              -10 /* Kernel Landlock or prctl syscall failed */
+#define KIRA_LL_ERR_ANOMALY              -11 /* LSM syscall anomaly guard blocked operation */
 
 /* ABI negotiation / enforcement status */
 typedef enum {
@@ -340,6 +342,97 @@ int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
 int kira_ll_score_domain_risk(const kira_ll_domain_t *dom,
                               kira_ll_risk_report_t *out_report);
 int kira_ll_risk_selftest(void);
+
+/* Kernel Landlock ABI probe, O_NOFOLLOW/O_PATH confinement, and real enforcement */
+#define KIRA_LL_CREATE_RULESET_VERSION   (1U << 0)
+#define KIRA_LL_RULE_PATH_BENEATH        1U
+#define KIRA_LL_RULE_NET_PORT            2U
+
+int kira_ll_probe_kernel_abi(void);
+int kira_ll_open_confined_path(const char *raw_path,
+                               bool allow_symlink_leaf,
+                               int *out_fd);
+int kira_ll_canonicalize_confined_path(const char *raw_path,
+                                       char *out_buf,
+                                       size_t out_cap,
+                                       size_t *out_len);
+int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
+                            bool require_landlock,
+                            bool debug_audit,
+                            kira_ll_abi_plan_t *out_plan);
+int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
+                           bool require_landlock,
+                           bool debug_audit,
+                           kira_ll_abi_plan_t *out_plan);
+
+/* 0-float INT8 LSM syscall anomaly guard & 2 MiB MADV_HUGEPAGE audit table */
+typedef enum {
+    KIRA_LL_OP_PATH_ACCESS  = 0,
+    KIRA_LL_OP_NET_BIND     = 1,
+    KIRA_LL_OP_NET_CONNECT  = 2,
+    KIRA_LL_OP_IOCTL_DEV    = 3,
+    KIRA_LL_OP_IPC_SCOPE    = 4,
+    KIRA_LL_OP_RULESET_LOAD = 5
+} kira_ll_syscall_op_t;
+
+#define KIRA_LL_ANOM_FLAG_TRAVERSAL      (1U << 0)
+#define KIRA_LL_ANOM_FLAG_SYMLINK_ELOOP  (1U << 1)
+#define KIRA_LL_ANOM_FLAG_PRIV_PORT_BIND (1U << 2)
+#define KIRA_LL_ANOM_FLAG_IOCTL_PROBE    (1U << 3)
+#define KIRA_LL_ANOM_FLAG_ABI_DOWNGRADE  (1U << 4)
+#define KIRA_LL_ANOM_FLAG_DENY_BURST     (1U << 5)
+#define KIRA_LL_ANOM_FLAG_UNSCOPED_IPC   (1U << 6)
+#define KIRA_LL_ANOM_FLAG_INVALID_EVENT  (1U << 7)
+
+typedef struct {
+    kira_ll_syscall_op_t op;
+    kira_ll_decision_t   decision;
+    uint16_t             port;
+    uint64_t             req_rights;
+    int32_t              abi_version;
+    int32_t              syscall_errno;
+    bool                 symlink_eloop;
+    bool                 traversal_detected;
+    bool                 require_landlock;
+} kira_ll_syscall_event_t;
+
+typedef struct {
+    int8_t               score;
+    kira_ll_risk_level_t level;
+    uint32_t             flags;
+    bool                 block;
+} kira_ll_anomaly_verdict_t;
+
+typedef struct {
+    uint64_t             seq;
+    kira_ll_syscall_op_t op;
+    kira_ll_decision_t   decision;
+    uint16_t             port;
+    int8_t               score;
+    uint8_t              level;
+    uint32_t             flags;
+    uint64_t             req_rights;
+} kira_ll_audit_entry_t;
+
+typedef struct {
+    void     *arena_ptr;
+    size_t    arena_mapped_len;
+    bool      arena_hugepage;
+    size_t    capacity;
+    size_t    write_idx;
+    uint64_t  total_events;
+    uint32_t  recent_denials;
+} kira_ll_audit_table_t;
+
+int  kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
+                                  uint32_t recent_denials,
+                                  kira_ll_anomaly_verdict_t *out_verdict);
+int  kira_ll_audit_table_init(kira_ll_audit_table_t *tbl, size_t min_bytes);
+void kira_ll_audit_table_free(kira_ll_audit_table_t *tbl);
+int  kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
+                                const kira_ll_syscall_event_t *ev,
+                                kira_ll_anomaly_verdict_t *out_verdict);
+int  kira_ll_enforcement_selftest(void);
 
 #ifdef __cplusplus
 }

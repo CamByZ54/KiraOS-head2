@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: MIT
  * KiraOS v0.1.0-alpha — Kira-ART16Gate Implementation
- * Android 15-17 16 KiB ELF/RELRO + .dm DexMetadata + gbm_gralloc Page-Alignment Gate
+ * Android 15-17 16 KiB ELF/RELRO + APK .so + .dm/.vdex/.odex + gbm_gralloc Gate
  *
- * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE backing for large payloads,
- * no 4 MiB cap, overflow-checked.
+ * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE arenas for scan tables
+ * and large payloads, no 4 MiB cap, overflow-checked.
  */
 
 #define _DEFAULT_SOURCE
@@ -15,11 +15,12 @@
 
 /*
  * Contract: kira_art16_gate_module
- *   requires:   non-NULL ELF/APK/.dm buffer and valid bounds.
- *   ensures:    verifies 16 KiB page alignment (p_align >= 16384), full p_align congruence,
- *               cross-segment 16 KiB non-overlap, hardened RELRO bounds, and APK/DM integrity.
- *   terminates: bounded by program header count and ZIP entry/buffer length.
- *   effects:    writes output gate result only (0 B static .bss).
+ *   requires:   non-NULL ELF/APK/.dm/.vdex/.odex buffer and valid bounds.
+ *   ensures:    verifies 16 KiB page alignment (p_align >= 16384), full p_align
+ *               congruence, cross-segment 16 KiB non-overlap, hardened RELRO
+ *               bounds, APK .so 16 KiB alignment, and .dm/.vdex/.odex headers.
+ *   terminates: bounded by program header count, section count, and ZIP length.
+ *   effects:    writes output gate result or caller-owned scan table (0 B .bss).
  */
 
 /* Clean-room ELF64 constants (no <elf.h> dependency) */
@@ -39,6 +40,12 @@
 #define KIRA_ZIP_METHOD_DEFLAT 8U
 #define KIRA_ZIP_FLAG_DATA_DSC 0x0008U
 
+/* Clean-room ART VDEX / OAT constants */
+#define KIRA_VDEX_SEC_CHECKSUM 0U
+#define KIRA_VDEX_SEC_DEX      1U
+#define KIRA_ART_ISA_MIN       1U
+#define KIRA_ART_ISA_MAX       6U
+
 /*
  * Contract: art16_rd16le
  *   requires:   p != NULL and at least 2 readable bytes at p.
@@ -47,6 +54,9 @@
  *   effects:    none (pure).
  */
 static uint16_t art16_rd16le(const uint8_t *p) {
+    if (p == NULL) {
+        return 0U;
+    }
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
@@ -58,6 +68,9 @@ static uint16_t art16_rd16le(const uint8_t *p) {
  *   effects:    none (pure).
  */
 static uint32_t art16_rd32le(const uint8_t *p) {
+    if (p == NULL) {
+        return 0U;
+    }
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) |
@@ -72,6 +85,9 @@ static uint32_t art16_rd32le(const uint8_t *p) {
  *   effects:    none (pure).
  */
 static uint64_t art16_rd64le(const uint8_t *p) {
+    if (p == NULL) {
+        return 0ULL;
+    }
     return (uint64_t)art16_rd32le(p) | ((uint64_t)art16_rd32le(p + 4) << 32);
 }
 
@@ -83,6 +99,9 @@ static uint64_t art16_rd64le(const uint8_t *p) {
  *   effects:    writes p[0..1].
  */
 static void art16_wr16le(uint8_t *p, uint16_t v) {
+    if (p == NULL) {
+        return;
+    }
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
@@ -95,6 +114,9 @@ static void art16_wr16le(uint8_t *p, uint16_t v) {
  *   effects:    writes p[0..3].
  */
 static void art16_wr32le(uint8_t *p, uint32_t v) {
+    if (p == NULL) {
+        return;
+    }
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
     p[2] = (uint8_t)((v >> 16) & 0xFFU);
@@ -109,6 +131,9 @@ static void art16_wr32le(uint8_t *p, uint32_t v) {
  *   effects:    writes p[0..7].
  */
 static void art16_wr64le(uint8_t *p, uint64_t v) {
+    if (p == NULL) {
+        return;
+    }
     art16_wr32le(p, (uint32_t)(v & 0xFFFFFFFFULL));
     art16_wr32le(p + 4, (uint32_t)(v >> 32));
 }
@@ -122,6 +147,32 @@ static void art16_wr64le(uint8_t *p, uint64_t v) {
  */
 static bool art16_is_pow2_u64(uint64_t v) {
     return v != 0ULL && (v & (v - 1ULL)) == 0ULL;
+}
+
+/*
+ * Contract: art16_parse_ascii_ver3
+ *   requires:   p != NULL with at least 4 readable bytes, out_num != NULL.
+ *   ensures:    returns true iff p[0..2] are ASCII digits '0'..'9' and p[3] == 0,
+ *               storing the parsed integer in *out_num.
+ *   terminates: O(1).
+ *   effects:    writes *out_num on success.
+ */
+static bool art16_parse_ascii_ver3(const uint8_t *p, uint32_t *out_num) {
+    if (p == NULL || out_num == NULL) {
+        return false;
+    }
+    if (p[3] != 0U) {
+        return false;
+    }
+    uint32_t val = 0U;
+    for (size_t i = 0U; i < 3U; ++i) {
+        if (p[i] < (uint8_t)'0' || p[i] > (uint8_t)'9') {
+            return false;
+        }
+        val = val * 10U + (uint32_t)(p[i] - (uint8_t)'0');
+    }
+    *out_num = val;
+    return true;
 }
 
 /*
@@ -260,6 +311,88 @@ static bool art16_valid_prof_magic(const uint8_t *buf, size_t len) {
 }
 
 /*
+ * Contract: art16_scan_table_push
+ *   requires:   table != NULL, table->entries != NULL, table->capacity > 0.
+ *   ensures:    appends entry to *table if table->count < table->capacity;
+ *               returns true iff appended.
+ *   terminates: O(1).
+ *   effects:    mutates table->entries[table->count] and increments table->count.
+ */
+static bool art16_scan_table_push(kira_art16_scan_table_t *table,
+                                  const kira_art16_scan_entry_t *entry) {
+    if (table == NULL || entry == NULL || table->entries == NULL) {
+        return false;
+    }
+    if (table->count >= table->capacity) {
+        return false;
+    }
+    table->entries[table->count] = *entry;
+    table->count++;
+    return true;
+}
+
+/*
+ * Contract: kira_art16_scan_table_init
+ *   requires:   table != NULL, min_entries > 0.
+ *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-tiered arena for at least
+ *               max(min_entries, KIRA_ART16_SCAN_MIN_ENTRIES) scan records
+ *               with no 4 MiB cap.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    initializes *table and maps/allocates table->arena.
+ */
+bool kira_art16_scan_table_init(kira_art16_scan_table_t *table,
+                                size_t min_entries) {
+    if (table == NULL || min_entries == 0U) {
+        return false;
+    }
+    memset(table, 0, sizeof(*table));
+
+    size_t target_entries =
+        (min_entries > KIRA_ART16_SCAN_MIN_ENTRIES) ? min_entries : KIRA_ART16_SCAN_MIN_ENTRIES;
+    size_t entry_sz = sizeof(kira_art16_scan_entry_t);
+    if (target_entries > SIZE_MAX / entry_sz) {
+        return false;
+    }
+    size_t alloc_bytes = target_entries * entry_sz;
+    if (alloc_bytes < KIRA_HUGEPAGE_SIZE) {
+        alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &table->arena)) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(&table->arena, alloc_bytes)) {
+        kira_huge_free(&table->arena);
+        memset(table, 0, sizeof(*table));
+        return false;
+    }
+
+    size_t actual_bytes =
+        (table->arena.mapped_len >= alloc_bytes) ? table->arena.mapped_len : alloc_bytes;
+    table->entries = (kira_art16_scan_entry_t *)table->arena.ptr;
+    table->count = 0U;
+    table->capacity = actual_bytes / entry_sz;
+    table->hugepage_backed =
+        table->arena.hugepage_hint || (table->arena.mapped_len >= KIRA_HUGEPAGE_SIZE);
+    return true;
+}
+
+/*
+ * Contract: kira_art16_scan_table_free
+ *   requires:   table may be NULL or initialized by kira_art16_scan_table_init.
+ *   ensures:    releases arena backing and zeroes *table.
+ *   terminates: O(1).
+ *   effects:    unmaps or frees arena memory and resets *table.
+ */
+void kira_art16_scan_table_free(kira_art16_scan_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->arena);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
  * Contract: kira_art16_verify_elf64
  *   requires:   elf != NULL, len >= KIRA_ELF64_HDR_SIZE, out may be NULL.
  *   ensures:    validates ELF64 LE magic, phdr bounds (phoff >= 64), PT_LOAD
@@ -389,9 +522,11 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                         break;
                     }
                 }
-                load_starts[load_range_count] = va_start;
-                load_ends[load_range_count]   = va_end;
-                load_range_count++;
+                if (load_range_count < KIRA_ART16_MAX_PHNUM) {
+                    load_starts[load_range_count] = va_start;
+                    load_ends[load_range_count]   = va_end;
+                    load_range_count++;
+                }
             }
         } else if (p_type == KIRA_PT_GNU_RELRO) {
             if (has_relro || p_memsz == 0ULL ||
@@ -527,17 +662,19 @@ kira_art16_status_t kira_art16_verify_apk_so_offset(uint64_t zip_data_offset,
 }
 
 /*
- * Contract: kira_art16_verify_apk
- *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, out may be NULL.
+ * Contract: kira_art16_verify_apk_with_table
+ *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, table may be NULL, out may be NULL.
  *   ensures:    walks ZIP Local File Headers with no 4 MiB cap, rejects unsafe
- *               paths/truncated/Zip64-streaming entries, and verifies every .so
- *               is STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict.
+ *               paths/truncated/Zip64-streaming entries, verifies every .so is
+ *               STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict,
+ *               and records verified entries into *table if non-NULL.
  *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
- *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ *   effects:    writes *out if non-NULL; appends records to *table if non-NULL.
  */
-kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
-                                          size_t len,
-                                          kira_art16_report_t *out) {
+kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
+                                                     size_t len,
+                                                     kira_art16_scan_table_t *table,
+                                                     kira_art16_report_t *out) {
     kira_art16_report_t rep;
     memset(&rep, 0, sizeof(rep));
     rep.status = KIRA_ART16_ERR_INVAL;
@@ -559,6 +696,9 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
     rep.relro_aligned      = true;
     rep.zip_offset_aligned = true;
     rep.p_align_congruent  = true;
+    if (table != NULL) {
+        rep.hugepage_backed = table->hugepage_backed;
+    }
 
     size_t pos = 0U;
     for (uint32_t entry = 0U;
@@ -617,12 +757,27 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
 
         if (art16_suffix_eq(name, (size_t)name_len, ".so", 3U)) {
             rep.apk_so_count++;
-            if (comp_sz != uncomp_sz ||
-                kira_art16_verify_apk_so_offset((uint64_t)data_off,
-                                                (uint32_t)method,
-                                                KIRA_ART16_PAGE_SIZE) != KIRA_ART16_OK) {
+            bool so_offset_ok =
+                (comp_sz == uncomp_sz) &&
+                (kira_art16_verify_apk_so_offset((uint64_t)data_off,
+                                                 (uint32_t)method,
+                                                 KIRA_ART16_PAGE_SIZE) == KIRA_ART16_OK);
+
+            if (!so_offset_ok) {
                 rep.zip_offset_aligned = false;
                 rep.status = KIRA_ART16_ERR_ZIP_OFFSET;
+                if (table != NULL) {
+                    kira_art16_scan_entry_t rec;
+                    memset(&rec, 0, sizeof(rec));
+                    rec.data_offset = (uint64_t)data_off;
+                    rec.uncomp_size = (uint64_t)uncomp_sz;
+                    rec.comp_size   = comp_sz;
+                    rec.method      = method;
+                    rec.kind        = (uint8_t)KIRA_ART16_ENTRY_SO;
+                    rec.aligned_16k = 0U;
+                    rec.status      = KIRA_ART16_ERR_ZIP_OFFSET;
+                    (void)art16_scan_table_push(table, &rec);
+                }
                 if (out != NULL) {
                     *out = rep;
                 }
@@ -645,6 +800,19 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
             rep.p_align_congruent     = rep.p_align_congruent && so_rep.p_align_congruent;
             rep.cross_segment_overlap = rep.cross_segment_overlap || so_rep.cross_segment_overlap;
 
+            if (table != NULL) {
+                kira_art16_scan_entry_t rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.data_offset = (uint64_t)data_off;
+                rec.uncomp_size = (uint64_t)uncomp_sz;
+                rec.comp_size   = comp_sz;
+                rec.method      = method;
+                rec.kind        = (uint8_t)KIRA_ART16_ENTRY_SO;
+                rec.aligned_16k = (so_rc == KIRA_ART16_OK) ? 1U : 0U;
+                rec.status      = so_rc;
+                (void)art16_scan_table_push(table, &rec);
+            }
+
             if (so_rc != KIRA_ART16_OK) {
                 rep.status = so_rc;
                 if (out != NULL) {
@@ -652,6 +820,25 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
                 }
                 return so_rc;
             }
+        } else if (table != NULL) {
+            uint8_t kind = (uint8_t)KIRA_ART16_ENTRY_OTHER;
+            if (art16_suffix_eq(name, (size_t)name_len, ".dm", 3U)) {
+                kind = (uint8_t)KIRA_ART16_ENTRY_DM;
+            } else if (art16_suffix_eq(name, (size_t)name_len, ".vdex", 5U)) {
+                kind = (uint8_t)KIRA_ART16_ENTRY_VDEX;
+            } else if (art16_suffix_eq(name, (size_t)name_len, ".odex", 5U)) {
+                kind = (uint8_t)KIRA_ART16_ENTRY_ODEX;
+            }
+            kira_art16_scan_entry_t rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.data_offset = (uint64_t)data_off;
+            rec.uncomp_size = (uint64_t)uncomp_sz;
+            rec.comp_size   = comp_sz;
+            rec.method      = method;
+            rec.kind        = kind;
+            rec.aligned_16k = (((uint64_t)data_off & (uint64_t)KIRA_ART16_PAGE_MASK) == 0ULL) ? 1U : 0U;
+            rec.status      = KIRA_ART16_OK;
+            (void)art16_scan_table_push(table, &rec);
         }
 
         pos = data_off + (size_t)comp_sz;
@@ -662,6 +849,21 @@ kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
         *out = rep;
     }
     return KIRA_ART16_OK;
+}
+
+/*
+ * Contract: kira_art16_verify_apk
+ *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, out may be NULL.
+ *   ensures:    walks ZIP Local File Headers with no 4 MiB cap, rejects unsafe
+ *               paths/truncated/Zip64-streaming entries, and verifies every .so
+ *               is STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict.
+ *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_apk(const uint8_t *apk,
+                                          size_t len,
+                                          kira_art16_report_t *out) {
+    return kira_art16_verify_apk_with_table(apk, len, NULL, out);
 }
 
 /*
@@ -764,6 +966,215 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
     }
 
     return found_prof ? KIRA_ART16_OK : KIRA_ART16_ERR_DM_CORRUPT;
+}
+
+/*
+ * Contract: kira_art16_verify_vdex_header
+ *   requires:   vdex != NULL, len > 0, out may be NULL.
+ *   ensures:    validates "vdex" magic, 4-byte ASCII version, section count <=
+ *               KIRA_ART16_VDEX_MAX_SECTIONS, and overflow-safe section bounds.
+ *   terminates: O(num_sections), bounded by KIRA_ART16_VDEX_MAX_SECTIONS.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_vdex_header(const uint8_t *vdex,
+                                                  size_t len,
+                                                  kira_art16_vdex_info_t *out) {
+    kira_art16_vdex_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.status = KIRA_ART16_ERR_INVAL;
+
+    if (vdex == NULL || len == 0U) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_INVAL;
+    }
+
+    info.status = KIRA_ART16_ERR_VDEX_CORRUPT;
+    if (len < KIRA_ART16_VDEX_HEADER_SIZE) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_VDEX_CORRUPT;
+    }
+    if (vdex[0] != (uint8_t)'v' || vdex[1] != (uint8_t)'d' ||
+        vdex[2] != (uint8_t)'e' || vdex[3] != (uint8_t)'x') {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_VDEX_CORRUPT;
+    }
+    if (!art16_parse_ascii_ver3(vdex + 4U, &info.verifier_version)) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_VDEX_CORRUPT;
+    }
+
+    uint32_t num_sections = art16_rd32le(vdex + 8U);
+    if (num_sections > KIRA_ART16_VDEX_MAX_SECTIONS) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_VDEX_CORRUPT;
+    }
+
+    size_t dir_bytes = (size_t)num_sections * (size_t)KIRA_ART16_VDEX_SECTION_SIZE;
+    if (dir_bytes > len - KIRA_ART16_VDEX_HEADER_SIZE) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_VDEX_CORRUPT;
+    }
+
+    size_t dir_end = KIRA_ART16_VDEX_HEADER_SIZE + dir_bytes;
+    for (uint32_t i = 0U; i < num_sections; ++i) {
+        const uint8_t *sec = vdex + KIRA_ART16_VDEX_HEADER_SIZE +
+                             ((size_t)i * (size_t)KIRA_ART16_VDEX_SECTION_SIZE);
+        uint32_t kind   = art16_rd32le(sec + 0U);
+        uint32_t offset = art16_rd32le(sec + 4U);
+        uint32_t size   = art16_rd32le(sec + 8U);
+
+        if ((size_t)offset > len || (size_t)size > len - (size_t)offset) {
+            if (out != NULL) {
+                *out = info;
+            }
+            return KIRA_ART16_ERR_VDEX_CORRUPT;
+        }
+        if (size > 0U && (size_t)offset < dir_end) {
+            if (out != NULL) {
+                *out = info;
+            }
+            return KIRA_ART16_ERR_VDEX_CORRUPT;
+        }
+        if (kind == KIRA_VDEX_SEC_CHECKSUM) {
+            info.has_checksum_section = true;
+        } else if (kind == KIRA_VDEX_SEC_DEX) {
+            info.has_dex_section = true;
+        }
+    }
+
+    info.num_sections = num_sections;
+    info.status = KIRA_ART16_OK;
+    if (out != NULL) {
+        *out = info;
+    }
+    return KIRA_ART16_OK;
+}
+
+/*
+ * Contract: kira_art16_verify_odex_header
+ *   requires:   odex != NULL, len > 0, out may be NULL.
+ *   ensures:    validates raw "oat\n" OAT header (ISA, key-value store bounds,
+ *               16 KiB executable_offset alignment) or ELF64-wrapped .odex
+ *               via kira_art16_verify_elf64_strict.
+ *   terminates: O(phnum^2) for ELF64 .odex or O(1) for raw OAT header.
+ *   effects:    writes *out if out != NULL; no static state or heap mutation.
+ */
+kira_art16_status_t kira_art16_verify_odex_header(const uint8_t *odex,
+                                                  size_t len,
+                                                  kira_art16_odex_info_t *out) {
+    kira_art16_odex_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.status = KIRA_ART16_ERR_INVAL;
+
+    if (odex == NULL || len == 0U) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_INVAL;
+    }
+
+    /* ELF64-wrapped .odex container: enforce 16 KiB PT_LOAD & RELRO alignment */
+    if (len >= KIRA_ELF64_HDR_SIZE &&
+        odex[0] == 0x7FU && odex[1] == (uint8_t)'E' &&
+        odex[2] == (uint8_t)'L' && odex[3] == (uint8_t)'F') {
+        kira_art16_report_t elf_rep;
+        kira_art16_status_t rc = kira_art16_verify_elf64_strict(odex, len, &elf_rep);
+        info.elf_container = true;
+        info.exec_16k_aligned = (rc == KIRA_ART16_OK);
+        info.status = rc;
+        if (out != NULL) {
+            *out = info;
+        }
+        return rc;
+    }
+
+    info.status = KIRA_ART16_ERR_ODEX_CORRUPT;
+    if (len < KIRA_ART16_OAT_HEADER_SIZE) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (odex[0] != (uint8_t)'o' || odex[1] != (uint8_t)'a' ||
+        odex[2] != (uint8_t)'t' || odex[3] != (uint8_t)'\n') {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (!art16_parse_ascii_ver3(odex + 4U, &info.oat_version)) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+
+    uint32_t isa = art16_rd32le(odex + 12U);
+    if (isa < KIRA_ART_ISA_MIN || isa > KIRA_ART_ISA_MAX) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+
+    uint32_t dex_count   = art16_rd32le(odex + 20U);
+    uint32_t dex_off     = art16_rd32le(odex + 24U);
+    uint32_t exec_off    = art16_rd32le(odex + 28U);
+    uint32_t kvs_size    = art16_rd32le(odex + 60U);
+
+    if ((size_t)kvs_size > len - KIRA_ART16_OAT_HEADER_SIZE) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+
+    size_t hdr_end = KIRA_ART16_OAT_HEADER_SIZE + (size_t)kvs_size;
+    if ((size_t)dex_off > len || (dex_off != 0U && (size_t)dex_off < hdr_end)) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if ((size_t)exec_off > len || (exec_off != 0U && (size_t)exec_off < hdr_end)) {
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+
+    info.isa = isa;
+    info.dex_file_count = dex_count;
+    info.executable_offset = exec_off;
+    info.key_value_store_size = kvs_size;
+
+    if (exec_off != 0U && ((exec_off & KIRA_ART16_PAGE_MASK) != 0U)) {
+        info.exec_16k_aligned = false;
+        info.status = KIRA_ART16_ERR_ALIGN_LOAD;
+        if (out != NULL) {
+            *out = info;
+        }
+        return KIRA_ART16_ERR_ALIGN_LOAD;
+    }
+
+    info.exec_16k_aligned = true;
+    info.status = KIRA_ART16_OK;
+    if (out != NULL) {
+        *out = info;
+    }
+    return KIRA_ART16_OK;
 }
 
 /*
@@ -933,6 +1344,9 @@ kira_art16_status_t kira_art16_verify_dm_huge(const kira_huge_buf_t *buf,
 static void art16_build_selftest_elf(uint8_t buf[256],
                                      uint64_t load_align,
                                      uint64_t relro_memsz) {
+    if (buf == NULL) {
+        return;
+    }
     memset(buf, 0, 256U);
     buf[0] = 0x7FU;
     buf[1] = (uint8_t)'E';
@@ -990,6 +1404,9 @@ static size_t art16_write_zip_lfh(uint8_t *dst,
                                   uint16_t extra_len,
                                   const uint8_t *payload,
                                   uint32_t payload_len) {
+    if (dst == NULL || name == NULL) {
+        return 0U;
+    }
     uint32_t crc = (payload != NULL && payload_len > 0U)
                        ? kira_art16_crc32(payload, (size_t)payload_len)
                        : 0U;
@@ -1053,7 +1470,7 @@ static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
  * Contract: kira_art16_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff cross-segment overlap, p_align congruence,
- *               hardened RELRO, and >4 MiB hugepage APK/ELF64 checks pass.
+ *               hardened RELRO, .vdex/.odex, and >4 MiB hugepage arena checks pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
@@ -1113,7 +1530,7 @@ int kira_art16_layer3_selftest(void) {
         return -5;
     }
 
-    /* 6. Large (> 4 MiB) 2 MiB MADV_HUGEPAGE-backed APK + ELF64-in-APK verification */
+    /* 6. Large (> 4 MiB) 2 MiB MADV_HUGEPAGE-backed APK + scan table verification */
     const size_t apk_buf_size = 5U * 1024U * 1024U; /* 5 MiB (> 4 MiB, > 2 MiB THP) */
     kira_huge_buf_t huge;
     if (!kira_art16_alloc_huge_buffer(apk_buf_size, true, &huge)) {
@@ -1122,6 +1539,18 @@ int kira_art16_layer3_selftest(void) {
     if (huge.mapped_len < KIRA_HUGEPAGE_SIZE) {
         kira_art16_free_huge_buffer(&huge);
         return -7;
+    }
+
+    kira_art16_scan_table_t scan_tbl;
+    /* 163840 * 32 B = 5 MiB scan table arena (> 4 MiB, 2 MiB MADV_HUGEPAGE) */
+    if (!kira_art16_scan_table_init(&scan_tbl, 163840U)) {
+        kira_art16_free_huge_buffer(&huge);
+        return -13;
+    }
+    if (scan_tbl.arena.mapped_len < 5U * 1024U * 1024U || !scan_tbl.hugepage_backed) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -14;
     }
 
     uint8_t *apk = (uint8_t *)huge.ptr;
@@ -1138,11 +1567,21 @@ int kira_art16_layer3_selftest(void) {
     art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
     off += art16_write_zip_lfh(apk + off, so_name, so_name_len, 0U, elf, (uint32_t)sizeof(elf));
 
-    if (kira_art16_verify_apk_huge(&huge, off, &rep) != KIRA_ART16_OK ||
+    if (kira_art16_verify_apk_with_table(apk, off, &scan_tbl, &rep) != KIRA_ART16_OK ||
         rep.apk_so_count != 1U || !rep.zip_offset_aligned ||
-        !rep.relro_aligned || !rep.p_align_congruent || !rep.hugepage_backed) {
+        !rep.relro_aligned || !rep.p_align_congruent ||
+        scan_tbl.count != 2U || scan_tbl.entries[1].kind != KIRA_ART16_ENTRY_SO ||
+        scan_tbl.entries[1].aligned_16k != 1U) {
+        kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -8;
+    }
+
+    if (kira_art16_verify_apk_huge(&huge, off, &rep) != KIRA_ART16_OK ||
+        !rep.hugepage_backed) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -15;
     }
 
     /* Misalign the .so payload inside the > 4 MiB APK by adding 4 bytes of extra_len */
@@ -1150,12 +1589,14 @@ int kira_art16_layer3_selftest(void) {
     off += art16_write_zip_lfh(apk + off, so_name, so_name_len, 4U, elf, (uint32_t)sizeof(elf));
     if (kira_art16_verify_apk_huge(&huge, off, &rep) != KIRA_ART16_ERR_ZIP_OFFSET ||
         rep.zip_offset_aligned) {
+        kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -9;
     }
 
     /* 7. 0-float INT8 anomaly guard checks */
     if (art16_score_anomaly_i8(NULL) != 127) {
+        kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -10;
     }
@@ -1166,14 +1607,17 @@ int kira_art16_layer3_selftest(void) {
     clean_rep.relro_aligned = true;
     clean_rep.p_align_congruent = true;
     if (art16_score_anomaly_i8(&clean_rep) != 0) {
+        kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -11;
     }
     if (art16_score_anomaly_i8(&rep) < 48) {
+        kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -12;
     }
 
+    kira_art16_scan_table_free(&scan_tbl);
     kira_art16_free_huge_buffer(&huge);
     return 0;
 }
@@ -1181,8 +1625,8 @@ int kira_art16_layer3_selftest(void) {
 /*
  * Contract: kira_art16_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, gralloc, hugepage,
- *               and Layer-3 self-tests pass.
+ *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, .vdex, .odex,
+ *               gralloc, hugepage, and scan-table self-tests pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
@@ -1268,6 +1712,77 @@ int kira_art16_selftest(void) {
         return -10;
     }
     kira_art16_free_huge_buffer(&huge);
+
+    /* 8. .vdex header validation (valid + overflowing section bounds) */
+    uint8_t vdex_buf[48];
+    memset(vdex_buf, 0, sizeof(vdex_buf));
+    vdex_buf[0] = (uint8_t)'v';
+    vdex_buf[1] = (uint8_t)'d';
+    vdex_buf[2] = (uint8_t)'e';
+    vdex_buf[3] = (uint8_t)'x';
+    vdex_buf[4] = (uint8_t)'0';
+    vdex_buf[5] = (uint8_t)'2';
+    vdex_buf[6] = (uint8_t)'7';
+    vdex_buf[7] = 0U;
+    art16_wr32le(vdex_buf + 8U, 2U); /* num_sections */
+    art16_wr32le(vdex_buf + 12U, KIRA_VDEX_SEC_CHECKSUM);
+    art16_wr32le(vdex_buf + 16U, 36U);
+    art16_wr32le(vdex_buf + 20U, 4U);
+    art16_wr32le(vdex_buf + 24U, KIRA_VDEX_SEC_DEX);
+    art16_wr32le(vdex_buf + 28U, 40U);
+    art16_wr32le(vdex_buf + 32U, 8U);
+
+    kira_art16_vdex_info_t vdex_info;
+    if (kira_art16_verify_vdex_header(vdex_buf, sizeof(vdex_buf), &vdex_info) != KIRA_ART16_OK ||
+        vdex_info.verifier_version != 27U || vdex_info.num_sections != 2U ||
+        !vdex_info.has_checksum_section || !vdex_info.has_dex_section) {
+        return -11;
+    }
+    art16_wr32le(vdex_buf + 32U, 100U); /* overflows 48-byte buffer */
+    if (kira_art16_verify_vdex_header(vdex_buf, sizeof(vdex_buf), &vdex_info) != KIRA_ART16_ERR_VDEX_CORRUPT) {
+        return -12;
+    }
+
+    /* 9. .odex (OAT + ELF64) header validation */
+    const size_t oat_len = 24576U;
+    kira_huge_buf_t oat_huge;
+    if (!kira_art16_alloc_huge_buffer(oat_len, true, &oat_huge)) {
+        return -16;
+    }
+    uint8_t *oat_buf = (uint8_t *)oat_huge.ptr;
+    oat_buf[0] = (uint8_t)'o';
+    oat_buf[1] = (uint8_t)'a';
+    oat_buf[2] = (uint8_t)'t';
+    oat_buf[3] = (uint8_t)'\n';
+    oat_buf[4] = (uint8_t)'2';
+    oat_buf[5] = (uint8_t)'3';
+    oat_buf[6] = (uint8_t)'8';
+    oat_buf[7] = 0U;
+    art16_wr32le(oat_buf + 12U, 2U);      /* ARM64 */
+    art16_wr32le(oat_buf + 20U, 1U);      /* dex_file_count */
+    art16_wr32le(oat_buf + 24U, 128U);    /* oat_dex_files_offset */
+    art16_wr32le(oat_buf + 28U, 16384U);  /* executable_offset (16 KiB aligned) */
+    art16_wr32le(oat_buf + 60U, 16U);     /* key_value_store_size */
+
+    kira_art16_odex_info_t odex_info;
+    if (kira_art16_verify_odex_header(oat_buf, oat_len, &odex_info) != KIRA_ART16_OK ||
+        odex_info.oat_version != 238U || !odex_info.exec_16k_aligned || odex_info.elf_container) {
+        kira_art16_free_huge_buffer(&oat_huge);
+        return -13;
+    }
+    art16_wr32le(oat_buf + 28U, 4096U); /* 4 KiB misaligned executable_offset */
+    if (kira_art16_verify_odex_header(oat_buf, oat_len, &odex_info) != KIRA_ART16_ERR_ALIGN_LOAD ||
+        odex_info.exec_16k_aligned) {
+        kira_art16_free_huge_buffer(&oat_huge);
+        return -14;
+    }
+    kira_art16_free_huge_buffer(&oat_huge);
+
+    art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
+    if (kira_art16_verify_odex_header(elf, sizeof(elf), &odex_info) != KIRA_ART16_OK ||
+        !odex_info.elf_container || !odex_info.exec_16k_aligned) {
+        return -15;
+    }
 
     if (kira_art16_layer3_selftest() != 0) {
         return -7;

@@ -131,6 +131,7 @@ typedef struct {
     uint32_t        traversal_hits;
     uint32_t        uid_mismatch_hits;
     uint32_t        tmpfile_failures;
+    uint32_t        cmsg_trunc_hits;
 } kira_picker_global_state_t;
 
 /* Non-zero initialized so the module contributes 0 B to .bss. */
@@ -143,7 +144,20 @@ static kira_picker_global_state_t g_picker_state = {
     .symlink_hits = 0U,
     .traversal_hits = 0U,
     .uid_mismatch_hits = 0U,
-    .tmpfile_failures = 0U
+    .tmpfile_failures = 0U,
+    .cmsg_trunc_hits = 0U
+};
+
+static kira_l3_fs_journal_t g_portal_audit = {
+    .node_arena = { NULL, 0U, false },
+    .usn_arena = { NULL, 0U, false },
+    .node_cap = 0U,
+    .node_used = 0U,
+    .usn_cap = 0U,
+    .usn_head = 0U,
+    .next_lsn = 1ULL,
+    .page_order_bytes = 4096U,
+    .magic = 0U
 };
 
 /*
@@ -158,10 +172,12 @@ static int8_t kira_l3_score_fs_anomaly_i8(uint32_t symlink_hits,
                                           uint32_t traversal_hits,
                                           uint32_t uid_mismatch_hits,
                                           uint32_t tmpfile_failures) {
+    uint32_t cmsg_hits = g_picker_state.cmsg_trunc_hits;
     uint32_t s = (symlink_hits > 4U ? 4U : symlink_hits) * 16U +
                  (traversal_hits > 4U ? 4U : traversal_hits) * 16U +
                  (uid_mismatch_hits > 4U ? 4U : uid_mismatch_hits) * 16U +
-                 (tmpfile_failures > 4U ? 4U : tmpfile_failures) * 16U;
+                 (tmpfile_failures > 4U ? 4U : tmpfile_failures) * 16U +
+                 (cmsg_hits > 4U ? 4U : cmsg_hits) * 16U;
     if (s > 127U) {
         s = 127U;
     }
@@ -176,6 +192,9 @@ static int8_t kira_l3_score_fs_anomaly_i8(uint32_t symlink_hits,
  *   effects:    none (pure).
  */
 static uint32_t kira_l3_crc32c(uint32_t seed, const void *data, size_t len) {
+    if (len > 0U && data == NULL) {
+        return 0U;
+    }
     uint32_t crc = ~seed;
     const uint8_t *p = (const uint8_t *)data;
     for (size_t i = 0U; i < len; ++i) {
@@ -287,7 +306,10 @@ static int kira_l3_usn_append(kira_l3_fs_journal_t *j,
     kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)j->usn_arena.ptr;
     kira_l3_usn_event_t ev;
     memset(&ev, 0, sizeof(ev));
-    ev.lsn = j->next_lsn++;
+    ev.lsn = j->next_lsn;
+    if (j->next_lsn < UINT64_MAX) {
+        j->next_lsn++;
+    }
     ev.timestamp_ns = timestamp_ns;
     ev.file_id = file_id;
     ev.reason_flags = reason_flags;
@@ -423,6 +445,9 @@ static int validate_dest_name(const char *dest_name) {
  *   effects:    writes to fd.
  */
 static int write_all_fd(int fd, const void *data, size_t len) {
+    if (fd < 0 || (len > 0U && data == NULL)) {
+        return -EINVAL;
+    }
     const uint8_t *buf = (const uint8_t *)data;
     size_t written = 0;
 
@@ -450,6 +475,9 @@ static int write_all_fd(int fd, const void *data, size_t len) {
  *   effects:    reads from fd and writes to buf and *out_len.
  */
 static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
+    if (fd < 0 || (max_len > 0U && buf == NULL)) {
+        return -EINVAL;
+    }
     uint8_t *dst = (uint8_t *)buf;
     size_t total = 0;
 
@@ -481,6 +509,9 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
  *   effects:    opens and closes intermediate directory fds; returns final fd on success.
  */
 static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags) {
+    if ((dirfd < 0 && dirfd != AT_FDCWD) || rel_path == NULL) {
+        return -EINVAL;
+    }
     int cur_dir = dirfd;
     int owned_dir = -1;
     const char *p = rel_path;
@@ -557,18 +588,31 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     } else if (errno == ENOSYS) {
         fd = open_beneath_fallback(dirfd, rel_path, open_flags);
         if (fd < 0) {
+            if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
+                g_picker_state.symlink_hits++;
+            } else if (fd == -EXDEV && g_picker_state.traversal_hits < UINT32_MAX) {
+                g_picker_state.traversal_hits++;
+            }
             return fd;
         }
     } else {
         int err = errno;
         if (err == ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
             g_picker_state.symlink_hits++;
+        } else if ((err == EXDEV || err == EPERM) &&
+                   g_picker_state.traversal_hits < UINT32_MAX) {
+            g_picker_state.traversal_hits++;
         }
         return -err;
     }
 #else
     fd = open_beneath_fallback(dirfd, rel_path, open_flags);
     if (fd < 0) {
+        if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
+            g_picker_state.symlink_hits++;
+        } else if (fd == -EXDEV && g_picker_state.traversal_hits < UINT32_MAX) {
+            g_picker_state.traversal_hits++;
+        }
         return fd;
     }
 #endif
@@ -585,7 +629,66 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -EISDIR;
     }
 
+    int fl = fcntl(fd, F_GETFL);
+    int want_acc = write_mode ? O_RDWR : O_RDONLY;
+    if (fl < 0 || (fl & O_ACCMODE) != want_acc) {
+        close(fd);
+        return -EACCES;
+    }
+
+    int fd_fl = fcntl(fd, F_GETFD);
+    if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
+        (void)fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
+    }
+
     return fd;
+}
+
+/*
+ * Truss contract: portal_verify_unix_peer
+ *   requires:   sockfd >= 0.
+ *   ensures:    verifies sockfd is an AF_UNIX socket (and SOCK_SEQPACKET when require_seqpacket != 0)
+ *               with valid SO_PEERCRED (pid > 0); writes *cred_out if non-NULL; returns 0 or -errno.
+ *   terminates: always (O(1) getsockopt).
+ *   effects:    writes *cred_out if non-NULL.
+ */
+static int portal_verify_unix_peer(int sockfd, int require_seqpacket, struct ucred *cred_out) {
+    if (sockfd < 0) {
+        return -EINVAL;
+    }
+#ifdef SO_DOMAIN
+    int domain = 0;
+    socklen_t dlen = (socklen_t)sizeof(domain);
+    if (getsockopt(sockfd, SOL_SOCKET, SO_DOMAIN, &domain, &dlen) < 0) {
+        return -errno;
+    }
+    if (dlen != (socklen_t)sizeof(domain) || domain != AF_UNIX) {
+        return -EPROTONOSUPPORT;
+    }
+#endif
+    if (require_seqpacket) {
+        int stype = 0;
+        socklen_t tlen = (socklen_t)sizeof(stype);
+        if (getsockopt(sockfd, SOL_SOCKET, SO_TYPE, &stype, &tlen) < 0) {
+            return -errno;
+        }
+        if (tlen != (socklen_t)sizeof(stype) || stype != SOCK_SEQPACKET) {
+            return -EPROTOTYPE;
+        }
+    }
+    struct ucred cred;
+    memset(&cred, 0, sizeof(cred));
+    socklen_t cred_len = (socklen_t)sizeof(cred);
+    if (getsockopt(sockfd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
+        return -errno;
+    }
+    if (cred_len != (socklen_t)sizeof(cred) || cred.pid <= 0) {
+        return -EPERM;
+    }
+    if (cred_out != NULL) {
+        *cred_out = cred;
+    }
+    return 0;
 }
 
 /*
@@ -600,10 +703,28 @@ int kira_portal_grant_fd(int sock_seqpacket, int fd_to_send, uint32_t ttl_sec) {
         return -EINVAL;
     }
 
+    int peer_rc = portal_verify_unix_peer(sock_seqpacket, 1, NULL);
+    if (peer_rc < 0) {
+        return peer_rc;
+    }
+
+    struct stat st;
+    if (fstat(fd_to_send, &st) < 0) {
+        return -errno;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        return -EISDIR;
+    }
+
     int fl = fcntl(fd_to_send, F_GETFL);
     if (fl < 0) {
         return -errno;
     }
+#ifdef O_PATH
+    if ((fl & O_PATH) != 0) {
+        return -EBADF;
+    }
+#endif
 
     int acc = fl & O_ACCMODE;
     kira_portal_wire_msg_t wire;
@@ -670,14 +791,9 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     out->grant_ttl_sec = 0U;
     out->writable = 0U;
 
-    struct ucred cred;
-    memset(&cred, 0, sizeof(cred));
-    socklen_t cred_len = (socklen_t)sizeof(cred);
-    if (getsockopt(sock_seqpacket, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) < 0) {
-        return -errno;
-    }
-    if (cred_len != (socklen_t)sizeof(cred) || cred.pid <= 0) {
-        return -EPERM;
+    int peer_rc = portal_verify_unix_peer(sock_seqpacket, 1, NULL);
+    if (peer_rc < 0) {
+        return peer_rc;
     }
 
     kira_portal_wire_msg_t wire;
@@ -711,13 +827,18 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
 
     int got_fd = -1;
     size_t total_fds = 0U;
+    int bad_cmsg = 0;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            size_t payload_bytes = 0;
-            if (cmsg->cmsg_len >= CMSG_LEN(0)) {
-                payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            if (cmsg->cmsg_len < CMSG_LEN(0)) {
+                bad_cmsg = 1;
+                continue;
+            }
+            size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            if ((payload_bytes % sizeof(int)) != 0U) {
+                bad_cmsg = 1;
             }
             size_t nfds = payload_bytes / sizeof(int);
             const unsigned char *data_ptr = CMSG_DATA(cmsg);
@@ -733,6 +854,8 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
                     total_fds++;
                 }
             }
+        } else {
+            bad_cmsg = 1;
         }
     }
 
@@ -747,12 +870,17 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         if (got_fd >= 0) {
             close(got_fd);
         }
+        if (g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
+            g_picker_state.cmsg_trunc_hits++;
+        }
         return -EMSGSIZE;
     }
 
-    if ((size_t)recvd != sizeof(wire) ||
+    if (bad_cmsg != 0 ||
+        (size_t)recvd != sizeof(wire) ||
         wire.magic != KIRA_PORTAL_WIRE_MAGIC ||
-        wire.ttl_sec == 0U) {
+        wire.ttl_sec == 0U ||
+        wire.writable > 1U) {
         if (got_fd >= 0) {
             close(got_fd);
         }
@@ -763,12 +891,29 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         return -EBADF;
     }
 
-    int fl = fcntl(got_fd, F_GETFL);
-    uint8_t actual_writable = 0U;
-    if (fl >= 0) {
-        int acc = fl & O_ACCMODE;
-        actual_writable = (acc == O_WRONLY || acc == O_RDWR) ? 1U : 0U;
+    struct stat st;
+    if (fstat(got_fd, &st) < 0) {
+        int err = errno;
+        close(got_fd);
+        return -err;
     }
+    if (S_ISDIR(st.st_mode)) {
+        close(got_fd);
+        return -EISDIR;
+    }
+
+    int fl = fcntl(got_fd, F_GETFL);
+    if (fl < 0) {
+        close(got_fd);
+        return -EBADF;
+    }
+    int fd_fl = fcntl(got_fd, F_GETFD);
+    if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
+        (void)fcntl(got_fd, F_SETFD, fd_fl | FD_CLOEXEC);
+    }
+
+    int acc = fl & O_ACCMODE;
+    uint8_t actual_writable = (acc == O_WRONLY || acc == O_RDWR) ? 1U : 0U;
 
     out->fd = got_fd;
     out->grant_ttl_sec = wire.ttl_sec;
@@ -791,6 +936,10 @@ int kira_portal_register_secctx(int sockfd, int listen_fd, int close_fd,
     if ((req->magic != 0U && req->magic != KIRA_PORTAL_SECCTX_MAGIC) ||
         (req->version != 0U && req->version != KIRA_PORTAL_SECCTX_VERSION)) {
         return -EINVAL;
+    }
+    int peer_rc = portal_verify_unix_peer(sockfd, 0, NULL);
+    if (peer_rc < 0) {
+        return peer_rc;
     }
     if (fcntl(listen_fd, F_GETFD) < 0 || fcntl(close_fd, F_GETFD) < 0) {
         return -EBADF;
@@ -873,6 +1022,11 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     *out_listen_fd = -1;
     *out_close_fd = -1;
 
+    int peer_rc = portal_verify_unix_peer(sockfd, 0, NULL);
+    if (peer_rc < 0) {
+        return peer_rc;
+    }
+
     kira_portal_secctx_req_t wire;
     memset(&wire, 0, sizeof(wire));
 
@@ -904,14 +1058,19 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
 
     int got_fds[2] = { -1, -1 };
     size_t total_fds = 0;
+    int bad_cmsg = 0;
 
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            size_t payload_bytes = 0;
-            if (cmsg->cmsg_len >= CMSG_LEN(0)) {
-                payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            if (cmsg->cmsg_len < CMSG_LEN(0)) {
+                bad_cmsg = 1;
+                continue;
+            }
+            size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            if ((payload_bytes % sizeof(int)) != 0U) {
+                bad_cmsg = 1;
             }
             size_t nfds = payload_bytes / sizeof(int);
             const unsigned char *data_ptr = CMSG_DATA(cmsg);
@@ -927,6 +1086,8 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
                     total_fds++;
                 }
             }
+        } else {
+            bad_cmsg = 1;
         }
     }
 
@@ -940,7 +1101,13 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
         return -ECONNRESET;
     }
 
-    if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 ||
+    if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0) {
+        if (g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
+            g_picker_state.cmsg_trunc_hits++;
+        }
+    }
+    if (bad_cmsg != 0 ||
+        (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 ||
         (size_t)recvd != sizeof(wire) ||
         wire.magic != KIRA_PORTAL_SECCTX_MAGIC ||
         wire.version != KIRA_PORTAL_SECCTX_VERSION ||
@@ -959,6 +1126,12 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
         return -EBADMSG;
     }
 
+    for (size_t k = 0U; k < 2U; k++) {
+        int fd_fl = fcntl(got_fds[k], F_GETFD);
+        if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
+            (void)fcntl(got_fds[k], F_SETFD, fd_fl | FD_CLOEXEC);
+        }
+    }
     *out_req = wire;
     *out_listen_fd = got_fds[0];
     *out_close_fd = got_fds[1];
@@ -975,6 +1148,10 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
  */
 static int commit_via_fallback_tmp(int dirfd, const char *dest_name,
                                    const void *data, size_t len) {
+    if ((dirfd < 0 && dirfd != AT_FDCWD) || dest_name == NULL ||
+        (len > 0U && data == NULL)) {
+        return -EINVAL;
+    }
     char tmp_name[128];
     int fd = -1;
     pid_t pid = getpid();
@@ -1102,10 +1279,15 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
  */
 static uint64_t picker_now_mono_ns(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) {
         return 0ULL;
     }
-    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = (uint64_t)ts.tv_nsec;
+    if (sec > (UINT64_MAX - nsec) / 1000000000ULL) {
+        return UINT64_MAX;
+    }
+    return sec * 1000000000ULL + nsec;
 }
 
 /*
@@ -1116,6 +1298,9 @@ static uint64_t picker_now_mono_ns(void) {
  *   effects:    reads from ro_fd without altering file offset.
  */
 static kira_media_kind_t picker_detect_media(int ro_fd) {
+    if (ro_fd < 0) {
+        return KIRA_MEDIA_UNKNOWN;
+    }
     uint8_t hdr[12];
     size_t got = 0;
     while (got < sizeof(hdr)) {
@@ -1155,6 +1340,9 @@ static kira_media_kind_t picker_detect_media(int ro_fd) {
  *   effects:    writes out[0..15] and may advance g_picker_state.prng_seq.
  */
 static void picker_gen_token(uint8_t out[16]) {
+    if (out == NULL) {
+        return;
+    }
     size_t got = 0;
 #ifdef SYS_getrandom
     while (got < 16U) {
@@ -1345,7 +1533,7 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
     slot->media_kind = (uint8_t)kind;
     slot->single_shot = single_shot ? 1U : 0U;
     slot->in_use = 1U;
-    if (active_count != NULL) {
+    if (active_count != NULL && *active_count < capacity) {
         (*active_count)++;
     }
 
@@ -1398,13 +1586,11 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
     }
 
     struct ucred cred;
-    memset(&cred, 0, sizeof(cred));
-    socklen_t clen = (socklen_t)sizeof(cred);
-    if (getsockopt(sock_seqpacket, SOL_SOCKET, SO_PEERCRED, &cred, &clen) < 0) {
-        return -errno;
+    int peer_rc = portal_verify_unix_peer(sock_seqpacket, 1, &cred);
+    if (peer_rc < 0) {
+        return peer_rc;
     }
-    if (clen != (socklen_t)sizeof(cred) || cred.pid <= 0 ||
-        cred.uid != lease->peer_uid) {
+    if (cred.uid != lease->peer_uid) {
         if (g_picker_state.uid_mismatch_hits < UINT32_MAX) {
             g_picker_state.uid_mismatch_hits++;
         }
@@ -1421,10 +1607,13 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
     }
 
     uint64_t rem_ns = (lease->expires_ns > now_ns) ? (lease->expires_ns - now_ns) : 0ULL;
-    uint32_t ttl_rem = (uint32_t)((rem_ns + 999999999ULL) / 1000000000ULL);
-    if (ttl_rem == 0U) {
-        ttl_rem = 1U;
+    uint64_t ttl_sec_u64 = (rem_ns <= UINT64_MAX - 999999999ULL)
+                               ? ((rem_ns + 999999999ULL) / 1000000000ULL)
+                               : (rem_ns / 1000000000ULL);
+    if (ttl_sec_u64 > UINT32_MAX) {
+        ttl_sec_u64 = UINT32_MAX;
     }
+    uint32_t ttl_rem = (ttl_sec_u64 == 0ULL) ? 1U : (uint32_t)ttl_sec_u64;
 
     int rc = kira_portal_grant_fd(sock_seqpacket, lease->ro_fd, ttl_rem);
     if (rc < 0) {
@@ -1503,6 +1692,10 @@ int kira_portal_broker_init(kira_portal_broker_t *broker, size_t min_leases) {
     g_picker_state.traversal_hits = 0U;
     g_picker_state.uid_mismatch_hits = 0U;
     g_picker_state.tmpfile_failures = 0U;
+    g_picker_state.cmsg_trunc_hits = 0U;
+    if (g_portal_audit.magic != KIRA_L3_BTREE_MAGIC) {
+        (void)kira_l3_fs_journal_init(&g_portal_audit, 0U);
+    }
     return 0;
 }
 
@@ -1570,6 +1763,10 @@ int kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
                               single_shot, uri_out, kind_out);
     if (rc == 0) {
         g_picker_state.usn_seq++;
+        if (g_portal_audit.magic == KIRA_L3_BTREE_MAGIC) {
+            (void)kira_l3_usn_append(&g_portal_audit, g_picker_state.usn_seq,
+                                     1U, peer_uid, picker_now_mono_ns());
+        }
     }
     return rc;
 }
@@ -1609,10 +1806,14 @@ void kira_picker_reset_all(void) {
         kira_huge_free(&g_picker_state.arena);
     }
     g_picker_state.initialized = 0U;
+    if (g_portal_audit.magic == KIRA_L3_BTREE_MAGIC) {
+        kira_l3_fs_journal_destroy(&g_portal_audit);
+    }
     g_picker_state.symlink_hits = 0U;
     g_picker_state.traversal_hits = 0U;
     g_picker_state.uid_mismatch_hits = 0U;
     g_picker_state.tmpfile_failures = 0U;
+    g_picker_state.cmsg_trunc_hits = 0U;
 }
 
 /*
@@ -1898,16 +2099,17 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 7. Verify R9 Layer-3 2 MiB HugePage USN journal, MCB CoW, and INT8 FS anomaly gate */
+    /* 7. Verify 2 MiB HugePage USN journal (>4 MiB uncapped), MCB CoW, and INT8 FS anomaly gate */
     {
         kira_l3_fs_journal_t l3j;
-        if (kira_l3_fs_journal_init(&l3j, 0U) != 0) {
+        if (kira_l3_fs_journal_init(&l3j, 12288U) != 0) {
             rc = -ENOMEM;
             goto cleanup;
         }
         kira_l3_mcb_run_t src_run = { .vcn = 0ULL, .lcn = 100ULL, .cluster_count = 8U, .cow_flags = 0U };
         kira_l3_mcb_run_t dst_run;
-        if (kira_l3_mcb_clone_cow(&src_run, &dst_run, 200ULL) != 0 ||
+        if (l3j.node_arena.mapped_len < 6U * 1024U * 1024U ||
+            kira_l3_mcb_clone_cow(&src_run, &dst_run, 200ULL) != 0 ||
             dst_run.lcn != 200ULL || (dst_run.cow_flags & 1U) == 0U ||
             kira_l3_usn_append(&l3j, 0x1001ULL, 1U, (uint32_t)getuid(), picker_now_mono_ns()) != 0 ||
             l3j.next_lsn != 2ULL) {

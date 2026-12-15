@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
@@ -6,6 +7,13 @@
 
 #include <fcntl.h>
 #include <string.h>
+#include <unistd.h>
+
+#ifdef __linux__
+#include <linux/memfd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#endif
 
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS 1033
@@ -19,16 +27,67 @@
 #define F_SEAL_GROW   0x0004U
 #define F_SEAL_WRITE  0x0008U
 #endif
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC       0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
 
 /*
  * Contract: kira_binderbox_module
- *   requires:   non-NULL binder transaction/freezer descriptor.
- *   ensures:    enforces Binder capability, 16 KiB ELF/ZIP alignment via kira_art16_gate,
- *               2 MiB HugePage parcel arenas, zero-copy scatter-gather bounds,
- *               F_SEAL_* memfd view invariants, and 0-float INT8 IPC anomaly scoring.
- *   terminates: bounded slot lookup (O(log N) binary search) and bounded SG/feature loops.
+ *   requires:   non-NULL binder transaction/sandbox descriptors.
+ *   ensures:    enforces binderfs path confinement, 16 KiB ELF/ZIP alignment via kira_art16_gate,
+ *               2 MiB HugePage parcel arenas (no 4 MiB cap), overflow-safe scatter-gather and
+ *               parcel object bounds, F_SEAL_* memfd sealing & view invariants, FD-passing limits,
+ *               UID/PID peer verification, and 0-float INT8 LSM/Binder anomaly scoring.
+ *   terminates: bounded O(log N) view lookup and bounded object/SG/FD/feature loops.
  *   effects:    updates caller-owned binderbox state only (0 B .bss).
  */
+
+/*
+ * Contract: kira_bbox_add_u64
+ *   requires:   out != NULL.
+ *   ensures:    returns true and sets *out = a + b iff a + b does not overflow uint64_t.
+ *   terminates: O(1).
+ *   effects:    writes *out on success (0 B .bss).
+ */
+static inline bool kira_bbox_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (!out || a > UINT64_MAX - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+/*
+ * Contract: kira_bbox_add_sz
+ *   requires:   out != NULL.
+ *   ensures:    returns true and sets *out = a + b iff a + b does not overflow size_t.
+ *   terminates: O(1).
+ *   effects:    writes *out on success (0 B .bss).
+ */
+static inline bool kira_bbox_add_sz(size_t a, size_t b, size_t *out) {
+    if (!out || a > SIZE_MAX - b) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+/*
+ * Contract: kira_bbox_rd_le32
+ *   requires:   p points to >= 4 readable bytes.
+ *   ensures:    returns 32-bit little-endian value decoded from p[0..3].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint32_t kira_bbox_rd_le32(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
 
 /*
  * Contract: kira_bbox_quantize_ratio_i8
@@ -57,6 +116,26 @@ static int8_t kira_bbox_quantize_ratio_i8(uint32_t value, uint32_t limit) {
  */
 static int8_t kira_bbox_clamp_i8(uint32_t value) {
     return (value > 127U) ? (int8_t)127 : (int8_t)value;
+}
+
+/*
+ * Contract: kira_bbox_is_valid_obj_type
+ *   requires:   none.
+ *   ensures:    returns true iff obj_type is a recognized Binder flat_binder_object type.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool kira_bbox_is_valid_obj_type(uint32_t obj_type) {
+    switch (obj_type) {
+    case KIRA_BBOX_OBJ_BINDER:
+    case KIRA_BBOX_OBJ_HANDLE:
+    case KIRA_BBOX_OBJ_FD:
+    case KIRA_BBOX_OBJ_FDA:
+    case KIRA_BBOX_OBJ_PTR:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /*
@@ -261,6 +340,65 @@ bool kira_bbox_parcel_arena_valid(const kira_bbox_parcel_arena_t *arena) {
 }
 
 /*
+ * Contract: kira_bbox_parcel_arena_write
+ *   requires:   kira_bbox_parcel_arena_valid(arena), src != NULL when len > 0.
+ *   ensures:    copies len bytes at arena->buf.ptr + offset iff offset + len <= arena->requested_bytes
+ *               without size_t overflow; rejects sealed arenas (KIRA_BBOX_SEAL_WRITE).
+ *   terminates: O(len).
+ *   effects:    writes arena->buf.ptr[offset .. offset + len - 1] (0 B .bss).
+ */
+int kira_bbox_parcel_arena_write(kira_bbox_parcel_arena_t *arena,
+                                 size_t offset,
+                                 const void *src,
+                                 size_t len) {
+    if (!kira_bbox_parcel_arena_valid(arena)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if ((arena->seal_flags & KIRA_BBOX_SEAL_WRITE) != 0U) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    if (len == 0U) {
+        return (offset <= arena->requested_bytes) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (!src) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t end = 0U;
+    if (!kira_bbox_add_sz(offset, len, &end)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (end > arena->requested_bytes) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    memcpy((uint8_t *)arena->buf.ptr + offset, src, len);
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_parcel_arena_reset_pages
+ *   requires:   kira_bbox_parcel_arena_valid(arena).
+ *   ensures:    releases physical pages via MADV_DONTNEED when mapped (or zeros heap fallback).
+ *   terminates: O(1) syscall or O(requested_bytes) memset.
+ *   effects:    zeros arena contents.
+ */
+int kira_bbox_parcel_arena_reset_pages(kira_bbox_parcel_arena_t *arena) {
+    if (!kira_bbox_parcel_arena_valid(arena)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if ((arena->seal_flags & KIRA_BBOX_SEAL_WRITE) != 0U) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    if (arena->buf.mapped_len > 0U) {
+        if (!kira_huge_dontneed(arena->buf.ptr, arena->buf.mapped_len)) {
+            memset(arena->buf.ptr, 0, arena->requested_bytes);
+        }
+    } else {
+        memset(arena->buf.ptr, 0, arena->requested_bytes);
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
  * Contract: kira_bbox_parcel_free
  *   requires:   arena == NULL or valid/zeroed kira_bbox_parcel_arena_t.
  *   ensures:    releases backing memory/mapping and zeros *arena.
@@ -300,7 +438,9 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
     if ((tx->offsets_bytes / (uint64_t)sizeof(uint64_t)) > (uint64_t)KIRA_BBOX_MAX_OBJECTS) {
         return KIRA_BBOX_ERR_SG_BOUNDS;
     }
-    if (tx->data_bytes > tx->arena_bytes - tx->offsets_bytes) {
+    uint64_t base_sum = 0ULL;
+    if (!kira_bbox_add_u64(tx->data_bytes, tx->offsets_bytes, &base_sum) ||
+        base_sum > tx->arena_bytes) {
         return KIRA_BBOX_ERR_SG_BOUNDS;
     }
     if (tx->fd_count > KIRA_BBOX_MAX_OBJECTS || tx->seg_count > KIRA_BBOX_MAX_SG_IOVS) {
@@ -310,7 +450,7 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
         return KIRA_BBOX_ERR_ARG;
     }
 
-    uint64_t total_sg = 0U;
+    uint64_t total_sg = 0ULL;
     for (uint32_t i = 0U; i < tx->seg_count; ++i) {
         const kira_bbox_sg_seg_t *seg = &tx->segs[i];
         if ((seg->flags & ~KIRA_BBOX_TF_MEMFD_ZC) != 0U) {
@@ -319,7 +459,9 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
         if (seg->length == 0U || seg->length > tx->arena_bytes) {
             return KIRA_BBOX_ERR_SG_BOUNDS;
         }
-        if (seg->offset > tx->arena_bytes - seg->length) {
+        uint64_t seg_end = 0ULL;
+        if (!kira_bbox_add_u64(seg->offset, seg->length, &seg_end) ||
+            seg_end > tx->arena_bytes) {
             return KIRA_BBOX_ERR_SG_BOUNDS;
         }
         if (seg->align != 0U) {
@@ -330,28 +472,242 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
                 return KIRA_BBOX_ERR_SG_BOUNDS;
             }
         }
-        if (total_sg > tx->arena_bytes - seg->length) {
+        if (!kira_bbox_add_u64(total_sg, seg->length, &total_sg) ||
+            total_sg > tx->arena_bytes) {
             return KIRA_BBOX_ERR_SG_BOUNDS;
         }
-        total_sg += seg->length;
     }
 
-    uint64_t base_sum = tx->data_bytes + tx->offsets_bytes;
-    if (total_sg > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES - base_sum) {
+    uint64_t grand_total = 0ULL;
+    if (!kira_bbox_add_u64(base_sum, total_sg, &grand_total) ||
+        grand_total > tx->arena_bytes ||
+        grand_total > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
         return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
     if (out_total_bytes != NULL) {
-        *out_total_bytes = base_sum + total_sg;
+        *out_total_bytes = grand_total;
     }
     return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_validate_parcel_tx
+ *   requires:   tx != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff data_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *               offsets are 8-byte aligned, strictly ascending/non-overlapping, within bounds,
+ *               carry recognized Binder object types, and respect FD-passing flags and limits.
+ *   terminates: O(min(tx->offsets_count, KIRA_BBOX_MAX_OBJECTS)).
+ *   effects:    writes *out_fd_count if non-NULL (0 B .bss).
+ */
+int kira_bbox_validate_parcel_tx(const kira_bbox_parcel_tx_t *tx, uint32_t *out_fd_count) {
+    if (!tx) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (tx->data_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (tx->data_bytes > 0ULL && tx->data == NULL) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (tx->offsets_count > KIRA_BBOX_MAX_OBJECTS) {
+        return KIRA_BBOX_ERR_TX_BOUNDS;
+    }
+    if (tx->offsets_count > 0U && tx->offsets == NULL) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+
+    uint32_t effective_fd_limit =
+        (tx->fd_limit > 0U && tx->fd_limit <= KIRA_BBOX_MAX_OBJECTS)
+            ? tx->fd_limit
+            : KIRA_BBOX_MAX_PASS_FDS;
+
+    uint64_t prev_end = 0ULL;
+    uint32_t fd_objs = 0U;
+    for (uint32_t i = 0U; i < tx->offsets_count; ++i) {
+        uint64_t off = tx->offsets[i];
+        if ((off & 7ULL) != 0ULL) {
+            return KIRA_BBOX_ERR_TX_BOUNDS;
+        }
+        if (off < prev_end) {
+            return KIRA_BBOX_ERR_TX_BOUNDS;
+        }
+        uint64_t obj_end = 0ULL;
+        if (!kira_bbox_add_u64(off, (uint64_t)KIRA_BBOX_FLAT_OBJ_SIZE, &obj_end) ||
+            obj_end > tx->data_bytes) {
+            return KIRA_BBOX_ERR_TX_BOUNDS;
+        }
+        uint32_t obj_type = kira_bbox_rd_le32(tx->data + off);
+        if (!kira_bbox_is_valid_obj_type(obj_type)) {
+            return KIRA_BBOX_ERR_TX_BOUNDS;
+        }
+        if (obj_type == KIRA_BBOX_OBJ_FD || obj_type == KIRA_BBOX_OBJ_FDA) {
+            if ((tx->tx_flags & KIRA_BBOX_TF_ACCEPT_FDS) == 0U) {
+                return KIRA_BBOX_ERR_FD_POLICY;
+            }
+            if (fd_objs >= effective_fd_limit) {
+                return KIRA_BBOX_ERR_FD_LIMIT;
+            }
+            fd_objs++;
+        }
+        prev_end = obj_end;
+    }
+
+    if (out_fd_count != NULL) {
+        *out_fd_count = fd_objs;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_validate_fd_pass
+ *   requires:   policy != NULL; fds != NULL when fd_count > 0.
+ *   ensures:    returns KIRA_BBOX_OK iff fd_count and cumulative FDs fit within policy limits
+ *               without overflow, all FDs >= 0, no duplicates (if enabled), and optional
+ *               kernel/memfd seal checks succeed.
+ *   terminates: O(fd_count^2) bounded by effective_tx_limit (<= KIRA_BBOX_MAX_OBJECTS).
+ *   effects:    none when verify_kernel_fd == 0; read-only fcntl queries otherwise (0 B .bss).
+ */
+int kira_bbox_validate_fd_pass(const int32_t *fds,
+                               uint32_t fd_count,
+                               const kira_bbox_fd_policy_t *policy) {
+    if (!policy) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (fd_count > 0U && !fds) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+
+    uint32_t max_per_tx = (policy->max_fds_per_tx > 0U &&
+                           policy->max_fds_per_tx <= KIRA_BBOX_MAX_OBJECTS)
+                              ? policy->max_fds_per_tx
+                              : KIRA_BBOX_MAX_PASS_FDS;
+    if (fd_count > max_per_tx) {
+        return KIRA_BBOX_ERR_FD_LIMIT;
+    }
+
+    if (policy->max_total_fds > 0U) {
+        uint64_t total_after = 0ULL;
+        if (!kira_bbox_add_u64((uint64_t)policy->current_open_fds,
+                               (uint64_t)fd_count, &total_after)) {
+            return KIRA_BBOX_ERR_OVERFLOW;
+        }
+        if (total_after > (uint64_t)policy->max_total_fds) {
+            return KIRA_BBOX_ERR_FD_LIMIT;
+        }
+    }
+
+    for (uint32_t i = 0U; i < fd_count; ++i) {
+        if (fds[i] < 0) {
+            return KIRA_BBOX_ERR_ARG;
+        }
+        if (policy->reject_duplicates != 0U) {
+            for (uint32_t j = i + 1U; j < fd_count; ++j) {
+                if (fds[i] == fds[j]) {
+                    return KIRA_BBOX_ERR_FD_POLICY;
+                }
+            }
+        }
+        if (policy->verify_kernel_fd != 0U) {
+            if (fcntl((int)fds[i], F_GETFD) < 0) {
+                return KIRA_BBOX_ERR_FD_POLICY;
+            }
+            if (policy->require_memfd_seals != 0U) {
+                int seals = fcntl((int)fds[i], F_GET_SEALS);
+                if (seals < 0 ||
+                    (((uint32_t)seals & policy->require_memfd_seals) !=
+                     policy->require_memfd_seals)) {
+                    return KIRA_BBOX_ERR_SEAL;
+                }
+            }
+        }
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_verify_peer_cred
+ *   requires:   peer != NULL, policy != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff peer PID > 0, root/euid rules, UID/GID ranges,
+ *               expected PID/GID, and LSM SID policy are satisfied.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
+                               const kira_bbox_peer_policy_t *policy) {
+    if (!peer || !policy) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (peer->pid == 0U) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (policy->allow_root == 0U && (peer->uid == 0U || peer->euid == 0U)) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (policy->require_uid_match != 0U &&
+        (peer->uid != peer->euid || peer->gid != peer->egid)) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (policy->expected_pid != 0U && peer->pid != policy->expected_pid) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (policy->expected_gid != 0U && peer->gid != policy->expected_gid) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (policy->max_uid != 0U) {
+        if (policy->min_uid > policy->max_uid) {
+            return KIRA_BBOX_ERR_ARG;
+        }
+        if (peer->uid < policy->min_uid || peer->uid > policy->max_uid) {
+            return KIRA_BBOX_ERR_PEER_CRED;
+        }
+    }
+    if (policy->require_lsm_sid != 0U) {
+        if (peer->lsm_sid == 0U || peer->lsm_sid < policy->min_lsm_sid) {
+            return KIRA_BBOX_ERR_PEER_CRED;
+        }
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_query_sock_peer_cred
+ *   requires:   sock_fd >= 0, out != NULL.
+ *   ensures:    populates *out via SO_PEERCRED on Linux when peer pid > 0; fails closed otherwise.
+ *   terminates: O(1) syscall.
+ *   effects:    writes *out only (0 B .bss).
+ */
+int kira_bbox_query_sock_peer_cred(int sock_fd, kira_bbox_peer_cred_t *out) {
+    if (sock_fd < 0 || !out) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+#ifdef __linux__
+    struct ucred uc;
+    memset(&uc, 0, sizeof(uc));
+    socklen_t len = (socklen_t)sizeof(uc);
+    if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &uc, &len) != 0 ||
+        len != (socklen_t)sizeof(uc) || uc.pid <= 0) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    out->pid = (uint32_t)uc.pid;
+    out->uid = (uint32_t)uc.uid;
+    out->gid = (uint32_t)uc.gid;
+    out->euid = (uint32_t)uc.uid;
+    out->egid = (uint32_t)uc.gid;
+    return KIRA_BBOX_OK;
+#else
+    (void)sock_fd;
+    return KIRA_BBOX_ERR_PEER_CRED;
+#endif
 }
 
 /*
  * Contract: kira_bbox_score_ipc_anomaly
  *   requires:   tel != NULL, out != NULL.
  *   ensures:    computes 0-float INT8 feature vector, raw_logit, clamped risk_score [0, 100],
- *               is_anomalous flag, and threat_flags for flood, handle spray, and binderfs escape.
- *   terminates: O(1) (fixed 6-feature INT8 dot product).
+ *               is_anomalous flag, and threat_flags for flood, handle spray, binderfs escape,
+ *               LSM denial, peer mismatch, and unsealed FD attempts.
+ *   terminates: O(1) (fixed INT8 dot product).
  *   effects:    writes *out only (0 B .bss, 0 float).
  */
 int kira_bbox_score_ipc_anomaly(const kira_bbox_ipc_telemetry_t *tel,
@@ -375,10 +731,20 @@ int kira_bbox_score_ipc_anomaly(const kira_bbox_ipc_telemetry_t *tel,
         (tel->binderfs_violations > 2U) ? 127U : (tel->binderfs_violations * 64U));
     out->features[4] = kira_bbox_clamp_i8(
         (tel->sg_bounds_failures > 3U) ? 127U : (tel->sg_bounds_failures * 48U));
-    out->features[5] = (out->features[0] > 32 &&
-                        (out->features[1] > 0 || out->features[2] > 32))
-                           ? (int8_t)64
-                           : (int8_t)0;
+
+    uint32_t guard_events = 0U;
+    if (tel->lsm_denials > 0U) {
+        guard_events += (tel->lsm_denials > 2U) ? 64U : (tel->lsm_denials * 32U);
+    }
+    if (tel->peer_cred_mismatches > 0U) {
+        guard_events += (tel->peer_cred_mismatches > 2U) ? 64U : (tel->peer_cred_mismatches * 32U);
+    }
+    if (tel->unsealed_fd_attempts > 0U) {
+        guard_events += (tel->unsealed_fd_attempts > 2U) ? 48U : (tel->unsealed_fd_attempts * 24U);
+    }
+    uint32_t combo_signal =
+        (out->features[0] > 32 && (out->features[1] > 0 || out->features[2] > 32)) ? 64U : 0U;
+    out->features[5] = kira_bbox_clamp_i8(combo_signal + guard_events);
 
     int32_t dot = 0;
     for (size_t i = 0U; i < 6U; ++i) {
@@ -404,12 +770,113 @@ int kira_bbox_score_ipc_anomaly(const kira_bbox_ipc_telemetry_t *tel,
     if (tel->binderfs_violations > 0U) {
         threats |= KIRA_BBOX_THREAT_FS_ESCAPE;
     }
+    if (tel->lsm_denials > 0U) {
+        threats |= KIRA_BBOX_THREAT_LSM_DENY;
+    }
+    if (tel->peer_cred_mismatches > 0U) {
+        threats |= KIRA_BBOX_THREAT_PEER_MISMATCH;
+    }
+    if (tel->unsealed_fd_attempts > 0U) {
+        threats |= KIRA_BBOX_THREAT_UNSEALED_FD;
+    }
     out->threat_flags = threats;
     out->is_anomalous = (out->risk_score >= 50U ||
                          tel->binderfs_violations > 0U ||
-                         tel->sg_bounds_failures > 0U)
+                         tel->sg_bounds_failures > 0U ||
+                         tel->lsm_denials > 0U ||
+                         tel->peer_cred_mismatches > 0U ||
+                         tel->unsealed_fd_attempts > 0U)
                             ? 1U
                             : 0U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_lsm_guard_score
+ *   requires:   tel != NULL, out != NULL.
+ *   ensures:    augments telemetry with peer credential verification (when peer & policy provided),
+ *               computes 0-float INT8 anomaly score, and returns KIRA_BBOX_ERR_ANOMALY if flagged.
+ *   terminates: O(1).
+ *   effects:    writes *out only (0 B .bss, 0 float).
+ */
+int kira_bbox_lsm_guard_score(const kira_bbox_ipc_telemetry_t *tel,
+                              const kira_bbox_peer_cred_t *peer,
+                              const kira_bbox_peer_policy_t *policy,
+                              kira_bbox_anomaly_score_t *out) {
+    if (!tel || !out) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    kira_bbox_ipc_telemetry_t local_tel = *tel;
+    if (peer != NULL && policy != NULL) {
+        if (kira_bbox_verify_peer_cred(peer, policy) != KIRA_BBOX_OK) {
+            if (local_tel.peer_cred_mismatches < UINT32_MAX) {
+                local_tel.peer_cred_mismatches++;
+            }
+        }
+    }
+    int rc = kira_bbox_score_ipc_anomaly(&local_tel, out);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    return (out->is_anomalous != 0U) ? KIRA_BBOX_ERR_ANOMALY : KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_sandbox_validate_tx
+ *   requires:   req != NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff all specified sandbox gates (binderfs path, peer cred,
+ *               parcel object bounds, SG arena bounds, FD-passing limits, and INT8 LSM guard) pass.
+ *   terminates: bounded by path length, parcel offsets, SG segments, and FD count limits.
+ *   effects:    writes *out_score if non-NULL; read-only kernel FD queries if configured.
+ */
+int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
+                                  kira_bbox_anomaly_score_t *out_score) {
+    if (!req) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (req->binderfs_path != NULL) {
+        int rc = kira_bbox_validate_binderfs_path(req->binderfs_path);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    }
+    if (req->peer != NULL || req->peer_policy != NULL) {
+        if (!req->peer || !req->peer_policy) {
+            return KIRA_BBOX_ERR_ARG;
+        }
+        int rc = kira_bbox_verify_peer_cred(req->peer, req->peer_policy);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    }
+    if (req->parcel_tx != NULL) {
+        int rc = kira_bbox_validate_parcel_tx(req->parcel_tx, NULL);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    }
+    if (req->sg_tx != NULL) {
+        int rc = kira_bbox_validate_sg_tx(req->sg_tx, NULL);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    }
+    if (req->fd_policy != NULL) {
+        int rc = kira_bbox_validate_fd_pass(req->pass_fds, req->pass_fd_count, req->fd_policy);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    }
+    if (req->telemetry != NULL) {
+        kira_bbox_anomaly_score_t tmp;
+        kira_bbox_anomaly_score_t *dst = out_score ? out_score : &tmp;
+        int rc = kira_bbox_lsm_guard_score(req->telemetry, req->peer, req->peer_policy, dst);
+        if (rc != KIRA_BBOX_OK) {
+            return rc;
+        }
+    } else if (out_score != NULL) {
+        memset(out_score, 0, sizeof(*out_score));
+    }
     return KIRA_BBOX_OK;
 }
 
@@ -497,6 +964,53 @@ const kira_bbox_memfd_view_t *kira_bbox_view_table_find(const kira_bbox_view_tab
 }
 
 /*
+ * Contract: kira_bbox_memfd_create_sealed
+ *   requires:   name != NULL && name[0] != '\0', 0 < size_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *               seals != 0, out_fd != NULL.
+ *   ensures:    creates a cloexec sealing-capable memfd, sizes to size_bytes, applies and
+ *               verifies seals, and stores descriptor in *out_fd on KIRA_BBOX_OK.
+ *   terminates: O(1) syscalls.
+ *   effects:    allocates kernel memfd; writes *out_fd on success (0 B .bss).
+ */
+int kira_bbox_memfd_create_sealed(const char *name,
+                                  size_t size_bytes,
+                                  uint32_t seals,
+                                  int *out_fd) {
+    if (!name || !name[0] || !out_fd || size_bytes == 0U ||
+        seals == 0U || (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (size_bytes > KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    *out_fd = -1;
+#if defined(__linux__) && defined(SYS_memfd_create)
+    int fd = (int)syscall(SYS_memfd_create, name,
+                          (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    if (fd < 0) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    if (ftruncate(fd, (off_t)size_bytes) != 0) {
+        (void)close(fd);
+        return KIRA_BBOX_ERR_NOMEM;
+    }
+    uint32_t applied = 0U;
+    int rc = kira_bbox_memfd_apply_seals(fd, seals, &applied);
+    if (rc != KIRA_BBOX_OK) {
+        (void)close(fd);
+        return rc;
+    }
+    *out_fd = fd;
+    return KIRA_BBOX_OK;
+#else
+    (void)name;
+    (void)size_bytes;
+    (void)seals;
+    return KIRA_BBOX_ERR_SEAL;
+#endif
+}
+
+/*
  * Contract: kira_bbox_memfd_apply_seals
  *   requires:   fd >= 0, seals != 0.
  *   ensures:    applies requested F_SEAL_* flags via fcntl and verifies via F_GET_SEALS.
@@ -531,6 +1045,42 @@ int kira_bbox_memfd_apply_seals(int fd, uint32_t seals, uint32_t *out_seals) {
         *out_seals = (uint32_t)cur;
     }
     return (((uint32_t)cur & seals) == seals) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_SEAL;
+}
+
+/*
+ * Contract: kira_bbox_memfd_view_register
+ *   requires:   tbl != NULL, fd >= 0, 0 < size_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES.
+ *   ensures:    queries kernel F_GET_SEALS on fd, verifies required_seals, and inserts
+ *               a sealed kira_bbox_memfd_view_t into tbl in sorted view_id order.
+ *   terminates: O(log N + N) bounded by KIRA_BBOX_VIEW_MAX_ENTRIES.
+ *   effects:    mutates *tbl on success; read-only fcntl query on fd (0 B .bss).
+ */
+int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
+                                  uint64_t view_id,
+                                  int fd,
+                                  uint64_t size_bytes,
+                                  uint32_t required_seals,
+                                  uint32_t transport_flags) {
+    if (!tbl || fd < 0 || size_bytes == 0U ||
+        required_seals == 0U || (required_seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (size_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    int cur_seals = fcntl(fd, F_GET_SEALS);
+    if (cur_seals < 0 || (((uint32_t)cur_seals & required_seals) != required_seals)) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    kira_bbox_memfd_view_t entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.view_id = view_id;
+    entry.size_bytes = size_bytes;
+    entry.memfd = (int32_t)fd;
+    entry.seal_flags = (uint32_t)cur_seals;
+    entry.transport_flags = transport_flags;
+    entry.sealed = 1U;
+    return kira_bbox_view_table_insert(tbl, &entry);
 }
 
 /*
@@ -594,13 +1144,14 @@ static void wr_le64(uint8_t *p, uint64_t v) {
 /*
  * Contract: kira_binderbox_layer3_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff HugePage parcel arena, sorted view table, F_SEAL_* tracking,
- *               scatter-gather bounds, and 0-float INT8 anomaly scorer checks pass.
+ *   ensures:    returns 0 iff HugePage parcel arena (> 4 MiB), sorted view table, real memfd
+ *               F_SEAL_* creation/registration, parcel/SG bounds, FD-passing limits, peer
+ *               credential verification, and 0-float INT8 LSM/Binder anomaly checks pass.
  *   terminates: O(1) bounded test vectors.
- *   effects:    temporary stack/heap/mmap allocations freed before return (0 B .bss).
+ *   effects:    temporary stack/heap/mmap/memfd allocations freed/closed before return (0 B .bss).
  */
 int kira_binderbox_layer3_selftest(void) {
-    /* 1. Verify lifted parcel cap (64 MiB max, no 4 MiB cap) via 2 MiB HugePage arena */
+    /* 1. Verify lifted parcel cap (64 MiB max, no 4 MiB cap) via 2 MiB and 6 MiB HugePage arenas */
     uint32_t flags = 0U;
     size_t large_parcel = (size_t)8U * 1024U * 1024U;
     if (kira_bbox_select_transport(large_parcel, &flags) != KIRA_BBOX_OK ||
@@ -609,9 +1160,17 @@ int kira_binderbox_layer3_selftest(void) {
     }
 
     kira_bbox_parcel_arena_t arena;
-    if (kira_bbox_parcel_alloc((size_t)2U * 1024U * 1024U, &arena) != KIRA_BBOX_OK ||
+    if (kira_bbox_parcel_alloc((size_t)6U * 1024U * 1024U, &arena) != KIRA_BBOX_OK ||
         !kira_bbox_parcel_arena_valid(&arena) ||
-        arena.buf.ptr == NULL || arena.buf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        arena.buf.ptr == NULL ||
+        arena.buf.mapped_len < (size_t)6U * 1024U * 1024U) {
+        kira_bbox_parcel_free(&arena);
+        return -2;
+    }
+    const uint8_t pattern[4] = { 0x4BU, 0x49U, 0x52U, 0x41U };
+    if (kira_bbox_parcel_arena_write(&arena, 0U, pattern, sizeof(pattern)) != KIRA_BBOX_OK ||
+        kira_bbox_parcel_arena_write(&arena, SIZE_MAX - 2U, pattern, sizeof(pattern)) != KIRA_BBOX_ERR_OVERFLOW ||
+        kira_bbox_parcel_arena_reset_pages(&arena) != KIRA_BBOX_OK) {
         kira_bbox_parcel_free(&arena);
         return -2;
     }
@@ -683,7 +1242,6 @@ int kira_binderbox_layer3_selftest(void) {
         return -10;
     }
 
-    /* Reject integer wrap / out-of-arena scatter-gather segment */
     const kira_bbox_sg_seg_t bad_seg[1] = {
         { UINT64_MAX - 16ULL, 64ULL, KIRA_BBOX_PAGE_4K, 0U }
     };
@@ -693,7 +1251,6 @@ int kira_binderbox_layer3_selftest(void) {
         return -11;
     }
 
-    /* Reject unaligned scatter-gather segment */
     const kira_bbox_sg_seg_t unaligned_seg[1] = {
         { 0x1000ULL, 0x4000ULL, KIRA_BBOX_PAGE_16K, 0U }
     };
@@ -702,11 +1259,10 @@ int kira_binderbox_layer3_selftest(void) {
         return -12;
     }
 
-    /* 5. 0-float INT8 Binder IPC anomaly scorer checks */
+    /* 5. 0-float INT8 Binder/LSM IPC anomaly scorer checks */
     kira_bbox_ipc_telemetry_t tel;
     kira_bbox_anomaly_score_t score;
 
-    /* Normal traffic */
     memset(&tel, 0, sizeof(tel));
     tel.tx_per_window = 64U;
     tel.tx_window_limit = 256U;
@@ -717,7 +1273,6 @@ int kira_binderbox_layer3_selftest(void) {
         return -13;
     }
 
-    /* Transaction flood */
     memset(&tel, 0, sizeof(tel));
     tel.tx_per_window = 1024U;
     tel.tx_window_limit = 256U;
@@ -727,7 +1282,6 @@ int kira_binderbox_layer3_selftest(void) {
         return -14;
     }
 
-    /* Invalid object / FD handle spray */
     memset(&tel, 0, sizeof(tel));
     tel.invalid_obj_count = 4U;
     tel.fd_handle_count = 96U;
@@ -738,7 +1292,6 @@ int kira_binderbox_layer3_selftest(void) {
         return -15;
     }
 
-    /* binderfs escape attempt */
     memset(&tel, 0, sizeof(tel));
     tel.binderfs_violations = 1U;
     if (kira_bbox_score_ipc_anomaly(&tel, &score) != KIRA_BBOX_OK ||
@@ -747,6 +1300,117 @@ int kira_binderbox_layer3_selftest(void) {
         return -16;
     }
 
+    /* 6. Binder parcel object-offset validation & FD-passing limits */
+    uint8_t parcel_buf[64];
+    memset(parcel_buf, 0, sizeof(parcel_buf));
+    wr_le32(parcel_buf + 0U, KIRA_BBOX_OBJ_BINDER);
+    wr_le32(parcel_buf + 24U, KIRA_BBOX_OBJ_FD);
+    const uint64_t parcel_offs[2] = { 0ULL, 24ULL };
+
+    kira_bbox_parcel_tx_t ptx;
+    memset(&ptx, 0, sizeof(ptx));
+    ptx.data = parcel_buf;
+    ptx.data_bytes = sizeof(parcel_buf);
+    ptx.offsets = parcel_offs;
+    ptx.offsets_count = 2U;
+    ptx.tx_flags = KIRA_BBOX_TF_ACCEPT_FDS;
+    ptx.fd_limit = 4U;
+
+    uint32_t fd_objs = 0U;
+    if (kira_bbox_validate_parcel_tx(&ptx, &fd_objs) != KIRA_BBOX_OK || fd_objs != 1U) {
+        return -17;
+    }
+    ptx.tx_flags = 0U;
+    if (kira_bbox_validate_parcel_tx(&ptx, NULL) != KIRA_BBOX_ERR_FD_POLICY) {
+        return -18;
+    }
+
+    /* 7. Real sealed memfd creation, registration, FD-passing & peer credential sandbox */
+    int mfd = -1;
+    if (kira_bbox_memfd_create_sealed("kira_bbox_test", 4096U,
+                                      KIRA_BBOX_SEAL_IMMUTABLE, &mfd) != KIRA_BBOX_OK ||
+        mfd < 0) {
+        return -19;
+    }
+    if (kira_bbox_memfd_view_register(&tbl, 400ULL, mfd, 4096U,
+                                      KIRA_BBOX_SEAL_IMMUTABLE,
+                                      KIRA_BBOX_TF_MEMFD_ZC) != KIRA_BBOX_OK) {
+        (void)close(mfd);
+        return -20;
+    }
+
+    int32_t pass_fds[1] = { (int32_t)mfd };
+    kira_bbox_fd_policy_t fpol;
+    memset(&fpol, 0, sizeof(fpol));
+    fpol.max_fds_per_tx = 4U;
+    fpol.max_total_fds = 16U;
+    fpol.current_open_fds = 2U;
+    fpol.require_memfd_seals = KIRA_BBOX_SEAL_IMMUTABLE;
+    fpol.verify_kernel_fd = 1U;
+    fpol.reject_duplicates = 1U;
+
+    if (kira_bbox_validate_fd_pass(pass_fds, 1U, &fpol) != KIRA_BBOX_OK) {
+        (void)close(mfd);
+        return -21;
+    }
+    int32_t dup_fds[2] = { (int32_t)mfd, (int32_t)mfd };
+    if (kira_bbox_validate_fd_pass(dup_fds, 2U, &fpol) != KIRA_BBOX_ERR_FD_POLICY) {
+        (void)close(mfd);
+        return -22;
+    }
+
+    kira_bbox_peer_cred_t peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.pid = 4242U;
+    peer.uid = 10042U;
+    peer.gid = 10042U;
+    peer.euid = 10042U;
+    peer.egid = 10042U;
+    peer.lsm_sid = 7U;
+
+    kira_bbox_peer_policy_t ppol;
+    memset(&ppol, 0, sizeof(ppol));
+    ppol.min_uid = 10000U;
+    ppol.max_uid = 19999U;
+    ppol.require_uid_match = 1U;
+    ppol.require_lsm_sid = 1U;
+    ppol.min_lsm_sid = 5U;
+
+    ptx.tx_flags = KIRA_BBOX_TF_ACCEPT_FDS;
+    memset(&tel, 0, sizeof(tel));
+    tel.tx_per_window = 16U;
+    tel.tx_window_limit = 256U;
+    tel.fd_handle_count = 1U;
+    tel.fd_handle_limit = 16U;
+
+    kira_bbox_sandbox_req_t sreq;
+    memset(&sreq, 0, sizeof(sreq));
+    sreq.binderfs_path = "/dev/binderfs/kira-waydroid";
+    sreq.peer = &peer;
+    sreq.peer_policy = &ppol;
+    sreq.parcel_tx = &ptx;
+    sreq.pass_fds = pass_fds;
+    sreq.pass_fd_count = 1U;
+    sreq.fd_policy = &fpol;
+    sreq.telemetry = &tel;
+
+    if (kira_bbox_sandbox_validate_tx(&sreq, &score) != KIRA_BBOX_OK ||
+        score.is_anomalous != 0U) {
+        (void)close(mfd);
+        return -23;
+    }
+
+    /* Root peer or LSM denial must fail closed */
+    peer.uid = 0U;
+    peer.euid = 0U;
+    if (kira_bbox_verify_peer_cred(&peer, &ppol) != KIRA_BBOX_ERR_PEER_CRED ||
+        kira_bbox_lsm_guard_score(&tel, &peer, &ppol, &score) != KIRA_BBOX_ERR_ANOMALY ||
+        (score.threat_flags & KIRA_BBOX_THREAT_PEER_MISMATCH) == 0U) {
+        (void)close(mfd);
+        return -24;
+    }
+
+    (void)close(mfd);
     return 0;
 }
 
@@ -754,7 +1418,7 @@ int kira_binderbox_layer3_selftest(void) {
  * Contract: kira_binderbox_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff all BinderBox alignment, confinement, transport,
- *               and Layer-3 selftests pass.
+ *               and extended sandbox selftests pass.
  *   terminates: O(1) bounded test vectors.
  *   effects:    temporary stack/heap/mmap allocations freed before return (0 B .bss).
  */

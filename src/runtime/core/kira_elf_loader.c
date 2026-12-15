@@ -16,17 +16,21 @@
 #define KIRA_ELR_ELFDATA2LSB      1U
 #define KIRA_ELR_EV_CURRENT       1U
 #define KIRA_ELR_PN_XNUM          0xFFFFU
+#define KIRA_ELR_DEFAULT_CLKTCK   100ULL
 
 /*
  * Write a 64-bit unsigned integer in little-endian byte order.
  *
  * Contract:
- *   requires:   dst[0..7] is writable.
- *   ensures:    dst[0..7] encodes val in little-endian order.
+ *   requires:   dst != NULL and dst[0..7] is writable.
+ *   ensures:    dst[0..7] encodes val in little-endian order; no-op if dst == NULL.
  *   terminates: Always terminates in O(1) time.
  *   effects:    Mutates dst[0..7] only.
  */
 static void write_u64_le(uint8_t *dst, uint64_t val) {
+    if (dst == NULL) {
+        return;
+    }
     dst[0] = (uint8_t)(val & 0xFFU);
     dst[1] = (uint8_t)((val >> 8) & 0xFFU);
     dst[2] = (uint8_t)((val >> 16) & 0xFFU);
@@ -41,12 +45,15 @@ static void write_u64_le(uint8_t *dst, uint64_t val) {
  * Read a 16-bit unsigned integer in little-endian byte order.
  *
  * Contract:
- *   requires:   src[0..1] is readable.
- *   ensures:    Returns the decoded 16-bit little-endian value.
+ *   requires:   src != NULL and src[0..1] is readable.
+ *   ensures:    Returns the decoded 16-bit little-endian value (0 if src == NULL).
  *   terminates: Always terminates in O(1) time.
  *   effects:    Pure read-only inspection; no side effects.
  */
 static uint16_t read_u16_le(const uint8_t *src) {
+    if (src == NULL) {
+        return 0U;
+    }
     return (uint16_t)(((uint16_t)src[0]) |
                       ((uint16_t)src[1] << 8));
 }
@@ -55,12 +62,15 @@ static uint16_t read_u16_le(const uint8_t *src) {
  * Read a 32-bit unsigned integer in little-endian byte order.
  *
  * Contract:
- *   requires:   src[0..3] is readable.
- *   ensures:    Returns the decoded 32-bit little-endian value.
+ *   requires:   src != NULL and src[0..3] is readable.
+ *   ensures:    Returns the decoded 32-bit little-endian value (0 if src == NULL).
  *   terminates: Always terminates in O(1) time.
  *   effects:    Pure read-only inspection; no side effects.
  */
 static uint32_t read_u32_le(const uint8_t *src) {
+    if (src == NULL) {
+        return 0U;
+    }
     return ((uint32_t)src[0]) |
            ((uint32_t)src[1] << 8) |
            ((uint32_t)src[2] << 16) |
@@ -71,12 +81,15 @@ static uint32_t read_u32_le(const uint8_t *src) {
  * Read a 64-bit unsigned integer in little-endian byte order.
  *
  * Contract:
- *   requires:   src[0..7] is readable.
- *   ensures:    Returns the decoded 64-bit little-endian value.
+ *   requires:   src != NULL and src[0..7] is readable.
+ *   ensures:    Returns the decoded 64-bit little-endian value (0 if src == NULL).
  *   terminates: Always terminates in O(1) time.
  *   effects:    Pure read-only inspection; no side effects.
  */
 static uint64_t read_u64_le(const uint8_t *src) {
+    if (src == NULL) {
+        return 0ULL;
+    }
     return ((uint64_t)src[0]) |
            ((uint64_t)src[1] << 8) |
            ((uint64_t)src[2] << 16) |
@@ -92,11 +105,15 @@ static uint64_t read_u64_le(const uint8_t *src) {
  *
  * Contract:
  *   requires:   state != NULL and *state is initialized.
- *   ensures:    Advances *state and returns a mixed 64-bit pseudo-random word.
+ *   ensures:    Advances *state and returns a mixed 64-bit pseudo-random word;
+ *               returns 0 if state == NULL.
  *   terminates: Always terminates in O(1) time.
  *   effects:    Mutates *state only.
  */
 static uint64_t splitmix64_next(uint64_t *state) {
+    if (state == NULL) {
+        return 0ULL;
+    }
     uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
@@ -108,8 +125,8 @@ static uint64_t splitmix64_next(uint64_t *state) {
  *
  * Contract:
  *   requires:   dst != NULL implies dst[0..len-1] is writable.
- *   ensures:    Returns true iff exactly len bytes were read from /dev/urandom
- *               into dst[0..len-1]; otherwise returns false.
+ *   ensures:    Returns true iff dst != NULL, len > 0, and exactly len bytes
+ *               were read from /dev/urandom into dst[0..len-1]; else false.
  *   terminates: Always terminates after a single bounded read of len bytes.
  *   effects:    Opens/reads/closes /dev/urandom and writes dst[0..len-1].
  */
@@ -198,13 +215,17 @@ static int validate_pt_interp_string(const uint8_t *buf, size_t len) {
  * Decode one little-endian Elf64_Phdr from a raw ELF64 program header table.
  *
  * Contract:
- *   requires:   ph_bytes[0..KIRA_ELR_ELF64_PHDR_SIZE-1] is readable and
- *               out != NULL is writable.
- *   ensures:    Populates all fields of *out from ph_bytes in little-endian order.
+ *   requires:   ph_bytes != NULL (ph_bytes[0..KIRA_ELR_ELF64_PHDR_SIZE-1] readable)
+ *               and out != NULL is writable.
+ *   ensures:    Populates all fields of *out from ph_bytes in little-endian order;
+ *               no-op if either pointer is NULL.
  *   terminates: Always terminates in O(1) time.
  *   effects:    Mutates *out only.
  */
 static void parse_elf64_phdr_at(const uint8_t *ph_bytes, kira_elr_phdr_t *out) {
+    if (ph_bytes == NULL || out == NULL) {
+        return;
+    }
     out->p_type   = read_u32_le(ph_bytes + 0U);
     out->p_flags  = read_u32_le(ph_bytes + 4U);
     out->p_offset = read_u64_le(ph_bytes + 8U);
@@ -216,19 +237,121 @@ static void parse_elf64_phdr_at(const uint8_t *ph_bytes, kira_elr_phdr_t *out) {
 }
 
 /*
+ * Parse and validate a little-endian ELF64 file header (Ehdr) and its
+ * program/section header table bounds within elf_buf[0..elf_sz-1].
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable;
+ *               out_ehdr == NULL || out_ehdr is writable.
+ *   ensures:    On KIRA_ELR_OK, *out_ehdr holds decoded fields, ELF64/LSB/EV_CURRENT
+ *               and ET_EXEC/ET_DYN checks pass, e_ehsize == 64, and program/section
+ *               header tables do not overflow or exceed elf_sz.
+ *               On error, *out_ehdr is zeroed when non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_ehdr only; no I/O or dynamic allocation.
+ */
+int kira_elr_parse_ehdr(const uint8_t *elf_buf,
+                        size_t elf_sz,
+                        kira_elr_ehdr_t *out_ehdr) {
+    if (out_ehdr == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    memset(out_ehdr, 0, sizeof(*out_ehdr));
+
+    if (elf_buf == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (elf_sz < KIRA_ELR_ELF64_EHDR_SIZE) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (elf_buf[0] != 0x7FU || elf_buf[1] != 'E' ||
+        elf_buf[2] != 'L'  || elf_buf[3] != 'F') {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (elf_buf[4] != KIRA_ELR_ELFCLASS64 ||
+        elf_buf[5] != KIRA_ELR_ELFDATA2LSB ||
+        elf_buf[6] != KIRA_ELR_EV_CURRENT) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    uint16_t e_type      = read_u16_le(elf_buf + 16U);
+    uint16_t e_machine   = read_u16_le(elf_buf + 18U);
+    uint32_t e_version   = read_u32_le(elf_buf + 20U);
+    uint64_t e_entry     = read_u64_le(elf_buf + 24U);
+    uint64_t e_phoff     = read_u64_le(elf_buf + 32U);
+    uint64_t e_shoff     = read_u64_le(elf_buf + 40U);
+    uint32_t e_flags     = read_u32_le(elf_buf + 48U);
+    uint16_t e_ehsize    = read_u16_le(elf_buf + 52U);
+    uint16_t e_phentsize = read_u16_le(elf_buf + 54U);
+    uint16_t e_phnum     = read_u16_le(elf_buf + 56U);
+    uint16_t e_shentsize = read_u16_le(elf_buf + 58U);
+    uint16_t e_shnum     = read_u16_le(elf_buf + 60U);
+    uint16_t e_shstrndx  = read_u16_le(elf_buf + 62U);
+
+    if (e_type != KIRA_ELR_ET_EXEC && e_type != KIRA_ELR_ET_DYN) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (e_version != KIRA_ELR_EV_CURRENT || e_ehsize != KIRA_ELR_ELF64_EHDR_SIZE) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    if (e_phnum > 0U) {
+        if (e_phnum == KIRA_ELR_PN_XNUM || e_phentsize != KIRA_ELR_ELF64_PHDR_SIZE) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        uint64_t table_bytes = (uint64_t)e_phnum * (uint64_t)e_phentsize;
+        if (e_phoff > UINT64_MAX - table_bytes) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (e_phoff > (uint64_t)elf_sz || table_bytes > (uint64_t)elf_sz - e_phoff) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+    }
+
+    if (e_shoff != 0ULL && e_shnum > 0U) {
+        if (e_shnum == KIRA_ELR_PN_XNUM || e_shentsize == 0U) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        uint64_t sh_bytes = (uint64_t)e_shnum * (uint64_t)e_shentsize;
+        if (e_shoff > UINT64_MAX - sh_bytes) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (e_shoff > (uint64_t)elf_sz || sh_bytes > (uint64_t)elf_sz - e_shoff) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+    }
+
+    out_ehdr->e_type      = e_type;
+    out_ehdr->e_machine   = e_machine;
+    out_ehdr->e_version   = e_version;
+    out_ehdr->e_entry     = e_entry;
+    out_ehdr->e_phoff     = e_phoff;
+    out_ehdr->e_shoff     = e_shoff;
+    out_ehdr->e_flags     = e_flags;
+    out_ehdr->e_ehsize    = e_ehsize;
+    out_ehdr->e_phentsize = e_phentsize;
+    out_ehdr->e_phnum     = e_phnum;
+    out_ehdr->e_shentsize = e_shentsize;
+    out_ehdr->e_shnum     = e_shnum;
+    out_ehdr->e_shstrndx  = e_shstrndx;
+    return KIRA_ELR_OK;
+}
+
+/*
  * Validate ELF64 little-endian header, program header table bounds,
- * segment size/offset/vaddr arithmetic, W^X/PT_GNU_STACK policy, and
- * PT_INTERP payload when present.
+ * segment size/offset/vaddr arithmetic, e_entry containment, W^X/PT_GNU_STACK
+ * policy, and PT_INTERP payload when present.
  *
  * Contract:
  *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable.
  *   ensures:    Returns KIRA_ELR_OK if elf_buf == NULL, elf_sz < 4, or magic
  *               is not 0x7F 'E' 'L' 'F'. Otherwise verifies ELF64/LSB/EV_CURRENT,
- *               e_ehsize == 64, e_phoff + e_phnum * 56 overflow and bounds in elf_sz,
+ *               ET_EXEC/ET_DYN, e_ehsize == 64, e_phoff + e_phnum * 56 bounds,
  *               p_offset + p_filesz and p_vaddr + p_memsz overflow for every
  *               program header, p_offset + p_filesz <= elf_sz when p_filesz > 0,
  *               PT_LOAD W^X and alignment invariants, non-executable PT_GNU_STACK,
- *               PT_PHDR invariants, and at most one valid PT_INTERP.
+ *               PT_PHDR invariants, at most one valid PT_INTERP, and e_entry
+ *               containment within a PT_LOAD segment when e_entry != 0.
  *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
  *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
@@ -240,42 +363,24 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
         elf_buf[2] != 'L'  || elf_buf[3] != 'F') {
         return KIRA_ELR_OK;
     }
-    if (elf_sz < KIRA_ELR_ELF64_EHDR_SIZE) {
-        return KIRA_ELR_ERR_MALFORMED;
-    }
-    if (elf_buf[4] != KIRA_ELR_ELFCLASS64 ||
-        elf_buf[5] != KIRA_ELR_ELFDATA2LSB ||
-        elf_buf[6] != KIRA_ELR_EV_CURRENT) {
-        return KIRA_ELR_ERR_MALFORMED;
-    }
 
-    uint16_t e_ehsize    = read_u16_le(elf_buf + 52U);
-    uint64_t e_phoff     = read_u64_le(elf_buf + 32U);
-    uint16_t e_phentsize = read_u16_le(elf_buf + 54U);
-    uint16_t e_phnum     = read_u16_le(elf_buf + 56U);
-
-    if (e_ehsize != KIRA_ELR_ELF64_EHDR_SIZE) {
-        return KIRA_ELR_ERR_MALFORMED;
+    kira_elr_ehdr_t ehdr;
+    int ehdr_rc = kira_elr_parse_ehdr(elf_buf, elf_sz, &ehdr);
+    if (ehdr_rc != KIRA_ELR_OK) {
+        return ehdr_rc;
     }
-    if (e_phnum == 0U) {
+    if (ehdr.e_phnum == 0U) {
         return KIRA_ELR_OK;
     }
-    if (e_phnum == KIRA_ELR_PN_XNUM || e_phentsize != KIRA_ELR_ELF64_PHDR_SIZE) {
-        return KIRA_ELR_ERR_MALFORMED;
-    }
 
-    uint64_t table_bytes = (uint64_t)e_phnum * (uint64_t)e_phentsize;
-    if (e_phoff > UINT64_MAX - table_bytes) {
-        return KIRA_ELR_ERR_OVERFLOW;
-    }
-    if (e_phoff > (uint64_t)elf_sz || table_bytes > (uint64_t)elf_sz - e_phoff) {
-        return KIRA_ELR_ERR_BOUNDS;
-    }
-
+    uint64_t table_bytes = (uint64_t)ehdr.e_phnum * (uint64_t)ehdr.e_phentsize;
     bool seen_interp = false;
-    for (uint16_t i = 0U; i < e_phnum; ++i) {
+    bool has_load = false;
+    bool entry_covered = (ehdr.e_entry == 0ULL);
+
+    for (uint16_t i = 0U; i < ehdr.e_phnum; ++i) {
         kira_elr_phdr_t ph;
-        parse_elf64_phdr_at(elf_buf + (size_t)e_phoff +
+        parse_elf64_phdr_at(elf_buf + (size_t)ehdr.e_phoff +
                             (size_t)i * KIRA_ELR_ELF64_PHDR_SIZE,
                             &ph);
 
@@ -293,6 +398,7 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
         }
 
         if (ph.p_type == KIRA_ELR_PT_LOAD) {
+            has_load = true;
             if ((ph.p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
                 (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
                 return KIRA_ELR_ERR_WX;
@@ -306,6 +412,11 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
                 (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
                 return KIRA_ELR_ERR_ALIGN;
+            }
+            if (!entry_covered &&
+                ehdr.e_entry >= ph.p_vaddr &&
+                ehdr.e_entry < ph.p_vaddr + ph.p_memsz) {
+                entry_covered = true;
             }
         } else if (ph.p_type == KIRA_ELR_PT_GNU_STACK) {
             if ((ph.p_flags & KIRA_ELR_PF_X) != 0U) {
@@ -329,11 +440,206 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             if (ph.p_filesz > ph.p_memsz || ph.p_filesz < table_bytes) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
+            if (ph.p_align != 0ULL && (ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
+            if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
+                (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
         } else if (ph.p_memsz > 0ULL && ph.p_filesz > ph.p_memsz) {
             return KIRA_ELR_ERR_MALFORMED;
         }
     }
 
+    if (has_load && !entry_covered) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Extract and validate the canonical absolute PT_INTERP interpreter path
+ * from elf_buf[0..elf_sz-1], if present.
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable;
+ *               out_path == NULL || out_path[0..out_cap-1] is writable;
+ *               out_has_interp == NULL || out_has_interp is writable.
+ *   ensures:    On KIRA_ELR_OK, *out_has_interp is true iff a single valid
+ *               PT_INTERP exists (and its NUL-terminated canonical path is
+ *               copied into out_path[0..out_cap-1]); if no PT_INTERP exists,
+ *               *out_has_interp is false and out_path[0] = '\0' when out_cap > 0.
+ *   terminates: Always terminates in O(e_phnum + interp_len) time.
+ *   effects:    Mutates *out_has_interp and out_path[0..out_cap-1] only.
+ */
+int kira_elr_extract_interp(const uint8_t *elf_buf,
+                            size_t elf_sz,
+                            char *out_path,
+                            size_t out_cap,
+                            bool *out_has_interp) {
+    if (out_has_interp == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    *out_has_interp = false;
+    if (out_path != NULL && out_cap > 0U) {
+        out_path[0] = '\0';
+    }
+    if (elf_buf == NULL || (out_path == NULL && out_cap > 0U)) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+
+    kira_elr_ehdr_t ehdr;
+    int ehdr_rc = kira_elr_parse_ehdr(elf_buf, elf_sz, &ehdr);
+    if (ehdr_rc != KIRA_ELR_OK) {
+        return ehdr_rc;
+    }
+    if (ehdr.e_phnum == 0U) {
+        return KIRA_ELR_OK;
+    }
+
+    bool seen_interp = false;
+    uint64_t interp_off = 0ULL;
+    size_t interp_len = 0U;
+
+    for (uint16_t i = 0U; i < ehdr.e_phnum; ++i) {
+        kira_elr_phdr_t ph;
+        parse_elf64_phdr_at(elf_buf + (size_t)ehdr.e_phoff +
+                            (size_t)i * KIRA_ELR_ELF64_PHDR_SIZE,
+                            &ph);
+        if (ph.p_type != KIRA_ELR_PT_INTERP) {
+            continue;
+        }
+        if (seen_interp) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (ph.p_offset > UINT64_MAX - ph.p_filesz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
+            ph.p_filesz > ph.p_memsz) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (ph.p_offset > (uint64_t)elf_sz ||
+            ph.p_filesz > (uint64_t)elf_sz - ph.p_offset) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+        int str_rc = validate_pt_interp_string(elf_buf + (size_t)ph.p_offset,
+                                               (size_t)ph.p_filesz);
+        if (str_rc != KIRA_ELR_OK) {
+            return str_rc;
+        }
+        seen_interp = true;
+        interp_off = ph.p_offset;
+        interp_len = (size_t)ph.p_filesz;
+    }
+
+    if (!seen_interp) {
+        return KIRA_ELR_OK;
+    }
+
+    const uint8_t *src = elf_buf + (size_t)interp_off;
+    const uint8_t *nul = (const uint8_t *)memchr(src, '\0', interp_len);
+    if (nul == NULL) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    size_t str_len = (size_t)(nul - src);
+    if (out_path == NULL || out_cap <= str_len) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+
+    memcpy(out_path, src, str_len);
+    out_path[str_len] = '\0';
+    *out_has_interp = true;
+    return KIRA_ELR_OK;
+}
+
+/*
+ * Compute an aligned, overflow-safe PIE/ASLR load base for ET_DYN (or 0 for
+ * ET_EXEC) within [aslr_min, aslr_max) for an image of size total_span.
+ *
+ * Contract:
+ *   requires:   out_base != NULL is writable.
+ *   ensures:    On KIRA_ELR_OK: for ET_EXEC sets *out_base = 0; for ET_DYN sets
+ *               *out_base aligned to eff_align (default 4096, power-of-two >= 4096)
+ *               such that aligned_min <= *out_base and
+ *               *out_base + aligned_span <= aligned_max <= KIRA_ELR_USER_ADDR_MAX.
+ *               On error, *out_base = 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_base; may read /dev/urandom when enable_aslr is true.
+ */
+int kira_elr_compute_pie_base(uint16_t e_type,
+                              uint64_t total_span,
+                              uint64_t align,
+                              uint64_t aslr_min,
+                              uint64_t aslr_max,
+                              bool enable_aslr,
+                              uint64_t *out_base) {
+    if (out_base == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    *out_base = 0ULL;
+
+    if (e_type == KIRA_ELR_ET_EXEC) {
+        return KIRA_ELR_OK;
+    }
+    if (e_type != KIRA_ELR_ET_DYN) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (total_span == 0ULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+
+    uint64_t eff_align = (align == 0ULL) ? KIRA_ELR_PAGE_SIZE : align;
+    if (eff_align < KIRA_ELR_PAGE_SIZE ||
+        (eff_align & (eff_align - 1ULL)) != 0ULL) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
+
+    uint64_t eff_min = (aslr_min == 0ULL) ? KIRA_ELR_ASLR_MIN_DEFAULT : aslr_min;
+    uint64_t eff_max = (aslr_max == 0ULL) ? KIRA_ELR_ASLR_MAX_DEFAULT : aslr_max;
+    if (eff_max > KIRA_ELR_USER_ADDR_MAX || eff_min >= eff_max) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+
+    uint64_t align_mask = eff_align - 1ULL;
+    if (eff_min > UINT64_MAX - align_mask ||
+        total_span > UINT64_MAX - align_mask) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+
+    uint64_t aligned_min = (eff_min + align_mask) & ~align_mask;
+    uint64_t aligned_max = eff_max & ~align_mask;
+    uint64_t aligned_span = (total_span + align_mask) & ~align_mask;
+
+    if (aligned_min >= aligned_max || aligned_span > aligned_max - aligned_min) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+
+    uint64_t max_base = aligned_max - aligned_span;
+    uint64_t slots = ((max_base - aligned_min) / eff_align) + 1ULL;
+
+    if (!enable_aslr || slots <= 1ULL) {
+        *out_base = aligned_min;
+        return KIRA_ELR_OK;
+    }
+
+    uint64_t r = 0ULL;
+    uint8_t rbytes[8];
+    if (fill_os_random(rbytes, sizeof(rbytes))) {
+        r = read_u64_le(rbytes);
+    } else {
+        uint64_t seed = aligned_min ^ aligned_max ^ aligned_span ^
+                        (uint64_t)(uintptr_t)out_base ^ 0x4B49524141534C52ULL;
+        r = splitmix64_next(&seed);
+    }
+
+    uint64_t slot = r % slots;
+    if (slot > (UINT64_MAX - aligned_min) / eff_align) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    *out_base = aligned_min + slot * eff_align;
     return KIRA_ELR_OK;
 }
 
@@ -629,8 +935,8 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
  * Contract:
  *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
  *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable.
- *   ensures:    Verifies mem_base_vaddr + mem_sz, optional ELF64 headers,
- *               segment map_vaddr + map_size alignment and overflow/bounds,
+ *   ensures:    Verifies W^X enforcement, mem_base_vaddr + mem_sz, optional ELF64
+ *               headers, segment map_vaddr + map_size alignment and overflow/bounds,
  *               raw_file_offset + copy_bytes bounds, and non-overlap before
  *               mutating mem_buf. Returns KIRA_ELR_OK iff mapped pages are
  *               zeroed, file bytes copied, and BSS zeroed; on error mem_buf is untouched.
@@ -651,6 +957,9 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
     if (plan->count > KIRA_ELR_MAX_SEGMENTS) {
         return KIRA_ELR_ERR_TOO_MANY;
     }
+    if (plan->has_wx_segment) {
+        return KIRA_ELR_ERR_WX;
+    }
     if (mem_base_vaddr > UINT64_MAX - (uint64_t)mem_sz) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
@@ -664,9 +973,13 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
         }
     }
 
-    /* Validate all bounds, sub-ranges, and overlaps before mutating mem_buf */
+    /* Validate all W^X, bounds, sub-ranges, and overlaps before mutating mem_buf */
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if ((seg->prot_flags & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
+            (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
+            return KIRA_ELR_ERR_WX;
+        }
         if (seg->map_size == 0ULL) {
             return KIRA_ELR_ERR_MALFORMED;
         }
@@ -780,14 +1093,98 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
 }
 
 /*
+ * Construct a standard Linux x86_64 auxiliary vector from validated Ehdr and
+ * PT_LOAD mapping plan.
+ *
+ * Contract:
+ *   requires:   ehdr != NULL and plan != NULL are readable; out_auxv != NULL
+ *               has capacity for auxv_cap entries; out_count != NULL is writable.
+ *   ensures:    On KIRA_ELR_OK, writes standard auxv entries (AT_PHDR, AT_PHENT,
+ *               AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_CLKTCK,
+ *               AT_SECURE, AT_RANDOM=0, AT_EXECFN=0, AT_NULL=0) into out_auxv
+ *               and stores entry count in *out_count. On error, *out_count = 0.
+ *   terminates: Always terminates in O(plan->count) time.
+ *   effects:    Mutates out_auxv[0..auxv_cap-1] and *out_count only.
+ */
+int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
+                                const kira_elr_plan_t *plan,
+                                uint64_t interp_base,
+                                bool is_secure,
+                                kira_elr_auxv_t *out_auxv,
+                                size_t auxv_cap,
+                                size_t *out_count) {
+    if (out_count == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    *out_count = 0U;
+
+    if (ehdr == NULL || plan == NULL || out_auxv == NULL) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (auxv_cap < 12U) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
+    if (plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    uint64_t at_entry = ehdr->e_entry;
+    if (ehdr->e_type == KIRA_ELR_ET_DYN) {
+        if (plan->pie_base > UINT64_MAX - ehdr->e_entry) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        at_entry = plan->pie_base + ehdr->e_entry;
+    }
+
+    uint64_t at_phdr = 0ULL;
+    bool phdr_found = false;
+    for (size_t i = 0U; i < plan->count; ++i) {
+        const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if (ehdr->e_phoff >= seg->file_offset &&
+            ehdr->e_phoff - seg->file_offset < seg->map_size) {
+            uint64_t delta = ehdr->e_phoff - seg->file_offset;
+            if (seg->map_vaddr > UINT64_MAX - delta) {
+                return KIRA_ELR_ERR_OVERFLOW;
+            }
+            at_phdr = seg->map_vaddr + delta;
+            phdr_found = true;
+            break;
+        }
+    }
+    if (!phdr_found) {
+        if (plan->pie_base > UINT64_MAX - ehdr->e_phoff) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        at_phdr = plan->pie_base + ehdr->e_phoff;
+    }
+
+    size_t idx = 0U;
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_PHDR,   at_phdr };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_PHENT,  (uint64_t)ehdr->e_phentsize };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_PHNUM,  (uint64_t)ehdr->e_phnum };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_PAGESZ, KIRA_ELR_PAGE_SIZE };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_BASE,   interp_base };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_FLAGS,  0ULL };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_ENTRY,  at_entry };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_CLKTCK, KIRA_ELR_DEFAULT_CLKTCK };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_SECURE, is_secure ? 1ULL : 0ULL };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_RANDOM, 0ULL };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_EXECFN, 0ULL };
+    out_auxv[idx++] = (kira_elr_auxv_t){ KIRA_ELR_AT_NULL,   0ULL };
+
+    *out_count = idx;
+    return KIRA_ELR_OK;
+}
+
+/*
  * Populate a downward-growing initial process stack (argc, argv, envp, auxv).
  *
  * Contract:
  *   requires:   stack_buf != NULL implies stack_buf[0..stack_sz-1] is writable;
  *               argv, envp, and auxv[0..auxv_count-1] are readable when non-NULL.
  *   ensures:    On KIRA_ELR_OK, writes 16-byte-aligned SP to *out_sp and lays out
- *               strings, pointer tables, optional AT_RANDOM payload, and AT_NULL
- *               strictly within [stack_top_vaddr - stack_sz, stack_top_vaddr);
+ *               strings, pointer tables, optional AT_RANDOM/AT_EXECFN payloads,
+ *               and AT_NULL strictly within [stack_top_vaddr - stack_sz, stack_top_vaddr);
  *               returns KIRA_ELR_ERR_* on invalid args, limits, or overflow.
  *   terminates: Always terminates in O(argc + envc + auxv_count) time.
  *   effects:    Writes stack_buf and *out_sp; may read OS CSPRNG for AT_RANDOM.
@@ -970,6 +1367,8 @@ int kira_elr_build_stack(uint8_t *stack_buf,
         uint64_t a_val = auxv[i].a_val;
         if (a_type == KIRA_ELR_AT_RANDOM && a_val == 0ULL) {
             a_val = auto_random_vaddr;
+        } else if (a_type == KIRA_ELR_AT_EXECFN && a_val == 0ULL && argc > 0U) {
+            a_val = argv_vaddrs[0];
         }
         write_u64_le(w, a_type);
         w += 8U;
@@ -1196,6 +1595,83 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
 }
 
 /*
+ * Enforce per-segment W^X memory protections (PROT_READ/WRITE/EXEC) on an
+ * mmap-backed execution arena via mprotect().
+ *
+ * Contract:
+ *   requires:   arena != NULL and plan != NULL are readable; arena->base != NULL.
+ *   ensures:    Rejects any W|X segment with KIRA_ELR_ERR_WX and any out-of-bounds
+ *               or misaligned segment with KIRA_ELR_ERR_BOUNDS / KIRA_ELR_ERR_ALIGN.
+ *               When arena->mapped_len > 0 on POSIX, applies mprotect() per segment.
+ *   terminates: Always terminates in O(plan->count) time.
+ *   effects:    Updates virtual memory page protections on arena->base when mmap-backed.
+ */
+int kira_elr_protect_arena(const kira_elr_arena_t *arena,
+                           const kira_elr_plan_t *plan) {
+    if (arena == NULL || plan == NULL || arena->base == NULL ||
+        arena->arena_size == 0U || !arena->wx_enforced) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if (plan->has_wx_segment) {
+        return KIRA_ELR_ERR_WX;
+    }
+    if (arena->base_vaddr > UINT64_MAX - (uint64_t)arena->arena_size ||
+        arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+
+    for (size_t i = 0U; i < plan->count; ++i) {
+        const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if ((seg->prot_flags & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
+            (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
+            return KIRA_ELR_ERR_WX;
+        }
+        if (seg->map_size == 0ULL ||
+            (seg->map_vaddr & KIRA_ELR_PAGE_MASK) != 0ULL ||
+            (seg->map_size & KIRA_ELR_PAGE_MASK) != 0ULL) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
+        if (seg->map_vaddr > UINT64_MAX - seg->map_size) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        uint64_t seg_end = seg->map_vaddr + seg->map_size;
+        if (seg->map_vaddr < arena->base_vaddr || seg_end > arena->end_vaddr) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+        if (seg->map_size > (uint64_t)SIZE_MAX) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    if (arena->mapped_len > 0U) {
+        for (size_t i = 0U; i < plan->count; ++i) {
+            const kira_elr_seg_map_t *seg = &plan->segments[i];
+            size_t map_off = (size_t)(seg->map_vaddr - arena->base_vaddr);
+            int os_prot = PROT_NONE;
+            if ((seg->prot_flags & KIRA_ELR_PROT_READ) != 0U) {
+                os_prot |= PROT_READ;
+            }
+            if ((seg->prot_flags & KIRA_ELR_PROT_WRITE) != 0U) {
+                os_prot |= PROT_WRITE;
+            }
+            if ((seg->prot_flags & KIRA_ELR_PROT_EXEC) != 0U) {
+                os_prot |= PROT_EXEC;
+            }
+            if (mprotect(arena->base + map_off, (size_t)seg->map_size, os_prot) != 0) {
+                return KIRA_ELR_ERR_ARGS;
+            }
+        }
+    }
+#endif
+
+    return KIRA_ELR_OK;
+}
+
+/*
  * Release an execution arena mapped by kira_elr_map_elf_arena().
  *
  * Contract:
@@ -1224,16 +1700,19 @@ void kira_elr_unmap_arena(kira_elr_arena_t *arena) {
  * Populate a minimal little-endian ELF64 header and phdr table for selftests.
  *
  * Contract:
- *   requires:   buf[0..KIRA_ELR_ELF64_EHDR_SIZE + phnum * 56 - 1] is writable
- *               and phdrs[0..phnum-1] is readable.
+ *   requires:   buf != NULL and buf[0..KIRA_ELR_ELF64_EHDR_SIZE + phnum * 56 - 1]
+ *               is writable; phdrs != NULL and phdrs[0..phnum-1] is readable.
  *   ensures:    Writes a valid ELF64/LSB header at buf[0..63] and phnum
- *               little-endian Elf64_Phdr entries starting at offset 64.
+ *               little-endian Elf64_Phdr entries starting at offset 64; no-op on NULL.
  *   terminates: Always terminates in O(phnum) time.
  *   effects:    Mutates buf only.
  */
 static void selftest_write_elf64_image(uint8_t *buf,
                                        const kira_elr_phdr_t *phdrs,
                                        uint16_t phnum) {
+    if (buf == NULL || (phnum > 0U && phdrs == NULL)) {
+        return;
+    }
     memset(buf, 0, KIRA_ELR_ELF64_EHDR_SIZE + (size_t)phnum * KIRA_ELR_ELF64_PHDR_SIZE);
     buf[0] = 0x7FU;
     buf[1] = 'E';
@@ -1274,12 +1753,13 @@ static void selftest_write_elf64_image(uint8_t *buf,
 }
 
 /*
- * Run self-tests covering W^X, PT_GNU_STACK, PT_INTERP, AT_RANDOM stack-build,
+ * Run self-tests covering Ehdr parsing, W^X, PT_GNU_STACK, PT_INTERP extraction,
+ * ASLR/PIE base calculation, auxv/AT_RANDOM/AT_EXECFN stack-build, mprotect,
  * and 2 MiB MADV_HUGEPAGE execution-arena mapping (>4 MiB span, no cap).
  *
  * Contract:
  *   requires:   None.
- *   ensures:    Returns 0 iff all W^X, PT_INTERP, ELF64 header, stack/AT_RANDOM,
+ *   ensures:    Returns 0 iff all ELF64 loader, ASLR, auxv/stack, W^X, PT_INTERP,
  *               and 2 MiB MADV_HUGEPAGE arena tests pass; otherwise returns a
  *               negative step index.
  *   terminates: Always terminates in O(1) time.
@@ -1314,7 +1794,7 @@ int kira_elf_wx_selftest(void) {
     if (kira_elr_validate_wx_phdrs(valid, KIRA_ELR_MAX_PHNUM + 1U) != KIRA_ELR_ERR_TOO_MANY) return -8;
     if (kira_elr_validate_wx_phdrs(&valid[2], 1U) != KIRA_ELR_ERR_NO_LOAD) return -9;
 
-    /* Real ELF64 image + PT_INTERP + 2 MiB MADV_HUGEPAGE arena test */
+    /* Real ELF64 image + Ehdr + PT_INTERP + ASLR + 2 MiB MADV_HUGEPAGE arena test */
     uint8_t elf_img[1024];
     memset(elf_img, 0, sizeof(elf_img));
     static const char interp_ok[] = "/lib64/ld-linux-x86-64.so.2";
@@ -1327,8 +1807,40 @@ int kira_elf_wx_selftest(void) {
           0ULL, 0ULL, 16ULL }
     };
     selftest_write_elf64_image(elf_img, img_phdrs, 3U);
+    write_u64_le(elf_img + 24U, 0x280ULL); /* e_entry inside PT_LOAD */
     memcpy(elf_img + 0x200U, interp_ok, sizeof(interp_ok));
     elf_img[0x280U] = 0xC3U; /* ret */
+
+    kira_elr_ehdr_t ehdr;
+    if (kira_elr_parse_ehdr(elf_img, sizeof(elf_img), &ehdr) != KIRA_ELR_OK) {
+        return -25;
+    }
+    if (ehdr.e_type != KIRA_ELR_ET_DYN || ehdr.e_entry != 0x280ULL || ehdr.e_phnum != 3U) {
+        return -26;
+    }
+
+    char interp_buf[128];
+    bool has_interp = false;
+    if (kira_elr_extract_interp(elf_img, sizeof(elf_img), interp_buf,
+                                sizeof(interp_buf), &has_interp) != KIRA_ELR_OK ||
+        !has_interp || strcmp(interp_buf, interp_ok) != 0) {
+        return -27;
+    }
+
+    uint64_t exec_base = 123ULL;
+    uint64_t pie_base = 0ULL;
+    if (kira_elr_compute_pie_base(KIRA_ELR_ET_EXEC, 0x10000ULL, KIRA_ELR_PAGE_SIZE,
+                                  0ULL, 0ULL, true, &exec_base) != KIRA_ELR_OK ||
+        exec_base != 0ULL) {
+        return -28;
+    }
+    if (kira_elr_compute_pie_base(KIRA_ELR_ET_DYN, 0x601000ULL, KIRA_HUGEPAGE_SIZE,
+                                  0ULL, 0ULL, true, &pie_base) != KIRA_ELR_OK ||
+        pie_base < KIRA_ELR_ASLR_MIN_DEFAULT ||
+        (pie_base & (KIRA_HUGEPAGE_SIZE - 1ULL)) != 0ULL ||
+        pie_base + 0x601000ULL > KIRA_ELR_ASLR_MAX_DEFAULT) {
+        return -29;
+    }
 
     kira_elr_arena_t arena;
     kira_elr_plan_t plan;
@@ -1346,6 +1858,10 @@ int kira_elf_wx_selftest(void) {
         (((uintptr_t)arena.base) & (KIRA_HUGEPAGE_SIZE - 1U)) != 0U) {
         kira_elr_unmap_arena(&arena);
         return -12;
+    }
+    if (kira_elr_protect_arena(&arena, &plan) != KIRA_ELR_OK) {
+        kira_elr_unmap_arena(&arena);
+        return -30;
     }
     kira_elr_unmap_arena(&arena);
     if (arena.base != NULL || arena.arena_size != 0U) {
@@ -1392,19 +1908,21 @@ int kira_elf_wx_selftest(void) {
         return -18;
     }
 
-    /* AT_RANDOM + 16-byte aligned stack-build selftest */
+    /* Default auxv + AT_RANDOM + AT_EXECFN + 16-byte aligned stack-build selftest */
     uint8_t stack_buf[4096];
     const char *argv_test[] = { "/bin/kira", "--verify", NULL };
     const char *envp_test[] = { "KIRA=1", NULL };
-    const kira_elr_auxv_t auxv_test[] = {
-        { KIRA_ELR_AT_PAGESZ, KIRA_ELR_PAGE_SIZE },
-        { KIRA_ELR_AT_RANDOM, 0ULL },
-        { KIRA_ELR_AT_NULL, 0ULL }
-    };
+    kira_elr_auxv_t auxv_def[16];
+    size_t auxv_def_cnt = 0U;
+    if (kira_elr_build_default_auxv(&ehdr, &plan, 0x7F000000ULL, false,
+                                    auxv_def, 16U, &auxv_def_cnt) != KIRA_ELR_OK ||
+        auxv_def_cnt != 12U) {
+        return -31;
+    }
     uint64_t sp = 0ULL;
     const uint64_t stack_top = 0x7FFFFFFFE000ULL;
     if (kira_elr_build_stack(stack_buf, sizeof(stack_buf), stack_top,
-                             argv_test, envp_test, auxv_test, 3U, &sp) != KIRA_ELR_OK) {
+                             argv_test, envp_test, auxv_def, auxv_def_cnt, &sp) != KIRA_ELR_OK) {
         return -19;
     }
     if ((sp & (KIRA_ELR_STACK_ALIGN - 1ULL)) != 0ULL) {
@@ -1414,8 +1932,8 @@ int kira_elf_wx_selftest(void) {
     if (read_u64_le(stack_buf + sp_off) != 2ULL) {
         return -21;
     }
-    /* Verify AT_RANDOM was populated with a non-zero in-bounds vaddr */
-    size_t rand_entry_off = sp_off + (1U + 2U + 1U + 1U + 1U + 2U) * 8U;
+    /* Verify AT_RANDOM (index 9 in auxv_def) and AT_EXECFN (index 10 in auxv_def) */
+    size_t rand_entry_off = sp_off + (1U + 2U + 1U + 1U + 1U + 9U * 2U) * 8U;
     if (read_u64_le(stack_buf + rand_entry_off) != KIRA_ELR_AT_RANDOM) {
         return -22;
     }
@@ -1423,6 +1941,11 @@ int kira_elf_wx_selftest(void) {
     if (rand_vaddr < (stack_top - sizeof(stack_buf)) ||
         rand_vaddr + KIRA_ELR_RANDOM_SIZE > stack_top) {
         return -23;
+    }
+    size_t execfn_entry_off = sp_off + (1U + 2U + 1U + 1U + 1U + 10U * 2U) * 8U;
+    if (read_u64_le(stack_buf + execfn_entry_off) != KIRA_ELR_AT_EXECFN ||
+        read_u64_le(stack_buf + execfn_entry_off + 8U) == 0ULL) {
+        return -32;
     }
 
     /* 0-float INT8 anomaly guard selftest */

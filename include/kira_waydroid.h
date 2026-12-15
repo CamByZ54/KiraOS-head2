@@ -650,4 +650,191 @@ int kira_w47_gpufence_signal(kira_w47_gpufence_timeline_t *tl,
 
 int kira_w47_waydroid_gpufence_selftest(void);
 
+
+/* -------------------------------------------------------------------------
+ * Hardened Container Mount/Rootfs Isolation, SurfaceFlinger IPC & ART Bridge
+ * ------------------------------------------------------------------------- */
+
+#define KIRA_WAYDROID_APK_UNCOMPRESSED_MAX (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define KIRA_WAYDROID_MAX_MOUNTS           8U
+
+#define KIRA_WD_MNT_RDONLY   (1U << 0)
+#define KIRA_WD_MNT_NOSUID   (1U << 1)
+#define KIRA_WD_MNT_NODEV    (1U << 2)
+#define KIRA_WD_MNT_NOEXEC   (1U << 3)
+#define KIRA_WD_MNT_PRIVATE  (1U << 4)
+#define KIRA_WD_MNT_SHARED   (1U << 5)
+#define KIRA_WD_MNT_BIND     (1U << 6)
+
+typedef struct {
+    char     source[KIRA_WAYDROID_PATH_MAX];
+    char     target[KIRA_WAYDROID_PATH_MAX];
+    uint32_t flags;
+    bool     read_only;
+} kira_waydroid_mount_entry_t;
+
+typedef struct {
+    char                       rootfs_path[KIRA_WAYDROID_PATH_MAX];
+    char                       data_path[KIRA_WAYDROID_PATH_MAX];
+    bool                       use_pivot_root;
+    bool                       mount_ns_private;
+    bool                       user_ns_unprivileged;
+    uint32_t                   uid_map_host;
+    uint32_t                   gid_map_host;
+    kira_waydroid_mount_entry_t mounts[KIRA_WAYDROID_MAX_MOUNTS];
+    size_t                     mount_count;
+} kira_waydroid_container_isolation_t;
+
+typedef struct {
+    char     wl_socket_path[KIRA_WAYDROID_PATH_MAX];
+    char     binder_node[KIRA_WAYDROID_PATH_MAX];
+    char     ashmem_path[KIRA_WAYDROID_PATH_MAX];
+    uint32_t session_uid;
+    uint32_t width;
+    uint32_t height;
+    uint32_t target_fps;
+    bool     memfd_enforced;
+    bool     explicit_dmabuf_sync;
+    bool     multi_windows;
+} kira_waydroid_surfaceflinger_ipc_t;
+
+typedef struct {
+    char            pkg[KIRA_WAYDROID_PKG_MAX];
+    char            apk_path[KIRA_WAYDROID_PATH_MAX];
+    char            apk_abi[32];
+    char            compiler_filter[32];
+    char            rootfs_path[KIRA_WAYDROID_PATH_MAX];
+    uint32_t        page_size;
+    int             has_ndk_translation;
+    uint64_t        cap_mask;
+    bool            no_new_privs;
+    uint32_t        session_uid;
+    uint32_t        session_gid;
+    kira_huge_buf_t staging_arena;
+    size_t          staging_capacity;
+    size_t          staging_used;
+} kira_waydroid_art_bridge_t;
+
+/*
+ * Validates container rootfs and bind-mount isolation policy.
+ * requires:   iso != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff rootfs, user/mount namespaces, and
+ *             all mount entries satisfy confinement and flag invariants.
+ * terminates: O(iso->mount_count)
+ * effects:    lstat() on iso->rootfs_path when verify_fs is true.
+ */
+kira_waydroid_err_t kira_waydroid_validate_mount_isolation(
+    const kira_waydroid_container_isolation_t *iso,
+    bool verify_fs);
+
+/*
+ * Validates Binder, Ashmem-prohibition/memfd, and SurfaceFlinger Wayland IPC.
+ * requires:   sf != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff binder_node, memfd, SurfaceFlinger
+ *             geometry/fps, and optional Wayland socket ownership are valid.
+ * terminates: O(PATH_MAX)
+ * effects:    lstat() on sf->wl_socket_path when verify_socket is true.
+ */
+kira_waydroid_err_t kira_waydroid_validate_surfaceflinger_ipc(
+    const kira_waydroid_surfaceflinger_ipc_t *sf,
+    bool verify_socket);
+
+/*
+ * Initializes an ART execution bridge with a >= 2 MiB MADV_HUGEPAGE arena
+ * (no 4 MiB cap).
+ * requires:   bridge != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK with valid >= 2 MiB staging_arena.
+ * terminates: O(1) syscall
+ * effects:    allocates hugepage/heap arena; writes *bridge.
+ */
+kira_waydroid_err_t kira_waydroid_art_bridge_init(
+    kira_waydroid_art_bridge_t *bridge,
+    size_t arena_bytes);
+
+/*
+ * Releases the ART execution bridge staging arena and zeroes *bridge.
+ * requires:   bridge may be NULL or initialized.
+ * ensures:    staging_arena freed and *bridge zeroed.
+ * terminates: O(1) syscall
+ * effects:    munmap/free on staging_arena; writes *bridge.
+ */
+void kira_waydroid_art_bridge_free(kira_waydroid_art_bridge_t *bridge);
+
+/*
+ * Validates the ART execution bridge + SurfaceFlinger IPC and formats a safe
+ * execution command.
+ * requires:   bridge != NULL, sf != NULL, out_exec_cmd != NULL, out_cap > 0.
+ * ensures:    returns KIRA_WAYDROID_OK and writes validated command iff all
+ *             ART, ABI/NDK, capability, 16 KiB, and IPC checks pass.
+ * terminates: O(PATH_MAX)
+ * effects:    writes out_exec_cmd.
+ */
+kira_waydroid_err_t kira_waydroid_art_bridge_prepare(
+    const kira_waydroid_art_bridge_t *bridge,
+    const kira_waydroid_surfaceflinger_ipc_t *sf,
+    char *out_exec_cmd,
+    size_t out_cap);
+
+/*
+ * Pre-flight validates an APK and stages it into a >= 2 MiB MADV_HUGEPAGE
+ * arena (no 4 MiB cap).
+ * requires:   apk_path != NULL, arena != NULL, out_staged_bytes != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff APK passes validation and is staged
+ *             into *arena with *out_staged_bytes == file_size.
+ * terminates: O(file_size)
+ * effects:    opens/reads apk_path; allocates *arena; writes *out_staged_bytes.
+ */
+kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
+    const char *apk_path,
+    kira_huge_buf_t *arena,
+    size_t *out_staged_bytes);
+
+/* -------------------------------------------------------------------------
+ * 0-Float INT8 LSM / Syscall Anomaly Guard Scoring
+ * ------------------------------------------------------------------------- */
+
+typedef enum {
+    KIRA_WD_ANOMALY_ALLOW = 0,
+    KIRA_WD_ANOMALY_AUDIT = 1,
+    KIRA_WD_ANOMALY_DENY  = 2
+} kira_wd_anomaly_action_t;
+
+typedef struct {
+    int8_t path_traversal_risk;
+    int8_t cap_priv_risk;
+    int8_t ipc_ashmem_risk;
+    int8_t mount_escape_risk;
+    int8_t syscall_burst_z;
+    int8_t zip_ratio_risk;
+} kira_wd_lsm_features_t;
+
+typedef struct {
+    int32_t                  raw_logit;
+    uint8_t                  risk_score;
+    kira_wd_anomaly_action_t action;
+} kira_wd_lsm_verdict_t;
+
+/*
+ * Computes a 0-float INT8 quantized LSM/syscall anomaly risk score.
+ * requires:   feat != NULL, out != NULL.
+ * ensures:    writes clamped risk_score in [0, 100] and ALLOW/AUDIT/DENY action.
+ * terminates: O(1)
+ * effects:    writes *out.
+ */
+int kira_wd_lsm_score_int8(const kira_wd_lsm_features_t *feat,
+                           kira_wd_lsm_verdict_t *out);
+
+/*
+ * Evaluates a Waydroid launch plan and optional APK check with the 0-float INT8
+ * LSM anomaly guard.
+ * requires:   plan != NULL, out != NULL; apk may be NULL.
+ * ensures:    extracts quantized risk features and populates *out verdict.
+ * terminates: O(PATH_MAX)
+ * effects:    writes *out.
+ */
+int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
+                            const kira_waydroid_apk_check_t *apk,
+                            int8_t syscall_burst_z,
+                            kira_wd_lsm_verdict_t *out);
+
 #endif /* KIRA_WAYDROID_H */

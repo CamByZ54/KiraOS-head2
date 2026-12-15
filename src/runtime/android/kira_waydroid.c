@@ -448,17 +448,36 @@ static bool wd_zip_entry_is_safe(const uint8_t *name, size_t name_len) {
         if (c < 0x20U || c == 0x7FU || c == '\\') {
             return false;
         }
+        /* Reject URL-encoded traversal sequences (%2e%2e) */
+        if (c == '%' && i + 5U < name_len &&
+            name[i + 1U] == '2' &&
+            (name[i + 2U] == 'e' || name[i + 2U] == 'E') &&
+            name[i + 3U] == '%' &&
+            name[i + 4U] == '2' &&
+            (name[i + 5U] == 'e' || name[i + 5U] == 'E')) {
+            return false;
+        }
         if (c == '/') {
             size_t seg_len = i - seg_start;
+            /* Reject empty segments ('//'), '.', and '..' */
+            if (seg_len == 0U) {
+                return false;
+            }
+            if (seg_len == 1U && name[seg_start] == '.') {
+                return false;
+            }
             if (seg_len == 2U && name[seg_start] == '.' && name[seg_start + 1U] == '.') {
                 return false;
             }
             seg_start = i + 1U;
         }
     }
-    /* Check final path component for ".." */
+    /* Check final path component for '.' or '..' */
     {
         size_t seg_len = name_len - seg_start;
+        if (seg_len == 1U && name[seg_start] == '.') {
+            return false;
+        }
         if (seg_len == 2U && name[seg_start] == '.' && name[seg_start + 1U] == '.') {
             return false;
         }
@@ -1403,12 +1422,18 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
         goto cleanup;
     }
 
-    /* Walk Central Directory entries (PK\x01\x02) */
+    /* Walk Central Directory entries (PK\x01\x02) with overflow & zip-bomb guards */
     {
         size_t pos = 0U;
+        uint64_t total_uncompressed = 0ULL;
+        uint32_t manifest_count = 0U;
+
         for (uint16_t idx = 0U; idx < entries_total; idx++) {
             const uint8_t *hdr;
             uint16_t ver_made_by;
+            uint16_t comp_method;
+            uint32_t comp_size;
+            uint32_t uncomp_size;
             uint16_t name_len;
             uint16_t extra_len;
             uint16_t comment_len;
@@ -1429,6 +1454,9 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
             }
 
             ver_made_by = wd_read_le16(hdr + 4U);
+            comp_method = wd_read_le16(hdr + 10U);
+            comp_size = wd_read_le32(hdr + 20U);
+            uncomp_size = wd_read_le32(hdr + 24U);
             name_len = wd_read_le16(hdr + 28U);
             extra_len = wd_read_le16(hdr + 30U);
             comment_len = wd_read_le16(hdr + 32U);
@@ -1436,10 +1464,35 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
             lh_offset = wd_read_le32(hdr + 42U);
 
             if (name_len == 0U || lh_offset >= cd_offset ||
-                (cd_offset - lh_offset) < 30U) {
+                (cd_offset - lh_offset) < 30U ||
+                (uint64_t)(cd_offset - lh_offset) < 30ULL + (uint64_t)name_len) {
                 res = KIRA_WAYDROID_ERR_BAD_APK;
                 goto cleanup;
             }
+
+            /* Reject ZIP64 sentinels in 32-bit Central Directory and check zip-bomb ratios */
+            if (comp_size == 0xFFFFFFFFU || uncomp_size == 0xFFFFFFFFU ||
+                lh_offset == 0xFFFFFFFFU) {
+                res = KIRA_WAYDROID_ERR_BAD_APK;
+                goto cleanup;
+            }
+            if (comp_method != 0U && comp_size == 0U && uncomp_size > 0U) {
+                res = KIRA_WAYDROID_ERR_BAD_APK;
+                goto cleanup;
+            }
+            if (uncomp_size > (1024U * 1024U)) {
+                uint64_t denom = (comp_size > 0U) ? (uint64_t)comp_size : 1ULL;
+                if ((uint64_t)uncomp_size / denom > 100ULL) {
+                    res = KIRA_WAYDROID_ERR_BAD_APK;
+                    goto cleanup;
+                }
+            }
+            if ((uint64_t)uncomp_size >
+                KIRA_WAYDROID_APK_UNCOMPRESSED_MAX - total_uncompressed) {
+                res = KIRA_WAYDROID_ERR_BAD_APK;
+                goto cleanup;
+            }
+            total_uncompressed += (uint64_t)uncomp_size;
 
             entry_total = 46ULL + (uint64_t)name_len +
                           (uint64_t)extra_len + (uint64_t)comment_len;
@@ -1477,6 +1530,19 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
             }
 
             if (name_len == 19U && memcmp(name_ptr, "AndroidManifest.xml", 19U) == 0) {
+                uint8_t lfh_hdr[30];
+                manifest_count++;
+                if (manifest_count > 1U) {
+                    res = KIRA_WAYDROID_ERR_BAD_APK;
+                    goto cleanup;
+                }
+                if (!wd_pread_all(fd, lfh_hdr, sizeof(lfh_hdr), (uint64_t)lh_offset) ||
+                    lfh_hdr[0] != 0x50U || lfh_hdr[1] != 0x4BU ||
+                    lfh_hdr[2] != 0x03U || lfh_hdr[3] != 0x04U ||
+                    wd_read_le16(lfh_hdr + 26U) != name_len) {
+                    res = KIRA_WAYDROID_ERR_BAD_APK;
+                    goto cleanup;
+                }
                 check->has_manifest = true;
             } else if (wd_is_root_dex_entry(name_ptr, (size_t)name_len)) {
                 check->dex_count++;
@@ -3436,6 +3502,460 @@ kira_waydroid_err_t kira_waydroid_launch_plan_validate(const kira_waydroid_launc
     return KIRA_WAYDROID_OK;
 }
 
+
+/* -------------------------------------------------------------------------
+ * Hardened Container Mount/Rootfs Isolation, SurfaceFlinger IPC & ART Bridge
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract: wd_is_forbidden_host_mount
+ *   requires:   path != NULL and NUL-terminated
+ *   ensures:    returns true iff path targets sensitive host root or pseudo-fs
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
+static bool wd_is_forbidden_host_mount(const char *path) {
+    if (!path) {
+        return true;
+    }
+    if (strcmp(path, "/") == 0 ||
+        strcmp(path, "/proc") == 0 || strncmp(path, "/proc/", 6U) == 0 ||
+        strcmp(path, "/sys") == 0 || strncmp(path, "/sys/", 5U) == 0 ||
+        strcmp(path, "/dev") == 0 ||
+        strncmp(path, "/etc/shadow", 11U) == 0 ||
+        strstr(path, "/data/local/tmp") != NULL) {
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Contract: wd_is_valid_art_compiler_filter
+ *   requires:   filter != NULL
+ *   ensures:    returns true iff filter is an allowed ART dex2oat compiler-filter
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
+static bool wd_is_valid_art_compiler_filter(const char *filter) {
+    if (!filter || !wd_is_nul_terminated(filter, 32U)) {
+        return false;
+    }
+    return strcmp(filter, "verify") == 0 ||
+           strcmp(filter, "quicken") == 0 ||
+           strcmp(filter, "speed-profile") == 0 ||
+           strcmp(filter, "speed") == 0 ||
+           strcmp(filter, "everything") == 0;
+}
+
+/*
+ * Contract: kira_waydroid_validate_mount_isolation
+ *   requires:   iso != NULL
+ *   ensures:    returns KIRA_WAYDROID_OK iff rootfs/data paths, namespaces, and
+ *               all mount entries enforce confinement and safe mount flags
+ *   terminates: O(iso->mount_count)
+ *   effects:    lstat() on iso->rootfs_path when verify_fs is true
+ */
+kira_waydroid_err_t kira_waydroid_validate_mount_isolation(
+    const kira_waydroid_container_isolation_t *iso,
+    bool verify_fs) {
+    if (!iso) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    if (!iso->use_pivot_root || !iso->mount_ns_private ||
+        !iso->user_ns_unprivileged || iso->uid_map_host == 0U ||
+        iso->gid_map_host == 0U) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_safe_path(iso->rootfs_path) ||
+        wd_is_forbidden_host_mount(iso->rootfs_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_safe_path(iso->data_path) ||
+        wd_is_forbidden_host_mount(iso->data_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (iso->mount_count > KIRA_WAYDROID_MAX_MOUNTS) {
+        return KIRA_WAYDROID_ERR_LIMIT_REACHED;
+    }
+
+    for (size_t i = 0U; i < iso->mount_count; i++) {
+        const kira_waydroid_mount_entry_t *m = &iso->mounts[i];
+        if (!wd_is_safe_path(m->source) || !wd_is_safe_path(m->target) ||
+            wd_is_forbidden_host_mount(m->source)) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+        if ((m->flags & KIRA_WD_MNT_SHARED) != 0U) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+        if ((m->flags & (KIRA_WD_MNT_NOSUID | KIRA_WD_MNT_NODEV | KIRA_WD_MNT_PRIVATE)) !=
+            (KIRA_WD_MNT_NOSUID | KIRA_WD_MNT_NODEV | KIRA_WD_MNT_PRIVATE)) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+        if (strncmp(m->target, "/system", 7U) == 0 ||
+            strncmp(m->target, "/vendor", 7U) == 0) {
+            if (!m->read_only || (m->flags & KIRA_WD_MNT_RDONLY) == 0U) {
+                return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+            }
+        }
+        if (strncmp(m->target, "/data", 5U) == 0 ||
+            strncmp(m->target, "/cache", 6U) == 0) {
+            if ((m->flags & KIRA_WD_MNT_NOEXEC) == 0U) {
+                return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+            }
+        }
+    }
+
+    if (verify_fs) {
+        struct stat st;
+        if (lstat(iso->rootfs_path, &st) != 0) {
+            return (errno == ENOENT) ? KIRA_WAYDROID_ERR_NOT_FOUND : KIRA_WAYDROID_ERR_IO;
+        }
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+    }
+
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_validate_surfaceflinger_ipc
+ *   requires:   sf != NULL
+ *   ensures:    returns KIRA_WAYDROID_OK iff binderfs, memfd, explicit dmabuf sync,
+ *               display bounds, and Wayland socket ownership are valid
+ *   terminates: O(PATH_MAX)
+ *   effects:    lstat() on sf->wl_socket_path when verify_socket is true
+ */
+kira_waydroid_err_t kira_waydroid_validate_surfaceflinger_ipc(
+    const kira_waydroid_surfaceflinger_ipc_t *sf,
+    bool verify_socket) {
+    kira_waydroid_err_t err;
+
+    if (!sf) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    if (!sf->explicit_dmabuf_sync || sf->session_uid == 0U) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (sf->width < 240U || sf->width > 7680U ||
+        sf->height < 240U || sf->height > 4320U ||
+        sf->target_fps < 15U || sf->target_fps > 240U) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    err = kira_waydroid_validate_ipc_runtime(sf->binder_node,
+                                             sf->ashmem_path,
+                                             sf->memfd_enforced);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (!wd_is_nul_terminated(sf->wl_socket_path, sizeof(sf->wl_socket_path)) ||
+        sf->wl_socket_path[0] == '\0' ||
+        !wd_is_safe_socket_path(sf->wl_socket_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    if (verify_socket) {
+        struct stat st;
+        if (lstat(sf->wl_socket_path, &st) != 0) {
+            return (errno == ENOENT) ? KIRA_WAYDROID_ERR_NOT_FOUND : KIRA_WAYDROID_ERR_IO;
+        }
+        if (S_ISLNK(st.st_mode) || !S_ISSOCK(st.st_mode) ||
+            (uint32_t)st.st_uid != sf->session_uid) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
+    }
+
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_art_bridge_init
+ *   requires:   bridge != NULL
+ *   ensures:    initializes *bridge with >= 2 MiB MADV_HUGEPAGE staging arena
+ *               (no 4 MiB cap)
+ *   terminates: O(1) syscall
+ *   effects:    allocates hugepage/heap arena; writes *bridge
+ */
+kira_waydroid_err_t kira_waydroid_art_bridge_init(
+    kira_waydroid_art_bridge_t *bridge,
+    size_t arena_bytes) {
+    size_t target_bytes;
+
+    if (!bridge) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    memset(bridge, 0, sizeof(*bridge));
+
+    if (arena_bytes > (size_t)KIRA_WAYDROID_APK_MAX_BYTES) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    target_bytes = (arena_bytes < KIRA_WAYDROID_STAGING_MIN_BYTES)
+                       ? KIRA_WAYDROID_STAGING_MIN_BYTES
+                       : arena_bytes;
+
+    if (!kira_huge_alloc(target_bytes, true, &bridge->staging_arena)) {
+        return KIRA_WAYDROID_ERR_IO;
+    }
+    if (!kira_huge_truss_buf_valid(&bridge->staging_arena, target_bytes)) {
+        kira_huge_free(&bridge->staging_arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    bridge->page_size = KIRA_WAYDROID_PAGE_SIZE_16K;
+    bridge->no_new_privs = true;
+    bridge->staging_capacity = (bridge->staging_arena.mapped_len > 0U)
+                                   ? bridge->staging_arena.mapped_len
+                                   : target_bytes;
+    bridge->staging_used = 0U;
+    (void)wd_copy_str(bridge->compiler_filter, sizeof(bridge->compiler_filter),
+                      "speed-profile", 13U);
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_art_bridge_free
+ *   requires:   bridge may be NULL or initialized
+ *   ensures:    frees staging_arena and zeroes *bridge
+ *   terminates: O(1) syscall
+ *   effects:    munmap/free on staging_arena; writes *bridge
+ */
+void kira_waydroid_art_bridge_free(kira_waydroid_art_bridge_t *bridge) {
+    if (!bridge) {
+        return;
+    }
+    kira_huge_free(&bridge->staging_arena);
+    memset(bridge, 0, sizeof(*bridge));
+}
+
+/*
+ * Contract: kira_waydroid_art_bridge_prepare
+ *   requires:   bridge != NULL, sf != NULL, out_exec_cmd != NULL, out_cap > 0
+ *   ensures:    validates ART bridge + SurfaceFlinger IPC and formats safe command
+ *   terminates: O(PATH_MAX)
+ *   effects:    writes out_exec_cmd
+ */
+kira_waydroid_err_t kira_waydroid_art_bridge_prepare(
+    const kira_waydroid_art_bridge_t *bridge,
+    const kira_waydroid_surfaceflinger_ipc_t *sf,
+    char *out_exec_cmd,
+    size_t out_cap) {
+    kira_waydroid_err_t err;
+    int n;
+
+    if (!bridge || !sf || !out_exec_cmd || out_cap == 0U) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    if (!kira_waydroid_valid_pkg_name(bridge->pkg)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_safe_path(bridge->apk_path) ||
+        !kira_waydroid_valid_apk_path(bridge->apk_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_safe_path(bridge->rootfs_path) ||
+        wd_is_forbidden_host_mount(bridge->rootfs_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!wd_is_valid_art_compiler_filter(bridge->compiler_filter)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    if (!kira_waydroid_is_16k_aligned((uint64_t)bridge->page_size)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+    err = kira_waydroid_validate_caps(bridge->cap_mask,
+                                      bridge->no_new_privs,
+                                      bridge->session_uid,
+                                      bridge->session_gid);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (!kira_huge_truss_buf_valid(&bridge->staging_arena,
+                                   KIRA_WAYDROID_STAGING_MIN_BYTES) ||
+        bridge->staging_capacity < KIRA_WAYDROID_STAGING_MIN_BYTES ||
+        bridge->staging_used > bridge->staging_capacity) {
+        return KIRA_WAYDROID_ERR_INVALID_STATE;
+    }
+    err = kira_waydroid_validate_surfaceflinger_ipc(sf, false);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (kira_waydroid_validate_apk_bridge(sf->binder_node,
+                                          bridge->apk_abi,
+                                          bridge->has_ndk_translation,
+                                          bridge->rootfs_path) != 0) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    n = snprintf(out_exec_cmd, out_cap,
+                 "waydroid shell cmd package compile -m %s -f %s",
+                 bridge->compiler_filter, bridge->pkg);
+    if (n < 0 || (size_t)n >= out_cap) {
+        return KIRA_WAYDROID_ERR_BUFFER_TOO_SMALL;
+    }
+    return KIRA_WAYDROID_OK;
+}
+
+/*
+ * Contract: kira_waydroid_stage_apk_into_arena
+ *   requires:   apk_path != NULL, arena != NULL, out_staged_bytes != NULL
+ *   ensures:    pre-flight validates apk_path and stages bytes into >= 2 MiB
+ *               MADV_HUGEPAGE arena (no 4 MiB cap)
+ *   terminates: O(file_size)
+ *   effects:    opens/reads apk_path; allocates *arena; writes *out_staged_bytes
+ */
+kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
+    const char *apk_path,
+    kira_huge_buf_t *arena,
+    size_t *out_staged_bytes) {
+    kira_waydroid_apk_check_t check;
+    kira_waydroid_err_t err;
+    size_t alloc_bytes;
+    int fd = -1;
+
+    if (!apk_path || !arena || !out_staged_bytes) {
+        return KIRA_WAYDROID_ERR_INVALID_ARG;
+    }
+    *out_staged_bytes = 0U;
+    memset(arena, 0, sizeof(*arena));
+
+    if (!wd_is_safe_local_path(apk_path) || !kira_waydroid_valid_apk_path(apk_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+    }
+
+    err = kira_waydroid_validate_apk_file(apk_path, &check);
+    if (err != KIRA_WAYDROID_OK) {
+        return err;
+    }
+    if (check.file_size == 0ULL || check.file_size > (uint64_t)SIZE_MAX) {
+        return KIRA_WAYDROID_ERR_BAD_APK;
+    }
+
+    alloc_bytes = ((size_t)check.file_size < KIRA_WAYDROID_STAGING_MIN_BYTES)
+                      ? KIRA_WAYDROID_STAGING_MIN_BYTES
+                      : (size_t)check.file_size;
+
+    if (!kira_huge_alloc(alloc_bytes, false, arena)) {
+        return KIRA_WAYDROID_ERR_IO;
+    }
+    if (!kira_huge_truss_buf_valid(arena, alloc_bytes)) {
+        kira_huge_free(arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    do {
+        fd = open(apk_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        kira_huge_free(arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    if (!wd_pread_all(fd, (uint8_t *)arena->ptr, (size_t)check.file_size, 0U)) {
+        (void)close(fd);
+        kira_huge_free(arena);
+        return KIRA_WAYDROID_ERR_IO;
+    }
+
+    (void)close(fd);
+    *out_staged_bytes = (size_t)check.file_size;
+    return KIRA_WAYDROID_OK;
+}
+
+/* -------------------------------------------------------------------------
+ * 0-Float INT8 LSM / Syscall Anomaly Guard Scoring
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_wd_lsm_score_int8
+ *   requires:   feat != NULL, out != NULL
+ *   ensures:    computes 0-float INT8 dot-product risk score in [0, 100] and
+ *               maps to ALLOW (<40), AUDIT (40..69), or DENY (>=70)
+ *   terminates: O(1)
+ *   effects:    writes *out
+ */
+int kira_wd_lsm_score_int8(const kira_wd_lsm_features_t *feat,
+                           kira_wd_lsm_verdict_t *out) {
+    static const int8_t k_weights[6] = { 42, 38, 30, 34, 24, 28 };
+    int32_t acc = -20;
+    int32_t scaled;
+
+    if (!feat || !out) {
+        return -EINVAL;
+    }
+
+    acc += (int32_t)feat->path_traversal_risk * (int32_t)k_weights[0];
+    acc += (int32_t)feat->cap_priv_risk       * (int32_t)k_weights[1];
+    acc += (int32_t)feat->ipc_ashmem_risk     * (int32_t)k_weights[2];
+    acc += (int32_t)feat->mount_escape_risk   * (int32_t)k_weights[3];
+    acc += (int32_t)feat->syscall_burst_z     * (int32_t)k_weights[4];
+    acc += (int32_t)feat->zip_ratio_risk      * (int32_t)k_weights[5];
+
+    out->raw_logit = acc;
+    scaled = acc / 64;
+    if (scaled < 0) {
+        scaled = 0;
+    } else if (scaled > 100) {
+        scaled = 100;
+    }
+    out->risk_score = (uint8_t)scaled;
+
+    if (out->risk_score >= 70U) {
+        out->action = KIRA_WD_ANOMALY_DENY;
+    } else if (out->risk_score >= 40U) {
+        out->action = KIRA_WD_ANOMALY_AUDIT;
+    } else {
+        out->action = KIRA_WD_ANOMALY_ALLOW;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_wd_lsm_eval_launch
+ *   requires:   plan != NULL, out != NULL; apk may be NULL
+ *   ensures:    derives INT8 risk features from launch plan and APK check and
+ *               writes 0-float LSM anomaly verdict to *out
+ *   terminates: O(PATH_MAX)
+ *   effects:    writes *out
+ */
+int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
+                            const kira_waydroid_apk_check_t *apk,
+                            int8_t syscall_burst_z,
+                            kira_wd_lsm_verdict_t *out) {
+    kira_wd_lsm_features_t feat;
+
+    if (!plan || !out) {
+        return -EINVAL;
+    }
+    memset(&feat, 0, sizeof(feat));
+
+    if (!wd_is_safe_path(plan->rootfs_path) ||
+        strstr(plan->rootfs_path, "/data/local/tmp") != NULL ||
+        (plan->apk_path[0] != '\0' && !kira_waydroid_valid_apk_path(plan->apk_path))) {
+        feat.path_traversal_risk = 120;
+    }
+    if (kira_waydroid_validate_caps(plan->cap_mask, plan->no_new_privs,
+                                    plan->session_uid, plan->session_gid) != KIRA_WAYDROID_OK) {
+        feat.cap_priv_risk = 120;
+    }
+    if (!plan->memfd_enforced || !plan->ashmem_forbidden ||
+        !plan->binderfs_isolated ||
+        kira_waydroid_validate_ipc_runtime(plan->binder_node, NULL,
+                                           plan->memfd_enforced) != KIRA_WAYDROID_OK) {
+        feat.ipc_ashmem_risk = 120;
+    }
+    if (!kira_waydroid_is_16k_aligned((uint64_t)plan->page_size)) {
+        feat.mount_escape_risk = 90;
+    }
+    feat.syscall_burst_z = (syscall_burst_z < 0) ? 0 : syscall_burst_z;
+    if (apk) {
+        if (apk->has_zip_slip || !apk->has_manifest) {
+            feat.zip_ratio_risk = 120;
+        }
+    }
+
+    return kira_wd_lsm_score_int8(&feat, out);
+}
+
 /*
  * Contract: kira_waydroid_selftest
  *   requires:   none
@@ -3524,6 +4044,131 @@ int kira_waydroid_selftest(void) {
     if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
         kira_waydroid_launch_plan_free(&plan);
         return -1;
+    }
+
+    /* Container mount/rootfs isolation checks */
+    {
+        kira_waydroid_container_isolation_t *ciso =
+            (kira_waydroid_container_isolation_t *)calloc(1U, sizeof(*ciso));
+        if (!ciso) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        (void)wd_copy_str(ciso->rootfs_path, sizeof(ciso->rootfs_path),
+                          "/var/lib/waydroid/rootfs", 24U);
+        (void)wd_copy_str(ciso->data_path, sizeof(ciso->data_path),
+                          "/var/lib/waydroid/data", 22U);
+        ciso->use_pivot_root = true;
+        ciso->mount_ns_private = true;
+        ciso->user_ns_unprivileged = true;
+        ciso->uid_map_host = 1000U;
+        ciso->gid_map_host = 1000U;
+        ciso->mount_count = 2U;
+        (void)wd_copy_str(ciso->mounts[0].source, sizeof(ciso->mounts[0].source),
+                          "/var/lib/waydroid/images/system.img", 35U);
+        (void)wd_copy_str(ciso->mounts[0].target, sizeof(ciso->mounts[0].target),
+                          "/system", 7U);
+        ciso->mounts[0].read_only = true;
+        ciso->mounts[0].flags = KIRA_WD_MNT_RDONLY | KIRA_WD_MNT_NOSUID |
+                                KIRA_WD_MNT_NODEV | KIRA_WD_MNT_PRIVATE;
+        (void)wd_copy_str(ciso->mounts[1].source, sizeof(ciso->mounts[1].source),
+                          "/var/lib/waydroid/data", 22U);
+        (void)wd_copy_str(ciso->mounts[1].target, sizeof(ciso->mounts[1].target),
+                          "/data", 5U);
+        ciso->mounts[1].read_only = false;
+        ciso->mounts[1].flags = KIRA_WD_MNT_NOSUID | KIRA_WD_MNT_NODEV |
+                                KIRA_WD_MNT_NOEXEC | KIRA_WD_MNT_PRIVATE;
+
+        if (kira_waydroid_validate_mount_isolation(ciso, false) != KIRA_WAYDROID_OK) {
+            free(ciso);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        /* Reject MS_SHARED mount propagation */
+        ciso->mounts[1].flags |= KIRA_WD_MNT_SHARED;
+        if (kira_waydroid_validate_mount_isolation(ciso, false) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+            free(ciso);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        free(ciso);
+    }
+
+    /* SurfaceFlinger IPC & ART execution bridge (2 MiB MADV_HUGEPAGE, > 4 MiB) */
+    {
+        kira_waydroid_surfaceflinger_ipc_t sf;
+        kira_waydroid_art_bridge_t *art =
+            (kira_waydroid_art_bridge_t *)calloc(1U, sizeof(*art));
+        char cmd_buf[KIRA_WAYDROID_CMD_MAX];
+
+        if (!art) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        memset(&sf, 0, sizeof(sf));
+        (void)wd_copy_str(sf.wl_socket_path, sizeof(sf.wl_socket_path),
+                          "/run/user/1000/wayland-0", 24U);
+        (void)wd_copy_str(sf.binder_node, sizeof(sf.binder_node),
+                          "/dev/binderfs/kira0", 19U);
+        sf.session_uid = 1000U;
+        sf.width = 1920U;
+        sf.height = 1080U;
+        sf.target_fps = 60U;
+        sf.memfd_enforced = true;
+        sf.explicit_dmabuf_sync = true;
+
+        if (kira_waydroid_validate_surfaceflinger_ipc(&sf, false) != KIRA_WAYDROID_OK) {
+            free(art);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+
+        if (kira_waydroid_art_bridge_init(art, 8U * 1024U * 1024U) != KIRA_WAYDROID_OK) {
+            free(art);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        (void)wd_copy_str(art->pkg, sizeof(art->pkg), "org.kiraos.artdemo", 18U);
+        (void)wd_copy_str(art->apk_path, sizeof(art->apk_path),
+                          "/var/lib/waydroid/apps/demo.apk", 31U);
+        (void)wd_copy_str(art->apk_abi, sizeof(art->apk_abi), "x86_64", 6U);
+        (void)wd_copy_str(art->rootfs_path, sizeof(art->rootfs_path),
+                          "/var/lib/waydroid/rootfs", 24U);
+        art->cap_mask = KIRA_WAYDROID_CAP_NET_BIND_SERVICE;
+        art->session_uid = 1000U;
+        art->session_gid = 1000U;
+
+        if (kira_waydroid_art_bridge_prepare(art, &sf, cmd_buf, sizeof(cmd_buf)) != KIRA_WAYDROID_OK) {
+            kira_waydroid_art_bridge_free(art);
+            free(art);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        kira_waydroid_art_bridge_free(art);
+        free(art);
+    }
+
+    /* 0-float INT8 LSM/syscall anomaly guard scoring checks */
+    {
+        kira_wd_lsm_verdict_t verdict;
+        /* Restore valid rootfs_path on plan for clean ALLOW check */
+        (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path),
+                          "/var/lib/waydroid/rootfs", 24U);
+        if (kira_wd_lsm_eval_launch(&plan, NULL, 0, &verdict) != 0 ||
+            verdict.action != KIRA_WD_ANOMALY_ALLOW ||
+            verdict.risk_score >= 40U) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        /* Privileged root UID + ashmem + syscall burst triggers DENY */
+        plan.session_uid = 0U;
+        plan.ashmem_forbidden = false;
+        if (kira_wd_lsm_eval_launch(&plan, NULL, 90, &verdict) != 0 ||
+            verdict.action != KIRA_WD_ANOMALY_DENY ||
+            verdict.risk_score < 70U) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
     }
 
     kira_waydroid_launch_plan_free(&plan);
