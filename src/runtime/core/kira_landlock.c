@@ -5,8 +5,22 @@
 #include "kira_landlock.h"
 #include "kira_hugepage.h"
 
+_Static_assert(KIRA_HUGEPAGE_SIZE == ((size_t)2U * 1024U * 1024U),
+               "KIRA_HUGEPAGE_SIZE must be 2 MiB");
 _Static_assert(sizeof(kira_ll_ruleset_t) < 65536U,
                "kira_ll_ruleset_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_abi_plan_t) < 65536U,
+               "kira_ll_abi_plan_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_risk_report_t) < 65536U,
+               "kira_ll_risk_report_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_syscall_event_t) < 65536U,
+               "kira_ll_syscall_event_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_anomaly_verdict_t) < 65536U,
+               "kira_ll_anomaly_verdict_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_audit_entry_t) < 65536U,
+               "kira_ll_audit_entry_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(struct kira_landlock_net_port_attr) == 16U,
+               "kira_landlock_net_port_attr must match Linux UAPI 16-byte layout");
 _Static_assert(sizeof(kira_ll_domain_t) >= 65536U,
                "kira_ll_domain_t (~304 KiB) exceeds 64 KiB stack limit; use kira_ll_domain_arena_*");
 _Static_assert(sizeof(kira_ll_domain_t) <= KIRA_HUGEPAGE_SIZE,
@@ -614,6 +628,13 @@ static int kira_ll_add_path_rule_impl(kira_ll_ruleset_t *rs,
     if ((rights & ~rs->handled_fs) != 0ULL) {
         return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
     }
+    if ((rule_flags & ~KIRA_LL_RULE_FLAG_QUIET) != 0U) {
+        return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+    }
+    if (rs->abi_version < KIRA_LL_ABI_V8 &&
+        (rule_flags & KIRA_LL_RULE_FLAG_QUIET) != 0U) {
+        return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+    }
 
     char norm[KIRA_LL_MAX_PATH_LEN];
     size_t norm_len = 0U;
@@ -998,7 +1019,7 @@ int kira_ll_domain_arena_init(kira_ll_domain_arena_t *arena) {
     }
     memset(arena, 0, sizeof(*arena));
 
-    kira_huge_buf_t buf;
+    kira_huge_buf_t buf = { 0 };
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf) ||
         !kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&buf);
@@ -1036,7 +1057,8 @@ void kira_ll_domain_arena_free(kira_ll_domain_arena_t *arena) {
  * Contract: kira_ll_domain_arena_valid
  *   requires:   arena may be NULL.
  *   ensures:    returns true iff arena != NULL, dom != NULL, arena_ptr == dom,
- *               and mapped_len (when non-zero) covers sizeof(kira_ll_domain_t).
+ *               and mapped_len (when non-zero) satisfies kira_huge_truss_buf_valid
+ *               for KIRA_HUGEPAGE_SIZE (2 MiB aligned and covers kira_ll_domain_t).
  *   terminates: always (O(1)).
  *   effects:    none (pure).
  */
@@ -1047,9 +1069,15 @@ bool kira_ll_domain_arena_valid(const kira_ll_domain_arena_t *arena) {
     if (arena->arena_ptr != (const void *)arena->dom) {
         return false;
     }
-    if (arena->arena_mapped_len > 0U &&
-        arena->arena_mapped_len < sizeof(kira_ll_domain_t)) {
-        return false;
+    if (arena->arena_mapped_len > 0U) {
+        kira_huge_buf_t buf;
+        buf.ptr = arena->arena_ptr;
+        buf.mapped_len = arena->arena_mapped_len;
+        buf.hugepage_hint = arena->arena_hugepage;
+        if (!kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE) ||
+            arena->arena_mapped_len < sizeof(kira_ll_domain_t)) {
+            return false;
+        }
     }
     return true;
 }
@@ -2536,6 +2564,8 @@ struct kira_ll_kernel_ruleset_attr {
     uint64_t handled_access_net;
     uint64_t scoped;
 };
+_Static_assert(sizeof(struct kira_ll_kernel_ruleset_attr) == 24U,
+               "kira_ll_kernel_ruleset_attr must match Linux UAPI 24-byte layout");
 
 /*
  * Contract: kira_ll_probe_kernel_abi
@@ -2739,6 +2769,9 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
     if (plan_rc == KIRA_LL_ERR_UNSUPPORTED_ABI || plan_rc < 0) {
         return plan_rc;
     }
+    if (plan.effective_fs == 0ULL && plan.effective_net == 0ULL && plan.effective_scope == 0ULL) {
+        return require_landlock ? KIRA_LL_ERR_UNSUPPORTED_ABI : plan_rc;
+    }
 
 #if defined(__linux__) && defined(SYS_landlock_create_ruleset) && \
     defined(SYS_landlock_add_rule) && defined(SYS_landlock_restrict_self)
@@ -2925,7 +2958,15 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
                            ev->decision == KIRA_LL_DENY ||
                            ev->decision == KIRA_LL_DENY_TRAVERSAL ||
                            ev->decision == KIRA_LL_DENY_INVALID);
-    if (!valid_op || !valid_decision || ev->syscall_errno < 0) {
+    bool valid_rights = true;
+    if (ev->op == KIRA_LL_OP_PATH_ACCESS || ev->op == KIRA_LL_OP_IOCTL_DEV) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_FS_MASK) == 0ULL);
+    } else if (ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_NET_MASK) == 0ULL);
+    } else if (ev->op == KIRA_LL_OP_IPC_SCOPE) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_SCOPE_MASK) == 0ULL);
+    }
+    if (!valid_op || !valid_decision || !valid_rights || ev->syscall_errno < 0) {
         flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
         acc += 50;
     }
@@ -2953,7 +2994,7 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
 
     if ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) && ev->port == 0U) {
         flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
-        acc += 30;
+        acc += 50;
     } else if (ev->op == KIRA_LL_OP_NET_BIND && ev->port < 1024U) {
         flags |= KIRA_LL_ANOM_FLAG_PRIV_PORT_BIND;
         acc += 20;
@@ -2976,8 +3017,13 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
 
     bool abi_downgrade = (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN) ||
                          (ev->require_landlock &&
-                          ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
-                           ev->abi_version < (int32_t)KIRA_LL_ABI_V4));
+                          (((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
+                            ev->abi_version < (int32_t)KIRA_LL_ABI_V4) ||
+                           ((ev->op == KIRA_LL_OP_IOCTL_DEV ||
+                             (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL) &&
+                            ev->abi_version < (int32_t)KIRA_LL_ABI_V5) ||
+                           (ev->op == KIRA_LL_OP_IPC_SCOPE &&
+                            ev->abi_version < (int32_t)KIRA_LL_ABI_V6)));
 #if defined(ENOSYS) && defined(EOPNOTSUPP)
     if (ev->require_landlock &&
         (ev->syscall_errno == ENOSYS || ev->syscall_errno == EOPNOTSUPP)) {
@@ -3007,7 +3053,7 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
     }
     if (recent_denials >= 4U) {
         flags |= KIRA_LL_ANOM_FLAG_DENY_BURST;
-        acc += 25;
+        acc += (recent_denials >= 8U) ? 50 : 25;
     }
 
     out_verdict->score = kira_ll_risk_clamp_i8(acc);

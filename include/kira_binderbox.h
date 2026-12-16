@@ -25,6 +25,7 @@ extern "C" {
 #define KIRA_BBOX_MAX_PARCEL_BYTES  ((size_t)64U * 1024U * 1024U)
 #define KIRA_BBOX_TF_ACCEPT_FDS     0x10U
 #define KIRA_BBOX_TF_MEMFD_ZC       0x40U
+#define KIRA_BBOX_TF_ALLOWED_MASK   0x7FU
 
 #define KIRA_BBOX_MAX_SG_IOVS       256U
 #define KIRA_BBOX_MAX_OBJECTS       1024U
@@ -49,6 +50,15 @@ extern "C" {
 
 #define KIRA_BBOX_VIEW_MAX_ENTRIES  63U
 
+/* BinderBox IPC capability handle table & rights bitmask */
+#define KIRA_BBOX_CAP_MAX_ENTRIES   64U
+#define KIRA_BBOX_CAP_CALL          (1U << 0)
+#define KIRA_BBOX_CAP_ONEWAY        (1U << 1)
+#define KIRA_BBOX_CAP_PASS_FD       (1U << 2)
+#define KIRA_BBOX_CAP_TRANSFER      (1U << 3)
+#define KIRA_BBOX_CAP_ADMIN         (1U << 4)
+#define KIRA_BBOX_CAP_ALL_MASK      0x1FU
+
 typedef enum {
     KIRA_BBOX_OK = 0,
     KIRA_BBOX_ERR_ARG = -1,
@@ -66,7 +76,8 @@ typedef enum {
     KIRA_BBOX_ERR_FD_LIMIT = -13,
     KIRA_BBOX_ERR_FD_POLICY = -14,
     KIRA_BBOX_ERR_PEER_CRED = -15,
-    KIRA_BBOX_ERR_TX_BOUNDS = -16
+    KIRA_BBOX_ERR_TX_BOUNDS = -16,
+    KIRA_BBOX_ERR_CAP = -17
 } kira_bbox_rc_t;
 
 typedef struct {
@@ -103,6 +114,24 @@ typedef struct {
     uint32_t               reserved;
     kira_bbox_memfd_view_t entries[KIRA_BBOX_VIEW_MAX_ENTRIES];
 } kira_bbox_view_table_t;
+
+/* Generation-tagged Binder IPC capability handle entry (32 B) */
+typedef struct {
+    uint32_t binder_handle;
+    uint32_t generation;
+    uint32_t owner_uid;
+    uint32_t lsm_sid;
+    uint32_t rights;
+    uint8_t  active;
+    uint8_t  reserved[11];
+} kira_bbox_cap_entry_t;
+
+/* Caller-owned Binder IPC capability handle table (2056 B, < 64 KiB) */
+typedef struct {
+    uint32_t              count;
+    uint32_t              next_gen;
+    kira_bbox_cap_entry_t entries[KIRA_BBOX_CAP_MAX_ENTRIES];
+} kira_bbox_cap_table_t;
 
 /* Zero-copy scatter-gather segment descriptor */
 typedef struct {
@@ -176,7 +205,9 @@ typedef enum {
     KIRA_BBOX_THREAT_FS_ESCAPE     = 1U << 2,
     KIRA_BBOX_THREAT_LSM_DENY      = 1U << 3,
     KIRA_BBOX_THREAT_PEER_MISMATCH = 1U << 4,
-    KIRA_BBOX_THREAT_UNSEALED_FD   = 1U << 5
+    KIRA_BBOX_THREAT_UNSEALED_FD   = 1U << 5,
+    KIRA_BBOX_THREAT_CAP_FORGERY   = 1U << 6,
+    KIRA_BBOX_THREAT_SYSCALL_DENY  = 1U << 7
 } kira_bbox_threat_flags_t;
 
 /* Caller-owned Binder IPC telemetry snapshot for 0-float INT8 anomaly scoring */
@@ -191,6 +222,8 @@ typedef struct {
     uint32_t lsm_denials;
     uint32_t peer_cred_mismatches;
     uint32_t unsealed_fd_attempts;
+    uint32_t cap_violations;
+    uint32_t blocked_syscalls;
 } kira_bbox_ipc_telemetry_t;
 
 /* 0-float INT8 Binder IPC anomaly score output */
@@ -214,7 +247,26 @@ typedef struct {
     uint32_t                         pass_fd_count;
     const kira_bbox_fd_policy_t     *fd_policy;
     const kira_bbox_ipc_telemetry_t *telemetry;
+    const kira_bbox_cap_table_t     *cap_table;
+    uint64_t                         target_cap_id;
+    uint32_t                         required_cap_rights;
+    uint32_t                         reserved_cap;
 } kira_bbox_sandbox_req_t;
+
+_Static_assert(sizeof(kira_bbox_memfd_view_t) == 32U,
+               "kira_bbox_memfd_view_t must remain 32 B");
+_Static_assert(sizeof(kira_bbox_view_table_t) <= 2048U,
+               "kira_bbox_view_table_t must fit within 2 KiB");
+_Static_assert(sizeof(kira_bbox_cap_entry_t) == 32U,
+               "kira_bbox_cap_entry_t must remain 32 B");
+_Static_assert(sizeof(kira_bbox_cap_table_t) < 65536U,
+               "kira_bbox_cap_table_t must stay < 64 KiB for stack safety");
+_Static_assert(sizeof(kira_bbox_parcel_arena_t) < 65536U,
+               "kira_bbox_parcel_arena_t must stay < 64 KiB for stack safety");
+_Static_assert(sizeof(kira_bbox_sandbox_req_t) < 65536U,
+               "kira_bbox_sandbox_req_t must stay < 64 KiB for stack safety");
+_Static_assert(KIRA_BBOX_MAX_PARCEL_BYTES > (4U * 1024U * 1024U),
+               "BinderBox parcel limit must exceed 4 MiB");
 
 /*
  * Audit an in-memory ELF64 shared library (Android JNI .so) for 16 KiB PT_LOAD alignment.
@@ -292,6 +344,29 @@ int kira_bbox_parcel_arena_write(kira_bbox_parcel_arena_t *arena,
                                  size_t offset,
                                  const void *src,
                                  size_t len);
+
+/*
+ * Read bytes from an allocated parcel arena with overflow-safe bounds checks.
+ * requires:   arena != NULL (must pass kira_bbox_parcel_arena_valid), dst != NULL when len > 0.
+ * ensures:    returns KIRA_BBOX_OK and copies len bytes from arena->buf.ptr + offset iff
+ *             offset + len <= arena->requested_bytes without wrap.
+ * terminates: O(len).
+ * effects:    writes dst[0 .. len - 1].
+ */
+int kira_bbox_parcel_arena_read(const kira_bbox_parcel_arena_t *arena,
+                                size_t offset,
+                                void *dst,
+                                size_t len);
+
+/*
+ * Seal a parcel arena against further writes or page resets.
+ * requires:   arena != NULL (must pass kira_bbox_parcel_arena_valid),
+ *             seals != 0 and (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) == 0.
+ * ensures:    sets arena->seal_flags |= seals; rejects invalid flags or already-sealed-seal arenas.
+ * terminates: O(1).
+ * effects:    mutates arena->seal_flags only.
+ */
+int kira_bbox_parcel_arena_seal(kira_bbox_parcel_arena_t *arena, uint32_t seals);
 
 /*
  * Release physical pages of a mapped parcel arena via MADV_DONTNEED without unmapping.
@@ -391,7 +466,74 @@ int kira_bbox_lsm_guard_score(const kira_bbox_ipc_telemetry_t *tel,
                               kira_bbox_anomaly_score_t *out);
 
 /*
- * Run full BinderBox transaction sandbox validation (path, peer, parcel, SG, FD, LSM guard).
+ * Evaluate 0-float INT8 LSM syscall anomaly guard across syscall allow/deny state,
+ * optional binderfs path confinement, peer credentials, and telemetry.
+ * requires:   tel != NULL, out != NULL (binderfs_path, peer, policy may be NULL).
+ * ensures:    scores syscall/LSM/path/peer violations using 0-float INT8 linear model;
+ *             returns KIRA_BBOX_ERR_ANOMALY if flagged or syscall_allowed == false,
+ *             else KIRA_BBOX_OK.
+ * terminates: O(min(strlen(binderfs_path), KIRA_BBOX_MAX_PATH_LEN)) when path != NULL, else O(1).
+ * effects:    writes *out only (0 B .bss, 0 float).
+ */
+int kira_bbox_lsm_syscall_guard(int32_t syscall_nr,
+                                bool syscall_allowed,
+                                const char *binderfs_path,
+                                const kira_bbox_ipc_telemetry_t *tel,
+                                const kira_bbox_peer_cred_t *peer,
+                                const kira_bbox_peer_policy_t *policy,
+                                kira_bbox_anomaly_score_t *out);
+
+/*
+ * Initialize a generation-tagged Binder IPC capability handle table.
+ * requires:   tbl == NULL or valid writable pointer.
+ * ensures:    zeros *tbl and seeds next_gen = 1 when tbl != NULL.
+ * terminates: O(1).
+ * effects:    zeros and initializes *tbl (0 B .bss).
+ */
+void kira_bbox_cap_table_init(kira_bbox_cap_table_t *tbl);
+
+/*
+ * Grant a generation-tagged Binder IPC capability handle bound to UID and LSM SID.
+ * requires:   tbl != NULL, out_cap_id != NULL, rights != 0 and (rights & ~KIRA_BBOX_CAP_ALL_MASK) == 0.
+ * ensures:    allocates a slot in *tbl, records binder_handle/owner_uid/lsm_sid/rights,
+ *             and encodes (generation << 32) | slot_index into *out_cap_id on KIRA_BBOX_OK.
+ * terminates: O(KIRA_BBOX_CAP_MAX_ENTRIES).
+ * effects:    mutates *tbl and writes *out_cap_id (0 B .bss).
+ */
+int kira_bbox_cap_grant(kira_bbox_cap_table_t *tbl,
+                        uint32_t binder_handle,
+                        uint32_t owner_uid,
+                        uint32_t lsm_sid,
+                        uint32_t rights,
+                        uint64_t *out_cap_id);
+
+/*
+ * Verify a generation-tagged Binder IPC capability handle against caller UID, LSM SID, and rights.
+ * requires:   tbl != NULL, required_rights != 0 and (required_rights & ~KIRA_BBOX_CAP_ALL_MASK) == 0.
+ * ensures:    returns KIRA_BBOX_OK iff cap_id refers to an active slot with matching generation,
+ *             owner_uid == caller_uid, lsm_sid == caller_lsm_sid (when lsm_sid != 0),
+ *             and all required_rights granted; writes *out_binder_handle if non-NULL.
+ * terminates: O(1).
+ * effects:    writes *out_binder_handle if non-NULL (0 B .bss).
+ */
+int kira_bbox_cap_verify(const kira_bbox_cap_table_t *tbl,
+                         uint64_t cap_id,
+                         uint32_t caller_uid,
+                         uint32_t caller_lsm_sid,
+                         uint32_t required_rights,
+                         uint32_t *out_binder_handle);
+
+/*
+ * Revoke a generation-tagged Binder IPC capability handle so stale IDs fail closed.
+ * requires:   tbl != NULL.
+ * ensures:    clears active flag, zeros rights, and increments slot generation on KIRA_BBOX_OK.
+ * terminates: O(1).
+ * effects:    mutates *tbl slot only (0 B .bss).
+ */
+int kira_bbox_cap_revoke(kira_bbox_cap_table_t *tbl, uint64_t cap_id);
+
+/*
+ * Run full BinderBox transaction sandbox validation (path, peer, cap, parcel, SG, FD, LSM guard).
  * requires:   req != NULL.
  * ensures:    returns KIRA_BBOX_OK iff every provided sandbox gate passes and anomaly guard
  *             does not flag the transaction; writes *out_score if non-NULL.

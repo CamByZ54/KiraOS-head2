@@ -30,8 +30,16 @@
 #define KIRA_ELF_DATA_LSB      1U
 #define KIRA_ELF_VER_CURRENT   1U
 #define KIRA_PT_LOAD           1U
+#define KIRA_PT_GNU_STACK      0x6474E551U
 #define KIRA_PT_GNU_RELRO      0x6474E552U
+#define KIRA_PF_X              1U
 #define KIRA_PF_W              2U
+#define KIRA_PF_R              4U
+
+_Static_assert((size_t)KIRA_ART16_MAX_PHNUM * sizeof(uint64_t) * 2U < KIRA_ART16_STACK_FRAME_LIMIT,
+               "ELF64 program header stack arrays must remain below 64 KiB");
+_Static_assert(sizeof(kira_art16_lsm_event_t) + sizeof(kira_art16_lsm_verdict_t) < 256U,
+               "LSM syscall guard stack structs must remain compact");
 
 /* Clean-room ZIP Local File Header constants */
 #define KIRA_ZIP_LFH_MAGIC     0x04034B50U
@@ -454,6 +462,9 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
 
     bool     load_align_ok = true;
     bool     has_relro     = false;
+    bool     has_stack     = false;
+    bool     wx_ok         = true;
+    bool     bounds_ok     = true;
     uint64_t relro_offset  = 0ULL;
     uint64_t relro_start   = 0ULL;
     uint64_t relro_filesz  = 0ULL;
@@ -464,11 +475,14 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
 
     rep.p_align_congruent     = true;
     rep.cross_segment_overlap = false;
+    rep.wx_compliant          = true;
+    rep.stack_heap_bounds_ok  = true;
 
-    /* Pass 1: inspect PT_LOAD segments (16 KiB + full p_align congruence + page overlap) and capture PT_GNU_RELRO */
+    /* Pass 1: inspect PT_LOAD (16 KiB + congruence + overlap + W^X + VA bounds), PT_GNU_STACK, and PT_GNU_RELRO */
     for (uint16_t i = 0U; i < phnum; ++i) {
         const uint8_t *ph = elf + (size_t)phoff + (size_t)i * (size_t)phentsz;
         uint32_t p_type   = art16_rd32le(ph + 0U);
+        uint32_t p_flags  = art16_rd32le(ph + 4U);
         uint64_t p_offset = art16_rd64le(ph + 8U);
         uint64_t p_vaddr  = art16_rd64le(ph + 16U);
         uint64_t p_filesz = art16_rd64le(ph + 32U);
@@ -483,6 +497,12 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                     *out = rep;
                 }
                 return KIRA_ART16_ERR_INVAL;
+            }
+            if ((p_flags & (KIRA_PF_W | KIRA_PF_X)) == (KIRA_PF_W | KIRA_PF_X)) {
+                wx_ok = false;
+            }
+            if (p_vaddr + p_memsz > KIRA_ART16_MAX_USER_VA) {
+                bounds_ok = false;
             }
             if (rep.pt_load_count == 0U || p_align < rep.min_load_align) {
                 rep.min_load_align = p_align;
@@ -527,6 +547,20 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                     load_ends[load_range_count]   = va_end;
                     load_range_count++;
                 }
+            }
+        } else if (p_type == KIRA_PT_GNU_STACK) {
+            if (has_stack) {
+                if (out != NULL) {
+                    *out = rep;
+                }
+                return KIRA_ART16_ERR_INVAL;
+            }
+            has_stack = true;
+            if ((p_flags & KIRA_PF_X) != 0U) {
+                wx_ok = false;
+            }
+            if (p_memsz > KIRA_ART16_MAX_STACK_BYTES) {
+                bounds_ok = false;
             }
         } else if (p_type == KIRA_PT_GNU_RELRO) {
             if (has_relro || p_memsz == 0ULL ||
@@ -601,10 +635,17 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
         }
     }
 
+    rep.wx_compliant         = wx_ok;
+    rep.stack_heap_bounds_ok = bounds_ok;
+
     if (!load_align_ok) {
         rep.status = KIRA_ART16_ERR_ALIGN_LOAD;
     } else if (!rep.relro_aligned) {
         rep.status = KIRA_ART16_ERR_ALIGN_RELRO;
+    } else if (!wx_ok) {
+        rep.status = KIRA_ART16_ERR_WX_VIOLATION;
+    } else if (!bounds_ok) {
+        rep.status = KIRA_ART16_ERR_BOUNDS;
     } else {
         rep.status = KIRA_ART16_OK;
     }
@@ -693,9 +734,11 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
         return KIRA_ART16_ERR_ZIP_OFFSET;
     }
 
-    rep.relro_aligned      = true;
-    rep.zip_offset_aligned = true;
-    rep.p_align_congruent  = true;
+    rep.relro_aligned        = true;
+    rep.zip_offset_aligned   = true;
+    rep.p_align_congruent    = true;
+    rep.wx_compliant         = true;
+    rep.stack_heap_bounds_ok = true;
     if (table != NULL) {
         rep.hugepage_backed = table->hugepage_backed;
     }
@@ -799,6 +842,8 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
             rep.relro_aligned         = rep.relro_aligned && so_rep.relro_aligned;
             rep.p_align_congruent     = rep.p_align_congruent && so_rep.p_align_congruent;
             rep.cross_segment_overlap = rep.cross_segment_overlap || so_rep.cross_segment_overlap;
+            rep.wx_compliant          = rep.wx_compliant && so_rep.wx_compliant;
+            rep.stack_heap_bounds_ok  = rep.stack_heap_bounds_ok && so_rep.stack_heap_bounds_ok;
 
             if (table != NULL) {
                 kira_art16_scan_entry_t rec;
@@ -1431,14 +1476,68 @@ static size_t art16_write_zip_lfh(uint8_t *dst,
 }
 
 /*
- * Contract: art16_score_anomaly_i8
+ * Contract: kira_art16_verify_stack_heap_bounds
+ *   requires:   stack_size > 0, heap_size > 0.
+ *   ensures:    enforces 16 KiB alignment on stack/heap bases and sizes,
+ *               stack_size <= KIRA_ART16_MAX_STACK_BYTES, user VA upper bound,
+ *               overflow-safe range arithmetic, and non-overlap with guard_bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+kira_art16_status_t kira_art16_verify_stack_heap_bounds(uint64_t stack_base,
+                                                        uint64_t stack_size,
+                                                        uint64_t heap_base,
+                                                        uint64_t heap_size,
+                                                        uint64_t guard_bytes) {
+    if (stack_size == 0ULL || heap_size == 0ULL) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+    if (stack_base == 0ULL || heap_base == 0ULL) {
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+    if ((stack_base & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL ||
+        (stack_size & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL ||
+        (heap_base  & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL ||
+        (heap_size  & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) {
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+    if (stack_size > KIRA_ART16_MAX_STACK_BYTES) {
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+    if (stack_base > KIRA_ART16_MAX_USER_VA ||
+        heap_base  > KIRA_ART16_MAX_USER_VA ||
+        stack_size > KIRA_ART16_MAX_USER_VA - stack_base ||
+        heap_size  > KIRA_ART16_MAX_USER_VA - heap_base) {
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+
+    uint64_t eff_guard = (guard_bytes < (uint64_t)KIRA_ART16_PAGE_SIZE)
+                             ? (uint64_t)KIRA_ART16_PAGE_SIZE
+                             : guard_bytes;
+    uint64_t stack_end = stack_base + stack_size;
+    uint64_t heap_end  = heap_base + heap_size;
+
+    bool stack_below_heap =
+        (eff_guard <= UINT64_MAX - stack_end) && ((stack_end + eff_guard) <= heap_base);
+    bool heap_below_stack =
+        (eff_guard <= UINT64_MAX - heap_end) && ((heap_end + eff_guard) <= stack_base);
+
+    if (!stack_below_heap && !heap_below_stack) {
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+    return KIRA_ART16_OK;
+}
+
+/*
+ * Contract: kira_art16_score_anomaly_i8
  *   requires:   none (NULL rep fails closed with 127).
  *   ensures:    returns 0-float INT8 anomaly score in [0, 127] evaluating 16 KiB
- *               p_align congruence, cross-segment overlap, RELRO bounds, and status.
+ *               p_align congruence, cross-segment overlap, RELRO, W^X, bounds,
+ *               and verification status.
  *   terminates: O(1).
  *   effects:    none (pure, 0 B .bss, 0 float).
  */
-static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
+int8_t kira_art16_score_anomaly_i8(const kira_art16_report_t *rep) {
     if (rep == NULL) {
         return 127;
     }
@@ -1450,6 +1549,12 @@ static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
         score += 48;
     }
     if (!rep->relro_aligned) {
+        score += 32;
+    }
+    if (!rep->wx_compliant) {
+        score += 48;
+    }
+    if (!rep->stack_heap_bounds_ok) {
         score += 32;
     }
     if (rep->min_load_align < (uint64_t)KIRA_ART16_PAGE_SIZE) {
@@ -1467,10 +1572,98 @@ static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
 }
 
 /*
+ * Contract: art16_score_anomaly_i8
+ *   requires:   none (NULL rep fails closed with 127).
+ *   ensures:    delegates to kira_art16_score_anomaly_i8.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
+    return kira_art16_score_anomaly_i8(rep);
+}
+
+/*
+ * Contract: kira_art16_lsm_syscall_guard
+ *   requires:   ev != NULL, threshold in [1, 127], rep and out may be NULL.
+ *   ensures:    computes 0-float INT8 LSM syscall anomaly score over W^X flags,
+ *               16 KiB alignment, domain risk, and optional ELF/APK report;
+ *               fails closed if ev == NULL or threshold <= 0.
+ *   terminates: O(1).
+ *   effects:    writes *out if out != NULL; 0 B .bss, 0 float.
+ */
+kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *ev,
+                                                 const kira_art16_report_t *rep,
+                                                 int8_t threshold,
+                                                 kira_art16_lsm_verdict_t *out) {
+    kira_art16_lsm_verdict_t verdict;
+    verdict.anomaly_score = 127;
+    verdict.allow         = false;
+    verdict.status        = KIRA_ART16_ERR_INVAL;
+
+    if (ev == NULL || threshold <= 0) {
+        if (out != NULL) {
+            *out = verdict;
+        }
+        return KIRA_ART16_ERR_INVAL;
+    }
+
+    int32_t score = 0;
+    bool wx_violated =
+        ev->wx_transition ||
+        ((ev->prot_flags & (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC)) ==
+         (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC));
+
+    if (wx_violated) {
+        score += 64;
+    }
+    if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
+        (((ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
+         ((ev->len & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
+         (ev->len == 0ULL))) {
+        score += 32;
+    }
+    if (ev->is_untrusted_domain) {
+        score += 16;
+        if (ev->high_risk_syscall) {
+            score += 32;
+        }
+    } else if (ev->high_risk_syscall) {
+        score += 16;
+    }
+    if (rep != NULL) {
+        score += (int32_t)kira_art16_score_anomaly_i8(rep);
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+
+    verdict.anomaly_score = (int8_t)score;
+    if (wx_violated) {
+        verdict.allow  = false;
+        verdict.status = KIRA_ART16_ERR_WX_VIOLATION;
+    } else if (score >= (int32_t)threshold) {
+        verdict.allow  = false;
+        verdict.status = KIRA_ART16_ERR_ANOMALY;
+    } else {
+        verdict.allow  = true;
+        verdict.status = KIRA_ART16_OK;
+    }
+
+    if (out != NULL) {
+        *out = verdict;
+    }
+    return verdict.status;
+}
+
+/*
  * Contract: kira_art16_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff cross-segment overlap, p_align congruence,
- *               hardened RELRO, .vdex/.odex, and >4 MiB hugepage arena checks pass.
+ *               hardened RELRO, W^X, stack/heap bounds, .vdex/.odex,
+ *               >4 MiB hugepage arena, and 0-float INT8 LSM guard checks pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
@@ -1507,7 +1700,8 @@ int kira_art16_layer3_selftest(void) {
     art16_wr64le(elf + 176U + 8U, 0x10000ULL);
     art16_wr64le(elf + 176U + 16U, 0x20000ULL);
     if (kira_art16_verify_elf64_strict(elf, sizeof(elf), &rep) != KIRA_ART16_OK ||
-        !rep.p_align_congruent || rep.cross_segment_overlap) {
+        !rep.p_align_congruent || rep.cross_segment_overlap ||
+        !rep.wx_compliant || !rep.stack_heap_bounds_ok) {
         return -3;
     }
 
@@ -1570,6 +1764,7 @@ int kira_art16_layer3_selftest(void) {
     if (kira_art16_verify_apk_with_table(apk, off, &scan_tbl, &rep) != KIRA_ART16_OK ||
         rep.apk_so_count != 1U || !rep.zip_offset_aligned ||
         !rep.relro_aligned || !rep.p_align_congruent ||
+        !rep.wx_compliant || !rep.stack_heap_bounds_ok ||
         scan_tbl.count != 2U || scan_tbl.entries[1].kind != KIRA_ART16_ENTRY_SO ||
         scan_tbl.entries[1].aligned_16k != 1U) {
         kira_art16_scan_table_free(&scan_tbl);
@@ -1594,7 +1789,7 @@ int kira_art16_layer3_selftest(void) {
         return -9;
     }
 
-    /* 7. 0-float INT8 anomaly guard checks */
+    /* 7. 0-float INT8 anomaly guard + LSM syscall guard checks */
     if (art16_score_anomaly_i8(NULL) != 127) {
         kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
@@ -1606,6 +1801,8 @@ int kira_art16_layer3_selftest(void) {
     clean_rep.min_load_align = KIRA_ART16_PAGE_SIZE;
     clean_rep.relro_aligned = true;
     clean_rep.p_align_congruent = true;
+    clean_rep.wx_compliant = true;
+    clean_rep.stack_heap_bounds_ok = true;
     if (art16_score_anomaly_i8(&clean_rep) != 0) {
         kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
@@ -1615,6 +1812,73 @@ int kira_art16_layer3_selftest(void) {
         kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -12;
+    }
+
+    /* 8. W^X and PT_GNU_STACK + stack/heap bounds checks */
+    art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
+    art16_wr32le(elf + 64U + 4U, KIRA_PF_R | KIRA_PF_W | KIRA_PF_X); /* RWX PT_LOAD */
+    if (kira_art16_verify_elf64(elf, sizeof(elf), &rep) != KIRA_ART16_ERR_WX_VIOLATION ||
+        rep.wx_compliant) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -16;
+    }
+
+    art16_build_selftest_elf(elf, 0x4000ULL, 0x4000ULL);
+    art16_wr32le(elf + 176U + 0U, KIRA_PT_GNU_STACK);
+    art16_wr32le(elf + 176U + 4U, KIRA_PF_R | KIRA_PF_W | KIRA_PF_X); /* executable stack */
+    art16_wr64le(elf + 176U + 40U, 0x4000ULL);
+    if (kira_art16_verify_elf64(elf, sizeof(elf), &rep) != KIRA_ART16_ERR_WX_VIOLATION ||
+        rep.wx_compliant) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -17;
+    }
+
+    if (kira_art16_verify_stack_heap_bounds(0x100000ULL, 0x10000ULL,
+                                            0x200000ULL, 0x40000ULL,
+                                            KIRA_ART16_PAGE_SIZE) != KIRA_ART16_OK ||
+        kira_art16_verify_stack_heap_bounds(0x100000ULL, 0x10000ULL,
+                                            0x110000ULL, 0x40000ULL,
+                                            KIRA_ART16_PAGE_SIZE) != KIRA_ART16_ERR_BOUNDS ||
+        kira_art16_verify_stack_heap_bounds(0x101000ULL, 0x10000ULL,
+                                            0x200000ULL, 0x40000ULL,
+                                            KIRA_ART16_PAGE_SIZE) != KIRA_ART16_ERR_BOUNDS) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -18;
+    }
+
+    /* 9. 0-float INT8 LSM syscall guard */
+    kira_art16_lsm_event_t lsm_ev;
+    kira_art16_lsm_verdict_t lsm_verdict;
+    memset(&lsm_ev, 0, sizeof(lsm_ev));
+    lsm_ev.syscall_nr = 222U; /* mmap */
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ | KIRA_ART16_PROT_EXEC;
+    lsm_ev.addr = 0x400000ULL;
+    lsm_ev.len = 0x10000ULL;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_OK ||
+        !lsm_verdict.allow || lsm_verdict.anomaly_score != 0) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -19;
+    }
+    lsm_ev.prot_flags = KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_WX_VIOLATION ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < 64) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -20;
+    }
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ | KIRA_ART16_PROT_EXEC;
+    lsm_ev.addr = 0x401000ULL; /* 4 KiB misaligned */
+    lsm_ev.is_untrusted_domain = true;
+    lsm_ev.high_risk_syscall = true;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -21;
     }
 
     kira_art16_scan_table_free(&scan_tbl);

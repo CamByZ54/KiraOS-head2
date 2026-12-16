@@ -295,14 +295,24 @@ typedef struct {
     uint8_t  cap_bounding_remaining; /* Remaining bounding caps (0..64) */
 } kira_ns_risk_profile_t;
 
-/* Unshares the caller into the requested KIRA_NS_FLAG_* namespaces
- * (user/mnt/pid/net/uts/ipc/cgroup). Rejects 0 or unknown bits with -EINVAL.
- * Returns 0 on success or -errno (< 0) on failure. */
+/*
+ * Contract: kira_ns_unshare_isolated
+ *   requires:   ns_flags != 0 and contains only valid KIRA_NS_FLAG_* bits.
+ *   ensures:    unshares requested Linux namespaces; returns 0 or -errno (< 0).
+ *   terminates: always (O(1) syscall).
+ *   effects:    disassociates caller from requested kernel namespaces on 0.
+ */
 int kira_ns_unshare_isolated(uint32_t ns_flags);
 
-/* Writes /proc/<pid>/setgroups ("deny" first when deny_setgroups is true),
- * uid_map, and gid_map under proc_pid_dir (e.g. "/proc/self") with O_NOFOLLOW
- * and uint32_t overflow validation. Returns 0 on success or -errno (< 0). */
+/*
+ * Contract: kira_ns_write_id_maps_at
+ *   requires:   proc_pid_dir != NULL && proc_pid_dir[0] == '/', uid_len > 0, gid_len > 0,
+ *               no uint32_t overflow in inside/outside ID ranges.
+ *   ensures:    writes "deny\n" to setgroups BEFORE gid_map when deny_setgroups is true;
+ *               writes uid_map and gid_map via O_NOFOLLOW; returns 0 or -errno (< 0).
+ *   terminates: always (O(1) bounded file writes).
+ *   effects:    writes setgroups, uid_map, and gid_map under proc_pid_dir.
+ */
 int kira_ns_write_id_maps_at(const char *proc_pid_dir,
                              uint32_t inside_uid,
                              uint32_t outside_uid,
@@ -312,23 +322,41 @@ int kira_ns_write_id_maps_at(const char *proc_pid_dir,
                              uint32_t gid_len,
                              bool deny_setgroups);
 
-/* Hardens mount namespace isolation by remounting "/" as MS_REC | MS_PRIVATE,
- * bind-mounting new_root onto itself, and pivoting root via
- * pivot_root(".", put_old_rel) + umount2(put_old_rel, MNT_DETACH).
- * Uses O_NOFOLLOW + fchdir to prevent symlink races.
- * Rejects invalid/unsafe paths with -EINVAL or -EXDEV; returns -errno on failure. */
+/*
+ * Contract: kira_ns_harden_mount_ns
+ *   requires:   new_root != NULL (canonicalizes != "/"), put_old_rel != NULL (safe relpath, not ".").
+ *   ensures:    remounts "/" MS_REC|MS_PRIVATE, bind-mounts new_root, validates put_old_rel via O_NOFOLLOW,
+ *               pivots root, chdir("/"), and detaches old root via MNT_DETACH; returns 0 or -errno.
+ *   terminates: always (bounded path walk + O(1) syscalls).
+ *   effects:    mutates caller mount namespace and current working directory.
+ */
 int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel);
 
-/* Configures UTS namespace hostname and optional domainname.
- * Returns 0 on success or -errno (< 0) on invalid input/failure. */
+/*
+ * Contract: kira_ns_setup_uts
+ *   requires:   hostname != NULL (valid 1..64 char UTS identifier); domainname == NULL or valid.
+ *   ensures:    updates UTS hostname (and domainname if provided); returns 0 or -errno (< 0).
+ *   terminates: always (O(1) syscalls).
+ *   effects:    mutates caller UTS namespace hostname/domainname on 0.
+ */
 int kira_ns_setup_uts(const char *hostname, const char *domainname);
 
-/* Brings up the loopback ("lo") interface in an isolated network namespace.
- * Returns 0 on success or -errno (< 0) on failure. */
+/*
+ * Contract: kira_ns_setup_net_loopback
+ *   requires:   caller is inside an isolated network namespace (CLONE_NEWNET).
+ *   ensures:    brings up "lo" interface with IFF_UP|IFF_RUNNING; returns 0 or -errno (< 0).
+ *   terminates: always (O(1) socket/ioctl syscalls).
+ *   effects:    mutates "lo" interface flags in current network namespace.
+ */
 int kira_ns_setup_net_loopback(void);
 
-/* Mounts a private procfs instance at proc_mountpoint with MS_NOSUID|MS_NODEV|MS_NOEXEC.
- * Validates proc_mountpoint with O_NOFOLLOW. Returns 0 or -errno (< 0). */
+/*
+ * Contract: kira_ns_setup_pid_proc
+ *   requires:   proc_mountpoint != NULL (abs, != "/", no "..", real directory via O_NOFOLLOW).
+ *   ensures:    mounts private procfs with MS_NOSUID|MS_NODEV|MS_NOEXEC; returns 0 or -errno (< 0).
+ *   terminates: always (O(1) syscalls).
+ *   effects:    mounts procfs in caller mount namespace.
+ */
 int kira_ns_setup_pid_proc(const char *proc_mountpoint);
 
 /* Configuration for full namespace isolation setup inside a sandboxed process. */
@@ -350,9 +378,14 @@ typedef struct {
     bool        enable_no_new_privs;
 } kira_ns_isolation_cfg_t;
 
-/* Applies complete Linux namespace isolation (userns/id_map/setgroups, utsns,
- * netns loopback, mountns MS_REC|MS_PRIVATE + pivot_root, and NO_NEW_PRIVS).
- * Returns 0 on success or -errno (< 0) on failure. */
+/*
+ * Contract: kira_ns_setup_isolation
+ *   requires:   cfg != NULL, valid ns_flags, non-overflowing uid/gid maps, valid UTS/root paths.
+ *   ensures:    validates all parameters fail-closed before unshare, then applies user/uts/net/mnt/proc
+ *               isolation and PR_SET_NO_NEW_PRIVS; returns 0 or -errno (< 0).
+ *   terminates: always (bounded O(1) syscalls).
+ *   effects:    isolates caller process namespaces, mounts, hostname, and privileges on 0.
+ */
 int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg);
 
 /* Parsed /proc/self/mountinfo entry stored inside 2 MiB MADV_HUGEPAGE arena. */
@@ -390,24 +423,53 @@ typedef struct {
     bool                initialized;
 } kira_ns_snapshot_arena_t;
 
-/* Allocates a mount table backed by a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap).
- * Returns 0 on success or -errno (< 0) on invalid input/allocation failure. */
+/*
+ * Contract: kira_ns_mount_table_alloc
+ *   requires:   out != NULL && min_entries > 0.
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier (no 4 MiB cap);
+ *               sets out->initialized = true and out->capacity >= min_entries on 0; else -errno.
+ *   terminates: always (O(1) mmap/madvise).
+ *   effects:    allocates hugepage-advised virtual memory and writes *out.
+ */
 int kira_ns_mount_table_alloc(size_t min_entries, kira_ns_mount_table_t *out);
 
-/* Parses mountinfo_path (e.g. "/proc/self/mountinfo") into table using bounded
- * line reads and O_NOFOLLOW. Returns 0 on success or -errno (< 0) on failure. */
+/*
+ * Contract: kira_ns_mount_table_parse
+ *   requires:   table != NULL && table->initialized && mountinfo_path != NULL && mountinfo_path[0] == '/'.
+ *   ensures:    opens mountinfo_path with O_NOFOLLOW, verifies regular file, parses up to capacity
+ *               with bounded stack (< 2 KiB); returns 0 or -errno (< 0).
+ *   terminates: always (bounded by EOF or table->capacity).
+ *   effects:    reads mountinfo_path and writes table->entries.
+ */
 int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
                               const char *mountinfo_path);
 
-/* Releases a mount table's MADV_HUGEPAGE arena and resets metadata. */
+/*
+ * Contract: kira_ns_mount_table_free
+ *   requires:   table == NULL or valid pointer.
+ *   ensures:    releases MADV_HUGEPAGE arena and zeroes table metadata.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees arena and resets *table.
+ */
 void kira_ns_mount_table_free(kira_ns_mount_table_t *table);
 
-/* Allocates a namespace snapshot arena backed by >= 2 MiB MADV_HUGEPAGE memory.
- * Returns 0 on success or -errno (< 0) on failure. */
+/*
+ * Contract: kira_ns_snapshot_arena_alloc
+ *   requires:   out != NULL && min_snapshots > 0.
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena for snapshots (no 4 MiB cap); returns 0 or -errno.
+ *   terminates: always (O(1)).
+ *   effects:    allocates hugepage-advised virtual memory and writes *out.
+ */
 int kira_ns_snapshot_arena_alloc(size_t min_snapshots,
                                  kira_ns_snapshot_arena_t *out);
 
-/* Releases a namespace snapshot arena's MADV_HUGEPAGE backing. */
+/*
+ * Contract: kira_ns_snapshot_arena_free
+ *   requires:   arena == NULL or valid pointer.
+ *   ensures:    releases MADV_HUGEPAGE arena and zeroes metadata.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees arena and resets *arena.
+ */
 void kira_ns_snapshot_arena_free(kira_ns_snapshot_arena_t *arena);
 
 /* Active Linux Security Module (LSM) bitmask flags */
@@ -444,15 +506,25 @@ typedef struct {
     bool     parsed_status;
 } kira_ns_lsm_status_t;
 
-/* Probes active LSMs (e.g. "/sys/kernel/security/lsm") and process security
- * posture (e.g. "/proc/self/status") using O_NOFOLLOW. Returns 0 or -errno. */
+/*
+ * Contract: kira_ns_probe_lsm_status
+ *   requires:   lsm_path != NULL, proc_status_path != NULL, out != NULL (abs paths, no "..").
+ *   ensures:    reads active LSMs and Seccomp/NoNewPrivs with O_NOFOLLOW; returns 0 or -errno (< 0).
+ *   terminates: always (bounded line reads).
+ *   effects:    reads lsm_path and proc_status_path; writes *out.
+ */
 int kira_ns_probe_lsm_status(const char *lsm_path,
                              const char *proc_status_path,
                              kira_ns_lsm_status_t *out);
 
-/* Evaluates LSM, seccomp, namespace, and optional mount-table posture with
- * 0-float INT8 arithmetic. Returns KIRA_NS_GUARD_DENY on NULL inputs or when
- * score >= deny_threshold. */
+/*
+ * Contract: kira_ns_lsm_anomaly_guard_i8
+ *   requires:   deny_threshold in [1, 100]; lsm != NULL && profile != NULL for ALLOW/WARN.
+ *   ensures:    computes 0-float INT8 anomaly score in [0, 100]; fails closed with KIRA_NS_GUARD_DENY
+ *               on NULL inputs, invalid threshold, or score >= deny_threshold.
+ *   terminates: always (O(1) integer arithmetic).
+ *   effects:    writes *out_anomaly_score and *out_anomaly_mask if non-NULL.
+ */
 kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
     const kira_ns_lsm_status_t *lsm,
     const kira_ns_risk_profile_t *profile,
@@ -461,22 +533,37 @@ kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
     int8_t *out_anomaly_score,
     uint32_t *out_anomaly_mask);
 
-/* Computes a 0-float INT8 namespace-escape risk score in [0, 100]
- * (0 = maximally hardened, 100 = unisolated). Returns -1 if profile is NULL. */
+/*
+ * Contract: kira_ns_score_escape_risk_i8
+ *   requires:   profile != NULL (or returns -1).
+ *   ensures:    computes 0-float INT8 risk score in [0, 100] and sets *out_findings_mask if non-NULL.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_findings_mask if non-NULL.
+ */
 int8_t kira_ns_score_escape_risk_i8(const kira_ns_risk_profile_t *profile,
                                     uint32_t *out_findings_mask);
 
-/* Convenience 0-float INT8 scorer comparing host_snap vs target_snap plus
- * cgroup/pivot/setgroups posture. Returns [0, 100] or -1 on NULL inputs. */
+/*
+ * Contract: kira_ns_score_snapshot_risk_i8
+ *   requires:   host_snap != NULL && target_snap != NULL (or returns -1).
+ *   ensures:    computes 0-float INT8 risk score in [0, 100] from namespace diff and posture flags.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
 int8_t kira_ns_score_snapshot_risk_i8(const kira_ns_snapshot_t *host_snap,
                                       const kira_ns_snapshot_t *target_snap,
                                       bool cgroup_isolated,
                                       bool pivot_active,
                                       bool setgroups_denied);
 
-/* Runs hardening self-tests (id_map overflow/setgroups ordering, mount/pivot
- * validation, 2 MiB MADV_HUGEPAGE arenas, UTS/NET/PID/IPC guards, and
- * 0-float INT8 LSM/namespace anomaly guard). Returns 0 on success, -1 on failure. */
+/*
+ * Contract: kira_ns_hardening_selftest
+ *   requires:   true.
+ *   ensures:    verifies id_map overflow/setgroups ordering, pivot_root/mount-table validation,
+ *               2 MiB MADV_HUGEPAGE arenas, and 0-float INT8 LSM anomaly guard; returns 0 or -1.
+ *   terminates: always (fixed finite sequence).
+ *   effects:    creates/removes temp test files in /tmp and allocates/frees 2 MiB MADV_HUGEPAGE arenas.
+ */
 int kira_ns_hardening_selftest(void);
 
 #endif /* KIRA_NS_H */

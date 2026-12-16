@@ -178,12 +178,29 @@ typedef struct {
 /*
  * Convert ELF p_flags (PF_R/PF_W/PF_X) to POSIX PROT_* bitmask
  * (KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC).
+ *
+ * Contract:
+ *   requires:   Any 32-bit p_flags value.
+ *   ensures:    Returns bitwise OR of KIRA_ELR_PROT_{READ,WRITE,EXEC} matching
+ *               p_flags (or KIRA_ELR_PROT_NONE when none are set).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
  */
 uint32_t kira_elr_prot_from_pflags(uint32_t p_flags);
 
 /*
  * Parse and validate a little-endian ELF64 file header (Ehdr) and program
  * header table bounds from elf_buf[0..elf_sz-1].
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable;
+ *               out_ehdr == NULL || out_ehdr is writable.
+ *   ensures:    On KIRA_ELR_OK, *out_ehdr holds decoded fields, ELF64/LSB/EV_CURRENT
+ *               and ET_EXEC/ET_DYN checks pass, e_ehsize == 64, e_phoff >= 64 when
+ *               e_phnum > 0, and program/section header tables fit within elf_sz.
+ *               On error, *out_ehdr is zeroed when non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_ehdr only; no I/O or dynamic allocation.
  */
 int kira_elr_parse_ehdr(const uint8_t *elf_buf,
                         size_t elf_sz,
@@ -192,6 +209,17 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
 /*
  * Extract and validate the canonical absolute PT_INTERP interpreter path
  * from elf_buf[0..elf_sz-1], if present.
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable;
+ *               out_path == NULL || out_path[0..out_cap-1] is writable;
+ *               out_has_interp == NULL || out_has_interp is writable.
+ *   ensures:    On KIRA_ELR_OK, *out_has_interp is true iff a single valid
+ *               PT_INTERP exists (and its NUL-terminated canonical path is
+ *               copied into out_path[0..out_cap-1]); if no PT_INTERP exists,
+ *               *out_has_interp is false and out_path[0] = '\0' when out_cap > 0.
+ *   terminates: Always terminates in O(e_phnum + interp_len) time.
+ *   effects:    Mutates *out_has_interp and out_path[0..out_cap-1] only.
  */
 int kira_elr_extract_interp(const uint8_t *elf_buf,
                             size_t elf_sz,
@@ -202,6 +230,15 @@ int kira_elr_extract_interp(const uint8_t *elf_buf,
 /*
  * Compute an aligned, overflow-safe PIE/ASLR load base for ET_DYN (or 0 for
  * ET_EXEC) within [aslr_min, aslr_max) for an image of size total_span.
+ *
+ * Contract:
+ *   requires:   out_base != NULL is writable.
+ *   ensures:    On KIRA_ELR_OK: for ET_EXEC sets *out_base = 0; for ET_DYN sets
+ *               *out_base aligned to eff_align (default 4096, power-of-two >= 4096)
+ *               within [aligned_min, aligned_max - aligned_span].
+ *               On error, *out_base = 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_base; may read /dev/urandom when enable_aslr is true.
  */
 int kira_elr_compute_pie_base(uint16_t e_type,
                               uint64_t total_span,
@@ -216,6 +253,15 @@ int kira_elr_compute_pie_base(uint16_t e_type,
  * segments in phdrs[0..phnum-1] relocated by pie_base (0 for ET_EXEC).
  * Rejects malformed headers, misaligned vaddr/offset congruence, integer
  * overflows, and overlapping mapped virtual page ranges.
+ *
+ * Contract:
+ *   requires:   plan == NULL || plan is writable;
+ *               phdrs == NULL || phdrs[0..phnum-1] is readable.
+ *   ensures:    On KIRA_ELR_OK, *plan contains 1..KIRA_ELR_MAX_SEGMENTS
+ *               non-overlapping 4096-byte page-aligned PT_LOAD mappings.
+ *               On any error, *plan is zeroed when non-NULL.
+ *   terminates: Always terminates in O(phnum * KIRA_ELR_MAX_SEGMENTS) time.
+ *   effects:    Mutates only *plan; no dynamic allocation or I/O.
  */
 int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
                            size_t phnum,
@@ -226,6 +272,15 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
  * Materialize a validated PT_LOAD mapping plan into a linear userspace memory
  * buffer representing [mem_base_vaddr, mem_base_vaddr + mem_sz): copies
  * file-backed bytes from elf_buf and zeroes full mapped pages + BSS regions.
+ *
+ * Contract:
+ *   requires:   plan == NULL || readable; elf_buf == NULL || elf_buf[0..elf_sz-1]
+ *               is readable; mem_buf == NULL || mem_buf[0..mem_sz-1] is writable.
+ *   ensures:    Rejects W^X, misalignment, overflow, bounds, or overlap errors
+ *               before mutating mem_buf; on KIRA_ELR_OK, copies file bytes and
+ *               zeroes padding/BSS across all planned segments.
+ *   terminates: Always terminates in O(plan->count^2 + mem_sz) time.
+ *   effects:    Mutates mem_buf[0..mem_sz-1] only after all validation passes.
  */
 int kira_elr_apply_segments(const kira_elr_plan_t *plan,
                             const uint8_t *elf_buf,
@@ -238,6 +293,14 @@ int kira_elr_apply_segments(const kira_elr_plan_t *plan,
  * Construct a standard Linux x86_64 auxiliary vector (AT_PHDR, AT_PHENT,
  * AT_PHNUM, AT_PAGESZ, AT_BASE, AT_FLAGS, AT_ENTRY, AT_CLKTCK, AT_SECURE,
  * AT_RANDOM, AT_EXECFN, AT_NULL) from validated Ehdr and mapping plan.
+ *
+ * Contract:
+ *   requires:   ehdr != NULL and plan != NULL are readable; out_auxv != NULL
+ *               has capacity for auxv_cap entries; out_count != NULL is writable.
+ *   ensures:    On KIRA_ELR_OK, populates 12 standard auxv entries ending in
+ *               AT_NULL and writes 12 to *out_count. On error, *out_count = 0.
+ *   terminates: Always terminates in O(plan->count) time.
+ *   effects:    Mutates out_auxv[0..auxv_cap-1] and *out_count only.
  */
 int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
                                 const kira_elr_plan_t *plan,
@@ -252,7 +315,14 @@ int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
  * inside stack_buf[0..stack_sz-1], representing virtual addresses
  * [stack_top_vaddr - stack_sz, stack_top_vaddr).
  *
- * Guarantees (*out_sp % 16) == 0 on success.
+ * Contract:
+ *   requires:   stack_buf != NULL implies stack_buf[0..stack_sz-1] is writable;
+ *               out_sp != NULL is writable; argv/envp/auxv readable when non-NULL.
+ *   ensures:    On KIRA_ELR_OK, (*out_sp % 16) == 0, *out_sp >= stack_top_vaddr - stack_sz,
+ *               and argc/argv/envp/auxv/AT_RANDOM/AT_EXECFN/AT_NULL are laid out
+ *               within [stack_top_vaddr - stack_sz, stack_top_vaddr).
+ *   terminates: Always terminates in O(argc + envc + auxv_count) time.
+ *   effects:    Mutates stack_buf and *out_sp; may read /dev/urandom for AT_RANDOM.
  */
 int kira_elr_build_stack(uint8_t *stack_buf,
                          size_t stack_sz,
@@ -267,6 +337,14 @@ int kira_elr_build_stack(uint8_t *stack_buf,
  * Validate ELF64 program headers for PT_LOAD W^X (rejecting PF_W | PF_X),
  * p_filesz <= p_memsz, overflow-safe p_vaddr + p_memsz, and non-executable
  * PT_GNU_STACK enforcement.
+ *
+ * Contract:
+ *   requires:   phdrs == NULL || phdrs[0..phnum-1] is readable.
+ *   ensures:    Returns KIRA_ELR_OK iff phdrs != NULL, 1 <= phnum <= 65535,
+ *               at least one PT_LOAD exists, no PT_LOAD has PF_W | PF_X,
+ *               no PT_GNU_STACK has PF_X, and arithmetic/size checks pass.
+ *   terminates: Always terminates in O(phnum) time.
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
 int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum);
 
@@ -275,6 +353,16 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum);
  * MADV_HUGEPAGE when prefer_hugepage is true or total_span >= 2 MiB, with
  * no 4 MiB cap). If phdrs == NULL && phnum == 0, program headers are parsed
  * directly from elf_buf[0..elf_sz-1].
+ *
+ * Contract:
+ *   requires:   arena != NULL is writable; elf_buf == NULL || elf_buf[0..elf_sz-1]
+ *               is readable; phdrs == NULL || phdrs[0..phnum-1] is readable;
+ *               out_plan == NULL || out_plan is writable.
+ *   ensures:    On KIRA_ELR_OK, validates W^X, PT_GNU_STACK, ELF64/PT_INTERP,
+ *               and INT8 phdr anomaly guard; maps and materializes segments into
+ *               *arena with wx_enforced == true. On error, *arena is zeroed.
+ *   terminates: Always terminates in O(phnum^2 + arena_size) time.
+ *   effects:    Allocates via kira_huge_alloc and mutates *arena (and *out_plan).
  */
 int kira_elr_map_elf_arena(const uint8_t *elf_buf,
                            size_t elf_sz,
@@ -288,18 +376,61 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
 /*
  * Enforce per-segment W^X memory protections (PROT_READ/WRITE/EXEC) on an
  * mmap-backed execution arena via mprotect().
+ *
+ * Contract:
+ *   requires:   arena != NULL and plan != NULL are readable; arena->base != NULL.
+ *   ensures:    Rejects any W|X, misaligned, overflowing, out-of-bounds, or
+ *               overlapping segment before applying mprotect() per segment.
+ *   terminates: Always terminates in O(plan->count^2) time.
+ *   effects:    Updates virtual memory page protections on arena->base when mmap-backed.
  */
 int kira_elr_protect_arena(const kira_elr_arena_t *arena,
                            const kira_elr_plan_t *plan);
 
-/* Release an execution arena mapped by kira_elr_map_elf_arena(). */
+/*
+ * Release an execution arena mapped by kira_elr_map_elf_arena().
+ *
+ * Contract:
+ *   requires:   arena == NULL || arena is writable and initialized.
+ *   ensures:    Frees underlying allocation when arena != NULL and zeroes *arena.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Unmaps/frees arena->base and zeroes *arena.
+ */
 void kira_elr_unmap_arena(kira_elr_arena_t *arena);
 
-/* Run in-place ELF64 W^X and program-header safety self-test (0 on pass). */
+/*
+ * Run in-place ELF64 W^X and program-header safety self-test (0 on pass).
+ *
+ * Contract:
+ *   requires:   None.
+ *   ensures:    Returns 0 iff all self-test checks pass; otherwise negative step id.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Temporarily allocates and frees test arenas.
+ */
 int kira_elf_wx_selftest(void);
 
-/* Human-readable error string for KIRA_ELR_* return codes. */
+/*
+ * Human-readable error string for KIRA_ELR_* return codes.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elr_strerror(int err);
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(kira_elr_phdr_t) == 56U,
+               "kira_elr_phdr_t must match 56-byte Elf64_Phdr ABI layout");
+_Static_assert(sizeof(kira_elr_auxv_t) == 16U,
+               "kira_elr_auxv_t must match 16-byte Elf64_auxv_t ABI layout");
+_Static_assert((KIRA_ELR_STACK_ALIGN & (KIRA_ELR_STACK_ALIGN - 1ULL)) == 0ULL &&
+               KIRA_ELR_STACK_ALIGN >= 16ULL,
+               "KIRA_ELR_STACK_ALIGN must be a power of two >= 16");
+_Static_assert((KIRA_ELR_MAX_ARGV + KIRA_ELR_MAX_ENVP) * sizeof(uint64_t) < 65536U,
+               "Stack pointer arrays in kira_elr_build_stack must remain < 64 KiB");
+#endif
 
 #ifdef __cplusplus
 }

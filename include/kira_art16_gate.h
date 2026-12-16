@@ -31,6 +31,15 @@ extern "C" {
 #define KIRA_ART16_VDEX_SECTION_SIZE 12U
 #define KIRA_ART16_OAT_HEADER_SIZE   64U
 #define KIRA_ART16_SCAN_MIN_ENTRIES  65536U /* 65536 * 32 B = 2 MiB hugepage arena */
+#define KIRA_ART16_MAX_STACK_BYTES   (64ULL * 1024ULL * 1024ULL)
+#define KIRA_ART16_MAX_USER_VA       (1ULL << 48)
+#define KIRA_ART16_STACK_FRAME_LIMIT 65536U
+#define KIRA_ART16_LSM_DEFAULT_THRESH 48
+
+/* Protection bitmask constants for LSM syscall anomaly guard */
+#define KIRA_ART16_PROT_READ         1U
+#define KIRA_ART16_PROT_WRITE        2U
+#define KIRA_ART16_PROT_EXEC         4U
 
 /* Verification status codes */
 typedef enum {
@@ -42,7 +51,10 @@ typedef enum {
     KIRA_ART16_ERR_DM_CORRUPT     = -5,
     KIRA_ART16_ERR_GRALLOC_STRIDE = -6,
     KIRA_ART16_ERR_VDEX_CORRUPT   = -7,
-    KIRA_ART16_ERR_ODEX_CORRUPT   = -8
+    KIRA_ART16_ERR_ODEX_CORRUPT   = -8,
+    KIRA_ART16_ERR_WX_VIOLATION   = -9,
+    KIRA_ART16_ERR_BOUNDS         = -10,
+    KIRA_ART16_ERR_ANOMALY        = -11
 } kira_art16_status_t;
 
 /* Caller-owned verification report (0 B static .bss) */
@@ -58,6 +70,8 @@ typedef struct {
     kira_art16_status_t status;
     uint32_t            apk_so_count;
     bool                hugepage_backed;
+    bool                wx_compliant;
+    bool                stack_heap_bounds_ok;
 } kira_art16_report_t;
 
 /* Parsed VDEX header summary */
@@ -110,12 +124,37 @@ typedef struct {
     bool                     hugepage_backed;
 } kira_art16_scan_table_t;
 
+/* LSM syscall telemetry event for 0-float INT8 anomaly guard */
+typedef struct {
+    uint32_t syscall_nr;
+    uint32_t prot_flags;
+    uint64_t addr;
+    uint64_t len;
+    uint32_t uid;
+    bool     is_untrusted_domain;
+    bool     wx_transition;
+    bool     high_risk_syscall;
+} kira_art16_lsm_event_t;
+
+/* 0-float INT8 LSM syscall anomaly guard verdict */
+typedef struct {
+    int8_t              anomaly_score;
+    bool                allow;
+    kira_art16_status_t status;
+} kira_art16_lsm_verdict_t;
+
+_Static_assert(sizeof(kira_art16_scan_entry_t) == 32U,
+               "kira_art16_scan_entry_t must remain 32 bytes for 2 MiB arena sizing");
+_Static_assert(sizeof(kira_art16_report_t) < KIRA_ART16_STACK_FRAME_LIMIT,
+               "kira_art16_report_t must fit well under 64 KiB stack frame limit");
+
 /*
  * Contract: kira_art16_verify_elf64
  *   requires:   elf != NULL (returns ERR_INVAL otherwise), len >= 64, out may be NULL.
  *   ensures:    validates ELF64 LE magic, phdr table bounds, PT_LOAD >= 16 KiB
  *               alignment, 16 KiB congruence, cross-segment 16 KiB non-overlap,
- *               and PT_GNU_RELRO containment/boundary/file-offset invariants.
+ *               W^X on PT_LOAD and PT_GNU_STACK, user VA/stack bounds, and
+ *               PT_GNU_RELRO containment/boundary/file-offset invariants.
  *   terminates: O(phnum^2), bounded by KIRA_ART16_MAX_PHNUM.
  *   effects:    writes *out if out != NULL; no static state or heap mutation.
  */
@@ -315,10 +354,52 @@ kira_art16_status_t kira_art16_verify_dm_huge(const kira_huge_buf_t *buf,
                                               uint32_t expected_dex_crc32);
 
 /*
+ * Contract: kira_art16_verify_stack_heap_bounds
+ *   requires:   stack_size > 0, heap_size > 0.
+ *   ensures:    enforces 16 KiB alignment on stack/heap bases and sizes,
+ *               stack_size <= KIRA_ART16_MAX_STACK_BYTES, user VA upper bound,
+ *               overflow-safe range arithmetic, and non-overlap with guard_bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+kira_art16_status_t kira_art16_verify_stack_heap_bounds(uint64_t stack_base,
+                                                        uint64_t stack_size,
+                                                        uint64_t heap_base,
+                                                        uint64_t heap_size,
+                                                        uint64_t guard_bytes);
+
+/*
+ * Contract: kira_art16_score_anomaly_i8
+ *   requires:   none (NULL rep fails closed with 127).
+ *   ensures:    returns 0-float INT8 anomaly score in [0, 127] evaluating 16 KiB
+ *               p_align congruence, cross-segment overlap, RELRO, W^X, bounds,
+ *               and verification status.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+int8_t kira_art16_score_anomaly_i8(const kira_art16_report_t *rep);
+
+/*
+ * Contract: kira_art16_lsm_syscall_guard
+ *   requires:   ev != NULL (NULL fails closed with 127 and ERR_INVAL),
+ *               threshold in [1, 127], rep and out may be NULL.
+ *   ensures:    evaluates 0-float INT8 LSM syscall anomaly score over syscall
+ *               prot/W^X, 16 KiB alignment, domain risk, and optional ELF/APK
+ *               report; blocks if W^X violated or score >= threshold.
+ *   terminates: O(1).
+ *   effects:    writes *out if out != NULL; 0 B .bss, 0 float.
+ */
+kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *ev,
+                                                 const kira_art16_report_t *rep,
+                                                 int8_t threshold,
+                                                 kira_art16_lsm_verdict_t *out);
+
+/*
  * Contract: kira_art16_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff all ELF64, RELRO, APK .so, .dm, .vdex, .odex,
- *               gralloc, hugepage, and scan-table self-tests pass.
+ *   ensures:    returns 0 iff all ELF64, RELRO, W^X, stack/heap bounds, APK .so,
+ *               .dm, .vdex, .odex, gralloc, hugepage, scan-table, and LSM guard
+ *               self-tests pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */

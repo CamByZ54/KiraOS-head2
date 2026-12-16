@@ -24,6 +24,21 @@
 #define KIRA_ELR_PN_XNUM          0xFFFFU
 #define KIRA_ELR_DEFAULT_CLKTCK   100ULL
 
+_Static_assert(sizeof(kira_elr_ehdr_t) <= 64U,
+               "kira_elr_ehdr_t must stay compact");
+_Static_assert(sizeof(kira_elr_phdr_t) == KIRA_ELR_ELF64_PHDR_SIZE,
+               "Elf64_Phdr ABI size must be 56 bytes");
+_Static_assert(sizeof(kira_elr_auxv_t) == 16U,
+               "Elf64_auxv_t ABI size must be 16 bytes");
+_Static_assert((KIRA_ELR_MAX_ARGV + KIRA_ELR_MAX_ENVP) * sizeof(uint64_t) +
+               KIRA_ELR_RANDOM_SIZE < 65536U,
+               "kira_elr_build_stack stack frame must remain < 64 KiB");
+_Static_assert(sizeof(kira_elr_plan_t) +
+               KIRA_ELR_MAX_SEGMENTS * sizeof(kira_elr_phdr_t) < 65536U,
+               "kira_elr_map_elf_arena stack frame must remain < 64 KiB");
+_Static_assert(KIRA_HUGEPAGE_SIZE == (2U * 1024U * 1024U),
+               "Hugepage arena tier must be 2 MiB");
+
 /*
  * Write a 64-bit unsigned integer in little-endian byte order.
  *
@@ -326,7 +341,9 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
     }
 
     if (e_phnum > 0U) {
-        if (e_phnum == KIRA_ELR_PN_XNUM || e_phentsize != KIRA_ELR_ELF64_PHDR_SIZE) {
+        if (e_phnum == KIRA_ELR_PN_XNUM ||
+            e_phentsize != KIRA_ELR_ELF64_PHDR_SIZE ||
+            e_phoff < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE) {
             return KIRA_ELR_ERR_MALFORMED;
         }
         uint64_t table_bytes = (uint64_t)e_phnum * (uint64_t)e_phentsize;
@@ -1170,7 +1187,8 @@ int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
     bool phdr_found = false;
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
-        if (ehdr->e_phoff >= seg->file_offset &&
+        if (seg->copy_bytes > 0ULL &&
+            ehdr->e_phoff >= seg->file_offset &&
             ehdr->e_phoff - seg->file_offset < seg->map_size) {
             uint64_t delta = ehdr->e_phoff - seg->file_offset;
             if (seg->map_vaddr > UINT64_MAX - delta) {
@@ -1285,7 +1303,7 @@ int kira_elr_build_stack(uint8_t *stack_buf,
     for (size_t i = envc; i > 0U; --i) {
         const char *s = envp[i - 1U];
         size_t slen = strlen(s);
-        if (slen >= (size_t)(cursor - stack_base_vaddr)) {
+        if ((uint64_t)slen >= (cursor - stack_base_vaddr)) {
             return KIRA_ELR_ERR_STACK_OVERFLOW;
         }
         size_t len = slen + 1U;
@@ -1298,7 +1316,7 @@ int kira_elr_build_stack(uint8_t *stack_buf,
     for (size_t i = argc; i > 0U; --i) {
         const char *s = argv[i - 1U];
         size_t slen = strlen(s);
-        if (slen >= (size_t)(cursor - stack_base_vaddr)) {
+        if ((uint64_t)slen >= (cursor - stack_base_vaddr)) {
             return KIRA_ELR_ERR_STACK_OVERFLOW;
         }
         size_t len = slen + 1U;
@@ -1567,6 +1585,8 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         return wx_rc;
     }
 
+    int8_t anomaly_score = elr_phdr_anomaly_guard_i8(use_phdrs, use_phnum);
+
     kira_elr_plan_t local_plan;
     int plan_rc = kira_elr_plan_segments(use_phdrs, use_phnum, pie_base, &local_plan);
     kira_huge_free(&tmp_phdr_buf);
@@ -1575,6 +1595,9 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
     }
     if (local_plan.has_wx_segment) {
         return KIRA_ELR_ERR_WX;
+    }
+    if (anomaly_score >= (int8_t)32) {
+        return KIRA_ELR_ERR_MALFORMED;
     }
     if (local_plan.total_span == 0ULL ||
         local_plan.total_span > (uint64_t)SIZE_MAX) {
@@ -1630,10 +1653,9 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
  *
  * Contract:
  *   requires:   arena != NULL and plan != NULL are readable; arena->base != NULL.
- *   ensures:    Rejects any W|X segment with KIRA_ELR_ERR_WX and any out-of-bounds
- *               or misaligned segment with KIRA_ELR_ERR_BOUNDS / KIRA_ELR_ERR_ALIGN.
- *               When arena->mapped_len > 0 on POSIX, applies mprotect() per segment.
- *   terminates: Always terminates in O(plan->count) time.
+ *   ensures:    Rejects any W|X, misaligned, overflowing, out-of-bounds, or
+ *               overlapping segment with KIRA_ELR_ERR_* before applying mprotect().
+ *   terminates: Always terminates in O(plan->count^2) time.
  *   effects:    Updates virtual memory page protections on arena->base when mmap-backed.
  */
 int kira_elr_protect_arena(const kira_elr_arena_t *arena,
@@ -1673,6 +1695,13 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
         }
         if (seg->map_size > (uint64_t)SIZE_MAX) {
             return KIRA_ELR_ERR_OVERFLOW;
+        }
+        for (size_t j = 0U; j < i; ++j) {
+            uint64_t other_start = plan->segments[j].map_vaddr;
+            uint64_t other_end = other_start + plan->segments[j].map_size;
+            if (seg->map_vaddr < other_end && other_start < seg_end) {
+                return KIRA_ELR_ERR_OVERLAP;
+            }
         }
     }
 

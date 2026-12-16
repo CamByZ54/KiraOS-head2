@@ -59,8 +59,9 @@ struct open_how {
 #define NAME_MAX 255
 #endif
 
-#define KIRA_PORTAL_WIRE_MAGIC   0x4B504644U /* "KPFD" */
-#define KIRA_PICKER_STATE_MAGIC  0x4B504252U /* "KPBR" */
+#define KIRA_PORTAL_WIRE_MAGIC        0x4B504644U /* "KPFD" */
+#define KIRA_PICKER_STATE_MAGIC       0x4B504252U /* "KPBR" */
+#define KIRA_PORTAL_STACK_FRAME_LIMIT 65536U
 
 typedef struct {
     uint32_t magic;
@@ -68,6 +69,12 @@ typedef struct {
     uint8_t  writable;
     uint8_t  reserved[3];
 } kira_portal_wire_msg_t;
+
+_Static_assert(sizeof(kira_portal_wire_msg_t) == 12U, "kira_portal_wire_msg_t == 12B");
+_Static_assert((size_t)(NAME_MAX + 1U) <= 1024U, "path component buffer << 64 KiB");
+_Static_assert(sizeof(kira_portal_secctx_req_t) + CMSG_SPACE(sizeof(int) * 4) + 256U <
+                   KIRA_PORTAL_STACK_FRAME_LIMIT,
+               "secctx stack frame < 64 KiB");
 
 #define KIRA_L3_BTREE_MAGIC       0x494E4458U /* "INDX" */
 #define KIRA_L3_BTREE_ORDER       16U
@@ -121,6 +128,9 @@ typedef struct {
     uint32_t        magic;
 } kira_l3_fs_journal_t;
 
+_Static_assert(sizeof(kira_l3_fs_journal_t) <= 128U,
+               "kira_l3_fs_journal_t stack budget <= 128B");
+
 typedef struct {
     uint32_t        magic;
     uint32_t        initialized;
@@ -164,9 +174,9 @@ static kira_l3_fs_journal_t g_portal_audit = {
  * Truss contract (0-float INT8 FS anomaly gate):
  *   requires:   true.
  *   ensures:    returns deterministic INT8 anomaly score in [0, 127];
- *               >= 64 triggers fail-closed blocking of kira_portal_broker_mint_uri().
+ *               >= 64 triggers fail-closed blocking of broker URI minting.
  *   terminates: always (O(1), 0 floating-point ops).
- *   effects:    none (pure).
+ *   effects:    reads g_picker_state.cmsg_trunc_hits (no mutation).
  */
 static int8_t kira_l3_score_fs_anomaly_i8(uint32_t symlink_hits,
                                           uint32_t traversal_hits,
@@ -590,7 +600,8 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         if (fd < 0) {
             if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
                 g_picker_state.symlink_hits++;
-            } else if (fd == -EXDEV && g_picker_state.traversal_hits < UINT32_MAX) {
+            } else if ((fd == -EXDEV || fd == -EPERM) &&
+                       g_picker_state.traversal_hits < UINT32_MAX) {
                 g_picker_state.traversal_hits++;
             }
             return fd;
@@ -610,7 +621,8 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     if (fd < 0) {
         if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
             g_picker_state.symlink_hits++;
-        } else if (fd == -EXDEV && g_picker_state.traversal_hits < UINT32_MAX) {
+        } else if ((fd == -EXDEV || fd == -EPERM) &&
+                   g_picker_state.traversal_hits < UINT32_MAX) {
             g_picker_state.traversal_hits++;
         }
         return fd;
@@ -634,6 +646,9 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     if (fl < 0 || (fl & O_ACCMODE) != want_acc) {
         close(fd);
         return -EACCES;
+    }
+    if ((fl & O_NONBLOCK) != 0) {
+        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     }
 
     int fd_fl = fcntl(fd, F_GETFD);
@@ -907,6 +922,12 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         close(got_fd);
         return -EBADF;
     }
+#ifdef O_PATH
+    if ((fl & O_PATH) != 0) {
+        close(got_fd);
+        return -EBADF;
+    }
+#endif
     int fd_fl = fcntl(got_fd, F_GETFD);
     if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
         (void)fcntl(got_fd, F_SETFD, fd_fl | FD_CLOEXEC);
@@ -1478,6 +1499,12 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
     if (leases == NULL || capacity == 0U || root_dirfd < 0 ||
         rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U || uri_out == NULL) {
         return -EINVAL;
+    }
+    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
+                                    g_picker_state.traversal_hits,
+                                    g_picker_state.uid_mismatch_hits,
+                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
+        return -EACCES;
     }
 
     uint64_t now_ns = picker_now_mono_ns();
@@ -2317,6 +2344,26 @@ int kira_picker_w30_selftest(void) {
 
     kira_portal_broker_sweep(&huge_broker, UINT64_MAX);
     if (huge_broker.active_count != 0U) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+    kira_portal_broker_destroy(&huge_broker);
+
+    /* 8. >4 MiB uncapped 2 MiB MADV_HUGEPAGE broker arena + INT8 FS anomaly fail-closed block */
+    rc = kira_portal_broker_init(&huge_broker, 80000U);
+    if (rc != 0 ||
+        huge_broker.arena.mapped_len < 5U * 1024U * 1024U ||
+        huge_broker.capacity < 80000U ||
+        !kira_huge_truss_buf_valid(&huge_broker.arena, 80000U * sizeof(kira_picker_lease_t))) {
+        rc = (rc != 0) ? rc : -ENOMEM;
+        goto cleanup;
+    }
+    for (size_t i = 0; i < 4U; i++) {
+        (void)kira_portal_broker_mint_uri(&huge_broker, dirfd, "sym.jpg",
+                                          my_uid, 60U, 1U, uri, NULL);
+    }
+    if (kira_portal_broker_mint_uri(&huge_broker, dirfd, "photo.jpg",
+                                    my_uid, 60U, 1U, uri, NULL) != -EACCES) {
         rc = -EPROTO;
         goto cleanup;
     }

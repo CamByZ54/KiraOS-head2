@@ -190,6 +190,21 @@ typedef struct {
     size_t          staging_used;
 } kira_waydroid_launch_plan_t;
 
+_Static_assert(KIRA_WAYDROID_STAGING_MIN_BYTES == KIRA_HUGEPAGE_SIZE,
+               "Staging arena minimum must match 2 MiB hugepage size");
+_Static_assert(sizeof(kira_waydroid_cfg_t) < 65536U,
+               "kira_waydroid_cfg_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_ctrl_t) < 65536U,
+               "kira_waydroid_ctrl_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_intent_t) < 65536U,
+               "kira_waydroid_intent_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_apk_check_t) < 65536U,
+               "kira_waydroid_apk_check_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_isolation_t) < 65536U,
+               "kira_waydroid_isolation_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_launch_plan_t) < 65536U,
+               "kira_waydroid_launch_plan_t must stay < 64 KiB stack frame guard");
+
 /* -------------------------------------------------------------------------
  * Configuration (waydroid.cfg INI) API
  * ------------------------------------------------------------------------- */
@@ -237,14 +252,32 @@ const char *kira_waydroid_cfg_get_prop(const kira_waydroid_cfg_t *cfg,
  * Session State Machine API
  * ------------------------------------------------------------------------- */
 
-/* Returns the uppercase name of a session state ("STOPPED", etc.). */
+/*
+ * Returns the uppercase name of a session state ("STOPPED", etc.).
+ * requires:   any kira_waydroid_state_t enum value.
+ * ensures:    returns static uppercase state string.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 const char *kira_waydroid_state_str(kira_waydroid_state_t state);
 
-/* Parses a state string (case-insensitive) into kira_waydroid_state_t. */
+/*
+ * Parses a state string (case-insensitive) into kira_waydroid_state_t.
+ * requires:   str != NULL, out_state != NULL.
+ * ensures:    writes *out_state on KIRA_WAYDROID_OK, or returns negative error.
+ * terminates: O(1)
+ * effects:    writes *out_state on success.
+ */
 kira_waydroid_err_t kira_waydroid_state_parse(const char *str,
                                               kira_waydroid_state_t *out_state);
 
-/* Returns true if transitioning from `from` to `to` is valid. */
+/*
+ * Returns true if transitioning from `from` to `to` is valid.
+ * requires:   valid or invalid state enum values.
+ * ensures:    returns true iff transition from -> to is permitted.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 bool kira_waydroid_state_can_transition(kira_waydroid_state_t from,
                                         kira_waydroid_state_t to);
 
@@ -252,7 +285,13 @@ bool kira_waydroid_state_can_transition(kira_waydroid_state_t from,
  * Input Validation API (Command Injection Prevention)
  * ------------------------------------------------------------------------- */
 
-/* Validates an Android application package name (e.g. "org.mozilla.firefox"). */
+/*
+ * Validates an Android application package name (e.g. "org.mozilla.firefox").
+ * requires:   pkg may be NULL or NUL-terminated string.
+ * ensures:    returns true iff pkg is a valid Android package identifier.
+ * terminates: O(min(strlen(pkg), KIRA_WAYDROID_PKG_MAX))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_package(const char *pkg);
 
 /*
@@ -260,28 +299,66 @@ bool kira_waydroid_validate_package(const char *pkg);
  *   [a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z0-9_]+)+
  * Enforces a maximum length of 128 chars and rejects "..", spaces,
  * control characters, and shell metacharacters.
+ * requires:   pkg may be NULL or NUL-terminated string.
+ * ensures:    returns true iff pkg matches strict Android package syntax.
+ * terminates: O(min(strlen(pkg), KIRA_WAYDROID_PKG_MAX))
+ * effects:    none (read-only).
  */
 bool kira_waydroid_valid_pkg_name(const char *pkg);
 
 /*
  * Validates an Android .apk file path, rejecting "..", control characters,
  * shell metacharacters, leading '-', and non-".apk" extensions.
+ * requires:   path may be NULL or NUL-terminated string.
+ * ensures:    returns true iff path is a safe .apk path.
+ * terminates: O(min(strlen(path), KIRA_WAYDROID_PATH_MAX))
+ * effects:    none (read-only).
  */
 bool kira_waydroid_valid_apk_path(const char *path);
 
-/* Validates an Android/Waydroid property key (e.g. "persist.waydroid.multi_windows"). */
+/*
+ * Validates an Android/Waydroid property key (e.g. "persist.waydroid.multi_windows").
+ * requires:   key may be NULL or NUL-terminated string.
+ * ensures:    returns true iff key is a safe Waydroid property key.
+ * terminates: O(min(strlen(key), KIRA_WAYDROID_PROP_KEY_MAX))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_prop_key(const char *key);
 
-/* Validates an Android/Waydroid property value (no whitespace or shell chars). */
+/*
+ * Validates an Android/Waydroid property value (no whitespace or shell chars).
+ * requires:   value may be NULL or NUL-terminated string.
+ * ensures:    returns true iff value contains no whitespace, control, or shell chars.
+ * terminates: O(min(strlen(value), KIRA_WAYDROID_PROP_VAL_MAX))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_prop_value(const char *value);
 
-/* Validates an Android intent action (e.g. "android.intent.action.VIEW"). */
+/*
+ * Validates an Android intent action (e.g. "android.intent.action.VIEW").
+ * requires:   action may be NULL or NUL-terminated string.
+ * ensures:    returns true iff action is a valid dotted Android intent action.
+ * terminates: O(min(strlen(action), KIRA_WAYDROID_ACTION_MAX))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_action(const char *action);
 
-/* Validates a safe URI for intent bridging (scheme://... with no shell metachars). */
+/*
+ * Validates a safe URI for intent bridging (scheme://... with no shell metachars).
+ * requires:   uri may be NULL or NUL-terminated string.
+ * ensures:    returns true iff uri is a safe RFC 3986 URI without shell metachars.
+ * terminates: O(min(strlen(uri), KIRA_WAYDROID_URI_MAX))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_uri(const char *uri);
 
-/* Validates a MIME type (e.g. "text/plain", "image/png"). */
+/*
+ * Validates a MIME type (e.g. "text/plain", "image/png").
+ * requires:   mime may be NULL or NUL-terminated string.
+ * ensures:    returns true iff mime matches type/subtype syntax.
+ * terminates: O(min(strlen(mime), 64))
+ * effects:    none (read-only).
+ */
 bool kira_waydroid_validate_mime(const char *mime);
 
 /* -------------------------------------------------------------------------
@@ -298,6 +375,10 @@ bool kira_waydroid_validate_mime(const char *mime);
  * - Rejects zip-slip entry paths containing '..' path components, leading '/',
  *   backslashes, control chars, or embedded NUL bytes.
  * - Verifies AndroidManifest.xml exists and counts classes*.dex and lib/ entries.
+ * requires:   apk_path != NULL; out may be NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff archive is valid and safe; populates *out.
+ * terminates: O(file_size_tail + cd_entries)
+ * effects:    opens/reads apk_path; allocates temporary hugepage/heap arenas; writes *out.
  */
 kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                                                     kira_waydroid_apk_check_t *out);
@@ -306,33 +387,69 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
  * Safe Command Formatting API
  * ------------------------------------------------------------------------- */
 
-/* Formats: waydroid app launch <pkg> */
+/*
+ * Formats: waydroid app launch <pkg>
+ * requires:   pkg != NULL, out != NULL, out_cap > 0.
+ * ensures:    writes validated launch command into out on KIRA_WAYDROID_OK.
+ * terminates: O(strlen(pkg))
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_app_launch(const char *pkg,
                                                     char *out,
                                                     size_t out_cap);
 
-/* Formats: waydroid app install <apk_path> (strict absolute .apk path) */
+/*
+ * Formats: waydroid app install <apk_path> (strict absolute .apk path)
+ * requires:   apk_path != NULL, out != NULL, out_cap > 0.
+ * ensures:    writes validated install command into out on KIRA_WAYDROID_OK.
+ * terminates: O(strlen(apk_path))
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_app_install(const char *apk_path,
                                                      char *out,
                                                      size_t out_cap);
 
-/* Formats: waydroid prop set <key> <value> */
+/*
+ * Formats: waydroid prop set <key> <value>
+ * requires:   key != NULL, value != NULL, out != NULL, out_cap > 0.
+ * ensures:    writes validated prop set command into out on KIRA_WAYDROID_OK.
+ * terminates: O(strlen(key) + strlen(value))
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_prop_set(const char *key,
                                                   const char *value,
                                                   char *out,
                                                   size_t out_cap);
 
-/* Formats: waydroid prop get <key> */
+/*
+ * Formats: waydroid prop get <key>
+ * requires:   key != NULL, out != NULL, out_cap > 0.
+ * ensures:    writes validated prop get command into out on KIRA_WAYDROID_OK.
+ * terminates: O(strlen(key))
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_prop_get(const char *key,
                                                   char *out,
                                                   size_t out_cap);
 
-/* Formats: waydroid prop set persist.waydroid.multi_windows <true|false> */
+/*
+ * Formats: waydroid prop set persist.waydroid.multi_windows <true|false>
+ * requires:   out != NULL, out_cap > 0.
+ * ensures:    writes multi_windows property command into out.
+ * terminates: O(1)
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_multi_window(bool enabled,
                                                       char *out,
                                                       size_t out_cap);
 
-/* Formats width and height property commands for Waydroid window geometry. */
+/*
+ * Formats width and height property commands for Waydroid window geometry.
+ * requires:   out_width_cmd != NULL, out_height_cmd != NULL, width in [240,7680], height in [240,4320].
+ * ensures:    writes width and height property commands on KIRA_WAYDROID_OK.
+ * terminates: O(1)
+ * effects:    writes out_width_cmd and out_height_cmd.
+ */
 kira_waydroid_err_t kira_waydroid_format_window_size(uint32_t width,
                                                      uint32_t height,
                                                      char *out_width_cmd,
@@ -340,7 +457,13 @@ kira_waydroid_err_t kira_waydroid_format_window_size(uint32_t width,
                                                      char *out_height_cmd,
                                                      size_t height_cap);
 
-/* Formats lifecycle commands (session start/stop, container freeze/unfreeze, etc.). */
+/*
+ * Formats lifecycle commands (session start/stop, container freeze/unfreeze, etc.).
+ * requires:   out != NULL, out_cap > 0, valid cmd enum.
+ * ensures:    writes lifecycle command string into out on KIRA_WAYDROID_OK.
+ * terminates: O(1)
+ * effects:    writes out.
+ */
 kira_waydroid_err_t kira_waydroid_format_session_cmd(kira_waydroid_session_cmd_t cmd,
                                                      char *out,
                                                      size_t out_cap);
@@ -351,6 +474,10 @@ kira_waydroid_err_t kira_waydroid_format_session_cmd(kira_waydroid_session_cmd_t
  *   waydroid app intent <uri>
  * Otherwise formats:
  *   waydroid shell am start -a <action> [-d <uri>] [-t <mime>] [-p <pkg>]
+ * requires:   intent != NULL, out != NULL, out_cap > 0.
+ * ensures:    writes validated intent command into out on KIRA_WAYDROID_OK.
+ * terminates: O(1)
+ * effects:    writes out.
  */
 kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t *intent,
                                                     char *out,
@@ -360,21 +487,43 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
  * Controller API
  * ------------------------------------------------------------------------- */
 
-/* Initializes the Waydroid controller in STOPPED state. */
+/*
+ * Initializes the Waydroid controller in STOPPED state.
+ * requires:   ctrl may be NULL or valid pointer.
+ * ensures:    zeroes *ctrl and sets state = KIRA_WAYDROID_STATE_STOPPED.
+ * terminates: O(1)
+ * effects:    writes *ctrl.
+ */
 void kira_waydroid_ctrl_init(kira_waydroid_ctrl_t *ctrl);
 
-/* Loads and validates waydroid.cfg into the controller, syncing known [properties]. */
+/*
+ * Loads and validates waydroid.cfg into the controller, syncing known [properties].
+ * requires:   ctrl != NULL; ini_text != NULL when ini_len > 0.
+ * ensures:    parses, validates, and applies INI configuration to *ctrl.
+ * terminates: O(ini_len)
+ * effects:    mutates *ctrl on success.
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_load_cfg(kira_waydroid_ctrl_t *ctrl,
                                                 const char *ini_text,
                                                 size_t ini_len);
 
-/* Advances the controller session state machine if the transition is legal. */
+/*
+ * Advances the controller session state machine if the transition is legal.
+ * requires:   ctrl != NULL.
+ * ensures:    transitions ctrl->state to next_state iff legal.
+ * terminates: O(1)
+ * effects:    mutates *ctrl on state change.
+ */
 kira_waydroid_err_t kira_waydroid_ctrl_set_state(kira_waydroid_ctrl_t *ctrl,
                                                  kira_waydroid_state_t next_state);
 
 /*
  * Parses `waydroid status` text output and synchronizes controller state,
  * IP address, and vendor_type (if present).
+ * requires:   ctrl != NULL; status_text != NULL when status_len > 0.
+ * ensures:    parses status output and updates ctrl state/ip/vendor_type.
+ * terminates: O(status_len)
+ * effects:    mutates *ctrl.
  */
 kira_waydroid_err_t kira_waydroid_ctrl_sync_status(kira_waydroid_ctrl_t *ctrl,
                                                    const char *status_text,
@@ -383,6 +532,10 @@ kira_waydroid_err_t kira_waydroid_ctrl_sync_status(kira_waydroid_ctrl_t *ctrl,
 /*
  * Updates the controller's multi-window setting and formats the corresponding
  * `waydroid prop set persist.waydroid.multi_windows <true|false>` command.
+ * requires:   ctrl != NULL, out_cmd != NULL, out_cap > 0.
+ * ensures:    writes command into out_cmd and updates ctrl->multi_windows.
+ * terminates: O(1)
+ * effects:    writes out_cmd and ctrl->multi_windows.
  */
 kira_waydroid_err_t kira_waydroid_ctrl_set_multi_window(kira_waydroid_ctrl_t *ctrl,
                                                         bool enabled,
@@ -392,6 +545,10 @@ kira_waydroid_err_t kira_waydroid_ctrl_set_multi_window(kira_waydroid_ctrl_t *ct
 /*
  * Formats a safe `waydroid app launch <pkg>` command.
  * Requires the controller session state to be KIRA_WAYDROID_STATE_RUNNING.
+ * requires:   ctrl != NULL, pkg != NULL, out_cmd != NULL, out_cap > 0, state == RUNNING.
+ * ensures:    writes launch command into out_cmd and increments launch_count.
+ * terminates: O(strlen(pkg))
+ * effects:    writes out_cmd and increments ctrl->launch_count.
  */
 kira_waydroid_err_t kira_waydroid_ctrl_launch_app(kira_waydroid_ctrl_t *ctrl,
                                                   const char *pkg,
@@ -401,6 +558,10 @@ kira_waydroid_err_t kira_waydroid_ctrl_launch_app(kira_waydroid_ctrl_t *ctrl,
 /*
  * Formats a safe intent bridge command.
  * Requires the controller session state to be KIRA_WAYDROID_STATE_RUNNING.
+ * requires:   ctrl != NULL, intent != NULL, out_cmd != NULL, out_cap > 0, state == RUNNING.
+ * ensures:    writes intent command into out_cmd and increments intent_count.
+ * terminates: O(1)
+ * effects:    writes out_cmd and increments ctrl->intent_count.
  */
 kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
                                                    const kira_waydroid_intent_t *intent,
@@ -419,6 +580,10 @@ kira_waydroid_err_t kira_waydroid_ctrl_send_intent(kira_waydroid_ctrl_t *ctrl,
  *   and verifies via lstat() that it is not a symlink, is a UNIX socket
  *   (S_ISSOCK), and is owned by session_uid.
  * Returns KIRA_WAYDROID_OK (0) on success or a negative kira_waydroid_err_t.
+ * requires:   iso != NULL.
+ * ensures:    returns 0 iff binderfs nodes, split_privilege, and Wayland socket are valid.
+ * terminates: O(1) syscall
+ * effects:    lstat() on iso->wl_socket_path if non-empty.
  */
 int kira_waydroid_validate_isolation(const kira_waydroid_isolation_t *iso);
 
@@ -435,6 +600,10 @@ int kira_waydroid_validate_isolation(const kira_waydroid_isolation_t *iso);
  * - Requires install_dir to be a safe absolute path and rejects any path
  *   containing "/data/local/tmp" or "..".
  * Returns 0 on valid bridge config, -1 otherwise.
+ * requires:   binder_node != NULL, apk_abi != NULL, install_dir != NULL.
+ * ensures:    returns 0 iff binder_node, ABI/NDK gate, and install_dir are safe.
+ * terminates: O(PATH_MAX)
+ * effects:    none (read-only).
  */
 int kira_waydroid_validate_apk_bridge(const char *binder_node,
                                       const char *apk_abi,
@@ -445,7 +614,13 @@ int kira_waydroid_validate_apk_bridge(const char *binder_node,
  * Runtime Launch Hardening, 16 KiB Alignment & 2 MiB Staging Arena API
  * ------------------------------------------------------------------------- */
 
-/* Returns true iff value is non-zero and 16 KiB (16384-byte) aligned. */
+/*
+ * Returns true iff value is non-zero and 16 KiB (16384-byte) aligned.
+ * requires:   any uint64_t value.
+ * ensures:    returns true iff value > 0 and (value % 16384) == 0.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 bool kira_waydroid_is_16k_aligned(uint64_t value);
 
 /*
@@ -453,6 +628,10 @@ bool kira_waydroid_is_16k_aligned(uint64_t value);
  * - binder_node must be a safe "/dev/binderfs/<node>" or "/dev/binder[0-9]*" path.
  * - memfd_enforced must be true.
  * - ashmem_path must be NULL/empty (or not "/dev/ashmem") when memfd is enforced.
+ * requires:   binder_node != NULL; ashmem_path may be NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff binderfs, memfd, and ashmem policy pass.
+ * terminates: O(min(strlen(binder_node), KIRA_WAYDROID_PATH_MAX))
+ * effects:    none (read-only).
  */
 kira_waydroid_err_t kira_waydroid_validate_ipc_runtime(const char *binder_node,
                                                        const char *ashmem_path,
@@ -463,6 +642,10 @@ kira_waydroid_err_t kira_waydroid_validate_ipc_runtime(const char *binder_node,
  * - Requires no_new_privs == true, uid != 0, gid != 0.
  * - Rejects any bit in KIRA_WAYDROID_CAP_FORBIDDEN_MASK or outside
  *   KIRA_WAYDROID_CAP_SAFE_MASK.
+ * requires:   any cap_mask, no_new_privs, uid, gid.
+ * ensures:    returns KIRA_WAYDROID_OK iff unprivileged and cap_mask <= SAFE_MASK.
+ * terminates: O(1)
+ * effects:    none (pure).
  */
 kira_waydroid_err_t kira_waydroid_validate_caps(uint64_t cap_mask,
                                                 bool no_new_privs,
@@ -473,11 +656,21 @@ kira_waydroid_err_t kira_waydroid_validate_caps(uint64_t cap_mask,
  * Initializes a launch-plan descriptor and allocates its staging arena
  * (at least KIRA_WAYDROID_STAGING_MIN_BYTES = 2 MiB via kira_huge_alloc,
  * with no 4 MiB cap).
+ * requires:   plan != NULL.
+ * ensures:    allocates >= 2 MiB MADV_HUGEPAGE staging_arena and zeroes *plan.
+ * terminates: O(1) syscall
+ * effects:    allocates anonymous hugepage/heap arena; writes *plan.
  */
 kira_waydroid_err_t kira_waydroid_launch_plan_init(kira_waydroid_launch_plan_t *plan,
                                                    size_t arena_bytes);
 
-/* Releases the launch-plan staging arena via kira_huge_free and zeroes *plan. */
+/*
+ * Releases the launch-plan staging arena via kira_huge_free and zeroes *plan.
+ * requires:   plan may be NULL or initialized launch plan.
+ * ensures:    staging_arena freed and *plan zeroed.
+ * terminates: O(1) syscall
+ * effects:    munmap/free on staging_arena; zeroes *plan.
+ */
 void kira_waydroid_launch_plan_free(kira_waydroid_launch_plan_t *plan);
 
 /*
@@ -487,10 +680,20 @@ void kira_waydroid_launch_plan_free(kira_waydroid_launch_plan_t *plan);
  * - 16 KiB page-size alignment
  * - capability confinement and unprivileged UID/GID
  * - valid >= 2 MiB MADV_HUGEPAGE staging arena bounds
+ * requires:   plan != NULL.
+ * ensures:    returns KIRA_WAYDROID_OK iff all launch plan invariants hold.
+ * terminates: O(PATH_MAX)
+ * effects:    none (read-only).
  */
 kira_waydroid_err_t kira_waydroid_launch_plan_validate(const kira_waydroid_launch_plan_t *plan);
 
-/* Runs the comprehensive Waydroid runtime and hardening selftest suite. */
+/*
+ * Runs the comprehensive Waydroid runtime and hardening selftest suite.
+ * requires:   none.
+ * ensures:    returns 0 iff all Waydroid subsystem and hardening checks pass.
+ * terminates: bounded
+ * effects:    allocates/frees temporary arenas and /tmp test files.
+ */
 int kira_waydroid_selftest(void);
 
 /* -------------------------------------------------------------------------
@@ -506,6 +709,13 @@ typedef struct {
     uint32_t est_reclaim_mib;
 } kira_wd_idle_teardown_plan_t;
 
+/*
+ * Computes zero-idle teardown plan based on idle duration and active windows.
+ * requires:   out != NULL.
+ * ensures:    populates *out with 90s grace and cgroup-kill policy.
+ * terminates: O(1)
+ * effects:    writes *out.
+ */
 int kira_wd_plan_zero_idle_teardown(uint32_t idle_sec,
                                     bool active_windows,
                                     kira_wd_idle_teardown_plan_t *out);
@@ -517,9 +727,23 @@ typedef struct {
     bool rust_binder_ready;
 } kira_wd_binderfs_probe_t;
 
+/*
+ * Probes binderfs and rust_binder readiness under features_dir.
+ * requires:   out != NULL; features_dir may be NULL.
+ * ensures:    populates *out with memfd/suspend/binderfs flags.
+ * terminates: O(1) syscall
+ * effects:    open()/openat() on features_dir; writes *out.
+ */
 int kira_wd_probe_binderfs(const char *features_dir,
                            kira_wd_binderfs_probe_t *out);
 
+/*
+ * Runs idle teardown and binderfs probe selftests.
+ * requires:   none.
+ * ensures:    returns 0 iff all checks pass.
+ * terminates: O(1)
+ * effects:    probes nonexistent path; no persistent state.
+ */
 int kira_wd_w28_selftest(void);
 
 
@@ -541,13 +765,34 @@ _Static_assert(sizeof(kira_wd_binderfs_dev_t) == 264U,
 
 #define KIRA_BINDER_CTL_ADD _IOWR('b', 1, kira_wd_binderfs_dev_t)
 
+/*
+ * Validates a dynamic binderfs device node name.
+ * requires:   name may be NULL or NUL-terminated string.
+ * ensures:    returns 0 iff name is 1..31 chars of [A-Za-z0-9_-] not starting with '-'.
+ * terminates: O(KIRA_WD_BINDER_NAME_MAX)
+ * effects:    none (read-only).
+ */
 int kira_wd_validate_binder_name(const char *name);
 
+/*
+ * Allocates a dynamic binder node via BINDER_CTL_ADD ioctl.
+ * requires:   binder_ctl_path != NULL, node_name != NULL.
+ * ensures:    returns 0 and writes major/minor on success, or negative -errno.
+ * terminates: O(1) syscall
+ * effects:    opens binder_ctl_path; increments internal node counter on success.
+ */
 int kira_wd_binder_ctl_add(const char *binder_ctl_path,
                            const char *node_name,
                            uint32_t *out_major,
                            uint32_t *out_minor);
 
+/*
+ * Runs dynamic binderfs allocator selftests.
+ * requires:   none.
+ * ensures:    returns 0 iff validation and ctl_add error paths pass.
+ * terminates: O(1)
+ * effects:    opens /dev/null briefly.
+ */
 int kira_wd_w29_selftest(void);
 
 
@@ -564,11 +809,25 @@ typedef struct {
     uint32_t flags;
 } kira_prefetch_extent_t;
 
+/*
+ * Probes PSI memory pressure and classifies pressure level.
+ * requires:   psi_path may be NULL (defaults to /proc/pressure/memory).
+ * ensures:    reads avg10 basis points and classifies PSI level.
+ * terminates: O(1) syscall
+ * effects:    opens/reads psi_path; writes optional outputs.
+ */
 int kira_wd_probe_psi_mem(const char *psi_path,
                           uint32_t *some_bp,
                           uint32_t *full_bp,
                           kira_psi_level_t *out_level);
 
+/*
+ * Issues PSI-throttled readahead(2) for profile extents.
+ * requires:   base_dirfd >= 0, rel_file != NULL, n_ext <= KIRA_PREFETCH_MAX_EXTENTS.
+ * ensures:    queues bounded readahead within 15 ms budget and writes *bytes_queued_out.
+ * terminates: O(n_ext)
+ * effects:    openat()/readahead() on rel_file; writes *bytes_queued_out.
+ */
 int kira_wd_prefetch_profile(int base_dirfd,
                              const char *rel_file,
                              const kira_prefetch_extent_t *ext,
@@ -576,6 +835,13 @@ int kira_wd_prefetch_profile(int base_dirfd,
                              kira_psi_level_t psi,
                              size_t *bytes_queued_out);
 
+/*
+ * Runs PSI-v2 prefetcher selftests.
+ * requires:   none.
+ * ensures:    returns 0 iff PSI probe and readahead prefetcher tests pass.
+ * terminates: O(1)
+ * effects:    creates and cleans up temporary directory under /tmp.
+ */
 int kira_wd_w30_selftest(void);
 
 
@@ -609,16 +875,37 @@ typedef struct {
     int      last_errno;
 } kira_wd_freeze_result_t;
 
+/*
+ * Performs two-phase binder freeze followed by cgroup.freeze, rolling back on failure.
+ * requires:   cgroup_freeze_path != NULL, pid > 1.
+ * ensures:    freezes binder then cgroup, or rolls back binder freeze and returns -errno.
+ * terminates: O(1) syscall
+ * effects:    ioctl() on binder_fd; writes cgroup_freeze_path and *out.
+ */
 int kira_wd_binder_freeze_two_phase(int binder_fd,
                                     const char *cgroup_freeze_path,
                                     uint32_t pid,
                                     uint32_t timeout_ms,
                                     kira_wd_freeze_result_t *out);
 
+/*
+ * Thaws cgroup.freeze then binder transactions for pid.
+ * requires:   cgroup_freeze_path != NULL, pid > 1.
+ * ensures:    writes '0' to cgroup_freeze_path and unfreezes binder_fd.
+ * terminates: O(1) syscall
+ * effects:    writes cgroup_freeze_path; ioctl() on binder_fd.
+ */
 int kira_wd_binder_thaw(int binder_fd,
                         const char *cgroup_freeze_path,
                         uint32_t pid);
 
+/*
+ * Runs two-phase binder/cgroup freeze selftests.
+ * requires:   none.
+ * ensures:    returns 0 iff freeze, rollback, and thaw tests pass.
+ * terminates: O(1)
+ * effects:    creates and cleans up temporary file under /tmp.
+ */
 int kira_wd_w31_selftest(void);
 
 
@@ -637,17 +924,45 @@ typedef struct kira_w47_gpufence_timeline {
     uint32_t completed_frames;
 } kira_w47_gpufence_timeline_t;
 
+/*
+ * Initializes GPU fence timeline with clamped max_timeout_ms.
+ * requires:   tl != NULL.
+ * ensures:    zeroes *tl and clamps max_timeout_ms to [1, 1000].
+ * terminates: O(1)
+ * effects:    writes *tl.
+ */
 int kira_w47_gpufence_init(kira_w47_gpufence_timeline_t *tl,
                            uint32_t max_timeout_ms);
 
+/*
+ * Submits a monotonically increasing sync_point on the timeline.
+ * requires:   tl != NULL, acquire_fd >= -1, sync_point > tl->pending_point.
+ * ensures:    advances tl->pending_point to sync_point on 0.
+ * terminates: O(1)
+ * effects:    writes tl->pending_point.
+ */
 int kira_w47_gpufence_submit(kira_w47_gpufence_timeline_t *tl,
                              uint64_t sync_point,
                              int acquire_fd);
 
+/*
+ * Signals completion of sync_point and accounts frame or timeout drop.
+ * requires:   tl != NULL, tl->last_signaled < sync_point <= tl->pending_point.
+ * ensures:    updates last_signaled and records completed_frames or -ETIMEDOUT drop.
+ * terminates: O(1)
+ * effects:    mutates *tl.
+ */
 int kira_w47_gpufence_signal(kira_w47_gpufence_timeline_t *tl,
                              uint64_t sync_point,
                              uint32_t waited_ms);
 
+/*
+ * Runs GPU fence timeline handoff selftests.
+ * requires:   none.
+ * ensures:    returns 0 iff all timeline handoff and timeout checks pass.
+ * terminates: O(1)
+ * effects:    none.
+ */
 int kira_w47_waydroid_gpufence_selftest(void);
 
 
@@ -714,6 +1029,13 @@ typedef struct {
     size_t          staging_capacity;
     size_t          staging_used;
 } kira_waydroid_art_bridge_t;
+
+_Static_assert(sizeof(kira_waydroid_container_isolation_t) < 65536U,
+               "kira_waydroid_container_isolation_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_surfaceflinger_ipc_t) < 65536U,
+               "kira_waydroid_surfaceflinger_ipc_t must stay < 64 KiB stack frame guard");
+_Static_assert(sizeof(kira_waydroid_art_bridge_t) < 65536U,
+               "kira_waydroid_art_bridge_t must stay < 64 KiB stack frame guard");
 
 /*
  * Validates container rootfs and bind-mount isolation policy.

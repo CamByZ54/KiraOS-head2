@@ -244,7 +244,27 @@ kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
                                             uint16_t port,
                                             uint64_t req_rights);
 
-/* 2 MiB MADV_HUGEPAGE arena allocator for kira_ll_domain_t (~304 KiB; never stack-allocate) */
+/*
+ * 2 MiB MADV_HUGEPAGE arena allocator for kira_ll_domain_t (~304 KiB; never stack-allocate).
+ *   kira_ll_domain_arena_init:
+ *     requires:   arena != NULL.
+ *     ensures:    allocates a 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier
+ *                 (KIRA_HUGE_TIER_2M) and zero-initializes arena->dom; returns
+ *                 KIRA_LL_OK on success or KIRA_LL_ERR_ARGS / KIRA_LL_ERR_BUFSIZE.
+ *     terminates: always (O(1) mmap + madvise).
+ *     effects:    allocates 2 MiB HugePage-advised mapping and writes *arena.
+ *   kira_ll_domain_arena_free:
+ *     requires:   arena == NULL or initialized kira_ll_domain_arena_t.
+ *     ensures:    unmaps/frees the 2 MiB arena and zeroes *arena.
+ *     terminates: always (O(1)).
+ *     effects:    releases mapping/memory and clears *arena.
+ *   kira_ll_domain_arena_valid / _get / _reset:
+ *     requires:   arena may be NULL (_valid/_get) or non-NULL (_reset).
+ *     ensures:    _valid/_get check 2 MiB alignment and domain bounds; _reset
+ *                 zeroes *arena->dom in place without unmapping.
+ *     terminates: always (O(1)).
+ *     effects:    _valid/_get are pure; _reset zeroes *arena->dom on KIRA_LL_OK.
+ */
 typedef struct {
     kira_ll_domain_t *dom;
     void             *arena_ptr;
@@ -438,6 +458,23 @@ typedef struct {
     uint32_t  recent_denials;
 } kira_ll_audit_table_t;
 
+/*
+ * 0-float INT8 LSM syscall anomaly guard & 2 MiB MADV_HUGEPAGE audit table (NO 4 MiB cap):
+ *   kira_ll_eval_syscall_anomaly:
+ *     requires:   out_verdict != NULL (ev may be NULL -> fail-closed CRITICAL block).
+ *     ensures:    computes 0-float INT8 score in [0, 100], level, flags, and
+ *                 block (true when score >= 50 or ev invalid); returns
+ *                 KIRA_LL_ERR_ANOMALY when blocked, else KIRA_LL_OK.
+ *     terminates: always (O(1)).
+ *     effects:    writes *out_verdict.
+ *   kira_ll_audit_table_init / _free / _record:
+ *     requires:   tbl != NULL (_init/_record), ev != NULL (_record).
+ *     ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena (unbounded above 4 MiB),
+ *                 records anomaly-scored events in circular ring, and releases
+ *                 the mapping on _free.
+ *     terminates: always (O(1)).
+ *     effects:    manages 2 MiB HugePage arena and updates *tbl / *out_verdict.
+ */
 int  kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
                                   uint32_t recent_denials,
                                   kira_ll_anomaly_verdict_t *out_verdict);

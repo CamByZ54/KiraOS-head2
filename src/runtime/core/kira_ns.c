@@ -7,6 +7,20 @@ _Static_assert(sizeof(kira_ns_snapshot_t) < 65536U,
                "kira_ns_snapshot_t must remain below 64 KiB stack limit");
 _Static_assert(sizeof(kira_ns_jail_t) < 65536U,
                "kira_ns_jail_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_userns_status_t) < 65536U,
+               "kira_ns_userns_status_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_risk_profile_t) < 65536U,
+               "kira_ns_risk_profile_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_isolation_cfg_t) < 65536U,
+               "kira_ns_isolation_cfg_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_mount_entry_t) < 65536U,
+               "kira_ns_mount_entry_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_mount_table_t) < 65536U,
+               "kira_ns_mount_table_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_snapshot_arena_t) < 65536U,
+               "kira_ns_snapshot_arena_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ns_lsm_status_t) < 65536U,
+               "kira_ns_lsm_status_t must remain below 64 KiB stack limit");
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2270,6 +2284,118 @@ int kira_ns_write_id_maps_at(const char *proc_pid_dir,
 }
 
 /*
+ * Contract: relpath_has_real_segment
+ *   requires:   relpath != NULL.
+ *   ensures:    returns true iff relpath contains at least one non-empty segment other than ".".
+ *   terminates: always (bounded by strlen(relpath)).
+ *   effects:    none (pure).
+ */
+static bool relpath_has_real_segment(const char *relpath) {
+    if (relpath == NULL) {
+        return false;
+    }
+    const char *p = relpath;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        if (!(seg_len == 1U && seg_start[0] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: validate_put_old_nofollow
+ *   requires:   new_root_fd >= 0 && put_old_rel != NULL.
+ *   ensures:    walks put_old_rel components under new_root_fd with O_NOFOLLOW; rejects symlinks (-ELOOP)
+ *               and non-directories (-ENOTDIR) while permitting missing final component (ENOENT).
+ *   terminates: always (bounded by strlen(put_old_rel)).
+ *   effects:    opens/closes directory descriptors under new_root_fd (read-only).
+ */
+static int validate_put_old_nofollow(int new_root_fd, const char *put_old_rel) {
+    if (new_root_fd < 0 || put_old_rel == NULL) {
+        return -EINVAL;
+    }
+    int cur_fd = dup(new_root_fd);
+    if (cur_fd < 0) {
+        int saved = (errno != 0) ? errno : EBADF;
+        return -saved;
+    }
+
+    const char *p = put_old_rel;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        while (*p == '/') {
+            p++;
+        }
+        bool is_last = (*p == '\0');
+
+        if (seg_len == 1U && seg_start[0] == '.') {
+            continue;
+        }
+        if (seg_len >= KIRA_NS_PATH_MAX) {
+            close(cur_fd);
+            return -ENAMETOOLONG;
+        }
+        char seg[KIRA_NS_PATH_MAX];
+        memcpy(seg, seg_start, seg_len);
+        seg[seg_len] = '\0';
+
+        struct stat st;
+        if (fstatat(cur_fd, seg, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(st.st_mode)) {
+                close(cur_fd);
+                return -ELOOP;
+            }
+            if (!S_ISDIR(st.st_mode)) {
+                close(cur_fd);
+                return -ENOTDIR;
+            }
+            if (!is_last) {
+                errno = 0;
+                int next_fd = openat(cur_fd, seg,
+                                     O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                int saved = errno;
+                close(cur_fd);
+                if (next_fd < 0) {
+                    return -((saved != 0) ? saved : ELOOP);
+                }
+                cur_fd = next_fd;
+            }
+        } else if (errno == ENOENT && is_last) {
+            break;
+        } else {
+            int saved = (errno != 0) ? errno : EACCES;
+            close(cur_fd);
+            return -saved;
+        }
+    }
+
+    close(cur_fd);
+    return 0;
+}
+
+/*
  * Contract: kira_ns_harden_mount_ns
  *   requires:   new_root != NULL (abs, != "/", real dir), put_old_rel != NULL (safe relative path).
  *   ensures:    applies MS_REC|MS_PRIVATE on "/", bind-mounts new_root onto itself, calls pivot_root,
@@ -2287,28 +2413,27 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     if (vrc != 0) {
         return vrc;
     }
+    if (!relpath_has_real_segment(put_old_rel)) {
+        return -EINVAL;
+    }
+
+    char canon_root[KIRA_NS_PATH_MAX];
+    if (resolve_canonical_path(new_root, canon_root, sizeof(canon_root), 0) != 0 ||
+        strcmp(canon_root, "/") == 0) {
+        return -EINVAL;
+    }
 
     errno = 0;
-    int new_root_fd = open(new_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int new_root_fd = open(canon_root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (new_root_fd < 0) {
         int saved_errno = (errno != 0) ? errno : ENOTDIR;
         return -saved_errno;
     }
 
-    struct stat old_st;
-    if (fstatat(new_root_fd, put_old_rel, &old_st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (S_ISLNK(old_st.st_mode)) {
-            close(new_root_fd);
-            return -ELOOP;
-        }
-        if (!S_ISDIR(old_st.st_mode)) {
-            close(new_root_fd);
-            return -ENOTDIR;
-        }
-    } else if (errno != ENOENT) {
-        int saved_errno = (errno != 0) ? errno : EACCES;
+    int old_rc = validate_put_old_nofollow(new_root_fd, put_old_rel);
+    if (old_rc != 0) {
         close(new_root_fd);
-        return -saved_errno;
+        return old_rc;
     }
 
 #if defined(SYS_mount) && defined(SYS_pivot_root) && defined(SYS_umount2)
@@ -2510,14 +2635,40 @@ int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
     if (cfg->ns_flags == 0U || (cfg->ns_flags & ~KIRA_NS_POLICY_HARDENED) != 0U) {
         return -EINVAL;
     }
-    if ((cfg->ns_flags & KIRA_NS_FLAG_USER) != 0U &&
-        (cfg->uid_len == 0U || cfg->gid_len == 0U)) {
-        return -EINVAL;
+    if ((cfg->ns_flags & KIRA_NS_FLAG_USER) != 0U) {
+        if (cfg->uid_len == 0U || cfg->gid_len == 0U) {
+            return -EINVAL;
+        }
+        if (cfg->inside_uid > UINT32_MAX - cfg->uid_len ||
+            cfg->outside_uid > UINT32_MAX - cfg->uid_len ||
+            cfg->inside_gid > UINT32_MAX - cfg->gid_len ||
+            cfg->outside_gid > UINT32_MAX - cfg->gid_len) {
+            return -EOVERFLOW;
+        }
     }
-    if (cfg->new_root != NULL &&
-        (cfg->new_root[0] != '/' || strcmp(cfg->new_root, "/") == 0 ||
-         has_control_chars(cfg->new_root) || has_dotdot_segment(cfg->new_root))) {
-        return -EINVAL;
+    if ((cfg->ns_flags & KIRA_NS_FLAG_UTS) != 0U) {
+        if (cfg->hostname != NULL && cfg->hostname[0] != '\0' &&
+            !validate_uts_name(cfg->hostname)) {
+            return -EINVAL;
+        }
+        if (cfg->domainname != NULL && cfg->domainname[0] != '\0' &&
+            !validate_uts_name(cfg->domainname)) {
+            return -EINVAL;
+        }
+    }
+    if (cfg->new_root != NULL) {
+        if (cfg->new_root[0] != '/' || strcmp(cfg->new_root, "/") == 0 ||
+            has_control_chars(cfg->new_root) || has_dotdot_segment(cfg->new_root)) {
+            return -EINVAL;
+        }
+        const char *put_old = (cfg->put_old_rel != NULL) ? cfg->put_old_rel : "old_root";
+        int pvrc = validate_relpath_beneath(put_old);
+        if (pvrc != 0) {
+            return pvrc;
+        }
+        if (!relpath_has_real_segment(put_old)) {
+            return -EINVAL;
+        }
     }
 
     int rc = kira_ns_unshare_isolated(cfg->ns_flags);
@@ -2654,8 +2805,26 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
     entry->dev_major = maj;
     entry->dev_minor = min;
     snprintf(entry->mount_point, sizeof(entry->mount_point), "%s", mnt_pt);
-    entry->is_read_only = (strncmp(mnt_opts, "ro", 2U) == 0 &&
-                           (mnt_opts[2] == '\0' || mnt_opts[2] == ','));
+    entry->is_read_only = false;
+    {
+        const char *opt_p = mnt_opts;
+        while (*opt_p != '\0') {
+            const char *opt_end = opt_p;
+            while (*opt_end != '\0' && *opt_end != ',') {
+                opt_end++;
+            }
+            if ((size_t)(opt_end - opt_p) == 2U &&
+                opt_p[0] == 'r' && opt_p[1] == 'o') {
+                entry->is_read_only = true;
+                break;
+            }
+            if (*opt_end == ',') {
+                opt_p = opt_end + 1;
+            } else {
+                break;
+            }
+        }
+    }
 
     const char *p = line + consumed;
     bool found_sep = false;
@@ -2708,8 +2877,9 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
 /*
  * Contract: kira_ns_mount_table_parse
  *   requires:   table != NULL && table->initialized && mountinfo_path != NULL && mountinfo_path[0] == '/'.
- *   ensures:    opens mountinfo_path with O_NOFOLLOW, parses up to table->capacity lines using bounded
- *               stack buffer (< 2 KiB), and updates count/shared_count/private_count; returns 0 or -errno.
+ *   ensures:    opens mountinfo_path with O_NOFOLLOW, verifies regular file, parses up to table->capacity
+ *               lines using bounded stack buffer (< 2 KiB), and updates count/shared_count/private_count;
+ *               returns 0 or -errno.
  *   terminates: always (bounded by file EOF or table->capacity).
  *   effects:    reads mountinfo_path and writes table->entries.
  */
@@ -2728,6 +2898,17 @@ int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
         return -saved;
     }
 
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved = (errno != 0) ? errno : EIO;
+        close(fd);
+        return -saved;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
+    }
+
     FILE *fp = fdopen(fd, "r");
     if (fp == NULL) {
         int saved = (errno != 0) ? errno : ENOMEM;
@@ -2742,6 +2923,13 @@ int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
     char line[1536];
     while (table->count < table->capacity &&
            fgets(line, (int)sizeof(line), fp) != NULL) {
+        size_t llen = strlen(line);
+        if (llen > 0U && line[llen - 1U] != '\n') {
+            int ch = 0;
+            while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+                /* discard remainder of oversized line */
+            }
+        }
         kira_ns_mount_entry_t *dst = &table->entries[table->count];
         if (parse_mountinfo_line(line, dst) == 0) {
             if (dst->is_shared) {
@@ -2850,51 +3038,74 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
 
     int lfd = open(lsm_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (lfd >= 0) {
-        char lbuf[256];
-        ssize_t n = read(lfd, lbuf, sizeof(lbuf) - 1U);
-        close(lfd);
-        if (n > 0) {
-            lbuf[n] = '\0';
-            out->parsed_lsm = true;
-            if (strstr(lbuf, "capability") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_CAPABILITY;
-            }
-            if (strstr(lbuf, "apparmor") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_APPARMOR;
-            }
-            if (strstr(lbuf, "selinux") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_SELINUX;
-            }
-            if (strstr(lbuf, "yama") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_YAMA;
-            }
-            if (strstr(lbuf, "lockdown") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_LOCKDOWN;
-            }
-            if (strstr(lbuf, "landlock") != NULL) {
-                out->active_lsm_mask |= KIRA_LSM_LANDLOCK;
+        struct stat lst;
+        if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode)) {
+            char lbuf[256];
+            ssize_t n = read(lfd, lbuf, sizeof(lbuf) - 1U);
+            if (n > 0) {
+                lbuf[n] = '\0';
+                out->parsed_lsm = true;
+                const char *lp = lbuf;
+                while (*lp != '\0') {
+                    while (*lp == ',' || isspace((unsigned char)*lp)) {
+                        lp++;
+                    }
+                    if (*lp == '\0') {
+                        break;
+                    }
+                    const char *tok = lp;
+                    while (*lp != '\0' && *lp != ',' && !isspace((unsigned char)*lp)) {
+                        lp++;
+                    }
+                    size_t tlen = (size_t)(lp - tok);
+                    if (tlen == 10U && strncmp(tok, "capability", 10U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_CAPABILITY;
+                    } else if (tlen == 8U && strncmp(tok, "apparmor", 8U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_APPARMOR;
+                    } else if (tlen == 7U && strncmp(tok, "selinux", 7U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_SELINUX;
+                    } else if (tlen == 4U && strncmp(tok, "yama", 4U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_YAMA;
+                    } else if (tlen == 8U && strncmp(tok, "lockdown", 8U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_LOCKDOWN;
+                    } else if (tlen == 8U && strncmp(tok, "landlock", 8U) == 0) {
+                        out->active_lsm_mask |= KIRA_LSM_LANDLOCK;
+                    }
+                }
             }
         }
+        close(lfd);
     }
 
     int sfd = open(proc_status_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd >= 0) {
-        FILE *fp = fdopen(sfd, "r");
-        if (fp != NULL) {
-            out->parsed_status = true;
-            char line[256];
-            while (fgets(line, (int)sizeof(line), fp) != NULL) {
-                if (strncmp(line, "Seccomp:", 8U) == 0) {
-                    int val = atoi(line + 8);
-                    if (val >= 0 && val <= 2) {
-                        out->seccomp_mode = (uint8_t)val;
+        struct stat sst;
+        if (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode)) {
+            FILE *fp = fdopen(sfd, "r");
+            if (fp != NULL) {
+                out->parsed_status = true;
+                char line[256];
+                while (fgets(line, (int)sizeof(line), fp) != NULL) {
+                    if (strncmp(line, "Seccomp:", 8U) == 0) {
+                        errno = 0;
+                        char *endp = NULL;
+                        long val = strtol(line + 8, &endp, 10);
+                        if (errno == 0 && endp != line + 8 && val >= 0L && val <= 2L) {
+                            out->seccomp_mode = (uint8_t)val;
+                        }
+                    } else if (strncmp(line, "NoNewPrivs:", 11U) == 0) {
+                        errno = 0;
+                        char *endp = NULL;
+                        long val = strtol(line + 11, &endp, 10);
+                        if (errno == 0 && endp != line + 11) {
+                            out->no_new_privs = (val != 0L);
+                        }
                     }
-                } else if (strncmp(line, "NoNewPrivs:", 11U) == 0) {
-                    int val = atoi(line + 11);
-                    out->no_new_privs = (val != 0);
                 }
+                fclose(fp);
+            } else {
+                close(sfd);
             }
-            fclose(fp);
         } else {
             close(sfd);
         }
@@ -3255,7 +3466,11 @@ int kira_ns_hardening_selftest(void) {
     }
     if (kira_ns_harden_mount_ns(NULL, "old_root") != -EINVAL ||
         kira_ns_harden_mount_ns("/", "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("//", "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("/.", "old_root") != -EINVAL ||
         kira_ns_harden_mount_ns("relative/root", "old_root") != -EINVAL ||
+        kira_ns_harden_mount_ns("/tmp", ".") != -EINVAL ||
+        kira_ns_harden_mount_ns("/tmp", "./.") != -EINVAL ||
         kira_ns_harden_mount_ns("/tmp", "../escape") != -EXDEV ||
         kira_ns_harden_mount_ns("/tmp", "/abs") != -EXDEV) {
         return -1;
@@ -3334,19 +3549,41 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
     if (kira_ns_mount_table_parse(&mtable, "/proc/self/mountinfo") != 0 ||
-        mtable.count == 0U) {
+        mtable.count == 0U ||
+        kira_ns_mount_table_parse(&mtable, "/tmp") != -EISDIR) {
         kira_ns_mount_table_free(&mtable);
         return -1;
     }
 
     /* 6. UTS / PID / isolation negative-input & path-traversal guards */
+    kira_ns_isolation_cfg_t bad_iso_ovf;
+    memset(&bad_iso_ovf, 0, sizeof(bad_iso_ovf));
+    bad_iso_ovf.ns_flags = KIRA_NS_FLAG_USER;
+    bad_iso_ovf.inside_uid = UINT32_MAX;
+    bad_iso_ovf.uid_len = 1U;
+    bad_iso_ovf.gid_len = 1U;
+
+    kira_ns_isolation_cfg_t bad_iso_uts;
+    memset(&bad_iso_uts, 0, sizeof(bad_iso_uts));
+    bad_iso_uts.ns_flags = KIRA_NS_FLAG_UTS;
+    bad_iso_uts.hostname = "bad\nhost";
+
+    kira_ns_isolation_cfg_t bad_iso_old;
+    memset(&bad_iso_old, 0, sizeof(bad_iso_old));
+    bad_iso_old.ns_flags = KIRA_NS_FLAG_MNT;
+    bad_iso_old.new_root = "/tmp";
+    bad_iso_old.put_old_rel = ".";
+
     if (kira_ns_setup_uts(NULL, NULL) != -EINVAL ||
         kira_ns_setup_uts("", NULL) != -EINVAL ||
         kira_ns_setup_uts("bad\nhost", NULL) != -EINVAL ||
         kira_ns_setup_pid_proc(NULL) != -EINVAL ||
         kira_ns_setup_pid_proc("/") != -EINVAL ||
         kira_ns_setup_pid_proc("/tmp/../proc") != -EINVAL ||
-        kira_ns_setup_isolation(NULL) != -EINVAL) {
+        kira_ns_setup_isolation(NULL) != -EINVAL ||
+        kira_ns_setup_isolation(&bad_iso_ovf) != -EOVERFLOW ||
+        kira_ns_setup_isolation(&bad_iso_uts) != -EINVAL ||
+        kira_ns_setup_isolation(&bad_iso_old) != -EINVAL) {
         kira_ns_mount_table_free(&mtable);
         return -1;
     }

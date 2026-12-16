@@ -321,10 +321,35 @@ typedef struct {
     uint64_t                auth_deny_count;
 } kira_aks_vault_t;
 
+/* 0-float INT8 anomaly guard threshold (scores >= threshold indicate elevated risk) */
+#define KIRA_AKS_ANOMALY_THRESHOLD_I8 ((int8_t)32)
+
+/* Compile-time stack frame guards: ensure no keystore type reaches >= 64 KiB */
+_Static_assert(sizeof(kira_aks_auth_attrs_t)  < 65536U, "kira_aks_auth_attrs_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_key_entry_t)   < 65536U, "kira_aks_key_entry_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_sealed_blob_t) < 65536U, "kira_aks_sealed_blob_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_cert_entry_t)  < 65536U, "kira_aks_cert_entry_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_cert_chain_t)  < 65536U, "kira_aks_cert_chain_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_decision_t)    < 65536U, "kira_aks_decision_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_attestation_t) < 65536U, "kira_aks_attestation_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_attest_policy_t) < 65536U, "kira_aks_attest_policy_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_audit_entry_t) < 65536U, "kira_aks_audit_entry_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_store_t)       < 65536U, "kira_aks_store_t >= 64 KiB");
+_Static_assert(sizeof(kira_aks_vault_t)       < 65536U, "kira_aks_vault_t >= 64 KiB");
+
 /* ---- Store lifecycle & platform state ---- */
 
 /*
  * Non-elidable zeroization of sensitive memory via explicit_bzero + volatile barrier.
+ * requires:   buf != NULL implies [buf, buf + len) is writable.
+ * ensures:    every byte in [buf, buf + len) is set to 0 when buf != NULL && len > 0.
+ * terminates: O(len)
+ * effects:    writes zeros to [buf, buf + len).
+ */
+void kira_aks_memzero(void *buf, size_t len);
+
+/*
+ * Alias for kira_aks_memzero: non-elidable zeroization of sensitive memory.
  * requires:   buf != NULL implies [buf, buf + len) is writable.
  * ensures:    every byte in [buf, buf + len) is set to 0 when buf != NULL && len > 0.
  * terminates: O(len)
@@ -953,6 +978,45 @@ size_t kira_aks_vault_get_audit_count(const kira_aks_vault_t *vault);
 kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
                                                   size_t index,
                                                   kira_aks_audit_entry_t *out_entry);
+
+/* ---- 0-float INT8 KeyMint / Keystore anomaly guard ---- */
+
+/*
+ * 0-float deterministic INT8 anomaly guard for a fixed store operation request.
+ * Evaluates UID/namespace isolation, key-blob MAC integrity, slot lifecycle state,
+ * anti-rollback epoch, verified boot/lock posture, purpose, time window, auth recency,
+ * per-boot usage remaining, and store deny/allow ratio using pure integer arithmetic.
+ * requires:   none (fail-closed 127 on NULL/invalid store, domain, alias, or purpose).
+ * ensures:    returns clamped INT8 score in [0, 127]; 0 for a clean, hardware-backed,
+ *             authorized request; 127 on invalid args, corrupted state, or MAC tampering.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    none (read-only, 0 floating-point operations).
+ */
+int8_t kira_aks_score_anomaly_i8(const kira_aks_store_t *store,
+                                 kira_aks_key_domain_t domain,
+                                 uint32_t uid,
+                                 int64_t namespace_id,
+                                 const char *alias,
+                                 uint32_t purpose,
+                                 uint64_t now_sec,
+                                 uint64_t last_user_auth_sec);
+
+/*
+ * 0-float deterministic INT8 anomaly guard for a 2 MiB MADV_HUGEPAGE vault request.
+ * requires:   none (fail-closed 127 on NULL/invalid vault, corrupted arena, or invalid args).
+ * ensures:    returns clamped INT8 score in [0, 127]; 0 for a clean, hardware-backed,
+ *             authorized request; 127 on invalid args, corrupted arena, or MAC tampering.
+ * terminates: O(vault->key_capacity)
+ * effects:    none (read-only, 0 floating-point operations).
+ */
+int8_t kira_aks_vault_score_anomaly_i8(const kira_aks_vault_t *vault,
+                                       kira_aks_key_domain_t domain,
+                                       uint32_t uid,
+                                       int64_t namespace_id,
+                                       const char *alias,
+                                       uint32_t purpose,
+                                       uint64_t now_sec,
+                                       uint64_t last_user_auth_sec);
 
 /* ---- Human-readable helpers & selftest ---- */
 

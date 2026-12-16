@@ -34,7 +34,7 @@
  * terminates: O(len)
  * effects:    writes zeros to [buf, buf + len).
  */
-void kira_aks_zeroize(void *buf, size_t len) {
+void kira_aks_memzero(void *buf, size_t len) {
     if (buf == NULL || len == 0U) {
         return;
     }
@@ -51,6 +51,17 @@ void kira_aks_zeroize(void *buf, size_t len) {
     volatile const unsigned char *vp = (volatile const unsigned char *)buf;
     (void)*vp;
     atomic_signal_fence(memory_order_seq_cst);
+}
+
+/*
+ * Alias for kira_aks_memzero: non-elidable zeroization of sensitive memory.
+ * requires:   buf != NULL implies [buf, buf + len) is writable.
+ * ensures:    every byte in [buf, buf + len) is set to 0 when buf != NULL && len > 0.
+ * terminates: O(len)
+ * effects:    writes zeros to [buf, buf + len).
+ */
+void kira_aks_zeroize(void *buf, size_t len) {
+    kira_aks_memzero(buf, len);
 }
 
 /* ============================================================================
@@ -94,6 +105,10 @@ typedef struct {
     uint64_t               *auth_allow_count;
     uint64_t               *auth_deny_count;
 } aks_store_view_t;
+
+_Static_assert(sizeof(aks_sha256_ctx_t)      < 65536U, "aks_sha256_ctx_t >= 64 KiB");
+_Static_assert(sizeof(aks_hmac_sha256_ctx_t) < 65536U, "aks_hmac_sha256_ctx_t >= 64 KiB");
+_Static_assert(sizeof(aks_store_view_t)      < 65536U, "aks_store_view_t >= 64 KiB");
 
 static const uint32_t aks_sha256_k[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -1270,6 +1285,7 @@ static void aks_encode_der_cert_tier(const uint8_t root_attest_key[KIRA_AKS_DIGE
     cert->der_bytes[3] = (uint8_t)pos;
     memcpy(&cert->der_bytes[4], body, pos);
     cert->der_len = (uint16_t)(4U + pos);
+    kira_aks_memzero(body, sizeof(body));
 
     static const uint8_t cert_domain[] = "KIRAOS-KEYMINT-CERT-ENTRY-V1";
     aks_hmac_sha256_ctx_t cctx;
@@ -1433,7 +1449,8 @@ static kira_aks_status_t aks_view_suspend_key_ns(aks_store_view_t *view,
                                                  uint32_t uid,
                                                  int64_t namespace_id,
                                                  const char *alias) {
-    if (view == NULL || view->keys == NULL || !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
         return KIRA_AKS_ERR_INVAL;
     }
     ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
@@ -1442,6 +1459,12 @@ static kira_aks_status_t aks_view_suspend_key_ns(aks_store_view_t *view,
         return KIRA_AKS_ERR_NOT_FOUND;
     }
     kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (!aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+        aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_SUSPEND,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, KIRA_AKS_DENY_BLOB_TAMPERED);
+        return KIRA_AKS_ERR_DENIED;
+    }
     if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
         return KIRA_AKS_ERR_BAD_STATE;
     }
@@ -1464,7 +1487,8 @@ static kira_aks_status_t aks_view_resume_key_ns(aks_store_view_t *view,
                                                 uint32_t uid,
                                                 int64_t namespace_id,
                                                 const char *alias) {
-    if (view == NULL || view->keys == NULL || !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        !aks_valid_domain(domain) || !aks_valid_alias(alias)) {
         return KIRA_AKS_ERR_INVAL;
     }
     ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
@@ -1473,6 +1497,12 @@ static kira_aks_status_t aks_view_resume_key_ns(aks_store_view_t *view,
         return KIRA_AKS_ERR_NOT_FOUND;
     }
     kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (!aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+        aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_RESUME,
+                              domain, uid, namespace_id, entry->key_handle,
+                              false, KIRA_AKS_DENY_BLOB_TAMPERED);
+        return KIRA_AKS_ERR_DENIED;
+    }
     if (entry->revoked || entry->slot_state != KIRA_AKS_SLOT_SUSPENDED) {
         return KIRA_AKS_ERR_BAD_STATE;
     }
@@ -1617,6 +1647,14 @@ static kira_aks_status_t aks_view_advance_epoch(aks_store_view_t *view, uint32_t
     if (view->keys != NULL && view->root_attest_key != NULL) {
         for (size_t i = 0U; i < view->key_capacity; ++i) {
             if (view->keys[i].in_use && view->keys[i].attrs.rollback_resistant) {
+                if (!aks_verify_key_blob_digest(view->root_attest_key, &view->keys[i])) {
+                    aks_view_record_audit(view, 0U, KIRA_AKS_AUDIT_EPOCH_STEP,
+                                          view->keys[i].domain, view->keys[i].uid,
+                                          view->keys[i].namespace_id,
+                                          view->keys[i].key_handle,
+                                          false, KIRA_AKS_DENY_BLOB_TAMPERED);
+                    continue;
+                }
                 if (view->keys[i].min_allowed_epoch < new_epoch) {
                     view->keys[i].min_allowed_epoch = new_epoch;
                     aks_compute_key_blob_digest(view->root_attest_key,
@@ -1719,7 +1757,9 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
     }
     if (entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
         decision->allowed = false;
-        decision->reason = KIRA_AKS_DENY_KEY_SUSPENDED;
+        decision->reason = (entry->slot_state == KIRA_AKS_SLOT_SUSPENDED)
+                               ? KIRA_AKS_DENY_KEY_SUSPENDED
+                               : KIRA_AKS_DENY_BLOB_TAMPERED;
         (*view->auth_deny_count)++;
         aks_view_record_audit(view, now_sec, KIRA_AKS_AUDIT_AUTHORIZE,
                               domain, uid, namespace_id, entry->key_handle,
@@ -1911,16 +1951,19 @@ static kira_aks_status_t aks_verify_sealed_blob_with_key(
         blob->sealed_key_len > KIRA_AKS_MAX_SEALED_KEY_LEN) {
         return KIRA_AKS_ERR_INVAL;
     }
-    if (current_epoch < blob->min_allowed_epoch ||
-        (blob->attrs.rollback_resistant && blob->epoch < current_epoch)) {
-        return KIRA_AKS_ERR_ROLLBACK;
-    }
-
     uint8_t expected_mac[KIRA_AKS_DIGEST_LEN];
     aks_compute_sealed_blob_mac(root_attest_key, blob, expected_mac);
     bool ok = aks_consttime_eq(expected_mac, blob->mac, KIRA_AKS_DIGEST_LEN);
-    kira_aks_zeroize(expected_mac, sizeof(expected_mac));
-    return ok ? KIRA_AKS_OK : KIRA_AKS_ERR_DENIED;
+    kira_aks_memzero(expected_mac, sizeof(expected_mac));
+    if (!ok) {
+        return KIRA_AKS_ERR_DENIED;
+    }
+    if (blob->epoch < blob->min_allowed_epoch ||
+        current_epoch < blob->min_allowed_epoch ||
+        (blob->attrs.rollback_resistant && blob->epoch < current_epoch)) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
+    return KIRA_AKS_OK;
 }
 
 /*
@@ -2135,9 +2178,6 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
         chain->key_handle != expected_key_handle) {
         return KIRA_AKS_ERR_ATTEST_FAIL;
     }
-    if (chain->anti_rollback_epoch < min_epoch) {
-        return KIRA_AKS_ERR_ROLLBACK;
-    }
 
     static const uint8_t cert_domain[] = "KIRAOS-KEYMINT-CERT-ENTRY-V1";
     for (uint32_t tier = 0U; tier < chain->cert_count; ++tier) {
@@ -2154,7 +2194,7 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
         aks_hmac_sha256_update(&cctx, c->der_bytes, c->der_len);
         aks_hmac_sha256_final(&cctx, expected_cert_mac);
         bool cert_ok = aks_consttime_eq(expected_cert_mac, c->cert_mac, KIRA_AKS_DIGEST_LEN);
-        kira_aks_zeroize(expected_cert_mac, sizeof(expected_cert_mac));
+        kira_aks_memzero(expected_cert_mac, sizeof(expected_cert_mac));
         if (!cert_ok) {
             return KIRA_AKS_ERR_ATTEST_FAIL;
         }
@@ -2163,8 +2203,14 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
     uint8_t expected_chain_mac[KIRA_AKS_DIGEST_LEN];
     aks_compute_cert_chain_digest(root_attest_key, chain, expected_chain_mac);
     bool chain_ok = aks_consttime_eq(expected_chain_mac, chain->chain_digest, KIRA_AKS_DIGEST_LEN);
-    kira_aks_zeroize(expected_chain_mac, sizeof(expected_chain_mac));
-    return chain_ok ? KIRA_AKS_OK : KIRA_AKS_ERR_ATTEST_FAIL;
+    kira_aks_memzero(expected_chain_mac, sizeof(expected_chain_mac));
+    if (!chain_ok) {
+        return KIRA_AKS_ERR_ATTEST_FAIL;
+    }
+    if (chain->anti_rollback_epoch < min_epoch) {
+        return KIRA_AKS_ERR_ROLLBACK;
+    }
+    return KIRA_AKS_OK;
 }
 
 /* ============================================================================
@@ -3237,6 +3283,171 @@ kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
 }
 
 /* ============================================================================
+ * 0-float INT8 KeyMint / Keystore anomaly guard
+ * ============================================================================ */
+
+/*
+ * Evaluate 0-float deterministic INT8 anomaly score over a store view.
+ * requires:   none (fail-closed 127 on NULL/invalid view or args).
+ * ensures:    returns clamped INT8 score in [0, 127] with zero floating-point ops;
+ *             returns 0 for a clean, hardware-backed, verified-boot authorized op,
+ *             and 127 on invalid inputs, corrupted state, or key-blob MAC tampering.
+ * terminates: O(view->key_capacity)
+ * effects:    none (read-only, 0 floating-point operations).
+ */
+static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
+                                        kira_aks_key_domain_t domain,
+                                        uint32_t uid,
+                                        int64_t namespace_id,
+                                        const char *alias,
+                                        uint32_t purpose,
+                                        uint64_t now_sec,
+                                        uint64_t last_user_auth_sec) {
+    if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        view->key_count == NULL || view->device_locked == NULL ||
+        view->verified_boot_state == NULL || view->boot_device_locked == NULL ||
+        view->auth_allow_count == NULL || view->auth_deny_count == NULL) {
+        return (int8_t)127;
+    }
+    if (*view->key_count > view->key_capacity ||
+        !aks_valid_domain(domain) ||
+        !aks_valid_alias(alias) ||
+        !aks_valid_single_purpose(purpose)) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+    uint64_t allow_cnt = *view->auth_allow_count;
+    uint64_t deny_cnt = *view->auth_deny_count;
+    if (deny_cnt > 8U && allow_cnt <= (UINT64_MAX / 2U) && deny_cnt > (allow_cnt * 2U)) {
+        score += 16;
+    }
+
+    ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
+                                    domain, uid, namespace_id, alias);
+    if (slot < 0) {
+        bool other_uid = false;
+        bool other_ns = false;
+        aks_alias_exists_other_scope(view->keys, view->key_capacity,
+                                     domain, uid, namespace_id, alias,
+                                     &other_uid, &other_ns);
+        if (other_uid) {
+            score += 64;
+        } else if (other_ns) {
+            score += 48;
+        } else {
+            score += 24;
+        }
+        return (score > 127) ? (int8_t)127 : (int8_t)score;
+    }
+
+    const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
+    if (entry->uid != uid || entry->domain != domain ||
+        entry->namespace_id != namespace_id ||
+        !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
+        return (int8_t)127;
+    }
+
+    if (entry->revoked || entry->slot_state == KIRA_AKS_SLOT_REVOKED) {
+        score += 64;
+    } else if (entry->slot_state == KIRA_AKS_SLOT_SUSPENDED) {
+        score += 40;
+    } else if (entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
+        return (int8_t)127;
+    }
+
+    uint32_t cur_epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 1U;
+    if (cur_epoch < entry->min_allowed_epoch || cur_epoch < entry->created_epoch) {
+        score += 64;
+    }
+
+    if (entry->attrs.security_level == KIRA_AKS_SEC_SOFTWARE) {
+        score += 16;
+    }
+    if (*view->verified_boot_state != KIRA_AKS_BOOT_VERIFIED) {
+        score += 24;
+    }
+    if (!*view->boot_device_locked) {
+        score += 24;
+    }
+    if (entry->attrs.unlocked_device_required && *view->device_locked) {
+        score += 24;
+    }
+    if ((entry->attrs.purpose_mask & purpose) != purpose) {
+        score += 32;
+    }
+    if ((entry->attrs.active_not_before_sec > 0U && now_sec < entry->attrs.active_not_before_sec) ||
+        (entry->attrs.origination_expire_sec > 0U && now_sec > entry->attrs.origination_expire_sec)) {
+        score += 32;
+    }
+    if (entry->attrs.auth_required) {
+        if (last_user_auth_sec == 0U || last_user_auth_sec > now_sec ||
+            (now_sec - last_user_auth_sec) > (uint64_t)entry->attrs.auth_timeout_sec) {
+            score += 32;
+        }
+    }
+    if (entry->attrs.max_uses_per_boot > 0U && entry->remaining_uses_this_boot == 0U) {
+        score += 32;
+    }
+
+    if (score < 0) {
+        score = 0;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * 0-float deterministic INT8 anomaly guard for a fixed store operation request.
+ * requires:   none (fail-closed 127 on NULL/invalid store, domain, alias, or purpose).
+ * ensures:    returns clamped INT8 score in [0, 127]; 0 for a clean, hardware-backed,
+ *             authorized request; 127 on invalid args, corrupted state, or MAC tampering.
+ * terminates: O(KIRA_AKS_MAX_KEYS)
+ * effects:    none (read-only, 0 floating-point operations).
+ */
+int8_t kira_aks_score_anomaly_i8(const kira_aks_store_t *store,
+                                 kira_aks_key_domain_t domain,
+                                 uint32_t uid,
+                                 int64_t namespace_id,
+                                 const char *alias,
+                                 uint32_t purpose,
+                                 uint64_t now_sec,
+                                 uint64_t last_user_auth_sec) {
+    if (store == NULL) {
+        return (int8_t)127;
+    }
+    aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
+    return aks_view_score_anomaly_i8(&view, domain, uid, namespace_id,
+                                     alias, purpose, now_sec, last_user_auth_sec);
+}
+
+/*
+ * 0-float deterministic INT8 anomaly guard for a 2 MiB MADV_HUGEPAGE vault request.
+ * requires:   none (fail-closed 127 on NULL/invalid vault, corrupted arena, or invalid args).
+ * ensures:    returns clamped INT8 score in [0, 127]; 0 for a clean, hardware-backed,
+ *             authorized request; 127 on invalid args, corrupted arena, or MAC tampering.
+ * terminates: O(vault->key_capacity)
+ * effects:    none (read-only, 0 floating-point operations).
+ */
+int8_t kira_aks_vault_score_anomaly_i8(const kira_aks_vault_t *vault,
+                                       kira_aks_key_domain_t domain,
+                                       uint32_t uid,
+                                       int64_t namespace_id,
+                                       const char *alias,
+                                       uint32_t purpose,
+                                       uint64_t now_sec,
+                                       uint64_t last_user_auth_sec) {
+    if (vault == NULL || vault->arena.ptr == NULL || vault->keys == NULL) {
+        return (int8_t)127;
+    }
+    aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
+    return aks_view_score_anomaly_i8(&view, domain, uid, namespace_id,
+                                     alias, purpose, now_sec, last_user_auth_sec);
+}
+
+/* ============================================================================
  * Human-readable helpers & built-in selftest
  * ============================================================================ */
 
@@ -3499,10 +3710,32 @@ bool kira_aks_selftest(void) {
         return false;
     }
 
+    /* 0-float INT8 anomaly guard checks on vault */
+    if (kira_aks_vault_score_anomaly_i8(&vault, KIRA_AKS_DOMAIN_APP, 20001U, 0,
+                                        "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U) != 0 ||
+        kira_aks_vault_score_anomaly_i8(&vault, KIRA_AKS_DOMAIN_APP, 29999U, 0,
+                                        "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U) < 64 ||
+        kira_aks_vault_score_anomaly_i8(NULL, KIRA_AKS_DOMAIN_APP, 20001U, 0,
+                                        "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U) != (int8_t)127 ||
+        kira_aks_score_anomaly_i8(NULL, KIRA_AKS_DOMAIN_APP, 20001U, 0,
+                                  "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U) != (int8_t)127) {
+        kira_aks_vault_destroy(&vault);
+        return false;
+    }
+
     kira_aks_vault_destroy(&vault);
     if (vault.arena.ptr != NULL || vault.arena.mapped_len != 0U || vault.keys != NULL ||
         vault.audit_log != NULL) {
         return false;
+    }
+
+    uint8_t wipe_buf[16];
+    memset(wipe_buf, 0xA5, sizeof(wipe_buf));
+    kira_aks_memzero(wipe_buf, sizeof(wipe_buf));
+    for (size_t i = 0U; i < sizeof(wipe_buf); ++i) {
+        if (wipe_buf[i] != 0U) {
+            return false;
+        }
     }
 
     return true;

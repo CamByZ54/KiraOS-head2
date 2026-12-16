@@ -295,7 +295,7 @@ static void test_attestation_and_policy_enforcer(void) {
     free(store);
 }
 
-static void test_rfc_w16_csprng_seed_and_zeroize(void) {
+static void test_csprng_seed_and_zeroize(void) {
     /* 1. Random init generates distinct non-zero root keys across stores */
     kira_aks_store_t *rand_a = calloc(1, sizeof(*rand_a));
     kira_aks_store_t *rand_b = calloc(1, sizeof(*rand_b));
@@ -347,7 +347,7 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
     assert(kira_aks_register_key(det_b, 10500U, "det_key", &attrs, 2000U, &entry_b) == KIRA_AKS_OK);
     assert(memcmp(entry_a.key_blob_digest, entry_b.key_blob_digest, KIRA_AKS_DIGEST_LEN) == 0);
 
-    const uint8_t challenge[] = "rfc-w16-deterministic-hmac-test";
+    const uint8_t challenge[] = "deterministic-hmac-test";
     kira_aks_attestation_t att_a;
     kira_aks_attestation_t att_b;
     assert(kira_aks_generate_attestation(det_a, 10500U, "det_key",
@@ -369,10 +369,10 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
     };
     assert(kira_aks_verify_attestation(det_b, &att_a, challenge, sizeof(challenge) - 1U, &pol) == KIRA_AKS_OK);
 
-    /* 3. kira_aks_zeroize wipes buffers and kira_aks_store_destroy wipes root_attest_key + slots */
+    /* 3. kira_aks_memzero wipes buffers and kira_aks_store_destroy wipes root_attest_key + slots */
     uint8_t secret[32];
     memset(secret, 0x5A, sizeof(secret));
-    kira_aks_zeroize(secret, sizeof(secret));
+    kira_aks_memzero(secret, sizeof(secret));
     assert(memcmp(secret, zeros, sizeof(secret)) == 0);
 
     kira_aks_store_destroy(det_a);
@@ -390,13 +390,79 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
     free(rand_a);
 }
 
+static void test_hardening_lifecycle_hugepage_and_anomaly_guard(void) {
+    kira_aks_store_t *store = calloc(1, sizeof(*store));
+    assert(store != NULL);
+    kira_aks_store_init(store);
+
+    kira_aks_auth_attrs_t attrs = {
+        .purpose_mask = KIRA_AKS_PURPOSE_SIGN | KIRA_AKS_PURPOSE_VERIFY,
+        .security_level = KIRA_AKS_SEC_STRONGBOX,
+        .algorithm = KIRA_AKS_ALG_EC,
+        .key_size_bits = 256U,
+        .auth_required = false,
+        .unlocked_device_required = true,
+        .rollback_resistant = true,
+        .auth_timeout_sec = 0U,
+        .max_uses_per_boot = 2U,
+        .active_not_before_sec = 0U,
+        .origination_expire_sec = 0U
+    };
+    assert(kira_aks_register_key(store, 10600U, "guard_key", &attrs, 1000U, NULL) == KIRA_AKS_OK);
+
+    /* Clean request scores 0 on 0-float INT8 anomaly guard */
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) == 0);
+
+    /* Invalid / NULL args fail-closed at 127 */
+    assert(kira_aks_score_anomaly_i8(NULL, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) == (int8_t)127);
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", 0U, 1010U, 0U) == (int8_t)127);
+
+    /* Cross-UID & cross-namespace probes raise anomaly score above threshold */
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10699U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) >= 64);
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_SELINUX, 10600U, 7,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) >= 48);
+
+    /* Suspend/resume lifecycle and anomaly scoring */
+    assert(kira_aks_suspend_key(store, 10600U, "guard_key") == KIRA_AKS_OK);
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) >= 40);
+    assert(kira_aks_resume_key(store, 10600U, "guard_key") == KIRA_AKS_OK);
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) == 0);
+
+    /* Export sealed blob, tamper with epoch + MAC, verify auth-tag check rejects before rollback */
+    kira_aks_sealed_blob_t blob;
+    assert(kira_aks_export_key_blob(store, 10600U, "guard_key", &blob) == KIRA_AKS_OK);
+    assert(kira_aks_verify_key_blob(store, &blob) == KIRA_AKS_OK);
+    blob.min_allowed_epoch = 999U;
+    assert(kira_aks_verify_key_blob(store, &blob) == KIRA_AKS_ERR_DENIED);
+
+    /* Tampered slot cannot be re-signed by advance_epoch and scores 127 fail-closed */
+    store->keys[0].attrs.purpose_mask |= KIRA_AKS_PURPOSE_DECRYPT;
+    assert(kira_aks_advance_epoch(store, 4U) == KIRA_AKS_OK);
+    assert(kira_aks_score_anomaly_i8(store, KIRA_AKS_DOMAIN_APP, 10600U, 0,
+                                    "guard_key", KIRA_AKS_PURPOSE_SIGN, 1010U, 0U) == (int8_t)127);
+    assert(kira_aks_suspend_key(store, 10600U, "guard_key") == KIRA_AKS_ERR_DENIED);
+
+    kira_aks_store_destroy(store);
+    free(store);
+
+    /* Built-in selftest covers 2 MiB+ hugepage arena (> 4 MiB), cert chains, and anomaly guard */
+    assert(kira_aks_selftest());
+}
+
 int main(void) {
     test_uid_isolation_and_crud();
     test_time_window_auth_and_usage_counter();
     test_per_op_auth_and_invalid_purpose();
     test_attestation_and_policy_enforcer();
-    test_rfc_w16_csprng_seed_and_zeroize();
+    test_csprng_seed_and_zeroize();
+    test_hardening_lifecycle_hugepage_and_anomaly_guard();
 
-    printf("PASS: test_android_keystore (5 suites: UID isolation, time/auth/usage policy, per-op auth, KeyMint HMAC-SHA256 attestation, RFC-W16 CSPRNG/seed/zeroize)\n");
+    printf("PASS: test_android_keystore (6 suites: UID isolation, time/auth/usage policy, per-op auth, KeyMint HMAC-SHA256 attestation, CSPRNG/seed/memzero, lifecycle/hugepage/INT8 anomaly guard)\n");
     return 0;
 }

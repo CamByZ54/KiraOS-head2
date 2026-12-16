@@ -73,6 +73,8 @@ extern "C" {
 #define KIRA_SELINUX_PERM_RELABELTO   (1U << 13)
 #define KIRA_SELINUX_PERM_IOCTL       (1U << 14)
 #define KIRA_SELINUX_PERM_BINDER_CALL (1U << 15)
+#define KIRA_SELINUX_PERM_TRANSITION  (1U << 16)
+#define KIRA_SELINUX_PERM_ENTRYPOINT  (1U << 17)
 
 typedef enum {
     KIRA_SELINUX_OK             =  0,
@@ -107,11 +109,12 @@ typedef enum {
 } kira_selinux_match_kind_t;
 
 typedef enum {
-    KIRA_SELINUX_TE_ALLOW      = 0,
-    KIRA_SELINUX_TE_AUDITALLOW = 1,
-    KIRA_SELINUX_TE_DONTAUDIT  = 2,
-    KIRA_SELINUX_TE_NEVERALLOW = 3,
-    KIRA_SELINUX_TE_PERMISSIVE = 4
+    KIRA_SELINUX_TE_ALLOW           = 0,
+    KIRA_SELINUX_TE_AUDITALLOW      = 1,
+    KIRA_SELINUX_TE_DONTAUDIT       = 2,
+    KIRA_SELINUX_TE_NEVERALLOW      = 3,
+    KIRA_SELINUX_TE_PERMISSIVE      = 4,
+    KIRA_SELINUX_TE_TYPE_TRANSITION = 5
 } kira_selinux_te_kind_t;
 
 /* Single MLS security level: sensitivity s0..s15 + 1024-bit category set c0..c1023 */
@@ -174,11 +177,12 @@ typedef struct {
     bool                    hugepage_backed;
 } kira_selinux_fc_arena_t;
 
-/* Compiled Type Enforcement (TE) policy / neverallow / permissive rule */
+/* Compiled Type Enforcement (TE) policy / neverallow / permissive / transition rule */
 typedef struct {
     char                   source_type[KIRA_SELINUX_MAX_IDENT];
     char                   target_type[KIRA_SELINUX_MAX_IDENT];
     char                   tclass[KIRA_SELINUX_MAX_IDENT];
+    char                   default_type[KIRA_SELINUX_MAX_IDENT];
     kira_selinux_te_kind_t kind;
     uint32_t               perms_mask;
     uint32_t               order;
@@ -217,6 +221,7 @@ typedef struct {
     uint32_t auditallow_mask;
     uint32_t dontaudit_mask;
     uint32_t neverallow_mask;
+    size_t   neverallow_rule_idx;
     uint64_t policy_seqno;
     uint64_t tag_hash;
     bool     valid;
@@ -360,6 +365,26 @@ int  kira_selinux_te_enforce(const kira_selinux_te_arena_t *arena,
                              bool reject_permissive,
                              kira_selinux_te_decision_t *out_decision);
 
+/*
+ * Domain transition rules and fail-closed transition enforcement.
+ * requires:   arena != NULL, subject != NULL, target != NULL, tclass != NULL, out_new_ctx != NULL.
+ * ensures:    registers or computes a validated domain transition enforcing
+ *             permissive-domain rejection, neverallow, transition/entrypoint allow, and MLS bounds.
+ * terminates: O(arena->count).
+ * effects:    add_transition mutates arena and policy_seqno; compute_transition writes *out_new_ctx.
+ */
+int  kira_selinux_te_arena_add_transition(kira_selinux_te_arena_t *arena,
+                                          const char *source_type,
+                                          const char *target_type,
+                                          const char *tclass,
+                                          const char *default_type);
+int  kira_selinux_te_compute_transition(const kira_selinux_te_arena_t *arena,
+                                        const kira_selinux_ctx_t *subject,
+                                        const kira_selinux_ctx_t *target,
+                                        const char *tclass,
+                                        bool reject_permissive,
+                                        kira_selinux_ctx_t *out_new_ctx);
+
 /* ---- 2 MiB HugePage-backed Access Vector Cache (AVC) arena ---- */
 
 int  kira_selinux_avc_arena_init(kira_selinux_avc_arena_t *avc, size_t min_entries);
@@ -376,14 +401,47 @@ int  kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
                                bool reject_permissive,
                                kira_selinux_te_decision_t *out_decision);
 
-/* ---- 0-float INT8 LSM/SELinux policy anomaly & neverallow scorer ---- */
+/* ---- 0-float INT8 LSM/SELinux policy anomaly & syscall guard ---- */
 
+/*
+ * requires:   eval != NULL (returns 127 fail-closed on NULL/invalid inputs).
+ * ensures:    returns clamped [0, 127] INT8 anomaly score with zero floating-point ops.
+ * terminates: O(te_arena->count) when te_arena != NULL, O(1) otherwise.
+ * effects:    none (pure).
+ */
 int8_t kira_selinux_score_policy_anomaly_i8(const kira_selinux_te_arena_t *te_arena,
                                             const kira_selinux_lsm_eval_t *eval);
+
+/*
+ * requires:   te_arena != NULL, eval != NULL, out_decision != NULL.
+ * ensures:    enforces TE + neverallow + permissive + MLS and checks INT8 anomaly score <= max_anomaly_score;
+ *             fails closed in *out_decision if TE denies or score > max_anomaly_score.
+ * terminates: O(te_arena->count).
+ * effects:    writes *out_decision.
+ */
+int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena,
+                                         const kira_selinux_lsm_eval_t *eval,
+                                         int8_t max_anomaly_score,
+                                         kira_selinux_te_decision_t *out_decision);
 
 /* ---- Self-contained deterministic selftest ---- */
 
 int kira_selinux_selftest(void);
+
+#ifndef __cplusplus
+_Static_assert(sizeof(kira_selinux_mls_level_t) < 512U,
+               "kira_selinux_mls_level_t must stay compact for stack safety");
+_Static_assert(sizeof(kira_selinux_ctx_t) < 1024U,
+               "kira_selinux_ctx_t must stay < 1 KiB for stack safety");
+_Static_assert(sizeof(kira_selinux_te_rule_t) < 1024U,
+               "kira_selinux_te_rule_t must stay < 1 KiB");
+_Static_assert(sizeof(kira_selinux_te_decision_t) < 256U,
+               "kira_selinux_te_decision_t must stay < 256 B");
+_Static_assert(sizeof(kira_selinux_avc_entry_t) < 256U,
+               "kira_selinux_avc_entry_t must stay < 256 B");
+_Static_assert(KIRA_HUGEPAGE_SIZE == ((size_t)2U * 1024U * 1024U),
+               "HugePage arena unit must be 2 MiB");
+#endif
 
 #ifdef __cplusplus
 }
