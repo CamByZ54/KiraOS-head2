@@ -191,8 +191,22 @@ typedef struct {
 
 /* --- VDEX API --- */
 
+/*
+ * Contract: kira_art_vdex_parse
+ *   requires:   buf != NULL && out != NULL.
+ *   ensures:    validates VDEX magic/version/section table with overflow-safe bounds; writes *out.
+ *   terminates: O(section_count).
+ *   effects:    writes *out.
+ */
 int kira_art_vdex_parse(const uint8_t *buf, size_t len, kira_art_vdex_header_t *out);
 
+/*
+ * Contract: kira_art_vdex_build
+ *   requires:   verifier_version != NULL && out_buf != NULL && out_len != NULL.
+ *   ensures:    serializes VDEX header and section payloads into out_buf without overflow.
+ *   terminates: O(section_count + total_payload_size).
+ *   effects:    writes out_buf and *out_len.
+ */
 int kira_art_vdex_build(const char                          *verifier_version,
                         const kira_art_vdex_section_input_t *sections,
                         size_t                               section_count,
@@ -200,10 +214,24 @@ int kira_art_vdex_build(const char                          *verifier_version,
                         size_t                               out_cap,
                         size_t                              *out_len);
 
+/*
+ * Contract: kira_art_vdex_find_section
+ *   requires:   hdr != NULL (returns NULL if NULL).
+ *   ensures:    returns pointer to matching section entry or NULL.
+ *   terminates: O(hdr->number_of_sections).
+ *   effects:    none (pure).
+ */
 const kira_art_vdex_section_t *kira_art_vdex_find_section(
     const kira_art_vdex_header_t *hdr,
     uint32_t                      section_kind);
 
+/*
+ * Contract: kira_art_vdex_read_checksums
+ *   requires:   buf != NULL && hdr != NULL && out_checksums != NULL && out_count != NULL.
+ *   ensures:    extracts DEX checksums from VDEX checksums section within len and max_checksums.
+ *   terminates: O(max_checksums).
+ *   effects:    writes out_checksums and *out_count.
+ */
 int kira_art_vdex_read_checksums(const uint8_t                *buf,
                                  size_t                        len,
                                  const kira_art_vdex_header_t *hdr,
@@ -213,17 +241,38 @@ int kira_art_vdex_read_checksums(const uint8_t                *buf,
 
 /* --- OAT API --- */
 
+/*
+ * Contract: kira_art_oat_parse / kira_art_oat_verify_16k_exec / kira_art_oat_parse_16k
+ *   requires:   buf != NULL && out != NULL (hdr != NULL for verify_16k_exec).
+ *   ensures:    validates OAT header, key-value store, and 16 KiB executable alignment.
+ *   terminates: O(key_value_store_size).
+ *   effects:    writes *out.
+ */
 int kira_art_oat_parse(const uint8_t *buf, size_t len, kira_art_oat_header_t *out);
 
 int kira_art_oat_verify_16k_exec(const kira_art_oat_header_t *hdr);
 
 int kira_art_oat_parse_16k(const uint8_t *buf, size_t len, kira_art_oat_header_t *out);
 
+/*
+ * Contract: kira_art_oat_build
+ *   requires:   spec != NULL && out_buf != NULL && out_len != NULL.
+ *   ensures:    serializes OAT header + key-value store + optional Adler-32 into out_buf.
+ *   terminates: O(spec->kv_count + out_len).
+ *   effects:    writes out_buf and *out_len.
+ */
 int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
                        uint8_t                         *out_buf,
                        size_t                           out_cap,
                        size_t                          *out_len);
 
+/*
+ * Contract: kira_art_oat_get_kv / adler32 / verify_checksum
+ *   requires:   non-NULL pointers (safe NULL returns for get_kv/verify_checksum).
+ *   ensures:    queries OAT KV map or computes/verifies Adler-32 over OAT header.
+ *   terminates: O(kv_count) / O(len).
+ *   effects:    none (pure).
+ */
 const char *kira_art_oat_get_kv(const kira_art_oat_header_t *hdr, const char *key);
 
 uint32_t kira_art_oat_adler32(const uint8_t *data, size_t len);
@@ -232,10 +281,26 @@ bool kira_art_oat_verify_checksum(const uint8_t *buf, size_t len);
 
 /* --- Safe File Inspection API --- */
 
+/*
+ * Contract: kira_art_parse_file
+ *   requires:   path != NULL && out != NULL.
+ *   ensures:    opens path with O_NOFOLLOW, reads up to KIRA_ART_MAX_INSPECT_BYTES, parses VDEX or OAT.
+ *   terminates: O(file_size).
+ *   effects:    reads file at path; temporary heap buffer; writes *out.
+ */
 int kira_art_parse_file(const char *path, kira_art_file_info_t *out);
 
 /* --- Verification Metadata & Utility API --- */
 
+/*
+ * Contract: Utility & metadata helpers (parse_compiler_filter, filter_has_aot_code,
+ *           oat_is_pic, oat_is_debuggable, isa_name, vdex_section_name,
+ *           compiler_filter_name, strerror)
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns parsed enum, boolean property, or static name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_art_compiler_filter_t kira_art_parse_compiler_filter(const char *filter_str);
 
 bool kira_art_filter_has_aot_code(kira_art_compiler_filter_t filter);
@@ -267,10 +332,25 @@ typedef struct {
     uint64_t total_uncomp_bytes;
 } kira_art_dm_verdict_t;
 
+/*
+ * Contract: kira_art_validate_dm_profile
+ *   requires:   zip_buf != NULL && out != NULL.
+ *   ensures:    validates .dm ZIP entries against Zip-Slip, streaming/ZIP64 sentinels,
+ *               compression ratio > KIRA_ART_DM_MAX_RATIO, and total > KIRA_ART_DM_MAX_UNCOMP_BYTES.
+ *   terminates: O(zip_len).
+ *   effects:    writes *out.
+ */
 int kira_art_validate_dm_profile(const uint8_t *zip_buf,
                                  size_t         zip_len,
                                  kira_art_dm_verdict_t *out);
 
+/*
+ * Contract: kira_art_w28_selftest / kira_art_layer3_selftest
+ *   requires:   none.
+ *   ensures:    runs deterministic ART self-tests; returns 0 on PASS.
+ *   terminates: O(1).
+ *   effects:    none (stack/heap-local tests).
+ */
 int kira_art_w28_selftest(void);
 int kira_art_layer3_selftest(void);
 

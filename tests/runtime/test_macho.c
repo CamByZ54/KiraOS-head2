@@ -209,45 +209,45 @@ static void test_thin_x86_64_execute(void) {
 
     assert(kira_macho_detect_format(bin, len) == KIRA_MACHO_FMT_THIN64);
 
-    kira_macho_image_t img;
-    int rc = kira_macho_parse(bin, len, &img);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
+    int rc = kira_macho_parse(bin, len, &idx, &s);
     assert(rc == KIRA_MACHO_OK);
-    assert(img.format == KIRA_MACHO_FMT_THIN64);
-    assert(!img.is_fat);
-    assert(img.slice_count == 1U);
+    assert(idx.format == KIRA_MACHO_FMT_THIN64);
+    assert(!idx.is_fat);
+    assert(idx.slice_count == 1U);
 
-    const kira_macho_slice_t *s = &img.slices[0];
-    assert(s->magic == KIRA_MACHO_MAGIC_64);
-    assert(!s->is_big_endian);
-    assert(s->cputype == KIRA_MACHO_CPU_TYPE_X86_64);
-    assert(strcmp(kira_macho_cputype_str(s->cputype), "x86_64") == 0);
-    assert(s->filetype == KIRA_MACHO_MH_EXECUTE);
-    assert(strcmp(kira_macho_filetype_str(s->filetype), "MH_EXECUTE") == 0);
-    assert(s->is_pie);
-    assert(!s->has_wx_segment);
+    assert(s.magic == KIRA_MACHO_MAGIC_64);
+    assert(!s.is_big_endian);
+    assert(s.cputype == KIRA_MACHO_CPU_TYPE_X86_64);
+    assert(strcmp(kira_macho_cputype_str(s.cputype), "x86_64") == 0);
+    assert(s.filetype == KIRA_MACHO_MH_EXECUTE);
+    assert(strcmp(kira_macho_filetype_str(s.filetype), "MH_EXECUTE") == 0);
+    assert(s.is_pie);
+    assert(!s.has_wx_segment);
 
-    assert(s->has_main);
-    assert(s->entryoff == 0x240ULL);
-    assert(s->stacksize == 0x100000ULL);
+    assert(s.has_main);
+    assert(s.entryoff == 0x240ULL);
+    assert(s.stacksize == 0x100000ULL);
 
-    assert(s->dylib_count == 2U);
-    assert(s->total_dylib_count == 2U);
-    assert(s->dylibs[0].cmd == KIRA_MACHO_LC_LOAD_DYLIB);
-    assert(strcmp(s->dylibs[0].path, "/usr/lib/libSystem.B.dylib") == 0);
-    assert(s->dylibs[1].cmd == KIRA_MACHO_LC_LOAD_WEAK_DYLIB);
-    assert(kira_macho_has_dylib(s, "libSystem.B.dylib"));
-    assert(kira_macho_has_dylib(s, "Metal.framework"));
-    assert(!kira_macho_has_dylib(s, "NonExistent.dylib"));
+    assert(s.dylib_count == 2U);
+    assert(s.total_dylib_count == 2U);
+    assert(s.dylibs[0].cmd == KIRA_MACHO_LC_LOAD_DYLIB);
+    assert(strcmp(s.dylibs[0].path, "/usr/lib/libSystem.B.dylib") == 0);
+    assert(s.dylibs[1].cmd == KIRA_MACHO_LC_LOAD_WEAK_DYLIB);
+    assert(kira_macho_has_dylib(&s, "libSystem.B.dylib"));
+    assert(kira_macho_has_dylib(&s, "Metal.framework"));
+    assert(!kira_macho_has_dylib(&s, "NonExistent.dylib"));
 
     char ver[32];
-    assert(kira_macho_format_version(s->dylibs[0].current_version, ver, sizeof(ver)) == KIRA_MACHO_OK);
+    assert(kira_macho_format_version(s.dylibs[0].current_version, ver, sizeof(ver)) == KIRA_MACHO_OK);
     assert(strcmp(ver, "1319.100.3") == 0);
 
-    assert(s->segment_count == 1U);
-    assert(strcmp(s->segments[0].segname, "__TEXT") == 0);
+    assert(s.segment_count == 1U);
+    assert(strcmp(s.segments[0].segname, "__TEXT") == 0);
 
     char summary[512];
-    assert(kira_macho_format_summary(&img, summary, sizeof(summary)) == KIRA_MACHO_OK);
+    assert(kira_macho_format_summary(&idx, &s, summary, sizeof(summary)) == KIRA_MACHO_OK);
     assert(strstr(summary, "x86_64") != NULL);
     assert(strstr(summary, "MH_EXECUTE") != NULL);
 }
@@ -256,24 +256,24 @@ static void test_thin_arm64_dylib(void) {
     uint8_t bin[512];
     size_t len = build_macho64_dylib(bin, sizeof(bin), KIRA_MACHO_CPU_TYPE_ARM64);
 
-    kira_macho_image_t img;
-    int rc = kira_macho_parse(bin, len, &img);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
+    int rc = kira_macho_parse(bin, len, &idx, &s);
     assert(rc == KIRA_MACHO_OK);
-    assert(!img.is_fat);
-    assert(img.slice_count == 1U);
+    assert(!idx.is_fat);
+    assert(idx.slice_count == 1U);
 
-    const kira_macho_slice_t *s = &img.slices[0];
-    assert(s->cputype == KIRA_MACHO_CPU_TYPE_ARM64);
-    assert(strcmp(kira_macho_cputype_str(s->cputype), "ARM64") == 0);
-    assert(s->filetype == KIRA_MACHO_MH_DYLIB);
-    assert(strcmp(kira_macho_filetype_str(s->filetype), "MH_DYLIB") == 0);
-    assert(!s->has_main);
-    assert(s->has_id_dylib);
-    assert(strcmp(s->id_dylib.path, "@rpath/libkira_core.dylib") == 0);
-    assert(s->dylib_count == 1U);
-    assert(strcmp(s->dylibs[0].path, "/usr/lib/libSystem.B.dylib") == 0);
-    assert(s->has_uuid);
-    assert(s->uuid[0] == 0xA0U && s->uuid[15] == 0xAFU);
+    assert(s.cputype == KIRA_MACHO_CPU_TYPE_ARM64);
+    assert(strcmp(kira_macho_cputype_str(s.cputype), "ARM64") == 0);
+    assert(s.filetype == KIRA_MACHO_MH_DYLIB);
+    assert(strcmp(kira_macho_filetype_str(s.filetype), "MH_DYLIB") == 0);
+    assert(!s.has_main);
+    assert(s.has_id_dylib);
+    assert(strcmp(s.id_dylib.path, "@rpath/libkira_core.dylib") == 0);
+    assert(s.dylib_count == 1U);
+    assert(strcmp(s.dylibs[0].path, "/usr/lib/libSystem.B.dylib") == 0);
+    assert(s.has_uuid);
+    assert(s.uuid[0] == 0xA0U && s.uuid[15] == 0xAFU);
 }
 
 static void test_universal_fat32_x86_64_and_arm64(void) {
@@ -322,28 +322,38 @@ static void test_universal_fat32_x86_64_and_arm64(void) {
 
     assert(kira_macho_detect_format(fat, sizeof(fat)) == KIRA_MACHO_FMT_FAT32);
 
-    kira_macho_image_t img;
-    int rc = kira_macho_parse(fat, sizeof(fat), &img);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t primary;
+    int rc = kira_macho_parse(fat, sizeof(fat), &idx, &primary);
     assert(rc == KIRA_MACHO_OK);
-    assert(img.is_fat);
-    assert(img.format == KIRA_MACHO_FMT_FAT32);
-    assert(img.slice_count == 2U);
+    assert(idx.is_fat);
+    assert(idx.format == KIRA_MACHO_FMT_FAT32);
+    assert(idx.slice_count == 2U);
 
-    const kira_macho_slice_t *x64 = kira_macho_find_slice(&img, KIRA_MACHO_CPU_TYPE_X86_64);
-    const kira_macho_slice_t *arm = kira_macho_find_slice(&img, KIRA_MACHO_CPU_TYPE_ARM64);
-    assert(x64 != NULL);
-    assert(arm != NULL);
-    assert(kira_macho_find_slice(&img, KIRA_MACHO_CPU_TYPE_POWERPC64) == NULL);
+    const kira_macho_fat_arch_t *x64_arch = kira_macho_find_slice(&idx, KIRA_MACHO_CPU_TYPE_X86_64);
+    const kira_macho_fat_arch_t *arm_arch = kira_macho_find_slice(&idx, KIRA_MACHO_CPU_TYPE_ARM64);
+    assert(x64_arch != NULL);
+    assert(arm_arch != NULL);
+    assert(kira_macho_find_slice(&idx, KIRA_MACHO_CPU_TYPE_POWERPC64) == NULL);
 
-    assert(x64->slice_offset == 0x100ULL);
-    assert(x64->entryoff == 0x300ULL);
-    assert(x64->dylib_count == 1U);
+    assert(x64_arch->slice_offset == 0x100ULL);
+    assert(arm_arch->slice_offset == 0x500ULL);
 
-    assert(arm->slice_offset == 0x500ULL);
-    assert(arm->entryoff == 0x380ULL);
-    assert(arm->stacksize == 0x200000ULL);
-    assert(arm->dylib_count == 2U);
-    assert(kira_macho_has_dylib(arm, "libc++.1.dylib"));
+    kira_macho_slice_t x64_slice;
+    assert(kira_macho_parse_slice(fat + x64_arch->slice_offset,
+                                  (size_t)x64_arch->slice_size,
+                                  &x64_slice) == KIRA_MACHO_OK);
+    assert(x64_slice.entryoff == 0x300ULL);
+    assert(x64_slice.dylib_count == 1U);
+
+    kira_macho_slice_t arm_slice;
+    assert(kira_macho_parse_slice(fat + arm_arch->slice_offset,
+                                  (size_t)arm_arch->slice_size,
+                                  &arm_slice) == KIRA_MACHO_OK);
+    assert(arm_slice.entryoff == 0x380ULL);
+    assert(arm_slice.stacksize == 0x200000ULL);
+    assert(arm_slice.dylib_count == 2U);
+    assert(kira_macho_has_dylib(&arm_slice, "libc++.1.dylib"));
 }
 
 static void test_universal_fat64(void) {
@@ -364,11 +374,12 @@ static void test_universal_fat64(void) {
 
     assert(kira_macho_detect_format(fat64, sizeof(fat64)) == KIRA_MACHO_FMT_FAT64);
 
-    kira_macho_image_t img;
-    assert(kira_macho_parse(fat64, sizeof(fat64), &img) == KIRA_MACHO_OK);
-    assert(img.is_fat && img.format == KIRA_MACHO_FMT_FAT64);
-    assert(img.slice_count == 1U);
-    assert(img.slices[0].filetype == KIRA_MACHO_MH_DYLIB);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t primary;
+    assert(kira_macho_parse(fat64, sizeof(fat64), &idx, &primary) == KIRA_MACHO_OK);
+    assert(idx.is_fat && idx.format == KIRA_MACHO_FMT_FAT64);
+    assert(idx.slice_count == 1U);
+    assert(primary.filetype == KIRA_MACHO_MH_DYLIB);
 }
 
 static void test_big_endian_macho64(void) {
@@ -390,75 +401,77 @@ static void test_big_endian_macho64(void) {
     put_be64(be_bin + 32 + 8, 0x60ULL);
     put_be64(be_bin + 32 + 16, 0x8000ULL);
 
-    kira_macho_image_t img;
-    assert(kira_macho_parse(be_bin, sizeof(be_bin), &img) == KIRA_MACHO_OK);
-    assert(img.slices[0].is_big_endian);
-    assert(img.slices[0].cputype == KIRA_MACHO_CPU_TYPE_POWERPC64);
-    assert(img.slices[0].has_main);
-    assert(img.slices[0].entryoff == 0x60ULL);
-    assert(img.slices[0].stacksize == 0x8000ULL);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
+    assert(kira_macho_parse(be_bin, sizeof(be_bin), &idx, &s) == KIRA_MACHO_OK);
+    assert(s.is_big_endian);
+    assert(s.cputype == KIRA_MACHO_CPU_TYPE_POWERPC64);
+    assert(s.has_main);
+    assert(s.entryoff == 0x60ULL);
+    assert(s.stacksize == 0x8000ULL);
 }
 
 static void test_bounds_and_malformed_inputs(void) {
-    kira_macho_image_t img;
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
     uint8_t buf[1024];
 
     /* NULL args */
-    assert(kira_macho_parse(NULL, 100, &img) == KIRA_MACHO_ERR_ARGS);
-    assert(kira_macho_parse(buf, 100, NULL) == KIRA_MACHO_ERR_ARGS);
+    assert(kira_macho_parse(NULL, 100, &idx, &s) == KIRA_MACHO_ERR_ARGS);
+    assert(kira_macho_parse(buf, 100, NULL, &s) == KIRA_MACHO_ERR_ARGS);
 
     /* Truncated magic / header */
     memset(buf, 0, sizeof(buf));
-    assert(kira_macho_parse(buf, 2, &img) == KIRA_MACHO_ERR_TRUNCATED);
+    assert(kira_macho_parse(buf, 2, &idx, &s) == KIRA_MACHO_ERR_TRUNCATED);
     put_le32(buf, KIRA_MACHO_MAGIC_64);
-    assert(kira_macho_parse(buf, 16, &img) == KIRA_MACHO_ERR_TRUNCATED);
+    assert(kira_macho_parse(buf, 16, &idx, &s) == KIRA_MACHO_ERR_TRUNCATED);
 
     /* Bad magic */
     put_le32(buf, 0x12345678U);
-    assert(kira_macho_parse(buf, 64, &img) == KIRA_MACHO_ERR_MAGIC);
+    assert(kira_macho_parse(buf, 64, &idx, &s) == KIRA_MACHO_ERR_MAGIC);
 
     /* sizeofcmds exceeds buffer (including UINT32_MAX overflow & off-by-one OOB) */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le32(buf + 20, 0xFFFF0000U);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
     put_le32(buf + 20, 0xFFFFFFFFU);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
     put_le32(buf + 20, (uint32_t)(sizeof(buf) - KIRA_MACHO_HEADER64_SIZE + 1U));
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     /* ncmds * 8 > sizeofcmds rejection */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le32(buf + 16, 100U);
     put_le32(buf + 20, 64U);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     /* Load command with cmdsize == 0 (infinite-loop DoS rejection) */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le32(buf + 32 + 4, 0U);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_INVALID);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_INVALID);
 
     /* Load command with cmdsize < 8 (infinite-loop / underflow guard) */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le32(buf + 32 + 4, 4U);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_INVALID);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_INVALID);
 
     /* Load command cmdsize exceeding sizeofcmds */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le32(buf + 32 + 4, 9999U);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_LC_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     /* LC_MAIN with entryoff >= slice_size */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x2000ULL, 0, NULL, NULL);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_MAIN_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_MAIN_BOUNDS);
 
     /* LC_SEGMENT_64 with fileoff + filesize overflow and OOB zero-size fileoff */
     build_macho64_exec(buf, sizeof(buf), KIRA_MACHO_CPU_TYPE_X86_64, 3, 0x200, 0, NULL, NULL);
     put_le64(buf + 32 + 40, UINT64_MAX - 16ULL);
     put_le64(buf + 32 + 48, 64ULL);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_SEG_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_SEG_BOUNDS);
     put_le64(buf + 32 + 40, 0xFFFFULL);
     put_le64(buf + 32 + 48, 0ULL);
-    assert(kira_macho_parse(buf, sizeof(buf), &img) == KIRA_MACHO_ERR_SEG_BOUNDS);
+    assert(kira_macho_parse(buf, sizeof(buf), &idx, &s) == KIRA_MACHO_ERR_SEG_BOUNDS);
 
     /* LC_LOAD_DYLIB with unterminated path string and OOB name offset */
     memset(buf, 0, sizeof(buf));
@@ -472,11 +485,38 @@ static void test_bounds_and_malformed_inputs(void) {
     put_le32(buf + 32 + 4, 32U);
     put_le32(buf + 32 + 8, 24U);
     memset(buf + 32 + 24, 'A', 8); /* no NUL terminator! */
-    assert(kira_macho_parse(buf, 128, &img) == KIRA_MACHO_ERR_DYLIB_STR);
+    assert(kira_macho_parse(buf, 128, &idx, &s) == KIRA_MACHO_ERR_DYLIB_STR);
     put_le32(buf + 32 + 8, 32U); /* name_off == cmdsize (OOB) */
-    assert(kira_macho_parse(buf, 128, &img) == KIRA_MACHO_ERR_DYLIB_STR);
+    assert(kira_macho_parse(buf, 128, &idx, &s) == KIRA_MACHO_ERR_DYLIB_STR);
     put_le32(buf + 32 + 8, 8U); /* name_off < 24 (inside header) */
-    assert(kira_macho_parse(buf, 128, &img) == KIRA_MACHO_ERR_DYLIB_STR);
+    assert(kira_macho_parse(buf, 128, &idx, &s) == KIRA_MACHO_ERR_DYLIB_STR);
+
+    /* LC_LOAD_DYLINKER with '..' path traversal */
+    memset(buf, 0, sizeof(buf));
+    put_le32(buf + 0, KIRA_MACHO_MAGIC_64);
+    put_le32(buf + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    put_le32(buf + 12, KIRA_MACHO_MH_EXECUTE);
+    put_le32(buf + 16, 1U);
+    put_le32(buf + 20, 32U);
+    put_le32(buf + 32 + 0, KIRA_MACHO_LC_LOAD_DYLINKER);
+    put_le32(buf + 32 + 4, 32U);
+    put_le32(buf + 32 + 8, 12U);
+    memcpy(buf + 32 + 12, "/usr/lib/../dyld", 17U);
+    assert(kira_macho_parse(buf, 128, &idx, &s) == KIRA_MACHO_ERR_DYLIB_STR);
+
+    /* LC_ENCRYPTION_INFO_64 with cryptoff + cryptsize overflow / OOB */
+    memset(buf, 0, sizeof(buf));
+    put_le32(buf + 0, KIRA_MACHO_MAGIC_64);
+    put_le32(buf + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    put_le32(buf + 12, KIRA_MACHO_MH_EXECUTE);
+    put_le32(buf + 16, 1U);
+    put_le32(buf + 20, 24U);
+    put_le32(buf + 32 + 0, KIRA_MACHO_LC_ENCRYPTION_INFO_64);
+    put_le32(buf + 32 + 4, 24U);
+    put_le32(buf + 32 + 8, 0xFFFFF000U);  /* cryptoff */
+    put_le32(buf + 32 + 12, 0x00002000U); /* wraps 32-bit and exceeds slice_size */
+    put_le32(buf + 32 + 16, 1U);
+    assert(kira_macho_parse(buf, 128, &idx, &s) == KIRA_MACHO_ERR_LC_BOUNDS);
 
     /* Fat binary with overlapping slices */
     uint8_t fat[0x400];
@@ -489,7 +529,7 @@ static void test_bounds_and_malformed_inputs(void) {
     put_be32(fat + 28 + 0, KIRA_MACHO_CPU_TYPE_ARM64);
     put_be32(fat + 28 + 8, 0x180U); /* overlaps [0x100, 0x300) */
     put_be32(fat + 28 + 12, 0x200U);
-    assert(kira_macho_parse(fat, sizeof(fat), &img) == KIRA_MACHO_ERR_FAT_OVERLAP);
+    assert(kira_macho_parse(fat, sizeof(fat), &idx, &s) == KIRA_MACHO_ERR_FAT_OVERLAP);
 
     /* Fat binary with slice CPU mismatch */
     uint8_t slice_x64[1024];
@@ -503,15 +543,15 @@ static void test_bounds_and_malformed_inputs(void) {
     put_be32(bad_fat + 8 + 8, 0x100U);
     put_be32(bad_fat + 8 + 12, (uint32_t)len_x64);
     memcpy(bad_fat + 0x100, slice_x64, len_x64);          /* actually x86_64 */
-    assert(kira_macho_parse(bad_fat, sizeof(bad_fat), &img) == KIRA_MACHO_ERR_FAT_MISMATCH);
+    assert(kira_macho_parse(bad_fat, sizeof(bad_fat), &idx, &s) == KIRA_MACHO_ERR_FAT_MISMATCH);
 
     /* Fat binary with 0 slices or nfat_arch > KIRA_MACHO_MAX_FAT_ARCHS */
     memset(fat, 0, sizeof(fat));
     put_be32(fat + 0, KIRA_MACHO_FAT_MAGIC);
     put_be32(fat + 4, 0U);
-    assert(kira_macho_parse(fat, sizeof(fat), &img) == KIRA_MACHO_ERR_FAT_COUNT);
+    assert(kira_macho_parse(fat, sizeof(fat), &idx, &s) == KIRA_MACHO_ERR_FAT_COUNT);
     put_be32(fat + 4, KIRA_MACHO_MAX_FAT_ARCHS + 1U);
-    assert(kira_macho_parse(fat, sizeof(fat), &img) == KIRA_MACHO_ERR_FAT_COUNT);
+    assert(kira_macho_parse(fat, sizeof(fat), &idx, &s) == KIRA_MACHO_ERR_FAT_COUNT);
 }
 
 static void test_security_summary_and_pie(void) {
@@ -549,17 +589,34 @@ static void test_security_summary_and_pie(void) {
     put_le32(bin + 24, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
     put_le32(bin + 28, 0U);
 
-    kira_macho_image_t img;
-    assert(kira_macho_parse(bin, sizeof(bin), &img) == KIRA_MACHO_OK);
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
+    /* Without __LINKEDIT, LC_CODE_SIGNATURE must fail __LINKEDIT containment */
+    assert(kira_macho_parse(bin, sizeof(bin), &idx, &s) == KIRA_MACHO_ERR_LINKEDIT);
 
-    const kira_macho_slice_t *s = &img.slices[0];
-    assert(kira_macho_has_pie(s));
+    /* Add __LINKEDIT covering [512, 640) */
+    pos += append_seg64_cmd(bin + pos,
+                            "__LINKEDIT",
+                            0x100004000ULL,
+                            0x4000ULL,
+                            512ULL,
+                            128ULL,
+                            KIRA_MACHO_VM_PROT_READ,
+                            KIRA_MACHO_VM_PROT_READ);
+    ncmds++;
+    sizeofcmds = (uint32_t)(pos - KIRA_MACHO_HEADER64_SIZE);
+    put_le32(bin + 16, ncmds);
+    put_le32(bin + 20, sizeofcmds);
+
+    assert(kira_macho_parse(bin, sizeof(bin), &idx, &s) == KIRA_MACHO_OK);
+
+    assert(kira_macho_has_pie(&s));
     assert(!kira_macho_has_pie(NULL));
 
     kira_macho_security_t sec;
     assert(kira_macho_get_security_info(NULL, &sec) == KIRA_MACHO_ERR_ARGS);
-    assert(kira_macho_get_security_info(s, NULL) == KIRA_MACHO_ERR_ARGS);
-    assert(kira_macho_get_security_info(s, &sec) == KIRA_MACHO_OK);
+    assert(kira_macho_get_security_info(&s, NULL) == KIRA_MACHO_ERR_ARGS);
+    assert(kira_macho_get_security_info(&s, &sec) == KIRA_MACHO_OK);
     assert(sec.has_pie);
     assert(sec.no_heap_exec);
     assert(!sec.allows_stack_exec);
@@ -568,18 +625,27 @@ static void test_security_summary_and_pie(void) {
 
     /* Clear MH_PIE & MH_NO_HEAP_EXECUTION and verify detection flips */
     put_le32(bin + 24, KIRA_MACHO_MH_ALLOW_STACK_EXECUTION);
-    assert(kira_macho_parse(bin, sizeof(bin), &img) == KIRA_MACHO_OK);
-    assert(!kira_macho_has_pie(&img.slices[0]));
-    assert(kira_macho_get_security_info(&img.slices[0], &sec) == KIRA_MACHO_OK);
+    assert(kira_macho_parse(bin, sizeof(bin), &idx, &s) == KIRA_MACHO_OK);
+    assert(!kira_macho_has_pie(&s));
+    assert(kira_macho_get_security_info(&s, &sec) == KIRA_MACHO_OK);
     assert(!sec.has_pie);
     assert(!sec.no_heap_exec);
     assert(sec.allows_stack_exec);
     assert(sec.has_code_signature);
+    assert(kira_macho_verify_truss_wx(&s) == KIRA_MACHO_ERR_WX_VIOLATION);
+
+    /* Verify W^X segment rejection */
+    put_le32(bin + 24, KIRA_MACHO_MH_PIE);
+    put_le32(bin + KIRA_MACHO_HEADER64_SIZE + 56, 7U);
+    put_le32(bin + KIRA_MACHO_HEADER64_SIZE + 60, 7U); /* R|W|X */
+    assert(kira_macho_parse(bin, sizeof(bin), &idx, &s) == KIRA_MACHO_OK);
+    assert(s.has_wx_segment);
+    assert(kira_macho_verify_truss_wx(&s) == KIRA_MACHO_ERR_WX_VIOLATION);
 }
 
 static void test_file_roundtrip(void) {
-    const char *tmp_path = "./build/kira_test_macho_bin";
-    const char *sym_path = "./build/kira_test_macho_sym";
+    const char *tmp_path = "/tmp/kira_test_macho_bin";
+    const char *sym_path = "/tmp/kira_test_macho_sym";
     uint8_t bin[1024];
     size_t len = build_macho64_exec(bin,
                                     sizeof(bin),
@@ -595,26 +661,27 @@ static void test_file_roundtrip(void) {
     assert(fwrite(bin, 1, len, fp) == len);
     fclose(fp);
 
-    kira_macho_image_t img;
-    assert(kira_macho_parse_file(tmp_path, &img) == KIRA_MACHO_OK);
-    assert(img.slice_count == 1U);
-    assert(img.slices[0].cputype == KIRA_MACHO_CPU_TYPE_ARM64);
-    assert(img.slices[0].entryoff == 0x180ULL);
-    assert(kira_macho_has_dylib(&img.slices[0], "libSystem.B.dylib"));
-    assert(kira_macho_has_pie(&img.slices[0]));
+    kira_macho_fat_index_t idx;
+    kira_macho_slice_t s;
+    assert(kira_macho_parse_file(tmp_path, &idx, &s) == KIRA_MACHO_OK);
+    assert(idx.slice_count == 1U);
+    assert(s.cputype == KIRA_MACHO_CPU_TYPE_ARM64);
+    assert(s.entryoff == 0x180ULL);
+    assert(kira_macho_has_dylib(&s, "libSystem.B.dylib"));
+    assert(kira_macho_has_pie(&s));
 
     /* Reject symlink via O_NOFOLLOW */
     unlink(sym_path);
     assert(symlink(tmp_path, sym_path) == 0);
-    assert(kira_macho_parse_file(sym_path, &img) == KIRA_MACHO_ERR_IO);
+    assert(kira_macho_parse_file(sym_path, &idx, &s) == KIRA_MACHO_ERR_IO);
     unlink(sym_path);
 
     /* Reject non-regular files (directory and /dev/null) */
-    assert(kira_macho_parse_file(".", &img) == KIRA_MACHO_ERR_IO);
-    assert(kira_macho_parse_file("/dev/null", &img) == KIRA_MACHO_ERR_IO);
+    assert(kira_macho_parse_file(".", &idx, &s) == KIRA_MACHO_ERR_IO);
+    assert(kira_macho_parse_file("/dev/null", &idx, &s) == KIRA_MACHO_ERR_IO);
 
     remove(tmp_path);
-    assert(kira_macho_parse_file("./build/kira_nonexistent_macho_xyz", &img) == KIRA_MACHO_ERR_IO);
+    assert(kira_macho_parse_file("/tmp/kira_nonexistent_macho_xyz", &idx, &s) == KIRA_MACHO_ERR_IO);
 }
 
 int main(void) {

@@ -861,6 +861,75 @@ static void test_w29_abi_v7_v9_delta(void) {
     LL_ASSERT(kira_ll_w29_selftest() == KIRA_LL_OK);
 }
 
+static uint64_t ll_xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void test_adversarial_replay(void) {
+    uint64_t rng = 0x1A2D10C4CAFEBEEFULL;
+    char raw[128];
+    char norm[KIRA_LL_MAX_PATH_LEN];
+    size_t norm_len = 0U;
+
+    const char *bad_paths[] = {
+        "relative/path",
+        "/var/../etc/passwd",
+        "/var/..//etc",
+        "/var/foo\\bar",
+        "/var/%00/etc",
+        "/var/\x01/bad",
+        "/var/\x7f/bad",
+        "..",
+        ""
+    };
+    for (size_t i = 0; i < sizeof(bad_paths) / sizeof(bad_paths[0]); i++) {
+        int rc = kira_ll_normalize_path(bad_paths[i], norm, sizeof(norm), &norm_len);
+        LL_ASSERT(rc != KIRA_LL_OK);
+        LL_ASSERT(norm[0] == '\0');
+        LL_ASSERT(norm_len == 0U);
+    }
+
+    for (int iter = 0; iter < 128; iter++) {
+        size_t len = 1U + (size_t)(ll_xorshift64(&rng) % 64U);
+        raw[0] = '/';
+        for (size_t i = 1U; i < len; i++) {
+            static const char alphabet[] = "abc012./\\%_-\x01";
+            raw[i] = alphabet[ll_xorshift64(&rng) % (sizeof(alphabet) - 1U)];
+        }
+        raw[len] = '\0';
+        int rc = kira_ll_normalize_path(raw, norm, sizeof(norm), &norm_len);
+        LL_ASSERT(rc == KIRA_LL_OK || rc < 0);
+        if (rc == KIRA_LL_OK) {
+            LL_ASSERT(norm[0] == '/');
+            LL_ASSERT(strstr(norm, "/..") == NULL);
+            LL_ASSERT(strchr(norm, '\\') == NULL);
+        } else {
+            LL_ASSERT(norm[0] == '\0');
+        }
+    }
+
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)calloc(1U, sizeof(*rs));
+    LL_ASSERT(rs != NULL);
+    const char *bad_policies[] = {
+        "abi 99999999999\n",
+        "path /var/../etc read_file\n",
+        "net 99999 bind_tcp\n",
+        "net 0 connect_tcp\n",
+        "unknown_directive foo\n"
+    };
+    for (size_t i = 0; i < sizeof(bad_policies) / sizeof(bad_policies[0]); i++) {
+        size_t err_line = 0U;
+        int rc = kira_ll_compile_policy(bad_policies[i], rs, &err_line);
+        LL_ASSERT(rc != KIRA_LL_OK);
+    }
+    free(rs);
+}
+
 int main(void) {
     test_abi_bitmasks_and_init();
     test_path_normalization_and_traversal();
@@ -874,6 +943,7 @@ int main(void) {
     test_capsule_tcp_scoping();
     test_v6_ipc_scope_flags_and_portal_root_guard();
     test_w29_abi_v7_v9_delta();
+    test_adversarial_replay();
 
     printf("PASS: test_landlock (%d assertions, ABI v1-v9 FS+NET+SCOPE+W29, strict ABI<4/5/6 guards, traversal guard, domain stacking, DSL compiler)\n",
            g_checks);

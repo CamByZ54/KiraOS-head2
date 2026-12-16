@@ -91,50 +91,113 @@ typedef struct {
     bool     initialized;
 } kira_ns_jail_t;
 
-/* Returns the canonical procfs name for a namespace type ("mnt", "pid", etc.). */
+/* Returns the canonical procfs name for a namespace type ("mnt", "pid", etc.).
+ *
+ * Contract:
+ *   requires:   Any kira_ns_type_t value.
+ *   ensures:    Returns static NUL-terminated string ("unknown" if out of range).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup.
+ */
 const char *kira_ns_type_name(kira_ns_type_t type);
 
 /* Parses a procfs namespace symlink target like "mnt:[4026532219]" into its
- * numeric inode. Returns 0 on success, -1 on invalid format. */
+ * numeric inode. Returns 0 on success, -1 on invalid format.
+ *
+ * Contract:
+ *   requires:   target/out_inode NULL-checked; expected_prefix == NULL || NUL-terminated.
+ *   ensures:    Rejects overflow, trailing garbage, and prefix mismatch; writes *out_inode on 0.
+ *   terminates: Always terminates in O(strlen(target)) time.
+ *   effects:    Mutates *out_inode on 0.
+ */
 int kira_ns_parse_target_inode(const char *target,
                                const char *expected_prefix,
                                uint64_t *out_inode);
 
 /* Inspects live /proc/self/ns/{mnt,pid,net,uts,ipc,user} inodes.
- * Returns 0 on success (at least one namespace read), -1 on error. */
+ * Returns 0 on success (at least one namespace read), -1 on error.
+ *
+ * Contract:
+ *   requires:   out NULL-checked.
+ *   ensures:    Populates *out from /proc/self/ns; returns 0 if >= 1 ns read, else -1.
+ *   terminates: Always terminates in O(KIRA_NS_TYPE_COUNT) syscalls.
+ *   effects:    Reads /proc/self/ns symlinks and writes *out.
+ */
 int kira_ns_inspect_self(kira_ns_snapshot_t *out);
 
 /* Inspects namespaces from a specific directory (e.g., "/proc/<pid>/ns" or a
  * synthetic test directory). pid is recorded in out->pid.
- * Returns 0 on success, -1 on error. */
+ * Returns 0 on success, -1 on error.
+ *
+ * Contract:
+ *   requires:   ns_dir/out NULL-checked.
+ *   ensures:    Rejects control chars and '..' in ns_dir; parses inodes into *out.
+ *   terminates: Always terminates in O(KIRA_NS_TYPE_COUNT) syscalls.
+ *   effects:    Reads symlinks under ns_dir and writes *out.
+ */
 int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out);
 
 /* Compares two namespace snapshots and returns a bitmask of KIRA_NS_FLAG_*
- * indicating which namespaces have different inodes (or presence). */
+ * indicating which namespaces have different inodes (or presence).
+ *
+ * Contract:
+ *   requires:   a/b NULL-checked.
+ *   ensures:    Returns KIRA_NS_FLAG_* bitmask of differing namespaces (0 if NULL).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only comparison.
+ */
 uint32_t kira_ns_diff(const kira_ns_snapshot_t *a, const kira_ns_snapshot_t *b);
 
 /* Checks unprivileged user namespace availability via kernel sysctls under
  * /proc/sys and, if run_live_probe is true, performs an isolated fork() +
  * unshare(CLONE_NEWUSER) probe without mutating the caller process.
- * Returns 0 on success, -1 if out is NULL. */
+ * Returns 0 on success, -1 if out is NULL.
+ *
+ * Contract:
+ *   requires:   out NULL-checked.
+ *   ensures:    Populates *out from /proc/sys and optional forked probe; returns 0 or -1.
+ *   terminates: Always terminates (bounded sysctl reads + waitpid on probe child).
+ *   effects:    Reads /proc/sys; optionally forks/reaps probe child; writes *out.
+ */
 int kira_ns_check_userns(kira_ns_userns_status_t *out, bool run_live_probe);
 
 /* Checks unprivileged user namespace sysctls under a custom proc_sys_root
  * (for deterministic unit testing without live kernel probes).
- * Returns 0 on success, -1 on invalid arguments. */
+ * Returns 0 on success, -1 on invalid arguments.
+ *
+ * Contract:
+ *   requires:   proc_sys_root/out NULL-checked.
+ *   ensures:    Reads userns sysctl files under proc_sys_root into *out.
+ *   terminates: Always terminates in O(1) bounded reads.
+ *   effects:    Reads sysctl files under proc_sys_root and writes *out.
+ */
 int kira_ns_check_userns_from(const char *proc_sys_root,
                               kira_ns_userns_status_t *out);
 
 /* Validates an app_id for sandbox jail creation.
  * Allowed: [A-Za-z0-9._-], length 1..(KIRA_NS_APP_ID_MAX-1), cannot start with '.',
- * cannot contain "..". Returns true if valid. */
+ * cannot contain "..". Returns true if valid.
+ *
+ * Contract:
+ *   requires:   app_id == NULL || NUL-terminated.
+ *   ensures:    Returns true iff app_id satisfies strict sandbox identifier rules.
+ *   terminates: Always terminates in O(KIRA_NS_APP_ID_MAX) time.
+ *   effects:    Pure read-only validation.
+ */
 bool kira_ns_validate_app_id(const char *app_id);
 
 /* Creates an isolated per-app sandbox directory layout under base_dir:
  *   <base_dir>/<app_id>/
  *     manifest.env
  *     root/{data,cache,tmp,run,etc,dev,proc}
- * Returns 0 on success, -1 on error. */
+ * Returns 0 on success, -1 on error.
+ *
+ * Contract:
+ *   requires:   base_dir/app_id/out_jail NULL-checked.
+ *   ensures:    Validates app_id and base_dir, creates non-symlink jail tree, writes *out_jail.
+ *   terminates: Always terminates in O(1) directory/file creations.
+ *   effects:    Creates directories/manifest.env on disk and mutates *out_jail.
+ */
 int kira_ns_jail_create(const char *base_dir,
                         const char *app_id,
                         uint32_t policy_flags,
@@ -142,13 +205,27 @@ int kira_ns_jail_create(const char *base_dir,
 
 /* Verifies that all required directories in a jail exist, are real directories
  * (not symlinks), and stay confined within jail->jail_dir.
- * Returns 0 if intact, -1 on any structural or confinement violation. */
+ * Returns 0 if intact, -1 on any structural or confinement violation.
+ *
+ * Contract:
+ *   requires:   jail NULL-checked.
+ *   ensures:    Returns 0 iff jail dirs exist, are non-symlink dirs, and stay confined.
+ *   terminates: Always terminates in O(1) lstat checks.
+ *   effects:    Read-only filesystem lstat/readlink syscalls.
+ */
 int kira_ns_jail_verify(const kira_ns_jail_t *jail);
 
 /* Resolves a virtual path inside the jail (relative or leading '/' treated as
  * relative to jail->root_dir) to a canonical host path strictly confined within
  * jail->root_dir. Rejects '..', symlink escapes, NUL/control characters, and
- * path truncation. Returns 0 on success, -1 if denied or invalid. */
+ * path truncation. Returns 0 on success, -1 if denied or invalid.
+ *
+ * Contract:
+ *   requires:   jail/virtual_path/out_host_path NULL-checked; out_size >= 2.
+ *   ensures:    Rejects control chars, '..' above root, and symlink escapes; writes canonical path.
+ *   terminates: Always terminates bounded by path length and symlink hop limit.
+ *   effects:    Read-only lstat/readlink syscalls; writes out_host_path on 0.
+ */
 int kira_ns_resolve_confined(const kira_ns_jail_t *jail,
                              const char *virtual_path,
                              char *out_host_path,
@@ -156,7 +233,14 @@ int kira_ns_resolve_confined(const kira_ns_jail_t *jail,
 
 /* Opens a virtual path confined inside jail->root_dir component-by-component
  * with O_NOFOLLOW | O_CLOEXEC to prevent symlink races and traversal escapes.
- * Returns open fd (>= 0) on success, or -errno (< 0) on failure. */
+ * Returns open fd (>= 0) on success, or -errno (< 0) on failure.
+ *
+ * Contract:
+ *   requires:   jail/virtual_path NULL-checked.
+ *   ensures:    Walks path segments with openat(..., O_NOFOLLOW | O_CLOEXEC); returns fd or -errno.
+ *   terminates: Always terminates bounded by path components.
+ *   effects:    Opens file descriptor under jail->root_dir on success.
+ */
 int kira_ns_open_confined_nofollow(const kira_ns_jail_t *jail,
                                    const char *virtual_path,
                                    int open_flags,
@@ -164,18 +248,39 @@ int kira_ns_open_confined_nofollow(const kira_ns_jail_t *jail,
 
 /* Checks whether a host path (existing or non-existing, resolving symlinks
  * along existing prefixes) lies strictly within jail_root (or equals it).
- * Returns true if confined, false otherwise. */
+ * Returns true if confined, false otherwise.
+ *
+ * Contract:
+ *   requires:   jail_root/candidate_host_path NULL-checked.
+ *   ensures:    Returns true iff canonical candidate lies within canonical jail_root.
+ *   terminates: Always terminates bounded by path length and symlink hop limit.
+ *   effects:    Read-only lstat/readlink syscalls.
+ */
 bool kira_ns_is_path_confined(const char *jail_root,
                               const char *candidate_host_path);
 
 /* Recursively removes an app jail directory tree without following symlinks.
- * Returns 0 on success, -1 on error. */
+ * Returns 0 on success, -1 on error.
+ *
+ * Contract:
+ *   requires:   jail NULL-checked.
+ *   ensures:    Unlinks jail tree without following symlinks and zeroes *jail on 0.
+ *   terminates: Always terminates bounded by directory tree entries.
+ *   effects:    Removes jail files/directories on disk and mutates *jail.
+ */
 int kira_ns_jail_destroy(kira_ns_jail_t *jail);
 
 /* Formats a Linux /proc/<pid>/uid_map or gid_map mapping line:
  * "<inside_id> <outside_id> <length>\n".
  * Rejects length == 0 or uint32_t overflow (inside_id + length / outside_id + length).
- * Returns number of bytes written (excluding NUL), or -1 on error. */
+ * Returns number of bytes written (excluding NUL), or -1 on error.
+ *
+ * Contract:
+ *   requires:   out_buf NULL-checked; out_size > 0.
+ *   ensures:    Rejects length == 0 or uint32_t wraparound; writes formatted line on >= 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates out_buf[0..out_size-1].
+ */
 int kira_ns_format_id_map(uint32_t inside_id,
                           uint32_t outside_id,
                           uint32_t length,
@@ -183,14 +288,28 @@ int kira_ns_format_id_map(uint32_t inside_id,
                           size_t out_size);
 
 /* Formats a compact human-readable summary of a namespace snapshot.
- * Returns bytes written (excluding NUL), or -1 on error. */
+ * Returns bytes written (excluding NUL), or -1 on error.
+ *
+ * Contract:
+ *   requires:   snap/out_buf NULL-checked; out_size > 0.
+ *   ensures:    Writes NUL-terminated summary into out_buf within out_size.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates out_buf[0..out_size-1].
+ */
 int kira_ns_format_summary(const kira_ns_snapshot_t *snap,
                            char *out_buf,
                            size_t out_size);
 
 /* Probes whether SYS_clone3 atomic cgroup placement (CLONE_INTO_CGROUP) is
  * available on the host kernel without spawning a child process.
- * Returns 1 if available, 0 if ENOSYS/EPERM/blocked. */
+ * Returns 1 if available, 0 if ENOSYS/EPERM/blocked.
+ *
+ * Contract:
+ *   requires:   true.
+ *   ensures:    Returns 1 if clone3 CLONE_INTO_CGROUP is supported, else 0.
+ *   terminates: Always terminates in O(1) syscall.
+ *   effects:    Read-only clone3 probe (no child spawned).
+ */
 int kira_ns_probe_clone3_cgroup(void);
 
 /* Spawns a child process via SYS_clone3 with optional atomic cgroup v2
@@ -198,7 +317,14 @@ int kira_ns_probe_clone3_cgroup(void);
  * When cg_fd >= 0, sets CLONE_INTO_CGROUP and args.cgroup = cg_fd.
  * When cg_fd == -1, spawns without CLONE_INTO_CGROUP.
  * Rejects cg_fd < -1, bad/non-directory cg_fd, or CSIGNAL bits in extra_flags.
- * Returns child PID (> 0) in parent, 0 in child, or -errno (< 0) on error. */
+ * Returns child PID (> 0) in parent, 0 in child, or -errno (< 0) on error.
+ *
+ * Contract:
+ *   requires:   cg_fd >= -1; out_pidfd == NULL || writable.
+ *   ensures:    Validates cg_fd and extra_flags before clone3; returns child PID, 0, or -errno.
+ *   terminates: Always terminates in O(1) syscall.
+ *   effects:    Spawns child process on success and optionally writes *out_pidfd.
+ */
 pid_t kira_ns_clone_into_cgroup(int cg_fd, uint64_t extra_flags, int *out_pidfd);
 
 
@@ -217,21 +343,42 @@ typedef struct {
  * + mount_setattr(MOUNT_ATTR_IDMAP [| MOUNT_ATTR_RDONLY]) + move_mount().
  * Rejects NULL/negative fds/empty/absolute/'..' paths with -EINVAL or -EXDEV.
  * Degrades cleanly on EPERM/ENOSYS in unprivileged sandboxes with
- * *out_idmapped = false. Returns 0 on success, or -errno (< 0) on error. */
+ * *out_idmapped = false. Returns 0 on success, or -errno (< 0) on error.
+ *
+ * Contract:
+ *   requires:   req NULL-checked; out_idmapped == NULL || writable.
+ *   ensures:    Rejects traversal/invalid fds fail-closed; sets *out_idmapped on completion.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Performs mount-API syscalls and mutates optional *out_idmapped.
+ */
 int kira_ns_mount_idmap_beneath(const kira_ns_idmap_req_t *req,
                                 bool *out_idmapped);
 
 /* Formats tmpfs mount options with noswap enforcement:
  *   "size=%zuM,mode=0700,nodev,nosuid,noexec,noswap"
  * Requires size_mb in [1, 4096]. Returns 0 on success, -EINVAL on invalid
- * arguments/bounds, or -ENOSPC if out_cap is too small. */
+ * arguments/bounds, or -ENOSPC if out_cap is too small.
+ *
+ * Contract:
+ *   requires:   out_buf NULL-checked; size_mb in [1, 4096].
+ *   ensures:    Writes NUL-terminated noswap tmpfs options on 0; else -EINVAL/-ENOSPC.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates out_buf[0..out_cap-1].
+ */
 int kira_ns_format_tmpfs_noswap_opts(size_t size_mb,
                                      char *out_buf,
                                      size_t out_cap);
 
 /* Runs idmap and tmpfs noswap self-tests covering fail-closed validation
  * rejections ('../', '/etc', negative dirfd) and hardening checks.
- * Returns 0 on success, -1 on failure. */
+ * Returns 0 on success, -1 on failure.
+ *
+ * Contract:
+ *   requires:   true.
+ *   ensures:    Returns 0 iff all idmap/tmpfs hardening self-tests pass.
+ *   terminates: Always terminates in fixed finite steps.
+ *   effects:    Runs in-process validation checks.
+ */
 int kira_ns_w29_selftest(void);
 
 
@@ -243,13 +390,27 @@ int kira_ns_w29_selftest(void);
 
 /* Validates a MountArk media slot name: strict [a-z0-9_-]{3,39},
  * rejecting '/', '.', '..', uppercase, whitespace, and control chars.
- * Returns 0 on valid name, or -EINVAL on rejection. */
+ * Returns 0 on valid name, or -EINVAL on rejection.
+ *
+ * Contract:
+ *   requires:   slot_name == NULL || NUL-terminated.
+ *   ensures:    Returns 0 iff slot_name matches [a-z0-9_-]{3,39}; else -EINVAL.
+ *   terminates: Always terminates in O(1) bounded time (<= 40 chars).
+ *   effects:    Pure read-only validation.
+ */
 int kira_ns_mountark_validate_slot_name(const char *slot_name);
 
 /* Attaches a cloned detached mount tree (src_tree_fd) onto slot_name under
  * media_root_fd with locked nosuid/nodev/noexec (plus rdonly when requested
  * in locked_flags) via open_tree + mount_setattr + move_mount.
- * Degrades cleanly with -EPERM/-ENOSYS when unprivileged. */
+ * Degrades cleanly with -EPERM/-ENOSYS when unprivileged.
+ *
+ * Contract:
+ *   requires:   media_root_fd >= 0, src_tree_fd >= 0, valid slot_name.
+ *   ensures:    Validates slot_name and flags before mount syscalls; returns 0 or -errno.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Performs open_tree/mount_setattr/move_mount syscalls.
+ */
 int kira_ns_mountark_attach(int media_root_fd,
                             const char *slot_name,
                             uint32_t locked_flags,
@@ -257,12 +418,26 @@ int kira_ns_mountark_attach(int media_root_fd,
 
 /* Clones tombstone_tmpl_fd per eject via open_tree, attaches it beneath the
  * live mount at (target_dirfd, slot_name) via move_mount(MOVE_MOUNT_BENEATH),
- * and detaches the top mount via umount2(..., MNT_DETACH). */
+ * and detaches the top mount via umount2(..., MNT_DETACH).
+ *
+ * Contract:
+ *   requires:   tombstone_tmpl_fd >= 0, target_dirfd >= 0, valid slot_name.
+ *   ensures:    Validates slot_name and fds before mount swap; returns 0 or -errno.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Performs open_tree/move_mount/umount2 syscalls.
+ */
 int kira_ns_mountark_tombstone_swap(int tombstone_tmpl_fd,
                                     int target_dirfd,
                                     const char *slot_name);
 
-/* Runs MountArk self-tests. Returns 0 on success, -1 on failure. */
+/* Runs MountArk self-tests. Returns 0 on success, -1 on failure.
+ *
+ * Contract:
+ *   requires:   true.
+ *   ensures:    Returns 0 iff all MountArk validation checks pass.
+ *   terminates: Always terminates in fixed finite steps.
+ *   effects:    Runs in-process validation checks.
+ */
 int kira_ns_mountark_w30_selftest(void);
 
 

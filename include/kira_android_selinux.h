@@ -253,6 +253,13 @@ typedef struct {
 
 /* ---- Category bitset helpers ---- */
 
+/*
+ * Contract: Category bitset helpers (mls_init, cat_set, cat_set_range, cat_clear, cat_has, cat_count)
+ *   requires:   lvl != NULL; cat < KIRA_SELINUX_MAX_CATS (start <= end < KIRA_SELINUX_MAX_CATS).
+ *   ensures:    initializes, mutates, or queries MLS sensitivity and 1024-bit category bitset.
+ *   terminates: O(KIRA_SELINUX_CAT_WORDS).
+ *   effects:    mutators write *lvl; queries are pure.
+ */
 void   kira_selinux_mls_init(kira_selinux_mls_level_t *lvl, uint8_t sens);
 int    kira_selinux_cat_set(kira_selinux_mls_level_t *lvl, uint16_t cat);
 int    kira_selinux_cat_set_range(kira_selinux_mls_level_t *lvl, uint16_t start, uint16_t end);
@@ -262,6 +269,13 @@ size_t kira_selinux_cat_count(const kira_selinux_mls_level_t *lvl);
 
 /* ---- Context parsing & canonical formatting ---- */
 
+/*
+ * Contract: kira_selinux_parse_mls_level / parse_ctx / format_mls_level / format_ctx
+ *   requires:   non-NULL input and output pointers; buf_size > 0 for formatters.
+ *   ensures:    parses or canonically formats SELinux security contexts and MLS levels without overflow.
+ *   terminates: O(strlen(str)) / O(KIRA_SELINUX_MAX_CATS).
+ *   effects:    writes *out or buf[0..buf_size-1].
+ */
 int kira_selinux_parse_mls_level(const char *str, kira_selinux_mls_level_t *out);
 int kira_selinux_parse_ctx(const char *str, kira_selinux_ctx_t *out);
 int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
@@ -271,6 +285,13 @@ int kira_selinux_format_ctx(const kira_selinux_ctx_t *ctx,
 
 /* ---- 2 MiB HugePage-backed SID <-> context table ---- */
 
+/*
+ * Contract: SID table lifecycle & lookup (sidtab_init, destroy, reserve, sid_from_ctx/str, sid_to_ctx/str)
+ *   requires:   tab != NULL; non-NULL context/output pointers.
+ *   ensures:    manages HugePage-backed SID <-> context mapping with bounds-checked SID lookup.
+ *   terminates: O(tab->count) for lookup, O(min_entries) for reserve.
+ *   effects:    allocates/frees HugePage/heap backing in *tab; writes output args.
+ */
 int  kira_selinux_sidtab_init(kira_selinux_sidtab_t *tab, size_t min_entries);
 void kira_selinux_sidtab_destroy(kira_selinux_sidtab_t *tab);
 int  kira_selinux_sidtab_reserve(kira_selinux_sidtab_t *tab, size_t min_entries);
@@ -290,6 +311,14 @@ int  kira_selinux_sid_to_str(const kira_selinux_sidtab_t *tab,
 
 /* ---- Bell-LaPadula MLS dominance & comparison ---- */
 
+/*
+ * Contract: MLS & context dominance (mls_dominates, mls_equals, mls_incomparable,
+ *           ctx_dominates, mls_range_contains)
+ *   requires:   a != NULL && b != NULL (clearance != NULL && target != NULL).
+ *   ensures:    evaluates Bell-LaPadula sensitivity & category subset dominance.
+ *   terminates: O(KIRA_SELINUX_CAT_WORDS).
+ *   effects:    none (pure).
+ */
 /* True iff a.sens >= b.sens AND b.cats is a subset of a.cats */
 bool kira_selinux_mls_dominates(const kira_selinux_mls_level_t *a,
                                 const kira_selinux_mls_level_t *b);
@@ -306,6 +335,14 @@ bool kira_selinux_mls_range_contains(const kira_selinux_ctx_t *clearance,
 
 /* ---- Waydroid/Android file_contexts fixed database & matcher ---- */
 
+/*
+ * Contract: Fixed file_contexts DB (fc_init, fc_add_rule, fc_load_text,
+ *           fc_load_waydroid_defaults, match_file_context)
+ *   requires:   db != NULL; non-NULL pattern/ctx_str/text/path/out_ctx.
+ *   ensures:    registers file_contexts rules within fixed capacity and selects most-specific match.
+ *   terminates: O(db->count * strlen(path)).
+ *   effects:    mutators write *db; match_file_context writes *out_ctx.
+ */
 void kira_selinux_fc_init(kira_selinux_fc_db_t *db);
 int  kira_selinux_fc_add_rule(kira_selinux_fc_db_t *db,
                               const char *pattern,
@@ -322,6 +359,14 @@ int  kira_selinux_match_file_context(const kira_selinux_fc_db_t *db,
 
 /* ---- 2 MiB HugePage-backed file_contexts arena ---- */
 
+/*
+ * Contract: HugePage file_contexts arena (fc_arena_init, destroy, reserve, add_rule,
+ *           load_text, load_waydroid_defaults, match)
+ *   requires:   arena != NULL; non-NULL pattern/ctx_str/text/path/out_ctx.
+ *   ensures:    manages HugePage-backed file_contexts rules and matches paths deterministically.
+ *   terminates: O(arena->count * strlen(path)).
+ *   effects:    allocates/frees HugePage/heap backing in *arena; match writes *out_ctx.
+ */
 int  kira_selinux_fc_arena_init(kira_selinux_fc_arena_t *arena, size_t min_rules);
 void kira_selinux_fc_arena_destroy(kira_selinux_fc_arena_t *arena);
 int  kira_selinux_fc_arena_reserve(kira_selinux_fc_arena_t *arena, size_t min_rules);
@@ -338,6 +383,14 @@ int  kira_selinux_fc_arena_match(const kira_selinux_fc_arena_t *arena,
 
 /* ---- 2 MiB HugePage-backed TE policy, neverallow & permissive-domain arena ---- */
 
+/*
+ * Contract: TE policy arena (te_arena_init, destroy, reserve, add_rule, add_permissive,
+ *           is_permissive, check_neverallow, enforce)
+ *   requires:   arena != NULL; non-NULL domain/type/tclass/subject/object/out_decision.
+ *   ensures:    manages TE rules and enforces allow/neverallow/permissive/MLS fail-closed.
+ *   terminates: O(arena->count).
+ *   effects:    mutators update *arena; queries/enforce write output args.
+ */
 int  kira_selinux_te_arena_init(kira_selinux_te_arena_t *arena, size_t min_rules);
 void kira_selinux_te_arena_destroy(kira_selinux_te_arena_t *arena);
 int  kira_selinux_te_arena_reserve(kira_selinux_te_arena_t *arena, size_t min_rules);
@@ -387,6 +440,13 @@ int  kira_selinux_te_compute_transition(const kira_selinux_te_arena_t *arena,
 
 /* ---- 2 MiB HugePage-backed Access Vector Cache (AVC) arena ---- */
 
+/*
+ * Contract: AVC arena (avc_arena_init, destroy, reserve, invalidate, has_perm)
+ *   requires:   avc != NULL; te_arena != NULL, sidtab != NULL, tclass != NULL, out_decision != NULL for has_perm.
+ *   ensures:    caches TE decisions keyed by policy_seqno and fails closed on miss/denial.
+ *   terminates: O(te_arena->count) on miss, O(1) on hit.
+ *   effects:    mutates *avc; has_perm writes *out_decision.
+ */
 int  kira_selinux_avc_arena_init(kira_selinux_avc_arena_t *avc, size_t min_entries);
 void kira_selinux_avc_arena_destroy(kira_selinux_avc_arena_t *avc);
 int  kira_selinux_avc_arena_reserve(kira_selinux_avc_arena_t *avc, size_t min_entries);
@@ -426,6 +486,13 @@ int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena
 
 /* ---- Self-contained deterministic selftest ---- */
 
+/*
+ * Contract: kira_selinux_selftest
+ *   requires:   none.
+ *   ensures:    runs deterministic SELinux/MLS/TE/AVC self-tests; returns 0 on PASS.
+ *   terminates: O(1).
+ *   effects:    allocates/frees temporary HugePage/heap test arenas.
+ */
 int kira_selinux_selftest(void);
 
 #ifndef __cplusplus

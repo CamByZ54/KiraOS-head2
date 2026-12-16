@@ -331,11 +331,60 @@ static void test_overflow_alignment_and_bounds(void) {
           "argbuf_vk: resolve_element rejects OOB array_elem and missing (stage, id)");
 }
 
+static void test_error_zeroing_adversarial(void) {
+    kira_argbuf_hw_profile_t prof;
+    memset(&prof, 0, sizeof(prof));
+    prof.name = "test-gpu";
+    prof.sampled_image_desc_bytes  = 64U;
+    prof.storage_image_desc_bytes  = 64U;
+    prof.uniform_buffer_desc_bytes = 64U;
+    prof.storage_buffer_desc_bytes = 64U;
+    prof.sampler_desc_bytes        = 32U;
+    prof.offset_alignment          = 64U;
+    prof.max_resource_descriptors  = 1024U;
+    prof.max_sampler_descriptors   = 128U;
+    prof.max_resource_heap_bytes   = 256U;
+    prof.max_sampler_heap_bytes    = 256U;
+    prof.has_descriptor_buffer     = true;
+
+    kira_argbuf_metal_entry_t entries[2];
+    memset(entries, 0, sizeof(entries));
+    entries[0].stage            = KIRA_ARGBUF_STAGE_VERTEX;
+    entries[0].metal_arg_id     = 0U;
+    entries[0].res_type         = KIRA_ARGBUF_RES_STORAGE_BUFFER;
+    entries[0].array_count      = 2U; /* 128B: fits in 256B */
+    entries[0].metal_gpu_res_id = 0x1000ULL;
+
+    entries[1].stage            = KIRA_ARGBUF_STAGE_FRAGMENT;
+    entries[1].metal_arg_id     = 1U;
+    entries[1].res_type         = KIRA_ARGBUF_RES_STORAGE_BUFFER;
+    entries[1].array_count      = 4U; /* +256B = 384B: overflows 256B */
+    entries[1].metal_gpu_res_id = 0x2000ULL;
+
+    kira_argbuf_layout_t lay;
+    memset(&lay, 0xCC, sizeof(lay));
+    int rc = kira_argbuf_build_layout(&prof, entries, 2U, 0x10000ULL, 0x20000ULL, &lay);
+    CHECK(rc == KIRA_ARGBUF_ERR_BOUNDS &&
+          lay.slot_count == 0U && lay.total_resource_slots == 0U &&
+          lay.resource_heap_base_va == 0ULL &&
+          !lay.stage_table.stage_active[KIRA_ARGBUF_STAGE_VERTEX] &&
+          lay.slots[0].metal_gpu_res_id == 0ULL,
+          "argbuf_vk: mid-loop bounds failure zeroes *out_layout");
+
+    memset(&lay, 0xCC, sizeof(lay));
+    rc = kira_argbuf_build_layout(&prof, entries, 1U, UINT64_MAX - 63ULL, 0ULL, &lay);
+    CHECK(rc == KIRA_ARGBUF_ERR_OVERFLOW &&
+          lay.slot_count == 0U && lay.resource_heap_base_va == 0ULL &&
+          lay.slots[0].metal_gpu_res_id == 0ULL,
+          "argbuf_vk: VA wraparound failure zeroes *out_layout");
+}
+
 int main(void) {
     test_profiles_and_spec_consts();
     test_multistage_layout_and_nvidia_alignment();
     test_descriptor_indexing_fallback();
     test_overflow_alignment_and_bounds();
+    test_error_zeroing_adversarial();
 
     printf("\n=== test_argbuf_vk: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

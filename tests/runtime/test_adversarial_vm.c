@@ -34,6 +34,10 @@ static int test_mvm_cap_gate_adversarial(void) {
         "/../etc/passwd",
         "/var/lib/../etc/shadow",
         "/var/lib/..",
+        "/.",
+        "/./etc/shadow",
+        "/var/lib/./rootfs.img",
+        "/var/lib/.",
         "/var/lib\\..\\etc",
         "/var/lib/\x01rootfs",
         "/var/lib/\x7frootfs"
@@ -319,6 +323,50 @@ static int test_trapvmm_adversarial(void) {
                                      KIRA_TRAPVMM_ACCESS_READ, 99u) != -EOVERFLOW) {
         return -8;
     }
+    memset(&vmm.regions[1], 0, sizeof(vmm.regions[1]));
+
+    /* Table count saturation must reject insertion even if a slot is empty */
+    vmm.region_count = KIRA_TRAPVMM_MAX_REGIONS;
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     0x1000ULL, 0x1000ULL,
+                                     KIRA_TRAPVMM_ACCESS_READ, 99u) != -ENOSPC) {
+        return -9;
+    }
+    vmm.region_count = 1u;
+
+    vmm.msr_allow_count = KIRA_TRAPVMM_MAX_MSR_ALLOW;
+    if (kira_trapvmm_allow_msr(&vmm, 0x4B564D01u, KIRA_TRAPVMM_ACCESS_READ) != -ENOSPC) {
+        return -10;
+    }
+    vmm.msr_allow_count = 0u;
+
+    /* Stats counters must saturate at UINT64_MAX without wraparound */
+    vmm.stats.total_exits         = UINT64_MAX;
+    vmm.stats.rejected_privileged = UINT64_MAX;
+    kira_trapvmm_exit_t bad_hc = {
+        KIRA_TRAPVMM_EXIT_HYPERCALL, 0u, 9999ULL, 0u, 0ULL
+    };
+    if (kira_trapvmm_dispatch_exit(&vmm, &bad_hc, &res) != -EPERM ||
+        vmm.stats.total_exits != UINT64_MAX ||
+        vmm.stats.rejected_privileged != UINT64_MAX) {
+        return -11;
+    }
+
+    /* Corrupted active_profile or gpu_path enum values must fail closed */
+    kira_trapvmm_profile_t saved_prof = vmm.active_profile;
+    vmm.active_profile = (kira_trapvmm_profile_t)99u;
+    if (kira_trapvmm_dispatch_exit(&vmm, &bad_hc, &res) != -EINVAL ||
+        res.action != KIRA_TRAPVMM_ACT_REJECT_FAULT) {
+        return -12;
+    }
+    vmm.active_profile = saved_prof;
+
+    kira_trapvmm_gpu_path_t saved_gpu = vmm.gpu_path;
+    vmm.gpu_path = (kira_trapvmm_gpu_path_t)99u;
+    if (kira_trapvmm_flush_coalesced(&vmm, NULL) != -EINVAL) {
+        return -13;
+    }
+    vmm.gpu_path = saved_gpu;
 
     return 0;
 }

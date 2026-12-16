@@ -944,10 +944,17 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
             return -EINVAL;
         }
 
+        uint16_t flags      = kira_art_read_le16(zip_buf + pos + 6U);
         uint32_t comp_len   = kira_art_read_le32(zip_buf + pos + 18U);
         uint32_t uncomp_len = kira_art_read_le32(zip_buf + pos + 22U);
         uint16_t name_len   = kira_art_read_le16(zip_buf + pos + 26U);
         uint16_t extra_len  = kira_art_read_le16(zip_buf + pos + 28U);
+
+        if ((flags & 0x0008U) != 0U ||
+            comp_len == 0xFFFFFFFFU ||
+            uncomp_len == 0xFFFFFFFFU) {
+            return -EINVAL;
+        }
 
         size_t rem = zip_len - pos - 30U;
         if ((size_t)name_len > rem) {
@@ -956,7 +963,7 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
 
         const uint8_t *name = zip_buf + pos + 30U;
 
-        /* Path traversal check: empty name, leading '/', NUL, '\\', control chars, or '..' */
+        /* Path traversal check: empty name, leading '/', NUL, '\\', control chars, '//', '.', or '..' */
         if (name_len == 0U) {
             return -EINVAL;
         }
@@ -974,6 +981,11 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
         for (size_t i = 0U; i < (size_t)name_len; ++i) {
             uint8_t c = name[i];
             if (c == 0U || c == (uint8_t)'\\' || c < 0x20U || c == 0x7FU) {
+                out->rejected_path_traversal = true;
+                return -EPERM;
+            }
+            if (c == (uint8_t)'/' && i + 1U < (size_t)name_len &&
+                name[i + 1U] == (uint8_t)'/') {
                 out->rejected_path_traversal = true;
                 return -EPERM;
             }

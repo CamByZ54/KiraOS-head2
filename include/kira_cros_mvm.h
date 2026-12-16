@@ -159,7 +159,7 @@ kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib);
 /*
  * Enforce capability gate for guest slot (0..KIRA_MVM_MAX_GUESTS-1):
  *   - Requires KIRA_MVM_OPEN_NOFOLLOW in req->open_flags
- *   - Validates absolute rootfs_path and rejects any '..' traversal segment
+ *   - Validates absolute rootfs_path and rejects any '.' or '..' traversal segment
  *   - Enforces host-tier guest RAM cap (512 MiB on 2 GiB / 1024 MiB on 4 GiB)
  *   - Sets must_freeze_android=1 on <= 2048 MiB hosts
  * requires:   ctx != NULL && ctx->magic == KIRA_MVM_CTX_MAGIC;

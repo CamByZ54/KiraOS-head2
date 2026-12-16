@@ -1,18 +1,23 @@
 /*
  * KiraOS Android Runtime Adversarial & Deterministic Mutational Fuzz Harness
  *
- * Exercises all 11 assigned Android runtime modules:
- *   - kira_apk.c               (ZIP/APK + APK Signing Block v2/v3)
- *   - kira_apk_manifest.c      (Binary AXML AndroidManifest.xml)
- *   - kira_dex.c               (DEX header, Adler-32, sections, ULEB128)
- *   - kira_android_aab.c       (AAB split selection, path traversal, size overflow)
- *   - kira_android_art.c       (VDEX, OAT, .dm profile ZIP-bomb & traversal)
- *   - kira_adb.c               (ADB framing, stream decoder, shell metachars)
- *   - kira_android_binder_rpc.c(Android intent: URI parser & NUL smuggling)
- *   - kira_android_zygote.c    (Zygote spawn args, UID isolation, cap drop)
- *   - kira_binder.c            (Binder parcel string16/bytes & txn framing)
- *   - kira_waydroid_art.c      (binderfs traversal, ELF64 16 KiB pre-dex2oat)
- *   - kira_gpu_ioctl.c         (_IOC bitfields, pointer wrap, allowlist)
+ * Exercises all 16 Android runtime modules:
+ *   - kira_apk.c                (ZIP/APK + APK Signing Block v2/v3)
+ *   - kira_apk_manifest.c       (Binary AXML AndroidManifest.xml)
+ *   - kira_dex.c                (DEX header, Adler-32, sections, ULEB128)
+ *   - kira_android_aab.c        (AAB split selection, path traversal, size overflow)
+ *   - kira_android_art.c        (VDEX, OAT, .dm profile ZIP-bomb & traversal)
+ *   - kira_adb.c                (ADB framing, stream decoder, shell metachars)
+ *   - kira_android_binder_rpc.c (Android intent: URI parser & NUL smuggling)
+ *   - kira_android_zygote.c     (Zygote spawn args, UID isolation, cap drop)
+ *   - kira_binder.c             (Binder parcel string16/bytes & txn framing)
+ *   - kira_waydroid_art.c       (binderfs traversal, ELF64 16 KiB pre-dex2oat)
+ *   - kira_gpu_ioctl.c          (_IOC bitfields, pointer wrap, allowlist)
+ *   - kira_android_keystore.c   (KeyMint store, MAC/tamper, UID/namespace isolation)
+ *   - kira_android_selinux.c    (SELinux MLS/ctx, TE neverallow, permissive fail-closed)
+ *   - kira_art16_gate.c         (16 KiB ELF64/APK/VDEX/ODEX gate, zip-slip)
+ *   - kira_binderbox.c          (BinderBox SG/parcel bounds, capability handles)
+ *   - kira_waydroid.c           (Waydroid INI config, package/APK path, binderfs name)
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -30,12 +35,17 @@
 #include "kira_android_aab.h"
 #include "kira_android_art.h"
 #include "kira_android_binder_rpc.h"
+#include "kira_android_keystore.h"
+#include "kira_android_selinux.h"
 #include "kira_android_zygote.h"
 #include "kira_apk.h"
 #include "kira_apk_manifest.h"
+#include "kira_art16_gate.h"
 #include "kira_binder.h"
+#include "kira_binderbox.h"
 #include "kira_dex.h"
 #include "kira_gpu_ioctl.h"
+#include "kira_waydroid.h"
 #include "kira_waydroid_art.h"
 
 #define FUZZ_ITERS_PER_PARSER 400U
@@ -514,12 +524,21 @@ static void run_mutational_fuzz(void) {
         (void)kira_art_validate_dm_profile(buf, flen, dm_out);
         g_fuzz_runs++;
 
-        /* 5. Binder, ADB, Zygote, ELF16K fuzz */
+        /* 5. Binder, ADB, Zygote, ELF16K, ART16, SELinux, Waydroid fuzz */
         (void)kira_binder_txn_decode(buf, flen, btxn_out);
         size_t consumed = 0U;
         (void)kira_adb_decode_frame(buf, flen, 0U, adb_out, &consumed);
         (void)kira_zygote_parse_spawn_args((const char *)buf, flen, zyg_out);
         (void)kira_wart_audit_elf16k(NULL, buf, flen, elf_out);
+        (void)kira_art16_verify_elf64_strict(buf, flen, NULL);
+        (void)kira_art16_verify_apk(buf, flen, NULL);
+        (void)kira_art16_verify_vdex_header(buf, flen, NULL);
+        (void)kira_art16_verify_odex_header(buf, flen, NULL);
+        if (flen > 0U) {
+            buf[flen - 1U] = 0U;
+            kira_selinux_ctx_t sctx;
+            (void)kira_selinux_parse_ctx((const char *)buf, &sctx);
+        }
         g_fuzz_runs++;
 
         free(buf);
@@ -536,6 +555,201 @@ static void run_mutational_fuzz(void) {
     free(elf_out);
 }
 
+static size_t build_lfh_entry(uint8_t *dst,
+                              size_t cap,
+                              uint16_t flags,
+                              uint16_t method,
+                              uint32_t comp_len,
+                              uint32_t uncomp_len,
+                              const char *name,
+                              size_t payload_len) {
+    size_t nlen = strlen(name);
+    size_t need = 30U + nlen + payload_len;
+    if (need > cap) {
+        return 0U;
+    }
+    memset(dst, 0, need);
+    dst[0] = 0x50U;
+    dst[1] = 0x4BU;
+    dst[2] = 0x03U;
+    dst[3] = 0x04U;
+    dst[6] = (uint8_t)(flags & 0xFFU);
+    dst[7] = (uint8_t)(flags >> 8U);
+    dst[8] = (uint8_t)(method & 0xFFU);
+    dst[9] = (uint8_t)(method >> 8U);
+    dst[18] = (uint8_t)(comp_len & 0xFFU);
+    dst[19] = (uint8_t)((comp_len >> 8U) & 0xFFU);
+    dst[20] = (uint8_t)((comp_len >> 16U) & 0xFFU);
+    dst[21] = (uint8_t)((comp_len >> 24U) & 0xFFU);
+    dst[22] = (uint8_t)(uncomp_len & 0xFFU);
+    dst[23] = (uint8_t)((uncomp_len >> 8U) & 0xFFU);
+    dst[24] = (uint8_t)((uncomp_len >> 16U) & 0xFFU);
+    dst[25] = (uint8_t)((uncomp_len >> 24U) & 0xFFU);
+    dst[26] = (uint8_t)(nlen & 0xFFU);
+    dst[27] = (uint8_t)(nlen >> 8U);
+    memcpy(dst + 30U, name, nlen);
+    return need;
+}
+
+static void test_hardened_edge_cases(void) {
+    /* 1. AAB: unterminated filename in catalog_add_split, select_splits, and format_waydroid_install_cmd */
+    kira_aab_catalog_t *cat = (kira_aab_catalog_t *)calloc(1U, sizeof(*cat));
+    kira_aab_selection_t *sel = (kira_aab_selection_t *)calloc(1U, sizeof(*sel));
+    kira_aab_device_t dev;
+    CHECK(cat != NULL && sel != NULL);
+    CHECK(kira_aab_catalog_init(cat, "org.kiraos.test", 1U, 28U, 35U) == KIRA_AAB_OK);
+    CHECK(kira_aab_device_init(&dev, 480U, 35U) == KIRA_AAB_OK);
+    CHECK(kira_aab_device_add_abi(&dev, KIRA_AAB_ABI_ARM64_V8A, false) == KIRA_AAB_OK);
+
+    kira_aab_split_t bad_split;
+    memset(&bad_split, 'A', sizeof(bad_split));
+    bad_split.kind = KIRA_AAB_SPLIT_BASE;
+    bad_split.size_bytes = 1024U;
+    CHECK(kira_aab_catalog_add_split(cat, &bad_split) == KIRA_AAB_ERR_UNSAFE_INPUT);
+
+    /* Bypass add_split directly to verify select_splits & format_waydroid_install_cmd re-check */
+    cat->split_count = 1U;
+    cat->splits[0] = bad_split;
+    CHECK(kira_aab_select_splits(&dev, cat, sel) == KIRA_AAB_ERR_UNSAFE_INPUT);
+
+    sel->count = 1U;
+    sel->splits[0] = bad_split;
+    char cmd_buf[256];
+    CHECK(kira_aab_format_waydroid_install_cmd(sel, "/tmp/apks", cmd_buf, sizeof(cmd_buf)) ==
+          KIRA_AAB_ERR_UNSAFE_INPUT);
+    free(cat);
+    free(sel);
+
+    /* 2. ART .dm profile: reject streaming flag (0x0008), ZIP64 sentinel, and '//' */
+    uint8_t dm_buf[256];
+    kira_art_dm_verdict_t dm_v;
+    size_t dlen = build_lfh_entry(dm_buf, sizeof(dm_buf), 0x0008U, 0U, 4U, 4U, "primary.prof", 4U);
+    CHECK(dlen > 0U);
+    CHECK(kira_art_validate_dm_profile(dm_buf, dlen, &dm_v) != KIRA_ART_OK && !dm_v.valid);
+
+    dlen = build_lfh_entry(dm_buf, sizeof(dm_buf), 0x0000U, 0U, 0xFFFFFFFFU, 4U, "primary.prof", 4U);
+    CHECK(dlen > 0U);
+    CHECK(kira_art_validate_dm_profile(dm_buf, dlen, &dm_v) != KIRA_ART_OK && !dm_v.valid);
+
+    dlen = build_lfh_entry(dm_buf, sizeof(dm_buf), 0x0000U, 0U, 4U, 4U, "assets//primary.prof", 4U);
+    CHECK(dlen > 0U);
+    CHECK(kira_art_validate_dm_profile(dm_buf, dlen, &dm_v) != KIRA_ART_OK &&
+          dm_v.rejected_path_traversal);
+
+    /* 3. Zygote: unterminated fixed-size strings in kira_zygote_spawn_req_t */
+    kira_zygote_spawn_req_t zreq;
+    kira_zygote_sandbox_plan_t zplan;
+    memset(&zreq, 0, sizeof(zreq));
+    zreq.has_uid = true;
+    zreq.has_gid = true;
+    zreq.uid = 10001U;
+    zreq.gid = 10001U;
+    memset(zreq.nice_name, 'x', sizeof(zreq.nice_name));
+    CHECK(kira_zygote_plan_sandbox(&zreq, &zplan) == KIRA_ZYGOTE_ERR_INVAL);
+
+    memset(zreq.nice_name, 0, sizeof(zreq.nice_name));
+    snprintf(zreq.nice_name, sizeof(zreq.nice_name), "org.kiraos.app");
+    memset(zreq.app_data_dir, '/', sizeof(zreq.app_data_dir));
+    CHECK(kira_zygote_plan_sandbox(&zreq, &zplan) == KIRA_ZYGOTE_ERR_INVAL);
+
+    /* 4. ART16 Gate: Windows drive prefix, '//', and '.' segments in APK entries */
+    uint8_t apk_buf[256];
+    size_t alen = build_lfh_entry(apk_buf, sizeof(apk_buf), 0U, 0U, 4U, 4U, "C:lib/arm64-v8a/libx.so", 4U);
+    CHECK(alen > 0U);
+    CHECK(kira_art16_verify_apk(apk_buf, alen, NULL) == KIRA_ART16_ERR_ZIP_OFFSET);
+
+    alen = build_lfh_entry(apk_buf, sizeof(apk_buf), 0U, 0U, 4U, 4U, "lib//arm64-v8a/libx.so", 4U);
+    CHECK(alen > 0U);
+    CHECK(kira_art16_verify_apk(apk_buf, alen, NULL) == KIRA_ART16_ERR_ZIP_OFFSET);
+
+    alen = build_lfh_entry(apk_buf, sizeof(apk_buf), 0U, 0U, 4U, 4U, "lib/./arm64-v8a/libx.so", 4U);
+    CHECK(alen > 0U);
+    CHECK(kira_art16_verify_apk(apk_buf, alen, NULL) == KIRA_ART16_ERR_ZIP_OFFSET);
+}
+
+static void test_additional_modules_adversarial(void) {
+    /* 1. Keystore: deterministic init, tamper detection, UID isolation */
+    kira_aks_store_t *store = (kira_aks_store_t *)calloc(1U, sizeof(*store));
+    CHECK(store != NULL);
+    uint8_t seed[KIRA_AKS_DIGEST_LEN];
+    memset(seed, 0x42, sizeof(seed));
+    CHECK(kira_aks_store_init_with_seed(store, seed) == KIRA_AKS_OK);
+
+    kira_aks_auth_attrs_t attrs;
+    memset(&attrs, 0, sizeof(attrs));
+    attrs.purpose_mask = KIRA_AKS_PURPOSE_SIGN;
+    attrs.algorithm = KIRA_AKS_ALG_EC;
+    attrs.key_size_bits = 256U;
+    attrs.auth_required = false;
+    kira_aks_key_entry_t entry;
+    CHECK(kira_aks_register_key(store, 10001U, "test_key", &attrs, 100U, &entry) == KIRA_AKS_OK);
+
+    kira_aks_decision_t dec;
+    /* Cross-UID access must be denied */
+    CHECK(kira_aks_authorize_op(store, 10002U, "test_key", KIRA_AKS_PURPOSE_SIGN, 101U, 100U, &dec) !=
+              KIRA_AKS_OK ||
+          !dec.allowed);
+    /* Tampering key_blob_digest must fail closed */
+    store->keys[0].key_blob_digest[0] ^= 0xFFU;
+    CHECK(kira_aks_get_key(store, 10001U, "test_key", &entry) != KIRA_AKS_OK);
+    kira_aks_store_destroy(store);
+    free(store);
+
+    /* 2. SELinux: malformed MLS/ctx, neverallow & permissive fail-closed */
+    kira_selinux_ctx_t sctx;
+    CHECK(kira_selinux_parse_ctx("bad_ctx_without_colons", &sctx) != 0);
+    CHECK(kira_selinux_parse_ctx("u:r:untrusted_app:s0:c9999", &sctx) != 0);
+
+    kira_selinux_te_arena_t te;
+    CHECK(kira_selinux_te_arena_init(&te, 16U) == 0);
+    CHECK(kira_selinux_te_arena_add_rule(&te, KIRA_SELINUX_TE_ALLOW,
+                                         "untrusted_app", "kernel", "system", 1U) == 0);
+    CHECK(kira_selinux_te_arena_add_rule(&te, KIRA_SELINUX_TE_NEVERALLOW,
+                                         "untrusted_app", "kernel", "system", 1U) == 0);
+    CHECK(kira_selinux_te_arena_add_permissive(&te, "untrusted_app") == 0);
+    kira_selinux_ctx_t subj, obj;
+    CHECK(kira_selinux_parse_ctx("u:r:untrusted_app:s0", &subj) == 0);
+    CHECK(kira_selinux_parse_ctx("u:object_r:kernel:s0", &obj) == 0);
+    kira_selinux_te_decision_t te_dec;
+    CHECK(kira_selinux_te_enforce(&te, &subj, &obj, "system", 1U, true, &te_dec) != 0 &&
+          !te_dec.allowed);
+    kira_selinux_te_arena_destroy(&te);
+
+    /* 3. ART16 Gate: truncated ELF64, unaligned offset, corrupt VDEX/ODEX */
+    uint8_t tiny_elf[32] = { 0x7FU, 'E', 'L', 'F', 2U, 1U, 1U };
+    CHECK(kira_art16_verify_elf64_strict(tiny_elf, sizeof(tiny_elf), NULL) != KIRA_ART16_OK);
+    CHECK(kira_art16_verify_apk_so_offset(16384U, 8U, KIRA_ART16_PAGE_SIZE) == KIRA_ART16_ERR_ZIP_OFFSET);
+    CHECK(kira_art16_verify_apk_so_offset(4096U, 0U, KIRA_ART16_PAGE_SIZE) == KIRA_ART16_ERR_ZIP_OFFSET);
+    CHECK(kira_art16_verify_vdex_header(tiny_elf, 8U, NULL) == KIRA_ART16_ERR_VDEX_CORRUPT);
+    CHECK(kira_art16_verify_odex_header(tiny_elf, 8U, NULL) == KIRA_ART16_ERR_ODEX_CORRUPT);
+
+    /* 4. BinderBox: SG overflow, parcel TX alignment, capability UID/revoke check */
+    kira_bbox_sg_tx_t sg;
+    memset(&sg, 0, sizeof(sg));
+    sg.arena_bytes = KIRA_BBOX_MAX_PARCEL_BYTES + 1U;
+    CHECK(kira_bbox_validate_sg_tx(&sg, NULL) == KIRA_BBOX_ERR_PARCEL_LIMIT);
+
+    kira_bbox_cap_table_t cap_tbl;
+    kira_bbox_cap_table_init(&cap_tbl);
+    uint64_t cap_id = 0U;
+    CHECK(kira_bbox_cap_grant(&cap_tbl, 7U, 10001U, 10U, KIRA_BBOX_CAP_CALL, &cap_id) == KIRA_BBOX_OK);
+    CHECK(kira_bbox_cap_verify(&cap_tbl, cap_id, 10002U, 10U, KIRA_BBOX_CAP_CALL, NULL) != KIRA_BBOX_OK);
+    CHECK(kira_bbox_cap_verify(&cap_tbl, cap_id, 10001U, 10U, KIRA_BBOX_CAP_ADMIN, NULL) != KIRA_BBOX_OK);
+
+    /* 5. Waydroid: invalid package/APK path, bad binderfs name, malformed INI */
+    CHECK(!kira_waydroid_valid_pkg_name("com.evil;rm -rf /"));
+    CHECK(!kira_waydroid_valid_apk_path("/tmp/../evil.apk"));
+    CHECK(!kira_waydroid_valid_apk_path("-dash.apk"));
+    CHECK(kira_wd_validate_binder_name("-bad") != 0);
+    CHECK(kira_wd_validate_binder_name("bad/name") != 0);
+
+    kira_waydroid_cfg_t *wcfg = (kira_waydroid_cfg_t *)calloc(1U, sizeof(*wcfg));
+    CHECK(wcfg != NULL);
+    kira_waydroid_cfg_init(wcfg);
+    CHECK(kira_waydroid_cfg_validate(wcfg) != KIRA_WAYDROID_OK);
+    free(wcfg);
+}
+
 int main(void) {
     test_apk_adversarial();
     test_manifest_adversarial();
@@ -543,6 +757,8 @@ int main(void) {
     test_aab_adversarial();
     test_art_adversarial();
     test_ipc_and_guard_adversarial();
+    test_hardened_edge_cases();
+    test_additional_modules_adversarial();
     run_mutational_fuzz();
 
     printf("PASS: test_adversarial_android (checks=%" PRIu64 ", fuzz_runs=%" PRIu64 ")\n",

@@ -106,107 +106,200 @@ typedef struct {
     bool     prefer_gpl_dxvk;
 } kira_shader_replay_policy_t;
 
-/* Validates a shader replay policy against bounded cgroup/worker limits:
- * - policy != NULL
- * - 0 < cgroup_memory_max <= KIRA_SHADER_REPLAY_MAX_BYTES (2 GiB)
- * - 0 < worker_timeout_ms <= 60000U
- * - 0 < max_workers <= 16U
- * Returns 0 on success, negative error code on failure. */
+/*
+ * Contract: kira_shader_replay_policy_validate
+ *   requires:   policy != NULL.
+ *   ensures:    returns 0 iff memory <= 2 GiB, worker_timeout_ms in [1, 60000],
+ *               and max_workers in [1, 16]; negative error code otherwise.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 int kira_shader_replay_policy_validate(const kira_shader_replay_policy_t *policy);
 
-/* Initializes a shader pipeline cache with given entry capacity and
- * byte budget (max_bytes == 0 or > KIRA_SHADER_REPLAY_MAX_BYTES is clamped
- * to KIRA_SHADER_REPLAY_MAX_BYTES).
- * If capacity == 0, KIRA_SHADER_DEFAULT_CAP is used.
- * Returns 0 on success, negative error code on failure. */
+/*
+ * Contract: kira_shader_cache_init
+ *   requires:   cache != NULL; capacity <= KIRA_SHADER_MAX_CAP (0 uses default).
+ *   ensures:    on 0, initializes open-addressed hash table and LRU pool with
+ *               clamped max_bytes; returns negative on invalid args or OOM.
+ *   terminates: always, in O(capacity + bucket_count) steps.
+ *   effects:    allocates backing buffers via kira_huge_alloc and mutates *cache.
+ */
 int kira_shader_cache_init(kira_shader_cache_t *cache,
                            size_t capacity,
                            uint64_t max_bytes);
 
-/* Releases all internal memory owned by the cache. Safe on zeroed structs. */
+/*
+ * Contract: kira_shader_cache_destroy
+ *   requires:   none (safe on NULL or zeroed cache).
+ *   ensures:    frees internal buffers via kira_huge_free and zeroes *cache.
+ *   terminates: always (constant-time).
+ *   effects:    frees backing memory and mutates *cache.
+ */
 void kira_shader_cache_destroy(kira_shader_cache_t *cache);
 
-/* Removes all cached entries while preserving capacity and budget settings. */
+/*
+ * Contract: kira_shader_cache_clear
+ *   requires:   cache != NULL && cache->initialized (no-op otherwise).
+ *   ensures:    removes all cached entries while preserving capacity and max_bytes.
+ *   terminates: always, in O(capacity + bucket_count) steps.
+ *   effects:    mutates *cache.
+ */
 void kira_shader_cache_clear(kira_shader_cache_t *cache);
 
-/* Computes a 64-bit FNV-1a hash suitable for pipeline state / SPIR-V keying. */
+/*
+ * Contract: kira_shader_hash_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 64-bit FNV-1a hash of data[0..len-1] (offset basis on NULL).
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
 uint64_t kira_shader_hash_fnv1a64(const void *data, size_t len);
 
-/* Computes standard IEEE 802.3 CRC32 checksum. */
+/*
+ * Contract: kira_shader_crc32
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns IEEE 802.3 CRC32 checksum of data[0..len-1] (0 on NULL).
+ *   terminates: always, in O(len) steps.
+ *   effects:    none (pure).
+ */
 uint32_t kira_shader_crc32(const void *data, size_t len);
 
-/* Populates a normalized composite key (zero-padded driver_tag). */
+/*
+ * Contract: kira_shader_make_key
+ *   requires:   out != NULL.
+ *   ensures:    zeroes *out, sets hash/vendor/driver_version, and copies
+ *               NUL-terminated driver_tag truncated to KIRA_SHADER_TAG_MAX - 1.
+ *   terminates: always, in O(KIRA_SHADER_TAG_MAX) steps.
+ *   effects:    writes *out.
+ */
 void kira_shader_make_key(kira_shader_key_t *out,
                           uint64_t pipeline_hash,
                           uint32_t vendor_id,
                           uint32_t driver_version,
                           const char *driver_tag);
 
-/* Returns canonical string label for a graphics API enum. */
+/*
+ * Contract: kira_shader_api_str
+ *   requires:   none.
+ *   ensures:    returns non-NULL static NUL-terminated graphics API name.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 const char *kira_shader_api_str(kira_shader_api_t api);
 
-/* Inserts or updates a shader pipeline entry and promotes it to MRU.
- * Evicts LRU entries if capacity or max_bytes budget would be exceeded.
- * Returns 0 on success, -1 on invalid args, -2 if entry exceeds max_bytes. */
+/*
+ * Contract: kira_shader_cache_put
+ *   requires:   cache != NULL && cache->initialized && entry != NULL.
+ *   ensures:    inserts or updates entry if blob_size <= max_bytes and driver_tag/api
+ *               are valid, evicting LRU tail entries as needed without overflow;
+ *               returns 0 on success, -1 on invalid args, -2 if over budget.
+ *   terminates: always, bounded by cache->count evictions and bucket_count probes.
+ *   effects:    mutates *cache nodes, buckets, LRU list, and stats.
+ */
 int kira_shader_cache_put(kira_shader_cache_t *cache,
                           const kira_shader_entry_t *entry);
 
-/* Looks up a pipeline entry by composite key.
- * On hit: promotes entry to MRU, increments hit counters, copies to *out (if
- * non-NULL), and returns 1.
- * On miss: increments miss counter and returns 0.
- * Returns -1 on invalid arguments. */
+/*
+ * Contract: kira_shader_cache_get
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    returns 1 and promotes entry to MRU (writing *out if non-NULL) on hit,
+ *               0 on miss, or -1 on invalid arguments.
+ *   terminates: always, in at most cache->bucket_count probe steps.
+ *   effects:    updates *cache stats, LRU order, and optional *out.
+ */
 int kira_shader_cache_get(kira_shader_cache_t *cache,
                           const kira_shader_key_t *key,
                           kira_shader_entry_t *out);
 
-/* Read-only lookup that does not alter LRU order or hit/miss statistics.
- * Returns 1 if found, 0 if not found, -1 on invalid arguments. */
+/*
+ * Contract: kira_shader_cache_peek
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    returns 1 and copies entry to *out if found, 0 if absent, -1 on invalid args.
+ *   terminates: always, in at most cache->bucket_count probe steps.
+ *   effects:    writes *out on hit; does not mutate LRU order or stats.
+ */
 int kira_shader_cache_peek(const kira_shader_cache_t *cache,
                            const kira_shader_key_t *key,
                            kira_shader_entry_t *out);
 
-/* Removes a single entry by composite key.
- * Returns 1 if removed, 0 if not found, -1 on invalid arguments. */
+/*
+ * Contract: kira_shader_cache_remove
+ *   requires:   cache != NULL && cache->initialized && key != NULL.
+ *   ensures:    removes matching entry if present (returning 1), 0 if absent, -1 on invalid args.
+ *   terminates: always, in at most cache->bucket_count probe steps.
+ *   effects:    mutates cache buckets, LRU list, and invalidation counter on hit.
+ */
 int kira_shader_cache_remove(kira_shader_cache_t *cache,
                              const kira_shader_key_t *key);
 
-/* Invalidates all entries matching vendor_id (or any vendor if vendor_id == 0)
- * and driver_tag (or any tag if driver_tag == NULL).
- * Returns the number of entries removed. */
+/*
+ * Contract: kira_shader_cache_invalidate_driver
+ *   requires:   cache != NULL && cache->initialized.
+ *   ensures:    removes all entries matching vendor_id/driver_tag; returns removed count.
+ *   terminates: always, in O(cache->count) iterations.
+ *   effects:    mutates cache buckets, LRU list, and invalidation counter.
+ */
 size_t kira_shader_cache_invalidate_driver(kira_shader_cache_t *cache,
                                            uint32_t vendor_id,
                                            const char *driver_tag);
 
-/* Copies a snapshot of cache statistics into *out. */
+/*
+ * Contract: kira_shader_cache_get_stats
+ *   requires:   cache != NULL && cache->initialized && out != NULL.
+ *   ensures:    writes live entry/byte counts and hit/miss/eviction counters to *out.
+ *   terminates: always (constant-time).
+ *   effects:    writes *out.
+ */
 void kira_shader_cache_get_stats(const kira_shader_cache_t *cache,
                                  kira_shader_stats_t *out);
 
-/* Returns cache hit rate in [0.0, 1.0], or 0.0 if no lookups occurred. */
+/*
+ * Contract: kira_shader_cache_hit_rate
+ *   requires:   cache != NULL && cache->initialized (returns 0.0 otherwise).
+ *   ensures:    returns hits / lookups in [0.0, 1.0], or 0.0 if lookups == 0.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache);
 
-/* Persists the binary shader cache index to disk with CRC32 verification.
- * Entries are serialized in MRU -> LRU order.
- * Returns 0 on success, negative error code on failure. */
+/*
+ * Contract: kira_shader_cache_save
+ *   requires:   cache != NULL && cache->initialized && path is safe (no "..", '-', or ctrl chars).
+ *   ensures:    rejects path traversal and symlinks (O_NOFOLLOW); writes CRC32-protected
+ *               binary index atomically in MRU -> LRU order.
+ *   terminates: always, in O(cache->count) steps.
+ *   effects:    creates/renames index file at path; frees temporary buffer before return.
+ */
 int kira_shader_cache_save(const kira_shader_cache_t *cache, const char *path);
 
-/* Loads a binary shader cache index from disk, verifying magic, version, and
- * payload CRC32 before replacing the target cache contents.
- * Returns 0 on success, negative error code on failure (leaving cache intact). */
+/*
+ * Contract: kira_shader_cache_load
+ *   requires:   cache != NULL && path is safe (no "..", '-', or ctrl chars).
+ *   ensures:    opens path with O_NOFOLLOW, validates 64-byte header, exact file size,
+ *               and CRC32 before staging; *cache is untouched on any error.
+ *   terminates: always, in O(entry_cnt) steps.
+ *   effects:    reads file at path and replaces *cache on 0.
+ */
 int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path);
 
-/* Validates a Vulkan SPIR-V binary header:
- * - buf != NULL
- * - len >= 20 (5 32-bit header words)
- * - len % 4 == 0 (32-bit word-aligned)
- * - little-endian SPIR-V magic 0x07230203
- * Returns 0 on success, negative error code on failure. */
+/*
+ * Contract: kira_shader_validate_spirv_hdr
+ *   requires:   buf != NULL with at least len readable bytes.
+ *   ensures:    returns 0 iff len >= 20, len % 4 == 0, and LE magic == 0x07230203u;
+ *               negative error code on NULL, truncated, unaligned, or bad magic.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 int kira_shader_validate_spirv_hdr(const uint8_t *buf, size_t len);
 
-/* Computes the overflow-safe number of bytes to evict so that
- * (current_bytes - evicted + incoming_bytes) <= effective_cap, where
- * effective_cap is cap_bytes clamped to KIRA_SHADER_MAX_CACHE_BYTES
- * (with cap_bytes == 0 defaulting to KIRA_SHADER_MAX_CACHE_BYTES). */
+/*
+ * Contract: kira_shader_bytes_to_evict
+ *   requires:   none (any uint64_t arguments).
+ *   ensures:    returns exact bytes to evict so current_bytes + incoming_bytes fits
+ *               within clamped cap_bytes without uint64_t underflow or overflow.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 uint64_t kira_shader_bytes_to_evict(uint64_t current_bytes,
                                     uint64_t incoming_bytes,
                                     uint64_t cap_bytes);
@@ -224,9 +317,13 @@ typedef struct {
     uint32_t          max_vram_mb;
 } kira_icd_policy_t;
 
-/* Computes a domain-separated 256-bit Merkle shader vault key so distinct
- * capsules or graphics API origins never collide in the shader cache.
- * Returns 0 on success, -EINVAL on invalid arguments. */
+/*
+ * Contract: kira_shader_compute_vault_key
+ *   requires:   out_key != NULL (32 writable bytes); api_origin is a valid shader API.
+ *   ensures:    writes deterministic domain-separated SHA-256 vault key to out_key.
+ *   terminates: always (fixed 48-byte SHA-256 compression).
+ *   effects:    writes out_key[0..31] only.
+ */
 int kira_shader_compute_vault_key(uint32_t capsule_id,
                                   kira_shader_api_t api_origin,
                                   uint32_t vendor_id,
@@ -235,18 +332,25 @@ int kira_shader_compute_vault_key(uint32_t capsule_id,
                                   uint64_t pipeline_hash,
                                   uint8_t out_key[32]);
 
-/* Enforces per-capsule GPU ICD policy:
- * - Rejects software ICDs (e.g. llvmpipe) with -EPERM when
- *   allow_software_fallback is false.
- * - Rejects requested_vram_mb > max_vram_mb with -ENOMEM.
- * Returns 0 on success, or negative errno (-EINVAL, -EPERM, -ENOMEM). */
+/*
+ * Contract: kira_shader_icd_policy_check
+ *   requires:   pol != NULL with valid api_origin.
+ *   ensures:    returns 0 iff software fallback is permitted when is_software_icd is true
+ *               and requested_vram_mb <= pol->max_vram_mb; negative errno otherwise.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure).
+ */
 int kira_shader_icd_policy_check(const kira_icd_policy_t *pol,
                                  bool is_software_icd,
                                  uint32_t requested_vram_mb);
 
-/* Self-test verifying cross-capsule & cross-API vault key
- * isolation, software ICD rejection, and VRAM cap enforcement.
- * Returns 0 on success, negative error code on failure. */
+/*
+ * Contract: kira_shader_w32_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff vault key isolation and ICD policy checks pass.
+ *   terminates: always (fixed test sequence).
+ *   effects:    none (stack-local only).
+ */
 int kira_shader_w32_selftest(void);
 
 #endif /* KIRA_SHADER_H */

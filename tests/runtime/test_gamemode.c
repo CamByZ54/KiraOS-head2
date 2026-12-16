@@ -523,6 +523,14 @@ static int test_shader_cache_and_mesa_env_policy(void) {
     CHECK(kira_gamemode_validate_shader_cache("/var/cache/mesa\nLD_PRELOAD=/evil.so", 8u) == KIRA_GM_ERR_INVALID);
     CHECK(kira_gamemode_validate_shader_cache("/var/cache/mesa\rfoo", 8u) == KIRA_GM_ERR_INVALID);
 
+    /* Shell metacharacters and backslashes on non-/tmp paths */
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm;rm", 8u) == KIRA_GM_ERR_INVALID);
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm|cat", 8u) == KIRA_GM_ERR_INVALID);
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm&id", 8u) == KIRA_GM_ERR_INVALID);
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm$HOME", 8u) == KIRA_GM_ERR_INVALID);
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm`id`", 8u) == KIRA_GM_ERR_INVALID);
+    CHECK(kira_gamemode_validate_shader_cache("/var/cache/gm\\evil", 8u) == KIRA_GM_ERR_INVALID);
+
     /* Invalid max_gb bounds */
     CHECK(kira_gamemode_validate_shader_cache("/var/cache/kira/shaders", 0u) == KIRA_GM_ERR_INVALID);
     CHECK(kira_gamemode_validate_shader_cache("/var/cache/kira/shaders", 65u) == KIRA_GM_ERR_INVALID);

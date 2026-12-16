@@ -132,6 +132,12 @@ typedef struct {
 /*
  * Extract directory component from an executable or library path
  * (e.g., "/opt/kira/bin/app" -> "/opt/kira/bin", "app" -> ".").
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; out_buf writable for out_cap.
+ *   ensures:    Writes NUL-terminated dirname on KIRA_LDSO_OK; else ERR_ARGS/OVERFLOW.
+ *   terminates: Always terminates in O(strlen(path)) time.
+ *   effects:    Mutates only out_buf[0..out_cap-1].
  */
 int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap);
 
@@ -139,6 +145,12 @@ int kira_ldso_dirname(const char *path, char *out_buf, size_t out_cap);
  * Expand $ORIGIN and ${ORIGIN} tokens inside `pattern` using `origin_dir`.
  * Tokens followed by identifier characters [A-Za-z0-9_] (e.g., $ORIGIN_FOO)
  * are preserved verbatim.
+ *
+ * Contract:
+ *   requires:   pattern/origin_dir NULL-checked; out_buf writable for out_cap.
+ *   ensures:    Expands tokens into out_buf without overflow on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(strlen(pattern) * strlen(origin_dir)) time.
+ *   effects:    Mutates only out_buf[0..out_cap-1].
  */
 int kira_ldso_expand_origin(const char *pattern,
                             const char *origin_dir,
@@ -151,6 +163,12 @@ int kira_ldso_expand_origin(const char *pattern,
  *   - empty colon-delimited segments ("", leading ':', trailing ':', "::")
  *   - relative paths ('.', '..', non-'/' entries not rooted at $ORIGIN)
  *   - $ORIGIN / ${ORIGIN} usage under AT_SECURE (is_secure == true)
+ *
+ * Contract:
+ *   requires:   out NULL-checked; dt_runpath/dt_rpath == NULL || NUL-terminated.
+ *   ensures:    Populates *out with hijack-risk flags and safe = !(any flag).
+ *   terminates: Always terminates in O(strlen(dt_runpath) + strlen(dt_rpath)) time.
+ *   effects:    Mutates only *out.
  */
 int kira_ldso_audit_runpath(const char *dt_runpath,
                             const char *dt_rpath,
@@ -163,6 +181,12 @@ int kira_ldso_audit_runpath(const char *dt_runpath,
  *      except in AT_SECURE mode when origin_dir is NULL or non-absolute)
  *   2. LD_LIBRARY_PATH (omitted when is_secure == true)
  *   3. Default system paths (/lib64:/usr/lib64)
+ *
+ * Contract:
+ *   requires:   out_list NULL-checked; string args == NULL || NUL-terminated.
+ *   ensures:    Enforces AT_SECURE rules and bounds <= KIRA_LDSO_MAX_SEARCH_DIRS.
+ *   terminates: Always terminates in O(total_path_len) time.
+ *   effects:    Mutates only *out_list.
  */
 int kira_ldso_build_search_paths(const char *dt_runpath,
                                  const char *ld_library_path,
@@ -174,6 +198,13 @@ int kira_ldso_build_search_paths(const char *dt_runpath,
  * Resolve `soname` using the search path order:
  *   DT_RUNPATH -> LD_LIBRARY_PATH -> /lib64:/usr/lib64.
  * If `soname` contains '/', it is probed directly (after $ORIGIN expansion).
+ *
+ * Contract:
+ *   requires:   soname/out_res/probe NULL-checked; string args NUL-terminated.
+ *   ensures:    Rejects '..' traversal segments in direct paths and $ORIGIN with
+ *               NULL/relative origin_dir under AT_SECURE; writes *out_res on match.
+ *   terminates: Always terminates in O(KIRA_LDSO_MAX_SEARCH_DIRS) probe calls.
+ *   effects:    Invokes probe() callback and mutates *out_res.
  */
 int kira_ldso_resolve_soname(const char *soname,
                              const char *dt_runpath,
@@ -184,13 +215,34 @@ int kira_ldso_resolve_soname(const char *soname,
                              void *probe_ctx,
                              kira_ldso_path_result_t *out_res);
 
-/* Initialize an empty DSO dependency graph. */
+/* Initialize an empty DSO dependency graph.
+ *
+ * Contract:
+ *   requires:   graph == NULL || writable.
+ *   ensures:    Zeroes *graph and sets root_index = -1 when non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *graph.
+ */
 void kira_ldso_graph_init(kira_ldso_graph_t *graph);
 
-/* Find a DSO index by SONAME, or -1 if not present. */
+/* Find a DSO index by SONAME, or -1 if not present.
+ *
+ * Contract:
+ *   requires:   graph/soname NULL-checked.
+ *   ensures:    Returns index in [0..dso_count-1] on match, else -1.
+ *   terminates: Always terminates in O(dso_count) time.
+ *   effects:    Pure read-only inspection.
+ */
 int kira_ldso_graph_find_dso(const kira_ldso_graph_t *graph, const char *soname);
 
-/* Add a DSO node to the graph; returns KIRA_LDSO_ERR_DUP_DSO on duplicate SONAME. */
+/* Add a DSO node to the graph; returns KIRA_LDSO_ERR_DUP_DSO on duplicate SONAME.
+ *
+ * Contract:
+ *   requires:   graph/soname/resolved_path NULL-checked.
+ *   ensures:    Rejects duplicates and capacity overflow; appends node on OK.
+ *   terminates: Always terminates in O(dso_count) time.
+ *   effects:    Mutates *graph and optional *out_index.
+ */
 int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
                             const char *soname,
                             const char *resolved_path,
@@ -198,12 +250,26 @@ int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
                             bool is_root,
                             int *out_index);
 
-/* Append a DT_NEEDED dependency SONAME to an existing DSO node. */
+/* Append a DT_NEEDED dependency SONAME to an existing DSO node.
+ *
+ * Contract:
+ *   requires:   graph/needed_soname NULL-checked; dso_idx in [0..dso_count-1].
+ *   ensures:    Appends needed_soname within KIRA_LDSO_MAX_NEEDED on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(needed_count) time.
+ *   effects:    Mutates graph->dsos[dso_idx].
+ */
 int kira_ldso_graph_add_needed(kira_ldso_graph_t *graph,
                                int dso_idx,
                                const char *needed_soname);
 
-/* Export a defined symbol (strong or weak) from a DSO node. */
+/* Export a defined symbol (strong or weak) from a DSO node.
+ *
+ * Contract:
+ *   requires:   graph/name NULL-checked; dso_idx in [0..dso_count-1].
+ *   ensures:    Appends symbol within KIRA_LDSO_MAX_SYMBOLS on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates graph->dsos[dso_idx].symbols.
+ */
 int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
                                int dso_idx,
                                const char *name,
@@ -215,6 +281,12 @@ int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
  * Detect circular dependencies across the DSO graph using 3-color DFS.
  * Returns true if a cycle exists (optionally writing the cycle node indices),
  * false if the dependency graph is acyclic.
+ *
+ * Contract:
+ *   requires:   graph == NULL || readable.
+ *   ensures:    Returns true iff a cycle exists in graph; writes cycle nodes if requested.
+ *   terminates: Always terminates in O(dso_count * needed_count) time.
+ *   effects:    Mutates optional out_cycle_nodes and out_cycle_len.
  */
 bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
                                   int *out_cycle_nodes,
@@ -224,6 +296,12 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
 /*
  * Compute ELF global scope BFS load order starting from the root object
  * (followed by any remaining unvisited DSOs in registration order).
+ *
+ * Contract:
+ *   requires:   graph/out_order/out_count NULL-checked.
+ *   ensures:    Writes BFS load order into out_order[0..*out_count-1] within max_out.
+ *   terminates: Always terminates in O(dso_count * needed_count) time.
+ *   effects:    Mutates out_order and *out_count.
  */
 int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
                                       int *out_order,
@@ -235,6 +313,12 @@ int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
  * dependencies strictly precede dependents (leaves first, root last).
  * Returns KIRA_LDSO_ERR_CYCLE on cycles or KIRA_LDSO_ERR_MISSING_DEP if
  * any DT_NEEDED target is not loaded in the graph.
+ *
+ * Contract:
+ *   requires:   graph/out_order/out_count NULL-checked.
+ *   ensures:    Rejects cycles and missing deps; writes topological order on OK.
+ *   terminates: Always terminates in O(dso_count * needed_count) time.
+ *   effects:    Mutates out_order and *out_count.
  */
 int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
                                        int *out_order,
@@ -244,6 +328,12 @@ int kira_ldso_graph_compute_init_order(const kira_ldso_graph_t *graph,
 /*
  * Compute DT_FINI_ARRAY teardown order: exact reverse of DT_INIT_ARRAY order
  * (dependents torn down before their dependencies).
+ *
+ * Contract:
+ *   requires:   graph/out_order/out_count NULL-checked.
+ *   ensures:    Writes reverse topological order into out_order on KIRA_LDSO_OK.
+ *   terminates: Always terminates in O(dso_count * needed_count) time.
+ *   effects:    Mutates out_order and *out_count.
  */
 int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
                                        int *out_order,
@@ -255,6 +345,12 @@ int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
  * Walks DSOs in BFS load order, enforcing interposition (earliest match wins)
  * while preferring strong definitions over weak definitions across the entire
  * global scope.
+ *
+ * Contract:
+ *   requires:   graph/sym_name/out_res NULL-checked.
+ *   ensures:    Resolves strongest/earliest symbol in BFS scope or ERR_NOT_FOUND.
+ *   terminates: Always terminates in O(dso_count * symbol_count) time.
+ *   effects:    Mutates *out_res on KIRA_LDSO_OK.
  */
 int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                              const char *sym_name,
@@ -263,6 +359,12 @@ int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
 /*
  * RTLD_NEXT-style symbol lookup starting strictly after `caller_dso_idx`
  * in BFS load order, still preferring strong definitions over weak definitions.
+ *
+ * Contract:
+ *   requires:   graph/sym_name/out_res NULL-checked; caller_dso_idx valid.
+ *   ensures:    Resolves symbol strictly after caller_dso_idx in BFS order.
+ *   terminates: Always terminates in O(dso_count * symbol_count) time.
+ *   effects:    Mutates *out_res on KIRA_LDSO_OK.
  */
 int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
                                   int caller_dso_idx,
@@ -276,6 +378,12 @@ typedef int (*kira_ldso_relr_emit_fn)(uint64_t reloc_offset, void *ctx);
  * Validate DT_RELR / DT_RELRSZ / DT_RELRENT dynamic table metadata.
  * Returns KIRA_LDSO_OK if empty (relrsz == 0) or well-formed (relrent is 4 or 8,
  * relr_vaddr != 0, and relrsz is an exact multiple of relrent).
+ *
+ * Contract:
+ *   requires:   Any uint64_t dt_relr, dt_relrsz, dt_relrent.
+ *   ensures:    Returns KIRA_LDSO_OK iff empty or valid (relrent in {4,8}, aligned).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure validation; no memory mutations or I/O.
  */
 int kira_ldso_validate_relr_dynamic(uint64_t dt_relr,
                                     uint64_t dt_relrsz,
@@ -285,6 +393,12 @@ int kira_ldso_validate_relr_dynamic(uint64_t dt_relr,
  * Decode an ELF DT_RELR bitmap-packed relative relocation table and invoke
  * `emit(offset, emit_ctx)` for each decoded relocation offset.
  * Enforces overflow-safe 64-bit cursor arithmetic and optional image_size bounds.
+ *
+ * Contract:
+ *   requires:   relr_table/emit/out_count NULL-checked; relrent in {4, 8}.
+ *   ensures:    Decodes without cursor overflow and enforces offset + relrent <= image_size.
+ *   terminates: Always terminates in O((relrsz / relrent) * (relrent * 8)) time.
+ *   effects:    Invokes emit() per decoded offset and writes *out_count.
  */
 int kira_ldso_decode_relr(const void *relr_table,
                           size_t relrsz,
@@ -297,6 +411,12 @@ int kira_ldso_decode_relr(const void *relr_table,
 /*
  * Decode an ELF DT_RELR table into a caller-supplied offset array.
  * Returns KIRA_LDSO_ERR_OVERFLOW if the decoded count exceeds max_out.
+ *
+ * Contract:
+ *   requires:   relr_table/out_offsets/out_count NULL-checked.
+ *   ensures:    Writes <= max_out decoded offsets and sets *out_count on OK.
+ *   terminates: Always terminates bounded by relrsz.
+ *   effects:    Mutates out_offsets[0..max_out-1] and *out_count.
  */
 int kira_ldso_decode_relr_offsets(const void *relr_table,
                                   size_t relrsz,
@@ -309,6 +429,12 @@ int kira_ldso_decode_relr_offsets(const void *relr_table,
 /*
  * Apply DT_RELR relative relocations to a writable ELF image buffer by adding
  * `load_bias` to each decoded 32-bit or 64-bit slot in [0, image_size).
+ *
+ * Contract:
+ *   requires:   image_buf/relr_table NULL-checked; image_buf[0..image_size-1] writable.
+ *   ensures:    Validates every offset in [0, image_size - relrent] before patching.
+ *   terminates: Always terminates bounded by relrsz.
+ *   effects:    Mutates image_buf at decoded offsets and optional *out_applied.
  */
 int kira_ldso_apply_relr(uint8_t *image_buf,
                          size_t image_size,
@@ -318,7 +444,14 @@ int kira_ldso_apply_relr(uint8_t *image_buf,
                          size_t relrent,
                          size_t *out_applied);
 
-/* Human-readable string for a KIRA_LDSO_* status code. */
+/* Human-readable string for a KIRA_LDSO_* status code.
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_ldso_strerror(int err);
 
 #ifdef __cplusplus

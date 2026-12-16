@@ -93,6 +93,12 @@ static inline uint64_t kira_reloc_make_info(uint32_t sym_idx, uint32_t type) {
 
 /*
  * Decode / encode a single 24-byte little-endian Elf64_Rela record.
+ *
+ * Contract:
+ *   requires:   Pointer args NULL-checked; buf readable/writable for len bytes.
+ *   ensures:    Returns KIRA_RELOC_OK iff len >= KIRA_RELOC_ENTRY_SIZE; else ERR_ARGS/TRUNCATED.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out (decode) or buf[0..23] (encode) on success.
  */
 int kira_reloc_decode_entry(const uint8_t *buf, size_t len, kira_reloc_rela_t *out);
 int kira_reloc_encode_entry(const kira_reloc_rela_t *in, uint8_t *buf, size_t len);
@@ -101,6 +107,13 @@ int kira_reloc_encode_entry(const kira_reloc_rela_t *in, uint8_t *buf, size_t le
  * Apply a single Elf64_Rela entry onto `image` (size `image_size`, virtual
  * load base `base_addr`). Performs strict bounds and overflow checks before
  * writing any bytes.
+ *
+ * Contract:
+ *   requires:   image/entry NULL-checked; image[0..image_size-1] writable.
+ *   ensures:    Validates r_offset + width <= image_size, virtual address non-wrap,
+ *               and 128-bit relocation arithmetic before writing; returns OK or ERR_*.
+ *   terminates: Always terminates in O(1) time plus one sym_fn call if needed.
+ *   effects:    Mutates image at r_offset on success; invokes sym_fn if needed.
  */
 int kira_reloc_apply_one(uint8_t *image,
                          size_t image_size,
@@ -112,6 +125,12 @@ int kira_reloc_apply_one(uint8_t *image,
 /*
  * Apply a table of `count` Elf64_Rela entries onto `image` [base_addr, image_size).
  * Stops on the first error and populates `out_stats` if non-NULL.
+ *
+ * Contract:
+ *   requires:   image/entries NULL-checked; entries[0..count-1] readable.
+ *   ensures:    Applies entries sequentially, stopping on first error and recording out_stats.
+ *   terminates: Always terminates in O(count) time.
+ *   effects:    Mutates image and optional *out_stats; invokes sym_fn per symbol reloc.
  */
 int kira_reloc_apply_table(uint8_t *image,
                            size_t image_size,
@@ -125,6 +144,12 @@ int kira_reloc_apply_table(uint8_t *image,
 /*
  * Apply a raw little-endian byte buffer of Elf64_Rela records (e.g. .rela.dyn
  * or .rela.plt). `rela_size` must be a multiple of KIRA_RELOC_ENTRY_SIZE (24).
+ *
+ * Contract:
+ *   requires:   image/rela_bytes NULL-checked; rela_bytes[0..rela_size-1] readable.
+ *   ensures:    Rejects non-multiple rela_size with ERR_TRUNCATED; decodes and applies entries.
+ *   terminates: Always terminates in O(rela_size / 24) time.
+ *   effects:    Mutates image and optional *out_stats; invokes sym_fn per symbol reloc.
  */
 int kira_reloc_apply_raw_table(uint8_t *image,
                                size_t image_size,
@@ -139,6 +164,12 @@ int kira_reloc_apply_raw_table(uint8_t *image,
  * Dry-run validate a table of `count` Elf64_Rela entries against `[base_addr, image_size)`
  * without mutating any memory. Verifies bounds, supported types, symbol
  * resolution, and 32-bit signed/unsigned range constraints.
+ *
+ * Contract:
+ *   requires:   entries == NULL || entries[0..count-1] readable; out_stats writable if non-NULL.
+ *   ensures:    Validates all entries without mutating target image; populates out_stats.
+ *   terminates: Always terminates in O(count) time.
+ *   effects:    Mutates only optional *out_stats; invokes sym_fn for symbol resolution.
  */
 int kira_reloc_validate_table(size_t image_size,
                               uint64_t base_addr,
@@ -150,6 +181,12 @@ int kira_reloc_validate_table(size_t image_size,
 
 /*
  * Human-readable names for relocation types and error codes.
+ *
+ * Contract:
+ *   requires:   Any type / err value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
  */
 const char *kira_reloc_type_name(uint32_t type);
 const char *kira_reloc_strerror(int err);

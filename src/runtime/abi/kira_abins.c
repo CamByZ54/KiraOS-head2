@@ -233,7 +233,7 @@ static bool abins_env_matches_var(const char *entry, const char *var, size_t var
  *   requires:   envp is NULL, or an aligned array of at most KIRA_ABINS_MAX_ENV_SCAN C-strings.
  *   ensures:    returns true iff envp is NULL or aligned with env_count <= KIRA_ABINS_MAX_ENV_SCAN,
  *               terminates within KIRA_ABINS_MAX_ENV_SCAN when env_count == 0,
- *               and contains neither LD_PRELOAD nor DYLD_INSERT_LIBRARIES.
+ *               and contains neither LD_PRELOAD, LD_AUDIT, nor DYLD_INSERT_LIBRARIES.
  *   terminates: always, in at most KIRA_ABINS_MAX_ENV_SCAN iterations.
  *   effects:    pure; read-only scan.
  */
@@ -329,17 +329,21 @@ static bool abins_path_is_confined(const char *path) {
  * Contract: abins_lib_name_is_valid
  *   requires:   name is NULL or a readable NUL-terminated string; out_len may be NULL or writable.
  *   ensures:    returns true iff name is non-NULL, non-empty, strictly shorter than
- *               KIRA_ABINS_NAME_MAX, contains no '\\', no ASCII control/DEL bytes,
- *               and no ".." path segment; writes strlen(name) to *out_len when non-NULL.
+ *               KIRA_ABINS_NAME_MAX, does not start or end with '/', contains no "//",
+ *               no '\\', no ASCII control/DEL bytes, and no "." or ".." path segment;
+ *               writes strlen(name) to *out_len when non-NULL.
  *   terminates: always, in at most KIRA_ABINS_NAME_MAX iterations.
  *   effects:    mutates *out_len (if non-NULL) only on true.
  */
 static bool abins_lib_name_is_valid(const char *name, size_t *out_len) {
-    if (name == NULL || name[0] == '\0') {
+    if (name == NULL || name[0] == '\0' || name[0] == '/') {
         return false;
     }
     size_t name_len = abins_bounded_strlen(name, KIRA_ABINS_NAME_MAX);
     if (name_len == 0u || name_len >= KIRA_ABINS_NAME_MAX) {
+        return false;
+    }
+    if (name[name_len - 1u] == '/') {
         return false;
     }
     size_t i = 0u;
@@ -349,6 +353,9 @@ static bool abins_lib_name_is_valid(const char *name, size_t *out_len) {
             return false;
         }
         if (ch == (unsigned char)'/') {
+            if (i + 1u < name_len && name[i + 1u] == '/') {
+                return false;
+            }
             ++i;
             continue;
         }
@@ -692,7 +699,7 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
  *   requires:   ctx and req are non-NULL and naturally aligned; ctx is valid;
  *               req->lib_name is non-NULL and non-empty.
  *   ensures:    fail-closed ABI namespace dispatch gate. Returns KIRA_ABINS_OK iff all hold:
- *               (1) envp has no LD_PRELOAD / DYLD_INSERT_LIBRARIES within KIRA_ABINS_MAX_ENV_SCAN,
+ *               (1) envp has no LD_PRELOAD, LD_AUDIT, or DYLD_INSERT_LIBRARIES within KIRA_ABINS_MAX_ENV_SCAN,
  *               (2) open_flags includes KIRA_ABINS_OPEN_O_NOFOLLOW,
  *               (3) (st_mode & 0022u) == 0,
  *               (4) resolved_path is confined (absolute, < ABINS_PATH_MAX, no '\\' or ".."),

@@ -166,11 +166,26 @@ static inline uint8_t kira_elfsym_st_visibility(uint8_t st_other) {
     return (uint8_t)(st_other & 0x03u);
 }
 
-/* Exact standard hash functions */
+/* Exact standard hash functions
+ *
+ * Contract:
+ *   requires:   name == NULL || name is NUL-terminated.
+ *   ensures:    Returns 0 if name == NULL, else the 32-bit GNU / SysV ELF hash.
+ *   terminates: Always terminates in O(strlen(name)) time.
+ *   effects:    Pure read-only computation; no memory mutations or I/O.
+ */
 uint32_t kira_elfsym_gnu_hash(const char *name);
 uint32_t kira_elfsym_sysv_hash(const char *name);
 
-/* Little-endian Elf64_Sym & hash header codecs */
+/* Little-endian Elf64_Sym & hash header codecs
+ *
+ * Contract:
+ *   requires:   Pointer args NULL-checked; buffers readable/writable for len bytes.
+ *   ensures:    Returns KIRA_ELFSYM_OK iff len >= record/header size and header counts
+ *               (nbuckets > 0, bloom_size > 0 for GNU; nbucket > 0 for SysV) are valid.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes *out (decode/parse) or buf[0..23] (encode) on success.
+ */
 int kira_elfsym_decode_sym(const uint8_t *buf, size_t len, kira_elfsym_sym_t *out);
 int kira_elfsym_encode_sym(const kira_elfsym_sym_t *in, uint8_t *buf, size_t len);
 int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
@@ -178,7 +193,14 @@ int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
 int kira_elfsym_parse_sysv_header(const uint8_t *buf, size_t len,
                                   kira_elfsym_sysv_header_t *out);
 
-/* Dynamic symbol table builder lifecycle */
+/* Dynamic symbol table builder lifecycle
+ *
+ * Contract:
+ *   requires:   b/img/in/opts/out valid or NULL-checked.
+ *   ensures:    Overflow-checked capacity growth and table serialization; free zeroes state.
+ *   terminates: Always terminates bounded by b->count and total symbol name lengths.
+ *   effects:    Allocates/frees heap buffers and mutates *b / *out / *img.
+ */
 void kira_elfsym_builder_init(kira_elfsym_builder_t *b);
 void kira_elfsym_builder_free(kira_elfsym_builder_t *b);
 int  kira_elfsym_builder_add(kira_elfsym_builder_t *b, const kira_elfsym_input_t *in);
@@ -187,7 +209,14 @@ int  kira_elfsym_builder_build(const kira_elfsym_builder_t *b,
                                kira_elfsym_image_t *out);
 void kira_elfsym_image_free(kira_elfsym_image_t *img);
 
-/* Construct a zero-copy lookup view from a built image */
+/* Construct a zero-copy lookup view from a built image
+ *
+ * Contract:
+ *   requires:   img == NULL || *img is readable.
+ *   ensures:    Returns zeroed view if img == NULL, else aliases img buffers.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only projection; no heap allocation or I/O.
+ */
 kira_elfsym_view_t kira_elfsym_view_from_image(const kira_elfsym_image_t *img);
 
 /*
@@ -198,6 +227,14 @@ kira_elfsym_view_t kira_elfsym_view_from_image(const kira_elfsym_image_t *img);
  *
  * On KIRA_ELFSYM_OK, writes symbol index to *out_idx (if non-NULL) and decoded
  * Elf64_Sym to *out_sym (if non-NULL). Always populates *out_stats if non-NULL.
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; name == NULL || NUL-terminated;
+ *               out_idx, out_sym, out_stats writable when non-NULL.
+ *   ensures:    Validates all table extents without integer overflow and verifies
+ *               .dynstr NUL-termination; returns OK, ERR_NOT_FOUND, or ERR_*.
+ *   terminates: Always terminates bounded by chain_avail_entries / hdr.nchain.
+ *   effects:    Writes optional out_idx, out_sym, out_stats; no heap allocation or I/O.
  */
 int kira_elfsym_lookup_gnu(const kira_elfsym_view_t *view,
                            const char *name,
@@ -217,12 +254,27 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
                        kira_elfsym_sym_t *out_sym,
                        kira_elfsym_lookup_stats_t *out_stats);
 
-/* Fetch symbol name pointer within view->dynstr with bounds validation */
+/* Fetch symbol name pointer within view->dynstr with bounds validation
+ *
+ * Contract:
+ *   requires:   view == NULL || *view readable; out_name writable if non-NULL.
+ *   ensures:    Verifies sym_idx < nsyms and NUL-termination within .dynstr;
+ *               sets *out_name on KIRA_ELFSYM_OK, else KIRA_ELFSYM_ERR_*.
+ *   terminates: Always terminates in O(dynstr_len - st_name) time.
+ *   effects:    Writes *out_name on success; no heap allocation or I/O.
+ */
 int kira_elfsym_get_sym_name(const kira_elfsym_view_t *view,
                              uint32_t sym_idx,
                              const char **out_name);
 
-/* Human-readable error string */
+/* Human-readable error string
+ *
+ * Contract:
+ *   requires:   Any integer status code.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
+ */
 const char *kira_elfsym_strerror(int err);
 
 #ifdef __cplusplus

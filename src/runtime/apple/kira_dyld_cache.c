@@ -437,7 +437,7 @@ static int parse_header_fields(const uint8_t *buf, size_t len, kira_dyld_header_
  * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
  * ensures:    on KIRA_DYLD_OK, out_hdr is populated and up to max_maps mappings are copied;
  *             on error, out_hdr is zeroed.
- * terminates: O(mapping_count^2) bounded by buf length.
+ * terminates: O(mapping_count * log(mapping_count)) bounded by buf length.
  * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
  */
 int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
@@ -492,7 +492,7 @@ int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
 /*
  * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
  * ensures:    equivalent to kira_dyld_parse_header_ex(..., KIRA_DYLD_PARSE_DEFAULT, ...).
- * terminates: O(mapping_count^2) bounded by buf length.
+ * terminates: O(mapping_count * log(mapping_count)) bounded by buf length.
  * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
  */
 int kira_dyld_parse_header(const uint8_t *buf, size_t len,

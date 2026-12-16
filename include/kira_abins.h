@@ -159,7 +159,7 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
 
 /*
  * Fail-closed library open policy gate:
- * - Rejects LD_PRELOAD and DYLD_INSERT_LIBRARIES in envp
+ * - Rejects LD_PRELOAD, LD_AUDIT, and DYLD_INSERT_LIBRARIES in envp
  * - Requires KIRA_ABINS_OPEN_O_NOFOLLOW confinement flag
  * - Rejects group/world writable modes ((st_mode & 0022u) != 0u)
  * - Rejects relative paths and any ".." path traversal component

@@ -104,16 +104,31 @@ typedef struct {
     uint32_t data_off;
 } kira_dex_info_t;
 
-/* Compute standard RFC 1950 Adler-32 checksum over a byte buffer */
+/*
+ * Contract: kira_dex_adler32
+ *   requires:   buf != NULL || len == 0.
+ *   ensures:    returns RFC 1950 Adler-32 checksum over buf[0..len-1].
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
 uint32_t kira_dex_adler32(const uint8_t *buf, size_t len);
 
-/* Quick magic + version check ("dex\n035\0".."dex\n040\0") */
+/*
+ * Contract: kira_dex_detect
+ *   requires:   none (returns false if buf == NULL or len < KIRA_DEX_MAGIC_SIZE).
+ *   ensures:    returns true iff buf starts with "dex\n035\0".."dex\n040\0".
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_dex_detect(const uint8_t *buf, size_t len);
 
 /*
- * Decode an unsigned 32-bit LEB128 (ULEB128) value from buf[off..len).
- * Rejects buffer-end overrun (KIRA_DEX_ERR_TRUNCATED) and malformed >5-byte
- * or 32-bit-overflowing sequences (KIRA_DEX_ERR_ULEB128).
+ * Contract: kira_dex_decode_uleb128
+ *   requires:   buf != NULL && out_val != NULL; off <= len.
+ *   ensures:    decodes <= 5-byte ULEB128 into *out_val (and *out_consumed if non-NULL),
+ *               rejecting truncation or 32-bit overflow.
+ *   terminates: O(1) (at most KIRA_DEX_ULEB128_MAX_BYTES iterations).
+ *   effects:    writes *out_val and optional *out_consumed.
  */
 int kira_dex_decode_uleb128(const uint8_t *buf,
                             size_t len,
@@ -122,35 +137,68 @@ int kira_dex_decode_uleb128(const uint8_t *buf,
                             size_t *out_consumed);
 
 /*
- * Parse and validate a complete DEX binary in memory:
- * - Validates 112-byte header, magic/version (035..040), header_size (0x70),
- *   endian_tag (0x12345678), file_size bounds, section table bounds, and
- *   Adler-32 checksum over bytes [12..file_size).
+ * Contract: kira_dex_parse
+ *   requires:   buf != NULL && out != NULL.
+ *   ensures:    validates 112-byte DEX header, section bounds, and Adler-32 checksum; writes *out.
+ *   terminates: O(len).
+ *   effects:    writes *out.
  */
 int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out);
 
 /*
- * Parse only the 112-byte DEX header without verifying Adler-32 or requiring
- * the full file payload to be present (sets checksum_valid = false), while
- * still validating header_size, endian_tag, and section table bounds.
+ * Contract: kira_dex_parse_header_only
+ *   requires:   buf != NULL && out != NULL.
+ *   ensures:    validates 112-byte DEX header and section bounds without full-payload Adler-32; writes *out.
+ *   terminates: O(1).
+ *   effects:    writes *out.
  */
 int kira_dex_parse_header_only(const uint8_t *buf, size_t len, kira_dex_info_t *out);
 
-/* Read and parse a DEX binary from disk */
+/*
+ * Contract: kira_dex_parse_file
+ *   requires:   path != NULL && out != NULL.
+ *   ensures:    safely reads DEX file up to KIRA_DEX_MAX_FILE_SIZE and validates via kira_dex_parse().
+ *   terminates: O(file_size).
+ *   effects:    reads file at path; temporary heap allocation; writes *out.
+ */
 int kira_dex_parse_file(const char *path, kira_dex_info_t *out);
 
-/* Return minimum Android API level associated with a DEX version (0 if unknown) */
+/*
+ * Contract: kira_dex_min_api_level
+ *   requires:   none.
+ *   ensures:    returns minimum Android API level for DEX version, or 0 if unknown.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 uint32_t kira_dex_min_api_level(uint32_t version);
 
-/* Format 20-byte SHA-1 signature as a 40-char lowercase hex string */
+/*
+ * Contract: kira_dex_format_signature
+ *   requires:   sig != NULL && buf != NULL && buf_size >= 41.
+ *   ensures:    writes 40-char lowercase hex SHA-1 + NUL into buf.
+ *   terminates: O(KIRA_DEX_SHA1_SIZE).
+ *   effects:    writes buf[0..40].
+ */
 int kira_dex_format_signature(const uint8_t sig[KIRA_DEX_SHA1_SIZE],
                               char *buf,
                               size_t buf_size);
 
-/* Format a human-readable one-line summary of the inspected DEX binary */
+/*
+ * Contract: kira_dex_format_summary
+ *   requires:   info != NULL && buf != NULL && buf_size > 0.
+ *   ensures:    writes NUL-terminated DEX summary into buf without truncation.
+ *   terminates: O(1).
+ *   effects:    writes buf[0..buf_size-1].
+ */
 int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_size);
 
-/* Return human-readable error message for a KIRA_DEX_* status code */
+/*
+ * Contract: kira_dex_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing err.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_dex_strerror(int err);
 
 #ifdef __cplusplus

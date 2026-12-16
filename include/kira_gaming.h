@@ -172,16 +172,35 @@ int    kira_gaming_detect(const kira_gaming_probe_cfg_t *cfg,
 int    kira_gaming_pick_primary_gpu(const kira_gpu_info_t *gpus, size_t count);
 int    kira_gaming_pick_vulkan_icd(const kira_gaming_env_t *env);
 
-/* Build a structured launch plan for a Windows .exe game */
+/*
+ * Contract: kira_gaming_build_launch_plan
+ *   requires:   env != NULL && req != NULL && out_plan != NULL.
+ *   ensures:    builds argv/env launch plan with path/metacharacter validation and bounded arrays.
+ *   terminates: bounded by KIRA_GAMING_MAX_ARGV and KIRA_GAMING_MAX_ENV.
+ *   effects:    mutates *out_plan.
+ */
 int    kira_gaming_build_launch_plan(const kira_gaming_env_t *env,
                                      const kira_game_launch_req_t *req,
                                      kira_launch_plan_t *out_plan);
 
-/* Format human-readable diagnostics and launch plan summaries */
+/*
+ * Contract: kira_gaming_format_report
+ *   requires:   env != NULL && buf != NULL && buf_cap > 0.
+ *   ensures:    writes NUL-terminated diagnostics within buf_cap without truncation overflow.
+ *   terminates: bounded by env->gpu_count and env->icd_count.
+ *   effects:    mutates buf[0..buf_cap-1].
+ */
 int    kira_gaming_format_report(const kira_gaming_env_t *env,
                                  char *buf,
                                  size_t buf_cap);
 
+/*
+ * Contract: kira_gaming_format_plan
+ *   requires:   plan != NULL && buf != NULL && buf_cap > 0.
+ *   ensures:    writes NUL-terminated launch plan summary within buf_cap.
+ *   terminates: bounded by plan->argc and plan->env_count.
+ *   effects:    mutates buf[0..buf_cap-1].
+ */
 int    kira_gaming_format_plan(const kira_launch_plan_t *plan,
                                char *buf,
                                size_t buf_cap);
@@ -215,10 +234,33 @@ typedef struct {
     uint32_t reserved;
 } kira_futex_waitv_t;
 
+/*
+ * Contract: kira_gaming_probe_futex_waitv
+ *   requires:   none.
+ *   ensures:    returns 1 if futex_waitv syscall is supported by kernel, 0 otherwise.
+ *   terminates: O(1).
+ *   effects:    invokes futex_waitv syscall with NULL/0 probe.
+ */
 int                 kira_gaming_probe_futex_waitv(void);
+
+/*
+ * Contract: kira_gaming_futex_waitv_bounded
+ *   requires:   v != NULL && 0 < nr <= KIRA_FUTEX_WAITV_MAX && max_ms <= KIRA_FUTEX_WAITV_MAX_MS.
+ *   ensures:    invokes futex_waitv with a bounded CLOCK_MONOTONIC deadline; returns 0 or -errno.
+ *   terminates: bounded by max_ms.
+ *   effects:    reads CLOCK_MONOTONIC and blocks/returns via futex_waitv syscall.
+ */
 int                 kira_gaming_futex_waitv_bounded(const kira_futex_waitv_t *v,
                                                     uint32_t nr,
                                                     uint32_t max_ms);
+
+/*
+ * Contract: kira_gaming_w30_selftest
+ *   requires:   none.
+ *   ensures:    exercises futex_waitv bounds and probe checks; returns 0 on pass.
+ *   terminates: O(1).
+ *   effects:    invokes futex_waitv syscall.
+ */
 int                 kira_gaming_w30_selftest(void);
 
 #endif /* KIRA_GAMING_H */

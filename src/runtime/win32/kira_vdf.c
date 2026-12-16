@@ -27,7 +27,13 @@ typedef enum {
     TOK_RBRACE
 } kira_vdf_tok_type_t;
 
-/* ASCII case-insensitive helpers (locale-independent, pure C11) */
+/*
+ * Contract: ascii_lower
+ *   requires:   true.
+ *   ensures:    returns ASCII lowercase of c if 'A'..'Z', else c unchanged.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
 static unsigned char ascii_lower(unsigned char c) {
     if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
         return (unsigned char)(c + ('a' - 'A'));
@@ -35,6 +41,13 @@ static unsigned char ascii_lower(unsigned char c) {
     return c;
 }
 
+/*
+ * Contract: ascii_strcasecmp
+ *   requires:   a and b may be NULL or NUL-terminated strings.
+ *   ensures:    returns 0 iff a and b match ASCII case-insensitively.
+ *   terminates: bounded by min(strlen(a), strlen(b)).
+ *   effects:    none (pure).
+ */
 static int ascii_strcasecmp(const char *a, const char *b) {
     if (!a || !b) {
         return (a == b) ? 0 : (a ? 1 : -1);
@@ -51,14 +64,35 @@ static int ascii_strcasecmp(const char *a, const char *b) {
     return (int)ascii_lower((unsigned char)*a) - (int)ascii_lower((unsigned char)*b);
 }
 
+/*
+ * Contract: is_vdf_space
+ *   requires:   true.
+ *   ensures:    returns non-zero iff c is ASCII whitespace.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
 static int is_vdf_space(unsigned char c) {
     return (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v');
 }
 
+/*
+ * Contract: is_ascii_digit
+ *   requires:   true.
+ *   ensures:    returns non-zero iff c is '0'..'9'.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
 static int is_ascii_digit(unsigned char c) {
     return (c >= (unsigned char)'0' && c <= (unsigned char)'9');
 }
 
+/*
+ * Contract: vdf_strndup
+ *   requires:   n < SIZE_MAX; src != NULL when n > 0.
+ *   ensures:    returns heap-allocated NUL-terminated copy of src[0..n), or NULL.
+ *   terminates: O(n).
+ *   effects:    allocates n + 1 bytes on heap.
+ */
 static char *vdf_strndup(const char *src, size_t n) {
     if (n == SIZE_MAX || (!src && n > 0U)) {
         return NULL;
@@ -74,7 +108,13 @@ static char *vdf_strndup(const char *src, size_t n) {
     return copy;
 }
 
-/* Parse strict unsigned 64-bit decimal string (no sign, no trailing garbage) */
+/*
+ * Contract: parse_u64_strict
+ *   requires:   s != NULL && s[0] != '\0' && out_val != NULL.
+ *   ensures:    parses unsigned base-10 uint64_t without overflow into *out_val.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on KIRA_VDF_OK.
+ */
 static int parse_u64_strict(const char *s, uint64_t *out_val) {
     if (!s || *s == '\0' || !out_val) {
         return KIRA_VDF_ERR_FORMAT;
@@ -97,6 +137,13 @@ static int parse_u64_strict(const char *s, uint64_t *out_val) {
     return KIRA_VDF_OK;
 }
 
+/*
+ * Contract: parse_u32_strict
+ *   requires:   s != NULL && s[0] != '\0' && out_val != NULL.
+ *   ensures:    parses unsigned base-10 uint32_t without overflow into *out_val.
+ *   terminates: bounded by strlen(s).
+ *   effects:    writes *out_val on KIRA_VDF_OK.
+ */
 static int parse_u32_strict(const char *s, uint32_t *out_val) {
     uint64_t v = 0U;
     int rc = parse_u64_strict(s, &v);
@@ -110,7 +157,14 @@ static int parse_u32_strict(const char *s, uint32_t *out_val) {
     return KIRA_VDF_OK;
 }
 
-/* Reject '..' path traversal segments and control characters. */
+/*
+ * Contract: vdf_has_no_traversal
+ *   requires:   p may be NULL or NUL-terminated.
+ *   ensures:    returns 1 iff p is non-empty, has no control/DEL bytes, and
+ *               contains no '..' directory segments.
+ *   terminates: bounded by strlen(p).
+ *   effects:    none (pure).
+ */
 static int vdf_has_no_traversal(const char *p) {
     if (!p || p[0] == '\0') {
         return 0;
@@ -135,7 +189,14 @@ static int vdf_has_no_traversal(const char *p) {
     return 1;
 }
 
-/* Validate relative subdirectory name/subpath (no leading root, drive, '..' or ctrl chars). */
+/*
+ * Contract: vdf_is_safe_rel_subpath
+ *   requires:   p may be NULL or NUL-terminated.
+ *   ensures:    returns 1 iff p is relative (no leading slash or drive letter),
+ *               free of '..' traversal segments, and free of control bytes.
+ *   terminates: bounded by strlen(p).
+ *   effects:    none (pure).
+ */
 static int vdf_is_safe_rel_subpath(const char *p) {
     if (!vdf_has_no_traversal(p)) {
         return 0;
@@ -152,7 +213,13 @@ static int vdf_is_safe_rel_subpath(const char *p) {
     return 1;
 }
 
-/* Safe bounded string copy; always NUL-terminates dst if dst_size > 0 */
+/*
+ * Contract: copy_bounded
+ *   requires:   dst != NULL && dst_size > 0 && src != NULL.
+ *   ensures:    copies src into dst with NUL termination; returns KIRA_VDF_ERR_BUFSIZE on truncation.
+ *   terminates: bounded by strlen(src).
+ *   effects:    mutates dst[0..dst_size).
+ */
 static int copy_bounded(char *dst, size_t dst_size, const char *src) {
     if (!dst || dst_size == 0U || !src) {
         return KIRA_VDF_ERR_ARGS;
@@ -169,7 +236,13 @@ static int copy_bounded(char *dst, size_t dst_size, const char *src) {
     return KIRA_VDF_OK;
 }
 
-/* DOM allocation helpers */
+/*
+ * Contract: node_create
+ *   requires:   key != NULL when key_len > 0.
+ *   ensures:    allocates a zeroed kira_vdf_node_t with optional copied key, or NULL on OOM.
+ *   terminates: O(key_len).
+ *   effects:    allocates node and key on heap.
+ */
 static kira_vdf_node_t *node_create(const char *key, size_t key_len,
                                     kira_vdf_node_type_t type) {
     kira_vdf_node_t *node = (kira_vdf_node_t *)calloc(1U, sizeof(kira_vdf_node_t));
@@ -187,6 +260,13 @@ static kira_vdf_node_t *node_create(const char *key, size_t key_len,
     return node;
 }
 
+/*
+ * Contract: node_add_child
+ *   requires:   parent != NULL (OBJECT), child != NULL.
+ *   ensures:    appends child to parent->children, growing capacity without overflow.
+ *   terminates: amortized O(1).
+ *   effects:    reallocates parent->children and mutates *parent.
+ */
 static int node_add_child(kira_vdf_node_t *parent, kira_vdf_node_t *child) {
     if (!parent || parent->type != KIRA_VDF_NODE_OBJECT || !child) {
         return KIRA_VDF_ERR_ARGS;
@@ -274,7 +354,13 @@ void kira_vdf_free(kira_vdf_node_t *root) {
     }
 }
 
-/* Lexer: skip whitespace and // line comments */
+/*
+ * Contract: lexer_skip_ws_and_comments
+ *   requires:   lex != NULL && lex->data != NULL.
+ *   ensures:    advances lex->pos past ASCII whitespace and // line comments, never past lex->len.
+ *   terminates: bounded by lex->len - lex->pos.
+ *   effects:    mutates lex->pos.
+ */
 static void lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
     while (lex->pos < lex->len) {
         unsigned char c = (unsigned char)lex->data[lex->pos];
@@ -294,7 +380,13 @@ static void lexer_skip_ws_and_comments(kira_vdf_lexer_t *lex) {
     }
 }
 
-/* Read next token into caller buffer (of size buf_cap). */
+/*
+ * Contract: lexer_next
+ *   requires:   lex != NULL && out_type != NULL && (buf != NULL || buf_cap == 0).
+ *   ensures:    reads next VDF token into buf within buf_cap, rejecting NUL bytes and unterminated strings.
+ *   terminates: bounded by lex->len - lex->pos.
+ *   effects:    mutates lex->pos, *out_type, *buf, and *out_len (if non-NULL).
+ */
 static int lexer_next(kira_vdf_lexer_t *lex, kira_vdf_tok_type_t *out_type,
                       char *buf, size_t buf_cap, size_t *out_len) {
     lexer_skip_ws_and_comments(lex);
@@ -406,7 +498,14 @@ static int lexer_next(kira_vdf_lexer_t *lex, kira_vdf_tok_type_t *out_type,
     return KIRA_VDF_OK;
 }
 
-/* Parse entries inside an object block (or top-level when expect_rbrace == 0) */
+/*
+ * Contract: parse_object_body
+ *   requires:   lex != NULL && parent != NULL && tok_buf != NULL && tok_buf_cap >= KIRA_VDF_MAX_TOKEN.
+ *   ensures:    parses KeyValues entries into parent, enforcing depth <= KIRA_VDF_MAX_DEPTH and
+ *               node_count <= KIRA_VDF_MAX_NODES.
+ *   terminates: bounded by lex->len - lex->pos and depth <= KIRA_VDF_MAX_DEPTH.
+ *   effects:    mutates *lex, *parent, and tok_buf; allocates child nodes.
+ */
 static int parse_object_body(kira_vdf_lexer_t *lex, kira_vdf_node_t *parent,
                              unsigned int depth, int expect_rbrace,
                              char *tok_buf, size_t tok_buf_cap) {

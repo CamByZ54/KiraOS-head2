@@ -314,6 +314,57 @@ static void test_dmg_koly(void) {
           "dmg_koly_sector_overflow_rejected");
 }
 
+static void put_le32_local(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void test_macho_slice_error_zeroing(void) {
+    /* Fat Mach-O with valid ARM64 slice 0 followed by overlapping X86_64 slice 1 */
+    uint8_t fat[192];
+    memset(fat, 0, sizeof(fat));
+    put_be32(fat + 0u,  0xCAFEBABEu); /* FAT_MAGIC */
+    put_be32(fat + 4u,  2u);          /* nfat_arch */
+    put_be32(fat + 8u,  KIRA_MACHO_CPU_ARM64);
+    put_be32(fat + 16u, 64u);
+    put_be32(fat + 20u, 80u);
+    put_be32(fat + 28u, KIRA_MACHO_CPU_X86_64);
+    put_be32(fat + 36u, 80u);         /* overlaps slice 0 [64..144) */
+    put_be32(fat + 40u, 48u);
+
+    /* Valid ARM64 Mach-O header + LC_CODE_SIGNATURE at offset 64 */
+    put_le32_local(fat + 64u,  0xFEEDFACFu);
+    put_le32_local(fat + 68u,  KIRA_MACHO_CPU_ARM64);
+    put_le32_local(fat + 80u,  1u);         /* ncmds */
+    put_le32_local(fat + 84u,  16u);        /* sizeofcmds */
+    put_le32_local(fat + 96u,  0x1Du);      /* LC_CODE_SIGNATURE */
+    put_le32_local(fat + 100u, 16u);
+    put_le32_local(fat + 104u, 48u);
+    put_le32_local(fat + 108u, 16u);
+
+    kira_mac_macho_slice_t sl;
+    memset(&sl, 0xA5, sizeof(sl));
+    int rc = kira_mac_bundle_select_macho_slice(fat, sizeof(fat),
+                                                KIRA_MACHO_CPU_ARM64, true, &sl);
+    CHECK(rc == KIRA_BUNDLE_ERR_FORMAT, "fat_overlap_after_valid_slice_rejected");
+    CHECK(sl.cputype == 0u && sl.offset == 0u && sl.size == 0u && !sl.has_code_signature,
+          "fat_overlap_zeroes_out_slice");
+
+    /* Unsigned single-arch Mach-O rejected when require_codesign == true */
+    uint8_t single[64];
+    memset(single, 0, sizeof(single));
+    put_le32_local(single + 0u, 0xFEEDFACFu);
+    put_le32_local(single + 4u, KIRA_MACHO_CPU_ARM64);
+    memset(&sl, 0x5A, sizeof(sl));
+    rc = kira_mac_bundle_select_macho_slice(single, sizeof(single),
+                                            KIRA_MACHO_CPU_ARM64, true, &sl);
+    CHECK(rc == KIRA_BUNDLE_ERR_FORMAT, "unsigned_slice_require_codesign_rejected");
+    CHECK(sl.cputype == 0u && sl.offset == 0u && sl.size == 0u && !sl.has_code_signature,
+          "unsigned_slice_zeroes_out_slice");
+}
+
 int main(void) {
     printf("=== Wave 33 Team 3A: macOS/iOS Plist & Bundle Tests ===\n");
     CHECK(kira_plist_selftest() == 0, "kira_plist_selftest");
@@ -323,6 +374,7 @@ int main(void) {
     test_bplist00();
     test_app_bundle();
     test_dmg_koly();
+    test_macho_slice_error_zeroing();
 
     printf("Summary: %d passed, %d failed\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

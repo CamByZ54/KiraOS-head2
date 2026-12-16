@@ -109,31 +109,33 @@ typedef struct {
 } kira_wart_dmabuf_decision_t;
 
 /*
- * Initializes caller-owned kira_wart_ctx_t and selects the kira-android.slice
- * cgroupv2 memory budget from host RAM:
- *   - 2048 MiB host (2048..4095) ->  896 MiB MemoryHigh / 1024 MiB MemoryMax
- *   - 4096 MiB host (4096..8191) -> 1792 MiB MemoryHigh / 2048 MiB MemoryMax
- *   - >= 8192 MiB host           -> 3584 MiB MemoryHigh / 4096 MiB MemoryMax
- *   - < 2048 MiB host            -> KIRA_WART_ERR_BUDGET
+ * Contract: kira_wart_init
+ *   requires:   ctx != NULL; host_ram_mib >= 2048 (returns KIRA_WART_ERR_BUDGET otherwise).
+ *   ensures:    initializes *ctx and selects cgroupv2 MemoryHigh/MemoryMax for host_ram_mib.
+ *   terminates: O(1).
+ *   effects:    writes *ctx.
  */
 kira_wart_rc_t kira_wart_init(kira_wart_ctx_t *ctx, uint32_t host_ram_mib);
 
 /*
- * Verifies private binderfs isolation for Waydroid container startup:
- *   - Private mount namespace enabled
- *   - Dedicated mount_root strictly under "/dev/binderfs/" (no traversal)
- *   - Distinct private binder, hwbinder, and vndbinder nodes under mount_root
- *   - Parent binder-control unmounted strictly BEFORE pivot_root to close UAF races
+ * Contract: kira_wart_verify_binderfs_isolation
+ *   requires:   ctx != NULL && cfg != NULL.
+ *   ensures:    verifies private mount ns, safe "/dev/binderfs/" mount_root (no traversal),
+ *               distinct binder/hwbinder/vndbinder nodes, and binder-control unmount order.
+ *   terminates: O(KIRA_WART_MAX_PATH).
+ *   effects:    updates *ctx audit counters/state.
  */
 kira_wart_rc_t kira_wart_verify_binderfs_isolation(
     kira_wart_ctx_t *ctx,
     const kira_wart_binderfs_cfg_t *cfg);
 
 /*
- * Audits an in-memory ELF64 little-endian binary ahead of ART dex2oat:
- *   - Every PT_LOAD segment has power-of-two p_align >= KIRA_WART_PAGE_16K (16384u)
- *     and (p_offset % 16384u) == (p_vaddr % 16384u)
- *   - Any PT_GNU_RELRO segment satisfies (p_vaddr + p_memsz) % 16384u == 0u
+ * Contract: kira_wart_audit_elf16k
+ *   requires:   ctx != NULL && elf_buf != NULL && out_report != NULL.
+ *   ensures:    validates ELF64-LE PT_LOAD 16 KiB alignment and PT_GNU_RELRO page boundary;
+ *               populates *out_report.
+ *   terminates: O(e_phnum).
+ *   effects:    writes *out_report and updates *ctx.
  */
 kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
                                       const uint8_t *elf_buf,
@@ -141,10 +143,11 @@ kira_wart_rc_t kira_wart_audit_elf16k(kira_wart_ctx_t *ctx,
                                       kira_wart_elf16k_report_t *out_report);
 
 /*
- * Validates a requested (drm_format, modifier) against advertised dmabuf tranches.
- *   - Exact match -> returns KIRA_WART_OK with requested format/modifier
- *   - Unsupported modifier/pair -> returns KIRA_WART_FALLBACK_LINEAR with recoverable
- *     DRM_FORMAT_XRGB8888 (0x34325258u), modifier 0 (linear), disconnect_wayland = false
+ * Contract: kira_wart_validate_dmabuf
+ *   requires:   ctx != NULL && out != NULL; (tranches != NULL || tranche_count == 0).
+ *   ensures:    selects exact match or recoverable linear XRGB8888 fallback without Wayland disconnect.
+ *   terminates: O(tranche_count).
+ *   effects:    writes *out and updates *ctx.
  */
 kira_wart_rc_t kira_wart_validate_dmabuf(
     kira_wart_ctx_t *ctx,
@@ -155,16 +158,22 @@ kira_wart_rc_t kira_wart_validate_dmabuf(
     kira_wart_dmabuf_decision_t *out);
 
 /*
- * Evaluates cgroup.freeze policy for kira-android.slice.
- * Returns true when idle_ms >= 15000 ms OR ai_inference_active is true.
+ * Contract: kira_wart_should_freeze
+ *   requires:   none (updates ctx if non-NULL).
+ *   ensures:    returns true iff idle_ms >= 15000 or ai_inference_active is true.
+ *   terminates: O(1).
+ *   effects:    updates *ctx if non-NULL.
  */
 bool kira_wart_should_freeze(kira_wart_ctx_t *ctx,
                              uint64_t idle_ms,
                              bool ai_inference_active);
 
 /*
- * Built-in self-test covering RAM budgets, binderfs isolation, ELF 16 KiB audit,
- * dmabuf linear fallback, and cgroup.freeze triggers. Returns 0 on PASS.
+ * Contract: kira_wart_selftest
+ *   requires:   none.
+ *   ensures:    runs deterministic Waydroid ART runtime self-tests; returns 0 on PASS.
+ *   terminates: O(1).
+ *   effects:    none (stack-local tests).
  */
 int kira_wart_selftest(void);
 

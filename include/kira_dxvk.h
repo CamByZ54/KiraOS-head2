@@ -206,28 +206,50 @@ kira_dxvk_status_t kira_dxvk_cache_header_build(const kira_dxvk_cache_header_t *
 /* Inspect a complete DXVK state-cache blob, counting pipeline entries,
  * rejecting any truncation or overflow, and optionally verifying every
  * entry's 20-byte SHA-1 hash. */
+/*
+ * Contract: kira_dxvk_cache_inspect
+ *   requires:   buf != NULL && out_report != NULL.
+ *   ensures:    counts pipeline entries, rejects truncation/overflow, and verifies SHA-1 if requested.
+ *   terminates: bounded by len.
+ *   effects:    mutates *out_report.
+ */
 kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
                                            size_t len,
                                            bool verify_hashes,
                                            kira_dxvk_cache_report_t *out_report);
 
-/* Read a file-backed .dxvk-cache, validate header/magic/version/bounds and
- * optional entry SHA-1 hashes, and if corrupt and quarantine_on_error is true,
- * atomically rename() it to <cache_path>.corrupt.<timestamp>. */
+/*
+ * Contract: kira_dxvk_cache_preflight_file
+ *   requires:   cache_path != NULL && out != NULL.
+ *   ensures:    opens cache_path with O_NOFOLLOW, validates header/entries, and optionally quarantines on error.
+ *   terminates: bounded by file size (<= KIRA_DXVK_CACHE_MAX_FILE_BYTES).
+ *   effects:    reads filesystem, may rename corrupt file, mutates *out.
+ */
 kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                                                   bool verify_hashes,
                                                   bool quarantine_on_error,
                                                   kira_dxvk_preflight_t *out);
 
-/* Initialize a binary state-cache builder writing into caller-owned buffer. */
+/*
+ * Contract: kira_dxvk_cache_builder_init
+ *   requires:   builder != NULL && buf != NULL && cap >= KIRA_DXVK_CACHE_HEADER_SIZE.
+ *   ensures:    writes 12-byte DXVK header and initializes builder state.
+ *   terminates: O(1).
+ *   effects:    mutates *builder and buf[0..11].
+ */
 kira_dxvk_status_t kira_dxvk_cache_builder_init(kira_dxvk_cache_builder_t *builder,
                                                 uint8_t *buf,
                                                 size_t cap,
                                                 uint32_t version,
                                                 uint32_t entry_size);
 
-/* Append a pipeline entry to the state cache, automatically computing its
- * 20-byte SHA-1 hash over payload[0..payload_len). */
+/*
+ * Contract: kira_dxvk_cache_builder_add_entry
+ *   requires:   builder != NULL && (payload != NULL || payload_len == 0).
+ *   ensures:    bounds-checks remaining capacity, writes entry header + SHA-1 + payload, updates builder->len.
+ *   terminates: bounded by payload_len.
+ *   effects:    mutates *builder, builder->buf, and out_sha1 (if non-NULL).
+ */
 kira_dxvk_status_t kira_dxvk_cache_builder_add_entry(kira_dxvk_cache_builder_t *builder,
                                                      uint8_t stage_mask,
                                                      uint8_t flags,
@@ -269,7 +291,13 @@ kira_dxvk_status_t kira_dxvk_conf_merge(const kira_dxvk_conf_t *base,
                                         const kira_dxvk_conf_t *override_profile,
                                         kira_dxvk_conf_t *out_merged);
 
-/* Serialize configuration into canonical dxvk.conf key = value lines. */
+/*
+ * Contract: kira_dxvk_conf_serialize
+ *   requires:   conf != NULL && (out_buf != NULL || out_cap == 0).
+ *   ensures:    writes canonical 'key = value\n' lines within out_cap without overflow.
+ *   terminates: bounded by conf->entry_count (<= KIRA_DXVK_CONF_MAX_ENTRIES).
+ *   effects:    mutates out_buf and *out_len (if non-NULL).
+ */
 kira_dxvk_status_t kira_dxvk_conf_serialize(const kira_dxvk_conf_t *conf,
                                             char *out_buf,
                                             size_t out_cap,
@@ -364,10 +392,22 @@ typedef struct {
     uint64_t        pipeline_cache_budget_bytes;
 } kira_dxvk_compat_req_t;
 
-/* Validate DX11/DX12-to-Vulkan capabilities and pipeline cache budget. */
+/*
+ * Contract: kira_dxvk_validate_compat
+ *   requires:   req != NULL.
+ *   ensures:    validates Vulkan 1.3+ and DX12 required extensions and pipeline cache budget.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_dxvk_status_t kira_dxvk_validate_compat(const kira_dxvk_compat_req_t *req);
 
-/* Self-test for DX11/DX12 Vulkan capability and cache budget guard (0 = pass). */
+/*
+ * Contract: kira_dxvk_compat_selftest
+ *   requires:   none.
+ *   ensures:    exercises DX11/DX12 Vulkan capability and cache budget checks; returns 0 on pass.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 int kira_dxvk_compat_selftest(void);
 
 /* ========================================================================== */

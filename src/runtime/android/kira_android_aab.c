@@ -519,7 +519,8 @@ int kira_aab_catalog_add_split(kira_aab_catalog_t *cat, const kira_aab_split_t *
     if (cat == NULL || split == NULL || split->filename[0] == '\0') {
         return KIRA_AAB_ERR_ARGS;
     }
-    if (!kira_aab_split_filename_is_safe(split->filename)) {
+    if (memchr(split->filename, '\0', KIRA_AAB_NAME_MAX) == NULL ||
+        !kira_aab_split_filename_is_safe(split->filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     if (cat->split_count >= KIRA_AAB_MAX_SPLITS) {
@@ -566,7 +567,8 @@ static int kira_aab_append_selected(kira_aab_selection_t     *out,
     if (idx >= cat->split_count || idx >= KIRA_AAB_MAX_SPLITS) {
         return KIRA_AAB_ERR_CAPACITY;
     }
-    if (!kira_aab_split_filename_is_safe(cat->splits[idx].filename)) {
+    if (memchr(cat->splits[idx].filename, '\0', KIRA_AAB_NAME_MAX) == NULL ||
+        !kira_aab_split_filename_is_safe(cat->splits[idx].filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     if (kira_aab_selection_contains_idx(picked_indices, out->count, idx)) {
@@ -787,7 +789,8 @@ int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
         return KIRA_AAB_ERR_UNSAFE_INPUT;
     }
     for (size_t i = 0U; i < sel->count; i++) {
-        if (!kira_aab_split_filename_is_safe(sel->splits[i].filename)) {
+        if (memchr(sel->splits[i].filename, '\0', KIRA_AAB_NAME_MAX) == NULL ||
+            !kira_aab_split_filename_is_safe(sel->splits[i].filename)) {
             return KIRA_AAB_ERR_UNSAFE_INPUT;
         }
     }

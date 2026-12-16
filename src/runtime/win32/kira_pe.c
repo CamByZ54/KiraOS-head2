@@ -1452,6 +1452,13 @@ static bool kira_pe_cpu_has_avx2(void) {
     return (ebx & (1U << 5)) != 0U;
 }
 
+/*
+ * Contract: kira_pe_hash_avx2
+ *   requires:   data != NULL when len > 0; CPUID/XGETBV verified AVX2 support.
+ *   ensures:    computes deterministic 64-bit digest over data[0..len).
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 __attribute__((target("avx2")))
 static uint64_t kira_pe_hash_avx2(const uint8_t *data, size_t len) {
     __m256i acc = _mm256_set1_epi64x((long long)0xCBF29CE484222325ULL);
@@ -1783,6 +1790,9 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
         size_t page_mask = (size_t)plan->page_size - 1U;
         size_t off_down  = (size_t)r->rva_start & ~page_mask;
         size_t delta     = (size_t)r->rva_start - off_down;
+        if ((size_t)r->virt_size > SIZE_MAX - delta - page_mask) {
+            return KIRA_PE_ERR_SECTIONS;
+        }
         size_t prot_len  = ((size_t)r->virt_size + delta + page_mask) & ~page_mask;
         if (prot_len == 0U || off_down > image_bytes || prot_len > image_bytes - off_down) {
             return KIRA_PE_ERR_SECTIONS;

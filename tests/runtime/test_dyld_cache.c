@@ -62,6 +62,34 @@ int main(void) {
     CHECK(kira_dyld_parse_header(buf, 32u, &hdr, maps, 4u) == KIRA_DYLD_ERR_TRUNCATED,
           "reject truncated dyld buffer");
 
+    /* mappingCount integer overflow fails closed */
+    wr32(buf + 20u, 0xFFFFFFFFu);
+    CHECK(kira_dyld_parse_header(buf, sizeof(buf), &hdr, maps, 4u) != KIRA_DYLD_OK,
+          "reject mappingCount overflow");
+
+    /* Restore valid mappings, then test overlapping images table */
+    wr32(buf + 20u, 2u);
+    wr32(buf + 24u, 96u); /* overlaps mapping 1 [96, 128) */
+    wr32(buf + 28u, 1u);
+    CHECK(kira_dyld_parse_header(buf, sizeof(buf), &hdr, maps, 4u) == KIRA_DYLD_ERR_OVERLAP,
+          "reject images table overlapping mappings");
+
+    /* Subcache suffix & path traversal rejection */
+    CHECK(kira_dyld_validate_subcache_suffix("../evil", 8u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject '../evil' subcache suffix");
+    CHECK(kira_dyld_validate_subcache_suffix("01", 3u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject subcache suffix without leading dot");
+    CHECK(kira_dyld_validate_subcache_suffix("./01", 5u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject subcache suffix with slash");
+    CHECK(kira_dyld_validate_subcache_suffix(".01", 4u) == KIRA_DYLD_OK,
+          "accept valid '.01' subcache suffix");
+    CHECK(kira_dyld_validate_subcache_suffix("..01", 5u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject '..01' subcache suffix");
+    CHECK(kira_dyld_validate_subcache_suffix(".01\\evil", 9u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject backslash in subcache suffix");
+    CHECK(kira_dyld_validate_subcache_suffix("", 1u) == KIRA_DYLD_ERR_SUFFIX,
+          "reject empty subcache suffix");
+
     printf("test_dyld_cache: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

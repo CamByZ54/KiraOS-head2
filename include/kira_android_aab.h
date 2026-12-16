@@ -128,7 +128,15 @@ typedef struct {
     size_t                matched_locale_count;
 } kira_aab_selection_t;
 
-/* Error & enum string helpers */
+/*
+ * Contract: Error & enum string helpers (kira_aab_strerror, kira_aab_abi_name,
+ *           kira_aab_abi_from_str, kira_aab_dpi_bucket_name, kira_aab_dpi_bucket_value,
+ *           kira_aab_dpi_bucket_from_str, kira_aab_dpi_closest_bucket)
+ *   requires:   none (string inputs may be NULL, yielding NONE/default).
+ *   ensures:    returns canonical static string, enum, or DPI bucket value.
+ *   terminates: O(1) / O(strlen(str)) bounded.
+ *   effects:    none (pure).
+ */
 const char           *kira_aab_strerror(int err);
 const char           *kira_aab_abi_name(kira_aab_abi_t abi);
 kira_aab_abi_t        kira_aab_abi_from_str(const char *str);
@@ -137,12 +145,24 @@ uint32_t              kira_aab_dpi_bucket_value(kira_aab_dpi_bucket_t bucket);
 kira_aab_dpi_bucket_t kira_aab_dpi_bucket_from_str(const char *str);
 kira_aab_dpi_bucket_t kira_aab_dpi_closest_bucket(uint32_t dpi);
 
-/* Device profile builders */
+/*
+ * Contract: kira_aab_device_init / add_abi / add_locale
+ *   requires:   dev != NULL; locale != NULL for add_locale; screen_dpi > 0 && sdk_version > 0 for init.
+ *   ensures:    initializes *dev or appends ABI/locale within KIRA_AAB_MAX_ABIS / KIRA_AAB_MAX_LOCALES.
+ *   terminates: O(KIRA_AAB_MAX_ABIS + KIRA_AAB_MAX_LOCALES).
+ *   effects:    mutates *dev.
+ */
 int kira_aab_device_init(kira_aab_device_t *dev, uint32_t screen_dpi, uint32_t sdk_version);
 int kira_aab_device_add_abi(kira_aab_device_t *dev, kira_aab_abi_t abi, bool binary_translated);
 int kira_aab_device_add_locale(kira_aab_device_t *dev, const char *locale);
 
-/* Split-APK catalog builders & filename parser */
+/*
+ * Contract: kira_aab_catalog_init / parse_split_filename / add_split / add_filename
+ *   requires:   non-NULL pointers; filename != NULL; split->filename NUL-terminated within KIRA_AAB_NAME_MAX.
+ *   ensures:    validates split filename against Zip-Slip/shell metacharacters and updates catalog/out.
+ *   terminates: O(KIRA_AAB_MAX_SPLITS + KIRA_AAB_NAME_MAX).
+ *   effects:    mutates *cat or *out.
+ */
 int kira_aab_catalog_init(kira_aab_catalog_t *cat,
                           const char         *package_name,
                           uint32_t            version_code,
@@ -154,15 +174,33 @@ int kira_aab_catalog_add_filename(kira_aab_catalog_t *cat,
                                   const char         *filename,
                                   uint64_t            size_bytes);
 
-/* Split-APK selector */
+/*
+ * Contract: kira_aab_select_splits
+ *   requires:   device != NULL && catalog != NULL && out != NULL; sdk_version > 0 && screen_dpi > 0.
+ *   ensures:    selects base + compatible ABI + closest DPI + matching locales with overflow-safe total_bytes.
+ *   terminates: O(KIRA_AAB_MAX_SPLITS * (KIRA_AAB_MAX_ABIS + KIRA_AAB_MAX_LOCALES)).
+ *   effects:    writes *out.
+ */
 int kira_aab_select_splits(const kira_aab_device_t  *device,
                            const kira_aab_catalog_t *catalog,
                            kira_aab_selection_t     *out);
 
-/* Path & shell-injection safety validator */
+/*
+ * Contract: kira_aab_path_is_safe
+ *   requires:   none (returns false if path == NULL or empty).
+ *   ensures:    rejects leading '-', "..", control bytes, and POSIX shell metacharacters.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
 bool kira_aab_path_is_safe(const char *path);
 
-/* Waydroid multi-APK install command formatter */
+/*
+ * Contract: kira_aab_format_waydroid_install_cmd
+ *   requires:   sel != NULL && buf != NULL && buf_size > 0.
+ *   ensures:    re-verifies split filenames and dir_prefix safety, formats "waydroid app install ..." into buf.
+ *   terminates: O(sel->count * KIRA_AAB_NAME_MAX).
+ *   effects:    writes buf[0..buf_size-1].
+ */
 int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
                                          const char                 *dir_prefix,
                                          char                       *buf,

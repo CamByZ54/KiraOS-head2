@@ -86,18 +86,18 @@ static void test_adversarial_shader(void) {
         (void)unlink(link_path);
     }
 
-    /* Forged duplicate-key index payload with valid CRC32 must be rejected */
+    /* Forged duplicate-key index payload (384-byte record stride) with valid CRC32 */
     FILE *fp = fopen(real_path, "rb");
     TEST_ASSERT(fp != NULL);
-    uint8_t idx_buf[64u + 256u * 2u];
-    size_t nread = fread(idx_buf, 1u, 64u + 256u, fp);
+    uint8_t idx_buf[64u + 384u * 2u];
+    size_t nread = fread(idx_buf, 1u, 64u + 384u, fp);
     fclose(fp);
-    TEST_ASSERT(nread == 64u + 256u);
+    TEST_ASSERT(nread == 64u + 384u);
 
     /* Duplicate entry 0 -> entry 1, set entry_cnt = 2, recompute CRC32 */
-    memcpy(idx_buf + 64u + 256u, idx_buf + 64u, 256u);
+    memcpy(idx_buf + 64u + 384u, idx_buf + 64u, 384u);
     write_le32(idx_buf + 12u, 2u);
-    uint32_t forged_crc = kira_shader_crc32(idx_buf + 64u, 512u);
+    uint32_t forged_crc = kira_shader_crc32(idx_buf + 64u, 384u * 2u);
     write_le32(idx_buf + 56u, forged_crc);
 
     const char *forged_path = "/tmp/kira_adv_shader_forged.bin";
@@ -108,6 +108,32 @@ static void test_adversarial_shader(void) {
 
     kira_shader_cache_t loaded;
     memset(&loaded, 0, sizeof(loaded));
+    TEST_ASSERT(kira_shader_cache_load(&loaded, forged_path) < 0);
+    TEST_ASSERT(!loaded.initialized);
+
+    /* Valid-CRC 1-entry KSHD with invalid api enum (99) must be rejected */
+    write_le32(idx_buf + 12u, 1u);
+    write_le32(idx_buf + 64u + 16u, 99u);
+    forged_crc = kira_shader_crc32(idx_buf + 64u, 384u);
+    write_le32(idx_buf + 56u, forged_crc);
+    fp = fopen(forged_path, "wb");
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(fwrite(idx_buf, 1u, 64u + 384u, fp) == 64u + 384u);
+    fclose(fp);
+    TEST_ASSERT(kira_shader_cache_load(&loaded, forged_path) < 0);
+    TEST_ASSERT(!loaded.initialized);
+
+    /* Valid-CRC 1-entry KSHD with ".." in driver_tag must be rejected */
+    write_le32(idx_buf + 64u + 16u, (uint32_t)KIRA_SHADER_API_VULKAN);
+    idx_buf[64u + 64u] = '.';
+    idx_buf[64u + 65u] = '.';
+    idx_buf[64u + 66u] = '\0';
+    forged_crc = kira_shader_crc32(idx_buf + 64u, 384u);
+    write_le32(idx_buf + 56u, forged_crc);
+    fp = fopen(forged_path, "wb");
+    TEST_ASSERT(fp != NULL);
+    TEST_ASSERT(fwrite(idx_buf, 1u, 64u + 384u, fp) == 64u + 384u);
+    fclose(fp);
     TEST_ASSERT(kira_shader_cache_load(&loaded, forged_path) < 0);
     TEST_ASSERT(!loaded.initialized);
 
@@ -189,6 +215,32 @@ static void test_adversarial_spirv(void) {
         0x006e6961u /* "ain\0" */
     };
     TEST_ASSERT(kira_spv_parse_words(bad_id, 9u, &mod) == KIRA_SPV_ERR_BAD_ID);
+
+    /* Duplicate OpMemoryModel must be rejected */
+    uint32_t dup_mm[11] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 10u, 0u,
+        (3u << 16) | KIRA_SPV_OP_MEMORY_MODEL, KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+        (3u << 16) | KIRA_SPV_OP_MEMORY_MODEL, KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450
+    };
+    TEST_ASSERT(kira_spv_parse_words(dup_mm, 11u, &mod) == KIRA_SPV_ERR_MALFORMED_INST);
+
+    /* Empty OpEntryPoint name ("\0\0\0\0") must be rejected */
+    uint32_t empty_ep[9] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 10u, 0u,
+        (4u << 16) | KIRA_SPV_OP_ENTRY_POINT,
+        5u,
+        1u,
+        0x00000000u
+    };
+    TEST_ASSERT(kira_spv_parse_words(empty_ep, 9u, &mod) == KIRA_SPV_ERR_MALFORMED_INST);
+
+    /* Malformed OpDecorate operand count (wc == 2 < 3) must be rejected */
+    uint32_t bad_dec[7] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 10u, 0u,
+        (2u << 16) | KIRA_SPV_OP_DECORATE,
+        1u
+    };
+    TEST_ASSERT(kira_spv_parse_words(bad_dec, 7u, &mod) == KIRA_SPV_ERR_MALFORMED_INST);
 
     /* No 4 MiB cap: UINT32_MAX bound is accepted */
     uint32_t huge_bound[5] = {KIRA_SPV_MAGIC, 0x00010500u, 0u, UINT32_MAX, 0u};
@@ -325,6 +377,25 @@ static void test_adversarial_vk_desc(void) {
         }
     }
     TEST_ASSERT(kira_vkdesc_bindless_verify(tbl) == KIRA_VKDESC_OK);
+
+    /* Corrupted free_stack index must be rejected cleanly without OOB write */
+    if (tbl->free_top > 0u) {
+        int32_t saved_idx = tbl->free_stack[tbl->free_top - 1u];
+        kira_vkdesc_bindless_entry_t corrupt_ent = {
+            .type = KIRA_VKDESC_TYPE_UNIFORM_BUFFER,
+            .gpu_resource_id = 999u,
+            .sampler_id = 0u,
+            .flags = 0u
+        };
+        kira_vkdesc_bindless_handle_t bad_h = 0u;
+        tbl->free_stack[tbl->free_top - 1u] = (int32_t)tbl->capacity;
+        TEST_ASSERT(kira_vkdesc_bindless_alloc(tbl, &corrupt_ent, &bad_h) == KIRA_VKDESC_ERR_CORRUPTED);
+        tbl->free_stack[tbl->free_top - 1u] = -1;
+        TEST_ASSERT(kira_vkdesc_bindless_alloc(tbl, &corrupt_ent, &bad_h) == KIRA_VKDESC_ERR_CORRUPTED);
+        tbl->free_stack[tbl->free_top - 1u] = saved_idx;
+        TEST_ASSERT(kira_vkdesc_bindless_verify(tbl) == KIRA_VKDESC_OK);
+    }
+
     kira_vkdesc_bindless_destroy(tbl);
     free(tbl);
     printf("[PASS] test_adversarial_vk_desc\n");

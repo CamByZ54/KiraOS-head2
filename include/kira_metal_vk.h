@@ -1323,6 +1323,13 @@ int kira_metal_render_encoder_draw_primitives(kira_metal_render_encoder_t *enc,
                                               uint32_t vertex_start,
                                               uint32_t vertex_count,
                                               uint32_t instance_count);
+/*
+ * End an MTLRenderCommandEncoder on its owning MTLCommandBuffer.
+ * requires:   enc != NULL, enc->cmd_buf != NULL, !enc->ended.
+ * ensures:    records END_RENDERING packet and clears active_encoder on cmd_buf.
+ * terminates: O(1)
+ * effects:    mutates *enc and *enc->cmd_buf.
+ */
 int kira_metal_render_encoder_end(kira_metal_render_encoder_t *enc);
 
 /*
@@ -1350,6 +1357,13 @@ int kira_metal_compute_encoder_dispatch(kira_metal_compute_encoder_t *enc,
                                         uint32_t tg_x,
                                         uint32_t tg_y,
                                         uint32_t tg_z);
+/*
+ * End an MTLComputeCommandEncoder on its owning MTLCommandBuffer.
+ * requires:   enc != NULL, enc->cmd_buf != NULL, !enc->ended.
+ * ensures:    records END_COMPUTE packet and clears active_encoder on cmd_buf.
+ * terminates: O(1)
+ * effects:    mutates *enc and *enc->cmd_buf.
+ */
 int kira_metal_compute_encoder_end(kira_metal_compute_encoder_t *enc);
 
 /*

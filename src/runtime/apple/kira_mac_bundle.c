@@ -2060,11 +2060,12 @@ static int macho_inspect_slice(const uint8_t *s, uint64_t sz, uint32_t *cpu_out,
 }
 int kira_mac_bundle_select_macho_slice(const uint8_t *buf, size_t buf_len, uint32_t preferred_cputype,
                                        bool require_codesign, kira_mac_macho_slice_t *out) {
+    if (out != NULL) memset(out, 0, sizeof(*out));
     if (buf == NULL || out == NULL || buf_len < 8u) return KIRA_BUNDLE_ERR_INVAL;
-    memset(out, 0, sizeof(*out));
     uint32_t pref = (preferred_cputype == KIRA_MACHO_CPU_X86_64) ? KIRA_MACHO_CPU_X86_64 : KIRA_MACHO_CPU_ARM64;
     uint32_t alt = (pref == KIRA_MACHO_CPU_ARM64) ? KIRA_MACHO_CPU_X86_64 : KIRA_MACHO_CPU_ARM64, magic = be32(buf), scpu = 0u;
     bool has_cs = false, found = false;
+    kira_mac_macho_slice_t best = {0};
     if (magic == KIRA_MACHO_FAT_MAGIC_32 || magic == KIRA_MACHO_FAT_CIGAM_32 ||
         magic == KIRA_MACHO_FAT_MAGIC_64 || magic == KIRA_MACHO_FAT_CIGAM_64) {
         bool be = (magic == KIRA_MACHO_FAT_MAGIC_32 || magic == KIRA_MACHO_FAT_MAGIC_64);
@@ -2087,15 +2088,17 @@ int kira_mac_bundle_select_macho_slice(const uint8_t *buf, size_t buf_len, uint3
             ends[i] = end;
             if (cpu == pref || (!found && cpu == alt)) {
                 if (macho_inspect_slice(buf + off, sz, &scpu, &has_cs) != KIRA_BUNDLE_OK || scpu != cpu) return KIRA_BUNDLE_ERR_FORMAT;
-                *out = (kira_mac_macho_slice_t){ cpu, off, sz, has_cs }; found = true;
+                best = (kira_mac_macho_slice_t){ cpu, off, sz, has_cs }; found = true;
             }
         }
         if (!found) return KIRA_BUNDLE_ERR_FORMAT;
     } else if (macho_inspect_slice(buf, (uint64_t)buf_len, &scpu, &has_cs) == KIRA_BUNDLE_OK &&
                (scpu == KIRA_MACHO_CPU_ARM64 || scpu == KIRA_MACHO_CPU_X86_64)) {
-        *out = (kira_mac_macho_slice_t){ scpu, 0u, (uint64_t)buf_len, has_cs };
+        best = (kira_mac_macho_slice_t){ scpu, 0u, (uint64_t)buf_len, has_cs };
     } else return KIRA_BUNDLE_ERR_FORMAT;
-    return (require_codesign && !out->has_code_signature) ? KIRA_BUNDLE_ERR_FORMAT : KIRA_BUNDLE_OK;
+    if (require_codesign && !best.has_code_signature) return KIRA_BUNDLE_ERR_FORMAT;
+    *out = best;
+    return KIRA_BUNDLE_OK;
 }
 int kira_mac_bundle_loader_selftest(void) {
     const char *bad[4] = { "..", "../bin", "dir/bin", "dir\\bin" };

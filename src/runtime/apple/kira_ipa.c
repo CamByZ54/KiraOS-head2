@@ -703,12 +703,15 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
     out->cd_size = cd_size;
 
     if (!found_payload) {
+        kira_ipa_cd_index_free(cd_index);
         return KIRA_IPA_ERR_NO_PAYLOAD;
     }
     if (!out->has_info_plist) {
+        kira_ipa_cd_index_free(cd_index);
         return KIRA_IPA_ERR_NO_INFO_PLIST;
     }
     if (!out->has_executable) {
+        kira_ipa_cd_index_free(cd_index);
         return KIRA_IPA_ERR_NO_EXECUTABLE;
     }
     return KIRA_IPA_OK;

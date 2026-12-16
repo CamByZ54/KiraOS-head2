@@ -115,47 +115,60 @@ typedef struct {
 } kira_axml_manifest_t;
 
 /*
- * Reads and validates a little-endian 8-byte ResChunk_header at buf + offset.
- * Validates header_size >= 8, size >= header_size, and offset + size <= len.
+ * Contract: kira_axml_read_chunk_header
+ *   requires:   buf != NULL && out_hdr != NULL; offset <= len.
+ *   ensures:    reads 8-byte ResChunk_header, checks header_size >= 8, size >= header_size, offset + size <= len.
+ *   terminates: O(1).
+ *   effects:    writes *out_hdr.
  */
 int kira_axml_read_chunk_header(const uint8_t *buf, size_t len, size_t offset,
                                 kira_axml_chunk_header_t *out_hdr);
 
 /*
- * Parses a RES_STRING_POOL_TYPE (0x0001) chunk into UTF-8 strings, supporting
- * both UTF-8 (KIRA_AXML_UTF8_FLAG) and UTF-16LE (including surrogate pairs).
- * Caller must release *out_pool with kira_axml_string_pool_free().
+ * Contract: kira_axml_parse_string_pool
+ *   requires:   chunk != NULL && out_pool != NULL.
+ *   ensures:    decodes UTF-8 or UTF-16LE RES_STRING_POOL_TYPE into *out_pool; on error frees partial state.
+ *   terminates: O(chunk_len + string_count).
+ *   effects:    allocates heap memory in out_pool->strings; caller must call kira_axml_string_pool_free().
  */
 int kira_axml_parse_string_pool(const uint8_t *chunk, size_t chunk_len,
                                 kira_axml_string_pool_t *out_pool);
 
 /*
- * Frees all heap allocations inside a parsed StringPool and zeroes the struct.
+ * Contract: kira_axml_string_pool_free
+ *   requires:   none (safe if pool == NULL).
+ *   ensures:    frees all allocated strings and zeroes *pool.
+ *   terminates: O(pool->string_count).
+ *   effects:    frees heap memory and zeroes *pool.
  */
 void kira_axml_string_pool_free(kira_axml_string_pool_t *pool);
 
 /*
- * Returns the UTF-8 string at `index`, or NULL if out of range / negative.
+ * Contract: kira_axml_string_pool_get
+ *   requires:   none (returns NULL if pool == NULL or index out of bounds).
+ *   ensures:    returns NUL-terminated UTF-8 string at index or NULL.
+ *   terminates: O(1).
+ *   effects:    none (pure).
  */
 const char *kira_axml_string_pool_get(const kira_axml_string_pool_t *pool,
                                       int32_t index);
 
 /*
- * Parses a complete Android Binary XML (RES_XML_TYPE) AndroidManifest.xml
- * buffer and extracts <manifest>, <uses-sdk>, and up to 32 <uses-permission>
- * elements.
+ * Contract: kira_axml_parse_manifest
+ *   requires:   buf != NULL && out_manifest != NULL.
+ *   ensures:    validates AXML chunks and extracts manifest, uses-sdk, and uses-permission metadata.
+ *   terminates: O(len).
+ *   effects:    allocates/frees temporary string pool; writes *out_manifest.
  */
 int kira_axml_parse_manifest(const uint8_t *buf, size_t len,
                              kira_axml_manifest_t *out_manifest);
 
 /*
- * Builds a spec-compliant synthetic Android Binary XML (AXML) buffer from
- * `spec`, using either a UTF-8 (use_utf8_pool = true) or UTF-16LE
- * (use_utf8_pool = false) RES_STRING_POOL_TYPE chunk.
- *
- * Writes the encoded bytes to out_buf (up to out_cap) and sets *out_len.
- * If out_buf is NULL and out_cap is 0, computes the required size in *out_len
- * and returns KIRA_AXML_ERR_BUF_TOO_SMALL.
+ * Contract: kira_axml_build_synthetic
+ *   requires:   spec != NULL && out_len != NULL; (out_buf != NULL || out_cap == 0).
+ *   ensures:    encodes synthetic AXML into out_buf and sets *out_len, or returns required size on BUF_TOO_SMALL.
+ *   terminates: O(spec->permission_count).
+ *   effects:    writes out_buf (if non-NULL) and *out_len.
  */
 int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
                               bool use_utf8_pool,
@@ -163,13 +176,21 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
                               size_t *out_len);
 
 /*
- * Returns true if `permission` is present in manifest->permissions.
+ * Contract: kira_axml_has_permission
+ *   requires:   none (returns false if manifest == NULL or permission == NULL).
+ *   ensures:    returns true iff permission is listed in manifest->permissions.
+ *   terminates: O(KIRA_AXML_MAX_PERMISSIONS).
+ *   effects:    none (pure).
  */
 bool kira_axml_has_permission(const kira_axml_manifest_t *manifest,
                               const char *permission);
 
 /*
- * Returns a human-readable string for a KIRA_AXML_* status code.
+ * Contract: kira_axml_strerror
+ *   requires:   none.
+ *   ensures:    returns non-NULL static string describing err.
+ *   terminates: O(1).
+ *   effects:    none (pure).
  */
 const char *kira_axml_strerror(int err);
 

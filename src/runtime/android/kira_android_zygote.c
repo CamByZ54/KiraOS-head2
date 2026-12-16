@@ -339,6 +339,9 @@ static bool kira_zygote_seinfo_has_token(const char *seinfo, const char *token) 
     if (seinfo == NULL || token == NULL || seinfo[0] == '\0') {
         return false;
     }
+    if (memchr(seinfo, '\0', KIRA_ZYGOTE_MAX_SEINFO_LEN) == NULL) {
+        return false;
+    }
     size_t tok_len = strlen(token);
     const char *p = seinfo;
     while (*p != '\0') {
@@ -935,6 +938,12 @@ int kira_zygote_plan_sandbox_policy(const kira_zygote_spawn_req_t *req,
         return KIRA_ZYGOTE_ERR_INVAL;
     }
     if (!req->has_uid || !req->has_gid) {
+        return KIRA_ZYGOTE_ERR_INVAL;
+    }
+    if (memchr(req->nice_name, '\0', KIRA_ZYGOTE_MAX_NAME_LEN) == NULL ||
+        memchr(req->package_name, '\0', KIRA_ZYGOTE_MAX_NAME_LEN) == NULL ||
+        memchr(req->seinfo, '\0', KIRA_ZYGOTE_MAX_SEINFO_LEN) == NULL ||
+        memchr(req->app_data_dir, '\0', KIRA_ZYGOTE_MAX_PATH_LEN) == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
     }
     if (!req->is_system_server &&

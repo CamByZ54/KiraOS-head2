@@ -443,6 +443,44 @@ static uint32_t kira_l3_csq_next_gen(uint32_t gen) {
 }
 
 /*
+ * Contract: kira_l3_atomic_inc_sat_u32
+ *   requires:   val != NULL.
+ *   ensures:    atomically increments *val by 1, saturating at UINT32_MAX
+ *               without unsigned wraparound.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates *val.
+ */
+static void kira_l3_atomic_inc_sat_u32(_Atomic uint32_t *val) {
+    uint32_t cur = atomic_load_explicit(val, memory_order_relaxed);
+    while (cur < UINT32_MAX) {
+        if (atomic_compare_exchange_weak_explicit(
+                val, &cur, cur + 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+/*
+ * Contract: kira_l3_atomic_dec_sat_u32
+ *   requires:   val != NULL.
+ *   ensures:    atomically decrements *val by 1, saturating at 0u without
+ *               unsigned underflow/wraparound.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates *val.
+ */
+static void kira_l3_atomic_dec_sat_u32(_Atomic uint32_t *val) {
+    uint32_t cur = atomic_load_explicit(val, memory_order_relaxed);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                val, &cur, cur - 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+/*
  * Contract: kira_l3_ring_init_huge
  *   requires:   ring != NULL; cap_bytes is a power of two >= KIRA_L3_RING_MIN_CAP (4096).
  *               No 4 MiB cap is imposed.
@@ -825,7 +863,7 @@ int kira_l3_ring_csq_insert(kira_l3_ring_t *ring,
                 slot->len = len;
                 slot->sqe_flags = sqe_flags;
                 slot->result = 0;
-                atomic_fetch_add_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+                kira_l3_atomic_inc_sat_u32(&ring->csq_inflight);
                 atomic_store_explicit(
                     &slot->state_gen,
                     kira_l3_csq_pack_sg(new_gen, i, KIRA_L3_REQ_QUEUED),
@@ -864,6 +902,9 @@ int kira_l3_ring_csq_acquire(kira_l3_ring_t *ring, kira_l3_cancel_token_t token)
     }
     uint32_t tok_sgen =
         (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
     kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
     uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
     uint32_t cur_sgen =
@@ -913,6 +954,9 @@ int kira_l3_ring_csq_complete(kira_l3_ring_t *ring,
     }
     uint32_t tok_sgen =
         (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
     kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
     uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
     uint32_t cur_sgen =
@@ -932,7 +976,7 @@ int kira_l3_ring_csq_complete(kira_l3_ring_t *ring,
             &slot->state_gen, &cur_sg, next_sg,
             memory_order_acq_rel, memory_order_acquire)) {
         slot->result = result;
-        atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+        kira_l3_atomic_dec_sat_u32(&ring->csq_inflight);
         return KIRA_UNP_OK;
     }
     uint32_t after_sgen =
@@ -972,6 +1016,9 @@ int kira_l3_ring_csq_cancel(kira_l3_ring_t *ring, kira_l3_cancel_token_t token) 
     }
     uint32_t tok_sgen =
         (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
     kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
     uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
     uint32_t cur_sgen =
@@ -991,8 +1038,8 @@ int kira_l3_ring_csq_cancel(kira_l3_ring_t *ring, kira_l3_cancel_token_t token) 
             &slot->state_gen, &cur_sg, next_sg,
             memory_order_acq_rel, memory_order_acquire)) {
         slot->result = KIRA_L3_ERR_ECANCELED;
-        atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
-        atomic_fetch_add_explicit(&ring->csq_canceled_total, 1u, memory_order_relaxed);
+        kira_l3_atomic_dec_sat_u32(&ring->csq_inflight);
+        kira_l3_atomic_inc_sat_u32(&ring->csq_canceled_total);
         return KIRA_UNP_OK;
     }
     uint32_t after_sgen =
@@ -1036,8 +1083,8 @@ size_t kira_l3_ring_csq_cancel_all(kira_l3_ring_t *ring) {
                     &slot->state_gen, &cur_sg, next_sg,
                     memory_order_acq_rel, memory_order_acquire)) {
                 slot->result = KIRA_L3_ERR_ECANCELED;
-                atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
-                atomic_fetch_add_explicit(&ring->csq_canceled_total, 1u, memory_order_relaxed);
+                kira_l3_atomic_dec_sat_u32(&ring->csq_inflight);
+                kira_l3_atomic_inc_sat_u32(&ring->csq_canceled_total);
                 canceled++;
             }
         }
@@ -1068,6 +1115,9 @@ kira_l3_req_state_t kira_l3_ring_csq_state(const kira_l3_ring_t *ring,
     }
     uint32_t tok_sgen =
         (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_L3_REQ_EMPTY;
+    }
     uint64_t cur_sg =
         atomic_load_explicit(&ring->csq_slots[idx].state_gen, memory_order_acquire);
     uint32_t cur_sgen =
@@ -1084,7 +1134,7 @@ kira_l3_req_state_t kira_l3_ring_csq_state(const kira_l3_ring_t *ring,
 
 /*
  * Contract: kira_unp_selftest
- *   requires:   true (self-contained; allocates only small stack structs < 1 KiB).
+ *   requires:   true (self-contained; stack usage < 16 KiB, well below 64 KiB).
  *   ensures:    verifies initialization, EPOLL fallback, SQPOLL prohibition,
  *               IOSQE_ASYNC+pbuf prohibition, SINGLE_ISSUER|DEFER_TASKRUN
  *               enforcement, SEND_ZC 4096-byte threshold, Landlock ABI v1..v8

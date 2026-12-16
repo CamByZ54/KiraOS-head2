@@ -270,10 +270,68 @@ static void test_synthetic_elf64(void) {
     assert(kira_elfdyn_parse_buf(img, sizeof(img), &bad) == KIRA_ELFDYN_ERR_MAGIC);
 }
 
+static uint64_t xorshift64_next(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void test_adversarial_replay(void) {
+    uint8_t base[1024];
+    memset(base, 0, sizeof(base));
+    base[0] = 0x7fu; base[1] = 'E'; base[2] = 'L'; base[3] = 'F';
+    base[4] = 2u; base[5] = 1u; base[6] = 1u;
+    put_u16_le(base + 16, KIRA_ELFDYN_ET_DYN);
+    put_u16_le(base + 18, 62u);
+    put_u32_le(base + 20, 1u);
+    put_u64_le(base + 32, 64u);
+    put_u16_le(base + 52, 64u);
+    put_u16_le(base + 54, 56u);
+    put_u16_le(base + 56, 2u);
+
+    /* PT_LOAD + PT_DYNAMIC */
+    put_u32_le(base + 64, KIRA_ELFDYN_PT_LOAD);
+    put_u32_le(base + 64 + 4, KIRA_ELFDYN_PF_R);
+    put_u64_le(base + 64 + 32, 1024u);
+    put_u64_le(base + 64 + 40, 1024u);
+
+    put_u32_le(base + 120, KIRA_ELFDYN_PT_DYNAMIC);
+    put_u64_le(base + 120 + 8, 256u);
+    put_u64_le(base + 120 + 32, 64u);
+
+    write_dyn(base + 256, KIRA_ELFDYN_DT_STRTAB, 512u);
+    write_dyn(base + 272, KIRA_ELFDYN_DT_STRSZ, 64u);
+    write_dyn(base + 288, KIRA_ELFDYN_DT_NEEDED, 1u);
+    memcpy(base + 512, "\0libc.so.6\0", 11u);
+
+    uint64_t rng = 0xD15EA5E123456789ULL;
+    uint8_t mut[1024];
+    kira_elfdyn_info_t out;
+    for (int i = 0; i < 256; i++) {
+        memcpy(mut, base, sizeof(mut));
+        size_t flips = 1u + (size_t)(xorshift64_next(&rng) % 8u);
+        for (size_t f = 0; f < flips; f++) {
+            size_t idx = (size_t)(xorshift64_next(&rng) % sizeof(mut));
+            mut[idx] ^= (uint8_t)(xorshift64_next(&rng) & 0xFFu);
+        }
+        size_t trunc_len = (size_t)(xorshift64_next(&rng) % (sizeof(mut) + 1u));
+        int rc = kira_elfdyn_parse_buf(mut, trunc_len, &out);
+        assert(rc == KIRA_ELFDYN_OK || rc < 0);
+        if (rc == KIRA_ELFDYN_OK) {
+            assert(out.needed_count <= KIRA_ELFDYN_MAX_NEEDED);
+            assert(out.load_seg_count <= KIRA_ELFDYN_MAX_LOAD_SEGS);
+        }
+    }
+}
+
 int main(void) {
     test_live_self_exe();
     test_synthetic_elf64();
+    test_adversarial_replay();
 
-    printf("PASS: test_elf_dyn (live /proc/self/exe, synthetic ELF64 PT_DYNAMIC/DT_NEEDED/DT_RUNPATH/RELRO/PIE/NX, overflow & unterminated strtab rejection)\n");
+    printf("PASS: test_elf_dyn (live /proc/self/exe, synthetic ELF64 PT_DYNAMIC/DT_NEEDED/DT_RUNPATH/RELRO/PIE/NX, overflow & unterminated strtab rejection, 256 replayable fuzz cases)\n");
     return 0;
 }

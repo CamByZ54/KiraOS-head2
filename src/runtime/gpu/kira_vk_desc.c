@@ -775,6 +775,10 @@ kira_vkdesc_status_t kira_vkdesc_bindless_alloc(
     }
 
     uint16_t idx = table->free_stack[--table->free_top];
+    if ((uint32_t)idx >= table->capacity) {
+        table->free_top++;
+        return KIRA_VKDESC_ERR_CORRUPTED;
+    }
     kira_vkdesc_bindless_slot_t *slot = &table->slots[idx];
 
     slot->entry = *entry;

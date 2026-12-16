@@ -505,7 +505,8 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
         if (spec.mode == KIRA_ARGBUF_MODE_DESCRIPTOR_BUFFER) {
             if (!align_up_u64(res_cursor, profile->offset_alignment, &res_cursor) ||
                 !align_up_u64(smp_cursor, profile->offset_alignment, &smp_cursor)) {
-                return KIRA_ARGBUF_ERR_OVERFLOW;
+                rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                goto fail;
             }
             out_layout->stage_table.resource_byte_offset[s] = res_cursor;
             out_layout->stage_table.sampler_byte_offset[s]  = smp_cursor;
@@ -536,7 +537,8 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
             }
 
             if (mul_u64_overflow((uint64_t)dbytes, (uint64_t)e->array_count, &span_bytes)) {
-                return KIRA_ARGBUF_ERR_OVERFLOW;
+                rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                goto fail;
             }
 
             slot = &out_layout->slots[out_idx++];
@@ -558,17 +560,19 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
                     (spec.mode == KIRA_ARGBUF_MODE_DESCRIPTOR_BUFFER) ? span_bytes : 0ULL,
                     total_smp_slots, e->array_count);
                 if (rc != KIRA_ARGBUF_OK) {
-                    return rc;
+                    goto fail;
                 }
                 if (add_u32_overflow(total_smp_slots, e->array_count, &next_slots)) {
-                    return KIRA_ARGBUF_ERR_OVERFLOW;
+                    rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                    goto fail;
                 }
                 total_smp_slots = next_slots;
                 out_layout->stage_table.sampler_slot_count[s] += e->array_count;
 
                 if (spec.mode == KIRA_ARGBUF_MODE_DESCRIPTOR_BUFFER) {
                     if (add_u64_overflow(smp_cursor, span_bytes, &next_cursor)) {
-                        return KIRA_ARGBUF_ERR_OVERFLOW;
+                        rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                        goto fail;
                     }
                     slot->heap_byte_offset = smp_cursor;
                     smp_cursor = next_cursor;
@@ -581,17 +585,19 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
                     (spec.mode == KIRA_ARGBUF_MODE_DESCRIPTOR_BUFFER) ? span_bytes : 0ULL,
                     total_res_slots, e->array_count);
                 if (rc != KIRA_ARGBUF_OK) {
-                    return rc;
+                    goto fail;
                 }
                 if (add_u32_overflow(total_res_slots, e->array_count, &next_slots)) {
-                    return KIRA_ARGBUF_ERR_OVERFLOW;
+                    rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                    goto fail;
                 }
                 total_res_slots = next_slots;
                 out_layout->stage_table.resource_slot_count[s] += e->array_count;
 
                 if (spec.mode == KIRA_ARGBUF_MODE_DESCRIPTOR_BUFFER) {
                     if (add_u64_overflow(res_cursor, span_bytes, &next_cursor)) {
-                        return KIRA_ARGBUF_ERR_OVERFLOW;
+                        rc = KIRA_ARGBUF_ERR_OVERFLOW;
+                        goto fail;
                     }
                     slot->heap_byte_offset = res_cursor;
                     res_cursor = next_cursor;
@@ -610,21 +616,25 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
 
         if (res_cursor > 0ULL &&
             !align_up_u64(res_cursor, profile->offset_alignment, &final_res_bytes)) {
-            return KIRA_ARGBUF_ERR_OVERFLOW;
+            rc = KIRA_ARGBUF_ERR_OVERFLOW;
+            goto fail;
         }
         if (smp_cursor > 0ULL &&
             !align_up_u64(smp_cursor, profile->offset_alignment, &final_smp_bytes)) {
-            return KIRA_ARGBUF_ERR_OVERFLOW;
+            rc = KIRA_ARGBUF_ERR_OVERFLOW;
+            goto fail;
         }
         if (final_res_bytes > profile->max_resource_heap_bytes ||
             final_smp_bytes > profile->max_sampler_heap_bytes) {
-            return KIRA_ARGBUF_ERR_BOUNDS;
+            rc = KIRA_ARGBUF_ERR_BOUNDS;
+            goto fail;
         }
         if ((resource_heap_base_va != 0ULL &&
              add_u64_overflow(resource_heap_base_va, final_res_bytes, &va_end)) ||
             (sampler_heap_base_va != 0ULL &&
              add_u64_overflow(sampler_heap_base_va, final_smp_bytes, &va_end))) {
-            return KIRA_ARGBUF_ERR_OVERFLOW;
+            rc = KIRA_ARGBUF_ERR_OVERFLOW;
+            goto fail;
         }
         out_layout->resource_heap_bytes = final_res_bytes;
         out_layout->sampler_heap_bytes  = final_smp_bytes;
@@ -634,6 +644,10 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
     out_layout->total_resource_slots = total_res_slots;
     out_layout->total_sampler_slots  = total_smp_slots;
     return KIRA_ARGBUF_OK;
+
+fail:
+    memset(out_layout, 0, sizeof(*out_layout));
+    return rc;
 }
 
 int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,

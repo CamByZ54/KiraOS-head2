@@ -153,26 +153,44 @@ typedef struct {
  * Intent Lifecycle, Parsing, Formatting & Extra Accessors
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_intent_init
+ *   requires:   intent != NULL (no-op if NULL).
+ *   ensures:    zeroes *intent.
+ *   terminates: O(1).
+ *   effects:    writes *intent.
+ */
 void kira_intent_init(kira_intent_t *intent);
 
 /*
- * Parses an Android `intent:` URI of the form:
- *   intent://host[:port]/path[?query]#Intent;scheme=...;action=...;package=...;
- *          component=...;category=...;type=...;launchFlags=...;S.k=v;i.k=n;
- *          l.k=n;B.k=true;end
- * Percent-encoded sequences (%XX) in URI components and string extras are decoded.
- * If `action=` is omitted, defaults to "android.intent.action.VIEW".
+ * Contract: kira_intent_parse_uri
+ *   requires:   uri != NULL && out_intent != NULL.
+ *   ensures:    parses Android intent: URI, decodes percent-escapes, rejects control bytes/NULs,
+ *               defaults action to VIEW if omitted.
+ *   terminates: O(strlen(uri)).
+ *   effects:    writes *out_intent.
  */
 kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_intent);
 
 /*
- * Formats a kira_intent_t back into a canonical Android `intent:` URI.
+ * Contract: kira_intent_format_uri
+ *   requires:   intent != NULL && out_buf != NULL && buf_size > 0.
+ *   ensures:    formats *intent as canonical intent: URI into out_buf without truncation.
+ *   terminates: O(intent->category_count + intent->extra_count).
+ *   effects:    writes out_buf[0..buf_size-1].
  */
 kira_intent_err_t kira_intent_format_uri(
     const kira_intent_t *intent,
     char *out_buf,
     size_t buf_size);
 
+/*
+ * Contract: Intent category and extra mutators/accessors
+ *   requires:   intent != NULL, key/category != NULL (and out_val != NULL for getters).
+ *   ensures:    appends or queries categories/typed extras within fixed array bounds.
+ *   terminates: O(KIRA_INTENT_MAX_CATEGORIES + KIRA_INTENT_MAX_EXTRAS).
+ *   effects:    mutators update *intent; getters are pure / write *out_val.
+ */
 kira_intent_err_t kira_intent_add_category(kira_intent_t *intent, const char *category);
 bool kira_intent_has_category(const kira_intent_t *intent, const char *category);
 
@@ -217,6 +235,15 @@ kira_intent_err_t kira_intent_get_bool_extra(
  * Activity Intent-Filter Registry, Matcher & Cross-OS Dispatcher
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: Registry & filter builders (registry_init, filter_init, add_action,
+ *           add_category, add_scheme, add_host, add_mime_type, register_filter,
+ *           unregister_filter)
+ *   requires:   non-NULL pointers and valid non-empty names within fixed limits.
+ *   ensures:    initializes or updates registry/filter entries deterministically.
+ *   terminates: O(KIRA_INTENT_MAX_FILTERS).
+ *   effects:    mutates *reg or *filter.
+ */
 void kira_intent_registry_init(kira_intent_registry_t *reg);
 void kira_intent_filter_init(
     kira_intent_filter_t *filter,
@@ -240,25 +267,27 @@ kira_intent_err_t kira_intent_unregister_filter(
     const char *handler_name);
 
 /*
- * Matches a filter MIME pattern (exact e.g. "text/plain", subtype wildcard
- * e.g. image/any, or full wildcard any/any) against an incoming MIME type
- * (case-insensitive, stripping optional ";charset=..." parameters).
+ * Contract: kira_intent_mime_matches
+ *   requires:   filter_mime != NULL && intent_mime != NULL (returns false otherwise).
+ *   ensures:    case-insensitive MIME match supporting wildcards and stripping ";charset=...".
+ *   terminates: O(strlen(filter_mime) + strlen(intent_mime)).
+ *   effects:    none (pure).
  */
 bool kira_intent_mime_matches(const char *filter_mime, const char *intent_mime);
 
 /*
- * Resolves the highest-priority matching handler for `intent` across registered
- * native KiraOS and Waydroid Android activity filters.
+ * Contract: kira_intent_resolve / resolve_all / dispatch
+ *   requires:   reg != NULL && intent != NULL; out_res / out_list / out_count non-NULL as required.
+ *   ensures:    matches filters by action/category/data/MIME, ranks by priority & specificity,
+ *               and invokes dispatch_cb if non-NULL.
+ *   terminates: O(reg->count^2).
+ *   effects:    writes *out_res / out_list / *out_count; dispatch may invoke registered callback.
  */
 kira_intent_err_t kira_intent_resolve(
     const kira_intent_registry_t *reg,
     const kira_intent_t *intent,
     kira_intent_resolution_t *out_res);
 
-/*
- * Resolves all matching handlers sorted by priority descending, then
- * specificity descending, then registration order.
- */
 kira_intent_err_t kira_intent_resolve_all(
     const kira_intent_registry_t *reg,
     const kira_intent_t *intent,
@@ -266,18 +295,17 @@ kira_intent_err_t kira_intent_resolve_all(
     size_t max_results,
     size_t *out_count);
 
-/*
- * Resolves the highest-priority handler and invokes its dispatch_cb if non-NULL.
- * Returns KIRA_INTENT_OK (or the callback's return code if non-zero) on match,
- * or KIRA_INTENT_ERR_NO_MATCH if no handler matches.
- */
 int kira_intent_dispatch(
     const kira_intent_registry_t *reg,
     const kira_intent_t *intent,
     kira_intent_resolution_t *out_res);
 
 /*
- * Registers a baseline set of KiraOS native and Waydroid Android handlers.
+ * Contract: kira_intent_register_defaults / err_str / target_os_str
+ *   requires:   reg != NULL for register_defaults; none for string helpers.
+ *   ensures:    populates baseline KiraOS/Waydroid handlers or returns static description string.
+ *   terminates: O(1).
+ *   effects:    register_defaults mutates *reg; string helpers are pure.
  */
 kira_intent_err_t kira_intent_register_defaults(kira_intent_registry_t *reg);
 

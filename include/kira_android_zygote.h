@@ -242,17 +242,39 @@ typedef struct {
 
 /* ---- Zygote newline-delimited command parser ---- */
 
+/*
+ * Contract: kira_zygote_parse_spawn_args
+ *   requires:   raw_cmd != NULL && out_req != NULL; raw_len > 0.
+ *   ensures:    parses newline-delimited Zygote args into *out_req, rejecting NUL bytes,
+ *               overflows, and privileged UID/GIDs (< 10000 unless system_server).
+ *   terminates: O(raw_len).
+ *   effects:    writes *out_req.
+ */
 int kira_zygote_parse_spawn_args(const char *raw_cmd,
                                  size_t raw_len,
                                  kira_zygote_spawn_req_t *out_req);
 
 /* ---- Multi-user Android UID allocator & utilities ---- */
 
+/*
+ * Contract: kira_zygote_uid_alloc_init / alloc / reserve / free
+ *   requires:   alloc != NULL; user_id <= KIRA_ZYGOTE_MAX_USER_ID; out_uid != NULL for alloc.
+ *   ensures:    manages per-user app UID bitmap [10000..19999] without overflow or double-alloc.
+ *   terminates: O(KIRA_ZYGOTE_UID_BITMAP_WORDS).
+ *   effects:    mutates *alloc (and *out_uid for alloc).
+ */
 int  kira_zygote_uid_alloc_init(kira_zygote_uid_allocator_t *alloc, uint32_t user_id);
 int  kira_zygote_uid_alloc(kira_zygote_uid_allocator_t *alloc, uint32_t *out_uid);
 int  kira_zygote_uid_reserve(kira_zygote_uid_allocator_t *alloc, uint32_t uid);
 int  kira_zygote_uid_free(kira_zygote_uid_allocator_t *alloc, uint32_t uid);
 
+/*
+ * Contract: kira_zygote_uid_compose / decompose / validate_untrusted / format_uid_name
+ *   requires:   non-NULL output pointers; buf_size > 0 for format_uid_name.
+ *   ensures:    composes/decomposes multi-user Android UIDs and formats u<user>_a<app> safely.
+ *   terminates: O(1).
+ *   effects:    writes output pointers / buf; validate_untrusted is pure.
+ */
 int  kira_zygote_uid_compose(uint32_t user_id, uint32_t app_id, uint32_t *out_uid);
 int  kira_zygote_uid_decompose(uint32_t uid,
                                uint32_t *out_user_id,
@@ -263,6 +285,14 @@ int  kira_zygote_format_uid_name(uint32_t uid, char *buf, size_t buf_size);
 
 /* ---- Linux capability drop & sandbox planner ---- */
 
+/*
+ * Contract: kira_zygote_plan_sandbox_policy / plan_sandbox / plan_verify_unprivileged
+ *   requires:   req != NULL && out_plan != NULL (plan != NULL for verify).
+ *   ensures:    validates NUL-termination and path safety on req, drops forbidden capabilities
+ *               (CAP_SYS_ADMIN, CAP_NET_RAW, CAP_DAC_OVERRIDE) for regular apps, writes *out_plan.
+ *   terminates: O(KIRA_ZYGOTE_MAX_GROUPS + KIRA_ZYGOTE_MAX_PATH_LEN).
+ *   effects:    writes *out_plan; verify_unprivileged is pure.
+ */
 int  kira_zygote_plan_sandbox_policy(const kira_zygote_spawn_req_t *req,
                                      bool allow_priv_app,
                                      kira_zygote_sandbox_plan_t *out_plan);

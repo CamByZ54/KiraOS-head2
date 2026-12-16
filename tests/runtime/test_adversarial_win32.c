@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include "kira_dxvk.h"
 #include "kira_gamemode.h"
@@ -176,6 +177,59 @@ static void test_pe_adversarial(void) {
     crafted.sections[1].virtual_size = 0x80000000U;
     crafted.sections[1].characteristics = KIRA_PE_SCN_MEM_EXECUTE | KIRA_PE_SCN_MEM_READ;
     assert(kira_pe_build_map_plan(&crafted, 4096U, &plan) == KIRA_PE_ERR_SECTIONS);
+
+    /* kira_pe_apply_map_plan virt_size overflow & W^X rejection */
+    {
+        _Alignas(4096) uint8_t dummy_arena[4096];
+        kira_pe_map_plan_t bad_plan;
+        memset(&bad_plan, 0, sizeof(bad_plan));
+        bad_plan.image_base = 0x140000000ULL;
+        bad_plan.image_size = 4096U;
+        bad_plan.page_size = 4096U;
+        bad_plan.wx_enforced = true;
+        bad_plan.region_count = 1U;
+        bad_plan.regions[0].va_start = 0x140000100ULL;
+        bad_plan.regions[0].rva_start = 0x100U;
+        bad_plan.regions[0].virt_size = UINT32_MAX;
+        bad_plan.regions[0].init_prot = PROT_READ;
+        bad_plan.regions[0].final_prot = PROT_READ;
+        assert(kira_pe_apply_map_plan(&bad_plan, dummy_arena, sizeof(dummy_arena), false) == KIRA_PE_ERR_SECTIONS);
+
+        /* Range wraparound with SIZE_MAX must also fail closed */
+        assert(kira_pe_apply_map_plan(&bad_plan, dummy_arena, SIZE_MAX, false) != KIRA_PE_OK);
+
+        bad_plan.regions[0].rva_start = 0U;
+        bad_plan.regions[0].virt_size = 4096U;
+        bad_plan.regions[0].final_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+        assert(kira_pe_apply_map_plan(&bad_plan, dummy_arena, sizeof(dummy_arena), false) == KIRA_PE_ERR_WX_VIOLATION);
+    }
+
+    /* Crafted malformed PE data directory edge cases */
+    {
+        /* Export directory RVA out of bounds */
+        memcpy(bad, valid, sizeof(bad));
+        wr_u32_le(bad, 0x98 + 112 + 0, 0x7FFF0000U);
+        wr_u32_le(bad, 0x98 + 112 + 4, 40U);
+        (void)kira_pe_parse(bad, sizeof(bad), &info);
+
+        /* Import directory RVA out of bounds */
+        memcpy(bad, valid, sizeof(bad));
+        wr_u32_le(bad, 0x98 + 112 + 8, 0x7FFF0000U);
+        wr_u32_le(bad, 0x98 + 112 + 12, 20U);
+        (void)kira_pe_parse(bad, sizeof(bad), &info);
+
+        /* Security directory (file offset + size) out of bounds */
+        memcpy(bad, valid, sizeof(bad));
+        wr_u32_le(bad, 0x98 + 112 + 32, 0x7FFF0000U);
+        wr_u32_le(bad, 0x98 + 112 + 36, 0x1000U);
+        (void)kira_pe_parse(bad, sizeof(bad), &info);
+
+        /* BaseReloc directory RVA out of bounds */
+        memcpy(bad, valid, sizeof(bad));
+        wr_u32_le(bad, 0x98 + 112 + 40, 0x7FFF0000U);
+        wr_u32_le(bad, 0x98 + 112 + 44, 16U);
+        (void)kira_pe_parse(bad, sizeof(bad), &info);
+    }
 
     /* kira_pe_build_map_plan image_base + virtual_address uint64 overflow */
     memset(&crafted, 0, sizeof(crafted));
@@ -469,6 +523,12 @@ static void test_steam_gaming_gamemode_adversarial(void) {
     assert(kira_gamemode_validate_shader_cache("../gm", 4U) != 0);
     assert(kira_gamemode_validate_shader_cache("/tmp/gm/../../etc", 4U) != 0);
     assert(kira_gamemode_validate_shader_cache("/tmp/gm$HOME", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm;rm", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm|cat", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm&id", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm$HOME", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm`id`", 4U) != 0);
+    assert(kira_gamemode_validate_shader_cache("/var/cache/gm\\evil", 4U) != 0);
 }
 
 int main(void) {

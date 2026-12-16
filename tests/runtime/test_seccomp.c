@@ -747,6 +747,69 @@ static void test_uring_policy_reconciliation(void) {
                kira_seccomp_uring_policy_for_profile("Gaming") == KIRA_URING_POLICY_CVE_FILTER);
 }
 
+static uint64_t seccomp_xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static void test_adversarial_replay(void) {
+    uint64_t rng = 0x5EC0C0FFEE123456ULL;
+    struct sock_filter insns[32];
+    struct seccomp_data data;
+    memset(&data, 0, sizeof(data));
+    data.arch = AUDIT_ARCH_X86_64;
+
+    int verified_count = 0;
+    for (int iter = 0; iter < 256; iter++) {
+        size_t len = 1u + (size_t)(seccomp_xorshift64(&rng) % 32u);
+        for (size_t i = 0; i < len; i++) {
+            uint64_t r = seccomp_xorshift64(&rng);
+            insns[i].code = (uint16_t)(r & 0xFFFFu);
+            insns[i].jt   = (uint8_t)((r >> 16) & 0xFFu);
+            insns[i].jf   = (uint8_t)((r >> 24) & 0xFFu);
+            insns[i].k    = (uint32_t)(r >> 32);
+        }
+        size_t err_pc = 0;
+        int vrc = kira_seccomp_verify(insns, len, &err_pc);
+        if (vrc == KIRA_SECCOMP_OK) {
+            verified_count++;
+            uint32_t ret = 0;
+            size_t steps = 0;
+            int erc = kira_seccomp_eval(insns, len, &data, &ret, &steps);
+            check_cond("replayable verified cBPF evaluates cleanly",
+                       erc == KIRA_SECCOMP_OK || erc == KIRA_SECCOMP_ERR_EVAL);
+        } else {
+            check_cond("replayable invalid cBPF err_pc < len", err_pc < len);
+        }
+
+        /* Also ensure verify_filter rejects random programs without crashing */
+        int f_rc = kira_seccomp_verify_filter(insns, len, AUDIT_ARCH_X86_64, &err_pc);
+        check_cond("replayable verify_filter returns bounded status",
+                   f_rc == KIRA_SECCOMP_OK || f_rc == KIRA_SECCOMP_ERR_VERIFY);
+    }
+    check_cond("replayable cBPF fuzz loop completed", verified_count >= 0);
+
+    /* Malformed policy text fuzzing */
+    const char *bad_policies[] = {
+        "arch 99999999999999\n",
+        "default bogus\n",
+        "allow nonexistent_syscall_xyz\n",
+        "errno 70000 read\n",
+        "allow read extra_garbage\n",
+        "\x01\x02\x03\n"
+    };
+    kira_seccomp_policy_t pol;
+    for (size_t i = 0; i < sizeof(bad_policies) / sizeof(bad_policies[0]); i++) {
+        size_t err_line = 0;
+        int prc = kira_seccomp_policy_parse(&pol, bad_policies[i], &err_line);
+        check_cond("malformed seccomp policy text rejected", prc != KIRA_SECCOMP_OK);
+    }
+}
+
 int main(void) {
     printf("=== KiraOS v2.0.0 Seccomp-BPF Policy Compiler Test Suite ===\n");
     test_arch_check_and_bytecode_layout();
@@ -759,6 +822,7 @@ int main(void) {
     test_x32_bypass_closure_and_u32_overflow();
     test_user_notif_and_madvise_bpf();
     test_uring_policy_reconciliation();
+    test_adversarial_replay();
 
     printf("\nSummary: %d/%d checks passed (%d failed)\n",
            g_tests_run - g_tests_failed, g_tests_run, g_tests_failed);

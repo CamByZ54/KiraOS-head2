@@ -188,7 +188,14 @@ typedef struct {
     size_t            layer_count;
 } kira_ll_domain_t;
 
-/* ABI helpers */
+/* ABI helpers
+ *
+ * Contract:
+ *   requires:   Any uint32_t abi_version.
+ *   ensures:    Returns cumulative Landlock FS/NET/SCOPE access bitmask for abi_version (0 if < 1).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no memory mutations or I/O.
+ */
 uint64_t kira_ll_abi_fs_mask(uint32_t abi_version);
 uint64_t kira_ll_abi_net_mask(uint32_t abi_version);
 uint64_t kira_ll_abi_scope_mask(uint32_t abi_version);
@@ -200,6 +207,12 @@ uint64_t kira_ll_abi_scope_mask(uint32_t abi_version);
  *   - Returns KIRA_LL_DEGRADED_NET (> 0) when require_landlock == false &&
  *     handled_net != 0ULL && abi >= 1 && abi < 4 (graceful degradation with status).
  *   - Returns KIRA_LL_OK (0) when abi >= 4, or when handled_net == 0ULL && abi >= 1.
+ *
+ * Contract:
+ *   requires:   rs/out_plan NULL-checked for _check_ruleset_abi/_prepare_enforcement.
+ *   ensures:    Enforces strict ABI >= 4 for network rules when require_landlock is true.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    _check_abi_strict/_check_ruleset_abi are pure; _prepare_enforcement writes *out_plan.
  */
 int kira_landlock_check_abi_strict(int abi, uint64_t handled_net, bool require_landlock);
 int kira_ll_check_ruleset_abi(const kira_ll_ruleset_t *rs,
@@ -210,10 +223,24 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
                                 bool require_landlock,
                                 kira_ll_abi_plan_t *out_plan);
 
-/* Path normalization (rejects relative paths and '..' traversal segments) */
+/* Path normalization (rejects relative paths and '..' traversal segments)
+ *
+ * Contract:
+ *   requires:   raw_path/out_buf NULL-checked; out_cap >= 2.
+ *   ensures:    Normalizes canonical absolute path without '..' or control bytes into out_buf.
+ *   terminates: Always terminates in O(strlen(raw_path)) time.
+ *   effects:    Mutates out_buf and optional *out_len.
+ */
 int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, size_t *out_len);
 
-/* Core ruleset lifecycle & rule registration */
+/* Core ruleset lifecycle & rule registration
+ *
+ * Contract:
+ *   requires:   rs/path NULL-checked.
+ *   ensures:    Initializes rulesets and appends validated path/net rules within capacity.
+ *   terminates: Always terminates in O(1) + O(strlen(path)) time.
+ *   effects:    Mutates *rs.
+ */
 kira_ll_ruleset_t kira_ll_ruleset_init(uint32_t abi_version);
 int kira_ll_ruleset_init_at(kira_ll_ruleset_t *rs, uint32_t abi_version);
 int kira_ll_hugepage_init_selftest(void);
@@ -226,7 +253,14 @@ int kira_ll_ruleset_set_scope(kira_ll_ruleset_t *rs, uint64_t scope_mask);
 int kira_ll_add_path_rule(kira_ll_ruleset_t *rs, const char *path, uint64_t rights);
 int kira_ll_add_net_rule(kira_ll_ruleset_t *rs, uint16_t port, uint64_t rights);
 
-/* Core policy evaluation */
+/* Core policy evaluation
+ *
+ * Contract:
+ *   requires:   rs/target_path NULL-checked.
+ *   ensures:    Evaluates longest-prefix path or port rule against handled masks (fail-closed).
+ *   terminates: Always terminates in O(path_rule_count * strlen(target_path) + net_rule_count).
+ *   effects:    Pure read-only evaluation.
+ */
 kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
                                       const char *target_path,
                                       uint64_t req_rights);
@@ -234,7 +268,14 @@ kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
                                      uint16_t port,
                                      uint64_t req_rights);
 
-/* Stacked domain evaluation (Landlock monotonic layering) */
+/* Stacked domain evaluation (Landlock monotonic layering)
+ *
+ * Contract:
+ *   requires:   dom/rs/target_path NULL-checked.
+ *   ensures:    Enforces monotonic intersection across stacked rulesets (all layers must allow).
+ *   terminates: Always terminates bounded by KIRA_LL_MAX_DOMAIN_LAYERS.
+ *   effects:    _init/_push_ruleset mutate *dom; _check_* are pure.
+ */
 void kira_ll_domain_init(kira_ll_domain_t *dom);
 int  kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *rs);
 kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
@@ -278,12 +319,26 @@ bool              kira_ll_domain_arena_valid(const kira_ll_domain_arena_t *arena
 kira_ll_domain_t *kira_ll_domain_arena_get(kira_ll_domain_arena_t *arena);
 int               kira_ll_domain_arena_reset(kira_ll_domain_arena_t *arena);
 
-/* Declarative text policy compiler */
+/* Declarative text policy compiler
+ *
+ * Contract:
+ *   requires:   policy_text/out_rs NULL-checked; out_error_line == NULL || writable.
+ *   ensures:    Parses directives/rules into *out_rs atomically; sets *out_error_line on error.
+ *   terminates: Always terminates in O(strlen(policy_text)) time.
+ *   effects:    Mutates *out_rs and optional *out_error_line; no I/O.
+ */
 int kira_ll_compile_policy(const char *policy_text,
                            kira_ll_ruleset_t *out_rs,
                            size_t *out_error_line);
 
-/* Human-readable rights formatting */
+/* Human-readable rights formatting
+ *
+ * Contract:
+ *   requires:   buf NULL-checked; buf[0..buf_cap-1] writable.
+ *   ensures:    Formats NUL-terminated pipe-delimited rights string into buf on KIRA_LL_OK.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates buf[0..buf_cap-1].
+ */
 int kira_ll_format_fs_rights(uint64_t rights, char *buf, size_t buf_cap);
 int kira_ll_format_net_rights(uint64_t rights, char *buf, size_t buf_cap);
 
@@ -294,6 +349,13 @@ typedef struct {
     uint8_t  allow_bind;
 } kira_ll_tcp_rule_t;
 
+/*
+ * Contract:
+ *   requires:   rules == NULL || rules[0..count-1] readable; handled_access_net_out NULL-checked.
+ *   ensures:    Validates port != 0 and non-zero flags; enforces ABI >= 4 for TCP scoping.
+ *   terminates: Always terminates in O(count) time.
+ *   effects:    _validate_tcp_rules/_supports_tcp_scoping are pure; _build writes *handled_access_net_out.
+ */
 int kira_ll_validate_tcp_rules(const kira_ll_tcp_rule_t *rules, size_t count);
 int kira_ll_supports_tcp_scoping(int detected_abi_version);
 int kira_ll_build_capsule_tcp_policy(const kira_ll_tcp_rule_t *rules,
@@ -301,11 +363,26 @@ int kira_ll_build_capsule_tcp_policy(const kira_ll_tcp_rule_t *rules,
                                      int detected_abi_version,
                                      uint64_t *handled_access_net_out);
 
-/* Landlock ABI v6 IPC scope flags & portal root guard */
+/* Landlock ABI v6 IPC scope flags & portal root guard
+ *
+ * Contract:
+ *   requires:   root_dir == NULL || NUL-terminated.
+ *   ensures:    v6_ipc_scope_flags returns 0 if abi < 6 else SCOPE_MASK; validate_portal_root
+ *               enforces canonical directory without '..' or symlink traversal.
+ *   terminates: Always terminates in O(strlen(root_dir)) time.
+ *   effects:    v6_ipc_scope_flags is pure; validate_portal_root performs read-only stat/open.
+ */
 uint64_t kira_landlock_v6_ipc_scope_flags(int abi_version);
 int      kira_landlock_validate_portal_root(const char *root_dir, int writable);
 
-/* Landlock ABI v7-v9 delta */
+/* Landlock ABI v7-v9 delta
+ *
+ * Contract:
+ *   requires:   rs/path NULL-checked.
+ *   ensures:    select_restrict_flags masks audit flags by ABI; add_path_rule_ex validates rule_flags.
+ *   terminates: Always terminates in O(strlen(path)) time.
+ *   effects:    add_path_rule_ex mutates *rs.
+ */
 uint32_t kira_ll_select_restrict_flags(uint32_t effective_abi, bool debug_audit);
 int      kira_ll_add_path_rule_ex(kira_ll_ruleset_t *rs,
                                   const char *path,
@@ -329,7 +406,14 @@ struct kira_landlock_net_port_attr {
     uint64_t port;
 };
 
-/* Kira-LanGate: ABI v4+ TCP loopback pin & SSRF guard */
+/* Kira-LanGate: ABI v4+ TCP loopback pin & SSRF guard
+ *
+ * Contract:
+ *   requires:   ruleset_fd >= 0; host == NULL || NUL-terminated.
+ *   ensures:    Pins loopback TCP port on ruleset_fd; ssrf_is_loopback_callback rejects non-loopback.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    pin_loopback_tcp invokes landlock_add_rule; ssrf_is_loopback_callback is pure.
+ */
 int  kira_landlock_pin_loopback_tcp(int ruleset_fd,
                                     uint16_t port,
                                     bool allow_bind,
@@ -339,7 +423,14 @@ bool kira_landlock_ssrf_is_loopback_callback(const char *host,
                                              uint16_t allowed_ai_port);
 int  kira_landlock_w31_selftest(void);
 
-/* Deep ABI v1..v9 ruleset validation (header, masks, paths, ports, flags) */
+/* Deep ABI v1..v9 ruleset validation (header, masks, paths, ports, flags)
+ *
+ * Contract:
+ *   requires:   rs == NULL || readable.
+ *   ensures:    Returns KIRA_LL_OK iff ABI, masks, path/net rules, and flags are valid.
+ *   terminates: Always terminates in O(path_rule_count + net_rule_count) time.
+ *   effects:    Pure read-only validation.
+ */
 int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs);
 
 /* 0-float INT8 Landlock LSM policy risk scorer */
@@ -371,6 +462,13 @@ typedef struct {
     uint16_t             net_priv_bind_count;
 } kira_ll_risk_report_t;
 
+/*
+ * Contract:
+ *   requires:   rs/dom/out_report NULL-checked.
+ *   ensures:    Computes 0-float INT8 risk score in [0, 100] (fail-closed 100 on invalid/NULL).
+ *   terminates: Always terminates bounded by rule counts and domain layers.
+ *   effects:    Writes *out_report on _score_*; no I/O.
+ */
 int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
                                kira_ll_risk_report_t *out_report);
 int kira_ll_score_domain_risk(const kira_ll_domain_t *dom,
@@ -382,6 +480,14 @@ int kira_ll_risk_selftest(void);
 #define KIRA_LL_RULE_PATH_BENEATH        1U
 #define KIRA_LL_RULE_NET_PORT            2U
 
+/*
+ * Contract:
+ *   requires:   raw_path/out_fd/out_buf/rs/dom NULL-checked as appropriate.
+ *   ensures:    open_confined_path/canonicalize_confined_path walk segments with O_NOFOLLOW;
+ *               enforce_* validates ABI/rulesets and calls landlock_restrict_self().
+ *   terminates: Always terminates bounded by path length and rule counts.
+ *   effects:    Opens/closes O_PATH fds; enforce_* restricts calling thread/process on Linux.
+ */
 int kira_ll_probe_kernel_abi(void);
 int kira_ll_open_confined_path(const char *raw_path,
                                bool allow_symlink_leaf,

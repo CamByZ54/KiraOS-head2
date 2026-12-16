@@ -250,15 +250,31 @@ static bool art16_is_safe_zip_name(const uint8_t *name, size_t name_len) {
     if (name[0] == (uint8_t)'/' || name[0] == (uint8_t)'\\') {
         return false;
     }
+    if (name_len >= 2U &&
+        (((name[0] >= (uint8_t)'A' && name[0] <= (uint8_t)'Z') ||
+          (name[0] >= (uint8_t)'a' && name[0] <= (uint8_t)'z')) &&
+         name[1] == (uint8_t)':')) {
+        return false;
+    }
     for (size_t i = 0U; i < name_len; ++i) {
         uint8_t c = name[i];
         if (c == 0U || c == (uint8_t)'\\' || c < 0x20U || c == 0x7FU) {
             return false;
         }
-        if (c == (uint8_t)'.' && i + 1U < name_len && name[i + 1U] == (uint8_t)'.') {
-            bool prev_sep = (i == 0U || name[i - 1U] == (uint8_t)'/');
-            bool next_sep = (i + 2U == name_len || name[i + 2U] == (uint8_t)'/');
-            if (prev_sep && next_sep) {
+        if (c == (uint8_t)'/' && i + 1U < name_len && name[i + 1U] == (uint8_t)'/') {
+            return false;
+        }
+        if (c == (uint8_t)'.') {
+            if (i + 1U < name_len && name[i + 1U] == (uint8_t)'.') {
+                bool prev_sep = (i == 0U || name[i - 1U] == (uint8_t)'/');
+                bool next_sep = (i + 2U == name_len || name[i + 2U] == (uint8_t)'/');
+                if (prev_sep && next_sep) {
+                    return false;
+                }
+            }
+            bool seg_start = (i == 0U || name[i - 1U] == (uint8_t)'/');
+            bool seg_end = (i + 1U == name_len || name[i + 1U] == (uint8_t)'/');
+            if (seg_start && seg_end) {
                 return false;
             }
         }

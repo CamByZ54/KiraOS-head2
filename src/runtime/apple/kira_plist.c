@@ -4411,6 +4411,9 @@ static int ser_xml_write_node(const kira_plist_doc_t *doc, uint32_t idx, uint32_
             if (isnan(n->u.rval) || isinf(n->u.rval)) {
                 return KIRA_PLIST_ERR_FORMAT;
             }
+            if (n->u.rval < -64000000000.0 || n->u.rval > 260000000000.0) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
             /* Convert CF absolute time (2001-01-01) to Unix epoch seconds */
             int64_t cf_sec = (int64_t)n->u.rval;
             if ((double)cf_sec > n->u.rval) cf_sec--;

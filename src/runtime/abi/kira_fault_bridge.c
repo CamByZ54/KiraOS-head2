@@ -19,6 +19,10 @@
     (KIRA_FB_CTX_FLAG_SEHOP | KIRA_FB_CTX_FLAG_SHADOW_STACK)
 #define KIRA_FB_VALID_STEP_FLAGS \
     (KIRA_FB_STEP_FLAG_END_OF_CHAIN)
+#define KIRA_FB_VALID_FAULT_FLAGS \
+    (KIRA_FB_FAULT_FLAG_MEMORY | KIRA_FB_FAULT_FLAG_INSTRUCTION | \
+     KIRA_FB_FAULT_FLAG_ARITHMETIC | KIRA_FB_FAULT_FLAG_FATAL | \
+     KIRA_FB_FAULT_FLAG_SYSCALL | KIRA_FB_FAULT_FLAG_CONTINUABLE)
 
 /* Android ARM64 MTE and Apple ARM64e PAC si_code sub-selectors */
 #define KIRA_FB_SEGV_MTEAERR 8
@@ -245,6 +249,9 @@ static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
 
     /* 64-bit seqlock writer begin (odd sequence) */
     seq = atomic_load_explicit(seqlock, memory_order_relaxed);
+    if ((seq & 1ULL) != 0ULL) {
+        return KIRA_FB_ERR_CONTENDED;
+    }
     atomic_store_explicit(seqlock, seq + 1ULL, memory_order_release);
     atomic_thread_fence(memory_order_release);
 
@@ -277,6 +284,9 @@ static kira_fb_err_t kira_fb_table_seal(kira_fb_atomic_u64_t *seqlock, uint32_t 
     }
 
     seq = atomic_load_explicit(seqlock, memory_order_relaxed);
+    if ((seq & 1ULL) != 0ULL) {
+        return KIRA_FB_ERR_CONTENDED;
+    }
     atomic_store_explicit(seqlock, seq + 1ULL, memory_order_release);
     atomic_thread_fence(memory_order_release);
 
@@ -334,7 +344,9 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
             uint32_t mid = lo + ((hi - lo) / 2u);
             uint64_t start = entries[mid].text_start;
             uint64_t end = entries[mid].text_end;
-            if (start == 0ULL || start >= end) {
+            if (start == 0ULL || start >= end ||
+                (mid > 0u && (entries[mid - 1u].text_start >= start ||
+                              entries[mid - 1u].text_end > start))) {
                 malformed = true;
                 break;
             }
@@ -708,7 +720,8 @@ kira_fb_err_t kira_fb_prepare_user_dispatch(const kira_fb_user_dispatch_req_t *r
     }
 
     if (req->fault_rec != NULL) {
-        if (req->fault_rec->posix_sig <= 0) {
+        if (req->fault_rec->posix_sig <= 0 ||
+            (req->fault_rec->fault_flags & ~KIRA_FB_VALID_FAULT_FLAGS) != 0u) {
             return KIRA_FB_ERR_INVALID;
         }
         if ((req->fault_rec->fault_flags & KIRA_FB_FAULT_FLAG_FATAL) != 0u ||
@@ -873,7 +886,9 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
     }
     if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u ||
         (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u ||
-        ctx->current_pc == 0ULL) {
+        ctx->current_pc == 0ULL ||
+        ctx->sehop_verified > 1u ||
+        ctx->pc_history_count > KIRA_FB_PC_HISTORY_LEN) {
         return KIRA_FB_ERR_INVALID;
     }
 
@@ -1045,7 +1060,9 @@ int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
 
     if ((step->step_flags & ~KIRA_FB_VALID_STEP_FLAGS) != 0u ||
         (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u ||
-        ctx->current_pc == 0ULL) {
+        ctx->current_pc == 0ULL ||
+        ctx->sehop_verified > 1u ||
+        ctx->pc_history_count > KIRA_FB_PC_HISTORY_LEN) {
         score += 64;
     }
     if (ctx->nested_faults > KIRA_FB_MAX_NESTED_FAULTS) {
@@ -1205,6 +1222,9 @@ static kira_fb_err_t kira_fb_veh_ring_register(kira_fb_veh_ring_t *ring,
     }
 
     uint64_t seq = atomic_load_explicit(&ring->seqlock, memory_order_relaxed);
+    if ((seq & 1ULL) != 0ULL) {
+        return KIRA_FB_ERR_CONTENDED;
+    }
     atomic_store_explicit(&ring->seqlock, seq + 1ULL, memory_order_release);
     atomic_thread_fence(memory_order_release);
 

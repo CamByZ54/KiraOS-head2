@@ -833,6 +833,10 @@ int kira_shader_cache_put(kira_shader_cache_t *cache,
         } else {
             cache->total_blob_bytes = 0u;
         }
+        if (normalized.blob_size > UINT64_MAX - cache->total_blob_bytes) {
+            cache->total_blob_bytes += old_size;
+            return -2;
+        }
         cache->total_blob_bytes += normalized.blob_size;
 
         normalized.hit_count = (entry->hit_count > 0u) ? entry->hit_count : old_hits;
@@ -858,6 +862,10 @@ int kira_shader_cache_put(kira_shader_cache_t *cache,
         if (!evict_lru_tail(cache, -1)) {
             return -2;
         }
+    }
+
+    if (normalized.blob_size > UINT64_MAX - cache->total_blob_bytes) {
+        return -2;
     }
 
     int32_t idx = alloc_node(cache);

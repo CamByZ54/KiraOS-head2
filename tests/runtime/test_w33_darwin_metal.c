@@ -418,11 +418,48 @@ static void test_deterministic_fuzz_loop(void) {
     CHECK(true, "fuzz: 1024 deterministic mutated vectors survived across all parsers");
 }
 
+static void test_metal_hardening_adversarial(void) {
+    /* 1. Metal4 cache path traversal & control character rejection */
+    uint32_t dummy_spv[5] = { KIRA_METAL4_SPIRV_MAGIC, 0x00010500U, 0U, 4U, 0U };
+    uint32_t out_spv[8];
+    size_t out_words = 0U;
+    CHECK(kira_metal4_cache_store("/tmp/../etc", 1ULL, dummy_spv, 5U) != KIRA_METAL_OK,
+          "adv: metal4 cache store rejects '..' path traversal");
+    CHECK(kira_metal4_cache_load("/tmp/\x01" "bad", 1ULL, out_spv, 8U, &out_words) != KIRA_METAL_OK,
+          "adv: metal4 cache load rejects control chars in cache_dir");
+
+    /* 2. SPIR-V wc=0 rejection and report zeroing */
+    uint32_t bad_spv[6] = { KIRA_METAL4_SPIRV_MAGIC, 0x00010500U, 0U, 10U, 0U, 0U };
+    kira_metal_ir_validation_report_t ir_rep;
+    memset(&ir_rep, 0x55, sizeof(ir_rep));
+    CHECK(kira_metal_ir_validate_air_and_spirv(NULL, 0U, bad_spv, 6U, NULL, &ir_rep) == KIRA_METAL_ERR_BAD_IR &&
+          !ir_rep.spirv_header_valid && !ir_rep.descriptors_valid && ir_rep.id_bound == 0U,
+          "adv: SPIR-V wc=0 fails and zeroes *out_report");
+
+    /* 3. MSL out-of-range binding & embedded NUL rejection + report zeroing */
+    const char msl_bad_buf[] = "kernel void k(device int *p [[buffer(99)]]) {}";
+    kira_metal_msl_report_t msl_rep;
+    memset(&msl_rep, 0x55, sizeof(msl_rep));
+    CHECK(kira_metal_msl_validate_and_score(msl_bad_buf, sizeof(msl_bad_buf) - 1U, &msl_rep) == KIRA_METAL_ERR_BAD_BINDING &&
+          !msl_rep.valid && !msl_rep.has_kernel_entry && msl_rep.alu_cost_score == 0U,
+          "adv: MSL [[buffer(99)]] fails and zeroes *out_report");
+
+    const char msl_nul[24] = "kernel void\0k() {}";
+    CHECK(kira_metal_msl_validate_and_score(msl_nul, 18U, &msl_rep) == KIRA_METAL_ERR_BAD_IR,
+          "adv: MSL embedded NUL rejected");
+
+    /* 4. Encoder end NULL checks */
+    CHECK(kira_metal_render_encoder_end(NULL) == KIRA_METAL_ERR_ARGS &&
+          kira_metal_compute_encoder_end(NULL) == KIRA_METAL_ERR_ARGS,
+          "adv: render/compute encoder_end(NULL) return ERR_ARGS");
+}
+
 int main(void) {
     test_darwin_abi_positive();
     test_darwin_abi_adversarial();
     test_metal_vk_positive();
     test_metal_vk_adversarial();
+    test_metal_hardening_adversarial();
     test_deterministic_fuzz_loop();
 
     printf("\n=== Wave 33 Team 3B Summary: %d passed, %d failed ===\n", g_pass, g_fail);

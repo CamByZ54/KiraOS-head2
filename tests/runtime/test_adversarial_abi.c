@@ -63,6 +63,11 @@ static int test_abins_path_and_name_adversarial(void) {
     const char *bad_names[] = {
         NULL,
         "",
+        ".",
+        "..",
+        "/etc/passwd",
+        "libfoo.so/",
+        "sub//libfoo.so",
         "../evil.so",
         "sub/../evil.so",
         "bad\\name.so",
@@ -259,12 +264,26 @@ static int test_fb_malformed_and_fuzz(void) {
     ASSERT_TRUE(kira_fb_arena_view_register(&view, &bad_e) == KIRA_FB_ERR_INVALID);
     view.count = 1u;
 
-    /* Odd seqlock contention must fail-closed with KIRA_FB_ERR_CONTENDED */
+    /* Odd seqlock contention must fail-closed on lookup, register, and seal */
+    kira_fb_unwind_entry_t e_contend = bad_e;
+    e_contend.text_start = 0x140000ULL;
+    e_contend.text_end = 0x150000ULL;
     atomic_store_explicit(&view.seqlock, 1ULL, memory_order_relaxed);
     ASSERT_TRUE(kira_fb_arena_view_lookup(&view, 0x100100ULL, &out_e) == KIRA_FB_ERR_CONTENDED);
+    ASSERT_TRUE(kira_fb_arena_view_register(&view, &e_contend) == KIRA_FB_ERR_CONTENDED);
+    ASSERT_TRUE(kira_fb_arena_view_seal(&view) == KIRA_FB_ERR_CONTENDED);
     atomic_store_explicit(&view.seqlock, 2ULL, memory_order_relaxed);
 
-    /* Dispatch probe overflow / underflow / malformed fault_rec */
+    /* Unsorted/overlapping corrupted external table must fail-closed */
+    kira_fb_unwind_entry_t e2 = bad_e;
+    e2.text_start = 0x120000ULL;
+    e2.text_end = 0x130000ULL;
+    ASSERT_TRUE(kira_fb_arena_view_register(&view, &e2) == KIRA_FB_OK);
+    entries[1].text_start = 0x105000ULL; /* overlaps entries[0] [0x100000, 0x110000) */
+    ASSERT_TRUE(kira_fb_arena_view_lookup(&view, 0x106000ULL, &out_e) == KIRA_FB_ERR_INVALID);
+    entries[1].text_start = 0x120000ULL;
+
+    /* Dispatch probe overflow / underflow / invalid sp_align / malformed fault_rec */
     memset(&dreq, 0, sizeof(dreq));
     dreq.stack_low_limit = 0x600000ULL;
     dreq.stack_high_limit = 0x620000ULL;
@@ -276,6 +295,12 @@ static int test_fb_malformed_and_fuzz(void) {
     ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_INVALID);
 
     dreq.frame_size = 128u;
+    dreq.sp_align = 24u; /* non-power-of-two */
+    ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_INVALID);
+    dreq.sp_align = 8192u; /* > 4096 */
+    ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_INVALID);
+    dreq.sp_align = 16u;
+
     dreq.user_sp = 0x600040ULL; /* underflows stack_low_limit */
     ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_STACK_BOUNDS);
 
@@ -285,9 +310,26 @@ static int test_fb_malformed_and_fuzz(void) {
     dreq.fault_rec = &rec;
     ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_INVALID);
 
-    /* Uninitialized unwind context must fail-closed */
+    rec.posix_sig = KIRA_FB_SIG_SYS;
+    rec.fault_flags = 0x8000u; /* unknown fault_flags bits */
+    ASSERT_TRUE(kira_fb_prepare_user_dispatch(&dreq, &dplan) == KIRA_FB_ERR_INVALID);
+
+    /* Uninitialized or corrupted unwind context must fail-closed */
     memset(&ctx, 0, sizeof(ctx));
     memset(&step, 0, sizeof(step));
+    ASSERT_TRUE(kira_fb_step_unwind_view(&view, &ctx, &step, &out_e) == KIRA_FB_ERR_INVALID);
+    ASSERT_TRUE(kira_fb_score_unwind_anomaly_i8(&ctx, &step) >= 64);
+
+    ASSERT_TRUE(kira_fb_unwind_ctx_init(&ctx, 0x700000ULL, 0x720000ULL,
+                                        0x100100ULL, 0x700100ULL, 0u,
+                                        KIRA_FB_CTX_FLAG_NONE) == KIRA_FB_OK);
+    step.next_pc = 0x120100ULL;
+    step.next_sp = 0x700140ULL;
+    ctx.sehop_verified = 2u;
+    ASSERT_TRUE(kira_fb_step_unwind_view(&view, &ctx, &step, &out_e) == KIRA_FB_ERR_INVALID);
+    ASSERT_TRUE(kira_fb_score_unwind_anomaly_i8(&ctx, &step) >= 64);
+    ctx.sehop_verified = 0u;
+    ctx.pc_history_count = KIRA_FB_PC_HISTORY_LEN + 1u;
     ASSERT_TRUE(kira_fb_step_unwind_view(&view, &ctx, &step, &out_e) == KIRA_FB_ERR_INVALID);
     ASSERT_TRUE(kira_fb_score_unwind_anomaly_i8(&ctx, &step) >= 64);
 

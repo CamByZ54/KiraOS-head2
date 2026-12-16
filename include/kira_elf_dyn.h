@@ -187,12 +187,26 @@ typedef struct {
 /*
  * Parse an ELF64 little-endian binary from an in-memory buffer.
  * Returns KIRA_ELFDYN_OK (0) on success, or a negative KIRA_ELFDYN_ERR_* code.
+ *
+ * Contract:
+ *   requires:   buf == NULL || buf[0..len-1] is readable; out == NULL || *out is writable.
+ *   ensures:    Zeroes *out when non-NULL; returns KIRA_ELFDYN_OK iff ELF64 header,
+ *               phdrs, PT_DYNAMIC, and DT_STRTAB strings are in bounds without overflow.
+ *   terminates: Always terminates in O(e_phnum + dynamic_entry_count + needed_count) time.
+ *   effects:    Mutates *out only; no heap allocation or I/O.
  */
 int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *out);
 
 /*
  * Read an ELF64 little-endian binary from disk (e.g. "/proc/self/exe") and parse it.
  * Returns KIRA_ELFDYN_OK (0) on success, or a negative KIRA_ELFDYN_ERR_* code.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; out == NULL || *out is writable.
+ *   ensures:    Verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
+ *               returns KIRA_ELFDYN_OK and populates *out on success, else KIRA_ELFDYN_ERR_*.
+ *   terminates: Always terminates bounded by KIRA_ELFDYN_MAX_FILE_BYTES.
+ *   effects:    Opens/reads/closes path, may mmap/allocate temporary buffer, writes *out.
  */
 int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out);
 
@@ -200,6 +214,13 @@ int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out);
  * Translate a virtual address to a file offset using recorded PT_LOAD segments.
  * If out_avail is non-NULL, stores remaining file-backed bytes in the matching segment.
  * Returns true if a matching PT_LOAD segment was found, false otherwise.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable; out_offset/out_avail writable when non-NULL.
+ *   ensures:    Returns true and sets *out_offset (and *out_avail) iff vaddr falls in
+ *               a PT_LOAD [p_vaddr, p_vaddr + p_filesz) without p_offset + delta overflow.
+ *   terminates: Always terminates in O(load_seg_count) time (<= KIRA_ELFDYN_MAX_LOAD_SEGS).
+ *   effects:    Writes *out_offset and optional *out_avail on match; no I/O.
  */
 bool kira_elfdyn_vaddr_to_offset(const kira_elfdyn_info_t *info,
                                  uint64_t vaddr,
@@ -208,16 +229,34 @@ bool kira_elfdyn_vaddr_to_offset(const kira_elfdyn_info_t *info,
 
 /*
  * Check whether a specific DT_NEEDED library name is present in the parsed info.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable; lib_name == NULL || NUL-terminated.
+ *   ensures:    Returns true iff info != NULL, lib_name != NULL, and lib_name is in needed[].
+ *   terminates: Always terminates in O(needed_count) time (<= KIRA_ELFDYN_MAX_NEEDED).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
 bool kira_elfdyn_has_needed(const kira_elfdyn_info_t *info, const char *lib_name);
 
 /*
  * Compute RELRO hardening level (NONE, PARTIAL, FULL) from security summary.
+ *
+ * Contract:
+ *   requires:   info == NULL || *info is readable.
+ *   ensures:    Returns NONE if !info or !has_relro, FULL if has_bind_now, else PARTIAL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
 kira_elfdyn_relro_t kira_elfdyn_relro_level(const kira_elfdyn_info_t *info);
 
 /*
  * Human-readable diagnostic helpers.
+ *
+ * Contract:
+ *   requires:   Any err / e_type / e_machine value.
+ *   ensures:    Returns a non-NULL static NUL-terminated string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no memory mutations or I/O.
  */
 const char *kira_elfdyn_strerror(int err);
 const char *kira_elfdyn_etype_name(uint16_t e_type);

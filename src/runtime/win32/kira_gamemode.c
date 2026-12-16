@@ -1572,7 +1572,9 @@ int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb) {
     size_t len = 0u;
     for (const char *p = dir; *p != '\0'; ++p) {
         unsigned char ch = (unsigned char)*p;
-        if (ch < 0x20u || ch == 0x7Fu) {
+        if (ch < 0x20u || ch == 0x7Fu ||
+            ch == ';' || ch == '|' || ch == '&' ||
+            ch == '$' || ch == '`' || ch == '\\') {
             return KIRA_GM_ERR_INVALID;
         }
         len++;
