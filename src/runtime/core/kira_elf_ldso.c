@@ -1745,6 +1745,10 @@ int kira_ldso_apply_relr(uint8_t *image_buf,
         return KIRA_LDSO_ERR_ARGS;
     }
 
+    if (relrsz > 0U && image_size >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_advise_region(image_buf, image_size);
+    }
+
     kira_ldso_relr_apply_ctx_t actx = {
         .image_buf = image_buf,
         .image_size = image_size,

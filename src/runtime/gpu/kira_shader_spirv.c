@@ -1506,15 +1506,21 @@ int kira_shader_spirv_layer3_selftest(void) {
         return -1;
     }
 
+    kira_spv_module_t *mod = (kira_spv_module_t *)calloc(1u, sizeof(*mod));
+    if (mod == NULL) {
+        return -1;
+    }
+
     /* 1. Verify full uint32_t bound (no 4 MiB cap) */
     uint32_t big_bound[5] = {
         KIRA_SPV_MAGIC, 0x00010600u, 0u, 0x80000001u, 0u
     };
-    kira_spv_module_t mod;
-    if (kira_spv_parse_words(big_bound, 5u, &mod) != KIRA_SPV_OK) {
+    if (kira_spv_parse_words(big_bound, 5u, mod) != KIRA_SPV_OK) {
+        free(mod);
         return -2;
     }
-    if (mod.header.bound != 0x80000001u) {
+    if (mod->header.bound != 0x80000001u) {
+        free(mod);
         return -3;
     }
 
@@ -1555,16 +1561,18 @@ int kira_shader_spirv_layer3_selftest(void) {
     ext_mod[n++] = 3u;
 
     kira_spv_test_visitor_ctx_t vctx = { 0u, 0u, 0u };
-    if (kira_spv_parse_words_ex(ext_mod, n, spv_test_visitor_cb, &vctx, &mod) != KIRA_SPV_OK) {
+    if (kira_spv_parse_words_ex(ext_mod, n, spv_test_visitor_cb, &vctx, mod) != KIRA_SPV_OK) {
+        free(mod);
         return -4;
     }
-    if (!mod.has_memory_model ||
-        mod.addressing_model != KIRA_SPV_ADDR_LOGICAL ||
-        mod.memory_model != KIRA_SPV_MEM_GLSL450 ||
-        mod.extension_count != 1u ||
-        mod.spec_constant_count != 1u ||
-        mod.execution_mode_id_count != 1u ||
+    if (!mod->has_memory_model ||
+        mod->addressing_model != KIRA_SPV_ADDR_LOGICAL ||
+        mod->memory_model != KIRA_SPV_MEM_GLSL450 ||
+        mod->extension_count != 1u ||
+        mod->spec_constant_count != 1u ||
+        mod->execution_mode_id_count != 1u ||
         vctx.visited_extensions != 1u) {
+        free(mod);
         return -5;
     }
 
@@ -1573,7 +1581,8 @@ int kira_shader_spirv_layer3_selftest(void) {
         KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), 99u, 0u
     };
-    if (kira_spv_parse_words(bad_mm, 8u, &mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+    if (kira_spv_parse_words(bad_mm, 8u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+        free(mod);
         return -6;
     }
 
@@ -1583,54 +1592,60 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450
     };
-    if (kira_spv_parse_words(dup_mm, 11u, &mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+    if (kira_spv_parse_words(dup_mm, 11u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+        free(mod);
         return -15;
     }
     uint32_t bad_em[9] = {
         KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
         kira_spv_make_inst_word(4u, KIRA_SPV_OP_ENTRY_POINT), 99999u, 1u, 0x00000061u
     };
-    if (kira_spv_parse_words(bad_em, 9u, &mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+    if (kira_spv_parse_words(bad_em, 9u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+        free(mod);
         return -16;
     }
     uint32_t bad_pad[8] = {
         KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_STRING), 1u, 0x11000061u /* "a\0\0\x11" */
     };
-    if (kira_spv_parse_words(bad_pad, 8u, &mod) != KIRA_SPV_ERR_MALFORMED_STRING) {
+    if (kira_spv_parse_words(bad_pad, 8u, mod) != KIRA_SPV_ERR_MALFORMED_STRING) {
+        free(mod);
         return -17;
     }
 
     /* 3. Verify >256 decorations do NOT overflow and stream via kira_spv_parse_fd() */
-    kira_huge_buf_t huge_spv = { 0 };
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &huge_spv) ||
-        !kira_huge_truss_buf_valid(&huge_spv, KIRA_HUGEPAGE_SIZE)) {
-        kira_huge_free(&huge_spv);
+    const size_t wbuf_words = 4096u; /* 16 KiB: sufficient for 300 decorations (4820 B) */
+    uint32_t *wbuf = (uint32_t *)malloc(wbuf_words * sizeof(uint32_t));
+    if (wbuf == NULL) {
+        free(mod);
         return -7;
     }
-    uint32_t *wbuf = (uint32_t *)huge_spv.ptr;
     kira_spv_builder_t b;
-    if (kira_spv_builder_init(&b, wbuf, KIRA_HUGEPAGE_SIZE / sizeof(uint32_t), 1u, 5u, 0u) != KIRA_SPV_OK) {
-        kira_huge_free(&huge_spv);
+    if (kira_spv_builder_init(&b, wbuf, wbuf_words, 1u, 5u, 0u) != KIRA_SPV_OK) {
+        free(wbuf);
+        free(mod);
         return -8;
     }
     uint32_t target_id = kira_spv_builder_alloc_id(&b);
     for (uint32_t i = 0u; i < 300u; ++i) {
         if (kira_spv_builder_emit_decorate(
                 &b, target_id, KIRA_SPV_DEC_LOCATION, true, i) != KIRA_SPV_OK) {
-            kira_huge_free(&huge_spv);
+            free(wbuf);
+            free(mod);
             return -9;
         }
     }
     size_t wc_total = 0u;
     if (kira_spv_builder_finalize(&b, &wc_total) != KIRA_SPV_OK) {
-        kira_huge_free(&huge_spv);
+        free(wbuf);
+        free(mod);
         return -10;
     }
 
     int pfd[2];
     if (pipe(pfd) != 0) {
-        kira_huge_free(&huge_spv);
+        free(wbuf);
+        free(mod);
         return -11;
     }
     const uint8_t *pbytes = (const uint8_t *)wbuf;
@@ -1644,25 +1659,27 @@ int kira_shader_spirv_layer3_selftest(void) {
             }
             close(pfd[0]);
             close(pfd[1]);
-            kira_huge_free(&huge_spv);
+            free(wbuf);
+            free(mod);
             return -12;
         }
         poff += (size_t)wr;
         pleft -= (size_t)wr;
     }
     close(pfd[1]);
+    free(wbuf);
 
     memset(&vctx, 0, sizeof(vctx));
-    kira_spv_status_t fdst = kira_spv_parse_fd(pfd[0], spv_test_visitor_cb, &vctx, &mod);
+    kira_spv_status_t fdst = kira_spv_parse_fd(pfd[0], spv_test_visitor_cb, &vctx, mod);
     close(pfd[0]);
-    kira_huge_free(&huge_spv);
 
     if (fdst != KIRA_SPV_OK ||
-        mod.total_decoration_count != 300u ||
-        mod.decoration_count != KIRA_SPV_MAX_DECORATIONS ||
-        mod.overflow_decoration_count != (300u - KIRA_SPV_MAX_DECORATIONS) ||
-        mod.location_decoration_count != 300u ||
+        mod->total_decoration_count != 300u ||
+        mod->decoration_count != KIRA_SPV_MAX_DECORATIONS ||
+        mod->overflow_decoration_count != (300u - KIRA_SPV_MAX_DECORATIONS) ||
+        mod->location_decoration_count != 300u ||
         vctx.visited_decorates != 300u) {
+        free(mod);
         return -13;
     }
 
@@ -1674,9 +1691,11 @@ int kira_shader_spirv_layer3_selftest(void) {
         !kira_spv_id_valid(1u, KIRA_SPV_MAX_BOUND) ||
         kira_spv_id_valid(KIRA_SPV_MAX_BOUND, KIRA_SPV_MAX_BOUND) ||
         kira_spv_module_anomaly_i8(NULL) != 127 ||
-        kira_spv_module_anomaly_i8(&mod) >= 64) {
+        kira_spv_module_anomaly_i8(mod) >= 64) {
+        free(mod);
         return -14;
     }
 
+    free(mod);
     return 0;
 }

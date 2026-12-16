@@ -389,6 +389,19 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
         return KIRA_DEX_ERR_TRUNCATED;
     }
 
+#if defined(__unix__) || defined(__APPLE__)
+    void *mapped = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped != MAP_FAILED) {
+        close(fd);
+        if (len >= KIRA_HUGEPAGE_SIZE) {
+            (void)kira_huge_advise_region(mapped, len);
+        }
+        int rc = kira_dex_parse((const uint8_t *)mapped, len, out);
+        (void)munmap(mapped, len);
+        return rc;
+    }
+#endif
+
     kira_huge_buf_t huge_buf;
     if (!kira_huge_alloc(len, false, &huge_buf) ||
         !kira_huge_truss_buf_valid(&huge_buf, len)) {

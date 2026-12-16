@@ -104,34 +104,35 @@ static void test_fixture_parsing_counts_and_table(void) {
     assert(write_fixture(tcp_path, tcp_data) == 0);
     assert(write_fixture(udp_path, udp_data) == 0);
 
-    kira_sockmon_snapshot_t snap;
-    assert(kira_sockmon_collect_from(tcp_path, udp_path, &snap) == 0);
+    kira_sockmon_snapshot_t *snap = calloc(1, sizeof(*snap));
+    assert(snap != NULL);
+    assert(kira_sockmon_collect_from(tcp_path, udp_path, snap) == 0);
 
-    assert(snap.count == 7);
-    assert(snap.total_found == 7);
-    assert(snap.tcp_count == 4);
-    assert(snap.udp_count == 3);
-    assert(snap.tcp_listen_count == 2);
-    assert(snap.udp_listen_count == 2);
-    assert(snap.tcp_established_count == 1);
-    assert(snap.tcp_time_wait_count == 1);
+    assert(snap->count == 7);
+    assert(snap->total_found == 7);
+    assert(snap->tcp_count == 4);
+    assert(snap->udp_count == 3);
+    assert(snap->tcp_listen_count == 2);
+    assert(snap->udp_listen_count == 2);
+    assert(snap->tcp_established_count == 1);
+    assert(snap->tcp_time_wait_count == 1);
 
-    assert(kira_sockmon_count_listening(&snap, KIRA_SOCK_PROTO_TCP) == 2);
-    assert(kira_sockmon_count_listening(&snap, KIRA_SOCK_PROTO_UDP) == 2);
-    assert(kira_sockmon_count_listening(&snap, KIRA_SOCK_PROTO_ALL) == 4);
-    assert(kira_sockmon_count_state(&snap, KIRA_SOCK_PROTO_TCP, KIRA_SOCK_STATE_ESTABLISHED) == 1);
-    assert(kira_sockmon_count_state(&snap, KIRA_SOCK_PROTO_ALL, KIRA_SOCK_STATE_ESTABLISHED) == 2);
-    assert(kira_sockmon_count_state(&snap, KIRA_SOCK_PROTO_TCP, KIRA_SOCK_STATE_TIME_WAIT) == 1);
+    assert(kira_sockmon_count_listening(snap, KIRA_SOCK_PROTO_TCP) == 2);
+    assert(kira_sockmon_count_listening(snap, KIRA_SOCK_PROTO_UDP) == 2);
+    assert(kira_sockmon_count_listening(snap, KIRA_SOCK_PROTO_ALL) == 4);
+    assert(kira_sockmon_count_state(snap, KIRA_SOCK_PROTO_TCP, KIRA_SOCK_STATE_ESTABLISHED) == 1);
+    assert(kira_sockmon_count_state(snap, KIRA_SOCK_PROTO_ALL, KIRA_SOCK_STATE_ESTABLISHED) == 2);
+    assert(kira_sockmon_count_state(snap, KIRA_SOCK_PROTO_TCP, KIRA_SOCK_STATE_TIME_WAIT) == 1);
 
     /* Verify port lookup & decoded fields */
-    const kira_sock_entry_t *http = kira_sockmon_find_port(&snap, KIRA_SOCK_PROTO_TCP, 80);
+    const kira_sock_entry_t *http = kira_sockmon_find_port(snap, KIRA_SOCK_PROTO_TCP, 80);
     assert(http != NULL);
     assert(strcmp(http->local_ip, "0.0.0.0") == 0);
     assert(http->state == KIRA_SOCK_STATE_LISTEN);
     assert(http->inode == 10001);
     assert(kira_sockmon_is_listening(http));
 
-    const kira_sock_entry_t *estab = kira_sockmon_find_port(&snap, KIRA_SOCK_PROTO_TCP, 50000);
+    const kira_sock_entry_t *estab = kira_sockmon_find_port(snap, KIRA_SOCK_PROTO_TCP, 50000);
     assert(estab != NULL);
     assert(strcmp(estab->local_ip, "192.168.1.1") == 0);
     assert(strcmp(estab->remote_ip, "8.8.8.8") == 0);
@@ -141,22 +142,22 @@ static void test_fixture_parsing_counts_and_table(void) {
     assert(estab->uid == 1000u);
     assert(!kira_sockmon_is_listening(estab));
 
-    const kira_sock_entry_t *dns = kira_sockmon_find_port(&snap, KIRA_SOCK_PROTO_UDP, 53);
+    const kira_sock_entry_t *dns = kira_sockmon_find_port(snap, KIRA_SOCK_PROTO_UDP, 53);
     assert(dns != NULL);
     assert(strcmp(dns->local_ip, "127.0.0.1") == 0);
     assert(dns->slot == 42);
     assert(kira_sockmon_is_listening(dns));
 
     /* Deterministic sort */
-    kira_sockmon_sort(&snap);
-    assert(snap.sockets[0].proto == KIRA_SOCK_PROTO_TCP);
-    assert(snap.sockets[0].state == KIRA_SOCK_STATE_LISTEN);
-    assert(snap.sockets[0].local_port == 80);
-    assert(snap.sockets[1].local_port == 8080);
+    kira_sockmon_sort(snap);
+    assert(snap->sockets[0].proto == KIRA_SOCK_PROTO_TCP);
+    assert(snap->sockets[0].state == KIRA_SOCK_STATE_LISTEN);
+    assert(snap->sockets[0].local_port == 80);
+    assert(snap->sockets[1].local_port == 8080);
 
     /* Table formatting */
     char table[4096];
-    int n = kira_sockmon_format_table(&snap, table, sizeof(table));
+    int n = kira_sockmon_format_table(snap, table, sizeof(table));
     assert(n > 0);
     assert(strstr(table, "PROTO") != NULL);
     assert(strstr(table, "0.0.0.0:80") != NULL);
@@ -171,7 +172,7 @@ static void test_fixture_parsing_counts_and_table(void) {
 
     /* Filtered table (listening TCP only) */
     char listen_table[2048];
-    int ln = kira_sockmon_format_table_filtered(&snap, KIRA_SOCK_PROTO_TCP, true,
+    int ln = kira_sockmon_format_table_filtered(snap, KIRA_SOCK_PROTO_TCP, true,
                                                 listen_table, sizeof(listen_table));
     assert(ln > 0);
     assert(strstr(listen_table, "127.0.0.1:8080") != NULL);
@@ -179,32 +180,39 @@ static void test_fixture_parsing_counts_and_table(void) {
     assert(strstr(listen_table, "127.0.0.1:53") == NULL);
 
     /* Single-path collection and error handling */
-    kira_sockmon_snapshot_t tcp_only;
-    assert(kira_sockmon_collect_from(tcp_path, NULL, &tcp_only) == 0);
-    assert(tcp_only.tcp_count == 4 && tcp_only.udp_count == 0);
+    kira_sockmon_snapshot_t *tcp_only = calloc(1, sizeof(*tcp_only));
+    assert(tcp_only != NULL);
+    assert(kira_sockmon_collect_from(tcp_path, NULL, tcp_only) == 0);
+    assert(tcp_only->tcp_count == 4 && tcp_only->udp_count == 0);
 
-    assert(kira_sockmon_collect_from(NULL, NULL, &tcp_only) == -1);
-    assert(kira_sockmon_collect_from("/nonexistent/kira_proc_tcp", NULL, &tcp_only) == -1);
+    assert(kira_sockmon_collect_from(NULL, NULL, tcp_only) == -1);
+    assert(kira_sockmon_collect_from("/nonexistent/kira_proc_tcp", NULL, tcp_only) == -1);
 
+    free(tcp_only);
+    free(snap);
     remove(tcp_path);
     remove(udp_path);
 }
 
 static void test_live_proc_collection(void) {
-    kira_sockmon_snapshot_t live;
-    assert(kira_sockmon_collect(&live) == 0);
+    kira_sockmon_snapshot_t *live = calloc(1, sizeof(*live));
+    assert(live != NULL);
+    assert(kira_sockmon_collect(live) == 0);
 
     char summary[256];
-    assert(kira_sockmon_format_summary(&live, summary, sizeof(summary)) > 0);
+    assert(kira_sockmon_format_summary(live, summary, sizeof(summary)) > 0);
 
-    kira_sockmon_sort(&live);
+    kira_sockmon_sort(live);
 
-    char table[32768];
-    int n = kira_sockmon_format_table(&live, table, sizeof(table));
+    char *table = malloc(32768U);
+    assert(table != NULL);
+    int n = kira_sockmon_format_table(live, table, 32768U);
     assert(n > 0);
     assert(strstr(table, "PROTO") != NULL);
 
     printf("[LIVE] %s\n", summary);
+    free(table);
+    free(live);
 }
 
 static void test_adversarial_hardening(void) {
@@ -251,16 +259,18 @@ static void test_adversarial_hardening(void) {
     fputs("   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 55555\n", fp);
     fclose(fp);
 
-    kira_sockmon_snapshot_t snap;
-    assert(kira_sockmon_collect_from(bounded_path, NULL, &snap) == 0);
-    assert(snap.count == 1);
-    assert(snap.sockets[0].local_port == 8080);
-    assert(snap.sockets[0].inode == 55555);
+    kira_sockmon_snapshot_t *snap = calloc(1, sizeof(*snap));
+    assert(snap != NULL);
+    assert(kira_sockmon_collect_from(bounded_path, NULL, snap) == 0);
+    assert(snap->count == 1);
+    assert(snap->sockets[0].local_port == 8080);
+    assert(snap->sockets[0].inode == 55555);
 
     /* O_NOFOLLOW rejects symlinked proc/fixture paths */
     assert(symlink(bounded_path, symlink_path) == 0);
-    assert(kira_sockmon_collect_from(symlink_path, NULL, &snap) == -1);
+    assert(kira_sockmon_collect_from(symlink_path, NULL, snap) == -1);
 
+    free(snap);
     unlink(symlink_path);
     unlink(bounded_path);
 }

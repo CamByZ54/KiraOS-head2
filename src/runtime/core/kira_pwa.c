@@ -1366,14 +1366,17 @@ int kira_pwa_parse_file(const char *path, kira_pwa_manifest_t *out) {
         return KIRA_PWA_ERR_OVERFLOW;
     }
 
-    char *buf = (char *)malloc(KIRA_PWA_MAX_FILE_SIZE + 1U);
+    size_t alloc_cap = (st.st_size > 0 && (uintmax_t)st.st_size < (uintmax_t)KIRA_PWA_MAX_FILE_SIZE)
+                           ? ((size_t)st.st_size + 2U)
+                           : (KIRA_PWA_MAX_FILE_SIZE + 1U);
+    char *buf = (char *)malloc(alloc_cap);
     if (buf == NULL) {
         close(fd);
         return KIRA_PWA_ERR_IO;
     }
 
     size_t nread = 0U;
-    size_t max_read = KIRA_PWA_MAX_FILE_SIZE + 1U;
+    size_t max_read = alloc_cap;
     while (nread < max_read) {
         ssize_t r = read(fd, buf + nread, max_read - nread);
         if (r < 0) {
@@ -1757,18 +1760,10 @@ int kira_pwa_build_argv(const kira_pwa_manifest_t *manifest,
         profile_dir = resolved_profile;
     }
 
-    char app_flag[KIRA_PWA_URL_MAX + 16U];
+    char flag_buf[KIRA_PWA_URL_MAX + 32U];
     {
-        int n = snprintf(app_flag, sizeof(app_flag), "--app=%s", resolved_url);
-        if (n < 0 || (size_t)n >= sizeof(app_flag)) {
-            return KIRA_PWA_ERR_OVERFLOW;
-        }
-    }
-
-    char profile_flag[KIRA_PWA_URL_MAX + 32U];
-    {
-        int n = snprintf(profile_flag, sizeof(profile_flag), "--user-data-dir=%s", profile_dir);
-        if (n < 0 || (size_t)n >= sizeof(profile_flag)) {
+        int n = snprintf(flag_buf, sizeof(flag_buf), "--app=%s", resolved_url);
+        if (n < 0 || (size_t)n >= sizeof(flag_buf)) {
             return KIRA_PWA_ERR_OVERFLOW;
         }
     }
@@ -1776,19 +1771,25 @@ int kira_pwa_build_argv(const kira_pwa_manifest_t *manifest,
     rc = argv_push(out_argv, browser);
     if (rc != KIRA_PWA_OK) return rc;
 
-    rc = argv_push(out_argv, app_flag);
+    rc = argv_push(out_argv, flag_buf);
     if (rc != KIRA_PWA_OK) return rc;
 
-    rc = argv_push(out_argv, profile_flag);
+    {
+        int n = snprintf(flag_buf, sizeof(flag_buf), "--user-data-dir=%s", profile_dir);
+        if (n < 0 || (size_t)n >= sizeof(flag_buf)) {
+            return KIRA_PWA_ERR_OVERFLOW;
+        }
+    }
+
+    rc = argv_push(out_argv, flag_buf);
     if (rc != KIRA_PWA_OK) return rc;
 
     if (isolate_class) {
-        char class_flag[96];
-        int n = snprintf(class_flag, sizeof(class_flag), "--class=kira-pwa-%s", slug);
-        if (n < 0 || (size_t)n >= sizeof(class_flag)) {
+        int n = snprintf(flag_buf, sizeof(flag_buf), "--class=kira-pwa-%s", slug);
+        if (n < 0 || (size_t)n >= sizeof(flag_buf)) {
             return KIRA_PWA_ERR_OVERFLOW;
         }
-        rc = argv_push(out_argv, class_flag);
+        rc = argv_push(out_argv, flag_buf);
         if (rc != KIRA_PWA_OK) return rc;
     }
 
@@ -1824,13 +1825,12 @@ int kira_pwa_build_argv(const kira_pwa_manifest_t *manifest,
         if (!kira_pwa_validate_theme_color(manifest->theme_color)) {
             return KIRA_PWA_ERR_UNSAFE_VALUE;
         }
-        char theme_flag[KIRA_PWA_COLOR_MAX + 32U];
-        int n = snprintf(theme_flag, sizeof(theme_flag),
+        int n = snprintf(flag_buf, sizeof(flag_buf),
                          "--kira-theme-color=%s", manifest->theme_color);
-        if (n < 0 || (size_t)n >= sizeof(theme_flag)) {
+        if (n < 0 || (size_t)n >= sizeof(flag_buf)) {
             return KIRA_PWA_ERR_OVERFLOW;
         }
-        rc = argv_push(out_argv, theme_flag);
+        rc = argv_push(out_argv, flag_buf);
         if (rc != KIRA_PWA_OK) return rc;
     }
 

@@ -712,16 +712,39 @@ kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
 
     uint64_t new_end = base + size;
     kira_l3_pvm_arena_t *target = NULL;
+    uint32_t target_pos = 0u;
     for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
         if (a->count > KIRA_L3_PVM_VADS_PER_ARENA) {
             return KIRA_PVM_ERR_INVALID;
         }
-        for (uint32_t i = 0u; i < a->count; ++i) {
-            const kira_l3_pvm_vad_t *r = &a->vads[i];
-            if (r->size == 0u || r->base > UINT64_MAX - r->size) {
+        uint32_t lo = 0u;
+        uint32_t hi = a->count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            if (a->vads[mid].base < base) {
+                lo = mid + 1u;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo > 0u) {
+            const kira_l3_pvm_vad_t *prev = &a->vads[lo - 1u];
+            if (prev->size == 0u || prev->base > UINT64_MAX - prev->size) {
                 return KIRA_PVM_ERR_OVERFLOW;
             }
-            if (intervals_overlap(base, new_end, r->base, r->base + r->size)) {
+            if (intervals_overlap(base, new_end, prev->base, prev->base + prev->size)) {
+                if (l3->overlap_rejects < UINT32_MAX) {
+                    l3->overlap_rejects++;
+                }
+                return KIRA_PVM_ERR_OVERLAP;
+            }
+        }
+        if (lo < a->count) {
+            const kira_l3_pvm_vad_t *cur = &a->vads[lo];
+            if (cur->size == 0u || cur->base > UINT64_MAX - cur->size) {
+                return KIRA_PVM_ERR_OVERFLOW;
+            }
+            if (intervals_overlap(base, new_end, cur->base, cur->base + cur->size)) {
                 if (l3->overlap_rejects < UINT32_MAX) {
                     l3->overlap_rejects++;
                 }
@@ -730,6 +753,7 @@ kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
         }
         if (target == NULL && a->count < KIRA_L3_PVM_VADS_PER_ARENA) {
             target = a;
+            target_pos = lo;
         }
     }
 
@@ -765,13 +789,13 @@ kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
         if (l3->arena_count < UINT32_MAX) {
             l3->arena_count++;
         }
+        target_pos = 0u;
     }
 
-    /* Sorted insertion by base VPN for O(log N) lookup */
-    uint32_t pos = target->count;
-    while (pos > 0u && target->vads[pos - 1u].base > base) {
-        target->vads[pos] = target->vads[pos - 1u];
-        pos--;
+    /* Shift right from target_pos to preserve sorted order */
+    uint32_t pos = target_pos;
+    for (uint32_t k = target->count; k > pos; --k) {
+        target->vads[k] = target->vads[k - 1u];
     }
 
     kira_l3_pvm_vad_t *v = &target->vads[pos];

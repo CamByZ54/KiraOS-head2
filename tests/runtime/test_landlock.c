@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_checks = 0;
@@ -183,33 +184,42 @@ static void test_network_rules(void) {
 }
 
 static void test_stacked_domain_monotonicity(void) {
-    kira_ll_ruleset_t parent = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    LL_ASSERT(kira_ll_add_path_rule(&parent, "/usr", KIRA_LL_FS_RO) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_path_rule(&parent, "/tmp", KIRA_LL_FS_RW) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_net_rule(&parent, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_net_rule(&parent, 80U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
+    kira_ll_ruleset_t *parent = (kira_ll_ruleset_t *)malloc(sizeof(*parent));
+    LL_ASSERT(parent != NULL);
+    *parent = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    LL_ASSERT(kira_ll_add_path_rule(parent, "/usr", KIRA_LL_FS_RO) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_path_rule(parent, "/tmp", KIRA_LL_FS_RW) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_net_rule(parent, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_net_rule(parent, 80U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
 
     /* Child tries to widen / to RW and allow port 22, while dropping port 80 */
-    kira_ll_ruleset_t child = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    LL_ASSERT(kira_ll_add_path_rule(&child, "/", KIRA_LL_FS_RW) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_net_rule(&child, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_net_rule(&child, 22U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
+    kira_ll_ruleset_t *child = (kira_ll_ruleset_t *)malloc(sizeof(*child));
+    LL_ASSERT(child != NULL);
+    *child = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    LL_ASSERT(kira_ll_add_path_rule(child, "/", KIRA_LL_FS_RW) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_net_rule(child, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_net_rule(child, 22U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
 
-    kira_ll_domain_t dom;
-    kira_ll_domain_init(&dom);
-    LL_ASSERT(kira_ll_domain_push_ruleset(&dom, &parent) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_domain_push_ruleset(&dom, &child) == KIRA_LL_OK);
+    kira_ll_domain_t *dom = (kira_ll_domain_t *)calloc(1, sizeof(*dom));
+    LL_ASSERT(dom != NULL);
+    kira_ll_domain_init(dom);
+    LL_ASSERT(kira_ll_domain_push_ruleset(dom, parent) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_domain_push_ruleset(dom, child) == KIRA_LL_OK);
 
     /* Intersection preserved: /usr is RO only, /etc still denied, /tmp is RW */
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/usr/bin/ls", KIRA_LL_FS_EXECUTE | KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/usr/bin/ls", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_DENY);
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/etc/passwd", KIRA_LL_FS_READ_FILE) == KIRA_LL_DENY);
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/tmp/work.dat", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/usr/bin/ls", KIRA_LL_FS_EXECUTE | KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/usr/bin/ls", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/etc/passwd", KIRA_LL_FS_READ_FILE) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/tmp/work.dat", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
 
     /* Network intersection: only port 443 allowed by both layers */
-    LL_ASSERT(kira_ll_domain_check_net(&dom, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_domain_check_net(&dom, 80U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
-    LL_ASSERT(kira_ll_domain_check_net(&dom, 22U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_net(dom, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_domain_check_net(dom, 80U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_net(dom, 22U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
+
+    free(dom);
+    free(child);
+    free(parent);
 }
 
 static void test_policy_compiler_and_formatters(void) {
@@ -282,14 +292,17 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(kira_landlock_check_abi_strict(3, 0ULL, true) == KIRA_LL_OK);
 
     /* Ruleset-level enforcement planning & status reporting */
-    kira_ll_ruleset_t rs_net_v4 = kira_ll_ruleset_init(KIRA_LL_ABI_V4);
-    kira_ll_ruleset_t rs_net = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    LL_ASSERT(rs_net.valid && rs_net.handled_net != 0ULL);
+    kira_ll_ruleset_t *rs_net_v4 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_net_v4));
+    kira_ll_ruleset_t *rs_net = (kira_ll_ruleset_t *)malloc(sizeof(*rs_net));
+    LL_ASSERT(rs_net_v4 != NULL && rs_net != NULL);
+    *rs_net_v4 = kira_ll_ruleset_init(KIRA_LL_ABI_V4);
+    *rs_net = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    LL_ASSERT(rs_net->valid && rs_net->handled_net != 0ULL);
     kira_ll_abi_plan_t plan;
 
     /* Strict mode on kernel ABI 3 with network-scoped ruleset -> fails closed */
-    LL_ASSERT(kira_ll_check_ruleset_abi(&rs_net, 3, true) == KIRA_LL_ERR_UNSUPPORTED_ABI);
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_net, 3, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_check_ruleset_abi(rs_net, 3, true) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_net, 3, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_UNSUPPORTED);
     LL_ASSERT(plan.effective_abi == 0U);
     LL_ASSERT(plan.effective_fs == 0ULL);
@@ -300,8 +313,8 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* Best-effort mode on kernel ABI 3 with ABI v5 ruleset -> degrades net + ioctl cleanly */
-    LL_ASSERT(kira_ll_check_ruleset_abi(&rs_net, 3, false) == KIRA_LL_DEGRADED_NET);
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_net, 3, false, &plan) == KIRA_LL_DEGRADED_NET);
+    LL_ASSERT(kira_ll_check_ruleset_abi(rs_net, 3, false) == KIRA_LL_DEGRADED_NET);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_net, 3, false, &plan) == KIRA_LL_DEGRADED_NET);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_DEGRADED_NET);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V3);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V3_FS_MASK);
@@ -312,7 +325,7 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* Strict mode on kernel ABI 4 with ABI v4 ruleset -> passes with full net mask */
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_net_v4, 4, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_net_v4, 4, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V4);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V4_FS_MASK);
@@ -323,7 +336,7 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* Strict mode on kernel ABI 5 with ABI v5 ruleset -> passes with IOCTL_DEV + net */
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_net, 5, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_net, 5, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V5);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V5_FS_MASK);
@@ -334,10 +347,12 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* FS-only ruleset on kernel ABI 3 with require_landlock = true -> passes */
-    kira_ll_ruleset_t rs_fs_only = kira_ll_ruleset_init(KIRA_LL_ABI_V3);
-    LL_ASSERT(rs_fs_only.valid && rs_fs_only.handled_net == 0ULL);
-    LL_ASSERT(kira_ll_check_ruleset_abi(&rs_fs_only, 3, true) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_fs_only, 3, true, &plan) == KIRA_LL_OK);
+    kira_ll_ruleset_t *rs_fs_only = (kira_ll_ruleset_t *)malloc(sizeof(*rs_fs_only));
+    LL_ASSERT(rs_fs_only != NULL);
+    *rs_fs_only = kira_ll_ruleset_init(KIRA_LL_ABI_V3);
+    LL_ASSERT(rs_fs_only->valid && rs_fs_only->handled_net == 0ULL);
+    LL_ASSERT(kira_ll_check_ruleset_abi(rs_fs_only, 3, true) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_fs_only, 3, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V3);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V3_FS_MASK);
@@ -348,13 +363,20 @@ static void test_strict_abi_network_enforcement(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* Invalid / NULL argument guards */
-    kira_ll_ruleset_t bad = kira_ll_ruleset_init(0U);
+    kira_ll_ruleset_t *bad = (kira_ll_ruleset_t *)malloc(sizeof(*bad));
+    LL_ASSERT(bad != NULL);
+    *bad = kira_ll_ruleset_init(0U);
     LL_ASSERT(kira_ll_check_ruleset_abi(NULL, 5, true) == KIRA_LL_ERR_ARGS);
-    LL_ASSERT(kira_ll_check_ruleset_abi(&bad, 5, true) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_check_ruleset_abi(bad, 5, true) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(kira_ll_prepare_enforcement(NULL, 5, true, &plan) == KIRA_LL_ERR_ARGS);
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_net, 5, true, NULL) == KIRA_LL_ERR_ARGS);
-    LL_ASSERT(kira_ll_prepare_enforcement(&bad, 5, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_net, 5, true, NULL) == KIRA_LL_ERR_ARGS);
+    LL_ASSERT(kira_ll_prepare_enforcement(bad, 5, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_UNSUPPORTED);
+
+    free(bad);
+    free(rs_fs_only);
+    free(rs_net);
+    free(rs_net_v4);
 }
 
 static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
@@ -370,32 +392,36 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
     LL_ASSERT(kira_ll_abi_scope_mask(10U) == 0ULL);
 
     /* 2. kira_ll_ruleset_set_scope() validation */
-    kira_ll_ruleset_t bad = kira_ll_ruleset_init(0U);
-    kira_ll_ruleset_t rs_v5 = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    kira_ll_ruleset_t rs_v6 = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
+    kira_ll_ruleset_t *bad = (kira_ll_ruleset_t *)malloc(sizeof(*bad));
+    kira_ll_ruleset_t *rs_v5 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v5));
+    kira_ll_ruleset_t *rs_v6 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v6));
+    LL_ASSERT(bad != NULL && rs_v5 != NULL && rs_v6 != NULL);
+    *bad = kira_ll_ruleset_init(0U);
+    *rs_v5 = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    *rs_v6 = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
 
     LL_ASSERT(kira_ll_ruleset_set_scope(NULL, KIRA_LL_SCOPE_SIGNAL) == KIRA_LL_ERR_ARGS);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&bad, KIRA_LL_SCOPE_SIGNAL) == KIRA_LL_ERR_UNSUPPORTED_ABI);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v5, KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET) == KIRA_LL_ERR_UNSUPPORTED_ABI);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v5, 0ULL) == KIRA_LL_OK);
-    LL_ASSERT(rs_v5.scoped == 0ULL);
+    LL_ASSERT(kira_ll_ruleset_set_scope(bad, KIRA_LL_SCOPE_SIGNAL) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v5, KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v5, 0ULL) == KIRA_LL_OK);
+    LL_ASSERT(rs_v5->scoped == 0ULL);
 
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v6, (1ULL << 2)) == KIRA_LL_ERR_UNSUPPORTED_RIGHT);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v6, KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET) == KIRA_LL_OK);
-    LL_ASSERT(rs_v6.scoped == KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v6, KIRA_LL_SCOPE_SIGNAL) == KIRA_LL_OK);
-    LL_ASSERT(rs_v6.scoped == KIRA_LL_SCOPE_SIGNAL);
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v6, KIRA_LL_ABI_V6_SCOPE_MASK) == KIRA_LL_OK);
-    LL_ASSERT(rs_v6.scoped == KIRA_LL_ABI_V6_SCOPE_MASK);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v6, (1ULL << 2)) == KIRA_LL_ERR_UNSUPPORTED_RIGHT);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v6, KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET) == KIRA_LL_OK);
+    LL_ASSERT(rs_v6->scoped == KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v6, KIRA_LL_SCOPE_SIGNAL) == KIRA_LL_OK);
+    LL_ASSERT(rs_v6->scoped == KIRA_LL_SCOPE_SIGNAL);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v6, KIRA_LL_ABI_V6_SCOPE_MASK) == KIRA_LL_OK);
+    LL_ASSERT(rs_v6->scoped == KIRA_LL_ABI_V6_SCOPE_MASK);
 
     /* 3. ABI v5 IOCTL_DEV: ABI 4 fail-closed vs best-effort degraded */
     kira_ll_abi_plan_t plan;
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v5, 4, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v5, 4, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_UNSUPPORTED);
     LL_ASSERT(plan.effective_abi == 0U);
     LL_ASSERT(!plan.ioctl_degraded);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v5, 4, false, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v5, 4, false, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V4);
     LL_ASSERT((plan.effective_fs & KIRA_LL_FS_IOCTL_DEV) == 0ULL);
@@ -407,13 +433,13 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* 4. ABI v6 IPC scoping: ABI 4/5 fail-closed vs best-effort degraded vs ABI 6/7 full */
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 5, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 5, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_UNSUPPORTED);
     LL_ASSERT(plan.effective_abi == 0U);
     LL_ASSERT(plan.effective_scope == 0ULL);
     LL_ASSERT(!plan.scope_degraded);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 5, false, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 5, false, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V5);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V5_FS_MASK);
@@ -423,10 +449,10 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
     LL_ASSERT(!plan.ioctl_degraded);
     LL_ASSERT(plan.scope_degraded);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 4, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 4, true, &plan) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_UNSUPPORTED);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 4, false, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 4, false, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V4);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V4_FS_MASK);
@@ -436,7 +462,7 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
     LL_ASSERT(plan.ioctl_degraded);
     LL_ASSERT(plan.scope_degraded);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 6, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 6, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.status == KIRA_LL_ABI_STATUS_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V6);
     LL_ASSERT(plan.effective_fs == KIRA_LL_ABI_V6_FS_MASK);
@@ -447,19 +473,19 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
     LL_ASSERT(!plan.scope_degraded);
 
     /* Kernel ABI 7 negotiates cleanly to KIRA_LL_ABI_V7; future ABI 10 clamps to KIRA_LL_ABI_V9 */
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 7, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 7, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V7);
     LL_ASSERT(plan.effective_scope == KIRA_LL_ABI_V7_SCOPE_MASK);
     LL_ASSERT(!plan.ioctl_degraded && !plan.scope_degraded && !plan.net_degraded);
 
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 10, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 10, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V9);
     LL_ASSERT(plan.effective_scope == KIRA_LL_ABI_V9_SCOPE_MASK);
     LL_ASSERT(!plan.ioctl_degraded && !plan.scope_degraded && !plan.net_degraded);
 
     /* Clearing scoped on ABI v6 ruleset allows strict enforcement on kernel ABI 5 */
-    LL_ASSERT(kira_ll_ruleset_set_scope(&rs_v6, 0ULL) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_prepare_enforcement(&rs_v6, 5, true, &plan) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_ruleset_set_scope(rs_v6, 0ULL) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_prepare_enforcement(rs_v6, 5, true, &plan) == KIRA_LL_OK);
     LL_ASSERT(plan.effective_abi == KIRA_LL_ABI_V5);
     LL_ASSERT(plan.effective_scope == 0ULL);
     LL_ASSERT(!plan.scope_degraded);
@@ -471,89 +497,112 @@ static void test_abi_v5_ioctl_and_v6_ipc_scoping(void) {
         "fs /dev/dri ioctl_dev|read_file\n"
         "scope abstract_unix_socket\n"
         "scope signal\n";
-    kira_ll_ruleset_t compiled;
+    kira_ll_ruleset_t *compiled = (kira_ll_ruleset_t *)calloc(1, sizeof(*compiled));
+    LL_ASSERT(compiled != NULL);
     size_t err_line = 999U;
-    LL_ASSERT(kira_ll_compile_policy(policy_v6, &compiled, &err_line) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_compile_policy(policy_v6, compiled, &err_line) == KIRA_LL_OK);
     LL_ASSERT(err_line == 0U);
-    LL_ASSERT(compiled.abi_version == KIRA_LL_ABI_V6);
-    LL_ASSERT(compiled.scoped == (KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET | KIRA_LL_SCOPE_SIGNAL));
-    LL_ASSERT(kira_ll_check_path(&compiled, "/dev/dri/renderD128", KIRA_LL_FS_IOCTL_DEV) == KIRA_LL_ALLOW);
+    LL_ASSERT(compiled->abi_version == KIRA_LL_ABI_V6);
+    LL_ASSERT(compiled->scoped == (KIRA_LL_SCOPE_ABSTRACT_UNIX_SOCKET | KIRA_LL_SCOPE_SIGNAL));
+    LL_ASSERT(kira_ll_check_path(compiled, "/dev/dri/renderD128", KIRA_LL_FS_IOCTL_DEV) == KIRA_LL_ALLOW);
 
     /* Single scope directive sets only that flag */
     const char *policy_sig_only =
         "abi 6\n"
         "scope signal\n";
-    LL_ASSERT(kira_ll_compile_policy(policy_sig_only, &compiled, &err_line) == KIRA_LL_OK);
-    LL_ASSERT(compiled.scoped == KIRA_LL_SCOPE_SIGNAL);
+    LL_ASSERT(kira_ll_compile_policy(policy_sig_only, compiled, &err_line) == KIRA_LL_OK);
+    LL_ASSERT(compiled->scoped == KIRA_LL_SCOPE_SIGNAL);
 
     /* Combined scope expression with '|' */
     const char *policy_pipe =
         "abi 6\n"
         "scope abstract_unix_socket|signal\n";
-    LL_ASSERT(kira_ll_compile_policy(policy_pipe, &compiled, &err_line) == KIRA_LL_OK);
-    LL_ASSERT(compiled.scoped == KIRA_LL_ABI_V6_SCOPE_MASK);
+    LL_ASSERT(kira_ll_compile_policy(policy_pipe, compiled, &err_line) == KIRA_LL_OK);
+    LL_ASSERT(compiled->scoped == KIRA_LL_ABI_V6_SCOPE_MASK);
 
     /* DSL scope rejected on ABI < 6 with exact error line */
     const char *policy_bad_abi =
         "abi 5\n"
         "fs /usr ro\n"
         "scope abstract_unix_socket\n";
-    LL_ASSERT(kira_ll_compile_policy(policy_bad_abi, &compiled, &err_line) == KIRA_LL_ERR_UNSUPPORTED_ABI);
+    LL_ASSERT(kira_ll_compile_policy(policy_bad_abi, compiled, &err_line) == KIRA_LL_ERR_UNSUPPORTED_ABI);
     LL_ASSERT(err_line == 3U);
 
     /* DSL unknown scope token fails with KIRA_LL_ERR_PARSE */
     const char *policy_bad_tok =
         "abi 6\n"
         "scope unknown_ipc\n";
-    LL_ASSERT(kira_ll_compile_policy(policy_bad_tok, &compiled, &err_line) == KIRA_LL_ERR_PARSE);
+    LL_ASSERT(kira_ll_compile_policy(policy_bad_tok, compiled, &err_line) == KIRA_LL_ERR_PARSE);
     LL_ASSERT(err_line == 2U);
+
+    free(compiled);
+    free(rs_v6);
+    free(rs_v5);
+    free(bad);
 }
 
 static void test_union_semantics_and_stacked_intersection(void) {
     /* Within a single ruleset, granting RW on /tmp and RO on /tmp/sub must
      * union all matching ancestor rules so write on /tmp/sub is ALLOWED. */
-    kira_ll_ruleset_t rs = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    LL_ASSERT(rs.valid);
-    LL_ASSERT(kira_ll_add_path_rule(&rs, "/tmp", KIRA_LL_FS_RW) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_add_path_rule(&rs, "/tmp/sub", KIRA_LL_FS_RO) == KIRA_LL_OK);
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)malloc(sizeof(*rs));
+    LL_ASSERT(rs != NULL);
+    *rs = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    LL_ASSERT(rs->valid);
+    LL_ASSERT(kira_ll_add_path_rule(rs, "/tmp", KIRA_LL_FS_RW) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_add_path_rule(rs, "/tmp/sub", KIRA_LL_FS_RO) == KIRA_LL_OK);
 
-    LL_ASSERT(kira_ll_check_path(&rs, "/tmp/sub", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_check_path(&rs, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_check_path(&rs, "/tmp/sub/file.txt", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_check_path(&rs, "/tmp/sub/file.txt", KIRA_LL_FS_TRUNCATE) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_check_path(rs, "/tmp/sub", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_check_path(rs, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_check_path(rs, "/tmp/sub/file.txt", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_check_path(rs, "/tmp/sub/file.txt", KIRA_LL_FS_TRUNCATE) == KIRA_LL_DENY);
 
     /* Stacked domains still intersect across layers: pushing a second layer
      * with RO on /tmp/sub restricts /tmp/sub to read-only. */
-    kira_ll_ruleset_t ro_layer = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
-    LL_ASSERT(ro_layer.valid);
-    LL_ASSERT(kira_ll_add_path_rule(&ro_layer, "/tmp/sub", KIRA_LL_FS_RO) == KIRA_LL_OK);
+    kira_ll_ruleset_t *ro_layer = (kira_ll_ruleset_t *)malloc(sizeof(*ro_layer));
+    LL_ASSERT(ro_layer != NULL);
+    *ro_layer = kira_ll_ruleset_init(KIRA_LL_ABI_V5);
+    LL_ASSERT(ro_layer->valid);
+    LL_ASSERT(kira_ll_add_path_rule(ro_layer, "/tmp/sub", KIRA_LL_FS_RO) == KIRA_LL_OK);
 
-    kira_ll_domain_t dom;
-    kira_ll_domain_init(&dom);
-    LL_ASSERT(kira_ll_domain_push_ruleset(&dom, &rs) == KIRA_LL_OK);
-    LL_ASSERT(kira_ll_domain_push_ruleset(&dom, &ro_layer) == KIRA_LL_OK);
+    kira_ll_domain_t *dom = (kira_ll_domain_t *)calloc(1, sizeof(*dom));
+    LL_ASSERT(dom != NULL);
+    kira_ll_domain_init(dom);
+    LL_ASSERT(kira_ll_domain_push_ruleset(dom, rs) == KIRA_LL_OK);
+    LL_ASSERT(kira_ll_domain_push_ruleset(dom, ro_layer) == KIRA_LL_OK);
 
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/tmp/sub/file.txt", KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_DENY);
-    LL_ASSERT(kira_ll_domain_check_path(&dom, "/tmp/other.txt", KIRA_LL_FS_READ_FILE) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/tmp/sub/file.txt", KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_DENY);
+    LL_ASSERT(kira_ll_domain_check_path(dom, "/tmp/other.txt", KIRA_LL_FS_READ_FILE) == KIRA_LL_DENY);
 
     /* Defensive clamping of corrupted rule/layer counts to struct array limits */
-    kira_ll_ruleset_t clamped_rs = rs;
-    clamped_rs.path_rule_count = KIRA_LL_MAX_PATH_RULES + 100U;
-    clamped_rs.net_rule_count = KIRA_LL_MAX_NET_RULES + 100U;
-    LL_ASSERT(kira_ll_check_path(&clamped_rs, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_check_net(&clamped_rs, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
+    kira_ll_ruleset_t *clamped_rs = (kira_ll_ruleset_t *)malloc(sizeof(*clamped_rs));
+    LL_ASSERT(clamped_rs != NULL);
+    *clamped_rs = *rs;
+    clamped_rs->path_rule_count = KIRA_LL_MAX_PATH_RULES + 100U;
+    clamped_rs->net_rule_count = KIRA_LL_MAX_NET_RULES + 100U;
+    LL_ASSERT(kira_ll_check_path(clamped_rs, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_check_net(clamped_rs, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_DENY);
 
-    kira_ll_ruleset_t net_ok = rs;
-    LL_ASSERT(kira_ll_add_net_rule(&net_ok, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
-    kira_ll_domain_t clamped_dom;
-    kira_ll_domain_init(&clamped_dom);
+    kira_ll_ruleset_t *net_ok = (kira_ll_ruleset_t *)malloc(sizeof(*net_ok));
+    LL_ASSERT(net_ok != NULL);
+    *net_ok = *rs;
+    LL_ASSERT(kira_ll_add_net_rule(net_ok, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_OK);
+    kira_ll_domain_t *clamped_dom = (kira_ll_domain_t *)calloc(1, sizeof(*clamped_dom));
+    LL_ASSERT(clamped_dom != NULL);
+    kira_ll_domain_init(clamped_dom);
     for (size_t i = 0; i < KIRA_LL_MAX_DOMAIN_LAYERS; ++i) {
-        LL_ASSERT(kira_ll_domain_push_ruleset(&clamped_dom, &net_ok) == KIRA_LL_OK);
+        LL_ASSERT(kira_ll_domain_push_ruleset(clamped_dom, net_ok) == KIRA_LL_OK);
     }
-    clamped_dom.layer_count = KIRA_LL_MAX_DOMAIN_LAYERS + 50U;
-    LL_ASSERT(kira_ll_domain_check_path(&clamped_dom, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
-    LL_ASSERT(kira_ll_domain_check_net(&clamped_dom, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_ALLOW);
+    clamped_dom->layer_count = KIRA_LL_MAX_DOMAIN_LAYERS + 50U;
+    LL_ASSERT(kira_ll_domain_check_path(clamped_dom, "/tmp/sub/file.txt", KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_domain_check_net(clamped_dom, 443U, KIRA_LL_NET_CONNECT_TCP) == KIRA_LL_ALLOW);
+
+    free(clamped_dom);
+    free(net_ok);
+    free(clamped_rs);
+    free(dom);
+    free(ro_layer);
+    free(rs);
 }
 
 static void test_capsule_tcp_scoping(void) {
@@ -769,34 +818,44 @@ static void test_w29_abi_v7_v9_delta(void) {
     /* 3. kira_ll_add_path_rule_ex(): NULL/invalid guards + QUIET masking on < v8 vs preserving on >= v8 */
     LL_ASSERT(kira_ll_add_path_rule_ex(NULL, "/usr", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_ERR_ARGS);
 
-    kira_ll_ruleset_t rs_v6 = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
-    kira_ll_ruleset_t rs_v7 = kira_ll_ruleset_init(KIRA_LL_ABI_V7);
-    kira_ll_ruleset_t rs_v8 = kira_ll_ruleset_init(KIRA_LL_ABI_V8);
-    kira_ll_ruleset_t rs_v9 = kira_ll_ruleset_init(KIRA_LL_ABI_V9);
+    kira_ll_ruleset_t *rs_v6 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v6));
+    kira_ll_ruleset_t *rs_v7 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v7));
+    kira_ll_ruleset_t *rs_v8 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v8));
+    kira_ll_ruleset_t *rs_v9 = (kira_ll_ruleset_t *)malloc(sizeof(*rs_v9));
+    LL_ASSERT(rs_v6 != NULL && rs_v7 != NULL && rs_v8 != NULL && rs_v9 != NULL);
+    *rs_v6 = kira_ll_ruleset_init(KIRA_LL_ABI_V6);
+    *rs_v7 = kira_ll_ruleset_init(KIRA_LL_ABI_V7);
+    *rs_v8 = kira_ll_ruleset_init(KIRA_LL_ABI_V8);
+    *rs_v9 = kira_ll_ruleset_init(KIRA_LL_ABI_V9);
 
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v8, NULL, KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_ERR_ARGS);
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v8, "/tmp/../etc", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_ERR_TRAVERSAL);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v8, NULL, KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_ERR_ARGS);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v8, "/tmp/../etc", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_ERR_TRAVERSAL);
 
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v6, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
-    LL_ASSERT(rs_v6.path_rule_count == 1U);
-    LL_ASSERT(rs_v6.path_rules[0].rule_flags == 0U);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v6, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
+    LL_ASSERT(rs_v6->path_rule_count == 1U);
+    LL_ASSERT(rs_v6->path_rules[0].rule_flags == 0U);
 
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v7, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
-    LL_ASSERT(rs_v7.path_rule_count == 1U);
-    LL_ASSERT(rs_v7.path_rules[0].rule_flags == 0U);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v7, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
+    LL_ASSERT(rs_v7->path_rule_count == 1U);
+    LL_ASSERT(rs_v7->path_rules[0].rule_flags == 0U);
 
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v8, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
-    LL_ASSERT(rs_v8.path_rule_count == 1U);
-    LL_ASSERT(rs_v8.path_rules[0].rule_flags == KIRA_LL_RULE_FLAG_QUIET);
-    LL_ASSERT(kira_ll_check_path(&rs_v8, "/var/cache/index.bin", KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v8, "/var/cache", KIRA_LL_FS_RO, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
+    LL_ASSERT(rs_v8->path_rule_count == 1U);
+    LL_ASSERT(rs_v8->path_rules[0].rule_flags == KIRA_LL_RULE_FLAG_QUIET);
+    LL_ASSERT(kira_ll_check_path(rs_v8, "/var/cache/index.bin", KIRA_LL_FS_READ_FILE) == KIRA_LL_ALLOW);
 
     /* Merging rights onto an existing path preserves/unions QUIET on v9 */
-    LL_ASSERT(kira_ll_add_path_rule(&rs_v9, "/var/cache", KIRA_LL_FS_READ_FILE) == KIRA_LL_OK);
-    LL_ASSERT(rs_v9.path_rules[0].rule_flags == 0U);
-    LL_ASSERT(kira_ll_add_path_rule_ex(&rs_v9, "/var/cache", KIRA_LL_FS_WRITE_FILE, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
-    LL_ASSERT(rs_v9.path_rule_count == 1U);
-    LL_ASSERT(rs_v9.path_rules[0].rule_flags == KIRA_LL_RULE_FLAG_QUIET);
-    LL_ASSERT(kira_ll_check_path(&rs_v9, "/var/cache/index.bin", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+    LL_ASSERT(kira_ll_add_path_rule(rs_v9, "/var/cache", KIRA_LL_FS_READ_FILE) == KIRA_LL_OK);
+    LL_ASSERT(rs_v9->path_rules[0].rule_flags == 0U);
+    LL_ASSERT(kira_ll_add_path_rule_ex(rs_v9, "/var/cache", KIRA_LL_FS_WRITE_FILE, KIRA_LL_RULE_FLAG_QUIET) == KIRA_LL_OK);
+    LL_ASSERT(rs_v9->path_rule_count == 1U);
+    LL_ASSERT(rs_v9->path_rules[0].rule_flags == KIRA_LL_RULE_FLAG_QUIET);
+    LL_ASSERT(kira_ll_check_path(rs_v9, "/var/cache/index.bin", KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE) == KIRA_LL_ALLOW);
+
+    free(rs_v9);
+    free(rs_v8);
+    free(rs_v7);
+    free(rs_v6);
 
     /* 4. Built-in W29 selftest */
     LL_ASSERT(kira_ll_w29_selftest() == KIRA_LL_OK);

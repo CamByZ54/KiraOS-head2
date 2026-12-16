@@ -5,7 +5,13 @@
 #include "kira_elf_loader.h"
 #include "kira_hugepage.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#else
 #include <stdio.h>
+#endif
 #include <string.h>
 
 #define KIRA_ELR_MAX_PHNUM        65535U
@@ -134,6 +140,29 @@ static bool fill_os_random(uint8_t *dst, size_t len) {
     if (dst == NULL || len == 0U) {
         return false;
     }
+#if defined(__unix__) || defined(__APPLE__)
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    size_t got = 0U;
+    while (got < len) {
+        ssize_t n = read(fd, dst + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    (void)close(fd);
+    return got == len;
+#else
     FILE *fp = fopen("/dev/urandom", "rb");
     if (fp == NULL) {
         return false;
@@ -141,6 +170,7 @@ static bool fill_os_random(uint8_t *dst, size_t len) {
     size_t n = fread(dst, 1U, len, fp);
     (void)fclose(fp);
     return n == len;
+#endif
 }
 
 /*

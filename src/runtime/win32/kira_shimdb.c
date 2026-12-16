@@ -1729,6 +1729,7 @@ int kira_shimdb_layer3_selftest(void) {
  */
 int kira_shimdb_selftest(void) {
     size_t count = kira_shimdb_count();
+    uint32_t hashes[128];
     for (size_t i = 0u; i < count; i++) {
         if (!validate_shim_entry(&k_shimdb_entries[i])) {
             return -10;
@@ -1737,10 +1738,21 @@ int kira_shimdb_selftest(void) {
         if (hi == 0u) {
             return -11;
         }
-        for (size_t j = i + 1u; j < count; j++) {
-            uint32_t hj = kira_shimdb_hash_basename(k_shimdb_entries[j].exe_pattern);
-            if (hi == hj) {
-                return -12;
+        if (i < sizeof(hashes) / sizeof(hashes[0])) {
+            hashes[i] = hi;
+            for (size_t j = 0u; j < i; j++) {
+                if (hashes[j] == hi) {
+                    return -12;
+                }
+            }
+        } else {
+            for (size_t j = 0u; j < i; j++) {
+                uint32_t hj = (j < sizeof(hashes) / sizeof(hashes[0]))
+                                  ? hashes[j]
+                                  : kira_shimdb_hash_basename(k_shimdb_entries[j].exe_pattern);
+                if (hi == hj) {
+                    return -12;
+                }
             }
         }
     }

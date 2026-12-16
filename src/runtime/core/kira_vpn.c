@@ -950,14 +950,10 @@ kira_vpn_err_t kira_vpn_validate_config(const kira_vpn_config_t *cfg) {
  *   terminates: always (bounded by input length / protocol max).
  *   effects:    writes output struct on success; no global/bss state.
  */
-kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
-                                     kira_vpn_config_t *out_cfg) {
-    if (!conf_text || !out_cfg) {
-        return KIRA_VPN_ERR_INVAL;
-    }
-
-    kira_vpn_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
+static kira_vpn_err_t vpn_parse_config_into(const char *conf_text,
+                                            kira_vpn_config_t *cfg_out) {
+    kira_vpn_config_t *cfg = cfg_out;
+    memset(cfg, 0, sizeof(*cfg));
 
     wg_section_t section = WG_SEC_NONE;
     kira_vpn_peer_t *cur_peer = NULL;
@@ -1012,17 +1008,17 @@ kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
             copy_str_safe(sec_name, sizeof(sec_name), sec_ptr, sec_len);
 
             if (ascii_streq_ci(sec_name, "Interface")) {
-                if (cfg.has_interface) {
+                if (cfg->has_interface) {
                     return KIRA_VPN_ERR_SECTION;
                 }
-                cfg.has_interface = true;
+                cfg->has_interface = true;
                 section = WG_SEC_INTERFACE;
                 cur_peer = NULL;
             } else if (ascii_streq_ci(sec_name, "Peer")) {
-                if (cfg.peer_count >= KIRA_VPN_MAX_PEERS) {
+                if (cfg->peer_count >= KIRA_VPN_MAX_PEERS) {
                     return KIRA_VPN_ERR_OVERFLOW;
                 }
-                cur_peer = &cfg.peers[cfg.peer_count++];
+                cur_peer = &cfg->peers[cfg->peer_count++];
                 section = WG_SEC_PEER;
             } else {
                 return KIRA_VPN_ERR_SECTION;
@@ -1065,27 +1061,27 @@ kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
                 if (val_len != KIRA_VPN_KEY_B64_LEN) {
                     return KIRA_VPN_ERR_KEY_INVALID;
                 }
-                copy_str_safe(cfg.iface.private_key_b64,
-                              sizeof(cfg.iface.private_key_b64), val_ptr, val_len);
-                kira_vpn_err_t err = kira_vpn_key_decode(cfg.iface.private_key_b64,
-                                                         cfg.iface.private_key);
+                copy_str_safe(cfg->iface.private_key_b64,
+                              sizeof(cfg->iface.private_key_b64), val_ptr, val_len);
+                kira_vpn_err_t err = kira_vpn_key_decode(cfg->iface.private_key_b64,
+                                                         cfg->iface.private_key);
                 if (err != KIRA_VPN_OK) {
                     return err;
                 }
-                cfg.iface.has_private_key = true;
+                cfg->iface.has_private_key = true;
             } else if (ascii_streq_ci(key_name, "Address")) {
                 kira_vpn_err_t err = parse_cidr_list(val_ptr, val_len, false, false,
-                                                     cfg.iface.addresses,
+                                                     cfg->iface.addresses,
                                                      KIRA_VPN_MAX_ADDRESSES,
-                                                     &cfg.iface.address_count);
+                                                     &cfg->iface.address_count);
                 if (err != KIRA_VPN_OK) {
                     return err;
                 }
             } else if (ascii_streq_ci(key_name, "DNS")) {
                 kira_vpn_err_t err = parse_cidr_list(val_ptr, val_len, false, true,
-                                                     cfg.iface.dns,
+                                                     cfg->iface.dns,
                                                      KIRA_VPN_MAX_DNS,
-                                                     &cfg.iface.dns_count);
+                                                     &cfg->iface.dns_count);
                 if (err != KIRA_VPN_OK) {
                     return err;
                 }
@@ -1094,15 +1090,15 @@ kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
                 if (!parse_u16_strict(val_ptr, val_len, 1U, 65535U, &port)) {
                     return KIRA_VPN_ERR_PORT_INVALID;
                 }
-                cfg.iface.listen_port = port;
-                cfg.iface.has_listen_port = true;
+                cfg->iface.listen_port = port;
+                cfg->iface.has_listen_port = true;
             } else if (ascii_streq_ci(key_name, "MTU")) {
                 uint16_t mtu = 0U;
                 if (!parse_u16_strict(val_ptr, val_len, 1280U, 65535U, &mtu)) {
                     return KIRA_VPN_ERR_SYNTAX;
                 }
-                cfg.iface.mtu = mtu;
-                cfg.iface.has_mtu = true;
+                cfg->iface.mtu = mtu;
+                cfg->iface.has_mtu = true;
             } else {
                 return KIRA_VPN_ERR_SYNTAX;
             }
@@ -1167,13 +1163,27 @@ kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
         }
     }
 
-    kira_vpn_err_t verr = kira_vpn_validate_config(&cfg);
-    if (verr != KIRA_VPN_OK) {
-        return verr;
+    return kira_vpn_validate_config(cfg);
+}
+
+kira_vpn_err_t kira_vpn_parse_config(const char *conf_text,
+                                     kira_vpn_config_t *out_cfg) {
+    if (!conf_text || !out_cfg) {
+        return KIRA_VPN_ERR_INVAL;
     }
 
-    *out_cfg = cfg;
-    return KIRA_VPN_OK;
+    kira_vpn_config_t *cfg = (kira_vpn_config_t *)calloc(1U, sizeof(*cfg));
+    if (!cfg) {
+        return KIRA_VPN_ERR_IO;
+    }
+
+    kira_vpn_err_t err = vpn_parse_config_into(conf_text, cfg);
+    if (err == KIRA_VPN_OK) {
+        *out_cfg = *cfg;
+    }
+    secure_wipe(cfg, sizeof(*cfg));
+    free(cfg);
+    return err;
 }
 
 /*
@@ -1495,12 +1505,17 @@ kira_vpn_err_t kira_vpn_manager_load_conf_str(kira_vpn_manager_t *mgr,
     if (mgr->state != KIRA_VPN_STATE_DISCONNECTED) {
         return KIRA_VPN_ERR_STATE;
     }
-    kira_vpn_config_t parsed;
-    kira_vpn_err_t err = kira_vpn_parse_config(conf_text, &parsed);
-    if (err != KIRA_VPN_OK) {
-        return err;
+    kira_vpn_config_t *parsed = (kira_vpn_config_t *)calloc(1U, sizeof(*parsed));
+    if (!parsed) {
+        return KIRA_VPN_ERR_IO;
     }
-    return kira_vpn_manager_load_config(mgr, &parsed);
+    kira_vpn_err_t err = kira_vpn_parse_config(conf_text, parsed);
+    if (err == KIRA_VPN_OK) {
+        err = kira_vpn_manager_load_config(mgr, parsed);
+    }
+    secure_wipe(parsed, sizeof(*parsed));
+    free(parsed);
+    return err;
 }
 
 /*

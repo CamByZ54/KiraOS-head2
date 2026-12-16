@@ -641,21 +641,32 @@ kira_vkdesc_status_t kira_vkdesc_pool_verify(const kira_vkdesc_pool_t *pool)
     }
 
     /* Verify every free-stack entry points to a distinct, unoccupied slot */
+    uint8_t stack_bits[512];
     kira_huge_buf_t seen_buf = { 0 };
-    size_t seen_bytes = (size_t)pool->max_sets * sizeof(bool);
-    if (!kira_huge_alloc(seen_bytes, true, &seen_buf) ||
-        !kira_huge_truss_buf_valid(&seen_buf, seen_bytes)) {
-        kira_huge_free(&seen_buf);
-        return KIRA_VKDESC_ERR_HOST_OOM;
+    uint8_t *seen_bits = stack_bits;
+    size_t seen_bytes = ((size_t)pool->max_sets + 7u) / 8u;
+    if (seen_bytes <= sizeof(stack_bits)) {
+        memset(stack_bits, 0, seen_bytes);
+    } else {
+        if (!kira_huge_alloc(seen_bytes, true, &seen_buf) ||
+            !kira_huge_truss_buf_valid(&seen_buf, seen_bytes)) {
+            kira_huge_free(&seen_buf);
+            return KIRA_VKDESC_ERR_HOST_OOM;
+        }
+        seen_bits = (uint8_t *)seen_buf.ptr;
     }
-    bool *seen = (bool *)seen_buf.ptr;
     for (uint32_t i = 0u; i < pool->free_top; ++i) {
         uint32_t idx = pool->free_stack[i];
-        if (idx >= pool->max_sets || seen[idx] || pool->slots[idx].occupied) {
+        if (idx >= pool->max_sets || pool->slots[idx].occupied) {
             kira_huge_free(&seen_buf);
             return KIRA_VKDESC_ERR_CORRUPTED;
         }
-        seen[idx] = true;
+        uint8_t mask = (uint8_t)(1u << (idx & 7u));
+        if ((seen_bits[idx >> 3u] & mask) != 0u) {
+            kira_huge_free(&seen_buf);
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        seen_bits[idx >> 3u] |= mask;
     }
     kira_huge_free(&seen_buf);
 
@@ -1033,20 +1044,34 @@ kira_vkdesc_status_t kira_vkdesc_bindless_verify(
         }
     }
 
-    bool *seen = (bool *)calloc((size_t)table->capacity, sizeof(bool));
-    if (!seen) {
-        return KIRA_VKDESC_ERR_HOST_OOM;
+    uint8_t stack_bits[512];
+    kira_huge_buf_t seen_buf = { 0 };
+    uint8_t *seen_bits = stack_bits;
+    size_t seen_bytes = ((size_t)table->capacity + 7u) / 8u;
+    if (seen_bytes <= sizeof(stack_bits)) {
+        memset(stack_bits, 0, seen_bytes);
+    } else {
+        if (!kira_huge_alloc(seen_bytes, true, &seen_buf) ||
+            !kira_huge_truss_buf_valid(&seen_buf, seen_bytes)) {
+            kira_huge_free(&seen_buf);
+            return KIRA_VKDESC_ERR_HOST_OOM;
+        }
+        seen_bits = (uint8_t *)seen_buf.ptr;
     }
     for (uint32_t i = 0u; i < table->free_top; ++i) {
         uint16_t idx = table->free_stack[i];
-        if ((uint32_t)idx >= table->capacity || seen[idx] ||
-            table->slots[idx].occupied) {
-            free(seen);
+        if ((uint32_t)idx >= table->capacity || table->slots[idx].occupied) {
+            kira_huge_free(&seen_buf);
             return KIRA_VKDESC_ERR_CORRUPTED;
         }
-        seen[idx] = true;
+        uint8_t mask = (uint8_t)(1u << (idx & 7u));
+        if ((seen_bits[idx >> 3u] & mask) != 0u) {
+            kira_huge_free(&seen_buf);
+            return KIRA_VKDESC_ERR_CORRUPTED;
+        }
+        seen_bits[idx >> 3u] |= mask;
     }
-    free(seen);
+    kira_huge_free(&seen_buf);
 
     return KIRA_VKDESC_OK;
 }

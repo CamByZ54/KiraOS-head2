@@ -838,7 +838,27 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
         pool->arena_count = 1u;
         pool->node_free_list = NULL;
         if (pool->arenas->buf.mapped_len > 0u) {
-            (void)kira_huge_dontneed(pool->arenas->buf.ptr, pool->arenas->buf.mapped_len);
+            size_t touched = pool->arenas->used * sizeof(kira_vkmem_block_t);
+            size_t keep_bytes = 4096u;
+#if defined(__unix__) || defined(__APPLE__)
+            long psize = sysconf(_SC_PAGESIZE);
+            if (psize > 0) {
+                keep_bytes = (size_t)psize;
+            }
+#endif
+            if (touched > keep_bytes && pool->arenas->buf.mapped_len > keep_bytes) {
+                size_t trim_end = (touched < pool->arenas->buf.mapped_len)
+                                      ? kira_huge_align_up(touched, keep_bytes)
+                                      : pool->arenas->buf.mapped_len;
+                if (trim_end == 0u || trim_end > pool->arenas->buf.mapped_len) {
+                    trim_end = pool->arenas->buf.mapped_len;
+                }
+                if (trim_end > keep_bytes) {
+                    (void)kira_huge_dontneed(
+                        (uint8_t *)pool->arenas->buf.ptr + keep_bytes,
+                        trim_end - keep_bytes);
+                }
+            }
         }
         pool->arenas->used = 1u;
         initial = &((kira_vkmem_block_t *)pool->arenas->buf.ptr)[0];

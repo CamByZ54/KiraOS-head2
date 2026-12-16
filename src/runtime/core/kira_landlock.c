@@ -1086,8 +1086,8 @@ int kira_ll_domain_arena_reset(kira_ll_domain_arena_t *arena) {
  * -------------------------------------------------------------------------- */
 
 typedef struct {
-    const char *name;
-    uint64_t    mask;
+    char     name[24];
+    uint64_t mask;
 } kira_ll_flag_entry_t;
 
 static const kira_ll_flag_entry_t KIRA_LL_FS_FLAG_TABLE[] = {
@@ -1769,7 +1769,7 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
             return -1;
         }
 
-        static const char *const KIRA_LL_BLOCKED_WRITABLE_ROOTS[] = {
+        static const char KIRA_LL_BLOCKED_WRITABLE_ROOTS[][8] = {
             "/proc",
             "/sys",
             "/etc",
@@ -2111,7 +2111,7 @@ int kira_landlock_w31_selftest(void) {
     }
 
     /* 3. Reject non-loopback and authority-smuggling / delimiter / whitespace strings */
-    static const char *const KIRA_LL_SSRF_REJECT_CASES[] = {
+    static const char KIRA_LL_SSRF_REJECT_CASES[][24] = {
         "0.0.0.0",
         "127.0.0.2",
         "169.254.169.254",
@@ -2215,8 +2215,8 @@ int kira_ll_score_ruleset_risk(const kira_ll_ruleset_t *rs,
     }
 
     static const struct {
-        const char *path;
-        size_t      len;
+        char    path[8];
+        uint8_t len;
     } KIRA_LL_RISK_SENSITIVE_ROOTS[] = {
         { "/etc",  4U },
         { "/proc", 5U },

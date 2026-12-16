@@ -826,14 +826,17 @@ int kira_flatpak_parse_metadata_file(const char *path, kira_flatpak_meta_t *out)
         return KIRA_FLATPAK_ERR_OVERFLOW;
     }
 
-    char *buf = (char *)malloc(KIRA_FLATPAK_METADATA_MAX_BYTES + 2u);
+    size_t alloc_cap = (st.st_size > 0 && (uint64_t)st.st_size < (uint64_t)KIRA_FLATPAK_METADATA_MAX_BYTES)
+                           ? ((size_t)st.st_size + 2u)
+                           : (KIRA_FLATPAK_METADATA_MAX_BYTES + 2u);
+    char *buf = (char *)malloc(alloc_cap);
     if (!buf) {
         close(fd);
         return KIRA_FLATPAK_ERR_IO;
     }
 
     size_t total = 0;
-    const size_t read_limit = KIRA_FLATPAK_METADATA_MAX_BYTES + 1u;
+    const size_t read_limit = alloc_cap - 1u;
     while (total < read_limit) {
         ssize_t n = read(fd, buf + total, read_limit - total);
         if (n < 0) {

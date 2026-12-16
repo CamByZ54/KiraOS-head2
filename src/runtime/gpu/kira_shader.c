@@ -1030,6 +1030,25 @@ double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache) {
     return (double)cache->stats.hits / (double)cache->stats.lookups;
 }
 
+static int8_t kira_shader_cache_pressure_i8(const kira_shader_cache_t *cache) {
+    if (!cache || !cache->initialized || cache->capacity == 0u ||
+        cache->count > cache->capacity || cache->total_blob_bytes > cache->max_bytes) {
+        return 127;
+    }
+    uint64_t slot_q7 = ((uint64_t)cache->count * UINT64_C(127)) / (uint64_t)cache->capacity;
+    uint64_t byte_q7 = 0u;
+    if (cache->max_bytes > 0u) {
+        if (cache->total_blob_bytes <= UINT64_MAX / UINT64_C(127)) {
+            byte_q7 = (cache->total_blob_bytes * UINT64_C(127)) / cache->max_bytes;
+        } else {
+            uint64_t step = cache->max_bytes / UINT64_C(127);
+            byte_q7 = (step > 0u) ? (cache->total_blob_bytes / step) : UINT64_C(127);
+        }
+    }
+    uint64_t q7 = (slot_q7 > byte_q7) ? slot_q7 : byte_q7;
+    return (q7 > UINT64_C(127)) ? (int8_t)127 : (int8_t)q7;
+}
+
 /* ---------- Binary Disk Index Persistence ---------- */
 
 /*
@@ -1312,7 +1331,7 @@ int kira_shader_cache_load(kira_shader_cache_t *cache, const char *path) {
         }
     }
 
-    free(payload);
+    kira_huge_free(&payload_buf);
 
     if (staged.count != entry_cnt) {
         kira_shader_cache_destroy(&staged);
@@ -1650,6 +1669,10 @@ int kira_shader_w32_selftest(void) {
     }
     if (kira_shader_icd_policy_check(&sw_pol, true, 4096u) != -ENOMEM) {
         return -11;
+    }
+
+    if (kira_shader_cache_pressure_i8(NULL) != 127) {
+        return -12;
     }
 
     return 0;

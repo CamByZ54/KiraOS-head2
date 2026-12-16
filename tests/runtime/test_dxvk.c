@@ -372,19 +372,23 @@ static int test_dxvk_conf_parse_serialize_merge(void) {
         "dxgi.enableHDR = False\n"
         "dxvk.hud = fps,frametimes # custom passthrough key\n";
 
-    kira_dxvk_conf_t base;
-    CHECK(kira_dxvk_conf_parse(base_text, strlen(base_text), &base) == KIRA_DXVK_OK);
-    CHECK(base.has_max_frame_rate && base.max_frame_rate == 120);
-    CHECK(base.has_sync_interval && base.sync_interval == 1);
-    CHECK(base.has_enable_async && base.enable_async == true);
-    CHECK(base.has_max_feature_level && strcmp(base.max_feature_level, "11_1") == 0);
-    CHECK(base.has_num_compiler_threads && base.num_compiler_threads == 8);
-    CHECK(base.has_enable_graphics_pipeline_library &&
-          base.enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_AUTO);
-    CHECK(base.has_tear_free && base.tear_free == KIRA_DXVK_TRISTATE_TRUE);
-    CHECK(base.has_enable_hdr && base.enable_hdr == false);
-    CHECK(strcmp(kira_dxvk_conf_get(&base, "dxvk.hud"), "fps,frametimes") == 0);
-    CHECK(base.entry_count == 9U);
+    kira_dxvk_conf_t *base = calloc(1, sizeof(*base));
+    kira_dxvk_conf_t *game = calloc(1, sizeof(*game));
+    kira_dxvk_conf_t *merged = calloc(1, sizeof(*merged));
+    CHECK(base != NULL && game != NULL && merged != NULL);
+
+    CHECK(kira_dxvk_conf_parse(base_text, strlen(base_text), base) == KIRA_DXVK_OK);
+    CHECK(base->has_max_frame_rate && base->max_frame_rate == 120);
+    CHECK(base->has_sync_interval && base->sync_interval == 1);
+    CHECK(base->has_enable_async && base->enable_async == true);
+    CHECK(base->has_max_feature_level && strcmp(base->max_feature_level, "11_1") == 0);
+    CHECK(base->has_num_compiler_threads && base->num_compiler_threads == 8);
+    CHECK(base->has_enable_graphics_pipeline_library &&
+          base->enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_AUTO);
+    CHECK(base->has_tear_free && base->tear_free == KIRA_DXVK_TRISTATE_TRUE);
+    CHECK(base->has_enable_hdr && base->enable_hdr == false);
+    CHECK(strcmp(kira_dxvk_conf_get(base, "dxvk.hud"), "fps,frametimes") == 0);
+    CHECK(base->entry_count == 9U);
 
     /* Per-game profile override (e.g. Cyberpunk 2077 / Elden Ring) */
     const char *game_text =
@@ -399,42 +403,43 @@ static int test_dxvk_conf_parse_serialize_merge(void) {
         "dxgi.enableHDR = True\n"
         "d3d11.relaxedBarriers = True\n";
 
-    kira_dxvk_conf_t game;
-    CHECK(kira_dxvk_conf_parse(game_text, strlen(game_text), &game) == KIRA_DXVK_OK);
-    CHECK(game.has_enable_graphics_pipeline_library &&
-          game.enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
-    CHECK(game.has_tear_free && game.tear_free == KIRA_DXVK_TRISTATE_FALSE);
-    CHECK(game.has_enable_hdr && game.enable_hdr == true);
+    CHECK(kira_dxvk_conf_parse(game_text, strlen(game_text), game) == KIRA_DXVK_OK);
+    CHECK(game->has_enable_graphics_pipeline_library &&
+          game->enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
+    CHECK(game->has_tear_free && game->tear_free == KIRA_DXVK_TRISTATE_FALSE);
+    CHECK(game->has_enable_hdr && game->enable_hdr == true);
 
-    kira_dxvk_conf_t merged;
-    CHECK(kira_dxvk_conf_merge(&base, &game, &merged) == KIRA_DXVK_OK);
-    CHECK(merged.max_frame_rate == 60);
-    CHECK(merged.sync_interval == 0);
-    CHECK(merged.enable_async == false);
-    CHECK(strcmp(merged.max_feature_level, "12_1") == 0);
-    CHECK(merged.num_compiler_threads == 16);
-    CHECK(merged.has_enable_graphics_pipeline_library &&
-          merged.enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
-    CHECK(merged.has_tear_free && merged.tear_free == KIRA_DXVK_TRISTATE_FALSE);
-    CHECK(merged.has_enable_hdr && merged.enable_hdr == true);
+    CHECK(kira_dxvk_conf_merge(base, game, merged) == KIRA_DXVK_OK);
+    CHECK(merged->max_frame_rate == 60);
+    CHECK(merged->sync_interval == 0);
+    CHECK(merged->enable_async == false);
+    CHECK(strcmp(merged->max_feature_level, "12_1") == 0);
+    CHECK(merged->num_compiler_threads == 16);
+    CHECK(merged->has_enable_graphics_pipeline_library &&
+          merged->enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
+    CHECK(merged->has_tear_free && merged->tear_free == KIRA_DXVK_TRISTATE_FALSE);
+    CHECK(merged->has_enable_hdr && merged->enable_hdr == true);
     /* Base custom key preserved, game custom key added */
-    CHECK(strcmp(kira_dxvk_conf_get(&merged, "dxvk.hud"), "fps,frametimes") == 0);
-    CHECK(strcmp(kira_dxvk_conf_get(&merged, "d3d11.relaxedBarriers"), "True") == 0);
-    CHECK(merged.entry_count == 10U);
+    CHECK(strcmp(kira_dxvk_conf_get(merged, "dxvk.hud"), "fps,frametimes") == 0);
+    CHECK(strcmp(kira_dxvk_conf_get(merged, "d3d11.relaxedBarriers"), "True") == 0);
+    CHECK(merged->entry_count == 10U);
 
     /* In-place merge aliasing safety */
-    kira_dxvk_conf_t in_place = base;
-    CHECK(kira_dxvk_conf_merge(&in_place, &game, &in_place) == KIRA_DXVK_OK);
-    CHECK(in_place.max_frame_rate == 60);
-    CHECK(in_place.enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
-    CHECK(in_place.tear_free == KIRA_DXVK_TRISTATE_FALSE);
-    CHECK(in_place.enable_hdr == true);
-    CHECK(in_place.entry_count == 10U);
+    *base = *base; /* keep base intact; reuse a temp heap slot */
+    kira_dxvk_conf_t *in_place = calloc(1, sizeof(*in_place));
+    CHECK(in_place != NULL);
+    *in_place = *base;
+    CHECK(kira_dxvk_conf_merge(in_place, game, in_place) == KIRA_DXVK_OK);
+    CHECK(in_place->max_frame_rate == 60);
+    CHECK(in_place->enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
+    CHECK(in_place->tear_free == KIRA_DXVK_TRISTATE_FALSE);
+    CHECK(in_place->enable_hdr == true);
+    CHECK(in_place->entry_count == 10U);
 
     /* Serialize & round-trip */
     char serialized[1024];
     size_t ser_len = 0U;
-    CHECK(kira_dxvk_conf_serialize(&merged, serialized, sizeof(serialized), &ser_len) ==
+    CHECK(kira_dxvk_conf_serialize(merged, serialized, sizeof(serialized), &ser_len) ==
           KIRA_DXVK_OK);
     CHECK(ser_len > 0U);
     CHECK(strstr(serialized, "dxgi.maxFrameRate = 60\n") != NULL);
@@ -444,79 +449,83 @@ static int test_dxvk_conf_parse_serialize_merge(void) {
     CHECK(strstr(serialized, "dxgi.enableHDR = True\n") != NULL);
     CHECK(strstr(serialized, "d3d11.relaxedBarriers = True\n") != NULL);
 
-    kira_dxvk_conf_t reparsed;
-    CHECK(kira_dxvk_conf_parse(serialized, ser_len, &reparsed) == KIRA_DXVK_OK);
-    CHECK(reparsed.entry_count == merged.entry_count);
-    CHECK(reparsed.max_frame_rate == merged.max_frame_rate);
-    CHECK(reparsed.sync_interval == merged.sync_interval);
-    CHECK(reparsed.enable_async == merged.enable_async);
-    CHECK(strcmp(reparsed.max_feature_level, merged.max_feature_level) == 0);
-    CHECK(reparsed.num_compiler_threads == merged.num_compiler_threads);
-    CHECK(reparsed.has_enable_graphics_pipeline_library &&
-          reparsed.enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
-    CHECK(reparsed.has_tear_free && reparsed.tear_free == KIRA_DXVK_TRISTATE_FALSE);
-    CHECK(reparsed.has_enable_hdr && reparsed.enable_hdr == true);
+    kira_dxvk_conf_t *reparsed = in_place;
+    CHECK(kira_dxvk_conf_parse(serialized, ser_len, reparsed) == KIRA_DXVK_OK);
+    CHECK(reparsed->entry_count == merged->entry_count);
+    CHECK(reparsed->max_frame_rate == merged->max_frame_rate);
+    CHECK(reparsed->sync_interval == merged->sync_interval);
+    CHECK(reparsed->enable_async == merged->enable_async);
+    CHECK(strcmp(reparsed->max_feature_level, merged->max_feature_level) == 0);
+    CHECK(reparsed->num_compiler_threads == merged->num_compiler_threads);
+    CHECK(reparsed->has_enable_graphics_pipeline_library &&
+          reparsed->enable_graphics_pipeline_library == KIRA_DXVK_TRISTATE_TRUE);
+    CHECK(reparsed->has_tear_free && reparsed->tear_free == KIRA_DXVK_TRISTATE_FALSE);
+    CHECK(reparsed->has_enable_hdr && reparsed->enable_hdr == true);
 
     /* Small buffer rejection */
     char tiny[16];
-    CHECK(kira_dxvk_conf_serialize(&merged, tiny, sizeof(tiny), NULL) ==
+    CHECK(kira_dxvk_conf_serialize(merged, tiny, sizeof(tiny), NULL) ==
           KIRA_DXVK_ERR_BUFFER_TOO_SMALL);
 
     /* Parse error & invalid typed value rejection */
-    kira_dxvk_conf_t bad;
+    kira_dxvk_conf_t *bad = reparsed;
     const char *missing_eq = "dxgi.maxFrameRate 144\n";
-    CHECK(kira_dxvk_conf_parse(missing_eq, strlen(missing_eq), &bad) == KIRA_DXVK_ERR_PARSE);
-    CHECK(bad.error_line == 1U);
+    CHECK(kira_dxvk_conf_parse(missing_eq, strlen(missing_eq), bad) == KIRA_DXVK_ERR_PARSE);
+    CHECK(bad->error_line == 1U);
 
     const char *bad_bool = "dxvk.enableAsync = maybe\n";
-    CHECK(kira_dxvk_conf_parse(bad_bool, strlen(bad_bool), &bad) ==
+    CHECK(kira_dxvk_conf_parse(bad_bool, strlen(bad_bool), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     const char *bad_fl = "d3d11.maxFeatureLevel = 12x1\n";
-    CHECK(kira_dxvk_conf_parse(bad_fl, strlen(bad_fl), &bad) ==
+    CHECK(kira_dxvk_conf_parse(bad_fl, strlen(bad_fl), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     const char *neg_fps = "dxgi.maxFrameRate = -5\n";
-    CHECK(kira_dxvk_conf_parse(neg_fps, strlen(neg_fps), &bad) ==
+    CHECK(kira_dxvk_conf_parse(neg_fps, strlen(neg_fps), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     const char *bad_gpl = "dxvk.enableGraphicsPipelineLibrary = turbo\n";
-    CHECK(kira_dxvk_conf_parse(bad_gpl, strlen(bad_gpl), &bad) ==
+    CHECK(kira_dxvk_conf_parse(bad_gpl, strlen(bad_gpl), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     const char *bad_tear = "dxgi.tearFree = yes\n";
-    CHECK(kira_dxvk_conf_parse(bad_tear, strlen(bad_tear), &bad) ==
+    CHECK(kira_dxvk_conf_parse(bad_tear, strlen(bad_tear), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     const char *bad_hdr = "dxgi.enableHDR = auto\n";
-    CHECK(kira_dxvk_conf_parse(bad_hdr, strlen(bad_hdr), &bad) ==
+    CHECK(kira_dxvk_conf_parse(bad_hdr, strlen(bad_hdr), bad) ==
           KIRA_DXVK_ERR_INVALID_VALUE);
 
     /* RFC-W18-T3-B: Config-line injection rejection in kira_dxvk_conf_set() */
-    kira_dxvk_conf_t inj;
-    kira_dxvk_conf_init(&inj);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud", "fps\ndxgi.maxFrameRate = 999") ==
+    kira_dxvk_conf_t *inj = bad;
+    kira_dxvk_conf_init(inj);
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud", "fps\ndxgi.maxFrameRate = 999") ==
           KIRA_DXVK_ERR_INVALID_VALUE);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud", "fps\rdxgi.maxFrameRate = 999") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud", "fps\rdxgi.maxFrameRate = 999") ==
           KIRA_DXVK_ERR_INVALID_VALUE);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud", "fps=1") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud", "fps=1") ==
           KIRA_DXVK_ERR_INVALID_VALUE);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud", "fps#comment") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud", "fps#comment") ==
           KIRA_DXVK_ERR_INVALID_VALUE);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud", "fps\x07" "bell") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud", "fps\x07" "bell") ==
           KIRA_DXVK_ERR_INVALID_VALUE);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud\nfoo", "fps") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud\nfoo", "fps") ==
           KIRA_DXVK_ERR_INVALID_ARG);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud\rfoo", "fps") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud\rfoo", "fps") ==
           KIRA_DXVK_ERR_INVALID_ARG);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud=1", "fps") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud=1", "fps") ==
           KIRA_DXVK_ERR_INVALID_ARG);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud#x", "fps") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud#x", "fps") ==
           KIRA_DXVK_ERR_INVALID_ARG);
-    CHECK(kira_dxvk_conf_set(&inj, "dxvk.hud\x1b", "fps") ==
+    CHECK(kira_dxvk_conf_set(inj, "dxvk.hud\x1b", "fps") ==
           KIRA_DXVK_ERR_INVALID_ARG);
-    CHECK(inj.entry_count == 0U);
+    CHECK(inj->entry_count == 0U);
 
+    free(in_place);
+    free(merged);
+    free(game);
+    free(base);
     return 0;
 }
 

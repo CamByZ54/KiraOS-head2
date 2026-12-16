@@ -958,7 +958,7 @@ int kira_w47_virtiofs_sandbox_selftest(void) {
     cfg.gid_map.count   = 1u;
 
     /* 4. Reject forbidden host paths ('/', '/etc', '/proc', '/sys', '/dev', '/root') and '..' */
-    static const char *const bad_paths[] = {
+    static const char bad_paths[][20] = {
         "/",
         "/etc",
         "/etc/shadow",

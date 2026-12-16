@@ -1888,7 +1888,7 @@ int kira_picker_redeem_fd(int sock_seqpacket, const char *uri) {
  *   effects:    creates and cleans up temporary directory, files, and socketpairs.
  */
 int kira_portal_run_selftest(void) {
-    char tmpdir[PATH_MAX];
+    char tmpdir[128];
     char *created = NULL;
 
     struct stat build_st;
@@ -2174,7 +2174,7 @@ cleanup:
  *   effects:    creates/cleans temporary files and socketpair; resets default picker arena.
  */
 int kira_picker_w30_selftest(void) {
-    char tmpdir[PATH_MAX];
+    char tmpdir[128];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/kira_picker_st_XXXXXX");
     if (mkdtemp(tmpdir) == NULL) {
         return -errno;

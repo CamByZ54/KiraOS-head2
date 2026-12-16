@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_parse_and_format_ctx(void) {
@@ -119,111 +120,114 @@ static void test_mls_dominance(void) {
 }
 
 static void test_waydroid_file_contexts(void) {
-    kira_selinux_fc_db_t db;
-    kira_selinux_fc_init(&db);
-    assert(kira_selinux_fc_load_waydroid_defaults(&db) == KIRA_SELINUX_OK);
+    kira_selinux_fc_db_t *db = calloc(1, sizeof(*db));
+    assert(db != NULL);
+    kira_selinux_fc_init(db);
+    assert(kira_selinux_fc_load_waydroid_defaults(db) == KIRA_SELINUX_OK);
 
     kira_selinux_ctx_t out;
 
     /* /system prefix & exact overrides */
-    assert(kira_selinux_match_file_context(&db, "/system/framework/framework.jar",
+    assert(kira_selinux_match_file_context(db, "/system/framework/framework.jar",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "system_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/system/bin/sh",
+    assert(kira_selinux_match_file_context(db, "/system/bin/sh",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "shell_exec") == 0);
 
     /* File-type sensitivity: directory /system/bin/sh won't match -- rule */
-    assert(kira_selinux_match_file_context(&db, "/system/bin/sh",
+    assert(kira_selinux_match_file_context(db, "/system/bin/sh",
                                            KIRA_SELINUX_FTYPE_DIR, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "system_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/system/lib64/libc.so",
+    assert(kira_selinux_match_file_context(db, "/system/lib64/libc.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "system_lib_file") == 0);
 
     /* /vendor prefix, lib64 override, and wildcard HAL rule */
-    assert(kira_selinux_match_file_context(&db, "/vendor/etc/fstab.waydroid",
+    assert(kira_selinux_match_file_context(db, "/vendor/etc/fstab.waydroid",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/vendor/lib64/libEGL_mesa.so",
+    assert(kira_selinux_match_file_context(db, "/vendor/lib64/libEGL_mesa.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "same_process_hal_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service",
+    assert(kira_selinux_match_file_context(db, "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "hal_exec") == 0);
 
     /* /data/app prefix and wildcard base.apk with MLS categories */
-    assert(kira_selinux_match_file_context(&db, "/data/app/com.example.demo",
+    assert(kira_selinux_match_file_context(db, "/data/app/com.example.demo",
                                            KIRA_SELINUX_FTYPE_DIR, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "apk_data_file") == 0);
     assert(kira_selinux_cat_count(&out.low) == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/data/app/com.example.demo/base.apk",
+    assert(kira_selinux_match_file_context(db, "/data/app/com.example.demo/base.apk",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "apk_data_file") == 0);
     assert(kira_selinux_cat_has(&out.low, 512));
     assert(kira_selinux_cat_has(&out.low, 768));
 
     /* /dev/binder character device */
-    assert(kira_selinux_match_file_context(&db, "/dev/binder",
+    assert(kira_selinux_match_file_context(db, "/dev/binder",
                                            KIRA_SELINUX_FTYPE_CHR, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "binder_device") == 0);
 
     /* Path normalization (collapsing //) and traversal rejection (..) */
-    assert(kira_selinux_match_file_context(&db, "//vendor///lib64/libvulkan.so",
+    assert(kira_selinux_match_file_context(db, "//vendor///lib64/libvulkan.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "same_process_hal_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/system/../data/app/evil.apk",
+    assert(kira_selinux_match_file_context(db, "/system/../data/app/evil.apk",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_ERR_INVAL);
 
     /* Last-match-wins tie-breaker for identical patterns */
-    assert(kira_selinux_fc_add_rule(&db, "/data/app(/.*)?", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/data/app(/.*)?", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:custom_apk_file:s0:c10") == KIRA_SELINUX_OK);
-    assert(kira_selinux_match_file_context(&db, "/data/app/com.example.other",
+    assert(kira_selinux_match_file_context(db, "/data/app/com.example.other",
                                            KIRA_SELINUX_FTYPE_DIR, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "custom_apk_file") == 0);
     assert(kira_selinux_cat_has(&out.low, 10));
+    free(db);
 }
 
 static void test_redos_cap_and_validation(void) {
-    kira_selinux_fc_db_t db;
-    kira_selinux_fc_init(&db);
+    kira_selinux_fc_db_t *db = calloc(1, sizeof(*db));
+    assert(db != NULL);
+    kira_selinux_fc_init(db);
     kira_selinux_ctx_t out;
 
     /* 1. Unclosed '[' character classes must be rejected */
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/[a-z", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/[a-z", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_ERR_SYNTAX);
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/[^/", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/[^/", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_ERR_SYNTAX);
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/[", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/[", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_ERR_SYNTAX);
 
     /* 2. Trailing dangling backslash must be rejected */
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/lib\\\\", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/lib\\\\", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_OK);
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/lib\\", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/lib\\", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_ERR_SYNTAX);
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/lib\\\\\\", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/lib\\\\\\", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_ERR_SYNTAX);
 
     /* Escaped literal '[' is valid and not an unclosed character class */
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/\\[literal", KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, "/vendor/\\[literal", KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_OK);
-    assert(kira_selinux_match_file_context(&db, "/vendor/[literal",
+    assert(kira_selinux_match_file_context(db, "/vendor/[literal",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_file") == 0);
 
     /* 3. ReDoS cap: pathological backtracking & deep recursion terminate quickly */
-    kira_selinux_fc_init(&db);
-    assert(kira_selinux_fc_add_rule(&db, "/a.*.*.*.*.*.*.*.*.*.*.*.*z",
+    kira_selinux_fc_init(db);
+    assert(kira_selinux_fc_add_rule(db, "/a.*.*.*.*.*.*.*.*.*.*.*.*z",
                                     KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_OK);
-    assert(kira_selinux_fc_add_rule(&db, "/[a-z]+[a-z]+[a-z]+[a-z]+[a-z]+[a-z]+z",
+    assert(kira_selinux_fc_add_rule(db, "/[a-z]+[a-z]+[a-z]+[a-z]+[a-z]+[a-z]+z",
                                     KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_OK);
     /* Deep wildcard chain exceeding KIRA_SELINUX_MAX_MATCH_DEPTH (64) */
@@ -236,62 +240,65 @@ static void test_redos_cap_and_validation(void) {
     }
     deep_pat[pos++] = 'z';
     deep_pat[pos] = '\0';
-    assert(kira_selinux_fc_add_rule(&db, deep_pat, KIRA_SELINUX_FTYPE_ANY,
+    assert(kira_selinux_fc_add_rule(db, deep_pat, KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_file:s0") == KIRA_SELINUX_OK);
 
     char evil_path[128];
     evil_path[0] = '/';
     memset(evil_path + 1, 'a', 96);
     evil_path[97] = '\0';
-    assert(kira_selinux_match_file_context(&db, evil_path,
+    assert(kira_selinux_match_file_context(db, evil_path,
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_ERR_NO_MATCH);
+    free(db);
 }
 
 static void test_escaped_prefix_and_count_clamp(void) {
-    kira_selinux_fc_db_t db;
-    kira_selinux_fc_init(&db);
+    kira_selinux_fc_db_t *db = calloc(1, sizeof(*db));
+    assert(db != NULL);
+    kira_selinux_fc_init(db);
     kira_selinux_ctx_t out;
 
     /* Escaped literal '.' in prefix rules: (/.*)?, /.*, and slash-star */
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/lib\\.64(/.*)?",
+    assert(kira_selinux_fc_add_rule(db, "/vendor/lib\\.64(/.*)?",
                                     KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_lib64_file:s0") == KIRA_SELINUX_OK);
-    assert(db.rules[0].kind == KIRA_SELINUX_MATCH_PREFIX);
+    assert(db->rules[0].kind == KIRA_SELINUX_MATCH_PREFIX);
 
-    assert(kira_selinux_match_file_context(&db, "/vendor/lib.64/foo.so",
+    assert(kira_selinux_match_file_context(db, "/vendor/lib.64/foo.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_lib64_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/vendor/lib.64",
+    assert(kira_selinux_match_file_context(db, "/vendor/lib.64",
                                            KIRA_SELINUX_FTYPE_DIR, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_lib64_file") == 0);
 
-    assert(kira_selinux_match_file_context(&db, "/vendor/lib.640/foo.so",
+    assert(kira_selinux_match_file_context(db, "/vendor/lib.640/foo.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_ERR_NO_MATCH);
-    assert(kira_selinux_match_file_context(&db, "/vendor/libX64/foo.so",
+    assert(kira_selinux_match_file_context(db, "/vendor/libX64/foo.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_ERR_NO_MATCH);
 
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/ext\\.d/.*",
+    assert(kira_selinux_fc_add_rule(db, "/vendor/ext\\.d/.*",
                                     KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_ext_file:s0") == KIRA_SELINUX_OK);
-    assert(kira_selinux_match_file_context(&db, "/vendor/ext.d/bar.conf",
+    assert(kira_selinux_match_file_context(db, "/vendor/ext.d/bar.conf",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_ext_file") == 0);
-    assert(kira_selinux_match_file_context(&db, "/vendor/ext.d",
+    assert(kira_selinux_match_file_context(db, "/vendor/ext.d",
                                            KIRA_SELINUX_FTYPE_DIR, &out) == KIRA_SELINUX_ERR_NO_MATCH);
 
-    assert(kira_selinux_fc_add_rule(&db, "/vendor/opt\\.v1/*",
+    assert(kira_selinux_fc_add_rule(db, "/vendor/opt\\.v1/*",
                                     KIRA_SELINUX_FTYPE_ANY,
                                     "u:object_r:vendor_opt_file:s0") == KIRA_SELINUX_OK);
-    assert(kira_selinux_match_file_context(&db, "/vendor/opt.v1/app.bin",
+    assert(kira_selinux_match_file_context(db, "/vendor/opt.v1/app.bin",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_opt_file") == 0);
 
     /* db->count clamping to KIRA_SELINUX_MAX_RULES prevents OOB reads */
-    db.count = KIRA_SELINUX_MAX_RULES + 64U;
-    assert(kira_selinux_match_file_context(&db, "/vendor/lib.64/foo.so",
+    db->count = KIRA_SELINUX_MAX_RULES + 64U;
+    assert(kira_selinux_match_file_context(db, "/vendor/lib.64/foo.so",
                                            KIRA_SELINUX_FTYPE_REG, &out) == KIRA_SELINUX_OK);
     assert(strcmp(out.type, "vendor_lib64_file") == 0);
+    free(db);
 }
 
 int main(void) {

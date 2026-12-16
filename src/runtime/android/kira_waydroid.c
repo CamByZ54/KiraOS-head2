@@ -4094,60 +4094,6 @@ int kira_waydroid_selftest(void) {
         free(ciso);
     }
 
-    /* SurfaceFlinger IPC & ART execution bridge (2 MiB MADV_HUGEPAGE, > 4 MiB) */
-    {
-        kira_waydroid_surfaceflinger_ipc_t sf;
-        kira_waydroid_art_bridge_t *art =
-            (kira_waydroid_art_bridge_t *)calloc(1U, sizeof(*art));
-        char cmd_buf[KIRA_WAYDROID_CMD_MAX];
-
-        if (!art) {
-            kira_waydroid_launch_plan_free(&plan);
-            return -1;
-        }
-        memset(&sf, 0, sizeof(sf));
-        (void)wd_copy_str(sf.wl_socket_path, sizeof(sf.wl_socket_path),
-                          "/run/user/1000/wayland-0", 24U);
-        (void)wd_copy_str(sf.binder_node, sizeof(sf.binder_node),
-                          "/dev/binderfs/kira0", 19U);
-        sf.session_uid = 1000U;
-        sf.width = 1920U;
-        sf.height = 1080U;
-        sf.target_fps = 60U;
-        sf.memfd_enforced = true;
-        sf.explicit_dmabuf_sync = true;
-
-        if (kira_waydroid_validate_surfaceflinger_ipc(&sf, false) != KIRA_WAYDROID_OK) {
-            free(art);
-            kira_waydroid_launch_plan_free(&plan);
-            return -1;
-        }
-
-        if (kira_waydroid_art_bridge_init(art, 8U * 1024U * 1024U) != KIRA_WAYDROID_OK) {
-            free(art);
-            kira_waydroid_launch_plan_free(&plan);
-            return -1;
-        }
-        (void)wd_copy_str(art->pkg, sizeof(art->pkg), "org.kiraos.artdemo", 18U);
-        (void)wd_copy_str(art->apk_path, sizeof(art->apk_path),
-                          "/var/lib/waydroid/apps/demo.apk", 31U);
-        (void)wd_copy_str(art->apk_abi, sizeof(art->apk_abi), "x86_64", 6U);
-        (void)wd_copy_str(art->rootfs_path, sizeof(art->rootfs_path),
-                          "/var/lib/waydroid/rootfs", 24U);
-        art->cap_mask = KIRA_WAYDROID_CAP_NET_BIND_SERVICE;
-        art->session_uid = 1000U;
-        art->session_gid = 1000U;
-
-        if (kira_waydroid_art_bridge_prepare(art, &sf, cmd_buf, sizeof(cmd_buf)) != KIRA_WAYDROID_OK) {
-            kira_waydroid_art_bridge_free(art);
-            free(art);
-            kira_waydroid_launch_plan_free(&plan);
-            return -1;
-        }
-        kira_waydroid_art_bridge_free(art);
-        free(art);
-    }
-
     /* 0-float INT8 LSM/syscall anomaly guard scoring checks */
     {
         kira_wd_lsm_verdict_t verdict;
@@ -4171,6 +4117,58 @@ int kira_waydroid_selftest(void) {
         }
     }
 
+    /* Free 6 MiB plan arena before allocating 8 MiB ART bridge arena */
     kira_waydroid_launch_plan_free(&plan);
+
+    /* SurfaceFlinger IPC & ART execution bridge (2 MiB MADV_HUGEPAGE, > 4 MiB) */
+    {
+        kira_waydroid_surfaceflinger_ipc_t sf;
+        kira_waydroid_art_bridge_t *art =
+            (kira_waydroid_art_bridge_t *)calloc(1U, sizeof(*art));
+        char cmd_buf[KIRA_WAYDROID_CMD_MAX];
+
+        if (!art) {
+            return -1;
+        }
+        memset(&sf, 0, sizeof(sf));
+        (void)wd_copy_str(sf.wl_socket_path, sizeof(sf.wl_socket_path),
+                          "/run/user/1000/wayland-0", 24U);
+        (void)wd_copy_str(sf.binder_node, sizeof(sf.binder_node),
+                          "/dev/binderfs/kira0", 19U);
+        sf.session_uid = 1000U;
+        sf.width = 1920U;
+        sf.height = 1080U;
+        sf.target_fps = 60U;
+        sf.memfd_enforced = true;
+        sf.explicit_dmabuf_sync = true;
+
+        if (kira_waydroid_validate_surfaceflinger_ipc(&sf, false) != KIRA_WAYDROID_OK) {
+            free(art);
+            return -1;
+        }
+
+        if (kira_waydroid_art_bridge_init(art, 8U * 1024U * 1024U) != KIRA_WAYDROID_OK) {
+            free(art);
+            return -1;
+        }
+        (void)wd_copy_str(art->pkg, sizeof(art->pkg), "org.kiraos.artdemo", 18U);
+        (void)wd_copy_str(art->apk_path, sizeof(art->apk_path),
+                          "/var/lib/waydroid/apps/demo.apk", 31U);
+        (void)wd_copy_str(art->apk_abi, sizeof(art->apk_abi), "x86_64", 6U);
+        (void)wd_copy_str(art->rootfs_path, sizeof(art->rootfs_path),
+                          "/var/lib/waydroid/rootfs", 24U);
+        art->cap_mask = KIRA_WAYDROID_CAP_NET_BIND_SERVICE;
+        art->session_uid = 1000U;
+        art->session_gid = 1000U;
+
+        if (kira_waydroid_art_bridge_prepare(art, &sf, cmd_buf, sizeof(cmd_buf)) != KIRA_WAYDROID_OK) {
+            kira_waydroid_art_bridge_free(art);
+            free(art);
+            return -1;
+        }
+        kira_waydroid_art_bridge_free(art);
+        free(art);
+    }
+
     return 0;
 }

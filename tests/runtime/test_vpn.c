@@ -4,6 +4,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -140,55 +141,58 @@ static void test_conf_parser_full_and_roundtrip(void) {
         "allowedips = 10.100.0.0/16\r\n"
         "persistentkeepalive = off\r\n";
 
-    kira_vpn_config_t cfg;
-    assert(kira_vpn_parse_config(conf, &cfg) == KIRA_VPN_OK);
-    assert(cfg.has_interface);
-    assert(cfg.iface.has_private_key);
-    assert(strcmp(cfg.iface.private_key_b64, kTestPrivKey) == 0);
-    assert(cfg.iface.address_count == 2U);
-    assert(cfg.iface.addresses[0].family == KIRA_VPN_AF_IPV4);
-    assert(cfg.iface.addresses[0].prefix_len == 32U);
-    assert(cfg.iface.addresses[1].family == KIRA_VPN_AF_IPV6);
-    assert(cfg.iface.addresses[1].prefix_len == 128U);
-    assert(cfg.iface.dns_count == 2U);
-    assert(cfg.iface.dns[0].family == KIRA_VPN_AF_IPV4);
-    assert(cfg.iface.dns[1].family == KIRA_VPN_AF_IPV6);
-    assert(cfg.iface.has_listen_port && cfg.iface.listen_port == 51820U);
-    assert(cfg.iface.has_mtu && cfg.iface.mtu == 1420U);
+    kira_vpn_config_t *cfg = calloc(1, sizeof(*cfg));
+    kira_vpn_config_t *reparsed = calloc(1, sizeof(*reparsed));
+    kira_vpn_config_t *from_file = calloc(1, sizeof(*from_file));
+    assert(cfg != NULL && reparsed != NULL && from_file != NULL);
 
-    assert(cfg.peer_count == 2U);
-    assert(strcmp(cfg.peers[0].public_key_b64, kTestPubKey1) == 0);
-    assert(cfg.peers[0].has_preshared_key);
-    assert(strcmp(cfg.peers[0].preshared_key_b64, kTestPsk) == 0);
-    assert(cfg.peers[0].endpoint.present);
-    assert(cfg.peers[0].endpoint.host_is_ip);
-    assert(strcmp(cfg.peers[0].endpoint.host, "198.51.100.10") == 0);
-    assert(cfg.peers[0].endpoint.port == 51820U);
-    assert(cfg.peers[0].allowed_ip_count == 2U);
-    assert(cfg.peers[0].has_persistent_keepalive && cfg.peers[0].persistent_keepalive == 25U);
+    assert(kira_vpn_parse_config(conf, cfg) == KIRA_VPN_OK);
+    assert(cfg->has_interface);
+    assert(cfg->iface.has_private_key);
+    assert(strcmp(cfg->iface.private_key_b64, kTestPrivKey) == 0);
+    assert(cfg->iface.address_count == 2U);
+    assert(cfg->iface.addresses[0].family == KIRA_VPN_AF_IPV4);
+    assert(cfg->iface.addresses[0].prefix_len == 32U);
+    assert(cfg->iface.addresses[1].family == KIRA_VPN_AF_IPV6);
+    assert(cfg->iface.addresses[1].prefix_len == 128U);
+    assert(cfg->iface.dns_count == 2U);
+    assert(cfg->iface.dns[0].family == KIRA_VPN_AF_IPV4);
+    assert(cfg->iface.dns[1].family == KIRA_VPN_AF_IPV6);
+    assert(cfg->iface.has_listen_port && cfg->iface.listen_port == 51820U);
+    assert(cfg->iface.has_mtu && cfg->iface.mtu == 1420U);
 
-    assert(strcmp(cfg.peers[1].public_key_b64, kTestPubKey2) == 0);
-    assert(!cfg.peers[1].has_preshared_key);
-    assert(cfg.peers[1].endpoint.present && cfg.peers[1].endpoint.host_is_ip);
-    assert(cfg.peers[1].endpoint.host_ip.family == KIRA_VPN_AF_IPV6);
-    assert(cfg.peers[1].endpoint.port == 51821U);
-    assert(cfg.peers[1].allowed_ip_count == 1U);
-    assert(cfg.peers[1].has_persistent_keepalive && cfg.peers[1].persistent_keepalive == 0U);
+    assert(cfg->peer_count == 2U);
+    assert(strcmp(cfg->peers[0].public_key_b64, kTestPubKey1) == 0);
+    assert(cfg->peers[0].has_preshared_key);
+    assert(strcmp(cfg->peers[0].preshared_key_b64, kTestPsk) == 0);
+    assert(cfg->peers[0].endpoint.present);
+    assert(cfg->peers[0].endpoint.host_is_ip);
+    assert(strcmp(cfg->peers[0].endpoint.host, "198.51.100.10") == 0);
+    assert(cfg->peers[0].endpoint.port == 51820U);
+    assert(cfg->peers[0].allowed_ip_count == 2U);
+    assert(cfg->peers[0].has_persistent_keepalive && cfg->peers[0].persistent_keepalive == 25U);
+
+    assert(strcmp(cfg->peers[1].public_key_b64, kTestPubKey2) == 0);
+    assert(!cfg->peers[1].has_preshared_key);
+    assert(cfg->peers[1].endpoint.present && cfg->peers[1].endpoint.host_is_ip);
+    assert(cfg->peers[1].endpoint.host_ip.family == KIRA_VPN_AF_IPV6);
+    assert(cfg->peers[1].endpoint.port == 51821U);
+    assert(cfg->peers[1].allowed_ip_count == 1U);
+    assert(cfg->peers[1].has_persistent_keepalive && cfg->peers[1].persistent_keepalive == 0U);
 
     /* Format & round-trip re-parse */
     char formatted[2048];
     size_t flen = 0U;
-    assert(kira_vpn_format_config(&cfg, false, formatted, sizeof(formatted), &flen) == KIRA_VPN_OK);
+    assert(kira_vpn_format_config(cfg, false, formatted, sizeof(formatted), &flen) == KIRA_VPN_OK);
     assert(flen > 0U && strstr(formatted, kTestPrivKey) != NULL);
 
-    kira_vpn_config_t reparsed;
-    assert(kira_vpn_parse_config(formatted, &reparsed) == KIRA_VPN_OK);
-    assert(reparsed.peer_count == 2U);
-    assert(reparsed.iface.listen_port == 51820U);
-    assert(memcmp(reparsed.iface.private_key, cfg.iface.private_key, KIRA_VPN_KEY_BYTES) == 0);
+    assert(kira_vpn_parse_config(formatted, reparsed) == KIRA_VPN_OK);
+    assert(reparsed->peer_count == 2U);
+    assert(reparsed->iface.listen_port == 51820U);
+    assert(memcmp(reparsed->iface.private_key, cfg->iface.private_key, KIRA_VPN_KEY_BYTES) == 0);
 
     /* Redacted format must hide private and preshared keys */
-    assert(kira_vpn_format_config(&cfg, true, formatted, sizeof(formatted), &flen) == KIRA_VPN_OK);
+    assert(kira_vpn_format_config(cfg, true, formatted, sizeof(formatted), &flen) == KIRA_VPN_OK);
     assert(strstr(formatted, kTestPrivKey) == NULL);
     assert(strstr(formatted, kTestPsk) == NULL);
     assert(strstr(formatted, "<REDACTED>") != NULL);
@@ -200,11 +204,13 @@ static void test_conf_parser_full_and_roundtrip(void) {
     assert(fwrite(conf, 1U, strlen(conf), fp) == strlen(conf));
     fclose(fp);
 
-    kira_vpn_config_t from_file;
-    assert(kira_vpn_parse_config_file(tmp_path, &from_file) == KIRA_VPN_OK);
-    assert(from_file.peer_count == 2U);
+    assert(kira_vpn_parse_config_file(tmp_path, from_file) == KIRA_VPN_OK);
+    assert(from_file->peer_count == 2U);
     remove(tmp_path);
 
+    free(from_file);
+    free(reparsed);
+    free(cfg);
     printf("[PASS] WireGuard .conf parser, formatter & file loader\n");
 }
 
@@ -496,7 +502,9 @@ static void test_diagnostic_strings(void) {
 }
 
 static void test_config_injection_and_symlink_defense(void) {
-    kira_vpn_config_t cfg;
+    kira_vpn_config_t *cfg = calloc(1, sizeof(*cfg));
+    kira_vpn_config_t *poisoned = calloc(1, sizeof(*poisoned));
+    assert(cfg != NULL && poisoned != NULL);
     kira_vpn_cidr_t cidr;
 
     /* Reject newlines, CR, control chars, and shell metachars in CIDR */
@@ -510,24 +518,24 @@ static void test_config_injection_and_symlink_defense(void) {
         "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n"
         "[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
         "Endpoint = vpn.kiraos.dev:51820\rPostUp = id\n",
-        &cfg) == KIRA_VPN_ERR_SYNTAX);
+        cfg) == KIRA_VPN_ERR_SYNTAX);
     assert(kira_vpn_parse_config(
         "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n"
         "[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
         "Endpoint = vpn.kiraos.dev\x07:51820\n",
-        &cfg) == KIRA_VPN_ERR_SYNTAX);
+        cfg) == KIRA_VPN_ERR_SYNTAX);
 
     /* Reject shell metachars in endpoint */
     assert(kira_vpn_parse_config(
         "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n"
         "[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
         "Endpoint = vpn$(id).kiraos.dev:51820\n",
-        &cfg) == KIRA_VPN_ERR_ENDPOINT_INVALID);
+        cfg) == KIRA_VPN_ERR_ENDPOINT_INVALID);
     assert(kira_vpn_parse_config(
         "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\n"
         "[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
         "Endpoint = 198.51.100.10:51820|nc\n",
-        &cfg) == KIRA_VPN_ERR_ENDPOINT_INVALID);
+        cfg) == KIRA_VPN_ERR_ENDPOINT_INVALID);
 
     /* Struct-level injection defense in validate_config & format_config */
     const char *valid_conf =
@@ -538,23 +546,23 @@ static void test_config_injection_and_symlink_defense(void) {
         "PublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n"
         "Endpoint = 198.51.100.10:51820\n"
         "AllowedIPs = 0.0.0.0/0\n";
-    assert(kira_vpn_parse_config(valid_conf, &cfg) == KIRA_VPN_OK);
+    assert(kira_vpn_parse_config(valid_conf, cfg) == KIRA_VPN_OK);
 
-    kira_vpn_config_t poisoned = cfg;
+    *poisoned = *cfg;
     char out_buf[1024];
     size_t out_len = 0U;
-    strcpy(poisoned.peers[0].endpoint.raw, "198.51.100.10:51820\nPostUp = /bin/sh");
-    assert(kira_vpn_validate_config(&poisoned) == KIRA_VPN_ERR_ENDPOINT_INVALID);
-    assert(kira_vpn_format_config(&poisoned, false, out_buf, sizeof(out_buf), &out_len) ==
+    strcpy(poisoned->peers[0].endpoint.raw, "198.51.100.10:51820\nPostUp = /bin/sh");
+    assert(kira_vpn_validate_config(poisoned) == KIRA_VPN_ERR_ENDPOINT_INVALID);
+    assert(kira_vpn_format_config(poisoned, false, out_buf, sizeof(out_buf), &out_len) ==
            KIRA_VPN_ERR_ENDPOINT_INVALID);
 
-    poisoned = cfg;
-    strcpy(poisoned.iface.addresses[0].text, "10.8.0.2/24\nPostUp = id");
-    assert(kira_vpn_validate_config(&poisoned) == KIRA_VPN_ERR_ADDR_INVALID);
+    *poisoned = *cfg;
+    strcpy(poisoned->iface.addresses[0].text, "10.8.0.2/24\nPostUp = id");
+    assert(kira_vpn_validate_config(poisoned) == KIRA_VPN_ERR_ADDR_INVALID);
 
-    poisoned = cfg;
-    strcpy(poisoned.peers[0].allowed_ips[0].text, "0.0.0.0/0;id");
-    assert(kira_vpn_validate_config(&poisoned) == KIRA_VPN_ERR_ADDR_INVALID);
+    *poisoned = *cfg;
+    strcpy(poisoned->peers[0].allowed_ips[0].text, "0.0.0.0/0;id");
+    assert(kira_vpn_validate_config(poisoned) == KIRA_VPN_ERR_ADDR_INVALID);
 
     /* O_NOFOLLOW defense in kira_vpn_parse_config_file */
     const char *real_path = "./build/kira_vpn_real.conf";
@@ -566,11 +574,13 @@ static void test_config_injection_and_symlink_defense(void) {
     assert(fwrite(valid_conf, 1U, strlen(valid_conf), fp) == strlen(valid_conf));
     fclose(fp);
     assert(symlink(real_path, link_path) == 0);
-    assert(kira_vpn_parse_config_file(real_path, &cfg) == KIRA_VPN_OK);
-    assert(kira_vpn_parse_config_file(link_path, &cfg) == KIRA_VPN_ERR_IO);
+    assert(kira_vpn_parse_config_file(real_path, cfg) == KIRA_VPN_OK);
+    assert(kira_vpn_parse_config_file(link_path, cfg) == KIRA_VPN_ERR_IO);
     unlink(link_path);
     unlink(real_path);
 
+    free(poisoned);
+    free(cfg);
     printf("[PASS] Config injection & O_NOFOLLOW symlink defense\n");
 }
 

@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_tests_run = 0;
@@ -190,8 +191,9 @@ static int test_handler_cb(
 }
 
 static void test_explicit_package_and_priority_resolution(void) {
-    kira_intent_registry_t reg;
-    kira_intent_registry_init(&reg);
+    kira_intent_registry_t *reg = calloc(1, sizeof(*reg));
+    assert(reg != NULL);
+    kira_intent_registry_init(reg);
 
     test_dispatch_ctx_t native_ctx;
     test_dispatch_ctx_t waydroid_ctx;
@@ -212,7 +214,7 @@ static void test_explicit_package_and_priority_resolution(void) {
     kira_intent_filter_add_scheme(&f_native, "https");
     f_native.dispatch_cb = test_handler_cb;
     f_native.user_data = &native_ctx;
-    assert(kira_intent_register_filter(&reg, &f_native) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_native) == KIRA_INTENT_OK);
 
     /* Waydroid Android App (lower priority = 50) */
     kira_intent_filter_t f_waydroid;
@@ -227,7 +229,7 @@ static void test_explicit_package_and_priority_resolution(void) {
     kira_intent_filter_add_scheme(&f_waydroid, "https");
     f_waydroid.dispatch_cb = test_handler_cb;
     f_waydroid.user_data = &waydroid_ctx;
-    assert(kira_intent_register_filter(&reg, &f_waydroid) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_waydroid) == KIRA_INTENT_OK);
 
     /* A) Explicit package=com.example.app routes to Waydroid despite lower priority */
     kira_intent_t explicit_intent;
@@ -238,7 +240,7 @@ static void test_explicit_package_and_priority_resolution(void) {
         &explicit_intent) == KIRA_INTENT_OK);
 
     kira_intent_resolution_t res;
-    assert(kira_intent_dispatch(&reg, &explicit_intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_dispatch(reg, &explicit_intent, &res) == KIRA_INTENT_OK);
     assert(res.explicit_package_match == true);
     assert(res.filter->target_os == KIRA_INTENT_TARGET_WAYDROID);
     assert(strcmp(res.filter->package_name, "com.example.app") == 0);
@@ -253,7 +255,7 @@ static void test_explicit_package_and_priority_resolution(void) {
         "category=android.intent.category.BROWSABLE;S.title=NativeRoute;end",
         &implicit_intent) == KIRA_INTENT_OK);
 
-    assert(kira_intent_dispatch(&reg, &implicit_intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_dispatch(reg, &implicit_intent, &res) == KIRA_INTENT_OK);
     assert(res.explicit_package_match == false);
     assert(res.filter->target_os == KIRA_INTENT_TARGET_NATIVE);
     assert(strcmp(res.filter->package_name, "org.kiraos.browser") == 0);
@@ -263,15 +265,17 @@ static void test_explicit_package_and_priority_resolution(void) {
     /* C) resolve_all returns both matches ordered by priority descending */
     kira_intent_resolution_t all[4];
     size_t count = 0;
-    assert(kira_intent_resolve_all(&reg, &implicit_intent, all, 4U, &count) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve_all(reg, &implicit_intent, all, 4U, &count) == KIRA_INTENT_OK);
     assert(count == 2U);
     assert(strcmp(all[0].filter->package_name, "org.kiraos.browser") == 0);
     assert(strcmp(all[1].filter->package_name, "com.example.app") == 0);
+    free(reg);
 }
 
 static void test_mime_wildcard_priority_and_specificity(void) {
-    kira_intent_registry_t reg;
-    kira_intent_registry_init(&reg);
+    kira_intent_registry_t *reg = calloc(1, sizeof(*reg));
+    assert(reg != NULL);
+    kira_intent_registry_init(reg);
 
     // Filter 1: Generic (*/*), priority 10
     kira_intent_filter_t f_any;
@@ -279,7 +283,7 @@ static void test_mime_wildcard_priority_and_specificity(void) {
                             KIRA_INTENT_TARGET_WAYDROID, 10);
     kira_intent_filter_add_action(&f_any, "android.intent.action.VIEW");
     kira_intent_filter_add_mime_type(&f_any, "*/*");
-    assert(kira_intent_register_filter(&reg, &f_any) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_any) == KIRA_INTENT_OK);
 
     // Filter 2: Image wildcard (image/*), priority 10 (same priority, higher specificity)
     kira_intent_filter_t f_img;
@@ -287,7 +291,7 @@ static void test_mime_wildcard_priority_and_specificity(void) {
                             KIRA_INTENT_TARGET_NATIVE, 10);
     kira_intent_filter_add_action(&f_img, "android.intent.action.VIEW");
     kira_intent_filter_add_mime_type(&f_img, "image/*");
-    assert(kira_intent_register_filter(&reg, &f_img) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_img) == KIRA_INTENT_OK);
 
     /* Filter 3: Exact PNG (image/png), priority 10 (highest specificity) */
     kira_intent_filter_t f_png;
@@ -295,7 +299,7 @@ static void test_mime_wildcard_priority_and_specificity(void) {
                             KIRA_INTENT_TARGET_WAYDROID, 10);
     kira_intent_filter_add_action(&f_png, "android.intent.action.VIEW");
     kira_intent_filter_add_mime_type(&f_png, "image/png");
-    assert(kira_intent_register_filter(&reg, &f_png) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_png) == KIRA_INTENT_OK);
 
     /* Filter 4: Text plain (text/plain), priority 50 */
     kira_intent_filter_t f_txt;
@@ -303,7 +307,7 @@ static void test_mime_wildcard_priority_and_specificity(void) {
                             KIRA_INTENT_TARGET_NATIVE, 50);
     kira_intent_filter_add_action(&f_txt, "android.intent.action.VIEW");
     kira_intent_filter_add_mime_type(&f_txt, "text/plain");
-    assert(kira_intent_register_filter(&reg, &f_txt) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_txt) == KIRA_INTENT_OK);
 
     kira_intent_t intent;
     kira_intent_resolution_t res;
@@ -312,36 +316,38 @@ static void test_mime_wildcard_priority_and_specificity(void) {
     assert(kira_intent_parse_uri(
         "intent:///storage/pic.png#Intent;scheme=file;action=android.intent.action.VIEW;type=image/png;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "com.waydroid.pngpro") == 0);
 
     // image/jpeg -> image/* wins over */*
     assert(kira_intent_parse_uri(
         "intent:///storage/pic.jpg#Intent;scheme=content;action=android.intent.action.VIEW;type=image/jpeg;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "org.kiraos.gallery") == 0);
 
     /* text/plain -> native editor wins (priority 50 > 10) */
     assert(kira_intent_parse_uri(
         "intent:#Intent;action=android.intent.action.VIEW;type=text/plain;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "org.kiraos.editor") == 0);
 
     // Unregister exact PNG handler -> image/png now falls back to image/*
-    assert(kira_intent_unregister_filter(&reg, "com.waydroid.pngpro/.PngActivity") == KIRA_INTENT_OK);
+    assert(kira_intent_unregister_filter(reg, "com.waydroid.pngpro/.PngActivity") == KIRA_INTENT_OK);
     assert(kira_intent_parse_uri(
         "intent:#Intent;action=android.intent.action.VIEW;type=image/png;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "org.kiraos.gallery") == 0);
+    free(reg);
 }
 
 static void test_host_wildcard_and_defaults(void) {
-    kira_intent_registry_t reg;
-    kira_intent_registry_init(&reg);
-    assert(kira_intent_register_defaults(&reg) == KIRA_INTENT_OK);
+    kira_intent_registry_t *reg = calloc(1, sizeof(*reg));
+    assert(reg != NULL);
+    kira_intent_registry_init(reg);
+    assert(kira_intent_register_defaults(reg) == KIRA_INTENT_OK);
 
     /* Add a host-specific Waydroid handler for *.github.com with higher priority */
     kira_intent_filter_t f_gh;
@@ -351,7 +357,7 @@ static void test_host_wildcard_and_defaults(void) {
     kira_intent_filter_add_category(&f_gh, "android.intent.category.BROWSABLE");
     kira_intent_filter_add_scheme(&f_gh, "https");
     kira_intent_filter_add_host(&f_gh, "*.github.com");
-    assert(kira_intent_register_filter(&reg, &f_gh) == KIRA_INTENT_OK);
+    assert(kira_intent_register_filter(reg, &f_gh) == KIRA_INTENT_OK);
 
     kira_intent_t intent;
     kira_intent_resolution_t res;
@@ -360,23 +366,24 @@ static void test_host_wildcard_and_defaults(void) {
     assert(kira_intent_parse_uri(
         "intent://api.github.com/repos/kiraos#Intent;scheme=https;category=android.intent.category.BROWSABLE;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "com.github.android") == 0);
 
     /* kiraos.org does not match *.github.com, falls back to Native KiraOS Browser */
     assert(kira_intent_parse_uri(
         "intent://kiraos.org/release#Intent;scheme=https;category=android.intent.category.BROWSABLE;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_OK);
     assert(strcmp(res.filter->package_name, "org.kiraos.browser") == 0);
 
     /* Unmatched custom scheme returns NO_MATCH */
     assert(kira_intent_parse_uri(
         "intent://device/1#Intent;scheme=customproto;end",
         &intent) == KIRA_INTENT_OK);
-    assert(kira_intent_resolve(&reg, &intent, &res) == KIRA_INTENT_ERR_NO_MATCH);
+    assert(kira_intent_resolve(reg, &intent, &res) == KIRA_INTENT_ERR_NO_MATCH);
     assert(strcmp(kira_intent_err_str(KIRA_INTENT_ERR_NO_MATCH), "NO_MATCHING_ACTIVITY") == 0);
     assert(strcmp(kira_intent_target_os_str(KIRA_INTENT_TARGET_WAYDROID), "Waydroid-Android") == 0);
+    free(reg);
 }
 
 
@@ -444,35 +451,36 @@ static void test_format_uri_blocks_directive_injection_roundtrip(void) {
 }
 
 static void test_filter_bounds_and_registry_count_clamping(void) {
-    kira_intent_registry_t reg;
-    kira_intent_registry_init(&reg);
+    kira_intent_registry_t *reg = (kira_intent_registry_t *)calloc(1, sizeof(*reg));
+    assert(reg != NULL);
+    kira_intent_registry_init(reg);
 
     kira_intent_filter_t bad;
     kira_intent_filter_init(&bad, "org.kiraos.bad/.Act", "org.kiraos.bad",
                             KIRA_INTENT_TARGET_NATIVE, 10);
     bad.action_count = KIRA_INTENT_FILTER_MAX_ACTIONS + 1U;
-    assert(kira_intent_register_filter(&reg, &bad) == KIRA_INTENT_ERR_INVAL);
+    assert(kira_intent_register_filter(reg, &bad) == KIRA_INTENT_ERR_INVAL);
 
     bad.action_count = 0U;
     bad.category_count = KIRA_INTENT_FILTER_MAX_CATS + 1U;
-    assert(kira_intent_register_filter(&reg, &bad) == KIRA_INTENT_ERR_INVAL);
+    assert(kira_intent_register_filter(reg, &bad) == KIRA_INTENT_ERR_INVAL);
 
     bad.category_count = 0U;
     bad.scheme_count = KIRA_INTENT_FILTER_MAX_SCHEMES + 1U;
-    assert(kira_intent_register_filter(&reg, &bad) == KIRA_INTENT_ERR_INVAL);
+    assert(kira_intent_register_filter(reg, &bad) == KIRA_INTENT_ERR_INVAL);
 
     bad.scheme_count = 0U;
     bad.host_count = KIRA_INTENT_FILTER_MAX_HOSTS + 1U;
-    assert(kira_intent_register_filter(&reg, &bad) == KIRA_INTENT_ERR_INVAL);
+    assert(kira_intent_register_filter(reg, &bad) == KIRA_INTENT_ERR_INVAL);
 
     bad.host_count = 0U;
     bad.mime_type_count = KIRA_INTENT_FILTER_MAX_MIMES + 1U;
-    assert(kira_intent_register_filter(&reg, &bad) == KIRA_INTENT_ERR_INVAL);
-    assert(reg.count == 0U);
+    assert(kira_intent_register_filter(reg, &bad) == KIRA_INTENT_ERR_INVAL);
+    assert(reg->count == 0U);
 
-    /* Corrupt reg.count beyond KIRA_INTENT_MAX_FILTERS and verify resolve_all clamps safely */
-    assert(kira_intent_register_defaults(&reg) == KIRA_INTENT_OK);
-    reg.count = KIRA_INTENT_MAX_FILTERS + 10U;
+    /* Corrupt reg->count beyond KIRA_INTENT_MAX_FILTERS and verify resolve_all clamps safely */
+    assert(kira_intent_register_defaults(reg) == KIRA_INTENT_OK);
+    reg->count = KIRA_INTENT_MAX_FILTERS + 10U;
 
     kira_intent_t intent;
     assert(kira_intent_parse_uri(
@@ -481,9 +489,10 @@ static void test_filter_bounds_and_registry_count_clamping(void) {
 
     kira_intent_resolution_t results[8];
     size_t count = 0;
-    assert(kira_intent_resolve_all(&reg, &intent, results, 8U, &count) == KIRA_INTENT_OK);
+    assert(kira_intent_resolve_all(reg, &intent, results, 8U, &count) == KIRA_INTENT_OK);
     assert(count == 1U);
     assert(strcmp(results[0].filter->package_name, "org.kiraos.browser") == 0);
+    free(reg);
 }
 
 int main(void) {

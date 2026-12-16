@@ -468,28 +468,39 @@ static void test_software_bpf_vm_isa(void) {
 
 /* 7. Scale test (256 rules), error handling, disassembler, syscall lookup */
 static void test_scale_errors_and_disasm(void) {
-    kira_seccomp_policy_t pol;
-    struct sock_filter insns[1024];
+    kira_seccomp_policy_t *pol = calloc(1, sizeof(*pol));
+    kira_seccomp_policy_t *dup_pol = calloc(1, sizeof(*dup_pol));
+    struct sock_filter *insns = calloc(1024U, sizeof(*insns));
+    check_cond("Allocate seccomp scale test buffers", pol != NULL && dup_pol != NULL && insns != NULL);
+    if (!pol || !dup_pol || !insns) {
+        free(pol);
+        free(dup_pol);
+        free(insns);
+        return;
+    }
     size_t len = 0U;
 
     check_cond("Init scale policy",
-               kira_seccomp_policy_init(&pol, AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL()) == KIRA_SECCOMP_OK);
+               kira_seccomp_policy_init(pol, AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL()) == KIRA_SECCOMP_OK);
 
     for (int32_t i = 0; i < (int32_t)KIRA_SECCOMP_MAX_RULES; ++i) {
         kira_seccomp_action_t act = (i % 2 == 0)
             ? KIRA_SECCOMP_ALLOW()
             : KIRA_SECCOMP_ERRNO((uint16_t)(i + 1));
-        if (kira_seccomp_policy_add_rule(&pol, i, act) != KIRA_SECCOMP_OK) {
+        if (kira_seccomp_policy_add_rule(pol, i, act) != KIRA_SECCOMP_OK) {
             check_cond("Populate 256 rules", 0);
+            free(pol);
+            free(dup_pol);
+            free(insns);
             return;
         }
     }
-    check_cond("Populated maximum 256 rules", pol.rule_count == KIRA_SECCOMP_MAX_RULES);
+    check_cond("Populated maximum 256 rules", pol->rule_count == KIRA_SECCOMP_MAX_RULES);
     check_cond("257th rule rejected with KIRA_SECCOMP_ERR_FULL",
-               kira_seccomp_policy_add_rule(&pol, 300, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_ERR_FULL);
+               kira_seccomp_policy_add_rule(pol, 300, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_ERR_FULL);
 
     check_cond("Compile 256-rule policy succeeds (521 instructions)",
-               kira_seccomp_compile(&pol, insns, 1024U, &len) == KIRA_SECCOMP_OK && len == 521U);
+               kira_seccomp_compile(pol, insns, 1024U, &len) == KIRA_SECCOMP_OK && len == 521U);
 
     uint32_t ret = 0U;
     struct seccomp_data d0 = make_sc_data(AUDIT_ARCH_X86_64, 0, 0, 0, 0);
@@ -511,21 +522,20 @@ static void test_scale_errors_and_disasm(void) {
 
     /* Error handling checks */
     check_cond("Compile fails cleanly with BUFSIZE when cap too small",
-               kira_seccomp_compile(&pol, insns, 10U, &len) == KIRA_SECCOMP_ERR_BUFSIZE);
+               kira_seccomp_compile(pol, insns, 10U, &len) == KIRA_SECCOMP_ERR_BUFSIZE);
 
-    kira_seccomp_policy_t dup_pol;
-    (void)kira_seccomp_policy_init(&dup_pol, AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL());
+    (void)kira_seccomp_policy_init(dup_pol, AUDIT_ARCH_X86_64, KIRA_SECCOMP_KILL());
     check_cond("Add first rule for nr=5",
-               kira_seccomp_policy_add_rule(&dup_pol, 5, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_OK);
+               kira_seccomp_policy_add_rule(dup_pol, 5, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_OK);
     check_cond("Duplicate unconditional rule for nr=5 rejected",
-               kira_seccomp_policy_add_rule(&dup_pol, 5, KIRA_SECCOMP_KILL()) == KIRA_SECCOMP_ERR_DUPLICATE);
+               kira_seccomp_policy_add_rule(dup_pol, 5, KIRA_SECCOMP_KILL()) == KIRA_SECCOMP_ERR_DUPLICATE);
     check_cond("Negative syscall number rejected",
-               kira_seccomp_policy_add_rule(&dup_pol, -1, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_ERR_INVALID_SYSCALL);
+               kira_seccomp_policy_add_rule(dup_pol, -1, KIRA_SECCOMP_ALLOW()) == KIRA_SECCOMP_ERR_INVALID_SYSCALL);
 
     /* Disassembler & syscall lookup */
     size_t dlen = 0U;
     check_cond("Compile small policy for disassembler",
-               kira_seccomp_compile(&dup_pol, insns, 64U, &dlen) == KIRA_SECCOMP_OK);
+               kira_seccomp_compile(dup_pol, insns, 64U, &dlen) == KIRA_SECCOMP_OK);
     char disasm[1024];
     check_cond("Disassemble compiled bytecode succeeds",
                kira_seccomp_disasm(insns, dlen, disasm, sizeof(disasm)) == KIRA_SECCOMP_OK &&
@@ -542,6 +552,10 @@ static void test_scale_errors_and_disasm(void) {
                kira_seccomp_syscall_nr_x86_64("does_not_exist") == -1);
     check_cond("strerror returns non-empty string",
                strcmp(kira_seccomp_strerror(KIRA_SECCOMP_OK), "OK") == 0);
+
+    free(pol);
+    free(dup_pol);
+    free(insns);
 }
 
 /* 8. RFC-W18-T3-A: x32 ABI bypass closure & parse_u32_token overflow checks */

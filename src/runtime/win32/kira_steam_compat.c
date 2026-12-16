@@ -1824,18 +1824,19 @@ int kira_steam_compat_selftest(void) {
         return KIRA_STEAM_ERR_IO;
     }
 
+    kira_steam_game_t g;
+
     /* Verify bounded ACF parser without trailing NUL and embedded-NUL rejection */
     {
         static const char raw_acf[] =
             "\"AppState\" { \"appid\" \"620\" \"name\" \"Portal 2\" \"installdir\" \"Portal 2\" }XXXX";
-        kira_steam_game_t pg;
-        if (kira_steam_parse_acf_n(raw_acf, sizeof(raw_acf) - 5U, &pg) != KIRA_STEAM_OK ||
-            pg.appid != 620U) {
+        if (kira_steam_parse_acf_n(raw_acf, sizeof(raw_acf) - 5U, &g) != KIRA_STEAM_OK ||
+            g.appid != 620U) {
             return KIRA_STEAM_ERR_FORMAT;
         }
         static const char nul_acf[] =
             "\"AppState\" { \"appid\" \"620\"\0 \"name\" \"Portal 2\" \"installdir\" \"Portal 2\" }";
-        if (kira_steam_parse_acf_n(nul_acf, sizeof(nul_acf) - 1U, &pg) != KIRA_STEAM_ERR_SYNTAX) {
+        if (kira_steam_parse_acf_n(nul_acf, sizeof(nul_acf) - 1U, &g) != KIRA_STEAM_ERR_SYNTAX) {
             return KIRA_STEAM_ERR_FORMAT;
         }
     }
@@ -1916,7 +1917,6 @@ int kira_steam_compat_selftest(void) {
         goto cleanup;
     }
 
-    kira_steam_game_t g;
     memset(&g, 0, sizeof(g));
     g.appid = 620U;
     kira_steam_copy_str(g.name, sizeof(g.name), "Portal 2");

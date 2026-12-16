@@ -1,6 +1,7 @@
 #include "kira_horizon_dns.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define KIRA_NS_PER_SEC 1000000000ULL
@@ -441,10 +442,11 @@ int kira_horizon_resolve(const kira_horizon_table_t *tbl,
  *   effects:    none outside local stack frame.
  */
 int kira_horizon_selftest(void) {
-    kira_horizon_table_t tbl;
-    kira_horizon_cache_t cache;
+    kira_horizon_table_t *tbl = NULL;
+    kira_horizon_cache_t *cache = NULL;
     kira_egress_lease_t lease;
     int rc;
+    int ret = 0;
 
     if (sizeof(kira_horizon_hdr_t) != 64U) {
         return -1;
@@ -479,50 +481,63 @@ int kira_horizon_selftest(void) {
         return -4;
     }
 
+    tbl = (kira_horizon_table_t *)calloc(1U, sizeof(*tbl));
+    cache = (kira_horizon_cache_t *)calloc(1U, sizeof(*cache));
+    if (tbl == NULL || cache == NULL) {
+        ret = -ENOMEM;
+        goto out;
+    }
+
     /* Resolve, TTL clamp, rebinding block, cache hit, and epoch invalidation */
-    memset(&tbl, 0, sizeof(tbl));
-    memset(&cache, 0, sizeof(cache));
-    tbl.hdr.magic = KIRA_HORIZON_MAGIC;
-    tbl.hdr.version = KIRA_HORIZON_VERSION;
-    tbl.hdr.horizon_epoch = 1ULL;
-    tbl.hdr.route_count = 1U;
-    memcpy(tbl.routes[0].suffix, "corp.internal", sizeof("corp.internal"));
-    tbl.routes[0].upstream_ipv4 = 0x0A000035U;
-    tbl.routes[0].port = 53U;
+    tbl->hdr.magic = KIRA_HORIZON_MAGIC;
+    tbl->hdr.version = KIRA_HORIZON_VERSION;
+    tbl->hdr.horizon_epoch = 1ULL;
+    tbl->hdr.route_count = 1U;
+    memcpy(tbl->routes[0].suffix, "corp.internal", sizeof("corp.internal"));
+    tbl->routes[0].upstream_ipv4 = 0x0A000035U;
+    tbl->routes[0].port = 53U;
 
     /* Invalid qname -> -EINVAL */
-    if (kira_horizon_resolve(&tbl, &cache, "", 0x08080808U, 60U, 1000ULL, false, &lease) != -EINVAL) {
-        return -5;
+    if (kira_horizon_resolve(tbl, cache, "", 0x08080808U, 60U, 1000ULL, false, &lease) != -EINVAL) {
+        ret = -5;
+        goto out;
     }
 
     /* Rebinding on public domain -> -EACCES */
-    if (kira_horizon_resolve(&tbl, &cache, "example.com", 0x7F000001U, 60U, 1000ULL, false, &lease) != -EACCES) {
-        return -6;
+    if (kira_horizon_resolve(tbl, cache, "example.com", 0x7F000001U, 60U, 1000ULL, false, &lease) != -EACCES) {
+        ret = -6;
+        goto out;
     }
 
     /* Allowed private suffix -> 0 */
-    rc = kira_horizon_resolve(&tbl, &cache, "db.corp.internal", 0x0A010203U, 999U, 1000ULL, true, &lease);
+    rc = kira_horizon_resolve(tbl, cache, "db.corp.internal", 0x0A010203U, 999U, 1000ULL, true, &lease);
     if (rc != 0 ||
         lease.lease_expires_ns != 1000ULL + (300ULL * KIRA_NS_PER_SEC) ||
         lease.horizon_epoch != 1ULL ||
         lease.dst_port != 53U) {
-        return -7;
+        ret = -7;
+        goto out;
     }
 
     /* Cache hit keeps cached IP despite different answer_ipv4_host */
-    rc = kira_horizon_resolve(&tbl, &cache, "db.corp.internal", 0x0A090909U, 10U, 2000ULL, true, &lease);
+    rc = kira_horizon_resolve(tbl, cache, "db.corp.internal", 0x0A090909U, 10U, 2000ULL, true, &lease);
     if (rc != 0 || lease.dst_ipv4_be != kira_to_be32(0x0A010203U)) {
-        return -8;
+        ret = -8;
+        goto out;
     }
 
     /* Epoch bump invalidates cache */
-    tbl.hdr.horizon_epoch = 2ULL;
-    rc = kira_horizon_resolve(&tbl, &cache, "db.corp.internal", 0x0A090909U, 10U, 3000ULL, true, &lease);
+    tbl->hdr.horizon_epoch = 2ULL;
+    rc = kira_horizon_resolve(tbl, cache, "db.corp.internal", 0x0A090909U, 10U, 3000ULL, true, &lease);
     if (rc != 0 ||
         lease.dst_ipv4_be != kira_to_be32(0x0A090909U) ||
         lease.horizon_epoch != 2ULL) {
-        return -9;
+        ret = -9;
+        goto out;
     }
 
-    return 0;
+out:
+    free(cache);
+    free(tbl);
+    return ret;
 }

@@ -2961,7 +2961,15 @@ int8_t kira_dxvk_score_pipeline_pressure_i8(const kira_dxvk_compat_req_t *req,
     uint64_t capped_bytes = (req->pipeline_cache_bytes > req->pipeline_cache_budget_bytes)
                                 ? req->pipeline_cache_budget_bytes
                                 : req->pipeline_cache_bytes;
-    int32_t score = (int32_t)((capped_bytes * 48ULL) / req->pipeline_cache_budget_bytes);
+    uint64_t budget_bytes = req->pipeline_cache_budget_bytes;
+    if (capped_bytes > UINT64_MAX / 48ULL) {
+        capped_bytes >>= 6;
+        budget_bytes >>= 6;
+        if (budget_bytes == 0ULL) {
+            budget_bytes = 1ULL;
+        }
+    }
+    int32_t score = (int32_t)((capped_bytes * 48ULL) / budget_bytes);
 
     switch (sync_mode) {
         case KIRA_DXVK_SYNC_NTSYNC: break;

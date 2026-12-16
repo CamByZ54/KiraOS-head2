@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_uid_isolation_and_crud(void) {
@@ -212,9 +213,10 @@ static void test_per_op_auth_and_invalid_purpose(void) {
 }
 
 static void test_attestation_and_policy_enforcer(void) {
-    kira_aks_store_t store;
-    kira_aks_store_init(&store);
-    assert(kira_aks_configure_platform(&store, KIRA_AKS_BOOT_VERIFIED, true, 30100U, 202612U) == KIRA_AKS_OK);
+    kira_aks_store_t *store = calloc(1, sizeof(*store));
+    assert(store != NULL);
+    kira_aks_store_init(store);
+    assert(kira_aks_configure_platform(store, KIRA_AKS_BOOT_VERIFIED, true, 30100U, 202612U) == KIRA_AKS_OK);
 
     kira_aks_auth_attrs_t sb_attrs = {
         .purpose_mask = KIRA_AKS_PURPOSE_SIGN | KIRA_AKS_PURPOSE_VERIFY,
@@ -229,11 +231,11 @@ static void test_attestation_and_policy_enforcer(void) {
         .active_not_before_sec = 0U,
         .origination_expire_sec = 0U
     };
-    assert(kira_aks_register_key(&store, 10400U, "hw_attest_key", &sb_attrs, 1000U, NULL) == KIRA_AKS_OK);
+    assert(kira_aks_register_key(store, 10400U, "hw_attest_key", &sb_attrs, 1000U, NULL) == KIRA_AKS_OK);
 
     const uint8_t challenge[] = "waydroid-play-integrity-nonce-2026";
     kira_aks_attestation_t attest;
-    assert(kira_aks_generate_attestation(&store, 10400U, "hw_attest_key",
+    assert(kira_aks_generate_attestation(store, 10400U, "hw_attest_key",
                                          challenge, sizeof(challenge) - 1U,
                                          1050U, &attest) == KIRA_AKS_OK);
 
@@ -248,77 +250,82 @@ static void test_attestation_and_policy_enforcer(void) {
     };
 
     /* Valid attestation passes strict policy */
-    assert(kira_aks_verify_attestation(&store, &attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_OK);
+    assert(kira_aks_verify_attestation(store, &attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_OK);
 
     /* Wrong challenge fails */
     const uint8_t wrong_challenge[] = "wrong-nonce";
-    assert(kira_aks_verify_attestation(&store, &attest, wrong_challenge, sizeof(wrong_challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
+    assert(kira_aks_verify_attestation(store, &attest, wrong_challenge, sizeof(wrong_challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
 
     /* Tampered attestation field fails HMAC-SHA256 digest verification */
     kira_aks_attestation_t tampered = attest;
     tampered.os_patchlevel = 202701U;
-    assert(kira_aks_verify_attestation(&store, &tampered, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
+    assert(kira_aks_verify_attestation(store, &tampered, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
 
     /* Attestation generated under one store fails verification under another store with a different random root key */
-    kira_aks_store_t other_store;
-    kira_aks_store_init(&other_store);
-    assert(kira_aks_verify_attestation(&other_store, &attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
-    kira_aks_store_destroy(&other_store);
+    kira_aks_store_t *other_store = calloc(1, sizeof(*other_store));
+    assert(other_store != NULL);
+    kira_aks_store_init(other_store);
+    assert(kira_aks_verify_attestation(other_store, &attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
+    kira_aks_store_destroy(other_store);
+    free(other_store);
 
     /* Software-backed key fails TEE/StrongBox minimum security level policy */
     kira_aks_auth_attrs_t sw_attrs = sb_attrs;
     sw_attrs.security_level = KIRA_AKS_SEC_SOFTWARE;
-    assert(kira_aks_register_key(&store, 10400U, "sw_key", &sw_attrs, 1060U, NULL) == KIRA_AKS_OK);
+    assert(kira_aks_register_key(store, 10400U, "sw_key", &sw_attrs, 1060U, NULL) == KIRA_AKS_OK);
     kira_aks_attestation_t sw_attest;
-    assert(kira_aks_generate_attestation(&store, 10400U, "sw_key",
+    assert(kira_aks_generate_attestation(store, 10400U, "sw_key",
                                          challenge, sizeof(challenge) - 1U,
                                          1065U, &sw_attest) == KIRA_AKS_OK);
-    assert(kira_aks_verify_attestation(&store, &sw_attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
+    assert(kira_aks_verify_attestation(store, &sw_attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
 
     /* Unlocked bootloader fails require_boot_locked policy */
-    assert(kira_aks_configure_platform(&store, KIRA_AKS_BOOT_UNVERIFIED, false, 30100U, 202612U) == KIRA_AKS_OK);
+    assert(kira_aks_configure_platform(store, KIRA_AKS_BOOT_UNVERIFIED, false, 30100U, 202612U) == KIRA_AKS_OK);
     kira_aks_attestation_t unlocked_attest;
-    assert(kira_aks_generate_attestation(&store, 10400U, "hw_attest_key",
+    assert(kira_aks_generate_attestation(store, 10400U, "hw_attest_key",
                                          challenge, sizeof(challenge) - 1U,
                                          1070U, &unlocked_attest) == KIRA_AKS_OK);
-    assert(kira_aks_verify_attestation(&store, &unlocked_attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
+    assert(kira_aks_verify_attestation(store, &unlocked_attest, challenge, sizeof(challenge) - 1U, &strict_policy) == KIRA_AKS_ERR_ATTEST_FAIL);
 
     /* String helpers sanity check */
     assert(strcmp(kira_aks_security_level_str(KIRA_AKS_SEC_STRONGBOX), "STRONGBOX") == 0);
     assert(strcmp(kira_aks_deny_reason_str(KIRA_AKS_DENY_UID_ISOLATION), "UID_ISOLATION") == 0);
 
-    kira_aks_store_destroy(&store);
+    kira_aks_store_destroy(store);
+    free(store);
 }
 
 static void test_rfc_w16_csprng_seed_and_zeroize(void) {
     /* 1. Random init generates distinct non-zero root keys across stores */
-    kira_aks_store_t rand_a;
-    kira_aks_store_t rand_b;
-    kira_aks_store_init(&rand_a);
-    kira_aks_store_init(&rand_b);
+    kira_aks_store_t *rand_a = calloc(1, sizeof(*rand_a));
+    kira_aks_store_t *rand_b = calloc(1, sizeof(*rand_b));
+    assert(rand_a != NULL && rand_b != NULL);
+    kira_aks_store_init(rand_a);
+    kira_aks_store_init(rand_b);
 
     uint8_t zeros[KIRA_AKS_DIGEST_LEN];
     memset(zeros, 0, sizeof(zeros));
 
-    assert(memcmp(rand_a.root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) != 0);
-    assert(memcmp(rand_b.root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) != 0);
-    assert(memcmp(rand_a.root_attest_key, rand_b.root_attest_key, KIRA_AKS_DIGEST_LEN) != 0);
+    assert(memcmp(rand_a->root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) != 0);
+    assert(memcmp(rand_b->root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) != 0);
+    assert(memcmp(rand_a->root_attest_key, rand_b->root_attest_key, KIRA_AKS_DIGEST_LEN) != 0);
 
     /* 2. Seeded init validation and deterministic HMAC-SHA256 digests */
     assert(kira_aks_store_init_with_seed(NULL, zeros) == KIRA_AKS_ERR_INVAL);
-    assert(kira_aks_store_init_with_seed(&rand_a, NULL) == KIRA_AKS_ERR_INVAL);
+    assert(kira_aks_store_init_with_seed(rand_a, NULL) == KIRA_AKS_ERR_INVAL);
 
     uint8_t seed[KIRA_AKS_DIGEST_LEN];
     for (size_t i = 0U; i < KIRA_AKS_DIGEST_LEN; ++i) {
         seed[i] = (uint8_t)(0xA0U + i);
     }
 
-    kira_aks_store_t det_a;
-    kira_aks_store_t det_b;
-    assert(kira_aks_store_init_with_seed(&det_a, seed) == KIRA_AKS_OK);
-    assert(kira_aks_store_init_with_seed(&det_b, seed) == KIRA_AKS_OK);
-    assert(memcmp(det_a.root_attest_key, seed, KIRA_AKS_DIGEST_LEN) == 0);
-    assert(memcmp(det_a.root_attest_key, det_b.root_attest_key, KIRA_AKS_DIGEST_LEN) == 0);
+    kira_aks_store_t *det_a = calloc(1, sizeof(*det_a));
+    kira_aks_store_t *det_b = calloc(1, sizeof(*det_b));
+    assert(det_a != NULL && det_b != NULL);
+    assert(kira_aks_store_init_with_seed(det_a, seed) == KIRA_AKS_OK);
+    assert(kira_aks_store_init_with_seed(det_b, seed) == KIRA_AKS_OK);
+    assert(memcmp(det_a->root_attest_key, seed, KIRA_AKS_DIGEST_LEN) == 0);
+    assert(memcmp(det_a->root_attest_key, det_b->root_attest_key, KIRA_AKS_DIGEST_LEN) == 0);
 
     kira_aks_auth_attrs_t attrs = {
         .purpose_mask = KIRA_AKS_PURPOSE_SIGN | KIRA_AKS_PURPOSE_VERIFY,
@@ -336,17 +343,17 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
 
     kira_aks_key_entry_t entry_a;
     kira_aks_key_entry_t entry_b;
-    assert(kira_aks_register_key(&det_a, 10500U, "det_key", &attrs, 2000U, &entry_a) == KIRA_AKS_OK);
-    assert(kira_aks_register_key(&det_b, 10500U, "det_key", &attrs, 2000U, &entry_b) == KIRA_AKS_OK);
+    assert(kira_aks_register_key(det_a, 10500U, "det_key", &attrs, 2000U, &entry_a) == KIRA_AKS_OK);
+    assert(kira_aks_register_key(det_b, 10500U, "det_key", &attrs, 2000U, &entry_b) == KIRA_AKS_OK);
     assert(memcmp(entry_a.key_blob_digest, entry_b.key_blob_digest, KIRA_AKS_DIGEST_LEN) == 0);
 
     const uint8_t challenge[] = "rfc-w16-deterministic-hmac-test";
     kira_aks_attestation_t att_a;
     kira_aks_attestation_t att_b;
-    assert(kira_aks_generate_attestation(&det_a, 10500U, "det_key",
+    assert(kira_aks_generate_attestation(det_a, 10500U, "det_key",
                                          challenge, sizeof(challenge) - 1U,
                                          2050U, &att_a) == KIRA_AKS_OK);
-    assert(kira_aks_generate_attestation(&det_b, 10500U, "det_key",
+    assert(kira_aks_generate_attestation(det_b, 10500U, "det_key",
                                          challenge, sizeof(challenge) - 1U,
                                          2050U, &att_b) == KIRA_AKS_OK);
     assert(memcmp(att_a.attestation_digest, att_b.attestation_digest, KIRA_AKS_DIGEST_LEN) == 0);
@@ -360,7 +367,7 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
         .min_os_patchlevel = 202612U,
         .required_purpose_mask = KIRA_AKS_PURPOSE_SIGN
     };
-    assert(kira_aks_verify_attestation(&det_b, &att_a, challenge, sizeof(challenge) - 1U, &pol) == KIRA_AKS_OK);
+    assert(kira_aks_verify_attestation(det_b, &att_a, challenge, sizeof(challenge) - 1U, &pol) == KIRA_AKS_OK);
 
     /* 3. kira_aks_zeroize wipes buffers and kira_aks_store_destroy wipes root_attest_key + slots */
     uint8_t secret[32];
@@ -368,15 +375,19 @@ static void test_rfc_w16_csprng_seed_and_zeroize(void) {
     kira_aks_zeroize(secret, sizeof(secret));
     assert(memcmp(secret, zeros, sizeof(secret)) == 0);
 
-    kira_aks_store_destroy(&det_a);
-    assert(memcmp(det_a.root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) == 0);
-    assert(det_a.key_count == 0U);
-    assert(!det_a.keys[0].in_use);
-    assert(memcmp(det_a.keys[0].key_blob_digest, zeros, KIRA_AKS_DIGEST_LEN) == 0);
+    kira_aks_store_destroy(det_a);
+    assert(memcmp(det_a->root_attest_key, zeros, KIRA_AKS_DIGEST_LEN) == 0);
+    assert(det_a->key_count == 0U);
+    assert(!det_a->keys[0].in_use);
+    assert(memcmp(det_a->keys[0].key_blob_digest, zeros, KIRA_AKS_DIGEST_LEN) == 0);
 
-    kira_aks_store_destroy(&det_b);
-    kira_aks_store_destroy(&rand_a);
-    kira_aks_store_destroy(&rand_b);
+    kira_aks_store_destroy(det_b);
+    kira_aks_store_destroy(rand_a);
+    kira_aks_store_destroy(rand_b);
+    free(det_b);
+    free(det_a);
+    free(rand_b);
+    free(rand_a);
 }
 
 int main(void) {

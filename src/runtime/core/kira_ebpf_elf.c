@@ -91,6 +91,53 @@ const char *kira_ebpf_status_str(kira_ebpf_status_t status) {
 }
 
 /*
+ * Score an eBPF instruction stream for structural anomalies using 0-float INT8 math.
+ *
+ * Contract:
+ *   requires:   insns == NULL || insns[0..insn_cnt-1] is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL/empty/oversized streams).
+ *               Returns 0 for a bounded instruction stream with valid registers,
+ *               forward-only jumps, no R10 writes, and trailing BPF_EXIT.
+ *   terminates: Always terminates in O(insn_cnt) time (bounded by KIRA_EBPF_MAX_INSNS).
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static inline int8_t ebpf_prog_anomaly_guard_i8(const kira_ebpf_insn_t *insns,
+                                                size_t insn_cnt) {
+    if (insns == NULL || insn_cnt == 0U || insn_cnt > KIRA_EBPF_MAX_INSNS) {
+        return (int8_t)127;
+    }
+    int32_t score = 0;
+    for (size_t pc = 0U; pc < insn_cnt; pc++) {
+        const kira_ebpf_insn_t *in = &insns[pc];
+        if (in->dst_reg >= KIRA_EBPF_MAX_REGS || in->src_reg >= KIRA_EBPF_MAX_REGS) {
+            score += 32;
+        }
+        uint8_t cls = (uint8_t)(in->code & KIRA_EBPF_CLASS_MASK);
+        if ((cls == KIRA_EBPF_ALU64 || cls == KIRA_EBPF_LDX) &&
+            in->dst_reg == KIRA_EBPF_REG_10) {
+            score += 48;
+        }
+        if (cls == KIRA_EBPF_JMP) {
+            uint8_t op = (uint8_t)(in->code & KIRA_EBPF_OP_MASK);
+            if (op != KIRA_EBPF_EXIT && in->off < 0) {
+                score += 48;
+            }
+        }
+        if (score >= 127) {
+            return (int8_t)127;
+        }
+    }
+    if (insns[insn_cnt - 1U].code != (uint8_t)(KIRA_EBPF_JMP | KIRA_EBPF_EXIT)) {
+        score += 64;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Statically verify a KiraOS eBPF instruction sequence for DAG safety, bounds, and exit.
  *
  * Contract:

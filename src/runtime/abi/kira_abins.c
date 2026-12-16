@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "kira_abins.h"
 #include "kira_hugepage.h"
 
@@ -418,8 +422,8 @@ static const kira_abins_lib_t *abins_table_lookup(const kira_abins_lib_t *table,
         if (slot->occupied == 0u) {
             return NULL;
         }
-        if (slot->ns_id == ns_id &&
-            slot->name_hash == name_hash &&
+        if (slot->name_hash == name_hash &&
+            slot->ns_id == ns_id &&
             memcmp(slot->name, name, name_len) == 0 &&
             slot->name[name_len] == '\0') {
             return slot;
@@ -896,7 +900,16 @@ static int abins_ext_libs_bind_huge(kira_abins_ctx_t *ctx,
     while ((size_t)cap_pow2 <= (max_entries >> 1u) && cap_pow2 <= (UINT32_MAX >> 1u)) {
         cap_pow2 <<= 1u;
     }
-    return kira_abins_ctx_set_ext_libs(ctx, (kira_abins_lib_t *)buf->ptr, cap_pow2);
+    kira_abins_lib_t *ext_libs = (kira_abins_lib_t *)buf->ptr;
+    if (buf->mapped_len > 0u &&
+        abins_ptr_is_aligned(ext_libs, _Alignof(kira_abins_lib_t)) &&
+        kira_huge_dontneed(buf->ptr, buf->mapped_len)) {
+        ctx->ext_libs = ext_libs;
+        ctx->ext_lib_cap = cap_pow2;
+        ctx->ext_lib_count = 0u;
+        return KIRA_ABINS_OK;
+    }
+    return kira_abins_ctx_set_ext_libs(ctx, ext_libs, cap_pow2);
 }
 
 /*

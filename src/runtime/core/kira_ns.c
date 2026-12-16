@@ -3323,7 +3323,7 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
 
-    /* 5. 2 MiB MADV_HUGEPAGE mount table & snapshot arenas (> 4 MiB, no 4 MiB cap) */
+    /* 5. 2 MiB MADV_HUGEPAGE mount table (> 4 MiB, no 4 MiB cap) */
     kira_ns_mount_table_t mtable;
     size_t large_entries = ((5U * 1024U * 1024U) / sizeof(kira_ns_mount_entry_t)) + 16U;
     if (kira_ns_mount_table_alloc(large_entries, &mtable) != 0 ||
@@ -3338,16 +3338,6 @@ int kira_ns_hardening_selftest(void) {
         kira_ns_mount_table_free(&mtable);
         return -1;
     }
-
-    kira_ns_snapshot_arena_t sarena;
-    if (kira_ns_snapshot_arena_alloc(128U, &sarena) != 0 ||
-        !sarena.initialized ||
-        sarena.arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
-        kira_ns_snapshot_arena_free(&sarena);
-        kira_ns_mount_table_free(&mtable);
-        return -1;
-    }
-    kira_ns_snapshot_arena_free(&sarena);
 
     /* 6. UTS / PID / isolation negative-input & path-traversal guards */
     if (kira_ns_setup_uts(NULL, NULL) != -EINVAL ||
@@ -3378,6 +3368,28 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
 
+    kira_ns_lsm_status_t lsm_weak;
+    memset(&lsm_weak, 0, sizeof(lsm_weak));
+    if (kira_ns_lsm_anomaly_guard_i8(&lsm_weak, &exposed, &mtable, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score < 40 ||
+        (anom_mask & KIRA_NS_ANOMALY_NO_LSM) == 0U ||
+        (anom_mask & KIRA_NS_ANOMALY_SECCOMP_OFF) == 0U ||
+        (anom_mask & KIRA_NS_ANOMALY_SHARED_MOUNT) == 0U) {
+        kira_ns_mount_table_free(&mtable);
+        return -1;
+    }
+    kira_ns_mount_table_free(&mtable);
+
+    kira_ns_snapshot_arena_t sarena;
+    if (kira_ns_snapshot_arena_alloc(128U, &sarena) != 0 ||
+        !sarena.initialized ||
+        sarena.arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_ns_snapshot_arena_free(&sarena);
+        return -1;
+    }
+    kira_ns_snapshot_arena_free(&sarena);
+
     kira_ns_lsm_status_t lsm_strong;
     memset(&lsm_strong, 0, sizeof(lsm_strong));
     lsm_strong.active_lsm_mask = KIRA_LSM_CAPABILITY | KIRA_LSM_LANDLOCK | KIRA_LSM_YAMA;
@@ -3388,7 +3400,6 @@ int kira_ns_hardening_selftest(void) {
 
     kira_ns_mount_table_t priv_mounts;
     if (kira_ns_mount_table_alloc(16U, &priv_mounts) != 0) {
-        kira_ns_mount_table_free(&mtable);
         return -1;
     }
     priv_mounts.count = 1U;
@@ -3399,25 +3410,10 @@ int kira_ns_hardening_selftest(void) {
                                      &anom_score, &anom_mask) != KIRA_NS_GUARD_ALLOW ||
         anom_score != 0 || anom_mask != 0U) {
         kira_ns_mount_table_free(&priv_mounts);
-        kira_ns_mount_table_free(&mtable);
-        return -1;
-    }
-
-    kira_ns_lsm_status_t lsm_weak;
-    memset(&lsm_weak, 0, sizeof(lsm_weak));
-    if (kira_ns_lsm_anomaly_guard_i8(&lsm_weak, &exposed, &mtable, 40,
-                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
-        anom_score < 40 ||
-        (anom_mask & KIRA_NS_ANOMALY_NO_LSM) == 0U ||
-        (anom_mask & KIRA_NS_ANOMALY_SECCOMP_OFF) == 0U ||
-        (anom_mask & KIRA_NS_ANOMALY_SHARED_MOUNT) == 0U) {
-        kira_ns_mount_table_free(&priv_mounts);
-        kira_ns_mount_table_free(&mtable);
         return -1;
     }
 
     kira_ns_mount_table_free(&priv_mounts);
-    kira_ns_mount_table_free(&mtable);
 
     return 0;
 }

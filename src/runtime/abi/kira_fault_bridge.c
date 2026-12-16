@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "kira_fault_bridge.h"
 #include "kira_hugepage.h"
 #include "kira_abins.h"
@@ -318,7 +322,6 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
             continue;
         }
 
-        memset(&candidate, 0, sizeof(candidate));
         n = count;
         if (n > capacity) {
             malformed = true;
@@ -1138,6 +1141,15 @@ static kira_fb_err_t kira_fb_arena_view_bind_huge(kira_fb_arena_view_t *view,
         return KIRA_FB_ERR_INVALID;
     }
     uint32_t cap_u32 = (entries_cap > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)entries_cap;
+    if (buf->mapped_len > 0u && kira_huge_dontneed(buf->ptr, buf->mapped_len)) {
+        memset(view, 0, sizeof(*view));
+        atomic_init(&view->seqlock, 0ULL);
+        view->count = 0u;
+        view->capacity = cap_u32;
+        view->sealed = 0u;
+        view->entries = (kira_fb_unwind_entry_t *)buf->ptr;
+        return KIRA_FB_OK;
+    }
     return kira_fb_arena_view_init(view, (kira_fb_unwind_entry_t *)buf->ptr, cap_u32);
 }
 

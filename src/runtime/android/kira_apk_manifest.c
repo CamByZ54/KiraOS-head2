@@ -1062,6 +1062,9 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
         kira_axml_buf_push_u32(&out, str_offsets[i]);
     }
     kira_axml_buf_push_bytes(&out, str_data.data, str_data.len);
+    free(str_data.data);
+    str_data.data = NULL;
+    str_data.cap = 0U;
 
     /* 3. RES_XML_RESOURCE_MAP_TYPE chunk (5 standard Android attr IDs) */
     static const uint32_t k_res_ids[5] = {

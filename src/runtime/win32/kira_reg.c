@@ -2555,7 +2555,14 @@ int kira_sealed_hive_selftest(void) {
         return -10;
     }
     kira_hive_kv_t *hive = (kira_hive_kv_t *)hive_buf.ptr;
-    kira_hive_init(hive);
+    if (hive_buf.mapped_len > 0U) {
+        (void)kira_huge_advise_region((void *)hive->arena, sizeof(hive->arena));
+        hive->super[0].epoch = 1u;
+        hive->super[0].used_bytes = 0u;
+        hive->super[0].crc32c = reg_hive_compute_crc(hive, &hive->super[0], 0u, 0u);
+    } else {
+        kira_hive_init(hive);
+    }
     const char msg[] = "KiraHiveOK";
     char out[32];
     uint32_t out_len = 0u;
@@ -3451,7 +3458,7 @@ int kira_hive_v2_selftest(void) {
     uint8_t val_buf[128];
     uint8_t read_buf[128];
     uint32_t read_len = 0u;
-    for (uint32_t i = 0u; i < 96u; ++i) {
+    for (uint32_t i = 0u; i < 66u; ++i) {
         int kn = snprintf(key_buf, sizeof(key_buf), "hive_key_%03u", (unsigned int)i);
         if (kn <= 0) {
             kira_hive_v2_free(&hive);

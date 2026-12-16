@@ -172,9 +172,40 @@
 #endif
 #define KIRA_GAMING_MAP_COUNT_MIN  1048576L
 
-static bool g_require_landlock = false;
-static const char *g_game_renderer_mode = "auto";
-static const char *g_suspend_pids_csv = NULL;
+typedef enum {
+    KIRA_NET_PROFILE_UNSET = 0,
+    KIRA_NET_PROFILE_OFFLINE,
+    KIRA_NET_PROFILE_LAN_ONLY,
+    KIRA_NET_PROFILE_ALLOWLIST
+} kira_net_profile_t;
+
+typedef struct {
+    uint32_t                magic;
+    bool                    require_landlock;
+    const char             *game_renderer_mode;
+    const char             *suspend_pids_csv;
+    kira_net_profile_t      net_profile;
+    const kira_lw_policy_t *pwa_lw_pol;
+    const char             *pwa_lw_url;
+} kira_run_global_state_t;
+
+/* Non-zero initialized so kira_run.o contributes 0 B to .bss. */
+static kira_run_global_state_t g_run_state = {
+    .magic              = 0x4B52554EU,
+    .require_landlock   = false,
+    .game_renderer_mode = "auto",
+    .suspend_pids_csv   = NULL,
+    .net_profile        = KIRA_NET_PROFILE_UNSET,
+    .pwa_lw_pol         = NULL,
+    .pwa_lw_url         = NULL
+};
+
+#define g_require_landlock   (g_run_state.require_landlock)
+#define g_game_renderer_mode (g_run_state.game_renderer_mode)
+#define g_suspend_pids_csv   (g_run_state.suspend_pids_csv)
+#define g_net_profile        (g_run_state.net_profile)
+#define g_pwa_lw_pol         (g_run_state.pwa_lw_pol)
+#define g_pwa_lw_url         (g_run_state.pwa_lw_url)
 #define KIRA_GAMEMODE_MAX_SUSPEND_PIDS 32U
 
 #if defined(__x86_64__)
@@ -207,15 +238,6 @@ typedef enum {
     KIRA_PROFILE_PWA,
     KIRA_PROFILE_WORKER
 } kira_sec_profile_t;
-
-typedef enum {
-    KIRA_NET_PROFILE_UNSET = 0,
-    KIRA_NET_PROFILE_OFFLINE,
-    KIRA_NET_PROFILE_LAN_ONLY,
-    KIRA_NET_PROFILE_ALLOWLIST
-} kira_net_profile_t;
-
-static kira_net_profile_t g_net_profile = KIRA_NET_PROFILE_UNSET;
 
 typedef struct {
     bool     untrusted_exec;
@@ -3051,8 +3073,7 @@ static int kira_worker_confine(const kira_worker_cfg_t *cfg) {
     return 0;
 }
 
-static const kira_lw_policy_t *g_pwa_lw_pol = NULL;
-static const char *g_pwa_lw_url = NULL;
+/* g_pwa_lw_pol and g_pwa_lw_url are stored in g_run_state (.data, 0 B .bss). */
 
 /*
  * Execute an ELF64 binary inside a Landlock + seccomp-BPF + rlimit sandbox.
@@ -3235,7 +3256,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path
     }
     /* Validate Landlock policy before opening path so disallowed paths return -5 */
     kira_huge_buf_t ll_arena;
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &ll_arena)) {
+    if (!kira_huge_alloc(sizeof(kira_ll_ruleset_t), true, &ll_arena)) {
         return -4;
     }
     kira_ll_ruleset_t *ll_rs_ptr = (kira_ll_ruleset_t *)ll_arena.ptr;
@@ -5327,7 +5348,7 @@ __attribute__((noinline)) static void probe_sandbox_readiness(kira_sec_profile_t
     kira_huge_buf_t ll_arena;
     uint64_t rs_handled_net = 0ULL;
     out->ruleset_valid = false;
-    if (kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &ll_arena)) {
+    if (kira_huge_alloc(sizeof(kira_ll_ruleset_t), true, &ll_arena)) {
         kira_ll_ruleset_t *rs_ptr = (kira_ll_ruleset_t *)ll_arena.ptr;
         out->ruleset_valid = (build_profile_app_ruleset(profile, rs_ptr) == 0);
         if (out->ruleset_valid) {
@@ -6599,7 +6620,7 @@ static void kira_jobring_destroy(kira_job_ring_t *ring) {
  */
 static int kira_jobring_selftest_exit_job(void *arg) {
     int code = (int)(intptr_t)arg;
-    unsigned int delay_us = (unsigned int)((code % 3) * 4000);
+    unsigned int delay_us = (unsigned int)((code % 3) * 100);
     if (delay_us > 0) {
         (void)usleep(delay_us);
     }

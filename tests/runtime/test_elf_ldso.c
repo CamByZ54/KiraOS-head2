@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct {
@@ -245,35 +246,36 @@ static void test_runpath_hijack_audit_and_secure_origin(void) {
 }
 
 static void test_diamond_dag_init_fini_and_bfs(void) {
-    kira_ldso_graph_t g;
-    kira_ldso_graph_init(&g);
+    kira_ldso_graph_t *g = calloc(1, sizeof(*g));
+    assert(g != NULL);
+    kira_ldso_graph_init(g);
 
     int idx_app = -1, idx_ui = -1, idx_net = -1, idx_core = -1, idx_libc = -1;
-    assert(kira_ldso_graph_add_dso(&g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libui.so.1", "/lib64/libui.so.1", 0x7f0001000000ULL, false, &idx_ui) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libnet.so.1", "/lib64/libnet.so.1", 0x7f0002000000ULL, false, &idx_net) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libcore.so.1", "/lib64/libcore.so.1", 0x7f0003000000ULL, false, &idx_core) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libc.so.6", "/lib64/libc.so.6", 0x7f0004000000ULL, false, &idx_libc) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libui.so.1", "/lib64/libui.so.1", 0x7f0001000000ULL, false, &idx_ui) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libnet.so.1", "/lib64/libnet.so.1", 0x7f0002000000ULL, false, &idx_net) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libcore.so.1", "/lib64/libcore.so.1", 0x7f0003000000ULL, false, &idx_core) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libc.so.6", "/lib64/libc.so.6", 0x7f0004000000ULL, false, &idx_libc) == KIRA_LDSO_OK);
 
     /* Duplicate SONAME must fail */
-    assert(kira_ldso_graph_add_dso(&g, "libc.so.6", "/usr/lib64/libc.so.6", 0, false, NULL) == KIRA_LDSO_ERR_DUP_DSO);
+    assert(kira_ldso_graph_add_dso(g, "libc.so.6", "/usr/lib64/libc.so.6", 0, false, NULL) == KIRA_LDSO_ERR_DUP_DSO);
 
     /* Diamond: app -> {libui, libnet}, libui -> libcore, libnet -> libcore, libcore -> libc */
-    assert(kira_ldso_graph_add_needed(&g, idx_app, "libui.so.1") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_app, "libnet.so.1") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_ui, "libcore.so.1") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_net, "libcore.so.1") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_core, "libc.so.6") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_app, "libui.so.1") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_app, "libnet.so.1") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_ui, "libcore.so.1") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_net, "libcore.so.1") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_core, "libc.so.6") == KIRA_LDSO_OK);
 
     /* Diamond is acyclic */
     size_t cycle_len = 99;
-    assert(!kira_ldso_graph_detect_cycle(&g, NULL, 0, &cycle_len));
+    assert(!kira_ldso_graph_detect_cycle(g, NULL, 0, &cycle_len));
     assert(cycle_len == 0U);
 
     /* BFS load order: app, libui, libnet, libcore, libc */
     int bfs[16];
     size_t bfs_n = 0;
-    assert(kira_ldso_graph_compute_bfs_order(&g, bfs, 16, &bfs_n) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_compute_bfs_order(g, bfs, 16, &bfs_n) == KIRA_LDSO_OK);
     assert(bfs_n == 5U);
     assert(bfs[0] == idx_app);
     assert(bfs[1] == idx_ui);
@@ -284,7 +286,7 @@ static void test_diamond_dag_init_fini_and_bfs(void) {
     /* DT_INIT_ARRAY topological order: dependencies strictly before dependents */
     int init_ord[16];
     size_t init_n = 0;
-    assert(kira_ldso_graph_compute_init_order(&g, init_ord, 16, &init_n) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_compute_init_order(g, init_ord, 16, &init_n) == KIRA_LDSO_OK);
     assert(init_n == 5U);
     assert(find_pos_in_order(init_ord, init_n, idx_libc) < find_pos_in_order(init_ord, init_n, idx_core));
     assert(find_pos_in_order(init_ord, init_n, idx_core) < find_pos_in_order(init_ord, init_n, idx_ui));
@@ -297,34 +299,36 @@ static void test_diamond_dag_init_fini_and_bfs(void) {
     /* DT_FINI_ARRAY teardown order: exact reverse of DT_INIT_ARRAY */
     int fini_ord[16];
     size_t fini_n = 0;
-    assert(kira_ldso_graph_compute_fini_order(&g, fini_ord, 16, &fini_n) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_compute_fini_order(g, fini_ord, 16, &fini_n) == KIRA_LDSO_OK);
     assert(fini_n == init_n);
     for (size_t i = 0; i < init_n; i++) {
         assert(fini_ord[i] == init_ord[init_n - 1U - i]);
     }
     assert(fini_ord[0] == idx_app);
     assert(fini_ord[fini_n - 1U] == idx_libc);
+    free(g);
 }
 
 static void test_cycle_and_missing_dep_detection(void) {
     /* 3-node cycle: app -> libA -> libB -> libC -> libA */
-    kira_ldso_graph_t g;
-    kira_ldso_graph_init(&g);
+    kira_ldso_graph_t *g = calloc(1, sizeof(*g));
+    assert(g != NULL);
+    kira_ldso_graph_init(g);
 
     int idx_app = -1, idx_a = -1, idx_b = -1, idx_c = -1;
-    assert(kira_ldso_graph_add_dso(&g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libA.so", "/lib64/libA.so", 0x1000000ULL, false, &idx_a) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libB.so", "/lib64/libB.so", 0x2000000ULL, false, &idx_b) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libC.so", "/lib64/libC.so", 0x3000000ULL, false, &idx_c) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libA.so", "/lib64/libA.so", 0x1000000ULL, false, &idx_a) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libB.so", "/lib64/libB.so", 0x2000000ULL, false, &idx_b) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libC.so", "/lib64/libC.so", 0x3000000ULL, false, &idx_c) == KIRA_LDSO_OK);
 
-    assert(kira_ldso_graph_add_needed(&g, idx_app, "libA.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_a, "libB.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_b, "libC.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_c, "libA.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_app, "libA.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_a, "libB.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_b, "libC.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_c, "libA.so") == KIRA_LDSO_OK);
 
     int cycle_nodes[8];
     size_t cycle_len = 0;
-    assert(kira_ldso_graph_detect_cycle(&g, cycle_nodes, 8, &cycle_len));
+    assert(kira_ldso_graph_detect_cycle(g, cycle_nodes, 8, &cycle_len));
     assert(cycle_len == 3U);
     assert(cycle_nodes[0] == idx_a);
     assert(cycle_nodes[1] == idx_b);
@@ -332,26 +336,31 @@ static void test_cycle_and_missing_dep_detection(void) {
 
     int ord[8];
     size_t ord_n = 0;
-    assert(kira_ldso_graph_compute_init_order(&g, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
-    assert(kira_ldso_graph_compute_fini_order(&g, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
+    assert(kira_ldso_graph_compute_init_order(g, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
+    assert(kira_ldso_graph_compute_fini_order(g, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
+    free(g);
 
     /* Self-cycle: libself -> libself */
-    kira_ldso_graph_t g_self;
-    kira_ldso_graph_init(&g_self);
+    kira_ldso_graph_t *g_self = calloc(1, sizeof(*g_self));
+    assert(g_self != NULL);
+    kira_ldso_graph_init(g_self);
     int idx_self = -1;
-    assert(kira_ldso_graph_add_dso(&g_self, "libself.so", "/lib64/libself.so", 0x1000ULL, true, &idx_self) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g_self, idx_self, "libself.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_detect_cycle(&g_self, cycle_nodes, 8, &cycle_len));
+    assert(kira_ldso_graph_add_dso(g_self, "libself.so", "/lib64/libself.so", 0x1000ULL, true, &idx_self) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g_self, idx_self, "libself.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_detect_cycle(g_self, cycle_nodes, 8, &cycle_len));
     assert(cycle_len == 1U && cycle_nodes[0] == idx_self);
-    assert(kira_ldso_graph_compute_init_order(&g_self, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
+    assert(kira_ldso_graph_compute_init_order(g_self, ord, 8, &ord_n) == KIRA_LDSO_ERR_CYCLE);
+    free(g_self);
 
     /* Missing dependency error */
-    kira_ldso_graph_t g_miss;
-    kira_ldso_graph_init(&g_miss);
+    kira_ldso_graph_t *g_miss = calloc(1, sizeof(*g_miss));
+    assert(g_miss != NULL);
+    kira_ldso_graph_init(g_miss);
     int idx_m = -1;
-    assert(kira_ldso_graph_add_dso(&g_miss, "app", "/bin/app", 0x400000ULL, true, &idx_m) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g_miss, idx_m, "libmissing.so.1") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_compute_init_order(&g_miss, ord, 8, &ord_n) == KIRA_LDSO_ERR_MISSING_DEP);
+    assert(kira_ldso_graph_add_dso(g_miss, "app", "/bin/app", 0x400000ULL, true, &idx_m) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g_miss, idx_m, "libmissing.so.1") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_compute_init_order(g_miss, ord, 8, &ord_n) == KIRA_LDSO_ERR_MISSING_DEP);
+    free(g_miss);
 }
 
 static void test_symbol_interposition_and_strong_weak(void) {
@@ -361,83 +370,85 @@ static void test_symbol_interposition_and_strong_weak(void) {
      *   libA.so -> libC.so (BFS 3)
      *   libB.so -> libc.so.6 (BFS 4)
      */
-    kira_ldso_graph_t g;
-    kira_ldso_graph_init(&g);
+    kira_ldso_graph_t *g = calloc(1, sizeof(*g));
+    assert(g != NULL);
+    kira_ldso_graph_init(g);
 
     int idx_app = -1, idx_a = -1, idx_b = -1, idx_c = -1, idx_libc = -1;
-    assert(kira_ldso_graph_add_dso(&g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libA.so", "/lib64/libA.so", 0x7f0001000000ULL, false, &idx_a) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libB.so", "/lib64/libB.so", 0x7f0002000000ULL, false, &idx_b) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libC.so", "/lib64/libC.so", 0x7f0003000000ULL, false, &idx_c) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_dso(&g, "libc.so.6", "/lib64/libc.so.6", 0x7f0004000000ULL, false, &idx_libc) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "app", "/bin/app", 0x400000ULL, true, &idx_app) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libA.so", "/lib64/libA.so", 0x7f0001000000ULL, false, &idx_a) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libB.so", "/lib64/libB.so", 0x7f0002000000ULL, false, &idx_b) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libC.so", "/lib64/libC.so", 0x7f0003000000ULL, false, &idx_c) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_dso(g, "libc.so.6", "/lib64/libc.so.6", 0x7f0004000000ULL, false, &idx_libc) == KIRA_LDSO_OK);
 
-    assert(kira_ldso_graph_add_needed(&g, idx_app, "libA.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_app, "libB.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_a, "libC.so") == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_needed(&g, idx_b, "libc.so.6") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_app, "libA.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_app, "libB.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_a, "libC.so") == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_needed(g, idx_b, "libc.so.6") == KIRA_LDSO_OK);
 
     /* 1. Strong interposition: app (BFS 0) interposes libc.so.6 (BFS 4) for malloc */
-    assert(kira_ldso_graph_add_symbol(&g, idx_app, "malloc", 0x1200ULL, 64, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_symbol(&g, idx_libc, "malloc", 0x8800ULL, 128, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_app, "malloc", 0x1200ULL, 64, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_libc, "malloc", 0x8800ULL, 128, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
 
     /* 2. BFS order beats DFS order: libB (BFS 2) beats libC (BFS 3) even though libC is under libA */
-    assert(kira_ldso_graph_add_symbol(&g, idx_b, "bfs_sym", 0x200ULL, 32, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_symbol(&g, idx_c, "bfs_sym", 0x300ULL, 32, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_b, "bfs_sym", 0x200ULL, 32, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_c, "bfs_sym", 0x300ULL, 32, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
 
     /* 3. Strong beats weak even when weak is earlier in BFS order */
-    assert(kira_ldso_graph_add_symbol(&g, idx_app, "hook_fn", 0x100ULL, 16, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_symbol(&g, idx_a, "hook_fn", 0x200ULL, 16, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_symbol(&g, idx_c, "hook_fn", 0x450ULL, 48, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_app, "hook_fn", 0x100ULL, 16, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_a, "hook_fn", 0x200ULL, 16, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_c, "hook_fn", 0x450ULL, 48, KIRA_LDSO_BIND_STRONG) == KIRA_LDSO_OK);
 
     /* 4. Weak vs weak: earliest weak in BFS order wins */
-    assert(kira_ldso_graph_add_symbol(&g, idx_a, "weak_only", 0x500ULL, 24, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
-    assert(kira_ldso_graph_add_symbol(&g, idx_libc, "weak_only", 0x900ULL, 24, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_a, "weak_only", 0x500ULL, 24, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_libc, "weak_only", 0x900ULL, 24, KIRA_LDSO_BIND_WEAK) == KIRA_LDSO_OK);
 
     /* 5. Local symbol must not be visible in global lookup */
-    assert(kira_ldso_graph_add_symbol(&g, idx_app, "internal_helper", 0x600ULL, 16, KIRA_LDSO_BIND_LOCAL) == KIRA_LDSO_OK);
+    assert(kira_ldso_graph_add_symbol(g, idx_app, "internal_helper", 0x600ULL, 16, KIRA_LDSO_BIND_LOCAL) == KIRA_LDSO_OK);
 
     kira_ldso_sym_result_t res;
 
     /* Check strong interposition */
-    assert(kira_ldso_resolve_symbol(&g, "malloc", &res) == KIRA_LDSO_OK);
+    assert(kira_ldso_resolve_symbol(g, "malloc", &res) == KIRA_LDSO_OK);
     assert(res.dso_index == idx_app);
     assert(res.bfs_rank == 0U);
     assert(res.bind == KIRA_LDSO_BIND_STRONG);
     assert(res.resolved_addr == 0x401200ULL);
 
     /* Check RTLD_NEXT from app finds libc.so.6's malloc */
-    assert(kira_ldso_resolve_symbol_next(&g, idx_app, "malloc", &res) == KIRA_LDSO_OK);
+    assert(kira_ldso_resolve_symbol_next(g, idx_app, "malloc", &res) == KIRA_LDSO_OK);
     assert(res.dso_index == idx_libc);
     assert(res.bfs_rank == 4U);
     assert(res.resolved_addr == 0x7f0004008800ULL);
 
     /* Check BFS precedence over DFS (libB at BFS 2 beats libC at BFS 3) */
-    assert(kira_ldso_resolve_symbol(&g, "bfs_sym", &res) == KIRA_LDSO_OK);
+    assert(kira_ldso_resolve_symbol(g, "bfs_sym", &res) == KIRA_LDSO_OK);
     assert(res.dso_index == idx_b);
     assert(res.bfs_rank == 2U);
     assert(res.resolved_addr == 0x7f0002000200ULL);
 
     /* Check strong overrides earlier weak */
-    assert(kira_ldso_resolve_symbol(&g, "hook_fn", &res) == KIRA_LDSO_OK);
+    assert(kira_ldso_resolve_symbol(g, "hook_fn", &res) == KIRA_LDSO_OK);
     assert(res.dso_index == idx_c);
     assert(res.bfs_rank == 3U);
     assert(res.bind == KIRA_LDSO_BIND_STRONG);
     assert(res.resolved_addr == 0x7f0003000450ULL);
 
     /* Check earliest weak wins when no strong exists */
-    assert(kira_ldso_resolve_symbol(&g, "weak_only", &res) == KIRA_LDSO_OK);
+    assert(kira_ldso_resolve_symbol(g, "weak_only", &res) == KIRA_LDSO_OK);
     assert(res.dso_index == idx_a);
     assert(res.bfs_rank == 1U);
     assert(res.bind == KIRA_LDSO_BIND_WEAK);
     assert(res.resolved_addr == 0x7f0001000500ULL);
 
     /* Check local and undefined symbols are not found */
-    assert(kira_ldso_resolve_symbol(&g, "internal_helper", &res) == KIRA_LDSO_ERR_NOT_FOUND);
-    assert(kira_ldso_resolve_symbol(&g, "no_such_symbol", &res) == KIRA_LDSO_ERR_NOT_FOUND);
+    assert(kira_ldso_resolve_symbol(g, "internal_helper", &res) == KIRA_LDSO_ERR_NOT_FOUND);
+    assert(kira_ldso_resolve_symbol(g, "no_such_symbol", &res) == KIRA_LDSO_ERR_NOT_FOUND);
 
     /* Check strerror coverage */
     assert(strcmp(kira_ldso_strerror(KIRA_LDSO_OK), "ok") == 0);
     assert(strcmp(kira_ldso_strerror(KIRA_LDSO_ERR_CYCLE), "circular dependency detected") == 0);
+    free(g);
 }
 
 int main(void) {

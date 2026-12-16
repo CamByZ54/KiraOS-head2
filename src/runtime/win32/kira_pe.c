@@ -2509,12 +2509,11 @@ int kira_pe_selftest_layer3(void) {
     }
 
     /* 2 MiB HugePage alignment check in kira_pe_build_map_plan */
-    kira_pe_map_plan_t hp_plan;
-    if (kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &hp_plan) != KIRA_PE_OK ||
-        hp_plan.page_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
-        hp_plan.region_count != 2U ||
-        hp_plan.regions[0].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
-        hp_plan.regions[1].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE) {
+    if (kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &plan) != KIRA_PE_OK ||
+        plan.page_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        plan.region_count != 2U ||
+        plan.regions[0].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        plan.regions[1].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE) {
         return -8;
     }
 

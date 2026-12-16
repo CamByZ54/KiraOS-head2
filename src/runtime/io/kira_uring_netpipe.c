@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "kira_uring_netpipe.h"
 
 #include <stdatomic.h>
