@@ -1,6 +1,9 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 
 #include "kira_reg.h"
 #include "kira_hugepage.h"
@@ -1164,15 +1167,6 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
 }
 
 /*
- * Contract: kira_reg_parse_file
- *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
- *   ensures:    opens regular file without following symlinks (O_NOFOLLOW | O_NONBLOCK),
- *               maps non-empty streams via mmap + kira_huge_advise_region (with
- *               kira_huge_alloc + read fallback), and parses into *reg without truncation.
- *   terminates: bounded by regular file size (< SIZE_MAX).
- *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
- */
-/*
  * Contract: reg_is_safe_path
  *   requires:   true (NULL-safe).
  *   ensures:    returns true iff path is non-empty, has no ASCII control chars,
@@ -1204,6 +1198,15 @@ static bool reg_is_safe_path(const char *path) {
     return true;
 }
 
+/*
+ * Contract: kira_reg_parse_file
+ *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
+ *   ensures:    opens regular file without following symlinks (O_NOFOLLOW | O_NONBLOCK),
+ *               maps non-empty streams via mmap + kira_huge_advise_region (with
+ *               kira_huge_alloc + read fallback), and parses into *reg without truncation.
+ *   terminates: bounded by regular file size (< SIZE_MAX).
+ *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
+ */
 int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err) {
     if (!reg || !reg_is_safe_path(path)) {
         reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");
@@ -2596,7 +2599,7 @@ cleanup:
 
 _Static_assert(sizeof(kira_hive_v2_t) <= 128u, "kira_hive_v2_t handle must stay <= 128 B");
 _Static_assert(sizeof(kira_hive_bin_hdr_t) == 32u, "kira_hive_bin_hdr_t must be 32 B");
-_Static_assert(sizeof(kira_hive_cell_v2_t) == 24u, "kira_hive_cell_v2_t must be 24 B");
+_Static_assert(sizeof(kira_hive_cell_v2_t) == 32u, "kira_hive_cell_v2_t must be 32 B");
 
 /*
  * Contract: reg_align_up8_u32
@@ -2622,26 +2625,75 @@ static inline uint32_t reg_hive_v2_key_fnv1a(const void *key, size_t key_len) {
 }
 
 /*
- * Contract: reg_hive_v2_compute_cell_crc
- *   requires:   cell != NULL; payload != NULL when cell->val_len > 0.
- *   ensures:    returns Castagnoli CRC32C over cell metadata and payload.
- *   terminates: O(cell->val_len).
+ * Contract: reg_hive_v2_valid_meta
+ *   requires:   hive may be NULL.
+ *   ensures:    returns true iff hive has valid magic, non-NULL directory/bins,
+ *               bin_count > 0, power-of-two index_cap with matching index_mask,
+ *               and index_used < index_cap.
+ *   terminates: O(1).
  *   effects:    none (pure).
  */
-static uint32_t reg_hive_v2_compute_cell_crc(const kira_hive_cell_v2_t *cell, const void *payload) {
+static bool reg_hive_v2_valid_meta(const kira_hive_v2_t *hive) {
+    if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
+        hive->bin_count == 0u || !kira_huge_truss_is_pow2((size_t)hive->index_cap) ||
+        hive->index_mask != (hive->index_cap - 1u) ||
+        hive->index_used >= hive->index_cap) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_hive_v2_valid_bin_hdr
+ *   requires:   b and bhdr may be NULL.
+ *   ensures:    returns true iff bin metadata and mapped header agree on magic,
+ *               bin_id, capacity, used_bytes, cell_count, and bin_crc32c, with
+ *               sizeof(kira_hive_bin_hdr_t) <= bhdr->used_bytes <= bhdr->capacity.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool reg_hive_v2_valid_bin_hdr(const kira_hive_bin_t *b, uint32_t bin_id,
+                                      const kira_hive_bin_hdr_t *bhdr) {
+    if (!b || !b->ptr || !bhdr ||
+        b->capacity < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+        bhdr->magic != KIRA_HIVE_BIN_MAGIC || bhdr->bin_id != bin_id ||
+        bhdr->capacity != b->capacity || bhdr->used_bytes != b->used_bytes ||
+        bhdr->cell_count != b->cell_count ||
+        bhdr->used_bytes < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+        bhdr->used_bytes > bhdr->capacity ||
+        bhdr->bin_crc32c != b->bin_crc32c) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_hive_v2_compute_cell_crc
+ *   requires:   cell != NULL; kv_data != NULL when cell->key_len + cell->val_len > 0.
+ *   ensures:    returns Castagnoli CRC32C over cell metadata (key_hash, xxh32_hash,
+ *               key_len, val_len), exact key bytes, and value payload bytes.
+ *   terminates: O(cell->key_len + cell->val_len).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_v2_compute_cell_crc(const kira_hive_cell_v2_t *cell, const uint8_t *kv_data) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &cell->key_hash, sizeof(cell->key_hash));
     crc = reg_crc32c_update(crc, &cell->xxh32_hash, sizeof(cell->xxh32_hash));
+    crc = reg_crc32c_update(crc, &cell->key_len, sizeof(cell->key_len));
     crc = reg_crc32c_update(crc, &cell->val_len, sizeof(cell->val_len));
-    if (cell->val_len > 0u && payload) {
-        crc = reg_crc32c_update(crc, payload, (size_t)cell->val_len);
+    if (cell->key_len > 0u && kv_data) {
+        crc = reg_crc32c_update(crc, kv_data, (size_t)cell->key_len);
+    }
+    if (cell->val_len > 0u && kv_data) {
+        crc = reg_crc32c_update(crc, kv_data + cell->key_len, (size_t)cell->val_len);
     }
     return ~crc;
 }
 
 /*
  * Contract: reg_hive_v2_compute_bin_crc
- *   requires:   hdr != NULL && bin_base != NULL; hdr->used_bytes >= sizeof(*hdr).
+ *   requires:   hdr != NULL && bin_base != NULL;
+ *               sizeof(*hdr) <= hdr->used_bytes <= hdr->capacity.
  *   ensures:    returns Castagnoli CRC32C over bin header and used payload.
  *   terminates: O(hdr->used_bytes).
  *   effects:    none (pure).
@@ -2678,12 +2730,14 @@ static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
     crc = reg_crc32c_update(crc, &hive->index_used, sizeof(hive->index_used));
     crc = reg_crc32c_update(crc, &hive->total_payload_bytes, sizeof(hive->total_payload_bytes));
     crc = reg_crc32c_update(crc, &hive->total_allocated_bytes, sizeof(hive->total_allocated_bytes));
-    for (uint32_t i = 0u; i < hive->bin_count; ++i) {
-        const kira_hive_bin_t *b = &hive->bins[i];
-        crc = reg_crc32c_update(crc, &b->capacity, sizeof(b->capacity));
-        crc = reg_crc32c_update(crc, &b->used_bytes, sizeof(b->used_bytes));
-        crc = reg_crc32c_update(crc, &b->cell_count, sizeof(b->cell_count));
-        crc = reg_crc32c_update(crc, &b->bin_crc32c, sizeof(b->bin_crc32c));
+    if (hive->bins) {
+        for (uint32_t i = 0u; i < hive->bin_count; ++i) {
+            const kira_hive_bin_t *b = &hive->bins[i];
+            crc = reg_crc32c_update(crc, &b->capacity, sizeof(b->capacity));
+            crc = reg_crc32c_update(crc, &b->used_bytes, sizeof(b->used_bytes));
+            crc = reg_crc32c_update(crc, &b->cell_count, sizeof(b->cell_count));
+            crc = reg_crc32c_update(crc, &b->bin_crc32c, sizeof(b->bin_crc32c));
+        }
     }
     if (hive->dir_ptr && hive->index_cap > 0u) {
         crc = reg_crc32c_update(crc, hive->dir_ptr,
@@ -2695,11 +2749,12 @@ static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
 /*
  * Contract: reg_hive_v2_alloc_bin
  *   requires:   hive != NULL; min_bytes > 0.
- *   ensures:    allocates a >= 2 MiB HugePage-advised bin via kira_huge_alloc,
- *               initializes its CRC32C-sealed header, and appends it to hive->bins;
- *               returns KIRA_REG_OK or negative error without partial bin_count bump.
+ *   ensures:    allocates a >= 2 MiB HugePage-advised bin via kira_huge_alloc_tier
+ *               (no 4 MiB cap), initializes its CRC32C-sealed header, and appends it
+ *               to hive->bins; returns KIRA_REG_OK or negative error without partial
+ *               bin_count bump.
  *   terminates: O(1) amortized (bin array growth + single mmap/alloc).
- *   effects:    mutates *hive (reallocs hive->bins, maps HugePage bin via kira_huge_alloc).
+ *   effects:    mutates *hive (reallocs hive->bins, maps HugePage bin via kira_huge_alloc_tier).
  */
 static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
     size_t req = KIRA_HIVE_V2_BIN_BYTES;
@@ -2817,15 +2872,25 @@ static int reg_hive_v2_grow_index(kira_hive_v2_t *hive) {
 
 /*
  * Contract: reg_hive_v2_find_slot
- *   requires:   hive != NULL && hive->dir_ptr != NULL && key_hash != 0.
- *   ensures:    returns matching slot pointer or NULL (recording first empty slot in *out_slot_idx).
+ *   requires:   hive != NULL && hive->dir_ptr != NULL && key_hash != 0;
+ *               key != NULL when key_len > 0.
+ *   ensures:    probes open-addressing table and verifies exact key bytes against
+ *               the backing bin cell to prevent hash-collision aliasing; fails closed
+ *               with *out_err != KIRA_REG_OK on corrupt slot/cell metadata; records
+ *               first empty slot in *out_slot_idx when not found.
  *   terminates: bounded by hive->index_cap.
- *   effects:    writes optional *out_slot_idx.
+ *   effects:    writes optional *out_slot_idx and *out_err.
  */
 static kira_hive_idx_slot_t *reg_hive_v2_find_slot(const kira_hive_v2_t *hive,
+                                                   const void *key,
+                                                   uint32_t key_len,
                                                    uint32_t key_hash,
                                                    uint32_t xxh32_hash,
-                                                   uint32_t *out_slot_idx) {
+                                                   uint32_t *out_slot_idx,
+                                                   int *out_err) {
+    if (out_err) {
+        *out_err = KIRA_REG_OK;
+    }
     kira_hive_idx_slot_t *slots = (kira_hive_idx_slot_t *)hive->dir_ptr;
     uint32_t idx = (key_hash ^ xxh32_hash) & hive->index_mask;
     for (uint32_t probe = 0u; probe < hive->index_cap; ++probe) {
@@ -2836,13 +2901,60 @@ static kira_hive_idx_slot_t *reg_hive_v2_find_slot(const kira_hive_v2_t *hive,
             }
             return NULL;
         }
-        if (s->key_hash == key_hash && s->xxh32_hash == xxh32_hash) {
-            if (out_slot_idx) {
-                *out_slot_idx = idx;
+        if (s->key_hash == key_hash && s->xxh32_hash == xxh32_hash && s->key_len == key_len) {
+            if (s->bin_id >= hive->bin_count) {
+                if (out_err) {
+                    *out_err = KIRA_REG_ERR_OVERFLOW;
+                }
+                return NULL;
             }
-            return s;
+            const kira_hive_bin_t *b = &hive->bins[s->bin_id];
+            const uint8_t *bin_base = (const uint8_t *)b->ptr;
+            const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
+            if (!reg_hive_v2_valid_bin_hdr(b, s->bin_id, bhdr)) {
+                if (out_err) {
+                    *out_err = KIRA_REG_ERR_IO;
+                }
+                return NULL;
+            }
+            if (s->cell_offset < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+                s->cell_offset > bhdr->used_bytes ||
+                bhdr->used_bytes - s->cell_offset < (uint32_t)sizeof(kira_hive_cell_v2_t)) {
+                if (out_err) {
+                    *out_err = KIRA_REG_ERR_OVERFLOW;
+                }
+                return NULL;
+            }
+            const kira_hive_cell_v2_t *cell =
+                (const kira_hive_cell_v2_t *)(bin_base + s->cell_offset);
+            uint32_t kv_off = s->cell_offset + (uint32_t)sizeof(kira_hive_cell_v2_t);
+            if (cell->magic != KIRA_HIVE_CELL_MAGIC || (cell->serial & 1u) != 0u ||
+                cell->key_hash != s->key_hash || cell->xxh32_hash != s->xxh32_hash ||
+                cell->key_len != s->key_len || cell->val_len != s->val_len ||
+                cell->serial != s->serial) {
+                if (out_err) {
+                    *out_err = KIRA_REG_ERR_IO;
+                }
+                return NULL;
+            }
+            if (cell->key_len > bhdr->used_bytes - kv_off ||
+                cell->val_len > bhdr->used_bytes - kv_off - cell->key_len) {
+                if (out_err) {
+                    *out_err = KIRA_REG_ERR_OVERFLOW;
+                }
+                return NULL;
+            }
+            if (key_len == 0u || memcmp(bin_base + kv_off, key, (size_t)key_len) == 0) {
+                if (out_slot_idx) {
+                    *out_slot_idx = idx;
+                }
+                return s;
+            }
         }
         idx = (idx + 1u) & hive->index_mask;
+    }
+    if (out_err) {
+        *out_err = KIRA_REG_ERR_NOMEM;
     }
     return NULL;
 }
@@ -2853,7 +2965,7 @@ static kira_hive_idx_slot_t *reg_hive_v2_find_slot(const kira_hive_v2_t *hive,
  *   ensures:    initializes ~96 B handle with 2 MiB MADV_HUGEPAGE directory/index arena
  *               and initial 2 MiB MADV_HUGEPAGE bin, sealed by bin_crc32c and dir_crc32c.
  *   terminates: O(1).
- *   effects:    allocates 2 MiB HugePage mappings via kira_huge_alloc.
+ *   effects:    allocates 2 MiB HugePage mappings via kira_huge_alloc_tier.
  */
 int kira_hive_v2_init(kira_hive_v2_t *hive) {
     if (!hive) {
@@ -2899,14 +3011,16 @@ void kira_hive_v2_free(kira_hive_v2_t *hive) {
     if (!hive) {
         return;
     }
-    for (uint32_t i = 0u; i < hive->bin_count; ++i) {
-        kira_huge_buf_t b;
-        b.ptr = hive->bins[i].ptr;
-        b.mapped_len = hive->bins[i].mapped_len;
-        b.hugepage_hint = hive->bins[i].hugepage_hint;
-        kira_huge_free(&b);
+    if (hive->bins) {
+        for (uint32_t i = 0u; i < hive->bin_count; ++i) {
+            kira_huge_buf_t b;
+            b.ptr = hive->bins[i].ptr;
+            b.mapped_len = hive->bins[i].mapped_len;
+            b.hugepage_hint = hive->bins[i].hugepage_hint;
+            kira_huge_free(&b);
+        }
+        free(hive->bins);
     }
-    free(hive->bins);
 
     kira_huge_buf_t dir_buf;
     dir_buf.ptr = hive->dir_ptr;
@@ -2920,8 +3034,10 @@ void kira_hive_v2_free(kira_hive_v2_t *hive) {
 /*
  * Contract: kira_hive_v2_put
  *   requires:   hive != NULL; key != NULL when key_len > 0; val != NULL when val_len > 0.
- *   ensures:    fail-closed dir_crc32c check; writes or updates cell in 2 MiB HugePage bin,
- *               updates O(1) FNV-1a/XXH32 hash index, and seals bin_crc32c + dir_crc32c.
+ *   ensures:    fail-closed dir_crc32c and bin_crc32c checks; stores exact key bytes and
+ *               payload in a >= 2 MiB HugePage bin (no 4 MiB cap), updates O(1)
+ *               FNV-1a/XXH32 hash index with exact key-byte matching, and seals
+ *               cell_crc32c, bin_crc32c, and dir_crc32c.
  *   terminates: O(1) amortized (O(N) on rare power-of-two index rehash).
  *   effects:    mutates *hive, bin memory, and directory memory.
  */
@@ -2930,22 +3046,32 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     if (!hive || (!key && key_len > 0u) || (!val && val_len > 0u)) {
         return KIRA_REG_ERR_ARGS;
     }
-    if (hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
-        hive->bin_count == 0u || hive->index_cap == 0u ||
-        (hive->index_cap & hive->index_mask) != 0u) {
+    if (!reg_hive_v2_valid_meta(hive)) {
         return KIRA_REG_ERR_ARGS;
     }
     if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
         return KIRA_REG_ERR_IO;
     }
-
-    uint32_t aligned_payload = reg_align_up8_u32(val_len);
-    if (aligned_payload < val_len ||
-        aligned_payload > UINT32_MAX - (uint32_t)sizeof(kira_hive_cell_v2_t)) {
+    if (key_len > (size_t)UINT32_MAX) {
         return KIRA_REG_ERR_OVERFLOW;
     }
-    uint32_t cell_total = (uint32_t)sizeof(kira_hive_cell_v2_t) + aligned_payload;
+    uint32_t klen32 = (uint32_t)key_len;
+    if (klen32 > UINT32_MAX - val_len) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t kv_len = klen32 + val_len;
+    if (kv_len > UINT32_MAX - 7u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t aligned_kv = reg_align_up8_u32(kv_len);
+    if (aligned_kv > UINT32_MAX - (uint32_t)sizeof(kira_hive_cell_v2_t)) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t cell_total = (uint32_t)sizeof(kira_hive_cell_v2_t) + aligned_kv;
     if (cell_total > UINT32_MAX - (uint32_t)sizeof(kira_hive_bin_hdr_t)) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (hive->epoch == UINT64_MAX) {
         return KIRA_REG_ERR_OVERFLOW;
     }
 
@@ -2953,17 +3079,35 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     uint32_t xxh32_hash = kira_hive_xxh32(key, key_len, 0x9E3779B1u);
 
     uint32_t slot_idx = 0u;
-    kira_hive_idx_slot_t *existing = reg_hive_v2_find_slot(hive, key_hash, xxh32_hash, &slot_idx);
+    int find_err = KIRA_REG_OK;
+    kira_hive_idx_slot_t *existing = reg_hive_v2_find_slot(
+        hive, key, klen32, key_hash, xxh32_hash, &slot_idx, &find_err);
+    if (find_err != KIRA_REG_OK) {
+        return find_err;
+    }
+    if (!existing && hive->cell_count == UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (existing && existing->serial > UINT32_MAX - 2u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
     if (!existing && (uint64_t)(hive->index_used + 1u) * 10ULL >= (uint64_t)hive->index_cap * 7ULL) {
         int grc = reg_hive_v2_grow_index(hive);
         if (grc != KIRA_REG_OK) {
             return grc;
         }
-        existing = reg_hive_v2_find_slot(hive, key_hash, xxh32_hash, &slot_idx);
+        existing = reg_hive_v2_find_slot(
+            hive, key, klen32, key_hash, xxh32_hash, &slot_idx, &find_err);
+        if (find_err != KIRA_REG_OK) {
+            return find_err;
+        }
     }
 
     uint32_t target_bin_id = hive->bin_count - 1u;
     kira_hive_bin_t *target_bin = &hive->bins[target_bin_id];
+    if (target_bin->used_bytes > target_bin->capacity) {
+        return KIRA_REG_ERR_IO;
+    }
     if (cell_total > target_bin->capacity - target_bin->used_bytes) {
         uint32_t min_bin_bytes = (uint32_t)sizeof(kira_hive_bin_hdr_t) + cell_total;
         int brc = reg_hive_v2_alloc_bin(hive, min_bin_bytes);
@@ -2976,28 +3120,36 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
 
     uint8_t *bin_base = (uint8_t *)target_bin->ptr;
     kira_hive_bin_hdr_t *bhdr = (kira_hive_bin_hdr_t *)bin_base;
-    if (bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
+    if (!reg_hive_v2_valid_bin_hdr(target_bin, target_bin_id, bhdr) ||
+        bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
         return KIRA_REG_ERR_IO;
+    }
+    if (bhdr->cell_count == UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
     }
 
     uint32_t cell_offset = bhdr->used_bytes;
     kira_hive_cell_v2_t *cell = (kira_hive_cell_v2_t *)(bin_base + cell_offset);
+    uint32_t kv_off = cell_offset + (uint32_t)sizeof(kira_hive_cell_v2_t);
     uint32_t next_serial = existing ? (existing->serial + 2u) : 2u;
 
     cell->magic = KIRA_HIVE_CELL_MAGIC;
     cell->serial = next_serial - 1u; /* odd = write in progress */
     cell->key_hash = key_hash;
     cell->xxh32_hash = xxh32_hash;
+    cell->key_len = klen32;
     cell->val_len = val_len;
+    cell->reserved = 0u;
+    if (klen32 > 0u) {
+        memcpy(bin_base + kv_off, key, (size_t)klen32);
+    }
     if (val_len > 0u) {
-        memcpy(bin_base + cell_offset + sizeof(kira_hive_cell_v2_t), val, val_len);
+        memcpy(bin_base + kv_off + klen32, val, (size_t)val_len);
     }
-    if (aligned_payload > val_len) {
-        memset(bin_base + cell_offset + sizeof(kira_hive_cell_v2_t) + val_len,
-               0, (size_t)(aligned_payload - val_len));
+    if (aligned_kv > kv_len) {
+        memset(bin_base + kv_off + kv_len, 0, (size_t)(aligned_kv - kv_len));
     }
-    cell->cell_crc32c = reg_hive_v2_compute_cell_crc(
-        cell, bin_base + cell_offset + sizeof(kira_hive_cell_v2_t));
+    cell->cell_crc32c = reg_hive_v2_compute_cell_crc(cell, bin_base + kv_off);
     cell->serial = next_serial; /* even = committed */
 
     hive->epoch++;
@@ -3018,6 +3170,7 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     }
     slot->key_hash = key_hash;
     slot->xxh32_hash = xxh32_hash;
+    slot->key_len = klen32;
     slot->bin_id = target_bin_id;
     slot->cell_offset = cell_offset;
     slot->val_len = val_len;
@@ -3032,7 +3185,8 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
  * Contract: kira_hive_v2_get
  *   requires:   hive != NULL && out_len != NULL; key != NULL when key_len > 0.
  *   ensures:    fail-closed dir_crc32c, bin_crc32c, and cell_crc32c verification;
- *               O(1) FNV-1a/XXH32 lookup and bounded copy into out_buf[0..cap).
+ *               O(1) FNV-1a/XXH32 lookup with exact key-byte verification and bounded
+ *               copy into out_buf[0..cap).
  *   terminates: O(1) expected.
  *   effects:    writes *out_len and optional *out_buf.
  */
@@ -3041,17 +3195,25 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
     if (!hive || (!key && key_len > 0u) || !out_len) {
         return KIRA_REG_ERR_ARGS;
     }
-    if (hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
-        hive->index_cap == 0u || (hive->index_cap & hive->index_mask) != 0u) {
+    if (!reg_hive_v2_valid_meta(hive)) {
         return KIRA_REG_ERR_ARGS;
     }
     if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
         return KIRA_REG_ERR_IO;
     }
+    if (key_len > (size_t)UINT32_MAX) {
+        return KIRA_REG_ERR_NOT_FOUND;
+    }
 
+    uint32_t klen32 = (uint32_t)key_len;
     uint32_t key_hash = reg_hive_v2_key_fnv1a(key, key_len);
     uint32_t xxh32_hash = kira_hive_xxh32(key, key_len, 0x9E3779B1u);
-    const kira_hive_idx_slot_t *slot = reg_hive_v2_find_slot(hive, key_hash, xxh32_hash, NULL);
+    int find_err = KIRA_REG_OK;
+    const kira_hive_idx_slot_t *slot = reg_hive_v2_find_slot(
+        hive, key, klen32, key_hash, xxh32_hash, NULL, &find_err);
+    if (find_err != KIRA_REG_OK) {
+        return find_err;
+    }
     if (!slot) {
         return KIRA_REG_ERR_NOT_FOUND;
     }
@@ -3061,12 +3223,8 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
 
     const kira_hive_bin_t *b = &hive->bins[slot->bin_id];
     const uint8_t *bin_base = (const uint8_t *)b->ptr;
-    if (!bin_base) {
-        return KIRA_REG_ERR_IO;
-    }
     const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
-    if (bhdr->magic != KIRA_HIVE_BIN_MAGIC || bhdr->bin_id != slot->bin_id ||
-        bhdr->used_bytes > bhdr->capacity ||
+    if (!reg_hive_v2_valid_bin_hdr(b, slot->bin_id, bhdr) ||
         bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
         return KIRA_REG_ERR_IO;
     }
@@ -3079,14 +3237,19 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
     const kira_hive_cell_v2_t *cell = (const kira_hive_cell_v2_t *)(bin_base + slot->cell_offset);
     if (cell->magic != KIRA_HIVE_CELL_MAGIC || (cell->serial & 1u) != 0u ||
         cell->key_hash != key_hash || cell->xxh32_hash != xxh32_hash ||
-        cell->serial != slot->serial || cell->val_len != slot->val_len) {
+        cell->key_len != klen32 || cell->serial != slot->serial ||
+        cell->val_len != slot->val_len) {
         return KIRA_REG_ERR_IO;
     }
-    uint32_t payload_off = slot->cell_offset + (uint32_t)sizeof(kira_hive_cell_v2_t);
-    if (cell->val_len > bhdr->used_bytes - payload_off) {
+    uint32_t kv_off = slot->cell_offset + (uint32_t)sizeof(kira_hive_cell_v2_t);
+    if (cell->key_len > bhdr->used_bytes - kv_off ||
+        cell->val_len > bhdr->used_bytes - kv_off - cell->key_len) {
         return KIRA_REG_ERR_OVERFLOW;
     }
-    if (cell->cell_crc32c != reg_hive_v2_compute_cell_crc(cell, bin_base + payload_off)) {
+    if (cell->cell_crc32c != reg_hive_v2_compute_cell_crc(cell, bin_base + kv_off)) {
+        return KIRA_REG_ERR_IO;
+    }
+    if (klen32 > 0u && memcmp(bin_base + kv_off, key, (size_t)klen32) != 0) {
         return KIRA_REG_ERR_IO;
     }
 
@@ -3098,7 +3261,7 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
         if (!out_buf) {
             return KIRA_REG_ERR_ARGS;
         }
-        memcpy(out_buf, bin_base + payload_off, cell->val_len);
+        memcpy(out_buf, bin_base + kv_off + cell->key_len, cell->val_len);
     }
     return KIRA_REG_OK;
 }
@@ -3113,10 +3276,7 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
  *   effects:    none (pure, zero float, zero BSS).
  */
 static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
-    if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
-        hive->bin_count == 0u || !kira_huge_truss_is_pow2((size_t)hive->index_cap) ||
-        (hive->index_cap & hive->index_mask) != 0u ||
-        hive->index_used >= hive->index_cap) {
+    if (!reg_hive_v2_valid_meta(hive)) {
         return 127;
     }
     if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
@@ -3136,14 +3296,8 @@ static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
     for (uint32_t i = 0u; i < hive->bin_count; ++i) {
         const kira_hive_bin_t *b = &hive->bins[i];
         const uint8_t *bin_base = (const uint8_t *)b->ptr;
-        if (!bin_base || b->capacity < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
-            b->used_bytes < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
-            b->used_bytes > b->capacity) {
-            return 127;
-        }
         const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
-        if (bhdr->magic != KIRA_HIVE_BIN_MAGIC || bhdr->bin_id != i ||
-            bhdr->bin_crc32c != b->bin_crc32c ||
+        if (!reg_hive_v2_valid_bin_hdr(b, i, bhdr) ||
             bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
             return 127;
         }
@@ -3170,26 +3324,17 @@ static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
  * Contract: kira_hive_verify
  *   requires:   hive != NULL.
  *   ensures:    strictly iterative (zero-recursion) verification of dir_crc32c,
- *               every bin's bin_crc32c, every committed cell's bounds/serial/cell_crc32c,
+ *               every bin's bin_crc32c, every committed cell's bounds/key_len/serial/cell_crc32c,
  *               every occupied hash-index slot's consistency, and 0-float INT8 anomaly gate.
  *   terminates: bounded by bin_count, total cells, and index_cap.
  *   effects:    pure read-only verification; O(1) stack.
  */
 int kira_hive_verify(const kira_hive_v2_t *hive) {
-    if (reg_hive_v2_anomaly_score_i8(hive) >= 64) {
-        if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
-            hive->bin_count == 0u || hive->index_cap == 0u ||
-            (hive->index_cap & hive->index_mask) != 0u ||
-            hive->index_used >= hive->index_cap) {
-            return KIRA_REG_ERR_ARGS;
-        }
-        return KIRA_REG_ERR_IO;
-    }
-    if (!hive || hive->magic != KIRA_HIVE_V2_MAGIC || !hive->dir_ptr || !hive->bins ||
-        hive->bin_count == 0u || hive->index_cap == 0u ||
-        (hive->index_cap & hive->index_mask) != 0u ||
-        hive->index_used >= hive->index_cap) {
+    if (!reg_hive_v2_valid_meta(hive)) {
         return KIRA_REG_ERR_ARGS;
+    }
+    if (reg_hive_v2_anomaly_score_i8(hive) >= 64) {
+        return KIRA_REG_ERR_IO;
     }
     if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
         return KIRA_REG_ERR_IO;
@@ -3198,16 +3343,8 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
     for (uint32_t b_idx = 0u; b_idx < hive->bin_count; ++b_idx) {
         const kira_hive_bin_t *b = &hive->bins[b_idx];
         const uint8_t *bin_base = (const uint8_t *)b->ptr;
-        if (!bin_base || b->capacity < (uint32_t)sizeof(kira_hive_bin_hdr_t)) {
-            return KIRA_REG_ERR_IO;
-        }
         const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
-        if (bhdr->magic != KIRA_HIVE_BIN_MAGIC || bhdr->bin_id != b_idx ||
-            bhdr->capacity != b->capacity || bhdr->used_bytes != b->used_bytes ||
-            bhdr->cell_count != b->cell_count ||
-            bhdr->used_bytes < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
-            bhdr->used_bytes > bhdr->capacity ||
-            bhdr->bin_crc32c != b->bin_crc32c ||
+        if (!reg_hive_v2_valid_bin_hdr(b, b_idx, bhdr) ||
             bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
             return KIRA_REG_ERR_IO;
         }
@@ -3223,19 +3360,23 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
                 cell->key_hash == 0u) {
                 return KIRA_REG_ERR_IO;
             }
-            uint32_t payload_off = off + (uint32_t)sizeof(kira_hive_cell_v2_t);
-            if (cell->val_len > bhdr->used_bytes - payload_off) {
+            uint32_t kv_off = off + (uint32_t)sizeof(kira_hive_cell_v2_t);
+            if (cell->key_len > bhdr->used_bytes - kv_off ||
+                cell->val_len > bhdr->used_bytes - kv_off - cell->key_len) {
                 return KIRA_REG_ERR_IO;
             }
-            if (cell->cell_crc32c != reg_hive_v2_compute_cell_crc(cell, bin_base + payload_off)) {
+            if (cell->cell_crc32c != reg_hive_v2_compute_cell_crc(cell, bin_base + kv_off)) {
                 return KIRA_REG_ERR_IO;
             }
-            uint32_t aligned_len = reg_align_up8_u32(cell->val_len);
-            if (aligned_len < cell->val_len ||
-                aligned_len > bhdr->used_bytes - payload_off) {
+            uint32_t kv_len = cell->key_len + cell->val_len;
+            if (kv_len > UINT32_MAX - 7u) {
                 return KIRA_REG_ERR_IO;
             }
-            off = payload_off + aligned_len;
+            uint32_t aligned_len = reg_align_up8_u32(kv_len);
+            if (aligned_len > bhdr->used_bytes - kv_off) {
+                return KIRA_REG_ERR_IO;
+            }
+            off = kv_off + aligned_len;
             seen++;
         }
         if (seen != bhdr->cell_count || off != bhdr->used_bytes) {
@@ -3265,6 +3406,7 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
         if (cell->magic != KIRA_HIVE_CELL_MAGIC ||
             cell->key_hash != s->key_hash ||
             cell->xxh32_hash != s->xxh32_hash ||
+            cell->key_len != s->key_len ||
             cell->val_len != s->val_len ||
             cell->serial != s->serial) {
             return KIRA_REG_ERR_IO;
@@ -3282,7 +3424,7 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
  *   requires:   none.
  *   ensures:    verifies kira_hive_v2_t handle size (<= 128 B), 2 MiB HugePage bin backing,
  *               slicing-by-8 / SSE4.2 CRC32C vector, > 64-cell and > 4 KiB writes, O(1) FNV-1a/XXH32
- *               lookup, key update, iterative kira_hive_verify(), and tamper rejection.
+ *               lookup with exact key-byte verification, iterative kira_hive_verify(), and tamper rejection.
  *   terminates: bounded selftest.
  *   effects:    allocates and frees temporary HugePage mappings; zero static .bss.
  */
@@ -3334,13 +3476,22 @@ int kira_hive_v2_selftest(void) {
         return -8;
     }
 
+    /* Empty key and prefix-distinct key check */
+    if (kira_hive_v2_put(&hive, "", 0u, "empty_key_val", 13u) != KIRA_REG_OK ||
+        kira_hive_v2_get(&hive, "", 0u, read_buf, (uint32_t)sizeof(read_buf), &read_len) != KIRA_REG_OK ||
+        read_len != 13u || memcmp(read_buf, "empty_key_val", 13u) != 0 ||
+        kira_hive_v2_get(&hive, "hive_key_042_extra", 18u, read_buf, (uint32_t)sizeof(read_buf), &read_len) != KIRA_REG_ERR_NOT_FOUND) {
+        kira_hive_v2_free(&hive);
+        return -8;
+    }
+
     /* Iterative verification across all bins, cells, and O(1) index */
     if (kira_hive_verify(&hive) != KIRA_REG_OK) {
         kira_hive_v2_free(&hive);
         return -9;
     }
 
-    /* Tamper test 1: corrupt bin payload -> bin_crc32c + kira_hive_verify fail */
+    /* Tamper test 1: corrupt bin key/payload byte -> bin_crc32c + kira_hive_verify fail */
     uint8_t *bin0 = (uint8_t *)hive.bins[0].ptr;
     bin0[sizeof(kira_hive_bin_hdr_t) + sizeof(kira_hive_cell_v2_t)] ^= 0xA5u;
     if (kira_hive_verify(&hive) != KIRA_REG_ERR_IO) {

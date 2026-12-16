@@ -11,6 +11,16 @@
 
 #include "kira_steam_compat.h"
 #include "kira_hugepage.h"
+#include "kira_vdf.h"
+
+_Static_assert(sizeof(kira_steam_library_arena_t) <= 64U,
+               "kira_steam_library_arena_t must remain <= 64 bytes");
+_Static_assert(sizeof(kira_steam_game_t) <= 2048U,
+               "kira_steam_game_t must remain <= 2 KiB");
+_Static_assert(sizeof(kira_steam_launch_desc_t) <= 4096U,
+               "kira_steam_launch_desc_t must remain <= 4 KiB");
+_Static_assert(sizeof(kira_vdf_library_list_t) > 32768U,
+               "kira_vdf_library_list_t exceeds safe stack budget; use arena");
 
 #include <ctype.h>
 #include <dirent.h>
@@ -117,7 +127,7 @@ static int kira_steam_parse_u32(const char *s, uint32_t *out) {
  *   requires:   dst != NULL && dst_sz > 0 (otherwise no-op).
  *   ensures:    copies up to dst_sz - 1 bytes from src (or "" if src == NULL)
  *               and always NUL-terminates dst.
- *   terminates: bounded by min(strlen(src), dst_sz).
+ *   terminates: bounded by dst_sz.
  *   effects:    mutates dst[0..dst_sz).
  */
 static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
@@ -128,10 +138,7 @@ static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
         dst[0] = '\0';
         return;
     }
-    size_t len = strlen(src);
-    if (len >= dst_sz) {
-        len = dst_sz - 1U;
-    }
+    size_t len = strnlen(src, dst_sz - 1U);
     memcpy(dst, src, len);
     dst[len] = '\0';
 }
@@ -141,20 +148,20 @@ static void kira_steam_copy_str(char *dst, size_t dst_sz, const char *src) {
  *   requires:   src != NULL, dst != NULL, dst_sz > 0.
  *   ensures:    strips trailing '/' characters (preserving "/" for root) and
  *               rejects truncation with KIRA_STEAM_ERR_BUFSIZE.
- *   terminates: bounded by strlen(src).
+ *   terminates: bounded by dst_sz.
  *   effects:    mutates dst[0..dst_sz).
  */
 static int kira_steam_trim_trailing_slashes(const char *src, char *dst, size_t dst_sz) {
     if (src == NULL || dst == NULL || dst_sz == 0U) {
         return KIRA_STEAM_ERR_ARGS;
     }
-    size_t len = strlen(src);
-    while (len > 1U && src[len - 1U] == '/') {
-        len--;
-    }
+    size_t len = strnlen(src, dst_sz);
     if (len >= dst_sz) {
         dst[0] = '\0';
         return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    while (len > 1U && src[len - 1U] == '/') {
+        len--;
     }
     memcpy(dst, src, len);
     dst[len] = '\0';
@@ -263,13 +270,169 @@ static bool kira_steam_is_safe_display_name(const char *name) {
 }
 
 /*
+ * Contract: kira_steam_openat_nosym_traverse
+ *   requires:   path != NULL && path[0] != '\0' && out_fd != NULL;
+ *               dirfd >= 0 or dirfd == AT_FDCWD.
+ *   ensures:    performs strict component-by-component openat(..., O_NOFOLLOW |
+ *               O_CLOEXEC) traversal, rejecting '..' segments, absolute paths
+ *               when dirfd != AT_FDCWD, /proc magiclinks, and symlinks on any
+ *               intermediate or final path component (including trailing '/').
+ *   terminates: bounded by min(strlen(path), KIRA_STEAM_TARGET_MAX) components.
+ *   effects:    opens kernel file descriptor stored in *out_fd on success.
+ */
+static int kira_steam_openat_nosym_traverse(int dirfd,
+                                            const char *path,
+                                            int flags,
+                                            int *out_fd) {
+    if (path == NULL || path[0] == '\0' || out_fd == NULL ||
+        (dirfd < 0 && dirfd != AT_FDCWD)) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_fd = -1;
+
+    size_t path_len = strnlen(path, KIRA_STEAM_TARGET_MAX);
+    if (path_len >= KIRA_STEAM_TARGET_MAX) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    if (dirfd != AT_FDCWD && path[0] == '/') {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+    if (strncmp(path, "/proc", 5U) == 0 && (path[5] == '/' || path[5] == '\0')) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+    for (size_t i = 0U; i < path_len; i++) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20U || c >= 0x7FU || c == '\\') {
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+    }
+
+    bool trailing_slash = (path_len > 1U && path[path_len - 1U] == '/');
+    int cur_fd = -1;
+
+    if (path[0] == '/') {
+        do {
+            cur_fd = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (cur_fd < 0 && errno == EINTR);
+    } else if (dirfd == AT_FDCWD) {
+        do {
+            cur_fd = open(".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        } while (cur_fd < 0 && errno == EINTR);
+    } else {
+        do {
+            cur_fd = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+        } while (cur_fd < 0 && errno == EINTR);
+    }
+    if (cur_fd < 0) {
+        if (errno == ELOOP || errno == ENOTDIR) {
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    const char *p = path;
+    while (*p == '/') {
+        p++;
+    }
+    if (*p == '\0') {
+        if ((flags & O_ACCMODE) != O_RDONLY) {
+            close(cur_fd);
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        *out_fd = cur_fd;
+        return KIRA_STEAM_OK;
+    }
+
+    char comp[256];
+    while (*p != '\0') {
+        const char *seg_end = p;
+        while (*seg_end != '\0' && *seg_end != '/') {
+            seg_end++;
+        }
+        size_t seg_len = (size_t)(seg_end - p);
+        if (seg_len == 0U) {
+            p = seg_end + 1;
+            continue;
+        }
+        if (seg_len >= sizeof(comp)) {
+            close(cur_fd);
+            return KIRA_STEAM_ERR_BUFSIZE;
+        }
+        memcpy(comp, p, seg_len);
+        comp[seg_len] = '\0';
+
+        if (strcmp(comp, "..") == 0) {
+            close(cur_fd);
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+
+        const char *next = seg_end;
+        while (*next == '/') {
+            next++;
+        }
+        bool is_last = (*next == '\0');
+
+        if (strcmp(comp, ".") == 0) {
+            if (is_last) {
+                if ((flags & O_ACCMODE) != O_RDONLY) {
+                    close(cur_fd);
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+                *out_fd = cur_fd;
+                return KIRA_STEAM_OK;
+            }
+            p = next;
+            continue;
+        }
+
+        if (!is_last) {
+            int next_fd;
+            do {
+                next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            } while (next_fd < 0 && errno == EINTR);
+            close(cur_fd);
+            if (next_fd < 0) {
+                if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) {
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+                return KIRA_STEAM_ERR_IO;
+            }
+            cur_fd = next_fd;
+            p = next;
+        } else {
+            int open_flags = flags | O_NOFOLLOW | O_CLOEXEC;
+            if (trailing_slash) {
+                open_flags |= O_DIRECTORY;
+            }
+            int final_fd;
+            do {
+                final_fd = openat(cur_fd, comp, open_flags);
+            } while (final_fd < 0 && errno == EINTR);
+            close(cur_fd);
+            if (final_fd < 0) {
+                if (errno == ELOOP || errno == EXDEV || errno == ENOTDIR) {
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+                return KIRA_STEAM_ERR_IO;
+            }
+            *out_fd = final_fd;
+            return KIRA_STEAM_OK;
+        }
+    }
+
+    close(cur_fd);
+    return KIRA_STEAM_ERR_UNSAFE;
+}
+
+/*
  * Contract: kira_steam_openat2_nosym
  *   requires:   path != NULL && out_fd != NULL; dirfd >= 0 or dirfd == AT_FDCWD.
- *   ensures:    opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS (and
- *               RESOLVE_BENEATH when dirfd != AT_FDCWD), falling back to
- *               openat(..., O_NOFOLLOW | O_CLOEXEC) only on ENOSYS/non-Linux;
+ *   ensures:    opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS and
+ *               RESOLVE_NO_MAGICLINKS (plus RESOLVE_BENEATH when dirfd != AT_FDCWD);
+ *               on ENOSYS/non-Linux, enforces strict component-by-component
+ *               O_NOFOLLOW traversal via kira_steam_openat_nosym_traverse;
  *               maps symlink/traversal errors to KIRA_STEAM_ERR_UNSAFE.
- *   terminates: O(1) syscall with EINTR retry.
+ *   terminates: O(1) syscall or bounded component traversal with EINTR retry.
  *   effects:    opens kernel file descriptor stored in *out_fd on success.
  */
 static int kira_steam_openat2_nosym(int dirfd,
@@ -277,7 +440,8 @@ static int kira_steam_openat2_nosym(int dirfd,
                                     int flags,
                                     uint64_t resolve_flags,
                                     int *out_fd) {
-    if (path == NULL || path[0] == '\0' || out_fd == NULL) {
+    if (path == NULL || path[0] == '\0' || out_fd == NULL ||
+        (dirfd < 0 && dirfd != AT_FDCWD)) {
         return KIRA_STEAM_ERR_ARGS;
     }
     *out_fd = -1;
@@ -318,18 +482,7 @@ static int kira_steam_openat2_nosym(int dirfd,
     (void)resolve_flags;
 #endif
 
-    int fd;
-    do {
-        fd = openat(dirfd, path, flags | O_NOFOLLOW | O_CLOEXEC);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        if (errno == ELOOP || errno == ENOTDIR) {
-            return KIRA_STEAM_ERR_UNSAFE;
-        }
-        return KIRA_STEAM_ERR_IO;
-    }
-    *out_fd = fd;
-    return KIRA_STEAM_OK;
+    return kira_steam_openat_nosym_traverse(dirfd, path, flags, out_fd);
 }
 
 /*
@@ -391,23 +544,26 @@ typedef enum {
 
 typedef struct {
     const char *p;
+    const char *end;
 } kira_acf_lexer_t;
 
 /*
  * Contract: kira_acf_skip_ws
- *   requires:   lex != NULL && lex->p != NULL.
- *   ensures:    advances lex->p past ASCII whitespace and '//' line comments.
- *   terminates: bounded by remaining input length.
+ *   requires:   lex != NULL && lex->p != NULL && lex->end != NULL && lex->p <= lex->end.
+ *   ensures:    advances lex->p past ASCII whitespace and '//' line comments
+ *               without reading at or past lex->end.
+ *   terminates: bounded by (lex->end - lex->p).
  *   effects:    advances lex->p only.
  */
 static void kira_acf_skip_ws(kira_acf_lexer_t *lex) {
     for (;;) {
-        while (*lex->p == ' ' || *lex->p == '\t' || *lex->p == '\r' || *lex->p == '\n') {
+        while (lex->p < lex->end &&
+               (*lex->p == ' ' || *lex->p == '\t' || *lex->p == '\r' || *lex->p == '\n')) {
             lex->p++;
         }
-        if (lex->p[0] == '/' && lex->p[1] == '/') {
+        if ((size_t)(lex->end - lex->p) >= 2U && lex->p[0] == '/' && lex->p[1] == '/') {
             lex->p += 2;
-            while (*lex->p != '\0' && *lex->p != '\n') {
+            while (lex->p < lex->end && *lex->p != '\0' && *lex->p != '\n') {
                 lex->p++;
             }
             continue;
@@ -418,18 +574,24 @@ static void kira_acf_skip_ws(kira_acf_lexer_t *lex) {
 
 /*
  * Contract: kira_acf_next_token
- *   requires:   lex != NULL && lex->p != NULL; if buf_sz > 0 then buf != NULL.
- *   ensures:    advances lex->p by one ACF token; NUL-terminates buf when
- *               provided and rejects unterminated strings or oversized tokens.
- *   terminates: bounded by remaining input length.
+ *   requires:   lex != NULL && lex->p != NULL && lex->end != NULL && lex->p <= lex->end;
+ *               if buf_sz > 0 then buf != NULL.
+ *   ensures:    advances lex->p by one ACF token within [lex->p, lex->end);
+ *               NUL-terminates buf when provided and rejects embedded NUL bytes,
+ *               unterminated strings, or oversized tokens.
+ *   terminates: bounded by (lex->end - lex->p).
  *   effects:    advances lex->p and writes buf[0..buf_sz).
  */
 static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size_t buf_sz) {
     kira_acf_skip_ws(lex);
 
+    if (lex->p >= lex->end) {
+        return TOK_EOF;
+    }
+
     char c = *lex->p;
     if (c == '\0') {
-        return TOK_EOF;
+        return TOK_ERROR; /* embedded NUL byte */
     }
     if (c == '{') {
         lex->p++;
@@ -444,17 +606,16 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
     bool truncated = false;
     if (c == '"') {
         lex->p++; /* consume opening quote */
-        while (*lex->p != '\0' && *lex->p != '"') {
+        while (lex->p < lex->end && *lex->p != '\0' && *lex->p != '"') {
             char ch = *lex->p++;
             if (ch == '\\') {
-                char esc = *lex->p;
-                if (esc == '\0') {
+                if (lex->p >= lex->end || *lex->p == '\0') {
                     if (buf != NULL && buf_sz > 0U) {
                         buf[0] = '\0';
                     }
                     return TOK_ERROR;
                 }
-                lex->p++;
+                char esc = *lex->p++;
                 switch (esc) {
                     case '"':  ch = '"';  break;
                     case '\\': ch = '\\'; break;
@@ -472,11 +633,11 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
                 }
             }
         }
-        if (*lex->p != '"') {
+        if (lex->p >= lex->end || *lex->p != '"') {
             if (buf != NULL && buf_sz > 0U) {
                 buf[0] = '\0';
             }
-            return TOK_ERROR; /* unterminated string */
+            return TOK_ERROR; /* unterminated string or embedded NUL */
         }
         lex->p++; /* consume closing quote */
         if (truncated) {
@@ -492,10 +653,10 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
     }
 
     /* Unquoted token */
-    while (*lex->p != '\0' &&
+    while (lex->p < lex->end && *lex->p != '\0' &&
            *lex->p != ' ' && *lex->p != '\t' && *lex->p != '\r' && *lex->p != '\n' &&
            *lex->p != '{' && *lex->p != '}' && *lex->p != '"') {
-        if (lex->p[0] == '/' && lex->p[1] == '/') {
+        if ((size_t)(lex->end - lex->p) >= 2U && lex->p[0] == '/' && lex->p[1] == '/') {
             break;
         }
         char ch = *lex->p++;
@@ -506,6 +667,12 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
                 truncated = true;
             }
         }
+    }
+    if (lex->p < lex->end && *lex->p == '\0') {
+        if (buf != NULL && buf_sz > 0U) {
+            buf[0] = '\0';
+        }
+        return TOK_ERROR;
     }
     if (truncated) {
         if (buf != NULL && buf_sz > 0U) {
@@ -732,15 +899,20 @@ static int kira_steam_append_escaped(char *dst, size_t dst_sz, size_t *pos, cons
 /*
  * Contract: kira_steam_compat_validate_appid_str
  *   requires:   appid_str != NULL (or returns KIRA_STEAM_ERR_ARGS).
- *   ensures:    accepts only non-empty ASCII decimal integers in [1, UINT32_MAX];
- *               writes *out_appid iff valid and out_appid != NULL.
- *   terminates: bounded by strlen(appid_str).
+ *   ensures:    accepts only non-empty ASCII decimal integers in [1, UINT32_MAX]
+ *               within bounded length (< 64 bytes); writes *out_appid iff valid
+ *               and out_appid != NULL.
+ *   terminates: bounded by 64 bytes.
  *   effects:    writes *out_appid on success only.
  */
 int kira_steam_compat_validate_appid_str(const char *appid_str,
                                          uint32_t *out_appid) {
     if (appid_str == NULL) {
         return KIRA_STEAM_ERR_ARGS;
+    }
+    size_t len = strnlen(appid_str, 64U);
+    if (len == 0U || len >= 64U) {
+        return KIRA_STEAM_ERR_FORMAT;
     }
     uint32_t parsed = 0U;
     int rc = kira_steam_parse_u32(appid_str, &parsed);
@@ -756,20 +928,21 @@ int kira_steam_compat_validate_appid_str(const char *appid_str,
 /*
  * Contract: kira_steam_compat_validate_prefix_path
  *   requires:   prefix_path != NULL.
- *   ensures:    rejects empty paths, control/non-ASCII/backslash bytes, '..' segments,
- *               and lengths >= KIRA_STEAM_MAX_PATH.
- *   terminates: bounded by strlen(prefix_path).
+ *   ensures:    rejects empty paths, lengths >= KIRA_STEAM_MAX_PATH,
+ *               control/non-ASCII/backslash bytes, and '..' segments.
+ *   terminates: bounded by KIRA_STEAM_MAX_PATH.
  *   effects:    none (read-only validation).
  */
 int kira_steam_compat_validate_prefix_path(const char *prefix_path) {
     if (prefix_path == NULL || prefix_path[0] == '\0') {
         return KIRA_STEAM_ERR_ARGS;
     }
+    size_t len = strnlen(prefix_path, KIRA_STEAM_MAX_PATH);
+    if (len >= KIRA_STEAM_MAX_PATH) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
     if (!kira_steam_is_safe_path(prefix_path)) {
         return KIRA_STEAM_ERR_UNSAFE;
-    }
-    if (strlen(prefix_path) >= KIRA_STEAM_MAX_PATH) {
-        return KIRA_STEAM_ERR_BUFSIZE;
     }
     return KIRA_STEAM_OK;
 }
@@ -843,26 +1016,35 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
 }
 
 /*
- * Contract: kira_steam_parse_acf
+ * Contract: kira_steam_parse_acf_n
  *   requires:   acf_text != NULL and out != NULL.
- *   ensures:    parses AppState fields fail-closed with bounded token buffers,
- *               depth <= KIRA_STEAM_MAX_DEPTH, strict trailing-EOF check,
+ *   ensures:    parses AppState fields fail-closed within acf_text[0..acf_len)
+ *               with bounded token buffers, depth <= KIRA_STEAM_MAX_DEPTH,
+ *               embedded NUL rejection, strict trailing-EOF check,
  *               control-byte-free name, and safe relative installdir.
- *   terminates: bounded by strlen(acf_text).
+ *   terminates: bounded by acf_len.
  *   effects:    writes *out only.
  */
-int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
+int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game_t *out) {
     if (acf_text == NULL || out == NULL) {
         return KIRA_STEAM_ERR_ARGS;
     }
 
     memset(out, 0, sizeof(*out));
+    if (acf_len == 0U) {
+        return KIRA_STEAM_ERR_SYNTAX;
+    }
+    if (memchr(acf_text, '\0', acf_len) != NULL) {
+        return KIRA_STEAM_ERR_SYNTAX;
+    }
 
     kira_acf_lexer_t lex;
     lex.p = acf_text;
+    lex.end = acf_text + acf_len;
 
     /* Strip optional UTF-8 BOM */
-    if ((unsigned char)lex.p[0] == 0xEFU &&
+    if ((size_t)(lex.end - lex.p) >= 3U &&
+        (unsigned char)lex.p[0] == 0xEFU &&
         (unsigned char)lex.p[1] == 0xBBU &&
         (unsigned char)lex.p[2] == 0xBFU) {
         lex.p += 3;
@@ -979,6 +1161,26 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
 }
 
 /*
+ * Contract: kira_steam_parse_acf
+ *   requires:   acf_text != NULL and out != NULL.
+ *   ensures:    bounds NUL-terminated string scan via strnlen to
+ *               KIRA_STEAM_MAX_ACF_BYTES and delegates to kira_steam_parse_acf_n.
+ *   terminates: bounded by min(strlen(acf_text), KIRA_STEAM_MAX_ACF_BYTES).
+ *   effects:    writes *out only.
+ */
+int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
+    if (acf_text == NULL || out == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    size_t len = strnlen(acf_text, KIRA_STEAM_MAX_ACF_BYTES + 1U);
+    if (len > KIRA_STEAM_MAX_ACF_BYTES) {
+        memset(out, 0, sizeof(*out));
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    return kira_steam_parse_acf_n(acf_text, len, out);
+}
+
+/*
  * Contract: kira_steam_is_manifest_filename
  *   requires:   filename != NULL.
  *   ensures:    returns true iff filename matches "appmanifest_<appid>.acf"
@@ -1059,12 +1261,10 @@ int kira_steam_scan_steamapps(const char *dir_path,
         return KIRA_STEAM_ERR_BUFSIZE;
     }
 
-    int root_fd;
-    do {
-        root_fd = open(clean_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    } while (root_fd < 0 && errno == EINTR);
-    if (root_fd < 0) {
-        return KIRA_STEAM_ERR_IO;
+    int root_fd = -1;
+    int open_rc = kira_steam_openat2_nosym(AT_FDCWD, clean_dir, O_RDONLY | O_DIRECTORY, 0U, &root_fd);
+    if (open_rc != KIRA_STEAM_OK || root_fd < 0) {
+        return (open_rc != KIRA_STEAM_OK) ? open_rc : KIRA_STEAM_ERR_IO;
     }
 
     DIR *dir = fdopendir(root_fd);
@@ -1092,11 +1292,9 @@ int kira_steam_scan_steamapps(const char *dir_path,
             continue;
         }
 
-        int fd;
-        do {
-            fd = openat(dfd, ent->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-        } while (fd < 0 && errno == EINTR);
-        if (fd < 0) {
+        int fd = -1;
+        if (kira_steam_openat2_nosym(dfd, ent->d_name, O_RDONLY | O_NONBLOCK, 0U, &fd) != KIRA_STEAM_OK ||
+            fd < 0) {
             continue;
         }
 
@@ -1153,7 +1351,7 @@ int kira_steam_scan_steamapps(const char *dir_path,
         buf[total] = '\0';
 
         kira_steam_game_t parsed;
-        if (kira_steam_parse_acf(buf, &parsed) == KIRA_STEAM_OK &&
+        if (kira_steam_parse_acf_n(buf, total, &parsed) == KIRA_STEAM_OK &&
             parsed.appid == expected_appid) {
             kira_steam_copy_str(parsed.steamapps_dir, sizeof(parsed.steamapps_dir), clean_dir);
             out[count++] = parsed;
@@ -1547,16 +1745,113 @@ int kira_steam_resolve_compat_verdict(kira_anticheat_t ac,
 }
 
 /*
+ * Contract: kira_steam_library_arena_alloc
+ *   requires:   arena != NULL.
+ *   ensures:    zero-initializes *arena and allocates a zeroed
+ *               kira_vdf_library_list_t buffer via kira_huge_alloc_tier
+ *               (KIRA_HUGE_TIER_64K) so callers avoid 49.51 KiB stack frames.
+ *   terminates: O(1) allocation.
+ *   effects:    allocates arena memory and mutates *arena.
+ */
+int kira_steam_library_arena_alloc(kira_steam_library_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    kira_huge_buf_t buf = { 0 };
+    if (!kira_huge_alloc_tier(sizeof(kira_vdf_library_list_t),
+                              KIRA_HUGE_TIER_64K,
+                              true,
+                              &buf) ||
+        !kira_huge_truss_buf_valid(&buf, sizeof(kira_vdf_library_list_t))) {
+        kira_huge_free(&buf);
+        return KIRA_STEAM_ERR_NOMEM;
+    }
+
+    arena->list_ptr = buf.ptr;
+    arena->mapped_len = buf.mapped_len;
+    arena->hugepage_hint = buf.hugepage_hint;
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_library_arena_free
+ *   requires:   arena may be NULL or a valid kira_steam_library_arena_t pointer.
+ *   ensures:    releases arena->list_ptr via kira_huge_free and zeroes *arena.
+ *   terminates: O(1).
+ *   effects:    releases arena memory and mutates *arena.
+ */
+void kira_steam_library_arena_free(kira_steam_library_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    if (arena->list_ptr != NULL) {
+        kira_huge_buf_t buf;
+        buf.ptr = arena->list_ptr;
+        buf.mapped_len = arena->mapped_len;
+        buf.hugepage_hint = arena->hugepage_hint;
+        kira_huge_free(&buf);
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_steam_library_arena_ptr
+ *   requires:   arena may be NULL or a valid kira_steam_library_arena_t pointer.
+ *   ensures:    returns arena->list_ptr when arena != NULL, else NULL.
+ *   terminates: O(1).
+ *   effects:    none (pure read-only accessor).
+ */
+void *kira_steam_library_arena_ptr(const kira_steam_library_arena_t *arena) {
+    if (arena == NULL) {
+        return NULL;
+    }
+    return arena->list_ptr;
+}
+
+/*
  * Contract: kira_steam_compat_selftest
  *   requires:   none.
- *   ensures:    verifies HugePage advise, shrunk launch_cmd, structured argv/envp,
- *               openat2(RESOLVE_NO_SYMLINKS) FD pinning, and symlink rejection.
+ *   ensures:    verifies HugePage advise, bounded ACF parsing, library arena,
+ *               shrunk launch_cmd, structured argv/envp, openat2(RESOLVE_NO_SYMLINKS)
+ *               FD pinning, and strict component-by-component symlink rejection.
  *   terminates: bounded by temp directory creation, checks, and cleanup.
  *   effects:    creates and removes temporary files/dirs under /tmp.
  */
 int kira_steam_compat_selftest(void) {
     if (!kira_huge_selftest()) {
         return KIRA_STEAM_ERR_IO;
+    }
+
+    /* Verify bounded ACF parser without trailing NUL and embedded-NUL rejection */
+    {
+        static const char raw_acf[] =
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"Portal 2\" \"installdir\" \"Portal 2\" }XXXX";
+        kira_steam_game_t pg;
+        if (kira_steam_parse_acf_n(raw_acf, sizeof(raw_acf) - 5U, &pg) != KIRA_STEAM_OK ||
+            pg.appid != 620U) {
+            return KIRA_STEAM_ERR_FORMAT;
+        }
+        static const char nul_acf[] =
+            "\"AppState\" { \"appid\" \"620\"\0 \"name\" \"Portal 2\" \"installdir\" \"Portal 2\" }";
+        if (kira_steam_parse_acf_n(nul_acf, sizeof(nul_acf) - 1U, &pg) != KIRA_STEAM_ERR_SYNTAX) {
+            return KIRA_STEAM_ERR_FORMAT;
+        }
+    }
+
+    /* Verify arena-backed kira_vdf_library_list_t allocation */
+    {
+        kira_steam_library_arena_t lib_arena;
+        if (kira_steam_library_arena_alloc(&lib_arena) != KIRA_STEAM_OK ||
+            kira_steam_library_arena_ptr(&lib_arena) == NULL) {
+            kira_steam_library_arena_free(&lib_arena);
+            return KIRA_STEAM_ERR_NOMEM;
+        }
+        kira_steam_library_arena_free(&lib_arena);
+        if (kira_steam_library_arena_ptr(&lib_arena) != NULL) {
+            return KIRA_STEAM_ERR_NOMEM;
+        }
     }
 
     char tmpl[] = "/tmp/kira_steam_st_XXXXXX";

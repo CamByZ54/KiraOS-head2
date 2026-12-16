@@ -662,6 +662,40 @@ static bool validate_dll_overrides_str(const char *overrides, size_t max_buf_siz
 }
 
 /*
+ * Contract: validate_basename_str
+ *   requires:   name != NULL, max_buf_size > 0, out_len may be NULL.
+ *   ensures:    returns true iff name is NUL-terminated with 0 < len < max_buf_size,
+ *               contains no path separators ('/' or '\\') or ASCII control chars,
+ *               and is neither "." nor "..". Writes *out_len on success.
+ *   terminates: bounded by max_buf_size iterations.
+ *   effects:    writes *out_len only when out_len != NULL and returning true.
+ */
+static bool validate_basename_str(const char *name, size_t max_buf_size,
+                                  size_t *out_len) {
+    if (!name || max_buf_size == 0u) {
+        return false;
+    }
+    size_t len = bounded_strnlen(name, max_buf_size);
+    if (len == 0u || len >= max_buf_size) {
+        return false;
+    }
+    if ((len == 1u && name[0] == '.') ||
+        (len == 2u && name[0] == '.' && name[1] == '.')) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        char c = name[i];
+        if (is_ascii_ctrl(c) || c == '/' || c == '\\') {
+            return false;
+        }
+    }
+    if (out_len) {
+        *out_len = len;
+    }
+    return true;
+}
+
+/*
  * Contract: validate_shim_entry
  *   requires:   entry != NULL.
  *   ensures:    returns true iff SDB/shim record has a valid bounded basename
@@ -679,15 +713,9 @@ static bool validate_shim_entry(const kira_shim_entry_t *entry) {
         return false;
     }
 
-    size_t pat_len = bounded_strnlen(entry->exe_pattern, sizeof(entry->exe_pattern));
-    if (pat_len == 0u || pat_len >= sizeof(entry->exe_pattern)) {
+    if (!validate_basename_str(entry->exe_pattern, sizeof(entry->exe_pattern),
+                               NULL)) {
         return false;
-    }
-    for (size_t i = 0u; i < pat_len; i++) {
-        char c = entry->exe_pattern[i];
-        if (is_ascii_ctrl(c) || c == '/' || c == '\\') {
-            return false;
-        }
     }
 
     size_t ov_bound = sizeof(entry->dll_overrides) <
@@ -988,15 +1016,16 @@ int kira_shimdb_lookup_pinned(const char *exe_path,
     size_t idx_count =
         sizeof(k_shimdb_sorted_index) / sizeof(k_shimdb_sorted_index[0]);
     size_t pos = lower_bound_static_index(key64);
-    for (uint32_t scanned = 0u;
-         pos < idx_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
+    uint32_t scanned = 0u;
+    for (; pos < idx_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
          pos++, scanned++) {
         if (k_shimdb_sorted_index[pos].key64 != key64) {
             break;
         }
         size_t u_idx = (size_t)k_shimdb_sorted_index[pos].entry_index;
         if (u_idx >= kira_shimdb_count() ||
-            !validate_shim_entry(&k_shimdb_entries[u_idx])) {
+            !validate_shim_entry(&k_shimdb_entries[u_idx]) ||
+            (k_shimdb_entry_pins[u_idx].pin_mask & ~KIRA_SHIM_PIN_KNOWN_MASK) != 0u) {
             memset(out, 0, sizeof(*out));
             return -1;
         }
@@ -1020,6 +1049,11 @@ int kira_shimdb_lookup_pinned(const char *exe_path,
                 break;
             }
         }
+    }
+    if (!out->matched && scanned == KIRA_SHIMDB_MAX_COLLISION_SCAN &&
+        pos < idx_count && k_shimdb_sorted_index[pos].key64 == key64) {
+        memset(out, 0, sizeof(*out));
+        return -1;
     }
 
     return finalize_shim_plan(host_ram_mib, gfx_api_mask, out);
@@ -1077,7 +1111,8 @@ static const char *read_blob_cstr(const uint8_t *strings_base,
  */
 static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
                                            kira_shimdb_blob_hdr_t *out_hdr) {
-    if (!blob || blob_len < sizeof(kira_shimdb_blob_hdr_t)) {
+    if (!kira_huge_truss_range_valid(blob, blob_len) ||
+        blob_len < sizeof(kira_shimdb_blob_hdr_t)) {
         return 127;
     }
 
@@ -1104,8 +1139,16 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
                         sizeof(kira_shimdb_blob_rec_t)) {
         return 127;
     }
-    if (hdr.strings_offset > (uint64_t)blob_len ||
+    if (hdr.strings_offset < sizeof(kira_shimdb_blob_hdr_t) ||
+        hdr.strings_offset > (uint64_t)blob_len ||
         hdr.strings_size > (uint64_t)blob_len - hdr.strings_offset) {
+        return 127;
+    }
+    uint64_t records_bytes = rec_count * (uint64_t)sizeof(kira_shimdb_blob_rec_t);
+    uint64_t records_end = hdr.records_offset + records_bytes;
+    uint64_t strings_end = hdr.strings_offset + hdr.strings_size;
+    if (records_bytes > 0u && hdr.strings_size > 0u &&
+        !(records_end <= hdr.strings_offset || strings_end <= hdr.records_offset)) {
         return 127;
     }
 
@@ -1132,10 +1175,11 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
  *   requires:   blob != NULL, blob_len >= sizeof(kira_shimdb_blob_hdr_t),
  *               exe_path != NULL, out != NULL. No 4 MiB size cap.
  *   ensures:    validates blob header CRC32C, 0-float INT8 anomaly gate, and
- *               full 64-bit offsets against blob_len; performs lower-bound
- *               O(log N) binary search + bounded collision scan (<= 16) on
- *               sorted 64-bit keys, verifies basename + PE attr pin, and
- *               populates *out; returns -1 (fail-closed) on any corruption.
+ *               full 64-bit disjoint offsets against blob_len; performs
+ *               lower-bound O(log N) binary search + bounded collision scan
+ *               (<= 16) on sorted 64-bit keys, validates basename + key64 +
+ *               overrides + PE attr pin, and populates *out; returns -1
+ *               (fail-closed, zeroing *out) on any corruption.
  *   terminates: O(log record_count + KIRA_SHIMDB_MAX_COLLISION_SCAN).
  *   effects:    writes *out only; zero heap allocation; zero BSS.
  */
@@ -1188,8 +1232,9 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
     }
 
     /* Bounded collision scan across all records sharing key64. */
-    for (uint64_t idx = lo, scanned = 0u;
-         idx < rec_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
+    uint64_t idx = lo;
+    uint64_t scanned = 0u;
+    for (; idx < rec_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
          idx++, scanned++) {
         kira_shimdb_blob_rec_t rec;
         memcpy(&rec, recs_base + (size_t)idx * sizeof(rec), sizeof(rec));
@@ -1208,7 +1253,11 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
         const char *rec_ov = read_blob_cstr(
             strs_base, hdr.strings_size, rec.dll_overrides_off,
             sizeof(out->dll_overrides));
+        size_t rec_name_len = 0u;
         if (!rec_name || !rec_ov ||
+            !validate_basename_str(rec_name, KIRA_SHIMDB_MAX_BASENAME_LEN,
+                                   &rec_name_len) ||
+            hash64_lower_span(rec_name, rec_name_len) != rec.key64 ||
             !validate_dll_overrides_str(rec_ov, sizeof(out->dll_overrides))) {
             memset(out, 0, sizeof(*out));
             return -1;
@@ -1232,6 +1281,16 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
             }
         }
     }
+    if (!out->matched && scanned == KIRA_SHIMDB_MAX_COLLISION_SCAN &&
+        idx < rec_count) {
+        kira_shimdb_blob_rec_t next_rec;
+        memcpy(&next_rec, recs_base + (size_t)idx * sizeof(next_rec),
+               sizeof(next_rec));
+        if (next_rec.key64 == key64) {
+            memset(out, 0, sizeof(*out));
+            return -1;
+        }
+    }
 
     return finalize_shim_plan(host_ram_mib, gfx_api_mask, out);
 }
@@ -1242,20 +1301,20 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
  *   ensures:    initializes 16 B kira_shim_ver_lie_t from plan->quirk_flags;
  *               enables Win10 22H2 (10.0.19045) + \sys32x86 + bounded
  *               fake_query_budget when KIRA_SHIM_WIN10_VERSION_LIE is set.
+ *               Returns -1 (zeroing *out if non-NULL) on invalid inputs.
  *   terminates: O(1) unconditional.
  *   effects:    writes *out only.
  */
 int kira_shimdb_init_ver_lie(const kira_shim_plan_t *plan,
                              kira_shim_ver_lie_t *out) {
-    if (!plan || !out) {
+    if (!out) {
         return -1;
     }
-    if ((plan->quirk_flags & ~KIRA_SHIM_KNOWN_MASK) != 0u) {
-        memset(out, 0, sizeof(*out));
+    memset(out, 0, sizeof(*out));
+    if (!plan || (plan->quirk_flags & ~KIRA_SHIM_KNOWN_MASK) != 0u) {
         return -1;
     }
 
-    memset(out, 0, sizeof(*out));
     out->platform_id = 2u; /* VER_PLATFORM_WIN32_NT */
 
     if (plan->quirk_flags & KIRA_SHIM_WIN10_VERSION_LIE) {
@@ -1283,17 +1342,19 @@ int kira_shimdb_init_ver_lie(const kira_shim_plan_t *plan,
  *   ensures:    if active and fake_query_budget > 0, decrements budget (unless
  *               KIRA_SHIM_VER_BUDGET_UNLIMITED), emits spoofed version in
  *               *out_effective, and returns 0. If inactive or budget == 0,
- *               emits real host NT version and returns 1. Returns -1 on invalid flags.
+ *               emits real host NT version and returns 1. Returns -1 (zeroing
+ *               *out_effective if non-NULL) on invalid flags or reserved != 0.
  *   terminates: O(1) unconditional.
  *   effects:    updates *lie (budget/flags) and writes *out_effective.
  */
 int kira_shimdb_step_ver_lie(kira_shim_ver_lie_t *lie,
                              kira_shim_ver_lie_t *out_effective) {
-    if (!lie || !out_effective) {
+    if (!out_effective) {
         return -1;
     }
-    if ((lie->flags & ~KIRA_SHIM_VER_KNOWN_MASK) != 0u) {
-        memset(out_effective, 0, sizeof(*out_effective));
+    memset(out_effective, 0, sizeof(*out_effective));
+    if (!lie || (lie->flags & ~KIRA_SHIM_VER_KNOWN_MASK) != 0u ||
+        lie->reserved != 0u) {
         return -1;
     }
 
@@ -1302,7 +1363,6 @@ int kira_shimdb_step_ver_lie(kira_shim_ver_lie_t *lie,
         if (lie->flags & KIRA_SHIM_VER_FLAG_ACTIVE) {
             lie->flags |= KIRA_SHIM_VER_FLAG_RESET_BUDGET;
         }
-        memset(out_effective, 0, sizeof(*out_effective));
         out_effective->major = 10u;
         out_effective->minor = 0u;
         out_effective->build = 26100u;
@@ -1608,7 +1668,52 @@ int kira_shimdb_layer3_selftest(void) {
         kira_huge_free(&sdb_arena);
         return -118;
     }
+
+    /* Overlapping records/strings region in blob must fail closed. */
+    ahdr.strings_offset = ahdr.records_offset;
+    ahdr.hdr_crc32c = 0u;
+    ahdr.hdr_crc32c = crc32c_bytes(&ahdr, sizeof(ahdr));
+    memcpy(arena_bytes, &ahdr, sizeof(ahdr));
+    if (kira_shimdb_lookup_blob(arena_bytes, KIRA_HUGEPAGE_SIZE,
+                                "custom_app.exe", &good_pe, 8192u, 1u,
+                                &bad_plan) == 0) {
+        kira_huge_free(&sdb_arena);
+        return -119;
+    }
+
+    /* strings_offset pointing into header must fail closed. */
+    ahdr.strings_offset = 0u;
+    ahdr.hdr_crc32c = 0u;
+    ahdr.hdr_crc32c = crc32c_bytes(&ahdr, sizeof(ahdr));
+    memcpy(arena_bytes, &ahdr, sizeof(ahdr));
+    if (kira_shimdb_lookup_blob(arena_bytes, KIRA_HUGEPAGE_SIZE,
+                                "custom_app.exe", &good_pe, 8192u, 1u,
+                                &bad_plan) == 0) {
+        kira_huge_free(&sdb_arena);
+        return -120;
+    }
     kira_huge_free(&sdb_arena);
+
+    /* Corrupt record basename (path separator) in blob must fail closed. */
+    blob.hdr.hdr_crc32c ^= 1u; /* restore valid header CRC */
+    memcpy(blob.strs, "bad/app.exe\0d3d11=n\0", 20u);
+    blob.rec[0].dll_overrides_off = 12u;
+    if (kira_shimdb_lookup_blob(&blob, sizeof(blob), "custom_app.exe",
+                                &good_pe, 8192u, 1u, &bad_plan) == 0) {
+        return -121;
+    }
+
+    /* init_ver_lie(NULL, &lie) must zero *out and fail closed; reserved != 0 must fail. */
+    lie.build = 9999u;
+    if (kira_shimdb_init_ver_lie(NULL, &lie) == 0 || lie.build != 0u) {
+        return -122;
+    }
+    kira_shim_ver_lie_t bad_lie;
+    memset(&bad_lie, 0, sizeof(bad_lie));
+    bad_lie.reserved = 1u;
+    if (kira_shimdb_step_ver_lie(&bad_lie, &eff) == 0) {
+        return -123;
+    }
 
     return 0;
 }
@@ -1671,6 +1776,10 @@ int kira_shimdb_selftest(void) {
     }
     if (kira_shimdb_hash_basename("/") != 0u) {
         return -9;
+    }
+    if (kira_shimdb_lookup("C:\\Games\\..\\gta5.exe", 8192u, 1u, &plan) == 0 ||
+        kira_shimdb_lookup("./gta5.exe", 8192u, 1u, &plan) == 0) {
+        return -14;
     }
 
     char overlong[KIRA_SHIMDB_MAX_PATH_LEN + 2u];

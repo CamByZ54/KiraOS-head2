@@ -23,6 +23,12 @@
 
 _Static_assert(sizeof(kira_vksync_graph_arena_t) <= 64u,
                "kira_vksync_graph_arena_t handle must stay <= 64 B");
+_Static_assert(sizeof(kira_vksync_graph_t) < 32768u,
+               "kira_vksync_graph_t must stay < 32 KiB for safe caller/test stack frames");
+_Static_assert(sizeof(kira_vksync_schedule_t) < 32768u,
+               "kira_vksync_schedule_t must stay < 32 KiB for safe caller/test stack frames");
+_Static_assert(sizeof(kira_vksync_sem_pool_t) < 16384u,
+               "kira_vksync_sem_pool_t must stay < 16 KiB");
 _Static_assert(_Alignof(kira_vksync_waiter_t) >= 4u,
                "kira_vksync_waiter_t must be >= 4-byte aligned for ring lock");
 
@@ -528,6 +534,56 @@ bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,
 }
 
 /*
+ * Contract: vksync_access_valid_for_usage
+ *   requires:   none (fail-closed on unknown access bits or read-with-write-access).
+ *   ensures:    returns true iff all bits in access_mask are defined VK_ACCESS_2 flags
+ *               and USAGE_READ does not carry write-access flags.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static bool vksync_access_valid_for_usage(kira_vksync_usage_t usage,
+                                          kira_vksync_access2_t access_mask) {
+    const kira_vksync_access2_t valid_access =
+        KIRA_VKSYNC_ACCESS2_INDIRECT_COMMAND_READ |
+        KIRA_VKSYNC_ACCESS2_INDEX_READ |
+        KIRA_VKSYNC_ACCESS2_VERTEX_ATTRIBUTE_READ |
+        KIRA_VKSYNC_ACCESS2_UNIFORM_READ |
+        KIRA_VKSYNC_ACCESS2_INPUT_ATTACHMENT_READ |
+        KIRA_VKSYNC_ACCESS2_SHADER_READ |
+        KIRA_VKSYNC_ACCESS2_SHADER_WRITE |
+        KIRA_VKSYNC_ACCESS2_COLOR_ATTACHMENT_READ |
+        KIRA_VKSYNC_ACCESS2_COLOR_ATTACHMENT_WRITE |
+        KIRA_VKSYNC_ACCESS2_DEPTH_STENCIL_READ |
+        KIRA_VKSYNC_ACCESS2_DEPTH_STENCIL_WRITE |
+        KIRA_VKSYNC_ACCESS2_TRANSFER_READ |
+        KIRA_VKSYNC_ACCESS2_TRANSFER_WRITE |
+        KIRA_VKSYNC_ACCESS2_HOST_READ |
+        KIRA_VKSYNC_ACCESS2_HOST_WRITE |
+        KIRA_VKSYNC_ACCESS2_MEMORY_READ |
+        KIRA_VKSYNC_ACCESS2_MEMORY_WRITE |
+        KIRA_VKSYNC_ACCESS2_SHADER_SAMPLED_READ |
+        KIRA_VKSYNC_ACCESS2_SHADER_STORAGE_READ |
+        KIRA_VKSYNC_ACCESS2_SHADER_STORAGE_WRITE;
+
+    const kira_vksync_access2_t write_access =
+        KIRA_VKSYNC_ACCESS2_SHADER_WRITE |
+        KIRA_VKSYNC_ACCESS2_COLOR_ATTACHMENT_WRITE |
+        KIRA_VKSYNC_ACCESS2_DEPTH_STENCIL_WRITE |
+        KIRA_VKSYNC_ACCESS2_TRANSFER_WRITE |
+        KIRA_VKSYNC_ACCESS2_HOST_WRITE |
+        KIRA_VKSYNC_ACCESS2_MEMORY_WRITE |
+        KIRA_VKSYNC_ACCESS2_SHADER_STORAGE_WRITE;
+
+    if ((access_mask & ~valid_access) != 0ULL) {
+        return false;
+    }
+    if (usage == KIRA_VKSYNC_USAGE_READ && (access_mask & write_access) != 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_vksync_status_str
  *   requires:   none.
  *   ensures:    returns non-NULL static NUL-terminated status string.
@@ -733,10 +789,12 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
 
 /*
  * Contract: kira_vksync_sem_submit_pending
- *   requires:   pool != NULL.
- *   ensures:    registers a pending submit value >= current and pending_value without poisoning.
- *   terminates: always (constant-time).
- *   effects:    updates semaphore pending_value.
+ *   requires:   pool != NULL && sem_id < KIRA_VKSYNC_MAX_SEMAPHORES.
+ *   ensures:    monotonically advances sem->value > current without advancing
+ *               sem->materialized_value, dispatches non-avail waiters, or fails
+ *               closed with ERR_NOT_FOUND / ERR_POISONED / ERR_NON_MONOTONIC.
+ *   terminates: always, bounded by 4096 waiter ring steps.
+ *   effects:    updates sem->value, sem->signal_count, and dispatches waiters.
  */
 kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool,
                                                     uint32_t sem_id,
@@ -764,10 +822,11 @@ kira_vksync_status_t kira_vksync_sem_submit_pending(kira_vksync_sem_pool_t *pool
 
 /*
  * Contract: kira_vksync_sem_materialize
- *   requires:   pool != NULL.
- *   ensures:    advances semaphore value to >= pending_value and wakes ready waiters.
- *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
- *   effects:    updates semaphore value and invokes waiter callbacks.
+ *   requires:   pool != NULL && sem_id < KIRA_VKSYNC_MAX_SEMAPHORES.
+ *   ensures:    monotonically advances sem->materialized_value in (prev, sem->value],
+ *               wakes wait_avail waiters, and notifies eventfd/signal_hook.
+ *   terminates: always, bounded by 4096 waiter ring steps.
+ *   effects:    updates sem->materialized_value and notifies waiters/eventfd/hook.
  */
 kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
                                                  uint32_t sem_id,
@@ -802,10 +861,11 @@ kira_vksync_status_t kira_vksync_sem_materialize(kira_vksync_sem_pool_t *pool,
 
 /*
  * Contract: kira_vksync_sem_poison
- *   requires:   pool != NULL && err_status < 0.
- *   ensures:    marks semaphore poisoned and notifies armed waiters with error status.
- *   terminates: always, in O(KIRA_VKSYNC_MAX_WAITERS) steps.
- *   effects:    sets poison flag/status and dispatches waiters.
+ *   requires:   pool != NULL && sem_id < KIRA_VKSYNC_MAX_SEMAPHORES.
+ *   ensures:    records non-OK poison_status (defaulting to ERR_POISONED if reason == OK)
+ *               and fails all armed waiters with poison_status.
+ *   terminates: always, bounded by 4096 waiter ring steps.
+ *   effects:    sets sem->poison_status, dispatches waiters, and notifies eventfd.
  */
 kira_vksync_status_t kira_vksync_sem_poison(kira_vksync_sem_pool_t *pool,
                                             uint32_t sem_id,
@@ -1356,7 +1416,7 @@ kira_vksync_status_t kira_vksync_drm_point_wait(
 /*
  * Contract: kira_vksync_graph_arena_create
  *   requires:   arena != NULL.
- *   ensures:    allocates HugePage-backed graph and schedule buffers.
+ *   ensures:    allocates 2 MiB HugePage-backed graph buffer and initializes <= 64 B handle.
  *   terminates: always (constant-time).
  *   effects:    allocates memory via kira_huge_alloc and initializes *arena.
  */
@@ -1387,9 +1447,9 @@ kira_vksync_status_t kira_vksync_graph_arena_create(kira_vksync_graph_arena_t *a
 /*
  * Contract: kira_vksync_graph_arena_destroy
  *   requires:   arena != NULL (no-op if NULL).
- *   ensures:    frees HugePage-backed graph and schedule buffers and zeroes *arena.
+ *   ensures:    frees HugePage-backed graph buffer and zeroes *arena.
  *   terminates: always (constant-time).
- *   effects:    frees memory via kira_huge_free.
+ *   effects:    frees memory via kira_huge_free and zeroes *arena.
  */
 void kira_vksync_graph_arena_destroy(kira_vksync_graph_arena_t *arena) {
     if (arena == NULL) {
@@ -1573,6 +1633,9 @@ kira_vksync_status_t kira_vksync_graph_pass_use_resource(
     if (usage != KIRA_VKSYNC_USAGE_READ &&
         usage != KIRA_VKSYNC_USAGE_WRITE &&
         usage != KIRA_VKSYNC_USAGE_READ_WRITE) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (!vksync_access_valid_for_usage(usage, access_mask)) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (graph->resources[resource_id].type == KIRA_VKSYNC_RES_IMAGE &&
@@ -1973,6 +2036,11 @@ bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule) 
     if (schedule == NULL) {
         return false;
     }
+    if (schedule->ordered_count > KIRA_VKSYNC_MAX_PASSES ||
+        schedule->barrier_count > KIRA_VKSYNC_MAX_BARRIERS ||
+        schedule->queue_sync_count > KIRA_VKSYNC_MAX_SEM_TRANSFERS) {
+        return false;
+    }
     uint8_t expected[KIRA_VKSYNC_SHA256_SIZE];
     vksync_compute_schedule_sha256(schedule, expected);
     return vksync_ct_memcmp(expected, schedule->schedule_sha256, KIRA_VKSYNC_SHA256_SIZE) == 0;
@@ -1982,7 +2050,8 @@ bool kira_vksync_schedule_verify_digest(const kira_vksync_schedule_t *schedule) 
  * Contract: kira_vksync_graph_compile
  *   requires:   graph != NULL && out_schedule != NULL.
  *   ensures:    detects cycles/deadlocks, resolves hazards into barriers and queue syncs,
- *               topologically orders passes, and signs schedule_sha256.
+ *               topologically orders passes, and signs schedule_sha256; rolls back
+ *               auto-created queue semaphores on failure.
  *   terminates: always, bounded by O(pass_count^2 + resource_count * pass_count).
  *   effects:    allocates/frees HugePage workspace and writes *out_schedule.
  */
@@ -1991,6 +2060,9 @@ kira_vksync_status_t kira_vksync_graph_compile(
     kira_vksync_sem_pool_t *sem_pool,
     kira_vksync_schedule_t *out_schedule) {
     if (graph == NULL || out_schedule == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (sem_pool != NULL && sem_pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
@@ -2037,6 +2109,9 @@ kira_vksync_status_t kira_vksync_graph_compile(
             if (use->usage != KIRA_VKSYNC_USAGE_READ &&
                 use->usage != KIRA_VKSYNC_USAGE_WRITE &&
                 use->usage != KIRA_VKSYNC_USAGE_READ_WRITE) {
+                return KIRA_VKSYNC_ERR_INVALID_ARG;
+            }
+            if (!vksync_access_valid_for_usage(use->usage, use->access_mask)) {
                 return KIRA_VKSYNC_ERR_INVALID_ARG;
             }
             if (!kira_vksync_stage_valid_for_queue(pass->queue, use->stage_mask)) {
@@ -2576,6 +2651,14 @@ compile_out:
     #undef edge_dst_stage
     #undef trackers
     #undef sim_sems
+    if (ws_ret_st != KIRA_VKSYNC_OK && sem_pool != NULL) {
+        for (uint32_t q = 0; q < KIRA_VKSYNC_QUEUE_COUNT; ++q) {
+            if (out_schedule->queue_sem_ids[q] != KIRA_VKSYNC_INVALID_ID) {
+                (void)kira_vksync_sem_destroy(sem_pool, out_schedule->queue_sem_ids[q]);
+                out_schedule->queue_sem_ids[q] = KIRA_VKSYNC_INVALID_ID;
+            }
+        }
+    }
     kira_huge_free(&ws_buf);
     return ws_ret_st;
 }
@@ -2596,6 +2679,7 @@ kira_vksync_status_t kira_vksync_schedule_execute(
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (graph->pass_count > KIRA_VKSYNC_MAX_PASSES ||
+        graph->resource_count > KIRA_VKSYNC_MAX_RESOURCES ||
         schedule->ordered_count > KIRA_VKSYNC_MAX_PASSES ||
         schedule->barrier_count > KIRA_VKSYNC_MAX_BARRIERS ||
         schedule->queue_sync_count > KIRA_VKSYNC_MAX_SEM_TRANSFERS) {
@@ -2611,8 +2695,13 @@ kira_vksync_status_t kira_vksync_schedule_execute(
     for (uint32_t bi = 0; bi < schedule->barrier_count; ++bi) {
         const kira_vksync_barrier2_t *b = &schedule->barriers[bi];
         if (b->dst_pass >= graph->pass_count ||
-            (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count)) {
+            (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count) ||
+            b->resource_id >= graph->resource_count) {
             return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+        if ((uint32_t)b->src_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+            (uint32_t)b->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
         }
     }
 
@@ -2620,6 +2709,10 @@ kira_vksync_status_t kira_vksync_schedule_execute(
         const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];
         if (qs->src_pass >= graph->pass_count || qs->dst_pass >= graph->pass_count) {
             return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+        if ((uint32_t)qs->src_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+            (uint32_t)qs->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
         }
     }
 

@@ -128,6 +128,55 @@ typedef struct kira_vkpipe_cache {
     uint64_t                 evictions;
 } kira_vkpipe_cache_t;
 
+/* 256-bit SHA-256 keyed pipeline slab entry */
+typedef struct kira_vkpipe_slab_entry {
+    uint8_t                         key_sha256[32];
+    uint8_t                         blob_sha256[32];
+    uint32_t                        stage_mask;
+    uint8_t                        *blob;
+    size_t                          blob_size;
+    struct kira_vkpipe_slab_entry  *lru_prev;
+    struct kira_vkpipe_slab_entry  *lru_next;
+    struct kira_vkpipe_slab_entry  *hash_next;
+} kira_vkpipe_slab_entry_t;
+
+/* 256-bit SHA-256 / HMAC-SHA256 keyed 2 MiB HugePage slab store */
+typedef struct kira_vkpipe_slab_store {
+    kira_vkpipe_header_t       header;
+    kira_huge_buf_t            bucket_arena;
+    kira_vkpipe_slab_entry_t **buckets;
+    size_t                     bucket_count;
+    struct kira_vkpipe_slab   *slab_head;
+    kira_vkpipe_slab_entry_t  *lru_head;
+    kira_vkpipe_slab_entry_t  *lru_tail;
+    size_t                     entry_count;
+    size_t                     max_entries;
+    size_t                     used_bytes;
+    size_t                     max_bytes;
+    uint64_t                   hits;
+    uint64_t                   misses;
+    uint64_t                   puts;
+    uint64_t                   updates;
+    uint64_t                   evictions;
+} kira_vkpipe_slab_store_t;
+
+/* Canonical runtime Vulkan pipeline state descriptor for deterministic PSO keying */
+typedef struct kira_vkpipe_state_desc {
+    uint32_t stage_mask;
+    uint32_t topology;
+    uint32_t raster_flags;
+    uint32_t depth_stencil_flags;
+    uint32_t blend_flags;
+    uint32_t color_format;
+    uint32_t depth_format;
+    uint32_t sample_count;
+    uint32_t push_constant_bytes;
+    uint32_t reserved;
+    uint64_t desc_layout_hash;
+    uint64_t render_pass_hash;
+    uint64_t spec_const_hash;
+} kira_vkpipe_state_desc_t;
+
 /* --------------------------------------------------------------------------
  * FNV-1a 64-bit Hashing Helpers
  * -------------------------------------------------------------------------- */
@@ -218,6 +267,127 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     size_t in_len,
     bool require_gpu_match,
     size_t *out_loaded);
+
+/* --------------------------------------------------------------------------
+ * Runtime State Hashing, Cache Merge & POSIX FD Persistence
+ * -------------------------------------------------------------------------- */
+
+void kira_vkpipe_blob_sha256(const void *data,
+                             size_t len,
+                             uint8_t out_digest[32]);
+
+void kira_vkpipe_make_key256(const void *shader_bytes,
+                             size_t shader_len,
+                             uint32_t stage_mask,
+                             uint64_t state_hash,
+                             uint8_t out_key_sha256[32]);
+
+void kira_vkpipe_compute_hmac256(const uint8_t *key,
+                                 size_t key_len,
+                                 const uint8_t *payload,
+                                 size_t payload_len,
+                                 uint8_t out_hmac[32]);
+
+kira_vkpipe_status_t kira_vkpipe_hash_state(
+    const kira_vkpipe_state_desc_t *desc,
+    uint64_t *out_state_hash);
+
+kira_vkpipe_status_t kira_vkpipe_cache_merge(
+    kira_vkpipe_cache_t *dst,
+    const kira_vkpipe_cache_t *src,
+    bool require_gpu_match,
+    size_t *out_merged);
+
+kira_vkpipe_status_t kira_vkpipe_save_fd(
+    const kira_vkpipe_cache_t *cache,
+    int fd,
+    size_t *out_written);
+
+kira_vkpipe_status_t kira_vkpipe_load_fd(
+    kira_vkpipe_cache_t *cache,
+    int fd,
+    size_t max_file_bytes,
+    bool require_gpu_match,
+    size_t *out_loaded);
+
+/* --------------------------------------------------------------------------
+ * 256-Bit SHA-256 / HMAC-SHA256 Keyed HugePage Slab Store API
+ * -------------------------------------------------------------------------- */
+
+kira_vkpipe_status_t kira_vkpipe_slab_init(
+    kira_vkpipe_slab_store_t *store,
+    uint32_t vendor_id,
+    uint32_t device_id,
+    const uint8_t uuid[KIRA_VKPIPE_UUID_SIZE],
+    size_t max_entries,
+    size_t max_bytes);
+
+void kira_vkpipe_slab_destroy(kira_vkpipe_slab_store_t *store);
+void kira_vkpipe_slab_clear(kira_vkpipe_slab_store_t *store);
+
+kira_vkpipe_status_t kira_vkpipe_slab_put(
+    kira_vkpipe_slab_store_t *store,
+    const uint8_t key_sha256[32],
+    uint32_t stage_mask,
+    const void *blob,
+    size_t blob_size);
+
+kira_vkpipe_status_t kira_vkpipe_slab_get(
+    kira_vkpipe_slab_store_t *store,
+    const uint8_t key_sha256[32],
+    void *out_buf,
+    size_t out_cap,
+    size_t *out_size,
+    uint32_t *out_stage_mask);
+
+bool kira_vkpipe_slab_contains(
+    const kira_vkpipe_slab_store_t *store,
+    const uint8_t key_sha256[32]);
+
+bool kira_vkpipe_slab_remove(
+    kira_vkpipe_slab_store_t *store,
+    const uint8_t key_sha256[32]);
+
+void kira_vkpipe_slab_get_stats(
+    const kira_vkpipe_slab_store_t *store,
+    kira_vkpipe_stats_t *out_stats);
+
+size_t kira_vkpipe_slab_serialized_size(const kira_vkpipe_slab_store_t *store);
+
+kira_vkpipe_status_t kira_vkpipe_slab_serialize(
+    const kira_vkpipe_slab_store_t *store,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_written);
+
+kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
+    kira_vkpipe_slab_store_t *store,
+    const uint8_t *in_buf,
+    size_t in_len,
+    bool require_gpu_match,
+    size_t *out_loaded);
+
+kira_vkpipe_status_t kira_vkpipe_slab_merge(
+    kira_vkpipe_slab_store_t *dst,
+    const kira_vkpipe_slab_store_t *src,
+    bool require_gpu_match,
+    size_t *out_merged);
+
+kira_vkpipe_status_t kira_vkpipe_slab_save_fd(
+    const kira_vkpipe_slab_store_t *store,
+    int fd,
+    size_t *out_written);
+
+kira_vkpipe_status_t kira_vkpipe_slab_load_fd(
+    kira_vkpipe_slab_store_t *store,
+    int fd,
+    size_t max_file_bytes,
+    bool require_gpu_match,
+    size_t *out_loaded);
+
+int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store);
+int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache);
+kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void);
 
 #ifdef __cplusplus
 }

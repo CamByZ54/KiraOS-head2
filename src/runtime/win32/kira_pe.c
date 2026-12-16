@@ -373,12 +373,47 @@ static void record_import(kira_pe_info_t *info, const char *dll) {
 /* -------------------------------------------------------------------------- */
 
 /*
+ * Contract: validate_import_thunk_table
+ *   requires:   buf != NULL && info != NULL && (thunk_sz == 4U || thunk_sz == 8U).
+ *   ensures:    returns KIRA_PE_OK iff the ILT/IAT thunk table at table_rva
+ *               starts within file bounds and terminates with a 0 entry within
+ *               2048 thunks (without overflowing file bounds).
+ *   terminates: bounded by at most 2048 thunk entries.
+ *   effects:    none.
+ */
+static int validate_import_thunk_table(const uint8_t *buf, size_t len,
+                                       const kira_pe_info_t *info,
+                                       uint32_t table_rva, size_t thunk_sz) {
+    size_t table_off = 0U;
+    if (!kira_pe_rva_to_offset(info, table_rva, &table_off) ||
+        !range_ok(len, table_off, thunk_sz)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    const size_t max_thunks = 2048U;
+    for (size_t i = 0U; i < max_thunks; i++) {
+        size_t entry_off = table_off + i * thunk_sz;
+        if (!range_ok(len, entry_off, thunk_sz)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint64_t val = (thunk_sz == 8U)
+                           ? rd_u64_le(buf, entry_off)
+                           : (uint64_t)rd_u32_le(buf, entry_off);
+        if (val == 0ULL) {
+            return KIRA_PE_OK;
+        }
+    }
+    return KIRA_PE_OK;
+}
+
+/*
  * Contract: parse_import_directory
  *   requires:   buf != NULL && info != NULL.
- *   ensures:    returns KIRA_PE_OK if import directory is absent or all walked
- *               descriptors, names, and thunk RVAs lie strictly within bounds;
- *               returns < 0 on any truncated or out-of-bounds descriptor.
- *   terminates: bounded by at most 128 descriptors.
+ *   ensures:    returns KIRA_PE_OK iff import directory is absent or all walked
+ *               descriptors, DLL names, and thunk RVAs/Hint-Name entries lie
+ *               strictly within bounds; returns < 0 on any invalid RVA,
+ *               truncated, or out-of-bounds descriptor.
+ *   terminates: bounded by at most 128 descriptors and 2048 thunks/descriptor.
  *   effects:    populates info->imports and graphics/feature flags.
  */
 static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t *info) {
@@ -395,8 +430,9 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
     }
 
     size_t desc_off = 0U;
-    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) || desc_off >= len) {
-        return KIRA_PE_OK;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) ||
+        !range_ok(len, desc_off, 20U)) {
+        return KIRA_PE_ERR_OPT_HEADER;
     }
     if (dir_size != 0U && (dir_size < 20U || !range_ok(len, desc_off, (size_t)dir_size))) {
         return KIRA_PE_ERR_OPT_HEADER;
@@ -428,11 +464,13 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
             forwarder_chain == 0U && name_rva == 0U && first_thunk == 0U) {
             return KIRA_PE_OK;
         }
+        if (name_rva == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
         if (orig_first_thunk != 0U) {
-            size_t ilt_off = 0U;
-            if (!kira_pe_rva_to_offset(info, orig_first_thunk, &ilt_off) ||
-                !range_ok(len, ilt_off, thunk_sz)) {
-                return KIRA_PE_ERR_OPT_HEADER;
+            int rc = validate_import_thunk_table(buf, len, info, orig_first_thunk, thunk_sz);
+            if (rc != KIRA_PE_OK) {
+                return rc;
             }
         }
         if (first_thunk != 0U) {
@@ -441,9 +479,12 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
                 !range_ok(len, iat_off, thunk_sz)) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
-        }
-        if (name_rva == 0U) {
-            continue;
+            if (orig_first_thunk == 0U && time_date_stamp == 0U) {
+                int rc = validate_import_thunk_table(buf, len, info, first_thunk, thunk_sz);
+                if (rc != KIRA_PE_OK) {
+                    return rc;
+                }
+            }
         }
         size_t name_off = 0U;
         if (!kira_pe_rva_to_offset(info, name_rva, &name_off) || name_off >= len) {
@@ -461,9 +502,9 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
 /*
  * Contract: parse_delay_import_directory
  *   requires:   buf != NULL && info != NULL.
- *   ensures:    returns KIRA_PE_OK if delay-import directory is absent or all
+ *   ensures:    returns KIRA_PE_OK iff delay-import directory is absent or all
  *               walked descriptors and DLL names lie within bounds; returns < 0
- *               on out-of-bounds or truncated descriptors.
+ *               on out-of-bounds, missing-name, or truncated descriptors.
  *   terminates: bounded by at most 64 descriptors.
  *   effects:    populates info->imports and graphics/feature flags.
  */
@@ -481,7 +522,8 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
     }
 
     size_t desc_off = 0U;
-    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) || desc_off >= len) {
+    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) ||
+        !range_ok(len, desc_off, 32U)) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
     if (dir_size != 0U && (dir_size < 32U || !range_ok(len, desc_off, (size_t)dir_size))) {
@@ -508,7 +550,7 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
             return KIRA_PE_OK;
         }
         if (name_val == 0U) {
-            continue;
+            return KIRA_PE_ERR_OPT_HEADER;
         }
         /* Bit 0 of grAttrs indicates RVA-based delay load descriptor (v2) */
         uint32_t name_rva = name_val;
@@ -645,9 +687,9 @@ static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_i
             return KIRA_PE_ERR_OPT_HEADER;
         }
         xfg_rva = (uint32_t)delta;
-        if (info->size_of_image > 0U &&
-            (info->size_of_image < (uint32_t)ptr_sz ||
-             xfg_rva > info->size_of_image - (uint32_t)ptr_sz)) {
+        if (info->size_of_image == 0U ||
+            info->size_of_image < (uint32_t)ptr_sz ||
+            xfg_rva > info->size_of_image - (uint32_t)ptr_sz) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         size_t xfg_off = 0U;
@@ -691,11 +733,7 @@ static int parse_bound_import_directory(const uint8_t *buf, size_t len, kira_pe_
 
     size_t bi_off = 0U;
     if (!kira_pe_rva_to_offset(info, dir_rva, &bi_off)) {
-        if ((size_t)dir_rva < len && info->size_of_headers == 0U) {
-            bi_off = (size_t)dir_rva;
-        } else {
-            return KIRA_PE_ERR_OPT_HEADER;
-        }
+        return KIRA_PE_ERR_OPT_HEADER;
     }
     if (!range_ok(len, bi_off, (size_t)dir_size)) {
         return KIRA_PE_ERR_OPT_HEADER;
@@ -750,8 +788,9 @@ static int parse_bound_import_directory(const uint8_t *buf, size_t len, kira_pe_
  * Contract: validate_iat_directory
  *   requires:   info != NULL.
  *   ensures:    returns KIRA_PE_OK iff DIR_IAT (12) is absent or its RVA+size
- *               lie within image bounds; sets info->iat_isolated iff the IAT
- *               resides strictly inside a single non-executable section.
+ *               lie within image bounds (size_of_image > 0); sets
+ *               info->iat_isolated iff the IAT resides strictly inside a
+ *               single non-executable section.
  *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
  *   effects:    mutates info->has_iat_dir, iat_rva, iat_size, iat_isolated.
  */
@@ -764,14 +803,14 @@ static int validate_iat_directory(kira_pe_info_t *info) {
     if (dir_rva == 0U && dir_size == 0U) {
         return KIRA_PE_OK;
     }
-    if (dir_rva == 0U || dir_size == 0U) {
+    if (dir_rva == 0U || dir_size == 0U || info->size_of_image == 0U) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
     if (dir_rva > UINT32_MAX - dir_size) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
     uint32_t dir_end = dir_rva + dir_size;
-    if (info->size_of_image > 0U && dir_end > info->size_of_image) {
+    if (dir_end > info->size_of_image) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -890,8 +929,9 @@ static int validate_export_directory(const uint8_t *buf, size_t len, const kira_
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff base relocation directory is absent or
  *               every IMAGE_BASE_RELOCATION block has SizeOfBlock >= 8,
- *               2-byte alignment, and fits strictly within dir_size and len.
- *   terminates: bounded by dir_size / 8 blocks (pos strictly increases by >= 8).
+ *               2-byte alignment, fits strictly within dir_size and len, and
+ *               every active TypeOffset entry targets an RVA within image bounds.
+ *   terminates: bounded by dir_size / 2 TypeOffset entries.
  *   effects:    none.
  */
 static int validate_basereloc_directory(const uint8_t *buf, size_t len, const kira_pe_info_t *info) {
@@ -903,7 +943,7 @@ static int validate_basereloc_directory(const uint8_t *buf, size_t len, const ki
     if (dir_rva == 0U && dir_size == 0U) {
         return KIRA_PE_OK;
     }
-    if (dir_rva == 0U || dir_size == 0U) {
+    if (dir_rva == 0U || dir_size == 0U || info->size_of_image == 0U) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -919,10 +959,41 @@ static int validate_basereloc_directory(const uint8_t *buf, size_t len, const ki
         if (total - pos < 8U) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
+        uint32_t page_rva   = rd_u32_le(buf, reloc_off + pos + 0U);
         uint32_t block_size = rd_u32_le(buf, reloc_off + pos + 4U);
         if (block_size < 8U || (block_size & 1U) != 0U ||
             (size_t)block_size > total - pos) {
             return KIRA_PE_ERR_OPT_HEADER;
+        }
+        if (block_size > 8U) {
+            if (page_rva >= info->size_of_image) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            size_t entry_count = ((size_t)block_size - 8U) / 2U;
+            for (size_t e = 0U; e < entry_count; e++) {
+                uint16_t raw_entry = rd_u16_le(buf, reloc_off + pos + 8U + e * 2U);
+                uint16_t rel_type  = (uint16_t)(raw_entry >> 12U);
+                uint32_t rel_off   = (uint32_t)(raw_entry & 0x0FFFU);
+                if (rel_type == 0U) { /* IMAGE_REL_BASED_ABSOLUTE */
+                    continue;
+                }
+                if (page_rva > UINT32_MAX - rel_off) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                uint32_t target_rva = page_rva + rel_off;
+                if (target_rva >= info->size_of_image) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                if (rel_type == 3U) { /* IMAGE_REL_BASED_HIGHLOW */
+                    if (info->size_of_image < 4U || target_rva > info->size_of_image - 4U) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                } else if (rel_type == 10U) { /* IMAGE_REL_BASED_DIR64 */
+                    if (info->size_of_image < 8U || target_rva > info->size_of_image - 8U) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                }
+            }
         }
         pos += (size_t)block_size;
     }
@@ -934,8 +1005,9 @@ static int validate_basereloc_directory(const uint8_t *buf, size_t len, const ki
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff TLS directory is absent or its
  *               PE32 (24B) / PE32+ (40B) descriptor, raw data VA range, and
- *               callback array VA resolve within bounds.
- *   terminates: constant time.
+ *               NUL-terminated callback pointer array lie strictly within
+ *               image and file bounds.
+ *   terminates: bounded by at most 64 TLS callback entries.
  *   effects:    none.
  */
 static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_info_t *info) {
@@ -947,7 +1019,7 @@ static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_
     if (dir_rva == 0U && dir_size == 0U) {
         return KIRA_PE_OK;
     }
-    if (dir_rva == 0U) {
+    if (dir_rva == 0U || info->size_of_image == 0U) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -977,8 +1049,14 @@ static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_
         cb_va    = (uint64_t)rd_u32_le(buf, tls_off + 12U);
     }
 
-    if (start_va != 0ULL && end_va != 0ULL && end_va < start_va) {
+    if ((start_va != 0ULL) != (end_va != 0ULL)) {
         return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (start_va != 0ULL) {
+        if (start_va < info->image_base || end_va < start_va ||
+            end_va - info->image_base > (uint64_t)info->size_of_image) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
     }
 
     if (cb_va != 0ULL) {
@@ -986,12 +1064,33 @@ static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_
             return KIRA_PE_ERR_OPT_HEADER;
         }
         uint64_t cb_delta = cb_va - info->image_base;
-        if (cb_delta > 0xFFFFFFFFULL) {
+        if (cb_delta > 0xFFFFFFFFULL || cb_delta >= (uint64_t)info->size_of_image) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         size_t cb_off = 0U;
         if (!kira_pe_rva_to_offset(info, (uint32_t)cb_delta, &cb_off) ||
             !range_ok(len, cb_off, ptr_sz)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        bool terminated = false;
+        for (size_t i = 0U; i < 64U; i++) {
+            size_t entry_off = cb_off + i * ptr_sz;
+            if (!range_ok(len, entry_off, ptr_sz)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            uint64_t fn_va = (ptr_sz == 8U)
+                                 ? rd_u64_le(buf, entry_off)
+                                 : (uint64_t)rd_u32_le(buf, entry_off);
+            if (fn_va == 0ULL) {
+                terminated = true;
+                break;
+            }
+            if (fn_va < info->image_base ||
+                fn_va - info->image_base >= (uint64_t)info->size_of_image) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+        }
+        if (!terminated) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
     }
@@ -1004,8 +1103,8 @@ static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff .pdata exception directory is absent or
  *               aligned to architecture entry size (12B x64 / 8B ARM) with
- *               valid BeginAddress <= EndAddress ranges within image bounds.
- *   terminates: bounded by dir_size / 12 entries on AMD64, constant on ARM.
+ *               all function/unwind RVAs strictly within image bounds.
+ *   terminates: bounded by dir_size / 12 (AMD64) or dir_size / 8 (ARM/ARM64).
  *   effects:    none.
  */
 static int validate_exception_directory(const uint8_t *buf, size_t len, const kira_pe_info_t *info) {
@@ -1017,7 +1116,7 @@ static int validate_exception_directory(const uint8_t *buf, size_t len, const ki
     if (dir_rva == 0U && dir_size == 0U) {
         return KIRA_PE_OK;
     }
-    if (dir_rva == 0U || dir_size == 0U) {
+    if (dir_rva == 0U || dir_size == 0U || info->size_of_image == 0U) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -1034,12 +1133,14 @@ static int validate_exception_directory(const uint8_t *buf, size_t len, const ki
         size_t count = (size_t)dir_size / 12U;
         for (size_t i = 0U; i < count; i++) {
             size_t cur = exc_off + i * 12U;
-            uint32_t begin_rva = rd_u32_le(buf, cur + 0U);
-            uint32_t end_rva   = rd_u32_le(buf, cur + 4U);
-            if (end_rva < begin_rva) {
+            uint32_t begin_rva  = rd_u32_le(buf, cur + 0U);
+            uint32_t end_rva    = rd_u32_le(buf, cur + 4U);
+            uint32_t unwind_rva = rd_u32_le(buf, cur + 8U);
+            if (end_rva < begin_rva || begin_rva >= info->size_of_image ||
+                end_rva > info->size_of_image) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
-            if (info->size_of_image > 0U && end_rva > info->size_of_image) {
+            if (unwind_rva != 0U && (unwind_rva & ~1U) >= info->size_of_image) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
         }
@@ -1048,6 +1149,30 @@ static int validate_exception_directory(const uint8_t *buf, size_t len, const ki
                info->machine == KIRA_PE_MACHINE_ARMNT) {
         if ((dir_size % 8U) != 0U) {
             return KIRA_PE_ERR_OPT_HEADER;
+        }
+        size_t count = (size_t)dir_size / 8U;
+        for (size_t i = 0U; i < count; i++) {
+            size_t cur = exc_off + i * 8U;
+            uint32_t begin_rva   = rd_u32_le(buf, cur + 0U);
+            uint32_t unwind_data = rd_u32_le(buf, cur + 4U);
+            if (begin_rva >= info->size_of_image) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            if (info->machine == KIRA_PE_MACHINE_ARM64 ||
+                info->machine == KIRA_PE_MACHINE_ARM64EC) {
+                uint32_t flag = unwind_data & 0x3U;
+                if (flag == 0U) {
+                    uint32_t xdata_rva = unwind_data & ~0x3U;
+                    if (xdata_rva != 0U && xdata_rva >= info->size_of_image) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                } else {
+                    uint32_t func_len = ((unwind_data >> 2U) & 0x7FFU) * 4U;
+                    if (func_len > info->size_of_image - begin_rva) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                }
+            }
         }
     }
 
@@ -1618,7 +1743,8 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
                            size_t image_bytes, bool apply_mseal) {
     if (plan == NULL || !kira_huge_truss_range_valid(image_base_ptr, image_bytes) ||
         !plan->wx_enforced || !kira_huge_truss_is_pow2((size_t)plan->page_size) ||
-        plan->page_size < 4096U) {
+        plan->page_size < 4096U || plan->image_size == 0U ||
+        image_bytes < (size_t)plan->image_size) {
         return KIRA_PE_ERR_ARGS;
     }
 
@@ -1643,8 +1769,11 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
 
     for (size_t i = 0U; i < count; i++) {
         const kira_pe_map_region_t *r = &plan->regions[i];
+        const uint32_t allowed_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
         if ((r->init_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
-            (r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+            (r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (r->final_prot & ~allowed_prot) != 0U ||
+            (r->final_prot & PROT_READ) == 0U) {
             return KIRA_PE_ERR_WX_VIOLATION;
         }
         if ((size_t)r->rva_start > image_bytes ||
@@ -1772,18 +1901,15 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
     out->subsystem           = rd_u16_le(buf, opt_off + 68U);
     out->dll_characteristics = rd_u16_le(buf, opt_off + 70U);
 
-    if (out->size_of_headers > 0U && (uint64_t)out->size_of_headers > (uint64_t)len) {
+    if (out->size_of_image == 0U || out->size_of_headers == 0U ||
+        (uint64_t)out->size_of_headers > (uint64_t)len ||
+        out->size_of_headers > out->size_of_image ||
+        out->entry_rva >= out->size_of_image) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
-    if (out->size_of_image > 0U) {
-        if (out->size_of_headers > out->size_of_image) {
-            return KIRA_PE_ERR_OPT_HEADER;
-        }
-        if (out->entry_rva >= out->size_of_image) {
-            return KIRA_PE_ERR_OPT_HEADER;
-        }
-    }
-    if (out->section_alignment != 0U && out->file_alignment != 0U &&
+    if (out->section_alignment == 0U || out->file_alignment == 0U ||
+        !kira_huge_truss_is_pow2((size_t)out->section_alignment) ||
+        !kira_huge_truss_is_pow2((size_t)out->file_alignment) ||
         out->section_alignment < out->file_alignment) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
@@ -1817,8 +1943,7 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
             if (dir_rva == 0U && dir_size != 0U) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
-            if (out->size_of_image > 0U && dir_rva != 0U &&
-                dir_rva + dir_size > out->size_of_image) {
+            if (dir_rva != 0U && dir_rva + dir_size > out->size_of_image) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
         }
@@ -1842,7 +1967,7 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
         return KIRA_PE_ERR_SECTIONS;
     }
     size_t headers_end = sec_off + raw_sections * 40U;
-    if (out->size_of_headers > 0U && (size_t)out->size_of_headers < headers_end) {
+    if ((size_t)out->size_of_headers < headers_end) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -1867,9 +1992,8 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
         if (virtual_address > UINT32_MAX - vspan) {
             return KIRA_PE_ERR_SECTIONS;
         }
-        if (out->size_of_image > 0U &&
-            (virtual_address >= out->size_of_image ||
-             virtual_address + virtual_size > out->size_of_image)) {
+        if (virtual_address >= out->size_of_image ||
+            virtual_address + virtual_size > out->size_of_image) {
             return KIRA_PE_ERR_SECTIONS;
         }
         if (raw_offset > UINT32_MAX - raw_size ||
@@ -1951,16 +2075,6 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
 }
 
 /*
- * Contract: kira_pe_parse_file
- *   requires:   path != NULL && path[0] != '\0' && out != NULL.
- *   ensures:    opens regular file without following symlinks, maps it
- *               read-only via mmap(2) with no artificial file-size cap, issues
- *               2 MiB MADV_HUGEPAGE advisory via kira_huge_advise_region, and
- *               delegates to kira_pe_parse before munmap(2).
- *   terminates: bounded by file size <= SIZE_MAX.
- *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
- */
-/*
  * Contract: pe_is_safe_path
  *   requires:   true (NULL-safe).
  *   ensures:    returns true iff path is non-empty, has no ASCII control chars,
@@ -1991,6 +2105,17 @@ static bool pe_is_safe_path(const char *path) {
     }
     return true;
 }
+
+/*
+ * Contract: kira_pe_parse_file
+ *   requires:   path != NULL && path[0] != '\0' && out != NULL.
+ *   ensures:    opens regular file without following symlinks, maps it
+ *               read-only via mmap(2) with no artificial file-size cap, issues
+ *               2 MiB MADV_HUGEPAGE advisory via kira_huge_advise_region, and
+ *               delegates to kira_pe_parse before munmap(2).
+ *   terminates: bounded by file size <= SIZE_MAX.
+ *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
+ */
 
 int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
     if (out != NULL) {
@@ -2411,6 +2536,32 @@ int kira_pe_selftest_layer3(void) {
     }
     if (kira_pe_build_map_plan(&info, 4096U, &plan) != KIRA_PE_ERR_WX_VIOLATION) {
         return -13;
+    }
+
+    /* Fail-closed regression: unmapped DIR_IMPORT RVA must NOT return KIRA_PE_OK */
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 0U, 0x2800U); /* unmapped in .rdata */
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 4U, 20U);
+    if (kira_pe_parse(pe, sizeof(pe), &info) == KIRA_PE_OK) {
+        return -14;
+    }
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 0U, 0U);
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 4U, 0U);
+
+    /* Fail-closed regression: size_of_image == 0 must be rejected */
+    wr_u32_le(pe, 0x98U + 56U, 0U);
+    if (kira_pe_parse(pe, sizeof(pe), &info) == KIRA_PE_OK) {
+        return -15;
+    }
+    wr_u32_le(pe, 0x98U + 56U, 0x3000U);
+
+    /* Fail-closed regression: ARM64 .pdata with out-of-image BeginAddress */
+    wr_u16_le(pe, 0x84U, KIRA_PE_MACHINE_ARM64);
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_EXCEPTION * 8U + 0U, 0x2190U);
+    wr_u32_le(pe, 0x108U + KIRA_PE_DIR_EXCEPTION * 8U + 4U, 8U);
+    wr_u32_le(pe, 0x0790U + 0U, 0x9000U); /* BeginAddress >= size_of_image */
+    wr_u32_le(pe, 0x0790U + 4U, 0U);
+    if (kira_pe_parse(pe, sizeof(pe), &info) == KIRA_PE_OK) {
+        return -16;
     }
 
     return 0;

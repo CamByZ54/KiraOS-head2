@@ -35,10 +35,10 @@ extern "C" {
 
 /* Compile-time pool & graph capacity limits */
 #define KIRA_VKSYNC_MAX_SEMAPHORES        64u
-#define KIRA_VKSYNC_MAX_RESOURCES         64u
-#define KIRA_VKSYNC_MAX_PASSES            64u
+#define KIRA_VKSYNC_MAX_RESOURCES         32u
+#define KIRA_VKSYNC_MAX_PASSES            32u
 #define KIRA_VKSYNC_MAX_USAGES_PER_PASS   16u
-#define KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS  8u
+#define KIRA_VKSYNC_MAX_SEM_OPS_PER_PASS  4u
 #define KIRA_VKSYNC_MAX_EXPLICIT_DEPS     128u
 #define KIRA_VKSYNC_MAX_BARRIERS          256u
 #define KIRA_VKSYNC_MAX_SEM_TRANSFERS     128u

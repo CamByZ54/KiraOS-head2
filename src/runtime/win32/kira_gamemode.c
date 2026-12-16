@@ -121,7 +121,7 @@ static void kira_gm_copy_name(char *dst, size_t dst_size, const char *src) {
 /*
  * Contract: kira_gm_validate_plan
  *   requires:   plan != NULL.
- *   ensures:    returns true iff governor, ioprio, gpu_profile, nice, and compositor flags are valid.
+ *   ensures:    returns true iff governor, ioprio, gpu_profile, nice, cgroup_weight, and compositor flags are valid.
  *   terminates: constant time.
  *   effects:    none (read-only validation).
  */
@@ -143,6 +143,10 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
     if (plan->ioprio_level > 7u) {
         return false;
     }
+    if ((plan->ioprio_encoded & 0x1FF8u) != 0u ||
+        ((plan->ioprio_encoded >> 13) & 0x07u) > (uint16_t)KIRA_GM_IOPRIO_CLASS_IDLE) {
+        return false;
+    }
     if (plan->gpu_profile != KIRA_GM_GPU_AUTO &&
         plan->gpu_profile != KIRA_GM_GPU_HIGH &&
         plan->gpu_profile != KIRA_GM_GPU_LOW) {
@@ -152,6 +156,9 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
         return false;
     }
     if ((plan->compositor_flags & ~KIRA_GM_COMP_ALL_MASK) != 0u) {
+        return false;
+    }
+    if (plan->cgroup_weight > KIRA_GM_CGROUP_WEIGHT_MAX) {
         return false;
     }
     return true;
@@ -687,14 +694,19 @@ int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) 
 
 /*
  * Contract: kira_gm_parse_cpulist
- *   requires:   s may be NULL; max_cores >= 0.
- *   ensures:    returns 64-bit CPU bitmask of parsed ranges clamped to min(max_cores, KIRA_GM_MAX_CORES).
+ *   requires:   out_mask != NULL; s may be NULL; max_cores > 0.
+ *   ensures:    parses Linux cpulist syntax into *out_mask clamped to min(max_cores, KIRA_GM_MAX_CORES)
+ *               and returns KIRA_GM_OK, or sets *out_mask = 0 and returns KIRA_GM_ERR_INVALID on
+ *               NULL/empty/malformed input or trailing invalid characters (fail-closed).
  *   terminates: bounded by strlen(s) and at most KIRA_GM_MAX_CORES bits per range.
- *   effects:    none (read-only parsing).
+ *   effects:    mutates *out_mask only.
  */
-static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
-    if (s == NULL || max_cores == 0u) {
-        return 0u;
+static int kira_gm_parse_cpulist(const char *s, uint32_t max_cores, uint64_t *out_mask) {
+    if (out_mask != NULL) {
+        *out_mask = 0u;
+    }
+    if (s == NULL || out_mask == NULL || max_cores == 0u) {
+        return KIRA_GM_ERR_INVALID;
     }
 
     uint32_t limit = max_cores;
@@ -704,16 +716,19 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
 
     uint64_t mask = 0u;
     const char *p = s;
+    bool parsed_any = false;
+    bool expect_token = false;
 
     while (*p != '\0') {
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
             p++;
         }
         if (*p == '\0') {
             break;
         }
         if (*p < '0' || *p > '9') {
-            break;
+            *out_mask = 0u;
+            return KIRA_GM_ERR_INVALID;
         }
 
         uint32_t start = 0u;
@@ -729,7 +744,8 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
         if (*p == '-') {
             p++;
             if (*p < '0' || *p > '9') {
-                break;
+                *out_mask = 0u;
+                return KIRA_GM_ERR_INVALID;
             }
             end = 0u;
             while (*p >= '0' && *p <= '9') {
@@ -741,11 +757,6 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
             }
         }
 
-        if (*p != '\0' && *p != ',' && *p != ' ' &&
-            *p != '\t' && *p != '\n' && *p != '\r') {
-            break;
-        }
-
         if (end < start) {
             uint32_t tmp = start;
             start = end;
@@ -755,9 +766,29 @@ static uint64_t kira_gm_parse_cpulist(const char *s, uint32_t max_cores) {
         for (uint32_t cpu = start; cpu <= end && cpu < limit; ++cpu) {
             mask |= (1ULL << cpu);
         }
+
+        parsed_any = true;
+        expect_token = false;
+
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+            p++;
+        }
+        if (*p == ',') {
+            p++;
+            expect_token = true;
+        } else if (*p != '\0') {
+            *out_mask = 0u;
+            return KIRA_GM_ERR_INVALID;
+        }
     }
 
-    return mask;
+    if (!parsed_any || expect_token) {
+        *out_mask = 0u;
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    *out_mask = mask;
+    return KIRA_GM_OK;
 }
 
 /*
@@ -831,10 +862,13 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     /* Optional Intel hybrid P-core sysfs probe (O_NOFOLLOW + S_ISREG) */
     char buf[256];
     if (kira_gm_read_sysfs_file("/sys/devices/cpu_core/cpus", buf, sizeof(buf))) {
-        uint64_t p_mask = kira_gm_parse_cpulist(buf, out->total_cores) & full_mask;
-        if (p_mask != 0u) {
-            out->p_core_mask = p_mask;
-            out->is_hybrid = (p_mask != full_mask);
+        uint64_t p_mask = 0u;
+        if (kira_gm_parse_cpulist(buf, out->total_cores, &p_mask) == KIRA_GM_OK) {
+            p_mask &= full_mask;
+            if (p_mask != 0u) {
+                out->p_core_mask = p_mask;
+                out->is_hybrid = (p_mask != full_mask);
+            }
         }
     }
 
@@ -842,9 +876,12 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     if (!out->is_hybrid &&
         kira_gm_read_sysfs_file("/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list",
                                 buf, sizeof(buf))) {
-        uint64_t ccd0_mask = kira_gm_parse_cpulist(buf, out->total_cores) & full_mask;
-        if (ccd0_mask != 0u && ccd0_mask != full_mask) {
-            out->ccd0_mask = ccd0_mask;
+        uint64_t ccd0_mask = 0u;
+        if (kira_gm_parse_cpulist(buf, out->total_cores, &ccd0_mask) == KIRA_GM_OK) {
+            ccd0_mask &= full_mask;
+            if (ccd0_mask != 0u && ccd0_mask != full_mask) {
+                out->ccd0_mask = ccd0_mask;
+            }
         }
     }
 
@@ -974,15 +1011,20 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
     if (plan->cpu_affinity_mask != 0u) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
+        bool any_cpu = false;
         for (uint32_t cpu = 0u; cpu < KIRA_GM_MAX_CORES && cpu < (uint32_t)CPU_SETSIZE; ++cpu) {
             if (((plan->cpu_affinity_mask >> cpu) & 1ULL) != 0ULL) {
                 CPU_SET(cpu, &cpuset);
+                any_cpu = true;
             }
         }
-        if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
-            rep.affinity_applied = true;
-        } else {
-            rep.last_errno = errno;
+        if (any_cpu) {
+            errno = 0;
+            if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+                rep.affinity_applied = true;
+            } else {
+                rep.last_errno = errno;
+            }
         }
     }
 
@@ -1333,19 +1375,29 @@ int kira_gm_apply_plan_target(pid_t pid,
     if (plan->cpu_affinity_mask != 0u) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
+        bool any_cpu = false;
         for (uint32_t cpu = 0u; cpu < KIRA_GM_MAX_CORES && cpu < (uint32_t)CPU_SETSIZE; ++cpu) {
             if (((plan->cpu_affinity_mask >> cpu) & 1ULL) != 0ULL) {
                 CPU_SET(cpu, &cpuset);
+                any_cpu = true;
             }
         }
-        errno = 0;
-        if (sched_setaffinity(target_pid, sizeof(cpuset), &cpuset) == 0) {
-            rep.affinity_applied = true;
-        } else {
-            int err = errno;
-            rep.last_errno = err;
-            if (err == EPERM || err == EACCES) {
-                rep.fallback_unprivileged = true;
+        if (any_cpu) {
+            errno = 0;
+            if (sched_setaffinity(target_pid, sizeof(cpuset), &cpuset) == 0) {
+                rep.affinity_applied = true;
+            } else {
+                int err = errno;
+                if (err == ESRCH) {
+                    if (pidfd >= 0) {
+                        close(pidfd);
+                    }
+                    return KIRA_GM_ERR_NOT_FOUND;
+                }
+                rep.last_errno = err;
+                if (err == EPERM || err == EACCES) {
+                    rep.fallback_unprivileged = true;
+                }
             }
         }
     }
@@ -1357,6 +1409,12 @@ int kira_gm_apply_plan_target(pid_t pid,
     rep.eevdf_slice_applied = sched_rep.eevdf_slice_applied;
     rep.nice_applied = sched_rep.nice_applied;
     if (sched_rep.last_errno != 0) {
+        if (sched_rep.last_errno == ESRCH) {
+            if (pidfd >= 0) {
+                close(pidfd);
+            }
+            return KIRA_GM_ERR_NOT_FOUND;
+        }
         rep.last_errno = sched_rep.last_errno;
         if (sched_rep.last_errno == EPERM ||
             sched_rep.last_errno == EACCES ||
@@ -1378,6 +1436,12 @@ int kira_gm_apply_plan_target(pid_t pid,
                 rep.ioprio_applied = true;
             } else {
                 int err = errno;
+                if (err == ESRCH) {
+                    if (pidfd >= 0) {
+                        close(pidfd);
+                    }
+                    return KIRA_GM_ERR_NOT_FOUND;
+                }
                 rep.last_errno = err;
                 if (err == EPERM || err == EACCES || err == ENOSYS) {
                     rep.fallback_unprivileged = true;
@@ -1794,13 +1858,22 @@ static bool kira_gm_selftest_alive_cb(int32_t pid, void *user_data) {
  */
 int main(void) {
     /* 1. cpulist parser hardening */
-    GM_ST_ASSERT(kira_gm_parse_cpulist(NULL, 16u) == 0u);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3", 0u) == 0u);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3,8", 16u) == 0x010FULL);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("3-0", 16u) == 0x000FULL);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("0-127", 8u) == 0x00FFULL);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1;bad", 8u) == 0u);
-    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1,bad", 8u) == 0x0003ULL);
+    uint64_t parsed_mask = 0xDEADULL;
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3", 16u, NULL) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_parse_cpulist(NULL, 16u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3", 0u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("", 16u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("   \n", 16u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-3,8\n", 16u, &parsed_mask) == KIRA_GM_OK && parsed_mask == 0x010FULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("3-0", 16u, &parsed_mask) == KIRA_GM_OK && parsed_mask == 0x000FULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-127", 8u, &parsed_mask) == KIRA_GM_OK && parsed_mask == 0x00FFULL);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1;bad", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1,bad", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1 bad", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1,", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist(",0-1", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
+    GM_ST_ASSERT(kira_gm_parse_cpulist("0-1-2", 8u, &parsed_mask) == KIRA_GM_ERR_INVALID && parsed_mask == 0u);
 
     /* 2. uclamp percentage formatter (0-float fixed-point) */
     char pct[16];

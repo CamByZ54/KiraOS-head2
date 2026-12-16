@@ -217,14 +217,17 @@ typedef struct {
     uint32_t magic;       /* KIRA_HIVE_CELL_MAGIC */
     uint32_t key_hash;    /* FNV-1a 32-bit hash (non-zero) */
     uint32_t xxh32_hash;  /* XXH32 32-bit hash */
+    uint32_t key_len;     /* Exact key length in bytes */
     uint32_t val_len;
     uint32_t serial;      /* even = committed, odd = write in progress */
-    uint32_t cell_crc32c; /* CRC32C over key_hash, xxh32_hash, val_len, payload */
+    uint32_t cell_crc32c; /* CRC32C over key_hash, xxh32_hash, key_len, val_len, key, val */
+    uint32_t reserved;    /* 0 (8-byte alignment padding) */
 } kira_hive_cell_v2_t;
 
 typedef struct {
     uint32_t key_hash;    /* FNV-1a 32-bit (0 = empty) */
     uint32_t xxh32_hash;  /* XXH32 32-bit */
+    uint32_t key_len;     /* Exact key length in bytes */
     uint32_t bin_id;
     uint32_t cell_offset; /* byte offset of kira_hive_cell_v2_t in bin */
     uint32_t val_len;
@@ -263,7 +266,8 @@ typedef struct {
 /*
  * Contract: kira_hive_fnv1a_32 / kira_hive_xxh32 / kira_hive_v2_* / kira_hive_verify
  *   requires:   hive != NULL; key/val non-NULL when length > 0; out_len != NULL for get.
- *   ensures:    fail-closed dir/bin/cell CRC32C checks, O(1) dual-hash lookup, iterative verify.
+ *   ensures:    fail-closed dir/bin/cell CRC32C checks, O(1) dual-hash lookup with exact
+ *               key-byte verification (no hash-collision aliasing), iterative verify.
  *   terminates: O(1) expected for put/get; bounded by bin_count + cell_count + index_cap for verify.
  *   effects:    allocates/unmaps 2 MiB HugePage mappings and mutates *hive.
  */

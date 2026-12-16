@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -368,13 +370,134 @@ kira_dxvk_status_t kira_dxvk_validate_compat(const kira_dxvk_compat_req_t *req);
 /* Self-test for DX11/DX12 Vulkan capability and cache budget guard (0 = pass). */
 int kira_dxvk_compat_selftest(void);
 
+/* ========================================================================== */
+/* Order-Independent PSO Key & HugePage-Backed Generation-Tagged State Table  */
+/* ========================================================================== */
+
+#define KIRA_DXVK_STATE_SLOTS_DEFAULT      16384U /* >= 2 MiB arena -> 2 MiB MADV_HUGEPAGE */
+#define KIRA_DXVK_STATE_SLOTS              128U   /* Minimum / selftest slot count         */
+#define KIRA_DXVK_HANDLE_VALID             (1U << 0)
+#define KIRA_DXVK_HANDLE_DESTROY           (1U << 1)
+
+typedef struct {
+    uint64_t stage_hashes[8];
+    uint32_t stage_mask;
+    uint32_t state_count;
+    uint64_t render_state_xor;
+    uint64_t render_state_sum;
+    uint64_t render_state_prod;
+    uint32_t layout_crc32c;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+    bool     finalized;
+} kira_dxvk_pso_key_t;
+
+typedef struct {
+    uint32_t index;
+    uint32_t generation;
+} kira_dxvk_state_handle_t;
+
+typedef struct {
+    uint32_t            generation;
+    uint32_t            flags;
+    kira_dxvk_pso_key_t pso_key;
+} kira_dxvk_state_slot_t;
+
+typedef struct {
+    kira_dxvk_state_slot_t *slots;
+    uint32_t                capacity;
+    uint32_t                active_count;
+    kira_huge_buf_t         arena;
+} kira_dxvk_state_table_t;
+
+_Static_assert(sizeof(kira_dxvk_state_table_t) <= 256U,
+               "kira_dxvk_state_table_t must stay compact; slots live in HugePage arena");
+_Static_assert(sizeof(kira_dxvk_conf_t) < 65536U,
+               "kira_dxvk_conf_t must stay below 64 KiB stack threshold");
+
+/*
+ * Contract: kira_dxvk_pso_key_init / add_stage / add_state / set_layout / finalize / equal
+ *   requires:   non-NULL key pointers; stage_bit is a single-bit mask in [0..7] for add_stage;
+ *               spirv_sha1 != NULL (20 bytes) for add_stage.
+ *   ensures:    computes order-independent 128-bit PSO digest and validates finalized equality.
+ *   terminates: O(1) / bounded by 8 stages and 20 SHA-1 bytes.
+ *   effects:    mutates *key (equal is pure).
+ */
+void kira_dxvk_pso_key_init(kira_dxvk_pso_key_t *key);
+kira_dxvk_status_t kira_dxvk_pso_key_add_stage(
+    kira_dxvk_pso_key_t *key,
+    uint8_t stage_bit,
+    const uint8_t spirv_sha1[KIRA_DXVK_SHA1_DIGEST_SIZE]);
+kira_dxvk_status_t kira_dxvk_pso_key_add_state(kira_dxvk_pso_key_t *key,
+                                               uint32_t state_tag,
+                                               uint32_t state_val);
+void kira_dxvk_pso_key_set_layout(kira_dxvk_pso_key_t *key, uint32_t layout_crc);
+void kira_dxvk_pso_key_finalize(kira_dxvk_pso_key_t *key);
+bool kira_dxvk_pso_key_equal(const kira_dxvk_pso_key_t *a,
+                             const kira_dxvk_pso_key_t *b);
+
+/*
+ * Contract: kira_dxvk_state_table_init / destroy / create / lookup / lookup_by_key / state_destroy
+ *   requires:   tbl != NULL; capacity <= KIRA_DXVK_MAX_CACHE_BYTES / sizeof(kira_dxvk_state_slot_t)
+ *               (capacity == 0 defaults to KIRA_DXVK_STATE_SLOTS_DEFAULT).
+ *   ensures:    backs slot array with 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap), enforces
+ *               generation-tagged handles against ABA/stale access, and fails closed on invalid args.
+ *   terminates: bounded by tbl->capacity.
+ *   effects:    allocates/frees HugePage arena and mutates *tbl / *out_handle / *out_key.
+ */
+kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
+                                              uint32_t capacity);
+void kira_dxvk_state_table_destroy(kira_dxvk_state_table_t *tbl);
+kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
+                                          const kira_dxvk_pso_key_t *key,
+                                          kira_dxvk_state_handle_t *out_handle);
+bool kira_dxvk_state_lookup(const kira_dxvk_state_table_t *tbl,
+                            kira_dxvk_state_handle_t handle,
+                            kira_dxvk_pso_key_t *out_key);
+bool kira_dxvk_state_lookup_by_key(const kira_dxvk_state_table_t *tbl,
+                                   const kira_dxvk_pso_key_t *key,
+                                   kira_dxvk_state_handle_t *out_handle);
+kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
+                                           kira_dxvk_state_handle_t handle);
+
+/*
+ * Contract: kira_dxvk_state_table_load_cache
+ *   requires:   tbl != NULL (initialized), buf != NULL, len <= KIRA_DXVK_MAX_CACHE_BYTES.
+ *   ensures:    validates DXVK binary cache stream (header, bounds, optional SHA-1) and hydrates
+ *               non-duplicate finalized PSO keys into *tbl; fails closed on malformed/truncated input.
+ *   terminates: bounded by len and tbl->capacity.
+ *   effects:    mutates *tbl and optional *out_loaded.
+ */
+kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl,
+                                                    const uint8_t *buf,
+                                                    size_t len,
+                                                    bool verify_hashes,
+                                                    uint32_t *out_loaded);
+
+/*
+ * Contract: kira_dxvk_cache_arena_init / kira_dxvk_cache_arena_destroy
+ *   requires:   out_arena != NULL, out_builder != NULL,
+ *               capacity_bytes in [KIRA_DXVK_CACHE_HEADER_SIZE, KIRA_DXVK_MAX_CACHE_BYTES].
+ *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-backed shader/state cache arena (no 4 MiB cap)
+ *               and initializes *out_builder; fails closed and frees arena on any error.
+ *   terminates: O(1) mmap/madvise.
+ *   effects:    allocates/frees *out_arena and mutates *out_builder.
+ */
+kira_dxvk_status_t kira_dxvk_cache_arena_init(size_t capacity_bytes,
+                                              uint32_t version,
+                                              uint32_t entry_size,
+                                              kira_huge_buf_t *out_arena,
+                                              kira_dxvk_cache_builder_t *out_builder);
+void kira_dxvk_cache_arena_destroy(kira_huge_buf_t *arena,
+                                   kira_dxvk_cache_builder_t *builder);
+
 /*
  * Contract: kira_dxvk_layer3_selftest
  *   requires:   none.
  *   ensures:    verifies incremental SHA-1, order-independent PSO key hashing,
- *               and generation-tagged state handles (0 = pass).
- *   terminates: bounded by fixed test iterations (192 B SHA-1, 128 state slots).
- *   effects:    allocates and frees a bounded kira_dxvk_state_table_t on heap.
+ *               HugePage-backed state table, and cache stream hydration (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees HugePage-backed test arenas.
  */
 int kira_dxvk_layer3_selftest(void);
 

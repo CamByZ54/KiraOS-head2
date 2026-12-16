@@ -21,6 +21,7 @@ extern "C" {
 #define KIRA_STEAM_MAX_NAME       256U
 #define KIRA_STEAM_MAX_PATH       512U
 #define KIRA_STEAM_MAX_DEPTH      32U
+#define KIRA_STEAM_MAX_ACF_BYTES  ((size_t)64U * 1024U * 1024U)
 
 /* Structured execve launch descriptor limits */
 #define KIRA_STEAM_ENV_MAX        (KIRA_STEAM_MAX_PATH + 64U)
@@ -88,15 +89,30 @@ typedef struct {
 } kira_steam_launch_desc_t;
 
 /*
+ * Parse a bounded Steam "AppState" ACF manifest buffer of `acf_len` bytes into `out`.
+ * Rejects embedded NUL bytes, '..' traversal, and control bytes in installdir/name.
+ *
+ * Contract: kira_steam_parse_acf_n
+ *   requires:   acf_text != NULL && out != NULL.
+ *   ensures:    zero-initializes *out, parses bounded VDF/ACF fields within
+ *               acf_text[0..acf_len), and rejects embedded NUL bytes, '..'
+ *               traversal, or control bytes in installdir/name.
+ *   terminates: bounded by acf_len and KIRA_STEAM_MAX_DEPTH.
+ *   effects:    mutates *out only.
+ */
+int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game_t *out);
+
+/*
  * Parse a Steam "AppState" ACF manifest string into `out`.
+ * Enforces bounded scan length (up to KIRA_STEAM_MAX_ACF_BYTES) before parsing.
  * Extracts: appid, name, installdir, StateFlags (setting is_fully_installed
  * when (StateFlags & 4) != 0), SizeOnDisk, and LastPlayed.
  *
  * Contract: kira_steam_parse_acf
  *   requires:   acf_text != NULL && out != NULL.
- *   ensures:    zero-initializes *out, parses bounded VDF/ACF fields, and
- *               rejects '..' traversal or control bytes in installdir/name.
- *   terminates: bounded by strlen(acf_text) and KIRA_STEAM_MAX_DEPTH.
+ *   ensures:    zero-initializes *out, bounds string scan via strnlen to
+ *               KIRA_STEAM_MAX_ACF_BYTES, and delegates to kira_steam_parse_acf_n.
+ *   terminates: bounded by min(strlen(acf_text), KIRA_STEAM_MAX_ACF_BYTES) and KIRA_STEAM_MAX_DEPTH.
  *   effects:    mutates *out only.
  */
 int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out);
@@ -261,6 +277,52 @@ int kira_steam_resolve_compat_verdict(kira_anticheat_t ac,
                                       int has_linux_ac_so,
                                       int has_ntsync,
                                       kira_compat_verdict_t *out);
+
+/*
+ * Arena-backed handle for kira_vdf_library_list_t (49.51 KiB).
+ * Prevents callers from placing kira_vdf_library_list_t on the stack and
+ * approaching >= 64 KiB stack frames.
+ */
+typedef struct {
+    void   *list_ptr;      /* Arena-allocated kira_vdf_library_list_t */
+    size_t  mapped_len;    /* > 0 iff mmap-backed via kira_huge_alloc_tier */
+    bool    hugepage_hint; /* true iff MADV_HUGEPAGE advisory succeeded */
+} kira_steam_library_arena_t;
+
+/*
+ * Allocate a zero-initialized kira_vdf_library_list_t in a HugePage-backed
+ * arena so callers avoid a 49.51 KiB stack allocation.
+ *
+ * Contract: kira_steam_library_arena_alloc
+ *   requires:   arena != NULL.
+ *   ensures:    zero-initializes *arena and sets arena->list_ptr to a zeroed
+ *               kira_vdf_library_list_t buffer on KIRA_STEAM_OK.
+ *   terminates: O(1) allocation.
+ *   effects:    allocates arena memory via kira_huge_alloc_tier; mutates *arena.
+ */
+int kira_steam_library_arena_alloc(kira_steam_library_arena_t *arena);
+
+/*
+ * Release an arena-allocated kira_vdf_library_list_t and reset *arena.
+ *
+ * Contract: kira_steam_library_arena_free
+ *   requires:   arena may be NULL or a valid kira_steam_library_arena_t pointer.
+ *   ensures:    frees arena->list_ptr if non-NULL and zero-resets *arena.
+ *   terminates: O(1).
+ *   effects:    releases arena memory; mutates *arena.
+ */
+void kira_steam_library_arena_free(kira_steam_library_arena_t *arena);
+
+/*
+ * Return the underlying kira_vdf_library_list_t pointer (or NULL if uninitialized).
+ *
+ * Contract: kira_steam_library_arena_ptr
+ *   requires:   arena may be NULL or a valid kira_steam_library_arena_t pointer.
+ *   ensures:    returns arena->list_ptr if arena != NULL, else NULL.
+ *   terminates: O(1).
+ *   effects:    none (pure read-only accessor).
+ */
+void *kira_steam_library_arena_ptr(const kira_steam_library_arena_t *arena);
 
 /*
  * Run built-in self-test covering HugePage advise, launch command shrinking,
