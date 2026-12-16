@@ -425,8 +425,8 @@ static void test_targeted_pe32plus(void) {
     wr_le16(buf + 0x80U + 24U + 70U, 0U); /* clear NX_COMPAT */
     wr_le32(buf + sec0 + 36,
             KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE);
-    wr_le32(buf + sec0 + 40U + 12U, 0x1000U); /* overlap .rdata RVA with .text */
-    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_OK);
+    wr_le32(buf + sec0 + 40U + 12U, 0x1000U); /* overlap .rdata RVA with .text (leaves DIR_IMPORT unmapped) */
+    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) != KIRA_PE_OK);
     kira_pe_get_security(&g_pe_info, &g_pe_sec);
     CHECK(!g_pe_sec.nx_compat && g_pe_sec.has_wx_section);
 

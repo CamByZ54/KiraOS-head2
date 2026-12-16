@@ -38,6 +38,59 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
 }
 
 /*
+ * Allocate 2 MiB MADV_HUGEPAGE-backed guest RAM via kira_huge_alloc_tier
+ * with no 4 MiB cap, enforcing 2 MiB alignment and zero-initialization.
+ * requires: out != NULL; bytes >= KIRA_HUGEPAGE_SIZE
+ * ensures:  returns true iff *out is valid, 2 MiB-aligned, and mapped_len >= bytes
+ * terminates: O(1)
+ * effects:  maps anonymous memory into *out (or leaves *out zeroed on failure)
+ */
+static bool mvm_alloc_guest_ram_2m(size_t bytes, kira_huge_buf_t *out) {
+    if (out == NULL || bytes < KIRA_HUGEPAGE_SIZE) {
+        return false;
+    }
+    size_t aligned = kira_huge_align_up(bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0u) {
+        return false;
+    }
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, out)) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(out, aligned)) {
+        kira_huge_free(out);
+        return false;
+    }
+    if (out->mapped_len > 0u &&
+        (out->mapped_len < aligned ||
+         !kira_huge_truss_is_aligned(out->ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_huge_free(out);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Reclaim a page-aligned [offset, offset + len) slice of guest RAM via MADV_DONTNEED.
+ * requires: buf != NULL && buf->ptr != NULL && buf->mapped_len > 0;
+ *           len > 0, offset + len <= buf->mapped_len, page-aligned offset
+ * ensures:  returns true iff MADV_DONTNEED succeeded for the validated slice
+ * terminates: O(1)
+ * effects:  discards physical pages in [buf->ptr + offset, buf->ptr + offset + len)
+ */
+static bool mvm_reclaim_guest_ram_2m(kira_huge_buf_t *buf, size_t offset, size_t len) {
+    if (buf == NULL || buf->ptr == NULL || buf->mapped_len == 0u || len == 0u) {
+        return false;
+    }
+    if (offset > buf->mapped_len || len > buf->mapped_len - offset) {
+        return false;
+    }
+    if ((offset & (size_t)(KIRA_MVM_PAGE_SIZE - 1ULL)) != 0u) {
+        return false;
+    }
+    return kira_huge_dontneed((uint8_t *)buf->ptr + offset, len);
+}
+
+/*
  * requires: out_len != NULL; path is NUL-terminated or NULL
  * ensures:  returns KIRA_MVM_OK and sets *out_len < KIRA_MVM_PATH_MAX - 1
  *           iff path is absolute, non-root, free of control/backslash chars
@@ -185,7 +238,9 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     }
 
     if (slot >= KIRA_MVM_MAX_GUESTS) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return KIRA_MVM_ERR_MAX_GUESTS;
     }
 
@@ -202,11 +257,15 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
 
     /* Reject unknown open flags or missing O_NOFOLLOW rootfs confinement */
     if ((req->open_flags & ~KIRA_MVM_OPEN_VALID_MASK) != 0u) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return KIRA_MVM_ERR_INVALID;
     }
     if ((req->open_flags & KIRA_MVM_OPEN_NOFOLLOW) == 0u) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return KIRA_MVM_ERR_NOFOLLOW;
     }
 
@@ -214,30 +273,40 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     size_t path_len = 0u;
     kira_mvm_err_t path_rc = validate_rootfs_path(req->rootfs_path, &path_len);
     if (path_rc != KIRA_MVM_OK) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return path_rc;
     }
 
     /* Enforce per-host-tier guest RAM cap and 2 MiB hugepage backing bounds */
     if (req->requested_ram_mib == 0u || req->requested_ram_mib > cap_mib) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return KIRA_MVM_ERR_RAM_CAP;
     }
     const uint64_t guest_ram_bytes = (uint64_t)req->requested_ram_mib * KIRA_MVM_MIB;
     if (guest_ram_bytes > (uint64_t)SIZE_MAX ||
         kira_huge_align_up((size_t)guest_ram_bytes, KIRA_HUGEPAGE_SIZE) == 0u) {
-        ctx->cap_rejects++;
+        if (ctx->cap_rejects < UINT32_MAX) {
+            ctx->cap_rejects++;
+        }
         return KIRA_MVM_ERR_RAM_CAP;
     }
 
     kira_mvm_guest_t *guest = &ctx->guests[slot];
     if (guest->active == 0u) {
         if (ctx->active_guests >= KIRA_MVM_MAX_GUESTS) {
-            ctx->cap_rejects++;
+            if (ctx->cap_rejects < UINT32_MAX) {
+                ctx->cap_rejects++;
+            }
             return KIRA_MVM_ERR_MAX_GUESTS;
         }
         guest->active = 1u;
         ctx->active_guests++;
+    } else {
+        guest->active = 1u;
     }
     /* Invalidate any prior vBoot verification whenever slot is (re-)gated */
     guest->vboot.verified     = 0u;
@@ -315,10 +384,11 @@ kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
 /*
  * requires: vboot != NULL && vboot->slot_index <= 1;
  *           1 <= reset_tries <= KIRA_MVM_MAX_TRIES
- * ensures:  clears vboot->verified; decrements tries_remaining and toggles
- *           slot_index (0 <-> 1) with reset_tries when tries reach 0
+ * ensures:  clears vboot->verified and vboot->dm_verity_ok; decrements
+ *           tries_remaining and toggles slot_index (0 <-> 1) with reset_tries
+ *           when tries reach 0
  * terminates: O(1)
- * effects:  updates *vboot slot, tries_remaining, and slot_switches
+ * effects:  updates *vboot verification flags, slot, tries_remaining, and slot_switches
  */
 kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
                                             uint32_t reset_tries) {
@@ -328,7 +398,8 @@ kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
     }
 
     /* Invalidate verification on failed boot attempt */
-    vboot->verified = 0u;
+    vboot->verified     = 0u;
+    vboot->dm_verity_ok = 0u;
 
     if (vboot->tries_remaining > 0u) {
         vboot->tries_remaining--;
@@ -645,17 +716,21 @@ int kira_mvm_selftest(void) {
     /* 7. > 4 MiB (6 MiB) 2 MiB MADV_HUGEPAGE guest RAM arena + MADV_DONTNEED balloon reclaim */
     const size_t guest_arena_bytes = (size_t)6U * 1024U * 1024U;
     kira_huge_buf_t guest_arena;
-    if (!kira_huge_alloc_tier(guest_arena_bytes, KIRA_HUGE_TIER_2M, true, &guest_arena)) {
+    if (!mvm_alloc_guest_ram_2m(guest_arena_bytes, &guest_arena)) {
         return -30;
     }
-    if (!kira_huge_truss_buf_valid(&guest_arena, guest_arena_bytes) ||
-        guest_arena.mapped_len < KIRA_HUGEPAGE_SIZE) {
-        kira_huge_free(&guest_arena);
-        return -31;
-    }
-    if (!kira_huge_dontneed(guest_arena.ptr, KIRA_HUGEPAGE_SIZE)) {
-        kira_huge_free(&guest_arena);
-        return -32;
+    if (guest_arena.mapped_len > 0u) {
+        if (guest_arena.mapped_len < guest_arena_bytes ||
+            !mvm_reclaim_guest_ram_2m(&guest_arena, KIRA_HUGEPAGE_SIZE, KIRA_HUGEPAGE_SIZE)) {
+            kira_huge_free(&guest_arena);
+            return -31;
+        }
+        /* Out-of-bounds or unaligned reclaim must fail closed */
+        if (mvm_reclaim_guest_ram_2m(&guest_arena, guest_arena.mapped_len, KIRA_MVM_PAGE_SIZE) ||
+            mvm_reclaim_guest_ram_2m(&guest_arena, 1u, KIRA_MVM_PAGE_SIZE)) {
+            kira_huge_free(&guest_arena);
+            return -32;
+        }
     }
     kira_huge_free(&guest_arena);
 

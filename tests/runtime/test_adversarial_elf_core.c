@@ -333,10 +333,9 @@ static void test_adversarial_elf_ldso(void) {
     assert(kira_ldso_resolve_soname("$ORIGIN/libfoo.so", NULL, NULL, "/opt/../etc", false,
                                     always_true_probe, NULL, &res) == KIRA_LDSO_ERR_ARGS);
 
-    /* AT_SECURE must not expand $ORIGIN when origin_dir is relative */
+    /* AT_SECURE must fail closed on $ORIGIN when origin_dir is relative */
     assert(kira_ldso_resolve_soname("$ORIGIN/libfoo.so", NULL, NULL, "rel/bin", true,
-                                    always_true_probe, NULL, &res) == KIRA_LDSO_OK);
-    assert(strcmp(res.resolved_path, "$ORIGIN/libfoo.so") == 0);
+                                    always_true_probe, NULL, &res) == KIRA_LDSO_ERR_ARGS);
 
     /* Corrupted graph->dso_count > KIRA_LDSO_MAX_DSOS must be safely rejected */
     kira_ldso_graph_t *g = (kira_ldso_graph_t *)calloc(1u, sizeof(*g));

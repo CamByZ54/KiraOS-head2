@@ -231,6 +231,15 @@ typedef struct {
     uint64_t mnt_ns_id;
 } kira_mnt_id_req_t;
 
+/*
+ * Return the RLIMIT_NOFILE soft/hard target cap for a security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t enum value.
+ *   ensures:    Returns the profile-specific file-descriptor limit (gaming/pwa/network/worker/strict).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static unsigned int sec_profile_nofile_cap(kira_sec_profile_t profile) {
     switch (profile) {
         case KIRA_PROFILE_GAMING:  return KIRA_RLIMIT_NOFILE_GAMING;
@@ -430,6 +439,15 @@ static const kira_run_syscall_rule_t k_pwa_extra_syscalls[] = {
 #endif
 };
 
+/*
+ * Retrieve extra seccomp-BPF syscall rules for a given security profile.
+ *
+ * Contract:
+ *   requires:   out_rules != NULL.
+ *   ensures:    Sets *out_rules to the static rule table for profile and returns its element count.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_rules; no I/O or allocation.
+ */
 static size_t get_profile_extra_seccomp_rules(kira_sec_profile_t profile,
                                               const kira_run_syscall_rule_t **out_rules) {
     switch (profile) {
@@ -468,6 +486,15 @@ static const kira_ll_plan_rule_t k_pwa_ll_rules[] = {
     { "/usr/share",        "ro", KIRA_LL_FS_RO },
 };
 
+/*
+ * Parse a security profile CLI string into a kira_sec_profile_t enum.
+ *
+ * Contract:
+ *   requires:   name == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Returns 0 and sets *out on recognized profile name; returns -1 otherwise.
+ *   terminates: Always terminates in O(1) bounded string comparisons.
+ *   effects:    Mutates *out on success; no I/O.
+ */
 static int parse_sec_profile(const char *name, kira_sec_profile_t *out) {
     if (!name || !out) return -1;
     if (strcmp(name, "strict") == 0) {
@@ -493,6 +520,15 @@ static int parse_sec_profile(const char *name, kira_sec_profile_t *out) {
     return -1;
 }
 
+/*
+ * Parse an unsigned base-10 integer string within [min_val, max_val].
+ *
+ * Contract:
+ *   requires:   s == NULL || NUL-terminated; min_val <= max_val; out == NULL || writable.
+ *   ensures:    Returns 0 and writes *out iff s is a valid base-10 integer in [min_val, max_val]; else -1.
+ *   terminates: Always terminates in O(strlen(s)) time.
+ *   effects:    Reads errno; mutates *out on success.
+ */
 static int parse_u64_range(const char *s, uint64_t min_val, uint64_t max_val, uint64_t *out) {
     if (!s || !out || s[0] == '\0') return -1;
     if (!isdigit((unsigned char)s[0])) return -1;
@@ -519,6 +555,15 @@ static const kira_ll_tcp_rule_t k_net_profile_allowlist_rules[] = {
     { 443U, 1U, 0U },
 };
 
+/*
+ * Parse a network profile CLI string into a kira_net_profile_t enum.
+ *
+ * Contract:
+ *   requires:   name == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Returns 0 and sets *out on recognized network profile name; returns -1 otherwise.
+ *   terminates: Always terminates in O(1) bounded string comparisons.
+ *   effects:    Mutates *out on success; no I/O.
+ */
 static int parse_net_profile(const char *name, kira_net_profile_t *out) {
     if (!name || !out) return -1;
     if (strcmp(name, "offline") == 0) {
@@ -536,6 +581,15 @@ static int parse_net_profile(const char *name, kira_net_profile_t *out) {
     return -1;
 }
 
+/*
+ * Map a kira_net_profile_t enum to its canonical string name.
+ *
+ * Contract:
+ *   requires:   np is a valid kira_net_profile_t value.
+ *   ensures:    Returns a static NUL-terminated string literal naming the network profile.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *net_profile_name(kira_net_profile_t np) {
     switch (np) {
         case KIRA_NET_PROFILE_OFFLINE:   return "offline";
@@ -546,6 +600,15 @@ static const char *net_profile_name(kira_net_profile_t np) {
     }
 }
 
+/*
+ * Resolve the effective network profile after applying security-profile defaults.
+ *
+ * Contract:
+ *   requires:   profile and np are valid enum values.
+ *   ensures:    Returns np if explicitly set, ALLOWLIST for network/pwa, or OFFLINE otherwise.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static kira_net_profile_t resolve_effective_net_profile(kira_sec_profile_t profile,
                                                         kira_net_profile_t np) {
     if (np != KIRA_NET_PROFILE_UNSET) {
@@ -557,6 +620,15 @@ static kira_net_profile_t resolve_effective_net_profile(kira_sec_profile_t profi
     return KIRA_NET_PROFILE_OFFLINE;
 }
 
+/*
+ * Retrieve Landlock TCP port rules for an effective network profile.
+ *
+ * Contract:
+ *   requires:   out_rules != NULL.
+ *   ensures:    Sets *out_rules to the static TCP rule array (or NULL) and returns rule count.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_rules; no I/O or allocation.
+ */
 static size_t get_net_profile_tcp_rules(kira_net_profile_t np,
                                         const kira_ll_tcp_rule_t **out_rules) {
     switch (np) {
@@ -574,6 +646,15 @@ static size_t get_net_profile_tcp_rules(kira_net_profile_t np,
     }
 }
 
+/*
+ * Map a kira_sec_profile_t enum to its canonical CLI name.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns a static NUL-terminated string literal naming the security profile.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *sec_profile_name(kira_sec_profile_t profile) {
     switch (profile) {
         case KIRA_PROFILE_GAMING:  return "gaming";
@@ -585,6 +666,15 @@ static const char *sec_profile_name(kira_sec_profile_t profile) {
     }
 }
 
+/*
+ * Return a human-readable Landlock policy summary for a security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns a static NUL-terminated description string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *sec_profile_landlock_desc(kira_sec_profile_t profile) {
     switch (profile) {
         case KIRA_PROFILE_GAMING:
@@ -601,6 +691,15 @@ static const char *sec_profile_landlock_desc(kira_sec_profile_t profile) {
     }
 }
 
+/*
+ * Return a human-readable network capability summary for a security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns a static NUL-terminated network capability string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *sec_profile_network_cap(kira_sec_profile_t profile) {
     switch (profile) {
         case KIRA_PROFILE_NETWORK:
@@ -617,6 +716,15 @@ static const char *sec_profile_network_cap(kira_sec_profile_t profile) {
     }
 }
 
+/*
+ * Return the target Landlock ABI version required by a security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns KIRA_LL_ABI_V6, KIRA_LL_ABI_V4, or KIRA_LL_ABI_V3.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint32_t sec_profile_landlock_abi(kira_sec_profile_t profile) {
     if (profile == KIRA_PROFILE_WORKER) {
         return KIRA_LL_ABI_V6;
@@ -626,6 +734,15 @@ static uint32_t sec_profile_landlock_abi(kira_sec_profile_t profile) {
                : KIRA_LL_ABI_V3;
 }
 
+/*
+ * Return a human-readable workload description for a security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns a static NUL-terminated workload description string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *sec_profile_workload_desc(kira_sec_profile_t profile) {
     switch (profile) {
         case KIRA_PROFILE_GAMING:
@@ -698,6 +815,15 @@ static kira_app_fmt_t detect_format(const char *path, size_t *read_out) {
     return KIRA_RUN_FMT_UNKNOWN;
 }
 
+/*
+ * Map a kira_app_fmt_t enum to a human-readable execution pipeline label.
+ *
+ * Contract:
+ *   requires:   fmt is a valid kira_app_fmt_t value.
+ *   ensures:    Returns a static NUL-terminated label string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *fmt_name(kira_app_fmt_t fmt) {
     switch (fmt) {
         case KIRA_RUN_FMT_WIN_PE64:     return "Windows PE32+ (.exe) -> Proton/DXVK Vulkan Pipeline";
@@ -709,6 +835,15 @@ static const char *fmt_name(kira_app_fmt_t fmt) {
     }
 }
 
+/*
+ * Print a NUL-terminated string as an RFC 8259 JSON-escaped string literal to stdout.
+ *
+ * Contract:
+ *   requires:   s == NULL || NUL-terminated.
+ *   ensures:    Writes quoted and escaped JSON string (or "") to stdout.
+ *   terminates: Always terminates in O(strlen(s)) time.
+ *   effects:    Writes to stdout.
+ */
 static void print_json_string(const char *s) {
     putchar('"');
     if (s) {
@@ -734,6 +869,15 @@ static void print_json_string(const char *s) {
     putchar('"');
 }
 
+/*
+ * Check case-insensitively whether path ends with suffix ext.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; ext == NULL || NUL-terminated.
+ *   ensures:    Returns true iff both are non-NULL and path ends with ext (ASCII case-insensitive).
+ *   terminates: Always terminates in O(strlen(path) + strlen(ext)) time.
+ *   effects:    Pure; no side effects.
+ */
 static bool has_ext_ci(const char *path, const char *ext) {
     if (!path || !ext) return false;
     size_t plen = strlen(path);
@@ -748,6 +892,15 @@ static bool has_ext_ci(const char *path, const char *ext) {
     return true;
 }
 
+/*
+ * Check whether DXVK libraries or configuration are detected in the gaming environment.
+ *
+ * Contract:
+ *   requires:   genv == NULL || points to a valid kira_gaming_env_t.
+ *   ensures:    Returns true if genv != NULL and DXVK is detected via probe or filesystem; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read of genv and static filesystem/env state.
+ */
 static bool detect_dxvk_available(const kira_gaming_env_t *genv) {
     if (genv && genv->tools.has_proton) return true;
     static const char *const paths[] = {
@@ -762,6 +915,15 @@ static bool detect_dxvk_available(const kira_gaming_env_t *genv) {
     return false;
 }
 
+/*
+ * Check whether VKD3D-Proton is detected in the gaming environment.
+ *
+ * Contract:
+ *   requires:   genv == NULL || points to a valid kira_gaming_env_t.
+ *   ensures:    Returns true if genv != NULL and VKD3D is detected; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read of genv.
+ */
 static bool detect_vkd3d_available(const kira_gaming_env_t *genv) {
     if (genv && genv->tools.has_proton) return true;
     static const char *const paths[] = {
@@ -777,6 +939,15 @@ static bool detect_vkd3d_available(const kira_gaming_env_t *genv) {
     return false;
 }
 
+/*
+ * Read /proc/sys/vm/max_map_count as a base-10 long integer.
+ *
+ * Contract:
+ *   requires:   out != NULL.
+ *   ensures:    Returns 0 and sets *out on valid parse; returns -1 on open/read/parse failure.
+ *   terminates: Always terminates in O(1) bounded 64-byte read.
+ *   effects:    Read-only open/read/close of /proc/sys/vm/max_map_count; mutates *out.
+ */
 static int read_vm_max_map_count(long *out) {
     if (!out) return -1;
     int fd = open("/proc/sys/vm/max_map_count", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -797,6 +968,15 @@ static int read_vm_max_map_count(long *out) {
     return 0;
 }
 
+/*
+ * Parse a gaming renderer mode string (auto, dxvk, wined3d).
+ *
+ * Contract:
+ *   requires:   mode == NULL || NUL-terminated; out_mode == NULL || writable.
+ *   ensures:    Returns 0 and sets *out_mode to canonical literal on valid mode; else -1.
+ *   terminates: Always terminates in O(1) bounded string comparisons.
+ *   effects:    Mutates *out_mode on success; no I/O.
+ */
 static int parse_game_renderer_mode(const char *mode, const char **out_mode) {
     if (!mode || !out_mode) return -1;
     if (strcmp(mode, "auto") == 0) {
@@ -814,6 +994,15 @@ static int parse_game_renderer_mode(const char *mode, const char **out_mode) {
     return -1;
 }
 
+/*
+ * Select effective Windows Direct3D translation renderer (DXVK vs WineD3D).
+ *
+ * Contract:
+ *   requires:   mode == NULL || NUL-terminated; out_use_wined3d/out_dxvk_async == NULL || writable.
+ *   ensures:    Resolves renderer string and sets *out_use_wined3d and *out_dxvk_async if non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_use_wined3d and *out_dxvk_async when non-NULL.
+ */
 static const char *kira_run_select_game_renderer(const char *mode,
                                                  bool has_hw_vulkan,
                                                  bool *out_use_wined3d,
@@ -848,12 +1037,30 @@ static const char *kira_run_select_game_renderer(const char *mode,
     return resolved;
 }
 
+/*
+ * Return a human-readable label for the selected gaming renderer.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns static WineD3D fallback label if use_wined3d is true, else DXVK label.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *kira_run_game_renderer_label(bool use_wined3d) {
     return use_wined3d
         ? "PROTON_USE_WINED3D=1 (OpenGL fallback)"
         : "DXVK + DXVK_ASYNC=1";
 }
 
+/*
+ * Parse a comma-separated list of positive PIDs into out_pids.
+ *
+ * Contract:
+ *   requires:   csv == NULL || NUL-terminated; out_pids == NULL || capacity >= max_pids.
+ *   ensures:    Parses valid positive PIDs up to max_pids, skipping invalid/duplicate entries; returns count.
+ *   terminates: Always terminates in O(strlen(csv)) time.
+ *   effects:    Mutates out_pids[0..count-1].
+ */
 static size_t kira_gamemode_parse_pid_csv(const char *csv,
                                           pid_t *out_pids,
                                           size_t max_pids) {
@@ -914,6 +1121,15 @@ static size_t kira_gamemode_parse_pid_csv(const char *csv,
     return count;
 }
 
+/*
+ * Send SIGSTOP to valid background PIDs parsed from csv and record suspended PIDs.
+ *
+ * Contract:
+ *   requires:   csv == NULL || NUL-terminated; out_suspended == NULL || capacity >= max_suspended.
+ *   ensures:    Sends SIGSTOP to each valid PID != getpid()/getppid() and returns count recorded.
+ *   terminates: Always terminates in O(min(strlen(csv), max_suspended)) time.
+ *   effects:    Sends SIGSTOP signals via kill(); mutates out_suspended.
+ */
 static size_t kira_gamemode_suspend_pids(const char *csv,
                                          pid_t *out_suspended,
                                          size_t max_suspended) {
@@ -942,6 +1158,15 @@ static size_t kira_gamemode_suspend_pids(const char *csv,
     return suspended;
 }
 
+/*
+ * Send SIGCONT to each positive PID in suspended[0..count-1].
+ *
+ * Contract:
+ *   requires:   suspended == NULL || array of count pid_t elements.
+ *   ensures:    Sends SIGCONT to each valid PID > 1 and returns number of successful signals.
+ *   terminates: Always terminates in O(count) time.
+ *   effects:    Sends SIGCONT signals via kill().
+ */
 static size_t kira_gamemode_resume_pids(const pid_t *suspended, size_t count) {
     if (!suspended || count == 0U) return 0U;
 
@@ -959,6 +1184,15 @@ static size_t kira_gamemode_resume_pids(const pid_t *suspended, size_t count) {
     return resumed;
 }
 
+/*
+ * Probe and print the Proton/Wine/Vulkan/DXVK/gamemode gaming environment.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Allocates workspace, probes gaming environment, prints text or JSON, and returns 0 or 1.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Heap allocation, environment/sysfs probing, and stdout output.
+ */
 __attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
     kira_gaming_env_t *genv_ptr = (kira_gaming_env_t *)calloc(1U, sizeof(*genv_ptr));
     if (!genv_ptr) return 1;
@@ -1045,6 +1279,15 @@ __attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
     return 0;
 }
 
+/*
+ * Infer execution container format from URI scheme, extension, or file magic.
+ *
+ * Contract:
+ *   requires:   target == NULL || NUL-terminated; method_out == NULL || writable.
+ *   ensures:    Returns detected kira_app_fmt_t and optionally sets *method_out.
+ *   terminates: Always terminates in O(1) bounded inspection.
+ *   effects:    Read-only file open/read on target when magic inspection is needed; mutates *method_out.
+ */
 static kira_app_fmt_t detect_plan_format(const char *target, const char **method_out) {
     if (!target || target[0] == '\0') {
         if (method_out) *method_out = "default";
@@ -1077,6 +1320,15 @@ static kira_app_fmt_t detect_plan_format(const char *target, const char **method
     return KIRA_RUN_FMT_LINUX_ELF64;
 }
 
+/*
+ * Build and print a dry-run execution plan for target under the given profile and limits.
+ *
+ * Contract:
+ *   requires:   target == NULL || NUL-terminated; limits == NULL || points to valid kira_rlimits_t.
+ *   ensures:    Validates target, constructs format-specific sandbox plan, prints text or JSON, returns 0 or 1.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Heap allocation, read-only filesystem/env probing, and stdout/stderr output.
+ */
 __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profile_t profile,
                     const kira_rlimits_t *limits, bool as_json) {
     const char *method = "default";
@@ -1433,6 +1685,15 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
     return 0;
 }
 
+/*
+ * Validate that a PWA launch URL uses http:// or https:// with a safe host and no control chars.
+ *
+ * Contract:
+ *   requires:   url == NULL || NUL-terminated.
+ *   ensures:    Returns 0 iff url is a well-formed http/https URL within length bounds; else -1.
+ *   terminates: Always terminates in O(strlen(url)) time.
+ *   effects:    Pure; no side effects.
+ */
 static int validate_pwa_url(const char *url) {
     if (!url) return -1;
     if (kira_pwa_validate_url(url) != KIRA_PWA_OK) return -1;
@@ -1449,6 +1710,15 @@ static int validate_pwa_url(const char *url) {
     return 0;
 }
 
+/*
+ * Derive a filesystem-safe lowercase alphanumeric/hyphen slug from a PWA URL.
+ *
+ * Contract:
+ *   requires:   url == NULL || NUL-terminated; out != NULL with cap > 0.
+ *   ensures:    Writes a NUL-terminated slug of at most cap-1 bytes into out.
+ *   terminates: Always terminates in O(min(strlen(url), cap)) time.
+ *   effects:    Mutates out[0..cap-1].
+ */
 static void make_pwa_slug(const char *url, char *out, size_t cap) {
     if (!out || cap < 2) return;
     size_t w = 0;
@@ -1477,6 +1747,15 @@ static void make_pwa_slug(const char *url, char *out, size_t cap) {
     }
 }
 
+/*
+ * Locate an installed Chromium or Google Chrome executable on standard system paths.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns the first executable path passing access(X_OK), or NULL if none found.
+ *   terminates: Always terminates in O(1) fixed candidate checks.
+ *   effects:    Read-only access(X_OK) syscalls.
+ */
 static const char *find_chromium_bin(void) {
     static const char *const candidates[] = {
         "/usr/bin/chromium",
@@ -1492,6 +1771,15 @@ static const char *find_chromium_bin(void) {
     return NULL;
 }
 
+/*
+ * Resolve the directory containing the running executable via /proc/self/exe.
+ *
+ * Contract:
+ *   requires:   out != NULL and out_cap > 0.
+ *   ensures:    Writes NUL-terminated parent directory into out and returns 0, or -1 on error.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Readlink on /proc/self/exe; mutates out[0..out_cap-1].
+ */
 static int resolve_self_dir(char *out, size_t out_cap) {
     if (!out || out_cap < 2) return -1;
     ssize_t len = readlink("/proc/self/exe", out, out_cap - 1);
@@ -1507,6 +1795,15 @@ static int resolve_self_dir(char *out, size_t out_cap) {
     return 0;
 }
 
+/*
+ * Locate the kira-ai helper binary next to self or in ./build/kira-ai.
+ *
+ * Contract:
+ *   requires:   out != NULL and out_cap > 0.
+ *   ensures:    Writes executable path into out and returns 0 if found, else -1.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Readlink/access checks; mutates out[0..out_cap-1].
+ */
 static int resolve_kira_ai_path(char *out, size_t out_cap) {
     if (!out || out_cap == 0) return -1;
     char self_dir[KIRA_LL_MAX_PATH_LEN];
@@ -1531,6 +1828,15 @@ static int resolve_kira_ai_path(char *out, size_t out_cap) {
     return -1;
 }
 
+/*
+ * Create a temporary file from a mkstemp template and write data[0..len-1] to it.
+ *
+ * Contract:
+ *   requires:   tmpl != NULL; data == NULL || readable for len bytes; path_out != NULL and path_cap > 0.
+ *   ensures:    Creates, writes, and closes temp file, copying its path to path_out; returns 0 or -1.
+ *   terminates: Always terminates in O(len) I/O.
+ *   effects:    Creates temporary file on filesystem; mutates path_out.
+ */
 static int write_temp_fixture(const char *tmpl, const uint8_t *data, size_t len,
                               char *path_out, size_t path_cap) {
     if (!tmpl || !data || !path_out || path_cap == 0) return -1;
@@ -1558,6 +1864,15 @@ static int write_temp_fixture(const char *tmpl, const uint8_t *data, size_t len,
     return 0;
 }
 
+/*
+ * Populate a Landlock ruleset for the given kira_sec_profile_t.
+ *
+ * Contract:
+ *   requires:   rs != NULL.
+ *   ensures:    Initializes rs and populates FS/network rules for profile; returns 0 or -1.
+ *   terminates: Always terminates in O(1) bounded rule insertions.
+ *   effects:    Mutates *rs; reads HOME/XDG_CACHE_HOME environment variables.
+ */
 __attribute__((noinline)) static int build_profile_app_ruleset(kira_sec_profile_t profile, kira_ll_ruleset_t *rs) {
     if (!rs) return -1;
     uint32_t target_abi = sec_profile_landlock_abi(profile);
@@ -1676,10 +1991,28 @@ __attribute__((noinline)) static int build_profile_app_ruleset(kira_sec_profile_
     return 0;
 }
 
+/*
+ * Populate a Landlock ruleset with the default strict profile.
+ *
+ * Contract:
+ *   requires:   rs != NULL.
+ *   ensures:    Delegates to build_profile_app_ruleset(KIRA_PROFILE_STRICT, rs) and returns its status.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *rs.
+ */
 static int build_default_app_ruleset(kira_ll_ruleset_t *rs) {
     return build_profile_app_ruleset(KIRA_PROFILE_STRICT, rs);
 }
 
+/*
+ * Check whether an executable path is permitted by Landlock ruleset rs.
+ *
+ * Contract:
+ *   requires:   rs != NULL; path == NULL || NUL-terminated.
+ *   ensures:    Normalizes relative ./ paths and returns KIRA_LL_ALLOW or a KIRA_LL_DENY_* code.
+ *   terminates: Always terminates in O(1) bounded path length.
+ *   effects:    Calls getcwd() for relative paths; no filesystem mutation.
+ */
 static kira_ll_decision_t validate_app_exec_path(const kira_ll_ruleset_t *rs, const char *path) {
     if (!rs || !path || path[0] == '\0') {
         return KIRA_LL_DENY_INVALID;
@@ -1700,7 +2033,16 @@ static kira_ll_decision_t validate_app_exec_path(const kira_ll_ruleset_t *rs, co
     return kira_ll_check_path(rs, check_path, KIRA_LL_FS_EXECUTE | KIRA_LL_FS_READ_FILE);
 }
 
-/* RFC-W21-T3-A: Bounded exponential crash-loop backoff (10s .. 1200s, overflow-safe) */
+/* Bounded exponential crash-loop backoff (10s .. 1200s, overflow-safe). */
+/*
+ * Compute bounded exponential crash-loop backoff in milliseconds for strike count.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns backoff clamped to [KIRA_WORKER_BACKOFF_BASE_MS, KIRA_WORKER_BACKOFF_MAX_MS].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint32_t kira_worker_next_backoff_ms(uint32_t strikes) {
     uint32_t backoff = KIRA_WORKER_BACKOFF_MIN_MS;
     if (strikes == 0U) {
@@ -1716,7 +2058,16 @@ static uint32_t kira_worker_next_backoff_ms(uint32_t strikes) {
     return (uint32_t)scaled;
 }
 
-/* RFC-W21-T3-A: Verify sealed memfd has WRITE|SHRINK|GROW|SEAL seals and size <= max_bytes */
+/* Verify sealed memfd has WRITE|SHRINK|GROW|SEAL seals and size <= max_bytes. */
+/*
+ * Verify that fd is a regular memfd sealed with WRITE|SHRINK|GROW|SEAL and size <= max_bytes.
+ *
+ * Contract:
+ *   requires:   max_bytes > 0.
+ *   ensures:    Returns 0 iff fd passes fstat and F_GET_SEALS checks; else negative error code.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Read-only fstat() and fcntl(F_GET_SEALS) on fd.
+ */
 static int kira_worker_verify_sealed_memfd(int fd, size_t max_bytes) {
     if (fd < 0) {
         errno = EBADF;
@@ -1745,7 +2096,16 @@ static int kira_worker_verify_sealed_memfd(int fd, size_t max_bytes) {
     return 0;
 }
 
-/* RFC-W21-T3-A: Spawn-time pidfd + mount namespace / listmount audit with graceful ENOSYS/EPERM fallback */
+/* Spawn-time pidfd + mount namespace / listmount audit with graceful ENOSYS/EPERM fallback. */
+/*
+ * Perform spawn-time pidfd and mount-namespace/listmount audit on child pid.
+ *
+ * Contract:
+ *   requires:   pid > 0.
+ *   ensures:    Audits pidfd/mntns/listmount with graceful ENOSYS/EPERM fallback; returns 0 or -errno.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Opens/closes pidfd and /proc/<pid>/ns/mnt; invokes listmount syscall if available.
+ */
 static int kira_audit_spawn_mntns(pid_t pid) {
     if (pid <= 0) {
         return -EINVAL;
@@ -1810,7 +2170,16 @@ static int kira_audit_spawn_mntns(pid_t pid) {
 #endif
 }
 
-/* RFC-W21-T3-A + RFC-W29-T3 (M4): Strict SECCOMP_RET_KILL_PROCESS allowlist + PROT_EXEC arg-filter for BlastDoor workers */
+/* Strict SECCOMP_RET_KILL_PROCESS allowlist + PROT_EXEC arg-filter for BlastDoor workers. */
+/*
+ * Construct the strict SECCOMP_RET_KILL_PROCESS BPF allowlist for BlastDoor workers.
+ *
+ * Contract:
+ *   requires:   insns != NULL; insn_cap > 0; prog != NULL.
+ *   ensures:    Populates insns and prog (with optional execveat and PROT_EXEC arg-filters); returns 0 or -4.
+ *   terminates: Always terminates in O(1) bounded instruction emissions.
+ *   effects:    Allocates/frees temporary policy arena via kira_huge_alloc; mutates insns and prog.
+ */
 __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
                                     struct sock_filter *insns,
                                     size_t insn_cap,
@@ -1934,7 +2303,7 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
         }
     }
 #ifdef __NR_madvise
-    /* RFC-W26-T3 (Q1): Strict __NR_madvise args[2] (advice) seccomp-BPF arg-filter.
+    /* Strict __NR_madvise args[2] (advice) seccomp-BPF arg-filter.
      * Allow ONLY {0 MADV_NORMAL, 4 MADV_DONTNEED, 8 MADV_FREE, 10 MADV_DONTFORK,
      * 102 MADV_GUARD_INSTALL, 103 MADV_GUARD_REMOVE}; kill process (SECCOMP_RET_KILL_PROCESS)
      * on MADV_HWPOISON (100) or any other disallowed advice value. */
@@ -1966,7 +2335,7 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
         { kira_huge_free(&pol_arena); return -4; }
     }
 #endif
-    /* RFC-W29-T3 (M4): BlastDoor PROT_EXEC BPF arg-filter for __NR_mmap and __NR_mprotect.
+    /* BlastDoor PROT_EXEC BPF arg-filter for __NR_mmap and __NR_mprotect.
      * Inspect arg2 (prot, offsetof(struct seccomp_data, args[2])) with
      * BPF_ALU | BPF_AND | BPF_K, PROT_EXEC (0x4U) via KIRA_SECCOMP_CMP_MASKED_EQ:
      * allow ONLY when (prot & PROT_EXEC) == 0; otherwise SECCOMP_RET_KILL_PROCESS. */
@@ -2022,6 +2391,15 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
     return 0;
 }
 
+/*
+ * Install PR_SET_NO_NEW_PRIVS and the BlastDoor worker seccomp-BPF filter.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 on success (or -1 if kernel lacks seccomp), or -4 on filter/prctl error.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Modifies calling thread PR_SET_NO_NEW_PRIVS and seccomp filter.
+ */
 static int apply_worker_seccomp(bool allow_exec) {
     struct sock_filter insns[256];
     struct sock_fprog prog;
@@ -2058,6 +2436,15 @@ static int apply_worker_seccomp(bool allow_exec) {
     return 0;
 }
 
+/*
+ * Install PR_SET_NO_NEW_PRIVS and profile-specific seccomp-BPF filter.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns 0 on success (or when seccomp unavailable), or negative error code on failure.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Allocates/frees policy arena via kira_huge_alloc; mutates process seccomp state.
+ */
 __attribute__((noinline)) static int apply_app_seccomp(kira_sec_profile_t profile) {
     if (profile == KIRA_PROFILE_WORKER) {
         return apply_worker_seccomp(false);
@@ -2137,6 +2524,15 @@ __attribute__((noinline)) static int apply_app_seccomp(kira_sec_profile_t profil
     return 0;
 }
 
+/*
+ * Drop ambient capabilities and clear bounding set capabilities for the current thread.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Clears PR_CAP_AMBIENT and drops bounding caps 0..63 on Linux.
+ *   terminates: Always terminates in O(1) bounded 64-iteration loop.
+ *   effects:    Invokes prctl(PR_CAP_AMBIENT / PR_CAPBSET_DROP).
+ */
 static void kira_drop_all_caps(void) {
 #ifdef PR_CAP_AMBIENT
 #ifdef PR_CAP_AMBIENT_CLEAR_ALL
@@ -2154,12 +2550,21 @@ static void kira_drop_all_caps(void) {
 #endif
 }
 
+/*
+ * Apply profile-aware RLIMIT_NOFILE, RLIMIT_AS, and RLIMIT_CPU resource limits.
+ *
+ * Contract:
+ *   requires:   limits == NULL || points to valid kira_rlimits_t.
+ *   ensures:    Sets rlimits clamped to current hard limits; returns 0 or negative error code.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Invokes getrlimit/setrlimit for the current process.
+ */
 static int apply_app_rlimits(kira_sec_profile_t profile, const kira_rlimits_t *limits) {
     /* RUN-W3-2: always disable core dumps for sandboxed child processes */
     struct rlimit core_rl = { .rlim_cur = 0, .rlim_max = 0 };
     if (setrlimit(RLIMIT_CORE, &core_rl) != 0) return -3;
 
-    /* RUN-W11: profile-aware RLIMIT_NOFILE (strict=1024, network=4096, gaming=524288, clamped to cur.rlim_max) */
+    /* Profile-aware RLIMIT_NOFILE (strict=1024, network=4096, gaming=524288, clamped to cur.rlim_max). */
     {
         rlim_t nofile_cap = (rlim_t)sec_profile_nofile_cap(profile);
         struct rlimit cur_nofile;
@@ -2173,7 +2578,7 @@ static int apply_app_rlimits(kira_sec_profile_t profile, const kira_rlimits_t *l
     }
 
     if (!limits) return 0;
-    /* RUN-W11: never apply RLIMIT_AS for gaming profile (breaks Proton sparse VirtualAlloc(MEM_RESERVE)) */
+    /* Never apply RLIMIT_AS for gaming profile (breaks Proton sparse VirtualAlloc(MEM_RESERVE)). */
     if (limits->mem_mb > 0 && profile != KIRA_PROFILE_GAMING) {
         /* RUN-W3-3: guard MiB -> bytes multiplication against integer overflow */
         const uint64_t mib = 1024ULL * 1024ULL;
@@ -2230,11 +2635,20 @@ typedef struct {
 
 static long probe_landlock_abi(void);
 
-/* RFC-W13 T3-W13-B: Evaluate whether kernel Landlock ABI satisfies strict policy.
+/* Evaluate whether kernel Landlock ABI satisfies strict policy.
  * Returns:
  *   0 -> policy satisfied (or degraded mode allowed when !require_landlock)
  *  -2 -> fail-closed: Landlock unavailable (kernel_abi <= 0) under require_landlock
  *  -3 -> fail-closed: kernel_abi < 4 while require_landlock is set and handled_net != 0
+ */
+/*
+ * Evaluate whether kernel Landlock ABI satisfies strict/network fail-closed policy.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 if allowed, -2 if ABI unavailable when required, -3 if V4 net required on ABI < 4.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
  */
 static int kira_landlock_check_abi_policy(long kernel_abi,
                                           uint64_t handled_net,
@@ -2251,6 +2665,15 @@ static int kira_landlock_check_abi_policy(long kernel_abi,
     return 0;
 }
 
+/*
+ * Create, populate, and restrict self with a Landlock ruleset (with optional strict fail-closed).
+ *
+ * Contract:
+ *   requires:   rs != NULL.
+ *   ensures:    Enforces FS and V4 TCP rules on the current thread; returns 0 or negative error code.
+ *   terminates: Always terminates in O(rs->fs_count + rs->tcp_count) syscalls.
+ *   effects:    Opens rule paths O_PATH, invokes Landlock syscalls and PR_SET_NO_NEW_PRIVS, writes stderr.
+ */
 static int kira_landlock_enforce_ex(const kira_ll_ruleset_t *rs, bool require_landlock) {
     if (!rs || !rs->valid) return -1;
 #if defined(__linux__) && defined(__NR_landlock_create_ruleset) && \
@@ -2457,6 +2880,15 @@ static int kira_landlock_enforce_ex(const kira_ll_ruleset_t *rs, bool require_la
 #endif
 }
 
+/*
+ * Enforce Landlock ruleset rs using the global g_require_landlock policy flag.
+ *
+ * Contract:
+ *   requires:   rs != NULL.
+ *   ensures:    Delegates to kira_landlock_enforce_ex(rs, g_require_landlock) and returns its status.
+ *   terminates: Always terminates in bounded syscalls.
+ *   effects:    Enforces Landlock on the current thread.
+ */
 static int kira_landlock_enforce(const kira_ll_ruleset_t *rs) {
     return kira_landlock_enforce_ex(rs, g_require_landlock);
 }
@@ -2465,6 +2897,15 @@ static int kira_landlock_enforce(const kira_ll_ruleset_t *rs) {
 #define IORING_REGISTER_RING_FDS KIRA_UNP_IORING_REGISTER_RING_FDS
 #endif
 
+/*
+ * Register an io_uring ring FD if both runtime caps and unp_ctx allow registration.
+ *
+ * Contract:
+ *   requires:   unp_ctx != NULL; caps != NULL.
+ *   ensures:    Returns 0 (no-op when disabled or skipped) or io_uring_register result; KIRA_UNP_ERR_INVAL on NULL.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Invokes __NR_io_uring_register when enabled.
+ */
 static int kira_run_uring_register_ring_fd(int ring_fd, kira_unp_ctx_t *unp_ctx, const kira_unp_caps_t *caps) {
     if (unp_ctx == NULL || caps == NULL) {
         return KIRA_UNP_ERR_INVAL;
@@ -2493,7 +2934,16 @@ static int kira_run_uring_register_ring_fd(int ring_fd, kira_unp_ctx_t *unp_ctx,
 #endif
 }
 
-/* RFC-W21-T3-A: Empty Landlock v6 ruleset (zero path/net rules, IPC scoped) */
+/* Empty Landlock v6 ruleset (zero path/net rules, IPC scoped). */
+/*
+ * Enforce an empty Landlock ruleset (zero FS/net access) for isolated workers.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Creates and restricts self with an empty ruleset; returns 0 or negative error on failure.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Invokes Landlock syscalls and prctl(PR_SET_NO_NEW_PRIVS).
+ */
 static int kira_landlock_enforce_empty_v6(bool require_landlock) {
 #if defined(__linux__) && defined(__NR_landlock_create_ruleset) &&     defined(__NR_landlock_restrict_self)
     long abi = syscall(__NR_landlock_create_ruleset, NULL, 0,
@@ -2571,8 +3021,17 @@ static int kira_landlock_enforce_empty_v6(bool require_landlock) {
 #endif
 }
 
-/* RFC-W21-T3-A: BlastDoor worker confinement (PR_SET_DUMPABLE=0, PR_SET_MDWE,
+/* BlastDoor worker confinement (PR_SET_DUMPABLE=0, PR_SET_MDWE,
  * empty Landlock v6 ruleset, strict SECCOMP_RET_KILL_PROCESS allowlist) */
+/*
+ * Apply full BlastDoor worker confinement (dumpable=0, MDWE, empty Landlock, seccomp).
+ *
+ * Contract:
+ *   requires:   cfg != NULL.
+ *   ensures:    Applies confinement steps in order and returns 0 on success or -1..-4 on failure.
+ *   terminates: Always terminates in O(1) syscalls.
+ *   effects:    Modifies process dumpable, MDWE, Landlock, and seccomp state.
+ */
 static int kira_worker_confine(const kira_worker_cfg_t *cfg) {
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
         return -1;
@@ -2795,7 +3254,7 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path
         return -5;
     }
 
-    /* RUN-W11: Universal fexecve() with O_NOFOLLOW to eliminate path TOCTOU and reject symlinks */
+    /* Universal fexecve() with O_NOFOLLOW to eliminate path TOCTOU and reject symlinks. */
     int exec_fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (exec_fd < 0) {
         fprintf(stderr, "[kira-run] Cannot open '%s' (O_NOFOLLOW): %s\n", path, strerror(errno));
@@ -2831,6 +3290,15 @@ __attribute__((noinline)) static int exec_sandboxed_elf_profile(const char *path
     return rc;
 }
 
+/*
+ * Execute an ELF64 binary under the default KIRA_PROFILE_STRICT sandbox.
+ *
+ * Contract:
+ *   requires:   argv_exec != NULL; path == NULL || NUL-terminated.
+ *   ensures:    Delegates to exec_sandboxed_elf_profile(path, argv_exec, KIRA_PROFILE_STRICT, NULL).
+ *   terminates: Terminates after sandboxed child completion or preflight error.
+ *   effects:    Spawns and waits for sandboxed child process.
+ */
 __attribute__((noinline)) static int exec_sandboxed_elf(const char *path, char *const argv_exec[]) {
     return exec_sandboxed_elf_profile(path, argv_exec, KIRA_PROFILE_STRICT, NULL);
 }
@@ -2874,6 +3342,15 @@ static int validate_pkg_app_id(const char *app_id) {
     return 0;
 }
 
+/*
+ * Check whether canonical path child_canon is strictly nested inside parent_canon.
+ *
+ * Contract:
+ *   requires:   parent_canon == NULL || NUL-terminated; child_canon == NULL || NUL-terminated.
+ *   ensures:    Returns true iff child_canon has parent_canon as a strict directory prefix.
+ *   terminates: Always terminates in O(strlen(parent_canon)) time.
+ *   effects:    Pure; no side effects.
+ */
 static bool is_path_strictly_inside(const char *parent_canon, const char *child_canon) {
     if (!parent_canon || !child_canon || parent_canon[0] != '/' || child_canon[0] != '/') {
         return false;
@@ -3117,6 +3594,15 @@ __attribute__((noinline)) static int cmd_exec_pkg(const char *store_root, const 
     return (rc < 0) ? 1 : rc;
 }
 
+/*
+ * Validate a PWA URL, resolve Chromium Ozone/lockdown options, and launch or dry-run.
+ *
+ * Contract:
+ *   requires:   url == NULL || NUL-terminated.
+ *   ensures:    Validates URL, checks manifest/lockdown policy, prints or executes sandboxed PWA; returns 0 or 1.
+ *   terminates: Terminates on dry-run completion or after child exit.
+ *   effects:    Heap allocation, filesystem checks, stdout/stderr output, and optional child execution.
+ */
 __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool as_json, bool lockdown, bool disable_gpu) {
     if (validate_pwa_url(url) != 0) {
         fprintf(stderr,
@@ -3251,6 +3737,15 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     return (exec_rc < 0) ? 1 : exec_rc;
 }
 
+/*
+ * Run unit self-tests for Landlock strict, gaming, network, and PWA profile rulesets.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Allocates 4x kira_ll_ruleset_t via 64 KiB mTHP arena, validates path/net decisions, returns 0 or <0.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Allocates/frees 64 KiB mTHP arena; exercises path/net checks.
+ */
 __attribute__((noinline)) static int selftest_landlock_policy(void) {
     typedef struct {
         kira_ll_ruleset_t rs;
@@ -3258,10 +3753,11 @@ __attribute__((noinline)) static int selftest_landlock_policy(void) {
         kira_ll_ruleset_t net_rs;
         kira_ll_ruleset_t pwa_rs;
     } ll_st_ws_t;
-    ll_st_ws_t *ll_ws = (ll_st_ws_t *)calloc(1U, sizeof(*ll_ws));
-    if (!ll_ws) {
+    kira_huge_buf_t ll_ws_buf = {0};
+    if (!kira_huge_alloc_tier(sizeof(ll_st_ws_t), KIRA_HUGE_TIER_64K, true, &ll_ws_buf)) {
         return -1;
     }
+    ll_st_ws_t *ll_ws = (ll_st_ws_t *)ll_ws_buf.ptr;
     #define rs (ll_ws->rs)
     #define gaming_rs (ll_ws->gaming_rs)
     #define net_rs (ll_ws->net_rs)
@@ -3357,10 +3853,19 @@ ll_out:
     #undef gaming_rs
     #undef net_rs
     #undef pwa_rs
-    free(ll_ws);
+    kira_huge_free(&ll_ws_buf);
     return ll_rc;
 }
 
+/*
+ * Fork a child to verify seccomp-BPF enforcement for the given security profile.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Returns 0 iff forked child applies seccomp and observes expected EPERM blocks; else <0.
+ *   terminates: Terminates once forked child exits and is reaped via waitpid().
+ *   effects:    Forks child process, applies seccomp in child, reads/writes pipe or exit status.
+ */
 static int selftest_seccomp_profile(kira_sec_profile_t profile) {
     pid_t pid = fork();
     if (pid < 0) return -1;
@@ -3434,6 +3939,15 @@ static int selftest_seccomp_profile(kira_sec_profile_t profile) {
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -3;
 }
 
+/*
+ * Run seccomp-BPF enforcement self-tests across strict, gaming, network, and PWA profiles.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all four profiles pass selftest_seccomp_profile(); else -1..-4.
+ *   terminates: Terminates after all four child probes exit.
+ *   effects:    Forks four child processes.
+ */
 __attribute__((noinline)) static int selftest_seccomp_enforcement(void) {
     if (selftest_seccomp_profile(KIRA_PROFILE_STRICT) != 0) return -1;
     if (selftest_seccomp_profile(KIRA_PROFILE_GAMING) != 0) return -2;
@@ -3442,6 +3956,15 @@ __attribute__((noinline)) static int selftest_seccomp_enforcement(void) {
     return 0;
 }
 
+/*
+ * Fork a child to verify profile-aware RLIMIT_NOFILE, RLIMIT_AS, and RLIMIT_CPU caps.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff rlimits match expected caps for strict and gaming profiles; else <0.
+ *   terminates: Terminates once forked child exits and is reaped.
+ *   effects:    Forks child process and queries/sets rlimits in child.
+ */
 __attribute__((noinline)) static int selftest_rlimit_enforcement(void) {
     uint64_t val = 0;
     if (parse_u64_range("16", KIRA_RLIMIT_MEM_MB_MIN, KIRA_RLIMIT_MEM_MB_MAX, &val) != 0 || val != 16ULL) return -1;
@@ -3512,6 +4035,15 @@ __attribute__((noinline)) static int selftest_rlimit_enforcement(void) {
     return (WIFEXITED(gst) && WEXITSTATUS(gst) == 0) ? 0 : -17;
 }
 
+/*
+ * Run end-to-end self-test for --exec-pkg app_id validation and sandboxed store execution.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Tests valid/invalid app_ids and store payload execution in temp dir; returns 0 or <0.
+ *   terminates: Terminates after temp fixture cleanup.
+ *   effects:    Creates/removes temp directories and fixtures; spawns sandboxed child.
+ */
 __attribute__((noinline)) static int selftest_exec_pkg(void) {
     /* Strict <app_id> validation checks */
     if (validate_pkg_app_id("a") != 0) return -1;
@@ -3640,10 +4172,28 @@ __attribute__((noinline)) static int selftest_exec_pkg(void) {
     return rc;
 }
 
+/*
+ * Decode an unaligned 16-bit little-endian unsigned integer from p[0..1].
+ *
+ * Contract:
+ *   requires:   p != NULL and points to at least 2 readable bytes.
+ *   ensures:    Returns the decoded uint16_t value.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint16_t rd_le16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Decode an unaligned 32-bit little-endian unsigned integer from p[0..3].
+ *
+ * Contract:
+ *   requires:   p != NULL and points to at least 4 readable bytes.
+ *   ensures:    Returns the decoded uint32_t value.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint32_t rd_le32(const uint8_t *p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -3651,6 +4201,15 @@ static uint32_t rd_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Decode an unaligned 32-bit big-endian unsigned integer from p[0..3].
+ *
+ * Contract:
+ *   requires:   p != NULL and points to at least 4 readable bytes.
+ *   ensures:    Returns the decoded uint32_t value.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint32_t rd_be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) |
            ((uint32_t)p[1] << 16) |
@@ -3658,10 +4217,28 @@ static uint32_t rd_be32(const uint8_t *p) {
            (uint32_t)p[3];
 }
 
+/*
+ * Decode an unaligned 64-bit little-endian unsigned integer from p[0..7].
+ *
+ * Contract:
+ *   requires:   p != NULL and points to at least 8 readable bytes.
+ *   ensures:    Returns the decoded uint64_t value.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint64_t rd_le64(const uint8_t *p) {
     return (uint64_t)rd_le32(p) | ((uint64_t)rd_le32(p + 4) << 32);
 }
 
+/*
+ * Map an ELF e_machine identifier to its canonical architecture string.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns a static NUL-terminated EM_* string or "UNKNOWN".
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *elf_machine_name(uint16_t e_machine) {
     switch (e_machine) {
         case 0x03u: return "EM_386";
@@ -3673,6 +4250,15 @@ static const char *elf_machine_name(uint16_t e_machine) {
     }
 }
 
+/*
+ * Map a kira_waydroid_err_t code to a static snake_case error string.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns "" for KIRA_WAYDROID_OK or a static error string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *waydroid_err_str(kira_waydroid_err_t err) {
     switch (err) {
         case KIRA_WAYDROID_OK:                   return "";
@@ -3691,6 +4277,15 @@ static const char *waydroid_err_str(kira_waydroid_err_t err) {
     }
 }
 
+/*
+ * Validate an Android APK file via Waydroid/ZIP preflight checks and emit text or JSON.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated.
+ *   ensures:    Validates APK structure/manifest/Zip-Slip and returns 0 if valid, else 1.
+ *   terminates: Always terminates in bounded time for bounded APK files.
+ *   effects:    Read-only file inspection; writes stdout/stderr.
+ */
 __attribute__((noinline)) static int cmd_preflight_apk(const char *path, bool as_json) {
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing APK file path for --preflight-apk\n");
@@ -3738,6 +4333,15 @@ __attribute__((noinline)) static int cmd_preflight_apk(const char *path, bool as
     return ok ? 0 : 1;
 }
 
+/*
+ * Validate a DXVK state cache file and optionally quarantine corrupt caches.
+ *
+ * Contract:
+ *   requires:   cache_path == NULL || NUL-terminated.
+ *   ensures:    Probes DXVK cache validity, optionally quarantines invalid cache, prints result, returns 0 or 1.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Read-only or quarantine-rename I/O on cache_path; writes stdout/stderr.
+ */
 __attribute__((noinline)) static int cmd_preflight_dxvk(const char *cache_path, bool quarantine, bool as_json) {
     if (!cache_path || cache_path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing cache file path for --preflight-dxvk\n");
@@ -3785,6 +4389,15 @@ __attribute__((noinline)) static int cmd_preflight_dxvk(const char *cache_path, 
     return ok ? 0 : 1;
 }
 
+/*
+ * Emit an OCI manifest inspection error in text or JSON format.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated; err_msg != NULL.
+ *   ensures:    Prints formatted error to stdout (JSON) or stderr (text).
+ *   terminates: Always terminates in O(strlen(path) + strlen(err_msg)) time.
+ *   effects:    Writes to stdout or stderr.
+ */
 static void inspect_oci_emit_error(const char *path, const char *err_msg, bool as_json) {
     if (as_json) {
         printf("{\n");
@@ -3934,6 +4547,15 @@ __attribute__((noinline)) static int cmd_inspect_oci(const char *path, bool as_j
     return 0;
 }
 
+/*
+ * Map a kira_elfdyn_relro_t enum to "full", "partial", or "none".
+ *
+ * Contract:
+ *   requires:   level is a valid kira_elfdyn_relro_t value.
+ *   ensures:    Returns static NUL-terminated RELRO level string.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *elfdyn_relro_str(kira_elfdyn_relro_t level) {
     switch (level) {
         case KIRA_ELFDYN_RELRO_FULL:    return "full";
@@ -3943,6 +4565,15 @@ static const char *elfdyn_relro_str(kira_elfdyn_relro_t level) {
     }
 }
 
+/*
+ * Check whether a single RUNPATH/RPATH directory segment is world-writable or sticky-less.
+ *
+ * Contract:
+ *   requires:   seg != NULL for len bytes.
+ *   ensures:    Returns true if stat succeeds and S_IWOTH is set; false otherwise.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Read-only stat() on the directory segment.
+ */
 static bool elfdyn_runpath_dir_is_world_writable(const char *seg, size_t len) {
     static const char *const k_unsafe_prefixes[] = {
         "/tmp", "/var/tmp", "/dev/shm"
@@ -3957,6 +4588,15 @@ static bool elfdyn_runpath_dir_is_world_writable(const char *seg, size_t len) {
     return false;
 }
 
+/*
+ * Verify that all DT_RUNPATH/DT_RPATH entries in dyn are absolute, non-empty, and non-world-writable.
+ *
+ * Contract:
+ *   requires:   dyn != NULL.
+ *   ensures:    Returns true iff no $ORIGIN/relative/world-writable segments are present.
+ *   terminates: Always terminates in O(strlen(runpath)) time.
+ *   effects:    Read-only stat() calls on RUNPATH segments.
+ */
 static bool elfdyn_runpath_is_safe(const kira_elfdyn_info_t *dyn) {
     if (!dyn) {
         return false;
@@ -4008,6 +4648,15 @@ static bool elfdyn_runpath_is_safe(const kira_elfdyn_info_t *dyn) {
     return true;
 }
 
+/*
+ * Check whether any PE section in pe has both WRITE and EXECUTE characteristics.
+ *
+ * Contract:
+ *   requires:   pe != NULL.
+ *   ensures:    Returns true iff at least one section has both MEM_WRITE and MEM_EXECUTE.
+ *   terminates: Always terminates in O(pe->section_count) time.
+ *   effects:    Pure; no side effects.
+ */
 static bool pe_has_wx_section(const kira_pe_info_t *pe) {
     if (!pe) {
         return false;
@@ -4075,11 +4724,12 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     }
     uint64_t size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
 
-    buf = (uint8_t *)calloc(1U, 4096U);
+    const size_t buf_cap = 4096U;
+    buf = (uint8_t *)calloc(1U, buf_cap);
     if (!buf) { close(fd); ci_rc = 1; goto ci_out; }
     size_t n = 0;
-    while (n < sizeof(buf)) {
-        ssize_t r = read(fd, buf + n, sizeof(buf) - n);
+    while (n < buf_cap) {
+        ssize_t r = read(fd, buf + n, buf_cap - n);
         if (r < 0) {
             if (errno == EINTR) continue;
             fprintf(stderr, "[kira-run] Read error on '%s': %s\n", path, strerror(errno));
@@ -4551,6 +5201,15 @@ ci_out:
     return ci_rc;
 }
 
+/*
+ * Query the running Linux kernel's Landlock ABI version.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns Landlock ABI >= 1 if supported, or -1 if unavailable/unsupported.
+ *   terminates: Always terminates in O(1) syscall.
+ *   effects:    Read-only landlock_create_ruleset(GET_ABI_VERSION) syscall.
+ */
 static long probe_landlock_abi(void) {
 #if defined(__linux__) && defined(__NR_landlock_create_ruleset)
     errno = 0;
@@ -4568,6 +5227,15 @@ static long probe_landlock_abi(void) {
 #endif
 }
 
+/*
+ * Probe whether PR_GET_SECCOMP is supported by the running kernel.
+ *
+ * Contract:
+ *   requires:   mode_out == NULL || writable.
+ *   ensures:    Returns true and sets *mode_out if PR_GET_SECCOMP succeeds; else false.
+ *   terminates: Always terminates in O(1) syscall.
+ *   effects:    Read-only prctl(PR_GET_SECCOMP); mutates *mode_out if non-NULL.
+ */
 static bool probe_seccomp_available(int *mode_out) {
     errno = 0;
     int rc = prctl(PR_GET_SECCOMP, 0, 0, 0, 0);
@@ -4579,6 +5247,15 @@ static bool probe_seccomp_available(int *mode_out) {
     return false;
 }
 
+/*
+ * Fork a child probe to verify PR_SET_NO_NEW_PRIVS support.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns true iff forked child sets PR_SET_NO_NEW_PRIVS=1 and exits 0.
+ *   terminates: Terminates once forked probe child exits and is reaped.
+ *   effects:    Forks short-lived child process.
+ */
 static bool probe_no_new_privs_available(void) {
 #ifdef PR_GET_NO_NEW_PRIVS
     if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1) {
@@ -4615,6 +5292,15 @@ typedef struct {
     bool     ready;
 } kira_sandbox_check_t;
 
+/*
+ * Populate a kira_sandbox_check_t readiness report for the given security profile.
+ *
+ * Contract:
+ *   requires:   out != NULL.
+ *   ensures:    Populates ABI, seccomp, NNP, and Landlock ruleset readiness fields in *out.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Allocates/frees temporary ruleset arena via kira_huge_alloc; probes kernel capabilities; mutates *out.
+ */
 __attribute__((noinline)) static void probe_sandbox_readiness(kira_sec_profile_t profile, kira_sandbox_check_t *out) {
     memset(out, 0, sizeof(*out));
     out->profile = profile;
@@ -4661,6 +5347,15 @@ __attribute__((noinline)) static void probe_sandbox_readiness(kira_sec_profile_t
                  (!g_require_landlock || (out->landlock_enforced && abi_policy_ok));
 }
 
+/*
+ * Run live sandbox readiness probe for profile and print text or JSON.
+ *
+ * Contract:
+ *   requires:   profile is a valid kira_sec_profile_t value.
+ *   ensures:    Prints readiness report and returns 0 if ready, else 1.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Probes kernel sandbox features; writes stdout.
+ */
 __attribute__((noinline)) static int cmd_check_sandbox(kira_sec_profile_t profile, bool as_json) {
     kira_sandbox_check_t chk;
     probe_sandbox_readiness(profile, &chk);
@@ -4725,6 +5420,15 @@ __attribute__((noinline)) static int cmd_check_sandbox(kira_sec_profile_t profil
     return chk.ready ? 0 : 1;
 }
 
+/*
+ * Run hardening self-test covering capability drop, vm.max_map_count, and symlink rejection.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all hardening checks pass; else negative error code.
+ *   terminates: Terminates after child probe exits and temp symlink cleanup.
+ *   effects:    Forks child, reads /proc/sys/vm/max_map_count, creates/unlinks temp symlink.
+ */
 __attribute__((noinline)) static int selftest_w11_hardening(void) {
     /* 1. Verify kira_drop_all_caps() executes cleanly in child */
     pid_t pid = fork();
@@ -4769,6 +5473,15 @@ __attribute__((noinline)) static int selftest_w11_hardening(void) {
     return 0;
 }
 
+/*
+ * Run integration self-test for gamemode PID parse, Landlock fail-closed policy, and PWA validation.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all integration checks pass; else negative error code.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Heap allocation and forked child probe.
+ */
 __attribute__((noinline)) static int selftest_w12_integration(void) {
     /* 1. Verify kira_gm_detect_topo() -> kira_gm_compute_plan() -> kira_gm_apply_plan_self() */
     kira_gm_cpu_topo_t topo;
@@ -4824,6 +5537,15 @@ __attribute__((noinline)) static int selftest_w12_integration(void) {
 #undef rs
 }
 
+/*
+ * Verify profile network capability metadata and Landlock ABI < 4 fail-closed enforcement.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Allocates 4x kira_ll_ruleset_t via 64 KiB mTHP arena, validates policy matrix, returns 0 or <0.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Allocates/frees 64 KiB mTHP arena.
+ */
 __attribute__((noinline)) static int selftest_w13_policy_honesty(void) {
     /* 1. Verify Gaming profile network capability metadata honestly reflects seccomp policy */
     const char *gaming_net = sec_profile_network_cap(KIRA_PROFILE_GAMING);
@@ -4850,9 +5572,12 @@ __attribute__((noinline)) static int selftest_w13_policy_honesty(void) {
     if (kira_landlock_check_abi_policy(4,  KIRA_LL_ABI_V4_NET_MASK, true) != 0)  return -15;
     if (kira_landlock_check_abi_policy(5,  KIRA_LL_ABI_V4_NET_MASK, true) != 0)  return -16;
 
-    /* 3. Verify profile rulesets align with ABI < 4 fail-closed policy (heap-allocated to keep stack < 1 KiB) */
-    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)calloc(4U, sizeof(*rs));
-    if (!rs) return -17;
+    /* 3. Verify profile rulesets align with ABI < 4 fail-closed policy (64 KiB mTHP arena) */
+    kira_huge_buf_t rs_buf = {0};
+    if (!kira_huge_alloc_tier(4U * sizeof(kira_ll_ruleset_t), KIRA_HUGE_TIER_64K, true, &rs_buf)) {
+        return -17;
+    }
+    kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)rs_buf.ptr;
     int rc = 0;
     if (build_profile_app_ruleset(KIRA_PROFILE_STRICT,  &rs[0]) != 0) { rc = -17; goto out; }
     if (build_profile_app_ruleset(KIRA_PROFILE_GAMING,  &rs[1]) != 0) { rc = -18; goto out; }
@@ -4869,10 +5594,19 @@ __attribute__((noinline)) static int selftest_w13_policy_honesty(void) {
     if (kira_landlock_check_abi_policy(4, rs[2].handled_net, true) != 0)  { rc = -27; goto out; }
     if (kira_landlock_check_abi_policy(4, rs[3].handled_net, true) != 0)  { rc = -28; goto out; }
 out:
-    free(rs);
+    kira_huge_free(&rs_buf);
     return rc;
 }
 
+/*
+ * Run BlastDoor worker confinement self-test (backoff, sealed memfd, mntns audit, confinement).
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all worker confinement checks pass; else negative error code.
+ *   terminates: Terminates after forked worker child exits and is reaped.
+ *   effects:    Creates memfd, forks confined worker child, writes/waits.
+ */
 __attribute__((noinline)) static int selftest_w21_worker_blastdoor(void) {
     /* 1. Verify kira_worker_next_backoff_ms() bounded exponential backoff (10s..1200s, overflow-safe) */
     if (kira_worker_next_backoff_ms(0U) != 10000U) return -1;
@@ -4973,7 +5707,7 @@ __attribute__((noinline)) static int selftest_w21_worker_blastdoor(void) {
     return 0;
 }
 
-/* RFC-W29-T3 (M4): BlastDoor PROT_EXEC BPF Filter Selftest + RunningBoard 15-min Jet-Fuel Bucket */
+/* BlastDoor PROT_EXEC BPF Filter Selftest + RunningBoard 15-min Jet-Fuel Bucket. */
 #define KIRA_JETFUEL_SLOTS             16U
 #define KIRA_JETFUEL_WINDOW_MS         900000ULL /* 15 minutes */
 #define KIRA_JETFUEL_DEFAULT_BUDGET_MS 60000ULL  /* 60s CPU burst per 15-min window */
@@ -4997,6 +5731,15 @@ typedef struct {
 _Static_assert(sizeof(kira_jetfuel_bucket_t) <= 2048U,
                "kira_jetfuel_bucket_t static footprint must stay <= 2 KiB");
 
+/*
+ * Zero-initialize a RunningBoard 15-minute jet-fuel accounting bucket.
+ *
+ * Contract:
+ *   requires:   bucket != NULL.
+ *   ensures:    Zeroes *bucket and returns 0, or -EINVAL if bucket == NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *bucket.
+ */
 static int kira_jetfuel_bucket_init(kira_jetfuel_bucket_t *bucket) {
     if (!bucket) {
         return -EINVAL;
@@ -5011,6 +5754,15 @@ static int kira_jetfuel_bucket_init(kira_jetfuel_bucket_t *bucket) {
     return 0;
 }
 
+/*
+ * Read process start time (field 22 in clock ticks) from /proc/<pid>/stat.
+ *
+ * Contract:
+ *   requires:   pid > 0; out_ticks != NULL.
+ *   ensures:    Parses /proc/<pid>/stat and writes *out_ticks; returns 0 or negative errno.
+ *   terminates: Always terminates in O(1) bounded /proc read.
+ *   effects:    Read-only open/read/close of /proc/<pid>/stat; mutates *out_ticks.
+ */
 static int kira_jetfuel_read_starttime(pid_t pid, uint64_t *out_ticks) {
     if (pid <= 0 || !out_ticks) {
         return -EINVAL;
@@ -5069,6 +5821,15 @@ static int kira_jetfuel_read_starttime(pid_t pid, uint64_t *out_ticks) {
     return 0;
 }
 
+/*
+ * Register or update a PID's jet-fuel CPU/wall budget in bucket.
+ *
+ * Contract:
+ *   requires:   bucket != NULL; pid > 0; budget_ms > 0.
+ *   ensures:    Inserts or updates entry keyed by (pid, starttime_ticks); returns 0, -EINVAL, or -ENOSPC.
+ *   terminates: Always terminates in O(KIRA_JETFUEL_MAX_SLOTS) time.
+ *   effects:    Mutates *bucket.
+ */
 static int kira_jetfuel_register(kira_jetfuel_bucket_t *bucket,
                                  pid_t pid,
                                  uint64_t starttime_ticks,
@@ -5108,6 +5869,15 @@ static int kira_jetfuel_register(kira_jetfuel_bucket_t *bucket,
     return 0;
 }
 
+/*
+ * Charge delta_ms against a registered PID's jet-fuel budget with PID-reuse protection.
+ *
+ * Contract:
+ *   requires:   bucket != NULL; pid > 0.
+ *   ensures:    Verifies starttime match, charges delta_ms, returns 0, -ESRCH, -EDQUOT, or -EINVAL.
+ *   terminates: Always terminates in O(KIRA_JETFUEL_MAX_SLOTS) time.
+ *   effects:    Mutates matching slot in *bucket.
+ */
 static int kira_jetfuel_charge(kira_jetfuel_bucket_t *bucket,
                                pid_t pid,
                                uint64_t pid_starttime,
@@ -5143,6 +5913,15 @@ static int kira_jetfuel_charge(kira_jetfuel_bucket_t *bucket,
     return 0;
 }
 
+/*
+ * Run unit self-test for jet-fuel bucket registration, PID-reuse rejection, and quota enforcement.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all jet-fuel assertions pass; else negative error code.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Reads /proc/<self>/stat.
+ */
 __attribute__((noinline)) static int kira_jetfuel_w29_selftest(void) {
     kira_jetfuel_bucket_t bucket;
     if (kira_jetfuel_bucket_init(&bucket) != 0) return -1;
@@ -5184,6 +5963,15 @@ __attribute__((noinline)) static int kira_jetfuel_w29_selftest(void) {
     return 0;
 }
 
+/*
+ * Fork a child to verify BlastDoor seccomp-BPF blocks PROT_EXEC mmap/mprotect.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff child worker seccomp allows RW mmap and kills/blocks PROT_EXEC; else <0.
+ *   terminates: Terminates once forked child processes exit and are reaped.
+ *   effects:    Forks child processes and maps/unmaps anonymous memory in child.
+ */
 __attribute__((noinline)) static int kira_blastdoor_prot_exec_w29_selftest(void) {
     struct sock_filter insns[256];
     struct sock_fprog prog;
@@ -5277,7 +6065,7 @@ __attribute__((noinline)) static int kira_blastdoor_prot_exec_w29_selftest(void)
     return 0;
 }
 
-/* RFC-W25-T3 (N28): KiraJobRing — fixed 64-slot pidfd/clone3 + epoll + pipe-lease lossless job reaper */
+/* KiraJobRing — fixed 64-slot pidfd/clone3 + epoll + pipe-lease lossless job reaper. */
 typedef int (*kira_job_fn_t)(void *arg);
 
 typedef struct {
@@ -5311,6 +6099,15 @@ typedef struct {
     int             epoll_fd;
 } kira_job_ring_t;
 
+/*
+ * Initialize a 64-slot KiraJobRing with epoll and slot reset.
+ *
+ * Contract:
+ *   requires:   ring != NULL.
+ *   ensures:    Initializes ring->epfd and all 64 slots; returns 0 or negative errno.
+ *   terminates: Always terminates in O(KIRA_JOBRING_MAX_SLOTS) time.
+ *   effects:    Creates epoll fd; mutates *ring.
+ */
 static int kira_jobring_init(kira_job_ring_t *ring) {
     if (!ring) {
         return -EINVAL;
@@ -5335,6 +6132,15 @@ static int kira_jobring_init(kira_job_ring_t *ring) {
     return 0;
 }
 
+/*
+ * Close pidfd and notification pipe FDs for a single job ring slot.
+ *
+ * Contract:
+ *   requires:   ring != NULL; slot != NULL.
+ *   ensures:    Removes pidfd from epoll if open and closes pidfd and pipe FDs.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Closes file descriptors and mutates *slot.
+ */
 static void kira_jobring_close_slot_fds(kira_job_ring_t *ring, kira_job_slot_t *slot) {
     if (!slot) {
         return;
@@ -5355,6 +6161,15 @@ static void kira_jobring_close_slot_fds(kira_job_ring_t *ring, kira_job_slot_t *
     }
 }
 
+/*
+ * Convert a waitid siginfo_t exit/signal status into a POSIX waitpid wstatus integer.
+ *
+ * Contract:
+ *   requires:   si != NULL.
+ *   ensures:    Returns encoded waitpid status matching WIFEXITED/WIFSIGNALED.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static int kira_jobring_siginfo_to_wstatus(const siginfo_t *si) {
     if (!si) {
         return 0;
@@ -5371,6 +6186,15 @@ static int kira_jobring_siginfo_to_wstatus(const siginfo_t *si) {
     return si->si_status;
 }
 
+/*
+ * Reap an exited job slot via waitid(P_PIDFD) and invoke cleanup if reaped.
+ *
+ * Contract:
+ *   requires:   ring != NULL; idx < KIRA_JOBRING_MAX_SLOTS.
+ *   ensures:    Returns 1 if reaped, 0 if still running, or negative errno on error.
+ *   terminates: Terminates immediately when blocking==false, or on child exit when blocking==true.
+ *   effects:    Invokes waitid/waitpid, closes slot FDs, mutates ring->slots[idx].
+ */
 static int kira_jobring_try_reap_slot(kira_job_ring_t *ring, size_t idx, bool blocking) {
     if (!ring || idx >= KIRA_JOBRING_SLOTS) {
         return -EINVAL;
@@ -5432,6 +6256,15 @@ static int kira_jobring_try_reap_slot(kira_job_ring_t *ring, size_t idx, bool bl
     return 1;
 }
 
+/*
+ * Close inherited job-ring epoll and slot FDs inside a newly forked child.
+ *
+ * Contract:
+ *   requires:   ring != NULL.
+ *   ensures:    Closes ring->epfd and any inherited slot pidfds/pipe ends.
+ *   terminates: Always terminates in O(KIRA_JOBRING_MAX_SLOTS) time.
+ *   effects:    Closes file descriptors in the child process.
+ */
 static void kira_jobring_child_cleanup_fds(const kira_job_ring_t *ring) {
     if (!ring) {
         return;
@@ -5449,6 +6282,15 @@ static void kira_jobring_child_cleanup_fds(const kira_job_ring_t *ring) {
     }
 }
 
+/*
+ * Spawn a job function in a new child (optionally inside cgroup cg_fd) and track via pidfd.
+ *
+ * Contract:
+ *   requires:   ring != NULL; fn != NULL.
+ *   ensures:    Allocates a free slot, spawns child, registers pidfd in epoll, returns slot index or <0.
+ *   terminates: Always terminates in O(KIRA_JOBRING_MAX_SLOTS) time.
+ *   effects:    Forks/clones child process, creates pipe, registers epoll fd, mutates *ring.
+ */
 static int kira_jobring_spawn_cg(kira_job_ring_t *ring, int cg_fd, kira_job_fn_t fn, void *arg) {
     if (!ring || !fn || ring->epoll_fd < 0) {
         return -EINVAL;
@@ -5620,6 +6462,15 @@ static int kira_jobring_spawn_cg(kira_job_ring_t *ring, int cg_fd, kira_job_fn_t
     return (int)idx;
 }
 
+/*
+ * Poll epoll for exited job-ring slots and reap all ready children.
+ *
+ * Contract:
+ *   requires:   ring != NULL.
+ *   ensures:    Reaps exited slots up to timeout_ms and returns reaped count (>= 0) or negative errno.
+ *   terminates: Terminates within timeout_ms (or immediately on ready events).
+ *   effects:    Invokes epoll_wait and waitid/waitpid; mutates *ring.
+ */
 static int kira_jobring_poll_reap(kira_job_ring_t *ring, int timeout_ms) {
     if (!ring || ring->epoll_fd < 0) {
         return -EINVAL;
@@ -5664,6 +6515,15 @@ static int kira_jobring_poll_reap(kira_job_ring_t *ring, int timeout_ms) {
     return reaped;
 }
 
+/*
+ * Send SIGKILL to all active slots in ring and reap them.
+ *
+ * Contract:
+ *   requires:   ring != NULL.
+ *   ensures:    Kills and reaps all active slots; returns 0 or -EINVAL.
+ *   terminates: Terminates once all active children are reaped.
+ *   effects:    Sends SIGKILL, reaps children, closes slot FDs, mutates *ring.
+ */
 static int kira_jobring_kill_all(kira_job_ring_t *ring) {
     if (!ring) {
         return -EINVAL;
@@ -5701,6 +6561,15 @@ static int kira_jobring_kill_all(kira_job_ring_t *ring) {
     return 0;
 }
 
+/*
+ * Kill/reap any remaining jobs and close the job-ring epoll FD.
+ *
+ * Contract:
+ *   requires:   ring == NULL || valid kira_job_ring_t.
+ *   ensures:    Releases all slots and closes ring->epfd.
+ *   terminates: Terminates once all active children are reaped.
+ *   effects:    Closes FDs, kills/reaps remaining jobs, mutates *ring.
+ */
 static void kira_jobring_destroy(kira_job_ring_t *ring) {
     if (!ring) {
         return;
@@ -5719,6 +6588,15 @@ static void kira_jobring_destroy(kira_job_ring_t *ring) {
     }
 }
 
+/*
+ * Helper job callback for KiraJobRing self-test that returns its integer exit code.
+ *
+ * Contract:
+ *   requires:   arg == NULL || points to int.
+ *   ensures:    Returns *(const int *)arg if arg != NULL, else 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static int kira_jobring_selftest_exit_job(void *arg) {
     int code = (int)(intptr_t)arg;
     unsigned int delay_us = (unsigned int)((code % 3) * 4000);
@@ -5728,6 +6606,15 @@ static int kira_jobring_selftest_exit_job(void *arg) {
     return code;
 }
 
+/*
+ * Helper job callback for KiraJobRing self-test that sleeps briefly until killed.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Sleeps up to 5 seconds and returns 0.
+ *   terminates: Terminates within 5 seconds or upon SIGKILL.
+ *   effects:    Sleeps via usleep().
+ */
 static int kira_jobring_selftest_sleep_job(void *arg) {
     (void)arg;
     for (;;) {
@@ -5736,6 +6623,15 @@ static int kira_jobring_selftest_sleep_job(void *arg) {
     return 0;
 }
 
+/*
+ * Run self-test for KiraJobRing 64-slot spawn, epoll reap, pipe-lease, and kill_all.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all job-ring lifecycle checks pass; else negative error code.
+ *   terminates: Terminates in bounded time.
+ *   effects:    Spawns and reaps child processes.
+ */
 __attribute__((noinline)) static int kira_jobring_selftest(void) {
     kira_job_ring_t ring;
     if (kira_jobring_init(&ring) != 0 || ring.epoll_fd < 0) {
@@ -5844,6 +6740,15 @@ __attribute__((noinline)) static int kira_jobring_selftest(void) {
     return 0;
 }
 
+/*
+ * Verify probe_sandbox_readiness() invariants across all security profiles.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all profiles report consistent ABI, seccomp, and profile names; else <0.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Probes kernel sandbox capabilities.
+ */
 __attribute__((noinline)) static int selftest_check_sandbox(void) {
     static const kira_sec_profile_t k_profiles[] = {
         KIRA_PROFILE_STRICT,
@@ -5865,6 +6770,15 @@ __attribute__((noinline)) static int selftest_check_sandbox(void) {
     return 0;
 }
 
+/*
+ * Read a signed base-10 long integer from a /proc/sys sysctl file.
+ *
+ * Contract:
+ *   requires:   path != NULL; out != NULL.
+ *   ensures:    Returns 0 and sets *out on valid parse; returns -1 on open/read/parse failure.
+ *   terminates: Always terminates in O(1) bounded read.
+ *   effects:    Read-only file open/read/close on path; mutates *out.
+ */
 static int read_sysctl_long(const char *path, long *out) {
     if (!path || !out) return -1;
     FILE *f = fopen(path, "r");
@@ -5883,6 +6797,15 @@ static int read_sysctl_long(const char *path, long *out) {
     return 0;
 }
 
+/*
+ * Probe whether unprivileged user namespaces are enabled on the running kernel.
+ *
+ * Contract:
+ *   requires:   source_out == NULL || writable; raw_val_out == NULL || writable.
+ *   ensures:    Checks userns sysctls and returns true if enabled, false otherwise.
+ *   terminates: Always terminates in O(1) sysctl reads.
+ *   effects:    Read-only sysctl reads; mutates *source_out and *raw_val_out when non-NULL.
+ */
 static bool probe_userns_available(const char **source_out, long *raw_val_out) {
     long val = 0;
     if (read_sysctl_long("/proc/sys/kernel/unprivileged_userns_clone", &val) == 0) {
@@ -5901,6 +6824,15 @@ static bool probe_userns_available(const char **source_out, long *raw_val_out) {
     return false;
 }
 
+/*
+ * Audit host kernel sandbox primitives (Landlock, seccomp, NNP, userns) and print report.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Prints sandbox audit report in text or JSON and returns 0.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Probes kernel sysctls/capabilities; writes stdout.
+ */
 __attribute__((noinline)) static int cmd_audit_sandbox(bool as_json) {
     long landlock_abi = probe_landlock_abi();
     bool landlock_supported = (landlock_abi >= 0);
@@ -5987,6 +6919,15 @@ __attribute__((noinline)) static int cmd_audit_sandbox(bool as_json) {
     return 0;
 }
 
+/*
+ * List all supported security profiles with their Landlock, seccomp, and rlimit metadata.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Prints profile table in text or JSON and returns 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes to stdout.
+ */
 __attribute__((noinline)) static int cmd_list_profiles(bool as_json) {
     static const kira_sec_profile_t k_profiles[] = {
         KIRA_PROFILE_STRICT,
@@ -6118,6 +7059,15 @@ __attribute__((noinline)) static int cmd_list_profiles(bool as_json) {
     return 0;
 }
 
+/*
+ * Resolve and print the full effective sandbox configuration without executing target.
+ *
+ * Contract:
+ *   requires:   target == NULL || NUL-terminated; limits == NULL || points to valid kira_rlimits_t.
+ *   ensures:    Validates target/profiles, prints text or JSON dry-run summary, and returns 0 or 1.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Read-only target inspection; writes stdout/stderr.
+ */
 __attribute__((noinline)) static int cmd_dry_run(const char *target, kira_sec_profile_t profile,
                        kira_net_profile_t net_profile,
                        const kira_rlimits_t *limits, bool as_json) {
@@ -6235,6 +7185,15 @@ typedef enum {
     KIRA_VERIFY_FAULT_SHORT_READ
 } kira_verify_fault_t;
 
+/*
+ * Parse a fault-injection mode CLI string into a kira_verify_fault_t enum.
+ *
+ * Contract:
+ *   requires:   s == NULL || NUL-terminated; out == NULL || writable.
+ *   ensures:    Returns 0 and sets *out on recognized fault name; else -1.
+ *   terminates: Always terminates in O(1) string comparisons.
+ *   effects:    Mutates *out on success.
+ */
 static int parse_verify_fault(const char *s, kira_verify_fault_t *out) {
     if (!s || !out) return -1;
     if (strcmp(s, "enomem") == 0) {
@@ -6256,6 +7215,15 @@ static int parse_verify_fault(const char *s, kira_verify_fault_t *out) {
     return -1;
 }
 
+/*
+ * Map a kira_verify_fault_t enum to its lowercase CLI flag string.
+ *
+ * Contract:
+ *   requires:   fault is a valid kira_verify_fault_t value.
+ *   ensures:    Returns static NUL-terminated CLI fault name.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *verify_fault_cli_name(kira_verify_fault_t fault) {
     switch (fault) {
         case KIRA_VERIFY_FAULT_ENOMEM:     return "enomem";
@@ -6266,6 +7234,15 @@ static const char *verify_fault_cli_name(kira_verify_fault_t fault) {
     }
 }
 
+/*
+ * Map a kira_verify_fault_t enum to its uppercase enum name string.
+ *
+ * Contract:
+ *   requires:   fault is a valid kira_verify_fault_t value.
+ *   ensures:    Returns static NUL-terminated uppercase enum name.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static const char *verify_fault_enum_name(kira_verify_fault_t fault) {
     switch (fault) {
         case KIRA_VERIFY_FAULT_ENOMEM:     return "ENOMEM";
@@ -6276,6 +7253,15 @@ static const char *verify_fault_enum_name(kira_verify_fault_t fault) {
     }
 }
 
+/*
+ * Map a kira_verify_fault_t enum to its corresponding POSIX errno value (or 0).
+ *
+ * Contract:
+ *   requires:   fault is a valid kira_verify_fault_t value.
+ *   ensures:    Returns ENOMEM, ENOSPC, EINTR, or 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static int verify_fault_errno_val(kira_verify_fault_t fault) {
     switch (fault) {
         case KIRA_VERIFY_FAULT_ENOMEM:     return ENOMEM;
@@ -6286,6 +7272,15 @@ static int verify_fault_errno_val(kira_verify_fault_t fault) {
     }
 }
 
+/*
+ * Compute a deterministic 64-bit FNV-1a/SplitMix verification hash for (seed, fault, nth).
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns deterministic 64-bit hash.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
 static uint64_t kira_verify_plan_hash(uint64_t seed,
                                       kira_verify_fault_t fault,
                                       uint32_t nth) {
@@ -6305,6 +7300,15 @@ static uint64_t kira_verify_plan_hash(uint64_t seed,
     return h;
 }
 
+/*
+ * Emit a deterministic fault-injection verification plan in text or JSON format.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Computes deterministic plan hash, prints report, and returns 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes to stdout.
+ */
 __attribute__((noinline)) static int cmd_verify(uint64_t seed, kira_verify_fault_t fault,
                       uint32_t nth, bool as_json) {
     const char *fault_cli = verify_fault_cli_name(fault);
@@ -6357,6 +7361,15 @@ __attribute__((noinline)) static int cmd_verify(uint64_t seed, kira_verify_fault
 }
 #endif
 
+/*
+ * Inspect a .kira bundle file or directory and emit metadata in text or JSON.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated.
+ *   ensures:    Validates bundle header/metadata, prints summary, and returns 0 on success or 1 on error.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Read-only file/stat I/O; writes stdout/stderr.
+ */
 __attribute__((noinline)) static int cmd_inspect_bundle(const char *path, bool as_json) {
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing file path for inspect-bundle\n");
@@ -6461,6 +7474,15 @@ extern int kira_shader_spirv_layer3_selftest(void);
 extern int kira_vkmem_selftest(void);
 extern int kira_dyld4_layer3_selftest(void);
 
+/*
+ * Run Layer-3 runtime self-tests (obj_table, proto_vm, abins, fault_bridge).
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all four Layer-3 runtime self-tests pass; else -1..-4.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Executes subsystem self-tests.
+ */
 __attribute__((noinline)) static int selftest_layer3_runtime_all(void) {
     if (kira_pe_selftest_layer3() != 0) return -1;
     if (kira_hive_v2_selftest() != 0) return -2;
@@ -6475,6 +7497,15 @@ __attribute__((noinline)) static int selftest_layer3_runtime_all(void) {
     return 0;
 }
 
+/*
+ * Run Layer-3 sandbox, io_uring netpipe, Waydroid ART, and CrOS MVM self-tests.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all four subsystem self-tests pass; else -1..-4.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Executes subsystem self-tests.
+ */
 __attribute__((noinline)) static int selftest_layer3_sandbox_uring_mvm(void) {
     if (kira_ll_hugepage_init_selftest() != KIRA_LL_OK) return -1;
     if (kira_unp_selftest() != KIRA_UNP_OK) return -2;
@@ -6496,6 +7527,15 @@ __attribute__((noinline)) static int selftest_layer3_sandbox_uring_mvm(void) {
     return 0;
 }
 
+/*
+ * Run self-tests for gaming renderer selection and gamemode PID CSV suspend/resume.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff renderer selection and PID suspend/resume checks pass; else <0.
+ *   terminates: Terminates after forked sleep child is reaped.
+ *   effects:    Forks, suspends, resumes, and kills a short-lived test child.
+ */
 __attribute__((noinline)) static int selftest_gamemode_renderer_and_suspend(void) {
     bool use_wined3d = false;
     bool dxvk_async = false;
@@ -6575,6 +7615,15 @@ __attribute__((noinline)) static int selftest_gamemode_renderer_and_suspend(void
     return 0;
 }
 
+/*
+ * Run UAD, screenshot, shader ICD, and ABI contract self-tests.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all four self-tests pass; else -1..-4.
+ *   terminates: Always terminates in bounded time.
+ *   effects:    Executes subsystem self-tests; writes stdout/stderr.
+ */
 __attribute__((noinline)) static int run_w32_selftest(void) {
     int uad_rc = kira_uad_w32_selftest();
     if (uad_rc != 0) {
@@ -6596,10 +7645,19 @@ __attribute__((noinline)) static int run_w32_selftest(void) {
         fprintf(stderr, "[kira-run] --w32-selftest FAIL (N102_abi_contract=%d)\n", abi_rc);
         return -4;
     }
-    printf("[kira-run] RFC-W32 selftest PASS (N94_cst_uad=ok, N98_kira_shot=ok, N100_cap_icd=ok, N102_abi_contract=ok)\n");
+    printf("[kira-run] UAD/shot/shader/ABI selftest PASS (uad=ok, shot=ok, shader_icd=ok, abi_contract=ok)\n");
     return 0;
 }
 
+/*
+ * Print kira-run CLI usage and subcommand summary to stream.
+ *
+ * Contract:
+ *   requires:   stream != NULL.
+ *   ensures:    Writes CLI help text to stream.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes to stream.
+ */
 static void print_usage(FILE *stream) {
     fprintf(stream,
             "Usage: kira-run <binary_path> | "
@@ -7402,7 +8460,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --compat-selftest FAIL (actmap=%d)\n", arc);
             return 1;
         }
-        printf("[kira-run] RFC-W26-T3 --compat-selftest PASS (N33=ok Q1_madv=ok Q7_adpf=ok N46_actmap=ok)\n");
+        printf("[kira-run] --compat-selftest PASS (capsule=ok madvise=ok adpf=ok actmap=ok)\n");
         return 0;
     }
 
@@ -7431,7 +8489,7 @@ int main(int argc, char **argv) {
             free(bad_pol_p); free(hpol_p); return 1;
         }
         free(bad_pol_p); free(hpol_p);
-        printf("[kira-run] RFC-W27-T3 --horizon-selftest PASS (horizon_dns=ok rebind_block=ok net_iso_policy=ok)\n");
+        printf("[kira-run] --horizon-selftest PASS (horizon_dns=ok rebind_block=ok net_iso_policy=ok)\n");
         return 0;
     }
 
@@ -7441,7 +8499,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --fhr-selftest FAIL (fhr=%d)\n", frc);
             return 1;
         }
-        printf("[kira-run] RFC-W27-T3 --fhr-selftest PASS (fhr_ring=ok focus_neutral=ok haptic_250hz=ok)\n");
+        printf("[kira-run] --fhr-selftest PASS (fhr_ring=ok focus_neutral=ok haptic_250hz=ok)\n");
         return 0;
     }
 
@@ -7466,7 +8524,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --w28-selftest FAIL (L4_mte=%d)\n", mte_rc);
             return 1;
         }
-        printf("[kira-run] RFC-W28-T3 --w28-selftest PASS (L5_waydroid=ok, L5_art_dm=ok, L6_pwa_fscrypt=ok, L4_mte=ok)\n");
+        printf("[kira-run] --w28-selftest PASS (waydroid=ok, art_dm=ok, pwa_fscrypt=ok, mte=ok)\n");
         return 0;
     }
 
@@ -7491,7 +8549,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --w29-selftest FAIL (gaming_cache=%d)\n", gm29_rc);
             return 1;
         }
-        printf("[kira-run] RFC-W29-T3 --w29-selftest PASS (M4_blastdoor_prot_exec=ok, M4_jetfuel_15m=ok, M5_binder_ctl_add=ok, gaming_cache=ok)\n");
+        printf("[kira-run] --w29-selftest PASS (blastdoor_prot_exec=ok, jetfuel_15m=ok, binder_ctl_add=ok, gaming_cache=ok)\n");
         return 0;
     }
 
@@ -7511,7 +8569,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --w30-selftest FAIL (P1_futex_waitv=%d)\n", gm30_rc);
             return 1;
         }
-        printf("[kira-run] RFC-W30-T3 --w30-selftest PASS (P5_media_picker=ok, P5_psi_readahead=ok, P1_futex_waitv=ok)\n");
+        printf("[kira-run] --w30-selftest PASS (media_picker=ok, psi_readahead=ok, futex_waitv=ok)\n");
         return 0;
     }
 
@@ -7544,7 +8602,7 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[kira-run] --w31-selftest FAIL (N84_langate=%d)\n", ll31_rc);
             return 1;
         }
-        printf("[kira-run] RFC-W31-T3 --w31-selftest PASS (Q4_lockdown_web=ok, Q5_binder_freeze=ok, N84_langate=ok)\n");
+        printf("[kira-run] --w31-selftest PASS (lockdown_web=ok, binder_freeze=ok, langate=ok)\n");
         return 0;
     }
 
@@ -7669,23 +8727,23 @@ int main(int argc, char **argv) {
                chk_rc == 0 ? "PASS" : "FAIL", chk_rc);
 
         int w11_rc = selftest_w11_hardening();
-        printf("[kira-run] Wave 11 hardening selftest (cap-drop + vm.max_map_count + symlink rejection): %s (rc=%d)\n",
+        printf("[kira-run] Hardening selftest (cap-drop + vm.max_map_count + symlink rejection): %s (rc=%d)\n",
                w11_rc == 0 ? "PASS" : "FAIL", w11_rc);
 
         int w12_rc = selftest_w12_integration();
-        printf("[kira-run] Wave 12 integration selftest (gamemode topo/apply + --require-landlock fail-closed + PWA): %s (rc=%d)\n",
+        printf("[kira-run] Integration selftest (gamemode topo/apply + --require-landlock fail-closed + PWA): %s (rc=%d)\n",
                w12_rc == 0 ? "PASS" : "FAIL", w12_rc);
 
         int w13_rc = selftest_w13_policy_honesty();
-        printf("[kira-run] Wave 13 policy honesty selftest (gaming network_cap + Landlock ABI < 4 fail-closed): %s (rc=%d)\n",
+        printf("[kira-run] Policy honesty selftest (gaming network_cap + Landlock ABI < 4 fail-closed): %s (rc=%d)\n",
                w13_rc == 0 ? "PASS" : "FAIL", w13_rc);
 
         int w21_rc = selftest_w21_worker_blastdoor();
-        printf("[kira-run] Wave 21 BlastDoor --worker selftest (backoff + sealed memfd + pidfd/listmount audit + MDWE/Landlock-v6/seccomp KILL): %s (rc=%d)\n",
+        printf("[kira-run] BlastDoor --worker selftest (backoff + sealed memfd + pidfd/listmount audit + MDWE/Landlock-v6/seccomp KILL): %s (rc=%d)\n",
                w21_rc == 0 ? "PASS" : "FAIL", w21_rc);
 
         int jr_rc = kira_jobring_selftest();
-        printf("[kira-run] N28 KiraJobRing selftest (64-slot pidfd/clone3 + epoll + pipe-lease lossless reap): %s (rc=%d)\n",
+        printf("[kira-run] KiraJobRing selftest (64-slot pidfd/clone3 + epoll + pipe-lease lossless reap): %s (rc=%d)\n",
                jr_rc == 0 ? "PASS" : "FAIL", jr_rc);
 
         struct sock_filter uring_bpf[32];
@@ -7693,7 +8751,7 @@ int main(int argc, char **argv) {
         int w27_uring_rc = (kira_seccomp_uring_policy_for_profile("strict") == KIRA_URING_POLICY_ENOSYS &&
                             kira_seccomp_uring_policy_for_profile("gaming") == KIRA_URING_POLICY_CVE_FILTER &&
                             uring_bpf_len > 0U) ? 0 : -1;
-        printf("[kira-run] RFC-W27-T3 io_uring policy & ENOSYS filter selftest (strict=ENOSYS gaming=CVE_FILTER bpf_insns=%zu): %s (rc=%d)\n",
+        printf("[kira-run] io_uring policy & ENOSYS filter selftest (strict=ENOSYS gaming=CVE_FILTER bpf_insns=%zu): %s (rc=%d)\n",
                uring_bpf_len, w27_uring_rc == 0 ? "PASS" : "FAIL", w27_uring_rc);
 
         int w28_wd_rc = kira_wd_w28_selftest();
@@ -7701,14 +8759,14 @@ int main(int argc, char **argv) {
         int w28_pwa_rc = kira_pwa_w28_selftest();
         int w28_mte_rc = kira_kabi_mte_selftest();
         int w28_rc = (w28_wd_rc == 0 && w28_art_rc == 0 && w28_pwa_rc == 0 && w28_mte_rc == 0) ? 0 : -1;
-        printf("[kira-run] RFC-W28-T3 selftest (L5_waydroid=%d L5_art_dm=%d L6_pwa_fscrypt=%d L4_mte=%d): %s (rc=%d)\n",
+        printf("[kira-run] Android/PWA/MTE selftest (waydroid=%d art_dm=%d pwa_fscrypt=%d mte=%d): %s (rc=%d)\n",
                w28_wd_rc, w28_art_rc, w28_pwa_rc, w28_mte_rc,
                w28_rc == 0 ? "PASS" : "FAIL", w28_rc);
 
         int w29_bd_rc = kira_blastdoor_prot_exec_w29_selftest();
         int w29_jf_rc = kira_jetfuel_w29_selftest();
         int w29_rc = (w29_bd_rc == 0 && w29_jf_rc == 0) ? 0 : -1;
-        printf("[kira-run] RFC-W29-T3 selftest (M4_blastdoor_prot_exec=%d M4_jetfuel_15m=%d): %s (rc=%d)\n",
+        printf("[kira-run] BlastDoor PROT_EXEC & jet-fuel selftest (blastdoor_prot_exec=%d jetfuel_15m=%d): %s (rc=%d)\n",
                w29_bd_rc, w29_jf_rc, w29_rc == 0 ? "PASS" : "FAIL", w29_rc);
 
         int w32_rc = run_w32_selftest();
@@ -7722,17 +8780,17 @@ int main(int argc, char **argv) {
         int w33_uikit_rc = kira_ios_uikit_bridge_selftest();
         int w33_rc = (w33_plist_rc == 0 && w33_bundle_rc == 0 && w33_darwin_rc == 0 &&
                       w33_metal_rc == 0 && w33_ipa_rc == 0 && w33_ios_sb_rc == 0 && w33_uikit_rc == 0) ? 0 : -1;
-        printf("[kira-run] RFC-W33-T3 Apple/Darwin/Metal-VK/iOS selftest (plist=%d bundle=%d darwin=%d metal_vk=%d ipa=%d ios_sb=%d uikit=%d): %s (rc=%d)\n",
+        printf("[kira-run] Apple/Darwin/Metal-VK/iOS selftest (plist=%d bundle=%d darwin=%d metal_vk=%d ipa=%d ios_sb=%d uikit=%d): %s (rc=%d)\n",
                w33_plist_rc, w33_bundle_rc, w33_darwin_rc, w33_metal_rc, w33_ipa_rc, w33_ios_sb_rc, w33_uikit_rc,
                w33_rc == 0 ? "PASS" : "FAIL", w33_rc);
         if (w33_rc != 0) return 1;
 
         int w39_t3_rc = kira_run_w39_selftest();
-        printf("[kira-run] RFC-W39-T3 Universal/Apple/Android16K selftest: %s (rc=%d)\n",
+        printf("[kira-run] Universal/Apple/Android16K selftest: %s (rc=%d)\n",
                w39_t3_rc == 0 ? "PASS" : "FAIL", w39_t3_rc);
         if (w39_t3_rc != 0) return 1;
         int w42_t3_rc = kira_run_w42_selftest();
-        printf("[kira-run] RFC-W42-T3 Universal/Apple-Dyld4/Android16K/MicroVM selftest: %s (rc=%d)\n",
+        printf("[kira-run] Universal/Apple-Dyld4/Android16K/MicroVM selftest: %s (rc=%d)\n",
                w42_t3_rc == 0 ? "PASS" : "FAIL", w42_t3_rc);
         if (w42_t3_rc != 0) return 1;
         int dyld_rc = kira_dyld_cache_selftest();
@@ -7751,7 +8809,7 @@ int main(int argc, char **argv) {
         int w47_gpu_rc = kira_w47_waydroid_gpufence_selftest();
         int w47_t3_rc = (w47_xpc_rc == 0 && w47_m4_rc == 0 && w47_ios_rc == 0 &&
                          w47_vpn_rc == 0 && w47_vfs_rc == 0 && w47_gpu_rc == 0) ? 0 : -1;
-        printf("[kira-run] RFC-W47-T3 Universal/Apple/Android/CrOS/VPN selftest (xpc=%d m4=%d ios=%d vpn=%d vfs=%d gpufence=%d): %s (rc=%d)\n",
+        printf("[kira-run] Universal/Apple/Android/CrOS/VPN selftest (xpc=%d m4=%d ios=%d vpn=%d vfs=%d gpufence=%d): %s (rc=%d)\n",
                w47_xpc_rc, w47_m4_rc, w47_ios_rc, w47_vpn_rc, w47_vfs_rc, w47_gpu_rc,
                w47_t3_rc == 0 ? "PASS" : "FAIL", w47_t3_rc);
         if (w47_t3_rc != 0) return 1;

@@ -274,17 +274,34 @@ static void test_adversarial_pipeline_validation(void) {
     write_le32_test(phdr + 12u, 0u);
     write_le64_test(phdr + 16u, cs);
 
+    /* Legacy V1 FNV-1a checksum must be rejected by HMAC-SHA256 verification */
     size_t loaded = 0u;
+    assert(kira_vkpipe_deserialize(&cache, crafted, total_sz, true, &loaded) ==
+           KIRA_VKPIPE_ERR_CHECKSUM);
+    assert(loaded == 0u);
+
+    /* Populate valid per-blob SHA-256 tags and HMAC-SHA256 -> duplicate keys still reject */
+    uint8_t blob_digest[32];
+    kira_vkpipe_blob_sha256(sample, sizeof(sample), blob_digest);
+    off = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
+    for (int r = 0; r < 2; ++r) {
+        memcpy(crafted + off + 16u, blob_digest, sizeof(uint64_t));
+        off += rec_sz;
+    }
+    uint8_t mac[32];
+    off = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
+    kira_vkpipe_compute_hmac256(crafted, KIRA_VKPIPE_HEADER_SIZE, crafted + off, 2u * rec_sz, mac);
+    memcpy(phdr + 16u, mac, sizeof(uint64_t));
+
     assert(kira_vkpipe_deserialize(&cache, crafted, total_sz, true, &loaded) ==
            KIRA_VKPIPE_ERR_CORRUPT_DATA);
     assert(loaded == 0u);
 
     /* Craft serialized payload with conflicting stage mask -> must reject */
-    off = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
     write_le64_test(crafted + off + rec_sz + 0u, 0xCAFEBABEULL); /* distinct key */
     write_le32_test(crafted + off + 8u, KIRA_VKPIPE_STAGE_COMPUTE | KIRA_VKPIPE_STAGE_VERTEX);
-    cs = kira_vkpipe_fnv1a64(crafted + off, 2u * rec_sz);
-    write_le64_test(phdr + 16u, cs);
+    kira_vkpipe_compute_hmac256(crafted, KIRA_VKPIPE_HEADER_SIZE, crafted + off, 2u * rec_sz, mac);
+    memcpy(phdr + 16u, mac, sizeof(uint64_t));
     assert(kira_vkpipe_deserialize(&cache, crafted, total_sz, true, &loaded) ==
            KIRA_VKPIPE_ERR_CORRUPT_DATA);
 
@@ -292,6 +309,35 @@ static void test_adversarial_pipeline_validation(void) {
     write_le32_test(phdr + 8u, UINT32_MAX);
     assert(kira_vkpipe_deserialize(&cache, crafted, total_sz, true, &loaded) ==
            KIRA_VKPIPE_ERR_TRUNCATED);
+
+    /* Valid V2 256-bit HMAC-SHA256 slab store roundtrip */
+    kira_vkpipe_slab_store_t v2_src, v2_dst;
+    assert(kira_vkpipe_slab_init(&v2_src, 0x10DEu, 0x2684u, GPU_UUID_A, 8u, 4096u) == KIRA_VKPIPE_OK);
+    assert(kira_vkpipe_slab_init(&v2_dst, 0x10DEu, 0x2684u, GPU_UUID_A, 8u, 4096u) == KIRA_VKPIPE_OK);
+    uint8_t k256[32];
+    kira_vkpipe_make_key256("v2_shader", 9u, KIRA_VKPIPE_STAGE_COMPUTE, 0x123456789ABCDEF0ULL, k256);
+    assert(kira_vkpipe_slab_put(&v2_src, k256, KIRA_VKPIPE_STAGE_COMPUTE, sample, sizeof(sample)) ==
+           KIRA_VKPIPE_OK);
+    size_t v2_needed = kira_vkpipe_slab_serialized_size(&v2_src);
+    uint8_t *v2_buf = (uint8_t *)malloc(v2_needed);
+    assert(v2_buf != NULL);
+    size_t v2_written = 0u;
+    assert(kira_vkpipe_slab_serialize(&v2_src, v2_buf, v2_needed, &v2_written) == KIRA_VKPIPE_OK);
+    assert(v2_written == v2_needed);
+    size_t v2_loaded = 0u;
+    assert(kira_vkpipe_slab_deserialize(&v2_dst, v2_buf, v2_written, true, &v2_loaded) ==
+           KIRA_VKPIPE_OK);
+    assert(v2_loaded == 1u);
+    uint8_t v2_out[16];
+    size_t v2_out_sz = 0u;
+    uint32_t v2_stage = 0u;
+    assert(kira_vkpipe_slab_get(&v2_dst, k256, v2_out, sizeof(v2_out), &v2_out_sz, &v2_stage) ==
+           KIRA_VKPIPE_OK);
+    assert(v2_out_sz == sizeof(sample) && v2_stage == KIRA_VKPIPE_STAGE_COMPUTE);
+    assert(memcmp(v2_out, sample, sizeof(sample)) == 0);
+    free(v2_buf);
+    kira_vkpipe_slab_destroy(&v2_dst);
+    kira_vkpipe_slab_destroy(&v2_src);
 
     free(crafted);
     kira_vkpipe_destroy(&cache);

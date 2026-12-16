@@ -525,84 +525,16 @@ uint32_t kira_obj_count_by_object(const kira_obj_table_t *tbl,
  * (0 B static .bss; no 4 MiB cap; <= 256 B stack manager; 0-float INT8 guard)
  * ============================================================================ */
 
-#define KIRA_L3_SLOTS_PER_SLAB   (KIRA_HUGEPAGE_SIZE / 64u) /* 32,768 slots / 2 MiB slab */
-#define KIRA_L3_MAX_DIR_SLABS    4096u                      /* 4096 * 32,768 = 134,217,728 handles */
-#define KIRA_L3_REF_DELETING     (1u << 31)
-#define KIRA_L3_REF_PROTECT      (1u << 30)
-#define KIRA_L3_REF_MASK         0x3FFFFFFFu
-#define KIRA_L3_FREE_NONE        UINT64_MAX
-#define KIRA_L3_CAP_MAX_RETRIES  5u
-#define KIRA_L3_DEFER_CAP        64u
-#define KIRA_L3_NS_BUCKETS       1024u
-#define KIRA_L3_NS_MAX_PROBE     8u
-#define KIRA_L3_NS_MAX_DEPTH     16u
-#define KIRA_L3_NS_MAX_SYMLINKS  8u
-
-typedef struct {
-    uint64_t           object_id;     /* 8 */
-    int64_t            native_id;     /* 16 */
-    uint64_t           cap_mac_tag;   /* 24 */
-    uint32_t           owner_uid;     /* 28 */
-    uint32_t           granted_mask;  /* 32 */
-    uint32_t           gen_id;        /* 36 */
-    _Atomic uint32_t   refcnt_state;  /* 40: [DELETING:1 | PROTECT_CLOSE:1 | refcnt:30] */
-    uint64_t           next_free;     /* 48: O(1) global free-list link */
-    int8_t             prio_guard;    /* 49: 0-float INT8 [0, 127] */
-    uint8_t            type;          /* 50 */
-    uint8_t            active;        /* 51 */
-    uint8_t            retry_lockout; /* 52: CapVault 5-retry lockout */
-    uint8_t            pad[12];       /* 64 */
-} kira_l3_obj_slot_t;
-
-_Static_assert(sizeof(kira_l3_obj_slot_t) == 64u,
-               "kira_l3_obj_slot_t must be exactly 64 B");
-_Static_assert(KIRA_L3_SLOTS_PER_SLAB == 32768u,
-               "2 MiB slab must hold exactly 32,768 64 B slots");
-
-typedef struct {
-    uint64_t ring[KIRA_L3_DEFER_CAP];
-    uint32_t head;
-    uint32_t tail;
-    uint32_t count;
-    uint32_t drained_total;
-} kira_l3_defer_q_t;
-
-typedef struct {
-    uint64_t name_hash;
-    uint64_t parent_hash;
-    uint64_t handle;
-    uint8_t  occupied;
-    uint8_t  is_symlink;
-    uint8_t  depth;
-    uint8_t  probe_dist;
-    uint8_t  pad[4];
-} kira_l3_ns_entry_t;
-
-_Static_assert(sizeof(kira_l3_ns_entry_t) == 32u,
-               "kira_l3_ns_entry_t must be 32 B");
-
-typedef struct {
-    kira_huge_buf_t    dir_buf;       /* Array of kira_huge_buf_t (each a 2 MiB HugePage slab) */
-    kira_huge_buf_t    ns_buf;        /* Optional 64 KiB mTHP / 2 MiB Robin-Hood namespace dir */
-    uint64_t           free_head;     /* O(1) free-list head */
-    uint64_t           cap_secret[2]; /* Keyed CapVault MAC secret */
-    uint64_t           active_count;
-    uint32_t           num_slabs;
-    uint32_t           max_slabs;
-    uint32_t           stale_uaf_blocked;
-    uint32_t           mac_failures;
-    uint32_t           escalations_denied;
-    uint32_t           ns_race_blocked;
-    kira_l3_defer_q_t  *defer_q;
-    kira_huge_buf_t    defer_buf;
-} kira_l3_obj_mgr_t;
-
-_Static_assert(sizeof(kira_l3_obj_mgr_t) <= 256u,
-               "kira_l3_obj_mgr_t must remain <= 256 B on stack");
+#define KIRA_L3_SLOT_IDX_MASK  ((uint64_t)0x7FFFu)
+#define KIRA_L3_SLAB_IDX_SHIFT 15u
+#define KIRA_L3_SLAB_IDX_MASK  ((uint64_t)0x1FFFu)
+#define KIRA_L3_TYPE_SHIFT     28u
+#define KIRA_L3_TYPE_MASK      ((uint64_t)0xFu)
+#define KIRA_L3_GEN_SHIFT      32u
 
 /*
  * Truss contract:
- *   requires:   mac_failures, stale_uaf_hits, escalation_hits, retry_lockout are unsigned counts.
+ *   requires:   true.
  *   ensures:    returns deterministic 0-float INT8 score in [0, 127]; saturates at 127.
  *   terminates: always (O(1), branch-free clamping).
  *   effects:    none (pure).
@@ -662,6 +594,68 @@ static bool kira_l3_cap_verify_ct(uint64_t a, uint64_t b) {
 }
 
 /*
+ * Truss contract (Layer-3 packed 64-bit capability handle):
+ *   requires:   global_idx < (uint64_t)KIRA_L3_MAX_DIR_SLABS * KIRA_L3_SLOTS_PER_SLAB,
+ *               is_valid_type(type), gen_id != 0u.
+ *   ensures:    returns non-zero packed [gen_id:32 | type:4 | slab_idx:13 | slot_idx:15] token,
+ *               or KIRA_HANDLE_INVALID on invalid arguments.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_handle_t l3_pack_handle(uint64_t global_idx,
+                                    kira_obj_type_t type,
+                                    uint32_t gen_id) {
+    uint64_t slab_idx = global_idx >> KIRA_L3_SLAB_IDX_SHIFT;
+    uint64_t slot_idx = global_idx & KIRA_L3_SLOT_IDX_MASK;
+    if (slab_idx >= KIRA_L3_MAX_DIR_SLABS || gen_id == 0u || !is_valid_type(type)) {
+        return KIRA_HANDLE_INVALID;
+    }
+    return ((uint64_t)gen_id << KIRA_L3_GEN_SHIFT) |
+           (((uint64_t)(uint32_t)type & KIRA_L3_TYPE_MASK) << KIRA_L3_TYPE_SHIFT) |
+           ((slab_idx & KIRA_L3_SLAB_IDX_MASK) << KIRA_L3_SLAB_IDX_SHIFT) |
+           slot_idx;
+}
+
+/*
+ * Truss contract (Layer-3 capability handle decode):
+ *   requires:   out_global_idx != NULL, out_type != NULL, out_gen != NULL.
+ *   ensures:    on KIRA_OBJ_OK, extracts valid global_idx, type, and non-zero gen_id;
+ *               on error, zeroes outputs.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_global_idx, *out_type, *out_gen.
+ */
+static kira_obj_err_t l3_unpack_handle(kira_handle_t handle,
+                                       uint64_t *out_global_idx,
+                                       kira_obj_type_t *out_type,
+                                       uint32_t *out_gen) {
+    if (out_global_idx != NULL) {
+        *out_global_idx = 0u;
+    }
+    if (out_type != NULL) {
+        *out_type = KIRA_OBJ_NONE;
+    }
+    if (out_gen != NULL) {
+        *out_gen = 0u;
+    }
+    if (out_global_idx == NULL || out_type == NULL || out_gen == NULL ||
+        handle == KIRA_HANDLE_INVALID) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint32_t gen      = (uint32_t)(handle >> KIRA_L3_GEN_SHIFT);
+    uint32_t raw_type = (uint32_t)((handle >> KIRA_L3_TYPE_SHIFT) & KIRA_L3_TYPE_MASK);
+    uint64_t slab_idx = (handle >> KIRA_L3_SLAB_IDX_SHIFT) & KIRA_L3_SLAB_IDX_MASK;
+    uint64_t slot_idx = handle & KIRA_L3_SLOT_IDX_MASK;
+    if (gen == 0u || !is_valid_type((kira_obj_type_t)raw_type) ||
+        slab_idx >= KIRA_L3_MAX_DIR_SLABS) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    *out_global_idx = (slab_idx << KIRA_L3_SLAB_IDX_SHIFT) | slot_idx;
+    *out_type       = (kira_obj_type_t)raw_type;
+    *out_gen        = gen;
+    return KIRA_OBJ_OK;
+}
+
+/*
  * Truss contract:
  *   requires:   mgr != NULL, global_idx < (uint64_t)mgr->num_slabs * KIRA_L3_SLOTS_PER_SLAB.
  *   ensures:    returns pointer to 64 B slot in the corresponding 2 MiB HugePage slab, or NULL.
@@ -672,8 +666,8 @@ static kira_l3_obj_slot_t *kira_l3_slot_ptr(const kira_l3_obj_mgr_t *mgr, uint64
     if (mgr == NULL || mgr->dir_buf.ptr == NULL) {
         return NULL;
     }
-    uint64_t slab_idx = global_idx / KIRA_L3_SLOTS_PER_SLAB;
-    uint64_t local_idx = global_idx % KIRA_L3_SLOTS_PER_SLAB;
+    uint64_t slab_idx = global_idx >> KIRA_L3_SLAB_IDX_SHIFT;
+    uint64_t local_idx = global_idx & KIRA_L3_SLOT_IDX_MASK;
     if (slab_idx >= mgr->num_slabs) {
         return NULL;
     }
@@ -686,6 +680,68 @@ static kira_l3_obj_slot_t *kira_l3_slot_ptr(const kira_l3_obj_mgr_t *mgr, uint64
 }
 
 /*
+ * Truss contract (Layer-3 handle resolution + CapVault MAC + lockout guard):
+ *   requires:   mgr != NULL, out_global_idx != NULL, out_slot != NULL.
+ *   ensures:    on KIRA_OBJ_OK, *out_slot is active, non-deleting, matches handle gen/type,
+ *               is below KIRA_L3_CAP_MAX_RETRIES, and passes constant-time CapVault MAC check.
+ *   terminates: always (O(1)).
+ *   effects:    updates telemetry counters and slot retry_lockout/prio_guard on mismatch.
+ */
+static kira_obj_err_t l3_resolve_and_verify(kira_l3_obj_mgr_t *mgr,
+                                            kira_handle_t handle,
+                                            uint64_t *out_global_idx,
+                                            kira_l3_obj_slot_t **out_slot) {
+    if (out_global_idx != NULL) {
+        *out_global_idx = 0u;
+    }
+    if (out_slot != NULL) {
+        *out_slot = NULL;
+    }
+    if (mgr == NULL || out_global_idx == NULL || out_slot == NULL) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint64_t gidx = 0u;
+    kira_obj_type_t htype = KIRA_OBJ_NONE;
+    uint32_t hgen = 0u;
+    kira_obj_err_t rc = l3_unpack_handle(handle, &gidx, &htype, &hgen);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    kira_l3_obj_slot_t *s = kira_l3_slot_ptr(mgr, gidx);
+    if (s == NULL) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint32_t cur_state = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
+    if (!s->active || s->gen_id != hgen || (uint32_t)s->type != (uint32_t)htype ||
+        s->object_id == 0u || (cur_state & KIRA_L3_REF_DELETING) != 0u) {
+        if (mgr->stale_uaf_blocked < UINT32_MAX) {
+            mgr->stale_uaf_blocked++;
+        }
+        return KIRA_OBJ_ERR_STALE_HANDLE;
+    }
+    if (s->retry_lockout >= KIRA_L3_CAP_MAX_RETRIES) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    uint64_t expect_mac = kira_l3_cap_sign(mgr->cap_secret, s);
+    if (!kira_l3_cap_verify_ct(expect_mac, s->cap_mac_tag)) {
+        if (s->retry_lockout < KIRA_L3_CAP_MAX_RETRIES) {
+            s->retry_lockout++;
+        }
+        if (mgr->mac_failures < UINT32_MAX) {
+            mgr->mac_failures++;
+        }
+        s->prio_guard = kira_l3_obj_score_guard_i8(mgr->mac_failures,
+                                                   mgr->stale_uaf_blocked,
+                                                   mgr->escalations_denied,
+                                                   s->retry_lockout);
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    *out_global_idx = gidx;
+    *out_slot = s;
+    return KIRA_OBJ_OK;
+}
+
+/*
  * Truss contract:
  *   requires:   mgr != NULL.
  *   ensures:    allocates one 2 MiB HugePage slab (32,768 x 64 B slots), validates via
@@ -693,7 +749,7 @@ static kira_l3_obj_slot_t *kira_l3_slot_ptr(const kira_l3_obj_mgr_t *mgr, uint64
  *   terminates: always (32,768 iterations).
  *   effects:    allocates 2 MiB HugePage mapping and updates mgr->num_slabs / free_head.
  */
-static kira_obj_err_t kira_l3_grow_slab(kira_l3_obj_mgr_t *mgr) {
+kira_obj_err_t kira_l3_grow_slab(kira_l3_obj_mgr_t *mgr) {
     if (mgr == NULL || mgr->dir_buf.ptr == NULL || mgr->num_slabs >= mgr->max_slabs) {
         return KIRA_OBJ_ERR_FULL;
     }
@@ -720,12 +776,12 @@ static kira_obj_err_t kira_l3_grow_slab(kira_l3_obj_mgr_t *mgr) {
 
 /*
  * Truss contract:
- *   requires:   mgr != NULL.
+ *   requires:   mgr == NULL or initialized kira_l3_obj_mgr_t.
  *   ensures:    releases all 2 MiB HugePage slabs, directory, namespace, and defer buffers.
  *   terminates: always (O(num_slabs)).
  *   effects:    unmaps/frees all arenas and zeroes *mgr.
  */
-static void kira_l3_obj_mgr_destroy(kira_l3_obj_mgr_t *mgr) {
+void kira_l3_obj_mgr_destroy(kira_l3_obj_mgr_t *mgr) {
     if (mgr == NULL) {
         return;
     }
@@ -749,9 +805,9 @@ static void kira_l3_obj_mgr_destroy(kira_l3_obj_mgr_t *mgr) {
  *   terminates: always (bounded by initial_slabs * 32,768).
  *   effects:    allocates HugePage arenas and writes *mgr.
  */
-static kira_obj_err_t kira_l3_obj_mgr_init(kira_l3_obj_mgr_t *mgr,
-                                           uint32_t initial_slabs,
-                                           uint32_t max_slabs) {
+kira_obj_err_t kira_l3_obj_mgr_init(kira_l3_obj_mgr_t *mgr,
+                                    uint32_t initial_slabs,
+                                    uint32_t max_slabs) {
     if (mgr == NULL || initial_slabs == 0u || max_slabs < initial_slabs ||
         max_slabs > KIRA_L3_MAX_DIR_SLABS) {
         return KIRA_OBJ_ERR_INVALID;
@@ -790,45 +846,23 @@ static kira_obj_err_t kira_l3_obj_mgr_init(kira_l3_obj_mgr_t *mgr,
 
 /*
  * Truss contract (NT5 0->1 atomic refcount CAS guard):
- *   requires:   mgr != NULL, global_idx < (uint64_t)mgr->num_slabs * KIRA_L3_SLOTS_PER_SLAB.
- *   ensures:    atomically increments refcnt iff active, non-deleting, gen_id matches, and
- *               prior refcnt > 0 (blocks 0->1 resurrection UAF); verifies CapVault MAC.
+ *   requires:   mgr != NULL; out_refcnt == NULL or writable.
+ *   ensures:    atomically increments refcnt iff active, non-deleting, gen_id & type match, CapVault MAC
+ *               verifies, and prior refcnt > 0 (blocks 0->1 resurrection UAF).
  *   terminates: always (bounded CAS loop).
- *   effects:    atomically updates slot refcnt_state and retry_lockout / mac_failures on mismatch.
+ *   effects:    atomically updates slot refcnt_state and telemetry counters; writes *out_refcnt if non-NULL.
  */
-static kira_obj_err_t kira_l3_retain_safe(kira_l3_obj_mgr_t *mgr,
-                                          uint64_t global_idx,
-                                          uint32_t expected_gen,
-                                          uint32_t *out_refcnt) {
+kira_obj_err_t kira_l3_retain_safe(kira_l3_obj_mgr_t *mgr,
+                                   kira_handle_t handle,
+                                   uint32_t *out_refcnt) {
     if (out_refcnt != NULL) {
         *out_refcnt = 0u;
     }
-    kira_l3_obj_slot_t *s = kira_l3_slot_ptr(mgr, global_idx);
-    if (s == NULL) {
-        return KIRA_OBJ_ERR_INVALID;
-    }
-    if (!s->active || s->gen_id != expected_gen) {
-        if (mgr->stale_uaf_blocked < UINT32_MAX) {
-            mgr->stale_uaf_blocked++;
-        }
-        return KIRA_OBJ_ERR_STALE_HANDLE;
-    }
-    if (s->retry_lockout >= KIRA_L3_CAP_MAX_RETRIES) {
-        return KIRA_OBJ_ERR_ACCESS_DENIED;
-    }
-    uint64_t expect_mac = kira_l3_cap_sign(mgr->cap_secret, s);
-    if (!kira_l3_cap_verify_ct(expect_mac, s->cap_mac_tag)) {
-        if (s->retry_lockout < KIRA_L3_CAP_MAX_RETRIES) {
-            s->retry_lockout++;
-        }
-        if (mgr->mac_failures < UINT32_MAX) {
-            mgr->mac_failures++;
-        }
-        s->prio_guard = kira_l3_obj_score_guard_i8(mgr->mac_failures,
-                                                   mgr->stale_uaf_blocked,
-                                                   mgr->escalations_denied,
-                                                   s->retry_lockout);
-        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
     }
 
     uint32_t cur = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
@@ -866,7 +900,7 @@ static kira_obj_err_t kira_l3_retain_safe(kira_l3_obj_mgr_t *mgr,
  *   terminates: always (bounded by KIRA_L3_DEFER_CAP).
  *   effects:    mutates slots, mgr->free_head, mgr->active_count, and mgr->defer_q.
  */
-static uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
+uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
     if (mgr == NULL || mgr->defer_q == NULL) {
         return 0u;
     }
@@ -894,28 +928,35 @@ static uint32_t kira_l3_defer_drain(kira_l3_obj_mgr_t *mgr) {
             drained++;
         }
     }
-    q->drained_total += drained;
+    if (UINT32_MAX - q->drained_total >= drained) {
+        q->drained_total += drained;
+    } else {
+        q->drained_total = UINT32_MAX;
+    }
     return drained;
 }
 
 /*
  * Truss contract:
- *   requires:   mgr != NULL, is_valid_type(type), object_id != 0, granted_mask != 0.
- *   ensures:    O(1) allocates from free_head (growing a new 2 MiB slab if empty), sets
- *               refcnt=1, signs CapVault MAC, and writes *out_global_idx and *out_gen.
+ *   requires:   mgr != NULL, out_handle != NULL, valid type, object_id != 0,
+ *               granted_mask != 0 and within KIRA_OBJ_RIGHT_ALL_VALID.
+ *   ensures:    O(1) allocates from free_head (growing a new 2 MiB slab if empty), sets refcnt = 1,
+ *               signs CapVault MAC, and writes packed 64-bit capability handle to *out_handle.
  *   terminates: always (O(1) steady-state; bounded slab init on growth).
- *   effects:    mutates mgr->free_head, slot metadata, and mgr->active_count.
+ *   effects:    mutates mgr->free_head, slot metadata, mgr->active_count, mgr->total_allocs, *out_handle.
  */
-static kira_obj_err_t kira_l3_obj_alloc(kira_l3_obj_mgr_t *mgr,
-                                        kira_obj_type_t type,
-                                        uint64_t object_id,
-                                        int64_t native_id,
-                                        uint32_t owner_uid,
-                                        uint32_t granted_mask,
-                                        uint64_t *out_global_idx,
-                                        uint32_t *out_gen) {
-    if (mgr == NULL || out_global_idx == NULL || out_gen == NULL ||
-        !is_valid_type(type) || object_id == 0u || granted_mask == 0u ||
+kira_obj_err_t kira_l3_obj_alloc(kira_l3_obj_mgr_t *mgr,
+                                 kira_obj_type_t type,
+                                 uint64_t object_id,
+                                 int64_t native_id,
+                                 uint32_t owner_uid,
+                                 uint32_t granted_mask,
+                                 kira_handle_t *out_handle) {
+    if (out_handle != NULL) {
+        *out_handle = KIRA_HANDLE_INVALID;
+    }
+    if (mgr == NULL || out_handle == NULL || !is_valid_type(type) ||
+        object_id == 0u || granted_mask == 0u ||
         (granted_mask & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
         return KIRA_OBJ_ERR_INVALID;
     }
@@ -934,9 +975,13 @@ static kira_obj_err_t kira_l3_obj_alloc(kira_l3_obj_mgr_t *mgr,
     if (s == NULL) {
         return KIRA_OBJ_ERR_FULL;
     }
+    uint32_t gen = next_gen_id(s->gen_id);
+    kira_handle_t packed = l3_pack_handle(gidx, type, gen);
+    if (packed == KIRA_HANDLE_INVALID) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
     mgr->free_head = s->next_free;
 
-    uint32_t gen = next_gen_id(s->gen_id);
     s->object_id     = object_id;
     s->native_id     = native_id;
     s->owner_uid     = owner_uid;
@@ -954,29 +999,103 @@ static kira_obj_err_t kira_l3_obj_alloc(kira_l3_obj_mgr_t *mgr,
     atomic_store_explicit(&s->refcnt_state, 1u, memory_order_release);
 
     mgr->active_count++;
-    *out_global_idx = gidx;
-    *out_gen = gen;
+    mgr->total_allocs++;
+    *out_handle = packed;
+    return KIRA_OBJ_OK;
+}
+
+/*
+ * Truss contract (Layer-3 capability access verification):
+ *   requires:   mgr != NULL, required_rights != 0, (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:    returns KIRA_OBJ_OK iff handle resolves to active non-deleting slot, passes CapVault MAC
+ *               (and 5-retry lockout), and granted_mask covers required_rights.
+ *   terminates: always (O(1)).
+ *   effects:    updates mac_failures/retry_lockout/prio_guard on MAC mismatch, stale_uaf_blocked on stale handle.
+ */
+kira_obj_err_t kira_l3_obj_check_access(kira_l3_obj_mgr_t *mgr,
+                                        kira_handle_t handle,
+                                        uint32_t required_rights) {
+    if (mgr == NULL || required_rights == 0u ||
+        (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    if ((s->granted_mask & required_rights) != required_rights) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    return KIRA_OBJ_OK;
+}
+
+/*
+ * Truss contract (Layer-3 capability metadata lookup):
+ *   requires:   mgr != NULL, out_info != NULL, (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:    on KIRA_OBJ_OK, *out_info holds validated slot metadata; on error, *out_info is zeroed.
+ *   terminates: always (O(1)).
+ *   effects:    writes *out_info; updates mac_failures/retry_lockout/stale_uaf_blocked on security mismatch.
+ */
+kira_obj_err_t kira_l3_obj_lookup(kira_l3_obj_mgr_t *mgr,
+                                  kira_handle_t handle,
+                                  uint32_t required_rights,
+                                  kira_obj_info_t *out_info) {
+    if (out_info != NULL) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
+    if (mgr == NULL || out_info == NULL ||
+        (required_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    if (required_rights != 0u && (s->granted_mask & required_rights) != required_rights) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    uint32_t cur = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
+    out_info->object_id    = s->object_id;
+    out_info->native_id    = s->native_id;
+    out_info->owner_uid    = s->owner_uid;
+    out_info->granted_mask = s->granted_mask;
+    out_info->gen_id       = s->gen_id;
+    out_info->refcount     = cur & KIRA_L3_REF_MASK;
+    out_info->type         = (kira_obj_type_t)s->type;
     return KIRA_OBJ_OK;
 }
 
 /*
  * Truss contract:
- *   requires:   mgr != NULL, global_idx valid, expected_gen != 0.
- *   ensures:    atomically decrements refcnt; on 0, sets DELETING bit and enqueues to defer_q
- *               (draining immediately if defer_q is full).
+ *   requires:   mgr != NULL; out_refcnt == NULL or writable.
+ *   ensures:    verifies handle + CapVault MAC and atomically decrements refcnt; on 0, sets DELETING bit
+ *               and enqueues to defer_q (draining immediately if defer_q is full).
  *   terminates: always (bounded CAS loop + O(1) enqueue).
- *   effects:    updates slot refcnt_state and defer_q.
+ *   effects:    updates slot refcnt_state, defer_q, and *out_refcnt if non-NULL.
  */
-static kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
-                                                uint64_t global_idx,
-                                                uint32_t expected_gen) {
-    kira_l3_obj_slot_t *s = kira_l3_slot_ptr(mgr, global_idx);
-    if (s == NULL || !s->active || s->gen_id != expected_gen) {
-        return KIRA_OBJ_ERR_STALE_HANDLE;
+kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
+                                         kira_handle_t handle,
+                                         uint32_t *out_refcnt) {
+    if (out_refcnt != NULL) {
+        *out_refcnt = 0u;
     }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+
     uint32_t cur = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
     for (;;) {
         if ((cur & KIRA_L3_REF_DELETING) != 0u) {
+            if (mgr->stale_uaf_blocked < UINT32_MAX) {
+                mgr->stale_uaf_blocked++;
+            }
             return KIRA_OBJ_ERR_STALE_HANDLE;
         }
         uint32_t cnt = cur & KIRA_L3_REF_MASK;
@@ -992,6 +1111,7 @@ static kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
         if (atomic_compare_exchange_weak_explicit(&s->refcnt_state, &cur, desired,
                                                   memory_order_acq_rel,
                                                   memory_order_acquire)) {
+            uint32_t rem = cnt - 1u;
             if (cnt == 1u) {
                 s->active = 0u;
                 kira_l3_defer_q_t *q = mgr->defer_q;
@@ -999,10 +1119,14 @@ static kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
                     if (q->count >= KIRA_L3_DEFER_CAP) {
                         (void)kira_l3_defer_drain(mgr);
                     }
-                    q->ring[q->tail] = global_idx;
+                    q->tail %= KIRA_L3_DEFER_CAP;
+                    q->ring[q->tail] = gidx;
                     q->tail = (q->tail + 1u) % KIRA_L3_DEFER_CAP;
                     q->count++;
                 }
+            }
+            if (out_refcnt != NULL) {
+                *out_refcnt = rem;
             }
             return KIRA_OBJ_OK;
         }
@@ -1010,20 +1134,155 @@ static kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
 }
 
 /*
+ * Truss contract:
+ *   requires:   mgr != NULL.
+ *   ensures:    requires KIRA_OBJ_RIGHT_CLOSE and valid CapVault MAC; releases 1 ref via kira_l3_obj_release_defer.
+ *   terminates: always (bounded CAS loop).
+ *   effects:    mutates slot refcnt_state/defer_q and telemetry counters.
+ */
+kira_obj_err_t kira_l3_obj_close(kira_l3_obj_mgr_t *mgr, kira_handle_t handle) {
+    kira_obj_err_t rc = kira_l3_obj_check_access(mgr, handle, KIRA_OBJ_RIGHT_CLOSE);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    return kira_l3_obj_release_defer(mgr, handle, NULL);
+}
+
+/*
+ * Truss contract:
+ *   requires:   mgr != NULL && out_new_handle != NULL.
+ *   ensures:    enforces KIRA_OBJ_RIGHT_DUP, CapVault MAC, and strict rights attenuation (no escalation);
+ *               allocates new Layer-3 capability handle on KIRA_OBJ_OK.
+ *   terminates: always (O(1) steady-state; bounded slab init on growth).
+ *   effects:    allocates slot, updates total_dups/escalations_denied, writes *out_new_handle.
+ */
+kira_obj_err_t kira_l3_obj_duplicate(kira_l3_obj_mgr_t *mgr,
+                                     kira_handle_t src_handle,
+                                     uint32_t desired_rights,
+                                     uint32_t dup_flags,
+                                     kira_handle_t *out_new_handle) {
+    if (out_new_handle != NULL) {
+        *out_new_handle = KIRA_HANDLE_INVALID;
+    }
+    if (mgr == NULL || out_new_handle == NULL ||
+        (dup_flags & ~KIRA_OBJ_DUP_VALID_FLAGS) != 0u ||
+        (desired_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *src = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, src_handle, &gidx, &src);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    if ((src->granted_mask & KIRA_OBJ_RIGHT_DUP) == 0u) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+
+    uint32_t effective_rights = desired_rights;
+    if ((dup_flags & KIRA_OBJ_DUP_SAME_ACCESS) != 0u && desired_rights == 0u) {
+        effective_rights = src->granted_mask;
+    }
+    if (effective_rights == 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    if ((effective_rights & ~src->granted_mask) != 0u) {
+        if (mgr->escalations_denied < UINT32_MAX) {
+            mgr->escalations_denied++;
+        }
+        return KIRA_OBJ_ERR_ESCALATION;
+    }
+
+    kira_obj_type_t src_type   = (kira_obj_type_t)src->type;
+    uint64_t        src_obj_id = src->object_id;
+    int64_t         src_nat_id = src->native_id;
+    uint32_t        src_uid    = src->owner_uid;
+
+    rc = kira_l3_obj_alloc(mgr, src_type, src_obj_id, src_nat_id, src_uid,
+                           effective_rights, out_new_handle);
+    if (rc == KIRA_OBJ_OK) {
+        mgr->total_dups++;
+    }
+    return rc;
+}
+
+/*
+ * Truss contract:
+ *   requires:   mgr != NULL, new_rights != 0, (new_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) == 0.
+ *   ensures:    verifies CapVault MAC, restricts slot granted_mask to subset new_rights, and re-signs MAC;
+ *               rejects escalation with KIRA_OBJ_ERR_ESCALATION.
+ *   terminates: always (O(1)).
+ *   effects:    mutates slot granted_mask/cap_mac_tag or escalations_denied.
+ */
+kira_obj_err_t kira_l3_obj_attenuate(kira_l3_obj_mgr_t *mgr,
+                                     kira_handle_t handle,
+                                     uint32_t new_rights) {
+    if (mgr == NULL || new_rights == 0u || (new_rights & ~KIRA_OBJ_RIGHT_ALL_VALID) != 0u) {
+        return KIRA_OBJ_ERR_INVALID;
+    }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    if ((new_rights & ~s->granted_mask) != 0u) {
+        if (mgr->escalations_denied < UINT32_MAX) {
+            mgr->escalations_denied++;
+        }
+        return KIRA_OBJ_ERR_ESCALATION;
+    }
+    s->granted_mask = new_rights;
+    s->cap_mac_tag  = kira_l3_cap_sign(mgr->cap_secret, s);
+    return KIRA_OBJ_OK;
+}
+
+/*
+ * Truss contract:
+ *   requires:   mgr != NULL.
+ *   ensures:    verifies CapVault MAC and atomically sets or clears KIRA_L3_REF_PROTECT on active handle.
+ *   terminates: always (bounded CAS loop).
+ *   effects:    mutates slot refcnt_state protect bit.
+ */
+kira_obj_err_t kira_l3_obj_protect_close(kira_l3_obj_mgr_t *mgr,
+                                         kira_handle_t handle,
+                                         bool protect) {
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    uint32_t cur = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
+    for (;;) {
+        if ((cur & KIRA_L3_REF_DELETING) != 0u) {
+            return KIRA_OBJ_ERR_STALE_HANDLE;
+        }
+        uint32_t desired = protect ? (cur | KIRA_L3_REF_PROTECT) : (cur & ~KIRA_L3_REF_PROTECT);
+        if (atomic_compare_exchange_weak_explicit(&s->refcnt_state, &cur, desired,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
+            return KIRA_OBJ_OK;
+        }
+    }
+}
+
+/*
  * Truss contract (bounded O(1) Robin-Hood namespace insert/lookup):
- *   requires:   mgr != NULL && mgr->ns_buf.ptr != NULL, depth < KIRA_L3_NS_MAX_DEPTH.
+ *   requires:   mgr != NULL && mgr->ns_buf.ptr != NULL, name_hash != 0, depth < KIRA_L3_NS_MAX_DEPTH.
  *   ensures:    inserts or looks up (parent_hash, name_hash) with MAX_PROBE = 8u,
  *               blocking symlink/depth race amplification.
  *   terminates: always (bounded by KIRA_L3_NS_MAX_PROBE).
  *   effects:    mutates mgr->ns_buf on insert; increments ns_race_blocked on symlink/depth limit.
  */
-static kira_obj_err_t kira_l3_ns_insert(kira_l3_obj_mgr_t *mgr,
-                                        uint64_t parent_hash,
-                                        uint64_t name_hash,
-                                        uint64_t handle,
-                                        uint8_t depth,
-                                        bool is_symlink) {
-    if (mgr == NULL || mgr->ns_buf.ptr == NULL || name_hash == 0u) {
+kira_obj_err_t kira_l3_ns_insert(kira_l3_obj_mgr_t *mgr,
+                                 uint64_t parent_hash,
+                                 uint64_t name_hash,
+                                 uint64_t handle,
+                                 uint8_t depth,
+                                 bool is_symlink) {
+    if (mgr == NULL || mgr->ns_buf.ptr == NULL || name_hash == 0u || handle == 0u) {
         return KIRA_OBJ_ERR_INVALID;
     }
     if (depth >= KIRA_L3_NS_MAX_DEPTH) {
@@ -1065,11 +1324,18 @@ static kira_obj_err_t kira_l3_ns_insert(kira_l3_obj_mgr_t *mgr,
     return KIRA_OBJ_ERR_FULL;
 }
 
-static kira_obj_err_t kira_l3_ns_lookup(kira_l3_obj_mgr_t *mgr,
-                                        uint64_t parent_hash,
-                                        uint64_t name_hash,
-                                        uint8_t symlink_hops,
-                                        uint64_t *out_handle) {
+/*
+ * Truss contract (bounded O(1) Robin-Hood namespace lookup):
+ *   requires:   mgr != NULL && mgr->ns_buf.ptr != NULL && out_handle != NULL.
+ *   ensures:    looks up (parent_hash, name_hash) with MAX_PROBE = 8u and symlink_hops < KIRA_L3_NS_MAX_SYMLINKS.
+ *   terminates: always (bounded by KIRA_L3_NS_MAX_PROBE).
+ *   effects:    writes *out_handle; increments ns_race_blocked on symlink limit.
+ */
+kira_obj_err_t kira_l3_ns_lookup(kira_l3_obj_mgr_t *mgr,
+                                 uint64_t parent_hash,
+                                 uint64_t name_hash,
+                                 uint8_t symlink_hops,
+                                 uint64_t *out_handle) {
     if (out_handle != NULL) {
         *out_handle = 0u;
     }
@@ -1100,9 +1366,9 @@ static kira_obj_err_t kira_l3_ns_lookup(kira_l3_obj_mgr_t *mgr,
 /*
  * Truss contract:
  *   requires:   true.
- *   ensures:    returns 0 iff legacy 128-slot checks AND Layer-3 2 MiB HugePage slab,
- *               0->1 CAS guard, CapVault MAC + lockout, deferred-delete, Robin-Hood NS,
- *               and 0-float INT8 prio_guard checks pass.
+ *   ensures:    returns 0 iff fixed-slot 128-entry checks AND Layer-3 2 MiB HugePage slab,
+ *               packed 64-bit capability handle, 0->1 CAS guard, CapVault MAC + lockout,
+ *               attenuation/duplication, deferred-delete, Robin-Hood NS, and 0-float INT8 guard pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    none outside stack frame and temporary HugePage arenas freed before return.
  */
@@ -1157,37 +1423,57 @@ int kira_obj_table_selftest(void) {
         return -11;
     }
 
-    /* Layer-3 2 MiB HugePage slab + 0->1 CAS + CapVault + Robin-Hood NS verification */
+    /* Layer-3 2 MiB HugePage slab + packed capability handle + 0->1 CAS + CapVault + NS */
     kira_l3_obj_mgr_t mgr;
     if (kira_l3_obj_mgr_init(&mgr, 1u, 16u) != KIRA_OBJ_OK) {
         return -12;
     }
-    uint64_t gidx = 0u;
-    uint32_t gen = 0u;
+    kira_handle_t l3_h = KIRA_HANDLE_INVALID;
     if (kira_l3_obj_alloc(&mgr, KIRA_OBJ_NT_HANDLE, 0x5001u, 11, 1000u,
-                          KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE,
-                          &gidx, &gen) != KIRA_OBJ_OK) {
+                          KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_DUP | KIRA_OBJ_RIGHT_CLOSE,
+                          &l3_h) != KIRA_OBJ_OK ||
+        l3_h == KIRA_HANDLE_INVALID) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -13;
     }
-    uint32_t rcnt = 0u;
-    if (kira_l3_retain_safe(&mgr, gidx, gen, &rcnt) != KIRA_OBJ_OK || rcnt != 2u) {
+    if (kira_l3_obj_check_access(&mgr, l3_h, KIRA_OBJ_RIGHT_READ) != KIRA_OBJ_OK ||
+        kira_l3_obj_check_access(&mgr, l3_h, KIRA_OBJ_RIGHT_WRITE) != KIRA_OBJ_ERR_ACCESS_DENIED) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -14;
     }
-    if (kira_l3_obj_release_defer(&mgr, gidx, gen) != KIRA_OBJ_OK ||
-        kira_l3_obj_release_defer(&mgr, gidx, gen) != KIRA_OBJ_OK) {
+    kira_handle_t l3_dup = KIRA_HANDLE_INVALID;
+    if (kira_l3_obj_duplicate(&mgr, l3_h, KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_WRITE,
+                              KIRA_OBJ_DUP_NONE, &l3_dup) != KIRA_OBJ_ERR_ESCALATION ||
+        kira_l3_obj_duplicate(&mgr, l3_h, KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_CLOSE,
+                              KIRA_OBJ_DUP_NONE, &l3_dup) != KIRA_OBJ_OK ||
+        kira_l3_obj_attenuate(&mgr, l3_dup, KIRA_OBJ_RIGHT_READ | KIRA_OBJ_RIGHT_WRITE) != KIRA_OBJ_ERR_ESCALATION ||
+        kira_l3_obj_attenuate(&mgr, l3_dup, KIRA_OBJ_RIGHT_CLOSE) != KIRA_OBJ_OK ||
+        kira_l3_obj_close(&mgr, l3_dup) != KIRA_OBJ_OK) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -15;
     }
-    /* NT5 0->1 CAS guard must block resurrection after final release */
-    if (kira_l3_retain_safe(&mgr, gidx, gen, &rcnt) != KIRA_OBJ_ERR_STALE_HANDLE) {
+
+    uint32_t rcnt = 0u;
+    if (kira_l3_retain_safe(&mgr, l3_h, &rcnt) != KIRA_OBJ_OK || rcnt != 2u) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -16;
     }
-    if (kira_l3_defer_drain(&mgr) != 1u || mgr.active_count != 0u) {
+    if (kira_l3_obj_protect_close(&mgr, l3_h, true) != KIRA_OBJ_OK ||
+        kira_l3_obj_release_defer(&mgr, l3_h, &rcnt) != KIRA_OBJ_OK || rcnt != 1u ||
+        kira_l3_obj_release_defer(&mgr, l3_h, &rcnt) != KIRA_OBJ_ERR_ACCESS_DENIED ||
+        kira_l3_obj_protect_close(&mgr, l3_h, false) != KIRA_OBJ_OK ||
+        kira_l3_obj_release_defer(&mgr, l3_h, &rcnt) != KIRA_OBJ_OK || rcnt != 0u) {
         kira_l3_obj_mgr_destroy(&mgr);
         return -17;
+    }
+    /* NT5 0->1 CAS guard must block resurrection after final release */
+    if (kira_l3_retain_safe(&mgr, l3_h, &rcnt) != KIRA_OBJ_ERR_STALE_HANDLE) {
+        kira_l3_obj_mgr_destroy(&mgr);
+        return -18;
+    }
+    if (kira_l3_defer_drain(&mgr) != 2u || mgr.active_count != 0u) {
+        kira_l3_obj_mgr_destroy(&mgr);
+        return -19;
     }
     /* Robin-Hood namespace directory + symlink depth guard */
     uint64_t found = 0u;
@@ -1196,14 +1482,14 @@ int kira_obj_table_selftest(void) {
         found != 0x42u ||
         kira_l3_ns_lookup(&mgr, 1u, 0xABCDu, KIRA_L3_NS_MAX_SYMLINKS, &found) != KIRA_OBJ_ERR_ACCESS_DENIED) {
         kira_l3_obj_mgr_destroy(&mgr);
-        return -18;
+        return -20;
     }
-    /* Verify scaling across > 2 MiB (2 slabs = 4 MiB = 65,536 slots, no 4 MiB cap) */
+    /* Verify scaling across > 4 MiB (3 slabs = 6 MiB = 98,304 slots, no 4 MiB cap) */
     if (kira_l3_grow_slab(&mgr) != KIRA_OBJ_OK ||
         kira_l3_grow_slab(&mgr) != KIRA_OBJ_OK ||
         mgr.num_slabs != 3u) {
         kira_l3_obj_mgr_destroy(&mgr);
-        return -19;
+        return -21;
     }
     kira_l3_obj_mgr_destroy(&mgr);
     return 0;

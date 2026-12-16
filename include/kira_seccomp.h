@@ -126,10 +126,12 @@ typedef struct {
 } kira_seccomp_arena_t;
 
 /*
- * 0-float INT8 LSM/syscall anomaly guard state for sequence detection.
+ * 0-float INT8 LSM/syscall anomaly guard state for sequence detection
+ * with 16-unit INT8 recurrent hidden state h[16].
  */
 typedef struct {
     int32_t  recent_nrs[KIRA_SECCOMP_SEQ_WINDOW];
+    int8_t   h[16];
     uint8_t  head;
     uint8_t  count;
     uint16_t phases;

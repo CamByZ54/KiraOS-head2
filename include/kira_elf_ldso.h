@@ -26,6 +26,11 @@ extern "C" {
 #define KIRA_LDSO_MAX_PATH_LEN        512U
 #define KIRA_LDSO_DEFAULT_SEARCH_PATH "/lib64:/usr/lib64"
 
+/* ELF dynamic tags for bitmap-packed relative relocations (DT_RELR) */
+#define KIRA_LDSO_DT_RELRSZ           35U
+#define KIRA_LDSO_DT_RELR             36U
+#define KIRA_LDSO_DT_RELRENT          37U
+
 /* Status / error codes */
 #define KIRA_LDSO_OK                   0
 #define KIRA_LDSO_ERR_ARGS            -1
@@ -263,6 +268,55 @@ int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
                                   int caller_dso_idx,
                                   const char *sym_name,
                                   kira_ldso_sym_result_t *out_res);
+
+/* Callback invoked for each decoded DT_RELR relative relocation offset. */
+typedef int (*kira_ldso_relr_emit_fn)(uint64_t reloc_offset, void *ctx);
+
+/*
+ * Validate DT_RELR / DT_RELRSZ / DT_RELRENT dynamic table metadata.
+ * Returns KIRA_LDSO_OK if empty (relrsz == 0) or well-formed (relrent is 4 or 8,
+ * relr_vaddr != 0, and relrsz is an exact multiple of relrent).
+ */
+int kira_ldso_validate_relr_dynamic(uint64_t dt_relr,
+                                    uint64_t dt_relrsz,
+                                    uint64_t dt_relrent);
+
+/*
+ * Decode an ELF DT_RELR bitmap-packed relative relocation table and invoke
+ * `emit(offset, emit_ctx)` for each decoded relocation offset.
+ * Enforces overflow-safe 64-bit cursor arithmetic and optional image_size bounds.
+ */
+int kira_ldso_decode_relr(const void *relr_table,
+                          size_t relrsz,
+                          size_t relrent,
+                          uint64_t image_size,
+                          kira_ldso_relr_emit_fn emit,
+                          void *emit_ctx,
+                          size_t *out_count);
+
+/*
+ * Decode an ELF DT_RELR table into a caller-supplied offset array.
+ * Returns KIRA_LDSO_ERR_OVERFLOW if the decoded count exceeds max_out.
+ */
+int kira_ldso_decode_relr_offsets(const void *relr_table,
+                                  size_t relrsz,
+                                  size_t relrent,
+                                  uint64_t image_size,
+                                  uint64_t *out_offsets,
+                                  size_t max_out,
+                                  size_t *out_count);
+
+/*
+ * Apply DT_RELR relative relocations to a writable ELF image buffer by adding
+ * `load_bias` to each decoded 32-bit or 64-bit slot in [0, image_size).
+ */
+int kira_ldso_apply_relr(uint8_t *image_buf,
+                         size_t image_size,
+                         uint64_t load_bias,
+                         const void *relr_table,
+                         size_t relrsz,
+                         size_t relrent,
+                         size_t *out_applied);
 
 /* Human-readable string for a KIRA_LDSO_* status code. */
 const char *kira_ldso_strerror(int err);

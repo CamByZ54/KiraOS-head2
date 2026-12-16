@@ -219,15 +219,17 @@ static void test_rejection_cases(void) {
 static void test_dos_and_string_boundary_hardening(void) {
     kira_spv_module_t mod;
 
-    /* 1. Reject bound == 0 and absurd bound (> 4M) */
+    /* 1. Reject bound == 0; accept full uint32_t bound up to UINT32_MAX (no 4 MiB cap) */
     uint32_t zero_bound[5] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, 0u, 0u };
     assert(kira_spv_parse_words(zero_bound, 5u, &mod) == KIRA_SPV_ERR_BAD_ID);
 
-    uint32_t huge_bound[5] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, KIRA_SPV_MAX_BOUND + 1u, 0u };
-    assert(kira_spv_parse_words(huge_bound, 5u, &mod) == KIRA_SPV_ERR_BAD_ID);
+    uint32_t large_bound[5] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, (4u * 1024u * 1024u) + 1u, 0u };
+    assert(kira_spv_parse_words(large_bound, 5u, &mod) == KIRA_SPV_OK);
+    assert(mod.header.bound == (4u * 1024u * 1024u) + 1u);
 
-    uint32_t max_u32_bound[5] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, 0xFFFFFFFFu, 0u };
-    assert(kira_spv_parse_words(max_u32_bound, 5u, &mod) == KIRA_SPV_ERR_BAD_ID);
+    uint32_t max_u32_bound[5] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, KIRA_SPV_MAX_BOUND, 0u };
+    assert(kira_spv_parse_words(max_u32_bound, 5u, &mod) == KIRA_SPV_OK);
+    assert(mod.header.bound == UINT32_MAX);
 
     /* 2. Mid-stream word_count == 0 (infinite-loop DoS after valid instruction) */
     uint32_t mid_zero_wc[8] = {

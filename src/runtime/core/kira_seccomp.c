@@ -412,13 +412,6 @@ const char *kira_seccomp_syscall_name_x86_64(int32_t nr) {
 /*
  * Contract:
  *   requires:   true
- *   ensures:    returns valid SECCOMP_RET_* encoding; defaults to SECCOMP_RET_KILL_PROCESS on invalid kind
- *   terminates: always (O(1))
- *   effects:    none (pure)
- */
-/*
- * Contract:
- *   requires:   true
  *   ensures:    returns true iff arch is a supported Linux AUDIT_ARCH_* identifier
  *   terminates: always (O(1))
  *   effects:    none (pure)
@@ -438,6 +431,13 @@ bool kira_seccomp_arch_is_valid(uint32_t arch) {
     }
 }
 
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns valid SECCOMP_RET_* encoding; defaults to SECCOMP_RET_KILL_PROCESS on invalid kind
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
 uint32_t kira_seccomp_action_to_ret(kira_seccomp_action_t action) {
     switch (action.kind) {
         case KIRA_SECCOMP_ACT_KILL:
@@ -655,12 +655,15 @@ static bool parse_action_token(const char *tok, kira_seccomp_action_t *out) {
 /*
  * Contract:
  *   requires:   tok == NULL or NUL-terminated; nr_out == NULL or writable int32_t
- *   ensures:    on true, *nr_out >= 0 holds parsed numeric or x86_64 named syscall number
+ *   ensures:    on true, *nr_out >= 0 holds parsed numeric syscall (any valid arch) or
+ *               x86_64 named syscall iff arch == AUDIT_ARCH_X86_64; fails closed (false)
+ *               for symbolic names on non-x86_64 or invalid architectures
  *   terminates: always (O(strlen(tok)) + table lookup)
  *   effects:    writes *nr_out on true
  */
-static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
-    if (tok == NULL || tok[0] == '\0' || nr_out == NULL) {
+static bool parse_syscall_token(uint32_t arch, const char *tok, int32_t *nr_out) {
+    if (tok == NULL || tok[0] == '\0' || nr_out == NULL ||
+        !kira_seccomp_arch_is_valid(arch)) {
         return false;
     }
     if (isdigit((unsigned char)tok[0])) {
@@ -670,6 +673,9 @@ static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
         }
         *nr_out = (int32_t)val;
         return true;
+    }
+    if (arch != (uint32_t)AUDIT_ARCH_X86_64) {
+        return false;
     }
     int32_t nr = kira_seccomp_syscall_nr_x86_64(tok);
     if (nr < 0) {
@@ -682,26 +688,30 @@ static bool parse_syscall_token(const char *tok, int32_t *nr_out) {
 /*
  * Contract:
  *   requires:   line_start readable for line_len bytes; all output pointers non-NULL
- *   ensures:    parses one policy line into directive/rule outputs or returns KIRA_SECCOMP_ERR_PARSE
+ *   ensures:    parses one policy line into directive/rule outputs or returns KIRA_SECCOMP_ERR_PARSE;
+ *               sets *is_arch_out iff line is an 'arch' directive
  *   terminates: always (O(line_len))
- *   effects:    writes *has_tokens, *is_rule_out, and corresponding directive/rule outputs
+ *   effects:    writes *has_tokens, *is_arch_out, *is_rule_out, and corresponding directive/rule outputs
  */
 static int parse_policy_line(const char *line_start,
                              size_t line_len,
                              bool *has_tokens,
+                             bool *is_arch_out,
                              uint32_t *arch_io,
                              kira_seccomp_action_t *default_io,
                              kira_seccomp_action_t *arch_act_io,
                              bool *is_rule_out,
                              int32_t *nr_out,
                              kira_seccomp_action_t *rule_act_out) {
-    if (has_tokens == NULL || arch_io == NULL || default_io == NULL ||
-        arch_act_io == NULL || is_rule_out == NULL || nr_out == NULL ||
-        rule_act_out == NULL || (line_len > 0U && line_start == NULL)) {
+    if (has_tokens == NULL || is_arch_out == NULL || arch_io == NULL ||
+        default_io == NULL || arch_act_io == NULL || is_rule_out == NULL ||
+        nr_out == NULL || rule_act_out == NULL ||
+        (line_len > 0U && line_start == NULL)) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
     char buf[256];
     *has_tokens = false;
+    *is_arch_out = false;
     *is_rule_out = false;
     if (line_len >= sizeof(buf)) {
         return KIRA_SECCOMP_ERR_PARSE;
@@ -745,6 +755,7 @@ static int parse_policy_line(const char *line_start,
     *has_tokens = true;
 
     if (ascii_ieq(toks[0], "arch")) {
+        *is_arch_out = true;
         if (ascii_ieq(toks[1], "x86_64") || ascii_ieq(toks[1], "AUDIT_ARCH_X86_64")) {
             *arch_io = (uint32_t)AUDIT_ARCH_X86_64;
         } else if (ascii_ieq(toks[1], "aarch64") || ascii_ieq(toks[1], "arm64") ||
@@ -752,6 +763,12 @@ static int parse_policy_line(const char *line_start,
             *arch_io = (uint32_t)AUDIT_ARCH_AARCH64;
         } else if (ascii_ieq(toks[1], "i386") || ascii_ieq(toks[1], "AUDIT_ARCH_I386")) {
             *arch_io = (uint32_t)AUDIT_ARCH_I386;
+        } else if (ascii_ieq(toks[1], "arm") || ascii_ieq(toks[1], "AUDIT_ARCH_ARM")) {
+            *arch_io = (uint32_t)AUDIT_ARCH_ARM;
+#ifdef AUDIT_ARCH_RISCV64
+        } else if (ascii_ieq(toks[1], "riscv64") || ascii_ieq(toks[1], "AUDIT_ARCH_RISCV64")) {
+            *arch_io = (uint32_t)AUDIT_ARCH_RISCV64;
+#endif
         } else {
             uint32_t custom_arch = 0U;
             if (!parse_u32_token(toks[1], &custom_arch) ||
@@ -770,7 +787,7 @@ static int parse_policy_line(const char *line_start,
         }
     } else {
         if (!parse_action_token(toks[0], rule_act_out) ||
-            !parse_syscall_token(toks[1], nr_out)) {
+            !parse_syscall_token(*arch_io, toks[1], nr_out)) {
             return KIRA_SECCOMP_ERR_PARSE;
         }
         *is_rule_out = true;
@@ -813,10 +830,11 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
         }
 
         bool has_tokens = false;
+        bool is_arch = false;
         bool is_rule = false;
         int32_t nr = -1;
         kira_seccomp_action_t rule_act = KIRA_SECCOMP_KILL();
-        int rc = parse_policy_line(line_start, line_len, &has_tokens,
+        int rc = parse_policy_line(line_start, line_len, &has_tokens, &is_arch,
                                    &parsed_arch, &parsed_default, &parsed_arch_act,
                                    &is_rule, &nr, &rule_act);
         if (rc != KIRA_SECCOMP_OK) {
@@ -824,6 +842,12 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
                 *err_line_out = line_no;
             }
             return rc;
+        }
+        if (is_arch && rule_count > 0U) {
+            if (err_line_out != NULL) {
+                *err_line_out = line_no;
+            }
+            return KIRA_SECCOMP_ERR_PARSE;
         }
         if (has_tokens && is_rule) {
             if (nr < 0) {
@@ -858,7 +882,9 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
     policy->arch_mismatch_action = parsed_arch_act;
 
     p = text;
+    line_no = 0U;
     while (*p != '\0') {
+        line_no++;
         const char *line_start = p;
         while (*p != '\0' && *p != '\n') {
             p++;
@@ -869,15 +895,22 @@ int kira_seccomp_policy_parse(kira_seccomp_policy_t *policy,
         }
 
         bool has_tokens = false;
+        bool is_arch = false;
         bool is_rule = false;
         int32_t nr = -1;
         kira_seccomp_action_t rule_act = KIRA_SECCOMP_KILL();
         uint32_t dummy_arch = parsed_arch;
         kira_seccomp_action_t dummy_def = parsed_default;
         kira_seccomp_action_t dummy_aa = parsed_arch_act;
-        (void)parse_policy_line(line_start, line_len, &has_tokens,
-                                &dummy_arch, &dummy_def, &dummy_aa,
-                                &is_rule, &nr, &rule_act);
+        int rc = parse_policy_line(line_start, line_len, &has_tokens, &is_arch,
+                                   &dummy_arch, &dummy_def, &dummy_aa,
+                                   &is_rule, &nr, &rule_act);
+        if (rc != KIRA_SECCOMP_OK) {
+            if (err_line_out != NULL) {
+                *err_line_out = line_no;
+            }
+            return rc;
+        }
         if (has_tokens && is_rule) {
             kira_seccomp_rule_t *r = &policy->rules[policy->rule_count++];
             r->syscall_nr = nr;
@@ -2160,6 +2193,38 @@ static int8_t clamp_score_i8(int32_t score) {
 /*
  * Contract:
  *   requires:   true
+ *   ensures:    returns value clamped to signed INT8 range [-128, 127]
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static int8_t clamp_i8_signed(int32_t v) {
+    if (v < -128) {
+        return -128;
+    }
+    if (v > 127) {
+        return 127;
+    }
+    return (int8_t)v;
+}
+
+/*
+ * Contract:
+ *   requires:   true
+ *   ensures:    returns number of set bits in v in [0, 16]
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static uint32_t popcount_u16(uint16_t v) {
+    uint32_t x = (uint32_t)v;
+    x = x - ((x >> 1U) & 0x5555U);
+    x = (x & 0x3333U) + ((x >> 2U) & 0x3333U);
+    x = (x + (x >> 4U)) & 0x0F0FU;
+    return (x + (x >> 8U)) & 0x1FU;
+}
+
+/*
+ * Contract:
+ *   requires:   true
  *   ensures:    returns bitmask of KIRA_PHASE_* flags corresponding to normalized syscall nr & args
  *   terminates: always (O(1))
  *   effects:    none (pure)
@@ -2328,8 +2393,76 @@ int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
 
 /*
  * Contract:
+ *   requires:   h != NULL (16-element int8_t array); data != NULL
+ *   ensures:    updates h[0..15] in place via 0-float INT8 leaky recurrence and returns bounded readout in [0, 32]
+ *   terminates: always (16-element fixed loop)
+ *   effects:    writes h[0..15]; 0-float, 0 static .bss
+ */
+static int32_t anomaly_guard_recurrent_step(int8_t h[16],
+                                            const struct seccomp_data *data,
+                                            int32_t nr,
+                                            uint16_t cur_phase,
+                                            uint16_t prev_phases,
+                                            int32_t base_score,
+                                            size_t window_count) {
+    static const int8_t k_rec_w[16] = {
+        12, 16, 14, 14, 16, 14, 14, 16,
+        12, 14, 16, 14, 12,  4, 16,  4
+    };
+    static const int8_t k_out_w[16] = {
+        16, 16, 12, 12, 12, 12, 12, 12,
+        10, 12, 12, 12, 10,  0,  8,  0
+    };
+
+    int8_t x[16];
+    x[0]  = clamp_score_i8(base_score);
+    x[1]  = (data->arch != (uint32_t)AUDIT_ARCH_X86_64 ||
+             data->nr < 0 ||
+             ((uint32_t)data->nr & (uint32_t)__X32_SYSCALL_BIT) != 0U) ? 64 : 0;
+    x[2]  = ((cur_phase & KIRA_PHASE_PTRACE) != 0U)   ? 64 : 0;
+    x[3]  = ((cur_phase & KIRA_PHASE_BPF) != 0U)      ? 64 : 0;
+    x[4]  = ((cur_phase & KIRA_PHASE_KEXEC) != 0U)    ? 64 : 0;
+    x[5]  = ((cur_phase & KIRA_PHASE_UFFD) != 0U)     ? 64 : 0;
+    x[6]  = ((cur_phase & KIRA_PHASE_IOURING) != 0U)  ? 64 : 0;
+    x[7]  = ((cur_phase & KIRA_PHASE_MOUNT) != 0U)    ? 64 : 0;
+    x[8]  = ((cur_phase & KIRA_PHASE_MEM_EXEC) != 0U) ? 64 : 0;
+    x[9]  = ((cur_phase & KIRA_PHASE_USERNS) != 0U)   ? 64 : 0;
+    x[10] = ((nr == 9 || nr == 10) && (data->args[2] & 0x6ULL) == 0x6ULL) ? 64 : 0;
+    x[11] = ((nr == 56 || nr == 435) && (data->args[0] & KIRA_CLONE_NEWUSER) != 0ULL) ? 64 : 0;
+    x[12] = (nr == 28 && kira_seccomp_eval_madvise_arg(data->args[2]) != SECCOMP_RET_ALLOW) ? 64 : 0;
+    x[13] = (int8_t)((nr >= 0) ? ((nr & 0x3F) * 2) : 64);
+    x[14] = clamp_score_i8((int32_t)popcount_u16(prev_phases) * 16);
+    x[15] = clamp_score_i8((int32_t)window_count * 12);
+
+    int8_t h_next[16];
+    for (size_t j = 0U; j < 16U; ++j) {
+        int32_t prev_h = (int32_t)h[j];
+        int32_t neighbor_h = (int32_t)h[(j + 15U) & 15U];
+        int32_t acc = (3 * prev_h) / 4 + (int32_t)x[j] / 2 +
+                      (neighbor_h * (int32_t)k_rec_w[j]) / 64;
+        h_next[j] = clamp_i8_signed(acc);
+    }
+
+    int32_t sum = 0;
+    for (size_t j = 0U; j < 16U; ++j) {
+        h[j] = h_next[j];
+        sum += (int32_t)h_next[j] * (int32_t)k_out_w[j];
+    }
+
+    int32_t boost = sum / 256;
+    if (boost < 0) {
+        return 0;
+    }
+    if (boost > 32) {
+        return 32;
+    }
+    return boost;
+}
+
+/*
+ * Contract:
  *   requires:   guard == NULL or points to writable kira_seccomp_anomaly_guard_t
- *   ensures:    zeroes all fields of *guard when non-NULL
+ *   ensures:    zeroes all fields of *guard (including recent_nrs, h[16], phases, peak_score) when non-NULL
  *   terminates: always (O(1))
  *   effects:    writes *guard if non-NULL
  */
@@ -2343,10 +2476,11 @@ void kira_seccomp_anomaly_guard_init(kira_seccomp_anomaly_guard_t *guard) {
 /*
  * Contract:
  *   requires:   guard and data are NULL or valid pointers
- *   ensures:    returns bounded INT8 risk score in [0, 127] (127 on NULL);
- *               escalates score on ptrace, bpf, kexec, userfaultfd, io_uring, mount/pivot_root sequences
- *   terminates: always (bounded by KIRA_SECCOMP_SEQ_WINDOW)
- *   effects:    updates *guard ring buffer, phase flags, and peak_score
+ *   ensures:    returns bounded INT8 risk score in [0, 127] (127 on NULL/fail-closed);
+ *               updates 16-unit INT8 recurrent state h[16] and escalates score on ptrace,
+ *               bpf, kexec, userfaultfd, io_uring, mount/pivot_root, and userns sequences
+ *   terminates: always (bounded by KIRA_SECCOMP_SEQ_WINDOW + 16 recurrent units)
+ *   effects:    updates *guard ring buffer, h[16], phase flags, and peak_score (0-float, 0 static .bss)
  */
 int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
                                        const struct seccomp_data *data) {
@@ -2354,7 +2488,8 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
         return 127;
     }
 
-    int32_t score = (int32_t)kira_seccomp_syscall_anomaly_score_i8(data);
+    const int32_t base_score = (int32_t)kira_seccomp_syscall_anomaly_score_i8(data);
+    int32_t score = base_score;
     const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
     const uint16_t cur_phase = classify_syscall_phase(nr, data);
     const uint16_t prev_phases = guard->phases;
@@ -2421,6 +2556,10 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
         ((cur_phase & (KIRA_PHASE_MOUNT | KIRA_PHASE_BPF | KIRA_PHASE_PTRACE)) != 0U)) {
         score += 45;
     }
+
+    /* Advance 0-float INT8 recurrent state h[16] and add bounded readout */
+    score += anomaly_guard_recurrent_step(guard->h, data, nr, cur_phase,
+                                          prev_phases, base_score, n);
 
     guard->recent_nrs[guard->head % KIRA_SECCOMP_SEQ_WINDOW] = nr;
     guard->head = (uint8_t)((guard->head + 1U) % KIRA_SECCOMP_SEQ_WINDOW);
@@ -2598,6 +2737,30 @@ int kira_seccomp_selftest(void) {
         kira_seccomp_arena_free(&arena);
         return KIRA_SECCOMP_ERR_EVAL;
     }
+    /* Verify non-x86_64 policy fails closed on symbolic x86_64 syscall names,
+     * succeeds on numeric syscalls, and rejects arch directive after rules */
+    size_t err_line = 0U;
+    if (kira_seccomp_arena_parse_and_compile(&arena,
+                                             "arch aarch64\nallow read\n",
+                                             &err_line) != KIRA_SECCOMP_ERR_PARSE ||
+        err_line != 2U) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_PARSE;
+    }
+    if (kira_seccomp_arena_parse_and_compile(&arena,
+                                             "allow read\narch aarch64\n",
+                                             &err_line) != KIRA_SECCOMP_ERR_PARSE ||
+        err_line != 2U) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_PARSE;
+    }
+    if (kira_seccomp_arena_parse_and_compile(&arena,
+                                             "arch aarch64\ndefault KILL\nallow 63\n",
+                                             &err_line) != KIRA_SECCOMP_OK ||
+        arena.policy->arch != (uint32_t)AUDIT_ARCH_AARCH64) {
+        kira_seccomp_arena_free(&arena);
+        return KIRA_SECCOMP_ERR_PARSE;
+    }
     kira_seccomp_arena_free(&arena);
 
     /* Verify > 4 MiB arena (6 MiB) has no 4 MiB cap */
@@ -2647,14 +2810,21 @@ int kira_seccomp_selftest(void) {
         return KIRA_SECCOMP_ERR_EVAL;
     }
 
-    /* Sequence 1: mount -> pivot_root */
+    /* Verify benign read keeps recurrent state clean and scores 0 */
     kira_seccomp_anomaly_guard_t guard;
+    kira_seccomp_anomaly_guard_init(&guard);
+    sd.nr = 0; /* read */
+    if (kira_seccomp_anomaly_guard_step(&guard, &sd) != 0) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Sequence 1: mount -> pivot_root (also verifies non-zero h[16] recurrent state) */
     kira_seccomp_anomaly_guard_init(&guard);
     sd.nr = 165; /* mount */
     int8_t s_mount = kira_seccomp_anomaly_guard_step(&guard, &sd);
     sd.nr = 155; /* pivot_root */
     int8_t s_pivot = kira_seccomp_anomaly_guard_step(&guard, &sd);
-    if (s_mount < 40 || s_pivot < 80) {
+    if (s_mount < 40 || s_pivot < 80 || guard.h[0] <= 0 || guard.h[7] <= 0) {
         return KIRA_SECCOMP_ERR_EVAL;
     }
 

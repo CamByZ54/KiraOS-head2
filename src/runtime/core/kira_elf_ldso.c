@@ -16,6 +16,15 @@
  * Shared-Library Search Path, SONAME DAG & Symbol Interposition Resolver.
  */
 
+/*
+ * Check whether c is an ASCII identifier character [A-Za-z0-9_].
+ *
+ * Contract:
+ *   requires:   Any char value c.
+ *   ensures:    Returns true iff c is in [A-Za-z0-9_].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static bool kira_ldso_is_ident_char(char c) {
     return (c >= 'A' && c <= 'Z') ||
            (c >= 'a' && c <= 'z') ||
@@ -23,8 +32,17 @@ static bool kira_ldso_is_ident_char(char c) {
            (c == '_');
 }
 
+/*
+ * Check whether s[pos..len-1] begins with a $ORIGIN or ${ORIGIN} token.
+ *
+ * Contract:
+ *   requires:   s != NULL or pos >= len; s[0..len-1] readable when pos < len.
+ *   ensures:    Returns true iff a complete $ORIGIN or ${ORIGIN} token starts at pos.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static bool kira_ldso_is_origin_token_at(const char *s, size_t len, size_t pos) {
-    if (pos >= len || s[pos] != '$') {
+    if (s == NULL || pos >= len || s[pos] != '$') {
         return false;
     }
     if (len - pos >= 9U && memcmp(&s[pos], "${ORIGIN}", 9U) == 0) {
@@ -36,7 +54,19 @@ static bool kira_ldso_is_origin_token_at(const char *s, size_t len, size_t pos) 
     return false;
 }
 
+/*
+ * Check whether any position in seg[0..seg_len-1] contains a $ORIGIN/${ORIGIN} token.
+ *
+ * Contract:
+ *   requires:   seg == NULL || seg[0..seg_len-1] is readable.
+ *   ensures:    Returns true iff at least one $ORIGIN/${ORIGIN} token appears in seg.
+ *   terminates: Always terminates in O(seg_len) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static bool kira_ldso_segment_has_origin(const char *seg, size_t seg_len) {
+    if (seg == NULL) {
+        return false;
+    }
     for (size_t i = 0; i < seg_len; i++) {
         if (kira_ldso_is_origin_token_at(seg, seg_len, i)) {
             return true;
@@ -45,10 +75,19 @@ static bool kira_ldso_segment_has_origin(const char *seg, size_t seg_len) {
     return false;
 }
 
+/*
+ * Scan a colon-separated path list and record empty, relative, and $ORIGIN hazards.
+ *
+ * Contract:
+ *   requires:   out is non-NULL and writable; path_list == NULL || NUL-terminated.
+ *   ensures:    Updates hazard flags in *out for every colon-delimited segment.
+ *   terminates: Always terminates in O(strlen(path_list)) time.
+ *   effects:    Mutates only *out.
+ */
 static void kira_ldso_audit_path_list(const char *path_list,
                                       bool is_secure,
                                       kira_ldso_runpath_audit_t *out) {
-    if (!path_list) {
+    if (!path_list || !out) {
         return;
     }
 
@@ -147,6 +186,15 @@ int kira_ldso_audit_runpath(const char *dt_runpath,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Copy NUL-terminated string src into dst[0..dst_cap-1] with bounds check.
+ *
+ * Contract:
+ *   requires:   dst/src == NULL || valid buffers of dst_cap / NUL-terminated.
+ *   ensures:    Copies src including NUL on KIRA_LDSO_OK; returns ERR_ARGS or ERR_OVERFLOW otherwise.
+ *   terminates: Always terminates in O(strlen(src)) time.
+ *   effects:    Mutates only dst[0..dst_cap-1].
+ */
 static int kira_ldso_copy_str(char *dst, size_t dst_cap, const char *src) {
     if (!dst || !src || dst_cap == 0) {
         return KIRA_LDSO_ERR_ARGS;
@@ -159,6 +207,15 @@ static int kira_ldso_copy_str(char *dst, size_t dst_cap, const char *src) {
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Join directory `dir` and filename `name` with a single '/' into out_buf[0..out_cap-1].
+ *
+ * Contract:
+ *   requires:   dir/name == NULL || NUL-terminated; out_buf == NULL || writable for out_cap.
+ *   ensures:    Writes joined NUL-terminated path on KIRA_LDSO_OK; returns ERR_ARGS or ERR_OVERFLOW otherwise.
+ *   terminates: Always terminates in O(strlen(dir) + strlen(name)) time.
+ *   effects:    Mutates only out_buf[0..out_cap-1].
+ */
 static int kira_ldso_join_path(const char *dir,
                                const char *name,
                                char *out_buf,
@@ -296,6 +353,16 @@ int kira_ldso_expand_origin(const char *pattern,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Parse colon-delimited directory list and append non-empty entries to out_list.
+ *
+ * Contract:
+ *   requires:   out_list writable; colon_list/origin_dir == NULL || NUL-terminated.
+ *   ensures:    Expands $ORIGIN when expand_origin && origin_dir != NULL; enforces
+ *               KIRA_LDSO_MAX_SEARCH_DIRS and KIRA_LDSO_MAX_PATH_LEN bounds.
+ *   terminates: Always terminates in O(strlen(colon_list)) time.
+ *   effects:    Mutates only *out_list.
+ */
 static int kira_ldso_append_colon_paths(const char *colon_list,
                                         const char *origin_dir,
                                         bool expand_origin,
@@ -408,8 +475,10 @@ int kira_ldso_build_search_paths(const char *dt_runpath,
  *
  * Contract:
  *   requires:   soname/out_res/probe valid; string args == NULL || NUL-terminated.
- *   ensures:    Rejects '..' traversal segments in direct paths; returns KIRA_LDSO_OK
- *               with *out_res populated on first match, else KIRA_LDSO_ERR_*.
+ *   ensures:    Rejects '..' traversal segments in direct paths and rejects
+ *               $ORIGIN/${ORIGIN} with NULL/relative origin_dir under AT_SECURE;
+ *               returns KIRA_LDSO_OK with *out_res populated on first match,
+ *               else KIRA_LDSO_ERR_*.
  *   terminates: Always terminates in O(KIRA_LDSO_MAX_SEARCH_DIRS) probe calls.
  *   effects:    Invokes probe() callback and mutates *out_res.
  */
@@ -432,6 +501,8 @@ int kira_ldso_resolve_soname(const char *soname,
         return KIRA_LDSO_ERR_ARGS;
     }
 
+    bool origin_dir_abs = (origin_dir != NULL && origin_dir[0] == '/');
+
     /* If soname contains '/', probe directly (expanding $ORIGIN when permitted) */
     if (strchr(soname, '/') != NULL) {
         const char *sp = soname;
@@ -443,9 +514,13 @@ int kira_ldso_resolve_soname(const char *soname,
                 return KIRA_LDSO_ERR_ARGS;
             }
         }
+        if (is_secure && !origin_dir_abs &&
+            kira_ldso_segment_has_origin(soname, strlen(soname))) {
+            return KIRA_LDSO_ERR_ARGS;
+        }
         char direct[KIRA_LDSO_MAX_PATH_LEN];
         int rc;
-        bool allow_origin = !is_secure || (origin_dir != NULL && origin_dir[0] == '/');
+        bool allow_origin = !is_secure || origin_dir_abs;
         if (allow_origin && origin_dir != NULL) {
             rc = kira_ldso_expand_origin(soname, origin_dir, direct, sizeof(direct));
         } else {
@@ -478,7 +553,7 @@ int kira_ldso_resolve_soname(const char *soname,
     }
 
     /* Stream-probe search tiers directly (~1.1 KiB stack vs 33.6 KiB search_list_t) */
-    bool expand_origin = !is_secure || (origin_dir != NULL && origin_dir[0] == '/');
+    bool expand_origin = !is_secure || origin_dir_abs;
     const char *tier_lists[3] = {
         dt_runpath,
         is_secure ? NULL : ld_library_path,
@@ -506,6 +581,11 @@ int kira_ldso_resolve_soname(const char *soname,
                 }
                 if (seg_len >= KIRA_LDSO_MAX_PATH_LEN) {
                     return KIRA_LDSO_ERR_OVERFLOW;
+                }
+                if (tier_srcs[t] == KIRA_LDSO_SRC_RUNPATH &&
+                    is_secure && !origin_dir_abs &&
+                    kira_ldso_segment_has_origin(p, seg_len)) {
+                    return KIRA_LDSO_ERR_ARGS;
                 }
                 char raw_seg[KIRA_LDSO_MAX_PATH_LEN];
                 char expanded_dir[KIRA_LDSO_MAX_PATH_LEN];
@@ -739,6 +819,15 @@ typedef struct {
     int8_t   slots[KIRA_LDSO_HASH_CAP];
 } kira_ldso_dso_map_t;
 
+/*
+ * Compute 32-bit FNV-1a hash of a NUL-terminated SONAME string.
+ *
+ * Contract:
+ *   requires:   s != NULL and NUL-terminated.
+ *   ensures:    Returns deterministic 32-bit FNV-1a hash of s.
+ *   terminates: Always terminates in O(strlen(s)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static uint32_t kira_ldso_soname_hash(const char *s) {
     uint32_t h = 2166136261u;
     for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
@@ -748,6 +837,15 @@ static uint32_t kira_ldso_soname_hash(const char *s) {
     return h;
 }
 
+/*
+ * Populate a stack-local open-addressing SONAME -> DSO index hash map.
+ *
+ * Contract:
+ *   requires:   graph readable (dso_count <= KIRA_LDSO_MAX_DSOS); map writable.
+ *   ensures:    Maps each DSO soname in graph->dsos[0..count-1] to its index.
+ *   terminates: Always terminates in O(KIRA_LDSO_MAX_DSOS^2) worst-case time.
+ *   effects:    Mutates only *map.
+ */
 static void kira_ldso_dso_map_build(const kira_ldso_graph_t *graph,
                                     kira_ldso_dso_map_t *map) {
     memset(map->slots, -1, sizeof(map->slots));
@@ -766,6 +864,15 @@ static void kira_ldso_dso_map_build(const kira_ldso_graph_t *graph,
     }
 }
 
+/*
+ * Look up a SONAME in the prebuilt DSO hash map.
+ *
+ * Contract:
+ *   requires:   graph and map readable; soname == NULL || NUL-terminated.
+ *   ensures:    Returns DSO index in [0..KIRA_LDSO_MAX_DSOS-1] on match, else -1.
+ *   terminates: Always terminates in <= KIRA_LDSO_HASH_CAP probes.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static int kira_ldso_dso_map_find(const kira_ldso_graph_t *graph,
                                   const kira_ldso_dso_map_t *map,
                                   const char *soname) {
@@ -788,6 +895,17 @@ static int kira_ldso_dso_map_find(const kira_ldso_graph_t *graph,
     return -1;
 }
 
+/*
+ * Recursive 3-color DFS helper to detect directed cycles from node u.
+ *
+ * Contract:
+ *   requires:   graph and dso_map valid; 0 <= u < graph->dso_count <= KIRA_LDSO_MAX_DSOS;
+ *               color, stack, stack_len valid for KIRA_LDSO_MAX_DSOS entries.
+ *   ensures:    Returns true iff a cycle is reachable from u, optionally copying
+ *               cycle node indices into out_cycle_nodes[0..max_cycle_nodes-1].
+ *   terminates: Always terminates (each node enters GRAY at most once, depth <= V).
+ *   effects:    Mutates color, stack, *stack_len, and optional out_cycle_nodes and *out_cycle_len.
+ */
 static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
                                      const kira_ldso_dso_map_t *dso_map,
                                      int u,
@@ -886,6 +1004,16 @@ bool kira_ldso_graph_detect_cycle(const kira_ldso_graph_t *graph,
     return false;
 }
 
+/*
+ * Breadth-first traversal from start_idx appending unvisited DSOs to out_order.
+ *
+ * Contract:
+ *   requires:   graph and dso_map valid; 0 <= start_idx < graph->dso_count <= KIRA_LDSO_MAX_DSOS;
+ *               visited and out_order have capacity >= graph->dso_count; out_count writable.
+ *   ensures:    Marks all reachable DSOs in visited and appends them to out_order.
+ *   terminates: Always terminates in O(V + E) time (V <= KIRA_LDSO_MAX_DSOS).
+ *   effects:    Mutates visited, out_order, and *out_count.
+ */
 static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
                                const kira_ldso_dso_map_t *dso_map,
                                int start_idx,
@@ -959,6 +1087,17 @@ int kira_ldso_graph_compute_bfs_order(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Recursive post-order DFS producing topological DT_INIT_ARRAY order from u.
+ *
+ * Contract:
+ *   requires:   graph and dso_map valid; 0 <= u < graph->dso_count <= KIRA_LDSO_MAX_DSOS;
+ *               color, out_order, and out_count valid for graph->dso_count entries.
+ *   ensures:    Returns ERR_MISSING_DEP or ERR_CYCLE on invalid DAG; otherwise appends
+ *               u after all its dependencies.
+ *   terminates: Always terminates (each node enters GRAY at most once, depth <= V).
+ *   effects:    Mutates color, out_order, and *out_count.
+ */
 static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
                                    const kira_ldso_dso_map_t *dso_map,
                                    int u,
@@ -1072,6 +1211,15 @@ int kira_ldso_graph_compute_fini_order(const kira_ldso_graph_t *graph,
     return KIRA_LDSO_OK;
 }
 
+/*
+ * Populate a kira_ldso_sym_result_t from a matched DSO symbol entry.
+ *
+ * Contract:
+ *   requires:   dso, sym, and out_res are non-NULL and valid.
+ *   ensures:    Zeroes and populates *out_res with resolved_addr = base_addr + sym->value.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only *out_res.
+ */
 static void kira_ldso_fill_sym_result(const kira_ldso_dso_t *dso,
                                       const kira_ldso_symbol_t *sym,
                                       int dso_idx,
@@ -1088,6 +1236,16 @@ static void kira_ldso_fill_sym_result(const kira_ldso_dso_t *dso,
     out_res->bind = sym->bind;
 }
 
+/*
+ * Search BFS ranks [start_rank..bfs_count-1] for sym_name (strong beats weak).
+ *
+ * Contract:
+ *   requires:   graph, bfs_order[0..bfs_count-1], sym_name, and out_res are valid.
+ *   ensures:    Populates *out_res with first strong match or first weak match if no
+ *               strong match exists; otherwise returns KIRA_LDSO_ERR_NOT_FOUND.
+ *   terminates: Always terminates in O(bfs_count * KIRA_LDSO_MAX_SYMBOLS) time.
+ *   effects:    Mutates only *out_res on KIRA_LDSO_OK.
+ */
 static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
                                               const int *bfs_order,
                                               size_t bfs_count,
@@ -1228,6 +1386,373 @@ int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
 
     return kira_ldso_resolve_symbol_from_rank(graph, bfs_order, bfs_count,
                                               caller_rank + 1U, sym_name, out_res);
+}
+
+/*
+ * Read a 32-bit unsigned little-endian integer (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..3] is readable.
+ *   ensures:    Returns decoded little-endian uint32_t without aliasing UB.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint32_t kira_ldso_relr_rd32_le(const uint8_t *p) {
+    return ((uint32_t)p[0])       |
+           ((uint32_t)p[1] << 8)  |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+/*
+ * Read a 64-bit unsigned little-endian integer (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..7] is readable.
+ *   ensures:    Returns decoded little-endian uint64_t without aliasing UB.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static inline uint64_t kira_ldso_relr_rd64_le(const uint8_t *p) {
+    return ((uint64_t)p[0])       |
+           ((uint64_t)p[1] << 8)  |
+           ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) |
+           ((uint64_t)p[4] << 32) |
+           ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) |
+           ((uint64_t)p[7] << 56);
+}
+
+/*
+ * Write a 32-bit unsigned little-endian integer (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..3] is writable.
+ *   ensures:    Encodes v in little-endian order at p[0..3].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only p[0..3].
+ */
+static inline void kira_ldso_relr_wr32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/*
+ * Write a 64-bit unsigned little-endian integer (unaligned-safe).
+ *
+ * Contract:
+ *   requires:   p[0..7] is writable.
+ *   ensures:    Encodes v in little-endian order at p[0..7].
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates only p[0..7].
+ */
+static inline void kira_ldso_relr_wr64_le(uint8_t *p, uint64_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+    p[4] = (uint8_t)((v >> 32) & 0xFFu);
+    p[5] = (uint8_t)((v >> 40) & 0xFFu);
+    p[6] = (uint8_t)((v >> 48) & 0xFFu);
+    p[7] = (uint8_t)((v >> 56) & 0xFFu);
+}
+
+/*
+ * Overflow-safe bounds check for a relocation slot [offset, offset + width).
+ *
+ * Contract:
+ *   requires:   Any uint64_t offset, size_t width, and uint64_t image_size.
+ *   ensures:    Returns true iff offset <= image_size and width <= image_size - offset.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+static inline bool kira_ldso_relr_in_bounds(uint64_t offset,
+                                            size_t width,
+                                            uint64_t image_size) {
+    if (offset > image_size) {
+        return false;
+    }
+    if ((uint64_t)width > (image_size - offset)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Validate DT_RELR / DT_RELRSZ / DT_RELRENT dynamic table metadata.
+ *
+ * Contract:
+ *   requires:   Any uint64_t values for dt_relr, dt_relrsz, dt_relrent.
+ *   ensures:    Returns KIRA_LDSO_OK iff dt_relrsz == 0, or dt_relr != 0 with
+ *               dt_relrent in {4, 8} and dt_relrsz % dt_relrent == 0; else ERR_ARGS.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
+int kira_ldso_validate_relr_dynamic(uint64_t dt_relr,
+                                    uint64_t dt_relrsz,
+                                    uint64_t dt_relrent) {
+    if (dt_relrsz == 0ULL) {
+        if (dt_relr != 0ULL && dt_relrent != 0ULL &&
+            dt_relrent != 4ULL && dt_relrent != 8ULL) {
+            return KIRA_LDSO_ERR_ARGS;
+        }
+        return KIRA_LDSO_OK;
+    }
+    if (dt_relr == 0ULL) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (dt_relrent != 4ULL && dt_relrent != 8ULL) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if ((dt_relrsz % dt_relrent) != 0ULL) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    return KIRA_LDSO_OK;
+}
+
+/*
+ * Decode an ELF DT_RELR bitmap-packed relative relocation table.
+ *
+ * Contract:
+ *   requires:   relrsz == 0 || (relr_table readable for relrsz bytes and relrent in {4, 8});
+ *               out_count == NULL || writable.
+ *   ensures:    Decodes even base entries and odd 31/63-bit bitmap entries in order,
+ *               rejecting orphan bitmaps, 64-bit cursor wraparound, and out-of-bounds
+ *               offsets when image_size > 0; sets *out_count when non-NULL.
+ *   terminates: Always terminates in O((relrsz / relrent) * 64) time.
+ *   effects:    Invokes emit() callback and mutates optional *out_count.
+ */
+int kira_ldso_decode_relr(const void *relr_table,
+                          size_t relrsz,
+                          size_t relrent,
+                          uint64_t image_size,
+                          kira_ldso_relr_emit_fn emit,
+                          void *emit_ctx,
+                          size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (relrsz == 0U) {
+        if (relrent != 0U && relrent != 4U && relrent != 8U) {
+            return KIRA_LDSO_ERR_ARGS;
+        }
+        return KIRA_LDSO_OK;
+    }
+    if (relr_table == NULL || (relrent != 4U && relrent != 8U) || (relrsz % relrent) != 0U) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    const uint8_t *bytes = (const uint8_t *)relr_table;
+    size_t entry_count = relrsz / relrent;
+    size_t bitmap_bits = (relrent * 8U) - 1U;
+    uint64_t stride = (uint64_t)bitmap_bits * (uint64_t)relrent;
+
+    bool has_where = false;
+    bool where_overflow = false;
+    uint64_t where = 0ULL;
+    size_t total = 0U;
+
+    for (size_t idx = 0U; idx < entry_count; idx++) {
+        uint64_t entry = (relrent == 8U)
+                         ? kira_ldso_relr_rd64_le(bytes + (idx * 8U))
+                         : (uint64_t)kira_ldso_relr_rd32_le(bytes + (idx * 4U));
+
+        if ((entry & 1ULL) == 0ULL) {
+            if (image_size > 0ULL && !kira_ldso_relr_in_bounds(entry, relrent, image_size)) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+            if (emit != NULL) {
+                int rc = emit(entry, emit_ctx);
+                if (rc != KIRA_LDSO_OK) {
+                    return rc;
+                }
+            }
+            if (total == SIZE_MAX) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+            total++;
+
+            if (entry > (UINT64_MAX - (uint64_t)relrent)) {
+                has_where = true;
+                where_overflow = true;
+            } else {
+                where = entry + (uint64_t)relrent;
+                has_where = true;
+                where_overflow = false;
+            }
+        } else {
+            if (!has_where) {
+                return KIRA_LDSO_ERR_ARGS;
+            }
+            if (where_overflow) {
+                return KIRA_LDSO_ERR_OVERFLOW;
+            }
+
+            uint64_t bitmap = entry >> 1U;
+            for (size_t bit = 0U; bit < bitmap_bits && bitmap != 0ULL; bit++) {
+                if ((bitmap & 1ULL) != 0ULL) {
+                    uint64_t delta = (uint64_t)bit * (uint64_t)relrent;
+                    if (where > (UINT64_MAX - delta)) {
+                        return KIRA_LDSO_ERR_OVERFLOW;
+                    }
+                    uint64_t reloc_off = where + delta;
+                    if (image_size > 0ULL &&
+                        !kira_ldso_relr_in_bounds(reloc_off, relrent, image_size)) {
+                        return KIRA_LDSO_ERR_OVERFLOW;
+                    }
+                    if (emit != NULL) {
+                        int rc = emit(reloc_off, emit_ctx);
+                        if (rc != KIRA_LDSO_OK) {
+                            return rc;
+                        }
+                    }
+                    if (total == SIZE_MAX) {
+                        return KIRA_LDSO_ERR_OVERFLOW;
+                    }
+                    total++;
+                }
+                bitmap >>= 1U;
+            }
+
+            if (where > (UINT64_MAX - stride)) {
+                where_overflow = true;
+            } else {
+                where += stride;
+            }
+        }
+    }
+
+    if (out_count != NULL) {
+        *out_count = total;
+    }
+    return KIRA_LDSO_OK;
+}
+
+typedef struct {
+    uint64_t *out_offsets;
+    size_t    max_out;
+    size_t    count;
+} kira_ldso_relr_buf_ctx_t;
+
+/*
+ * Internal callback storing a decoded DT_RELR offset into a caller array.
+ *
+ * Contract:
+ *   requires:   ctx points to valid kira_ldso_relr_buf_ctx_t.
+ *   ensures:    Appends reloc_offset if count < max_out; else returns ERR_OVERFLOW.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates ctx->out_offsets[ctx->count] and ctx->count.
+ */
+static int kira_ldso_relr_buf_cb(uint64_t reloc_offset, void *ctx) {
+    kira_ldso_relr_buf_ctx_t *bctx = (kira_ldso_relr_buf_ctx_t *)ctx;
+    if (bctx->count >= bctx->max_out) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    bctx->out_offsets[bctx->count++] = reloc_offset;
+    return KIRA_LDSO_OK;
+}
+
+/*
+ * Decode an ELF DT_RELR table into a caller-supplied uint64_t offset array.
+ *
+ * Contract:
+ *   requires:   out_count writable; out_offsets writable for max_out when max_out > 0.
+ *   ensures:    Populates out_offsets[0..*out_count-1] on KIRA_LDSO_OK; returns
+ *               KIRA_LDSO_ERR_OVERFLOW if decoded count exceeds max_out.
+ *   terminates: Always terminates in O((relrsz / relrent) * 64) time.
+ *   effects:    Mutates out_offsets and *out_count.
+ */
+int kira_ldso_decode_relr_offsets(const void *relr_table,
+                                  size_t relrsz,
+                                  size_t relrent,
+                                  uint64_t image_size,
+                                  uint64_t *out_offsets,
+                                  size_t max_out,
+                                  size_t *out_count) {
+    if (out_count == NULL || (max_out > 0U && out_offsets == NULL)) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    *out_count = 0U;
+
+    kira_ldso_relr_buf_ctx_t bctx = {
+        .out_offsets = out_offsets,
+        .max_out = max_out,
+        .count = 0U
+    };
+    return kira_ldso_decode_relr(relr_table, relrsz, relrent, image_size,
+                                 kira_ldso_relr_buf_cb, &bctx, out_count);
+}
+
+typedef struct {
+    uint8_t *image_buf;
+    size_t   image_size;
+    size_t   relrent;
+    uint64_t load_bias;
+} kira_ldso_relr_apply_ctx_t;
+
+/*
+ * Internal callback applying load_bias to a single DT_RELR slot in image_buf.
+ *
+ * Contract:
+ *   requires:   ctx valid; reloc_offset + ctx->relrent <= ctx->image_size.
+ *   ensures:    Adds load_bias (mod 2^32 or 2^64) to the slot at reloc_offset.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates ctx->image_buf[reloc_offset..reloc_offset+relrent-1].
+ */
+static int kira_ldso_relr_apply_cb(uint64_t reloc_offset, void *ctx) {
+    kira_ldso_relr_apply_ctx_t *actx = (kira_ldso_relr_apply_ctx_t *)ctx;
+    if (!kira_ldso_relr_in_bounds(reloc_offset, actx->relrent, (uint64_t)actx->image_size)) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    uint8_t *slot = actx->image_buf + (size_t)reloc_offset;
+    if (actx->relrent == 8U) {
+        uint64_t val = kira_ldso_relr_rd64_le(slot);
+        val += actx->load_bias;
+        kira_ldso_relr_wr64_le(slot, val);
+    } else {
+        uint32_t val = kira_ldso_relr_rd32_le(slot);
+        val += (uint32_t)actx->load_bias;
+        kira_ldso_relr_wr32_le(slot, val);
+    }
+    return KIRA_LDSO_OK;
+}
+
+/*
+ * Apply DT_RELR relative relocations to a writable ELF image buffer.
+ *
+ * Contract:
+ *   requires:   image_buf writable for image_size > 0; relr_table readable for relrsz;
+ *               out_applied == NULL || writable.
+ *   ensures:    Validates all DT_RELR entries and adds load_bias to every relocated
+ *               slot within [0, image_size); sets *out_applied when non-NULL.
+ *   terminates: Always terminates in O((relrsz / relrent) * 64) time.
+ *   effects:    Mutates image_buf and optional *out_applied.
+ */
+int kira_ldso_apply_relr(uint8_t *image_buf,
+                         size_t image_size,
+                         uint64_t load_bias,
+                         const void *relr_table,
+                         size_t relrsz,
+                         size_t relrent,
+                         size_t *out_applied) {
+    if (out_applied != NULL) {
+        *out_applied = 0U;
+    }
+    if (image_buf == NULL || image_size == 0U) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    kira_ldso_relr_apply_ctx_t actx = {
+        .image_buf = image_buf,
+        .image_size = image_size,
+        .relrent = relrent,
+        .load_bias = load_bias
+    };
+    return kira_ldso_decode_relr(relr_table, relrsz, relrent, (uint64_t)image_size,
+                                 kira_ldso_relr_apply_cb, &actx, out_applied);
 }
 
 /*

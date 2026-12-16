@@ -29,6 +29,9 @@ _Static_assert(sizeof(kira_abins_ctx_t) < 65536u,
                "kira_abins_ctx_t must stay well below 64 KiB stack frame limit");
 _Static_assert(sizeof(kira_abins_lib_t[128]) < 65536u,
                "selftest ext_libs[128] must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_abins_ctx_t) + sizeof(kira_abins_lib_t[128]) +
+                   sizeof(kira_abins_open_req_t) + sizeof(kira_huge_buf_t) < 65536u,
+               "combined abins selftest structs must stay below 64 KiB stack frame limit");
 
 /*
  * Contract: abins_ptr_is_aligned
@@ -249,6 +252,7 @@ static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
             break;
         }
         if (abins_env_matches_var(e, "LD_PRELOAD", 10u) ||
+            abins_env_matches_var(e, "LD_AUDIT", 8u) ||
             abins_env_matches_var(e, "DYLD_INSERT_LIBRARIES", 21u)) {
             return false;
         }
@@ -356,6 +360,9 @@ static bool abins_lib_name_is_valid(const char *name, size_t *out_len) {
             ++i;
         }
         size_t seg_len = i - seg_start;
+        if (seg_len == 1u && name[seg_start] == '.') {
+            return false;
+        }
         if (seg_len == 2u && name[seg_start] == '.' && name[seg_start + 1u] == '.') {
             return false;
         }
@@ -704,6 +711,10 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
         return KIRA_ABINS_ERR_INVAL;
     }
 
+    if ((req->req_flags & ~KIRA_ABINS_OPEN_WEAK) != 0u) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+
     /* 1. Reject loader injection environment variables */
     if (!abins_env_is_clean(req->envp, req->env_count)) {
         return KIRA_ABINS_ERR_ENV_INJECT;
@@ -791,6 +802,9 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
 
     int32_t score = 0;
 
+    if ((req->req_flags & ~KIRA_ABINS_OPEN_WEAK) != 0u) {
+        score += 32;
+    }
     if (!abins_env_is_clean(req->envp, req->env_count)) {
         score += 64;
     }
@@ -813,7 +827,8 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
     } else {
         const kira_abins_ns_t *caller = &ctx->namespaces[req->caller_ns];
         const kira_abins_ns_t *target = &ctx->namespaces[req->target_ns];
-        if (caller->ns_id != req->caller_ns || target->ns_id != req->target_ns) {
+        if (caller->ns_id != req->caller_ns || target->ns_id != req->target_ns ||
+            ((caller->flags | target->flags) & ~KIRA_ABINS_FLAG_ALL) != 0u) {
             score += 48;
         } else {
             if (req->caller_ns != req->target_ns &&
@@ -824,6 +839,9 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
             if (lib == NULL) {
                 score += 40;
             } else {
+                if ((lib->flags & ~KIRA_ABINS_FLAG_ALL) != 0u) {
+                    score += 48;
+                }
                 if ((req->req_flags & KIRA_ABINS_OPEN_WEAK) != 0u) {
                     if (((lib->flags | caller->flags | target->flags) & KIRA_ABINS_FLAG_NO_WEAK) != 0u) {
                         score += 24;
@@ -1013,13 +1031,29 @@ int kira_abins_layer3_selftest(void) {
         return 113;
     }
 
-    /* 2 MiB HugePage arena binding (no 4 MiB cap) */
+    /* Unknown req_flags and LD_AUDIT must fail closed */
+    req.req_flags = 0x80u;
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_INVAL ||
+        kira_abins_score_open_anomaly_i8(&ctx, &req) < 32) {
+        return 117;
+    }
+    req.req_flags = 0u;
+    const char *const audit_env[] = { "LD_AUDIT=/tmp/audit.so", NULL };
+    req.envp = audit_env;
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_ENV_INJECT ||
+        kira_abins_score_open_anomaly_i8(&ctx, &req) < 64) {
+        return 118;
+    }
+    req.envp = clean_env;
+
+    /* 2 MiB+ HugePage arena binding (6 MiB, proving no 4 MiB cap) */
+    const size_t arena_6m = 3u * KIRA_HUGEPAGE_SIZE;
     kira_huge_buf_t huge_buf;
-    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
+    if (!kira_huge_alloc_tier(arena_6m, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
         return 114;
     }
-    if (abins_ext_libs_bind_huge(&ctx, &huge_buf, KIRA_HUGEPAGE_SIZE) != KIRA_ABINS_OK ||
-        ctx.ext_lib_cap < 1024u) {
+    if (abins_ext_libs_bind_huge(&ctx, &huge_buf, arena_6m) != KIRA_ABINS_OK ||
+        ctx.ext_lib_cap < 32768u) {
         kira_huge_free(&huge_buf);
         return 115;
     }

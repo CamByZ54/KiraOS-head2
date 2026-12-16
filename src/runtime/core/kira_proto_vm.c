@@ -523,85 +523,41 @@ kira_pvm_err_t kira_pvm_get_stats(const kira_proto_vm_t *vm, kira_pvm_stats_t *o
 }
 
 /* ============================================================================
- * Layer-3 Chained 2 MiB HugePage VAD Arenas, mTHP Tiering, One-Shot GUARD,
+ * Layer-3 Chained 2 MiB HugePage Guest VM Arena, mTHP Tiering, One-Shot GUARD,
  * Two-Phase RESERVE/COMMIT, and 0-Float INT8 Fault-Storm Anomaly Scorer
  * (0 B static .bss; no 4 MiB cap; <= 256 B stack descriptor)
  * ============================================================================ */
 
 #define KIRA_L3_PVM_VADS_PER_ARENA 32760u /* 32,760 * 64 B = 2,096,640 B (< 2 MiB) */
-#define KIRA_L3_PVM_FLAG_RESERVE   (1u << 7)
-#define KIRA_L3_PVM_FLAG_COMMIT    (1u << 8)
-#define KIRA_L3_PVM_FLAG_GUARD     (1u << 9)
-#define KIRA_L3_PVM_FLAG_MTHP_64K  (1u << 10)
-#define KIRA_L3_PVM_FLAG_MTHP_512K (1u << 11)
-#define KIRA_L3_PVM_FLAG_LARGE_2M  (1u << 12)
-#define KIRA_L3_PVM_VALID_FLAGS    0x1FFFu
 
-typedef struct {
-    uint64_t base;                /* 8 */
-    uint64_t size;                /* 16 */
-    uint64_t committed_bytes;     /* 24 */
-    uint64_t shared_bytes;        /* 32 */
-    uint64_t private_dirty_bytes; /* 40 */
-    uint32_t prot;                /* 44 */
-    uint32_t flags;               /* 48 */
-    uint32_t cow_faults;          /* 52 */
-    uint32_t guard_trips;         /* 56 */
-    uint8_t  abi;                 /* 57 */
-    uint8_t  tier;                /* 58: kira_huge_tier_t */
-    uint8_t  active;              /* 59 */
-    uint8_t  pad[5];              /* 64 */
-} kira_l3_pvm_vad_t;
-
-_Static_assert(sizeof(kira_l3_pvm_vad_t) == 64u,
-               "kira_l3_pvm_vad_t must be exactly 64 B");
-
-typedef struct kira_l3_pvm_arena {
+struct kira_l3_pvm_arena {
     kira_l3_pvm_vad_t          vads[KIRA_L3_PVM_VADS_PER_ARENA];
     struct kira_l3_pvm_arena  *next;
     kira_huge_buf_t            backing;
     uint32_t                   count;
     uint32_t                   reserved;
-} kira_l3_pvm_arena_t;
+};
 
 _Static_assert(sizeof(kira_l3_pvm_arena_t) <= KIRA_HUGEPAGE_SIZE,
                "kira_l3_pvm_arena_t must fit inside a single 2 MiB HugePage");
 
-typedef struct {
-    kira_l3_pvm_arena_t *head;
-    uint64_t             total_mapped_bytes;
-    uint64_t             total_committed_bytes;
-    uint64_t             total_shared_bytes;
-    uint64_t             total_private_dirty_bytes;
-    uint32_t             arena_count;
-    uint32_t             active_vads;
-    uint32_t             page_size;
-    uint32_t             wx_violations;
-    uint32_t             overlap_rejects;
-    uint32_t             guard_trips;
-    uint32_t             fault_burst;
-} kira_l3_pvm_t;
-
-_Static_assert(sizeof(kira_l3_pvm_t) <= 256u,
-               "kira_l3_pvm_t must remain <= 256 B on stack");
-
 /*
- * Truss contract (0-float INT8 fault-storm anomaly scorer):
+ * Contract (0-float INT8 fault-storm anomaly scorer):
  *   requires:   l3 == NULL or valid kira_l3_pvm_t; ram_used_pct in [0, 100].
  *   ensures:    returns deterministic INT8 score in [0, 127]; fails closed (127) on NULL/invalid.
  *   terminates: always (O(1), 0 floating-point ops).
  *   effects:    none (pure).
  */
-static int8_t kira_pvm_anomaly_score_i8(const kira_l3_pvm_t *l3, uint32_t ram_used_pct) {
+int8_t kira_pvm_anomaly_score_i8(const kira_l3_pvm_t *l3, uint32_t ram_used_pct) {
     if (l3 == NULL || ram_used_pct > 100u) {
         return 127;
     }
-    uint32_t wx_pts      = (l3->wx_violations > 4u ? 4u : l3->wx_violations) * 16u;
-    uint32_t ovl_pts     = (l3->overlap_rejects > 4u ? 4u : l3->overlap_rejects) * 10u;
-    uint32_t guard_pts   = (l3->guard_trips > 4u ? 4u : l3->guard_trips) * 8u;
-    uint32_t burst_pts   = (l3->fault_burst > 8u ? 8u : l3->fault_burst) * 4u;
-    uint32_t mem_pts     = (ram_used_pct >= 90u) ? 24u : ((ram_used_pct >= 80u) ? 12u : 0u);
-    uint32_t total       = wx_pts + ovl_pts + guard_pts + burst_pts + mem_pts;
+    uint32_t wx_pts    = (l3->wx_violations > 4u ? 4u : l3->wx_violations) * 16u;
+    uint32_t ovl_pts   = (l3->overlap_rejects > 4u ? 4u : l3->overlap_rejects) * 10u;
+    uint32_t guard_pts = (l3->guard_trips > 4u ? 4u : l3->guard_trips) * 8u;
+    uint32_t burst_pts = (l3->fault_burst > 8u ? 8u : l3->fault_burst) * 4u;
+    uint32_t mem_pts   = (ram_used_pct >= 90u) ? 24u : ((ram_used_pct >= 80u) ? 12u : 0u);
+    uint32_t total     = wx_pts + ovl_pts + guard_pts + burst_pts + mem_pts;
     if (total > 127u) {
         total = 127u;
     }
@@ -609,7 +565,7 @@ static int8_t kira_pvm_anomaly_score_i8(const kira_l3_pvm_t *l3, uint32_t ram_us
 }
 
 /*
- * Truss contract:
+ * Contract:
  *   requires:   flags is a KIRA_L3_PVM_* bitmask; size > 0.
  *   ensures:    returns highest requested/applicable mTHP tier (64K, 512K, 2M, or NONE).
  *   terminates: always (O(1)).
@@ -629,13 +585,13 @@ static kira_huge_tier_t kira_l3_pvm_select_tier(uint32_t flags, uint64_t size) {
 }
 
 /*
- * Truss contract:
- *   requires:   l3 != NULL.
- *   ensures:    frees all chained 2 MiB HugePage arenas and zeroes *l3.
+ * Contract:
+ *   requires:   l3 == NULL or points to an initialized kira_l3_pvm_t.
+ *   ensures:    frees all chained 2 MiB HugePage arenas and zeroes *l3; no-op if l3 == NULL.
  *   terminates: always (O(arena_count)).
  *   effects:    unmaps all arenas and clears *l3.
  */
-static void kira_l3_pvm_destroy(kira_l3_pvm_t *l3) {
+void kira_l3_pvm_destroy(kira_l3_pvm_t *l3) {
     if (l3 == NULL) {
         return;
     }
@@ -650,21 +606,22 @@ static void kira_l3_pvm_destroy(kira_l3_pvm_t *l3) {
 }
 
 /*
- * Truss contract:
- *   requires:   l3 != NULL, is_valid_page_size(page_size).
- *   ensures:    allocates initial 2 MiB HugePage VAD arena (validating via kira_huge_truss_buf_valid)
- *               and initializes *l3 (<= 256 B descriptor, no 4 MiB cap).
+ * Contract:
+ *   requires:   l3 != NULL and page_size is KIRA_PVM_PAGE_4K or KIRA_PVM_PAGE_16K.
+ *   ensures:    allocates initial 2 MiB HugePage VAD arena via kira_huge_alloc_tier
+ *               (validated by kira_huge_truss_buf_valid) and initializes *l3
+ *               (<= 256 B descriptor, no 4 MiB cap).
  *   terminates: always (O(1)).
  *   effects:    allocates 2 MiB HugePage arena and writes *l3.
  */
-static kira_pvm_err_t kira_l3_pvm_init(kira_l3_pvm_t *l3, uint32_t page_size) {
+kira_pvm_err_t kira_l3_pvm_init(kira_l3_pvm_t *l3, uint32_t page_size) {
     if (l3 == NULL || !is_valid_page_size(page_size)) {
         return KIRA_PVM_ERR_INVALID;
     }
     memset(l3, 0, sizeof(*l3));
     l3->page_size = page_size;
 
-    kira_huge_buf_t buf;
+    kira_huge_buf_t buf = {0};
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf) ||
         !kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&buf);
@@ -680,14 +637,14 @@ static kira_pvm_err_t kira_l3_pvm_init(kira_l3_pvm_t *l3, uint32_t page_size) {
 }
 
 /*
- * Truss contract:
+ * Contract:
  *   requires:   arena != NULL, arena->count <= KIRA_L3_PVM_VADS_PER_ARENA.
  *   ensures:    O(log N) binary search over sorted VADs in arena for addr in [base, base + size).
  *   terminates: always (O(log KIRA_L3_PVM_VADS_PER_ARENA)).
  *   effects:    none (pure read-only).
  */
 static kira_l3_pvm_vad_t *kira_l3_arena_bsearch(kira_l3_pvm_arena_t *arena, uint64_t addr) {
-    if (arena == NULL || arena->count == 0u) {
+    if (arena == NULL || arena->count == 0u || arena->count > KIRA_L3_PVM_VADS_PER_ARENA) {
         return NULL;
     }
     uint32_t lo = 0u;
@@ -708,22 +665,27 @@ static kira_l3_pvm_vad_t *kira_l3_arena_bsearch(kira_l3_pvm_arena_t *arena, uint
 }
 
 /*
- * Truss contract:
- *   requires:   l3 != NULL, base > 0, size > 0, valid prot/flags/abi.
+ * Contract:
+ *   requires:   l3 != NULL (initialized), base > 0, size > 0, valid prot/flags/abi,
+ *               SHARED and PRIVATE mutually exclusive.
  *   ensures:    enforces W^X, mTHP/base alignment, non-overlap across all chained arenas,
- *               inserts sorted VAD for O(log N) lookup, growing a new 2 MiB arena if needed.
+ *               and overflow-safe byte accounting; inserts sorted VAD for O(log N) lookup,
+ *               chaining a new 2 MiB HugePage arena if all existing arenas are full.
  *   terminates: always (bounded by active arenas and KIRA_L3_PVM_VADS_PER_ARENA).
  *   effects:    mutates *l3 and arena VADs; may chain a new 2 MiB HugePage arena.
  */
-static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
-                                      uint64_t base,
-                                      uint64_t size,
-                                      uint32_t prot,
-                                      uint32_t flags,
-                                      kira_pvm_abi_t abi) {
+kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
+                               uint64_t base,
+                               uint64_t size,
+                               uint32_t prot,
+                               uint32_t flags,
+                               kira_pvm_abi_t abi) {
     if (l3 == NULL || !is_valid_page_size(l3->page_size) || base == 0u || size == 0u ||
         !is_valid_abi(abi) || (prot & ~KIRA_PVM_PROT_VALID_MASK) != 0u ||
         (flags & ~KIRA_L3_PVM_VALID_FLAGS) != 0u) {
+        return KIRA_PVM_ERR_INVALID;
+    }
+    if ((flags & KIRA_PVM_FLAG_SHARED) != 0u && (flags & KIRA_PVM_FLAG_PRIVATE) != 0u) {
         return KIRA_PVM_ERR_INVALID;
     }
     if (violates_wx(prot)) {
@@ -751,6 +713,9 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
     uint64_t new_end = base + size;
     kira_l3_pvm_arena_t *target = NULL;
     for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
+        if (a->count > KIRA_L3_PVM_VADS_PER_ARENA) {
+            return KIRA_PVM_ERR_INVALID;
+        }
         for (uint32_t i = 0u; i < a->count; ++i) {
             const kira_l3_pvm_vad_t *r = &a->vads[i];
             if (r->size == 0u || r->base > UINT64_MAX - r->size) {
@@ -766,28 +731,6 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
         if (target == NULL && a->count < KIRA_L3_PVM_VADS_PER_ARENA) {
             target = a;
         }
-    }
-
-    if (target == NULL) {
-        kira_huge_buf_t buf;
-        if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf) ||
-            !kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE)) {
-            kira_huge_free(&buf);
-            return KIRA_PVM_ERR_FULL;
-        }
-        target = (kira_l3_pvm_arena_t *)buf.ptr;
-        target->backing = buf;
-        target->next = l3->head;
-        target->count = 0u;
-        l3->head = target;
-        l3->arena_count++;
-    }
-
-    /* Sorted insertion by base VPN for O(log N) lookup */
-    uint32_t pos = target->count;
-    while (pos > 0u && target->vads[pos - 1u].base > base) {
-        target->vads[pos] = target->vads[pos - 1u];
-        pos--;
     }
 
     bool is_reserve_only = ((flags & KIRA_L3_PVM_FLAG_RESERVE) != 0u) &&
@@ -807,6 +750,30 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
         return KIRA_PVM_ERR_OVERFLOW;
     }
 
+    if (target == NULL) {
+        kira_huge_buf_t buf = {0};
+        if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf) ||
+            !kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE)) {
+            kira_huge_free(&buf);
+            return KIRA_PVM_ERR_FULL;
+        }
+        target = (kira_l3_pvm_arena_t *)buf.ptr;
+        target->backing = buf;
+        target->next = l3->head;
+        target->count = 0u;
+        l3->head = target;
+        if (l3->arena_count < UINT32_MAX) {
+            l3->arena_count++;
+        }
+    }
+
+    /* Sorted insertion by base VPN for O(log N) lookup */
+    uint32_t pos = target->count;
+    while (pos > 0u && target->vads[pos - 1u].base > base) {
+        target->vads[pos] = target->vads[pos - 1u];
+        pos--;
+    }
+
     kira_l3_pvm_vad_t *v = &target->vads[pos];
     memset(v, 0, sizeof(*v));
     v->base                = base;
@@ -821,7 +788,9 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
     v->active              = 1u;
     target->count++;
 
-    l3->active_vads++;
+    if (l3->active_vads < UINT32_MAX) {
+        l3->active_vads++;
+    }
     l3->total_mapped_bytes        += size;
     l3->total_committed_bytes     += committed;
     l3->total_shared_bytes        += shared;
@@ -830,7 +799,131 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
 }
 
 /*
- * Truss contract (one-shot GUARD + demand-zero RESERVE->COMMIT + CoW fault):
+ * Contract:
+ *   requires:   l3 != NULL (initialized) and base > 0.
+ *   ensures:    if an active non-sealed VAD with v->base == base exists, removes it
+ *               preserving sorted arena order, decrements active_vads and byte totals
+ *               without underflow, and returns KIRA_PVM_OK; returns KIRA_PVM_ERR_SEALED
+ *               if sealed, or KIRA_PVM_ERR_NOT_FOUND if absent.
+ *   terminates: always (O(arena_count * KIRA_L3_PVM_VADS_PER_ARENA)).
+ *   effects:    mutates *l3 and owning arena VAD array.
+ */
+kira_pvm_err_t kira_l3_pvm_unmap(kira_l3_pvm_t *l3, uint64_t base) {
+    if (l3 == NULL || !is_valid_page_size(l3->page_size) || base == 0u) {
+        return KIRA_PVM_ERR_INVALID;
+    }
+    for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
+        if (a->count > KIRA_L3_PVM_VADS_PER_ARENA) {
+            return KIRA_PVM_ERR_INVALID;
+        }
+        uint32_t lo = 0u;
+        uint32_t hi = a->count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            kira_l3_pvm_vad_t *v = &a->vads[mid];
+            if (base < v->base) {
+                hi = mid;
+            } else if (base > v->base) {
+                lo = mid + 1u;
+            } else {
+                if ((v->flags & KIRA_PVM_FLAG_SEALED) != 0u) {
+                    return KIRA_PVM_ERR_SEALED;
+                }
+                l3->total_mapped_bytes = (l3->total_mapped_bytes >= v->size)
+                                             ? (l3->total_mapped_bytes - v->size)
+                                             : 0u;
+                l3->total_committed_bytes = (l3->total_committed_bytes >= v->committed_bytes)
+                                                ? (l3->total_committed_bytes - v->committed_bytes)
+                                                : 0u;
+                l3->total_shared_bytes = (l3->total_shared_bytes >= v->shared_bytes)
+                                             ? (l3->total_shared_bytes - v->shared_bytes)
+                                             : 0u;
+                l3->total_private_dirty_bytes =
+                    (l3->total_private_dirty_bytes >= v->private_dirty_bytes)
+                        ? (l3->total_private_dirty_bytes - v->private_dirty_bytes)
+                        : 0u;
+                if (l3->active_vads > 0u) {
+                    l3->active_vads--;
+                }
+                for (uint32_t k = mid; k + 1u < a->count; ++k) {
+                    a->vads[k] = a->vads[k + 1u];
+                }
+                a->count--;
+                memset(&a->vads[a->count], 0, sizeof(a->vads[0]));
+                return KIRA_PVM_OK;
+            }
+        }
+    }
+    return KIRA_PVM_ERR_NOT_FOUND;
+}
+
+/*
+ * Contract:
+ *   requires:   l3 != NULL (initialized), base > 0, (new_prot & ~KIRA_PVM_PROT_VALID_MASK) == 0.
+ *   ensures:    enforces W^X (recording wx_violations on failure) and SEALED protection;
+ *               updates v->prot = new_prot on KIRA_PVM_OK.
+ *   terminates: always (O(arena_count * log N)).
+ *   effects:    mutates *l3 and target VAD protection.
+ */
+kira_pvm_err_t kira_l3_pvm_mprotect(kira_l3_pvm_t *l3, uint64_t base, uint32_t new_prot) {
+    if (l3 == NULL || !is_valid_page_size(l3->page_size) || base == 0u ||
+        (new_prot & ~KIRA_PVM_PROT_VALID_MASK) != 0u) {
+        return KIRA_PVM_ERR_INVALID;
+    }
+    if (violates_wx(new_prot)) {
+        if (l3->wx_violations < UINT32_MAX) {
+            l3->wx_violations++;
+        }
+        return KIRA_PVM_ERR_WX_VIOLATION;
+    }
+    for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
+        if (a->count > KIRA_L3_PVM_VADS_PER_ARENA) {
+            return KIRA_PVM_ERR_INVALID;
+        }
+        uint32_t lo = 0u;
+        uint32_t hi = a->count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2u;
+            kira_l3_pvm_vad_t *v = &a->vads[mid];
+            if (base < v->base) {
+                hi = mid;
+            } else if (base > v->base) {
+                lo = mid + 1u;
+            } else {
+                if ((v->flags & KIRA_PVM_FLAG_SEALED) != 0u) {
+                    return KIRA_PVM_ERR_SEALED;
+                }
+                v->prot = new_prot;
+                return KIRA_PVM_OK;
+            }
+        }
+    }
+    return KIRA_PVM_ERR_NOT_FOUND;
+}
+
+/*
+ * Contract:
+ *   requires:   l3 == NULL or valid kira_l3_pvm_t; addr is any uint64_t.
+ *   ensures:    returns const pointer to active VAD containing addr in [base, base + size)
+ *               via O(log N) per-arena binary search, or NULL if unmapped/invalid.
+ *   terminates: always (O(arena_count * log N)).
+ *   effects:    none (read-only).
+ */
+const kira_l3_pvm_vad_t *kira_l3_pvm_find(const kira_l3_pvm_t *l3, uint64_t addr) {
+    if (l3 == NULL || addr == 0u || l3->active_vads == 0u) {
+        return NULL;
+    }
+    for (kira_l3_pvm_arena_t *a = l3->head; a != NULL; a = a->next) {
+        const kira_l3_pvm_vad_t *v = kira_l3_arena_bsearch(a, addr);
+        if (v != NULL) {
+            return v;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Contract (one-shot GUARD + demand-zero RESERVE->COMMIT + CoW fault):
  *   requires:   l3 != NULL, fault_addr > 0, fault_bytes > 0.
  *   ensures:    O(log N) locates VAD; if GUARD is set, clears GUARD (one-shot trap),
  *               increments guard_trips, and returns KIRA_PVM_ERR_RANGE; if RESERVE-only,
@@ -839,9 +932,9 @@ static kira_pvm_err_t kira_l3_pvm_map(kira_l3_pvm_t *l3,
  *   terminates: always (O(arena_count * log N)).
  *   effects:    mutates VAD state, l3 totals, and fault telemetry.
  */
-static kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
-                                        uint64_t fault_addr,
-                                        uint64_t fault_bytes) {
+kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
+                                 uint64_t fault_addr,
+                                 uint64_t fault_bytes) {
     if (l3 == NULL || fault_addr == 0u || fault_bytes == 0u) {
         return KIRA_PVM_ERR_INVALID;
     }
@@ -857,6 +950,9 @@ static kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
     }
     if (v == NULL) {
         return KIRA_PVM_ERR_NOT_FOUND;
+    }
+    if (v->size == 0u || v->base > UINT64_MAX - v->size) {
+        return KIRA_PVM_ERR_OVERFLOW;
     }
 
     /* One-shot PAGE_GUARD trap: clears GUARD bit and reports single guard fault */
@@ -933,7 +1029,7 @@ static kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
 }
 
 /*
- * Truss contract:
+ * Contract:
  *   requires:   none (self-contained stack-allocated VM, < 64 KiB stack frame).
  *   ensures:    returns 0 if all W^X, alignment, overlap, CoW, Jetsam, and Layer-3
  *               2 MiB HugePage arena / mTHP / GUARD / RESERVE->COMMIT / INT8 checks pass.
@@ -1003,23 +1099,40 @@ int kira_proto_vm_selftest(void) {
         kira_l3_pvm_destroy(&l3);
         return -12;
     }
+    if (kira_l3_pvm_find(&l3, 0x2000100ULL) == NULL) {
+        kira_l3_pvm_destroy(&l3);
+        return -13;
+    }
     /* First fault trips one-shot GUARD */
     if (kira_l3_pvm_fault(&l3, 0x2000000ULL, KIRA_MTHP_64K_SIZE) != KIRA_PVM_ERR_RANGE ||
         l3.guard_trips != 1u) {
         kira_l3_pvm_destroy(&l3);
-        return -13;
+        return -14;
     }
     /* Second fault commits 64 KiB mTHP demand-zero */
     if (kira_l3_pvm_fault(&l3, 0x2000000ULL, KIRA_MTHP_64K_SIZE) != KIRA_PVM_OK ||
         l3.total_committed_bytes != KIRA_MTHP_64K_SIZE) {
         kira_l3_pvm_destroy(&l3);
-        return -14;
+        return -15;
+    }
+    /* mprotect W^X enforcement and unmap cleanup */
+    if (kira_l3_pvm_mprotect(&l3, 0x2000000ULL,
+                             KIRA_PVM_PROT_WRITE | KIRA_PVM_PROT_EXEC) != KIRA_PVM_ERR_WX_VIOLATION ||
+        kira_l3_pvm_mprotect(&l3, 0x2000000ULL, KIRA_PVM_PROT_READ) != KIRA_PVM_OK) {
+        kira_l3_pvm_destroy(&l3);
+        return -16;
     }
     /* 0-float INT8 fault-storm anomaly score is bounded in [0, 127] */
     int8_t score = kira_pvm_anomaly_score_i8(&l3, 50u);
     if (score <= 0 || kira_pvm_anomaly_score_i8(NULL, 0u) != 127) {
         kira_l3_pvm_destroy(&l3);
-        return -15;
+        return -17;
+    }
+    if (kira_l3_pvm_unmap(&l3, 0x2000000ULL) != KIRA_PVM_OK ||
+        l3.active_vads != 0u || l3.total_mapped_bytes != 0u ||
+        kira_l3_pvm_find(&l3, 0x2000100ULL) != NULL) {
+        kira_l3_pvm_destroy(&l3);
+        return -18;
     }
     kira_l3_pvm_destroy(&l3);
     return 0;

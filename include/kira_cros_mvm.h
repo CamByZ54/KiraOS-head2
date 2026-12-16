@@ -148,6 +148,11 @@ typedef struct {
  * Initialize caller-owned microVM context for a host with host_ram_mib MiB.
  * Sets 512 MiB cap + must_freeze_android=1 on <= 2048 MiB hosts,
  * and 1024 MiB cap + must_freeze_android=0 on > 2048 MiB hosts.
+ * requires:   ctx != NULL; host_ram_mib >= KIRA_MVM_MIN_HOST_RAM_MIB
+ * ensures:    returns KIRA_MVM_OK with initialized magic, tier cap, and slots;
+ *             returns KIRA_MVM_ERR_INVALID otherwise
+ * terminates: O(KIRA_MVM_MAX_GUESTS)
+ * effects:    zeros and initializes *ctx; zero heap allocation, zero .bss
  */
 kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib);
 
@@ -157,6 +162,13 @@ kira_mvm_err_t kira_mvm_init(kira_mvm_ctx_t *ctx, uint32_t host_ram_mib);
  *   - Validates absolute rootfs_path and rejects any '..' traversal segment
  *   - Enforces host-tier guest RAM cap (512 MiB on 2 GiB / 1024 MiB on 4 GiB)
  *   - Sets must_freeze_android=1 on <= 2048 MiB hosts
+ * requires:   ctx != NULL && ctx->magic == KIRA_MVM_CTX_MAGIC;
+ *             req != NULL; out_decision != NULL
+ * ensures:    on KIRA_MVM_OK, out_decision->allowed == 1, rootfs_path confined,
+ *             and 2 MiB hugepage backing bounds validated (no 4 MiB cap);
+ *             on error, out_decision->allowed == 0
+ * terminates: O(min(strlen(req->rootfs_path), KIRA_MVM_PATH_MAX))
+ * effects:    updates *out_decision, ctx->guests[slot], and ctx counters
  */
 kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
                                  uint32_t slot,
@@ -167,6 +179,11 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
  * Verify vBoot state against TPM 2.0 NV monotonic floors and dm-verity digest.
  * Fail-closed: clears verified & dm_verity_ok on rollback, bad/zero digest,
  * or unverified dm-verity state.
+ * requires:   vboot != NULL; non-NULL KIRA_MVM_DIGEST_LEN-byte digests
+ * ensures:    vboot->verified == 1 iff slot_index <= 1, dm_verity_ok == 1,
+ *             non-zero constant-time digest match, and versions >= floors
+ * terminates: O(KIRA_MVM_DIGEST_LEN)
+ * effects:    updates *vboot verification flags and rollback_blocks counter
  */
 kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
                                      uint32_t key_ver,
@@ -177,6 +194,12 @@ kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
 /*
  * Consume a boot try on the active slot and switch A/B slot (0 <-> 1)
  * when tries_remaining reaches 0, resetting tries to reset_tries.
+ * requires:   vboot != NULL && vboot->slot_index <= 1;
+ *             1 <= reset_tries <= KIRA_MVM_MAX_TRIES
+ * ensures:    clears vboot->verified and vboot->dm_verity_ok; toggles slot_index
+ *             when tries_remaining reaches 0
+ * terminates: O(1)
+ * effects:    updates *vboot verification flags, slot, tries, and slot_switches
  */
 kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
                                             uint32_t reset_tries);
@@ -184,10 +207,20 @@ kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
 /*
  * Compute target balloon size (in 4 KiB-aligned bytes) from host PSI
  * (some_avg10_bps, full_avg10_bps) and the 4-bin guest working set.
+ * requires:   balloon != NULL && balloon->guest_ram_bytes > 0 (returns 0 else)
+ * ensures:    returned target is 4 KiB-aligned and <= guest_ram_bytes - min_ram
+ * terminates: O(1)
+ * effects:    mutates *balloon pressure and target/current balloon byte fields
  */
 uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon);
 
-/* Self-contained unit test suite; returns 0 on PASS, negative on FAIL. */
+/*
+ * Self-contained unit test suite; returns 0 on PASS, negative on FAIL.
+ * requires:   true
+ * ensures:    returns 0 iff all microVM, vBoot, balloon, and 2 MiB arena checks pass
+ * terminates: O(1)
+ * effects:    stack-local test state and bounded test mmap/munmap only
+ */
 int kira_mvm_selftest(void);
 
 /*
@@ -215,10 +248,22 @@ typedef struct kira_w47_virtiofs_cfg {
     uint8_t read_only;
 } kira_w47_virtiofs_cfg_t;
 
-/* Validate unprivileged virtiofs sandbox configuration; returns 0 on PASS, negative on error. */
+/*
+ * Validate unprivileged virtiofs sandbox configuration; returns 0 on PASS, negative on error.
+ * requires:   cfg != NULL (returns -1 otherwise)
+ * ensures:    returns 0 iff shared_dir, uid/gid maps, and Landlock/Seccomp pass
+ * terminates: O(256)
+ * effects:    none (pure)
+ */
 int kira_w47_virtiofs_validate_cfg(const kira_w47_virtiofs_cfg_t *cfg);
 
-/* Self-test suite for virtiofs sandbox validation; returns 0 on PASS, negative on FAIL. */
+/*
+ * Self-test suite for virtiofs sandbox validation; returns 0 on PASS, negative on FAIL.
+ * requires:   true
+ * ensures:    returns 0 iff all virtiofs sandbox validation checks pass
+ * terminates: O(1)
+ * effects:    stack-local test state only
+ */
 int kira_w47_virtiofs_sandbox_selftest(void);
 
 /*
@@ -386,6 +431,12 @@ typedef struct {
  * Initialize caller-owned Kira-TrapVMM state and classify host hardware into
  * Tier Native-Only, Tier 1 Adaptive, or Tier 2 Full VMM.
  * Returns 0 on success, -EINVAL on invalid arguments.
+ * requires:   vmm != NULL; caps != NULL; cpu_cores > 0; cpu_threads >= cpu_cores;
+ *             host_ram_mib >= KIRA_MVM_MIN_HOST_RAM_MIB
+ * ensures:    returns 0 with magic == KIRA_TRAPVMM_MAGIC and deterministic tier,
+ *             gpu_path, max_vcpus, and vfio_passthrough_allowed; -EINVAL else
+ * terminates: O(1)
+ * effects:    zeros and initializes *vmm; zero heap allocation, zero .bss
  */
 int kira_trapvmm_init(kira_trapvmm_t *vmm, const kira_trapvmm_hw_caps_t *caps);
 
@@ -398,6 +449,11 @@ int kira_trapvmm_init(kira_trapvmm_t *vmm, const kira_trapvmm_hw_caps_t *caps);
  *   - VFIO/PCIe passthrough requires IOMMU/VT-d (-ENODEV if absent) and Tier 2
  *     hardware qualification (-EPERM otherwise).
  * Returns 0 on success, or negative errno (-EINVAL, -ENODEV, -EPERM).
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC
+ * ensures:    returns 0 and updates active_profile/gpu_path iff tier permits;
+ *             otherwise leaves *vmm unchanged and returns -errno
+ * terminates: O(1)
+ * effects:    updates vmm->active_profile and vmm->gpu_path on success
  */
 int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
                                 kira_trapvmm_profile_t profile);
@@ -407,6 +463,12 @@ int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
  * Rejects zero size, uint64_t overflow (-EOVERFLOW), out-of-range PIO ports,
  * legacy 8259/PIT/IDE/VGA PIO ports (-EPERM), overlaps (-EEXIST), and table
  * exhaustion (-ENOSPC).
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC; space in {MMIO, PIO};
+ *             size > 0; valid non-empty RW access_mask; no uint64_t overflow
+ * ensures:    returns 0 and inserts non-overlapping, non-legacy-blocked region;
+ *             returns -EINVAL/-EOVERFLOW/-EPERM/-EEXIST/-ENOSPC on rejection
+ * terminates: O(KIRA_TRAPVMM_MAX_REGIONS)
+ * effects:    populates one free slot in vmm->regions and increments region_count
  */
 int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
                                  kira_trapvmm_space_t space,
@@ -418,6 +480,10 @@ int kira_trapvmm_register_region(kira_trapvmm_t *vmm,
 /*
  * Unregister a previously registered MMIO or PIO trap region by (space, base).
  * Returns 0 on success, -ENOENT if not found, -EINVAL on invalid arguments.
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC; space in {MMIO, PIO}
+ * ensures:    returns 0 and clears matching active region; -ENOENT if absent
+ * terminates: O(KIRA_TRAPVMM_MAX_REGIONS)
+ * effects:    zeros matching vmm->regions[i] and decrements vmm->region_count
  */
 int kira_trapvmm_unregister_region(kira_trapvmm_t *vmm,
                                    kira_trapvmm_space_t space,
@@ -427,6 +493,12 @@ int kira_trapvmm_unregister_region(kira_trapvmm_t *vmm,
  * Allowlist a non-privileged MSR index with explicit read/write permissions.
  * Security-sensitive host MSRs (EFER, LSTAR, SYSENTER, VMX, FEATURE_CONTROL)
  * are unconditionally rejected with -EPERM.
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC;
+ *             non-empty access_mask subset of KIRA_TRAPVMM_ACCESS_RW
+ * ensures:    unconditionally rejects privileged MSRs with -EPERM; otherwise
+ *             updates existing rule or inserts into vmm->msr_allowlist
+ * terminates: O(KIRA_TRAPVMM_MAX_MSR_ALLOW)
+ * effects:    mutates vmm->msr_allowlist and vmm->msr_allow_count on success
  */
 int kira_trapvmm_allow_msr(kira_trapvmm_t *vmm,
                            uint32_t msr_index,
@@ -437,6 +509,12 @@ int kira_trapvmm_allow_msr(kira_trapvmm_t *vmm,
  * MSR table, in-kernel irqchip fastpath, and PV hypercall policy.
  * Unmapped or privileged traps fail closed with -EPERM.
  * Returns 0 if handled/coalesced, or negative errno on rejection/error.
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC;
+ *             vmexit != NULL; out_res != NULL
+ * ensures:    initializes *out_res fail-closed (REJECT_FAULT, -EINVAL); returns 0
+ *             iff exit is handled/coalesced/fastpath, else negative errno
+ * terminates: O(max(KIRA_TRAPVMM_MAX_REGIONS, KIRA_TRAPVMM_MAX_MSR_ALLOW))
+ * effects:    mutates *out_res, vmm->stats, and vmm->coalesce_pending
  */
 int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
                                const kira_trapvmm_exit_t *vmexit,
@@ -445,19 +523,42 @@ int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
 /*
  * Flush any batched/coalesced doorbell exits and return the number of flushed
  * entries (or negative errno on invalid context).
+ * requires:   vmm != NULL && vmm->magic == KIRA_TRAPVMM_MAGIC; out_flushed may be NULL
+ * ensures:    vmm->coalesce_pending == 0 on return 0; *out_flushed receives prior
+ *             pending count if non-NULL; -EINVAL if context invalid
+ * terminates: O(1)
+ * effects:    clears vmm->coalesce_pending, increments coalesced_flushes if > 0
  */
 int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed);
 
-/* Self-contained unit test suite for Kira-TrapVMM; returns 0 on PASS. */
+/*
+ * Self-contained unit test suite for Kira-TrapVMM; returns 0 on PASS.
+ * requires:   true
+ * ensures:    returns 0 iff all Tier 1/Tier 2 policy and trap-dispatch checks pass
+ * terminates: O(1)
+ * effects:    stack-local test state only
+ */
 int kira_trapvmm_selftest(void);
 
 /*
- * 0-float INT8 seccomp syscall anomaly scorer (returns [0, 127], fail-closed 127).
+ * 0-float INT8 LSM/seccomp syscall anomaly scorer (returns [0, 127], fail-closed 127).
+ * requires:   true (any uint32_t inputs and bool seccomp_active)
+ * ensures:    returns 0-float INT8 anomaly score in [0, 127] (127 fail-closed)
+ * terminates: O(1) (bounded 8-iteration bit-count loop)
+ * effects:    none (pure integer function, 0 float, 0 .bss)
  */
 int8_t kira_mvm_syscall_anomaly_score_i8(uint32_t syscall_nr,
                                              uint32_t unknown_streak,
                                              uint32_t arg_anomaly_bits,
                                              bool seccomp_active);
+
+/*
+ * Self-test suite for 0-float INT8 LSM/seccomp anomaly scoring; returns 0 on PASS.
+ * requires:   true
+ * ensures:    returns 0 iff all seccomp/LSM anomaly scorer checks pass
+ * terminates: O(1)
+ * effects:    none (pure)
+ */
 int kira_seccomp_anomaly_selftest(void);
 
 #ifdef __cplusplus

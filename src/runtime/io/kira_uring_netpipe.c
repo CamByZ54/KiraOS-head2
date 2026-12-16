@@ -1,31 +1,10 @@
 #include "kira_uring_netpipe.h"
-#include "kira_hugepage.h"
 
 #include <stdatomic.h>
 #include <string.h>
 
-#define KIRA_L3_RING_MAGIC        0x4B4C3352u /* "KL3R" */
-#define KIRA_L3_RING_MIN_CAP      4096u
-#define KIRA_L3_Q7_IDLE_SHRINK    16
-#define KIRA_L3_Q7_FLUSH_BATCH    96
-#define KIRA_L3_Q7_BACKPRESSURE   120
-
-typedef enum {
-    KIRA_L3_BP_NONE         = 0,
-    KIRA_L3_BP_IDLE_SHRINK  = 1,
-    KIRA_L3_BP_FLUSH_BATCH  = 2,
-    KIRA_L3_BP_BACKPRESSURE = 3
-} kira_l3_bp_action_t;
-
-typedef struct {
-    uint32_t        magic;
-    uint32_t        flags;
-    size_t          cap_bytes; /* Unbounded power-of-two >= 4096 (no 4 MiB cap) */
-    size_t          mask;
-    kira_huge_buf_t arena;
-    _Alignas(64) _Atomic size_t head;
-    _Alignas(64) _Atomic size_t tail;
-} kira_l3_ring_t;
+#define KIRA_L3_REQ_CLAIMING      5u
+#define KIRA_L3_ERR_ECANCELED     (-125)
 
 _Static_assert(sizeof(kira_unp_ctx_t) < 65536u,
                "kira_unp_ctx_t must stay below 64 KiB stack frame limit");
@@ -33,6 +12,8 @@ _Static_assert(sizeof(kira_unp_caps_t) < 65536u,
                "kira_unp_caps_t must stay below 64 KiB stack frame limit");
 _Static_assert(sizeof(kira_unp_spa_t) < 65536u,
                "kira_unp_spa_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_l3_csq_slot_t) == 32u,
+               "kira_l3_csq_slot_t must be 32 bytes");
 _Static_assert(sizeof(kira_l3_ring_t) < 4096u,
                "kira_l3_ring_t descriptor must stay < 4 KiB");
 _Static_assert(sizeof(kira_l3_ring_t) < 65536u,
@@ -417,18 +398,68 @@ const char *kira_unp_backend_name(kira_unp_backend_t backend) {
 }
 
 /*
+ * Contract: kira_l3_csq_pack_sg
+ *   requires:   slot_gen in [1, KIRA_L3_CSQ_GEN_MASK], slot_idx < KIRA_L3_CSQ_SLOTS.
+ *   ensures:    packs [63:40]=slot_gen | [39:32]=slot_idx | [31:0]=state.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
+static uint64_t kira_l3_csq_pack_sg(uint32_t slot_gen, uint32_t slot_idx, uint32_t state) {
+    return (((uint64_t)slot_gen & KIRA_L3_CSQ_GEN_MASK) << KIRA_L3_CSQ_GEN_SHIFT) |
+           (((uint64_t)slot_idx & 0xFFULL) << KIRA_L3_CSQ_SLOT_SHIFT) |
+           (uint64_t)state;
+}
+
+/*
+ * Contract: kira_l3_csq_pack_token
+ *   requires:   slot_gen in [1, KIRA_L3_CSQ_GEN_MASK], slot_idx < KIRA_L3_CSQ_SLOTS,
+ *               ring_gen != 0.
+ *   ensures:    returns non-zero generation-tagged 64-bit cancel token.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
+static kira_l3_cancel_token_t kira_l3_csq_pack_token(uint32_t slot_gen,
+                                                     uint32_t slot_idx,
+                                                     uint32_t ring_gen) {
+    return (((uint64_t)slot_gen & KIRA_L3_CSQ_GEN_MASK) << KIRA_L3_CSQ_GEN_SHIFT) |
+           (((uint64_t)slot_idx & 0xFFULL) << KIRA_L3_CSQ_SLOT_SHIFT) |
+           (uint64_t)ring_gen;
+}
+
+/*
+ * Contract: kira_l3_csq_next_gen
+ *   requires:   true (any uint32_t gen).
+ *   ensures:    returns next 24-bit non-zero generation in [1, KIRA_L3_CSQ_GEN_MASK].
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
+static uint32_t kira_l3_csq_next_gen(uint32_t gen) {
+    uint32_t next = (gen + 1u) & (uint32_t)KIRA_L3_CSQ_GEN_MASK;
+    return (next == 0u) ? 1u : next;
+}
+
+/*
  * Contract: kira_l3_ring_init_huge
  *   requires:   ring != NULL; cap_bytes is a power of two >= KIRA_L3_RING_MIN_CAP (4096).
  *               No 4 MiB cap is imposed.
  *   ensures:    allocates 2 MiB HugePage tier arena via kira_huge_alloc_tier, verifies
- *               kira_huge_truss_buf_valid, initializes cacheline-padded atomic head/tail = 0.
- *   terminates: always, in O(1) syscall time.
+ *               kira_huge_truss_buf_valid, increments non-zero ring_gen across re-init,
+ *               initializes cacheline-padded atomic head/tail = 0 and empty IoCsq slots.
+ *   terminates: always, in O(KIRA_L3_CSQ_SLOTS) + O(1) syscall time.
  *   effects:    mutates *ring; allocates HugePage-backed anonymous arena.
  */
-static int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
+int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
     if (ring == NULL || cap_bytes < KIRA_L3_RING_MIN_CAP ||
         !kira_huge_truss_is_pow2(cap_bytes)) {
         return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t next_rgen = 1u;
+    if (ring->magic == KIRA_L3_RING_MAGIC) {
+        uint32_t prev = atomic_load_explicit(&ring->ring_gen, memory_order_relaxed);
+        next_rgen = prev + 1u;
+        if (next_rgen == 0u) {
+            next_rgen = 1u;
+        }
     }
     memset(ring, 0, sizeof(*ring));
     if (!kira_huge_alloc_tier(cap_bytes, KIRA_HUGE_TIER_2M, true, &ring->arena)) {
@@ -441,21 +472,32 @@ static int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
     ring->magic = KIRA_L3_RING_MAGIC;
     ring->cap_bytes = cap_bytes;
     ring->mask = cap_bytes - 1u;
+    atomic_init(&ring->ring_gen, next_rgen);
+    atomic_init(&ring->removing, false);
+    atomic_init(&ring->csq_inflight, 0u);
+    atomic_init(&ring->csq_canceled_total, 0u);
     atomic_init(&ring->head, 0u);
     atomic_init(&ring->tail, 0u);
+    for (uint32_t i = 0u; i < KIRA_L3_CSQ_SLOTS; i++) {
+        atomic_init(&ring->csq_slots[i].state_gen, 0ULL);
+    }
     return KIRA_UNP_OK;
 }
 
 /*
  * Contract: kira_l3_ring_destroy
  *   requires:   ring may be NULL or initialized.
- *   ensures:    releases HugePage arena via kira_huge_free and zeroes *ring.
- *   terminates: always, in O(1) time.
- *   effects:    frees ring->arena and clears *ring.
+ *   ensures:    sets removing=true and cancels all active IoCsq slots, releases
+ *               HugePage arena via kira_huge_free, and zeroes *ring.
+ *   terminates: always, in O(KIRA_L3_CSQ_SLOTS) time.
+ *   effects:    cancels active requests, frees ring->arena, and clears *ring.
  */
-static void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
+void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
     if (ring == NULL) {
         return;
+    }
+    if (ring->magic == KIRA_L3_RING_MAGIC) {
+        (void)kira_l3_ring_csq_cancel_all(ring);
     }
     kira_huge_free(&ring->arena);
     memset(ring, 0, sizeof(*ring));
@@ -464,14 +506,17 @@ static void kira_l3_ring_destroy(kira_l3_ring_t *ring) {
 /*
  * Contract: kira_l3_ring_is_valid
  *   requires:   ring may be NULL or point to a kira_l3_ring_t.
- *   ensures:    returns true iff ring carries KIRA_L3_RING_MAGIC, power-of-two
- *               cap_bytes >= KIRA_L3_RING_MIN_CAP, matching mask, and valid
+ *   ensures:    returns true iff ring carries KIRA_L3_RING_MAGIC, non-zero ring_gen,
+ *               power-of-two cap_bytes >= KIRA_L3_RING_MIN_CAP, matching mask, and valid
  *               backing arena spanning at least cap_bytes without wraparound.
  *   terminates: always, in O(1) time.
  *   effects:    none (pure read-only validation).
  */
-static bool kira_l3_ring_is_valid(const kira_l3_ring_t *ring) {
+bool kira_l3_ring_is_valid(const kira_l3_ring_t *ring) {
     if (ring == NULL || ring->magic != KIRA_L3_RING_MAGIC) {
+        return false;
+    }
+    if (atomic_load_explicit(&ring->ring_gen, memory_order_acquire) == 0u) {
         return false;
     }
     if (ring->cap_bytes < KIRA_L3_RING_MIN_CAP ||
@@ -488,23 +533,31 @@ static bool kira_l3_ring_is_valid(const kira_l3_ring_t *ring) {
 
 /*
  * Contract: kira_l3_ring_pressure_q7
- *   requires:   ring != NULL and initialized with power-of-two cap_bytes > 0.
- *   ensures:    returns 0-float INT8 Q7 pressure in [0, 127] as
- *               (used_bytes * 127ULL) / cap_bytes, or 127 fail-closed on invalid ring.
+ *   requires:   ring != NULL and initialized with power-of-two cap_bytes >= 4096.
+ *   ensures:    returns overflow-free 0-float INT8 Q7 pressure in [0, 127] as
+ *               floor((used_bytes * 127) / cap_bytes), or 127 fail-closed on invalid
+ *               ring, teardown, or corrupted indices.
  *   terminates: always, in O(1) time.
- *   effects:    none (pure atomic acquire load of head and tail).
+ *   effects:    none (SPSC-ordered atomic acquire load of tail then head).
  */
-static int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
+int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
     if (!kira_l3_ring_is_valid(ring)) {
         return (int8_t)127;
     }
-    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t used = head - tail;
     if (used > ring->cap_bytes) {
         return (int8_t)127;
     }
-    uint64_t q7 = ((uint64_t)used * 127ULL) / (uint64_t)ring->cap_bytes;
+    uint64_t u = (uint64_t)used;
+    uint64_t c = (uint64_t)ring->cap_bytes;
+    uint64_t q7;
+    if (u > (UINT64_MAX / 127ULL)) {
+        q7 = ((u >> 7u) * 127ULL) / (c >> 7u);
+    } else {
+        q7 = (u * 127ULL) / c;
+    }
     if (q7 > 127ULL) {
         q7 = 127ULL;
     }
@@ -519,7 +572,7 @@ static int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
  *   terminates: always, in O(1) time.
  *   effects:    none (read-only).
  */
-static kira_l3_bp_action_t kira_l3_ring_backpressure_action(const kira_l3_ring_t *ring) {
+kira_l3_bp_action_t kira_l3_ring_backpressure_action(const kira_l3_ring_t *ring) {
     int8_t q7 = kira_l3_ring_pressure_q7(ring);
     if (q7 >= KIRA_L3_Q7_BACKPRESSURE) {
         return KIRA_L3_BP_BACKPRESSURE;
@@ -534,15 +587,101 @@ static kira_l3_bp_action_t kira_l3_ring_backpressure_action(const kira_l3_ring_t
 }
 
 /*
+ * Contract: kira_l3_ring_anomaly_guard_i8
+ *   requires:   ring may be NULL; unp may be NULL (if non-NULL, must be valid ctx);
+ *               sqe_flags and op_bytes represent the candidate I/O operation.
+ *   ensures:    returns 0-float INT8 Q7 anomaly score in [0, 127] (fail-closed 127 on
+ *               invalid ring, active removing/teardown, invalid unp, ring index
+ *               corruption, op_bytes > cap_bytes wraparound, SQPOLL, missing
+ *               SINGLE_ISSUER|DEFER_TASKRUN, or IOSQE_ASYNC with provided buffer ring).
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+int8_t kira_l3_ring_anomaly_guard_i8(const kira_l3_ring_t *ring,
+                                     const kira_unp_ctx_t *unp,
+                                     uint32_t sqe_flags,
+                                     size_t op_bytes) {
+    if (!kira_l3_ring_is_valid(ring)) {
+        return (int8_t)127;
+    }
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
+    if (op_bytes > ring->cap_bytes) {
+        return (int8_t)127;
+    }
+    if (unp != NULL) {
+        if (!kira_unp_valid_ctx(unp)) {
+            return (int8_t)127;
+        }
+        if ((unp->effective_setup_flags & KIRA_UNP_SETUP_SQPOLL) != 0u) {
+            return (int8_t)127;
+        }
+        if (unp->backend != KIRA_UNP_BACKEND_EPOLL &&
+            (unp->effective_setup_flags & KIRA_UNP_SETUP_REQUIRED_FLAGS) !=
+                KIRA_UNP_SETUP_REQUIRED_FLAGS) {
+            return (int8_t)127;
+        }
+        if (((sqe_flags & KIRA_UNP_SQE_ASYNC) != 0u) &&
+            (unp->has_provided_buf_ring ||
+             ((sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u))) {
+            return (int8_t)127;
+        }
+    } else if (((sqe_flags & KIRA_UNP_SQE_ASYNC) != 0u) &&
+               ((sqe_flags & KIRA_UNP_SQE_BUFFER_SELECT) != 0u)) {
+        return (int8_t)127;
+    }
+
+    int8_t pressure = kira_l3_ring_pressure_q7(ring);
+    if (pressure >= 127) {
+        return (int8_t)127;
+    }
+
+    int32_t score = (int32_t)(pressure >> 1);
+    if (pressure >= KIRA_L3_Q7_BACKPRESSURE) {
+        score += 64;
+    } else if (pressure >= KIRA_L3_Q7_FLUSH_BATCH) {
+        score += 24;
+    }
+
+    if (ring->cap_bytes >= KIRA_HUGEPAGE_SIZE && !ring->arena.hugepage_hint) {
+        score += 8;
+    }
+    if (unp != NULL) {
+        if (unp->send_zc_enabled && op_bytes > 0u && op_bytes < KIRA_UNP_SEND_ZC_MIN_BYTES) {
+            score += 32;
+        }
+        if (unp->landlock_degraded != 0u) {
+            score += 12;
+        }
+    }
+    uint32_t inflight = atomic_load_explicit(&ring->csq_inflight, memory_order_acquire);
+    if (inflight >= (KIRA_L3_CSQ_SLOTS - 4u)) {
+        score += 24;
+    }
+
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_l3_ring_write
  *   requires:   ring != NULL, src != NULL (len readable bytes).
- *   ensures:    copies up to min(len, free_space) bytes in at most 2 contiguous
- *               wraparound memcpy segments and publishes head with memory_order_release.
+ *   ensures:    returns 0u if ring is invalid, removing, full, or src == NULL;
+ *               otherwise copies up to min(len, free_space) bytes in at most 2
+ *               contiguous wraparound memcpy segments and publishes head with release.
  *   terminates: always, in O(1) memcpy segments.
  *   effects:    mutates ring->arena.ptr and ring->head.
  */
-static size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t len) {
+size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t len) {
     if (!kira_l3_ring_is_valid(ring) || src == NULL || len == 0u) {
+        return 0u;
+    }
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
         return 0u;
     }
     size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
@@ -576,7 +715,7 @@ static size_t kira_l3_ring_write(kira_l3_ring_t *ring, const void *src, size_t l
  *   terminates: always, in O(1) memcpy segments.
  *   effects:    mutates dst and ring->tail.
  */
-static size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
+size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
     if (!kira_l3_ring_is_valid(ring) || dst == NULL || len == 0u) {
         return 0u;
     }
@@ -605,18 +744,21 @@ static size_t kira_l3_ring_read(kira_l3_ring_t *ring, void *dst, size_t len) {
 /*
  * Contract: kira_l3_ring_bridge_send_zc
  *   requires:   ring != NULL, unp != NULL.
- *   ensures:    returns true iff ring has >= KIRA_UNP_SEND_ZC_MIN_BYTES (4096) queued
- *               or Q7 pressure >= 96 (FLUSH_BATCH) and kira_unp_should_send_zc(unp, used) holds.
- *               Issues kira_huge_dontneed when ring is empty and mapped_len >= KIRA_HUGEPAGE_SIZE.
+ *   ensures:    returns true iff ring is valid, not removing, has valid used bytes,
+ *               and kira_unp_should_send_zc(unp, used) holds (used >= 4096).
+ *               Issues kira_huge_dontneed when ring is empty and mapped_len >= 2 MiB.
  *   terminates: always, in O(1) time.
  *   effects:    optional MADV_DONTNEED advisory when idle and empty.
  */
-static bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx_t *unp) {
+bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx_t *unp) {
     if (!kira_l3_ring_is_valid(ring) || unp == NULL) {
         return false;
     }
-    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+        return false;
+    }
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t used = head - tail;
     if (used > ring->cap_bytes) {
         return false;
@@ -626,6 +768,314 @@ static bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx
         return false;
     }
     return kira_unp_should_send_zc(unp, used);
+}
+
+/*
+ * Contract: kira_l3_ring_csq_insert
+ *   requires:   kira_l3_ring_is_valid(ring), out_token != NULL.
+ *   ensures:    - returns KIRA_UNP_ERR_INVAL if ring is invalid or out_token == NULL.
+ *               - returns KIRA_UNP_ERR_REMOVING if ring teardown is active.
+ *               - returns KIRA_UNP_ERR_FULL if all KIRA_L3_CSQ_SLOTS (64) are active.
+ *               - otherwise claims a free/terminal slot, bumps its 24-bit non-zero
+ *                 generation, publishes KIRA_L3_REQ_QUEUED, increments csq_inflight,
+ *                 writes a non-zero generation-tagged *out_token, returns KIRA_UNP_OK.
+ *   terminates: always, in at most KIRA_L3_CSQ_SLOTS (64) iterations.
+ *   effects:    mutates one csq_slots[i] and csq_inflight; writes *out_token.
+ */
+int kira_l3_ring_csq_insert(kira_l3_ring_t *ring,
+                            uint64_t user_ctx,
+                            uint32_t len,
+                            uint32_t sqe_flags,
+                            kira_l3_cancel_token_t *out_token) {
+    if (!kira_l3_ring_is_valid(ring) || out_token == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    *out_token = 0u;
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    uint32_t rgen = atomic_load_explicit(&ring->ring_gen, memory_order_acquire);
+    for (uint32_t i = 0u; i < KIRA_L3_CSQ_SLOTS; i++) {
+        kira_l3_csq_slot_t *slot = &ring->csq_slots[i];
+        uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+        if (st == KIRA_L3_REQ_EMPTY ||
+            st == KIRA_L3_REQ_COMPLETED ||
+            st == KIRA_L3_REQ_CANCELED) {
+            uint32_t old_gen =
+                (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+            uint32_t new_gen = kira_l3_csq_next_gen(old_gen);
+            uint64_t claiming_sg = kira_l3_csq_pack_sg(new_gen, i, KIRA_L3_REQ_CLAIMING);
+            if (atomic_compare_exchange_strong_explicit(
+                    &slot->state_gen, &cur_sg, claiming_sg,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+                    atomic_store_explicit(
+                        &slot->state_gen,
+                        kira_l3_csq_pack_sg(new_gen, i, KIRA_L3_REQ_EMPTY),
+                        memory_order_release);
+                    return KIRA_UNP_ERR_REMOVING;
+                }
+                slot->user_ctx = user_ctx;
+                slot->len = len;
+                slot->sqe_flags = sqe_flags;
+                slot->result = 0;
+                atomic_fetch_add_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+                atomic_store_explicit(
+                    &slot->state_gen,
+                    kira_l3_csq_pack_sg(new_gen, i, KIRA_L3_REQ_QUEUED),
+                    memory_order_release);
+                *out_token = kira_l3_csq_pack_token(new_gen, i, rgen);
+                return KIRA_UNP_OK;
+            }
+        }
+    }
+    return KIRA_UNP_ERR_FULL;
+}
+
+/*
+ * Contract: kira_l3_ring_csq_acquire
+ *   requires:   kira_l3_ring_is_valid(ring), token != 0.
+ *   ensures:    transitions matching QUEUED slot to DISPATCHED; rejects stale
+ *               ring_gen or slot_gen with KIRA_UNP_ERR_STALE, terminal states with
+ *               KIRA_UNP_ERR_DONE, teardown with KIRA_UNP_ERR_REMOVING.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    atomically updates slot->state_gen on success.
+ */
+int kira_l3_ring_csq_acquire(kira_l3_ring_t *ring, kira_l3_cancel_token_t token) {
+    if (!kira_l3_ring_is_valid(ring) || token == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_rgen = (uint32_t)(token & 0xFFFFFFFFu);
+    if (tok_rgen != atomic_load_explicit(&ring->ring_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_SLOT_SHIFT) & 0xFFu);
+    if (idx >= KIRA_L3_CSQ_SLOTS) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+    uint32_t tok_sgen =
+        (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (st == KIRA_L3_REQ_COMPLETED || st == KIRA_L3_REQ_CANCELED) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    if (st != KIRA_L3_REQ_QUEUED) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    uint64_t next_sg = kira_l3_csq_pack_sg(tok_sgen, idx, KIRA_L3_REQ_DISPATCHED);
+    if (atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return KIRA_UNP_OK;
+    }
+    return KIRA_UNP_ERR_RACE;
+}
+
+/*
+ * Contract: kira_l3_ring_csq_complete
+ *   requires:   kira_l3_ring_is_valid(ring), token != 0.
+ *   ensures:    atomically claims exclusive completion ownership
+ *               (QUEUED|DISPATCHED -> COMPLETED), records result, and decrements
+ *               csq_inflight exactly once. Rejects ABA generation mismatch with
+ *               KIRA_UNP_ERR_STALE and already terminal slots with KIRA_UNP_ERR_DONE.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    mutates slot->state_gen, slot->result, and ring->csq_inflight.
+ */
+int kira_l3_ring_csq_complete(kira_l3_ring_t *ring,
+                              kira_l3_cancel_token_t token,
+                              int32_t result) {
+    if (!kira_l3_ring_is_valid(ring) || token == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_rgen = (uint32_t)(token & 0xFFFFFFFFu);
+    if (tok_rgen != atomic_load_explicit(&ring->ring_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_SLOT_SHIFT) & 0xFFu);
+    if (idx >= KIRA_L3_CSQ_SLOTS) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_sgen =
+        (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (st == KIRA_L3_REQ_COMPLETED || st == KIRA_L3_REQ_CANCELED) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    if (st != KIRA_L3_REQ_QUEUED && st != KIRA_L3_REQ_DISPATCHED) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    uint64_t next_sg = kira_l3_csq_pack_sg(tok_sgen, idx, KIRA_L3_REQ_COMPLETED);
+    if (atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        slot->result = result;
+        atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+        return KIRA_UNP_OK;
+    }
+    uint32_t after_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (after_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t after_st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (after_st == KIRA_L3_REQ_COMPLETED || after_st == KIRA_L3_REQ_CANCELED) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    return KIRA_UNP_ERR_RACE;
+}
+
+/*
+ * Contract: kira_l3_ring_csq_cancel
+ *   requires:   kira_l3_ring_is_valid(ring), token != 0.
+ *   ensures:    atomically claims exclusive cancellation ownership
+ *               (QUEUED|DISPATCHED -> CANCELED), sets result = -125 (-ECANCELED),
+ *               decrements csq_inflight exactly once, and increments csq_canceled_total.
+ *               Returns KIRA_UNP_ERR_STALE on ABA generation mismatch and
+ *               KIRA_UNP_ERR_DONE if already COMPLETED or CANCELED.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    mutates slot->state_gen, slot->result, csq_inflight, csq_canceled_total.
+ */
+int kira_l3_ring_csq_cancel(kira_l3_ring_t *ring, kira_l3_cancel_token_t token) {
+    if (!kira_l3_ring_is_valid(ring) || token == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_rgen = (uint32_t)(token & 0xFFFFFFFFu);
+    if (tok_rgen != atomic_load_explicit(&ring->ring_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_SLOT_SHIFT) & 0xFFu);
+    if (idx >= KIRA_L3_CSQ_SLOTS) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_sgen =
+        (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    kira_l3_csq_slot_t *slot = &ring->csq_slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (st == KIRA_L3_REQ_COMPLETED || st == KIRA_L3_REQ_CANCELED) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    if (st != KIRA_L3_REQ_QUEUED && st != KIRA_L3_REQ_DISPATCHED) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    uint64_t next_sg = kira_l3_csq_pack_sg(tok_sgen, idx, KIRA_L3_REQ_CANCELED);
+    if (atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        slot->result = KIRA_L3_ERR_ECANCELED;
+        atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+        atomic_fetch_add_explicit(&ring->csq_canceled_total, 1u, memory_order_relaxed);
+        return KIRA_UNP_OK;
+    }
+    uint32_t after_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (after_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t after_st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (after_st == KIRA_L3_REQ_COMPLETED || after_st == KIRA_L3_REQ_CANCELED) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    return KIRA_UNP_ERR_RACE;
+}
+
+/*
+ * Contract: kira_l3_ring_csq_cancel_all
+ *   requires:   ring != NULL (or NULL for 0 return).
+ *   ensures:    sets ring->removing = true and atomically cancels all active
+ *               QUEUED/DISPATCHED slots, returning the number of slots canceled.
+ *   terminates: always, in KIRA_L3_CSQ_SLOTS (64) iterations.
+ *   effects:    mutates removing, active csq_slots, csq_inflight, csq_canceled_total.
+ */
+size_t kira_l3_ring_csq_cancel_all(kira_l3_ring_t *ring) {
+    if (!kira_l3_ring_is_valid(ring)) {
+        return 0u;
+    }
+    atomic_store_explicit(&ring->removing, true, memory_order_release);
+    size_t canceled = 0u;
+    for (uint32_t i = 0u; i < KIRA_L3_CSQ_SLOTS; i++) {
+        kira_l3_csq_slot_t *slot = &ring->csq_slots[i];
+        uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+        if (st == KIRA_L3_REQ_QUEUED || st == KIRA_L3_REQ_DISPATCHED) {
+            uint32_t sgen =
+                (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+            if (sgen == 0u) {
+                continue;
+            }
+            uint64_t next_sg = kira_l3_csq_pack_sg(sgen, i, KIRA_L3_REQ_CANCELED);
+            if (atomic_compare_exchange_strong_explicit(
+                    &slot->state_gen, &cur_sg, next_sg,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                slot->result = KIRA_L3_ERR_ECANCELED;
+                atomic_fetch_sub_explicit(&ring->csq_inflight, 1u, memory_order_acq_rel);
+                atomic_fetch_add_explicit(&ring->csq_canceled_total, 1u, memory_order_relaxed);
+                canceled++;
+            }
+        }
+    }
+    return canceled;
+}
+
+/*
+ * Contract: kira_l3_ring_csq_state
+ *   requires:   true (ring may be NULL; token may be 0 or stale).
+ *   ensures:    returns current kira_l3_req_state_t if ring is valid and both
+ *               ring_gen and slot_gen match token; otherwise KIRA_L3_REQ_EMPTY.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+kira_l3_req_state_t kira_l3_ring_csq_state(const kira_l3_ring_t *ring,
+                                           kira_l3_cancel_token_t token) {
+    if (!kira_l3_ring_is_valid(ring) || token == 0u) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t tok_rgen = (uint32_t)(token & 0xFFFFFFFFu);
+    if (tok_rgen != atomic_load_explicit(&ring->ring_gen, memory_order_acquire)) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_SLOT_SHIFT) & 0xFFu);
+    if (idx >= KIRA_L3_CSQ_SLOTS) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t tok_sgen =
+        (uint32_t)((token >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    uint64_t cur_sg =
+        atomic_load_explicit(&ring->csq_slots[idx].state_gen, memory_order_acquire);
+    uint32_t cur_sgen =
+        (uint32_t)((cur_sg >> KIRA_L3_CSQ_GEN_SHIFT) & KIRA_L3_CSQ_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t st = (uint32_t)(cur_sg & 0xFFFFFFFFu);
+    if (st > (uint32_t)KIRA_L3_REQ_CANCELED) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    return (kira_l3_req_state_t)st;
 }
 
 /*
@@ -847,7 +1297,7 @@ int kira_unp_selftest(void) {
         return -28;
     }
 
-    /* 11. R8 Layer-3 2 MiB HugePage SPSC ring, 2-segment wraparound, Q7 backpressure, SEND_ZC */
+    /* 11. Layer-3 2 MiB HugePage SPSC ring, 2-segment wraparound, Q7 backpressure, SEND_ZC */
     kira_l3_ring_t ring;
     if (kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK) {
         return -29;
@@ -903,9 +1353,71 @@ int kira_unp_selftest(void) {
     atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
     atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE + 4096u, memory_order_relaxed);
     if (kira_l3_ring_read(&ring, out_blk, sizeof(out_blk)) != 0u ||
-        kira_l3_ring_pressure_q7(&ring) != 127) {
+        kira_l3_ring_pressure_q7(&ring) != 127 ||
+        kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u) != 127) {
         kira_l3_ring_destroy(&ring);
         return -37;
+    }
+
+    /* 12. 0-float INT8 Q7 anomaly guard checks */
+    atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring.head, 0u, memory_order_relaxed);
+    if (kira_l3_ring_anomaly_guard_i8(NULL, &ctx, 0u, 4096u) != 127 ||
+        kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, KIRA_HUGEPAGE_SIZE + 1u) != 127 ||
+        kira_l3_ring_anomaly_guard_i8(&ring, &ctx,
+            KIRA_UNP_SQE_ASYNC | KIRA_UNP_SQE_BUFFER_SELECT, 4096u) != 127 ||
+        kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u) >= KIRA_L3_Q7_ANOMALY_BLOCK) {
+        kira_l3_ring_destroy(&ring);
+        return -38;
+    }
+    /* Sub-4 KiB SEND_ZC anomaly increases score */
+    if (kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 512u) < 32) {
+        kira_l3_ring_destroy(&ring);
+        return -39;
+    }
+
+    /* 13. IoCsq-style generation-token cancel safety & ABA rejection */
+    kira_l3_cancel_token_t tok1 = 0u;
+    kira_l3_cancel_token_t tok2 = 0u;
+    if (kira_l3_ring_csq_insert(&ring, 0x1111ULL, 4096u, 0u, &tok1) != KIRA_UNP_OK ||
+        tok1 == 0u ||
+        kira_l3_ring_csq_state(&ring, tok1) != KIRA_L3_REQ_QUEUED ||
+        kira_l3_ring_csq_acquire(&ring, tok1) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_state(&ring, tok1) != KIRA_L3_REQ_DISPATCHED ||
+        kira_l3_ring_csq_cancel(&ring, tok1) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_state(&ring, tok1) != KIRA_L3_REQ_CANCELED ||
+        kira_l3_ring_csq_complete(&ring, tok1, 0) != KIRA_UNP_ERR_DONE ||
+        kira_l3_ring_csq_cancel(&ring, tok1) != KIRA_UNP_ERR_DONE) {
+        kira_l3_ring_destroy(&ring);
+        return -40;
+    }
+    /* Reusing the slot increments generation; old tok1 must be rejected as STALE */
+    if (kira_l3_ring_csq_insert(&ring, 0x2222ULL, 4096u, 0u, &tok2) != KIRA_UNP_OK ||
+        tok2 == tok1 ||
+        kira_l3_ring_csq_complete(&ring, tok1, 0) != KIRA_UNP_ERR_STALE ||
+        kira_l3_ring_csq_cancel(&ring, tok1) != KIRA_UNP_ERR_STALE ||
+        kira_l3_ring_csq_complete(&ring, tok2, 4096) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_state(&ring, tok2) != KIRA_L3_REQ_COMPLETED) {
+        kira_l3_ring_destroy(&ring);
+        return -41;
+    }
+    /* Teardown cancel_all blocks new inserts and cancels active requests */
+    kira_l3_cancel_token_t tok3 = 0u;
+    if (kira_l3_ring_csq_insert(&ring, 0x3333ULL, 4096u, 0u, &tok3) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_cancel_all(&ring) != 1u ||
+        kira_l3_ring_csq_state(&ring, tok3) != KIRA_L3_REQ_CANCELED ||
+        kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u) != 127 ||
+        kira_l3_ring_csq_insert(&ring, 0x4444ULL, 4096u, 0u, &tok3) != KIRA_UNP_ERR_REMOVING) {
+        kira_l3_ring_destroy(&ring);
+        return -42;
+    }
+    kira_l3_ring_destroy(&ring);
+
+    /* Re-init at same address bumps ring_gen; old tok2 must remain invalid/stale */
+    if (kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_state(&ring, tok2) != KIRA_L3_REQ_EMPTY) {
+        kira_l3_ring_destroy(&ring);
+        return -43;
     }
     kira_l3_ring_destroy(&ring);
 

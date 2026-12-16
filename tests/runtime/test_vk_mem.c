@@ -11,8 +11,6 @@
 
 static uint32_t g_tests_passed = 0u;
 
-static double test_abs(double x) { return x < 0.0 ? -x : x; }
-
 #define RUN_TEST(fn)              \
     do {                          \
         fn();                     \
@@ -48,8 +46,10 @@ static void test_pool_init_and_validation(void) {
     assert(stats.free_block_count == 1u);
     assert(stats.largest_free_block == 1024u * 1024u);
     assert(stats.smallest_free_block == 1024u * 1024u);
-    assert(test_abs(stats.utilization_ratio - 0.0) < 1e-9);
-    assert(test_abs(stats.external_fragmentation - 0.0) < 1e-9);
+    assert(stats.utilization_q16 == 0u);
+    assert(stats.utilization_bps == 0u);
+    assert(stats.external_fragmentation_q16 == 0u);
+    assert(stats.external_fragmentation_bps == 0u);
 
     /* Invalid alignment and zero size must fail cleanly */
     kira_vkmem_alloc_t a;
@@ -261,7 +261,10 @@ static void test_best_fit_and_coalescing(void) {
     assert(after.alloc_count == 0u);
     assert(after.free_block_count == 1u);
     assert(after.largest_free_block == 32768u);
-    assert(test_abs(after.external_fragmentation - 0.0) < 1e-9);
+    assert(after.utilization_q16 == 0u);
+    assert(after.utilization_bps == 0u);
+    assert(after.external_fragmentation_q16 == 0u);
+    assert(after.external_fragmentation_bps == 0u);
     assert(kira_vkmem_validate(&pool) == KIRA_VKMEM_OK);
 
     kira_vkmem_pool_destroy(&pool);
@@ -291,9 +294,11 @@ static void test_fragmentation_telemetry_and_oom(void) {
 
     kira_vkmem_stats_t stats;
     assert(kira_vkmem_get_stats(&pool, &stats) == KIRA_VKMEM_OK);
-    assert(test_abs(stats.utilization_ratio - 1.0) < 1e-9);
+    assert(stats.utilization_q16 == KIRA_VKMEM_Q16_ONE);
+    assert(stats.utilization_bps == KIRA_VKMEM_BPS_ONE);
     assert(stats.free_block_count == 0u);
-    assert(test_abs(stats.external_fragmentation - 0.0) < 1e-9);
+    assert(stats.external_fragmentation_q16 == 0u);
+    assert(stats.external_fragmentation_bps == 0u);
 
     /* Checkerboard free: free indices 0, 2, 4, 6 -> 4 x 2 KiB = 8 KiB free, largest = 2 KiB */
     for (int i = 0; i < 8; i += 2) {
@@ -305,9 +310,11 @@ static void test_fragmentation_telemetry_and_oom(void) {
     assert(stats.free_bytes == 8192u);
     assert(stats.free_block_count == 4u);
     assert(stats.largest_free_block == 2048u);
-    assert(test_abs(stats.utilization_ratio - 0.5) < 1e-9);
+    assert(stats.utilization_q16 == (KIRA_VKMEM_Q16_ONE / 2u));
+    assert(stats.utilization_bps == (KIRA_VKMEM_BPS_ONE / 2u));
     /* External fragmentation = 1 - (2048 / 8192) = 0.75 */
-    assert(test_abs(stats.external_fragmentation - 0.75) < 1e-9);
+    assert(stats.external_fragmentation_q16 == ((KIRA_VKMEM_Q16_ONE * 3u) / 4u));
+    assert(stats.external_fragmentation_bps == ((KIRA_VKMEM_BPS_ONE * 3u) / 4u));
 
     /* 4 KiB request must fail due to fragmentation despite 8 KiB total free */
     assert(kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &extra) ==

@@ -7,6 +7,10 @@
 
 _Static_assert(sizeof(kira_ll_ruleset_t) < 65536U,
                "kira_ll_ruleset_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_ll_domain_t) >= 65536U,
+               "kira_ll_domain_t (~304 KiB) exceeds 64 KiB stack limit; use kira_ll_domain_arena_*");
+_Static_assert(sizeof(kira_ll_domain_t) <= KIRA_HUGEPAGE_SIZE,
+               "kira_ll_domain_t must fit inside a 2 MiB MADV_HUGEPAGE arena");
 
 #include <ctype.h>
 #include <errno.h>
@@ -976,6 +980,105 @@ kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
         }
     }
     return KIRA_LL_ALLOW;
+}
+
+/*
+ * Contract: kira_ll_domain_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    allocates a 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier
+ *               (KIRA_HUGE_TIER_2M), zero-initializes arena->dom (~304 KiB),
+ *               and returns KIRA_LL_OK; on error zeroes *arena and returns
+ *               KIRA_LL_ERR_ARGS or KIRA_LL_ERR_BUFSIZE.
+ *   terminates: always (O(1) mmap + madvise).
+ *   effects:    allocates 2 MiB HugePage-advised mapping and writes *arena.
+ */
+int kira_ll_domain_arena_init(kira_ll_domain_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    kira_huge_buf_t buf;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&buf);
+        return KIRA_LL_ERR_BUFSIZE;
+    }
+
+    arena->arena_ptr = buf.ptr;
+    arena->arena_mapped_len = buf.mapped_len;
+    arena->arena_hugepage = buf.hugepage_hint;
+    arena->dom = (kira_ll_domain_t *)buf.ptr;
+    kira_ll_domain_init(arena->dom);
+    return KIRA_LL_OK;
+}
+
+/*
+ * Contract: kira_ll_domain_arena_free
+ *   requires:   arena == NULL or initialized kira_ll_domain_arena_t.
+ *   ensures:    unmaps/frees the 2 MiB MADV_HUGEPAGE arena and zeroes *arena.
+ *   terminates: always (O(1)).
+ *   effects:    releases arena mapping/memory and clears *arena.
+ */
+void kira_ll_domain_arena_free(kira_ll_domain_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_buf_t buf;
+    buf.ptr = arena->arena_ptr;
+    buf.mapped_len = arena->arena_mapped_len;
+    buf.hugepage_hint = arena->arena_hugepage;
+    kira_huge_free(&buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_ll_domain_arena_valid
+ *   requires:   arena may be NULL.
+ *   ensures:    returns true iff arena != NULL, dom != NULL, arena_ptr == dom,
+ *               and mapped_len (when non-zero) covers sizeof(kira_ll_domain_t).
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+bool kira_ll_domain_arena_valid(const kira_ll_domain_arena_t *arena) {
+    if (arena == NULL || arena->dom == NULL || arena->arena_ptr == NULL) {
+        return false;
+    }
+    if (arena->arena_ptr != (const void *)arena->dom) {
+        return false;
+    }
+    if (arena->arena_mapped_len > 0U &&
+        arena->arena_mapped_len < sizeof(kira_ll_domain_t)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_ll_domain_arena_get
+ *   requires:   arena may be NULL.
+ *   ensures:    returns arena->dom iff kira_ll_domain_arena_valid(arena), else NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+kira_ll_domain_t *kira_ll_domain_arena_get(kira_ll_domain_arena_t *arena) {
+    return kira_ll_domain_arena_valid(arena) ? arena->dom : NULL;
+}
+
+/*
+ * Contract: kira_ll_domain_arena_reset
+ *   requires:   arena != NULL.
+ *   ensures:    re-zeroes *arena->dom in place without unmapping the 2 MiB arena;
+ *               returns KIRA_LL_OK if valid, else KIRA_LL_ERR_ARGS.
+ *   terminates: always (O(1)).
+ *   effects:    zeroes *arena->dom on KIRA_LL_OK.
+ */
+int kira_ll_domain_arena_reset(kira_ll_domain_arena_t *arena) {
+    if (!kira_ll_domain_arena_valid(arena)) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    kira_ll_domain_init(arena->dom);
+    return KIRA_LL_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -2325,13 +2428,29 @@ int kira_ll_risk_selftest(void) {
         return -7;
     }
 
-    /* 4. Domain stacking reduces risk monotonically */
-    kira_ll_domain_t *dom = (kira_ll_domain_t *)(void *)(pool + 4);
-    kira_ll_domain_init(dom);
+    /* 4. Domain stacking reduces risk monotonically (via 2 MiB MADV_HUGEPAGE domain arena) */
+    kira_ll_domain_arena_t dom_arena;
+    if (kira_ll_domain_arena_init(&dom_arena) != KIRA_LL_OK ||
+        !kira_ll_domain_arena_valid(&dom_arena) ||
+        kira_ll_domain_arena_get(&dom_arena) == NULL) {
+        kira_ll_domain_arena_free(&dom_arena);
+        kira_huge_free(&arena);
+        return -8;
+    }
+    kira_ll_domain_t *dom = kira_ll_domain_arena_get(&dom_arena);
     if (kira_ll_domain_push_ruleset(dom, &pool[1]) != KIRA_LL_OK ||
         kira_ll_domain_push_ruleset(dom, &pool[0]) != KIRA_LL_OK ||
         kira_ll_score_domain_risk(dom, &rep) != KIRA_LL_OK ||
-        rep.level != KIRA_LL_RISK_LOW || rep.score != 0) {
+        rep.level != KIRA_LL_RISK_LOW || rep.score != 0 ||
+        kira_ll_domain_arena_reset(&dom_arena) != KIRA_LL_OK ||
+        dom->layer_count != 0U) {
+        kira_ll_domain_arena_free(&dom_arena);
+        kira_huge_free(&arena);
+        return -8;
+    }
+    kira_ll_domain_arena_free(&dom_arena);
+    if (kira_ll_domain_arena_valid(&dom_arena) ||
+        kira_ll_domain_arena_get(&dom_arena) != NULL) {
         kira_huge_free(&arena);
         return -8;
     }
@@ -2773,9 +2892,11 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
 /*
  * Contract: kira_ll_eval_syscall_anomaly
  *   requires:   out_verdict != NULL.
- *   ensures:    computes 0-float INT8 anomaly score in [0, 100], level, flags,
- *               and fail-closed block flag (true when score >= 50 or ev == NULL);
- *               returns KIRA_LL_ERR_ANOMALY when blocked, else KIRA_LL_OK.
+ *   ensures:    validates ev (op, decision, syscall_errno, port, req_rights, ABI),
+ *               computes 0-float INT8 anomaly score in [0, 100], level, flags,
+ *               and fail-closed block flag (true when score >= 50, ev == NULL,
+ *               or ev has invalid enum/errno/port); returns KIRA_LL_ERR_ANOMALY
+ *               when blocked, else KIRA_LL_OK.
  *   terminates: always (O(1)).
  *   effects:    writes *out_verdict.
  */
@@ -2798,37 +2919,89 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
     int32_t acc = 0;
     uint32_t flags = 0U;
 
+    bool valid_op = ((int)ev->op >= (int)KIRA_LL_OP_PATH_ACCESS &&
+                     (int)ev->op <= (int)KIRA_LL_OP_RULESET_LOAD);
+    bool valid_decision = (ev->decision == KIRA_LL_ALLOW ||
+                           ev->decision == KIRA_LL_DENY ||
+                           ev->decision == KIRA_LL_DENY_TRAVERSAL ||
+                           ev->decision == KIRA_LL_DENY_INVALID);
+    if (!valid_op || !valid_decision || ev->syscall_errno < 0) {
+        flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
+        acc += 50;
+    }
+
     if (ev->traversal_detected || ev->decision == KIRA_LL_DENY_TRAVERSAL) {
         flags |= KIRA_LL_ANOM_FLAG_TRAVERSAL;
         acc += 35;
     }
-    if (ev->symlink_eloop) {
+
+    bool is_eloop = ev->symlink_eloop;
+#ifdef ELOOP
+    if (ev->syscall_errno == ELOOP) {
+        is_eloop = true;
+    }
+#endif
+    if (is_eloop) {
         flags |= KIRA_LL_ANOM_FLAG_SYMLINK_ELOOP;
         acc += 40;
     }
+
     if (ev->decision == KIRA_LL_DENY_INVALID) {
         flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
         acc += 30;
     }
-    if (ev->op == KIRA_LL_OP_NET_BIND && ev->port > 0U && ev->port < 1024U) {
+
+    if ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) && ev->port == 0U) {
+        flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
+        acc += 30;
+    } else if (ev->op == KIRA_LL_OP_NET_BIND && ev->port < 1024U) {
         flags |= KIRA_LL_ANOM_FLAG_PRIV_PORT_BIND;
         acc += 20;
     }
+
     if (ev->op == KIRA_LL_OP_IOCTL_DEV || (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL) {
         flags |= KIRA_LL_ANOM_FLAG_IOCTL_PROBE;
         acc += 25;
     }
-    if (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN ||
-        (ev->require_landlock &&
-         ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
-          ev->abi_version < (int32_t)KIRA_LL_ABI_V4))) {
+
+    if (ev->op == KIRA_LL_OP_PATH_ACCESS) {
+        if ((ev->req_rights & (KIRA_LL_FS_MAKE_CHAR | KIRA_LL_FS_MAKE_BLOCK)) != 0ULL) {
+            acc += 20;
+        }
+        if ((ev->req_rights & KIRA_LL_FS_WRITE_FILE) != 0ULL &&
+            (ev->req_rights & KIRA_LL_FS_EXECUTE) != 0ULL) {
+            acc += 15;
+        }
+    }
+
+    bool abi_downgrade = (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN) ||
+                         (ev->require_landlock &&
+                          ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
+                           ev->abi_version < (int32_t)KIRA_LL_ABI_V4));
+#if defined(ENOSYS) && defined(EOPNOTSUPP)
+    if (ev->require_landlock &&
+        (ev->syscall_errno == ENOSYS || ev->syscall_errno == EOPNOTSUPP)) {
+        abi_downgrade = true;
+    }
+#endif
+    if (abi_downgrade) {
         flags |= KIRA_LL_ANOM_FLAG_ABI_DOWNGRADE;
         acc += 30;
     }
+
     if (ev->op == KIRA_LL_OP_IPC_SCOPE && ev->abi_version < (int32_t)KIRA_LL_ABI_V6) {
         flags |= KIRA_LL_ANOM_FLAG_UNSCOPED_IPC;
         acc += 15;
     }
+
+#if defined(EPERM) && defined(EACCES)
+    if ((ev->syscall_errno == EPERM || ev->syscall_errno == EACCES) &&
+        ev->decision == KIRA_LL_ALLOW) {
+        flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
+        acc += 30;
+    }
+#endif
+
     if (ev->decision == KIRA_LL_DENY) {
         acc += 15;
     }
@@ -2906,7 +3079,9 @@ void kira_ll_audit_table_free(kira_ll_audit_table_t *tbl) {
 
 /*
  * Contract: kira_ll_audit_table_record
- *   requires:   tbl != NULL, tbl->arena_ptr != NULL, tbl->capacity > 0, ev != NULL.
+ *   requires:   tbl != NULL, tbl->arena_ptr != NULL, tbl->capacity > 0,
+ *               tbl->capacity <= tbl->arena_mapped_len / sizeof(kira_ll_audit_entry_t)
+ *               (when arena_mapped_len > 0), ev != NULL.
  *   ensures:    evaluates syscall anomaly via 0-float INT8 guard, appends entry
  *               into the circular 2 MiB MADV_HUGEPAGE audit ring, updates denial
  *               counter, and returns KIRA_LL_ERR_ANOMALY if blocked else KIRA_LL_OK.
@@ -2917,6 +3092,10 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
                                const kira_ll_syscall_event_t *ev,
                                kira_ll_anomaly_verdict_t *out_verdict) {
     if (tbl == NULL || tbl->arena_ptr == NULL || tbl->capacity == 0U || ev == NULL) {
+        return KIRA_LL_ERR_ARGS;
+    }
+    if (tbl->arena_mapped_len > 0U &&
+        tbl->capacity > (tbl->arena_mapped_len / sizeof(kira_ll_audit_entry_t))) {
         return KIRA_LL_ERR_ARGS;
     }
 
@@ -2954,12 +3133,14 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
  * Contract: kira_ll_enforcement_selftest
  *   requires:   true.
  *   ensures:    verifies kernel ABI probe, O_NOFOLLOW/O_PATH confinement,
- *               0-float INT8 LSM syscall anomaly guard, and >4 MiB 2 MiB-aligned
- *               MADV_HUGEPAGE audit table allocation/recording; returns KIRA_LL_OK
- *               iff all checks pass.
+ *               0-float INT8 LSM syscall anomaly guard (including invalid op,
+ *               port 0, and ELOOP), and >4 MiB 2 MiB-aligned MADV_HUGEPAGE audit
+ *               table allocation/recording with < 1 KiB stack frame; returns
+ *               KIRA_LL_OK iff all checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    allocates and frees a 6 MiB MADV_HUGEPAGE audit arena; performs
- *               read-only O_PATH opens and optional forked child enforcement check.
+ *   effects:    allocates and frees a 6 MiB MADV_HUGEPAGE audit arena and a
+ *               2 MiB ruleset arena; performs read-only O_PATH opens and
+ *               optional forked child enforcement check.
  */
 int kira_ll_enforcement_selftest(void) {
     /* 1. Verify kernel ABI probe returns non-error (>= 0) */
@@ -3020,6 +3201,19 @@ int kira_ll_enforcement_selftest(void) {
         kira_ll_audit_table_free(&tbl);
         return -6;
     }
+
+    /* Hardened invalid-op & port-0 fail-closed checks */
+    kira_ll_syscall_event_t ev_inv;
+    memset(&ev_inv, 0, sizeof(ev_inv));
+    ev_inv.op = (kira_ll_syscall_op_t)99;
+    ev_inv.decision = KIRA_LL_ALLOW;
+    ev_inv.abi_version = (int32_t)KIRA_LL_ABI_V6;
+    kira_ll_anomaly_verdict_t v_inv;
+    if (kira_ll_eval_syscall_anomaly(&ev_inv, 0U, &v_inv) != KIRA_LL_ERR_ANOMALY ||
+        !v_inv.block || (v_inv.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
     kira_ll_audit_table_free(&tbl);
 
     /* 4. Verify fail-closed enforcement on NULL ruleset and in forked child if ABI >= 1 */
@@ -3031,12 +3225,24 @@ int kira_ll_enforcement_selftest(void) {
     if (kernel_abi >= 1) {
         pid_t pid = fork();
         if (pid == 0) {
-            kira_ll_ruleset_t rs = kira_ll_ruleset_init((uint32_t)kernel_abi);
-            rs.scoped = 0ULL;
-            if (kira_ll_add_path_rule(&rs, "/usr", KIRA_LL_FS_RO) != KIRA_LL_OK) {
+            kira_huge_buf_t rs_arena;
+            if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &rs_arena) ||
+                !kira_huge_truss_buf_valid(&rs_arena, KIRA_HUGEPAGE_SIZE)) {
+                kira_huge_free(&rs_arena);
                 _exit(2);
             }
-            int rc = kira_ll_enforce_ruleset(&rs, false, false, NULL);
+            kira_ll_ruleset_t *rs = (kira_ll_ruleset_t *)rs_arena.ptr;
+            if (kira_ll_ruleset_init_at(rs, (uint32_t)kernel_abi) != KIRA_LL_OK) {
+                kira_huge_free(&rs_arena);
+                _exit(2);
+            }
+            rs->scoped = 0ULL;
+            if (kira_ll_add_path_rule(rs, "/usr", KIRA_LL_FS_RO) != KIRA_LL_OK) {
+                kira_huge_free(&rs_arena);
+                _exit(2);
+            }
+            int rc = kira_ll_enforce_ruleset(rs, false, false, NULL);
+            kira_huge_free(&rs_arena);
             _exit((rc == KIRA_LL_OK || rc == KIRA_LL_DEGRADED_NET) ? 0 : 3);
         }
         if (pid > 0) {

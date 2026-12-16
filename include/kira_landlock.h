@@ -244,6 +244,20 @@ kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
                                             uint16_t port,
                                             uint64_t req_rights);
 
+/* 2 MiB MADV_HUGEPAGE arena allocator for kira_ll_domain_t (~304 KiB; never stack-allocate) */
+typedef struct {
+    kira_ll_domain_t *dom;
+    void             *arena_ptr;
+    size_t            arena_mapped_len;
+    bool              arena_hugepage;
+} kira_ll_domain_arena_t;
+
+int               kira_ll_domain_arena_init(kira_ll_domain_arena_t *arena);
+void              kira_ll_domain_arena_free(kira_ll_domain_arena_t *arena);
+bool              kira_ll_domain_arena_valid(const kira_ll_domain_arena_t *arena);
+kira_ll_domain_t *kira_ll_domain_arena_get(kira_ll_domain_arena_t *arena);
+int               kira_ll_domain_arena_reset(kira_ll_domain_arena_t *arena);
+
 /* Declarative text policy compiler */
 int kira_ll_compile_policy(const char *policy_text,
                            kira_ll_ruleset_t *out_rs,

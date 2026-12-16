@@ -21,7 +21,7 @@
 #define KIRA_FB_SEGV_MTESERR 9
 #define KIRA_FB_ILL_PACAUTH  9
 
-/* R4 Layer-3 VEH/VCH ring & Guard EH continuation limits */
+/* VEH/VCH ring & Guard EH continuation limits */
 #define KIRA_FB_VEH_MAX_SLOTS       16u
 #define KIRA_FB_VEH_STAGE_PRE       0u
 #define KIRA_FB_VEH_STAGE_POST      1u
@@ -79,6 +79,14 @@ _Static_assert(sizeof(kira_fb_ehcont_view_t) < 65536u,
                "kira_fb_ehcont_view_t must stay below 64 KiB stack frame limit");
 _Static_assert(sizeof(kira_fb_unwind_entry_t[128]) < 65536u,
                "selftest ext_entries[128] must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_fb_sud_bounds_t) < 65536u,
+               "kira_fb_sud_bounds_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_fb_step_in_t) < 65536u,
+               "kira_fb_step_in_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_fb_unwind_entry_t[128]) + sizeof(kira_fb_arena_view_t) +
+                   sizeof(kira_fb_unwind_ctx_t) + sizeof(kira_fb_veh_ring_t) +
+                   sizeof(kira_fb_user_dispatch_req_t) + sizeof(kira_fb_user_dispatch_plan_t) < 65536u,
+               "combined fault_bridge selftest structs must stay below 64 KiB stack frame limit");
 
 /*
  * Contract:
@@ -707,6 +715,17 @@ kira_fb_err_t kira_fb_prepare_user_dispatch(const kira_fb_user_dispatch_req_t *r
     }
 
     if (req->sud_bounds != NULL) {
+        if (req->sud_bounds->selector_addr != 0ULL) {
+            if (req->sud_bounds->selector_val > 1u) {
+                return KIRA_FB_ERR_INVALID;
+            }
+            if (req->sud_bounds->selector_val == 0u &&
+                req->fault_rec != NULL &&
+                req->fault_rec->posix_sig == KIRA_FB_SIG_SYS &&
+                req->fault_rec->posix_code == KIRA_FB_SYS_USER_DISPATCH) {
+                return KIRA_FB_ERR_INVALID;
+            }
+        }
         if (req->sud_bounds->excl_start != 0ULL || req->sud_bounds->excl_end != 0ULL) {
             if (req->sud_bounds->excl_start == 0ULL ||
                 req->sud_bounds->excl_start >= req->sud_bounds->excl_end) {
@@ -1230,7 +1249,7 @@ static int kira_fb_veh_ring_dispatch(const kira_fb_veh_ring_t *ring,
         return KIRA_FB_ERR_CONTENDED;
     }
     for (uint32_t i = 0u; i < n; ++i) {
-        if (snap[i].stage == stage && snap[i].fn != NULL) {
+        if (snap[i].stage == stage && snap[i].fn != NULL && snap[i].handler_pc != 0ULL) {
             if (snap[i].fn(rec, snap[i].user_ctx) == KIRA_FB_VEH_CONTINUE_EXEC) {
                 return KIRA_FB_VEH_CONTINUE_EXEC;
             }
@@ -1365,8 +1384,9 @@ static bool kira_fb_ehcont_view_contains(const kira_fb_ehcont_view_t *view,
  *   requires:   ctx, step may be NULL; ehcont, abins, open_req may be NULL if unused;
  *               load_q7 in [0, 127].
  *   ensures:    0-float INT8 dispatch guard returning [0, 127] (fail-closed 127 on NULL
- *               ctx/step or load_q7 >= 120). Combines unwind anomaly score, Guard EH
- *               continuation check, cross-namespace kira_abins_ctx_t anomaly, and Q7 load.
+ *               ctx/step, mismatched abins/open_req, or load_q7 >= 120). Combines unwind
+ *               anomaly score, Guard EH continuation check, cross-namespace
+ *               kira_abins_ctx_t anomaly, and Q7 load.
  *   terminates: always, bounded by unwind/ehcont/abins checks.
  *   effects:    pure; zero floating-point operations, zero mutations.
  */
@@ -1377,6 +1397,9 @@ static int8_t kira_fb_score_dispatch_guard_i8(const kira_fb_unwind_ctx_t *ctx,
                                               const kira_abins_open_req_t *open_req,
                                               int8_t load_q7) {
     if (ctx == NULL || step == NULL || load_q7 < 0 || load_q7 >= 120) {
+        return (int8_t)127;
+    }
+    if ((abins != NULL) != (open_req != NULL)) {
         return (int8_t)127;
     }
     int32_t score = (int32_t)kira_fb_score_unwind_anomaly_i8(ctx, step);
@@ -1596,20 +1619,24 @@ int kira_fb_layer3_selftest(void) {
         return -118;
     }
 
+    const size_t arena_6m = 3u * KIRA_HUGEPAGE_SIZE;
     kira_huge_buf_t huge_buf;
     kira_fb_arena_view_t huge_view;
-    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
+    if (!kira_huge_alloc_tier(arena_6m, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
         return -119;
     }
-    if (kira_fb_arena_view_bind_huge(&huge_view, &huge_buf, KIRA_HUGEPAGE_SIZE) != KIRA_FB_OK ||
-        huge_view.capacity < 1024u) {
+    if (kira_fb_arena_view_bind_huge(&huge_view, &huge_buf, arena_6m) != KIRA_FB_OK ||
+        huge_view.capacity < 100000u) {
         kira_huge_free(&huge_buf);
         return -120;
     }
     kira_huge_free(&huge_buf);
 
-    /* 0-float INT8 dispatch guard (with Q7 backpressure) */
-    if (kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, NULL, NULL, 120) != 127) {
+    /* 0-float INT8 dispatch guard (with Q7 backpressure and mismatched abins pair) */
+    kira_abins_ctx_t dummy_abins;
+    memset(&dummy_abins, 0, sizeof(dummy_abins));
+    if (kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, NULL, NULL, 120) != 127 ||
+        kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, &dummy_abins, NULL, 0) != 127) {
         return -121;
     }
     (void)kira_fb_veh_ring_dispatch(&veh, &rec, KIRA_FB_VEH_STAGE_PRE);
