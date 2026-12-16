@@ -16,6 +16,15 @@
  * 0-float INT8 trap anomaly scoring.
  */
 
+/* Compile-time invariants: 2 MiB HugePage floor, INT8 anomaly ceiling, stack safety */
+_Static_assert(KIRA_HUGEPAGE_SIZE == ((size_t)2U * 1024U * 1024U),
+               "Kira-MachGuard requires 2 MiB HugePage arena floor");
+_Static_assert(KIRA_MG_ANOMALY_MAX_SCORE == 127U,
+               "0-float INT8 anomaly score ceiling must fit signed int8_t");
+_Static_assert(sizeof(kira_mg_port_table_t) + sizeof(kira_mg_guarded_fd_table_t) +
+               sizeof(kira_mg_seq_tracker_t) + sizeof(kira_mg_arena_t) < 65536U,
+               "Combined guard tables must remain well below 64 KiB stack limit");
+
 /*
  * Contract: port_table_valid
  *   requires:   table may be NULL
@@ -54,7 +63,8 @@ static uint32_t next_generation_value(kira_mg_port_table_t *table) {
  * Contract: arena_header_ro
  *   requires:   arena may be NULL
  *   ensures:    returns a validated const pointer to the arena header if the
- *               arena is initialized and large enough, else NULL.
+ *               arena is initialized, large enough, and audit_capacity/head
+ *               fit within usable_bytes, else NULL.
  *   terminates: O(1)
  *   effects:    none (pure)
  */
@@ -70,7 +80,16 @@ static const kira_mg_arena_header_t *arena_header_ro(const kira_mg_arena_t *aren
     if (hdr->magic != KIRA_MG_ARENA_MAGIC ||
         hdr->version != KIRA_MG_ARENA_VERSION ||
         hdr->arena_bytes < sizeof(kira_mg_arena_header_t) ||
+        hdr->arena_bytes > arena->usable_bytes ||
         hdr->audit_count > hdr->audit_capacity) {
+        return NULL;
+    }
+    uint64_t payload_bytes = hdr->arena_bytes - (uint64_t)sizeof(kira_mg_arena_header_t);
+    uint64_t max_slots = payload_bytes / (uint64_t)sizeof(kira_mg_audit_event_t);
+    if ((uint64_t)hdr->audit_capacity > max_slots) {
+        return NULL;
+    }
+    if (hdr->audit_capacity > 0U && hdr->audit_head >= hdr->audit_capacity) {
         return NULL;
     }
     return hdr;
@@ -463,15 +482,26 @@ kira_mg_verdict_t kira_mach_guard_verify_voucher(const kira_mg_voucher_desc_t *v
     if (voucher->depth > KIRA_MG_VOUCHER_MAX_DEPTH) {
         return KIRA_MG_DENY_VOUCHER;
     }
+    if (voucher->depth == 0U && voucher->parent_handle != 0U) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
+    if (voucher->depth > 0U && voucher->parent_handle == 0U) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
     if (voucher->parent_handle == voucher->handle) {
         return KIRA_MG_DENY_VOUCHER;
     }
-    if (voucher->eff_prio < voucher->base_prio) {
+    if (voucher->base_prio > KIRA_MG_VOUCHER_MAX_PRIO ||
+        voucher->eff_prio > KIRA_MG_VOUCHER_MAX_PRIO ||
+        voucher->eff_prio < voucher->base_prio) {
         return KIRA_MG_DENY_VOUCHER;
     }
 
     bool trusted_domain =
         (caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
+    if ((voucher->owner_pid == 0U || caller_pid == 0U) && !trusted_domain) {
+        return KIRA_MG_DENY_VOUCHER;
+    }
     if (voucher->owner_pid != caller_pid && !trusted_domain) {
         return KIRA_MG_DENY_VOUCHER;
     }
@@ -1315,7 +1345,11 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
                                                  int32_t trap_num,
                                                  uint32_t caller_domain,
                                                  uint8_t *out_score) {
-    if (tracker == NULL || tracker->magic != KIRA_MG_SEQ_MAGIC) {
+    if (tracker == NULL || tracker->magic != KIRA_MG_SEQ_MAGIC ||
+        tracker->head >= KIRA_MG_SEQ_WINDOW ||
+        tracker->count > KIRA_MG_SEQ_WINDOW ||
+        tracker->threshold == 0U ||
+        tracker->threshold > KIRA_MG_ANOMALY_MAX_SCORE) {
         if (out_score != NULL) {
             *out_score = (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
         }
@@ -1412,6 +1446,324 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
         return KIRA_MG_DENY_ANOMALY;
     }
     return base_verdict;
+}
+
+/*
+ * Contract: fd_table_valid
+ *   requires:   table may be NULL
+ *   ensures:    returns true iff table != NULL, magic == KIRA_MG_FD_TABLE_MAGIC,
+ *               and active_count <= KIRA_MG_FD_TABLE_MAX.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool fd_table_valid(const kira_mg_guarded_fd_table_t *table) {
+    return table != NULL &&
+           table->magic == KIRA_MG_FD_TABLE_MAGIC &&
+           table->active_count <= KIRA_MG_FD_TABLE_MAX;
+}
+
+/*
+ * Contract: fd_find_active_slot
+ *   requires:   valid initialized table, fd >= 0
+ *   ensures:    returns matching active slot pointer or NULL if not found.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    none (pure)
+ */
+static const kira_mg_guarded_fd_entry_t *fd_find_active_slot(
+    const kira_mg_guarded_fd_table_t *table,
+    int32_t fd) {
+    if (!fd_table_valid(table) || fd < 0) {
+        return NULL;
+    }
+    for (uint32_t i = 0U; i < KIRA_MG_FD_TABLE_MAX; ++i) {
+        const kira_mg_guarded_fd_entry_t *e = &table->entries[i];
+        if (e->in_use != 0U && e->revoked == 0U && e->fd == fd) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Contract: kira_mach_guard_fd_table_init
+ *   requires:   table != NULL
+ *   ensures:    zeroes and initializes *table with KIRA_MG_FD_TABLE_MAGIC and
+ *               sip_enforced; returns 0 on success or -1 if table == NULL.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    writes *table
+ */
+int kira_mach_guard_fd_table_init(kira_mg_guarded_fd_table_t *table,
+                                  bool sip_enforced) {
+    if (table == NULL) {
+        return -1;
+    }
+    memset(table, 0, sizeof(*table));
+    table->magic = KIRA_MG_FD_TABLE_MAGIC;
+    table->active_count = 0U;
+    table->sip_enforced = sip_enforced;
+    return 0;
+}
+
+/*
+ * Contract: kira_mach_guard_fd_register
+ *   requires:   valid initialized table, fd >= 0, guard_id != 0, valid non-zero
+ *               guard_flags and domain_flags
+ *   ensures:    registers guarded FD in an unused/revoked slot; returns 0 on
+ *               success, -1 invalid args, -2 table full, -3 duplicate active fd.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    mutates *table
+ */
+int kira_mach_guard_fd_register(kira_mg_guarded_fd_table_t *table,
+                                int32_t fd,
+                                uint64_t guard_id,
+                                uint32_t guard_flags,
+                                uint32_t owner_pid,
+                                uint32_t domain_flags) {
+    if (!fd_table_valid(table) || fd < 0 || guard_id == 0ULL) {
+        return -1;
+    }
+    if (guard_flags == 0U || (guard_flags & ~KIRA_MG_FD_GUARD_ALL) != 0U) {
+        return -1;
+    }
+    if (domain_flags == 0U || (domain_flags & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return -1;
+    }
+
+    bool trusted_domain =
+        (domain_flags & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
+    if (owner_pid == 0U && !trusted_domain) {
+        return -1;
+    }
+
+    uint32_t free_idx = KIRA_MG_FD_TABLE_MAX;
+    for (uint32_t i = 0U; i < KIRA_MG_FD_TABLE_MAX; ++i) {
+        const kira_mg_guarded_fd_entry_t *e = &table->entries[i];
+        if (e->in_use != 0U && e->revoked == 0U && e->fd == fd) {
+            return -3;
+        }
+        if (free_idx == KIRA_MG_FD_TABLE_MAX &&
+            (e->in_use == 0U || e->revoked != 0U)) {
+            free_idx = i;
+        }
+    }
+
+    if (free_idx >= KIRA_MG_FD_TABLE_MAX ||
+        table->active_count >= KIRA_MG_FD_TABLE_MAX) {
+        return -2;
+    }
+
+    kira_mg_guarded_fd_entry_t *slot = &table->entries[free_idx];
+    memset(slot, 0, sizeof(*slot));
+    slot->fd = fd;
+    slot->guard_flags = guard_flags;
+    slot->guard_id = guard_id;
+    slot->owner_pid = owner_pid;
+    slot->domain_flags = domain_flags;
+    slot->in_use = 1U;
+    slot->revoked = 0U;
+    table->active_count++;
+    return 0;
+}
+
+/*
+ * Contract: kira_mach_guard_fd_check_op
+ *   requires:   valid initialized table, fd >= 0
+ *   ensures:    enforces SIP/SEP boundary, owner_pid (unless trusted),
+ *               unbypassable GUARD_DUP/GUARD_SOCKET_IPC/GUARD_FILEPORT, and
+ *               exact non-zero guard_id match for GUARD_CLOSE/GUARD_WRITE/CHGUARD.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    none (pure read)
+ */
+kira_mg_verdict_t kira_mach_guard_fd_check_op(const kira_mg_guarded_fd_table_t *table,
+                                              int32_t fd,
+                                              uint32_t op,
+                                              uint64_t presented_guard_id,
+                                              uint32_t caller_pid,
+                                              uint32_t caller_domain) {
+    if (!fd_table_valid(table) || fd < 0) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+    if (op > KIRA_MG_FD_OP_CHGUARD) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+
+    const kira_mg_guarded_fd_entry_t *entry = fd_find_active_slot(table, fd);
+    if (entry == NULL || entry->guard_id == 0ULL ||
+        (entry->guard_flags & ~KIRA_MG_FD_GUARD_ALL) != 0U) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+
+    kira_mg_verdict_t boundary = kira_mach_guard_check_sip_boundary(
+        table->sip_enforced, entry->domain_flags, caller_domain);
+    if (boundary != KIRA_MG_ALLOW) {
+        return boundary;
+    }
+
+    bool trusted_pair =
+        ((entry->domain_flags & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U) &&
+        ((caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U);
+    if (caller_pid == 0U && !trusted_pair) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+    if (entry->owner_pid != caller_pid && !trusted_pair) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+
+    switch (op) {
+        case KIRA_MG_FD_OP_READ:
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_CLOSE:
+            if ((entry->guard_flags & KIRA_MG_FD_GUARD_CLOSE) != 0U &&
+                (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id)) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_WRITE:
+            if ((entry->guard_flags & KIRA_MG_FD_GUARD_WRITE) != 0U &&
+                (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id)) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_DUP:
+            if ((entry->guard_flags & KIRA_MG_FD_GUARD_DUP) != 0U) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_SOCKET_IPC:
+            if ((entry->guard_flags & KIRA_MG_FD_GUARD_SOCKET_IPC) != 0U) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_FILEPORT:
+            if ((entry->guard_flags & KIRA_MG_FD_GUARD_FILEPORT) != 0U) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        case KIRA_MG_FD_OP_CHGUARD:
+            if (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id) {
+                return KIRA_MG_DENY_EXC_GUARD;
+            }
+            return KIRA_MG_ALLOW;
+
+        default:
+            return KIRA_MG_DENY_GUARDED_FD;
+    }
+}
+
+/*
+ * Contract: kira_mach_guard_fd_change_guard
+ *   requires:   valid initialized table, fd >= 0, old_guard_id != 0,
+ *               new_guard_id != 0, valid non-zero new_flags
+ *   ensures:    verifies old_guard_id, domain, and ownership before updating
+ *               guard_id and guard_flags; returns KIRA_MG_ALLOW or denial.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    mutates matching slot in *table on success
+ */
+kira_mg_verdict_t kira_mach_guard_fd_change_guard(kira_mg_guarded_fd_table_t *table,
+                                                  int32_t fd,
+                                                  uint64_t old_guard_id,
+                                                  uint64_t new_guard_id,
+                                                  uint32_t new_flags,
+                                                  uint32_t caller_pid,
+                                                  uint32_t caller_domain) {
+    if (!fd_table_valid(table) || fd < 0 || new_guard_id == 0ULL ||
+        new_flags == 0U || (new_flags & ~KIRA_MG_FD_GUARD_ALL) != 0U) {
+        return KIRA_MG_DENY_GUARDED_FD;
+    }
+
+    kira_mg_verdict_t chk = kira_mach_guard_fd_check_op(
+        table, fd, KIRA_MG_FD_OP_CHGUARD, old_guard_id, caller_pid, caller_domain);
+    if (chk != KIRA_MG_ALLOW) {
+        return chk;
+    }
+
+    for (uint32_t i = 0U; i < KIRA_MG_FD_TABLE_MAX; ++i) {
+        kira_mg_guarded_fd_entry_t *e = &table->entries[i];
+        if (e->in_use != 0U && e->revoked == 0U && e->fd == fd) {
+            e->guard_id = new_guard_id;
+            e->guard_flags = new_flags;
+            return KIRA_MG_ALLOW;
+        }
+    }
+    return KIRA_MG_DENY_GUARDED_FD;
+}
+
+/*
+ * Contract: kira_mach_guard_fd_close
+ *   requires:   valid initialized table, fd >= 0
+ *   ensures:    enforces KIRA_MG_FD_OP_CLOSE and marks FD slot revoked on
+ *               success; returns KIRA_MG_ALLOW or fail-closed denial verdict.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    revokes matching slot and decrements active_count on success
+ */
+kira_mg_verdict_t kira_mach_guard_fd_close(kira_mg_guarded_fd_table_t *table,
+                                           int32_t fd,
+                                           uint64_t presented_guard_id,
+                                           uint32_t caller_pid,
+                                           uint32_t caller_domain) {
+    kira_mg_verdict_t chk = kira_mach_guard_fd_check_op(
+        table, fd, KIRA_MG_FD_OP_CLOSE, presented_guard_id, caller_pid, caller_domain);
+    if (chk != KIRA_MG_ALLOW) {
+        return chk;
+    }
+
+    for (uint32_t i = 0U; i < KIRA_MG_FD_TABLE_MAX; ++i) {
+        kira_mg_guarded_fd_entry_t *e = &table->entries[i];
+        if (e->in_use != 0U && e->revoked == 0U && e->fd == fd) {
+            e->revoked = 1U;
+            e->guard_id = 0ULL;
+            e->guard_flags = 0U;
+            if (table->active_count > 0U) {
+                table->active_count--;
+            }
+            return KIRA_MG_ALLOW;
+        }
+    }
+    return KIRA_MG_DENY_GUARDED_FD;
+}
+
+/*
+ * Contract: kira_mach_guard_enforce_exception
+ *   requires:   exc may be NULL, arena may be NULL
+ *   ensures:    fail-closed EXC_GUARD enforcement: always returns
+ *               KIRA_MG_DENY_EXC_GUARD (never KIRA_MG_ALLOW) and records an
+ *               audit event in *arena if arena is valid and initialized.
+ *   terminates: O(1)
+ *   effects:    optionally appends audit event to *arena
+ */
+kira_mg_verdict_t kira_mach_guard_enforce_exception(const kira_mg_guard_exception_t *exc,
+                                                    kira_mg_arena_t *arena) {
+    int32_t code = -1;
+    uint32_t domain = KIRA_MG_DOMAIN_USER;
+
+    if (exc != NULL) {
+        uint32_t gtype = (exc->guard_type <= KIRA_MG_GUARD_TYPE_MAX)
+                             ? exc->guard_type
+                             : KIRA_MG_GUARD_TYPE_NONE;
+        code = (int32_t)((gtype << 16) | (exc->flavor & 0xFFFFU));
+        if (exc->caller_domain != 0U &&
+            (exc->caller_domain & ~KIRA_MG_DOMAIN_ALL) == 0U) {
+            domain = exc->caller_domain;
+        }
+    }
+
+    if (arena != NULL) {
+        (void)kira_mach_guard_arena_record_audit(
+            arena,
+            KIRA_MG_AUDIT_KIND_EXC_GUARD,
+            code,
+            KIRA_MG_DENY_EXC_GUARD,
+            domain,
+            (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE);
+    }
+
+    return KIRA_MG_DENY_EXC_GUARD;
 }
 
 /*
@@ -1843,7 +2195,87 @@ int kira_mach_guard_selftest(void) {
         kira_mach_guard_arena_destroy(&arena);
         return -59;
     }
+    kira_mg_guard_exception_t exc = {
+        .guard_type = KIRA_MG_GUARD_TYPE_FD,
+        .flavor = KIRA_MG_FD_OP_CLOSE,
+        .target_id = 7U,
+        .guard_id = 0xDEADBEEFCAFE0001ULL,
+        .caller_domain = KIRA_MG_DOMAIN_APP_SANDBOX,
+        .fatal_policy = true
+    };
+    if (kira_mach_guard_enforce_exception(&exc, &arena) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_enforce_exception(NULL, NULL) != KIRA_MG_DENY_EXC_GUARD) {
+        kira_mach_guard_arena_destroy(&arena);
+        return -74;
+    }
+    if (kira_mach_guard_arena_audit_count(&arena) != 2U ||
+        kira_mach_guard_arena_get_audit(&arena, 1U, &ev) != 0 ||
+        ev.event_kind != KIRA_MG_AUDIT_KIND_EXC_GUARD ||
+        ev.verdict != (uint32_t)KIRA_MG_DENY_EXC_GUARD) {
+        kira_mach_guard_arena_destroy(&arena);
+        return -75;
+    }
     kira_mach_guard_arena_destroy(&arena);
+
+    /* 15. Guarded-FD capability table & unbypassable guard flags */
+    kira_mg_guarded_fd_table_t fd_tbl;
+    if (kira_mach_guard_fd_table_init(&fd_tbl, true) != 0) {
+        return -76;
+    }
+    uint64_t g1 = 0x1122334455667788ULL;
+    uint64_t g2 = 0x8877665544332211ULL;
+    if (kira_mach_guard_fd_register(&fd_tbl, 7, g1,
+                                    KIRA_MG_FD_GUARD_CLOSE | KIRA_MG_FD_GUARD_DUP |
+                                    KIRA_MG_FD_GUARD_SOCKET_IPC | KIRA_MG_FD_GUARD_FILEPORT,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != 0) {
+        return -77;
+    }
+    if (kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_READ, 0ULL,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_CLOSE, 0ULL,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_DUP, g1,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_SOCKET_IPC, g1,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_FILEPORT, g1,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_EXC_GUARD) {
+        return -78;
+    }
+    if (kira_mach_guard_fd_change_guard(&fd_tbl, 7, g1, g2,
+                                        KIRA_MG_FD_GUARD_CLOSE | KIRA_MG_FD_GUARD_WRITE,
+                                        4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_WRITE, g1,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_WRITE, g2,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW) {
+        return -79;
+    }
+    if (kira_mach_guard_fd_close(&fd_tbl, 7, g2, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_ALLOW ||
+        kira_mach_guard_fd_check_op(&fd_tbl, 7, KIRA_MG_FD_OP_READ, 0ULL,
+                                    4242U, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_GUARDED_FD) {
+        return -80;
+    }
+
+    /* 16. Hardened voucher structural & priority bounds */
+    kira_mg_voucher_desc_t bad_vch = vch;
+    bad_vch.parent_handle = 0U; /* depth=1 but parent=0 */
+    if (kira_mach_guard_verify_voucher(&bad_vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_VOUCHER) {
+        return -81;
+    }
+    bad_vch = vch;
+    bad_vch.depth = 0U; /* root voucher with non-zero parent */
+    if (kira_mach_guard_verify_voucher(&bad_vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_VOUCHER) {
+        return -82;
+    }
+    bad_vch = vch;
+    bad_vch.eff_prio = 200U; /* exceeds KIRA_MG_VOUCHER_MAX_PRIO */
+    if (kira_mach_guard_verify_voucher(&bad_vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_VOUCHER) {
+        return -83;
+    }
 
     return 0;
 }

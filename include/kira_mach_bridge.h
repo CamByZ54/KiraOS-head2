@@ -241,12 +241,14 @@ typedef struct {
     kira_mach_msg_header_t   hdr;
     uint32_t                 dest_port;
     uint32_t                 reply_port;
-    uint32_t                 payload_offset;
+    uint64_t                 payload_offset;
     uint32_t                 payload_len;
     uint32_t                 desc_count;
     uint64_t                 seq_no;
+    uint32_t                 ool_slot_count;
     uint8_t                  in_use;
-    uint8_t                  pad[7];
+    uint8_t                  pad[3];
+    uint32_t                 ool_slots[KIRA_MACH_MSG_MAX_DESCS];
     kira_mach_ool_msg_desc_t descs[KIRA_MACH_MSG_MAX_DESCS];
 } kira_mach_msg_slot_t;
 
@@ -265,15 +267,16 @@ typedef struct {
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
     atomic_uint_least32_t count;
     atomic_uint_least32_t waiters;
+    atomic_uint_least8_t  active;
 #else
     volatile uint32_t     count;
     volatile uint32_t     waiters;
+    volatile uint8_t      active;
 #endif
+    uint8_t               pad[3];
     uint32_t              port_name;
     uint32_t              owner_task;
     int32_t               policy;
-    uint8_t               active;
-    uint8_t               pad[3];
 } kira_mach_sem_t;
 
 typedef struct {
@@ -298,6 +301,17 @@ typedef struct {
     uint64_t                traps_dispatched;
     uint64_t                wx_denied;
 } kira_mach_bridge_ctx_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_mach_table_t) < 65536u,
+               "kira_mach_table_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_arena_t) < 65536u,
+               "kira_mach_arena_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_msg_slot_t) < 65536u,
+               "kira_mach_msg_slot_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_bridge_ctx_t) < 65536u,
+               "kira_mach_bridge_ctx_t must stay below 64 KiB stack budget");
+#endif
 
 /*
  * Initialize fixed-size Mach port table.
@@ -912,13 +926,39 @@ int kira_xpc_send_recv_seqpacket(int sock_fd,
  */
 int kira_xpc_selftest(void);
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_xpc_peer_t) < 65536u,
+               "kira_xpc_peer_t must stay below 64 KiB stack budget");
+#endif
+
+/*
+ * Compatibility wrapper for kira_xpc_verify_pidfd.
+ * requires:   out != NULL, expected_pid > 0, pidfd >= 0.
+ * ensures:    delegates to kira_xpc_verify_pidfd.
+ * terminates: bounded I/O
+ * effects:    reads procfs and mutates *out.
+ */
 int kira_w47_xpc_verify_pidfd(int pidfd,
                               int32_t expected_pid,
                               kira_w47_xpc_peer_t *out);
 
+/*
+ * Compatibility wrapper for kira_xpc_check_caps.
+ * requires:   peer != NULL, peer->pid > 0, required_caps != 0.
+ * ensures:    delegates to kira_xpc_check_caps.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 int kira_w47_xpc_check_caps(const kira_w47_xpc_peer_t *peer,
                             uint32_t required_caps);
 
+/*
+ * Compatibility wrapper for kira_xpc_send_recv_seqpacket.
+ * requires:   sock_fd >= 0, payload != NULL, 0 < len <= KIRA_XPC_MAX_PAYLOAD.
+ * ensures:    delegates to kira_xpc_send_recv_seqpacket.
+ * terminates: bounded by socket send/recv
+ * effects:    performs socket I/O and closes any received FDs.
+ */
 int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
                                      const void *payload,
                                      size_t len,
@@ -928,6 +968,13 @@ int kira_w47_xpc_send_recv_seqpacket(int sock_fd,
                                      size_t out_cap,
                                      size_t *out_len);
 
+/*
+ * Compatibility wrapper for kira_xpc_selftest.
+ * requires:   none
+ * ensures:    delegates to kira_xpc_selftest.
+ * terminates: bounded
+ * effects:    creates and closes temporary descriptors.
+ */
 int kira_w47_mach_xpc_selftest(void);
 
 #ifdef __cplusplus

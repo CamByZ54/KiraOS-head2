@@ -686,12 +686,25 @@ int kira_ios_sandbox_intersect(const kira_ios_sandbox_policy_t *a,
 }
 
 /*
- * Contract: kira_ios_sandbox_selftest
+ * Contract: kira_ios_sandbox_score_anomaly
  * requires:   none.
- * ensures:    returns 0 on pass, negative on failure.
- * terminates: bounded finite test suite.
- * effects:    stack-local tests only; no process-global mutation.
+ * ensures:    returns clamped INT8 anomaly score in [0, 127].
+ * terminates: O(1)
+ * effects:    none (pure).
  */
+uint8_t kira_ios_sandbox_score_anomaly(uint32_t traversal_probes,
+                                       uint32_t escape_probes,
+                                       uint32_t denied_entitlements,
+                                       uint32_t invalid_paths) {
+    if (traversal_probes >= 4U || escape_probes >= 4U ||
+        denied_entitlements >= 8U || invalid_paths >= 8U) {
+        return 127U;
+    }
+    uint32_t s = traversal_probes * 32U + escape_probes * 32U +
+                 denied_entitlements * 16U + invalid_paths * 16U;
+    return (s > 127U) ? 127U : (uint8_t)s;
+}
+
 /*
  * Computes a 0-float INT8 quantized anomaly score in [0, 127].
  * requires:   none.
@@ -703,11 +716,19 @@ static uint8_t kira_ios_sandbox_int8_anomaly_score(uint32_t traversal_probes,
                                                    uint32_t escape_probes,
                                                    uint32_t denied_entitlements,
                                                    uint32_t invalid_paths) {
-    uint32_t s = traversal_probes * 32U + escape_probes * 32U +
-                 denied_entitlements * 16U + invalid_paths * 16U;
-    return (s > 127U) ? 127U : (uint8_t)s;
+    return kira_ios_sandbox_score_anomaly(traversal_probes,
+                                          escape_probes,
+                                          denied_entitlements,
+                                          invalid_paths);
 }
 
+/*
+ * Contract: kira_ios_sandbox_selftest
+ * requires:   none.
+ * ensures:    returns 0 on pass, negative on failure.
+ * terminates: bounded finite test suite.
+ * effects:    stack-local tests only; no process-global mutation.
+ */
 int kira_ios_sandbox_selftest(void) {
     kira_ios_sandbox_policy_t app_req;
     kira_ios_sandbox_policy_t host_cap;
@@ -831,7 +852,8 @@ int kira_ios_sandbox_selftest(void) {
     }
     if (kira_ios_sandbox_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
         kira_ios_sandbox_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
-        kira_ios_sandbox_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
+        kira_ios_sandbox_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U ||
+        kira_ios_sandbox_score_anomaly(0x08000000U, 0U, 0U, 0U) != 127U) {
         return -16;
     }
 
@@ -920,10 +942,11 @@ static int ios_path_has_ctrl_or_traversal(const char *path,
                    path[i + 1u] != '\0' && path[i + 2u] != '\0') {
             unsigned char h1 = ios_ascii_tolower((unsigned char)path[i + 1u]);
             unsigned char h2 = ios_ascii_tolower((unsigned char)path[i + 2u]);
-            if ((h1 == '0' && h2 == '0') ||
-                (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
-                (h1 == '5' && h2 == 'c')) {
-                /* Block percent-encoded NUL, '.', '/', and '\\' bypasses */
+            if (h1 == '0' || h1 == '1' ||
+                (h1 == '2' && (h2 == '5' || h2 == 'e' || h2 == 'f')) ||
+                (h1 == '5' && h2 == 'c') ||
+                (h1 == '7' && h2 == 'f')) {
+                /* Block percent-encoded control bytes, '%', '.', '/', and '\\' bypasses */
                 return -1;
             }
         }
@@ -1387,8 +1410,9 @@ int kira_ios_sandbox_build_landlock_ruleset(const kira_ios_sandbox_policy_t *pol
     if (!pol || !out_fs_handled || !out_net_handled || !out_scoped || kernel_abi == 0U) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
-    if (!pol->sandbox_enforced) {
-        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    int verify_rc = kira_ios_sandbox_verify_policy(pol);
+    if (verify_rc != KIRA_IOS_SB_OK) {
+        return verify_rc;
     }
 
     if (kernel_abi >= 5U) {
@@ -2655,22 +2679,23 @@ int kira_ios_sandbox_guard_entitlements(uint32_t priv_flags,
         if (ent_key[0] == '\0') {
             return KIRA_IOS_SB_ERR_ARGS;
         }
-        if (strcmp(ent_key, "task_for_pid-allow") == 0 ||
-            strcmp(ent_key, "com.apple.system-task-ports") == 0 ||
-            strcmp(ent_key, "platform-application") == 0 ||
-            strcmp(ent_key, "com.apple.security.cs.allow-jit") == 0 ||
-            strcmp(ent_key, "com.apple.security.cs.allow-unsigned-executable-memory") == 0 ||
-            strcmp(ent_key, "com.apple.security.cs.disable-library-validation") == 0 ||
-            strncmp(ent_key, "com.apple.private.", 18U) == 0 ||
-            strncmp(ent_key, "com.apple.rootless.", 19U) == 0 ||
-            strncmp(ent_key, "com.apple.developer.kernel.", 27U) == 0) {
-            return KIRA_IOS_SB_ERR_DENIED;
+        if (strcmp(ent_key, "com.apple.security.app-sandbox") == 0 ||
+            strcmp(ent_key, "com.apple.security.network.client") == 0 ||
+            strcmp(ent_key, "com.apple.security.network.server") == 0 ||
+            strcmp(ent_key, "com.apple.security.device.camera") == 0 ||
+            strcmp(ent_key, "com.apple.security.device.microphone") == 0 ||
+            strcmp(ent_key, "com.apple.security.files.user-selected.read-only") == 0 ||
+            strcmp(ent_key, "keychain-access-groups") == 0 ||
+            strcmp(ent_key, "com.apple.security.application-groups") == 0 ||
+            strcmp(ent_key, "com.apple.developer.default-data-protection") == 0) {
+            return KIRA_IOS_SB_OK;
         }
-        if (is_release_build &&
+        if (!is_release_build &&
             (strcmp(ent_key, "get-task-allow") == 0 ||
              strcmp(ent_key, "com.apple.security.get-task-allow") == 0)) {
-            return KIRA_IOS_SB_ERR_DENIED;
+            return KIRA_IOS_SB_OK;
         }
+        return KIRA_IOS_SB_ERR_DENIED;
     }
     return KIRA_IOS_SB_OK;
 }
@@ -2690,6 +2715,7 @@ int kira_ios_sandbox_policy_selftest(void) {
     }
     if (kira_ios_sandbox_guard_container_path("Documents/../etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("Documents/%2e%2e/etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_container_path("Documents/%252e%252e/etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("../tmp/escape") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("/Documents/abs.txt") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_container_path("System/Library/Core") != KIRA_IOS_SB_ERR_DENIED ||
@@ -2707,6 +2733,7 @@ int kira_ios_sandbox_policy_selftest(void) {
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.private.security.no-sandbox") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.security.cs.allow-jit") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.rootless.storage.example") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.unknown.entitlement") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "get-task-allow") != KIRA_IOS_SB_ERR_DENIED ||
         kira_ios_sandbox_guard_entitlements(KIRA_IOS_PRIV_ENT_NONE, true, "com.apple.security.get-task-allow") != KIRA_IOS_SB_ERR_DENIED) {
         return -3;
@@ -2915,9 +2942,11 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
                     if ((r_deny & req_bit) != 0ULL) {
                         return KIRA_IOS_SB_ERR_DENIED;
                     }
-                    if ((r_allow & req_bit) != 0ULL) {
+                    if ((r_allow & req_bit) != 0ULL &&
+                        (policy->landlock_fs_allow & req_bit) != 0ULL) {
                         return KIRA_IOS_SB_OK;
                     }
+                    return KIRA_IOS_SB_ERR_DENIED;
                 }
             }
             return ((policy->landlock_fs_allow & req_bit) != 0ULL)
@@ -2951,6 +2980,7 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
         case KIRA_IOS_SB_OP_IPC_POSIX_SHM:
             /* Scoped IPC denies arbitrary cross-app Mach/SHM unless brokered via App Group */
             if (arena_opt != NULL && target_opt != NULL &&
+                kira_ios_sandbox_validate_app_group_id(target_opt) &&
                 (policy->entitlement_flags & KIRA_IOS_ENT_APP_GROUPS) != 0U &&
                 (policy->portal_cap_allow & KIRA_IOS_PORTAL_APP_GROUPS_FD) != 0U) {
                 uint64_t r_allow = 0ULL;
@@ -2985,20 +3015,21 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
                 (policy->portal_cap_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0U) {
                 return KIRA_IOS_SB_ERR_DENIED;
             }
-            if (target_opt != NULL) {
-                if (!kira_ios_sandbox_validate_keychain_group_id(target_opt)) {
+            if (target_opt == NULL) {
+                return (arena_opt != NULL) ? KIRA_IOS_SB_ERR_DENIED : KIRA_IOS_SB_OK;
+            }
+            if (!kira_ios_sandbox_validate_keychain_group_id(target_opt)) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            if (arena_opt != NULL) {
+                uint64_t r_allow = 0ULL;
+                uint64_t r_deny = 0ULL;
+                bool found = false;
+                ios_arena_lookup_rule(arena_opt, KIRA_IOS_RULE_KEYCHAIN, target_opt,
+                                      &r_allow, &r_deny, &found);
+                if (!found || (r_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0ULL ||
+                    (r_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) == 0ULL) {
                     return KIRA_IOS_SB_ERR_DENIED;
-                }
-                if (arena_opt != NULL) {
-                    uint64_t r_allow = 0ULL;
-                    uint64_t r_deny = 0ULL;
-                    bool found = false;
-                    ios_arena_lookup_rule(arena_opt, KIRA_IOS_RULE_KEYCHAIN, target_opt,
-                                          &r_allow, &r_deny, &found);
-                    if (!found || (r_deny & KIRA_IOS_PORTAL_KEYCHAIN_FD) != 0ULL ||
-                        (r_allow & KIRA_IOS_PORTAL_KEYCHAIN_FD) == 0ULL) {
-                        return KIRA_IOS_SB_ERR_DENIED;
-                    }
                 }
             }
             return KIRA_IOS_SB_OK;
@@ -3084,6 +3115,9 @@ int kira_ios_sandbox_build_seccomp(const kira_ios_sandbox_policy_t *pol,
 #endif
 #ifdef __NR_kexec_load
         __NR_kexec_load,
+#endif
+#ifdef __NR_kexec_file_load
+        __NR_kexec_file_load,
 #endif
 #ifdef __NR_init_module
         __NR_init_module,
@@ -3420,6 +3454,9 @@ int kira_ios_sandbox_install_seccomp(const kira_ios_seccomp_prog_t *prog) {
 #if defined(__linux__) && defined(SYS_seccomp)
     if (!prog || !prog->insns || prog->insn_count == 0U || prog->insn_count > 4096U) {
         return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (KIRA_IOS_AUDIT_ARCH == 0U || prog->arch != (uint32_t)KIRA_IOS_AUDIT_ARCH) {
+        return KIRA_IOS_SB_ERR_UNSUPPORTED;
     }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) != 0) {

@@ -730,11 +730,158 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
  *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
- *               lifecycle FSM, and 2 MiB+ MADV_HUGEPAGE arena paths; returns 0 on pass.
+ *               lifecycle FSM, CALayer/UIWindow/UIApplication, and 2 MiB+ MADV_HUGEPAGE
+ *               arena paths; returns 0 on pass.
  *   terminates: bounded by fixed test vectors.
  *   effects:    allocates and frees temporary test arenas; 0 B persistent side effects.
  */
 int kira_ios_uikit_bridge_selftest(void);
+
+/* Maximum UIWindow count and window-level bounds */
+#define KIRA_UIKIT_MAX_WINDOWS        64U
+#define KIRA_UIWINDOW_LEVEL_MIN       (-1000)
+#define KIRA_UIWINDOW_LEVEL_MAX       10000
+
+/* Pure-integer Q16.16 CALayer geometry, scale, and opacity descriptor */
+typedef struct {
+    int32_t  x_q16;
+    int32_t  y_q16;
+    int32_t  width_q16;
+    int32_t  height_q16;
+    uint32_t contents_scale;
+    uint32_t anchor_x_q16;
+    uint32_t anchor_y_q16;
+    uint32_t corner_radius_q16;
+    uint32_t opacity_q16;
+} kira_calayer_bounds_q16_t;
+
+/* UIWindow descriptor bound to display metrics and root CALayer */
+typedef struct {
+    uint64_t                     window_id;
+    uint64_t                     root_layer_id;
+    kira_uikit_display_metrics_t screen_metrics;
+    int32_t                      window_level;
+    bool                         is_key_window;
+    bool                         is_hidden;
+} kira_uiwindow_desc_t;
+
+/* UIApplication lifecycle & bounded input-dispatch coordinator */
+typedef struct {
+    kira_uikit_lifecycle_state_t lifecycle_state;
+    uint64_t                     active_window_id;
+    uint32_t                     window_count;
+    uint32_t                     max_windows;
+    uint32_t                     max_queued_events;
+    uint64_t                     dispatched_events;
+    uint64_t                     rejected_events;
+    bool                         background_task_active;
+} kira_uiapplication_t;
+
+/* Stack-frame guards: guarantee zero >= 64 KiB public structs */
+_Static_assert(sizeof(kira_cametal_surface_t) < 65536U,
+               "kira_cametal_surface_t must be < 64 KiB");
+_Static_assert(sizeof(kira_wl_touch_batch_t) < 65536U,
+               "kira_wl_touch_batch_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_display_metrics_t) < 65536U,
+               "kira_uikit_display_metrics_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_layer_desc_t) < 65536U,
+               "kira_uikit_layer_desc_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_bridge_arena_t) < 65536U,
+               "kira_uikit_bridge_arena_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_layer_node_t) < 65536U,
+               "kira_uikit_layer_node_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_layer_table_t) < 65536U,
+               "kira_uikit_layer_table_t must be < 64 KiB");
+_Static_assert(sizeof(kira_cadisplaylink_t) < 65536U,
+               "kira_cadisplaylink_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_gesture_tracker_t) < 65536U,
+               "kira_uikit_gesture_tracker_t must be < 64 KiB");
+_Static_assert(sizeof(kira_calayer_bounds_q16_t) < 65536U,
+               "kira_calayer_bounds_q16_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uiwindow_desc_t) < 65536U,
+               "kira_uiwindow_desc_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uiapplication_t) < 65536U,
+               "kira_uiapplication_t must be < 64 KiB");
+
+/*
+ * Contract: kira_calayer_validate_bounds_q16
+ *   requires:   bounds != NULL, out_px_rect != NULL, max_w_px/max_h_px in [1..8192].
+ *   ensures:    zeroes *out_px_rect on error; on 0, validates contents_scale in {1,2,3},
+ *               opacity_q16 <= 65536, anchor in [0..65536], positive integer-scaled
+ *               bounds within [max_w_px, max_h_px], and writes pixel rect to *out_px_rect.
+ *   terminates: O(1)
+ *   effects:    writes *out_px_rect only.
+ */
+int kira_calayer_validate_bounds_q16(const kira_calayer_bounds_q16_t *bounds,
+                                     uint32_t max_w_px,
+                                     uint32_t max_h_px,
+                                     kira_cg_rect_t *out_px_rect);
+
+/*
+ * Contract: kira_uiwindow_validate
+ *   requires:   win != NULL.
+ *   ensures:    returns 0 iff window_id != 0, root_layer_id != 0, window_level in
+ *               [KIRA_UIWINDOW_LEVEL_MIN..KIRA_UIWINDOW_LEVEL_MAX], and screen_metrics valid.
+ *   terminates: O(1)
+ *   effects:    none (pure read).
+ */
+int kira_uiwindow_validate(const kira_uiwindow_desc_t *win);
+
+/*
+ * Contract: kira_uiapplication_init
+ *   requires:   app != NULL, max_windows in [1..KIRA_UIKIT_MAX_WINDOWS],
+ *               max_queued_events > 0.
+ *   ensures:    zeroes *app on error; on 0, sets lifecycle_state = LAUNCHING and
+ *               records bounded window/event capacities.
+ *   terminates: O(1)
+ *   effects:    initializes *app.
+ */
+int kira_uiapplication_init(kira_uiapplication_t *app,
+                            uint32_t max_windows,
+                            uint32_t max_queued_events);
+
+/*
+ * Contract: kira_uiapplication_set_key_window
+ *   requires:   app != NULL, window_id != 0.
+ *   ensures:    returns -EPERM if TERMINATED; otherwise sets app->active_window_id.
+ *   terminates: O(1)
+ *   effects:    updates app->active_window_id.
+ */
+int kira_uiapplication_set_key_window(kira_uiapplication_t *app,
+                                      uint64_t window_id);
+
+/*
+ * Contract: kira_uiapplication_step_lifecycle
+ *   requires:   app != NULL.
+ *   ensures:    advances app->lifecycle_state via kira_uikit_lifecycle_transition;
+ *               clears active_window_id on TERMINATED.
+ *   terminates: O(1)
+ *   effects:    updates app->lifecycle_state (and active_window_id on TERMINATED).
+ */
+int kira_uiapplication_step_lifecycle(kira_uiapplication_t *app,
+                                      kira_uikit_lifecycle_event_t event);
+
+/*
+ * Contract: kira_uiapplication_can_dispatch_input
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff app != NULL, lifecycle_state == ACTIVE,
+ *               and active_window_id != 0.
+ *   terminates: O(1)
+ *   effects:    none (pure read).
+ */
+bool kira_uiapplication_can_dispatch_input(const kira_uiapplication_t *app);
+
+/*
+ * Contract: kira_uikit_arena_touch_pending
+ *   requires:   arena != NULL.
+ *   ensures:    validates touch ring invariants and writes non-NULL occupancy outputs.
+ *   terminates: O(1)
+ *   effects:    writes non-NULL out_pending, out_capacity, out_dropped only.
+ */
+int kira_uikit_arena_touch_pending(const kira_uikit_bridge_arena_t *arena,
+                                   uint32_t *out_pending,
+                                   uint32_t *out_capacity,
+                                   uint64_t *out_dropped);
 
 #ifdef __cplusplus
 }

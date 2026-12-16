@@ -33,6 +33,13 @@ _Static_assert(sizeof(kira_macho_fat_index_t) <= 512U,
                "kira_macho_fat_index_t must remain <= 512 bytes");
 _Static_assert(sizeof(kira_macho_slice_t) <= 8192U,
                "kira_macho_slice_t must remain <= 8 KiB");
+_Static_assert(sizeof(kira_macho_exec_arena_t) <= 4096U,
+               "kira_macho_exec_arena_t must remain <= 4 KiB");
+_Static_assert(KIRA_MACHO_STREAM_BUF_SIZE <= 16384U,
+               "16 KiB stream window must remain < 64 KiB");
+_Static_assert((KIRA_MACHO_FAT_HEADER_SIZE +
+                (KIRA_MACHO_MAX_FAT_ARCHS * KIRA_MACHO_FAT_ARCH64_SIZE)) <= 512U,
+               "fat header buffer must remain <= 512 bytes");
 
 /* Section type mask and zerofill types (no file-backed payload) */
 #define KIRA_MACHO_SECTION_TYPE_MASK          0x000000FFU
@@ -461,6 +468,9 @@ static int parse_macho_header64(const uint8_t hdr[KIRA_MACHO_HEADER64_SIZE],
     if (out->ncmds == 0U && out->sizeofcmds != 0U) {
         return KIRA_MACHO_ERR_LC_BOUNDS;
     }
+    if ((out->sizeofcmds & 7U) != 0U) {
+        return KIRA_MACHO_ERR_LC_BOUNDS;
+    }
     if ((uint64_t)out->ncmds * (uint64_t)KIRA_MACHO_LC_HEADER_SIZE > (uint64_t)out->sizeofcmds) {
         return KIRA_MACHO_ERR_LC_BOUNDS;
     }
@@ -805,6 +815,10 @@ static int record_segment_in_slice(const kira_macho_segment_t *seg,
         (KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE)) {
         out->has_wx_segment = true;
     }
+    if (strcmp(seg->segname, "__PAGEZERO") == 0 &&
+        (seg->filesize != 0ULL || seg->initprot != 0U)) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
     if (strcmp(seg->segname, "__LINKEDIT") == 0) {
         if (out->has_linkedit) {
             return KIRA_MACHO_ERR_SEG_BOUNDS;
@@ -939,7 +953,7 @@ static int finalize_linkedit_containment(kira_macho_slice_t *out) {
 /*
  * Contract: kira_macho_detect_format
  *   requires:   buf != NULL when len > 0.
- *   ensures:    returns detected Mach-O or FAT magic format, or KIRA_MACHO_FMT_INVALID.
+ *   ensures:    returns detected Mach-O or FAT magic format, or KIRA_MACHO_FMT_UNKNOWN.
  *   terminates: O(1)
  *   effects:    none (pure).
  */
@@ -1753,7 +1767,8 @@ static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
     }
 
     uint32_t nsegs = slice->segment_count;
-    if (nsegs > KIRA_MACHO_MAX_SEGMENTS) {
+    if (nsegs > KIRA_MACHO_MAX_SEGMENTS ||
+        slice->total_segment_count > slice->segment_count) {
         return KIRA_MACHO_ERR_SEG_BOUNDS;
     }
 
@@ -1763,7 +1778,13 @@ static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
 
     for (uint32_t i = 0U; i < nsegs; i++) {
         const kira_macho_segment_t *seg = &slice->segments[i];
-        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+        if (strcmp(seg->segname, "__PAGEZERO") == 0) {
+            if (seg->filesize != 0ULL || seg->initprot != 0U) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            continue;
+        }
+        if (seg->vmsize == 0ULL) {
             continue;
         }
         if (seg->vmsize > UINT64_MAX - seg->vmaddr ||
@@ -1829,6 +1850,11 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
                                             size_t alloc_size) {
     uint64_t vm_base = out_arena->vm_base;
     uint8_t *base_ptr = (uint8_t *)out_arena->arena.ptr;
+
+    if (slice->has_main && slice->has_unixthread) {
+        kira_macho_free_exec_arena(out_arena);
+        return KIRA_MACHO_ERR_LC_INVALID;
+    }
 
     if (slice->has_main || slice->has_unixthread) {
         bool found_entry = false;
@@ -2732,6 +2758,51 @@ int kira_macho_selftest(void) {
     write_le32_st(sym_bin + symtab_off + 16, 540U);
     if (kira_macho_parse(sym_bin, sizeof(sym_bin), &idx, &slice) != KIRA_MACHO_ERR_LINKEDIT) {
         return -24;
+    }
+    write_le32_st(sym_bin + symtab_off + 16, 576U);
+
+    /* Negative: non-8-byte-aligned sizeofcmds */
+    write_le32_st(sym_bin + 20, (soff - KIRA_MACHO_HEADER64_SIZE) + 4U);
+    if (kira_macho_parse(sym_bin, sizeof(sym_bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {
+        return -25;
+    }
+
+    /* Negative: malformed __PAGEZERO with non-zero initprot */
+    uint8_t pz_bin[128];
+    memset(pz_bin, 0, sizeof(pz_bin));
+    write_le32_st(pz_bin + 0, KIRA_MACHO_MAGIC_64);
+    write_le32_st(pz_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+    write_le32_st(pz_bin + 12, KIRA_MACHO_MH_EXECUTE);
+    write_le32_st(pz_bin + 16, 1U);
+    write_le32_st(pz_bin + 20, 72U);
+    write_le32_st(pz_bin + 32, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(pz_bin + 36, 72U);
+    memcpy(pz_bin + 40, "__PAGEZERO", 10U);
+    write_le64_st(pz_bin + 64, 0x100000000ULL);
+    write_le32_st(pz_bin + 88, KIRA_MACHO_VM_PROT_READ);
+    write_le32_st(pz_bin + 92, KIRA_MACHO_VM_PROT_READ);
+    if (kira_macho_parse(pz_bin, sizeof(pz_bin), &idx, &slice) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+        return -26;
+    }
+
+    /* 6 MiB (> 4 MiB) 2 MiB MADV_HUGEPAGE arena allocation + truncated segment guard */
+    write_le64_st(exec_bin + KIRA_MACHO_HEADER64_SIZE + 144U + 32U, 0x600000ULL); /* __LINKEDIT vmsize = 6 MiB */
+    write_le32_st(exec_bin + fix_off + 8, 768U);
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_OK) {
+        return -27;
+    }
+    if (kira_macho_prepare_exec_arena(&slice, exec_bin, sizeof(exec_bin), &arena) != KIRA_MACHO_OK ||
+        arena.arena.mapped_len < (6U * 1024U * 1024U) ||
+        !arena.wx_sealed) {
+        kira_macho_free_exec_arena(&arena);
+        return -28;
+    }
+    kira_macho_free_exec_arena(&arena);
+
+    slice.total_segment_count = slice.segment_count + 1U;
+    if (kira_macho_prepare_exec_arena(&slice, exec_bin, sizeof(exec_bin), &arena) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+        kira_macho_free_exec_arena(&arena);
+        return -29;
     }
 
     return KIRA_MACHO_OK;

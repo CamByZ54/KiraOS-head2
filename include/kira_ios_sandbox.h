@@ -762,6 +762,19 @@ int kira_ios_sandbox_install_seccomp(const kira_ios_seccomp_prog_t *prog);
 int kira_ios_sandbox_drop_ambient_privs(const kira_ios_sandbox_policy_t *pol);
 
 /*
+ * Computes a 0-float INT8 quantized anomaly score in [0, 127] with saturating
+ * arithmetic (immune to uint32_t wraparound).
+ * requires:   none.
+ * ensures:    returns clamped INT8 anomaly score in [0, 127].
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+uint8_t kira_ios_sandbox_score_anomaly(uint32_t traversal_probes,
+                                       uint32_t escape_probes,
+                                       uint32_t denied_entitlements,
+                                       uint32_t invalid_paths);
+
+/*
  * Built-in self-test for Seatbelt policy evaluation, 2 MiB HugePage seccomp-BPF
  * compilation, software cBPF verification, and network/IPC/escape syscall filtering.
  * requires:   none.
@@ -770,6 +783,23 @@ int kira_ios_sandbox_drop_ambient_privs(const kira_ios_sandbox_policy_t *pol);
  * effects:    allocates/frees temporary HugePage seccomp program; no process mutation.
  */
 int kira_ios_sandbox_seccomp_seatbelt_selftest(void);
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_ios_sandbox_policy_t) < 65536U,
+               "kira_ios_sandbox_policy_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_container_policy_t) < 65536U,
+               "kira_ios_container_policy_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_arena_rule_t) < 65536U,
+               "kira_ios_arena_rule_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_arena_path_t) < 65536U,
+               "kira_ios_arena_path_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_sandbox_arena_t) < 65536U,
+               "kira_ios_sandbox_arena_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_vault_keybag_t) < 65536U,
+               "kira_ios_vault_keybag_t must remain under 64 KiB stack guard");
+_Static_assert(sizeof(kira_ios_seccomp_prog_t) < 65536U,
+               "kira_ios_seccomp_prog_t must remain under 64 KiB stack guard");
+#endif
 
 /* Backward-compatibility aliases for existing callers */
 #define KIRA_W47_IOS_ENT_SANDBOX             KIRA_IOS_CONTAINER_ENT_SANDBOX
@@ -780,6 +810,13 @@ int kira_ios_sandbox_seccomp_seatbelt_selftest(void);
 typedef kira_ios_container_policy_t          kira_w47_ios_container_policy_t;
 #define kira_w47_ios_validate_container_path kira_ios_container_validate_path
 #define kira_w47_ios_check_entitlement       kira_ios_container_check_entitlement
+/*
+ * Backward-compatibility alias for kira_ios_container_selftest().
+ * requires:   none.
+ * ensures:    returns kira_ios_container_selftest().
+ * terminates: bounded finite test suite.
+ * effects:    delegates to kira_ios_container_selftest().
+ */
 int kira_w47_ios_container_selftest(void);
 
 #ifdef __cplusplus

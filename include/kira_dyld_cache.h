@@ -141,12 +141,25 @@ typedef struct {
     kira_dyld_subcache_arena_t subcaches;
 } kira_dyld_cache_index_t;
 
+/* Stack-frame safety guards: no public struct may reach 64 KiB. */
+#if !defined(__cplusplus)
+_Static_assert(sizeof(kira_dyld_mapping_t) == 32u, "kira_dyld_mapping_t must be 32B");
+_Static_assert(sizeof(kira_dyld_header_t) < 65536u, "kira_dyld_header_t must be < 64 KiB");
+_Static_assert(sizeof(kira_dyld_image_entry_t) == 32u, "kira_dyld_image_entry_t must be 32B");
+_Static_assert(sizeof(kira_dyld_subcache_entry_t) < 65536u, "kira_dyld_subcache_entry_t must be < 64 KiB");
+_Static_assert(sizeof(kira_dyld_subcache_table_t) < 65536u, "kira_dyld_subcache_table_t must be < 64 KiB");
+_Static_assert(sizeof(kira_dyld_subcache_arena_t) < 65536u, "kira_dyld_subcache_arena_t must be < 64 KiB");
+_Static_assert(sizeof(kira_dyld_slide_mapping_t) == 56u, "kira_dyld_slide_mapping_t must be 56B");
+_Static_assert(sizeof(kira_dyld_slide_info_t) == 40u, "kira_dyld_slide_info_t must be 40B");
+_Static_assert(sizeof(kira_dyld_cache_index_t) < 65536u, "kira_dyld_cache_index_t must be < 64 KiB");
+#endif
+
 /*
  * Parse and validate a dyld_v1 shared cache header and mapping table from memory.
  * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
  * ensures:    on KIRA_DYLD_OK, out_hdr and up to max_maps entries are populated;
  *             on error, out_hdr is zeroed.
- * terminates: O(mapping_count^2) bounded by buf length.
+ * terminates: O(mapping_count * log(mapping_count)) bounded by buf length.
  * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
  */
 int kira_dyld_parse_header(const uint8_t *buf, size_t len,
@@ -159,7 +172,7 @@ int kira_dyld_parse_header(const uint8_t *buf, size_t len,
  * requires:   buf != NULL, out_hdr != NULL, (out_maps != NULL || max_maps == 0).
  * ensures:    on KIRA_DYLD_OK, validates magic, bounds, overlaps, and optional strict W^X;
  *             on error, out_hdr is zeroed.
- * terminates: O(mapping_count^2) bounded by buf length.
+ * terminates: O(mapping_count * log(mapping_count)) bounded by buf length.
  * effects:    writes out_hdr, writes up to max_maps of out_maps, temporary arena alloc/free.
  */
 int kira_dyld_parse_header_ex(const uint8_t *buf, size_t len, uint32_t flags,
@@ -249,7 +262,7 @@ void kira_dyld_free_subcaches_arena(kira_dyld_subcache_arena_t *out_arena);
  * requires:   buf != NULL, hdr != NULL, out_count != NULL, (out_maps != NULL || max_maps == 0).
  * ensures:    on KIRA_DYLD_OK, *out_count equals validated slide mapping count and up to max_maps
  *             entries are copied to out_maps; on error, *out_count is 0.
- * terminates: O(mapping_with_slide_count^2) bounded by buf length.
+ * terminates: O(mapping_with_slide_count * log(mapping_with_slide_count)) bounded by buf length.
  * effects:    writes *out_count, writes up to max_maps of out_maps, temporary arena alloc/free.
  */
 int kira_dyld_parse_slide_mappings(const uint8_t *buf, size_t len,
@@ -316,7 +329,7 @@ int kira_dyld_find_image(const uint8_t *buf, size_t len,
  * requires:   buf != NULL, out_index != NULL.
  * ensures:    on KIRA_DYLD_OK, out_index holds validated header, mappings, image index,
  *             subcaches, and slide mappings with no artificial 4 MiB cap; on error, out_index is zeroed.
- * terminates: O(mapping_count^2 + images_count * path_len + subcache_count + slide_count^2).
+ * terminates: O(mapping_count * log(mapping_count) + images_count * path_len + subcache_count + slide_count * log(slide_count)).
  * effects:    writes out_index and allocates HugePage-capable arenas via kira_huge_alloc.
  */
 int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,

@@ -904,17 +904,6 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
 }
 
 /*
- * Contract: bplist_parse_top_dict
- *   requires:   buf != NULL, tr != NULL, count_out != NULL,
- *               keys_start_out != NULL, vals_start_out != NULL.
- *   ensures:    parses 32-byte trailer, validates full object graph with 2 MiB
- *               MADV_HUGEPAGE arena for large plists, verifies top object is a dict,
- *               and outputs key/value reference array bounds.
- *   terminates: O(V + E).
- *   effects:    writes *tr, *count_out, *keys_start_out, *vals_start_out;
- *               allocates/frees temporary validation arena.
- */
-/*
  * Contract: bplist_parse_header_and_validate
  *   requires:   buf != NULL, tr != NULL.
  *   ensures:    validates bplist00 magic, 32-byte trailer, offset-table bounds,
@@ -3916,6 +3905,21 @@ typedef struct {
     size_t          len;
     size_t          cap;
 } ser_buf_t;
+
+_Static_assert(KIRA_PLIST_MAX_DEPTH <= 32u,
+               "KIRA_PLIST_MAX_DEPTH must stay <= 32 to bound recursive stack frames");
+_Static_assert(KIRA_PLIST_SMALL_STATE_BYTES < 65536u,
+               "KIRA_PLIST_SMALL_STATE_BYTES must stay < 64 KiB");
+_Static_assert(sizeof(bplist_trailer_t) < 65536u,
+               "bplist_trailer_t must stay < 64 KiB");
+_Static_assert(sizeof(bplist_val_ctx_t) < 65536u,
+               "bplist_val_ctx_t must stay < 64 KiB");
+_Static_assert(sizeof(xml_cursor_t) < 65536u,
+               "xml_cursor_t must stay < 64 KiB");
+_Static_assert(sizeof(doc_ref_vec_t) < 65536u,
+               "doc_ref_vec_t must stay < 64 KiB");
+_Static_assert(sizeof(ser_buf_t) < 65536u,
+               "ser_buf_t must stay < 64 KiB");
 
 /*
  * Contract: ser_ensure

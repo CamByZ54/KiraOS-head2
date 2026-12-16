@@ -638,6 +638,21 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
                     out->info_plist_comp_size = comp_sz;
                     out->info_plist_uncomp_size = uncomp_sz;
                     out->info_plist_method = method;
+                } else if (rest_len == 24U && memcmp(rest, "embedded.mobileprovision", 24U) == 0) {
+                    if (out->has_mobileprovision ||
+                        uncomp_sz > KIRA_IPA_EXTRACT_MAX_BYTES ||
+                        comp_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
+                        memset(out, 0, sizeof(*out));
+                        kira_ipa_cd_index_free(cd_index);
+                        return KIRA_IPA_ERR_BAD_ZIP;
+                    }
+                    out->has_mobileprovision = true;
+                    memcpy(out->mobileprovision_path, fname, fname_len);
+                    out->mobileprovision_path[fname_len] = '\0';
+                    out->mobileprovision_lfh_offset = lfh_off;
+                    out->mobileprovision_comp_size = comp_sz;
+                    out->mobileprovision_uncomp_size = uncomp_sz;
+                    out->mobileprovision_method = method;
                 } else if (memchr(rest, '/', rest_len) == NULL) {
                     size_t an_len = strlen(out->app_name);
                     bool exact_match = (rest_len == an_len && memcmp(rest, out->app_name, an_len) == 0);
@@ -1165,6 +1180,7 @@ static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
                                const char *key, char *out, size_t out_cap) {
     size_t key_len;
     size_t pos = 0U;
+    size_t dict_depth = 0U;
     if (!xml || !key || !out || out_cap == 0U) {
         return KIRA_IPA_ERR_ARGS;
     }
@@ -1184,7 +1200,20 @@ static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
             pos = cend + 3U;
             continue;
         }
-        if (pos + 5U + key_len + 6U <= xml_len &&
+        if (pos + 6U <= xml_len && memcmp(xml + pos, "<dict>", 6U) == 0) {
+            dict_depth++;
+            pos += 6U;
+            continue;
+        }
+        if (pos + 7U <= xml_len && memcmp(xml + pos, "</dict>", 7U) == 0) {
+            if (dict_depth > 0U) {
+                dict_depth--;
+            }
+            pos += 7U;
+            continue;
+        }
+        if (dict_depth <= 1U &&
+            pos + 5U + key_len + 6U <= xml_len &&
             memcmp(xml + pos, "<key>", 5U) == 0 &&
             memcmp(xml + pos + 5U, key, key_len) == 0 &&
             memcmp(xml + pos + 5U + key_len, "</key>", 6U) == 0) {
@@ -1193,8 +1222,21 @@ static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
             size_t vend;
             size_t decoded_len = 0U;
 
-            while (vpos < xml_len && is_xml_ws(xml[vpos])) {
-                vpos++;
+            while (vpos < xml_len) {
+                if (is_xml_ws(xml[vpos])) {
+                    vpos++;
+                } else if (vpos + 4U <= xml_len && memcmp(xml + vpos, "<!--", 4U) == 0) {
+                    size_t cend = vpos + 4U;
+                    while (cend + 3U <= xml_len && memcmp(xml + cend, "-->", 3U) != 0) {
+                        cend++;
+                    }
+                    if (cend + 3U > xml_len) {
+                        return KIRA_IPA_ERR_INVALID_PLIST;
+                    }
+                    vpos = cend + 3U;
+                } else {
+                    break;
+                }
             }
             if (vpos + 8U > xml_len || memcmp(xml + vpos, "<string>", 8U) != 0) {
                 return KIRA_IPA_ERR_INVALID_PLIST;
@@ -2006,7 +2048,7 @@ static int extract_entitlements_from_slice(const uint8_t *slice, size_t slice_le
             uint32_t blob_magic;
             uint32_t blob_len;
 
-            if (slot_off > sb_len || (sb_len - slot_off) < 8U) {
+            if (slot_off < 12U + count * 8U || slot_off > sb_len || (sb_len - slot_off) < 8U) {
                 return KIRA_IPA_ERR_MACHO_INVALID;
             }
             blob = sb + (size_t)slot_off;
@@ -2278,7 +2320,8 @@ static int inspect_codesig_from_slice(const uint8_t *slice, size_t slice_len,
 
         if (slot_type == KIRA_IPA_CSSLOT_CODEDIRECTORY) {
             uint32_t ident_off;
-            if (blob_magic != KIRA_IPA_CSMAGIC_CODEDIRECTORY || blob_len < 44U) {
+            if (out_cs->has_code_directory ||
+                blob_magic != KIRA_IPA_CSMAGIC_CODEDIRECTORY || blob_len < 44U) {
                 memset(out_cs, 0, sizeof(*out_cs));
                 return KIRA_IPA_ERR_BAD_CODESIG;
             }
@@ -2300,7 +2343,8 @@ static int inspect_codesig_from_slice(const uint8_t *slice, size_t slice_len,
                 out_cs->signing_id[id_len] = '\0';
             }
         } else if (slot_type == KIRA_IPA_CSSLOT_ENTITLEMENTS) {
-            if (blob_magic != KIRA_IPA_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
+            if (out_cs->has_entitlements ||
+                blob_magic != KIRA_IPA_CSMAGIC_EMBEDDED_ENTITLEMENTS) {
                 memset(out_cs, 0, sizeof(*out_cs));
                 return KIRA_IPA_ERR_BAD_CODESIG;
             }
@@ -2314,7 +2358,8 @@ static int inspect_codesig_from_slice(const uint8_t *slice, size_t slice_len,
                 *out_ent_len = (size_t)(blob_len - 8U);
             }
         } else if (slot_type == KIRA_IPA_CSSLOT_SIGNATURESLOT) {
-            if (blob_magic != KIRA_IPA_CSMAGIC_BLOBWRAPPER) {
+            if (out_cs->has_cms_signature ||
+                blob_magic != KIRA_IPA_CSMAGIC_BLOBWRAPPER) {
                 memset(out_cs, 0, sizeof(*out_cs));
                 return KIRA_IPA_ERR_BAD_CODESIG;
             }
@@ -3377,13 +3422,43 @@ int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_o
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios,
                                       uint32_t max_ios, kira_ipa_macho_info_t *out) {
     kira_ipa_macho_info_t mi;
+    kira_ipa_macho_info_t arm64_mi;
     int rc;
     if (!buf || (max_ios != 0U && min_ios > max_ios)) { return KIRA_IPA_ERR_ARGS; }
     rc = kira_ipa_inspect_macho(buf, len, &mi);
     if (rc != KIRA_IPA_OK) { return rc; }
     if ((mi.arch_flags & KIRA_IPA_ARCH_ARM64) == 0U) { return KIRA_IPA_ERR_UNSUPPORTED_ARCH; }
-    if (!mi.has_build_version || mi.build_platform != KIRA_IPA_PLATFORM_IOS || mi.build_minos == 0U ||
-        (min_ios != 0U && mi.build_minos < min_ios) || (max_ios != 0U && mi.build_minos > max_ios)) {
+
+    arm64_mi = mi;
+    if (mi.is_fat && len >= 8U) {
+        uint32_t magic_be = rd_be32(buf);
+        bool fat64 = (magic_be == KIRA_IPA_FAT_MAGIC_64);
+        uint32_t nfat = rd_be32(buf + 4U);
+        size_t entry_sz = fat64 ? 32U : 20U;
+        bool found_arm64 = false;
+        uint32_t i;
+
+        for (i = 0U; i < nfat; i++) {
+            const uint8_t *e = buf + 8U + (size_t)i * entry_sz;
+            uint32_t fat_cpu = rd_be32(e + 0U);
+            if (fat_cpu == KIRA_IPA_CPU_TYPE_ARM64) {
+                uint64_t slice_off = fat64 ? rd_be64(e + 8U) : (uint64_t)rd_be32(e + 8U);
+                uint64_t slice_sz  = fat64 ? rd_be64(e + 16U) : (uint64_t)rd_be32(e + 12U);
+                memset(&arm64_mi, 0, sizeof(arm64_mi));
+                rc = inspect_macho_slice(buf + (size_t)slice_off, (size_t)slice_sz,
+                                         true, KIRA_IPA_CPU_TYPE_ARM64, &arm64_mi);
+                if (rc != KIRA_IPA_OK) { return rc; }
+                found_arm64 = true;
+                break;
+            }
+        }
+        if (!found_arm64) { return KIRA_IPA_ERR_UNSUPPORTED_ARCH; }
+    }
+
+    if (!arm64_mi.has_build_version || arm64_mi.build_platform != KIRA_IPA_PLATFORM_IOS ||
+        arm64_mi.build_minos == 0U ||
+        (min_ios != 0U && arm64_mi.build_minos < min_ios) ||
+        (max_ios != 0U && arm64_mi.build_minos > max_ios)) {
         return KIRA_IPA_ERR_UNSUPPORTED_IOS;
     }
     if (out) { *out = mi; }
@@ -3391,10 +3466,166 @@ int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t m
 }
 
 /*
+ * Contract: kira_ipa_extract_mobileprovision_plist
+ *   requires:   mp_buf != NULL, out_plist != NULL, out_len != NULL.
+ *   ensures:    validates CMS/DER or XML wrapper bounds and locates embedded
+ *               <plist>...</plist> payload without out-of-bounds reads.
+ *   terminates: O(mp_len)
+ *   effects:    writes *out_plist and *out_len (NULL/0 on error).
+ */
+int kira_ipa_extract_mobileprovision_plist(const uint8_t *mp_buf, size_t mp_len,
+                                           const uint8_t **out_plist, size_t *out_len) {
+    size_t scan_limit;
+    size_t i;
+    size_t plist_start = 0U;
+    size_t plist_end = 0U;
+    bool found_start = false;
+    bool found_end = false;
+
+    if (out_plist) { *out_plist = NULL; }
+    if (out_len) { *out_len = 0U; }
+    if (!mp_buf || !out_plist || !out_len) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (mp_len < 15U) {
+        return KIRA_IPA_ERR_TRUNCATED;
+    }
+    if (mp_len > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
+
+    scan_limit = mp_len;
+    if (mp_buf[0] == 0x30U) {
+        /* Validate outer ASN.1 DER SEQUENCE length when CMS-wrapped */
+        uint8_t len_b = mp_buf[1];
+        size_t hdr_len = 2U;
+        size_t der_len = 0U;
+        if ((len_b & 0x80U) == 0U) {
+            der_len = (size_t)len_b;
+        } else {
+            uint8_t nbytes = len_b & 0x7FU;
+            uint8_t k;
+            if (nbytes == 0U || nbytes > 4U || (size_t)(2U + nbytes) > mp_len) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            for (k = 0U; k < nbytes; k++) {
+                der_len = (der_len << 8) | (size_t)mp_buf[2U + k];
+            }
+            hdr_len = 2U + (size_t)nbytes;
+        }
+        if (der_len > mp_len - hdr_len) {
+            return KIRA_IPA_ERR_TRUNCATED;
+        }
+        scan_limit = hdr_len + der_len;
+    }
+
+    for (i = 0U; i + 6U <= scan_limit; i++) {
+        if (memcmp(mp_buf + i, "<plist", 6U) == 0 &&
+            (i + 6U < scan_limit) &&
+            (mp_buf[i + 6U] == '>' || is_xml_ws(mp_buf[i + 6U]))) {
+            plist_start = i;
+            found_start = true;
+            break;
+        }
+    }
+    if (!found_start) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+
+    for (i = plist_start + 6U; i + 8U <= scan_limit; i++) {
+        if (memcmp(mp_buf + i, "</plist>", 8U) == 0) {
+            plist_end = i + 8U;
+            found_end = true;
+            break;
+        }
+    }
+    if (!found_end || plist_end <= plist_start) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
+
+    *out_plist = mp_buf + plist_start;
+    *out_len = plist_end - plist_start;
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_check_entitlement_bool
+ *   requires:   ent_plist != NULL, key != NULL, out_val != NULL.
+ *   ensures:    parses XML entitlements plist for <key>key</key> followed by
+ *               <true/> or <false/> and writes *out_val.
+ *   terminates: O(ent_len)
+ *   effects:    writes *out_val (false on error).
+ */
+int kira_ipa_check_entitlement_bool(const uint8_t *ent_plist, size_t ent_len,
+                                    const char *key, bool *out_val) {
+    size_t key_len;
+    size_t pos = 0U;
+    size_t dict_depth = 0U;
+
+    if (out_val) { *out_val = false; }
+    if (!ent_plist || !key || !out_val) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    key_len = strlen(key);
+    if (key_len == 0U || ent_len == 0U) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    while (pos + 5U < ent_len) {
+        if (ent_plist[pos] == '<' && ent_plist[pos + 1U] == '!' &&
+            pos + 4U <= ent_len && memcmp(ent_plist + pos, "<!--", 4U) == 0) {
+            size_t cend = pos + 4U;
+            while (cend + 3U <= ent_len && memcmp(ent_plist + cend, "-->", 3U) != 0) {
+                cend++;
+            }
+            if (cend + 3U > ent_len) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            pos = cend + 3U;
+            continue;
+        }
+        if (pos + 6U <= ent_len && memcmp(ent_plist + pos, "<dict>", 6U) == 0) {
+            dict_depth++;
+            pos += 6U;
+            continue;
+        }
+        if (pos + 7U <= ent_len && memcmp(ent_plist + pos, "</dict>", 7U) == 0) {
+            if (dict_depth > 0U) {
+                dict_depth--;
+            }
+            pos += 7U;
+            continue;
+        }
+        if (dict_depth <= 1U &&
+            pos + 5U + key_len + 6U <= ent_len &&
+            memcmp(ent_plist + pos, "<key>", 5U) == 0 &&
+            memcmp(ent_plist + pos + 5U, key, key_len) == 0 &&
+            memcmp(ent_plist + pos + 5U + key_len, "</key>", 6U) == 0) {
+            size_t vpos = pos + 5U + key_len + 6U;
+            while (vpos < ent_len && is_xml_ws(ent_plist[vpos])) {
+                vpos++;
+            }
+            if (vpos + 7U <= ent_len && memcmp(ent_plist + vpos, "<true/>", 7U) == 0) {
+                *out_val = true;
+                return KIRA_IPA_OK;
+            }
+            if (vpos + 8U <= ent_len && memcmp(ent_plist + vpos, "<false/>", 8U) == 0) {
+                *out_val = false;
+                return KIRA_IPA_OK;
+            }
+            return KIRA_IPA_ERR_INVALID_PLIST;
+        }
+        pos++;
+    }
+    return KIRA_IPA_ERR_NO_ENTITLEMENTS;
+}
+
+/*
  * Contract: kira_ipa_loader_selftest
  *   requires:   none.
- *   ensures:    runs kira_ipa_selftest() plus Payload/<App>.app/ and ARM64 iOS
- *               Mach-O version/platform validation checks; returns 0 on pass.
+ *   ensures:    runs kira_ipa_selftest() plus Payload/<App>.app/, ARM64 iOS
+ *               Mach-O version/platform, Fat slice spoofing, and provisioning/
+ *               entitlement validation checks; returns 0 on pass.
  *   terminates: O(1)
  *   effects:    none beyond kira_ipa_selftest().
  */
@@ -3439,5 +3670,80 @@ int kira_ipa_loader_selftest(void) {
     if (kira_ipa_validate_arm64_ios_macho(macho, sizeof(macho), KIRA_IPA_IOS_VER(14, 0, 0), 0U, NULL) != KIRA_IPA_ERR_UNSUPPORTED_ARCH) {
         return -7;
     }
+
+    /* Fat Mach-O cross-slice platform spoofing check: ARM64=macOS + x86_64=iOS must fail */
+    {
+        uint8_t fat[200];
+        memset(fat, 0, sizeof(fat));
+        wr_be32(fat + 0, KIRA_IPA_FAT_MAGIC_32);
+        wr_be32(fat + 4, 2U);
+        wr_be32(fat + 8,  KIRA_IPA_CPU_TYPE_ARM64);
+        wr_be32(fat + 16, 64U);
+        wr_be32(fat + 20, 56U);
+        wr_be32(fat + 28, KIRA_IPA_CPU_TYPE_X86_64);
+        wr_be32(fat + 36, 128U);
+        wr_be32(fat + 40, 56U);
+        /* ARM64 slice at 64: macOS */
+        wr_le32(fat + 64, KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(fat + 68, KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(fat + 80, 1U);
+        wr_le32(fat + 84, 24U);
+        wr_le32(fat + 96, KIRA_IPA_LC_BUILD_VERSION);
+        wr_le32(fat + 100, 24U);
+        wr_le32(fat + 104, KIRA_IPA_PLATFORM_MACOS);
+        wr_le32(fat + 108, KIRA_IPA_IOS_VER(16, 0, 0));
+        /* x86_64 slice at 128: iOS */
+        wr_le32(fat + 128, KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(fat + 132, KIRA_IPA_CPU_TYPE_X86_64);
+        wr_le32(fat + 144, 1U);
+        wr_le32(fat + 148, 24U);
+        wr_le32(fat + 160, KIRA_IPA_LC_BUILD_VERSION);
+        wr_le32(fat + 164, 24U);
+        wr_le32(fat + 168, KIRA_IPA_PLATFORM_IOS);
+        wr_le32(fat + 172, KIRA_IPA_IOS_VER(16, 0, 0));
+        if (kira_ipa_validate_arm64_ios_macho(fat, sizeof(fat), KIRA_IPA_IOS_VER(14, 0, 0), 0U, NULL) != KIRA_IPA_ERR_UNSUPPORTED_IOS) {
+            return -8;
+        }
+    }
+
+    /* Provisioning CMS/DER plist extraction & entitlement boolean checks */
+    {
+        static const char mp_xml[] =
+            "<plist version=\"1.0\"><dict>"
+            "<key>get-task-allow</key><false/>"
+            "<key>com.apple.security.app-sandbox</key><true/>"
+            "</dict></plist>";
+        const size_t xml_len = sizeof(mp_xml) - 1U;
+        uint8_t cms_buf[192];
+        const uint8_t *out_pl = NULL;
+        size_t out_pl_len = 0U;
+        bool ent_val = true;
+
+        cms_buf[0] = 0x30U;
+        cms_buf[1] = 0x81U;
+        cms_buf[2] = (uint8_t)xml_len;
+        memcpy(cms_buf + 3U, mp_xml, xml_len);
+        if (kira_ipa_extract_mobileprovision_plist(cms_buf, 3U + xml_len, &out_pl, &out_pl_len) != KIRA_IPA_OK ||
+            out_pl_len != xml_len || memcmp(out_pl, mp_xml, xml_len) != 0) {
+            return -9;
+        }
+        /* Truncated DER length must fail closed */
+        cms_buf[2] = (uint8_t)(xml_len + 10U);
+        if (kira_ipa_extract_mobileprovision_plist(cms_buf, 3U + xml_len, &out_pl, &out_pl_len) != KIRA_IPA_ERR_TRUNCATED) {
+            return -10;
+        }
+        if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "get-task-allow", &ent_val) != KIRA_IPA_OK ||
+            ent_val != false) {
+            return -11;
+        }
+        if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "com.apple.security.app-sandbox", &ent_val) != KIRA_IPA_OK ||
+            ent_val != true) {
+            return -12;
+        }
+        if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "missing-key", &ent_val) != KIRA_IPA_ERR_NO_ENTITLEMENTS) {
+            return -13;
+        }
+    }
+
     return 0;
 }

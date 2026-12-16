@@ -501,7 +501,7 @@ int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
  * Contract: kira_dyld4_prebuilt_build
  *   requires:   image_uuid, cache_uuid, boot_nonce, and out_loader != NULL.
  *   ensures:    builds SipHash-2-4 MAC-authenticated prebuilt closure record in *out_loader.
- *   terminates: O(dep_count) bounded by KIRA_DYLD4_PREBUILT_MAX_DEPS.
+ *   terminates: O(dep_count) bounded by KIRA_DYLD4_MAX_PREBUILT_DEPS.
  *   effects:    writes *out_loader.
  */
 int kira_dyld4_prebuilt_build(const uint8_t image_uuid[16],
@@ -726,6 +726,8 @@ void kira_dyld4_exports_trie_table_free(kira_dyld4_export_table_t *table);
  *   terminates: O(1)
  *   effects:    allocates/frees temporary test arenas.
  */
+int kira_dyld4_fixups_selftest(void);
+
 /*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none.
@@ -733,8 +735,24 @@ void kira_dyld4_exports_trie_table_free(kira_dyld4_export_table_t *table);
  *   terminates: O(1)
  *   effects:    allocates/frees temporary test arenas.
  */
-int kira_dyld4_fixups_selftest(void);
 int kira_dyld4_layer3_selftest(void);
+
+/* Compile-time stack-safety guards: ensure no public struct approaches 64 KiB */
+_Static_assert(sizeof(kira_dyld4_fixups_hdr_t) < 65536U, "kira_dyld4_fixups_hdr_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_decoded_ptr_t) < 65536U, "kira_dyld4_decoded_ptr_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_fairplay_info_t) < 65536U, "kira_dyld4_fairplay_info_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_seg_starts_t) < 65536U, "kira_dyld4_seg_starts_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_import_t) < 65536U, "kira_dyld4_import_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_import_table_t) < 65536U, "kira_dyld4_import_table_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_ro_const_seal_t) < 65536U, "kira_dyld4_ro_const_seal_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_pac_tuple_t) < 65536U, "kira_dyld4_pac_tuple_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_mapped_segment_t) < 65536U, "kira_dyld4_mapped_segment_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_fixup_report_t) < 65536U, "kira_dyld4_fixup_report_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_prebuilt_loader_t) < 65536U, "kira_dyld4_prebuilt_loader_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_rpath_policy_t) < 65536U, "kira_dyld4_rpath_policy_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_export_info_t) < 65536U, "kira_dyld4_export_info_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_export_entry_t) < 65536U, "kira_dyld4_export_entry_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_export_table_t) < 65536U, "kira_dyld4_export_table_t >= 64 KiB");
 
 #ifdef __cplusplus
 }

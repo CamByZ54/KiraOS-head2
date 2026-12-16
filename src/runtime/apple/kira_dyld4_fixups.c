@@ -19,6 +19,12 @@
  * Kira-Dyld4Fixups Implementation
  * Pure ISO C11, 0 B static .bss, zero libm, 2 MiB MADV_HUGEPAGE arena support.
  */
+_Static_assert(KIRA_DYLD4_PAGE_WINDOW_SIZE * sizeof(uint16_t) < 65536U,
+               "page_starts_win stack buffer >= 64 KiB");
+_Static_assert(KIRA_DYLD4_MAX_TRIE_DEPTH * sizeof(uint32_t) < 65536U,
+               "visited_path stack buffer >= 64 KiB");
+_Static_assert(KIRA_DYLD4_MAX_PATH < 65536U, "KIRA_DYLD4_MAX_PATH >= 64 KiB");
+_Static_assert(KIRA_DYLD4_MAX_EXPORT_NAME < 65536U, "KIRA_DYLD4_MAX_EXPORT_NAME >= 64 KiB");
 
 /*
  * Contract: kira_dyld4_read_u16_le
@@ -977,6 +983,8 @@ int kira_dyld4_import_table_build(const uint8_t *fixups_buf, size_t fixups_len,
         return KIRA_DYLD4_OK;
     }
 
+    _Static_assert((uint64_t)KIRA_DYLD4_MAX_IMPORTS <= (uint64_t)(SIZE_MAX / sizeof(kira_dyld4_import_t)),
+                   "KIRA_DYLD4_MAX_IMPORTS * sizeof(kira_dyld4_import_t) overflows size_t");
     alloc_bytes = (size_t)hdr->imports_count * sizeof(kira_dyld4_import_t);
     if (!kira_huge_alloc(alloc_bytes, true, &out_table->arena) ||
         !kira_huge_truss_buf_valid(&out_table->arena, alloc_bytes)) {
@@ -1013,6 +1021,33 @@ void kira_dyld4_import_table_free(kira_dyld4_import_table_t *table) {
     }
     kira_huge_free(&table->arena);
     memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: kira_dyld4_add_signed_offset
+ *   requires:   out_val != NULL.
+ *   ensures:    computes base + delta without uint64_t overflow or underflow.
+ *   terminates: O(1)
+ *   effects:    writes *out_val.
+ */
+static int kira_dyld4_add_signed_offset(uint64_t base, int64_t delta, uint64_t *out_val) {
+    if (out_val == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (delta >= 0) {
+        uint64_t u = (uint64_t)delta;
+        if (u > UINT64_MAX - base) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        *out_val = base + u;
+    } else {
+        uint64_t abs_d = (uint64_t)(-(delta + 1)) + 1ULL;
+        if (abs_d > base) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        *out_val = base - abs_d;
+    }
+    return KIRA_DYLD4_OK;
 }
 
 /*
@@ -1060,7 +1095,14 @@ static int kira_dyld4_compute_slot_value(const kira_dyld4_decoded_ptr_t *dec,
                 return KIRA_DYLD4_ERR_UNRESOLVED;
             }
         } else {
-            val = sym_addr + (uint64_t)imp.addend + (uint64_t)dec->addend;
+            rc = kira_dyld4_add_signed_offset(sym_addr, imp.addend, &val);
+            if (rc != KIRA_DYLD4_OK) {
+                return rc;
+            }
+            rc = kira_dyld4_add_signed_offset(val, dec->addend, &val);
+            if (rc != KIRA_DYLD4_OK) {
+                return rc;
+            }
         }
     } else {
         if (max_valid_pointer != 0U && dec->target > (uint64_t)max_valid_pointer) {
@@ -1186,7 +1228,7 @@ int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
  *   ensures:    walks and patches a chained fixup list starting at start_off
  *               with strict forward progression and bounded step count.
  *   terminates: bounded by KIRA_DYLD4_MAX_CHAIN_STEPS
- *   effects:    updates seg_mem, *io_applied, and *io_auth_slots.
+ *   effects:    updates seg_mem, *io_applied, *io_auth_slots, and *out_last_off (if non-NULL).
  */
 static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
                                      size_t start_off,
@@ -1198,10 +1240,14 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
                                      kira_dyld4_resolve_sym_fn resolver,
                                      void *resolver_ctx,
                                      uint32_t *io_applied,
-                                     uint32_t *io_auth_slots) {
+                                     uint32_t *io_auth_slots,
+                                     size_t *out_last_off) {
     size_t cur = start_off;
     uint32_t steps = 0U;
 
+    if (out_last_off != NULL) {
+        *out_last_off = start_off;
+    }
     if (start_off > seg_len || (seg_len - start_off) < 8U) {
         return KIRA_DYLD4_ERR_BOUNDS;
     }
@@ -1232,6 +1278,9 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
         steps++;
 
         if (!dec.has_next) {
+            if (out_last_off != NULL) {
+                *out_last_off = cur;
+            }
             return KIRA_DYLD4_OK;
         }
         if (dec.next_offset <= cur) {
@@ -1248,7 +1297,7 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
  *   requires:   seg_mem != NULL, fixups_buf != NULL, hdr != NULL, seg_starts != NULL,
  *               0 < win_page_count <= KIRA_DYLD4_PAGE_WINDOW_SIZE.
  *   ensures:    applies all single and MULTI overflow chains in [win_start_page,
- *               win_start_page + win_page_count) with monotonic MULTI offsets.
+ *               win_start_page + win_page_count) with monotonic non-overlapping MULTI offsets.
  *   terminates: bounded by win_page_count * KIRA_DYLD4_MAX_MULTI_PER_PAGE * chain length
  *   effects:    updates seg_mem, *io_applied, and *io_auth_slots.
  */
@@ -1310,6 +1359,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
             uint32_t idx = (uint32_t)(page_start & 0x7FFFU);
             uint32_t multi_steps = 0U;
             uint16_t prev_in_page_off = 0U;
+            size_t prev_chain_end = 0U;
             bool done = false;
 
             if (idx < (uint32_t)seg_starts->page_count) {
@@ -1321,6 +1371,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 uint16_t in_page_off;
                 bool is_last;
                 size_t start_off;
+                size_t chain_end = 0U;
                 int rc;
 
                 if ((uint64_t)seg_starts->page_starts_offset +
@@ -1347,6 +1398,10 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                     return KIRA_DYLD4_ERR_BOUNDS;
                 }
                 start_off = page_base + (size_t)in_page_off;
+                if (multi_steps > 0U &&
+                    (start_off <= prev_chain_end || (start_off - prev_chain_end) < 8U)) {
+                    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+                }
 
                 rc = kira_dyld4_apply_chain_at(
                     seg_mem, seg_len, start_off,
@@ -1354,12 +1409,13 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                     seg_starts->max_valid_pointer,
                     fixups_buf, fixups_len, hdr,
                     (kira_dyld4_ptr_format_t)seg_starts->pointer_format,
-                    resolver, resolver_ctx, &applied, &auth_slots);
+                    resolver, resolver_ctx, &applied, &auth_slots, &chain_end);
                 if (rc != KIRA_DYLD4_OK) {
                     return rc;
                 }
 
                 prev_in_page_off = in_page_off;
+                prev_chain_end = chain_end;
                 multi_steps++;
                 if (is_last) {
                     done = true;
@@ -1387,7 +1443,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 seg_starts->max_valid_pointer,
                 fixups_buf, fixups_len, hdr,
                 (kira_dyld4_ptr_format_t)seg_starts->pointer_format,
-                resolver, resolver_ctx, &applied, &auth_slots);
+                resolver, resolver_ctx, &applied, &auth_slots, NULL);
             if (rc != KIRA_DYLD4_OK) {
                 return rc;
             }
@@ -3076,6 +3132,10 @@ static int kira_dyld4_decode_export_terminal(const uint8_t *trie,
     if (kind > KIRA_DYLD4_EXPORT_KIND_ABSOLUTE) {
         return KIRA_DYLD4_ERR_FORMAT;
     }
+    if ((flags & KIRA_DYLD4_EXPORT_REEXPORT) != 0ULL &&
+        (flags & KIRA_DYLD4_EXPORT_STUB_AND_RESOLVER) != 0ULL) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
 
     info.flags = flags;
     info.is_weak = (flags & KIRA_DYLD4_EXPORT_WEAK_DEFINITION) != 0ULL;
@@ -3313,7 +3373,9 @@ int kira_dyld4_exports_trie_resolve_addr(const uint8_t *trie, size_t trie_len,
 }
 
 typedef struct {
+    size_t   edge_off;
     uint32_t node_offset;
+    uint16_t edge_len;
     uint16_t prefix_len;
     uint16_t depth;
 } kira_dyld4_trie_frame_t;
@@ -3322,8 +3384,8 @@ typedef struct {
  * Contract: kira_dyld4_exports_trie_table_build
  *   requires:   trie != NULL, trie_len > 0, out_table != NULL.
  *   ensures:    iteratively traverses exports trie with cycle detection, validates
- *               all reachable nodes, and materializes entries into a 2 MiB
- *               MADV_HUGEPAGE-capable arena (no 4 MiB cap).
+ *               all reachable nodes, reconstructs symbol names, and materializes
+ *               entries into a 2 MiB MADV_HUGEPAGE-capable arena (no 4 MiB cap).
  *   terminates: bounded by trie_len and min(max_exports, KIRA_DYLD4_MAX_EXPORTS).
  *   effects:    allocates out_table->arena and temporary DFS/visited arenas; writes *out_table.
  */
@@ -3353,7 +3415,15 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
     cap = (max_exports == 0U || max_exports > KIRA_DYLD4_MAX_EXPORTS)
               ? KIRA_DYLD4_MAX_EXPORTS
               : max_exports;
+    if ((size_t)cap > trie_len) {
+        cap = (uint32_t)trie_len;
+    }
+    if (cap == 0U) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
 
+    _Static_assert((uint64_t)KIRA_DYLD4_MAX_EXPORTS <= (uint64_t)(SIZE_MAX / sizeof(kira_dyld4_export_entry_t)),
+                   "KIRA_DYLD4_MAX_EXPORTS * sizeof(kira_dyld4_export_entry_t) overflows size_t");
     entries_bytes = (size_t)cap * sizeof(kira_dyld4_export_entry_t);
     if (!kira_huge_alloc(entries_bytes, true, &out_table->arena) ||
         !kira_huge_truss_buf_valid(&out_table->arena, entries_bytes)) {
@@ -3361,6 +3431,10 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
         return KIRA_DYLD4_ERR_NOMEM;
     }
 
+    if (trie_len > SIZE_MAX - 7U) {
+        kira_huge_free(&out_table->arena);
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
     visited_bytes = (trie_len + 7U) / 8U;
     if (visited_bytes == 0U) {
         visited_bytes = 1U;
@@ -3376,6 +3450,11 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
     stack_cap = (trie_len < 4096U) ? 4096U : trie_len;
     if (stack_cap > KIRA_DYLD4_MAX_EXPORTS) {
         stack_cap = KIRA_DYLD4_MAX_EXPORTS;
+    }
+    if (stack_cap > SIZE_MAX / sizeof(kira_dyld4_trie_frame_t)) {
+        kira_huge_free(&visited_arena);
+        kira_huge_free(&out_table->arena);
+        return KIRA_DYLD4_ERR_OVERFLOW;
     }
     stack_bytes = stack_cap * sizeof(kira_dyld4_trie_frame_t);
     memset(&stack_arena, 0, sizeof(stack_arena));
@@ -3393,7 +3472,9 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
     dfs = (kira_dyld4_trie_frame_t *)stack_arena.ptr;
     memset(cur_name, 0, sizeof(cur_name));
 
+    dfs[sp].edge_off = 0U;
     dfs[sp].node_offset = 0U;
+    dfs[sp].edge_len = 0U;
     dfs[sp].prefix_len = 0U;
     dfs[sp].depth = 0U;
     sp++;
@@ -3406,6 +3487,12 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
         uint8_t child_count;
         uint8_t c;
         int rc;
+
+        if (frame.edge_len > 0U) {
+            size_t base_len = (size_t)(frame.prefix_len - frame.edge_len);
+            memcpy(cur_name + base_len, trie + frame.edge_off, frame.edge_len);
+        }
+        cur_name[frame.prefix_len] = '\0';
 
         if (pos >= trie_len) {
             kira_huge_free(&stack_arena);
@@ -3468,6 +3555,7 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
         for (c = 0U; c < child_count; c++) {
             const void *nul;
             size_t avail;
+            size_t edge_off;
             size_t edge_len;
             uint64_t child_off = 0ULL;
 
@@ -3485,6 +3573,7 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
                 kira_dyld4_exports_trie_table_free(out_table);
                 return KIRA_DYLD4_ERR_TRUNCATED;
             }
+            edge_off = pos;
             edge_len = (size_t)((const uint8_t *)nul - (trie + pos));
             if (edge_len == 0U ||
                 (size_t)frame.prefix_len + edge_len >= KIRA_DYLD4_MAX_EXPORT_NAME) {
@@ -3513,10 +3602,9 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
                 kira_dyld4_exports_trie_table_free(out_table);
                 return KIRA_DYLD4_ERR_OVERFLOW;
             }
-            /* Note: for single-child or last-pushed DFS, record edge in cur_name when popped
-             * only if we store name per-frame or reconstruct; to keep stack small, we validate
-             * structure and copy leaf name for linear/prefix paths. */
+            dfs[sp].edge_off = edge_off;
             dfs[sp].node_offset = (uint32_t)child_off;
+            dfs[sp].edge_len = (uint16_t)edge_len;
             dfs[sp].prefix_len = (uint16_t)(frame.prefix_len + edge_len);
             dfs[sp].depth = (uint16_t)(frame.depth + 1U);
             sp++;
@@ -3931,8 +4019,10 @@ int kira_dyld4_layer3_selftest(void) {
             if (kira_dyld4_exports_trie_lookup(k_trie, sizeof(k_trie), "_missing", &einfo) != KIRA_DYLD4_ERR_UNRESOLVED) {
                 return -928;
             }
-            if (kira_dyld4_exports_trie_table_build(k_trie, sizeof(k_trie), 16U, &etable) != KIRA_DYLD4_OK ||
-                etable.count != 2U) {
+            if (kira_dyld4_exports_trie_table_build(k_trie, sizeof(k_trie), 0U, &etable) != KIRA_DYLD4_OK ||
+                etable.count != 2U ||
+                strcmp(etable.entries[0].symbol_name, "_bar") != 0 ||
+                strcmp(etable.entries[1].symbol_name, "_foo") != 0) {
                 kira_dyld4_exports_trie_table_free(&etable);
                 return -929;
             }
@@ -3946,6 +4036,28 @@ int kira_dyld4_layer3_selftest(void) {
                 if (kira_dyld4_exports_trie_lookup(k_cycle_trie, sizeof(k_cycle_trie), "aa", &einfo) !=
                     KIRA_DYLD4_ERR_CHAIN_CYCLE) {
                     return -930;
+                }
+            }
+
+            /* Conflicting export flags (REEXPORT | STUB_AND_RESOLVER) must fail */
+            {
+                static const uint8_t k_bad_flags_trie[] = {
+                    0x00U, 0x01U, '_', 'x', 0x00U, 0x06U,
+                    0x05U, (uint8_t)(KIRA_DYLD4_EXPORT_REEXPORT | KIRA_DYLD4_EXPORT_STUB_AND_RESOLVER),
+                    0x01U, '_', 'y', 0x00U, 0x00U
+                };
+                if (kira_dyld4_exports_trie_lookup(k_bad_flags_trie, sizeof(k_bad_flags_trie),
+                                                   "_x", &einfo) != KIRA_DYLD4_ERR_FORMAT) {
+                    return -931;
+                }
+            }
+
+            /* Signed addend underflow/overflow must fail with KIRA_DYLD4_ERR_OVERFLOW */
+            {
+                uint64_t out_v = 0ULL;
+                if (kira_dyld4_add_signed_offset(0x10ULL, -32, &out_v) != KIRA_DYLD4_ERR_OVERFLOW ||
+                    kira_dyld4_add_signed_offset(UINT64_MAX - 4ULL, 10, &out_v) != KIRA_DYLD4_ERR_OVERFLOW) {
+                    return -932;
                 }
             }
         }

@@ -109,6 +109,17 @@ typedef struct {
     uint32_t entry_count;
 } kira_plist_entitlements_t;
 
+#if !defined(__cplusplus)
+_Static_assert(sizeof(kira_plist_node_t) <= 64u,
+               "kira_plist_node_t must remain compact (<= 64 B)");
+_Static_assert(sizeof(kira_plist_doc_t) < 65536u,
+               "kira_plist_doc_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_plist_info_t) < 65536u,
+               "kira_plist_info_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_plist_entitlements_t) < 65536u,
+               "kira_plist_entitlements_t must stay below 64 KiB stack guard");
+#endif
+
 /*
  * Contract: kira_plist_parse_buf
  *   requires:   buf != NULL, out != NULL, 0 < len <= KIRA_PLIST_MAX_BYTES.

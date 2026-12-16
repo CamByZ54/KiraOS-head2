@@ -325,6 +325,21 @@ typedef struct {
     kira_macho_mapped_seg_t mapped_segs[KIRA_MACHO_MAX_SEGMENTS];
 } kira_macho_exec_arena_t;
 
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_macho_fat_index_t) <= 512U,
+               "kira_macho_fat_index_t must remain <= 512 bytes");
+_Static_assert(sizeof(kira_macho_slice_t) <= 8192U,
+               "kira_macho_slice_t must remain <= 8 KiB");
+_Static_assert(sizeof(kira_macho_exec_arena_t) <= 4096U,
+               "kira_macho_exec_arena_t must remain <= 4 KiB");
+_Static_assert(sizeof(kira_macho_security_t) <= 64U,
+               "kira_macho_security_t must remain <= 64 bytes");
+_Static_assert((sizeof(kira_macho_fat_index_t) +
+                sizeof(kira_macho_slice_t) +
+                sizeof(kira_macho_exec_arena_t)) < 65536U,
+               "combined Mach-O stack structs must remain < 64 KiB");
+#endif
+
 /*
  * Contract: kira_macho_detect_format
  *   requires:   buf != NULL or len == 0.

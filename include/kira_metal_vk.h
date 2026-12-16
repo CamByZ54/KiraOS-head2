@@ -1371,6 +1371,60 @@ int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
  */
 int kira_metal_vk_runtime_selftest(void);
 
+/* MSL (Metal Shading Language) IR validation report & 0-float cost score */
+typedef struct {
+    bool     valid;
+    bool     has_vertex_entry;
+    bool     has_fragment_entry;
+    bool     has_kernel_entry;
+    uint32_t buffer_binding_mask;
+    uint32_t texture_binding_mask[4];
+    uint32_t sampler_binding_mask;
+    uint32_t barrier_count;
+    uint32_t alu_cost_score;
+    uint32_t mem_cost_score;
+    uint8_t  int8_risk_score; /* 0..127, integer-only */
+} kira_metal_msl_report_t;
+
+/*
+ * Validate MSL shader source IR and compute integer-only 0-float cost/risk scores.
+ * requires:   msl_src != NULL, msl_len > 0, out_report != NULL.
+ * ensures:    rejects embedded NULs, non-printable control chars, and out-of-range
+ *             [[buffer(N)]]/[[texture(N)]]/[[sampler(N)]] indices; zeroes *out_report on error.
+ * terminates: O(msl_len)
+ * effects:    writes *out_report only.
+ */
+int kira_metal_msl_validate_and_score(const char *msl_src,
+                                      size_t msl_len,
+                                      kira_metal_msl_report_t *out_report);
+
+/*
+ * Integer-only 0-float pipeline cost and INT8 risk scorer.
+ * requires:   layout != NULL, out_cost != NULL, out_int8_risk != NULL.
+ * ensures:    computes deterministic integer cost score and INT8 [0..127] risk score
+ *             with zero floating-point operations.
+ * terminates: O(layout->binding_count)
+ * effects:    writes *out_cost and *out_int8_risk only.
+ */
+int kira_metal_vk_score_pipeline_cost(const kira_metal_vk_layout_t *layout,
+                                      uint32_t tg_invocations,
+                                      uint32_t push_constant_bytes,
+                                      uint32_t *out_cost,
+                                      uint8_t *out_int8_risk);
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_metal_cmd_packet_t) == 64U,
+               "kira_metal_cmd_packet_t must be 64 bytes");
+_Static_assert(sizeof(kira_metal_device_t) < 65536U,
+               "kira_metal_device_t must be < 64 KiB");
+_Static_assert(sizeof(kira_metal_cmd_queue_t) < 65536U,
+               "kira_metal_cmd_queue_t must be < 64 KiB");
+_Static_assert(sizeof(kira_metal_vk_trans_table_t) < 65536U,
+               "kira_metal_vk_trans_table_t must be < 64 KiB");
+_Static_assert(sizeof(kira_metal_vk_arena_t) < 65536U,
+               "kira_metal_vk_arena_t must be < 64 KiB");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

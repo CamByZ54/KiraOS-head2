@@ -1112,6 +1112,9 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
     if (arena == NULL || layer == NULL || arena->layers == NULL) {
         return -EINVAL;
     }
+    if (arena->layer_count > arena->layer_cap) {
+        return -EINVAL;
+    }
     if (layer->layer_id == 0ULL) {
         return -EINVAL;
     }
@@ -1131,13 +1134,13 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
         return -ERANGE;
     }
     if (arena->display_configured) {
-        uint32_t ox_px = (uint32_t)((uint64_t)layer->view.origin_x_q16 >> 16);
-        uint32_t oy_px = (uint32_t)((uint64_t)layer->view.origin_y_q16 >> 16);
-        if (ox_px > arena->display.width_px || oy_px > arena->display.height_px) {
+        uint32_t ox_ceil = (uint32_t)(((uint64_t)layer->view.origin_x_q16 + 0xFFFFULL) >> 16);
+        uint32_t oy_ceil = (uint32_t)(((uint64_t)layer->view.origin_y_q16 + 0xFFFFULL) >> 16);
+        if (ox_ceil > arena->display.width_px || oy_ceil > arena->display.height_px) {
             return -ERANGE;
         }
-        if (layer->view.width_px > (arena->display.width_px - ox_px) ||
-            layer->view.height_px > (arena->display.height_px - oy_px)) {
+        if (layer->view.width_px > (arena->display.width_px - ox_ceil) ||
+            layer->view.height_px > (arena->display.height_px - oy_ceil)) {
             return -ERANGE;
         }
     }
@@ -1169,6 +1172,11 @@ int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
                                    const kira_uitouch_event_t *ev,
                                    bool clamp_to_safe_area) {
     if (arena == NULL || ev == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
+        return -EINVAL;
+    }
+    if (arena->touch_head >= arena->touch_cap ||
+        arena->touch_tail >= arena->touch_cap ||
+        arena->touch_count > arena->touch_cap) {
         return -EINVAL;
     }
     if (arena->lifecycle_state != KIRA_UIKIT_STATE_ACTIVE) {
@@ -1211,11 +1219,17 @@ int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
     if (arena == NULL || out_msg == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
         return -EINVAL;
     }
+    if (arena->touch_head >= arena->touch_cap ||
+        arena->touch_tail >= arena->touch_cap ||
+        arena->touch_count > arena->touch_cap) {
+        return -EINVAL;
+    }
     if (arena->touch_count == 0U) {
         return -EAGAIN;
     }
 
     *out_msg = arena->touch_ring[arena->touch_head];
+    memset(&arena->touch_ring[arena->touch_head], 0, sizeof(arena->touch_ring[arena->touch_head]));
     arena->touch_head = (arena->touch_head + 1U) % arena->touch_cap;
     arena->touch_count--;
     return 0;
@@ -1341,7 +1355,7 @@ static bool is_descendant_of(const kira_uikit_layer_table_t *table,
             return false;
         }
     }
-    return true;
+    return false;
 }
 
 /*
@@ -1384,6 +1398,9 @@ int kira_uikit_arena_find_layer(const kira_uikit_bridge_arena_t *arena,
         *out_index = 0U;
     }
     if (arena == NULL || out_index == NULL || arena->layers == NULL || layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    if (arena->layer_count > arena->layer_cap) {
         return -EINVAL;
     }
     for (uint32_t i = 0U; i < arena->layer_count; ++i) {
@@ -1530,10 +1547,17 @@ int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
     if (table == NULL || node == NULL || table->nodes == NULL) {
         return -EINVAL;
     }
+    if (table->count > table->capacity) {
+        return -EINVAL;
+    }
     if (node->layer_id == 0ULL || node->window_id == 0ULL) {
         return -EINVAL;
     }
     if (!is_valid_node_kind(node->kind)) {
+        return -EINVAL;
+    }
+    if (node->kind == KIRA_UIKIT_NODE_WINDOW &&
+        (node->parent_id != 0ULL || node->window_id != node->layer_id)) {
         return -EINVAL;
     }
     if (node->opacity_q16 > KIRA_UIKIT_OPACITY_ONE_Q16) {
@@ -1541,6 +1565,17 @@ int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
     }
     if (!is_valid_resolved_view(&node->frame)) {
         return -EINVAL;
+    }
+    if (node->dirty_rect.width > 0U || node->dirty_rect.height > 0U) {
+        if (node->dirty_rect.width == 0U || node->dirty_rect.height == 0U) {
+            return -EINVAL;
+        }
+        if (node->dirty_rect.x >= node->frame.width_px ||
+            node->dirty_rect.y >= node->frame.height_px ||
+            node->dirty_rect.width > (node->frame.width_px - node->dirty_rect.x) ||
+            node->dirty_rect.height > (node->frame.height_px - node->dirty_rect.y)) {
+            return -ERANGE;
+        }
     }
     if (node->has_surface) {
         int rc = kira_cametal_validate_surface(&node->surface);
@@ -1556,6 +1591,9 @@ int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
         uint32_t pidx = 0U;
         if (kira_uikit_layer_table_find(table, node->parent_id, &pidx) != 0) {
             return -ENOENT;
+        }
+        if (table->nodes[pidx].window_id != node->window_id) {
+            return -EINVAL;
         }
         if (is_descendant_of(table, node->parent_id, node->layer_id)) {
             return -EINVAL;
@@ -1992,7 +2030,19 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
                                      kira_uikit_gesture_state_t *out_state,
                                      kira_uikit_gesture_kind_t *out_kind,
                                      uint64_t *out_target_layer) {
+    if (out_state != NULL) {
+        *out_state = KIRA_UIKIT_GESTURE_POSSIBLE;
+    }
+    if (out_kind != NULL) {
+        *out_kind = KIRA_UIKIT_GESTURE_NONE;
+    }
+    if (out_target_layer != NULL) {
+        *out_target_layer = 0ULL;
+    }
     if (tracker == NULL || table == NULL || metrics == NULL || ev == NULL) {
+        return -EINVAL;
+    }
+    if (tracker->active_count > KIRA_UITOUCH_BATCH_MAX) {
         return -EINVAL;
     }
     int rc = validate_display_metrics_struct(metrics);
@@ -2169,10 +2219,225 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
 }
 
 /*
+ * Contract: kira_calayer_validate_bounds_q16
+ *   requires:   bounds != NULL, out_px_rect != NULL, max_w_px/max_h_px in [1..8192].
+ *   ensures:    zeroes *out_px_rect on error; on 0, validates contents_scale in {1,2,3},
+ *               opacity_q16 <= 65536, anchor in [0..65536], positive integer-scaled
+ *               bounds within [max_w_px, max_h_px], and writes pixel rect to *out_px_rect.
+ *   terminates: O(1)
+ *   effects:    writes *out_px_rect only.
+ */
+int kira_calayer_validate_bounds_q16(const kira_calayer_bounds_q16_t *bounds,
+                                     uint32_t max_w_px,
+                                     uint32_t max_h_px,
+                                     kira_cg_rect_t *out_px_rect) {
+    if (out_px_rect != NULL) {
+        memset(out_px_rect, 0, sizeof(*out_px_rect));
+    }
+    if (bounds == NULL || out_px_rect == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_dim(max_w_px) || !is_valid_dim(max_h_px)) {
+        return -EINVAL;
+    }
+    if (!is_valid_scale_factor(bounds->contents_scale)) {
+        return -EINVAL;
+    }
+    if (bounds->opacity_q16 > KIRA_UIKIT_OPACITY_ONE_Q16 ||
+        bounds->anchor_x_q16 > KIRA_UIKIT_OPACITY_ONE_Q16 ||
+        bounds->anchor_y_q16 > KIRA_UIKIT_OPACITY_ONE_Q16) {
+        return -EINVAL;
+    }
+    if (bounds->x_q16 < 0 || bounds->y_q16 < 0 ||
+        bounds->width_q16 <= 0 || bounds->height_q16 <= 0) {
+        return -EINVAL;
+    }
+
+    uint64_t scale = (uint64_t)bounds->contents_scale;
+    uint64_t sx_q16 = (uint64_t)(uint32_t)bounds->x_q16 * scale;
+    uint64_t sy_q16 = (uint64_t)(uint32_t)bounds->y_q16 * scale;
+    uint64_t sw_q16 = (uint64_t)(uint32_t)bounds->width_q16 * scale;
+    uint64_t sh_q16 = (uint64_t)(uint32_t)bounds->height_q16 * scale;
+
+    uint64_t px_x = (sx_q16 + 0x8000ULL) >> 16;
+    uint64_t px_y = (sy_q16 + 0x8000ULL) >> 16;
+    uint64_t px_w = (sw_q16 + 0x8000ULL) >> 16;
+    uint64_t px_h = (sh_q16 + 0x8000ULL) >> 16;
+
+    if (px_w == 0ULL) {
+        px_w = 1ULL;
+    }
+    if (px_h == 0ULL) {
+        px_h = 1ULL;
+    }
+    if (px_x >= (uint64_t)max_w_px || px_y >= (uint64_t)max_h_px) {
+        return -ERANGE;
+    }
+    if (px_w > ((uint64_t)max_w_px - px_x) || px_h > ((uint64_t)max_h_px - px_y)) {
+        return -ERANGE;
+    }
+
+    out_px_rect->x      = (uint32_t)px_x;
+    out_px_rect->y      = (uint32_t)px_y;
+    out_px_rect->width  = (uint32_t)px_w;
+    out_px_rect->height = (uint32_t)px_h;
+    return 0;
+}
+
+/*
+ * Contract: kira_uiwindow_validate
+ *   requires:   win != NULL.
+ *   ensures:    returns 0 iff window_id != 0, root_layer_id != 0, window_level in
+ *               [KIRA_UIWINDOW_LEVEL_MIN..KIRA_UIWINDOW_LEVEL_MAX], and screen_metrics valid.
+ *   terminates: O(1)
+ *   effects:    none (pure read).
+ */
+int kira_uiwindow_validate(const kira_uiwindow_desc_t *win) {
+    if (win == NULL) {
+        return -EINVAL;
+    }
+    if (win->window_id == 0ULL || win->root_layer_id == 0ULL) {
+        return -EINVAL;
+    }
+    if (win->window_level < KIRA_UIWINDOW_LEVEL_MIN ||
+        win->window_level > KIRA_UIWINDOW_LEVEL_MAX) {
+        return -ERANGE;
+    }
+    return validate_display_metrics_struct(&win->screen_metrics);
+}
+
+/*
+ * Contract: kira_uiapplication_init
+ *   requires:   app != NULL, max_windows in [1..KIRA_UIKIT_MAX_WINDOWS],
+ *               max_queued_events > 0.
+ *   ensures:    zeroes *app on error; on 0, sets lifecycle_state = LAUNCHING and
+ *               records bounded window/event capacities.
+ *   terminates: O(1)
+ *   effects:    initializes *app.
+ */
+int kira_uiapplication_init(kira_uiapplication_t *app,
+                            uint32_t max_windows,
+                            uint32_t max_queued_events) {
+    if (app == NULL) {
+        return -EINVAL;
+    }
+    memset(app, 0, sizeof(*app));
+    if (max_windows == 0U || max_windows > KIRA_UIKIT_MAX_WINDOWS || max_queued_events == 0U) {
+        return -EINVAL;
+    }
+    app->lifecycle_state   = KIRA_UIKIT_STATE_LAUNCHING;
+    app->max_windows       = max_windows;
+    app->max_queued_events = max_queued_events;
+    return 0;
+}
+
+/*
+ * Contract: kira_uiapplication_set_key_window
+ *   requires:   app != NULL, window_id != 0.
+ *   ensures:    returns -EPERM if TERMINATED; otherwise sets app->active_window_id.
+ *   terminates: O(1)
+ *   effects:    updates app->active_window_id.
+ */
+int kira_uiapplication_set_key_window(kira_uiapplication_t *app,
+                                      uint64_t window_id) {
+    if (app == NULL || window_id == 0ULL) {
+        return -EINVAL;
+    }
+    if (app->lifecycle_state == KIRA_UIKIT_STATE_TERMINATED) {
+        return -EPERM;
+    }
+    app->active_window_id = window_id;
+    return 0;
+}
+
+/*
+ * Contract: kira_uiapplication_step_lifecycle
+ *   requires:   app != NULL.
+ *   ensures:    advances app->lifecycle_state via kira_uikit_lifecycle_transition;
+ *               clears active_window_id on TERMINATED.
+ *   terminates: O(1)
+ *   effects:    updates app->lifecycle_state (and active_window_id on TERMINATED).
+ */
+int kira_uiapplication_step_lifecycle(kira_uiapplication_t *app,
+                                      kira_uikit_lifecycle_event_t event) {
+    if (app == NULL) {
+        return -EINVAL;
+    }
+    kira_uikit_lifecycle_state_t next = app->lifecycle_state;
+    int rc = kira_uikit_lifecycle_transition(app->lifecycle_state, event, &next);
+    if (rc != 0) {
+        return rc;
+    }
+    app->lifecycle_state = next;
+    if (next == KIRA_UIKIT_STATE_TERMINATED) {
+        app->active_window_id = 0ULL;
+        app->background_task_active = false;
+    }
+    return 0;
+}
+
+/*
+ * Contract: kira_uiapplication_can_dispatch_input
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff app != NULL, lifecycle_state == ACTIVE,
+ *               and active_window_id != 0.
+ *   terminates: O(1)
+ *   effects:    none (pure read).
+ */
+bool kira_uiapplication_can_dispatch_input(const kira_uiapplication_t *app) {
+    if (app == NULL) {
+        return false;
+    }
+    return app->lifecycle_state == KIRA_UIKIT_STATE_ACTIVE &&
+           app->active_window_id != 0ULL;
+}
+
+/*
+ * Contract: kira_uikit_arena_touch_pending
+ *   requires:   arena != NULL.
+ *   ensures:    validates touch ring invariants and writes non-NULL occupancy outputs.
+ *   terminates: O(1)
+ *   effects:    writes non-NULL out_pending, out_capacity, out_dropped only.
+ */
+int kira_uikit_arena_touch_pending(const kira_uikit_bridge_arena_t *arena,
+                                   uint32_t *out_pending,
+                                   uint32_t *out_capacity,
+                                   uint64_t *out_dropped) {
+    if (out_pending != NULL) {
+        *out_pending = 0U;
+    }
+    if (out_capacity != NULL) {
+        *out_capacity = 0U;
+    }
+    if (out_dropped != NULL) {
+        *out_dropped = 0ULL;
+    }
+    if (arena == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
+        return -EINVAL;
+    }
+    if (arena->touch_head >= arena->touch_cap ||
+        arena->touch_tail >= arena->touch_cap ||
+        arena->touch_count > arena->touch_cap) {
+        return -EINVAL;
+    }
+    if (out_pending != NULL) {
+        *out_pending = arena->touch_count;
+    }
+    if (out_capacity != NULL) {
+        *out_capacity = arena->touch_cap;
+    }
+    if (out_dropped != NULL) {
+        *out_dropped = arena->dropped_touches;
+    }
+    return 0;
+}
+
+/*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
  *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
- *               lifecycle FSM, and 2 MiB+ MADV_HUGEPAGE arena paths; returns 0 on pass.
+ *               lifecycle FSM, CALayer/UIWindow/UIApplication, and 2 MiB+ MADV_HUGEPAGE
+ *               arena paths; returns 0 on pass.
  *   terminates: bounded by fixed test vectors.
  *   effects:    allocates and frees temporary test arenas; 0 B persistent side effects.
  */
@@ -2819,6 +3084,112 @@ int kira_ios_uikit_bridge_selftest(void) {
         return -66;
     }
 
+    /* Reject out-of-bounds dirty_rect and window_id mismatch in layer table */
+    if (kira_uikit_layer_table_upsert(&ltable, &win_node) != 0) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -67;
+    }
+    kira_uikit_layer_node_t bad_child = swiftui_node;
+    bad_child.opacity_q16 = KIRA_UIKIT_OPACITY_ONE_Q16;
+    bad_child.window_id = 99ULL;
+    if (kira_uikit_layer_table_upsert(&ltable, &bad_child) != -EINVAL) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -68;
+    }
+    bad_child = swiftui_node;
+    bad_child.opacity_q16 = KIRA_UIKIT_OPACITY_ONE_Q16;
+    bad_child.dirty_rect.x = 300U;
+    bad_child.dirty_rect.width = 200U; /* 300 + 200 > 400 */
+    if (kira_uikit_layer_table_upsert(&ltable, &bad_child) != -ERANGE) {
+        kira_uikit_layer_table_destroy(&ltable);
+        return -69;
+    }
+
     kira_uikit_layer_table_destroy(&ltable);
+
+    /* Pure-integer CALayer bounds/scale validation */
+    kira_calayer_bounds_q16_t cal = {
+        .x_q16             = (10 << 16) + 0x8000, /* 10.5 pt */
+        .y_q16             = (20 << 16),
+        .width_q16         = (100 << 16),
+        .height_q16        = (50 << 16),
+        .contents_scale    = KIRA_UIKIT_SCALE_3X,
+        .anchor_x_q16      = 32768U,
+        .anchor_y_q16      = 32768U,
+        .corner_radius_q16 = (8U << 16),
+        .opacity_q16       = KIRA_UIKIT_OPACITY_ONE_Q16
+    };
+    kira_cg_rect_t cal_px;
+    if (kira_calayer_validate_bounds_q16(&cal, 1179U, 2556U, &cal_px) != 0 ||
+        cal_px.x != 32U || cal_px.y != 60U ||
+        cal_px.width != 300U || cal_px.height != 150U) {
+        return -70;
+    }
+    kira_calayer_bounds_q16_t bad_cal = cal;
+    bad_cal.contents_scale = 4U;
+    if (kira_calayer_validate_bounds_q16(&bad_cal, 1179U, 2556U, &cal_px) != -EINVAL) {
+        return -71;
+    }
+    bad_cal = cal;
+    bad_cal.opacity_q16 = KIRA_UIKIT_OPACITY_ONE_Q16 + 1U;
+    if (kira_calayer_validate_bounds_q16(&bad_cal, 1179U, 2556U, &cal_px) != -EINVAL) {
+        return -72;
+    }
+    bad_cal = cal;
+    bad_cal.width_q16 = (500 << 16); /* 1500 px + 32 px > 1179 */
+    if (kira_calayer_validate_bounds_q16(&bad_cal, 1179U, 2556U, &cal_px) != -ERANGE) {
+        return -73;
+    }
+
+    /* UIWindow validation & UIApplication lifecycle/input coordinator */
+    kira_uiwindow_desc_t uwin = {
+        .window_id      = 1ULL,
+        .root_layer_id  = 1ULL,
+        .screen_metrics = metrics,
+        .window_level   = 0,
+        .is_key_window  = true,
+        .is_hidden      = false
+    };
+    if (kira_uiwindow_validate(&uwin) != 0) {
+        return -74;
+    }
+    uwin.window_level = KIRA_UIWINDOW_LEVEL_MAX + 1;
+    if (kira_uiwindow_validate(&uwin) != -ERANGE) {
+        return -75;
+    }
+
+    kira_uiapplication_t app;
+    if (kira_uiapplication_init(&app, 8U, 4096U) != 0 ||
+        kira_uiapplication_can_dispatch_input(&app) ||
+        kira_uiapplication_set_key_window(&app, 1ULL) != 0 ||
+        kira_uiapplication_step_lifecycle(&app, KIRA_UIKIT_EV_DID_FINISH_LAUNCHING) != 0 ||
+        kira_uiapplication_step_lifecycle(&app, KIRA_UIKIT_EV_DID_BECOME_ACTIVE) != 0 ||
+        !kira_uiapplication_can_dispatch_input(&app) ||
+        kira_uiapplication_step_lifecycle(&app, KIRA_UIKIT_EV_WILL_TERMINATE) != 0 ||
+        kira_uiapplication_can_dispatch_input(&app) ||
+        kira_uiapplication_set_key_window(&app, 2ULL) != -EPERM) {
+        return -76;
+    }
+
+    /* Touch ring queue bounds & occupancy inspection */
+    kira_uikit_bridge_arena_t qarena;
+    if (kira_uikit_arena_init(&qarena, 4U, 2U, false) != 0 ||
+        kira_uikit_arena_set_display(&qarena, &metrics) != 0 ||
+        kira_uikit_arena_step_lifecycle(&qarena, KIRA_UIKIT_EV_DID_FINISH_LAUNCHING) != 0 ||
+        kira_uikit_arena_step_lifecycle(&qarena, KIRA_UIKIT_EV_DID_BECOME_ACTIVE) != 0) {
+        kira_uikit_arena_destroy(&qarena);
+        return -77;
+    }
+    uint32_t q_pending = 0U, q_cap = 0U;
+    uint64_t q_dropped = 0ULL;
+    if (kira_uikit_arena_enqueue_touch(&qarena, &safe_ev, true) != 0 ||
+        kira_uikit_arena_enqueue_touch(&qarena, &safe_ev, true) != 0 ||
+        kira_uikit_arena_enqueue_touch(&qarena, &safe_ev, true) != -ENOSPC ||
+        kira_uikit_arena_touch_pending(&qarena, &q_pending, &q_cap, &q_dropped) != 0 ||
+        q_pending != 2U || q_cap != 2U || q_dropped != 1ULL) {
+        kira_uikit_arena_destroy(&qarena);
+        return -78;
+    }
+    kira_uikit_arena_destroy(&qarena);
     return 0;
 }

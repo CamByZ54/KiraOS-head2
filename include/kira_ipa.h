@@ -139,6 +139,14 @@ typedef struct {
     uint32_t exec_comp_size;
     uint32_t exec_uncomp_size;
     uint16_t exec_method;
+
+    /* Optional embedded.mobileprovision metadata (appended for ABI compatibility) */
+    bool     has_mobileprovision;
+    char     mobileprovision_path[KIRA_IPA_PATH_MAX];
+    uint32_t mobileprovision_lfh_offset;
+    uint32_t mobileprovision_comp_size;
+    uint32_t mobileprovision_uncomp_size;
+    uint16_t mobileprovision_method;
 } kira_ipa_info_t;
 
 typedef struct {
@@ -494,6 +502,28 @@ int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_o
  */
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios, uint32_t max_ios, kira_ipa_macho_info_t *out);
 /*
+ * Contract: kira_ipa_extract_mobileprovision_plist
+ *   requires:   mp_buf != NULL, out_plist != NULL, out_len != NULL.
+ *   ensures:    validates CMS/DER or XML wrapper bounds and locates embedded
+ *               <plist>...</plist> payload without out-of-bounds reads.
+ *   terminates: O(mp_len)
+ *   effects:    writes *out_plist and *out_len (NULL/0 on error).
+ */
+int kira_ipa_extract_mobileprovision_plist(const uint8_t *mp_buf, size_t mp_len,
+                                           const uint8_t **out_plist, size_t *out_len);
+
+/*
+ * Contract: kira_ipa_check_entitlement_bool
+ *   requires:   ent_plist != NULL, key != NULL, out_val != NULL.
+ *   ensures:    parses XML entitlements plist for <key>key</key> followed by
+ *               <true/> or <false/> and writes *out_val.
+ *   terminates: O(ent_len)
+ *   effects:    writes *out_val (false on error).
+ */
+int kira_ipa_check_entitlement_bool(const uint8_t *ent_plist, size_t ent_len,
+                                    const char *key, bool *out_val);
+
+/*
  * Contract: kira_ipa_loader_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff payload entry and ARM64 iOS Mach-O validation tests pass.
@@ -501,6 +531,16 @@ int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t m
  *   effects:    none (stack-only)
  */
 int kira_ipa_loader_selftest(void);
+
+#if !defined(__cplusplus)
+_Static_assert(sizeof(kira_ipa_info_t) < 65536U, "kira_ipa_info_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_macho_info_t) < 65536U, "kira_ipa_macho_info_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_translation_plan_t) < 65536U, "kira_ipa_translation_plan_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_cd_entry_t) < 65536U, "kira_ipa_cd_entry_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_cd_index_t) < 65536U, "kira_ipa_cd_index_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_staged_bundle_t) < 65536U, "kira_ipa_staged_bundle_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_ipa_codesig_info_t) < 65536U, "kira_ipa_codesig_info_t must stay < 64 KiB");
+#endif
 
 #ifdef __cplusplus
 }

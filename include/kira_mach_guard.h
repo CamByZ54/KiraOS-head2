@@ -174,17 +174,56 @@ extern "C" {
 #define KIRA_MG_OOL_DEFAULT_MAX   ((size_t)64U * 1024U * 1024U)
 
 /* 2 MiB HugePage guard policy & audit arena constants (no 4 MiB cap) */
-#define KIRA_MG_ARENA_MAGIC         0x4B4D4741U /* "KMGA" */
-#define KIRA_MG_ARENA_VERSION       1U
-#define KIRA_MG_AUDIT_KIND_TRAP     1U
-#define KIRA_MG_AUDIT_KIND_BSD      2U
-#define KIRA_MG_AUDIT_KIND_VM_PROT  3U
-#define KIRA_MG_AUDIT_KIND_PORT     4U
-#define KIRA_MG_AUDIT_KIND_ANOMALY  5U
-#define KIRA_MG_AUDIT_KIND_VOUCHER  6U
-#define KIRA_MG_AUDIT_KIND_OOL      7U
-#define KIRA_MG_AUDIT_KIND_PAC_HR   8U
-#define KIRA_MG_AUDIT_KIND_COPYIN   9U
+#define KIRA_MG_ARENA_MAGIC           0x4B4D4741U /* "KMGA" */
+#define KIRA_MG_ARENA_VERSION         1U
+#define KIRA_MG_AUDIT_KIND_TRAP       1U
+#define KIRA_MG_AUDIT_KIND_BSD        2U
+#define KIRA_MG_AUDIT_KIND_VM_PROT    3U
+#define KIRA_MG_AUDIT_KIND_PORT       4U
+#define KIRA_MG_AUDIT_KIND_ANOMALY    5U
+#define KIRA_MG_AUDIT_KIND_VOUCHER    6U
+#define KIRA_MG_AUDIT_KIND_OOL        7U
+#define KIRA_MG_AUDIT_KIND_PAC_HR     8U
+#define KIRA_MG_AUDIT_KIND_COPYIN     9U
+#define KIRA_MG_AUDIT_KIND_GUARDED_FD 10U
+#define KIRA_MG_AUDIT_KIND_EXC_GUARD  11U
+
+/* Mach guarded-FD flags (mirrors XNU sys/guarded.h GUARD_*) */
+#define KIRA_MG_FD_GUARD_CLOSE      (1U << 0)
+#define KIRA_MG_FD_GUARD_DUP        (1U << 1)
+#define KIRA_MG_FD_GUARD_SOCKET_IPC (1U << 2)
+#define KIRA_MG_FD_GUARD_FILEPORT   (1U << 3)
+#define KIRA_MG_FD_GUARD_WRITE      (1U << 4)
+#define KIRA_MG_FD_GUARD_ALL        (KIRA_MG_FD_GUARD_CLOSE |      \
+                                     KIRA_MG_FD_GUARD_DUP |        \
+                                     KIRA_MG_FD_GUARD_SOCKET_IPC | \
+                                     KIRA_MG_FD_GUARD_FILEPORT |   \
+                                     KIRA_MG_FD_GUARD_WRITE)
+
+/* Mach guarded-FD operation codes */
+#define KIRA_MG_FD_OP_READ          0U
+#define KIRA_MG_FD_OP_CLOSE         1U
+#define KIRA_MG_FD_OP_DUP           2U
+#define KIRA_MG_FD_OP_SOCKET_IPC    3U
+#define KIRA_MG_FD_OP_FILEPORT      4U
+#define KIRA_MG_FD_OP_WRITE         5U
+#define KIRA_MG_FD_OP_CHGUARD       6U
+
+/* Guarded-FD table constants (caller-owned, 0 B static .bss) */
+#define KIRA_MG_FD_TABLE_MAX        32U
+#define KIRA_MG_FD_TABLE_MAGIC      0x4B4D4746U /* "KMGF" */
+
+/* Mach EXC_GUARD exception types (mirrors XNU GUARD_TYPE_*) */
+#define KIRA_MG_GUARD_TYPE_NONE      0U
+#define KIRA_MG_GUARD_TYPE_MACH_PORT 1U
+#define KIRA_MG_GUARD_TYPE_FD        2U
+#define KIRA_MG_GUARD_TYPE_USER      3U
+#define KIRA_MG_GUARD_TYPE_VN        4U
+#define KIRA_MG_GUARD_TYPE_VIRT_MEM  5U
+#define KIRA_MG_GUARD_TYPE_MAX       KIRA_MG_GUARD_TYPE_VIRT_MEM
+
+/* Mach voucher priority bound (XNU MAXPRI) */
+#define KIRA_MG_VOUCHER_MAX_PRIO    127U
 
 /* 0-float INT8 anomaly scoring constants for Darwin/Mach trap sequences */
 #define KIRA_MG_SEQ_WINDOW          16U
@@ -210,7 +249,9 @@ typedef enum {
     KIRA_MG_DENY_OOL_BOUNDS,
     KIRA_MG_DENY_PAC_AUTH,
     KIRA_MG_DENY_HARDENED_RT,
-    KIRA_MG_DENY_TOCTOU
+    KIRA_MG_DENY_TOCTOU,
+    KIRA_MG_DENY_GUARDED_FD,
+    KIRA_MG_DENY_EXC_GUARD
 } kira_mg_verdict_t;
 
 /*
@@ -331,6 +372,70 @@ typedef struct {
     uint32_t total_probes;
     int32_t  window_traps[KIRA_MG_SEQ_WINDOW];
 } kira_mg_seq_tracker_t;
+
+/* Guarded file descriptor slot (XNU GUARD_* capability cookie model) */
+typedef struct {
+    int32_t  fd;
+    uint32_t guard_flags;
+    uint64_t guard_id;
+    uint32_t owner_pid;
+    uint32_t domain_flags;
+    uint8_t  in_use;
+    uint8_t  revoked;
+    uint8_t  _pad[6];
+} kira_mg_guarded_fd_entry_t;
+
+/* Caller-owned guarded-FD table (0 B static .bss, < 64 KiB stack budget) */
+typedef struct {
+    uint32_t                   magic;
+    uint32_t                   active_count;
+    bool                       sip_enforced;
+    uint8_t                    _pad[3];
+    kira_mg_guarded_fd_entry_t entries[KIRA_MG_FD_TABLE_MAX];
+} kira_mg_guarded_fd_table_t;
+
+/* Fail-closed EXC_GUARD exception descriptor */
+typedef struct {
+    uint32_t guard_type;      /* KIRA_MG_GUARD_TYPE_* */
+    uint32_t flavor;          /* Operation or subcode flavor */
+    uint64_t target_id;       /* Guarded port, FD, or virtual address */
+    uint64_t guard_id;        /* Expected or violated guard cookie */
+    uint32_t caller_domain;   /* KIRA_MG_DOMAIN_* */
+    bool     fatal_policy;    /* True if policy mandates immediate task termination */
+    uint8_t  _pad[3];
+} kira_mg_guard_exception_t;
+
+#if !defined(__cplusplus)
+/* Compile-time stack-frame guards: zero >= 64 KiB public stack structs */
+_Static_assert(sizeof(kira_mg_sud_region_t) < 65536U,
+               "kira_mg_sud_region_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_port_entry_t) < 65536U,
+               "kira_mg_port_entry_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_port_table_t) < 65536U,
+               "kira_mg_port_table_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_audit_token_t) == 32U,
+               "kira_mg_audit_token_t must match 32-byte Darwin audit_token_t");
+_Static_assert(sizeof(kira_mg_voucher_desc_t) < 65536U,
+               "kira_mg_voucher_desc_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_ool_desc_t) < 65536U,
+               "kira_mg_ool_desc_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_segment_desc_t) < 65536U,
+               "kira_mg_segment_desc_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_audit_event_t) < 65536U,
+               "kira_mg_audit_event_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_arena_header_t) < 65536U,
+               "kira_mg_arena_header_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_arena_t) < 65536U,
+               "kira_mg_arena_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_seq_tracker_t) < 65536U,
+               "kira_mg_seq_tracker_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_guarded_fd_entry_t) < 65536U,
+               "kira_mg_guarded_fd_entry_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_guarded_fd_table_t) < 65536U,
+               "kira_mg_guarded_fd_table_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_guard_exception_t) < 65536U,
+               "kira_mg_guard_exception_t must stay < 64 KiB");
+#endif
 
 /*
  * Contract: kira_mach_guard_check_trap
@@ -712,13 +817,103 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
                                                  uint8_t *out_score);
 
 /*
+ * Contract: kira_mach_guard_fd_table_init
+ *   requires:   table != NULL
+ *   ensures:    zeroes and initializes *table with KIRA_MG_FD_TABLE_MAGIC and
+ *               sip_enforced; returns 0 on success or -1 if table == NULL.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    zeroes and initializes *table
+ */
+int kira_mach_guard_fd_table_init(kira_mg_guarded_fd_table_t *table,
+                                  bool sip_enforced);
+
+/*
+ * Contract: kira_mach_guard_fd_register
+ *   requires:   valid initialized table, fd >= 0, guard_id != 0, valid non-zero
+ *               guard_flags and domain_flags
+ *   ensures:    registers guarded FD in an unused/revoked slot; returns 0 on
+ *               success, -1 invalid args, -2 table full, -3 duplicate active fd.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    mutates *table
+ */
+int kira_mach_guard_fd_register(kira_mg_guarded_fd_table_t *table,
+                                int32_t fd,
+                                uint64_t guard_id,
+                                uint32_t guard_flags,
+                                uint32_t owner_pid,
+                                uint32_t domain_flags);
+
+/*
+ * Contract: kira_mach_guard_fd_check_op
+ *   requires:   valid initialized table, fd >= 0
+ *   ensures:    enforces SIP/SEP domain boundary, owner_pid (unless trusted),
+ *               unbypassable GUARD_DUP/GUARD_SOCKET_IPC/GUARD_FILEPORT, and
+ *               exact non-zero guard_id match for GUARD_CLOSE/GUARD_WRITE/CHGUARD;
+ *               returns KIRA_MG_ALLOW or fail-closed denial verdict.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    none (pure read)
+ */
+kira_mg_verdict_t kira_mach_guard_fd_check_op(const kira_mg_guarded_fd_table_t *table,
+                                              int32_t fd,
+                                              uint32_t op,
+                                              uint64_t presented_guard_id,
+                                              uint32_t caller_pid,
+                                              uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_fd_change_guard
+ *   requires:   valid initialized table, fd >= 0, old_guard_id != 0,
+ *               new_guard_id != 0, valid non-zero new_flags
+ *   ensures:    verifies old_guard_id, domain, and ownership before atomically
+ *               updating guard_id and guard_flags; returns KIRA_MG_ALLOW on
+ *               success or fail-closed denial verdict.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    mutates matching slot in *table on success
+ */
+kira_mg_verdict_t kira_mach_guard_fd_change_guard(kira_mg_guarded_fd_table_t *table,
+                                                  int32_t fd,
+                                                  uint64_t old_guard_id,
+                                                  uint64_t new_guard_id,
+                                                  uint32_t new_flags,
+                                                  uint32_t caller_pid,
+                                                  uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_fd_close
+ *   requires:   valid initialized table, fd >= 0
+ *   ensures:    enforces KIRA_MG_FD_OP_CLOSE (requiring exact guard_id if
+ *               GUARD_CLOSE is set) and marks the FD slot revoked on success;
+ *               returns KIRA_MG_ALLOW or fail-closed denial verdict.
+ *   terminates: O(KIRA_MG_FD_TABLE_MAX)
+ *   effects:    revokes matching slot and decrements active_count on success
+ */
+kira_mg_verdict_t kira_mach_guard_fd_close(kira_mg_guarded_fd_table_t *table,
+                                           int32_t fd,
+                                           uint64_t presented_guard_id,
+                                           uint32_t caller_pid,
+                                           uint32_t caller_domain);
+
+/*
+ * Contract: kira_mach_guard_enforce_exception
+ *   requires:   exc may be NULL, arena may be NULL
+ *   ensures:    fail-closed EXC_GUARD enforcement: always returns
+ *               KIRA_MG_DENY_EXC_GUARD (never KIRA_MG_ALLOW) and records an
+ *               audit event in *arena if arena is valid and initialized.
+ *   terminates: O(1)
+ *   effects:    optionally appends audit event to *arena
+ */
+kira_mg_verdict_t kira_mach_guard_enforce_exception(const kira_mg_guard_exception_t *exc,
+                                                    kira_mg_arena_t *arena);
+
+/*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
  *   ensures:    exercises all guard paths (traps, BSD, port rights/dispositions,
  *               SUD PC, FairPlay, IPC gate, audit token, voucher, OOL bounds,
  *               SIP/SEP vault, W^X/VM_PROT/segment, PAC/hardened runtime,
- *               anti-TOCTOU copy-in, 2 MiB+ HugePage arena, and 0-float INT8
- *               anomaly scoring); returns 0 on pass or negative error code.
+ *               anti-TOCTOU copy-in, guarded-FD, fail-closed EXC_GUARD, 2 MiB+
+ *               HugePage arena, and 0-float INT8 anomaly scoring); returns 0
+ *               on pass or negative error code.
  *   terminates: O(1) bounded
  *   effects:    uses stack-local state and temporary 2 MiB+ HugePage arena
  */
