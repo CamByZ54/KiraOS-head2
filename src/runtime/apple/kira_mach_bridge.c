@@ -3306,7 +3306,7 @@ static int read_proc_starttime(int32_t pid, uint64_t *out_ticks) {
         return -EINVAL;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return -errno;
     }
@@ -3388,7 +3388,7 @@ static int read_pidfd_pid(int pidfd, int32_t *out_pid) {
         return -EINVAL;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return -errno;
     }

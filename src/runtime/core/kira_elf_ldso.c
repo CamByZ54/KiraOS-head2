@@ -118,17 +118,6 @@ static void kira_ldso_audit_path_list(const char *path_list,
 }
 
 /*
- * Audit DT_RUNPATH / DT_RPATH strings for security hazards (empty, relative, $ORIGIN).
- *
- * Contract:
- *   requires:   out == NULL || out is writable; dt_runpath/dt_rpath == NULL || NUL-terminated.
- *   ensures:    Returns KIRA_LDSO_ERR_ARGS if out == NULL; otherwise populates *out
- *               and sets out->safe iff no RPATH, empty segment, relative path, or
- *               untrusted $ORIGIN under AT_SECURE is present.
- *   terminates: Always terminates in O(strlen(dt_rpath) + strlen(dt_runpath)) time.
- *   effects:    Mutates only *out; no allocation or I/O.
- */
-/*
  * Score DT_RUNPATH / DT_RPATH hijack risk using 0-float INT8 arithmetic.
  *
  * Contract:
@@ -162,6 +151,17 @@ static inline int8_t ldso_runpath_anomaly_guard_i8(const kira_ldso_runpath_audit
     return (int8_t)score;
 }
 
+/*
+ * Audit DT_RUNPATH / DT_RPATH strings for security hazards (empty, relative, $ORIGIN).
+ *
+ * Contract:
+ *   requires:   out == NULL || out is writable; dt_runpath/dt_rpath == NULL || NUL-terminated.
+ *   ensures:    Returns KIRA_LDSO_ERR_ARGS if out == NULL; otherwise populates *out
+ *               and sets out->safe iff no RPATH, empty segment, relative path, or
+ *               untrusted $ORIGIN under AT_SECURE is present.
+ *   terminates: Always terminates in O(strlen(dt_rpath) + strlen(dt_runpath)) time.
+ *   effects:    Mutates only *out; no allocation or I/O.
+ */
 int kira_ldso_audit_runpath(const char *dt_runpath,
                             const char *dt_rpath,
                             bool is_secure,

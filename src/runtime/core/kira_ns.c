@@ -390,8 +390,18 @@ static int read_int64_file(const char *path, int64_t *out_val) {
     if (path == NULL || out_val == NULL) {
         return -1;
     }
-    FILE *fp = fopen(path, "r");
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    FILE *fp = fdopen(fd, "r");
     if (fp == NULL) {
+        close(fd);
         return -1;
     }
     char buf[64];
@@ -2989,11 +2999,12 @@ int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
     while (table->count < table->capacity &&
            fgets(line, (int)sizeof(line), fp) != NULL) {
         size_t llen = strlen(line);
-        if (llen > 0U && line[llen - 1U] != '\n') {
+        if (llen == sizeof(line) - 1U && line[llen - 1U] != '\n') {
             int ch = 0;
             while ((ch = fgetc(fp)) != EOF && ch != '\n') {
                 /* discard remainder of oversized line */
             }
+            continue; /* fail-closed: do not parse truncated mountinfo line */
         }
         kira_ns_mount_entry_t *dst = &table->entries[table->count];
         if (parse_mountinfo_line(line, dst) == 0) {
@@ -3006,8 +3017,9 @@ int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
         }
     }
 
+    int read_err = ferror(fp) ? -EIO : 0;
     fclose(fp);
-    return 0;
+    return read_err;
 }
 
 /*
@@ -3106,7 +3118,10 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
         struct stat lst;
         if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode)) {
             char lbuf[256];
-            ssize_t n = read(lfd, lbuf, sizeof(lbuf) - 1U);
+            ssize_t n = 0;
+            do {
+                n = read(lfd, lbuf, sizeof(lbuf) - 1U);
+            } while (n < 0 && errno == EINTR);
             if (n > 0) {
                 lbuf[n] = '\0';
                 out->parsed_lsm = true;

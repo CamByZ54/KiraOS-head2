@@ -11,7 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Overflow-safe size_t arithmetic helpers */
+/*
+ * Multiply two size_t values with overflow detection.
+ *
+ * Contract:
+ *   requires:   out != NULL is writable.
+ *   ensures:    Returns true and sets *out = a * b iff a * b <= SIZE_MAX; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out on true return.
+ */
 static bool kira_elfsym_mul_size(size_t a, size_t b, size_t *out) {
     if (a != 0u && b > SIZE_MAX / a) {
         return false;
@@ -20,6 +28,15 @@ static bool kira_elfsym_mul_size(size_t a, size_t b, size_t *out) {
     return true;
 }
 
+/*
+ * Add two size_t values with overflow detection.
+ *
+ * Contract:
+ *   requires:   out != NULL is writable.
+ *   ensures:    Returns true and sets *out = a + b iff a + b <= SIZE_MAX; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out on true return.
+ */
 static bool kira_elfsym_add_size(size_t a, size_t b, size_t *out) {
     if (b > SIZE_MAX - a) {
         return false;
@@ -28,11 +45,28 @@ static bool kira_elfsym_add_size(size_t a, size_t b, size_t *out) {
     return true;
 }
 
-/* Little-endian unaligned-safe readers/writers */
+/*
+ * Decode little-endian uint16_t from unaligned byte pointer p.
+ *
+ * Contract:
+ *   requires:   p[0..1] is readable.
+ *   ensures:    Returns decoded uint16_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static inline uint16_t kira_elfsym_rd16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
+/*
+ * Decode little-endian uint32_t from unaligned byte pointer p.
+ *
+ * Contract:
+ *   requires:   p[0..3] is readable.
+ *   ensures:    Returns decoded uint32_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static inline uint32_t kira_elfsym_rd32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -40,6 +74,15 @@ static inline uint32_t kira_elfsym_rd32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Decode little-endian uint64_t from unaligned byte pointer p.
+ *
+ * Contract:
+ *   requires:   p[0..7] is readable.
+ *   ensures:    Returns decoded uint64_t.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static inline uint64_t kira_elfsym_rd64(const uint8_t *p) {
     return ((uint64_t)p[0]) |
            ((uint64_t)p[1] << 8) |
@@ -51,11 +94,29 @@ static inline uint64_t kira_elfsym_rd64(const uint8_t *p) {
            ((uint64_t)p[7] << 56);
 }
 
+/*
+ * Encode uint16_t v in little-endian order at p[0..1].
+ *
+ * Contract:
+ *   requires:   p[0..1] is writable.
+ *   ensures:    p[0..1] holds little-endian encoding of v.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates p[0..1] only.
+ */
 static inline void kira_elfsym_wr16(uint8_t *p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
+/*
+ * Encode uint32_t v in little-endian order at p[0..3].
+ *
+ * Contract:
+ *   requires:   p[0..3] is writable.
+ *   ensures:    p[0..3] holds little-endian encoding of v.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates p[0..3] only.
+ */
 static inline void kira_elfsym_wr32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -63,6 +124,15 @@ static inline void kira_elfsym_wr32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+/*
+ * Encode uint64_t v in little-endian order at p[0..7].
+ *
+ * Contract:
+ *   requires:   p[0..7] is writable.
+ *   ensures:    p[0..7] holds little-endian encoding of v.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates p[0..7] only.
+ */
 static inline void kira_elfsym_wr64(uint8_t *p, uint64_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -115,6 +185,15 @@ static inline uint32_t kira_elfsym_sysv_hash_len(const char *name, size_t *out_l
     return h;
 }
 
+/*
+ * Compute the standard 32-bit ELF DT_GNU_HASH digest for a symbol name.
+ *
+ * Contract:
+ *   requires:   name == NULL || name is NUL-terminated.
+ *   ensures:    Returns 0 if name == NULL, else the unsigned 32-bit GNU hash.
+ *   terminates: Always terminates in O(strlen(name)) time.
+ *   effects:    Pure read-only computation; no side effects.
+ */
 uint32_t kira_elfsym_gnu_hash(const char *name) {
     if (!name) {
         return 0u;
@@ -365,7 +444,16 @@ int kira_elfsym_builder_add(kira_elfsym_builder_t *b, const kira_elfsym_input_t 
     return KIRA_ELFSYM_OK;
 }
 
-/* Determine whether a symbol participates in DT_GNU_HASH (defined, non-local) */
+/*
+ * Determine whether a symbol participates in DT_GNU_HASH (defined, non-local).
+ *
+ * Contract:
+ *   requires:   s != NULL is readable; name == NULL || NUL-terminated.
+ *   ensures:    Returns true iff name is non-empty, s->st_shndx != SHN_UNDEF,
+ *               and binding is not STB_LOCAL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only predicate; no side effects.
+ */
 static bool kira_elfsym_is_gnu_hashed(const kira_elfsym_sym_t *s, const char *name) {
     if (!name || name[0] == '\0') {
         return false;
@@ -379,6 +467,15 @@ static bool kira_elfsym_is_gnu_hashed(const kira_elfsym_sym_t *s, const char *na
     return true;
 }
 
+/*
+ * Round uint32_t v up to the next power of two (clamped at 0x80000000u).
+ *
+ * Contract:
+ *   requires:   Any uint32_t value v.
+ *   ensures:    Returns smallest power of two >= v (1 for v <= 1, 2^31 for v > 2^31).
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static uint32_t kira_elfsym_next_pow2(uint32_t v) {
     if (v <= 1u) {
         return 1u;
@@ -475,6 +572,15 @@ static int kira_elfsym_cmp_bucket(const void *a, const void *b) {
     return 0;
 }
 
+/*
+ * Compute 64-bit DT_GNU_HASH Bloom filter bitmask for hash and bloom_shift.
+ *
+ * Contract:
+ *   requires:   Any uint32_t hash and bloom_shift.
+ *   ensures:    Returns 2-bit 64-bit mask without shift >= 32 undefined behavior.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static uint64_t kira_elfsym_bloom_mask(uint32_t hash, uint32_t bloom_shift) {
     uint32_t bit1 = hash & 63u;
     uint32_t shifted = (bloom_shift < 32u) ? (hash >> bloom_shift) : 0u;

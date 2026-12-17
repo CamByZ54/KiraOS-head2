@@ -129,6 +129,13 @@ static void kira_aab_locale_primary(const char *norm_locale, char *lang_out, siz
     lang_out[i] = '\0';
 }
 
+/*
+ * Contract: kira_aab_strerror
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated diagnostic string for any err code.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_aab_strerror(int err) {
     switch (err) {
         case KIRA_AAB_OK:                 return "ok";
@@ -228,6 +235,13 @@ static bool kira_aab_split_filename_is_safe(const char *name) {
     return true;
 }
 
+/*
+ * Contract: kira_aab_abi_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated Android ABI name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_aab_abi_name(kira_aab_abi_t abi) {
     switch (abi) {
         case KIRA_AAB_ABI_X86_64:      return "x86_64";
@@ -240,6 +254,13 @@ const char *kira_aab_abi_name(kira_aab_abi_t abi) {
     }
 }
 
+/*
+ * Contract: kira_aab_abi_from_str
+ *   requires:   none (returns KIRA_AAB_ABI_NONE if str == NULL or unrecognized).
+ *   ensures:    parses case-insensitive ABI string into kira_aab_abi_t.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_aab_abi_t kira_aab_abi_from_str(const char *str) {
     if (str == NULL) {
         return KIRA_AAB_ABI_NONE;
@@ -265,6 +286,13 @@ kira_aab_abi_t kira_aab_abi_from_str(const char *str) {
     return KIRA_AAB_ABI_NONE;
 }
 
+/*
+ * Contract: kira_aab_dpi_bucket_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated DPI bucket name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_aab_dpi_bucket_name(kira_aab_dpi_bucket_t bucket) {
     switch (bucket) {
         case KIRA_AAB_DPI_BUCKET_LDPI:    return "ldpi";
@@ -279,6 +307,13 @@ const char *kira_aab_dpi_bucket_name(kira_aab_dpi_bucket_t bucket) {
     }
 }
 
+/*
+ * Contract: kira_aab_dpi_bucket_value
+ *   requires:   none.
+ *   ensures:    returns numeric DPI value for bucket, or 0 for NONE/unknown.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 uint32_t kira_aab_dpi_bucket_value(kira_aab_dpi_bucket_t bucket) {
     switch (bucket) {
         case KIRA_AAB_DPI_BUCKET_LDPI:    return KIRA_AAB_DPI_LDPI;
@@ -293,6 +328,13 @@ uint32_t kira_aab_dpi_bucket_value(kira_aab_dpi_bucket_t bucket) {
     }
 }
 
+/*
+ * Contract: kira_aab_dpi_bucket_from_str
+ *   requires:   none (returns KIRA_AAB_DPI_BUCKET_NONE if str == NULL or unrecognized).
+ *   ensures:    parses case-insensitive DPI bucket name into kira_aab_dpi_bucket_t.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_aab_dpi_bucket_t kira_aab_dpi_bucket_from_str(const char *str) {
     if (str == NULL) {
         return KIRA_AAB_DPI_BUCKET_NONE;
@@ -311,6 +353,13 @@ static uint32_t kira_aab_abs_diff_u32(uint32_t a, uint32_t b) {
     return (a >= b) ? (a - b) : (b - a);
 }
 
+/*
+ * Contract: kira_aab_dpi_closest_bucket
+ *   requires:   none.
+ *   ensures:    returns closest standard DPI bucket (higher density wins equidistant ties).
+ *   terminates: bounded by 6 standard buckets.
+ *   effects:    none (pure).
+ */
 kira_aab_dpi_bucket_t kira_aab_dpi_closest_bucket(uint32_t dpi) {
     static const kira_aab_dpi_bucket_t k_standard_buckets[] = {
         KIRA_AAB_DPI_BUCKET_LDPI,
@@ -338,6 +387,13 @@ kira_aab_dpi_bucket_t kira_aab_dpi_closest_bucket(uint32_t dpi) {
     return best;
 }
 
+/*
+ * Contract: kira_aab_device_init
+ *   requires:   dev != NULL, screen_dpi > 0, sdk_version > 0.
+ *   ensures:    zeroes *dev and sets screen_dpi and sdk_version.
+ *   terminates: O(1).
+ *   effects:    writes *dev.
+ */
 int kira_aab_device_init(kira_aab_device_t *dev, uint32_t screen_dpi, uint32_t sdk_version) {
     if (dev == NULL || screen_dpi == 0U || sdk_version == 0U) {
         return KIRA_AAB_ERR_ARGS;
@@ -348,6 +404,13 @@ int kira_aab_device_init(kira_aab_device_t *dev, uint32_t screen_dpi, uint32_t s
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_device_add_abi
+ *   requires:   dev != NULL, abi != KIRA_AAB_ABI_NONE.
+ *   ensures:    registers or updates ABI in dev->abis within KIRA_AAB_MAX_ABIS.
+ *   terminates: bounded by KIRA_AAB_MAX_ABIS.
+ *   effects:    mutates *dev.
+ */
 int kira_aab_device_add_abi(kira_aab_device_t *dev, kira_aab_abi_t abi, bool binary_translated) {
     if (dev == NULL || abi == KIRA_AAB_ABI_NONE) {
         return KIRA_AAB_ERR_ARGS;
@@ -371,6 +434,13 @@ int kira_aab_device_add_abi(kira_aab_device_t *dev, kira_aab_abi_t abi, bool bin
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_device_add_locale
+ *   requires:   dev != NULL, locale != NULL.
+ *   ensures:    normalizes and deduplicates locale in dev->locales within KIRA_AAB_MAX_LOCALES.
+ *   terminates: bounded by KIRA_AAB_MAX_LOCALES and strlen(locale).
+ *   effects:    mutates *dev.
+ */
 int kira_aab_device_add_locale(kira_aab_device_t *dev, const char *locale) {
     if (dev == NULL || locale == NULL) {
         return KIRA_AAB_ERR_ARGS;
@@ -395,6 +465,13 @@ int kira_aab_device_add_locale(kira_aab_device_t *dev, const char *locale) {
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_catalog_init
+ *   requires:   cat != NULL, package_name != NULL, package_name[0] != '\0'.
+ *   ensures:    zeroes *cat and initializes package_name, version_code, min_sdk, target_sdk.
+ *   terminates: O(1).
+ *   effects:    writes *cat.
+ */
 int kira_aab_catalog_init(kira_aab_catalog_t *cat,
                           const char         *package_name,
                           uint32_t            version_code,
@@ -515,6 +592,13 @@ int kira_aab_parse_split_filename(const char *filename, kira_aab_split_t *out) {
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_catalog_add_split
+ *   requires:   cat != NULL, split != NULL, split->filename NUL-terminated & safe.
+ *   ensures:    appends split to cat->splits within KIRA_AAB_MAX_SPLITS.
+ *   terminates: O(strlen(split->filename)).
+ *   effects:    mutates *cat.
+ */
 int kira_aab_catalog_add_split(kira_aab_catalog_t *cat, const kira_aab_split_t *split) {
     if (cat == NULL || split == NULL || split->filename[0] == '\0') {
         return KIRA_AAB_ERR_ARGS;
@@ -536,6 +620,13 @@ int kira_aab_catalog_add_split(kira_aab_catalog_t *cat, const kira_aab_split_t *
     return KIRA_AAB_OK;
 }
 
+/*
+ * Contract: kira_aab_catalog_add_filename
+ *   requires:   cat != NULL, filename != NULL.
+ *   ensures:    parses filename via kira_aab_parse_split_filename and adds split to cat.
+ *   terminates: O(strlen(filename)).
+ *   effects:    mutates *cat.
+ */
 int kira_aab_catalog_add_filename(kira_aab_catalog_t *cat,
                                   const char         *filename,
                                   uint64_t            size_bytes) {

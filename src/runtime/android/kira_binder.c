@@ -311,6 +311,14 @@ static size_t cp_to_utf8(uint32_t cp, uint8_t out[4]) {
     return 4U;
 }
 
+/*
+ * Contract: kira_binder_parcel_write_string16
+ *   requires:   p != NULL, p->data != NULL, !p->read_only; utf8 may be NULL (-1).
+ *   ensures:    validates UTF-8, enforces KIRA_BINDER_MAX_STRING16_UNITS, writes
+ *               UTF-16LE + NUL + 4-byte zero padding within p->cap.
+ *   terminates: O(strlen(utf8)).
+ *   effects:    writes p->data[p->pos..] and advances p->pos/p->size on KIRA_BINDER_OK.
+ */
 kira_binder_status_t kira_binder_parcel_write_string16(kira_binder_parcel_t *p,
                                                        const char *utf8) {
     if (!p || !p->data || p->read_only) {
@@ -380,6 +388,14 @@ kira_binder_status_t kira_binder_parcel_write_string16(kira_binder_parcel_t *p,
     return KIRA_BINDER_OK;
 }
 
+/*
+ * Contract: kira_binder_parcel_read_string16
+ *   requires:   p != NULL, p->data != NULL, out_utf8 != NULL, out_cap > 0.
+ *   ensures:    validates len_i32 bounds, UTF-16LE NUL terminator, surrogate pairs,
+ *               rejects embedded NUL smuggling, and leaves p->pos unchanged on error.
+ *   terminates: O(u16_units).
+ *   effects:    writes out_utf8, *out_utf8_len (if non-NULL), and advances p->pos on OK.
+ */
 kira_binder_status_t kira_binder_parcel_read_string16(kira_binder_parcel_t *p,
                                                       char *out_utf8, size_t out_cap,
                                                       size_t *out_utf8_len) {
@@ -477,6 +493,13 @@ kira_binder_status_t kira_binder_parcel_read_string16(kira_binder_parcel_t *p,
 /* --------------------------------------------------------------------------
  * Length-prefixed 4-byte padded byte arrays
  * -------------------------------------------------------------------------- */
+/*
+ * Contract: kira_binder_parcel_write_bytes
+ *   requires:   p != NULL, p->data != NULL, !p->read_only; data != NULL when len > 0.
+ *   ensures:    enforces len <= KIRA_BINDER_MAX_BYTES_LEN and writes 4-byte padded payload.
+ *   terminates: O(len).
+ *   effects:    writes p->data[p->pos..] and advances p->pos/p->size on OK.
+ */
 kira_binder_status_t kira_binder_parcel_write_bytes(kira_binder_parcel_t *p,
                                                     const void *data, size_t len) {
     if (!p || !p->data || p->read_only) {
@@ -512,6 +535,14 @@ kira_binder_status_t kira_binder_parcel_write_bytes(kira_binder_parcel_t *p,
     return KIRA_BINDER_OK;
 }
 
+/*
+ * Contract: kira_binder_parcel_read_bytes
+ *   requires:   p != NULL, p->data != NULL, out_len != NULL.
+ *   ensures:    validates len_i32 <= KIRA_BINDER_MAX_BYTES_LEN, parcel bounds, and out_cap;
+ *               leaves p->pos unchanged on error.
+ *   terminates: O(len).
+ *   effects:    writes out_buf, *out_len, and advances p->pos on OK.
+ */
 kira_binder_status_t kira_binder_parcel_read_bytes(kira_binder_parcel_t *p,
                                                    void *out_buf, size_t out_cap,
                                                    size_t *out_len) {
@@ -617,6 +648,14 @@ void kira_binder_txn_init(kira_binder_txn_t *txn, uint32_t target_handle,
     kira_binder_parcel_init(&txn->payload, payload_buf, payload_cap);
 }
 
+/*
+ * Contract: kira_binder_txn_encode
+ *   requires:   txn != NULL, out_frame != NULL, out_frame_len != NULL.
+ *   ensures:    validates 4-byte aligned payload <= KIRA_BINDER_MAX_BYTES_LEN and out_cap
+ *               before serializing KIRA_BINDER_TXN_HEADER_SIZE + data_size bytes.
+ *   terminates: O(data_size).
+ *   effects:    writes out_frame[0..total-1] and *out_frame_len on OK.
+ */
 kira_binder_status_t kira_binder_txn_encode(const kira_binder_txn_t *txn,
                                             uint8_t *out_frame, size_t out_cap,
                                             size_t *out_frame_len) {
@@ -651,6 +690,14 @@ kira_binder_status_t kira_binder_txn_encode(const kira_binder_txn_t *txn,
     return KIRA_BINDER_OK;
 }
 
+/*
+ * Contract: kira_binder_txn_decode
+ *   requires:   frame != NULL, out_txn != NULL.
+ *   ensures:    rejects truncated (< KIRA_BINDER_TXN_HEADER_SIZE), bad magic, unaligned,
+ *               or oversized payloads fail-closed and initializes read-only parcel view.
+ *   terminates: O(1).
+ *   effects:    writes *out_txn on OK.
+ */
 kira_binder_status_t kira_binder_txn_decode(const uint8_t *frame, size_t frame_len,
                                             kira_binder_txn_t *out_txn) {
     if (!frame || !out_txn) {

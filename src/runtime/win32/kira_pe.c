@@ -2133,17 +2133,24 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
 }
 
 /*
- * Contract: kira_pe_proof_wr_u16 / wr_u32 / wr_u64
- *   requires:   dst != NULL with sufficient capacity.
- *   ensures:    writes canonical little-endian integers for replayable hashing.
+ * Contract: kira_pe_proof_wr_u16
+ *   requires:   dst != NULL with at least 2 bytes of writable capacity.
+ *   ensures:    writes canonical little-endian uint16_t for replayable hashing.
  *   terminates: constant time.
- *   effects:    mutates dst[0..N-1].
+ *   effects:    mutates dst[0..1].
  */
 static void kira_pe_proof_wr_u16(uint8_t *dst, uint16_t v) {
     dst[0] = (uint8_t)(v & 0xFFU);
     dst[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+/*
+ * Contract: kira_pe_proof_wr_u32
+ *   requires:   dst != NULL with at least 4 bytes of writable capacity.
+ *   ensures:    writes canonical little-endian uint32_t for replayable hashing.
+ *   terminates: constant time.
+ *   effects:    mutates dst[0..3].
+ */
 static void kira_pe_proof_wr_u32(uint8_t *dst, uint32_t v) {
     dst[0] = (uint8_t)(v & 0xFFU);
     dst[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -2151,6 +2158,13 @@ static void kira_pe_proof_wr_u32(uint8_t *dst, uint32_t v) {
     dst[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: kira_pe_proof_wr_u64
+ *   requires:   dst != NULL with at least 8 bytes of writable capacity.
+ *   ensures:    writes canonical little-endian uint64_t for replayable hashing.
+ *   terminates: constant time.
+ *   effects:    mutates dst[0..7].
+ */
 static void kira_pe_proof_wr_u64(uint8_t *dst, uint64_t v) {
     kira_pe_proof_wr_u32(dst, (uint32_t)(v & 0xFFFFFFFFULL));
     kira_pe_proof_wr_u32(dst + 4, (uint32_t)(v >> 32));

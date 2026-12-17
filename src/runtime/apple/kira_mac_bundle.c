@@ -15,6 +15,13 @@
 #ifndef KIRA_SHA256_DIGEST_SIZE
 #define KIRA_SHA256_DIGEST_SIZE 32u
 #endif
+/*
+ * Contract: mb_ct_memcmp
+ *   requires:   a != NULL, b != NULL (or n == 0).
+ *   ensures:    returns 0 iff a[0..n-1] == b[0..n-1] in constant time.
+ *   terminates: O(n)
+ *   effects:    none (pure)
+ */
 static int mb_ct_memcmp(const uint8_t *a, const uint8_t *b, size_t n) {
     uint8_t diff = 0;
     for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
@@ -47,10 +54,24 @@ static const uint32_t mb_sha256_k[64] = {
     0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
 };
 
+/*
+ * Contract: mb_rotr32
+ *   requires:   0 < n < 32.
+ *   ensures:    returns 32-bit right-rotation of x by n bits.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static inline uint32_t mb_rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
 
+/*
+ * Contract: mb_sha256_block
+ *   requires:   st != NULL (8 words), blk != NULL (64 bytes).
+ *   ensures:    applies one FIPS 180-4 SHA-256 compression round to st.
+ *   terminates: O(1) (64 rounds)
+ *   effects:    updates st[0..7].
+ */
 static void mb_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
@@ -80,6 +101,13 @@ static void mb_sha256_block(uint32_t st[8], const uint8_t blk[64]) {
     st[4] += e; st[5] += f; st[6] += g; st[7] += h;
 }
 
+/*
+ * Contract: mb_sha256_init
+ *   requires:   ctx != NULL.
+ *   ensures:    initializes SHA-256 context with FIPS 180-4 IV.
+ *   terminates: O(1)
+ *   effects:    writes *ctx.
+ */
 static void mb_sha256_init(mb_sha256_ctx_t *ctx) {
     ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
     ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
@@ -89,6 +117,13 @@ static void mb_sha256_init(mb_sha256_ctx_t *ctx) {
     ctx->buf_len = 0;
 }
 
+/*
+ * Contract: mb_sha256_update
+ *   requires:   ctx != NULL, data != NULL (or len == 0).
+ *   ensures:    absorbs len bytes into SHA-256 state.
+ *   terminates: O(len)
+ *   effects:    updates *ctx.
+ */
 static void mb_sha256_update(mb_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     ctx->total_len += (uint64_t)len;
     size_t off = 0;
@@ -114,6 +149,13 @@ static void mb_sha256_update(mb_sha256_ctx_t *ctx, const uint8_t *data, size_t l
     }
 }
 
+/*
+ * Contract: mb_sha256_final
+ *   requires:   ctx != NULL, out != NULL (32 bytes).
+ *   ensures:    pads final block and writes 32-byte SHA-256 digest to out.
+ *   terminates: O(1)
+ *   effects:    mutates *ctx; writes out[0..31].
+ */
 static void mb_sha256_final(mb_sha256_ctx_t *ctx, uint8_t out[32]) {
     uint64_t bit_len = ctx->total_len * 8u;
     ctx->buf[ctx->buf_len++] = 0x80u;
@@ -135,6 +177,13 @@ static void mb_sha256_final(mb_sha256_ctx_t *ctx, uint8_t out[32]) {
     }
 }
 
+/*
+ * Contract: mb_sha256
+ *   requires:   data != NULL (or len == 0), out != NULL (32 bytes).
+ *   ensures:    computes FIPS 180-4 SHA-256 of data[0..len-1] into out[0..31].
+ *   terminates: O(len)
+ *   effects:    writes out[0..31].
+ */
 static void mb_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
     mb_sha256_ctx_t ctx;
     mb_sha256_init(&ctx);
@@ -189,32 +238,81 @@ static void mb_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {
 
 /* ---------------- Overflow-safe & endian helpers ---------------- */
 
+/*
+ * Contract: be32
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    decodes big-endian uint32_t from p[0..3].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t be32(const uint8_t *p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
 }
 
+/*
+ * Contract: le32
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    decodes little-endian uint32_t from p[0..3].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t le32(const uint8_t *p) {
     return ((uint32_t)p[3] << 24) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[1] << 8)  | (uint32_t)p[0];
 }
 
+/*
+ * Contract: be64
+ *   requires:   p != NULL with >= 8 readable bytes.
+ *   ensures:    decodes big-endian uint64_t from p[0..7].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t be64(const uint8_t *p) {
     return ((uint64_t)be32(p) << 32) | (uint64_t)be32(p + 4);
 }
 
+/*
+ * Contract: le64
+ *   requires:   p != NULL with >= 8 readable bytes.
+ *   ensures:    decodes little-endian uint64_t from p[0..7].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t le64(const uint8_t *p) {
     return ((uint64_t)le32(p + 4) << 32) | (uint64_t)le32(p);
 }
 
+/*
+ * Contract: read_u32_e
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    decodes uint32_t in big-endian (is_be) or little-endian order.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_u32_e(const uint8_t *p, bool is_be) {
     return is_be ? be32(p) : le32(p);
 }
 
+/*
+ * Contract: read_u64_e
+ *   requires:   p != NULL with >= 8 readable bytes.
+ *   ensures:    decodes uint64_t in big-endian (is_be) or little-endian order.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t read_u64_e(const uint8_t *p, bool is_be) {
     return is_be ? be64(p) : le64(p);
 }
 
+/*
+ * Contract: checked_add_size
+ *   requires:   out != NULL.
+ *   ensures:    returns true and sets *out = a + b iff a + b <= SIZE_MAX.
+ *   terminates: O(1)
+ *   effects:    writes *out on success.
+ */
 static bool checked_add_size(size_t a, size_t b, size_t *out) {
     if (a > SIZE_MAX - b) {
         return false;
@@ -223,6 +321,13 @@ static bool checked_add_size(size_t a, size_t b, size_t *out) {
     return true;
 }
 
+/*
+ * Contract: checked_add_u64
+ *   requires:   out != NULL.
+ *   ensures:    returns true and sets *out = a + b iff a + b <= UINT64_MAX.
+ *   terminates: O(1)
+ *   effects:    writes *out on success.
+ */
 static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     if (a > UINT64_MAX - b) {
         return false;
@@ -231,6 +336,13 @@ static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
     return true;
 }
 
+/*
+ * Contract: has_illegal_xml_bytes
+ *   requires:   buf != NULL or len == 0.
+ *   ensures:    returns true iff buf[0..len-1] contains NUL, DEL (0x7F), or disallowed C0 control bytes.
+ *   terminates: O(len)
+ *   effects:    none (pure)
+ */
 static bool has_illegal_xml_bytes(const uint8_t *buf, size_t len) {
     for (size_t i = 0; i < len; i++) {
         unsigned char c = buf[i];
@@ -241,6 +353,13 @@ static bool has_illegal_xml_bytes(const uint8_t *buf, size_t len) {
     return false;
 }
 
+/*
+ * Contract: is_all_zero_32
+ *   requires:   buf != NULL (32 bytes).
+ *   ensures:    returns true iff all 32 bytes are 0x00.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_all_zero_32(const uint8_t buf[32]) {
     uint8_t acc = 0u;
     for (size_t i = 0u; i < 32u; i++) {
@@ -325,6 +444,13 @@ static int validate_bundle_path(const char *p, size_t *out_len) {
     return KIRA_BUNDLE_OK;
 }
 
+/*
+ * Contract: valid_exec_name
+ *   requires:   none.
+ *   ensures:    returns true iff name is a safe single path component (non-empty, <=255B, no '/', '\\', '.', '..', or control chars).
+ *   terminates: O(min(strlen(name), KIRA_PLIST_MAX_STR))
+ *   effects:    writes *out_len (if non-NULL).
+ */
 static bool valid_exec_name(const char *name, size_t *out_len) {
     if (name == NULL || name[0] == '\0') {
         return false;
@@ -348,6 +474,13 @@ static bool valid_exec_name(const char *name, size_t *out_len) {
     return true;
 }
 
+/*
+ * Contract: valid_bundle_id
+ *   requires:   none.
+ *   ensures:    returns true iff id is non-empty, < KIRA_PLIST_MAX_STR, and has no '/', '\\', '..', spaces, or control chars.
+ *   terminates: O(min(strlen(id), KIRA_PLIST_MAX_STR))
+ *   effects:    none (pure)
+ */
 static bool valid_bundle_id(const char *id) {
     if (id == NULL || id[0] == '\0') {
         return false;
@@ -368,6 +501,13 @@ static bool valid_bundle_id(const char *id) {
     return true;
 }
 
+/*
+ * Contract: valid_optional_plist_str
+ *   requires:   none.
+ *   ensures:    returns true iff val is NULL/empty or < KIRA_PLIST_MAX_STR without '/', '\\', '..', or control chars.
+ *   terminates: O(min(strlen(val), KIRA_PLIST_MAX_STR))
+ *   effects:    none (pure)
+ */
 static bool valid_optional_plist_str(const char *val) {
     if (val == NULL || val[0] == '\0') {
         return true;
@@ -388,6 +528,13 @@ static bool valid_optional_plist_str(const char *val) {
     return true;
 }
 
+/*
+ * Contract: pread_exact_fd
+ *   requires:   fd >= 0, buf != NULL.
+ *   ensures:    reads exact len bytes from fd at offset without off_t overflow, retrying EINTR.
+ *   terminates: O(len)
+ *   effects:    preads fd; writes buf[0..len-1].
+ */
 static bool pread_exact_fd(int fd, uint8_t *buf, size_t len, uint64_t offset) {
     size_t got = 0u;
     while (got < len) {
@@ -484,6 +631,13 @@ static bool validate_exec_macho_header(int exec_fd, uint64_t exec_size) {
     return false;
 }
 
+/*
+ * Contract: map_open_err
+ *   requires:   none.
+ *   ensures:    maps errno from open/openat(O_NOFOLLOW) to KIRA_BUNDLE_ERR_* fail-closed codes.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static int map_open_err(int err) {
     if (err == ELOOP) {
         return KIRA_BUNDLE_ERR_SYMLINK;
@@ -497,6 +651,13 @@ static int map_open_err(int err) {
     return KIRA_BUNDLE_ERR_INVAL;
 }
 
+/*
+ * Contract: fd_has_quarantine_xattr
+ *   requires:   fd >= 0.
+ *   ensures:    returns true iff user.com.apple.quarantine or com.apple.quarantine xattr is present on fd.
+ *   terminates: O(1)
+ *   effects:    reads xattr metadata on fd.
+ */
 static bool fd_has_quarantine_xattr(int fd) {
     if (fgetxattr(fd, "user.com.apple.quarantine", NULL, 0) >= 0) {
         return true;
@@ -765,6 +926,13 @@ static int resolve_macho_slice(int exec_fd, uint64_t exec_size,
     return KIRA_BUNDLE_ERR_FORMAT;
 }
 
+/*
+ * Contract: sha256_fd_range
+ *   requires:   fd >= 0, out_digest != NULL.
+ *   ensures:    hashes [offset, offset + len) from fd into out_digest[0..31] without integer overflow.
+ *   terminates: O(len)
+ *   effects:    preads fd; writes out_digest[0..31].
+ */
 static bool sha256_fd_range(int fd, uint64_t offset, uint64_t len, uint8_t out_digest[32]) {
     mb_sha256_ctx_t ctx;
     mb_sha256_init(&ctx);
@@ -788,6 +956,13 @@ static bool sha256_fd_range(int fd, uint64_t offset, uint64_t len, uint8_t out_d
     return true;
 }
 
+/*
+ * Contract: kira_mac_bundle_verify_cdhash_fd
+ *   requires:   exec_fd >= 0, exec_size >= 28, plist_buf != NULL, cr_buf != NULL, out_cdhash != NULL, out_cr_sealed != NULL.
+ *   ensures:    verifies Mach-O LC_CODE_SIGNATURE CodeDirectory page slots and special slots -1/-3 with TOCTOU re-stat.
+ *   terminates: bounded by ncmds <= KIRA_MACHO_MAX_LOAD_CMDS and cd_n_code <= KIRA_CS_MAX_CODE_SLOTS.
+ *   effects:    fstats/preads exec_fd, allocates temporary CodeDirectory buffer, writes *out_cdhash and *out_cr_sealed.
+ */
 int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
                                      const uint8_t *plist_buf, size_t plist_len,
                                      const uint8_t *cr_buf, size_t cr_len,
@@ -1098,6 +1273,13 @@ int kira_mac_bundle_verify_cdhash_fd(int exec_fd, uint64_t exec_size,
     return KIRA_BUNDLE_OK;
 }
 
+/*
+ * Contract: kira_mac_bundle_measure_fsverity_fd
+ *   requires:   fd >= 0, out_measured != NULL, out_digest != NULL.
+ *   ensures:    probes FS_IOC_MEASURE_VERITY on regular file fd and outputs SHA-256 fs-verity digest if enabled.
+ *   terminates: O(1)
+ *   effects:    fstat/ioctl on fd; writes *out_measured and out_digest[0..31].
+ */
 int kira_mac_bundle_measure_fsverity_fd(int fd, bool *out_measured, uint8_t out_digest[32]) {
     if (out_measured != NULL) {
         *out_measured = false;
@@ -1145,6 +1327,13 @@ int kira_mac_bundle_measure_fsverity_fd(int fd, bool *out_measured, uint8_t out_
 #endif
 }
 
+/*
+ * Contract: kira_mac_bundle_clone_file_cow
+ *   requires:   src_fd >= 0, dst_dirfd >= 0, valid_exec_name(dst_name).
+ *   ensures:    clones src_fd to dst_dirfd/dst_name via FICLONE (or bounded copy if !require_cow) with O_EXCL|O_NOFOLLOW and TOCTOU re-stat.
+ *   terminates: bounded by src_st.st_size <= KIRA_BUNDLE_CLONE_MAX_BYTES.
+ *   effects:    creates/writes dst_name under dst_dirfd (unlinks on error); writes *used_cow_out (if non-NULL).
+ */
 int kira_mac_bundle_clone_file_cow(int src_fd, int dst_dirfd, const char *dst_name,
                                    bool require_cow, bool *used_cow_out) {
     if (used_cow_out != NULL) {
@@ -1250,6 +1439,13 @@ int kira_mac_bundle_clone_file_cow(int src_fd, int dst_dirfd, const char *dst_na
 
 /* ---------------- Offline Gatekeeper ---------------- */
 
+/*
+ * Contract: kira_gk_evaluate
+ *   requires:   none.
+ *   ensures:    enforces fail-closed Gatekeeper policy (invalid or unsigned+quarantined -> DENY; signed+unquarantined -> ALLOW; else QUARANTINE).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 kira_gk_decision_t kira_gk_evaluate(bool bundle_valid,
                                     bool has_code_signature,
                                     bool is_quarantined) {
@@ -1267,6 +1463,13 @@ kira_gk_decision_t kira_gk_evaluate(bool bundle_valid,
 
 /* ---------------- .app Bundle Verifier ---------------- */
 
+/*
+ * Contract: kira_mac_bundle_verify
+ *   requires:   bundle_path != NULL, out != NULL.
+ *   ensures:    validates .app bundle via O_NOFOLLOW FD pinning, Info.plist, Mach-O CDHash, CodeResources, and Gatekeeper policy.
+ *   terminates: bounded by KIRA_BUNDLE_PATH_MAX, KIRA_PLIST_MAX_BYTES, and KIRA_CS_MAX_CODE_SLOTS.
+ *   effects:    opens bundle FDs with O_NOFOLLOW, reads files/xattrs, writes *out.
+ */
 int kira_mac_bundle_verify(const char *bundle_path, bool force_quarantine,
                            kira_mac_bundle_info_t *out) {
     if (bundle_path == NULL || bundle_path[0] == '\0' || out == NULL) {
@@ -1472,10 +1675,24 @@ cleanup:
 
 /* ---------------- UDIF .dmg 512-byte koly Trailer Parser ---------------- */
 
+/*
+ * Contract: range_in_bounds
+ *   requires:   none.
+ *   ensures:    returns true iff [off, off + len) fits within [0, limit] without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool range_in_bounds(uint64_t off, uint64_t len, uint64_t limit) {
     return (off <= limit) && (len <= limit - off);
 }
 
+/*
+ * Contract: ranges_overlap
+ *   requires:   none.
+ *   ensures:    returns true iff non-empty ranges [a_off, a_off+a_len) and [b_off, b_off+b_len) intersect.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool ranges_overlap(uint64_t a_off, uint64_t a_len,
                            uint64_t b_off, uint64_t b_len) {
     if (a_len == 0u || b_len == 0u) {
@@ -1487,6 +1704,13 @@ static bool ranges_overlap(uint64_t a_off, uint64_t a_len,
     return (a_off - b_off) < b_len;
 }
 
+/*
+ * Contract: kira_dmg_parse_koly
+ *   requires:   trailer != NULL (512 bytes), out != NULL.
+ *   ensures:    validates UDIF koly magic/version, segment numbering, non-overlapping fork bounds, and sector count.
+ *   terminates: O(1)
+ *   effects:    writes *out.
+ */
 int kira_dmg_parse_koly(const uint8_t trailer[KIRA_DMG_KOLY_SIZE],
                         uint64_t file_size, kira_dmg_koly_t *out) {
     if (trailer == NULL || out == NULL) {
@@ -1560,6 +1784,13 @@ int kira_dmg_parse_koly(const uint8_t trailer[KIRA_DMG_KOLY_SIZE],
 
 /* ---------------- Selftest ---------------- */
 
+/*
+ * Contract: put_be32
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v as big-endian uint32_t at p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void put_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v >> 24);
     p[1] = (uint8_t)(v >> 16);
@@ -1567,6 +1798,13 @@ static void put_be32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v & 0xFFu);
 }
 
+/*
+ * Contract: put_le32
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v as little-endian uint32_t at p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)(v >> 8);
@@ -1574,11 +1812,25 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
+/*
+ * Contract: put_be64
+ *   requires:   p != NULL with >= 8 writable bytes.
+ *   ensures:    encodes v as big-endian uint64_t at p[0..7].
+ *   terminates: O(1)
+ *   effects:    writes p[0..7].
+ */
 static void put_be64(uint8_t *p, uint64_t v) {
     put_be32(p, (uint32_t)(v >> 32));
     put_be32(p + 4, (uint32_t)(v & 0xFFFFFFFFu));
 }
 
+/*
+ * Contract: selftest_write_at
+ *   requires:   dir_fd >= 0, name != NULL, data != NULL.
+ *   ensures:    creates/truncates name under dir_fd with O_NOFOLLOW and writes len bytes.
+ *   terminates: O(len)
+ *   effects:    filesystem write under dir_fd.
+ */
 static bool selftest_write_at(int dir_fd, const char *name,
                               const void *data, size_t len) {
     int fd = openat(dir_fd, name, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -1600,8 +1852,13 @@ static bool selftest_write_at(int dir_fd, const char *name,
     return true;
 }
 
-/* Synthesize a minimal 64-bit little-endian Mach-O with LC_CODE_SIGNATURE ->
- * CS_SuperBlob -> CS_CodeDirectory covering code page 0 plus special slots -1 & -3. */
+/*
+ * Contract: selftest_build_signed_macho
+ *   requires:   out_buf != NULL (276 bytes), plist_data != NULL, cr_data != NULL.
+ *   ensures:    synthesizes a 64-bit Mach-O with LC_CODE_SIGNATURE, CS_SuperBlob, and SHA-256 CodeDirectory.
+ *   terminates: O(plist_len + cr_len)
+ *   effects:    writes out_buf[0..275].
+ */
 static size_t selftest_build_signed_macho(uint8_t out_buf[276],
                                           const uint8_t *plist_data, size_t plist_len,
                                           const uint8_t *cr_data, size_t cr_len) {
@@ -1666,6 +1923,13 @@ static size_t selftest_build_signed_macho(uint8_t out_buf[276],
     return (size_t)(code_limit + sb_len);
 }
 
+/*
+ * Contract: kira_mac_bundle_selftest
+ *   requires:   /tmp writable for temporary bundle directory tests.
+ *   ensures:    returns 0 iff Gatekeeper, koly, traversal, CDHash, fs-verity, and CoW clone checks pass.
+ *   terminates: bounded by fixed selftest inputs.
+ *   effects:    creates and cleans up temporary /tmp/kira_bundle_st_* directory.
+ */
 int kira_mac_bundle_selftest(void) {
     /* 1. Gatekeeper policy matrix */
     if (kira_gk_evaluate(true,  true,  false) != KIRA_GK_ALLOW)      return -1;
@@ -2015,7 +2279,13 @@ st_cleanup:
     return st_rc;
 }
 
-/* Bounded executable & universal Mach-O slice validator */
+/*
+ * Contract: kira_mac_bundle_validate_executable_name
+ *   requires:   exec_name != NULL.
+ *   ensures:    rejects empty, >255B, control chars, '/', '\\', '.', and '..' executable names.
+ *   terminates: O(min(strlen(exec_name), KIRA_BUNDLE_COMPONENT_MAX))
+ *   effects:    none (pure)
+ */
 int kira_mac_bundle_validate_executable_name(const char *exec_name) {
     if (exec_name == NULL || exec_name[0] == '\0') return KIRA_BUNDLE_ERR_INVAL;
     size_t len = 0u;
@@ -2045,19 +2315,38 @@ static int macho_inspect_slice(const uint8_t *s, uint64_t sz, uint32_t *cpu_out,
     if (sz < pos || ncmds > KIRA_MACHO_MAX_LOAD_CMDS || !checked_add_u64(pos, sizeofcmds, &cmds_end) || cmds_end > sz)
         return KIRA_BUNDLE_ERR_OVERFLOW;
     *cpu_out = read_u32_e(s + 4, is_be); *has_cs = false;
+    uint32_t align_mask = is_64 ? 7u : 3u;
     for (uint32_t i = 0u; i < ncmds; i++) {
-        uint64_t next = 0u, cs_end = 0u;
-        if (pos + 8u > cmds_end) return KIRA_BUNDLE_ERR_FORMAT;
+        uint64_t next = 0u;
+        if (cmds_end - pos < 8u) return KIRA_BUNDLE_ERR_FORMAT;
         uint32_t cmd = read_u32_e(s + pos, is_be), cmdsz = read_u32_e(s + pos + 4, is_be);
-        if (cmdsz < 8u || !checked_add_u64(pos, cmdsz, &next) || next > cmds_end) return KIRA_BUNDLE_ERR_FORMAT;
-        if (cmd == KIRA_LC_CODE_SIGNATURE && cmdsz >= 16u &&
-            read_u32_e(s + pos + 12, is_be) > 0u &&
-            checked_add_u64(read_u32_e(s + pos + 8, is_be), read_u32_e(s + pos + 12, is_be), &cs_end) && cs_end <= sz)
+        if (cmd == 0u || cmdsz < 8u || (cmdsz & align_mask) != 0u ||
+            !checked_add_u64(pos, cmdsz, &next) || next > cmds_end) {
+            return KIRA_BUNDLE_ERR_FORMAT;
+        }
+        if (cmd == KIRA_LC_CODE_SIGNATURE) {
+            uint64_t cs_off = 0u, cs_sz = 0u, cs_end = 0u;
+            if (cmdsz < 16u) return KIRA_BUNDLE_ERR_FORMAT;
+            cs_off = (uint64_t)read_u32_e(s + pos + 8, is_be);
+            cs_sz  = (uint64_t)read_u32_e(s + pos + 12, is_be);
+            if (cs_sz == 0u || cs_off < cmds_end ||
+                !checked_add_u64(cs_off, cs_sz, &cs_end) || cs_end > sz) {
+                return KIRA_BUNDLE_ERR_FORMAT;
+            }
             *has_cs = true;
+        }
         pos = next;
     }
     return KIRA_BUNDLE_OK;
 }
+
+/*
+ * Contract: kira_mac_bundle_select_macho_slice
+ *   requires:   buf != NULL, out != NULL, buf_len >= 8.
+ *   ensures:    selects preferred or fallback ARM64/x86_64 slice from Thin or Fat Mach-O, rejecting overlaps/OOB/missing LC_CODE_SIGNATURE.
+ *   terminates: bounded by nfat <= KIRA_MACHO_FAT_MAX_ARCHS and ncmds <= KIRA_MACHO_MAX_LOAD_CMDS.
+ *   effects:    writes *out.
+ */
 int kira_mac_bundle_select_macho_slice(const uint8_t *buf, size_t buf_len, uint32_t preferred_cputype,
                                        bool require_codesign, kira_mac_macho_slice_t *out) {
     if (out != NULL) memset(out, 0, sizeof(*out));
@@ -2100,6 +2389,14 @@ int kira_mac_bundle_select_macho_slice(const uint8_t *buf, size_t buf_len, uint3
     *out = best;
     return KIRA_BUNDLE_OK;
 }
+
+/*
+ * Contract: kira_mac_bundle_loader_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff executable name and universal Mach-O slice selection checks pass.
+ *   terminates: O(1)
+ *   effects:    stack-local buffers only.
+ */
 int kira_mac_bundle_loader_selftest(void) {
     const char *bad[4] = { "..", "../bin", "dir/bin", "dir\\bin" };
     if (kira_mac_bundle_validate_executable_name("KiraApp") != KIRA_BUNDLE_OK ||

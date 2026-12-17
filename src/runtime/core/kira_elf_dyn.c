@@ -553,22 +553,52 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
 }
 
 /*
+ * Check whether path contains a '..' traversal component.
+ *
+ * Contract:
+ *   requires:   path != NULL and NUL-terminated.
+ *   ensures:    Returns true iff any '/'-delimited component equals "..".
+ *   terminates: Always terminates in O(strlen(path)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static bool has_dotdot_segment(const char *path) {
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        if ((size_t)(p - seg) == 2u && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * Read an ELF64 regular file from disk and parse its dynamic metadata.
  *
  * Contract:
  *   requires:   path == NULL || path is NUL-terminated; out == NULL || *out is writable.
- *   ensures:    Verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
+ *   ensures:    Rejects '..' traversal segments; opens with O_NOFOLLOW (except "/proc/self/exe"),
+ *               verifies S_ISREG via fstat and bounds read to KIRA_ELFDYN_MAX_FILE_BYTES;
  *               returns KIRA_ELFDYN_OK and populates *out on success, or KIRA_ELFDYN_ERR_*.
  *   terminates: Always terminates bounded by KIRA_ELFDYN_MAX_FILE_BYTES.
  *   effects:    Opens/reads/closes path, allocates temporary heap buffer, writes *out.
  */
 int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
-    if (!path || path[0] == '\0' || !out) {
+    if (!path || path[0] == '\0' || !out || has_dotdot_segment(path)) {
         return KIRA_ELFDYN_ERR_ARGS;
     }
 
-    /* O_CLOEXEC without O_NOFOLLOW so "/proc/self/exe" remains supported; fstat verifies S_ISREG */
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int flags = O_RDONLY | O_CLOEXEC;
+    if (strcmp(path, "/proc/self/exe") != 0) {
+        flags |= O_NOFOLLOW;
+    }
+    int fd = open(path, flags);
     if (fd < 0) {
         return KIRA_ELFDYN_ERR_IO;
     }

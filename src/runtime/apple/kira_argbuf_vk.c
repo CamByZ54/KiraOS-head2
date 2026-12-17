@@ -11,7 +11,13 @@
  *   effects:    updates caller-provided layout/resolved structs only.
  */
 
-/* Portable overflow-checked arithmetic helpers */
+/*
+ * Contract: mul_u64_overflow
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff a * b overflows uint64_t; otherwise writes a * b to *out.
+ *   terminates: O(1)
+ *   effects:    writes *out on non-overflow.
+ */
 static bool mul_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_mul_overflow(a, b, out);
@@ -24,6 +30,13 @@ static bool mul_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #endif
 }
 
+/*
+ * Contract: add_u64_overflow
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff a + b overflows uint64_t; otherwise writes a + b to *out.
+ *   terminates: O(1)
+ *   effects:    writes *out on non-overflow.
+ */
 static bool add_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_add_overflow(a, b, out);
@@ -36,6 +49,13 @@ static bool add_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #endif
 }
 
+/*
+ * Contract: add_u32_overflow
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff a + b overflows uint32_t; otherwise writes a + b to *out.
+ *   terminates: O(1)
+ *   effects:    writes *out on non-overflow.
+ */
 static bool add_u32_overflow(uint32_t a, uint32_t b, uint32_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_add_overflow(a, b, out);
@@ -48,10 +68,24 @@ static bool add_u32_overflow(uint32_t a, uint32_t b, uint32_t *out) {
 #endif
 }
 
+/*
+ * Contract: is_pow2_u32
+ *   requires:   none.
+ *   ensures:    returns true iff v is a non-zero power of two.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_pow2_u32(uint32_t v) {
     return v != 0U && (v & (v - 1U)) == 0U;
 }
 
+/*
+ * Contract: align_up_u64
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff alignment is pow2 and value rounds up without uint64_t overflow.
+ *   terminates: O(1)
+ *   effects:    writes *out on true.
+ */
 static bool align_up_u64(uint64_t value, uint32_t alignment, uint64_t *out) {
     uint64_t mask;
     uint64_t added;
@@ -66,16 +100,37 @@ static bool align_up_u64(uint64_t value, uint32_t alignment, uint64_t *out) {
     return true;
 }
 
+/*
+ * Contract: desc_size_valid
+ *   requires:   none.
+ *   ensures:    returns true iff bytes is a 4-byte-aligned size in [KIRA_ARGBUF_WORD_BYTES, KIRA_ARGBUF_MAX_DESC_BYTES].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool desc_size_valid(uint32_t bytes) {
     return bytes >= KIRA_ARGBUF_WORD_BYTES &&
            bytes <= KIRA_ARGBUF_MAX_DESC_BYTES &&
            (bytes % KIRA_ARGBUF_WORD_BYTES) == 0U;
 }
 
+/*
+ * Contract: to_lower_ascii
+ *   requires:   none.
+ *   ensures:    returns ASCII lowercase of c if 'A'..'Z', else c.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static char to_lower_ascii(char c) {
     return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
 }
 
+/*
+ * Contract: contains_ci
+ *   requires:   needle is lowercase NUL-terminated ASCII if non-NULL.
+ *   ensures:    returns true iff haystack contains needle case-insensitively.
+ *   terminates: O(strlen(haystack) * strlen(needle))
+ *   effects:    none (pure)
+ */
 static bool contains_ci(const char *haystack, const char *needle) {
     size_t hlen;
     size_t nlen;
@@ -199,6 +254,13 @@ static const kira_argbuf_hw_profile_t k_vendor_profiles[KIRA_ARGBUF_PROFILE_COUN
     }
 };
 
+/*
+ * Contract: kira_argbuf_get_profile
+ *   requires:   out_profile != NULL, id < KIRA_ARGBUF_PROFILE_COUNT.
+ *   ensures:    copies built-in hardware profile to *out_profile or returns KIRA_ARGBUF_ERR_ARGS.
+ *   terminates: O(1)
+ *   effects:    writes *out_profile.
+ */
 int kira_argbuf_get_profile(kira_argbuf_vendor_profile_id_t id,
                             kira_argbuf_hw_profile_t *out_profile) {
     if (out_profile == NULL || (uint32_t)id >= (uint32_t)KIRA_ARGBUF_PROFILE_COUNT) {
@@ -208,6 +270,13 @@ int kira_argbuf_get_profile(kira_argbuf_vendor_profile_id_t id,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_select_profile
+ *   requires:   out_profile != NULL.
+ *   ensures:    selects vendor hardware profile (defaulting unknown to Lavapipe) and applies ext_descriptor_buffer.
+ *   terminates: O(strlen(driver_name))
+ *   effects:    writes *out_profile.
+ */
 int kira_argbuf_select_profile(uint32_t vendor_id,
                                const char *driver_name,
                                bool ext_descriptor_buffer,
@@ -243,6 +312,13 @@ int kira_argbuf_select_profile(uint32_t vendor_id,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_validate_alignment
+ *   requires:   none.
+ *   ensures:    returns KIRA_ARGBUF_OK iff alignment is pow2 in [MIN_ALIGN, MAX_ALIGN] and divides addr_or_offset.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_validate_alignment(uint64_t addr_or_offset, uint32_t alignment) {
     if (!is_pow2_u32(alignment) ||
         alignment < KIRA_ARGBUF_MIN_ALIGN ||
@@ -255,6 +331,13 @@ int kira_argbuf_validate_alignment(uint64_t addr_or_offset, uint32_t alignment) 
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_validate_profile
+ *   requires:   profile != NULL.
+ *   ensures:    returns KIRA_ARGBUF_OK iff descriptor sizes, alignment, and heap caps are valid.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_validate_profile(const kira_argbuf_hw_profile_t *profile) {
     if (profile == NULL) {
         return KIRA_ARGBUF_ERR_ARGS;
@@ -281,6 +364,13 @@ int kira_argbuf_validate_profile(const kira_argbuf_hw_profile_t *profile) {
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_compute_spec_consts
+ *   requires:   profile != NULL, out_spec != NULL.
+ *   ensures:    computes SPIR-V specialization constants for descriptor-buffer or indexing mode.
+ *   terminates: O(1)
+ *   effects:    writes *out_spec.
+ */
 int kira_argbuf_compute_spec_consts(const kira_argbuf_hw_profile_t *profile,
                                     kira_argbuf_spec_consts_t *out_spec) {
     int rc;
@@ -313,6 +403,13 @@ int kira_argbuf_compute_spec_consts(const kira_argbuf_hw_profile_t *profile,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_calc_span
+ *   requires:   out_raw_bytes != NULL, out_aligned_bytes != NULL, array_count > 0.
+ *   ensures:    computes overflow-checked raw and aligned byte spans for a descriptor array.
+ *   terminates: O(1)
+ *   effects:    writes *out_raw_bytes and *out_aligned_bytes on KIRA_ARGBUF_OK.
+ */
 int kira_argbuf_calc_span(uint32_t desc_bytes,
                           uint32_t array_count,
                           uint32_t alignment,
@@ -341,6 +438,14 @@ int kira_argbuf_calc_span(uint32_t desc_bytes,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_check_heap_bounds
+ *   requires:   profile != NULL, valid heap_kind.
+ *   ensures:    returns KIRA_ARGBUF_OK iff [byte_offset, byte_offset+byte_size) and
+ *               [slot_index, slot_index+slot_count) fit within profile heap limits without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_argbuf_check_heap_bounds(const kira_argbuf_hw_profile_t *profile,
                                   kira_argbuf_heap_kind_t heap_kind,
                                   uint64_t byte_offset,
@@ -380,6 +485,13 @@ int kira_argbuf_check_heap_bounds(const kira_argbuf_hw_profile_t *profile,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: profile_desc_bytes
+ *   requires:   p != NULL.
+ *   ensures:    returns descriptor byte size for rt, or 0 if rt is invalid.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t profile_desc_bytes(const kira_argbuf_hw_profile_t *p,
                                    kira_argbuf_res_type_t rt) {
     switch (rt) {
@@ -392,6 +504,13 @@ static uint32_t profile_desc_bytes(const kira_argbuf_hw_profile_t *p,
     }
 }
 
+/*
+ * Contract: map_indexing_set_binding
+ *   requires:   out_set != NULL, out_binding != NULL.
+ *   ensures:    maps rt to canonical Vulkan descriptor-indexing (set, binding).
+ *   terminates: O(1)
+ *   effects:    writes *out_set and *out_binding.
+ */
 static void map_indexing_set_binding(kira_argbuf_res_type_t rt,
                                      uint32_t *out_set,
                                      uint32_t *out_binding) {
@@ -420,6 +539,14 @@ static void map_indexing_set_binding(kira_argbuf_res_type_t rt,
     }
 }
 
+/*
+ * Contract: kira_argbuf_build_layout
+ *   requires:   profile != NULL, out_layout != NULL; if entry_count > 0, entries != NULL.
+ *   ensures:    validates entries, checks for overlapping (stage, metal_arg_id) ranges and heap bounds,
+ *               and packs stage-aligned layout; zeroes *out_layout on error.
+ *   terminates: O(entry_count^2) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    writes *out_layout.
+ */
 int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
                              const kira_argbuf_metal_entry_t *entries,
                              size_t entry_count,
@@ -650,6 +777,14 @@ fail:
     return rc;
 }
 
+/*
+ * Contract: kira_argbuf_resolve_element
+ *   requires:   layout != NULL, profile != NULL, out_res != NULL, stage < KIRA_ARGBUF_STAGE_COUNT.
+ *   ensures:    resolves (stage, metal_arg_id, array_elem) to heap offset, GPU VA, and bindless index
+ *               with overflow and heap-bounds verification.
+ *   terminates: O(layout->slot_count) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    writes *out_res on KIRA_ARGBUF_OK.
+ */
 int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
                                 const kira_argbuf_hw_profile_t *profile,
                                 kira_argbuf_stage_t stage,
@@ -730,6 +865,13 @@ int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_bind_slot_heap
+ *   requires:   layout != NULL, stage < KIRA_ARGBUF_STAGE_COUNT, layout->slot_count <= KIRA_ARGBUF_MAX_ENTRIES.
+ *   ensures:    binds heap_id to matching (stage, metal_arg_id) slot or returns KIRA_ARGBUF_ERR_NOT_FOUND.
+ *   terminates: O(layout->slot_count) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    mutates matching slot's heap_id in layout.
+ */
 int kira_argbuf_bind_slot_heap(kira_argbuf_layout_t *layout,
                                kira_argbuf_stage_t stage,
                                uint32_t metal_arg_id,
@@ -751,6 +893,14 @@ int kira_argbuf_bind_slot_heap(kira_argbuf_layout_t *layout,
     return KIRA_ARGBUF_ERR_NOT_FOUND;
 }
 
+/*
+ * Contract: kira_argbuf_validate_residency
+ *   requires:   layout != NULL, rset != NULL, layout->slot_count <= KIRA_ARGBUF_MAX_ENTRIES.
+ *   ensures:    verifies rset is committed/resident and every non-sampler slot is resident;
+ *               on failure writes failing slot index to *out_fault_slot if non-NULL.
+ *   terminates: O(layout->slot_count) bounded by KIRA_ARGBUF_MAX_ENTRIES.
+ *   effects:    writes *out_fault_slot if non-NULL.
+ */
 int kira_argbuf_validate_residency(const kira_argbuf_layout_t *layout,
                                    const kira_metal_residency_set_t *rset,
                                    uint32_t *out_fault_slot) {
@@ -784,6 +934,14 @@ int kira_argbuf_validate_residency(const kira_argbuf_layout_t *layout,
     return KIRA_ARGBUF_OK;
 }
 
+/*
+ * Contract: kira_argbuf_vk_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_ARGBUF_OK iff descriptor-buffer, descriptor-indexing fallback,
+ *               element resolution, and residency-set validation tests pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-local tests only).
+ */
 int kira_argbuf_vk_selftest(void) {
     kira_argbuf_hw_profile_t radv;
     kira_argbuf_hw_profile_t intel_old;

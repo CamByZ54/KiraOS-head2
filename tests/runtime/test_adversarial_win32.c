@@ -11,7 +11,10 @@
  *   7. Deterministic, replayable mutational fuzzing (fixed seeds)
  */
 
+#define _POSIX_C_SOURCE 200809L
+
 #include <assert.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -21,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "kira_dxvk.h"
 #include "kira_gamemode.h"
@@ -531,6 +536,92 @@ static void test_steam_gaming_gamemode_adversarial(void) {
     assert(kira_gamemode_validate_shader_cache("/var/cache/gm\\evil", 4U) != 0);
 }
 
+/* =========================================================================
+ * 7. Symlink / O_NOFOLLOW, Truncated Header & Launch-Plan Adversarial Tests
+ * ========================================================================= */
+static void test_symlink_and_overflow_adversarial(void) {
+    char tmpdir[] = "/tmp/kira_adv_XXXXXX";
+    char *dir = mkdtemp(tmpdir);
+    assert(dir != NULL);
+
+    char real_file[256];
+    char sym_file[256];
+    char icd_dir[256];
+    char icd_sym[256];
+
+    assert(snprintf(real_file, sizeof(real_file), "%s/target.bin", dir) > 0);
+    assert(snprintf(sym_file, sizeof(sym_file), "%s/link.bin", dir) > 0);
+    assert(snprintf(icd_dir, sizeof(icd_dir), "%s/icds", dir) > 0);
+    assert(snprintf(icd_sym, sizeof(icd_sym), "%s/evil.json", icd_dir) > 0);
+
+    int fd = open(real_file, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0);
+    const char icd_json[] = "{\"ICD\":{\"library_path\":\"/usr/lib/libvulkan_test.so\",\"api_version\":\"1.3.0\"}}";
+    assert(write(fd, icd_json, sizeof(icd_json) - 1U) == (ssize_t)(sizeof(icd_json) - 1U));
+    close(fd);
+
+    assert(symlink(real_file, sym_file) == 0);
+    assert(mkdir(icd_dir, 0700) == 0);
+    assert(symlink(real_file, icd_sym) == 0);
+
+    /* O_NOFOLLOW must reject symlinks in PE, Reg (read & write), and Vulkan ICD scan */
+    kira_pe_info_t pe;
+    assert(kira_pe_parse_file(sym_file, &pe) == KIRA_PE_ERR_IO);
+
+    kira_reg_t reg;
+    kira_reg_init(&reg);
+    kira_reg_error_t rerr;
+    assert(kira_reg_parse_file(&reg, sym_file, &rerr) == KIRA_REG_ERR_IO);
+    assert(kira_reg_write_file(&reg, sym_file) == KIRA_REG_ERR_IO);
+    kira_reg_free(&reg);
+
+    kira_dxvk_cache_report_t crep;
+
+    kira_vulkan_icd_t icds[4];
+    assert(kira_gaming_scan_vulkan_icds(icd_dir, icds, 4U) == 0U);
+
+    (void)unlink(icd_sym);
+    (void)rmdir(icd_dir);
+    (void)unlink(sym_file);
+    (void)unlink(real_file);
+    (void)rmdir(dir);
+
+    /* DXVK cache: valid 24-byte header followed by chunk with overflowing data_size (0xFFFFFFFF) */
+    uint8_t dxvk_ovf[32];
+    memset(dxvk_ovf, 0, sizeof(dxvk_ovf));
+    memcpy(dxvk_ovf, "DXVK", 4U);
+    dxvk_ovf[4] = 8U; /* version = 8 */
+    dxvk_ovf[8] = 8U; /* header_size = 8 (total header 24) */
+    /* chunk sha1[0..19] = 0, data_size = 0xFFFFFFFF at offset 44 -> truncated at 32 bytes */
+    assert(kira_dxvk_cache_inspect(dxvk_ovf, sizeof(dxvk_ovf), false, &crep) != KIRA_DXVK_OK);
+
+    /* ShimDB: truncated SDB ("sdbf") blob must fail closed */
+    uint8_t sdb_trunc[16];
+    memset(sdb_trunc, 0, sizeof(sdb_trunc));
+    memcpy(sdb_trunc + 8U, "sdbf", 4U);
+    kira_shim_plan_t splan;
+    assert(kira_shimdb_lookup_blob(sdb_trunc, 11U, "game.exe", NULL, 8192U, 1U, &splan) == -1);
+    assert(kira_shimdb_lookup_blob(sdb_trunc, sizeof(sdb_trunc), "game.exe", NULL, 8192U, 1U, &splan) == -1);
+
+    /* Gaming launch plan: reject leading '-', '..' traversal, and control bytes in exe_path */
+    kira_gaming_env_t genv;
+    memset(&genv, 0, sizeof(genv));
+    genv.primary_gpu_index = -1;
+    genv.tools.has_wine = true;
+    snprintf(genv.tools.wine_path, sizeof(genv.tools.wine_path), "/usr/bin/wine");
+
+    kira_game_launch_req_t greq;
+    memset(&greq, 0, sizeof(greq));
+    kira_launch_plan_t gplan;
+
+    greq.exe_path = "-evil.exe";
+    assert(kira_gaming_build_launch_plan(&genv, &greq, &gplan) == KIRA_GAMING_ERR_INVALID_ARG);
+    greq.exe_path = "C:\\Games\\..\\evil.exe";
+    assert(kira_gaming_build_launch_plan(&genv, &greq, &gplan) == KIRA_GAMING_ERR_INVALID_ARG);
+    greq.exe_path = "C:\\Games\\evil\x01.exe";
+    assert(kira_gaming_build_launch_plan(&genv, &greq, &gplan) == KIRA_GAMING_ERR_INVALID_ARG);
+}
+
 int main(void) {
     test_pe_adversarial();
     test_vdf_adversarial();
@@ -538,6 +629,7 @@ int main(void) {
     test_shimdb_adversarial();
     test_dxvk_adversarial();
     test_steam_gaming_gamemode_adversarial();
+    test_symlink_and_overflow_adversarial();
 
     printf("test_adversarial_win32: ALL PASSED (deterministic + 7000 fuzz iterations)\n");
     return 0;

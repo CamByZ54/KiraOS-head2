@@ -134,6 +134,19 @@ static int test_abins_path_and_name_adversarial(void) {
     req.env_count = 0u;
     ASSERT_TRUE(kira_abins_validate_open_policy(&ctx, &req) == KIRA_ABINS_ERR_ENV_INJECT);
 
+    /* Symlink and non-regular st_mode must fail-closed; regular S_IFREG mode must pass */
+    req.envp = clean_env;
+    req.st_mode = 0120644u;
+    ASSERT_TRUE(kira_abins_validate_open_policy(&ctx, &req) == KIRA_ABINS_ERR_NOFOLLOW);
+    ASSERT_TRUE(kira_abins_score_open_anomaly_i8(&ctx, &req) >= 32);
+    req.st_mode = 0040755u;
+    ASSERT_TRUE(kira_abins_validate_open_policy(&ctx, &req) == KIRA_ABINS_ERR_MODE);
+    ASSERT_TRUE(kira_abins_score_open_anomaly_i8(&ctx, &req) >= 32);
+    req.st_mode = 0100644u;
+    ASSERT_TRUE(kira_abins_validate_open_policy(&ctx, &req) == KIRA_ABINS_OK);
+    ASSERT_TRUE(kira_abins_score_open_anomaly_i8(&ctx, &req) == 0);
+    req.st_mode = 00644u;
+
     /* Corrupted context flags must fail-closed */
     req.envp = clean_env;
     ctx.namespaces[KIRA_ABINS_NS_LINUX_ELF].flags = 0x8000u;
@@ -317,6 +330,8 @@ static int test_fb_malformed_and_fuzz(void) {
     /* Uninitialized or corrupted unwind context must fail-closed */
     memset(&ctx, 0, sizeof(ctx));
     memset(&step, 0, sizeof(step));
+    ASSERT_TRUE(kira_fb_unwind_ctx_set_shadow_stack(&ctx, 0x800000ULL, 0x810000ULL, 0x800100ULL) == KIRA_FB_ERR_INVALID);
+    ASSERT_TRUE(kira_fb_unwind_ctx_set_sehop(&ctx, 0x70FFF8ULL) == KIRA_FB_ERR_INVALID);
     ASSERT_TRUE(kira_fb_step_unwind_view(&view, &ctx, &step, &out_e) == KIRA_FB_ERR_INVALID);
     ASSERT_TRUE(kira_fb_score_unwind_anomaly_i8(&ctx, &step) >= 64);
 

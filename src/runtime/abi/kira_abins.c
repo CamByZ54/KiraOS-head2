@@ -736,8 +736,12 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
         return KIRA_ABINS_ERR_NOFOLLOW;
     }
 
-    /* 3. Reject group-writable or world-writable file modes */
-    if ((req->st_mode & 0022u) != 0u) {
+    /* 3. Reject symlinks, non-regular file types (when S_IFMT is set), and group/world-writable modes */
+    uint32_t st_fmt = req->st_mode & 0170000u;
+    if (st_fmt == 0120000u) {
+        return KIRA_ABINS_ERR_NOFOLLOW;
+    }
+    if ((st_fmt != 0u && st_fmt != 0100000u) || (req->st_mode & 0022u) != 0u) {
         return KIRA_ABINS_ERR_MODE;
     }
 
@@ -822,7 +826,8 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
     if ((req->open_flags & KIRA_ABINS_OPEN_O_NOFOLLOW) == 0u) {
         score += 32;
     }
-    if ((req->st_mode & 0022u) != 0u) {
+    uint32_t st_fmt = req->st_mode & 0170000u;
+    if ((st_fmt != 0u && st_fmt != 0100000u) || (req->st_mode & 0022u) != 0u) {
         score += 32;
     }
     if (!abins_path_is_confined(req->resolved_path)) {
@@ -1313,9 +1318,20 @@ typedef struct kira_l3_proof_rec {
 _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
                "kira_l3_proof_rec_t must be compact 48-byte proof record");
 
+/*
+ * Contract: kira_abins_fnv1a64
+ *   requires:   data is NULL (only when len == 0) or points to len readable bytes.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest; if data == NULL && len > 0,
+ *               returns initialized seed without dereferencing data.
+ *   terminates: always, in O(len) iterations.
+ *   effects:    pure; read-only scan.
+ */
 static uint64_t kira_abins_fnv1a64(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    if (p == NULL) {
+        return h;
+    }
     for (size_t i = 0u; i < len; i++) {
         h ^= (uint64_t)p[i];
         h *= 0x100000001b3ULL;
@@ -1325,10 +1341,10 @@ static uint64_t kira_abins_fnv1a64(uint64_t seed, const void *data, size_t len) 
 
 /*
  * Contract: kira_abins_l3_proof_emit
- *   requires:   ctx != NULL and valid, out_rec != NULL.
+ *   requires:   ctx != NULL and valid, out_rec != NULL and aligned.
  *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
  *               over namespace/library posture and chains proof_chain_digest,
- *               returning KIRA_ABINS_OK; returns KIRA_ABINS_ERR_INVAL on NULL.
+ *               returning KIRA_ABINS_OK; returns KIRA_ABINS_ERR_INVAL on invalid args.
  *   terminates: always (O(1)).
  *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
  */
@@ -1337,7 +1353,8 @@ static int kira_abins_l3_proof_emit(const kira_abins_ctx_t *ctx,
                                     int8_t anomaly_score_i8,
                                     uint64_t prev_chain_digest,
                                     kira_l3_proof_rec_t *out_rec) {
-    if (ctx == NULL || out_rec == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(out_rec, _Alignof(kira_l3_proof_rec_t))) {
         return KIRA_ABINS_ERR_INVAL;
     }
     memset(out_rec, 0, sizeof(*out_rec));
@@ -1366,18 +1383,20 @@ static int kira_abins_l3_proof_emit(const kira_abins_ctx_t *ctx,
 /*
  * Contract: kira_abins_l3_proof_verify
  *   requires:   true (NULL-safe).
- *   ensures:    returns true iff rec != NULL, magic/version/lane match,
- *               wx_enforced == 1, anomaly_score_i8 < 64, and recomputed
- *               proof_chain_digest matches rec->proof_chain_digest.
+ *   ensures:    returns true iff rec != NULL and aligned, magic/version/lane match,
+ *               sealed == 1, wx_enforced == 1, 0 <= anomaly_score_i8 < 64, and
+ *               recomputed proof_chain_digest matches rec->proof_chain_digest.
  *   terminates: always (O(1) constant-time).
  *   effects:    none (pure read-only verification).
  */
 static bool kira_abins_l3_proof_verify(const kira_l3_proof_rec_t *rec) {
-    if (rec == NULL ||
+    if (!abins_ptr_is_aligned(rec, _Alignof(kira_l3_proof_rec_t)) ||
         rec->magic != KIRA_ABINS_L3_PROOF_MAGIC ||
         rec->version != KIRA_ABINS_L3_PROOF_VERSION ||
         rec->lane_id != KIRA_ABINS_L3_LANE_ID ||
+        rec->sealed != 1u ||
         rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 < 0 ||
         rec->anomaly_score_i8 >= 64) {
         return false;
     }

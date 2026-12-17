@@ -659,10 +659,10 @@ int kira_cgroup_verify_rlimits(const kira_quota_spec_t *spec,
 
 /*
  * Contract: write_all_fd
- *   requires:   non-NULL pointers where required; counts/lengths within module limits.
- *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
- *   terminates: always (bounded by module capacity constants).
- *   effects:    updates caller-owned state or returns read-only query result.
+ *   requires:   fd >= 0 and (len == 0 || buf != NULL).
+ *   ensures:    returns 0 iff all len bytes are written (retrying EINTR); -1 on error (sets EIO on 0-byte write).
+ *   terminates: always (each non-EINTR write advances p or fails).
+ *   effects:    writes to fd.
  */
 static int write_all_fd(int fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
@@ -931,10 +931,10 @@ int kira_cgroup_format_summary(const kira_cgroup_info_t *info,
 
 /*
  * Contract: cmp_pid_t
- *   requires:   non-NULL pointers where required; counts/lengths within module limits.
- *   ensures:    enforces bounds and state invariants; returns deterministic status/value.
- *   terminates: always (bounded by module capacity constants).
- *   effects:    updates caller-owned state or returns read-only query result.
+ *   requires:   a != NULL && b != NULL pointing to valid pid_t values.
+ *   ensures:    returns -1, 0, or 1 for strict weak ordering of *(const pid_t *)a vs *(const pid_t *)b.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
  */
 static int cmp_pid_t(const void *a, const void *b) {
     pid_t pa = *(const pid_t *)a;
@@ -950,10 +950,10 @@ static int cmp_pid_t(const void *a, const void *b) {
 
 /*
  * Contract: monotonic_now_ms
- *   requires:   valid scalar arguments.
- *   ensures:    computes deterministic pure result without side effects.
- *   terminates: always (O(1) or bounded loop).
- *   effects:    none (pure).
+ *   requires:   true.
+ *   ensures:    returns CLOCK_MONOTONIC timestamp in milliseconds, or 0ULL on clock_gettime failure.
+ *   terminates: always (O(1)).
+ *   effects:    reads CLOCK_MONOTONIC.
  */
 static uint64_t monotonic_now_ms(void) {
     struct timespec ts;
@@ -1132,7 +1132,7 @@ int kira_cgroup_has_proc_locks(int cg_dirfd) {
 
     qsort(pids, pid_count, sizeof(pid_t), cmp_pid_t);
 
-    int lfd = open("/proc/locks", O_RDONLY | O_CLOEXEC);
+    int lfd = open("/proc/locks", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (lfd < 0) {
         free(pids);
         return -1;

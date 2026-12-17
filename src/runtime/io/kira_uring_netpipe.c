@@ -1218,7 +1218,16 @@ static int kira_unp_zcrx_ring_init(kira_unp_zcrx_ring_t *zcrx,
     if (!kira_huge_alloc_tier(area_bytes, KIRA_HUGE_TIER_2M, true, &zcrx->area_buf)) {
         return KIRA_UNP_ERR_INVAL;
     }
+    if (!kira_huge_truss_buf_valid(&zcrx->area_buf, area_bytes)) {
+        kira_huge_free(&zcrx->area_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
     if (!kira_huge_alloc_tier(rq_bytes, KIRA_HUGE_TIER_64K, true, &zcrx->rq_buf)) {
+        kira_huge_free(&zcrx->area_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&zcrx->rq_buf, rq_bytes)) {
+        kira_huge_free(&zcrx->rq_buf);
         kira_huge_free(&zcrx->area_buf);
         return KIRA_UNP_ERR_INVAL;
     }
@@ -1240,6 +1249,38 @@ static int kira_unp_zcrx_ring_init(kira_unp_zcrx_ring_t *zcrx,
 }
 
 /*
+ * Contract: kira_unp_zcrx_is_valid
+ *   requires:   true (zcrx may be NULL or malformed).
+ *   ensures:    returns true iff zcrx carries valid magic/version, power-of-two
+ *               ring_entries in [MIN_SLOTS, MAX_SLOTS], matching ring_mask,
+ *               and valid non-wrapping rq_buf and area_buf backing buffers.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_unp_zcrx_is_valid(const kira_unp_zcrx_ring_t *zcrx) {
+    if (zcrx == NULL ||
+        zcrx->magic != KIRA_UNP_ZCRX_MAGIC ||
+        zcrx->version != KIRA_UNP_ZCRX_VERSION) {
+        return false;
+    }
+    if (zcrx->ring_entries < KIRA_UNP_ZCRX_MIN_SLOTS ||
+        zcrx->ring_entries > KIRA_UNP_ZCRX_MAX_SLOTS ||
+        !kira_huge_truss_is_pow2(zcrx->ring_entries) ||
+        zcrx->ring_mask != (zcrx->ring_entries - 1u)) {
+        return false;
+    }
+    size_t rq_bytes = (size_t)zcrx->ring_entries * sizeof(kira_unp_zcrx_rqe_t);
+    if (!kira_huge_truss_buf_valid(&zcrx->rq_buf, rq_bytes) ||
+        !kira_huge_truss_buf_valid(&zcrx->area_buf, KIRA_MTHP_64K_SIZE)) {
+        return false;
+    }
+    if ((uint32_t)(zcrx->rq_tail - zcrx->rq_head) > zcrx->ring_entries) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_unp_zcrx_ring_destroy
  *   requires:   zcrx may be NULL or initialized via kira_unp_zcrx_ring_init.
  *   ensures:    releases rq_buf and area_buf via kira_huge_free and zeroes *zcrx.
@@ -1258,27 +1299,24 @@ static void kira_unp_zcrx_ring_destroy(kira_unp_zcrx_ring_t *zcrx) {
 /*
  * Contract: kira_unp_zcrx_refill_push
  *   requires:   zcrx != NULL and initialized; len > 0.
- *   ensures:    validates [area_off, area_off + len) within area_buf without
- *               overflow; if ring has space, enqueues RQE and increments
- *               refilled_count, returning KIRA_UNP_OK; returns KIRA_UNP_ERR_FULL
- *               (incrementing dropped_count) if ring is full, or KIRA_UNP_ERR_INVAL.
+ *   ensures:    validates zcrx descriptor and [area_off, area_off + len) within
+ *               area_buf without overflow; if ring has space, enqueues RQE and
+ *               increments refilled_count, returning KIRA_UNP_OK; returns
+ *               KIRA_UNP_ERR_FULL (incrementing dropped_count) if ring is full,
+ *               or KIRA_UNP_ERR_INVAL on invalid/corrupted descriptor or range.
  *   terminates: always (O(1)).
  *   effects:    mutates zcrx->rq_buf, rq_tail, and counters.
  */
 static int kira_unp_zcrx_refill_push(kira_unp_zcrx_ring_t *zcrx,
                                      uint64_t area_off,
                                      uint32_t len) {
-    if (zcrx == NULL ||
-        zcrx->magic != KIRA_UNP_ZCRX_MAGIC ||
-        zcrx->rq_buf.ptr == NULL ||
-        zcrx->area_buf.ptr == NULL ||
-        len == 0u) {
+    if (!kira_unp_zcrx_is_valid(zcrx) || len == 0u) {
         return KIRA_UNP_ERR_INVAL;
     }
     size_t area_cap = (zcrx->area_buf.mapped_len > 0u)
                           ? zcrx->area_buf.mapped_len
                           : KIRA_MTHP_64K_SIZE;
-    if (area_off > area_cap || (size_t)len > area_cap - (size_t)area_off) {
+    if (area_off > (uint64_t)area_cap || (size_t)len > area_cap - (size_t)area_off) {
         return KIRA_UNP_ERR_INVAL;
     }
     if ((uint32_t)(zcrx->rq_tail - zcrx->rq_head) >= zcrx->ring_entries) {
@@ -1299,17 +1337,17 @@ static int kira_unp_zcrx_refill_push(kira_unp_zcrx_ring_t *zcrx,
 /*
  * Contract: kira_unp_zcrx_refill_consume
  *   requires:   zcrx != NULL, out_off != NULL, out_len != NULL.
- *   ensures:    if rq_head != rq_tail, dequeues next RQE into *out_off and *out_len,
- *               advances rq_head, and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_DONE
- *               when empty or KIRA_UNP_ERR_INVAL on invalid args.
+ *   ensures:    if zcrx is valid and rq_head != rq_tail, dequeues next RQE into
+ *               *out_off and *out_len, advances rq_head, and returns KIRA_UNP_OK;
+ *               returns KIRA_UNP_ERR_DONE when empty or KIRA_UNP_ERR_INVAL on
+ *               invalid/corrupted descriptor or NULL args.
  *   terminates: always (O(1)).
  *   effects:    mutates zcrx->rq_head, *out_off, and *out_len.
  */
 static int kira_unp_zcrx_refill_consume(kira_unp_zcrx_ring_t *zcrx,
                                         uint64_t *out_off,
                                         uint32_t *out_len) {
-    if (zcrx == NULL || out_off == NULL || out_len == NULL ||
-        zcrx->magic != KIRA_UNP_ZCRX_MAGIC || zcrx->rq_buf.ptr == NULL) {
+    if (!kira_unp_zcrx_is_valid(zcrx) || out_off == NULL || out_len == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
     if (zcrx->rq_head == zcrx->rq_tail) {
@@ -1350,6 +1388,13 @@ typedef struct kira_l3_csq_arena {
 _Static_assert(sizeof(kira_l3_csq_arena_t) < 256u,
                "kira_l3_csq_arena_t descriptor must stay < 256 B");
 
+/*
+ * Contract: kira_l3_csq_arena_pack_sg
+ *   requires:   slot_gen in [1, 0x00FFFFFF], slot_idx < KIRA_L3_CSQ_ARENA_SLOTS.
+ *   ensures:    packs [63:40]=slot_gen | [39:24]=slot_idx | [23:0]=state.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static uint64_t kira_l3_csq_arena_pack_sg(uint32_t slot_gen,
                                           uint32_t slot_idx,
                                           uint32_t state) {
@@ -1358,12 +1403,43 @@ static uint64_t kira_l3_csq_arena_pack_sg(uint32_t slot_gen,
            ((uint64_t)(state & 0x00FFFFFFu));
 }
 
+/*
+ * Contract: kira_l3_csq_arena_pack_token
+ *   requires:   slot_gen in [1, 0x00FFFFFF], slot_idx < KIRA_L3_CSQ_ARENA_SLOTS,
+ *               agen != 0.
+ *   ensures:    returns non-zero generation-tagged 64-bit arena cancel token.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure function).
+ */
 static kira_l3_cancel_token_t kira_l3_csq_arena_pack_token(uint32_t slot_gen,
                                                            uint32_t slot_idx,
                                                            uint32_t agen) {
     return (((uint64_t)(slot_gen & 0x00FFFFFFu)) << KIRA_L3_CSQ_ARENA_GEN_SHIFT) |
            (((uint64_t)(slot_idx & KIRA_L3_CSQ_ARENA_SLOT_MASK)) << KIRA_L3_CSQ_ARENA_SLOT_SHIFT) |
            ((uint64_t)(agen & 0x00FFFFFFu));
+}
+
+/*
+ * Contract: kira_l3_csq_arena_is_valid
+ *   requires:   true (arena may be NULL or malformed).
+ *   ensures:    returns true iff arena carries KIRA_L3_CSQ_ARENA_MAGIC,
+ *               slot_count == KIRA_L3_CSQ_ARENA_SLOTS, matching slot_mask,
+ *               non-zero arena_gen, and valid 2 MiB slots_buf backing.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_l3_csq_arena_is_valid(const kira_l3_csq_arena_t *arena) {
+    if (arena == NULL ||
+        arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slot_count != KIRA_L3_CSQ_ARENA_SLOTS ||
+        arena->slot_mask != KIRA_L3_CSQ_ARENA_SLOT_MASK) {
+        return false;
+    }
+    if (atomic_load_explicit(&arena->arena_gen, memory_order_acquire) == 0u) {
+        return false;
+    }
+    size_t req_bytes = (size_t)KIRA_L3_CSQ_ARENA_SLOTS * sizeof(kira_l3_csq_slot_t);
+    return kira_huge_truss_buf_valid(&arena->slots_buf, req_bytes);
 }
 
 /*
@@ -1442,9 +1518,7 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
                                     uint32_t len,
                                     uint32_t sqe_flags,
                                     kira_l3_cancel_token_t *out_token) {
-    if (arena == NULL || out_token == NULL ||
-        arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL) {
+    if (!kira_l3_csq_arena_is_valid(arena) || out_token == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
     *out_token = 0ULL;
@@ -1512,8 +1586,7 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
  */
 static int kira_l3_csq_arena_acquire(kira_l3_csq_arena_t *arena,
                                      kira_l3_cancel_token_t token) {
-    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL || token == 0ULL) {
+    if (!kira_l3_csq_arena_is_valid(arena) || token == 0ULL) {
         return KIRA_UNP_ERR_INVAL;
     }
     uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
@@ -1560,8 +1633,7 @@ static int kira_l3_csq_arena_acquire(kira_l3_csq_arena_t *arena,
 static int kira_l3_csq_arena_complete(kira_l3_csq_arena_t *arena,
                                       kira_l3_cancel_token_t token,
                                       int32_t result) {
-    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL || token == 0ULL) {
+    if (!kira_l3_csq_arena_is_valid(arena) || token == 0ULL) {
         return KIRA_UNP_ERR_INVAL;
     }
     uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
@@ -1610,8 +1682,7 @@ static int kira_l3_csq_arena_complete(kira_l3_csq_arena_t *arena,
  */
 static int kira_l3_csq_arena_cancel(kira_l3_csq_arena_t *arena,
                                     kira_l3_cancel_token_t token) {
-    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL || token == 0ULL) {
+    if (!kira_l3_csq_arena_is_valid(arena) || token == 0ULL) {
         return KIRA_UNP_ERR_INVAL;
     }
     uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
@@ -1659,8 +1730,7 @@ static int kira_l3_csq_arena_cancel(kira_l3_csq_arena_t *arena,
  *   effects:    mutates removing, active slots, inflight, and canceled_total.
  */
 static size_t kira_l3_csq_arena_cancel_all(kira_l3_csq_arena_t *arena) {
-    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL) {
+    if (!kira_l3_csq_arena_is_valid(arena)) {
         return 0u;
     }
     atomic_store_explicit(&arena->removing, true, memory_order_release);
@@ -1673,6 +1743,9 @@ static size_t kira_l3_csq_arena_cancel_all(kira_l3_csq_arena_t *arena) {
         if (cur_st == KIRA_L3_REQ_QUEUED || cur_st == KIRA_L3_REQ_DISPATCHED) {
             uint32_t sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
                                        KIRA_L3_CSQ_ARENA_GEN_MASK);
+            if (sgen == 0u) {
+                continue;
+            }
             uint64_t next_sg = kira_l3_csq_arena_pack_sg(sgen, i, KIRA_L3_REQ_CANCELED);
             if (atomic_compare_exchange_strong_explicit(
                     &slot->state_gen, &cur_sg, next_sg,
@@ -1696,8 +1769,7 @@ static size_t kira_l3_csq_arena_cancel_all(kira_l3_csq_arena_t *arena) {
  */
 static kira_l3_req_state_t kira_l3_csq_arena_state(const kira_l3_csq_arena_t *arena,
                                                    kira_l3_cancel_token_t token) {
-    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
-        arena->slots_buf.ptr == NULL || token == 0ULL) {
+    if (!kira_l3_csq_arena_is_valid(arena) || token == 0ULL) {
         return KIRA_L3_REQ_EMPTY;
     }
     uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
@@ -1752,6 +1824,14 @@ typedef struct kira_l3_proof_rec {
 _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
                "kira_l3_proof_rec_t must be compact 48-byte proof record");
 
+/*
+ * Contract: kira_unp_fnv1a64_bytes
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over [data, data + len)
+ *               seeded from seed (or FNV offset basis when seed == 0).
+ *   terminates: always, in len iterations.
+ *   effects:    none (pure read-only hash).
+ */
 static uint64_t kira_unp_fnv1a64_bytes(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
@@ -1764,10 +1844,10 @@ static uint64_t kira_unp_fnv1a64_bytes(uint64_t seed, const void *data, size_t l
 
 /*
  * Contract: kira_l3_proof_rec_emit
- *   requires:   unp != NULL, ring != NULL, out_rec != NULL.
+ *   requires:   kira_unp_valid_ctx(unp), kira_l3_ring_is_valid(ring), out_rec != NULL.
  *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
- *               and chained proof_chain_digest over netpipe/ring/zcrx/CSQ state,
- *               and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL on NULL.
+ *               and chained proof_chain_digest over validated netpipe/ring/zcrx/CSQ
+ *               state, and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL on invalid args.
  *   terminates: always (O(1)).
  *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
  */
@@ -1778,8 +1858,7 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
                                   int8_t anomaly_score_i8,
                                   uint64_t prev_chain_digest,
                                   kira_l3_proof_rec_t *out_rec) {
-    if (unp == NULL || ring == NULL || out_rec == NULL ||
-        unp->magic != KIRA_UNP_MAGIC || ring->magic != KIRA_L3_RING_MAGIC) {
+    if (!kira_unp_valid_ctx(unp) || !kira_l3_ring_is_valid(ring) || out_rec == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
 
@@ -1787,7 +1866,7 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
     out_rec->magic = KIRA_L3_PROOF_MAGIC;
     out_rec->version = KIRA_L3_PROOF_VERSION;
     out_rec->lane_id = KIRA_L3_LANE_UNP;
-    out_rec->op_count = (zcrx != NULL)
+    out_rec->op_count = kira_unp_zcrx_is_valid(zcrx)
                             ? (uint32_t)atomic_load_explicit(&zcrx->refilled_count,
                                                              memory_order_relaxed)
                             : 0u;
@@ -1801,11 +1880,11 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
     uint64_t sdig = 0xcbf29ce484222325ULL;
     sdig = kira_unp_fnv1a64_bytes(sdig, &unp->backend, sizeof(unp->backend));
     sdig = kira_unp_fnv1a64_bytes(sdig, &ring->cap_bytes, sizeof(ring->cap_bytes));
-    if (zcrx != NULL && zcrx->magic == KIRA_UNP_ZCRX_MAGIC) {
+    if (kira_unp_zcrx_is_valid(zcrx)) {
         sdig = kira_unp_fnv1a64_bytes(sdig, &zcrx->ring_entries, sizeof(zcrx->ring_entries));
         sdig = kira_unp_fnv1a64_bytes(sdig, &zcrx->fallback_active, sizeof(zcrx->fallback_active));
     }
-    if (arena != NULL && arena->magic == KIRA_L3_CSQ_ARENA_MAGIC) {
+    if (kira_l3_csq_arena_is_valid(arena)) {
         uint32_t inf = atomic_load_explicit(&arena->inflight, memory_order_acquire);
         sdig = kira_unp_fnv1a64_bytes(sdig, &arena->slot_count, sizeof(arena->slot_count));
         sdig = kira_unp_fnv1a64_bytes(sdig, &inf, sizeof(inf));
@@ -1821,7 +1900,7 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
  * Contract: kira_l3_proof_rec_verify
  *   requires:   true (NULL-safe).
  *   ensures:    returns true iff rec != NULL, magic/version/lane match,
- *               wx_enforced == 1, anomaly_score_i8 < KIRA_L3_Q7_ANOMALY_BLOCK,
+ *               wx_enforced == 1, 0 <= anomaly_score_i8 < KIRA_L3_Q7_ANOMALY_BLOCK,
  *               and recomputed proof_chain_digest matches rec->proof_chain_digest.
  *   terminates: always (O(1) constant-time byte pass).
  *   effects:    none (pure read-only verification).
@@ -1832,6 +1911,7 @@ static bool kira_l3_proof_rec_verify(const kira_l3_proof_rec_t *rec) {
         rec->version != KIRA_L3_PROOF_VERSION ||
         rec->lane_id != KIRA_L3_LANE_UNP ||
         rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 < 0 ||
         rec->anomaly_score_i8 >= KIRA_L3_Q7_ANOMALY_BLOCK) {
         return false;
     }
@@ -2241,6 +2321,41 @@ int kira_unp_selftest(void) {
         kira_l3_ring_destroy(&ring);
         return -49;
     }
+
+    /* Negative anomaly_score_i8 must fail-closed even with valid digest */
+    kira_l3_proof_rec_t neg_rec;
+    if (kira_l3_proof_rec_emit(&ctx, &ring, &zcrx, &arena, -1, 0ULL, &neg_rec) != KIRA_UNP_OK ||
+        kira_l3_proof_rec_verify(&neg_rec)) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -52;
+    }
+
+    /* Malformed zcrx/arena descriptors must fail-closed */
+    uint32_t saved_zmask = zcrx.ring_mask;
+    zcrx.ring_mask = 0xFFFFFFFFu;
+    if (kira_unp_zcrx_refill_push(&zcrx, 0ULL, 4096u) != KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_consume(&zcrx, &rqe_off, &rqe_len) != KIRA_UNP_ERR_INVAL) {
+        zcrx.ring_mask = saved_zmask;
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -53;
+    }
+    zcrx.ring_mask = saved_zmask;
+
+    uint32_t saved_amask = arena.slot_mask;
+    arena.slot_mask = 0u;
+    if (kira_l3_csq_arena_insert(&arena, 0xCCCCULL, 4096u, 0u, &atok1) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_csq_arena_state(&arena, atok2) != KIRA_L3_REQ_EMPTY) {
+        arena.slot_mask = saved_amask;
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -54;
+    }
+    arena.slot_mask = saved_amask;
 
     if (kira_l3_csq_arena_cancel_all(&arena) != 0u) {
         kira_l3_csq_arena_destroy(&arena);

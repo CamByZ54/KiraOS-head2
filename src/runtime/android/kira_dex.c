@@ -139,6 +139,13 @@ static int validate_section_tables(const kira_dex_info_t *out) {
     return KIRA_DEX_OK;
 }
 
+/*
+ * Contract: kira_dex_adler32
+ *   requires:   buf != NULL when len > 0.
+ *   ensures:    returns standard Adler-32 checksum over buf[0..len-1], or 1 if empty/NULL.
+ *   terminates: O(len), chunked by KIRA_DEX_ADLER_NMAX (5552).
+ *   effects:    none (pure).
+ */
 uint32_t kira_dex_adler32(const uint8_t *buf, size_t len) {
     uint32_t a = 1U;
     uint32_t b = 0U;
@@ -176,6 +183,13 @@ uint32_t kira_dex_adler32(const uint8_t *buf, size_t len) {
     return (b << 16) | a;
 }
 
+/*
+ * Contract: kira_dex_detect
+ *   requires:   none (returns false if buf == NULL or len < KIRA_DEX_MAGIC_SIZE).
+ *   ensures:    returns true iff buf[0..7] is a valid supported DEX magic/version.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_dex_detect(const uint8_t *buf, size_t len) {
     if (buf == NULL) {
         return false;
@@ -447,6 +461,13 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
     return rc;
 }
 
+/*
+ * Contract: kira_dex_min_api_level
+ *   requires:   none.
+ *   ensures:    returns minimum Android API level for supported DEX version, or 0 if unknown.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 uint32_t kira_dex_min_api_level(uint32_t version) {
     switch (version) {
         case 35U: return 1U;
@@ -459,6 +480,13 @@ uint32_t kira_dex_min_api_level(uint32_t version) {
     }
 }
 
+/*
+ * Contract: kira_dex_format_signature
+ *   requires:   sig != NULL, buf != NULL, buf_size >= KIRA_DEX_SHA1_SIZE * 2 + 1.
+ *   ensures:    writes 40-char lowercase hex SHA-1 string + NUL to buf on KIRA_DEX_OK.
+ *   terminates: bounded by KIRA_DEX_SHA1_SIZE (20).
+ *   effects:    writes buf[0..40].
+ */
 int kira_dex_format_signature(const uint8_t sig[KIRA_DEX_SHA1_SIZE],
                               char *buf,
                               size_t buf_size) {
@@ -476,6 +504,13 @@ int kira_dex_format_signature(const uint8_t sig[KIRA_DEX_SHA1_SIZE],
     return KIRA_DEX_OK;
 }
 
+/*
+ * Contract: kira_dex_format_summary
+ *   requires:   info != NULL, buf != NULL, buf_size > 0.
+ *   ensures:    writes NUL-terminated DEX summary string into buf without truncation.
+ *   terminates: O(1).
+ *   effects:    writes buf[0..buf_size-1].
+ */
 int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_size) {
     if (info == NULL || buf == NULL || buf_size == 0U) {
         return KIRA_DEX_ERR_ARGS;
@@ -504,6 +539,13 @@ int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_s
     return KIRA_DEX_OK;
 }
 
+/*
+ * Contract: kira_dex_strerror
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated diagnostic string for any err code.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_dex_strerror(int err) {
     switch (err) {
         case KIRA_DEX_OK:                  return "ok";

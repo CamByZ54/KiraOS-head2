@@ -94,6 +94,14 @@ static int hex_val(char c) {
     return -1;
 }
 
+/*
+ * Contract: url_decode_n
+ *   requires:   dst != NULL, dst_size > 0; src != NULL when src_len > 0.
+ *   ensures:    percent-decodes src[0..src_len-1] into dst, rejecting truncated %XX,
+ *               non-hex escapes, %00 NUL smuggling, and dst overflow.
+ *   terminates: O(src_len).
+ *   effects:    writes dst[0..dst_size-1].
+ */
 static kira_intent_err_t url_decode_n(
     const char *src,
     size_t src_len,
@@ -177,6 +185,13 @@ static kira_intent_err_t append_encoded(char *buf, size_t buf_size, size_t *pos,
     return append_encoded_component(buf, buf_size, pos, s, "/:");
 }
 
+/*
+ * Contract: parse_int64_n
+ *   requires:   s != NULL, 0 < len < 64, out_val != NULL.
+ *   ensures:    parses base-10 int64 without leading whitespace or trailing garbage.
+ *   terminates: O(len).
+ *   effects:    writes *out_val on KIRA_INTENT_OK.
+ */
 static kira_intent_err_t parse_int64_n(const char *s, size_t len, int64_t *out_val) {
     if (!s || len == 0 || len >= 64U || !out_val) {
         return KIRA_INTENT_ERR_SYNTAX;
@@ -200,6 +215,13 @@ static kira_intent_err_t parse_int64_n(const char *s, size_t len, int64_t *out_v
     return KIRA_INTENT_OK;
 }
 
+/*
+ * Contract: parse_uint32_n
+ *   requires:   s != NULL, 0 < len < 64, out_val != NULL.
+ *   ensures:    parses unsigned uint32 (rejecting '-' and leading space) <= UINT32_MAX.
+ *   terminates: O(len).
+ *   effects:    writes *out_val on KIRA_INTENT_OK.
+ */
 static kira_intent_err_t parse_uint32_n(const char *s, size_t len, uint32_t *out_val) {
     if (!s || len == 0 || len >= 64U || !out_val) {
         return KIRA_INTENT_ERR_SYNTAX;
@@ -222,6 +244,13 @@ static kira_intent_err_t parse_uint32_n(const char *s, size_t len, uint32_t *out
     return KIRA_INTENT_OK;
 }
 
+/*
+ * Contract: parse_bool_n
+ *   requires:   s != NULL, len > 0, out_val != NULL.
+ *   ensures:    parses case-insensitive "true"/"1" or "false"/"0".
+ *   terminates: O(len).
+ *   effects:    writes *out_val on KIRA_INTENT_OK.
+ */
 static kira_intent_err_t parse_bool_n(const char *s, size_t len, bool *out_val) {
     if (!s || len == 0 || !out_val) {
         return KIRA_INTENT_ERR_SYNTAX;
@@ -478,6 +507,13 @@ kira_intent_err_t kira_intent_get_bool_extra(
  * Android `intent:` URI Parser & Formatter
  * -------------------------------------------------------------------------- */
 
+/*
+ * Contract: parse_authority
+ *   requires:   out_intent != NULL; auth != NULL when auth_len > 0.
+ *   ensures:    parses optional IPv6/hostname and port in [0, 65535] without NUL smuggling.
+ *   terminates: O(auth_len).
+ *   effects:    writes out_intent->host and out_intent->port.
+ */
 static kira_intent_err_t parse_authority(
     const char *auth,
     size_t auth_len,
@@ -768,6 +804,10 @@ kira_intent_err_t kira_intent_format_uri(
     char *out_buf,
     size_t buf_size) {
     if (!intent || !out_buf || buf_size == 0) {
+        return KIRA_INTENT_ERR_INVAL;
+    }
+    if (intent->category_count > KIRA_INTENT_MAX_CATEGORIES ||
+        intent->extra_count > KIRA_INTENT_MAX_EXTRAS) {
         return KIRA_INTENT_ERR_INVAL;
     }
 
@@ -1183,12 +1223,22 @@ static uint32_t host_match_score(const char *filter_host, const char *intent_hos
     return 0U;
 }
 
+/*
+ * Contract: match_single_filter
+ *   requires:   filter != NULL, intent != NULL, out_specificity != NULL, out_explicit_pkg != NULL.
+ *   ensures:    bounds filter/intent array counts and returns true iff filter matches intent.
+ *   terminates: O(filter->action_count + intent->category_count * filter->category_count).
+ *   effects:    writes *out_specificity and *out_explicit_pkg on true.
+ */
 static bool match_single_filter(
     const kira_intent_filter_t *filter,
     const kira_intent_t *intent,
     uint32_t *out_specificity,
     bool *out_explicit_pkg) {
-    if (!filter->enabled) {
+    if (!filter->enabled ||
+        filter->action_count > KIRA_INTENT_FILTER_MAX_ACTIONS ||
+        filter->category_count > KIRA_INTENT_FILTER_MAX_CATS ||
+        intent->category_count > KIRA_INTENT_MAX_CATEGORIES) {
         return false;
     }
 

@@ -15,6 +15,15 @@ typedef struct {
 /* Digest validation & safe blob relative path                               */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Check whether c is a lowercase ASCII hexadecimal digit ('0'-'9' or 'a'-'f').
+ *
+ * Contract:
+ *   requires:   Any char value c.
+ *   ensures:    Returns 1 iff c is in ['0'..'9'] or ['a'..'f'], else 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static int kira_oci_is_lower_hex(char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
 }
@@ -140,12 +149,30 @@ int kira_oci_blob_relpath(const char *digest, char *out_buf, size_t out_cap) {
 /* Minimal strict RFC 8259 JSON cursor                                       */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Advance JSON cursor past RFC 8259 whitespace characters.
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL (NUL-terminated).
+ *   ensures:    j->p points to the first non-whitespace byte or '\0'.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p only.
+ */
 static void json_skip_ws(kira_oci_json_t *j) {
     while (*j->p == ' ' || *j->p == '\t' || *j->p == '\r' || *j->p == '\n') {
         j->p++;
     }
 }
 
+/*
+ * Decode a single ASCII hexadecimal digit into [0, 15], or -1 if invalid.
+ *
+ * Contract:
+ *   requires:   Any char value c.
+ *   ensures:    Returns 0..15 for [0-9a-fA-F], else -1.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static int json_hex_nibble(char c) {
     if (c >= '0' && c <= '9') {
         return c - '0';
@@ -356,6 +383,15 @@ static int json_parse_uint64(kira_oci_json_t *j, uint64_t *out) {
 
 static int json_skip_value(kira_oci_json_t *j);
 
+/*
+ * Skip a valid RFC 8259 JSON number token, advancing j->p.
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL.
+ *   ensures:    Returns KIRA_OCI_OK iff valid JSON number syntax; advances j->p past it.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p only.
+ */
 static int json_skip_number(kira_oci_json_t *j) {
     if (*j->p == '-') {
         j->p++;
@@ -398,6 +434,15 @@ static int json_skip_number(kira_oci_json_t *j) {
     return KIRA_OCI_OK;
 }
 
+/*
+ * Skip an arbitrary JSON object while enforcing KIRA_OCI_MAX_JSON_DEPTH.
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL && *j->p == '{'.
+ *   ensures:    Returns KIRA_OCI_OK iff syntactically valid object within depth limit.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and temporarily adjusts j->depth.
+ */
 static int json_skip_object(kira_oci_json_t *j) {
     int rc;
 
@@ -443,6 +488,15 @@ static int json_skip_object(kira_oci_json_t *j) {
     }
 }
 
+/*
+ * Skip an arbitrary JSON array while enforcing KIRA_OCI_MAX_JSON_DEPTH.
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL && *j->p == '['.
+ *   ensures:    Returns KIRA_OCI_OK iff syntactically valid array within depth limit.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and temporarily adjusts j->depth.
+ */
 static int json_skip_array(kira_oci_json_t *j) {
     int rc;
 
@@ -476,6 +530,15 @@ static int json_skip_array(kira_oci_json_t *j) {
     }
 }
 
+/*
+ * Skip any RFC 8259 JSON value (string, object, array, literal, or number).
+ *
+ * Contract:
+ *   requires:   j != NULL && j->p != NULL.
+ *   ensures:    Returns KIRA_OCI_OK iff a valid JSON value is consumed within depth limit.
+ *   terminates: Always terminates in O(strlen(j->p)).
+ *   effects:    Advances j->p and temporarily adjusts j->depth.
+ */
 static int json_skip_value(kira_oci_json_t *j) {
     json_skip_ws(j);
     switch (*j->p) {
@@ -515,6 +578,15 @@ static int json_skip_value(kira_oci_json_t *j) {
 /* OCI object parsers                                                        */
 /* ------------------------------------------------------------------------- */
 
+/*
+ * Check whether str contains ASCII control characters (< 0x20 or 0x7F).
+ *
+ * Contract:
+ *   requires:   str == NULL || str is NUL-terminated.
+ *   ensures:    Returns 1 iff str != NULL and contains any control byte; else 0.
+ *   terminates: Always terminates in O(strlen(str)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static int has_ctrl_chars(const char *str) {
     if (str == NULL) {
         return 0;
@@ -528,6 +600,16 @@ static int has_ctrl_chars(const char *str) {
     return 0;
 }
 
+/*
+ * Validate an OCI org.opencontainers.image.ref.name against path traversal.
+ *
+ * Contract:
+ *   requires:   ref == NULL || ref is NUL-terminated.
+ *   ensures:    Returns 1 iff ref != NULL, non-absolute, free of control chars,
+ *               backslashes, and ".." traversal sequences.
+ *   terminates: Always terminates in O(strlen(ref)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static int validate_ref_name(const char *ref) {
     if (ref == NULL || ref[0] == '/' || has_ctrl_chars(ref)) {
         return 0;

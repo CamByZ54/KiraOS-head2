@@ -1311,11 +1311,8 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
     if (!apk_path || apk_path[0] == '\0') {
         return KIRA_WAYDROID_ERR_INVALID_ARG;
     }
-    for (const char *p = apk_path; *p != '\0'; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20U || c == 0x7FU) {
-            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
-        }
+    if (!wd_is_safe_local_path(apk_path)) {
+        return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
     }
 
     do {

@@ -156,7 +156,7 @@ static bool fill_os_random(uint8_t *dst, size_t len) {
     }
     return true;
 #elif defined(__unix__) || defined(__APPLE__)
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return false;
     }

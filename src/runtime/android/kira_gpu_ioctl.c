@@ -121,6 +121,13 @@ static bool is_deprecated_or_debug_nr(uint8_t type, uint8_t nr) {
     return false;
 }
 
+/*
+ * Contract: kira_gpu_policy_default
+ *   requires:   pol may be NULL (no-op); otherwise writable.
+ *   ensures:    populates *pol with fail-closed unprivileged defaults for node.
+ *   terminates: O(1).
+ *   effects:    writes *pol.
+ */
 void kira_gpu_policy_default(kira_gpu_policy_t *pol, kira_gpu_node_t node) {
     if (!pol) return;
     pol->node_type         = node;
@@ -129,6 +136,14 @@ void kira_gpu_policy_default(kira_gpu_policy_t *pol, kira_gpu_node_t node) {
     pol->max_payload_bytes = KIRA_GPU_DEFAULT_MAX_PAYLOAD;
 }
 
+/*
+ * Contract: kira_gpu_filter_init
+ *   requires:   f != NULL; pol may be NULL (defaults to DRM render node).
+ *   ensures:    validates node_type and max_payload_bytes <= KIRA_IOC_SIZEMASK,
+ *               zeros *f, and stores active policy.
+ *   terminates: O(1).
+ *   effects:    writes *f.
+ */
 int kira_gpu_filter_init(kira_gpu_filter_t *f, const kira_gpu_policy_t *pol) {
     kira_gpu_policy_t local;
     if (!f) return KIRA_GPU_DENY_ARG;
@@ -153,6 +168,13 @@ int kira_gpu_filter_init(kira_gpu_filter_t *f, const kira_gpu_policy_t *pol) {
     return KIRA_GPU_ALLOW;
 }
 
+/*
+ * Contract: kira_gpu_ioctl_decode
+ *   requires:   out != NULL.
+ *   ensures:    extracts dir, type, nr, and size bitfields from _IOC command word.
+ *   terminates: O(1).
+ *   effects:    writes *out.
+ */
 int kira_gpu_ioctl_decode(uint32_t cmd, kira_gpu_ioc_decoded_t *out) {
     if (!out) return KIRA_GPU_DENY_ARG;
     out->dir  = (uint8_t)KIRA_IOC_DIR(cmd);
@@ -162,6 +184,14 @@ int kira_gpu_ioctl_decode(uint32_t cmd, kira_gpu_ioc_decoded_t *out) {
     return KIRA_GPU_ALLOW;
 }
 
+/*
+ * Contract: kira_gpu_ioctl_check
+ *   requires:   f != NULL.
+ *   ensures:    enforces dir/size invariants, max_payload_bytes, user pointer wrap
+ *               bounds, node-type magic, and ROM allowlist fail-closed.
+ *   terminates: O(ARRAY_SIZE(k_gpu_rules)).
+ *   effects:    increments saturating allow/deny counters in *f.
+ */
 kira_gpu_verdict_t kira_gpu_ioctl_check(kira_gpu_filter_t *f,
                                         uint32_t cmd,
                                         uint64_t arg_ptr) {

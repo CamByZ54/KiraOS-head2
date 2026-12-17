@@ -1191,6 +1191,15 @@ typedef struct kira_l3_proof_rec {
 _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
                "kira_l3_proof_rec_t must be compact 48-byte proof record");
 
+/*
+ * Compute 64-bit FNV-1a digest over data[0..len-1] starting from seed.
+ *
+ * Contract:
+ *   requires:   data == NULL || data[0..len-1] is readable.
+ *   ensures:    Returns deterministic 64-bit FNV-1a hash (seed if data == NULL).
+ *   terminates: Always terminates in O(len) time.
+ *   effects:    Pure read-only computation; no side effects.
+ */
 static uint64_t kira_pvm_fnv1a64(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;

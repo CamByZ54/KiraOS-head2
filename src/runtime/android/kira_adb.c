@@ -58,11 +58,12 @@ static bool is_shell_metachar(unsigned char c, bool allow_semicolon) {
 }
 
 /*
- * Validate an ADB control string (CNXN identity or OPEN destination):
- *   - Rejects NULL or empty strings (KIRA_ADB_ERR_ARGS)
- *   - Rejects ASCII control characters (< 0x20, including \r/\n, and 0x7F)
- *   - Rejects unsafe shell metacharacters (KIRA_ADB_ERR_ARGS)
- *   - Enforces max_len bound (KIRA_ADB_ERR_PAYLOAD_TOO_LARGE)
+ * Contract: validate_adb_string
+ *   requires:   s != NULL, max_len > 0.
+ *   ensures:    rejects empty strings, control chars (<0x20, 0x7F), shell metachars,
+ *               and strings exceeding max_len; writes *out_len on KIRA_ADB_OK.
+ *   terminates: O(min(strlen(s), max_len)).
+ *   effects:    writes *out_len if non-NULL.
  */
 static int validate_adb_string(const char *s,
                                size_t max_len,
@@ -151,6 +152,13 @@ uint32_t kira_adb_checksum(const uint8_t *data, size_t len) {
     return sum;
 }
 
+/*
+ * Contract: kira_adb_header_init
+ *   requires:   hdr != NULL; payload != NULL when payload_len > 0.
+ *   ensures:    validates command and payload_len <= KIRA_ADB_MAXDATA_MAX without overflow.
+ *   terminates: O(payload_len).
+ *   effects:    writes *hdr on KIRA_ADB_OK.
+ */
 int kira_adb_header_init(kira_adb_header_t *hdr,
                          uint32_t command,
                          uint32_t arg0,
@@ -183,6 +191,14 @@ int kira_adb_header_init(kira_adb_header_t *hdr,
     return KIRA_ADB_OK;
 }
 
+/*
+ * Contract: kira_adb_header_validate
+ *   requires:   hdr != NULL.
+ *   ensures:    returns KIRA_ADB_OK iff command, magic (command ^ 0xFFFFFFFF), and
+ *               data_length <= KIRA_ADB_MAXDATA_MAX are valid.
+ *   terminates: O(1).
+ *   effects:    none (read-only).
+ */
 int kira_adb_header_validate(const kira_adb_header_t *hdr) {
     if (hdr == NULL) {
         return KIRA_ADB_ERR_ARGS;
@@ -199,6 +215,13 @@ int kira_adb_header_validate(const kira_adb_header_t *hdr) {
     return KIRA_ADB_OK;
 }
 
+/*
+ * Contract: kira_adb_verify_payload
+ *   requires:   hdr != NULL; payload != NULL when payload_len > 0.
+ *   ensures:    verifies payload_len == hdr->data_length <= KIRA_ADB_MAXDATA_MAX and checksum.
+ *   terminates: O(payload_len).
+ *   effects:    none (read-only).
+ */
 int kira_adb_verify_payload(const kira_adb_header_t *hdr,
                             const uint8_t *payload,
                             size_t payload_len) {
@@ -225,6 +248,13 @@ int kira_adb_verify_payload(const kira_adb_header_t *hdr,
  * Header & Frame Codec
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_adb_encode_header
+ *   requires:   hdr != NULL, out_buf != NULL (at least KIRA_ADB_HEADER_SIZE bytes).
+ *   ensures:    validates *hdr and serializes 24-byte little-endian header into out_buf.
+ *   terminates: O(1).
+ *   effects:    writes out_buf[0..23].
+ */
 int kira_adb_encode_header(const kira_adb_header_t *hdr,
                            uint8_t out_buf[KIRA_ADB_HEADER_SIZE]) {
     if (hdr == NULL || out_buf == NULL) {
@@ -244,6 +274,13 @@ int kira_adb_encode_header(const kira_adb_header_t *hdr,
     return KIRA_ADB_OK;
 }
 
+/*
+ * Contract: kira_adb_decode_header
+ *   requires:   in_buf != NULL, out_hdr != NULL.
+ *   ensures:    rejects truncated (< KIRA_ADB_HEADER_SIZE) or invalid headers fail-closed.
+ *   terminates: O(1).
+ *   effects:    writes *out_hdr on KIRA_ADB_OK.
+ */
 int kira_adb_decode_header(const uint8_t *in_buf,
                            size_t in_len,
                            kira_adb_header_t *out_hdr) {
@@ -271,6 +308,13 @@ int kira_adb_decode_header(const uint8_t *in_buf,
     return KIRA_ADB_OK;
 }
 
+/*
+ * Contract: kira_adb_encode_frame
+ *   requires:   out_buf != NULL; payload != NULL when payload_len > 0.
+ *   ensures:    checks integer overflow, KIRA_ADB_MAXDATA_MAX, and out_cap before writing.
+ *   terminates: O(payload_len).
+ *   effects:    writes out_buf[0..total_len-1] and *out_written if non-NULL.
+ */
 int kira_adb_encode_frame(uint32_t command,
                           uint32_t arg0,
                           uint32_t arg1,
@@ -319,6 +363,14 @@ int kira_adb_encode_frame(uint32_t command,
     return KIRA_ADB_OK;
 }
 
+/*
+ * Contract: kira_adb_decode_frame
+ *   requires:   in_buf != NULL, out_msg != NULL.
+ *   ensures:    decodes header, enforces effective_max and in_len bounds without overflow,
+ *               verifies payload checksum, and populates *out_msg.
+ *   terminates: O(hdr.data_length).
+ *   effects:    writes *out_msg and *out_consumed if non-NULL.
+ */
 int kira_adb_decode_frame(const uint8_t *in_buf,
                           size_t in_len,
                           size_t max_payload,
@@ -505,6 +557,14 @@ void kira_adb_stream_reset(kira_adb_stream_decoder_t *dec) {
     memset(&dec->cur_hdr, 0, sizeof(dec->cur_hdr));
 }
 
+/*
+ * Contract: kira_adb_stream_feed
+ *   requires:   dec != NULL, out_msg != NULL; data != NULL when len > 0.
+ *   ensures:    incrementally parses at most one ADB frame, rejecting invalid states,
+ *               oversized payloads, or bad checksums fail-closed with reset.
+ *   terminates: O(len), strictly advancing offset or exiting on every iteration.
+ *   effects:    updates *dec, *out_msg, and *consumed if non-NULL.
+ */
 int kira_adb_stream_feed(kira_adb_stream_decoder_t *dec,
                          const uint8_t *data,
                          size_t len,
@@ -521,7 +581,9 @@ int kira_adb_stream_feed(kira_adb_stream_decoder_t *dec,
     if (consumed != NULL) {
         *consumed = 0U;
     }
-    if (dec->hdr_pos > KIRA_ADB_HEADER_SIZE) {
+    if ((dec->state != KIRA_ADB_STREAM_HEADER &&
+         dec->state != KIRA_ADB_STREAM_PAYLOAD) ||
+        dec->hdr_pos > KIRA_ADB_HEADER_SIZE) {
         kira_adb_stream_reset(dec);
         return KIRA_ADB_ERR_PROTOCOL;
     }

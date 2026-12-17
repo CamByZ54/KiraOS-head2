@@ -64,6 +64,13 @@ _Static_assert(sizeof(k_darwin_syscall_lut) / sizeof(k_darwin_syscall_lut[0]) ==
                KIRA_DARWIN_SYSCALL_LUT_COUNT,
                "Darwin syscall LUT count must match KIRA_DARWIN_SYSCALL_LUT_COUNT");
 
+/*
+ * Contract: read_u32_le
+ *   requires:   p != NULL with >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t decoded from p[0..3].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -140,10 +147,24 @@ static bool has_embedded_nul(const uint8_t *buf, size_t path_len, size_t max_sca
     return false;
 }
 
+/*
+ * Contract: kira_darwin_syscall_lut_count
+ *   requires:   none.
+ *   ensures:    returns KIRA_DARWIN_SYSCALL_LUT_COUNT.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 size_t kira_darwin_syscall_lut_count(void) {
     return KIRA_DARWIN_SYSCALL_LUT_COUNT;
 }
 
+/*
+ * Contract: kira_darwin_syscall_lut_at
+ *   requires:   index < KIRA_DARWIN_SYSCALL_LUT_COUNT for non-NULL return.
+ *   ensures:    returns pointer to .rodata LUT entry or NULL if out of bounds.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 const kira_darwin_syscall_map_t *kira_darwin_syscall_lut_at(size_t index) {
     if (index >= KIRA_DARWIN_SYSCALL_LUT_COUNT) {
         return NULL;
@@ -151,6 +172,13 @@ const kira_darwin_syscall_map_t *kira_darwin_syscall_lut_at(size_t index) {
     return &k_darwin_syscall_lut[index];
 }
 
+/*
+ * Contract: kira_darwin_syscall_lookup
+ *   requires:   none.
+ *   ensures:    validates Darwin syscall class/number bounds and returns matching .rodata LUT entry or NULL.
+ *   terminates: O(KIRA_DARWIN_SYSCALL_LUT_COUNT)
+ *   effects:    none (pure)
+ */
 const kira_darwin_syscall_map_t *kira_darwin_syscall_lookup(uint32_t darwin_nr) {
     uint32_t sc_class = darwin_nr & KIRA_DARWIN_CLASS_MASK;
     uint32_t sc_num   = darwin_nr & KIRA_DARWIN_NR_MASK;
@@ -181,6 +209,13 @@ const kira_darwin_syscall_map_t *kira_darwin_syscall_lookup(uint32_t darwin_nr) 
     return NULL;
 }
 
+/*
+ * Contract: kira_darwin_syscall_translate
+ *   requires:   out_linux_nr != NULL.
+ *   ensures:    translates Darwin syscall number to Linux nr and flags, or fails closed with negative error.
+ *   terminates: O(KIRA_DARWIN_SYSCALL_LUT_COUNT)
+ *   effects:    writes *out_linux_nr and *out_flags (if non-NULL).
+ */
 int kira_darwin_syscall_translate(uint32_t darwin_nr,
                                   int32_t *out_linux_nr,
                                   uint16_t *out_flags) {
@@ -203,6 +238,13 @@ int kira_darwin_syscall_translate(uint32_t darwin_nr,
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: kira_sud_region_init
+ *   requires:   reg != NULL, selector != NULL, excl_start != 0, excl_len != 0.
+ *   ensures:    initializes *reg with overflow-safe exclusion range and sets *selector = KIRA_SUD_FILTER_ALLOW.
+ *   terminates: O(1)
+ *   effects:    writes *reg and *selector.
+ */
 int kira_sud_region_init(kira_sud_region_t *reg,
                          uintptr_t excl_start,
                          size_t excl_len,
@@ -222,6 +264,13 @@ int kira_sud_region_init(kira_sud_region_t *reg,
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: kira_sud_region_validate
+ *   requires:   reg != NULL.
+ *   ensures:    validates SUD mode, exclusion range non-overflow, and selector value.
+ *   terminates: O(1)
+ *   effects:    reads *reg and *(reg->selector).
+ */
 int kira_sud_region_validate(const kira_sud_region_t *reg) {
     uint8_t sel;
     if (reg == NULL || reg->selector == NULL) {
@@ -246,6 +295,13 @@ int kira_sud_region_validate(const kira_sud_region_t *reg) {
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: kira_sud_set_selector
+ *   requires:   reg != NULL, reg->selector != NULL, filter_state in {ALLOW, BLOCK}.
+ *   ensures:    updates *(reg->selector) to filter_state.
+ *   terminates: O(1)
+ *   effects:    writes *(reg->selector).
+ */
 int kira_sud_set_selector(kira_sud_region_t *reg, uint8_t filter_state) {
     if (reg == NULL || reg->selector == NULL) {
         return KIRA_DARWIN_ERR_INVALID_SUD;
@@ -257,6 +313,13 @@ int kira_sud_set_selector(kira_sud_region_t *reg, uint8_t filter_state) {
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: kira_sud_should_trap
+ *   requires:   none.
+ *   ensures:    returns true iff SUD is ON, selector is BLOCK, and rip is outside [excl_start, excl_start + excl_len).
+ *   terminates: O(1)
+ *   effects:    reads *reg and *(reg->selector).
+ */
 bool kira_sud_should_trap(const kira_sud_region_t *reg, uintptr_t rip) {
     uint8_t sel;
     if (reg == NULL || reg->selector == NULL || reg->mode != KIRA_SUD_MODE_ON) {
@@ -277,6 +340,13 @@ bool kira_sud_should_trap(const kira_sud_region_t *reg, uintptr_t rip) {
     return true;
 }
 
+/*
+ * Contract: kira_darwin_validate_lc_rpath
+ *   requires:   cmd_buf != NULL, out_info != NULL.
+ *   ensures:    validates LC_RPATH bounds, rejects control chars/'\\'/embedded NUL/'..', and requires @loader_path/@executable_path/@rpath or '/'.
+ *   terminates: O(cmdsize)
+ *   effects:    writes *out_info.
+ */
 int kira_darwin_validate_lc_rpath(const uint8_t *cmd_buf,
                                   size_t cmd_buf_len,
                                   kira_darwin_rpath_info_t *out_info) {
@@ -360,6 +430,13 @@ int kira_darwin_validate_lc_rpath(const uint8_t *cmd_buf,
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: kira_darwin_validate_chained_fixups
+ *   requires:   cmd_buf != NULL, image_buf != NULL, out_info != NULL.
+ *   ensures:    validates LC_DYLD_CHAINED_FIXUPS command, bounds, import/segment tables, and non-overlapping offsets.
+ *   terminates: bounded by seg_count <= KIRA_DARWIN_FIXUPS_MAX_SEGMENTS.
+ *   effects:    writes *out_info.
+ */
 int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
                                         size_t cmd_buf_len,
                                         const uint8_t *image_buf,
@@ -451,10 +528,16 @@ int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
         return KIRA_DARWIN_ERR_OVERFLOW;
     }
     seg_table_end = 4U + seg_count * 4U;
+    if (symbols_offset >= starts_offset && symbols_offset < starts_offset + seg_table_end) {
+        return KIRA_DARWIN_ERR_BOUNDS;
+    }
     if (imports_count > 0U) {
         uint32_t imports_bytes = imports_count * entry_size;
         if (starts_offset < imports_offset + imports_bytes &&
             imports_offset < starts_offset + seg_table_end) {
+            return KIRA_DARWIN_ERR_BOUNDS;
+        }
+        if (symbols_offset >= imports_offset && symbols_offset < imports_offset + imports_bytes) {
             return KIRA_DARWIN_ERR_BOUNDS;
         }
     }
@@ -465,10 +548,13 @@ int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
                 starts_avail < 22U || seg_off > starts_avail - 22U) {
                 return KIRA_DARWIN_ERR_BOUNDS;
             }
+            uint32_t abs_seg_start = starts_offset + seg_off;
+            uint32_t abs_seg_end = abs_seg_start + 22U;
+            if (symbols_offset >= abs_seg_start && symbols_offset < abs_seg_end) {
+                return KIRA_DARWIN_ERR_BOUNDS;
+            }
             if (imports_count > 0U) {
                 uint32_t imports_bytes = imports_count * entry_size;
-                uint32_t abs_seg_start = starts_offset + seg_off;
-                uint32_t abs_seg_end = abs_seg_start + 22U;
                 if (abs_seg_start < imports_offset + imports_bytes &&
                     imports_offset < abs_seg_end) {
                     return KIRA_DARWIN_ERR_BOUNDS;
@@ -491,6 +577,13 @@ int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
     return KIRA_DARWIN_OK;
 }
 
+/*
+ * Contract: write_u32_le
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v as 4 little-endian bytes at p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes p[0..3].
+ */
 static void write_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -498,6 +591,13 @@ static void write_u32_le(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: kira_darwin_abi_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_DARWIN_OK (0) iff all syscall LUT, SUD, LC_RPATH, and fixups checks pass.
+ *   terminates: O(1)
+ *   effects:    stack-local buffers only.
+ */
 int kira_darwin_abi_selftest(void) {
     int32_t linux_nr = -1;
     uint16_t flags = 0U;

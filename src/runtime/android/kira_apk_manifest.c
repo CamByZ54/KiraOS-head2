@@ -393,6 +393,13 @@ int kira_axml_parse_string_pool(const uint8_t *chunk, size_t chunk_len,
     return KIRA_AXML_OK;
 }
 
+/*
+ * Contract: kira_axml_string_pool_free
+ *   requires:   none (no-op if pool == NULL).
+ *   ensures:    frees all decoded strings and zero-initializes *pool.
+ *   terminates: bounded by pool->string_count.
+ *   effects:    frees heap allocations and resets *pool.
+ */
 void kira_axml_string_pool_free(kira_axml_string_pool_t *pool) {
     if (!pool) {
         return;
@@ -406,6 +413,13 @@ void kira_axml_string_pool_free(kira_axml_string_pool_t *pool) {
     memset(pool, 0, sizeof(*pool));
 }
 
+/*
+ * Contract: kira_axml_string_pool_get
+ *   requires:   none (returns NULL if pool == NULL or index out of range).
+ *   ensures:    returns NUL-terminated UTF-8 string at index, or NULL if invalid.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_axml_string_pool_get(const kira_axml_string_pool_t *pool,
                                       int32_t index) {
     if (!pool || !pool->strings || index < 0) {
@@ -1049,6 +1063,11 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
 
     /* 2. RES_STRING_POOL_TYPE chunk */
     uint32_t strings_start = KIRA_AXML_STRING_POOL_HDR_SZ + st.count * 4U;
+    if (str_data.oom || str_data.len > (size_t)(UINT32_MAX - strings_start)) {
+        free(str_data.data);
+        free(out.data);
+        return str_data.oom ? KIRA_AXML_ERR_NOMEM : KIRA_AXML_ERR_BOUNDS;
+    }
     uint32_t pool_size = strings_start + (uint32_t)str_data.len;
     kira_axml_buf_push_u16(&out, KIRA_AXML_RES_STRING_POOL_TYPE);
     kira_axml_buf_push_u16(&out, KIRA_AXML_STRING_POOL_HDR_SZ);
@@ -1183,6 +1202,13 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
  * Utility helpers
  * ------------------------------------------------------------------------- */
 
+/*
+ * Contract: kira_axml_has_permission
+ *   requires:   none (returns false if manifest == NULL or permission == NULL).
+ *   ensures:    returns true iff permission matches an entry in manifest->permissions.
+ *   terminates: bounded by KIRA_AXML_MAX_PERMISSIONS.
+ *   effects:    none (pure).
+ */
 bool kira_axml_has_permission(const kira_axml_manifest_t *manifest,
                               const char *permission) {
     if (!manifest || !permission) {
@@ -1200,6 +1226,13 @@ bool kira_axml_has_permission(const kira_axml_manifest_t *manifest,
     return false;
 }
 
+/*
+ * Contract: kira_axml_strerror
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated diagnostic string for any err code.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_axml_strerror(int err) {
     switch (err) {
         case KIRA_AXML_OK:                  return "OK";

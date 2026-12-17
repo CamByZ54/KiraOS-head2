@@ -222,7 +222,7 @@ static uint64_t get_u64_le(const uint8_t *p) {
 /*
  * Contract: kira_shader_hash_fnv1a64
  *   requires:   data != NULL when len > 0.
- *   ensures:    returns 64-bit FNV-1a hash (0 on NULL data).
+ *   ensures:    returns 64-bit FNV-1a hash (14695981039346656037ULL offset basis on NULL data).
  *   terminates: always, in O(len) steps.
  *   effects:    none (pure).
  */
@@ -1068,6 +1068,13 @@ double kira_shader_cache_hit_rate(const kira_shader_cache_t *cache) {
     return (double)cache->stats.hits / (double)cache->stats.lookups;
 }
 
+/*
+ * Contract: kira_shader_cache_pressure_i8
+ *   requires:   none (fail-closed 127 on NULL, uninitialized, or invariant violation).
+ *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
 static int8_t kira_shader_cache_pressure_i8(const kira_shader_cache_t *cache) {
     if (!cache || !cache->initialized || cache->capacity == 0u ||
         cache->count > cache->capacity || cache->total_blob_bytes > cache->max_bytes) {

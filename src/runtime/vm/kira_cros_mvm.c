@@ -96,6 +96,9 @@ static bool mvm_reclaim_guest_ram_2m(kira_huge_buf_t *buf, size_t offset, size_t
     if (offset > buf->mapped_len || len > buf->mapped_len - offset) {
         return false;
     }
+    if (!kira_huge_truss_buf_valid(buf, offset + len)) {
+        return false;
+    }
     if ((offset & (size_t)(KIRA_MVM_PAGE_SIZE - 1ULL)) != 0u) {
         return false;
     }
@@ -1912,6 +1915,14 @@ typedef struct kira_l3_proof_rec {
 _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
                "kira_l3_proof_rec_t must be compact 48-byte proof record");
 
+/*
+ * Contract: kira_mvm_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over [data, data + len)
+ *               seeded from seed (or FNV offset basis when seed == 0).
+ *   terminates: always, in len iterations.
+ *   effects:    none (pure read-only hash).
+ */
 static uint64_t kira_mvm_fnv1a64(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
@@ -1965,7 +1976,7 @@ static int kira_mvm_l3_proof_emit(uint32_t op_count,
  * Contract: kira_mvm_l3_proof_verify
  *   requires:   true (NULL-safe).
  *   ensures:    returns true iff rec != NULL, magic/version/lane match,
- *               wx_enforced == 1, anomaly_score_i8 < 64, and recomputed
+ *               wx_enforced == 1, 0 <= anomaly_score_i8 < 64, and recomputed
  *               proof_chain_digest matches rec->proof_chain_digest.
  *   terminates: always (O(1) constant-time).
  *   effects:    none (pure read-only verification).
@@ -1976,6 +1987,7 @@ static bool kira_mvm_l3_proof_verify(const kira_l3_proof_rec_t *rec) {
         rec->version != KIRA_MVM_L3_PROOF_VERSION ||
         rec->lane_id != KIRA_MVM_L3_LANE_ID ||
         rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 < 0 ||
         rec->anomaly_score_i8 >= 64) {
         return false;
     }
@@ -2009,6 +2021,12 @@ static int kira_mvm_l3_proof_selftest(void) {
     r2.state_digest ^= 1ULL;
     if (kira_mvm_l3_proof_verify(&r2) || kira_mvm_l3_proof_verify(NULL)) {
         return -3;
+    }
+    kira_l3_proof_rec_t r_neg;
+    if (kira_mvm_l3_proof_emit(3u, 0x07u, KIRA_MVM_OK, -1, true, true,
+                               0x0FEDCBA987654321ULL, 0ULL, &r_neg) != KIRA_MVM_OK ||
+        kira_mvm_l3_proof_verify(&r_neg)) {
+        return -4;
     }
     return 0;
 }

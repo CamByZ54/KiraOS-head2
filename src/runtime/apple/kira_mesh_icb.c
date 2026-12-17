@@ -15,7 +15,13 @@
 #define KIRA_MESH_FNV1A_OFFSET_BASIS 0xCBF29CE484222325ULL
 #define KIRA_MESH_FNV1A_PRIME        0x00000100000001B3ULL
 
-/* Portable overflow-checked 64-bit multiplication */
+/*
+ * Contract: mesh_mul_u64_overflow
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff a * b overflows uint64_t; otherwise writes a * b to *out.
+ *   terminates: O(1)
+ *   effects:    writes *out on non-overflow.
+ */
 static bool mesh_mul_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #if defined(__GNUC__) || defined(__clang__)
     return __builtin_mul_overflow(a, b, out);
@@ -28,6 +34,13 @@ static bool mesh_mul_u64_overflow(uint64_t a, uint64_t b, uint64_t *out) {
 #endif
 }
 
+/*
+ * Contract: mesh_grid_product_ok
+ *   requires:   groups != NULL (3-element array).
+ *   ensures:    returns true iff groups[0] * groups[1] * groups[2] > 0 without uint64_t overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool mesh_grid_product_ok(const uint32_t groups[3]) {
     uint64_t xy = 0ULL;
     uint64_t xyz = 0ULL;
@@ -40,12 +53,26 @@ static bool mesh_grid_product_ok(const uint32_t groups[3]) {
     return xyz > 0ULL;
 }
 
+/*
+ * Contract: fnv1a_mix_u8
+ *   requires:   none.
+ *   ensures:    returns one FNV-1a byte-mixing step over h and v.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t fnv1a_mix_u8(uint64_t h, uint8_t v) {
     h ^= (uint64_t)v;
     h *= KIRA_MESH_FNV1A_PRIME;
     return h;
 }
 
+/*
+ * Contract: fnv1a_mix_u32_le
+ *   requires:   none.
+ *   ensures:    mixes little-endian uint32_t v into FNV-1a state h.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t fnv1a_mix_u32_le(uint64_t h, uint32_t v) {
     h = fnv1a_mix_u8(h, (uint8_t)(v & 0xFFU));
     h = fnv1a_mix_u8(h, (uint8_t)((v >> 8U) & 0xFFU));
@@ -54,12 +81,26 @@ static uint64_t fnv1a_mix_u32_le(uint64_t h, uint32_t v) {
     return h;
 }
 
+/*
+ * Contract: fnv1a_mix_u64_le
+ *   requires:   none.
+ *   ensures:    mixes little-endian uint64_t v into FNV-1a state h.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t fnv1a_mix_u64_le(uint64_t h, uint64_t v) {
     h = fnv1a_mix_u32_le(h, (uint32_t)(v & 0xFFFFFFFFULL));
     h = fnv1a_mix_u32_le(h, (uint32_t)((v >> 32U) & 0xFFFFFFFFULL));
     return h;
 }
 
+/*
+ * Contract: kira_mesh_validate_desc
+ *   requires:   desc may be NULL (returns KIRA_MESH_ICB_ERR_ARGS).
+ *   ensures:    returns KIRA_MESH_ICB_OK iff vertex/primitive/tg_mem/pipeline/grid bounds hold.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 int kira_mesh_validate_desc(const kira_mesh_dispatch_desc_t *desc) {
     bool obj_any;
     bool obj_all;
@@ -163,6 +204,14 @@ static int validate_icb_cmd(const kira_icb_cmd_t *cmd, uint32_t max_argbuf_slots
     return KIRA_MESH_ICB_OK;
 }
 
+/*
+ * Contract: kira_mesh_icb_lower_batch
+ *   requires:   out_written != NULL; if count > 0, in_cmds != NULL and out_cmds != NULL.
+ *   ensures:    atomically validates all count <= KIRA_ICB_MAX_CMDS records before lowering;
+ *               on error *out_written == 0 and out_cmds is untouched.
+ *   terminates: O(count) bounded by KIRA_ICB_MAX_CMDS.
+ *   effects:    writes out_cmds[0..count-1] and *out_written.
+ */
 int kira_mesh_icb_lower_batch(const kira_icb_cmd_t *in_cmds,
                               size_t count,
                               uint32_t max_argbuf_slots,
@@ -242,6 +291,13 @@ int kira_mesh_icb_lower_batch(const kira_icb_cmd_t *in_cmds,
     return KIRA_MESH_ICB_OK;
 }
 
+/*
+ * Contract: kira_mesh_icb_stream_digest
+ *   requires:   cmds != NULL || count == 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over cmds[0..count-1].
+ *   terminates: O(count)
+ *   effects:    none (pure)
+ */
 uint64_t kira_mesh_icb_stream_digest(const kira_vk_dgc_cmd_t *cmds, size_t count) {
     uint64_t hash = KIRA_MESH_FNV1A_OFFSET_BASIS;
 
@@ -269,6 +325,14 @@ uint64_t kira_mesh_icb_stream_digest(const kira_vk_dgc_cmd_t *cmds, size_t count
     return hash;
 }
 
+/*
+ * Contract: kira_mesh_icb_selftest
+ *   requires:   none.
+ *   ensures:    returns KIRA_MESH_ICB_OK iff batch lowering, digest determinism, and
+ *               adversarial bounds rejection tests all pass.
+ *   terminates: O(1)
+ *   effects:    none (stack-local tests only).
+ */
 int kira_mesh_icb_selftest(void) {
     const kira_icb_cmd_t batch[3] = {
         {

@@ -298,23 +298,25 @@ static kira_fb_err_t kira_fb_table_seal(kira_fb_atomic_u64_t *seqlock, uint32_t 
 
 /*
  * Contract: kira_fb_table_lookup
- *   requires:   seqlock, entries, out_entry non-NULL; pc != 0ULL; capacity > 0.
- *   ensures:    performs lock-free seqlock binary search over entries[0 .. count-1];
- *               returns KIRA_FB_OK with *out_entry populated on match, KIRA_FB_ERR_NOT_FOUND
- *               if absent, KIRA_FB_ERR_CONTENDED on retry exhaustion, or KIRA_FB_ERR_INVALID
+ *   requires:   seqlock, count_ptr, entries, out_entry non-NULL; pc != 0ULL; capacity > 0.
+ *   ensures:    performs lock-free seqlock binary search over entries[0 .. *count_ptr-1]
+ *               snapshotted inside the seqlock retry loop; returns KIRA_FB_OK with
+ *               *out_entry populated on match, KIRA_FB_ERR_NOT_FOUND if absent,
+ *               KIRA_FB_ERR_CONTENDED on retry exhaustion, or KIRA_FB_ERR_INVALID
  *               on malformed header/entry.
  *   terminates: always, in at most KIRA_FB_SEQLOCK_MAX_RETRIES * log2(capacity + 1) steps.
  *   effects:    mutates *out_entry only on KIRA_FB_OK.
  */
 static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
-                                          uint32_t count,
+                                          const uint32_t *count_ptr,
                                           uint32_t capacity,
                                           const kira_fb_unwind_entry_t *entries,
                                           uint64_t pc,
                                           kira_fb_unwind_entry_t *out_entry) {
     uint32_t attempt;
 
-    if (seqlock == NULL || entries == NULL || out_entry == NULL || pc == 0ULL || capacity == 0u) {
+    if (seqlock == NULL || count_ptr == NULL || entries == NULL || out_entry == NULL ||
+        pc == 0ULL || capacity == 0u) {
         return KIRA_FB_ERR_INVALID;
     }
 
@@ -332,7 +334,7 @@ static kira_fb_err_t kira_fb_table_lookup(const kira_fb_atomic_u64_t *seqlock,
             continue;
         }
 
-        n = count;
+        n = *count_ptr;
         if (n > capacity) {
             malformed = true;
             n = 0u;
@@ -458,7 +460,7 @@ kira_fb_err_t kira_fb_arena_lookup(const kira_fb_arena_t *arena,
     if (arena == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    return kira_fb_table_lookup(&arena->seqlock, arena->count,
+    return kira_fb_table_lookup(&arena->seqlock, &arena->count,
                                 KIRA_FB_MAX_UNWIND_ENTRIES, arena->entries,
                                 pc, out_entry);
 }
@@ -536,7 +538,7 @@ kira_fb_err_t kira_fb_arena_view_lookup(const kira_fb_arena_view_t *view,
     if (view == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    return kira_fb_table_lookup(&view->seqlock, view->count,
+    return kira_fb_table_lookup(&view->seqlock, &view->count,
                                 view->capacity, view->entries,
                                 pc, out_entry);
 }
@@ -825,7 +827,8 @@ kira_fb_err_t kira_fb_unwind_ctx_set_shadow_stack(kira_fb_unwind_ctx_t *ctx,
                                                   uint64_t ssp_low_limit,
                                                   uint64_t ssp_high_limit,
                                                   uint64_t initial_ssp) {
-    if (ctx == NULL) {
+    if (ctx == NULL || ctx->current_pc == 0ULL ||
+        (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u) {
         return KIRA_FB_ERR_INVALID;
     }
     if (!kira_fb_sp_in_bounds(initial_ssp, ssp_low_limit, ssp_high_limit) ||
@@ -842,14 +845,15 @@ kira_fb_err_t kira_fb_unwind_ctx_set_shadow_stack(kira_fb_unwind_ctx_t *ctx,
 
 /*
  * Contract:
- *   requires: ctx != NULL, sentinel_addr != 0ULL.
+ *   requires: ctx != NULL (initialized), sentinel_addr != 0ULL.
  *   ensures:  sets ctx->sehop_sentinel_addr and enables KIRA_FB_CTX_FLAG_SEHOP.
  *   terminates: always, in O(1) time.
  *   effects:  mutates *ctx only on KIRA_FB_OK.
  */
 kira_fb_err_t kira_fb_unwind_ctx_set_sehop(kira_fb_unwind_ctx_t *ctx,
                                            uint64_t sentinel_addr) {
-    if (ctx == NULL || sentinel_addr == 0ULL) {
+    if (ctx == NULL || sentinel_addr == 0ULL || ctx->current_pc == 0ULL ||
+        (ctx->flags & ~KIRA_FB_VALID_CTX_FLAGS) != 0u) {
         return KIRA_FB_ERR_INVALID;
     }
     ctx->sehop_sentinel_addr = sentinel_addr;
@@ -867,7 +871,7 @@ kira_fb_err_t kira_fb_unwind_ctx_set_sehop(kira_fb_unwind_ctx_t *ctx,
  *   effects:    mutates *ctx and optional *out_entry only on KIRA_FB_OK.
  */
 static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqlock,
-                                               uint32_t count,
+                                               const uint32_t *count_ptr,
                                                uint32_t capacity,
                                                const kira_fb_unwind_entry_t *entries,
                                                kira_fb_unwind_ctx_t *ctx,
@@ -880,7 +884,7 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
     bool enforce_shadow;
     bool step_hit_sentinel = false;
 
-    if (seqlock == NULL || entries == NULL || capacity == 0u ||
+    if (seqlock == NULL || count_ptr == NULL || entries == NULL || capacity == 0u ||
         ctx == NULL || step == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
@@ -923,7 +927,7 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
             return KIRA_FB_ERR_CYCLE;
         }
 
-        lookup_rc = kira_fb_table_lookup(seqlock, count, capacity, entries,
+        lookup_rc = kira_fb_table_lookup(seqlock, count_ptr, capacity, entries,
                                          step->next_pc, &resolved);
         if (lookup_rc != KIRA_FB_OK) {
             return lookup_rc;
@@ -1016,7 +1020,7 @@ kira_fb_err_t kira_fb_step_unwind(const kira_fb_arena_t *arena,
     if (arena == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    return kira_fb_step_unwind_impl(&arena->seqlock, arena->count,
+    return kira_fb_step_unwind_impl(&arena->seqlock, &arena->count,
                                     KIRA_FB_MAX_UNWIND_ENTRIES, arena->entries,
                                     ctx, step, out_entry);
 }
@@ -1035,7 +1039,7 @@ kira_fb_err_t kira_fb_step_unwind_view(const kira_fb_arena_view_t *view,
     if (view == NULL) {
         return KIRA_FB_ERR_INVALID;
     }
-    return kira_fb_step_unwind_impl(&view->seqlock, view->count,
+    return kira_fb_step_unwind_impl(&view->seqlock, &view->count,
                                     view->capacity, view->entries,
                                     ctx, step, out_entry);
 }
@@ -1145,7 +1149,8 @@ int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
 static kira_fb_err_t kira_fb_arena_view_bind_huge(kira_fb_arena_view_t *view,
                                                   const kira_huge_buf_t *buf,
                                                   size_t buf_bytes) {
-    if (view == NULL || !kira_huge_truss_buf_valid(buf, sizeof(kira_fb_unwind_entry_t))) {
+    if (view == NULL || !kira_huge_truss_buf_valid(buf, sizeof(kira_fb_unwind_entry_t)) ||
+        !kira_huge_truss_is_aligned(buf->ptr, _Alignof(kira_fb_unwind_entry_t))) {
         return KIRA_FB_ERR_INVALID;
     }
     size_t span = (buf->mapped_len > 0u) ? buf->mapped_len : buf_bytes;
@@ -1390,9 +1395,14 @@ static bool kira_fb_ehcont_view_contains(const kira_fb_ehcont_view_t *view,
         uint32_t lo = 0u;
         uint32_t hi = n;
         bool found = false;
+        bool malformed = false;
         while (lo < hi) {
             uint32_t mid = lo + ((hi - lo) / 2u);
             uint64_t val = view->targets[mid];
+            if (val == 0ULL || (mid > 0u && view->targets[mid - 1u] >= val)) {
+                malformed = true;
+                break;
+            }
             if (target_pc < val) {
                 hi = mid;
             } else if (target_pc > val) {
@@ -1405,7 +1415,7 @@ static bool kira_fb_ehcont_view_contains(const kira_fb_ehcont_view_t *view,
         atomic_thread_fence(memory_order_acquire);
         uint64_t s2 = atomic_load_explicit(&view->seqlock, memory_order_relaxed);
         if (s1 == s2) {
-            return found;
+            return (!malformed) && found;
         }
     }
     return false;

@@ -2588,7 +2588,7 @@ static int selftest_openat2_confinement(void) {
         return -22;
     }
 
-    fd = open(ok_file, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    fd = open(ok_file, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         rc = -23;
         goto cleanup;

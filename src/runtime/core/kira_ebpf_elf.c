@@ -3,6 +3,15 @@
 #include <stdio.h>
 #include <string.h>
 
+/*
+ * Populate a verifier diagnostic struct when non-NULL.
+ *
+ * Contract:
+ *   requires:   info == NULL || info is writable; msg == NULL || NUL-terminated.
+ *   ensures:    No-op if info == NULL; else writes status, error_pc, and bounded message.
+ *   terminates: Always terminates in O(1) bounded time.
+ *   effects:    Mutates *info when non-NULL.
+ */
 static void kira_ebpf_set_info(
     kira_ebpf_verify_info_t *info,
     kira_ebpf_status_t       status,
@@ -21,6 +30,15 @@ static void kira_ebpf_set_info(
     }
 }
 
+/*
+ * Map an eBPF LDX size field to byte width (1, 2, 4, 8), or 0 if invalid.
+ *
+ * Contract:
+ *   requires:   Any uint8_t size_field.
+ *   ensures:    Returns 1, 2, 4, 8 for valid LDX sizes, else 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static size_t kira_ebpf_ldx_size_bytes(uint8_t size_field) {
     switch (size_field) {
         case KIRA_EBPF_B:  return 1U;
@@ -31,6 +49,15 @@ static size_t kira_ebpf_ldx_size_bytes(uint8_t size_field) {
     }
 }
 
+/*
+ * Check whether an ALU64 opcode nibble is supported by the KiraOS verifier.
+ *
+ * Contract:
+ *   requires:   Any uint8_t op.
+ *   ensures:    Returns true iff op is a supported ALU64 opcode.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static bool kira_ebpf_is_valid_alu64_op(uint8_t op) {
     switch (op) {
         case KIRA_EBPF_ADD:
@@ -49,6 +76,15 @@ static bool kira_ebpf_is_valid_alu64_op(uint8_t op) {
     }
 }
 
+/*
+ * Check whether a conditional JMP opcode nibble is supported by the KiraOS verifier.
+ *
+ * Contract:
+ *   requires:   Any uint8_t op.
+ *   ensures:    Returns true iff op is one of JEQ, JGT, JGE, JNE.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static bool kira_ebpf_is_valid_jmp_cond_op(uint8_t op) {
     switch (op) {
         case KIRA_EBPF_JEQ:
@@ -295,7 +331,15 @@ typedef enum kira_ebpf_reg_kind {
     KIRA_EBPF_REGKIND_CTX    = 1
 } kira_ebpf_reg_kind_t;
 
-/* Pure ISO C11 two's-complement conversion and signed 64-bit overflow helpers */
+/*
+ * Convert uint64_t to int64_t using pure ISO C11 two's-complement semantics.
+ *
+ * Contract:
+ *   requires:   Any uint64_t u.
+ *   ensures:    Returns exact two's-complement int64_t without implementation-defined cast.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure function; no side effects.
+ */
 static int64_t kira_ebpf_u64_to_i64_twos(uint64_t u) {
     if (u <= (uint64_t)INT64_MAX) {
         return (int64_t)u;
@@ -303,6 +347,15 @@ static int64_t kira_ebpf_u64_to_i64_twos(uint64_t u) {
     return -(int64_t)(~u) - 1;
 }
 
+/*
+ * Add two int64_t values with signed overflow detection.
+ *
+ * Contract:
+ *   requires:   out != NULL is writable.
+ *   ensures:    Returns true and sets *out = a + b iff representable in int64_t; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out on true return.
+ */
 static bool kira_ebpf_add_i64(int64_t a, int64_t b, int64_t *out) {
     if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
         return false;
@@ -311,6 +364,15 @@ static bool kira_ebpf_add_i64(int64_t a, int64_t b, int64_t *out) {
     return true;
 }
 
+/*
+ * Subtract two int64_t values with signed overflow detection.
+ *
+ * Contract:
+ *   requires:   out != NULL is writable.
+ *   ensures:    Returns true and sets *out = a - b iff representable in int64_t; else false.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out on true return.
+ */
 static bool kira_ebpf_sub_i64(int64_t a, int64_t b, int64_t *out) {
     if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
         return false;
@@ -319,6 +381,15 @@ static bool kira_ebpf_sub_i64(int64_t a, int64_t b, int64_t *out) {
     return true;
 }
 
+/*
+ * Read a 1, 2, 4, or 8-byte little-endian unsigned integer from base + offset.
+ *
+ * Contract:
+ *   requires:   base != NULL and base[offset..offset+width-1] is readable; width in {1,2,4,8}.
+ *   ensures:    Returns zero-extended little-endian uint64_t value.
+ *   terminates: Always terminates in O(width) time (<= 8 iterations).
+ *   effects:    Pure read-only inspection; no side effects.
+ */
 static uint64_t kira_ebpf_read_le(const uint8_t *base, size_t offset, size_t width) {
     uint64_t v = 0U;
     for (size_t i = 0U; i < width; i++) {
@@ -549,6 +620,15 @@ kira_ebpf_status_t kira_ebpf_exec(
     return KIRA_EBPF_ERR_NO_EXIT;
 }
 
+/*
+ * Map an ALU64 opcode nibble to its disassembly mnemonic, or NULL if invalid.
+ *
+ * Contract:
+ *   requires:   Any uint8_t op.
+ *   ensures:    Returns static NUL-terminated mnemonic or NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no side effects.
+ */
 static const char *kira_ebpf_alu64_mnemonic(uint8_t op) {
     switch (op) {
         case KIRA_EBPF_ADD: return "add64";
@@ -565,6 +645,15 @@ static const char *kira_ebpf_alu64_mnemonic(uint8_t op) {
     }
 }
 
+/*
+ * Map a conditional JMP opcode nibble to its disassembly mnemonic, or NULL if invalid.
+ *
+ * Contract:
+ *   requires:   Any uint8_t op.
+ *   ensures:    Returns static NUL-terminated mnemonic or NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no side effects.
+ */
 static const char *kira_ebpf_jmp_mnemonic(uint8_t op) {
     switch (op) {
         case KIRA_EBPF_JEQ: return "jeq";
@@ -575,6 +664,15 @@ static const char *kira_ebpf_jmp_mnemonic(uint8_t op) {
     }
 }
 
+/*
+ * Map an LDX size field to its disassembly mnemonic, or NULL if invalid.
+ *
+ * Contract:
+ *   requires:   Any uint8_t size_field.
+ *   ensures:    Returns static NUL-terminated mnemonic or NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only lookup; no side effects.
+ */
 static const char *kira_ebpf_ldx_mnemonic(uint8_t size_field) {
     switch (size_field) {
         case KIRA_EBPF_B:  return "ldxb";

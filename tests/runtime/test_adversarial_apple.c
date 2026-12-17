@@ -462,6 +462,57 @@ static void test_mac_bundle_darwin_trie_adversarial(void) {
     kira_trie_sym_t sym;
     ADV_CHECK(kira_trie_lookup_symbol(cyc, sizeof(cyc), "aa", &sym) == KIRA_TRIE_ERR_CYCLE,
               "export trie cycle must fail");
+
+    /* 5. Darwin LC_DYLD_CHAINED_FIXUPS symbols_offset overlap checks */
+    uint8_t fix_cmd[16];
+    uint8_t fix_img[128];
+    kira_darwin_fixups_info_t finfo;
+    memset(fix_cmd, 0, sizeof(fix_cmd));
+    memset(fix_img, 0, sizeof(fix_img));
+    wr_le32(fix_cmd + 0U, KIRA_DARWIN_LC_DYLD_CHAINED_FIXUPS);
+    wr_le32(fix_cmd + 4U, 16U);
+    wr_le32(fix_cmd + 8U, 16U);
+    wr_le32(fix_cmd + 12U, 96U);
+    /* header at offset 16: starts=28, seg_count=1 (seg_table_end=8 -> [28,36)), seg_off[0]=12 ([40,62)), imports=64 (count=2, 8B -> [64,72)) */
+    wr_le32(fix_img + 16U + 4U, 28U);
+    wr_le32(fix_img + 16U + 8U, 64U);
+    wr_le32(fix_img + 16U + 16U, 2U);
+    wr_le32(fix_img + 16U + 20U, 1U);
+    wr_le32(fix_img + 16U + 28U, 1U);
+    wr_le32(fix_img + 16U + 32U, 12U);
+    wr_le32(fix_img + 16U + 12U, 32U); /* overlaps starts table [28,36) */
+    ADV_CHECK(kira_darwin_validate_chained_fixups(fix_cmd, sizeof(fix_cmd), fix_img, sizeof(fix_img), &finfo) == KIRA_DARWIN_ERR_BOUNDS,
+              "Darwin fixups symbols_offset overlapping starts table must fail");
+    wr_le32(fix_img + 16U + 12U, 44U); /* overlaps seg_off starts info [40,62) */
+    ADV_CHECK(kira_darwin_validate_chained_fixups(fix_cmd, sizeof(fix_cmd), fix_img, sizeof(fix_img), &finfo) == KIRA_DARWIN_ERR_BOUNDS,
+              "Darwin fixups symbols_offset overlapping segment starts must fail");
+    wr_le32(fix_img + 16U + 12U, 68U); /* overlaps imports [64,72) */
+    ADV_CHECK(kira_darwin_validate_chained_fixups(fix_cmd, sizeof(fix_cmd), fix_img, sizeof(fix_img), &finfo) == KIRA_DARWIN_ERR_BOUNDS,
+              "Darwin fixups symbols_offset overlapping imports table must fail");
+
+    /* 6. mac_bundle Mach-O slice cmd==0, unaligned cmdsize, and overlapping LC_CODE_SIGNATURE */
+    uint8_t bad_slice[80];
+    kira_mac_macho_slice_t sl;
+    memset(bad_slice, 0, sizeof(bad_slice));
+    wr_le32(bad_slice + 0U, 0xFEEDFACFU); /* MH_MAGIC_64 */
+    wr_le32(bad_slice + 4U, KIRA_MACHO_CPU_ARM64);
+    wr_le32(bad_slice + 16U, 1U);         /* ncmds = 1 */
+    wr_le32(bad_slice + 20U, 16U);        /* sizeofcmds = 16 */
+    wr_le32(bad_slice + 32U, 0U);         /* cmd = 0 (invalid) */
+    wr_le32(bad_slice + 36U, 16U);
+    ADV_CHECK(kira_mac_bundle_select_macho_slice(bad_slice, sizeof(bad_slice), KIRA_MACHO_CPU_ARM64, false, &sl) == KIRA_BUNDLE_ERR_FORMAT,
+              "mac_bundle Mach-O slice with cmd==0 must fail");
+    wr_le32(bad_slice + 32U, 0x0000001DU); /* KIRA_LC_CODE_SIGNATURE */
+    wr_le32(bad_slice + 36U, 12U);         /* unaligned cmdsize for 64-bit */
+    wr_le32(bad_slice + 20U, 12U);
+    ADV_CHECK(kira_mac_bundle_select_macho_slice(bad_slice, sizeof(bad_slice), KIRA_MACHO_CPU_ARM64, false, &sl) == KIRA_BUNDLE_ERR_FORMAT,
+              "mac_bundle Mach-O slice with unaligned cmdsize must fail");
+    wr_le32(bad_slice + 20U, 16U);
+    wr_le32(bad_slice + 36U, 16U);
+    wr_le32(bad_slice + 40U, 32U); /* dataoff < cmds_end (48) overlaps load commands */
+    wr_le32(bad_slice + 44U, 16U);
+    ADV_CHECK(kira_mac_bundle_select_macho_slice(bad_slice, sizeof(bad_slice), KIRA_MACHO_CPU_ARM64, false, &sl) == KIRA_BUNDLE_ERR_FORMAT,
+              "mac_bundle Mach-O slice with LC_CODE_SIGNATURE overlapping load commands must fail");
 }
 
 static void test_ios_sandbox_and_metal_adversarial(void) {

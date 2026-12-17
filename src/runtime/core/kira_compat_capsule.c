@@ -292,6 +292,55 @@ static int default_notif_valid(int notif_fd, uint64_t notif_id)
 }
 
 /*
+ * Contract: open_rel_nofollow_fallback
+ *   requires:   root_dirfd >= 0 and rel_path validated by is_safe_rel_path.
+ *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+ *               and opens final component with O_RDONLY|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
+ *   terminates: always (bounded by '/' components in rel_path).
+ *   effects:    opens and closes intermediate directory fds; returns final fd on success.
+ */
+static int open_rel_nofollow_fallback(int root_dirfd, const char *rel_path)
+{
+    int cur_dir = root_dirfd;
+    int owned_dir = -1;
+    const char *p = rel_path;
+    char comp[256];
+
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (slash == NULL) {
+            int fd = openat(cur_dir, p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            int err = (fd < 0) ? errno : 0;
+            if (owned_dir >= 0) {
+                close(owned_dir);
+            }
+            return (fd < 0) ? -err : fd;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0U || clen >= sizeof(comp)) {
+            if (owned_dir >= 0) {
+                close(owned_dir);
+            }
+            return (clen == 0U) ? -EINVAL : -ENAMETOOLONG;
+        }
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        int next_dir = openat(cur_dir, comp,
+                              O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int err = (next_dir < 0) ? errno : 0;
+        if (owned_dir >= 0) {
+            close(owned_dir);
+        }
+        if (next_dir < 0) {
+            return -err;
+        }
+        cur_dir = next_dir;
+        owned_dir = next_dir;
+        p = slash + 1;
+    }
+}
+
+/*
  * Contract: kira_compat_handle_addfd
  *   requires:   rel_path is a safe relative path, root_dirfd >= 0, out_fd != NULL.
  *   ensures:    validates rel_path against traversal, checks notif_id pre-open and post-open (TOCTOU guard),
@@ -336,12 +385,18 @@ int kira_compat_handle_addfd(int notif_fd, uint64_t notif_id,
     if (sys_rc >= 0) {
         fd = (int)sys_rc;
     } else if (errno == ENOSYS) {
-        fd = openat(root_dirfd, rel_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        fd = open_rel_nofollow_fallback(root_dirfd, rel_path);
+        if (fd < 0) {
+            return fd;
+        }
     } else {
         return -errno;
     }
 #else
-    fd = openat(root_dirfd, rel_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    fd = open_rel_nofollow_fallback(root_dirfd, rel_path);
+    if (fd < 0) {
+        return fd;
+    }
 #endif
 
     if (fd < 0) {

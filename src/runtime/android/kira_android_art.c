@@ -199,6 +199,14 @@ int kira_art_vdex_parse(const uint8_t *buf, size_t len, kira_art_vdex_header_t *
     return KIRA_ART_OK;
 }
 
+/*
+ * Contract: kira_art_vdex_build
+ *   requires:   verifier_version != NULL, out_buf != NULL, out_len != NULL;
+ *               section_count <= KIRA_ART_VDEX_MAX_SECTIONS.
+ *   ensures:    encodes valid 4-byte-aligned VDEX binary with unique section kinds.
+ *   terminates: bounded by section_count <= KIRA_ART_VDEX_MAX_SECTIONS (16).
+ *   effects:    writes *out_len and out_buf[0..*out_len-1].
+ */
 int kira_art_vdex_build(const char                          *verifier_version,
                         const kira_art_vdex_section_input_t *sections,
                         size_t                               section_count,
@@ -272,6 +280,13 @@ int kira_art_vdex_build(const char                          *verifier_version,
     return KIRA_ART_OK;
 }
 
+/*
+ * Contract: kira_art_vdex_find_section
+ *   requires:   none (returns NULL if hdr == NULL or section_kind absent).
+ *   ensures:    returns pointer to matching section descriptor in hdr->sections.
+ *   terminates: bounded by KIRA_ART_VDEX_MAX_SECTIONS (16).
+ *   effects:    none (pure).
+ */
 const kira_art_vdex_section_t *kira_art_vdex_find_section(
     const kira_art_vdex_header_t *hdr,
     uint32_t                      section_kind) {
@@ -286,6 +301,13 @@ const kira_art_vdex_section_t *kira_art_vdex_find_section(
     return NULL;
 }
 
+/*
+ * Contract: kira_art_vdex_read_checksums
+ *   requires:   buf != NULL, hdr != NULL, out_checksums != NULL, out_count != NULL.
+ *   ensures:    extracts 4-byte aligned DEX Adler-32 checksums within len and max_checksums.
+ *   terminates: bounded by min(sec->size / 4, max_checksums).
+ *   effects:    writes *out_count and out_checksums[0..*out_count-1].
+ */
 int kira_art_vdex_read_checksums(const uint8_t                *buf,
                                  size_t                        len,
                                  const kira_art_vdex_header_t *hdr,
@@ -348,6 +370,13 @@ static void kira_art_adler32_update(const uint8_t *data, size_t len, uint32_t *p
     *pb = b;
 }
 
+/*
+ * Contract: kira_art_oat_adler32
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns standard Adler-32 checksum over data[0..len-1], or 1 if NULL.
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
 uint32_t kira_art_oat_adler32(const uint8_t *data, size_t len) {
     uint32_t a = 1U;
     uint32_t b = 0U;
@@ -518,6 +547,13 @@ int kira_art_oat_parse(const uint8_t *buf, size_t len, kira_art_oat_header_t *ou
     return KIRA_ART_OK;
 }
 
+/*
+ * Contract: kira_art_oat_verify_16k_exec
+ *   requires:   hdr != NULL.
+ *   ensures:    returns KIRA_ART_OK iff hdr->executable_offset is 16 KiB aligned.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 int kira_art_oat_verify_16k_exec(const kira_art_oat_header_t *hdr) {
     if (hdr == NULL) {
         return KIRA_ART_ERR_ARGS;
@@ -528,6 +564,13 @@ int kira_art_oat_verify_16k_exec(const kira_art_oat_header_t *hdr) {
     return KIRA_ART_OK;
 }
 
+/*
+ * Contract: kira_art_oat_parse_16k
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    parses OAT header via kira_art_oat_parse and enforces 16 KiB exec alignment.
+ *   terminates: bounded by key_value_store_size and KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    writes *out (zeroed on error).
+ */
 int kira_art_oat_parse_16k(const uint8_t *buf, size_t len, kira_art_oat_header_t *out) {
     int rc = kira_art_oat_parse(buf, len, out);
     if (rc != KIRA_ART_OK) {
@@ -536,6 +579,14 @@ int kira_art_oat_parse_16k(const uint8_t *buf, size_t len, kira_art_oat_header_t
     return kira_art_oat_verify_16k_exec(out);
 }
 
+/*
+ * Contract: kira_art_oat_build
+ *   requires:   spec != NULL, out_buf != NULL, out_len != NULL;
+ *               spec->kv_count <= KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   ensures:    encodes valid OAT header + KV store with optional Adler-32 checksum.
+ *   terminates: bounded by spec->kv_count <= KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    writes *out_len and out_buf[0..*out_len-1].
+ */
 int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
                        uint8_t                         *out_buf,
                        size_t                           out_cap,
@@ -622,6 +673,13 @@ int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
     return KIRA_ART_OK;
 }
 
+/*
+ * Contract: kira_art_oat_get_kv
+ *   requires:   none (returns NULL if hdr == NULL, key == NULL, or key absent).
+ *   ensures:    returns NUL-terminated value string for key in hdr->kv_pairs.
+ *   terminates: bounded by KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    none (pure).
+ */
 const char *kira_art_oat_get_kv(const kira_art_oat_header_t *hdr, const char *key) {
     if (hdr == NULL || key == NULL) {
         return NULL;
@@ -634,6 +692,13 @@ const char *kira_art_oat_get_kv(const kira_art_oat_header_t *hdr, const char *ke
     return NULL;
 }
 
+/*
+ * Contract: kira_art_oat_verify_checksum
+ *   requires:   buf != NULL, len >= KIRA_ART_OAT_HEADER_SIZE.
+ *   ensures:    returns true iff OAT header+KV Adler-32 matches stored oat_checksum.
+ *   terminates: bounded by kv_size <= len - KIRA_ART_OAT_HEADER_SIZE.
+ *   effects:    none (pure).
+ */
 bool kira_art_oat_verify_checksum(const uint8_t *buf, size_t len) {
     if (buf == NULL || len < KIRA_ART_OAT_HEADER_SIZE) {
         return false;
@@ -779,6 +844,13 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
 
 /* --- Verification Metadata & Utility Implementation --- */
 
+/*
+ * Contract: kira_art_parse_compiler_filter
+ *   requires:   none (returns KIRA_ART_FILTER_UNKNOWN if filter_str == NULL or unrecognized).
+ *   ensures:    maps ART compiler-filter string to kira_art_compiler_filter_t enum.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 kira_art_compiler_filter_t kira_art_parse_compiler_filter(const char *filter_str) {
     if (filter_str == NULL) {
         return KIRA_ART_FILTER_UNKNOWN;
@@ -816,6 +888,13 @@ kira_art_compiler_filter_t kira_art_parse_compiler_filter(const char *filter_str
     return KIRA_ART_FILTER_UNKNOWN;
 }
 
+/*
+ * Contract: kira_art_filter_has_aot_code
+ *   requires:   none.
+ *   ensures:    returns true iff filter produces AOT native code.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_art_filter_has_aot_code(kira_art_compiler_filter_t filter) {
     switch (filter) {
         case KIRA_ART_FILTER_SPACE_PROFILE:
@@ -830,16 +909,37 @@ bool kira_art_filter_has_aot_code(kira_art_compiler_filter_t filter) {
     }
 }
 
+/*
+ * Contract: kira_art_oat_is_pic
+ *   requires:   none (returns false if hdr == NULL).
+ *   ensures:    returns true iff OAT KV store contains pic=true.
+ *   terminates: bounded by KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    none (pure).
+ */
 bool kira_art_oat_is_pic(const kira_art_oat_header_t *hdr) {
     const char *v = kira_art_oat_get_kv(hdr, "pic");
     return v != NULL && strcmp(v, "true") == 0;
 }
 
+/*
+ * Contract: kira_art_oat_is_debuggable
+ *   requires:   none (returns false if hdr == NULL).
+ *   ensures:    returns true iff OAT KV store contains debuggable=true.
+ *   terminates: bounded by KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    none (pure).
+ */
 bool kira_art_oat_is_debuggable(const kira_art_oat_header_t *hdr) {
     const char *v = kira_art_oat_get_kv(hdr, "debuggable");
     return v != NULL && strcmp(v, "true") == 0;
 }
 
+/*
+ * Contract: kira_art_isa_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated ISA name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_art_isa_name(kira_art_isa_t isa) {
     switch (isa) {
         case KIRA_ART_ISA_NONE:    return "none";
@@ -853,6 +953,13 @@ const char *kira_art_isa_name(kira_art_isa_t isa) {
     }
 }
 
+/*
+ * Contract: kira_art_vdex_section_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated VDEX section name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_art_vdex_section_name(uint32_t section_kind) {
     switch (section_kind) {
         case KIRA_ART_VDEX_SECTION_CHECKSUM:          return "checksum";
@@ -863,6 +970,13 @@ const char *kira_art_vdex_section_name(uint32_t section_kind) {
     }
 }
 
+/*
+ * Contract: kira_art_compiler_filter_name
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated compiler-filter name string.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_art_compiler_filter_name(kira_art_compiler_filter_t filter) {
     switch (filter) {
         case KIRA_ART_FILTER_ASSUME_VERIFIED:    return "assume-verified";
@@ -879,6 +993,13 @@ const char *kira_art_compiler_filter_name(kira_art_compiler_filter_t filter) {
     }
 }
 
+/*
+ * Contract: kira_art_strerror
+ *   requires:   none.
+ *   ensures:    returns static NUL-terminated diagnostic string for any err code.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 const char *kira_art_strerror(int err) {
     switch (err) {
         case KIRA_ART_OK:                return "ok";
@@ -1073,6 +1194,13 @@ static size_t kira_art_dm_build_entry(uint8_t    *dst,
     return end;
 }
 
+/*
+ * Contract: kira_art_w28_selftest
+ *   requires:   none.
+ *   ensures:    verifies .dm profile traversal/ZIP-bomb guards and layer3 invariants.
+ *   terminates: O(1).
+ *   effects:    allocates/frees temporary 2 MiB hugepage test buffer.
+ */
 int kira_art_w28_selftest(void) {
     uint8_t buf[256];
     kira_art_dm_verdict_t v;
@@ -1116,6 +1244,13 @@ int kira_art_w28_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_art_layer3_selftest
+ *   requires:   none.
+ *   ensures:    verifies >4 MiB inspect cap, 2 MiB hugepage alloc, and 16 KiB OAT exec alignment.
+ *   terminates: O(1).
+ *   effects:    allocates/frees temporary 2 MiB hugepage test buffer.
+ */
 int kira_art_layer3_selftest(void) {
     /* 1. Verify lifted file inspect cap (> 1 MiB, > 4 MiB) and 2 MiB HugePage allocation */
     if (KIRA_ART_MAX_FILE_INSPECT_BYTES <= (size_t)4U * 1024U * 1024U) {

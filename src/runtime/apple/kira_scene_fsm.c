@@ -25,6 +25,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/*
+ * Contract: is_valid_state
+ *   requires:   none.
+ *   ensures:    returns true iff st is a defined kira_scene_state_t enum value.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_valid_state(kira_scene_state_t st) {
     switch (st) {
     case KIRA_SCENE_UNATTACHED:
@@ -38,6 +45,13 @@ static bool is_valid_state(kira_scene_state_t st) {
     }
 }
 
+/*
+ * Contract: is_legal_transition
+ *   requires:   none.
+ *   ensures:    returns true iff cur -> next is a legal UIScene FSM transition.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_legal_transition(kira_scene_state_t cur, kira_scene_state_t next) {
     if (!is_valid_state(cur) || !is_valid_state(next) || cur == next) {
         return false;
@@ -71,6 +85,13 @@ static bool is_legal_transition(kira_scene_state_t cur, kira_scene_state_t next)
     }
 }
 
+/*
+ * Contract: find_scene_slot
+ *   requires:   tbl may be NULL; tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    returns pointer to matching slot or NULL if not found/invalid.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    none (read-only)
+ */
 static kira_scene_entry_t *find_scene_slot(kira_scene_table_t *tbl, uint32_t scene_id) {
     if (tbl == NULL || tbl->count > KIRA_SCENE_MAX_SLOTS) {
         return NULL;
@@ -83,6 +104,13 @@ static kira_scene_entry_t *find_scene_slot(kira_scene_table_t *tbl, uint32_t sce
     return NULL;
 }
 
+/*
+ * Contract: saturating_add_u64
+ *   requires:   none.
+ *   ensures:    returns a + b clamped to UINT64_MAX on overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
     if (a > UINT64_MAX - b) {
         return UINT64_MAX;
@@ -90,6 +118,13 @@ static uint64_t saturating_add_u64(uint64_t a, uint64_t b) {
     return a + b;
 }
 
+/*
+ * Contract: is_better_jetsam_victim
+ *   requires:   cand != NULL.
+ *   ensures:    returns true iff cand is strictly preferred for JetSam eviction over best.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool is_better_jetsam_victim(const kira_scene_entry_t *cand,
                                     const kira_scene_entry_t *best) {
     if (best == NULL) {
@@ -107,6 +142,13 @@ static bool is_better_jetsam_victim(const kira_scene_entry_t *cand,
     return cand->scene_id < best->scene_id;
 }
 
+/*
+ * Contract: kira_scene_table_init
+ *   requires:   tbl may be NULL (no-op).
+ *   ensures:    zero-initializes *tbl.
+ *   terminates: O(1)
+ *   effects:    writes *tbl.
+ */
 void kira_scene_table_init(kira_scene_table_t *tbl) {
     if (tbl == NULL) {
         return;
@@ -114,6 +156,13 @@ void kira_scene_table_init(kira_scene_table_t *tbl) {
     memset(tbl, 0, sizeof(*tbl));
 }
 
+/*
+ * Contract: kira_scene_register
+ *   requires:   tbl != NULL, scene_id != 0, pid > 1, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    registers scene_id in KIRA_SCENE_UNATTACHED state or returns negative errno.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    updates *tbl on success.
+ */
 int kira_scene_register(kira_scene_table_t *tbl,
                         uint32_t scene_id,
                         int32_t pid,
@@ -144,6 +193,13 @@ int kira_scene_register(kira_scene_table_t *tbl,
     return 0;
 }
 
+/*
+ * Contract: kira_scene_unregister
+ *   requires:   tbl != NULL, scene_id != 0, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    removes scene_id from *tbl, compacting slots, or returns -ENOENT/-EINVAL.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    updates *tbl on success.
+ */
 int kira_scene_unregister(kira_scene_table_t *tbl, uint32_t scene_id) {
     if (tbl == NULL || scene_id == 0U || tbl->count > KIRA_SCENE_MAX_SLOTS) {
         return -EINVAL;
@@ -166,6 +222,13 @@ int kira_scene_unregister(kira_scene_table_t *tbl, uint32_t scene_id) {
     return -ENOENT;
 }
 
+/*
+ * Contract: kira_scene_transition
+ *   requires:   tbl != NULL, scene_id != 0, valid next state, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    transitions scene_id iff legal, updating bg_enter_ms/frozen; else -EINVAL/-ENOENT.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    mutates matching slot in *tbl on success.
+ */
 int kira_scene_transition(kira_scene_table_t *tbl,
                           uint32_t scene_id,
                           kira_scene_state_t next,
@@ -208,6 +271,13 @@ int kira_scene_transition(kira_scene_table_t *tbl,
     return 0;
 }
 
+/*
+ * Contract: kira_scene_reap_expired_bg
+ *   requires:   tbl may be NULL; if out_suspended_ids != NULL, capacity >= max_out.
+ *   ensures:    suspends BACKGROUND scenes exceeding KIRA_SCENE_BG_BUDGET_MS and returns count.
+ *   terminates: O(min(tbl->count, KIRA_SCENE_MAX_SLOTS))
+ *   effects:    mutates expired slots in *tbl and writes up to max_out entries to out_suspended_ids.
+ */
 uint32_t kira_scene_reap_expired_bg(kira_scene_table_t *tbl,
                                     uint64_t now_ms,
                                     uint32_t *out_suspended_ids,
@@ -240,6 +310,14 @@ uint32_t kira_scene_reap_expired_bg(kira_scene_table_t *tbl,
     return reaped;
 }
 
+/*
+ * Contract: kira_scene_pick_jetsam_victim
+ *   requires:   tbl != NULL, out_scene_id != NULL, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    if total_rss_kb > mem_limit_kb and an eligible SUSPENDED/BACKGROUND scene exists,
+ *               writes its scene_id to *out_scene_id and returns 0; else -ENOENT/-EINVAL.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    writes *out_scene_id on 0.
+ */
 int kira_scene_pick_jetsam_victim(const kira_scene_table_t *tbl,
                                   uint64_t mem_limit_kb,
                                   uint32_t *out_scene_id) {
@@ -278,6 +356,13 @@ int kira_scene_pick_jetsam_victim(const kira_scene_table_t *tbl,
     return 0;
 }
 
+/*
+ * Contract: kira_scene_apply_posix_freeze
+ *   requires:   pid > 1, pid != getpid(), freeze in {0, 1}.
+ *   ensures:    sends SIGSTOP (freeze==1) or SIGCONT (freeze==0) to pid; returns 0 or -errno.
+ *   terminates: O(1) syscall.
+ *   effects:    signals target process pid.
+ */
 int kira_scene_apply_posix_freeze(int32_t pid, int freeze) {
     if (pid <= 1 || pid == (int32_t)getpid()) {
         return -EINVAL;
@@ -295,6 +380,13 @@ int kira_scene_apply_posix_freeze(int32_t pid, int freeze) {
     return 0;
 }
 
+/*
+ * Contract: kira_scene_settings_init
+ *   requires:   settings may be NULL (no-op).
+ *   ensures:    initializes *settings with scene_id and scale_factor = 1.
+ *   terminates: O(1)
+ *   effects:    writes *settings.
+ */
 void kira_scene_settings_init(kira_scene_settings_t *settings, uint32_t scene_id) {
     if (settings == NULL) {
         return;
@@ -304,6 +396,13 @@ void kira_scene_settings_init(kira_scene_settings_t *settings, uint32_t scene_id
     settings->scale_factor = 1U;
 }
 
+/*
+ * Contract: kira_scene_settings_bump
+ *   requires:   settings != NULL, settings->scene_id != 0.
+ *   ensures:    increments settings_seq or returns -EOVERFLOW/-EINVAL.
+ *   terminates: O(1)
+ *   effects:    mutates settings->settings_seq.
+ */
 int kira_scene_settings_bump(kira_scene_settings_t *settings) {
     if (settings == NULL || settings->scene_id == 0U) {
         return -EINVAL;
@@ -315,6 +414,13 @@ int kira_scene_settings_bump(kira_scene_settings_t *settings) {
     return 0;
 }
 
+/*
+ * Contract: kira_scene_catransaction_commit
+ *   requires:   settings != NULL, settings->scene_id != 0.
+ *   ensures:    advances committed_seq to seq iff committed_seq <= seq <= settings_seq.
+ *   terminates: O(1)
+ *   effects:    mutates settings->committed_seq.
+ */
 int kira_scene_catransaction_commit(kira_scene_settings_t *settings, uint64_t seq) {
     if (settings == NULL || settings->scene_id == 0U) {
         return -EINVAL;
@@ -326,6 +432,13 @@ int kira_scene_catransaction_commit(kira_scene_settings_t *settings, uint64_t se
     return 0;
 }
 
+/*
+ * Contract: kira_scene_commit_barrier
+ *   requires:   settings != NULL, settings->scene_id != 0.
+ *   ensures:    returns 0 iff committed_seq == settings_seq; -EBUSY if pending; -EINVAL if invalid.
+ *   terminates: O(1)
+ *   effects:    none (read-only)
+ */
 int kira_scene_commit_barrier(const kira_scene_settings_t *settings) {
     if (settings == NULL || settings->scene_id == 0U) {
         return -EINVAL;
@@ -339,6 +452,13 @@ int kira_scene_commit_barrier(const kira_scene_settings_t *settings) {
     return 0;
 }
 
+/*
+ * Contract: kira_scene_sample_proc_rss_kb
+ *   requires:   pid > 0, out_rss_kb != NULL.
+ *   ensures:    reads /proc/<pid>/statm with O_NOFOLLOW and writes overflow-checked RSS KiB to *out_rss_kb.
+ *   terminates: bounded I/O (< 128 B read).
+ *   effects:    opens/reads/closes /proc/<pid>/statm; writes *out_rss_kb.
+ */
 int kira_scene_sample_proc_rss_kb(int32_t pid, uint64_t *out_rss_kb) {
     if (pid <= 0 || out_rss_kb == NULL) {
         return -EINVAL;
@@ -417,6 +537,13 @@ int kira_scene_sample_proc_rss_kb(int32_t pid, uint64_t *out_rss_kb) {
     return 0;
 }
 
+/*
+ * Contract: kira_scene_refresh_rss
+ *   requires:   tbl != NULL, scene_id != 0, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    samples RSS for scene_id and updates slot->rss_kb on 0; else -EINVAL/-ENOENT/-errno.
+ *   terminates: O(tbl->count) + bounded /proc read.
+ *   effects:    mutates slot->rss_kb on success.
+ */
 int kira_scene_refresh_rss(kira_scene_table_t *tbl, uint32_t scene_id) {
     if (tbl == NULL || scene_id == 0U || tbl->count > KIRA_SCENE_MAX_SLOTS) {
         return -EINVAL;
@@ -460,6 +587,13 @@ static bool is_valid_cgroup_dir(const char *cgroup_dir) {
     return true;
 }
 
+/*
+ * Contract: kira_scene_apply_cgroup_freeze
+ *   requires:   cgroup_dir valid (no '..', '\\', or control chars), freeze in {0, 1}.
+ *   ensures:    opens cgroup_dir and cgroup.freeze with O_NOFOLLOW and writes "1\n" or "0\n".
+ *   terminates: bounded I/O (2 bytes write).
+ *   effects:    writes <cgroup_dir>/cgroup.freeze.
+ */
 int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze) {
     if (!is_valid_cgroup_dir(cgroup_dir)) {
         return -EINVAL;
@@ -509,6 +643,13 @@ int kira_scene_apply_cgroup_freeze(const char *cgroup_dir, int freeze) {
     return 0;
 }
 
+/*
+ * Contract: kira_scene_reap_and_freeze
+ *   requires:   tbl != NULL, tbl->count <= KIRA_SCENE_MAX_SLOTS.
+ *   ensures:    reaps expired BACKGROUND scenes to SUSPENDED and freezes via cgroup or SIGSTOP.
+ *   terminates: O(tbl->count) bounded by KIRA_SCENE_MAX_SLOTS.
+ *   effects:    mutates *tbl, out_frozen_ids, *out_frozen_count, and target cgroup/processes.
+ */
 int kira_scene_reap_and_freeze(kira_scene_table_t *tbl,
                                uint64_t now_ms,
                                const char *cgroup_dir,
@@ -576,6 +717,13 @@ int kira_scene_reap_and_freeze(kira_scene_table_t *tbl,
     return first_err;
 }
 
+/*
+ * Contract: waitpid_retry
+ *   requires:   pid > 0.
+ *   ensures:    retries waitpid on EINTR; returns 0 iff rc == pid.
+ *   terminates: until child state change.
+ *   effects:    reaps/waits on child pid; writes *status if non-NULL.
+ */
 static int waitpid_retry(pid_t pid, int *status, int options) {
     pid_t rc;
     do {
@@ -584,6 +732,14 @@ static int waitpid_retry(pid_t pid, int *status, int options) {
     return (rc == pid) ? 0 : -1;
 }
 
+/*
+ * Contract: kira_scene_fsm_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff FSM transitions, bg reap, JetSam, SIGSTOP/SIGCONT,
+ *               CATransaction barrier, /proc RSS, and cgroup.freeze tests pass.
+ *   terminates: bounded (forked test children are SIGKILLed and reaped).
+ *   effects:    forks temporary test children and creates/removes temporary /tmp cgroup dir.
+ */
 int kira_scene_fsm_selftest(void) {
     kira_scene_table_t tbl;
     kira_scene_table_init(&tbl);
@@ -746,7 +902,7 @@ int kira_scene_fsm_selftest(void) {
     if (mkdir(cg_dir, 0700) == 0) {
         char cg_file[96];
         (void)snprintf(cg_file, sizeof(cg_file), "%s/cgroup.freeze", cg_dir);
-        int cg_fd = open(cg_file, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+        int cg_fd = open(cg_file, O_CREAT | O_WRONLY | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (cg_fd >= 0) {
             (void)close(cg_fd);
             int cg_rc1 = kira_scene_apply_cgroup_freeze(cg_dir, 1);

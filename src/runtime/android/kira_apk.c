@@ -710,6 +710,13 @@ int kira_apk_inspect(const char *apk_path, kira_apk_info_t *out_info) {
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_apk_needs_houdini
+ *   requires:   none (returns false if info == NULL).
+ *   ensures:    returns true iff APK ships ARM/ARM64 native libs without x86_64.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_apk_needs_houdini(const kira_apk_info_t *info) {
     if (!info) {
         return false;
@@ -718,6 +725,13 @@ bool kira_apk_needs_houdini(const kira_apk_info_t *info) {
     return has_arm && !info->has_abi_x86_64;
 }
 
+/*
+ * Contract: kira_apk_abi_summary
+ *   requires:   info != NULL, out_buf != NULL, out_cap > 0.
+ *   ensures:    writes comma-separated ABI list (or "none") to out_buf; clears out_buf on overflow.
+ *   terminates: bounded by 4 ABI flags.
+ *   effects:    writes out_buf[0..out_cap-1].
+ */
 int kira_apk_abi_summary(const kira_apk_info_t *info, char *out_buf, size_t out_cap) {
     if (!info || !out_buf || out_cap == 0) {
         return KIRA_APK_ERR_ARGS;
@@ -752,6 +766,15 @@ int kira_apk_abi_summary(const kira_apk_info_t *info, char *out_buf, size_t out_
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_waydroid_install_cmd
+ *   requires:   apk_path != NULL, non-empty, no control chars, no leading '-', no "..";
+ *               out_buf != NULL, out_cap > 0.
+ *   ensures:    POSIX-single-quote escapes apk_path into "waydroid app install '...'";
+ *               clears out_buf[0] on error.
+ *   terminates: O(strlen(apk_path)).
+ *   effects:    writes out_buf[0..out_cap-1].
+ */
 int kira_waydroid_install_cmd(const char *apk_path, char *out_buf, size_t out_cap) {
     if (!apk_path || apk_path[0] == '\0' || !out_buf || out_cap == 0) {
         return KIRA_APK_ERR_ARGS;
@@ -800,6 +823,13 @@ int kira_waydroid_install_cmd(const char *apk_path, char *out_buf, size_t out_ca
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_waydroid_launch_cmd
+ *   requires:   package_name valid per kira_apk_validate_package_id; out_buf != NULL, out_cap > 0.
+ *   ensures:    formats "waydroid app launch <package_name>" into out_buf; clears out_buf[0] on error.
+ *   terminates: O(strlen(package_name)).
+ *   effects:    writes out_buf[0..out_cap-1].
+ */
 int kira_waydroid_launch_cmd(const char *package_name, char *out_buf, size_t out_cap) {
     if (!out_buf || out_cap == 0) {
         return KIRA_APK_ERR_ARGS;
@@ -816,6 +846,13 @@ int kira_waydroid_launch_cmd(const char *package_name, char *out_buf, size_t out
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_waydroid_session_cmd
+ *   requires:   action in {"start", "stop", "status"}; out_buf != NULL, out_cap > 0.
+ *   ensures:    formats "waydroid session <action>" into out_buf; clears out_buf[0] on error.
+ *   terminates: O(1).
+ *   effects:    writes out_buf[0..out_cap-1].
+ */
 int kira_waydroid_session_cmd(const char *action, char *out_buf, size_t out_cap) {
     if (!out_buf || out_cap == 0) {
         return KIRA_APK_ERR_ARGS;
@@ -888,6 +925,13 @@ int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: kira_apk_abi_compatible
+ *   requires:   none.
+ *   ensures:    returns true iff 64-bit host ABI matches apk_abi_flags (or ARM translation on x86_64).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 bool kira_apk_abi_compatible(uint32_t apk_abi_flags, uint32_t host_abi_mask, bool allow_translation) {
     uint32_t host64 = host_abi_mask & (KIRA_ABI_X86_64 | KIRA_ABI_ARM64_V8A);
     if (host64 == KIRA_ABI_NONE) return false;
@@ -895,6 +939,13 @@ bool kira_apk_abi_compatible(uint32_t apk_abi_flags, uint32_t host_abi_mask, boo
     return allow_translation && (host64 & KIRA_ABI_X86_64) != 0u && (apk_abi_flags & (KIRA_ABI_ARM64_V8A | KIRA_ABI_ARMEABI_V7A)) != 0u;
 }
 
+/*
+ * Contract: kira_apk_verify_selftest
+ *   requires:   none.
+ *   ensures:    verifies APK Signing Block v2/v3 and ABI compatibility invariants.
+ *   terminates: O(1).
+ *   effects:    none (uses bounded stack buffer only).
+ */
 int kira_apk_verify_selftest(void) {
     uint8_t img[162]; uint32_t flags = KIRA_APK_SIG_NONE;
     memset(img, 0, sizeof(img));

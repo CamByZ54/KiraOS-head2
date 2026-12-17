@@ -516,6 +516,52 @@ static void test_l3_deterministic_fuzz(void) {
     kira_l3_ring_destroy(&ring);
 }
 
+static void test_l3_anomaly_guard_ctx_invariants(void) {
+    kira_unp_ctx_t ctx;
+    kira_unp_caps_t caps;
+    kira_l3_ring_t ring;
+
+    assert(kira_unp_init(&ctx) == KIRA_UNP_OK);
+    assert(kira_l3_ring_init_huge(&ring, KIRA_L3_RING_MIN_CAP) == KIRA_UNP_OK);
+
+    memset(&caps, 0, sizeof(caps));
+    caps.has_uring = true;
+    caps.has_single_issuer = true;
+    caps.has_defer_taskrun = true;
+    caps.has_registered_ring = true;
+    caps.has_send_zc = true;
+    caps.payload_bytes = KIRA_UNP_SEND_ZC_MIN_BYTES;
+    caps.landlock_abi = 6u; /* TSYNC degraded */
+    assert(kira_unp_select_backend(&ctx, &caps) == KIRA_UNP_OK);
+
+    /* Valid ctx + 4096 B payload + degraded TSYNC (+12) < block threshold */
+    int8_t ok_score = kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u);
+    assert(ok_score >= 12 && ok_score < KIRA_L3_Q7_ANOMALY_BLOCK);
+
+    /* Sub-4 KiB payload when send_zc_enabled adds +32 */
+    assert(kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 64u) >= 44);
+
+    /* Tampered ctx: SQPOLL, missing required flags, bad magic -> fail-closed 127 */
+    kira_unp_ctx_t bad = ctx;
+    bad.effective_setup_flags |= KIRA_UNP_SETUP_SQPOLL;
+    assert(kira_l3_ring_anomaly_guard_i8(&ring, &bad, 0u, 4096u) == 127);
+
+    bad = ctx;
+    bad.effective_setup_flags &= ~KIRA_UNP_SETUP_DEFER_TASKRUN;
+    assert(kira_l3_ring_anomaly_guard_i8(&ring, &bad, 0u, 4096u) == 127);
+
+    bad = ctx;
+    bad.magic ^= 1u;
+    assert(kira_l3_ring_anomaly_guard_i8(&ring, &bad, 0u, 4096u) == 127);
+
+    /* IOSQE_ASYNC + provided buffer ring -> fail-closed 127 */
+    bad = ctx;
+    bad.has_provided_buf_ring = true;
+    assert(kira_l3_ring_anomaly_guard_i8(&ring, &bad, KIRA_UNP_SQE_ASYNC, 4096u) == 127);
+
+    kira_l3_ring_destroy(&ring);
+}
+
 int main(void) {
     assert(kira_unp_selftest() == KIRA_UNP_OK);
     test_null_and_malformed_ctx();
@@ -526,6 +572,7 @@ int main(void) {
     test_l3_overflow_wraparound_and_no_4mib_cap();
     test_l3_csq_crafted_tokens_and_saturation();
     test_l3_deterministic_fuzz();
+    test_l3_anomaly_guard_ctx_invariants();
 
     printf("test_adversarial_io: PASS (selftest + targeted + %u fuzz iterations + L3 ring/CSQ)\n",
            FUZZ_ITERATIONS);

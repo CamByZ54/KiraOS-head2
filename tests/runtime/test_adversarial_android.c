@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "kira_adb.h"
 #include "kira_android_aab.h"
@@ -750,6 +751,66 @@ static void test_additional_modules_adversarial(void) {
     free(wcfg);
 }
 
+static void test_contract_and_symlink_hardening(void) {
+    /* 1. O_NOFOLLOW symlink rejection across file-opening parsers */
+    const char *tgt = "/tmp/kira_adv_symlink_target.bin";
+    const char *lnk = "/tmp/kira_adv_symlink_link.bin";
+    unlink(lnk);
+    unlink(tgt);
+    FILE *fp = fopen(tgt, "wb");
+    if (fp != NULL) {
+        static const uint8_t pad[128] = {0};
+        fwrite(pad, 1U, sizeof(pad), fp);
+        fclose(fp);
+        if (symlink(tgt, lnk) == 0) {
+            kira_apk_info_t apk_info;
+            kira_dex_info_t dex_info;
+            kira_art_file_info_t art_info;
+            CHECK(kira_apk_inspect(lnk, &apk_info) == KIRA_APK_ERR_IO);
+            CHECK(kira_dex_parse_file(lnk, &dex_info) == KIRA_DEX_ERR_IO);
+            CHECK(kira_art_parse_file(lnk, &art_info) == KIRA_ART_ERR_IO);
+            unlink(lnk);
+        }
+        unlink(tgt);
+    }
+
+    /* 2. APK Zip-Slip vectors: drive letters, double slashes, dot segments, backslashes */
+    CHECK(kira_apk_is_safe_zip_entry("C:classes.dex") == 0);
+    CHECK(kira_apk_is_safe_zip_entry("lib//arm64-v8a/liba.so") == 0);
+    CHECK(kira_apk_is_safe_zip_entry("./AndroidManifest.xml") == 0);
+    CHECK(kira_apk_is_safe_zip_entry("lib\\x86_64\\liba.so") == 0);
+    CHECK(kira_apk_is_safe_zip_entry("lib/arm64-v8a/libapp.so") == 1);
+
+    /* 3. DEX 5-byte ULEB128 32-bit overflow & truncation */
+    const uint8_t uleb_ovf[5] = { 0x80U, 0x80U, 0x80U, 0x80U, 0x10U };
+    uint32_t uval = 0U;
+    size_t ucons = 0U;
+    CHECK(kira_dex_decode_uleb128(uleb_ovf, sizeof(uleb_ovf), 0U, &uval, &ucons) == KIRA_DEX_ERR_ULEB128);
+    const uint8_t uleb_trunc[2] = { 0x80U, 0x80U };
+    CHECK(kira_dex_decode_uleb128(uleb_trunc, sizeof(uleb_trunc), 0U, &uval, &ucons) == KIRA_DEX_ERR_TRUNCATED);
+
+    /* 4. ART .dm drive-letter traversal & zero-compressed ZIP-bomb */
+    uint8_t dm_bad[64];
+    memset(dm_bad, 0, sizeof(dm_bad));
+    dm_bad[0] = 0x50U; dm_bad[1] = 0x4BU; dm_bad[2] = 0x03U; dm_bad[3] = 0x04U;
+    dm_bad[18] = 4U; dm_bad[22] = 4U; /* comp=4, uncomp=4 */
+    dm_bad[26] = 14U; /* name_len=14: "C:primary.prof" */
+    memcpy(dm_bad + 30U, "C:primary.prof", 14U);
+    kira_art_dm_verdict_t dm_v;
+    CHECK(kira_art_validate_dm_profile(dm_bad, 48U, &dm_v) == -EPERM && dm_v.rejected_path_traversal);
+
+    dm_bad[18] = 0U; dm_bad[22] = 16U; /* comp=0, uncomp=16 */
+    dm_bad[26] = 12U;
+    memcpy(dm_bad + 30U, "primary.prof", 12U);
+    CHECK(kira_art_validate_dm_profile(dm_bad, 42U, &dm_v) == -EFBIG && dm_v.rejected_zip_bomb);
+
+    /* 5. AAB split filename traversal & drive-letter vectors */
+    kira_aab_split_t aab_split;
+    CHECK(kira_aab_parse_split_filename("C:base.apk", &aab_split) == KIRA_AAB_ERR_UNSAFE_INPUT);
+    CHECK(kira_aab_parse_split_filename("dir//base.apk", &aab_split) == KIRA_AAB_ERR_UNSAFE_INPUT);
+    CHECK(kira_aab_parse_split_filename("./base.apk", &aab_split) == KIRA_AAB_ERR_UNSAFE_INPUT);
+}
+
 int main(void) {
     test_apk_adversarial();
     test_manifest_adversarial();
@@ -759,6 +820,7 @@ int main(void) {
     test_ipc_and_guard_adversarial();
     test_hardened_edge_cases();
     test_additional_modules_adversarial();
+    test_contract_and_symlink_hardening();
     run_mutational_fuzz();
 
     printf("PASS: test_adversarial_android (checks=%" PRIu64 ", fuzz_runs=%" PRIu64 ")\n",

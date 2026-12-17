@@ -5810,12 +5810,15 @@ static int kira_jetfuel_read_starttime(pid_t pid, uint64_t *out_ticks) {
     if (pn <= 0 || (size_t)pn >= sizeof(path)) {
         return -EINVAL;
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return -errno;
     }
     char buf[1024];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1U);
+    ssize_t n = 0;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1U);
+    } while (n < 0 && errno == EINTR);
     int saved_err = errno;
     close(fd);
     if (n <= 0) {
@@ -6819,8 +6822,18 @@ __attribute__((noinline)) static int selftest_check_sandbox(void) {
  */
 static int read_sysctl_long(const char *path, long *out) {
     if (!path || !out) return -1;
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
     char buf[64];
     if (!fgets(buf, sizeof(buf), f)) {
         fclose(f);

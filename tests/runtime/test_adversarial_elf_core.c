@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Deterministic replayable PRNG (xorshift64) */
 static uint64_t g_seed_state = 0x9E3779B97F4A7C15ULL;
@@ -415,8 +416,28 @@ static void test_adversarial_ebpf_elf(void) {
     }
 }
 
+static void test_adversarial_elf_dyn_path_security(void) {
+    kira_elfdyn_info_t info;
+
+    /* Reject '..' path traversal segments */
+    assert(kira_elfdyn_parse_file("..", &info) == KIRA_ELFDYN_ERR_ARGS);
+    assert(kira_elfdyn_parse_file("../proc/self/exe", &info) == KIRA_ELFDYN_ERR_ARGS);
+    assert(kira_elfdyn_parse_file("/tmp/../proc/self/exe", &info) == KIRA_ELFDYN_ERR_ARGS);
+    assert(kira_elfdyn_parse_file("/tmp/foo/..", &info) == KIRA_ELFDYN_ERR_ARGS);
+
+    /* Reject non-/proc/self/exe symlinks via O_NOFOLLOW */
+    char link_path[128];
+    snprintf(link_path, sizeof(link_path), "/tmp/kira_test_elfdyn_sym_%ld", (long)getpid());
+    (void)unlink(link_path);
+    if (symlink("/proc/self/exe", link_path) == 0) {
+        assert(kira_elfdyn_parse_file(link_path, &info) == KIRA_ELFDYN_ERR_IO);
+        (void)unlink(link_path);
+    }
+}
+
 int main(void) {
     test_adversarial_elf_dyn();
+    test_adversarial_elf_dyn_path_security();
     test_adversarial_elf_sym();
     test_adversarial_elf_reloc();
     test_adversarial_elf_ldso();
