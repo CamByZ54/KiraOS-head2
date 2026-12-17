@@ -34,11 +34,16 @@ _Static_assert(sizeof(kira_vdf_library_list_t) > 32768U,
 #include <unistd.h>
 
 #if defined(__linux__)
+#include <sys/ioctl.h>
 #include <sys/syscall.h>
 #if defined(__has_include)
 #if __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
 #define KIRA_STEAM_HAS_LINUX_OPENAT2_H 1
+#endif
+#if __has_include(<linux/ntsync.h>)
+#include <linux/ntsync.h>
+#define KIRA_STEAM_HAS_LINUX_NTSYNC_H 1
 #endif
 #endif
 #ifndef RESOLVE_NO_MAGICLINKS
@@ -50,6 +55,37 @@ _Static_assert(sizeof(kira_vdf_library_list_t) > 32768U,
 #ifndef RESOLVE_BENEATH
 #define RESOLVE_BENEATH 0x08ULL
 #endif
+
+#if defined(KIRA_STEAM_HAS_LINUX_NTSYNC_H)
+typedef struct ntsync_sem_args  kira_ntsync_sem_args_t;
+typedef struct ntsync_wait_args kira_ntsync_wait_args_t;
+#define KIRA_NTSYNC_IOC_CREATE_SEM NTSYNC_IOC_CREATE_SEM
+#define KIRA_NTSYNC_IOC_WAIT_ANY   NTSYNC_IOC_WAIT_ANY
+#define KIRA_NTSYNC_IOC_WAIT_ALL   NTSYNC_IOC_WAIT_ALL
+#else
+/* Fallback Linux /dev/ntsync UAPI definitions when <linux/ntsync.h> is absent */
+typedef struct kira_ntsync_sem_args {
+    uint32_t count;
+    uint32_t max;
+} kira_ntsync_sem_args_t;
+
+typedef struct kira_ntsync_wait_args {
+    uint64_t timeout;
+    uint64_t objs;
+    uint32_t count;
+    uint32_t index;
+    uint32_t flags;
+    uint32_t pad;
+    uint64_t owner;
+    uint64_t alert;
+} kira_ntsync_wait_args_t;
+
+#define KIRA_NTSYNC_IOC_CREATE_SEM _IOW('N', 0x80, kira_ntsync_sem_args_t)
+#define KIRA_NTSYNC_IOC_WAIT_ANY   _IOWR('N', 0x82, kira_ntsync_wait_args_t)
+#define KIRA_NTSYNC_IOC_WAIT_ALL   _IOWR('N', 0x83, kira_ntsync_wait_args_t)
+#endif
+
+#define KIRA_NTSYNC_MAX_WAIT_OBJS 64U
 #endif /* __linux__ */
 
 /* -------------------------------------------------------------------------
@@ -1822,17 +1858,168 @@ void *kira_steam_library_arena_ptr(const kira_steam_library_arena_t *arena) {
 }
 
 /*
+ * Contract: kira_steam_probe_ntsync
+ *   requires:   out_has_ntsync != NULL.
+ *   ensures:    probes /dev/ntsync with O_NOFOLLOW | O_CLOEXEC and fstat S_ISCHR;
+ *               sets *out_has_ntsync = 1 if present and accessible, else 0.
+ *               Never hard-fails when /dev/ntsync is absent or unprivileged.
+ *   terminates: O(1) (single open/fstat/close).
+ *   effects:    mutates *out_has_ntsync.
+ */
+static int kira_steam_probe_ntsync(int *out_has_ntsync) {
+    if (out_has_ntsync == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_has_ntsync = 0;
+
+#if defined(__linux__)
+    int fd = open("/dev/ntsync", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        int err = errno;
+        if (err == ENOENT || err == ENODEV || err == ENXIO ||
+            err == EACCES || err == EPERM || err == ELOOP ||
+            err == ENOTDIR) {
+            return KIRA_STEAM_OK;
+        }
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    struct stat st;
+    int rc = fstat(fd, &st);
+    (void)close(fd);
+    if (rc == 0 && S_ISCHR(st.st_mode)) {
+        *out_has_ntsync = 1;
+    }
+#endif
+    return KIRA_STEAM_OK;
+}
+
+/*
+ * Contract: kira_steam_ntsync_create_sem
+ *   requires:   ntsync_fd >= 0, max > 0, count <= max, out_sem_fd != NULL.
+ *   ensures:    issues KIRA_NTSYNC_IOC_CREATE_SEM when supported and stores
+ *               returned semaphore fd in *out_sem_fd; sets *out_sem_fd = -1 on
+ *               error or unsupported kernel.
+ *   terminates: O(1) single ioctl.
+ *   effects:    mutates *out_sem_fd; may allocate a kernel ntsync fd.
+ */
+static int kira_steam_ntsync_create_sem(int ntsync_fd,
+                                        uint32_t count,
+                                        uint32_t max,
+                                        int *out_sem_fd) {
+    if (out_sem_fd == NULL) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_sem_fd = -1;
+    if (ntsync_fd < 0 || max == 0U || count > max) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+
+#if defined(__linux__)
+    kira_ntsync_sem_args_t args;
+    memset(&args, 0, sizeof(args));
+    args.count = count;
+    args.max = max;
+
+    int sem_fd = ioctl(ntsync_fd, KIRA_NTSYNC_IOC_CREATE_SEM, &args);
+    if (sem_fd < 0) {
+        return KIRA_STEAM_ERR_IO;
+    }
+    *out_sem_fd = sem_fd;
+    return KIRA_STEAM_OK;
+#else
+    (void)ntsync_fd;
+    (void)count;
+    (void)max;
+    return KIRA_STEAM_ERR_IO;
+#endif
+}
+
+/*
+ * Contract: kira_steam_ntsync_wait_any
+ *   requires:   ntsync_fd >= 0, objs != NULL, 0 < count <= KIRA_NTSYNC_MAX_WAIT_OBJS,
+ *               all objs[i] >= 0, out_index != NULL.
+ *   ensures:    issues KIRA_NTSYNC_IOC_WAIT_ANY with stack-local bounded obj
+ *               array (<= 256 bytes) and stores signaled index in *out_index.
+ *   terminates: O(count) copy + single kernel ioctl.
+ *   effects:    mutates *out_index on success.
+ */
+static int kira_steam_ntsync_wait_any(int ntsync_fd,
+                                      const int *objs,
+                                      uint32_t count,
+                                      uint64_t timeout_ns,
+                                      uint32_t *out_index) {
+    if (ntsync_fd < 0 || objs == NULL || out_index == NULL ||
+        count == 0U || count > KIRA_NTSYNC_MAX_WAIT_OBJS) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_index = 0U;
+
+#if defined(__linux__)
+    uint32_t obj_ids[KIRA_NTSYNC_MAX_WAIT_OBJS];
+    for (uint32_t i = 0U; i < count; i++) {
+        if (objs[i] < 0) {
+            return KIRA_STEAM_ERR_ARGS;
+        }
+        obj_ids[i] = (uint32_t)objs[i];
+    }
+
+    kira_ntsync_wait_args_t args;
+    memset(&args, 0, sizeof(args));
+    args.timeout = timeout_ns;
+    args.objs = (uint64_t)(uintptr_t)obj_ids;
+    args.count = count;
+
+    if (ioctl(ntsync_fd, KIRA_NTSYNC_IOC_WAIT_ANY, &args) < 0) {
+        return KIRA_STEAM_ERR_IO;
+    }
+    *out_index = args.index;
+    return KIRA_STEAM_OK;
+#else
+    (void)timeout_ns;
+    return KIRA_STEAM_ERR_IO;
+#endif
+}
+
+/*
  * Contract: kira_steam_compat_selftest
  *   requires:   none.
  *   ensures:    verifies HugePage advise, bounded ACF parsing, library arena,
  *               shrunk launch_cmd, structured argv/envp, openat2(RESOLVE_NO_SYMLINKS)
- *               FD pinning, and strict component-by-component symlink rejection.
+ *               FD pinning, strict component-by-component symlink rejection, and
+ *               graceful /dev/ntsync probe & wrapper fail-closed validation.
  *   terminates: bounded by temp directory creation, checks, and cleanup.
  *   effects:    creates and removes temporary files/dirs under /tmp.
  */
 int kira_steam_compat_selftest(void) {
     if (!kira_huge_selftest()) {
         return KIRA_STEAM_ERR_IO;
+    }
+
+    /* Probe /dev/ntsync (graceful fallback when absent) and wrapper arg guards */
+    {
+        int has_ntsync = -1;
+        int dummy_fd = -1;
+        uint32_t wait_idx = 0U;
+        const int bad_objs[1] = { -1 };
+        kira_compat_verdict_t verdict;
+
+        if (kira_steam_probe_ntsync(NULL) != KIRA_STEAM_ERR_ARGS ||
+            kira_steam_probe_ntsync(&has_ntsync) != KIRA_STEAM_OK ||
+            (has_ntsync != 0 && has_ntsync != 1)) {
+            return KIRA_STEAM_ERR_IO;
+        }
+        if (kira_steam_ntsync_create_sem(-1, 0U, 1U, &dummy_fd) != KIRA_STEAM_ERR_ARGS ||
+            kira_steam_ntsync_create_sem(0, 2U, 1U, &dummy_fd) != KIRA_STEAM_ERR_ARGS ||
+            kira_steam_ntsync_wait_any(-1, bad_objs, 1U, 0ULL, &wait_idx) != KIRA_STEAM_ERR_ARGS ||
+            kira_steam_ntsync_wait_any(0, bad_objs, 1U, 0ULL, &wait_idx) != KIRA_STEAM_ERR_ARGS) {
+            return KIRA_STEAM_ERR_ARGS;
+        }
+        if (kira_steam_resolve_compat_verdict(
+                KIRA_AC_NONE, 1, has_ntsync, &verdict) != KIRA_STEAM_OK ||
+            verdict.launchable != 1 || verdict.needs_ntsync != has_ntsync) {
+            return KIRA_STEAM_ERR_FORMAT;
+        }
     }
 
     kira_steam_game_t g;

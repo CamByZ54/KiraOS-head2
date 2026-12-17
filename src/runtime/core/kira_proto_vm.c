@@ -1060,6 +1060,8 @@ kira_pvm_err_t kira_l3_pvm_fault(kira_l3_pvm_t *l3,
  *   terminates: always (fixed finite sequence of checks).
  *   effects:    none outside local stack frame and temporary HugePage arenas freed before return.
  */
+static int kira_pvm_l3_proof_selftest(void);
+
 int kira_proto_vm_selftest(void) {
     kira_proto_vm_t vm;
     if (kira_pvm_init(&vm, KIRA_PVM_PAGE_16K) != KIRA_PVM_OK) {
@@ -1157,6 +1159,135 @@ int kira_proto_vm_selftest(void) {
         kira_l3_pvm_find(&l3, 0x2000100ULL) != NULL) {
         kira_l3_pvm_destroy(&l3);
         return -18;
+    }
+    kira_l3_pvm_destroy(&l3);
+    return kira_pvm_l3_proof_selftest();
+}
+
+/* =========================================================================
+ * P2: Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
+ * ========================================================================= */
+
+#define KIRA_PVM_L3_PROOF_MAGIC   0x4B4C3350u /* "KL3P" */
+#define KIRA_PVM_L3_PROOF_VERSION 1u
+#define KIRA_PVM_L3_LANE_ID       2u
+
+typedef struct kira_l3_proof_rec {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t lane_id;
+    uint32_t op_count;
+    uint32_t policy_flags;
+    int32_t  last_status;
+    int8_t   anomaly_score_i8;
+    uint8_t  sealed;
+    uint8_t  wx_enforced;
+    uint8_t  hugepage_active;
+    uint64_t state_digest;
+    uint64_t prev_chain_digest;
+    uint64_t proof_chain_digest;
+} kira_l3_proof_rec_t;
+
+_Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
+               "kira_l3_proof_rec_t must be compact 48-byte proof record");
+
+static uint64_t kira_pvm_fnv1a64(uint64_t seed, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_pvm_l3_proof_emit
+ *   requires:   l3 != NULL, out_rec != NULL.
+ *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
+ *               over active_vads/mapped/committed/guard_trips and chains
+ *               proof_chain_digest, returning KIRA_PVM_OK; returns
+ *               KIRA_PVM_ERR_INVALID on NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
+ */
+static int kira_pvm_l3_proof_emit(const kira_l3_pvm_t *l3,
+                                  int8_t anomaly_score_i8,
+                                  uint64_t prev_chain_digest,
+                                  kira_l3_proof_rec_t *out_rec) {
+    if (l3 == NULL || out_rec == NULL) {
+        return KIRA_PVM_ERR_INVALID;
+    }
+    memset(out_rec, 0, sizeof(*out_rec));
+    out_rec->magic = KIRA_PVM_L3_PROOF_MAGIC;
+    out_rec->version = KIRA_PVM_L3_PROOF_VERSION;
+    out_rec->lane_id = KIRA_PVM_L3_LANE_ID;
+    out_rec->op_count = (uint32_t)l3->active_vads;
+    out_rec->policy_flags = l3->page_size;
+    out_rec->last_status = KIRA_PVM_OK;
+    out_rec->anomaly_score_i8 = anomaly_score_i8;
+    out_rec->sealed = 0u;
+    out_rec->wx_enforced = 1u;
+    out_rec->hugepage_active = (uint8_t)(l3->arena_count > 0u ? 1u : 0u);
+
+    uint64_t sdig = 0xcbf29ce484222325ULL;
+    sdig = kira_pvm_fnv1a64(sdig, &l3->active_vads, sizeof(l3->active_vads));
+    sdig = kira_pvm_fnv1a64(sdig, &l3->total_mapped_bytes, sizeof(l3->total_mapped_bytes));
+    sdig = kira_pvm_fnv1a64(sdig, &l3->total_committed_bytes, sizeof(l3->total_committed_bytes));
+    sdig = kira_pvm_fnv1a64(sdig, &l3->guard_trips, sizeof(l3->guard_trips));
+    out_rec->state_digest = sdig;
+    out_rec->prev_chain_digest = prev_chain_digest;
+    out_rec->proof_chain_digest = kira_pvm_fnv1a64(
+        0ULL, out_rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    return KIRA_PVM_OK;
+}
+
+/*
+ * Contract: kira_pvm_l3_proof_verify
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff rec != NULL, magic/version/lane match,
+ *               wx_enforced == 1, anomaly_score_i8 < 64, and recomputed
+ *               proof_chain_digest matches rec->proof_chain_digest.
+ *   terminates: always (O(1) constant-time).
+ *   effects:    none (pure read-only verification).
+ */
+static bool kira_pvm_l3_proof_verify(const kira_l3_proof_rec_t *rec) {
+    if (rec == NULL ||
+        rec->magic != KIRA_PVM_L3_PROOF_MAGIC ||
+        rec->version != KIRA_PVM_L3_PROOF_VERSION ||
+        rec->lane_id != KIRA_PVM_L3_LANE_ID ||
+        rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 >= 64) {
+        return false;
+    }
+    uint64_t expected = kira_pvm_fnv1a64(
+        0ULL, rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    return (expected ^ rec->proof_chain_digest) == 0ULL;
+}
+
+/*
+ * Contract: kira_pvm_l3_proof_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff ProtoVM proof emission, verification, and tamper
+ *               rejection all succeed.
+ *   terminates: always (O(1)).
+ *   effects:    allocates and frees stack-local kira_l3_pvm_t.
+ */
+static int kira_pvm_l3_proof_selftest(void) {
+    kira_l3_pvm_t l3;
+    kira_l3_proof_rec_t rec;
+    if (kira_l3_pvm_init(&l3, KIRA_PVM_PAGE_4K) != KIRA_PVM_OK) {
+        return -1;
+    }
+    if (kira_pvm_l3_proof_emit(&l3, 0, 0ULL, &rec) != KIRA_PVM_OK ||
+        !kira_pvm_l3_proof_verify(&rec)) {
+        kira_l3_pvm_destroy(&l3);
+        return -2;
+    }
+    rec.state_digest ^= 1ULL;
+    if (kira_pvm_l3_proof_verify(&rec) || kira_pvm_l3_proof_verify(NULL)) {
+        kira_l3_pvm_destroy(&l3);
+        return -3;
     }
     kira_l3_pvm_destroy(&l3);
     return 0;

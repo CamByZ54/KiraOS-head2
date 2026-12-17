@@ -8,6 +8,9 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <errno.h>
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #include <unistd.h>
 #else
 #include <stdio.h>
@@ -122,40 +125,37 @@ static uint64_t read_u64_le(const uint8_t *src) {
 }
 
 /*
- * Advance a SplitMix64 deterministic fallback PRNG state by one step.
- *
- * Contract:
- *   requires:   state != NULL and *state is initialized.
- *   ensures:    Advances *state and returns a mixed 64-bit pseudo-random word;
- *               returns 0 if state == NULL.
- *   terminates: Always terminates in O(1) time.
- *   effects:    Mutates *state only.
- */
-static uint64_t splitmix64_next(uint64_t *state) {
-    if (state == NULL) {
-        return 0ULL;
-    }
-    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-/*
- * Fill dst[0..len-1] with OS CSPRNG bytes from /dev/urandom when available.
+ * Fill dst[0..len-1] with OS CSPRNG bytes via getrandom(2) on Linux (or /dev/urandom
+ * on non-Linux hosts), failing closed if entropy cannot be obtained.
  *
  * Contract:
  *   requires:   dst != NULL implies dst[0..len-1] is writable.
  *   ensures:    Returns true iff dst != NULL, len > 0, and exactly len bytes
- *               were read from /dev/urandom into dst[0..len-1]; else false.
- *   terminates: Always terminates after a single bounded read of len bytes.
- *   effects:    Opens/reads/closes /dev/urandom and writes dst[0..len-1].
+ *               were obtained from the OS CSPRNG into dst[0..len-1]; else false.
+ *   terminates: Always terminates after filling len bytes or failing closed on error.
+ *   effects:    Invokes getrandom(2) (or reads /dev/urandom) and writes dst[0..len-1].
  */
 static bool fill_os_random(uint8_t *dst, size_t len) {
     if (dst == NULL || len == 0U) {
         return false;
     }
-#if defined(__unix__) || defined(__APPLE__)
+#if defined(__linux__)
+    size_t got = 0U;
+    while (got < len) {
+        ssize_t n = getrandom(dst + got, len - got, 0U);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        got += (size_t)n;
+    }
+    return true;
+#elif defined(__unix__) || defined(__APPLE__)
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         return false;
@@ -612,9 +612,10 @@ int kira_elr_extract_interp(const uint8_t *elf_buf,
  *               *out_base aligned to eff_align (default 4096, power-of-two >= 4096)
  *               such that aligned_min <= *out_base and
  *               *out_base + aligned_span <= aligned_max <= KIRA_ELR_USER_ADDR_MAX.
- *               On error, *out_base = 0.
+ *               Fails closed (KIRA_ELR_ERR_NOMEM) if ASLR entropy from getrandom(2)
+ *               cannot be obtained. On error, *out_base = 0.
  *   terminates: Always terminates in O(1) time.
- *   effects:    Mutates *out_base; may read /dev/urandom when enable_aslr is true.
+ *   effects:    Mutates *out_base; invokes getrandom(2) when enable_aslr is true.
  */
 int kira_elr_compute_pie_base(uint16_t e_type,
                               uint64_t total_span,
@@ -674,13 +675,11 @@ int kira_elr_compute_pie_base(uint16_t e_type,
 
     uint64_t r = 0ULL;
     uint8_t rbytes[8];
-    if (fill_os_random(rbytes, sizeof(rbytes))) {
-        r = read_u64_le(rbytes);
-    } else {
-        uint64_t seed = aligned_min ^ aligned_max ^ aligned_span ^
-                        (uint64_t)(uintptr_t)out_base ^ 0x4B49524141534C52ULL;
-        r = splitmix64_next(&seed);
+    if (!fill_os_random(rbytes, sizeof(rbytes))) {
+        *out_base = 0ULL;
+        return KIRA_ELR_ERR_NOMEM;
     }
+    r = read_u64_le(rbytes);
 
     uint64_t slot = r % slots;
     if (slot > (UINT64_MAX - aligned_min) / eff_align) {
@@ -1233,9 +1232,10 @@ int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
  *   ensures:    On KIRA_ELR_OK, writes 16-byte-aligned SP to *out_sp and lays out
  *               strings, pointer tables, optional AT_RANDOM/AT_EXECFN payloads,
  *               and AT_NULL strictly within [stack_top_vaddr - stack_sz, stack_top_vaddr);
+ *               fails closed (KIRA_ELR_ERR_NOMEM) if AT_RANDOM getrandom(2) fails;
  *               returns KIRA_ELR_ERR_* on invalid args, limits, or overflow.
  *   terminates: Always terminates in O(argc + envc + auxv_count) time.
- *   effects:    Writes stack_buf and *out_sp; may read OS CSPRNG for AT_RANDOM.
+ *   effects:    Writes stack_buf and *out_sp; invokes getrandom(2) for AT_RANDOM.
  */
 int kira_elr_build_stack(uint8_t *stack_buf,
                          size_t stack_sz,
@@ -1344,15 +1344,11 @@ int kira_elr_build_stack(uint8_t *stack_buf,
         uint64_t r0 = 0ULL;
         uint64_t r1 = 0ULL;
         uint8_t rand_bytes[KIRA_ELR_RANDOM_SIZE];
-        if (fill_os_random(rand_bytes, sizeof(rand_bytes))) {
-            r0 = read_u64_le(rand_bytes);
-            r1 = read_u64_le(rand_bytes + 8U);
-        } else {
-            uint64_t rng = stack_top_vaddr ^ (uint64_t)(uintptr_t)stack_buf ^
-                           ((uint64_t)argc << 32) ^ (uint64_t)envc ^ 0x4B4952414F533239ULL;
-            r0 = splitmix64_next(&rng);
-            r1 = splitmix64_next(&rng);
+        if (!fill_os_random(rand_bytes, sizeof(rand_bytes))) {
+            return KIRA_ELR_ERR_NOMEM;
         }
+        r0 = read_u64_le(rand_bytes);
+        r1 = read_u64_le(rand_bytes + 8U);
         if (r0 == 0ULL) {
             r0 = 0x5A5A5A5A5A5A5A5AULL;
         }

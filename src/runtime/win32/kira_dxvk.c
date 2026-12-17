@@ -2463,13 +2463,75 @@ bool kira_dxvk_pso_key_equal(const kira_dxvk_pso_key_t *a,
            a->layout_crc32c == b->layout_crc32c;
 }
 
+#define KIRA_DXVK_STATE_INDEX_MAGIC 0x4B445856U /* "KDXV" */
+#define KIRA_DXVK_HASH_EMPTY        UINT32_MAX
+
+typedef struct {
+    uint32_t magic;
+    uint32_t capacity;
+    uint32_t hash_mask;
+    uint32_t free_top;
+} kira_dxvk_state_index_hdr_t;
+
+/*
+ * Contract: kira_dxvk_pso_hash32
+ *   requires:   key != NULL.
+ *   ensures:    returns 32-bit mixed hash of finalized PSO key fields.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint32_t kira_dxvk_pso_hash32(const kira_dxvk_pso_key_t *key) {
+    uint64_t h = key->digest_lo ^ (key->digest_hi * UINT64_C(0x9E3779B97F4A7C15));
+    h ^= ((uint64_t)key->stage_mask << 32) ^ (uint64_t)key->layout_crc32c;
+    h ^= h >> 33;
+    h *= UINT64_C(0xFF51AFD7ED558CCD);
+    h ^= h >> 33;
+    return (uint32_t)h;
+}
+
+/*
+ * Contract: kira_dxvk_state_index_get
+ *   requires:   tbl != NULL.
+ *   ensures:    returns validated index header pointer (and sets *out_free_stack,
+ *               *out_buckets) iff tbl->arena holds a valid KDXV index trailer;
+ *               returns NULL otherwise.
+ *   terminates: O(1).
+ *   effects:    writes *out_free_stack and *out_buckets if non-NULL.
+ */
+static kira_dxvk_state_index_hdr_t *kira_dxvk_state_index_get(
+    const kira_dxvk_state_table_t *tbl,
+    uint32_t **out_free_stack,
+    uint32_t **out_buckets) {
+    if (tbl == NULL || tbl->slots == NULL || tbl->capacity == 0U ||
+        tbl->arena.ptr != (const void *)tbl->slots) {
+        return NULL;
+    }
+    size_t slots_bytes = (size_t)tbl->capacity * sizeof(kira_dxvk_state_slot_t);
+    size_t hdr_off = (slots_bytes + 15U) & ~(size_t)15U;
+    kira_dxvk_state_index_hdr_t *hdr =
+        (kira_dxvk_state_index_hdr_t *)((uint8_t *)tbl->arena.ptr + hdr_off);
+    if (hdr->magic != KIRA_DXVK_STATE_INDEX_MAGIC || hdr->capacity != tbl->capacity) {
+        return NULL;
+    }
+    uint32_t *free_stack = (uint32_t *)(hdr + 1);
+    uint32_t *buckets = free_stack + tbl->capacity;
+    if (out_free_stack != NULL) {
+        *out_free_stack = free_stack;
+    }
+    if (out_buckets != NULL) {
+        *out_buckets = buckets;
+    }
+    return hdr;
+}
+
 /*
  * Contract: kira_dxvk_state_table_init
  *   requires:   tbl != NULL; capacity == 0 (defaults to KIRA_DXVK_STATE_SLOTS_DEFAULT)
- *               or capacity * sizeof(kira_dxvk_state_slot_t) <= KIRA_DXVK_MAX_CACHE_BYTES.
- *   ensures:    allocates slot arena via 2 MiB MADV_HUGEPAGE (no 4 MiB cap) and initializes
- *               all slot generations to 1; zeros *tbl on error.
- *   terminates: bounded by eff_capacity.
+ *               or capacity * sizeof(kira_dxvk_state_slot_t) + index <= KIRA_DXVK_MAX_CACHE_BYTES.
+ *   ensures:    allocates slot arena + O(1) free stack + open-addressed hash index via
+ *               2 MiB MADV_HUGEPAGE (no 4 MiB cap) and initializes all slot generations to 1;
+ *               zeros *tbl on error.
+ *   terminates: bounded by eff_capacity + hash_cap.
  *   effects:    allocates HugePage arena and mutates *tbl.
  */
 kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
@@ -2480,12 +2542,32 @@ kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
     memset(tbl, 0, sizeof(*tbl));
 
     uint32_t eff_cap = (capacity == 0U) ? KIRA_DXVK_STATE_SLOTS_DEFAULT : capacity;
-    uint64_t bytes64 = (uint64_t)eff_cap * (uint64_t)sizeof(kira_dxvk_state_slot_t);
-    if (bytes64 > KIRA_DXVK_MAX_CACHE_BYTES || bytes64 > (uint64_t)SIZE_MAX) {
+    if (eff_cap > UINT32_MAX / 2U) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
-    size_t bytes = (size_t)bytes64;
+    uint32_t hash_cap = 16U;
+    uint32_t want_buckets = eff_cap * 2U;
+    while (hash_cap < want_buckets) {
+        if (hash_cap > UINT32_MAX / 2U) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+        hash_cap <<= 1U;
+    }
+
+    uint64_t slots_bytes64 = (uint64_t)eff_cap * (uint64_t)sizeof(kira_dxvk_state_slot_t);
+    if (slots_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES || slots_bytes64 > (uint64_t)(SIZE_MAX - 15U)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    size_t hdr_off = ((size_t)slots_bytes64 + 15U) & ~(size_t)15U;
+    uint64_t index_bytes64 = (uint64_t)sizeof(kira_dxvk_state_index_hdr_t) +
+                             ((uint64_t)eff_cap + (uint64_t)hash_cap) * (uint64_t)sizeof(uint32_t);
+    uint64_t total_bytes64 = (uint64_t)hdr_off + index_bytes64;
+    if (total_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES || total_bytes64 > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    size_t bytes = (size_t)total_bytes64;
     if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &tbl->arena) ||
         !kira_huge_truss_buf_valid(&tbl->arena, bytes)) {
         kira_huge_free(&tbl->arena);
@@ -2497,6 +2579,22 @@ kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
     tbl->active_count = 0U;
     for (uint32_t i = 0U; i < eff_cap; ++i) {
         tbl->slots[i].generation = 1U;
+    }
+
+    kira_dxvk_state_index_hdr_t *hdr =
+        (kira_dxvk_state_index_hdr_t *)((uint8_t *)tbl->arena.ptr + hdr_off);
+    hdr->magic = KIRA_DXVK_STATE_INDEX_MAGIC;
+    hdr->capacity = eff_cap;
+    hdr->hash_mask = hash_cap - 1U;
+    hdr->free_top = eff_cap;
+
+    uint32_t *free_stack = (uint32_t *)(hdr + 1);
+    for (uint32_t i = 0U; i < eff_cap; ++i) {
+        free_stack[i] = eff_cap - 1U - i;
+    }
+    uint32_t *buckets = free_stack + eff_cap;
+    for (uint32_t i = 0U; i < hash_cap; ++i) {
+        buckets[i] = KIRA_DXVK_HASH_EMPTY;
     }
     return KIRA_DXVK_OK;
 }
@@ -2519,10 +2617,10 @@ void kira_dxvk_state_table_destroy(kira_dxvk_state_table_t *tbl) {
 /*
  * Contract: kira_dxvk_state_create
  *   requires:   tbl != NULL (initialized), key != NULL, out_handle != NULL, key->finalized == true.
- *   ensures:    allocates free slot with non-zero generation and stores *key;
- *               zeros *out_handle on error.
- *   terminates: bounded by tbl->capacity.
- *   effects:    mutates *tbl and *out_handle.
+ *   ensures:    pops a free slot in O(1), stores *key, inserts into open-addressed hash
+ *               index in O(1) expected time, and returns handle; zeros *out_handle on error.
+ *   terminates: bounded by hash_cap (<= 2 * capacity) probes.
+ *   effects:    mutates *tbl, index trailer, and *out_handle.
  */
 kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
                                           const kira_dxvk_pso_key_t *key,
@@ -2535,23 +2633,47 @@ kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
         key == NULL || out_handle == NULL || !key->finalized) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
-    if (tbl->active_count >= tbl->capacity) {
+    uint32_t *free_stack = NULL;
+    uint32_t *buckets = NULL;
+    kira_dxvk_state_index_hdr_t *hdr = kira_dxvk_state_index_get(tbl, &free_stack, &buckets);
+    if (hdr == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (tbl->active_count >= tbl->capacity || hdr->free_top == 0U) {
         return KIRA_DXVK_ERR_TABLE_FULL;
     }
-    for (uint32_t i = 0U; i < tbl->capacity; ++i) {
-        if ((tbl->slots[i].flags & KIRA_DXVK_HANDLE_VALID) == 0U) {
-            if (tbl->slots[i].generation == 0U) {
-                tbl->slots[i].generation = 1U;
-            }
-            tbl->slots[i].flags = KIRA_DXVK_HANDLE_VALID;
-            tbl->slots[i].pso_key = *key;
-            tbl->active_count++;
-            out_handle->index = i;
-            out_handle->generation = tbl->slots[i].generation;
-            return KIRA_DXVK_OK;
-        }
+
+    uint32_t slot_idx = free_stack[--hdr->free_top];
+    if (slot_idx >= tbl->capacity ||
+        (tbl->slots[slot_idx].flags & KIRA_DXVK_HANDLE_VALID) != 0U) {
+        hdr->free_top++;
+        return KIRA_DXVK_ERR_INVALID_VALUE;
     }
-    return KIRA_DXVK_ERR_TABLE_FULL;
+
+    uint32_t mask = hdr->hash_mask;
+    uint32_t pos = kira_dxvk_pso_hash32(key) & mask;
+    uint32_t probes = 0U;
+    uint32_t hash_cap = mask + 1U;
+    while (buckets[pos] != KIRA_DXVK_HASH_EMPTY && probes < hash_cap) {
+        pos = (pos + 1U) & mask;
+        probes++;
+    }
+    if (probes >= hash_cap) {
+        free_stack[hdr->free_top++] = slot_idx;
+        return KIRA_DXVK_ERR_TABLE_FULL;
+    }
+
+    if (tbl->slots[slot_idx].generation == 0U) {
+        tbl->slots[slot_idx].generation = 1U;
+    }
+    tbl->slots[slot_idx].flags = KIRA_DXVK_HANDLE_VALID;
+    tbl->slots[slot_idx].pso_key = *key;
+    buckets[pos] = slot_idx;
+    tbl->active_count++;
+
+    out_handle->index = slot_idx;
+    out_handle->generation = tbl->slots[slot_idx].generation;
+    return KIRA_DXVK_OK;
 }
 
 /*
@@ -2583,8 +2705,9 @@ bool kira_dxvk_state_lookup(const kira_dxvk_state_table_t *tbl,
 /*
  * Contract: kira_dxvk_state_lookup_by_key
  *   requires:   tbl != NULL, key != NULL, key->finalized == true.
- *   ensures:    returns true iff an active slot matches *key, writing *out_handle if non-NULL.
- *   terminates: bounded by tbl->capacity.
+ *   ensures:    returns true iff an active slot matches *key via O(1) expected
+ *               open-addressed hash lookup, writing *out_handle if non-NULL.
+ *   terminates: bounded by hash_cap probes.
  *   effects:    writes *out_handle on match if non-NULL.
  */
 bool kira_dxvk_state_lookup_by_key(const kira_dxvk_state_table_t *tbl,
@@ -2598,20 +2721,33 @@ bool kira_dxvk_state_lookup_by_key(const kira_dxvk_state_table_t *tbl,
         tbl->active_count == 0U || key == NULL || !key->finalized) {
         return false;
     }
-    uint32_t seen = 0U;
-    for (uint32_t i = 0U; i < tbl->capacity && seen < tbl->active_count; ++i) {
-        const kira_dxvk_state_slot_t *slot = &tbl->slots[i];
-        if ((slot->flags & KIRA_DXVK_HANDLE_VALID) != 0U &&
-            (slot->flags & KIRA_DXVK_HANDLE_DESTROY) == 0U) {
-            seen++;
-            if (kira_dxvk_pso_key_equal(&slot->pso_key, key)) {
+    uint32_t *buckets = NULL;
+    kira_dxvk_state_index_hdr_t *hdr = kira_dxvk_state_index_get(tbl, NULL, &buckets);
+    if (hdr == NULL) {
+        return false;
+    }
+
+    uint32_t mask = hdr->hash_mask;
+    uint32_t hash_cap = mask + 1U;
+    uint32_t pos = kira_dxvk_pso_hash32(key) & mask;
+    for (uint32_t probes = 0U; probes < hash_cap; ++probes) {
+        uint32_t slot_idx = buckets[pos];
+        if (slot_idx == KIRA_DXVK_HASH_EMPTY) {
+            return false;
+        }
+        if (slot_idx < tbl->capacity) {
+            const kira_dxvk_state_slot_t *slot = &tbl->slots[slot_idx];
+            if ((slot->flags & KIRA_DXVK_HANDLE_VALID) != 0U &&
+                (slot->flags & KIRA_DXVK_HANDLE_DESTROY) == 0U &&
+                kira_dxvk_pso_key_equal(&slot->pso_key, key)) {
                 if (out_handle != NULL) {
-                    out_handle->index = i;
+                    out_handle->index = slot_idx;
                     out_handle->generation = slot->generation;
                 }
                 return true;
             }
         }
+        pos = (pos + 1U) & mask;
     }
     return false;
 }
@@ -2619,9 +2755,11 @@ bool kira_dxvk_state_lookup_by_key(const kira_dxvk_state_table_t *tbl,
 /*
  * Contract: kira_dxvk_state_destroy
  *   requires:   tbl != NULL.
- *   ensures:    invalidates matching slot, increments generation (skipping 0), and zeros key.
- *   terminates: O(1).
- *   effects:    mutates *tbl.
+ *   ensures:    removes handle.index from open-addressed hash index using
+ *               tombstone-free backward-shift deletion, pushes slot back to
+ *               free_stack in O(1), increments generation (skipping 0), and zeros key.
+ *   terminates: bounded by hash_cap probes.
+ *   effects:    mutates *tbl and index trailer.
  */
 kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
                                            kira_dxvk_state_handle_t handle) {
@@ -2635,6 +2773,42 @@ kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
         slot->generation != handle.generation) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
+
+    uint32_t *free_stack = NULL;
+    uint32_t *buckets = NULL;
+    kira_dxvk_state_index_hdr_t *hdr = kira_dxvk_state_index_get(tbl, &free_stack, &buckets);
+    if (hdr == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+
+    uint32_t mask = hdr->hash_mask;
+    uint32_t hash_cap = mask + 1U;
+    uint32_t pos = kira_dxvk_pso_hash32(&slot->pso_key) & mask;
+    for (uint32_t probes = 0U; probes < hash_cap; ++probes) {
+        uint32_t cur_slot = buckets[pos];
+        if (cur_slot == KIRA_DXVK_HASH_EMPTY) {
+            break;
+        }
+        if (cur_slot == handle.index) {
+            uint32_t cur = pos;
+            for (uint32_t shift = 0U; shift < hash_cap; ++shift) {
+                uint32_t next = (cur + 1U) & mask;
+                uint32_t next_slot = buckets[next];
+                if (next_slot == KIRA_DXVK_HASH_EMPTY) {
+                    buckets[cur] = KIRA_DXVK_HASH_EMPTY;
+                    break;
+                }
+                uint32_t ideal = kira_dxvk_pso_hash32(&tbl->slots[next_slot].pso_key) & mask;
+                if (((cur - ideal) & mask) < ((next - ideal) & mask)) {
+                    buckets[cur] = next_slot;
+                    cur = next;
+                }
+            }
+            break;
+        }
+        pos = (pos + 1U) & mask;
+    }
+
     slot->flags = KIRA_DXVK_HANDLE_DESTROY;
     slot->generation++;
     if (slot->generation == 0U) {
@@ -2643,6 +2817,9 @@ kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
     memset(&slot->pso_key, 0, sizeof(slot->pso_key));
     if (tbl->active_count > 0U) {
         tbl->active_count--;
+    }
+    if (hdr->free_top < tbl->capacity) {
+        free_stack[hdr->free_top++] = handle.index;
     }
     return KIRA_DXVK_OK;
 }

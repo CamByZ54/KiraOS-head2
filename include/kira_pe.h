@@ -394,6 +394,60 @@ uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len);
  */
 int8_t   kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info);
 
+/* Replayable deterministic proof/contract record */
+#define KIRA_PE_PROOF_MAGIC   0x4B504550U /* "KPEP" */
+#define KIRA_PE_PROOF_VERSION 1U
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t machine;
+    uint32_t format;
+    uint32_t image_size;
+    uint32_t page_size;
+    uint32_t section_count;
+    uint32_t region_count;
+    uint32_t sealed_region_count;
+    uint32_t guard_flags;
+    int8_t   anomaly_score_i8;
+    uint8_t  wx_enforced;
+    uint8_t  mseal_eligible;
+    uint8_t  mseal_applied;
+    uint8_t  hugepage_advised;
+    uint8_t  iat_isolated;
+    uint8_t  reserved[2];
+    uint64_t image_digest;
+    uint64_t plan_digest;
+    uint64_t proof_chain_digest;
+} kira_pe_proof_t;
+
+/*
+ * Contract: kira_pe_emit_proof
+ *   requires:   info != NULL && plan != NULL && out_proof != NULL
+ *               (image_bytes != NULL when image_len > 0).
+ *   ensures:    zero-initializes *out_proof, validates info & plan invariants,
+ *               records deterministic image/plan/chain digests and security
+ *               posture, and returns KIRA_PE_OK or negative KIRA_PE_ERR_*.
+ *   terminates: bounded by image_len and plan->region_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    mutates *out_proof only; zero heap allocation, zero syscalls.
+ */
+int  kira_pe_emit_proof(const kira_pe_info_t *info,
+                        const kira_pe_map_plan_t *plan,
+                        const uint8_t *image_bytes,
+                        size_t image_len,
+                        kira_pe_proof_t *out_proof);
+
+/*
+ * Contract: kira_pe_verify_proof
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff proof != NULL, magic/version match, strict W^X
+ *               and anomaly_score_i8 < 64 hold, and proof_chain_digest matches
+ *               the recomputed canonical digest.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+bool kira_pe_verify_proof(const kira_pe_proof_t *proof);
+
 /* Self-test */
 int  kira_pe_selftest_layer3(void);
 

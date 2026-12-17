@@ -2408,6 +2408,110 @@ static uint8_t kira_macho_int8_anomaly_score(uint32_t wx_violations,
     return (s > 127U) ? 127U : (uint8_t)s;
 }
 
+#ifndef KIRA_TRUSS_APPLE_PROOF_DEFINED
+#define KIRA_TRUSS_APPLE_PROOF_DEFINED 1
+typedef struct kira_truss_apple_proof {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t domain;
+    uint32_t item_count;
+    uint32_t reserved;
+    uint64_t flags_mask;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_truss_apple_proof_t;
+#endif
+
+#define KIRA_TRUSS_APPLE_MAGIC 0x4B525031U
+#define KIRA_TRUSS_APPLE_VER   1U
+#define KIRA_TRUSS_DOM_MACHO   2U
+
+/*
+ * Contract: kira_macho_proof_fnv1a
+ *   requires:   none
+ *   ensures:    returns deterministic FNV-1a 64-bit hash update for val.
+ *   terminates: O(1) (8 byte steps)
+ *   effects:    none (pure)
+ */
+static uint64_t kira_macho_proof_fnv1a(uint64_t h, uint64_t val) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+        h ^= (uint64_t)((val >> (i * 8U)) & 0xFFULL);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_macho_emit_proof
+ *   requires:   slice != NULL, arena != NULL, out_proof != NULL.
+ *   ensures:    on KIRA_MACHO_OK, *out_proof holds a deterministic replayable
+ *               proof record over slice metadata and W^X-sealed arena state.
+ *   terminates: O(1)
+ *   effects:    writes *out_proof.
+ */
+static int kira_macho_emit_proof(const kira_macho_slice_t *slice,
+                                 const kira_macho_exec_arena_t *arena,
+                                 kira_truss_apple_proof_t *out_proof) {
+    if (!slice || !arena || !out_proof) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    uint64_t h_lo = 14695981039346656037ULL;
+    uint64_t h_hi = 0x9E3779B97F4A7C15ULL;
+
+    h_lo = kira_macho_proof_fnv1a(h_lo, (uint64_t)slice->cputype);
+    h_lo = kira_macho_proof_fnv1a(h_lo, (uint64_t)slice->cpusubtype);
+    h_lo = kira_macho_proof_fnv1a(h_lo, (uint64_t)slice->filetype);
+    h_lo = kira_macho_proof_fnv1a(h_lo, (uint64_t)slice->total_segment_count);
+    h_lo = kira_macho_proof_fnv1a(h_lo, arena->entry_vaddr);
+
+    h_hi = kira_macho_proof_fnv1a(h_hi, (uint64_t)arena->arena.mapped_len);
+    h_hi = kira_macho_proof_fnv1a(h_hi, (uint64_t)arena->mapped_count);
+    h_hi = kira_macho_proof_fnv1a(h_hi, (uint64_t)(arena->wx_sealed ? 1U : 0U));
+    h_hi = kira_macho_proof_fnv1a(h_hi, (uint64_t)(slice->linkedit_contained ? 1U : 0U));
+
+    out_proof->magic      = KIRA_TRUSS_APPLE_MAGIC;
+    out_proof->version    = KIRA_TRUSS_APPLE_VER;
+    out_proof->domain     = KIRA_TRUSS_DOM_MACHO;
+    out_proof->item_count = slice->total_segment_count;
+    out_proof->reserved   = 0U;
+    out_proof->flags_mask = (uint64_t)slice->flags |
+                            ((uint64_t)(arena->wx_sealed ? 1U : 0U) << 32) |
+                            ((uint64_t)(arena->has_entry ? 1U : 0U) << 33);
+    out_proof->digest_lo  = h_lo;
+    out_proof->digest_hi  = h_hi;
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: kira_macho_verify_proof
+ *   requires:   slice != NULL, arena != NULL, proof != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff proof matches recomputed digest and metadata.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_macho_verify_proof(const kira_macho_slice_t *slice,
+                                   const kira_macho_exec_arena_t *arena,
+                                   const kira_truss_apple_proof_t *proof) {
+    if (!slice || !arena || !proof) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (proof->magic != KIRA_TRUSS_APPLE_MAGIC ||
+        proof->version != KIRA_TRUSS_APPLE_VER ||
+        proof->domain != KIRA_TRUSS_DOM_MACHO) {
+        return KIRA_MACHO_ERR_HEADER;
+    }
+    kira_truss_apple_proof_t expected;
+    int rc = kira_macho_emit_proof(slice, arena, &expected);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+    uint64_t diff = (expected.digest_lo ^ proof->digest_lo) |
+                    (expected.digest_hi ^ proof->digest_hi) |
+                    (expected.flags_mask ^ proof->flags_mask) |
+                    (uint64_t)(expected.item_count ^ proof->item_count);
+    return (diff == 0ULL) ? KIRA_MACHO_OK : KIRA_MACHO_ERR_HEADER;
+}
+
 /*
  * Contract: kira_macho_selftest
  *   requires:   none.
@@ -2796,6 +2900,17 @@ int kira_macho_selftest(void) {
         !arena.wx_sealed) {
         kira_macho_free_exec_arena(&arena);
         return -28;
+    }
+    kira_truss_apple_proof_t proof;
+    if (kira_macho_emit_proof(&slice, &arena, &proof) != KIRA_MACHO_OK ||
+        kira_macho_verify_proof(&slice, &arena, &proof) != KIRA_MACHO_OK) {
+        kira_macho_free_exec_arena(&arena);
+        return -30;
+    }
+    proof.digest_lo ^= 1ULL;
+    if (kira_macho_verify_proof(&slice, &arena, &proof) != KIRA_MACHO_ERR_HEADER) {
+        kira_macho_free_exec_arena(&arena);
+        return -31;
     }
     kira_macho_free_exec_arena(&arena);
 

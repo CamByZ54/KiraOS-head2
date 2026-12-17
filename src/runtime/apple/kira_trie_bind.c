@@ -24,6 +24,13 @@
 #  endif
 #endif
 
+/*
+ * Contract: read_le32
+ *   requires:   p != NULL and points to >= 4 readable bytes.
+ *   ensures:    returns little-endian uint32_t decoded from p[0..3].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint32_t read_le32(const uint8_t *p) {
     return (uint32_t)p[0]
          | ((uint32_t)p[1] << 8)
@@ -31,10 +38,24 @@ static uint32_t read_le32(const uint8_t *p) {
          | ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: read_le64
+ *   requires:   p != NULL and points to >= 8 readable bytes.
+ *   ensures:    returns little-endian uint64_t decoded from p[0..7].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static uint64_t read_le64(const uint8_t *p) {
     return (uint64_t)read_le32(p) | ((uint64_t)read_le32(p + 4u) << 32);
 }
 
+/*
+ * Contract: write_le32
+ *   requires:   p != NULL and points to >= 4 writable bytes.
+ *   ensures:    stores v in little-endian order into p[0..3].
+ *   terminates: O(1)
+ *   effects:    writes 4 bytes at p.
+ */
 static void write_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -42,11 +63,103 @@ static void write_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
+/*
+ * Contract: write_le64
+ *   requires:   p != NULL and points to >= 8 writable bytes.
+ *   ensures:    stores v in little-endian order into p[0..7].
+ *   terminates: O(1)
+ *   effects:    writes 8 bytes at p.
+ */
 static void write_le64(uint8_t *p, uint64_t v) {
     write_le32(p, (uint32_t)(v & 0xFFFFFFFFu));
     write_le32(p + 4u, (uint32_t)(v >> 32));
 }
 
+#define KIRA_TRUSS_APPLE_MAGIC 0x4B545241U
+#define KIRA_TRUSS_APPLE_VER   1U
+#define KIRA_TRUSS_DOM_TRIE    4U
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t domain;
+    uint32_t item_count;
+    uint64_t flags_mask;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_truss_apple_proof_t;
+
+/*
+ * Contract: kira_trie_bind_emit_proof
+ *   requires:   stats != NULL, out_proof != NULL.
+ *   ensures:    emits a deterministic, replayable 128-bit digest proof record binding
+ *               load_base, rebased, bound, and rejected fixup counts.
+ *   terminates: O(1)
+ *   effects:    writes *out_proof.
+ */
+static int kira_trie_bind_emit_proof(uint64_t load_base,
+                                     const kira_chained_fixup_stats_t *stats,
+                                     kira_truss_apple_proof_t *out_proof) {
+    if (!stats || !out_proof) {
+        return KIRA_TRIE_ERR_ARG;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    uint64_t total_items = (uint64_t)stats->rebased + (uint64_t)stats->bound;
+    uint64_t h_lo = 0xCBF29CE484222325ULL ^ load_base;
+    uint64_t h_hi = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)stats->rebased << 32) ^ (uint64_t)stats->bound;
+    h_lo = (h_lo ^ (uint64_t)stats->rebased) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ (uint64_t)stats->bound) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ (uint64_t)stats->rejected) * 0x100000001B3ULL;
+    h_hi = (h_hi ^ h_lo) * 0xBF58476D1CE4E5B9ULL;
+    h_hi ^= (h_hi >> 27);
+
+    out_proof->magic      = KIRA_TRUSS_APPLE_MAGIC;
+    out_proof->version    = KIRA_TRUSS_APPLE_VER;
+    out_proof->domain     = KIRA_TRUSS_DOM_TRIE;
+    out_proof->item_count = (total_items > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_items;
+    out_proof->flags_mask = ((uint64_t)stats->rejected << 32) | (load_base & 0xFFFFFFFFULL);
+    out_proof->digest_lo  = h_lo;
+    out_proof->digest_hi  = h_hi;
+    return KIRA_TRIE_OK;
+}
+
+/*
+ * Contract: kira_trie_bind_verify_proof
+ *   requires:   stats != NULL, proof != NULL.
+ *   ensures:    returns KIRA_TRIE_OK iff proof matches recomputed deterministic digest.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_trie_bind_verify_proof(uint64_t load_base,
+                                       const kira_chained_fixup_stats_t *stats,
+                                       const kira_truss_apple_proof_t *proof) {
+    if (!stats || !proof) {
+        return KIRA_TRIE_ERR_ARG;
+    }
+    if (proof->magic != KIRA_TRUSS_APPLE_MAGIC ||
+        proof->version != KIRA_TRUSS_APPLE_VER ||
+        proof->domain != KIRA_TRUSS_DOM_TRIE) {
+        return KIRA_TRIE_ERR_FORMAT;
+    }
+    kira_truss_apple_proof_t expected;
+    int rc = kira_trie_bind_emit_proof(load_base, stats, &expected);
+    if (rc != KIRA_TRIE_OK) {
+        return rc;
+    }
+    uint64_t diff = (expected.digest_lo ^ proof->digest_lo) |
+                    (expected.digest_hi ^ proof->digest_hi) |
+                    (uint64_t)(expected.item_count ^ proof->item_count);
+    return (diff == 0ULL) ? KIRA_TRIE_OK : KIRA_TRIE_ERR_FORMAT;
+}
+
+/*
+ * Contract: kira_trie_read_uleb128
+ *   requires:   buf != NULL, pos != NULL, out != NULL.
+ *   ensures:    on KIRA_TRIE_OK, *out holds the decoded uint64_t and *pos advances past it;
+ *               rejects truncated buffers and >= 64-bit shift overflows.
+ *   terminates: bounded by min(10, len - *pos).
+ *   effects:    writes *pos and *out.
+ */
 int kira_trie_read_uleb128(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out) {
     if (!buf || !pos || !out) {
         return KIRA_TRIE_ERR_ARG;
@@ -83,6 +196,13 @@ int kira_trie_read_uleb128(const uint8_t *buf, size_t len, size_t *pos, uint64_t
     return KIRA_TRIE_ERR_TRUNCATED;
 }
 
+/*
+ * Contract: has_visited
+ *   requires:   visited != NULL || count == 0.
+ *   ensures:    returns true iff offset is in visited[0..count-1].
+ *   terminates: O(count) bounded by KIRA_TRIE_MAX_VISITED_NODES.
+ *   effects:    none (pure)
+ */
 static bool has_visited(const size_t *visited, uint32_t count, size_t offset) {
     for (uint32_t i = 0u; i < count; i++) {
         if (visited[i] == offset) {
@@ -92,6 +212,14 @@ static bool has_visited(const size_t *visited, uint32_t count, size_t offset) {
     return false;
 }
 
+/*
+ * Contract: kira_trie_lookup_symbol
+ *   requires:   trie != NULL, symbol != NULL, out != NULL.
+ *   ensures:    performs iterative bounded-depth Mach-O export trie lookup, rejecting cycles,
+ *               out-of-bounds offsets, and truncated terminal records.
+ *   terminates: bounded by KIRA_TRIE_MAX_VISITED_NODES (256) and trie_len.
+ *   effects:    writes *out.
+ */
 int kira_trie_lookup_symbol(const uint8_t *trie, size_t trie_len,
                             const char *symbol, kira_trie_sym_t *out) {
     if (!trie || !symbol || !out) {
@@ -244,6 +372,12 @@ int kira_trie_lookup_symbol(const uint8_t *trie, size_t trie_len,
     }
 }
 
+/*
+ * requires: image_rw != NULL && image_len >= 8 && (import_count == 0 || imports != NULL)
+ * ensures: walks bounded 4-byte-stride chained fixups from page_start_offset, patching in place or failing closed
+ * terminates: strictly bounded by remaining bytes in image_rw (step >= 8 bytes per iteration)
+ * effects: mutates 8-byte fixup slots in image_rw and updates *stats if non-NULL
+ */
 int kira_chained_apply_fixups(uint8_t *image_rw, size_t image_len,
                               uint64_t load_base,
                               const uint64_t *imports, uint32_t import_count,
@@ -335,7 +469,7 @@ int kira_chained_apply_fixups(uint8_t *image_rw, size_t image_len,
         }
 
         size_t step = (size_t)(next * 4ULL);
-        if (step < 8u || (step & 7u) != 0u) {
+        if (step < 8u || (step & 3u) != 0u) {
             if (stats) {
                 stats->rejected++;
             }
@@ -353,6 +487,14 @@ int kira_chained_apply_fixups(uint8_t *image_rw, size_t image_len,
     return KIRA_TRIE_OK;
 }
 
+/*
+ * Contract: kira_trie_bind_selftest
+ *   requires:   none
+ *   ensures:    returns KIRA_TRIE_OK iff ULEB128, trie lookup, stride-4 chained fixups,
+ *               and deterministic proof emit/verify/tamper gates all pass.
+ *   terminates: bounded
+ *   effects:    allocates and unmaps temporary RW/RO test pages
+ */
 int kira_trie_bind_selftest(void) {
     /* 1. ULEB128 decode + 64-bit shift overflow gate */
     const uint8_t uleb_ok[3] = { 0xE5u, 0x8Eu, 0x26u }; /* 624485 */
@@ -449,6 +591,30 @@ int kira_trie_bind_selftest(void) {
         p1 != 0x7FFF20001010ULL ||
         p2 != 0xAB00000100005678ULL) {
         return -7;
+    }
+
+    /* 4. Stride-4 chained fixup test (next=3 -> 12-byte step) + deterministic proof */
+    uint8_t stride4_buf[64];
+    memset(stride4_buf, 0, sizeof(stride4_buf));
+    write_le64(stride4_buf + 0u,  KIRA_CHAINED_ENCODE_REBASE(0x2000ULL, 0x00u, 3u));
+    write_le64(stride4_buf + 12u, KIRA_CHAINED_ENCODE_BIND(1u, 0x04u, 0u));
+    kira_chained_fixup_stats_t s4_stats;
+    if (kira_chained_apply_fixups(stride4_buf, sizeof(stride4_buf), load_base,
+                                  imports, 2u, 0u, &s4_stats) != KIRA_TRIE_OK ||
+        s4_stats.rebased != 1u || s4_stats.bound != 1u ||
+        read_le64(stride4_buf + 0u) != 0x100002000ULL ||
+        read_le64(stride4_buf + 12u) != 0x7FFF20002004ULL) {
+        return -8;
+    }
+
+    kira_truss_apple_proof_t proof;
+    if (kira_trie_bind_emit_proof(load_base, &s4_stats, &proof) != KIRA_TRIE_OK ||
+        kira_trie_bind_verify_proof(load_base, &s4_stats, &proof) != KIRA_TRIE_OK) {
+        return -9;
+    }
+    proof.digest_lo ^= 1ULL;
+    if (kira_trie_bind_verify_proof(load_base, &s4_stats, &proof) != KIRA_TRIE_ERR_FORMAT) {
+        return -10;
     }
 
     return KIRA_TRIE_OK;

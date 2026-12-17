@@ -75,6 +75,30 @@ _Static_assert(sizeof(kira_seccomp_audit_record_t) < 65536U,
 #ifndef AUDIT_ARCH_ARM
 #define AUDIT_ARCH_ARM           0x40000028U
 #endif
+#ifndef AUDIT_ARCH_RISCV64
+#define AUDIT_ARCH_RISCV64       0xC00000F3U
+#endif
+#ifndef SECCOMP_RET_USER_NOTIF
+#define SECCOMP_RET_USER_NOTIF   0x7fc00000U
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC
+#define SECCOMP_FILTER_FLAG_TSYNC              (1U << 0)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_LOG
+#define SECCOMP_FILTER_FLAG_LOG                (1U << 1)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_SPEC_ALLOW
+#define SECCOMP_FILTER_FLAG_SPEC_ALLOW         (1U << 2)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
+#define SECCOMP_FILTER_FLAG_NEW_LISTENER       (1U << 3)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
+#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH        (1U << 4)
+#endif
+#ifndef SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV
+#define SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV (1U << 5)
+#endif
 
 /* -------------------------------------------------------------------------
  * Internal helpers
@@ -2166,21 +2190,44 @@ int kira_seccomp_build_profile_bpf(const char *profile,
 }
 
 /*
+ * Contract: kira_seccomp_filter_flags_valid
+ *   requires:   Any 32-bit seccomp(2) filter flags bitmask.
+ *   ensures:    returns true iff only known SECCOMP_FILTER_FLAG_* bits are set.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+bool kira_seccomp_filter_flags_valid(uint32_t flags) {
+    const uint32_t known_mask = SECCOMP_FILTER_FLAG_TSYNC |
+                                SECCOMP_FILTER_FLAG_LOG |
+                                SECCOMP_FILTER_FLAG_SPEC_ALLOW |
+                                SECCOMP_FILTER_FLAG_NEW_LISTENER |
+                                SECCOMP_FILTER_FLAG_TSYNC_ESRCH |
+                                SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+    return (flags & ~known_mask) == 0U;
+}
+
+/*
  * Contract:
- *   requires:   prog == NULL or points to valid struct sock_fprog with verified cBPF filter
- *   ensures:    verifies prog->filter against host AUDIT_ARCH_*, sets PR_SET_NO_NEW_PRIVS,
- *               and installs filter via seccomp(2)/prctl(2)
+ *   requires:   prog == NULL or points to valid struct sock_fprog with verified cBPF filter;
+ *               flags contains only known SECCOMP_FILTER_FLAG_* bits.
+ *   ensures:    validates flags, verifies prog->filter against host AUDIT_ARCH_*, sets
+ *               PR_SET_NO_NEW_PRIVS, and installs filter via seccomp(2)/prctl(2).
+ *               Returns KIRA_SECCOMP_OK (0) on standard install, or non-negative listener FD
+ *               when SECCOMP_FILTER_FLAG_NEW_LISTENER is set; KIRA_SECCOMP_ERR_* on failure.
  *   terminates: always (O(prog->len) verification + 2 syscalls)
- *   effects:    modifies calling thread/process seccomp filter state on KIRA_SECCOMP_OK
+ *   effects:    modifies calling thread/process seccomp filter state on success
  */
 int kira_seccomp_install_filter(const struct sock_fprog *prog, uint32_t flags) {
-    if (prog == NULL || prog->filter == NULL || prog->len == 0U || prog->len > BPF_MAXINSNS) {
+    if (prog == NULL || prog->filter == NULL || prog->len == 0U ||
+        prog->len > BPF_MAXINSNS || !kira_seccomp_filter_flags_valid(flags)) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
 #if defined(__x86_64__)
     const uint32_t host_arch = (uint32_t)AUDIT_ARCH_X86_64;
 #elif defined(__aarch64__)
     const uint32_t host_arch = (uint32_t)AUDIT_ARCH_AARCH64;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    const uint32_t host_arch = (uint32_t)AUDIT_ARCH_RISCV64;
 #elif defined(__i386__)
     const uint32_t host_arch = (uint32_t)AUDIT_ARCH_I386;
 #elif defined(__arm__)
@@ -2199,11 +2246,14 @@ int kira_seccomp_install_filter(const struct sock_fprog *prog, uint32_t flags) {
                       (unsigned long)SECCOMP_SET_MODE_FILTER,
                       (unsigned long)flags,
                       prog);
-    if (rc != 0 && errno == ENOSYS && flags == 0U) {
+    if (rc < 0L && errno == ENOSYS && flags == 0U) {
         rc = (long)prctl(PR_SET_SECCOMP, (unsigned long)SECCOMP_MODE_FILTER, prog, 0L, 0L);
     }
-    if (rc != 0) {
+    if (rc < 0L) {
         return KIRA_SECCOMP_ERR_INSTALL;
+    }
+    if ((flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0U) {
+        return (int)rc;
     }
     return KIRA_SECCOMP_OK;
 }

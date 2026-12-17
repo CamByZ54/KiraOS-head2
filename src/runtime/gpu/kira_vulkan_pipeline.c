@@ -494,6 +494,7 @@ typedef struct kira_vkpipe_slab {
     kira_huge_buf_t           arena;
     size_t                    capacity;
     size_t                    used;
+    size_t                    live_bytes;
     struct kira_vkpipe_slab  *next;
 } kira_vkpipe_slab_t;
 
@@ -520,7 +521,8 @@ static size_t kira_vkpipe_choose_buckets(size_t max_entries) {
  * Contract: kira_vkpipe_arena_alloc_bytes
  *   requires:   slab_head != NULL && size > 0.
  *   ensures:    returns 16-byte aligned pointer to at least size bytes inside a
- *               2 MiB HugePage slab (or NULL on overflow/OOM), allocating a new
+ *               2 MiB HugePage slab (or NULL on overflow/OOM), increments the
+ *               owning slab's live_bytes by aligned size, and allocates a new
  *               slab via kira_huge_alloc when existing slabs lack capacity.
  *   terminates: always, in O(slab_count) steps.
  *   effects:    may map a new 2 MiB HugePage slab and prepend to *slab_head.
@@ -539,6 +541,7 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
         if (cur->used <= cur->capacity && aligned <= cur->capacity - cur->used) {
             void *p = (uint8_t *)cur->arena.ptr + cur->used;
             cur->used += aligned;
+            cur->live_bytes += aligned;
             return p;
         }
         cur = cur->next;
@@ -562,6 +565,7 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
     slab->arena = buf;
     slab->capacity = (buf.mapped_len > 0u) ? buf.mapped_len : needed;
     slab->used = header_sz;
+    slab->live_bytes = 0u;
     slab->next = *slab_head;
     *slab_head = slab;
 
@@ -570,14 +574,76 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
     }
     void *p = (uint8_t *)slab->arena.ptr + slab->used;
     slab->used += aligned;
+    slab->live_bytes += aligned;
     return p;
+}
+
+/*
+ * Contract: kira_vkpipe_arena_release_bytes
+ *   requires:   slab_head != NULL.
+ *   ensures:    locates the slab owning ptr, decrements its live_bytes by the
+ *               16-byte aligned allocation size (clamped at 0), and reclaims
+ *               the slab via kira_huge_free when live_bytes reaches 0 (retaining
+ *               at most one <= 2 MiB primary slab reset with MADV_DONTNEED).
+ *   terminates: always, in O(slab_count) steps.
+ *   effects:    updates slab->live_bytes and may unmap empty 2 MiB slabs.
+ */
+static void kira_vkpipe_arena_release_bytes(
+    kira_vkpipe_slab_t **slab_head,
+    const void *ptr,
+    size_t size) {
+    if (slab_head == NULL || ptr == NULL || size == 0u) {
+        return;
+    }
+    size_t aligned = kira_huge_align_up(size, KIRA_VKPIPE_SLAB_ALIGN);
+    if (aligned == 0u) {
+        return;
+    }
+    uintptr_t addr = (uintptr_t)ptr;
+    kira_vkpipe_slab_t **pp = slab_head;
+    while (*pp != NULL) {
+        kira_vkpipe_slab_t *s = *pp;
+        uintptr_t base = (uintptr_t)s->arena.ptr;
+        if (s->arena.ptr != NULL && addr >= base &&
+            (size_t)(addr - base) < s->capacity) {
+            if (s->live_bytes >= aligned) {
+                s->live_bytes -= aligned;
+            } else {
+                s->live_bytes = 0u;
+            }
+            if (s->live_bytes == 0u) {
+                bool is_sole_slab = (s == *slab_head && s->next == NULL);
+                if (!is_sole_slab || s->capacity > KIRA_HUGEPAGE_SIZE) {
+                    *pp = s->next;
+                    kira_huge_buf_t arena_copy = s->arena;
+                    kira_huge_free(&arena_copy);
+                } else {
+                    size_t header_sz = kira_huge_align_up(
+                        sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
+                    s->used = header_sz;
+#if defined(__unix__) || defined(__APPLE__)
+                    if (s->arena.mapped_len > 0u) {
+                        long psize = sysconf(_SC_PAGESIZE);
+                        size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+                        if (header_sz <= page_bytes && s->arena.mapped_len > page_bytes) {
+                            (void)kira_huge_dontneed((uint8_t *)s->arena.ptr + page_bytes,
+                                                     s->arena.mapped_len - page_bytes);
+                        }
+                    }
+#endif
+                }
+            }
+            return;
+        }
+        pp = &s->next;
+    }
 }
 
 /*
  * Contract: kira_vkpipe_arena_trim_empty
  *   requires:   slab_head != NULL (caller guarantees zero live entries in arena).
- *   ensures:    unmaps all secondary slabs, resets primary slab bump cursor, and
- *               advises MADV_DONTNEED on unused pages of primary slab.
+ *   ensures:    unmaps all secondary slabs, resets primary slab bump cursor and
+ *               live_bytes, and advises MADV_DONTNEED on unused pages.
  *   terminates: always, in O(slab_count) steps.
  *   effects:    frees secondary HugePage slabs and updates *slab_head.
  */
@@ -596,6 +662,7 @@ static void kira_vkpipe_arena_trim_empty(kira_vkpipe_slab_t **slab_head) {
     head->next = NULL;
     size_t header_sz = kira_huge_align_up(sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
     head->used = header_sz;
+    head->live_bytes = 0u;
 #if defined(__unix__) || defined(__APPLE__)
     if (head->arena.mapped_len > 0u) {
         long psize = sysconf(_SC_PAGESIZE);
@@ -753,7 +820,8 @@ static void kira_vkpipe_slab_hash_unlink(kira_vkpipe_slab_store_t *store,
  * Contract: kira_vkpipe_slab_evict_tail
  *   requires:   store != NULL && store->buckets != NULL.
  *   ensures:    evicts LRU tail entry if non-NULL, updates entry_count,
- *               used_bytes, and evictions, and trims empty slabs when count == 0.
+ *               used_bytes, and evictions, releases victim slab bytes, and
+ *               reclaims empty 2 MiB slabs when live_bytes == 0.
  *   terminates: always, in O(bucket_chain + slab_count) steps.
  *   effects:    mutates store LRU, hash buckets, counters, and slab arena.
  */
@@ -762,17 +830,22 @@ static void kira_vkpipe_slab_evict_tail(kira_vkpipe_slab_store_t *store) {
     if (victim == NULL) {
         return;
     }
+    uint8_t *victim_blob = victim->blob;
+    size_t victim_blob_size = victim->blob_size;
+
     kira_vkpipe_slab_lru_unlink(store, victim);
     kira_vkpipe_slab_hash_unlink(store, victim);
     if (store->entry_count > 0u) {
         store->entry_count--;
     }
-    if (store->used_bytes >= victim->blob_size) {
-        store->used_bytes -= victim->blob_size;
+    if (store->used_bytes >= victim_blob_size) {
+        store->used_bytes -= victim_blob_size;
     } else {
         store->used_bytes = 0u;
     }
     store->evictions++;
+    kira_vkpipe_arena_release_bytes(&store->slab_head, victim_blob, victim_blob_size);
+    kira_vkpipe_arena_release_bytes(&store->slab_head, victim, sizeof(*victim));
     if (store->entry_count == 0u) {
         kira_vkpipe_arena_trim_empty(&store->slab_head);
     }
@@ -878,7 +951,8 @@ bool kira_vkpipe_slab_contains(
  * Contract: kira_vkpipe_slab_remove
  *   requires:   none (returns false if store is NULL/uninitialized or key_sha256 is NULL).
  *   ensures:    removes entry matching key_sha256 if present, decrements entry_count
- *               and used_bytes without underflow, and trims empty slabs at count 0.
+ *               and used_bytes without underflow, releases slab bytes, and
+ *               reclaims empty 2 MiB slabs when live_bytes == 0.
  *   terminates: always, in O(bucket_chain + slab_count) steps.
  *   effects:    mutates store LRU, hash buckets, counters, and HugePage slabs.
  */
@@ -892,16 +966,21 @@ bool kira_vkpipe_slab_remove(
     if (entry == NULL) {
         return false;
     }
+    uint8_t *entry_blob = entry->blob;
+    size_t entry_blob_size = entry->blob_size;
+
     kira_vkpipe_slab_lru_unlink(store, entry);
     kira_vkpipe_slab_hash_unlink(store, entry);
     if (store->entry_count > 0u) {
         store->entry_count--;
     }
-    if (store->used_bytes >= entry->blob_size) {
-        store->used_bytes -= entry->blob_size;
+    if (store->used_bytes >= entry_blob_size) {
+        store->used_bytes -= entry_blob_size;
     } else {
         store->used_bytes = 0u;
     }
+    kira_vkpipe_arena_release_bytes(&store->slab_head, entry_blob, entry_blob_size);
+    kira_vkpipe_arena_release_bytes(&store->slab_head, entry, sizeof(*entry));
     if (store->entry_count == 0u) {
         kira_vkpipe_arena_trim_empty(&store->slab_head);
     }
@@ -936,8 +1015,9 @@ void kira_vkpipe_slab_get_stats(
  * Contract: kira_vkpipe_slab_put
  *   requires:   store != NULL && key_sha256 != NULL && blob != NULL &&
  *               blob_size > 0 && valid stage_mask.
- *   ensures:    inserts or updates 256-bit keyed entry in HugePage slab store
- *               and evicts LRU tail entries to satisfy entry/byte budgets.
+ *   ensures:    inserts or updates 256-bit keyed entry in HugePage slab store,
+ *               releases replaced/failed slab bytes, and evicts LRU tail entries
+ *               to satisfy entry/byte budgets.
  *   terminates: always, in O(evictions + blob_size) steps.
  *   effects:    allocates from HugePage slabs and updates LRU, buckets, and stats.
  */
@@ -968,14 +1048,17 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
 
     kira_vkpipe_slab_entry_t *existing = kira_vkpipe_slab_find(store, key_sha256);
     if (existing != NULL) {
-        store->used_bytes = (store->used_bytes >= existing->blob_size)
-                                ? (store->used_bytes - existing->blob_size)
+        uint8_t *old_blob = existing->blob;
+        size_t old_size = existing->blob_size;
+        store->used_bytes = (store->used_bytes >= old_size)
+                                ? (store->used_bytes - old_size)
                                 : 0u;
         existing->blob = copy;
         existing->blob_size = blob_size;
         existing->stage_mask = stage_mask;
         memcpy(existing->blob_sha256, digest, KIRA_SHA256_DIGEST_SIZE);
         kira_secure_zero(digest, sizeof(digest));
+        kira_vkpipe_arena_release_bytes(&store->slab_head, old_blob, old_size);
         store->updates++;
 
         kira_vkpipe_slab_lru_promote(store, existing);
@@ -992,6 +1075,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
     kira_vkpipe_slab_entry_t *entry = (kira_vkpipe_slab_entry_t *)kira_vkpipe_arena_alloc_bytes(
         &store->slab_head, sizeof(*entry));
     if (entry == NULL) {
+        kira_vkpipe_arena_release_bytes(&store->slab_head, copy, blob_size);
         kira_secure_zero(digest, sizeof(digest));
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
@@ -1465,7 +1549,8 @@ static void kira_vkpipe_hash_unlink(kira_vkpipe_cache_t *cache, kira_vkpipe_entr
  * Contract: kira_vkpipe_evict_tail
  *   requires:   cache != NULL && cache->buckets != NULL.
  *   ensures:    evicts LRU tail entry if non-NULL, updates entry_count,
- *               used_bytes, and evictions, and trims empty slabs when count == 0.
+ *               used_bytes, and evictions, releases victim slab bytes, and
+ *               reclaims empty 2 MiB slabs when live_bytes == 0.
  *   terminates: always, in O(bucket_chain + slab_count) steps.
  *   effects:    mutates cache LRU, hash buckets, counters, and HugePage slabs.
  */
@@ -1474,18 +1559,23 @@ static void kira_vkpipe_evict_tail(kira_vkpipe_cache_t *cache) {
     if (victim == NULL) {
         return;
     }
+    uint8_t *victim_blob = victim->blob;
+    size_t victim_blob_size = victim->blob_size;
+
     kira_vkpipe_lru_unlink(cache, victim);
     kira_vkpipe_hash_unlink(cache, victim);
 
     if (cache->entry_count > 0u) {
         cache->entry_count--;
     }
-    if (cache->used_bytes >= victim->blob_size) {
-        cache->used_bytes -= victim->blob_size;
+    if (cache->used_bytes >= victim_blob_size) {
+        cache->used_bytes -= victim_blob_size;
     } else {
         cache->used_bytes = 0u;
     }
     cache->evictions++;
+    kira_vkpipe_arena_release_bytes(&cache->slab_head, victim_blob, victim_blob_size);
+    kira_vkpipe_arena_release_bytes(&cache->slab_head, victim, sizeof(*victim));
 
     if (cache->entry_count == 0u) {
         kira_vkpipe_arena_trim_empty(&cache->slab_head);
@@ -1580,8 +1670,9 @@ void kira_vkpipe_destroy(kira_vkpipe_cache_t *cache) {
 /*
  * Contract: kira_vkpipe_put
  *   requires:   cache != NULL && blob != NULL && blob_size > 0 && valid stage_mask.
- *   ensures:    inserts/updates entry in 2 MiB HugePage slab and evicts LRU
- *               entries to satisfy budget without underflow.
+ *   ensures:    inserts/updates entry in 2 MiB HugePage slab, releases replaced
+ *               or failed slab bytes, and evicts LRU entries to satisfy budget
+ *               without underflow.
  *   terminates: always, in O(evictions + blob_size) steps.
  *   effects:    allocates from HugePage slabs and updates cache LRU and stats.
  */
@@ -1617,14 +1708,17 @@ kira_vkpipe_status_t kira_vkpipe_put(
 
     kira_vkpipe_entry_t *existing = kira_vkpipe_find_entry(cache, key);
     if (existing != NULL) {
-        cache->used_bytes = (cache->used_bytes >= existing->blob_size)
-                                ? (cache->used_bytes - existing->blob_size)
+        uint8_t *old_blob = existing->blob;
+        size_t old_size = existing->blob_size;
+        cache->used_bytes = (cache->used_bytes >= old_size)
+                                ? (cache->used_bytes - old_size)
                                 : 0u;
 
         existing->blob       = copy;
         existing->blob_size  = blob_size;
         existing->stage_mask = stage_mask;
         existing->blob_hash  = hash;
+        kira_vkpipe_arena_release_bytes(&cache->slab_head, old_blob, old_size);
         cache->updates++;
 
         kira_vkpipe_lru_promote(cache, existing);
@@ -1642,6 +1736,7 @@ kira_vkpipe_status_t kira_vkpipe_put(
     kira_vkpipe_entry_t *entry = (kira_vkpipe_entry_t *)kira_vkpipe_arena_alloc_bytes(
         &cache->slab_head, sizeof(*entry));
     if (entry == NULL) {
+        kira_vkpipe_arena_release_bytes(&cache->slab_head, copy, blob_size);
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     memset(entry, 0, sizeof(*entry));
@@ -1734,7 +1829,8 @@ bool kira_vkpipe_contains(const kira_vkpipe_cache_t *cache, uint64_t key) {
  * Contract: kira_vkpipe_remove
  *   requires:   none (returns false if cache is NULL or uninitialized).
  *   ensures:    removes entry matching key if present, decrements entry_count and
- *               used_bytes, and trims empty slabs when entry_count reaches 0.
+ *               used_bytes, releases slab bytes, and reclaims empty 2 MiB slabs
+ *               when live_bytes == 0.
  *   terminates: always, in O(bucket_chain + slab_count) steps.
  *   effects:    mutates cache LRU, hash buckets, counters, and HugePage slabs.
  */
@@ -1746,17 +1842,21 @@ bool kira_vkpipe_remove(kira_vkpipe_cache_t *cache, uint64_t key) {
     if (entry == NULL) {
         return false;
     }
+    uint8_t *entry_blob = entry->blob;
+    size_t entry_blob_size = entry->blob_size;
 
     kira_vkpipe_lru_unlink(cache, entry);
     kira_vkpipe_hash_unlink(cache, entry);
     if (cache->entry_count > 0u) {
         cache->entry_count--;
     }
-    if (cache->used_bytes >= entry->blob_size) {
-        cache->used_bytes -= entry->blob_size;
+    if (cache->used_bytes >= entry_blob_size) {
+        cache->used_bytes -= entry_blob_size;
     } else {
         cache->used_bytes = 0u;
     }
+    kira_vkpipe_arena_release_bytes(&cache->slab_head, entry_blob, entry_blob_size);
+    kira_vkpipe_arena_release_bytes(&cache->slab_head, entry, sizeof(*entry));
 
     if (cache->entry_count == 0u) {
         kira_vkpipe_arena_trim_empty(&cache->slab_head);

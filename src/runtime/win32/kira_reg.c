@@ -370,6 +370,195 @@ static char *reg_unescape_section_path(const char *raw, size_t len) {
 }
 
 /*
+ * Contract: reg_fnv1a_ci
+ *   requires:   s != NULL.
+ *   ensures:    returns non-zero 32-bit FNV-1a hash of ASCII-lowercased s.
+ *   terminates: O(strlen(s)).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_fnv1a_ci(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        h ^= (uint32_t)reg_tolower_ascii(*p);
+        h *= 16777619u;
+    }
+    return (h == 0u) ? 1u : h;
+}
+
+#define REG_SEC_IDX_EMPTY     SIZE_MAX
+#define REG_SEC_IDX_TOMBSTONE (SIZE_MAX - 1U)
+
+typedef struct {
+    size_t          *slots;
+    size_t           cap;
+    size_t           used;
+    kira_huge_buf_t  huge_buf;
+} reg_sec_idx_t;
+
+/*
+ * Contract: reg_sec_idx_free
+ *   requires:   idx != NULL.
+ *   ensures:    releases slot table (HugePage or heap) and zeroes *idx.
+ *   terminates: O(1).
+ *   effects:    frees memory and mutates *idx.
+ */
+static void reg_sec_idx_free(reg_sec_idx_t *idx) {
+    if (!idx) {
+        return;
+    }
+    if (idx->slots) {
+        kira_huge_free(&idx->huge_buf);
+    }
+    memset(idx, 0, sizeof(*idx));
+}
+
+/*
+ * Contract: reg_sec_idx_init
+ *   requires:   idx != NULL && init_cap is a power of two >= 16.
+ *   ensures:    allocates slot table (2 MiB HugePage-aligned when >= 64 KiB) initialized to REG_SEC_IDX_EMPTY.
+ *   terminates: O(init_cap).
+ *   effects:    allocates memory and mutates *idx.
+ */
+static bool reg_sec_idx_init(reg_sec_idx_t *idx, size_t init_cap) {
+    memset(idx, 0, sizeof(*idx));
+    if (init_cap < 16U || !kira_huge_truss_is_pow2(init_cap) ||
+        init_cap > SIZE_MAX / sizeof(size_t)) {
+        return false;
+    }
+    size_t bytes = init_cap * sizeof(size_t);
+    if (bytes >= KIRA_MTHP_64K_SIZE) {
+        kira_huge_tier_t tier = (bytes >= KIRA_HUGEPAGE_SIZE) ? KIRA_HUGE_TIER_2M : KIRA_HUGE_TIER_64K;
+        if (!kira_huge_alloc_tier(bytes, tier, false, &idx->huge_buf)) {
+            return false;
+        }
+    } else {
+        if (!kira_huge_alloc(bytes, false, &idx->huge_buf)) {
+            return false;
+        }
+    }
+    idx->slots = (size_t *)idx->huge_buf.ptr;
+    idx->cap = init_cap;
+    idx->used = 0U;
+    for (size_t i = 0U; i < init_cap; ++i) {
+        idx->slots[i] = REG_SEC_IDX_EMPTY;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_sec_idx_grow
+ *   requires:   idx != NULL && reg != NULL && idx->slots != NULL.
+ *   ensures:    doubles slot capacity and rehashes all live section indices; preserves *idx on OOM.
+ *   terminates: O(idx->cap).
+ *   effects:    allocates new slot table, frees old table, mutates *idx.
+ */
+static bool reg_sec_idx_grow(reg_sec_idx_t *idx, const kira_reg_t *reg) {
+    if (idx->cap > SIZE_MAX / 2U) {
+        return false;
+    }
+    size_t new_cap = idx->cap * 2U;
+    reg_sec_idx_t next;
+    if (!reg_sec_idx_init(&next, new_cap)) {
+        return false;
+    }
+    size_t mask = new_cap - 1U;
+    size_t live = 0U;
+    for (size_t i = 0U; i < idx->cap; ++i) {
+        size_t sec_i = idx->slots[i];
+        if (sec_i == REG_SEC_IDX_EMPTY || sec_i == REG_SEC_IDX_TOMBSTONE ||
+            sec_i >= reg->section_count) {
+            continue;
+        }
+        uint32_t h = reg_fnv1a_ci(reg->sections[sec_i].path);
+        size_t slot = (size_t)h & mask;
+        while (next.slots[slot] != REG_SEC_IDX_EMPTY) {
+            slot = (slot + 1U) & mask;
+        }
+        next.slots[slot] = sec_i;
+        live++;
+    }
+    next.used = live;
+    reg_sec_idx_free(idx);
+    *idx = next;
+    return true;
+}
+
+/*
+ * Contract: reg_sec_idx_lookup
+ *   requires:   idx != NULL && reg != NULL && path != NULL.
+ *   ensures:    returns matching section index in reg->sections or REG_SEC_IDX_EMPTY;
+ *               sets *out_insert_slot (if non-NULL) to first available slot.
+ *   terminates: O(1) expected, bounded by idx->cap.
+ *   effects:    writes *out_insert_slot if non-NULL.
+ */
+static size_t reg_sec_idx_lookup(const reg_sec_idx_t *idx, const kira_reg_t *reg,
+                                 const char *path, size_t *out_insert_slot) {
+    size_t mask = idx->cap - 1U;
+    uint32_t h = reg_fnv1a_ci(path);
+    size_t slot = (size_t)h & mask;
+    size_t first_tomb = REG_SEC_IDX_EMPTY;
+
+    for (size_t probe = 0U; probe < idx->cap; ++probe) {
+        size_t val = idx->slots[slot];
+        if (val == REG_SEC_IDX_EMPTY) {
+            if (out_insert_slot) {
+                *out_insert_slot = (first_tomb != REG_SEC_IDX_EMPTY) ? first_tomb : slot;
+            }
+            return REG_SEC_IDX_EMPTY;
+        }
+        if (val == REG_SEC_IDX_TOMBSTONE) {
+            if (first_tomb == REG_SEC_IDX_EMPTY) {
+                first_tomb = slot;
+            }
+        } else if (val < reg->section_count &&
+                   reg_strcasecmp(reg->sections[val].path, path) == 0) {
+            if (out_insert_slot) {
+                *out_insert_slot = slot;
+            }
+            return val;
+        }
+        slot = (slot + 1U) & mask;
+    }
+    if (out_insert_slot) {
+        *out_insert_slot = first_tomb;
+    }
+    return REG_SEC_IDX_EMPTY;
+}
+
+/*
+ * Contract: reg_sec_idx_on_delete
+ *   requires:   idx != NULL && reg != NULL && path != NULL.
+ *   ensures:    removes path from *idx with tombstone and shifts indices > deleted_idx down by 1.
+ *   terminates: O(idx->cap) when deleted_idx < reg->section_count (after shift), O(1) expected for last.
+ *   effects:    mutates *idx.
+ */
+static void reg_sec_idx_on_delete(reg_sec_idx_t *idx, const kira_reg_t *reg, const char *path) {
+    if (!idx || !idx->slots) {
+        return;
+    }
+    size_t slot = REG_SEC_IDX_EMPTY;
+    size_t deleted_idx = reg_sec_idx_lookup(idx, reg, path, &slot);
+    if (deleted_idx == REG_SEC_IDX_EMPTY) {
+        /* Fallback: linear scan in case path was already removed from reg->sections */
+        for (size_t i = 0U; i < idx->cap; ++i) {
+            size_t v = idx->slots[i];
+            if (v != REG_SEC_IDX_EMPTY && v != REG_SEC_IDX_TOMBSTONE &&
+                v >= reg->section_count) {
+                idx->slots[i] = REG_SEC_IDX_TOMBSTONE;
+            }
+        }
+        return;
+    }
+    idx->slots[slot] = REG_SEC_IDX_TOMBSTONE;
+    for (size_t i = 0U; i < idx->cap; ++i) {
+        size_t v = idx->slots[i];
+        if (v != REG_SEC_IDX_EMPTY && v != REG_SEC_IDX_TOMBSTONE && v > deleted_idx) {
+            idx->slots[i] = v - 1U;
+        }
+    }
+}
+
+/*
  * Contract: reg_find_section
  *   requires:   reg and path may be NULL.
  *   ensures:    returns matching section pointer (case-insensitive) or NULL.
@@ -389,21 +578,42 @@ static kira_reg_section_t *reg_find_section(const kira_reg_t *reg, const char *p
 }
 
 /*
- * Contract: reg_get_or_create_section
- *   requires:   reg != NULL && path != NULL.
- *   ensures:    returns existing or newly appended section with optional timestamp, or NULL on OOM.
- *   terminates: O(reg->section_count).
- *   effects:    mutates *reg (may realloc reg->sections).
+ * Contract: reg_get_or_create_section_indexed
+ *   requires:   reg != NULL && path != NULL; idx may be NULL.
+ *   ensures:    returns existing or newly appended section with optional timestamp in O(1) expected
+ *               when idx != NULL, or NULL on OOM.
+ *   terminates: O(1) amortized when idx != NULL; O(reg->section_count) if idx == NULL.
+ *   effects:    mutates *reg (may realloc reg->sections) and *idx.
  */
-static kira_reg_section_t *reg_get_or_create_section(kira_reg_t *reg, const char *path,
-                                                     bool has_ts, int64_t ts) {
-    kira_reg_section_t *existing = reg_find_section(reg, path);
+static kira_reg_section_t *reg_get_or_create_section_indexed(kira_reg_t *reg,
+                                                             reg_sec_idx_t *idx,
+                                                             const char *path,
+                                                             bool has_ts, int64_t ts) {
+    size_t insert_slot = REG_SEC_IDX_EMPTY;
+    kira_reg_section_t *existing = NULL;
+    if (idx && idx->slots) {
+        size_t found = reg_sec_idx_lookup(idx, reg, path, &insert_slot);
+        if (found != REG_SEC_IDX_EMPTY) {
+            existing = &reg->sections[found];
+        }
+    } else {
+        existing = reg_find_section(reg, path);
+    }
+
     if (existing) {
         if (has_ts) {
             existing->has_timestamp = true;
             existing->timestamp = ts;
         }
         return existing;
+    }
+
+    if (idx && idx->slots && ((idx->used + 1U) * 10U >= idx->cap * 7U ||
+                              insert_slot == REG_SEC_IDX_EMPTY)) {
+        if (!reg_sec_idx_grow(idx, reg)) {
+            return NULL;
+        }
+        (void)reg_sec_idx_lookup(idx, reg, path, &insert_slot);
     }
 
     if (reg->section_count == reg->section_cap) {
@@ -425,12 +635,30 @@ static kira_reg_section_t *reg_get_or_create_section(kira_reg_t *reg, const char
         return NULL;
     }
 
-    kira_reg_section_t *sec = &reg->sections[reg->section_count++];
+    size_t new_idx = reg->section_count++;
+    kira_reg_section_t *sec = &reg->sections[new_idx];
     memset(sec, 0, sizeof(*sec));
     sec->path = path_copy;
     sec->has_timestamp = has_ts;
     sec->timestamp = ts;
+
+    if (idx && idx->slots && insert_slot != REG_SEC_IDX_EMPTY) {
+        idx->slots[insert_slot] = new_idx;
+        idx->used++;
+    }
     return sec;
+}
+
+/*
+ * Contract: reg_get_or_create_section
+ *   requires:   reg != NULL && path != NULL.
+ *   ensures:    returns existing or newly appended section with optional timestamp, or NULL on OOM.
+ *   terminates: O(reg->section_count).
+ *   effects:    mutates *reg (may realloc reg->sections).
+ */
+static kira_reg_section_t *reg_get_or_create_section(kira_reg_t *reg, const char *path,
+                                                     bool has_ts, int64_t ts) {
+    return reg_get_or_create_section_indexed(reg, NULL, path, has_ts, ts);
 }
 
 /*
@@ -763,14 +991,15 @@ static bool reg_is_valid_header(const char *line, size_t len) {
 }
 
 /*
- * Contract: kira_reg_parse
- *   requires:   reg != NULL; input != NULL when len > 0.
- *   ensures:    parses bounded Windows .reg text with NUL/length guards; returns 0
- *               on success or negative error code (populating *err if non-NULL).
+ * Contract: reg_parse_with_index
+ *   requires:   reg != NULL; input != NULL when len > 0; sec_idx != NULL.
+ *   ensures:    parses bounded Windows .reg text with NUL/length guards using O(1) section
+ *               hash indexing; returns 0 on success or negative error code (populating *err).
  *   terminates: linear scan of input[0..len).
- *   effects:    mutates *reg and optional *err.
+ *   effects:    mutates *reg, *sec_idx, and optional *err.
  */
-int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err) {
+static int reg_parse_with_index(kira_reg_t *reg, const char *input, size_t len,
+                                kira_reg_error_t *err, reg_sec_idx_t *sec_idx) {
     if (!reg || (!input && len > 0)) {
         reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");
         return KIRA_REG_ERR_ARGS;
@@ -939,13 +1168,15 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
             }
 
             if (is_delete) {
-                (void)kira_reg_delete_section(reg, unescaped_path);
+                if (kira_reg_delete_section(reg, unescaped_path) == KIRA_REG_OK) {
+                    reg_sec_idx_on_delete(sec_idx, reg, unescaped_path);
+                }
                 current_sec = NULL;
                 free(unescaped_path);
                 continue;
             }
 
-            current_sec = reg_get_or_create_section(reg, unescaped_path, has_ts, ts);
+            current_sec = reg_get_or_create_section_indexed(reg, sec_idx, unescaped_path, has_ts, ts);
             free(unescaped_path);
             if (!current_sec) {
                 reg_set_error(err, KIRA_REG_ERR_NOMEM, line_no, pos + 1, "out of memory");
@@ -1164,6 +1395,25 @@ int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_erro
     }
 
     return KIRA_REG_OK;
+}
+
+/*
+ * Contract: kira_reg_parse
+ *   requires:   reg != NULL; input != NULL when len > 0.
+ *   ensures:    parses bounded Windows .reg text with NUL/length guards and O(1) section
+ *               hash indexing; returns 0 on success or negative error code (populating *err).
+ *   terminates: linear scan of input[0..len).
+ *   effects:    mutates *reg and optional *err; allocates/frees temporary section index.
+ */
+int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err) {
+    reg_sec_idx_t sec_idx;
+    if (!reg_sec_idx_init(&sec_idx, 64U)) {
+        /* Fallback cleanly without index if tiny allocation fails */
+        memset(&sec_idx, 0, sizeof(sec_idx));
+    }
+    int rc = reg_parse_with_index(reg, input, len, err, &sec_idx);
+    reg_sec_idx_free(&sec_idx);
+    return rc;
 }
 
 /*
@@ -2702,14 +2952,13 @@ static uint32_t reg_hive_v2_compute_cell_crc(const kira_hive_cell_v2_t *cell, co
 }
 
 /*
- * Contract: reg_hive_v2_compute_bin_crc
- *   requires:   hdr != NULL && bin_base != NULL;
- *               sizeof(*hdr) <= hdr->used_bytes <= hdr->capacity.
- *   ensures:    returns Castagnoli CRC32C over bin header and used payload.
- *   terminates: O(hdr->used_bytes).
+ * Contract: reg_hive_v2_compute_bin_hdr_crc
+ *   requires:   hdr != NULL.
+ *   ensures:    returns Castagnoli CRC32C over the 6 immutable/metadata bin header fields.
+ *   terminates: O(1).
  *   effects:    none (pure).
  */
-static uint32_t reg_hive_v2_compute_bin_crc(const kira_hive_bin_hdr_t *hdr, const uint8_t *bin_base) {
+static uint32_t reg_hive_v2_compute_bin_hdr_crc(const kira_hive_bin_hdr_t *hdr) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &hdr->magic, sizeof(hdr->magic));
     crc = reg_crc32c_update(crc, &hdr->bin_id, sizeof(hdr->bin_id));
@@ -2717,21 +2966,38 @@ static uint32_t reg_hive_v2_compute_bin_crc(const kira_hive_bin_hdr_t *hdr, cons
     crc = reg_crc32c_update(crc, &hdr->used_bytes, sizeof(hdr->used_bytes));
     crc = reg_crc32c_update(crc, &hdr->cell_count, sizeof(hdr->cell_count));
     crc = reg_crc32c_update(crc, &hdr->epoch, sizeof(hdr->epoch));
-    if (hdr->used_bytes > (uint32_t)sizeof(kira_hive_bin_hdr_t)) {
-        size_t payload_bytes = (size_t)(hdr->used_bytes - (uint32_t)sizeof(kira_hive_bin_hdr_t));
-        crc = reg_crc32c_update(crc, bin_base + sizeof(kira_hive_bin_hdr_t), payload_bytes);
-    }
     return ~crc;
 }
 
 /*
- * Contract: reg_hive_v2_compute_dir_crc
- *   requires:   hive != NULL.
- *   ensures:    returns Castagnoli CRC32C over hive metadata, bin table, and directory index.
- *   terminates: O(hive->bin_count + hive->index_cap).
+ * Contract: reg_hive_v2_compute_bin_crc
+ *   requires:   hdr != NULL && bin_base != NULL;
+ *               sizeof(*hdr) <= hdr->used_bytes <= hdr->capacity.
+ *   ensures:    returns hdr_crc ^ payload_crc (Castagnoli CRC32C), enabling O(cell_total)
+ *               incremental updates on append without scanning prior bin bytes.
+ *   terminates: O(hdr->used_bytes).
  *   effects:    none (pure).
  */
-static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
+static uint32_t reg_hive_v2_compute_bin_crc(const kira_hive_bin_hdr_t *hdr, const uint8_t *bin_base) {
+    uint32_t hdr_crc = reg_hive_v2_compute_bin_hdr_crc(hdr);
+    uint32_t payload_crc = 0u;
+    if (hdr->used_bytes > (uint32_t)sizeof(kira_hive_bin_hdr_t)) {
+        size_t payload_bytes = (size_t)(hdr->used_bytes - (uint32_t)sizeof(kira_hive_bin_hdr_t));
+        payload_crc = ~reg_crc32c_update(0xFFFFFFFFu,
+                                         bin_base + sizeof(kira_hive_bin_hdr_t),
+                                         payload_bytes);
+    }
+    return hdr_crc ^ payload_crc;
+}
+
+/*
+ * Contract: reg_hive_v2_compute_dir_meta_crc
+ *   requires:   hive != NULL.
+ *   ensures:    returns Castagnoli CRC32C over hive scalar directory metadata fields.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_v2_compute_dir_meta_crc(const kira_hive_v2_t *hive) {
     uint32_t crc = 0xFFFFFFFFu;
     crc = reg_crc32c_update(crc, &hive->magic, sizeof(hive->magic));
     crc = reg_crc32c_update(crc, &hive->epoch, sizeof(hive->epoch));
@@ -2741,20 +3007,62 @@ static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
     crc = reg_crc32c_update(crc, &hive->index_used, sizeof(hive->index_used));
     crc = reg_crc32c_update(crc, &hive->total_payload_bytes, sizeof(hive->total_payload_bytes));
     crc = reg_crc32c_update(crc, &hive->total_allocated_bytes, sizeof(hive->total_allocated_bytes));
+    return ~crc;
+}
+
+/*
+ * Contract: reg_hive_v2_bin_tag
+ *   requires:   b != NULL.
+ *   ensures:    returns position-bound Castagnoli CRC32C tag for bin descriptor b at bin_id.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_v2_bin_tag(uint32_t bin_id, const kira_hive_bin_t *b) {
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = reg_crc32c_update(crc, &bin_id, sizeof(bin_id));
+    crc = reg_crc32c_update(crc, &b->capacity, sizeof(b->capacity));
+    crc = reg_crc32c_update(crc, &b->used_bytes, sizeof(b->used_bytes));
+    crc = reg_crc32c_update(crc, &b->cell_count, sizeof(b->cell_count));
+    crc = reg_crc32c_update(crc, &b->bin_crc32c, sizeof(b->bin_crc32c));
+    return ~crc;
+}
+
+/*
+ * Contract: reg_hive_v2_slot_tag
+ *   requires:   s != NULL.
+ *   ensures:    returns position-bound Castagnoli CRC32C tag for directory slot *s at slot_idx.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_v2_slot_tag(uint32_t slot_idx, const kira_hive_idx_slot_t *s) {
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = reg_crc32c_update(crc, &slot_idx, sizeof(slot_idx));
+    crc = reg_crc32c_update(crc, s, sizeof(*s));
+    return ~crc;
+}
+
+/*
+ * Contract: reg_hive_v2_compute_dir_crc
+ *   requires:   hive != NULL.
+ *   ensures:    returns meta_crc ^ XOR(bin_tags) ^ XOR(slot_tags), enabling O(1) incremental
+ *               updates on put while catching any single-byte directory or bin-table tamper in verify.
+ *   terminates: O(hive->bin_count + hive->index_cap).
+ *   effects:    none (pure).
+ */
+static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
+    uint32_t acc = reg_hive_v2_compute_dir_meta_crc(hive);
     if (hive->bins) {
         for (uint32_t i = 0u; i < hive->bin_count; ++i) {
-            const kira_hive_bin_t *b = &hive->bins[i];
-            crc = reg_crc32c_update(crc, &b->capacity, sizeof(b->capacity));
-            crc = reg_crc32c_update(crc, &b->used_bytes, sizeof(b->used_bytes));
-            crc = reg_crc32c_update(crc, &b->cell_count, sizeof(b->cell_count));
-            crc = reg_crc32c_update(crc, &b->bin_crc32c, sizeof(b->bin_crc32c));
+            acc ^= reg_hive_v2_bin_tag(i, &hive->bins[i]);
         }
     }
     if (hive->dir_ptr && hive->index_cap > 0u) {
-        crc = reg_crc32c_update(crc, hive->dir_ptr,
-                                (size_t)hive->index_cap * sizeof(kira_hive_idx_slot_t));
+        const kira_hive_idx_slot_t *slots = (const kira_hive_idx_slot_t *)hive->dir_ptr;
+        for (uint32_t i = 0u; i < hive->index_cap; ++i) {
+            acc ^= reg_hive_v2_slot_tag(i, &slots[i]);
+        }
     }
-    return ~crc;
+    return acc;
 }
 
 /*
@@ -2884,6 +3192,7 @@ static int reg_hive_v2_grow_index(kira_hive_v2_t *hive) {
     hive->dir_hugepage_hint = new_dir.hugepage_hint;
     hive->index_cap = new_cap;
     hive->index_mask = new_mask;
+    hive->dir_crc32c = reg_hive_v2_compute_dir_crc(hive);
     return KIRA_REG_OK;
 }
 
@@ -3051,10 +3360,10 @@ void kira_hive_v2_free(kira_hive_v2_t *hive) {
 /*
  * Contract: kira_hive_v2_put
  *   requires:   hive != NULL; key != NULL when key_len > 0; val != NULL when val_len > 0.
- *   ensures:    fail-closed dir_crc32c and bin_crc32c checks; stores exact key bytes and
- *               payload in a >= 2 MiB HugePage bin (no 4 MiB cap), updates O(1)
- *               FNV-1a/XXH32 hash index with exact key-byte matching, and seals
- *               cell_crc32c, bin_crc32c, and dir_crc32c.
+ *   ensures:    O(1) metadata/header validation; stores exact key bytes and payload in a
+ *               >= 2 MiB HugePage bin (no 4 MiB cap), updates O(1) FNV-1a/XXH32 hash index
+ *               with exact key-byte matching, and incrementally updates cell_crc32c,
+ *               bin_crc32c (O(cell_total)), and dir_crc32c (O(1)) without full-dir/bin scans.
  *   terminates: O(1) amortized (O(N) on rare power-of-two index rehash).
  *   effects:    mutates *hive, bin memory, and directory memory.
  */
@@ -3065,9 +3374,6 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     }
     if (!reg_hive_v2_valid_meta(hive)) {
         return KIRA_REG_ERR_ARGS;
-    }
-    if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
-        return KIRA_REG_ERR_IO;
     }
     if (key_len > (size_t)UINT32_MAX) {
         return KIRA_REG_ERR_OVERFLOW;
@@ -3121,6 +3427,9 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
         }
     }
 
+    uint32_t old_meta_crc = reg_hive_v2_compute_dir_meta_crc(hive);
+    bool new_bin_added = false;
+
     uint32_t target_bin_id = hive->bin_count - 1u;
     kira_hive_bin_t *target_bin = &hive->bins[target_bin_id];
     if (!target_bin->ptr || target_bin->used_bytes > target_bin->capacity) {
@@ -3132,19 +3441,26 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
         if (brc != KIRA_REG_OK) {
             return brc;
         }
+        new_bin_added = true;
         target_bin_id = hive->bin_count - 1u;
         target_bin = &hive->bins[target_bin_id];
     }
 
     uint8_t *bin_base = (uint8_t *)target_bin->ptr;
     kira_hive_bin_hdr_t *bhdr = (kira_hive_bin_hdr_t *)bin_base;
-    if (!reg_hive_v2_valid_bin_hdr(target_bin, target_bin_id, bhdr) ||
-        bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
+    if (!reg_hive_v2_valid_bin_hdr(target_bin, target_bin_id, bhdr)) {
         return KIRA_REG_ERR_IO;
     }
     if (bhdr->cell_count == UINT32_MAX) {
         return KIRA_REG_ERR_OVERFLOW;
     }
+
+    uint32_t old_bin_tag = new_bin_added ? 0u : reg_hive_v2_bin_tag(target_bin_id, target_bin);
+    uint32_t old_hdr_crc = reg_hive_v2_compute_bin_hdr_crc(bhdr);
+    uint32_t old_payload_crc = bhdr->bin_crc32c ^ old_hdr_crc;
+    uint32_t raw_payload = (bhdr->used_bytes > (uint32_t)sizeof(kira_hive_bin_hdr_t))
+                               ? (~old_payload_crc)
+                               : 0xFFFFFFFFu;
 
     uint32_t cell_offset = bhdr->used_bytes;
     kira_hive_cell_v2_t *cell = (kira_hive_cell_v2_t *)(bin_base + cell_offset);
@@ -3170,11 +3486,14 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     cell->cell_crc32c = reg_hive_v2_compute_cell_crc(cell, bin_base + kv_off);
     cell->serial = next_serial; /* even = committed */
 
+    raw_payload = reg_crc32c_update(raw_payload, bin_base + cell_offset, (size_t)cell_total);
+    uint32_t new_payload_crc = ~raw_payload;
+
     hive->epoch++;
     bhdr->used_bytes = cell_offset + cell_total;
     bhdr->cell_count++;
     bhdr->epoch = hive->epoch;
-    bhdr->bin_crc32c = reg_hive_v2_compute_bin_crc(bhdr, bin_base);
+    bhdr->bin_crc32c = reg_hive_v2_compute_bin_hdr_crc(bhdr) ^ new_payload_crc;
 
     target_bin->used_bytes = bhdr->used_bytes;
     target_bin->cell_count = bhdr->cell_count;
@@ -3182,6 +3501,7 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
 
     kira_hive_idx_slot_t *slots = (kira_hive_idx_slot_t *)hive->dir_ptr;
     kira_hive_idx_slot_t *slot = existing ? existing : &slots[slot_idx];
+    uint32_t old_slot_tag = reg_hive_v2_slot_tag(slot_idx, slot);
     if (!existing) {
         hive->index_used++;
         hive->cell_count++;
@@ -3195,17 +3515,23 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     slot->serial = next_serial;
 
     hive->total_payload_bytes += (uint64_t)val_len;
-    hive->dir_crc32c = reg_hive_v2_compute_dir_crc(hive);
+
+    uint32_t new_meta_crc = reg_hive_v2_compute_dir_meta_crc(hive);
+    uint32_t new_bin_tag = reg_hive_v2_bin_tag(target_bin_id, target_bin);
+    uint32_t new_slot_tag = reg_hive_v2_slot_tag(slot_idx, slot);
+    hive->dir_crc32c ^= old_meta_crc ^ new_meta_crc ^
+                        old_bin_tag ^ new_bin_tag ^
+                        old_slot_tag ^ new_slot_tag;
     return KIRA_REG_OK;
 }
 
 /*
  * Contract: kira_hive_v2_get
  *   requires:   hive != NULL && out_len != NULL; key != NULL when key_len > 0.
- *   ensures:    fail-closed dir_crc32c, bin_crc32c, and cell_crc32c verification;
- *               O(1) FNV-1a/XXH32 lookup with exact key-byte verification and bounded
- *               copy into out_buf[0..cap).
- *   terminates: O(1) expected.
+ *   ensures:    O(1) FNV-1a/XXH32 lookup with O(1) metadata/header validation, exact
+ *               key-byte verification, per-cell cell_crc32c verification, and bounded
+ *               copy into out_buf[0..cap) (zero full-dir or full-bin CRC32C scan).
+ *   terminates: O(1) expected + O(key_len + val_len) for cell CRC/copy.
  *   effects:    writes *out_len and optional *out_buf.
  */
 int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len,
@@ -3215,9 +3541,6 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
     }
     if (!reg_hive_v2_valid_meta(hive)) {
         return KIRA_REG_ERR_ARGS;
-    }
-    if (hive->dir_crc32c != reg_hive_v2_compute_dir_crc(hive)) {
-        return KIRA_REG_ERR_IO;
     }
     if (key_len > (size_t)UINT32_MAX) {
         return KIRA_REG_ERR_NOT_FOUND;
@@ -3242,8 +3565,7 @@ int kira_hive_v2_get(const kira_hive_v2_t *hive, const void *key, size_t key_len
     const kira_hive_bin_t *b = &hive->bins[slot->bin_id];
     const uint8_t *bin_base = (const uint8_t *)b->ptr;
     const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
-    if (!reg_hive_v2_valid_bin_hdr(b, slot->bin_id, bhdr) ||
-        bhdr->bin_crc32c != reg_hive_v2_compute_bin_crc(bhdr, bin_base)) {
+    if (!reg_hive_v2_valid_bin_hdr(b, slot->bin_id, bhdr)) {
         return KIRA_REG_ERR_IO;
     }
     if (slot->cell_offset < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
@@ -3527,15 +3849,22 @@ int kira_hive_v2_selftest(void) {
     }
     bin0[sizeof(kira_hive_bin_hdr_t) + sizeof(kira_hive_cell_v2_t)] ^= 0xA5u;
 
-    /* Tamper test 2: corrupt directory index -> dir_crc32c + kira_hive_verify fail */
+    /* Tamper test 2: corrupt directory index -> dir_crc32c + kira_hive_verify fail;
+     * corrupt cell 0 header -> O(1) kira_hive_v2_get fails closed without full-dir scan */
     uint8_t *dir0 = (uint8_t *)hive.dir_ptr;
     dir0[0] ^= 0x5Au;
-    if (kira_hive_verify(&hive) != KIRA_REG_ERR_IO ||
-        kira_hive_v2_get(&hive, "hive_key_042", 12u, read_buf, (uint32_t)sizeof(read_buf), &read_len) != KIRA_REG_ERR_IO) {
+    if (kira_hive_verify(&hive) != KIRA_REG_ERR_IO) {
         kira_hive_v2_free(&hive);
         return -11;
     }
     dir0[0] ^= 0x5Au;
+
+    bin0[sizeof(kira_hive_bin_hdr_t)] ^= 0x01u;
+    if (kira_hive_v2_get(&hive, "hive_key_000", 12u, read_buf, (uint32_t)sizeof(read_buf), &read_len) != KIRA_REG_ERR_IO) {
+        kira_hive_v2_free(&hive);
+        return -11;
+    }
+    bin0[sizeof(kira_hive_bin_hdr_t)] ^= 0x01u;
 
     if (kira_hive_verify(&hive) != KIRA_REG_OK) {
         kira_hive_v2_free(&hive);

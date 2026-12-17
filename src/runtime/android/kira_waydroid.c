@@ -2447,12 +2447,12 @@ int kira_wd_w28_selftest(void) {
  * Dynamic BINDER_CTL_ADD Allocator (Linux 6.18+/7.4 Rust Binder)
  * ------------------------------------------------------------------------- */
 
+#define KIRA_WD_BINDER_CTX_MAGIC 0x4B574431U
+
 typedef struct {
     uint32_t magic;
     uint32_t binder_nodes_allocated;
-} wd_runtime_state_t;
-
-static wd_runtime_state_t g_wd_state = { 0x4B574431U, 0U };
+} kira_wd_binder_ctx_t;
 
 /*
  * Contract: kira_wd_validate_binder_name
@@ -2484,22 +2484,26 @@ int kira_wd_validate_binder_name(const char *name) {
 }
 
 /*
- * Contract: kira_wd_binder_ctl_add
- *   requires:   binder_ctl_path != NULL, node_name != NULL
- *   ensures:    allocates dynamic binder node via BINDER_CTL_ADD ioctl or returns -errno
+ * Contract: wd_binder_ctl_add_ctx
+ *   requires:   ctx != NULL with ctx->magic == KIRA_WD_BINDER_CTX_MAGIC,
+ *               binder_ctl_path != NULL, node_name != NULL
+ *   ensures:    allocates dynamic binder node via BINDER_CTL_ADD ioctl or returns -errno;
+ *               increments ctx->binder_nodes_allocated on success (no global state)
  *   terminates: O(1) syscall
- *   effects:    opens binder_ctl_path; increments g_wd_state.binder_nodes_allocated on success
+ *   effects:    opens binder_ctl_path, issues ioctl, updates caller-owned *ctx
  */
-int kira_wd_binder_ctl_add(const char *binder_ctl_path,
-                           const char *node_name,
-                           uint32_t *out_major,
-                           uint32_t *out_minor) {
+static int wd_binder_ctl_add_ctx(kira_wd_binder_ctx_t *ctx,
+                                 const char *binder_ctl_path,
+                                 const char *node_name,
+                                 uint32_t *out_major,
+                                 uint32_t *out_minor) {
     kira_wd_binderfs_dev_t dev;
     struct stat st;
     size_t name_len;
     int fd;
 
-    if (!binder_ctl_path || binder_ctl_path[0] == '\0' || !node_name) {
+    if (!ctx || ctx->magic != KIRA_WD_BINDER_CTX_MAGIC ||
+        !binder_ctl_path || binder_ctl_path[0] == '\0' || !node_name) {
         return -EINVAL;
     }
 
@@ -2511,7 +2515,7 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
         return -EINVAL;
     }
 
-    if (g_wd_state.binder_nodes_allocated >= KIRA_WD_MAX_BINDER_NODES) {
+    if (ctx->binder_nodes_allocated >= KIRA_WD_MAX_BINDER_NODES) {
         return -ENOSPC;
     }
 
@@ -2546,7 +2550,7 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
     }
 
     (void)close(fd);
-    g_wd_state.binder_nodes_allocated++;
+    ctx->binder_nodes_allocated++;
 
     if (out_major) {
         *out_major = dev.major;
@@ -2559,14 +2563,32 @@ int kira_wd_binder_ctl_add(const char *binder_ctl_path,
 }
 
 /*
+ * Contract: kira_wd_binder_ctl_add
+ *   requires:   binder_ctl_path != NULL, node_name != NULL
+ *   ensures:    allocates dynamic binder node via BINDER_CTL_ADD ioctl or returns -errno
+ *               using a thread-safe local instance context (zero cross-call global state)
+ *   terminates: O(1) syscall
+ *   effects:    opens binder_ctl_path; writes *out_major and *out_minor on success
+ */
+int kira_wd_binder_ctl_add(const char *binder_ctl_path,
+                           const char *node_name,
+                           uint32_t *out_major,
+                           uint32_t *out_minor) {
+    kira_wd_binder_ctx_t local_ctx = { KIRA_WD_BINDER_CTX_MAGIC, 0U };
+    return wd_binder_ctl_add_ctx(&local_ctx, binder_ctl_path, node_name,
+                                 out_major, out_minor);
+}
+
+/*
  * Contract: kira_wd_w29_selftest
  *   requires:   none
- *   ensures:    returns 0 iff binder name validation and ctl_add error paths pass
+ *   ensures:    returns 0 iff binder name validation, ctx saturation, and ctl_add error paths pass
  *   terminates: O(1)
  *   effects:    opens /dev/null briefly
  */
 int kira_wd_w29_selftest(void) {
     char max_name[KIRA_WD_BINDER_NAME_MAX + 1U];
+    kira_wd_binder_ctx_t sat_ctx = { KIRA_WD_BINDER_CTX_MAGIC, KIRA_WD_MAX_BINDER_NODES };
     uint32_t major = 0U;
     uint32_t minor = 0U;
     int rc;
@@ -2601,10 +2623,12 @@ int kira_wd_w29_selftest(void) {
         return -1;
     }
 
-    /* Argument validation and ENOENT handling */
+    /* Argument validation, ctx saturation (-ENOSPC), and ENOENT handling */
     if (kira_wd_binder_ctl_add(NULL, "kira-binder0", &major, &minor) != -EINVAL ||
         kira_wd_binder_ctl_add("/dev/null", NULL, &major, &minor) != -EINVAL ||
         kira_wd_binder_ctl_add("/dev/null", "../evil", &major, &minor) != -EINVAL ||
+        wd_binder_ctl_add_ctx(&sat_ctx, "/dev/null", "kira-binder0", &major, &minor) != -ENOSPC ||
+        wd_binder_ctl_add_ctx(NULL, "/dev/null", "kira-binder0", &major, &minor) != -EINVAL ||
         kira_wd_binder_ctl_add("/nonexistent/kira_wd_binder_ctl_missing",
                                "kira-binder0", &major, &minor) != -ENOENT) {
         return -1;
@@ -4230,6 +4254,102 @@ int kira_waydroid_selftest(void) {
         }
         kira_waydroid_art_bridge_free(art);
         free(art);
+    }
+
+    /* Deterministic Truss proof/contract receipt chain */
+    {
+        typedef struct kira_truss_receipt {
+            uint32_t magic;
+            uint16_t version;
+            uint16_t lane_id;
+            uint32_t op_code;
+            uint32_t status_code;
+            uint64_t seq;
+            uint64_t subject_hash;
+            uint64_t prev_chain;
+            uint64_t chain_digest;
+            uint32_t crc32c;
+            uint32_t flags;
+            uint64_t reserved;
+        } kira_truss_receipt_t;
+
+        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
+                       "kira_truss_receipt_t must be 64 bytes");
+
+        /*
+         * Contract: wd_truss_receipt_chain
+         *   requires:   completed Waydroid binder, isolation, and ART bridge checks
+         *   ensures:    emits deterministic 64-byte CRC32C/FNV-1a chained proof receipts
+         *               and verifies tamper detection fails closed
+         *   terminates: O(1)
+         *   effects:    stack-local only
+         */
+        kira_truss_receipt_t r0, r1;
+        memset(&r0, 0, sizeof(r0));
+        r0.magic = 0x4B545252U;
+        r0.version = 1U;
+        r0.lane_id = 1U; /* Waydroid */
+        r0.op_code = 0x7701U;
+        r0.status_code = 0U;
+        r0.seq = 0ULL;
+        r0.subject_hash = (uint64_t)KIRA_WAYDROID_PAGE_SIZE_16K;
+        r0.prev_chain = 0ULL;
+        r0.chain_digest = 0x9E3779B97F4A7C15ULL ^ r0.subject_hash;
+        r0.flags = 0x1U;
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r0;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            r0.crc32c = ~crc;
+        }
+
+        r1 = r0;
+        r1.seq = r0.seq + 1ULL;
+        r1.op_code = 0x7702U;
+        r1.status_code = 0U;
+        r1.subject_hash = 0x4B574431ULL;
+        r1.prev_chain = r0.chain_digest;
+        r1.chain_digest = (r1.prev_chain * 1099511628211ULL) ^
+                          r1.subject_hash ^ ((uint64_t)r1.op_code << 16U) ^
+                          (uint64_t)r1.seq;
+        r1.flags = 0x3U;
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r1;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            r1.crc32c = ~crc;
+        }
+
+        if (r1.magic != 0x4B545252U || r1.version != 1U ||
+            r1.seq != r0.seq + 1ULL || r1.prev_chain != r0.chain_digest) {
+            return -1;
+        }
+
+        uint32_t orig_crc = r1.crc32c;
+        r1.subject_hash ^= 0x1ULL;
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r1;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            if ((~crc) == orig_crc) {
+                return -1;
+            }
+        }
     }
 
     return 0;

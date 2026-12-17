@@ -1625,6 +1625,71 @@ pid_t kira_ns_clone_into_cgroup(int cg_fd, uint64_t extra_flags, int *out_pidfd)
 #endif
 }
 
+#ifndef CLONE_NEWTIME
+#define CLONE_NEWTIME 0x00000080ULL
+#endif
+
+/*
+ * Contract: kira_ns_open_cgroup_dir
+ *   requires:   cgroup_path != NULL && cgroup_path[0] == '/' && out_cg_fd != NULL.
+ *   ensures:    On 0, *out_cg_fd holds an O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+ *               descriptor to cgroup_path. On error, *out_cg_fd == -1 and returns -errno.
+ *   terminates: always (O(strlen(cgroup_path)) path validation + 1 open).
+ *   effects:    opens cgroup_path directory and writes *out_cg_fd.
+ */
+int kira_ns_open_cgroup_dir(const char *cgroup_path, int *out_cg_fd) {
+    if (out_cg_fd != NULL) {
+        *out_cg_fd = -1;
+    }
+    if (cgroup_path == NULL || out_cg_fd == NULL || cgroup_path[0] != '/' ||
+        has_control_chars(cgroup_path) || has_dotdot_segment(cgroup_path)) {
+        return -EINVAL;
+    }
+    errno = 0;
+    int fd = open(cgroup_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        int saved_errno = (errno != 0) ? errno : ENOENT;
+        return -saved_errno;
+    }
+    *out_cg_fd = fd;
+    return 0;
+}
+
+/*
+ * Contract: kira_ns_userns_cgroup_spawn
+ *   requires:   (ns_flags & 0xff) == 0; cgroup_path == NULL or canonical absolute cgroupv2 path.
+ *   ensures:    opens cgroup_path (when non-NULL), forces CLONE_NEWUSER in clone3 flags,
+ *               spawns child into cgroup via kira_ns_clone_into_cgroup, and closes cg_fd
+ *               in parent. Returns child pid, 0 in child, or -errno.
+ *   terminates: always (O(1) syscalls).
+ *   effects:    opens/closes cgroup_path in parent, spawns child, writes optional *out_pidfd.
+ */
+pid_t kira_ns_userns_cgroup_spawn(const char *cgroup_path,
+                                  uint64_t ns_flags,
+                                  int *out_pidfd) {
+    if (out_pidfd != NULL) {
+        *out_pidfd = -1;
+    }
+    if ((ns_flags & 0xffULL) != 0ULL) {
+        return (pid_t)(-EINVAL);
+    }
+
+    int cg_fd = -1;
+    if (cgroup_path != NULL) {
+        int open_rc = kira_ns_open_cgroup_dir(cgroup_path, &cg_fd);
+        if (open_rc != 0) {
+            return (pid_t)open_rc;
+        }
+    }
+
+    uint64_t effective_flags = ns_flags | (uint64_t)CLONE_NEWUSER;
+    pid_t rc = kira_ns_clone_into_cgroup(cg_fd, effective_flags, out_pidfd);
+    if (cg_fd >= 0 && rc != 0) {
+        close(cg_fd);
+    }
+    return rc;
+}
+
 typedef struct {
     uint64_t attr_set;
     uint64_t attr_clr;

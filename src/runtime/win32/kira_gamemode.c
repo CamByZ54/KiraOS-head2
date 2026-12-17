@@ -11,6 +11,7 @@
 
 #include "kira_gamemode.h"
 #include "kira_hugepage.h"
+#include "kira_scx_guard.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -77,6 +78,11 @@ _Static_assert(sizeof(kira_sched_attr_t) == 56u,
 #define SYS_pidfd_open 434
 #endif
 #endif
+
+#ifndef SCHED_EXT
+#define SCHED_EXT 7
+#endif
+_Static_assert(SCHED_EXT == 7, "SCHED_EXT must equal Linux policy 7");
 
 /*
  * Contract: kira_gm_full_core_mask
@@ -923,10 +929,45 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
 }
 
 /*
+ * Contract: kira_gm_probe_sched_ext
+ *   requires:   out_enabled != NULL.
+ *   ensures:    probes /sys/kernel/sched_ext/state with O_NOFOLLOW | O_CLOEXEC;
+ *               sets *out_enabled = true iff state begins with "enabled", else
+ *               false. Never hard-fails on kernels without sched_ext.
+ *   terminates: O(1) (single open/read/close <= 32 bytes).
+ *   effects:    mutates *out_enabled.
+ */
+static int kira_gm_probe_sched_ext(bool *out_enabled) {
+    if (out_enabled == NULL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    *out_enabled = false;
+
+    int fd = open("/sys/kernel/sched_ext/state", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+        return KIRA_GM_OK;
+    }
+
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    (void)close(fd);
+    if (n >= 7) {
+        buf[n] = '\0';
+        if (strncmp(buf, "enabled", 7u) == 0 &&
+            (buf[7] == '\0' || buf[7] == '\n' || buf[7] == '\r')) {
+            *out_enabled = true;
+        }
+    }
+    return KIRA_GM_OK;
+}
+
+/*
  * Contract: kira_gm_apply_sched_pid
  *   requires:   pid >= 0, pid != 1, plan != NULL, rep != NULL.
- *   ensures:    applies EEVDF sched_setattr or falls back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL.
- *   terminates: constant time (at most two syscalls).
+ *   ensures:    probes SCHED_EXT (policy 7) when active and falls back gracefully
+ *               to SCHED_OTHER EEVDF sched_setattr or setpriority() on
+ *               EPERM/EACCES/ENOSYS/EINVAL/EOPNOTSUPP.
+ *   terminates: constant time (at most three syscalls).
  *   effects:    mutates target process scheduler attributes and *rep.
  */
 static void kira_gm_apply_sched_pid(pid_t pid,
@@ -939,10 +980,13 @@ static void kira_gm_apply_sched_pid(pid_t pid,
 #ifdef SYS_sched_setattr
     if (plan->eevdf_slice_ns >= KIRA_GM_EEVDF_SLICE_MIN_NS &&
         plan->eevdf_slice_ns <= KIRA_GM_EEVDF_SLICE_MAX_NS) {
+        bool scx_enabled = false;
+        (void)kira_gm_probe_sched_ext(&scx_enabled);
+
         struct kira_gm_sched_attr attr;
         memset(&attr, 0, sizeof(attr));
         attr.size = (uint32_t)sizeof(attr);
-        attr.sched_policy = (uint32_t)SCHED_OTHER;
+        attr.sched_policy = scx_enabled ? (uint32_t)SCHED_EXT : (uint32_t)SCHED_OTHER;
         attr.sched_flags = 0u;
         attr.sched_nice = (int32_t)plan->renice_value;
         attr.sched_runtime = plan->eevdf_slice_ns;
@@ -955,7 +999,21 @@ static void kira_gm_apply_sched_pid(pid_t pid,
         }
 
         int err = errno;
-        if (err != EPERM && err != EACCES && err != ENOSYS && err != EINVAL) {
+        if (scx_enabled &&
+            (err == EPERM || err == EACCES || err == ENOSYS ||
+             err == EINVAL || err == EOPNOTSUPP)) {
+            attr.sched_policy = (uint32_t)SCHED_OTHER;
+            errno = 0;
+            if (syscall(SYS_sched_setattr, pid, &attr, 0U) == 0) {
+                rep->eevdf_slice_applied = true;
+                rep->nice_applied = true;
+                return;
+            }
+            err = errno;
+        }
+
+        if (err != EPERM && err != EACCES && err != ENOSYS &&
+            err != EINVAL && err != EOPNOTSUPP) {
             rep->last_errno = err;
             return;
         }
@@ -1942,11 +2000,16 @@ int main(void) {
     GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/kira/shaders", 8u) == KIRA_GM_OK);
     GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/../etc", 8u) == KIRA_GM_ERR_INVALID);
 
-    printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s)\n",
+    bool scx_enabled = true;
+    GM_ST_ASSERT(kira_gm_probe_sched_ext(NULL) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_probe_sched_ext(&scx_enabled) == KIRA_GM_OK);
+
+    printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
            tgt_rep.pidfd_opened ? "yes" : "no",
            tgt_rep.cgroup_weight_applied ? "yes" : "no",
            tgt_rep.uclamp_applied ? "yes" : "no",
-           tgt_rep.fallback_unprivileged ? "yes" : "no");
+           tgt_rep.fallback_unprivileged ? "yes" : "no",
+           scx_enabled ? "yes" : "no");
     return 0;
 }
 

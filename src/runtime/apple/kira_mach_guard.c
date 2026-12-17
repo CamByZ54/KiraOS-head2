@@ -1332,12 +1332,62 @@ int kira_mach_guard_seq_init(kira_mg_seq_tracker_t *tracker, uint8_t threshold) 
 }
 
 /*
+ * Contract: kira_mg_lsm_infer
+ *   requires:   feats != NULL (16 INT8 features)
+ *   ensures:    evaluates 2-layer 16->8->1 .rodata INT8 LSM network with zero
+ *               floating-point operations and returns clamped score in [0, 127].
+ *   terminates: O(1) (fixed 16x8 + 8x1 MACs)
+ *   effects:    none (pure)
+ */
+static uint8_t kira_mg_lsm_infer(const int8_t feats[16]) {
+    static const int8_t w1[8][16] = {
+        /* 0: escalation pair */
+        {  0,  0,  0,  0, 16,  0,  0,  8,  8,  0,  0,  0,  0,  0,  0,  0 },
+        /* 1: untrusted denial */
+        {  0,  0,  0,  0,  0, 12,  0,  8,  0,  0,  4,  4,  0,  0,  0,  0 },
+        /* 2: denial & repeat density */
+        { 16,  0, 20, 12,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0 },
+        /* 3: privilege probe density */
+        {  0, 16,  0,  0,  0,  0,  0,  0,  8,  8,  0,  0,  0,  0,  0,  0 },
+        /* 4: burst ratio */
+        {  0,  0,  0,  0,  0,  0,  0,  8,  0,  0,  0,  0,  0,  0,  0, 16 },
+        /* 5: recurrent temporal feedback */
+        {  0,  0,  0,  0,  0,  0,  0,  8,  0,  0,  0,  0,  0,  0, 24,  0 },
+        /* 6: platform domain trust dampening */
+        {  0,  0,  0,  0,  0,  0,  0,  4,  0,  0,  0,  0, 16,  0,  0,  0 },
+        /* 7: benign baseline */
+        {  0,  0,  0,  0,  0,  0, 16,-16,  0,  0,  0,  0,  0,  0,  0,  0 }
+    };
+    static const int16_t b1[8] = { -128, -64, 0, -32, -64, -64, -128, 0 };
+    static const int8_t w2[8] = { 24, 20, 24, 16, 12, 12, -16, -16 };
+    static const int16_t b2 = 0;
+
+    int8_t hidden[8];
+    for (uint32_t j = 0U; j < 8U; ++j) {
+        int32_t mac = (int32_t)b1[j];
+        for (uint32_t i = 0U; i < 16U; ++i) {
+            mac += (int32_t)w1[j][i] * (int32_t)feats[i];
+        }
+        int32_t act = (mac > 0) ? (mac >> 4) : 0;
+        if (act > (int32_t)KIRA_MG_ANOMALY_MAX_SCORE) {
+            act = (int32_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+        hidden[j] = (int8_t)act;
+    }
+
+    int32_t out = (int32_t)b2;
+    for (uint32_t j = 0U; j < 8U; ++j) {
+        out += (int32_t)w2[j] * (int32_t)hidden[j];
+    }
+    return clamp_i32_to_u8_score(out >> 4);
+}
+
+/*
  * Contract: kira_mach_guard_seq_score_trap
- *   requires:   valid initialized tracker
- *   ensures:    computes 0-float INT8-quantized anomaly score in [0, 127] from
- *               denied-trap density, consecutive denials, privilege-probe
- *               transitions, and untrusted-domain multiplier; returns
- *               KIRA_MG_DENY_ANOMALY if score >= threshold, else trap verdict.
+ *   requires:   valid initialized tracker; caller_domain != 0 and within KIRA_MG_DOMAIN_ALL.
+ *   ensures:    extracts 16 integer features and runs 2-layer 16->8->1 .rodata 0-float INT8 LSM
+ *               guard producing score in [0, 127]; returns KIRA_MG_DENY_ANOMALY if
+ *               score >= threshold, else base trap verdict.
  *   terminates: O(KIRA_MG_SEQ_WINDOW)
  *   effects:    mutates *tracker and optionally *out_score
  */
@@ -1404,39 +1454,42 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
         }
     }
 
-    /* INT8 quantized weights (pure integer dot product, zero floating-point) */
-    static const int8_t w_deny_density = 6;
-    static const int8_t w_priv_probe   = 10;
-    static const int8_t w_consec_deny  = 12;
-    static const int8_t w_repeat_deny  = 5;
-    static const int8_t w_esc_pair     = 24;
-    static const int8_t w_untrusted    = 14;
-    static const int8_t w_benign_decay = -4;
-
     int32_t consec_capped = (tracker->consecutive_denies > 8U)
                                 ? 8
                                 : (int32_t)tracker->consecutive_denies;
     int32_t esc_pair = ((prev_trap == KIRA_MG_TRAP_TASK_SELF ||
                          prev_trap == KIRA_MG_TRAP_HOST_SELF) &&
                         trap_is_priv_probe(trap_num))
-                           ? 1
+                           ? 16
                            : 0;
     int32_t untrusted = ((caller_domain &
                           (KIRA_MG_DOMAIN_USER | KIRA_MG_DOMAIN_APP_SANDBOX)) != 0U &&
                          base_verdict != KIRA_MG_ALLOW)
-                            ? 1
+                            ? 16
                             : 0;
-    int32_t benign_bonus = (base_verdict == KIRA_MG_ALLOW) ? 1 : 0;
+    int32_t benign_bonus = (base_verdict == KIRA_MG_ALLOW) ? 16 : 0;
 
-    int32_t acc = (int32_t)w_deny_density * deny_in_win +
-                  (int32_t)w_priv_probe * priv_in_win +
-                  (int32_t)w_consec_deny * consec_capped +
-                  (int32_t)w_repeat_deny * repeat_in_win +
-                  (int32_t)w_esc_pair * esc_pair +
-                  (int32_t)w_untrusted * untrusted +
-                  (int32_t)w_benign_decay * benign_bonus;
+    int8_t feats[16];
+    feats[0]  = (int8_t)((deny_in_win > 16) ? 16 : deny_in_win);
+    feats[1]  = (int8_t)((priv_in_win > 16) ? 16 : priv_in_win);
+    feats[2]  = (int8_t)consec_capped;
+    feats[3]  = (int8_t)((repeat_in_win > 16) ? 16 : repeat_in_win);
+    feats[4]  = (int8_t)esc_pair;
+    feats[5]  = (int8_t)untrusted;
+    feats[6]  = (int8_t)benign_bonus;
+    feats[7]  = (int8_t)((base_verdict != KIRA_MG_ALLOW) ? 16 : 0);
+    feats[8]  = (int8_t)(trap_is_priv_probe(trap_num) ? 16 : 0);
+    feats[9]  = (int8_t)(trap_is_priv_probe(prev_trap) ? 16 : 0);
+    feats[10] = (int8_t)(((caller_domain & KIRA_MG_DOMAIN_APP_SANDBOX) != 0U) ? 16 : 0);
+    feats[11] = (int8_t)(((caller_domain & KIRA_MG_DOMAIN_USER) != 0U) ? 16 : 0);
+    feats[12] = (int8_t)(((caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U) ? 16 : 0);
+    feats[13] = (int8_t)((tracker->count > 16U) ? 16 : tracker->count);
+    feats[14] = (int8_t)(tracker->last_score >> 3);
+    feats[15] = (int8_t)((deny_in_win > 0 && tracker->count > 0U)
+                             ? ((deny_in_win * 16) / (int32_t)tracker->count)
+                             : 0);
 
-    uint8_t score = clamp_i32_to_u8_score(acc);
+    uint8_t score = kira_mg_lsm_infer(feats);
     tracker->last_score = score;
     if (out_score != NULL) {
         *out_score = score;

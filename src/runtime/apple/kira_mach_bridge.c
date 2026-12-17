@@ -454,11 +454,166 @@ static kira_mach_err_t check_port_disp_rights(const kira_mach_arena_port_t *entr
     }
 }
 
+#define KIRA_MACH_ARENA_AUX_MAGIC 0x4B4D415855415558ULL
+#define KIRA_MACH_HASH_EMPTY      0U
+#define KIRA_MACH_HASH_TOMB       UINT32_MAX
+
+typedef struct {
+    uint64_t magic;
+    uint32_t port_free_top;
+    uint32_t ool_free_top;
+    uint32_t svc_hash_cap;
+    uint32_t pad;
+} kira_mach_arena_aux_t;
+
+static uint32_t arena_next_pow2_u32(uint32_t v) {
+    uint32_t p = 16u;
+    while (p < v && p < (1u << 30)) {
+        p <<= 1u;
+    }
+    return p;
+}
+
+static uint32_t arena_fnv1a_svc(const char *s) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0u; i < KIRA_MACH_SVC_NAME_MAX && s[i] != '\0'; ++i) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static kira_mach_arena_aux_t *arena_get_aux(const kira_mach_arena_t *arena) {
+    if (arena == NULL || arena->backing.ptr == NULL ||
+        arena->port_capacity == 0u || arena->ool_capacity == 0u) {
+        return NULL;
+    }
+    size_t port_bytes = (size_t)arena->port_capacity * sizeof(kira_mach_arena_port_t);
+    size_t ool_offset = kira_huge_align_up(port_bytes, 64u);
+    size_t ool_bytes  = (size_t)arena->ool_capacity * sizeof(kira_mach_ool_desc_t);
+    size_t aux_offset = kira_huge_align_up(ool_offset + ool_bytes, 64u);
+    if (ool_offset == 0u || aux_offset == 0u) {
+        return NULL;
+    }
+    kira_mach_arena_aux_t *aux =
+        (kira_mach_arena_aux_t *)((uint8_t *)arena->backing.ptr + aux_offset);
+    if (aux->magic != KIRA_MACH_ARENA_AUX_MAGIC) {
+        return NULL;
+    }
+    return aux;
+}
+
+static uint32_t *arena_port_free_stack(const kira_mach_arena_t *arena,
+                                       kira_mach_arena_aux_t *aux) {
+    (void)arena;
+    return (uint32_t *)((uint8_t *)aux + sizeof(*aux));
+}
+
+static uint32_t *arena_ool_free_stack(const kira_mach_arena_t *arena,
+                                      kira_mach_arena_aux_t *aux) {
+    return arena_port_free_stack(arena, aux) + arena->port_capacity;
+}
+
+static uint32_t *arena_svc_hash_table(const kira_mach_arena_t *arena,
+                                      kira_mach_arena_aux_t *aux) {
+    return arena_ool_free_stack(arena, aux) + arena->ool_capacity;
+}
+
+static kira_mach_arena_port_t *arena_svc_find(const kira_mach_arena_t *arena,
+                                              const char *service_name) {
+    if (arena == NULL || arena->ports == NULL || service_name == NULL || service_name[0] == '\0') {
+        return NULL;
+    }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux == NULL || aux->svc_hash_cap == 0u) {
+        return NULL;
+    }
+    uint32_t *ht = arena_svc_hash_table(arena, aux);
+    uint32_t mask = aux->svc_hash_cap - 1u;
+    uint32_t idx = arena_fnv1a_svc(service_name) & mask;
+    for (uint32_t probe = 0u; probe < aux->svc_hash_cap; ++probe) {
+        uint32_t val = ht[(idx + probe) & mask];
+        if (val == KIRA_MACH_HASH_EMPTY) {
+            return NULL;
+        }
+        if (val != KIRA_MACH_HASH_TOMB) {
+            uint32_t slot_idx = val - 1u;
+            if (slot_idx < arena->port_capacity) {
+                kira_mach_arena_port_t *p = &arena->ports[slot_idx];
+                if (p->active &&
+                    p->service_name[0] != '\0' &&
+                    p->service_name[KIRA_MACH_SVC_NAME_MAX - 1u] == '\0' &&
+                    strncmp(p->service_name, service_name, KIRA_MACH_SVC_NAME_MAX) == 0) {
+                    return p;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static void arena_svc_insert(kira_mach_arena_t *arena,
+                             const char *service_name,
+                             uint32_t slot_idx) {
+    if (arena == NULL || service_name == NULL || service_name[0] == '\0') {
+        return;
+    }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux == NULL || aux->svc_hash_cap == 0u) {
+        return;
+    }
+    uint32_t *ht = arena_svc_hash_table(arena, aux);
+    uint32_t mask = aux->svc_hash_cap - 1u;
+    uint32_t idx = arena_fnv1a_svc(service_name) & mask;
+    int64_t first_tomb = -1;
+    for (uint32_t probe = 0u; probe < aux->svc_hash_cap; ++probe) {
+        uint32_t pos = (idx + probe) & mask;
+        uint32_t val = ht[pos];
+        if (val == KIRA_MACH_HASH_EMPTY) {
+            ht[(first_tomb >= 0) ? (uint32_t)first_tomb : pos] = slot_idx + 1u;
+            return;
+        }
+        if (val == KIRA_MACH_HASH_TOMB && first_tomb < 0) {
+            first_tomb = (int64_t)pos;
+        }
+    }
+    if (first_tomb >= 0) {
+        ht[(uint32_t)first_tomb] = slot_idx + 1u;
+    }
+}
+
+static void arena_svc_remove(kira_mach_arena_t *arena,
+                             const char *service_name,
+                             uint32_t slot_idx) {
+    if (arena == NULL || service_name == NULL || service_name[0] == '\0') {
+        return;
+    }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux == NULL || aux->svc_hash_cap == 0u) {
+        return;
+    }
+    uint32_t *ht = arena_svc_hash_table(arena, aux);
+    uint32_t mask = aux->svc_hash_cap - 1u;
+    uint32_t idx = arena_fnv1a_svc(service_name) & mask;
+    uint32_t target = slot_idx + 1u;
+    for (uint32_t probe = 0u; probe < aux->svc_hash_cap; ++probe) {
+        uint32_t pos = (idx + probe) & mask;
+        uint32_t val = ht[pos];
+        if (val == KIRA_MACH_HASH_EMPTY) {
+            return;
+        }
+        if (val == target) {
+            ht[pos] = KIRA_MACH_HASH_TOMB;
+            return;
+        }
+    }
+}
+
 /*
  * Initialize a 2 MiB MADV_HUGEPAGE-backed Mach port and OOL-descriptor arena.
  * requires:   arena != NULL; port_capacity <= KIRA_MACH_HANDLE_INDEX_MASK - 1.
- * ensures:    allocates >= 2 MiB MADV_HUGEPAGE backing (no 4 MiB cap) and initializes tables.
- * terminates: O(1) syscall + page zeroing
+ * ensures:    allocates >= 2 MiB MADV_HUGEPAGE backing (no 4 MiB cap) and initializes O(1) tables.
+ * terminates: O(port_capacity + ool_capacity)
  * effects:    maps anonymous HugePage arena via kira_huge_alloc; mutates *arena.
  */
 kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
@@ -490,7 +645,14 @@ kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
     if (ool_offset > SIZE_MAX - ool_bytes) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
-    size_t total_bytes = ool_offset + ool_bytes;
+    size_t aux_offset = kira_huge_align_up(ool_offset + ool_bytes, 64u);
+    uint32_t svc_hcap = arena_next_pow2_u32((pcap <= (UINT32_MAX / 2u)) ? (pcap * 2u) : pcap);
+    size_t aux_bytes = sizeof(kira_mach_arena_aux_t) +
+                       ((size_t)pcap + (size_t)ocap + (size_t)svc_hcap) * sizeof(uint32_t);
+    if (aux_offset == 0u || aux_offset > SIZE_MAX - aux_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t total_bytes = aux_offset + aux_bytes;
     size_t alloc_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
 
     if (!kira_huge_alloc(alloc_bytes, true, &arena->backing)) {
@@ -506,6 +668,22 @@ kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
     arena->port_capacity = pcap;
     arena->ool_capacity = ocap;
     arena->next_gen_seed = 1u;
+
+    kira_mach_arena_aux_t *aux =
+        (kira_mach_arena_aux_t *)((uint8_t *)arena->backing.ptr + aux_offset);
+    aux->magic = KIRA_MACH_ARENA_AUX_MAGIC;
+    aux->port_free_top = pcap;
+    aux->ool_free_top = ocap;
+    aux->svc_hash_cap = svc_hcap;
+
+    uint32_t *pfree = arena_port_free_stack(arena, aux);
+    for (uint32_t i = 0u; i < pcap; ++i) {
+        pfree[i] = (pcap - 1u) - i;
+    }
+    uint32_t *ofree = arena_ool_free_stack(arena, aux);
+    for (uint32_t i = 0u; i < ocap; ++i) {
+        ofree[i] = (ocap - 1u) - i;
+    }
     return KIRA_MACH_OK;
 }
 
@@ -525,11 +703,11 @@ void kira_mach_arena_destroy(kira_mach_arena_t *arena) {
 }
 
 /*
- * Allocate a generation-tagged port in a HugePage-backed Mach arena.
+ * Allocate a generation-tagged port in a HugePage-backed Mach arena in O(1) time.
  * requires:   arena != NULL, arena->ports != NULL, owner_pid > 0, out_port != NULL,
  *             rights_mask non-zero and within valid right bits.
  * ensures:    returns KIRA_MACH_OK and encodes (generation << 20) | (slot + 1) in *out_port.
- * terminates: O(arena->port_capacity)
+ * terminates: O(1) amortized
  * effects:    mutates *arena and *out_port.
  */
 kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
@@ -550,25 +728,20 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
         return KIRA_MACH_ERR_FULL;
     }
 
-    int32_t free_idx = -1;
-    for (uint32_t i = 0u; i < arena->port_capacity; ++i) {
-        kira_mach_arena_port_t *p = &arena->ports[i];
-        if (p->active) {
-            if (service_name != NULL &&
-                p->service_name[0] != '\0' &&
-                p->service_name[KIRA_MACH_SVC_NAME_MAX - 1u] == '\0' &&
-                strncmp(p->service_name, service_name, KIRA_MACH_SVC_NAME_MAX) == 0) {
-                return KIRA_MACH_ERR_EXISTS;
-            }
-        } else if (free_idx < 0) {
-            free_idx = (int32_t)i;
-        }
+    if (service_name != NULL && arena_svc_find(arena, service_name) != NULL) {
+        return KIRA_MACH_ERR_EXISTS;
     }
-    if (free_idx < 0) {
+
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux == NULL || aux->port_free_top == 0u) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    uint32_t *pfree = arena_port_free_stack(arena, aux);
+    uint32_t idx = pfree[--aux->port_free_top];
+    if (idx >= arena->port_capacity || arena->ports[idx].active) {
         return KIRA_MACH_ERR_FULL;
     }
 
-    uint32_t idx = (uint32_t)free_idx;
     kira_mach_arena_port_t *slot = &arena->ports[idx];
     uint32_t gen = slot->generation;
     if (gen == 0u || gen > KIRA_MACH_HANDLE_GEN_MAX) {
@@ -590,6 +763,7 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
     if (service_name != NULL) {
         size_t nlen = strlen(service_name);
         memcpy(slot->service_name, service_name, nlen + 1u);
+        arena_svc_insert(arena, service_name, idx);
     }
 
     arena->active_ports++;
@@ -654,11 +828,19 @@ kira_mach_err_t kira_mach_arena_port_dealloc(kira_mach_arena_t *arena,
         return KIRA_MACH_ERR_EPERM;
     }
 
+    uint32_t slot_idx = (uint32_t)(slot - arena->ports);
+    if (slot->service_name[0] != '\0') {
+        arena_svc_remove(arena, slot->service_name, slot_idx);
+    }
     uint32_t bumped_gen = next_port_gen(slot->generation);
     memset(slot, 0, sizeof(*slot));
     slot->generation = bumped_gen;
     if (arena->active_ports > 0u) {
         arena->active_ports--;
+    }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux != NULL && aux->port_free_top < arena->port_capacity) {
+        arena_port_free_stack(arena, aux)[aux->port_free_top++] = slot_idx;
     }
     return KIRA_MACH_OK;
 }
@@ -675,11 +857,19 @@ static void maybe_reap_port_slot(kira_mach_arena_t *arena, kira_mach_arena_port_
         slot->receive_refs == 0u &&
         slot->send_once_refs == 0u &&
         slot->dead_name_refs == 0u) {
+        uint32_t slot_idx = (uint32_t)(slot - arena->ports);
+        if (slot->service_name[0] != '\0') {
+            arena_svc_remove(arena, slot->service_name, slot_idx);
+        }
         uint32_t bumped_gen = next_port_gen(slot->generation);
         memset(slot, 0, sizeof(*slot));
         slot->generation = bumped_gen;
         if (arena->active_ports > 0u) {
             arena->active_ports--;
+        }
+        kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+        if (aux != NULL && aux->port_free_top < arena->port_capacity) {
+            arena_port_free_stack(arena, aux)[aux->port_free_top++] = slot_idx;
         }
     }
 }
@@ -961,10 +1151,10 @@ kira_mach_err_t kira_mach_port_get_refs(kira_mach_arena_t *arena,
 }
 
 /*
- * Register an OOL descriptor in the HugePage-backed arena OOL table.
+ * Register an OOL descriptor in the HugePage-backed arena OOL table in O(1) time.
  * requires:   arena != NULL, arena->ool_descs != NULL, out_slot != NULL, valid owner_port.
  * ensures:    validates address+size non-wrapping (no 4 MiB cap) and stores OOL entry.
- * terminates: O(arena->ool_capacity)
+ * terminates: O(1)
  * effects:    mutates arena->ool_descs, arena->active_ools, and *out_slot.
  */
 kira_mach_err_t kira_mach_arena_ool_register(kira_mach_arena_t *arena,
@@ -992,22 +1182,25 @@ kira_mach_err_t kira_mach_arena_ool_register(kira_mach_arena_t *arena,
         return KIRA_MACH_ERR_FULL;
     }
 
-    for (uint32_t i = 0u; i < arena->ool_capacity; ++i) {
-        if (!arena->ool_descs[i].in_use) {
-            kira_mach_ool_desc_t *d = &arena->ool_descs[i];
-            memset(d, 0, sizeof(*d));
-            d->addr = addr;
-            d->size = size;
-            d->owner_port = owner_port;
-            d->disposition = disposition;
-            d->flags = flags;
-            d->in_use = 1u;
-            arena->active_ools++;
-            *out_slot = i;
-            return KIRA_MACH_OK;
-        }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux == NULL || aux->ool_free_top == 0u) {
+        return KIRA_MACH_ERR_FULL;
     }
-    return KIRA_MACH_ERR_FULL;
+    uint32_t idx = arena_ool_free_stack(arena, aux)[--aux->ool_free_top];
+    if (idx >= arena->ool_capacity || arena->ool_descs[idx].in_use) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    kira_mach_ool_desc_t *d = &arena->ool_descs[idx];
+    memset(d, 0, sizeof(*d));
+    d->addr = addr;
+    d->size = size;
+    d->owner_port = owner_port;
+    d->disposition = disposition;
+    d->flags = flags;
+    d->in_use = 1u;
+    arena->active_ools++;
+    *out_slot = idx;
+    return KIRA_MACH_OK;
 }
 
 /*
@@ -1033,6 +1226,10 @@ kira_mach_err_t kira_mach_arena_ool_release(kira_mach_arena_t *arena,
     memset(d, 0, sizeof(*d));
     if (arena->active_ools > 0u) {
         arena->active_ools--;
+    }
+    kira_mach_arena_aux_t *aux = arena_get_aux(arena);
+    if (aux != NULL && aux->ool_free_top < arena->ool_capacity) {
+        arena_ool_free_stack(arena, aux)[aux->ool_free_top++] = slot;
     }
     return KIRA_MACH_OK;
 }
@@ -1261,13 +1458,71 @@ kira_mach_err_t kira_mach_arena_validate_msg(kira_mach_arena_t *arena,
  * Kernel-to-KiraOS IPC & Trap Bridge (2 MiB MADV_HUGEPAGE Arenas, No 4 MiB Cap)
  * ============================================================================ */
 
+#define KIRA_MACH_CTX_AUX_MAGIC 0x4B4D435855415558ULL
+#define KIRA_MACH_IDX_NONE      UINT32_MAX
+
+typedef struct {
+    uint64_t magic;
+    uint32_t msg_free_top;
+    uint32_t msg_capacity;
+    uint32_t port_capacity;
+    uint32_t sem_free_top;
+} kira_mach_ctx_aux_t;
+
+static kira_mach_ctx_aux_t *ctx_get_aux(const kira_mach_bridge_ctx_t *ctx) {
+    if (ctx == NULL || ctx->ipc_backing.ptr == NULL ||
+        ctx->msg_capacity == 0u || ctx->arena.port_capacity == 0u) {
+        return NULL;
+    }
+    size_t slots_bytes = (size_t)ctx->msg_capacity * sizeof(kira_mach_msg_slot_t);
+    size_t vm_offset = kira_huge_align_up(slots_bytes, 64u);
+    size_t vm_bytes = (size_t)KIRA_MACH_VM_MAX_REGIONS * sizeof(kira_mach_vm_region_t);
+    size_t sem_offset = kira_huge_align_up(vm_offset + vm_bytes, 64u);
+    size_t sem_bytes = (size_t)KIRA_MACH_SEM_MAX_COUNT * sizeof(kira_mach_sem_t);
+    size_t pool_offset = kira_huge_align_up(sem_offset + sem_bytes, 64u);
+    size_t aux_offset = kira_huge_align_up(pool_offset + ctx->payload_pool_bytes, 64u);
+    if (vm_offset == 0u || sem_offset == 0u || pool_offset == 0u || aux_offset == 0u) {
+        return NULL;
+    }
+    kira_mach_ctx_aux_t *aux =
+        (kira_mach_ctx_aux_t *)((uint8_t *)ctx->ipc_backing.ptr + aux_offset);
+    if (aux->magic != KIRA_MACH_CTX_AUX_MAGIC) {
+        return NULL;
+    }
+    return aux;
+}
+
+static uint32_t *ctx_msg_free_stack(kira_mach_ctx_aux_t *aux) {
+    return (uint32_t *)((uint8_t *)aux + sizeof(*aux));
+}
+
+static uint32_t *ctx_msg_next(kira_mach_ctx_aux_t *aux) {
+    return ctx_msg_free_stack(aux) + aux->msg_capacity;
+}
+
+static uint32_t *ctx_port_msg_head(kira_mach_ctx_aux_t *aux) {
+    return ctx_msg_next(aux) + aux->msg_capacity;
+}
+
+static uint32_t *ctx_port_msg_tail(kira_mach_ctx_aux_t *aux) {
+    return ctx_port_msg_head(aux) + aux->port_capacity;
+}
+
+static uint32_t *ctx_sem_free_stack(kira_mach_ctx_aux_t *aux) {
+    return ctx_port_msg_tail(aux) + aux->port_capacity;
+}
+
+static uint32_t *ctx_sem_by_port(kira_mach_ctx_aux_t *aux) {
+    return ctx_sem_free_stack(aux) + KIRA_MACH_SEM_MAX_COUNT;
+}
+
 /*
  * Initialize a full Mach kernel-to-KiraOS IPC & trap bridge context backed by
  * 2 MiB MADV_HUGEPAGE arenas (no 4 MiB cap).
  * requires:   ctx != NULL, owner_pid > 0.
  * ensures:    allocates port/OOL arena and IPC/VM/semaphore HugePage arena (>= 2 MiB),
  *             and pins task_self, host_self, and thread_self ports.
- * terminates: O(1) syscalls + page zeroing
+ * terminates: O(msg_capacity + port_capacity)
  * effects:    maps HugePage arenas via kira_huge_alloc; mutates *ctx.
  */
 kira_mach_err_t kira_mach_bridge_ctx_init(kira_mach_bridge_ctx_t *ctx,
@@ -1312,7 +1567,16 @@ kira_mach_err_t kira_mach_bridge_ctx_init(kira_mach_bridge_ctx_t *ctx,
         return KIRA_MACH_ERR_MSG_SIZE;
     }
 
-    size_t total_bytes = pool_offset + pool_req;
+    size_t aux_offset = kira_huge_align_up(pool_offset + pool_req, 64u);
+    uint32_t pcap = ctx->arena.port_capacity;
+    size_t aux_u32s = (size_t)mcap * 2u + (size_t)pcap * 3u + (size_t)KIRA_MACH_SEM_MAX_COUNT;
+    size_t aux_bytes = sizeof(kira_mach_ctx_aux_t) + aux_u32s * sizeof(uint32_t);
+    if (aux_offset == 0u || aux_offset > SIZE_MAX - aux_bytes) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+
+    size_t total_bytes = aux_offset + aux_bytes;
     size_t alloc_bytes = (total_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : total_bytes;
 
     if (!kira_huge_alloc(alloc_bytes, true, &ctx->ipc_backing)) {
@@ -1336,6 +1600,32 @@ kira_mach_err_t kira_mach_bridge_ctx_init(kira_mach_bridge_ctx_t *ctx,
     ctx->slot_payload_cap = (stride > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)stride;
     ctx->owner_uid = owner_uid;
     ctx->owner_pid = owner_pid;
+
+    kira_mach_ctx_aux_t *aux = (kira_mach_ctx_aux_t *)(base + aux_offset);
+    aux->magic = KIRA_MACH_CTX_AUX_MAGIC;
+    aux->msg_free_top = mcap;
+    aux->msg_capacity = mcap;
+    aux->port_capacity = pcap;
+    aux->sem_free_top = KIRA_MACH_SEM_MAX_COUNT;
+
+    uint32_t *mfree = ctx_msg_free_stack(aux);
+    uint32_t *mnext = ctx_msg_next(aux);
+    for (uint32_t i = 0u; i < mcap; ++i) {
+        mfree[i] = (mcap - 1u) - i;
+        mnext[i] = KIRA_MACH_IDX_NONE;
+    }
+    uint32_t *phead = ctx_port_msg_head(aux);
+    uint32_t *ptail = ctx_port_msg_tail(aux);
+    uint32_t *smap = ctx_sem_by_port(aux);
+    for (uint32_t i = 0u; i < pcap; ++i) {
+        phead[i] = KIRA_MACH_IDX_NONE;
+        ptail[i] = KIRA_MACH_IDX_NONE;
+        smap[i] = KIRA_MACH_IDX_NONE;
+    }
+    uint32_t *sfree = ctx_sem_free_stack(aux);
+    for (uint32_t i = 0u; i < KIRA_MACH_SEM_MAX_COUNT; ++i) {
+        sfree[i] = (KIRA_MACH_SEM_MAX_COUNT - 1u) - i;
+    }
 
     if (kira_mach_arena_port_alloc(&ctx->arena, NULL, owner_uid, owner_pid,
                                    KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
@@ -1464,7 +1754,7 @@ kira_mach_err_t kira_mach_arena_bootstrap_check_in(kira_mach_bridge_ctx_t *ctx,
  * Look up a named bootstrap service in the HugePage-backed bridge arena with UID isolation.
  * requires:   ctx != NULL, valid service_name, out_port != NULL.
  * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0.
- * terminates: O(ctx->arena.port_capacity)
+ * terminates: O(1) expected via FNV-1a service hash table
  * effects:    mutates matched port's send_refs and *out_port.
  */
 kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
@@ -1477,36 +1767,30 @@ kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
     }
     *out_port = KIRA_MACH_PORT_NULL;
 
-    for (uint32_t i = 0u; i < ctx->arena.port_capacity; ++i) {
-        kira_mach_arena_port_t *p = &ctx->arena.ports[i];
-        if (!p->active || p->service_name[0] == '\0' ||
-            p->service_name[KIRA_MACH_SVC_NAME_MAX - 1u] != '\0') {
-            continue;
-        }
-        if (strncmp(p->service_name, service_name, KIRA_MACH_SVC_NAME_MAX) == 0) {
-            if (p->owner_uid != 0u && p->owner_uid != caller_uid) {
-                return KIRA_MACH_ERR_EPERM;
-            }
-            if ((p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u || p->send_refs == 0u) {
-                return KIRA_MACH_ERR_NO_RIGHT;
-            }
-            if (p->send_refs == UINT32_MAX) {
-                return KIRA_MACH_ERR_FULL;
-            }
-            p->send_refs++;
-            *out_port = p->port_name;
-            return KIRA_MACH_OK;
-        }
+    kira_mach_arena_port_t *p = arena_svc_find(&ctx->arena, service_name);
+    if (p == NULL) {
+        return KIRA_MACH_ERR_NOT_FOUND;
     }
-    return KIRA_MACH_ERR_NOT_FOUND;
+    if (p->owner_uid != 0u && p->owner_uid != caller_uid) {
+        return KIRA_MACH_ERR_EPERM;
+    }
+    if ((p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u || p->send_refs == 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (p->send_refs == UINT32_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    p->send_refs++;
+    *out_port = p->port_name;
+    return KIRA_MACH_OK;
 }
 
 /*
  * Send and/or receive a Mach message (with optional OOL descriptors) via the HugePage IPC arena.
  * requires:   ctx != NULL, msg_buf != NULL, valid option in KIRA_MACH_MSG_OPTION_MASK.
  * ensures:    validates header/OOL descriptors/dispositions, executes send/receive atomically
- *             against bounded queue slots, and enforces rcv_size bounds.
- * terminates: O(ctx->msg_capacity + desc_count)
+ *             in O(1) queue dispatch against bounded per-port FIFO queues, and enforces rcv_size bounds.
+ * terminates: O(1 + desc_count)
  * effects:    mutates ctx->msg_slots, ctx->payload_pool, ctx->arena, and msg_buf.
  */
 kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
@@ -1523,6 +1807,11 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
     if (ctx == NULL || msg_buf == NULL || ctx->msg_slots == NULL ||
         ctx->payload_pool == NULL || option == 0u ||
         (option & ~KIRA_MACH_MSG_OPTION_MASK) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+
+    kira_mach_ctx_aux_t *aux = ctx_get_aux(ctx);
+    if (aux == NULL) {
         return KIRA_MACH_ERR_INVALID;
     }
 
@@ -1567,19 +1856,17 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             return rc;
         }
 
-        if (ctx->active_msgs >= ctx->msg_capacity) {
+        if (ctx->active_msgs >= ctx->msg_capacity || aux->msg_free_top == 0u) {
             return KIRA_MACH_ERR_FULL;
         }
 
-        int32_t free_idx = -1;
-        for (uint32_t i = 0u; i < ctx->msg_capacity; ++i) {
-            if (!ctx->msg_slots[i].in_use) {
-                free_idx = (int32_t)i;
-                break;
-            }
-        }
-        if (free_idx < 0) {
+        uint32_t idx = ctx_msg_free_stack(aux)[aux->msg_free_top - 1u];
+        if (idx >= ctx->msg_capacity || ctx->msg_slots[idx].in_use) {
             return KIRA_MACH_ERR_FULL;
+        }
+        uint32_t dest_slot_idx = (msg_buf->msgh_remote_port & KIRA_MACH_HANDLE_INDEX_MASK) - 1u;
+        if (dest_slot_idx >= aux->port_capacity) {
+            return KIRA_MACH_ERR_INVALID;
         }
 
         uint32_t reg_ool_slots[KIRA_MACH_MSG_MAX_DESCS];
@@ -1635,7 +1922,7 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             }
         }
 
-        uint32_t idx = (uint32_t)free_idx;
+        aux->msg_free_top--;
         kira_mach_msg_slot_t *slot = &ctx->msg_slots[idx];
         memset(slot, 0, sizeof(*slot));
         slot->hdr = *msg_buf;
@@ -1655,6 +1942,19 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         ctx->next_seq_no++;
         slot->seq_no = ctx->next_seq_no;
         slot->in_use = 1u;
+
+        uint32_t *mnext = ctx_msg_next(aux);
+        uint32_t *phead = ctx_port_msg_head(aux);
+        uint32_t *ptail = ctx_port_msg_tail(aux);
+        mnext[idx] = KIRA_MACH_IDX_NONE;
+        if (phead[dest_slot_idx] == KIRA_MACH_IDX_NONE) {
+            phead[dest_slot_idx] = idx;
+            ptail[dest_slot_idx] = idx;
+        } else {
+            mnext[ptail[dest_slot_idx]] = idx;
+            ptail[dest_slot_idx] = idx;
+        }
+
         ctx->active_msgs++;
         ctx->msgs_sent++;
     }
@@ -1669,26 +1969,56 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             return KIRA_MACH_ERR_NO_RIGHT;
         }
 
-        int32_t best_idx = -1;
-        uint64_t best_seq = UINT64_MAX;
-        for (uint32_t i = 0u; i < ctx->msg_capacity; ++i) {
-            if (ctx->msg_slots[i].in_use &&
-                ctx->msg_slots[i].dest_port == rcv_name &&
-                ctx->msg_slots[i].seq_no < best_seq) {
-                best_seq = ctx->msg_slots[i].seq_no;
-                best_idx = (int32_t)i;
-            }
+        uint32_t rcv_slot_idx = (uint32_t)(rcv_entry - ctx->arena.ports);
+        if (rcv_slot_idx >= aux->port_capacity) {
+            return KIRA_MACH_ERR_INVALID;
         }
-        if (best_idx < 0) {
+        uint32_t *mfree = ctx_msg_free_stack(aux);
+        uint32_t *mnext = ctx_msg_next(aux);
+        uint32_t *phead = ctx_port_msg_head(aux);
+        uint32_t *ptail = ctx_port_msg_tail(aux);
+        uint32_t head_idx = phead[rcv_slot_idx];
+        while (head_idx != KIRA_MACH_IDX_NONE && head_idx < ctx->msg_capacity) {
+            kira_mach_msg_slot_t *cand = &ctx->msg_slots[head_idx];
+            if (cand->in_use && cand->dest_port == rcv_name) {
+                break;
+            }
+            uint32_t next_idx = mnext[head_idx];
+            mnext[head_idx] = KIRA_MACH_IDX_NONE;
+            phead[rcv_slot_idx] = next_idx;
+            if (next_idx == KIRA_MACH_IDX_NONE) {
+                ptail[rcv_slot_idx] = KIRA_MACH_IDX_NONE;
+            }
+            if (cand->in_use) {
+                memset(cand, 0, sizeof(*cand));
+                if (ctx->active_msgs > 0u) {
+                    ctx->active_msgs--;
+                }
+                if (aux->msg_free_top < aux->msg_capacity) {
+                    mfree[aux->msg_free_top++] = head_idx;
+                }
+            }
+            head_idx = next_idx;
+        }
+
+        if (head_idx == KIRA_MACH_IDX_NONE || head_idx >= ctx->msg_capacity) {
             return ((option & KIRA_MACH_RCV_TIMEOUT) != 0u)
                        ? KIRA_MACH_ERR_TIMED_OUT
                        : KIRA_MACH_ERR_EMPTY;
         }
 
-        kira_mach_msg_slot_t *slot = &ctx->msg_slots[(uint32_t)best_idx];
+        kira_mach_msg_slot_t *slot = &ctx->msg_slots[head_idx];
         if (rcv_size < slot->payload_len) {
             return KIRA_MACH_ERR_MSG_SIZE;
         }
+
+        uint32_t next_idx = mnext[head_idx];
+        mnext[head_idx] = KIRA_MACH_IDX_NONE;
+        phead[rcv_slot_idx] = next_idx;
+        if (next_idx == KIRA_MACH_IDX_NONE) {
+            ptail[rcv_slot_idx] = KIRA_MACH_IDX_NONE;
+        }
+
         memcpy(msg_buf, ctx->payload_pool + slot->payload_offset, slot->payload_len);
         for (uint32_t r = 0u; r < slot->ool_slot_count; ++r) {
             (void)kira_mach_arena_ool_release(&ctx->arena,
@@ -1698,6 +2028,9 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         memset(slot, 0, sizeof(*slot));
         if (ctx->active_msgs > 0u) {
             ctx->active_msgs--;
+        }
+        if (aux->msg_free_top < aux->msg_capacity) {
+            mfree[aux->msg_free_top++] = head_idx;
         }
         ctx->msgs_received++;
     }
@@ -1935,10 +2268,10 @@ kira_mach_err_t kira_mach_thread_switch(kira_mach_bridge_ctx_t *ctx,
 }
 
 /*
- * Helper: find an active semaphore by port handle.
+ * Helper: find an active semaphore by port handle in O(1) time.
  * requires:   ctx != NULL, ctx->sems != NULL.
  * ensures:    returns pointer to matching active semaphore slot or NULL.
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    none (read-only).
  */
 static kira_mach_sem_t *find_sem_by_port(kira_mach_bridge_ctx_t *ctx, uint32_t sem_port) {
@@ -1949,19 +2282,35 @@ static kira_mach_sem_t *find_sem_by_port(kira_mach_bridge_ctx_t *ctx, uint32_t s
     if (kira_mach_arena_port_lookup(&ctx->arena, sem_port, &entry) != KIRA_MACH_OK) {
         return NULL;
     }
-    for (uint32_t i = 0u; i < KIRA_MACH_SEM_MAX_COUNT; ++i) {
-        if (ctx->sems[i].active && ctx->sems[i].port_name == sem_port) {
-            return &ctx->sems[i];
-        }
+    kira_mach_ctx_aux_t *aux = ctx_get_aux(ctx);
+    if (aux == NULL) {
+        return NULL;
+    }
+    uint32_t port_slot_idx = (uint32_t)(entry - ctx->arena.ports);
+    if (port_slot_idx >= aux->port_capacity) {
+        return NULL;
+    }
+    uint32_t sem_idx = ctx_sem_by_port(aux)[port_slot_idx];
+    if (sem_idx >= KIRA_MACH_SEM_MAX_COUNT) {
+        return NULL;
+    }
+    kira_mach_sem_t *sem = &ctx->sems[sem_idx];
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
+    uint32_t is_active = atomic_load(&sem->active);
+#else
+    uint32_t is_active = sem->active;
+#endif
+    if (is_active != 0u && sem->port_name == sem_port) {
+        return sem;
     }
     return NULL;
 }
 
 /*
- * Create a Mach semaphore port with initial non-negative count.
+ * Create a Mach semaphore port with initial non-negative count in O(1) time.
  * requires:   ctx != NULL, out_sem_port != NULL, value >= 0.
  * ensures:    allocates semaphore slot and port handle on KIRA_MACH_OK.
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates ctx->sems, ctx->arena, and *out_sem_port.
  */
 kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
@@ -1976,14 +2325,12 @@ kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
         return KIRA_MACH_ERR_EPERM;
     }
 
-    int32_t free_idx = -1;
-    for (uint32_t i = 0u; i < KIRA_MACH_SEM_MAX_COUNT; ++i) {
-        if (!ctx->sems[i].active) {
-            free_idx = (int32_t)i;
-            break;
-        }
+    kira_mach_ctx_aux_t *aux = ctx_get_aux(ctx);
+    if (aux == NULL || aux->sem_free_top == 0u) {
+        return KIRA_MACH_ERR_FULL;
     }
-    if (free_idx < 0) {
+    uint32_t free_idx = ctx_sem_free_stack(aux)[aux->sem_free_top - 1u];
+    if (free_idx >= KIRA_MACH_SEM_MAX_COUNT) {
         return KIRA_MACH_ERR_FULL;
     }
 
@@ -1995,8 +2342,16 @@ kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
     if (rc != KIRA_MACH_OK) {
         return rc;
     }
+    uint32_t port_slot_idx = (port & KIRA_MACH_HANDLE_INDEX_MASK) - 1u;
+    if (port_slot_idx >= aux->port_capacity) {
+        (void)kira_mach_arena_port_dealloc(&ctx->arena, port, ctx->owner_uid);
+        return KIRA_MACH_ERR_INVALID;
+    }
 
-    kira_mach_sem_t *sem = &ctx->sems[(uint32_t)free_idx];
+    aux->sem_free_top--;
+    ctx_sem_by_port(aux)[port_slot_idx] = free_idx;
+
+    kira_mach_sem_t *sem = &ctx->sems[free_idx];
     memset(sem, 0, sizeof(*sem));
     sem->port_name = port;
     sem->owner_task = task;
@@ -2015,10 +2370,10 @@ kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
 }
 
 /*
- * Destroy a Mach semaphore owned by task and invalidate its port handle.
+ * Destroy a Mach semaphore owned by task and invalidate its port handle in O(1) time.
  * requires:   ctx != NULL.
  * ensures:    wakes any waiters, clears semaphore slot, deallocates port.
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates ctx->sems and ctx->arena.
  */
 kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
@@ -2034,6 +2389,7 @@ kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
     if (sem == NULL) {
         return KIRA_MACH_ERR_NOT_FOUND;
     }
+    uint32_t sem_idx = (uint32_t)(sem - ctx->sems);
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
     atomic_store(&sem->active, 0u);
 #else
@@ -2043,6 +2399,16 @@ kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
     (void)syscall(SYS_futex, &sem->count, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 #endif
     memset(sem, 0, sizeof(*sem));
+    kira_mach_ctx_aux_t *aux = ctx_get_aux(ctx);
+    if (aux != NULL) {
+        uint32_t port_slot_idx = (sem_port & KIRA_MACH_HANDLE_INDEX_MASK) - 1u;
+        if (port_slot_idx < aux->port_capacity) {
+            ctx_sem_by_port(aux)[port_slot_idx] = KIRA_MACH_IDX_NONE;
+        }
+        if (aux->sem_free_top < KIRA_MACH_SEM_MAX_COUNT) {
+            ctx_sem_free_stack(aux)[aux->sem_free_top++] = sem_idx;
+        }
+    }
     return kira_mach_arena_port_dealloc(&ctx->arena, sem_port, ctx->owner_uid);
 }
 

@@ -1783,6 +1783,105 @@ int kira_binderbox_layer3_selftest(void) {
     }
 
     (void)close(mfd);
+
+    /* 10. Deterministic Truss proof/contract receipt chain */
+    {
+        typedef struct kira_truss_receipt {
+            uint32_t magic;
+            uint16_t version;
+            uint16_t lane_id;
+            uint32_t op_code;
+            uint32_t status_code;
+            uint64_t seq;
+            uint64_t subject_hash;
+            uint64_t prev_chain;
+            uint64_t chain_digest;
+            uint32_t crc32c;
+            uint32_t flags;
+            uint64_t reserved;
+        } kira_truss_receipt_t;
+
+        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
+                       "kira_truss_receipt_t must be 64 bytes");
+
+        /*
+         * Contract: binderbox_truss_receipt_chain
+         *   requires:   completed sandbox_validate_tx and cap_verify checks
+         *   ensures:    emits deterministic 64-byte CRC32C/FNV-1a chained proof receipts
+         *               and verifies tamper detection fails closed
+         *   terminates: O(1)
+         *   effects:    stack-local only
+         */
+        kira_truss_receipt_t r0, r1;
+        memset(&r0, 0, sizeof(r0));
+        r0.magic = 0x4B545252U;
+        r0.version = 1U;
+        r0.lane_id = 3U; /* BinderBox */
+        r0.op_code = 0xB001U;
+        r0.status_code = 0U;
+        r0.seq = 0ULL;
+        r0.subject_hash = cap_id;
+        r0.prev_chain = 0ULL;
+        r0.chain_digest = 0x9E3779B97F4A7C15ULL ^ r0.subject_hash;
+        r0.flags = 0x1U;
+        /* Castagnoli CRC32C over bytes [0..47] */
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r0;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            r0.crc32c = ~crc;
+        }
+
+        r1 = r0;
+        r1.seq = r0.seq + 1ULL;
+        r1.op_code = 0xB002U;
+        r1.status_code = (uint32_t)score.threat_flags;
+        r1.subject_hash = ((uint64_t)peer.uid << 32U) | (uint64_t)peer.lsm_sid;
+        r1.prev_chain = r0.chain_digest;
+        r1.chain_digest = (r1.prev_chain * 1099511628211ULL) ^
+                          r1.subject_hash ^ ((uint64_t)r1.op_code << 16U) ^
+                          (uint64_t)r1.seq;
+        r1.flags = 0x3U;
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r1;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            r1.crc32c = ~crc;
+        }
+
+        if (r1.magic != 0x4B545252U || r1.version != 1U ||
+            r1.seq != r0.seq + 1ULL || r1.prev_chain != r0.chain_digest) {
+            return -34;
+        }
+
+        /* Tamper detection check */
+        uint32_t orig_crc = r1.crc32c;
+        r1.subject_hash ^= 0x1ULL;
+        {
+            uint32_t crc = 0xFFFFFFFFU;
+            const uint8_t *p = (const uint8_t *)&r1;
+            for (size_t i = 0U; i < 48U; ++i) {
+                crc ^= (uint32_t)p[i];
+                for (uint32_t b = 0U; b < 8U; ++b) {
+                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+                }
+            }
+            if ((~crc) == orig_crc) {
+                return -35;
+            }
+        }
+    }
+
     return 0;
 }
 

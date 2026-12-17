@@ -434,18 +434,18 @@ static void kira_vkmem_buddy_cache_invalidate(
 /*
  * Contract: kira_vkmem_buddy_cache_record
  *   requires:   pool != NULL, blk != NULL, !blk->in_use, blk->in_bucket.
- *   ensures:    if blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES, records blk in
- *               both per-type buddy_cache slots for its ceiling order.
+ *   ensures:    if blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES and blk->type is
+ *               valid, records blk in pool->buddy_cache[blk->type][ord] only,
+ *               preventing cross-type cache pollution.
  *   terminates: O(1) immediate return.
- *   effects:    updates pool->buddy_cache[0..1][ord].
+ *   effects:    updates pool->buddy_cache[blk->type][ord].
  */
 static void kira_vkmem_buddy_cache_record(
     kira_vkmem_pool_t *pool,
     kira_vkmem_block_t *blk) {
-    if (blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES) {
+    if (blk->size <= KIRA_VKMEM_BUDDY_MAX_BYTES && kira_vkmem_valid_type(blk->type)) {
         uint32_t ord = kira_vkmem_size_to_order_ceil(blk->size);
-        pool->buddy_cache[0][ord] = blk;
-        pool->buddy_cache[1][ord] = blk;
+        pool->buddy_cache[blk->type][ord] = blk;
     }
 }
 
@@ -998,20 +998,24 @@ kira_vkmem_status_t kira_vkmem_alloc(
     uint64_t best_total_pad = UINT64_MAX;
     bool used_buddy_fast = false;
 
-    /* <= 64 KiB integer buddy/slab O(1) fast path */
+    /* <= 64 KiB integer buddy/slab O(1) fast path (per-type, no cross-type pollution) */
     if (size <= KIRA_VKMEM_BUDDY_MAX_BYTES) {
         uint32_t ord = kira_vkmem_size_to_order_ceil(size);
-        kira_vkmem_block_t *cached = pool->buddy_cache[suballoc_type][ord];
-        if (cached != NULL && !cached->in_use && cached->in_bucket && cached->size >= size) {
-            uint64_t cand_offset = 0u;
-            uint64_t cand_gran_pad = 0u;
-            if (kira_vkmem_try_fit(pool, cached, size, alignment, suballoc_type,
-                                   &cand_offset, &cand_gran_pad) &&
-                cand_offset == cached->offset) {
-                best_block = cached;
-                best_offset = cand_offset;
-                best_gran_pad = cand_gran_pad;
-                used_buddy_fast = true;
+        for (uint32_t o = ord; o < KIRA_VKMEM_BUDDY_ORDERS; ++o) {
+            kira_vkmem_block_t *cached = pool->buddy_cache[suballoc_type][o];
+            if (cached != NULL && !cached->in_use && cached->in_bucket &&
+                cached->type == suballoc_type && cached->size >= size) {
+                uint64_t cand_offset = 0u;
+                uint64_t cand_gran_pad = 0u;
+                if (kira_vkmem_try_fit(pool, cached, size, alignment, suballoc_type,
+                                       &cand_offset, &cand_gran_pad) &&
+                    cand_offset == cached->offset) {
+                    best_block = cached;
+                    best_offset = cand_offset;
+                    best_gran_pad = cand_gran_pad;
+                    used_buddy_fast = true;
+                    break;
+                }
             }
         }
     }
@@ -1104,6 +1108,7 @@ kira_vkmem_status_t kira_vkmem_alloc(
         lead_node->offset = best_block->offset;
         lead_node->size = leading_size;
         lead_node->alloc_id = KIRA_VKMEM_INVALID_ID;
+        lead_node->type = suballoc_type;
         lead_node->in_use = false;
         lead_node->prev = best_block->prev;
         lead_node->next = best_block;
@@ -1122,6 +1127,7 @@ kira_vkmem_status_t kira_vkmem_alloc(
         trail_node->offset = trailing_offset;
         trail_node->size = trailing_size;
         trail_node->alloc_id = KIRA_VKMEM_INVALID_ID;
+        trail_node->type = suballoc_type;
         trail_node->in_use = false;
         trail_node->prev = best_block;
         trail_node->next = best_block->next;
@@ -1265,6 +1271,7 @@ kira_vkmem_status_t kira_vkmem_free(
         }
         kira_vkmem_bucket_remove(pool, left);
         left->size += target->size;
+        left->type = target->type;
         left->next = target->next;
         if (target->next != NULL) {
             target->next->prev = left;
@@ -1551,13 +1558,14 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
 
-    /* Verify <= 64 KiB buddy lookaside cache entries point to live free bucket blocks */
+    /* Verify <= 64 KiB buddy lookaside cache entries point to live free bucket blocks of matching type */
     for (uint32_t t = 0u; t < 2u; ++t) {
         for (uint32_t ord = 0u; ord < KIRA_VKMEM_BUDDY_ORDERS; ++ord) {
             const kira_vkmem_block_t *cached = pool->buddy_cache[t][ord];
             if (cached != NULL) {
                 if (cached->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
                     cached->in_use || !cached->in_bucket ||
+                    cached->type != (kira_vkmem_suballoc_type_t)t ||
                     cached->size > KIRA_VKMEM_BUDDY_MAX_BYTES ||
                     kira_vkmem_size_to_order_ceil(cached->size) != ord) {
                     return KIRA_VKMEM_ERR_CORRUPTED;
@@ -1799,9 +1807,13 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
 
-    /* Free a1 and re-allocate 4096 to hit buddy_cache O(1) fast path */
+    /* Free a1 and re-allocate 4096 to hit buddy_cache O(1) fast path without crossing types */
+    uint32_t ord_4k = kira_vkmem_size_to_order_ceil(4096u);
     if (kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_OK ||
         kira_vkmem_free(&pool, a1.alloc_id) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        pool.buddy_cache[KIRA_VKMEM_TYPE_BUFFER][ord_4k] == NULL ||
+        pool.buddy_cache[KIRA_VKMEM_TYPE_BUFFER][ord_4k] ==
+            pool.buddy_cache[KIRA_VKMEM_TYPE_IMAGE][ord_4k] ||
         kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &a1) != KIRA_VKMEM_OK) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;

@@ -1856,6 +1856,211 @@ typedef union {
     uint8_t                    bytes[sizeof(struct fscrypt_add_key_arg) + KIRA_IOS_VAULT_RAW_KEY_LEN];
 } kira_ios_fscrypt_add_buf_t;
 
+typedef struct {
+    uint32_t state[8];
+    uint64_t bitlen;
+    uint8_t  data[64];
+    size_t   datalen;
+} ios_vault_sha256_ctx_t;
+
+static uint32_t ios_vault_rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void ios_vault_sha256_transform(ios_vault_sha256_ctx_t *ctx, const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+    };
+    uint32_t m[64];
+    for (size_t i = 0U, j = 0U; i < 16U; i++, j += 4U) {
+        m[i] = ((uint32_t)block[j] << 24) |
+               ((uint32_t)block[j + 1U] << 16) |
+               ((uint32_t)block[j + 2U] << 8) |
+               (uint32_t)block[j + 3U];
+    }
+    for (size_t i = 16U; i < 64U; i++) {
+        uint32_t s0 = ios_vault_rotr32(m[i - 15U], 7U) ^
+                      ios_vault_rotr32(m[i - 15U], 18U) ^ (m[i - 15U] >> 3);
+        uint32_t s1 = ios_vault_rotr32(m[i - 2U], 17U) ^
+                      ios_vault_rotr32(m[i - 2U], 19U) ^ (m[i - 2U] >> 10);
+        m[i] = m[i - 16U] + s0 + m[i - 7U] + s1;
+    }
+    uint32_t a = ctx->state[0];
+    uint32_t b = ctx->state[1];
+    uint32_t c = ctx->state[2];
+    uint32_t d = ctx->state[3];
+    uint32_t e = ctx->state[4];
+    uint32_t f = ctx->state[5];
+    uint32_t g = ctx->state[6];
+    uint32_t h = ctx->state[7];
+    for (size_t i = 0U; i < 64U; i++) {
+        uint32_t s1 = ios_vault_rotr32(e, 6U) ^ ios_vault_rotr32(e, 11U) ^ ios_vault_rotr32(e, 25U);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + k[i] + m[i];
+        uint32_t s0 = ios_vault_rotr32(a, 2U) ^ ios_vault_rotr32(a, 13U) ^ ios_vault_rotr32(a, 22U);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
+    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
+    explicit_bzero(m, sizeof(m));
+}
+
+static void ios_vault_sha256_init(ios_vault_sha256_ctx_t *ctx) {
+    ctx->datalen = 0U;
+    ctx->bitlen = 0ULL;
+    ctx->state[0] = 0x6a09e667U; ctx->state[1] = 0xbb67ae85U;
+    ctx->state[2] = 0x3c6ef372U; ctx->state[3] = 0xa54ff53aU;
+    ctx->state[4] = 0x510e527fU; ctx->state[5] = 0x9b05688cU;
+    ctx->state[6] = 0x1f83d9abU; ctx->state[7] = 0x5be0cd19U;
+}
+
+static void ios_vault_sha256_update(ios_vault_sha256_ctx_t *ctx,
+                                    const uint8_t *data,
+                                    size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        ctx->data[ctx->datalen++] = data[i];
+        if (ctx->datalen == 64U) {
+            ios_vault_sha256_transform(ctx, ctx->data);
+            ctx->bitlen += 512ULL;
+            ctx->datalen = 0U;
+        }
+    }
+}
+
+static void ios_vault_sha256_final(ios_vault_sha256_ctx_t *ctx, uint8_t hash[32]) {
+    size_t i = ctx->datalen;
+    if (ctx->datalen < 56U) {
+        ctx->data[i++] = 0x80U;
+        while (i < 56U) {
+            ctx->data[i++] = 0x00U;
+        }
+    } else {
+        ctx->data[i++] = 0x80U;
+        while (i < 64U) {
+            ctx->data[i++] = 0x00U;
+        }
+        ios_vault_sha256_transform(ctx, ctx->data);
+        memset(ctx->data, 0, 56U);
+    }
+    ctx->bitlen += (uint64_t)ctx->datalen * 8ULL;
+    for (size_t j = 0U; j < 8U; j++) {
+        ctx->data[63U - j] = (uint8_t)((ctx->bitlen >> (j * 8U)) & 0xFFU);
+    }
+    ios_vault_sha256_transform(ctx, ctx->data);
+    for (size_t j = 0U; j < 8U; j++) {
+        hash[j * 4U + 0U] = (uint8_t)((ctx->state[j] >> 24) & 0xFFU);
+        hash[j * 4U + 1U] = (uint8_t)((ctx->state[j] >> 16) & 0xFFU);
+        hash[j * 4U + 2U] = (uint8_t)((ctx->state[j] >> 8) & 0xFFU);
+        hash[j * 4U + 3U] = (uint8_t)(ctx->state[j] & 0xFFU);
+    }
+    explicit_bzero(ctx, sizeof(*ctx));
+}
+
+static void ios_vault_hmac_sha256(const uint8_t *key,
+                                  size_t key_len,
+                                  const uint8_t *msg,
+                                  size_t msg_len,
+                                  uint8_t out_mac[32]) {
+    uint8_t k_pad[64];
+    uint8_t inner_hash[32];
+    ios_vault_sha256_ctx_t ctx;
+
+    memset(k_pad, 0, sizeof(k_pad));
+    if (key_len > 64U) {
+        ios_vault_sha256_init(&ctx);
+        ios_vault_sha256_update(&ctx, key, key_len);
+        ios_vault_sha256_final(&ctx, k_pad);
+    } else {
+        memcpy(k_pad, key, key_len);
+    }
+
+    for (size_t i = 0U; i < 64U; i++) {
+        k_pad[i] ^= 0x36U;
+    }
+    ios_vault_sha256_init(&ctx);
+    ios_vault_sha256_update(&ctx, k_pad, 64U);
+    ios_vault_sha256_update(&ctx, msg, msg_len);
+    ios_vault_sha256_final(&ctx, inner_hash);
+
+    for (size_t i = 0U; i < 64U; i++) {
+        k_pad[i] ^= (0x36U ^ 0x5cU);
+    }
+    ios_vault_sha256_init(&ctx);
+    ios_vault_sha256_update(&ctx, k_pad, 64U);
+    ios_vault_sha256_update(&ctx, inner_hash, 32U);
+    ios_vault_sha256_final(&ctx, out_mac);
+
+    explicit_bzero(k_pad, sizeof(k_pad));
+    explicit_bzero(inner_hash, sizeof(inner_hash));
+}
+
+/*
+ * Derives a domain-separated 64-byte fscrypt v2 key for a specific Data Protection class.
+ * requires:   master_key != NULL, master_len == KIRA_IOS_VAULT_RAW_KEY_LEN,
+ *             dp_class in [CLASS_A..CLASS_D], out_key != NULL.
+ * ensures:    out_key holds a 64-byte class-distinct key derived via RFC 2104 HMAC-SHA256.
+ * terminates: O(1)
+ * effects:    writes out_key[0..63] and scrubs stack temporaries.
+ */
+static int ios_vault_derive_class_key(const uint8_t *master_key,
+                                      size_t master_len,
+                                      kira_ios_dp_class_t dp_class,
+                                      uint8_t out_key[KIRA_IOS_VAULT_RAW_KEY_LEN]) {
+    static const char *const labels[4] = {
+        "KiraOS-fscrypt-v2-ClassA",
+        "KiraOS-fscrypt-v2-ClassB",
+        "KiraOS-fscrypt-v2-ClassC",
+        "KiraOS-fscrypt-v2-ClassD"
+    };
+    size_t idx = ios_vault_slot_index(dp_class);
+    if (!master_key || master_len != KIRA_IOS_VAULT_RAW_KEY_LEN ||
+        !out_key || idx >= 4U) {
+        return KIRA_IOS_VAULT_ERR_ARGS;
+    }
+
+    const char *lbl = labels[idx];
+    size_t lbl_len = strlen(lbl);
+    uint8_t info1[48];
+    uint8_t info2[80];
+    uint8_t t1[32];
+
+    memcpy(info1, lbl, lbl_len);
+    info1[lbl_len] = (uint8_t)dp_class;
+    info1[lbl_len + 1U] = 0x01U;
+    ios_vault_hmac_sha256(master_key, master_len, info1, lbl_len + 2U, t1);
+    memcpy(out_key, t1, 32U);
+
+    memcpy(info2, t1, 32U);
+    memcpy(info2 + 32U, lbl, lbl_len);
+    info2[32U + lbl_len] = (uint8_t)dp_class;
+    info2[32U + lbl_len + 1U] = 0x02U;
+    ios_vault_hmac_sha256(master_key, master_len, info2, 32U + lbl_len + 2U, out_key + 32U);
+
+    explicit_bzero(info1, sizeof(info1));
+    explicit_bzero(info2, sizeof(info2));
+    explicit_bzero(t1, sizeof(t1));
+    return KIRA_IOS_VAULT_OK;
+}
+#endif
+
 /*
  * Adds an fscrypt v2 key to the kernel keyring for container_dirfd and scrubs stack buffer.
  * requires:   slot != NULL, raw_key != NULL, raw_key_len == KIRA_IOS_VAULT_RAW_KEY_LEN,
@@ -1938,7 +2143,6 @@ static int ios_vault_fscrypt_remove_key(int container_dirfd,
     slot->evict_pending_busy = false;
     return KIRA_IOS_VAULT_OK;
 }
-#endif
 
 /*
  * Contract: kira_ios_vault_init
@@ -2013,12 +2217,24 @@ int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
                 return KIRA_IOS_VAULT_ERR_ARGS;
             }
 #ifdef __linux__
+            uint8_t class_key[KIRA_IOS_VAULT_RAW_KEY_LEN] = {0};
+            bool key_locked = (mlock(class_key, sizeof(class_key)) == 0);
             for (size_t i = 0U; i < 3U; i++) {
-                int rc = ios_vault_fscrypt_add_key(container_dirfd,
+                int rc = ios_vault_derive_class_key(raw_key_opt,
+                                                    raw_key_len,
+                                                    kb->slots[i].dp_class,
+                                                    class_key);
+                if (rc == KIRA_IOS_VAULT_OK) {
+                    rc = ios_vault_fscrypt_add_key(container_dirfd,
                                                    &kb->slots[i],
-                                                   raw_key_opt,
-                                                   raw_key_len);
+                                                   class_key,
+                                                   sizeof(class_key));
+                }
+                explicit_bzero(class_key, sizeof(class_key));
                 if (rc != KIRA_IOS_VAULT_OK) {
+                    if (key_locked) {
+                        (void)munlock(class_key, sizeof(class_key));
+                    }
                     for (size_t j = 0U; j < i; j++) {
                         (void)ios_vault_fscrypt_remove_key(container_dirfd, &kb->slots[j]);
                         explicit_bzero(kb->slots[j].key_id, sizeof(kb->slots[j].key_id));
@@ -2026,6 +2242,9 @@ int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
                     }
                     return rc;
                 }
+            }
+            if (key_locked) {
+                (void)munlock(class_key, sizeof(class_key));
             }
 #else
             (void)raw_key_opt;
@@ -2071,16 +2290,28 @@ int kira_ios_vault_transition_lock_state(kira_ios_vault_keybag_t *kb,
     }
 
     if (kb->lock_state == KIRA_IOS_LOCK_AFU && next_state == KIRA_IOS_LOCK_UNLOCKED) {
-        /* Subsequent unlock: reload Class A */
+        /* Subsequent unlock: reload Class A with domain-separated derived key */
         if (kb->fscrypt_v2_ready) {
             if (container_dirfd < 0) {
                 return KIRA_IOS_VAULT_ERR_ARGS;
             }
 #ifdef __linux__
-            int rc = ios_vault_fscrypt_add_key(container_dirfd,
+            uint8_t class_key[KIRA_IOS_VAULT_RAW_KEY_LEN] = {0};
+            bool key_locked = (mlock(class_key, sizeof(class_key)) == 0);
+            int rc = ios_vault_derive_class_key(raw_key_opt,
+                                                raw_key_len,
+                                                kb->slots[0].dp_class,
+                                                class_key);
+            if (rc == KIRA_IOS_VAULT_OK) {
+                rc = ios_vault_fscrypt_add_key(container_dirfd,
                                                &kb->slots[0],
-                                               raw_key_opt,
-                                               raw_key_len);
+                                               class_key,
+                                               sizeof(class_key));
+            }
+            explicit_bzero(class_key, sizeof(class_key));
+            if (key_locked) {
+                (void)munlock(class_key, sizeof(class_key));
+            }
             if (rc != KIRA_IOS_VAULT_OK) {
                 return rc;
             }
@@ -3346,20 +3577,22 @@ int kira_ios_sandbox_build_seccomp(const kira_ios_sandbox_policy_t *pol,
     bool any_net = (pol->landlock_net_allow & (KIRA_IOS_LL_NET_CONNECT_TCP | KIRA_IOS_LL_NET_BIND_TCP)) != 0ULL;
     if (!any_net) {
         /* No network entitlement: permit ONLY AF_UNIX (1); deny all others with EACCES */
-        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 3U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 4U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
             ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 16U) != KIRA_IOS_SB_OK ||
-            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK ||
             ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
             kira_ios_sandbox_free_seccomp(out_prog);
             return KIRA_IOS_SB_ERR_FULL;
         }
     } else {
         /* Network client/server granted: allow AF_UNIX, AF_INET, AF_INET6; deny raw/netlink */
-        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 5U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 6U, (uint32_t)__NR_socket) != KIRA_IOS_SB_OK ||
             ios_bpf_emit(out_prog, BPF_LD | BPF_W | BPF_ABS, 0U, 0U, 16U) != KIRA_IOS_SB_OK ||
-            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 3U, 0U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
-            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 2U, 0U, (uint32_t)AF_INET) != KIRA_IOS_SB_OK ||
-            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, (uint32_t)AF_INET6) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 2U, 0U, (uint32_t)AF_UNIX) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 1U, 0U, (uint32_t)AF_INET) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U, (uint32_t)AF_INET6) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK ||
             ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ERRNO | (uint32_t)EACCES) != KIRA_IOS_SB_OK) {
             kira_ios_sandbox_free_seccomp(out_prog);
             return KIRA_IOS_SB_ERR_FULL;
@@ -3367,8 +3600,330 @@ int kira_ios_sandbox_build_seccomp(const kira_ios_sandbox_policy_t *pol,
     }
 #endif
 
-    /* 7. Default allow for container-confined syscalls */
-    if (ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK) {
+    /* 7. Allowlist-first container-confined syscalls; deny everything else by default */
+    static const int32_t base_allowed_syscalls[] = {
+#ifdef __NR_read
+        __NR_read,
+#endif
+#ifdef __NR_write
+        __NR_write,
+#endif
+#ifdef __NR_openat
+        __NR_openat,
+#endif
+#ifdef __NR_openat2
+        __NR_openat2,
+#endif
+#ifdef __NR_close
+        __NR_close,
+#endif
+#ifdef __NR_close_range
+        __NR_close_range,
+#endif
+#ifdef __NR_fstat
+        __NR_fstat,
+#endif
+#ifdef __NR_newfstatat
+        __NR_newfstatat,
+#endif
+#ifdef __NR_statx
+        __NR_statx,
+#endif
+#ifdef __NR_lseek
+        __NR_lseek,
+#endif
+#ifdef __NR_mmap
+        __NR_mmap,
+#endif
+#ifdef __NR_mprotect
+        __NR_mprotect,
+#endif
+#ifdef __NR_munmap
+        __NR_munmap,
+#endif
+#ifdef __NR_madvise
+        __NR_madvise,
+#endif
+#ifdef __NR_brk
+        __NR_brk,
+#endif
+#ifdef __NR_rt_sigaction
+        __NR_rt_sigaction,
+#endif
+#ifdef __NR_rt_sigprocmask
+        __NR_rt_sigprocmask,
+#endif
+#ifdef __NR_rt_sigreturn
+        __NR_rt_sigreturn,
+#endif
+#ifdef __NR_ioctl
+        __NR_ioctl,
+#endif
+#ifdef __NR_pread64
+        __NR_pread64,
+#endif
+#ifdef __NR_pwrite64
+        __NR_pwrite64,
+#endif
+#ifdef __NR_readv
+        __NR_readv,
+#endif
+#ifdef __NR_writev
+        __NR_writev,
+#endif
+#ifdef __NR_faccessat
+        __NR_faccessat,
+#endif
+#ifdef __NR_faccessat2
+        __NR_faccessat2,
+#endif
+#ifdef __NR_pipe2
+        __NR_pipe2,
+#endif
+#ifdef __NR_dup
+        __NR_dup,
+#endif
+#ifdef __NR_dup3
+        __NR_dup3,
+#endif
+#ifdef __NR_fcntl
+        __NR_fcntl,
+#endif
+#ifdef __NR_flock
+        __NR_flock,
+#endif
+#ifdef __NR_fsync
+        __NR_fsync,
+#endif
+#ifdef __NR_fdatasync
+        __NR_fdatasync,
+#endif
+#ifdef __NR_ftruncate
+        __NR_ftruncate,
+#endif
+#ifdef __NR_getdents64
+        __NR_getdents64,
+#endif
+#ifdef __NR_getcwd
+        __NR_getcwd,
+#endif
+#ifdef __NR_mkdirat
+        __NR_mkdirat,
+#endif
+#ifdef __NR_unlinkat
+        __NR_unlinkat,
+#endif
+#ifdef __NR_renameat2
+        __NR_renameat2,
+#endif
+#ifdef __NR_readlinkat
+        __NR_readlinkat,
+#endif
+#ifdef __NR_fchmodat
+        __NR_fchmodat,
+#endif
+#ifdef __NR_clock_gettime
+        __NR_clock_gettime,
+#endif
+#ifdef __NR_clock_nanosleep
+        __NR_clock_nanosleep,
+#endif
+#ifdef __NR_nanosleep
+        __NR_nanosleep,
+#endif
+#ifdef __NR_getpid
+        __NR_getpid,
+#endif
+#ifdef __NR_gettid
+        __NR_gettid,
+#endif
+#ifdef __NR_getuid
+        __NR_getuid,
+#endif
+#ifdef __NR_geteuid
+        __NR_geteuid,
+#endif
+#ifdef __NR_getgid
+        __NR_getgid,
+#endif
+#ifdef __NR_getegid
+        __NR_getegid,
+#endif
+#ifdef __NR_getppid
+        __NR_getppid,
+#endif
+#ifdef __NR_getrandom
+        __NR_getrandom,
+#endif
+#ifdef __NR_futex
+        __NR_futex,
+#endif
+#ifdef __NR_futex_waitv
+        __NR_futex_waitv,
+#endif
+#ifdef __NR_set_tid_address
+        __NR_set_tid_address,
+#endif
+#ifdef __NR_set_robust_list
+        __NR_set_robust_list,
+#endif
+#ifdef __NR_rseq
+        __NR_rseq,
+#endif
+#ifdef __NR_epoll_create1
+        __NR_epoll_create1,
+#endif
+#ifdef __NR_epoll_ctl
+        __NR_epoll_ctl,
+#endif
+#ifdef __NR_epoll_pwait
+        __NR_epoll_pwait,
+#endif
+#ifdef __NR_epoll_pwait2
+        __NR_epoll_pwait2,
+#endif
+#ifdef __NR_ppoll
+        __NR_ppoll,
+#endif
+#ifdef __NR_eventfd2
+        __NR_eventfd2,
+#endif
+#ifdef __NR_memfd_create
+        __NR_memfd_create,
+#endif
+#ifdef __NR_clone
+        __NR_clone,
+#endif
+#ifdef __NR_clone3
+        __NR_clone3,
+#endif
+#ifdef __NR_exit
+        __NR_exit,
+#endif
+#ifdef __NR_exit_group
+        __NR_exit_group,
+#endif
+#ifdef __NR_wait4
+        __NR_wait4,
+#endif
+#ifdef __NR_waitid
+        __NR_waitid,
+#endif
+#ifdef __NR_tgkill
+        __NR_tgkill,
+#endif
+#ifdef __NR_prlimit64
+        __NR_prlimit64,
+#endif
+#ifdef __NR_uname
+        __NR_uname,
+#endif
+#ifdef __NR_sched_yield
+        __NR_sched_yield,
+#endif
+#ifdef __NR_sched_getaffinity
+        __NR_sched_getaffinity,
+#endif
+#ifdef __NR_sigaltstack
+        __NR_sigaltstack,
+#endif
+#ifdef __NR_arch_prctl
+        __NR_arch_prctl,
+#endif
+#ifdef __NR_prctl
+        __NR_prctl,
+#endif
+#ifdef __NR_socketpair
+        __NR_socketpair,
+#endif
+#ifdef __NR_sendmsg
+        __NR_sendmsg,
+#endif
+#ifdef __NR_recvmsg
+        __NR_recvmsg,
+#endif
+#ifdef __NR_getsockopt
+        __NR_getsockopt,
+#endif
+#ifdef __NR_setsockopt
+        __NR_setsockopt,
+#endif
+#ifdef __NR_shutdown
+        __NR_shutdown,
+#endif
+        -1
+    };
+
+    static const int32_t net_client_allowed_syscalls[] = {
+#ifdef __NR_connect
+        __NR_connect,
+#endif
+#ifdef __NR_sendto
+        __NR_sendto,
+#endif
+#ifdef __NR_recvfrom
+        __NR_recvfrom,
+#endif
+#ifdef __NR_getsockname
+        __NR_getsockname,
+#endif
+#ifdef __NR_getpeername
+        __NR_getpeername,
+#endif
+        -1
+    };
+
+    static const int32_t net_server_allowed_syscalls[] = {
+#ifdef __NR_bind
+        __NR_bind,
+#endif
+#ifdef __NR_listen
+        __NR_listen,
+#endif
+#ifdef __NR_accept
+        __NR_accept,
+#endif
+#ifdef __NR_accept4
+        __NR_accept4,
+#endif
+        -1
+    };
+
+    for (size_t i = 0U; base_allowed_syscalls[i] >= 0; i++) {
+        if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U,
+                         (uint32_t)base_allowed_syscalls[i]) != KIRA_IOS_SB_OK ||
+            ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK) {
+            kira_ios_sandbox_free_seccomp(out_prog);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+    }
+
+    bool allow_net = (pol->landlock_net_allow &
+                      (KIRA_IOS_LL_NET_CONNECT_TCP | KIRA_IOS_LL_NET_BIND_TCP)) != 0ULL;
+    if (allow_net) {
+        for (size_t i = 0U; net_client_allowed_syscalls[i] >= 0; i++) {
+            if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U,
+                             (uint32_t)net_client_allowed_syscalls[i]) != KIRA_IOS_SB_OK ||
+                ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK) {
+                kira_ios_sandbox_free_seccomp(out_prog);
+                return KIRA_IOS_SB_ERR_FULL;
+            }
+        }
+    }
+    if ((pol->landlock_net_allow & KIRA_IOS_LL_NET_BIND_TCP) != 0ULL) {
+        for (size_t i = 0U; net_server_allowed_syscalls[i] >= 0; i++) {
+            if (ios_bpf_emit(out_prog, BPF_JMP | BPF_JEQ | BPF_K, 0U, 1U,
+                             (uint32_t)net_server_allowed_syscalls[i]) != KIRA_IOS_SB_OK ||
+                ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U, SECCOMP_RET_ALLOW) != KIRA_IOS_SB_OK) {
+                kira_ios_sandbox_free_seccomp(out_prog);
+                return KIRA_IOS_SB_ERR_FULL;
+            }
+        }
+    }
+
+    /* Fail-closed default: deny all unlisted syscalls with EPERM */
+    if (ios_bpf_emit(out_prog, BPF_RET | BPF_K, 0U, 0U,
+                     SECCOMP_RET_ERRNO | (uint32_t)EPERM) != KIRA_IOS_SB_OK) {
         kira_ios_sandbox_free_seccomp(out_prog);
         return KIRA_IOS_SB_ERR_FULL;
     }
@@ -3662,7 +4217,37 @@ int kira_ios_sandbox_seccomp_seatbelt_selftest(void) {
         return -84;
     }
 #endif
+    /* Allowlist-first default deny: unlisted syscall -> EPERM */
+    if (kira_ios_sandbox_eval_seccomp(&prog, prog.arch, 0x7FFF0001, NULL, &ret) != KIRA_IOS_SB_OK ||
+        ret != (SECCOMP_RET_ERRNO | (uint32_t)EPERM)) {
+        kira_ios_sandbox_free_seccomp(&prog);
+        return -85;
+    }
     kira_ios_sandbox_free_seccomp(&prog);
+
+    /* Per-class fscrypt v2 key derivation produces distinct domain-separated keys */
+    uint8_t master_key[KIRA_IOS_VAULT_RAW_KEY_LEN];
+    uint8_t k_a[KIRA_IOS_VAULT_RAW_KEY_LEN];
+    uint8_t k_b[KIRA_IOS_VAULT_RAW_KEY_LEN];
+    uint8_t k_c[KIRA_IOS_VAULT_RAW_KEY_LEN];
+    memset(master_key, 0x5AU, sizeof(master_key));
+    if (ios_vault_derive_class_key(master_key, sizeof(master_key), KIRA_IOS_DP_CLASS_A, k_a) != KIRA_IOS_VAULT_OK ||
+        ios_vault_derive_class_key(master_key, sizeof(master_key), KIRA_IOS_DP_CLASS_B, k_b) != KIRA_IOS_VAULT_OK ||
+        ios_vault_derive_class_key(master_key, sizeof(master_key), KIRA_IOS_DP_CLASS_C, k_c) != KIRA_IOS_VAULT_OK ||
+        memcmp(k_a, k_b, sizeof(k_a)) == 0 ||
+        memcmp(k_a, k_c, sizeof(k_a)) == 0 ||
+        memcmp(k_b, k_c, sizeof(k_b)) == 0 ||
+        memcmp(k_a, master_key, sizeof(k_a)) == 0) {
+        explicit_bzero(master_key, sizeof(master_key));
+        explicit_bzero(k_a, sizeof(k_a));
+        explicit_bzero(k_b, sizeof(k_b));
+        explicit_bzero(k_c, sizeof(k_c));
+        return -86;
+    }
+    explicit_bzero(master_key, sizeof(master_key));
+    explicit_bzero(k_a, sizeof(k_a));
+    explicit_bzero(k_b, sizeof(k_b));
+    explicit_bzero(k_c, sizeof(k_c));
 #endif /* __linux__ */
 
     return KIRA_IOS_SB_OK;

@@ -1613,13 +1613,65 @@ uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len) {
     return h;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/*
+ * Contract: kira_pe_lsm_dot32_avx2
+ *   requires:   feat != NULL && weights != NULL; CPUID/XGETBV verified AVX2.
+ *   ensures:    returns exact 0-float INT8xINT8 saturated dot product
+ *               sum_{i=0..31} feat[i] * weights[i].
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+__attribute__((target("avx2")))
+static int32_t kira_pe_lsm_dot32_avx2(const uint8_t feat[32], const int8_t weights[32]) {
+    __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)feat);
+    __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)weights);
+    __m256i prod16 = _mm256_maddubs_epi16(vf, vw);
+    __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i sum32  = _mm256_madd_epi16(prod16, ones16);
+    int32_t lanes[8];
+    _mm256_storeu_si256((__m256i *)(void *)lanes, sum32);
+    int32_t total = 0;
+    for (size_t i = 0U; i < 8U; i++) {
+        total += lanes[i];
+    }
+    return total;
+}
+#endif
+
+/*
+ * Contract: kira_pe_lsm_dot32_scalar
+ *   requires:   feat != NULL && weights != NULL.
+ *   ensures:    portable ISO C11 0-float INT8xINT8 dot product matching
+ *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics.
+ *   terminates: constant time (16 iterations).
+ *   effects:    none (pure).
+ */
+static int32_t kira_pe_lsm_dot32_scalar(const uint8_t feat[32], const int8_t weights[32]) {
+    int32_t total = 0;
+    for (size_t i = 0U; i < 32U; i += 2U) {
+        int32_t p0 = (int32_t)feat[i] * (int32_t)weights[i];
+        int32_t p1 = (int32_t)feat[i + 1U] * (int32_t)weights[i + 1U];
+        int32_t pair = p0 + p1;
+        if (pair > 32767) {
+            pair = 32767;
+        } else if (pair < -32768) {
+            pair = -32768;
+        }
+        total += pair;
+    }
+    return total;
+}
+
 /*
  * Contract: kira_pe_truss_anomaly_score_i8
  *   requires:   true (NULL-safe).
  *   ensures:    returns deterministic 0-float INT8 Q0.7 anomaly score in
  *               [0, 127] (0 = clean, >= 64 = high-risk/reject, 127 = fail-closed
- *               on NULL/empty input) across W^X, IAT isolation, NX_COMPAT,
- *               DYNAMIC_BASE, section overlaps, and entry-point containment.
+ *               on NULL/empty input) using CPUID/XGETBV-gated AVX2 INT8xINT8
+ *               (_mm256_maddubs_epi16 + _mm256_madd_epi16) or portable ISO C11
+ *               fallback across W^X, IAT isolation, NX_COMPAT, DYNAMIC_BASE,
+ *               section overlaps, CFG/XFG integrity, and entry containment.
  *   terminates: bounded by O(section_count^2) with section_count <= 64.
  *   effects:    none (pure).
  */
@@ -1628,40 +1680,38 @@ int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
         return 127;
     }
 
-    int32_t score = 0;
     size_t count = info->section_count;
     if (count > KIRA_PE_MAX_SECTIONS) {
         count = KIRA_PE_MAX_SECTIONS;
     }
 
-    if (info->size_of_image == 0U || info->size_of_headers > info->size_of_image) {
-        score += 24;
-    }
-    if ((info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) == 0U) {
-        score += 24;
-    }
-    if ((info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) == 0U) {
-        score += 16;
-    }
-    if (info->has_iat_dir && !info->iat_isolated) {
-        score += 32;
-    }
-
     const uint32_t wx_mask = KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE;
-    bool has_wx = false;
-    bool has_overlap = false;
-    bool entry_ok = (info->entry_rva == 0U);
+    bool has_wx               = false;
+    bool has_overlap          = false;
+    bool entry_ok             = (info->entry_rva == 0U);
+    bool has_discardable_exec = false;
+    bool has_zero_raw_exec    = false;
+    bool has_unaligned_sec    = false;
 
     for (size_t i = 0U; i < count; i++) {
         const kira_pe_section_t *a = &info->sections[i];
+        bool a_exec = (a->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U;
         if ((a->characteristics & wx_mask) == wx_mask) {
             has_wx = true;
+        }
+        if (a_exec && (a->characteristics & KIRA_PE_SCN_MEM_DISCARDABLE) != 0U) {
+            has_discardable_exec = true;
+        }
+        if (a_exec && a->raw_size == 0U && a->virtual_size > 0U) {
+            has_zero_raw_exec = true;
+        }
+        if (info->size_of_headers > 0U && a->virtual_address < info->size_of_headers) {
+            has_unaligned_sec = true;
         }
         uint32_t a_span = (a->virtual_size > a->raw_size) ? a->virtual_size : a->raw_size;
         if (a_span > 0U && a->virtual_address <= UINT32_MAX - a_span) {
             uint32_t a_end = a->virtual_address + a_span;
-            if (info->entry_rva != 0U &&
-                (a->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U &&
+            if (info->entry_rva != 0U && a_exec &&
                 info->entry_rva >= a->virtual_address &&
                 info->entry_rva < a_end) {
                 entry_ok = true;
@@ -1679,15 +1729,48 @@ int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
         }
     }
 
-    if (has_wx) {
-        score += 64;
+    bool has_cfg_gap = false;
+    if (info->has_load_config) {
+        if ((info->guard_flags & KIRA_PE_GUARD_CF_FUNCTION_TABLE_PRESENT) != 0U &&
+            (info->guard_cf_function_table_rva == 0U || info->guard_cf_function_count == 0U)) {
+            has_cfg_gap = true;
+        }
+        if (info->guard_xfg_enabled && info->guard_xfg_check_rva == 0U) {
+            has_cfg_gap = true;
+        }
     }
-    if (has_overlap) {
-        score += 48;
+
+    uint8_t feat[32];
+    memset(feat, 0, sizeof(feat));
+    feat[0]  = has_wx ? 1U : 0U;
+    feat[1]  = has_overlap ? 1U : 0U;
+    feat[2]  = !entry_ok ? 1U : 0U;
+    feat[3]  = (info->has_iat_dir && !info->iat_isolated) ? 1U : 0U;
+    feat[4]  = (info->size_of_image == 0U || info->size_of_headers > info->size_of_image) ? 1U : 0U;
+    feat[5]  = ((info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) == 0U) ? 1U : 0U;
+    feat[6]  = ((info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) == 0U) ? 1U : 0U;
+    feat[7]  = has_cfg_gap ? 1U : 0U;
+    feat[8]  = has_discardable_exec ? 1U : 0U;
+    feat[9]  = has_zero_raw_exec ? 1U : 0U;
+    feat[10] = has_unaligned_sec ? 1U : 0U;
+
+    static const int8_t k_weights[32] = {
+        64, 48, 32, 32, 24, 24, 16, 16,
+        16, 12, 24,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0
+    };
+
+    int32_t score = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kira_pe_cpu_has_avx2()) {
+        score = kira_pe_lsm_dot32_avx2(feat, k_weights);
+    } else {
+        score = kira_pe_lsm_dot32_scalar(feat, k_weights);
     }
-    if (!entry_ok) {
-        score += 32;
-    }
+#else
+    score = kira_pe_lsm_dot32_scalar(feat, k_weights);
+#endif
 
     if (score > 127) {
         score = 127;
@@ -1848,21 +1931,36 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
             return KIRA_PE_ERR_SECTIONS;
         }
 
-        /* Reject overlapping virtual section spans (and page-aligned overlaps when page_size <= 4096) */
-        uint32_t check_sz = (page_size <= 4096U) ? aligned_sz : ((span == 0U) ? 1U : span);
-        uint32_t s_end = s->virtual_address + check_sz;
+        /* Reject overlapping virtual section spans aligned to plan->page_size */
+        uint32_t page_mask    = plan->page_size - 1U;
+        uint32_t s_page_start = s->virtual_address & ~page_mask;
+        uint32_t s_delta      = s->virtual_address - s_page_start;
+        uint32_t s_raw_span   = (span == 0U) ? 1U : span;
+        if (s_raw_span > UINT32_MAX - s_delta) {
+            memset(plan, 0, sizeof(*plan));
+            return KIRA_PE_ERR_SECTIONS;
+        }
+        uint32_t s_page_len = align_up_u32(s_delta + s_raw_span, plan->page_size);
+        if (s_page_len == 0U || s_page_start > UINT32_MAX - s_page_len) {
+            memset(plan, 0, sizeof(*plan));
+            return KIRA_PE_ERR_SECTIONS;
+        }
+        uint32_t s_page_end = s_page_start + s_page_len;
         for (size_t j = 0U; j < plan->region_count; j++) {
             const kira_pe_map_region_t *prev = &plan->regions[j];
-            uint32_t prev_sz = (page_size <= 4096U)
-                                   ? prev->virt_size
-                                   : ((info->sections[j].virtual_size > info->sections[j].raw_size)
-                                          ? info->sections[j].virtual_size
-                                          : info->sections[j].raw_size);
-            if (prev_sz == 0U) {
-                prev_sz = 1U;
+            uint32_t p_page_start = prev->rva_start & ~page_mask;
+            uint32_t p_delta      = prev->rva_start - p_page_start;
+            if (prev->virt_size > UINT32_MAX - p_delta) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_PE_ERR_SECTIONS;
             }
-            uint32_t p_end = prev->rva_start + prev_sz;
-            if (s->virtual_address < p_end && prev->rva_start < s_end) {
+            uint32_t p_page_len = align_up_u32(p_delta + prev->virt_size, plan->page_size);
+            if (p_page_len == 0U || p_page_start > UINT32_MAX - p_page_len) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_PE_ERR_SECTIONS;
+            }
+            uint32_t p_page_end = p_page_start + p_page_len;
+            if (s_page_start < p_page_end && p_page_start < s_page_end) {
                 memset(plan, 0, sizeof(*plan));
                 return KIRA_PE_ERR_SECTIONS;
             }
@@ -2017,6 +2115,191 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
     }
 
     return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_proof_wr_u16 / wr_u32 / wr_u64
+ *   requires:   dst != NULL with sufficient capacity.
+ *   ensures:    writes canonical little-endian integers for replayable hashing.
+ *   terminates: constant time.
+ *   effects:    mutates dst[0..N-1].
+ */
+static void kira_pe_proof_wr_u16(uint8_t *dst, uint16_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void kira_pe_proof_wr_u32(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFU);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+static void kira_pe_proof_wr_u64(uint8_t *dst, uint64_t v) {
+    kira_pe_proof_wr_u32(dst, (uint32_t)(v & 0xFFFFFFFFULL));
+    kira_pe_proof_wr_u32(dst + 4, (uint32_t)(v >> 32));
+}
+
+/*
+ * Contract: kira_pe_proof_compute_chain
+ *   requires:   proof != NULL.
+ *   ensures:    computes deterministic 64-bit chain digest over all canonical
+ *               fields of *proof excluding proof_chain_digest.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_proof_compute_chain(const kira_pe_proof_t *proof) {
+    uint8_t ser[60];
+    memset(ser, 0, sizeof(ser));
+    kira_pe_proof_wr_u32(ser + 0U, proof->magic);
+    kira_pe_proof_wr_u16(ser + 4U, proof->version);
+    kira_pe_proof_wr_u16(ser + 6U, proof->machine);
+    kira_pe_proof_wr_u32(ser + 8U, proof->format);
+    kira_pe_proof_wr_u32(ser + 12U, proof->image_size);
+    kira_pe_proof_wr_u32(ser + 16U, proof->page_size);
+    kira_pe_proof_wr_u32(ser + 20U, proof->section_count);
+    kira_pe_proof_wr_u32(ser + 24U, proof->region_count);
+    kira_pe_proof_wr_u32(ser + 28U, proof->sealed_region_count);
+    kira_pe_proof_wr_u32(ser + 32U, proof->guard_flags);
+    ser[36U] = (uint8_t)proof->anomaly_score_i8;
+    ser[37U] = proof->wx_enforced;
+    ser[38U] = proof->mseal_eligible;
+    ser[39U] = proof->mseal_applied;
+    ser[40U] = proof->hugepage_advised;
+    ser[41U] = proof->iat_isolated;
+    ser[42U] = 0U;
+    ser[43U] = 0U;
+    kira_pe_proof_wr_u64(ser + 44U, proof->image_digest);
+    kira_pe_proof_wr_u64(ser + 52U, proof->plan_digest);
+    return kira_pe_hash_bytes_fast(ser, sizeof(ser));
+}
+
+/*
+ * Contract: kira_pe_emit_proof
+ *   requires:   info != NULL && plan != NULL && out_proof != NULL
+ *               (image_bytes != NULL when image_len > 0).
+ *   ensures:    zero-initializes *out_proof, validates info & plan invariants,
+ *               records deterministic image/plan/chain digests and security
+ *               posture, and returns KIRA_PE_OK or negative KIRA_PE_ERR_*.
+ *   terminates: bounded by image_len and plan->region_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    mutates *out_proof only; zero heap allocation, zero syscalls.
+ */
+int kira_pe_emit_proof(const kira_pe_info_t *info,
+                       const kira_pe_map_plan_t *plan,
+                       const uint8_t *image_bytes,
+                       size_t image_len,
+                       kira_pe_proof_t *out_proof) {
+    if (info == NULL || plan == NULL || out_proof == NULL ||
+        (image_len > 0U && image_bytes == NULL)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+
+    if (!pe_truss_info_valid(info) || !pe_truss_plan_valid(plan)) {
+        return KIRA_PE_ERR_SECTIONS;
+    }
+
+    int8_t score = kira_pe_truss_anomaly_score_i8(info);
+    if (score >= 64) {
+        return KIRA_PE_ERR_WX_VIOLATION;
+    }
+
+    uint64_t img_digest = 0ULL;
+    if (image_len > 0U) {
+        img_digest = kira_pe_hash_bytes_fast(image_bytes, image_len);
+    } else {
+        uint8_t hdr_meta[24];
+        kira_pe_proof_wr_u16(hdr_meta + 0U, info->machine);
+        kira_pe_proof_wr_u16(hdr_meta + 2U, (uint16_t)info->format);
+        kira_pe_proof_wr_u32(hdr_meta + 4U, info->size_of_image);
+        kira_pe_proof_wr_u32(hdr_meta + 8U, info->size_of_headers);
+        kira_pe_proof_wr_u32(hdr_meta + 12U, info->entry_rva);
+        kira_pe_proof_wr_u32(hdr_meta + 16U, info->guard_flags);
+        kira_pe_proof_wr_u32(hdr_meta + 20U, (uint32_t)info->section_count);
+        img_digest = kira_pe_hash_bytes_fast(hdr_meta, sizeof(hdr_meta));
+    }
+
+    uint64_t p_digest = 0xCBF29CE484222325ULL;
+    uint8_t plan_hdr[28];
+    kira_pe_proof_wr_u64(plan_hdr + 0U, plan->image_base);
+    kira_pe_proof_wr_u32(plan_hdr + 8U, plan->image_size);
+    kira_pe_proof_wr_u32(plan_hdr + 12U, plan->page_size);
+    kira_pe_proof_wr_u32(plan_hdr + 16U, plan->entry_rva);
+    kira_pe_proof_wr_u32(plan_hdr + 20U, plan->region_count);
+    kira_pe_proof_wr_u32(plan_hdr + 24U, plan->guard_flags);
+    p_digest ^= kira_pe_hash_bytes_fast(plan_hdr, sizeof(plan_hdr));
+
+    for (uint32_t i = 0U; i < plan->region_count; i++) {
+        const kira_pe_map_region_t *r = &plan->regions[i];
+        uint8_t reg_ser[28];
+        kira_pe_proof_wr_u32(reg_ser + 0U, r->rva_start);
+        kira_pe_proof_wr_u32(reg_ser + 4U, r->file_off);
+        kira_pe_proof_wr_u32(reg_ser + 8U, r->virt_size);
+        kira_pe_proof_wr_u32(reg_ser + 12U, r->raw_size);
+        kira_pe_proof_wr_u32(reg_ser + 16U, r->init_prot);
+        kira_pe_proof_wr_u32(reg_ser + 20U, r->final_prot);
+        kira_pe_proof_wr_u32(reg_ser + 24U, r->flags);
+        p_digest ^= kira_pe_hash_bytes_fast(reg_ser, sizeof(reg_ser));
+        p_digest *= 0x100000001B3ULL;
+    }
+
+    out_proof->magic               = KIRA_PE_PROOF_MAGIC;
+    out_proof->version             = KIRA_PE_PROOF_VERSION;
+    out_proof->machine             = info->machine;
+    out_proof->format              = (uint32_t)info->format;
+    out_proof->image_size          = plan->image_size;
+    out_proof->page_size           = plan->page_size;
+    out_proof->section_count       = (uint32_t)info->section_count;
+    out_proof->region_count        = plan->region_count;
+    out_proof->sealed_region_count = plan->sealed_region_count;
+    out_proof->guard_flags         = plan->guard_flags;
+    out_proof->anomaly_score_i8    = score;
+    out_proof->wx_enforced         = plan->wx_enforced ? 1U : 0U;
+    out_proof->mseal_eligible      = plan->mseal_eligible ? 1U : 0U;
+    out_proof->mseal_applied       = plan->mseal_applied ? 1U : 0U;
+    out_proof->hugepage_advised    = plan->hugepage_advised ? 1U : 0U;
+    out_proof->iat_isolated        = info->iat_isolated ? 1U : 0U;
+    out_proof->image_digest        = img_digest;
+    out_proof->plan_digest         = p_digest;
+    out_proof->proof_chain_digest  = kira_pe_proof_compute_chain(out_proof);
+
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_verify_proof
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff proof != NULL, magic/version match, strict W^X
+ *               and anomaly_score_i8 < 64 hold, and proof_chain_digest matches
+ *               the recomputed canonical digest.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+bool kira_pe_verify_proof(const kira_pe_proof_t *proof) {
+    if (proof == NULL) {
+        return false;
+    }
+    if (proof->magic != KIRA_PE_PROOF_MAGIC ||
+        proof->version != KIRA_PE_PROOF_VERSION) {
+        return false;
+    }
+    if (proof->wx_enforced != 1U ||
+        proof->anomaly_score_i8 < 0 ||
+        proof->anomaly_score_i8 >= 64) {
+        return false;
+    }
+    if (!kira_huge_truss_is_pow2((size_t)proof->page_size) ||
+        proof->page_size < 4096U ||
+        proof->image_size == 0U ||
+        proof->region_count > KIRA_PE_MAX_SECTIONS ||
+        proof->sealed_region_count > proof->region_count) {
+        return false;
+    }
+    if (proof->reserved[0] != 0U || proof->reserved[1] != 0U) {
+        return false;
+    }
+    return proof->proof_chain_digest == kira_pe_proof_compute_chain(proof);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2781,16 +3064,27 @@ int kira_pe_selftest_layer3(void) {
         return -7;
     }
 
-    /* 2 MiB HugePage alignment check in kira_pe_build_map_plan */
-    if (kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &plan) != KIRA_PE_OK ||
-        plan.page_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
-        plan.region_count != 2U ||
-        plan.regions[0].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
-        plan.regions[1].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE) {
+    /* Emit & verify deterministic replayable proof/contract record */
+    kira_pe_proof_t proof;
+    if (kira_pe_emit_proof(&info, &plan, pe, sizeof(pe), &proof) != KIRA_PE_OK ||
+        !kira_pe_verify_proof(&proof)) {
+        return -7;
+    }
+    kira_pe_proof_t tampered = proof;
+    tampered.anomaly_score_i8 ^= 1;
+    if (kira_pe_verify_proof(&tampered)) {
+        return -7;
+    }
+
+    /* >4 KiB page-size overlap check: 4 KiB-spaced sections (0x1000, 0x2000) must
+     * be rejected under 16 KiB and 2 MiB page sizes, while non-overlapping
+     * 16 KiB- and 2 MiB-aligned sections must succeed. */
+    if (kira_pe_build_map_plan(&info, 16384U, &plan) != KIRA_PE_ERR_SECTIONS ||
+        kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &plan) != KIRA_PE_ERR_SECTIONS) {
         return -8;
     }
 
-    /* 0-float INT8 anomaly guard & fast hash checks */
+    /* 0-float INT8 anomaly guard & fast hash checks (before mutating info) */
     if (kira_pe_truss_anomaly_score_i8(NULL) != 127) {
         return -9;
     }
@@ -2799,6 +3093,31 @@ int kira_pe_selftest_layer3(void) {
     }
     if (kira_pe_hash_bytes_fast(pe, sizeof(pe)) == 0ULL) {
         return -11;
+    }
+
+    /* Non-overlapping 16 KiB and 2 MiB alignment checks in kira_pe_build_map_plan */
+    info.sections[0].virtual_address = 0x4000U;
+    info.sections[1].virtual_address = 0x8000U;
+    info.entry_rva                   = 0x4000U;
+    info.size_of_image               = 0xC000U;
+    info.iat_rva                     = 0x8180U;
+    if (kira_pe_build_map_plan(&info, 16384U, &plan) != KIRA_PE_OK ||
+        plan.page_size != 16384U || plan.region_count != 2U ||
+        plan.regions[0].virt_size != 16384U || plan.regions[1].virt_size != 16384U) {
+        return -8;
+    }
+
+    info.sections[0].virtual_address = (uint32_t)KIRA_HUGEPAGE_SIZE;
+    info.sections[1].virtual_address = (uint32_t)(2U * KIRA_HUGEPAGE_SIZE);
+    info.entry_rva                   = (uint32_t)KIRA_HUGEPAGE_SIZE;
+    info.size_of_image               = (uint32_t)(3U * KIRA_HUGEPAGE_SIZE);
+    info.iat_rva                     = (uint32_t)(2U * KIRA_HUGEPAGE_SIZE + 0x180U);
+    if (kira_pe_build_map_plan(&info, (uint32_t)KIRA_HUGEPAGE_SIZE, &plan) != KIRA_PE_OK ||
+        plan.page_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        plan.region_count != 2U ||
+        plan.regions[0].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE ||
+        plan.regions[1].virt_size != (uint32_t)KIRA_HUGEPAGE_SIZE) {
+        return -8;
     }
 
     /* Negative W^X test: RWE section must be rejected by build_map_plan and scored >= 64 */

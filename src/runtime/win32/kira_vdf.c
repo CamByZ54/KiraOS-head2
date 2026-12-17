@@ -4,6 +4,7 @@
  */
 
 #include "kira_vdf.h"
+#include "kira_hugepage.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -19,6 +20,107 @@ typedef struct {
     size_t      pos;
     size_t      node_count;
 } kira_vdf_lexer_t;
+
+typedef struct vdf_arena_slab {
+    kira_huge_buf_t        buf;
+    size_t                 cap;
+    size_t                 used;
+    struct vdf_arena_slab *next;
+} vdf_arena_slab_t;
+
+typedef struct {
+    vdf_arena_slab_t *head;
+} vdf_arena_t;
+
+/*
+ * Contract: vdf_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    initializes *arena to empty (no slabs allocated yet).
+ *   terminates: O(1).
+ *   effects:    mutates *arena.
+ */
+static void vdf_arena_init(vdf_arena_t *arena) {
+    if (arena) {
+        arena->head = NULL;
+    }
+}
+
+/*
+ * Contract: vdf_arena_free
+ *   requires:   arena != NULL.
+ *   ensures:    unmaps/frees all 2 MiB HugePage slabs in *arena and resets head to NULL.
+ *   terminates: bounded by slab count.
+ *   effects:    releases HugePage/heap memory and mutates *arena.
+ */
+static void vdf_arena_free(vdf_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    vdf_arena_slab_t *cur = arena->head;
+    while (cur) {
+        vdf_arena_slab_t *next = cur->next;
+        kira_huge_buf_t hbuf = cur->buf;
+        kira_huge_free(&hbuf);
+        cur = next;
+    }
+    arena->head = NULL;
+}
+
+/*
+ * Contract: vdf_arena_alloc
+ *   requires:   arena != NULL && size > 0 && align is a power of two.
+ *   ensures:    returns align-aligned zeroed pointer from a >= 2 MiB HugePage-aligned
+ *               slab (no 4 MiB cap), or NULL on OOM/overflow.
+ *   terminates: O(1) amortized.
+ *   effects:    mutates *arena (may allocate a new >= 2 MiB HugePage slab).
+ */
+static void *vdf_arena_alloc(vdf_arena_t *arena, size_t size, size_t align) {
+    if (!arena || size == 0U || !kira_huge_truss_is_pow2(align)) {
+        return NULL;
+    }
+    vdf_arena_slab_t *slab = arena->head;
+    if (slab) {
+        size_t aligned_off = kira_huge_align_up(slab->used, align);
+        if (aligned_off >= slab->used &&
+            aligned_off <= slab->cap &&
+            size <= slab->cap - aligned_off) {
+            void *ptr = (uint8_t *)slab->buf.ptr + aligned_off;
+            memset(ptr, 0, size);
+            slab->used = aligned_off + size;
+            return ptr;
+        }
+    }
+
+    size_t hdr_size = kira_huge_align_up(sizeof(vdf_arena_slab_t), align);
+    if (hdr_size == 0U || size > SIZE_MAX - hdr_size) {
+        return NULL;
+    }
+    size_t min_bytes = hdr_size + size;
+    size_t slab_bytes = (min_bytes <= KIRA_HUGEPAGE_SIZE)
+                            ? KIRA_HUGEPAGE_SIZE
+                            : kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (slab_bytes == 0U) {
+        return NULL;
+    }
+
+    kira_huge_buf_t hbuf;
+    if (!kira_huge_alloc_tier(slab_bytes, KIRA_HUGE_TIER_2M, false, &hbuf) ||
+        !kira_huge_truss_buf_valid(&hbuf, slab_bytes)) {
+        kira_huge_free(&hbuf);
+        return NULL;
+    }
+
+    vdf_arena_slab_t *new_slab = (vdf_arena_slab_t *)hbuf.ptr;
+    new_slab->buf = hbuf;
+    new_slab->cap = (hbuf.mapped_len > 0U) ? hbuf.mapped_len : slab_bytes;
+    new_slab->used = hdr_size + size;
+    new_slab->next = arena->head;
+    arena->head = new_slab;
+
+    void *ptr = (uint8_t *)hbuf.ptr + hdr_size;
+    memset(ptr, 0, size);
+    return ptr;
+}
 
 typedef enum {
     TOK_EOF = 0,
@@ -98,6 +200,51 @@ static char *vdf_strndup(const char *src, size_t n) {
         return NULL;
     }
     char *copy = (char *)malloc(n + 1U);
+    if (!copy) {
+        return NULL;
+    }
+    if (n > 0U) {
+        memcpy(copy, src, n);
+    }
+    copy[n] = '\0';
+    return copy;
+}
+
+/*
+ * Contract: vdf_fnv1a_ci
+ *   requires:   s != NULL.
+ *   ensures:    returns 64-bit FNV-1a hash of s with ASCII uppercase folded to lowercase.
+ *   terminates: bounded by strlen(s).
+ *   effects:    none (pure).
+ */
+static uint64_t vdf_fnv1a_ci(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!s) {
+        return h;
+    }
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        h ^= (uint64_t)ascii_lower(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: vdf_arena_strndup
+ *   requires:   n < SIZE_MAX; src != NULL when n > 0.
+ *   ensures:    returns NUL-terminated copy of src[0..n) from arena if non-NULL,
+ *               else from malloc, or NULL on OOM.
+ *   terminates: O(n).
+ *   effects:    allocates n + 1 bytes in *arena or on heap.
+ */
+static char *vdf_arena_strndup(vdf_arena_t *arena, const char *src, size_t n) {
+    if (n == SIZE_MAX || (!src && n > 0U)) {
+        return NULL;
+    }
+    if (!arena) {
+        return vdf_strndup(src, n);
+    }
+    char *copy = (char *)vdf_arena_alloc(arena, n + 1U, 1U);
     if (!copy) {
         return NULL;
     }
@@ -239,21 +386,27 @@ static int copy_bounded(char *dst, size_t dst_size, const char *src) {
 /*
  * Contract: node_create
  *   requires:   key != NULL when key_len > 0.
- *   ensures:    allocates a zeroed kira_vdf_node_t with optional copied key, or NULL on OOM.
+ *   ensures:    allocates a zeroed kira_vdf_node_t (from arena if non-NULL, else heap)
+ *               with optional copied key, or NULL on OOM.
  *   terminates: O(key_len).
- *   effects:    allocates node and key on heap.
+ *   effects:    allocates node and key in *arena or on heap.
  */
-static kira_vdf_node_t *node_create(const char *key, size_t key_len,
-                                    kira_vdf_node_type_t type) {
-    kira_vdf_node_t *node = (kira_vdf_node_t *)calloc(1U, sizeof(kira_vdf_node_t));
+static kira_vdf_node_t *node_create(vdf_arena_t *arena, const char *key,
+                                    size_t key_len, kira_vdf_node_type_t type) {
+    kira_vdf_node_t *node = arena
+        ? (kira_vdf_node_t *)vdf_arena_alloc(arena, sizeof(kira_vdf_node_t),
+                                             _Alignof(kira_vdf_node_t))
+        : (kira_vdf_node_t *)calloc(1U, sizeof(kira_vdf_node_t));
     if (!node) {
         return NULL;
     }
     node->type = type;
     if (key) {
-        node->key = vdf_strndup(key, key_len);
+        node->key = vdf_arena_strndup(arena, key, key_len);
         if (!node->key) {
-            free(node);
+            if (!arena) {
+                free(node);
+            }
             return NULL;
         }
     }
@@ -261,31 +414,95 @@ static kira_vdf_node_t *node_create(const char *key, size_t key_len,
 }
 
 /*
+ * Contract: node_ht_insert
+ *   requires:   ht != NULL && ht_cap is power of two >= 32 && child != NULL.
+ *   ensures:    inserts child into open-addressed hash table ht[0..ht_cap) if
+ *               child->key is non-NULL and not already present case-insensitively
+ *               (preserving first-occurrence semantics).
+ *   terminates: bounded by ht_cap probes (load factor <= 0.5).
+ *   effects:    mutates ht.
+ */
+static void node_ht_insert(kira_vdf_node_t **ht, size_t ht_cap,
+                           kira_vdf_node_t *child) {
+    if (!ht || ht_cap == 0U || !child || !child->key) {
+        return;
+    }
+    size_t mask = ht_cap - 1U;
+    size_t idx = (size_t)(vdf_fnv1a_ci(child->key) & (uint64_t)mask);
+    for (size_t step = 0U; step < ht_cap; step++) {
+        kira_vdf_node_t *slot = ht[idx];
+        if (!slot) {
+            ht[idx] = child;
+            return;
+        }
+        if (slot->key && ascii_strcasecmp(slot->key, child->key) == 0) {
+            return;
+        }
+        idx = (idx + 1U) & mask;
+    }
+}
+
+/*
  * Contract: node_add_child
  *   requires:   parent != NULL (OBJECT), child != NULL.
- *   ensures:    appends child to parent->children, growing capacity without overflow.
+ *   ensures:    appends child to parent->children, growing capacity without overflow
+ *               and maintaining trailing open-addressed hash index when child_cap >= 16.
  *   terminates: amortized O(1).
- *   effects:    reallocates parent->children and mutates *parent.
+ *   effects:    allocates/reallocates parent->children and mutates *parent.
  */
-static int node_add_child(kira_vdf_node_t *parent, kira_vdf_node_t *child) {
+static int node_add_child(vdf_arena_t *arena, kira_vdf_node_t *parent,
+                          kira_vdf_node_t *child) {
     if (!parent || parent->type != KIRA_VDF_NODE_OBJECT || !child) {
         return KIRA_VDF_ERR_ARGS;
     }
     if (parent->child_count == parent->child_cap) {
         size_t new_cap = (parent->child_cap == 0U) ? 8U : (parent->child_cap * 2U);
-        if (new_cap < parent->child_cap ||
-            new_cap > SIZE_MAX / sizeof(kira_vdf_node_t *)) {
+        if (new_cap < parent->child_cap) {
             return KIRA_VDF_ERR_NOMEM;
         }
-        kira_vdf_node_t **grown = (kira_vdf_node_t **)realloc(
-            parent->children, new_cap * sizeof(kira_vdf_node_t *));
-        if (!grown) {
+        size_t total_ptrs = (new_cap >= 16U) ? (new_cap * 3U) : new_cap;
+        if (total_ptrs < new_cap ||
+            total_ptrs > SIZE_MAX / sizeof(kira_vdf_node_t *)) {
             return KIRA_VDF_ERR_NOMEM;
+        }
+        kira_vdf_node_t **grown = NULL;
+        if (arena) {
+            grown = (kira_vdf_node_t **)vdf_arena_alloc(
+                arena, total_ptrs * sizeof(kira_vdf_node_t *),
+                _Alignof(kira_vdf_node_t *));
+            if (!grown) {
+                return KIRA_VDF_ERR_NOMEM;
+            }
+            if (parent->children && parent->child_count > 0U) {
+                memcpy(grown, parent->children,
+                       parent->child_count * sizeof(kira_vdf_node_t *));
+            }
+        } else {
+            grown = (kira_vdf_node_t **)realloc(
+                parent->children, total_ptrs * sizeof(kira_vdf_node_t *));
+            if (!grown) {
+                return KIRA_VDF_ERR_NOMEM;
+            }
         }
         parent->children = grown;
         parent->child_cap = new_cap;
+
+        if (new_cap >= 16U) {
+            size_t ht_cap = new_cap * 2U;
+            kira_vdf_node_t **ht = parent->children + new_cap;
+            if (!arena) {
+                memset(ht, 0, ht_cap * sizeof(kira_vdf_node_t *));
+            }
+            for (size_t i = 0U; i < parent->child_count; i++) {
+                node_ht_insert(ht, ht_cap, parent->children[i]);
+            }
+        }
     }
     parent->children[parent->child_count++] = child;
+    if (parent->child_cap >= 16U) {
+        node_ht_insert(parent->children + parent->child_cap,
+                       parent->child_cap * 2U, child);
+    }
     return KIRA_VDF_OK;
 }
 
@@ -504,11 +721,12 @@ static int lexer_next(kira_vdf_lexer_t *lex, kira_vdf_tok_type_t *out_type,
  *   ensures:    parses KeyValues entries into parent, enforcing depth <= KIRA_VDF_MAX_DEPTH and
  *               node_count <= KIRA_VDF_MAX_NODES.
  *   terminates: bounded by lex->len - lex->pos and depth <= KIRA_VDF_MAX_DEPTH.
- *   effects:    mutates *lex, *parent, and tok_buf; allocates child nodes.
+ *   effects:    mutates *lex, *parent, and tok_buf; allocates child nodes in *arena or on heap.
  */
-static int parse_object_body(kira_vdf_lexer_t *lex, kira_vdf_node_t *parent,
-                             unsigned int depth, int expect_rbrace,
-                             char *tok_buf, size_t tok_buf_cap) {
+static int parse_object_body(kira_vdf_lexer_t *lex, vdf_arena_t *arena,
+                             kira_vdf_node_t *parent, unsigned int depth,
+                             int expect_rbrace, char *tok_buf,
+                             size_t tok_buf_cap) {
     if (depth > KIRA_VDF_MAX_DEPTH) {
         return KIRA_VDF_ERR_DEPTH;
     }
@@ -532,7 +750,7 @@ static int parse_object_body(kira_vdf_lexer_t *lex, kira_vdf_node_t *parent,
             return KIRA_VDF_ERR_SYNTAX;
         }
 
-        char *key_copy = vdf_strndup(tok_buf, key_len);
+        char *key_copy = vdf_arena_strndup(arena, tok_buf, key_len);
         if (!key_copy) {
             return KIRA_VDF_ERR_NOMEM;
         }
@@ -541,75 +759,96 @@ static int parse_object_body(kira_vdf_lexer_t *lex, kira_vdf_node_t *parent,
         size_t val_len = 0U;
         rc = lexer_next(lex, &val_tok, tok_buf, tok_buf_cap, &val_len);
         if (rc != KIRA_VDF_OK) {
-            free(key_copy);
+            if (!arena) {
+                free(key_copy);
+            }
             return rc;
         }
 
         if (val_tok == TOK_STRING) {
             if (lex->node_count >= KIRA_VDF_MAX_NODES) {
-                free(key_copy);
+                if (!arena) {
+                    free(key_copy);
+                }
                 return KIRA_VDF_ERR_LIMIT;
             }
-            kira_vdf_node_t *leaf = node_create(NULL, 0U, KIRA_VDF_NODE_STRING);
+            kira_vdf_node_t *leaf = node_create(arena, NULL, 0U, KIRA_VDF_NODE_STRING);
             if (!leaf) {
-                free(key_copy);
+                if (!arena) {
+                    free(key_copy);
+                }
                 return KIRA_VDF_ERR_NOMEM;
             }
             leaf->key = key_copy;
-            leaf->value = vdf_strndup(tok_buf, val_len);
+            leaf->value = vdf_arena_strndup(arena, tok_buf, val_len);
             if (!leaf->value) {
-                kira_vdf_free(leaf);
+                if (!arena) {
+                    kira_vdf_free(leaf);
+                }
                 return KIRA_VDF_ERR_NOMEM;
             }
-            rc = node_add_child(parent, leaf);
+            rc = node_add_child(arena, parent, leaf);
             if (rc != KIRA_VDF_OK) {
-                kira_vdf_free(leaf);
+                if (!arena) {
+                    kira_vdf_free(leaf);
+                }
                 return rc;
             }
             lex->node_count++;
         } else if (val_tok == TOK_LBRACE) {
             /* Enforce nesting depth cap strictly before allocating or recursing */
             if (depth >= KIRA_VDF_MAX_DEPTH) {
-                free(key_copy);
+                if (!arena) {
+                    free(key_copy);
+                }
                 return KIRA_VDF_ERR_DEPTH;
             }
             if (lex->node_count >= KIRA_VDF_MAX_NODES) {
-                free(key_copy);
+                if (!arena) {
+                    free(key_copy);
+                }
                 return KIRA_VDF_ERR_LIMIT;
             }
-            kira_vdf_node_t *sub = node_create(NULL, 0U, KIRA_VDF_NODE_OBJECT);
+            kira_vdf_node_t *sub = node_create(arena, NULL, 0U, KIRA_VDF_NODE_OBJECT);
             if (!sub) {
-                free(key_copy);
+                if (!arena) {
+                    free(key_copy);
+                }
                 return KIRA_VDF_ERR_NOMEM;
             }
             sub->key = key_copy;
-            rc = node_add_child(parent, sub);
+            rc = node_add_child(arena, parent, sub);
             if (rc != KIRA_VDF_OK) {
-                kira_vdf_free(sub);
+                if (!arena) {
+                    kira_vdf_free(sub);
+                }
                 return rc;
             }
             lex->node_count++;
-            rc = parse_object_body(lex, sub, depth + 1U, 1, tok_buf, tok_buf_cap);
+            rc = parse_object_body(lex, arena, sub, depth + 1U, 1, tok_buf, tok_buf_cap);
             if (rc != KIRA_VDF_OK) {
                 return rc;
             }
         } else {
             /* EOF or '}' where a value or '{' was expected */
-            free(key_copy);
+            if (!arena) {
+                free(key_copy);
+            }
             return KIRA_VDF_ERR_SYNTAX;
         }
     }
 }
 
 /*
- * Contract: kira_vdf_parse
+ * Contract: vdf_parse_internal
  *   requires:   out_root != NULL; data != NULL when len > 0.
- *   ensures:    parses KeyValues buffer within KIRA_VDF_MAX_DEPTH, KIRA_VDF_MAX_TOKEN,
- *               and KIRA_VDF_MAX_NODES; sets *out_root on success or NULL on error.
+ *   ensures:    parses KeyValues buffer into *out_root using arena if non-NULL or
+ *               individual heap allocations otherwise; enforces depth, token, and node limits.
  *   terminates: bounded by input length len and recursion depth <= KIRA_VDF_MAX_DEPTH.
- *   effects:    allocates DOM tree in *out_root (caller frees via kira_vdf_free).
+ *   effects:    allocates DOM tree in *arena or on heap; sets *out_root.
  */
-int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
+static int vdf_parse_internal(const char *data, size_t len, vdf_arena_t *arena,
+                              kira_vdf_node_t **out_root) {
     if (!out_root || (!data && len > 0U)) {
         return KIRA_VDF_ERR_ARGS;
     }
@@ -629,22 +868,26 @@ int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
         lex.pos = 3U;
     }
 
-    kira_vdf_node_t *root = node_create("", 0U, KIRA_VDF_NODE_OBJECT);
+    kira_vdf_node_t *root = node_create(arena, "", 0U, KIRA_VDF_NODE_OBJECT);
     if (!root) {
         return KIRA_VDF_ERR_NOMEM;
     }
 
     char *tok_buf = (char *)malloc(KIRA_VDF_MAX_TOKEN);
     if (!tok_buf) {
-        kira_vdf_free(root);
+        if (!arena) {
+            kira_vdf_free(root);
+        }
         return KIRA_VDF_ERR_NOMEM;
     }
 
-    int rc = parse_object_body(&lex, root, 0U, 0, tok_buf, KIRA_VDF_MAX_TOKEN);
+    int rc = parse_object_body(&lex, arena, root, 0U, 0, tok_buf, KIRA_VDF_MAX_TOKEN);
     free(tok_buf);
 
     if (rc != KIRA_VDF_OK) {
-        kira_vdf_free(root);
+        if (!arena) {
+            kira_vdf_free(root);
+        }
         return rc;
     }
 
@@ -653,14 +896,45 @@ int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
 }
 
 /*
+ * Contract: kira_vdf_parse
+ *   requires:   out_root != NULL; data != NULL when len > 0.
+ *   ensures:    parses KeyValues buffer within KIRA_VDF_MAX_DEPTH, KIRA_VDF_MAX_TOKEN,
+ *               and KIRA_VDF_MAX_NODES; sets *out_root on success or NULL on error.
+ *   terminates: bounded by input length len and recursion depth <= KIRA_VDF_MAX_DEPTH.
+ *   effects:    allocates DOM tree in *out_root (caller frees via kira_vdf_free).
+ */
+int kira_vdf_parse(const char *data, size_t len, kira_vdf_node_t **out_root) {
+    return vdf_parse_internal(data, len, NULL, out_root);
+}
+
+/*
  * Contract: kira_vdf_find
  *   requires:   none (NULL-safe).
- *   ensures:    returns direct child node matching key case-insensitively, or NULL.
- *   terminates: bounded by obj->child_count.
+ *   ensures:    returns first direct child node matching key case-insensitively, or NULL;
+ *               uses O(1) hash probe when child_count > 8 and trailing hash table is active.
+ *   terminates: O(1) expected when indexed; bounded by obj->child_count otherwise.
  *   effects:    none (pure).
  */
 const kira_vdf_node_t *kira_vdf_find(const kira_vdf_node_t *obj, const char *key) {
     if (!obj || obj->type != KIRA_VDF_NODE_OBJECT || !key) {
+        return NULL;
+    }
+    if (obj->child_count > 8U && obj->child_cap >= 16U &&
+        kira_huge_truss_is_pow2(obj->child_cap) && obj->children) {
+        size_t ht_cap = obj->child_cap * 2U;
+        size_t mask = ht_cap - 1U;
+        kira_vdf_node_t *const *ht = obj->children + obj->child_cap;
+        size_t idx = (size_t)(vdf_fnv1a_ci(key) & (uint64_t)mask);
+        for (size_t step = 0U; step < ht_cap; step++) {
+            const kira_vdf_node_t *cand = ht[idx];
+            if (!cand) {
+                return NULL;
+            }
+            if (cand->key && ascii_strcasecmp(cand->key, key) == 0) {
+                return cand;
+            }
+            idx = (idx + 1U) & mask;
+        }
         return NULL;
     }
     for (size_t i = 0U; i < obj->child_count; i++) {
@@ -738,22 +1012,26 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
     }
     memset(out_app, 0, sizeof(*out_app));
 
+    vdf_arena_t arena;
+    vdf_arena_init(&arena);
+
     kira_vdf_node_t *root = NULL;
-    int rc = kira_vdf_parse(data, len, &root);
+    int rc = vdf_parse_internal(data, len, &arena, &root);
     if (rc != KIRA_VDF_OK) {
+        vdf_arena_free(&arena);
         return rc;
     }
 
     const kira_vdf_node_t *appstate = kira_vdf_find(root, "AppState");
     if (!appstate || appstate->type != KIRA_VDF_NODE_OBJECT) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return KIRA_VDF_ERR_NOT_FOUND;
     }
 
     /* Required: appid */
     rc = kira_vdf_get_u32(appstate, "appid", &out_app->appid);
     if (rc != KIRA_VDF_OK) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return rc;
     }
 
@@ -762,7 +1040,7 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
     if (name) {
         rc = copy_bounded(out_app->name, sizeof(out_app->name), name);
         if (rc != KIRA_VDF_OK) {
-            kira_vdf_free(root);
+            vdf_arena_free(&arena);
             return rc;
         }
     }
@@ -770,12 +1048,12 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
     const char *installdir = kira_vdf_get_string(appstate, "installdir");
     if (installdir) {
         if (installdir[0] != '\0' && !vdf_is_safe_rel_subpath(installdir)) {
-            kira_vdf_free(root);
+            vdf_arena_free(&arena);
             return KIRA_VDF_ERR_FORMAT;
         }
         rc = copy_bounded(out_app->installdir, sizeof(out_app->installdir), installdir);
         if (rc != KIRA_VDF_OK) {
-            kira_vdf_free(root);
+            vdf_arena_free(&arena);
             return rc;
         }
     }
@@ -783,29 +1061,29 @@ int kira_vdf_parse_appmanifest(const char *data, size_t len,
     /* Numeric fields: validate strictly if present */
     rc = kira_vdf_get_u64(appstate, "SizeOnDisk", &out_app->size_on_disk);
     if (rc != KIRA_VDF_OK && rc != KIRA_VDF_ERR_NOT_FOUND) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return rc;
     }
 
     rc = kira_vdf_get_u32(appstate, "StateFlags", &out_app->state_flags);
     if (rc != KIRA_VDF_OK && rc != KIRA_VDF_ERR_NOT_FOUND) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return rc;
     }
 
     rc = kira_vdf_get_u64(appstate, "LastUpdated", &out_app->last_updated);
     if (rc != KIRA_VDF_OK && rc != KIRA_VDF_ERR_NOT_FOUND) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return rc;
     }
 
     rc = kira_vdf_get_u32(appstate, "buildid", &out_app->buildid);
     if (rc != KIRA_VDF_OK && rc != KIRA_VDF_ERR_NOT_FOUND) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return rc;
     }
 
-    kira_vdf_free(root);
+    vdf_arena_free(&arena);
     return KIRA_VDF_OK;
 }
 
@@ -829,7 +1107,7 @@ int kira_vdf_app_is_installed(const kira_vdf_appmanifest_t *app) {
  *   ensures:    parses up to KIRA_VDF_MAX_LIBRARIES slots, rejects '..' traversal
  *               and control characters in library paths, and populates *out_libs.
  *   terminates: bounded by input length len and libraryfolders child count.
- *   effects:    writes *out_libs; temporary DOM freed before return.
+ *   effects:    writes *out_libs; temporary HugePage arena freed before return.
  */
 int kira_vdf_parse_libraryfolders(const char *data, size_t len,
                                   kira_vdf_library_list_t *out_libs) {
@@ -838,15 +1116,19 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
     }
     memset(out_libs, 0, sizeof(*out_libs));
 
+    vdf_arena_t arena;
+    vdf_arena_init(&arena);
+
     kira_vdf_node_t *root = NULL;
-    int rc = kira_vdf_parse(data, len, &root);
+    int rc = vdf_parse_internal(data, len, &arena, &root);
     if (rc != KIRA_VDF_OK) {
+        vdf_arena_free(&arena);
         return rc;
     }
 
     const kira_vdf_node_t *lf = kira_vdf_find(root, "libraryfolders");
     if (!lf || lf->type != KIRA_VDF_NODE_OBJECT) {
-        kira_vdf_free(root);
+        vdf_arena_free(&arena);
         return KIRA_VDF_ERR_NOT_FOUND;
     }
 
@@ -863,7 +1145,7 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
         }
 
         if (out_libs->count >= KIRA_VDF_MAX_LIBRARIES) {
-            kira_vdf_free(root);
+            vdf_arena_free(&arena);
             return KIRA_VDF_ERR_LIMIT;
         }
 
@@ -874,12 +1156,12 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
         if (entry->type == KIRA_VDF_NODE_OBJECT) {
             const char *path = kira_vdf_get_string(entry, "path");
             if (!path || !vdf_has_no_traversal(path)) {
-                kira_vdf_free(root);
+                vdf_arena_free(&arena);
                 return KIRA_VDF_ERR_FORMAT;
             }
             rc = copy_bounded(dst->path, sizeof(dst->path), path);
             if (rc != KIRA_VDF_OK) {
-                kira_vdf_free(root);
+                vdf_arena_free(&arena);
                 return rc;
             }
 
@@ -887,14 +1169,14 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
             if (label) {
                 rc = copy_bounded(dst->label, sizeof(dst->label), label);
                 if (rc != KIRA_VDF_OK) {
-                    kira_vdf_free(root);
+                    vdf_arena_free(&arena);
                     return rc;
                 }
             }
 
             rc = kira_vdf_get_u64(entry, "totalsize", &dst->total_size);
             if (rc != KIRA_VDF_OK && rc != KIRA_VDF_ERR_NOT_FOUND) {
-                kira_vdf_free(root);
+                vdf_arena_free(&arena);
                 return rc;
             }
 
@@ -907,12 +1189,12 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
         } else {
             /* Legacy Steam libraryfolders.vdf format: "1" "/path/to/library" */
             if (!entry->value || !vdf_has_no_traversal(entry->value)) {
-                kira_vdf_free(root);
+                vdf_arena_free(&arena);
                 return KIRA_VDF_ERR_FORMAT;
             }
             rc = copy_bounded(dst->path, sizeof(dst->path), entry->value);
             if (rc != KIRA_VDF_OK) {
-                kira_vdf_free(root);
+                vdf_arena_free(&arena);
                 return rc;
             }
         }
@@ -920,7 +1202,7 @@ int kira_vdf_parse_libraryfolders(const char *data, size_t len,
         out_libs->count++;
     }
 
-    kira_vdf_free(root);
+    vdf_arena_free(&arena);
     return KIRA_VDF_OK;
 }
 

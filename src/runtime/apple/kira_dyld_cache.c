@@ -1413,12 +1413,176 @@ void kira_dyld_free_index(kira_dyld_cache_index_t *index) {
     memset(index, 0, sizeof(*index));
 }
 
+#define KIRA_DYLD_IMG_HT_MAGIC   0x4B49524148543031ULL
+#define KIRA_DYLD_IMG_HT_EMPTY   UINT32_MAX
+#define KIRA_DYLD_MAP_IDX_MAGIC  0x4B4952414D493031ULL
+#define KIRA_TRUSS_APPLE_MAGIC   0x4B545241U
+#define KIRA_TRUSS_APPLE_VER     1U
+#define KIRA_TRUSS_DOM_CACHE     1U
+
+typedef struct {
+    uint64_t magic;
+    uint32_t count;
+    uint32_t mask;
+} kira_dyld_img_ht_hdr_t;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t count;
+    uint32_t reserved;
+} kira_dyld_map_idx_hdr_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t domain;
+    uint32_t item_count;
+    uint64_t flags_mask;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_truss_apple_proof_t;
+
+/*
+ * requires:   data != NULL when len > 0.
+ * ensures:    returns deterministic 64-bit FNV-1a hash of data[0..len-1].
+ * terminates: O(len).
+ * effects:    none (pure).
+ */
+static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+/*
+ * requires:   a < map_count, b < map_count, maps != NULL.
+ * ensures:    returns true iff mapping a precedes mapping b by key (address if by_addr, else file_offset).
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static bool map_idx_less(const kira_dyld_mapping_t *maps, uint32_t a, uint32_t b, bool by_addr) {
+    uint64_t ka = by_addr ? maps[a].address : maps[a].file_offset;
+    uint64_t kb = by_addr ? maps[b].address : maps[b].file_offset;
+    return (ka < kb) || (ka == kb && a < b);
+}
+
+/*
+ * requires:   idx != NULL, maps != NULL, root < n, n > 0.
+ * ensures:    restores max-heap property for mapping index array idx[0..n-1].
+ * terminates: O(log n).
+ * effects:    permutes idx[0..n-1].
+ */
+static void sift_down_map_idx(uint32_t *idx, const kira_dyld_mapping_t *maps,
+                              uint32_t root, uint32_t n, bool by_addr) {
+    while (root < n / 2u) {
+        uint32_t left = 2u * root + 1u;
+        uint32_t best = left;
+        uint32_t right = left + 1u;
+        if (right < n && map_idx_less(maps, idx[best], idx[right], by_addr)) {
+            best = right;
+        }
+        if (!map_idx_less(maps, idx[root], idx[best], by_addr)) {
+            break;
+        }
+        uint32_t tmp = idx[root];
+        idx[root] = idx[best];
+        idx[best] = tmp;
+        root = best;
+    }
+}
+
+/*
+ * requires:   (idx != NULL && maps != NULL) || n <= 1.
+ * ensures:    idx[0..n-1] is sorted in non-decreasing order of address (by_addr) or file_offset.
+ * terminates: O(n log n) worst-case, O(1) stack.
+ * effects:    sorts idx[0..n-1] in place.
+ */
+static void heapsort_map_idx(uint32_t *idx, const kira_dyld_mapping_t *maps,
+                             uint32_t n, bool by_addr) {
+    if (!idx || !maps || n <= 1u) {
+        return;
+    }
+    for (uint32_t i = n / 2u; i > 0u; i--) {
+        sift_down_map_idx(idx, maps, i - 1u, n, by_addr);
+    }
+    for (uint32_t end = n - 1u; end > 0u; end--) {
+        uint32_t tmp = idx[0];
+        idx[0] = idx[end];
+        idx[end] = tmp;
+        sift_down_map_idx(idx, maps, 0u, end, by_addr);
+    }
+}
+
+/*
+ * requires:   index != NULL, out_proof != NULL.
+ * ensures:    emits a deterministic, replayable 128-bit digest proof record binding
+ *             index header, counts, flags, and hugepage arena state.
+ * terminates: O(1).
+ * effects:    writes *out_proof.
+ */
+static int kira_dyld_cache_emit_proof(const kira_dyld_cache_index_t *index,
+                                      uint64_t flags_mask,
+                                      kira_truss_apple_proof_t *out_proof) {
+    if (!index || !out_proof) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    uint64_t h_lo = 0xCBF29CE484222325ULL ^ (uint64_t)index->hdr.arch;
+    uint64_t h_hi = 0x9E3779B97F4A7C15ULL ^ flags_mask;
+    h_lo = (h_lo ^ (uint64_t)index->mapping_count) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ (uint64_t)index->image_count) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ (uint64_t)index->subcaches.count) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ (uint64_t)index->slide_mapping_count) * 0x100000001B3ULL;
+    h_lo = (h_lo ^ index->hdr.dyld_base_address) * 0x100000001B3ULL;
+    h_hi = (h_hi ^ h_lo) * 0xBF58476D1CE4E5B9ULL;
+    h_hi ^= (h_hi >> 27);
+
+    out_proof->magic      = KIRA_TRUSS_APPLE_MAGIC;
+    out_proof->version    = KIRA_TRUSS_APPLE_VER;
+    out_proof->domain     = KIRA_TRUSS_DOM_CACHE;
+    out_proof->item_count = index->image_count;
+    out_proof->flags_mask = flags_mask;
+    out_proof->digest_lo  = h_lo;
+    out_proof->digest_hi  = h_hi;
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   index != NULL, proof != NULL.
+ * ensures:    returns KIRA_DYLD_OK iff proof matches recomputed deterministic digest for index.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static int kira_dyld_cache_verify_proof(const kira_dyld_cache_index_t *index,
+                                        const kira_truss_apple_proof_t *proof) {
+    if (!index || !proof) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    if (proof->magic != KIRA_TRUSS_APPLE_MAGIC ||
+        proof->version != KIRA_TRUSS_APPLE_VER ||
+        proof->domain != KIRA_TRUSS_DOM_CACHE) {
+        return KIRA_DYLD_ERR_MAGIC;
+    }
+    kira_truss_apple_proof_t expected;
+    int rc = kira_dyld_cache_emit_proof(index, proof->flags_mask, &expected);
+    if (rc != KIRA_DYLD_OK) {
+        return rc;
+    }
+    uint64_t diff = (expected.digest_lo ^ proof->digest_lo) |
+                    (expected.digest_hi ^ proof->digest_hi) |
+                    (uint64_t)(expected.item_count ^ proof->item_count);
+    return (diff == 0ULL) ? KIRA_DYLD_OK : KIRA_DYLD_ERR_BOUNDS;
+}
+
 /*
  * requires:   buf != NULL, out_index != NULL.
  * ensures:    on KIRA_DYLD_OK, out_index holds validated header, 2 MiB HugePage arena-backed
- *             mappings, image index, subcaches, and slide mappings (no 4 MiB cap);
- *             on error, out_index is zeroed with no leaked arenas.
- * terminates: O(mapping_count^2 + images_count * path_len + subcache_count + slide_count^2).
+ *             mappings (with sorted O(log M) lookup tables), O(1) hashed image index,
+ *             subcaches, and slide mappings; on error, out_index is zeroed with no leaked arenas.
+ * terminates: O(mapping_count * log(mapping_count) + images_count * path_len + subcache_count + slide_count * log(slide_count)).
  * effects:    writes *out_index and allocates HugePage-capable arenas via kira_huge_alloc.
  */
 int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
@@ -1434,9 +1598,15 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
         return rc;
     }
 
+    uint64_t map_entries_bytes = 0u;
+    uint64_t map_idx_arr_bytes = 0u;
     uint64_t map_arena_bytes = 0u;
     if (mul_overflow_u64((uint64_t)out_index->hdr.mapping_count,
-                         (uint64_t)sizeof(kira_dyld_mapping_t), &map_arena_bytes) ||
+                         (uint64_t)sizeof(kira_dyld_mapping_t), &map_entries_bytes) ||
+        mul_overflow_u64((uint64_t)out_index->hdr.mapping_count,
+                         2ULL * (uint64_t)sizeof(uint32_t), &map_idx_arr_bytes) ||
+        add_overflow_u64(map_entries_bytes, (uint64_t)sizeof(kira_dyld_map_idx_hdr_t), &map_arena_bytes) ||
+        add_overflow_u64(map_arena_bytes, map_idx_arr_bytes, &map_arena_bytes) ||
         map_arena_bytes > (uint64_t)SIZE_MAX) {
         memset(out_index, 0, sizeof(*out_index));
         return KIRA_DYLD_ERR_LIMIT;
@@ -1455,10 +1625,43 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
         return rc;
     }
 
+    {
+        uint8_t *m_tail = (uint8_t *)(out_index->mappings + out_index->mapping_count);
+        kira_dyld_map_idx_hdr_t mhdr;
+        mhdr.magic = KIRA_DYLD_MAP_IDX_MAGIC;
+        mhdr.count = out_index->mapping_count;
+        mhdr.reserved = 0u;
+        memcpy(m_tail, &mhdr, sizeof(mhdr));
+        uint32_t *addr_idx = (uint32_t *)(m_tail + sizeof(mhdr));
+        uint32_t *file_idx = addr_idx + out_index->mapping_count;
+        for (uint32_t i = 0; i < out_index->mapping_count; i++) {
+            addr_idx[i] = i;
+            file_idx[i] = i;
+        }
+        heapsort_map_idx(addr_idx, out_index->mappings, out_index->mapping_count, true);
+        heapsort_map_idx(file_idx, out_index->mappings, out_index->mapping_count, false);
+    }
+
     if (out_index->hdr.images_count > 0u) {
+        uint32_t img_cnt = out_index->hdr.images_count;
+        uint32_t ht_cap = 16u;
+        uint64_t target_cap = (uint64_t)img_cnt * 2ULL;
+        while ((uint64_t)ht_cap < target_cap) {
+            if (ht_cap > (UINT32_MAX >> 1u)) {
+                kira_dyld_free_index(out_index);
+                return KIRA_DYLD_ERR_LIMIT;
+            }
+            ht_cap <<= 1u;
+        }
+
+        uint64_t img_entries_bytes = 0u;
+        uint64_t ht_slots_bytes = 0u;
         uint64_t img_arena_bytes = 0u;
-        if (mul_overflow_u64((uint64_t)out_index->hdr.images_count,
-                             (uint64_t)sizeof(kira_dyld_image_entry_t), &img_arena_bytes) ||
+        if (mul_overflow_u64((uint64_t)img_cnt,
+                             (uint64_t)sizeof(kira_dyld_image_entry_t), &img_entries_bytes) ||
+            mul_overflow_u64((uint64_t)ht_cap, (uint64_t)sizeof(uint32_t), &ht_slots_bytes) ||
+            add_overflow_u64(img_entries_bytes, (uint64_t)sizeof(kira_dyld_img_ht_hdr_t), &img_arena_bytes) ||
+            add_overflow_u64(img_arena_bytes, ht_slots_bytes, &img_arena_bytes) ||
             img_arena_bytes > (uint64_t)SIZE_MAX) {
             kira_dyld_free_index(out_index);
             return KIRA_DYLD_ERR_LIMIT;
@@ -1469,7 +1672,18 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
             return KIRA_DYLD_ERR_LIMIT;
         }
         out_index->images = (kira_dyld_image_entry_t *)out_index->images_arena.ptr;
-        out_index->image_count = out_index->hdr.images_count;
+        out_index->image_count = img_cnt;
+
+        uint8_t *ht_tail = (uint8_t *)(out_index->images + img_cnt);
+        kira_dyld_img_ht_hdr_t hhdr;
+        hhdr.magic = KIRA_DYLD_IMG_HT_MAGIC;
+        hhdr.count = img_cnt;
+        hhdr.mask  = ht_cap - 1u;
+        memcpy(ht_tail, &hhdr, sizeof(hhdr));
+        uint32_t *ht_slots = (uint32_t *)(ht_tail + sizeof(hhdr));
+        for (uint32_t s = 0u; s < ht_cap; s++) {
+            ht_slots[s] = KIRA_DYLD_IMG_HT_EMPTY;
+        }
 
         uint64_t img_off = (uint64_t)out_index->hdr.images_offset;
         uint64_t buf_len = (uint64_t)len;
@@ -1509,6 +1723,20 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
             out_index->images[i].inode       = inode;
             out_index->images[i].path_offset = path_off;
             out_index->images[i].path_len    = (uint32_t)path_len;
+
+            uint64_t h = fnv1a_64(path_ptr, path_len);
+            uint32_t pos = (uint32_t)(h & hhdr.mask);
+            while (ht_slots[pos] != KIRA_DYLD_IMG_HT_EMPTY) {
+                const kira_dyld_image_entry_t *prev = &out_index->images[ht_slots[pos]];
+                if ((size_t)prev->path_len == path_len &&
+                    memcmp(buf + (size_t)prev->path_offset, path_ptr, path_len) == 0) {
+                    break;
+                }
+                pos = (pos + 1u) & hhdr.mask;
+            }
+            if (ht_slots[pos] == KIRA_DYLD_IMG_HT_EMPTY) {
+                ht_slots[pos] = i;
+            }
         }
     }
 
@@ -1551,7 +1779,7 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
  * requires:   buf != NULL, index != NULL, target_path != NULL, out_vm_addr != NULL.
  * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the matched image VM address;
  *             returns KIRA_DYLD_ERR_NOT_FOUND if absent; on error, *out_vm_addr is 0.
- * terminates: O(index->image_count) with O(1) length prefilter.
+ * terminates: O(1) expected via HugePage open-addressed hash table (fallback O(image_count)).
  * effects:    writes *out_vm_addr.
  */
 int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
@@ -1575,6 +1803,40 @@ int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
     }
 
     uint64_t buf_len = (uint64_t)len;
+    if (index->images_arena.ptr == (const void *)index->images) {
+        const uint8_t *ht_tail = (const uint8_t *)(index->images + index->image_count);
+        kira_dyld_img_ht_hdr_t hhdr;
+        memcpy(&hhdr, ht_tail, sizeof(hhdr));
+        if (hhdr.magic == KIRA_DYLD_IMG_HT_MAGIC &&
+            hhdr.count == index->image_count &&
+            hhdr.mask != 0u &&
+            ((hhdr.mask + 1u) & hhdr.mask) == 0u) {
+            const uint32_t *ht_slots = (const uint32_t *)(ht_tail + sizeof(hhdr));
+            uint64_t h = fnv1a_64((const uint8_t *)target_path, target_len);
+            uint32_t pos = (uint32_t)(h & hhdr.mask);
+            for (uint32_t probes = 0u; probes <= hhdr.mask; probes++) {
+                uint32_t idx_i = ht_slots[pos];
+                if (idx_i == KIRA_DYLD_IMG_HT_EMPTY) {
+                    return KIRA_DYLD_ERR_NOT_FOUND;
+                }
+                if (idx_i < index->image_count) {
+                    const kira_dyld_image_entry_t *ent = &index->images[idx_i];
+                    if ((size_t)ent->path_len == target_len) {
+                        if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
+                            return KIRA_DYLD_ERR_BOUNDS;
+                        }
+                        if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {
+                            *out_vm_addr = ent->vm_addr;
+                            return KIRA_DYLD_OK;
+                        }
+                    }
+                }
+                pos = (pos + 1u) & hhdr.mask;
+            }
+            return KIRA_DYLD_ERR_NOT_FOUND;
+        }
+    }
+
     for (uint32_t i = 0; i < index->image_count; i++) {
         const kira_dyld_image_entry_t *ent = &index->images[i];
         if ((size_t)ent->path_len != target_len) {
@@ -1594,7 +1856,7 @@ int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
 /*
  * requires:   index != NULL, out_vm_addr != NULL.
  * ensures:    on KIRA_DYLD_OK, *out_vm_addr holds the mapped VM address; on error, *out_vm_addr is 0.
- * terminates: O(index->mapping_count).
+ * terminates: O(log(index->mapping_count)) when indexed (fallback O(index->mapping_count)).
  * effects:    writes *out_vm_addr.
  */
 int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
@@ -1606,6 +1868,40 @@ int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
         }
         return KIRA_DYLD_ERR_ARG;
     }
+    *out_vm_addr = 0u;
+    if (index->mappings && index->mapping_count > 0u &&
+        index->mappings_arena.ptr == (const void *)index->mappings) {
+        const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
+        kira_dyld_map_idx_hdr_t mhdr;
+        memcpy(&mhdr, m_tail, sizeof(mhdr));
+        if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
+            const uint32_t *file_idx = (const uint32_t *)(m_tail + sizeof(mhdr)) + index->mapping_count;
+            uint32_t lo = 0u;
+            uint32_t hi = index->mapping_count - 1u;
+            while (lo <= hi) {
+                uint32_t mid = lo + (hi - lo) / 2u;
+                const kira_dyld_mapping_t *m = &index->mappings[file_idx[mid]];
+                uint64_t file_end = 0u;
+                if (m->size == 0u ||
+                    add_overflow_u64(m->file_offset, m->size, &file_end) ||
+                    add_overflow_u64(m->address, m->size, NULL)) {
+                    return KIRA_DYLD_ERR_BOUNDS;
+                }
+                if (file_offset < m->file_offset) {
+                    if (mid == 0u) {
+                        break;
+                    }
+                    hi = mid - 1u;
+                } else if (file_offset >= file_end) {
+                    lo = mid + 1u;
+                } else {
+                    *out_vm_addr = m->address + (file_offset - m->file_offset);
+                    return KIRA_DYLD_OK;
+                }
+            }
+            return KIRA_DYLD_ERR_NOT_FOUND;
+        }
+    }
     return kira_dyld_offset_to_vmaddr(index->mappings, index->mapping_count,
                                       file_offset, out_vm_addr);
 }
@@ -1613,7 +1909,7 @@ int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
 /*
  * requires:   index != NULL, out_file_offset != NULL.
  * ensures:    on KIRA_DYLD_OK, *out_file_offset holds the file offset; on error, *out_file_offset is 0.
- * terminates: O(index->mapping_count).
+ * terminates: O(log(index->mapping_count)) when indexed (fallback O(index->mapping_count)).
  * effects:    writes *out_file_offset.
  */
 int kira_dyld_index_vmaddr_to_offset(const kira_dyld_cache_index_t *index,
@@ -1624,6 +1920,40 @@ int kira_dyld_index_vmaddr_to_offset(const kira_dyld_cache_index_t *index,
             *out_file_offset = 0u;
         }
         return KIRA_DYLD_ERR_ARG;
+    }
+    *out_file_offset = 0u;
+    if (index->mappings && index->mapping_count > 0u &&
+        index->mappings_arena.ptr == (const void *)index->mappings) {
+        const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
+        kira_dyld_map_idx_hdr_t mhdr;
+        memcpy(&mhdr, m_tail, sizeof(mhdr));
+        if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
+            const uint32_t *addr_idx = (const uint32_t *)(m_tail + sizeof(mhdr));
+            uint32_t lo = 0u;
+            uint32_t hi = index->mapping_count - 1u;
+            while (lo <= hi) {
+                uint32_t mid = lo + (hi - lo) / 2u;
+                const kira_dyld_mapping_t *m = &index->mappings[addr_idx[mid]];
+                uint64_t vm_end = 0u;
+                if (m->size == 0u ||
+                    add_overflow_u64(m->address, m->size, &vm_end) ||
+                    add_overflow_u64(m->file_offset, m->size, NULL)) {
+                    return KIRA_DYLD_ERR_BOUNDS;
+                }
+                if (vm_addr < m->address) {
+                    if (mid == 0u) {
+                        break;
+                    }
+                    hi = mid - 1u;
+                } else if (vm_addr >= vm_end) {
+                    lo = mid + 1u;
+                } else {
+                    *out_file_offset = m->file_offset + (vm_addr - m->address);
+                    return KIRA_DYLD_OK;
+                }
+            }
+            return KIRA_DYLD_ERR_NOT_FOUND;
+        }
     }
     return kira_dyld_vmaddr_to_offset(index->mappings, index->mapping_count,
                                       vm_addr, out_file_offset);
@@ -1996,6 +2326,25 @@ int kira_dyld_cache_selftest(void) {
         kira_dyld_free_index(&idx);
         kira_huge_free(&big_buf);
         return -28;
+    }
+    if (kira_dyld_index_find_image(big, big_len, &idx, "/usr/lib/libNotInCache.dylib", &vm_addr) != KIRA_DYLD_ERR_NOT_FOUND ||
+        vm_addr != 0ULL) {
+        kira_dyld_free_index(&idx);
+        kira_huge_free(&big_buf);
+        return -38;
+    }
+    kira_truss_apple_proof_t proof;
+    if (kira_dyld_cache_emit_proof(&idx, (uint64_t)KIRA_DYLD_PARSE_STRICT_WX, &proof) != KIRA_DYLD_OK ||
+        kira_dyld_cache_verify_proof(&idx, &proof) != KIRA_DYLD_OK) {
+        kira_dyld_free_index(&idx);
+        kira_huge_free(&big_buf);
+        return -39;
+    }
+    proof.digest_lo ^= 1ULL;
+    if (kira_dyld_cache_verify_proof(&idx, &proof) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_dyld_free_index(&idx);
+        kira_huge_free(&big_buf);
+        return -40;
     }
     if (kira_dyld_index_offset_to_vmaddr(&idx, 0x1F0100ULL, &tr_vm) != KIRA_DYLD_OK ||
         tr_vm != 0x181F00100ULL ||

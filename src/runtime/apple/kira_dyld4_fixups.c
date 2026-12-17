@@ -3632,6 +3632,111 @@ void kira_dyld4_exports_trie_table_free(kira_dyld4_export_table_t *table) {
     memset(table, 0, sizeof(*table));
 }
 
+#ifndef KIRA_TRUSS_APPLE_PROOF_DEFINED
+#define KIRA_TRUSS_APPLE_PROOF_DEFINED 1
+typedef struct kira_truss_apple_proof {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t domain;
+    uint32_t item_count;
+    uint32_t reserved;
+    uint64_t flags_mask;
+    uint64_t digest_lo;
+    uint64_t digest_hi;
+} kira_truss_apple_proof_t;
+#endif
+
+#define KIRA_TRUSS_APPLE_MAGIC 0x4B525031U
+#define KIRA_TRUSS_APPLE_VER   1U
+#define KIRA_TRUSS_DOM_FIXUPS  3U
+
+/*
+ * Contract: kira_dyld4_proof_fnv1a
+ *   requires:   none
+ *   ensures:    returns deterministic FNV-1a 64-bit hash update for val.
+ *   terminates: O(1) (8 byte steps)
+ *   effects:    none (pure)
+ */
+static uint64_t kira_dyld4_proof_fnv1a(uint64_t h, uint64_t val) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+        h ^= (uint64_t)((val >> (i * 8U)) & 0xFFULL);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_dyld4_emit_proof
+ *   requires:   report != NULL, out_proof != NULL, (seal_count == 0 || seals != NULL).
+ *   ensures:    on KIRA_DYLD4_OK, *out_proof holds a deterministic replayable
+ *               proof record over fixup application report and RO_CONST seals.
+ *   terminates: O(seal_count)
+ *   effects:    writes *out_proof.
+ */
+static int kira_dyld4_emit_proof(const kira_dyld4_fixup_report_t *report,
+                                 const kira_dyld4_ro_const_seal_t *seals,
+                                 uint32_t seal_count,
+                                 kira_truss_apple_proof_t *out_proof) {
+    if (!report || !out_proof || (seal_count > 0U && !seals)) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    uint64_t h_lo = 14695981039346656037ULL;
+    uint64_t h_hi = 0x9E3779B97F4A7C15ULL;
+
+    h_lo = kira_dyld4_proof_fnv1a(h_lo, (uint64_t)report->segments_patched);
+    h_lo = kira_dyld4_proof_fnv1a(h_lo, (uint64_t)report->fixups_applied);
+    h_lo = kira_dyld4_proof_fnv1a(h_lo, (uint64_t)report->auth_slots_verified);
+    h_hi = kira_dyld4_proof_fnv1a(h_hi, (uint64_t)report->ro_const_sealed_count);
+    h_hi = kira_dyld4_proof_fnv1a(h_hi, (uint64_t)seal_count);
+
+    for (uint32_t i = 0U; i < seal_count; i++) {
+        h_lo = kira_dyld4_proof_fnv1a(h_lo, seals[i].digest_lo);
+        h_hi = kira_dyld4_proof_fnv1a(h_hi, seals[i].digest_hi);
+    }
+
+    out_proof->magic      = KIRA_TRUSS_APPLE_MAGIC;
+    out_proof->version    = KIRA_TRUSS_APPLE_VER;
+    out_proof->domain     = KIRA_TRUSS_DOM_FIXUPS;
+    out_proof->item_count = report->fixups_applied;
+    out_proof->reserved   = 0U;
+    out_proof->flags_mask = ((uint64_t)report->auth_slots_verified << 32) |
+                            (uint64_t)report->ro_const_sealed_count;
+    out_proof->digest_lo  = h_lo;
+    out_proof->digest_hi  = h_hi;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_verify_proof
+ *   requires:   report != NULL, proof != NULL, (seal_count == 0 || seals != NULL).
+ *   ensures:    returns KIRA_DYLD4_OK iff proof matches recomputed deterministic digest.
+ *   terminates: O(seal_count)
+ *   effects:    none (pure)
+ */
+static int kira_dyld4_verify_proof(const kira_dyld4_fixup_report_t *report,
+                                   const kira_dyld4_ro_const_seal_t *seals,
+                                   uint32_t seal_count,
+                                   const kira_truss_apple_proof_t *proof) {
+    if (!report || !proof || (seal_count > 0U && !seals)) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (proof->magic != KIRA_TRUSS_APPLE_MAGIC ||
+        proof->version != KIRA_TRUSS_APPLE_VER ||
+        proof->domain != KIRA_TRUSS_DOM_FIXUPS) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    kira_truss_apple_proof_t expected;
+    int rc = kira_dyld4_emit_proof(report, seals, seal_count, &expected);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    uint64_t diff = (expected.digest_lo ^ proof->digest_lo) |
+                    (expected.digest_hi ^ proof->digest_hi) |
+                    (expected.flags_mask ^ proof->flags_mask) |
+                    (uint64_t)(expected.item_count ^ proof->item_count);
+    return (diff == 0ULL) ? KIRA_DYLD4_OK : KIRA_DYLD4_ERR_FORMAT;
+}
+
 /*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none
@@ -3942,6 +4047,19 @@ int kira_dyld4_layer3_selftest(void) {
                 kira_dyld4_verify_ro_const_seal(arena_bytes, KIRA_HUGEPAGE_SIZE, k_nonce, &seals[0]) != KIRA_DYLD4_OK) {
                 kira_dyld4_arena_free(&seg_arena);
                 return -920;
+            }
+            {
+                kira_truss_apple_proof_t proof;
+                if (kira_dyld4_emit_proof(&report, seals, 1U, &proof) != KIRA_DYLD4_OK ||
+                    kira_dyld4_verify_proof(&report, seals, 1U, &proof) != KIRA_DYLD4_OK) {
+                    kira_dyld4_arena_free(&seg_arena);
+                    return -933;
+                }
+                proof.digest_hi ^= 1ULL;
+                if (kira_dyld4_verify_proof(&report, seals, 1U, &proof) != KIRA_DYLD4_ERR_FORMAT) {
+                    kira_dyld4_arena_free(&seg_arena);
+                    return -934;
+                }
             }
         }
 

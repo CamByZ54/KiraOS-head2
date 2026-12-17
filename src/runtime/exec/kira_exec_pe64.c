@@ -898,7 +898,20 @@ kira_pe64_status_t kira_exec_pe64_load(const uint8_t *pe_bytes,
         return KIRA_PE64_ERR_MPROTECT;
     }
 
-    out_img->loaded = true;
+    kira_pe_proof_t proof;
+    if (kira_pe_emit_proof(&pe_info, &plan, pe_bytes, pe_len, &proof) != KIRA_PE_OK ||
+        !kira_pe_verify_proof(&proof)) {
+        if (!plan.mseal_applied) {
+            munmap(base, alloc_size);
+        }
+        memset(out_img, 0, sizeof(*out_img));
+        return KIRA_PE64_ERR_BOUNDS;
+    }
+
+    out_img->mseal_applied    = plan.mseal_applied;
+    out_img->hugepage_advised = plan.hugepage_advised || hbuf.hugepage_hint;
+    out_img->proof_digest     = proof.proof_chain_digest;
+    out_img->loaded           = true;
     return KIRA_PE64_OK;
 }
 
@@ -970,7 +983,7 @@ void kira_exec_pe64_unload(kira_pe64_image_t *img) {
     if (img == NULL) {
         return;
     }
-    if (img->loaded && img->base != NULL && img->mapped_size > 0U) {
+    if (img->loaded && img->base != NULL && img->mapped_size > 0U && !img->mseal_applied) {
         (void)munmap(img->base, img->mapped_size);
     }
     memset(img, 0, sizeof(*img));

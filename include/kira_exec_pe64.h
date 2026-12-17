@@ -89,6 +89,9 @@ typedef struct {
     kira_pe64_section_t  sections[KIRA_PE64_MAX_SECTIONS];
     uint32_t             relocs_applied;
     uint32_t             imports_resolved;
+    uint64_t             proof_digest;
+    bool                 mseal_applied;
+    bool                 hugepage_advised;
     bool                 loaded;
 } kira_pe64_image_t;
 

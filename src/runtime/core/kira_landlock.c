@@ -1863,6 +1863,13 @@ int kira_landlock_validate_portal_root(const char *root_dir, int writable) {
  * Landlock ABI v7-v9 Delta
  * -------------------------------------------------------------------------- */
 
+#ifndef KIRA_LL_RESTRICT_LOG_SAME_EXEC_OFF
+#define KIRA_LL_RESTRICT_LOG_SAME_EXEC_OFF  (1U << 0) /* ABI v7 */
+#endif
+#ifndef KIRA_LL_RESTRICT_LOG_SUBDOMAINS_OFF
+#define KIRA_LL_RESTRICT_LOG_SUBDOMAINS_OFF (1U << 2) /* ABI v7 */
+#endif
+
 /*
  * Contract: kira_ll_select_restrict_flags
  *   requires:   true.
@@ -1875,6 +1882,39 @@ uint32_t kira_ll_select_restrict_flags(uint32_t effective_abi, bool debug_audit)
         return KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON;
     }
     return 0U;
+}
+
+/*
+ * Contract: kira_ll_select_restrict_flags_ex
+ *   requires:   true.
+ *   ensures:    returns feature-gated landlock_restrict_self(2) flags:
+ *               - ABI v7 logging flags (LOG_NEW_EXEC_ON, LOG_SAME_EXEC_OFF,
+ *                 LOG_SUBDOMAINS_OFF) only when effective_abi >= KIRA_LL_ABI_V7
+ *               - ABI v8 LANDLOCK_RESTRICT_SELF_TSYNC only when effective_abi >= KIRA_LL_ABI_V8.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+uint32_t kira_ll_select_restrict_flags_ex(uint32_t effective_abi,
+                                          bool debug_audit,
+                                          bool log_same_exec_off,
+                                          bool log_subdomains_off,
+                                          bool tsync) {
+    uint32_t flags = 0U;
+    if (effective_abi >= KIRA_LL_ABI_V7) {
+        if (debug_audit) {
+            flags |= KIRA_LL_RESTRICT_LOG_NEW_EXEC_ON;
+        }
+        if (log_same_exec_off) {
+            flags |= KIRA_LL_RESTRICT_LOG_SAME_EXEC_OFF;
+        }
+        if (log_subdomains_off) {
+            flags |= KIRA_LL_RESTRICT_LOG_SUBDOMAINS_OFF;
+        }
+    }
+    if (tsync && effective_abi >= KIRA_LL_ABI_V8) {
+        flags |= LANDLOCK_RESTRICT_SELF_TSYNC;
+    }
+    return flags;
 }
 
 /*

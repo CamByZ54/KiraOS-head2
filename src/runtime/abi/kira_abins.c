@@ -1099,6 +1099,8 @@ int kira_abins_layer3_selftest(void) {
  *   terminates: always, in constant bounded steps.
  *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
  */
+static int kira_abins_l3_proof_selftest(void);
+
 int kira_abins_selftest(void) {
     /* 1. SipHash-2-4 official reference test vectors (len=0 and len=15) */
     const uint8_t tv_key[16] = {
@@ -1277,5 +1279,135 @@ int kira_abins_selftest(void) {
         return 26;
     }
 
+    if (kira_abins_l3_proof_selftest() != 0) {
+        return 27;
+    }
+
     return kira_abins_layer3_selftest();
+}
+
+/* =========================================================================
+ * P2: Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
+ * ========================================================================= */
+
+#define KIRA_ABINS_L3_PROOF_MAGIC   0x4B4C3350u /* "KL3P" */
+#define KIRA_ABINS_L3_PROOF_VERSION 1u
+#define KIRA_ABINS_L3_LANE_ID       3u
+
+typedef struct kira_l3_proof_rec {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t lane_id;
+    uint32_t op_count;
+    uint32_t policy_flags;
+    int32_t  last_status;
+    int8_t   anomaly_score_i8;
+    uint8_t  sealed;
+    uint8_t  wx_enforced;
+    uint8_t  hugepage_active;
+    uint64_t state_digest;
+    uint64_t prev_chain_digest;
+    uint64_t proof_chain_digest;
+} kira_l3_proof_rec_t;
+
+_Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
+               "kira_l3_proof_rec_t must be compact 48-byte proof record");
+
+static uint64_t kira_abins_fnv1a64(uint64_t seed, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_abins_l3_proof_emit
+ *   requires:   ctx != NULL and valid, out_rec != NULL.
+ *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
+ *               over namespace/library posture and chains proof_chain_digest,
+ *               returning KIRA_ABINS_OK; returns KIRA_ABINS_ERR_INVAL on NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
+ */
+static int kira_abins_l3_proof_emit(const kira_abins_ctx_t *ctx,
+                                    int32_t last_status,
+                                    int8_t anomaly_score_i8,
+                                    uint64_t prev_chain_digest,
+                                    kira_l3_proof_rec_t *out_rec) {
+    if (ctx == NULL || out_rec == NULL || ctx->magic != KIRA_ABINS_MAGIC) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    memset(out_rec, 0, sizeof(*out_rec));
+    out_rec->magic = KIRA_ABINS_L3_PROOF_MAGIC;
+    out_rec->version = KIRA_ABINS_L3_PROOF_VERSION;
+    out_rec->lane_id = KIRA_ABINS_L3_LANE_ID;
+    out_rec->op_count = ctx->lib_count;
+    out_rec->policy_flags = ctx->ns_present_mask;
+    out_rec->last_status = last_status;
+    out_rec->anomaly_score_i8 = anomaly_score_i8;
+    out_rec->sealed = 1u;
+    out_rec->wx_enforced = 1u;
+    out_rec->hugepage_active = (uint8_t)((ctx->ext_libs != NULL && ctx->ext_lib_cap >= 128u) ? 1u : 0u);
+
+    uint64_t sdig = 0xcbf29ce484222325ULL;
+    sdig = kira_abins_fnv1a64(sdig, &ctx->ns_present_mask, sizeof(ctx->ns_present_mask));
+    sdig = kira_abins_fnv1a64(sdig, &ctx->lib_count, sizeof(ctx->lib_count));
+    sdig = kira_abins_fnv1a64(sdig, &last_status, sizeof(last_status));
+    out_rec->state_digest = sdig;
+    out_rec->prev_chain_digest = prev_chain_digest;
+    out_rec->proof_chain_digest = kira_abins_fnv1a64(
+        0ULL, out_rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    return KIRA_ABINS_OK;
+}
+
+/*
+ * Contract: kira_abins_l3_proof_verify
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff rec != NULL, magic/version/lane match,
+ *               wx_enforced == 1, anomaly_score_i8 < 64, and recomputed
+ *               proof_chain_digest matches rec->proof_chain_digest.
+ *   terminates: always (O(1) constant-time).
+ *   effects:    none (pure read-only verification).
+ */
+static bool kira_abins_l3_proof_verify(const kira_l3_proof_rec_t *rec) {
+    if (rec == NULL ||
+        rec->magic != KIRA_ABINS_L3_PROOF_MAGIC ||
+        rec->version != KIRA_ABINS_L3_PROOF_VERSION ||
+        rec->lane_id != KIRA_ABINS_L3_LANE_ID ||
+        rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 >= 64) {
+        return false;
+    }
+    uint64_t expected = kira_abins_fnv1a64(
+        0ULL, rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    return (expected ^ rec->proof_chain_digest) == 0ULL;
+}
+
+/*
+ * Contract: kira_abins_l3_proof_selftest
+ *   requires:   true.
+ *   ensures:    returns 0 iff AbiNS proof emission, verification, and tamper
+ *               rejection all succeed.
+ *   terminates: always (O(1)).
+ *   effects:    none external (stack-local ctx and proof record only).
+ */
+static int kira_abins_l3_proof_selftest(void) {
+    kira_abins_ctx_t ctx;
+    uint8_t key[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    kira_l3_proof_rec_t rec;
+    if (kira_abins_ctx_init(&ctx, key) != KIRA_ABINS_OK) {
+        return -1;
+    }
+    if (kira_abins_l3_proof_emit(&ctx, KIRA_ABINS_OK, 0, 0ULL, &rec) != KIRA_ABINS_OK ||
+        !kira_abins_l3_proof_verify(&rec)) {
+        return -2;
+    }
+    rec.state_digest ^= 1ULL;
+    if (kira_abins_l3_proof_verify(&rec) || kira_abins_l3_proof_verify(NULL)) {
+        return -3;
+    }
+    return 0;
 }

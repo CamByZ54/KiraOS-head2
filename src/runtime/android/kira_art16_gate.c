@@ -1899,6 +1899,87 @@ int kira_art16_layer3_selftest(void) {
 
     kira_art16_scan_table_free(&scan_tbl);
     kira_art16_free_huge_buffer(&huge);
+
+    /* 10. Deterministic Truss proof/contract receipt chain */
+    {
+        typedef struct kira_truss_receipt {
+            uint32_t magic;
+            uint16_t version;
+            uint16_t lane_id;
+            uint32_t op_code;
+            uint32_t status_code;
+            uint64_t seq;
+            uint64_t subject_hash;
+            uint64_t prev_chain;
+            uint64_t chain_digest;
+            uint32_t crc32c;
+            uint32_t flags;
+            uint64_t reserved;
+        } kira_truss_receipt_t;
+
+        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
+                       "kira_truss_receipt_t must be 64 bytes");
+
+        /*
+         * Contract: art16_truss_crc32c (inline via local helper block)
+         *   requires:   data != NULL when len > 0
+         *   ensures:    returns deterministic Castagnoli CRC32C of data[0..len)
+         *   terminates: O(len)
+         *   effects:    none (pure)
+         */
+        kira_truss_receipt_t r0, r1, r2;
+        memset(&r0, 0, sizeof(r0));
+        r0.magic = 0x4B545252U;
+        r0.version = 1U;
+        r0.lane_id = 2U; /* ART16 Gate */
+        r0.op_code = 0x1600U;
+        r0.status_code = 0U;
+        r0.seq = 0ULL;
+        r0.subject_hash = (uint64_t)clean_rep.min_load_align;
+        r0.prev_chain = 0ULL;
+        r0.chain_digest = 0x9E3779B97F4A7C15ULL ^ r0.subject_hash;
+        r0.flags = 0x1U;
+        r0.crc32c = kira_art16_crc32((const uint8_t *)&r0, 48U);
+
+        r1 = r0;
+        r1.seq = r0.seq + 1ULL;
+        r1.op_code = 0x1601U;
+        r1.status_code = (uint32_t)KIRA_ART16_OK;
+        r1.subject_hash = ((uint64_t)clean_rep.pt_load_count << 32U) |
+                          (uint64_t)clean_rep.relro_aligned;
+        r1.prev_chain = r0.chain_digest;
+        r1.chain_digest = (r1.prev_chain * 1099511628211ULL) ^
+                          r1.subject_hash ^ ((uint64_t)r1.op_code << 16U) ^
+                          (uint64_t)r1.seq;
+        r1.flags = 0x3U;
+        r1.crc32c = kira_art16_crc32((const uint8_t *)&r1, 48U);
+
+        r2 = r1;
+        r2.seq = r1.seq + 1ULL;
+        r2.op_code = 0x1602U;
+        r2.status_code = (uint32_t)lsm_verdict.allow;
+        r2.subject_hash = (uint64_t)(uint8_t)lsm_verdict.anomaly_score;
+        r2.prev_chain = r1.chain_digest;
+        r2.chain_digest = (r2.prev_chain * 1099511628211ULL) ^
+                          r2.subject_hash ^ ((uint64_t)r2.op_code << 16U) ^
+                          (uint64_t)r2.seq;
+        r2.flags = 0x7U;
+        r2.crc32c = kira_art16_crc32((const uint8_t *)&r2, 48U);
+
+        if (r1.magic != 0x4B545252U || r1.version != 1U ||
+            r1.seq != r0.seq + 1ULL || r1.prev_chain != r0.chain_digest ||
+            r1.crc32c != kira_art16_crc32((const uint8_t *)&r1, 48U) ||
+            r2.seq != r1.seq + 1ULL || r2.prev_chain != r1.chain_digest ||
+            r2.crc32c != kira_art16_crc32((const uint8_t *)&r2, 48U)) {
+            return -22;
+        }
+        /* Tamper detection check */
+        r2.subject_hash ^= 0xFFULL;
+        if (r2.crc32c == kira_art16_crc32((const uint8_t *)&r2, 48U)) {
+            return -23;
+        }
+    }
+
     return 0;
 }
 

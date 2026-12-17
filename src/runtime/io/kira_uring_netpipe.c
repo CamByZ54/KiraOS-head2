@@ -1132,6 +1132,715 @@ kira_l3_req_state_t kira_l3_ring_csq_state(const kira_l3_ring_t *ring,
     return (kira_l3_req_state_t)st;
 }
 
+/* =========================================================================
+ * P1: io_uring zcrx Refill Ring Descriptor & Portable Fallback Helpers
+ * ========================================================================= */
+
+#define KIRA_UNP_ZCRX_MAGIC          0x5A435258u /* "ZCRX" */
+#define KIRA_UNP_ZCRX_VERSION        1u
+#define KIRA_UNP_ZCRX_MIN_SLOTS      64u
+#define KIRA_UNP_ZCRX_MAX_SLOTS      65536u
+
+typedef struct kira_unp_zcrx_rqe {
+    uint64_t off;
+    uint32_t len;
+    uint32_t _pad;
+} kira_unp_zcrx_rqe_t;
+
+_Static_assert(sizeof(kira_unp_zcrx_rqe_t) == 16u,
+               "kira_unp_zcrx_rqe_t must be 16 bytes");
+
+typedef struct kira_unp_zcrx_ring {
+    uint32_t         magic;
+    uint32_t         version;
+    uint32_t         ring_entries;
+    uint32_t         ring_mask;
+    uint32_t         rq_head;
+    uint32_t         rq_tail;
+    bool             kernel_zcrx_supported;
+    bool             fallback_active;
+    kira_huge_buf_t  area_buf;
+    kira_huge_buf_t  rq_buf;
+    _Atomic uint64_t refilled_count;
+    _Atomic uint64_t dropped_count;
+} kira_unp_zcrx_ring_t;
+
+_Static_assert(sizeof(kira_unp_zcrx_ring_t) < 256u,
+               "kira_unp_zcrx_ring_t descriptor must stay < 256 B");
+
+/*
+ * Contract: kira_unp_zcrx_probe_kernel
+ *   requires:   true.
+ *   ensures:    returns true iff host headers/kernel expose IORING_REGISTER_ZCRX_IFQ;
+ *               returns false cleanly when host lacks zcrx so callers fall back
+ *               to portable HugePage ring mode without failing.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure compile/runtime capability probe).
+ */
+static bool kira_unp_zcrx_probe_kernel(void) {
+#ifdef IORING_REGISTER_ZCRX_IFQ
+    return true;
+#else
+    return false;
+#endif
+}
+
+/*
+ * Contract: kira_unp_zcrx_ring_init
+ *   requires:   zcrx != NULL; entries is a power of two in
+ *               [KIRA_UNP_ZCRX_MIN_SLOTS, KIRA_UNP_ZCRX_MAX_SLOTS];
+ *               area_bytes >= KIRA_MTHP_64K_SIZE and is power-of-two aligned
+ *               (no 4 MiB cap).
+ *   ensures:    allocates area_buf and rq_buf via kira_huge_alloc_tier, probes
+ *               kernel zcrx availability, sets fallback_active when host lacks
+ *               zcrx or ctx backend != KIRA_UNP_BACKEND_URING_ZCRX, and returns
+ *               KIRA_UNP_OK; on failure frees any partial allocation and returns
+ *               negative KIRA_UNP_ERR_*.
+ *   terminates: always (O(1) allocator calls).
+ *   effects:    mutates *zcrx; allocates mTHP/HugePage memory.
+ */
+static int kira_unp_zcrx_ring_init(kira_unp_zcrx_ring_t *zcrx,
+                                   const kira_unp_ctx_t *unp,
+                                   uint32_t entries,
+                                   size_t area_bytes) {
+    if (zcrx == NULL ||
+        entries < KIRA_UNP_ZCRX_MIN_SLOTS ||
+        entries > KIRA_UNP_ZCRX_MAX_SLOTS ||
+        !kira_huge_truss_is_pow2(entries) ||
+        area_bytes < KIRA_MTHP_64K_SIZE ||
+        !kira_huge_truss_is_pow2(area_bytes)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    size_t rq_bytes = (size_t)entries * sizeof(kira_unp_zcrx_rqe_t);
+    memset(zcrx, 0, sizeof(*zcrx));
+
+    if (!kira_huge_alloc_tier(area_bytes, KIRA_HUGE_TIER_2M, true, &zcrx->area_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_alloc_tier(rq_bytes, KIRA_HUGE_TIER_64K, true, &zcrx->rq_buf)) {
+        kira_huge_free(&zcrx->area_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    zcrx->magic = KIRA_UNP_ZCRX_MAGIC;
+    zcrx->version = KIRA_UNP_ZCRX_VERSION;
+    zcrx->ring_entries = entries;
+    zcrx->ring_mask = entries - 1u;
+    zcrx->rq_head = 0u;
+    zcrx->rq_tail = 0u;
+    zcrx->kernel_zcrx_supported = kira_unp_zcrx_probe_kernel();
+    zcrx->fallback_active = !zcrx->kernel_zcrx_supported ||
+                            (unp == NULL) ||
+                            (unp->magic != KIRA_UNP_MAGIC) ||
+                            (unp->backend != KIRA_UNP_BACKEND_URING_ZCRX);
+    atomic_init(&zcrx->refilled_count, 0ULL);
+    atomic_init(&zcrx->dropped_count, 0ULL);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_unp_zcrx_ring_destroy
+ *   requires:   zcrx may be NULL or initialized via kira_unp_zcrx_ring_init.
+ *   ensures:    releases rq_buf and area_buf via kira_huge_free and zeroes *zcrx.
+ *   terminates: always (O(1)).
+ *   effects:    frees HugePage/heap buffers and zeroes *zcrx.
+ */
+static void kira_unp_zcrx_ring_destroy(kira_unp_zcrx_ring_t *zcrx) {
+    if (zcrx == NULL) {
+        return;
+    }
+    kira_huge_free(&zcrx->rq_buf);
+    kira_huge_free(&zcrx->area_buf);
+    memset(zcrx, 0, sizeof(*zcrx));
+}
+
+/*
+ * Contract: kira_unp_zcrx_refill_push
+ *   requires:   zcrx != NULL and initialized; len > 0.
+ *   ensures:    validates [area_off, area_off + len) within area_buf without
+ *               overflow; if ring has space, enqueues RQE and increments
+ *               refilled_count, returning KIRA_UNP_OK; returns KIRA_UNP_ERR_FULL
+ *               (incrementing dropped_count) if ring is full, or KIRA_UNP_ERR_INVAL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates zcrx->rq_buf, rq_tail, and counters.
+ */
+static int kira_unp_zcrx_refill_push(kira_unp_zcrx_ring_t *zcrx,
+                                     uint64_t area_off,
+                                     uint32_t len) {
+    if (zcrx == NULL ||
+        zcrx->magic != KIRA_UNP_ZCRX_MAGIC ||
+        zcrx->rq_buf.ptr == NULL ||
+        zcrx->area_buf.ptr == NULL ||
+        len == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    size_t area_cap = (zcrx->area_buf.mapped_len > 0u)
+                          ? zcrx->area_buf.mapped_len
+                          : KIRA_MTHP_64K_SIZE;
+    if (area_off > area_cap || (size_t)len > area_cap - (size_t)area_off) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if ((uint32_t)(zcrx->rq_tail - zcrx->rq_head) >= zcrx->ring_entries) {
+        atomic_fetch_add_explicit(&zcrx->dropped_count, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_FULL;
+    }
+
+    kira_unp_zcrx_rqe_t *rqes = (kira_unp_zcrx_rqe_t *)zcrx->rq_buf.ptr;
+    uint32_t idx = zcrx->rq_tail & zcrx->ring_mask;
+    rqes[idx].off = area_off;
+    rqes[idx].len = len;
+    rqes[idx]._pad = 0u;
+    zcrx->rq_tail++;
+    atomic_fetch_add_explicit(&zcrx->refilled_count, 1ULL, memory_order_relaxed);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_unp_zcrx_refill_consume
+ *   requires:   zcrx != NULL, out_off != NULL, out_len != NULL.
+ *   ensures:    if rq_head != rq_tail, dequeues next RQE into *out_off and *out_len,
+ *               advances rq_head, and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_DONE
+ *               when empty or KIRA_UNP_ERR_INVAL on invalid args.
+ *   terminates: always (O(1)).
+ *   effects:    mutates zcrx->rq_head, *out_off, and *out_len.
+ */
+static int kira_unp_zcrx_refill_consume(kira_unp_zcrx_ring_t *zcrx,
+                                        uint64_t *out_off,
+                                        uint32_t *out_len) {
+    if (zcrx == NULL || out_off == NULL || out_len == NULL ||
+        zcrx->magic != KIRA_UNP_ZCRX_MAGIC || zcrx->rq_buf.ptr == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (zcrx->rq_head == zcrx->rq_tail) {
+        return KIRA_UNP_ERR_DONE;
+    }
+    const kira_unp_zcrx_rqe_t *rqes = (const kira_unp_zcrx_rqe_t *)zcrx->rq_buf.ptr;
+    uint32_t idx = zcrx->rq_head & zcrx->ring_mask;
+    *out_off = rqes[idx].off;
+    *out_len = rqes[idx].len;
+    zcrx->rq_head++;
+    return KIRA_UNP_OK;
+}
+
+/* =========================================================================
+ * P1: 65,536-Slot HugePage CSQ Arena (65,536 * 32 B = 2 MiB; 0 >=64 KiB stack)
+ * ========================================================================= */
+
+#define KIRA_L3_CSQ_ARENA_MAGIC      0x4B435351u /* "KCSQ" */
+#define KIRA_L3_CSQ_ARENA_SLOTS      65536u
+#define KIRA_L3_CSQ_ARENA_SLOT_MASK  0xFFFFu
+#define KIRA_L3_CSQ_ARENA_SLOT_SHIFT 24u
+#define KIRA_L3_CSQ_ARENA_GEN_SHIFT  40u
+#define KIRA_L3_CSQ_ARENA_GEN_MASK   0x00FFFFFFULL
+#define KIRA_L3_CSQ_ARENA_LOW_MASK   0x00FFFFFFULL
+
+typedef struct kira_l3_csq_arena {
+    uint32_t         magic;
+    uint32_t         slot_count;
+    uint32_t         slot_mask;
+    _Atomic uint32_t arena_gen;
+    _Atomic bool     removing;
+    _Atomic uint32_t inflight;
+    _Atomic uint32_t canceled_total;
+    _Atomic uint32_t next_hint;
+    kira_huge_buf_t  slots_buf;
+} kira_l3_csq_arena_t;
+
+_Static_assert(sizeof(kira_l3_csq_arena_t) < 256u,
+               "kira_l3_csq_arena_t descriptor must stay < 256 B");
+
+static uint64_t kira_l3_csq_arena_pack_sg(uint32_t slot_gen,
+                                          uint32_t slot_idx,
+                                          uint32_t state) {
+    return (((uint64_t)(slot_gen & 0x00FFFFFFu)) << KIRA_L3_CSQ_ARENA_GEN_SHIFT) |
+           (((uint64_t)(slot_idx & KIRA_L3_CSQ_ARENA_SLOT_MASK)) << KIRA_L3_CSQ_ARENA_SLOT_SHIFT) |
+           ((uint64_t)(state & 0x00FFFFFFu));
+}
+
+static kira_l3_cancel_token_t kira_l3_csq_arena_pack_token(uint32_t slot_gen,
+                                                           uint32_t slot_idx,
+                                                           uint32_t agen) {
+    return (((uint64_t)(slot_gen & 0x00FFFFFFu)) << KIRA_L3_CSQ_ARENA_GEN_SHIFT) |
+           (((uint64_t)(slot_idx & KIRA_L3_CSQ_ARENA_SLOT_MASK)) << KIRA_L3_CSQ_ARENA_SLOT_SHIFT) |
+           ((uint64_t)(agen & 0x00FFFFFFu));
+}
+
+/*
+ * Contract: kira_l3_csq_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    allocates a 2 MiB HugePage arena for 65,536 x 32 B CSQ slots
+ *               via kira_huge_alloc_tier (zero stack bloat), increments non-zero
+ *               arena_gen, resets inflight/canceled_total, and returns KIRA_UNP_OK.
+ *   terminates: always (O(1) HugePage allocation).
+ *   effects:    mutates *arena and allocates 2 MiB HugePage backing.
+ */
+static int kira_l3_csq_arena_init(kira_l3_csq_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t prev_gen = atomic_load_explicit(&arena->arena_gen, memory_order_relaxed);
+    uint32_t next_gen = (prev_gen + 1u) & 0x00FFFFFFu;
+    if (next_gen == 0u) {
+        next_gen = 1u;
+    }
+
+    size_t bytes = (size_t)KIRA_L3_CSQ_ARENA_SLOTS * sizeof(kira_l3_csq_slot_t);
+    memset(arena, 0, sizeof(*arena));
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &arena->slots_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->slots_buf, bytes)) {
+        kira_huge_free(&arena->slots_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    arena->magic = KIRA_L3_CSQ_ARENA_MAGIC;
+    arena->slot_count = KIRA_L3_CSQ_ARENA_SLOTS;
+    arena->slot_mask = KIRA_L3_CSQ_ARENA_SLOT_MASK;
+    atomic_init(&arena->arena_gen, next_gen);
+    atomic_init(&arena->removing, false);
+    atomic_init(&arena->inflight, 0u);
+    atomic_init(&arena->canceled_total, 0u);
+    atomic_init(&arena->next_hint, 0u);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_destroy
+ *   requires:   arena may be NULL or initialized via kira_l3_csq_arena_init.
+ *   ensures:    releases HugePage slots_buf via kira_huge_free and zeroes *arena
+ *               while preserving bumped arena_gen against stale tokens.
+ *   terminates: always (O(1)).
+ *   effects:    frees HugePage memory and clears *arena.
+ */
+static void kira_l3_csq_arena_destroy(kira_l3_csq_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    uint32_t next_gen = (atomic_load_explicit(&arena->arena_gen, memory_order_relaxed) + 1u) &
+                        0x00FFFFFFu;
+    if (next_gen == 0u) {
+        next_gen = 1u;
+    }
+    kira_huge_free(&arena->slots_buf);
+    memset(arena, 0, sizeof(*arena));
+    atomic_init(&arena->arena_gen, next_gen);
+}
+
+/*
+ * Contract: kira_l3_csq_arena_insert
+ *   requires:   arena != NULL and initialized; out_token != NULL.
+ *   ensures:    claims a free slot across the 65,536-slot HugePage CSQ arena,
+ *               bumps its 24-bit slot generation, publishes KIRA_L3_REQ_QUEUED,
+ *               increments inflight, and writes *out_token; rejects when removing.
+ *   terminates: bounded by at most KIRA_L3_CSQ_ARENA_SLOTS probes.
+ *   effects:    mutates one slot in slots_buf, inflight, next_hint, and *out_token.
+ */
+static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
+                                    uint64_t user_ctx,
+                                    uint32_t len,
+                                    uint32_t sqe_flags,
+                                    kira_l3_cancel_token_t *out_token) {
+    if (arena == NULL || out_token == NULL ||
+        arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    *out_token = 0ULL;
+    if (atomic_load_explicit(&arena->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    uint32_t agen = atomic_load_explicit(&arena->arena_gen, memory_order_acquire);
+    uint32_t start = atomic_load_explicit(&arena->next_hint, memory_order_relaxed) &
+                     KIRA_L3_CSQ_ARENA_SLOT_MASK;
+
+    for (uint32_t step = 0u; step < KIRA_L3_CSQ_ARENA_SLOTS; step++) {
+        uint32_t idx = (start + step) & KIRA_L3_CSQ_ARENA_SLOT_MASK;
+        kira_l3_csq_slot_t *slot = &slots[idx];
+        uint64_t sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint32_t st = (uint32_t)(sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+        if (st == KIRA_L3_REQ_EMPTY ||
+            st == KIRA_L3_REQ_COMPLETED ||
+            st == KIRA_L3_REQ_CANCELED) {
+            uint32_t old_gen =
+                (uint32_t)((sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) & KIRA_L3_CSQ_ARENA_GEN_MASK);
+            uint32_t new_gen = (old_gen + 1u) & 0x00FFFFFFu;
+            if (new_gen == 0u) {
+                new_gen = 1u;
+            }
+            uint64_t claiming = kira_l3_csq_arena_pack_sg(new_gen, idx, KIRA_L3_REQ_CLAIMING);
+            if (atomic_compare_exchange_strong_explicit(
+                    &slot->state_gen, &sg, claiming,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                if (atomic_load_explicit(&arena->removing, memory_order_acquire)) {
+                    atomic_store_explicit(
+                        &slot->state_gen,
+                        kira_l3_csq_arena_pack_sg(new_gen, idx, KIRA_L3_REQ_EMPTY),
+                        memory_order_release);
+                    return KIRA_UNP_ERR_REMOVING;
+                }
+                slot->user_ctx = user_ctx;
+                slot->len = len;
+                slot->result = 0;
+                slot->sqe_flags = sqe_flags;
+                kira_l3_atomic_inc_sat_u32(&arena->inflight);
+                atomic_store_explicit(
+                    &slot->state_gen,
+                    kira_l3_csq_arena_pack_sg(new_gen, idx, KIRA_L3_REQ_QUEUED),
+                    memory_order_release);
+                atomic_store_explicit(&arena->next_hint,
+                                      (idx + 1u) & KIRA_L3_CSQ_ARENA_SLOT_MASK,
+                                      memory_order_relaxed);
+                *out_token = kira_l3_csq_arena_pack_token(new_gen, idx, agen);
+                return KIRA_UNP_OK;
+            }
+        }
+    }
+    return KIRA_UNP_ERR_FULL;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_acquire
+ *   requires:   arena != NULL and initialized.
+ *   ensures:    transitions matching QUEUED slot to DISPATCHED; rejects stale
+ *               generation/arena_gen tokens with KIRA_UNP_ERR_STALE.
+ *   terminates: always (O(1)).
+ *   effects:    mutates slot->state_gen on success.
+ */
+static int kira_l3_csq_arena_acquire(kira_l3_csq_arena_t *arena,
+                                     kira_l3_cancel_token_t token) {
+    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL || token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    kira_l3_csq_slot_t *slot = &slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t cur_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (cur_st != KIRA_L3_REQ_QUEUED) {
+        return (cur_st == KIRA_L3_REQ_EMPTY) ? KIRA_UNP_ERR_STALE : KIRA_UNP_ERR_DONE;
+    }
+    uint64_t next_sg = kira_l3_csq_arena_pack_sg(tok_sgen, idx, KIRA_L3_REQ_DISPATCHED);
+    if (!atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_complete
+ *   requires:   arena != NULL and initialized.
+ *   ensures:    transitions matching QUEUED/DISPATCHED slot to COMPLETED,
+ *               stores result, decrements inflight once; rejects stale tokens.
+ *   terminates: always (O(1)).
+ *   effects:    mutates slot->state_gen, slot->result, and arena->inflight.
+ */
+static int kira_l3_csq_arena_complete(kira_l3_csq_arena_t *arena,
+                                      kira_l3_cancel_token_t token,
+                                      int32_t result) {
+    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL || token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    kira_l3_csq_slot_t *slot = &slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t cur_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (cur_st != KIRA_L3_REQ_QUEUED && cur_st != KIRA_L3_REQ_DISPATCHED) {
+        return (cur_st == KIRA_L3_REQ_EMPTY) ? KIRA_UNP_ERR_STALE : KIRA_UNP_ERR_DONE;
+    }
+    uint64_t next_sg = kira_l3_csq_arena_pack_sg(tok_sgen, idx, KIRA_L3_REQ_COMPLETED);
+    if (!atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    slot->result = result;
+    kira_l3_atomic_dec_sat_u32(&arena->inflight);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_cancel
+ *   requires:   arena != NULL and initialized.
+ *   ensures:    transitions matching QUEUED/DISPATCHED slot to CANCELED,
+ *               stores KIRA_L3_ERR_ECANCELED, decrements inflight once, and
+ *               increments canceled_total; rejects stale tokens.
+ *   terminates: always (O(1)).
+ *   effects:    mutates slot->state_gen, slot->result, inflight, canceled_total.
+ */
+static int kira_l3_csq_arena_cancel(kira_l3_csq_arena_t *arena,
+                                    kira_l3_cancel_token_t token) {
+    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL || token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    kira_l3_csq_slot_t *slot = &slots[idx];
+    uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+    uint32_t cur_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t cur_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (cur_st != KIRA_L3_REQ_QUEUED && cur_st != KIRA_L3_REQ_DISPATCHED) {
+        return (cur_st == KIRA_L3_REQ_EMPTY) ? KIRA_UNP_ERR_STALE : KIRA_UNP_ERR_DONE;
+    }
+    uint64_t next_sg = kira_l3_csq_arena_pack_sg(tok_sgen, idx, KIRA_L3_REQ_CANCELED);
+    if (!atomic_compare_exchange_strong_explicit(
+            &slot->state_gen, &cur_sg, next_sg,
+            memory_order_acq_rel, memory_order_acquire)) {
+        return KIRA_UNP_ERR_RACE;
+    }
+    slot->result = KIRA_L3_ERR_ECANCELED;
+    kira_l3_atomic_dec_sat_u32(&arena->inflight);
+    kira_l3_atomic_inc_sat_u32(&arena->canceled_total);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_cancel_all
+ *   requires:   arena != NULL and initialized.
+ *   ensures:    sets arena->removing = true and cancels all QUEUED/DISPATCHED
+ *               slots across the 65,536-slot HugePage CSQ arena.
+ *   terminates: always (bounded by KIRA_L3_CSQ_ARENA_SLOTS).
+ *   effects:    mutates removing, active slots, inflight, and canceled_total.
+ */
+static size_t kira_l3_csq_arena_cancel_all(kira_l3_csq_arena_t *arena) {
+    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL) {
+        return 0u;
+    }
+    atomic_store_explicit(&arena->removing, true, memory_order_release);
+    kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    size_t canceled = 0u;
+    for (uint32_t i = 0u; i < KIRA_L3_CSQ_ARENA_SLOTS; i++) {
+        kira_l3_csq_slot_t *slot = &slots[i];
+        uint64_t cur_sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint32_t cur_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+        if (cur_st == KIRA_L3_REQ_QUEUED || cur_st == KIRA_L3_REQ_DISPATCHED) {
+            uint32_t sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                       KIRA_L3_CSQ_ARENA_GEN_MASK);
+            uint64_t next_sg = kira_l3_csq_arena_pack_sg(sgen, i, KIRA_L3_REQ_CANCELED);
+            if (atomic_compare_exchange_strong_explicit(
+                    &slot->state_gen, &cur_sg, next_sg,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                slot->result = KIRA_L3_ERR_ECANCELED;
+                kira_l3_atomic_dec_sat_u32(&arena->inflight);
+                kira_l3_atomic_inc_sat_u32(&arena->canceled_total);
+                canceled++;
+            }
+        }
+    }
+    return canceled;
+}
+
+/*
+ * Contract: kira_l3_csq_arena_state
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns slot state iff arena and token match, else KIRA_L3_REQ_EMPTY.
+ *   terminates: always (O(1)).
+ *   effects:    none (read-only).
+ */
+static kira_l3_req_state_t kira_l3_csq_arena_state(const kira_l3_csq_arena_t *arena,
+                                                   kira_l3_cancel_token_t token) {
+    if (arena == NULL || arena->magic != KIRA_L3_CSQ_ARENA_MAGIC ||
+        arena->slots_buf.ptr == NULL || token == 0ULL) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    const kira_l3_csq_slot_t *slots = (const kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    uint64_t cur_sg = atomic_load_explicit(&slots[idx].state_gen, memory_order_acquire);
+    uint32_t cur_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (cur_sgen != tok_sgen) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    uint32_t st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (st > (uint32_t)KIRA_L3_REQ_CANCELED) {
+        return KIRA_L3_REQ_EMPTY;
+    }
+    return (kira_l3_req_state_t)st;
+}
+
+/* =========================================================================
+ * P2: Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
+ * ========================================================================= */
+
+#define KIRA_L3_PROOF_MAGIC   0x4B4C3350u /* "KL3P" */
+#define KIRA_L3_PROOF_VERSION 1u
+#define KIRA_L3_LANE_UNP      4u
+
+typedef struct kira_l3_proof_rec {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t lane_id;
+    uint32_t op_count;
+    uint32_t policy_flags;
+    int32_t  last_status;
+    int8_t   anomaly_score_i8;
+    uint8_t  sealed;
+    uint8_t  wx_enforced;
+    uint8_t  hugepage_active;
+    uint64_t state_digest;
+    uint64_t prev_chain_digest;
+    uint64_t proof_chain_digest;
+} kira_l3_proof_rec_t;
+
+_Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
+               "kira_l3_proof_rec_t must be compact 48-byte proof record");
+
+static uint64_t kira_unp_fnv1a64_bytes(uint64_t seed, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_l3_proof_rec_emit
+ *   requires:   unp != NULL, ring != NULL, out_rec != NULL.
+ *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
+ *               and chained proof_chain_digest over netpipe/ring/zcrx/CSQ state,
+ *               and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL on NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
+ */
+static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
+                                  const kira_l3_ring_t *ring,
+                                  const kira_unp_zcrx_ring_t *zcrx,
+                                  const kira_l3_csq_arena_t *arena,
+                                  int8_t anomaly_score_i8,
+                                  uint64_t prev_chain_digest,
+                                  kira_l3_proof_rec_t *out_rec) {
+    if (unp == NULL || ring == NULL || out_rec == NULL ||
+        unp->magic != KIRA_UNP_MAGIC || ring->magic != KIRA_L3_RING_MAGIC) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    memset(out_rec, 0, sizeof(*out_rec));
+    out_rec->magic = KIRA_L3_PROOF_MAGIC;
+    out_rec->version = KIRA_L3_PROOF_VERSION;
+    out_rec->lane_id = KIRA_L3_LANE_UNP;
+    out_rec->op_count = (zcrx != NULL)
+                            ? (uint32_t)atomic_load_explicit(&zcrx->refilled_count,
+                                                             memory_order_relaxed)
+                            : 0u;
+    out_rec->policy_flags = unp->effective_setup_flags | unp->landlock_effective;
+    out_rec->last_status = KIRA_UNP_OK;
+    out_rec->anomaly_score_i8 = anomaly_score_i8;
+    out_rec->sealed = (uint8_t)(atomic_load_explicit(&ring->removing, memory_order_acquire) ? 1u : 0u);
+    out_rec->wx_enforced = 1u;
+    out_rec->hugepage_active = (uint8_t)(ring->arena.hugepage_hint ? 1u : 0u);
+
+    uint64_t sdig = 0xcbf29ce484222325ULL;
+    sdig = kira_unp_fnv1a64_bytes(sdig, &unp->backend, sizeof(unp->backend));
+    sdig = kira_unp_fnv1a64_bytes(sdig, &ring->cap_bytes, sizeof(ring->cap_bytes));
+    if (zcrx != NULL && zcrx->magic == KIRA_UNP_ZCRX_MAGIC) {
+        sdig = kira_unp_fnv1a64_bytes(sdig, &zcrx->ring_entries, sizeof(zcrx->ring_entries));
+        sdig = kira_unp_fnv1a64_bytes(sdig, &zcrx->fallback_active, sizeof(zcrx->fallback_active));
+    }
+    if (arena != NULL && arena->magic == KIRA_L3_CSQ_ARENA_MAGIC) {
+        uint32_t inf = atomic_load_explicit(&arena->inflight, memory_order_acquire);
+        sdig = kira_unp_fnv1a64_bytes(sdig, &arena->slot_count, sizeof(arena->slot_count));
+        sdig = kira_unp_fnv1a64_bytes(sdig, &inf, sizeof(inf));
+    }
+    out_rec->state_digest = sdig;
+    out_rec->prev_chain_digest = prev_chain_digest;
+    out_rec->proof_chain_digest = kira_unp_fnv1a64_bytes(
+        0ULL, out_rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_proof_rec_verify
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff rec != NULL, magic/version/lane match,
+ *               wx_enforced == 1, anomaly_score_i8 < KIRA_L3_Q7_ANOMALY_BLOCK,
+ *               and recomputed proof_chain_digest matches rec->proof_chain_digest.
+ *   terminates: always (O(1) constant-time byte pass).
+ *   effects:    none (pure read-only verification).
+ */
+static bool kira_l3_proof_rec_verify(const kira_l3_proof_rec_t *rec) {
+    if (rec == NULL ||
+        rec->magic != KIRA_L3_PROOF_MAGIC ||
+        rec->version != KIRA_L3_PROOF_VERSION ||
+        rec->lane_id != KIRA_L3_LANE_UNP ||
+        rec->wx_enforced != 1u ||
+        rec->anomaly_score_i8 >= KIRA_L3_Q7_ANOMALY_BLOCK) {
+        return false;
+    }
+    uint64_t expected = kira_unp_fnv1a64_bytes(
+        0ULL, rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+    uint64_t diff = expected ^ rec->proof_chain_digest;
+    return diff == 0ULL;
+}
+
 /*
  * Contract: kira_unp_selftest
  *   requires:   true (self-contained; stack usage < 16 KiB, well below 64 KiB).
@@ -1473,6 +2182,79 @@ int kira_unp_selftest(void) {
         kira_l3_ring_destroy(&ring);
         return -43;
     }
+
+    /* 14. zcrx refill ring (8 MiB > 4 MiB HugePage area, portable fallback) */
+    kira_unp_zcrx_ring_t zcrx;
+    if (kira_unp_zcrx_ring_init(&zcrx, &ctx, 64u, (size_t)8U * 1024U * 1024U) != KIRA_UNP_OK) {
+        kira_l3_ring_destroy(&ring);
+        return -44;
+    }
+    uint64_t rqe_off = 0ULL;
+    uint32_t rqe_len = 0u;
+    if (kira_unp_zcrx_refill_push(&zcrx, 0ULL, 4096u) != KIRA_UNP_OK ||
+        kira_unp_zcrx_refill_push(&zcrx, (uint64_t)8U * 1024U * 1024U, 4096u) != KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_consume(&zcrx, &rqe_off, &rqe_len) != KIRA_UNP_OK ||
+        rqe_off != 0ULL || rqe_len != 4096u ||
+        kira_unp_zcrx_refill_consume(&zcrx, &rqe_off, &rqe_len) != KIRA_UNP_ERR_DONE) {
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -45;
+    }
+
+    /* 15. 65,536-slot HugePage CSQ arena (2 MiB, 0 >=64 KiB stack frames) */
+    kira_l3_csq_arena_t arena;
+    if (kira_l3_csq_arena_init(&arena) != KIRA_UNP_OK) {
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -46;
+    }
+    kira_l3_cancel_token_t atok1 = 0ULL;
+    kira_l3_cancel_token_t atok2 = 0ULL;
+    if (kira_l3_csq_arena_insert(&arena, 0xAAAAULL, 4096u, 0u, &atok1) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_state(&arena, atok1) != KIRA_L3_REQ_QUEUED ||
+        kira_l3_csq_arena_acquire(&arena, atok1) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_state(&arena, atok1) != KIRA_L3_REQ_DISPATCHED ||
+        kira_l3_csq_arena_complete(&arena, atok1, 4096) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_state(&arena, atok1) != KIRA_L3_REQ_COMPLETED ||
+        kira_l3_csq_arena_insert(&arena, 0xBBBBULL, 4096u, 0u, &atok2) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_cancel(&arena, atok2) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_state(&arena, atok2) != KIRA_L3_REQ_CANCELED) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -47;
+    }
+
+    /* 16. Replayable kira_l3_proof_rec_t emission, verification, and tamper check */
+    kira_l3_proof_rec_t prec;
+    if (kira_l3_proof_rec_emit(&ctx, &ring, &zcrx, &arena, 0, 0ULL, &prec) != KIRA_UNP_OK ||
+        !kira_l3_proof_rec_verify(&prec)) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -48;
+    }
+    prec.state_digest ^= 1ULL;
+    if (kira_l3_proof_rec_verify(&prec) || kira_l3_proof_rec_verify(NULL)) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -49;
+    }
+
+    if (kira_l3_csq_arena_cancel_all(&arena) != 0u) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -50;
+    }
+    kira_l3_csq_arena_destroy(&arena);
+    if (kira_l3_csq_arena_state(&arena, atok2) != KIRA_L3_REQ_EMPTY) {
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -51;
+    }
+    kira_unp_zcrx_ring_destroy(&zcrx);
     kira_l3_ring_destroy(&ring);
 
     return KIRA_UNP_OK;

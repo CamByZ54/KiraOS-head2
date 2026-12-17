@@ -1760,6 +1760,101 @@ int kira_ldso_apply_relr(uint8_t *image_buf,
 }
 
 /*
+ * Allocate a 2 MiB HugePage-backed dynamic-linker arena via kira_hugepage.h.
+ *
+ * Contract:
+ *   requires:   out_arena != NULL is writable; min_bytes > 0.
+ *   ensures:    On KIRA_LDSO_OK, *out_arena holds a valid allocation of at least
+ *               max(min_bytes, KIRA_HUGEPAGE_SIZE) bytes (2 MiB MADV_HUGEPAGE
+ *               tier when POSIX mmap succeeds, no 4 MiB cap) and satisfies
+ *               kira_huge_truss_buf_valid(out_arena, min_bytes).
+ *               On error, *out_arena is zeroed and no memory is leaked.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Allocates memory via kira_huge_alloc_tier and mutates *out_arena.
+ */
+int kira_ldso_huge_arena_alloc(size_t min_bytes,
+                               bool zero_init,
+                               kira_huge_buf_t *out_arena) {
+    if (out_arena == NULL || min_bytes == 0U) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    out_arena->ptr = NULL;
+    out_arena->mapped_len = 0U;
+    out_arena->hugepage_hint = false;
+
+    size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, zero_init, out_arena)) {
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    if (!kira_huge_truss_buf_valid(out_arena, min_bytes)) {
+        kira_huge_free(out_arena);
+        return KIRA_LDSO_ERR_OVERFLOW;
+    }
+    return KIRA_LDSO_OK;
+}
+
+/*
+ * Release a 2 MiB HugePage-backed dynamic-linker arena.
+ *
+ * Contract:
+ *   requires:   arena == NULL or points to a kira_huge_buf_t from kira_ldso_huge_arena_alloc.
+ *   ensures:    Frees backing memory (munmap or free) and zeroes *arena when non-NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Releases memory and mutates *arena.
+ */
+void kira_ldso_huge_arena_free(kira_huge_buf_t *arena) {
+    kira_huge_free(arena);
+}
+
+/*
+ * Allocate a 2 MiB HugePage-backed ELF image arena and apply DT_RELR relocations.
+ *
+ * Contract:
+ *   requires:   out_arena != NULL is writable; image_size > 0; relr_table readable
+ *               for relrsz bytes when relrsz > 0; out_applied == NULL || writable.
+ *   ensures:    On KIRA_LDSO_OK, *out_arena holds a zero-initialized 2 MiB-tiered
+ *               arena with all DT_RELR slots relocated by load_bias and *out_applied
+ *               set to the applied relocation count. On error, *out_arena is freed/zeroed.
+ *   terminates: Always terminates in O((relrsz / relrent) * 64) time.
+ *   effects:    Allocates a 2 MiB HugePage arena, applies DT_RELR, and mutates *out_arena.
+ */
+int kira_ldso_apply_relr_huge_arena(const void *relr_table,
+                                    size_t relrsz,
+                                    size_t relrent,
+                                    size_t image_size,
+                                    uint64_t load_bias,
+                                    kira_huge_buf_t *out_arena,
+                                    size_t *out_applied) {
+    if (out_applied != NULL) {
+        *out_applied = 0U;
+    }
+    if (out_arena == NULL || image_size == 0U) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+
+    int alloc_rc = kira_ldso_huge_arena_alloc(image_size, true, out_arena);
+    if (alloc_rc != KIRA_LDSO_OK) {
+        return alloc_rc;
+    }
+
+    int rc = kira_ldso_apply_relr((uint8_t *)out_arena->ptr,
+                                  image_size,
+                                  load_bias,
+                                  relr_table,
+                                  relrsz,
+                                  relrent,
+                                  out_applied);
+    if (rc != KIRA_LDSO_OK) {
+        kira_ldso_huge_arena_free(out_arena);
+        return rc;
+    }
+    if (out_arena->mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_advise_collapse(out_arena->ptr, out_arena->mapped_len);
+    }
+    return KIRA_LDSO_OK;
+}
+
+/*
  * Map a KIRA_LDSO_* status code to a static human-readable string.
  *
  * Contract:

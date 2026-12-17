@@ -213,12 +213,32 @@ void kira_vkdesc_pool_destroy(kira_vkdesc_pool_t *pool)
 }
 
 /*
+ * Contract: kira_vkdesc_hash_u32
+ *   requires:   none.
+ *   ensures:    returns 32-bit avalanche mix of x for open-addressed probing.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline uint32_t kira_vkdesc_hash_u32(uint32_t x)
+{
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+/*
  * Contract: kira_vkdesc_validate_layout
  *   requires:   layout != NULL, layout->bindings != NULL, layout->binding_count > 0.
  *   ensures:    verifies binding uniqueness, valid types/stages/flags, variable-count
  *               placement, and overflow-free per-type descriptor sums.
- *   terminates: always, in O(binding_count^2) time.
- *   effects:    writes out_type_totals if non-NULL; no pool mutation.
+ *   terminates: always, in O(binding_count) expected time (bitset for bindings < 4096,
+ *               open-addressed hash-set fallback for bindings >= 4096).
+ *   effects:    writes out_type_totals if non-NULL; may transiently allocate and free
+ *               a hash buffer via kira_huge_alloc when binding_count > 128 and any
+ *               binding >= 4096; no pool mutation.
  */
 kira_vkdesc_status_t kira_vkdesc_validate_layout(
     const kira_vkdesc_set_layout_t *layout,
@@ -237,31 +257,114 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
     uint32_t totals[KIRA_VKDESC_TYPE_COUNT];
     memset(totals, 0, sizeof(totals));
 
+    /* O(B) duplicate-binding tracking:
+     * - Fast path: 4096-bit stack bitset (512 B) covers bindings 0..4095.
+     * - Fallback for bindings >= 4096: open-addressed hash set using stack
+     *   storage (256 slots, ~1 KiB) for binding_count <= 128, or lazy
+     *   kira_huge_alloc for larger layouts. Total stack frame < 2 KiB. */
+    uint64_t seen_bits[64];
+    memset(seen_bits, 0, sizeof(seen_bits));
+
+    uint32_t stack_ht_keys[256];
+    uint64_t stack_ht_used[4];
+    bool stack_ht_inited = false;
+
+    kira_huge_buf_t ht_buf;
+    memset(&ht_buf, 0, sizeof(ht_buf));
+    uint32_t *ht_keys = NULL;
+    uint64_t *ht_used_bits = NULL;
+    uint32_t ht_cap = 0u;
+
     uint32_t max_binding_num = 0u;
     bool has_variable_count = false;
     uint32_t variable_count_binding = 0u;
     uint32_t grand_total = 0u;
+    kira_vkdesc_status_t st = KIRA_VKDESC_OK;
 
     for (uint32_t i = 0u; i < layout->binding_count; ++i) {
         const kira_vkdesc_binding_t *b = &layout->bindings[i];
 
         if (!kira_vkdesc_type_valid(b->type)) {
-            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            goto cleanup;
         }
         if (b->descriptor_count == 0u) {
-            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            goto cleanup;
         }
         if (b->stage_flags == 0u || (b->stage_flags & ~known_stages) != 0u) {
-            return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+            goto cleanup;
         }
         if ((b->binding_flags & ~known_binding_flags) != 0u) {
-            return KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS;
+            st = KIRA_VKDESC_ERR_UNSUPPORTED_FLAGS;
+            goto cleanup;
         }
 
-        /* Duplicate binding number check */
-        for (uint32_t j = 0u; j < i; ++j) {
-            if (layout->bindings[j].binding == b->binding) {
-                return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        /* Duplicate binding number check in O(1) expected time */
+        if (b->binding < 4096u) {
+            uint32_t word = b->binding >> 6u;
+            uint64_t bit = (uint64_t)1u << (b->binding & 63u);
+            if ((seen_bits[word] & bit) != 0u) {
+                st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+                goto cleanup;
+            }
+            seen_bits[word] |= bit;
+        } else {
+            if (!ht_keys) {
+                if (layout->binding_count <= 128u) {
+                    if (!stack_ht_inited) {
+                        memset(stack_ht_used, 0, sizeof(stack_ht_used));
+                        stack_ht_inited = true;
+                    }
+                    ht_keys = stack_ht_keys;
+                    ht_used_bits = stack_ht_used;
+                    ht_cap = 256u;
+                } else {
+                    if (layout->binding_count > (UINT32_MAX / 4u)) {
+                        st = KIRA_VKDESC_ERR_OVERFLOW;
+                        goto cleanup;
+                    }
+                    uint32_t need = layout->binding_count * 2u;
+                    uint32_t cap = 256u;
+                    while (cap < need) {
+                        cap <<= 1u;
+                    }
+                    size_t keys_bytes = (size_t)cap * sizeof(uint32_t);
+                    size_t bits_bytes = (size_t)(cap / 64u) * sizeof(uint64_t);
+                    if (keys_bytes > SIZE_MAX - bits_bytes) {
+                        st = KIRA_VKDESC_ERR_OVERFLOW;
+                        goto cleanup;
+                    }
+                    size_t total_bytes = keys_bytes + bits_bytes;
+                    if (!kira_huge_alloc(total_bytes, true, &ht_buf) ||
+                        !kira_huge_truss_buf_valid(&ht_buf, total_bytes)) {
+                        kira_huge_free(&ht_buf);
+                        st = KIRA_VKDESC_ERR_HOST_OOM;
+                        goto cleanup;
+                    }
+                    ht_keys = (uint32_t *)ht_buf.ptr;
+                    ht_used_bits = (uint64_t *)((uint8_t *)ht_buf.ptr + keys_bytes);
+                    memset(ht_used_bits, 0, bits_bytes);
+                    ht_cap = cap;
+                }
+            }
+
+            uint32_t mask = ht_cap - 1u;
+            uint32_t idx = kira_vkdesc_hash_u32(b->binding) & mask;
+            for (;;) {
+                uint32_t u_word = idx >> 6u;
+                uint64_t u_bit = (uint64_t)1u << (idx & 63u);
+                if ((ht_used_bits[u_word] & u_bit) == 0u) {
+                    ht_used_bits[u_word] |= u_bit;
+                    ht_keys[idx] = b->binding;
+                    break;
+                }
+                if (ht_keys[idx] == b->binding) {
+                    st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+                    goto cleanup;
+                }
+                idx = (idx + 1u) & mask;
             }
         }
 
@@ -272,7 +375,8 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
         if ((b->binding_flags & KIRA_VKDESC_BINDING_VARIABLE_COUNT) != 0u) {
             if (has_variable_count) {
                 /* Vulkan spec: at most one VARIABLE_DESCRIPTOR_COUNT binding */
-                return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+                st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+                goto cleanup;
             }
             has_variable_count = true;
             variable_count_binding = b->binding;
@@ -281,7 +385,8 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
         /* Checked addition per descriptor type and across all bindings */
         if (b->descriptor_count > UINT32_MAX - totals[b->type] ||
             b->descriptor_count > UINT32_MAX - grand_total) {
-            return KIRA_VKDESC_ERR_OVERFLOW;
+            st = KIRA_VKDESC_ERR_OVERFLOW;
+            goto cleanup;
         }
         totals[b->type] += b->descriptor_count;
         grand_total += b->descriptor_count;
@@ -289,14 +394,19 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
 
     /* Vulkan spec: VARIABLE_DESCRIPTOR_COUNT must be the highest binding */
     if (has_variable_count && variable_count_binding != max_binding_num) {
-        return KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        st = KIRA_VKDESC_ERR_INVALID_LAYOUT;
+        goto cleanup;
     }
 
     if (out_type_totals) {
         memcpy(out_type_totals, totals, sizeof(totals));
     }
 
-    return KIRA_VKDESC_OK;
+cleanup:
+    if (ht_buf.ptr) {
+        kira_huge_free(&ht_buf);
+    }
+    return st;
 }
 
 /*
@@ -304,7 +414,7 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
  *   requires:   pool != NULL && pool->initialized && layout != NULL && out_set != NULL.
  *   ensures:    atomically checks capacity and overflow before mutating pool state;
  *               returns generational set handle on KIRA_VKDESC_OK.
- *   terminates: always, in O(binding_count^2) time.
+ *   terminates: always, in O(binding_count) expected time.
  *   effects:    mutates *pool and *out_set.
  */
 kira_vkdesc_status_t kira_vkdesc_alloc_set(

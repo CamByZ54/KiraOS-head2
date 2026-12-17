@@ -1007,6 +1007,409 @@ kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
     return kira_spv_parse_bytes_ex(bytes, byte_len, NULL, NULL, out);
 }
 
+/* =========================================================================
+ * Persistent 2 MiB HugePage Ring Reuse & Deterministic SHA-256 Proof Digest
+ * ========================================================================= */
+
+static kira_huge_buf_t g_spv_persistent_ring = { 0 };
+static int             g_spv_ring_busy       = 0;
+
+/*
+ * Contract: kira_spv_ring_acquire
+ *   requires:   out_ring != NULL && out_is_persistent != NULL.
+ *   ensures:    on true, *out_ring holds a valid >= 2 MiB buffer satisfying
+ *               kira_huge_truss_buf_valid(..., KIRA_HUGEPAGE_SIZE); reuses
+ *               the persistent mmap'd 2 MiB ring when uncontended to eliminate
+ *               per-shader mmap/munmap churn, or allocates a local fallback.
+ *   terminates: O(1).
+ *   effects:    may acquire g_spv_ring_busy and allocate 2 MiB ring buffer.
+ */
+static bool kira_spv_ring_acquire(kira_huge_buf_t *out_ring, bool *out_is_persistent) {
+    if (out_ring == NULL || out_is_persistent == NULL) {
+        return false;
+    }
+    memset(out_ring, 0, sizeof(*out_ring));
+    *out_is_persistent = false;
+
+    if (__atomic_exchange_n(&g_spv_ring_busy, 1, __ATOMIC_ACQUIRE) == 0) {
+        if (g_spv_persistent_ring.ptr == NULL) {
+            if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &g_spv_persistent_ring) ||
+                !kira_huge_truss_buf_valid(&g_spv_persistent_ring, KIRA_HUGEPAGE_SIZE)) {
+                kira_huge_free(&g_spv_persistent_ring);
+                __atomic_store_n(&g_spv_ring_busy, 0, __ATOMIC_RELEASE);
+                return false;
+            }
+        }
+        *out_ring = g_spv_persistent_ring;
+        *out_is_persistent = true;
+        return true;
+    }
+
+    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, out_ring) ||
+        !kira_huge_truss_buf_valid(out_ring, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(out_ring);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_spv_ring_release
+ *   requires:   ring != NULL.
+ *   ensures:    if is_persistent and ring is mmap-backed (mapped_len > 0), retains
+ *               the 2 MiB ring in g_spv_persistent_ring for subsequent shaders
+ *               and releases g_spv_ring_busy; otherwise frees ring.
+ *   terminates: O(1).
+ *   effects:    may release g_spv_ring_busy or free/unmap *ring.
+ */
+static void kira_spv_ring_release(kira_huge_buf_t *ring, bool is_persistent) {
+    if (ring == NULL) {
+        return;
+    }
+    if (is_persistent) {
+        if (g_spv_persistent_ring.mapped_len == 0u) {
+            kira_huge_free(&g_spv_persistent_ring);
+        }
+        memset(ring, 0, sizeof(*ring));
+        __atomic_store_n(&g_spv_ring_busy, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    kira_huge_free(ring);
+}
+
+#define KIRA_SPV_PROOF_MAGIC   UINT32_C(0x4B535056) /* "KSPV" */
+#define KIRA_SPV_PROOF_VERSION UINT32_C(1)
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t header_bound;
+    uint32_t capability_mask;
+    uint64_t word_count;
+    uint64_t instruction_count;
+    uint8_t  digest[32];
+} kira_spv_proof_t;
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t total_len;
+    uint8_t  buffer[64];
+    size_t   buffer_len;
+} spv_sha256_ctx_t;
+
+/*
+ * Contract: spv_rotr32
+ *   requires:   none.
+ *   ensures:    rotates 32-bit word x right by (n & 31) bits without shift UB.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint32_t spv_rotr32(uint32_t x, uint32_t n) {
+    n &= 31u;
+    return (n == 0u) ? x : ((x >> n) | (x << (32u - n)));
+}
+
+/*
+ * Contract: spv_write_le32
+ *   requires:   p != NULL with >= 4 writable bytes.
+ *   ensures:    encodes v as 4 little-endian bytes at p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
+static inline void spv_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/*
+ * Contract: spv_write_le64
+ *   requires:   p != NULL with >= 8 writable bytes.
+ *   ensures:    encodes v as 8 little-endian bytes at p[0..7].
+ *   terminates: O(1).
+ *   effects:    writes p[0..7].
+ */
+static inline void spv_write_le64(uint8_t *p, uint64_t v) {
+    spv_write_le32(p + 0u, (uint32_t)(v & 0xFFFFFFFFu));
+    spv_write_le32(p + 4u, (uint32_t)(v >> 32));
+}
+
+/*
+ * Contract: spv_sha256_transform
+ *   requires:   state != NULL && block != NULL (8 words, 64 bytes).
+ *   ensures:    applies one FIPS 180-4 SHA-256 compression round to state.
+ *   terminates: always (64 fixed rounds).
+ *   effects:    mutates state[0..7].
+ */
+static void spv_sha256_transform(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+        0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+        0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+        0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+        0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+        0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+        0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+        0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        size_t j = (size_t)i * 4u;
+        w[i] = ((uint32_t)block[j] << 24) |
+               ((uint32_t)block[j + 1u] << 16) |
+               ((uint32_t)block[j + 2u] << 8) |
+               ((uint32_t)block[j + 3u]);
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        uint32_t s0 = spv_rotr32(w[i - 15u], 7u) ^ spv_rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        uint32_t s1 = spv_rotr32(w[i - 2u], 17u) ^ spv_rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+
+    for (uint32_t i = 0u; i < 64u; ++i) {
+        uint32_t S1 = spv_rotr32(e, 6u) ^ spv_rotr32(e, 11u) ^ spv_rotr32(e, 25u);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t temp1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = spv_rotr32(a, 2u) ^ spv_rotr32(a, 13u) ^ spv_rotr32(a, 22u);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t temp2 = S0 + maj;
+
+        h = g; g = f; f = e; e = d + temp1;
+        d = c; c = b; b = a; a = temp1 + temp2;
+    }
+
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+/*
+ * Contract: spv_sha256_init
+ *   requires:   ctx != NULL.
+ *   ensures:    initializes SHA-256 IV and counters.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx.
+ */
+static void spv_sha256_init(spv_sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6a09e667u;
+    ctx->state[1] = 0xbb67ae85u;
+    ctx->state[2] = 0x3c6ef372u;
+    ctx->state[3] = 0xa54ff53au;
+    ctx->state[4] = 0x510e527fu;
+    ctx->state[5] = 0x9b05688cu;
+    ctx->state[6] = 0x1f83d9abu;
+    ctx->state[7] = 0x5be0cd19u;
+    ctx->total_len = 0u;
+    ctx->buffer_len = 0u;
+}
+
+/*
+ * Contract: spv_sha256_update
+ *   requires:   ctx != NULL; if len > 0, data != NULL.
+ *   ensures:    absorbs data[0..len-1] into SHA-256 state.
+ *   terminates: always, in O(len) steps.
+ *   effects:    mutates *ctx.
+ */
+static void spv_sha256_update(spv_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (ctx == NULL || data == NULL || len == 0u || ctx->buffer_len >= 64u) {
+        return;
+    }
+    const uint64_t max_bytes = UINT64_MAX >> 3;
+    if (ctx->total_len > max_bytes || (uint64_t)len > (max_bytes - ctx->total_len)) {
+        return;
+    }
+    ctx->total_len += (uint64_t)len;
+    size_t off = 0u;
+    if (ctx->buffer_len > 0u) {
+        size_t need = 64u - ctx->buffer_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->buffer + ctx->buffer_len, data, take);
+        ctx->buffer_len += take;
+        off += take;
+        if (ctx->buffer_len == 64u) {
+            spv_sha256_transform(ctx->state, ctx->buffer);
+            ctx->buffer_len = 0u;
+        }
+    }
+    while (off + 64u <= len) {
+        spv_sha256_transform(ctx->state, data + off);
+        off += 64u;
+    }
+    if (off < len) {
+        ctx->buffer_len = len - off;
+        memcpy(ctx->buffer, data + off, ctx->buffer_len);
+    }
+}
+
+/*
+ * Contract: spv_sha256_final
+ *   requires:   ctx != NULL && out != NULL.
+ *   ensures:    pads message, finalizes digest, and writes 32-byte out.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx and out[0..31].
+ */
+static void spv_sha256_final(spv_sha256_ctx_t *ctx, uint8_t out[32]) {
+    if (ctx == NULL || out == NULL) {
+        return;
+    }
+    if (ctx->buffer_len >= 64u) {
+        ctx->buffer_len = 0u;
+    }
+    uint64_t bit_len = ctx->total_len * 8ULL;
+    ctx->buffer[ctx->buffer_len++] = 0x80u;
+    if (ctx->buffer_len > 56u) {
+        while (ctx->buffer_len < 64u) {
+            ctx->buffer[ctx->buffer_len++] = 0u;
+        }
+        spv_sha256_transform(ctx->state, ctx->buffer);
+        ctx->buffer_len = 0u;
+    }
+    while (ctx->buffer_len < 56u) {
+        ctx->buffer[ctx->buffer_len++] = 0u;
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        ctx->buffer[56u + i] = (uint8_t)((bit_len >> ((7u - i) * 8u)) & 0xFFu);
+    }
+    spv_sha256_transform(ctx->state, ctx->buffer);
+
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        out[i * 4u + 0u] = (uint8_t)((ctx->state[i] >> 24) & 0xFFu);
+        out[i * 4u + 1u] = (uint8_t)((ctx->state[i] >> 16) & 0xFFu);
+        out[i * 4u + 2u] = (uint8_t)((ctx->state[i] >> 8) & 0xFFu);
+        out[i * 4u + 3u] = (uint8_t)(ctx->state[i] & 0xFFu);
+    }
+}
+
+/*
+ * Contract: spv_sha256_u32 / spv_sha256_u64
+ *   requires:   ctx != NULL.
+ *   ensures:    feeds canonical little-endian u32/u64 into SHA-256 stream.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx.
+ */
+static inline void spv_sha256_u32(spv_sha256_ctx_t *ctx, uint32_t v) {
+    uint8_t buf[4];
+    spv_write_le32(buf, v);
+    spv_sha256_update(ctx, buf, sizeof(buf));
+}
+
+static inline void spv_sha256_u64(spv_sha256_ctx_t *ctx, uint64_t v) {
+    uint8_t buf[8];
+    spv_write_le64(buf, v);
+    spv_sha256_update(ctx, buf, sizeof(buf));
+}
+
+/*
+ * Contract: kira_spv_compute_proof
+ *   requires:   mod != NULL && out_proof != NULL.
+ *   ensures:    validates mod header invariants and emits deterministic,
+ *               replayable FIPS 180-4 SHA-256 proof metadata in *out_proof
+ *               over all canonical parsed module fields; returns KIRA_SPV_OK
+ *               on success or KIRA_SPV_ERR_INVALID_ARG on invalid input.
+ *   terminates: bounded by capability_count + entry_point_count + decoration_count.
+ *   effects:    writes *out_proof only (pure read of *mod).
+ */
+static kira_spv_status_t kira_spv_compute_proof(const kira_spv_module_t *mod,
+                                                kira_spv_proof_t *out_proof) {
+    if (mod == NULL || out_proof == NULL ||
+        mod->header.magic != KIRA_SPV_MAGIC ||
+        mod->header.bound == 0u ||
+        mod->header.schema != 0u) {
+        return KIRA_SPV_ERR_INVALID_ARG;
+    }
+
+    memset(out_proof, 0, sizeof(*out_proof));
+    out_proof->magic = KIRA_SPV_PROOF_MAGIC;
+    out_proof->version = KIRA_SPV_PROOF_VERSION;
+    out_proof->header_bound = mod->header.bound;
+    out_proof->capability_mask = mod->capability_mask;
+    out_proof->word_count = (uint64_t)mod->word_count;
+    out_proof->instruction_count = (uint64_t)mod->instruction_count;
+
+    spv_sha256_ctx_t ctx;
+    spv_sha256_init(&ctx);
+
+    spv_sha256_u32(&ctx, KIRA_SPV_PROOF_MAGIC);
+    spv_sha256_u32(&ctx, KIRA_SPV_PROOF_VERSION);
+    spv_sha256_u32(&ctx, mod->header.magic);
+    spv_sha256_u32(&ctx, mod->header.version_raw);
+    spv_sha256_u32(&ctx, mod->header.generator_id);
+    spv_sha256_u32(&ctx, mod->header.bound);
+    spv_sha256_u32(&ctx, mod->header.schema);
+    spv_sha256_u32(&ctx, mod->header.byte_swapped ? 1u : 0u);
+    spv_sha256_u64(&ctx, (uint64_t)mod->word_count);
+    spv_sha256_u64(&ctx, (uint64_t)mod->instruction_count);
+    spv_sha256_u32(&ctx, mod->capability_mask);
+
+    size_t cap_n = (mod->capability_count <= KIRA_SPV_MAX_CAPABILITIES)
+                       ? mod->capability_count : KIRA_SPV_MAX_CAPABILITIES;
+    spv_sha256_u64(&ctx, (uint64_t)cap_n);
+    for (size_t i = 0u; i < cap_n; ++i) {
+        spv_sha256_u32(&ctx, mod->capabilities[i]);
+    }
+
+    size_t ep_n = (mod->entry_point_count <= KIRA_SPV_MAX_ENTRY_POINTS)
+                      ? mod->entry_point_count : KIRA_SPV_MAX_ENTRY_POINTS;
+    spv_sha256_u64(&ctx, (uint64_t)ep_n);
+    for (size_t i = 0u; i < ep_n; ++i) {
+        const kira_spv_entry_point_t *ep = &mod->entry_points[i];
+        spv_sha256_u32(&ctx, ep->execution_model);
+        spv_sha256_u32(&ctx, ep->entry_id);
+        size_t name_len = strnlen(ep->name, KIRA_SPV_ENTRY_NAME_MAX);
+        spv_sha256_u64(&ctx, (uint64_t)name_len);
+        spv_sha256_update(&ctx, (const uint8_t *)ep->name, name_len);
+        size_t if_n = (ep->interface_count <= KIRA_SPV_MAX_INTERFACES)
+                          ? ep->interface_count : KIRA_SPV_MAX_INTERFACES;
+        spv_sha256_u64(&ctx, (uint64_t)if_n);
+        for (size_t j = 0u; j < if_n; ++j) {
+            spv_sha256_u32(&ctx, ep->interfaces[j]);
+        }
+        spv_sha256_u32(&ctx, ep->has_local_size ? 1u : 0u);
+        spv_sha256_u32(&ctx, ep->local_size[0]);
+        spv_sha256_u32(&ctx, ep->local_size[1]);
+        spv_sha256_u32(&ctx, ep->local_size[2]);
+    }
+
+    size_t dec_n = (mod->decoration_count <= KIRA_SPV_MAX_DECORATIONS)
+                       ? mod->decoration_count : KIRA_SPV_MAX_DECORATIONS;
+    spv_sha256_u64(&ctx, (uint64_t)dec_n);
+    for (size_t i = 0u; i < dec_n; ++i) {
+        const kira_spv_decoration_t *dec = &mod->decorations[i];
+        spv_sha256_u32(&ctx, dec->target_id);
+        spv_sha256_u32(&ctx, dec->decoration);
+        spv_sha256_u32(&ctx, dec->has_literal ? 1u : 0u);
+        spv_sha256_u32(&ctx, dec->literal);
+    }
+
+    spv_sha256_u32(&ctx, mod->total_decoration_count);
+    spv_sha256_u32(&ctx, mod->overflow_decoration_count);
+    spv_sha256_u32(&ctx, mod->location_decoration_count);
+    spv_sha256_u32(&ctx, mod->binding_decoration_count);
+    spv_sha256_u32(&ctx, mod->descriptor_set_decoration_count);
+    spv_sha256_u32(&ctx, mod->builtin_decoration_count);
+    spv_sha256_u32(&ctx, mod->extension_count);
+    spv_sha256_u32(&ctx, mod->spec_constant_count);
+    spv_sha256_u32(&ctx, mod->execution_mode_id_count);
+    spv_sha256_u32(&ctx, mod->has_memory_model ? 1u : 0u);
+    spv_sha256_u32(&ctx, mod->addressing_model);
+    spv_sha256_u32(&ctx, mod->memory_model);
+
+    spv_sha256_final(&ctx, out_proof->digest);
+    return KIRA_SPV_OK;
+}
+
 /*
  * Contract: spv_fd_fill_until
  *   requires:   fd >= 0, ring != NULL, ring_cap == KIRA_HUGEPAGE_SIZE,
@@ -1059,10 +1462,11 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
 /*
  * Contract: kira_spv_parse_fd
  *   requires:   fd >= 0, out != NULL.
- *   ensures:    streams SPIR-V binary from fd using a 2 MiB MADV_HUGEPAGE staging ring,
+ *   ensures:    streams SPIR-V binary from fd using a persistent (reused) 2 MiB
+ *               MADV_HUGEPAGE staging ring when uncontended (or local fallback),
  *               validating header and all instructions without loading whole file into RAM.
  *   terminates: strictly advancing stream reads until EOF or error.
- *   effects:    reads fd, allocates/frees 2 MiB HugePage ring, writes *out.
+ *   effects:    reads fd, acquires/releases 2 MiB HugePage ring, writes *out.
  */
 kira_spv_status_t kira_spv_parse_fd(int fd,
                                     kira_spv_visitor_fn visitor,
@@ -1074,9 +1478,8 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     memset(out, 0, sizeof(*out));
 
     kira_huge_buf_t ring_arena = { 0 };
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &ring_arena) ||
-        !kira_huge_truss_buf_valid(&ring_arena, KIRA_HUGEPAGE_SIZE)) {
-        kira_huge_free(&ring_arena);
+    bool is_persistent = false;
+    if (!kira_spv_ring_acquire(&ring_arena, &is_persistent)) {
         return KIRA_SPV_ERR_IO;
     }
     uint8_t *ring = (uint8_t *)ring_arena.ptr;
@@ -1088,12 +1491,12 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     kira_spv_status_t st = spv_fd_fill_until(
         fd, ring, ring_cap, &buf_pos, &buf_len, KIRA_SPV_HEADER_BYTES, &eof);
     if (st != KIRA_SPV_OK) {
-        kira_huge_free(&ring_arena);
+        kira_spv_ring_release(&ring_arena, is_persistent);
         memset(out, 0, sizeof(*out));
         return st;
     }
     if (buf_len < KIRA_SPV_HEADER_BYTES) {
-        kira_huge_free(&ring_arena);
+        kira_spv_ring_release(&ring_arena, is_persistent);
         memset(out, 0, sizeof(*out));
         return KIRA_SPV_ERR_TOO_SMALL;
     }
@@ -1106,7 +1509,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     } else if (magic_be == KIRA_SPV_MAGIC) {
         is_be = true;
     } else {
-        kira_huge_free(&ring_arena);
+        kira_spv_ring_release(&ring_arena, is_persistent);
         memset(out, 0, sizeof(*out));
         return KIRA_SPV_ERR_BAD_MAGIC;
     }
@@ -1119,7 +1522,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     };
     st = kira_spv_validate_header_words(&hdr_reader, is_be, out);
     if (st != KIRA_SPV_OK) {
-        kira_huge_free(&ring_arena);
+        kira_spv_ring_release(&ring_arena, is_persistent);
         memset(out, 0, sizeof(*out));
         return st;
     }
@@ -1202,7 +1605,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
         st = KIRA_SPV_ERR_TRUNCATED;
     }
 
-    kira_huge_free(&ring_arena);
+    kira_spv_ring_release(&ring_arena, is_persistent);
     if (st != KIRA_SPV_OK) {
         memset(out, 0, sizeof(*out));
         return st;
@@ -1923,6 +2326,18 @@ int kira_shader_spirv_layer3_selftest(void) {
     if (kira_spv_parse_words(good_cfg, 26u, mod) != KIRA_SPV_OK) {
         free(mod);
         return -19;
+    }
+
+    kira_spv_proof_t proof_a, proof_b;
+    if (kira_spv_compute_proof(mod, &proof_a) != KIRA_SPV_OK ||
+        proof_a.magic != KIRA_SPV_PROOF_MAGIC ||
+        proof_a.version != KIRA_SPV_PROOF_VERSION ||
+        proof_a.word_count != 26u ||
+        kira_spv_parse_bytes((const uint8_t *)good_cfg, sizeof(good_cfg), mod) != KIRA_SPV_OK ||
+        kira_spv_compute_proof(mod, &proof_b) != KIRA_SPV_OK ||
+        memcmp(proof_a.digest, proof_b.digest, sizeof(proof_a.digest)) != 0) {
+        free(mod);
+        return -23;
     }
 
     uint32_t unclosed_fn[10] = {
