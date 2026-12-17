@@ -20,7 +20,7 @@
  */
 
 #define KIRA_DEX_ADLER_MOD   65521U
-#define KIRA_DEX_ADLER_NMAX  4096U
+#define KIRA_DEX_ADLER_NMAX  5552U
 
 static uint32_t rd_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
@@ -154,6 +154,17 @@ uint32_t kira_dex_adler32(const uint8_t *buf, size_t len) {
             chunk = KIRA_DEX_ADLER_NMAX;
         }
         size_t end = i + chunk;
+        while (i + 8U <= end) {
+            a += (uint32_t)buf[i];      b += a;
+            a += (uint32_t)buf[i + 1U]; b += a;
+            a += (uint32_t)buf[i + 2U]; b += a;
+            a += (uint32_t)buf[i + 3U]; b += a;
+            a += (uint32_t)buf[i + 4U]; b += a;
+            a += (uint32_t)buf[i + 5U]; b += a;
+            a += (uint32_t)buf[i + 6U]; b += a;
+            a += (uint32_t)buf[i + 7U]; b += a;
+            i += 8U;
+        }
         for (; i < end; ++i) {
             a += (uint32_t)buf[i];
             b += a;

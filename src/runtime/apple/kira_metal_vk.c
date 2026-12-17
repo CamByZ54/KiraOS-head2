@@ -1902,7 +1902,7 @@ done:
  * ============================================================================ */
 
 #define KIRA_M4_WIRE_HDR_SIZE 56U /* 24B entry + 32B key_hash */
-#define KIRA_M4_CHUNK_WORDS   256U
+#define KIRA_M4_CHUNK_WORDS   4096U
 
 static const uint32_t m4_crc32_lut[256] = {
     0x00000000U, 0x77073096U, 0xEE0E612CU, 0x990951BAU, 0x076DC419U, 0x706AF48FU, 0xE963A535U, 0x9E6495A3U,
@@ -1962,10 +1962,12 @@ static uint32_t m4_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
  */
 static uint32_t m4_crc32_spirv_words(const uint32_t *spirv, size_t word_count) {
     uint32_t crc = 0xFFFFFFFFU;
-    uint8_t le[4];
     for (size_t i = 0U; i < word_count; i++) {
-        wr_u32_le(le, spirv[i]);
-        crc = m4_crc32_update(crc, le, sizeof(le));
+        uint32_t w = spirv[i];
+        crc = (crc >> 8) ^ m4_crc32_lut[(crc ^ (w & 0xFFU)) & 0xFFU];
+        crc = (crc >> 8) ^ m4_crc32_lut[(crc ^ ((w >> 8) & 0xFFU)) & 0xFFU];
+        crc = (crc >> 8) ^ m4_crc32_lut[(crc ^ ((w >> 16) & 0xFFU)) & 0xFFU];
+        crc = (crc >> 8) ^ m4_crc32_lut[(crc ^ ((w >> 24) & 0xFFU)) & 0xFFU];
     }
     return ~crc;
 }

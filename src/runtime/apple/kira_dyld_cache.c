@@ -1681,12 +1681,14 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
         hhdr.mask  = ht_cap - 1u;
         memcpy(ht_tail, &hhdr, sizeof(hhdr));
         uint32_t *ht_slots = (uint32_t *)(ht_tail + sizeof(hhdr));
-        for (uint32_t s = 0u; s < ht_cap; s++) {
-            ht_slots[s] = KIRA_DYLD_IMG_HT_EMPTY;
-        }
+        memset(ht_slots, 0xFF, (size_t)ht_slots_bytes);
 
         uint64_t img_off = (uint64_t)out_index->hdr.images_offset;
         uint64_t buf_len = (uint64_t)len;
+        uint32_t last_path_off = 0u;
+        size_t last_path_len = 0u;
+        uint64_t last_hash = 0u;
+        bool has_last_path = false;
         for (uint32_t i = 0; i < out_index->image_count; i++) {
             const uint8_t *e = buf + (size_t)(img_off + (uint64_t)i * (uint64_t)DYLD_IMAGE_ENTRY_SIZE);
             uint64_t vm_addr  = read_le64(e + 0u);
@@ -1702,20 +1704,32 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
                 kira_dyld_free_index(out_index);
                 return KIRA_DYLD_ERR_BOUNDS;
             }
-            size_t max_rem = (size_t)(buf_len - (uint64_t)path_off);
-            if (max_rem > (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u) {
-                max_rem = (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u;
-            }
             const uint8_t *path_ptr = buf + (size_t)path_off;
-            const uint8_t *nul = (const uint8_t *)memchr(path_ptr, '\0', max_rem);
-            if (!nul) {
-                kira_dyld_free_index(out_index);
-                return KIRA_DYLD_ERR_BOUNDS;
-            }
-            size_t path_len = (size_t)(nul - path_ptr);
-            if (path_len == 0u || path_len > KIRA_DYLD_MAX_PATH_LEN) {
-                kira_dyld_free_index(out_index);
-                return KIRA_DYLD_ERR_BOUNDS;
+            size_t path_len = 0u;
+            uint64_t h = 0u;
+            if (has_last_path && path_off == last_path_off) {
+                path_len = last_path_len;
+                h = last_hash;
+            } else {
+                size_t max_rem = (size_t)(buf_len - (uint64_t)path_off);
+                if (max_rem > (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u) {
+                    max_rem = (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u;
+                }
+                const uint8_t *nul = (const uint8_t *)memchr(path_ptr, '\0', max_rem);
+                if (!nul) {
+                    kira_dyld_free_index(out_index);
+                    return KIRA_DYLD_ERR_BOUNDS;
+                }
+                path_len = (size_t)(nul - path_ptr);
+                if (path_len == 0u || path_len > KIRA_DYLD_MAX_PATH_LEN) {
+                    kira_dyld_free_index(out_index);
+                    return KIRA_DYLD_ERR_BOUNDS;
+                }
+                h = fnv1a_64(path_ptr, path_len);
+                last_path_off = path_off;
+                last_path_len = path_len;
+                last_hash = h;
+                has_last_path = true;
             }
 
             out_index->images[i].vm_addr     = vm_addr;
@@ -1724,12 +1738,12 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
             out_index->images[i].path_offset = path_off;
             out_index->images[i].path_len    = (uint32_t)path_len;
 
-            uint64_t h = fnv1a_64(path_ptr, path_len);
             uint32_t pos = (uint32_t)(h & hhdr.mask);
             while (ht_slots[pos] != KIRA_DYLD_IMG_HT_EMPTY) {
                 const kira_dyld_image_entry_t *prev = &out_index->images[ht_slots[pos]];
-                if ((size_t)prev->path_len == path_len &&
-                    memcmp(buf + (size_t)prev->path_offset, path_ptr, path_len) == 0) {
+                if (prev->path_offset == path_off ||
+                    ((size_t)prev->path_len == path_len &&
+                     memcmp(buf + (size_t)prev->path_offset, path_ptr, path_len) == 0)) {
                     break;
                 }
                 pos = (pos + 1u) & hhdr.mask;

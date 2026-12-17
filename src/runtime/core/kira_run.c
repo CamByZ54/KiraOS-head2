@@ -1267,6 +1267,7 @@ __attribute__((noinline)) static int cmd_gaming_env(bool as_json) {
         printf("  \"proton_use_wined3d\": %s,\n", use_wined3d ? "true" : "false");
         printf("  \"dxvk_async\": %s\n", dxvk_async ? "true" : "false");
         printf("}\n");
+        free(genv_ptr);
         return 0;
     }
 
@@ -1411,18 +1412,24 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
             if (vkd3d_override && vkd3d_override[0] != '\0' &&
                 !kira_wine_validate_env_token(vkd3d_override)) {
                 fprintf(stderr, "[kira-run] Rejected unsafe VKD3D_CONFIG environment token\n");
+                free(win_env_storage);
+                free(plan_genv_ptr);
                 return 1;
             }
             const char *dxvk_hud = getenv("DXVK_HUD");
             if (dxvk_hud && dxvk_hud[0] != '\0' &&
                 !kira_wine_validate_env_token(dxvk_hud)) {
                 fprintf(stderr, "[kira-run] Rejected unsafe DXVK_HUD environment token\n");
+                free(win_env_storage);
+                free(plan_genv_ptr);
                 return 1;
             }
             const char *wineprefix = getenv("WINEPREFIX");
             if (wineprefix && wineprefix[0] != '\0' &&
                 !kira_wine_validate_env_token(wineprefix)) {
                 fprintf(stderr, "[kira-run] Rejected unsafe WINEPREFIX environment token\n");
+                free(win_env_storage);
+                free(plan_genv_ptr);
                 return 1;
             }
 
@@ -1435,6 +1442,8 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
                                       "VKD3D_CONFIG=%s", vkd3d_override);
                     if (wn < 0 || (size_t)wn >= sizeof(win_env_storage[win_env_count])) {
                         fprintf(stderr, "[kira-run] VKD3D_CONFIG token too long\n");
+                        free(win_env_storage);
+                        free(plan_genv_ptr);
                         return 1;
                     }
                     entry = win_env_storage[win_env_count];
@@ -1442,6 +1451,8 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
                 const char *eq = strchr(entry, '=');
                 if (!eq || !kira_wine_validate_env_token(eq + 1)) {
                     fprintf(stderr, "[kira-run] Rejected unsafe Wine/Proton environment token\n");
+                    free(win_env_storage);
+                    free(plan_genv_ptr);
                     return 1;
                 }
                 win_env_resolved[win_env_count++] = entry;
@@ -1453,6 +1464,8 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
                                   "DXVK_HUD=%s", dxvk_hud);
                 if (wn < 0 || (size_t)wn >= sizeof(win_env_storage[win_env_count])) {
                     fprintf(stderr, "[kira-run] DXVK_HUD token too long\n");
+                    free(win_env_storage);
+                    free(plan_genv_ptr);
                     return 1;
                 }
                 win_env_resolved[win_env_count] = win_env_storage[win_env_count];
@@ -1464,6 +1477,8 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
                                   "WINEPREFIX=%s", wineprefix);
                 if (wn < 0 || (size_t)wn >= sizeof(win_env_storage[win_env_count])) {
                     fprintf(stderr, "[kira-run] WINEPREFIX token too long\n");
+                    free(win_env_storage);
+                    free(plan_genv_ptr);
                     return 1;
                 }
                 win_env_resolved[win_env_count] = win_env_storage[win_env_count];
@@ -1644,6 +1659,8 @@ __attribute__((noinline)) static int cmd_plan(const char *target, kira_sec_profi
         }
         printf("]\n");
         printf("}\n");
+        free(win_env_storage);
+        free(plan_genv_ptr);
         return 0;
     }
 
@@ -2316,7 +2333,7 @@ __attribute__((noinline)) static int build_worker_seccomp_bpf(bool allow_exec,
     #define pol (*pol_ptr)
     if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
         kira_huge_free(&pol_arena);
-        { kira_huge_free(&pol_arena); return -4; }
+        return -4;
     }
     for (size_t i = 0; i < sizeof(k_worker_allow_syscalls) / sizeof(k_worker_allow_syscalls[0]); ++i) {
         int rc = kira_seccomp_policy_add_rule(&pol, k_worker_allow_syscalls[i], KIRA_SECCOMP_ALLOW());
@@ -2492,7 +2509,7 @@ __attribute__((noinline)) static int apply_app_seccomp(kira_sec_profile_t profil
     #define pol (*pol_ptr)
     if (kira_seccomp_policy_init(&pol, KIRA_AUDIT_ARCH, KIRA_SECCOMP_ALLOW()) != KIRA_SECCOMP_OK) {
         kira_huge_free(&pol_arena);
-        { kira_huge_free(&pol_arena); return -4; }
+        return -4;
     }
     for (size_t i = 0; i < base_count; ++i) {
         int rc = kira_seccomp_policy_add_rule(&pol, (int32_t)k_kernel_escape_syscalls[i].nr,

@@ -2023,6 +2023,18 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
         plan->region_count++;
     }
 
+    if (plan->image_size == 0U && plan->region_count > 0U) {
+        uint32_t max_end = 0U;
+        for (uint32_t i = 0U; i < plan->region_count; i++) {
+            uint32_t rva = plan->regions[i].rva_start;
+            uint32_t sz = plan->regions[i].virt_size;
+            if (rva <= UINT32_MAX - sz && rva + sz > max_end) {
+                max_end = rva + sz;
+            }
+        }
+        plan->image_size = max_end;
+    }
+
     if (!pe_truss_plan_valid(plan)) {
         memset(plan, 0, sizeof(*plan));
         return KIRA_PE_ERR_SECTIONS;
@@ -2044,7 +2056,10 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
  */
 int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
                            size_t image_bytes, bool apply_mseal) {
-    if (!pe_truss_plan_valid(plan) ||
+    if (plan == NULL || !plan->wx_enforced ||
+        !kira_huge_truss_is_pow2((size_t)plan->page_size) ||
+        plan->page_size < 4096U || plan->image_size == 0U ||
+        plan->region_count > KIRA_PE_MAX_SECTIONS ||
         !kira_huge_truss_range_valid(image_base_ptr, image_bytes) ||
         image_bytes < (size_t)plan->image_size) {
         return KIRA_PE_ERR_ARGS;

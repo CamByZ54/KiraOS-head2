@@ -269,6 +269,43 @@ static int record_apk_entry(kira_apk_info_t *info,
     return KIRA_APK_OK;
 }
 
+static bool scan_eocd_window(const uint8_t *buf,
+                             size_t window,
+                             uint64_t start_off,
+                             uint64_t file_size,
+                             uint16_t *out_disk_num,
+                             uint16_t *out_cd_disk,
+                             uint16_t *out_entries_disk,
+                             uint32_t *out_cd_offset,
+                             uint32_t *out_cd_size,
+                             uint16_t *out_cd_entries,
+                             uint64_t *out_eocd_offset) {
+    if (window < ZIP_EOCD_FIXED_LEN) {
+        return false;
+    }
+    for (size_t pos = window - ZIP_EOCD_FIXED_LEN; ; --pos) {
+        if (read_u32_le(buf + pos) == ZIP_SIG_EOCD) {
+            uint16_t comment_len = read_u16_le(buf + pos + 20);
+            uint64_t eocd_off = start_off + (uint64_t)pos;
+            uint64_t tail = (uint64_t)ZIP_EOCD_FIXED_LEN + (uint64_t)comment_len;
+            if (eocd_off <= file_size && file_size - eocd_off == tail) {
+                *out_disk_num     = read_u16_le(buf + pos + 4);
+                *out_cd_disk      = read_u16_le(buf + pos + 6);
+                *out_entries_disk = read_u16_le(buf + pos + 8);
+                *out_cd_entries   = read_u16_le(buf + pos + 10);
+                *out_cd_size      = read_u32_le(buf + pos + 12);
+                *out_cd_offset    = read_u32_le(buf + pos + 16);
+                *out_eocd_offset  = eocd_off;
+                return true;
+            }
+        }
+        if (pos == 0) {
+            break;
+        }
+    }
+    return false;
+}
+
 static bool find_eocd(FILE *fp,
                       uint64_t file_size,
                       uint16_t *out_disk_num,
@@ -279,6 +316,23 @@ static bool find_eocd(FILE *fp,
                       uint16_t *out_cd_entries,
                       uint64_t *out_eocd_offset) {
     if (file_size < ZIP_EOCD_FIXED_LEN) {
+        return false;
+    }
+
+    uint8_t tail_buf[4096];
+    uint64_t fast_win = file_size < sizeof(tail_buf) ? file_size : (uint64_t)sizeof(tail_buf);
+    uint64_t fast_off = file_size - fast_win;
+    if (fast_off <= (uint64_t)LONG_MAX &&
+        fseek(fp, (long)fast_off, SEEK_SET) == 0 &&
+        fread(tail_buf, 1, (size_t)fast_win, fp) == (size_t)fast_win) {
+        if (scan_eocd_window(tail_buf, (size_t)fast_win, fast_off, file_size,
+                             out_disk_num, out_cd_disk, out_entries_disk,
+                             out_cd_offset, out_cd_size, out_cd_entries,
+                             out_eocd_offset)) {
+            return true;
+        }
+    }
+    if (file_size <= sizeof(tail_buf)) {
         return false;
     }
 
@@ -298,27 +352,10 @@ static bool find_eocd(FILE *fp,
     bool found = false;
     if (fseek(fp, (long)start_off, SEEK_SET) == 0 &&
         fread(buf, 1, (size_t)window, fp) == (size_t)window) {
-        for (size_t pos = (size_t)(window - ZIP_EOCD_FIXED_LEN); ; --pos) {
-            if (read_u32_le(buf + pos) == ZIP_SIG_EOCD) {
-                uint16_t comment_len = read_u16_le(buf + pos + 20);
-                uint64_t eocd_off = start_off + (uint64_t)pos;
-                uint64_t tail = (uint64_t)ZIP_EOCD_FIXED_LEN + (uint64_t)comment_len;
-                if (eocd_off <= file_size && file_size - eocd_off == tail) {
-                    *out_disk_num     = read_u16_le(buf + pos + 4);
-                    *out_cd_disk      = read_u16_le(buf + pos + 6);
-                    *out_entries_disk = read_u16_le(buf + pos + 8);
-                    *out_cd_entries   = read_u16_le(buf + pos + 10);
-                    *out_cd_size      = read_u32_le(buf + pos + 12);
-                    *out_cd_offset    = read_u32_le(buf + pos + 16);
-                    *out_eocd_offset  = eocd_off;
-                    found = true;
-                    break;
-                }
-            }
-            if (pos == 0) {
-                break;
-            }
-        }
+        found = scan_eocd_window(buf, (size_t)window, start_off, file_size,
+                                 out_disk_num, out_cd_disk, out_entries_disk,
+                                 out_cd_offset, out_cd_size, out_cd_entries,
+                                 out_eocd_offset);
     }
 
     free(buf);

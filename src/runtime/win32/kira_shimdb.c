@@ -2438,7 +2438,7 @@ int kira_shimdb_layer3_selftest(void) {
     /* > 4 MiB (5 MiB) 2 MiB-HugePage arena with native Win32 SDB ("sdbf") tag-tree. */
     const size_t sdb5_len = (size_t)5u * 1024u * 1024u;
     kira_huge_buf_t sdb5_arena;
-    if (!kira_huge_alloc_tier(sdb5_len, KIRA_HUGEPAGE_SIZE ? KIRA_HUGE_TIER_2M : KIRA_HUGE_TIER_NONE,
+    if (!kira_huge_alloc_tier(sdb5_len, KIRA_HUGE_TIER_2M,
                               true, &sdb5_arena) ||
         !kira_huge_truss_buf_valid(&sdb5_arena, sdb5_len)) {
         kira_huge_free(&sdb5_arena);

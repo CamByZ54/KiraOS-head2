@@ -114,6 +114,16 @@ static int utf8_validate_buf(const uint8_t *p, size_t len) {
     }
     size_t pos = 0u;
     while (pos < len) {
+        if (pos + 8u <= len) {
+            uint64_t w = 0u;
+            memcpy(&w, p + pos, 8u);
+            if ((w & UINT64_C(0x8080808080808080)) == 0u &&
+                ((w - UINT64_C(0x0101010101010101)) & ~w &
+                 UINT64_C(0x8080808080808080)) == 0u) {
+                pos += 8u;
+                continue;
+            }
+        }
         size_t slen = 0u;
         int rc = utf8_validate_step(p + pos, len - pos, &slen);
         if (rc != KIRA_PLIST_OK) {
@@ -1438,6 +1448,30 @@ static int xml_read_text_until_close_impl(xml_cursor_t *c, const char *tag_name,
     size_t out_i = 0;
     bool truncated = false;
     while (c->pos < c->len && c->p[c->pos] != '<') {
+        if (c->pos + 8u <= c->len) {
+            uint64_t w = 0u;
+            memcpy(&w, c->p + c->pos, 8u);
+            if ((w & UINT64_C(0x8080808080808080)) == 0u &&
+                ((w - UINT64_C(0x2020202020202020)) & UINT64_C(0x8080808080808080)) == 0u) {
+                uint64_t x_lt = w ^ UINT64_C(0x3C3C3C3C3C3C3C3C);
+                uint64_t x_amp = w ^ UINT64_C(0x2626262626262626);
+                if (((x_lt - UINT64_C(0x0101010101010101)) & ~x_lt &
+                     UINT64_C(0x8080808080808080)) == 0u &&
+                    ((x_amp - UINT64_C(0x0101010101010101)) & ~x_amp &
+                     UINT64_C(0x8080808080808080)) == 0u) {
+                    if (dst == NULL || dst_cap == 0u || truncated) {
+                        c->pos += 8u;
+                        continue;
+                    }
+                    if (out_i + 8u < dst_cap) {
+                        memcpy(dst + out_i, c->p + c->pos, 8u);
+                        out_i += 8u;
+                        c->pos += 8u;
+                        continue;
+                    }
+                }
+            }
+        }
         size_t slen = 0u;
         int rc = utf8_validate_step((const uint8_t *)(c->p + c->pos),
                                     c->len - c->pos, &slen);
@@ -2230,21 +2264,8 @@ static int parse_xml_plist(const uint8_t *buf, size_t len, kira_plist_info_t *ou
     if (!is_self) {
         char small_key[KIRA_PLIST_MAX_STR];
         char small_val[KIRA_PLIST_MAX_STR];
-        char *key_buf = small_key;
-        char *val_buf = small_val;
-        kira_huge_buf_t arena = { NULL, 0u, false };
-        if (len >= KIRA_HUGEPAGE_SIZE) {
-            if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) || arena.ptr == NULL) {
-                return KIRA_PLIST_ERR_OVERFLOW;
-            }
-            key_buf = (char *)arena.ptr;
-            val_buf = (char *)arena.ptr + KIRA_PLIST_MAX_STR;
-        }
-        rc = xml_parse_dict(&c, 1u, out, key_buf, KIRA_PLIST_MAX_STR,
-                            val_buf, KIRA_PLIST_MAX_STR);
-        if (arena.ptr != NULL) {
-            kira_huge_free(&arena);
-        }
+        rc = xml_parse_dict(&c, 1u, out, small_key, KIRA_PLIST_MAX_STR,
+                            small_val, KIRA_PLIST_MAX_STR);
         if (rc != KIRA_PLIST_OK) return rc;
     }
 
@@ -2294,18 +2315,7 @@ static int parse_xml_entitlements(const uint8_t *buf, size_t len,
     }
     if (!is_self) {
         char small_key[KIRA_PLIST_MAX_STR];
-        char *key_buf = small_key;
-        kira_huge_buf_t arena = { NULL, 0u, false };
-        if (len >= KIRA_HUGEPAGE_SIZE) {
-            if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) || arena.ptr == NULL) {
-                return KIRA_PLIST_ERR_OVERFLOW;
-            }
-            key_buf = (char *)arena.ptr;
-        }
-        rc = xml_parse_entitlement_dict(&c, 1u, out, key_buf, KIRA_PLIST_MAX_STR);
-        if (arena.ptr != NULL) {
-            kira_huge_free(&arena);
-        }
+        rc = xml_parse_entitlement_dict(&c, 1u, out, small_key, KIRA_PLIST_MAX_STR);
         if (rc != KIRA_PLIST_OK) return rc;
     }
 
@@ -3299,6 +3309,32 @@ static int doc_xml_read_string_node(xml_cursor_t *c, const char *tag_name,
     }
     uint32_t start_off = doc->blob_size;
     while (c->pos < c->len && c->p[c->pos] != '<') {
+        size_t run_start = c->pos;
+        while (c->pos + 8u <= c->len) {
+            uint64_t w = 0u;
+            memcpy(&w, c->p + c->pos, 8u);
+            if ((w & UINT64_C(0x8080808080808080)) != 0u ||
+                ((w - UINT64_C(0x2020202020202020)) & UINT64_C(0x8080808080808080)) != 0u) {
+                break;
+            }
+            uint64_t x_lt = w ^ UINT64_C(0x3C3C3C3C3C3C3C3C);
+            uint64_t x_amp = w ^ UINT64_C(0x2626262626262626);
+            if (((x_lt - UINT64_C(0x0101010101010101)) & ~x_lt &
+                 UINT64_C(0x8080808080808080)) != 0u ||
+                ((x_amp - UINT64_C(0x0101010101010101)) & ~x_amp &
+                 UINT64_C(0x8080808080808080)) != 0u) {
+                break;
+            }
+            c->pos += 8u;
+        }
+        if (c->pos > run_start) {
+            size_t run_len = c->pos - run_start;
+            uint32_t woff = 0u;
+            int rc = doc_alloc_blob(doc, run_len, &woff);
+            if (rc != KIRA_PLIST_OK) return rc;
+            memcpy(doc->blob + woff, c->p + run_start, run_len);
+            continue;
+        }
         size_t slen = 0u;
         int rc = utf8_validate_step((const uint8_t *)(c->p + c->pos),
                                     c->len - c->pos, &slen);

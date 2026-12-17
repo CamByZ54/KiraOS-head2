@@ -1623,7 +1623,7 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
                                            (uint8_t *)hbuf.ptr,
                                            alloc_size,
                                            local_plan.min_vaddr,
-                                           (hbuf.mapped_len > 0U));
+                                           true);
     if (apply_rc != KIRA_ELR_OK) {
         kira_huge_free(&hbuf);
         return apply_rc;
