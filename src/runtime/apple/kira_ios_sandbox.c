@@ -1628,6 +1628,61 @@ int kira_ios_sandbox_arena_init(kira_ios_sandbox_arena_t *arena, size_t min_byte
 }
 
 /*
+ * Validates that an arena's HugePage/heap backing, partition bounds, and
+ * rule/path capacities are internally consistent and non-wrapping.
+ * requires:   none (NULL returns false).
+ * ensures:    returns true iff arena backing and rule/path tables are valid.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool ios_arena_is_valid(const kira_ios_sandbox_arena_t *arena) {
+    uintptr_t base_addr;
+    uintptr_t rules_addr;
+    uintptr_t paths_addr;
+    size_t bytes;
+
+    if (!arena || arena->arena_bytes < (uint64_t)KIRA_IOS_ARENA_MIN_BYTES ||
+        arena->arena_bytes > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->backing, KIRA_IOS_ARENA_MIN_BYTES)) {
+        return false;
+    }
+    if (arena->backing.mapped_len > 0U &&
+        arena->arena_bytes != (uint64_t)arena->backing.mapped_len) {
+        return false;
+    }
+    if (!arena->rules || !arena->paths ||
+        arena->rule_capacity == 0U || arena->path_capacity == 0U ||
+        arena->rule_count > arena->rule_capacity ||
+        arena->path_count > arena->path_capacity) {
+        return false;
+    }
+
+    bytes = (size_t)arena->arena_bytes;
+    if (!kira_huge_truss_range_valid(arena->backing.ptr, bytes)) {
+        return false;
+    }
+    if (arena->rule_capacity > (bytes / sizeof(kira_ios_arena_rule_t)) ||
+        arena->path_capacity > (bytes / sizeof(kira_ios_arena_path_t))) {
+        return false;
+    }
+
+    base_addr  = (uintptr_t)arena->backing.ptr;
+    rules_addr = (uintptr_t)(const void *)arena->rules;
+    paths_addr = (uintptr_t)(const void *)arena->paths;
+    if (rules_addr < base_addr || paths_addr < base_addr) {
+        return false;
+    }
+    if ((rules_addr - base_addr) > bytes - (arena->rule_capacity * sizeof(kira_ios_arena_rule_t)) ||
+        (paths_addr - base_addr) > bytes - (arena->path_capacity * sizeof(kira_ios_arena_path_t))) {
+        return false;
+    }
+
+    return true;
+}
+
+/*
  * Contract: kira_ios_sandbox_arena_destroy
  * requires:   none (safe on NULL or already-destroyed arena).
  * ensures:    arena->backing.ptr == NULL, rule_count == 0, path_count == 0.
@@ -1635,11 +1690,20 @@ int kira_ios_sandbox_arena_init(kira_ios_sandbox_arena_t *arena, size_t min_byte
  * effects:    zeroes and releases arena backing memory.
  */
 void kira_ios_sandbox_arena_destroy(kira_ios_sandbox_arena_t *arena) {
+    size_t zero_len = 0U;
+
     if (!arena) {
         return;
     }
-    if (arena->backing.ptr != NULL && arena->arena_bytes > 0U) {
-        explicit_bzero(arena->backing.ptr, (size_t)arena->arena_bytes);
+    if (arena->backing.ptr != NULL) {
+        if (arena->backing.mapped_len > 0U) {
+            zero_len = arena->backing.mapped_len;
+        } else if (arena->arena_bytes > 0U && arena->arena_bytes <= (uint64_t)SIZE_MAX) {
+            zero_len = (size_t)arena->arena_bytes;
+        }
+        if (zero_len > 0U && kira_huge_truss_range_valid(arena->backing.ptr, zero_len)) {
+            explicit_bzero(arena->backing.ptr, zero_len);
+        }
     }
     kira_huge_free(&arena->backing);
     memset(arena, 0, sizeof(*arena));
@@ -1663,7 +1727,7 @@ int kira_ios_sandbox_arena_add_rule(kira_ios_sandbox_arena_t *arena,
     size_t tlen;
     kira_ios_arena_rule_t *slot;
 
-    if (!arena || !arena->rules || !target || target[0] == '\0' ||
+    if (!ios_arena_is_valid(arena) || !target || target[0] == '\0' ||
         kind <= KIRA_IOS_RULE_NONE || kind > KIRA_IOS_RULE_PORTAL_CAP) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
@@ -1709,7 +1773,7 @@ int kira_ios_sandbox_arena_add_container_path(kira_ios_sandbox_arena_t *arena,
     kira_ios_arena_path_t *slot;
     size_t slen = 0U;
 
-    if (!arena || !arena->paths || !container_root) {
+    if (!ios_arena_is_valid(arena) || !container_root) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
     if (arena->path_count >= arena->path_capacity) {
@@ -1863,10 +1927,25 @@ typedef struct {
     size_t   datalen;
 } ios_vault_sha256_ctx_t;
 
+/*
+ * 32-bit right rotation.
+ * requires:   none.
+ * ensures:    returns x rotated right by (n & 31) bits without UB.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t ios_vault_rotr32(uint32_t x, uint32_t n) {
-    return (x >> n) | (x << (32U - n));
+    n &= 31U;
+    return (n == 0U) ? x : ((x >> n) | (x << (32U - n)));
 }
 
+/*
+ * SHA-256 compression function over a 64-byte block.
+ * requires:   ctx != NULL, block != NULL.
+ * ensures:    ctx->state updated and local message schedule scrubbed.
+ * terminates: O(1) (64 rounds).
+ * effects:    mutates ctx->state.
+ */
 static void ios_vault_sha256_transform(ios_vault_sha256_ctx_t *ctx, const uint8_t block[64]) {
     static const uint32_t k[64] = {
         0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -1923,6 +2002,13 @@ static void ios_vault_sha256_transform(ios_vault_sha256_ctx_t *ctx, const uint8_
     explicit_bzero(m, sizeof(m));
 }
 
+/*
+ * Initializes a SHA-256 context with standard FIPS 180-4 IV.
+ * requires:   ctx != NULL.
+ * ensures:    ctx initialized with datalen=0, bitlen=0, and SHA-256 IV.
+ * terminates: O(1)
+ * effects:    writes *ctx.
+ */
 static void ios_vault_sha256_init(ios_vault_sha256_ctx_t *ctx) {
     ctx->datalen = 0U;
     ctx->bitlen = 0ULL;
@@ -1932,6 +2018,13 @@ static void ios_vault_sha256_init(ios_vault_sha256_ctx_t *ctx) {
     ctx->state[6] = 0x1f83d9abU; ctx->state[7] = 0x5be0cd19U;
 }
 
+/*
+ * Feeds len bytes of data into a SHA-256 context.
+ * requires:   ctx != NULL, (len == 0 || data != NULL).
+ * ensures:    all bytes processed into ctx->data / ctx->state.
+ * terminates: O(len)
+ * effects:    mutates *ctx.
+ */
 static void ios_vault_sha256_update(ios_vault_sha256_ctx_t *ctx,
                                     const uint8_t *data,
                                     size_t len) {
@@ -1945,6 +2038,13 @@ static void ios_vault_sha256_update(ios_vault_sha256_ctx_t *ctx,
     }
 }
 
+/*
+ * Finalizes SHA-256 digest and scrubs the context.
+ * requires:   ctx != NULL, hash != NULL.
+ * ensures:    hash[0..31] holds SHA-256 digest; *ctx scrubbed via explicit_bzero.
+ * terminates: O(1)
+ * effects:    writes hash[0..31] and zeroes *ctx.
+ */
 static void ios_vault_sha256_final(ios_vault_sha256_ctx_t *ctx, uint8_t hash[32]) {
     size_t i = ctx->datalen;
     if (ctx->datalen < 56U) {
@@ -1974,6 +2074,13 @@ static void ios_vault_sha256_final(ios_vault_sha256_ctx_t *ctx, uint8_t hash[32]
     explicit_bzero(ctx, sizeof(*ctx));
 }
 
+/*
+ * Computes RFC 2104 HMAC-SHA256 and scrubs key-derived stack buffers.
+ * requires:   key != NULL, msg != NULL, out_mac != NULL.
+ * ensures:    out_mac[0..31] holds HMAC-SHA256(key, msg); stack pads scrubbed.
+ * terminates: O(key_len + msg_len)
+ * effects:    writes out_mac[0..31] and scrubs stack temporaries.
+ */
 static void ios_vault_hmac_sha256(const uint8_t *key,
                                   size_t key_len,
                                   const uint8_t *msg,
@@ -2703,6 +2810,17 @@ static int selftest_hugepage_arena(void) {
     if (arena.backing.ptr != NULL || arena.rule_count != 0U || arena.path_count != 0U) {
         return -58;
     }
+    kira_ios_sandbox_arena_destroy(&arena);
+    kira_ios_sandbox_arena_destroy(NULL);
+    if (kira_ios_sandbox_arena_add_rule(&arena, KIRA_IOS_RULE_FS_PATH, 0U,
+                                        KIRA_IOS_LL_FS_READ_FILE, 0ULL, -1,
+                                        KIRA_IOS_DP_CLASS_C, "Documents/x") != KIRA_IOS_SB_ERR_ARGS ||
+        kira_ios_sandbox_arena_add_container_path(&arena,
+                                                  "/var/mobile/Containers/Data/Application/app-uuid-1",
+                                                  "Documents/x", 0U, -1) != KIRA_IOS_SB_ERR_ARGS ||
+        kira_ios_sandbox_eval_seatbelt(&pol, &arena, KIRA_IOS_SB_OP_FILE_READ, "Documents/x") != KIRA_IOS_SB_ERR_ARGS) {
+        return -62;
+    }
 
     /* 2. Verify > 4 MiB (6 MiB) MADV_HUGEPAGE arena allocation (no 4 MiB cap) */
     if (kira_ios_sandbox_arena_init(&arena, 6U * 1024U * 1024U) != KIRA_IOS_SB_OK) {
@@ -3066,10 +3184,11 @@ int kira_ios_sandbox_parse_seatbelt_op(const char *op_name,
 
 /*
  * Helper: checks whether target_opt matches a registered arena rule for kind.
- * requires:   arena != NULL, target != NULL, out_allow != NULL, out_deny != NULL.
+ * requires:   arena != NULL, target != NULL, out_allow != NULL, out_deny != NULL,
+ *             out_found != NULL.
  * ensures:    sets *out_allow and *out_deny with deny-dominant aggregation.
  * terminates: O(arena->rule_count)
- * effects:    writes *out_allow, *out_deny.
+ * effects:    writes *out_allow, *out_deny, *out_found.
  */
 static void ios_arena_lookup_rule(const kira_ios_sandbox_arena_t *arena,
                                   kira_ios_rule_kind_t kind,
@@ -3084,7 +3203,7 @@ static void ios_arena_lookup_rule(const kira_ios_sandbox_arena_t *arena,
     *out_allow = 0ULL;
     *out_deny = 0ULL;
     *out_found = false;
-    if (!arena || !arena->rules || !target || target[0] == '\0') {
+    if (!ios_arena_is_valid(arena) || !target || target[0] == '\0') {
         return;
     }
 
@@ -3117,6 +3236,9 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
     int rc;
 
     if (!policy || op <= KIRA_IOS_SB_OP_NONE || op > KIRA_IOS_SB_OP_SYSCTL_READ) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (arena_opt != NULL && !ios_arena_is_valid(arena_opt)) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
 
@@ -3313,11 +3435,21 @@ static int ios_bpf_emit(kira_ios_seccomp_prog_t *prog,
  * effects:    zeroes and releases prog backing memory.
  */
 void kira_ios_sandbox_free_seccomp(kira_ios_seccomp_prog_t *prog) {
+    size_t zero_len = 0U;
+
     if (!prog) {
         return;
     }
-    if (prog->backing.ptr != NULL && prog->backing.mapped_len > 0U) {
-        explicit_bzero(prog->backing.ptr, prog->backing.mapped_len);
+    if (prog->backing.ptr != NULL) {
+        if (prog->backing.mapped_len > 0U) {
+            zero_len = prog->backing.mapped_len;
+        } else if (prog->insn_capacity > 0U &&
+                   prog->insn_capacity <= (SIZE_MAX / sizeof(kira_ios_bpf_insn_t))) {
+            zero_len = prog->insn_capacity * sizeof(kira_ios_bpf_insn_t);
+        }
+        if (zero_len > 0U && kira_huge_truss_range_valid(prog->backing.ptr, zero_len)) {
+            explicit_bzero(prog->backing.ptr, zero_len);
+        }
     }
     kira_huge_free(&prog->backing);
     memset(prog, 0, sizeof(*prog));
@@ -3956,6 +4088,9 @@ int kira_ios_sandbox_eval_seccomp(const kira_ios_seccomp_prog_t *prog,
     if (!prog || !prog->insns || prog->insn_count == 0U || !out_ret) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
+    if (prog->backing.ptr != NULL && prog->insn_count > prog->insn_capacity) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
 
     memset(&data, 0, sizeof(data));
     data.nr   = syscall_nr;
@@ -4008,6 +4143,9 @@ int kira_ios_sandbox_eval_seccomp(const kira_ios_seccomp_prog_t *prog,
 int kira_ios_sandbox_install_seccomp(const kira_ios_seccomp_prog_t *prog) {
 #if defined(__linux__) && defined(SYS_seccomp)
     if (!prog || !prog->insns || prog->insn_count == 0U || prog->insn_count > 4096U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (prog->backing.ptr != NULL && prog->insn_count > prog->insn_capacity) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
     if (KIRA_IOS_AUDIT_ARCH == 0U || prog->arch != (uint32_t)KIRA_IOS_AUDIT_ARCH) {

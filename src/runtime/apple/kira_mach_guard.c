@@ -60,11 +60,29 @@ static uint32_t next_generation_value(kira_mg_port_table_t *table) {
 }
 
 /*
+ * Contract: volatile_zero_bytes
+ *   requires:   ptr may be NULL when len == 0
+ *   ensures:    writes 0 to ptr[0..len-1] via volatile stores that cannot be
+ *               elided by dead-store optimization.
+ *   terminates: O(len)
+ *   effects:    zeroes ptr[0..len-1]
+ */
+static void volatile_zero_bytes(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0U) {
+        return;
+    }
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t i = 0U; i < len; ++i) {
+        p[i] = 0U;
+    }
+}
+
+/*
  * Contract: arena_header_ro
  *   requires:   arena may be NULL
  *   ensures:    returns a validated const pointer to the arena header if the
- *               arena is initialized, large enough, and audit_capacity/head
- *               fit within usable_bytes, else NULL.
+ *               arena is initialized, truss-valid, within mapped_len, and
+ *               audit_capacity/head fit within usable_bytes, else NULL.
  *   terminates: O(1)
  *   effects:    none (pure)
  */
@@ -72,13 +90,24 @@ static const kira_mg_arena_header_t *arena_header_ro(const kira_mg_arena_t *aren
     if (arena == NULL || arena->buf.ptr == NULL) {
         return NULL;
     }
-    if (arena->usable_bytes < sizeof(kira_mg_arena_header_t)) {
+    if (arena->usable_bytes < sizeof(kira_mg_arena_header_t) ||
+        arena->usable_bytes > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    if (arena->buf.mapped_len > 0U &&
+        arena->usable_bytes > (uint64_t)arena->buf.mapped_len) {
+        return NULL;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, (size_t)arena->usable_bytes) ||
+        !kira_huge_truss_range_valid(arena->buf.ptr, (size_t)arena->usable_bytes)) {
         return NULL;
     }
     const kira_mg_arena_header_t *hdr =
         (const kira_mg_arena_header_t *)arena->buf.ptr;
     if (hdr->magic != KIRA_MG_ARENA_MAGIC ||
         hdr->version != KIRA_MG_ARENA_VERSION ||
+        (hdr->entitlement_mask & ~KIRA_MG_ENT_ALL) != 0U ||
+        hdr->sip_enforced > 1U ||
         hdr->arena_bytes < sizeof(kira_mg_arena_header_t) ||
         hdr->arena_bytes > arena->usable_bytes ||
         hdr->audit_count > hdr->audit_capacity) {
@@ -913,7 +942,7 @@ kira_mg_verdict_t kira_mach_guard_copyin_validate(const void *user_src,
         uint32_t got_magic = 0U;
         memcpy(&got_magic, dst + magic_offset, sizeof(uint32_t));
         if (got_magic != expected_magic) {
-            memset(dst, 0, len);
+            volatile_zero_bytes(dst, len);
             return KIRA_MG_DENY_TOCTOU;
         }
     }
@@ -922,7 +951,7 @@ kira_mg_verdict_t kira_mach_guard_copyin_validate(const void *user_src,
         uint32_t got_version = 0U;
         memcpy(&got_version, dst + version_offset, sizeof(uint32_t));
         if (got_version != expected_version) {
-            memset(dst, 0, len);
+            volatile_zero_bytes(dst, len);
             return KIRA_MG_DENY_TOCTOU;
         }
     }
@@ -1201,23 +1230,36 @@ int kira_mach_guard_arena_init(kira_mg_arena_t *arena,
 /*
  * Contract: kira_mach_guard_arena_destroy
  *   requires:   arena may be NULL
- *   ensures:    releases HugePage arena via kira_huge_free and zeroes *arena.
- *   terminates: O(1)
- *   effects:    unmaps/frees arena memory
+ *   ensures:    zeroes active arena metadata/backing (via volatile wipe and
+ *               MADV_DONTNEED for mapped arenas), releases HugePage arena via
+ *               kira_huge_free, and zeroes *arena.
+ *   terminates: O(1) for mapped arenas, O(usable_bytes) for heap fallback
+ *   effects:    zeroes and unmaps/frees arena memory
  */
 void kira_mach_guard_arena_destroy(kira_mg_arena_t *arena) {
     if (arena == NULL) {
         return;
     }
+    if (arena->buf.ptr != NULL) {
+        if (arena->buf.mapped_len > 0U) {
+            if (arena->buf.mapped_len >= sizeof(kira_mg_arena_header_t)) {
+                volatile_zero_bytes(arena->buf.ptr, sizeof(kira_mg_arena_header_t));
+            }
+            (void)kira_huge_dontneed(arena->buf.ptr, arena->buf.mapped_len);
+        } else if (arena->usable_bytes > 0U &&
+                   arena->usable_bytes <= (uint64_t)SIZE_MAX) {
+            volatile_zero_bytes(arena->buf.ptr, (size_t)arena->usable_bytes);
+        }
+    }
     kira_huge_free(&arena->buf);
-    arena->usable_bytes = 0U;
+    memset(arena, 0, sizeof(*arena));
 }
 
 /*
  * Contract: kira_mach_guard_arena_record_audit
  *   requires:   valid initialized arena
  *   ensures:    appends event to circular HugePage audit ring and updates
- *               monotonic counters; returns 0 on success or -1 if invalid.
+ *               saturating monotonic counters; returns 0 on success or -1 if invalid.
  *   terminates: O(1)
  *   effects:    mutates arena header and ring slot
  */
@@ -1239,21 +1281,23 @@ int kira_mach_guard_arena_record_audit(kira_mg_arena_t *arena,
     uint32_t slot_idx = hdr->audit_head % hdr->audit_capacity;
     kira_mg_audit_event_t *ev = &ring[slot_idx];
     memset(ev, 0, sizeof(*ev));
-    ev->seq_id = hdr->total_events + 1U;
+    ev->seq_id = (hdr->total_events < UINT64_MAX) ? (hdr->total_events + 1U) : UINT64_MAX;
     ev->event_kind = event_kind;
     ev->code = code;
     ev->verdict = (uint32_t)verdict;
     ev->caller_domain = caller_domain;
     ev->anomaly_score = anomaly_score;
 
-    hdr->total_events++;
-    if (verdict != KIRA_MG_ALLOW) {
+    if (hdr->total_events < UINT64_MAX) {
+        hdr->total_events++;
+    }
+    if (verdict != KIRA_MG_ALLOW && hdr->deny_events < UINT64_MAX) {
         hdr->deny_events++;
     }
-    if (verdict == KIRA_MG_DENY_WX_VIOLATION) {
+    if (verdict == KIRA_MG_DENY_WX_VIOLATION && hdr->wx_violations < UINT64_MAX) {
         hdr->wx_violations++;
     }
-    if (verdict == KIRA_MG_DENY_ANOMALY) {
+    if (verdict == KIRA_MG_DENY_ANOMALY && hdr->anomaly_alerts < UINT64_MAX) {
         hdr->anomaly_alerts++;
     }
 
@@ -1282,7 +1326,8 @@ uint32_t kira_mach_guard_arena_audit_count(const kira_mg_arena_t *arena) {
 /*
  * Contract: kira_mach_guard_arena_get_audit
  *   requires:   valid arena, out_event != NULL, index < audit_count
- *   ensures:    copies indexed audit event (0 = oldest retained) into *out_event.
+ *   ensures:    copies indexed audit event (0 = oldest retained) into *out_event
+ *               using overflow-safe 64-bit ring index arithmetic.
  *   terminates: O(1)
  *   effects:    writes *out_event
  */
@@ -1302,7 +1347,8 @@ int kira_mach_guard_arena_get_audit(const kira_mg_arena_t *arena,
     uint32_t start_idx = (hdr->audit_count < hdr->audit_capacity)
                              ? 0U
                              : hdr->audit_head;
-    uint32_t phys_idx = (start_idx + index) % hdr->audit_capacity;
+    uint32_t phys_idx = (uint32_t)(((uint64_t)start_idx + (uint64_t)index) %
+                                   (uint64_t)hdr->audit_capacity);
     *out_event = ring[phys_idx];
     return 0;
 }
@@ -2269,6 +2315,9 @@ int kira_mach_guard_selftest(void) {
         return -75;
     }
     kira_mach_guard_arena_destroy(&arena);
+    if (arena.buf.ptr != NULL || arena.buf.mapped_len != 0U || arena.usable_bytes != 0U) {
+        return -84;
+    }
 
     /* 15. Guarded-FD capability table & unbypassable guard flags */
     kira_mg_guarded_fd_table_t fd_tbl;

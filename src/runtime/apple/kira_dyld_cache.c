@@ -749,7 +749,7 @@ static int validate_subcache_header(const uint8_t *buf, size_t len,
                               : (uint64_t)DYLD_SUBCACHE_V1_ENTRY_SIZE;
     uint64_t table_bytes = 0u;
     if (mul_overflow_u64((uint64_t)count, entry_sz, &table_bytes) ||
-        (uint64_t)arr_off < KIRA_DYLD_MIN_HEADER_SIZE ||
+        (uint64_t)arr_off < (uint64_t)watermark ||
         !range_within_u64((uint64_t)arr_off, table_bytes, (uint64_t)len)) {
         return KIRA_DYLD_ERR_BOUNDS;
     }

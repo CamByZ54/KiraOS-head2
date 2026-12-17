@@ -1198,7 +1198,8 @@ int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
     }
 
     arena->touch_ring[arena->touch_tail] = msg;
-    arena->touch_tail = (arena->touch_tail + 1U) % arena->touch_cap;
+    arena->touch_tail = (uint32_t)(((uint64_t)arena->touch_tail + 1ULL) %
+                                   (uint64_t)arena->touch_cap);
     arena->touch_count++;
     return 0;
 }
@@ -1230,7 +1231,8 @@ int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
 
     *out_msg = arena->touch_ring[arena->touch_head];
     memset(&arena->touch_ring[arena->touch_head], 0, sizeof(arena->touch_ring[arena->touch_head]));
-    arena->touch_head = (arena->touch_head + 1U) % arena->touch_cap;
+    arena->touch_head = (uint32_t)(((uint64_t)arena->touch_head + 1ULL) %
+                                   (uint64_t)arena->touch_cap);
     arena->touch_count--;
     return 0;
 }
@@ -1521,7 +1523,8 @@ int kira_uikit_layer_table_find(const kira_uikit_layer_table_t *table,
     if (out_index != NULL) {
         *out_index = 0U;
     }
-    if (table == NULL || out_index == NULL || table->nodes == NULL || layer_id == 0ULL) {
+    if (table == NULL || out_index == NULL || table->nodes == NULL ||
+        table->capacity == 0U || table->count > table->capacity || layer_id == 0ULL) {
         return -EINVAL;
     }
     for (uint32_t i = 0U; i < table->count; ++i) {
@@ -1615,6 +1618,13 @@ int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
 
     uint32_t existing = 0U;
     if (kira_uikit_layer_table_find(table, node->layer_id, &existing) == 0) {
+        if (table->nodes[existing].window_id != node->window_id) {
+            for (uint32_t i = 0U; i < table->count; ++i) {
+                if (table->nodes[i].parent_id == node->layer_id) {
+                    return -EINVAL;
+                }
+            }
+        }
         table->nodes[existing] = *node;
         return 0;
     }
@@ -1638,7 +1648,8 @@ int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
 int kira_uikit_layer_table_remove(kira_uikit_layer_table_t *table,
                                   uint64_t layer_id,
                                   bool cascade_children) {
-    if (table == NULL || table->nodes == NULL || layer_id == 0ULL) {
+    if (table == NULL || table->nodes == NULL ||
+        table->capacity == 0U || table->count > table->capacity || layer_id == 0ULL) {
         return -EINVAL;
     }
     uint32_t target_idx = 0U;
@@ -1692,7 +1703,8 @@ int kira_uikit_layer_table_hit_test(const kira_uikit_layer_table_t *table,
     if (out_layer_id != NULL) {
         *out_layer_id = 0ULL;
     }
-    if (table == NULL || out_layer_id == NULL || table->nodes == NULL) {
+    if (table == NULL || out_layer_id == NULL || table->nodes == NULL ||
+        table->capacity == 0U || table->count > table->capacity) {
         return -EINVAL;
     }
 
@@ -1764,7 +1776,8 @@ int kira_uikit_layer_table_build_commit_list(const kira_uikit_layer_table_t *tab
         *out_count = 0U;
     }
     if (table == NULL || out_indices == NULL || out_count == NULL ||
-        table->nodes == NULL || max_indices == 0U) {
+        table->nodes == NULL || table->capacity == 0U ||
+        table->count > table->capacity || max_indices == 0U) {
         return -EINVAL;
     }
 
@@ -1912,6 +1925,10 @@ int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
         return 0;
     }
 
+    if (now_ns < link->last_vsync_ns) {
+        return -EINVAL;
+    }
+
     if (now_ns < link->target_timestamp_ns) {
         *out_frame_due   = false;
         *out_deadline_ns = link->target_timestamp_ns;
@@ -1921,7 +1938,10 @@ int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
     uint64_t elapsed = now_ns - link->last_vsync_ns;
     uint64_t intervals = elapsed / link->frame_period_ns;
     if (intervals > 1ULL) {
-        link->dropped_frames += (intervals - 1ULL);
+        uint64_t missed = intervals - 1ULL;
+        link->dropped_frames = (missed > UINT64_MAX - link->dropped_frames)
+                               ? UINT64_MAX
+                               : (link->dropped_frames + missed);
     }
 
     link->last_vsync_ns       = now_ns;
@@ -2042,7 +2062,8 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
     if (tracker == NULL || table == NULL || metrics == NULL || ev == NULL) {
         return -EINVAL;
     }
-    if (tracker->active_count > KIRA_UITOUCH_BATCH_MAX) {
+    if (tracker->active_count > KIRA_UITOUCH_BATCH_MAX ||
+        table->count > table->capacity) {
         return -EINVAL;
     }
     int rc = validate_display_metrics_struct(metrics);
@@ -2110,12 +2131,18 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
             uint32_t found = 0U;
             for (uint32_t i = 0U; i < KIRA_UITOUCH_BATCH_MAX && found < 2U; ++i) {
                 if (tracker->slots[i].active) {
+                    int32_t px_i = (tracker->slots[i].cur_x_q16 >= 0)
+                                   ? (int32_t)((uint64_t)(uint32_t)tracker->slots[i].cur_x_q16 >> 16)
+                                   : 0;
+                    int32_t py_i = (tracker->slots[i].cur_y_q16 >= 0)
+                                   ? (int32_t)((uint64_t)(uint32_t)tracker->slots[i].cur_y_q16 >> 16)
+                                   : 0;
                     if (found == 0U) {
-                        x0 = tracker->slots[i].cur_x_q16 >> 16;
-                        y0 = tracker->slots[i].cur_y_q16 >> 16;
+                        x0 = px_i;
+                        y0 = py_i;
                     } else {
-                        x1 = tracker->slots[i].cur_x_q16 >> 16;
-                        y1 = tracker->slots[i].cur_y_q16 >> 16;
+                        x1 = px_i;
+                        y1 = py_i;
                     }
                     found++;
                 }
@@ -2145,12 +2172,18 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
             uint32_t found = 0U;
             for (uint32_t i = 0U; i < KIRA_UITOUCH_BATCH_MAX && found < 2U; ++i) {
                 if (tracker->slots[i].active) {
+                    int32_t px_i = (tracker->slots[i].cur_x_q16 >= 0)
+                                   ? (int32_t)((uint64_t)(uint32_t)tracker->slots[i].cur_x_q16 >> 16)
+                                   : 0;
+                    int32_t py_i = (tracker->slots[i].cur_y_q16 >= 0)
+                                   ? (int32_t)((uint64_t)(uint32_t)tracker->slots[i].cur_y_q16 >> 16)
+                                   : 0;
                     if (found == 0U) {
-                        x0 = tracker->slots[i].cur_x_q16 >> 16;
-                        y0 = tracker->slots[i].cur_y_q16 >> 16;
+                        x0 = px_i;
+                        y0 = py_i;
                     } else {
-                        x1 = tracker->slots[i].cur_x_q16 >> 16;
-                        y1 = tracker->slots[i].cur_y_q16 >> 16;
+                        x1 = px_i;
+                        y1 = py_i;
                     }
                     found++;
                 }

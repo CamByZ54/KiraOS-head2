@@ -149,6 +149,9 @@ static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *
     if (out_cap) {
         *out_cap = 0U;
     }
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!out || needed == 0U || needed > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return false;
     }
@@ -491,7 +494,9 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
             posix_type == 0x2000U || posix_type == 0x6000U ||
             posix_type == 0xC000U ||
             ((host_os == 3U || host_os == 19U) &&
-             posix_type != 0U && posix_type != 0x8000U && posix_type != 0x4000U)) {
+             posix_type != 0U && posix_type != 0x8000U && posix_type != 0x4000U) ||
+            ((host_os == 0U || host_os == 10U || host_os == 11U || host_os == 14U) &&
+             (ext_attr & 0x0400U) != 0U)) {
             memset(out, 0, sizeof(*out));
             kira_ipa_cd_index_free(cd_index);
             return KIRA_IPA_ERR_ZIP_SLIP;
@@ -1216,7 +1221,8 @@ static int xml_find_key_string(const uint8_t *xml, size_t xml_len,
             continue;
         }
         if (dict_depth <= 1U &&
-            pos + 5U + key_len + 6U <= xml_len &&
+            xml_len >= 11U && key_len > 0U && key_len <= xml_len - 11U &&
+            pos <= xml_len - 11U - key_len &&
             memcmp(xml + pos, "<key>", 5U) == 0 &&
             memcmp(xml + pos + 5U, key, key_len) == 0 &&
             memcmp(xml + pos + 5U + key_len, "</key>", 6U) == 0) {
@@ -2557,6 +2563,9 @@ int kira_ipa_setup_execution(const uint8_t *ipa_buf, size_t ipa_len,
 
     rc = kira_ipa_build_translation_plan(&out_bundle->macho_info, host_arch, prefer_fex, out_plan);
     if (rc != KIRA_IPA_OK) {
+        if (out_cs) {
+            memset(out_cs, 0, sizeof(*out_cs));
+        }
         kira_ipa_staged_bundle_free(out_bundle);
         return rc;
     }
@@ -3600,7 +3609,8 @@ int kira_ipa_check_entitlement_bool(const uint8_t *ent_plist, size_t ent_len,
             continue;
         }
         if (dict_depth <= 1U &&
-            pos + 5U + key_len + 6U <= ent_len &&
+            ent_len >= 11U && key_len <= ent_len - 11U &&
+            pos <= ent_len - 11U - key_len &&
             memcmp(ent_plist + pos, "<key>", 5U) == 0 &&
             memcmp(ent_plist + pos + 5U, key, key_len) == 0 &&
             memcmp(ent_plist + pos + 5U + key_len, "</key>", 6U) == 0) {

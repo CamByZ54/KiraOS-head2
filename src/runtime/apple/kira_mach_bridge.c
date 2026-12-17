@@ -466,6 +466,13 @@ typedef struct {
     uint32_t pad;
 } kira_mach_arena_aux_t;
 
+/*
+ * Compute the next power of two >= v (clamped to 2^30, minimum 16).
+ * requires:   none
+ * ensures:    returns a power of two >= 16 and <= (1u << 30).
+ * terminates: O(1) (at most 27 iterations)
+ * effects:    none (pure).
+ */
 static uint32_t arena_next_pow2_u32(uint32_t v) {
     uint32_t p = 16u;
     while (p < v && p < (1u << 30)) {
@@ -474,6 +481,13 @@ static uint32_t arena_next_pow2_u32(uint32_t v) {
     return p;
 }
 
+/*
+ * Compute FNV-1a 32-bit hash of a bounded Mach service name.
+ * requires:   s != NULL.
+ * ensures:    returns 32-bit FNV-1a hash over at most KIRA_MACH_SVC_NAME_MAX bytes.
+ * terminates: O(KIRA_MACH_SVC_NAME_MAX)
+ * effects:    none (pure).
+ */
 static uint32_t arena_fnv1a_svc(const char *s) {
     uint32_t h = 2166136261u;
     for (size_t i = 0u; i < KIRA_MACH_SVC_NAME_MAX && s[i] != '\0'; ++i) {
@@ -483,16 +497,34 @@ static uint32_t arena_fnv1a_svc(const char *s) {
     return h;
 }
 
+/*
+ * Locate and validate the trailing auxiliary metadata block in a Mach arena.
+ * requires:   none (returns NULL if arena is uninitialized or corrupt).
+ * ensures:    returns pointer to verified kira_mach_arena_aux_t within backing bounds, or NULL.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
 static kira_mach_arena_aux_t *arena_get_aux(const kira_mach_arena_t *arena) {
     if (arena == NULL || arena->backing.ptr == NULL ||
         arena->port_capacity == 0u || arena->ool_capacity == 0u) {
         return NULL;
     }
     size_t port_bytes = (size_t)arena->port_capacity * sizeof(kira_mach_arena_port_t);
+    if (port_bytes / sizeof(kira_mach_arena_port_t) != (size_t)arena->port_capacity) {
+        return NULL;
+    }
     size_t ool_offset = kira_huge_align_up(port_bytes, 64u);
     size_t ool_bytes  = (size_t)arena->ool_capacity * sizeof(kira_mach_ool_desc_t);
+    if (ool_bytes / sizeof(kira_mach_ool_desc_t) != (size_t)arena->ool_capacity ||
+        ool_offset == 0u || ool_offset > SIZE_MAX - ool_bytes) {
+        return NULL;
+    }
     size_t aux_offset = kira_huge_align_up(ool_offset + ool_bytes, 64u);
-    if (ool_offset == 0u || aux_offset == 0u) {
+    if (aux_offset == 0u || aux_offset > SIZE_MAX - sizeof(kira_mach_arena_aux_t)) {
+        return NULL;
+    }
+    if (arena->backing.mapped_len > 0u &&
+        aux_offset + sizeof(kira_mach_arena_aux_t) > arena->backing.mapped_len) {
         return NULL;
     }
     kira_mach_arena_aux_t *aux =
@@ -503,22 +535,50 @@ static kira_mach_arena_aux_t *arena_get_aux(const kira_mach_arena_t *arena) {
     return aux;
 }
 
+/*
+ * Return pointer to the arena port free-index stack.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer immediately following *aux.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *arena_port_free_stack(const kira_mach_arena_t *arena,
                                        kira_mach_arena_aux_t *aux) {
     (void)arena;
     return (uint32_t *)((uint8_t *)aux + sizeof(*aux));
 }
 
+/*
+ * Return pointer to the arena OOL descriptor free-index stack.
+ * requires:   arena != NULL, aux != NULL.
+ * ensures:    returns pointer following the port free-index stack.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *arena_ool_free_stack(const kira_mach_arena_t *arena,
                                       kira_mach_arena_aux_t *aux) {
     return arena_port_free_stack(arena, aux) + arena->port_capacity;
 }
 
+/*
+ * Return pointer to the arena open-addressed service hash table.
+ * requires:   arena != NULL, aux != NULL.
+ * ensures:    returns pointer following the OOL free-index stack.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *arena_svc_hash_table(const kira_mach_arena_t *arena,
                                       kira_mach_arena_aux_t *aux) {
     return arena_ool_free_stack(arena, aux) + arena->ool_capacity;
 }
 
+/*
+ * Look up an active named service in the arena FNV-1a hash table.
+ * requires:   none
+ * ensures:    returns pointer to matching active port slot, or NULL if absent/invalid.
+ * terminates: O(aux->svc_hash_cap)
+ * effects:    none (read-only).
+ */
 static kira_mach_arena_port_t *arena_svc_find(const kira_mach_arena_t *arena,
                                               const char *service_name) {
     if (arena == NULL || arena->ports == NULL || service_name == NULL || service_name[0] == '\0') {
@@ -552,6 +612,13 @@ static kira_mach_arena_port_t *arena_svc_find(const kira_mach_arena_t *arena,
     return NULL;
 }
 
+/*
+ * Insert a service-name -> slot_idx mapping into the arena service hash table.
+ * requires:   arena != NULL, service_name != NULL, slot_idx < arena->port_capacity.
+ * ensures:    records (slot_idx + 1) in first available empty or tombstone slot.
+ * terminates: O(aux->svc_hash_cap)
+ * effects:    mutates arena service hash table.
+ */
 static void arena_svc_insert(kira_mach_arena_t *arena,
                              const char *service_name,
                              uint32_t slot_idx) {
@@ -582,6 +649,13 @@ static void arena_svc_insert(kira_mach_arena_t *arena,
     }
 }
 
+/*
+ * Remove a service-name -> slot_idx mapping from the arena service hash table.
+ * requires:   arena != NULL, service_name != NULL.
+ * ensures:    marks matching hash entry as KIRA_MACH_HASH_TOMB.
+ * terminates: O(aux->svc_hash_cap)
+ * effects:    mutates arena service hash table.
+ */
 static void arena_svc_remove(kira_mach_arena_t *arena,
                              const char *service_name,
                              uint32_t slot_idx) {
@@ -647,8 +721,15 @@ kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
     }
     size_t aux_offset = kira_huge_align_up(ool_offset + ool_bytes, 64u);
     uint32_t svc_hcap = arena_next_pow2_u32((pcap <= (UINT32_MAX / 2u)) ? (pcap * 2u) : pcap);
-    size_t aux_bytes = sizeof(kira_mach_arena_aux_t) +
-                       ((size_t)pcap + (size_t)ocap + (size_t)svc_hcap) * sizeof(uint32_t);
+    size_t u32_count = (size_t)pcap + (size_t)ocap;
+    if (u32_count < (size_t)pcap || u32_count > SIZE_MAX - (size_t)svc_hcap) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    u32_count += (size_t)svc_hcap;
+    if (u32_count > (SIZE_MAX - sizeof(kira_mach_arena_aux_t)) / sizeof(uint32_t)) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t aux_bytes = sizeof(kira_mach_arena_aux_t) + u32_count * sizeof(uint32_t);
     if (aux_offset == 0u || aux_offset > SIZE_MAX - aux_bytes) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
@@ -1469,19 +1550,42 @@ typedef struct {
     uint32_t sem_free_top;
 } kira_mach_ctx_aux_t;
 
+/*
+ * Locate and validate the trailing auxiliary metadata block in an IPC bridge context.
+ * requires:   none (returns NULL if ctx is uninitialized or corrupt).
+ * ensures:    returns pointer to verified kira_mach_ctx_aux_t within ipc_backing bounds, or NULL.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
 static kira_mach_ctx_aux_t *ctx_get_aux(const kira_mach_bridge_ctx_t *ctx) {
     if (ctx == NULL || ctx->ipc_backing.ptr == NULL ||
         ctx->msg_capacity == 0u || ctx->arena.port_capacity == 0u) {
         return NULL;
     }
     size_t slots_bytes = (size_t)ctx->msg_capacity * sizeof(kira_mach_msg_slot_t);
+    if (slots_bytes / sizeof(kira_mach_msg_slot_t) != (size_t)ctx->msg_capacity) {
+        return NULL;
+    }
     size_t vm_offset = kira_huge_align_up(slots_bytes, 64u);
     size_t vm_bytes = (size_t)KIRA_MACH_VM_MAX_REGIONS * sizeof(kira_mach_vm_region_t);
+    if (vm_offset == 0u || vm_offset > SIZE_MAX - vm_bytes) {
+        return NULL;
+    }
     size_t sem_offset = kira_huge_align_up(vm_offset + vm_bytes, 64u);
     size_t sem_bytes = (size_t)KIRA_MACH_SEM_MAX_COUNT * sizeof(kira_mach_sem_t);
+    if (sem_offset == 0u || sem_offset > SIZE_MAX - sem_bytes) {
+        return NULL;
+    }
     size_t pool_offset = kira_huge_align_up(sem_offset + sem_bytes, 64u);
+    if (pool_offset == 0u || pool_offset > SIZE_MAX - ctx->payload_pool_bytes) {
+        return NULL;
+    }
     size_t aux_offset = kira_huge_align_up(pool_offset + ctx->payload_pool_bytes, 64u);
-    if (vm_offset == 0u || sem_offset == 0u || pool_offset == 0u || aux_offset == 0u) {
+    if (aux_offset == 0u || aux_offset > SIZE_MAX - sizeof(kira_mach_ctx_aux_t)) {
+        return NULL;
+    }
+    if (ctx->ipc_backing.mapped_len > 0u &&
+        aux_offset + sizeof(kira_mach_ctx_aux_t) > ctx->ipc_backing.mapped_len) {
         return NULL;
     }
     kira_mach_ctx_aux_t *aux =
@@ -1492,26 +1596,68 @@ static kira_mach_ctx_aux_t *ctx_get_aux(const kira_mach_bridge_ctx_t *ctx) {
     return aux;
 }
 
+/*
+ * Return pointer to the IPC message-slot free-index stack.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer immediately following *aux.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_msg_free_stack(kira_mach_ctx_aux_t *aux) {
     return (uint32_t *)((uint8_t *)aux + sizeof(*aux));
 }
 
+/*
+ * Return pointer to the per-slot intrusive FIFO next-index array.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer following the message free-index stack.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_msg_next(kira_mach_ctx_aux_t *aux) {
     return ctx_msg_free_stack(aux) + aux->msg_capacity;
 }
 
+/*
+ * Return pointer to the per-port FIFO head-index array.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer following the msg_next array.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_port_msg_head(kira_mach_ctx_aux_t *aux) {
     return ctx_msg_next(aux) + aux->msg_capacity;
 }
 
+/*
+ * Return pointer to the per-port FIFO tail-index array.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer following the port_msg_head array.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_port_msg_tail(kira_mach_ctx_aux_t *aux) {
     return ctx_port_msg_head(aux) + aux->port_capacity;
 }
 
+/*
+ * Return pointer to the semaphore free-index stack.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer following the port_msg_tail array.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_sem_free_stack(kira_mach_ctx_aux_t *aux) {
     return ctx_port_msg_tail(aux) + aux->port_capacity;
 }
 
+/*
+ * Return pointer to the port-slot -> semaphore-index lookup array.
+ * requires:   aux != NULL.
+ * ensures:    returns pointer following the semaphore free-index stack.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
 static uint32_t *ctx_sem_by_port(kira_mach_ctx_aux_t *aux) {
     return ctx_sem_free_stack(aux) + KIRA_MACH_SEM_MAX_COUNT;
 }
@@ -1558,18 +1704,37 @@ kira_mach_err_t kira_mach_bridge_ctx_init(kira_mach_bridge_ctx_t *ctx,
     }
     size_t vm_offset = kira_huge_align_up(slots_bytes, 64u);
     size_t vm_bytes = (size_t)KIRA_MACH_VM_MAX_REGIONS * sizeof(kira_mach_vm_region_t);
+    if (vm_offset == 0u || vm_offset > SIZE_MAX - vm_bytes) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
     size_t sem_offset = kira_huge_align_up(vm_offset + vm_bytes, 64u);
     size_t sem_bytes = (size_t)KIRA_MACH_SEM_MAX_COUNT * sizeof(kira_mach_sem_t);
+    if (sem_offset == 0u || sem_offset > SIZE_MAX - sem_bytes) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
     size_t pool_offset = kira_huge_align_up(sem_offset + sem_bytes, 64u);
-    if (vm_offset == 0u || sem_offset == 0u || pool_offset == 0u ||
-        pool_offset > SIZE_MAX - pool_req) {
+    if (pool_offset == 0u || pool_offset > SIZE_MAX - pool_req) {
         kira_mach_arena_destroy(&ctx->arena);
         return KIRA_MACH_ERR_MSG_SIZE;
     }
 
     size_t aux_offset = kira_huge_align_up(pool_offset + pool_req, 64u);
     uint32_t pcap = ctx->arena.port_capacity;
-    size_t aux_u32s = (size_t)mcap * 2u + (size_t)pcap * 3u + (size_t)KIRA_MACH_SEM_MAX_COUNT;
+    size_t m_u32 = (size_t)mcap * 2u;
+    size_t p_u32 = (size_t)pcap * 3u;
+    if (m_u32 / 2u != (size_t)mcap || p_u32 / 3u != (size_t)pcap ||
+        m_u32 > SIZE_MAX - p_u32 ||
+        (m_u32 + p_u32) > SIZE_MAX - (size_t)KIRA_MACH_SEM_MAX_COUNT) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t aux_u32s = m_u32 + p_u32 + (size_t)KIRA_MACH_SEM_MAX_COUNT;
+    if (aux_u32s > (SIZE_MAX - sizeof(kira_mach_ctx_aux_t)) / sizeof(uint32_t)) {
+        kira_mach_arena_destroy(&ctx->arena);
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
     size_t aux_bytes = sizeof(kira_mach_ctx_aux_t) + aux_u32s * sizeof(uint32_t);
     if (aux_offset == 0u || aux_offset > SIZE_MAX - aux_bytes) {
         kira_mach_arena_destroy(&ctx->arena);
@@ -1990,6 +2155,11 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
                 ptail[rcv_slot_idx] = KIRA_MACH_IDX_NONE;
             }
             if (cand->in_use) {
+                for (uint32_t r = 0u; r < cand->ool_slot_count && r < KIRA_MACH_MSG_MAX_DESCS; ++r) {
+                    (void)kira_mach_arena_ool_release(&ctx->arena,
+                                                      cand->ool_slots[r],
+                                                      cand->dest_port);
+                }
                 memset(cand, 0, sizeof(*cand));
                 if (ctx->active_msgs > 0u) {
                     ctx->active_msgs--;
@@ -2009,6 +2179,10 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
 
         kira_mach_msg_slot_t *slot = &ctx->msg_slots[head_idx];
         if (rcv_size < slot->payload_len) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        if (slot->payload_offset > (uint64_t)ctx->payload_pool_bytes ||
+            (uint64_t)slot->payload_len > (uint64_t)ctx->payload_pool_bytes - slot->payload_offset) {
             return KIRA_MACH_ERR_MSG_SIZE;
         }
 
@@ -2094,6 +2268,10 @@ kira_mach_err_t kira_mach_vm_allocate(kira_mach_bridge_ctx_t *ctx,
 
     if (aligned_size >= KIRA_HUGEPAGE_SIZE) {
         if (!kira_huge_alloc(aligned_size, true, &reg->buf)) {
+            return KIRA_MACH_ERR_NOMEM;
+        }
+        if (!kira_huge_truss_buf_valid(&reg->buf, aligned_size)) {
+            kira_huge_free(&reg->buf);
             return KIRA_MACH_ERR_NOMEM;
         }
         aligned_size = reg->buf.mapped_len;
@@ -2742,12 +2920,16 @@ kira_mach_err_t kira_mach_trap_dispatch(kira_mach_bridge_ctx_t *ctx,
                                              (uint32_t)args[1], (uint32_t)args[2]);
     case KIRA_MACH_TRAP_TASK_FOR_PID: {
         if (args[1] > (uint64_t)INT32_MAX) {
-            ctx->arena.denied_tfp++;
+            if (ctx->arena.denied_tfp < UINT32_MAX) {
+                ctx->arena.denied_tfp++;
+            }
             return KIRA_MACH_ERR_EPERM;
         }
         int32_t target_pid = (int32_t)args[1];
         if (target_pid <= 0 || target_pid != ctx->owner_pid) {
-            ctx->arena.denied_tfp++;
+            if (ctx->arena.denied_tfp < UINT32_MAX) {
+                ctx->arena.denied_tfp++;
+            }
             return KIRA_MACH_ERR_EPERM;
         }
         *out_ret = (uint64_t)ctx->task_self_port;

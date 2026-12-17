@@ -457,6 +457,31 @@ int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
 void kira_macho_free_exec_arena(kira_macho_exec_arena_t *arena);
 
 /*
+ * Contract: kira_macho_exec_arena_entry_ptr
+ *   requires:   arena may be NULL or initialized by kira_macho_prepare_exec_arena.
+ *   ensures:    returns non-NULL executable entry pointer iff arena is W^X-sealed,
+ *               has_entry is true, and entry_arena_off lies in an executable
+ *               non-writable mapped segment; otherwise returns NULL.
+ *   terminates: bounded by arena->mapped_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    none (pure).
+ */
+const void *kira_macho_exec_arena_entry_ptr(const kira_macho_exec_arena_t *arena);
+
+/*
+ * Contract: kira_macho_exec_arena_run
+ *   requires:   arena != NULL.
+ *   ensures:    verifies host CPU architecture matches expected_cputype, validates
+ *               W^X-sealed executable entry pointer, invokes entry(arg0) on host CPU,
+ *               and writes return value to *out_result (if non-NULL).
+ *   terminates: depends on guest Mach-O entry function return.
+ *   effects:    executes mapped Mach-O entry point and writes *out_result.
+ */
+int kira_macho_exec_arena_run(const kira_macho_exec_arena_t *arena,
+                              uint32_t expected_cputype,
+                              int64_t arg0,
+                              int64_t *out_result);
+
+/*
  * Contract: kira_macho_find_slice
  *   requires:   none (returns NULL if idx == NULL).
  *   ensures:    returns pointer to first matching slice in idx or NULL.

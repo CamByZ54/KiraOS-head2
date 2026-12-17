@@ -3119,7 +3119,8 @@ static int trans_table_grow_functions(kira_metal_vk_trans_table_t *tbl,
         }
         new_cap *= 2U;
     }
-    if (new_cap > (size_t)UINT32_MAX) {
+    if (new_cap > (size_t)UINT32_MAX ||
+        new_cap > SIZE_MAX / sizeof(kira_metal_fn_entry_t)) {
         return KIRA_METAL_ERR_OVERFLOW;
     }
 
@@ -3158,7 +3159,8 @@ static int trans_table_grow_bindings(kira_metal_vk_trans_table_t *tbl,
         }
         new_cap *= 2U;
     }
-    if (new_cap > (size_t)UINT32_MAX) {
+    if (new_cap > (size_t)UINT32_MAX ||
+        new_cap > SIZE_MAX / sizeof(kira_metal_vk_binding_t)) {
         return KIRA_METAL_ERR_OVERFLOW;
     }
 
@@ -3805,7 +3807,9 @@ int kira_metal_device_new_buffer(kira_metal_device_t *dev,
         kira_metal_buffer_t *b = &dev->buffers[slot];
         memset(b, 0, sizeof(*b));
         if (alloc_host_backing) {
-            if (!kira_huge_alloc((size_t)byte_length, true, &b->host_backing)) {
+            if (!kira_huge_alloc((size_t)byte_length, true, &b->host_backing) ||
+                !kira_huge_truss_buf_valid(&b->host_backing, (size_t)byte_length)) {
+                kira_huge_free(&b->host_backing);
                 return KIRA_METAL_ERR_NOMEM;
             }
             b->has_host_backing = true;
@@ -5167,14 +5171,28 @@ int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
     return KIRA_METAL_OK;
 }
 
+/*
+ * Contract: msl_is_ident_char
+ *   requires:   none
+ *   ensures:    returns true iff c is ASCII alphanumeric or '_'.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
 static bool msl_is_ident_char(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
            (c >= '0' && c <= '9') || c == '_';
 }
 
+/*
+ * Contract: msl_match_word_at
+ *   requires:   src != NULL when len > 0, word != NULL.
+ *   ensures:    returns true iff whole-word identifier `word` matches at src[pos].
+ *   terminates: O(strlen(word))
+ *   effects:    none (pure)
+ */
 static bool msl_match_word_at(const char *src, size_t len, size_t pos, const char *word) {
     size_t wlen = strlen(word);
-    if (pos + wlen > len) {
+    if (pos > len || wlen > len - pos) {
         return false;
     }
     if (pos > 0U && msl_is_ident_char((unsigned char)src[pos - 1U])) {
@@ -5189,6 +5207,13 @@ static bool msl_match_word_at(const char *src, size_t len, size_t pos, const cha
     return true;
 }
 
+/*
+ * Contract: msl_popcount32
+ *   requires:   none
+ *   ensures:    returns number of set bits in v.
+ *   terminates: O(32)
+ *   effects:    none (pure)
+ */
 static uint32_t msl_popcount32(uint32_t v) {
     uint32_t c = 0U;
     while (v != 0U) {

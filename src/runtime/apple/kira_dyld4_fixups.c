@@ -1203,7 +1203,19 @@ int kira_dyld4_apply_real_fixup_slot(uint8_t *seg_mem, size_t seg_len,
 
     if (dec.is_auth && boot_nonce != NULL) {
         kira_dyld4_pac_tuple_t pac;
-        uint64_t slot_va = image_base_vmaddr + slide + seg_starts->segment_offset + (uint64_t)slot_offset;
+        uint64_t slot_va = image_base_vmaddr;
+        if (slide > UINT64_MAX - slot_va) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        slot_va += slide;
+        if (seg_starts->segment_offset > UINT64_MAX - slot_va) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        slot_va += seg_starts->segment_offset;
+        if ((uint64_t)slot_offset > UINT64_MAX - slot_va) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        slot_va += (uint64_t)slot_offset;
         rc = kira_dyld4_pac_tuple_digest(boot_nonce, &dec, slot_va, val, &pac);
         if (rc != KIRA_DYLD4_OK) {
             return rc;
@@ -1248,6 +1260,10 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
     if (out_last_off != NULL) {
         *out_last_off = start_off;
     }
+    if (seg_mem == NULL || fixups_buf == NULL || hdr == NULL ||
+        io_applied == NULL || io_auth_slots == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
     if (start_off > seg_len || (seg_len - start_off) < 8U) {
         return KIRA_DYLD4_ERR_BOUNDS;
     }
@@ -1271,7 +1287,13 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
         }
 
         if (dec.is_auth) {
+            if (*io_auth_slots == UINT32_MAX) {
+                return KIRA_DYLD4_ERR_OVERFLOW;
+            }
             (*io_auth_slots)++;
+        }
+        if (*io_applied == UINT32_MAX) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
         }
         kira_dyld4_write_u64_le(seg_mem + cur, val);
         (*io_applied)++;
@@ -1618,6 +1640,11 @@ int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
             if (rc != KIRA_DYLD4_OK) {
                 kira_dyld4_import_table_free(&imp_table);
                 return rc;
+            }
+            if (seg_applied > UINT32_MAX - report.fixups_applied ||
+                seg_auth > UINT32_MAX - report.auth_slots_verified) {
+                kira_dyld4_import_table_free(&imp_table);
+                return KIRA_DYLD4_ERR_OVERFLOW;
             }
             report.segments_patched++;
             report.fixups_applied += seg_applied;

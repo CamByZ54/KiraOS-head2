@@ -1269,9 +1269,41 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             if (err != KIRA_MACHO_OK) {
                 goto fail;
             }
+        } else if (is_load_dylib_cmd(cmd) ||
+                   cmd == KIRA_MACHO_LC_ID_DYLIB ||
+                   cmd == KIRA_MACHO_LC_MAIN ||
+                   cmd == KIRA_MACHO_LC_UNIXTHREAD ||
+                   cmd == KIRA_MACHO_LC_UUID ||
+                   cmd == KIRA_MACHO_LC_RPATH ||
+                   cmd == KIRA_MACHO_LC_LOAD_DYLINKER ||
+                   cmd == KIRA_MACHO_LC_CODE_SIGNATURE ||
+                   cmd == KIRA_MACHO_LC_DYLD_CHAINED_FIXUPS ||
+                   cmd == KIRA_MACHO_LC_DYLD_EXPORTS_TRIE ||
+                   cmd == KIRA_MACHO_LC_ENCRYPTION_INFO ||
+                   cmd == KIRA_MACHO_LC_ENCRYPTION_INFO_64 ||
+                   cmd == KIRA_MACHO_LC_SYMTAB ||
+                   cmd == KIRA_MACHO_LC_DYSYMTAB) {
+            /* Back large (> 16 KiB) handled load commands with kira_huge_alloc (MADV_HUGEPAGE >= 2 MiB) */
+            kira_huge_buf_t cmd_buf;
+            memset(&cmd_buf, 0, sizeof(cmd_buf));
+            if (!kira_huge_alloc((size_t)cmdsize, false, &cmd_buf)) {
+                err = KIRA_MACHO_ERR_IO;
+                goto fail;
+            }
+            err = pread_exact(fd, (uint8_t *)cmd_buf.ptr, (size_t)cmdsize, slice_offset + pos);
+            if (err != KIRA_MACHO_OK) {
+                kira_huge_free(&cmd_buf);
+                goto fail;
+            }
+            err = apply_load_command_common((const uint8_t *)cmd_buf.ptr,
+                                            cmd, cmdsize, cmd_end,
+                                            slice_size, be, out);
+            kira_huge_free(&cmd_buf);
+            if (err != KIRA_MACHO_OK) {
+                goto fail;
+            }
         } else {
-            err = KIRA_MACHO_ERR_LC_BOUNDS;
-            goto fail;
+            /* Unhandled load command > 16 KiB: bounds and 8-byte alignment already verified */
         }
 
         pos += (uint64_t)cmdsize;
@@ -1899,6 +1931,9 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
     if (out_arena->arena.mapped_len > 0U) {
         long psize = sysconf(_SC_PAGESIZE);
         size_t page_bytes = (psize > 0) ? (size_t)psize : 4096U;
+        if (!kira_huge_truss_is_pow2(page_bytes)) {
+            page_bytes = 4096U;
+        }
         for (uint32_t i = 0U; i < out_arena->mapped_count; i++) {
             const kira_macho_mapped_seg_t *ms = &out_arena->mapped_segs[i];
             if ((ms->arena_offset & (uint64_t)(page_bytes - 1U)) != 0ULL) {
@@ -2065,6 +2100,93 @@ int kira_macho_prepare_exec_arena_fd(const kira_macho_slice_t *slice,
     }
 
     return finalize_exec_arena_entry_and_wx(slice, out_arena, alloc_size);
+}
+
+/*
+ * Contract: kira_macho_exec_arena_entry_ptr
+ *   requires:   arena may be NULL or initialized by kira_macho_prepare_exec_arena.
+ *   ensures:    returns non-NULL executable entry pointer iff arena is W^X-sealed,
+ *               has_entry is true, and entry_arena_off lies in an executable
+ *               non-writable mapped segment; otherwise returns NULL.
+ *   terminates: bounded by arena->mapped_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    none (pure).
+ */
+const void *kira_macho_exec_arena_entry_ptr(const kira_macho_exec_arena_t *arena) {
+    if (!arena || !arena->has_entry || !arena->wx_sealed || !arena->arena.ptr) {
+        return NULL;
+    }
+    if (arena->arena.mapped_len == 0U ||
+        arena->entry_arena_off >= arena->vm_span ||
+        arena->entry_arena_off >= (uint64_t)arena->arena.mapped_len) {
+        return NULL;
+    }
+
+    bool entry_ok = false;
+    for (uint32_t i = 0U; i < arena->mapped_count && i < KIRA_MACHO_MAX_SEGMENTS; i++) {
+        const kira_macho_mapped_seg_t *ms = &arena->mapped_segs[i];
+        if (ms->vmsize > 0ULL &&
+            arena->entry_arena_off >= ms->arena_offset &&
+            (arena->entry_arena_off - ms->arena_offset) < ms->vmsize) {
+            if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U &&
+                (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) == 0U) {
+                entry_ok = true;
+            }
+            break;
+        }
+    }
+    if (!entry_ok) {
+        return NULL;
+    }
+    return (const uint8_t *)arena->arena.ptr + (size_t)arena->entry_arena_off;
+}
+
+/*
+ * Contract: kira_macho_exec_arena_run
+ *   requires:   arena != NULL.
+ *   ensures:    verifies host CPU architecture matches expected_cputype, validates
+ *               W^X-sealed executable entry pointer, invokes entry(arg0) on host CPU,
+ *               and writes return value to *out_result (if non-NULL).
+ *   terminates: depends on guest Mach-O entry function return.
+ *   effects:    executes mapped Mach-O entry point and writes *out_result.
+ */
+int kira_macho_exec_arena_run(const kira_macho_exec_arena_t *arena,
+                              uint32_t expected_cputype,
+                              int64_t arg0,
+                              int64_t *out_result) {
+    if (!arena) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+
+    uint32_t host_cpu = 0U;
+#if defined(__x86_64__) || defined(_M_X64)
+    host_cpu = KIRA_MACHO_CPU_TYPE_X86_64;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    host_cpu = KIRA_MACHO_CPU_TYPE_ARM64;
+#endif
+    if (host_cpu == 0U || expected_cputype != host_cpu) {
+        return KIRA_MACHO_ERR_FAT_MISMATCH;
+    }
+
+    const void *entry = kira_macho_exec_arena_entry_ptr(arena);
+    if (!entry) {
+        return arena->wx_sealed ? KIRA_MACHO_ERR_MAIN_BOUNDS : KIRA_MACHO_ERR_WX_VIOLATION;
+    }
+
+    if (host_cpu == KIRA_MACHO_CPU_TYPE_ARM64 && (((uintptr_t)entry & 3U) != 0U)) {
+        return KIRA_MACHO_ERR_MAIN_BOUNDS;
+    }
+
+    typedef int64_t (*kira_macho_entry_fn_t)(int64_t);
+    union {
+        const void            *obj;
+        kira_macho_entry_fn_t  fn;
+    } u;
+    u.obj = entry;
+    int64_t res = u.fn(arg0);
+    if (out_result != NULL) {
+        *out_result = res;
+    }
+    return KIRA_MACHO_OK;
 }
 
 /*
@@ -2919,6 +3041,67 @@ int kira_macho_selftest(void) {
         kira_macho_free_exec_arena(&arena);
         return -29;
     }
+
+    /* Live Mach-O entry execution test in 2 MiB MADV_HUGEPAGE W^X arena */
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
+    memset(exec_bin, 0, sizeof(exec_bin));
+    uint32_t run_off = KIRA_MACHO_HEADER64_SIZE;
+    write_le32_st(exec_bin + run_off + 0, KIRA_MACHO_LC_SEGMENT_64);
+    write_le32_st(exec_bin + run_off + 4, 72U);
+    memcpy(exec_bin + run_off + 8, "__TEXT", 6U);
+    write_le64_st(exec_bin + run_off + 24, 0x100000000ULL);
+    write_le64_st(exec_bin + run_off + 32, 0x4000ULL);
+    write_le64_st(exec_bin + run_off + 40, 0ULL);
+    write_le64_st(exec_bin + run_off + 48, 512ULL);
+    write_le32_st(exec_bin + run_off + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    write_le32_st(exec_bin + run_off + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    run_off += 72U;
+
+    write_le32_st(exec_bin + run_off + 0, KIRA_MACHO_LC_MAIN);
+    write_le32_st(exec_bin + run_off + 4, KIRA_MACHO_MAIN_CMD_SIZE);
+    write_le64_st(exec_bin + run_off + 8, 256ULL);
+    write_le64_st(exec_bin + run_off + 16, 0x10000ULL);
+    run_off += KIRA_MACHO_MAIN_CMD_SIZE;
+
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t host_cputype = KIRA_MACHO_CPU_TYPE_X86_64;
+    uint32_t bad_cputype  = KIRA_MACHO_CPU_TYPE_ARM64;
+    /* x86_64: mov rax, rdi; add rax, 7; ret */
+    static const uint8_t x86_stub[8] = {
+        0x48U, 0x89U, 0xF8U, 0x48U, 0x83U, 0xC0U, 0x07U, 0xC3U
+    };
+    memcpy(exec_bin + 256, x86_stub, sizeof(x86_stub));
+#else
+    uint32_t host_cputype = KIRA_MACHO_CPU_TYPE_ARM64;
+    uint32_t bad_cputype  = KIRA_MACHO_CPU_TYPE_X86_64;
+    /* aarch64: add x0, x0, #7; ret */
+    write_le32_st(exec_bin + 256, 0x91001C00U);
+    write_le32_st(exec_bin + 260, 0xD65F03C0U);
+#endif
+
+    write_le32_st(exec_bin + 0, KIRA_MACHO_MAGIC_64);
+    write_le32_st(exec_bin + 4, host_cputype);
+    write_le32_st(exec_bin + 8, 0U);
+    write_le32_st(exec_bin + 12, KIRA_MACHO_MH_EXECUTE);
+    write_le32_st(exec_bin + 16, 2U);
+    write_le32_st(exec_bin + 20, run_off - KIRA_MACHO_HEADER64_SIZE);
+    write_le32_st(exec_bin + 24, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+    if (kira_macho_parse(exec_bin, sizeof(exec_bin), &idx, &slice) != KIRA_MACHO_OK ||
+        kira_macho_prepare_exec_arena(&slice, exec_bin, sizeof(exec_bin), &arena) != KIRA_MACHO_OK) {
+        kira_macho_free_exec_arena(&arena);
+        return -32;
+    }
+    int64_t exec_out = 0;
+    if (kira_macho_exec_arena_entry_ptr(&arena) == NULL ||
+        kira_macho_exec_arena_run(&arena, bad_cputype, 35, &exec_out) != KIRA_MACHO_ERR_FAT_MISMATCH ||
+        kira_macho_exec_arena_run(&arena, host_cputype, 35, &exec_out) != KIRA_MACHO_OK ||
+        exec_out != 42) {
+        kira_macho_free_exec_arena(&arena);
+        return -33;
+    }
+    kira_macho_free_exec_arena(&arena);
+#endif
 
     return KIRA_MACHO_OK;
 }
