@@ -641,10 +641,13 @@ static void test_adversarial_reloc_and_import_attacks(void) {
     EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_IMPORT,
            "reject ordinal #0 import");
 
-    /* 5. Import descriptor with OOB hint/name RVA */
+    /* 5. Import descriptor with OOB hint/name RVA (caught by kira_pe_parse -> BOUNDS or IAT -> IMPORT) */
     put_u64(pe, 0x600U + 0x80U, 0x2FFFF0ULL);
-    EXPECT(kira_exec_pe64_load(pe, pe_len, &img) == KIRA_PE64_ERR_IMPORT,
-           "reject out-of-bounds import hint/name RVA");
+    {
+        int imp_rc = kira_exec_pe64_load(pe, pe_len, &img);
+        EXPECT(imp_rc == KIRA_PE64_ERR_IMPORT || imp_rc == KIRA_PE64_ERR_BOUNDS,
+               "reject out-of-bounds import hint/name RVA");
+    }
 
     free(pe);
 }

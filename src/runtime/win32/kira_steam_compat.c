@@ -427,10 +427,12 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
 /*
  * Contract: kira_steam_openat2_nosym
  *   requires:   path != NULL && out_fd != NULL; dirfd >= 0 or dirfd == AT_FDCWD.
- *   ensures:    opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS and
+ *   ensures:    rejects '..' traversal, control/non-ASCII/backslash bytes,
+ *               /proc magiclinks, and absolute paths when dirfd != AT_FDCWD;
+ *               opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS and
  *               RESOLVE_NO_MAGICLINKS (plus RESOLVE_BENEATH when dirfd != AT_FDCWD);
  *               on ENOSYS/non-Linux, enforces strict component-by-component
- *               O_NOFOLLOW traversal via kira_steam_openat_nosym_traverse;
+ *               O_NOFOLLOW | O_CLOEXEC traversal via kira_steam_openat_nosym_traverse;
  *               maps symlink/traversal errors to KIRA_STEAM_ERR_UNSAFE.
  *   terminates: O(1) syscall or bounded component traversal with EINTR retry.
  *   effects:    opens kernel file descriptor stored in *out_fd on success.
@@ -445,6 +447,15 @@ static int kira_steam_openat2_nosym(int dirfd,
         return KIRA_STEAM_ERR_ARGS;
     }
     *out_fd = -1;
+
+    if (strnlen(path, KIRA_STEAM_TARGET_MAX) >= KIRA_STEAM_TARGET_MAX) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+    if ((dirfd != AT_FDCWD && path[0] == '/') ||
+        !kira_steam_is_safe_path(path) ||
+        (strncmp(path, "/proc", 5U) == 0 && (path[5] == '/' || path[5] == '\0'))) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
 
 #if defined(__linux__) && defined(SYS_openat2)
 #ifdef KIRA_STEAM_HAS_LINUX_OPENAT2_H

@@ -171,7 +171,7 @@ static size_t build_seed_elf64(uint8_t *buf, size_t cap) {
 }
 
 static size_t build_seed_pe32plus(uint8_t *buf, size_t cap) {
-    const size_t total = 1024U;
+    const size_t total = 1536U;
     assert(cap >= total);
     memset(buf, 0, total);
 
@@ -216,18 +216,18 @@ static size_t build_seed_pe32plus(uint8_t *buf, size_t cap) {
     wr_le32(buf + sec + 20, 0x200U);
     wr_le32(buf + sec + 36, KIRA_PE_SCN_CNT_CODE | KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_EXECUTE);
 
-    /* Section 1: .rdata */
+    /* Section 1: .rdata (aligned to FileAlignment=0x200) */
     size_t sec1 = sec + 40U;
     memcpy(buf + sec1 + 0, ".rdata", 6U);
     wr_le32(buf + sec1 + 8, 0x100U);
     wr_le32(buf + sec1 + 12, 0x2000U);
     wr_le32(buf + sec1 + 16, 0x100U);
-    wr_le32(buf + sec1 + 20, 0x300U);
+    wr_le32(buf + sec1 + 20, 0x400U);
     wr_le32(buf + sec1 + 36, KIRA_PE_SCN_CNT_INIT_DATA | KIRA_PE_SCN_MEM_READ);
 
-    /* Import descriptor at file offset 0x300 (RVA 0x2000) */
-    wr_le32(buf + 0x300 + 12U, 0x2040U); /* Name RVA -> offset 0x340 */
-    memcpy(buf + 0x340, "d3d12.dll", 10U);
+    /* Import descriptor at file offset 0x400 (RVA 0x2000) */
+    wr_le32(buf + 0x400 + 12U, 0x2040U); /* Name RVA -> offset 0x440 */
+    memcpy(buf + 0x440, "d3d12.dll", 10U);
 
     return total;
 }
@@ -381,7 +381,7 @@ static void test_targeted_elf64(void) {
 }
 
 static void test_targeted_pe32plus(void) {
-    uint8_t seed[1024];
+    uint8_t seed[1536];
     size_t seed_len = build_seed_pe32plus(seed, sizeof(seed));
     CHECK(kira_pe_parse(seed, seed_len, &g_pe_info) == KIRA_PE_OK);
     kira_pe_get_security(&g_pe_info, &g_pe_sec);
@@ -399,7 +399,7 @@ static void test_targeted_pe32plus(void) {
     }
 
     /* 2. Overflow / negative e_lfanew & UINT32_MAX section offsets */
-    uint8_t buf[1024];
+    uint8_t buf[1536];
     const uint32_t bad_lfanew[] = { 0U, 63U, 0x7FFFFFFFU, 0x80000000U, 0xFFFFFFFFU };
     for (size_t i = 0U; i < sizeof(bad_lfanew) / sizeof(bad_lfanew[0]); i++) {
         memcpy(buf, seed, seed_len);
@@ -420,15 +420,18 @@ static void test_targeted_pe32plus(void) {
     wr_le32(buf + sec0 + 12, 0xFFFFF000U);
     CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_ERR_SECTIONS);
 
-    /* 3. RWE section + non-NX + overlapping RVAs */
+    /* 3a. RWE section + non-NX */
     memcpy(buf, seed, seed_len);
     wr_le16(buf + 0x80U + 24U + 70U, 0U); /* clear NX_COMPAT */
     wr_le32(buf + sec0 + 36,
             KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE);
-    wr_le32(buf + sec0 + 40U + 12U, 0x1000U); /* overlap .rdata RVA with .text (leaves DIR_IMPORT unmapped) */
-    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) != KIRA_PE_OK);
+    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_OK);
     kira_pe_get_security(&g_pe_info, &g_pe_sec);
     CHECK(!g_pe_sec.nx_compat && g_pe_sec.has_wx_section);
+
+    /* 3b. Overlapping RVAs rejected fail-closed */
+    wr_le32(buf + sec0 + 40U + 12U, 0x1000U); /* overlap .rdata RVA with .text */
+    CHECK(kira_pe_parse(buf, seed_len, &g_pe_info) == KIRA_PE_ERR_SECTIONS);
 
     /* 4. Invalid section count, SizeOfOptionalHeader & data directory count */
     memcpy(buf, seed, seed_len);
@@ -720,7 +723,7 @@ static void fuzz_elf64(void) {
 }
 
 static void fuzz_pe32plus(void) {
-    uint8_t seed[1024];
+    uint8_t seed[1536];
     size_t seed_len = build_seed_pe32plus(seed, sizeof(seed));
     uint8_t work[FUZZ_MAX_BUF_LEN];
 

@@ -1723,11 +1723,15 @@ fail:
 /*
  * Contract: reg_fsync_parent_dir
  *   requires:   path != NULL.
- *   ensures:    best-effort fsync of parent directory containing path.
+ *   ensures:    best-effort fsync of parent directory containing path using
+ *               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
  *   terminates: O(1) syscall.
- *   effects:    syncs directory metadata on filesystem.
+ *   effects:    syncs directory metadata on filesystem without following symlinks.
  */
 static void reg_fsync_parent_dir(const char *path) {
+    if (!path) {
+        return;
+    }
     const char *slash = strrchr(path, '/');
     char *dir_alloc = NULL;
     const char *dir_path = ".";
@@ -1749,7 +1753,7 @@ static void reg_fsync_parent_dir(const char *path) {
 
     int dir_fd;
     do {
-        dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     } while (dir_fd < 0 && errno == EINTR);
     if (dir_fd >= 0) {
         int rc;
@@ -2473,7 +2477,7 @@ int kira_hive_write_cell(kira_hive_kv_t *hive, uint32_t key_hash, const void *va
     }
     const kira_hive_super_t *cur = &hive->super[hive->active_super];
     uint32_t used = cur->used_bytes;
-    if (used > KIRA_HIVE_ARENA_BYTES) {
+    if (used > KIRA_HIVE_ARENA_BYTES || cur->epoch == UINT64_MAX) {
         return KIRA_REG_ERR_OVERFLOW;
     }
     if (cur->crc32c != reg_hive_compute_crc(hive, cur, hive->cell_count, used)) {
@@ -2764,12 +2768,18 @@ static uint32_t reg_hive_v2_compute_dir_crc(const kira_hive_v2_t *hive) {
  *   effects:    mutates *hive (reallocs hive->bins, maps HugePage bin via kira_huge_alloc_tier).
  */
 static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
+    if (!hive) {
+        return KIRA_REG_ERR_ARGS;
+    }
     size_t req = KIRA_HIVE_V2_BIN_BYTES;
     if ((size_t)min_bytes > req) {
         req = kira_huge_align_up((size_t)min_bytes, KIRA_HUGEPAGE_SIZE);
         if (req == 0u || req > (size_t)UINT32_MAX) {
             return KIRA_REG_ERR_OVERFLOW;
         }
+    }
+    if (hive->total_allocated_bytes > UINT64_MAX - (uint64_t)req) {
+        return KIRA_REG_ERR_OVERFLOW;
     }
 
     if (hive->bin_count == hive->bin_cap) {
@@ -3078,7 +3088,8 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
     if (cell_total > UINT32_MAX - (uint32_t)sizeof(kira_hive_bin_hdr_t)) {
         return KIRA_REG_ERR_OVERFLOW;
     }
-    if (hive->epoch == UINT64_MAX) {
+    if (hive->epoch == UINT64_MAX ||
+        hive->total_payload_bytes > UINT64_MAX - (uint64_t)val_len) {
         return KIRA_REG_ERR_OVERFLOW;
     }
 
@@ -3112,7 +3123,7 @@ int kira_hive_v2_put(kira_hive_v2_t *hive, const void *key, size_t key_len,
 
     uint32_t target_bin_id = hive->bin_count - 1u;
     kira_hive_bin_t *target_bin = &hive->bins[target_bin_id];
-    if (target_bin->used_bytes > target_bin->capacity) {
+    if (!target_bin->ptr || target_bin->used_bytes > target_bin->capacity) {
         return KIRA_REG_ERR_IO;
     }
     if (cell_total > target_bin->capacity - target_bin->used_bytes) {
@@ -3302,6 +3313,9 @@ static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
 
     for (uint32_t i = 0u; i < hive->bin_count; ++i) {
         const kira_hive_bin_t *b = &hive->bins[i];
+        if (!b->ptr) {
+            return 127;
+        }
         const uint8_t *bin_base = (const uint8_t *)b->ptr;
         const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
         if (!reg_hive_v2_valid_bin_hdr(b, i, bhdr) ||
@@ -3314,7 +3328,8 @@ static int8_t reg_hive_v2_anomaly_score_i8(const kira_hive_v2_t *hive) {
     }
 
     if (hive->bin_count > 1u && hive->total_allocated_bytes > 0u &&
-        hive->total_payload_bytes * 4ULL < hive->total_allocated_bytes) {
+        hive->total_payload_bytes <= (UINT64_MAX / 4ULL) &&
+        (hive->total_payload_bytes * 4ULL) < hive->total_allocated_bytes) {
         score += 10;
     }
 
@@ -3349,6 +3364,9 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
 
     for (uint32_t b_idx = 0u; b_idx < hive->bin_count; ++b_idx) {
         const kira_hive_bin_t *b = &hive->bins[b_idx];
+        if (!b->ptr) {
+            return KIRA_REG_ERR_IO;
+        }
         const uint8_t *bin_base = (const uint8_t *)b->ptr;
         const kira_hive_bin_hdr_t *bhdr = (const kira_hive_bin_hdr_t *)bin_base;
         if (!reg_hive_v2_valid_bin_hdr(b, b_idx, bhdr) ||
@@ -3403,7 +3421,8 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
             return KIRA_REG_ERR_IO;
         }
         const kira_hive_bin_t *b = &hive->bins[s->bin_id];
-        if (s->cell_offset < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
+        if (!b->ptr ||
+            s->cell_offset < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
             s->cell_offset > b->used_bytes ||
             b->used_bytes - s->cell_offset < (uint32_t)sizeof(kira_hive_cell_v2_t)) {
             return KIRA_REG_ERR_IO;
@@ -3411,6 +3430,7 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
         const kira_hive_cell_v2_t *cell =
             (const kira_hive_cell_v2_t *)((const uint8_t *)b->ptr + s->cell_offset);
         if (cell->magic != KIRA_HIVE_CELL_MAGIC ||
+            (cell->serial & 1u) != 0u ||
             cell->key_hash != s->key_hash ||
             cell->xxh32_hash != s->xxh32_hash ||
             cell->key_len != s->key_len ||

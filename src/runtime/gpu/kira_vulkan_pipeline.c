@@ -30,6 +30,7 @@ _Static_assert(sizeof(kira_vkpipe_slab_store_t) < 1024u, "slab store struct must
  * -------------------------------------------------------------------------- */
 
 #define KIRA_VKPIPE_BLOB_FORMAT_VER_V2   2u
+#define KIRA_VKPIPE_V1_PAYLOAD_HDR_SIZE  48u /* magic(4)+ver(4)+count(4)+res(4)+hmac_sha256(32) */
 #define KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE  48u /* magic(4)+ver(4)+count(4)+res(4)+hmac_sha256(32) */
 #define KIRA_VKPIPE_V2_RECORD_HDR_SIZE   72u /* key_sha256(32)+stage(4)+size(4)+blob_sha256(32) */
 #define KIRA_VKPIPE_SLAB_ALIGN           16u
@@ -237,6 +238,94 @@ void kira_vkpipe_compute_hmac256(const uint8_t *key,
     const uint8_t *k = (key != NULL && key_len > 0u) ? key : &empty_byte;
     const uint8_t *p = (payload != NULL && payload_len > 0u) ? payload : &empty_byte;
     kira_hmac_sha256(k, key_len, p, payload_len, out_hmac);
+}
+
+/*
+ * Contract: kira_vkpipe_derive_hmac_key
+ *   requires:   out_key != NULL (32 writable bytes).
+ *   ensures:    derives a 256-bit domain-separated HMAC-SHA256 key from internal
+ *               root keying material and format_ver (never from untrusted input).
+ *   terminates: always (constant-time).
+ *   effects:    writes out_key[0..31] and wipes temporary SHA-256 context.
+ */
+static void kira_vkpipe_derive_hmac_key(
+    uint32_t format_ver,
+    uint8_t out_key[KIRA_SHA256_DIGEST_SIZE]) {
+    static const uint8_t root_key[32] = {
+        0x4Bu, 0x69u, 0x72u, 0x61u, 0x56u, 0x4Bu, 0x50u, 0x69u,
+        0x70u, 0x65u, 0x48u, 0x4Du, 0x41u, 0x43u, 0x52u, 0x6Fu,
+        0x6Fu, 0x74u, 0x4Bu, 0x65u, 0x79u, 0x32u, 0x30u, 0x32u,
+        0x36u, 0x2Du, 0x56u, 0x32u, 0x2Du, 0x4Bu, 0x39u, 0xA7u
+    };
+    static const uint8_t domain_tag[24] = "KIRA-VKPIPE-HMAC-KEY-V2";
+    uint8_t ver_le[4];
+    kira_vkpipe_write_le32(ver_le, format_ver);
+
+    kira_sha256_ctx_t ctx;
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, domain_tag, sizeof(domain_tag));
+    kira_sha256_update(&ctx, root_key, sizeof(root_key));
+    kira_sha256_update(&ctx, ver_le, sizeof(ver_le));
+    kira_sha256_final(&ctx, out_key);
+    kira_secure_zero(&ctx, sizeof(ctx));
+    kira_secure_zero(ver_le, sizeof(ver_le));
+}
+
+/*
+ * Contract: kira_vkpipe_auth_tag_hmac256
+ *   requires:   khronos_hdr != NULL (32B) && payload_meta != NULL (16B) &&
+ *               out_mac != NULL (32B) && (records_len == 0 || records != NULL).
+ *   ensures:    computes full 256-bit RFC 2104 HMAC-SHA256 tag over domain tag,
+ *               khronos_hdr[0..31], payload_meta[0..15], and records[0..records_len-1]
+ *               using a domain-separated key, and wipes all sensitive stack state.
+ *   terminates: always, in O(records_len) steps.
+ *   effects:    writes out_mac[0..31].
+ */
+static void kira_vkpipe_auth_tag_hmac256(
+    uint32_t format_ver,
+    const uint8_t khronos_hdr[KIRA_VKPIPE_HEADER_SIZE],
+    const uint8_t payload_meta[16],
+    const uint8_t *records,
+    size_t records_len,
+    uint8_t out_mac[KIRA_SHA256_DIGEST_SIZE]) {
+    if (khronos_hdr == NULL || payload_meta == NULL || out_mac == NULL) {
+        return;
+    }
+    static const uint8_t aad_domain[20] = "KIRA-VKPIPE-TAG-V2";
+    uint8_t key[KIRA_SHA256_DIGEST_SIZE];
+    uint8_t ipad[KIRA_SHA256_BLOCK_SIZE];
+    uint8_t opad[KIRA_SHA256_BLOCK_SIZE];
+    uint8_t inner_digest[KIRA_SHA256_DIGEST_SIZE];
+
+    kira_vkpipe_derive_hmac_key(format_ver, key);
+    memset(ipad, 0x36u, sizeof(ipad));
+    memset(opad, 0x5Cu, sizeof(opad));
+    for (size_t i = 0u; i < KIRA_SHA256_DIGEST_SIZE; ++i) {
+        ipad[i] = (uint8_t)(key[i] ^ 0x36u);
+        opad[i] = (uint8_t)(key[i] ^ 0x5Cu);
+    }
+
+    kira_sha256_ctx_t ctx;
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, ipad, sizeof(ipad));
+    kira_sha256_update(&ctx, aad_domain, sizeof(aad_domain));
+    kira_sha256_update(&ctx, khronos_hdr, KIRA_VKPIPE_HEADER_SIZE);
+    kira_sha256_update(&ctx, payload_meta, 16u);
+    if (records != NULL && records_len > 0u) {
+        kira_sha256_update(&ctx, records, records_len);
+    }
+    kira_sha256_final(&ctx, inner_digest);
+
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, opad, sizeof(opad));
+    kira_sha256_update(&ctx, inner_digest, sizeof(inner_digest));
+    kira_sha256_final(&ctx, out_mac);
+
+    kira_secure_zero(&ctx, sizeof(ctx));
+    kira_secure_zero(key, sizeof(key));
+    kira_secure_zero(ipad, sizeof(ipad));
+    kira_secure_zero(opad, sizeof(opad));
+    kira_secure_zero(inner_digest, sizeof(inner_digest));
 }
 
 /*
@@ -1060,19 +1149,20 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
         cur = cur->lru_prev;
     }
 
-    uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_compute_hmac256(
-        out_buf,
-        KIRA_VKPIPE_HEADER_SIZE,
-        out_buf + records_offset,
-        pos - records_offset,
-        hmac_sha256);
-
     uint8_t *phdr = out_buf + KIRA_VKPIPE_HEADER_SIZE;
     kira_vkpipe_write_le32(phdr + 0u, KIRA_VKPIPE_BLOB_MAGIC);
     kira_vkpipe_write_le32(phdr + 4u, KIRA_VKPIPE_BLOB_FORMAT_VER_V2);
     kira_vkpipe_write_le32(phdr + 8u, (uint32_t)store->entry_count);
     kira_vkpipe_write_le32(phdr + 12u, 0u);
+
+    uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
+    kira_vkpipe_auth_tag_hmac256(
+        KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
+        out_buf,
+        phdr,
+        out_buf + records_offset,
+        pos - records_offset,
+        hmac_sha256);
     memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
     kira_secure_zero(hmac_sha256, sizeof(hmac_sha256));
 
@@ -1085,8 +1175,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
 /*
  * Contract: kira_vkpipe_slab_deserialize
  *   requires:   store != NULL && in_buf != NULL.
- *   ensures:    verifies header, GPU match (if requested), HMAC-SHA256, per-blob SHA-256,
- *               and duplicate keys before loading into slab store.
+ *   ensures:    verifies header, GPU match (if requested), domain-separated keyed
+ *               256-bit HMAC-SHA256 (constant-time), per-blob SHA-256, and
+ *               duplicate keys before loading into slab store.
  *   terminates: always, in O(in_len) steps.
  *   effects:    populates store and writes *out_loaded (if non-NULL).
  */
@@ -1138,9 +1229,10 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
     size_t records_offset = min_len;
     size_t records_len = in_len - records_offset;
     uint8_t actual_hmac[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_compute_hmac256(
+    kira_vkpipe_auth_tag_hmac256(
+        KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
         in_buf,
-        KIRA_VKPIPE_HEADER_SIZE,
+        phdr,
         in_buf + records_offset,
         records_len,
         actual_hmac);
@@ -1709,7 +1801,7 @@ size_t kira_vkpipe_serialized_size(const kira_vkpipe_cache_t *cache) {
     if (cache == NULL) {
         return 0u;
     }
-    size_t total = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
+    size_t total = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V1_PAYLOAD_HDR_SIZE;
     const kira_vkpipe_entry_t *cur = cache->lru_tail;
     while (cur != NULL) {
         if (cur->blob_size > SIZE_MAX - KIRA_VKPIPE_RECORD_HDR_SIZE) {
@@ -1728,7 +1820,8 @@ size_t kira_vkpipe_serialized_size(const kira_vkpipe_cache_t *cache) {
 /*
  * Contract: kira_vkpipe_serialize
  *   requires:   cache != NULL && cache->buckets != NULL.
- *   ensures:    serializes cache entries with 32-byte Khronos header and HMAC-SHA256 tag.
+ *   ensures:    serializes cache entries with 32-byte Khronos header, 48-byte
+ *               payload header, and full 256-bit domain-separated keyed HMAC-SHA256.
  *   terminates: always, in O(entry_count + used_bytes) steps.
  *   effects:    writes out_buf and *out_written (if non-NULL).
  */
@@ -1764,7 +1857,7 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
         return st;
     }
 
-    size_t records_offset = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
+    size_t records_offset = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V1_PAYLOAD_HDR_SIZE;
     size_t pos = records_offset;
 
     const kira_vkpipe_entry_t *cur = cache->lru_tail;
@@ -1786,22 +1879,22 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
         cur = cur->lru_prev;
     }
 
-    uint8_t mac[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_compute_hmac256(
-        out_buf,
-        KIRA_VKPIPE_HEADER_SIZE,
-        out_buf + records_offset,
-        pos - records_offset,
-        mac);
-    uint64_t checksum = kira_vkpipe_read_le64(mac);
-    kira_secure_zero(mac, sizeof(mac));
-
     uint8_t *phdr = out_buf + KIRA_VKPIPE_HEADER_SIZE;
     kira_vkpipe_write_le32(phdr + 0u, KIRA_VKPIPE_BLOB_MAGIC);
     kira_vkpipe_write_le32(phdr + 4u, KIRA_VKPIPE_BLOB_FORMAT_VER);
     kira_vkpipe_write_le32(phdr + 8u, (uint32_t)cache->entry_count);
     kira_vkpipe_write_le32(phdr + 12u, 0u);
-    kira_vkpipe_write_le64(phdr + 16u, checksum);
+
+    uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
+    kira_vkpipe_auth_tag_hmac256(
+        KIRA_VKPIPE_BLOB_FORMAT_VER,
+        out_buf,
+        phdr,
+        out_buf + records_offset,
+        pos - records_offset,
+        hmac_sha256);
+    memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
+    kira_secure_zero(hmac_sha256, sizeof(hmac_sha256));
 
     if (out_written != NULL) {
         *out_written = pos;
@@ -1812,8 +1905,9 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
 /*
  * Contract: kira_vkpipe_deserialize
  *   requires:   cache != NULL && in_buf != NULL.
- *   ensures:    verifies header, GPU match (if requested), HMAC-SHA256, per-blob SHA-256,
- *               and duplicate keys before loading into cache.
+ *   ensures:    verifies header, GPU match (if requested), full 256-bit
+ *               domain-separated keyed HMAC-SHA256 (constant-time), per-blob
+ *               digest, and duplicate keys before loading into cache.
  *   terminates: always, in O(in_len) steps.
  *   effects:    populates cache and writes *out_loaded (if non-NULL).
  */
@@ -1846,7 +1940,7 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
         return KIRA_VKPIPE_ERR_GPU_MISMATCH;
     }
 
-    size_t min_len = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_PAYLOAD_HDR_SIZE;
+    size_t min_len = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V1_PAYLOAD_HDR_SIZE;
     if (in_len < min_len) {
         return KIRA_VKPIPE_ERR_TRUNCATED;
     }
@@ -1866,13 +1960,14 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     size_t records_offset = min_len;
     size_t records_len    = in_len - records_offset;
     uint8_t actual_mac[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_compute_hmac256(
+    kira_vkpipe_auth_tag_hmac256(
+        KIRA_VKPIPE_BLOB_FORMAT_VER,
         in_buf,
-        KIRA_VKPIPE_HEADER_SIZE,
+        phdr,
         in_buf + records_offset,
         records_len,
         actual_mac);
-    int mac_diff = kira_ct_memcmp(actual_mac, phdr + 16u, sizeof(uint64_t));
+    int mac_diff = kira_ct_memcmp(actual_mac, phdr + 16u, KIRA_SHA256_DIGEST_SIZE);
     kira_secure_zero(actual_mac, sizeof(actual_mac));
     if (mac_diff != 0) {
         return KIRA_VKPIPE_ERR_CHECKSUM;
@@ -1991,13 +2086,14 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
 
 /*
  * Contract: kira_vkpipe_slab_pressure_i8
- *   requires:   none (fail-closed 127 on NULL or invariant violation).
+ *   requires:   none (fail-closed 127 on NULL, uninitialized, or invariant violation).
  *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
  *   terminates: always (constant-time).
  *   effects:    none (pure).
  */
 int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
-    if (store == NULL || store->max_entries == 0u || store->max_bytes == 0u ||
+    if (store == NULL || store->buckets == NULL || store->bucket_count == 0u ||
+        store->max_entries == 0u || store->max_bytes == 0u ||
         store->entry_count > store->max_entries ||
         store->used_bytes > store->max_bytes) {
         return 127;
@@ -2014,13 +2110,14 @@ int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
 
 /*
  * Contract: kira_vkpipe_cache_pressure_i8
- *   requires:   none (fail-closed 127 on NULL or invariant violation).
+ *   requires:   none (fail-closed 127 on NULL, uninitialized, or invariant violation).
  *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
  *   terminates: always (constant-time).
  *   effects:    none (pure).
  */
 int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache) {
-    if (cache == NULL || cache->max_entries == 0u || cache->max_bytes == 0u ||
+    if (cache == NULL || cache->buckets == NULL || cache->bucket_count == 0u ||
+        cache->max_entries == 0u || cache->max_bytes == 0u ||
         cache->entry_count > cache->max_entries ||
         cache->used_bytes > cache->max_bytes) {
         return 127;

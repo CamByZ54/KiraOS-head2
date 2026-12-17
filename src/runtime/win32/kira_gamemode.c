@@ -924,7 +924,7 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
 
 /*
  * Contract: kira_gm_apply_sched_pid
- *   requires:   pid >= 0, plan != NULL, rep != NULL.
+ *   requires:   pid >= 0, pid != 1, plan != NULL, rep != NULL.
  *   ensures:    applies EEVDF sched_setattr or falls back to setpriority() on EPERM/EACCES/ENOSYS/EINVAL.
  *   terminates: constant time (at most two syscalls).
  *   effects:    mutates target process scheduler attributes and *rep.
@@ -932,7 +932,7 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
 static void kira_gm_apply_sched_pid(pid_t pid,
                                     const kira_gm_plan_t *plan,
                                     kira_gm_apply_report_t *rep) {
-    if (pid < 0 || plan == NULL || rep == NULL) {
+    if (pid < 0 || pid == 1 || plan == NULL || rep == NULL) {
         return;
     }
 
@@ -1001,6 +1001,7 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
 
     /* 1. Low-latency timer slack (1 ns when active; 0UL resets to kernel default on deactivate) */
     unsigned long slack_ns = plan->active ? 1UL : 0UL;
+    errno = 0;
     if (prctl(PR_SET_TIMERSLACK, slack_ns, 0UL, 0UL, 0UL) == 0) {
         rep.timerslack_applied = true;
     } else {
@@ -1041,6 +1042,7 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
         }
         if (ioprio_val != 0u) {
             /* IOPRIO_WHO_PROCESS = 1, who = 0 (current process) */
+            errno = 0;
             if (syscall(SYS_ioprio_set, 1, 0, (int)ioprio_val) == 0) {
                 rep.ioprio_applied = true;
             } else {
@@ -1114,6 +1116,7 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
     }
 
     struct stat st;
+    errno = 0;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         int err = (errno != 0) ? errno : EINVAL;
         close(fd);
@@ -1820,6 +1823,7 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
 
     int applied_count = 0;
     for (size_t i = 0u; i < pid_count; ++i) {
+        memset(&reps[i], 0, sizeof(reps[i]));
         if (kira_gm_apply_plan_target(pids[i], plan, uclamp_min, uclamp_max, &reps[i]) == KIRA_GM_OK) {
             applied_count++;
         }

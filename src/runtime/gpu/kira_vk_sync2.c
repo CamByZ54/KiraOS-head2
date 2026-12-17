@@ -15,9 +15,11 @@
 
 #if defined(__linux__)
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <sys/eventfd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -169,7 +171,14 @@ static void vksync_sha256_init(vksync_sha256_ctx_t *ctx) {
  *   effects:    mutates *ctx.
  */
 static void vksync_sha256_update(vksync_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    if (data == NULL || len == 0u) {
+    if (ctx == NULL || data == NULL || len == 0u) {
+        return;
+    }
+    if (ctx->buffer_len >= 64u) {
+        return;
+    }
+    const uint64_t max_bytes = UINT64_MAX >> 3;
+    if (ctx->total_len > max_bytes || (uint64_t)len > (max_bytes - ctx->total_len)) {
         return;
     }
     ctx->total_len += (uint64_t)len;
@@ -203,6 +212,12 @@ static void vksync_sha256_update(vksync_sha256_ctx_t *ctx, const uint8_t *data, 
  *   effects:    mutates *ctx and out[0..31].
  */
 static void vksync_sha256_final(vksync_sha256_ctx_t *ctx, uint8_t out[KIRA_VKSYNC_SHA256_SIZE]) {
+    if (ctx == NULL || out == NULL) {
+        return;
+    }
+    if (ctx->buffer_len >= 64u) {
+        ctx->buffer_len = 0u;
+    }
     uint64_t bit_len = ctx->total_len * 8ULL;
     ctx->buffer[ctx->buffer_len++] = 0x80u;
     if (ctx->buffer_len > 56u) {
@@ -266,10 +281,12 @@ static void copy_name(char dst[KIRA_VKSYNC_NAME_MAX], const char *src, const cha
     dst[len] = '\0';
 }
 
+#define KIRA_VKSYNC_MAX_EINTR_RETRIES 16u
+
 /*
  * Contract: vksync_notify_eventfd
  *   requires:   none (no-op if fd < 0 or non-Linux).
- *   ensures:    writes 1 to eventfd counter, retrying on EINTR.
+ *   ensures:    writes 1 to eventfd counter, retrying on EINTR up to KIRA_VKSYNC_MAX_EINTR_RETRIES.
  *   terminates: always (bounded non-blocking syscall).
  *   effects:    increments kernel eventfd counter on fd.
  */
@@ -279,10 +296,12 @@ static void vksync_notify_eventfd(int fd) {
         return;
     }
     const uint64_t inc = 1ULL;
-    ssize_t n;
-    do {
-        n = write(fd, &inc, sizeof(inc));
-    } while (n < 0 && errno == EINTR);
+    for (uint32_t tries = 0u; tries < KIRA_VKSYNC_MAX_EINTR_RETRIES; ++tries) {
+        ssize_t n = write(fd, &inc, sizeof(inc));
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+    }
 #else
     (void)fd;
 #endif
@@ -291,7 +310,7 @@ static void vksync_notify_eventfd(int fd) {
 /*
  * Contract: vksync_drain_eventfd
  *   requires:   none (no-op if fd < 0 or non-Linux).
- *   ensures:    reads and clears eventfd counter if readable, retrying on EINTR.
+ *   ensures:    reads and clears eventfd counter if readable, retrying on EINTR up to KIRA_VKSYNC_MAX_EINTR_RETRIES.
  *   terminates: always (bounded non-blocking syscall).
  *   effects:    resets kernel eventfd counter on fd.
  */
@@ -301,29 +320,36 @@ static void vksync_drain_eventfd(int fd) {
         return;
     }
     uint64_t val = 0ULL;
-    ssize_t n;
-    do {
-        n = read(fd, &val, sizeof(val));
-    } while (n < 0 && errno == EINTR);
+    for (uint32_t tries = 0u; tries < KIRA_VKSYNC_MAX_EINTR_RETRIES; ++tries) {
+        ssize_t n = read(fd, &val, sizeof(val));
+        if (n >= 0 || errno != EINTR) {
+            break;
+        }
+    }
 #else
     (void)fd;
 #endif
 }
 
-#define KIRA_VKSYNC_RING_LOCK_BIT ((uintptr_t)1u)
-#define KIRA_VKSYNC_DISPATCH_BATCH 64u
+#define KIRA_VKSYNC_RING_LOCK_BIT       ((uintptr_t)1u)
+#define KIRA_VKSYNC_RING_LOCK_MAX_SPINS 65536u
+#define KIRA_VKSYNC_DISPATCH_BATCH      64u
 
 /*
  * Contract: waiter_ring_lock
- *   requires:   sem != NULL.
- *   ensures:    acquires single-word atomic lock bit on sem->waiter_head and
- *               returns the unlocked head pointer.
- *   terminates: bounded by concurrent ring holder release.
- *   effects:    sets bit 0 on sem->waiter_head via acquire CAS.
+ *   requires:   sem != NULL && out_head != NULL.
+ *   ensures:    acquires single-word atomic lock bit on sem->waiter_head within
+ *               KIRA_VKSYNC_RING_LOCK_MAX_SPINS and writes unlocked head to *out_head,
+ *               or returns false fail-closed on contention timeout.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
+ *   effects:    sets bit 0 on sem->waiter_head via acquire CAS and writes *out_head.
  */
-static kira_vksync_waiter_t *waiter_ring_lock(kira_vksync_sem_t *sem) {
+static bool waiter_ring_lock(kira_vksync_sem_t *sem, kira_vksync_waiter_t **out_head) {
+    if (sem == NULL || out_head == NULL) {
+        return false;
+    }
     uintptr_t cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
-    for (;;) {
+    for (uint32_t spin = 0u; spin < KIRA_VKSYNC_RING_LOCK_MAX_SPINS; ++spin) {
         if ((cur & KIRA_VKSYNC_RING_LOCK_BIT) != 0u) {
             cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
             continue;
@@ -331,9 +357,12 @@ static kira_vksync_waiter_t *waiter_ring_lock(kira_vksync_sem_t *sem) {
         uintptr_t locked = cur | KIRA_VKSYNC_RING_LOCK_BIT;
         if (__atomic_compare_exchange_n((uintptr_t *)&sem->waiter_head, &cur, locked,
                                           true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            return (kira_vksync_waiter_t *)cur;
+            *out_head = (kira_vksync_waiter_t *)cur;
+            return true;
         }
     }
+    *out_head = NULL;
+    return false;
 }
 
 /*
@@ -351,15 +380,19 @@ static void waiter_ring_unlock(kira_vksync_sem_t *sem, kira_vksync_waiter_t *hea
 /*
  * Contract: waiter_ring_push
  *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL.
- *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock.
- *   terminates: always (constant-time).
+ *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock
+ *               and returns true, or returns false if lock acquisition times out.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
  *   effects:    mutates sem->waiter_head and w->next/prev.
  */
-static void waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
-    if (w->next != NULL || w->prev != NULL) {
-        return;
+static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
+    if (sem == NULL || w == NULL || w->next != NULL || w->prev != NULL) {
+        return false;
     }
-    kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+    kira_vksync_waiter_t *head = NULL;
+    if (!waiter_ring_lock(sem, &head)) {
+        return false;
+    }
     if (head == NULL) {
         w->next = w;
         w->prev = w;
@@ -372,6 +405,7 @@ static void waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
         head->prev = w;
     }
     waiter_ring_unlock(sem, head);
+    return true;
 }
 
 /*
@@ -405,14 +439,22 @@ static void waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
 /*
  * Contract: waiter_ring_unlink
  *   requires:   sem != NULL && w != NULL.
- *   ensures:    safely removes w from sem's waiter ring under ring lock.
- *   terminates: always (constant-time).
+ *   ensures:    safely removes w from sem's waiter ring under ring lock and returns true,
+ *               or returns false if ring lock acquisition times out.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
  *   effects:    mutates sem->waiter_head and adjacent waiter links.
  */
-static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
-    kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+static bool waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
+    if (sem == NULL || w == NULL) {
+        return false;
+    }
+    kira_vksync_waiter_t *head = NULL;
+    if (!waiter_ring_lock(sem, &head)) {
+        return false;
+    }
     waiter_ring_unlink_locked(&head, sem, w);
     waiter_ring_unlock(sem, head);
+    return true;
 }
 
 /*
@@ -421,7 +463,7 @@ static void waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) 
  *   ensures:    under ring lock, unlinks all waiters satisfied by sem->value /
  *               materialized_value or failed by poison_status, then invokes
  *               callbacks outside the lock (reentrancy-safe).
- *   terminates: always, bounded by 4096 ring iterations.
+ *   terminates: always, bounded by 4096 ring iterations and lock spin cap.
  *   effects:    mutates sem->waiter_head, waiter states, and invokes callbacks.
  */
 static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
@@ -436,7 +478,10 @@ static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
         uint64_t batch_vals[KIRA_VKSYNC_DISPATCH_BATCH];
         size_t batch_count = 0u;
 
-        kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+        kira_vksync_waiter_t *head = NULL;
+        if (!waiter_ring_lock(sem, &head)) {
+            break;
+        }
         const bool poisoned = (sem->poison_status != KIRA_VKSYNC_OK);
         const kira_vksync_status_t fail_st = (kira_vksync_status_t)sem->poison_status;
         kira_vksync_waiter_t *cur = head;
@@ -485,13 +530,17 @@ static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
 
 /*
  * Contract: kira_vksync_stage_valid_for_queue
- *   requires:   none (fail-closed on unknown queue).
- *   ensures:    returns true iff all bits in stage_mask are valid for queue.
+ *   requires:   none (fail-closed on zero stage_mask or unknown queue).
+ *   ensures:    returns true iff stage_mask != 0 and all bits in stage_mask are valid for queue.
  *   terminates: O(1).
  *   effects:    none (pure).
  */
 bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,
                                        kira_vksync_stage2_t stage_mask) {
+    if (stage_mask == KIRA_VKSYNC_STAGE2_NONE) {
+        return false;
+    }
+
     const kira_vksync_stage2_t common_stages =
         KIRA_VKSYNC_STAGE2_TOP_OF_PIPE |
         KIRA_VKSYNC_STAGE2_BOTTOM_OF_PIPE |
@@ -675,6 +724,9 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
     if (pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
+    if (pool->active_count >= KIRA_VKSYNC_MAX_SEMAPHORES) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
 
     for (uint32_t i = 0; i < KIRA_VKSYNC_MAX_SEMAPHORES; ++i) {
         if (!pool->slots[i].active) {
@@ -720,7 +772,10 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
     for (size_t guard = 0u; guard < 4096u; ++guard) {
         kira_vksync_waiter_t *batch[KIRA_VKSYNC_DISPATCH_BATCH];
         size_t batch_count = 0u;
-        kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+        kira_vksync_waiter_t *head = NULL;
+        if (!waiter_ring_lock(sem, &head)) {
+            break;
+        }
         while (head != NULL && batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
             kira_vksync_waiter_t *w = head;
             waiter_ring_unlink_locked(&head, sem, w);
@@ -769,7 +824,7 @@ kira_vksync_status_t kira_vksync_sem_signal(kira_vksync_sem_pool_t *pool,
         return KIRA_VKSYNC_ERR_POISONED;
     }
     /* VK_KHR_timeline_semaphore requires strictly monotonically increasing signals */
-    if (value <= sem->value) {
+    if (value <= sem->value || value <= sem->materialized_value) {
         return KIRA_VKSYNC_ERR_NON_MONOTONIC;
     }
     sem->value = value;
@@ -1045,7 +1100,11 @@ kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
         return KIRA_VKSYNC_OK;
     }
 
-    waiter_ring_push(sem, out_waiter);
+    if (!waiter_ring_push(sem, out_waiter)) {
+        out_waiter->completed = true;
+        out_waiter->result = KIRA_VKSYNC_ERR_TIMEOUT;
+        return KIRA_VKSYNC_ERR_TIMEOUT;
+    }
     return KIRA_VKSYNC_OK;
 }
 
@@ -1053,7 +1112,7 @@ kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
  * Contract: kira_vksync_sem_wait_cancel
  *   requires:   pool != NULL && waiter != NULL.
  *   ensures:    unlinks waiter from its semaphore waiter ring if active.
- *   terminates: always (constant-time).
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
  *   effects:    mutates sem->waiter_head and waiter->next/prev.
  */
 kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
@@ -1065,7 +1124,9 @@ kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
         !pool->slots[waiter->sem_id].active) {
         return KIRA_VKSYNC_ERR_NOT_FOUND;
     }
-    waiter_ring_unlink(&pool->slots[waiter->sem_id], waiter);
+    if (!waiter_ring_unlink(&pool->slots[waiter->sem_id], waiter)) {
+        return KIRA_VKSYNC_ERR_TIMEOUT;
+    }
     return KIRA_VKSYNC_OK;
 }
 
@@ -1078,7 +1139,8 @@ kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
  */
 uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
                                         uint64_t now_ns) {
-    if (pool == NULL || pool->active_count == 0u) {
+    if (pool == NULL || pool->active_count == 0u ||
+        pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return 0u;
     }
     uint32_t expired = 0u;
@@ -1100,7 +1162,10 @@ uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
             uint64_t batch_vals[KIRA_VKSYNC_DISPATCH_BATCH];
             size_t batch_count = 0u;
 
-            kira_vksync_waiter_t *head = waiter_ring_lock(sem);
+            kira_vksync_waiter_t *head = NULL;
+            if (!waiter_ring_lock(sem, &head)) {
+                break;
+            }
             kira_vksync_waiter_t *cur = head;
             size_t pass_guard = 0u;
             while (cur != NULL && head != NULL &&
@@ -1257,10 +1322,13 @@ kira_vksync_status_t kira_vksync_sem_wait_eventfd(kira_vksync_sem_pool_t *pool,
         pfd.events = POLLIN;
         pfd.revents = 0;
 
-        int prc;
-        do {
+        int prc = -1;
+        for (uint32_t tries = 0u; tries < KIRA_VKSYNC_MAX_EINTR_RETRIES; ++tries) {
             prc = poll(&pfd, 1, timeout_ms);
-        } while (prc < 0 && errno == EINTR);
+            if (prc >= 0 || errno != EINTR) {
+                break;
+            }
+        }
 
         if (prc > 0 && (pfd.revents & POLLIN) != 0) {
             vksync_drain_eventfd(sem->event_fd);
@@ -1407,6 +1475,153 @@ kira_vksync_status_t kira_vksync_drm_point_wait(
     const bool wait_avail = (pt->flags & KIRA_VKSYNC_DRM_POINT_FLAG_WAIT_AVAIL) != 0u;
     const uint64_t target_val = is_binary ? 1ULL : pt->point;
     return kira_vksync_sem_wait_eventfd(pool, pt->sem_id, target_val, timeout_ns, wait_avail);
+}
+
+/* =========================================================================
+ * Part 1c: /dev/ntsync Fence Bridge (Probing, Monotonic Signal & Bounded Wait)
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t syncobj_handle;
+    uint32_t sem_id;
+    uint64_t last_signaled_point;
+    int event_fd;
+    bool ntsync_available;
+    bool armed;
+} vksync_ntsync_bridge_t;
+
+/*
+ * Contract: vksync_ntsync_probe_dev
+ *   requires:   none.
+ *   ensures:    returns true iff /dev/ntsync is accessible as a character device.
+ *   terminates: always (single open/fstat/close).
+ *   effects:    read-only device node probe on Linux.
+ */
+static bool vksync_ntsync_probe_dev(void) {
+#if defined(__linux__)
+    int fd = open("/dev/ntsync", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    bool is_chr = (fstat(fd, &st) == 0 && S_ISCHR(st.st_mode));
+    close(fd);
+    return is_chr;
+#else
+    return false;
+#endif
+}
+
+/*
+ * Contract: vksync_ntsync_bridge_init
+ *   requires:   bridge != NULL && pool != NULL && syncobj_handle != 0.
+ *   ensures:    initializes ntsync fence bridge, probes /dev/ntsync, binds sem_id
+ *               and optional event_fd, or fails closed on invalid/poisoned semaphore.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *bridge and optionally attaches event_fd on sem_id.
+ */
+static kira_vksync_status_t vksync_ntsync_bridge_init(
+    vksync_ntsync_bridge_t *bridge,
+    kira_vksync_sem_pool_t *pool,
+    uint32_t sem_id,
+    uint32_t syncobj_handle,
+    int event_fd) {
+    if (bridge == NULL || pool == NULL || syncobj_handle == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(bridge, 0, sizeof(*bridge));
+    bridge->event_fd = -1;
+
+    uint64_t cur_val = 0u;
+    kira_vksync_status_t qst = kira_vksync_sem_query(pool, sem_id, &cur_val);
+    if (qst != KIRA_VKSYNC_OK) {
+        return qst;
+    }
+    int32_t poison = KIRA_VKSYNC_OK;
+    kira_vksync_status_t pst = kira_vksync_sem_query_poison(pool, sem_id, &poison);
+    if (pst != KIRA_VKSYNC_OK) {
+        return pst;
+    }
+    if (poison != KIRA_VKSYNC_OK) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+
+    if (event_fd >= 0) {
+        kira_vksync_status_t ast = kira_vksync_sem_attach_eventfd(pool, sem_id, event_fd);
+        if (ast != KIRA_VKSYNC_OK) {
+            return ast;
+        }
+        bridge->event_fd = event_fd;
+    }
+
+    bridge->syncobj_handle = syncobj_handle;
+    bridge->sem_id = sem_id;
+    bridge->last_signaled_point = cur_val;
+    bridge->ntsync_available = vksync_ntsync_probe_dev();
+    bridge->armed = true;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_ntsync_bridge_signal
+ *   requires:   bridge != NULL && pool != NULL && bridge->armed.
+ *   ensures:    enforces strict monotonic fence point advance (point > last_signaled_point)
+ *               and signals DRM syncobj / eventfd bridge.
+ *   terminates: always, bounded by active waiters on sem_id.
+ *   effects:    mutates bridge->last_signaled_point and semaphore state.
+ */
+static kira_vksync_status_t vksync_ntsync_bridge_signal(
+    vksync_ntsync_bridge_t *bridge,
+    kira_vksync_sem_pool_t *pool,
+    uint64_t point) {
+    if (bridge == NULL || pool == NULL || !bridge->armed || bridge->syncobj_handle == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (point == 0u || point <= bridge->last_signaled_point) {
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+    }
+    kira_vksync_drm_point_t pt = {
+        bridge->syncobj_handle,
+        bridge->sem_id,
+        point,
+        KIRA_VKSYNC_DRM_POINT_FLAG_TIMELINE,
+        true
+    };
+    kira_vksync_status_t st = kira_vksync_drm_point_signal(pool, &pt);
+    if (st == KIRA_VKSYNC_OK) {
+        bridge->last_signaled_point = point;
+    }
+    return st;
+}
+
+/*
+ * Contract: vksync_ntsync_bridge_wait
+ *   requires:   bridge != NULL && pool != NULL && bridge->armed.
+ *   ensures:    waits for fence point via fast path, timeline wait_hook, or bounded eventfd poll.
+ *   terminates: always, bounded by timeout_ns.
+ *   effects:    may invoke wait_hook and poll/drain bridge eventfd.
+ */
+static kira_vksync_status_t vksync_ntsync_bridge_wait(
+    const vksync_ntsync_bridge_t *bridge,
+    kira_vksync_sem_pool_t *pool,
+    uint64_t point,
+    uint64_t timeout_ns,
+    bool wait_avail) {
+    if (bridge == NULL || pool == NULL || !bridge->armed || bridge->syncobj_handle == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    uint32_t flags = KIRA_VKSYNC_DRM_POINT_FLAG_TIMELINE;
+    if (wait_avail) {
+        flags |= KIRA_VKSYNC_DRM_POINT_FLAG_WAIT_AVAIL;
+    }
+    kira_vksync_drm_point_t pt = {
+        bridge->syncobj_handle,
+        bridge->sem_id,
+        point,
+        flags,
+        false
+    };
+    return kira_vksync_drm_point_wait(pool, &pt, timeout_ns);
 }
 
 /* =========================================================================
@@ -2664,6 +2879,52 @@ compile_out:
 }
 
 /*
+ * Contract: vksync_barrier_validate
+ *   requires:   graph != NULL && b != NULL.
+ *   ensures:    validates barrier pass/resource IDs, queue families, transfer flag,
+ *               VK_PIPELINE_STAGE_2 / VK_ACCESS_2 masks, hazard enum, and image layouts.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static kira_vksync_status_t vksync_barrier_validate(
+    const kira_vksync_graph_t *graph,
+    const kira_vksync_barrier2_t *b) {
+    if (graph == NULL || b == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (b->dst_pass >= graph->pass_count ||
+        (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count) ||
+        b->resource_id >= graph->resource_count) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    if ((uint32_t)b->src_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+        (uint32_t)b->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (b->is_queue_transfer != (b->src_queue != b->dst_queue)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if ((uint32_t)b->hazard > (uint32_t)KIRA_VKSYNC_HAZARD_LAYOUT) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (!kira_vksync_stage_valid_for_queue(b->src_queue, b->src_stage_mask) ||
+        !kira_vksync_stage_valid_for_queue(b->dst_queue, b->dst_stage_mask)) {
+        return KIRA_VKSYNC_ERR_INVALID_STAGE;
+    }
+    if (!vksync_access_valid_for_usage(KIRA_VKSYNC_USAGE_READ_WRITE, b->src_access_mask) ||
+        !vksync_access_valid_for_usage(KIRA_VKSYNC_USAGE_READ_WRITE, b->dst_access_mask)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (graph->resources[b->resource_id].type == KIRA_VKSYNC_RES_IMAGE) {
+        if ((uint32_t)b->old_layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC ||
+            (uint32_t)b->new_layout > (uint32_t)KIRA_VKSYNC_LAYOUT_PRESENT_SRC) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
  * Contract: kira_vksync_schedule_execute
  *   requires:   graph != NULL && schedule != NULL && sem_pool != NULL.
  *   ensures:    validates pass/barrier/queue-sync bounds, checks semaphore waits and poison,
@@ -2693,15 +2954,9 @@ kira_vksync_status_t kira_vksync_schedule_execute(
     memset(executed, 0, sizeof(executed));
 
     for (uint32_t bi = 0; bi < schedule->barrier_count; ++bi) {
-        const kira_vksync_barrier2_t *b = &schedule->barriers[bi];
-        if (b->dst_pass >= graph->pass_count ||
-            (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count) ||
-            b->resource_id >= graph->resource_count) {
-            return KIRA_VKSYNC_ERR_NOT_FOUND;
-        }
-        if ((uint32_t)b->src_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
-            (uint32_t)b->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
-            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        kira_vksync_status_t bst = vksync_barrier_validate(graph, &schedule->barriers[bi]);
+        if (bst != KIRA_VKSYNC_OK) {
+            return bst;
         }
     }
 
@@ -2711,8 +2966,13 @@ kira_vksync_status_t kira_vksync_schedule_execute(
             return KIRA_VKSYNC_ERR_NOT_FOUND;
         }
         if ((uint32_t)qs->src_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
-            (uint32_t)qs->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+            (uint32_t)qs->dst_queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+            qs->sem_id == KIRA_VKSYNC_INVALID_ID) {
             return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+        if (!kira_vksync_stage_valid_for_queue(qs->src_queue, qs->src_stage_mask) ||
+            !kira_vksync_stage_valid_for_queue(qs->dst_queue, qs->dst_stage_mask)) {
+            return KIRA_VKSYNC_ERR_INVALID_STAGE;
         }
     }
 
@@ -3072,6 +3332,28 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             close(efd);
         }
 #endif
+    }
+
+    /* 2c. /dev/ntsync fence bridge & stage-zero validation */
+    {
+        if (kira_vksync_stage_valid_for_queue(KIRA_VKSYNC_QUEUE_GRAPHICS,
+                                              KIRA_VKSYNC_STAGE2_NONE)) {
+            ret = KIRA_VKSYNC_ERR_INVALID_STAGE;
+            goto out;
+        }
+        uint32_t nts_sem = KIRA_VKSYNC_INVALID_ID;
+        if (kira_vksync_sem_create(pool, 0u, "ntsync_bridge", &nts_sem) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        vksync_ntsync_bridge_t bridge;
+        if (vksync_ntsync_bridge_init(&bridge, pool, nts_sem, 1u, -1) != KIRA_VKSYNC_OK ||
+            vksync_ntsync_bridge_signal(&bridge, pool, 4u) != KIRA_VKSYNC_OK ||
+            vksync_ntsync_bridge_signal(&bridge, pool, 4u) != KIRA_VKSYNC_ERR_NON_MONOTONIC ||
+            vksync_ntsync_bridge_wait(&bridge, pool, 4u, 0u, false) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+            goto out;
+        }
     }
 
     /* 3. HugePage Graph Arena (<= 64 B handle), split barriers, schedule_sha256[32] */
