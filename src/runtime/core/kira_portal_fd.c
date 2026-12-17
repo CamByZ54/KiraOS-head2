@@ -237,7 +237,7 @@ static void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j) {
  * Truss contract:
  *   requires:   j != NULL.
  *   ensures:    allocates >= 2 MiB HugePage node_arena (512 B INDX nodes) and
- *               usn_arena (64 B USN events) with 16 KiB page-order parity (no 4 MiB cap).
+ *               usn_arena (64 B USN events) with 16 KiB page-order parity and uncapped multi-MiB sizing.
  *   terminates: always (O(1)).
  *   effects:    allocates HugePage arenas and writes *j.
  */
@@ -272,6 +272,10 @@ static int kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes) {
                   sizeof(kira_l3_btree_node_t);
     j->usn_cap = ((j->usn_arena.mapped_len > 0U) ? j->usn_arena.mapped_len : KIRA_HUGEPAGE_SIZE) /
                  sizeof(kira_l3_usn_event_t);
+    if (j->node_cap == 0U || j->usn_cap == 0U) {
+        kira_l3_fs_journal_destroy(j);
+        return -ENOMEM;
+    }
     j->next_lsn = 1ULL;
     j->magic = KIRA_L3_BTREE_MAGIC;
     return 0;
@@ -394,7 +398,7 @@ static int validate_rel_path(const char *rel_path) {
  *   effects:    none (pure).
  */
 static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
-    if (buf == NULL || cap == 0U) {
+    if (buf == NULL || cap == 0U || cap > (size_t)INT_MAX) {
         return -EINVAL;
     }
 
@@ -530,6 +534,12 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
     for (;;) {
         const char *slash = strchr(p, '/');
         if (slash == NULL) {
+            if (p[0] == '\0' || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
+                if (owned_dir >= 0) {
+                    close(owned_dir);
+                }
+                return -EINVAL;
+            }
             int fd = openat(cur_dir, p, open_flags | O_NOFOLLOW | O_CLOEXEC);
             int err = (fd < 0) ? errno : 0;
             if (owned_dir >= 0) {
@@ -538,7 +548,9 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
             return (fd < 0) ? -err : fd;
         }
         size_t clen = (size_t)(slash - p);
-        if (clen == 0U || clen >= sizeof(comp)) {
+        if (clen == 0U || clen >= sizeof(comp) ||
+            (clen == 1U && p[0] == '.') ||
+            (clen == 2U && p[0] == '.' && p[1] == '.')) {
             if (owned_dir >= 0) {
                 close(owned_dir);
             }
@@ -648,12 +660,25 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -EACCES;
     }
     if ((fl & O_NONBLOCK) != 0) {
-        (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        if (fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+            int err = errno;
+            close(fd);
+            return -err;
+        }
     }
 
     int fd_fl = fcntl(fd, F_GETFD);
-    if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
-        (void)fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC);
+    if (fd_fl < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    if ((fd_fl & FD_CLOEXEC) == 0) {
+        if (fcntl(fd, F_SETFD, fd_fl | FD_CLOEXEC) < 0) {
+            int err = errno;
+            close(fd);
+            return -err;
+        }
     }
 
     return fd;
@@ -929,8 +954,11 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     }
 #endif
     int fd_fl = fcntl(got_fd, F_GETFD);
-    if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
-        (void)fcntl(got_fd, F_SETFD, fd_fl | FD_CLOEXEC);
+    if (fd_fl < 0 ||
+        ((fd_fl & FD_CLOEXEC) == 0 &&
+         fcntl(got_fd, F_SETFD, fd_fl | FD_CLOEXEC) < 0)) {
+        close(got_fd);
+        return -EBADF;
     }
 
     int acc = fl & O_ACCMODE;
@@ -1149,8 +1177,12 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
 
     for (size_t k = 0U; k < 2U; k++) {
         int fd_fl = fcntl(got_fds[k], F_GETFD);
-        if (fd_fl >= 0 && (fd_fl & FD_CLOEXEC) == 0) {
-            (void)fcntl(got_fds[k], F_SETFD, fd_fl | FD_CLOEXEC);
+        if (fd_fl < 0 ||
+            ((fd_fl & FD_CLOEXEC) == 0 &&
+             fcntl(got_fds[k], F_SETFD, fd_fl | FD_CLOEXEC) < 0)) {
+            close(got_fds[0]);
+            close(got_fds[1]);
+            return -EBADF;
         }
     }
     *out_req = wire;
@@ -1264,8 +1296,10 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
             int err = errno;
             if (err == ENOENT || err == EPERM || err == EACCES || err == EOPNOTSUPP) {
                 char proc_fd_path[64];
-                snprintf(proc_fd_path, sizeof(proc_fd_path), "/proc/self/fd/%d", fd);
-                if (linkat(AT_FDCWD, proc_fd_path, dirfd, dest_name, AT_SYMLINK_FOLLOW) < 0) {
+                int pn = snprintf(proc_fd_path, sizeof(proc_fd_path), "/proc/self/fd/%d", fd);
+                if (pn <= 0 || (size_t)pn >= sizeof(proc_fd_path)) {
+                    rc = -ENAMETOOLONG;
+                } else if (linkat(AT_FDCWD, proc_fd_path, dirfd, dest_name, AT_SYMLINK_FOLLOW) < 0) {
                     rc = -errno;
                 }
             } else {
@@ -1288,7 +1322,7 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
 
 /* ============================================================================
  * Scoped URI-FD Media Picker & Hugepage Container Lease Broker
- * 0 B static .bss; supports >= 2 MiB MADV_HUGEPAGE arenas (no 4 MiB cap).
+ * 0 B static .bss; supports >= 2 MiB MADV_HUGEPAGE arenas with uncapped scaling.
  * ============================================================================ */
 
 /*
@@ -1573,8 +1607,9 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
 /*
  * Truss contract: broker_redeem_impl
  *   requires:   leases != NULL, capacity > 0, sock_seqpacket >= 0, uri != NULL.
- *   ensures:    validates URI, constant-time matches token, checks SO_PEERCRED uid == lease->peer_uid (-EACCES),
- *               verifies O_RDONLY, grants ro_fd via SCM_RIGHTS, and revokes single-shot leases; returns 0 or -errno.
+ *   ensures:    enforces 0-float INT8 anomaly gate (< 64), validates URI, constant-time matches token,
+ *               checks SO_PEERCRED uid == lease->peer_uid (-EACCES), verifies O_RDONLY, grants ro_fd
+ *               via SCM_RIGHTS, and revokes single-shot leases; returns 0 or -errno.
  *   terminates: always (O(capacity)).
  *   effects:    grants FD on sock_seqpacket and may close/clear single-shot lease.
  */
@@ -1583,6 +1618,12 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
                               const char *uri) {
     if (leases == NULL || capacity == 0U || sock_seqpacket < 0 || uri == NULL) {
         return -EINVAL;
+    }
+    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
+                                    g_picker_state.traversal_hits,
+                                    g_picker_state.uid_mismatch_hits,
+                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
+        return -EACCES;
     }
 
     uint8_t want_tok[16];
@@ -1681,7 +1722,7 @@ static kira_picker_lease_t *picker_ensure_default_arena(void) {
 /*
  * Truss contract: kira_portal_broker_init
  *   requires:   broker != NULL.
- *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE lease table via kira_huge_alloc (no 4 MiB cap) and
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE lease table via kira_huge_alloc (uncapped) and
  *               initializes broker->capacity and broker->magic; returns 0 or -EINVAL/-EOVERFLOW/-ENOMEM.
  *   terminates: always (O(1) mmap/madvise).
  *   effects:    allocates hugepage arena and writes *broker.
@@ -2126,7 +2167,7 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 7. Verify 2 MiB HugePage USN journal (>4 MiB uncapped), MCB CoW, and INT8 FS anomaly gate */
+    /* 7. Verify 2 MiB HugePage USN journal (multi-MiB scaling), MCB CoW, and INT8 FS anomaly gate */
     {
         kira_l3_fs_journal_t l3j;
         if (kira_l3_fs_journal_init(&l3j, 12288U) != 0) {
@@ -2349,7 +2390,7 @@ int kira_picker_w30_selftest(void) {
     }
     kira_portal_broker_destroy(&huge_broker);
 
-    /* 8. >4 MiB uncapped 2 MiB MADV_HUGEPAGE broker arena + INT8 FS anomaly fail-closed block */
+    /* 8. Multi-MiB 2 MiB MADV_HUGEPAGE broker arena + INT8 FS anomaly fail-closed block */
     rc = kira_portal_broker_init(&huge_broker, 80000U);
     if (rc != 0 ||
         huge_broker.arena.mapped_len < 5U * 1024U * 1024U ||

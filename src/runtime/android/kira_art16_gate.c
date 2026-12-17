@@ -3,7 +3,7 @@
  * Android 15-17 16 KiB ELF/RELRO + APK .so + .dm/.vdex/.odex + gbm_gralloc Gate
  *
  * Pure ISO C11, 0 B static .bss, 2 MiB MADV_HUGEPAGE arenas for scan tables
- * and large payloads, no 4 MiB cap, overflow-checked.
+ * and large payloads, unbounded payload sizing, overflow-checked.
  */
 
 #define _DEFAULT_SOURCE
@@ -12,6 +12,12 @@
 #include "kira_art16_gate.h"
 
 #include <string.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 /*
  * Contract: kira_art16_gate_module
@@ -48,11 +54,52 @@ _Static_assert(sizeof(kira_art16_lsm_event_t) + sizeof(kira_art16_lsm_verdict_t)
 #define KIRA_ZIP_METHOD_DEFLAT 8U
 #define KIRA_ZIP_FLAG_DATA_DSC 0x0008U
 
-/* Clean-room ART VDEX / OAT constants */
+/* Clean-room ART VDEX / OAT / DEX constants */
 #define KIRA_VDEX_SEC_CHECKSUM 0U
 #define KIRA_VDEX_SEC_DEX      1U
 #define KIRA_ART_ISA_MIN       1U
 #define KIRA_ART_ISA_MAX       6U
+#define KIRA_DEX_HEADER_SIZE   0x70U
+#define KIRA_DEX_ENDIAN_TAG    0x12345678U
+#define KIRA_DEX_VER_MIN       35U
+#define KIRA_DEX_VER_MAX       41U
+
+/*
+ * Contract: art16_open_nofollow_ro
+ *   requires:   path != NULL and non-empty NUL-terminated filesystem path.
+ *   ensures:    opens path read-only with O_NOFOLLOW (rejecting symlinks) and
+ *               O_CLOEXEC when available, verifies regular file via fstat,
+ *               or returns -1 on any validation/security failure.
+ *   terminates: O(1) syscall bound.
+ *   effects:    none on failure; returns an open read-only fd on success.
+ */
+static int art16_open_nofollow_ro(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return -1;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+#else
+    (void)path;
+    return -1;
+#endif
+}
 
 /*
  * Contract: art16_rd16le
@@ -360,7 +407,7 @@ static bool art16_scan_table_push(kira_art16_scan_table_t *table,
  *   requires:   table != NULL, min_entries > 0.
  *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-tiered arena for at least
  *               max(min_entries, KIRA_ART16_SCAN_MIN_ENTRIES) scan records
- *               with no 4 MiB cap.
+ *               with unbounded arena sizing.
  *   terminates: O(1) syscall/allocator bound.
  *   effects:    initializes *table and maps/allocates table->arena.
  */
@@ -721,7 +768,7 @@ kira_art16_status_t kira_art16_verify_apk_so_offset(uint64_t zip_data_offset,
 /*
  * Contract: kira_art16_verify_apk_with_table
  *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, table may be NULL, out may be NULL.
- *   ensures:    walks ZIP Local File Headers with no 4 MiB cap, rejects unsafe
+ *   ensures:    walks ZIP Local File Headers without arbitrary size caps, rejects unsafe
  *               paths/truncated/Zip64-streaming entries, verifies every .so is
  *               STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict,
  *               and records verified entries into *table if non-NULL.
@@ -915,7 +962,7 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
 /*
  * Contract: kira_art16_verify_apk
  *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, out may be NULL.
- *   ensures:    walks ZIP Local File Headers with no 4 MiB cap, rejects unsafe
+ *   ensures:    walks ZIP Local File Headers without arbitrary size caps, rejects unsafe
  *               paths/truncated/Zip64-streaming entries, and verifies every .so
  *               is STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict.
  *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
@@ -1027,6 +1074,55 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
     }
 
     return found_prof ? KIRA_ART16_OK : KIRA_ART16_ERR_DM_CORRUPT;
+}
+
+/*
+ * Contract: art16_verify_dex_header
+ *   requires:   dex != NULL, len > 0.
+ *   ensures:    validates "dex\n" magic, 3-digit ASCII version in [035, 041],
+ *               header_size == 0x70, little-endian tag 0x12345678, and
+ *               overflow-safe file_size/link/map bounds within len.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t len) {
+    if (dex == NULL || len == 0U) {
+        return KIRA_ART16_ERR_INVAL;
+    }
+    if (len < KIRA_DEX_HEADER_SIZE) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (dex[0] != (uint8_t)'d' || dex[1] != (uint8_t)'e' ||
+        dex[2] != (uint8_t)'x' || dex[3] != (uint8_t)'\n') {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    uint32_t dex_ver = 0U;
+    if (!art16_parse_ascii_ver3(dex + 4U, &dex_ver) ||
+        dex_ver < KIRA_DEX_VER_MIN || dex_ver > KIRA_DEX_VER_MAX) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    uint32_t file_size   = art16_rd32le(dex + 32U);
+    uint32_t header_size = art16_rd32le(dex + 36U);
+    uint32_t endian_tag  = art16_rd32le(dex + 40U);
+    uint32_t link_size   = art16_rd32le(dex + 44U);
+    uint32_t link_off    = art16_rd32le(dex + 48U);
+    uint32_t map_off     = art16_rd32le(dex + 52U);
+
+    if (header_size != KIRA_DEX_HEADER_SIZE ||
+        endian_tag != KIRA_DEX_ENDIAN_TAG ||
+        file_size < KIRA_DEX_HEADER_SIZE ||
+        (size_t)file_size > len) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (link_size != 0U &&
+        (link_off > file_size || link_size > file_size - link_off)) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (map_off != 0U &&
+        (map_off < KIRA_DEX_HEADER_SIZE || map_off >= file_size || (map_off & 3U) != 0U)) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    return KIRA_ART16_OK;
 }
 
 /*
@@ -1203,13 +1299,17 @@ kira_art16_status_t kira_art16_verify_odex_header(const uint8_t *odex,
     }
 
     size_t hdr_end = KIRA_ART16_OAT_HEADER_SIZE + (size_t)kvs_size;
-    if ((size_t)dex_off > len || (dex_off != 0U && (size_t)dex_off < hdr_end)) {
+    if ((dex_count > 0U && dex_off == 0U) ||
+        (size_t)dex_off > len ||
+        (dex_off != 0U && ((size_t)dex_off < hdr_end || (dex_off & 3U) != 0U))) {
         if (out != NULL) {
             *out = info;
         }
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
-    if ((size_t)exec_off > len || (exec_off != 0U && (size_t)exec_off < hdr_end)) {
+    if ((size_t)exec_off > len ||
+        (exec_off != 0U && (size_t)exec_off < hdr_end) ||
+        (exec_off != 0U && dex_off != 0U && exec_off < dex_off)) {
         if (out != NULL) {
             *out = info;
         }
@@ -1287,7 +1387,7 @@ kira_art16_status_t kira_art16_verify_gralloc_stride(uint32_t width,
  * Contract: kira_art16_alloc_huge_buffer
  *   requires:   len > 0, out != NULL.
  *   ensures:    allocates backing via kira_huge_alloc (2 MiB MADV_HUGEPAGE mmap
- *               for len >= 2 MiB, no 4 MiB cap) and satisfies
+ *               for len >= 2 MiB, unbounded sizing) and satisfies
  *               kira_huge_truss_buf_valid(out, len) on true return.
  *   terminates: O(1) syscall/allocator bound.
  *   effects:    populates *out.
@@ -1632,6 +1732,11 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
     if (wx_violated) {
         score += 64;
     }
+    if (ev->len > 0ULL &&
+        (ev->addr > UINT64_MAX - ev->len ||
+         ev->addr + ev->len > KIRA_ART16_MAX_USER_VA)) {
+        score += 48;
+    }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
         (((ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
          ((ev->len & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
@@ -1678,8 +1783,9 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
  * Contract: kira_art16_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff cross-segment overlap, p_align congruence,
- *               hardened RELRO, W^X, stack/heap bounds, .vdex/.odex,
- *               >4 MiB hugepage arena, and 0-float INT8 LSM guard checks pass.
+ *               hardened RELRO, W^X, stack/heap bounds, .dex/.vdex/.odex,
+ *               O_NOFOLLOW/regular-file guard, multi-MiB hugepage arena, and
+ *               0-float INT8 LSM guard checks pass.
  *   terminates: O(1) fixed test suite.
  *   effects:    temporary stack and hugepage test allocations (freed before return).
  */
@@ -1740,8 +1846,8 @@ int kira_art16_layer3_selftest(void) {
         return -5;
     }
 
-    /* 6. Large (> 4 MiB) 2 MiB MADV_HUGEPAGE-backed APK + scan table verification */
-    const size_t apk_buf_size = 5U * 1024U * 1024U; /* 5 MiB (> 4 MiB, > 2 MiB THP) */
+    /* 6. Large (5 MiB) 2 MiB MADV_HUGEPAGE-backed APK + scan table verification */
+    const size_t apk_buf_size = 5U * 1024U * 1024U; /* 5 MiB (> 2 MiB THP) */
     kira_huge_buf_t huge;
     if (!kira_art16_alloc_huge_buffer(apk_buf_size, true, &huge)) {
         return -6;
@@ -1752,7 +1858,7 @@ int kira_art16_layer3_selftest(void) {
     }
 
     kira_art16_scan_table_t scan_tbl;
-    /* 163840 * 32 B = 5 MiB scan table arena (> 4 MiB, 2 MiB MADV_HUGEPAGE) */
+    /* 163840 * 32 B = 5 MiB scan table arena (2 MiB MADV_HUGEPAGE) */
     if (!kira_art16_scan_table_init(&scan_tbl, 163840U)) {
         kira_art16_free_huge_buffer(&huge);
         return -13;
@@ -1766,7 +1872,7 @@ int kira_art16_layer3_selftest(void) {
     uint8_t *apk = (uint8_t *)huge.ptr;
     const char *pad_name = "assets/blob.bin";
     const uint16_t pad_name_len = 15U;
-    /* Place blob so next entry's .so payload lands at exactly 0x404000 (4 MiB + 16 KiB) */
+    /* Place blob so next entry's .so payload lands at 0x404000 (16 KiB-aligned) */
     const char *so_name = "lib/arm64-v8a/libkira.so";
     const uint16_t so_name_len = 24U;
     const size_t so_hdr_size = KIRA_ZIP_LFH_SIZE + (size_t)so_name_len;
@@ -1795,7 +1901,7 @@ int kira_art16_layer3_selftest(void) {
         return -15;
     }
 
-    /* Misalign the .so payload inside the > 4 MiB APK by adding 4 bytes of extra_len */
+    /* Misalign the .so payload inside the 5 MiB APK by adding 4 bytes of extra_len */
     off = art16_write_zip_lfh(apk, pad_name, pad_name_len, 0U, NULL, (uint32_t)pad_payload_len);
     off += art16_write_zip_lfh(apk + off, so_name, so_name_len, 4U, elf, (uint32_t)sizeof(elf));
     if (kira_art16_verify_apk_huge(&huge, off, &rep) != KIRA_ART16_ERR_ZIP_OFFSET ||
@@ -1900,38 +2006,38 @@ int kira_art16_layer3_selftest(void) {
     kira_art16_scan_table_free(&scan_tbl);
     kira_art16_free_huge_buffer(&huge);
 
-    /* 10. Deterministic Truss proof/contract receipt chain */
+    /* 10. Deterministic gate contract receipt chain */
     {
-        typedef struct kira_truss_receipt {
+        typedef struct kira_art16_receipt {
             uint32_t magic;
             uint16_t version;
-            uint16_t lane_id;
+            uint16_t gate_id;
             uint32_t op_code;
             uint32_t status_code;
             uint64_t seq;
             uint64_t subject_hash;
             uint64_t prev_chain;
             uint64_t chain_digest;
-            uint32_t crc32c;
+            uint32_t crc32;
             uint32_t flags;
             uint64_t reserved;
-        } kira_truss_receipt_t;
+        } kira_art16_receipt_t;
 
-        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
-                       "kira_truss_receipt_t must be 64 bytes");
+        _Static_assert(sizeof(kira_art16_receipt_t) == 64U,
+                       "kira_art16_receipt_t must be 64 bytes");
 
         /*
-         * Contract: art16_truss_crc32c (inline via local helper block)
+         * Contract: art16_receipt_crc32 (inline via kira_art16_crc32)
          *   requires:   data != NULL when len > 0
-         *   ensures:    returns deterministic Castagnoli CRC32C of data[0..len)
+         *   ensures:    returns deterministic IEEE 802.3 CRC32 of data[0..len)
          *   terminates: O(len)
          *   effects:    none (pure)
          */
-        kira_truss_receipt_t r0, r1, r2;
+        kira_art16_receipt_t r0, r1, r2;
         memset(&r0, 0, sizeof(r0));
         r0.magic = 0x4B545252U;
         r0.version = 1U;
-        r0.lane_id = 2U; /* ART16 Gate */
+        r0.gate_id = 2U; /* ART16 Gate */
         r0.op_code = 0x1600U;
         r0.status_code = 0U;
         r0.seq = 0ULL;
@@ -1939,7 +2045,7 @@ int kira_art16_layer3_selftest(void) {
         r0.prev_chain = 0ULL;
         r0.chain_digest = 0x9E3779B97F4A7C15ULL ^ r0.subject_hash;
         r0.flags = 0x1U;
-        r0.crc32c = kira_art16_crc32((const uint8_t *)&r0, 48U);
+        r0.crc32 = kira_art16_crc32((const uint8_t *)&r0, 48U);
 
         r1 = r0;
         r1.seq = r0.seq + 1ULL;
@@ -1952,7 +2058,7 @@ int kira_art16_layer3_selftest(void) {
                           r1.subject_hash ^ ((uint64_t)r1.op_code << 16U) ^
                           (uint64_t)r1.seq;
         r1.flags = 0x3U;
-        r1.crc32c = kira_art16_crc32((const uint8_t *)&r1, 48U);
+        r1.crc32 = kira_art16_crc32((const uint8_t *)&r1, 48U);
 
         r2 = r1;
         r2.seq = r1.seq + 1ULL;
@@ -1964,20 +2070,58 @@ int kira_art16_layer3_selftest(void) {
                           r2.subject_hash ^ ((uint64_t)r2.op_code << 16U) ^
                           (uint64_t)r2.seq;
         r2.flags = 0x7U;
-        r2.crc32c = kira_art16_crc32((const uint8_t *)&r2, 48U);
+        r2.crc32 = kira_art16_crc32((const uint8_t *)&r2, 48U);
 
         if (r1.magic != 0x4B545252U || r1.version != 1U ||
             r1.seq != r0.seq + 1ULL || r1.prev_chain != r0.chain_digest ||
-            r1.crc32c != kira_art16_crc32((const uint8_t *)&r1, 48U) ||
+            r1.crc32 != kira_art16_crc32((const uint8_t *)&r1, 48U) ||
             r2.seq != r1.seq + 1ULL || r2.prev_chain != r1.chain_digest ||
-            r2.crc32c != kira_art16_crc32((const uint8_t *)&r2, 48U)) {
+            r2.crc32 != kira_art16_crc32((const uint8_t *)&r2, 48U)) {
             return -22;
         }
         /* Tamper detection check */
         r2.subject_hash ^= 0xFFULL;
-        if (r2.crc32c == kira_art16_crc32((const uint8_t *)&r2, 48U)) {
+        if (r2.crc32 == kira_art16_crc32((const uint8_t *)&r2, 48U)) {
             return -23;
         }
+    }
+
+    /* 11. O_NOFOLLOW/regular-file guard, DEX header, and LSM VA wraparound checks */
+    if (art16_open_nofollow_ro(NULL) >= 0 ||
+        art16_open_nofollow_ro("") >= 0 ||
+        art16_open_nofollow_ro("/dev/null") >= 0) {
+        return -24;
+    }
+    {
+        uint8_t dex[KIRA_DEX_HEADER_SIZE];
+        memset(dex, 0, sizeof(dex));
+        dex[0] = (uint8_t)'d';
+        dex[1] = (uint8_t)'e';
+        dex[2] = (uint8_t)'x';
+        dex[3] = (uint8_t)'\n';
+        dex[4] = (uint8_t)'0';
+        dex[5] = (uint8_t)'3';
+        dex[6] = (uint8_t)'9';
+        dex[7] = 0U;
+        art16_wr32le(dex + 32U, KIRA_DEX_HEADER_SIZE);
+        art16_wr32le(dex + 36U, KIRA_DEX_HEADER_SIZE);
+        art16_wr32le(dex + 40U, KIRA_DEX_ENDIAN_TAG);
+        if (art16_verify_dex_header(dex, sizeof(dex)) != KIRA_ART16_OK) {
+            return -25;
+        }
+        art16_wr32le(dex + 32U, KIRA_DEX_HEADER_SIZE + 16U); /* exceeds buffer */
+        if (art16_verify_dex_header(dex, sizeof(dex)) != KIRA_ART16_ERR_ODEX_CORRUPT) {
+            return -26;
+        }
+    }
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ;
+    lsm_ev.addr = UINT64_MAX - 0x4000ULL;
+    lsm_ev.len = 0x8000ULL;
+    lsm_ev.is_untrusted_domain = false;
+    lsm_ev.high_risk_syscall = false;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
+        return -27;
     }
 
     return 0;
@@ -2052,7 +2196,7 @@ int kira_art16_selftest(void) {
         return -6;
     }
 
-    /* 7. Large (> 4 MiB) 2 MiB MADV_HUGEPAGE-backed .dm and ELF64 verification */
+    /* 7. Large (5 MiB) 2 MiB MADV_HUGEPAGE-backed .dm and ELF64 verification */
     const size_t huge_len = 5U * 1024U * 1024U;
     kira_huge_buf_t huge;
     if (!kira_art16_alloc_huge_buffer(huge_len, true, &huge)) {

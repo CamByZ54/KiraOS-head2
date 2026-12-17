@@ -453,8 +453,14 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             if (ph.p_memsz == 0ULL || ph.p_filesz > ph.p_memsz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
-            if (ph.p_align != 0ULL && (ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
-                return KIRA_ELR_ERR_ALIGN;
+            if (ph.p_align != 0ULL) {
+                if ((ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+                if (ph.p_align > 1ULL &&
+                    (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
             }
             if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
                 (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
@@ -487,8 +493,14 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             if (ph.p_filesz > ph.p_memsz || ph.p_filesz < table_bytes) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
-            if (ph.p_align != 0ULL && (ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
-                return KIRA_ELR_ERR_ALIGN;
+            if (ph.p_align != 0ULL) {
+                if ((ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+                if (ph.p_align > 1ULL &&
+                    (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
             }
             if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
                 (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
@@ -1505,8 +1517,8 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
 
 /*
  * Map a W^X-validated ELF64 execution arena backed by kira_huge_alloc
- * (2 MiB MADV_HUGEPAGE when prefer_hugepage is true or total_span >= 2 MiB,
- * with no 4 MiB cap).
+ * (2 MiB MADV_HUGEPAGE when prefer_hugepage is true or total_span >= 2 MiB
+ * across arbitrarily large multi-MiB spans).
  *
  * Contract:
  *   requires:   arena != NULL is writable; elf_buf == NULL || elf_buf[0..elf_sz-1]
@@ -1810,7 +1822,7 @@ static void selftest_write_elf64_image(uint8_t *buf,
 /*
  * Run self-tests covering Ehdr parsing, W^X, PT_GNU_STACK, PT_INTERP extraction,
  * ASLR/PIE base calculation, auxv/AT_RANDOM/AT_EXECFN stack-build, mprotect,
- * and 2 MiB MADV_HUGEPAGE execution-arena mapping (>4 MiB span, no cap).
+ * and 2 MiB MADV_HUGEPAGE execution-arena mapping (6 MiB+ multi-MiB span).
  *
  * Contract:
  *   requires:   None.
@@ -1923,7 +1935,7 @@ int kira_elf_wx_selftest(void) {
         return -13;
     }
 
-    /* Verify >4 MiB span works without any 4 MiB cap */
+    /* Verify multi-MiB span (6 MiB+) maps cleanly via hugepage arena */
     const kira_elr_phdr_t large_phdrs[2] = {
         { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x0ULL, 0x0ULL, 0x0ULL,
           0x300ULL, 0x1000ULL, 0x1000ULL },

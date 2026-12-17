@@ -574,8 +574,9 @@ int kira_ll_ruleset_init_scoped(kira_ll_ruleset_t *rs,
 /*
  * Contract: kira_ll_ruleset_set_scope
  *   requires:   rs != NULL.
- *   ensures:    validates rs and scope_mask against rs->abi_version; updates
- *               rs->scoped only on KIRA_LL_OK.
+ *   ensures:    validates rs and scope_mask against rs->abi_version; rejects
+ *               clearing scope_mask when handled_fs == 0 && handled_net == 0;
+ *               updates rs->scoped only on KIRA_LL_OK.
  *   terminates: constant time.
  *   effects:    mutates rs->scoped on success.
  */
@@ -587,6 +588,9 @@ int kira_ll_ruleset_set_scope(kira_ll_ruleset_t *rs, uint64_t scope_mask) {
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
     if (scope_mask == 0ULL) {
+        if (rs->handled_fs == 0ULL && rs->handled_net == 0ULL) {
+            return KIRA_LL_ERR_ARGS;
+        }
         rs->scoped = 0ULL;
         return KIRA_LL_OK;
     }
@@ -2641,8 +2645,9 @@ int kira_ll_probe_kernel_abi(void) {
  *   requires:   raw_path != NULL, out_fd != NULL.
  *   ensures:    normalizes raw_path, walks every path segment from "/" using
  *               O_PATH | O_NOFOLLOW | O_CLOEXEC (and O_DIRECTORY on parents),
- *               rejecting symlink traversal with KIRA_LL_ERR_TRAVERSAL; on
- *               KIRA_LL_OK writes an open O_PATH descriptor to *out_fd.
+ *               verifies via fstat(2) that the leaf is not a symlink when
+ *               !allow_symlink_leaf (rejecting symlinks with KIRA_LL_ERR_TRAVERSAL),
+ *               and on KIRA_LL_OK writes an open O_PATH descriptor to *out_fd.
  *   terminates: always (linear in path segments <= KIRA_LL_MAX_PATH_LEN).
  *   effects:    opens and closes intermediate directory fds; transfers *out_fd
  *               ownership to caller on KIRA_LL_OK (sets *out_fd = -1 on error).
@@ -2665,7 +2670,7 @@ int kira_ll_open_confined_path(const char *raw_path,
     }
 
 #ifdef __linux__
-    int cur_fd = open("/", O_PATH | O_CLOEXEC);
+    int cur_fd = open("/", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (cur_fd < 0) {
         return KIRA_LL_ERR_SYSCALL;
     }
@@ -2710,6 +2715,19 @@ int kira_ll_open_confined_path(const char *raw_path,
                 return KIRA_LL_ERR_PATH_TOO_LONG;
             }
             return KIRA_LL_ERR_INVALID_PATH;
+        }
+        if (is_last && !allow_symlink_leaf) {
+            struct stat st;
+            if (fstat(next_fd, &st) != 0) {
+                close(next_fd);
+                close(cur_fd);
+                return KIRA_LL_ERR_SYSCALL;
+            }
+            if (S_ISLNK(st.st_mode)) {
+                close(next_fd);
+                close(cur_fd);
+                return KIRA_LL_ERR_TRAVERSAL;
+            }
         }
         close(cur_fd);
         cur_fd = next_fd;
@@ -2829,7 +2847,7 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
     }
 
     long ruleset_fd_l = syscall(SYS_landlock_create_ruleset, &attr, attr_size, 0U);
-    if (ruleset_fd_l < 0L) {
+    if (ruleset_fd_l < 0L || ruleset_fd_l > (long)INT_MAX) {
         return KIRA_LL_ERR_SYSCALL;
     }
     int ruleset_fd = (int)ruleset_fd_l;
@@ -2849,6 +2867,10 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
             }
             close(ruleset_fd);
             return open_rc;
+        }
+        if (path_fd < 0) {
+            close(ruleset_fd);
+            return KIRA_LL_ERR_SYSCALL;
         }
 
         /* Kernel struct landlock_path_beneath_attr is 12 bytes (u64 + s32, packed). */
@@ -2968,8 +2990,8 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
  *   ensures:    validates ev (op, decision, syscall_errno, port, req_rights, ABI),
  *               computes 0-float INT8 anomaly score in [0, 100], level, flags,
  *               and fail-closed block flag (true when score >= 50, ev == NULL,
- *               or ev has invalid enum/errno/port); returns KIRA_LL_ERR_ANOMALY
- *               when blocked, else KIRA_LL_OK.
+ *               ev has invalid enum/errno/port, or require_landlock ABI downgrade);
+ *               returns KIRA_LL_ERR_ANOMALY when blocked, else KIRA_LL_OK.
  *   terminates: always (O(1)).
  *   effects:    writes *out_verdict.
  */
@@ -3072,7 +3094,7 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
 #endif
     if (abi_downgrade) {
         flags |= KIRA_LL_ANOM_FLAG_ABI_DOWNGRADE;
-        acc += 30;
+        acc += ev->require_landlock ? 50 : 30;
     }
 
     if (ev->op == KIRA_LL_OP_IPC_SCOPE && ev->abi_version < (int32_t)KIRA_LL_ABI_V6) {
@@ -3108,8 +3130,9 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
  * Contract: kira_ll_audit_table_init
  *   requires:   tbl != NULL.
  *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier
- *               (with NO 4 MiB cap) sized for max(min_bytes, KIRA_HUGEPAGE_SIZE);
- *               initializes capacity = mapped_len / sizeof(kira_ll_audit_entry_t).
+ *               sized for max(min_bytes, KIRA_HUGEPAGE_SIZE) with unbounded
+ *               multi-hugepage capacity; initializes
+ *               capacity = mapped_len / sizeof(kira_ll_audit_entry_t).
  *   terminates: always (O(1) mmap + madvise).
  *   effects:    allocates memory/mapping in *tbl.
  */
@@ -3220,9 +3243,10 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
  *   requires:   true.
  *   ensures:    verifies kernel ABI probe, O_NOFOLLOW/O_PATH confinement,
  *               0-float INT8 LSM syscall anomaly guard (including invalid op,
- *               port 0, and ELOOP), and >4 MiB 2 MiB-aligned MADV_HUGEPAGE audit
- *               table allocation/recording with < 1 KiB stack frame; returns
- *               KIRA_LL_OK iff all checks pass.
+ *               port 0, ELOOP, and strict ABI downgrade), and multi-hugepage
+ *               (6 MiB) 2 MiB-aligned MADV_HUGEPAGE audit table allocation and
+ *               recording with < 1 KiB stack frame; returns KIRA_LL_OK iff all
+ *               checks pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    allocates and frees a 6 MiB MADV_HUGEPAGE audit arena and a
  *               2 MiB ruleset arena; performs read-only O_PATH opens and
@@ -3246,7 +3270,7 @@ int kira_ll_enforcement_selftest(void) {
         return -3;
     }
 
-    /* 3. Verify 2 MiB MADV_HUGEPAGE audit table with >4 MiB size (6 MiB, no 4 MiB cap) */
+    /* 3. Verify 2 MiB MADV_HUGEPAGE audit table with 6 MiB multi-hugepage arena */
     kira_ll_audit_table_t tbl;
     if (kira_ll_audit_table_init(&tbl, (size_t)6U * 1024U * 1024U) != KIRA_LL_OK ||
         tbl.capacity == 0U ||
@@ -3288,7 +3312,7 @@ int kira_ll_enforcement_selftest(void) {
         return -6;
     }
 
-    /* Hardened invalid-op & port-0 fail-closed checks */
+    /* Hardened invalid-op & strict ABI downgrade fail-closed checks */
     kira_ll_syscall_event_t ev_inv;
     memset(&ev_inv, 0, sizeof(ev_inv));
     ev_inv.op = (kira_ll_syscall_op_t)99;
@@ -3297,6 +3321,20 @@ int kira_ll_enforcement_selftest(void) {
     kira_ll_anomaly_verdict_t v_inv;
     if (kira_ll_eval_syscall_anomaly(&ev_inv, 0U, &v_inv) != KIRA_LL_ERR_ANOMALY ||
         !v_inv.block || (v_inv.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    kira_ll_syscall_event_t ev_downgrade;
+    memset(&ev_downgrade, 0, sizeof(ev_downgrade));
+    ev_downgrade.op = KIRA_LL_OP_NET_CONNECT;
+    ev_downgrade.decision = KIRA_LL_ALLOW;
+    ev_downgrade.port = 443U;
+    ev_downgrade.req_rights = KIRA_LL_NET_CONNECT_TCP;
+    ev_downgrade.abi_version = (int32_t)KIRA_LL_ABI_V3;
+    ev_downgrade.require_landlock = true;
+    kira_ll_anomaly_verdict_t v_downgrade;
+    if (kira_ll_eval_syscall_anomaly(&ev_downgrade, 0U, &v_downgrade) != KIRA_LL_ERR_ANOMALY ||
+        !v_downgrade.block || (v_downgrade.flags & KIRA_LL_ANOM_FLAG_ABI_DOWNGRADE) == 0U) {
         kira_ll_audit_table_free(&tbl);
         return -6;
     }

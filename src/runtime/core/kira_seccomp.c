@@ -1222,7 +1222,7 @@ int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
 /*
  * Contract:
  *   requires:   arena == NULL or points to writable kira_seccomp_arena_t
- *   ensures:    on KIRA_SECCOMP_OK, arena->buf is backed by >= 2 MiB (no 4 MiB cap) via kira_huge_alloc,
+ *   ensures:    on KIRA_SECCOMP_OK, arena->buf is backed by >= KIRA_HUGEPAGE_SIZE (2 MiB+) via kira_huge_alloc_tier,
  *               arena->policy is initialized, and arena->insns has >= 1 sock_filter capacity
  *   terminates: always (O(1))
  *   effects:    allocates hugepage/heap memory in arena->buf and initializes *arena
@@ -1267,7 +1267,7 @@ int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
     arena->insn_cap = (total_len - policy_aligned) / sizeof(struct sock_filter);
     arena->insn_len = 0U;
 
-    int rc = kira_seccomp_policy_init(arena->policy, arch, default_action);
+    int rc = kira_seccomp_policy_init(arena->policy, resolved_arch, default_action);
     if (rc != KIRA_SECCOMP_OK) {
         kira_seccomp_arena_free(arena);
         return rc;
@@ -2676,13 +2676,13 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
 }
 
 /* -------------------------------------------------------------------------
- * 2 MiB+ MADV_HUGEPAGE audit ring buffer (no 4 MiB cap)
+ * 2 MiB+ MADV_HUGEPAGE audit ring buffer
  * ------------------------------------------------------------------------- */
 
 /*
  * Contract:
  *   requires:   audit == NULL or points to writable kira_seccomp_audit_arena_t
- *   ensures:    on KIRA_SECCOMP_OK, audit->buf is backed by >= 2 MiB (no 4 MiB cap) via kira_huge_alloc_tier
+ *   ensures:    on KIRA_SECCOMP_OK, audit->buf is backed by >= KIRA_HUGEPAGE_SIZE (2 MiB+) via kira_huge_alloc_tier
  *   terminates: always (O(1))
  *   effects:    allocates hugepage/heap memory in audit->buf and initializes *audit
  */
@@ -2863,7 +2863,7 @@ int kira_seccomp_selftest(void) {
     }
     kira_seccomp_arena_free(&arena);
 
-    /* Verify > 4 MiB arena (6 MiB) has no 4 MiB cap */
+    /* Verify multi-hugepage arena (6 MiB) allocation and full-capacity compilation */
     rc = kira_seccomp_arena_init(&arena, (size_t)6U * 1024U * 1024U,
                                      (uint32_t)AUDIT_ARCH_X86_64, KIRA_SECCOMP_ALLOW());
     if (rc != KIRA_SECCOMP_OK) {
@@ -2999,7 +2999,7 @@ int kira_seccomp_selftest(void) {
     }
     kira_seccomp_arena_free(&prof_arena);
 
-    /* 2 MiB+ MADV_HUGEPAGE audit arena (6 MiB, no 4 MiB cap) */
+    /* 2 MiB+ MADV_HUGEPAGE multi-hugepage audit arena (6 MiB) */
     kira_seccomp_audit_arena_t audit;
     rc = kira_seccomp_audit_arena_init(&audit, (size_t)6U * 1024U * 1024U);
     if (rc != KIRA_SECCOMP_OK) {

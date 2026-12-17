@@ -817,8 +817,8 @@ static void aks_view_record_audit(aks_store_view_t *view,
 /*
  * Constant-scan lookup of (domain, uid, namespace_id, alias) across all key_capacity slots.
  * requires:   keys != NULL (when key_capacity > 0), alias != NULL.
- * ensures:    returns slot index >= 0 iff matching tuple is in_use, else -1.
- * terminates: O(key_capacity)
+ * ensures:    returns slot index >= 0 iff matching tuple is in_use with NUL-terminated alias, else -1.
+ * terminates: O(key_capacity * KIRA_AKS_MAX_ALIAS_LEN)
  * effects:    none (read-only).
  */
 static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
@@ -836,7 +836,8 @@ static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
             keys[i].domain == domain &&
             keys[i].uid == uid &&
             keys[i].namespace_id == namespace_id &&
-            strcmp(keys[i].alias, alias) == 0) {
+            strnlen(keys[i].alias, KIRA_AKS_MAX_ALIAS_LEN) < KIRA_AKS_MAX_ALIAS_LEN &&
+            strncmp(keys[i].alias, alias, KIRA_AKS_MAX_ALIAS_LEN) == 0) {
             if (found < 0) {
                 found = (ssize_t)i;
             }
@@ -850,7 +851,7 @@ static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
  * Sets *out_other_uid and *out_other_ns to distinguish UID vs namespace isolation violations.
  * requires:   keys != NULL (when key_capacity > 0), alias != NULL.
  * ensures:    outputs reflect whether alias exists under another UID or namespace.
- * terminates: O(key_capacity)
+ * terminates: O(key_capacity * KIRA_AKS_MAX_ALIAS_LEN)
  * effects:    writes *out_other_uid and *out_other_ns when non-NULL.
  */
 static void aks_alias_exists_other_scope(const kira_aks_key_entry_t *keys,
@@ -865,7 +866,9 @@ static void aks_alias_exists_other_scope(const kira_aks_key_entry_t *keys,
     bool other_ns = false;
     if (keys != NULL && alias != NULL) {
         for (size_t i = 0U; i < key_capacity; ++i) {
-            if (keys[i].in_use && strcmp(keys[i].alias, alias) == 0) {
+            if (keys[i].in_use &&
+                strnlen(keys[i].alias, KIRA_AKS_MAX_ALIAS_LEN) < KIRA_AKS_MAX_ALIAS_LEN &&
+                strncmp(keys[i].alias, alias, KIRA_AKS_MAX_ALIAS_LEN) == 0) {
                 if (keys[i].uid != caller_uid) {
                     other_uid = true;
                 } else if (keys[i].domain != caller_domain ||
@@ -996,7 +999,11 @@ static void aks_seal_key_material(const uint8_t root_attest_key[KIRA_AKS_DIGEST_
 static void aks_compute_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                         const kira_aks_key_entry_t *entry,
                                         uint8_t out[KIRA_AKS_DIGEST_LEN]) {
-    if (root_attest_key == NULL || entry == NULL || out == NULL) {
+    if (out == NULL) {
+        return;
+    }
+    if (root_attest_key == NULL || entry == NULL) {
+        kira_aks_zeroize(out, KIRA_AKS_DIGEST_LEN);
         return;
     }
     static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-BLOB-V2";
@@ -1062,7 +1069,11 @@ static bool aks_verify_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DI
 static void aks_compute_sealed_blob_mac(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                         const kira_aks_sealed_blob_t *blob,
                                         uint8_t out[KIRA_AKS_DIGEST_LEN]) {
-    if (root_attest_key == NULL || blob == NULL || out == NULL) {
+    if (out == NULL) {
+        return;
+    }
+    if (root_attest_key == NULL || blob == NULL) {
+        kira_aks_zeroize(out, KIRA_AKS_DIGEST_LEN);
         return;
     }
     static const uint8_t domain[] = "KIRAOS-KEYMINT-EXPORTED-BLOB-V1";
@@ -1105,7 +1116,11 @@ static void aks_compute_sealed_blob_mac(const uint8_t root_attest_key[KIRA_AKS_D
 static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                         const kira_aks_attestation_t *attest,
                                         uint8_t leaf_key_out[KIRA_AKS_DIGEST_LEN]) {
-    if (root_attest_key == NULL || attest == NULL || leaf_key_out == NULL) {
+    if (leaf_key_out == NULL) {
+        return;
+    }
+    if (root_attest_key == NULL || attest == NULL) {
+        kira_aks_zeroize(leaf_key_out, KIRA_AKS_DIGEST_LEN);
         return;
     }
     static const uint8_t boot_domain[] = "KIRAOS-HW-BOOT-CHAIN-V2";
@@ -1142,15 +1157,19 @@ static void aks_derive_attest_chain_key(const uint8_t root_attest_key[KIRA_AKS_D
  * Compute 2-tier hardware-chained HMAC-SHA256 attestation digest.
  * requires:   root_attest_key != NULL, attest != NULL, out != NULL,
  *             attest->challenge_len <= KIRA_AKS_MAX_CHALLENGE_LEN.
- * ensures:    out[0..31] holds attestation MAC; derived leaf key zeroized.
+ * ensures:    out[0..31] holds attestation MAC (or zeroized on invalid input); leaf key zeroized.
  * terminates: O(alias_len + challenge_len)
  * effects:    writes out[0..31].
  */
 static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                            const kira_aks_attestation_t *attest,
                                            uint8_t out[KIRA_AKS_DIGEST_LEN]) {
-    if (root_attest_key == NULL || attest == NULL || out == NULL ||
+    if (out == NULL) {
+        return;
+    }
+    if (root_attest_key == NULL || attest == NULL ||
         attest->challenge_len > KIRA_AKS_MAX_CHALLENGE_LEN) {
+        kira_aks_zeroize(out, KIRA_AKS_DIGEST_LEN);
         return;
     }
     static const uint8_t domain[] = "KIRAOS-V0.1.0-ALPHA-KEYMINT-ATTEST-V2";
@@ -1188,11 +1207,58 @@ static void aks_compute_attestation_digest(const uint8_t root_attest_key[KIRA_AK
 }
 
 /*
- * Validate bounds of a DER-encoded ASN.1 SEQUENCE TLV buffer.
- * requires:   buf != NULL, len <= KIRA_AKS_MAX_CERT_LEN.
- * ensures:    returns true iff buf starts with SEQUENCE (0x30) and declared DER length
- *             matches len exactly without overflow or truncation.
+ * Parse canonical DER length field at buf[offset..len).
+ * requires:   buf != NULL, offset < len, hdr_len_out != NULL, body_len_out != NULL.
+ * ensures:    returns true iff DER length is canonical (minimal bytes, no 0x80 indefinite
+ *             or 0xFF reserved) and hdr_len + body_len <= len - offset.
  * terminates: O(1)
+ * effects:    writes *hdr_len_out and *body_len_out on success.
+ */
+static bool aks_parse_der_tlv_len(const uint8_t *buf,
+                                  size_t len,
+                                  size_t offset,
+                                  size_t *hdr_len_out,
+                                  size_t *body_len_out) {
+    if (buf == NULL || hdr_len_out == NULL || body_len_out == NULL ||
+        offset >= len || (len - offset) < 2U) {
+        return false;
+    }
+    uint8_t tag = buf[offset];
+    if (tag == 0x00U || (tag & 0x1FU) == 0x1FU) {
+        return false; /* reject EOC/padding and unsupported high-tag-number form */
+    }
+    uint8_t l0 = buf[offset + 1U];
+    size_t hdr_len = 2U;
+    size_t body_len = 0U;
+    if ((l0 & 0x80U) == 0U) {
+        body_len = (size_t)l0;
+    } else {
+        uint8_t len_bytes = (uint8_t)(l0 & 0x7FU);
+        if (len_bytes == 0U || len_bytes > 2U || (len - offset) < (2U + (size_t)len_bytes)) {
+            return false;
+        }
+        hdr_len = 2U + (size_t)len_bytes;
+        for (uint8_t i = 0U; i < len_bytes; ++i) {
+            body_len = (body_len << 8) | (size_t)buf[offset + 2U + (size_t)i];
+        }
+        if (body_len < 128U || (len_bytes == 2U && body_len < 256U)) {
+            return false; /* non-canonical DER length */
+        }
+    }
+    if (body_len > (len - offset - hdr_len)) {
+        return false;
+    }
+    *hdr_len_out = hdr_len;
+    *body_len_out = body_len;
+    return true;
+}
+
+/*
+ * Validate bounds and inner TLV framing of a DER-encoded ASN.1 SEQUENCE buffer.
+ * requires:   buf != NULL, len <= KIRA_AKS_MAX_CERT_LEN.
+ * ensures:    returns true iff buf starts with SEQUENCE (0x30), outer canonical DER length
+ *             matches len exactly, and inner TLVs partition the sequence body without overflow.
+ * terminates: O(len)
  * effects:    none (read-only).
  */
 static bool aks_validate_der_bounds(const uint8_t *buf, uint16_t len) {
@@ -1202,24 +1268,24 @@ static bool aks_validate_der_bounds(const uint8_t *buf, uint16_t len) {
     if (buf[0] != 0x30U) {
         return false;
     }
-    size_t hdr_len = 2U;
+    size_t hdr_len = 0U;
     size_t body_len = 0U;
-    if ((buf[1] & 0x80U) == 0U) {
-        body_len = (size_t)buf[1];
-    } else {
-        uint8_t len_bytes = (uint8_t)(buf[1] & 0x7FU);
-        if (len_bytes == 0U || len_bytes > 2U || (size_t)len < 2U + (size_t)len_bytes) {
+    if (!aks_parse_der_tlv_len(buf, (size_t)len, 0U, &hdr_len, &body_len)) {
+        return false;
+    }
+    if ((hdr_len + body_len) != (size_t)len || body_len < 2U) {
+        return false;
+    }
+    size_t pos = hdr_len;
+    while (pos < (size_t)len) {
+        size_t inner_hdr = 0U;
+        size_t inner_body = 0U;
+        if (!aks_parse_der_tlv_len(buf, (size_t)len, pos, &inner_hdr, &inner_body)) {
             return false;
         }
-        hdr_len = 2U + (size_t)len_bytes;
-        for (uint8_t i = 0U; i < len_bytes; ++i) {
-            body_len = (body_len << 8) | (size_t)buf[2U + i];
-        }
-        if (body_len < 128U) {
-            return false; /* non-canonical DER length */
-        }
+        pos += inner_hdr + inner_body;
     }
-    return (hdr_len + body_len) == (size_t)len;
+    return pos == (size_t)len;
 }
 
 /*
@@ -1277,6 +1343,11 @@ static void aks_encode_der_cert_tier(const uint8_t root_attest_key[KIRA_AKS_DIGE
     memcpy(body + pos, attest->attestation_digest, KIRA_AKS_DIGEST_LEN);
     pos += KIRA_AKS_DIGEST_LEN;
 
+    if (pos > 125U || (4U + pos) > KIRA_AKS_MAX_CERT_LEN) {
+        kira_aks_memzero(body, sizeof(body));
+        return;
+    }
+
     /* Frame as ASN.1 DER SEQUENCE (0x30) + OCTET STRING (0x04) */
     size_t inner_tlv_len = 2U + pos; /* 0x04 <len> <pos bytes> */
     cert->der_bytes[0] = 0x30U;
@@ -1301,15 +1372,19 @@ static void aks_encode_der_cert_tier(const uint8_t root_attest_key[KIRA_AKS_DIGE
  * Compute top-level HMAC-SHA256 digest over a kira_aks_cert_chain_t.
  * requires:   root_attest_key != NULL, chain != NULL, out != NULL,
  *             chain->cert_count <= KIRA_AKS_MAX_CERT_CHAIN_DEPTH.
- * ensures:    out[0..31] holds MAC over chain header and all cert entries.
+ * ensures:    out[0..31] holds MAC over chain header and all cert entries (or zeroized on error).
  * terminates: O(chain->cert_count)
  * effects:    writes out[0..31].
  */
 static void aks_compute_cert_chain_digest(const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
                                           const kira_aks_cert_chain_t *chain,
                                           uint8_t out[KIRA_AKS_DIGEST_LEN]) {
-    if (root_attest_key == NULL || chain == NULL || out == NULL ||
+    if (out == NULL) {
+        return;
+    }
+    if (root_attest_key == NULL || chain == NULL ||
         chain->cert_count > KIRA_AKS_MAX_CERT_CHAIN_DEPTH) {
+        kira_aks_zeroize(out, KIRA_AKS_DIGEST_LEN);
         return;
     }
     static const uint8_t domain[] = "KIRAOS-KEYMINT-CERT-CHAIN-V1";
@@ -2702,7 +2777,7 @@ kira_aks_status_t kira_aks_verify_cert_chain(const kira_aks_store_t *store,
 /*
  * Initialize a 2 MiB MADV_HUGEPAGE vault deterministically with a 32-byte seed.
  * requires:   vault != NULL, seed != NULL.
- * ensures:    allocates >= 2 MiB arena via kira_huge_alloc (no 4 MiB cap) and copies seed.
+ * ensures:    allocates >= 2 MiB arena via kira_huge_alloc and copies seed.
  * terminates: O(1) + arena allocation
  * effects:    maps anonymous hugepage arena and initializes *vault.
  */
@@ -2778,7 +2853,7 @@ kira_aks_status_t kira_aks_vault_init_with_seed(kira_aks_vault_t *vault,
 /*
  * Initialize a 2 MiB MADV_HUGEPAGE vault with CSPRNG root key.
  * requires:   vault != NULL.
- * ensures:    allocates >= 2 MiB arena via kira_huge_alloc (no 4 MiB cap) and seeds key.
+ * ensures:    allocates >= 2 MiB arena via kira_huge_alloc and seeds key.
  * terminates: O(1) + arena allocation
  * effects:    maps anonymous hugepage arena and initializes *vault.
  */
@@ -3283,11 +3358,33 @@ kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
 }
 
 /* ============================================================================
- * 0-float INT8 KeyMint / Keystore anomaly guard
+ * 0-float INT8 KeyMint / Keystore LSM syscall anomaly guard
  * ============================================================================ */
 
 /*
- * Evaluate 0-float deterministic INT8 anomaly score over a store view.
+ * Checked saturating addition for 0-float INT8 anomaly scoring in [0, 127].
+ * requires:   none (handles arbitrary signed int32 inputs without UB).
+ * ensures:    returns clamp(acc + delta, 0, 127) with zero signed overflow or float ops.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static inline int32_t aks_checked_add_score_i32(int32_t acc, int32_t delta) {
+    if (acc < 0) {
+        acc = 0;
+    } else if (acc > 127) {
+        acc = 127;
+    }
+    if (delta <= 0) {
+        return acc;
+    }
+    if (delta >= 127 - acc) {
+        return 127;
+    }
+    return acc + delta;
+}
+
+/*
+ * Evaluate 0-float deterministic INT8 LSM syscall anomaly score over a store view.
  * requires:   none (fail-closed 127 on NULL/invalid view or args).
  * ensures:    returns clamped INT8 score in [0, 127] with zero floating-point ops;
  *             returns 0 for a clean, hardware-backed, verified-boot authorized op,
@@ -3309,7 +3406,8 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
         view->auth_allow_count == NULL || view->auth_deny_count == NULL) {
         return (int8_t)127;
     }
-    if (*view->key_count > view->key_capacity ||
+    if (view->key_capacity == 0U ||
+        *view->key_count > view->key_capacity ||
         !aks_valid_domain(domain) ||
         !aks_valid_alias(alias) ||
         !aks_valid_single_purpose(purpose)) {
@@ -3320,7 +3418,7 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
     uint64_t allow_cnt = *view->auth_allow_count;
     uint64_t deny_cnt = *view->auth_deny_count;
     if (deny_cnt > 8U && allow_cnt <= (UINT64_MAX / 2U) && deny_cnt > (allow_cnt * 2U)) {
-        score += 16;
+        score = aks_checked_add_score_i32(score, 16);
     }
 
     ssize_t slot = aks_find_slot_ns(view->keys, view->key_capacity,
@@ -3332,13 +3430,13 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
                                      domain, uid, namespace_id, alias,
                                      &other_uid, &other_ns);
         if (other_uid) {
-            score += 64;
+            score = aks_checked_add_score_i32(score, 64);
         } else if (other_ns) {
-            score += 48;
+            score = aks_checked_add_score_i32(score, 48);
         } else {
-            score += 24;
+            score = aks_checked_add_score_i32(score, 24);
         }
-        return (score > 127) ? (int8_t)127 : (int8_t)score;
+        return (int8_t)score;
     }
 
     const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
@@ -3349,53 +3447,47 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
     }
 
     if (entry->revoked || entry->slot_state == KIRA_AKS_SLOT_REVOKED) {
-        score += 64;
+        score = aks_checked_add_score_i32(score, 64);
     } else if (entry->slot_state == KIRA_AKS_SLOT_SUSPENDED) {
-        score += 40;
+        score = aks_checked_add_score_i32(score, 40);
     } else if (entry->slot_state != KIRA_AKS_SLOT_ACTIVE) {
         return (int8_t)127;
     }
 
     uint32_t cur_epoch = (view->anti_rollback_epoch != NULL) ? *view->anti_rollback_epoch : 1U;
     if (cur_epoch < entry->min_allowed_epoch || cur_epoch < entry->created_epoch) {
-        score += 64;
+        score = aks_checked_add_score_i32(score, 64);
     }
 
     if (entry->attrs.security_level == KIRA_AKS_SEC_SOFTWARE) {
-        score += 16;
+        score = aks_checked_add_score_i32(score, 16);
     }
     if (*view->verified_boot_state != KIRA_AKS_BOOT_VERIFIED) {
-        score += 24;
+        score = aks_checked_add_score_i32(score, 24);
     }
     if (!*view->boot_device_locked) {
-        score += 24;
+        score = aks_checked_add_score_i32(score, 24);
     }
     if (entry->attrs.unlocked_device_required && *view->device_locked) {
-        score += 24;
+        score = aks_checked_add_score_i32(score, 24);
     }
     if ((entry->attrs.purpose_mask & purpose) != purpose) {
-        score += 32;
+        score = aks_checked_add_score_i32(score, 32);
     }
     if ((entry->attrs.active_not_before_sec > 0U && now_sec < entry->attrs.active_not_before_sec) ||
         (entry->attrs.origination_expire_sec > 0U && now_sec > entry->attrs.origination_expire_sec)) {
-        score += 32;
+        score = aks_checked_add_score_i32(score, 32);
     }
     if (entry->attrs.auth_required) {
         if (last_user_auth_sec == 0U || last_user_auth_sec > now_sec ||
             (now_sec - last_user_auth_sec) > (uint64_t)entry->attrs.auth_timeout_sec) {
-            score += 32;
+            score = aks_checked_add_score_i32(score, 32);
         }
     }
     if (entry->attrs.max_uses_per_boot > 0U && entry->remaining_uses_this_boot == 0U) {
-        score += 32;
+        score = aks_checked_add_score_i32(score, 32);
     }
 
-    if (score < 0) {
-        score = 0;
-    }
-    if (score > 127) {
-        score = 127;
-    }
     return (int8_t)score;
 }
 
@@ -3628,7 +3720,7 @@ bool kira_aks_selftest(void) {
     kira_aks_store_destroy(store);
     kira_huge_free(&store_buf);
 
-    /* 3. 2 MiB+ MADV_HUGEPAGE vault (> 4 MiB arena, proving no 4 MiB cap) */
+    /* 3. 2 MiB+ MADV_HUGEPAGE vault (unbounded arena > 4 MiB) */
     kira_aks_vault_t vault;
     if (kira_aks_vault_init(&vault, 20000U, 2048U) != KIRA_AKS_OK) {
         return false;
@@ -3691,6 +3783,15 @@ bool kira_aks_selftest(void) {
         kira_aks_vault_destroy(&vault);
         return false;
     }
+    {
+        const uint8_t non_canon_der[8] = {0x30U, 0x82U, 0x00U, 0x04U, 0x04U, 0x02U, 0xAAU, 0xBBU};
+        const uint8_t trunc_inner_der[6] = {0x30U, 0x04U, 0x04U, 0x10U, 0x01U, 0x02U};
+        if (aks_validate_der_bounds(non_canon_der, (uint16_t)sizeof(non_canon_der)) ||
+            aks_validate_der_bounds(trunc_inner_der, (uint16_t)sizeof(trunc_inner_der))) {
+            kira_aks_vault_destroy(&vault);
+            return false;
+        }
+    }
 
     /* Audit ring buffer verification */
     kira_aks_audit_entry_t audit_ev;
@@ -3738,12 +3839,12 @@ bool kira_aks_selftest(void) {
         }
     }
 
-    /* 4. Deterministic Truss proof/contract receipt chain */
+    /* 4. Deterministic keystore audit proof/contract receipt chain */
     {
-        typedef struct kira_truss_receipt {
+        typedef struct aks_audit_receipt {
             uint32_t magic;
             uint16_t version;
-            uint16_t lane_id;
+            uint16_t subsystem_id;
             uint32_t op_code;
             uint32_t status_code;
             uint64_t seq;
@@ -3753,24 +3854,24 @@ bool kira_aks_selftest(void) {
             uint32_t crc32c;
             uint32_t flags;
             uint64_t reserved;
-        } kira_truss_receipt_t;
+        } aks_audit_receipt_t;
 
-        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
-                       "kira_truss_receipt_t must be 64 bytes");
+        _Static_assert(sizeof(aks_audit_receipt_t) == 64U,
+                       "aks_audit_receipt_t must be 64 bytes");
 
         /*
-         * Contract: aks_truss_receipt_chain
+         * Contract: aks_audit_receipt_chain
          *   requires:   vault attestation and wipe checks passed
          *   ensures:    emits deterministic 64-byte CRC32C/FNV-1a chained proof receipts
          *               and verifies tamper detection fails closed
          *   terminates: O(1)
          *   effects:    stack-local only
          */
-        kira_truss_receipt_t r0, r1;
+        aks_audit_receipt_t r0, r1;
         memset(&r0, 0, sizeof(r0));
         r0.magic = 0x4B545252U;
         r0.version = 1U;
-        r0.lane_id = 4U; /* Android Keystore */
+        r0.subsystem_id = 4U; /* Android Keystore */
         r0.op_code = 0xA501U;
         r0.status_code = 0U;
         r0.seq = 0ULL;

@@ -288,15 +288,20 @@ int kira_ns_parse_target_inode(const char *target,
     return 0;
 }
 
+static bool has_control_chars(const char *s);
+static bool has_dotdot_segment(const char *path);
+
 /*
  * Contract: kira_ns_inspect_dir
  *   requires:   ns_dir != NULL && ns_dir[0] != '\0' && out != NULL.
- *   ensures:    populates *out with namespace inodes from ns_dir; returns 0 if >=1 present, else -1.
+ *   ensures:    rejects control chars and '..' in ns_dir; populates *out with namespace inodes
+ *               from ns_dir; returns 0 if >=1 present, else -1.
  *   terminates: always (bounded by KIRA_NS_COUNT).
  *   effects:    reads procfs/ns symlinks and writes *out.
  */
 int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out) {
-    if (ns_dir == NULL || ns_dir[0] == '\0' || out == NULL) {
+    if (ns_dir == NULL || ns_dir[0] == '\0' || out == NULL ||
+        has_control_chars(ns_dir) || has_dotdot_segment(ns_dir)) {
         return -1;
     }
 
@@ -1347,7 +1352,7 @@ static int remove_dir_contents_fd(int dirfd) {
     if (dirfd < 0) {
         return -1;
     }
-    int dup_fd = dup(dirfd);
+    int dup_fd = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
     if (dup_fd < 0) {
         return -1;
     }
@@ -1670,9 +1675,9 @@ int kira_ns_open_cgroup_dir(const char *cgroup_path, int *out_cg_fd) {
  *   requires:   (ns_flags & 0xff) == 0; cgroup_path == NULL or canonical absolute cgroupv2 path.
  *   ensures:    opens cgroup_path (when non-NULL), forces CLONE_NEWUSER in clone3 flags,
  *               spawns child into cgroup via kira_ns_clone_into_cgroup, and closes cg_fd
- *               in parent. Returns child pid, 0 in child, or -errno.
+ *               after clone3. Returns child pid, 0 in child, or -errno.
  *   terminates: always (O(1) syscalls).
- *   effects:    opens/closes cgroup_path in parent, spawns child, writes optional *out_pidfd.
+ *   effects:    opens/closes cgroup_path, spawns child, writes optional *out_pidfd.
  */
 pid_t kira_ns_userns_cgroup_spawn(const char *cgroup_path,
                                   uint64_t ns_flags,
@@ -1694,7 +1699,7 @@ pid_t kira_ns_userns_cgroup_spawn(const char *cgroup_path,
 
     uint64_t effective_flags = ns_flags | (uint64_t)CLONE_NEWUSER;
     pid_t rc = kira_ns_clone_into_cgroup(cg_fd, effective_flags, out_pidfd);
-    if (cg_fd >= 0 && rc != 0) {
+    if (cg_fd >= 0) {
         close(cg_fd);
     }
     return rc;
@@ -2265,8 +2270,8 @@ int kira_ns_unshare_isolated(uint32_t ns_flags) {
 /*
  * Contract: write_proc_file_nofollow
  *   requires:   dirfd >= 0, filename != NULL, data != NULL, len > 0.
- *   ensures:    opens filename under dirfd with O_WRONLY|O_NOFOLLOW|O_CLOEXEC and writes len bytes;
- *               returns 0 or -errno.
+ *   ensures:    opens filename under dirfd with O_WRONLY|O_NOFOLLOW|O_CLOEXEC, verifies regular file,
+ *               and writes len bytes; returns 0 or -errno.
  *   terminates: always (bounded by len bytes).
  *   effects:    writes kernel procfs or test file under dirfd.
  */
@@ -2282,6 +2287,16 @@ static int write_proc_file_nofollow(int dirfd,
     if (fd < 0) {
         int saved_errno = (errno != 0) ? errno : EACCES;
         return -saved_errno;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        int saved_errno = (errno != 0) ? errno : EIO;
+        close(fd);
+        return -saved_errno;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
     }
     int wrc = write_all_fd(fd, data, len);
     int w_errno = errno;
@@ -2401,7 +2416,7 @@ static int validate_put_old_nofollow(int new_root_fd, const char *put_old_rel) {
     if (new_root_fd < 0 || put_old_rel == NULL) {
         return -EINVAL;
     }
-    int cur_fd = dup(new_root_fd);
+    int cur_fd = fcntl(new_root_fd, F_DUPFD_CLOEXEC, 0);
     if (cur_fd < 0) {
         int saved = (errno != 0) ? errno : EBADF;
         return -saved;
@@ -2521,7 +2536,7 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     }
 
     errno = 0;
-    if (syscall(SYS_mount, new_root, new_root, NULL,
+    if (syscall(SYS_mount, canon_root, canon_root, NULL,
                 (unsigned long)(MS_BIND | MS_REC), NULL) != 0) {
         int saved_errno = (errno != 0) ? errno : EPERM;
         close(new_root_fd);
@@ -2806,12 +2821,12 @@ int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
     return 0;
 }
 
-/* ==================== 2 MiB MADV_HUGEPAGE Arenas (No 4 MiB Cap) ==================== */
+/* ==================== 2 MiB MADV_HUGEPAGE Arenas ==================== */
 
 /*
  * Contract: kira_ns_mount_table_alloc
  *   requires:   out != NULL && min_entries > 0.
- *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier with no 4 MiB cap;
+ *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc_tier;
  *               sets out->initialized = true and out->capacity >= min_entries on 0.
  *   terminates: always (O(1) mmap/madvise).
  *   effects:    allocates hugepage-advised virtual memory and writes *out.
@@ -3040,7 +3055,7 @@ void kira_ns_mount_table_free(kira_ns_mount_table_t *table) {
 /*
  * Contract: kira_ns_snapshot_arena_alloc
  *   requires:   out != NULL && min_snapshots > 0.
- *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena for namespace snapshots (no 4 MiB cap);
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena for namespace snapshots;
  *               returns 0 or -errno.
  *   terminates: always (O(1)).
  *   effects:    allocates hugepage-advised virtual memory and writes *out.
@@ -3618,7 +3633,7 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
 
-    /* 5. 2 MiB MADV_HUGEPAGE mount table (> 4 MiB, no 4 MiB cap) */
+    /* 5. 2 MiB MADV_HUGEPAGE mount table (multi-MiB unbounded arena) */
     kira_ns_mount_table_t mtable;
     size_t large_entries = ((5U * 1024U * 1024U) / sizeof(kira_ns_mount_entry_t)) + 16U;
     if (kira_ns_mount_table_alloc(large_entries, &mtable) != 0 ||

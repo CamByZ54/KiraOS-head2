@@ -1297,7 +1297,7 @@ static int fc_load_text_generic(fc_add_fn_t add_fn, void *ctx, const char *text)
         }
         /* Skip blank lines and comments */
         if (start < line_len && p[start] != '#') {
-            char line_buf[512];
+            char line_buf[1024];
             size_t copy_len = line_len - start;
             if (copy_len >= sizeof(line_buf)) {
                 return KIRA_SELINUX_ERR_OVERFLOW;
@@ -1501,7 +1501,7 @@ int kira_selinux_match_file_context(const kira_selinux_fc_db_t *db,
  * Contract: compute_arena_bytes
  *   requires:   elem_size > 0, min_elems > 0.
  *   ensures:    returns byte size >= KIRA_HUGEPAGE_SIZE (2 MiB) aligned up to
- *               KIRA_HUGEPAGE_SIZE with zero 4 MiB cap, or 0 on size_t overflow.
+ *               KIRA_HUGEPAGE_SIZE with unbounded growth, or 0 on size_t overflow.
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -1523,7 +1523,7 @@ static size_t compute_arena_bytes(size_t elem_size, size_t min_elems) {
 /*
  * Contract: kira_selinux_fc_arena_init
  *   requires:   arena != NULL.
- *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc (no 4 MiB cap).
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc.
  *   terminates: O(1) syscall.
  *   effects:    allocates backing memory via kira_huge_alloc and initializes *arena.
  */
@@ -1569,7 +1569,7 @@ void kira_selinux_fc_arena_destroy(kira_selinux_fc_arena_t *arena) {
  * Contract: kira_selinux_fc_arena_reserve
  *   requires:   arena != NULL.
  *   ensures:    ensures arena->capacity >= min_rules using 2 MiB-aligned kira_huge_alloc
- *               (no 4 MiB cap), preserving existing rules.
+ *               with unbounded growth, preserving existing rules.
  *   terminates: O(arena->count).
  *   effects:    may allocate new HugePage arena and free old backing.
  */
@@ -1638,6 +1638,9 @@ int kira_selinux_fc_arena_add_rule(kira_selinux_fc_arena_t *arena,
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     if (arena->rules == NULL || arena->count >= arena->capacity) {
+        if (arena->capacity == SIZE_MAX) {
+            return KIRA_SELINUX_ERR_OVERFLOW;
+        }
         size_t next_min = (arena->capacity == 0U) ? 1U : (arena->capacity + 1U);
         int rc = kira_selinux_fc_arena_reserve(arena, next_min);
         if (rc != KIRA_SELINUX_OK) {
@@ -1878,7 +1881,7 @@ static int sidtab_insert_initsid(kira_selinux_sidtab_t *tab, uint32_t sid, const
  * Contract: kira_selinux_sidtab_init
  *   requires:   tab != NULL.
  *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE SID table via kira_huge_alloc
- *               (no 4 MiB cap) and populates well-known initial SIDs.
+ *               with unbounded growth and populates well-known initial SIDs.
  *   terminates: O(1) bounded initial SID insertions.
  *   effects:    allocates HugePage backing and initializes *tab.
  */
@@ -1940,7 +1943,7 @@ void kira_selinux_sidtab_destroy(kira_selinux_sidtab_t *tab) {
  * Contract: kira_selinux_sidtab_reserve
  *   requires:   tab != NULL.
  *   ensures:    ensures tab->capacity >= min_entries using 2 MiB-aligned kira_huge_alloc
- *               (no 4 MiB cap), preserving existing SID mappings.
+ *               with unbounded growth, preserving existing SID mappings.
  *   terminates: O(tab->count).
  *   effects:    may allocate new HugePage backing and free old backing.
  */
@@ -2162,7 +2165,7 @@ void kira_selinux_te_arena_destroy(kira_selinux_te_arena_t *arena) {
  * Contract: kira_selinux_te_arena_reserve
  *   requires:   arena != NULL.
  *   ensures:    ensures arena->capacity >= min_rules with 2 MiB HugePage alignment
- *               (no 4 MiB cap), preserving existing TE rules.
+ *               and unbounded growth, preserving existing TE rules.
  *   terminates: O(arena->count).
  *   effects:    may allocate new HugePage arena and free old backing.
  */
@@ -2255,6 +2258,9 @@ int kira_selinux_te_arena_add_rule(kira_selinux_te_arena_t *arena,
     tmp.perms_mask = perms_mask;
 
     if (arena->rules == NULL || arena->count >= arena->capacity) {
+        if (arena->capacity == SIZE_MAX) {
+            return KIRA_SELINUX_ERR_OVERFLOW;
+        }
         size_t next_min = (arena->capacity == 0U) ? 1U : (arena->capacity + 1U);
         rc = kira_selinux_te_arena_reserve(arena, next_min);
         if (rc != KIRA_SELINUX_OK) {
@@ -2307,6 +2313,9 @@ int kira_selinux_te_arena_add_permissive(kira_selinux_te_arena_t *arena,
     tmp.perms_mask = 0U;
 
     if (arena->rules == NULL || arena->count >= arena->capacity) {
+        if (arena->capacity == SIZE_MAX) {
+            return KIRA_SELINUX_ERR_OVERFLOW;
+        }
         size_t next_min = (arena->capacity == 0U) ? 1U : (arena->capacity + 1U);
         rc = kira_selinux_te_arena_reserve(arena, next_min);
         if (rc != KIRA_SELINUX_OK) {
@@ -2547,6 +2556,30 @@ bool kira_selinux_te_check_neverallow(const kira_selinux_te_arena_t *arena,
 }
 
 /*
+ * Contract: validate_te_tclass
+ *   requires:   tclass may be NULL; out_len != NULL.
+ *   ensures:    validates non-empty SELinux tclass identifier syntax and returns length.
+ *   terminates: O(KIRA_SELINUX_MAX_IDENT).
+ *   effects:    writes *out_len on true return.
+ */
+static bool validate_te_tclass(const char *tclass, size_t *out_len) {
+    if (!tclass || !out_len) {
+        return false;
+    }
+    size_t len = bounded_strnlen(tclass, KIRA_SELINUX_MAX_IDENT);
+    if (len == 0U || len >= KIRA_SELINUX_MAX_IDENT || !is_ident_start(tclass[0])) {
+        return false;
+    }
+    for (size_t i = 1U; i < len; i++) {
+        if (!is_ident_char(tclass[i])) {
+            return false;
+        }
+    }
+    *out_len = len;
+    return true;
+}
+
+/*
  * Contract: kira_selinux_te_enforce
  *   requires:   arena != NULL, subject != NULL, object != NULL, tclass != NULL,
  *               requested_perms != 0, out_decision != NULL.
@@ -2579,10 +2612,11 @@ int kira_selinux_te_enforce(const kira_selinux_te_arena_t *arena,
     if (!validate_ctx_struct(subject) || !validate_ctx_struct(object)) {
         return KIRA_SELINUX_ERR_SYNTAX;
     }
-    size_t tclen = bounded_strnlen(tclass, KIRA_SELINUX_MAX_IDENT);
-    if (tclen == 0U || tclen >= KIRA_SELINUX_MAX_IDENT || !is_ident_start(tclass[0])) {
+    size_t tclen = 0U;
+    if (!validate_te_tclass(tclass, &tclen)) {
         return KIRA_SELINUX_ERR_SYNTAX;
     }
+    (void)tclen;
 
     uint32_t allow_m = 0U, audit_m = 0U, dont_m = 0U, never_m = 0U;
     size_t na_idx = 0U;
@@ -2591,30 +2625,6 @@ int kira_selinux_te_enforce(const kira_selinux_te_arena_t *arena,
 
     return te_evaluate_masks(arena, subject, object, requested_perms, reject_permissive,
                              allow_m, audit_m, dont_m, never_m, na_idx, out_decision);
-}
-
-/*
- * Contract: validate_te_tclass
- *   requires:   tclass may be NULL; out_len != NULL.
- *   ensures:    validates non-empty SELinux tclass identifier syntax and returns length.
- *   terminates: O(KIRA_SELINUX_MAX_IDENT).
- *   effects:    writes *out_len on true return.
- */
-static bool validate_te_tclass(const char *tclass, size_t *out_len) {
-    if (!tclass || !out_len) {
-        return false;
-    }
-    size_t len = bounded_strnlen(tclass, KIRA_SELINUX_MAX_IDENT);
-    if (len == 0U || len >= KIRA_SELINUX_MAX_IDENT || !is_ident_start(tclass[0])) {
-        return false;
-    }
-    for (size_t i = 1U; i < len; i++) {
-        if (!is_ident_char(tclass[i])) {
-            return false;
-        }
-    }
-    *out_len = len;
-    return true;
 }
 
 /*
@@ -2663,6 +2673,9 @@ int kira_selinux_te_arena_add_transition(kira_selinux_te_arena_t *arena,
     tmp.perms_mask = KIRA_SELINUX_PERM_TRANSITION;
 
     if (arena->rules == NULL || arena->count >= arena->capacity) {
+        if (arena->capacity == SIZE_MAX) {
+            return KIRA_SELINUX_ERR_OVERFLOW;
+        }
         size_t next_min = (arena->capacity == 0U) ? 1U : (arena->capacity + 1U);
         rc = kira_selinux_te_arena_reserve(arena, next_min);
         if (rc != KIRA_SELINUX_OK) {
@@ -2805,7 +2818,7 @@ static uint64_t hash_avc_key(uint32_t ssid, uint32_t tsid, const char *tclass) {
 /*
  * Contract: kira_selinux_avc_arena_init
  *   requires:   avc != NULL.
- *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE AVC arena via kira_huge_alloc (no 4 MiB cap).
+ *   ensures:    allocates >= 2 MiB MADV_HUGEPAGE AVC arena via kira_huge_alloc.
  *   terminates: O(1) syscall.
  *   effects:    allocates backing memory and initializes *avc.
  */
@@ -2851,7 +2864,7 @@ void kira_selinux_avc_arena_destroy(kira_selinux_avc_arena_t *avc) {
  * Contract: kira_selinux_avc_arena_reserve
  *   requires:   avc != NULL.
  *   ensures:    ensures avc->capacity >= min_entries with 2 MiB HugePage alignment
- *               (no 4 MiB cap), clearing stale hash slots on rehash.
+ *               and unbounded growth, clearing stale hash slots on rehash.
  *   terminates: O(1) syscall.
  *   effects:    may reallocate HugePage backing and reset avc->count = 0.
  */
@@ -2948,8 +2961,8 @@ int kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
         (te_arena->capacity > 0U && te_arena->rules == NULL)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    size_t tclen = bounded_strnlen(tclass, KIRA_SELINUX_MAX_IDENT);
-    if (tclen == 0U || tclen >= KIRA_SELINUX_MAX_IDENT || !is_ident_start(tclass[0])) {
+    size_t tclen = 0U;
+    if (!validate_te_tclass(tclass, &tclen)) {
         return KIRA_SELINUX_ERR_SYNTAX;
     }
 
@@ -3216,11 +3229,11 @@ int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena
  * Contract: kira_selinux_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff all SELinux context, SID table, MLS, HugePage
- *               file_contexts/TE/AVC arenas (including >4 MiB allocation),
+ *               file_contexts/TE/AVC arenas (including 6 MiB multi-page allocation),
  *               permissive-domain/neverallow enforcement, and 0-float INT8 anomaly
  *               scorer checks pass; returns negative error code on failure.
  *   terminates: bounded finite test suite.
- *   effects:    allocates and frees temporary HugePage arenas; stack < 4 KiB.
+ *   effects:    allocates and frees temporary HugePage arenas; stack < 64 KiB.
  */
 int kira_selinux_selftest(void) {
     /* 1. Context parsing, canonical formatting & Bell-LaPadula MLS checks */
@@ -3249,7 +3262,7 @@ int kira_selinux_selftest(void) {
         return -6;
     }
 
-    /* 2. 2 MiB MADV_HUGEPAGE file_contexts arena + Waydroid defaults + >4 MiB scaling */
+    /* 2. 2 MiB MADV_HUGEPAGE file_contexts arena + Waydroid defaults + 6 MiB scaling */
     kira_selinux_fc_arena_t fc_arena;
     if (kira_selinux_fc_arena_init(&fc_arena, 64U) != KIRA_SELINUX_OK) {
         return -7;
@@ -3272,10 +3285,10 @@ int kira_selinux_selftest(void) {
         return -10;
     }
 
-    /* Verify no 4 MiB cap: reserve > 6 MiB worth of file_contexts rules */
-    size_t over_4mib_rules = ((size_t)6U * 1024U * 1024U) / sizeof(kira_selinux_fc_rule_t) + 16U;
-    if (kira_selinux_fc_arena_reserve(&fc_arena, over_4mib_rules) != KIRA_SELINUX_OK ||
-        fc_arena.capacity < over_4mib_rules) {
+    /* Verify unbounded HugePage growth: reserve 6 MiB worth of file_contexts rules */
+    size_t multi_mib_rules = ((size_t)6U * 1024U * 1024U) / sizeof(kira_selinux_fc_rule_t) + 16U;
+    if (kira_selinux_fc_arena_reserve(&fc_arena, multi_mib_rules) != KIRA_SELINUX_OK ||
+        fc_arena.capacity < multi_mib_rules) {
         kira_selinux_fc_arena_destroy(&fc_arena);
         return -11;
     }
@@ -3473,17 +3486,25 @@ int kira_selinux_selftest(void) {
         return -31;
     }
 
-    /* Verify AVC arena > 4 MiB growth (no 4 MiB cap) */
-    size_t over_4mib_avc = ((size_t)6U * 1024U * 1024U) / sizeof(kira_selinux_avc_entry_t) + 16U;
-    if (kira_selinux_avc_arena_reserve(&avc, over_4mib_avc) != KIRA_SELINUX_OK ||
-        avc.capacity < over_4mib_avc) {
+    /* Verify AVC arena 6 MiB multi-page growth */
+    size_t multi_mib_avc = ((size_t)6U * 1024U * 1024U) / sizeof(kira_selinux_avc_entry_t) + 16U;
+    if (kira_selinux_avc_arena_reserve(&avc, multi_mib_avc) != KIRA_SELINUX_OK ||
+        avc.capacity < multi_mib_avc) {
         kira_selinux_avc_arena_destroy(&avc);
         kira_selinux_sidtab_destroy(&sidtab);
         kira_selinux_te_arena_destroy(&te_arena);
         return -32;
     }
 
-    /* 6. Domain transitions & 0-float INT8 LSM syscall guard */
+    /* 6. Domain transitions, strict tclass syntax & 0-float INT8 LSM syscall guard */
+    if (kira_selinux_te_enforce(&te_arena, &subj, &obj, "file;bad",
+                                KIRA_SELINUX_PERM_READ, true, &dec) != KIRA_SELINUX_ERR_SYNTAX ||
+        dec.allowed) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -37;
+    }
     if (kira_selinux_te_arena_add_transition(&te_arena, "system_server", "system_file",
                                              "process", "zygote") != KIRA_SELINUX_OK ||
         kira_selinux_te_arena_add_rule(&te_arena, KIRA_SELINUX_TE_ALLOW,

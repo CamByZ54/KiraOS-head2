@@ -38,7 +38,7 @@
  * Contract: kira_binderbox_module
  *   requires:   non-NULL binder transaction/sandbox descriptors.
  *   ensures:    enforces binderfs path confinement, 16 KiB ELF/ZIP alignment via kira_art16_gate,
- *               2 MiB HugePage parcel arenas (no 4 MiB cap), overflow-safe scatter-gather and
+ *               2 MiB HugePage parcel arenas (64 MiB limit), overflow-safe scatter-gather and
  *               parcel object bounds, generation-tagged IPC capability handles, F_SEAL_* memfd
  *               sealing & view invariants, FD-passing limits, UID/PID peer verification, and
  *               0-float INT8 LSM syscall/Binder anomaly scoring.
@@ -331,7 +331,7 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
  * Contract: kira_bbox_parcel_arena_valid
  *   requires:   none.
  *   ensures:    returns true iff arena != NULL, requested_bytes in (0, KIRA_BBOX_MAX_PARCEL_BYTES],
- *               and backing buffer satisfies HugePage truss postconditions.
+ *               and backing buffer satisfies HugePage buffer postconditions.
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -749,6 +749,8 @@ int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
         if (peer->uid < policy->min_uid || peer->uid > policy->max_uid) {
             return KIRA_BBOX_ERR_PEER_CRED;
         }
+    } else if (policy->min_uid != 0U && peer->uid < policy->min_uid) {
+        return KIRA_BBOX_ERR_PEER_CRED;
     }
     if (policy->require_lsm_sid != 0U) {
         if (peer->lsm_sid == 0U || peer->lsm_sid < policy->min_lsm_sid) {
@@ -910,8 +912,8 @@ int kira_bbox_lsm_guard_score(const kira_bbox_ipc_telemetry_t *tel,
         return KIRA_BBOX_ERR_ARG;
     }
     kira_bbox_ipc_telemetry_t local_tel = *tel;
-    if (peer != NULL && policy != NULL) {
-        if (kira_bbox_verify_peer_cred(peer, policy) != KIRA_BBOX_OK) {
+    if (policy != NULL) {
+        if (peer == NULL || kira_bbox_verify_peer_cred(peer, policy) != KIRA_BBOX_OK) {
             if (local_tel.peer_cred_mismatches < UINT32_MAX) {
                 local_tel.peer_cred_mismatches++;
             }
@@ -1131,6 +1133,8 @@ int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
         if (rc != KIRA_BBOX_OK) {
             return rc;
         }
+    } else if (req->target_cap_id != 0ULL) {
+        return KIRA_BBOX_ERR_CAP;
     }
     if (req->parcel_tx != NULL) {
         int rc = kira_bbox_validate_parcel_tx(req->parcel_tx, NULL);
@@ -1149,6 +1153,8 @@ int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
         if (rc != KIRA_BBOX_OK) {
             return rc;
         }
+    } else if (req->pass_fd_count > 0U) {
+        return KIRA_BBOX_ERR_FD_POLICY;
     }
     if (req->telemetry != NULL) {
         kira_bbox_anomaly_score_t tmp;
@@ -1437,7 +1443,7 @@ static void wr_le64(uint8_t *p, uint64_t v) {
  *   effects:    temporary stack/heap/mmap/memfd allocations freed/closed before return (0 B .bss).
  */
 int kira_binderbox_layer3_selftest(void) {
-    /* 1. Verify lifted parcel cap (64 MiB max, no 4 MiB cap) via 2 MiB and 6 MiB HugePage arenas */
+    /* 1. Verify 64 MiB parcel limit via 2 MiB and 6 MiB HugePage arenas */
     uint32_t flags = 0U;
     size_t large_parcel = (size_t)8U * 1024U * 1024U;
     if (kira_bbox_select_transport(large_parcel, &flags) != KIRA_BBOX_OK ||
@@ -1784,12 +1790,12 @@ int kira_binderbox_layer3_selftest(void) {
 
     (void)close(mfd);
 
-    /* 10. Deterministic Truss proof/contract receipt chain */
+    /* 10. Deterministic BinderBox proof/contract receipt chain */
     {
-        typedef struct kira_truss_receipt {
+        typedef struct kira_bbox_receipt {
             uint32_t magic;
             uint16_t version;
-            uint16_t lane_id;
+            uint16_t subsystem_id;
             uint32_t op_code;
             uint32_t status_code;
             uint64_t seq;
@@ -1799,24 +1805,24 @@ int kira_binderbox_layer3_selftest(void) {
             uint32_t crc32c;
             uint32_t flags;
             uint64_t reserved;
-        } kira_truss_receipt_t;
+        } kira_bbox_receipt_t;
 
-        _Static_assert(sizeof(kira_truss_receipt_t) == 64U,
-                       "kira_truss_receipt_t must be 64 bytes");
+        _Static_assert(sizeof(kira_bbox_receipt_t) == 64U,
+                       "kira_bbox_receipt_t must be 64 bytes");
 
         /*
-         * Contract: binderbox_truss_receipt_chain
+         * Contract: binderbox_receipt_chain
          *   requires:   completed sandbox_validate_tx and cap_verify checks
          *   ensures:    emits deterministic 64-byte CRC32C/FNV-1a chained proof receipts
          *               and verifies tamper detection fails closed
          *   terminates: O(1)
          *   effects:    stack-local only
          */
-        kira_truss_receipt_t r0, r1;
+        kira_bbox_receipt_t r0, r1;
         memset(&r0, 0, sizeof(r0));
         r0.magic = 0x4B545252U;
         r0.version = 1U;
-        r0.lane_id = 3U; /* BinderBox */
+        r0.subsystem_id = 3U; /* BinderBox */
         r0.op_code = 0xB001U;
         r0.status_code = 0U;
         r0.seq = 0ULL;
