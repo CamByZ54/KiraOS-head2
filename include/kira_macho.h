@@ -360,7 +360,7 @@ int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_in
 
 /*
  * Contract: kira_macho_parse_fat_index_fd
- *   requires:   fd >= 0, out_idx != NULL.
+ *   requires:   fd >= 0, file_size <= INT64_MAX, out_idx != NULL.
  *   ensures:    on KIRA_MACHO_OK, out_idx describes validated Fat/Thin slice bounds via pread.
  *   terminates: bounded by nfat_arch <= KIRA_MACHO_MAX_FAT_ARCHS.
  *   effects:    reads fd via pread, writes *out_idx only.
@@ -378,7 +378,7 @@ int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *o
 
 /*
  * Contract: kira_macho_parse_slice_fd
- *   requires:   fd >= 0, out != NULL.
+ *   requires:   fd >= 0, slice_offset + slice_size <= INT64_MAX (no overflow), out != NULL.
  *   ensures:    on KIRA_MACHO_OK, *out holds validated 64-bit Mach-O slice metadata
  *               streamed in 16 KiB pread windows.
  *   terminates: bounded by ncmds <= KIRA_MACHO_MAX_LOAD_CMDS and nsects.

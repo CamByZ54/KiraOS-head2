@@ -228,7 +228,8 @@ int kira_dyld_validate_subcache_suffix(const char *suffix, size_t max_len);
  * Parse v1 (24B) or v2 (56B) subcache table from a validated dyld shared cache buffer.
  * requires:   buf != NULL, hdr != NULL, out_table != NULL.
  * ensures:    on KIRA_DYLD_OK, out_table->count <= KIRA_DYLD_MAX_SUBCACHES with strictly
- *             increasing non-zero vm_offset values; on error, out_table is zeroed.
+ *             increasing non-zero vm_offset values and overflow-safe (dyld_base_address + vm_offset);
+ *             on error, out_table is zeroed.
  * terminates: O(count) bounded by KIRA_DYLD_MAX_SUBCACHES.
  * effects:    writes out_table.
  */
@@ -240,7 +241,8 @@ int kira_dyld_parse_subcaches(const uint8_t *buf, size_t len,
  * Parse unbounded v1 (24B) or v2 (56B) subcache table into a 2 MiB HugePage-capable arena.
  * requires:   buf != NULL, hdr != NULL, out_arena != NULL.
  * ensures:    on KIRA_DYLD_OK, out_arena->entries holds out_arena->count validated entries
- *             with strictly increasing non-zero vm_offset values; on error, out_arena is zeroed.
+ *             with strictly increasing non-zero vm_offset values and overflow-safe
+ *             (dyld_base_address + vm_offset); on error, out_arena is zeroed.
  * terminates: O(count) bounded by buf length.
  * effects:    writes out_arena, allocates out_arena->arena via kira_huge_alloc when count > 0.
  */

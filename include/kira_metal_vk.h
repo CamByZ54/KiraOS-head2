@@ -307,22 +307,53 @@ typedef struct {
 } kira_metal_residency_set_t;
 
 /*
- * Residency set lifecycle & staged commit contracts.
- * requires:   set != NULL; gpu_res_id != 0 for add/remove; sparse allocations rejected.
- * ensures:    staged additions/removals remain invisible to contains() until commit();
- *             parent heap residency propagates to child resources.
- * terminates: O(entry_count), entry_count <= KIRA_METAL_MAX_RESIDENCY_ALLOCS.
- * effects:    mutates *set (except contains(), which is pure).
+ * Initialize a staged MTLResidencySet.
+ * requires:   set != NULL.
+ * ensures:    zeroes *set and initializes commit_gen = 0, resident = false.
+ * terminates: O(1)
+ * effects:    writes *set.
  */
 int  kira_metal_residency_init(kira_metal_residency_set_t *set);
+
+/*
+ * Stage an allocation addition into an MTLResidencySet (invisible until commit).
+ * requires:   set != NULL, gpu_res_id != 0, kind != KIRA_METAL_ALLOC_SPARSE.
+ * ensures:    stages addition or rejects sparse/duplicate/full set.
+ * terminates: O(entry_count), entry_count <= KIRA_METAL_MAX_RESIDENCY_ALLOCS.
+ * effects:    mutates *set.
+ */
 int  kira_metal_residency_stage_add(kira_metal_residency_set_t *set,
                                     uint64_t gpu_res_id,
                                     uint64_t heap_id,
                                     kira_metal_alloc_kind_t kind);
+
+/*
+ * Stage an allocation removal from an MTLResidencySet (invisible until commit).
+ * requires:   set != NULL, gpu_res_id != 0.
+ * ensures:    marks matching entry pending-remove or returns KIRA_METAL_ERR_NOT_RESIDENT.
+ * terminates: O(entry_count), entry_count <= KIRA_METAL_MAX_RESIDENCY_ALLOCS.
+ * effects:    mutates *set.
+ */
 int  kira_metal_residency_stage_remove(kira_metal_residency_set_t *set,
                                        uint64_t gpu_res_id);
+
+/*
+ * Commit staged additions and removals and update residency state.
+ * requires:   set != NULL.
+ * ensures:    applies pending adds/removes, increments commit_gen, sets resident = request_resident.
+ * terminates: O(entry_count), entry_count <= KIRA_METAL_MAX_RESIDENCY_ALLOCS.
+ * effects:    mutates *set.
+ */
 int  kira_metal_residency_commit(kira_metal_residency_set_t *set,
                                  bool request_resident);
+
+/*
+ * Query committed residency for a resource or its parent heap.
+ * requires:   set != NULL, gpu_res_id != 0.
+ * ensures:    returns true iff committed and gpu_res_id (or heap_id) is resident.
+ * terminates: O(entry_count), entry_count <= KIRA_METAL_MAX_RESIDENCY_ALLOCS.
+ * effects:    none (pure)
+ */
 bool kira_metal_residency_contains(const kira_metal_residency_set_t *set,
                                    uint64_t gpu_res_id,
                                    uint64_t heap_id);
@@ -1301,24 +1332,48 @@ int kira_metal_render_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
                                     kira_metal_render_encoder_t *out_enc);
 
 /*
- * Bind an MTLRenderPipelineState and/or vertex MTLBuffer on an active render encoder.
+ * Bind an MTLRenderPipelineState on an active render encoder.
  * requires:   enc != NULL, dev != NULL, !enc->ended.
- * ensures:    bounds-checks handle and buffer slot/offset, then records command packet.
+ * ensures:    validates render_pso_handle and records SET_RENDER_PSO packet.
  * terminates: O(1)
  * effects:    mutates *enc and enc->cmd_buf->ring.
  */
 int kira_metal_render_encoder_set_pipeline(kira_metal_render_encoder_t *enc,
                                            const kira_metal_device_t *dev,
                                            kira_metal_handle_t render_pso_handle);
+
+/*
+ * Bind a vertex MTLBuffer at slot index with byte offset on an active render encoder.
+ * requires:   enc != NULL, dev != NULL, !enc->ended, index < KIRA_METAL_MAX_BUFFERS.
+ * ensures:    bounds-checks buf_handle and offset < byte_length, then records SET_VERTEX_BUF.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_render_encoder_set_vertex_buffer(kira_metal_render_encoder_t *enc,
                                                 const kira_metal_device_t *dev,
                                                 kira_metal_handle_t buf_handle,
                                                 uint64_t offset,
                                                 uint32_t index);
+
+/*
+ * Bind a fragment MTLTexture at slot index on an active render encoder.
+ * requires:   enc != NULL, dev != NULL, !enc->ended, index < KIRA_METAL_MAX_TEXTURES.
+ * ensures:    validates tex_handle and records SET_FRAG_TEX packet.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_render_encoder_set_fragment_texture(kira_metal_render_encoder_t *enc,
                                                    const kira_metal_device_t *dev,
                                                    kira_metal_handle_t tex_handle,
                                                    uint32_t index);
+
+/*
+ * Record a draw primitives command on an active render encoder.
+ * requires:   enc != NULL, !enc->ended, enc->bound_pso != KIRA_METAL_INVALID_HANDLE, vertex_count > 0, instance_count > 0.
+ * ensures:    increments draw_count and records DRAW_PRIMITIVES packet.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_render_encoder_draw_primitives(kira_metal_render_encoder_t *enc,
                                               uint32_t vertex_start,
                                               uint32_t vertex_count,
@@ -1333,22 +1388,46 @@ int kira_metal_render_encoder_draw_primitives(kira_metal_render_encoder_t *enc,
 int kira_metal_render_encoder_end(kira_metal_render_encoder_t *enc);
 
 /*
- * Begin, encode, and end an MTLComputeCommandEncoder on an MTLCommandBuffer.
- * requires:   cmd_buf != NULL, out_enc != NULL (for begin); enc != NULL, dev != NULL (for encode).
- * ensures:    bounds-checks PSO, buffer slots/offsets, and threadgroup dimensions <= 1024.
+ * Begin an MTLComputeCommandEncoder on an MTLCommandBuffer.
+ * requires:   cmd_buf != NULL, out_enc != NULL, cmd_buf->active_encoder == KIRA_METAL_ENC_NONE.
+ * ensures:    records BEGIN_COMPUTE packet and initializes *out_enc.
  * terminates: O(1)
- * effects:    mutates *enc and cmd_buf->ring.
+ * effects:    mutates *cmd_buf and writes *out_enc.
  */
 int kira_metal_compute_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
                                      kira_metal_compute_encoder_t *out_enc);
+
+/*
+ * Bind an MTLComputePipelineState on an active compute encoder.
+ * requires:   enc != NULL, dev != NULL, !enc->ended.
+ * ensures:    validates compute_pso_handle and records SET_COMPUTE_PSO packet.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_compute_encoder_set_pipeline(kira_metal_compute_encoder_t *enc,
                                             const kira_metal_device_t *dev,
                                             kira_metal_handle_t compute_pso_handle);
+
+/*
+ * Bind a compute MTLBuffer at slot index with byte offset on an active compute encoder.
+ * requires:   enc != NULL, dev != NULL, !enc->ended, index < KIRA_METAL_MAX_BUFFERS.
+ * ensures:    bounds-checks buf_handle and offset < byte_length, then records SET_COMPUTE_BUF.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_compute_encoder_set_buffer(kira_metal_compute_encoder_t *enc,
                                           const kira_metal_device_t *dev,
                                           kira_metal_handle_t buf_handle,
                                           uint64_t offset,
                                           uint32_t index);
+
+/*
+ * Dispatch compute threadgroups with bounds-checked dimensions <= 1024 invocations.
+ * requires:   enc != NULL, dev != NULL, !enc->ended, enc->bound_pso != KIRA_METAL_INVALID_HANDLE.
+ * ensures:    verifies non-zero grid/threadgroup dims and tg_x*tg_y*tg_z <= 1024 without overflow.
+ * terminates: O(1)
+ * effects:    mutates *enc and enc->cmd_buf->ring.
+ */
 int kira_metal_compute_encoder_dispatch(kira_metal_compute_encoder_t *enc,
                                         const kira_metal_device_t *dev,
                                         uint32_t grid_x,

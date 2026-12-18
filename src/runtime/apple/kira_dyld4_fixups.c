@@ -756,11 +756,12 @@ int kira_dyld4_parse_starts_in_image(const uint8_t *fixups_buf, size_t fixups_le
 }
 
 /*
- * Contract: kira_dyld4_parse_starts_in_segment
+ * Contract: kira_dyld4_parse_starts_in_segment_checked
  *   requires:   fixups_buf != NULL, hdr != NULL, out_seg != NULL.
  *   ensures:    on KIRA_DYLD4_OK, *out_seg is zeroed (when seg_off == 0) or holds
- *               validated page_size, pointer_format, and page_starts bounds.
- *   terminates: O(seg_count)
+ *               validated page_size, pointer_format, non-wrapping segment_offset,
+ *               and page_starts bounds.
+ *   terminates: O(1)
  *   effects:    writes *out_seg.
  */
 static int kira_dyld4_parse_starts_in_segment_checked(const uint8_t *fixups_buf,
@@ -808,6 +809,10 @@ static int kira_dyld4_parse_starts_in_segment_checked(const uint8_t *fixups_buf,
     if (seg.page_size < 16U || (seg.page_size & (seg.page_size - 1U)) != 0U) {
         return KIRA_DYLD4_ERR_FORMAT;
     }
+    if ((uint64_t)seg.page_count * (uint64_t)seg.page_size >
+        UINT64_MAX - seg.segment_offset) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
 
     min_size = 22ULL + (uint64_t)seg.page_count * 2ULL;
     if ((uint64_t)seg.size < min_size ||
@@ -819,6 +824,15 @@ static int kira_dyld4_parse_starts_in_segment_checked(const uint8_t *fixups_buf,
     return KIRA_DYLD4_OK;
 }
 
+/*
+ * Contract: kira_dyld4_parse_starts_in_segment
+ *   requires:   fixups_buf != NULL, hdr != NULL, out_seg != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, *out_seg is zeroed (when seg_off == 0) or holds
+ *               validated page_size, pointer_format, non-wrapping segment_offset,
+ *               and page_starts bounds.
+ *   terminates: O(seg_count)
+ *   effects:    writes *out_seg.
+ */
 int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_len,
                                        const kira_dyld4_fixups_hdr_t *hdr,
                                        uint32_t seg_index,
@@ -1636,9 +1650,14 @@ int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
             return rc;
         }
         if (seg_starts.page_count > 0U) {
+            uint64_t seg_span = (uint64_t)seg_starts.page_count * (uint64_t)seg_starts.page_size;
+            if (seg_span > segments[i].seg_len) {
+                kira_dyld4_import_table_free(&imp_table);
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
             if (image_size > 0ULL &&
-                ((uint64_t)seg_starts.page_count * (uint64_t)seg_starts.page_size) >
-                    segments[i].seg_len) {
+                (seg_starts.segment_offset >= image_size ||
+                 seg_span > (image_size - seg_starts.segment_offset))) {
                 kira_dyld4_import_table_free(&imp_table);
                 return KIRA_DYLD4_ERR_BOUNDS;
             }
@@ -3968,6 +3987,12 @@ int kira_dyld4_layer3_selftest(void) {
                                                 &hdr, &seg, NULL, NULL,
                                                 &applied, &auth) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
                 return -914;
+            }
+            /* segment_offset + page_count * page_size overflow must fail closed */
+            kira_dyld4_write_u64_le(bad_fixups + 44U, UINT64_MAX - 16ULL);
+            if (kira_dyld4_parse_starts_in_segment(bad_fixups, sizeof(bad_fixups), &hdr, 0U, &seg) !=
+                KIRA_DYLD4_ERR_OVERFLOW) {
+                return -935;
             }
         }
     }

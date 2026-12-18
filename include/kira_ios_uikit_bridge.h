@@ -798,6 +798,10 @@ _Static_assert(sizeof(kira_uikit_gesture_tracker_t) < 65536U,
                "kira_uikit_gesture_tracker_t must be < 64 KiB");
 _Static_assert(sizeof(kira_calayer_bounds_q16_t) < 65536U,
                "kira_calayer_bounds_q16_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_view_desc_t) < 65536U,
+               "kira_uikit_view_desc_t must be < 64 KiB");
+_Static_assert(sizeof(kira_uikit_resolved_view_t) < 65536U,
+               "kira_uikit_resolved_view_t must be < 64 KiB");
 _Static_assert(sizeof(kira_uiwindow_desc_t) < 65536U,
                "kira_uiwindow_desc_t must be < 64 KiB");
 _Static_assert(sizeof(kira_uiapplication_t) < 65536U,

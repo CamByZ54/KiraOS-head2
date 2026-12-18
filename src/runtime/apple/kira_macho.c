@@ -1087,7 +1087,7 @@ fail:
 
 /*
  * Contract: kira_macho_parse_slice_fd
- *   requires:   fd >= 0, out != NULL.
+ *   requires:   fd >= 0, slice_offset + slice_size <= INT64_MAX (no overflow), out != NULL.
  *   ensures:    reads and validates Mach-O slice at slice_offset from fd; populates *out on OK.
  *   terminates: O(ncmds) bounded by KIRA_MACHO_MAX_LOAD_CMDS.
  *   effects:    pread() on fd, writes *out.
@@ -1103,6 +1103,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
     }
     memset(out, 0, sizeof(*out));
 
+    if (!range_ok(slice_offset, slice_size, (uint64_t)INT64_MAX)) {
+        return KIRA_MACHO_ERR_IO;
+    }
     if (slice_size < KIRA_MACHO_HEADER64_SIZE) {
         return KIRA_MACHO_ERR_TRUNCATED;
     }
@@ -1483,7 +1486,7 @@ int kira_macho_parse_fat_index(const uint8_t *buf, size_t len, kira_macho_fat_in
 
 /*
  * Contract: kira_macho_parse_fat_index_fd
- *   requires:   fd >= 0, out_idx != NULL.
+ *   requires:   fd >= 0, file_size <= INT64_MAX, out_idx != NULL.
  *   ensures:    reads and validates FAT/FAT64 index from fd into *out_idx.
  *   terminates: O(nfat_arch^2) bounded by KIRA_MACHO_MAX_FAT_ARCHS.
  *   effects:    pread() on fd, writes *out_idx.
@@ -1496,6 +1499,9 @@ int kira_macho_parse_fat_index_fd(int fd, uint64_t file_size, kira_macho_fat_ind
     }
     memset(out_idx, 0, sizeof(*out_idx));
 
+    if (file_size > (uint64_t)INT64_MAX) {
+        return KIRA_MACHO_ERR_IO;
+    }
     if (file_size < 4ULL) {
         return KIRA_MACHO_ERR_TRUNCATED;
     }
@@ -3102,6 +3108,12 @@ int kira_macho_selftest(void) {
     }
     kira_macho_free_exec_arena(&arena);
 #endif
+
+    /* Negative: fd slice_offset + slice_size overflow / > INT64_MAX guard */
+    if (kira_macho_parse_slice_fd(0, UINT64_MAX - 16ULL, 64ULL, &slice) != KIRA_MACHO_ERR_IO ||
+        kira_macho_parse_fat_index_fd(0, (uint64_t)INT64_MAX + 1ULL, &idx) != KIRA_MACHO_ERR_IO) {
+        return -34;
+    }
 
     return KIRA_MACHO_OK;
 }

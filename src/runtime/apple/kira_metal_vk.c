@@ -2330,9 +2330,15 @@ int kira_metal4_cache_load(const char *cache_dir,
         (void)close(fd);
         return KIRA_METAL_ERR_BOUNDS;
     }
-    if ((size_t)entry.spirv_words > max_words) {
-        (void)close(fd);
-        return KIRA_METAL_ERR_OVERFLOW;
+    {
+        size_t eff_max_words = max_words;
+        if (eff_max_words > SIZE_MAX / sizeof(uint32_t)) {
+            eff_max_words = SIZE_MAX / sizeof(uint32_t);
+        }
+        if ((size_t)entry.spirv_words > eff_max_words) {
+            (void)close(fd);
+            return KIRA_METAL_ERR_OVERFLOW;
+        }
     }
 
     expected_size = (uint64_t)KIRA_M4_WIRE_HDR_SIZE +
@@ -2680,6 +2686,9 @@ int kira_metal_vk_validate_bda_residency(
     if (set == NULL || (region_count > 0U && regions == NULL) ||
         (ref_count > 0U && refs == NULL)) {
         return KIRA_METAL_ERR_ARGS;
+    }
+    if (region_count > (size_t)UINT32_MAX || ref_count > (size_t)UINT32_MAX) {
+        return KIRA_METAL_ERR_TOO_MANY;
     }
     if (!set->resident || set->commit_gen == 0ULL) {
         return KIRA_METAL_ERR_BDA_UNRESIDENT;

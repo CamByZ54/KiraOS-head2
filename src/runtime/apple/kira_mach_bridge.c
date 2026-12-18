@@ -1319,7 +1319,7 @@ kira_mach_err_t kira_mach_arena_ool_release(kira_mach_arena_t *arena,
  * Validate a Mach message header, size alignment/bounds, and port dispositions.
  * requires:   hdr != NULL, max_msg_size >= sizeof(kira_mach_msg_header_t).
  * ensures:    verifies msgh_bits, 4-byte aligned size <= max_msg_size (no 4 MiB cap),
- *             valid remote disposition, and valid reply-port disposition.
+ *             non-dead remote/local/voucher ports, valid remote and reply-port dispositions.
  * terminates: O(1)
  * effects:    none (pure validation).
  */
@@ -1335,6 +1335,11 @@ kira_mach_err_t kira_mach_validate_msg_header(const kira_mach_msg_header_t *hdr,
         (size_t)hdr->msgh_size > max_msg_size ||
         (hdr->msgh_size & 3u) != 0u) {
         return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (hdr->msgh_remote_port == KIRA_MACH_PORT_DEAD ||
+        hdr->msgh_local_port == KIRA_MACH_PORT_DEAD ||
+        hdr->msgh_voucher_port == KIRA_MACH_PORT_DEAD) {
+        return KIRA_MACH_ERR_DEAD_NAME;
     }
 
     uint32_t remote_disp = hdr->msgh_bits & KIRA_MACH_MSGH_BITS_REMOTE_MASK;
@@ -1918,7 +1923,8 @@ kira_mach_err_t kira_mach_arena_bootstrap_check_in(kira_mach_bridge_ctx_t *ctx,
 /*
  * Look up a named bootstrap service in the HugePage-backed bridge arena with UID isolation.
  * requires:   ctx != NULL, valid service_name, out_port != NULL.
- * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0.
+ * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0,
+ *             rights/pid are valid, and port generation tag matches slot.
  * terminates: O(1) expected via FNV-1a service hash table
  * effects:    mutates matched port's send_refs and *out_port.
  */
@@ -1936,10 +1942,21 @@ kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
     if (p == NULL) {
         return KIRA_MACH_ERR_NOT_FOUND;
     }
+    uint32_t slot_idx = (uint32_t)(p - ctx->arena.ports);
+    if (slot_idx >= ctx->arena.port_capacity ||
+        p->generation == 0u || p->generation > KIRA_MACH_HANDLE_GEN_MAX ||
+        p->port_name != encode_port_handle(slot_idx, p->generation)) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if (p->owner_pid <= 0) {
+        return KIRA_MACH_ERR_INVALID;
+    }
     if (p->owner_uid != 0u && p->owner_uid != caller_uid) {
         return KIRA_MACH_ERR_EPERM;
     }
-    if ((p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u || p->send_refs == 0u) {
+    if ((p->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u ||
+        (p->rights_mask & KIRA_MACH_RIGHT_SEND) == 0u ||
+        p->send_refs == 0u) {
         return KIRA_MACH_ERR_NO_RIGHT;
     }
     if (p->send_refs == UINT32_MAX) {
@@ -2194,7 +2211,7 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         }
 
         memcpy(msg_buf, ctx->payload_pool + slot->payload_offset, slot->payload_len);
-        for (uint32_t r = 0u; r < slot->ool_slot_count; ++r) {
+        for (uint32_t r = 0u; r < slot->ool_slot_count && r < KIRA_MACH_MSG_MAX_DESCS; ++r) {
             (void)kira_mach_arena_ool_release(&ctx->arena,
                                               slot->ool_slots[r],
                                               slot->dest_port);
@@ -2594,7 +2611,7 @@ kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
  * Signal a Mach semaphore, incrementing count and waking one waiter.
  * requires:   ctx != NULL.
  * ensures:    atomically increments count and issues futex wake(1).
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates semaphore count and invokes futex wake.
  */
 kira_mach_err_t kira_mach_semaphore_signal(kira_mach_bridge_ctx_t *ctx,
@@ -2629,7 +2646,7 @@ kira_mach_err_t kira_mach_semaphore_signal(kira_mach_bridge_ctx_t *ctx,
  * Signal all waiters on a Mach semaphore.
  * requires:   ctx != NULL.
  * ensures:    wakes all waiters via futex wake(INT32_MAX).
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates semaphore count and invokes futex wake.
  */
 kira_mach_err_t kira_mach_semaphore_signal_all(kira_mach_bridge_ctx_t *ctx,
@@ -3128,6 +3145,12 @@ int kira_mach_bridge_selftest(void) {
     bad_hdr = msg;
     bad_hdr.msgh_size += 1u; /* unaligned */
     if (kira_mach_validate_msg_header(&bad_hdr, 4096u) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_arena_destroy(&arena);
+        return -25;
+    }
+    bad_hdr = msg;
+    bad_hdr.msgh_remote_port = KIRA_MACH_PORT_DEAD;
+    if (kira_mach_validate_msg_header(&bad_hdr, 4096u) != KIRA_MACH_ERR_DEAD_NAME) {
         kira_mach_arena_destroy(&arena);
         return -25;
     }

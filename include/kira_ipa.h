@@ -301,7 +301,7 @@ void kira_ipa_cd_index_free(kira_ipa_cd_index_t *cd_index);
 /*
  * Contract: kira_ipa_get_stored_payload
  *   requires:   buf != NULL, out_data != NULL, out_len != NULL.
- *   ensures:    validates LFH, Zip-Slip, and bounds; returns zero-copy pointer to stored payload.
+ *   ensures:    validates LFH, Zip-Slip, KIRA_IPA_EXTRACT_MAX_BYTES, and bounds; returns zero-copy pointer to stored payload.
  *   terminates: O(fname_len)
  *   effects:    writes *out_data and *out_len.
  */
@@ -498,7 +498,7 @@ int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_o
  *   requires:   buf != NULL, out != NULL.
  *   ensures:    validates ARM64 iOS Mach-O slice and build_minos within [min_ios, max_ios].
  *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
- *   effects:    writes *out.
+ *   effects:    writes *out if non-NULL (zeroed on error).
  */
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios, uint32_t max_ios, kira_ipa_macho_info_t *out);
 /*

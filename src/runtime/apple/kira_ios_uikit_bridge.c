@@ -1547,10 +1547,8 @@ int kira_uikit_layer_table_find(const kira_uikit_layer_table_t *table,
  */
 int kira_uikit_layer_table_upsert(kira_uikit_layer_table_t *table,
                                   const kira_uikit_layer_node_t *node) {
-    if (table == NULL || node == NULL || table->nodes == NULL) {
-        return -EINVAL;
-    }
-    if (table->count > table->capacity) {
+    if (table == NULL || node == NULL || table->nodes == NULL ||
+        table->capacity == 0U || table->count > table->capacity) {
         return -EINVAL;
     }
     if (node->layer_id == 0ULL || node->window_id == 0ULL) {
@@ -1742,6 +1740,9 @@ int kira_uikit_layer_table_hit_test(const kira_uikit_layer_table_t *table,
                 break;
             }
             pid = anc->parent_id;
+        }
+        if (pid != 0ULL) {
+            clipped_out = true;
         }
         if (clipped_out) {
             continue;
@@ -3142,6 +3143,11 @@ int kira_ios_uikit_bridge_selftest(void) {
     }
 
     kira_uikit_layer_table_destroy(&ltable);
+
+    kira_uikit_layer_table_t zero_ltable = { 0 };
+    if (kira_uikit_layer_table_upsert(&zero_ltable, &win_node) != -EINVAL) {
+        return -79;
+    }
 
     /* Pure-integer CALayer bounds/scale validation */
     kira_calayer_bounds_q16_t cal = {

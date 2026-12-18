@@ -651,13 +651,14 @@ int kira_dyld_validate_subcache_suffix(const char *suffix, size_t max_len) {
 /*
  * requires:   buf != NULL, entries != NULL, count > 0,
  *             [arr_off, arr_off + count * entry_sz) is within caller's validated buffer.
- * ensures:    populates entries[0..count-1] with strictly increasing non-zero vm_offset values
- *             and validated suffixes (v2) or synthesized ".NN" suffixes (v1).
+ * ensures:    populates entries[0..count-1] with strictly increasing non-zero vm_offset values,
+ *             overflow-safe (base_addr + vm_offset), and validated suffixes (v2) or ".NN" (v1).
  * terminates: O(count).
  * effects:    writes entries[0..count-1].
  */
 static int parse_subcache_entries(const uint8_t *buf, uint32_t arr_off,
                                   uint32_t count, bool is_v2,
+                                  uint64_t base_addr,
                                   kira_dyld_subcache_entry_t *entries) {
     if (!buf || !entries || count == 0u) {
         return KIRA_DYLD_ERR_ARG;
@@ -673,6 +674,9 @@ static int parse_subcache_entries(const uint8_t *buf, uint32_t arr_off,
 
         if (e->vm_offset == 0u || (i > 0u && e->vm_offset <= entries[i - 1u].vm_offset)) {
             return KIRA_DYLD_ERR_OVERLAP;
+        }
+        if (add_overflow_u64(base_addr, e->vm_offset, NULL)) {
+            return KIRA_DYLD_ERR_BOUNDS;
         }
 
         if (is_v2) {
@@ -818,7 +822,8 @@ int kira_dyld_parse_subcaches(const uint8_t *buf, size_t len,
         return KIRA_DYLD_OK;
     }
 
-    rc = parse_subcache_entries(buf, arr_off, count, is_v2, out_table->entries);
+    rc = parse_subcache_entries(buf, arr_off, count, is_v2,
+                                hdr->dyld_base_address, out_table->entries);
     if (rc != KIRA_DYLD_OK) {
         memset(out_table, 0, sizeof(*out_table));
         return rc;
@@ -877,7 +882,8 @@ int kira_dyld_parse_subcaches_arena(const uint8_t *buf, size_t len,
     }
     out_arena->entries = (kira_dyld_subcache_entry_t *)out_arena->arena.ptr;
 
-    rc = parse_subcache_entries(buf, arr_off, count, is_v2, out_arena->entries);
+    rc = parse_subcache_entries(buf, arr_off, count, is_v2,
+                                hdr->dyld_base_address, out_arena->entries);
     if (rc != KIRA_DYLD_OK) {
         kira_dyld_free_subcaches_arena(out_arena);
         return rc;
@@ -2278,6 +2284,10 @@ int kira_dyld_cache_selftest(void) {
     put_le64(ext + 0x280u + 16u, 0ULL);
     if (kira_dyld_parse_subcaches(ext, sizeof(ext), &hdr, &subtab) != KIRA_DYLD_ERR_OVERLAP) {
         return -25;
+    }
+    put_le64(ext + 0x280u + 16u, UINT64_MAX - 0x1000ULL);
+    if (kira_dyld_parse_subcaches(ext, sizeof(ext), &hdr, &subtab) != KIRA_DYLD_ERR_BOUNDS) {
+        return -41;
     }
 
     /* Unbounded >32 mappings, >4 MiB image index, and >2 MiB HugePage multi-subcache arena test */

@@ -803,11 +803,14 @@ int kira_mach_guard_seq_init(kira_mg_seq_tracker_t *tracker, uint8_t threshold);
 
 /*
  * Contract: kira_mach_guard_seq_score_trap
- *   requires:   valid initialized tracker
+ *   requires:   valid initialized tracker (magic == KIRA_MG_SEQ_MAGIC,
+ *               head < KIRA_MG_SEQ_WINDOW, count <= KIRA_MG_SEQ_WINDOW,
+ *               1 <= threshold <= KIRA_MG_ANOMALY_MAX_SCORE,
+ *               last_score <= KIRA_MG_ANOMALY_MAX_SCORE)
  *   ensures:    computes 0-float INT8-quantized anomaly score in [0, 127],
- *               updates sliding window and *out_score (if non-NULL), and
- *               returns KIRA_MG_DENY_ANOMALY when score >= threshold, else the
- *               underlying trap verdict.
+ *               updates bounded sliding window and *out_score (if non-NULL),
+ *               and returns KIRA_MG_DENY_ANOMALY on corrupt tracker state or
+ *               when score >= threshold, else the underlying trap verdict.
  *   terminates: O(KIRA_MG_SEQ_WINDOW)
  *   effects:    mutates *tracker and optionally *out_score
  */

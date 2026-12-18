@@ -789,11 +789,11 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
     if (st == 1u) {
         return KIRA_PLIST_ERR_DEPTH;
     }
-    if (st == 2u) {
-        return KIRA_PLIST_OK;
-    }
     if (depth > KIRA_PLIST_MAX_DEPTH) {
         return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (st == 2u) {
+        return KIRA_PLIST_OK;
     }
 
     bplist_val_set_state(vctx, obj_idx, 1u);
@@ -2926,8 +2926,11 @@ int kira_plist_doc_dict_find(const kira_plist_doc_t *doc, uint32_t dict_idx,
     }
     uint32_t cnt = d->u.container.count;
     uint32_t rstart = d->u.container.ref_start;
-    if (cnt > (doc->ref_count - rstart) / 2u || rstart > doc->ref_count) {
+    if (rstart > doc->ref_count || cnt > (doc->ref_count - rstart) / 2u) {
         return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (cnt > 0u && doc->refs == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
     }
     size_t klen = strlen(key);
     for (uint32_t i = 0u; i < cnt; i++) {
@@ -3841,11 +3844,11 @@ static int doc_validate_node_dfs(const kira_plist_doc_t *doc, uint32_t idx,
     if (st == 1u) {
         return KIRA_PLIST_ERR_DEPTH;
     }
-    if (st == 2u) {
-        return KIRA_PLIST_OK;
-    }
     if (depth > KIRA_PLIST_MAX_DEPTH) {
         return KIRA_PLIST_ERR_DEPTH;
+    }
+    if (st == 2u) {
+        return KIRA_PLIST_OK;
     }
 
     bplist_val_set_state(vctx, idx, 1u);

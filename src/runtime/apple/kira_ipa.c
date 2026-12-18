@@ -809,7 +809,8 @@ void kira_ipa_cd_index_free(kira_ipa_cd_index_t *cd_index) {
 /*
  * Contract: kira_ipa_get_stored_payload
  *   requires:   buf != NULL, out_data != NULL, out_len != NULL.
- *   ensures:    returns zero-copy pointer and length to method-0 stored ZIP entry.
+ *   ensures:    validates LFH, Zip-Slip, KIRA_IPA_EXTRACT_MAX_BYTES, and bounds;
+ *               returns zero-copy pointer and length to method-0 stored ZIP entry.
  *   terminates: O(fname_len)
  *   effects:    writes *out_data and *out_len.
  */
@@ -831,6 +832,13 @@ int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
     *out_data = NULL;
     *out_len = 0U;
 
+    if (expected_size == 0xFFFFFFFFU) {
+        return KIRA_IPA_ERR_BAD_ZIP;
+    }
+    if (expected_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
+
     if ((size_t)lfh_offset > len || len - (size_t)lfh_offset < 30U) {
         return KIRA_IPA_ERR_TRUNCATED;
     }
@@ -845,8 +853,7 @@ int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
     fname_len     = rd_le16(buf + lfh_offset + 26U);
     extra_len     = rd_le16(buf + lfh_offset + 28U);
     if ((gp_flags & (0x0001U | 0x0040U | 0x2000U)) != 0U || fname_len == 0U ||
-        lfh_comp_sz == 0xFFFFFFFFU || lfh_uncomp_sz == 0xFFFFFFFFU ||
-        expected_size == 0xFFFFFFFFU) {
+        lfh_comp_sz == 0xFFFFFFFFU || lfh_uncomp_sz == 0xFFFFFFFFU) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
     if (method != 0U) {
@@ -865,7 +872,8 @@ int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
     }
 
     data_off = (size_t)lfh_offset + 30U;
-    if ((size_t)fname_len + (size_t)extra_len > len - data_off) {
+    if ((size_t)fname_len > len - data_off ||
+        (size_t)extra_len > (len - data_off - (size_t)fname_len)) {
         return KIRA_IPA_ERR_TRUNCATED;
     }
     if (!kira_ipa_is_safe_entry(buf + data_off, fname_len)) {
@@ -3429,13 +3437,14 @@ int kira_ipa_validate_payload_entry(const uint8_t *name, size_t len, char *app_o
  *   requires:   buf != NULL; if max_ios != 0 then min_ios <= max_ios.
  *   ensures:    verifies Mach-O is non-encrypted ARM64 iOS binary within [min_ios, max_ios].
  *   terminates: bounded by KIRA_IPA_MAX_FAT_ARCHS * KIRA_IPA_MAX_LOAD_CMDS.
- *   effects:    writes *out if non-NULL.
+ *   effects:    writes *out if non-NULL (zeroed on error).
  */
 int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t min_ios,
                                       uint32_t max_ios, kira_ipa_macho_info_t *out) {
     kira_ipa_macho_info_t mi;
     kira_ipa_macho_info_t arm64_mi;
     int rc;
+    if (out) { memset(out, 0, sizeof(*out)); }
     if (!buf || (max_ios != 0U && min_ios > max_ios)) { return KIRA_IPA_ERR_ARGS; }
     rc = kira_ipa_inspect_macho(buf, len, &mi);
     if (rc != KIRA_IPA_OK) { return rc; }

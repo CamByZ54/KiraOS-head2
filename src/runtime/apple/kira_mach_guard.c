@@ -1379,13 +1379,24 @@ int kira_mach_guard_seq_init(kira_mg_seq_tracker_t *tracker, uint8_t threshold) 
 
 /*
  * Contract: kira_mg_lsm_infer
- *   requires:   feats != NULL (16 INT8 features)
+ *   requires:   feats != NULL with 16 non-negative INT8 Q7 features in [0, 127]
  *   ensures:    evaluates 2-layer 16->8->1 .rodata INT8 LSM network with zero
- *               floating-point operations and returns clamped score in [0, 127].
+ *               floating-point operations and returns clamped score in [0, 127];
+ *               fails closed to KIRA_MG_ANOMALY_MAX_SCORE (127) if feats is NULL
+ *               or any feature is outside [0, 127].
  *   terminates: O(1) (fixed 16x8 + 8x1 MACs)
  *   effects:    none (pure)
  */
 static uint8_t kira_mg_lsm_infer(const int8_t feats[16]) {
+    if (feats == NULL) {
+        return (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+    }
+    for (uint32_t i = 0U; i < 16U; ++i) {
+        if (feats[i] < 0) {
+            return (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+    }
+
     static const int8_t w1[8][16] = {
         /* 0: escalation pair */
         {  0,  0,  0,  0, 16,  0,  0,  8,  8,  0,  0,  0,  0,  0,  0,  0 },
@@ -1430,10 +1441,14 @@ static uint8_t kira_mg_lsm_infer(const int8_t feats[16]) {
 
 /*
  * Contract: kira_mach_guard_seq_score_trap
- *   requires:   valid initialized tracker; caller_domain != 0 and within KIRA_MG_DOMAIN_ALL.
+ *   requires:   valid initialized tracker (magic == KIRA_MG_SEQ_MAGIC,
+ *               head < KIRA_MG_SEQ_WINDOW, count <= KIRA_MG_SEQ_WINDOW,
+ *               1 <= threshold <= KIRA_MG_ANOMALY_MAX_SCORE,
+ *               last_score <= KIRA_MG_ANOMALY_MAX_SCORE);
+ *               caller_domain != 0 and within KIRA_MG_DOMAIN_ALL.
  *   ensures:    extracts 16 integer features and runs 2-layer 16->8->1 .rodata 0-float INT8 LSM
- *               guard producing score in [0, 127]; returns KIRA_MG_DENY_ANOMALY if
- *               score >= threshold, else base trap verdict.
+ *               guard producing score in [0, 127]; returns KIRA_MG_DENY_ANOMALY on
+ *               corrupt tracker state or if score >= threshold, else base trap verdict.
  *   terminates: O(KIRA_MG_SEQ_WINDOW)
  *   effects:    mutates *tracker and optionally *out_score
  */
@@ -1445,7 +1460,8 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
         tracker->head >= KIRA_MG_SEQ_WINDOW ||
         tracker->count > KIRA_MG_SEQ_WINDOW ||
         tracker->threshold == 0U ||
-        tracker->threshold > KIRA_MG_ANOMALY_MAX_SCORE) {
+        tracker->threshold > KIRA_MG_ANOMALY_MAX_SCORE ||
+        tracker->last_score > KIRA_MG_ANOMALY_MAX_SCORE) {
         if (out_score != NULL) {
             *out_score = (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
         }
@@ -1473,7 +1489,9 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
     if (tracker->count < (uint8_t)KIRA_MG_SEQ_WINDOW) {
         tracker->count++;
     }
-    tracker->total_probes++;
+    if (tracker->total_probes < UINT32_MAX) {
+        tracker->total_probes++;
+    }
 
     if (base_verdict != KIRA_MG_ALLOW) {
         if (tracker->consecutive_denies < UINT32_MAX) {
@@ -2267,6 +2285,15 @@ int kira_mach_guard_selftest(void) {
                                        &score) != KIRA_MG_DENY_ANOMALY ||
         score < KIRA_MG_ANOMALY_DEFAULT_THR) {
         return -55;
+    }
+    kira_mg_seq_tracker_t bad_seq = seq;
+    uint8_t bad_score = 0U;
+    bad_seq.last_score = (uint8_t)(KIRA_MG_ANOMALY_MAX_SCORE + 1U);
+    if (kira_mach_guard_seq_score_trap(&bad_seq, KIRA_MG_TRAP_TASK_SELF,
+                                       KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       &bad_score) != KIRA_MG_DENY_ANOMALY ||
+        bad_score != (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE) {
+        return -85;
     }
 
     /* 14. 2 MiB+ MADV_HUGEPAGE policy/audit arena (verify no 4 MiB cap) */

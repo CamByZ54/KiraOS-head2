@@ -1280,7 +1280,8 @@ int kira_ios_container_open_root_dirfd(const char *container_root) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
     root_len = root_tail_len + 1u;
-    if (!ios_is_allowed_container_root(container_root, root_len)) {
+    if (root_len <= 1u || root_len >= 4096u ||
+        !ios_is_allowed_container_root(container_root, root_len)) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
 
@@ -1739,8 +1740,14 @@ int kira_ios_sandbox_arena_add_rule(kira_ios_sandbox_arena_t *arena,
     }
 
     tlen = strnlen(target, KIRA_IOS_ARENA_TARGET_MAX);
-    if (tlen >= KIRA_IOS_ARENA_TARGET_MAX) {
+    if (tlen == 0U || tlen >= KIRA_IOS_ARENA_TARGET_MAX) {
         return KIRA_IOS_SB_ERR_ARGS;
+    }
+    for (size_t i = 0U; i < tlen; i++) {
+        unsigned char c = (unsigned char)target[i];
+        if (c < 0x20U || c == 0x7FU) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
     }
 
     slot = &arena->rules[arena->rule_count];
@@ -1840,6 +1847,17 @@ int kira_ios_sandbox_arena_add_app_group(kira_ios_sandbox_arena_t *arena,
                                                    dirfd);
     if (rc != KIRA_IOS_SB_OK) {
         return rc;
+    }
+
+    /* Fail closed if group_root canonicalized to a non-App-Group container root */
+    {
+        const char *canon_root = arena->paths[arena->path_count - 1U].root;
+        if (strncmp(canon_root, "/private/var/mobile/Containers/Shared/AppGroup/", 47U) != 0 &&
+            strncmp(canon_root, "/var/kira/ios/app-groups/", 25U) != 0) {
+            arena->path_count--;
+            memset(&arena->paths[arena->path_count], 0, sizeof(arena->paths[0]));
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
     }
 
     rc = kira_ios_sandbox_arena_add_rule(arena,
@@ -3270,7 +3288,8 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
                         for (size_t i = 0U; i < arena_opt->path_count; i++) {
                             const kira_ios_arena_path_t *p = &arena_opt->paths[i];
                             size_t rlen = strnlen(p->root, sizeof(p->root));
-                            if (rlen > 0U && strncmp(target_opt, p->root, rlen) == 0 &&
+                            if (rlen > 0U && rlen < sizeof(p->root) &&
+                                strncmp(target_opt, p->root, rlen) == 0 &&
                                 target_opt[rlen] == '/' &&
                                 ios_validate_rel_subpath(target_opt + rlen + 1U, NULL) == KIRA_IOS_SB_OK) {
                                 path_ok = true;

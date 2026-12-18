@@ -412,11 +412,11 @@ kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
 void kira_mach_arena_destroy(kira_mach_arena_t *arena);
 
 /*
- * Allocate a generation-tagged port in a HugePage-backed Mach arena.
+ * Allocate a generation-tagged port in a HugePage-backed Mach arena in O(1) time.
  * requires:   arena != NULL, arena->ports != NULL, owner_pid > 0, out_port != NULL,
  *             rights_mask non-zero and within valid right bits.
  * ensures:    returns KIRA_MACH_OK and encodes (generation << 20) | (slot + 1) in *out_port.
- * terminates: O(arena->port_capacity)
+ * terminates: O(1) amortized
  * effects:    mutates *arena and *out_port.
  */
 kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
@@ -512,10 +512,10 @@ kira_mach_err_t kira_mach_port_get_refs(kira_mach_arena_t *arena,
                                         uint32_t *out_refs);
 
 /*
- * Register an OOL descriptor in the HugePage-backed arena OOL table.
+ * Register an OOL descriptor in the HugePage-backed arena OOL table in O(1) time.
  * requires:   arena != NULL, arena->ool_descs != NULL, out_slot != NULL, valid owner_port.
  * ensures:    validates address+size non-wrapping (no 4 MiB cap) and stores OOL entry.
- * terminates: O(arena->ool_capacity)
+ * terminates: O(1)
  * effects:    mutates arena->ool_descs, arena->active_ools, and *out_slot.
  */
 kira_mach_err_t kira_mach_arena_ool_register(kira_mach_arena_t *arena,
@@ -541,7 +541,7 @@ kira_mach_err_t kira_mach_arena_ool_release(kira_mach_arena_t *arena,
  * Validate a Mach message header, size alignment/bounds, and port dispositions.
  * requires:   hdr != NULL, max_msg_size >= sizeof(kira_mach_msg_header_t).
  * ensures:    verifies msgh_bits, 4-byte aligned size <= max_msg_size (no 4 MiB cap),
- *             valid remote disposition, and valid reply-port disposition.
+ *             non-dead remote/local/voucher ports, valid remote and reply-port dispositions.
  * terminates: O(1)
  * effects:    none (pure validation).
  */
@@ -666,8 +666,9 @@ kira_mach_err_t kira_mach_arena_bootstrap_check_in(kira_mach_bridge_ctx_t *ctx,
 /*
  * Look up a named bootstrap service in the HugePage-backed bridge arena with UID isolation.
  * requires:   ctx != NULL, valid service_name, out_port != NULL.
- * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0.
- * terminates: O(ctx->arena.port_capacity)
+ * ensures:    returns KIRA_MACH_OK and increments send_refs iff UID matches or owner_uid == 0,
+ *             rights/pid are valid, and port generation tag matches slot.
+ * terminates: O(1) expected via FNV-1a service hash table
  * effects:    mutates matched port's send_refs and *out_port.
  */
 kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
@@ -679,8 +680,8 @@ kira_mach_err_t kira_mach_arena_bootstrap_look_up(kira_mach_bridge_ctx_t *ctx,
  * Send and/or receive a Mach message (with optional OOL descriptors) via the HugePage IPC arena.
  * requires:   ctx != NULL, msg_buf != NULL, valid option in KIRA_MACH_MSG_OPTION_MASK.
  * ensures:    validates header/OOL descriptors/dispositions, executes send/receive atomically
- *             against bounded queue slots, and enforces rcv_size bounds.
- * terminates: O(ctx->msg_capacity + desc_count)
+ *             in O(1) queue dispatch against bounded per-port FIFO queues, and enforces rcv_size bounds.
+ * terminates: O(1 + desc_count)
  * effects:    mutates ctx->msg_slots, ctx->payload_pool, ctx->arena, and msg_buf.
  */
 kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
@@ -744,10 +745,10 @@ kira_mach_err_t kira_mach_thread_switch(kira_mach_bridge_ctx_t *ctx,
                                         uint32_t option_time_ms);
 
 /*
- * Create a Mach semaphore port with initial non-negative count.
+ * Create a Mach semaphore port with initial non-negative count in O(1) time.
  * requires:   ctx != NULL, out_sem_port != NULL, value >= 0.
  * ensures:    allocates semaphore slot and port handle on KIRA_MACH_OK.
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates ctx->sems, ctx->arena, and *out_sem_port.
  */
 kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
@@ -757,10 +758,10 @@ kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
                                            int32_t value);
 
 /*
- * Destroy a Mach semaphore owned by task and invalidate its port handle.
+ * Destroy a Mach semaphore owned by task and invalidate its port handle in O(1) time.
  * requires:   ctx != NULL.
  * ensures:    wakes any waiters, clears semaphore slot, deallocates port.
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates ctx->sems and ctx->arena.
  */
 kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
@@ -771,7 +772,7 @@ kira_mach_err_t kira_mach_semaphore_destroy(kira_mach_bridge_ctx_t *ctx,
  * Signal a Mach semaphore, incrementing count and waking one waiter.
  * requires:   ctx != NULL.
  * ensures:    atomically increments count and issues futex wake(1).
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates semaphore count and invokes futex wake.
  */
 kira_mach_err_t kira_mach_semaphore_signal(kira_mach_bridge_ctx_t *ctx,
@@ -781,7 +782,7 @@ kira_mach_err_t kira_mach_semaphore_signal(kira_mach_bridge_ctx_t *ctx,
  * Signal all waiters on a Mach semaphore.
  * requires:   ctx != NULL.
  * ensures:    wakes all waiters via futex wake(INT32_MAX).
- * terminates: O(KIRA_MACH_SEM_MAX_COUNT)
+ * terminates: O(1)
  * effects:    mutates semaphore count and invokes futex wake.
  */
 kira_mach_err_t kira_mach_semaphore_signal_all(kira_mach_bridge_ctx_t *ctx,
