@@ -278,7 +278,7 @@ static int validate_one_section64(const uint8_t *sp,
     if (size > UINT64_MAX - addr) {
         return KIRA_MACHO_ERR_SEG_BOUNDS;
     }
-    if (addr < seg->vmaddr || size > (seg->vmaddr + seg->vmsize) - addr) {
+    if (!subrange_ok(addr, size, seg->vmaddr, seg->vmsize)) {
         return KIRA_MACHO_ERR_SEG_BOUNDS;
     }
     if (align > 31U) {
@@ -286,8 +286,7 @@ static int validate_one_section64(const uint8_t *sp,
     }
     if (!is_zerofill_section(flags) && size > 0ULL) {
         if (!range_ok((uint64_t)offset, size, slice_len) ||
-            (uint64_t)offset < seg->fileoff ||
-            size > (seg->fileoff + seg->filesize) - (uint64_t)offset) {
+            !subrange_ok((uint64_t)offset, size, seg->fileoff, seg->filesize)) {
             return KIRA_MACHO_ERR_SEG_BOUNDS;
         }
     }

@@ -456,6 +456,52 @@ static int test_deterministic_fuzz_replay(void) {
     return 0;
 }
 
+
+/*
+ * Contract: test_mvm_tier_and_init_adversarial
+ *   requires: none
+ *   ensures: returns 0 iff invalid init args, forged magic, and mismatched
+ *            trap-vmm tier fail closed
+ *   terminates: bounded (constant work)
+ *   effects: stack-only
+ */
+static int test_mvm_tier_and_init_adversarial(void) {
+    kira_mvm_ctx_t ctx;
+    if (kira_mvm_init(NULL, 4096u) == KIRA_MVM_OK) {
+        return -1;
+    }
+    if (kira_mvm_init(&ctx, 0u) == KIRA_MVM_OK) {
+        return -2;
+    }
+    if (kira_mvm_init(&ctx, 4096u) != KIRA_MVM_OK) {
+        return -3;
+    }
+
+    kira_mvm_cap_req_t req;
+    kira_mvm_cap_decision_t dec;
+    memset(&req, 0, sizeof(req));
+    memset(&dec, 0, sizeof(dec));
+    ctx.magic ^= 0x1u;
+    if (kira_mvm_cap_gate(&ctx, 0u, &req, &dec) == KIRA_MVM_OK || dec.allowed != 0u) {
+        return -4;
+    }
+
+    kira_trapvmm_hw_caps_t caps = {
+        4u, 8u, 8192u, 2048u,
+        1u, 1u, 1u, 1u, 1u
+    };
+    kira_trapvmm_t vmm;
+    if (kira_trapvmm_init(&vmm, &caps) != 0) {
+        return -5;
+    }
+    vmm.tier = KIRA_TRAPVMM_TIER_NATIVE_ONLY;
+    vmm.hw_caps.has_vtx_or_svm = true;
+    if (kira_trapvmm_select_profile(&vmm, KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX) != -ENODEV) {
+        return -6;
+    }
+    return 0;
+}
+
 int main(void) {
     int rc = 0;
 
@@ -504,6 +550,12 @@ int main(void) {
     rc = test_trapvmm_adversarial();
     if (rc != 0) {
         printf("FAIL test_trapvmm_adversarial: %d\n", rc);
+        return 1;
+    }
+
+    rc = test_mvm_tier_and_init_adversarial();
+    if (rc != 0) {
+        printf("FAIL test_mvm_tier_and_init_adversarial: %d\n", rc);
         return 1;
     }
 

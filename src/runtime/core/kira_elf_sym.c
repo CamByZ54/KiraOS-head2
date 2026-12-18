@@ -167,6 +167,15 @@ static inline uint32_t kira_elfsym_gnu_hash_len(const char *name, size_t *out_le
     return h;
 }
 
+/*
+ * Compute the standard 32-bit ELF SysV DT_HASH digest and string length for name.
+ *
+ * Contract:
+ *   requires:   name != NULL and NUL-terminated; out_len == NULL || writable.
+ *   ensures:    Returns SysV hash and stores strlen(name) in *out_len when non-NULL.
+ *   terminates: Always terminates in O(strlen(name)) time.
+ *   effects:    Writes optional *out_len; no heap allocation or I/O.
+ */
 static inline uint32_t kira_elfsym_sysv_hash_len(const char *name, size_t *out_len) {
     uint32_t h = 0u;
     const unsigned char *p = (const unsigned char *)name;
@@ -371,6 +380,15 @@ void kira_elfsym_builder_free(kira_elfsym_builder_t *b) {
     b->capacity = 0u;
 }
 
+/*
+ * Duplicate NUL-terminated string s into a newly allocated heap buffer.
+ *
+ * Contract:
+ *   requires:   s != NULL and NUL-terminated.
+ *   ensures:    Returns heap copy of s on success, or NULL on allocation failure.
+ *   terminates: Always terminates in O(strlen(s)) time.
+ *   effects:    Allocates heap memory via malloc.
+ */
 static char *kira_elfsym_strdup(const char *s) {
     size_t n = strlen(s) + 1u;
     char *copy = (char *)malloc(n);
@@ -562,6 +580,15 @@ static uint8_t *kira_elfsym_alloc_zeroed_output(size_t size) {
     return (uint8_t *)calloc(1u, size);
 }
 
+/*
+ * qsort comparator ordering hashed symbols by (bucket, orig_idx).
+ *
+ * Contract:
+ *   requires:   a != NULL and b != NULL point to readable kira_elfsym_sort_item_t.
+ *   ensures:    Returns -1, 0, or 1 defining a strict weak ordering.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only comparison; no side effects.
+ */
 static int kira_elfsym_cmp_bucket(const void *a, const void *b) {
     const kira_elfsym_sort_item_t *ia = (const kira_elfsym_sort_item_t *)a;
     const kira_elfsym_sort_item_t *ib = (const kira_elfsym_sort_item_t *)b;
@@ -922,7 +949,17 @@ kira_elfsym_view_t kira_elfsym_view_from_image(const kira_elfsym_image_t *img) {
     return v;
 }
 
-/* Safe bounded C-string compare against .dynstr[st_name..dynstr_len) */
+/*
+ * Safe bounded C-string compare against .dynstr[st_name..dynstr_len).
+ *
+ * Contract:
+ *   requires:   dynstr[0..dynstr_len-1] readable; target[0..target_len] readable;
+ *               out_eq != NULL is writable.
+ *   ensures:    Verifies st_name < dynstr_len and NUL termination within bounds;
+ *               sets *out_eq and returns KIRA_ELFSYM_OK, else KIRA_ELFSYM_ERR_CORRUPT.
+ *   terminates: Always terminates in O(dynstr_len - st_name) time.
+ *   effects:    Mutates *out_eq on KIRA_ELFSYM_OK; no heap allocation or I/O.
+ */
 static int kira_elfsym_dynstr_eq(const uint8_t *dynstr, size_t dynstr_len,
                                  uint32_t st_name, const char *target,
                                  size_t target_len, bool *out_eq) {
@@ -1236,6 +1273,9 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
                        kira_elfsym_sym_t *out_sym,
                        kira_elfsym_lookup_stats_t *out_stats) {
     if (!view || !name || elfsym_view_anomaly_guard_i8(view, 0u, false) == (int8_t)127) {
+        if (out_stats) {
+            memset(out_stats, 0, sizeof(*out_stats));
+        }
         return KIRA_ELFSYM_ERR_ARGS;
     }
     if (view->gnu_hash && view->gnu_hash_len >= KIRA_ELFSYM_GNU_HEADER_SIZE) {
@@ -1249,6 +1289,9 @@ int kira_elfsym_lookup(const kira_elfsym_view_t *view,
     }
     if (view->sysv_hash) {
         return kira_elfsym_lookup_sysv(view, name, out_idx, out_sym, out_stats);
+    }
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
     }
     return KIRA_ELFSYM_ERR_ARGS;
 }

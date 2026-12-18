@@ -58,9 +58,12 @@ static size_t bounded_strlen(const char *s, size_t max_len) {
  */
 static bool is_safe_driver_tag(const char *tag) {
     if (!tag) {
-        return false;
+        return true;
     }
     size_t n = bounded_strlen(tag, KIRA_SHADER_TAG_MAX);
+    if (n >= KIRA_SHADER_TAG_MAX) {
+        return false;
+    }
     if (n == 0u) {
         return true;
     }

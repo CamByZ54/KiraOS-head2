@@ -98,7 +98,7 @@ static int hex_val(char c) {
  * Contract: url_decode_n
  *   requires:   dst != NULL, dst_size > 0; src != NULL when src_len > 0.
  *   ensures:    percent-decodes src[0..src_len-1] into dst, rejecting truncated %XX,
- *               non-hex escapes, %00 NUL smuggling, and dst overflow.
+ *               non-hex escapes, %00 NUL smuggling, ASCII control bytes, and dst overflow.
  *   terminates: O(src_len).
  *   effects:    writes dst[0..dst_size-1].
  */
@@ -112,8 +112,8 @@ static kira_intent_err_t url_decode_n(
     }
     size_t out = 0;
     for (size_t i = 0; i < src_len; i++) {
-        char ch = src[i];
-        if (ch == '%') {
+        unsigned char uch = (unsigned char)src[i];
+        if (uch == '%') {
             if (i + 2U >= src_len) {
                 return KIRA_INTENT_ERR_SYNTAX;
             }
@@ -122,20 +122,62 @@ static kira_intent_err_t url_decode_n(
             if (hi < 0 || lo < 0) {
                 return KIRA_INTENT_ERR_SYNTAX;
             }
-            unsigned char decoded = (unsigned char)((hi << 4) | lo);
-            if (decoded == '\0') {
-                return KIRA_INTENT_ERR_SYNTAX;
-            }
-            ch = (char)decoded;
+            uch = (unsigned char)((hi << 4) | lo);
             i += 2U;
+        }
+        if (uch < 0x20U || uch == 0x7FU) {
+            return KIRA_INTENT_ERR_SYNTAX;
         }
         if (out + 1U >= dst_size) {
             return KIRA_INTENT_ERR_OVERFLOW;
         }
-        dst[out++] = ch;
+        dst[out++] = (char)uch;
     }
     dst[out] = '\0';
     return KIRA_INTENT_OK;
+}
+
+static bool path_has_dotdot(const char *path) {
+    if (!path) {
+        return false;
+    }
+    size_t len = strlen(path);
+    size_t pos = 0U;
+    while (pos < len) {
+        if (path[pos] == '\\') {
+            return true;
+        }
+        while (pos < len && path[pos] == '/') {
+            ++pos;
+        }
+        size_t start = pos;
+        while (pos < len && path[pos] != '/') {
+            if (path[pos] == '\\') {
+                return true;
+            }
+            ++pos;
+        }
+        size_t seg_len = pos - start;
+        if (seg_len == 2U && path[start] == '.' && path[start + 1U] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool has_path_sep_or_dotdot(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (size_t i = 0U; s[i] != '\0'; ++i) {
+        if (s[i] == '/' || s[i] == '\\') {
+            return true;
+        }
+        if (s[i] == '.' && s[i + 1U] == '.') {
+            return true;
+        }
+    }
+    return false;
 }
 
 static kira_intent_err_t append_str(char *buf, size_t buf_size, size_t *pos, const char *s) {
@@ -302,7 +344,10 @@ bool kira_intent_has_category(const kira_intent_t *intent, const char *category)
     if (!intent || !category || category[0] == '\0') {
         return false;
     }
-    for (size_t i = 0; i < intent->category_count; i++) {
+    size_t count = (intent->category_count <= KIRA_INTENT_MAX_CATEGORIES)
+        ? intent->category_count
+        : KIRA_INTENT_MAX_CATEGORIES;
+    for (size_t i = 0; i < count; i++) {
         if (strcmp(intent->categories[i], category) == 0) {
             return true;
         }
@@ -315,6 +360,10 @@ static kira_intent_extra_t *find_or_alloc_extra(
     const char *key,
     kira_intent_err_t *out_err) {
     if (!intent || !key || key[0] == '\0') {
+        *out_err = KIRA_INTENT_ERR_INVAL;
+        return NULL;
+    }
+    if (intent->extra_count > KIRA_INTENT_MAX_EXTRAS) {
         *out_err = KIRA_INTENT_ERR_INVAL;
         return NULL;
     }
@@ -423,7 +472,10 @@ const kira_intent_extra_t *kira_intent_get_extra(
     if (!intent || !key || key[0] == '\0') {
         return NULL;
     }
-    for (size_t i = 0; i < intent->extra_count; i++) {
+    size_t count = (intent->extra_count <= KIRA_INTENT_MAX_EXTRAS)
+        ? intent->extra_count
+        : KIRA_INTENT_MAX_EXTRAS;
+    for (size_t i = 0; i < count; i++) {
         if (strcmp(intent->extras[i].key, key) == 0) {
             return &intent->extras[i];
         }
@@ -678,10 +730,16 @@ kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_inte
             if (err != KIRA_INTENT_OK) {
                 return err;
             }
+            if (has_path_sep_or_dotdot(out_intent->package_name)) {
+                return KIRA_INTENT_ERR_SYNTAX;
+            }
         } else if (key_len == 9U && memcmp(key, "component", 9U) == 0) {
             err = url_decode_n(val, val_len, out_intent->component, KIRA_INTENT_MAX_COMP_LEN);
             if (err != KIRA_INTENT_OK) {
                 return err;
+            }
+            if (path_has_dotdot(out_intent->component)) {
+                return KIRA_INTENT_ERR_SYNTAX;
             }
             /* Derive package_name from component "pkg/class" if not explicitly set */
             if (out_intent->package_name[0] == '\0') {
@@ -693,6 +751,9 @@ kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_inte
                     }
                     memcpy(out_intent->package_name, out_intent->component, plen);
                     out_intent->package_name[plen] = '\0';
+                    if (has_path_sep_or_dotdot(out_intent->package_name)) {
+                        return KIRA_INTENT_ERR_SYNTAX;
+                    }
                 }
             }
         } else if (key_len == 8U && memcmp(key, "category", 8U) == 0) {
@@ -1117,7 +1178,8 @@ kira_intent_err_t kira_intent_register_filter(
 kira_intent_err_t kira_intent_unregister_filter(
     kira_intent_registry_t *reg,
     const char *handler_name) {
-    if (!reg || !handler_name || handler_name[0] == '\0') {
+    if (!reg || !handler_name || handler_name[0] == '\0' ||
+        reg->count > KIRA_INTENT_MAX_FILTERS) {
         return KIRA_INTENT_ERR_INVAL;
     }
     for (size_t i = 0; i < reg->count; i++) {
@@ -1238,6 +1300,9 @@ static bool match_single_filter(
     if (!filter->enabled ||
         filter->action_count > KIRA_INTENT_FILTER_MAX_ACTIONS ||
         filter->category_count > KIRA_INTENT_FILTER_MAX_CATS ||
+        filter->scheme_count > KIRA_INTENT_FILTER_MAX_SCHEMES ||
+        filter->host_count > KIRA_INTENT_FILTER_MAX_HOSTS ||
+        filter->mime_type_count > KIRA_INTENT_FILTER_MAX_MIMES ||
         intent->category_count > KIRA_INTENT_MAX_CATEGORIES) {
         return false;
     }

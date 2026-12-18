@@ -1548,6 +1548,7 @@ static inline bool kira_pb_port_is_valid(const kira_pb_port_t *port) {
         port->connected != 1u ||
         port->section_base == 0ULL ||
         port->section_size < (uint64_t)KIRA_HUGEPAGE_SIZE ||
+        port->section_base > (UINT64_MAX - port->section_size) ||
         port->caller_ns >= KIRA_ABINS_MAX_NS ||
         port->target_ns >= KIRA_ABINS_MAX_NS ||
         port->reply_pending > 1u) {

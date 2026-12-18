@@ -261,6 +261,9 @@ static bool kira_zygote_str_eq(const char *line, size_t line_len, const char *li
  */
 static int kira_zygote_parse_groups_list(const char *val, size_t len,
                                          kira_zygote_spawn_req_t *req) {
+    if (req == NULL || (val == NULL && len > 0U)) {
+        return KIRA_ZYGOTE_ERR_INVAL;
+    }
     req->group_count = 0U;
     if (len == 0U) {
         return KIRA_ZYGOTE_OK;
@@ -759,13 +762,17 @@ int kira_zygote_uid_alloc(kira_zygote_uid_allocator_t *alloc, uint32_t *out_uid)
     if (alloc == NULL || out_uid == NULL) {
         return KIRA_ZYGOTE_ERR_INVAL;
     }
+    if (alloc->user_id > KIRA_ZYGOTE_MAX_USER_ID) {
+        return KIRA_ZYGOTE_ERR_RANGE;
+    }
     if (alloc->allocated_count > KIRA_ZYGOTE_MAX_APP_ID) {
         return KIRA_ZYGOTE_ERR_FULL;
     }
 
     const uint32_t total = KIRA_ZYGOTE_MAX_APP_ID + 1U;
+    const uint32_t hint = alloc->next_hint % total;
     for (uint32_t offset = 0U; offset < total; ++offset) {
-        uint32_t app_id = (alloc->next_hint + offset) % total;
+        uint32_t app_id = (hint + offset) % total;
         uint32_t word = app_id / 64U;
         uint32_t bit = app_id % 64U;
         uint64_t mask = UINT64_C(1) << bit;
@@ -843,7 +850,9 @@ int kira_zygote_uid_free(kira_zygote_uid_allocator_t *alloc, uint32_t uid) {
         return KIRA_ZYGOTE_ERR_NOT_ALLOC;
     }
     alloc->bitmap[word] &= ~mask;
-    alloc->allocated_count--;
+    if (alloc->allocated_count > 0U) {
+        alloc->allocated_count--;
+    }
     if (app_id < alloc->next_hint) {
         alloc->next_hint = app_id;
     }

@@ -732,7 +732,7 @@ int kira_mvm_selftest(void) {
 
     /* 7. > 4 MiB (6 MiB) 2 MiB MADV_HUGEPAGE guest RAM arena + MADV_DONTNEED balloon reclaim */
     const size_t guest_arena_bytes = (size_t)6U * 1024U * 1024U;
-    kira_huge_buf_t guest_arena;
+    kira_huge_buf_t guest_arena = {0};
     if (!mvm_alloc_guest_ram_2m(guest_arena_bytes, &guest_arena)) {
         return -30;
     }
@@ -1247,7 +1247,8 @@ int kira_trapvmm_select_profile(kira_trapvmm_t *vmm,
         return 0;
 
     case KIRA_TRAPVMM_PROFILE_VTX_MICRO_SANDBOX:
-        if (vmm->hw_caps.has_vtx_or_svm == 0u) {
+        if (vmm->hw_caps.has_vtx_or_svm == 0u ||
+            vmm->tier == KIRA_TRAPVMM_TIER_NATIVE_ONLY) {
             return -ENODEV;
         }
         if (vmm->tier == KIRA_TRAPVMM_TIER1_ADAPTIVE &&
@@ -1889,7 +1890,7 @@ int kira_seccomp_anomaly_selftest(void) {
 }
 
 /* =========================================================================
- * P2: Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
+ * Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
  * ========================================================================= */
 
 #define KIRA_MVM_L3_PROOF_MAGIC   0x4B4C3350u /* "KL3P" */
@@ -1917,7 +1918,7 @@ _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
 
 /*
  * Contract: kira_mvm_fnv1a64
- *   requires:   data != NULL when len > 0.
+ *   requires:   true (NULL-safe; returns seed/basis if data == NULL or len == 0).
  *   ensures:    returns deterministic 64-bit FNV-1a digest over [data, data + len)
  *               seeded from seed (or FNV offset basis when seed == 0).
  *   terminates: always, in len iterations.
@@ -1926,6 +1927,9 @@ _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
 static uint64_t kira_mvm_fnv1a64(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    if (p == NULL || len == 0u) {
+        return h;
+    }
     for (size_t i = 0u; i < len; i++) {
         h ^= (uint64_t)p[i];
         h *= 0x100000001b3ULL;

@@ -1510,7 +1510,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
             return KIRA_VKPIPE_ERR_NO_MEM;
         }
         size_t keys_bytes = seen_cap * KIRA_SHA256_DIGEST_SIZE;
-        if (!kira_huge_alloc(keys_bytes + seen_cap, true, &seen_arena)) {
+        if (!kira_huge_alloc(keys_bytes + seen_cap, true, &seen_arena) ||
+            !kira_huge_truss_buf_valid(&seen_arena, keys_bytes + seen_cap)) {
+            kira_huge_free(&seen_arena);
             return KIRA_VKPIPE_ERR_NO_MEM;
         }
         seen_keys = (uint8_t *)seen_arena.ptr;
@@ -2268,7 +2270,9 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
         }
         size_t keys_bytes = seen_cap * sizeof(uint64_t);
         size_t total_arena_bytes = keys_bytes + seen_cap * sizeof(uint8_t);
-        if (!kira_huge_alloc(total_arena_bytes, true, &seen_arena)) {
+        if (!kira_huge_alloc(total_arena_bytes, true, &seen_arena) ||
+            !kira_huge_truss_buf_valid(&seen_arena, total_arena_bytes)) {
+            kira_huge_free(&seen_arena);
             return KIRA_VKPIPE_ERR_NO_MEM;
         }
         seen_keys = (uint64_t *)seen_arena.ptr;

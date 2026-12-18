@@ -609,7 +609,9 @@ static bool find_binary_in_search_path(const char *search_path,
             char candidate[KIRA_GAMING_PATH_MAX];
             memcpy(dir, p, dlen);
             dir[dlen] = '\0';
-            if (path_join(candidate, sizeof(candidate), dir, bin_name) &&
+            if (!path_has_dotdot_segment(dir) &&
+                !has_ascii_control_char(dir) &&
+                path_join(candidate, sizeof(candidate), dir, bin_name) &&
                 is_executable_file(candidate) &&
                 str_copy(out_path, out_cap, candidate)) {
                 return true;
@@ -792,7 +794,7 @@ const char *kira_game_runner_name(kira_game_runner_t runner) {
 /*
  * Contract: kira_gaming_scan_gpus
  *   requires:   out_gpus != NULL and max_gpus > 0.
- *   ensures:    scans PCI sysfs display devices, bounds reads, and sorts deterministically by BDF.
+ *   ensures:    rejects '..' traversal and control bytes in pci_sysfs_dir, scans PCI sysfs display devices, bounds reads, and sorts deterministically by BDF.
  *   terminates: bounded by directory entries and max_gpus.
  *   effects:    reads sysfs files and writes out_gpus[0..count).
  */
@@ -805,6 +807,9 @@ size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
     const char *root = (pci_sysfs_dir && pci_sysfs_dir[0] != '\0')
                            ? pci_sysfs_dir
                            : KIRA_DEFAULT_PCI_SYSFS_DIR;
+    if (path_has_dotdot_segment(root) || has_ascii_control_char(root)) {
+        return 0;
+    }
 
     DIR *dir = opendir(root);
     if (!dir) {
@@ -876,7 +881,7 @@ size_t kira_gaming_scan_gpus(const char *pci_sysfs_dir,
 /*
  * Contract: kira_gaming_scan_vulkan_icds
  *   requires:   out_icds != NULL and max_icds > 0.
- *   ensures:    reads regular .json ICD files via openat(O_NOFOLLOW), rejects control bytes,
+ *   ensures:    rejects '..' traversal and control bytes in vulkan_icd_dir and library_path, reads regular .json ICD files via openat(O_NOFOLLOW),
  *               and sorts deterministically by filename.
  *   terminates: bounded by directory entries and max_icds.
  *   effects:    reads ICD JSON files and writes out_icds[0..count).
@@ -890,6 +895,9 @@ size_t kira_gaming_scan_vulkan_icds(const char *vulkan_icd_dir,
     const char *root = (vulkan_icd_dir && vulkan_icd_dir[0] != '\0')
                            ? vulkan_icd_dir
                            : KIRA_DEFAULT_VULKAN_ICD_DIR;
+    if (path_has_dotdot_segment(root) || has_ascii_control_char(root)) {
+        return 0;
+    }
 
     DIR *dir = opendir(root);
     if (!dir) {
@@ -923,7 +931,8 @@ size_t kira_gaming_scan_vulkan_icds(const char *vulkan_icd_dir,
         char lib_path[KIRA_GAMING_PATH_MAX];
         lib_path[0] = '\0';
         if (!json_extract_string(json_buf, "library_path", lib_path, sizeof(lib_path)) ||
-            lib_path[0] == '\0' || has_ascii_control_char(lib_path)) {
+            lib_path[0] == '\0' || has_ascii_control_char(lib_path) ||
+            path_has_dotdot_segment(lib_path)) {
             continue;
         }
 

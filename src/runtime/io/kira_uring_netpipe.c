@@ -1579,8 +1579,9 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
 /*
  * Contract: kira_l3_csq_arena_acquire
  *   requires:   arena != NULL and initialized.
- *   ensures:    transitions matching QUEUED slot to DISPATCHED; rejects stale
- *               generation/arena_gen tokens with KIRA_UNP_ERR_STALE.
+ *   ensures:    transitions matching QUEUED slot to DISPATCHED; rejects teardown
+ *               with KIRA_UNP_ERR_REMOVING and stale generation/arena_gen tokens
+ *               with KIRA_UNP_ERR_STALE.
  *   terminates: always (O(1)).
  *   effects:    mutates slot->state_gen on success.
  */
@@ -1595,6 +1596,9 @@ static int kira_l3_csq_arena_acquire(kira_l3_csq_arena_t *arena,
     }
     uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
                               KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    if (atomic_load_explicit(&arena->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
     uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
                                    KIRA_L3_CSQ_ARENA_GEN_MASK);
     if (tok_sgen == 0u) {
@@ -2109,15 +2113,19 @@ _Static_assert(sizeof(kira_l3_proof_rec_t) == 48u,
 
 /*
  * Contract: kira_unp_fnv1a64_bytes
- *   requires:   data != NULL when len > 0.
+ *   requires:   data is NULL (only when len == 0) or points to len readable bytes.
  *   ensures:    returns deterministic 64-bit FNV-1a digest over [data, data + len)
- *               seeded from seed (or FNV offset basis when seed == 0).
+ *               seeded from seed (or FNV offset basis when seed == 0); returns
+ *               initialized seed without dereferencing when data == NULL.
  *   terminates: always, in len iterations.
  *   effects:    none (pure read-only hash).
  */
 static uint64_t kira_unp_fnv1a64_bytes(uint64_t seed, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    if (p == NULL) {
+        return h;
+    }
     for (size_t i = 0u; i < len; i++) {
         h ^= (uint64_t)p[i];
         h *= 0x100000001b3ULL;

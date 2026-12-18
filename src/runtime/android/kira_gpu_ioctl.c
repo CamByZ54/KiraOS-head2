@@ -228,8 +228,11 @@ kira_gpu_verdict_t kira_gpu_ioctl_check(kira_gpu_filter_t *f,
     bool type_ok = false;
     if (f->policy.node_type == KIRA_GPU_NODE_KGSL) {
         type_ok = (d.type == KIRA_GPU_IOC_TYPE_KGSL);
-    } else {
+    } else if (f->policy.node_type == KIRA_GPU_NODE_DRM_RENDER ||
+               f->policy.node_type == KIRA_GPU_NODE_VIRTIO_GPU) {
         type_ok = (d.type == KIRA_GPU_IOC_TYPE_DRM);
+    } else {
+        return record_deny(f, KIRA_GPU_DENY_ARG, &f->denied_malformed);
     }
     if (!type_ok) {
         return record_deny(f, KIRA_GPU_DENY_UNKNOWN_VENDOR, &f->denied_vendor);

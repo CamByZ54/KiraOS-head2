@@ -3238,7 +3238,9 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
     kira_huge_buf_t sched_buf = { 0 };
 
     if (!kira_huge_alloc(sizeof(kira_vksync_sem_pool_t), true, &pool_buf) ||
-        !kira_huge_alloc(sizeof(kira_vksync_schedule_t), true, &sched_buf)) {
+        !kira_huge_truss_buf_valid(&pool_buf, sizeof(kira_vksync_sem_pool_t)) ||
+        !kira_huge_alloc(sizeof(kira_vksync_schedule_t), true, &sched_buf) ||
+        !kira_huge_truss_buf_valid(&sched_buf, sizeof(kira_vksync_schedule_t))) {
         kira_huge_free(&pool_buf);
         kira_huge_free(&sched_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;

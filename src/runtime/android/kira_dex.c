@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -428,6 +429,7 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
 #endif
 
     kira_huge_buf_t huge_buf;
+    memset(&huge_buf, 0, sizeof(huge_buf));
     if (!kira_huge_alloc(len, false, &huge_buf) ||
         !kira_huge_truss_buf_valid(&huge_buf, len)) {
         kira_huge_free(&huge_buf);

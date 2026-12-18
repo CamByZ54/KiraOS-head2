@@ -147,7 +147,7 @@ int kira_reloc_apply_table(uint8_t *image,
  *
  * Contract:
  *   requires:   image/rela_bytes NULL-checked; rela_bytes[0..rela_size-1] readable.
- *   ensures:    Rejects non-multiple rela_size with ERR_TRUNCATED; decodes and applies entries.
+ *   ensures:    Rejects non-multiple rela_size with ERR_ALIGN; decodes and applies entries.
  *   terminates: Always terminates in O(rela_size / 24) time.
  *   effects:    Mutates image and optional *out_stats; invokes sym_fn per symbol reloc.
  */

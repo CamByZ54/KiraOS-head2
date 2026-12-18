@@ -789,7 +789,9 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
 
     size_t read_cap = file_len + 1U;
     kira_huge_buf_t huge_buf;
+    memset(&huge_buf, 0, sizeof(huge_buf));
     if (!kira_huge_alloc(read_cap, false, &huge_buf) || huge_buf.ptr == NULL) {
+        kira_huge_free(&huge_buf);
         (void)close(fd);
         return KIRA_ART_ERR_IO;
     }

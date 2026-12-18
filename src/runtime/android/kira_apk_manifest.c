@@ -517,7 +517,9 @@ static int kira_axml_handle_start_element(const uint8_t *chunk,
         }
     }
 
-    manifest->element_count++;
+    if (manifest->element_count < UINT32_MAX) {
+        manifest->element_count++;
+    }
 
     const char *elem_name = kira_axml_string_pool_get(pool, elem_name_idx);
     if (!elem_name) {
@@ -593,7 +595,9 @@ static int kira_axml_handle_start_element(const uint8_t *chunk,
                 res_id == KIRA_AXML_ATTR_ID_NAME) {
                 const char *s = kira_axml_attr_string(pool, raw_value, val_type, val_data);
                 if (s && s[0] != '\0') {
-                    manifest->total_permissions_seen++;
+                    if (manifest->total_permissions_seen < UINT32_MAX) {
+                        manifest->total_permissions_seen++;
+                    }
                     if (manifest->permission_count < KIRA_AXML_MAX_PERMISSIONS) {
                         kira_axml_copy_str(manifest->permissions[manifest->permission_count],
                                            KIRA_AXML_PERM_MAX, s);
@@ -983,6 +987,20 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
     if (!spec || !out_len) {
         return KIRA_AXML_ERR_ARGS;
     }
+    if (memchr(spec->package_name, '\0', sizeof(spec->package_name)) == NULL ||
+        memchr(spec->version_name, '\0', sizeof(spec->version_name)) == NULL) {
+        return KIRA_AXML_ERR_ARGS;
+    }
+
+    uint32_t perm_n = spec->permission_count;
+    if (perm_n > KIRA_AXML_MAX_PERMISSIONS) {
+        perm_n = KIRA_AXML_MAX_PERMISSIONS;
+    }
+    for (uint32_t i = 0U; i < perm_n; ++i) {
+        if (memchr(spec->permissions[i], '\0', KIRA_AXML_PERM_MAX) == NULL) {
+            return KIRA_AXML_ERR_ARGS;
+        }
+    }
 
     kira_axml_strtab_t st;
     memset(&st, 0, sizeof(st));
@@ -1004,19 +1022,24 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
     int32_t idx_pkg_val = -1;
     if (spec->package_name[0] != '\0') {
         idx_pkg_val = kira_axml_strtab_add(&st, spec->package_name);
+        if (idx_pkg_val < 0) {
+            return KIRA_AXML_ERR_BOUNDS;
+        }
     }
     int32_t idx_ver_name_val = -1;
     if (spec->version_name[0] != '\0') {
         idx_ver_name_val = kira_axml_strtab_add(&st, spec->version_name);
+        if (idx_ver_name_val < 0) {
+            return KIRA_AXML_ERR_BOUNDS;
+        }
     }
 
-    uint32_t perm_n = spec->permission_count;
-    if (perm_n > KIRA_AXML_MAX_PERMISSIONS) {
-        perm_n = KIRA_AXML_MAX_PERMISSIONS;
-    }
     int32_t perm_idx[KIRA_AXML_MAX_PERMISSIONS];
     for (uint32_t i = 0U; i < perm_n; ++i) {
         perm_idx[i] = kira_axml_strtab_add(&st, spec->permissions[i]);
+        if (perm_idx[i] < 0) {
+            return KIRA_AXML_ERR_BOUNDS;
+        }
     }
 
     /* Encode StringPool data section */
@@ -1025,6 +1048,10 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
     for (uint32_t i = 0U; i < st.count; ++i) {
         const char *s = st.items[i];
         size_t slen = strlen(s);
+        if (str_data.len > UINT32_MAX) {
+            free(str_data.data);
+            return KIRA_AXML_ERR_BOUNDS;
+        }
         str_offsets[i] = (uint32_t)str_data.len;
 
         if (use_utf8_pool) {

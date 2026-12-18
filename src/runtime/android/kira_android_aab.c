@@ -121,6 +121,9 @@ static bool kira_aab_normalize_locale(const char *in, char *out, size_t out_size
 }
 
 static void kira_aab_locale_primary(const char *norm_locale, char *lang_out, size_t out_size) {
+    if (norm_locale == NULL || lang_out == NULL || out_size == 0U) {
+        return;
+    }
     size_t i = 0U;
     while (norm_locale[i] != '\0' && norm_locale[i] != '-' && i + 1U < out_size) {
         lang_out[i] = norm_locale[i];
@@ -187,6 +190,13 @@ bool kira_aab_path_is_safe(const char *path) {
             case '\'':
             case '"':
             case '\\':
+            case '!':
+            case '*':
+            case '?':
+            case '[':
+            case ']':
+            case '{':
+            case '}':
             case ' ':
             case '\n':
             case '\r':
@@ -693,6 +703,8 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
     if (device == NULL || catalog == NULL || out == NULL) {
         return KIRA_AAB_ERR_ARGS;
     }
+    memset(out, 0, sizeof(*out));
+
     if (device->sdk_version == 0U || device->screen_dpi == 0U) {
         return KIRA_AAB_ERR_ARGS;
     }
@@ -701,8 +713,6 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
         device->locale_count > KIRA_AAB_MAX_LOCALES) {
         return KIRA_AAB_ERR_CAPACITY;
     }
-
-    memset(out, 0, sizeof(*out));
 
     /* 1. SDK version compatibility checks */
     if (catalog->min_sdk > device->sdk_version) {
@@ -720,6 +730,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
         if (catalog->splits[i].kind == KIRA_AAB_SPLIT_BASE) {
             int rc = kira_aab_append_selected(out, catalog, picked_indices, i);
             if (rc != KIRA_AAB_OK) {
+                memset(out, 0, sizeof(*out));
                 return rc;
             }
             found_base = true;
@@ -727,6 +738,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
         }
     }
     if (!found_base) {
+        memset(out, 0, sizeof(*out));
         return KIRA_AAB_ERR_NO_BASE;
     }
 
@@ -753,6 +765,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
                         catalog->splits[s].abi == device->abis[d].abi) {
                         int rc = kira_aab_append_selected(out, catalog, picked_indices, s);
                         if (rc != KIRA_AAB_OK) {
+                            memset(out, 0, sizeof(*out));
                             return rc;
                         }
                         out->selected_abi = device->abis[d].abi;
@@ -764,6 +777,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
             }
         }
         if (!matched_abi) {
+            memset(out, 0, sizeof(*out));
             return KIRA_AAB_ERR_NO_ABI;
         }
     }
@@ -798,6 +812,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
     if (found_dpi) {
         int rc = kira_aab_append_selected(out, catalog, picked_indices, best_dpi_idx);
         if (rc != KIRA_AAB_OK) {
+            memset(out, 0, sizeof(*out));
             return rc;
         }
         out->selected_dpi_bucket = catalog->splits[best_dpi_idx].dpi_bucket;
@@ -846,6 +861,7 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
             if (!kira_aab_selection_contains_idx(picked_indices, out->count, chosen)) {
                 int rc = kira_aab_append_selected(out, catalog, picked_indices, chosen);
                 if (rc != KIRA_AAB_OK) {
+                    memset(out, 0, sizeof(*out));
                     return rc;
                 }
                 out->matched_locale_count++;
@@ -868,7 +884,11 @@ int kira_aab_format_waydroid_install_cmd(const kira_aab_selection_t *sel,
                                          const char                 *dir_prefix,
                                          char                       *buf,
                                          size_t                      buf_size) {
-    if (sel == NULL || buf == NULL || buf_size == 0U || sel->count == 0U) {
+    if (buf == NULL || buf_size == 0U) {
+        return KIRA_AAB_ERR_ARGS;
+    }
+    buf[0] = '\0';
+    if (sel == NULL || sel->count == 0U) {
         return KIRA_AAB_ERR_ARGS;
     }
     if (sel->count > KIRA_AAB_MAX_SPLITS) {

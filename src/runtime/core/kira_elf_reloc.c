@@ -384,6 +384,22 @@ static inline int kira_reloc_eval_one(uint8_t *image,
 }
 
 /*
+ * Decode a little-endian 24-byte Elf64_Rela entry without bounds checks.
+ *
+ * Contract:
+ *   requires:   buf[0..KIRA_RELOC_ENTRY_SIZE-1] readable; out != NULL is writable.
+ *   ensures:    Populates *out from little-endian 24-byte Elf64_Rela encoding.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Writes *out only; no heap allocation or I/O.
+ */
+static inline void kira_reloc_decode_unchecked(const uint8_t *buf, kira_reloc_rela_t *out) {
+    out->r_offset = kira_reloc_rd64_le(buf);
+    out->r_info   = kira_reloc_rd64_le(buf + 8);
+    uint64_t raw_addend = kira_reloc_rd64_le(buf + 16);
+    memcpy(&out->r_addend, &raw_addend, sizeof(out->r_addend));
+}
+
+/*
  * Decode a little-endian 24-byte Elf64_Rela entry from buf.
  *
  * Contract:
@@ -393,13 +409,6 @@ static inline int kira_reloc_eval_one(uint8_t *image,
  *   terminates: Always terminates in O(1) time.
  *   effects:    Writes *out on success; no heap allocation or I/O.
  */
-static inline void kira_reloc_decode_unchecked(const uint8_t *buf, kira_reloc_rela_t *out) {
-    out->r_offset = kira_reloc_rd64_le(buf);
-    out->r_info   = kira_reloc_rd64_le(buf + 8);
-    uint64_t raw_addend = kira_reloc_rd64_le(buf + 16);
-    memcpy(&out->r_addend, &raw_addend, sizeof(out->r_addend));
-}
-
 int kira_reloc_decode_entry(const uint8_t *buf, size_t len, kira_reloc_rela_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_RELOC_ERR_ARGS;

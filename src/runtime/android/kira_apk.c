@@ -733,7 +733,11 @@ bool kira_apk_needs_houdini(const kira_apk_info_t *info) {
  *   effects:    writes out_buf[0..out_cap-1].
  */
 int kira_apk_abi_summary(const kira_apk_info_t *info, char *out_buf, size_t out_cap) {
-    if (!info || !out_buf || out_cap == 0) {
+    if (!out_buf || out_cap == 0) {
+        return KIRA_APK_ERR_ARGS;
+    }
+    out_buf[0] = '\0';
+    if (!info) {
         return KIRA_APK_ERR_ARGS;
     }
 
@@ -776,7 +780,11 @@ int kira_apk_abi_summary(const kira_apk_info_t *info, char *out_buf, size_t out_
  *   effects:    writes out_buf[0..out_cap-1].
  */
 int kira_waydroid_install_cmd(const char *apk_path, char *out_buf, size_t out_cap) {
-    if (!apk_path || apk_path[0] == '\0' || !out_buf || out_cap == 0) {
+    if (!out_buf || out_cap == 0) {
+        return KIRA_APK_ERR_ARGS;
+    }
+    out_buf[0] = '\0';
+    if (!apk_path || apk_path[0] == '\0') {
         return KIRA_APK_ERR_ARGS;
     }
 
