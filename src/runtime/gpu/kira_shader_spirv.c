@@ -1008,70 +1008,58 @@ kira_spv_status_t kira_spv_parse_bytes(const uint8_t *bytes,
 }
 
 /* =========================================================================
- * Persistent 2 MiB HugePage Ring Reuse & Deterministic SHA-256 Proof Digest
+ * Caller-Owned 2 MiB HugePage Streaming Ring & Deterministic SHA-256 Proof
  * ========================================================================= */
-
-static kira_huge_buf_t g_spv_persistent_ring = { 0 };
-static int             g_spv_ring_busy       = 0;
 
 /*
  * Contract: kira_spv_ring_acquire
- *   requires:   out_ring != NULL && out_is_persistent != NULL.
- *   ensures:    on true, *out_ring holds a valid >= 2 MiB buffer satisfying
- *               kira_huge_truss_buf_valid(..., KIRA_HUGEPAGE_SIZE); reuses
- *               the persistent mmap'd 2 MiB ring when uncontended to eliminate
- *               per-shader mmap/munmap churn, or allocates a local fallback.
+ *   requires:   out_ring != NULL && out_ptr != NULL && out_cap != NULL.
+ *   ensures:    allocates a caller-owned 2 MiB MADV_HUGEPAGE staging arena via
+ *               kira_huge_alloc(KIRA_HUGEPAGE_SIZE, ...) when available, or
+ *               falls back to caller-provided stack_fallback[0..stack_cap) with
+ *               zero heap/BSS state; returns false only if both fail.
  *   terminates: O(1).
- *   effects:    may acquire g_spv_ring_busy and allocate 2 MiB ring buffer.
+ *   effects:    initializes *out_ring, *out_ptr, *out_cap; zero static/BSS state.
  */
-static bool kira_spv_ring_acquire(kira_huge_buf_t *out_ring, bool *out_is_persistent) {
-    if (out_ring == NULL || out_is_persistent == NULL) {
+static bool kira_spv_ring_acquire(kira_huge_buf_t *out_ring,
+                                  uint8_t *stack_fallback,
+                                  size_t stack_cap,
+                                  uint8_t **out_ptr,
+                                  size_t *out_cap) {
+    if (out_ring == NULL || out_ptr == NULL || out_cap == NULL) {
         return false;
     }
     memset(out_ring, 0, sizeof(*out_ring));
-    *out_is_persistent = false;
+    *out_ptr = NULL;
+    *out_cap = 0u;
 
-    if (__atomic_exchange_n(&g_spv_ring_busy, 1, __ATOMIC_ACQUIRE) == 0) {
-        if (g_spv_persistent_ring.ptr == NULL) {
-            if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, &g_spv_persistent_ring) ||
-                !kira_huge_truss_buf_valid(&g_spv_persistent_ring, KIRA_HUGEPAGE_SIZE)) {
-                kira_huge_free(&g_spv_persistent_ring);
-                __atomic_store_n(&g_spv_ring_busy, 0, __ATOMIC_RELEASE);
-                return false;
-            }
-        }
-        *out_ring = g_spv_persistent_ring;
-        *out_is_persistent = true;
+    if (kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, out_ring) &&
+        kira_huge_truss_buf_valid(out_ring, KIRA_HUGEPAGE_SIZE)) {
+        *out_ptr = (uint8_t *)out_ring->ptr;
+        *out_cap = (out_ring->mapped_len > 0u) ? out_ring->mapped_len
+                                               : KIRA_HUGEPAGE_SIZE;
         return true;
     }
+    kira_huge_free(out_ring);
 
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, false, out_ring) ||
-        !kira_huge_truss_buf_valid(out_ring, KIRA_HUGEPAGE_SIZE)) {
-        kira_huge_free(out_ring);
-        return false;
+    if (stack_fallback != NULL && stack_cap >= KIRA_SPV_HEADER_BYTES) {
+        *out_ptr = stack_fallback;
+        *out_cap = stack_cap;
+        return true;
     }
-    return true;
+    return false;
 }
 
 /*
  * Contract: kira_spv_ring_release
  *   requires:   ring != NULL.
- *   ensures:    if is_persistent and ring is mmap-backed (mapped_len > 0), retains
- *               the 2 MiB ring in g_spv_persistent_ring for subsequent shaders
- *               and releases g_spv_ring_busy; otherwise frees ring.
+ *   ensures:    releases any 2 MiB MADV_HUGEPAGE/heap allocation in *ring;
+ *               no-op when *ring is zeroed (stack-fallback path).
  *   terminates: O(1).
- *   effects:    may release g_spv_ring_busy or free/unmap *ring.
+ *   effects:    frees/unmaps *ring and zeroes *ring; zero static/BSS state.
  */
-static void kira_spv_ring_release(kira_huge_buf_t *ring, bool is_persistent) {
+static void kira_spv_ring_release(kira_huge_buf_t *ring) {
     if (ring == NULL) {
-        return;
-    }
-    if (is_persistent) {
-        if (g_spv_persistent_ring.mapped_len == 0u) {
-            kira_huge_free(&g_spv_persistent_ring);
-        }
-        memset(ring, 0, sizeof(*ring));
-        __atomic_store_n(&g_spv_ring_busy, 0, __ATOMIC_RELEASE);
         return;
     }
     kira_huge_free(ring);
@@ -1412,7 +1400,7 @@ static kira_spv_status_t kira_spv_compute_proof(const kira_spv_module_t *mod,
 
 /*
  * Contract: spv_fd_fill_until
- *   requires:   fd >= 0, ring != NULL, ring_cap == KIRA_HUGEPAGE_SIZE,
+ *   requires:   fd >= 0, ring != NULL, ring_cap >= KIRA_SPV_HEADER_BYTES,
  *               buf_pos != NULL, buf_len != NULL, out_eof != NULL,
  *               *buf_pos <= *buf_len <= ring_cap.
  *   ensures:    returns KIRA_SPV_ERR_OVERFLOW if needed_bytes > ring_cap;
@@ -1462,11 +1450,12 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
 /*
  * Contract: kira_spv_parse_fd
  *   requires:   fd >= 0, out != NULL.
- *   ensures:    streams SPIR-V binary from fd using a persistent (reused) 2 MiB
- *               MADV_HUGEPAGE staging ring when uncontended (or local fallback),
+ *   ensures:    streams SPIR-V binary from fd using a caller-owned 2 MiB
+ *               MADV_HUGEPAGE staging arena (or stack-bounded fallback),
  *               validating header and all instructions without loading whole file into RAM.
  *   terminates: strictly advancing stream reads until EOF or error.
- *   effects:    reads fd, acquires/releases 2 MiB HugePage ring, writes *out.
+ *   effects:    reads fd, acquires/releases caller-owned 2 MiB HugePage ring,
+ *               writes *out; zero static/BSS state.
  */
 kira_spv_status_t kira_spv_parse_fd(int fd,
                                     kira_spv_visitor_fn visitor,
@@ -1478,12 +1467,13 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     memset(out, 0, sizeof(*out));
 
     kira_huge_buf_t ring_arena = { 0 };
-    bool is_persistent = false;
-    if (!kira_spv_ring_acquire(&ring_arena, &is_persistent)) {
+    uint8_t stack_fallback[4096];
+    uint8_t *ring = NULL;
+    size_t ring_cap = 0u;
+    if (!kira_spv_ring_acquire(&ring_arena, stack_fallback,
+                               sizeof(stack_fallback), &ring, &ring_cap)) {
         return KIRA_SPV_ERR_IO;
     }
-    uint8_t *ring = (uint8_t *)ring_arena.ptr;
-    const size_t ring_cap = KIRA_HUGEPAGE_SIZE;
     size_t buf_pos = 0u;
     size_t buf_len = 0u;
     bool eof = false;
@@ -1491,12 +1481,12 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     kira_spv_status_t st = spv_fd_fill_until(
         fd, ring, ring_cap, &buf_pos, &buf_len, KIRA_SPV_HEADER_BYTES, &eof);
     if (st != KIRA_SPV_OK) {
-        kira_spv_ring_release(&ring_arena, is_persistent);
+        kira_spv_ring_release(&ring_arena);
         memset(out, 0, sizeof(*out));
         return st;
     }
     if (buf_len < KIRA_SPV_HEADER_BYTES) {
-        kira_spv_ring_release(&ring_arena, is_persistent);
+        kira_spv_ring_release(&ring_arena);
         memset(out, 0, sizeof(*out));
         return KIRA_SPV_ERR_TOO_SMALL;
     }
@@ -1509,7 +1499,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     } else if (magic_be == KIRA_SPV_MAGIC) {
         is_be = true;
     } else {
-        kira_spv_ring_release(&ring_arena, is_persistent);
+        kira_spv_ring_release(&ring_arena);
         memset(out, 0, sizeof(*out));
         return KIRA_SPV_ERR_BAD_MAGIC;
     }
@@ -1522,7 +1512,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     };
     st = kira_spv_validate_header_words(&hdr_reader, is_be, out);
     if (st != KIRA_SPV_OK) {
-        kira_spv_ring_release(&ring_arena, is_persistent);
+        kira_spv_ring_release(&ring_arena);
         memset(out, 0, sizeof(*out));
         return st;
     }
@@ -1605,7 +1595,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
         st = KIRA_SPV_ERR_TRUNCATED;
     }
 
-    kira_spv_ring_release(&ring_arena, is_persistent);
+    kira_spv_ring_release(&ring_arena);
     if (st != KIRA_SPV_OK) {
         memset(out, 0, sizeof(*out));
         return st;
@@ -2102,7 +2092,7 @@ static kira_spv_status_t spv_test_visitor_cb(const kira_spv_visit_info_t *info,
 /*
  * Contract: kira_shader_spirv_layer3_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff struct size, full uint32_t bound (no 4 MiB cap),
+ *   ensures:    returns 0 iff struct size, full uint32_t ID bound,
  *               OpExtension/OpMemoryModel/OpExecutionModeId/OpSpecConstant,
  *               >256 decoration overflow telemetry, name/status helpers, and
  *               2 MiB HugePage fd-streaming pass; negative code on failure.
@@ -2119,7 +2109,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         return -1;
     }
 
-    /* 1. Verify full uint32_t bound (no 4 MiB cap) */
+    /* 1. Verify full uint32_t ID bound */
     uint32_t big_bound[5] = {
         KIRA_SPV_MAGIC, 0x00010600u, 0u, 0x80000001u, 0u
     };

@@ -6,7 +6,7 @@
  *   - 32 power-of-two segregated free buckets + uint32_t occupancy bitmap
  *   - <= 64 KiB integer buddy/slab fast path (orders 0..16)
  *   - O(1) intrusive open-chained hash table keyed by `alloc_id`
- *   - Chained multi-2 MiB MADV_HUGEPAGE metadata arenas (no 4 MiB cap)
+ *   - Chained multi-2 MiB MADV_HUGEPAGE metadata arenas
  *   - Strict power-of-two alignment (including 2 MiB HugePage alignment) and
  *     Vulkan `bufferImageGranularity` page-boundary isolation
  *   - Immediate bidirectional free-block coalescing
@@ -281,7 +281,7 @@ static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
     if (arena == NULL) {
         return NULL;
     }
-    if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena->buf) ||
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
         !kira_huge_truss_buf_valid(&arena->buf, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena->buf);
         free(arena);
@@ -550,10 +550,14 @@ static void kira_vkmem_hash_grow(kira_vkmem_pool_t *pool) {
     if (new_cap > (SIZE_MAX / sizeof(kira_vkmem_block_t *))) {
         return;
     }
+    size_t new_bytes = new_cap * sizeof(kira_vkmem_block_t *);
     kira_vkmem_block_t **new_table =
         (kira_vkmem_block_t **)calloc(new_cap, sizeof(kira_vkmem_block_t *));
     if (new_table == NULL) {
         return; /* Non-fatal: keep existing table with higher load factor */
+    }
+    if (new_bytes >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_advise_region(new_table, new_bytes);
     }
     for (size_t i = 0u; i < pool->hash_cap; ++i) {
         kira_vkmem_block_t *curr = pool->hash_buckets[i];
@@ -1221,7 +1225,8 @@ kira_vkmem_status_t kira_vkmem_free(
         !target->in_use || target->in_bucket || target->size == 0u ||
         target->size > pool->used_bytes ||
         target->size > UINT64_MAX - pool->free_bytes ||
-        pool->alloc_count == 0u) {
+        pool->alloc_count == 0u ||
+        pool->free_block_count == UINT64_MAX) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
     uint64_t merged_size = target->size;
@@ -1685,7 +1690,7 @@ static kira_vkmem_status_t kira_vkmem_selftest_replay_pass(
                 sz = UINT64_C(65536);
                 align = 4096u;
             } else if (kind == 2u) {
-                sz = UINT64_C(5) * 1024u * 1024u; /* > 4 MiB suballocation */
+                sz = UINT64_C(5) * 1024u * 1024u; /* 5 MiB multi-hugepage suballocation */
                 align = KIRA_VKMEM_HUGEPAGE_ALIGN; /* 2 MiB HugePage alignment */
             } else {
                 sz = UINT64_C(2) * 1024u * 1024u + 512u;
@@ -1727,7 +1732,7 @@ static kira_vkmem_status_t kira_vkmem_selftest_replay_pass(
  * Contract: kira_vkmem_selftest
  *   requires:   none.
  *   ensures:    returns KIRA_VKMEM_OK iff 2 MiB HugePage arena & alignment,
- *               > 4 MiB suballocations, overflow/error guards, bufferImageGranularity
+ *               multi-MiB suballocations, overflow/error guards, bufferImageGranularity
  *               isolation, <= 64 KiB buddy fast path, coalescing, 0-float
  *               Q16.16/bps telemetry, and deterministic replay checks all pass.
  *   terminates: always (fixed deterministic test sequence).
@@ -1736,7 +1741,7 @@ static kira_vkmem_status_t kira_vkmem_selftest_replay_pass(
 kira_vkmem_status_t kira_vkmem_selftest(void) {
     kira_vkmem_pool_t pool;
     kira_vkmem_pool_config_t cfg = {
-        .total_size = UINT64_C(128) * 1024u * 1024u, /* 128 MiB (no 4 MiB cap) */
+        .total_size = UINT64_C(128) * 1024u * 1024u, /* 128 MiB */
         .buffer_image_granularity = 4096u,
         .heap_flags = KIRA_VKMEM_HEAP_DEVICE_LOCAL | KIRA_VKMEM_HEAP_HOST_VISIBLE
     };
@@ -1745,7 +1750,7 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         return st;
     }
 
-    /* 1. Verify 2 MiB HugePage metadata arena and > 4 MiB + 2 MiB-aligned suballocations */
+    /* 1. Verify 2 MiB HugePage metadata arena and multi-MiB 2 MiB-aligned suballocations */
     if (pool.arena_count < 1u || pool.arenas == NULL ||
         !kira_huge_truss_buf_valid(&pool.arenas->buf, KIRA_HUGEPAGE_SIZE)) {
         kira_vkmem_pool_destroy(&pool);

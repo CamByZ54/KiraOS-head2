@@ -12,7 +12,11 @@
 #include "kira_hugepage.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -240,35 +244,168 @@ void kira_vkpipe_compute_hmac256(const uint8_t *key,
     kira_hmac_sha256(k, key_len, p, payload_len, out_hmac);
 }
 
+/* Process-ephemeral CSPRNG root key state (0=uninit, 1=init, 2=ready, 3=failed) */
+static atomic_int g_vkpipe_root_state = 0;
+static uint8_t    g_vkpipe_ephemeral_root[KIRA_SHA256_DIGEST_SIZE];
+
+/*
+ * Contract: kira_vkpipe_wipe
+ *   requires:   len == 0 || ptr != NULL.
+ *   ensures:    zeroes ptr[0..len-1] using explicit_bzero/volatile wipe and
+ *               kira_secure_zero so the compiler cannot elide dead stores.
+ *   terminates: always, in O(len) steps.
+ *   effects:    writes ptr[0..len-1].
+ */
+static void kira_vkpipe_wipe(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0u) {
+        return;
+    }
+#if defined(__GLIBC__) || defined(__FreeBSD__) || defined(__OpenBSD__)
+    explicit_bzero(ptr, len);
+#else
+    volatile uint8_t *vp = (volatile uint8_t *)ptr;
+    for (size_t i = 0u; i < len; ++i) {
+        vp[i] = 0u;
+    }
+#endif
+    kira_secure_zero(ptr, len);
+}
+
+/*
+ * Contract: kira_vkpipe_csprng_fill
+ *   requires:   out != NULL && len > 0.
+ *   ensures:    fills out[0..len-1] with OS CSPRNG bytes via getrandom(2)
+ *               (retrying EINTR) and returns true, or zeroes out[0..len-1] and
+ *               returns false (fail-closed) on invalid args or CSPRNG failure.
+ *   terminates: always (bounded by OS CSPRNG read).
+ *   effects:    writes out[0..len-1].
+ */
+static bool kira_vkpipe_csprng_fill(uint8_t *out, size_t len) {
+    if (out == NULL || len == 0u) {
+        return false;
+    }
+#if defined(__linux__)
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t n = getrandom(out + off, len - off, 0u);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            kira_vkpipe_wipe(out, len);
+            return false;
+        }
+        if (n == 0) {
+            kira_vkpipe_wipe(out, len);
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+#else
+    kira_vkpipe_wipe(out, len);
+    return false;
+#endif
+}
+
+/*
+ * Contract: kira_vkpipe_get_ephemeral_root
+ *   requires:   out_root != NULL (32 writable bytes).
+ *   ensures:    lazily seeds a process-ephemeral 256-bit root key from
+ *               getrandom(2) on first use, copies it to out_root, and returns
+ *               true; on CSPRNG failure, zeroes out_root and returns false.
+ *   terminates: always (bounded CSPRNG read).
+ *   effects:    may initialize g_vkpipe_ephemeral_root; writes out_root[0..31].
+ */
+static bool kira_vkpipe_get_ephemeral_root(
+    uint8_t out_root[KIRA_SHA256_DIGEST_SIZE]) {
+    if (out_root == NULL) {
+        return false;
+    }
+    for (;;) {
+        int st = atomic_load_explicit(&g_vkpipe_root_state, memory_order_acquire);
+        if (st == 2) {
+            memcpy(out_root, g_vkpipe_ephemeral_root, KIRA_SHA256_DIGEST_SIZE);
+            return true;
+        }
+        if (st == 3) {
+            kira_vkpipe_wipe(out_root, KIRA_SHA256_DIGEST_SIZE);
+            return false;
+        }
+        int expected = 0;
+        if (atomic_compare_exchange_strong_explicit(
+                &g_vkpipe_root_state, &expected, 1,
+                memory_order_acq_rel, memory_order_acquire)) {
+            uint8_t seed[KIRA_SHA256_DIGEST_SIZE];
+            if (kira_vkpipe_csprng_fill(seed, sizeof(seed))) {
+                memcpy(g_vkpipe_ephemeral_root, seed, sizeof(seed));
+                kira_vkpipe_wipe(seed, sizeof(seed));
+                atomic_store_explicit(&g_vkpipe_root_state, 2, memory_order_release);
+                memcpy(out_root, g_vkpipe_ephemeral_root, KIRA_SHA256_DIGEST_SIZE);
+                return true;
+            }
+            kira_vkpipe_wipe(seed, sizeof(seed));
+            kira_vkpipe_wipe(g_vkpipe_ephemeral_root, sizeof(g_vkpipe_ephemeral_root));
+            atomic_store_explicit(&g_vkpipe_root_state, 3, memory_order_release);
+            kira_vkpipe_wipe(out_root, KIRA_SHA256_DIGEST_SIZE);
+            return false;
+        }
+    }
+}
+
 /*
  * Contract: kira_vkpipe_derive_hmac_key
- *   requires:   out_key != NULL (32 writable bytes).
- *   ensures:    derives a 256-bit domain-separated HMAC-SHA256 key from internal
- *               root keying material and format_ver (never from untrusted input).
- *   terminates: always (constant-time).
- *   effects:    writes out_key[0..31] and wipes temporary SHA-256 context.
+ *   requires:   out_key != NULL (32 writable bytes);
+ *               if caller_key != NULL, caller_key_len > 0.
+ *   ensures:    derives a 256-bit domain-separated HMAC-SHA256 key from
+ *               caller_key[0..caller_key_len-1] when provided, or from the
+ *               process-ephemeral CSPRNG root key (getrandom(2)) when
+ *               caller_key == NULL; fails closed (zeroes out_key and returns
+ *               false) on invalid arguments or CSPRNG failure.
+ *   terminates: always (bounded CSPRNG read + constant-time SHA-256).
+ *   effects:    writes out_key[0..31] and wipes temporary key/SHA-256 state.
  */
-static void kira_vkpipe_derive_hmac_key(
+static bool kira_vkpipe_derive_hmac_key(
     uint32_t format_ver,
+    const uint8_t *caller_key,
+    size_t caller_key_len,
     uint8_t out_key[KIRA_SHA256_DIGEST_SIZE]) {
-    static const uint8_t root_key[32] = {
-        0x4Bu, 0x69u, 0x72u, 0x61u, 0x56u, 0x4Bu, 0x50u, 0x69u,
-        0x70u, 0x65u, 0x48u, 0x4Du, 0x41u, 0x43u, 0x52u, 0x6Fu,
-        0x6Fu, 0x74u, 0x4Bu, 0x65u, 0x79u, 0x32u, 0x30u, 0x32u,
-        0x36u, 0x2Du, 0x56u, 0x32u, 0x2Du, 0x4Bu, 0x39u, 0xA7u
-    };
+    if (out_key == NULL) {
+        return false;
+    }
+    if (caller_key != NULL && caller_key_len == 0u) {
+        kira_vkpipe_wipe(out_key, KIRA_SHA256_DIGEST_SIZE);
+        return false;
+    }
+
     static const uint8_t domain_tag[24] = "KIRA-VKPIPE-HMAC-KEY-V2";
     uint8_t ver_le[4];
     kira_vkpipe_write_le32(ver_le, format_ver);
 
+    uint8_t ephemeral_root[KIRA_SHA256_DIGEST_SIZE];
+    const uint8_t *root_ptr = caller_key;
+    size_t root_len = caller_key_len;
+    if (root_ptr == NULL) {
+        if (!kira_vkpipe_get_ephemeral_root(ephemeral_root)) {
+            kira_vkpipe_wipe(ver_le, sizeof(ver_le));
+            kira_vkpipe_wipe(out_key, KIRA_SHA256_DIGEST_SIZE);
+            return false;
+        }
+        root_ptr = ephemeral_root;
+        root_len = sizeof(ephemeral_root);
+    }
+
     kira_sha256_ctx_t ctx;
     kira_sha256_init(&ctx);
     kira_sha256_update(&ctx, domain_tag, sizeof(domain_tag));
-    kira_sha256_update(&ctx, root_key, sizeof(root_key));
+    kira_sha256_update(&ctx, root_ptr, root_len);
     kira_sha256_update(&ctx, ver_le, sizeof(ver_le));
     kira_sha256_final(&ctx, out_key);
-    kira_secure_zero(&ctx, sizeof(ctx));
-    kira_secure_zero(ver_le, sizeof(ver_le));
+
+    kira_vkpipe_wipe(&ctx, sizeof(ctx));
+    kira_vkpipe_wipe(ver_le, sizeof(ver_le));
+    kira_vkpipe_wipe(ephemeral_root, sizeof(ephemeral_root));
+    return true;
 }
 
 /*
@@ -277,19 +414,28 @@ static void kira_vkpipe_derive_hmac_key(
  *               out_mac != NULL (32B) && (records_len == 0 || records != NULL).
  *   ensures:    computes full 256-bit RFC 2104 HMAC-SHA256 tag over domain tag,
  *               khronos_hdr[0..31], payload_meta[0..15], and records[0..records_len-1]
- *               using a domain-separated key, and wipes all sensitive stack state.
+ *               using a caller-supplied or CSPRNG-derived key, and wipes all
+ *               sensitive stack state; fails closed (zeroes out_mac and returns
+ *               false) on key-derivation or argument error.
  *   terminates: always, in O(records_len) steps.
  *   effects:    writes out_mac[0..31].
  */
-static void kira_vkpipe_auth_tag_hmac256(
+static bool kira_vkpipe_auth_tag_hmac256(
     uint32_t format_ver,
+    const uint8_t *caller_key,
+    size_t caller_key_len,
     const uint8_t khronos_hdr[KIRA_VKPIPE_HEADER_SIZE],
     const uint8_t payload_meta[16],
     const uint8_t *records,
     size_t records_len,
     uint8_t out_mac[KIRA_SHA256_DIGEST_SIZE]) {
-    if (khronos_hdr == NULL || payload_meta == NULL || out_mac == NULL) {
-        return;
+    if (out_mac == NULL) {
+        return false;
+    }
+    if (khronos_hdr == NULL || payload_meta == NULL ||
+        (records_len > 0u && records == NULL)) {
+        kira_vkpipe_wipe(out_mac, KIRA_SHA256_DIGEST_SIZE);
+        return false;
     }
     static const uint8_t aad_domain[20] = "KIRA-VKPIPE-TAG-V2";
     uint8_t key[KIRA_SHA256_DIGEST_SIZE];
@@ -297,7 +443,11 @@ static void kira_vkpipe_auth_tag_hmac256(
     uint8_t opad[KIRA_SHA256_BLOCK_SIZE];
     uint8_t inner_digest[KIRA_SHA256_DIGEST_SIZE];
 
-    kira_vkpipe_derive_hmac_key(format_ver, key);
+    if (!kira_vkpipe_derive_hmac_key(format_ver, caller_key, caller_key_len, key)) {
+        kira_vkpipe_wipe(key, sizeof(key));
+        kira_vkpipe_wipe(out_mac, KIRA_SHA256_DIGEST_SIZE);
+        return false;
+    }
     memset(ipad, 0x36u, sizeof(ipad));
     memset(opad, 0x5Cu, sizeof(opad));
     for (size_t i = 0u; i < KIRA_SHA256_DIGEST_SIZE; ++i) {
@@ -321,11 +471,12 @@ static void kira_vkpipe_auth_tag_hmac256(
     kira_sha256_update(&ctx, inner_digest, sizeof(inner_digest));
     kira_sha256_final(&ctx, out_mac);
 
-    kira_secure_zero(&ctx, sizeof(ctx));
-    kira_secure_zero(key, sizeof(key));
-    kira_secure_zero(ipad, sizeof(ipad));
-    kira_secure_zero(opad, sizeof(opad));
-    kira_secure_zero(inner_digest, sizeof(inner_digest));
+    kira_vkpipe_wipe(&ctx, sizeof(ctx));
+    kira_vkpipe_wipe(key, sizeof(key));
+    kira_vkpipe_wipe(ipad, sizeof(ipad));
+    kira_vkpipe_wipe(opad, sizeof(opad));
+    kira_vkpipe_wipe(inner_digest, sizeof(inner_digest));
+    return true;
 }
 
 /*
@@ -1240,15 +1391,20 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     kira_vkpipe_write_le32(phdr + 12u, 0u);
 
     uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_auth_tag_hmac256(
-        KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
-        out_buf,
-        phdr,
-        out_buf + records_offset,
-        pos - records_offset,
-        hmac_sha256);
+    if (!kira_vkpipe_auth_tag_hmac256(
+            KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
+            NULL,
+            0u,
+            out_buf,
+            phdr,
+            out_buf + records_offset,
+            pos - records_offset,
+            hmac_sha256)) {
+        kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
     memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
-    kira_secure_zero(hmac_sha256, sizeof(hmac_sha256));
+    kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
 
     if (out_written != NULL) {
         *out_written = pos;
@@ -1313,15 +1469,20 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
     size_t records_offset = min_len;
     size_t records_len = in_len - records_offset;
     uint8_t actual_hmac[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_auth_tag_hmac256(
-        KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
-        in_buf,
-        phdr,
-        in_buf + records_offset,
-        records_len,
-        actual_hmac);
+    if (!kira_vkpipe_auth_tag_hmac256(
+            KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
+            NULL,
+            0u,
+            in_buf,
+            phdr,
+            in_buf + records_offset,
+            records_len,
+            actual_hmac)) {
+        kira_vkpipe_wipe(actual_hmac, sizeof(actual_hmac));
+        return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
     int mac_diff = kira_ct_memcmp(actual_hmac, phdr + 16u, KIRA_SHA256_DIGEST_SIZE);
-    kira_secure_zero(actual_hmac, sizeof(actual_hmac));
+    kira_vkpipe_wipe(actual_hmac, sizeof(actual_hmac));
     if (mac_diff != 0) {
         return KIRA_VKPIPE_ERR_CHECKSUM;
     }
@@ -1986,15 +2147,20 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
     kira_vkpipe_write_le32(phdr + 12u, 0u);
 
     uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_auth_tag_hmac256(
-        KIRA_VKPIPE_BLOB_FORMAT_VER,
-        out_buf,
-        phdr,
-        out_buf + records_offset,
-        pos - records_offset,
-        hmac_sha256);
+    if (!kira_vkpipe_auth_tag_hmac256(
+            KIRA_VKPIPE_BLOB_FORMAT_VER,
+            NULL,
+            0u,
+            out_buf,
+            phdr,
+            out_buf + records_offset,
+            pos - records_offset,
+            hmac_sha256)) {
+        kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
     memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
-    kira_secure_zero(hmac_sha256, sizeof(hmac_sha256));
+    kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
 
     if (out_written != NULL) {
         *out_written = pos;
@@ -2060,15 +2226,20 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     size_t records_offset = min_len;
     size_t records_len    = in_len - records_offset;
     uint8_t actual_mac[KIRA_SHA256_DIGEST_SIZE];
-    kira_vkpipe_auth_tag_hmac256(
-        KIRA_VKPIPE_BLOB_FORMAT_VER,
-        in_buf,
-        phdr,
-        in_buf + records_offset,
-        records_len,
-        actual_mac);
+    if (!kira_vkpipe_auth_tag_hmac256(
+            KIRA_VKPIPE_BLOB_FORMAT_VER,
+            NULL,
+            0u,
+            in_buf,
+            phdr,
+            in_buf + records_offset,
+            records_len,
+            actual_mac)) {
+        kira_vkpipe_wipe(actual_mac, sizeof(actual_mac));
+        return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
     int mac_diff = kira_ct_memcmp(actual_mac, phdr + 16u, KIRA_SHA256_DIGEST_SIZE);
-    kira_secure_zero(actual_mac, sizeof(actual_mac));
+    kira_vkpipe_wipe(actual_mac, sizeof(actual_mac));
     if (mac_diff != 0) {
         return KIRA_VKPIPE_ERR_CHECKSUM;
     }
@@ -2427,8 +2598,8 @@ static kira_vkpipe_status_t kira_vkpipe_write_all_fd(int fd, const uint8_t *buf,
  * Contract: kira_vkpipe_read_bounded_fd
  *   requires:   fd >= 0 && max_file_bytes > 0 && out_buf != NULL && out_len != NULL.
  *   ensures:    reads entire regular file up to max_file_bytes into a 2 MiB
- *               HugePage-tiered buffer (no 4 MiB cap), failing closed if size
- *               exceeds max_file_bytes or on read error.
+ *               HugePage-tiered buffer, failing closed if size exceeds
+ *               max_file_bytes or on read error.
  *   terminates: always, in O(file_size) steps.
  *   effects:    allocates *out_buf via kira_huge_alloc and writes *out_len.
  */
@@ -2494,8 +2665,8 @@ static kira_vkpipe_status_t kira_vkpipe_read_bounded_fd(
 /*
  * Contract: kira_vkpipe_save_fd
  *   requires:   cache != NULL && cache->buckets != NULL && fd >= 0.
- *   ensures:    serializes cache into a HugePage-backed buffer (no 4 MiB cap)
- *               and writes the complete HMAC-authenticated payload to fd.
+ *   ensures:    serializes cache into a 2 MiB HugePage-backed buffer and
+ *               writes the complete HMAC-authenticated payload to fd.
  *   terminates: always, in O(entry_count + used_bytes) steps.
  *   effects:    allocates temporary HugePage IO buffer, writes fd, sets *out_written.
  */
@@ -2569,8 +2740,8 @@ kira_vkpipe_status_t kira_vkpipe_load_fd(
 /*
  * Contract: kira_vkpipe_slab_save_fd
  *   requires:   store != NULL && store->buckets != NULL && fd >= 0.
- *   ensures:    serializes 256-bit keyed slab store into a HugePage-backed buffer
- *               (no 4 MiB cap) and writes complete HMAC-SHA256 payload to fd.
+ *   ensures:    serializes 256-bit keyed slab store into a 2 MiB HugePage-backed
+ *               buffer and writes complete HMAC-SHA256 payload to fd.
  *   terminates: always, in O(entry_count + used_bytes) steps.
  *   effects:    allocates temporary HugePage IO buffer, writes fd, sets *out_written.
  */

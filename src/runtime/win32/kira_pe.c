@@ -96,6 +96,44 @@ static uint64_t rd_u64_le(const uint8_t *buf, size_t off) {
 }
 
 /*
+ * Contract: wr_u16_le
+ *   requires:   buf != NULL and buf[off .. off + 1] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 1].
+ */
+static void wr_u16_le(uint8_t *buf, size_t off, uint16_t v) {
+    buf[off + 0U] = (uint8_t)(v & 0xFFU);
+    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+/*
+ * Contract: wr_u32_le
+ *   requires:   buf != NULL and buf[off .. off + 3] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 3].
+ */
+static void wr_u32_le(uint8_t *buf, size_t off, uint32_t v) {
+    buf[off + 0U] = (uint8_t)(v & 0xFFU);
+    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+    buf[off + 2U] = (uint8_t)((v >> 16) & 0xFFU);
+    buf[off + 3U] = (uint8_t)((v >> 24) & 0xFFU);
+}
+
+/*
+ * Contract: wr_u64_le
+ *   requires:   buf != NULL and buf[off .. off + 7] is writable.
+ *   ensures:    writes v in little-endian byte order at buf + off.
+ *   terminates: constant time.
+ *   effects:    mutates buf[off .. off + 7].
+ */
+static void wr_u64_le(uint8_t *buf, size_t off, uint64_t v) {
+    wr_u32_le(buf, off + 0U, (uint32_t)(v & 0xFFFFFFFFULL));
+    wr_u32_le(buf, off + 4U, (uint32_t)(v >> 32));
+}
+
+/*
  * Contract: ascii_lower
  *   requires:   true.
  *   ensures:    returns lowercase ASCII equivalent if c in ['A','Z'], else c.
@@ -2043,14 +2081,217 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
 }
 
 /*
+ * Contract: pe_apply_basereloc_fixups
+ *   requires:   plan != NULL && image_buf != NULL &&
+ *               image_bytes >= plan->image_size && plan->image_size > 0.
+ *   ensures:    when (uint64_t)(uintptr_t)image_buf != plan->image_base and a
+ *               base relocation directory (or .reloc region) is present,
+ *               validates directory bounds, block sizes (>= 8, 4-byte aligned),
+ *               4 KiB-aligned page RVAs, target section bounds, target
+ *               alignment (4-byte for HIGHLOW, 8-byte for DIR64), and
+ *               overflow-safe arithmetic, applying IMAGE_REL_BASED_DIR64 and
+ *               IMAGE_REL_BASED_HIGHLOW fixups in place or failing closed on
+ *               any malformed or unsupported entry.
+ *   terminates: bounded by dir_size / 2 relocation entries and plan->region_count.
+ *   effects:    mutates relocated 32-bit/64-bit slots within writable planned
+ *               sections of image_buf[0 .. image_bytes).
+ */
+__attribute__((unused)) static int pe_apply_basereloc_fixups(const kira_pe_map_plan_t *plan,
+                                     uint8_t *image_buf,
+                                     size_t image_bytes) {
+    if (plan == NULL || image_buf == NULL || plan->image_size == 0U ||
+        image_bytes < (size_t)plan->image_size ||
+        plan->region_count > KIRA_PE_MAX_SECTIONS) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    uint64_t actual_base = (uint64_t)(uintptr_t)image_buf;
+    uint64_t delta_u64   = actual_base - plan->image_base;
+    if (delta_u64 == 0ULL) {
+        return KIRA_PE_OK;
+    }
+
+    size_t count = plan->region_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+
+    uint32_t dir_rva  = 0U;
+    uint32_t dir_size = 0U;
+
+    if (image_bytes >= 64U && rd_u16_le(image_buf, 0U) == KIRA_PE_DOS_MAGIC) {
+        uint32_t pe_off = rd_u32_le(image_buf, 0x3CU);
+        if (pe_off < 64U || !range_ok(image_bytes, (size_t)pe_off, 24U) ||
+            rd_u32_le(image_buf, (size_t)pe_off) != KIRA_PE_NT_SIGNATURE) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint16_t opt_size = rd_u16_le(image_buf, (size_t)pe_off + 20U);
+        size_t opt_off    = (size_t)pe_off + 24U;
+        if (opt_size < 2U || !range_ok(image_bytes, opt_off, (size_t)opt_size)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint16_t opt_magic = rd_u16_le(image_buf, opt_off);
+        uint32_t num_dirs  = 0U;
+        size_t dirs_off    = 0U;
+        if (opt_magic == KIRA_PE_MAGIC_PE32) {
+            if (opt_size < 96U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            num_dirs = rd_u32_le(image_buf, opt_off + 92U);
+            dirs_off = opt_off + 96U;
+        } else if (opt_magic == KIRA_PE_MAGIC_PE32_PLUS) {
+            if (opt_size < 112U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            num_dirs = rd_u32_le(image_buf, opt_off + 108U);
+            dirs_off = opt_off + 112U;
+        } else {
+            return KIRA_PE_ERR_OPT_MAGIC;
+        }
+        if (num_dirs <= KIRA_PE_DIR_BASERELOC) {
+            return KIRA_PE_OK;
+        }
+        size_t needed_dir_bytes = (size_t)(KIRA_PE_DIR_BASERELOC + 1U) * 8U;
+        if ((size_t)opt_size < (dirs_off - opt_off) + needed_dir_bytes) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        dir_rva  = rd_u32_le(image_buf, dirs_off + (size_t)KIRA_PE_DIR_BASERELOC * 8U);
+        dir_size = rd_u32_le(image_buf, dirs_off + (size_t)KIRA_PE_DIR_BASERELOC * 8U + 4U);
+        if (dir_rva == 0U && dir_size == 0U) {
+            return KIRA_PE_OK;
+        }
+        if (dir_rva == 0U || dir_size == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    } else {
+        bool found_reloc = false;
+        for (size_t i = 0U; i < count; i++) {
+            if (strcmp(plan->regions[i].name, ".reloc") == 0) {
+                dir_rva = plan->regions[i].rva_start;
+                dir_size = (plan->regions[i].raw_size > 0U &&
+                            plan->regions[i].raw_size <= plan->regions[i].virt_size)
+                               ? plan->regions[i].raw_size
+                               : plan->regions[i].virt_size;
+                found_reloc = true;
+                break;
+            }
+        }
+        if (!found_reloc || dir_size == 0U) {
+            return KIRA_PE_OK;
+        }
+    }
+
+    if (dir_rva > plan->image_size || dir_size > plan->image_size - dir_rva ||
+        !range_ok(image_bytes, (size_t)dir_rva, (size_t)dir_size)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t reloc_base = (size_t)dir_rva;
+    size_t total      = (size_t)dir_size;
+    size_t pos        = 0U;
+
+    while (pos < total) {
+        if (total - pos < 8U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint32_t page_rva   = rd_u32_le(image_buf, reloc_base + pos + 0U);
+        uint32_t block_size = rd_u32_le(image_buf, reloc_base + pos + 4U);
+        if (block_size < 8U || (block_size & 3U) != 0U ||
+            (size_t)block_size > total - pos) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        if (block_size > 8U) {
+            if (page_rva >= plan->image_size || (page_rva & 0xFFFU) != 0U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            size_t entry_count = ((size_t)block_size - 8U) / 2U;
+            for (size_t e = 0U; e < entry_count; e++) {
+                uint16_t raw_entry = rd_u16_le(image_buf, reloc_base + pos + 8U + e * 2U);
+                uint16_t rel_type  = (uint16_t)(raw_entry >> 12U);
+                uint32_t rel_off   = (uint32_t)(raw_entry & 0x0FFFU);
+                if (rel_type == 0U) { /* IMAGE_REL_BASED_ABSOLUTE */
+                    continue;
+                }
+                if (rel_type != 3U && rel_type != 10U) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                uint32_t width      = (rel_type == 10U) ? 8U : 4U;
+                uint32_t align_mask = (rel_type == 10U) ? 7U : 3U;
+
+                if (page_rva > UINT32_MAX - rel_off) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                uint32_t target_rva = page_rva + rel_off;
+                if ((target_rva & align_mask) != 0U) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                if (plan->image_size < width ||
+                    target_rva > plan->image_size - width ||
+                    !range_ok(image_bytes, (size_t)target_rva, (size_t)width)) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+
+                bool in_valid_section = false;
+                for (size_t r_idx = 0U; r_idx < count; r_idx++) {
+                    const kira_pe_map_region_t *sec = &plan->regions[r_idx];
+                    if (target_rva >= sec->rva_start &&
+                        sec->virt_size >= width &&
+                        (target_rva - sec->rva_start) <= (sec->virt_size - width)) {
+                        if ((sec->init_prot & (PROT_READ | PROT_WRITE)) !=
+                            (PROT_READ | PROT_WRITE)) {
+                            return KIRA_PE_ERR_WX_VIOLATION;
+                        }
+                        in_valid_section = true;
+                        break;
+                    }
+                }
+                if (!in_valid_section) {
+                    return KIRA_PE_ERR_SECTIONS;
+                }
+
+                if (rel_type == 10U) { /* IMAGE_REL_BASED_DIR64 */
+                    uint64_t orig_val = rd_u64_le(image_buf, (size_t)target_rva);
+                    uint64_t new_val  = 0ULL;
+                    if (actual_base >= plan->image_base) {
+                        uint64_t pos_delta = actual_base - plan->image_base;
+                        if (orig_val > UINT64_MAX - pos_delta) {
+                            return KIRA_PE_ERR_OPT_HEADER;
+                        }
+                        new_val = orig_val + pos_delta;
+                    } else {
+                        uint64_t neg_delta = plan->image_base - actual_base;
+                        if (orig_val < neg_delta) {
+                            return KIRA_PE_ERR_OPT_HEADER;
+                        }
+                        new_val = orig_val - neg_delta;
+                    }
+                    wr_u64_le(image_buf, (size_t)target_rva, new_val);
+                } else { /* IMAGE_REL_BASED_HIGHLOW */
+                    uint32_t orig_val32 = rd_u32_le(image_buf, (size_t)target_rva);
+                    uint64_t new_val64  = (uint64_t)orig_val32 + delta_u64;
+                    if (new_val64 > (uint64_t)UINT32_MAX) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    wr_u32_le(image_buf, (size_t)target_rva, (uint32_t)new_val64);
+                }
+            }
+        }
+        pos += (size_t)block_size;
+    }
+
+    return KIRA_PE_OK;
+}
+
+/*
  * Contract: kira_pe_apply_map_plan
  *   requires:   pe_truss_plan_valid(plan) && image_base_ptr != NULL &&
  *               image_bytes >= plan->image_size.
  *   ensures:    enforces strict W^X mprotect() transitions for every planned
  *               region within [image_base_ptr, image_base_ptr + image_bytes),
- *               issues 2 MiB MADV_HUGEPAGE advisory when eligible (no 4 MiB cap),
+ *               issues 2 MiB MADV_HUGEPAGE advisory when eligible,
  *               and applies mseal(2) to RO/RX regions when apply_mseal is true
- *               (degrading gracefully on ENOSYS/EPERM).
+ *               (degrading gracefully on ENOSYS/EPERM). Callers must apply
+ *               base relocations while RW (e.g. via pe_apply_basereloc_fixups).
  *   terminates: bounded by plan->region_count <= KIRA_PE_MAX_SECTIONS.
  *   effects:    updates VMA protections and seals RO/RX VMAs.
  */
@@ -2926,44 +3167,6 @@ size_t kira_pe_format_gfx_apis(uint32_t gfx_api_mask, char *out_buf, size_t out_
 /* -------------------------------------------------------------------------- */
 /* Layer-3 Self-Test                                                          */
 /* -------------------------------------------------------------------------- */
-
-/*
- * Contract: wr_u16_le
- *   requires:   buf != NULL and buf[off .. off + 1] is writable.
- *   ensures:    writes v in little-endian byte order at buf + off.
- *   terminates: constant time.
- *   effects:    mutates buf[off .. off + 1].
- */
-static void wr_u16_le(uint8_t *buf, size_t off, uint16_t v) {
-    buf[off + 0U] = (uint8_t)(v & 0xFFU);
-    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
-}
-
-/*
- * Contract: wr_u32_le
- *   requires:   buf != NULL and buf[off .. off + 3] is writable.
- *   ensures:    writes v in little-endian byte order at buf + off.
- *   terminates: constant time.
- *   effects:    mutates buf[off .. off + 3].
- */
-static void wr_u32_le(uint8_t *buf, size_t off, uint32_t v) {
-    buf[off + 0U] = (uint8_t)(v & 0xFFU);
-    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
-    buf[off + 2U] = (uint8_t)((v >> 16) & 0xFFU);
-    buf[off + 3U] = (uint8_t)((v >> 24) & 0xFFU);
-}
-
-/*
- * Contract: wr_u64_le
- *   requires:   buf != NULL and buf[off .. off + 7] is writable.
- *   ensures:    writes v in little-endian byte order at buf + off.
- *   terminates: constant time.
- *   effects:    mutates buf[off .. off + 7].
- */
-static void wr_u64_le(uint8_t *buf, size_t off, uint64_t v) {
-    wr_u32_le(buf, off + 0U, (uint32_t)(v & 0xFFFFFFFFULL));
-    wr_u32_le(buf, off + 4U, (uint32_t)(v >> 32));
-}
 
 /*
  * Contract: kira_pe_selftest_layer3

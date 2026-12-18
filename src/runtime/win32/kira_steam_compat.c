@@ -333,7 +333,13 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
     if (dirfd != AT_FDCWD && path[0] == '/') {
         return KIRA_STEAM_ERR_UNSAFE;
     }
-    if (strncmp(path, "/proc", 5U) == 0 && (path[5] == '/' || path[5] == '\0')) {
+    const char *proc_check = path;
+    while (*proc_check == '/') {
+        proc_check++;
+    }
+    if (path[0] == '/' &&
+        strncmp(proc_check, "proc", 4U) == 0 &&
+        (proc_check[4] == '/' || proc_check[4] == '\0')) {
         return KIRA_STEAM_ERR_UNSAFE;
     }
     for (size_t i = 0U; i < path_len; i++) {
@@ -487,9 +493,15 @@ static int kira_steam_openat2_nosym(int dirfd,
     if (strnlen(path, KIRA_STEAM_TARGET_MAX) >= KIRA_STEAM_TARGET_MAX) {
         return KIRA_STEAM_ERR_BUFSIZE;
     }
+    const char *proc_check = path;
+    while (*proc_check == '/') {
+        proc_check++;
+    }
     if ((dirfd != AT_FDCWD && path[0] == '/') ||
         !kira_steam_is_safe_path(path) ||
-        (strncmp(path, "/proc", 5U) == 0 && (path[5] == '/' || path[5] == '\0'))) {
+        (path[0] == '/' &&
+         strncmp(proc_check, "proc", 4U) == 0 &&
+         (proc_check[4] == '/' || proc_check[4] == '\0'))) {
         return KIRA_STEAM_ERR_UNSAFE;
     }
 
@@ -802,6 +814,13 @@ static int kira_steam_resolve_launch_paths(const kira_steam_game_t *game,
         return KIRA_STEAM_ERR_ARGS;
     }
 
+    if (strnlen(proton_path, KIRA_STEAM_MAX_PATH) >= KIRA_STEAM_MAX_PATH ||
+        strnlen(compatdata_root, KIRA_STEAM_MAX_PATH) >= KIRA_STEAM_MAX_PATH ||
+        strnlen(game->installdir, sizeof(game->installdir)) >= sizeof(game->installdir) ||
+        strnlen(game->steamapps_dir, sizeof(game->steamapps_dir)) >= sizeof(game->steamapps_dir)) {
+        return KIRA_STEAM_ERR_BUFSIZE;
+    }
+
     if (!kira_steam_is_safe_installdir(game->installdir) ||
         !kira_steam_is_safe_path(proton_path) ||
         !kira_steam_is_safe_path(compatdata_root) ||
@@ -890,7 +909,8 @@ static int kira_steam_resolve_launch_paths(const kira_steam_game_t *game,
         return KIRA_STEAM_ERR_BUFSIZE;
     }
 
-    if (!kira_steam_is_safe_path(sc->raw_compat_data) ||
+    if (!kira_steam_is_safe_path(sc->proton_dir) ||
+        !kira_steam_is_safe_path(sc->raw_compat_data) ||
         !kira_steam_is_safe_path(sc->raw_client_path) ||
         !kira_steam_is_safe_path(sc->raw_proton_bin) ||
         !kira_steam_is_safe_path(sc->raw_target)) {
@@ -1077,9 +1097,14 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
         return KIRA_STEAM_ERR_ARGS;
     }
 
+    int err_rc = KIRA_STEAM_ERR_SYNTAX;
+
     memset(out, 0, sizeof(*out));
     if (acf_len == 0U) {
         return KIRA_STEAM_ERR_SYNTAX;
+    }
+    if (acf_len > KIRA_STEAM_MAX_ACF_BYTES) {
+        return KIRA_STEAM_ERR_BUFSIZE;
     }
     if (memchr(acf_text, '\0', acf_len) != NULL) {
         return KIRA_STEAM_ERR_SYNTAX;
@@ -1126,47 +1151,60 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             break;
         }
         if (tok == TOK_TRUNCATED) {
-            return KIRA_STEAM_ERR_BUFSIZE;
+            err_rc = KIRA_STEAM_ERR_BUFSIZE;
+            goto fail;
         }
         if (tok != TOK_STRING) {
-            return KIRA_STEAM_ERR_SYNTAX;
+            err_rc = KIRA_STEAM_ERR_SYNTAX;
+            goto fail;
         }
 
         kira_acf_tok_t vtok = kira_acf_next_token(&lex, val, sizeof(val));
         if (vtok == TOK_LBRACE) {
             int rc = kira_acf_skip_object(&lex, 2U);
             if (rc != KIRA_STEAM_OK) {
-                return rc;
+                err_rc = rc;
+                goto fail;
             }
             continue;
         }
         if (vtok == TOK_TRUNCATED) {
-            return KIRA_STEAM_ERR_BUFSIZE;
+            err_rc = KIRA_STEAM_ERR_BUFSIZE;
+            goto fail;
         }
         if (vtok != TOK_STRING) {
-            return KIRA_STEAM_ERR_SYNTAX;
+            err_rc = KIRA_STEAM_ERR_SYNTAX;
+            goto fail;
         }
 
         if (kira_steam_ascii_strcasecmp(key, "appid") == 0) {
             uint32_t appid = 0U;
             int rc = kira_steam_compat_validate_appid_str(val, &appid);
             if (rc != KIRA_STEAM_OK) {
-                return KIRA_STEAM_ERR_FORMAT;
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
             }
             out->appid = appid;
             has_appid = true;
         } else if (kira_steam_ascii_strcasecmp(key, "name") == 0) {
             if (strlen(val) >= sizeof(out->name)) {
-                return KIRA_STEAM_ERR_BUFSIZE;
+                err_rc = KIRA_STEAM_ERR_BUFSIZE;
+                goto fail;
             }
             if (!kira_steam_is_safe_display_name(val)) {
-                return KIRA_STEAM_ERR_UNSAFE;
+                err_rc = KIRA_STEAM_ERR_UNSAFE;
+                goto fail;
             }
             kira_steam_copy_str(out->name, sizeof(out->name), val);
             has_name = (out->name[0] != '\0');
         } else if (kira_steam_ascii_strcasecmp(key, "installdir") == 0) {
+            if (strlen(val) >= sizeof(out->installdir)) {
+                err_rc = KIRA_STEAM_ERR_BUFSIZE;
+                goto fail;
+            }
             if (val[0] != '\0' && !kira_steam_is_safe_installdir(val)) {
-                return KIRA_STEAM_ERR_UNSAFE;
+                err_rc = KIRA_STEAM_ERR_UNSAFE;
+                goto fail;
             }
             kira_steam_copy_str(out->installdir, sizeof(out->installdir), val);
             has_installdir = (out->installdir[0] != '\0');
@@ -1174,7 +1212,8 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             uint32_t flags = 0U;
             int rc = kira_steam_parse_u32(val, &flags);
             if (rc != KIRA_STEAM_OK) {
-                return KIRA_STEAM_ERR_FORMAT;
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
             }
             out->state_flags = flags;
             out->is_fully_installed =
@@ -1183,28 +1222,36 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             uint64_t sz = 0U;
             int rc = kira_steam_parse_u64(val, &sz);
             if (rc != KIRA_STEAM_OK) {
-                return KIRA_STEAM_ERR_FORMAT;
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
             }
             out->size_on_disk = sz;
         } else if (kira_steam_ascii_strcasecmp(key, "LastPlayed") == 0) {
             uint64_t lp = 0U;
             int rc = kira_steam_parse_u64(val, &lp);
             if (rc != KIRA_STEAM_OK) {
-                return KIRA_STEAM_ERR_FORMAT;
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
             }
             out->last_played = lp;
         }
     }
 
     if (kira_acf_next_token(&lex, NULL, 0U) != TOK_EOF) {
-        return KIRA_STEAM_ERR_SYNTAX;
+        err_rc = KIRA_STEAM_ERR_SYNTAX;
+        goto fail;
     }
 
     if (!has_appid || !has_name || !has_installdir) {
-        return KIRA_STEAM_ERR_FORMAT;
+        err_rc = KIRA_STEAM_ERR_FORMAT;
+        goto fail;
     }
 
     return KIRA_STEAM_OK;
+
+fail:
+    memset(out, 0, sizeof(*out));
+    return err_rc;
 }
 
 /*
@@ -1287,7 +1334,8 @@ static int kira_steam_cmp_game_appid(const void *a, const void *b) {
  * Contract: kira_steam_scan_steamapps
  *   requires:   dir_path != NULL; out != NULL if max_games > 0.
  *   ensures:    opens dir_path with O_NOFOLLOW, reads regular appmanifest_*.acf
- *               files via openat(O_NOFOLLOW) with kira_huge_alloc (no 4 MiB cap),
+ *               files via openat2(RESOLVE_NO_SYMLINKS) into a 2 MiB
+ *               MADV_HUGEPAGE-backed kira_huge_alloc_tier arena,
  *               verifies filename AppID == manifest AppID, and sorts results
  *               deterministically by appid.
  *   terminates: bounded by directory entries and max_games.
@@ -1612,23 +1660,27 @@ int kira_steam_build_launch_desc(const kira_steam_game_t *game,
     int n = snprintf(out_desc->proton_bin, sizeof(out_desc->proton_bin), "%s", sc->raw_proton_bin);
     if (n < 0 || (size_t)n >= sizeof(out_desc->proton_bin)) {
         kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_BUFSIZE;
     }
     n = snprintf(out_desc->game_target, sizeof(out_desc->game_target), "%s", sc->raw_target);
     if (n < 0 || (size_t)n >= sizeof(out_desc->game_target)) {
         kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_BUFSIZE;
     }
     n = snprintf(out_desc->env_compat_data, sizeof(out_desc->env_compat_data),
                  "STEAM_COMPAT_DATA_PATH=%s", sc->raw_compat_data);
     if (n < 0 || (size_t)n >= sizeof(out_desc->env_compat_data)) {
         kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_BUFSIZE;
     }
     n = snprintf(out_desc->env_client_install, sizeof(out_desc->env_client_install),
                  "STEAM_COMPAT_CLIENT_INSTALL_PATH=%s", sc->raw_client_path);
     if (n < 0 || (size_t)n >= sizeof(out_desc->env_client_install)) {
         kira_huge_free(&scratch_buf);
+        kira_steam_launch_desc_close(out_desc);
         return KIRA_STEAM_ERR_BUFSIZE;
     }
 

@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <sched.h>
+#endif
 #if defined(__linux__)
 #include <errno.h>
 #include <fcntl.h>
@@ -331,35 +334,61 @@ static void vksync_drain_eventfd(int fd) {
 #endif
 }
 
-#define KIRA_VKSYNC_RING_LOCK_BIT       ((uintptr_t)1u)
-#define KIRA_VKSYNC_RING_LOCK_MAX_SPINS 65536u
-#define KIRA_VKSYNC_DISPATCH_BATCH      64u
+#define KIRA_VKSYNC_RING_LOCK_BIT          ((uintptr_t)1u)
+#define KIRA_VKSYNC_RING_LOCK_SPIN_ITERS   64u
+#define KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS 1024u
+#define KIRA_VKSYNC_DISPATCH_BATCH         64u
+
+/*
+ * Contract: vksync_cpu_relax
+ *   requires:   none.
+ *   ensures:    emits a CPU spin-wait pause hint when supported by the target ISA.
+ *   terminates: always (constant-time).
+ *   effects:    none (pipeline/compiler hint only).
+ */
+static inline void vksync_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
 
 /*
  * Contract: waiter_ring_lock
  *   requires:   sem != NULL && out_head != NULL.
  *   ensures:    acquires single-word atomic lock bit on sem->waiter_head within
- *               KIRA_VKSYNC_RING_LOCK_MAX_SPINS and writes unlocked head to *out_head,
- *               or returns false fail-closed on contention timeout.
- *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
- *   effects:    sets bit 0 on sem->waiter_head via acquire CAS and writes *out_head.
+ *               KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS using bounded spin-pause followed by
+ *               sched_yield() adaptive backoff and writes unlocked head to *out_head,
+ *               or sets *out_head = NULL and returns false fail-closed on contention.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
+ *   effects:    sets bit 0 on sem->waiter_head via acquire CAS, may yield CPU, writes *out_head.
  */
 static bool waiter_ring_lock(kira_vksync_sem_t *sem, kira_vksync_waiter_t **out_head) {
+    if (out_head != NULL) {
+        *out_head = NULL;
+    }
     if (sem == NULL || out_head == NULL) {
         return false;
     }
     uintptr_t cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
-    for (uint32_t spin = 0u; spin < KIRA_VKSYNC_RING_LOCK_MAX_SPINS; ++spin) {
-        if ((cur & KIRA_VKSYNC_RING_LOCK_BIT) != 0u) {
-            cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
-            continue;
+    for (uint32_t attempt = 0u; attempt < KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS; ++attempt) {
+        if ((cur & KIRA_VKSYNC_RING_LOCK_BIT) == 0u) {
+            uintptr_t locked = cur | KIRA_VKSYNC_RING_LOCK_BIT;
+            if (__atomic_compare_exchange_n((uintptr_t *)&sem->waiter_head, &cur, locked,
+                                              true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                *out_head = (kira_vksync_waiter_t *)cur;
+                return true;
+            }
         }
-        uintptr_t locked = cur | KIRA_VKSYNC_RING_LOCK_BIT;
-        if (__atomic_compare_exchange_n((uintptr_t *)&sem->waiter_head, &cur, locked,
-                                          true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            *out_head = (kira_vksync_waiter_t *)cur;
-            return true;
+        if (attempt < KIRA_VKSYNC_RING_LOCK_SPIN_ITERS) {
+            vksync_cpu_relax();
+        } else {
+#if defined(__unix__) || defined(__APPLE__)
+            (void)sched_yield();
+#endif
         }
+        cur = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_RELAXED);
     }
     *out_head = NULL;
     return false;
@@ -382,7 +411,7 @@ static void waiter_ring_unlock(kira_vksync_sem_t *sem, kira_vksync_waiter_t *hea
  *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL.
  *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock
  *               and returns true, or returns false if lock acquisition times out.
- *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
  *   effects:    mutates sem->waiter_head and w->next/prev.
  */
 static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
@@ -441,7 +470,7 @@ static void waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
  *   requires:   sem != NULL && w != NULL.
  *   ensures:    safely removes w from sem's waiter ring under ring lock and returns true,
  *               or returns false if ring lock acquisition times out.
- *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
  *   effects:    mutates sem->waiter_head and adjacent waiter links.
  */
 static bool waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
@@ -463,10 +492,13 @@ static bool waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) 
  *   ensures:    under ring lock, unlinks all waiters satisfied by sem->value /
  *               materialized_value or failed by poison_status, then invokes
  *               callbacks outside the lock (reentrancy-safe).
- *   terminates: always, bounded by 4096 ring iterations and lock spin cap.
+ *   terminates: always, bounded by 4096 ring iterations and lock attempt cap.
  *   effects:    mutates sem->waiter_head, waiter states, and invokes callbacks.
  */
 static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
+    if (sem == NULL) {
+        return;
+    }
     uintptr_t raw = __atomic_load_n((uintptr_t *)&sem->waiter_head, __ATOMIC_ACQUIRE);
     if ((raw & ~KIRA_VKSYNC_RING_LOCK_BIT) == 0u) {
         return;
@@ -774,7 +806,7 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
         size_t batch_count = 0u;
         kira_vksync_waiter_t *head = NULL;
         if (!waiter_ring_lock(sem, &head)) {
-            break;
+            return KIRA_VKSYNC_ERR_TIMEOUT;
         }
         while (head != NULL && batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
             kira_vksync_waiter_t *w = head;
@@ -1112,7 +1144,7 @@ kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
  * Contract: kira_vksync_sem_wait_cancel
  *   requires:   pool != NULL && waiter != NULL.
  *   ensures:    unlinks waiter from its semaphore waiter ring if active.
- *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_SPINS.
+ *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
  *   effects:    mutates sem->waiter_head and waiter->next/prev.
  */
 kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
@@ -1311,6 +1343,9 @@ kira_vksync_status_t kira_vksync_sem_wait_eventfd(kira_vksync_sem_pool_t *pool,
     }
 
 #if defined(__linux__)
+    if (sem->has_event_fd && sem->event_fd < 0) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
     if (sem->has_event_fd && sem->event_fd >= 0 && timeout_ns > 0u) {
         uint64_t ms_u64 = timeout_ns / 1000000ULL;
         if (ms_u64 == 0u) {
@@ -1330,6 +1365,9 @@ kira_vksync_status_t kira_vksync_sem_wait_eventfd(kira_vksync_sem_pool_t *pool,
             }
         }
 
+        if (prc > 0 && (pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
         if (prc > 0 && (pfd.revents & POLLIN) != 0) {
             vksync_drain_eventfd(sem->event_fd);
             if (sem->poison_status != KIRA_VKSYNC_OK) {
@@ -1547,6 +1585,11 @@ static kira_vksync_status_t vksync_ntsync_bridge_init(
     }
 
     if (event_fd >= 0) {
+#if defined(__linux__)
+        if (fcntl(event_fd, F_GETFD) < 0) {
+            return KIRA_VKSYNC_ERR_INVALID_ARG;
+        }
+#endif
         kira_vksync_status_t ast = kira_vksync_sem_attach_eventfd(pool, sem_id, event_fd);
         if (ast != KIRA_VKSYNC_OK) {
             return ast;

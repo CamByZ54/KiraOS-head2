@@ -615,6 +615,136 @@ kira_dxvk_status_t kira_dxvk_cache_header_build(const kira_dxvk_cache_header_t *
 }
 
 /*
+ * Contract: dxvk_cache_stream_classify
+ *   requires:   buf != NULL when validating a non-NULL stream.
+ *   ensures:    validates upstream DXVK state-cache magic ('DXVK'), non-zero version,
+ *               entry_size in [KIRA_DXVK_ENTRY_HEADER_SIZE, KIRA_DXVK_CACHE_MAX_ENTRY_HDR_SIZE],
+ *               len <= KIRA_DXVK_MAX_CACHE_BYTES, and bounded entry-count/payload bounds
+ *               without allocating memory or touching floats; fails closed on malformed blobs.
+ *   terminates: strictly advancing offset bounded by len.
+ *   effects:    writes optional *out_hdr, *out_entry_count, *out_total_payload_bytes,
+ *               and *out_failed_index only.
+ */
+static kira_dxvk_status_t dxvk_cache_stream_classify(const uint8_t *buf,
+                                                     size_t len,
+                                                     kira_dxvk_cache_header_t *out_hdr,
+                                                     uint32_t *out_entry_count,
+                                                     size_t *out_total_payload_bytes,
+                                                     uint32_t *out_failed_index) {
+    if (out_hdr != NULL) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+    }
+    if (out_entry_count != NULL) {
+        *out_entry_count = 0U;
+    }
+    if (out_total_payload_bytes != NULL) {
+        *out_total_payload_bytes = 0U;
+    }
+    if (out_failed_index != NULL) {
+        *out_failed_index = 0U;
+    }
+    if (buf == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)len > KIRA_DXVK_MAX_CACHE_BYTES) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    kira_dxvk_cache_header_t hdr;
+    kira_dxvk_status_t st = kira_dxvk_cache_header_parse(buf, len, &hdr);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+
+    size_t offset = KIRA_DXVK_CACHE_HEADER_SIZE;
+    uint32_t entry_count = 0U;
+    size_t total_payload = 0U;
+
+    while (offset < len) {
+        if ((len - offset) < (size_t)hdr.entry_size) {
+            if (out_failed_index != NULL) {
+                *out_failed_index = entry_count;
+            }
+            return KIRA_DXVK_ERR_TRUNCATED;
+        }
+
+        const uint8_t *eh = buf + offset;
+        uint32_t data_size = read_u32_le(eh + 4U);
+        offset += (size_t)hdr.entry_size;
+
+        if ((len - offset) < (size_t)data_size) {
+            if (out_failed_index != NULL) {
+                *out_failed_index = entry_count;
+            }
+            return KIRA_DXVK_ERR_TRUNCATED;
+        }
+        if (entry_count == UINT32_MAX) {
+            if (out_failed_index != NULL) {
+                *out_failed_index = entry_count;
+            }
+            return KIRA_DXVK_ERR_TABLE_FULL;
+        }
+        if ((size_t)data_size > SIZE_MAX - total_payload ||
+            (uint64_t)total_payload + (uint64_t)data_size > KIRA_DXVK_MAX_CACHE_BYTES) {
+            if (out_failed_index != NULL) {
+                *out_failed_index = entry_count;
+            }
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+
+        total_payload += (size_t)data_size;
+        offset += (size_t)data_size;
+        entry_count++;
+    }
+
+    if (out_hdr != NULL) {
+        *out_hdr = hdr;
+    }
+    if (out_entry_count != NULL) {
+        *out_entry_count = entry_count;
+    }
+    if (out_total_payload_bytes != NULL) {
+        *out_total_payload_bytes = total_payload;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: dxvk_cache_ingest_pressure_i8
+ *   requires:   none.
+ *   ensures:    computes 0-float INT8 Q7 ingestion pressure score in [0, 127] from
+ *               cache byte size (vs KIRA_DXVK_MAX_CACHE_BYTES) and entry/table occupancy;
+ *               fails closed to 127 on invalid/oversized inputs.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t dxvk_cache_ingest_pressure_i8(size_t cache_bytes,
+                                            uint32_t entry_count,
+                                            uint32_t table_capacity) {
+    if ((uint64_t)cache_bytes > KIRA_DXVK_MAX_CACHE_BYTES) {
+        return (int8_t)127;
+    }
+    uint64_t byte_term = ((uint64_t)cache_bytes * 64ULL) / KIRA_DXVK_MAX_CACHE_BYTES;
+    uint64_t occ_term = 63ULL;
+    if (table_capacity == 0U) {
+        occ_term = (entry_count == 0U) ? 0ULL : 63ULL;
+    } else {
+        uint64_t capped_entries = (entry_count > table_capacity)
+                                      ? (uint64_t)table_capacity
+                                      : (uint64_t)entry_count;
+        occ_term = (capped_entries * 63ULL) / (uint64_t)table_capacity;
+    }
+    int32_t score = (int32_t)(byte_term + occ_term);
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_dxvk_cache_inspect
  *   requires:   buf != NULL, out_report != NULL, and len <= KIRA_DXVK_MAX_CACHE_BYTES.
  *   ensures:    validates header, entry bounds, overflow limits, and optional SHA-1 hashes.
@@ -673,7 +803,9 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
             out_report->failed_entry_index = entry_idx;
             return KIRA_DXVK_ERR_TABLE_FULL;
         }
-        if ((size_t)entry.data_size > SIZE_MAX - out_report->total_payload_bytes) {
+        if ((size_t)entry.data_size > SIZE_MAX - out_report->total_payload_bytes ||
+            (uint64_t)out_report->total_payload_bytes + (uint64_t)entry.data_size >
+                KIRA_DXVK_MAX_CACHE_BYTES) {
             out_report->failed_entry_index = entry_idx;
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
@@ -709,6 +841,9 @@ kira_dxvk_status_t kira_dxvk_cache_inspect(const uint8_t *buf,
         offset += (size_t)entry.data_size;
         entry_idx++;
     }
+
+    (void)dxvk_cache_ingest_pressure_i8(len, out_report->pipeline_entry_count,
+                                        out_report->pipeline_entry_count);
 
     return KIRA_DXVK_OK;
 }
@@ -2503,14 +2638,35 @@ static kira_dxvk_state_index_hdr_t *kira_dxvk_state_index_get(
     uint32_t **out_free_stack,
     uint32_t **out_buckets) {
     if (tbl == NULL || tbl->slots == NULL || tbl->capacity == 0U ||
+        tbl->capacity > (UINT32_MAX / 2U) ||
         tbl->arena.ptr != (const void *)tbl->slots) {
         return NULL;
     }
-    size_t slots_bytes = (size_t)tbl->capacity * sizeof(kira_dxvk_state_slot_t);
+    uint64_t slots_bytes64 = (uint64_t)tbl->capacity * (uint64_t)sizeof(kira_dxvk_state_slot_t);
+    if (slots_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES || slots_bytes64 > (uint64_t)(SIZE_MAX - 15U)) {
+        return NULL;
+    }
+    size_t slots_bytes = (size_t)slots_bytes64;
     size_t hdr_off = (slots_bytes + 15U) & ~(size_t)15U;
+    if (tbl->arena.mapped_len > 0U &&
+        (hdr_off > tbl->arena.mapped_len ||
+         sizeof(kira_dxvk_state_index_hdr_t) > tbl->arena.mapped_len - hdr_off)) {
+        return NULL;
+    }
     kira_dxvk_state_index_hdr_t *hdr =
         (kira_dxvk_state_index_hdr_t *)((uint8_t *)tbl->arena.ptr + hdr_off);
-    if (hdr->magic != KIRA_DXVK_STATE_INDEX_MAGIC || hdr->capacity != tbl->capacity) {
+    if (hdr->magic != KIRA_DXVK_STATE_INDEX_MAGIC || hdr->capacity != tbl->capacity ||
+        hdr->free_top > tbl->capacity || hdr->hash_mask == 0U) {
+        return NULL;
+    }
+    uint32_t hash_cap = hdr->hash_mask + 1U;
+    if (hash_cap == 0U || (hash_cap & hdr->hash_mask) != 0U) {
+        return NULL;
+    }
+    uint64_t trailer_bytes64 = (uint64_t)sizeof(kira_dxvk_state_index_hdr_t) +
+                               ((uint64_t)tbl->capacity + (uint64_t)hash_cap) * (uint64_t)sizeof(uint32_t);
+    if (trailer_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES ||
+        (tbl->arena.mapped_len > 0U && trailer_bytes64 > (uint64_t)(tbl->arena.mapped_len - hdr_off))) {
         return NULL;
     }
     uint32_t *free_stack = (uint32_t *)(hdr + 1);
@@ -2529,7 +2685,7 @@ static kira_dxvk_state_index_hdr_t *kira_dxvk_state_index_get(
  *   requires:   tbl != NULL; capacity == 0 (defaults to KIRA_DXVK_STATE_SLOTS_DEFAULT)
  *               or capacity * sizeof(kira_dxvk_state_slot_t) + index <= KIRA_DXVK_MAX_CACHE_BYTES.
  *   ensures:    allocates slot arena + O(1) free stack + open-addressed hash index via
- *               2 MiB MADV_HUGEPAGE (no 4 MiB cap) and initializes all slot generations to 1;
+ *               2 MiB MADV_HUGEPAGE and initializes all slot generations to 1;
  *               zeros *tbl on error.
  *   terminates: bounded by eff_capacity + hash_cap.
  *   effects:    allocates HugePage arena and mutates *tbl.
@@ -2562,6 +2718,9 @@ kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
     size_t hdr_off = ((size_t)slots_bytes64 + 15U) & ~(size_t)15U;
     uint64_t index_bytes64 = (uint64_t)sizeof(kira_dxvk_state_index_hdr_t) +
                              ((uint64_t)eff_cap + (uint64_t)hash_cap) * (uint64_t)sizeof(uint32_t);
+    if (index_bytes64 > UINT64_MAX - (uint64_t)hdr_off) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
     uint64_t total_bytes64 = (uint64_t)hdr_off + index_bytes64;
     if (total_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES || total_bytes64 > (uint64_t)SIZE_MAX) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
@@ -2843,36 +3002,27 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
     if (tbl == NULL || tbl->slots == NULL || tbl->capacity == 0U || buf == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
-    if ((uint64_t)len > KIRA_DXVK_MAX_CACHE_BYTES) {
-        return KIRA_DXVK_ERR_INVALID_VALUE;
+    if (kira_dxvk_state_index_get(tbl, NULL, NULL) == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
     }
 
     kira_dxvk_cache_header_t hdr;
-    kira_dxvk_status_t st = kira_dxvk_cache_header_parse(buf, len, &hdr);
+    uint32_t stream_entries = 0U;
+    kira_dxvk_status_t st = dxvk_cache_stream_classify(buf, len, &hdr, &stream_entries, NULL, NULL);
     if (st != KIRA_DXVK_OK) {
         return st;
     }
 
-    size_t offset = KIRA_DXVK_CACHE_HEADER_SIZE;
-    uint32_t loaded = 0U;
+    (void)dxvk_cache_ingest_pressure_i8(len, stream_entries, tbl->capacity);
 
-    while (offset < len) {
-        if ((len - offset) < (size_t)hdr.entry_size) {
-            return KIRA_DXVK_ERR_TRUNCATED;
-        }
-        const uint8_t *eh = buf + offset;
-        uint8_t stage_mask = eh[0];
-        uint8_t flags = eh[1];
-        uint32_t data_size = read_u32_le(eh + 4U);
-        const uint8_t *entry_sha1 = eh + 8U;
-
-        offset += (size_t)hdr.entry_size;
-        if ((len - offset) < (size_t)data_size) {
-            return KIRA_DXVK_ERR_TRUNCATED;
-        }
-
-        const uint8_t *payload = buf + offset;
-        if (verify_hashes) {
+    if (verify_hashes) {
+        size_t check_off = KIRA_DXVK_CACHE_HEADER_SIZE;
+        while (check_off < len) {
+            const uint8_t *eh = buf + check_off;
+            uint32_t data_size = read_u32_le(eh + 4U);
+            const uint8_t *entry_sha1 = eh + 8U;
+            check_off += (size_t)hdr.entry_size;
+            const uint8_t *payload = buf + check_off;
             uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
             st = kira_dxvk_sha1(payload, (size_t)data_size, computed);
             if (st != KIRA_DXVK_OK) {
@@ -2881,7 +3031,21 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
             if (!ct_equal_20(computed, entry_sha1)) {
                 return KIRA_DXVK_ERR_HASH_MISMATCH;
             }
+            check_off += (size_t)data_size;
         }
+    }
+
+    size_t offset = KIRA_DXVK_CACHE_HEADER_SIZE;
+    uint32_t loaded = 0U;
+
+    while (offset < len) {
+        const uint8_t *eh = buf + offset;
+        uint8_t stage_mask = eh[0];
+        uint8_t flags = eh[1];
+        uint32_t data_size = read_u32_le(eh + 4U);
+        const uint8_t *entry_sha1 = eh + 8U;
+
+        offset += (size_t)hdr.entry_size;
 
         kira_dxvk_pso_key_t key;
         kira_dxvk_pso_key_init(&key);
@@ -2905,6 +3069,9 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
         kira_dxvk_pso_key_finalize(&key);
 
         if (!kira_dxvk_state_lookup_by_key(tbl, &key, NULL)) {
+            if (loaded == UINT32_MAX) {
+                return KIRA_DXVK_ERR_TABLE_FULL;
+            }
             kira_dxvk_state_handle_t handle = { 0U, 0U };
             st = kira_dxvk_state_create(tbl, &key, &handle);
             if (st != KIRA_DXVK_OK) {
@@ -2926,7 +3093,7 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
  * Contract: kira_dxvk_cache_arena_init
  *   requires:   out_arena != NULL, out_builder != NULL,
  *               capacity_bytes in [KIRA_DXVK_CACHE_HEADER_SIZE, KIRA_DXVK_MAX_CACHE_BYTES].
- *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-backed shader/state cache arena (no 4 MiB cap)
+ *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-backed shader/state cache arena
  *               and initializes *out_builder; fails closed and frees arena on error.
  *   terminates: O(1) mmap/madvise.
  *   effects:    allocates *out_arena and mutates *out_builder.

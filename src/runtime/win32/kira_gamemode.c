@@ -1154,7 +1154,8 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
                                         const char *data,
                                         size_t len,
                                         int *out_errno) {
-    if (dir_fd < 0 || name == NULL || name[0] == '\0' || data == NULL || len == 0u) {
+    if (dir_fd < 0 || name == NULL || name[0] == '\0' || data == NULL || len == 0u ||
+        strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
         if (out_errno != NULL) {
             *out_errno = EINVAL;
         }
@@ -1215,7 +1216,7 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
 /*
  * Contract: kira_gm_read_cgroup_v2_path
  *   requires:   pid > 1, out_rel != NULL, out_cap >= 2.
- *   ensures:    extracts unified cgroup v2 relative path from /proc/<pid>/cgroup, rejecting '..' and control chars.
+ *   ensures:    extracts unified cgroup v2 relative path from /proc/<pid>/cgroup, rejecting '..', NUL, and control chars.
  *   terminates: bounded by 1024-byte procfs read.
  *   effects:    read-only procfs probe; mutates out_rel[0..out_cap-1] only.
  */
@@ -1227,7 +1228,7 @@ static bool kira_gm_read_cgroup_v2_path(pid_t pid, char *out_rel, size_t out_cap
 
     char proc_path[64];
     int np = snprintf(proc_path, sizeof(proc_path), "/proc/%ld/cgroup", (long)pid);
-    if (np < 0 || (size_t)np >= sizeof(proc_path)) {
+    if (np <= 0 || (size_t)np >= sizeof(proc_path)) {
         return false;
     }
 
@@ -1247,12 +1248,12 @@ static bool kira_gm_read_cgroup_v2_path(pid_t pid, char *out_rel, size_t out_cap
         if (line_len >= 4u && p[0] == '0' && p[1] == ':' && p[2] == ':' && p[3] == '/') {
             const char *rel = p + 3;
             size_t rel_len = line_len - 3u;
-            if (rel_len >= out_cap) {
+            if (rel_len == 0u || rel_len >= out_cap || rel[0] != '/') {
                 return false;
             }
             for (size_t i = 0u; i < rel_len; ++i) {
                 unsigned char ch = (unsigned char)rel[i];
-                if (ch < 0x20u || ch == 0x7Fu) {
+                if (ch < 0x20u || ch == 0x7Fu || ch == '\\') {
                     return false;
                 }
                 if (i + 1u < rel_len && rel[i] == '.' && rel[i + 1u] == '.') {
@@ -1261,6 +1262,10 @@ static bool kira_gm_read_cgroup_v2_path(pid_t pid, char *out_rel, size_t out_cap
             }
             memcpy(out_rel, rel, rel_len);
             out_rel[rel_len] = '\0';
+            if (strlen(out_rel) != rel_len) {
+                out_rel[0] = '\0';
+                return false;
+            }
             return true;
         }
 
@@ -1281,6 +1286,9 @@ static bool kira_gm_read_cgroup_v2_path(pid_t pid, char *out_rel, size_t out_cap
  *   effects:    mutates buf[0..buf_cap-1] only.
  */
 static int kira_gm_format_uclamp_pct(uint32_t uclamp_val, char *buf, size_t buf_cap) {
+    if (buf != NULL && buf_cap > 0u) {
+        buf[0] = '\0';
+    }
     if (buf == NULL || buf_cap < 8u || uclamp_val > KIRA_GM_UCLAMP_MAX) {
         return KIRA_GM_ERR_INVALID;
     }
@@ -1294,6 +1302,7 @@ static int kira_gm_format_uclamp_pct(uint32_t uclamp_val, char *buf, size_t buf_
         n = snprintf(buf, buf_cap, "%u.%02u\n", (unsigned int)(bp / 100u), (unsigned int)(bp % 100u));
     }
     if (n < 0 || (size_t)n >= buf_cap) {
+        buf[0] = '\0';
         return KIRA_GM_ERR_TRUNCATED;
     }
     return KIRA_GM_OK;
@@ -1311,13 +1320,18 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
                                            uint32_t uclamp_min,
                                            uint32_t uclamp_max,
                                            kira_gm_target_report_t *rep) {
-    if (pid <= 1 || rep == NULL ||
-        uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+    if (rep == NULL) {
+        return;
+    }
+    if (pid <= 1 || uclamp_min > uclamp_max || uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        rep->fallback_unprivileged = true;
+        rep->last_errno = EINVAL;
         return;
     }
 
     char rel[256];
-    if (!kira_gm_read_cgroup_v2_path(pid, rel, sizeof(rel))) {
+    if (!kira_gm_read_cgroup_v2_path(pid, rel, sizeof(rel)) ||
+        rel[0] != '/' || strstr(rel, "..") != NULL) {
         rep->fallback_unprivileged = true;
         return;
     }
@@ -1385,6 +1399,9 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
                 rep->last_errno = err_min;
             }
         }
+    } else {
+        rep->fallback_unprivileged = true;
+        rep->last_errno = EINVAL;
     }
 
     close(cg_dir_fd);
@@ -1841,11 +1858,11 @@ int8_t kira_gm_thermal_headroom_i8(int32_t temp_mc,
 
 /*
  * Contract: kira_gm_apply_plan_batch_l3
- *   requires:   pids != NULL, pid_count > 0, kira_gm_validate_plan(plan),
- *               uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   requires:   pids != NULL, pid_count > 0, pids[i] >= 0 && pids[i] != 1,
+ *               kira_gm_validate_plan(plan), uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
  *   ensures:    applies plan across pids[0..pid_count), backing >= 16-entry
- *               staging via 2 MiB HugePage arena (no 4 MiB cap) and returning
- *               count of successfully targeted PIDs.
+ *               staging via 2 MiB MADV_HUGEPAGE arena and returning
+ *               count of successfully targeted PIDs, or KIRA_GM_ERR_INVALID on invalid input.
  *   terminates: bounded by pid_count.
  *   effects:    may allocate/free HugePage arena; mutates target processes and out_reports.
  */
@@ -1862,6 +1879,12 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
 
     if (pid_count > (size_t)INT_MAX || pid_count > SIZE_MAX / sizeof(kira_gm_target_report_t)) {
         return KIRA_GM_ERR_INVALID;
+    }
+
+    for (size_t i = 0u; i < pid_count; ++i) {
+        if (pids[i] < 0 || pids[i] == 1) {
+            return KIRA_GM_ERR_INVALID;
+        }
     }
 
     kira_huge_buf_t arena = { 0 };
@@ -1883,7 +1906,9 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     for (size_t i = 0u; i < pid_count; ++i) {
         memset(&reps[i], 0, sizeof(reps[i]));
         if (kira_gm_apply_plan_target(pids[i], plan, uclamp_min, uclamp_max, &reps[i]) == KIRA_GM_OK) {
-            applied_count++;
+            if (applied_count < INT_MAX) {
+                applied_count++;
+            }
         }
     }
 
