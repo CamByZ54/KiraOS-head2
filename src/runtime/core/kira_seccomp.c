@@ -1267,11 +1267,12 @@ int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
     arena->insn_cap = (total_len - policy_aligned) / sizeof(struct sock_filter);
     arena->insn_len = 0U;
 
-    int rc = kira_seccomp_policy_init(arena->policy, resolved_arch, default_action);
-    if (rc != KIRA_SECCOMP_OK) {
-        kira_seccomp_arena_free(arena);
-        return rc;
-    }
+    /* arena->buf.ptr is already zero-initialized by kira_huge_alloc_tier(..., true, ...),
+     * and resolved_arch / default_action are already validated above. */
+    arena->policy->arch = resolved_arch;
+    arena->policy->arch_mismatch_action = KIRA_SECCOMP_KILL();
+    arena->policy->default_action = default_action;
+    arena->policy->rule_count = 0U;
     return KIRA_SECCOMP_OK;
 }
 

@@ -1034,7 +1034,7 @@ int kira_ll_domain_arena_init(kira_ll_domain_arena_t *arena) {
     arena->arena_mapped_len = buf.mapped_len;
     arena->arena_hugepage = buf.hugepage_hint;
     arena->dom = (kira_ll_domain_t *)buf.ptr;
-    kira_ll_domain_init(arena->dom);
+    /* buf.ptr is already zero-initialized by kira_huge_alloc_tier(..., true, ...). */
     return KIRA_LL_OK;
 }
 

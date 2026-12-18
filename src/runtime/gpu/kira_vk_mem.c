@@ -1932,35 +1932,33 @@ kira_vkmem_status_t kira_vkmem_res_advance_timeline(
     }
 
     uint32_t reclaimed = 0u;
+    const bool check_lru = (pressure_q7 >= KIRA_VKMEM_RES_PRESSURE_THRESHOLD);
+    uint32_t lru_idx = KIRA_VKMEM_RES_INVALID_INDEX;
+    uint64_t lru_tick = UINT64_MAX;
     for (uint32_t i = 0u; i < tbl->capacity; ++i) {
         const kira_vkmem_res_slot_t *slot = &tbl->slots[i];
-        if (slot->active && slot->state == KIRA_VKMEM_RES_RETIRED) {
+        if (!slot->active) {
+            continue;
+        }
+        if (slot->state == KIRA_VKMEM_RES_RETIRED) {
             if (!slot->has_submit_seq || tbl->retired_seq >= slot->submit_seq) {
                 kira_vkmem_res_reclaim_slot(tbl, i);
                 reclaimed += 1u;
             }
+        } else if (check_lru &&
+                   slot->state == KIRA_VKMEM_RES_UNPINNED &&
+                   (!slot->has_submit_seq || slot->submit_seq <= tbl->retired_seq)) {
+            if (lru_idx == KIRA_VKMEM_RES_INVALID_INDEX ||
+                slot->last_used_tick < lru_tick) {
+                lru_tick = slot->last_used_tick;
+                lru_idx = i;
+            }
         }
     }
 
-    if (pressure_q7 >= KIRA_VKMEM_RES_PRESSURE_THRESHOLD) {
-        uint32_t lru_idx = KIRA_VKMEM_RES_INVALID_INDEX;
-        uint64_t lru_tick = UINT64_MAX;
-        for (uint32_t i = 0u; i < tbl->capacity; ++i) {
-            const kira_vkmem_res_slot_t *slot = &tbl->slots[i];
-            if (slot->active &&
-                slot->state == KIRA_VKMEM_RES_UNPINNED &&
-                (!slot->has_submit_seq || slot->submit_seq <= tbl->retired_seq)) {
-                if (lru_idx == KIRA_VKMEM_RES_INVALID_INDEX ||
-                    slot->last_used_tick < lru_tick) {
-                    lru_tick = slot->last_used_tick;
-                    lru_idx = i;
-                }
-            }
-        }
-        if (lru_idx != KIRA_VKMEM_RES_INVALID_INDEX) {
-            kira_vkmem_res_reclaim_slot(tbl, lru_idx);
-            reclaimed += 1u;
-        }
+    if (lru_idx != KIRA_VKMEM_RES_INVALID_INDEX) {
+        kira_vkmem_res_reclaim_slot(tbl, lru_idx);
+        reclaimed += 1u;
     }
 
     if (out_reclaimed != NULL) {

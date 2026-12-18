@@ -763,26 +763,22 @@ int kira_dyld4_parse_starts_in_image(const uint8_t *fixups_buf, size_t fixups_le
  *   terminates: O(seg_count)
  *   effects:    writes *out_seg.
  */
-int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_len,
-                                       const kira_dyld4_fixups_hdr_t *hdr,
-                                       uint32_t seg_index,
-                                       kira_dyld4_seg_starts_t *out_seg) {
-    uint32_t seg_count = 0U;
+static int kira_dyld4_parse_starts_in_segment_checked(const uint8_t *fixups_buf,
+                                                      size_t fixups_len,
+                                                      const kira_dyld4_fixups_hdr_t *hdr,
+                                                      uint32_t seg_count,
+                                                      uint32_t seg_index,
+                                                      kira_dyld4_seg_starts_t *out_seg) {
     uint32_t seg_off_rel;
     size_t seg_abs;
     kira_dyld4_seg_starts_t seg;
     uint64_t min_size;
-    int rc;
 
     if (out_seg == NULL) {
         return KIRA_DYLD4_ERR_ARG;
     }
     memset(out_seg, 0, sizeof(*out_seg));
 
-    rc = kira_dyld4_parse_starts_in_image(fixups_buf, fixups_len, hdr, &seg_count);
-    if (rc != KIRA_DYLD4_OK) {
-        return rc;
-    }
     if (seg_index >= seg_count) {
         return KIRA_DYLD4_ERR_BOUNDS;
     }
@@ -821,6 +817,26 @@ int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_
 
     *out_seg = seg;
     return KIRA_DYLD4_OK;
+}
+
+int kira_dyld4_parse_starts_in_segment(const uint8_t *fixups_buf, size_t fixups_len,
+                                       const kira_dyld4_fixups_hdr_t *hdr,
+                                       uint32_t seg_index,
+                                       kira_dyld4_seg_starts_t *out_seg) {
+    uint32_t seg_count = 0U;
+    int rc;
+
+    if (out_seg == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(out_seg, 0, sizeof(*out_seg));
+
+    rc = kira_dyld4_parse_starts_in_image(fixups_buf, fixups_len, hdr, &seg_count);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+    return kira_dyld4_parse_starts_in_segment_checked(
+        fixups_buf, fixups_len, hdr, seg_count, seg_index, out_seg);
 }
 
 /*
@@ -1613,7 +1629,8 @@ int kira_dyld4_apply_mapped_segments(kira_dyld4_mapped_segment_t *segments,
             kira_dyld4_import_table_free(&imp_table);
             return KIRA_DYLD4_ERR_ARG;
         }
-        rc = kira_dyld4_parse_starts_in_segment(fixups_buf, fixups_len, &hdr, i, &seg_starts);
+        rc = kira_dyld4_parse_starts_in_segment_checked(
+            fixups_buf, fixups_len, &hdr, fixup_seg_count, i, &seg_starts);
         if (rc != KIRA_DYLD4_OK) {
             kira_dyld4_import_table_free(&imp_table);
             return rc;

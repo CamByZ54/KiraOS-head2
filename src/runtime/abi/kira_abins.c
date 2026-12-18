@@ -718,7 +718,8 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
         !abins_ptr_is_aligned(req, _Alignof(kira_abins_open_req_t))) {
         return KIRA_ABINS_ERR_INVAL;
     }
-    if (!abins_lib_name_is_valid(req->lib_name, NULL)) {
+    size_t lib_name_len = 0u;
+    if (!abins_lib_name_is_valid(req->lib_name, &lib_name_len)) {
         return KIRA_ABINS_ERR_INVAL;
     }
 
@@ -770,8 +771,20 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
         return KIRA_ABINS_ERR_NS_DENIED;
     }
 
-    /* 6. Lookup pinned library record via SipHash-2-4 */
-    const kira_abins_lib_t *lib = kira_abins_lookup_lib(ctx, req->target_ns, req->lib_name);
+    /* 6. Lookup pinned library record via SipHash-2-4 (reusing validated ctx/ns/name_len) */
+    uint64_t name_hash = kira_abins_siphash24(
+        (const uint8_t *)req->lib_name, lib_name_len, ctx->sip_key);
+    const kira_abins_lib_t *lib = NULL;
+    if (ctx->ext_libs != NULL) {
+        lib = abins_table_lookup(ctx->ext_libs, ctx->ext_lib_cap,
+                                 req->target_ns, name_hash,
+                                 req->lib_name, lib_name_len);
+    }
+    if (lib == NULL && ctx->lib_count > 0u) {
+        lib = abins_table_lookup(ctx->libs, KIRA_ABINS_MAX_LIBS,
+                                 req->target_ns, name_hash,
+                                 req->lib_name, lib_name_len);
+    }
     if (lib == NULL) {
         return KIRA_ABINS_ERR_NOT_FOUND;
     }

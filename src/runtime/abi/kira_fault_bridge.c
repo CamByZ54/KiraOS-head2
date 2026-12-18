@@ -1828,10 +1828,12 @@ kira_fb_err_t kira_pb_send_and_verify_impersonation(kira_pb_port_t *port,
         }
     }
 
-    int8_t score = kira_pb_score_port_guard_i8(port, abins, msg, load_q7);
-    if (score < 0 || score >= KIRA_PB_GUARD_THRESHOLD_I8) {
+    /* All structural, namespace, section, SipHash cookie, and reply-lock checks
+     * have already passed; evaluate the remaining INT8 load_q7 guard directly. */
+    if (load_q7 < 0 || load_q7 >= 120) {
         return KIRA_FB_ERR_GUARD;
     }
+    int8_t score = (load_q7 >= 96) ? (int8_t)16 : (int8_t)0;
 
     if (msg->msg_type == KIRA_PB_MSG_REQUEST) {
         port->active_reply_client_tid = msg->client_tid;

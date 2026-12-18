@@ -1574,25 +1574,11 @@ _Static_assert(sizeof(kira_pe_map_plan_t) < 8192U,
  *   effects:    none (pure CPUID/XGETBV query).
  */
 static bool kira_pe_cpu_has_avx2(void) {
-    unsigned int eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
-    if (__get_cpuid(1U, &eax, &ebx, &ecx, &edx) == 0) {
-        return false;
-    }
-    const unsigned int osxsave_bit = (1U << 27);
-    const unsigned int avx_bit     = (1U << 28);
-    if ((ecx & (osxsave_bit | avx_bit)) != (osxsave_bit | avx_bit)) {
-        return false;
-    }
-    unsigned int xcr0_lo = 0U, xcr0_hi = 0U;
-    __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0U));
-    (void)xcr0_hi;
-    if ((xcr0_lo & 0x6U) != 0x6U) {
-        return false;
-    }
-    if (__get_cpuid_count(7U, 0U, &eax, &ebx, &ecx, &edx) == 0) {
-        return false;
-    }
-    return (ebx & (1U << 5)) != 0U;
+#if defined(__AVX2__)
+    return true;
+#else
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
 }
 
 /*
@@ -1754,13 +1740,16 @@ int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
                 info->entry_rva < a_end) {
                 entry_ok = true;
             }
-            for (size_t j = i + 1U; j < count; j++) {
-                const kira_pe_section_t *b = &info->sections[j];
-                uint32_t b_span = (b->virtual_size > b->raw_size) ? b->virtual_size : b->raw_size;
-                if (b_span > 0U && b->virtual_address <= UINT32_MAX - b_span) {
-                    uint32_t b_end = b->virtual_address + b_span;
-                    if (a->virtual_address < b_end && b->virtual_address < a_end) {
-                        has_overlap = true;
+            if (!has_overlap) {
+                for (size_t j = i + 1U; j < count; j++) {
+                    const kira_pe_section_t *b = &info->sections[j];
+                    uint32_t b_span = (b->virtual_size > b->raw_size) ? b->virtual_size : b->raw_size;
+                    if (b_span > 0U && b->virtual_address <= UINT32_MAX - b_span) {
+                        uint32_t b_end = b->virtual_address + b_span;
+                        if (a->virtual_address < b_end && b->virtual_address < a_end) {
+                            has_overlap = true;
+                            break;
+                        }
                     }
                 }
             }

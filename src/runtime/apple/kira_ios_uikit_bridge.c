@@ -1718,10 +1718,13 @@ int kira_uikit_layer_table_hit_test(const kira_uikit_layer_table_t *table,
         if (!n->user_interaction_enabled) {
             continue;
         }
-        if (!node_effectively_visible(table, i)) {
+        if (found && n->z_order < best_z) {
             continue;
         }
         if (!node_contains_point(n, x_px, y_px)) {
+            continue;
+        }
+        if (!node_effectively_visible(table, i)) {
             continue;
         }
         /* Check clipping ancestors */
@@ -1784,10 +1787,10 @@ int kira_uikit_layer_table_build_commit_list(const kira_uikit_layer_table_t *tab
     uint32_t n = 0U;
     for (uint32_t i = 0U; i < table->count; ++i) {
         const kira_uikit_layer_node_t *node = &table->nodes[i];
-        if (!node_effectively_visible(table, i)) {
+        if (!node->has_surface && !node->needs_display) {
             continue;
         }
-        if (!node->has_surface && !node->needs_display) {
+        if (!node_effectively_visible(table, i)) {
             continue;
         }
         if (n >= max_indices) {

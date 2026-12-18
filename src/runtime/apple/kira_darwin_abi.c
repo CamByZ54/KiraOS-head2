@@ -192,23 +192,37 @@ const kira_darwin_syscall_map_t *kira_darwin_syscall_lookup(uint32_t darwin_nr) 
         return NULL;
     }
     if (sc_class == 0U || sc_class == KIRA_DARWIN_CLASS_BSD) {
+        size_t lo = 0U;
+        size_t hi = 32U;
         if (sc_num > KIRA_DARWIN_BSD_MAX_NR) {
             return NULL;
         }
         key = KIRA_DARWIN_CLASS_BSD | sc_num;
-    } else if (sc_class == KIRA_DARWIN_CLASS_MACH) {
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2U;
+            uint32_t mid_key = k_darwin_syscall_lut[mid].darwin_nr;
+            if (mid_key == key) {
+                return &k_darwin_syscall_lut[mid];
+            }
+            if (mid_key < key) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        return NULL;
+    }
+    if (sc_class == KIRA_DARWIN_CLASS_MACH) {
         if (sc_num > KIRA_DARWIN_MACH_MAX_NR) {
             return NULL;
         }
         key = darwin_nr;
-    } else {
-        return NULL;
-    }
-
-    for (size_t i = 0U; i < KIRA_DARWIN_SYSCALL_LUT_COUNT; i++) {
-        if (k_darwin_syscall_lut[i].darwin_nr == key) {
-            return &k_darwin_syscall_lut[i];
+        for (size_t i = 32U; i < KIRA_DARWIN_SYSCALL_LUT_COUNT; i++) {
+            if (k_darwin_syscall_lut[i].darwin_nr == key) {
+                return &k_darwin_syscall_lut[i];
+            }
         }
+        return NULL;
     }
     return NULL;
 }
