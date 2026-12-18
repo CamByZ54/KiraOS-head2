@@ -91,9 +91,17 @@ _Static_assert(sizeof(kira_fb_sud_bounds_t) < 65536u,
                "kira_fb_sud_bounds_t must stay below 64 KiB stack frame limit");
 _Static_assert(sizeof(kira_fb_step_in_t) < 65536u,
                "kira_fb_step_in_t must stay below 64 KiB stack frame limit");
+_Static_assert(sizeof(kira_pb_msg_hdr_t) == 64u,
+               "kira_pb_msg_hdr_t must be exactly 64 B");
+_Static_assert(sizeof(kira_pb_proof_rec_t) == 48u,
+               "kira_pb_proof_rec_t must be exactly 48 B");
+_Static_assert(sizeof(kira_pb_port_t) < 4096u,
+               "kira_pb_port_t must stay below 4 KiB");
 _Static_assert(sizeof(kira_fb_unwind_entry_t[128]) + sizeof(kira_fb_arena_view_t) +
                    sizeof(kira_fb_unwind_ctx_t) + sizeof(kira_fb_veh_ring_t) +
-                   sizeof(kira_fb_user_dispatch_req_t) + sizeof(kira_fb_user_dispatch_plan_t) < 65536u,
+                   sizeof(kira_fb_user_dispatch_req_t) + sizeof(kira_fb_user_dispatch_plan_t) +
+                   sizeof(kira_abins_ctx_t) + sizeof(kira_pb_port_t) +
+                   sizeof(kira_pb_msg_hdr_t) + (2u * sizeof(kira_pb_proof_rec_t)) < 65536u,
                "combined fault_bridge selftest structs must stay below 64 KiB stack frame limit");
 
 /*
@@ -1497,6 +1505,370 @@ static kira_fb_err_t kira_fb_step_unwind_l3(const kira_fb_arena_view_t *view,
 }
 
 /*
+ * Contract: kira_pb_store16_le / kira_pb_store32_le / kira_pb_store64_le
+ *   requires:   dst points to 2, 4, or 8 writable bytes respectively.
+ *   ensures:    encodes v in little-endian byte order into dst.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates dst[0..1], dst[0..3], or dst[0..7].
+ */
+static inline void kira_pb_store16_le(uint8_t *dst, uint16_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void kira_pb_store32_le(uint8_t *dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static inline void kira_pb_store64_le(uint8_t *dst, uint64_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+    dst[4] = (uint8_t)((v >> 32) & 0xFFu);
+    dst[5] = (uint8_t)((v >> 40) & 0xFFu);
+    dst[6] = (uint8_t)((v >> 48) & 0xFFu);
+    dst[7] = (uint8_t)((v >> 56) & 0xFFu);
+}
+
+/*
+ * Contract: kira_pb_port_is_valid
+ *   requires:   port is NULL or points to a kira_pb_port_t.
+ *   ensures:    returns true iff port is non-NULL, carries KIRA_PB_MAGIC, is connected,
+ *               has a >= 2 MiB section_size and non-zero section_base, and valid namespace IDs.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only check).
+ */
+static inline bool kira_pb_port_is_valid(const kira_pb_port_t *port) {
+    if (port == NULL ||
+        port->magic != KIRA_PB_MAGIC ||
+        port->connected != 1u ||
+        port->section_base == 0ULL ||
+        port->section_size < (uint64_t)KIRA_HUGEPAGE_SIZE ||
+        port->caller_ns >= KIRA_ABINS_MAX_NS ||
+        port->target_ns >= KIRA_ABINS_MAX_NS ||
+        port->reply_pending > 1u) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_pb_ns_1hop_allowed
+ *   requires:   abins is NULL or points to a kira_abins_ctx_t.
+ *   ensures:    returns true iff abins carries KIRA_ABINS_MAGIC, caller_ns and target_ns
+ *               are registered in abins->ns_present_mask, and either caller_ns == target_ns
+ *               or direct 1-hop bit target_ns is set in caller's allow_mask (non-transitive).
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only check).
+ */
+static inline bool kira_pb_ns_1hop_allowed(const kira_abins_ctx_t *abins,
+                                           uint32_t caller_ns,
+                                           uint32_t target_ns) {
+    if (abins == NULL || abins->magic != KIRA_ABINS_MAGIC ||
+        caller_ns >= KIRA_ABINS_MAX_NS || target_ns >= KIRA_ABINS_MAX_NS) {
+        return false;
+    }
+    if ((abins->ns_present_mask & (1u << caller_ns)) == 0u ||
+        (abins->ns_present_mask & (1u << target_ns)) == 0u) {
+        return false;
+    }
+    const kira_abins_ns_t *caller = &abins->namespaces[caller_ns];
+    const kira_abins_ns_t *target = &abins->namespaces[target_ns];
+    if (caller->ns_id != caller_ns || target->ns_id != target_ns) {
+        return false;
+    }
+    if (caller_ns != target_ns && (caller->allow_mask & (1u << target_ns)) == 0u) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_pb_section_range_valid
+ *   requires:   port is valid, msg != NULL.
+ *   ensures:    returns true iff either no section view is referenced (flag unset and
+ *               section_len == 0) or [section_offset, section_offset + section_len)
+ *               fits without overflow inside [0, port->section_size].
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure read-only check).
+ */
+static inline bool kira_pb_section_range_valid(const kira_pb_port_t *port,
+                                               const kira_pb_msg_hdr_t *msg) {
+    if ((msg->flags & KIRA_PB_MSG_FLAG_SECTION_VIEW) == 0u && msg->section_len == 0ULL) {
+        return true;
+    }
+    if (msg->section_len == 0ULL ||
+        msg->section_offset > port->section_size ||
+        msg->section_len > (port->section_size - msg->section_offset)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_pb_ct_diff_u64
+ *   requires:   none.
+ *   ensures:    returns 0ULL iff a == b, non-zero otherwise, without data-dependent branches.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
+static inline uint64_t kira_pb_ct_diff_u64(uint64_t a, uint64_t b) {
+    uint64_t diff = 0ULL;
+    for (unsigned int i = 0u; i < 8u; ++i) {
+        uint64_t ba = (a >> (i * 8u)) & 0xFFULL;
+        uint64_t bb = (b >> (i * 8u)) & 0xFFULL;
+        diff |= (ba ^ bb);
+    }
+    return diff;
+}
+
+/*
+ * Contract: kira_pb_port_bind_huge_section
+ *   requires:   port != NULL, buf != NULL, key != NULL (16 bytes),
+ *               caller_ns < KIRA_ABINS_MAX_NS, target_ns < KIRA_ABINS_MAX_NS,
+ *               kira_huge_truss_buf_valid(buf, KIRA_HUGEPAGE_SIZE) and
+ *               buf->mapped_len >= KIRA_HUGEPAGE_SIZE (no 4 MiB cap).
+ *   ensures:    on KIRA_FB_OK, initializes *port bound to buf's HugePage section with
+ *               KIRA_PB_MAGIC, sip_key == key[0..15], connected = 1, and cleared reply lock;
+ *               returns KIRA_FB_ERR_INVALID without partial state on invalid inputs.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates *port only on KIRA_FB_OK; zero heap allocation, zero static state.
+ */
+kira_fb_err_t kira_pb_port_bind_huge_section(kira_pb_port_t *port,
+                                             const kira_huge_buf_t *buf,
+                                             uint32_t caller_ns,
+                                             uint32_t target_ns,
+                                             const uint8_t key[16]) {
+    if (port == NULL || key == NULL ||
+        caller_ns >= KIRA_ABINS_MAX_NS || target_ns >= KIRA_ABINS_MAX_NS) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (!kira_huge_truss_buf_valid(buf, KIRA_HUGEPAGE_SIZE) ||
+        buf->mapped_len < KIRA_HUGEPAGE_SIZE) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    memset(port, 0, sizeof(*port));
+    port->magic = KIRA_PB_MAGIC;
+    port->state = 1u;
+    port->caller_ns = caller_ns;
+    port->target_ns = target_ns;
+    port->section_base = (uint64_t)(uintptr_t)buf->ptr;
+    port->section_size = (uint64_t)buf->mapped_len;
+    memcpy(port->sip_key, key, sizeof(port->sip_key));
+    port->connected = 1u;
+    port->reply_pending = 0u;
+    return KIRA_FB_OK;
+}
+
+/*
+ * Contract: kira_pb_compute_cookie
+ *   requires:   port is valid and bound; msg != NULL.
+ *   ensures:    returns 64-bit SipHash-2-4 guard_cookie over port->section_base and
+ *               msg metadata fields (excluding msg->guard_cookie), or 0ULL on invalid args.
+ *   terminates: always, in O(1) time.
+ *   effects:    pure; zero heap allocation, zero static state.
+ */
+uint64_t kira_pb_compute_cookie(const kira_pb_port_t *port,
+                                const kira_pb_msg_hdr_t *msg) {
+    if (!kira_pb_port_is_valid(port) || msg == NULL) {
+        return 0ULL;
+    }
+    uint8_t buf[64];
+    memset(buf, 0, sizeof(buf));
+    kira_pb_store64_le(&buf[0], port->section_base);
+    kira_pb_store64_le(&buf[8], msg->msg_id);
+    kira_pb_store64_le(&buf[16], msg->client_tid);
+    kira_pb_store64_le(&buf[24], msg->server_tid);
+    kira_pb_store64_le(&buf[32], msg->section_offset);
+    kira_pb_store64_le(&buf[40], msg->section_len);
+    kira_pb_store32_le(&buf[48], msg->caller_ns);
+    kira_pb_store32_le(&buf[52], msg->target_ns);
+    kira_pb_store16_le(&buf[56], msg->msg_type);
+    kira_pb_store16_le(&buf[58], msg->flags);
+    kira_pb_store32_le(&buf[60], msg->total_len);
+    return kira_abins_siphash24(buf, sizeof(buf), port->sip_key);
+}
+
+/*
+ * Contract: kira_pb_score_port_guard_i8
+ *   requires:   port, abins, msg may be NULL or point to valid structures; load_q7 in [0, 127].
+ *   ensures:    0-float INT8 guard scorer returning [0, 127] (fail-closed 127 on NULL/invalid
+ *               port or abins or msg, or load_q7 < 0 || load_q7 >= 120).
+ *               Returns < 64 only when message length <= 512, 1-hop abins policy holds,
+ *               SipHash guard_cookie matches, section range fits, and REPLY matches
+ *               (active_reply_client_tid, active_reply_msg_id).
+ *   terminates: always, in O(1) time.
+ *   effects:    pure; zero floating-point operations, zero memory mutation.
+ */
+int8_t kira_pb_score_port_guard_i8(const kira_pb_port_t *port,
+                                   const kira_abins_ctx_t *abins,
+                                   const kira_pb_msg_hdr_t *msg,
+                                   int8_t load_q7) {
+    if (!kira_pb_port_is_valid(port) ||
+        abins == NULL || abins->magic != KIRA_ABINS_MAGIC ||
+        msg == NULL || load_q7 < 0 || load_q7 >= 120) {
+        return (int8_t)127;
+    }
+
+    int32_t score = 0;
+
+    if (msg->total_len < (uint32_t)sizeof(kira_pb_msg_hdr_t) ||
+        msg->total_len > KIRA_PB_MAX_MSG_BYTES) {
+        score += 64;
+    }
+    if (msg->msg_type != KIRA_PB_MSG_REQUEST && msg->msg_type != KIRA_PB_MSG_REPLY) {
+        score += 64;
+    }
+    if ((msg->flags & KIRA_PB_MSG_FLAG_KERNELMODE) != 0u ||
+        (msg->flags & ~KIRA_PB_MSG_FLAG_ALL) != 0u) {
+        score += 64;
+    }
+    if (msg->msg_id == 0ULL || msg->client_tid == 0ULL || msg->server_tid == 0ULL) {
+        score += 48;
+    }
+    if (msg->caller_ns != port->caller_ns || msg->target_ns != port->target_ns ||
+        !kira_pb_ns_1hop_allowed(abins, msg->caller_ns, msg->target_ns)) {
+        score += 64;
+    }
+    if (!kira_pb_section_range_valid(port, msg)) {
+        score += 64;
+    }
+    uint64_t expected_cookie = kira_pb_compute_cookie(port, msg);
+    if (kira_pb_ct_diff_u64(expected_cookie, msg->guard_cookie) != 0ULL) {
+        score += 64;
+    }
+    if (msg->msg_type == KIRA_PB_MSG_REPLY) {
+        if (port->reply_pending == 0u ||
+            msg->client_tid != port->active_reply_client_tid ||
+            msg->msg_id != port->active_reply_msg_id) {
+            score += 64;
+        }
+    }
+    if (load_q7 >= 96) {
+        score += 16;
+    }
+
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_pb_send_and_verify_impersonation
+ *   requires:   port != NULL (bound), abins != NULL (valid), msg != NULL, out_proof != NULL.
+ *   ensures:    fail-closed enforcement of:
+ *               (1) total_len in [sizeof(kira_pb_msg_hdr_t), KIRA_PB_MAX_MSG_BYTES (512)],
+ *               (2) valid msg_type and flags (rejects KIRA_PB_MSG_FLAG_KERNELMODE),
+ *               (3) non-transitive 1-hop abins namespace policy,
+ *               (4) SipHash-2-4 guard_cookie constant-time match,
+ *               (5) section view bounds within [0, port->section_size] (no 4 MiB cap),
+ *               (6) exact (active_reply_client_tid, active_reply_msg_id) impersonation lock on REPLY,
+ *               (7) INT8 guard score < 64.
+ *               On KIRA_FB_OK, updates port reply-lock & proof chain and writes 48 B *out_proof.
+ *               On error, *port is unmodified and *out_proof is zeroed.
+ *   terminates: always, in O(1) time.
+ *   effects:    mutates *port and *out_proof; zero heap allocations, zero static state.
+ */
+kira_fb_err_t kira_pb_send_and_verify_impersonation(kira_pb_port_t *port,
+                                                    const kira_abins_ctx_t *abins,
+                                                    const kira_pb_msg_hdr_t *msg,
+                                                    int8_t load_q7,
+                                                    kira_pb_proof_rec_t *out_proof) {
+    if (out_proof == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+
+    if (!kira_pb_port_is_valid(port) ||
+        abins == NULL || abins->magic != KIRA_ABINS_MAGIC ||
+        msg == NULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+
+    if (msg->total_len > KIRA_PB_MAX_MSG_BYTES) {
+        return KIRA_FB_ERR_MSG_TOO_LONG;
+    }
+    if (msg->total_len < (uint32_t)sizeof(kira_pb_msg_hdr_t)) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (msg->msg_type != KIRA_PB_MSG_REQUEST && msg->msg_type != KIRA_PB_MSG_REPLY) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if ((msg->flags & KIRA_PB_MSG_FLAG_KERNELMODE) != 0u ||
+        (msg->flags & ~KIRA_PB_MSG_FLAG_ALL) != 0u) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (msg->msg_id == 0ULL || msg->client_tid == 0ULL || msg->server_tid == 0ULL) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (!kira_pb_section_range_valid(port, msg)) {
+        return KIRA_FB_ERR_INVALID;
+    }
+    if (msg->caller_ns != port->caller_ns || msg->target_ns != port->target_ns ||
+        !kira_pb_ns_1hop_allowed(abins, msg->caller_ns, msg->target_ns)) {
+        return KIRA_FB_ERR_NS_DENIED;
+    }
+
+    uint64_t expected_cookie = kira_pb_compute_cookie(port, msg);
+    if (kira_pb_ct_diff_u64(expected_cookie, msg->guard_cookie) != 0ULL) {
+        return KIRA_FB_ERR_COOKIE;
+    }
+
+    if (msg->msg_type == KIRA_PB_MSG_REPLY) {
+        if (port->reply_pending == 0u ||
+            msg->client_tid != port->active_reply_client_tid ||
+            msg->msg_id != port->active_reply_msg_id) {
+            return KIRA_FB_ERR_IMPERSONATE;
+        }
+    }
+
+    int8_t score = kira_pb_score_port_guard_i8(port, abins, msg, load_q7);
+    if (score < 0 || score >= KIRA_PB_GUARD_THRESHOLD_I8) {
+        return KIRA_FB_ERR_GUARD;
+    }
+
+    if (msg->msg_type == KIRA_PB_MSG_REQUEST) {
+        port->active_reply_client_tid = msg->client_tid;
+        port->active_reply_msg_id = msg->msg_id;
+        port->reply_pending = 1u;
+    } else {
+        port->reply_pending = 0u;
+        port->active_reply_client_tid = 0ULL;
+        port->active_reply_msg_id = 0ULL;
+    }
+
+    port->proof_seq++;
+    out_proof->seq = port->proof_seq;
+    out_proof->msg_id = msg->msg_id;
+    out_proof->client_tid = msg->client_tid;
+    out_proof->prev_hash = port->last_proof_hash;
+    out_proof->magic = KIRA_PB_PROOF_MAGIC;
+    out_proof->msg_type = msg->msg_type;
+    out_proof->guard_score = score;
+    out_proof->verdict = 1u;
+
+    uint8_t pbuf[40];
+    kira_pb_store64_le(&pbuf[0], out_proof->seq);
+    kira_pb_store64_le(&pbuf[8], out_proof->msg_id);
+    kira_pb_store64_le(&pbuf[16], out_proof->client_tid);
+    kira_pb_store64_le(&pbuf[24], out_proof->prev_hash);
+    kira_pb_store32_le(&pbuf[32], out_proof->magic);
+    kira_pb_store16_le(&pbuf[36], out_proof->msg_type);
+    pbuf[38] = (uint8_t)out_proof->guard_score;
+    pbuf[39] = out_proof->verdict;
+    out_proof->rec_hash = kira_abins_siphash24(pbuf, sizeof(pbuf), port->sip_key);
+    port->last_proof_hash = out_proof->rec_hash;
+
+    return KIRA_FB_OK;
+}
+
+/*
  * Contract: kira_fb_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff external arena view (> 64 entries), continuable SIGSYS,
@@ -1685,6 +2057,127 @@ int kira_fb_layer3_selftest(void) {
     (void)kira_fb_veh_ring_register;
     (void)kira_fb_step_unwind_l3;
 
+    /* 7. Kira-PortBridge: 512 B cap, 1-hop abins, SipHash cookie, impersonation lock, 6 MiB section */
+    static const uint8_t pb_key[16] = {
+        0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u,
+        0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu
+    };
+    kira_abins_ctx_t pb_abins;
+    if (kira_abins_ctx_init(&pb_abins, pb_key) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&pb_abins, KIRA_ABINS_NS_DARWIN_DYLD,
+                               (1u << KIRA_ABINS_NS_LINUX_ELF), KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&pb_abins, KIRA_ABINS_NS_LINUX_ELF,
+                               (1u << KIRA_ABINS_NS_WIN32_SXS), KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&pb_abins, KIRA_ABINS_NS_WIN32_SXS,
+                               0u, KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK) {
+        return -122;
+    }
+
+    if (!kira_huge_alloc_tier(arena_6m, KIRA_HUGE_TIER_2M, true, &huge_buf)) {
+        return -123;
+    }
+
+    kira_pb_port_t pb_port;
+    if (kira_pb_port_bind_huge_section(&pb_port, &huge_buf,
+                                       KIRA_ABINS_NS_DARWIN_DYLD,
+                                       KIRA_ABINS_NS_LINUX_ELF,
+                                       pb_key) != KIRA_FB_OK ||
+        pb_port.section_size < arena_6m) {
+        kira_huge_free(&huge_buf);
+        return -124;
+    }
+
+    kira_pb_msg_hdr_t pb_msg;
+    kira_pb_proof_rec_t pb_proof_req;
+    kira_pb_proof_rec_t pb_proof_rep;
+    memset(&pb_msg, 0, sizeof(pb_msg));
+    pb_msg.msg_id = 42ULL;
+    pb_msg.client_tid = 0x1001ULL;
+    pb_msg.server_tid = 0x2001ULL;
+    pb_msg.section_offset = (4ULL * 1024ULL * 1024ULL) + 64ULL; /* > 4 MiB offset */
+    pb_msg.section_len = 4096ULL;
+    pb_msg.caller_ns = KIRA_ABINS_NS_DARWIN_DYLD;
+    pb_msg.target_ns = KIRA_ABINS_NS_LINUX_ELF;
+    pb_msg.msg_type = KIRA_PB_MSG_REQUEST;
+    pb_msg.flags = KIRA_PB_MSG_FLAG_SECTION_VIEW;
+    pb_msg.total_len = 513u; /* > 512 B NT64 cap */
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+
+    /* Reject > 512 B message */
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_MSG_TOO_LONG) {
+        kira_huge_free(&huge_buf);
+        return -125;
+    }
+
+    /* Reject forged guard_cookie */
+    pb_msg.total_len = 256u;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg) ^ 1ULL;
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_COOKIE) {
+        kira_huge_free(&huge_buf);
+        return -126;
+    }
+
+    /* Valid 6 MiB section-backed REQUEST */
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_score_port_guard_i8(&pb_port, &pb_abins, &pb_msg, 0) != 0 ||
+        kira_pb_score_port_guard_i8(&pb_port, &pb_abins, &pb_msg, 120) != 127 ||
+        kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 16, &pb_proof_req) !=
+            KIRA_FB_OK ||
+        pb_proof_req.magic != KIRA_PB_PROOF_MAGIC ||
+        pb_proof_req.seq != 1ULL ||
+        pb_proof_req.prev_hash != 0ULL ||
+        pb_proof_req.rec_hash == 0ULL ||
+        pb_proof_req.verdict != 1u ||
+        pb_proof_req.guard_score >= KIRA_PB_GUARD_THRESHOLD_I8) {
+        kira_huge_free(&huge_buf);
+        return -127;
+    }
+
+    /* Reject stale/forged REPLY impersonation (wrong msg_id, then wrong client_tid) */
+    pb_msg.msg_type = KIRA_PB_MSG_REPLY;
+    pb_msg.msg_id = 41ULL;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_rep) !=
+        KIRA_FB_ERR_IMPERSONATE) {
+        kira_huge_free(&huge_buf);
+        return -128;
+    }
+
+    pb_msg.msg_id = 42ULL;
+    pb_msg.client_tid = 0x1002ULL;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_rep) !=
+        KIRA_FB_ERR_IMPERSONATE) {
+        kira_huge_free(&huge_buf);
+        return -129;
+    }
+
+    /* Valid REPLY matching (active_reply_client_tid, active_reply_msg_id) & chained 48 B proof */
+    pb_msg.client_tid = 0x1001ULL;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 16, &pb_proof_rep) !=
+            KIRA_FB_OK ||
+        pb_proof_rep.magic != KIRA_PB_PROOF_MAGIC ||
+        pb_proof_rep.seq != 2ULL ||
+        pb_proof_rep.prev_hash != pb_proof_req.rec_hash ||
+        pb_proof_rep.rec_hash == 0ULL ||
+        pb_proof_rep.rec_hash == pb_proof_req.rec_hash ||
+        pb_proof_rep.verdict != 1u ||
+        pb_port.reply_pending != 0u) {
+        kira_huge_free(&huge_buf);
+        return -130;
+    }
+
+    /* Replay of completed REPLY must be rejected as stale impersonation */
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_rep) !=
+        KIRA_FB_ERR_IMPERSONATE) {
+        kira_huge_free(&huge_buf);
+        return -131;
+    }
+
+    kira_huge_free(&huge_buf);
     return 0;
 }
 

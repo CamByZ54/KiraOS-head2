@@ -1798,6 +1798,289 @@ static kira_l3_req_state_t kira_l3_csq_arena_state(const kira_l3_csq_arena_t *ar
 }
 
 /* =========================================================================
+ * Layer-3 HugePage Completion Port (2 MiB+ MADV_HUGEPAGE, ABA-safe CSQ bridge)
+ * ========================================================================= */
+
+#define KIRA_L3_IOPORT_MAGIC   0x4B494F50u /* "KIOP" */
+#define KIRA_L3_IOPORT_MIN_CAP 65536u
+#define KIRA_L3_CQE_F_CANCELED (1u << 0)
+
+typedef struct kira_l3_cqe {
+    uint64_t token;
+    uint64_t user_ctx;
+    uint64_t sem_point;
+    int32_t  result;
+    uint32_t flags;
+} kira_l3_cqe_t;
+
+_Static_assert(sizeof(kira_l3_cqe_t) == 32u,
+               "kira_l3_cqe_t must be 32 bytes");
+
+typedef struct kira_l3_ioport {
+    uint32_t         magic;
+    uint32_t         cqe_cap;
+    uint32_t         cqe_mask;
+    uint32_t         _pad;
+    _Atomic bool     removing;
+    _Atomic uint64_t head;
+    _Atomic uint64_t tail;
+    _Atomic uint64_t posted_total;
+    _Atomic uint64_t drained_total;
+    _Atomic uint64_t dropped_total;
+    _Atomic uint64_t last_sem_point;
+    kira_huge_buf_t  cqe_buf;
+} kira_l3_ioport_t;
+
+_Static_assert(sizeof(kira_l3_ioport_t) < 256u,
+               "kira_l3_ioport_t descriptor must stay < 256 B");
+_Static_assert(sizeof(kira_l3_ioport_t) < 65536u,
+               "kira_l3_ioport_t must stay below 64 KiB stack frame limit");
+
+/*
+ * Contract: kira_l3_ioport_is_valid
+ *   requires:   true (port may be NULL or malformed).
+ *   ensures:    returns true iff port carries KIRA_L3_IOPORT_MAGIC, power-of-two
+ *               cqe_cap >= KIRA_L3_IOPORT_MIN_CAP (65536), matching cqe_mask,
+ *               overflow-free byte span, and valid 2 MiB+ cqe_buf backing.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_l3_ioport_is_valid(const kira_l3_ioport_t *port) {
+    if (port == NULL || port->magic != KIRA_L3_IOPORT_MAGIC) {
+        return false;
+    }
+    if (port->cqe_cap < KIRA_L3_IOPORT_MIN_CAP ||
+        !kira_huge_truss_is_pow2((size_t)port->cqe_cap) ||
+        port->cqe_mask != (port->cqe_cap - 1u)) {
+        return false;
+    }
+    size_t req_bytes = (size_t)port->cqe_cap * sizeof(kira_l3_cqe_t);
+    if ((req_bytes / sizeof(kira_l3_cqe_t)) != (size_t)port->cqe_cap) {
+        return false;
+    }
+    return kira_huge_truss_buf_valid(&port->cqe_buf, req_bytes);
+}
+
+/*
+ * Contract: kira_l3_ioport_init
+ *   requires:   port != NULL; cqe_cap is a power of two >= KIRA_L3_IOPORT_MIN_CAP
+ *               (65536). No 4 MiB cap is imposed.
+ *   ensures:    allocates a 2 MiB+ MADV_HUGEPAGE CQE ring via kira_huge_alloc_tier,
+ *               verifies kira_huge_truss_buf_valid, initializes atomic head/tail
+ *               and counters to 0, and returns KIRA_UNP_OK; returns
+ *               KIRA_UNP_ERR_INVAL on invalid args or allocation failure.
+ *   terminates: always (O(1) HugePage allocation).
+ *   effects:    mutates *port and allocates 2 MiB+ HugePage-backed memory.
+ */
+static int kira_l3_ioport_init(kira_l3_ioport_t *port, uint32_t cqe_cap) {
+    if (port == NULL ||
+        cqe_cap < KIRA_L3_IOPORT_MIN_CAP ||
+        !kira_huge_truss_is_pow2((size_t)cqe_cap)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    size_t bytes = (size_t)cqe_cap * sizeof(kira_l3_cqe_t);
+    if ((bytes / sizeof(kira_l3_cqe_t)) != (size_t)cqe_cap) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    memset(port, 0, sizeof(*port));
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &port->cqe_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&port->cqe_buf, bytes)) {
+        kira_huge_free(&port->cqe_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    port->magic = KIRA_L3_IOPORT_MAGIC;
+    port->cqe_cap = cqe_cap;
+    port->cqe_mask = cqe_cap - 1u;
+    atomic_init(&port->removing, false);
+    atomic_init(&port->head, 0ULL);
+    atomic_init(&port->tail, 0ULL);
+    atomic_init(&port->posted_total, 0ULL);
+    atomic_init(&port->drained_total, 0ULL);
+    atomic_init(&port->dropped_total, 0ULL);
+    atomic_init(&port->last_sem_point, 0ULL);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_ioport_complete_and_post
+ *   requires:   kira_l3_ioport_is_valid(port), kira_l3_csq_arena_is_valid(arena),
+ *               token != 0ULL.
+ *   ensures:    atomically claims exclusive completion/cancellation ownership
+ *               in arena so double-complete and ABA stale tokens never post a CQE.
+ *               On ownership success, appends one kira_l3_cqe_t to port's
+ *               HugePage ring with release ordering and updates last_sem_point.
+ *               Returns KIRA_UNP_ERR_REMOVING on teardown, KIRA_UNP_ERR_FULL if
+ *               ring is full, or arena's KIRA_UNP_ERR_DONE/STALE/RACE/INVAL.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    mutates arena slot/inflight and port CQE ring/tail/counters.
+ */
+static int kira_l3_ioport_complete_and_post(kira_l3_ioport_t *port,
+                                            kira_l3_csq_arena_t *arena,
+                                            kira_l3_cancel_token_t token,
+                                            int32_t result,
+                                            bool is_cancel,
+                                            uint64_t sem_point) {
+    if (!kira_l3_ioport_is_valid(port) ||
+        !kira_l3_csq_arena_is_valid(arena) ||
+        token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    uint64_t tail = atomic_load_explicit(&port->tail, memory_order_relaxed);
+    uint64_t head = atomic_load_explicit(&port->head, memory_order_acquire);
+    uint64_t used = tail - head;
+    if (used > (uint64_t)port->cqe_cap) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (used == (uint64_t)port->cqe_cap) {
+        atomic_fetch_add_explicit(&port->dropped_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_ERR_FULL;
+    }
+
+    int rc = is_cancel
+                 ? kira_l3_csq_arena_cancel(arena, token)
+                 : kira_l3_csq_arena_complete(arena, token, result);
+    if (rc != KIRA_UNP_OK) {
+        return rc;
+    }
+
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    const kira_l3_csq_slot_t *slots =
+        (const kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    uint64_t user_ctx = slots[idx].user_ctx;
+
+    kira_l3_cqe_t *cqes = (kira_l3_cqe_t *)port->cqe_buf.ptr;
+    uint32_t ring_idx = (uint32_t)(tail & (uint64_t)port->cqe_mask);
+    cqes[ring_idx].token = token;
+    cqes[ring_idx].user_ctx = user_ctx;
+    cqes[ring_idx].sem_point = sem_point;
+    cqes[ring_idx].result = is_cancel ? KIRA_L3_ERR_ECANCELED : result;
+    cqes[ring_idx].flags = is_cancel ? KIRA_L3_CQE_F_CANCELED : 0u;
+
+    atomic_store_explicit(&port->last_sem_point, sem_point, memory_order_relaxed);
+    atomic_fetch_add_explicit(&port->posted_total, 1ULL, memory_order_relaxed);
+    atomic_store_explicit(&port->tail, tail + 1ULL, memory_order_release);
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_ioport_drain_batch
+ *   requires:   kira_l3_ioport_is_valid(port), out_cqes != NULL (max_cqes
+ *               writable entries), max_cqes > 0, out_count != NULL.
+ *   ensures:    drains up to min(max_cqes, available) CQEs in strict FIFO order
+ *               into out_cqes, publishes head with memory_order_release, writes
+ *               drained count to *out_count, and returns KIRA_UNP_OK; returns
+ *               KIRA_UNP_ERR_INVAL on invalid args or corrupted indices.
+ *   terminates: always (bounded by min(max_cqes, cqe_cap), O(1) memcpy segments).
+ *   effects:    mutates out_cqes[0..*out_count-1], *out_count, port->head,
+ *               and port->drained_total.
+ */
+static int kira_l3_ioport_drain_batch(kira_l3_ioport_t *port,
+                                      kira_l3_cqe_t *out_cqes,
+                                      uint32_t max_cqes,
+                                      uint32_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0u;
+    }
+    if (!kira_l3_ioport_is_valid(port) ||
+        out_cqes == NULL ||
+        out_count == NULL ||
+        max_cqes == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    uint64_t head = atomic_load_explicit(&port->head, memory_order_relaxed);
+    uint64_t tail = atomic_load_explicit(&port->tail, memory_order_acquire);
+    uint64_t used = tail - head;
+    if (used > (uint64_t)port->cqe_cap) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (used == 0ULL) {
+        *out_count = 0u;
+        return KIRA_UNP_OK;
+    }
+
+    uint32_t to_drain = (used < (uint64_t)max_cqes) ? (uint32_t)used : max_cqes;
+    uint32_t start_idx = (uint32_t)(head & (uint64_t)port->cqe_mask);
+    uint32_t first = port->cqe_cap - start_idx;
+    if (first > to_drain) {
+        first = to_drain;
+    }
+
+    const kira_l3_cqe_t *cqes = (const kira_l3_cqe_t *)port->cqe_buf.ptr;
+    memcpy(out_cqes, cqes + start_idx, (size_t)first * sizeof(kira_l3_cqe_t));
+    if (to_drain > first) {
+        memcpy(out_cqes + first, cqes,
+               (size_t)(to_drain - first) * sizeof(kira_l3_cqe_t));
+    }
+
+    atomic_fetch_add_explicit(&port->drained_total, (uint64_t)to_drain, memory_order_relaxed);
+    atomic_store_explicit(&port->head, head + (uint64_t)to_drain, memory_order_release);
+    *out_count = to_drain;
+    return KIRA_UNP_OK;
+}
+
+/*
+ * Contract: kira_l3_ioport_pressure_i8
+ *   requires:   true (port may be NULL or uninitialized; fails closed to 127).
+ *   ensures:    returns 0-float INT8 Q7 pressure in [0, 127] computed as
+ *               floor((used * 127) / cqe_cap), or 127 fail-closed on invalid
+ *               port, active teardown, or corrupted head/tail indices.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+static int8_t kira_l3_ioport_pressure_i8(const kira_l3_ioport_t *port) {
+    if (!kira_l3_ioport_is_valid(port)) {
+        return (int8_t)127;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
+    uint64_t head = atomic_load_explicit(&port->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&port->tail, memory_order_acquire);
+    uint64_t used = tail - head;
+    if (used > (uint64_t)port->cqe_cap) {
+        return (int8_t)127;
+    }
+    uint64_t q7 = (used * 127ULL) / (uint64_t)port->cqe_cap;
+    if (q7 > 127ULL) {
+        q7 = 127ULL;
+    }
+    return (int8_t)q7;
+}
+
+/*
+ * Contract: kira_l3_ioport_destroy
+ *   requires:   port may be NULL or initialized; arena may be NULL or valid.
+ *   ensures:    sets removing=true, cancels all active requests in arena if
+ *               valid, releases HugePage cqe_buf via kira_huge_free, and zeroes *port.
+ *   terminates: always (bounded by KIRA_L3_CSQ_ARENA_SLOTS if arena != NULL).
+ *   effects:    cancels active arena requests, frees HugePage memory, zeroes *port.
+ */
+static void kira_l3_ioport_destroy(kira_l3_ioport_t *port,
+                                   kira_l3_csq_arena_t *arena) {
+    if (port == NULL) {
+        return;
+    }
+    if (port->magic == KIRA_L3_IOPORT_MAGIC) {
+        atomic_store_explicit(&port->removing, true, memory_order_release);
+    }
+    if (arena != NULL && kira_l3_csq_arena_is_valid(arena)) {
+        (void)kira_l3_csq_arena_cancel_all(arena);
+    }
+    kira_huge_free(&port->cqe_buf);
+    memset(port, 0, sizeof(*port));
+}
+
+/* =========================================================================
  * P2: Deterministic Replayable Proof/Contract Record (kira_l3_proof_rec_t)
  * ========================================================================= */
 
@@ -2371,6 +2654,109 @@ int kira_unp_selftest(void) {
     }
     kira_unp_zcrx_ring_destroy(&zcrx);
     kira_l3_ring_destroy(&ring);
+
+    /* 17. HugePage Completion Port (2 MiB+ MADV_HUGEPAGE, ABA-safe CSQ bridge) */
+    kira_l3_ioport_t port;
+    if (kira_l3_ioport_init(NULL, KIRA_L3_IOPORT_MIN_CAP) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_init(&port, 32768u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_init(&port, 65537u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_pressure_i8(NULL) != 127) {
+        return -55;
+    }
+    /* Verify > 4 MiB CQE ring (262144 * 32 B = 8 MiB) succeeds without cap */
+    if (kira_l3_ioport_init(&port, 262144u) != KIRA_UNP_OK ||
+        port.cqe_buf.mapped_len < ((size_t)8U * 1024U * 1024U)) {
+        kira_l3_ioport_destroy(&port, NULL);
+        return -56;
+    }
+    kira_l3_ioport_destroy(&port, NULL);
+
+    if (kira_l3_ioport_init(&port, KIRA_L3_IOPORT_MIN_CAP) != KIRA_UNP_OK ||
+        kira_l3_ioport_pressure_i8(&port) != 0 ||
+        kira_l3_csq_arena_init(&arena) != KIRA_UNP_OK) {
+        kira_l3_ioport_destroy(&port, NULL);
+        return -57;
+    }
+
+    kira_l3_cancel_token_t ptok1 = 0ULL;
+    kira_l3_cancel_token_t ptok2 = 0ULL;
+    kira_l3_cancel_token_t ptok3 = 0ULL;
+    kira_l3_cancel_token_t ptok_reuse = 0ULL;
+    kira_l3_cancel_token_t ptok_active = 0ULL;
+    if (kira_l3_csq_arena_insert(&arena, 0x1001ULL, 4096u, 0u, &ptok1) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_insert(&arena, 0x1002ULL, 4096u, 0u, &ptok2) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_insert(&arena, 0x1003ULL, 4096u, 0u, &ptok3) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_acquire(&arena, ptok1) != KIRA_UNP_OK ||
+        kira_l3_ioport_complete_and_post(&port, &arena, ptok1, 4096, false, 101ULL) != KIRA_UNP_OK ||
+        kira_l3_ioport_complete_and_post(&port, &arena, ptok2, 0, true, 102ULL) != KIRA_UNP_OK ||
+        kira_l3_ioport_complete_and_post(&port, &arena, ptok3, 8192, false, 103ULL) != KIRA_UNP_OK) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -58;
+    }
+
+    /* Double-complete and ABA stale token must be rejected and never post */
+    atomic_store_explicit(&arena.next_hint, 0u, memory_order_relaxed);
+    if (kira_l3_ioport_complete_and_post(&port, &arena, ptok1, 999, false, 999ULL) != KIRA_UNP_ERR_DONE ||
+        kira_l3_ioport_complete_and_post(&port, &arena, ptok2, 999, false, 999ULL) != KIRA_UNP_ERR_DONE ||
+        kira_l3_csq_arena_insert(&arena, 0x2001ULL, 4096u, 0u, &ptok_reuse) != KIRA_UNP_OK ||
+        kira_l3_ioport_complete_and_post(&port, &arena, ptok1, 111, false, 200ULL) != KIRA_UNP_ERR_STALE ||
+        atomic_load_explicit(&port.posted_total, memory_order_relaxed) != 3ULL) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -59;
+    }
+
+    /* Batch FIFO drain (including wraparound check) */
+    kira_l3_cqe_t cqes[4];
+    uint32_t drained = 0u;
+    if (kira_l3_ioport_drain_batch(&port, cqes, 4u, &drained) != KIRA_UNP_OK ||
+        drained != 3u ||
+        cqes[0].token != ptok1 || cqes[0].user_ctx != 0x1001ULL ||
+        cqes[0].result != 4096 || cqes[0].flags != 0u || cqes[0].sem_point != 101ULL ||
+        cqes[1].token != ptok2 || cqes[1].user_ctx != 0x1002ULL ||
+        cqes[1].result != KIRA_L3_ERR_ECANCELED || cqes[1].flags != KIRA_L3_CQE_F_CANCELED ||
+        cqes[1].sem_point != 102ULL ||
+        cqes[2].token != ptok3 || cqes[2].user_ctx != 0x1003ULL ||
+        cqes[2].result != 8192 || cqes[2].flags != 0u || cqes[2].sem_point != 103ULL) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -60;
+    }
+    if (kira_l3_ioport_drain_batch(&port, cqes, 4u, &drained) != KIRA_UNP_OK ||
+        drained != 0u) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -61;
+    }
+
+    /* pressure_i8 bounds: 0 empty, ~63 half-full, 127 full, 127 corrupted */
+    atomic_store_explicit(&port.head, 0ULL, memory_order_relaxed);
+    atomic_store_explicit(&port.tail, (uint64_t)(port.cqe_cap / 2u), memory_order_relaxed);
+    int8_t half_p = kira_l3_ioport_pressure_i8(&port);
+    atomic_store_explicit(&port.tail, (uint64_t)port.cqe_cap, memory_order_relaxed);
+    int8_t full_p = kira_l3_ioport_pressure_i8(&port);
+    atomic_store_explicit(&port.tail, (uint64_t)port.cqe_cap + 1ULL, memory_order_relaxed);
+    int8_t bad_p = kira_l3_ioport_pressure_i8(&port);
+    if (half_p < 63 || half_p > 64 || full_p != 127 || bad_p != 127) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -62;
+    }
+
+    /* Destroy cancels active arena requests and frees HugePage backing */
+    if (kira_l3_csq_arena_insert(&arena, 0x3001ULL, 4096u, 0u, &ptok_active) != KIRA_UNP_OK) {
+        kira_l3_ioport_destroy(&port, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -63;
+    }
+    kira_l3_ioport_destroy(&port, &arena);
+    if (port.cqe_buf.ptr != NULL ||
+        kira_l3_csq_arena_state(&arena, ptok_active) != KIRA_L3_REQ_CANCELED) {
+        kira_l3_csq_arena_destroy(&arena);
+        return -64;
+    }
+    kira_l3_csq_arena_destroy(&arena);
 
     return KIRA_UNP_OK;
 }

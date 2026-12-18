@@ -267,6 +267,10 @@ static int8_t kira_acl_score_anomaly_i8(kira_acl_decision_t dec, uint32_t prior_
     case KIRA_ACL_DECISION_DENY_RESTRICTED:
         base = 32U;
         break;
+    case KIRA_ACL_DECISION_DENY_IMPERSONATION:
+    case KIRA_ACL_DECISION_DENY_PRIVILEGE:
+        base = 48U;
+        break;
     case KIRA_ACL_DECISION_DENY_SYMLINK:
     case KIRA_ACL_DECISION_DENY_TRAVERSAL:
         base = 64U;
@@ -765,13 +769,589 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
     return kira_acl_evaluate(acl, tok, desired_cap, NULL);
 }
 
+/* --------------------------------------------------------------------------
+ * Layer-3 Security Reference Monitor (SRM) Arena & Impersonation
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_SRM_FLAG_RESTRICTED_PASS (1U << 0)
+#define KIRA_L3_SRM_FLAG_UNIX_GATE       (1U << 1)
+
+/*
+ * Truss contract: kira_l3_srm_fnv1a_bytes
+ *   requires:   len == 0U || data != NULL.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest of data[0..len).
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_l3_srm_fnv1a_bytes(const void *data, size_t len, uint64_t seed) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = seed;
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Truss contract: kira_l3_srm_hash_proof_entry
+ *   requires:   entry != NULL.
+ *   ensures:    computes 64-bit FNV-1a hash over all 64 bytes of *entry with entry_hash zeroed.
+ *   terminates: always (O(1), fixed 64 bytes).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_l3_srm_hash_proof_entry(const kira_l3_srm_proof_entry_t *entry) {
+    kira_l3_srm_proof_entry_t tmp;
+    memcpy(&tmp, entry, sizeof(tmp));
+    tmp.entry_hash = 0ULL;
+    return kira_l3_srm_fnv1a_bytes(&tmp, sizeof(tmp), KIRA_L3_SRM_CHAIN_SEED);
+}
+
+/*
+ * Truss contract: kira_l3_token_init
+ *   requires:   tok == NULL or writable kira_l3_token_t.
+ *   ensures:    zero-initializes *tok, sets principal_id, masks restricted_mask,
+ *               defaults imp_level to KIRA_L3_IMP_IMPERSONATION (non-impersonating),
+ *               and copies valid app_domain.
+ *   terminates: always (O(strlen(app_domain))).
+ *   effects:    writes *tok if non-NULL.
+ */
+void kira_l3_token_init(kira_l3_token_t *tok,
+                        uint32_t principal_id,
+                        uint32_t restricted_mask,
+                        const char *app_domain) {
+    if (tok == NULL) {
+        return;
+    }
+    memset(tok, 0, sizeof(*tok));
+    tok->principal_id = principal_id;
+    tok->restricted_mask = restricted_mask & KIRA_ACL_CAP_ALL;
+    tok->imp_level = KIRA_L3_IMP_IMPERSONATION;
+    tok->is_impersonating = false;
+    if (app_domain != NULL) {
+        size_t len = strlen(app_domain);
+        if (kira_acl_domain_valid(app_domain, len)) {
+            memcpy(tok->app_domain, app_domain, len + 1U);
+        }
+    }
+}
+
+/*
+ * Truss contract: kira_l3_token_add_group
+ *   requires:   tok != NULL && tok->group_count <= KIRA_L3_MAX_GROUPS.
+ *   ensures:    adds or updates group_id with attrs; returns OK, ERR_FULL, or ERR_ARGS.
+ *   terminates: always (bounded by KIRA_L3_MAX_GROUPS).
+ *   effects:    mutates tok->groups and tok->group_count.
+ */
+kira_acl_err_t kira_l3_token_add_group(kira_l3_token_t *tok,
+                                       uint32_t group_id,
+                                       uint32_t attrs) {
+    if (tok == NULL || tok->group_count > KIRA_L3_MAX_GROUPS) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    uint32_t clean_attrs = attrs & (KIRA_L3_GRP_ENABLED | KIRA_L3_GRP_DENY_ONLY);
+    for (uint8_t i = 0U; i < tok->group_count; ++i) {
+        if (tok->groups[i].id == group_id) {
+            tok->groups[i].attrs = clean_attrs;
+            return KIRA_ACL_OK;
+        }
+    }
+    if (tok->group_count >= KIRA_L3_MAX_GROUPS) {
+        return KIRA_ACL_ERR_FULL;
+    }
+    tok->groups[tok->group_count].id = group_id;
+    tok->groups[tok->group_count].attrs = clean_attrs;
+    tok->group_count++;
+    return KIRA_ACL_OK;
+}
+
+/*
+ * Truss contract: kira_l3_token_add_restricted_sid
+ *   requires:   tok != NULL && tok->restricted_sid_count <= KIRA_L3_MAX_RESTRICTED_SIDS.
+ *   ensures:    adds sid if not already present and capacity remains; returns OK, ERR_FULL, or ERR_ARGS.
+ *   terminates: always (bounded by KIRA_L3_MAX_RESTRICTED_SIDS).
+ *   effects:    mutates tok->restricted_sids and tok->restricted_sid_count.
+ */
+kira_acl_err_t kira_l3_token_add_restricted_sid(kira_l3_token_t *tok,
+                                                uint32_t sid) {
+    if (tok == NULL || tok->restricted_sid_count > KIRA_L3_MAX_RESTRICTED_SIDS) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    for (uint8_t i = 0U; i < tok->restricted_sid_count; ++i) {
+        if (tok->restricted_sids[i] == sid) {
+            return KIRA_ACL_OK;
+        }
+    }
+    if (tok->restricted_sid_count >= KIRA_L3_MAX_RESTRICTED_SIDS) {
+        return KIRA_ACL_ERR_FULL;
+    }
+    tok->restricted_sids[tok->restricted_sid_count++] = sid;
+    return KIRA_ACL_OK;
+}
+
+/*
+ * Truss contract: kira_l3_srm_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    initializes *arena with KIRA_ACL_GATE_DEFAULT and >= 2 MiB MADV_HUGEPAGE
+ *               proof buffer (no 4 MiB cap); returns KIRA_ACL_OK or KIRA_ACL_ERR_ARGS.
+ *   terminates: always (O(1) mmap + madvise).
+ *   effects:    allocates hugepage-backed proof buffer and initializes *arena.
+ */
+kira_acl_err_t kira_l3_srm_arena_init(kira_l3_srm_arena_t *arena, size_t min_bytes) {
+    if (arena == NULL) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+    kira_acl_unix_gate_init(&arena->gate, KIRA_ACL_GATE_DEFAULT);
+
+    size_t target = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    size_t alloc_bytes = kira_huge_align_up(target, KIRA_HUGEPAGE_SIZE);
+    if (alloc_bytes == 0U) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    if (!kira_huge_alloc(alloc_bytes, true, &arena->proof_buf)) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+
+    arena->proof_capacity = alloc_bytes / sizeof(kira_l3_srm_proof_entry_t);
+    if (arena->proof_capacity == 0U) {
+        kira_huge_free(&arena->proof_buf);
+        return KIRA_ACL_ERR_ARGS;
+    }
+    arena->magic = KIRA_L3_SRM_ARENA_MAGIC;
+    arena->total_proofs = 0ULL;
+    arena->chain_hash = KIRA_L3_SRM_CHAIN_SEED;
+    arena->prior_denies = 0U;
+    return KIRA_ACL_OK;
+}
+
+/*
+ * Truss contract: kira_l3_srm_arena_destroy
+ *   requires:   arena == NULL or initialized kira_l3_srm_arena_t.
+ *   ensures:    releases hugepage-backed proof buffer and zeroes *arena.
+ *   terminates: always (O(1)).
+ *   effects:    unmaps/frees proof_buf and clears *arena.
+ */
+void kira_l3_srm_arena_destroy(kira_l3_srm_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->proof_buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Truss contract: kira_l3_srm_token_matches_primary
+ *   requires:   tok != NULL, ace != NULL, tok->group_count <= KIRA_L3_MAX_GROUPS.
+ *   ensures:    returns true iff ACE matches primary token:
+ *               - ANY matches all ACEs
+ *               - PRINCIPAL matches tok->principal_id
+ *               - GROUP with KIRA_L3_GRP_DENY_ONLY matches DENY ACEs only
+ *               - GROUP with KIRA_L3_GRP_ENABLED (and not DENY_ONLY) matches ALLOW and DENY ACEs.
+ *   terminates: always (bounded by KIRA_L3_MAX_GROUPS).
+ *   effects:    none (pure).
+ */
+static bool kira_l3_srm_token_matches_primary(const kira_l3_token_t *tok,
+                                              const kira_acl_ace_t *ace) {
+    if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_ANY) {
+        return true;
+    }
+    if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_PRINCIPAL) {
+        return tok->principal_id == ace->subject_id;
+    }
+    if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_GROUP) {
+        bool is_deny = (ace->effect == (uint8_t)KIRA_ACL_EFFECT_DENY);
+        for (uint8_t i = 0U; i < tok->group_count; ++i) {
+            if (tok->groups[i].id != ace->subject_id) {
+                continue;
+            }
+            uint32_t attrs = tok->groups[i].attrs;
+            if (is_deny) {
+                if ((attrs & (KIRA_L3_GRP_ENABLED | KIRA_L3_GRP_DENY_ONLY)) != 0U) {
+                    return true;
+                }
+            } else {
+                if ((attrs & KIRA_L3_GRP_ENABLED) != 0U &&
+                    (attrs & KIRA_L3_GRP_DENY_ONLY) == 0U) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * Truss contract: kira_l3_srm_token_matches_restricted
+ *   requires:   tok != NULL, ace != NULL, tok->restricted_sid_count <= KIRA_L3_MAX_RESTRICTED_SIDS.
+ *   ensures:    returns true iff ACE is ANY or matches any entry in tok->restricted_sids[].
+ *   terminates: always (bounded by KIRA_L3_MAX_RESTRICTED_SIDS).
+ *   effects:    none (pure).
+ */
+static bool kira_l3_srm_token_matches_restricted(const kira_l3_token_t *tok,
+                                                 const kira_acl_ace_t *ace) {
+    if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_ANY) {
+        return true;
+    }
+    if (ace->match_kind == (uint8_t)KIRA_ACL_MATCH_PRINCIPAL ||
+        ace->match_kind == (uint8_t)KIRA_ACL_MATCH_GROUP) {
+        for (uint8_t i = 0U; i < tok->restricted_sid_count; ++i) {
+            if (tok->restricted_sids[i] == ace->subject_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
+ * Truss contract: kira_l3_srm_eval_acl_pass
+ *   requires:   acl != NULL, tok != NULL, out_granted != NULL, acl->ace_count <= KIRA_ACL_MAX_ACES.
+ *   ensures:    evaluates deny-first ACL pass for either primary token or restricted_sids;
+ *               sets *out_granted = 0 on invalid/explicit-deny, else (allowed & ~denied) & ceiling.
+ *   terminates: always (bounded by KIRA_ACL_MAX_ACES * max(KIRA_L3_MAX_GROUPS, KIRA_L3_MAX_RESTRICTED_SIDS)).
+ *   effects:    writes *out_granted.
+ */
+static kira_acl_decision_t kira_l3_srm_eval_acl_pass(const kira_acl_t *acl,
+                                                     const kira_l3_token_t *tok,
+                                                     uint32_t desired_caps,
+                                                     bool restricted_pass,
+                                                     uint32_t *out_granted) {
+    *out_granted = 0U;
+    uint32_t subject_ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
+    if (acl->ace_count == 0U) {
+        return KIRA_ACL_DECISION_DENY_DEFAULT;
+    }
+
+    uint32_t denied = 0U;
+    uint32_t allowed = 0U;
+    for (uint8_t i = 0U; i < acl->ace_count; ++i) {
+        const kira_acl_ace_t *ace = &acl->aces[i];
+        if (!kira_acl_effect_valid(ace->effect) ||
+            !kira_acl_match_kind_valid(ace->match_kind) ||
+            !kira_acl_cap_mask_valid(ace->cap_mask)) {
+            return KIRA_ACL_DECISION_DENY_INVALID;
+        }
+        bool matched = restricted_pass
+                           ? kira_l3_srm_token_matches_restricted(tok, ace)
+                           : kira_l3_srm_token_matches_primary(tok, ace);
+        if (!matched) {
+            continue;
+        }
+        uint32_t ace_caps = ace->cap_mask & KIRA_ACL_CAP_ALL;
+        if (ace->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
+            denied |= ace_caps;
+        } else {
+            allowed |= ace_caps;
+        }
+    }
+
+    if ((denied & desired_caps) != 0U) {
+        return KIRA_ACL_DECISION_DENY_EXPLICIT;
+    }
+
+    uint32_t granted = (allowed & ~denied) & subject_ceiling;
+    *out_granted = granted;
+    return ((granted & desired_caps) == desired_caps)
+               ? KIRA_ACL_DECISION_ALLOW
+               : (restricted_pass ? KIRA_ACL_DECISION_DENY_RESTRICTED
+                                  : KIRA_ACL_DECISION_DENY_DEFAULT);
+}
+
+/*
+ * Truss contract: kira_l3_srm_emit_proof
+ *   requires:   arena != NULL && arena->magic == KIRA_L3_SRM_ARENA_MAGIC &&
+ *               arena->proof_buf.ptr != NULL && arena->proof_capacity > 0U.
+ *   ensures:    computes 0-float INT8 anomaly score, appends hash-chained 64 B proof entry
+ *               into arena->proof_buf ring, updates chain_hash/total_proofs/prior_denies,
+ *               and populates *out_verdict if non-NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates arena->proof_buf, arena->chain_hash, arena->total_proofs, arena->prior_denies,
+ *               and optional *out_verdict.
+ */
+static kira_acl_decision_t kira_l3_srm_emit_proof(kira_l3_srm_arena_t *arena,
+                                                  const kira_l3_token_t *tok,
+                                                  kira_acl_decision_t decision,
+                                                  uint32_t desired_caps,
+                                                  uint32_t granted_caps,
+                                                  uint64_t required_privs,
+                                                  uint64_t missing_privs,
+                                                  uint64_t path_hash,
+                                                  uint8_t eval_flags,
+                                                  kira_l3_srm_verdict_t *out_verdict) {
+    int8_t score = kira_acl_score_anomaly_i8(decision, arena->prior_denies);
+    if (decision != KIRA_ACL_DECISION_ALLOW && arena->prior_denies < UINT32_MAX) {
+        arena->prior_denies++;
+    }
+
+    kira_l3_srm_proof_entry_t entry;
+    memset(&entry, 0, sizeof(entry));
+    entry.magic = KIRA_L3_SRM_PROOF_MAGIC;
+    entry.principal_id = (tok != NULL) ? tok->principal_id : 0U;
+    entry.seq = arena->total_proofs;
+    entry.prev_hash = arena->chain_hash;
+    entry.desired_caps = desired_caps;
+    entry.granted_caps = granted_caps;
+    entry.required_privs = required_privs;
+    entry.path_hash = path_hash;
+    entry.decision = (int32_t)decision;
+    entry.imp_level = (tok != NULL) ? (uint8_t)tok->imp_level : 0U;
+    entry.is_impersonating = (tok != NULL && tok->is_impersonating) ? 1U : 0U;
+    entry.anomaly_score = score;
+    entry.eval_flags = eval_flags;
+    entry.entry_hash = kira_l3_srm_hash_proof_entry(&entry);
+
+    kira_l3_srm_proof_entry_t *ring = (kira_l3_srm_proof_entry_t *)arena->proof_buf.ptr;
+    size_t idx = (size_t)(entry.seq % (uint64_t)arena->proof_capacity);
+    ring[idx] = entry;
+
+    arena->chain_hash = entry.entry_hash;
+    arena->total_proofs++;
+
+    if (out_verdict != NULL) {
+        out_verdict->decision = decision;
+        out_verdict->granted_caps = granted_caps;
+        out_verdict->missing_privs = missing_privs;
+        out_verdict->anomaly_score = score;
+        out_verdict->restricted_pass_checked = (eval_flags & KIRA_L3_SRM_FLAG_RESTRICTED_PASS) != 0U;
+        out_verdict->unix_gate_checked = (eval_flags & KIRA_L3_SRM_FLAG_UNIX_GATE) != 0U;
+        out_verdict->proof_seq = entry.seq;
+        out_verdict->proof_hash = entry.entry_hash;
+    }
+    return decision;
+}
+
+/*
+ * Truss contract: kira_l3_srm_evaluate
+ *   requires:   arena != NULL (initialized), tok != NULL, desired_caps valid non-zero mask.
+ *   ensures:    enforces impersonation level floor (< SecurityImpersonation when impersonating),
+ *               required enabled privileges, restricted_mask ceiling, deny-first primary ACL
+ *               (with DENY_ONLY groups matching DENY ACEs only), dual-pass restricted_sids
+ *               intersection, optional AF_UNIX residual gate on opt_path, and emits a chained
+ *               64 B proof record + 0-float INT8 anomaly score.
+ *   terminates: always (bounded by ACL/group/restricted_sid/path capacities).
+ *   effects:    read-only lstat() when opt_path != NULL and NO_SYMLINKS is set; appends 1 proof
+ *               entry to arena->proof_buf and writes *out_verdict if non-NULL.
+ */
+kira_acl_decision_t kira_l3_srm_evaluate(kira_l3_srm_arena_t *arena,
+                                         const kira_l3_token_t *tok,
+                                         uint32_t desired_caps,
+                                         uint64_t required_privs,
+                                         const char *opt_path,
+                                         kira_l3_srm_verdict_t *out_verdict) {
+    if (out_verdict != NULL) {
+        memset(out_verdict, 0, sizeof(*out_verdict));
+        out_verdict->decision = KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    if (arena == NULL || arena->magic != KIRA_L3_SRM_ARENA_MAGIC ||
+        arena->proof_buf.ptr == NULL || arena->proof_capacity == 0U) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+
+    uint64_t path_hash = 0ULL;
+    uint8_t eval_flags = 0U;
+    if (opt_path != NULL) {
+        eval_flags |= KIRA_L3_SRM_FLAG_UNIX_GATE;
+        path_hash = kira_l3_srm_fnv1a_bytes(opt_path, strlen(opt_path), KIRA_L3_SRM_CHAIN_SEED);
+    }
+
+    if (tok == NULL || !kira_acl_cap_mask_valid(desired_caps) ||
+        tok->group_count > KIRA_L3_MAX_GROUPS ||
+        tok->restricted_sid_count > KIRA_L3_MAX_RESTRICTED_SIDS ||
+        arena->gate.acl.ace_count > KIRA_ACL_MAX_ACES ||
+        arena->gate.sock_rule_count > KIRA_ACL_MAX_SOCK_RULES ||
+        (int)tok->imp_level < (int)KIRA_L3_IMP_ANONYMOUS ||
+        (int)tok->imp_level > (int)KIRA_L3_IMP_DELEGATION) {
+        return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_INVALID,
+                                      desired_caps, 0U, required_privs, 0ULL,
+                                      path_hash, eval_flags, out_verdict);
+    }
+
+    if (tok->is_impersonating && tok->imp_level < KIRA_L3_IMP_IMPERSONATION) {
+        return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_IMPERSONATION,
+                                      desired_caps, 0U, required_privs, 0ULL,
+                                      path_hash, eval_flags, out_verdict);
+    }
+
+    uint64_t effective_privs = tok->priv_present & tok->priv_enabled;
+    uint64_t missing_privs = required_privs & ~effective_privs;
+    if (missing_privs != 0ULL) {
+        return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_PRIVILEGE,
+                                      desired_caps, 0U, required_privs, missing_privs,
+                                      path_hash, eval_flags, out_verdict);
+    }
+
+    uint32_t subject_ceiling = tok->restricted_mask & KIRA_ACL_CAP_ALL;
+    if ((desired_caps & ~subject_ceiling) != 0U) {
+        return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_RESTRICTED,
+                                      desired_caps, 0U, required_privs, 0ULL,
+                                      path_hash, eval_flags, out_verdict);
+    }
+
+    uint32_t granted_primary = 0U;
+    kira_acl_decision_t dec = kira_l3_srm_eval_acl_pass(&arena->gate.acl, tok,
+                                                        desired_caps, false,
+                                                        &granted_primary);
+    if (dec != KIRA_ACL_DECISION_ALLOW) {
+        return kira_l3_srm_emit_proof(arena, tok, dec, desired_caps, 0U,
+                                      required_privs, 0ULL, path_hash,
+                                      eval_flags, out_verdict);
+    }
+
+    uint32_t effective_granted = granted_primary;
+    if (tok->restricted_sid_count > 0U) {
+        eval_flags |= KIRA_L3_SRM_FLAG_RESTRICTED_PASS;
+        uint32_t granted_restricted = 0U;
+        kira_acl_decision_t rdec = kira_l3_srm_eval_acl_pass(&arena->gate.acl, tok,
+                                                             desired_caps, true,
+                                                             &granted_restricted);
+        if (rdec != KIRA_ACL_DECISION_ALLOW) {
+            return kira_l3_srm_emit_proof(arena, tok, rdec, desired_caps, 0U,
+                                          required_privs, 0ULL, path_hash,
+                                          eval_flags, out_verdict);
+        }
+        effective_granted &= granted_restricted;
+        if ((effective_granted & desired_caps) != desired_caps) {
+            return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_RESTRICTED,
+                                          desired_caps, 0U, required_privs, 0ULL,
+                                          path_hash, eval_flags, out_verdict);
+        }
+    }
+
+    if (opt_path != NULL) {
+        char norm[KIRA_ACL_MAX_PATH_LEN];
+        size_t norm_len = 0U;
+        kira_acl_err_t rc = kira_acl_normalize_path(opt_path, norm, sizeof(norm), &norm_len);
+        if (rc == KIRA_ACL_ERR_TRAVERSAL) {
+            return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_TRAVERSAL,
+                                          desired_caps, 0U, required_privs, 0ULL,
+                                          path_hash, eval_flags, out_verdict);
+        }
+        if (rc != KIRA_ACL_OK) {
+            return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_INVALID,
+                                          desired_caps, 0U, required_privs, 0ULL,
+                                          path_hash, eval_flags, out_verdict);
+        }
+        path_hash = kira_l3_srm_fnv1a_bytes(norm, norm_len, KIRA_L3_SRM_CHAIN_SEED);
+
+        if (kira_acl_is_residual_denied_sock(norm, norm_len)) {
+            return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK,
+                                          desired_caps, 0U, required_privs, 0ULL,
+                                          path_hash, eval_flags, out_verdict);
+        }
+        if ((arena->gate.gate_flags & KIRA_ACL_GATE_STRICT_PREF) != 0U) {
+            kira_acl_token_t dom_tok;
+            memset(&dom_tok, 0, sizeof(dom_tok));
+            memcpy(dom_tok.app_domain, tok->app_domain, sizeof(dom_tok.app_domain));
+            kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(&dom_tok, norm, norm_len);
+            if (pref_dec != KIRA_ACL_DECISION_ALLOW) {
+                return kira_l3_srm_emit_proof(arena, tok, pref_dec,
+                                              desired_caps, 0U, required_privs, 0ULL,
+                                              path_hash, eval_flags, out_verdict);
+            }
+        }
+        if ((arena->gate.gate_flags & KIRA_ACL_GATE_NO_SYMLINKS) != 0U &&
+            kira_acl_path_has_symlink(norm, norm_len)) {
+            return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_SYMLINK,
+                                          desired_caps, 0U, required_privs, 0ULL,
+                                          path_hash, eval_flags, out_verdict);
+        }
+
+        uint32_t sock_caps = desired_caps & (KIRA_ACL_CAP_UNIX_CONNECT | KIRA_ACL_CAP_UNIX_BIND);
+        if (sock_caps != 0U) {
+            uint32_t path_denied = 0U;
+            uint32_t path_allowed = 0U;
+            for (uint8_t i = 0U; i < arena->gate.sock_rule_count; ++i) {
+                const kira_acl_sock_rule_t *rule = &arena->gate.sock_rules[i];
+                if (!kira_acl_effect_valid(rule->effect) ||
+                    !kira_acl_cap_mask_valid(rule->cap_mask) ||
+                    rule->prefix_len == 0U ||
+                    rule->prefix_len >= KIRA_ACL_MAX_PATH_LEN ||
+                    rule->prefix[0] != '/' ||
+                    rule->prefix[rule->prefix_len] != '\0') {
+                    return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_INVALID,
+                                                  desired_caps, 0U, required_privs, 0ULL,
+                                                  path_hash, eval_flags, out_verdict);
+                }
+                if (!kira_acl_is_ancestor(rule->prefix, rule->prefix_len, norm, norm_len)) {
+                    continue;
+                }
+                uint32_t rule_caps = rule->cap_mask & KIRA_ACL_CAP_ALL;
+                if (rule->effect == (uint8_t)KIRA_ACL_EFFECT_DENY) {
+                    path_denied |= rule_caps;
+                } else {
+                    path_allowed |= rule_caps;
+                }
+            }
+            if ((path_denied & sock_caps) != 0U) {
+                return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_EXPLICIT,
+                                              desired_caps, 0U, required_privs, 0ULL,
+                                              path_hash, eval_flags, out_verdict);
+            }
+            if ((path_allowed & sock_caps) != sock_caps) {
+                return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_DENY_DEFAULT,
+                                              desired_caps, 0U, required_privs, 0ULL,
+                                              path_hash, eval_flags, out_verdict);
+            }
+        }
+    }
+
+    return kira_l3_srm_emit_proof(arena, tok, KIRA_ACL_DECISION_ALLOW,
+                                  desired_caps, effective_granted, required_privs,
+                                  0ULL, path_hash, eval_flags, out_verdict);
+}
+
+/*
+ * Truss contract: kira_l3_srm_verify_proof_chain
+ *   requires:   arena == NULL or initialized kira_l3_srm_arena_t.
+ *   ensures:    returns true iff arena is valid and every retained proof entry in the ring
+ *               matches KIRA_L3_SRM_PROOF_MAGIC, monotonic seq, prev_hash chaining,
+ *               recomputed FNV-1a entry_hash, and final arena->chain_hash.
+ *   terminates: always (bounded by arena->proof_capacity).
+ *   effects:    none (pure read-only verification).
+ */
+bool kira_l3_srm_verify_proof_chain(const kira_l3_srm_arena_t *arena) {
+    if (arena == NULL || arena->magic != KIRA_L3_SRM_ARENA_MAGIC ||
+        arena->proof_buf.ptr == NULL || arena->proof_capacity == 0U) {
+        return false;
+    }
+    if (arena->total_proofs == 0ULL) {
+        return arena->chain_hash == KIRA_L3_SRM_CHAIN_SEED;
+    }
+
+    const kira_l3_srm_proof_entry_t *ring =
+        (const kira_l3_srm_proof_entry_t *)arena->proof_buf.ptr;
+    uint64_t cap = (uint64_t)arena->proof_capacity;
+    uint64_t count = (arena->total_proofs < cap) ? arena->total_proofs : cap;
+    uint64_t first_seq = arena->total_proofs - count;
+    uint64_t expected_prev = (first_seq == 0ULL) ? KIRA_L3_SRM_CHAIN_SEED : 0ULL;
+
+    for (uint64_t i = 0ULL; i < count; ++i) {
+        uint64_t seq = first_seq + i;
+        size_t idx = (size_t)(seq % cap);
+        const kira_l3_srm_proof_entry_t *e = &ring[idx];
+        if (e->magic != KIRA_L3_SRM_PROOF_MAGIC || e->seq != seq) {
+            return false;
+        }
+        if ((i > 0ULL || first_seq == 0ULL) && e->prev_hash != expected_prev) {
+            return false;
+        }
+        if (kira_l3_srm_hash_proof_entry(e) != e->entry_hash) {
+            return false;
+        }
+        expected_prev = e->entry_hash;
+    }
+    return expected_prev == arena->chain_hash;
+}
+
 /*
  * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain,
- *               bitmask, and 0-float INT8 anomaly scorer checks pass.
+ *               bitmask, 0-float INT8 anomaly scorer, and Layer-3 SRM impersonation,
+ *               DENY_ONLY group, restricted_sids, privilege, and proof-chain checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    none outside stack frame.
+ *   effects:    none outside stack frame and temporary SRM hugepage arena.
  */
 int kira_fast_acl_selftest(void) {
     kira_acl_token_t tok;
@@ -811,5 +1391,131 @@ int kira_fast_acl_selftest(void) {
         kira_acl_score_anomaly_i8(KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK, 8U) != 127) {
         return -4;
     }
+
+    /* Layer-3 SRM Arena & ACL Impersonation selftest */
+    kira_l3_srm_arena_t srm;
+    if (kira_l3_srm_arena_init(&srm, KIRA_HUGEPAGE_SIZE) != KIRA_ACL_OK ||
+        srm.proof_buf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -5;
+    }
+
+    if (kira_acl_add_ace(&srm.gate.acl, KIRA_ACL_EFFECT_ALLOW,
+                         KIRA_ACL_MATCH_GROUP, 200U,
+                         KIRA_ACL_CAP_READ | KIRA_ACL_CAP_UNIX_CONNECT) != KIRA_ACL_OK ||
+        kira_acl_add_ace(&srm.gate.acl, KIRA_ACL_EFFECT_ALLOW,
+                         KIRA_ACL_MATCH_GROUP, 300U,
+                         KIRA_ACL_CAP_WRITE) != KIRA_ACL_OK ||
+        kira_acl_add_ace(&srm.gate.acl, KIRA_ACL_EFFECT_DENY,
+                         KIRA_ACL_MATCH_GROUP, 400U,
+                         KIRA_ACL_CAP_DELETE) != KIRA_ACL_OK ||
+        kira_acl_add_ace(&srm.gate.acl, KIRA_ACL_EFFECT_ALLOW,
+                         KIRA_ACL_MATCH_GROUP, 400U,
+                         KIRA_ACL_CAP_DELETE) != KIRA_ACL_OK ||
+        kira_acl_unix_gate_add_rule(&srm.gate, KIRA_ACL_EFFECT_ALLOW,
+                                    "/run/user/1000/wayland-0",
+                                    KIRA_ACL_CAP_UNIX_CONNECT) != KIRA_ACL_OK) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -6;
+    }
+
+    kira_l3_token_t l3tok;
+    kira_l3_token_init(&l3tok, 1000U, KIRA_ACL_CAP_ALL, "org.kiraos.notes");
+    if (kira_l3_token_add_group(&l3tok, 200U, KIRA_L3_GRP_ENABLED) != KIRA_ACL_OK ||
+        kira_l3_token_add_group(&l3tok, 300U, KIRA_L3_GRP_DENY_ONLY) != KIRA_ACL_OK ||
+        kira_l3_token_add_group(&l3tok, 400U, KIRA_L3_GRP_DENY_ONLY) != KIRA_ACL_OK) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -7;
+    }
+
+    kira_l3_srm_verdict_t verdict;
+
+    /* 1. Impersonation level floor deny */
+    l3tok.is_impersonating = true;
+    l3tok.imp_level = KIRA_L3_IMP_IDENTIFICATION;
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_READ,
+                             KIRA_L3_PRIV_NONE, NULL, &verdict) != KIRA_ACL_DECISION_DENY_IMPERSONATION) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -8;
+    }
+    l3tok.imp_level = KIRA_L3_IMP_IMPERSONATION;
+
+    /* 2. Missing / disabled privilege deny */
+    l3tok.priv_present = KIRA_L3_PRIV_IMPERSONATE;
+    l3tok.priv_enabled = 0ULL;
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_READ,
+                             KIRA_L3_PRIV_IMPERSONATE, NULL, &verdict) != KIRA_ACL_DECISION_DENY_PRIVILEGE ||
+        verdict.missing_privs != KIRA_L3_PRIV_IMPERSONATE) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -9;
+    }
+    l3tok.priv_enabled = KIRA_L3_PRIV_IMPERSONATE;
+
+    /* 3. DENY_ONLY group: cannot grant ALLOW (group 300) and DOES match DENY (group 400) */
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_WRITE,
+                             KIRA_L3_PRIV_IMPERSONATE, NULL, &verdict) != KIRA_ACL_DECISION_DENY_DEFAULT ||
+        kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_DELETE,
+                             KIRA_L3_PRIV_IMPERSONATE, NULL, &verdict) != KIRA_ACL_DECISION_DENY_EXPLICIT) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -10;
+    }
+
+    /* 4. Dual-pass restricted_sids intersection + AF_UNIX residual gate */
+    if (kira_l3_token_add_restricted_sid(&l3tok, 999U) != KIRA_ACL_OK) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -11;
+    }
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_READ,
+                             KIRA_L3_PRIV_IMPERSONATE, NULL, &verdict) != KIRA_ACL_DECISION_DENY_RESTRICTED ||
+        !verdict.restricted_pass_checked) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -12;
+    }
+
+    if (kira_l3_token_add_restricted_sid(&l3tok, 200U) != KIRA_ACL_OK) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -13;
+    }
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_UNIX_CONNECT,
+                             KIRA_L3_PRIV_IMPERSONATE, "/var/run/docker.sock",
+                             &verdict) != KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK ||
+        !verdict.unix_gate_checked) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -14;
+    }
+    if (kira_l3_srm_evaluate(&srm, &l3tok, KIRA_ACL_CAP_UNIX_CONNECT,
+                             KIRA_L3_PRIV_IMPERSONATE, "/run/user/1000/wayland-0",
+                             &verdict) != KIRA_ACL_DECISION_ALLOW ||
+        (verdict.granted_caps & KIRA_ACL_CAP_UNIX_CONNECT) == 0U) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -15;
+    }
+
+    /* 5. Proof-chain integrity & tamper/replay detection */
+    if (!kira_l3_srm_verify_proof_chain(&srm)) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -16;
+    }
+    kira_l3_srm_proof_entry_t *entries = (kira_l3_srm_proof_entry_t *)srm.proof_buf.ptr;
+    uint32_t saved_caps = entries[0].granted_caps;
+    entries[0].granted_caps ^= 1U;
+    if (kira_l3_srm_verify_proof_chain(&srm)) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -17;
+    }
+    entries[0].granted_caps = saved_caps;
+    uint64_t saved_seq = entries[1].seq;
+    entries[1].seq = 0ULL;
+    if (kira_l3_srm_verify_proof_chain(&srm)) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -18;
+    }
+    entries[1].seq = saved_seq;
+    if (!kira_l3_srm_verify_proof_chain(&srm)) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -19;
+    }
+
+    kira_l3_srm_arena_destroy(&srm);
     return 0;
 }

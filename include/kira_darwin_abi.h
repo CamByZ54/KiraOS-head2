@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_hugepage.h"
+
 /*
  * KiraOS Clean-Room Darwin ABI & Mach-O Validation Module
  * Pure C11, zero external libraries beyond libc, 0 B BSS.
@@ -13,7 +15,9 @@
  *   1. Static const 36-entry Darwin BSD/Mach syscall LUT -> Linux x86_64 numbers.
  *   2. Linux Syscall User Dispatch (SUD) selector descriptor & trap evaluator.
  *   3. Bounds-checked Mach-O LC_RPATH and LC_DYLD_CHAINED_FIXUPS validators.
- *   4. Built-in self-test (`kira_darwin_abi_selftest`).
+ *   4. 2 MiB MADV_HUGEPAGE translation arena, 0-float INT8 trap anomaly guard,
+ *      and 48 B FNV-1a chained KDP1 proof ledger.
+ *   5. Built-in self-test (`kira_darwin_abi_selftest`).
  */
 
 #ifdef __cplusplus
@@ -212,12 +216,127 @@ int kira_darwin_validate_chained_fixups(const uint8_t *cmd_buf,
                                         size_t image_len,
                                         kira_darwin_fixups_info_t *out_info);
 
+/* Layer-3 Darwin SUD translation arena, INT8 anomaly guard, and 48 B KDP1 proof ledger */
+#define KIRA_DARWIN_PROOF_MAGIC              0x4B445031U /* "KDP1" */
+#define KIRA_DARWIN_PROOF_VERSION            1U
+
+#define KIRA_DARWIN_ANOMALY_AUDIT_THRESHOLD  40
+#define KIRA_DARWIN_ANOMALY_DENY_THRESHOLD   70
+
+#define KIRA_DARWIN_ANOMALY_FLAG_BAD_SUD     0x01U
+#define KIRA_DARWIN_ANOMALY_FLAG_UNKNOWN_SC  0x02U
+#define KIRA_DARWIN_ANOMALY_FLAG_BAD_RPATH   0x04U
+#define KIRA_DARWIN_ANOMALY_FLAG_BAD_FIXUPS  0x08U
+#define KIRA_DARWIN_ANOMALY_FLAG_MACH_BURST  0x10U
+
+typedef enum {
+    KIRA_DARWIN_VERDICT_ALLOW = 0,
+    KIRA_DARWIN_VERDICT_AUDIT = 1,
+    KIRA_DARWIN_VERDICT_DENY  = 2
+} kira_darwin_verdict_action_t;
+
+typedef struct {
+    int8_t  score_i8; /* 0-float INT8 score in [0..100] */
+    uint8_t action;   /* KIRA_DARWIN_VERDICT_{ALLOW,AUDIT,DENY} */
+    uint8_t flags;    /* KIRA_DARWIN_ANOMALY_FLAG_* bitmask */
+    uint8_t reserved;
+} kira_darwin_anomaly_verdict_t;
+
+typedef struct {
+    uint32_t magic;              /* KIRA_DARWIN_PROOF_MAGIC ("KDP1") */
+    uint16_t version;            /* KIRA_DARWIN_PROOF_VERSION */
+    uint8_t  sud_active;         /* 1 iff SUD active, 0 otherwise */
+    uint8_t  verdict_action;     /* KIRA_DARWIN_VERDICT_{ALLOW,AUDIT,DENY} */
+    int8_t   anomaly_score_i8;   /* 0-float INT8 score in [0..100] */
+    uint8_t  hugepage_active;    /* 1 iff 2 MiB MADV_HUGEPAGE advisory succeeded */
+    uint16_t reserved;           /* Must be 0 */
+    uint32_t seq;                /* Monotonic sequence number */
+    uint32_t darwin_nr;          /* Class-qualified Darwin syscall number */
+    int32_t  linux_nr;           /* Translated Linux x86_64 syscall number (or -1) */
+    uint64_t state_digest;       /* Caller-provided state digest */
+    uint64_t prev_chain_digest;  /* Previous record's proof_chain_digest */
+    uint64_t proof_chain_digest; /* FNV-1a digest over preceding 40 bytes */
+} kira_darwin_proof_rec_t;
+
+_Static_assert(sizeof(kira_darwin_proof_rec_t) == 48U,
+               "kira_darwin_proof_rec_t must be exactly 48 bytes");
+
+typedef struct {
+    kira_huge_buf_t buf;             /* 2 MiB MADV_HUGEPAGE-backed translation/proof arena */
+    size_t          requested_bytes; /* Caller-requested byte size (>= KIRA_HUGEPAGE_SIZE) */
+    size_t          capacity_bytes;  /* Actual aligned capacity in bytes */
+    size_t          record_capacity; /* Max 48-byte proof records in ring */
+    uint32_t        op_count;        /* Monotonic emitted proof count */
+    uint64_t        chain_head;      /* Latest proof_chain_digest */
+    bool            initialized;     /* True iff arena is active */
+} kira_darwin_l3_arena_t;
+
+/*
+ * Contract: kira_darwin_l3_arena_init
+ *   requires:   ctx != NULL, bytes >= KIRA_HUGEPAGE_SIZE (no 4 MiB cap).
+ *   ensures:    allocates a 2 MiB-aligned MADV_HUGEPAGE arena into *ctx and resets chain state.
+ *   terminates: O(1)
+ *   effects:    maps anonymous memory into ctx->buf and initializes *ctx.
+ */
+int kira_darwin_l3_arena_init(kira_darwin_l3_arena_t *ctx, size_t bytes);
+
+/*
+ * Contract: kira_darwin_l3_arena_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases arena backing memory and zeroes *ctx.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees ctx->buf and zeroes *ctx.
+ */
+void kira_darwin_l3_arena_free(kira_darwin_l3_arena_t *ctx);
+
+/*
+ * Contract: kira_darwin_trap_anomaly_i8
+ *   requires:   out != NULL.
+ *   ensures:    computes 0-float INT8 score in [0..100] and verdict (<40 ALLOW, 40..69 AUDIT, >=70 DENY);
+ *               fails closed to score 100 (DENY) when reg is NULL or invalid.
+ *   terminates: O(KIRA_DARWIN_SYSCALL_LUT_COUNT)
+ *   effects:    writes *out.
+ */
+int kira_darwin_trap_anomaly_i8(const kira_sud_region_t *reg,
+                                uint32_t darwin_nr,
+                                uint32_t unknown_streak,
+                                bool rpath_bad,
+                                bool fixup_bad,
+                                uint32_t mach_burst,
+                                kira_darwin_anomaly_verdict_t *out);
+
+/*
+ * Contract: kira_darwin_l3_proof_emit
+ *   requires:   ctx != NULL, ctx->initialized, verdict != NULL, out_rec != NULL.
+ *   ensures:    emits a 48-byte FNV-1a chained KDP1 proof record into *out_rec and arena ring.
+ *   terminates: O(1)
+ *   effects:    mutates *out_rec, ctx->op_count, ctx->chain_head, and arena ring slot.
+ */
+int kira_darwin_l3_proof_emit(kira_darwin_l3_arena_t *ctx,
+                              uint32_t darwin_nr,
+                              int32_t linux_nr,
+                              bool sud_active,
+                              uint64_t state_digest,
+                              const kira_darwin_anomaly_verdict_t *verdict,
+                              kira_darwin_proof_rec_t *out_rec);
+
+/*
+ * Contract: kira_darwin_l3_proof_verify
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff rec != NULL, magic == 0x4B445031U, version/fields/thresholds
+ *               are consistent, and recomputed FNV-1a digest matches rec->proof_chain_digest.
+ *   terminates: O(1)
+ *   effects:    none (pure read-only)
+ */
+bool kira_darwin_l3_proof_verify(const kira_darwin_proof_rec_t *rec);
+
 /*
  * Contract: kira_darwin_abi_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff all LUT, SUD, LC_RPATH, and chained-fixups checks pass.
+ *   ensures:    returns 0 iff all LUT, SUD, LC_RPATH, chained-fixups, L3 arena, INT8 guard,
+ *               and KDP1 proof checks pass.
  *   terminates: O(1)
- *   effects:    none (stack-only)
+ *   effects:    stack-local state plus bounded 2 MiB arena selftest allocation/release.
  */
 int kira_darwin_abi_selftest(void);
 

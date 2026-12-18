@@ -5,6 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "kira_abins.h"
+#include "kira_hugepage.h"
+
 #if defined(__cplusplus)
 #include <atomic>
 typedef std::atomic<uint64_t> kira_fb_atomic_u64_t;
@@ -118,7 +121,12 @@ typedef enum {
     KIRA_FB_ERR_DEPTH_LIMIT  = -10,
     KIRA_FB_ERR_NESTED_LIMIT = -11,
     KIRA_FB_ERR_SEHOP        = -12,
-    KIRA_FB_ERR_SHADOW_STACK = -13
+    KIRA_FB_ERR_SHADOW_STACK = -13,
+    KIRA_FB_ERR_MSG_TOO_LONG = -14,
+    KIRA_FB_ERR_COOKIE       = -15,
+    KIRA_FB_ERR_IMPERSONATE  = -16,
+    KIRA_FB_ERR_NS_DENIED    = -17,
+    KIRA_FB_ERR_GUARD        = -18
 } kira_fb_err_t;
 
 typedef enum {
@@ -294,6 +302,99 @@ kira_fb_err_t kira_fb_step_unwind_view(const kira_fb_arena_view_t *view,
 /* 0-float INT8 unwind anomaly scorer returning [0, 127] (fail-closed 127 on invalid args) */
 int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
                                        const kira_fb_step_in_t *step);
+
+/* --------------------------------------------------------------------------
+ * Kira-PortBridge: Guarded LPC/ALPC IPC & Uncapped 2 MiB+ Section View
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_PB_MAGIC              0x4B504231u /* "KPB1" */
+#define KIRA_PB_PROOF_MAGIC        0x4B505031u /* "KPP1" */
+#define KIRA_PB_MAX_MSG_BYTES      512u        /* 64-bit NT LPC/ALPC message cap */
+#define KIRA_PB_GUARD_THRESHOLD_I8 64          /* INT8 guard score must be < 64 */
+
+#define KIRA_PB_MSG_REQUEST        1u
+#define KIRA_PB_MSG_REPLY          2u
+
+#define KIRA_PB_MSG_FLAG_NONE         0u
+#define KIRA_PB_MSG_FLAG_SECTION_VIEW (1u << 0)
+#define KIRA_PB_MSG_FLAG_KERNELMODE   (1u << 1)
+#define KIRA_PB_MSG_FLAG_ALL          (KIRA_PB_MSG_FLAG_SECTION_VIEW | KIRA_PB_MSG_FLAG_KERNELMODE)
+
+/* 64 B guarded IPC message header */
+typedef struct {
+    uint64_t msg_id;
+    uint64_t client_tid;
+    uint64_t server_tid;
+    uint64_t guard_cookie;
+    uint64_t section_offset;
+    uint64_t section_len;
+    uint32_t caller_ns;
+    uint32_t target_ns;
+    uint16_t msg_type;
+    uint16_t flags;
+    uint32_t total_len;
+} kira_pb_msg_hdr_t;
+
+/* 48 B chained PortBridge proof record */
+typedef struct {
+    uint64_t seq;
+    uint64_t msg_id;
+    uint64_t client_tid;
+    uint64_t prev_hash;
+    uint64_t rec_hash;
+    uint32_t magic;
+    uint16_t msg_type;
+    int8_t   guard_score;
+    uint8_t  verdict;
+} kira_pb_proof_rec_t;
+
+/* Caller-owned guarded IPC port descriptor (< 4 KiB) */
+typedef struct {
+    uint32_t magic;
+    uint32_t state;
+    uint32_t caller_ns;
+    uint32_t target_ns;
+    uint64_t section_base;
+    uint64_t section_size;
+    uint64_t active_reply_client_tid;
+    uint64_t active_reply_msg_id;
+    uint64_t proof_seq;
+    uint64_t last_proof_hash;
+    uint8_t  sip_key[16];
+    uint8_t  connected;
+    uint8_t  reply_pending;
+    uint8_t  reserved[6];
+} kira_pb_port_t;
+
+#if !defined(__cplusplus)
+_Static_assert(sizeof(kira_pb_msg_hdr_t) == 64u, "kira_pb_msg_hdr_t must be exactly 64 B");
+_Static_assert(sizeof(kira_pb_proof_rec_t) == 48u, "kira_pb_proof_rec_t must be exactly 48 B");
+_Static_assert(sizeof(kira_pb_port_t) < 4096u, "kira_pb_port_t must be < 4 KiB");
+#endif
+
+/* Bind a PortBridge descriptor to a validated >= 2 MiB HugePage section (no 4 MiB cap) */
+kira_fb_err_t kira_pb_port_bind_huge_section(kira_pb_port_t *port,
+                                             const kira_huge_buf_t *buf,
+                                             uint32_t caller_ns,
+                                             uint32_t target_ns,
+                                             const uint8_t key[16]);
+
+/* Compute SipHash-2-4 guard_cookie for a PortBridge message header */
+uint64_t kira_pb_compute_cookie(const kira_pb_port_t *port,
+                                const kira_pb_msg_hdr_t *msg);
+
+/* 0-float INT8 PortBridge guard scorer returning [0, 127] (fail-closed 127) */
+int8_t kira_pb_score_port_guard_i8(const kira_pb_port_t *port,
+                                   const kira_abins_ctx_t *abins,
+                                   const kira_pb_msg_hdr_t *msg,
+                                   int8_t load_q7);
+
+/* Enforce 512 B cap, 1-hop abins policy, SipHash cookie, impersonation lock, INT8 guard, and 48 B proof */
+kira_fb_err_t kira_pb_send_and_verify_impersonation(kira_pb_port_t *port,
+                                                    const kira_abins_ctx_t *abins,
+                                                    const kira_pb_msg_hdr_t *msg,
+                                                    int8_t load_q7,
+                                                    kira_pb_proof_rec_t *out_proof);
 
 /* Self-test suite: returns 0 on PASS, negative error code on FAIL */
 int kira_fb_selftest(void);

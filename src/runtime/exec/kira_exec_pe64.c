@@ -435,70 +435,6 @@ static bool rva_range_in_any_section(const kira_pe64_image_t *img,
 }
 
 /*
- * Contract: apply_base_relocations
- *   requires:   img != NULL && img->base != NULL (RW mapping).
- *   ensures:    applies all IMAGE_REL_BASED_DIR64 / ABSOLUTE fixups within
- *               [reloc_rva, reloc_rva + reloc_size) and updates relocs_applied.
- *   terminates: bounded by reloc_size / 8 blocks and block_size / 2 entries.
- *   effects:    mutates relocated 64-bit slots in img->base and img->relocs_applied.
- */
-static kira_pe64_status_t apply_base_relocations(kira_pe64_image_t *img,
-                                                 uint32_t reloc_rva,
-                                                 uint32_t reloc_size) {
-    if (reloc_rva == 0U || reloc_size == 0U) {
-        return KIRA_PE64_OK;
-    }
-    if ((size_t)reloc_rva > img->size_of_image ||
-        (size_t)reloc_size > img->size_of_image - (size_t)reloc_rva) {
-        return KIRA_PE64_ERR_RELOC;
-    }
-
-    uint8_t *base = (uint8_t *)img->base;
-    uint64_t delta = (uint64_t)(uintptr_t)base - img->preferred_base;
-    uint32_t pos = 0U;
-
-    while (pos < reloc_size) {
-        if (reloc_size - pos < 8U) {
-            return KIRA_PE64_ERR_RELOC;
-        }
-        const uint8_t *blk = base + reloc_rva + pos;
-        uint32_t page_rva = read_u32_le(blk);
-        uint32_t block_size = read_u32_le(blk + 4);
-
-        if (block_size < 8U || (block_size & 1U) != 0U ||
-            block_size > reloc_size - pos) {
-            return KIRA_PE64_ERR_RELOC;
-        }
-
-        uint32_t entry_count = (block_size - 8U) / 2U;
-        for (uint32_t i = 0; i < entry_count; i++) {
-            uint16_t entry = read_u16_le(blk + 8U + (size_t)i * 2U);
-            uint16_t rtype = (uint16_t)(entry >> 12);
-            uint16_t roff = (uint16_t)(entry & 0x0FFFU);
-
-            if (rtype == KIRA_PE64_REL_BASED_ABSOLUTE) {
-                continue;
-            }
-            if (rtype == KIRA_PE64_REL_BASED_DIR64) {
-                uint64_t target_rva = (uint64_t)page_rva + (uint64_t)roff;
-                if (!rva_range_in_any_section(img, target_rva, 8U)) {
-                    return KIRA_PE64_ERR_RELOC;
-                }
-                uint8_t *slot = base + target_rva;
-                uint64_t cur = read_u64_le(slot);
-                write_u64_le(slot, cur + delta);
-                img->relocs_applied++;
-            } else {
-                return KIRA_PE64_ERR_RELOC;
-            }
-        }
-        pos += block_size;
-    }
-
-    return KIRA_PE64_OK;
-}
-
-/*
  * Contract: format_ordinal_name
  *   requires:   dst != NULL && dst_cap >= 8.
  *   ensures:    writes "#<ord>" NUL-terminated ASCII string into dst.
@@ -860,27 +796,31 @@ kira_pe64_status_t kira_exec_pe64_load(const uint8_t *pe_bytes,
     out_img->dll_characteristics = pe_info.dll_characteristics;
     out_img->section_count       = num_sections;
 
-    /* 8. Apply DIR64 base relocations & IAT snapping while RW */
-    uint32_t reloc_rva  = (pe_info.num_data_dirs > KIRA_PE_DIR_BASERELOC)
-                              ? pe_info.data_dirs[KIRA_PE_DIR_BASERELOC].rva : 0U;
-    uint32_t reloc_size = (pe_info.num_data_dirs > KIRA_PE_DIR_BASERELOC)
-                              ? pe_info.data_dirs[KIRA_PE_DIR_BASERELOC].size : 0U;
-    kira_pe64_status_t st = apply_base_relocations(out_img, reloc_rva, reloc_size);
+    /* 8. Apply DIR64/HIGHLOW base relocations & IAT snapping while RW */
+    uint32_t relocs_applied = 0U;
+    if (kira_pe_apply_relocations(&plan, (uint8_t *)base, alloc_size, &relocs_applied) != KIRA_PE_OK) {
+        munmap(base, alloc_size);
+        memset(out_img, 0, sizeof(*out_img));
+        return KIRA_PE64_ERR_RELOC;
+    }
+    out_img->relocs_applied = relocs_applied;
+
+    uint32_t imp_rva  = (pe_info.num_data_dirs > KIRA_PE_DIR_IMPORT)
+                            ? pe_info.data_dirs[KIRA_PE_DIR_IMPORT].rva : 0U;
+    uint32_t imp_size = (pe_info.num_data_dirs > KIRA_PE_DIR_IMPORT)
+                            ? pe_info.data_dirs[KIRA_PE_DIR_IMPORT].size : 0U;
+    kira_pe64_status_t st = resolve_import_directory(out_img, imp_rva, imp_size);
     if (st != KIRA_PE64_OK) {
         munmap(base, alloc_size);
         memset(out_img, 0, sizeof(*out_img));
         return st;
     }
 
-    uint32_t imp_rva  = (pe_info.num_data_dirs > KIRA_PE_DIR_IMPORT)
-                            ? pe_info.data_dirs[KIRA_PE_DIR_IMPORT].rva : 0U;
-    uint32_t imp_size = (pe_info.num_data_dirs > KIRA_PE_DIR_IMPORT)
-                            ? pe_info.data_dirs[KIRA_PE_DIR_IMPORT].size : 0U;
-    st = resolve_import_directory(out_img, imp_rva, imp_size);
-    if (st != KIRA_PE64_OK) {
+    if (pe_info.entry_rva != 0U &&
+        !kira_pe_verify_cfg_target(&pe_info, base, alloc_size, pe_info.entry_rva)) {
         munmap(base, alloc_size);
         memset(out_img, 0, sizeof(*out_img));
-        return st;
+        return KIRA_PE64_ERR_BOUNDS;
     }
 
     /* 9. Enforce strict W^X transitions + 2 MiB MADV_HUGEPAGE + mseal(2) */
@@ -891,6 +831,14 @@ kira_pe64_status_t kira_exec_pe64_load(const uint8_t *pe_bytes,
         return KIRA_PE64_ERR_MPROTECT;
     }
     if (kira_pe_apply_map_plan(&plan, base, alloc_size, true) != KIRA_PE_OK) {
+        if (!plan.mseal_applied) {
+            munmap(base, alloc_size);
+        }
+        memset(out_img, 0, sizeof(*out_img));
+        return KIRA_PE64_ERR_MPROTECT;
+    }
+    uint32_t discarded_bytes = 0U;
+    if (kira_pe_release_discardable(&plan, base, alloc_size, &discarded_bytes) != KIRA_PE_OK) {
         if (!plan.mseal_applied) {
             munmap(base, alloc_size);
         }

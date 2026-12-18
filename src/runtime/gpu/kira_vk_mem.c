@@ -1650,6 +1650,325 @@ static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
     return (score > 127u) ? (int8_t)127 : (int8_t)score;
 }
 
+/* ---- Study 149 S9: Generation-Tagged GPU Residency Table ---- */
+
+struct kira_vkmem_res_arena {
+    kira_huge_buf_t buf;
+};
+
+struct kira_vkmem_res_slot {
+    uint64_t alloc_id;
+    uint64_t pipeline_key_lo;
+    uint64_t submit_seq;
+    uint64_t last_used_tick;
+    uint32_t generation;
+    uint32_t next_free;
+    kira_vkmem_res_state_t state;
+    bool active;
+    bool has_submit_seq;
+};
+
+/*
+ * Contract: kira_vkmem_res_lookup_slot
+ *   requires:   none (returns NULL on invalid/stale handle or uninitialized tbl).
+ *   ensures:    returns active slot pointer iff handle.index < tbl->capacity,
+ *               handle.generation != 0, slot->active, and
+ *               slot->generation == handle.generation.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
+static kira_vkmem_res_slot_t *kira_vkmem_res_lookup_slot(
+    const kira_vkmem_res_table_t *tbl,
+    kira_vkmem_res_handle_t handle) {
+    if (tbl == NULL || !tbl->initialized || tbl->slots == NULL) {
+        return NULL;
+    }
+    if (handle.index >= tbl->capacity || handle.generation == 0u) {
+        return NULL;
+    }
+    kira_vkmem_res_slot_t *slot = &tbl->slots[handle.index];
+    if (!slot->active || slot->generation != handle.generation) {
+        return NULL;
+    }
+    return slot;
+}
+
+/*
+ * Contract: kira_vkmem_res_reclaim_slot
+ *   requires:   tbl != NULL, tbl->initialized, idx < tbl->capacity,
+ *               tbl->slots[idx].active == true.
+ *   ensures:    frees slot->alloc_id in tbl->pool (if valid), preserves
+ *               slot->generation for stale-handle rejection, clears slot
+ *               fields, pushes idx onto free_head, and decrements active_count.
+ *   terminates: O(1) expected.
+ *   effects:    frees pool allocation and updates tbl->slots[idx] and tbl.
+ */
+static void kira_vkmem_res_reclaim_slot(
+    kira_vkmem_res_table_t *tbl,
+    uint32_t idx) {
+    kira_vkmem_res_slot_t *slot = &tbl->slots[idx];
+    if (slot->alloc_id != KIRA_VKMEM_INVALID_ID && tbl->pool != NULL &&
+        tbl->pool->initialized) {
+        (void)kira_vkmem_free(tbl->pool, slot->alloc_id);
+    }
+    slot->alloc_id = KIRA_VKMEM_INVALID_ID;
+    slot->pipeline_key_lo = 0u;
+    slot->submit_seq = 0u;
+    slot->last_used_tick = 0u;
+    slot->state = KIRA_VKMEM_RES_UNPINNED;
+    slot->active = false;
+    slot->has_submit_seq = false;
+    slot->next_free = tbl->free_head;
+    tbl->free_head = idx;
+    if (tbl->active_count > 0u) {
+        tbl->active_count -= 1u;
+    }
+}
+
+/*
+ * Contract: kira_vkmem_res_table_init
+ *   requires:   tbl != NULL, pool != NULL, pool->initialized == true,
+ *               capacity > 0.
+ *   ensures:    on KIRA_VKMEM_OK, *tbl is backed by a >= 2 MiB MADV_HUGEPAGE
+ *               arena (no 4 MiB cap) with `capacity` slots linked into an
+ *               O(1) free list; on error, *tbl is zeroed.
+ *   terminates: O(capacity).
+ *   effects:    allocates 2 MiB HugePage arena and initializes *tbl.
+ */
+kira_vkmem_status_t kira_vkmem_res_table_init(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_pool_t *pool,
+    uint32_t capacity) {
+    if (tbl == NULL || pool == NULL || !pool->initialized || capacity == 0u) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    size_t req_bytes = (size_t)capacity * sizeof(kira_vkmem_res_slot_t);
+    if (req_bytes / sizeof(kira_vkmem_res_slot_t) != (size_t)capacity) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    size_t arena_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
+
+    kira_vkmem_res_arena_t *arena =
+        (kira_vkmem_res_arena_t *)calloc(1u, sizeof(*arena));
+    if (arena == NULL) {
+        return KIRA_VKMEM_ERR_HOST_OOM;
+    }
+    if (!kira_huge_alloc_tier(arena_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
+        !kira_huge_truss_buf_valid(&arena->buf, arena_bytes)) {
+        kira_huge_free(&arena->buf);
+        free(arena);
+        return KIRA_VKMEM_ERR_HOST_OOM;
+    }
+
+    memset(tbl, 0, sizeof(*tbl));
+    tbl->pool = pool;
+    tbl->arena = arena;
+    tbl->slots = (kira_vkmem_res_slot_t *)arena->buf.ptr;
+    tbl->capacity = capacity;
+    tbl->active_count = 0u;
+    tbl->free_head = 0u;
+    tbl->retired_seq = 0u;
+    tbl->lru_clock = 0u;
+    tbl->initialized = true;
+
+    for (uint32_t i = 0u; i < capacity; ++i) {
+        tbl->slots[i].next_free =
+            (i + 1u < capacity) ? (i + 1u) : KIRA_VKMEM_RES_INVALID_INDEX;
+    }
+    return KIRA_VKMEM_OK;
+}
+
+/*
+ * Contract: kira_vkmem_res_table_destroy
+ *   requires:   none (NULL-safe).
+ *   ensures:    unmaps/frees the 2 MiB HugePage residency arena and zeroes *tbl.
+ *   terminates: O(1).
+ *   effects:    frees host mapping/memory and zeroes *tbl.
+ */
+void kira_vkmem_res_table_destroy(kira_vkmem_res_table_t *tbl) {
+    if (tbl == NULL) {
+        return;
+    }
+    if (tbl->arena != NULL) {
+        kira_huge_free(&tbl->arena->buf);
+        free(tbl->arena);
+    }
+    memset(tbl, 0, sizeof(*tbl));
+}
+
+/*
+ * Contract: kira_vkmem_res_bind
+ *   requires:   tbl != NULL, tbl->initialized, tbl->pool != NULL,
+ *               alloc_id != KIRA_VKMEM_INVALID_ID, out_handle != NULL.
+ *   ensures:    verifies alloc_id exists in tbl->pool, pops a free slot,
+ *               increments its non-zero generation tag, binds metadata and
+ *               PINNED/UNPINNED state, and writes *out_handle.
+ *   terminates: O(1) expected.
+ *   effects:    updates slot, free_head, active_count, lru_clock, and *out_handle.
+ */
+kira_vkmem_status_t kira_vkmem_res_bind(
+    kira_vkmem_res_table_t *tbl,
+    uint64_t alloc_id,
+    uint64_t pipeline_key_lo,
+    bool pinned,
+    kira_vkmem_res_handle_t *out_handle) {
+    if (tbl == NULL || !tbl->initialized || tbl->pool == NULL ||
+        !tbl->pool->initialized || alloc_id == KIRA_VKMEM_INVALID_ID ||
+        out_handle == NULL) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    if (kira_vkmem_hash_find(tbl->pool, alloc_id) == NULL) {
+        return KIRA_VKMEM_ERR_NOT_FOUND;
+    }
+    if (tbl->free_head == KIRA_VKMEM_RES_INVALID_INDEX ||
+        tbl->free_head >= tbl->capacity) {
+        return KIRA_VKMEM_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t idx = tbl->free_head;
+    kira_vkmem_res_slot_t *slot = &tbl->slots[idx];
+    tbl->free_head = slot->next_free;
+
+    uint32_t next_gen = slot->generation + 1u;
+    if (next_gen == 0u) {
+        next_gen = 1u;
+    }
+
+    slot->alloc_id = alloc_id;
+    slot->pipeline_key_lo = pipeline_key_lo;
+    slot->submit_seq = 0u;
+    slot->last_used_tick = ++tbl->lru_clock;
+    slot->generation = next_gen;
+    slot->next_free = KIRA_VKMEM_RES_INVALID_INDEX;
+    slot->state = pinned ? KIRA_VKMEM_RES_PINNED : KIRA_VKMEM_RES_UNPINNED;
+    slot->active = true;
+    slot->has_submit_seq = false;
+
+    tbl->active_count += 1u;
+    out_handle->index = idx;
+    out_handle->generation = next_gen;
+    return KIRA_VKMEM_OK;
+}
+
+/*
+ * Contract: kira_vkmem_res_submit
+ *   requires:   tbl != NULL, tbl->initialized.
+ *   ensures:    rejects stale/invalid or RETIRED handles; on KIRA_VKMEM_OK,
+ *               latches max(submit_seq) and updates LRU timestamp.
+ *   terminates: O(1).
+ *   effects:    updates slot->submit_seq, slot->has_submit_seq, and lru_clock.
+ */
+kira_vkmem_status_t kira_vkmem_res_submit(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_res_handle_t handle,
+    uint64_t submit_seq) {
+    if (tbl == NULL || !tbl->initialized) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    kira_vkmem_res_slot_t *slot = kira_vkmem_res_lookup_slot(tbl, handle);
+    if (slot == NULL) {
+        return KIRA_VKMEM_ERR_NOT_FOUND;
+    }
+    if (slot->state == KIRA_VKMEM_RES_RETIRED) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    if (!slot->has_submit_seq || submit_seq > slot->submit_seq) {
+        slot->submit_seq = submit_seq;
+        slot->has_submit_seq = true;
+    }
+    slot->last_used_tick = ++tbl->lru_clock;
+    return KIRA_VKMEM_OK;
+}
+
+/*
+ * Contract: kira_vkmem_res_retire_defer
+ *   requires:   tbl != NULL, tbl->initialized.
+ *   ensures:    rejects stale/invalid handles; on KIRA_VKMEM_OK, marks slot
+ *               KIRA_VKMEM_RES_RETIRED so reclamation waits until
+ *               retired_seq >= submit_seq.
+ *   terminates: O(1).
+ *   effects:    updates slot->state to KIRA_VKMEM_RES_RETIRED.
+ */
+kira_vkmem_status_t kira_vkmem_res_retire_defer(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_res_handle_t handle) {
+    if (tbl == NULL || !tbl->initialized) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    kira_vkmem_res_slot_t *slot = kira_vkmem_res_lookup_slot(tbl, handle);
+    if (slot == NULL) {
+        return KIRA_VKMEM_ERR_NOT_FOUND;
+    }
+    slot->state = KIRA_VKMEM_RES_RETIRED;
+    return KIRA_VKMEM_OK;
+}
+
+/*
+ * Contract: kira_vkmem_res_advance_timeline
+ *   requires:   tbl != NULL, tbl->initialized, tbl->pool != NULL,
+ *               tbl->pool->initialized.
+ *   ensures:    monotonically advances tbl->retired_seq, reclaims all RETIRED
+ *               slots whose submit_seq <= tbl->retired_seq (or unsubmitted),
+ *               and when pressure_q7 >= 64 evicts the LRU non-in-flight
+ *               UNPINNED slot while preserving all PINNED slots.
+ *   terminates: bounded by 2 * tbl->capacity.
+ *   effects:    frees reclaimed/evicted allocations in tbl->pool, recycles
+ *               slots, and writes *out_reclaimed when non-NULL.
+ */
+kira_vkmem_status_t kira_vkmem_res_advance_timeline(
+    kira_vkmem_res_table_t *tbl,
+    uint64_t retired_seq,
+    int8_t pressure_q7,
+    uint32_t *out_reclaimed) {
+    if (tbl == NULL || !tbl->initialized || tbl->pool == NULL ||
+        !tbl->pool->initialized) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    if (out_reclaimed != NULL) {
+        *out_reclaimed = 0u;
+    }
+    if (retired_seq > tbl->retired_seq) {
+        tbl->retired_seq = retired_seq;
+    }
+
+    uint32_t reclaimed = 0u;
+    for (uint32_t i = 0u; i < tbl->capacity; ++i) {
+        const kira_vkmem_res_slot_t *slot = &tbl->slots[i];
+        if (slot->active && slot->state == KIRA_VKMEM_RES_RETIRED) {
+            if (!slot->has_submit_seq || tbl->retired_seq >= slot->submit_seq) {
+                kira_vkmem_res_reclaim_slot(tbl, i);
+                reclaimed += 1u;
+            }
+        }
+    }
+
+    if (pressure_q7 >= KIRA_VKMEM_RES_PRESSURE_THRESHOLD) {
+        uint32_t lru_idx = KIRA_VKMEM_RES_INVALID_INDEX;
+        uint64_t lru_tick = UINT64_MAX;
+        for (uint32_t i = 0u; i < tbl->capacity; ++i) {
+            const kira_vkmem_res_slot_t *slot = &tbl->slots[i];
+            if (slot->active &&
+                slot->state == KIRA_VKMEM_RES_UNPINNED &&
+                (!slot->has_submit_seq || slot->submit_seq <= tbl->retired_seq)) {
+                if (lru_idx == KIRA_VKMEM_RES_INVALID_INDEX ||
+                    slot->last_used_tick < lru_tick) {
+                    lru_tick = slot->last_used_tick;
+                    lru_idx = i;
+                }
+            }
+        }
+        if (lru_idx != KIRA_VKMEM_RES_INVALID_INDEX) {
+            kira_vkmem_res_reclaim_slot(tbl, lru_idx);
+            reclaimed += 1u;
+        }
+    }
+
+    if (out_reclaimed != NULL) {
+        *out_reclaimed = reclaimed;
+    }
+    return KIRA_VKMEM_OK;
+}
+
 /*
  * Contract: kira_vkmem_selftest_replay_pass
  *   requires:   pool != NULL, pool->initialized, out_stats != NULL.
@@ -1892,6 +2211,94 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
+
+    /* 6. Study 149 S9: GPU Residency Table (generation reuse, deferred retire, LRU eviction) */
+    if (kira_vkmem_pool_reset(&pool) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    kira_vkmem_res_table_t res_tbl;
+    if (kira_vkmem_res_table_init(&res_tbl, &pool, 4u) != KIRA_VKMEM_OK ||
+        res_tbl.arena == NULL ||
+        !kira_huge_truss_buf_valid(&res_tbl.arena->buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    kira_vkmem_alloc_t r_pin, r_def, r_lru, r_reuse;
+    if (kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &r_pin) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &r_def) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &r_lru) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &r_reuse) != KIRA_VKMEM_OK) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    kira_vkmem_res_handle_t h_pin, h_def, h_lru, h_reuse;
+    if (kira_vkmem_res_bind(&res_tbl, r_pin.alloc_id, UINT64_C(0x101), true, &h_pin) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_bind(&res_tbl, r_def.alloc_id, UINT64_C(0x102), false, &h_def) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_bind(&res_tbl, r_lru.alloc_id, UINT64_C(0x103), false, &h_lru) != KIRA_VKMEM_OK) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* Deferred retirement must hold pool allocation until retired_seq >= submit_seq */
+    uint32_t reclaimed = 0u;
+    if (kira_vkmem_res_submit(&res_tbl, h_def, 10u) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_retire_defer(&res_tbl, h_def) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_advance_timeline(&res_tbl, 9u, 0, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 0u ||
+        kira_vkmem_find_alloc(&pool, r_def.alloc_id, &found) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_advance_timeline(&res_tbl, 10u, 0, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 1u ||
+        kira_vkmem_find_alloc(&pool, r_def.alloc_id, &found) != KIRA_VKMEM_ERR_NOT_FOUND) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* Slot index reuse advances generation; stale handle h_def must be rejected */
+    if (kira_vkmem_res_bind(&res_tbl, r_reuse.alloc_id, UINT64_C(0x104), false, &h_reuse) != KIRA_VKMEM_OK ||
+        h_reuse.index != h_def.index ||
+        h_reuse.generation == h_def.generation ||
+        kira_vkmem_res_submit(&res_tbl, h_def, 11u) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        kira_vkmem_res_retire_defer(&res_tbl, h_def) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        kira_vkmem_res_submit(&res_tbl, h_reuse, 10u) != KIRA_VKMEM_OK) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* Pressure >= 64 evicts LRU UNPINNED (h_lru first, then h_reuse) while preserving PINNED (h_pin) */
+    if (kira_vkmem_res_advance_timeline(&res_tbl, 10u, 64, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 1u ||
+        kira_vkmem_find_alloc(&pool, r_lru.alloc_id, &found) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        kira_vkmem_res_submit(&res_tbl, h_lru, 11u) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        kira_vkmem_find_alloc(&pool, r_reuse.alloc_id, &found) != KIRA_VKMEM_OK ||
+        kira_vkmem_find_alloc(&pool, r_pin.alloc_id, &found) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_advance_timeline(&res_tbl, 10u, 64, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 1u ||
+        kira_vkmem_find_alloc(&pool, r_reuse.alloc_id, &found) != KIRA_VKMEM_ERR_NOT_FOUND ||
+        kira_vkmem_res_advance_timeline(&res_tbl, 10u, 127, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 0u ||
+        kira_vkmem_find_alloc(&pool, r_pin.alloc_id, &found) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_retire_defer(&res_tbl, h_pin) != KIRA_VKMEM_OK ||
+        kira_vkmem_res_advance_timeline(&res_tbl, 10u, 0, &reclaimed) != KIRA_VKMEM_OK ||
+        reclaimed != 1u) {
+        kira_vkmem_res_table_destroy(&res_tbl);
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    kira_vkmem_res_table_destroy(&res_tbl);
+    if (res_tbl.initialized) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
     st = kira_vkmem_validate(&pool);
     kira_vkmem_pool_destroy(&pool);
     if (st == KIRA_VKMEM_OK &&

@@ -374,6 +374,58 @@ int  kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
 int  kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
                             size_t image_bytes, bool apply_mseal);
 
+/*
+ * Contract: kira_pe_apply_relocations
+ *   requires:   plan != NULL && image_buf != NULL &&
+ *               image_bytes >= plan->image_size && plan->image_size > 0.
+ *   ensures:    when (uint64_t)(uintptr_t)image_buf != plan->image_base and a
+ *               base relocation directory (or .reloc region) is present,
+ *               validates directory bounds, block sizes (>= 8, 4-byte aligned),
+ *               4 KiB-aligned page RVAs, target section bounds, target
+ *               alignment (4-byte for HIGHLOW, 8-byte for DIR64), and
+ *               overflow-safe arithmetic, applying IMAGE_REL_BASED_DIR64 and
+ *               IMAGE_REL_BASED_HIGHLOW fixups in place and writing the
+ *               applied count to *out_relocs_applied (if non-NULL).
+ *   terminates: bounded by dir_size / 2 relocation entries and plan->region_count.
+ *   effects:    mutates relocated 32-bit/64-bit slots within writable planned
+ *               sections of image_buf[0 .. image_bytes) and *out_relocs_applied.
+ */
+int  kira_pe_apply_relocations(const kira_pe_map_plan_t *plan,
+                               uint8_t *image_buf,
+                               size_t image_bytes,
+                               uint32_t *out_relocs_applied);
+
+/*
+ * Contract: kira_pe_release_discardable
+ *   requires:   plan != NULL && plan->wx_enforced && image_base_ptr != NULL &&
+ *               image_bytes >= plan->image_size.
+ *   ensures:    transitions safe KIRA_PE_REGION_DISCARDABLE regions (non-exec,
+ *               non-IAT, non-CFG, non-entry) to PROT_NONE + madvise(MADV_DONTNEED)
+ *               and writes total discarded bytes to *out_discarded_bytes (if non-NULL).
+ *   terminates: bounded by plan->region_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    issues mprotect(PROT_NONE) and madvise(MADV_DONTNEED) syscalls
+ *               and writes *out_discarded_bytes.
+ */
+int  kira_pe_release_discardable(const kira_pe_map_plan_t *plan,
+                                 void *image_base_ptr,
+                                 size_t image_bytes,
+                                 uint32_t *out_discarded_bytes);
+
+/*
+ * Contract: kira_pe_verify_cfg_target
+ *   requires:   info != NULL (and image_base_ptr != NULL when CFG table present).
+ *   ensures:    returns true iff target_rva is non-zero, within image bounds and
+ *               an executable section, and (when GuardCFFunctionTable is present)
+ *               matches an entry via O(log N) binary search with safe fallback
+ *               for small or unsorted tables.
+ *   terminates: O(log N) on sorted tables, bounded by guard_cf_function_count.
+ *   effects:    none (pure).
+ */
+bool kira_pe_verify_cfg_target(const kira_pe_info_t *info,
+                               const void *image_base_ptr,
+                               size_t image_bytes,
+                               uint32_t target_rva);
+
 /* Integrity hashing & 0-float INT8 anomaly scoring */
 /*
  * Contract: kira_pe_hash_bytes_fast

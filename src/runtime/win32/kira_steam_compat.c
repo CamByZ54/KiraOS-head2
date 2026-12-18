@@ -46,6 +46,9 @@ _Static_assert(sizeof(kira_vdf_library_list_t) > 32768U,
 #define KIRA_STEAM_HAS_LINUX_NTSYNC_H 1
 #endif
 #endif
+#ifndef RESOLVE_NO_XDEV
+#define RESOLVE_NO_XDEV 0x01ULL
+#endif
 #ifndef RESOLVE_NO_MAGICLINKS
 #define RESOLVE_NO_MAGICLINKS 0x02ULL
 #endif
@@ -221,10 +224,51 @@ static bool kira_steam_ends_with(const char *str, const char *suffix) {
 }
 
 /*
+ * Contract: kira_steam_is_reserved_dos_name
+ *   requires:   seg != NULL.
+ *   ensures:    returns true iff seg[0..seg_len) has a base stem (before the
+ *               first '.') matching an MS-DOS reserved device name (CON, PRN,
+ *               AUX, NUL, COM1..COM9, LPT1..LPT9) ASCII case-insensitively.
+ *   terminates: O(seg_len).
+ *   effects:    none (pure read-only predicate).
+ */
+static bool kira_steam_is_reserved_dos_name(const char *seg, size_t seg_len) {
+    size_t base_len = 0U;
+    while (base_len < seg_len && seg[base_len] != '.') {
+        base_len++;
+    }
+    if (base_len == 3U) {
+        char c0 = (char)toupper((unsigned char)seg[0]);
+        char c1 = (char)toupper((unsigned char)seg[1]);
+        char c2 = (char)toupper((unsigned char)seg[2]);
+        if ((c0 == 'C' && c1 == 'O' && c2 == 'N') ||
+            (c0 == 'P' && c1 == 'R' && c2 == 'N') ||
+            (c0 == 'A' && c1 == 'U' && c2 == 'X') ||
+            (c0 == 'N' && c1 == 'U' && c2 == 'L')) {
+            return true;
+        }
+    } else if (base_len == 4U) {
+        char c0 = (char)toupper((unsigned char)seg[0]);
+        char c1 = (char)toupper((unsigned char)seg[1]);
+        char c2 = (char)toupper((unsigned char)seg[2]);
+        char c3 = seg[3];
+        if (c3 >= '1' && c3 <= '9') {
+            if ((c0 == 'C' && c1 == 'O' && c2 == 'M') ||
+                (c0 == 'L' && c1 == 'P' && c2 == 'T')) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/*
  * Contract: kira_steam_is_safe_path
  *   requires:   path may be NULL or a NUL-terminated string.
  *   ensures:    returns true iff path is non-empty, contains only printable
- *               7-bit ASCII excluding '\\', and contains no ".." segments.
+ *               7-bit ASCII excluding '\\' and ':', contains no ".." segments,
+ *               no segment ending in ' ' or '.' (except a literal "." segment),
+ *               and no MS-DOS reserved device name segment.
  *   terminates: bounded by strlen(path).
  *   effects:    none (pure read-only predicate).
  */
@@ -234,19 +278,33 @@ static bool kira_steam_is_safe_path(const char *path) {
     }
     const char *p = path;
     while (*p != '\0') {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20U || c >= 0x7FU || c == '\\') {
-            return false;
+        while (*p == '/') {
+            p++;
         }
-        /* Reject ".." path traversal segments */
-        if (p[0] == '.' && p[1] == '.') {
-            bool at_start = (p == path) || (p[-1] == '/');
-            bool at_end = (p[2] == '\0') || (p[2] == '/');
-            if (at_start && at_end) {
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20U || c >= 0x7FU || c == '\\' || c == ':') {
                 return false;
             }
+            p++;
         }
-        p++;
+        size_t seg_len = (size_t)(p - seg_start);
+        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            return false;
+        }
+        if (seg_start[seg_len - 1U] == ' ') {
+            return false;
+        }
+        if (seg_len > 1U && seg_start[seg_len - 1U] == '.') {
+            return false;
+        }
+        if (kira_steam_is_reserved_dos_name(seg_start, seg_len)) {
+            return false;
+        }
     }
     return true;
 }
@@ -255,8 +313,9 @@ static bool kira_steam_is_safe_path(const char *path) {
  * Contract: kira_steam_is_safe_installdir
  *   requires:   dir may be NULL or a NUL-terminated string.
  *   ensures:    returns true iff dir is a relative, traversal-free directory
- *               name with no leading '/', no '\\', no "." or ".." segments,
- *               and no control or non-ASCII bytes.
+ *               name with no leading '/', no '\\' or ':', no "." or ".."
+ *               segments, no segment ending in '.' or ' ', no MS-DOS reserved
+ *               device names, and no control or non-ASCII bytes.
  *   terminates: bounded by strlen(dir).
  *   effects:    none (pure read-only predicate).
  */
@@ -311,8 +370,10 @@ static bool kira_steam_is_safe_display_name(const char *name) {
  *               dirfd >= 0 or dirfd == AT_FDCWD.
  *   ensures:    performs strict component-by-component openat(..., O_NOFOLLOW |
  *               O_CLOEXEC) traversal, rejecting '..' segments, absolute paths
- *               when dirfd != AT_FDCWD, /proc magiclinks, and symlinks on any
- *               intermediate or final path component (including trailing '/').
+ *               when dirfd != AT_FDCWD, /proc magiclinks, NT/DOS lexical
+ *               hazards, symlinks on any intermediate or final path component
+ *               (including trailing '/'), and bind-mount/cross-device crossings
+ *               (st_dev invariance against dirfd / starting root, errno = EXDEV).
  *   terminates: bounded by min(strlen(path), KIRA_STEAM_TARGET_MAX) components.
  *   effects:    opens kernel file descriptor stored in *out_fd on success.
  */
@@ -337,19 +398,15 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
     while (*proc_check == '/') {
         proc_check++;
     }
-    if (path[0] == '/' &&
-        strncmp(proc_check, "proc", 4U) == 0 &&
-        (proc_check[4] == '/' || proc_check[4] == '\0')) {
+    if (!kira_steam_is_safe_path(path) ||
+        (path[0] == '/' &&
+         strncmp(proc_check, "proc", 4U) == 0 &&
+         (proc_check[4] == '/' || proc_check[4] == '\0'))) {
         return KIRA_STEAM_ERR_UNSAFE;
-    }
-    for (size_t i = 0U; i < path_len; i++) {
-        unsigned char c = (unsigned char)path[i];
-        if (c < 0x20U || c >= 0x7FU || c == '\\') {
-            return KIRA_STEAM_ERR_UNSAFE;
-        }
     }
 
     bool trailing_slash = (path_len > 1U && path[path_len - 1U] == '/');
+    bool enforce_xdev = (dirfd != AT_FDCWD || path[0] != '/');
     int cur_fd = -1;
 
     if (path[0] == '/') {
@@ -369,6 +426,12 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
         if (errno == ELOOP || errno == ENOTDIR) {
             return KIRA_STEAM_ERR_UNSAFE;
         }
+        return KIRA_STEAM_ERR_IO;
+    }
+
+    struct stat root_st;
+    if (enforce_xdev && fstat(cur_fd, &root_st) != 0) {
+        close(cur_fd);
         return KIRA_STEAM_ERR_IO;
     }
 
@@ -439,6 +502,18 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
                 }
                 return KIRA_STEAM_ERR_IO;
             }
+            if (enforce_xdev) {
+                struct stat step_st;
+                if (fstat(next_fd, &step_st) != 0) {
+                    close(next_fd);
+                    return KIRA_STEAM_ERR_IO;
+                }
+                if (step_st.st_dev != root_st.st_dev) {
+                    close(next_fd);
+                    errno = EXDEV;
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+            }
             cur_fd = next_fd;
             p = next;
         } else {
@@ -457,6 +532,18 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
                 }
                 return KIRA_STEAM_ERR_IO;
             }
+            if (enforce_xdev) {
+                struct stat final_st;
+                if (fstat(final_fd, &final_st) != 0) {
+                    close(final_fd);
+                    return KIRA_STEAM_ERR_IO;
+                }
+                if (final_st.st_dev != root_st.st_dev) {
+                    close(final_fd);
+                    errno = EXDEV;
+                    return KIRA_STEAM_ERR_UNSAFE;
+                }
+            }
             *out_fd = final_fd;
             return KIRA_STEAM_OK;
         }
@@ -469,13 +556,16 @@ static int kira_steam_openat_nosym_traverse(int dirfd,
 /*
  * Contract: kira_steam_openat2_nosym
  *   requires:   path != NULL && out_fd != NULL; dirfd >= 0 or dirfd == AT_FDCWD.
- *   ensures:    rejects '..' traversal, control/non-ASCII/backslash bytes,
- *               /proc magiclinks, and absolute paths when dirfd != AT_FDCWD;
- *               opens path via SYS_openat2 with RESOLVE_NO_SYMLINKS and
- *               RESOLVE_NO_MAGICLINKS (plus RESOLVE_BENEATH when dirfd != AT_FDCWD);
- *               on ENOSYS/non-Linux, enforces strict component-by-component
- *               O_NOFOLLOW | O_CLOEXEC traversal via kira_steam_openat_nosym_traverse;
- *               maps symlink/traversal errors to KIRA_STEAM_ERR_UNSAFE.
+ *   ensures:    rejects '..' traversal, control/non-ASCII/backslash/colon bytes,
+ *               NT/DOS lexical hazards, /proc magiclinks, and absolute paths
+ *               when dirfd != AT_FDCWD; opens path via SYS_openat2 with
+ *               RESOLVE_NO_SYMLINKS and RESOLVE_NO_MAGICLINKS (plus
+ *               RESOLVE_BENEATH | RESOLVE_NO_XDEV when dirfd != AT_FDCWD, or
+ *               RESOLVE_NO_XDEV for relative paths); on ENOSYS/non-Linux,
+ *               enforces strict component-by-component O_NOFOLLOW | O_CLOEXEC
+ *               traversal with st_dev invariance via
+ *               kira_steam_openat_nosym_traverse; maps symlink/xdev/traversal
+ *               errors to KIRA_STEAM_ERR_UNSAFE.
  *   terminates: O(1) syscall or bounded component traversal with EINTR retry.
  *   effects:    opens kernel file descriptor stored in *out_fd on success.
  */
@@ -520,7 +610,9 @@ static int kira_steam_openat2_nosym(int dirfd,
     how.mode = 0U;
     how.resolve = resolve_flags | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
     if (dirfd != AT_FDCWD) {
-        how.resolve |= RESOLVE_BENEATH;
+        how.resolve |= RESOLVE_BENEATH | RESOLVE_NO_XDEV;
+    } else if (path[0] != '/') {
+        how.resolve |= RESOLVE_NO_XDEV;
     }
 
     long rc;
@@ -2239,6 +2331,82 @@ int kira_steam_compat_selftest(void) {
         kira_steam_launch_desc_close(&desc);
         result = KIRA_STEAM_ERR_UNSAFE;
         goto cleanup;
+    }
+
+    /* NT/DOS lexical hazard rejections & legitimate Steam path preservation */
+    {
+        static const char *const bad_installdirs[] = {
+            "Game:ads", "C:/Game", "TestGame.", "TestGame ",
+            "sub./TestGame", "sub /TestGame", "CON", "con",
+            "Prn.txt", "AUX.log", "NUL", "com1", "COM9.cfg",
+            "lpt1", "LPT9.bin"
+        };
+        for (size_t i = 0U; i < sizeof(bad_installdirs) / sizeof(bad_installdirs[0]); i++) {
+            if (kira_steam_is_safe_installdir(bad_installdirs[i]) ||
+                kira_steam_is_safe_path(bad_installdirs[i])) {
+                result = KIRA_STEAM_ERR_UNSAFE;
+                goto cleanup;
+            }
+            kira_steam_copy_str(g.installdir, sizeof(g.installdir), bad_installdirs[i]);
+            if (kira_steam_build_launch_desc(&g, proton_dir, compat_dir, &desc) != KIRA_STEAM_ERR_UNSAFE) {
+                kira_steam_launch_desc_close(&desc);
+                result = KIRA_STEAM_ERR_UNSAFE;
+                goto cleanup;
+            }
+        }
+        kira_steam_copy_str(g.installdir, sizeof(g.installdir), "TestGame");
+
+        if (kira_steam_is_safe_path("/tmp/bad:proton") ||
+            kira_steam_is_safe_path("/tmp/bad./proton") ||
+            kira_steam_is_safe_path("/tmp/bad /proton") ||
+            kira_steam_is_safe_path("/tmp/CON/proton")) {
+            result = KIRA_STEAM_ERR_UNSAFE;
+            goto cleanup;
+        }
+
+        static const char *const good_installdirs[] = {
+            "Portal 2", "Control", "Conan Exiles", "Counter-Strike 2", "TestGame"
+        };
+        for (size_t i = 0U; i < sizeof(good_installdirs) / sizeof(good_installdirs[0]); i++) {
+            if (!kira_steam_is_safe_installdir(good_installdirs[i]) ||
+                !kira_steam_is_safe_path(good_installdirs[i])) {
+                result = KIRA_STEAM_ERR_FORMAT;
+                goto cleanup;
+            }
+        }
+    }
+
+    /* Verify fallback traversal with st_dev invariance on real vs symlink/hazard paths */
+    {
+        int trav_common_fd = -1;
+        int trav_game_fd = -1;
+        if (kira_steam_openat_nosym_traverse(AT_FDCWD, common_dir,
+                                             O_RDONLY | O_DIRECTORY,
+                                             &trav_common_fd) != KIRA_STEAM_OK ||
+            trav_common_fd < 0) {
+            result = KIRA_STEAM_ERR_IO;
+            goto cleanup;
+        }
+        if (kira_steam_openat_nosym_traverse(trav_common_fd, "TestGame",
+                                             O_RDONLY | O_DIRECTORY,
+                                             &trav_game_fd) != KIRA_STEAM_OK ||
+            trav_game_fd < 0) {
+            close(trav_common_fd);
+            result = KIRA_STEAM_ERR_IO;
+            goto cleanup;
+        }
+        close(trav_game_fd);
+        if (kira_steam_openat_nosym_traverse(trav_common_fd, "SymGame",
+                                             O_RDONLY | O_DIRECTORY,
+                                             &trav_game_fd) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_steam_openat_nosym_traverse(trav_common_fd, "CON",
+                                             O_RDONLY | O_DIRECTORY,
+                                             &trav_game_fd) != KIRA_STEAM_ERR_UNSAFE) {
+            close(trav_common_fd);
+            result = KIRA_STEAM_ERR_UNSAFE;
+            goto cleanup;
+        }
+        close(trav_common_fd);
     }
 
     result = KIRA_STEAM_OK;

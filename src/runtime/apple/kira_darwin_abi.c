@@ -1,3 +1,7 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "kira_darwin_abi.h"
 
 /*
@@ -592,11 +596,271 @@ static void write_u32_le(uint8_t *p, uint32_t v) {
 }
 
 /*
+ * Contract: darwin_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over [data, data + len)
+ *               seeded from seed (or FNV offset basis when seed == 0).
+ *   terminates: O(len)
+ *   effects:    none (pure read-only)
+ */
+static uint64_t darwin_fnv1a64(uint64_t seed, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = (seed == 0ULL) ? 0xcbf29ce484222325ULL : seed;
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_darwin_l3_arena_init
+ *   requires:   ctx != NULL, bytes >= KIRA_HUGEPAGE_SIZE (no 4 MiB cap).
+ *   ensures:    allocates a 2 MiB-aligned MADV_HUGEPAGE arena into *ctx and resets chain state.
+ *   terminates: O(1)
+ *   effects:    maps anonymous memory into ctx->buf and initializes *ctx.
+ */
+int kira_darwin_l3_arena_init(kira_darwin_l3_arena_t *ctx, size_t bytes) {
+    size_t aligned;
+    kira_huge_buf_t buf;
+
+    if (ctx == NULL) {
+        return KIRA_DARWIN_ERR_ARGS;
+    }
+    memset(ctx, 0, sizeof(*ctx));
+    if (bytes < KIRA_HUGEPAGE_SIZE) {
+        return KIRA_DARWIN_ERR_BOUNDS;
+    }
+
+    aligned = kira_huge_align_up(bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0U) {
+        return KIRA_DARWIN_ERR_OVERFLOW;
+    }
+
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &buf)) {
+        return KIRA_DARWIN_ERR_BOUNDS;
+    }
+    if (!kira_huge_truss_buf_valid(&buf, aligned)) {
+        kira_huge_free(&buf);
+        return KIRA_DARWIN_ERR_BOUNDS;
+    }
+    if (buf.mapped_len > 0U &&
+        (buf.mapped_len < aligned ||
+         !kira_huge_truss_is_aligned(buf.ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_huge_free(&buf);
+        return KIRA_DARWIN_ERR_BOUNDS;
+    }
+
+    ctx->buf             = buf;
+    ctx->requested_bytes = bytes;
+    ctx->capacity_bytes  = (buf.mapped_len > 0U) ? buf.mapped_len : aligned;
+    ctx->record_capacity = ctx->capacity_bytes / sizeof(kira_darwin_proof_rec_t);
+    ctx->op_count        = 0U;
+    ctx->chain_head      = 0ULL;
+    ctx->initialized     = true;
+    return KIRA_DARWIN_OK;
+}
+
+/*
+ * Contract: kira_darwin_l3_arena_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases arena backing memory and zeroes *ctx.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees ctx->buf and zeroes *ctx.
+ */
+void kira_darwin_l3_arena_free(kira_darwin_l3_arena_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    kira_huge_free(&ctx->buf);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+/*
+ * Contract: kira_darwin_trap_anomaly_i8
+ *   requires:   out != NULL.
+ *   ensures:    computes 0-float INT8 score in [0..100] and verdict (<40 ALLOW, 40..69 AUDIT, >=70 DENY);
+ *               fails closed to score 100 (DENY) when reg is NULL or invalid.
+ *   terminates: O(KIRA_DARWIN_SYSCALL_LUT_COUNT)
+ *   effects:    writes *out.
+ */
+int kira_darwin_trap_anomaly_i8(const kira_sud_region_t *reg,
+                                uint32_t darwin_nr,
+                                uint32_t unknown_streak,
+                                bool rpath_bad,
+                                bool fixup_bad,
+                                uint32_t mach_burst,
+                                kira_darwin_anomaly_verdict_t *out) {
+    uint32_t score = 0U;
+    uint8_t flags = 0U;
+    const kira_darwin_syscall_map_t *entry;
+
+    if (out == NULL) {
+        return KIRA_DARWIN_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (reg == NULL || kira_sud_region_validate(reg) != KIRA_DARWIN_OK) {
+        out->score_i8 = 100;
+        out->action   = (uint8_t)KIRA_DARWIN_VERDICT_DENY;
+        out->flags    = KIRA_DARWIN_ANOMALY_FLAG_BAD_SUD;
+        return KIRA_DARWIN_OK;
+    }
+
+    if (reg->mode != KIRA_SUD_MODE_ON) {
+        score += 40U;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_BAD_SUD;
+    }
+
+    entry = kira_darwin_syscall_lookup(darwin_nr);
+    if (entry == NULL) {
+        score += 30U;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_UNKNOWN_SC;
+    }
+
+    if (unknown_streak > 0U) {
+        uint32_t streak_pen = (unknown_streak > 4U) ? 40U : (unknown_streak * 10U);
+        score += streak_pen;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_UNKNOWN_SC;
+    }
+
+    if (rpath_bad) {
+        score += 45U;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_BAD_RPATH;
+    }
+
+    if (fixup_bad) {
+        score += 50U;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_BAD_FIXUPS;
+    }
+
+    if (mach_burst > 4U) {
+        uint32_t excess = mach_burst - 4U;
+        uint32_t burst_pen = (excess > 6U) ? 30U : (excess * 5U);
+        score += burst_pen;
+        flags |= KIRA_DARWIN_ANOMALY_FLAG_MACH_BURST;
+    }
+
+    if (score > 100U) {
+        score = 100U;
+    }
+
+    out->score_i8 = (int8_t)score;
+    out->flags    = flags;
+    if (out->score_i8 < KIRA_DARWIN_ANOMALY_AUDIT_THRESHOLD) {
+        out->action = (uint8_t)KIRA_DARWIN_VERDICT_ALLOW;
+    } else if (out->score_i8 < KIRA_DARWIN_ANOMALY_DENY_THRESHOLD) {
+        out->action = (uint8_t)KIRA_DARWIN_VERDICT_AUDIT;
+    } else {
+        out->action = (uint8_t)KIRA_DARWIN_VERDICT_DENY;
+    }
+
+    return KIRA_DARWIN_OK;
+}
+
+/*
+ * Contract: kira_darwin_l3_proof_emit
+ *   requires:   ctx != NULL, ctx->initialized, verdict != NULL, out_rec != NULL.
+ *   ensures:    emits a 48-byte FNV-1a chained KDP1 proof record into *out_rec and arena ring.
+ *   terminates: O(1)
+ *   effects:    mutates *out_rec, ctx->op_count, ctx->chain_head, and arena ring slot.
+ */
+int kira_darwin_l3_proof_emit(kira_darwin_l3_arena_t *ctx,
+                              uint32_t darwin_nr,
+                              int32_t linux_nr,
+                              bool sud_active,
+                              uint64_t state_digest,
+                              const kira_darwin_anomaly_verdict_t *verdict,
+                              kira_darwin_proof_rec_t *out_rec) {
+    kira_darwin_proof_rec_t *ring;
+    size_t slot;
+
+    if (ctx == NULL || !ctx->initialized || verdict == NULL || out_rec == NULL) {
+        return KIRA_DARWIN_ERR_ARGS;
+    }
+    if (verdict->score_i8 < 0 || verdict->score_i8 > 100 ||
+        verdict->action > (uint8_t)KIRA_DARWIN_VERDICT_DENY) {
+        return KIRA_DARWIN_ERR_ARGS;
+    }
+
+    if (ctx->op_count < UINT32_MAX) {
+        ctx->op_count++;
+    }
+
+    memset(out_rec, 0, sizeof(*out_rec));
+    out_rec->magic             = KIRA_DARWIN_PROOF_MAGIC;
+    out_rec->version           = KIRA_DARWIN_PROOF_VERSION;
+    out_rec->sud_active        = (uint8_t)(sud_active ? 1U : 0U);
+    out_rec->verdict_action    = verdict->action;
+    out_rec->anomaly_score_i8  = verdict->score_i8;
+    out_rec->hugepage_active   = (uint8_t)(ctx->buf.hugepage_hint ? 1U : 0U);
+    out_rec->reserved          = 0U;
+    out_rec->seq               = ctx->op_count;
+    out_rec->darwin_nr         = darwin_nr;
+    out_rec->linux_nr          = linux_nr;
+    out_rec->state_digest      = state_digest;
+    out_rec->prev_chain_digest = ctx->chain_head;
+    out_rec->proof_chain_digest = darwin_fnv1a64(
+        0ULL, out_rec, offsetof(kira_darwin_proof_rec_t, proof_chain_digest));
+
+    ctx->chain_head = out_rec->proof_chain_digest;
+
+    if (ctx->buf.ptr != NULL && ctx->record_capacity > 0U) {
+        ring = (kira_darwin_proof_rec_t *)ctx->buf.ptr;
+        slot = (size_t)((out_rec->seq - 1U) % ctx->record_capacity);
+        ring[slot] = *out_rec;
+    }
+
+    return KIRA_DARWIN_OK;
+}
+
+/*
+ * Contract: kira_darwin_l3_proof_verify
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff rec != NULL, magic == 0x4B445031U, version/fields/thresholds
+ *               are consistent, and recomputed FNV-1a digest matches rec->proof_chain_digest.
+ *   terminates: O(1)
+ *   effects:    none (pure read-only)
+ */
+bool kira_darwin_l3_proof_verify(const kira_darwin_proof_rec_t *rec) {
+    uint64_t expected;
+    uint8_t expected_action;
+
+    if (rec == NULL ||
+        rec->magic != KIRA_DARWIN_PROOF_MAGIC ||
+        rec->version != KIRA_DARWIN_PROOF_VERSION ||
+        rec->sud_active > 1U ||
+        rec->hugepage_active > 1U ||
+        rec->reserved != 0U ||
+        rec->anomaly_score_i8 < 0 ||
+        rec->anomaly_score_i8 > 100 ||
+        rec->verdict_action > (uint8_t)KIRA_DARWIN_VERDICT_DENY) {
+        return false;
+    }
+
+    if (rec->anomaly_score_i8 < KIRA_DARWIN_ANOMALY_AUDIT_THRESHOLD) {
+        expected_action = (uint8_t)KIRA_DARWIN_VERDICT_ALLOW;
+    } else if (rec->anomaly_score_i8 < KIRA_DARWIN_ANOMALY_DENY_THRESHOLD) {
+        expected_action = (uint8_t)KIRA_DARWIN_VERDICT_AUDIT;
+    } else {
+        expected_action = (uint8_t)KIRA_DARWIN_VERDICT_DENY;
+    }
+    if (rec->verdict_action != expected_action) {
+        return false;
+    }
+
+    expected = darwin_fnv1a64(
+        0ULL, rec, offsetof(kira_darwin_proof_rec_t, proof_chain_digest));
+    return (expected ^ rec->proof_chain_digest) == 0ULL;
+}
+
+/*
  * Contract: kira_darwin_abi_selftest
  *   requires:   none.
- *   ensures:    returns KIRA_DARWIN_OK (0) iff all syscall LUT, SUD, LC_RPATH, and fixups checks pass.
+ *   ensures:    returns KIRA_DARWIN_OK (0) iff all syscall LUT, SUD, LC_RPATH, fixups,
+ *               L3 2 MiB arena, INT8 anomaly guard, and KDP1 proof checks pass.
  *   terminates: O(1)
- *   effects:    stack-local buffers only.
+ *   effects:    stack-local buffers plus bounded 6 MiB arena allocation/release.
  */
 int kira_darwin_abi_selftest(void) {
     int32_t linux_nr = -1;
@@ -608,6 +872,14 @@ int kira_darwin_abi_selftest(void) {
     uint8_t fix_cmd[16];
     uint8_t fix_img[96];
     kira_darwin_fixups_info_t finfo;
+    kira_darwin_l3_arena_t arena;
+    kira_darwin_anomaly_verdict_t v_allow;
+    kira_darwin_anomaly_verdict_t v_audit;
+    kira_darwin_anomaly_verdict_t v_deny;
+    kira_darwin_anomaly_verdict_t v_null;
+    kira_darwin_proof_rec_t p1;
+    kira_darwin_proof_rec_t p2;
+    const size_t six_mib = (size_t)6U * 1024U * 1024U;
 
     if (kira_darwin_syscall_lut_count() != 36U) {
         return -1;
@@ -694,6 +966,75 @@ int kira_darwin_abi_selftest(void) {
     if (kira_darwin_validate_chained_fixups(fix_cmd, sizeof(fix_cmd),
                                             fix_img, sizeof(fix_img), &finfo) != KIRA_DARWIN_ERR_BOUNDS) {
         return -15;
+    }
+
+    /* 2 MiB MADV_HUGEPAGE arena: reject < 2 MiB, accept 6 MiB (no 4 MiB cap) */
+    if (kira_darwin_l3_arena_init(&arena, KIRA_HUGEPAGE_SIZE - 1U) != KIRA_DARWIN_ERR_BOUNDS) {
+        return -16;
+    }
+    if (kira_darwin_l3_arena_init(&arena, six_mib) != KIRA_DARWIN_OK ||
+        !arena.initialized || arena.capacity_bytes < six_mib ||
+        arena.buf.ptr == NULL || arena.record_capacity == 0U) {
+        kira_darwin_l3_arena_free(&arena);
+        return -17;
+    }
+
+    /* 0-float INT8 anomaly thresholds: <40 ALLOW, 40..69 AUDIT, >=70 DENY */
+    if (kira_darwin_trap_anomaly_i8(&sud, KIRA_DARWIN_CLASS_BSD | 3U, 0U,
+                                    false, false, 0U, &v_allow) != KIRA_DARWIN_OK ||
+        v_allow.score_i8 >= KIRA_DARWIN_ANOMALY_AUDIT_THRESHOLD ||
+        v_allow.action != (uint8_t)KIRA_DARWIN_VERDICT_ALLOW) {
+        kira_darwin_l3_arena_free(&arena);
+        return -18;
+    }
+    if (kira_darwin_trap_anomaly_i8(&sud, KIRA_DARWIN_CLASS_BSD | 3U, 0U,
+                                    true, false, 0U, &v_audit) != KIRA_DARWIN_OK ||
+        v_audit.score_i8 < KIRA_DARWIN_ANOMALY_AUDIT_THRESHOLD ||
+        v_audit.score_i8 >= KIRA_DARWIN_ANOMALY_DENY_THRESHOLD ||
+        v_audit.action != (uint8_t)KIRA_DARWIN_VERDICT_AUDIT) {
+        kira_darwin_l3_arena_free(&arena);
+        return -19;
+    }
+    if (kira_darwin_trap_anomaly_i8(&sud, 0xFFFFFFFFU, 4U,
+                                    true, true, 12U, &v_deny) != KIRA_DARWIN_OK ||
+        v_deny.score_i8 < KIRA_DARWIN_ANOMALY_DENY_THRESHOLD ||
+        v_deny.action != (uint8_t)KIRA_DARWIN_VERDICT_DENY) {
+        kira_darwin_l3_arena_free(&arena);
+        return -20;
+    }
+    if (kira_darwin_trap_anomaly_i8(NULL, KIRA_DARWIN_CLASS_BSD | 3U, 0U,
+                                    false, false, 0U, &v_null) != KIRA_DARWIN_OK ||
+        v_null.score_i8 != 100 ||
+        v_null.action != (uint8_t)KIRA_DARWIN_VERDICT_DENY) {
+        kira_darwin_l3_arena_free(&arena);
+        return -21;
+    }
+
+    /* 48 B KDP1 proof emission, chaining, verification, and 1-bit tamper rejection */
+    if (kira_darwin_l3_proof_emit(&arena, KIRA_DARWIN_CLASS_BSD | 3U, 0, true,
+                                  0x1122334455667788ULL, &v_allow, &p1) != KIRA_DARWIN_OK ||
+        !kira_darwin_l3_proof_verify(&p1)) {
+        kira_darwin_l3_arena_free(&arena);
+        return -22;
+    }
+    if (kira_darwin_l3_proof_emit(&arena, KIRA_DARWIN_CLASS_BSD | 362U, 291, true,
+                                  0x8877665544332211ULL, &v_audit, &p2) != KIRA_DARWIN_OK ||
+        !kira_darwin_l3_proof_verify(&p2) ||
+        p2.prev_chain_digest != p1.proof_chain_digest ||
+        p2.seq != 2U) {
+        kira_darwin_l3_arena_free(&arena);
+        return -23;
+    }
+
+    p2.state_digest ^= 1ULL;
+    if (kira_darwin_l3_proof_verify(&p2) || kira_darwin_l3_proof_verify(NULL)) {
+        kira_darwin_l3_arena_free(&arena);
+        return -24;
+    }
+
+    kira_darwin_l3_arena_free(&arena);
+    if (arena.initialized || arena.buf.ptr != NULL) {
+        return -25;
     }
     return KIRA_DARWIN_OK;
 }

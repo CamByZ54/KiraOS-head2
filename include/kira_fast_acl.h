@@ -78,7 +78,9 @@ typedef enum {
     KIRA_ACL_DECISION_DENY_SYMLINK       = -4, /* Path or ancestor is a symlink */
     KIRA_ACL_DECISION_DENY_RESIDUAL_SOCK = -5, /* Blocked by Landlock ABI 6 residual denylist */
     KIRA_ACL_DECISION_DENY_PREF_DOMAIN   = -6, /* Cross-app preference domain violation */
-    KIRA_ACL_DECISION_DENY_INVALID       = -7  /* NULL / malformed argument */
+    KIRA_ACL_DECISION_DENY_INVALID       = -7, /* NULL / malformed argument */
+    KIRA_ACL_DECISION_DENY_IMPERSONATION = -8, /* Impersonation level below SecurityImpersonation */
+    KIRA_ACL_DECISION_DENY_PRIVILEGE     = -9  /* Required privilege missing or disabled */
 } kira_acl_decision_t;
 
 /* Caller security token (principal + groups + restricted ceiling + app domain) */
@@ -182,8 +184,124 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
                                                const char *target_domain,
                                                uint32_t desired_cap);
 
+#include "kira_hugepage.h"
+
 /* Built-in deterministic self-test (returns 0 on PASS). */
 int kira_fast_acl_selftest(void);
+
+/* --------------------------------------------------------------------------
+ * Layer-3 Security Reference Monitor (SRM) Arena & Impersonation
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_MAX_GROUPS          KIRA_ACL_MAX_GROUPS
+#define KIRA_L3_MAX_RESTRICTED_SIDS 8U
+
+#define KIRA_L3_GRP_ENABLED   (1U << 0) /* Eligible for ALLOW and DENY ACEs */
+#define KIRA_L3_GRP_DENY_ONLY (1U << 1) /* Matches DENY ACEs only */
+
+/* 64-bit privilege bitmask constants */
+#define KIRA_L3_PRIV_NONE           0ULL
+#define KIRA_L3_PRIV_ASSIGN_PRIMARY (1ULL << 0)
+#define KIRA_L3_PRIV_AUDIT          (1ULL << 1)
+#define KIRA_L3_PRIV_IMPERSONATE    (1ULL << 2)
+#define KIRA_L3_PRIV_TCB            (1ULL << 3)
+#define KIRA_L3_PRIV_DAC_OVERRIDE   (1ULL << 4)
+#define KIRA_L3_PRIV_SECURITY       (1ULL << 5)
+
+#define KIRA_L3_SRM_ARENA_MAGIC 0x4B534131U /* 'KSA1' */
+#define KIRA_L3_SRM_PROOF_MAGIC 0x4B535231U /* 'KSR1' */
+#define KIRA_L3_SRM_CHAIN_SEED  0xCBF29CE484222325ULL
+
+typedef enum {
+    KIRA_L3_IMP_ANONYMOUS      = 0,
+    KIRA_L3_IMP_IDENTIFICATION = 1,
+    KIRA_L3_IMP_IMPERSONATION  = 2,
+    KIRA_L3_IMP_DELEGATION     = 3
+} kira_l3_impersonation_t;
+
+typedef struct {
+    uint32_t id;
+    uint32_t attrs; /* KIRA_L3_GRP_ENABLED | KIRA_L3_GRP_DENY_ONLY */
+} kira_l3_group_t;
+
+typedef struct {
+    uint32_t                principal_id;
+    kira_l3_group_t         groups[KIRA_L3_MAX_GROUPS];
+    uint8_t                 group_count;
+    uint32_t                restricted_sids[KIRA_L3_MAX_RESTRICTED_SIDS];
+    uint8_t                 restricted_sid_count;
+    uint32_t                restricted_mask;
+    uint64_t                priv_present;
+    uint64_t                priv_enabled;
+    kira_l3_impersonation_t imp_level;
+    bool                    is_impersonating;
+    char                    app_domain[KIRA_ACL_MAX_DOMAIN_LEN];
+} kira_l3_token_t;
+
+typedef struct {
+    uint32_t magic;            /* KIRA_L3_SRM_PROOF_MAGIC */
+    uint32_t principal_id;
+    uint64_t seq;
+    uint64_t prev_hash;
+    uint64_t entry_hash;
+    uint32_t desired_caps;
+    uint32_t granted_caps;
+    uint64_t required_privs;
+    uint64_t path_hash;
+    int32_t  decision;         /* kira_acl_decision_t */
+    uint8_t  imp_level;        /* kira_l3_impersonation_t */
+    uint8_t  is_impersonating;
+    int8_t   anomaly_score;    /* 0-float INT8 guard score [0..127] */
+    uint8_t  eval_flags;
+} kira_l3_srm_proof_entry_t;
+
+_Static_assert(sizeof(kira_l3_srm_proof_entry_t) == 64U,
+               "kira_l3_srm_proof_entry_t must be 64 bytes");
+
+typedef struct {
+    kira_acl_decision_t decision;
+    uint32_t            granted_caps;
+    uint64_t            missing_privs;
+    int8_t              anomaly_score;
+    bool                restricted_pass_checked;
+    bool                unix_gate_checked;
+    uint64_t            proof_seq;
+    uint64_t            proof_hash;
+} kira_l3_srm_verdict_t;
+
+typedef struct {
+    uint32_t             magic;
+    kira_acl_unix_gate_t gate;
+    kira_huge_buf_t      proof_buf;
+    size_t               proof_capacity;
+    uint64_t             total_proofs;
+    uint64_t             chain_hash;
+    uint32_t             prior_denies;
+} kira_l3_srm_arena_t;
+
+/* Layer-3 token helpers */
+void kira_l3_token_init(kira_l3_token_t *tok,
+                        uint32_t principal_id,
+                        uint32_t restricted_mask,
+                        const char *app_domain);
+kira_acl_err_t kira_l3_token_add_group(kira_l3_token_t *tok,
+                                       uint32_t group_id,
+                                       uint32_t attrs);
+kira_acl_err_t kira_l3_token_add_restricted_sid(kira_l3_token_t *tok,
+                                                uint32_t sid);
+
+/* Layer-3 SRM arena lifecycle & evaluation */
+kira_acl_err_t kira_l3_srm_arena_init(kira_l3_srm_arena_t *arena, size_t min_bytes);
+void kira_l3_srm_arena_destroy(kira_l3_srm_arena_t *arena);
+
+kira_acl_decision_t kira_l3_srm_evaluate(kira_l3_srm_arena_t *arena,
+                                         const kira_l3_token_t *tok,
+                                         uint32_t desired_caps,
+                                         uint64_t required_privs,
+                                         const char *opt_path,
+                                         kira_l3_srm_verdict_t *out_verdict);
+
+bool kira_l3_srm_verify_proof_chain(const kira_l3_srm_arena_t *arena);
 
 #ifdef __cplusplus
 }

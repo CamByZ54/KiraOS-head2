@@ -46,16 +46,34 @@ _Static_assert(sizeof(kira_portal_secctx_req_t) <= 512U,
                "kira_portal_secctx_req_t stack budget <= 512B");
 
 /*
- * Open a regular file strictly beneath dirfd without following symlinks or
- * allowing path traversal. Rejects NULL, empty, absolute paths, ".."
- * components, directories (returns -EISDIR), and non-regular files.
+ * Open a regular file strictly beneath dirfd without following symlinks,
+ * crossing mount boundaries (RESOLVE_NO_XDEV / st_dev invariance), or
+ * allowing path traversal or DOS/NT lexical hazards. Rejects NULL, empty,
+ * absolute paths, ".." components, directories (returns -EISDIR), and
+ * non-regular files.
  *
  * requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path != NULL.
- * ensures:    returns non-negative FD (O_CLOEXEC, non-symlink regular file) or negative errno.
+ * ensures:    returns non-negative FD (O_CLOEXEC, non-symlink regular file,
+ *             same st_dev as dirfd) or negative errno.
  * terminates: always (bounded by path components <= PATH_MAX).
  * effects:    opens file descriptor on success; updates FS anomaly counters on rejection.
  */
 int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode);
+
+/*
+ * Validate a relative path against POSIX traversal and DOS/NT lexical hazards.
+ * Rejects NULL, empty, leading '/', control characters, '.'/'..' segments,
+ * ':', trailing '.' or ' ' on any segment, and MS-DOS reserved device names
+ * (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with optional
+ * extension).
+ *
+ * requires:   rel_path may be NULL or a NUL-terminated string.
+ * ensures:    returns 0 iff rel_path is safe and free of DOS/NT lexical hazards;
+ *             otherwise returns -EINVAL or -ENAMETOOLONG.
+ * terminates: always (bounded by PATH_MAX).
+ * effects:    none (pure).
+ */
+int kira_portal_validate_dos_nt_rel_path(const char *rel_path);
 
 /*
  * Grant an open file descriptor over an AF_UNIX SOCK_SEQPACKET socket using
@@ -262,6 +280,64 @@ int  kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
  */
 int  kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacket,
                                   const char *uri);
+
+/*
+ * Hugepage-backed FS journal with 64-byte CRC32C-chained USN proof events.
+ */
+typedef struct {
+    kira_huge_buf_t node_arena;
+    kira_huge_buf_t usn_arena;
+    size_t          node_cap;
+    size_t          node_used;
+    size_t          usn_cap;
+    size_t          usn_head;
+    uint64_t        next_lsn;
+    uint32_t        page_order_bytes;
+    uint32_t        magic;
+} kira_l3_fs_journal_t;
+
+_Static_assert(sizeof(kira_l3_fs_journal_t) <= 128U,
+               "kira_l3_fs_journal_t stack budget <= 128B");
+
+/*
+ * requires:   j != NULL.
+ * ensures:    allocates >= 2 MiB MADV_HUGEPAGE node_arena and usn_arena (uncapped);
+ *             returns 0 or -EINVAL/-EOVERFLOW/-ENOMEM.
+ * terminates: always (O(1) mmap/madvise).
+ * effects:    allocates HugePage arenas and writes *j.
+ */
+int  kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes);
+
+/*
+ * requires:   j may be NULL or initialized kira_l3_fs_journal_t.
+ * ensures:    frees HugePage node_arena and usn_arena and zeroes *j.
+ * terminates: always (O(1)).
+ * effects:    unmaps/frees arenas and clears *j.
+ */
+void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j);
+
+/*
+ * requires:   j != NULL && j initialized && j->usn_arena.ptr != NULL.
+ * ensures:    appends 64-byte CRC32C-chained USN proof event into usn_arena ring;
+ *             returns 0 or -EINVAL.
+ * terminates: always (O(1)).
+ * effects:    mutates j->usn_arena, j->usn_head, and j->next_lsn.
+ */
+int  kira_l3_usn_append(kira_l3_fs_journal_t *j, uint64_t file_id,
+                        uint32_t reason_flags, uint32_t uid,
+                        uint64_t timestamp_ns);
+
+/*
+ * requires:   j != NULL.
+ * ensures:    replays retained USN events in j->usn_arena, verifying monotonic LSNs,
+ *             previous-event CRC32C chaining, and per-event CRC32C integrity; writes
+ *             last verified LSN (0ULL when empty or on error) to *out_verified_lsn
+ *             if non-NULL, returning 0 or -EINVAL/-EPROTO/-EBADMSG.
+ * terminates: always (bounded by min(j->usn_head, j->usn_cap)).
+ * effects:    reads j->usn_arena and writes *out_verified_lsn if non-NULL.
+ */
+int  kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
+                                      uint64_t *out_verified_lsn);
 
 #ifdef __cplusplus
 }

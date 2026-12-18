@@ -249,6 +249,128 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool);
  */
 kira_vkmem_status_t kira_vkmem_selftest(void);
 
+/* ---- Study 149 S9: Generation-Tagged GPU Residency Table ---- */
+
+#define KIRA_VKMEM_RES_PRESSURE_THRESHOLD ((int8_t)64)
+#define KIRA_VKMEM_RES_INVALID_INDEX      UINT32_MAX
+
+/* Residency slot lifecycle state */
+typedef enum {
+    KIRA_VKMEM_RES_UNPINNED = 0,
+    KIRA_VKMEM_RES_PINNED   = 1,
+    KIRA_VKMEM_RES_RETIRED  = 2
+} kira_vkmem_res_state_t;
+
+/* Generation-tagged GPU residency handle (generation == 0 is invalid) */
+typedef struct {
+    uint32_t index;
+    uint32_t generation;
+} kira_vkmem_res_handle_t;
+
+/* Internal residency slot and 2 MiB HugePage arena (opaque to callers) */
+typedef struct kira_vkmem_res_slot kira_vkmem_res_slot_t;
+typedef struct kira_vkmem_res_arena kira_vkmem_res_arena_t;
+
+/* Generation-tagged GPU residency table backed by 2 MiB HugePage arena */
+typedef struct {
+    kira_vkmem_pool_t *pool;
+    kira_vkmem_res_arena_t *arena;
+    kira_vkmem_res_slot_t *slots;
+    uint32_t capacity;
+    uint32_t active_count;
+    uint32_t free_head;
+    uint64_t retired_seq;
+    uint64_t lru_clock;
+    bool initialized;
+} kira_vkmem_res_table_t;
+
+/*
+ * Contract: kira_vkmem_res_table_init
+ *   requires:   tbl != NULL, pool != NULL, pool->initialized == true,
+ *               capacity > 0.
+ *   ensures:    on KIRA_VKMEM_OK, *tbl is initialized with `capacity` slots
+ *               backed by a 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) and an
+ *               O(1) free-slot list; on error, *tbl is clean/uninitialized.
+ *   terminates: O(capacity) to link initial free-slot list.
+ *   effects:    allocates 2 MiB HugePage arena and initializes *tbl.
+ */
+kira_vkmem_status_t kira_vkmem_res_table_init(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_pool_t *pool,
+    uint32_t capacity);
+
+/*
+ * Contract: kira_vkmem_res_table_destroy
+ *   requires:   none (NULL-safe).
+ *   ensures:    unmaps/frees the 2 MiB HugePage residency arena and zeroes *tbl.
+ *   terminates: O(1).
+ *   effects:    frees host mapping/memory and zeroes *tbl.
+ */
+void kira_vkmem_res_table_destroy(kira_vkmem_res_table_t *tbl);
+
+/*
+ * Contract: kira_vkmem_res_bind
+ *   requires:   tbl != NULL, tbl->initialized, tbl->pool != NULL,
+ *               alloc_id != KIRA_VKMEM_INVALID_ID, out_handle != NULL.
+ *   ensures:    verifies alloc_id is live in tbl->pool, allocates a free slot,
+ *               advances its non-zero generation tag, sets PINNED or UNPINNED
+ *               state, and writes *out_handle; on error, tbl is unmodified.
+ *   terminates: O(1).
+ *   effects:    updates slot metadata, free list, lru_clock, and *out_handle.
+ */
+kira_vkmem_status_t kira_vkmem_res_bind(
+    kira_vkmem_res_table_t *tbl,
+    uint64_t alloc_id,
+    uint64_t pipeline_key_lo,
+    bool pinned,
+    kira_vkmem_res_handle_t *out_handle);
+
+/*
+ * Contract: kira_vkmem_res_submit
+ *   requires:   tbl != NULL, tbl->initialized.
+ *   ensures:    rejects stale/invalid handles (generation mismatch or inactive
+ *               or RETIRED); on KIRA_VKMEM_OK, latches monotonic submit_seq and
+ *               refreshes LRU timestamp.
+ *   terminates: O(1).
+ *   effects:    updates slot->submit_seq, slot->has_submit_seq, and lru_clock.
+ */
+kira_vkmem_status_t kira_vkmem_res_submit(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_res_handle_t handle,
+    uint64_t submit_seq);
+
+/*
+ * Contract: kira_vkmem_res_retire_defer
+ *   requires:   tbl != NULL, tbl->initialized.
+ *   ensures:    rejects stale/invalid handles; on KIRA_VKMEM_OK, transitions the
+ *               slot to KIRA_VKMEM_RES_RETIRED without immediately freeing its
+ *               pool allocation until retired_seq >= submit_seq.
+ *   terminates: O(1).
+ *   effects:    updates slot->state to KIRA_VKMEM_RES_RETIRED.
+ */
+kira_vkmem_status_t kira_vkmem_res_retire_defer(
+    kira_vkmem_res_table_t *tbl,
+    kira_vkmem_res_handle_t handle);
+
+/*
+ * Contract: kira_vkmem_res_advance_timeline
+ *   requires:   tbl != NULL, tbl->initialized, tbl->pool != NULL.
+ *   ensures:    advances monotonic retired_seq, reclaims all RETIRED slots
+ *               with !has_submit_seq or submit_seq <= retired_seq (freeing
+ *               their pool allocations), and when pressure_q7 >= 64 evicts the
+ *               least-recently-used non-in-flight UNPINNED slot while
+ *               preserving all PINNED slots; writes reclaimed count if
+ *               out_reclaimed != NULL.
+ *   terminates: bounded by 2 * tbl->capacity.
+ *   effects:    frees reclaimed/evicted allocations in tbl->pool, recycles
+ *               slots, and writes *out_reclaimed when non-NULL.
+ */
+kira_vkmem_status_t kira_vkmem_res_advance_timeline(
+    kira_vkmem_res_table_t *tbl,
+    uint64_t retired_seq,
+    int8_t pressure_q7,
+    uint32_t *out_reclaimed);
+
 #ifdef __cplusplus
 }
 #endif

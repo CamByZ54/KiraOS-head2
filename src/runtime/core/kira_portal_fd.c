@@ -31,6 +31,10 @@ struct open_how {
 };
 #endif
 
+#ifndef RESOLVE_NO_XDEV
+#define RESOLVE_NO_XDEV 0x01ULL
+#endif
+
 #ifndef RESOLVE_NO_MAGICLINKS
 #define RESOLVE_NO_MAGICLINKS 0x02ULL
 #endif
@@ -108,28 +112,14 @@ typedef struct {
     uint64_t file_id;
     uint32_t reason_flags;
     uint32_t page_order_bytes;
-    uint32_t crc32c;
     uint32_t uid;
+    uint32_t prev_crc32c;
     int8_t   anomaly_i8;
-    uint8_t  pad[23];
+    uint8_t  pad[19];
+    uint32_t crc32c;
 } kira_l3_usn_event_t;
 
 _Static_assert(sizeof(kira_l3_usn_event_t) == 64U, "kira_l3_usn_event_t == 64B");
-
-typedef struct {
-    kira_huge_buf_t node_arena;
-    kira_huge_buf_t usn_arena;
-    size_t          node_cap;
-    size_t          node_used;
-    size_t          usn_cap;
-    size_t          usn_head;
-    uint64_t        next_lsn;
-    uint32_t        page_order_bytes;
-    uint32_t        magic;
-} kira_l3_fs_journal_t;
-
-_Static_assert(sizeof(kira_l3_fs_journal_t) <= 128U,
-               "kira_l3_fs_journal_t stack budget <= 128B");
 
 typedef struct {
     uint32_t        magic;
@@ -224,7 +214,7 @@ static uint32_t kira_l3_crc32c(uint32_t seed, const void *data, size_t len) {
  *   terminates: always (O(1)).
  *   effects:    unmaps arenas and clears *j.
  */
-static void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j) {
+void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j) {
     if (j == NULL) {
         return;
     }
@@ -237,11 +227,11 @@ static void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j) {
  * Truss contract:
  *   requires:   j != NULL.
  *   ensures:    allocates >= 2 MiB HugePage node_arena (512 B INDX nodes) and
- *               usn_arena (64 B USN events) with 16 KiB page-order parity and uncapped multi-MiB sizing.
+ *               usn_arena (64 B USN events) with page-order parity and uncapped multi-MiB sizing.
  *   terminates: always (O(1)).
  *   effects:    allocates HugePage arenas and writes *j.
  */
-static int kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes) {
+int kira_l3_fs_journal_init(kira_l3_fs_journal_t *j, size_t min_nodes) {
     if (j == NULL) {
         return -EINVAL;
     }
@@ -304,20 +294,24 @@ static int kira_l3_mcb_clone_cow(const kira_l3_mcb_run_t *src,
 /*
  * Truss contract (USN journal append):
  *   requires:   j != NULL && j->magic == KIRA_L3_BTREE_MAGIC && j->usn_arena.ptr != NULL.
- *   ensures:    appends 64 B CRC32C-authenticated USN event into 2 MiB usn_arena ring.
+ *   ensures:    appends 64 B CRC32C-chained USN proof event into 2 MiB usn_arena ring.
  *   terminates: always (O(1)).
  *   effects:    mutates j->usn_arena, j->usn_head, and j->next_lsn.
  */
-static int kira_l3_usn_append(kira_l3_fs_journal_t *j,
-                              uint64_t file_id,
-                              uint32_t reason_flags,
-                              uint32_t uid,
-                              uint64_t timestamp_ns) {
+int kira_l3_usn_append(kira_l3_fs_journal_t *j,
+                       uint64_t file_id,
+                       uint32_t reason_flags,
+                       uint32_t uid,
+                       uint64_t timestamp_ns) {
     if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
         j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
         return -EINVAL;
     }
     kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)j->usn_arena.ptr;
+    uint32_t prev_crc = 0U;
+    if (j->usn_head > 0U) {
+        prev_crc = events[(j->usn_head - 1U) % j->usn_cap].crc32c;
+    }
     kira_l3_usn_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.lsn = j->next_lsn;
@@ -329,13 +323,81 @@ static int kira_l3_usn_append(kira_l3_fs_journal_t *j,
     ev.reason_flags = reason_flags;
     ev.page_order_bytes = j->page_order_bytes;
     ev.uid = uid;
+    ev.prev_crc32c = prev_crc;
     ev.anomaly_i8 = kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
                                                 g_picker_state.traversal_hits,
                                                 g_picker_state.uid_mismatch_hits,
                                                 g_picker_state.tmpfile_failures);
-    ev.crc32c = kira_l3_crc32c(0U, &ev, offsetof(kira_l3_usn_event_t, crc32c));
+    ev.crc32c = kira_l3_crc32c(prev_crc, &ev, offsetof(kira_l3_usn_event_t, crc32c));
     events[j->usn_head % j->usn_cap] = ev;
     j->usn_head++;
+    return 0;
+}
+
+/*
+ * Truss contract (USN journal replay verification):
+ *   requires:   j != NULL.
+ *   ensures:    verifies monotonic LSNs, prev_crc32c chaining, and per-event CRC32C
+ *               across all retained entries in j->usn_arena; sets *out_verified_lsn
+ *               (0ULL if empty or invalid) and returns 0 or -EINVAL/-EPROTO/-EBADMSG.
+ *   terminates: always (bounded by min(j->usn_head, j->usn_cap)).
+ *   effects:    reads j->usn_arena and writes *out_verified_lsn if non-NULL.
+ */
+int kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
+                                     uint64_t *out_verified_lsn) {
+    if (out_verified_lsn != NULL) {
+        *out_verified_lsn = 0ULL;
+    }
+    if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
+        j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
+        return -EINVAL;
+    }
+    if (j->usn_head == 0U) {
+        if (j->next_lsn != 1ULL) {
+            return -EPROTO;
+        }
+        return 0;
+    }
+
+    const kira_l3_usn_event_t *events = (const kira_l3_usn_event_t *)j->usn_arena.ptr;
+    size_t count = (j->usn_head <= j->usn_cap) ? j->usn_head : j->usn_cap;
+    size_t start = j->usn_head - count;
+    uint64_t expected_lsn = 0ULL;
+    uint32_t expected_prev_crc = 0U;
+    uint64_t last_lsn = 0ULL;
+
+    for (size_t i = 0U; i < count; i++) {
+        const kira_l3_usn_event_t *ev = &events[(start + i) % j->usn_cap];
+        if (i == 0U) {
+            if (start == 0U) {
+                expected_lsn = 1ULL;
+                expected_prev_crc = 0U;
+            } else {
+                expected_lsn = (uint64_t)start + 1ULL;
+                expected_prev_crc = ev->prev_crc32c;
+            }
+        }
+        if (ev->lsn != expected_lsn || ev->prev_crc32c != expected_prev_crc) {
+            return -EBADMSG;
+        }
+        uint32_t calc = kira_l3_crc32c(ev->prev_crc32c, ev,
+                                       offsetof(kira_l3_usn_event_t, crc32c));
+        if (ev->crc32c != calc) {
+            return -EBADMSG;
+        }
+        expected_prev_crc = ev->crc32c;
+        last_lsn = ev->lsn;
+        if (expected_lsn < UINT64_MAX) {
+            expected_lsn++;
+        }
+    }
+
+    if (j->next_lsn < UINT64_MAX && expected_lsn != j->next_lsn) {
+        return -EBADMSG;
+    }
+    if (out_verified_lsn != NULL) {
+        *out_verified_lsn = last_lsn;
+    }
     return 0;
 }
 
@@ -386,6 +448,100 @@ static int validate_rel_path(const char *rel_path) {
         }
     }
 
+    return 0;
+}
+
+/*
+ * Truss contract: dos_ascii_eq_ci
+ *   requires:   a != NULL, b_upper != NULL, both at least len bytes.
+ *   ensures:    returns 1 iff ASCII case-insensitive a[0..len) == b_upper[0..len), else 0.
+ *   terminates: always (O(len)).
+ *   effects:    none (pure).
+ */
+static int dos_ascii_eq_ci(const char *a, const char *b_upper, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        unsigned char c = (unsigned char)a[i];
+        if (c >= (unsigned char)'a' && c <= (unsigned char)'z') {
+            c = (unsigned char)(c - ((unsigned char)'a' - (unsigned char)'A'));
+        }
+        if (c != (unsigned char)b_upper[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Truss contract: is_dos_reserved_device
+ *   requires:   seg != NULL.
+ *   ensures:    returns 1 iff seg[0..seg_len) base name (before first '.') matches
+ *               CON, PRN, AUX, NUL, COM1-COM9, or LPT1-LPT9 (case-insensitive), else 0.
+ *   terminates: always (O(seg_len)).
+ *   effects:    none (pure).
+ */
+static int is_dos_reserved_device(const char *seg, size_t seg_len) {
+    size_t base_len = seg_len;
+    for (size_t i = 0U; i < seg_len; i++) {
+        if (seg[i] == '.') {
+            base_len = i;
+            break;
+        }
+    }
+    if (base_len == 3U) {
+        if (dos_ascii_eq_ci(seg, "CON", 3U) ||
+            dos_ascii_eq_ci(seg, "PRN", 3U) ||
+            dos_ascii_eq_ci(seg, "AUX", 3U) ||
+            dos_ascii_eq_ci(seg, "NUL", 3U)) {
+            return 1;
+        }
+    } else if (base_len == 4U) {
+        if ((dos_ascii_eq_ci(seg, "COM", 3U) ||
+             dos_ascii_eq_ci(seg, "LPT", 3U)) &&
+            seg[3] >= '1' && seg[3] <= '9') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Truss contract: kira_portal_validate_dos_nt_rel_path
+ *   requires:   rel_path may be NULL or a NUL-terminated string.
+ *   ensures:    returns 0 iff rel_path passes validate_rel_path and has no ':',
+ *               no segment trailing '.' or ' ', and no MS-DOS reserved device name
+ *               (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with
+ *               optional extension); else returns -EINVAL or -ENAMETOOLONG.
+ *   terminates: always (bounded by PATH_MAX).
+ *   effects:    none (pure).
+ */
+int kira_portal_validate_dos_nt_rel_path(const char *rel_path) {
+    int rc = validate_rel_path(rel_path);
+    if (rc < 0) {
+        return rc;
+    }
+
+    const char *p = rel_path;
+    while (*p != '\0') {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
+
+        for (size_t i = 0U; i < seg_len; i++) {
+            if (p[i] == ':') {
+                return -EINVAL;
+            }
+        }
+        if (seg_len > 0U && (p[seg_len - 1U] == '.' || p[seg_len - 1U] == ' ')) {
+            return -EINVAL;
+        }
+        if (is_dos_reserved_device(p, seg_len) != 0) {
+            return -EINVAL;
+        }
+
+        if (slash == NULL) {
+            break;
+        }
+        p = slash + 1;
+    }
     return 0;
 }
 
@@ -516,9 +672,10 @@ static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
 
 /*
  * Truss contract: open_beneath_fallback
- *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path validated by validate_rel_path.
- *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC and
- *               opens final component with open_flags|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
+ *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path validated by kira_portal_validate_dos_nt_rel_path.
+ *   ensures:    walks rel_path component-by-component with O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,
+ *               enforces st_dev invariance against dirfd (-EXDEV on mount crossing), and opens
+ *               final component with open_flags|O_NOFOLLOW|O_CLOEXEC; returns fd >= 0 or -errno.
  *   terminates: always (bounded by number of '/' components in rel_path).
  *   effects:    opens and closes intermediate directory fds; returns final fd on success.
  */
@@ -526,6 +683,17 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
     if ((dirfd < 0 && dirfd != AT_FDCWD) || rel_path == NULL) {
         return -EINVAL;
     }
+    struct stat root_st;
+    if (dirfd == AT_FDCWD) {
+        if (stat(".", &root_st) < 0) {
+            return -errno;
+        }
+    } else {
+        if (fstat(dirfd, &root_st) < 0) {
+            return -errno;
+        }
+    }
+
     int cur_dir = dirfd;
     int owned_dir = -1;
     const char *p = rel_path;
@@ -545,7 +713,20 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
             if (owned_dir >= 0) {
                 close(owned_dir);
             }
-            return (fd < 0) ? -err : fd;
+            if (fd < 0) {
+                return -err;
+            }
+            struct stat leaf_st;
+            if (fstat(fd, &leaf_st) < 0) {
+                int ferr = errno;
+                close(fd);
+                return -ferr;
+            }
+            if (leaf_st.st_dev != root_st.st_dev) {
+                close(fd);
+                return -EXDEV;
+            }
+            return fd;
         }
         size_t clen = (size_t)(slash - p);
         if (clen == 0U || clen >= sizeof(comp) ||
@@ -566,6 +747,16 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
         if (next_dir < 0) {
             return -err;
         }
+        struct stat dir_st;
+        if (fstat(next_dir, &dir_st) < 0) {
+            int ferr = errno;
+            close(next_dir);
+            return -ferr;
+        }
+        if (dir_st.st_dev != root_st.st_dev) {
+            close(next_dir);
+            return -EXDEV;
+        }
         cur_dir = next_dir;
         owned_dir = next_dir;
         p = slash + 1;
@@ -575,9 +766,11 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
 /*
  * Truss contract: kira_portal_open_beneath
  *   requires:   (dirfd >= 0 || dirfd == AT_FDCWD), safe relative rel_path.
- *   ensures:    opens regular file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2
- *               RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS when available);
- *               rejects symlinks and non-regular files (-EISDIR for dirs); returns fd >= 0 or -errno.
+ *   ensures:    validates rel_path against traversal and DOS/NT lexical hazards, opens regular
+ *               file beneath dirfd with O_NOFOLLOW|O_CLOEXEC (and openat2 RESOLVE_BENEATH|
+ *               RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS|RESOLVE_NO_XDEV when available, or
+ *               st_dev invariance on fallback); rejects symlinks and non-regular files
+ *               (-EISDIR for dirs); returns fd >= 0 or -errno.
  *   terminates: always (bounded by path components).
  *   effects:    opens fd on success.
  */
@@ -586,7 +779,7 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -EBADF;
     }
 
-    int rc = validate_rel_path(rel_path);
+    int rc = kira_portal_validate_dos_nt_rel_path(rel_path);
     if (rc < 0) {
         if (g_picker_state.traversal_hits < UINT32_MAX) {
             g_picker_state.traversal_hits++;
@@ -602,7 +795,8 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     memset(&how, 0, sizeof(how));
     how.flags = (uint64_t)(unsigned int)open_flags;
     how.mode = 0;
-    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+                  RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
 
     long sys_ret = syscall(SYS_openat2, dirfd, rel_path, &how, sizeof(how));
     if (sys_ret >= 0) {
@@ -2063,6 +2257,56 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
+    /* 3b. Verify DOS/NT lexical hazard rejection and valid relative path acceptance. */
+    static const char *const kDosNtHazards[] = {
+        "C:seed.txt",
+        "seed.txt:Zone.Identifier",
+        "seed.txt.",
+        "seed.txt ",
+        "subdir./seed.txt",
+        "subdir /seed.txt",
+        "CON",
+        "con.txt",
+        "PRN",
+        "aux.bin",
+        "NUL",
+        "nul.json",
+        "COM1",
+        "com9.log",
+        "subdir/LPT1",
+        "subdir/lpt9.dat"
+    };
+    for (size_t i = 0; i < sizeof(kDosNtHazards) / sizeof(kDosNtHazards[0]); i++) {
+        if (kira_portal_validate_dos_nt_rel_path(kDosNtHazards[i]) != -EINVAL) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        int haz_fd = kira_portal_open_beneath(dirfd, kDosNtHazards[i], 0);
+        if (haz_fd >= 0) {
+            close(haz_fd);
+            rc = -EPERM;
+            goto cleanup;
+        }
+        if (haz_fd != -EINVAL) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+    static const char *const kValidRelPaths[] = {
+        "seed.txt",
+        "subdir/seed.txt",
+        "console.txt",
+        "COM0",
+        "COM10",
+        "LPT0"
+    };
+    for (size_t i = 0; i < sizeof(kValidRelPaths) / sizeof(kValidRelPaths[0]); i++) {
+        if (kira_portal_validate_dos_nt_rel_path(kValidRelPaths[i]) != 0) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+
     /* 4. Open regular file beneath dirfd and roundtrip via SCM_RIGHTS. */
     opened_fd = kira_portal_open_beneath(dirfd, "seed.txt", 0);
     if (opened_fd < 0) {
@@ -2167,20 +2411,41 @@ int kira_portal_run_selftest(void) {
         goto cleanup;
     }
 
-    /* 7. Verify 2 MiB HugePage USN journal (multi-MiB scaling), MCB CoW, and INT8 FS anomaly gate */
+    /* 7. Verify 2 MiB HugePage USN journal (multi-MiB scaling), proof-chain replay, tamper rejection, MCB CoW, and INT8 FS anomaly gate */
     {
         kira_l3_fs_journal_t l3j;
         if (kira_l3_fs_journal_init(&l3j, 12288U) != 0) {
             rc = -ENOMEM;
             goto cleanup;
         }
+        uint64_t verified_lsn = 99ULL;
+        if (kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != 0 ||
+            verified_lsn != 0ULL) {
+            kira_l3_fs_journal_destroy(&l3j);
+            rc = -EPROTO;
+            goto cleanup;
+        }
         kira_l3_mcb_run_t src_run = { .vcn = 0ULL, .lcn = 100ULL, .cluster_count = 8U, .cow_flags = 0U };
         kira_l3_mcb_run_t dst_run;
+        uint32_t self_uid = (uint32_t)getuid();
         if (l3j.node_arena.mapped_len < 6U * 1024U * 1024U ||
             kira_l3_mcb_clone_cow(&src_run, &dst_run, 200ULL) != 0 ||
             dst_run.lcn != 200ULL || (dst_run.cow_flags & 1U) == 0U ||
-            kira_l3_usn_append(&l3j, 0x1001ULL, 1U, (uint32_t)getuid(), picker_now_mono_ns()) != 0 ||
-            l3j.next_lsn != 2ULL) {
+            kira_l3_usn_append(&l3j, 0x1001ULL, 1U, self_uid, picker_now_mono_ns()) != 0 ||
+            kira_l3_usn_append(&l3j, 0x1002ULL, 2U, self_uid, picker_now_mono_ns()) != 0 ||
+            kira_l3_usn_append(&l3j, 0x1003ULL, 4U, self_uid, picker_now_mono_ns()) != 0 ||
+            l3j.next_lsn != 4ULL ||
+            kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != 0 ||
+            verified_lsn != 3ULL) {
+            kira_l3_fs_journal_destroy(&l3j);
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        /* Tamper with retained event payload and confirm replay verification rejects it. */
+        kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)l3j.usn_arena.ptr;
+        events[1].uid ^= 1U;
+        if (kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != -EBADMSG ||
+            verified_lsn != 0ULL) {
             kira_l3_fs_journal_destroy(&l3j);
             rc = -EPROTO;
             goto cleanup;

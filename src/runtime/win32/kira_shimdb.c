@@ -53,6 +53,33 @@ typedef struct {
     uint16_t entry_index;
 } kira_shimdb_idx_slot_t;
 
+#define KIRA_SHIM_TRUSS_PROOF_MAGIC      0x4B545033u /* "KTP3" */
+#define KIRA_SHIM_TRUSS_FLAG_NONE        0u
+#define KIRA_SHIM_TRUSS_FLAG_BLOB        (1u << 0)
+#define KIRA_SHIM_TRUSS_FLAG_MATCHED     (1u << 1)
+#define KIRA_SHIM_TRUSS_FLAG_PE_PINNED   (1u << 2)
+#define KIRA_SHIM_TRUSS_FLAG_KNOWN_MASK  \
+    (KIRA_SHIM_TRUSS_FLAG_BLOB | KIRA_SHIM_TRUSS_FLAG_MATCHED | \
+     KIRA_SHIM_TRUSS_FLAG_PE_PINNED)
+
+typedef struct {
+    uint32_t magic;            /* KIRA_SHIM_TRUSS_PROOF_MAGIC ("KTP3") */
+    uint32_t flags;            /* KIRA_SHIM_TRUSS_FLAG_* bitmask */
+    uint64_t exe_key64;        /* (fnv1a << 32) | crc32c of lowercase basename */
+    uint32_t shim_plan_crc32c; /* Castagnoli CRC32C of kira_shim_plan_t */
+    uint32_t blob_crc32c;      /* Castagnoli CRC32C of SDB blob, or 0 if static */
+    int8_t   shim_risk_i8;     /* 0-float INT8 shim risk score [0, 63] */
+    int8_t   blob_anomaly_i8;  /* 0-float INT8 blob anomaly score [0, 63] */
+    uint8_t  reserved[2];      /* Must be 0 */
+    uint32_t receipt_crc32c;   /* Castagnoli CRC32C over preceding bytes */
+} kira_shim_truss_proof_t;
+
+_Static_assert(sizeof(kira_shim_truss_proof_t) <= 64u,
+               "kira_shim_truss_proof_t must be <= 64 B");
+_Static_assert(offsetof(kira_shim_truss_proof_t, receipt_crc32c) ==
+                   sizeof(kira_shim_truss_proof_t) - sizeof(uint32_t),
+               "receipt_crc32c must be trailing field with no tail padding");
+
 /* Compact read-only per-PE compatibility shim database (zero BSS). */
 static const kira_shim_entry_t k_shimdb_entries[] = {
     {
@@ -2241,6 +2268,173 @@ int8_t kira_shimdb_risk_score_i8(const kira_shim_plan_t *plan,
 }
 
 /*
+ * Contract: kira_shimdb_lookup_with_proof
+ *   requires:   exe_path != NULL && out_plan != NULL && out_proof != NULL;
+ *               blob may be NULL (when blob_len == 0) for static lookup;
+ *               pe_attr may be NULL.
+ *   ensures:    performs static or blob-backed shim lookup, computes 0-float
+ *               INT8 shim_risk_i8 and blob_anomaly_i8 scores, and fails closed
+ *               (zeroing *out_plan and *out_proof, returning -1) if lookup fails
+ *               or either INT8 score >= 64. On return 0, *out_proof holds a
+ *               Castagnoli CRC32C-sealed KTP3 receipt binding exe_key64,
+ *               shim_plan_crc32c, blob_crc32c, and INT8 scores.
+ *   terminates: O(log N) static/KSDB lookup or bounded SDB tag-tree walk +
+ *               linear CRC32C over blob (if non-NULL) and plan.
+ *   effects:    mutates *out_plan and *out_proof only; zero heap; zero BSS.
+ */
+int kira_shimdb_lookup_with_proof(const void *blob, size_t blob_len,
+                                  const char *exe_path,
+                                  const kira_shim_pe_attr_t *pe_attr,
+                                  uint32_t host_ram_mib, uint32_t gfx_api_mask,
+                                  kira_shim_plan_t *out_plan,
+                                  kira_shim_truss_proof_t *out_proof) {
+    if (out_plan) {
+        memset(out_plan, 0, sizeof(*out_plan));
+    }
+    if (out_proof) {
+        memset(out_proof, 0, sizeof(*out_proof));
+    }
+    if (!exe_path || !out_plan || !out_proof) {
+        return -1;
+    }
+    if (pe_attr && (pe_attr->pin_mask & ~KIRA_SHIM_PIN_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+
+    uint64_t exe_key64 = kira_shimdb_hash64_basename(exe_path);
+    if (exe_key64 == 0u) {
+        return -1;
+    }
+
+    int8_t blob_anom = 0;
+    uint32_t blob_crc = 0u;
+    uint32_t flags = KIRA_SHIM_TRUSS_FLAG_NONE;
+    int rc = -1;
+
+    if (blob != NULL) {
+        if (!kira_huge_truss_range_valid(blob, blob_len)) {
+            return -1;
+        }
+        if (blob_len >= KIRA_SDB_HEADER_SIZE &&
+            sdb_read_u32_le((const uint8_t *)blob + 8u) == KIRA_SDB_MAGIC) {
+            blob_anom = sdb_native_anomaly_score_i8(blob, blob_len);
+        } else {
+            blob_anom = shimdb_blob_anomaly_score_i8(blob, blob_len, NULL);
+        }
+        if (blob_anom < 0 || blob_anom >= 64) {
+            return -1;
+        }
+        blob_crc = crc32c_bytes(blob, blob_len);
+        flags |= KIRA_SHIM_TRUSS_FLAG_BLOB;
+        rc = kira_shimdb_lookup_blob(blob, blob_len, exe_path, pe_attr,
+                                     host_ram_mib, gfx_api_mask, out_plan);
+    } else {
+        if (blob_len != 0u) {
+            return -1;
+        }
+        rc = kira_shimdb_lookup_pinned(exe_path, pe_attr, host_ram_mib,
+                                       gfx_api_mask, out_plan);
+    }
+
+    if (rc != 0) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        memset(out_proof, 0, sizeof(*out_proof));
+        return -1;
+    }
+
+    int8_t shim_risk = kira_shimdb_risk_score_i8(out_plan, pe_attr, NULL,
+                                                 host_ram_mib);
+    if (shim_risk < 0 || shim_risk >= 64 || blob_anom < 0 || blob_anom >= 64) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        memset(out_proof, 0, sizeof(*out_proof));
+        return -1;
+    }
+
+    if (out_plan->matched) {
+        flags |= KIRA_SHIM_TRUSS_FLAG_MATCHED;
+    }
+    if (pe_attr && pe_attr->pin_mask != KIRA_SHIM_PIN_NONE) {
+        flags |= KIRA_SHIM_TRUSS_FLAG_PE_PINNED;
+    }
+
+    out_proof->magic = KIRA_SHIM_TRUSS_PROOF_MAGIC;
+    out_proof->flags = flags;
+    out_proof->exe_key64 = exe_key64;
+    out_proof->shim_plan_crc32c = crc32c_bytes(out_plan, sizeof(*out_plan));
+    out_proof->blob_crc32c = blob_crc;
+    out_proof->shim_risk_i8 = shim_risk;
+    out_proof->blob_anomaly_i8 = blob_anom;
+    out_proof->reserved[0] = 0u;
+    out_proof->reserved[1] = 0u;
+    out_proof->receipt_crc32c = crc32c_bytes(
+        out_proof, offsetof(kira_shim_truss_proof_t, receipt_crc32c));
+    return 0;
+}
+
+/*
+ * Contract: kira_shim_truss_proof_verify
+ *   requires:   proof != NULL && plan != NULL.
+ *   ensures:    verifies KTP3 magic, known flags, zero reserved bytes, non-zero
+ *               exe_key64, 0-float INT8 guard (< 64 for both shim_risk_i8 and
+ *               blob_anomaly_i8), plan structural invariants, shim_plan_crc32c,
+ *               and receipt_crc32c; returns 0 on valid replay, -1 fail-closed.
+ *   terminates: bounded by sizeof(*plan) + sizeof(*proof) CRC32C checks.
+ *   effects:    none (pure, zero heap, zero BSS).
+ */
+int kira_shim_truss_proof_verify(const kira_shim_truss_proof_t *proof,
+                                 const kira_shim_plan_t *plan) {
+    if (!proof || !plan) {
+        return -1;
+    }
+    if (proof->magic != KIRA_SHIM_TRUSS_PROOF_MAGIC) {
+        return -1;
+    }
+    if ((proof->flags & ~KIRA_SHIM_TRUSS_FLAG_KNOWN_MASK) != 0u) {
+        return -1;
+    }
+    if (proof->reserved[0] != 0u || proof->reserved[1] != 0u) {
+        return -1;
+    }
+    if (proof->exe_key64 == 0u) {
+        return -1;
+    }
+    if (proof->shim_risk_i8 < 0 || proof->shim_risk_i8 >= 64 ||
+        proof->blob_anomaly_i8 < 0 || proof->blob_anomaly_i8 >= 64) {
+        return -1;
+    }
+    if ((proof->flags & KIRA_SHIM_TRUSS_FLAG_BLOB) == 0u &&
+        proof->blob_crc32c != 0u) {
+        return -1;
+    }
+    if (((proof->flags & KIRA_SHIM_TRUSS_FLAG_MATCHED) != 0u) !=
+        plan->matched) {
+        return -1;
+    }
+    if ((plan->quirk_flags & ~KIRA_SHIM_KNOWN_MASK) != 0u ||
+        !validate_dll_overrides_str(plan->dll_overrides,
+                                    sizeof(plan->dll_overrides))) {
+        return -1;
+    }
+    size_t sum_len = bounded_strnlen(plan->env_summary, sizeof(plan->env_summary));
+    if (sum_len >= sizeof(plan->env_summary)) {
+        return -1;
+    }
+    for (size_t i = 0u; i < sum_len; i++) {
+        if (is_ascii_ctrl(plan->env_summary[i])) {
+            return -1;
+        }
+    }
+    if (crc32c_bytes(plan, sizeof(*plan)) != proof->shim_plan_crc32c) {
+        return -1;
+    }
+    if (crc32c_bytes(proof, offsetof(kira_shim_truss_proof_t, receipt_crc32c)) !=
+        proof->receipt_crc32c) {
+        return -1;
+    }
+    return 0;
+}
+
+/*
  * Contract: kira_shimdb_layer3_selftest
  *   requires:   none.
  *   ensures:    verifies sorted 64-bit index invariants, PE attribute/hash
@@ -2672,6 +2866,63 @@ int kira_shimdb_layer3_selftest(void) {
                                 8192u, 1u, &plan) != 0 ||
         !plan.matched || !(plan.quirk_flags & KIRA_SHIM_NO_ESYNC)) {
         return -131;
+    }
+
+    /* Truss proof receipt: static emission, blob emission, valid replay,
+     * 1-bit tamper rejection, and INT8 >= 64 fail-closed zeroing. */
+    kira_shim_truss_proof_t proof;
+    if (kira_shimdb_lookup_with_proof(NULL, 0u, "C:\\Games\\GTA5.exe", &good_pe,
+                                      8192u, 1u, &plan, &proof) != 0 ||
+        proof.magic != KIRA_SHIM_TRUSS_PROOF_MAGIC ||
+        proof.exe_key64 != kira_shimdb_hash64_basename("gta5.exe") ||
+        proof.blob_crc32c != 0u ||
+        proof.shim_risk_i8 >= 64 || proof.blob_anomaly_i8 >= 64 ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -132;
+    }
+
+    if (kira_shimdb_lookup_with_proof(unsup_sdb, sizeof(unsup_sdb),
+                                      "C:\\Games\\APP.EXE", NULL,
+                                      8192u, 1u, &plan, &proof) != 0 ||
+        (proof.flags & KIRA_SHIM_TRUSS_FLAG_BLOB) == 0u ||
+        proof.blob_crc32c == 0u ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -133;
+    }
+
+    /* 1-bit tamper rejection on receipt_crc32c, exe_key64, and plan. */
+    proof.receipt_crc32c ^= 1u;
+    if (kira_shim_truss_proof_verify(&proof, &plan) == 0) {
+        return -134;
+    }
+    proof.receipt_crc32c ^= 1u;
+
+    proof.exe_key64 ^= 1ULL;
+    if (kira_shim_truss_proof_verify(&proof, &plan) == 0) {
+        return -135;
+    }
+    proof.exe_key64 ^= 1ULL;
+
+    plan.quirk_flags ^= KIRA_SHIM_NO_FSYNC;
+    if (kira_shim_truss_proof_verify(&proof, &plan) == 0) {
+        return -136;
+    }
+    plan.quirk_flags ^= KIRA_SHIM_NO_FSYNC;
+
+    /* INT8 score >= 64 must fail closed even with a recomputed receipt CRC. */
+    kira_shim_truss_proof_t high_risk_proof = proof;
+    high_risk_proof.shim_risk_i8 = 64;
+    high_risk_proof.receipt_crc32c = crc32c_bytes(
+        &high_risk_proof, offsetof(kira_shim_truss_proof_t, receipt_crc32c));
+    if (kira_shim_truss_proof_verify(&high_risk_proof, &plan) == 0) {
+        return -137;
+    }
+
+    /* Corrupt blob must fail closed and zero both out_plan and out_proof. */
+    if (kira_shimdb_lookup_with_proof(deep_sdb, sizeof(deep_sdb), "app.exe",
+                                      NULL, 8192u, 1u, &plan, &proof) == 0 ||
+        plan.matched || proof.magic != 0u || proof.receipt_crc32c != 0u) {
+        return -138;
     }
 
     return 0;
