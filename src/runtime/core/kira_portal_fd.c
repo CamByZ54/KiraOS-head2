@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "kira_portal_fd.h"
 
@@ -369,6 +371,9 @@ int kira_l3_usn_append(kira_l3_fs_journal_t *j,
         j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
         return -EINVAL;
     }
+    if (j->usn_head == SIZE_MAX || j->next_lsn == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
     kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)j->usn_arena.ptr;
     uint32_t prev_crc = 0U;
     if (j->usn_head > 0U) {
@@ -377,9 +382,7 @@ int kira_l3_usn_append(kira_l3_fs_journal_t *j,
     kira_l3_usn_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.lsn = j->next_lsn;
-    if (j->next_lsn < UINT64_MAX) {
-        j->next_lsn++;
-    }
+    j->next_lsn++;
     ev.timestamp_ns = timestamp_ns;
     ev.file_id = file_id;
     ev.reason_flags = reason_flags;
@@ -569,7 +572,7 @@ static int is_dos_reserved_device(const char *seg, size_t seg_len) {
 /*
  * Truss contract: kira_portal_validate_dos_nt_rel_path
  *   requires:   rel_path may be NULL or a NUL-terminated string.
- *   ensures:    returns 0 iff rel_path passes validate_rel_path and has no ':',
+ *   ensures:    returns 0 iff rel_path passes validate_rel_path and has no ':' or '\\',
  *               no segment trailing '.' or ' ', and no MS-DOS reserved device name
  *               (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with
  *               optional extension); else returns -EINVAL or -ENAMETOOLONG.
@@ -588,7 +591,7 @@ int kira_portal_validate_dos_nt_rel_path(const char *rel_path) {
         size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
 
         for (size_t i = 0U; i < seg_len; i++) {
-            if (p[i] == ':') {
+            if (p[i] == ':' || p[i] == '\\') {
                 return -EINVAL;
             }
         }
@@ -755,6 +758,9 @@ static int open_beneath_fallback(int dirfd, const char *rel_path, int open_flags
             return -errno;
         }
     }
+    if (!S_ISDIR(root_st.st_mode)) {
+        return -ENOTDIR;
+    }
 
     int cur_dir = dirfd;
     int owned_dir = -1;
@@ -904,9 +910,13 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
         return -err;
     }
 
-    if (S_ISDIR(st.st_mode) || !S_ISREG(st.st_mode)) {
+    if (S_ISDIR(st.st_mode)) {
         close(fd);
         return -EISDIR;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EACCES;
     }
 
     int fl = fcntl(fd, F_GETFL);
@@ -1124,6 +1134,7 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     int got_fd = -1;
     size_t total_fds = 0U;
     int bad_cmsg = 0;
+    const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -1132,12 +1143,21 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
                 bad_cmsg = 1;
                 continue;
             }
+            const unsigned char *data_ptr = CMSG_DATA(cmsg);
+            if (data_ptr > ctrl_end) {
+                bad_cmsg = 1;
+                continue;
+            }
             size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
+            if (payload_bytes > avail_bytes) {
+                bad_cmsg = 1;
+                payload_bytes = avail_bytes;
+            }
             if ((payload_bytes % sizeof(int)) != 0U) {
                 bad_cmsg = 1;
             }
             size_t nfds = payload_bytes / sizeof(int);
-            const unsigned char *data_ptr = CMSG_DATA(cmsg);
             for (size_t i = 0; i < nfds; i++) {
                 int candidate = -1;
                 memcpy(&candidate, data_ptr + i * sizeof(int), sizeof(int));
@@ -1148,6 +1168,8 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
                         close(candidate);
                     }
                     total_fds++;
+                } else {
+                    bad_cmsg = 1;
                 }
             }
         } else {
@@ -1176,7 +1198,8 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         (size_t)recvd != sizeof(wire) ||
         wire.magic != KIRA_PORTAL_WIRE_MAGIC ||
         wire.ttl_sec == 0U ||
-        wire.writable > 1U) {
+        wire.writable > 1U ||
+        wire.reserved[0] != 0U || wire.reserved[1] != 0U || wire.reserved[2] != 0U) {
         if (got_fd >= 0) {
             close(got_fd);
         }
@@ -1365,6 +1388,7 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     size_t total_fds = 0;
     int bad_cmsg = 0;
 
+    const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
@@ -1373,12 +1397,21 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
                 bad_cmsg = 1;
                 continue;
             }
+            const unsigned char *data_ptr = CMSG_DATA(cmsg);
+            if (data_ptr > ctrl_end) {
+                bad_cmsg = 1;
+                continue;
+            }
             size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+            size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
+            if (payload_bytes > avail_bytes) {
+                bad_cmsg = 1;
+                payload_bytes = avail_bytes;
+            }
             if ((payload_bytes % sizeof(int)) != 0U) {
                 bad_cmsg = 1;
             }
             size_t nfds = payload_bytes / sizeof(int);
-            const unsigned char *data_ptr = CMSG_DATA(cmsg);
             for (size_t i = 0; i < nfds; i++) {
                 int candidate = -1;
                 memcpy(&candidate, data_ptr + i * sizeof(int), sizeof(int));
@@ -1389,6 +1422,8 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
                         close(candidate);
                     }
                     total_fds++;
+                } else {
+                    bad_cmsg = 1;
                 }
             }
         } else {
@@ -1411,17 +1446,23 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
             g_picker_state.cmsg_trunc_hits++;
         }
     }
-    if (bad_cmsg != 0 ||
-        (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 ||
-        (size_t)recvd != sizeof(wire) ||
-        wire.magic != KIRA_PORTAL_SECCTX_MAGIC ||
-        wire.version != KIRA_PORTAL_SECCTX_VERSION ||
-        wire.allow_screencopy > 1U ||
-        total_fds != 2U ||
-        got_fds[0] < 0 || got_fds[1] < 0 ||
-        validate_secctx_str(wire.app_id, sizeof(wire.app_id), 0) < 0 ||
-        validate_secctx_str(wire.sandbox_engine, sizeof(wire.sandbox_engine), 0) < 0 ||
-        validate_secctx_str(wire.instance_id, sizeof(wire.instance_id), 1) < 0) {
+    int app_len = -1;
+    int eng_len = -1;
+    int inst_len = -1;
+    if (bad_cmsg == 0 &&
+        (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) == 0 &&
+        (size_t)recvd == sizeof(wire) &&
+        wire.magic == KIRA_PORTAL_SECCTX_MAGIC &&
+        wire.version == KIRA_PORTAL_SECCTX_VERSION &&
+        wire.allow_screencopy <= 1U &&
+        wire.pad[0] == 0U && wire.pad[1] == 0U && wire.pad[2] == 0U &&
+        total_fds == 2U &&
+        got_fds[0] >= 0 && got_fds[1] >= 0) {
+        app_len = validate_secctx_str(wire.app_id, sizeof(wire.app_id), 0);
+        eng_len = validate_secctx_str(wire.sandbox_engine, sizeof(wire.sandbox_engine), 0);
+        inst_len = validate_secctx_str(wire.instance_id, sizeof(wire.instance_id), 1);
+    }
+    if (app_len < 0 || eng_len < 0 || inst_len < 0) {
         if (got_fds[0] >= 0) {
             close(got_fds[0]);
         }
@@ -1441,7 +1482,13 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
             return -EBADF;
         }
     }
-    *out_req = wire;
+    memset(out_req, 0, sizeof(*out_req));
+    out_req->magic = wire.magic;
+    out_req->version = wire.version;
+    memcpy(out_req->app_id, wire.app_id, (size_t)app_len);
+    memcpy(out_req->sandbox_engine, wire.sandbox_engine, (size_t)eng_len);
+    memcpy(out_req->instance_id, wire.instance_id, (size_t)inst_len);
+    out_req->allow_screencopy = wire.allow_screencopy;
     *out_listen_fd = got_fds[0];
     *out_close_fd = got_fds[1];
     return 0;
@@ -1662,6 +1709,9 @@ static void picker_gen_token(uint8_t out[16]) {
             if (errno == EINTR) {
                 continue;
             }
+            break;
+        }
+        if (r == 0) {
             break;
         }
         got += (size_t)r;
@@ -2532,6 +2582,44 @@ int kira_portal_run_selftest(void) {
         }
     }
 
+    /* 8. Negative/regression checks: control bytes, backslash, bad fds, no-overwrite, overflow. */
+    if (kira_portal_validate_dos_nt_rel_path("seed\x01.txt") != -EINVAL ||
+        kira_portal_validate_dos_nt_rel_path("seed\x7f.txt") != -EINVAL ||
+        kira_portal_validate_dos_nt_rel_path("subdir\\seed.txt") != -EINVAL ||
+        kira_portal_open_beneath(-1, "seed.txt", 0) != -EBADF ||
+        kira_portal_open_beneath(opened_fd, "seed.txt", 0) >= 0 ||
+        kira_portal_commit_tmpfile(-1, "x.bin", kCommitPayload, 1U) != -EBADF ||
+        kira_portal_commit_tmpfile(dirfd, "bad/name", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "bad\x01name", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "dup.bin", NULL, 4U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "committed.bin", kCommitPayload, 1U) != -EEXIST ||
+        kira_portal_grant_fd(sp[0], opened_fd, 0U) != -EINVAL ||
+        kira_portal_grant_fd(sp[0], dirfd, 10U) != -EISDIR ||
+        kira_portal_recv_fd(sp[1], NULL) != -EINVAL ||
+        kira_l3_fs_journal_init(NULL, 0U) != -EINVAL) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
+    {
+        kira_l3_fs_journal_t ovf_j;
+        if (kira_l3_fs_journal_init(&ovf_j, SIZE_MAX) != -EOVERFLOW) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        kira_portal_secctx_req_t bad_magic = sec_req;
+        bad_magic.magic = 0xDEADBEEFU;
+        if (kira_portal_register_secctx(sec_sp[0], opened_fd, grant.fd, &bad_magic) != -EINVAL) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        kira_portal_secctx_req_t bad_ver = sec_req;
+        bad_ver.version = 99U;
+        if (kira_portal_register_secctx(sec_sp[0], opened_fd, grant.fd, &bad_ver) != -EINVAL) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
+
     rc = 0;
 
 cleanup:
@@ -2749,6 +2837,18 @@ int kira_picker_w30_selftest(void) {
         goto cleanup;
     }
     kira_portal_broker_destroy(&huge_broker);
+
+    /* 9. Negative/regression checks: NULL/overflow broker init and out-of-range TTL. */
+    if (kira_portal_broker_init(NULL, 0U) != -EINVAL ||
+        kira_portal_broker_init(&huge_broker, SIZE_MAX) != -EOVERFLOW ||
+        kira_picker_mint_uri(dirfd, "photo.jpg", my_uid, 0U, 1U, uri, NULL) != -EINVAL ||
+        kira_picker_mint_uri(dirfd, "photo.jpg", my_uid, 121U, 1U, uri, NULL) != -EINVAL ||
+        kira_picker_mint_uri(-1, "photo.jpg", my_uid, 60U, 1U, uri, NULL) != -EINVAL ||
+        kira_picker_redeem_fd(-1, "kira-media://00000000000000000000000000000000") != -EINVAL ||
+        kira_picker_redeem_fd(sv[0], NULL) != -EINVAL) {
+        rc = -EPROTO;
+        goto cleanup;
+    }
 
     rc = 0;
 

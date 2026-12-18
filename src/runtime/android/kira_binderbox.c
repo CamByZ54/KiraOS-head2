@@ -1,6 +1,12 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "kira_binderbox.h"
 #include "kira_art16_gate.h"
@@ -543,7 +549,10 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
         /* Reject overlapping scatter-gather segments (anti-aliasing / TOCTOU guard) */
         for (uint32_t j = 0U; j < i; ++j) {
             const kira_bbox_sg_seg_t *prev = &tx->segs[j];
-            uint64_t prev_end = prev->offset + prev->length;
+            uint64_t prev_end = 0ULL;
+            if (!kira_bbox_add_u64(prev->offset, prev->length, &prev_end)) {
+                return KIRA_BBOX_ERR_SG_BOUNDS;
+            }
             if (seg->offset < prev_end && prev->offset < seg_end) {
                 return KIRA_BBOX_ERR_SG_BOUNDS;
             }
@@ -666,6 +675,9 @@ int kira_bbox_validate_fd_pass(const int32_t *fds,
     if (policy->max_fds_per_tx > KIRA_BBOX_MAX_OBJECTS) {
         return KIRA_BBOX_ERR_FD_LIMIT;
     }
+    if ((policy->require_memfd_seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
 
     uint32_t max_per_tx = (policy->max_fds_per_tx > 0U)
                               ? policy->max_fds_per_tx
@@ -726,7 +738,11 @@ int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
     if (!peer || !policy) {
         return KIRA_BBOX_ERR_ARG;
     }
-    if (peer->pid == 0U) {
+    if (peer->pid == 0U || peer->pid > (uint32_t)INT32_MAX) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if (peer->uid == UINT32_MAX || peer->euid == UINT32_MAX ||
+        peer->gid == UINT32_MAX || peer->egid == UINT32_MAX) {
         return KIRA_BBOX_ERR_PEER_CRED;
     }
     if (policy->allow_root == 0U && (peer->uid == 0U || peer->euid == 0U)) {
@@ -763,7 +779,8 @@ int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
 /*
  * Contract: kira_bbox_query_sock_peer_cred
  *   requires:   sock_fd >= 0, out != NULL.
- *   ensures:    populates *out via SO_PEERCRED on Linux when peer pid > 0; fails closed otherwise.
+ *   ensures:    populates *out via SO_PEERCRED on Linux when peer pid in (0, INT32_MAX]
+ *               and uid/gid valid; fails closed otherwise.
  *   terminates: O(1) syscall.
  *   effects:    writes *out only (0 B .bss).
  */
@@ -777,7 +794,8 @@ int kira_bbox_query_sock_peer_cred(int sock_fd, kira_bbox_peer_cred_t *out) {
     memset(&uc, 0, sizeof(uc));
     socklen_t len = (socklen_t)sizeof(uc);
     if (getsockopt(sock_fd, SOL_SOCKET, SO_PEERCRED, &uc, &len) != 0 ||
-        len != (socklen_t)sizeof(uc) || uc.pid <= 0) {
+        len != (socklen_t)sizeof(uc) || uc.pid <= 0 ||
+        uc.uid == (uid_t)-1 || uc.gid == (gid_t)-1) {
         return KIRA_BBOX_ERR_PEER_CRED;
     }
     out->pid = (uint32_t)uc.pid;
@@ -992,8 +1010,17 @@ int kira_bbox_cap_grant(kira_bbox_cap_table_t *tbl,
                         uint32_t lsm_sid,
                         uint32_t rights,
                         uint64_t *out_cap_id) {
+    if (out_cap_id != NULL) {
+        *out_cap_id = 0ULL;
+    }
     if (!tbl || !out_cap_id || rights == 0U || (rights & ~KIRA_BBOX_CAP_ALL_MASK) != 0U) {
         return KIRA_BBOX_ERR_ARG;
+    }
+    if (tbl->count > KIRA_BBOX_CAP_MAX_ENTRIES) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    if (tbl->count == KIRA_BBOX_CAP_MAX_ENTRIES) {
+        return KIRA_BBOX_ERR_FULL;
     }
     for (uint32_t i = 0U; i < KIRA_BBOX_CAP_MAX_ENTRIES; ++i) {
         if (tbl->entries[i].active == 0U) {
@@ -1034,8 +1061,14 @@ int kira_bbox_cap_verify(const kira_bbox_cap_table_t *tbl,
                          uint32_t caller_lsm_sid,
                          uint32_t required_rights,
                          uint32_t *out_binder_handle) {
+    if (out_binder_handle != NULL) {
+        *out_binder_handle = 0U;
+    }
     if (!tbl || required_rights == 0U || (required_rights & ~KIRA_BBOX_CAP_ALL_MASK) != 0U) {
         return KIRA_BBOX_ERR_ARG;
+    }
+    if (tbl->count > KIRA_BBOX_CAP_MAX_ENTRIES) {
+        return KIRA_BBOX_ERR_CAP;
     }
     uint32_t idx = (uint32_t)(cap_id & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(cap_id >> 32);
@@ -1073,6 +1106,9 @@ int kira_bbox_cap_revoke(kira_bbox_cap_table_t *tbl, uint64_t cap_id) {
     if (!tbl) {
         return KIRA_BBOX_ERR_ARG;
     }
+    if (tbl->count > KIRA_BBOX_CAP_MAX_ENTRIES) {
+        return KIRA_BBOX_ERR_CAP;
+    }
     uint32_t idx = (uint32_t)(cap_id & 0xFFFFFFFFULL);
     uint32_t gen = (uint32_t)(cap_id >> 32);
     if (idx >= KIRA_BBOX_CAP_MAX_ENTRIES || gen == 0U) {
@@ -1102,6 +1138,9 @@ int kira_bbox_cap_revoke(kira_bbox_cap_table_t *tbl, uint64_t cap_id) {
  */
 int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
                                   kira_bbox_anomaly_score_t *out_score) {
+    if (out_score != NULL) {
+        memset(out_score, 0, sizeof(*out_score));
+    }
     if (!req) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -1192,8 +1231,12 @@ void kira_bbox_view_table_init(kira_bbox_view_table_t *tbl) {
  */
 int kira_bbox_view_table_insert(kira_bbox_view_table_t *tbl,
                                 const kira_bbox_memfd_view_t *entry) {
-    if (!tbl || !entry || tbl->count > KIRA_BBOX_VIEW_MAX_ENTRIES) {
+    if (!tbl || !entry || tbl->count > KIRA_BBOX_VIEW_MAX_ENTRIES ||
+        entry->memfd < 0 || entry->size_bytes == 0U) {
         return KIRA_BBOX_ERR_ARG;
+    }
+    if (entry->size_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
     if (tbl->count == KIRA_BBOX_VIEW_MAX_ENTRIES) {
         return KIRA_BBOX_ERR_FULL;
@@ -1265,6 +1308,9 @@ int kira_bbox_memfd_create_sealed(const char *name,
                                   size_t size_bytes,
                                   uint32_t seals,
                                   int *out_fd) {
+    if (out_fd != NULL) {
+        *out_fd = -1;
+    }
     if (!name || !name[0] || !out_fd || size_bytes == 0U ||
         seals == 0U || (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return KIRA_BBOX_ERR_ARG;
@@ -1272,10 +1318,10 @@ int kira_bbox_memfd_create_sealed(const char *name,
     if (strnlen(name, 241U) > 240U) {
         return KIRA_BBOX_ERR_ARG;
     }
-    if (size_bytes > KIRA_BBOX_MAX_PARCEL_BYTES) {
+    if (size_bytes > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        (uint64_t)size_bytes > (uint64_t)INT64_MAX) {
         return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
-    *out_fd = -1;
 #if defined(__linux__) && defined(SYS_memfd_create)
     int fd = (int)syscall(SYS_memfd_create, name,
                           (unsigned int)(MFD_CLOEXEC | MFD_ALLOW_SEALING));
@@ -1310,6 +1356,9 @@ int kira_bbox_memfd_create_sealed(const char *name,
  *   effects:    updates kernel seal state on fd; writes *out_seals if non-NULL.
  */
 int kira_bbox_memfd_apply_seals(int fd, uint32_t seals, uint32_t *out_seals) {
+    if (out_seals != NULL) {
+        *out_seals = 0U;
+    }
     if (fd < 0 || seals == 0U || (seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -1377,7 +1426,7 @@ int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
 
 /*
  * Contract: kira_bbox_memfd_verify_seals
- *   requires:   tbl != NULL.
+ *   requires:   tbl != NULL, required_seals != 0 and valid KIRA_BBOX_SEAL_* bits.
  *   ensures:    returns KIRA_BBOX_OK iff view_id exists, is sealed, and has required_seals.
  *   terminates: O(log N) bounded by KIRA_BBOX_VIEW_MAX_ENTRIES.
  *   effects:    none (pure).
@@ -1385,6 +1434,10 @@ int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
 int kira_bbox_memfd_verify_seals(const kira_bbox_view_table_t *tbl,
                                  uint64_t view_id,
                                  uint32_t required_seals) {
+    if (!tbl || required_seals == 0U ||
+        (required_seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
     const kira_bbox_memfd_view_t *v = kira_bbox_view_table_find(tbl, view_id);
     if (!v) {
         return KIRA_BBOX_ERR_NOT_FOUND;
@@ -1885,6 +1938,75 @@ int kira_binderbox_layer3_selftest(void) {
             if ((~crc) == orig_crc) {
                 return -35;
             }
+        }
+    }
+
+    /* 11. Negative/regression hardening checks (fail-closed) */
+    if (kira_bbox_validate_sg_tx(NULL, NULL) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_validate_parcel_tx(NULL, NULL) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_validate_fd_pass(NULL, 1U, &fpol) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_verify_peer_cred(NULL, &ppol) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_memfd_verify_seals(NULL, 200ULL, KIRA_BBOX_SEAL_WRITE) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_memfd_verify_seals(&tbl, 200ULL, 0U) != KIRA_BBOX_ERR_ARG ||
+        kira_bbox_memfd_verify_seals(&tbl, 200ULL, 0x8000U) != KIRA_BBOX_ERR_ARG) {
+        return -36;
+    }
+
+    {
+        kira_bbox_fd_policy_t bad_fpol = fpol;
+        bad_fpol.require_memfd_seals = 0x8000U;
+        if (kira_bbox_validate_fd_pass(NULL, 0U, &bad_fpol) != KIRA_BBOX_ERR_ARG) {
+            return -37;
+        }
+    }
+
+    {
+        kira_bbox_peer_cred_t bad_peer = peer;
+        bad_peer.pid = UINT32_MAX;
+        if (kira_bbox_verify_peer_cred(&bad_peer, &ppol) != KIRA_BBOX_ERR_PEER_CRED) {
+            return -38;
+        }
+        bad_peer = peer;
+        bad_peer.uid = UINT32_MAX;
+        if (kira_bbox_verify_peer_cred(&bad_peer, &ppol) != KIRA_BBOX_ERR_PEER_CRED) {
+            return -39;
+        }
+    }
+
+    {
+        const uint64_t unaligned_offs[1] = { 4ULL };
+        kira_bbox_parcel_tx_t bad_ptx = ptx;
+        bad_ptx.offsets = unaligned_offs;
+        bad_ptx.offsets_count = 1U;
+        if (kira_bbox_validate_parcel_tx(&bad_ptx, NULL) != KIRA_BBOX_ERR_TX_BOUNDS) {
+            return -40;
+        }
+    }
+
+    {
+        kira_bbox_cap_table_t bad_caps;
+        kira_bbox_cap_table_init(&bad_caps);
+        bad_caps.count = KIRA_BBOX_CAP_MAX_ENTRIES + 1U;
+        uint64_t tmp_cap = 123ULL;
+        if (kira_bbox_cap_grant(&bad_caps, 1U, 10042U, 7U,
+                                KIRA_BBOX_CAP_CALL, &tmp_cap) != KIRA_BBOX_ERR_CAP ||
+            tmp_cap != 0ULL ||
+            kira_bbox_cap_verify(&bad_caps, cap_id, 10042U, 7U,
+                                 KIRA_BBOX_CAP_CALL, NULL) != KIRA_BBOX_ERR_CAP ||
+            kira_bbox_cap_revoke(&bad_caps, cap_id) != KIRA_BBOX_ERR_CAP) {
+            return -41;
+        }
+    }
+
+    {
+        kira_bbox_sandbox_req_t bad_sreq;
+        memset(&bad_sreq, 0, sizeof(bad_sreq));
+        bad_sreq.binderfs_path = "/dev/binderfs/../escape";
+        score.is_anomalous = 1U;
+        score.risk_score = 99U;
+        if (kira_bbox_sandbox_validate_tx(&bad_sreq, &score) != KIRA_BBOX_ERR_PATH_UNSAFE ||
+            score.is_anomalous != 0U || score.risk_score != 0U) {
+            return -42;
         }
     }
 

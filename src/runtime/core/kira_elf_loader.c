@@ -1034,6 +1034,9 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
     /* Validate all W^X, bounds, sub-ranges, and overlaps before mutating mem_buf */
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if ((seg->prot_flags & ~(KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) != 0U) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
         if ((seg->prot_flags & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
             (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
             return KIRA_ELR_ERR_WX;
@@ -1185,6 +1188,9 @@ int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
     if (plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
         return KIRA_ELR_ERR_MALFORMED;
     }
+    if (ehdr->e_type != KIRA_ELR_ET_EXEC && ehdr->e_type != KIRA_ELR_ET_DYN) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
 
     uint64_t at_entry = ehdr->e_entry;
     if (ehdr->e_type == KIRA_ELR_ET_DYN) {
@@ -1257,8 +1263,16 @@ int kira_elr_build_stack(uint8_t *stack_buf,
                          const kira_elr_auxv_t *auxv,
                          size_t auxv_count,
                          uint64_t *out_sp) {
-    if (stack_buf == NULL || out_sp == NULL || stack_sz == 0U) {
+    if (out_sp == NULL) {
         return KIRA_ELR_ERR_ARGS;
+    }
+    *out_sp = 0ULL;
+
+    if (stack_buf == NULL || stack_sz == 0U) {
+        return KIRA_ELR_ERR_ARGS;
+    }
+    if ((uintptr_t)stack_buf > UINTPTR_MAX - (uintptr_t)stack_sz) {
+        return KIRA_ELR_ERR_OVERFLOW;
     }
     if (stack_top_vaddr < (uint64_t)stack_sz) {
         return KIRA_ELR_ERR_ARGS;
@@ -1487,6 +1501,9 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
     if (phnum > KIRA_ELR_MAX_PHNUM) {
         return KIRA_ELR_ERR_TOO_MANY;
     }
+    if ((uintptr_t)phdrs > UINTPTR_MAX - (uintptr_t)(phnum * sizeof(kira_elr_phdr_t))) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
     bool has_load = false;
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *p = &phdrs[i];
@@ -1608,7 +1625,8 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         return KIRA_ELR_ERR_MALFORMED;
     }
     if (local_plan.total_span == 0ULL ||
-        local_plan.total_span > (uint64_t)SIZE_MAX) {
+        local_plan.total_span > (uint64_t)SIZE_MAX ||
+        local_plan.total_span > (uint64_t)INT64_MAX) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
 
@@ -1620,7 +1638,7 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         return KIRA_ELR_ERR_OVERFLOW;
     }
 
-    kira_huge_buf_t hbuf;
+    kira_huge_buf_t hbuf = { NULL, 0U, false };
     if (!kira_huge_alloc(alloc_size, true, &hbuf)) {
         return KIRA_ELR_ERR_NOMEM;
     }
@@ -1682,9 +1700,15 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
         arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
+    if (arena->mapped_len > 0U && arena->mapped_len < arena->arena_size) {
+        return KIRA_ELR_ERR_BOUNDS;
+    }
 
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if ((seg->prot_flags & ~(KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) != 0U) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
         if ((seg->prot_flags & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
             (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
             return KIRA_ELR_ERR_WX;
@@ -2021,6 +2045,66 @@ int kira_elf_wx_selftest(void) {
         elr_phdr_anomaly_guard_i8(xstack_bad, 2U) < 48 ||
         elr_phdr_anomaly_guard_i8(NULL, 1U) != (int8_t)127) {
         return -24;
+    }
+
+    /* Negative/regression checks: phoff overflow/bounds */
+    uint8_t bad_ehdr_buf[128];
+    memcpy(bad_ehdr_buf, elf_img, sizeof(bad_ehdr_buf));
+    write_u64_le(bad_ehdr_buf + 32U, UINT64_MAX - 16ULL);
+    if (kira_elr_parse_ehdr(bad_ehdr_buf, sizeof(bad_ehdr_buf), &ehdr) != KIRA_ELR_ERR_OVERFLOW) {
+        return -33;
+    }
+    write_u64_le(bad_ehdr_buf + 32U, sizeof(bad_ehdr_buf));
+    if (kira_elr_parse_ehdr(bad_ehdr_buf, sizeof(bad_ehdr_buf), &ehdr) != KIRA_ELR_ERR_BOUNDS) {
+        return -33;
+    }
+
+    /* Negative/regression checks: p_offset + p_filesz overflow, p_vaddr + p_memsz overflow, overlap */
+    const kira_elr_phdr_t off_ovf_phdr = {
+        KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R, UINT64_MAX - 0x100ULL, 0x1000ULL, 0x1000ULL, 0x200ULL, 0x1000ULL, 0x1000ULL
+    };
+    const kira_elr_phdr_t overlap_phdrs[2] = {
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x1000ULL, 0x401000ULL, 0ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_W, 0x2800ULL, 0x401800ULL, 0ULL, 0x800ULL,  0x1000ULL, 0x1000ULL }
+    };
+    if (kira_elr_plan_segments(&off_ovf_phdr, 1U, 0ULL, &plan) != KIRA_ELR_ERR_OVERFLOW ||
+        kira_elr_plan_segments(&ovf_bad, 1U, 0ULL, &plan) != KIRA_ELR_ERR_OVERFLOW ||
+        kira_elr_plan_segments(overlap_phdrs, 2U, 0ULL, &plan) != KIRA_ELR_ERR_OVERLAP) {
+        return -34;
+    }
+
+    /* Negative/regression checks: exec PT_GNU_STACK in arena mapper & invalid e_type in auxv */
+    if (kira_elr_map_elf_arena(elf_img, sizeof(elf_img), xstack_bad, 2U,
+                               0ULL, false, &arena, NULL) != KIRA_ELR_ERR_EXEC_STACK) {
+        return -35;
+    }
+    kira_elr_ehdr_t bad_etype_ehdr;
+    memset(&bad_etype_ehdr, 0, sizeof(bad_etype_ehdr));
+    bad_etype_ehdr.e_type = KIRA_ELR_ET_NONE;
+    if (kira_elr_plan_segments(valid, 3U, 0ULL, &plan) != KIRA_ELR_OK ||
+        kira_elr_build_default_auxv(&bad_etype_ehdr, &plan, 0ULL, false,
+                                    auxv_def, 16U, &auxv_def_cnt) != KIRA_ELR_ERR_MALFORMED) {
+        return -35;
+    }
+
+    /* Negative/regression checks: forged prot_flags and mapped_len in protect_arena */
+    kira_elr_arena_t forged_arena;
+    memset(&forged_arena, 0, sizeof(forged_arena));
+    forged_arena.base = stack_buf;
+    forged_arena.arena_size = sizeof(stack_buf);
+    forged_arena.mapped_len = sizeof(stack_buf);
+    forged_arena.base_vaddr = plan.min_vaddr;
+    forged_arena.end_vaddr = plan.min_vaddr + (uint64_t)sizeof(stack_buf);
+    forged_arena.wx_enforced = true;
+
+    kira_elr_plan_t forged_plan = plan;
+    forged_plan.segments[0].prot_flags |= 0x80U;
+    if (kira_elr_protect_arena(&forged_arena, &forged_plan) != KIRA_ELR_ERR_MALFORMED) {
+        return -36;
+    }
+    forged_arena.mapped_len = sizeof(stack_buf) - 1U;
+    if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_BOUNDS) {
+        return -36;
     }
 
     return 0;

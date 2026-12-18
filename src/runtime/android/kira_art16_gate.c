@@ -807,8 +807,9 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
     }
 
     size_t pos = 0U;
-    for (uint32_t entry = 0U;
-         entry < KIRA_ART16_APK_MAX_ENTRIES && pos + KIRA_ZIP_LFH_SIZE <= len;
+    uint32_t entry = 0U;
+    for (; entry < KIRA_ART16_APK_MAX_ENTRIES &&
+           pos <= len && (len - pos) >= KIRA_ZIP_LFH_SIZE;
          ++entry) {
         uint32_t sig = art16_rd32le(apk + pos);
         if (sig != KIRA_ZIP_LFH_MAGIC) {
@@ -864,6 +865,7 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
         if (art16_suffix_eq(name, (size_t)name_len, ".so", 3U)) {
             rep.apk_so_count++;
             bool so_offset_ok =
+                ((gp_flags & 0x0001U) == 0U) &&
                 (comp_sz == uncomp_sz) &&
                 (kira_art16_verify_apk_so_offset((uint64_t)data_off,
                                                  (uint32_t)method,
@@ -952,6 +954,17 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
         pos = data_off + (size_t)comp_sz;
     }
 
+    if (entry == KIRA_ART16_APK_MAX_ENTRIES &&
+        pos <= len && (len - pos) >= KIRA_ZIP_LFH_SIZE &&
+        art16_rd32le(apk + pos) == KIRA_ZIP_LFH_MAGIC) {
+        rep.zip_offset_aligned = false;
+        rep.status = KIRA_ART16_ERR_BOUNDS;
+        if (out != NULL) {
+            *out = rep;
+        }
+        return KIRA_ART16_ERR_BOUNDS;
+    }
+
     rep.status = KIRA_ART16_OK;
     if (out != NULL) {
         *out = rep;
@@ -999,8 +1012,11 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
     size_t   pos             = 0U;
     bool     found_prof      = false;
     uint64_t total_uncomp    = 0ULL;
+    uint32_t entry           = 0U;
 
-    for (uint32_t entry = 0U; entry < KIRA_ART16_DM_MAX_ENTRIES && pos + KIRA_ZIP_LFH_SIZE <= len; ++entry) {
+    for (; entry < KIRA_ART16_DM_MAX_ENTRIES &&
+           pos <= len && (len - pos) >= KIRA_ZIP_LFH_SIZE;
+         ++entry) {
         uint32_t sig = art16_rd32le(dm + pos);
         if (sig != KIRA_ZIP_LFH_MAGIC) {
             break;
@@ -1042,6 +1058,9 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
 
         if (art16_suffix_eq(name, (size_t)name_len, "primary.prof", 12U) ||
             art16_suffix_eq(name, (size_t)name_len, "baseline.prof", 13U)) {
+            if ((gp_flags & 0x0001U) != 0U) {
+                return KIRA_ART16_ERR_DM_CORRUPT;
+            }
             if (method == KIRA_ZIP_METHOD_STORED) {
                 if (comp_sz != uncomp_sz || comp_sz < 8U) {
                     return KIRA_ART16_ERR_DM_CORRUPT;
@@ -1071,6 +1090,12 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
         }
 
         pos = data_off + (size_t)comp_sz;
+    }
+
+    if (entry == KIRA_ART16_DM_MAX_ENTRIES &&
+        pos <= len && (len - pos) >= KIRA_ZIP_LFH_SIZE &&
+        art16_rd32le(dm + pos) == KIRA_ZIP_LFH_MAGIC) {
+        return KIRA_ART16_ERR_DM_CORRUPT;
     }
 
     return found_prof ? KIRA_ART16_OK : KIRA_ART16_ERR_DM_CORRUPT;
@@ -1732,9 +1757,10 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
     if (wx_violated) {
         score += 64;
     }
-    if (ev->len > 0ULL &&
-        (ev->addr > UINT64_MAX - ev->len ||
-         ev->addr + ev->len > KIRA_ART16_MAX_USER_VA)) {
+    if (ev->addr > KIRA_ART16_MAX_USER_VA ||
+        (ev->len > 0ULL &&
+         (ev->addr > UINT64_MAX - ev->len ||
+          ev->addr + ev->len > KIRA_ART16_MAX_USER_VA))) {
         score += 48;
     }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
@@ -2122,6 +2148,42 @@ int kira_art16_layer3_selftest(void) {
     if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
         lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
         return -27;
+    }
+
+    /* 12. NULL/invalid-threshold fail-closed, ZIP path traversal, encrypted .dm, and zero-len VA checks */
+    if (kira_art16_verify_elf64(NULL, 64U, &rep) != KIRA_ART16_ERR_INVAL ||
+        kira_art16_verify_apk(NULL, 30U, &rep) != KIRA_ART16_ERR_INVAL ||
+        kira_art16_verify_dm_header(NULL, 30U, 0U) != KIRA_ART16_ERR_INVAL ||
+        kira_art16_verify_vdex_header(NULL, 12U, NULL) != KIRA_ART16_ERR_INVAL ||
+        kira_art16_verify_odex_header(NULL, 64U, NULL) != KIRA_ART16_ERR_INVAL ||
+        kira_art16_lsm_syscall_guard(NULL, NULL, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_INVAL ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score != 127 ||
+        kira_art16_lsm_syscall_guard(&lsm_ev, NULL, 0, &lsm_verdict) != KIRA_ART16_ERR_INVAL ||
+        lsm_verdict.allow) {
+        return -28;
+    }
+
+    {
+        uint8_t bad_zip[64];
+        memset(bad_zip, 0, sizeof(bad_zip));
+        size_t zoff = art16_write_zip_lfh(bad_zip, "../evil.so", 10U, 0U, NULL, 0U);
+        if (kira_art16_verify_apk(bad_zip, zoff, &rep) != KIRA_ART16_ERR_ZIP_OFFSET ||
+            kira_art16_verify_dm_header(bad_zip, zoff, 0U) != KIRA_ART16_ERR_DM_CORRUPT) {
+            return -29;
+        }
+        const uint8_t prof[8] = { 'p', 'r', 'o', 0, '0', '1', '5', 0 };
+        zoff = art16_write_zip_lfh(bad_zip, "primary.prof", 12U, 0U, prof, (uint32_t)sizeof(prof));
+        art16_wr16le(bad_zip + 6U, 0x0001U); /* encrypted flag */
+        if (kira_art16_verify_dm_header(bad_zip, zoff, 0U) != KIRA_ART16_ERR_DM_CORRUPT) {
+            return -30;
+        }
+    }
+
+    lsm_ev.addr = KIRA_ART16_MAX_USER_VA + (uint64_t)KIRA_ART16_PAGE_SIZE;
+    lsm_ev.len = 0ULL;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
+        return -31;
     }
 
     return 0;

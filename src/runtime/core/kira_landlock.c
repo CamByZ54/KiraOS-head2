@@ -840,18 +840,21 @@ kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
         return KIRA_LL_ALLOW;
     }
 
-    size_t rule_count = rs->path_rule_count;
-    if (rule_count > KIRA_LL_MAX_PATH_RULES) {
-        rule_count = KIRA_LL_MAX_PATH_RULES;
+    if (rs->path_rule_count > KIRA_LL_MAX_PATH_RULES) {
+        return KIRA_LL_DENY_INVALID;
     }
 
     /* Accumulate union of allowed_access across all matching ancestor rules
      * (Linux kernel Landlock LSM union semantics within a single ruleset). */
     uint64_t allowed = 0ULL;
-    for (size_t i = 0; i < rule_count; ++i) {
+    for (size_t i = 0; i < rs->path_rule_count; ++i) {
         const kira_ll_path_rule_t *rule = &rs->path_rules[i];
+        if (rule->path_len == 0U || rule->path_len >= KIRA_LL_MAX_PATH_LEN ||
+            rule->path[rule->path_len] != '\0') {
+            return KIRA_LL_DENY_INVALID;
+        }
         if (kira_ll_is_ancestor(rule->path, rule->path_len, norm, norm_len)) {
-            allowed |= rule->allowed_access;
+            allowed |= (rule->allowed_access & rs->handled_fs);
         }
     }
 
@@ -880,16 +883,11 @@ kira_ll_decision_t kira_ll_check_net(const kira_ll_ruleset_t *rs,
     if (effective_req == 0ULL) {
         return KIRA_LL_ALLOW;
     }
-    if (port == 0U) {
+    if (port == 0U || rs->net_rule_count > KIRA_LL_MAX_NET_RULES) {
         return KIRA_LL_DENY_INVALID;
     }
 
-    size_t rule_count = rs->net_rule_count;
-    if (rule_count > KIRA_LL_MAX_NET_RULES) {
-        rule_count = KIRA_LL_MAX_NET_RULES;
-    }
-
-    for (size_t i = 0; i < rule_count; ++i) {
+    for (size_t i = 0; i < rs->net_rule_count; ++i) {
         if (rs->net_rules[i].port == port) {
             return ((rs->net_rules[i].allowed_access & effective_req) == effective_req)
                        ? KIRA_LL_ALLOW
@@ -952,7 +950,8 @@ int kira_ll_domain_push_ruleset(kira_ll_domain_t *dom, const kira_ll_ruleset_t *
 kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
                                              const char *target_path,
                                              uint64_t req_rights) {
-    if (dom == NULL || target_path == NULL || req_rights == 0ULL) {
+    if (dom == NULL || target_path == NULL || req_rights == 0ULL ||
+        dom->layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
         return KIRA_LL_DENY_INVALID;
     }
 
@@ -965,12 +964,7 @@ kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
         return KIRA_LL_DENY_INVALID;
     }
 
-    size_t layer_count = dom->layer_count;
-    if (layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
-        layer_count = KIRA_LL_MAX_DOMAIN_LAYERS;
-    }
-
-    for (size_t i = 0; i < layer_count; ++i) {
+    for (size_t i = 0; i < dom->layer_count; ++i) {
         kira_ll_decision_t dec = kira_ll_check_path(&dom->layers[i], norm, req_rights);
         if (dec != KIRA_LL_ALLOW) {
             return dec;
@@ -990,15 +984,12 @@ kira_ll_decision_t kira_ll_domain_check_path(const kira_ll_domain_t *dom,
 kira_ll_decision_t kira_ll_domain_check_net(const kira_ll_domain_t *dom,
                                             uint16_t port,
                                             uint64_t req_rights) {
-    if (dom == NULL || req_rights == 0ULL) {
+    if (dom == NULL || req_rights == 0ULL ||
+        dom->layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
         return KIRA_LL_DENY_INVALID;
     }
-    size_t layer_count = dom->layer_count;
-    if (layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
-        layer_count = KIRA_LL_MAX_DOMAIN_LAYERS;
-    }
 
-    for (size_t i = 0; i < layer_count; ++i) {
+    for (size_t i = 0; i < dom->layer_count; ++i) {
         kira_ll_decision_t dec = kira_ll_check_net(&dom->layers[i], port, req_rights);
         if (dec != KIRA_LL_ALLOW) {
             return dec;
@@ -1379,7 +1370,7 @@ int kira_ll_compile_policy(const char *policy_text,
         return KIRA_LL_ERR_ARGS;
     }
 
-    kira_huge_buf_t arena;
+    kira_huge_buf_t arena = { 0 };
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena);
@@ -1601,9 +1592,10 @@ static int kira_ll_format_flags(uint64_t rights,
                                 size_t table_len,
                                 char *buf,
                                 size_t buf_cap) {
-    if (buf == NULL || buf_cap == 0U) {
+    if (buf == NULL || buf_cap == 0U || (table == NULL && table_len > 0U)) {
         return KIRA_LL_ERR_ARGS;
     }
+    buf[0] = '\0';
 
     size_t pos = 0U;
     bool first = true;
@@ -1613,7 +1605,8 @@ static int kira_ll_format_flags(uint64_t rights,
             const char *name = table[i].name;
             size_t name_len = strlen(name);
             size_t need = name_len + (first ? 0U : 1U);
-            if (pos + need >= buf_cap) {
+            if (need >= (buf_cap - pos)) {
+                buf[0] = '\0';
                 return KIRA_LL_ERR_BUFSIZE;
             }
             if (!first) {
@@ -1629,6 +1622,7 @@ static int kira_ll_format_flags(uint64_t rights,
         const char *none = "none";
         size_t none_len = 4U;
         if (none_len >= buf_cap) {
+            buf[0] = '\0';
             return KIRA_LL_ERR_BUFSIZE;
         }
         memcpy(buf, none, none_len + 1U);
@@ -1978,7 +1972,7 @@ int kira_ll_w29_selftest(void) {
     }
 
     /* 2. Verify KIRA_LL_RULE_FLAG_QUIET masking on v6/v7 vs preservation on v8/v9 inside 2 MiB HugePage arena */
-    kira_huge_buf_t arena;
+    kira_huge_buf_t arena = { 0 };
     if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena);
@@ -2442,7 +2436,7 @@ int kira_ll_score_domain_risk(const kira_ll_domain_t *dom,
  *   effects:    allocates and frees a 2 MiB MADV_HUGEPAGE arena.
  */
 int kira_ll_risk_selftest(void) {
-    kira_huge_buf_t arena;
+    kira_huge_buf_t arena = { 0 };
     if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena);
@@ -2501,7 +2495,7 @@ int kira_ll_risk_selftest(void) {
     }
 
     /* 4. Domain stacking reduces risk monotonically (via 2 MiB MADV_HUGEPAGE domain arena) */
-    kira_ll_domain_arena_t dom_arena;
+    kira_ll_domain_arena_t dom_arena = { 0 };
     if (kira_ll_domain_arena_init(&dom_arena) != KIRA_LL_OK ||
         !kira_ll_domain_arena_valid(&dom_arena) ||
         kira_ll_domain_arena_get(&dom_arena) == NULL) {
@@ -2549,7 +2543,8 @@ int kira_ll_risk_selftest(void) {
  * Contract: kira_ll_hugepage_init_selftest
  *   requires:   true.
  *   ensures:    returns KIRA_LL_OK iff 2 MiB MADV_HUGEPAGE ruleset init, ABI v1..v9
- *               validation, port/flag hardening, and INT8 risk scorer selftests pass.
+ *               validation, path normalization, policy parser, formatter,
+ *               fail-closed evaluation, and INT8 risk scorer selftests pass.
  *   terminates: always (fixed finite sequence).
  *   effects:    allocates and frees a 2 MiB MADV_HUGEPAGE arena.
  */
@@ -2558,7 +2553,7 @@ int kira_ll_hugepage_init_selftest(void) {
         return -1;
     }
 
-    kira_huge_buf_t arena;
+    kira_huge_buf_t arena = { 0 };
     if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena);
@@ -2591,6 +2586,89 @@ int kira_ll_hugepage_init_selftest(void) {
         kira_huge_free(&arena);
         return -8;
     }
+
+    /* Negative/regression checks: path normalization control bytes, traversal, empty/relative */
+    char norm_buf[KIRA_LL_MAX_PATH_LEN];
+    size_t norm_len = 0U;
+    if (kira_ll_normalize_path("", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("relative/path", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("/tmp/\x01", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("/tmp/\x7f", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("/tmp\\etc", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("/tmp/a%00b", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_INVALID_PATH ||
+        kira_ll_normalize_path("/tmp/../etc", norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_TRAVERSAL ||
+        kira_ll_normalize_path(NULL, norm_buf, sizeof(norm_buf), &norm_len) != KIRA_LL_ERR_ARGS ||
+        kira_ll_normalize_path("/", norm_buf, 1U, &norm_len) != KIRA_LL_ERR_ARGS) {
+        kira_huge_free(&arena);
+        return -10;
+    }
+
+    /* Negative/regression checks: fail-closed on corrupted rule/layer counts and path_len */
+    kira_ll_ruleset_t *bad_rs = &rs[1];
+    *bad_rs = *rs;
+    bad_rs->path_rule_count = KIRA_LL_MAX_PATH_RULES + 1U;
+    if (kira_ll_check_path(bad_rs, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -11;
+    }
+    *bad_rs = *rs;
+    bad_rs->path_rules[0].path_len = KIRA_LL_MAX_PATH_LEN;
+    if (kira_ll_check_path(bad_rs, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -12;
+    }
+    *bad_rs = *rs;
+    bad_rs->net_rule_count = KIRA_LL_MAX_NET_RULES + 1U;
+    if (kira_ll_check_net(bad_rs, 443U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -13;
+    }
+
+    /* Negative/regression checks: domain fail-closed on corrupted layer_count */
+    kira_ll_domain_arena_t dom_arena = { 0 };
+    if (kira_ll_domain_arena_init(&dom_arena) != KIRA_LL_OK ||
+        !kira_ll_domain_arena_valid(&dom_arena)) {
+        kira_ll_domain_arena_free(&dom_arena);
+        kira_huge_free(&arena);
+        return -14;
+    }
+    kira_ll_domain_t *dom = kira_ll_domain_arena_get(&dom_arena);
+    dom->layer_count = KIRA_LL_MAX_DOMAIN_LAYERS + 1U;
+    if (kira_ll_domain_check_path(dom, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_INVALID ||
+        kira_ll_domain_check_net(dom, 443U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_DENY_INVALID) {
+        kira_ll_domain_arena_free(&dom_arena);
+        kira_huge_free(&arena);
+        return -15;
+    }
+    kira_ll_domain_arena_free(&dom_arena);
+
+    /* Negative/regression checks: policy compiler & formatter bounds */
+    size_t err_line = 0U;
+    if (kira_ll_compile_policy(NULL, bad_rs, &err_line) != KIRA_LL_ERR_ARGS ||
+        kira_ll_compile_policy("abi 0\n", bad_rs, &err_line) != KIRA_LL_ERR_UNSUPPORTED_ABI ||
+        err_line != 1U ||
+        kira_ll_compile_policy("fs /usr ro\nabi 6\n", bad_rs, &err_line) != KIRA_LL_ERR_PARSE ||
+        err_line != 2U ||
+        kira_ll_compile_policy("fs /tmp/../etc ro\n", bad_rs, &err_line) != KIRA_LL_ERR_TRAVERSAL ||
+        err_line != 1U ||
+        kira_ll_compile_policy("net 65536 bind_tcp\n", bad_rs, &err_line) != KIRA_LL_ERR_PARSE ||
+        err_line != 1U ||
+        kira_ll_compile_policy("abi 5\nscope signal\n", bad_rs, &err_line) != KIRA_LL_ERR_UNSUPPORTED_ABI ||
+        err_line != 2U) {
+        kira_huge_free(&arena);
+        return -16;
+    }
+    char fmt_buf[4];
+    if (kira_ll_format_fs_rights(KIRA_LL_FS_RO, NULL, 4U) != KIRA_LL_ERR_ARGS ||
+        kira_ll_format_fs_rights(KIRA_LL_FS_RO, fmt_buf, 0U) != KIRA_LL_ERR_ARGS ||
+        kira_ll_format_fs_rights(KIRA_LL_FS_RO, fmt_buf, sizeof(fmt_buf)) != KIRA_LL_ERR_BUFSIZE ||
+        fmt_buf[0] != '\0' ||
+        kira_ll_format_net_rights(KIRA_LL_NET_BIND_TCP, fmt_buf, sizeof(fmt_buf)) != KIRA_LL_ERR_BUFSIZE ||
+        fmt_buf[0] != '\0') {
+        kira_huge_free(&arena);
+        return -17;
+    }
+
     kira_huge_free(&arena);
 
     if (kira_ll_risk_selftest() != KIRA_LL_OK) {
@@ -3143,7 +3221,7 @@ int kira_ll_audit_table_init(kira_ll_audit_table_t *tbl, size_t min_bytes) {
     memset(tbl, 0, sizeof(*tbl));
 
     size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
-    kira_huge_buf_t arena;
+    kira_huge_buf_t arena = { 0 };
     if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, req_bytes)) {
         kira_huge_free(&arena);
@@ -3271,7 +3349,7 @@ int kira_ll_enforcement_selftest(void) {
     }
 
     /* 3. Verify 2 MiB MADV_HUGEPAGE audit table with 6 MiB multi-hugepage arena */
-    kira_ll_audit_table_t tbl;
+    kira_ll_audit_table_t tbl = { 0 };
     if (kira_ll_audit_table_init(&tbl, (size_t)6U * 1024U * 1024U) != KIRA_LL_OK ||
         tbl.capacity == 0U ||
         tbl.arena_mapped_len < (size_t)6U * 1024U * 1024U) {
@@ -3312,7 +3390,33 @@ int kira_ll_enforcement_selftest(void) {
         return -6;
     }
 
-    /* Hardened invalid-op & strict ABI downgrade fail-closed checks */
+    /* Hardened invalid-op, NULL event, port-0, deny-burst & strict ABI downgrade fail-closed checks */
+    kira_ll_anomaly_verdict_t v_null;
+    if (kira_ll_eval_syscall_anomaly(NULL, 0U, &v_null) != KIRA_LL_ERR_ANOMALY ||
+        !v_null.block || v_null.score != 100 || v_null.level != KIRA_LL_RISK_CRITICAL ||
+        (v_null.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    kira_ll_syscall_event_t ev_port0;
+    memset(&ev_port0, 0, sizeof(ev_port0));
+    ev_port0.op = KIRA_LL_OP_NET_BIND;
+    ev_port0.decision = KIRA_LL_ALLOW;
+    ev_port0.port = 0U;
+    ev_port0.req_rights = KIRA_LL_NET_BIND_TCP;
+    ev_port0.abi_version = (int32_t)KIRA_LL_ABI_V6;
+    kira_ll_anomaly_verdict_t v_port0;
+    if (kira_ll_eval_syscall_anomaly(&ev_port0, 0U, &v_port0) != KIRA_LL_ERR_ANOMALY ||
+        !v_port0.block || (v_port0.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    kira_ll_anomaly_verdict_t v_burst;
+    if (kira_ll_eval_syscall_anomaly(&ev_ok, 8U, &v_burst) != KIRA_LL_ERR_ANOMALY ||
+        !v_burst.block || (v_burst.flags & KIRA_LL_ANOM_FLAG_DENY_BURST) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
     kira_ll_syscall_event_t ev_inv;
     memset(&ev_inv, 0, sizeof(ev_inv));
     ev_inv.op = (kira_ll_syscall_op_t)99;
@@ -3338,6 +3442,18 @@ int kira_ll_enforcement_selftest(void) {
         kira_ll_audit_table_free(&tbl);
         return -6;
     }
+
+    /* Audit table fail-closed bounds checks */
+    size_t saved_cap = tbl.capacity;
+    tbl.capacity = (tbl.arena_mapped_len / sizeof(kira_ll_audit_entry_t)) + 1U;
+    if (kira_ll_audit_table_record(&tbl, &ev_ok, NULL) != KIRA_LL_ERR_ARGS ||
+        kira_ll_audit_table_record(&tbl, NULL, NULL) != KIRA_LL_ERR_ARGS ||
+        kira_ll_audit_table_record(NULL, &ev_ok, NULL) != KIRA_LL_ERR_ARGS) {
+        tbl.capacity = saved_cap;
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    tbl.capacity = saved_cap;
     kira_ll_audit_table_free(&tbl);
 
     /* 4. Verify fail-closed enforcement on NULL ruleset and in forked child if ABI >= 1 */
@@ -3349,7 +3465,7 @@ int kira_ll_enforcement_selftest(void) {
     if (kernel_abi >= 1) {
         pid_t pid = fork();
         if (pid == 0) {
-            kira_huge_buf_t rs_arena;
+            kira_huge_buf_t rs_arena = { 0 };
             if (!kira_huge_alloc(KIRA_HUGEPAGE_SIZE, true, &rs_arena) ||
                 !kira_huge_truss_buf_valid(&rs_arena, KIRA_HUGEPAGE_SIZE)) {
                 kira_huge_free(&rs_arena);

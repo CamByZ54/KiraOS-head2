@@ -1423,10 +1423,16 @@ static kira_aks_status_t aks_view_register_key_ns(aks_store_view_t *view,
                                                   const kira_aks_auth_attrs_t *attrs,
                                                   uint64_t now_sec,
                                                   kira_aks_key_entry_t *out_entry) {
+    if (out_entry != NULL) {
+        kira_aks_zeroize(out_entry, sizeof(*out_entry));
+    }
     if (view == NULL || view->keys == NULL || view->key_count == NULL ||
         view->next_handle == NULL || view->root_attest_key == NULL ||
         !aks_valid_domain(domain) || !aks_valid_alias(alias) || !aks_valid_attrs(attrs)) {
         return KIRA_AKS_ERR_INVAL;
+    }
+    if (view->key_capacity == 0U || *view->key_count >= view->key_capacity) {
+        return KIRA_AKS_ERR_FULL;
     }
     if (aks_find_slot_ns(view->keys, view->key_capacity, domain, uid, namespace_id, alias) >= 0) {
         return KIRA_AKS_ERR_EXISTS;
@@ -1493,6 +1499,9 @@ static kira_aks_status_t aks_view_get_key_ns(const aks_store_view_t *view,
                                              int64_t namespace_id,
                                              const char *alias,
                                              kira_aks_key_entry_t *out_entry) {
+    if (out_entry != NULL) {
+        kira_aks_zeroize(out_entry, sizeof(*out_entry));
+    }
     if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
         !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_entry == NULL) {
         return KIRA_AKS_ERR_INVAL;
@@ -1965,6 +1974,9 @@ static kira_aks_status_t aks_view_export_key_blob(const aks_store_view_t *view,
                                                   int64_t namespace_id,
                                                   const char *alias,
                                                   kira_aks_sealed_blob_t *out_blob) {
+    if (out_blob != NULL) {
+        kira_aks_zeroize(out_blob, sizeof(*out_blob));
+    }
     if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
         !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_blob == NULL) {
         return KIRA_AKS_ERR_INVAL;
@@ -2058,7 +2070,13 @@ static kira_aks_status_t aks_view_generate_attestation_ns(const aks_store_view_t
                                                           size_t challenge_len,
                                                           uint64_t now_sec,
                                                           kira_aks_attestation_t *out_attest) {
+    if (out_attest != NULL) {
+        kira_aks_zeroize(out_attest, sizeof(*out_attest));
+    }
     if (view == NULL || view->keys == NULL || view->root_attest_key == NULL ||
+        view->verified_boot_state == NULL || view->boot_device_locked == NULL ||
+        view->os_version == NULL || view->os_patchlevel == NULL ||
+        view->boot_generation == NULL ||
         !aks_valid_domain(domain) || !aks_valid_alias(alias) || out_attest == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
@@ -2208,11 +2226,14 @@ static kira_aks_status_t aks_build_cert_chain_with_key(
     const uint8_t root_attest_key[KIRA_AKS_DIGEST_LEN],
     const kira_aks_attestation_t *attest,
     kira_aks_cert_chain_t *out_chain) {
+    if (out_chain != NULL) {
+        kira_aks_zeroize(out_chain, sizeof(*out_chain));
+    }
     if (root_attest_key == NULL || attest == NULL || out_chain == NULL ||
-        attest->key_handle == 0U || !aks_valid_domain(attest->domain)) {
+        attest->key_handle == 0U || !aks_valid_domain(attest->domain) ||
+        !aks_valid_boot_state(attest->verified_boot_state)) {
         return KIRA_AKS_ERR_INVAL;
     }
-    memset(out_chain, 0, sizeof(*out_chain));
     out_chain->magic = KIRA_AKS_CERT_BLOB_MAGIC;
     out_chain->uid = attest->uid;
     out_chain->domain = attest->domain;
@@ -2223,6 +2244,12 @@ static kira_aks_status_t aks_build_cert_chain_with_key(
 
     for (uint32_t tier = 0U; tier < 3U; ++tier) {
         aks_encode_der_cert_tier(root_attest_key, attest, tier, &out_chain->certs[tier]);
+        if (out_chain->certs[tier].der_len == 0U ||
+            !aks_validate_der_bounds(out_chain->certs[tier].der_bytes,
+                                     out_chain->certs[tier].der_len)) {
+            kira_aks_zeroize(out_chain, sizeof(*out_chain));
+            return KIRA_AKS_ERR_ATTEST_FAIL;
+        }
     }
     aks_compute_cert_chain_digest(root_attest_key, out_chain, out_chain->chain_digest);
     return KIRA_AKS_OK;
@@ -2820,7 +2847,10 @@ kira_aks_status_t kira_aks_vault_init_with_seed(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_FULL;
     }
     if (!kira_huge_truss_buf_valid(&vault->arena, arena_bytes)) {
-        kira_aks_zeroize(vault->arena.ptr, arena_bytes);
+        if (vault->arena.ptr != NULL && vault->arena.mapped_len > 0U &&
+            kira_huge_truss_range_valid(vault->arena.ptr, vault->arena.mapped_len)) {
+            kira_aks_zeroize(vault->arena.ptr, vault->arena.mapped_len);
+        }
         kira_huge_free(&vault->arena);
         return KIRA_AKS_ERR_INVAL;
     }
@@ -3252,9 +3282,17 @@ kira_aks_status_t kira_aks_vault_generate_attestation(kira_aks_vault_t *vault,
                               KIRA_AKS_DOMAIN_APP, uid, 0,
                               out_attest->key_handle, true, KIRA_AKS_DENY_NONE);
     } else {
+        kira_aks_deny_reason_t deny = KIRA_AKS_DENY_INVALID_ARGS;
+        if (st == KIRA_AKS_ERR_NOT_FOUND) {
+            deny = KIRA_AKS_DENY_KEY_NOT_FOUND;
+        } else if (st == KIRA_AKS_ERR_ATTEST_FAIL) {
+            deny = KIRA_AKS_DENY_BLOB_TAMPERED;
+        } else if (st == KIRA_AKS_ERR_DENIED) {
+            deny = KIRA_AKS_DENY_KEY_REVOKED;
+        }
         aks_view_record_audit(&view, now_sec, KIRA_AKS_AUDIT_ATTEST,
                               KIRA_AKS_DOMAIN_APP, uid, 0,
-                              0U, false, KIRA_AKS_DENY_INVALID_ARGS);
+                              0U, false, deny);
     }
     return st;
 }
@@ -3342,6 +3380,9 @@ size_t kira_aks_vault_get_audit_count(const kira_aks_vault_t *vault) {
 kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
                                                   size_t index,
                                                   kira_aks_audit_entry_t *out_entry) {
+    if (out_entry != NULL) {
+        memset(out_entry, 0, sizeof(*out_entry));
+    }
     if (vault == NULL || vault->audit_log == NULL ||
         vault->audit_capacity == 0U || out_entry == NULL) {
         return KIRA_AKS_ERR_INVAL;
@@ -3531,7 +3572,12 @@ int8_t kira_aks_vault_score_anomaly_i8(const kira_aks_vault_t *vault,
                                        uint32_t purpose,
                                        uint64_t now_sec,
                                        uint64_t last_user_auth_sec) {
-    if (vault == NULL || vault->arena.ptr == NULL || vault->keys == NULL) {
+    if (vault == NULL || vault->arena.ptr == NULL || vault->keys == NULL ||
+        vault->arena_bytes < KIRA_HUGEPAGE_SIZE ||
+        !kira_huge_truss_buf_valid(&vault->arena, vault->arena_bytes) ||
+        (const uint8_t *)vault->keys != (const uint8_t *)vault->arena.ptr ||
+        vault->key_capacity == 0U ||
+        vault->key_capacity > (vault->arena_bytes / sizeof(kira_aks_key_entry_t))) {
         return (int8_t)127;
     }
     aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
@@ -3933,6 +3979,130 @@ bool kira_aks_selftest(void) {
                 return false;
             }
         }
+    }
+
+    /* 5. Negative/regression checks: NULL, overflow, bounds, lifetime, auth, lock, zeroization */
+    {
+        uint8_t det_seed[KIRA_AKS_DIGEST_LEN];
+        memset(det_seed, 0x42, sizeof(det_seed));
+        kira_aks_vault_t neg_vault;
+        memset(&neg_vault, 0, sizeof(neg_vault));
+
+        if (kira_aks_store_init_with_seed(NULL, det_seed) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_init_with_seed(NULL, 16U, 16U, det_seed) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_init_with_seed(&neg_vault, SIZE_MAX, 16U, det_seed) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_init_with_seed(&neg_vault, 16U, SIZE_MAX, det_seed) != KIRA_AKS_ERR_INVAL) {
+            return false;
+        }
+
+        if (kira_aks_vault_init_with_seed(&neg_vault, 64U, 16U, det_seed) != KIRA_AKS_OK) {
+            return false;
+        }
+
+        kira_aks_auth_attrs_t bad_attrs = attrs;
+        bad_attrs.active_not_before_sec = 500U;
+        bad_attrs.origination_expire_sec = 400U;
+        if (kira_aks_vault_register_key(&neg_vault, 30001U, "bad_win", &bad_attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "bad\x01k", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        kira_aks_auth_attrs_t gated_attrs = {
+            .purpose_mask = KIRA_AKS_PURPOSE_SIGN,
+            .security_level = KIRA_AKS_SEC_TRUSTED_ENVIRONMENT,
+            .algorithm = KIRA_AKS_ALG_EC,
+            .key_size_bits = 256U,
+            .auth_required = true,
+            .unlocked_device_required = true,
+            .rollback_resistant = true,
+            .auth_timeout_sec = 30U,
+            .max_uses_per_boot = 1U,
+            .active_not_before_sec = 200U,
+            .origination_expire_sec = 300U
+        };
+        if (kira_aks_vault_register_key(&neg_vault, 30001U, "gated_key", &gated_attrs, 100U, NULL) != KIRA_AKS_OK) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        kira_aks_decision_t ndec;
+        /* Multi-bit purpose rejected */
+        if (kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN | KIRA_AKS_PURPOSE_VERIFY,
+                                        250U, 245U, &ndec) != KIRA_AKS_ERR_INVAL) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        /* Device locked rejected */
+        kira_aks_vault_set_device_locked(&neg_vault, true);
+        if (kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 250U, 245U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_DEVICE_LOCKED) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        kira_aks_vault_set_device_locked(&neg_vault, false);
+
+        /* Active window & expiration checks */
+        if (kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 150U, 145U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_NOT_YET_ACTIVE ||
+            kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 301U, 295U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_EXPIRED) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        /* Auth required & auth timeout checks */
+        if (kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 250U, 0U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_AUTH_REQUIRED ||
+            kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 250U, 200U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_AUTH_EXPIRED) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        /* Valid use consumes per-boot quota; second use denied; revocation is terminal */
+        if (kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 250U, 240U, &ndec) != KIRA_AKS_OK ||
+            !ndec.allowed || ndec.remaining_uses != 0U ||
+            kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 251U, 245U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_MAX_USES_EXCEEDED) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        if (kira_aks_vault_revoke_key(&neg_vault, 30001U, "gated_key") != KIRA_AKS_OK ||
+            kira_aks_vault_resume_key(&neg_vault, 30001U, "gated_key") != KIRA_AKS_ERR_BAD_STATE ||
+            kira_aks_vault_authorize_op(&neg_vault, 30001U, "gated_key",
+                                        KIRA_AKS_PURPOSE_SIGN, 252U, 245U, &ndec) != KIRA_AKS_ERR_DENIED ||
+            ndec.reason != KIRA_AKS_DENY_KEY_REVOKED) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        /* Zeroization-on-error check for out_entry & out_blob */
+        kira_aks_key_entry_t stale_entry;
+        memset(&stale_entry, 0xCC, sizeof(stale_entry));
+        if (kira_aks_vault_get_key(&neg_vault, 30001U, "missing_key", &stale_entry) != KIRA_AKS_ERR_NOT_FOUND ||
+            stale_entry.key_handle != 0U || stale_entry.in_use) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        kira_aks_sealed_blob_t stale_blob;
+        memset(&stale_blob, 0xCC, sizeof(stale_blob));
+        if (kira_aks_vault_export_key_blob(&neg_vault, 30001U, "gated_key", &stale_blob) != KIRA_AKS_ERR_DENIED ||
+            stale_blob.magic != 0U || stale_blob.sealed_key_len != 0U) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+
+        kira_aks_vault_destroy(&neg_vault);
     }
 
     return true;

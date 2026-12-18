@@ -50,7 +50,7 @@ _Static_assert(sizeof(kira_portal_secctx_req_t) <= 512U,
  * crossing mount boundaries (RESOLVE_NO_XDEV / st_dev invariance), or
  * allowing path traversal or DOS/NT lexical hazards. Rejects NULL, empty,
  * absolute paths, ".." components, directories (returns -EISDIR), and
- * non-regular files.
+ * other non-regular files (returns -EACCES).
  *
  * requires:   (dirfd >= 0 || dirfd == AT_FDCWD) and rel_path != NULL.
  * ensures:    returns non-negative FD (O_CLOEXEC, non-symlink regular file,
@@ -63,9 +63,9 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode);
 /*
  * Validate a relative path against POSIX traversal and DOS/NT lexical hazards.
  * Rejects NULL, empty, leading '/', control characters, '.'/'..' segments,
- * ':', trailing '.' or ' ' on any segment, and MS-DOS reserved device names
- * (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with optional
- * extension).
+ * ':' or '\\', trailing '.' or ' ' on any segment, and MS-DOS reserved device
+ * names (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9, case-insensitive with
+ * optional extension).
  *
  * requires:   rel_path may be NULL or a NUL-terminated string.
  * ensures:    returns 0 iff rel_path is safe and free of DOS/NT lexical hazards;
@@ -319,7 +319,7 @@ void kira_l3_fs_journal_destroy(kira_l3_fs_journal_t *j);
 /*
  * requires:   j != NULL && j initialized && j->usn_arena.ptr != NULL.
  * ensures:    appends 64-byte CRC32C-chained USN proof event into usn_arena ring;
- *             returns 0 or -EINVAL.
+ *             returns 0 or -EINVAL/-EOVERFLOW.
  * terminates: always (O(1)).
  * effects:    mutates j->usn_arena, j->usn_head, and j->next_lsn.
  */

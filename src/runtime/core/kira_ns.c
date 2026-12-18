@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 
 #include "kira_ns.h"
 #include "kira_hugepage.h"
@@ -263,6 +265,9 @@ int kira_ns_parse_target_inode(const char *target,
         while (*p != '\0' && *p != ':') {
             p++;
         }
+        if (p == target) {
+            return -1;
+        }
     }
 
     if (p[0] != ':' || p[1] != '[') {
@@ -334,9 +339,9 @@ int kira_ns_inspect_dir(const char *ns_dir, int32_t pid, kira_ns_snapshot_t *out
             }
         }
 
-        /* Fallback to stat() inode if entry exists as a regular/pseudo file */
+        /* Fallback to lstat() inode if entry exists as a non-symlink regular/pseudo file */
         struct stat st;
-        if (stat(full_path, &st) == 0 && st.st_ino != 0) {
+        if (lstat(full_path, &st) == 0 && !S_ISLNK(st.st_mode) && st.st_ino != 0) {
             entry->present = true;
             entry->inode = (uint64_t)st.st_ino;
             snprintf(entry->target, sizeof(entry->target), "%s:[%llu]",
@@ -441,7 +446,8 @@ static int read_int64_file(const char *path, int64_t *out_val) {
  */
 int kira_ns_check_userns_from(const char *proc_sys_root,
                               kira_ns_userns_status_t *out) {
-    if (proc_sys_root == NULL || proc_sys_root[0] == '\0' || out == NULL) {
+    if (proc_sys_root == NULL || proc_sys_root[0] == '\0' || out == NULL ||
+        has_control_chars(proc_sys_root) || has_dotdot_segment(proc_sys_root)) {
         return -1;
     }
 
@@ -452,7 +458,8 @@ int kira_ns_check_userns_from(const char *proc_sys_root,
 
     int n = snprintf(path, sizeof(path), "%s/kernel/unprivileged_userns_clone",
                      proc_sys_root);
-    if (n > 0 && (size_t)n < sizeof(path) && read_int64_file(path, &val) == 0) {
+    if (n > 0 && (size_t)n < sizeof(path) && read_int64_file(path, &val) == 0 &&
+        val >= INT32_MIN && val <= INT32_MAX) {
         out->has_unpriv_clone_sysctl = true;
         out->unpriv_clone_val = (int32_t)val;
     }
@@ -467,7 +474,8 @@ int kira_ns_check_userns_from(const char *proc_sys_root,
     n = snprintf(path, sizeof(path),
                  "%s/kernel/apparmor_restrict_unprivileged_userns",
                  proc_sys_root);
-    if (n > 0 && (size_t)n < sizeof(path) && read_int64_file(path, &val) == 0) {
+    if (n > 0 && (size_t)n < sizeof(path) && read_int64_file(path, &val) == 0 &&
+        val >= INT32_MIN && val <= INT32_MAX) {
         out->has_apparmor_restrict = true;
         out->apparmor_restrict_val = (int32_t)val;
     }
@@ -828,10 +836,13 @@ static int resolve_canonical_path(const char *input_path,
                 if (S_ISLNK(st.st_mode)) {
                     char target[KIRA_NS_PATH_MAX];
                     ssize_t tlen = readlink(cur, target, sizeof(target) - 1U);
-                    if (tlen < 0) {
+                    if (tlen < 0 || (size_t)tlen >= sizeof(target) - 1U) {
                         return -1;
                     }
                     target[tlen] = '\0';
+                    if (has_control_chars(target)) {
+                        return -1;
+                    }
 
                     char next_path[KIRA_NS_PATH_MAX];
                     int written = 0;
@@ -1066,7 +1077,10 @@ int kira_ns_open_confined_nofollow(const kira_ns_jail_t *jail,
     }
 
     size_t root_len = strlen(jail->root_dir);
-    if (strncmp(canon_target, jail->root_dir, root_len) != 0) {
+    if (root_len == 0U ||
+        strncmp(canon_target, jail->root_dir, root_len) != 0 ||
+        (strcmp(jail->root_dir, "/") != 0 &&
+         canon_target[root_len] != '\0' && canon_target[root_len] != '/')) {
         return -EXDEV;
     }
 
@@ -1151,7 +1165,8 @@ int kira_ns_jail_create(const char *base_dir,
         !kira_ns_validate_app_id(app_id) || out_jail == NULL) {
         return -1;
     }
-    if (strcmp(base_dir, "/") == 0 || has_control_chars(base_dir)) {
+    if (strcmp(base_dir, "/") == 0 || has_control_chars(base_dir) ||
+        has_dotdot_segment(base_dir)) {
         return -1;
     }
 
@@ -1577,6 +1592,12 @@ pid_t kira_ns_clone_into_cgroup(int cg_fd, uint64_t extra_flags, int *out_pidfd)
 
     /* clone3 carries exit_signal separately; reject low CSIGNAL bits in flags */
     if ((extra_flags & 0xffULL) != 0ULL) {
+        return (pid_t)(-EINVAL);
+    }
+    if (cg_fd == -1 && (extra_flags & (uint64_t)CLONE_INTO_CGROUP) != 0ULL) {
+        return (pid_t)(-EINVAL);
+    }
+    if (out_pidfd == NULL && (extra_flags & (uint64_t)CLONE_PIDFD) != 0ULL) {
         return (pid_t)(-EINVAL);
     }
 
@@ -2034,6 +2055,13 @@ int kira_ns_mountark_attach(int media_root_fd,
     if (media_root_fd < 0 || src_tree_fd < 0) {
         return -EINVAL;
     }
+    uint32_t valid_flags = KIRA_MOUNTARK_FLAG_NOSUID |
+                           KIRA_MOUNTARK_FLAG_NODEV |
+                           KIRA_MOUNTARK_FLAG_NOEXEC |
+                           KIRA_MOUNTARK_FLAG_RDONLY;
+    if ((locked_flags & ~valid_flags) != 0U) {
+        return -EINVAL;
+    }
     int vrc = kira_ns_mountark_validate_slot_name(slot_name);
     if (vrc != 0) {
         return vrc;
@@ -2298,6 +2326,7 @@ static int write_proc_file_nofollow(int dirfd,
         close(fd);
         return S_ISDIR(st.st_mode) ? -EISDIR : -EINVAL;
     }
+    errno = 0;
     int wrc = write_all_fd(fd, data, len);
     int w_errno = errno;
     close(fd);
@@ -2886,7 +2915,10 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
 
     if (sscanf(line, "%d %d %u:%u %*s %511s %255s %n",
                &mid, &pid, &maj, &min, mnt_pt, mnt_opts, &consumed) < 6 ||
-        consumed <= 0) {
+        consumed <= 0 || mid < 0 || pid < 0 ||
+        (size_t)consumed > strlen(line) ||
+        strlen(mnt_pt) >= sizeof(mnt_pt) - 1U ||
+        strlen(mnt_opts) >= sizeof(mnt_opts) - 1U) {
         return -1;
     }
 
@@ -3744,6 +3776,60 @@ int kira_ns_hardening_selftest(void) {
         kira_ns_mount_table_free(&priv_mounts);
         return -1;
     }
+
+    /* 8. Additional negative/regression checks */
+    if (kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 0,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 101,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+
+    uint64_t test_ino = 0ULL;
+    kira_ns_userns_status_t ust;
+    kira_ns_jail_t bad_jail;
+    if (kira_ns_parse_target_inode(":[123]", NULL, &test_ino) != -1 ||
+        kira_ns_check_userns_from("/proc/../sys", &ust) != -1 ||
+        kira_ns_jail_create("/tmp/../etc", "app1", 0U, &bad_jail) != -1 ||
+        kira_ns_clone_into_cgroup(-1, (uint64_t)CLONE_INTO_CGROUP, NULL) != (pid_t)(-EINVAL) ||
+        kira_ns_clone_into_cgroup(-1, (uint64_t)CLONE_PIDFD, NULL) != (pid_t)(-EINVAL) ||
+        kira_ns_mountark_attach(0, "usb0", 1U << 30, 0) != -EINVAL) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+
+    char bad_mi_path[128];
+    int bmn = snprintf(bad_mi_path, sizeof(bad_mi_path),
+                       "/tmp/kira_ns_bad_mountinfo_%ld", (long)getpid());
+    if (bmn < 0 || (size_t)bmn >= sizeof(bad_mi_path)) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    int bmfd = open(bad_mi_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (bmfd < 0) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    char over_line[640];
+    memset(over_line, 'a', 520U);
+    over_line[520] = '\0';
+    char bad_mi_buf[768];
+    int bmlen = snprintf(bad_mi_buf, sizeof(bad_mi_buf),
+                         "-1 1 0:1 / / rw - tmpfs tmpfs rw\n"
+                         "1 0 0:1 / /%s rw - tmpfs tmpfs rw\n",
+                         over_line);
+    bool mi_ok = (bmlen > 0 && (size_t)bmlen < sizeof(bad_mi_buf) &&
+                  write_all_fd(bmfd, bad_mi_buf, (size_t)bmlen) == 0);
+    close(bmfd);
+    if (!mi_ok ||
+        kira_ns_mount_table_parse(&priv_mounts, bad_mi_path) != 0 ||
+        priv_mounts.count != 0U) {
+        unlink(bad_mi_path);
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    unlink(bad_mi_path);
 
     kira_ns_mount_table_free(&priv_mounts);
 

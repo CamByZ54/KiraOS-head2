@@ -255,7 +255,7 @@ typedef struct {
 
 /*
  * Contract: Category bitset helpers (mls_init, cat_set, cat_set_range, cat_clear, cat_has, cat_count)
- *   requires:   lvl != NULL; cat < KIRA_SELINUX_MAX_CATS (start <= end < KIRA_SELINUX_MAX_CATS).
+ *   requires:   lvl != NULL; cat <= KIRA_SELINUX_MAX_CAT (start <= end <= KIRA_SELINUX_MAX_CAT).
  *   ensures:    initializes, mutates, or queries MLS sensitivity and 1024-bit category bitset.
  *   terminates: O(KIRA_SELINUX_CAT_WORDS).
  *   effects:    mutators write *lvl; queries are pure.
@@ -273,7 +273,7 @@ size_t kira_selinux_cat_count(const kira_selinux_mls_level_t *lvl);
  * Contract: kira_selinux_parse_mls_level / parse_ctx / format_mls_level / format_ctx
  *   requires:   non-NULL input and output pointers; buf_size > 0 for formatters.
  *   ensures:    parses or canonically formats SELinux security contexts and MLS levels without overflow.
- *   terminates: O(strlen(str)) / O(KIRA_SELINUX_MAX_CATS).
+ *   terminates: O(strlen(str)) / O(KIRA_SELINUX_MAX_CAT).
  *   effects:    writes *out or buf[0..buf_size-1].
  */
 int kira_selinux_parse_mls_level(const char *str, kira_selinux_mls_level_t *out);

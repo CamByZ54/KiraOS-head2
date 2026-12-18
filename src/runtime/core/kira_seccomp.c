@@ -1125,7 +1125,7 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
             emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                       (uint32_t)r->syscall_nr, 0U, (uint8_t)(pred_total + 2U));
 
-            for (size_t c = 0U; c < r->cmp_count; ++c) {
+            for (size_t c = 0U; c < r->cmp_count && em.err == KIRA_SECCOMP_OK; ++c) {
                 const kira_seccomp_arg_cmp_t *cmp = &r->cmps[c];
                 const uint32_t lo_off = arg_lo_offset(cmp->arg_index);
                 const uint32_t hi_off = arg_hi_offset(cmp->arg_index);
@@ -1262,6 +1262,11 @@ int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
 
     uint8_t *base = (uint8_t *)arena->buf.ptr;
     size_t total_len = (arena->buf.mapped_len > 0U) ? arena->buf.mapped_len : alloc_bytes;
+    if (total_len <= policy_aligned + sizeof(struct sock_filter)) {
+        kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
     arena->policy = (kira_seccomp_policy_t *)(void *)base;
     arena->insns = (struct sock_filter *)(void *)(base + policy_aligned);
     arena->insn_cap = (total_len - policy_aligned) / sizeof(struct sock_filter);
@@ -1860,7 +1865,7 @@ int kira_seccomp_disasm(const struct sock_filter *insns,
         if (n < 0 || (size_t)n >= sizeof(line)) {
             return KIRA_SECCOMP_ERR_BUFSIZE;
         }
-        if (pos + (size_t)n >= out_cap) {
+        if ((size_t)n >= out_cap - pos) {
             return KIRA_SECCOMP_ERR_BUFSIZE;
         }
         memcpy(out_buf + pos, line, (size_t)n);
@@ -2414,7 +2419,9 @@ int8_t kira_seccomp_syscall_anomaly_score_i8(const struct seccomp_data *data) {
         score += 50;
     }
 
-    const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
+    const int32_t nr = (data->nr >= 0)
+                           ? (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT)
+                           : data->nr;
     switch (nr) {
         case 246: /* kexec_load */
         case 320: /* kexec_file_load */
@@ -2591,7 +2598,9 @@ int8_t kira_seccomp_anomaly_guard_step(kira_seccomp_anomaly_guard_t *guard,
 
     const int32_t base_score = (int32_t)kira_seccomp_syscall_anomaly_score_i8(data);
     int32_t score = base_score;
-    const int32_t nr = (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT);
+    const int32_t nr = (data->nr >= 0)
+                           ? (int32_t)((uint32_t)data->nr & ~(uint32_t)__X32_SYSCALL_BIT)
+                           : data->nr;
     const uint16_t cur_phase = classify_syscall_phase(nr, data);
     const uint16_t prev_phases = guard->phases;
 
@@ -2762,11 +2771,13 @@ int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
     if (audit == NULL || audit->records == NULL || audit->cap == 0U || out_rec == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
-    if (index >= audit->count) {
+    if (audit->count > audit->cap || index >= audit->count) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
-    size_t start = (audit->count < audit->cap) ? 0U : audit->head;
-    size_t slot = (start + index) % audit->cap;
+    const size_t start = (audit->count < audit->cap) ? 0U : (audit->head % audit->cap);
+    const size_t slot = (index < audit->cap - start)
+                            ? (start + index)
+                            : (index - (audit->cap - start));
     *out_rec = audit->records[slot];
     return KIRA_SECCOMP_OK;
 }
@@ -3018,11 +3029,60 @@ int kira_seccomp_selftest(void) {
     kira_seccomp_audit_record_t rec;
     if (rc != KIRA_SECCOMP_OK ||
         kira_seccomp_audit_arena_get(&audit, 0U, &rec) != KIRA_SECCOMP_OK ||
-        rec.nr != 272 || rec.anomaly_score < 40) {
+        rec.nr != 272 || rec.anomaly_score < 40 ||
+        kira_seccomp_audit_arena_get(&audit, 1U, &rec) != KIRA_SECCOMP_ERR_ARGS) {
         kira_seccomp_audit_arena_free(&audit);
         return KIRA_SECCOMP_ERR_EVAL;
     }
     kira_seccomp_audit_arena_free(&audit);
+
+    /* Negative & regression checks: NULL/invalid args, fail-closed verifier, madvise BPF, disasm */
+    if (kira_seccomp_policy_init(NULL, 0U, KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_ERR_ARGS) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (kira_seccomp_eval(NULL, 1U, &sd, &ret, NULL) != KIRA_SECCOMP_ERR_ARGS ||
+        kira_seccomp_anomaly_guard_step(NULL, &sd) != 127 ||
+        kira_seccomp_anomaly_guard_step(&guard, NULL) != 127) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd = (struct seccomp_data){ .arch = (uint32_t)AUDIT_ARCH_X86_64, .nr = -1 };
+    if (kira_seccomp_syscall_anomaly_score_i8(&sd) < 50) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    struct sock_filter madv_insns[16];
+    size_t madv_count = 0U;
+    if (kira_seccomp_build_madvise_bpf(madv_insns, 16U, &madv_count) != KIRA_SECCOMP_OK ||
+        madv_count != 16U) {
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+    sd = (struct seccomp_data){ .arch = (uint32_t)AUDIT_ARCH_X86_64, .nr = __NR_madvise };
+    sd.args[2] = 100ULL; /* MADV_HWPOISON -> must fail closed */
+    if (kira_seccomp_eval(madv_insns, madv_count, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_KILL_PROCESS) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    sd.args[2] = 102ULL; /* MADV_GUARD_INSTALL -> allowed */
+    if (kira_seccomp_eval(madv_insns, madv_count, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
+        ret != SECCOMP_RET_ALLOW) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+
+    /* Verifier must reject x86_64 filter lacking x32 ABI check before ALLOW */
+    static const struct sock_filter bad_no_x32[4] = {
+        { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0U, 0U, (uint32_t)offsetof(struct seccomp_data, arch) },
+        { (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 1U, 0U, (uint32_t)AUDIT_ARCH_X86_64 },
+        { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_KILL_PROCESS },
+        { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_ALLOW }
+    };
+    if (kira_seccomp_verify_filter(bad_no_x32, 4U, (uint32_t)AUDIT_ARCH_X86_64, NULL) != KIRA_SECCOMP_ERR_VERIFY) {
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    char tiny_disasm[4];
+    if (kira_seccomp_disasm(madv_insns, madv_count, tiny_disasm, sizeof(tiny_disasm)) != KIRA_SECCOMP_ERR_BUFSIZE) {
+        return KIRA_SECCOMP_ERR_BUFSIZE;
+    }
 
     return KIRA_SECCOMP_OK;
 }

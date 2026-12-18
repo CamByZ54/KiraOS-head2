@@ -435,7 +435,8 @@ int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
 /*
  * Query peer credentials from an AF_UNIX socket via SO_PEERCRED.
  * requires:   sock_fd >= 0, out != NULL.
- * ensures:    populates *out with peer pid/uid/gid on KIRA_BBOX_OK; fails closed otherwise.
+ * ensures:    populates *out with peer pid in (0, INT32_MAX] and valid uid/gid on
+ *             KIRA_BBOX_OK; fails closed otherwise.
  * terminates: O(1) syscall.
  * effects:    writes *out only.
  */
@@ -611,7 +612,7 @@ int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
 
 /*
  * Verify recorded F_SEAL_* flags for a tracked view_id.
- * requires:   tbl != NULL.
+ * requires:   tbl != NULL, required_seals != 0 and valid KIRA_BBOX_SEAL_* bits.
  * ensures:    returns KIRA_BBOX_OK iff view_id exists, is sealed, and has all required_seals.
  * terminates: O(log N) bounded by KIRA_BBOX_VIEW_MAX_ENTRIES.
  * effects:    none (pure).

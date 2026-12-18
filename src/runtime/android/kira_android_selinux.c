@@ -76,7 +76,7 @@ static int parse_uint_bounded(const char *s, size_t len, uint32_t max_val, uint3
             return KIRA_SELINUX_ERR_SYNTAX;
         }
         uint32_t digit = (uint32_t)(s[i] - '0');
-        if (val > (max_val - digit) / 10U) {
+        if (digit > max_val || val > (max_val - digit) / 10U) {
             return KIRA_SELINUX_ERR_RANGE;
         }
         val = val * 10U + digit;
@@ -524,10 +524,13 @@ int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
     return (int)pos;
 }
 
+static bool validate_ctx_struct(const kira_selinux_ctx_t *ctx);
+
 /*
  * Contract: kira_selinux_format_ctx
- *   requires:   ctx != NULL, buf != NULL, buf_size > 0, user/role/type non-empty.
- *   ensures:    writes canonical "user:role:type:low[-high]" and returns byte length or error.
+ *   requires:   ctx != NULL, buf != NULL, buf_size > 0, valid NUL-terminated ctx fields.
+ *   ensures:    writes canonical "user:role:type:low[-high]" and returns byte length or error;
+ *               clears buf[0] on failure when buf != NULL && buf_size > 0.
  *   terminates: bounded by 2 * 1024 category bits.
  *   effects:    writes buf[0..buf_size-1].
  */
@@ -536,12 +539,12 @@ int kira_selinux_format_ctx(const kira_selinux_ctx_t *ctx,
     if (!ctx || !buf || buf_size == 0) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    if (ctx->user[0] == '\0' || ctx->role[0] == '\0' || ctx->type[0] == '\0') {
+    buf[0] = '\0';
+    if (!validate_ctx_struct(ctx)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
 
     size_t pos = 0;
-    buf[0] = '\0';
 
     int rc;
     if ((rc = append_fmt(buf, buf_size, &pos, ctx->user)) != KIRA_SELINUX_OK ||
@@ -550,11 +553,13 @@ int kira_selinux_format_ctx(const kira_selinux_ctx_t *ctx,
         (rc = append_fmt(buf, buf_size, &pos, ":"))       != KIRA_SELINUX_OK ||
         (rc = append_fmt(buf, buf_size, &pos, ctx->type)) != KIRA_SELINUX_OK ||
         (rc = append_fmt(buf, buf_size, &pos, ":"))       != KIRA_SELINUX_OK) {
+        buf[0] = '\0';
         return rc;
     }
 
     int low_n = kira_selinux_format_mls_level(&ctx->low, buf + pos, buf_size - pos);
     if (low_n < 0) {
+        buf[0] = '\0';
         return low_n;
     }
     pos += (size_t)low_n;
@@ -562,16 +567,19 @@ int kira_selinux_format_ctx(const kira_selinux_ctx_t *ctx,
     if (ctx->has_range && !kira_selinux_mls_equals(&ctx->low, &ctx->high)) {
         rc = append_fmt(buf, buf_size, &pos, "-");
         if (rc != KIRA_SELINUX_OK) {
+            buf[0] = '\0';
             return rc;
         }
         int high_n = kira_selinux_format_mls_level(&ctx->high, buf + pos, buf_size - pos);
         if (high_n < 0) {
+            buf[0] = '\0';
             return high_n;
         }
         pos += (size_t)high_n;
     }
 
     if (pos > (size_t)INT_MAX) {
+        buf[0] = '\0';
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     return (int)pos;
@@ -852,17 +860,29 @@ static bool match_char_class(const char *pat, size_t *pidx, char ch) {
     }
     bool matched = false;
     while (pat[i] != '\0' && pat[i] != ']') {
-        if (pat[i + 1] == '-' && pat[i + 2] != '\0' && pat[i + 2] != ']') {
-            if ((unsigned char)ch >= (unsigned char)pat[i] &&
-                (unsigned char)ch <= (unsigned char)pat[i + 2]) {
+        char c1 = pat[i];
+        size_t adv1 = 1U;
+        if (c1 == '\\' && pat[i + 1] != '\0') {
+            c1 = pat[i + 1];
+            adv1 = 2U;
+        }
+        if (pat[i + adv1] == '-' && pat[i + adv1 + 1] != '\0' && pat[i + adv1 + 1] != ']') {
+            char c2 = pat[i + adv1 + 1];
+            size_t adv2 = 1U;
+            if (c2 == '\\' && pat[i + adv1 + 2] != '\0') {
+                c2 = pat[i + adv1 + 2];
+                adv2 = 2U;
+            }
+            if ((unsigned char)ch >= (unsigned char)c1 &&
+                (unsigned char)ch <= (unsigned char)c2) {
                 matched = true;
             }
-            i += 3;
+            i += adv1 + 1U + adv2;
         } else {
-            if (ch == pat[i]) {
+            if (ch == c1) {
                 matched = true;
             }
-            i++;
+            i += adv1;
         }
     }
     if (pat[i] == ']') {
@@ -946,7 +966,11 @@ static bool match_pattern_rec(const char *pat, const char *str,
                 scan++;
             }
             while (pat[scan] != '\0' && pat[scan] != ']') {
-                scan++;
+                if (pat[scan] == '\\' && pat[scan + 1] != '\0') {
+                    scan += 2;
+                } else {
+                    scan++;
+                }
             }
             if (pat[scan] == ']') {
                 scan++;
@@ -1175,7 +1199,8 @@ static int compile_fc_rule(const char *pattern,
                            const char *ctx_str,
                            uint32_t order,
                            kira_selinux_fc_rule_t *out_rule) {
-    if (!pattern || !ctx_str || !out_rule || pattern[0] != '/') {
+    if (!pattern || !ctx_str || !out_rule || pattern[0] != '/' ||
+        ftype < KIRA_SELINUX_FTYPE_ANY || ftype > KIRA_SELINUX_FTYPE_FIFO) {
         return KIRA_SELINUX_ERR_INVAL;
     }
     size_t plen = strlen(pattern);
@@ -2976,6 +3001,10 @@ int kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
     if (rc != KIRA_SELINUX_OK) {
         return rc;
     }
+    if (!validate_ctx_struct(&subj) || !validate_ctx_struct(&obj)) {
+        out_decision->err = KIRA_SELINUX_ERR_SYNTAX;
+        return KIRA_SELINUX_ERR_SYNTAX;
+    }
 
     if (avc->cached_seqno != te_arena->policy_seqno) {
         if (avc->cached_seqno != 0ULL || avc->count > 0U) {
@@ -3539,6 +3568,84 @@ int kira_selinux_selftest(void) {
         kira_selinux_te_arena_destroy(&te_arena);
         return -36;
     }
+
+    /* 7. Negative & regression checks (parsing, truncation, traversal, fail-closed guards) */
+    if (kira_selinux_parse_ctx(NULL, &matched) != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_parse_ctx("u:r:t:s0", NULL) != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_parse_ctx("", &matched) != KIRA_SELINUX_ERR_SYNTAX ||
+        kira_selinux_parse_ctx("u::t:s0", &matched) != KIRA_SELINUX_ERR_SYNTAX ||
+        kira_selinux_parse_ctx("u:r:bad\x01type:s0", &matched) != KIRA_SELINUX_ERR_SYNTAX ||
+        kira_selinux_parse_ctx("u:r:t:s3-s1", &matched) != KIRA_SELINUX_ERR_RANGE ||
+        kira_selinux_parse_ctx("u:r:t:s0:c5.c2", &matched) != KIRA_SELINUX_ERR_RANGE ||
+        kira_selinux_parse_ctx("u:r:t:s16", &matched) != KIRA_SELINUX_ERR_RANGE ||
+        kira_selinux_parse_ctx("u:r:t:s0:c1024", &matched) != KIRA_SELINUX_ERR_RANGE) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -38;
+    }
+
+    buf[0] = 'X';
+    if (kira_selinux_format_ctx(&subj, buf, 8U) != KIRA_SELINUX_ERR_OVERFLOW ||
+        buf[0] != '\0') {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -39;
+    }
+
+    if (kira_selinux_te_enforce(&te_arena, &subj, &obj, "file", 0U, true, &dec) != KIRA_SELINUX_ERR_INVAL ||
+        dec.allowed ||
+        kira_selinux_avc_has_perm(&avc, &te_arena, &sidtab, KIRA_SELINUX_SID_INVALID,
+                                  sid_obj, "file", KIRA_SELINUX_PERM_READ, true, &dec) != KIRA_SELINUX_ERR_INVAL ||
+        dec.allowed) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -40;
+    }
+
+    if (kira_selinux_lsm_syscall_guard_i8(&te_arena, &perm_eval, 127, &dec) < 24 ||
+        dec.allowed ||
+        kira_selinux_lsm_syscall_guard_i8(&te_arena, &clean_eval, -1, &dec) != 0 ||
+        dec.allowed) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -41;
+    }
+
+    if (kira_selinux_fc_arena_init(&fc_arena, 16U) != KIRA_SELINUX_OK) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -42;
+    }
+    if (kira_selinux_fc_arena_add_rule(&fc_arena, "/data/a[\\]]b",
+                                       KIRA_SELINUX_FTYPE_REG,
+                                       "u:object_r:app_data_file:s0") != KIRA_SELINUX_OK ||
+        kira_selinux_fc_arena_match(&fc_arena, "/data/a]b",
+                                    KIRA_SELINUX_FTYPE_REG, &matched) != KIRA_SELINUX_OK ||
+        strcmp(matched.type, "app_data_file") != 0) {
+        kira_selinux_fc_arena_destroy(&fc_arena);
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -43;
+    }
+    if (kira_selinux_fc_arena_add_rule(&fc_arena, "/bad", (kira_selinux_ftype_t)99,
+                                       "u:object_r:system_file:s0") != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_fc_arena_match(&fc_arena, "/data/../etc/passwd",
+                                    KIRA_SELINUX_FTYPE_REG, &matched) != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_fc_arena_match(&fc_arena, "/data/\x01test",
+                                    KIRA_SELINUX_FTYPE_REG, &matched) != KIRA_SELINUX_ERR_INVAL) {
+        kira_selinux_fc_arena_destroy(&fc_arena);
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -44;
+    }
+    kira_selinux_fc_arena_destroy(&fc_arena);
 
     kira_selinux_avc_arena_destroy(&avc);
     kira_selinux_sidtab_destroy(&sidtab);
