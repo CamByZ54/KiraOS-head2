@@ -92,6 +92,19 @@ static inline uint32_t kira_spv_bswap32(uint32_t v) {
 }
 
 /*
+ * Contract: kira_spv_sat_inc_u32
+ *   requires:   counter != NULL.
+ *   ensures:    increments *counter by 1, saturating at UINT32_MAX without wraparound.
+ *   terminates: constant time O(1).
+ *   effects:    mutates *counter.
+ */
+static inline void kira_spv_sat_inc_u32(uint32_t *counter) {
+    if (*counter < UINT32_MAX) {
+        (*counter)++;
+    }
+}
+
+/*
  * Contract: kira_spv_fetch_word
  *   requires:   r != NULL, (r->words != NULL || r->bytes != NULL), and idx < word_count.
  *   ensures:    returns the host-endian 32-bit SPIR-V word at index idx without
@@ -386,7 +399,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (next_idx != inst_end || literal_buf[0] == '\0') {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
-            out->extension_count++;
+            kira_spv_sat_inc_u32(&out->extension_count);
             visit.literal_str = literal_buf;
             break;
         }
@@ -518,7 +531,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                     return KIRA_SPV_ERR_BAD_ID;
                 }
             }
-            out->execution_mode_id_count++;
+            kira_spv_sat_inc_u32(&out->execution_mode_id_count);
             visit.arg0 = entry_id;
             visit.arg1 = mode;
             if (wc >= 4u) {
@@ -539,7 +552,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 type_id == result_id) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
-            out->spec_constant_count++;
+            kira_spv_sat_inc_u32(&out->spec_constant_count);
             visit.arg0 = type_id;
             visit.arg1 = result_id;
             break;
@@ -556,7 +569,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 type_id == result_id) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
-            out->spec_constant_count++;
+            kira_spv_sat_inc_u32(&out->spec_constant_count);
             visit.arg0 = type_id;
             visit.arg1 = result_id;
             visit.arg2 = kira_spv_fetch_word(r, pos + 3u);
@@ -580,7 +593,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                     return KIRA_SPV_ERR_BAD_ID;
                 }
             }
-            out->spec_constant_count++;
+            kira_spv_sat_inc_u32(&out->spec_constant_count);
             visit.arg0 = type_id;
             visit.arg1 = result_id;
             break;
@@ -610,15 +623,15 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             uint32_t lit = (wc >= 4u) ? kira_spv_fetch_word(r, pos + 3u) : 0u;
 
-            out->total_decoration_count++;
+            kira_spv_sat_inc_u32(&out->total_decoration_count);
             if (decoration == KIRA_SPV_DEC_LOCATION) {
-                out->location_decoration_count++;
+                kira_spv_sat_inc_u32(&out->location_decoration_count);
             } else if (decoration == KIRA_SPV_DEC_BINDING) {
-                out->binding_decoration_count++;
+                kira_spv_sat_inc_u32(&out->binding_decoration_count);
             } else if (decoration == KIRA_SPV_DEC_DESCRIPTOR_SET) {
-                out->descriptor_set_decoration_count++;
+                kira_spv_sat_inc_u32(&out->descriptor_set_decoration_count);
             } else if (decoration == KIRA_SPV_DEC_BUILTIN) {
-                out->builtin_decoration_count++;
+                kira_spv_sat_inc_u32(&out->builtin_decoration_count);
             }
 
             if (out->decoration_count < KIRA_SPV_MAX_DECORATIONS) {
@@ -628,7 +641,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 dec->has_literal = (wc >= 4u);
                 dec->literal     = lit;
             } else {
-                out->overflow_decoration_count++;
+                kira_spv_sat_inc_u32(&out->overflow_decoration_count);
             }
 
             visit.arg0 = target_id;
@@ -653,7 +666,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             cfg->in_function     = true;
             cfg->in_block        = false;
             cfg->current_func_id = res_id;
-            cfg->function_count++;
+            kira_spv_sat_inc_u32(&cfg->function_count);
             visit.arg0 = res_type;
             visit.arg1 = res_id;
             visit.arg2 = func_type;
@@ -694,7 +707,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 return KIRA_SPV_ERR_BAD_ID;
             }
             cfg->in_block = true;
-            cfg->block_count++;
+            kira_spv_sat_inc_u32(&cfg->block_count);
             visit.arg0 = label_id;
             break;
         }
@@ -2472,6 +2485,45 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_inst_cost_guard(UINT64_MAX, 1u, UINT64_MAX, &next_cost)) {
         free(mod);
         return -26;
+    }
+
+    /* 7. Verify saturating telemetry counter and truncated/unaligned/zero-wc rejection */
+    uint32_t sat_cnt = UINT32_MAX - 1u;
+    kira_spv_sat_inc_u32(&sat_cnt);
+    if (sat_cnt != UINT32_MAX) {
+        free(mod);
+        return -27;
+    }
+    kira_spv_sat_inc_u32(&sat_cnt);
+    if (sat_cnt != UINT32_MAX) {
+        free(mod);
+        return -28;
+    }
+
+    uint32_t short_hdr[4] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u };
+    if (kira_spv_parse_bytes((const uint8_t *)short_hdr, 19u, mod) != KIRA_SPV_ERR_TOO_SMALL ||
+        kira_spv_parse_words(short_hdr, 4u, mod) != KIRA_SPV_ERR_TOO_SMALL) {
+        free(mod);
+        return -29;
+    }
+
+    uint32_t trunc_inst[6] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
+        kira_spv_make_inst_word(4u, KIRA_SPV_OP_DECORATE)
+    };
+    if (kira_spv_parse_words(trunc_inst, 6u, mod) != KIRA_SPV_ERR_TRUNCATED ||
+        kira_spv_parse_bytes((const uint8_t *)trunc_inst, 21u, mod) != KIRA_SPV_ERR_UNALIGNED) {
+        free(mod);
+        return -30;
+    }
+
+    uint32_t zero_wc[6] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
+        kira_spv_make_inst_word(0u, KIRA_SPV_OP_NOP)
+    };
+    if (kira_spv_parse_words(zero_wc, 6u, mod) != KIRA_SPV_ERR_BAD_WORD_COUNT) {
+        free(mod);
+        return -31;
     }
 
     free(mod);

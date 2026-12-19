@@ -1064,6 +1064,9 @@ int kira_ipa_find_cd_entry(const uint8_t *ipa_buf, size_t ipa_len,
     if (!ipa_buf || !cd_index || !rel_path || !out_entry) {
         return KIRA_IPA_ERR_ARGS;
     }
+    if (cd_index->count > 0U && !cd_index->entries) {
+        return KIRA_IPA_ERR_ARGS;
+    }
     target_len = strlen(rel_path);
     if (target_len == 0U || target_len >= KIRA_IPA_PATH_MAX) {
         return KIRA_IPA_ERR_ARGS;
@@ -3806,6 +3809,17 @@ int kira_ipa_selftest(void) {
                 ipa_bundle_manifest_digest(NULL, off, &idx, &digest_a) != KIRA_IPA_ERR_ARGS) {
                 kira_ipa_cd_index_free(&idx);
                 return -54;
+            }
+            {
+                kira_ipa_cd_index_t bad_idx;
+                const kira_ipa_cd_entry_t *found = NULL;
+                memset(&bad_idx, 0, sizeof(bad_idx));
+                bad_idx.count = 1U;
+                if (kira_ipa_find_cd_entry(zip, off, &bad_idx, n_plist, &found) != KIRA_IPA_ERR_ARGS ||
+                    found != NULL) {
+                    kira_ipa_cd_index_free(&idx);
+                    return -56;
+                }
             }
             kira_ipa_cd_index_free(&idx);
 

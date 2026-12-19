@@ -640,6 +640,7 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         }
         if ((cmdsize - name_off) > KIRA_MACHO_MAX_PATH &&
             memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
+            memset(out->dylinker, 0, sizeof(out->dylinker));
             return KIRA_MACHO_ERR_DYLIB_STR;
         }
         if (!validate_dylinker_path(out->dylinker)) {
@@ -2530,9 +2531,11 @@ static uint8_t kira_macho_int8_anomaly_score(uint32_t wx_violations,
                                              uint32_t bounds_errors,
                                              uint32_t traversal_probes,
                                              uint32_t thread_rejects) {
-    uint32_t s = wx_violations * 32U + bounds_errors * 16U +
-                 traversal_probes * 24U + thread_rejects * 16U;
-    return (s > 127U) ? 127U : (uint8_t)s;
+    uint64_t s = (uint64_t)(wx_violations > 4U ? 4U : wx_violations) * 32ULL +
+                 (uint64_t)(bounds_errors > 8U ? 8U : bounds_errors) * 16ULL +
+                 (uint64_t)(traversal_probes > 6U ? 6U : traversal_probes) * 24ULL +
+                 (uint64_t)(thread_rejects > 8U ? 8U : thread_rejects) * 16ULL;
+    return (s > 127ULL) ? 127U : (uint8_t)s;
 }
 
 #ifndef KIRA_TRUSS_APPLE_PROOF_DEFINED
@@ -3110,7 +3113,10 @@ int kira_macho_selftest(void) {
 
     if (kira_macho_int8_anomaly_score(0U, 0U, 0U, 0U) != 0U ||
         kira_macho_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
-        kira_macho_int8_anomaly_score(100U, 100U, 100U, 100U) != 127U) {
+        kira_macho_int8_anomaly_score(100U, 100U, 100U, 100U) != 127U ||
+        kira_macho_int8_anomaly_score(0x08000000U, 0U, 0U, 0U) != 127U ||
+        kira_macho_int8_anomaly_score(0U, 0x10000000U, 0U, 0U) != 127U ||
+        kira_macho_int8_anomaly_score(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX) != 127U) {
         return -17;
     }
 

@@ -486,8 +486,9 @@ static int scan_central_directory(FILE *fp,
             return KIRA_APK_ERR_FORMAT;
         }
 
-        /* Reject Unix symlinks and special device entries (symlink Zip-Slip) */
-        if ((ver_made_by >> 8) == 3u) {
+        /* Reject Unix/Darwin symlinks and special device entries (symlink Zip-Slip) */
+        uint8_t os_made_by = (uint8_t)(ver_made_by >> 8);
+        if (os_made_by == 3u || os_made_by == 19u) {
             uint32_t unix_type = (ext_attr >> 16) & 0170000u;
             if (unix_type != 0u && unix_type != 0100000u && unix_type != 0040000u) {
                 return KIRA_APK_ERR_FORMAT;
@@ -997,5 +998,14 @@ int kira_apk_verify_selftest(void) {
         kira_apk_zip_pressure_i8(0u, 64u) != 127 ||
         kira_apk_zip_pressure_i8(100u, 500u) != 5 ||
         kira_apk_zip_pressure_i8(1u, 200u) != 127) return -7;
+    if (!kira_apk_is_safe_zip_entry("classes.dex") ||
+        !kira_apk_is_safe_zip_entry("lib/arm64-v8a/libapp.so") ||
+        kira_apk_is_safe_zip_entry("../evil.so") ||
+        kira_apk_is_safe_zip_entry("./evil.so") ||
+        kira_apk_is_safe_zip_entry("/etc/passwd") ||
+        kira_apk_is_safe_zip_entry("lib\\evil.so") ||
+        kira_apk_is_safe_zip_entry("C:evil.so") ||
+        kira_apk_is_safe_zip_entry("lib//evil.so") ||
+        kira_apk_is_safe_zip_entry("lib/evil\n.so")) return -8;
     return KIRA_APK_OK;
 }

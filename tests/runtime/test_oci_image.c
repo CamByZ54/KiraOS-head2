@@ -381,6 +381,46 @@ static void test_duplicate_keys_and_surrogates(void) {
         "{\"schemaVersion\":2,\"manifests\":[],\"manifests\":[]}";
     CHECK(kira_oci_parse_index(dup_index_manifests, &idx) == KIRA_OCI_ERR_SYNTAX);
 
+    /* Duplicate "artifactType" in manifest and index */
+    const char *dup_manifest_artifact =
+        "{\"schemaVersion\":2,\"artifactType\":\"a\",\"artifactType\":\"b\","
+        "\"config\":{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1},\"layers\":[]}";
+    CHECK(kira_oci_parse_manifest(dup_manifest_artifact, &m) == KIRA_OCI_ERR_SYNTAX);
+
+    const char *dup_index_artifact =
+        "{\"schemaVersion\":2,\"artifactType\":\"a\",\"artifactType\":\"b\",\"manifests\":[]}";
+    CHECK(kira_oci_parse_index(dup_index_artifact, &idx) == KIRA_OCI_ERR_SYNTAX);
+
+    /* Duplicate "platform" and "annotations" in descriptor */
+    const char *dup_desc_platform =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1,"
+        "\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\"},"
+        "\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\"}}]}";
+    CHECK(kira_oci_parse_index(dup_desc_platform, &idx) == KIRA_OCI_ERR_SYNTAX);
+
+    const char *dup_desc_annotations =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1,"
+        "\"annotations\":{\"org.opencontainers.image.ref.name\":\"v1\"},"
+        "\"annotations\":{\"org.opencontainers.image.ref.name\":\"v2\"}}]}";
+    CHECK(kira_oci_parse_index(dup_desc_annotations, &idx) == KIRA_OCI_ERR_SYNTAX);
+
+    /* Duplicate "os.version" and "variant" in platform object */
+    const char *dup_plat_osver =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1,"
+        "\"platform\":{\"os\":\"linux\",\"architecture\":\"amd64\",\"os.version\":\"1\",\"os.version\":\"2\"}}]}";
+    CHECK(kira_oci_parse_index(dup_plat_osver, &idx) == KIRA_OCI_ERR_SYNTAX);
+
+    const char *dup_plat_variant =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1,"
+        "\"platform\":{\"os\":\"linux\",\"architecture\":\"arm64\",\"variant\":\"v8\",\"variant\":\"v9\"}}]}";
+    CHECK(kira_oci_parse_index(dup_plat_variant, &idx) == KIRA_OCI_ERR_SYNTAX);
+
+    /* Duplicate "org.opencontainers.image.ref.name" in annotations */
+    const char *dup_annot_ref =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"x\",\"digest\":\"" SHA256_A "\",\"size\":1,"
+        "\"annotations\":{\"org.opencontainers.image.ref.name\":\"v1\",\"org.opencontainers.image.ref.name\":\"v2\"}}]}";
+    CHECK(kira_oci_parse_index(dup_annot_ref, &idx) == KIRA_OCI_ERR_SYNTAX);
+
     /* Lone UTF-16 surrogates must be rejected in json_parse_string() */
     const char *lone_high_surrogate =
         "{\"schemaVersion\":2,\"mediaType\":\"bad\\uD800mt\",\"manifests\":[]}";

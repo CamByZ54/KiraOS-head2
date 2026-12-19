@@ -532,6 +532,11 @@ static void test_header_only_and_file_io_and_formatters(void) {
     assert(kira_dex_parse_file("/tmp/kira_nonexistent_dex_file_999.dex", &missing_info)
            == KIRA_DEX_ERR_IO);
 
+    /* Path traversal segments must be rejected before open() */
+    kira_dex_info_t trav_info;
+    assert(kira_dex_parse_file("../evil.dex", &trav_info) != KIRA_DEX_OK);
+    assert(kira_dex_parse_file("/tmp/../etc/passwd", &trav_info) != KIRA_DEX_OK);
+
     /* Signature hex formatter */
     char hex[64];
     assert(kira_dex_format_signature(file_info.signature, hex, sizeof(hex)) == KIRA_DEX_OK);

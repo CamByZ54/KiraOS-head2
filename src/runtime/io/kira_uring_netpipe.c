@@ -2141,7 +2141,8 @@ static uint64_t kira_unp_fnv1a64_bytes(uint64_t seed, const void *data, size_t l
  *   requires:   kira_unp_valid_ctx(unp), kira_l3_ring_is_valid(ring), out_rec != NULL.
  *   ensures:    zero-initializes *out_rec, computes deterministic state_digest
  *               and chained proof_chain_digest over validated netpipe/ring/zcrx/CSQ
- *               state, and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL on invalid args.
+ *               state (saturating zcrx->refilled_count at UINT32_MAX for op_count),
+ *               and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL on invalid args.
  *   terminates: always (O(1)).
  *   effects:    mutates *out_rec only; zero heap allocation, zero syscalls.
  */
@@ -2160,10 +2161,15 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
     out_rec->magic = KIRA_L3_PROOF_MAGIC;
     out_rec->version = KIRA_L3_PROOF_VERSION;
     out_rec->lane_id = KIRA_L3_LANE_UNP;
-    out_rec->op_count = kira_unp_zcrx_is_valid(zcrx)
-                            ? (uint32_t)atomic_load_explicit(&zcrx->refilled_count,
-                                                             memory_order_relaxed)
-                            : 0u;
+    if (kira_unp_zcrx_is_valid(zcrx)) {
+        uint64_t refilled = atomic_load_explicit(&zcrx->refilled_count,
+                                                 memory_order_relaxed);
+        out_rec->op_count = (refilled > (uint64_t)UINT32_MAX)
+                                ? UINT32_MAX
+                                : (uint32_t)refilled;
+    } else {
+        out_rec->op_count = 0u;
+    }
     out_rec->policy_flags = unp->effective_setup_flags | unp->landlock_effective;
     out_rec->last_status = KIRA_UNP_OK;
     out_rec->anomaly_score_i8 = anomaly_score_i8;
@@ -2626,6 +2632,24 @@ int kira_unp_selftest(void) {
         kira_unp_zcrx_ring_destroy(&zcrx);
         kira_l3_ring_destroy(&ring);
         return -52;
+    }
+
+    /* refilled_count > UINT32_MAX must saturate op_count instead of wrapping */
+    uint64_t saved_refilled = atomic_load_explicit(&zcrx.refilled_count,
+                                                   memory_order_relaxed);
+    atomic_store_explicit(&zcrx.refilled_count,
+                          (uint64_t)UINT32_MAX + 5ULL,
+                          memory_order_relaxed);
+    kira_l3_proof_rec_t sat_rec;
+    int sat_rc = kira_l3_proof_rec_emit(&ctx, &ring, &zcrx, &arena, 0, 0ULL, &sat_rec);
+    atomic_store_explicit(&zcrx.refilled_count, saved_refilled, memory_order_relaxed);
+    if (sat_rc != KIRA_UNP_OK ||
+        sat_rec.op_count != UINT32_MAX ||
+        !kira_l3_proof_rec_verify(&sat_rec)) {
+        kira_l3_csq_arena_destroy(&arena);
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        kira_l3_ring_destroy(&ring);
+        return -65;
     }
 
     /* Malformed zcrx/arena descriptors must fail-closed */

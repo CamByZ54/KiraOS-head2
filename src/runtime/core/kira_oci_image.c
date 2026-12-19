@@ -634,6 +634,8 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
     int rc;
     int has_os = 0;
     int has_arch = 0;
+    int has_os_version = 0;
+    int has_variant = 0;
     char key[64];
 
     memset(plat, 0, sizeof(*plat));
@@ -697,6 +699,9 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
             }
             has_arch = 1;
         } else if (strcmp(key, "os.version") == 0) {
+            if (has_os_version) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = json_parse_string(j, plat->os_version, sizeof(plat->os_version));
             if (rc != KIRA_OCI_OK) {
                 return rc;
@@ -704,7 +709,11 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
             if (has_ctrl_chars(plat->os_version)) {
                 return KIRA_OCI_ERR_SYNTAX;
             }
+            has_os_version = 1;
         } else if (strcmp(key, "variant") == 0) {
+            if (has_variant) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = json_parse_string(j, plat->variant, sizeof(plat->variant));
             if (rc != KIRA_OCI_OK) {
                 return rc;
@@ -712,6 +721,7 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
             if (has_ctrl_chars(plat->variant)) {
                 return KIRA_OCI_ERR_SYNTAX;
             }
+            has_variant = 1;
         } else {
             rc = json_skip_value(j);
             if (rc != KIRA_OCI_OK) {
@@ -748,6 +758,7 @@ static int parse_platform_obj(kira_oci_json_t *j, kira_oci_platform_t *plat) {
 static int parse_annotations_for_ref(kira_oci_json_t *j, char *ref_out, size_t ref_cap) {
     int rc;
     int is_ref_key = 0;
+    int has_ref = 0;
     char key[128];
 
     json_skip_ws(j);
@@ -781,7 +792,11 @@ static int parse_annotations_for_ref(kira_oci_json_t *j, char *ref_out, size_t r
         } else if (rc != KIRA_OCI_OK) {
             return rc;
         } else if (strcmp(key, "org.opencontainers.image.ref.name") == 0) {
+            if (has_ref) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             is_ref_key = 1;
+            has_ref = 1;
         }
 
         json_skip_ws(j);
@@ -835,6 +850,7 @@ static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc)
     int has_mt = 0;
     int has_digest = 0;
     int has_size = 0;
+    int has_annotations = 0;
     char key[64];
 
     memset(desc, 0, sizeof(*desc));
@@ -904,16 +920,23 @@ static int parse_descriptor_obj(kira_oci_json_t *j, kira_oci_descriptor_t *desc)
             }
             has_size = 1;
         } else if (strcmp(key, "platform") == 0) {
+            if (desc->has_platform) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = parse_platform_obj(j, &desc->platform);
             if (rc != KIRA_OCI_OK) {
                 return rc;
             }
             desc->has_platform = 1U;
         } else if (strcmp(key, "annotations") == 0) {
+            if (has_annotations) {
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = parse_annotations_for_ref(j, desc->ref_name, sizeof(desc->ref_name));
             if (rc != KIRA_OCI_OK) {
                 return rc;
             }
+            has_annotations = 1;
         } else {
             rc = json_skip_value(j);
             if (rc != KIRA_OCI_OK) {
@@ -1019,6 +1042,7 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
     int rc;
     int has_schema = 0;
     int has_media_type = 0;
+    int has_artifact_type = 0;
     int has_config = 0;
     int has_layers = 0;
     uint64_t schema_val = 0ULL;
@@ -1098,6 +1122,10 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
             }
             has_media_type = 1;
         } else if (strcmp(key, "artifactType") == 0) {
+            if (has_artifact_type) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = json_parse_string(&j, out->artifact_type, sizeof(out->artifact_type));
             if (rc != KIRA_OCI_OK) {
                 memset(out, 0, sizeof(*out));
@@ -1107,6 +1135,7 @@ int kira_oci_parse_manifest(const char *json, kira_oci_manifest_t *out) {
                 memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
+            has_artifact_type = 1;
         } else if (strcmp(key, "config") == 0) {
             if (has_config) {
                 memset(out, 0, sizeof(*out));
@@ -1199,6 +1228,7 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
     int rc;
     int has_schema = 0;
     int has_media_type = 0;
+    int has_artifact_type = 0;
     int has_manifests = 0;
     uint64_t schema_val = 0ULL;
     char key[64];
@@ -1277,6 +1307,10 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
             }
             has_media_type = 1;
         } else if (strcmp(key, "artifactType") == 0) {
+            if (has_artifact_type) {
+                memset(out, 0, sizeof(*out));
+                return KIRA_OCI_ERR_SYNTAX;
+            }
             rc = json_parse_string(&j, out->artifact_type, sizeof(out->artifact_type));
             if (rc != KIRA_OCI_OK) {
                 memset(out, 0, sizeof(*out));
@@ -1286,6 +1320,7 @@ int kira_oci_parse_index(const char *json, kira_oci_index_t *out) {
                 memset(out, 0, sizeof(*out));
                 return KIRA_OCI_ERR_SYNTAX;
             }
+            has_artifact_type = 1;
         } else if (strcmp(key, "manifests") == 0) {
             if (has_manifests) {
                 memset(out, 0, sizeof(*out));

@@ -852,7 +852,7 @@ static int parse_bound_import_directory(const uint8_t *buf, size_t len, kira_pe_
     size_t pos   = 0U;
     size_t bound_end = bi_off + total;
 
-    while (pos + 8U <= total) {
+    while (total - pos >= 8U) {
         uint32_t tds      = rd_u32_le(buf, bi_off + pos + 0U);
         uint16_t mod_off  = rd_u16_le(buf, bi_off + pos + 4U);
         uint16_t num_fwds = rd_u16_le(buf, bi_off + pos + 6U);
@@ -3151,42 +3151,52 @@ int kira_pe_parse(const uint8_t *buf, size_t len, kira_pe_info_t *out) {
     /* 6. Fail-closed Data Directory validation & parsing */
     int dir_rc = validate_export_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = parse_import_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = parse_delay_import_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = parse_load_config_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = parse_bound_import_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = validate_iat_directory(out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = validate_basereloc_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = validate_tls_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = validate_exception_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
     dir_rc = validate_security_directory(buf, len, out);
     if (dir_rc != KIRA_PE_OK) {
+        memset(out, 0, sizeof(*out));
         return dir_rc;
     }
 
@@ -3835,14 +3845,23 @@ int kira_pe_selftest_layer3(void) {
         return -13;
     }
 
-    /* Fail-closed regression: unmapped DIR_IMPORT RVA must NOT return KIRA_PE_OK */
+    /* Fail-closed regression: unmapped DIR_IMPORT RVA must NOT return KIRA_PE_OK
+     * and must leave *info zeroed. */
     wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 0U, 0x2800U); /* unmapped in .rdata */
     wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 4U, 20U);
-    if (kira_pe_parse(pe, sizeof(pe), &info) == KIRA_PE_OK) {
+    if (kira_pe_parse(pe, sizeof(pe), &info) == KIRA_PE_OK ||
+        info.section_count != 0U || info.size_of_image != 0U) {
         return -14;
     }
     wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 0U, 0U);
     wr_u32_le(pe, 0x108U + KIRA_PE_DIR_IMPORT * 8U + 4U, 0U);
+
+    /* Fail-closed regression: reject traversal segments and control chars in path */
+    if (kira_pe_parse_file("../etc/passwd", &info) != KIRA_PE_ERR_ARGS ||
+        kira_pe_parse_file("foo\\..\\bar.exe", &info) != KIRA_PE_ERR_ARGS ||
+        kira_pe_parse_file("bad\npath.exe", &info) != KIRA_PE_ERR_ARGS) {
+        return -14;
+    }
 
     /* Fail-closed regression: size_of_image == 0 must be rejected */
     wr_u32_le(pe, 0x98U + 56U, 0U);

@@ -365,22 +365,51 @@ int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
 }
 
 /*
+ * Contract: is_safe_dex_path
+ *   requires:   none (returns false if path == NULL or empty).
+ *   ensures:    returns true iff path has no control chars (0x00..0x1F, 0x7F)
+ *               and no ".." path traversal segments bounded by '/' or string ends.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
+static bool is_safe_dex_path(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+
+    const char *seg = path;
+    for (const char *p = path; ; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c == '/') {
+            size_t seg_len = (size_t)(p - seg);
+            if (seg_len == 2U && seg[0] == '.' && seg[1] == '.') {
+                return false;
+            }
+            if (c == '\0') {
+                break;
+            }
+            seg = p + 1;
+            continue;
+        }
+        if (c < 0x20U || c == 0x7FU) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
  * Contract: kira_dex_parse_file
- *   requires:   non-NULL, non-empty path without control chars; out != NULL.
+ *   requires:   non-NULL, non-empty path without control chars or ".." traversal segments; out != NULL.
  *   ensures:    reads regular file (no symlinks) up to KIRA_DEX_MAX_FILE_SIZE using
  *               2 MiB MADV_HUGEPAGE backing for >= 2 MiB DEX files, then validates DEX.
  *   terminates: bounded by KIRA_DEX_MAX_FILE_SIZE.
  *   effects:    reads file descriptor, maps/frees hugepage buffer, writes *out.
  */
 int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
-    if (path == NULL || path[0] == '\0' || out == NULL) {
+    if (!is_safe_dex_path(path) || out == NULL) {
         return KIRA_DEX_ERR_ARGS;
-    }
-    for (const char *p = path; *p != '\0'; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x20U || c == 0x7FU) {
-            return KIRA_DEX_ERR_ARGS;
-        }
     }
 
     memset(out, 0, sizeof(*out));
