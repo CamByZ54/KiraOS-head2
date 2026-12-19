@@ -1971,6 +1971,55 @@ kira_vkmem_status_t kira_vkmem_res_advance_timeline(
     return KIRA_VKMEM_OK;
 }
 
+/* ---- 2 MiB-Aligned Multi-MiB Extent Contract Validator ---- */
+
+typedef struct {
+    uint64_t start_vaddr;
+    uint64_t size;
+} kira_vkmem_extent_t;
+
+/*
+ * Contract: kira_vkmem_validate_extents_2m
+ *   requires:   count == 0 or extents != NULL.
+ *   ensures:    returns KIRA_VKMEM_OK iff every extent has non-zero size,
+ *               2 MiB-aligned start_vaddr and size (KIRA_HUGEPAGE_SIZE),
+ *               non-overflowing [start_vaddr, start_vaddr + size), and sorted
+ *               disjoint ordering (prev_end <= cur_start). No 4 MiB cap.
+ *   terminates: O(count).
+ *   effects:    none (pure read-only, 0-float, O(1) stack).
+ */
+static kira_vkmem_status_t kira_vkmem_validate_extents_2m(
+    const kira_vkmem_extent_t *extents,
+    size_t count) {
+    const uint64_t align_mask = (uint64_t)KIRA_HUGEPAGE_SIZE - 1u;
+    if (count == 0u) {
+        return KIRA_VKMEM_OK;
+    }
+    if (extents == NULL) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+
+    uint64_t prev_end = 0u;
+    for (size_t i = 0u; i < count; ++i) {
+        uint64_t start = extents[i].start_vaddr;
+        uint64_t size = extents[i].size;
+        if (size == 0u) {
+            return KIRA_VKMEM_ERR_INVALID_ARG;
+        }
+        if ((start & align_mask) != 0u || (size & align_mask) != 0u) {
+            return KIRA_VKMEM_ERR_INVALID_ALIGNMENT;
+        }
+        if (size > UINT64_MAX - start) {
+            return KIRA_VKMEM_ERR_INVALID_ARG;
+        }
+        if (i > 0u && start < prev_end) {
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        prev_end = start + size;
+    }
+    return KIRA_VKMEM_OK;
+}
+
 /*
  * Contract: kira_vkmem_selftest_replay_pass
  *   requires:   pool != NULL, pool->initialized, out_stats != NULL.
@@ -2297,6 +2346,40 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
 
     kira_vkmem_res_table_destroy(&res_tbl);
     if (res_tbl.initialized) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* 7. 2 MiB-aligned multi-MiB extent contract validator (overflow, alignment, sorted disjoint) */
+    const kira_vkmem_extent_t ext_ok[3] = {
+        { UINT64_C(0x00200000), UINT64_C(6) * 1024u * 1024u },
+        { UINT64_C(0x00800000), UINT64_C(24) * 1024u * 1024u },
+        { UINT64_C(0x02400000), UINT64_C(32) * 1024u * 1024u }
+    };
+    const kira_vkmem_extent_t ext_misalign[1] = {
+        { UINT64_C(0x00201000), UINT64_C(2) * 1024u * 1024u }
+    };
+    const kira_vkmem_extent_t ext_bad_size[1] = {
+        { UINT64_C(0x00200000), UINT64_C(2) * 1024u * 1024u + 4096u }
+    };
+    const kira_vkmem_extent_t ext_zero[1] = {
+        { UINT64_C(0x00200000), 0u }
+    };
+    const kira_vkmem_extent_t ext_overflow[1] = {
+        { UINT64_C(0xFFFFFFFFFFE00000), UINT64_C(4) * 1024u * 1024u }
+    };
+    const kira_vkmem_extent_t ext_overlap[2] = {
+        { UINT64_C(0x00200000), UINT64_C(6) * 1024u * 1024u },
+        { UINT64_C(0x00600000), UINT64_C(4) * 1024u * 1024u }
+    };
+    if (kira_vkmem_validate_extents_2m(NULL, 0u) != KIRA_VKMEM_OK ||
+        kira_vkmem_validate_extents_2m(NULL, 1u) != KIRA_VKMEM_ERR_INVALID_ARG ||
+        kira_vkmem_validate_extents_2m(ext_ok, 3u) != KIRA_VKMEM_OK ||
+        kira_vkmem_validate_extents_2m(ext_misalign, 1u) != KIRA_VKMEM_ERR_INVALID_ALIGNMENT ||
+        kira_vkmem_validate_extents_2m(ext_bad_size, 1u) != KIRA_VKMEM_ERR_INVALID_ALIGNMENT ||
+        kira_vkmem_validate_extents_2m(ext_zero, 1u) != KIRA_VKMEM_ERR_INVALID_ARG ||
+        kira_vkmem_validate_extents_2m(ext_overflow, 1u) != KIRA_VKMEM_ERR_INVALID_ARG ||
+        kira_vkmem_validate_extents_2m(ext_overlap, 2u) != KIRA_VKMEM_ERR_CORRUPTED) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }

@@ -1916,6 +1916,84 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     return applied_count;
 }
 
+/* --- Flat 0-float INT8 LSM deadline/affinity step contract --- */
+
+#define KIRA_GM_SLOT_BOOST_MAX ((int8_t)15) /* strictly below realtime cap (16) */
+
+typedef struct kira_gm_slot {
+    uint64_t affinity_mask;
+    uint64_t soft_mask;
+    uint64_t p_core_mask;
+    uint64_t seq;
+    int8_t   base_prio;
+    int8_t   dyn_boost;
+    int8_t   lsm_score;
+    uint8_t  missed_deadlines;
+} kira_gm_slot_t;
+
+/*
+ * Contract: kira_gm_step_contract
+ *   requires:   slot != NULL, slot->affinity_mask != 0, slot->dyn_boost in [0, KIRA_GM_SLOT_BOOST_MAX],
+ *               slot->seq < UINT64_MAX.
+ *   ensures:    preserves non-zero affinity_mask, bounds dyn_boost strictly below realtime cap,
+ *               steers soft_mask toward (affinity_mask & p_core_mask) on missed deadlines when non-zero,
+ *               updates 0-float INT8 lsm_score in [0, 127], and increments slot->seq monotonically.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *slot only.
+ */
+int kira_gm_step_contract(kira_gm_slot_t *slot,
+                          bool missed_deadline,
+                          int8_t thermal_pressure_i8) {
+    if (slot == NULL || slot->affinity_mask == 0u || slot->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (slot->dyn_boost < 0 || slot->dyn_boost > KIRA_GM_SLOT_BOOST_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    int32_t tp = (thermal_pressure_i8 < 0) ? 0 : (int32_t)thermal_pressure_i8;
+    int32_t boost = (int32_t)slot->dyn_boost;
+
+    if (missed_deadline) {
+        if (slot->missed_deadlines < UINT8_MAX) {
+            slot->missed_deadlines++;
+        }
+        uint64_t p_target = slot->affinity_mask & slot->p_core_mask;
+        slot->soft_mask = (p_target != 0u) ? p_target : slot->affinity_mask;
+        if (tp < 64 && boost < (int32_t)KIRA_GM_SLOT_BOOST_MAX) {
+            boost += 1;
+        }
+    } else {
+        if (slot->missed_deadlines > 0u) {
+            slot->missed_deadlines--;
+        }
+        if (boost > 0) {
+            boost -= 1;
+        }
+        if (slot->soft_mask == 0u || (slot->soft_mask & slot->affinity_mask) == 0u) {
+            slot->soft_mask = slot->affinity_mask;
+        }
+    }
+
+    if (boost < 0) {
+        boost = 0;
+    } else if (boost > (int32_t)KIRA_GM_SLOT_BOOST_MAX) {
+        boost = (int32_t)KIRA_GM_SLOT_BOOST_MAX;
+    }
+    slot->dyn_boost = (int8_t)boost;
+
+    int32_t miss_term = (slot->missed_deadlines > 16u) ? 16 : (int32_t)slot->missed_deadlines;
+    int32_t score = tp + miss_term * 2 + boost;
+    if (score > 127) {
+        score = 127;
+    } else if (score < 0) {
+        score = 0;
+    }
+    slot->lsm_score = (int8_t)score;
+    slot->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -2028,6 +2106,35 @@ int main(void) {
     bool scx_enabled = true;
     GM_ST_ASSERT(kira_gm_probe_sched_ext(NULL) == KIRA_GM_ERR_INVALID);
     GM_ST_ASSERT(kira_gm_probe_sched_ext(&scx_enabled) == KIRA_GM_OK);
+
+    /* 6. Flat 0-float INT8 LSM deadline/affinity step contract */
+    kira_gm_slot_t slot = {
+        .affinity_mask = 0xFFULL,
+        .soft_mask = 0xFFULL,
+        .p_core_mask = 0x0FULL,
+        .seq = 0ULL,
+        .base_prio = 0,
+        .dyn_boost = 0,
+        .lsm_score = 0,
+        .missed_deadlines = 0u
+    };
+    GM_ST_ASSERT(kira_gm_step_contract(NULL, false, 0) == KIRA_GM_ERR_INVALID);
+    slot.affinity_mask = 0ULL;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, true, 0) == KIRA_GM_ERR_INVALID);
+    slot.affinity_mask = 0xFFULL;
+    slot.seq = UINT64_MAX;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, false, 0) == KIRA_GM_ERR_INVALID);
+    slot.seq = 0ULL;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, true, 10) == KIRA_GM_OK);
+    GM_ST_ASSERT(slot.soft_mask == 0x0FULL && slot.dyn_boost == 1 &&
+                 slot.missed_deadlines == 1u && slot.seq == 1ULL &&
+                 slot.lsm_score >= 0 && slot.lsm_score <= 127);
+    for (int i = 0; i < 20; ++i) {
+        GM_ST_ASSERT(kira_gm_step_contract(&slot, true, 0) == KIRA_GM_OK);
+    }
+    GM_ST_ASSERT(slot.dyn_boost == KIRA_GM_SLOT_BOOST_MAX && slot.seq == 21ULL);
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, false, 0) == KIRA_GM_OK);
+    GM_ST_ASSERT(slot.dyn_boost == KIRA_GM_SLOT_BOOST_MAX - 1 && slot.seq == 22ULL);
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
            tgt_rep.pidfd_opened ? "yes" : "no",

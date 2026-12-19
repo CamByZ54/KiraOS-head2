@@ -1307,6 +1307,87 @@ static int8_t sdb_native_anomaly_score_i8(const void *blob, size_t blob_len) {
 }
 
 /*
+ * Deterministic LSM policy proof mask bits (0-float INT8 gate, no 4 MiB cap).
+ */
+#define SDB_PROOF_RANGE_OK    (1u << 0)
+#define SDB_PROOF_KEY64_OK    (1u << 1)
+#define SDB_PROOF_ALIGNED_OK  (1u << 2)
+#define SDB_PROOF_SCORE_OK    (1u << 3)
+#define SDB_PROOF_ALLOW_MASK  \
+    (SDB_PROOF_RANGE_OK | SDB_PROOF_KEY64_OK | SDB_PROOF_ALIGNED_OK | \
+     SDB_PROOF_SCORE_OK)
+
+/*
+ * Contract: sdb_range_within
+ *   requires:   none.
+ *   ensures:    returns true iff [off, off + size) fits inside [0, db_size)
+ *               without integer wraparound (fixes NT5 dbaccess.c:403 pattern).
+ *   terminates: O(1) unconditional.
+ *   effects:    none (pure).
+ */
+static inline bool sdb_range_within(size_t db_size, size_t off, size_t size) {
+    return !(size > db_size || off > db_size - size);
+}
+
+/*
+ * Contract: sdb_fnv1a64_lower_key
+ *   requires:   name != NULL when len > 0.
+ *   ensures:    returns full-length ASCII-lowercased 64-bit FNV-1a key for
+ *               0 < len < KIRA_SHIMDB_MAX_BASENAME_LEN (no 8-byte truncation),
+ *               or 0ULL fail-closed on invalid/empty/overlong input.
+ *   terminates: bounded by len (< KIRA_SHIMDB_MAX_BASENAME_LEN).
+ *   effects:    none (pure, zero heap, zero BSS).
+ */
+static uint64_t sdb_fnv1a64_lower_key(const char *name, size_t len) {
+    if (!name || len == 0u || len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+        return 0ULL;
+    }
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; i++) {
+        uint8_t ch = (uint8_t)ascii_lower(name[i]);
+        h ^= (uint64_t)ch;
+        h *= 1099511628211ULL;
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+/*
+ * Contract: sdb_lsm_policy_gate_i8
+ *   requires:   out_proof_mask != NULL.
+ *   ensures:    0-float int8_t LSM policy gate with zero 4 MiB cap; writes a
+ *               deterministic proof bitmask to *out_proof_mask and returns
+ *               true iff range is non-wrapping, key64 != 0, offset is aligned
+ *               to >= 1 byte (or 8-byte when align8 is true), and 0 <= score < 64.
+ *   terminates: O(1) unconditional.
+ *   effects:    writes *out_proof_mask only; zero float, zero heap, zero BSS.
+ */
+static bool sdb_lsm_policy_gate_i8(size_t db_size, size_t off, size_t size,
+                                   uint64_t key64, bool align8,
+                                   int8_t anomaly_i8, int8_t risk_i8,
+                                   uint32_t *out_proof_mask) {
+    if (!out_proof_mask) {
+        return false;
+    }
+    uint32_t mask = 0u;
+    if (sdb_range_within(db_size, off, size)) {
+        mask |= SDB_PROOF_RANGE_OK;
+    }
+    if (key64 != 0ULL) {
+        mask |= SDB_PROOF_KEY64_OK;
+    }
+    if (!align8 || ((off & 7u) == 0u)) {
+        mask |= SDB_PROOF_ALIGNED_OK;
+    }
+    if (anomaly_i8 >= 0 && risk_i8 >= 0 &&
+        anomaly_i8 < 64 && risk_i8 < 64 &&
+        ((int32_t)anomaly_i8 + (int32_t)risk_i8) < 64) {
+        mask |= SDB_PROOF_SCORE_OK;
+    }
+    *out_proof_mask = mask;
+    return (mask == SDB_PROOF_ALLOW_MASK);
+}
+
+/*
  * Contract: sdb_next_tag
  *   requires:   raw != NULL, pos < limit, out_tag != NULL,
  *               out_payload_off != NULL, out_next_off != NULL.
@@ -1320,7 +1401,7 @@ static bool sdb_next_tag(const uint8_t *raw, size_t pos, size_t limit,
                          uint16_t *out_tag, size_t *out_payload_off,
                          size_t *out_next_off) {
     if (!raw || !out_tag || !out_payload_off || !out_next_off ||
-        pos >= limit || (limit - pos) < 2u) {
+        !sdb_range_within(limit, pos, 2u)) {
         return false;
     }
     uint16_t tag = sdb_read_u16_le(raw + pos);
@@ -1348,7 +1429,7 @@ static bool sdb_next_tag(const uint8_t *raw, size_t pos, size_t limit,
     case KIRA_SDB_TAG_TYPE_LIST:
     case KIRA_SDB_TAG_TYPE_STRING:
     case KIRA_SDB_TAG_TYPE_BINARY:
-        if ((limit - pos) < 6u) {
+        if (!sdb_range_within(limit, pos, 6u)) {
             return false;
         }
         hdr_bytes = 6u;
@@ -1358,7 +1439,8 @@ static bool sdb_next_tag(const uint8_t *raw, size_t pos, size_t limit,
         return false;
     }
 
-    if (payload_bytes > (limit - pos - hdr_bytes)) {
+    if (!sdb_range_within(limit, pos, hdr_bytes) ||
+        !sdb_range_within(limit, pos + hdr_bytes, payload_bytes)) {
         return false;
     }
     *out_tag = tag;
@@ -2938,6 +3020,42 @@ int kira_shimdb_layer3_selftest(void) {
                                       NULL, 8192u, 1u, &plan, &proof) == 0 ||
         plan.matched || proof.magic != 0u || proof.receipt_crc32c != 0u) {
         return -138;
+    }
+
+    /* Subtraction-safe bounds guard (NT5 dbaccess.c:403 wraparound fix). */
+    if (!sdb_range_within(1024u, 512u, 512u) ||
+        sdb_range_within(1024u, SIZE_MAX - 3u, 8u) ||
+        sdb_range_within(1024u, 1020u, 8u)) {
+        return -139;
+    }
+
+    /* Full-length ASCII-lowercased 64-bit FNV-1a key (no 8-byte truncation). */
+    uint64_t k_upper = sdb_fnv1a64_lower_key("GTA5.EXE", 8u);
+    uint64_t k_lower = sdb_fnv1a64_lower_key("gta5.exe", 8u);
+    uint64_t k_long1 = sdb_fnv1a64_lower_key("dx12_openworld_profile.exe", 26u);
+    uint64_t k_long2 = sdb_fnv1a64_lower_key("dx12_openworld_alt.exe", 22u);
+    if (k_upper == 0ULL || k_upper != k_lower || k_long1 == k_long2 ||
+        sdb_fnv1a64_lower_key(NULL, 4u) != 0ULL ||
+        sdb_fnv1a64_lower_key("a", 0u) != 0ULL) {
+        return -140;
+    }
+
+    /* 0-float int8_t LSM policy gate (no 4 MiB cap, deterministic proof mask). */
+    uint32_t gate_mask = 0u;
+    if (!sdb_lsm_policy_gate_i8((size_t)8u * 1024u * 1024u, 64u, 128u,
+                                k_long1, true, 4, 8, &gate_mask) ||
+        gate_mask != SDB_PROOF_ALLOW_MASK) {
+        return -141;
+    }
+    if (sdb_lsm_policy_gate_i8(1024u, SIZE_MAX - 1u, 4u, k_long1, true,
+                               0, 0, &gate_mask) ||
+        (gate_mask & SDB_PROOF_RANGE_OK) != 0u) {
+        return -142;
+    }
+    if (sdb_lsm_policy_gate_i8(1024u, 8u, 16u, k_long1, true,
+                               40, 24, &gate_mask) ||
+        (gate_mask & SDB_PROOF_SCORE_OK) != 0u) {
+        return -143;
     }
 
     return 0;

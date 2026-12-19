@@ -3468,6 +3468,135 @@ size_t kira_pe_format_gfx_apis(uint32_t gfx_api_mask, char *out_buf, size_t out_
 /* -------------------------------------------------------------------------- */
 /* Layer-3 Self-Test                                                          */
 /* -------------------------------------------------------------------------- */
+/* Contract-checked 2 MiB-aligned arena PE validation & replay digest         */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    size_t   aligned_image_bytes;
+    uint64_t base_bias;
+    uint32_t reloc_count;
+    uint32_t iat_count;
+    uint64_t replay_digest;
+    bool     iat_sealed_ro;
+    bool     hugepage_aligned;
+} kira_pe_arena_map_result_t;
+
+/*
+ * Contract: kira_pe_fnv1a64_replay_digest
+ *   requires:   true.
+ *   ensures:    returns deterministic 0-float FNV-1a 64-bit digest over
+ *               little-endian (base_bias, reloc_count, iat_count).
+ *   terminates: constant time (16 bytes).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_fnv1a64_replay_digest(uint64_t base_bias,
+                                              uint32_t reloc_count,
+                                              uint32_t iat_count) {
+    uint8_t raw[16];
+    wr_u64_le(raw, 0U, base_bias);
+    wr_u32_le(raw, 8U, reloc_count);
+    wr_u32_le(raw, 12U, iat_count);
+
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0U; i < sizeof(raw); i++) {
+        hash ^= (uint64_t)raw[i];
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+/*
+ * Contract: kira_pe_validate_and_map_arena
+ *   requires:   info != NULL && plan != NULL && arena_ptr != NULL && out != NULL.
+ *   ensures:    verifies power-of-2 FileAlignment/SectionAlignment, overflow-safe
+ *               2 MiB-aligned arena size (no 4 MiB cap), two-phase W^X IAT seal
+ *               postcondition, and populates *out with deterministic FNV-1a
+ *               replay digest of (base_bias, reloc_count, iat_count).
+ *   terminates: bounded by plan->region_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    writes *out; does not mutate memory permissions.
+ */
+static int kira_pe_validate_and_map_arena(const kira_pe_info_t *info,
+                                          const kira_pe_map_plan_t *plan,
+                                          const void *arena_ptr,
+                                          size_t arena_bytes,
+                                          uint32_t reloc_count,
+                                          uint32_t iat_count,
+                                          bool iat_phase_sealed,
+                                          kira_pe_arena_map_result_t *out) {
+    if (info == NULL || plan == NULL || arena_ptr == NULL || out == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+
+    if (info->file_alignment == 0U || info->section_alignment == 0U ||
+        !kira_huge_truss_is_pow2((size_t)info->file_alignment) ||
+        !kira_huge_truss_is_pow2((size_t)info->section_alignment) ||
+        info->section_alignment < info->file_alignment) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (info->section_alignment >= 4096U &&
+        (info->file_alignment < 512U || info->file_alignment > 65536U)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    if (info->size_of_image == 0U || plan->region_count > KIRA_PE_MAX_SECTIONS ||
+        !plan->wx_enforced) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    /* Overflow-safe 2 MiB alignment with no artificial 4 MiB ceiling. */
+    size_t aligned_bytes = kira_huge_align_up((size_t)info->size_of_image,
+                                              KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0U || arena_bytes < aligned_bytes ||
+        !kira_huge_truss_range_valid(arena_ptr, arena_bytes) ||
+        !kira_huge_truss_is_aligned(arena_ptr, KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    size_t iat_rva  = (size_t)plan->iat_rva;
+    size_t iat_size = (size_t)plan->iat_size;
+    bool has_iat = (iat_rva != 0U && iat_size != 0U);
+    if (has_iat && !range_ok(aligned_bytes, iat_rva, iat_size)) {
+        return KIRA_PE_ERR_SECTIONS;
+    }
+    size_t iat_end = has_iat ? (iat_rva + iat_size) : 0U;
+    bool iat_covered = false;
+
+    for (size_t i = 0U; i < (size_t)plan->region_count; i++) {
+        const kira_pe_map_region_t *r = &plan->regions[i];
+        if ((r->init_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (r->final_prot & PROT_READ) == 0U) {
+            return KIRA_PE_ERR_WX_VIOLATION;
+        }
+        if (!range_ok(aligned_bytes, (size_t)r->rva_start, (size_t)r->virt_size)) {
+            return KIRA_PE_ERR_SECTIONS;
+        }
+        if (has_iat && r->virt_size > 0U) {
+            size_t reg_start = (size_t)r->rva_start;
+            size_t reg_end   = reg_start + (size_t)r->virt_size;
+            if (iat_rva < reg_end && iat_end > reg_start) {
+                iat_covered = true;
+                if (iat_phase_sealed &&
+                    (r->final_prot & (PROT_WRITE | PROT_EXEC)) != 0U) {
+                    return KIRA_PE_ERR_WX_VIOLATION;
+                }
+            }
+        }
+    }
+
+    uint64_t base_bias = (uint64_t)(uintptr_t)arena_ptr - info->image_base;
+    out->aligned_image_bytes = aligned_bytes;
+    out->base_bias           = base_bias;
+    out->reloc_count         = reloc_count;
+    out->iat_count           = iat_count;
+    out->replay_digest       = kira_pe_fnv1a64_replay_digest(base_bias, reloc_count, iat_count);
+    out->iat_sealed_ro       = (!has_iat || (iat_phase_sealed && iat_covered));
+    out->hugepage_aligned    = true;
+    return KIRA_PE_OK;
+}
+
+/* -------------------------------------------------------------------------- */
 
 /*
  * Contract: kira_pe_selftest_layer3
@@ -3707,6 +3836,34 @@ int kira_pe_selftest_layer3(void) {
     if (kira_pe_apply_map_plan(&plan, huge_arena.ptr, KIRA_HUGEPAGE_SIZE, false) != KIRA_PE_OK) {
         kira_huge_free(&huge_arena);
         return -20;
+    }
+
+    /* Contract-checked 2 MiB arena validation, power-of-2 alignment, two-phase IAT seal & FNV-1a replay digest */
+    kira_pe_arena_map_result_t arena_res;
+    if (kira_pe_validate_and_map_arena(&info, &plan, huge_arena.ptr, KIRA_HUGEPAGE_SIZE,
+                                       2U, 1U, true, &arena_res) != KIRA_PE_OK ||
+        !arena_res.hugepage_aligned || !arena_res.iat_sealed_ro ||
+        arena_res.aligned_image_bytes != KIRA_HUGEPAGE_SIZE ||
+        arena_res.replay_digest == 0ULL ||
+        arena_res.replay_digest != kira_pe_fnv1a64_replay_digest(arena_res.base_bias, 2U, 1U)) {
+        kira_huge_free(&huge_arena);
+        return -33;
+    }
+    kira_pe_info_t bad_align = info;
+    bad_align.file_alignment = 300U;
+    if (kira_pe_validate_and_map_arena(&bad_align, &plan, huge_arena.ptr, KIRA_HUGEPAGE_SIZE,
+                                       0U, 0U, true, &arena_res) != KIRA_PE_ERR_OPT_HEADER) {
+        kira_huge_free(&huge_arena);
+        return -34;
+    }
+    kira_pe_map_plan_t unsealed_iat = plan;
+    unsealed_iat.iat_rva  = unsealed_iat.regions[0].rva_start;
+    unsealed_iat.iat_size = 8U;
+    unsealed_iat.regions[0].final_prot = PROT_READ | PROT_WRITE;
+    if (kira_pe_validate_and_map_arena(&info, &unsealed_iat, huge_arena.ptr, KIRA_HUGEPAGE_SIZE,
+                                       0U, 1U, true, &arena_res) != KIRA_PE_ERR_WX_VIOLATION) {
+        kira_huge_free(&huge_arena);
+        return -35;
     }
     kira_huge_free(&huge_arena);
 

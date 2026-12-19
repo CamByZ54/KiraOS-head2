@@ -2841,6 +2841,85 @@ kira_vkpipe_status_t kira_vkpipe_slab_load_fd(
 }
 
 /* --------------------------------------------------------------------------
+ * Unbounded uint64_t Pipeline Record Stream Contract Check
+ * -------------------------------------------------------------------------- */
+
+typedef struct kira_vkpipe_stream_rec {
+    uint64_t entry_id;
+    uint64_t offset;
+    uint64_t len;
+    uint32_t stage_mask;
+    uint32_t reserved;
+} kira_vkpipe_stream_rec_t;
+
+/*
+ * Contract: kira_vkpipe_stream_check_i8
+ *   requires:   records != NULL when count > 0; out_tag != NULL optional.
+ *   ensures:    verifies every record satisfies offset <= payload_bytes,
+ *               len <= payload_bytes - offset, len > 0, valid stage_mask,
+ *               reserved == 0, and strictly monotonic entry_id (no 4 MiB cap);
+ *               computes endian-safe FNV-1a-64 stream tag over little-endian
+ *               encoded metadata fields and returns 0-float INT8 guard score
+ *               in [0, 126] on valid stream or fail-closed 127 on violation.
+ *   terminates: always, in O(count) steps.
+ *   effects:    writes *out_tag when non-NULL.
+ */
+static int8_t kira_vkpipe_stream_check_i8(
+    const kira_vkpipe_stream_rec_t *records,
+    size_t count,
+    uint64_t payload_bytes,
+    uint64_t *out_tag) {
+    if (out_tag != NULL) {
+        *out_tag = 0u;
+    }
+    if (count > 0u && records == NULL) {
+        return 127;
+    }
+
+    uint64_t hash = UINT64_C(14695981039346656037);
+    uint64_t prev_id = 0u;
+    uint64_t covered = 0u;
+    uint8_t wire[32];
+
+    for (size_t i = 0u; i < count; ++i) {
+        const kira_vkpipe_stream_rec_t *r = &records[i];
+        if (r->len == 0u ||
+            r->reserved != 0u ||
+            !kira_vkpipe_stage_mask_valid(r->stage_mask) ||
+            r->offset > payload_bytes ||
+            r->len > payload_bytes - r->offset) {
+            return 127;
+        }
+        if (i > 0u && r->entry_id <= prev_id) {
+            return 127;
+        }
+        if (r->len > payload_bytes - covered) {
+            return 127;
+        }
+        prev_id = r->entry_id;
+        covered += r->len;
+
+        kira_vkpipe_write_le64(wire + 0u, r->entry_id);
+        kira_vkpipe_write_le64(wire + 8u, r->offset);
+        kira_vkpipe_write_le64(wire + 16u, r->len);
+        kira_vkpipe_write_le32(wire + 24u, r->stage_mask);
+        kira_vkpipe_write_le32(wire + 28u, r->reserved);
+        hash = kira_vkpipe_fnv1a64_update(hash, wire, sizeof(wire));
+    }
+
+    if (out_tag != NULL) {
+        *out_tag = hash;
+    }
+    if (payload_bytes == 0u) {
+        return 0;
+    }
+    uint64_t cov_q7 = (covered <= (UINT64_MAX / 126u))
+                          ? ((covered * 126u) / payload_bytes)
+                          : (covered / (payload_bytes / 126u + 1u));
+    return (cov_q7 > 126u) ? (int8_t)126 : (int8_t)cov_q7;
+}
+
+/* --------------------------------------------------------------------------
  * Built-in Layer-3 Selftest
  * -------------------------------------------------------------------------- */
 
@@ -2947,6 +3026,29 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
     if (kira_vkpipe_slab_pressure_i8(NULL) != 127 ||
         kira_vkpipe_cache_pressure_i8(NULL) != 127 ||
         kira_vkpipe_slab_pressure_i8(&store) >= 64) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    const uint64_t large_payload = UINT64_C(8) * 1024u * 1024u * 1024u;
+    const kira_vkpipe_stream_rec_t ok_stream[2] = {
+        { 10u, 0u, UINT64_C(16) * 1024u * 1024u, KIRA_VKPIPE_STAGE_VERTEX, 0u },
+        { 25u, UINT64_C(4) * 1024u * 1024u * 1024u, UINT64_C(64) * 1024u * 1024u,
+          KIRA_VKPIPE_STAGE_COMPUTE, 0u }
+    };
+    const kira_vkpipe_stream_rec_t bad_order[2] = {
+        { 20u, 0u, 64u, KIRA_VKPIPE_STAGE_VERTEX, 0u },
+        { 20u, 64u, 64u, KIRA_VKPIPE_STAGE_COMPUTE, 0u }
+    };
+    const kira_vkpipe_stream_rec_t bad_wrap[1] = {
+        { 1u, UINT64_MAX - 4u, 8u, KIRA_VKPIPE_STAGE_VERTEX, 0u }
+    };
+    uint64_t stream_tag = 0u;
+    if (kira_vkpipe_stream_check_i8(ok_stream, 2u, large_payload, &stream_tag) == 127 ||
+        stream_tag == 0u ||
+        kira_vkpipe_stream_check_i8(bad_order, 2u, large_payload, NULL) != 127 ||
+        kira_vkpipe_stream_check_i8(bad_wrap, 1u, UINT64_MAX, NULL) != 127) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;

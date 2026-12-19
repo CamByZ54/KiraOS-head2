@@ -812,6 +812,77 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
     return KIRA_SPV_OK;
 }
 
+typedef struct {
+    size_t start;
+    size_t end;
+} kira_spv_range_t;
+
+/*
+ * Contract: kira_spv_cursor_step_valid
+ *   requires:   none.
+ *   ensures:    returns true iff pos < len, wc >= 1, and wc <= len - pos
+ *               without unsigned addition wraparound.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure).
+ */
+static inline bool kira_spv_cursor_step_valid(size_t pos, size_t len, uint32_t wc) {
+    return pos < len && wc >= 1u && (size_t)wc <= (len - pos);
+}
+
+/*
+ * Contract: kira_spv_ranges_non_overlapping
+ *   requires:   count == 0u || ranges != NULL.
+ *   ensures:    returns true iff every half-open interval [start, end) is
+ *               non-empty (start < end), sorted, and pairwise disjoint
+ *               (mirroring RANGE_INTERSECT: !(a.start < b.end && b.start < a.end)).
+ *   terminates: bounded linear scan of count intervals.
+ *   effects:    none (pure).
+ */
+static inline bool kira_spv_ranges_non_overlapping(const kira_spv_range_t *ranges,
+                                                   size_t count) {
+    if (count == 0u) {
+        return true;
+    }
+    if (ranges == NULL) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (ranges[i].start >= ranges[i].end) {
+            return false;
+        }
+        if (i > 0u) {
+            const kira_spv_range_t *prev = &ranges[i - 1u];
+            const kira_spv_range_t *cur  = &ranges[i];
+            if (cur->start < prev->end) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_spv_inst_cost_guard
+ *   requires:   out_cost != NULL (when non-NULL, updated only on true).
+ *   ensures:    0-float integer instruction cost guard; returns true iff
+ *               acc_cost + (1 + wc) <= max_cost without uint64_t wraparound.
+ *   terminates: constant time O(1).
+ *   effects:    writes *out_cost on success only.
+ */
+static inline bool kira_spv_inst_cost_guard(uint64_t acc_cost,
+                                            uint32_t wc,
+                                            uint64_t max_cost,
+                                            uint64_t *out_cost) {
+    uint64_t step = 1u + (uint64_t)wc;
+    if (acc_cost > max_cost || step > (max_cost - acc_cost)) {
+        return false;
+    }
+    if (out_cost != NULL) {
+        *out_cost = acc_cost + step;
+    }
+    return true;
+}
+
 /*
  * Contract: kira_spv_parse_stream_impl
  *   requires:   r != NULL, word_count >= KIRA_SPV_HEADER_WORDS, out != NULL (zeroed).
@@ -840,11 +911,8 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const kira_spv_reader_t *r,
         uint32_t wc = (inst_word >> 16) & 0xFFFFu;
         uint32_t op = inst_word & 0xFFFFu;
 
-        if (wc == 0u) {
-            return KIRA_SPV_ERR_BAD_WORD_COUNT;
-        }
-        if ((size_t)wc > word_count - pos) {
-            return KIRA_SPV_ERR_TRUNCATED;
+        if (!kira_spv_cursor_step_valid(pos, word_count, wc)) {
+            return (wc == 0u) ? KIRA_SPV_ERR_BAD_WORD_COUNT : KIRA_SPV_ERR_TRUNCATED;
         }
 
         kira_spv_status_t ist = kira_spv_process_inst(
@@ -2375,6 +2443,35 @@ int kira_shader_spirv_layer3_selftest(void) {
     if (kira_spv_parse_words(bad_branch_id, 14u, mod) != KIRA_SPV_ERR_BAD_ID) {
         free(mod);
         return -22;
+    }
+
+    /* 6. Verify bounded cursor contract, RANGE_INTERSECT interval check, and 0-float cost guard */
+    if (!kira_spv_cursor_step_valid(5u, 10u, 5u) ||
+        kira_spv_cursor_step_valid(10u, 10u, 1u) ||
+        kira_spv_cursor_step_valid(5u, 10u, 0u) ||
+        kira_spv_cursor_step_valid(5u, 10u, 6u)) {
+        free(mod);
+        return -24;
+    }
+
+    const kira_spv_range_t ok_ranges[3] = { { 5u, 8u }, { 8u, 12u }, { 14u, 20u } };
+    const kira_spv_range_t overlap_ranges[2] = { { 5u, 9u }, { 8u, 12u } };
+    const kira_spv_range_t inverted_ranges[1] = { { 9u, 9u } };
+    if (!kira_spv_ranges_non_overlapping(ok_ranges, 3u) ||
+        kira_spv_ranges_non_overlapping(overlap_ranges, 2u) ||
+        kira_spv_ranges_non_overlapping(inverted_ranges, 1u) ||
+        kira_spv_ranges_non_overlapping(NULL, 1u)) {
+        free(mod);
+        return -25;
+    }
+
+    uint64_t next_cost = 0u;
+    if (!kira_spv_inst_cost_guard(10u, 4u, 20u, &next_cost) ||
+        next_cost != 15u ||
+        kira_spv_inst_cost_guard(18u, 4u, 20u, &next_cost) ||
+        kira_spv_inst_cost_guard(UINT64_MAX, 1u, UINT64_MAX, &next_cost)) {
+        free(mod);
+        return -26;
     }
 
     free(mod);

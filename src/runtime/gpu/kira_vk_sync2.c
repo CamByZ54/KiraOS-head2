@@ -3148,6 +3148,89 @@ static int8_t vksync_schedule_anomaly_i8(const kira_vksync_graph_t *graph,
     return (total > 127u) ? (int8_t)127 : (int8_t)total;
 }
 
+/*
+ * Contract: vksync_wait_all_validate_contract
+ *   requires:   pool != NULL; if count > 0, sem_ids != NULL && wait_values != NULL.
+ *   ensures:    enforces strict ascending sem_id lock order (AB-BA/duplicate prevention),
+ *               rejects inactive/poisoned slots and saturated UINT64_MAX targets when
+ *               unsignaled, and computes a 0-float INT8 readiness score [0, 127] plus
+ *               maximum remaining 64-bit timeline delta.
+ *   terminates: always, in O(count) steps.
+ *   effects:    writes *out_readiness_i8 and *out_max_delta if non-NULL.
+ */
+static kira_vksync_status_t vksync_wait_all_validate_contract(
+    const kira_vksync_sem_pool_t *pool,
+    const uint32_t *sem_ids,
+    const uint64_t *wait_values,
+    size_t count,
+    int8_t *out_readiness_i8,
+    uint64_t *out_max_delta) {
+    if (out_readiness_i8 != NULL) {
+        *out_readiness_i8 = 0;
+    }
+    if (out_max_delta != NULL) {
+        *out_max_delta = 0ULL;
+    }
+    if (pool == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (count == 0u) {
+        if (out_readiness_i8 != NULL) {
+            *out_readiness_i8 = 127;
+        }
+        return KIRA_VKSYNC_OK;
+    }
+    if (sem_ids == NULL || wait_values == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (count > KIRA_VKSYNC_MAX_SEMAPHORES) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    size_t ready = 0u;
+    uint64_t max_rem = 0ULL;
+
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t id = sem_ids[i];
+        if (i > 0u && id <= sem_ids[i - 1u]) {
+            return KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+        }
+        if (id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[id].active) {
+            return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+        const kira_vksync_sem_t *sem = &pool->slots[id];
+        if (sem->poison_status != KIRA_VKSYNC_OK) {
+            return KIRA_VKSYNC_ERR_POISONED;
+        }
+        const uint64_t target = wait_values[i];
+        const uint64_t cur = sem->value;
+        if (target == UINT64_MAX && cur < UINT64_MAX) {
+            return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+        }
+        if (cur >= target) {
+            ready++;
+        } else {
+            const uint64_t rem = target - cur;
+            if (rem > max_rem) {
+                max_rem = rem;
+            }
+        }
+    }
+
+    if (out_max_delta != NULL) {
+        *out_max_delta = max_rem;
+    }
+    if (out_readiness_i8 != NULL) {
+        if (ready == count) {
+            *out_readiness_i8 = 127;
+        } else {
+            uint64_t scaled = ((uint64_t)ready * 127ULL) / (uint64_t)count;
+            *out_readiness_i8 = (scaled >= 127ULL) ? (int8_t)126 : (int8_t)scaled;
+        }
+    }
+    return (ready == count) ? KIRA_VKSYNC_OK : KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+}
+
 /* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
@@ -3456,6 +3539,47 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         sched_anom >= 64) {
         ret = KIRA_VKSYNC_ERR_INVALID_ARG;
         goto out;
+    }
+
+    /* 5. Verify WaitAll monotonic contract validator */
+    {
+        uint32_t wa_a = KIRA_VKSYNC_INVALID_ID;
+        uint32_t wa_b = KIRA_VKSYNC_INVALID_ID;
+        if (kira_vksync_sem_create(pool, 5u, "wa_a", &wa_a) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_create(pool, 3u, "wa_b", &wa_b) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        uint32_t ids_asc[2] = { (wa_a < wa_b) ? wa_a : wa_b, (wa_a < wa_b) ? wa_b : wa_a };
+        uint32_t ids_desc[2] = { ids_asc[1], ids_asc[0] };
+        uint32_t ids_dup[2] = { ids_asc[0], ids_asc[0] };
+        uint64_t vals_ok[2] = { pool->slots[ids_asc[0]].value, pool->slots[ids_asc[1]].value };
+        uint64_t vals_wait[2] = { pool->slots[ids_asc[0]].value, pool->slots[ids_asc[1]].value + 7ULL };
+        uint64_t vals_sat[2] = { pool->slots[ids_asc[0]].value, UINT64_MAX };
+        int8_t ready_i8 = 0;
+        uint64_t max_delta = 0ULL;
+
+        if (vksync_wait_all_validate_contract(pool, ids_desc, vals_ok, 2u,
+                                              &ready_i8, &max_delta) != KIRA_VKSYNC_ERR_CYCLE_DEADLOCK ||
+            vksync_wait_all_validate_contract(pool, ids_dup, vals_ok, 2u,
+                                              &ready_i8, &max_delta) != KIRA_VKSYNC_ERR_CYCLE_DEADLOCK ||
+            vksync_wait_all_validate_contract(pool, ids_asc, vals_sat, 2u,
+                                              &ready_i8, &max_delta) != KIRA_VKSYNC_ERR_NON_MONOTONIC) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (vksync_wait_all_validate_contract(pool, ids_asc, vals_wait, 2u,
+                                              &ready_i8, &max_delta) != KIRA_VKSYNC_ERR_UNSATISFIED_WAIT ||
+            ready_i8 < 0 || ready_i8 >= 127 || max_delta != 7ULL) {
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+        if (vksync_wait_all_validate_contract(pool, ids_asc, vals_ok, 2u,
+                                              &ready_i8, &max_delta) != KIRA_VKSYNC_OK ||
+            ready_i8 != 127 || max_delta != 0ULL) {
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
     }
 
 out:

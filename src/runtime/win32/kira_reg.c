@@ -4382,6 +4382,215 @@ static bool reg_test_append_journal_cell(uint8_t *buf, size_t cap, uint32_t *off
     return true;
 }
 
+/* =========================================================================
+ * Paged Cell Index Validator, Dual-Sequence WAL Commit Guard & lh Hash Check
+ * (Pure ISO C11, NO 4 MiB cap, 0 >= 64 KiB stack frames, 0-float INT8 guard)
+ * ========================================================================= */
+
+#define KIRA_WAL_COMMIT_MAGIC 0x4C41574Bu /* "KWAL" LE */
+
+typedef struct {
+    uint32_t magic;       /* KIRA_WAL_COMMIT_MAGIC */
+    uint32_t sequence1;   /* Must equal sequence2 for committed WAL record */
+    uint32_t sequence2;
+    uint32_t payload_len; /* Payload byte count following this header */
+    uint32_t crc32c;      /* Castagnoli CRC32C over header prefix + payload */
+    uint32_t fnv1a_32;    /* FNV-1a 32-bit digest over header prefix + payload */
+} kira_wal_commit_hdr_t;
+
+_Static_assert(sizeof(kira_wal_commit_hdr_t) == 24u, "kira_wal_commit_hdr_t must be 24 B");
+
+typedef struct {
+    uint32_t page_size;
+    uint32_t page_count;
+    uint32_t total_cells;
+    uint32_t root_cell_idx;
+} kira_paged_cell_dir_t;
+
+/*
+ * Contract: reg_nt_lh_hash32
+ *   requires:   name != NULL when len > 0.
+ *   ensures:    returns NT cmindex.c 'lh' base-37 ASCII-uppercased 32-bit hash.
+ *   terminates: O(len).
+ *   effects:    none (pure, zero float).
+ */
+static uint32_t reg_nt_lh_hash32(const char *name, size_t len) {
+    uint32_t h = 0u;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c >= 'a' && c <= 'z') {
+            c = (unsigned char)(c - ('a' - 'A'));
+        }
+        h = (h * 37u) + (uint32_t)c;
+    }
+    return h;
+}
+
+/*
+ * Contract: reg_nt_lh_leaf_check
+ *   requires:   name != NULL when name_len > 0.
+ *   ensures:    returns true iff stored_hash matches NT base-37 'lh' hash or
+ *               32-bit FNV-1a hash of name[0..name_len).
+ *   terminates: O(name_len).
+ *   effects:    none (pure, zero float).
+ */
+static bool reg_nt_lh_leaf_check(const char *name, size_t name_len, uint32_t stored_hash) {
+    if (!name && name_len > 0u) {
+        return false;
+    }
+    uint32_t lh = reg_nt_lh_hash32(name, name_len);
+    if (stored_hash == lh) {
+        return true;
+    }
+    uint32_t fnv = kira_hive_fnv1a_32(name, name_len);
+    return (stored_hash == fnv);
+}
+
+/*
+ * Contract: reg_wal_commit_guard_verify
+ *   requires:   buf != NULL; out_prefix_i8 may be NULL.
+ *   ensures:    validates KIRA_WAL_COMMIT_MAGIC, Sequence1 == Sequence2 parity,
+ *               non-wrapping payload bounds, Castagnoli CRC32C, FNV-1a 32-bit digest,
+ *               and emits 0-float INT8 prefix guard score in [0, 127] (127 fail-closed).
+ *   terminates: O(payload_len).
+ *   effects:    writes optional *out_prefix_i8; zero float, O(1) stack.
+ */
+static int reg_wal_commit_guard_verify(const void *buf, size_t len, int8_t *out_prefix_i8) {
+    if (out_prefix_i8) {
+        *out_prefix_i8 = 127;
+    }
+    if (!buf) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (len < sizeof(kira_wal_commit_hdr_t)) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    kira_wal_commit_hdr_t hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (hdr.magic != KIRA_WAL_COMMIT_MAGIC) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (hdr.sequence1 != hdr.sequence2) {
+        return KIRA_REG_ERR_IO;
+    }
+    if ((size_t)hdr.payload_len > len - sizeof(hdr)) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    const size_t prefix_len = offsetof(kira_wal_commit_hdr_t, crc32c);
+    const uint8_t *payload = (const uint8_t *)buf + sizeof(hdr);
+
+    uint32_t crc = 0xFFFFFFFFu;
+    crc = reg_crc32c_update(crc, &hdr, prefix_len);
+    if (hdr.payload_len > 0u) {
+        crc = reg_crc32c_update(crc, payload, (size_t)hdr.payload_len);
+    }
+    crc = ~crc;
+    if (crc != hdr.crc32c) {
+        return KIRA_REG_ERR_IO;
+    }
+
+    uint32_t fnv = 2166136261u;
+    const uint8_t *hb = (const uint8_t *)&hdr;
+    for (size_t i = 0u; i < prefix_len; ++i) {
+        fnv ^= (uint32_t)hb[i];
+        fnv *= 16777619u;
+    }
+    for (uint32_t i = 0u; i < hdr.payload_len; ++i) {
+        fnv ^= (uint32_t)payload[i];
+        fnv *= 16777619u;
+    }
+    if (fnv != hdr.fnv1a_32) {
+        return KIRA_REG_ERR_IO;
+    }
+
+    int32_t score = (hdr.sequence1 == 0u) ? 8 : 0;
+    if (hdr.payload_len == 0u) {
+        score += 4;
+    }
+    if (out_prefix_i8) {
+        *out_prefix_i8 = (int8_t)((score > 127) ? 127 : score);
+    }
+    return (score >= 64) ? KIRA_REG_ERR_IO : KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_paged_cell_index_validate
+ *   requires:   dir != NULL; next_indices != NULL when dir->total_cells > 0.
+ *   ensures:    validates a dynamic paged cell index chain with NO 4 MiB cap and
+ *               zero >= 64 KiB stack frames using a dynamically allocated visited bitmap
+ *               (tiered mTHP/HugePage via kira_huge_alloc_tier when >= 64 KiB).
+ *               Rejects out-of-bounds cell indices, zero page_size, and cycles.
+ *               Emits 0-float INT8 prefix guard score in [0, 127] (127 fail-closed).
+ *   terminates: bounded by dir->total_cells steps.
+ *   effects:    temporarily allocates and frees visited bitmap; writes optional *out_prefix_i8.
+ */
+static int reg_paged_cell_index_validate(const kira_paged_cell_dir_t *dir,
+                                         const uint32_t *next_indices,
+                                         uint32_t entry_count,
+                                         int8_t *out_prefix_i8) {
+    if (out_prefix_i8) {
+        *out_prefix_i8 = 127;
+    }
+    if (!dir || (dir->total_cells > 0u && !next_indices)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (dir->page_size == 0u || dir->page_count == 0u ||
+        !kira_huge_truss_is_pow2((size_t)dir->page_size)) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if (dir->total_cells == 0u || dir->total_cells > entry_count ||
+        dir->root_cell_idx >= dir->total_cells) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    size_t bm_bytes = ((size_t)dir->total_cells + 7u) / 8u;
+    if (bm_bytes == 0u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    kira_huge_buf_t visited_buf;
+    if (bm_bytes >= KIRA_MTHP_64K_SIZE) {
+        kira_huge_tier_t tier = kira_huge_select_tier(bm_bytes);
+        if (!kira_huge_alloc_tier(bm_bytes, tier, true, &visited_buf)) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+    } else if (!kira_huge_alloc(bm_bytes, true, &visited_buf)) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    uint8_t *visited = (uint8_t *)visited_buf.ptr;
+    uint32_t cur = dir->root_cell_idx;
+    uint32_t steps = 0u;
+    int rc = KIRA_REG_OK;
+
+    while (cur != 0xFFFFFFFFu) {
+        if (cur >= dir->total_cells || steps >= dir->total_cells) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            break;
+        }
+        size_t byte_i = (size_t)(cur >> 3u);
+        uint8_t bit_m = (uint8_t)(1u << (cur & 7u));
+        if ((visited[byte_i] & bit_m) != 0u) {
+            rc = KIRA_REG_ERR_SYNTAX; /* cycle detected */
+            break;
+        }
+        visited[byte_i] |= bit_m;
+        cur = next_indices[cur];
+        steps++;
+    }
+
+    kira_huge_free(&visited_buf);
+    if (rc != KIRA_REG_OK) {
+        return rc;
+    }
+
+    int32_t score = (steps == 0u) ? 16 : 0;
+    if (out_prefix_i8) {
+        *out_prefix_i8 = (int8_t)((score > 127) ? 127 : score);
+    }
+    return KIRA_REG_OK;
+}
+
 /*
  * Contract: kira_hive_v2_selftest
  *   requires:   none.
@@ -4682,6 +4891,69 @@ int kira_hive_v2_selftest(void) {
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 8u) == KIRA_REG_OK) {
         free(nt_buf);
         return -29;
+    }
+
+    /* Validate lh-style 32-bit FNV/37-hash leaf check */
+    const char lh_key[] = "ControlSet001";
+    uint32_t lh_h = reg_nt_lh_hash32(lh_key, sizeof(lh_key) - 1u);
+    uint32_t fnv_h = kira_hive_fnv1a_32(lh_key, sizeof(lh_key) - 1u);
+    if (!reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, lh_h) ||
+        !reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, fnv_h) ||
+        reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, lh_h ^ 0x1u)) {
+        free(nt_buf);
+        return -30;
+    }
+
+    /* Validate dual-sequence CRC32C + FNV-1a WAL commit guard */
+    uint8_t wal_buf[sizeof(kira_wal_commit_hdr_t) + 8u];
+    static const uint8_t wal_payload[8] = { 'K', 'I', 'R', 'A', 1u, 2u, 3u, 4u };
+    kira_wal_commit_hdr_t whdr;
+    whdr.magic = KIRA_WAL_COMMIT_MAGIC;
+    whdr.sequence1 = 7u;
+    whdr.sequence2 = 7u;
+    whdr.payload_len = (uint32_t)sizeof(wal_payload);
+    const size_t wprefix = offsetof(kira_wal_commit_hdr_t, crc32c);
+    uint32_t wcrc = 0xFFFFFFFFu;
+    wcrc = reg_crc32c_update(wcrc, &whdr, wprefix);
+    wcrc = reg_crc32c_update(wcrc, wal_payload, sizeof(wal_payload));
+    whdr.crc32c = ~wcrc;
+    uint32_t wfnv = 2166136261u;
+    const uint8_t *whb = (const uint8_t *)&whdr;
+    for (size_t i = 0u; i < wprefix; ++i) {
+        wfnv ^= (uint32_t)whb[i];
+        wfnv *= 16777619u;
+    }
+    for (size_t i = 0u; i < sizeof(wal_payload); ++i) {
+        wfnv ^= (uint32_t)wal_payload[i];
+        wfnv *= 16777619u;
+    }
+    whdr.fnv1a_32 = wfnv;
+    memcpy(wal_buf, &whdr, sizeof(whdr));
+    memcpy(wal_buf + sizeof(whdr), wal_payload, sizeof(wal_payload));
+    int8_t w_anom = 127;
+    if (reg_wal_commit_guard_verify(wal_buf, sizeof(wal_buf), &w_anom) != KIRA_REG_OK ||
+        w_anom != 0) {
+        free(nt_buf);
+        return -31;
+    }
+    wal_buf[sizeof(kira_wal_commit_hdr_t) - 1u] ^= 0x01u; /* flip fnv1a_32 */
+    if (reg_wal_commit_guard_verify(wal_buf, sizeof(wal_buf), &w_anom) == KIRA_REG_OK ||
+        w_anom != 127) {
+        free(nt_buf);
+        return -32;
+    }
+
+    /* Validate dynamic paged cell index validator (acyclic ok, cyclic rejected) */
+    const kira_paged_cell_dir_t pdir = { 4096u, 2u, 4u, 0u };
+    const uint32_t pnext_ok[4] = { 1u, 2u, 3u, 0xFFFFFFFFu };
+    const uint32_t pnext_cyc[4] = { 1u, 2u, 0u, 0xFFFFFFFFu };
+    int8_t p_anom = 127;
+    if (reg_paged_cell_index_validate(&pdir, pnext_ok, 4u, &p_anom) != KIRA_REG_OK ||
+        p_anom != 0 ||
+        reg_paged_cell_index_validate(&pdir, pnext_cyc, 4u, &p_anom) == KIRA_REG_OK ||
+        p_anom != 127) {
+        free(nt_buf);
+        return -33;
     }
 
     free(nt_buf);

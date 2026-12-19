@@ -2601,12 +2601,114 @@ bool kira_dxvk_pso_key_equal(const kira_dxvk_pso_key_t *a,
 #define KIRA_DXVK_STATE_INDEX_MAGIC 0x4B445856U /* "KDXV" */
 #define KIRA_DXVK_HASH_EMPTY        UINT32_MAX
 
+/* DCI-style invalidation mask bits for surface/state-block ring entries. */
+#define KIRA_DXVK_DCI_INV_NONE      0x00U
+#define KIRA_DXVK_DCI_INV_POINTER   0x01U
+#define KIRA_DXVK_DCI_INV_STRIDE    0x02U
+#define KIRA_DXVK_DCI_INV_FORMAT    0x04U
+#define KIRA_DXVK_DCI_INV_MASK      (KIRA_DXVK_DCI_INV_POINTER | \
+                                     KIRA_DXVK_DCI_INV_STRIDE  | \
+                                     KIRA_DXVK_DCI_INV_FORMAT)
+
+typedef struct {
+    uint64_t surface_ptr;
+    uint32_t stride_bytes;
+    uint32_t format_fourcc;
+    uint64_t batch_epoch;
+    int8_t   hotness_i8;
+    uint8_t  inv_mask;
+} kira_dxvk_surface_ring_desc_t;
+
 typedef struct {
     uint32_t magic;
     uint32_t capacity;
     uint32_t hash_mask;
     uint32_t free_top;
+    uint64_t batch_epoch;
 } kira_dxvk_state_index_hdr_t;
+
+/*
+ * Contract: kira_dxvk_ring_epoch_advance
+ *   requires:   cur_epoch != NULL.
+ *   ensures:    advances *cur_epoch monotonically iff next_epoch > *cur_epoch
+ *               and *cur_epoch < UINT64_MAX; returns false without mutation otherwise.
+ *   terminates: O(1).
+ *   effects:    mutates *cur_epoch on valid advance only.
+ */
+static inline bool kira_dxvk_ring_epoch_advance(uint64_t *cur_epoch,
+                                                uint64_t next_epoch) {
+    if (cur_epoch == NULL || *cur_epoch == UINT64_MAX || next_epoch <= *cur_epoch) {
+        return false;
+    }
+    *cur_epoch = next_epoch;
+    return true;
+}
+
+/*
+ * Contract: kira_dxvk_dci_invalidation_mask
+ *   requires:   cached != NULL and incoming != NULL.
+ *   ensures:    returns DCI bitmask of pointer/stride/format changes, or full
+ *               KIRA_DXVK_DCI_INV_MASK on NULL args or non-monotonic batch_epoch.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_dxvk_dci_invalidation_mask(
+    const kira_dxvk_surface_ring_desc_t *cached,
+    const kira_dxvk_surface_ring_desc_t *incoming) {
+    if (cached == NULL || incoming == NULL ||
+        incoming->batch_epoch < cached->batch_epoch) {
+        return (uint8_t)KIRA_DXVK_DCI_INV_MASK;
+    }
+    uint8_t mask = (uint8_t)KIRA_DXVK_DCI_INV_NONE;
+    if (cached->surface_ptr != incoming->surface_ptr) {
+        mask |= (uint8_t)KIRA_DXVK_DCI_INV_POINTER;
+    }
+    if (cached->stride_bytes != incoming->stride_bytes) {
+        mask |= (uint8_t)KIRA_DXVK_DCI_INV_STRIDE;
+    }
+    if (cached->format_fourcc != incoming->format_fourcc) {
+        mask |= (uint8_t)KIRA_DXVK_DCI_INV_FORMAT;
+    }
+    return mask;
+}
+
+/*
+ * Contract: kira_dxvk_ring_hotness_step_i8
+ *   requires:   none.
+ *   ensures:    0-float saturating int8_t hotness update in [0, 127]:
+ *               hit adds +16, miss decays -8; negative inputs clamp to 0.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline int8_t kira_dxvk_ring_hotness_step_i8(int8_t cur_hotness, bool hit) {
+    int32_t v = (cur_hotness < 0) ? 0 : (int32_t)cur_hotness;
+    v = hit ? (v + 16) : (v - 8);
+    if (v < 0) {
+        return (int8_t)0;
+    }
+    if (v > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)v;
+}
+
+/*
+ * Contract: kira_dxvk_ring_should_evict_i8
+ *   requires:   none.
+ *   ensures:    returns true iff any DCI invalidation bit is set or
+ *               hotness_i8 <= clamped evict_floor_i8 (0-float guard).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline bool kira_dxvk_ring_should_evict_i8(int8_t hotness_i8,
+                                                  uint8_t dci_mask,
+                                                  int8_t evict_floor_i8) {
+    if ((dci_mask & (uint8_t)KIRA_DXVK_DCI_INV_MASK) != 0U) {
+        return true;
+    }
+    int8_t floor_v = (evict_floor_i8 < 0) ? (int8_t)0 : evict_floor_i8;
+    return hotness_i8 <= floor_v;
+}
 
 /*
  * Contract: kira_dxvk_pso_hash32
@@ -2746,6 +2848,7 @@ kira_dxvk_status_t kira_dxvk_state_table_init(kira_dxvk_state_table_t *tbl,
     hdr->capacity = eff_cap;
     hdr->hash_mask = hash_cap - 1U;
     hdr->free_top = eff_cap;
+    hdr->batch_epoch = 1ULL;
 
     uint32_t *free_stack = (uint32_t *)(hdr + 1);
     for (uint32_t i = 0U; i < eff_cap; ++i) {
@@ -2829,6 +2932,9 @@ kira_dxvk_status_t kira_dxvk_state_create(kira_dxvk_state_table_t *tbl,
     tbl->slots[slot_idx].pso_key = *key;
     buckets[pos] = slot_idx;
     tbl->active_count++;
+    if (hdr->batch_epoch < UINT64_MAX) {
+        (void)kira_dxvk_ring_epoch_advance(&hdr->batch_epoch, hdr->batch_epoch + 1ULL);
+    }
 
     out_handle->index = slot_idx;
     out_handle->generation = tbl->slots[slot_idx].generation;
@@ -2987,6 +3093,9 @@ kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
     }
     if (hdr->free_top < tbl->capacity) {
         free_stack[hdr->free_top++] = handle.index;
+    }
+    if (hdr->batch_epoch < UINT64_MAX) {
+        (void)kira_dxvk_ring_epoch_advance(&hdr->batch_epoch, hdr->batch_epoch + 1ULL);
     }
     return KIRA_DXVK_OK;
 }
@@ -3278,6 +3387,60 @@ int kira_dxvk_layer3_selftest(void) {
         rc = -15;
     }
     kira_dxvk_cache_arena_destroy(&cache_arena, &builder);
+
+    /* 5. Monotonic batch_epoch, DCI invalidation mask, and int8_t hotness guard */
+    if (rc == 0) {
+        kira_dxvk_state_index_hdr_t *idx_hdr = kira_dxvk_state_index_get(&tbl, NULL, NULL);
+        if (idx_hdr == NULL || idx_hdr->batch_epoch < 5ULL) {
+            rc = -16;
+        } else {
+            uint64_t ep = idx_hdr->batch_epoch;
+            if (!kira_dxvk_ring_epoch_advance(&ep, ep + 1ULL) ||
+                kira_dxvk_ring_epoch_advance(&ep, ep) ||
+                kira_dxvk_ring_epoch_advance(&ep, ep - 1ULL)) {
+                rc = -17;
+            }
+        }
+    }
+    if (rc == 0) {
+        const kira_dxvk_surface_ring_desc_t cached = {
+            UINT64_C(0x100000), 4096U, 0x34325241U, 10ULL, 64, KIRA_DXVK_DCI_INV_NONE
+        };
+        kira_dxvk_surface_ring_desc_t incoming = cached;
+        incoming.batch_epoch = 11ULL;
+        if (kira_dxvk_dci_invalidation_mask(&cached, &incoming) != KIRA_DXVK_DCI_INV_NONE) {
+            rc = -18;
+        }
+        incoming.surface_ptr += 64ULL;
+        if (kira_dxvk_dci_invalidation_mask(&cached, &incoming) != KIRA_DXVK_DCI_INV_POINTER) {
+            rc = -19;
+        }
+        incoming.stride_bytes = 8192U;
+        if (kira_dxvk_dci_invalidation_mask(&cached, &incoming) !=
+            (KIRA_DXVK_DCI_INV_POINTER | KIRA_DXVK_DCI_INV_STRIDE)) {
+            rc = -20;
+        }
+        incoming.format_fourcc = 0x34324241U;
+        if (kira_dxvk_dci_invalidation_mask(&cached, &incoming) != KIRA_DXVK_DCI_INV_MASK) {
+            rc = -21;
+        }
+        incoming = cached;
+        incoming.batch_epoch = 9ULL; /* non-monotonic regression fails closed */
+        if (kira_dxvk_dci_invalidation_mask(&cached, &incoming) != KIRA_DXVK_DCI_INV_MASK) {
+            rc = -22;
+        }
+
+        int8_t hot = kira_dxvk_ring_hotness_step_i8(120, true);
+        if (hot != 127 ||
+            kira_dxvk_ring_should_evict_i8(hot, KIRA_DXVK_DCI_INV_NONE, 16) ||
+            !kira_dxvk_ring_should_evict_i8(hot, KIRA_DXVK_DCI_INV_FORMAT, 16)) {
+            rc = -23;
+        }
+        int8_t cold = kira_dxvk_ring_hotness_step_i8(4, false);
+        if (cold != 0 || !kira_dxvk_ring_should_evict_i8(cold, KIRA_DXVK_DCI_INV_NONE, 8)) {
+            rc = -24;
+        }
+    }
 
 cleanup:
     kira_dxvk_state_table_destroy(&tbl);

@@ -263,6 +263,126 @@ static bool kira_steam_is_reserved_dos_name(const char *seg, size_t seg_len) {
 }
 
 /*
+ * Contract: kira_nt_resolve_beneath
+ *   requires:   input_path != NULL && out_trace_hash != NULL;
+ *               if out_norm != NULL then out_norm_sz > 0.
+ *   ensures:    iteratively resolves input_path mirroring ObpLookupObjectName
+ *               and RESOLVE_BENEATH: strips a single leading "\??\" or "\\?\"
+ *               prefix, normalizes '\' to '/', rejects control/non-ASCII/ADS
+ *               bytes, rejects reserved DOS device names (CON/PRN/AUX/NUL/
+ *               COM1-9/LPT1-9) before extension/ADS, enforces bounded
+ *               reparse_budget, rejects '..' escape past root depth, and
+ *               records a deterministic 0-float FNV-1a 64-bit step-trace hash.
+ *   terminates: bounded by strlen(input_path) and reparse_budget.
+ *   effects:    mutates *out_trace_hash and optionally out_norm[0..out_norm_sz).
+ */
+static int kira_nt_resolve_beneath(const char *input_path,
+                                   uint32_t reparse_budget,
+                                   uint32_t reparse_hops,
+                                   char *out_norm,
+                                   size_t out_norm_sz,
+                                   uint64_t *out_trace_hash) {
+    if (input_path == NULL || out_trace_hash == NULL ||
+        (out_norm != NULL && out_norm_sz == 0U)) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
+    *out_trace_hash = 0ULL;
+    if (out_norm != NULL) {
+        out_norm[0] = '\0';
+    }
+    if (input_path[0] == '\0' || reparse_hops > reparse_budget) {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    const uint64_t fnv_prime = 1099511628211ULL;
+    uint64_t hash = 14695981039346656037ULL;
+    const char *p = input_path;
+
+    if (strncmp(p, "\\??\\", 4U) == 0 || strncmp(p, "\\\\?\\", 4U) == 0) {
+        p += 4U;
+        hash = (hash ^ 0x50U) * fnv_prime;
+    }
+    for (uint32_t r = 0U; r < reparse_hops; r++) {
+        hash = (hash ^ 0x52U) * fnv_prime;
+    }
+    while (*p == '/' || *p == '\\') {
+        p++;
+    }
+    if (*p == '\0') {
+        return KIRA_STEAM_ERR_UNSAFE;
+    }
+
+    size_t depth = 0U;
+    size_t out_len = 0U;
+
+    while (*p != '\0') {
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\') {
+            unsigned char c = (unsigned char)*p;
+            if (c < 0x20U || c >= 0x7FU || c == ':') {
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+        if (seg_len == 0U) {
+            continue;
+        }
+        if (seg_len == 1U && seg_start[0] == '.') {
+            hash = (hash ^ 0x2EU) * fnv_prime;
+            continue;
+        }
+        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+            if (depth == 0U) {
+                return KIRA_STEAM_ERR_UNSAFE;
+            }
+            depth--;
+            if (out_norm != NULL) {
+                while (out_len > 0U && out_norm[out_len - 1U] != '/') {
+                    out_len--;
+                }
+                if (out_len > 0U && out_norm[out_len - 1U] == '/') {
+                    out_len--;
+                }
+                out_norm[out_len] = '\0';
+            }
+            hash = (hash ^ 0x2FU) * fnv_prime;
+            continue;
+        }
+        if (seg_start[seg_len - 1U] == ' ' || seg_start[seg_len - 1U] == '.' ||
+            kira_steam_is_reserved_dos_name(seg_start, seg_len)) {
+            return KIRA_STEAM_ERR_UNSAFE;
+        }
+        if (out_norm != NULL) {
+            size_t need_slash = (out_len > 0U) ? 1U : 0U;
+            if (seg_len >= out_norm_sz ||
+                out_len > out_norm_sz - 1U - need_slash - seg_len) {
+                out_norm[0] = '\0';
+                return KIRA_STEAM_ERR_BUFSIZE;
+            }
+            if (need_slash != 0U) {
+                out_norm[out_len++] = '/';
+            }
+            memcpy(out_norm + out_len, seg_start, seg_len);
+            out_len += seg_len;
+            out_norm[out_len] = '\0';
+        }
+        hash = (hash ^ 0x43U) * fnv_prime;
+        for (size_t i = 0U; i < seg_len; i++) {
+            hash = (hash ^ (unsigned char)seg_start[i]) * fnv_prime;
+        }
+        depth++;
+    }
+
+    *out_trace_hash = hash;
+    return KIRA_STEAM_OK;
+}
+
+
+/*
  * Contract: kira_steam_is_safe_path
  *   requires:   path may be NULL or a NUL-terminated string.
  *   ensures:    returns true iff path is non-empty, contains only printable
@@ -2409,6 +2529,43 @@ int kira_steam_compat_selftest(void) {
             goto cleanup;
         }
         close(trav_common_fd);
+    }
+
+    /* Verify iterative ObpLookupObjectName + RESOLVE_BENEATH containment helper */
+    {
+        char norm[128];
+        uint64_t h1 = 0ULL;
+        uint64_t h2 = 0ULL;
+
+        if (kira_nt_resolve_beneath("\\??\\games\\foo\\.\\bar\\..\\baz", 4U, 1U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_OK ||
+            strcmp(norm, "games/foo/baz") != 0 || h1 == 0ULL) {
+            result = KIRA_STEAM_ERR_FORMAT;
+            goto cleanup;
+        }
+        if (kira_nt_resolve_beneath("\\\\?\\games\\foo\\.\\bar\\..\\baz", 4U, 1U,
+                                    norm, sizeof(norm), &h2) != KIRA_STEAM_OK ||
+            strcmp(norm, "games/foo/baz") != 0 || h2 != h1) {
+            result = KIRA_STEAM_ERR_FORMAT;
+            goto cleanup;
+        }
+        if (kira_nt_resolve_beneath("\\??\\..\\escape", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("a/../../escape", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("games/CON.txt", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("games/NUL:ads", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("games/COM9", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("games/LPT1.bin", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("games/ok", 2U, 3U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE) {
+            result = KIRA_STEAM_ERR_UNSAFE;
+            goto cleanup;
+        }
     }
 
     result = KIRA_STEAM_OK;
