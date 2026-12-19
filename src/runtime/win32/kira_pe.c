@@ -1700,14 +1700,14 @@ static int32_t kira_pe_lsm_dot32_scalar(const uint8_t feat[32], const int8_t wei
  *   effects:    none (pure).
  */
 int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
-    if (info == NULL || info->section_count == 0U) {
+    if (info == NULL || info->section_count == 0U ||
+        info->section_count > KIRA_PE_MAX_SECTIONS) {
         return 127;
     }
 
     size_t count = info->section_count;
-    if (count > KIRA_PE_MAX_SECTIONS) {
-        count = KIRA_PE_MAX_SECTIONS;
-    }
+    bool sec_align_ok = kira_huge_truss_is_pow2((size_t)info->section_alignment);
+    uint32_t sec_align = sec_align_ok ? info->section_alignment : 0U;
 
     const uint32_t wx_mask = KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE;
     bool has_wx               = false;
@@ -1729,29 +1729,69 @@ int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
         if (a_exec && a->raw_size == 0U && a->virtual_size > 0U) {
             has_zero_raw_exec = true;
         }
-        if (info->size_of_headers > 0U && a->virtual_address < info->size_of_headers) {
+        if ((info->size_of_headers > 0U && a->virtual_address < info->size_of_headers) ||
+            (sec_align_ok && (a->virtual_address & (sec_align - 1U)) != 0U)) {
             has_unaligned_sec = true;
         }
         uint32_t a_span = (a->virtual_size > a->raw_size) ? a->virtual_size : a->raw_size;
-        if (a_span > 0U && a->virtual_address <= UINT32_MAX - a_span) {
+        if (a->virtual_address > UINT32_MAX - a_span) {
+            has_overlap = true;
+            has_unaligned_sec = true;
+            continue;
+        }
+        if (a_span > 0U) {
             uint32_t a_end = a->virtual_address + a_span;
             if (info->entry_rva != 0U && a_exec &&
                 info->entry_rva >= a->virtual_address &&
                 info->entry_rva < a_end) {
                 entry_ok = true;
             }
-            if (!has_overlap) {
+        }
+        if (!has_overlap) {
+            uint32_t a_ov_span = a_span;
+            if (sec_align_ok) {
+                if (a_ov_span == 0U) {
+                    a_ov_span = sec_align;
+                } else if (a_ov_span > UINT32_MAX - (sec_align - 1U)) {
+                    has_overlap = true;
+                    continue;
+                } else {
+                    a_ov_span = (a_ov_span + (sec_align - 1U)) & ~(sec_align - 1U);
+                }
+            }
+            if (a_ov_span > 0U && a->virtual_address <= UINT32_MAX - a_ov_span) {
+                uint32_t a_ov_end = a->virtual_address + a_ov_span;
                 for (size_t j = i + 1U; j < count; j++) {
                     const kira_pe_section_t *b = &info->sections[j];
                     uint32_t b_span = (b->virtual_size > b->raw_size) ? b->virtual_size : b->raw_size;
-                    if (b_span > 0U && b->virtual_address <= UINT32_MAX - b_span) {
-                        uint32_t b_end = b->virtual_address + b_span;
-                        if (a->virtual_address < b_end && b->virtual_address < a_end) {
+                    if (b->virtual_address > UINT32_MAX - b_span) {
+                        has_overlap = true;
+                        break;
+                    }
+                    uint32_t b_ov_span = b_span;
+                    if (sec_align_ok) {
+                        if (b_ov_span == 0U) {
+                            b_ov_span = sec_align;
+                        } else if (b_ov_span > UINT32_MAX - (sec_align - 1U)) {
+                            has_overlap = true;
+                            break;
+                        } else {
+                            b_ov_span = (b_ov_span + (sec_align - 1U)) & ~(sec_align - 1U);
+                        }
+                    }
+                    if (b_ov_span > 0U && b->virtual_address <= UINT32_MAX - b_ov_span) {
+                        uint32_t b_ov_end = b->virtual_address + b_ov_span;
+                        if (a->virtual_address < b_ov_end && b->virtual_address < a_ov_end) {
                             has_overlap = true;
                             break;
                         }
+                    } else if (b_ov_span > 0U) {
+                        has_overlap = true;
+                        break;
                     }
                 }
+            } else if (a_ov_span > 0U) {
+                has_overlap = true;
             }
         }
     }
@@ -1860,6 +1900,41 @@ static bool pe_truss_info_valid(const kira_pe_info_t *info) {
         info->num_data_dirs > KIRA_PE_MAX_DATA_DIRS) {
         return false;
     }
+    for (size_t i = 0U; i < info->section_count; i++) {
+        const kira_pe_section_t *a = &info->sections[i];
+        uint32_t a_span = (a->raw_size > a->virtual_size) ? a->raw_size : a->virtual_size;
+        if (a_span > 0U && a->virtual_address == 0U) {
+            return false;
+        }
+        if ((a->virtual_address & (info->section_alignment - 1U)) != 0U ||
+            a->virtual_address < info->size_of_headers ||
+            a->virtual_address > UINT32_MAX - a_span ||
+            a->virtual_address >= info->size_of_image ||
+            a->virtual_address + a_span > info->size_of_image) {
+            return false;
+        }
+        uint32_t a_aligned = (a_span == 0U)
+                                 ? info->section_alignment
+                                 : align_up_u32(a_span, info->section_alignment);
+        if (a_aligned == 0U || a->virtual_address > UINT32_MAX - a_aligned) {
+            return false;
+        }
+        uint32_t a_end = a->virtual_address + a_aligned;
+        for (size_t j = 0U; j < i; j++) {
+            const kira_pe_section_t *b = &info->sections[j];
+            uint32_t b_span = (b->raw_size > b->virtual_size) ? b->raw_size : b->virtual_size;
+            uint32_t b_aligned = (b_span == 0U)
+                                     ? info->section_alignment
+                                     : align_up_u32(b_span, info->section_alignment);
+            if (b_aligned == 0U || b->virtual_address > UINT32_MAX - b_aligned) {
+                return false;
+            }
+            uint32_t b_end = b->virtual_address + b_aligned;
+            if (a->virtual_address < b_end && b->virtual_address < a_end) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -1930,10 +2005,11 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
     plan->iat_size        = info->iat_size;
     plan->wx_enforced     = true;
 
-    size_t count = info->section_count;
-    if (count > KIRA_PE_MAX_SECTIONS) {
-        count = KIRA_PE_MAX_SECTIONS;
+    if (info->section_count > KIRA_PE_MAX_SECTIONS) {
+        memset(plan, 0, sizeof(*plan));
+        return KIRA_PE_ERR_SECTIONS;
     }
+    size_t count = info->section_count;
 
     for (size_t i = 0U; i < count; i++) {
         const kira_pe_section_t *s = &info->sections[i];

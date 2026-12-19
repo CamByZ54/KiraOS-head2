@@ -225,7 +225,7 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
         }
     }
 
-    if (free_idx == KIRA_GM_MAX_CLIENTS) {
+    if (free_idx == KIRA_GM_MAX_CLIENTS || mgr->active_count >= KIRA_GM_MAX_CLIENTS) {
         return KIRA_GM_ERR_FULL;
     }
 
@@ -368,7 +368,7 @@ int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
  * Contract: kira_gm_mask_popcount
  *   requires:   none.
  *   ensures:    returns exact count of set bits in mask in [0, 64].
- *   terminates: bounded by 64 iterations.
+ *   terminates: constant time.
  *   effects:    none.
  */
 uint32_t kira_gm_mask_popcount(uint64_t mask) {
@@ -1034,7 +1034,7 @@ static void kira_gm_apply_sched_pid(pid_t pid,
  * Contract: kira_gm_apply_sched_self
  *   requires:   plan != NULL and rep != NULL.
  *   ensures:    applies EEVDF sched_setattr on current process with setpriority() fallback on unprivileged kernels.
- *   terminates: constant time (at most two syscalls).
+ *   terminates: constant time (at most three syscalls).
  *   effects:    mutates current process scheduler attributes and *rep.
  */
 static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,

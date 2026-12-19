@@ -2949,20 +2949,28 @@ kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
             break;
         }
         if (cur_slot == handle.index) {
-            uint32_t cur = pos;
+            uint32_t hole = pos;
+            uint32_t scan = (hole + 1U) & mask;
             for (uint32_t shift = 0U; shift < hash_cap; ++shift) {
-                uint32_t next = (cur + 1U) & mask;
-                uint32_t next_slot = buckets[next];
+                uint32_t next_slot = buckets[scan];
                 if (next_slot == KIRA_DXVK_HASH_EMPTY) {
-                    buckets[cur] = KIRA_DXVK_HASH_EMPTY;
+                    buckets[hole] = KIRA_DXVK_HASH_EMPTY;
                     break;
                 }
-                uint32_t ideal = kira_dxvk_pso_hash32(&tbl->slots[next_slot].pso_key) & mask;
-                if (((cur - ideal) & mask) < ((next - ideal) & mask)) {
-                    buckets[cur] = next_slot;
-                    cur = next;
+                if (next_slot >= tbl->capacity) {
+                    buckets[hole] = KIRA_DXVK_HASH_EMPTY;
+                    return KIRA_DXVK_ERR_INVALID_VALUE;
                 }
+                uint32_t ideal = kira_dxvk_pso_hash32(&tbl->slots[next_slot].pso_key) & mask;
+                uint32_t dist_hole = (hole - ideal) & mask;
+                uint32_t dist_scan = (scan - ideal) & mask;
+                if (dist_scan > dist_hole) {
+                    buckets[hole] = next_slot;
+                    hole = scan;
+                }
+                scan = (scan + 1U) & mask;
             }
+            buckets[hole] = KIRA_DXVK_HASH_EMPTY;
             break;
         }
         pos = (pos + 1U) & mask;

@@ -3038,17 +3038,46 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
     return KIRA_REG_OK;
 }
 
-#define KIRA_NT_IDX_SIG_IR     0x6972u /* 'ir' / "ri" index root */
-#define KIRA_NT_IDX_SIG_IL     0x696Cu /* 'il' / "li" index leaf */
-#define KIRA_NT_IDX_SIG_FL     0x666Cu /* 'fl' / "lf" fast leaf */
-#define KIRA_NT_IDX_SIG_HL     0x686Cu /* 'hl' / "lh" hash leaf */
-#define KIRA_NT_IDX_MAX_STACK  256u
-#define KIRA_NT_IDX_MAX_STEPS  65536u
+#define KIRA_NT_IDX_SIG_IR        0x6972u /* 'ir' / "ri" index root */
+#define KIRA_NT_IDX_SIG_IL        0x696Cu /* 'il' / "li" index leaf */
+#define KIRA_NT_IDX_SIG_FL        0x666Cu /* 'fl' / "lf" fast leaf */
+#define KIRA_NT_IDX_SIG_HL        0x686Cu /* 'hl' / "lh" hash leaf */
+#define KIRA_NT_IDX_MAX_STACK     256u
+#define KIRA_NT_IDX_MAX_STEPS     65536u
+#define KIRA_NT_IDX_VISITED_CAP   512u
+#define KIRA_NT_IDX_VISITED_EMPTY 0xFFFFFFFFu
 
 typedef struct {
     uint32_t cell_off;
     uint32_t depth;
 } kira_nt_idx_frame_t;
+
+/*
+ * Contract: kira_nt_idx_visited_insert
+ *   requires:   visited != NULL with length cap (power of two);
+ *               cell_off != KIRA_NT_IDX_VISITED_EMPTY.
+ *   ensures:    inserts cell_off into the open-addressing hash set and returns 1
+ *               if absent; returns 0 if already present (cycle or duplicate cell);
+ *               returns -1 if the table is full.
+ *   terminates: bounded by cap linear-probe iterations.
+ *   effects:    mutates at most one slot in visited[].
+ */
+static int kira_nt_idx_visited_insert(uint32_t *visited, uint32_t cap, uint32_t cell_off) {
+    uint32_t mask = cap - 1u;
+    uint32_t idx = ((cell_off >> 2u) * 2654435761u) & mask;
+    for (uint32_t probe = 0u; probe < cap; ++probe) {
+        uint32_t slot = visited[idx];
+        if (slot == cell_off) {
+            return 0;
+        }
+        if (slot == KIRA_NT_IDX_VISITED_EMPTY) {
+            visited[idx] = cell_off;
+            return 1;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return -1;
+}
 
 /*
  * Contract: kira_nt_hive_validate_index
@@ -3057,8 +3086,10 @@ typedef struct {
  *               'fl' 0x666c, 'hl' 0x686c) starting at cell_off within hive bins bounds,
  *               verifying allocated cell headers, entry array bounds, child/key cell
  *               bounds, and depth <= min(max_depth, KIRA_NT_IDX_MAX_STACK - 1) with
- *               bounded step count (zero recursion, < 4 KiB stack).
- *   terminates: bounded by KIRA_NT_IDX_MAX_STEPS (65536 iterations).
+ *               stack-local visited-cell cycle detection for 'ir' cells and bounded step
+ *               count (zero recursion, < 8 KiB stack).
+ *   terminates: bounded by KIRA_NT_IDX_MAX_STEPS (65536 iterations) and
+ *               KIRA_NT_IDX_VISITED_CAP (512 distinct 'ir' cells).
  *   effects:    none (pure read-only validation).
  */
 int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_off, uint32_t max_depth) {
@@ -3086,6 +3117,10 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
                              : (KIRA_NT_IDX_MAX_STACK - 1u);
 
     kira_nt_idx_frame_t stack[KIRA_NT_IDX_MAX_STACK];
+    uint32_t visited[KIRA_NT_IDX_VISITED_CAP];
+    for (uint32_t vi = 0u; vi < KIRA_NT_IDX_VISITED_CAP; ++vi) {
+        visited[vi] = KIRA_NT_IDX_VISITED_EMPTY;
+    }
     uint32_t sp = 0u;
     uint32_t steps = 0u;
 
@@ -3123,6 +3158,13 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
         uint16_t count = reg_read_le16(payload + 2u);
 
         if (sig == KIRA_NT_IDX_SIG_IR) {
+            int vis_rc = kira_nt_idx_visited_insert(visited, KIRA_NT_IDX_VISITED_CAP, cur_off);
+            if (vis_rc == 0) {
+                return KIRA_REG_ERR_SYNTAX; /* cyclic or duplicate 'ir' cell */
+            }
+            if (vis_rc < 0) {
+                return KIRA_REG_ERR_OVERFLOW; /* visited set exhausted */
+            }
             if ((uint32_t)count > (payload_len - 4u) / 4u) {
                 return KIRA_REG_ERR_OVERFLOW;
             }

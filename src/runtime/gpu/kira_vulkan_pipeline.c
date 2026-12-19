@@ -1178,7 +1178,8 @@ kira_vkpipe_status_t kira_vkpipe_slab_put(
     uint32_t stage_mask,
     const void *blob,
     size_t blob_size) {
-    if (store == NULL || key_sha256 == NULL || store->buckets == NULL || store->bucket_count == 0u) {
+    if (store == NULL || key_sha256 == NULL || store->buckets == NULL ||
+        store->bucket_count == 0u || store->max_entries == 0u || store->max_bytes == 0u) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
     if (!kira_vkpipe_stage_mask_valid(stage_mask) || blob == NULL || blob_size == 0u) {
@@ -1272,6 +1273,12 @@ kira_vkpipe_status_t kira_vkpipe_slab_get(
     size_t out_cap,
     size_t *out_size,
     uint32_t *out_stage_mask) {
+    if (out_size != NULL) {
+        *out_size = 0u;
+    }
+    if (out_stage_mask != NULL) {
+        *out_stage_mask = 0u;
+    }
     if (store == NULL || key_sha256 == NULL || store->buckets == NULL || store->bucket_count == 0u) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
@@ -1337,6 +1344,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0u;
+    }
     if (store == NULL || store->buckets == NULL) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
@@ -1347,10 +1357,10 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     if (needed == 0u) {
         return KIRA_VKPIPE_ERR_TOO_LARGE;
     }
-    if (out_written != NULL) {
-        *out_written = needed;
-    }
     if (out_buf == NULL || out_cap < needed) {
+        if (out_written != NULL) {
+            *out_written = needed;
+        }
         return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1845,7 +1855,8 @@ kira_vkpipe_status_t kira_vkpipe_put(
     uint32_t stage_mask,
     const void *blob,
     size_t blob_size) {
-    if (cache == NULL || cache->buckets == NULL || cache->bucket_count == 0u) {
+    if (cache == NULL || cache->buckets == NULL || cache->bucket_count == 0u ||
+        cache->max_entries == 0u || cache->max_bytes == 0u) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
     if (!kira_vkpipe_stage_mask_valid(stage_mask)) {
@@ -1944,6 +1955,12 @@ kira_vkpipe_status_t kira_vkpipe_get(
     size_t out_cap,
     size_t *out_size,
     uint32_t *out_stage_mask) {
+    if (out_size != NULL) {
+        *out_size = 0u;
+    }
+    if (out_stage_mask != NULL) {
+        *out_stage_mask = 0u;
+    }
     if (cache == NULL || cache->buckets == NULL || cache->bucket_count == 0u) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
@@ -2093,6 +2110,9 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
     uint8_t *out_buf,
     size_t out_cap,
     size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0u;
+    }
     if (cache == NULL || cache->buckets == NULL) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
@@ -2104,10 +2124,10 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
     if (needed == 0u) {
         return KIRA_VKPIPE_ERR_TOO_LARGE;
     }
-    if (out_written != NULL) {
-        *out_written = needed;
-    }
     if (out_buf == NULL || out_cap < needed) {
+        if (out_written != NULL) {
+            *out_written = needed;
+        }
         return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -2613,11 +2633,15 @@ static kira_vkpipe_status_t kira_vkpipe_read_bounded_fd(
     kira_huge_buf_t *out_buf,
     size_t *out_len) {
 #if defined(__unix__) || defined(__APPLE__)
+    if (out_buf != NULL) {
+        memset(out_buf, 0, sizeof(*out_buf));
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
     if (fd < 0 || max_file_bytes == 0u || out_buf == NULL || out_len == NULL) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
-    memset(out_buf, 0, sizeof(*out_buf));
-    *out_len = 0u;
 
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {

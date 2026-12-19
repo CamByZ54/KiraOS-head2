@@ -1490,7 +1490,9 @@ int kira_steam_scan_steamapps(const char *dir_path,
             close(fd);
             continue;
         }
-        if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)(SIZE_MAX - 1U)) {
+        if (st.st_size <= 0 ||
+            (uint64_t)st.st_size > (uint64_t)KIRA_STEAM_MAX_ACF_BYTES ||
+            (uint64_t)st.st_size > (uint64_t)(SIZE_MAX - 1U)) {
             close(fd);
             continue;
         }
@@ -2204,16 +2206,16 @@ int kira_steam_compat_selftest(void) {
     }
 
     int result = KIRA_STEAM_ERR_IO;
-    char proton_dir[256];
-    char proton_bin[256];
-    char proton_evil[256];
-    char steamapps[256];
-    char common_dir[256];
-    char game_dir[256];
-    char sym_game_dir[256];
-    char compat_dir[256];
-    char app_compat[256];
-    char sym_compat[256];
+    char proton_dir[128];
+    char proton_bin[128];
+    char proton_evil[128];
+    char steamapps[128];
+    char common_dir[128];
+    char game_dir[128];
+    char sym_game_dir[128];
+    char compat_dir[128];
+    char app_compat[128];
+    char sym_compat[128];
 
     if (snprintf(proton_dir, sizeof(proton_dir), "%s/proton_dir", root) >= (int)sizeof(proton_dir) ||
         snprintf(proton_bin, sizeof(proton_bin), "%s/proton", proton_dir) >= (int)sizeof(proton_bin) ||

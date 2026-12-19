@@ -138,6 +138,9 @@ static const kira_shim_pe_attr_t k_shimdb_entry_pins[] = {
     { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, KIRA_SHIM_PIN_NONE, {0} },
     { 0u, 0u, 0u, 0u, 0u, 0u, 2u, 0u, KIRA_SHIM_PIN_SUBSYSTEM, {0} }
 };
+_Static_assert(sizeof(k_shimdb_entry_pins) / sizeof(k_shimdb_entry_pins[0]) ==
+                   sizeof(k_shimdb_entries) / sizeof(k_shimdb_entries[0]),
+               "k_shimdb_entry_pins length must match k_shimdb_entries");
 
 /*
  * Sorted 64-bit ((fnv1a << 32) | crc32c) index over k_shimdb_entries[] for
@@ -1556,6 +1559,9 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
                                size_t strtab_end, const char *base,
                                const kira_shim_pe_attr_t *pe_attr,
                                kira_shim_plan_t *out) {
+    if (!raw || !base || !out || exe_off >= db_end || strtab_off > strtab_end) {
+        return -1;
+    }
     uint16_t root_tag = 0u;
     size_t root_pay = 0u;
     size_t root_end = 0u;
@@ -1683,6 +1689,10 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
                                      size_t strtab_end, const char *base,
                                      const kira_shim_pe_attr_t *pe_attr,
                                      kira_shim_plan_t *out) {
+    if (!raw || !base || !out || bits_len == 0u ||
+        (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u || db_off > db_end) {
+        return -1;
+    }
     size_t base_len = bounded_strnlen(base, KIRA_SHIMDB_MAX_BASENAME_LEN);
     if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
         return -1;
@@ -1705,8 +1715,9 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
         }
     }
 
+    size_t idx = lo;
     uint32_t scanned = 0u;
-    for (size_t idx = lo; idx < entry_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
+    for (; idx < entry_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;
          idx++, scanned++) {
         const uint8_t *rec = raw + bits_off + idx * KIRA_SDB_INDEX_REC_BYTES;
         uint64_t rk = sdb_read_u64_le(rec);
@@ -1727,6 +1738,10 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
         if (ev > 0) {
             return 0;
         }
+    }
+    if (scanned == KIRA_SHIMDB_MAX_COLLISION_SCAN && idx < entry_count &&
+        sdb_read_u64_le(raw + bits_off + idx * KIRA_SDB_INDEX_REC_BYTES) == key64) {
+        return -1;
     }
     return 0;
 }

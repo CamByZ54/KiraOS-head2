@@ -1005,6 +1005,7 @@ kira_vksync_status_t kira_vksync_sem_query(const kira_vksync_sem_pool_t *pool,
     if (pool == NULL || out_value == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
+    *out_value = 0u;
     if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
         return KIRA_VKSYNC_ERR_NOT_FOUND;
     }
@@ -1100,12 +1101,12 @@ kira_vksync_status_t kira_vksync_sem_wait_arm(kira_vksync_sem_pool_t *pool,
     if (pool == NULL || out_waiter == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
+    memset(out_waiter, 0, sizeof(*out_waiter));
     if (sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[sem_id].active) {
         return KIRA_VKSYNC_ERR_NOT_FOUND;
     }
 
     kira_vksync_sem_t *sem = &pool->slots[sem_id];
-    memset(out_waiter, 0, sizeof(*out_waiter));
     out_waiter->sem_id = sem_id;
     out_waiter->wait_value = wait_value;
     out_waiter->deadline_ns = deadline_ns;
@@ -1768,6 +1769,12 @@ kira_vksync_status_t kira_vksync_graph_arena_compile(
     kira_vksync_schedule_t *out_schedule) {
     const kira_vksync_graph_t *g = kira_vksync_graph_arena_ptr(arena);
     if (g == NULL) {
+        if (out_schedule != NULL) {
+            memset(out_schedule, 0, sizeof(*out_schedule));
+            for (uint32_t q = 0u; q < KIRA_VKSYNC_QUEUE_COUNT; ++q) {
+                out_schedule->queue_sem_ids[q] = KIRA_VKSYNC_INVALID_ID;
+            }
+        }
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     return kira_vksync_graph_compile(g, sem_pool, out_schedule);
@@ -2172,6 +2179,7 @@ static kira_vksync_status_t kahn_topo_sort(
     memset(in_deg, 0, sizeof(in_deg));
     memset(visited, 0, sizeof(visited));
     memset(out_rank, 0, sizeof(uint32_t) * KIRA_VKSYNC_MAX_PASSES);
+    *out_cycle_count = 0u;
 
     for (uint32_t u = 0; u < n; ++u) {
         for (uint32_t v = 0; v < n; ++v) {
@@ -2320,13 +2328,14 @@ kira_vksync_status_t kira_vksync_graph_compile(
     if (graph == NULL || out_schedule == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
-    if (sem_pool != NULL && sem_pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
-        return KIRA_VKSYNC_ERR_INVALID_ARG;
-    }
 
     memset(out_schedule, 0, sizeof(*out_schedule));
     for (uint32_t q = 0; q < KIRA_VKSYNC_QUEUE_COUNT; ++q) {
         out_schedule->queue_sem_ids[q] = KIRA_VKSYNC_INVALID_ID;
+    }
+
+    if (sem_pool != NULL && sem_pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
     if (graph->pass_count > KIRA_VKSYNC_MAX_PASSES ||

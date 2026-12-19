@@ -1416,6 +1416,10 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
                                            size_t *buf_len,
                                            size_t needed_bytes,
                                            bool *out_eof) {
+    if (ring == NULL || buf_pos == NULL || buf_len == NULL || out_eof == NULL ||
+        *buf_pos > *buf_len || *buf_len > ring_cap) {
+        return KIRA_SPV_ERR_INVALID_ARG;
+    }
     if (needed_bytes > ring_cap) {
         return KIRA_SPV_ERR_OVERFLOW;
     }
@@ -1619,7 +1623,9 @@ bool kira_spv_has_capability(const kira_spv_module_t *mod, uint32_t capability) 
     if (bit != 0u) {
         return (mod->capability_mask & bit) != 0u;
     }
-    for (size_t i = 0u; i < mod->capability_count; ++i) {
+    size_t cap_n = (mod->capability_count <= KIRA_SPV_MAX_CAPABILITIES)
+                       ? mod->capability_count : KIRA_SPV_MAX_CAPABILITIES;
+    for (size_t i = 0u; i < cap_n; ++i) {
         if (mod->capabilities[i] == capability) {
             return true;
         }
@@ -1639,8 +1645,14 @@ const kira_spv_entry_point_t *kira_spv_find_entry_point(const kira_spv_module_t 
     if (!mod || !name) {
         return NULL;
     }
-    for (size_t i = 0u; i < mod->entry_point_count; ++i) {
-        if (strcmp(mod->entry_points[i].name, name) == 0) {
+    size_t name_len = strnlen(name, KIRA_SPV_ENTRY_NAME_MAX);
+    if (name_len >= KIRA_SPV_ENTRY_NAME_MAX) {
+        return NULL;
+    }
+    size_t ep_n = (mod->entry_point_count <= KIRA_SPV_MAX_ENTRY_POINTS)
+                      ? mod->entry_point_count : KIRA_SPV_MAX_ENTRY_POINTS;
+    for (size_t i = 0u; i < ep_n; ++i) {
+        if (strncmp(mod->entry_points[i].name, name, KIRA_SPV_ENTRY_NAME_MAX) == 0) {
             return &mod->entry_points[i];
         }
     }
@@ -1661,7 +1673,9 @@ bool kira_spv_get_decoration(const kira_spv_module_t *mod,
     if (!mod) {
         return false;
     }
-    for (size_t i = 0u; i < mod->decoration_count; ++i) {
+    size_t dec_n = (mod->decoration_count <= KIRA_SPV_MAX_DECORATIONS)
+                       ? mod->decoration_count : KIRA_SPV_MAX_DECORATIONS;
+    for (size_t i = 0u; i < dec_n; ++i) {
         if (mod->decorations[i].target_id == target_id &&
             mod->decorations[i].decoration == decoration) {
             if (out_literal) {
@@ -2053,8 +2067,12 @@ static int8_t kira_spv_module_anomaly_i8(const kira_spv_module_t *mod) {
                            : mod->overflow_decoration_count;
         score += ovf;
     }
-    score += (uint32_t)((mod->capability_count * 24u) / KIRA_SPV_MAX_CAPABILITIES);
-    score += (uint32_t)((mod->entry_point_count * 24u) / KIRA_SPV_MAX_ENTRY_POINTS);
+    size_t cap_n = (mod->capability_count <= KIRA_SPV_MAX_CAPABILITIES)
+                       ? mod->capability_count : KIRA_SPV_MAX_CAPABILITIES;
+    size_t ep_n  = (mod->entry_point_count <= KIRA_SPV_MAX_ENTRY_POINTS)
+                       ? mod->entry_point_count : KIRA_SPV_MAX_ENTRY_POINTS;
+    score += (uint32_t)((cap_n * 24u) / KIRA_SPV_MAX_CAPABILITIES);
+    score += (uint32_t)((ep_n * 24u) / KIRA_SPV_MAX_ENTRY_POINTS);
     return (score > 127u) ? (int8_t)127 : (int8_t)score;
 }
 

@@ -1739,7 +1739,12 @@ kira_vkmem_status_t kira_vkmem_res_table_init(
     kira_vkmem_res_table_t *tbl,
     kira_vkmem_pool_t *pool,
     uint32_t capacity) {
-    if (tbl == NULL || pool == NULL || !pool->initialized || capacity == 0u) {
+    if (tbl == NULL) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    memset(tbl, 0, sizeof(*tbl));
+
+    if (pool == NULL || !pool->initialized || capacity == 0u) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
     size_t req_bytes = (size_t)capacity * sizeof(kira_vkmem_res_slot_t);
@@ -1760,7 +1765,6 @@ kira_vkmem_status_t kira_vkmem_res_table_init(
         return KIRA_VKMEM_ERR_HOST_OOM;
     }
 
-    memset(tbl, 0, sizeof(*tbl));
     tbl->pool = pool;
     tbl->arena = arena;
     tbl->slots = (kira_vkmem_res_slot_t *)arena->buf.ptr;
@@ -2215,7 +2219,7 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
-    kira_vkmem_res_table_t res_tbl;
+    kira_vkmem_res_table_t res_tbl = {0};
     if (kira_vkmem_res_table_init(&res_tbl, &pool, 4u) != KIRA_VKMEM_OK ||
         res_tbl.arena == NULL ||
         !kira_huge_truss_buf_valid(&res_tbl.arena->buf, KIRA_HUGEPAGE_SIZE)) {
