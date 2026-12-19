@@ -3,6 +3,7 @@
 #endif
 
 #include "kira_fhr_ring.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -54,6 +55,9 @@ int kira_fhr_ring_create(int *out_memfd, kira_fhr_shm_t **out_shm) {
         close(fd);
         return err;
     }
+
+    /* Best-effort 2 MiB MADV_HUGEPAGE advisory; no-op while KIRA_FHR_SHM_SIZE < 2 MiB. */
+    (void)kira_huge_advise_region(addr, KIRA_FHR_SHM_SIZE);
 
     kira_fhr_shm_t *shm = (kira_fhr_shm_t *)addr;
     memset(shm, 0, sizeof(*shm));

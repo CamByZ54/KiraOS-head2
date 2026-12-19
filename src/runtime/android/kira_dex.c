@@ -419,6 +419,10 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
     void *mapped = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
     if (mapped != MAP_FAILED) {
         close(fd);
+        if (!kira_huge_truss_range_valid(mapped, len)) {
+            (void)munmap(mapped, len);
+            return KIRA_DEX_ERR_IO;
+        }
         if (len >= KIRA_HUGEPAGE_SIZE) {
             (void)kira_huge_advise_region(mapped, len);
         }

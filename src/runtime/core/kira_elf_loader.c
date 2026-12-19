@@ -986,6 +986,39 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
 }
 
 /*
+ * Issue a 2 MiB MADV_HUGEPAGE advisory strictly on the maximal 2 MiB-aligned
+ * interior sub-range of [base, base + len).
+ *
+ * Contract:
+ *   requires:   base == NULL || base[0..len-1] is a valid mapped region.
+ *   ensures:    Returns true iff an interior >= 2 MiB range exists, is 2 MiB-aligned,
+ *               and kira_huge_advise_tier(..., KIRA_HUGE_TIER_2M) succeeds.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Best-effort madvise(MADV_HUGEPAGE) syscall only; never mutates bytes.
+ */
+static bool elr_advise_hugepage_aligned(uint8_t *base, size_t len) {
+    if (!kira_huge_truss_range_valid(base, len) || len < KIRA_HUGEPAGE_SIZE) {
+        return false;
+    }
+    uintptr_t start = (uintptr_t)base;
+    uintptr_t end = start + (uintptr_t)len;
+    uintptr_t mask = (uintptr_t)(KIRA_HUGEPAGE_SIZE - 1U);
+    if (start > UINTPTR_MAX - mask) {
+        return false;
+    }
+    uintptr_t aligned_start = (start + mask) & ~mask;
+    uintptr_t aligned_end = end & ~mask;
+    if (aligned_start >= aligned_end) {
+        return false;
+    }
+    size_t aligned_len = (size_t)(aligned_end - aligned_start);
+    if (aligned_len < KIRA_HUGEPAGE_SIZE) {
+        return false;
+    }
+    return kira_huge_advise_tier((void *)aligned_start, aligned_len, KIRA_HUGE_TIER_2M);
+}
+
+/*
  * Validate and materialize a PT_LOAD mapping plan into mem_buf.
  * When already_zeroed is true (fresh anonymous mmap arena), skips redundant
  * zero-fills on untouched BSS pages to minimize Peak RSS and cold-start latency.
@@ -1093,14 +1126,14 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
         }
     }
 
-    /* Materialize segments: advise 2 MiB THP on >=2 MiB mappings, zero padding/BSS, copy file bytes */
+    /* Materialize segments: advise 2 MiB THP on aligned >=2 MiB sub-ranges, zero padding/BSS, copy file bytes */
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
         size_t map_off = (size_t)(seg->map_vaddr - mem_base_vaddr);
         size_t map_len = (size_t)seg->map_size;
 
         if (seg->map_size >= (uint64_t)KIRA_HUGEPAGE_SIZE) {
-            (void)kira_huge_advise_region(mem_buf + map_off, map_len);
+            (void)elr_advise_hugepage_aligned(mem_buf + map_off, map_len);
         }
 
         if (seg->copy_bytes == 0ULL) {

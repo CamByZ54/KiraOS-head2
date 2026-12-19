@@ -948,9 +948,29 @@ bool kira_apk_abi_compatible(uint32_t apk_abi_flags, uint32_t host_abi_mask, boo
 }
 
 /*
+ * Contract: kira_apk_zip_pressure_i8
+ *   requires:   none.
+ *   ensures:    zero-float INT8 expansion-pressure score in [0, 127]:
+ *               0 when uncomp_bytes <= comp_bytes; 127 when comp_bytes == 0 and
+ *               uncomp_bytes > 0 or ratio >= 127; else integer floor(uncomp/comp).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t kira_apk_zip_pressure_i8(uint64_t comp_bytes, uint64_t uncomp_bytes) {
+    if (uncomp_bytes <= comp_bytes) {
+        return 0;
+    }
+    if (comp_bytes == 0u) {
+        return 127;
+    }
+    uint64_t ratio = uncomp_bytes / comp_bytes;
+    return ratio >= 127u ? (int8_t)127 : (int8_t)ratio;
+}
+
+/*
  * Contract: kira_apk_verify_selftest
  *   requires:   none.
- *   ensures:    verifies APK Signing Block v2/v3 and ABI compatibility invariants.
+ *   ensures:    verifies APK Signing Block v2/v3, ABI compatibility, and zip-pressure invariants.
  *   terminates: O(1).
  *   effects:    none (uses bounded stack buffer only).
  */
@@ -972,5 +992,10 @@ int kira_apk_verify_selftest(void) {
     if (!kira_apk_abi_compatible(KIRA_ABI_ARM64_V8A, KIRA_ABI_ARM64_V8A, false) || !kira_apk_abi_compatible(KIRA_ABI_X86_64, KIRA_ABI_X86_64, false) ||
         kira_apk_abi_compatible(KIRA_ABI_ARM64_V8A, KIRA_ABI_X86_64, false) || !kira_apk_abi_compatible(KIRA_ABI_ARM64_V8A, KIRA_ABI_X86_64, true) ||
         kira_apk_abi_compatible(KIRA_ABI_X86, KIRA_ABI_ARM64_V8A, true) || !kira_apk_abi_compatible(KIRA_ABI_NONE, KIRA_ABI_ARM64_V8A, false)) return -6;
+    if (kira_apk_zip_pressure_i8(0u, 0u) != 0 ||
+        kira_apk_zip_pressure_i8(1024u, 512u) != 0 ||
+        kira_apk_zip_pressure_i8(0u, 64u) != 127 ||
+        kira_apk_zip_pressure_i8(100u, 500u) != 5 ||
+        kira_apk_zip_pressure_i8(1u, 200u) != 127) return -7;
     return KIRA_APK_OK;
 }

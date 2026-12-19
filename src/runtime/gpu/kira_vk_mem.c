@@ -1633,7 +1633,10 @@ static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
     }
     uint32_t util_q7 = kira_vkmem_ratio_scaled(pool->used_bytes, pool->total_size, 127u);
     uint32_t frag_q7 = 0u;
-    if (pool->free_bytes > 0u && pool->free_bitmap != 0u) {
+    if (pool->free_bytes > 0u) {
+        if (pool->free_bitmap == 0u) {
+            return 127;
+        }
         uint32_t hi_bucket = kira_vkmem_msb64((uint64_t)pool->free_bitmap);
         uint64_t largest_free = 0u;
         for (const kira_vkmem_block_t *curr = pool->free_buckets[hi_bucket];
@@ -1642,6 +1645,9 @@ static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
             if (curr->size > largest_free) {
                 largest_free = curr->size;
             }
+        }
+        if (largest_free == 0u || largest_free > pool->free_bytes) {
+            return 127;
         }
         uint32_t largest_q7 = kira_vkmem_ratio_scaled(largest_free, pool->free_bytes, 127u);
         frag_q7 = (127u >= largest_q7) ? (127u - largest_q7) : 0u;
@@ -2257,7 +2263,12 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
 
+    uint32_t saved_bitmap = pool.free_bitmap;
+    pool.free_bitmap = 0u;
+    bool fail_closed_bitmap = (kira_vkmem_pressure_anomaly_i8(&pool) == 127);
+    pool.free_bitmap = saved_bitmap;
     if (kira_vkmem_pressure_anomaly_i8(NULL) != 127 ||
+        !fail_closed_bitmap ||
         kira_vkmem_pressure_anomaly_i8(&pool) >= 64) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;

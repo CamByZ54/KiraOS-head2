@@ -586,6 +586,9 @@ int8_t kira_l3_ring_pressure_q7(const kira_l3_ring_t *ring) {
     if (!kira_l3_ring_is_valid(ring)) {
         return (int8_t)127;
     }
+    if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t used = head - tail;
@@ -2540,6 +2543,8 @@ int kira_unp_selftest(void) {
     if (kira_l3_ring_csq_insert(&ring, 0x3333ULL, 4096u, 0u, &tok3) != KIRA_UNP_OK ||
         kira_l3_ring_csq_cancel_all(&ring) != 1u ||
         kira_l3_ring_csq_state(&ring, tok3) != KIRA_L3_REQ_CANCELED ||
+        kira_l3_ring_pressure_q7(&ring) != 127 ||
+        kira_l3_ring_backpressure_action(&ring) != KIRA_L3_BP_BACKPRESSURE ||
         kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u) != 127 ||
         kira_l3_ring_csq_insert(&ring, 0x4444ULL, 4096u, 0u, &tok3) != KIRA_UNP_ERR_REMOVING) {
         kira_l3_ring_destroy(&ring);

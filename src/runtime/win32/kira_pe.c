@@ -3596,6 +3596,50 @@ static int kira_pe_validate_and_map_arena(const kira_pe_info_t *info,
     return KIRA_PE_OK;
 }
 
+/*
+ * Contract: kira_pe_section_pressure_i8
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns deterministic 0-float INT8 Q0.7 pressure score in
+ *               [0, 127] combining section-table occupancy, virtual-over-raw
+ *               RSS expansion ratio, and 2 MiB HugePage alignment tail waste.
+ *               Returns 127 (fail-closed) on NULL or out-of-range section_count.
+ *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    none (pure, 0 B stack buffers).
+ */
+static int8_t kira_pe_section_pressure_i8(const kira_pe_info_t *info) {
+    if (info == NULL || info->section_count > KIRA_PE_MAX_SECTIONS) {
+        return 127;
+    }
+
+    uint32_t score = (uint32_t)(((uint64_t)info->section_count * 48ULL) /
+                                (uint64_t)KIRA_PE_MAX_SECTIONS);
+
+    uint64_t total_raw  = 0ULL;
+    uint64_t total_virt = 0ULL;
+    for (size_t i = 0U; i < (size_t)info->section_count; i++) {
+        total_raw  += (uint64_t)info->sections[i].raw_size;
+        total_virt += (uint64_t)info->sections[i].virtual_size;
+    }
+    if (total_virt > total_raw && total_virt > 0ULL) {
+        uint64_t delta = total_virt - total_raw;
+        score += (uint32_t)((delta * 48ULL) / total_virt);
+    }
+
+    if (info->size_of_image >= (uint32_t)KIRA_HUGEPAGE_SIZE) {
+        uint64_t img = (uint64_t)info->size_of_image;
+        uint64_t rem = img & (uint64_t)(KIRA_HUGEPAGE_SIZE - 1U);
+        if (rem != 0ULL) {
+            uint64_t tail_waste = (uint64_t)KIRA_HUGEPAGE_SIZE - rem;
+            score += (uint32_t)((tail_waste * 31ULL) / (uint64_t)KIRA_HUGEPAGE_SIZE);
+        }
+    }
+
+    if (score > 127U) {
+        score = 127U;
+    }
+    return (int8_t)score;
+}
+
 /* -------------------------------------------------------------------------- */
 
 /*
@@ -3866,6 +3910,22 @@ int kira_pe_selftest_layer3(void) {
         return -35;
     }
     kira_huge_free(&huge_arena);
+
+    /* Zero-float INT8 section-pressure & 2 MiB HugePage tail-waste guard check */
+    if (kira_pe_section_pressure_i8(NULL) != 127) {
+        return -36;
+    }
+    int8_t clean_pressure = kira_pe_section_pressure_i8(&info);
+    if (clean_pressure < 0 || clean_pressure >= 32) {
+        return -36;
+    }
+    bad_align = info;
+    bad_align.size_of_image = (uint32_t)KIRA_HUGEPAGE_SIZE + 4096U;
+    bad_align.sections[0].raw_size = 0U;
+    bad_align.sections[0].virtual_size = 0x10000U;
+    if (kira_pe_section_pressure_i8(&bad_align) <= clean_pressure) {
+        return -36;
+    }
 
     /* Fail-closed regression: overlapping virtual section ranges must be rejected */
     wr_u32_le(pe, s1 + 12U, 0x1000U); /* .rdata overlaps .text at 0x1000 */

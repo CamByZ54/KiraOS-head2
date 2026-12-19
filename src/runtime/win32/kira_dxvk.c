@@ -745,6 +745,32 @@ static int8_t dxvk_cache_ingest_pressure_i8(size_t cache_bytes,
 }
 
 /*
+ * Contract: dxvk_cache_residency_should_reclaim_i8
+ *   requires:   none.
+ *   ensures:    0-float INT8 cache-residency guard deciding whether a HugePage
+ *               arena should release physical pages via MADV_DONTNEED. Returns
+ *               true iff arena is mapped (>= 64 KiB) and either pressure_q7 is
+ *               out-of-range/critical (>= 96) or hotness_i8 is at/below the
+ *               clamped floor (never triggers on active hot arenas < 96 pressure).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool dxvk_cache_residency_should_reclaim_i8(const kira_huge_buf_t *arena,
+                                                   int8_t pressure_q7,
+                                                   int8_t hotness_i8,
+                                                   int8_t cold_floor_i8) {
+    if (arena == NULL || arena->ptr == NULL || arena->mapped_len < KIRA_MTHP_64K_SIZE) {
+        return false;
+    }
+    if (pressure_q7 < 0 || pressure_q7 >= 96) {
+        return true;
+    }
+    int8_t floor_v = (cold_floor_i8 < 0) ? (int8_t)0 : cold_floor_i8;
+    int8_t hot_v = (hotness_i8 < 0) ? (int8_t)0 : hotness_i8;
+    return (hot_v <= floor_v) && (pressure_q7 >= 64);
+}
+
+/*
  * Contract: kira_dxvk_cache_inspect
  *   requires:   buf != NULL, out_report != NULL, and len <= KIRA_DXVK_MAX_CACHE_BYTES.
  *   ensures:    validates header, entry bounds, overflow limits, and optional SHA-1 hashes.
@@ -3439,6 +3465,18 @@ int kira_dxvk_layer3_selftest(void) {
         int8_t cold = kira_dxvk_ring_hotness_step_i8(4, false);
         if (cold != 0 || !kira_dxvk_ring_should_evict_i8(cold, KIRA_DXVK_DCI_INV_NONE, 8)) {
             rc = -24;
+        }
+        int8_t p_ok = dxvk_cache_ingest_pressure_i8(KIRA_HUGEPAGE_SIZE, 1U, tbl.capacity);
+        if (p_ok < 0 || p_ok >= 64 ||
+            dxvk_cache_ingest_pressure_i8((size_t)KIRA_DXVK_MAX_CACHE_BYTES + 1U, 1U, tbl.capacity) != 127 ||
+            dxvk_cache_residency_should_reclaim_i8(&tbl.arena, p_ok, hot, 16) ||
+            dxvk_cache_residency_should_reclaim_i8(NULL, 127, 0, 16)) {
+            rc = -25;
+        }
+        if (rc == 0 && tbl.arena.mapped_len >= KIRA_MTHP_64K_SIZE &&
+            (!dxvk_cache_residency_should_reclaim_i8(&tbl.arena, 96, hot, 16) ||
+             !dxvk_cache_residency_should_reclaim_i8(&tbl.arena, 64, cold, 16))) {
+            rc = -26;
         }
     }
 
