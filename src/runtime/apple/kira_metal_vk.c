@@ -1543,6 +1543,128 @@ static uint8_t kira_metal_vk_int8_anomaly_score(uint32_t bad_binding_probes,
 }
 
 /*
+ * Contract: kira_metal_vk_arena_extent_valid
+ *   requires:   none
+ *   ensures:    returns true iff base != NULL, extent_bytes >= KIRA_HUGEPAGE_SIZE (2 MiB),
+ *               extent_bytes is a multiple of KIRA_HUGEPAGE_SIZE, base is 2 MiB-aligned,
+ *               and [base, base + extent_bytes) does not wrap uintptr_t.
+ *               No arbitrary 4 MiB upper cap is imposed.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool kira_metal_vk_arena_extent_valid(const void *base, size_t extent_bytes) {
+    if (base == NULL || extent_bytes < KIRA_HUGEPAGE_SIZE) {
+        return false;
+    }
+    if ((extent_bytes & (KIRA_HUGEPAGE_SIZE - 1U)) != 0U) {
+        return false;
+    }
+    if (!kira_huge_truss_is_aligned(base, KIRA_HUGEPAGE_SIZE)) {
+        return false;
+    }
+    return kira_huge_truss_range_valid(base, extent_bytes);
+}
+
+/*
+ * Contract: kira_metal_vk_validate_stride_offset
+ *   requires:   none (out_total may be NULL if only validation is needed).
+ *   ensures:    returns KIRA_METAL_OK iff elem_count * stride fits in uint64_t,
+ *               offset + total <= arena_bytes without overflow, and offset is
+ *               aligned to required_align when required_align != 0 (must be pow2).
+ *               On error, sets *out_total = 0 when out_total != NULL.
+ *   terminates: O(1)
+ *   effects:    writes *out_total only if non-NULL.
+ */
+static int kira_metal_vk_validate_stride_offset(uint64_t arena_bytes,
+                                                uint64_t offset,
+                                                uint64_t elem_count,
+                                                uint64_t stride,
+                                                uint64_t required_align,
+                                                uint64_t *out_total) {
+    uint64_t total_bytes;
+
+    if (out_total != NULL) {
+        *out_total = 0ULL;
+    }
+    if (required_align != 0ULL && (required_align & (required_align - 1ULL)) != 0ULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (required_align != 0ULL && (offset & (required_align - 1ULL)) != 0ULL) {
+        return KIRA_METAL_ERR_BAD_BINDING;
+    }
+    if (elem_count != 0ULL && stride > UINT64_MAX / elem_count) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    total_bytes = elem_count * stride;
+    if (!range_ok(offset, total_bytes, arena_bytes)) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+    if (out_total != NULL) {
+        *out_total = total_bytes;
+    }
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_fence_epoch_advance
+ *   requires:   out_epoch != NULL.
+ *   ensures:    returns KIRA_METAL_OK and stores next_epoch in *out_epoch iff
+ *               current_epoch < next_epoch < UINT64_MAX (strictly monotonic,
+ *               rejecting UINT64_MAX saturation/wrap).
+ *               On error, preserves fail-closed *out_epoch = current_epoch.
+ *   terminates: O(1)
+ *   effects:    writes *out_epoch only.
+ */
+static int kira_metal_vk_fence_epoch_advance(uint64_t current_epoch,
+                                             uint64_t next_epoch,
+                                             uint64_t *out_epoch) {
+    if (out_epoch == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    *out_epoch = current_epoch;
+    if (current_epoch == UINT64_MAX || next_epoch == UINT64_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    if (next_epoch <= current_epoch) {
+        return KIRA_METAL_ERR_BAD_STATE;
+    }
+    *out_epoch = next_epoch;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_int8_residency_hotness_score
+ *   requires:   none
+ *   ensures:    computes 0-float INT8 residency/hotness score in [0, 127] for
+ *               Metal buffer/pipeline cache entries using saturating integer math.
+ *               Fails closed to 0 when !valid_entry or age penalty dominates.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int8_t kira_metal_vk_int8_residency_hotness_score(uint32_t hit_count,
+                                                         uint32_t pin_count,
+                                                         uint32_t age_epochs,
+                                                         bool valid_entry) {
+    uint64_t bonus;
+    uint64_t penalty;
+    uint64_t score;
+
+    if (!valid_entry) {
+        return (int8_t)0;
+    }
+    bonus = ((uint64_t)hit_count * 4ULL) + ((uint64_t)pin_count * 24ULL);
+    penalty = (uint64_t)age_epochs * 2ULL;
+    if (bonus <= penalty) {
+        return (int8_t)0;
+    }
+    score = bonus - penalty;
+    if (score > 127ULL) {
+        score = 127ULL;
+    }
+    return (int8_t)score;
+}
+
+/*
  * Contract: kira_metal_vk_selftest
  *   requires:   none
  *   ensures:    validates metallib parsing, descriptor mapping, barrier translation,
@@ -1888,6 +2010,83 @@ int kira_metal_vk_selftest(void) {
     if (kira_metal4_cache_selftest() != 0) {
         rc = -36;
         goto done;
+    }
+
+    /* Hardening: 2 MiB HugePage arena extent alignment, overflow-safe stride/offset,
+     * strict monotonic epoch/fence sequencing, and 0-float INT8 residency/hotness scoring */
+    {
+        const uint8_t *aligned_base = (const uint8_t *)(uintptr_t)KIRA_HUGEPAGE_SIZE;
+        uint64_t total_bytes = 0ULL;
+        uint64_t epoch_out = 0ULL;
+
+        /* Positive: 2 MiB-aligned 8 MiB extent (exceeds 4 MiB, no artificial cap) */
+        if (!kira_metal_vk_arena_extent_valid(aligned_base, (size_t)4U * KIRA_HUGEPAGE_SIZE)) {
+            rc = -37;
+            goto done;
+        }
+        /* Negative: NULL, unaligned base, undersized extent, non-multiple of 2 MiB */
+        if (kira_metal_vk_arena_extent_valid(NULL, KIRA_HUGEPAGE_SIZE) ||
+            kira_metal_vk_arena_extent_valid(aligned_base + 1U, KIRA_HUGEPAGE_SIZE) ||
+            kira_metal_vk_arena_extent_valid(aligned_base, KIRA_HUGEPAGE_SIZE / 2U) ||
+            kira_metal_vk_arena_extent_valid(aligned_base, KIRA_HUGEPAGE_SIZE + 4096U)) {
+            rc = -38;
+            goto done;
+        }
+
+        /* Positive: aligned stride/offset inside 8 MiB arena */
+        if (kira_metal_vk_validate_stride_offset(8ULL * 1024ULL * 1024ULL,
+                                                 256ULL, 1024ULL, 64ULL, 256ULL,
+                                                 &total_bytes) != KIRA_METAL_OK ||
+            total_bytes != 65536ULL) {
+            rc = -39;
+            goto done;
+        }
+        /* Negative: non-pow2 align, unaligned offset, mul overflow, OOB */
+        if (kira_metal_vk_validate_stride_offset(8ULL * 1024ULL * 1024ULL,
+                                                 0ULL, 1ULL, 64ULL, 3ULL,
+                                                 &total_bytes) != KIRA_METAL_ERR_ARGS ||
+            kira_metal_vk_validate_stride_offset(8ULL * 1024ULL * 1024ULL,
+                                                 128ULL, 1ULL, 64ULL, 256ULL,
+                                                 &total_bytes) != KIRA_METAL_ERR_BAD_BINDING ||
+            kira_metal_vk_validate_stride_offset(UINT64_MAX,
+                                                 0ULL, 2ULL, (UINT64_MAX / 2ULL) + 1ULL, 0ULL,
+                                                 &total_bytes) != KIRA_METAL_ERR_OVERFLOW ||
+            total_bytes != 0ULL ||
+            kira_metal_vk_validate_stride_offset(4096ULL,
+                                                 4096ULL, 1ULL, 1ULL, 0ULL,
+                                                 &total_bytes) != KIRA_METAL_ERR_BOUNDS) {
+            rc = -40;
+            goto done;
+        }
+
+        /* Positive: strictly increasing epoch */
+        if (kira_metal_vk_fence_epoch_advance(10ULL, 11ULL, &epoch_out) != KIRA_METAL_OK ||
+            epoch_out != 11ULL) {
+            rc = -41;
+            goto done;
+        }
+        /* Negative: NULL out, equal/backwards epoch, UINT64_MAX wrap/saturation */
+        if (kira_metal_vk_fence_epoch_advance(10ULL, 11ULL, NULL) != KIRA_METAL_ERR_ARGS ||
+            kira_metal_vk_fence_epoch_advance(10ULL, 10ULL, &epoch_out) != KIRA_METAL_ERR_BAD_STATE ||
+            epoch_out != 10ULL ||
+            kira_metal_vk_fence_epoch_advance(10ULL, 9ULL, &epoch_out) != KIRA_METAL_ERR_BAD_STATE ||
+            epoch_out != 10ULL ||
+            kira_metal_vk_fence_epoch_advance(UINT64_MAX - 1ULL, UINT64_MAX, &epoch_out) != KIRA_METAL_ERR_OVERFLOW ||
+            epoch_out != (UINT64_MAX - 1ULL) ||
+            kira_metal_vk_fence_epoch_advance(UINT64_MAX, UINT64_MAX, &epoch_out) != KIRA_METAL_ERR_OVERFLOW ||
+            epoch_out != UINT64_MAX) {
+            rc = -42;
+            goto done;
+        }
+
+        /* 0-float INT8 residency/hotness score: fail-closed, normal, saturation */
+        if (kira_metal_vk_int8_residency_hotness_score(10U, 2U, 0U, false) != 0 ||
+            kira_metal_vk_int8_residency_hotness_score(1U, 0U, 5U, true) != 0 ||
+            kira_metal_vk_int8_residency_hotness_score(5U, 1U, 2U, true) != 40 ||
+            kira_metal_vk_int8_residency_hotness_score(UINT32_MAX, UINT32_MAX, 0U, true) != 127) {
+            rc = -43;
+            goto done;
+        }
     }
 
 done:

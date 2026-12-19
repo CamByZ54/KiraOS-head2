@@ -322,6 +322,43 @@ static uint64_t read_be_uint(const uint8_t *p, size_t nbytes) {
     return v;
 }
 
+/*
+ * Contract: plist_fnv1a64_bytes
+ *   requires:   data != NULL or len == 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest over data[0..len-1]
+ *               using integer-only arithmetic (no floating-point operations).
+ *   terminates: O(len), single linear pass.
+ *   effects:    none (pure).
+ */
+static uint64_t plist_fnv1a64_bytes(const uint8_t *data, size_t len) {
+    const uint64_t fnv_offset = UINT64_C(0xCBF29CE484222325);
+    const uint64_t fnv_prime  = UINT64_C(0x00000100000001B3);
+    uint64_t h = fnv_offset;
+    if (data == NULL || len == 0u) {
+        return h;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= fnv_prime;
+    }
+    return h;
+}
+
+/*
+ * Contract: plist_fnv1a64_cstr
+ *   requires:   s may be NULL (returns FNV-1a-64 offset basis) or NUL-terminated.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest of s using integer-only
+ *               arithmetic (no floating-point operations).
+ *   terminates: O(strlen(s)).
+ *   effects:    none (pure).
+ */
+static uint64_t plist_fnv1a64_cstr(const char *s) {
+    if (s == NULL) {
+        return UINT64_C(0xCBF29CE484222325);
+    }
+    return plist_fnv1a64_bytes((const uint8_t *)s, strlen(s));
+}
+
 /* ---------------- Binary Plist (bplist00) ---------------- */
 
 typedef struct {
@@ -914,6 +951,54 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
 }
 
 /*
+ * Contract: bplist_validate_trailer
+ *   requires:   trailer32 != NULL, tr != NULL, len >= 40u.
+ *   ensures:    decodes the 32-byte bplist00 trailer into *tr and enforces:
+ *                 - offset_int_size in {1, 2, 4, 8} (power-of-two width)
+ *                 - object_ref_size in {1, 2, 4, 8} (power-of-two width)
+ *                 - 0 < num_objects <= KIRA_PLIST_MAX_OBJS
+ *                 - top_object < num_objects
+ *                 - 8 < offset_table_offset < body_end (where body_end = len - 32)
+ *                 - num_objects <= (body_end - offset_table_offset) / offset_int_size
+ *               using subtraction-safe arithmetic with no 4 MiB artificial cap.
+ *   terminates: O(1).
+ *   effects:    writes *tr.
+ */
+static int bplist_validate_trailer(const uint8_t trailer32[32], size_t len,
+                                   bplist_trailer_t *tr) {
+    if (trailer32 == NULL || tr == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (len < 40u) {
+        return KIRA_PLIST_ERR_TRUNCATED;
+    }
+    tr->offset_int_size     = trailer32[6];
+    tr->object_ref_size     = trailer32[7];
+    tr->num_objects         = read_be_uint(trailer32 + 8, 8);
+    tr->top_object          = read_be_uint(trailer32 + 16, 8);
+    tr->offset_table_offset = read_be_uint(trailer32 + 24, 8);
+    tr->body_end            = (uint64_t)(len - 32u);
+
+    if (!valid_int_width(tr->offset_int_size) || !valid_int_width(tr->object_ref_size)) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    if (tr->num_objects == 0u || tr->num_objects > KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (tr->top_object >= tr->num_objects) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (tr->offset_table_offset <= 8u || tr->offset_table_offset >= tr->body_end) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint64_t table_avail = tr->body_end - tr->offset_table_offset;
+    if (tr->num_objects > table_avail / (uint64_t)tr->offset_int_size) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
  * Contract: bplist_parse_header_and_validate
  *   requires:   buf != NULL, tr != NULL.
  *   ensures:    validates bplist00 magic, 32-byte trailer, offset-table bounds,
@@ -933,35 +1018,15 @@ static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
     if (memcmp(buf, "bplist00", 8u) != 0) {
         return KIRA_PLIST_ERR_FORMAT;
     }
-    const uint8_t *t = buf + (len - 32u);
-    tr->offset_int_size     = t[6];
-    tr->object_ref_size     = t[7];
-    tr->num_objects         = read_be_uint(t + 8, 8);
-    tr->top_object          = read_be_uint(t + 16, 8);
-    tr->offset_table_offset = read_be_uint(t + 24, 8);
-    tr->body_end            = (uint64_t)(len - 32u);
-
-    if (!valid_int_width(tr->offset_int_size) || !valid_int_width(tr->object_ref_size)) {
-        return KIRA_PLIST_ERR_FORMAT;
-    }
-    if (tr->num_objects == 0u || tr->num_objects > KIRA_PLIST_MAX_OBJS) {
-        return KIRA_PLIST_ERR_OVERFLOW;
-    }
-    if (tr->top_object >= tr->num_objects) {
-        return KIRA_PLIST_ERR_OVERFLOW;
-    }
-    if (tr->offset_table_offset <= 8u || tr->offset_table_offset >= tr->body_end) {
-        return KIRA_PLIST_ERR_OVERFLOW;
-    }
-    uint64_t table_avail = tr->body_end - tr->offset_table_offset;
-    if (tr->num_objects > table_avail / (uint64_t)tr->offset_int_size) {
-        return KIRA_PLIST_ERR_OVERFLOW;
+    int rc = bplist_validate_trailer(buf + (len - 32u), len, tr);
+    if (rc != KIRA_PLIST_OK) {
+        return rc;
     }
 
     uint8_t small_state[KIRA_PLIST_SMALL_STATE_BYTES];
     bplist_val_ctx_t vctx;
-    int rc = bplist_val_ctx_init(&vctx, small_state, sizeof(small_state),
-                                 tr->num_objects, len);
+    rc = bplist_val_ctx_init(&vctx, small_state, sizeof(small_state),
+                             tr->num_objects, len);
     if (rc != KIRA_PLIST_OK) {
         return rc;
     }
@@ -2933,11 +2998,14 @@ int kira_plist_doc_dict_find(const kira_plist_doc_t *doc, uint32_t dict_idx,
         return KIRA_PLIST_ERR_INVAL;
     }
     size_t klen = strlen(key);
+    uint64_t target_hash = plist_fnv1a64_bytes((const uint8_t *)key, klen);
     for (uint32_t i = 0u; i < cnt; i++) {
         uint32_t k_idx = doc->refs[rstart + i * 2u];
         size_t slen = 0u;
         const char *ks = kira_plist_doc_get_string(doc, k_idx, &slen);
-        if (ks != NULL && slen == klen && memcmp(ks, key, klen) == 0) {
+        if (ks != NULL && slen == klen &&
+            plist_fnv1a64_bytes((const uint8_t *)ks, slen) == target_hash &&
+            memcmp(ks, key, klen) == 0) {
             *val_idx_out = doc->refs[rstart + i * 2u + 1u];
             return KIRA_PLIST_OK;
         }
@@ -5167,6 +5235,66 @@ int kira_plist_selftest(void) {
         return -35;
     }
     kira_plist_doc_free(&doc);
+
+    /* Deterministic FNV-1a-64 digest helper checks (integer-only) */
+    if (plist_fnv1a64_cstr("") != UINT64_C(0xCBF29CE484222325) ||
+        plist_fnv1a64_cstr("foobar") != UINT64_C(0x85944171F73967E8) ||
+        plist_fnv1a64_cstr("CFBundleIdentifier") == plist_fnv1a64_cstr("CFBundleExecutable") ||
+        plist_fnv1a64_bytes(NULL, 0u) != UINT64_C(0xCBF29CE484222325)) {
+        return -36;
+    }
+
+    /* Invalid bplist00 trailer integer widths (not in {1,2,4,8}) must fail closed */
+    bplist_trailer_t tr_chk;
+    uint8_t bad_tr[32];
+    memset(bad_tr, 0, sizeof(bad_tr));
+    bad_tr[6] = 3u;
+    bad_tr[7] = 1u;
+    selftest_put_be64(bad_tr + 8, 1u);
+    selftest_put_be64(bad_tr + 16, 0u);
+    selftest_put_be64(bad_tr + 24, 9u);
+    if (bplist_validate_trailer(bad_tr, 48u, &tr_chk) != KIRA_PLIST_ERR_FORMAT) {
+        return -37;
+    }
+    bad_tr[6] = 4u;
+    bad_tr[7] = 0u;
+    if (bplist_validate_trailer(bad_tr, 48u, &tr_chk) != KIRA_PLIST_ERR_FORMAT) {
+        return -37;
+    }
+    bad_tr[7] = 5u;
+    if (bplist_validate_trailer(bad_tr, 48u, &tr_chk) != KIRA_PLIST_ERR_FORMAT) {
+        return -37;
+    }
+
+    /* >4 MiB bplist00 trailer offset must be accepted (no artificial 4 MiB cap) */
+    uint8_t big_tr[32];
+    size_t over_4mib_off = (size_t)5u * 1024u * 1024u + 64u;
+    size_t over_4mib_len = over_4mib_off + 8u + 32u;
+    memset(big_tr, 0, sizeof(big_tr));
+    big_tr[6] = 4u;
+    big_tr[7] = 2u;
+    selftest_put_be64(big_tr + 8, 2u);
+    selftest_put_be64(big_tr + 16, 0u);
+    selftest_put_be64(big_tr + 24, (uint64_t)over_4mib_off);
+    if (bplist_validate_trailer(big_tr, over_4mib_len, &tr_chk) != KIRA_PLIST_OK ||
+        tr_chk.offset_table_offset != (uint64_t)over_4mib_off ||
+        tr_chk.body_end != (uint64_t)(over_4mib_off + 8u)) {
+        return -38;
+    }
+
+    /* Self-cyclic 1-node object reference (array -> self) must fail with DEPTH */
+    static const uint8_t bplist_self_cycle[] = {
+        'b','p','l','i','s','t','0','0',
+        0xA1, 0x00,       /* obj 0 @ 8: array(1) -> obj 0 */
+        0x08,             /* offset table @ 10 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,1,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,10
+    };
+    if (kira_plist_parse_buf(bplist_self_cycle, sizeof(bplist_self_cycle), &info) != KIRA_PLIST_ERR_DEPTH) {
+        return -39;
+    }
 
     return 0;
 }

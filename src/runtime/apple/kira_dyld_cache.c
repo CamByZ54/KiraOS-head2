@@ -2019,6 +2019,187 @@ static uint8_t kira_dyld_cache_int8_anomaly_score(uint32_t wx_violations,
 }
 
 /*
+ * requires:   maps != NULL, map_count > 0.
+ * ensures:    returns KIRA_DYLD_OK iff every mapping has non-zero size, subtraction-safe
+ *             [file_offset, file_offset + size) within [0, cache_file_size] (no 4 MiB cap;
+ *             supports multi-GiB 64-bit offsets), non-overflowing [address, address + size),
+ *             and both VM-address and file-offset intervals are pairwise disjoint after sorting.
+ * terminates: O(map_count * log(map_count)).
+ * effects:    temporary arena alloc/free when map_count > 32; stack usage < 1 KiB.
+ */
+static int kira_dyld_validate_mapping_table_bounds(const kira_dyld_mapping_t *maps,
+                                                   uint32_t map_count,
+                                                   uint64_t cache_file_size) {
+    if (!maps || map_count == 0u) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+
+    kira_dyld_interval_t stack_ivs[32];
+    kira_huge_buf_t iv_arena = {0};
+    kira_dyld_interval_t *ivs = stack_ivs;
+    if (map_count > 32u) {
+        uint64_t iv_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)map_count, (uint64_t)sizeof(kira_dyld_interval_t), &iv_bytes) ||
+            iv_bytes > (uint64_t)SIZE_MAX) {
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        if (!kira_huge_alloc((size_t)iv_bytes, false, &iv_arena) ||
+            !kira_huge_truss_buf_valid(&iv_arena, (size_t)iv_bytes)) {
+            kira_huge_free(&iv_arena);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        ivs = (kira_dyld_interval_t *)iv_arena.ptr;
+    }
+
+    /* Validate per-entry subtraction-safe 64-bit bounds and check VM disjointness. */
+    for (uint32_t i = 0u; i < map_count; i++) {
+        const kira_dyld_mapping_t *m = &maps[i];
+        uint64_t vm_end = 0u;
+        if (m->size == 0u ||
+            add_overflow_u64(m->address, m->size, &vm_end) ||
+            !range_within_u64(m->file_offset, m->size, cache_file_size)) {
+            kira_huge_free(&iv_arena);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        ivs[i].start = m->address;
+        ivs[i].end   = vm_end;
+    }
+
+    int rc = check_sorted_intervals_disjoint(ivs, map_count);
+    if (rc != KIRA_DYLD_OK) {
+        kira_huge_free(&iv_arena);
+        return rc;
+    }
+
+    /* Re-use interval buffer to verify file-offset disjointness across multi-GiB caches. */
+    for (uint32_t i = 0u; i < map_count; i++) {
+        const kira_dyld_mapping_t *m = &maps[i];
+        ivs[i].start = m->file_offset;
+        ivs[i].end   = m->file_offset + m->size;
+    }
+
+    rc = check_sorted_intervals_disjoint(ivs, map_count);
+    kira_huge_free(&iv_arena);
+    return rc;
+}
+
+/*
+ * requires:   none.
+ * ensures:    returns KIRA_DYLD_OK iff the image-list table (when img_count > 0) sits at or
+ *             past KIRA_DYLD_MIN_HEADER_SIZE, fits within [0, cache_len] via subtraction-safe
+ *             64-bit checks (supporting multi-GiB offsets with no 4 MiB cap), and does not
+ *             overlap the mapping table when map_count > 0.
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static int kira_dyld_validate_image_list_bounds(uint64_t img_table_off,
+                                                uint32_t img_count,
+                                                uint64_t map_table_off,
+                                                uint32_t map_count,
+                                                uint64_t cache_len) {
+    if (img_count == 0u) {
+        return KIRA_DYLD_OK;
+    }
+    uint64_t img_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)img_count, (uint64_t)DYLD_IMAGE_ENTRY_SIZE, &img_bytes) ||
+        img_table_off < (uint64_t)KIRA_DYLD_MIN_HEADER_SIZE ||
+        !range_within_u64(img_table_off, img_bytes, cache_len)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    if (map_count > 0u) {
+        uint64_t map_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)map_count, (uint64_t)DYLD_MAPPING_ENTRY_SIZE, &map_bytes) ||
+            map_table_off < (uint64_t)KIRA_DYLD_MIN_HEADER_SIZE ||
+            !range_within_u64(map_table_off, map_bytes, cache_len)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (ranges_overlap_u64(map_table_off, map_bytes, img_table_off, img_bytes)) {
+            return KIRA_DYLD_ERR_OVERLAP;
+        }
+    }
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   out_aligned_end is NULL or points to writable uint64_t.
+ * ensures:    returns KIRA_DYLD_OK iff size > 0, offset is 2 MiB (KIRA_HUGEPAGE_SIZE) aligned,
+ *             aligned_size = kira_huge_align_up(size, KIRA_HUGEPAGE_SIZE) does not overflow,
+ *             and [offset, offset + aligned_size) fits within [0, cache_limit] (no 4 MiB cap).
+ *             Writes offset + aligned_size to *out_aligned_end on success; 0 on error.
+ * terminates: O(1).
+ * effects:    writes *out_aligned_end when non-NULL.
+ */
+static int kira_dyld_validate_hugepage_extent(uint64_t offset,
+                                              uint64_t size,
+                                              uint64_t cache_limit,
+                                              uint64_t *out_aligned_end) {
+    if (out_aligned_end) {
+        *out_aligned_end = 0u;
+    }
+    uint64_t hp = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    if (size == 0u || size > (uint64_t)SIZE_MAX) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    if ((offset & (hp - 1u)) != 0u) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    size_t aligned_sz_t = kira_huge_align_up((size_t)size, KIRA_HUGEPAGE_SIZE);
+    if (aligned_sz_t == 0u) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    uint64_t aligned_size = (uint64_t)aligned_sz_t;
+    if (!range_within_u64(offset, aligned_size, cache_limit)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    if (out_aligned_end) {
+        *out_aligned_end = offset + aligned_size;
+    }
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   none.
+ * ensures:    returns an integer-only (0-float) hotness score in [0, 1000] for a cached
+ *             image mapping. Higher score means hotter (keep resident); lower means colder
+ *             (evict first).
+ * terminates: O(1).
+ * effects:    none (pure).
+ */
+static uint32_t kira_dyld_mapping_hotness_score(uint32_t hit_count,
+                                                uint32_t age_ticks,
+                                                uint32_t prot_flags,
+                                                uint64_t size_bytes) {
+    uint64_t hit_term = (uint64_t)hit_count * 12u;
+    if (hit_term > 700u) {
+        hit_term = 700u;
+    }
+    uint64_t exec_bonus = ((prot_flags & VM_PROT_EXEC) != 0u) ? 150u : 0u;
+    uint64_t base_score = hit_term + exec_bonus;
+
+    uint64_t age_penalty = (uint64_t)age_ticks * 4u;
+    if (age_penalty > 600u) {
+        age_penalty = 600u;
+    }
+
+    uint64_t size_penalty = 0u;
+    uint64_t hp = (uint64_t)KIRA_HUGEPAGE_SIZE;
+    if (size_bytes > hp) {
+        uint64_t extra_blocks = (size_bytes - hp) / hp;
+        size_penalty = extra_blocks * 2u;
+        if (size_penalty > 150u) {
+            size_penalty = 150u;
+        }
+    }
+
+    uint64_t total_penalty = age_penalty + size_penalty;
+    if (total_penalty >= base_score) {
+        return 0u;
+    }
+    uint64_t score = base_score - total_penalty;
+    return (score > 1000u) ? 1000u : (uint32_t)score;
+}
+
+/*
  * requires:   none.
  * ensures:    exercises unbounded mappings, >4 MiB 2 MiB HugePage image/subcache arenas,
  *             slideInfo v1..v5, offset<->vmaddr translation, and fail-closed error paths;
@@ -2398,6 +2579,67 @@ int kira_dyld_cache_selftest(void) {
         kira_dyld_cache_int8_anomaly_score(1U, 1U, 1U, 1U) == 0U ||
         kira_dyld_cache_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U) {
         return -23;
+    }
+
+    /* Multi-GiB (>4 MiB) mapping bounds, sorted disjointness, and overlap rejection */
+    const uint64_t cache_8g = 8ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t off_4g   = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t off_6g   = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+    kira_dyld_mapping_t mg_maps[2];
+    memset(mg_maps, 0, sizeof(mg_maps));
+    mg_maps[0].address     = 0x200000000ULL;
+    mg_maps[0].size        = 0x04000000ULL; /* 64 MiB */
+    mg_maps[0].file_offset = off_6g;
+    mg_maps[0].max_prot    = 5u;
+    mg_maps[0].init_prot   = 5u;
+    mg_maps[1].address     = 0x180000000ULL;
+    mg_maps[1].size        = 0x08000000ULL; /* 128 MiB */
+    mg_maps[1].file_offset = off_4g;
+    mg_maps[1].max_prot    = 1u;
+    mg_maps[1].init_prot   = 1u;
+    if (kira_dyld_validate_mapping_table_bounds(mg_maps, 2u, cache_8g) != KIRA_DYLD_OK) {
+        return -42;
+    }
+    /* Negative: VM range overlap */
+    mg_maps[0].address = 0x184000000ULL;
+    if (kira_dyld_validate_mapping_table_bounds(mg_maps, 2u, cache_8g) != KIRA_DYLD_ERR_OVERLAP) {
+        return -43;
+    }
+    /* Negative: file-offset overlap with disjoint VM ranges */
+    mg_maps[0].address     = 0x200000000ULL;
+    mg_maps[0].file_offset = off_4g + 0x02000000ULL;
+    if (kira_dyld_validate_mapping_table_bounds(mg_maps, 2u, cache_8g) != KIRA_DYLD_ERR_OVERLAP) {
+        return -44;
+    }
+    /* Negative: mapping exceeds cache_file_size or overflows uint64_t */
+    mg_maps[0].file_offset = cache_8g - 0x01000000ULL;
+    if (kira_dyld_validate_mapping_table_bounds(mg_maps, 2u, cache_8g) != KIRA_DYLD_ERR_BOUNDS) {
+        return -45;
+    }
+
+    /* Multi-GiB image-list bounds and overlap rejection */
+    if (kira_dyld_validate_image_list_bounds(off_6g, 1024u, off_4g, 64u, cache_8g) != KIRA_DYLD_OK ||
+        kira_dyld_validate_image_list_bounds(off_4g + 64u, 16u, off_4g, 64u, cache_8g) != KIRA_DYLD_ERR_OVERLAP ||
+        kira_dyld_validate_image_list_bounds(cache_8g - 16u, 1u, off_4g, 64u, cache_8g) != KIRA_DYLD_ERR_BOUNDS) {
+        return -46;
+    }
+
+    /* 2 MiB HugePage extent validator using kira_huge_align_up */
+    uint64_t aligned_end = 0u;
+    if (kira_dyld_validate_hugepage_extent(off_4g, 0x00201000ULL, cache_8g, &aligned_end) != KIRA_DYLD_OK ||
+        aligned_end != off_4g + 0x00400000ULL ||
+        kira_dyld_validate_hugepage_extent(off_4g + 4096ULL, 0x00200000ULL, cache_8g, &aligned_end) != KIRA_DYLD_ERR_BOUNDS ||
+        kira_dyld_validate_hugepage_extent(off_4g, 0u, cache_8g, &aligned_end) != KIRA_DYLD_ERR_BOUNDS ||
+        kira_dyld_validate_hugepage_extent(cache_8g - 0x00200000ULL, 0x00201000ULL, cache_8g, &aligned_end) != KIRA_DYLD_ERR_BOUNDS) {
+        return -47;
+    }
+
+    /* Integer-only hotness/eviction score monotonicity and clamping */
+    uint32_t s_hot_rx  = kira_dyld_mapping_hotness_score(40u, 2u, VM_PROT_EXEC, 0x00200000ULL);
+    uint32_t s_cold_rw = kira_dyld_mapping_hotness_score(2u, 40u, VM_PROT_WRITE, 0x08000000ULL);
+    uint32_t s_max     = kira_dyld_mapping_hotness_score(1000u, 0u, VM_PROT_EXEC, 0x00100000ULL);
+    if (s_hot_rx <= s_cold_rw || s_cold_rw != 0u || s_max > 1000u) {
+        return -48;
     }
     return 0;
 }

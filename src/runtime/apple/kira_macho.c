@@ -2640,6 +2640,244 @@ static int kira_macho_verify_proof(const kira_macho_slice_t *slice,
 }
 
 /*
+ * Contract: macho_is_pow2_u64
+ *   requires:   none.
+ *   ensures:    returns true iff v != 0 and v is an exact power of two.
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
+static bool macho_is_pow2_u64(uint64_t v) {
+    return (v != 0ULL) && ((v & (v - 1ULL)) == 0ULL);
+}
+
+/*
+ * Contract: macho_align_up_checked
+ *   requires:   out != NULL.
+ *   ensures:    returns true iff align is a power of two and val rounds up to a
+ *               multiple of align without unsigned 64-bit overflow (subtraction-safe).
+ *   terminates: O(1)
+ *   effects:    writes *out on success.
+ */
+static bool macho_align_up_checked(uint64_t val, uint64_t align, uint64_t *out) {
+    if (!out || !macho_is_pow2_u64(align)) {
+        return false;
+    }
+    uint64_t mask = align - 1ULL;
+    if (val > UINT64_MAX - mask) {
+        return false;
+    }
+    *out = (val + mask) & ~mask;
+    return true;
+}
+
+/*
+ * Contract: macho_segment_rwx_rejected
+ *   requires:   none (NULL returns true as invalid).
+ *   ensures:    returns true iff seg violates strict W^X policy (any RWX in
+ *               initprot/maxprot, or W/X initprot on __LINKEDIT).
+ *   terminates: O(1)
+ *   effects:    none (pure).
+ */
+static bool macho_segment_rwx_rejected(const kira_macho_segment_t *seg) {
+    if (!seg) {
+        return true;
+    }
+    uint32_t wx = KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE;
+    if ((seg->initprot & wx) == wx || (seg->maxprot & wx) == wx) {
+        return true;
+    }
+    if (strcmp(seg->segname, "__LINKEDIT") == 0 && (seg->initprot & wx) != 0U) {
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_macho_validate_arena_layout
+ *   requires:   slice != NULL, slice_len > 0, out_aligned_span != NULL,
+ *               out_entry_vaddr != NULL, out_digest != NULL.
+ *   ensures:    performs zero heap allocation and uses < 64 KiB stack frame.
+ *               Validates subtraction-safe VM/file bounds (no 4 MiB cap),
+ *               power-of-2 alignments, strict W^X rejection (no RWX),
+ *               __LINKEDIT containment, 2 MiB HugePage alignment via
+ *               kira_huge_align_up, pairwise VM non-overlap, and executable
+ *               non-writable entry point. On KIRA_MACHO_OK writes the 2 MiB
+ *               aligned span, resolved entry vaddr (or 0 if absent), and a
+ *               deterministic FNV-1a-64 replay digest over all segment mappings.
+ *   terminates: O(segment_count^2) bounded by KIRA_MACHO_MAX_SEGMENTS^2.
+ *   effects:    writes *out_aligned_span, *out_entry_vaddr, *out_digest.
+ */
+static int kira_macho_validate_arena_layout(const kira_macho_slice_t *slice,
+                                            uint64_t slice_len,
+                                            uint64_t page_align,
+                                            uint64_t *out_aligned_span,
+                                            uint64_t *out_entry_vaddr,
+                                            uint64_t *out_digest) {
+    if (!slice || slice_len == 0ULL ||
+        !out_aligned_span || !out_entry_vaddr || !out_digest) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (!macho_is_pow2_u64(page_align) ||
+        !kira_huge_truss_is_pow2(KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+
+    int wx_rc = kira_macho_verify_truss_wx(slice);
+    if (wx_rc != KIRA_MACHO_OK) {
+        return wx_rc;
+    }
+
+    uint32_t nsegs = slice->segment_count;
+    if (nsegs > KIRA_MACHO_MAX_SEGMENTS ||
+        slice->total_segment_count > slice->segment_count) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    if (slice->has_main && slice->has_unixthread) {
+        return KIRA_MACHO_ERR_LC_INVALID;
+    }
+
+    bool     has_mappable = false;
+    uint64_t vm_base = UINT64_MAX;
+    uint64_t vm_end  = 0ULL;
+    uint32_t mapped_count = 0U;
+
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (macho_segment_rwx_rejected(seg)) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        if ((seg->initprot & ~seg->maxprot) != 0U) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        if (strcmp(seg->segname, "__PAGEZERO") == 0) {
+            if (seg->filesize != 0ULL || seg->initprot != 0U) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            continue;
+        }
+        if (seg->vmsize == 0ULL) {
+            continue;
+        }
+        /* Subtraction-safe VM and file range checks; no artificial 4 MiB cap. */
+        if (seg->vmsize > UINT64_MAX - seg->vmaddr ||
+            seg->filesize > seg->vmsize ||
+            !range_ok(seg->fileoff, seg->filesize, slice_len)) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        for (uint32_t j = i + 1U; j < nsegs; j++) {
+            const kira_macho_segment_t *other = &slice->segments[j];
+            if (strcmp(other->segname, "__PAGEZERO") == 0 || other->vmsize == 0ULL) {
+                continue;
+            }
+            if (ranges_overlap(seg->vmaddr, seg->vmsize, other->vmaddr, other->vmsize)) {
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+        }
+        uint64_t seg_end = seg->vmaddr + seg->vmsize;
+        if (!has_mappable || seg->vmaddr < vm_base) {
+            vm_base = seg->vmaddr;
+        }
+        if (!has_mappable || seg_end > vm_end) {
+            vm_end = seg_end;
+        }
+        has_mappable = true;
+        mapped_count++;
+    }
+
+    if (!has_mappable || vm_end <= vm_base) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    uint64_t vm_span = vm_end - vm_base;
+    if (vm_span > (uint64_t)(SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U))) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+    size_t huge_span = kira_huge_align_up((size_t)vm_span, KIRA_HUGEPAGE_SIZE);
+    if (huge_span < KIRA_HUGEPAGE_SIZE ||
+        (huge_span & (KIRA_HUGEPAGE_SIZE - 1U)) != 0U) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    uint64_t entry_vaddr = 0ULL;
+    bool     has_entry = false;
+    if (slice->has_main || slice->has_unixthread) {
+        for (uint32_t i = 0U; i < nsegs; i++) {
+            const kira_macho_segment_t *seg = &slice->segments[i];
+            if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+                continue;
+            }
+            bool matched = false;
+            uint64_t candidate = 0ULL;
+            if (slice->has_main) {
+                if (seg->filesize > 0ULL &&
+                    slice->entryoff >= seg->fileoff &&
+                    (slice->entryoff - seg->fileoff) < seg->filesize) {
+                    candidate = seg->vmaddr + (slice->entryoff - seg->fileoff);
+                    matched = true;
+                }
+            } else if (slice->unixthread_pc >= seg->vmaddr &&
+                       (slice->unixthread_pc - seg->vmaddr) < seg->vmsize) {
+                candidate = slice->unixthread_pc;
+                matched = true;
+            }
+            if (matched) {
+                if ((seg->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
+                    (seg->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+                    return KIRA_MACHO_ERR_WX_VIOLATION;
+                }
+                entry_vaddr = candidate;
+                has_entry = true;
+                break;
+            }
+        }
+        if (!has_entry) {
+            return KIRA_MACHO_ERR_MAIN_BOUNDS;
+        }
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    h = kira_macho_proof_fnv1a(h, (uint64_t)slice->cputype);
+    h = kira_macho_proof_fnv1a(h, (uint64_t)slice->cpusubtype);
+    h = kira_macho_proof_fnv1a(h, (uint64_t)slice->filetype);
+    h = kira_macho_proof_fnv1a(h, (uint64_t)slice->flags);
+    h = kira_macho_proof_fnv1a(h, vm_base);
+    h = kira_macho_proof_fnv1a(h, (uint64_t)huge_span);
+    h = kira_macho_proof_fnv1a(h, (uint64_t)mapped_count);
+
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (strcmp(seg->segname, "__PAGEZERO") == 0 || seg->vmsize == 0ULL) {
+            continue;
+        }
+        uint64_t arena_off = seg->vmaddr - vm_base;
+        uint64_t aligned_off = 0ULL;
+        if (!macho_align_up_checked(arena_off, page_align, &aligned_off) ||
+            aligned_off != arena_off ||
+            !range_ok(arena_off, seg->vmsize, (uint64_t)huge_span)) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        h = kira_macho_proof_fnv1a(h, read_le64((const uint8_t *)seg->segname));
+        h = kira_macho_proof_fnv1a(h, read_le64((const uint8_t *)seg->segname + 8));
+        h = kira_macho_proof_fnv1a(h, seg->vmaddr);
+        h = kira_macho_proof_fnv1a(h, seg->vmsize);
+        h = kira_macho_proof_fnv1a(h, seg->fileoff);
+        h = kira_macho_proof_fnv1a(h, seg->filesize);
+        h = kira_macho_proof_fnv1a(h, arena_off);
+        h = kira_macho_proof_fnv1a(h, (uint64_t)seg->initprot);
+        h = kira_macho_proof_fnv1a(h, (uint64_t)seg->maxprot);
+    }
+
+    h = kira_macho_proof_fnv1a(h, (uint64_t)(has_entry ? 1U : 0U));
+    h = kira_macho_proof_fnv1a(h, entry_vaddr);
+
+    *out_aligned_span = (uint64_t)huge_span;
+    *out_entry_vaddr  = entry_vaddr;
+    *out_digest       = h;
+    return KIRA_MACHO_OK;
+}
+
+/*
  * Contract: kira_macho_selftest
  *   requires:   none.
  *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass.
@@ -3112,6 +3350,120 @@ int kira_macho_selftest(void) {
     if (kira_macho_parse_slice_fd(0, UINT64_MAX - 16ULL, 64ULL, &slice) != KIRA_MACHO_ERR_IO ||
         kira_macho_parse_fat_index_fd(0, (uint64_t)INT64_MAX + 1ULL, &idx) != KIRA_MACHO_ERR_IO) {
         return -34;
+    }
+
+    /* Contract helper checks: power-of-2 alignment and subtraction-safe overflow */
+    uint64_t aligned_val = 0ULL;
+    if (!macho_is_pow2_u64(4096ULL) ||
+        !macho_is_pow2_u64((uint64_t)KIRA_HUGEPAGE_SIZE) ||
+        macho_is_pow2_u64(0ULL) ||
+        macho_is_pow2_u64(3072ULL) ||
+        !macho_align_up_checked(4097ULL, (uint64_t)KIRA_HUGEPAGE_SIZE, &aligned_val) ||
+        aligned_val != (uint64_t)KIRA_HUGEPAGE_SIZE ||
+        macho_align_up_checked(UINT64_MAX, (uint64_t)KIRA_HUGEPAGE_SIZE, &aligned_val) ||
+        macho_align_up_checked(4096ULL, 3U, &aligned_val)) {
+        return -35;
+    }
+
+    /* Positive: >4 MiB segment fileoff (5 MiB) + deterministic FNV-1a-64 replay digest */
+    {
+        kira_macho_slice_t big_slice;
+        memset(&big_slice, 0, sizeof(big_slice));
+        big_slice.cputype             = KIRA_MACHO_CPU_TYPE_ARM64;
+        big_slice.cpusubtype          = KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL;
+        big_slice.filetype            = KIRA_MACHO_MH_EXECUTE;
+        big_slice.flags               = KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION;
+        big_slice.total_segment_count = 2U;
+        big_slice.segment_count       = 2U;
+        big_slice.has_main            = true;
+        big_slice.entryoff            = 0x500040ULL; /* > 4 MiB file offset */
+        big_slice.linkedit_contained  = true;
+
+        memcpy(big_slice.segments[0].segname, "__TEXT", 7U);
+        big_slice.segments[0].vmaddr   = 0x100000000ULL;
+        big_slice.segments[0].vmsize   = 0x4000ULL;
+        big_slice.segments[0].fileoff  = 0x500000ULL; /* 5 MiB (> 4 MiB) */
+        big_slice.segments[0].filesize = 0x1000ULL;
+        big_slice.segments[0].maxprot  = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE;
+        big_slice.segments[0].initprot = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE;
+
+        memcpy(big_slice.segments[1].segname, "__DATA", 7U);
+        big_slice.segments[1].vmaddr   = 0x100004000ULL;
+        big_slice.segments[1].vmsize   = 0x4000ULL;
+        big_slice.segments[1].fileoff  = 0x501000ULL;
+        big_slice.segments[1].filesize = 0x1000ULL;
+        big_slice.segments[1].maxprot  = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE;
+        big_slice.segments[1].initprot = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE;
+
+        uint64_t span1 = 0ULL, entry1 = 0ULL, dig1 = 0ULL;
+        uint64_t span2 = 0ULL, entry2 = 0ULL, dig2 = 0ULL;
+        if (kira_macho_validate_arena_layout(&big_slice, 0x600000ULL, 4096ULL,
+                                             &span1, &entry1, &dig1) != KIRA_MACHO_OK ||
+            kira_macho_validate_arena_layout(&big_slice, 0x600000ULL, 4096ULL,
+                                             &span2, &entry2, &dig2) != KIRA_MACHO_OK ||
+            span1 != (uint64_t)KIRA_HUGEPAGE_SIZE ||
+            entry1 != 0x100000040ULL ||
+            span1 != span2 || entry1 != entry2 || dig1 != dig2 || dig1 == 0ULL) {
+            return -36;
+        }
+
+        /* Digest sensitivity check: modifying segment mapping must change digest */
+        big_slice.segments[1].vmsize = 0x8000ULL;
+        uint64_t span3 = 0ULL, entry3 = 0ULL, dig3 = 0ULL;
+        if (kira_macho_validate_arena_layout(&big_slice, 0x600000ULL, 4096ULL,
+                                             &span3, &entry3, &dig3) != KIRA_MACHO_OK ||
+            dig3 == dig1) {
+            return -37;
+        }
+
+        /* Negative: strict W^X rejection on RWX segment */
+        big_slice.segments[0].initprot = KIRA_MACHO_VM_PROT_READ |
+                                         KIRA_MACHO_VM_PROT_WRITE |
+                                         KIRA_MACHO_VM_PROT_EXECUTE;
+        big_slice.segments[0].maxprot  = big_slice.segments[0].initprot;
+        if (!macho_segment_rwx_rejected(&big_slice.segments[0]) ||
+            kira_macho_verify_truss_wx(&big_slice) != KIRA_MACHO_ERR_WX_VIOLATION ||
+            kira_macho_validate_arena_layout(&big_slice, 0x600000ULL, 4096ULL,
+                                             &span3, &entry3, &dig3) != KIRA_MACHO_ERR_WX_VIOLATION) {
+            return -38;
+        }
+    }
+
+    /* Negative: malformed load-command overflow rejection (cmdsize, vmaddr+vmsize, nsects*80) */
+    {
+        uint8_t ovf_bin[128];
+        memset(ovf_bin, 0, sizeof(ovf_bin));
+        write_le32_st(ovf_bin + 0, KIRA_MACHO_MAGIC_64);
+        write_le32_st(ovf_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(ovf_bin + 12, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(ovf_bin + 16, 1U);
+        write_le32_st(ovf_bin + 20, 72U);
+
+        /* Case A: cmdsize causing pos + cmdsize 32-bit wraparound */
+        write_le32_st(ovf_bin + 32, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(ovf_bin + 36, 0xFFFFFFF8U);
+        if (kira_macho_parse(ovf_bin, sizeof(ovf_bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {
+            return -39;
+        }
+
+        /* Case B: vmaddr + vmsize 64-bit overflow */
+        write_le32_st(ovf_bin + 36, 72U);
+        memcpy(ovf_bin + 40, "__TEXT", 6U);
+        write_le64_st(ovf_bin + 56, UINT64_MAX - 0xFFFULL);
+        write_le64_st(ovf_bin + 64, 0x4000ULL);
+        write_le32_st(ovf_bin + 88, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(ovf_bin + 92, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        if (kira_macho_parse(ovf_bin, sizeof(ovf_bin), &idx, &slice) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+            return -40;
+        }
+
+        /* Case C: nsects * 80 overflow / exceeds cmdsize */
+        write_le64_st(ovf_bin + 56, 0x100000000ULL);
+        write_le64_st(ovf_bin + 64, 0x4000ULL);
+        write_le32_st(ovf_bin + 96, 0x04000000U); /* nsects */
+        if (kira_macho_parse(ovf_bin, sizeof(ovf_bin), &idx, &slice) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+            return -41;
+        }
     }
 
     return KIRA_MACHO_OK;

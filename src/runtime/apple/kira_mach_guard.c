@@ -1884,6 +1884,103 @@ kira_mg_verdict_t kira_mach_guard_enforce_exception(const kira_mg_guard_exceptio
 }
 
 /*
+ * Contract: mg_check_port_lock_order
+ *   requires:   port_ids may be NULL iff count == 0
+ *   ensures:    returns true iff every port ID is non-zero and strictly ascending
+ *               (port_ids[i] > port_ids[i - 1]), guaranteeing duplicate-free,
+ *               acyclic lock acquisition order to prevent deadlock.
+ *   terminates: O(count)
+ *   effects:    none (pure)
+ */
+static bool mg_check_port_lock_order(const uint32_t *port_ids, size_t count) {
+    if (count == 0U) {
+        return true;
+    }
+    if (port_ids == NULL || port_ids[0] == 0U) {
+        return false;
+    }
+    for (size_t i = 1U; i < count; ++i) {
+        if (port_ids[i] == 0U || port_ids[i] <= port_ids[i - 1U]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: mg_check_gen_u64_advance
+ *   requires:   out_next_gen != NULL
+ *   ensures:    fails closed (returns false, leaves *out_next_gen zeroed) when
+ *               current_gen == 0 or current_gen == UINT64_MAX to prevent
+ *               generation-counter wraparound and stale-handle reuse; otherwise
+ *               writes current_gen + 1 to *out_next_gen and returns true.
+ *   terminates: O(1)
+ *   effects:    writes *out_next_gen when non-NULL
+ */
+static bool mg_check_gen_u64_advance(uint64_t current_gen,
+                                     uint64_t *out_next_gen) {
+    if (out_next_gen == NULL) {
+        return false;
+    }
+    *out_next_gen = 0ULL;
+    if (current_gen == 0ULL || current_gen == UINT64_MAX) {
+        return false;
+    }
+    *out_next_gen = current_gen + 1ULL;
+    return true;
+}
+
+/*
+ * Contract: mg_intersect_entitlements
+ *   requires:   out_eff_ent != NULL
+ *   ensures:    fails closed (writes KIRA_MG_ENT_NONE, returns false) if either
+ *               mask contains unknown bits outside KIRA_MG_ENT_ALL; otherwise
+ *               writes (caller_ent & target_ent) and returns true.
+ *   terminates: O(1)
+ *   effects:    writes *out_eff_ent when non-NULL
+ */
+static bool mg_intersect_entitlements(uint32_t caller_ent,
+                                      uint32_t target_ent,
+                                      uint32_t *out_eff_ent) {
+    if (out_eff_ent == NULL) {
+        return false;
+    }
+    *out_eff_ent = KIRA_MG_ENT_NONE;
+    if ((caller_ent & ~KIRA_MG_ENT_ALL) != 0U ||
+        (target_ent & ~KIRA_MG_ENT_ALL) != 0U) {
+        return false;
+    }
+    *out_eff_ent = caller_ent & target_ent;
+    return true;
+}
+
+/*
+ * Contract: mg_compute_guard_risk_score
+ *   requires:   none
+ *   ensures:    computes a 0-float INT8 guard risk/anomaly score combining
+ *               base_anomaly with invariant-violation penalties and clamps
+ *               cleanly to [0, 127].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int8_t mg_compute_guard_risk_score(bool lock_order_ok,
+                                          bool gen_ok,
+                                          bool ent_ok,
+                                          uint8_t base_anomaly) {
+    int32_t acc = (int32_t)base_anomaly;
+    if (!lock_order_ok) {
+        acc += 64;
+    }
+    if (!gen_ok) {
+        acc += 64;
+    }
+    if (!ent_ok) {
+        acc += 32;
+    }
+    return (int8_t)clamp_i32_to_u8_score(acc);
+}
+
+/*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
  *   ensures:    verifies all MachGuard subsystems (traps, BSD, port rights &
@@ -2404,6 +2501,53 @@ int kira_mach_guard_selftest(void) {
     if (kira_mach_guard_verify_voucher(&bad_vch, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
                                        KIRA_MPORT_RIGHT_SEND) != KIRA_MG_DENY_VOUCHER) {
         return -83;
+    }
+
+    /* 17. Port lock ordering, u64 generation wraparound, entitlement intersection, and INT8 risk score */
+    static const uint32_t ordered_ports[3] = { 0x10U, 0x20U, 0x30U };
+    static const uint32_t dup_ports[3] = { 0x10U, 0x20U, 0x20U };
+    static const uint32_t cycle_ports[3] = { 0x10U, 0x30U, 0x20U };
+    static const uint32_t zero_port[1] = { 0U };
+    if (!mg_check_port_lock_order(ordered_ports, 3U) ||
+        !mg_check_port_lock_order(NULL, 0U) ||
+        mg_check_port_lock_order(NULL, 1U) ||
+        mg_check_port_lock_order(dup_ports, 3U) ||
+        mg_check_port_lock_order(cycle_ports, 3U) ||
+        mg_check_port_lock_order(zero_port, 1U)) {
+        return -86;
+    }
+
+    uint64_t next_gen = 0ULL;
+    if (!mg_check_gen_u64_advance(41ULL, &next_gen) || next_gen != 42ULL) {
+        return -87;
+    }
+    if (mg_check_gen_u64_advance(0ULL, &next_gen) || next_gen != 0ULL ||
+        mg_check_gen_u64_advance(UINT64_MAX, &next_gen) || next_gen != 0ULL ||
+        mg_check_gen_u64_advance(1ULL, NULL)) {
+        return -88;
+    }
+
+    uint32_t eff_ent = KIRA_MG_ENT_ALL;
+    uint32_t ent_a = KIRA_MG_ENT_JIT | KIRA_MG_ENT_PLATFORM_BINARY;
+    uint32_t ent_b = KIRA_MG_ENT_JIT;
+    if (!mg_intersect_entitlements(ent_a, ent_b, &eff_ent) ||
+        eff_ent != KIRA_MG_ENT_JIT) {
+        return -89;
+    }
+    if (mg_intersect_entitlements(ent_a, ~KIRA_MG_ENT_ALL, &eff_ent) ||
+        eff_ent != KIRA_MG_ENT_NONE ||
+        mg_intersect_entitlements(~KIRA_MG_ENT_ALL, ent_b, &eff_ent) ||
+        eff_ent != KIRA_MG_ENT_NONE ||
+        mg_intersect_entitlements(ent_a, ent_b, NULL)) {
+        return -90;
+    }
+
+    if (mg_compute_guard_risk_score(true, true, true, 0U) != 0 ||
+        mg_compute_guard_risk_score(true, true, true, 25U) != 25 ||
+        mg_compute_guard_risk_score(false, true, true, 10U) != 74 ||
+        mg_compute_guard_risk_score(false, false, false, 100U) != 127 ||
+        mg_compute_guard_risk_score(true, true, true, 255U) != 127) {
+        return -91;
     }
 
     return 0;

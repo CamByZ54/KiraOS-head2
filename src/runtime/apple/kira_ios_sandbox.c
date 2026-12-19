@@ -722,6 +722,290 @@ static uint8_t kira_ios_sandbox_int8_anomaly_score(uint32_t traversal_probes,
                                           invalid_paths);
 }
 
+/* Bitmask of all defined iOS entitlement flags (unknown/reserved bits fail closed). */
+#define KIRA_IOS_ENT_KNOWN_MASK \
+    (KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_CLIENT | \
+     KIRA_IOS_ENT_NET_SERVER | KIRA_IOS_ENT_DEVICE_CAMERA | \
+     KIRA_IOS_ENT_DEVICE_MICROPHONE | KIRA_IOS_ENT_FILES_USER_RO | \
+     KIRA_IOS_ENT_KEYCHAIN_GROUPS | KIRA_IOS_ENT_APP_GROUPS | \
+     KIRA_IOS_ENT_DATA_PROTECTION)
+
+#define KIRA_IOS_CONTAIN_PATH_MAX   1024U
+#define KIRA_IOS_CONTAIN_MAX_DEPTH  64U
+#define KIRA_IOS_CONTAIN_SEG_MAX    255U
+
+/*
+ * Evaluates an iOS entitlement bitmask with fail-closed denial on unknown or
+ * reserved bits and mandatory App Sandbox enforcement.
+ * requires:   out_effective != NULL.
+ * ensures:    On KIRA_IOS_SB_OK, *out_effective ==
+ *             ((requested_mask & allowed_mask) & ~explicit_deny_mask) and
+ *             (*out_effective & ~KIRA_IOS_ENT_KNOWN_MASK) == 0 and
+ *             (*out_effective & KIRA_IOS_ENT_APP_SANDBOX) != 0.
+ *             On error, *out_effective is set to 0 (if non-NULL).
+ * terminates: O(1)
+ * effects:    writes *out_effective.
+ */
+static int ios_eval_entitlement_bitmask(uint32_t requested_mask,
+                                        uint32_t allowed_mask,
+                                        uint32_t explicit_deny_mask,
+                                        uint32_t *out_effective) {
+    if (!out_effective) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    *out_effective = 0U;
+
+    if (((requested_mask | allowed_mask | explicit_deny_mask) &
+         ~KIRA_IOS_ENT_KNOWN_MASK) != 0U) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if ((requested_mask & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (allowed_mask & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (explicit_deny_mask & KIRA_IOS_ENT_APP_SANDBOX) != 0U) {
+        return KIRA_IOS_SB_ERR_SANDBOX_REQUIRED;
+    }
+
+    *out_effective = (requested_mask & allowed_mask) & ~explicit_deny_mask;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Helper: returns true iff byte is forbidden in container paths (ASCII control
+ * characters, DEL, or backslash).
+ * requires:   none.
+ * ensures:    pure predicate on byte value.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool ios_is_forbidden_path_byte(unsigned char c) {
+    return (c < 0x20U || c == 0x7FU || c == (unsigned char)'\\');
+}
+
+/*
+ * Helper: returns true iff path[pos..] begins a percent-encoded control byte,
+ * '%', '.', '/', or '\\' bypass sequence.
+ * requires:   path != NULL.
+ * ensures:    never reads past first NUL byte.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static bool ios_has_pct_bypass_at(const char *path, size_t pos) {
+    unsigned char h1;
+    unsigned char h2;
+
+    if (path[pos] != '%' || path[pos + 1U] == '\0' || path[pos + 2U] == '\0') {
+        return false;
+    }
+    h1 = (unsigned char)path[pos + 1U];
+    h2 = (unsigned char)path[pos + 2U];
+    if (h1 >= 'A' && h1 <= 'Z') {
+        h1 = (unsigned char)(h1 + ('a' - 'A'));
+    }
+    if (h2 >= 'A' && h2 <= 'Z') {
+        h2 = (unsigned char)(h2 + ('a' - 'A'));
+    }
+    return (h1 == '0' || h1 == '1' ||
+            (h1 == '2' && (h2 == '5' || h2 == 'e' || h2 == 'f')) ||
+            (h1 == '5' && h2 == 'c') ||
+            (h1 == '7' && h2 == 'f'));
+}
+
+/*
+ * Enforces strict canonical iOS container path prefix containment with
+ * bounded '..' normalization and control-character/encoding rejection.
+ * Zero heap allocation; stack frame is bounded well below 64 KiB.
+ * requires:   canon_prefix != NULL, candidate_path != NULL; if out_norm != NULL
+ *             then out_cap > 0.
+ * ensures:    Returns KIRA_IOS_SB_OK iff both paths are absolute, free of
+ *             control chars/backslashes/percent-bypasses, and the normalized
+ *             candidate_path stays strictly at or beneath canon_prefix on a
+ *             segment boundary. Writes NUL-terminated normalized path to
+ *             out_norm when provided.
+ * terminates: O(min(|canon_prefix| + |candidate_path|, 2 * KIRA_IOS_CONTAIN_PATH_MAX))
+ * effects:    writes out_norm[0..out_cap-1] if non-NULL.
+ */
+static int ios_check_container_path_contained(const char *canon_prefix,
+                                              const char *candidate_path,
+                                              char *out_norm,
+                                              size_t out_cap) {
+    char   norm[KIRA_IOS_CONTAIN_PATH_MAX];
+    size_t seg_pos[KIRA_IOS_CONTAIN_MAX_DEPTH];
+    size_t prefix_len = 0U;
+    size_t norm_len = 0U;
+    size_t depth = 0U;
+    size_t i = 0U;
+    bool   boundary_ok = false;
+
+    if (out_norm && out_cap > 0U) {
+        out_norm[0] = '\0';
+    }
+    if (!canon_prefix || !candidate_path ||
+        canon_prefix[0] != '/' || candidate_path[0] != '/') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (out_norm && out_cap == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    /* Validate canonical prefix: no control chars, backslashes, or pct bypass */
+    for (prefix_len = 0U; canon_prefix[prefix_len] != '\0'; prefix_len++) {
+        unsigned char c = (unsigned char)canon_prefix[prefix_len];
+        if (prefix_len + 1U >= KIRA_IOS_CONTAIN_PATH_MAX ||
+            ios_is_forbidden_path_byte(c) ||
+            ios_has_pct_bypass_at(canon_prefix, prefix_len)) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (c == '/' && canon_prefix[prefix_len + 1U] == '/') {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+    }
+    /* Strip single trailing slash from prefix unless prefix is "/" */
+    while (prefix_len > 1U && canon_prefix[prefix_len - 1U] == '/') {
+        prefix_len--;
+    }
+
+    /* Normalize candidate_path with bounded '..' segment popping */
+    norm[0] = '/';
+    norm_len = 1U;
+    i = 1U;
+
+    while (candidate_path[i] != '\0') {
+        size_t seg_start;
+        size_t seg_len;
+
+        if (i >= KIRA_IOS_CONTAIN_PATH_MAX) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        while (candidate_path[i] == '/') {
+            i++;
+            if (i >= KIRA_IOS_CONTAIN_PATH_MAX) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+        }
+        if (candidate_path[i] == '\0') {
+            break;
+        }
+
+        seg_start = i;
+        while (candidate_path[i] != '\0' && candidate_path[i] != '/') {
+            unsigned char c = (unsigned char)candidate_path[i];
+            if (i >= KIRA_IOS_CONTAIN_PATH_MAX ||
+                ios_is_forbidden_path_byte(c) ||
+                ios_has_pct_bypass_at(candidate_path, i)) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+            i++;
+        }
+        seg_len = i - seg_start;
+        if (seg_len == 0U || seg_len > KIRA_IOS_CONTAIN_SEG_MAX) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+
+        if (seg_len == 1U && candidate_path[seg_start] == '.') {
+            continue;
+        }
+        if (seg_len == 2U &&
+            candidate_path[seg_start] == '.' &&
+            candidate_path[seg_start + 1U] == '.') {
+            if (depth == 0U) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            depth--;
+            norm_len = seg_pos[depth];
+            if (norm_len == 0U) {
+                norm[0] = '/';
+                norm_len = 1U;
+            }
+            continue;
+        }
+
+        if (depth >= KIRA_IOS_CONTAIN_MAX_DEPTH) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (norm_len + (norm_len > 1U ? 1U : 0U) + seg_len + 1U >
+            KIRA_IOS_CONTAIN_PATH_MAX) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        seg_pos[depth++] = norm_len;
+        if (norm_len > 1U) {
+            norm[norm_len++] = '/';
+        }
+        memcpy(norm + norm_len, candidate_path + seg_start, seg_len);
+        norm_len += seg_len;
+    }
+    norm[norm_len] = '\0';
+
+    /* Strict canonical prefix enforcement on a segment boundary */
+    if (norm_len >= prefix_len && memcmp(norm, canon_prefix, prefix_len) == 0) {
+        if (prefix_len == 1U || norm_len == prefix_len || norm[prefix_len] == '/') {
+            boundary_ok = true;
+        }
+    }
+    if (!boundary_ok) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (out_norm) {
+        if (norm_len + 1U > out_cap) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        memcpy(out_norm, norm, norm_len + 1U);
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * 0-float INT8 LSM/sandbox policy risk score evaluator.
+ * requires:   none (pol == NULL fails closed to 127).
+ * ensures:    returns clamped integer risk score in [0, 127]; returns 127 on
+ *             NULL/invalid policy, unknown entitlement bits, allow/deny overlap,
+ *             or saturated violation counters.
+ * terminates: O(1)
+ * effects:    none (pure, 0 floating-point ops).
+ */
+static uint8_t ios_lsm_policy_risk_score(const kira_ios_sandbox_policy_t *pol,
+                                         uint32_t unknown_ent_bits,
+                                         uint32_t path_violations,
+                                         uint32_t denied_ops) {
+    uint32_t score = 0U;
+
+    if (!pol || !pol->sandbox_enforced) {
+        return 127U;
+    }
+    if ((pol->entitlement_flags & KIRA_IOS_ENT_APP_SANDBOX) == 0U ||
+        (pol->entitlement_flags & ~KIRA_IOS_ENT_KNOWN_MASK) != 0U ||
+        unknown_ent_bits != 0U) {
+        return 127U;
+    }
+    if (pol->default_dp_class < (uint8_t)KIRA_IOS_DP_CLASS_A ||
+        pol->default_dp_class > (uint8_t)KIRA_IOS_DP_CLASS_D) {
+        return 127U;
+    }
+    if ((pol->landlock_fs_allow & pol->landlock_fs_deny) != 0ULL ||
+        (pol->landlock_net_allow & pol->landlock_net_deny) != 0ULL ||
+        (pol->portal_cap_allow & pol->portal_cap_deny) != 0U) {
+        return 127U;
+    }
+    if (path_violations >= 4U || denied_ops >= 8U) {
+        return 127U;
+    }
+
+    score = path_violations * 32U + denied_ops * 16U;
+    if (pol->landlock_net_allow != 0ULL) {
+        score += 16U;
+    }
+    if ((pol->portal_cap_allow & (KIRA_IOS_PORTAL_CAMERA_FD | KIRA_IOS_PORTAL_MIC_FD)) != 0U) {
+        score += 16U;
+    }
+    if ((pol->landlock_ipc_scope & KIRA_IOS_LL_SCOPE_V6_MASK) != KIRA_IOS_LL_SCOPE_V6_MASK) {
+        score += 16U;
+    }
+    if (pol->default_dp_class == (uint8_t)KIRA_IOS_DP_CLASS_D) {
+        score += 8U;
+    }
+    return (score > 127U) ? 127U : (uint8_t)score;
+}
+
 /*
  * Contract: kira_ios_sandbox_selftest
  * requires:   none.
@@ -855,6 +1139,93 @@ int kira_ios_sandbox_selftest(void) {
         kira_ios_sandbox_int8_anomaly_score(50U, 50U, 50U, 50U) != 127U ||
         kira_ios_sandbox_score_anomaly(0x08000000U, 0U, 0U, 0U) != 127U) {
         return -16;
+    }
+
+    /* Entitlement bitmask evaluation: deny-dominant & fail-closed on unknown/reserved bits */
+    {
+        uint32_t eff_mask = 0U;
+        uint32_t req_mask = KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_CLIENT | KIRA_IOS_ENT_FILES_USER_RO;
+        uint32_t allow_mask = KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_CLIENT | KIRA_IOS_ENT_FILES_USER_RO;
+        uint32_t deny_mask = KIRA_IOS_ENT_NET_CLIENT;
+        if (ios_eval_entitlement_bitmask(req_mask, allow_mask, deny_mask, &eff_mask) != KIRA_IOS_SB_OK ||
+            eff_mask != (KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_FILES_USER_RO)) {
+            return -19;
+        }
+        if (ios_eval_entitlement_bitmask(req_mask | (1U << 31), allow_mask, 0U, &eff_mask) != KIRA_IOS_SB_ERR_DENIED ||
+            eff_mask != 0U ||
+            ios_eval_entitlement_bitmask(req_mask, allow_mask | (1U << 15), 0U, &eff_mask) != KIRA_IOS_SB_ERR_DENIED ||
+            ios_eval_entitlement_bitmask(req_mask, allow_mask, (1U << 20), &eff_mask) != KIRA_IOS_SB_ERR_DENIED ||
+            ios_eval_entitlement_bitmask(KIRA_IOS_ENT_NET_CLIENT, allow_mask, 0U, &eff_mask) != KIRA_IOS_SB_ERR_SANDBOX_REQUIRED ||
+            ios_eval_entitlement_bitmask(req_mask, allow_mask, KIRA_IOS_ENT_APP_SANDBOX, &eff_mask) != KIRA_IOS_SB_ERR_SANDBOX_REQUIRED ||
+            ios_eval_entitlement_bitmask(req_mask, allow_mask, 0U, NULL) != KIRA_IOS_SB_ERR_ARGS) {
+            return -19;
+        }
+    }
+
+    /* Container path containment: canonical prefix, bounded '..', ctrl/percent rejection */
+    {
+        static const char k_prefix[] = "/private/var/mobile/Containers/Data/Application/app-1";
+        char norm_buf[KIRA_IOS_CONTAIN_PATH_MAX];
+        if (ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-1/Documents/sub/../a.txt",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_OK ||
+            strcmp(norm_buf,
+                   "/private/var/mobile/Containers/Data/Application/app-1/Documents/a.txt") != 0) {
+            return -20;
+        }
+        if (ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-1/../app-2/Documents/a.txt",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_ERR_DENIED ||
+            ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-10/Documents/a.txt",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_ERR_DENIED ||
+            ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-1/Documents/bad\nfile",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_ERR_ARGS ||
+            ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-1/Documents/%2e%2e/x",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_ERR_ARGS ||
+            ios_check_container_path_contained(
+                k_prefix,
+                "/private/var/mobile/Containers/Data/Application/app-1/Documents\\x",
+                norm_buf, sizeof(norm_buf)) != KIRA_IOS_SB_ERR_ARGS ||
+            ios_check_container_path_contained(k_prefix, "Documents/a.txt", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+            ios_check_container_path_contained(NULL, k_prefix, NULL, 0U) != KIRA_IOS_SB_ERR_ARGS) {
+            return -20;
+        }
+    }
+
+    /* 0-float INT8 LSM/sandbox risk score: [0, 127] clamping and fail-closed 127 */
+    {
+        kira_ios_sandbox_policy_t base_pol;
+        kira_ios_sandbox_policy_t bad_pol;
+        if (kira_ios_sandbox_init_default(&base_pol) != KIRA_IOS_SB_OK) {
+            return -21;
+        }
+        if (ios_lsm_policy_risk_score(&base_pol, 0U, 0U, 0U) != 0U ||
+            ios_lsm_policy_risk_score(&eff, 0U, 0U, 1U) != 32U ||
+            ios_lsm_policy_risk_score(&base_pol, 0U, 3U, 3U) != 127U ||
+            ios_lsm_policy_risk_score(NULL, 0U, 0U, 0U) != 127U ||
+            ios_lsm_policy_risk_score(&base_pol, 1U, 0U, 0U) != 127U ||
+            ios_lsm_policy_risk_score(&base_pol, 0U, 4U, 0U) != 127U) {
+            return -21;
+        }
+        bad_pol = base_pol;
+        bad_pol.entitlement_flags |= (1U << 30);
+        if (ios_lsm_policy_risk_score(&bad_pol, 0U, 0U, 0U) != 127U) {
+            return -21;
+        }
+        bad_pol = base_pol;
+        bad_pol.landlock_fs_allow |= KIRA_IOS_LL_FS_READ_FILE;
+        bad_pol.landlock_fs_deny |= KIRA_IOS_LL_FS_READ_FILE;
+        if (ios_lsm_policy_risk_score(&bad_pol, 0U, 0U, 0U) != 127U) {
+            return -21;
+        }
     }
 
     return 0;

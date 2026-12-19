@@ -2470,6 +2470,225 @@ int kira_uikit_arena_touch_pending(const kira_uikit_bridge_arena_t *arena,
 }
 
 /*
+ * Contract: uikit_validate_viewport_surface
+ *   requires:   out_surface_bytes != NULL; width/height in [KIRA_CAMETAL_MIN_DIM,
+ *               KIRA_CAMETAL_MAX_DIM]; bpp in [1..KIRA_CG_MAX_BPP].
+ *   ensures:    zeroes *out_surface_bytes on error; rejects zero/out-of-range
+ *               dimensions, misaligned or undersized stride, and stride*height
+ *               overflow beyond UINT64_MAX/SIZE_MAX. On 0, *out_surface_bytes ==
+ *               (uint64_t)stride_bytes * (uint64_t)height (no artificial 4 MiB cap).
+ *   terminates: O(1)
+ *   effects:    writes *out_surface_bytes only.
+ */
+static int uikit_validate_viewport_surface(uint32_t width,
+                                           uint32_t height,
+                                           uint32_t stride_bytes,
+                                           uint32_t bpp,
+                                           uint64_t *out_surface_bytes) {
+    if (out_surface_bytes != NULL) {
+        *out_surface_bytes = 0ULL;
+    }
+    if (out_surface_bytes == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_dim(width) || !is_valid_dim(height)) {
+        return -EINVAL;
+    }
+    if (bpp == 0U || bpp > KIRA_CG_MAX_BPP) {
+        return -EINVAL;
+    }
+    if (width > UINT32_MAX / bpp) {
+        return -EOVERFLOW;
+    }
+    uint32_t min_stride = width * bpp;
+    if (stride_bytes < min_stride || (stride_bytes % bpp) != 0U) {
+        return -EINVAL;
+    }
+    if ((uint64_t)stride_bytes > UINT64_MAX / (uint64_t)height) {
+        return -EOVERFLOW;
+    }
+    uint64_t total_bytes = (uint64_t)stride_bytes * (uint64_t)height;
+    if (total_bytes > (uint64_t)SIZE_MAX) {
+        return -EOVERFLOW;
+    }
+    *out_surface_bytes = total_bytes;
+    return 0;
+}
+
+/*
+ * Contract: uikit_advance_monotonic_seq
+ *   requires:   out_seq != NULL.
+ *   ensures:    zeroes *out_seq on error; rejects UINT64_MAX on either current_seq
+ *               or next_seq to prevent wraparound (-EOVERFLOW), and rejects
+ *               non-increasing next_seq <= current_seq (-EINVAL). On 0,
+ *               *out_seq == next_seq with current_seq < next_seq < UINT64_MAX.
+ *   terminates: O(1)
+ *   effects:    writes *out_seq only.
+ */
+static int uikit_advance_monotonic_seq(uint64_t current_seq,
+                                       uint64_t next_seq,
+                                       uint64_t *out_seq) {
+    if (out_seq != NULL) {
+        *out_seq = 0ULL;
+    }
+    if (out_seq == NULL) {
+        return -EINVAL;
+    }
+    if (current_seq == UINT64_MAX || next_seq == UINT64_MAX) {
+        return -EOVERFLOW;
+    }
+    if (next_seq <= current_seq) {
+        return -EINVAL;
+    }
+    *out_seq = next_seq;
+    return 0;
+}
+
+/*
+ * Contract: uikit_validate_scene_transition_matrix
+ *   requires:   none (range-checked internally).
+ *   ensures:    returns -EINVAL if current or target is outside defined
+ *               kira_uikit_lifecycle_state_t values; returns 0 iff the directed
+ *               pair (current -> target) is permitted by the strict transition
+ *               matrix; otherwise returns -EPERM.
+ *   terminates: O(1)
+ *   effects:    none (pure read of static const table).
+ */
+static int uikit_validate_scene_transition_matrix(kira_uikit_lifecycle_state_t current,
+                                                  kira_uikit_lifecycle_state_t target) {
+    enum { KIRA_UIKIT_STATE_COUNT = KIRA_UIKIT_STATE_TERMINATED + 1 };
+    static const uint8_t k_allowed[KIRA_UIKIT_STATE_COUNT][KIRA_UIKIT_STATE_COUNT] = {
+        /* UNINITIALIZED */ { 0U, 0U, 1U, 0U, 0U, 0U, 0U },
+        /* LAUNCHING     */ { 0U, 0U, 1U, 0U, 0U, 0U, 1U },
+        /* INACTIVE      */ { 0U, 0U, 0U, 1U, 1U, 0U, 1U },
+        /* ACTIVE        */ { 0U, 0U, 1U, 0U, 0U, 0U, 1U },
+        /* BACKGROUND    */ { 0U, 0U, 1U, 0U, 0U, 1U, 1U },
+        /* SUSPENDED     */ { 0U, 0U, 1U, 0U, 0U, 0U, 1U },
+        /* TERMINATED    */ { 0U, 0U, 0U, 0U, 0U, 0U, 0U }
+    };
+
+    if (!is_valid_lifecycle_state(current) || !is_valid_lifecycle_state(target)) {
+        return -EINVAL;
+    }
+    if (k_allowed[(size_t)current][(size_t)target] == 0U) {
+        return -EPERM;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_validate_dispatch_envelope
+ *   requires:   out_surface_bytes != NULL, out_seq != NULL.
+ *   ensures:    zeroes outputs on error; returns 0 iff viewport/surface bounds
+ *               are valid and overflow-safe, frame/event sequence advances strictly
+ *               without UINT64_MAX wrap, and (current_state -> next_state) is
+ *               allowed by the strict state-transition matrix.
+ *   terminates: O(1)
+ *   effects:    writes *out_surface_bytes and *out_seq only.
+ */
+static int uikit_validate_dispatch_envelope(uint32_t width,
+                                            uint32_t height,
+                                            uint32_t stride_bytes,
+                                            uint32_t bpp,
+                                            uint64_t prev_seq,
+                                            uint64_t next_seq,
+                                            kira_uikit_lifecycle_state_t current_state,
+                                            kira_uikit_lifecycle_state_t next_state,
+                                            uint64_t *out_surface_bytes,
+                                            uint64_t *out_seq) {
+    if (out_surface_bytes != NULL) {
+        *out_surface_bytes = 0ULL;
+    }
+    if (out_seq != NULL) {
+        *out_seq = 0ULL;
+    }
+    if (out_surface_bytes == NULL || out_seq == NULL) {
+        return -EINVAL;
+    }
+
+    uint64_t surface_bytes = 0ULL;
+    uint64_t accepted_seq = 0ULL;
+    int rc = uikit_validate_viewport_surface(width, height, stride_bytes, bpp, &surface_bytes);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = uikit_advance_monotonic_seq(prev_seq, next_seq, &accepted_seq);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = uikit_validate_scene_transition_matrix(current_state, next_state);
+    if (rc != 0) {
+        return rc;
+    }
+
+    *out_surface_bytes = surface_bytes;
+    *out_seq = accepted_seq;
+    return 0;
+}
+
+/*
+ * Contract: uikit_validate_rect_union_int
+ *   requires:   a != NULL, b != NULL, out_union != NULL; bounds_w/bounds_h in
+ *               [KIRA_CAMETAL_MIN_DIM, KIRA_CAMETAL_MAX_DIM].
+ *   ensures:    zeroes *out_union on error; performs deterministic 0-float integer
+ *               bounds checking and union computation. Rejects empty rects (-EINVAL),
+ *               uint32 edge overflow (-EOVERFLOW), and out-of-bounds extents (-ERANGE).
+ *               On 0, *out_union is the minimal axis-aligned bounding box covering
+ *               both a and b inside [0..bounds_w] x [0..bounds_h].
+ *   terminates: O(1)
+ *   effects:    writes *out_union only.
+ */
+static int uikit_validate_rect_union_int(const kira_cg_rect_t *a,
+                                         const kira_cg_rect_t *b,
+                                         uint32_t bounds_w,
+                                         uint32_t bounds_h,
+                                         kira_cg_rect_t *out_union) {
+    if (out_union != NULL) {
+        memset(out_union, 0, sizeof(*out_union));
+    }
+    if (a == NULL || b == NULL || out_union == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_dim(bounds_w) || !is_valid_dim(bounds_h)) {
+        return -EINVAL;
+    }
+    if (a->width == 0U || a->height == 0U || b->width == 0U || b->height == 0U) {
+        return -EINVAL;
+    }
+
+    uint64_t a_x2 = (uint64_t)a->x + (uint64_t)a->width;
+    uint64_t a_y2 = (uint64_t)a->y + (uint64_t)a->height;
+    uint64_t b_x2 = (uint64_t)b->x + (uint64_t)b->width;
+    uint64_t b_y2 = (uint64_t)b->y + (uint64_t)b->height;
+
+    if (a_x2 > (uint64_t)UINT32_MAX || a_y2 > (uint64_t)UINT32_MAX ||
+        b_x2 > (uint64_t)UINT32_MAX || b_y2 > (uint64_t)UINT32_MAX) {
+        return -EOVERFLOW;
+    }
+    if (a_x2 > (uint64_t)bounds_w || a_y2 > (uint64_t)bounds_h ||
+        b_x2 > (uint64_t)bounds_w || b_y2 > (uint64_t)bounds_h) {
+        return -ERANGE;
+    }
+
+    uint64_t min_x = (a->x < b->x) ? (uint64_t)a->x : (uint64_t)b->x;
+    uint64_t min_y = (a->y < b->y) ? (uint64_t)a->y : (uint64_t)b->y;
+    uint64_t max_x = (a_x2 > b_x2) ? a_x2 : b_x2;
+    uint64_t max_y = (a_y2 > b_y2) ? a_y2 : b_y2;
+
+    if (max_x <= min_x || max_y <= min_y ||
+        (max_x - min_x) > (uint64_t)bounds_w ||
+        (max_y - min_y) > (uint64_t)bounds_h) {
+        return -ERANGE;
+    }
+
+    out_union->x      = (uint32_t)min_x;
+    out_union->y      = (uint32_t)min_y;
+    out_union->width  = (uint32_t)(max_x - min_x);
+    out_union->height = (uint32_t)(max_y - min_y);
+    return 0;
+}
+
+/*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
  *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
@@ -3233,5 +3452,93 @@ int kira_ios_uikit_bridge_selftest(void) {
         return -78;
     }
     kira_uikit_arena_destroy(&qarena);
+
+    /* Viewport/surface validation: valid > 4 MiB surface, zero/overflow/alignment rejection */
+    uint64_t surf_bytes = 0ULL;
+    if (uikit_validate_viewport_surface(3840U, 2160U, 3840U * 4U, 4U, &surf_bytes) != 0 ||
+        surf_bytes != (3840ULL * 4ULL * 2160ULL) ||
+        surf_bytes <= (4ULL * 1024ULL * 1024ULL)) {
+        return -80;
+    }
+    if (uikit_validate_viewport_surface(0U, 1080U, 4U, 4U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 0U, 1920U * 4U, 4U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 1080U, 1920U * 4U - 4U, 4U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 1080U, 1920U * 4U + 1U, 4U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 1080U, 1920U * 4U, 0U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 1080U, 1920U * 4U, KIRA_CG_MAX_BPP + 1U, &surf_bytes) != -EINVAL ||
+        uikit_validate_viewport_surface(1920U, 1080U, 1920U * 4U, 4U, NULL) != -EINVAL ||
+        surf_bytes != 0ULL) {
+        return -81;
+    }
+
+    /* Monotonic frame/event sequence checks rejecting UINT64_MAX wrap and regression */
+    uint64_t next_seq = 0ULL;
+    if (uikit_advance_monotonic_seq(10ULL, 11ULL, &next_seq) != 0 || next_seq != 11ULL ||
+        uikit_advance_monotonic_seq(0ULL, UINT64_MAX - 1ULL, &next_seq) != 0 ||
+        next_seq != (UINT64_MAX - 1ULL)) {
+        return -82;
+    }
+    if (uikit_advance_monotonic_seq(10ULL, 10ULL, &next_seq) != -EINVAL ||
+        uikit_advance_monotonic_seq(10ULL, 9ULL, &next_seq) != -EINVAL ||
+        uikit_advance_monotonic_seq(UINT64_MAX - 1ULL, UINT64_MAX, &next_seq) != -EOVERFLOW ||
+        uikit_advance_monotonic_seq(UINT64_MAX, 0ULL, &next_seq) != -EOVERFLOW ||
+        uikit_advance_monotonic_seq(0ULL, 1ULL, NULL) != -EINVAL ||
+        next_seq != 0ULL) {
+        return -83;
+    }
+
+    /* Strict scene state-transition matrix */
+    if (uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_UNINITIALIZED, KIRA_UIKIT_STATE_INACTIVE) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_INACTIVE, KIRA_UIKIT_STATE_ACTIVE) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_ACTIVE, KIRA_UIKIT_STATE_INACTIVE) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_INACTIVE, KIRA_UIKIT_STATE_BACKGROUND) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_BACKGROUND, KIRA_UIKIT_STATE_SUSPENDED) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_SUSPENDED, KIRA_UIKIT_STATE_INACTIVE) != 0 ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_INACTIVE, KIRA_UIKIT_STATE_TERMINATED) != 0) {
+        return -84;
+    }
+    if (uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_UNINITIALIZED, KIRA_UIKIT_STATE_ACTIVE) != -EPERM ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_ACTIVE, KIRA_UIKIT_STATE_SUSPENDED) != -EPERM ||
+        uikit_validate_scene_transition_matrix(KIRA_UIKIT_STATE_TERMINATED, KIRA_UIKIT_STATE_INACTIVE) != -EPERM ||
+        uikit_validate_scene_transition_matrix((kira_uikit_lifecycle_state_t)99, KIRA_UIKIT_STATE_INACTIVE) != -EINVAL) {
+        return -85;
+    }
+
+    /* Combined dispatch envelope validator */
+    if (uikit_validate_dispatch_envelope(1920U, 1080U, 1920U * 4U, 4U,
+                                         100ULL, 101ULL,
+                                         KIRA_UIKIT_STATE_INACTIVE, KIRA_UIKIT_STATE_ACTIVE,
+                                         &surf_bytes, &next_seq) != 0 ||
+        surf_bytes != (1920ULL * 4ULL * 1080ULL) || next_seq != 101ULL) {
+        return -86;
+    }
+    if (uikit_validate_dispatch_envelope(1920U, 1080U, 1920U * 4U, 4U,
+                                         101ULL, 101ULL,
+                                         KIRA_UIKIT_STATE_INACTIVE, KIRA_UIKIT_STATE_ACTIVE,
+                                         &surf_bytes, &next_seq) != -EINVAL ||
+        surf_bytes != 0ULL || next_seq != 0ULL) {
+        return -87;
+    }
+
+    /* Deterministic 0-float dirty-rect union validator with overflow-safe bounds */
+    kira_cg_rect_t rect_a = { .x = 10U, .y = 20U, .width = 100U, .height = 80U };
+    kira_cg_rect_t rect_b = { .x = 90U, .y = 50U, .width = 120U, .height = 150U };
+    kira_cg_rect_t rect_u;
+    if (uikit_validate_rect_union_int(&rect_a, &rect_b, 1920U, 1080U, &rect_u) != 0 ||
+        rect_u.x != 10U || rect_u.y != 20U ||
+        rect_u.width != 200U || rect_u.height != 180U) {
+        return -88;
+    }
+    kira_cg_rect_t rect_empty = { .x = 0U, .y = 0U, .width = 0U, .height = 10U };
+    kira_cg_rect_t rect_ovf   = { .x = UINT32_MAX - 5U, .y = 0U, .width = 10U, .height = 10U };
+    kira_cg_rect_t rect_oob   = { .x = 1900U, .y = 0U, .width = 50U, .height = 10U };
+    if (uikit_validate_rect_union_int(&rect_empty, &rect_b, 1920U, 1080U, &rect_u) != -EINVAL ||
+        uikit_validate_rect_union_int(&rect_ovf, &rect_b, 1920U, 1080U, &rect_u) != -EOVERFLOW ||
+        uikit_validate_rect_union_int(&rect_oob, &rect_b, 1920U, 1080U, &rect_u) != -ERANGE ||
+        uikit_validate_rect_union_int(NULL, &rect_b, 1920U, 1080U, &rect_u) != -EINVAL ||
+        uikit_validate_rect_union_int(&rect_a, &rect_b, 0U, 1080U, &rect_u) != -EINVAL ||
+        rect_u.width != 0U || rect_u.height != 0U) {
+        return -89;
+    }
     return 0;
 }

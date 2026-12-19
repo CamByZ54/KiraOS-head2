@@ -1540,6 +1540,154 @@ kira_mach_err_t kira_mach_arena_validate_msg(kira_mach_arena_t *arena,
     return KIRA_MACH_OK;
 }
 
+/*
+ * Fold a 32-bit unsigned integer into an FNV-1a-64 state in canonical little-endian order.
+ * requires:   none
+ * ensures:    returns updated 64-bit FNV-1a hash using integer-only arithmetic (0-float).
+ * terminates: O(1) (4 fixed iterations)
+ * effects:    none (pure).
+ */
+static uint64_t mach_fnv1a64_u32(uint64_t hash, uint32_t value) {
+    static const uint64_t fnv_prime = 1099511628211ULL;
+    for (uint32_t shift = 0u; shift < 32u; shift += 8u) {
+        uint8_t byte = (uint8_t)((value >> shift) & 0xFFu);
+        hash ^= (uint64_t)byte;
+        hash *= fnv_prime;
+    }
+    return hash;
+}
+
+/*
+ * Compute a deterministic FNV-1a-64 audit digest over a Mach message header and sequence number.
+ * requires:   hdr != NULL, out_digest != NULL.
+ * ensures:    returns KIRA_MACH_OK and writes endian-independent 64-bit FNV-1a digest
+ *             over header fields and seq_no to *out_digest; else KIRA_MACH_ERR_INVALID.
+ * terminates: O(1)
+ * effects:    writes *out_digest on success (0-float integer-only).
+ */
+static kira_mach_err_t mach_msg_hdr_audit_digest(const kira_mach_msg_header_t *hdr,
+                                                 uint64_t seq_no,
+                                                 uint64_t *out_digest) {
+    static const uint64_t fnv_offset_basis = 14695981039346656037ULL;
+    if (hdr == NULL || out_digest == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint64_t h = fnv_offset_basis;
+    h = mach_fnv1a64_u32(h, hdr->msgh_bits);
+    h = mach_fnv1a64_u32(h, hdr->msgh_size);
+    h = mach_fnv1a64_u32(h, hdr->msgh_remote_port);
+    h = mach_fnv1a64_u32(h, hdr->msgh_local_port);
+    h = mach_fnv1a64_u32(h, hdr->msgh_voucher_port);
+    h = mach_fnv1a64_u32(h, (uint32_t)hdr->msgh_id);
+    h = mach_fnv1a64_u32(h, (uint32_t)(seq_no & 0xFFFFFFFFULL));
+    h = mach_fnv1a64_u32(h, (uint32_t)(seq_no >> 32u));
+    *out_digest = h;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Subtraction-safe validation of Mach msgh_size, reserved header bits, and descriptor array bounds.
+ * requires:   hdr != NULL, max_msg_size >= sizeof(kira_mach_msg_header_t).
+ * ensures:    enforces zero reserved bits in msgh_bits, 4-byte aligned msgh_size within
+ *             [sizeof(kira_mach_msg_header_t), max_msg_size] (no 4 MiB cap), and overflow-free
+ *             descriptor count fitting in remaining message body bytes.
+ * terminates: O(1)
+ * effects:    none (pure validation).
+ */
+static kira_mach_err_t mach_validate_msg_bounds_subsafe(const kira_mach_msg_header_t *hdr,
+                                                        size_t max_msg_size,
+                                                        uint32_t desc_count) {
+    if (hdr == NULL || max_msg_size < sizeof(kira_mach_msg_header_t)) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((hdr->msgh_bits & ~KIRA_MACH_MSGH_BITS_USER_MASK) != 0u) {
+        return KIRA_MACH_ERR_DISPOSITION;
+    }
+    size_t msg_sz = (size_t)hdr->msgh_size;
+    if (msg_sz < sizeof(kira_mach_msg_header_t) || msg_sz > max_msg_size || (msg_sz & 3u) != 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    bool is_complex = (hdr->msgh_bits & KIRA_MACH_MSGH_BITS_COMPLEX) != 0u;
+    if (!is_complex) {
+        return (desc_count == 0u) ? KIRA_MACH_OK : KIRA_MACH_ERR_INVALID;
+    }
+    if (desc_count == 0u || desc_count > KIRA_MACH_MSG_MAX_DESCS) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t body_bytes = msg_sz - sizeof(kira_mach_msg_header_t);
+    if (body_bytes < sizeof(uint32_t)) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    size_t desc_area = body_bytes - sizeof(uint32_t);
+    if (desc_area / sizeof(kira_mach_ool_msg_desc_t) < (size_t)desc_count) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Verify strictly monotonic, non-zero Mach IPC sequence progression without wraparound.
+ * requires:   none
+ * ensures:    returns KIRA_MACH_OK iff last_seq < UINT64_MAX and candidate_seq > last_seq;
+ *             returns KIRA_MACH_ERR_FULL if last_seq == UINT64_MAX; else KIRA_MACH_ERR_INVALID.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static kira_mach_err_t mach_validate_seq_monotonic(uint64_t last_seq, uint64_t candidate_seq) {
+    if (last_seq == UINT64_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    if (candidate_seq == 0u || candidate_seq <= last_seq) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Fail-closed validation of a generation-tagged arena port handle, reserved fields, and right bit.
+ * requires:   arena != NULL, arena->ports != NULL, required_right_bit non-zero and in
+ *             KIRA_MACH_RIGHTS_ALL.
+ * ensures:    returns KIRA_MACH_OK iff port_name decodes to an active slot with exact matching
+ *             generation and handle, zero reserved field and right bits, and required_right_bit set;
+ *             rejects forged/stale generations with KIRA_MACH_ERR_GUARD.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t mach_validate_port_handle_gen(const kira_mach_arena_t *arena,
+                                                     uint32_t port_name,
+                                                     uint32_t required_right_bit) {
+    if (arena == NULL || arena->ports == NULL || port_name == 0u ||
+        required_right_bit == 0u || (required_right_bit & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (port_name == KIRA_MACH_PORT_DEAD) {
+        return KIRA_MACH_ERR_DEAD_NAME;
+    }
+    uint32_t idx_raw = port_name & KIRA_MACH_HANDLE_INDEX_MASK;
+    uint32_t gen = (port_name >> KIRA_MACH_HANDLE_GEN_SHIFT) & KIRA_MACH_HANDLE_GEN_MASK;
+    if (idx_raw == 0u || gen == 0u || gen > KIRA_MACH_HANDLE_GEN_MAX) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    uint32_t idx = idx_raw - 1u;
+    if (idx >= arena->port_capacity) {
+        return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    const kira_mach_arena_port_t *slot = &arena->ports[idx];
+    if (slot->generation != gen) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if (!slot->active || slot->port_name != port_name) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if (slot->reserved != 0u || (slot->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if ((slot->rights_mask & required_right_bit) == 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    return KIRA_MACH_OK;
+}
+
 /* ============================================================================
  * Kernel-to-KiraOS IPC & Trap Bridge (2 MiB MADV_HUGEPAGE Arenas, No 4 MiB Cap)
  * ============================================================================ */
@@ -3300,6 +3448,71 @@ int kira_mach_bridge_selftest(void) {
         kira_mach_trap_dispatch(&ctx, -999, trap_args, &trap_ret) != KIRA_MACH_ERR_INVALID) {
         kira_mach_bridge_ctx_destroy(&ctx);
         return -34;
+    }
+
+    /* Subtraction-safe bounds, reserved-bit, monotonic sequence, port-generation, and audit digest */
+    if (mach_validate_msg_bounds_subsafe(&tx_wire.hdr, (size_t)16u * 1024u * 1024u, 1u) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -35;
+    }
+    kira_mach_msg_header_t test_hdr = tx_wire.hdr;
+    test_hdr.msgh_bits |= (1u << 28);
+    if (mach_validate_msg_bounds_subsafe(&test_hdr, (size_t)16u * 1024u * 1024u, 1u) != KIRA_MACH_ERR_DISPOSITION) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -36;
+    }
+    test_hdr = tx_wire.hdr;
+    test_hdr.msgh_size = (uint32_t)(sizeof(kira_mach_msg_header_t) + sizeof(uint32_t));
+    if (mach_validate_msg_bounds_subsafe(&test_hdr, 4096u, 1u) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -37;
+    }
+    test_hdr = tx_wire.hdr;
+    test_hdr.msgh_size += 1u;
+    if (mach_validate_msg_bounds_subsafe(&test_hdr, 4096u, 1u) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -38;
+    }
+    test_hdr = tx_wire.hdr;
+    test_hdr.msgh_bits &= ~KIRA_MACH_MSGH_BITS_COMPLEX;
+    if (mach_validate_msg_bounds_subsafe(&test_hdr, 4096u, 1u) != KIRA_MACH_ERR_INVALID) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -39;
+    }
+
+    if (mach_validate_seq_monotonic(0u, 1u) != KIRA_MACH_OK ||
+        mach_validate_seq_monotonic(1u, 2u) != KIRA_MACH_OK ||
+        mach_validate_seq_monotonic(5u, 5u) != KIRA_MACH_ERR_INVALID ||
+        mach_validate_seq_monotonic(5u, 4u) != KIRA_MACH_ERR_INVALID ||
+        mach_validate_seq_monotonic(0u, 0u) != KIRA_MACH_ERR_INVALID ||
+        mach_validate_seq_monotonic(UINT64_MAX, UINT64_MAX) != KIRA_MACH_ERR_FULL) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -40;
+    }
+
+    uint32_t forged_svc_p = svc_p ^ (1u << KIRA_MACH_HANDLE_GEN_SHIFT);
+    if (mach_validate_port_handle_gen(&ctx.arena, svc_p, KIRA_MACH_RIGHT_RECEIVE) != KIRA_MACH_OK ||
+        mach_validate_port_handle_gen(&ctx.arena, forged_svc_p, KIRA_MACH_RIGHT_RECEIVE) != KIRA_MACH_ERR_GUARD ||
+        mach_validate_port_handle_gen(&ctx.arena, KIRA_MACH_PORT_DEAD, KIRA_MACH_RIGHT_RECEIVE) != KIRA_MACH_ERR_DEAD_NAME ||
+        mach_validate_port_handle_gen(&ctx.arena, 0u, KIRA_MACH_RIGHT_RECEIVE) != KIRA_MACH_ERR_INVALID ||
+        mach_validate_port_handle_gen(&ctx.arena, svc_p, (1u << 16)) != KIRA_MACH_ERR_INVALID ||
+        mach_validate_port_handle_gen(&ctx.arena, h_self, KIRA_MACH_RIGHT_RECEIVE) != KIRA_MACH_ERR_NO_RIGHT) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -41;
+    }
+
+    uint64_t digest_a = 0u, digest_b = 0u, digest_c = 0u, digest_d = 0u;
+    test_hdr = tx_wire.hdr;
+    test_hdr.msgh_id += 1;
+    if (mach_msg_hdr_audit_digest(NULL, 1u, &digest_a) != KIRA_MACH_ERR_INVALID ||
+        mach_msg_hdr_audit_digest(&tx_wire.hdr, 1u, NULL) != KIRA_MACH_ERR_INVALID ||
+        mach_msg_hdr_audit_digest(&tx_wire.hdr, 1u, &digest_a) != KIRA_MACH_OK ||
+        mach_msg_hdr_audit_digest(&tx_wire.hdr, 1u, &digest_b) != KIRA_MACH_OK ||
+        mach_msg_hdr_audit_digest(&tx_wire.hdr, 2u, &digest_c) != KIRA_MACH_OK ||
+        mach_msg_hdr_audit_digest(&test_hdr, 1u, &digest_d) != KIRA_MACH_OK ||
+        digest_a == 0u || digest_a != digest_b || digest_a == digest_c || digest_a == digest_d) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -42;
     }
 
     kira_mach_bridge_ctx_destroy(&ctx);

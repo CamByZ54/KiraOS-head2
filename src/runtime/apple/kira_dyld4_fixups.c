@@ -3801,6 +3801,271 @@ static int kira_dyld4_verify_proof(const kira_dyld4_fixup_report_t *report,
 }
 
 /*
+ * Contract: kira_dyld4_u64_sub_range_ok
+ *   requires:   none
+ *   ensures:    returns true iff offset <= total_len and span <= total_len - offset,
+ *               avoiding uint64_t addition wraparound and imposing no 4 MiB ceiling.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool kira_dyld4_u64_sub_range_ok(uint64_t total_len,
+                                        uint64_t offset,
+                                        uint64_t span) {
+    if (offset > total_len) {
+        return false;
+    }
+    return span <= (total_len - offset);
+}
+
+/*
+ * Contract: kira_dyld4_validate_fixups_tables_bounds
+ *   requires:   hdr != NULL.
+ *   ensures:    returns KIRA_DYLD4_OK iff starts, imports, and symbols table bounds
+ *               fit within fixups_len using subtraction-safe 64-bit arithmetic with
+ *               no header overlap, no imports/starts/symbols overlap, and no 4 MiB cap.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_dyld4_validate_fixups_tables_bounds(const kira_dyld4_fixups_hdr_t *hdr,
+                                                    size_t fixups_len) {
+    uint64_t total = (uint64_t)fixups_len;
+    uint64_t entry_sz;
+    uint64_t imports_bytes;
+    uint64_t starts_off;
+    uint64_t imports_off;
+    uint64_t symbols_off;
+
+    if (hdr == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (hdr->fixups_version != KIRA_DYLD4_FIXUPS_VERSION_0) {
+        return KIRA_DYLD4_ERR_VERSION;
+    }
+    entry_sz = (uint64_t)kira_dyld4_import_entry_size(hdr->imports_format);
+    if (entry_sz == 0ULL || hdr->symbols_format != KIRA_DYLD4_SYMBOLS_UNCOMPRESSED) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    if (hdr->imports_count > KIRA_DYLD4_MAX_IMPORTS) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    if ((uint64_t)hdr->imports_count > UINT64_MAX / entry_sz) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    starts_off = (uint64_t)hdr->starts_offset;
+    imports_off = (uint64_t)hdr->imports_offset;
+    symbols_off = (uint64_t)hdr->symbols_offset;
+    imports_bytes = (uint64_t)hdr->imports_count * entry_sz;
+
+    if (starts_off < (uint64_t)KIRA_DYLD4_FIXUPS_HDR_SIZE ||
+        !kira_dyld4_u64_sub_range_ok(total, starts_off, 4ULL)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    if (imports_off < (uint64_t)KIRA_DYLD4_FIXUPS_HDR_SIZE ||
+        !kira_dyld4_u64_sub_range_ok(total, imports_off, imports_bytes)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    if (symbols_off < (uint64_t)KIRA_DYLD4_FIXUPS_HDR_SIZE ||
+        !kira_dyld4_u64_sub_range_ok(total, symbols_off, 0ULL)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    if (hdr->imports_count > 0U) {
+        if (imports_off <= symbols_off &&
+            !kira_dyld4_u64_sub_range_ok(symbols_off, imports_off, imports_bytes)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if (starts_off < imports_off) {
+            if (!kira_dyld4_u64_sub_range_ok(imports_off, starts_off, 4ULL)) {
+                return KIRA_DYLD4_ERR_BOUNDS;
+            }
+        } else if (!kira_dyld4_u64_sub_range_ok(starts_off, imports_off, imports_bytes)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+    }
+    if (symbols_off >= starts_off && (symbols_off - starts_off) < 4ULL) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_validate_chain_stride_bounds
+ *   requires:   out_next_off != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, cur_off has >= 8B in region_size and either
+ *               next_raw == 0 (*out_next_off == 0) or *out_next_off is strictly
+ *               greater than cur_off, stride-aligned, non-overlapping (>= 8B delta),
+ *               and has >= 8B remaining in region_size. Rejects self-pointers,
+ *               cycles, overlapping steps, and unsupported pointer formats.
+ *   terminates: O(1)
+ *   effects:    writes *out_next_off.
+ */
+static int kira_dyld4_validate_chain_stride_bounds(uint64_t cur_off,
+                                                   uint64_t region_size,
+                                                   kira_dyld4_ptr_format_t fmt,
+                                                   uint32_t next_raw,
+                                                   uint64_t *out_next_off) {
+    uint64_t stride;
+    uint64_t delta;
+    uint64_t next_off;
+
+    if (out_next_off == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    *out_next_off = 0ULL;
+
+    if (!kira_dyld4_u64_sub_range_ok(region_size, cur_off, 8ULL)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    if (fmt == KIRA_DYLD4_PTR_64 || fmt == KIRA_DYLD4_PTR_64_OFFSET) {
+        stride = 4ULL;
+    } else if (fmt == KIRA_DYLD4_PTR_ARM64E ||
+               fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND ||
+               fmt == KIRA_DYLD4_PTR_ARM64E_USERLAND24) {
+        stride = 8ULL;
+    } else {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+
+    if (next_raw == 0U) {
+        return KIRA_DYLD4_OK;
+    }
+    if ((uint64_t)next_raw > UINT64_MAX / stride) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    delta = (uint64_t)next_raw * stride;
+    if (delta < 8ULL || (delta % stride) != 0ULL) {
+        return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+    }
+    if (!kira_dyld4_u64_sub_range_ok(region_size, cur_off, delta)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    next_off = cur_off + delta;
+    if (next_off <= cur_off || !kira_dyld4_u64_sub_range_ok(region_size, next_off, 8ULL)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    *out_next_off = next_off;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_validate_rebase_arena_2m
+ *   requires:   arena != NULL, min_bytes > 0.
+ *   ensures:    returns KIRA_DYLD4_OK iff arena satisfies kira_huge_truss_buf_valid,
+ *               [ptr, ptr + min_bytes) does not wrap, and when backed by an mmap
+ *               mapping (or requiring >= 2 MiB), ptr is 2 MiB aligned with
+ *               mapped_len a non-zero multiple of KIRA_HUGEPAGE_SIZE (no 4 MiB cap).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_dyld4_validate_rebase_arena_2m(const kira_huge_buf_t *arena,
+                                               size_t min_bytes) {
+    if (arena == NULL || min_bytes == 0U) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (!kira_huge_truss_buf_valid(arena, min_bytes) ||
+        !kira_huge_truss_range_valid(arena->ptr, min_bytes)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+    if (arena->mapped_len > 0U || min_bytes >= KIRA_HUGEPAGE_SIZE) {
+        if (!kira_huge_truss_is_aligned(arena->ptr, KIRA_HUGEPAGE_SIZE)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        if (arena->mapped_len > 0U &&
+            (arena->mapped_len < KIRA_HUGEPAGE_SIZE ||
+             (arena->mapped_len % KIRA_HUGEPAGE_SIZE) != 0U)) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_chain_digest_fnv1a64
+ *   requires:   region != NULL, out_digest != NULL, region[0..region_size) readable.
+ *   ensures:    on KIRA_DYLD4_OK, writes a deterministic 0-float FNV-1a-64 digest
+ *               over every decoded node in the chain starting at start_offset and
+ *               terminating strictly within min(max_steps, KIRA_DYLD4_MAX_CHAIN_STEPS).
+ *   terminates: bounded by min(max_steps, KIRA_DYLD4_MAX_CHAIN_STEPS)
+ *   effects:    writes *out_digest and *out_nodes (when non-NULL).
+ */
+static int kira_dyld4_chain_digest_fnv1a64(const uint8_t *region,
+                                           size_t region_size,
+                                           size_t start_offset,
+                                           kira_dyld4_ptr_format_t fmt,
+                                           uint32_t max_imports,
+                                           uint32_t max_steps,
+                                           uint64_t *out_digest,
+                                           uint32_t *out_nodes) {
+    uint64_t cur = (uint64_t)start_offset;
+    uint32_t steps = 0U;
+    uint32_t limit = (max_steps == 0U || max_steps > KIRA_DYLD4_MAX_CHAIN_STEPS)
+                         ? KIRA_DYLD4_MAX_CHAIN_STEPS
+                         : max_steps;
+    uint64_t h = 14695981039346656037ULL;
+
+    if (out_digest == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    *out_digest = 0ULL;
+    if (out_nodes != NULL) {
+        *out_nodes = 0U;
+    }
+    if (region == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (!kira_dyld4_u64_sub_range_ok((uint64_t)region_size, cur, 8ULL)) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    h = kira_dyld4_proof_fnv1a(h, (uint64_t)fmt);
+
+    while (steps < limit) {
+        kira_dyld4_decoded_ptr_t dec;
+        uint64_t raw = kira_dyld4_read_u64_le(region + (size_t)cur);
+        uint64_t next_off = 0ULL;
+        int rc = kira_dyld4_decode_ptr64(raw, fmt, (size_t)cur, region_size,
+                                         max_imports, &dec);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        rc = kira_dyld4_validate_chain_stride_bounds(cur, (uint64_t)region_size,
+                                                     fmt, dec.next_raw, &next_off);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+
+        h = kira_dyld4_proof_fnv1a(h, cur);
+        h = kira_dyld4_proof_fnv1a(h, raw);
+        h = kira_dyld4_proof_fnv1a(
+            h,
+            ((uint64_t)(dec.is_bind ? 1U : 0U)) |
+                ((uint64_t)(dec.is_auth ? 1U : 0U) << 1) |
+                ((uint64_t)(dec.addr_div ? 1U : 0U) << 2) |
+                ((uint64_t)dec.key << 4) |
+                ((uint64_t)dec.high8 << 8) |
+                ((uint64_t)dec.diversity << 16));
+        h = kira_dyld4_proof_fnv1a(h, dec.is_bind ? (uint64_t)dec.ordinal : dec.target);
+        h = kira_dyld4_proof_fnv1a(h, (uint64_t)dec.addend);
+        steps++;
+
+        if (!dec.has_next) {
+            h = kira_dyld4_proof_fnv1a(h, (uint64_t)steps);
+            *out_digest = h;
+            if (out_nodes != NULL) {
+                *out_nodes = steps;
+            }
+            return KIRA_DYLD4_OK;
+        }
+        if (next_off <= cur) {
+            return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+        }
+        cur = next_off;
+    }
+
+    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+}
+
+/*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none
  *   ensures:    returns KIRA_DYLD4_OK (0) iff chunked page windows, malformed chain
@@ -4246,6 +4511,137 @@ int kira_dyld4_layer3_selftest(void) {
                     kira_dyld4_add_signed_offset(UINT64_MAX - 4ULL, 10, &out_v) != KIRA_DYLD4_ERR_OVERFLOW) {
                     return -932;
                 }
+            }
+        }
+    }
+
+    /* 7. Subtraction-safe 64-bit table bounds, stride/cycle termination,
+     *    2 MiB HugePage arena alignment, and deterministic FNV-1a-64 chain digest. */
+    {
+        /* 7a. Subtraction-safe 64-bit range helper (no 4 MiB cap) */
+        if (!kira_dyld4_u64_sub_range_ok(16ULL * 1024ULL * 1024ULL,
+                                         8ULL * 1024ULL * 1024ULL,
+                                         8ULL * 1024ULL * 1024ULL) ||
+            kira_dyld4_u64_sub_range_ok(16ULL, 20ULL, 0ULL) ||
+            kira_dyld4_u64_sub_range_ok(UINT64_MAX, UINT64_MAX - 4ULL, 8ULL)) {
+            return -936;
+        }
+
+        /* 7b. Fixups table bounds (> 4 MiB payload ok, overlap/overflow rejected) */
+        {
+            kira_dyld4_fixups_hdr_t ok_hdr;
+            memset(&ok_hdr, 0, sizeof(ok_hdr));
+            ok_hdr.fixups_version = KIRA_DYLD4_FIXUPS_VERSION_0;
+            ok_hdr.starts_offset  = 28U;
+            ok_hdr.imports_offset = 1024U;
+            ok_hdr.symbols_offset = 6U * 1024U * 1024U; /* > 4 MiB */
+            ok_hdr.imports_count  = 16U;
+            ok_hdr.imports_format = KIRA_DYLD4_CHAINED_IMPORT_ADDEND64;
+            ok_hdr.symbols_format = KIRA_DYLD4_SYMBOLS_UNCOMPRESSED;
+            if (kira_dyld4_validate_fixups_tables_bounds(&ok_hdr, 8U * 1024U * 1024U) != KIRA_DYLD4_OK) {
+                return -937;
+            }
+            /* Overlapping imports and symbols must fail closed */
+            ok_hdr.symbols_offset = 1032U;
+            if (kira_dyld4_validate_fixups_tables_bounds(&ok_hdr, 8U * 1024U * 1024U) != KIRA_DYLD4_ERR_BOUNDS) {
+                return -938;
+            }
+            /* Excessive imports_count must fail closed */
+            ok_hdr.symbols_offset = 6U * 1024U * 1024U;
+            ok_hdr.imports_count  = KIRA_DYLD4_MAX_IMPORTS + 1U;
+            if (kira_dyld4_validate_fixups_tables_bounds(&ok_hdr, 8U * 1024U * 1024U) != KIRA_DYLD4_ERR_OVERFLOW) {
+                return -939;
+            }
+            if (kira_dyld4_validate_fixups_tables_bounds(NULL, 64U) != KIRA_DYLD4_ERR_ARG) {
+                return -940;
+            }
+        }
+
+        /* 7c. Stride & self-pointer/cycle termination checks */
+        {
+            uint64_t next_off = 0ULL;
+            if (kira_dyld4_validate_chain_stride_bounds(
+                    0ULL, 64ULL, KIRA_DYLD4_PTR_64_OFFSET, 2U, &next_off) != KIRA_DYLD4_OK ||
+                next_off != 8ULL) {
+                return -941;
+            }
+            if (kira_dyld4_validate_chain_stride_bounds(
+                    8ULL, 64ULL, KIRA_DYLD4_PTR_64_OFFSET, 0U, &next_off) != KIRA_DYLD4_OK ||
+                next_off != 0ULL) {
+                return -942;
+            }
+            /* next_raw=1 with 4B stride overlaps current 8B slot */
+            if (kira_dyld4_validate_chain_stride_bounds(
+                    0ULL, 64ULL, KIRA_DYLD4_PTR_64, 1U, &next_off) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
+                return -943;
+            }
+            /* Out-of-bounds jump past region end */
+            if (kira_dyld4_validate_chain_stride_bounds(
+                    0ULL, 16ULL, KIRA_DYLD4_PTR_ARM64E, 2U, &next_off) != KIRA_DYLD4_ERR_BOUNDS) {
+                return -944;
+            }
+        }
+
+        /* 7d. 2 MiB HugePage rebase arena validation (positive + negative) */
+        {
+            kira_huge_buf_t arena2m;
+            kira_huge_buf_t bad_arena;
+            uint8_t dummy[64];
+            memset(dummy, 0, sizeof(dummy));
+
+            if (kira_dyld4_arena_alloc_fixups(KIRA_HUGEPAGE_SIZE, &arena2m) != KIRA_DYLD4_OK) {
+                return -945;
+            }
+            if (kira_dyld4_validate_rebase_arena_2m(&arena2m, KIRA_HUGEPAGE_SIZE) != KIRA_DYLD4_OK) {
+                kira_dyld4_arena_free(&arena2m);
+                return -946;
+            }
+            kira_dyld4_arena_free(&arena2m);
+
+            /* Misaligned / non-2M-multiple mapped_len must be rejected */
+            bad_arena.ptr = dummy + 1U;
+            bad_arena.mapped_len = KIRA_HUGEPAGE_SIZE;
+            bad_arena.hugepage_hint = false;
+            if (kira_dyld4_validate_rebase_arena_2m(&bad_arena, KIRA_HUGEPAGE_SIZE) != KIRA_DYLD4_ERR_BOUNDS ||
+                kira_dyld4_validate_rebase_arena_2m(NULL, KIRA_HUGEPAGE_SIZE) != KIRA_DYLD4_ERR_ARG ||
+                kira_dyld4_validate_rebase_arena_2m(&bad_arena, 0U) != KIRA_DYLD4_ERR_ARG) {
+                return -947;
+            }
+        }
+
+        /* 7e. Deterministic 0-float FNV-1a-64 fixup-chain digest */
+        {
+            uint8_t chain_buf[32];
+            uint64_t d1 = 0ULL, d2 = 0ULL, d3 = 0ULL;
+            uint32_t n1 = 0U, n2 = 0U;
+            memset(chain_buf, 0, sizeof(chain_buf));
+            /* Node 0: ARM64E rebase target=0x1000, next=1 (+8B) */
+            kira_dyld4_write_u64_le(chain_buf + 0U, (1ULL << 51) | 0x1000ULL);
+            /* Node 1: ARM64E rebase target=0x2000, next=0 (end) */
+            kira_dyld4_write_u64_le(chain_buf + 8U, 0x2000ULL);
+
+            if (kira_dyld4_chain_digest_fnv1a64(chain_buf, sizeof(chain_buf), 0U,
+                                                KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                                16U, 8U, &d1, &n1) != KIRA_DYLD4_OK ||
+                kira_dyld4_chain_digest_fnv1a64(chain_buf, sizeof(chain_buf), 0U,
+                                                KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                                16U, 8U, &d2, &n2) != KIRA_DYLD4_OK ||
+                n1 != 2U || n2 != 2U || d1 == 0ULL || d1 != d2) {
+                return -948;
+            }
+            /* Mutating target must change digest */
+            kira_dyld4_write_u64_le(chain_buf + 8U, 0x2008ULL);
+            if (kira_dyld4_chain_digest_fnv1a64(chain_buf, sizeof(chain_buf), 0U,
+                                                KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                                16U, 8U, &d3, &n2) != KIRA_DYLD4_OK ||
+                d3 == d1) {
+                return -949;
+            }
+            /* Step limit truncation must fail closed with cycle error */
+            if (kira_dyld4_chain_digest_fnv1a64(chain_buf, sizeof(chain_buf), 0U,
+                                                KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                                16U, 1U, &d3, &n2) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
+                return -950;
             }
         }
     }
