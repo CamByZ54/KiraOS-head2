@@ -1225,15 +1225,20 @@ void kira_bbox_view_table_init(kira_bbox_view_table_t *tbl) {
 /*
  * Contract: kira_bbox_view_table_insert
  *   requires:   tbl != NULL, entry != NULL, tbl->count <= KIRA_BBOX_VIEW_MAX_ENTRIES.
- *   ensures:    preserves strictly ascending view_id order; rejects duplicates and full tables.
+ *   ensures:    preserves strictly ascending view_id order; rejects invalid transport_flags,
+ *               entries marked sealed with zero seal_flags, duplicates, and full tables.
  *   terminates: O(log N + N) bounded by KIRA_BBOX_VIEW_MAX_ENTRIES.
  *   effects:    mutates *tbl only.
  */
 int kira_bbox_view_table_insert(kira_bbox_view_table_t *tbl,
                                 const kira_bbox_memfd_view_t *entry) {
     if (!tbl || !entry || tbl->count > KIRA_BBOX_VIEW_MAX_ENTRIES ||
-        entry->memfd < 0 || entry->size_bytes == 0U) {
+        entry->memfd < 0 || entry->size_bytes == 0U ||
+        (entry->transport_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U) {
         return KIRA_BBOX_ERR_ARG;
+    }
+    if (entry->sealed != 0U && entry->seal_flags == 0U) {
+        return KIRA_BBOX_ERR_SEAL;
     }
     if (entry->size_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
         return KIRA_BBOX_ERR_PARCEL_LIMIT;
@@ -2007,6 +2012,25 @@ int kira_binderbox_layer3_selftest(void) {
         if (kira_bbox_sandbox_validate_tx(&bad_sreq, &score) != KIRA_BBOX_ERR_PATH_UNSAFE ||
             score.is_anomalous != 0U || score.risk_score != 0U) {
             return -42;
+        }
+    }
+
+    {
+        kira_bbox_memfd_view_t bad_view;
+        memset(&bad_view, 0, sizeof(bad_view));
+        bad_view.view_id = 500ULL;
+        bad_view.size_bytes = KIRA_BBOX_PAGE_16K;
+        bad_view.memfd = 10;
+        bad_view.seal_flags = KIRA_BBOX_SEAL_IMMUTABLE;
+        bad_view.transport_flags = 0x80U;
+        bad_view.sealed = 1U;
+        if (kira_bbox_view_table_insert(&tbl, &bad_view) != KIRA_BBOX_ERR_ARG) {
+            return -43;
+        }
+        bad_view.transport_flags = KIRA_BBOX_TF_MEMFD_ZC;
+        bad_view.seal_flags = 0U;
+        if (kira_bbox_view_table_insert(&tbl, &bad_view) != KIRA_BBOX_ERR_SEAL) {
+            return -44;
         }
     }
 

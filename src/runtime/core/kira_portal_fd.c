@@ -1203,6 +1203,9 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         if (got_fd >= 0) {
             close(got_fd);
         }
+        if (bad_cmsg != 0 && g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
+            g_picker_state.cmsg_trunc_hits++;
+        }
         return -EPROTO;
     }
 
@@ -1441,7 +1444,8 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
         return -ECONNRESET;
     }
 
-    if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0) {
+    if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 ||
+        total_fds > 2U || bad_cmsg != 0) {
         if (g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
             g_picker_state.cmsg_trunc_hits++;
         }
@@ -2618,6 +2622,47 @@ int kira_portal_run_selftest(void) {
             rc = -EPROTO;
             goto cleanup;
         }
+        /* Confirm extra-FD secctx SCM_RIGHTS frame fails closed and feeds INT8 anomaly gate. */
+        uint32_t saved_cmsg_hits = g_picker_state.cmsg_trunc_hits;
+        struct iovec smuggle_iov = { .iov_base = &sec_req, .iov_len = sizeof(sec_req) };
+        union {
+            char buf[CMSG_SPACE(sizeof(int) * 3)];
+            struct cmsghdr align;
+        } smuggle_cmsg;
+        memset(&smuggle_cmsg, 0, sizeof(smuggle_cmsg));
+        struct msghdr smuggle_msg;
+        memset(&smuggle_msg, 0, sizeof(smuggle_msg));
+        smuggle_msg.msg_iov = &smuggle_iov;
+        smuggle_msg.msg_iovlen = 1;
+        smuggle_msg.msg_control = smuggle_cmsg.buf;
+        smuggle_msg.msg_controllen = sizeof(smuggle_cmsg.buf);
+        struct cmsghdr *sc = CMSG_FIRSTHDR(&smuggle_msg);
+        int three_fds[3] = { opened_fd, grant.fd, commit_fd };
+        if (sc != NULL) {
+            sc->cmsg_level = SOL_SOCKET;
+            sc->cmsg_type = SCM_RIGHTS;
+            sc->cmsg_len = CMSG_LEN(sizeof(three_fds));
+            memcpy(CMSG_DATA(sc), three_fds, sizeof(three_fds));
+            if (sendmsg(sec_sp[0], &smuggle_msg, MSG_NOSIGNAL) == (ssize_t)sizeof(sec_req)) {
+                int s_listen = -1;
+                int s_close = -1;
+                kira_portal_secctx_req_t s_rx;
+                if (kira_portal_recv_secctx(sec_sp[1], &s_rx, &s_listen, &s_close) != -EBADMSG ||
+                    s_listen >= 0 || s_close >= 0 ||
+                    g_picker_state.cmsg_trunc_hits <= saved_cmsg_hits) {
+                    if (s_listen >= 0) {
+                        close(s_listen);
+                    }
+                    if (s_close >= 0) {
+                        close(s_close);
+                    }
+                    g_picker_state.cmsg_trunc_hits = saved_cmsg_hits;
+                    rc = -EPROTO;
+                    goto cleanup;
+                }
+            }
+        }
+        g_picker_state.cmsg_trunc_hits = saved_cmsg_hits;
     }
 
     rc = 0;

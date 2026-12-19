@@ -81,6 +81,9 @@ _Static_assert(sizeof(kira_seccomp_audit_record_t) < 65536U,
 #ifndef SECCOMP_RET_USER_NOTIF
 #define SECCOMP_RET_USER_NOTIF   0x7fc00000U
 #endif
+#ifndef SECCOMP_RET_TRACE
+#define SECCOMP_RET_TRACE        0x7ff00000U
+#endif
 #ifndef SECCOMP_FILTER_FLAG_TSYNC
 #define SECCOMP_FILTER_FLAG_TSYNC              (1U << 0)
 #endif
@@ -1491,10 +1494,34 @@ int kira_seccomp_verify(const struct sock_filter *insns,
 
 /*
  * Contract:
+ *   requires:   true
+ *   ensures:    returns true iff (ret & SECCOMP_RET_ACTION_FULL) is a known Linux SECCOMP_RET_* action
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static bool seccomp_ret_action_is_valid(uint32_t ret) {
+    switch (ret & SECCOMP_RET_ACTION_FULL) {
+        case SECCOMP_RET_KILL_PROCESS:
+        case SECCOMP_RET_KILL_THREAD:
+        case SECCOMP_RET_TRAP:
+        case SECCOMP_RET_ERRNO:
+        case SECCOMP_RET_USER_NOTIF:
+        case SECCOMP_RET_TRACE:
+        case SECCOMP_RET_LOG:
+        case SECCOMP_RET_ALLOW:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/*
+ * Contract:
  *   requires:   insns == NULL or readable for len entries; err_pc_out == NULL or writable
  *   ensures:    returns KIRA_SECCOMP_OK iff kira_seccomp_verify passes, insns[0..1] validate
- *               expected_arch (or valid AUDIT_ARCH_*), mismatch never returns ALLOW, and
- *               x86_64 filters reject __X32_SYSCALL_BIT (0x40000000U) prior to ALLOW
+ *               expected_arch (or valid AUDIT_ARCH_*), mismatch never returns ALLOW, every
+ *               BPF_RET|BPF_K uses a known SECCOMP_RET_* action, and x86_64 filters reject
+ *               __X32_SYSCALL_BIT (0x40000000U) prior to ALLOW
  *   terminates: always (bounded by len <= BPF_MAXINSNS)
  *   effects:    writes *err_pc_out on verification failure if non-NULL
  */
@@ -1532,6 +1559,7 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
     const size_t mismatch_pc = 2U + (size_t)insns[1].jf;
     if (mismatch_pc >= len ||
         insns[mismatch_pc].code != (BPF_RET | BPF_K) ||
+        !seccomp_ret_action_is_valid(insns[mismatch_pc].k) ||
         (insns[mismatch_pc].k & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW) {
         if (err_pc_out != NULL) {
             *err_pc_out = (mismatch_pc < len) ? mismatch_pc : 1U;
@@ -1545,6 +1573,16 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
             *err_pc_out = 1U;
         }
         return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    for (size_t pc = 0U; pc < len; ++pc) {
+        if (insns[pc].code == (BPF_RET | BPF_K) &&
+            !seccomp_ret_action_is_valid(insns[pc].k)) {
+            if (err_pc_out != NULL) {
+                *err_pc_out = pc;
+            }
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
     }
 
     if (insns[1].k == (uint32_t)AUDIT_ARCH_X86_64) {
@@ -3076,6 +3114,20 @@ int kira_seccomp_selftest(void) {
         { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_ALLOW }
     };
     if (kira_seccomp_verify_filter(bad_no_x32, 4U, (uint32_t)AUDIT_ARCH_X86_64, NULL) != KIRA_SECCOMP_ERR_VERIFY) {
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+
+    /* Verifier must reject unknown/reserved SECCOMP_RET_* action bits */
+    static const struct sock_filter bad_ret_action[5] = {
+        { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0U, 0U, (uint32_t)offsetof(struct seccomp_data, arch) },
+        { (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 1U, 0U, (uint32_t)AUDIT_ARCH_X86_64 },
+        { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_KILL_PROCESS },
+        { (uint16_t)(BPF_ALU | BPF_AND | BPF_K), 0U, 0U, (uint32_t)__X32_SYSCALL_BIT },
+        { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, 0xDEAD0000U }
+    };
+    size_t bad_pc = 0U;
+    if (kira_seccomp_verify_filter(bad_ret_action, 5U, (uint32_t)AUDIT_ARCH_X86_64, &bad_pc) != KIRA_SECCOMP_ERR_VERIFY ||
+        bad_pc != 4U) {
         return KIRA_SECCOMP_ERR_VERIFY;
     }
 

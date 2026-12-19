@@ -1736,7 +1736,9 @@ int kira_selinux_fc_arena_match(const kira_selinux_fc_arena_t *arena,
     if (!arena || !path || !out_ctx) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    if (arena->count > arena->capacity) {
+    if (arena->count > arena->capacity ||
+        (arena->capacity > 0U && arena->rules == NULL) ||
+        (arena->count > 0U && arena->rules == NULL)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
     return match_fc_rules_slice(arena->rules, arena->count, path, ftype, out_ctx);
@@ -3646,6 +3648,26 @@ int kira_selinux_selftest(void) {
         return -44;
     }
     kira_selinux_fc_arena_destroy(&fc_arena);
+
+    /* Fail-closed contract checks for corrupted arenas and NULL LSM eval */
+    kira_selinux_fc_arena_t bad_fc;
+    memset(&bad_fc, 0, sizeof(bad_fc));
+    bad_fc.capacity = 4U;
+    bad_fc.count = 1U;
+    kira_selinux_te_arena_t bad_te;
+    memset(&bad_te, 0, sizeof(bad_te));
+    bad_te.capacity = 4U;
+    bad_te.count = 1U;
+    if (kira_selinux_fc_arena_match(&bad_fc, "/system/bin/sh",
+                                    KIRA_SELINUX_FTYPE_REG, &matched) != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_score_policy_anomaly_i8(&bad_te, &clean_eval) != (int8_t)127 ||
+        kira_selinux_lsm_syscall_guard_i8(&te_arena, NULL, 16, &dec) != (int8_t)127 ||
+        dec.allowed) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -45;
+    }
 
     kira_selinux_avc_arena_destroy(&avc);
     kira_selinux_sidtab_destroy(&sidtab);

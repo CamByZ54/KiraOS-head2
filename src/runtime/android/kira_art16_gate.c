@@ -1727,8 +1727,9 @@ static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
  * Contract: kira_art16_lsm_syscall_guard
  *   requires:   ev != NULL, threshold in [1, 127], rep and out may be NULL.
  *   ensures:    computes 0-float INT8 LSM syscall anomaly score over W^X flags,
- *               16 KiB alignment, domain risk, and optional ELF/APK report;
- *               fails closed if ev == NULL or threshold <= 0.
+ *               NULL-page exec mappings, 16 KiB alignment, domain risk, and
+ *               optional ELF/APK report; fails closed if ev == NULL or
+ *               threshold <= 0.
  *   terminates: O(1).
  *   effects:    writes *out if out != NULL; 0 B .bss, 0 float.
  */
@@ -1761,6 +1762,9 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
         (ev->len > 0ULL &&
          (ev->addr > UINT64_MAX - ev->len ||
           ev->addr + ev->len > KIRA_ART16_MAX_USER_VA))) {
+        score += 48;
+    }
+    if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) && ev->addr == 0ULL) {
         score += 48;
     }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
@@ -2184,6 +2188,18 @@ int kira_art16_layer3_selftest(void) {
     if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
         lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
         return -31;
+    }
+
+    /* 13. NULL-page executable mapping must be flagged as an anomaly */
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ | KIRA_ART16_PROT_EXEC;
+    lsm_ev.addr = 0ULL;
+    lsm_ev.len = (uint64_t)KIRA_ART16_PAGE_SIZE;
+    lsm_ev.is_untrusted_domain = false;
+    lsm_ev.high_risk_syscall = false;
+    lsm_ev.wx_transition = false;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
+        return -32;
     }
 
     return 0;

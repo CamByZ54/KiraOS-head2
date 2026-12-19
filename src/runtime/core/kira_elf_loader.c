@@ -1729,6 +1729,9 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
     if (plan->has_wx_segment) {
         return KIRA_ELR_ERR_WX;
     }
+    if ((arena->base_vaddr & KIRA_ELR_PAGE_MASK) != 0ULL) {
+        return KIRA_ELR_ERR_ALIGN;
+    }
     if (arena->base_vaddr > UINT64_MAX - (uint64_t)arena->arena_size ||
         arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size) {
         return KIRA_ELR_ERR_OVERFLOW;
@@ -2138,6 +2141,12 @@ int kira_elf_wx_selftest(void) {
     forged_arena.mapped_len = sizeof(stack_buf) - 1U;
     if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_BOUNDS) {
         return -36;
+    }
+    forged_arena.mapped_len = sizeof(stack_buf);
+    forged_arena.base_vaddr = plan.min_vaddr + 16ULL;
+    forged_arena.end_vaddr = forged_arena.base_vaddr + (uint64_t)sizeof(stack_buf);
+    if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_ALIGN) {
+        return -37;
     }
 
     return 0;

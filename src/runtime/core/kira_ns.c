@@ -3243,10 +3243,12 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
 
 /*
  * Contract: kira_ns_lsm_anomaly_guard_i8
- *   requires:   deny_threshold in [1, 100]; lsm != NULL && profile != NULL for ALLOW/WARN.
+ *   requires:   deny_threshold in [1, 100]; lsm != NULL && profile != NULL for ALLOW/WARN;
+ *               lsm->seccomp_mode in [0, 2] and profile->isolated_ns_mask subset of KIRA_NS_POLICY_HARDENED.
  *   ensures:    computes 0-float INT8 anomaly score in [0, 100] combining LSM, seccomp,
  *               namespace isolation, and optional mount-table propagation; fails closed
- *               with KIRA_NS_GUARD_DENY on NULL inputs or invalid threshold.
+ *               with KIRA_NS_GUARD_DENY on NULL/invalid inputs, out-of-range seccomp mode,
+ *               or unknown namespace flag bits.
  *   terminates: always (O(1) integer arithmetic).
  *   effects:    writes *out_anomaly_score and *out_anomaly_mask if non-NULL.
  */
@@ -3264,7 +3266,9 @@ kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
         *out_anomaly_mask = KIRA_NS_ANOMALY_NO_LSM | KIRA_NS_ANOMALY_UNISOLATED_NS;
     }
     if (lsm == NULL || profile == NULL ||
-        deny_threshold < 1 || deny_threshold > 100) {
+        deny_threshold < 1 || deny_threshold > 100 ||
+        lsm->seccomp_mode > 2U ||
+        (profile->isolated_ns_mask & ~KIRA_NS_POLICY_HARDENED) != 0U) {
         return KIRA_NS_GUARD_DENY;
     }
 
@@ -3778,10 +3782,21 @@ int kira_ns_hardening_selftest(void) {
     }
 
     /* 8. Additional negative/regression checks */
+    kira_ns_lsm_status_t lsm_bad_seccomp = lsm_strong;
+    lsm_bad_seccomp.seccomp_mode = 3U;
+    kira_ns_risk_profile_t bad_ns_mask = hardened;
+    bad_ns_mask.isolated_ns_mask |= (1U << 30);
+
     if (kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 0,
                                      &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
         kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 101,
-                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY) {
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_bad_seccomp, &hardened, &priv_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score != 100 ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &bad_ns_mask, &priv_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score != 100) {
         kira_ns_mount_table_free(&priv_mounts);
         return -1;
     }

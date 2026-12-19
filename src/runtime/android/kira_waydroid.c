@@ -3377,6 +3377,8 @@ int kira_w47_waydroid_gpufence_selftest(void) {
  * Runtime Launch Hardening, 16 KiB Alignment & 2 MiB Staging Arena API
  * ------------------------------------------------------------------------- */
 
+static bool wd_is_forbidden_host_mount(const char *path);
+
 /*
  * Contract: kira_waydroid_is_16k_aligned
  *   requires:   any uint64_t value
@@ -3554,7 +3556,7 @@ kira_waydroid_err_t kira_waydroid_launch_plan_validate(const kira_waydroid_launc
         }
     }
     if (!wd_is_safe_path(plan->rootfs_path) ||
-        strstr(plan->rootfs_path, "/data/local/tmp") != NULL) {
+        wd_is_forbidden_host_mount(plan->rootfs_path)) {
         return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
     }
     if (!plan->binderfs_isolated || !plan->ashmem_forbidden) {
@@ -4252,6 +4254,18 @@ int kira_waydroid_selftest(void) {
 
     /* Reject rootfs path traversal */
     (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path), "/var/lib/../etc", 15U);
+    if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+
+    /* Reject forbidden host root and pseudo-fs rootfs paths */
+    (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path), "/etc", 4U);
+    if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+        kira_waydroid_launch_plan_free(&plan);
+        return -1;
+    }
+    (void)wd_copy_str(plan.rootfs_path, sizeof(plan.rootfs_path), "/", 1U);
     if (kira_waydroid_launch_plan_validate(&plan) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
         kira_waydroid_launch_plan_free(&plan);
         return -1;

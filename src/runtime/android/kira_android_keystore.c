@@ -3449,6 +3449,7 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
     }
     if (view->key_capacity == 0U ||
         *view->key_count > view->key_capacity ||
+        !aks_valid_boot_state(*view->verified_boot_state) ||
         !aks_valid_domain(domain) ||
         !aks_valid_alias(alias) ||
         !aks_valid_single_purpose(purpose)) {
@@ -3481,8 +3482,10 @@ static int8_t aks_view_score_anomaly_i8(const aks_store_view_t *view,
     }
 
     const kira_aks_key_entry_t *entry = &view->keys[(size_t)slot];
-    if (entry->uid != uid || entry->domain != domain ||
+    if (entry->key_handle == 0U ||
+        entry->uid != uid || entry->domain != domain ||
         entry->namespace_id != namespace_id ||
+        !aks_valid_attrs(&entry->attrs) ||
         !aks_verify_key_blob_digest(view->root_attest_key, entry)) {
         return (int8_t)127;
     }
@@ -3868,6 +3871,18 @@ bool kira_aks_selftest(void) {
                                   "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U) != (int8_t)127) {
         kira_aks_vault_destroy(&vault);
         return false;
+    }
+    {
+        kira_aks_boot_state_t saved_boot = vault.verified_boot_state;
+        vault.verified_boot_state = (kira_aks_boot_state_t)0xFFU;
+        int8_t bad_boot_score = kira_aks_vault_score_anomaly_i8(
+            &vault, KIRA_AKS_DOMAIN_APP, 20001U, 0,
+            "vault_key", KIRA_AKS_PURPOSE_SIGN, 520U, 0U);
+        vault.verified_boot_state = saved_boot;
+        if (bad_boot_score != (int8_t)127) {
+            kira_aks_vault_destroy(&vault);
+            return false;
+        }
     }
 
     kira_aks_vault_destroy(&vault);

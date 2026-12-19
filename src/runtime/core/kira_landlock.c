@@ -3024,9 +3024,12 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
 /*
  * Contract: kira_ll_enforce_domain
  *   requires:   dom != NULL && dom->layer_count in [1, KIRA_LL_MAX_DOMAIN_LAYERS].
- *   ensures:    sequentially enforces every layer in dom via kira_ll_enforce_ruleset,
- *               failing closed on the first error; records the last layer plan in *out_plan.
- *   terminates: always (bounded by KIRA_LL_MAX_DOMAIN_LAYERS).
+ *   ensures:    validates every layer and ABI plan in a fail-closed preflight
+ *               before applying layer 0, then sequentially enforces every layer
+ *               in dom via kira_ll_enforce_ruleset; fails closed with zero
+ *               partial restriction if any layer fails preflight; records the
+ *               failing or last layer plan in *out_plan.
+ *   terminates: always (bounded by 2 * KIRA_LL_MAX_DOMAIN_LAYERS).
  *   effects:    writes optional *out_plan; stacks Landlock domains on calling thread/process.
  */
 int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
@@ -3039,6 +3042,25 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
     if (dom == NULL || dom->layer_count == 0U ||
         dom->layer_count > KIRA_LL_MAX_DOMAIN_LAYERS) {
         return KIRA_LL_ERR_ARGS;
+    }
+
+    /* Fail-closed preflight: validate all layers and ABI compatibility before
+     * invoking the first irreversible landlock_restrict_self() syscall. */
+    int kernel_abi = kira_ll_probe_kernel_abi();
+    for (size_t i = 0U; i < dom->layer_count; ++i) {
+        int val_rc = kira_ll_validate_ruleset(&dom->layers[i]);
+        if (val_rc != KIRA_LL_OK) {
+            return val_rc;
+        }
+        kira_ll_abi_plan_t preflight_plan;
+        int plan_rc = kira_ll_prepare_enforcement(
+            &dom->layers[i], kernel_abi, require_landlock, &preflight_plan);
+        if (plan_rc == KIRA_LL_ERR_UNSUPPORTED_ABI || plan_rc < 0) {
+            if (out_plan != NULL) {
+                *out_plan = preflight_plan;
+            }
+            return plan_rc;
+        }
     }
 
     int worst_rc = KIRA_LL_OK;
@@ -3456,9 +3478,32 @@ int kira_ll_enforcement_selftest(void) {
     tbl.capacity = saved_cap;
     kira_ll_audit_table_free(&tbl);
 
-    /* 4. Verify fail-closed enforcement on NULL ruleset and in forked child if ABI >= 1 */
+    /* 4. Verify fail-closed enforcement on NULL ruleset, malformed stacked layer,
+     *    and in forked child if ABI >= 1 */
     if (kira_ll_enforce_ruleset(NULL, true, false, NULL) != KIRA_LL_ERR_ARGS) {
         return -7;
+    }
+
+    {
+        kira_ll_domain_arena_t dom_arena = { 0 };
+        if (kira_ll_domain_arena_init(&dom_arena) != KIRA_LL_OK) {
+            return -7;
+        }
+        kira_ll_domain_t *dom = kira_ll_domain_arena_get(&dom_arena);
+        if (dom == NULL ||
+            kira_ll_ruleset_init_at(&dom->layers[0], KIRA_LL_ABI_V1) != KIRA_LL_OK ||
+            kira_ll_add_path_rule(&dom->layers[0], "/usr", KIRA_LL_FS_RO) != KIRA_LL_OK) {
+            kira_ll_domain_arena_free(&dom_arena);
+            return -7;
+        }
+        /* Layer 1 is intentionally invalid; preflight must reject before layer 0 runs. */
+        dom->layers[1].valid = false;
+        dom->layer_count = 2U;
+        if (kira_ll_enforce_domain(dom, false, false, NULL) != KIRA_LL_ERR_UNSUPPORTED_ABI) {
+            kira_ll_domain_arena_free(&dom_arena);
+            return -7;
+        }
+        kira_ll_domain_arena_free(&dom_arena);
     }
 
 #ifdef __linux__
