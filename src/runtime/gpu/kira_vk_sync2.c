@@ -3012,7 +3012,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
     } vksync_compile_ws_t;
 
     kira_huge_buf_t ws_buf = { 0 };
-    if (!kira_huge_alloc_tier(sizeof(vksync_compile_ws_t), KIRA_HUGE_TIER_2M, true, &ws_buf) ||
+    if (!kira_huge_alloc_tier(sizeof(vksync_compile_ws_t), KIRA_HUGE_TIER_NONE, true, &ws_buf) ||
         !kira_huge_truss_buf_valid(&ws_buf, sizeof(vksync_compile_ws_t))) {
         kira_huge_free(&ws_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;

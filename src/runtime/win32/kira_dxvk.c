@@ -3984,13 +3984,10 @@ static int kira_dxvk_l5_selftest(void) {
     }
 
     kira_dxvk_cmd_ring_t ring_a;
-    kira_dxvk_cmd_ring_t ring_b;
     memset(&ring_a, 0, sizeof(ring_a));
-    memset(&ring_b, 0, sizeof(ring_b));
     int rc = 0;
 
-    if (kira_dxvk_cmd_ring_init(&ring_a, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK ||
-        kira_dxvk_cmd_ring_init(&ring_b, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK) {
+    if (kira_dxvk_cmd_ring_init(&ring_a, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK) {
         rc = -104;
         goto cleanup;
     }
@@ -4026,9 +4023,15 @@ static int kira_dxvk_l5_selftest(void) {
         goto cleanup;
     }
 
-    /* Deterministic proof digest replay across an independent ring instance. */
-    if (kira_dxvk_sb_pack_commit(&ring_b, 7U, items, 2U, w, s, &h1b) != KIRA_DXVK_OK ||
-        kira_dxvk_sb_pack_commit(&ring_b, 9U, items, 2U, w, s, &h2b) != KIRA_DXVK_OK) {
+    /* Deterministic proof digest replay after resetting the ring state. */
+    ring_a.write_off = 0ULL;
+    ring_a.next_seq_id = 1ULL;
+    ring_a.commit_count = 0ULL;
+    ring_a.lsm_pressure_i8 = 0;
+    ring_a.hotness_i8 = 0;
+    memset(ring_a.chain_digest, 0, sizeof(ring_a.chain_digest));
+    if (kira_dxvk_sb_pack_commit(&ring_a, 7U, items, 2U, w, s, &h1b) != KIRA_DXVK_OK ||
+        kira_dxvk_sb_pack_commit(&ring_a, 9U, items, 2U, w, s, &h2b) != KIRA_DXVK_OK) {
         rc = -109;
         goto cleanup;
     }
@@ -4041,6 +4044,5 @@ static int kira_dxvk_l5_selftest(void) {
 
 cleanup:
     kira_dxvk_cmd_ring_destroy(&ring_a);
-    kira_dxvk_cmd_ring_destroy(&ring_b);
     return rc;
 }

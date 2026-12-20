@@ -1907,7 +1907,7 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     if (reps == NULL) {
         size_t bytes = pid_count * sizeof(kira_gm_target_report_t);
         if (!kira_huge_alloc_tier(bytes,
-                                  (pid_count >= 16u) ? KIRA_HUGE_TIER_2M : KIRA_HUGE_TIER_NONE,
+                                  kira_huge_select_tier(bytes),
                                   true,
                                   &arena) ||
             !kira_huge_truss_buf_valid(&arena, bytes)) {

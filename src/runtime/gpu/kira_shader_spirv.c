@@ -1243,10 +1243,12 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const kira_spv_reader_t *r,
     out->word_count = word_count;
 
     kira_spv_cfg_state_t cfg = { 0 };
-    spv_sha256_init(&cfg.raw_ctx);
-    cfg.raw_sha256_active = true;
-    for (size_t hi = 0u; hi < KIRA_SPV_HEADER_WORDS; ++hi) {
-        spv_sha256_u32(&cfg.raw_ctx, kira_spv_fetch_word(r, hi));
+    if (out_raw_sha256 != NULL) {
+        spv_sha256_init(&cfg.raw_ctx);
+        cfg.raw_sha256_active = true;
+        for (size_t hi = 0u; hi < KIRA_SPV_HEADER_WORDS; ++hi) {
+            spv_sha256_u32(&cfg.raw_ctx, kira_spv_fetch_word(r, hi));
+        }
     }
 
     size_t pos = KIRA_SPV_HEADER_WORDS;
@@ -1277,8 +1279,8 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const kira_spv_reader_t *r,
         return epst;
     }
 
-    spv_sha256_final(&cfg.raw_ctx, cfg.raw_sha256);
     if (out_raw_sha256 != NULL) {
+        spv_sha256_final(&cfg.raw_ctx, cfg.raw_sha256);
         memcpy(out_raw_sha256, cfg.raw_sha256, 32u);
     }
 
@@ -1959,11 +1961,6 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     buf_pos = KIRA_SPV_HEADER_BYTES;
     size_t total_words = KIRA_SPV_HEADER_WORDS;
     kira_spv_cfg_state_t cfg = { 0 };
-    spv_sha256_init(&cfg.raw_ctx);
-    cfg.raw_sha256_active = true;
-    for (size_t hi = 0u; hi < KIRA_SPV_HEADER_WORDS; ++hi) {
-        spv_sha256_u32(&cfg.raw_ctx, kira_spv_fetch_word(&hdr_reader, hi));
-    }
 
     for (;;) {
         if (buf_len - buf_pos < 4u) {
@@ -2043,10 +2040,6 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
     if (st == KIRA_SPV_OK) {
         st = kira_spv_cfg_check_entry_points(&cfg, out);
     }
-    if (st == KIRA_SPV_OK) {
-        spv_sha256_final(&cfg.raw_ctx, cfg.raw_sha256);
-    }
-
     kira_spv_ring_release(&ring_arena);
     if (st != KIRA_SPV_OK) {
         memset(out, 0, sizeof(*out));

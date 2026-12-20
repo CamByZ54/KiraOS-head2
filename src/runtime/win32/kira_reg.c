@@ -242,9 +242,11 @@ static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
  *   effects:    mutates *b (may realloc).
  */
 static int reg_buf_push_char(reg_buf_t *b, char c) {
-    int rc = reg_buf_reserve(b, 1);
-    if (rc != KIRA_REG_OK) {
-        return rc;
+    if (b->cap < 2U || b->len > b->cap - 2U) {
+        int rc = reg_buf_reserve(b, 1);
+        if (rc != KIRA_REG_OK) {
+            return rc;
+        }
     }
     b->data[b->len++] = c;
     b->data[b->len] = '\0';
