@@ -1766,30 +1766,54 @@ int kira_seccomp_eval(const struct sock_filter *insns,
                 }
                 pc += (size_t)k + 1U;
                 break;
-            case BPF_JMP | BPF_JEQ | BPF_K:
-                pc += 1U + (size_t)((A == k) ? f->jt : f->jf);
+            case BPF_JMP | BPF_JEQ | BPF_K: {
+                const size_t off = (size_t)((A == k) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JEQ | BPF_X:
-                pc += 1U + (size_t)((A == X) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JEQ | BPF_X: {
+                const size_t off = (size_t)((A == X) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JGT | BPF_K:
-                pc += 1U + (size_t)((A > k) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JGT | BPF_K: {
+                const size_t off = (size_t)((A > k) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JGT | BPF_X:
-                pc += 1U + (size_t)((A > X) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JGT | BPF_X: {
+                const size_t off = (size_t)((A > X) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JGE | BPF_K:
-                pc += 1U + (size_t)((A >= k) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JGE | BPF_K: {
+                const size_t off = (size_t)((A >= k) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JGE | BPF_X:
-                pc += 1U + (size_t)((A >= X) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JGE | BPF_X: {
+                const size_t off = (size_t)((A >= X) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JSET | BPF_K:
-                pc += 1U + (size_t)(((A & k) != 0U) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JSET | BPF_K: {
+                const size_t off = (size_t)(((A & k) != 0U) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
-            case BPF_JMP | BPF_JSET | BPF_X:
-                pc += 1U + (size_t)(((A & X) != 0U) ? f->jt : f->jf);
+            }
+            case BPF_JMP | BPF_JSET | BPF_X: {
+                const size_t off = (size_t)(((A & X) != 0U) ? f->jt : f->jf);
+                if (off >= len - pc - 1U) { return KIRA_SECCOMP_ERR_EVAL; }
+                pc += 1U + off;
                 break;
+            }
 
             /* Misc */
             case BPF_MISC | BPF_TAX: X = A; pc++; break;
@@ -2297,6 +2321,9 @@ int kira_seccomp_install_filter(const struct sock_fprog *prog, uint32_t flags) {
         return KIRA_SECCOMP_ERR_INSTALL;
     }
     if ((flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) != 0U) {
+        if (rc > (long)INT_MAX) {
+            return KIRA_SECCOMP_ERR_INSTALL;
+        }
         return (int)rc;
     }
     return KIRA_SECCOMP_OK;

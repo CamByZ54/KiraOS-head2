@@ -351,6 +351,10 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
 
+    bool refer_unsupported =
+        ((rs->handled_fs & KIRA_LL_FS_REFER) != 0ULL) && (kernel_abi < (int)KIRA_LL_ABI_V2);
+    bool truncate_unsupported =
+        ((rs->handled_fs & KIRA_LL_FS_TRUNCATE) != 0ULL) && (kernel_abi < (int)KIRA_LL_ABI_V3);
     bool net_unsupported =
         (rs->handled_net != 0ULL) && (kernel_abi < (int)KIRA_LL_ABI_V4);
     bool ioctl_unsupported =
@@ -358,7 +362,8 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
     bool scope_unsupported =
         (rs->scoped != 0ULL) && (kernel_abi < (int)KIRA_LL_ABI_V6);
 
-    if (require_landlock && (net_unsupported || ioctl_unsupported || scope_unsupported)) {
+    if (require_landlock && (refer_unsupported || truncate_unsupported ||
+                             net_unsupported || ioctl_unsupported || scope_unsupported)) {
         out_plan->status = KIRA_LL_ABI_STATUS_UNSUPPORTED;
         return KIRA_LL_ERR_UNSUPPORTED_ABI;
     }
@@ -3179,7 +3184,13 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
 
     bool abi_downgrade = (ev->abi_version < (int32_t)KIRA_LL_ABI_MIN) ||
                          (ev->require_landlock &&
-                          (((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
+                          ((((ev->req_rights & KIRA_LL_FS_REFER) != 0ULL) &&
+                            (ev->op == KIRA_LL_OP_PATH_ACCESS) &&
+                            ev->abi_version < (int32_t)KIRA_LL_ABI_V2) ||
+                           (((ev->req_rights & KIRA_LL_FS_TRUNCATE) != 0ULL) &&
+                            (ev->op == KIRA_LL_OP_PATH_ACCESS) &&
+                            ev->abi_version < (int32_t)KIRA_LL_ABI_V3) ||
+                           ((ev->op == KIRA_LL_OP_NET_BIND || ev->op == KIRA_LL_OP_NET_CONNECT) &&
                             ev->abi_version < (int32_t)KIRA_LL_ABI_V4) ||
                            ((ev->op == KIRA_LL_OP_IOCTL_DEV ||
                              (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL) &&

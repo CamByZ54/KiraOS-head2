@@ -2915,8 +2915,13 @@ void kira_aks_vault_destroy(kira_aks_vault_t *vault) {
     if (vault == NULL) {
         return;
     }
-    if (vault->arena.ptr != NULL && vault->arena_bytes > 0U) {
-        kira_aks_zeroize(vault->arena.ptr, vault->arena_bytes);
+    if (vault->arena.ptr != NULL) {
+        size_t wipe_len = (vault->arena.mapped_len > vault->arena_bytes)
+                              ? vault->arena.mapped_len
+                              : vault->arena_bytes;
+        if (wipe_len > 0U && kira_huge_truss_range_valid(vault->arena.ptr, wipe_len)) {
+            kira_aks_zeroize(vault->arena.ptr, wipe_len);
+        }
     }
     kira_huge_free(&vault->arena);
     kira_aks_zeroize(vault, sizeof(*vault));
@@ -3387,13 +3392,17 @@ kira_aks_status_t kira_aks_vault_read_audit_entry(const kira_aks_vault_t *vault,
         vault->audit_capacity == 0U || out_entry == NULL) {
         return KIRA_AKS_ERR_INVAL;
     }
+    if (vault->audit_count > vault->audit_capacity) {
+        return KIRA_AKS_ERR_INVAL;
+    }
     if (index >= vault->audit_count) {
         return KIRA_AKS_ERR_NOT_FOUND;
     }
     size_t oldest = (vault->audit_count < vault->audit_capacity)
                         ? 0U
                         : (vault->audit_head % vault->audit_capacity);
-    size_t pos = (oldest + index) % vault->audit_capacity;
+    size_t rem = vault->audit_capacity - oldest;
+    size_t pos = (index < rem) ? (oldest + index) : (index - rem);
     *out_entry = vault->audit_log[pos];
     return KIRA_AKS_OK;
 }

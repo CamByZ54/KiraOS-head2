@@ -467,8 +467,9 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
                 return KIRA_ELR_ERR_ALIGN;
             }
             if (!entry_covered &&
+                (ph.p_flags & KIRA_ELR_PF_X) != 0U &&
                 ehdr.e_entry >= ph.p_vaddr &&
-                ehdr.e_entry < ph.p_vaddr + ph.p_memsz) {
+                ehdr.e_entry < ph.p_vaddr + ph.p_filesz) {
                 entry_covered = true;
             }
         } else if (ph.p_type == KIRA_ELR_PT_GNU_STACK) {
@@ -1624,7 +1625,7 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         kira_elr_phdr_t *parsed = stack_phdrs;
         if (use_phnum > KIRA_ELR_MAX_SEGMENTS) {
             size_t need = use_phnum * sizeof(kira_elr_phdr_t);
-            if (!kira_huge_alloc(need, true, &tmp_phdr_buf)) {
+            if (!kira_huge_alloc_tier(need, kira_huge_select_tier(need), true, &tmp_phdr_buf)) {
                 return KIRA_ELR_ERR_NOMEM;
             }
             parsed = (kira_elr_phdr_t *)tmp_phdr_buf.ptr;
@@ -1672,7 +1673,9 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
     }
 
     kira_huge_buf_t hbuf = { NULL, 0U, false };
-    if (!kira_huge_alloc(alloc_size, true, &hbuf)) {
+    kira_huge_tier_t min_tier = prefer_hugepage ? KIRA_HUGE_TIER_2M
+                                                : kira_huge_select_tier(alloc_size);
+    if (!kira_huge_alloc_tier(alloc_size, min_tier, true, &hbuf)) {
         return KIRA_ELR_ERR_NOMEM;
     }
     if (!kira_huge_truss_buf_valid(&hbuf, alloc_size)) {

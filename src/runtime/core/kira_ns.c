@@ -2603,6 +2603,7 @@ int kira_ns_harden_mount_ns(const char *new_root, const char *put_old_rel) {
     }
     return 0;
 #else
+    close(new_root_fd);
     return -ENOSYS;
 #endif
 }
@@ -3213,6 +3214,14 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
                 out->parsed_status = true;
                 char line[256];
                 while (fgets(line, (int)sizeof(line), fp) != NULL) {
+                    size_t llen = strlen(line);
+                    if (llen == sizeof(line) - 1U && line[llen - 1U] != '\n') {
+                        int ch = 0;
+                        while ((ch = fgetc(fp)) != EOF && ch != '\n') {
+                            /* discard remainder of oversized line */
+                        }
+                        continue; /* fail-closed: do not parse truncated status line */
+                    }
                     if (strncmp(line, "Seccomp:", 8U) == 0) {
                         errno = 0;
                         char *endp = NULL;

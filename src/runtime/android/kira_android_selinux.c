@@ -2260,7 +2260,7 @@ int kira_selinux_te_arena_add_rule(kira_selinux_te_arena_t *arena,
         (arena->capacity > 0U && arena->rules == NULL)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    if (arena->count >= (size_t)UINT32_MAX) {
+    if (arena->count >= (size_t)UINT32_MAX || arena->policy_seqno == UINT64_MAX) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     if (kind < KIRA_SELINUX_TE_ALLOW || kind > KIRA_SELINUX_TE_NEVERALLOW) {
@@ -2318,7 +2318,7 @@ int kira_selinux_te_arena_add_permissive(kira_selinux_te_arena_t *arena,
         (arena->capacity > 0U && arena->rules == NULL)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    if (arena->count >= (size_t)UINT32_MAX) {
+    if (arena->count >= (size_t)UINT32_MAX || arena->policy_seqno == UINT64_MAX) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
@@ -2637,10 +2637,12 @@ int kira_selinux_te_enforce(const kira_selinux_te_arena_t *arena,
         return KIRA_SELINUX_ERR_INVAL;
     }
     if (!validate_ctx_struct(subject) || !validate_ctx_struct(object)) {
+        out_decision->err = KIRA_SELINUX_ERR_SYNTAX;
         return KIRA_SELINUX_ERR_SYNTAX;
     }
     size_t tclen = 0U;
     if (!validate_te_tclass(tclass, &tclen)) {
+        out_decision->err = KIRA_SELINUX_ERR_SYNTAX;
         return KIRA_SELINUX_ERR_SYNTAX;
     }
     (void)tclen;
@@ -2674,7 +2676,7 @@ int kira_selinux_te_arena_add_transition(kira_selinux_te_arena_t *arena,
         (arena->capacity > 0U && arena->rules == NULL)) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    if (arena->count >= (size_t)UINT32_MAX) {
+    if (arena->count >= (size_t)UINT32_MAX || arena->policy_seqno == UINT64_MAX) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
@@ -2990,6 +2992,7 @@ int kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
     }
     size_t tclen = 0U;
     if (!validate_te_tclass(tclass, &tclen)) {
+        out_decision->err = KIRA_SELINUX_ERR_SYNTAX;
         return KIRA_SELINUX_ERR_SYNTAX;
     }
 
@@ -2997,10 +3000,12 @@ int kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
     kira_selinux_ctx_t obj;
     int rc = kira_selinux_sid_to_ctx(sidtab, ssid, &subj);
     if (rc != KIRA_SELINUX_OK) {
+        out_decision->err = rc;
         return rc;
     }
     rc = kira_selinux_sid_to_ctx(sidtab, tsid, &obj);
     if (rc != KIRA_SELINUX_OK) {
+        out_decision->err = rc;
         return rc;
     }
     if (!validate_ctx_struct(&subj) || !validate_ctx_struct(&obj)) {

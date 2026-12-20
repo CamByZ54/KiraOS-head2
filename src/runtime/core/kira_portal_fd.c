@@ -1585,7 +1585,13 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
     int fd = openat(dirfd, ".", O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd < 0) {
         if (errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL) {
-            return commit_via_fallback_tmp(dirfd, dest_name, data, len);
+            int fb_rc = commit_via_fallback_tmp(dirfd, dest_name, data, len);
+            if (fb_rc == 0) {
+                g_picker_state.usn_seq++;
+            } else if (fb_rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
+                g_picker_state.tmpfile_failures++;
+            }
+            return fb_rc;
         }
         return -errno;
     }
@@ -1967,9 +1973,8 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
         for (size_t j = 0; j < 16U; j++) {
             diff |= (uint8_t)(leases[i].token[j] ^ want_tok[j]);
         }
-        if (diff == 0U) {
+        if (diff == 0U && lease == NULL) {
             lease = &leases[i];
-            break;
         }
     }
     if (lease == NULL) {

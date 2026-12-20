@@ -1384,7 +1384,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                    ? (size_t)file_size
                    : (size_t)(22U + 65535U);
     tail_off = file_size - (uint64_t)tail_len;
-    if (!kira_huge_alloc(tail_len, false, &tail_arena)) {
+    if (!kira_huge_alloc_tier(tail_len, kira_huge_select_tier(tail_len),
+                              false, &tail_arena) ||
+        !kira_huge_truss_buf_valid(&tail_arena, tail_len)) {
+        kira_huge_free(&tail_arena);
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
     }
@@ -1433,7 +1436,11 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
         goto cleanup;
     }
 
-    if (!kira_huge_alloc((size_t)cd_size, false, &cd_arena)) {
+    if (!kira_huge_alloc_tier((size_t)cd_size,
+                              kira_huge_select_tier((size_t)cd_size),
+                              false, &cd_arena) ||
+        !kira_huge_truss_buf_valid(&cd_arena, (size_t)cd_size)) {
+        kira_huge_free(&cd_arena);
         res = KIRA_WAYDROID_ERR_IO;
         goto cleanup;
     }
@@ -1554,6 +1561,7 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
 
             if (name_len == 19U && memcmp(name_ptr, "AndroidManifest.xml", 19U) == 0) {
                 uint8_t lfh_hdr[30];
+                uint8_t lfh_name[19];
                 if (is_unix_dir) {
                     res = KIRA_WAYDROID_ERR_BAD_APK;
                     goto cleanup;
@@ -1566,7 +1574,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                 if (!wd_pread_all(fd, lfh_hdr, sizeof(lfh_hdr), (uint64_t)lh_offset) ||
                     lfh_hdr[0] != 0x50U || lfh_hdr[1] != 0x4BU ||
                     lfh_hdr[2] != 0x03U || lfh_hdr[3] != 0x04U ||
-                    wd_read_le16(lfh_hdr + 26U) != name_len) {
+                    wd_read_le16(lfh_hdr + 26U) != name_len ||
+                    !wd_pread_all(fd, lfh_name, sizeof(lfh_name),
+                                  (uint64_t)lh_offset + 30ULL) ||
+                    memcmp(lfh_name, "AndroidManifest.xml", 19U) != 0) {
                     res = KIRA_WAYDROID_ERR_BAD_APK;
                     goto cleanup;
                 }

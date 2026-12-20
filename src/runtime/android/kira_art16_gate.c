@@ -674,6 +674,9 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                         rep.relro_aligned = false;
                     }
                 }
+                if ((p_flags & KIRA_PF_X) != 0U) {
+                    rep.relro_aligned = false;
+                }
                 /*
                  * On 16 KiB kernels, Bionic rounds mprotect(PROT_READ) of RELRO down at
                  * the start and up at the end to 16 KiB page boundaries. If RELRO begins
@@ -893,6 +896,7 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
             }
 
             kira_art16_report_t so_rep;
+            memset(&so_rep, 0, sizeof(so_rep));
             kira_art16_status_t so_rc = kira_art16_verify_elf64_strict(
                 apk + data_off, (size_t)comp_sz, &so_rep);
             if (so_rep.pt_load_count <= UINT32_MAX - rep.pt_load_count) {

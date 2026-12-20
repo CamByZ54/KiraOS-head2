@@ -494,6 +494,9 @@ void kira_bbox_parcel_free(kira_bbox_parcel_arena_t *arena) {
  *   effects:    writes *out_total_bytes if non-NULL (0 B .bss).
  */
 int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_bytes) {
+    if (out_total_bytes != NULL) {
+        *out_total_bytes = 0ULL;
+    }
     if (!tx) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -586,6 +589,9 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
  *   effects:    writes *out_fd_count if non-NULL (0 B .bss).
  */
 int kira_bbox_validate_parcel_tx(const kira_bbox_parcel_tx_t *tx, uint32_t *out_fd_count) {
+    if (out_fd_count != NULL) {
+        *out_fd_count = 0U;
+    }
     if (!tx) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -1234,7 +1240,8 @@ int kira_bbox_view_table_insert(kira_bbox_view_table_t *tbl,
                                 const kira_bbox_memfd_view_t *entry) {
     if (!tbl || !entry || tbl->count > KIRA_BBOX_VIEW_MAX_ENTRIES ||
         entry->memfd < 0 || entry->size_bytes == 0U ||
-        (entry->transport_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U) {
+        (entry->transport_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U ||
+        (entry->seal_flags & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
     if (entry->sealed != 0U && entry->seal_flags == 0U) {
