@@ -842,9 +842,11 @@ static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) 
 
 /*
  * Contract: kira_gm_detect_topo
- *   requires:   out != NULL.
- *   ensures:    populates *out with online CPU count in [1, KIRA_GM_MAX_CORES] and optional sysfs hints.
- *   terminates: bounded by sysfs read sizes and at most 16 power_supply entries.
+ *   requires:   out != NULL (returns KIRA_GM_ERR_INVALID otherwise without side effects).
+ *   ensures:    populates *out with total_cores in [1, KIRA_GM_MAX_CORES], p_core_mask/ccd0_mask
+ *               masked to full online core mask, and on_battery iff exact "Battery"/"Discharging"
+ *               sysfs tokens are observed.
+ *   terminates: bounded by sysfs read sizes, at most 64 readdir entries, and 16 power_supply probes.
  *   effects:    read-only sysfs/sysconf probes; mutates *out only.
  */
 int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
@@ -896,7 +898,9 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
     if (ps_dir != NULL) {
         struct dirent *ent = NULL;
         unsigned int checked = 0u;
-        while ((ent = readdir(ps_dir)) != NULL && checked < 16u) {
+        unsigned int scanned = 0u;
+        while ((ent = readdir(ps_dir)) != NULL && checked < 16u && scanned < 64u) {
+            scanned++;
             if (ent->d_name[0] == '\0' || ent->d_name[0] == '.' ||
                 strchr(ent->d_name, '/') != NULL) {
                 continue;
@@ -916,8 +920,10 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
             char status_buf[64];
             if (kira_gm_read_sysfs_file(type_path, type_buf, sizeof(type_buf)) &&
                 strncmp(type_buf, "Battery", 7u) == 0 &&
+                (type_buf[7] == '\0' || type_buf[7] == '\n' || type_buf[7] == '\r') &&
                 kira_gm_read_sysfs_file(status_path, status_buf, sizeof(status_buf)) &&
-                strncmp(status_buf, "Discharging", 11u) == 0) {
+                strncmp(status_buf, "Discharging", 11u) == 0 &&
+                (status_buf[11] == '\0' || status_buf[11] == '\n' || status_buf[11] == '\r')) {
                 out->on_battery = true;
                 break;
             }
@@ -1310,9 +1316,12 @@ static int kira_gm_format_uclamp_pct(uint32_t uclamp_val, char *buf, size_t buf_
 
 /*
  * Contract: kira_gm_apply_cgroup_v2_target
- *   requires:   pid > 1, uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX, rep != NULL.
- *   ensures:    writes cgroup v2 cpu.weight and cpu.uclamp.{min,max} when permitted, or marks safe fallback.
- *   terminates: bounded by fixed procfs/sysfs file I/O.
+ *   requires:   rep != NULL (no-op otherwise), pid > 1, uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *   ensures:    clamps non-zero cgroup_weight to [KIRA_GM_CGROUP_WEIGHT_MIN, KIRA_GM_CGROUP_WEIGHT_MAX]
+ *               (0 maps to KIRA_GM_CGROUP_WEIGHT_IDLE), rejects invalid/traversal/control-char cgroup paths
+ *               fail-closed with fallback_unprivileged=true and last_errno=EINVAL, and writes cpu.weight and
+ *               cpu.uclamp.{min,max} under an O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd when permitted.
+ *   terminates: bounded by fixed procfs/sysfs file I/O (at most 1 procfs read, 1 openat dir, 3 writes).
  *   effects:    mutates cgroup v2 control files if writable and updates *rep.
  */
 static void kira_gm_apply_cgroup_v2_target(pid_t pid,
@@ -1331,8 +1340,10 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
 
     char rel[256];
     if (!kira_gm_read_cgroup_v2_path(pid, rel, sizeof(rel)) ||
-        rel[0] != '/' || strstr(rel, "..") != NULL) {
+        rel[0] != '/' || strstr(rel, "..") != NULL ||
+        strchr(rel, '\n') != NULL || strchr(rel, '\r') != NULL) {
         rep->fallback_unprivileged = true;
+        rep->last_errno = EINVAL;
         return;
     }
 
@@ -1351,6 +1362,7 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
     int n_dir = snprintf(cg_dir, sizeof(cg_dir), "/sys/fs/cgroup%s", sub);
     if (n_dir <= 0 || (size_t)n_dir >= sizeof(cg_dir)) {
         rep->fallback_unprivileged = true;
+        rep->last_errno = EINVAL;
         return;
     }
 
@@ -1376,6 +1388,9 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
                 rep->last_errno = err;
             }
         }
+    } else {
+        rep->fallback_unprivileged = true;
+        rep->last_errno = EINVAL;
     }
 
     char umax_buf[16];
@@ -1919,6 +1934,10 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
 /* --- Flat 0-float INT8 LSM deadline/affinity step contract --- */
 
 #define KIRA_GM_SLOT_BOOST_MAX ((int8_t)15) /* strictly below realtime cap (16) */
+_Static_assert(KIRA_GM_SLOT_BOOST_MAX >= 0 && KIRA_GM_SLOT_BOOST_MAX < 16,
+               "dyn_boost cap must remain strictly below realtime cap");
+_Static_assert(INT8_MAX == 127 && (INT8_MAX + (16 * 2) + KIRA_GM_SLOT_BOOST_MAX) <= INT32_MAX,
+               "INT8 lsm_score intermediate sum must not overflow int32_t");
 
 typedef struct kira_gm_slot {
     uint64_t affinity_mask;
@@ -1934,12 +1953,14 @@ typedef struct kira_gm_slot {
 /*
  * Contract: kira_gm_step_contract
  *   requires:   slot != NULL, slot->affinity_mask != 0, slot->dyn_boost in [0, KIRA_GM_SLOT_BOOST_MAX],
- *               slot->seq < UINT64_MAX.
- *   ensures:    preserves non-zero affinity_mask, bounds dyn_boost strictly below realtime cap,
+ *               slot->seq < UINT64_MAX (returns KIRA_GM_ERR_INVALID without mutation otherwise).
+ *               thermal_pressure_i8 is total over [INT8_MIN, INT8_MAX] (< 0 clamped to 0, >= 64 suppresses boost).
+ *   ensures:    preserves non-zero affinity_mask, clamps dyn_boost to [0, KIRA_GM_SLOT_BOOST_MAX],
  *               steers soft_mask toward (affinity_mask & p_core_mask) on missed deadlines when non-zero,
- *               updates 0-float INT8 lsm_score in [0, 127], and increments slot->seq monotonically.
+ *               saturates missed_deadlines in [0, UINT8_MAX], clamps 0-float INT8 lsm_score to [0, 127],
+ *               and increments slot->seq by exactly 1.
  *   terminates: constant time (O(1)).
- *   effects:    mutates *slot only.
+ *   effects:    mutates *slot only on KIRA_GM_OK.
  */
 int kira_gm_step_contract(kira_gm_slot_t *slot,
                           bool missed_deadline,
@@ -2135,6 +2156,20 @@ int main(void) {
     GM_ST_ASSERT(slot.dyn_boost == KIRA_GM_SLOT_BOOST_MAX && slot.seq == 21ULL);
     GM_ST_ASSERT(kira_gm_step_contract(&slot, false, 0) == KIRA_GM_OK);
     GM_ST_ASSERT(slot.dyn_boost == KIRA_GM_SLOT_BOOST_MAX - 1 && slot.seq == 22ULL);
+
+    /* Out-of-range telemetry & fail-closed dyn_boost bounds */
+    slot.dyn_boost = (int8_t)-1;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, false, 0) == KIRA_GM_ERR_INVALID && slot.seq == 22ULL);
+    slot.dyn_boost = (int8_t)(KIRA_GM_SLOT_BOOST_MAX + 1);
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, true, 0) == KIRA_GM_ERR_INVALID && slot.seq == 22ULL);
+    slot.dyn_boost = 0;
+    slot.missed_deadlines = 0u;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, false, INT8_MIN) == KIRA_GM_OK);
+    GM_ST_ASSERT(slot.lsm_score == 0 && slot.dyn_boost == 0 && slot.seq == 23ULL);
+    slot.missed_deadlines = UINT8_MAX;
+    GM_ST_ASSERT(kira_gm_step_contract(&slot, true, INT8_MAX) == KIRA_GM_OK);
+    GM_ST_ASSERT(slot.missed_deadlines == UINT8_MAX && slot.dyn_boost == 0 &&
+                 slot.lsm_score == 127 && slot.seq == 24ULL);
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
            tgt_rep.pidfd_opened ? "yes" : "no",

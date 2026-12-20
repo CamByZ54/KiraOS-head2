@@ -894,12 +894,18 @@ static bool cache_same_regular_inode(const char *path, const struct stat *expect
 
 /*
  * Contract: kira_dxvk_cache_preflight_file
- *   requires:   cache_path != NULL without traversal/metacharacters.
- *   ensures:    reads regular file with O_NOFOLLOW, validates cache stream, and
- *               optionally quarantines corrupt files without overwriting targets.
- *   terminates: bounded by KIRA_DXVK_MAX_CACHE_BYTES and 64 quarantine attempts.
- *   effects:    reads cache_path into a 2 MiB MADV_HUGEPAGE staging arena when >= 2 MiB;
- *               may link/unlink or rename cache_path if quarantine_on_error.
+ *   requires:   cache_path != NULL without traversal/metacharacters; out may be NULL.
+ *   ensures:    opens regular file with O_NOFOLLOW; rejects negative sizes and sizes
+ *               > min(KIRA_DXVK_MAX_CACHE_BYTES, SIZE_MAX); validates header and all
+ *               entries across ring-buffer wraps/refills failing closed on partial
+ *               headers, short reads/unexpected read sizes, or integer overflow/underflow
+ *               (no silent truncation); optionally quarantines corrupt files without
+ *               overwriting existing targets after (st_dev, st_ino) verification.
+ *   terminates: strictly bounded by file_len <= KIRA_DXVK_MAX_CACHE_BYTES (each refill
+ *               advances toward file_len or eof) and at most 64 quarantine attempts.
+ *   effects:    reads cache_path into a 2 MiB MADV_HUGEPAGE staging arena when >= 2 MiB
+ *               (otherwise selected hugepage tier); writes *out if non-NULL; may
+ *               link/unlink or rename cache_path if quarantine_on_error is true.
  */
 kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                                                   bool verify_hashes,
@@ -949,7 +955,8 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
         return KIRA_DXVK_ERR_IO;
     }
 
-    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_MAX_CACHE_BYTES) {
+    if ((uint64_t)sb.st_size > (uint64_t)KIRA_DXVK_MAX_CACHE_BYTES ||
+        (uint64_t)sb.st_size > (uint64_t)SIZE_MAX) {
         close(fd);
         if (out != NULL) {
             out->status = KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
@@ -993,7 +1000,8 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
 
         /* Fill initial window for header */
         while (ring_len < KIRA_DXVK_CACHE_HEADER_SIZE && !eof) {
-            ssize_t r = read(fd, ring + ring_len, ring_cap - ring_len);
+            size_t room = ring_cap - ring_len;
+            ssize_t r = read(fd, ring + ring_len, room);
             if (r < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -1003,6 +1011,10 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
             }
             if (r == 0) {
                 eof = true;
+                break;
+            }
+            if ((size_t)r > room) {
+                io_err = true;
                 break;
             }
             ring_len += (size_t)r;
@@ -1027,8 +1039,14 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
 
                 while (file_offset < file_len) {
                     uint64_t entry_start = file_offset;
-                    if ((file_len - file_offset) < (uint64_t)entry_hdr_size) {
+                    if ((file_len - file_offset) < (uint64_t)entry_hdr_size ||
+                        (size_t)entry_hdr_size > ring_cap) {
                         st = KIRA_DXVK_ERR_TRUNCATED;
+                        corrupt_offset = (size_t)entry_start;
+                        break;
+                    }
+                    if (ring_pos > ring_len) {
+                        st = KIRA_DXVK_ERR_IO;
                         corrupt_offset = (size_t)entry_start;
                         break;
                     }
@@ -1042,7 +1060,8 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                         ring_pos = 0U;
                         ring_len = avail;
                         while (ring_len < (size_t)entry_hdr_size && !eof) {
-                            ssize_t r = read(fd, ring + ring_len, ring_cap - ring_len);
+                            size_t room = ring_cap - ring_len;
+                            ssize_t r = read(fd, ring + ring_len, room);
                             if (r < 0) {
                                 if (errno == EINTR) {
                                     continue;
@@ -1052,6 +1071,10 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                             }
                             if (r == 0) {
                                 eof = true;
+                                break;
+                            }
+                            if ((size_t)r > room) {
+                                io_err = true;
                                 break;
                             }
                             ring_len += (size_t)r;
@@ -1089,7 +1112,14 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
 
                     uint64_t rem_payload = (uint64_t)data_size;
                     while (rem_payload > 0ULL) {
+                        if (ring_pos > ring_len) {
+                            io_err = true;
+                            break;
+                        }
                         if (ring_pos == ring_len) {
+                            if (eof) {
+                                break;
+                            }
                             ring_pos = 0U;
                             ring_len = 0U;
                             ssize_t r = read(fd, ring, ring_cap);
@@ -1102,6 +1132,10 @@ kira_dxvk_status_t kira_dxvk_cache_preflight_file(const char *cache_path,
                             }
                             if (r == 0) {
                                 eof = true;
+                                break;
+                            }
+                            if ((size_t)r > ring_cap) {
+                                io_err = true;
                                 break;
                             }
                             ring_len = (size_t)r;
@@ -3477,6 +3511,43 @@ int kira_dxvk_layer3_selftest(void) {
             (!dxvk_cache_residency_should_reclaim_i8(&tbl.arena, 96, hot, 16) ||
              !dxvk_cache_residency_should_reclaim_i8(&tbl.arena, 64, cold, 16))) {
             rc = -26;
+        }
+    }
+
+    /* 6. Chunk-boundary split / truncated header fail-closed checks */
+    if (rc == 0) {
+        uint8_t split_buf[KIRA_DXVK_CACHE_HEADER_SIZE + KIRA_DXVK_ENTRY_HEADER_SIZE + 8U];
+        memset(split_buf, 0, sizeof(split_buf));
+        kira_dxvk_cache_header_t hdr = {
+            { KIRA_DXVK_CACHE_MAGIC_0, KIRA_DXVK_CACHE_MAGIC_1,
+              KIRA_DXVK_CACHE_MAGIC_2, KIRA_DXVK_CACHE_MAGIC_3 },
+            1U,
+            KIRA_DXVK_ENTRY_HEADER_SIZE
+        };
+        size_t hdr_written = 0U;
+        kira_dxvk_cache_report_t rep;
+        if (kira_dxvk_cache_header_build(&hdr, split_buf, sizeof(split_buf), &hdr_written) != KIRA_DXVK_OK ||
+            hdr_written != KIRA_DXVK_CACHE_HEADER_SIZE) {
+            rc = -27;
+        } else {
+            /* Partial file header, partial entry header, and split payload */
+            uint8_t *eh = split_buf + KIRA_DXVK_CACHE_HEADER_SIZE;
+            eh[0] = (uint8_t)KIRA_DXVK_STAGE_VS;
+            write_u32_le(eh + 4U, 8U);
+            if (kira_dxvk_cache_inspect(split_buf, KIRA_DXVK_CACHE_HEADER_SIZE - 1U, false, &rep) != KIRA_DXVK_ERR_TRUNCATED ||
+                kira_dxvk_cache_inspect(split_buf, KIRA_DXVK_CACHE_HEADER_SIZE + KIRA_DXVK_ENTRY_HEADER_SIZE - 1U, false, &rep) != KIRA_DXVK_ERR_TRUNCATED ||
+                rep.failed_entry_index != 0U ||
+                kira_dxvk_cache_inspect(split_buf, sizeof(split_buf) - 1U, false, &rep) != KIRA_DXVK_ERR_TRUNCATED ||
+                rep.failed_entry_index != 0U) {
+                rc = -28;
+            } else {
+                /* Entry data_size overflow/wrap attempt fails closed */
+                write_u32_le(eh + 4U, UINT32_MAX);
+                if (kira_dxvk_cache_inspect(split_buf, sizeof(split_buf), false, &rep) != KIRA_DXVK_ERR_TRUNCATED ||
+                    rep.failed_entry_index != 0U) {
+                    rc = -29;
+                }
+            }
         }
     }
 

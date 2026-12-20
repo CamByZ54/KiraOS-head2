@@ -609,7 +609,9 @@ static kira_reg_section_t *reg_get_or_create_section_indexed(kira_reg_t *reg,
     }
 
     if (idx && idx->slots &&
-        ((uint64_t)(idx->used + 1U) * 10ULL >= (uint64_t)idx->cap * 7ULL ||
+        (idx->used >= idx->cap ||
+         (uint64_t)idx->cap > UINT64_MAX / 10ULL ||
+         (uint64_t)(idx->used + 1U) * 10ULL >= (uint64_t)idx->cap * 7ULL ||
          insert_slot == REG_SEC_IDX_EMPTY)) {
         if (!reg_sec_idx_grow(idx, reg)) {
             return NULL;
@@ -1422,6 +1424,10 @@ static int reg_parse_with_index(kira_reg_t *reg, const char *input, size_t len,
  *   effects:    mutates *reg and optional *err; allocates/frees temporary section index.
  */
 int kira_reg_parse(kira_reg_t *reg, const char *input, size_t len, kira_reg_error_t *err) {
+    if (!reg || (!input && len > 0U)) {
+        reg_set_error(err, KIRA_REG_ERR_ARGS, 0, 0, "invalid arguments");
+        return KIRA_REG_ERR_ARGS;
+    }
     reg_sec_idx_t sec_idx;
     if (!reg_sec_idx_init(&sec_idx, 64U)) {
         /* Fallback cleanly without index if tiny allocation fails */
@@ -3064,6 +3070,10 @@ typedef struct {
  *   effects:    mutates at most one slot in visited[].
  */
 static int kira_nt_idx_visited_insert(uint32_t *visited, uint32_t cap, uint32_t cell_off) {
+    if (!visited || cap == 0u || (cap & (cap - 1u)) != 0u ||
+        cell_off == KIRA_NT_IDX_VISITED_EMPTY) {
+        return -1;
+    }
     uint32_t mask = cap - 1u;
     uint32_t idx = ((cell_off >> 2u) * 2654435761u) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
@@ -3078,6 +3088,47 @@ static int kira_nt_idx_visited_insert(uint32_t *visited, uint32_t cap, uint32_t 
         idx = (idx + 1u) & mask;
     }
     return -1;
+}
+
+/*
+ * Contract: reg_nt_offset_in_bounds
+ *   requires:   any uint32_t off and bins_size.
+ *   ensures:    returns true iff off is non-sentinel, >= KIRA_NT_HBIN_HDR_BYTES,
+ *               4-byte aligned, strictly less than bins_size, and leaves >= 8 bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline bool reg_nt_offset_in_bounds(uint32_t off, uint32_t bins_size) {
+    return off != KIRA_NT_IDX_VISITED_EMPTY &&
+           off >= KIRA_NT_HBIN_HDR_BYTES &&
+           off < bins_size &&
+           (off & 3u) == 0u &&
+           (bins_size - off) >= 8u;
+}
+
+/*
+ * Contract: reg_nt_validate_key_cell
+ *   requires:   bins_base != NULL pointing to at least bins_size readable bytes.
+ *   ensures:    verifies key_off is a valid in-bounds allocated NT cell header
+ *               (size negative / high bit set, abs_sz >= 8, abs_sz <= bins_size - key_off).
+ *               Returns KIRA_REG_OK, KIRA_REG_ERR_OVERFLOW, or KIRA_REG_ERR_IO.
+ *   terminates: O(1).
+ *   effects:    none (pure read-only check).
+ */
+static inline int reg_nt_validate_key_cell(const uint8_t *bins_base, uint32_t bins_size,
+                                           uint32_t key_off) {
+    if (!reg_nt_offset_in_bounds(key_off, bins_size)) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t kraw = reg_read_le32(bins_base + (size_t)key_off);
+    if ((kraw & 0x80000000u) == 0u) {
+        return KIRA_REG_ERR_IO;
+    }
+    uint32_t kabs = 0u - kraw;
+    if (kabs < 8u || kabs > bins_size - key_off) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    return KIRA_REG_OK;
 }
 
 /*
@@ -3139,13 +3190,11 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
         uint32_t cur_off = stack[sp].cell_off;
         uint32_t cur_depth = stack[sp].depth;
 
-        if (cur_off == 0xFFFFFFFFu || cur_off < KIRA_NT_HBIN_HDR_BYTES ||
-            cur_off >= bins_size ||
-            (cur_off & 3u) != 0u || bins_size - cur_off < 8u) {
+        if (!reg_nt_offset_in_bounds(cur_off, bins_size)) {
             return KIRA_REG_ERR_OVERFLOW;
         }
 
-        uint32_t raw_cell_sz = reg_read_le32(bins_base + cur_off);
+        uint32_t raw_cell_sz = reg_read_le32(bins_base + (size_t)cur_off);
         if ((raw_cell_sz & 0x80000000u) == 0u) {
             return KIRA_REG_ERR_IO; /* cell must be allocated */
         }
@@ -3154,7 +3203,7 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
             return KIRA_REG_ERR_OVERFLOW;
         }
 
-        const uint8_t *payload = bins_base + cur_off + 4u;
+        const uint8_t *payload = bins_base + (size_t)cur_off + 4u;
         uint32_t payload_len = abs_sz - 4u;
         uint16_t sig = reg_read_le16(payload + 0u);
         uint16_t count = reg_read_le16(payload + 2u);
@@ -3174,11 +3223,12 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
                 return KIRA_REG_ERR_OVERFLOW;
             }
             for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
-                uint32_t child_off = reg_read_le32(payload + 4u + (i * 4u));
-                if (child_off == 0xFFFFFFFFu || child_off < KIRA_NT_HBIN_HDR_BYTES ||
-                    child_off >= bins_size ||
-                    (child_off & 3u) != 0u || bins_size - child_off < 8u) {
+                uint32_t child_off = reg_read_le32(payload + 4u + ((size_t)i * 4u));
+                if (!reg_nt_offset_in_bounds(child_off, bins_size)) {
                     return KIRA_REG_ERR_OVERFLOW;
+                }
+                if (child_off == cur_off) {
+                    return KIRA_REG_ERR_SYNTAX; /* direct self-cycle in 'ir' */
                 }
                 if (sp >= KIRA_NT_IDX_MAX_STACK) {
                     return KIRA_REG_ERR_OVERFLOW;
@@ -3192,19 +3242,10 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
                 return KIRA_REG_ERR_OVERFLOW;
             }
             for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
-                uint32_t key_off = reg_read_le32(payload + 4u + (i * 4u));
-                if (key_off == 0xFFFFFFFFu || key_off < KIRA_NT_HBIN_HDR_BYTES ||
-                    key_off >= bins_size ||
-                    (key_off & 3u) != 0u || bins_size - key_off < 8u) {
-                    return KIRA_REG_ERR_OVERFLOW;
-                }
-                uint32_t kraw = reg_read_le32(bins_base + key_off);
-                if ((kraw & 0x80000000u) == 0u) {
-                    return KIRA_REG_ERR_IO;
-                }
-                uint32_t kabs = 0u - kraw;
-                if (kabs < 8u || kabs > bins_size - key_off) {
-                    return KIRA_REG_ERR_OVERFLOW;
+                uint32_t key_off = reg_read_le32(payload + 4u + ((size_t)i * 4u));
+                int krc = reg_nt_validate_key_cell(bins_base, bins_size, key_off);
+                if (krc != KIRA_REG_OK) {
+                    return krc;
                 }
             }
         } else if (sig == KIRA_NT_IDX_SIG_FL || sig == KIRA_NT_IDX_SIG_HL) {
@@ -3212,19 +3253,10 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
                 return KIRA_REG_ERR_OVERFLOW;
             }
             for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
-                uint32_t key_off = reg_read_le32(payload + 4u + (i * 8u));
-                if (key_off == 0xFFFFFFFFu || key_off < KIRA_NT_HBIN_HDR_BYTES ||
-                    key_off >= bins_size ||
-                    (key_off & 3u) != 0u || bins_size - key_off < 8u) {
-                    return KIRA_REG_ERR_OVERFLOW;
-                }
-                uint32_t kraw = reg_read_le32(bins_base + key_off);
-                if ((kraw & 0x80000000u) == 0u) {
-                    return KIRA_REG_ERR_IO;
-                }
-                uint32_t kabs = 0u - kraw;
-                if (kabs < 8u || kabs > bins_size - key_off) {
-                    return KIRA_REG_ERR_OVERFLOW;
+                uint32_t key_off = reg_read_le32(payload + 4u + ((size_t)i * 8u));
+                int krc = reg_nt_validate_key_cell(bins_base, bins_size, key_off);
+                if (krc != KIRA_REG_OK) {
+                    return krc;
                 }
             }
         } else {
@@ -4904,6 +4936,62 @@ int kira_hive_v2_selftest(void) {
         free(nt_buf);
         return -34;
     }
+    /* Truncated hive buffer and bins_size overflow must fail closed */
+    if (kira_nt_hive_validate_index(nt_buf, 4095u, 0x20u, 4u) != KIRA_REG_ERR_SYNTAX ||
+        kira_nt_hive_validate_index(nt_buf, 4096u, 0x20u, 4u) != KIRA_REG_ERR_OVERFLOW) {
+        free(nt_buf);
+        return -35;
+    }
+    /* Direct self-cycle in 'ir' must return KIRA_REG_ERR_SYNTAX */
+    if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 8u) != KIRA_REG_ERR_SYNTAX) {
+        free(nt_buf);
+        return -36;
+    }
+    /* Duplicate child 'ir' offset (at +0xC0) referenced twice must be rejected */
+    memcpy(bins + 0xC0u, neg32, 4u);
+    bins[0xC4u] = 'r'; bins[0xC5u] = 'i';
+    bins[0xC6u] = 0u;  bins[0xC7u] = 0u;
+    bins[0x26u] = 2u;  bins[0x27u] = 0u;
+    bins[0x28u] = 0xC0u;
+    bins[0x2Cu] = 0xC0u;
+    if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 4u) != KIRA_REG_ERR_SYNTAX) {
+        free(nt_buf);
+        return -37;
+    }
+    /* Leaf 'hl' count exceeding cell payload must fail with KIRA_REG_ERR_OVERFLOW */
+    bins[0x46u] = 0xFFu; bins[0x47u] = 0x00u;
+    if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x40u, 0u) != KIRA_REG_ERR_OVERFLOW) {
+        free(nt_buf);
+        return -38;
+    }
+    bins[0x46u] = 1u; bins[0x47u] = 0u;
+    /* Unallocated key cell target inside 'il' leaf must fail with KIRA_REG_ERR_IO */
+    bins[0xA3u] = 0x00u; /* clear high allocation bit */
+    if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x80u, 0u) != KIRA_REG_ERR_IO) {
+        free(nt_buf);
+        return -39;
+    }
+    bins[0xA3u] = 0xFFu;
+    /* kira_reg_parse invalid-args guard and duplicate section/value override */
+    const char dup_reg[] =
+        "Windows Registry Editor Version 5.00\n"
+        "[HKEY_LOCAL_MACHINE\\Software\\Test]\n"
+        "\"K\"=\"first\"\n"
+        "[HKEY_LOCAL_MACHINE\\Software\\Test]\n"
+        "\"K\"=\"second\"\n";
+    kira_reg_t dup_doc;
+    kira_reg_init(&dup_doc);
+    if (kira_reg_parse(NULL, dup_reg, sizeof(dup_reg) - 1u, NULL) != KIRA_REG_ERR_ARGS ||
+        kira_reg_parse(&dup_doc, dup_reg, sizeof(dup_reg) - 1u, NULL) != KIRA_REG_OK ||
+        dup_doc.section_count != 1u ||
+        dup_doc.sections[0].value_count != 1u ||
+        !dup_doc.sections[0].values[0].str_val ||
+        strcmp(dup_doc.sections[0].values[0].str_val, "second") != 0) {
+        kira_reg_free(&dup_doc);
+        free(nt_buf);
+        return -40;
+    }
+    kira_reg_free(&dup_doc);
 
     /* Validate lh-style 32-bit FNV/37-hash leaf check */
     const char lh_key[] = "ControlSet001";

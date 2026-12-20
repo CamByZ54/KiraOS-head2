@@ -959,13 +959,21 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
 
 /*
  * Contract: kira_acf_skip_object
- *   requires:   lex != NULL; depth <= KIRA_STEAM_MAX_DEPTH + 1.
- *   ensures:    consumes balanced nested KeyValues block or fails closed with
- *               KIRA_STEAM_ERR_SYNTAX on depth overflow or malformed syntax.
- *   terminates: bounded by remaining tokens and KIRA_STEAM_MAX_DEPTH.
+ *   requires:   lex != NULL && lex->p != NULL && lex->end != NULL &&
+ *               lex->p <= lex->end; depth >= 1.
+ *   ensures:    consumes a balanced nested KeyValues block starting after '{'
+ *               up to KIRA_STEAM_MAX_DEPTH nesting levels; fails closed with
+ *               KIRA_STEAM_ERR_ARGS on invalid lexer bounds, or
+ *               KIRA_STEAM_ERR_SYNTAX on depth overflow (depth > KIRA_STEAM_MAX_DEPTH),
+ *               truncated/error tokens, or premature EOF.
+ *   terminates: bounded by remaining bytes (lex->end - lex->p) and
+ *               KIRA_STEAM_MAX_DEPTH (no uint wrap since depth <= 32).
  *   effects:    advances lex->p only.
  */
 static int kira_acf_skip_object(kira_acf_lexer_t *lex, unsigned int depth) {
+    if (lex == NULL || lex->p == NULL || lex->end == NULL || lex->p > lex->end) {
+        return KIRA_STEAM_ERR_ARGS;
+    }
     if (depth > KIRA_STEAM_MAX_DEPTH) {
         return KIRA_STEAM_ERR_SYNTAX;
     }
@@ -1297,11 +1305,18 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
 /*
  * Contract: kira_steam_parse_acf_n
  *   requires:   acf_text != NULL and out != NULL.
- *   ensures:    parses AppState fields fail-closed within acf_text[0..acf_len)
- *               with bounded token buffers, depth <= KIRA_STEAM_MAX_DEPTH,
+ *   ensures:    zero-initializes *out; parses AppState fields fail-closed within
+ *               acf_text[0..acf_len) with 0 < acf_len <= KIRA_STEAM_MAX_ACF_BYTES,
+ *               bounded token buffers, depth <= KIRA_STEAM_MAX_DEPTH,
  *               embedded NUL rejection, strict trailing-EOF check,
- *               control-byte-free name, and safe relative installdir.
- *   terminates: bounded by acf_len.
+ *               duplicate canonical key rejection (ASCII case-insensitive),
+ *               strict canonical unsigned decimal integer validation for
+ *               appid ([1, UINT32_MAX]), StateFlags ([0, UINT32_MAX]),
+ *               SizeOnDisk ([0, UINT64_MAX]), and LastPlayed ([0, UINT64_MAX])
+ *               (no signs, whitespace, leading zeros on multi-digit values, or
+ *               overflow), control-byte-free name, and safe relative installdir.
+ *               On any error, *out is zeroed before returning.
+ *   terminates: bounded by acf_len and KIRA_STEAM_MAX_DEPTH.
  *   effects:    writes *out only.
  */
 int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game_t *out) {
@@ -1350,6 +1365,12 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
         return KIRA_STEAM_ERR_SYNTAX;
     }
 
+    bool seen_appid = false;
+    bool seen_name = false;
+    bool seen_installdir = false;
+    bool seen_state_flags = false;
+    bool seen_size_on_disk = false;
+    bool seen_last_played = false;
     bool has_appid = false;
     bool has_name = false;
     bool has_installdir = false;
@@ -1390,6 +1411,11 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
         }
 
         if (kira_steam_ascii_strcasecmp(key, "appid") == 0) {
+            if (seen_appid) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_appid = true;
             uint32_t appid = 0U;
             int rc = kira_steam_compat_validate_appid_str(val, &appid);
             if (rc != KIRA_STEAM_OK) {
@@ -1399,6 +1425,11 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             out->appid = appid;
             has_appid = true;
         } else if (kira_steam_ascii_strcasecmp(key, "name") == 0) {
+            if (seen_name) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_name = true;
             if (strlen(val) >= sizeof(out->name)) {
                 err_rc = KIRA_STEAM_ERR_BUFSIZE;
                 goto fail;
@@ -1410,6 +1441,11 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             kira_steam_copy_str(out->name, sizeof(out->name), val);
             has_name = (out->name[0] != '\0');
         } else if (kira_steam_ascii_strcasecmp(key, "installdir") == 0) {
+            if (seen_installdir) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_installdir = true;
             if (strlen(val) >= sizeof(out->installdir)) {
                 err_rc = KIRA_STEAM_ERR_BUFSIZE;
                 goto fail;
@@ -1421,6 +1457,15 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             kira_steam_copy_str(out->installdir, sizeof(out->installdir), val);
             has_installdir = (out->installdir[0] != '\0');
         } else if (kira_steam_ascii_strcasecmp(key, "StateFlags") == 0) {
+            if (seen_state_flags) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_state_flags = true;
+            if (val[0] == '\0' || (val[0] == '0' && val[1] != '\0')) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
             uint32_t flags = 0U;
             int rc = kira_steam_parse_u32(val, &flags);
             if (rc != KIRA_STEAM_OK) {
@@ -1431,6 +1476,15 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             out->is_fully_installed =
                 ((flags & KIRA_STEAM_COMPAT_STATE_FULLY_INSTALLED) != 0U);
         } else if (kira_steam_ascii_strcasecmp(key, "SizeOnDisk") == 0) {
+            if (seen_size_on_disk) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_size_on_disk = true;
+            if (val[0] == '\0' || (val[0] == '0' && val[1] != '\0')) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
             uint64_t sz = 0U;
             int rc = kira_steam_parse_u64(val, &sz);
             if (rc != KIRA_STEAM_OK) {
@@ -1439,6 +1493,15 @@ int kira_steam_parse_acf_n(const char *acf_text, size_t acf_len, kira_steam_game
             }
             out->size_on_disk = sz;
         } else if (kira_steam_ascii_strcasecmp(key, "LastPlayed") == 0) {
+            if (seen_last_played) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
+            seen_last_played = true;
+            if (val[0] == '\0' || (val[0] == '0' && val[1] != '\0')) {
+                err_rc = KIRA_STEAM_ERR_FORMAT;
+                goto fail;
+            }
             uint64_t lp = 0U;
             int rc = kira_steam_parse_u64(val, &lp);
             if (rc != KIRA_STEAM_OK) {
@@ -2303,6 +2366,41 @@ int kira_steam_compat_selftest(void) {
         if (kira_steam_parse_acf_n(nul_acf, sizeof(nul_acf) - 1U, &g) != KIRA_STEAM_ERR_SYNTAX) {
             return KIRA_STEAM_ERR_FORMAT;
         }
+        /* Depth overflow beyond KIRA_STEAM_MAX_DEPTH must fail closed */
+        char deep_acf[256];
+        size_t pos = 0U;
+        const char head[] = "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" ";
+        memcpy(deep_acf + pos, head, sizeof(head) - 1U);
+        pos += sizeof(head) - 1U;
+        for (unsigned int d = 0U; d < KIRA_STEAM_MAX_DEPTH; d++) {
+            const char open[] = "\"s\"{";
+            memcpy(deep_acf + pos, open, sizeof(open) - 1U);
+            pos += sizeof(open) - 1U;
+        }
+        for (unsigned int d = 0U; d < KIRA_STEAM_MAX_DEPTH; d++) {
+            deep_acf[pos++] = '}';
+        }
+        deep_acf[pos++] = '}';
+        if (kira_steam_parse_acf_n(deep_acf, pos, &g) != KIRA_STEAM_ERR_SYNTAX ||
+            g.appid != 0U) {
+            return KIRA_STEAM_ERR_SYNTAX;
+        }
+        /* Duplicate canonical keys and malformed/overflow integers must fail closed */
+        static const char *const bad_acfs[] = {
+            "\"AppState\" { \"appid\" \"620\" \"AppID\" \"621\" \"name\" \"P\" \"installdir\" \"P\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"4\" \"stateflags\" \"4\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"SizeOnDisk\" \"10\" \"SizeOnDisk\" \"20\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"4294967296\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"04\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"SizeOnDisk\" \"18446744073709551616\" }",
+            "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"SizeOnDisk\" \"0123\" }",
+        };
+        for (size_t i = 0U; i < sizeof(bad_acfs) / sizeof(bad_acfs[0]); i++) {
+            if (kira_steam_parse_acf_n(bad_acfs[i], strlen(bad_acfs[i]), &g) != KIRA_STEAM_ERR_FORMAT ||
+                g.appid != 0U || g.state_flags != 0U || g.size_on_disk != 0ULL) {
+                return KIRA_STEAM_ERR_FORMAT;
+            }
+        }
     }
 
     /* Verify arena-backed kira_vdf_library_list_t allocation */
@@ -2562,7 +2660,10 @@ int kira_steam_compat_selftest(void) {
             kira_nt_resolve_beneath("games/LPT1.bin", 4U, 0U,
                                     norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
             kira_nt_resolve_beneath("games/ok", 2U, 3U,
-                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE) {
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            kira_nt_resolve_beneath("\\??\\a\\..\\..\\escape", 4U, 0U,
+                                    norm, sizeof(norm), &h1) != KIRA_STEAM_ERR_UNSAFE ||
+            norm[0] != '\0' || h1 != 0ULL) {
             result = KIRA_STEAM_ERR_UNSAFE;
             goto cleanup;
         }

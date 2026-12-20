@@ -256,7 +256,7 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
                 return KIRA_SPV_OK;
             }
             if (dst) {
-                if (out_len + 1u >= dst_cap) {
+                if (out_len >= dst_cap - 1u) {
                     dst[0] = '\0';
                     return KIRA_SPV_ERR_OVERFLOW;
                 }
@@ -282,6 +282,9 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
 static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t *r,
                                                         bool byte_swapped,
                                                         kira_spv_module_t *out) {
+    if (!r || !out) {
+        return KIRA_SPV_ERR_INVALID_ARG;
+    }
     uint32_t magic = kira_spv_fetch_word(r, 0u);
     if (magic != KIRA_SPV_MAGIC) {
         return KIRA_SPV_ERR_BAD_MAGIC;
@@ -324,8 +327,10 @@ static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t 
 
 /*
  * Contract: kira_spv_process_inst
- *   requires:   r != NULL && cfg != NULL && out != NULL; wc >= 1 and pos + wc <= stream_words.
- *   ensures:    validates IDs against out->header.bound, records capabilities/entry points/decorations,
+ *   requires:   r != NULL && cfg != NULL && out != NULL; wc >= 1 and wc <= stream_words - pos.
+ *   ensures:    rejects wc == 0 (KIRA_SPV_ERR_BAD_WORD_COUNT), pos + wc overflow or
+ *               instruction_count overflow (KIRA_SPV_ERR_OVERFLOW); validates IDs strictly
+ *               in [1, out->header.bound), records capabilities/entry points/decorations,
  *               enforces CFG function/block/terminator nesting & operand bounds,
  *               rejects duplicate OpMemoryModel, invalid execution models, empty entry names,
  *               self-typed spec constants, and malformed OpDecorate operand counts;
@@ -342,6 +347,18 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                                                kira_spv_visitor_fn visitor,
                                                void *user_data,
                                                kira_spv_module_t *out) {
+    if (!r || !cfg || !out) {
+        return KIRA_SPV_ERR_INVALID_ARG;
+    }
+    if (wc == 0u) {
+        return KIRA_SPV_ERR_BAD_WORD_COUNT;
+    }
+    if ((size_t)wc > (SIZE_MAX - pos)) {
+        return KIRA_SPV_ERR_OVERFLOW;
+    }
+    if (out->instruction_count == SIZE_MAX) {
+        return KIRA_SPV_ERR_OVERFLOW;
+    }
     const uint32_t bound = out->header.bound;
     const size_t inst_end = pos + (size_t)wc;
 
@@ -1287,7 +1304,9 @@ static void spv_sha256_init(spv_sha256_ctx_t *ctx) {
 /*
  * Contract: spv_sha256_update
  *   requires:   ctx != NULL; if len > 0, data != NULL.
- *   ensures:    absorbs data[0..len-1] into SHA-256 state.
+ *   ensures:    absorbs data[0..len-1] into SHA-256 state; no-op if ctx == NULL,
+ *               data == NULL, len == 0, ctx->buffer_len >= 64, or total byte
+ *               count would exceed (UINT64_MAX >> 3).
  *   terminates: always, in O(len) steps.
  *   effects:    mutates *ctx.
  */
@@ -1312,7 +1331,7 @@ static void spv_sha256_update(spv_sha256_ctx_t *ctx, const uint8_t *data, size_t
             ctx->buffer_len = 0u;
         }
     }
-    while (off + 64u <= len) {
+    while (len - off >= 64u) {
         spv_sha256_transform(ctx->state, data + off);
         off += 64u;
     }
@@ -1383,17 +1402,23 @@ static inline void spv_sha256_u64(spv_sha256_ctx_t *ctx, uint64_t v) {
 /*
  * Contract: kira_spv_compute_proof
  *   requires:   mod != NULL && out_proof != NULL.
- *   ensures:    validates mod header invariants and emits deterministic,
- *               replayable FIPS 180-4 SHA-256 proof metadata in *out_proof
- *               over all canonical parsed module fields; returns KIRA_SPV_OK
- *               on success or KIRA_SPV_ERR_INVALID_ARG on invalid input.
- *   terminates: bounded by capability_count + entry_point_count + decoration_count.
- *   effects:    writes *out_proof only (pure read of *mod).
+ *   ensures:    validates mod header invariants (magic == KIRA_SPV_MAGIC,
+ *               version_major != 0, (version_raw & 0xFF0000FFu) == 0,
+ *               bound != 0, schema == 0) and emits deterministic, replayable
+ *               FIPS 180-4 SHA-256 proof metadata in *out_proof over canonical
+ *               parsed module fields with array counts clamped to compile-time
+ *               caps; returns KIRA_SPV_OK or KIRA_SPV_ERR_INVALID_ARG.
+ *   terminates: bounded by KIRA_SPV_MAX_CAPABILITIES +
+ *               KIRA_SPV_MAX_ENTRY_POINTS * KIRA_SPV_MAX_INTERFACES +
+ *               KIRA_SPV_MAX_DECORATIONS.
+ *   effects:    writes *out_proof only (pure read of *mod; zero heap allocation).
  */
 static kira_spv_status_t kira_spv_compute_proof(const kira_spv_module_t *mod,
                                                 kira_spv_proof_t *out_proof) {
     if (mod == NULL || out_proof == NULL ||
         mod->header.magic != KIRA_SPV_MAGIC ||
+        mod->header.version_major == 0u ||
+        (mod->header.version_raw & 0xFF0000FFu) != 0u ||
         mod->header.bound == 0u ||
         mod->header.schema != 0u) {
         return KIRA_SPV_ERR_INVALID_ARG;
@@ -1638,6 +1663,8 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             break;
         }
 
+        _Static_assert(0xFFFFu <= (SIZE_MAX / 4u),
+                       "SPIR-V max instruction word count * 4 must fit in size_t");
         size_t inst_bytes = (size_t)wc * 4u;
         if (buf_len - buf_pos < inst_bytes) {
             if (eof) {
@@ -2524,6 +2551,80 @@ int kira_shader_spirv_layer3_selftest(void) {
     if (kira_spv_parse_words(zero_wc, 6u, mod) != KIRA_SPV_ERR_BAD_WORD_COUNT) {
         free(mod);
         return -31;
+    }
+
+    /* 8. Deterministic malformed-SPIR-V regression vectors:
+     *    zero opcode word count (non-NOP, byte stream), max-uint16 truncated
+     *    instruction length, header magic/bound/schema/version mismatch, and
+     *    exact-bound ID off-by-one */
+    uint32_t zero_wc_op[6] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
+        kira_spv_make_inst_word(0u, KIRA_SPV_OP_CAPABILITY)
+    };
+    if (kira_spv_parse_words(zero_wc_op, 6u, mod) != KIRA_SPV_ERR_BAD_WORD_COUNT ||
+        kira_spv_parse_bytes((const uint8_t *)zero_wc_op, sizeof(zero_wc_op), mod) != KIRA_SPV_ERR_BAD_WORD_COUNT) {
+        free(mod);
+        return -32;
+    }
+
+    uint32_t max_wc_trunc[6] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
+        kira_spv_make_inst_word(0xFFFFu, KIRA_SPV_OP_DECORATE)
+    };
+    if (kira_spv_parse_words(max_wc_trunc, 6u, mod) != KIRA_SPV_ERR_TRUNCATED ||
+        kira_spv_parse_bytes((const uint8_t *)max_wc_trunc, sizeof(max_wc_trunc), mod) != KIRA_SPV_ERR_TRUNCATED) {
+        free(mod);
+        return -33;
+    }
+
+    uint32_t bad_magic[5] = {
+        0xDEADBEEFu, 0x00010500u, 0u, 4u, 0u
+    };
+    if (kira_spv_parse_words(bad_magic, 5u, mod) != KIRA_SPV_ERR_BAD_MAGIC ||
+        kira_spv_parse_bytes((const uint8_t *)bad_magic, sizeof(bad_magic), mod) != KIRA_SPV_ERR_BAD_MAGIC) {
+        free(mod);
+        return -34;
+    }
+
+    uint32_t zero_bound[5] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 0u, 0u
+    };
+    if (kira_spv_parse_words(zero_bound, 5u, mod) != KIRA_SPV_ERR_BAD_ID ||
+        kira_spv_parse_bytes((const uint8_t *)zero_bound, sizeof(zero_bound), mod) != KIRA_SPV_ERR_BAD_ID ||
+        kira_spv_compute_proof(mod, &proof_a) != KIRA_SPV_ERR_INVALID_ARG) {
+        free(mod);
+        return -35;
+    }
+
+    uint32_t bad_schema[5] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 1u
+    };
+    uint32_t bad_version[5] = {
+        KIRA_SPV_MAGIC, 0x00000500u, 0u, 4u, 0u
+    };
+    if (kira_spv_parse_words(bad_schema, 5u, mod) != KIRA_SPV_ERR_BAD_SCHEMA ||
+        kira_spv_parse_words(bad_version, 5u, mod) != KIRA_SPV_ERR_BAD_VERSION) {
+        free(mod);
+        return -36;
+    }
+
+    uint32_t id_eq_bound[9] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u, 0u,
+        kira_spv_make_inst_word(4u, KIRA_SPV_OP_DECORATE), 4u, KIRA_SPV_DEC_LOCATION, 0u
+    };
+    if (kira_spv_parse_words(id_eq_bound, 9u, mod) != KIRA_SPV_ERR_BAD_ID) {
+        free(mod);
+        return -37;
+    }
+
+    if (kira_spv_parse_words(big_bound, 5u, mod) != KIRA_SPV_OK) {
+        free(mod);
+        return -38;
+    }
+    mod->header.version_major = 0u;
+    if (kira_spv_compute_proof(mod, &proof_a) != KIRA_SPV_ERR_INVALID_ARG) {
+        free(mod);
+        return -38;
     }
 
     free(mod);

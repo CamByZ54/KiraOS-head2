@@ -1426,8 +1426,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
  * Contract: kira_vkpipe_slab_deserialize
  *   requires:   store != NULL && in_buf != NULL.
  *   ensures:    verifies header, GPU match (if requested), domain-separated keyed
- *               256-bit HMAC-SHA256 (constant-time), per-blob SHA-256, and
- *               duplicate keys before loading into slab store.
+ *               256-bit HMAC-SHA256 (constant-time), overflow-safe entry_count
+ *               and record bounds, valid stage_mask, non-zero blob_size,
+ *               per-blob SHA-256, and duplicate keys before loading into slab store.
  *   terminates: always, in O(in_len) steps.
  *   effects:    populates store and writes *out_loaded (if non-NULL).
  */
@@ -1497,7 +1498,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
         return KIRA_VKPIPE_ERR_CHECKSUM;
     }
 
-    if ((uint64_t)entry_count > (uint64_t)records_len / KIRA_VKPIPE_V2_RECORD_HDR_SIZE) {
+    if ((uint64_t)entry_count > (uint64_t)records_len / (KIRA_VKPIPE_V2_RECORD_HDR_SIZE + 1u)) {
         return KIRA_VKPIPE_ERR_TRUNCATED;
     }
 
@@ -2194,8 +2195,10 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
  * Contract: kira_vkpipe_deserialize
  *   requires:   cache != NULL && in_buf != NULL.
  *   ensures:    verifies header, GPU match (if requested), full 256-bit
- *               domain-separated keyed HMAC-SHA256 (constant-time), per-blob
- *               digest, and duplicate keys before loading into cache.
+ *               domain-separated keyed HMAC-SHA256 (constant-time),
+ *               overflow-safe entry_count and record bounds, valid stage_mask,
+ *               non-zero blob_size, per-blob digest, and duplicate keys before
+ *               loading into cache.
  *   terminates: always, in O(in_len) steps.
  *   effects:    populates cache and writes *out_loaded (if non-NULL).
  */
@@ -2266,7 +2269,7 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
         return KIRA_VKPIPE_ERR_CHECKSUM;
     }
 
-    if ((uint64_t)entry_count > (uint64_t)records_len / KIRA_VKPIPE_RECORD_HDR_SIZE) {
+    if ((uint64_t)entry_count > (uint64_t)records_len / (KIRA_VKPIPE_RECORD_HDR_SIZE + 1u)) {
         return KIRA_VKPIPE_ERR_TRUNCATED;
     }
 
@@ -2434,7 +2437,8 @@ int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache) {
 /*
  * Contract: kira_vkpipe_hash_state
  *   requires:   desc != NULL && out_state_hash != NULL.
- *   ensures:    validates desc->stage_mask and desc->sample_count, computes
+ *   ensures:    validates desc->stage_mask, desc->reserved == 0, and
+ *               desc->sample_count (0 or power of two <= 64), computes
  *               domain-separated SHA-256-derived 64-bit state hash, and writes
  *               *out_state_hash (zeroing *out_state_hash on error).
  *   terminates: always (constant-time).
@@ -2856,7 +2860,8 @@ typedef struct kira_vkpipe_stream_rec {
  * Contract: kira_vkpipe_stream_check_i8
  *   requires:   records != NULL when count > 0; out_tag != NULL optional.
  *   ensures:    verifies every record satisfies offset <= payload_bytes,
- *               len <= payload_bytes - offset, len > 0, valid stage_mask,
+ *               len <= payload_bytes - offset, len <= payload_bytes - covered
+ *               (overflow-free cumulative bound), len > 0, valid stage_mask,
  *               reserved == 0, and strictly monotonic entry_id (no 4 MiB cap);
  *               computes endian-safe FNV-1a-64 stream tag over little-endian
  *               encoded metadata fields and returns 0-float INT8 guard score
@@ -2927,8 +2932,10 @@ static int8_t kira_vkpipe_stream_check_i8(
  * Contract: kira_vkpipe_selftest_layer3
  *   requires:   none.
  *   ensures:    exercises 2 MiB HugePage slab init/put/get/serialize/deserialize,
- *               runtime state hashing, slab merge/remove, and 256-bit HMAC tamper
- *               rejection, returning KIRA_VKPIPE_OK on pass.
+ *               runtime state hashing, slab merge/remove, 256-bit HMAC tamper
+ *               rejection, and deterministic malformed-descriptor replay vectors
+ *               (truncated/overflowing counts, invalid state flags/reserved/samples),
+ *               returning KIRA_VKPIPE_OK on pass.
  *   terminates: always (bounded fixed test vectors).
  *   effects:    allocates and destroys temporary HugePage slab stores.
  */
@@ -3049,6 +3056,109 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         stream_tag == 0u ||
         kira_vkpipe_stream_check_i8(bad_order, 2u, large_payload, NULL) != 127 ||
         kira_vkpipe_stream_check_i8(bad_wrap, 1u, UINT64_MAX, NULL) != 127) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Deterministic malformed-descriptor replay vectors: truncated & overflowing counts */
+    ser_buf[written - 1u] ^= 0xFFu;
+    if (kira_vkpipe_slab_deserialize(&dst, ser_buf, KIRA_VKPIPE_HEADER_SIZE - 1u, true, &loaded) !=
+            KIRA_VKPIPE_ERR_TRUNCATED ||
+        kira_vkpipe_slab_deserialize(&dst, ser_buf, KIRA_VKPIPE_HEADER_SIZE + 4u, true, &loaded) !=
+            KIRA_VKPIPE_ERR_TRUNCATED) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    const size_t records_off = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE;
+    const size_t records_len = written - records_off;
+    const uint32_t bad_counts[2] = {
+        0xFFFFFFFFu,
+        (uint32_t)(records_len / (KIRA_VKPIPE_V2_RECORD_HDR_SIZE + 1u)) + 1u
+    };
+    uint8_t *phdr = ser_buf + KIRA_VKPIPE_HEADER_SIZE;
+    for (size_t i = 0u; i < 2u; ++i) {
+        uint32_t count_val = (bad_counts[i] == 0u) ? 0xFFFFFFFFu : bad_counts[i];
+        kira_vkpipe_write_le32(phdr + 8u, count_val);
+        if (!kira_vkpipe_auth_tag_hmac256(
+                KIRA_VKPIPE_BLOB_FORMAT_VER_V2,
+                NULL,
+                0u,
+                ser_buf,
+                phdr,
+                ser_buf + records_off,
+                records_len,
+                phdr + 16u)) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CHECKSUM;
+        }
+        if (kira_vkpipe_slab_deserialize(&dst, ser_buf, written, true, &loaded) !=
+            KIRA_VKPIPE_ERR_TRUNCATED) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+
+    /* Deterministic malformed-descriptor replay vectors: invalid state flags & fields */
+    const uint32_t bad_stages[4] = {
+        0u,
+        0x80000000u,
+        KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_MESH,
+        KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_COMPUTE
+    };
+    for (size_t i = 0u; i < 4u; ++i) {
+        kira_vkpipe_state_desc_t bad_state = state_desc;
+        uint64_t bad_hash = 0xDEADBEEFULL;
+        bad_state.stage_mask = bad_stages[i];
+        if (kira_vkpipe_hash_state(&bad_state, &bad_hash) != KIRA_VKPIPE_ERR_INVALID_ARG ||
+            bad_hash != 0u) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+    const uint32_t bad_samples[2] = { 3u, 128u };
+    for (size_t i = 0u; i < 2u; ++i) {
+        kira_vkpipe_state_desc_t bad_state = state_desc;
+        uint64_t bad_hash = 0xDEADBEEFULL;
+        bad_state.sample_count = bad_samples[i];
+        if (kira_vkpipe_hash_state(&bad_state, &bad_hash) != KIRA_VKPIPE_ERR_INVALID_ARG ||
+            bad_hash != 0u) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+    {
+        kira_vkpipe_state_desc_t bad_res = state_desc;
+        uint64_t bad_hash = 0xDEADBEEFULL;
+        bad_res.reserved = 1u;
+        if (kira_vkpipe_hash_state(&bad_res, &bad_hash) != KIRA_VKPIPE_ERR_INVALID_ARG ||
+            bad_hash != 0u) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+
+    const kira_vkpipe_stream_rec_t bad_stream_flags[3] = {
+        { 1u, 0u, 0u, KIRA_VKPIPE_STAGE_VERTEX, 0u },
+        { 2u, 0u, 16u, KIRA_VKPIPE_STAGE_VERTEX, 1u },
+        { 3u, 0u, 16u, 0x80000000u, 0u }
+    };
+    const kira_vkpipe_stream_rec_t bad_cum_overflow[2] = {
+        { 1u, 0u, 64u, KIRA_VKPIPE_STAGE_VERTEX, 0u },
+        { 2u, 0u, 64u, KIRA_VKPIPE_STAGE_COMPUTE, 0u }
+    };
+    if (kira_vkpipe_stream_check_i8(NULL, 1u, 64u, NULL) != 127 ||
+        kira_vkpipe_stream_check_i8(&bad_stream_flags[0], 1u, 64u, NULL) != 127 ||
+        kira_vkpipe_stream_check_i8(&bad_stream_flags[1], 1u, 64u, NULL) != 127 ||
+        kira_vkpipe_stream_check_i8(&bad_stream_flags[2], 1u, 64u, NULL) != 127 ||
+        kira_vkpipe_stream_check_i8(bad_cum_overflow, 2u, 96u, NULL) != 127) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;

@@ -407,12 +407,48 @@ static void waiter_ring_unlock(kira_vksync_sem_t *sem, kira_vksync_waiter_t *hea
 }
 
 /*
+ * Contract: vksync_deadline_expired
+ *   requires:   none.
+ *   ensures:    returns true iff deadline_ns is bounded (0 < deadline_ns) and
+ *               now_ns >= deadline_ns via overflow-free unsigned comparison
+ *               (handles deadline_ns == UINT64_MAX and now_ns == UINT64_MAX).
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline bool vksync_deadline_expired(uint64_t deadline_ns, uint64_t now_ns) {
+    return (deadline_ns != 0u) && (now_ns >= deadline_ns);
+}
+
+/*
+ * Contract: vksync_waiter_link_valid
+ *   requires:   none (fail-closed on NULL pointers).
+ *   ensures:    returns true iff w belongs to sem, has non-NULL next/prev pointers,
+ *               has consistent self-link state, and satisfies prev->next == w && next->prev == w.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline bool vksync_waiter_link_valid(const kira_vksync_sem_t *sem,
+                                            const kira_vksync_waiter_t *w) {
+    if (sem == NULL || w == NULL) {
+        return false;
+    }
+    if (w->sem_id != sem->id || w->next == NULL || w->prev == NULL) {
+        return false;
+    }
+    if ((w->next == w) != (w->prev == w)) {
+        return false;
+    }
+    return (w->prev->next == w) && (w->next->prev == w);
+}
+
+/*
  * Contract: waiter_ring_push
  *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL.
  *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock
- *               and returns true, or returns false if lock acquisition times out.
+ *               and returns true, or returns false fail-closed on lock timeout or
+ *               corrupted existing ring head.
  *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
- *   effects:    mutates sem->waiter_head and w->next/prev.
+ *   effects:    mutates sem->waiter_head and w->next/prev on success.
  */
 static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
     if (sem == NULL || w == NULL || w->next != NULL || w->prev != NULL) {
@@ -427,6 +463,10 @@ static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
         w->prev = w;
         head = w;
     } else {
+        if (!vksync_waiter_link_valid(sem, head)) {
+            waiter_ring_unlock(sem, head);
+            return false;
+        }
         kira_vksync_waiter_t *tail = head->prev;
         w->next = head;
         w->prev = tail;
@@ -439,21 +479,24 @@ static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
 
 /*
  * Contract: waiter_ring_unlink_locked
- *   requires:   head_inout != NULL && sem != NULL && w != NULL.
- *   ensures:    removes w from *head_inout ring if linked and clears w->next/prev.
+ *   requires:   head_inout != NULL && sem != NULL && w != NULL (fail-closed otherwise).
+ *   ensures:    validates doubly-linked ring invariant and sem->id ownership; if valid,
+ *               removes w from *head_inout, clears w->next/prev, and returns true;
+ *               otherwise leaves links unmodified and returns false.
  *   terminates: always (constant-time).
- *   effects:    mutates *head_inout and adjacent waiter links.
+ *   effects:    mutates *head_inout and adjacent waiter links on success.
  */
-static void waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
+static bool waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
                                       const kira_vksync_sem_t *sem,
                                       kira_vksync_waiter_t *w) {
-    if (*head_inout == NULL || w->next == NULL || w->prev == NULL || w->sem_id != sem->id) {
-        return;
+    if (head_inout == NULL || *head_inout == NULL || !vksync_waiter_link_valid(sem, w)) {
+        return false;
     }
     if (w->next == w) {
-        if (*head_inout == w) {
-            *head_inout = NULL;
+        if (*head_inout != w) {
+            return false;
         }
+        *head_inout = NULL;
     } else {
         w->prev->next = w->next;
         w->next->prev = w->prev;
@@ -463,15 +506,16 @@ static void waiter_ring_unlink_locked(kira_vksync_waiter_t **head_inout,
     }
     w->next = NULL;
     w->prev = NULL;
+    return true;
 }
 
 /*
  * Contract: waiter_ring_unlink
  *   requires:   sem != NULL && w != NULL.
  *   ensures:    safely removes w from sem's waiter ring under ring lock and returns true,
- *               or returns false if ring lock acquisition times out.
+ *               or returns false fail-closed on lock timeout or corrupted/foreign waiter.
  *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
- *   effects:    mutates sem->waiter_head and adjacent waiter links.
+ *   effects:    mutates sem->waiter_head and adjacent waiter links on success.
  */
 static bool waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
     if (sem == NULL || w == NULL) {
@@ -481,17 +525,18 @@ static bool waiter_ring_unlink(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) 
     if (!waiter_ring_lock(sem, &head)) {
         return false;
     }
-    waiter_ring_unlink_locked(&head, sem, w);
+    bool ok = waiter_ring_unlink_locked(&head, sem, w);
     waiter_ring_unlock(sem, head);
-    return true;
+    return ok;
 }
 
 /*
  * Contract: waiter_ring_dispatch
  *   requires:   sem != NULL.
- *   ensures:    under ring lock, unlinks all waiters satisfied by sem->value /
- *               materialized_value or failed by poison_status, then invokes
- *               callbacks outside the lock (reentrancy-safe).
+ *   ensures:    under ring lock, validates waiter links fail-closed and unlinks all
+ *               waiters satisfied by sem->value / materialized_value or failed by
+ *               poison_status in FIFO ring order, then invokes callbacks outside the
+ *               lock (reentrancy-safe).
  *   terminates: always, bounded by 4096 ring iterations and lock attempt cap.
  *   effects:    mutates sem->waiter_head, waiter states, and invokes callbacks.
  */
@@ -522,12 +567,18 @@ static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
         while (cur != NULL && head != NULL &&
                batch_count < KIRA_VKSYNC_DISPATCH_BATCH &&
                pass_guard < 4096u) {
+            if (!vksync_waiter_link_valid(sem, cur)) {
+                break;
+            }
+            const bool was_head = (cur == head);
             kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
-            bool wrapped = (next == head);
+            const bool wrapped = (next == head);
             uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
 
             if (poisoned || obs_val >= cur->wait_value) {
-                waiter_ring_unlink_locked(&head, sem, cur);
+                if (!waiter_ring_unlink_locked(&head, sem, cur)) {
+                    break;
+                }
                 cur->completed = true;
                 cur->result = poisoned ? fail_st : KIRA_VKSYNC_OK;
                 batch[batch_count] = cur;
@@ -536,7 +587,7 @@ static void waiter_ring_dispatch(kira_vksync_sem_t *sem) {
                 if (head == NULL || wrapped) {
                     break;
                 }
-                cur = head;
+                cur = was_head ? head : next;
             } else {
                 if (wrapped || next == NULL) {
                     break;
@@ -810,7 +861,10 @@ kira_vksync_status_t kira_vksync_sem_destroy(kira_vksync_sem_pool_t *pool,
         }
         while (head != NULL && batch_count < KIRA_VKSYNC_DISPATCH_BATCH) {
             kira_vksync_waiter_t *w = head;
-            waiter_ring_unlink_locked(&head, sem, w);
+            if (!waiter_ring_unlink_locked(&head, sem, w)) {
+                head = NULL;
+                break;
+            }
             w->completed = true;
             w->result = KIRA_VKSYNC_ERR_NOT_FOUND;
             batch[batch_count++] = w;
@@ -1165,10 +1219,13 @@ kira_vksync_status_t kira_vksync_sem_wait_cancel(kira_vksync_sem_pool_t *pool,
 
 /*
  * Contract: kira_vksync_sem_poll_deadlines
- *   requires:   pool != NULL (returns 0 if NULL or empty).
- *   ensures:    expires all armed waiters with 0 < deadline_ns <= now_ns with ERR_TIMEOUT.
- *   terminates: always, bounded by O(KIRA_VKSYNC_MAX_SEMAPHORES * 4096).
- *   effects:    unlinks expired waiters, sets completed/result, and invokes callbacks.
+ *   requires:   pool != NULL (returns 0 if NULL, empty, or active_count > MAX_SEMAPHORES).
+ *   ensures:    validates waiter ring links fail-closed and unlinks in FIFO ring order
+ *               every armed waiter with 0 < deadline_ns <= now_ns (overflow-free unsigned
+ *               comparison, including UINT64_MAX), marks completed/ERR_TIMEOUT, invokes
+ *               callbacks outside the ring lock, and returns the saturated expired count.
+ *   terminates: always, bounded by O(KIRA_VKSYNC_MAX_SEMAPHORES * 4096) and lock retries.
+ *   effects:    mutates sem->waiter_head, expired waiter states, and invokes callbacks.
  */
 uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
                                         uint64_t now_ns) {
@@ -1204,21 +1261,29 @@ uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
             while (cur != NULL && head != NULL &&
                    batch_count < KIRA_VKSYNC_DISPATCH_BATCH &&
                    pass_guard < 4096u) {
+                if (!vksync_waiter_link_valid(sem, cur)) {
+                    break;
+                }
+                const bool was_head = (cur == head);
                 kira_vksync_waiter_t *next = (cur->next != cur) ? cur->next : NULL;
-                bool wrapped = (next == head);
-                if (cur->deadline_ns > 0u && now_ns >= cur->deadline_ns) {
+                const bool wrapped = (next == head);
+                if (vksync_deadline_expired(cur->deadline_ns, now_ns)) {
                     uint64_t obs_val = cur->wait_avail ? sem->materialized_value : sem->value;
-                    waiter_ring_unlink_locked(&head, sem, cur);
+                    if (!waiter_ring_unlink_locked(&head, sem, cur)) {
+                        break;
+                    }
                     cur->completed = true;
                     cur->result = KIRA_VKSYNC_ERR_TIMEOUT;
                     batch[batch_count] = cur;
                     batch_vals[batch_count] = obs_val;
                     batch_count++;
-                    expired++;
+                    if (expired < UINT32_MAX) {
+                        expired++;
+                    }
                     if (head == NULL || wrapped) {
                         break;
                     }
-                    cur = head;
+                    cur = was_head ? head : next;
                 } else {
                     if (wrapped || next == NULL) {
                         break;
@@ -3262,6 +3327,35 @@ static void vksync_selftest_wait_cb(kira_vksync_waiter_t *waiter,
 }
 
 typedef struct {
+    uint64_t order[8];
+    uint32_t count;
+    kira_vksync_status_t last_status;
+} vksync_selftest_order_ctx_t;
+
+/*
+ * Contract: vksync_selftest_order_cb
+ *   requires:   none (no-op if user_ctx == NULL).
+ *   ensures:    appends waiter->wait_value to ctx->order (bounded to 8 entries)
+ *               and records callback count and last status.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *(vksync_selftest_order_ctx_t *)user_ctx.
+ */
+static void vksync_selftest_order_cb(kira_vksync_waiter_t *waiter,
+                                     kira_vksync_status_t status,
+                                     uint64_t current_value,
+                                     void *user_ctx) {
+    (void)current_value;
+    vksync_selftest_order_ctx_t *ctx = (vksync_selftest_order_ctx_t *)user_ctx;
+    if (ctx != NULL) {
+        if (ctx->count < 8u && waiter != NULL) {
+            ctx->order[ctx->count] = waiter->wait_value;
+        }
+        ctx->count++;
+        ctx->last_status = status;
+    }
+}
+
+typedef struct {
     uint32_t signal_calls;
     uint32_t wait_calls;
     uint64_t last_signal_val;
@@ -3379,6 +3473,88 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         cb_timeout.calls != 1u || cb_timeout.last_status != KIRA_VKSYNC_ERR_TIMEOUT) {
         ret = KIRA_VKSYNC_ERR_TIMEOUT;
         goto out;
+    }
+
+    /* 1b. Expired-waiter FIFO unlink ordering, UINT64_MAX edges & fail-closed corruption */
+    {
+        uint32_t dl_sem = KIRA_VKSYNC_INVALID_ID;
+        if (kira_vksync_sem_create(pool, 0u, "deadline_edges", &dl_sem) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        vksync_selftest_order_ctx_t ord = { { 0u }, 0u, KIRA_VKSYNC_OK };
+        kira_vksync_waiter_t w_head, w_inf, w_mid, w_max, w_tail;
+        if (kira_vksync_sem_wait_arm(pool, dl_sem, 101u, 500u, false,
+                                     vksync_selftest_order_cb, &ord, &w_head) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_wait_arm(pool, dl_sem, 102u, 0u, false,
+                                     vksync_selftest_order_cb, &ord, &w_inf) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_wait_arm(pool, dl_sem, 103u, 500u, false,
+                                     vksync_selftest_order_cb, &ord, &w_mid) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_wait_arm(pool, dl_sem, 104u, UINT64_MAX, false,
+                                     vksync_selftest_order_cb, &ord, &w_max) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_wait_arm(pool, dl_sem, 105u, 499u, false,
+                                     vksync_selftest_order_cb, &ord, &w_tail) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Below earliest deadline: nothing expires */
+        if (kira_vksync_sem_poll_deadlines(pool, 498u) != 0u || ord.count != 0u) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
+            goto out;
+        }
+        /* Expire head (101), middle (103), tail (105) in exact FIFO ring order */
+        if (kira_vksync_sem_poll_deadlines(pool, 500u) != 3u ||
+            ord.count != 3u || ord.last_status != KIRA_VKSYNC_ERR_TIMEOUT ||
+            ord.order[0] != 101u || ord.order[1] != 103u || ord.order[2] != 105u) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
+            goto out;
+        }
+        /* UINT64_MAX deadline must NOT expire at UINT64_MAX - 1 */
+        if (kira_vksync_sem_poll_deadlines(pool, UINT64_MAX - 1u) != 0u ||
+            ord.count != 3u || w_max.completed || w_inf.completed) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
+            goto out;
+        }
+        /* UINT64_MAX deadline expires at UINT64_MAX; unbounded (0) stays armed */
+        if (kira_vksync_sem_poll_deadlines(pool, UINT64_MAX) != 1u ||
+            ord.count != 4u || ord.order[3] != 104u ||
+            !w_max.completed || w_max.result != KIRA_VKSYNC_ERR_TIMEOUT ||
+            w_inf.completed) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
+            goto out;
+        }
+        if (kira_vksync_sem_wait_cancel(pool, &w_inf) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Fail-closed on corrupted pool->active_count */
+        const uint32_t saved_active = pool->active_count;
+        pool->active_count = KIRA_VKSYNC_MAX_SEMAPHORES + 1u;
+        const uint32_t corrupt_pool_exp = kira_vksync_sem_poll_deadlines(pool, UINT64_MAX);
+        pool->active_count = saved_active;
+        if (corrupt_pool_exp != 0u) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Fail-closed on malformed waiter link (asymmetric self-link) */
+        vksync_selftest_cb_ctx_t cb_bad = { 0u, KIRA_VKSYNC_OK, 0u };
+        kira_vksync_waiter_t w_bad;
+        if (kira_vksync_sem_wait_arm(pool, dl_sem, 200u, 10u, false,
+                                     vksync_selftest_wait_cb, &cb_bad, &w_bad) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        w_bad.prev = NULL;
+        if (kira_vksync_sem_poll_deadlines(pool, UINT64_MAX) != 0u ||
+            cb_bad.calls != 0u || w_bad.completed ||
+            kira_vksync_sem_wait_cancel(pool, &w_bad) != KIRA_VKSYNC_ERR_TIMEOUT) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_sem_destroy(pool, dl_sem) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
     }
 
     /* 2. Poison propagation */

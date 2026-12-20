@@ -468,9 +468,13 @@ static int validate_import_thunk_table(const uint8_t *buf, size_t len,
  * Contract: parse_import_directory
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff import directory is absent or all walked
- *               descriptors, DLL names, and thunk RVAs/Hint-Name entries lie
- *               strictly within bounds; returns < 0 on any invalid RVA,
- *               truncated, or out-of-bounds descriptor.
+ *               descriptors (bounded by dir_size when non-zero) terminate via a
+ *               null descriptor or exact dir_size boundary and all DLL names and
+ *               thunk RVAs/Hint-Name entries lie strictly within bounds; returns
+ *               KIRA_PE_ERR_TRUNCATED on file truncation and
+ *               KIRA_PE_ERR_OPT_HEADER on any invalid RVA, partial trailing
+ *               descriptor, missing/unterminated name, invalid thunk table, or
+ *               hitting the 128-descriptor cap without a null terminator.
  *   terminates: bounded by at most 128 descriptors and 2048 thunks/descriptor.
  *   effects:    populates info->imports and graphics/feature flags.
  */
@@ -554,7 +558,7 @@ static int parse_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t
         }
         record_import(info, dll_name);
     }
-    return KIRA_PE_OK;
+    return KIRA_PE_ERR_OPT_HEADER;
 }
 
 /*
@@ -590,9 +594,14 @@ static bool delay_addr_to_rva(uint32_t val, uint32_t attrs, uint64_t image_base,
  * Contract: parse_delay_import_directory
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff delay-import directory is absent or all
- *               walked descriptors, DLL names, and non-zero phmod/pIAT/pINT
- *               RVAs lie within bounds; returns < 0 on out-of-bounds,
- *               missing-name, or truncated descriptors.
+ *               walked descriptors (bounded by dir_size when non-zero) terminate
+ *               via a null descriptor or exact dir_size boundary and all DLL
+ *               names and non-zero phmod/pIAT/pINT RVAs lie strictly within
+ *               bounds; returns KIRA_PE_ERR_TRUNCATED on file truncation and
+ *               KIRA_PE_ERR_OPT_HEADER on any out-of-bounds/invalid RVA/VA,
+ *               partial trailing descriptor, missing/unterminated name, invalid
+ *               thunk table, or hitting the 64-descriptor cap without a null
+ *               terminator.
  *   terminates: bounded by at most 64 descriptors.
  *   effects:    populates info->imports and graphics/feature flags.
  */
@@ -683,7 +692,7 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
         }
         record_import(info, dll_name);
     }
-    return KIRA_PE_OK;
+    return KIRA_PE_ERR_OPT_HEADER;
 }
 
 /*
