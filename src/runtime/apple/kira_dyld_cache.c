@@ -1824,36 +1824,59 @@ int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
 
     uint64_t buf_len = (uint64_t)len;
     if (index->images_arena.ptr == (const void *)index->images) {
-        const uint8_t *ht_tail = (const uint8_t *)(index->images + index->image_count);
-        kira_dyld_img_ht_hdr_t hhdr;
-        memcpy(&hhdr, ht_tail, sizeof(hhdr));
-        if (hhdr.magic == KIRA_DYLD_IMG_HT_MAGIC &&
-            hhdr.count == index->image_count &&
-            hhdr.mask != 0u &&
-            ((hhdr.mask + 1u) & hhdr.mask) == 0u) {
-            const uint32_t *ht_slots = (const uint32_t *)(ht_tail + sizeof(hhdr));
-            uint64_t h = fnv1a_64((const uint8_t *)target_path, target_len);
-            uint32_t pos = (uint32_t)(h & hhdr.mask);
-            for (uint32_t probes = 0u; probes <= hhdr.mask; probes++) {
-                uint32_t idx_i = ht_slots[pos];
-                if (idx_i == KIRA_DYLD_IMG_HT_EMPTY) {
+        uint64_t img_entries_bytes = 0u;
+        uint64_t ht_hdr_end = 0u;
+        bool arena_ok = !mul_overflow_u64((uint64_t)index->image_count,
+                                          (uint64_t)sizeof(kira_dyld_image_entry_t),
+                                          &img_entries_bytes) &&
+                        !add_overflow_u64(img_entries_bytes,
+                                          (uint64_t)sizeof(kira_dyld_img_ht_hdr_t),
+                                          &ht_hdr_end) &&
+                        (index->images_arena.mapped_len == 0u ||
+                         ht_hdr_end <= (uint64_t)index->images_arena.mapped_len);
+        if (arena_ok) {
+            const uint8_t *ht_tail = (const uint8_t *)(index->images + index->image_count);
+            kira_dyld_img_ht_hdr_t hhdr;
+            memcpy(&hhdr, ht_tail, sizeof(hhdr));
+            if (hhdr.magic == KIRA_DYLD_IMG_HT_MAGIC &&
+                hhdr.count == index->image_count &&
+                hhdr.mask != 0u &&
+                hhdr.mask < UINT32_MAX &&
+                ((hhdr.mask + 1u) & hhdr.mask) == 0u) {
+                uint64_t ht_slots_bytes = 0u;
+                uint64_t ht_total_bytes = 0u;
+                bool slots_ok = !mul_overflow_u64((uint64_t)(hhdr.mask + 1u),
+                                                  (uint64_t)sizeof(uint32_t),
+                                                  &ht_slots_bytes) &&
+                                !add_overflow_u64(ht_hdr_end, ht_slots_bytes, &ht_total_bytes) &&
+                                (index->images_arena.mapped_len == 0u ||
+                                 ht_total_bytes <= (uint64_t)index->images_arena.mapped_len);
+                if (slots_ok) {
+                    const uint32_t *ht_slots = (const uint32_t *)(ht_tail + sizeof(hhdr));
+                    uint64_t h = fnv1a_64((const uint8_t *)target_path, target_len);
+                    uint32_t pos = (uint32_t)(h & hhdr.mask);
+                    for (uint32_t probes = 0u; probes <= hhdr.mask; probes++) {
+                        uint32_t idx_i = ht_slots[pos];
+                        if (idx_i == KIRA_DYLD_IMG_HT_EMPTY) {
+                            return KIRA_DYLD_ERR_NOT_FOUND;
+                        }
+                        if (idx_i < index->image_count) {
+                            const kira_dyld_image_entry_t *ent = &index->images[idx_i];
+                            if ((size_t)ent->path_len == target_len) {
+                                if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
+                                    return KIRA_DYLD_ERR_BOUNDS;
+                                }
+                                if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {
+                                    *out_vm_addr = ent->vm_addr;
+                                    return KIRA_DYLD_OK;
+                                }
+                            }
+                        }
+                        pos = (pos + 1u) & hhdr.mask;
+                    }
                     return KIRA_DYLD_ERR_NOT_FOUND;
                 }
-                if (idx_i < index->image_count) {
-                    const kira_dyld_image_entry_t *ent = &index->images[idx_i];
-                    if ((size_t)ent->path_len == target_len) {
-                        if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
-                            return KIRA_DYLD_ERR_BOUNDS;
-                        }
-                        if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {
-                            *out_vm_addr = ent->vm_addr;
-                            return KIRA_DYLD_OK;
-                        }
-                    }
-                }
-                pos = (pos + 1u) & hhdr.mask;
             }
-            return KIRA_DYLD_ERR_NOT_FOUND;
         }
     }
 
@@ -1891,35 +1914,57 @@ int kira_dyld_index_offset_to_vmaddr(const kira_dyld_cache_index_t *index,
     *out_vm_addr = 0u;
     if (index->mappings && index->mapping_count > 0u &&
         index->mappings_arena.ptr == (const void *)index->mappings) {
-        const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
-        kira_dyld_map_idx_hdr_t mhdr;
-        memcpy(&mhdr, m_tail, sizeof(mhdr));
-        if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
-            const uint32_t *file_idx = (const uint32_t *)(m_tail + sizeof(mhdr)) + index->mapping_count;
-            uint32_t lo = 0u;
-            uint32_t hi = index->mapping_count - 1u;
-            while (lo <= hi) {
-                uint32_t mid = lo + (hi - lo) / 2u;
-                const kira_dyld_mapping_t *m = &index->mappings[file_idx[mid]];
-                uint64_t file_end = 0u;
-                if (m->size == 0u ||
-                    add_overflow_u64(m->file_offset, m->size, &file_end) ||
-                    add_overflow_u64(m->address, m->size, NULL)) {
-                    return KIRA_DYLD_ERR_BOUNDS;
-                }
-                if (file_offset < m->file_offset) {
-                    if (mid == 0u) {
-                        break;
+        uint64_t map_entries_bytes = 0u;
+        uint64_t map_idx_bytes = 0u;
+        uint64_t map_hdr_end = 0u;
+        uint64_t map_total_bytes = 0u;
+        bool arena_ok = !mul_overflow_u64((uint64_t)index->mapping_count,
+                                          (uint64_t)sizeof(kira_dyld_mapping_t),
+                                          &map_entries_bytes) &&
+                        !mul_overflow_u64((uint64_t)index->mapping_count,
+                                          2ULL * (uint64_t)sizeof(uint32_t),
+                                          &map_idx_bytes) &&
+                        !add_overflow_u64(map_entries_bytes,
+                                          (uint64_t)sizeof(kira_dyld_map_idx_hdr_t),
+                                          &map_hdr_end) &&
+                        !add_overflow_u64(map_hdr_end, map_idx_bytes, &map_total_bytes) &&
+                        (index->mappings_arena.mapped_len == 0u ||
+                         map_total_bytes <= (uint64_t)index->mappings_arena.mapped_len);
+        if (arena_ok) {
+            const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
+            kira_dyld_map_idx_hdr_t mhdr;
+            memcpy(&mhdr, m_tail, sizeof(mhdr));
+            if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
+                const uint32_t *file_idx = (const uint32_t *)(m_tail + sizeof(mhdr)) + index->mapping_count;
+                uint32_t lo = 0u;
+                uint32_t hi = index->mapping_count - 1u;
+                while (lo <= hi) {
+                    uint32_t mid = lo + (hi - lo) / 2u;
+                    uint32_t m_i = file_idx[mid];
+                    if (m_i >= index->mapping_count) {
+                        return KIRA_DYLD_ERR_BOUNDS;
                     }
-                    hi = mid - 1u;
-                } else if (file_offset >= file_end) {
-                    lo = mid + 1u;
-                } else {
-                    *out_vm_addr = m->address + (file_offset - m->file_offset);
-                    return KIRA_DYLD_OK;
+                    const kira_dyld_mapping_t *m = &index->mappings[m_i];
+                    uint64_t file_end = 0u;
+                    if (m->size == 0u ||
+                        add_overflow_u64(m->file_offset, m->size, &file_end) ||
+                        add_overflow_u64(m->address, m->size, NULL)) {
+                        return KIRA_DYLD_ERR_BOUNDS;
+                    }
+                    if (file_offset < m->file_offset) {
+                        if (mid == 0u) {
+                            break;
+                        }
+                        hi = mid - 1u;
+                    } else if (file_offset >= file_end) {
+                        lo = mid + 1u;
+                    } else {
+                        *out_vm_addr = m->address + (file_offset - m->file_offset);
+                        return KIRA_DYLD_OK;
+                    }
                 }
+                return KIRA_DYLD_ERR_NOT_FOUND;
             }
-            return KIRA_DYLD_ERR_NOT_FOUND;
         }
     }
     return kira_dyld_offset_to_vmaddr(index->mappings, index->mapping_count,
@@ -1944,35 +1989,57 @@ int kira_dyld_index_vmaddr_to_offset(const kira_dyld_cache_index_t *index,
     *out_file_offset = 0u;
     if (index->mappings && index->mapping_count > 0u &&
         index->mappings_arena.ptr == (const void *)index->mappings) {
-        const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
-        kira_dyld_map_idx_hdr_t mhdr;
-        memcpy(&mhdr, m_tail, sizeof(mhdr));
-        if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
-            const uint32_t *addr_idx = (const uint32_t *)(m_tail + sizeof(mhdr));
-            uint32_t lo = 0u;
-            uint32_t hi = index->mapping_count - 1u;
-            while (lo <= hi) {
-                uint32_t mid = lo + (hi - lo) / 2u;
-                const kira_dyld_mapping_t *m = &index->mappings[addr_idx[mid]];
-                uint64_t vm_end = 0u;
-                if (m->size == 0u ||
-                    add_overflow_u64(m->address, m->size, &vm_end) ||
-                    add_overflow_u64(m->file_offset, m->size, NULL)) {
-                    return KIRA_DYLD_ERR_BOUNDS;
-                }
-                if (vm_addr < m->address) {
-                    if (mid == 0u) {
-                        break;
+        uint64_t map_entries_bytes = 0u;
+        uint64_t map_idx_bytes = 0u;
+        uint64_t map_hdr_end = 0u;
+        uint64_t map_total_bytes = 0u;
+        bool arena_ok = !mul_overflow_u64((uint64_t)index->mapping_count,
+                                          (uint64_t)sizeof(kira_dyld_mapping_t),
+                                          &map_entries_bytes) &&
+                        !mul_overflow_u64((uint64_t)index->mapping_count,
+                                          2ULL * (uint64_t)sizeof(uint32_t),
+                                          &map_idx_bytes) &&
+                        !add_overflow_u64(map_entries_bytes,
+                                          (uint64_t)sizeof(kira_dyld_map_idx_hdr_t),
+                                          &map_hdr_end) &&
+                        !add_overflow_u64(map_hdr_end, map_idx_bytes, &map_total_bytes) &&
+                        (index->mappings_arena.mapped_len == 0u ||
+                         map_total_bytes <= (uint64_t)index->mappings_arena.mapped_len);
+        if (arena_ok) {
+            const uint8_t *m_tail = (const uint8_t *)(index->mappings + index->mapping_count);
+            kira_dyld_map_idx_hdr_t mhdr;
+            memcpy(&mhdr, m_tail, sizeof(mhdr));
+            if (mhdr.magic == KIRA_DYLD_MAP_IDX_MAGIC && mhdr.count == index->mapping_count) {
+                const uint32_t *addr_idx = (const uint32_t *)(m_tail + sizeof(mhdr));
+                uint32_t lo = 0u;
+                uint32_t hi = index->mapping_count - 1u;
+                while (lo <= hi) {
+                    uint32_t mid = lo + (hi - lo) / 2u;
+                    uint32_t m_i = addr_idx[mid];
+                    if (m_i >= index->mapping_count) {
+                        return KIRA_DYLD_ERR_BOUNDS;
                     }
-                    hi = mid - 1u;
-                } else if (vm_addr >= vm_end) {
-                    lo = mid + 1u;
-                } else {
-                    *out_file_offset = m->file_offset + (vm_addr - m->address);
-                    return KIRA_DYLD_OK;
+                    const kira_dyld_mapping_t *m = &index->mappings[m_i];
+                    uint64_t vm_end = 0u;
+                    if (m->size == 0u ||
+                        add_overflow_u64(m->address, m->size, &vm_end) ||
+                        add_overflow_u64(m->file_offset, m->size, NULL)) {
+                        return KIRA_DYLD_ERR_BOUNDS;
+                    }
+                    if (vm_addr < m->address) {
+                        if (mid == 0u) {
+                            break;
+                        }
+                        hi = mid - 1u;
+                    } else if (vm_addr >= vm_end) {
+                        lo = mid + 1u;
+                    } else {
+                        *out_file_offset = m->file_offset + (vm_addr - m->address);
+                        return KIRA_DYLD_OK;
+                    }
                 }
+                return KIRA_DYLD_ERR_NOT_FOUND;
             }
-            return KIRA_DYLD_ERR_NOT_FOUND;
         }
     }
     return kira_dyld_vmaddr_to_offset(index->mappings, index->mapping_count,

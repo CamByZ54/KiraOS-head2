@@ -2046,8 +2046,14 @@ static bool ios_arena_is_valid(const kira_ios_sandbox_arena_t *arena) {
     if (rules_addr < base_addr || paths_addr < base_addr) {
         return false;
     }
-    if ((rules_addr - base_addr) > bytes - (arena->rule_capacity * sizeof(kira_ios_arena_rule_t)) ||
-        (paths_addr - base_addr) > bytes - (arena->path_capacity * sizeof(kira_ios_arena_path_t))) {
+    size_t rules_bytes = arena->rule_capacity * sizeof(kira_ios_arena_rule_t);
+    size_t paths_bytes = arena->path_capacity * sizeof(kira_ios_arena_path_t);
+    if ((rules_addr - base_addr) > bytes - rules_bytes ||
+        (paths_addr - base_addr) > bytes - paths_bytes) {
+        return false;
+    }
+    if (rules_addr < paths_addr + paths_bytes &&
+        paths_addr < rules_addr + rules_bytes) {
         return false;
     }
 
@@ -4494,14 +4500,15 @@ int kira_ios_sandbox_eval_seccomp(const kira_ios_seccomp_prog_t *prog,
     while (pc < prog->insn_count) {
         const kira_ios_bpf_insn_t *ins = &prog->insns[pc];
         if (ins->code == (BPF_LD | BPF_W | BPF_ABS)) {
-            if ((size_t)ins->k + sizeof(uint32_t) > sizeof(data)) {
+            if ((size_t)ins->k > sizeof(data) - sizeof(uint32_t) ||
+                ((size_t)ins->k & 3U) != 0U) {
                 return KIRA_IOS_SB_ERR_DENIED;
             }
             memcpy(&acc, ((const uint8_t *)&data) + ins->k, sizeof(acc));
             pc++;
         } else if (ins->code == (BPF_JMP | BPF_JEQ | BPF_K)) {
             size_t jump = (acc == ins->k) ? (size_t)ins->jt : (size_t)ins->jf;
-            if (pc + 1U + jump >= prog->insn_count) {
+            if (jump >= prog->insn_count - pc - 1U) {
                 return KIRA_IOS_SB_ERR_DENIED;
             }
             pc += 1U + jump;

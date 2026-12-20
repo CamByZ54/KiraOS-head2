@@ -3608,7 +3608,7 @@ int kira_metal_vk_trans_table_selftest(void) {
     }
 
     /* Unbounded .metallib parse with 48 functions (> KIRA_METAL_MAX_FUNCTIONS) */
-    if (!kira_huge_alloc(65536U, true, &mtlb_buf)) {
+    if (!kira_huge_alloc_tier(65536U, KIRA_HUGE_TIER_64K, true, &mtlb_buf)) {
         rc = -6;
         goto done;
     }
@@ -4017,7 +4017,7 @@ int kira_metal_device_new_buffer(kira_metal_device_t *dev,
         kira_metal_buffer_t *b = &dev->buffers[slot];
         memset(b, 0, sizeof(*b));
         if (alloc_host_backing) {
-            if (!kira_huge_alloc((size_t)byte_length, true, &b->host_backing) ||
+            if (!kira_huge_alloc_tier((size_t)byte_length, KIRA_HUGE_TIER_NONE, true, &b->host_backing) ||
                 !kira_huge_truss_buf_valid(&b->host_backing, (size_t)byte_length)) {
                 kira_huge_free(&b->host_backing);
                 return KIRA_METAL_ERR_NOMEM;

@@ -3197,7 +3197,9 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             }
             break;
         case 0x10u: {
+            if (lo > 4u) return KIRA_PLIST_ERR_OVERFLOW;
             uint64_t nbytes = (uint64_t)1u << lo;
+            if (nbytes > limit - pos) return KIRA_PLIST_ERR_TRUNCATED;
             int64_t iv = 0;
             uint64_t uv = 0;
             bool is_u = false;
@@ -3208,7 +3210,9 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             break;
         }
         case 0x20u: {
+            if (lo != 2u && lo != 3u) return KIRA_PLIST_ERR_FORMAT;
             uint64_t nbytes = (uint64_t)1u << lo;
+            if (nbytes > limit - pos) return KIRA_PLIST_ERR_TRUNCATED;
             double rv = 0.0;
             rc = bplist_decode_real_val(buf + pos, nbytes, &rv);
             if (rc != KIRA_PLIST_OK) return rc;
@@ -3216,6 +3220,8 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             break;
         }
         case 0x30u: {
+            if (lo != 0x03u) return KIRA_PLIST_ERR_FORMAT;
+            if (8u > limit - pos) return KIRA_PLIST_ERR_TRUNCATED;
             double dv = 0.0;
             rc = bplist_decode_real_val(buf + pos, 8u, &dv);
             if (rc != KIRA_PLIST_OK) return rc;
@@ -3226,6 +3232,7 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             uint64_t count = 0u, start = 0u;
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
+            if (count > limit - start) return KIRA_PLIST_ERR_TRUNCATED;
             rc = kira_plist_doc_add_data(doc, buf + start, (size_t)count, &node_idx);
             break;
         }
@@ -3233,6 +3240,7 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             uint64_t count = 0u, start = 0u;
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
+            if (count > limit - start) return KIRA_PLIST_ERR_TRUNCATED;
             rc = kira_plist_doc_add_string(doc, (const char *)(buf + start),
                                            (size_t)count, &node_idx);
             break;
@@ -3241,11 +3249,13 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             uint64_t count = 0u, start = 0u;
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
+            if (count > (limit - start) / 2u) return KIRA_PLIST_ERR_TRUNCATED;
             rc = doc_bplist_decode_utf16_str(doc, buf + start, count, &node_idx);
             break;
         }
         case 0x80u: {
             uint64_t nbytes = (uint64_t)lo + 1u;
+            if (nbytes > limit - pos) return KIRA_PLIST_ERR_TRUNCATED;
             uint64_t uid = 0u;
             if (nbytes <= 8u) {
                 uid = read_be_uint(buf + pos, (size_t)nbytes);
@@ -3263,7 +3273,10 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
             uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (count > tr->num_objects) return KIRA_PLIST_ERR_OVERFLOW;
+            if (ref_sz == 0u || count > tr->num_objects ||
+                count > (limit - start) / ref_sz) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
             uint32_t rstart = 0u;
             rc = doc_alloc_refs(doc, (uint32_t)count, &rstart);
             if (rc != KIRA_PLIST_OK) return rc;
@@ -3286,7 +3299,8 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
             uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (count > tr->num_objects || count > UINT32_MAX / 2u) {
+            if (ref_sz == 0u || count > tr->num_objects || count > UINT32_MAX / 2u ||
+                count > (limit - start) / (2u * ref_sz)) {
                 return KIRA_PLIST_ERR_OVERFLOW;
             }
             uint64_t vals_start = start + count * ref_sz;
@@ -3340,6 +3354,9 @@ static int doc_parse_bplist(const uint8_t *buf, size_t len, kira_plist_doc_t *do
     kira_huge_buf_t map_arena = { NULL, 0u, false };
     uint32_t *obj_map = small_map;
     if (tr.num_objects > 256u) {
+        if ((uint64_t)tr.num_objects > (uint64_t)(SIZE_MAX / sizeof(uint32_t))) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
         size_t map_bytes = (size_t)tr.num_objects * sizeof(uint32_t);
         size_t alloc_bytes = (map_bytes < KIRA_HUGEPAGE_SIZE && len >= KIRA_HUGEPAGE_SIZE)
                              ? KIRA_HUGEPAGE_SIZE : map_bytes;

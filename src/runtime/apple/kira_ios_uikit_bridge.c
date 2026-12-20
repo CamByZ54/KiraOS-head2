@@ -1908,8 +1908,12 @@ int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
     if (link == NULL || out_frame_due == NULL || out_deadline_ns == NULL) {
         return -EINVAL;
     }
-    if (link->frame_period_ns == 0ULL ||
-        !is_valid_refresh_hz(link->preferred_hz)) {
+    if (!is_valid_refresh_hz(link->min_hz) ||
+        !is_valid_refresh_hz(link->max_hz) ||
+        !is_valid_refresh_hz(link->preferred_hz) ||
+        link->min_hz > link->preferred_hz ||
+        link->preferred_hz > link->max_hz ||
+        link->frame_period_ns != (KIRA_UIKIT_NS_PER_SEC / (uint64_t)link->preferred_hz)) {
         return -EINVAL;
     }
     if (link->paused) {
@@ -1952,7 +1956,9 @@ int kira_cadisplaylink_step(kira_cadisplaylink_t *link,
     link->target_timestamp_ns = (now_ns <= UINT64_MAX - link->frame_period_ns)
                                 ? (now_ns + link->frame_period_ns)
                                 : UINT64_MAX;
-    link->frame_index++;
+    if (link->frame_index < UINT64_MAX) {
+        link->frame_index++;
+    }
     *out_frame_due   = true;
     *out_deadline_ns = link->target_timestamp_ns;
     return 0;
@@ -2109,6 +2115,9 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
         (void)kira_uikit_layer_table_hit_test(table, px, py, &hit_id);
 
         if (!slot->active) {
+            if (tracker->active_count >= KIRA_UITOUCH_BATCH_MAX) {
+                return -ENOSPC;
+            }
             tracker->active_count++;
         }
         slot->active          = true;

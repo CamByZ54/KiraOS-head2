@@ -1286,10 +1286,11 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
                    cmd == KIRA_MACHO_LC_ENCRYPTION_INFO_64 ||
                    cmd == KIRA_MACHO_LC_SYMTAB ||
                    cmd == KIRA_MACHO_LC_DYSYMTAB) {
-            /* Back large (> 16 KiB) handled load commands with kira_huge_alloc (MADV_HUGEPAGE >= 2 MiB) */
+            /* Back large (> 16 KiB) handled load commands with tiered mTHP allocation */
             kira_huge_buf_t cmd_buf;
             memset(&cmd_buf, 0, sizeof(cmd_buf));
-            if (!kira_huge_alloc((size_t)cmdsize, false, &cmd_buf)) {
+            kira_huge_tier_t cmd_tier = kira_huge_select_tier((size_t)cmdsize);
+            if (!kira_huge_alloc_tier((size_t)cmdsize, cmd_tier, false, &cmd_buf)) {
                 err = KIRA_MACHO_ERR_IO;
                 goto fail;
             }

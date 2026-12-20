@@ -790,8 +790,12 @@ static int kira_dyld4_parse_starts_in_segment_checked(const uint8_t *fixups_buf,
         return KIRA_DYLD4_OK;
     }
 
+    if ((size_t)hdr->starts_offset > fixups_len ||
+        (size_t)seg_off_rel > (fixups_len - (size_t)hdr->starts_offset)) {
+        return KIRA_DYLD4_ERR_TRUNCATED;
+    }
     seg_abs = (size_t)hdr->starts_offset + (size_t)seg_off_rel;
-    if (seg_abs > fixups_len || (fixups_len - seg_abs) < 22U) {
+    if ((fixups_len - seg_abs) < 22U) {
         return KIRA_DYLD4_ERR_TRUNCATED;
     }
 
@@ -902,8 +906,11 @@ int kira_dyld4_read_import(const uint8_t *fixups_buf, size_t fixups_len,
         return KIRA_DYLD4_ERR_BOUNDS;
     }
 
+    if ((uint64_t)ordinal > ((uint64_t)fixups_len - (uint64_t)hdr->imports_offset) / (uint64_t)entry_sz) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
     entry_off = (uint64_t)hdr->imports_offset + (uint64_t)ordinal * (uint64_t)entry_sz;
-    if (entry_off + (uint64_t)entry_sz > (uint64_t)fixups_len) {
+    if ((uint64_t)entry_sz > (uint64_t)fixups_len - entry_off) {
         return KIRA_DYLD4_ERR_BOUNDS;
     }
 

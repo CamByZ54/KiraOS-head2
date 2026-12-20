@@ -375,22 +375,26 @@ static int ipa_bundle_manifest_digest(const uint8_t *ipa_buf, size_t ipa_len,
 }
 
 typedef struct {
-    uint32_t *slots;           /* stores cdfh_off + 1 (0 = empty) */
-    uint32_t  stack_slots[128U];
-    size_t    cap;             /* power of two */
-    bool      heap_owned;
+    uint32_t        *slots;           /* stores cdfh_off + 1 (0 = empty) */
+    uint32_t         stack_slots[128U];
+    kira_huge_buf_t  backing;
+    size_t           cap;             /* power of two */
+    bool             heap_owned;
 } ipa_dup_table_t;
 
 /*
  * Contract: ipa_dup_table_init
  *   requires:   tbl != NULL.
  *   ensures:    initializes open-addressed table for expected_entries using inline
- *               512-byte stack storage for small archives or zeroed heap storage.
+ *               512-byte stack storage for small archives (<= 64 entries) or
+ *               zeroed kira_huge_buf_t storage (64 KiB mTHP tier when >= 64 KiB).
  *   terminates: O(cap)
- *   effects:    zeroes stack_slots or allocates tbl->slots on heap when > 64 entries.
+ *   effects:    zeroes stack_slots or allocates tbl->backing via kira_huge_alloc_tier.
  */
 static bool ipa_dup_table_init(ipa_dup_table_t *tbl, uint16_t expected_entries) {
     size_t cap = 128U;
+    size_t bytes;
+    kira_huge_tier_t min_tier;
     if (!tbl) {
         return false;
     }
@@ -407,10 +411,17 @@ static bool ipa_dup_table_init(ipa_dup_table_t *tbl, uint16_t expected_entries) 
         }
         cap *= 2U;
     }
-    tbl->slots = (uint32_t *)calloc(cap, sizeof(uint32_t));
-    if (!tbl->slots) {
+    if (cap > SIZE_MAX / sizeof(uint32_t)) {
         return false;
     }
+    bytes = cap * sizeof(uint32_t);
+    min_tier = (bytes >= KIRA_MTHP_64K_SIZE) ? KIRA_HUGE_TIER_64K : KIRA_HUGE_TIER_NONE;
+    if (!kira_huge_alloc_tier(bytes, min_tier, true, &tbl->backing) ||
+        !kira_huge_truss_buf_valid(&tbl->backing, bytes)) {
+        kira_huge_free(&tbl->backing);
+        return false;
+    }
+    tbl->slots = (uint32_t *)tbl->backing.ptr;
     tbl->cap = cap;
     tbl->heap_owned = true;
     return true;
@@ -419,16 +430,16 @@ static bool ipa_dup_table_init(ipa_dup_table_t *tbl, uint16_t expected_entries) 
 /*
  * Contract: ipa_dup_table_free
  *   requires:   none (handles NULL safely).
- *   ensures:    frees heap-owned slot storage and zeroes *tbl.
+ *   ensures:    releases hugepage/heap-owned slot storage via kira_huge_free and zeroes *tbl.
  *   terminates: O(1)
- *   effects:    frees heap memory if tbl->heap_owned is true.
+ *   effects:    unmaps or frees tbl->backing if tbl->heap_owned is true.
  */
 static void ipa_dup_table_free(ipa_dup_table_t *tbl) {
     if (!tbl) {
         return;
     }
-    if (tbl->heap_owned && tbl->slots) {
-        free(tbl->slots);
+    if (tbl->heap_owned) {
+        kira_huge_free(&tbl->backing);
     }
     tbl->slots = NULL;
     tbl->cap = 0U;

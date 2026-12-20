@@ -2382,11 +2382,13 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
  * ============================================================================ */
 
 /*
- * Allocate virtual memory for target_task (2 MiB MADV_HUGEPAGE for >= 2 MiB; no 4 MiB cap).
+ * Allocate virtual memory for target_task (mTHP 64 KiB / 512 KiB / 2 MiB tiers via
+ * kira_huge_alloc_tier for >= 64 KiB with MADV_DONTFORK & MADV_HUGEPAGE; no 4 MiB cap).
  * requires:   ctx != NULL, addr_inout != NULL, size > 0.
- * ensures:    fails closed (EPERM) if target_task != task_self_port; maps and tracks RW region.
+ * ensures:    fails closed (EPERM) if target_task != task_self_port; maps and tracks
+ *             mmap-backed, truss-validated RW region.
  * terminates: O(KIRA_MACH_VM_MAX_REGIONS)
- * effects:    maps anonymous memory via kira_huge_alloc/mmap; mutates ctx->vm_regions & *addr_inout.
+ * effects:    maps anonymous memory via kira_huge_alloc_tier/mmap; mutates ctx->vm_regions & *addr_inout.
  */
 kira_mach_err_t kira_mach_vm_allocate(kira_mach_bridge_ctx_t *ctx,
                                       uint32_t target_task,
@@ -2431,11 +2433,15 @@ kira_mach_err_t kira_mach_vm_allocate(kira_mach_bridge_ctx_t *ctx,
     kira_mach_vm_region_t *reg = &ctx->vm_regions[(uint32_t)free_idx];
     memset(reg, 0, sizeof(*reg));
 
-    if (aligned_size >= KIRA_HUGEPAGE_SIZE) {
-        if (!kira_huge_alloc(aligned_size, true, &reg->buf)) {
+    if (aligned_size >= KIRA_MTHP_64K_SIZE) {
+        kira_huge_tier_t tier = kira_huge_select_tier(aligned_size);
+        if (tier < KIRA_HUGE_TIER_64K) {
+            tier = KIRA_HUGE_TIER_64K;
+        }
+        if (!kira_huge_alloc_tier(aligned_size, tier, true, &reg->buf)) {
             return KIRA_MACH_ERR_NOMEM;
         }
-        if (!kira_huge_truss_buf_valid(&reg->buf, aligned_size)) {
+        if (reg->buf.mapped_len == 0u || !kira_huge_truss_buf_valid(&reg->buf, aligned_size)) {
             kira_huge_free(&reg->buf);
             return KIRA_MACH_ERR_NOMEM;
         }
@@ -2446,9 +2452,16 @@ kira_mach_err_t kira_mach_vm_allocate(kira_mach_bridge_ctx_t *ctx,
         if (p == MAP_FAILED) {
             return KIRA_MACH_ERR_NOMEM;
         }
+#ifdef MADV_DONTFORK
+        (void)madvise(p, aligned_size, MADV_DONTFORK);
+#endif
         reg->buf.ptr = p;
         reg->buf.mapped_len = aligned_size;
         reg->buf.hugepage_hint = false;
+        if (!kira_huge_truss_buf_valid(&reg->buf, aligned_size)) {
+            kira_huge_free(&reg->buf);
+            return KIRA_MACH_ERR_NOMEM;
+        }
     }
 
     reg->base_addr = (uint64_t)(uintptr_t)reg->buf.ptr;

@@ -877,7 +877,10 @@ kira_mg_verdict_t kira_mach_guard_check_pac_and_hardened_runtime(uint64_t signed
             return KIRA_MG_DENY_PAC_AUTH;
         }
         if (expected_ctx_tag != 0U) {
-            uint16_t exp_bits = (uint16_t)(expected_ctx_tag & 0xFF7FU);
+            if ((expected_ctx_tag & ~0xFF7FULL) != 0ULL) {
+                return KIRA_MG_DENY_PAC_AUTH;
+            }
+            uint16_t exp_bits = (uint16_t)(expected_ctx_tag & 0xFF7FULL);
             if (pac_bits != exp_bits) {
                 return KIRA_MG_DENY_PAC_AUTH;
             }
@@ -1683,6 +1686,22 @@ int kira_mach_guard_fd_register(kira_mg_guarded_fd_table_t *table,
 }
 
 /*
+ * Contract: mg_guard_id_matches
+ *   requires:   none
+ *   ensures:    returns true iff expected != 0, presented != 0, and all 64 bits
+ *               match using a branch-free volatile XOR fold.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_guard_id_matches(uint64_t expected, uint64_t presented) {
+    if (expected == 0ULL || presented == 0ULL) {
+        return false;
+    }
+    volatile uint64_t diff = expected ^ presented;
+    return diff == 0ULL;
+}
+
+/*
  * Contract: kira_mach_guard_fd_check_op
  *   requires:   valid initialized table, fd >= 0
  *   ensures:    enforces SIP/SEP boundary, owner_pid (unless trusted),
@@ -1732,14 +1751,14 @@ kira_mg_verdict_t kira_mach_guard_fd_check_op(const kira_mg_guarded_fd_table_t *
 
         case KIRA_MG_FD_OP_CLOSE:
             if ((entry->guard_flags & KIRA_MG_FD_GUARD_CLOSE) != 0U &&
-                (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id)) {
+                !mg_guard_id_matches(entry->guard_id, presented_guard_id)) {
                 return KIRA_MG_DENY_EXC_GUARD;
             }
             return KIRA_MG_ALLOW;
 
         case KIRA_MG_FD_OP_WRITE:
             if ((entry->guard_flags & KIRA_MG_FD_GUARD_WRITE) != 0U &&
-                (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id)) {
+                !mg_guard_id_matches(entry->guard_id, presented_guard_id)) {
                 return KIRA_MG_DENY_EXC_GUARD;
             }
             return KIRA_MG_ALLOW;
@@ -1763,7 +1782,7 @@ kira_mg_verdict_t kira_mach_guard_fd_check_op(const kira_mg_guarded_fd_table_t *
             return KIRA_MG_ALLOW;
 
         case KIRA_MG_FD_OP_CHGUARD:
-            if (presented_guard_id == 0ULL || presented_guard_id != entry->guard_id) {
+            if (!mg_guard_id_matches(entry->guard_id, presented_guard_id)) {
                 return KIRA_MG_DENY_EXC_GUARD;
             }
             return KIRA_MG_ALLOW;
@@ -2340,6 +2359,12 @@ int kira_mach_guard_selftest(void) {
             KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_ALLOW_DYLD_ENV,
             KIRA_MG_ENT_DYLIB_ENV, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_HARDENED_RT) {
         return -71;
+    }
+    if (kira_mach_guard_check_pac_and_hardened_runtime(
+            pac_ptr, 0x10000A531ULL,
+            KIRA_MG_HR_HARDENED_RUNTIME | KIRA_MG_HR_PAC_ARM64E,
+            KIRA_MG_ENT_NONE, KIRA_MG_DOMAIN_APP_SANDBOX) != KIRA_MG_DENY_PAC_AUTH) {
+        return -92;
     }
 
     /* 12. Anti-TOCTOU copy-in validation */
