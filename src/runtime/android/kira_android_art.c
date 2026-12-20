@@ -1174,8 +1174,11 @@ static size_t kira_art_dm_build_entry(uint8_t    *dst,
                                       bool        append_cd_sig) {
     size_t name_len = strlen(name);
     size_t cd_len   = append_cd_sig ? 4U : 0U;
-    if (name_len > UINT16_MAX ||
-        30U + name_len + (size_t)comp_len + cd_len > cap) {
+    if (name_len > UINT16_MAX) {
+        return 0U;
+    }
+    size_t fixed_len = 30U + name_len + cd_len;
+    if (fixed_len > cap || (size_t)comp_len > cap - fixed_len) {
         return 0U;
     }
 

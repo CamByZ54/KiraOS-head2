@@ -160,10 +160,11 @@ static bool subrange_ok(uint64_t inner_off, uint64_t inner_sz,
     if (!range_ok(outer_off, outer_sz, UINT64_MAX)) {
         return false;
     }
-    if (inner_off < outer_off) {
+    uint64_t outer_end = outer_off + outer_sz;
+    if (inner_off < outer_off || inner_off > outer_end) {
         return false;
     }
-    return inner_sz <= (outer_off + outer_sz) - inner_off;
+    return inner_sz <= outer_end - inner_off;
 }
 
 /*

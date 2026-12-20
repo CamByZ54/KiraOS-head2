@@ -2972,9 +2972,11 @@ static uint8_t kira_ipa_int8_anomaly_score(uint32_t zip_slip_probes,
                                            uint32_t zip_bomb_probes,
                                            uint32_t invalid_macho_probes,
                                            uint32_t sig_rejects) {
-    uint32_t s = zip_slip_probes * 32U + zip_bomb_probes * 32U +
-                 invalid_macho_probes * 16U + sig_rejects * 24U;
-    return (s > 127U) ? 127U : (uint8_t)s;
+    uint64_t s = (uint64_t)(zip_slip_probes > 4U ? 4U : zip_slip_probes) * 32ULL +
+                 (uint64_t)(zip_bomb_probes > 4U ? 4U : zip_bomb_probes) * 32ULL +
+                 (uint64_t)(invalid_macho_probes > 8U ? 8U : invalid_macho_probes) * 16ULL +
+                 (uint64_t)(sig_rejects > 6U ? 6U : sig_rejects) * 24ULL;
+    return (s > 127ULL) ? 127U : (uint8_t)s;
 }
 
 /*

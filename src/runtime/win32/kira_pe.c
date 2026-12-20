@@ -1456,11 +1456,12 @@ static int validate_security_directory(const uint8_t *buf, size_t len, const kir
         if (dw_len < 8U || (size_t)dw_len > cert_size - pos) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
-        size_t padded = ((size_t)dw_len + 7U) & ~(size_t)7U;
-        if (padded >= cert_size - pos) {
+        size_t rem = cert_size - pos;
+        size_t pad = ((size_t)dw_len & 7U) ? (8U - ((size_t)dw_len & 7U)) : 0U;
+        if (pad >= rem - (size_t)dw_len) {
             break;
         }
-        pos += padded;
+        pos += (size_t)dw_len + pad;
     }
 
     return KIRA_PE_OK;

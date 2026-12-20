@@ -1830,6 +1830,14 @@ static kira_spv_status_t kira_spv_compute_proof_with_raw(const kira_spv_module_t
     return KIRA_SPV_OK;
 }
 
+/*
+ * Contract: kira_spv_compute_proof
+ *   requires:   mod != NULL && out_proof != NULL.
+ *   ensures:    computes canonical SHA-256 module proof via
+ *               kira_spv_compute_proof_with_raw with raw_sha256 == NULL.
+ *   terminates: always (bounded by capability, entry-point, and decoration counts).
+ *   effects:    writes *out_proof.
+ */
 static kira_spv_status_t kira_spv_compute_proof(const kira_spv_module_t *mod,
                                                 kira_spv_proof_t *out_proof) {
     return kira_spv_compute_proof_with_raw(mod, NULL, out_proof);
@@ -1853,7 +1861,7 @@ static kira_spv_status_t spv_fd_fill_until(int fd,
                                            size_t *buf_len,
                                            size_t needed_bytes,
                                            bool *out_eof) {
-    if (ring == NULL || buf_pos == NULL || buf_len == NULL || out_eof == NULL ||
+    if (fd < 0 || ring == NULL || buf_pos == NULL || buf_len == NULL || out_eof == NULL ||
         *buf_pos > *buf_len || *buf_len > ring_cap) {
         return KIRA_SPV_ERR_INVALID_ARG;
     }

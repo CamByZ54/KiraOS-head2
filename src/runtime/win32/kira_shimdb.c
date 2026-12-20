@@ -1843,6 +1843,12 @@ static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
                                          const char *base,
                                          const kira_shim_pe_attr_t *pe_attr,
                                          kira_shim_plan_t *out) {
+    if (!raw || !base || !out || bits_len == 0u ||
+        (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
+        bits_off > SIZE_MAX - bits_len ||
+        db_off > db_end || strtab_off > strtab_end || key64 == 0ULL) {
+        return -1;
+    }
     uint32_t table_proof = 0u;
     size_t table_span = bits_off + bits_len;
     if (!sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,

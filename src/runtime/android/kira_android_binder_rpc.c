@@ -670,6 +670,9 @@ kira_intent_err_t kira_intent_parse_uri(const char *uri, kira_intent_t *out_inte
         if (err != KIRA_INTENT_OK) {
             return err;
         }
+        if (path_has_dotdot(out_intent->path)) {
+            return KIRA_INTENT_ERR_SYNTAX;
+        }
         p = path_end;
     }
 

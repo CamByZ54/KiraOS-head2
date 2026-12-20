@@ -996,6 +996,7 @@ static bool reg_is_valid_header(const char *line, size_t len) {
 }
 
 static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anomaly_i8);
+static bool reg_is_safe_path(const char *path);
 
 /*
  * Contract: reg_parse_with_index
@@ -1185,6 +1186,13 @@ static int reg_parse_with_index(kira_reg_t *reg, const char *input, size_t len,
                 reg_set_error(err, KIRA_REG_ERR_NOMEM, line_no, pos + 1, "out of memory");
                 kira_reg_free(reg);
                 return KIRA_REG_ERR_NOMEM;
+            }
+            if (!reg_is_safe_path(unescaped_path)) {
+                free(unescaped_path);
+                reg_set_error(err, KIRA_REG_ERR_SYNTAX, line_no, pos + 1,
+                              "unsafe path segment or control character in section header");
+                kira_reg_free(reg);
+                return KIRA_REG_ERR_SYNTAX;
             }
 
             if (is_delete) {

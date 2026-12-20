@@ -1216,36 +1216,37 @@ static kira_fb_err_t kira_fb_veh_ring_register(kira_fb_veh_ring_t *ring,
     if (slot->stage != KIRA_FB_VEH_STAGE_PRE && slot->stage != KIRA_FB_VEH_STAGE_POST) {
         return KIRA_FB_ERR_INVALID;
     }
+    uint64_t seq = atomic_load_explicit(&ring->seqlock, memory_order_relaxed);
+    if ((seq & 1ULL) != 0ULL) {
+        return KIRA_FB_ERR_CONTENDED;
+    }
     if (ring->sealed != 0u) {
         return KIRA_FB_ERR_SEALED;
     }
-    if (ring->count > KIRA_FB_VEH_MAX_SLOTS) {
+    uint32_t cur_count = ring->count;
+    if (cur_count > KIRA_FB_VEH_MAX_SLOTS) {
         return KIRA_FB_ERR_INVALID;
     }
-    if (ring->count == KIRA_FB_VEH_MAX_SLOTS) {
+    if (cur_count == KIRA_FB_VEH_MAX_SLOTS) {
         return KIRA_FB_ERR_FULL;
     }
 
-    uint32_t insert_pos = ring->count;
-    for (uint32_t i = 0u; i < ring->count; ++i) {
+    uint32_t insert_pos = cur_count;
+    for (uint32_t i = 0u; i < cur_count; ++i) {
         if (slot->priority < ring->slots[i].priority) {
             insert_pos = i;
             break;
         }
     }
 
-    uint64_t seq = atomic_load_explicit(&ring->seqlock, memory_order_relaxed);
-    if ((seq & 1ULL) != 0ULL) {
-        return KIRA_FB_ERR_CONTENDED;
-    }
     atomic_store_explicit(&ring->seqlock, seq + 1ULL, memory_order_release);
     atomic_thread_fence(memory_order_release);
 
-    for (uint32_t i = ring->count; i > insert_pos; --i) {
+    for (uint32_t i = cur_count; i > insert_pos; --i) {
         ring->slots[i] = ring->slots[i - 1u];
     }
     ring->slots[insert_pos] = *slot;
-    ring->count++;
+    ring->count = cur_count + 1u;
 
     atomic_store_explicit(&ring->seqlock, seq + 2ULL, memory_order_release);
     return KIRA_FB_OK;
@@ -1591,15 +1592,17 @@ static inline bool kira_pb_ns_1hop_allowed(const kira_abins_ctx_t *abins,
 /*
  * Contract: kira_pb_section_range_valid
  *   requires:   port is valid, msg != NULL.
- *   ensures:    returns true iff either no section view is referenced (flag unset and
- *               section_len == 0) or [section_offset, section_offset + section_len)
- *               fits without overflow inside [0, port->section_size].
+ *   ensures:    returns true iff either no section view is referenced (flag unset,
+ *               section_offset == 0, and section_len == 0) or [section_offset,
+ *               section_offset + section_len) fits without overflow inside [0, port->section_size].
  *   terminates: always, in O(1) time.
  *   effects:    none (pure read-only check).
  */
 static inline bool kira_pb_section_range_valid(const kira_pb_port_t *port,
                                                const kira_pb_msg_hdr_t *msg) {
-    if ((msg->flags & KIRA_PB_MSG_FLAG_SECTION_VIEW) == 0u && msg->section_len == 0ULL) {
+    if ((msg->flags & KIRA_PB_MSG_FLAG_SECTION_VIEW) == 0u &&
+        msg->section_offset == 0ULL &&
+        msg->section_len == 0ULL) {
         return true;
     }
     if (msg->section_len == 0ULL ||

@@ -105,11 +105,15 @@ static bool mvm_reclaim_guest_ram_2m(kira_huge_buf_t *buf, size_t offset, size_t
     return kira_huge_dontneed((uint8_t *)buf->ptr + offset, len);
 }
 
+static bool mvm_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len);
+
 /*
  * requires: out_len != NULL; path is NUL-terminated or NULL
  * ensures:  returns KIRA_MVM_OK and sets *out_len < KIRA_MVM_PATH_MAX - 1
  *           iff path is absolute, non-root, free of control/backslash chars,
- *           and free of '.' / '..' traversal segments; otherwise returns error
+ *           free of '.' / '..' traversal segments, and does not start with a
+ *           forbidden host root segment (etc, sys, dev, proc, root);
+ *           otherwise returns error
  * terminates: O(min(strlen(path), KIRA_MVM_PATH_MAX))
  * effects:  writes *out_len on KIRA_MVM_OK
  */
@@ -124,6 +128,7 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
     size_t len = 0u;
     size_t seg_start = 1u;
     bool has_non_slash = false;
+    bool found_first_seg = false;
 
     while (path[len] != '\0') {
         unsigned char c = (unsigned char)path[len];
@@ -143,6 +148,12 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
                 (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.')) {
                 return KIRA_MVM_ERR_PATH_TRAVERSAL;
             }
+            if (!found_first_seg && seg_len > 0u) {
+                found_first_seg = true;
+                if (mvm_virtiofs_is_forbidden_root_seg(&path[seg_start], seg_len)) {
+                    return KIRA_MVM_ERR_INVALID_PATH;
+                }
+            }
             seg_start = len + 1u;
         }
         len++;
@@ -159,6 +170,11 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
         if ((seg_len == 1u && path[seg_start] == '.') ||
             (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.')) {
             return KIRA_MVM_ERR_PATH_TRAVERSAL;
+        }
+        if (!found_first_seg && seg_len > 0u) {
+            if (mvm_virtiofs_is_forbidden_root_seg(&path[seg_start], seg_len)) {
+                return KIRA_MVM_ERR_INVALID_PATH;
+            }
         }
     }
 
@@ -1980,7 +1996,8 @@ static int kira_mvm_l3_proof_emit(uint32_t op_count,
  * Contract: kira_mvm_l3_proof_verify
  *   requires:   true (NULL-safe).
  *   ensures:    returns true iff rec != NULL, magic/version/lane match,
- *               wx_enforced == 1, 0 <= anomaly_score_i8 < 64, and recomputed
+ *               sealed <= 1, hugepage_active <= 1, wx_enforced == 1,
+ *               0 <= anomaly_score_i8 < 64, and recomputed
  *               proof_chain_digest matches rec->proof_chain_digest.
  *   terminates: always (O(1) constant-time).
  *   effects:    none (pure read-only verification).
@@ -1990,6 +2007,8 @@ static bool kira_mvm_l3_proof_verify(const kira_l3_proof_rec_t *rec) {
         rec->magic != KIRA_MVM_L3_PROOF_MAGIC ||
         rec->version != KIRA_MVM_L3_PROOF_VERSION ||
         rec->lane_id != KIRA_MVM_L3_LANE_ID ||
+        rec->sealed > 1u ||
+        rec->hugepage_active > 1u ||
         rec->wx_enforced != 1u ||
         rec->anomaly_score_i8 < 0 ||
         rec->anomaly_score_i8 >= 64) {

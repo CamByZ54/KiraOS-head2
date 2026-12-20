@@ -686,6 +686,8 @@ static int bplist_read_str_impl(const uint8_t *buf, const bplist_trailer_t *tr,
             out_i += elen;
         } else if (reject_trunc) {
             return KIRA_PLIST_ERR_OVERFLOW;
+        } else {
+            break;
         }
     }
     dst[out_i] = '\0';
