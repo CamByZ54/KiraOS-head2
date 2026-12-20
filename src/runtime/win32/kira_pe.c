@@ -591,18 +591,77 @@ static bool delay_addr_to_rva(uint32_t val, uint32_t attrs, uint64_t image_base,
 }
 
 /*
+ * Contract: validate_delay_slot_section
+ *   requires:   info != NULL && slot_size > 0U && rva != 0U.
+ *   ensures:    returns true iff [rva, rva + slot_size) is aligned to slot_size,
+ *               does not overflow uint32_t, lies within info->size_of_image,
+ *               overlaps no executable section, and is wholly contained in a
+ *               section that is writable when require_write is true.
+ *   terminates: bounded by info->section_count (<= KIRA_PE_MAX_SECTIONS).
+ *   effects:    none.
+ */
+static bool validate_delay_slot_section(const kira_pe_info_t *info,
+                                        uint32_t rva, uint32_t slot_size,
+                                        bool require_write) {
+    if (info == NULL || slot_size == 0U || rva == 0U) {
+        return false;
+    }
+    if ((rva % slot_size) != 0U) {
+        return false;
+    }
+    if (rva > UINT32_MAX - slot_size) {
+        return false;
+    }
+    uint32_t end_rva = rva + slot_size;
+    if (info->size_of_image == 0U || end_rva > info->size_of_image) {
+        return false;
+    }
+
+    size_t count = info->section_count;
+    if (count > KIRA_PE_MAX_SECTIONS) {
+        count = KIRA_PE_MAX_SECTIONS;
+    }
+    bool contained = false;
+    for (size_t i = 0U; i < count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        uint32_t span = (s->raw_size > s->virtual_size) ? s->raw_size : s->virtual_size;
+        if (span == 0U || s->virtual_address > UINT32_MAX - span) {
+            continue;
+        }
+        uint32_t s_start = s->virtual_address;
+        uint32_t s_end   = s_start + span;
+        if (end_rva <= s_start || rva >= s_end) {
+            continue;
+        }
+        if ((s->characteristics & KIRA_PE_SCN_MEM_EXECUTE) != 0U) {
+            return false;
+        }
+        if (rva >= s_start && end_rva <= s_end) {
+            if (require_write && (s->characteristics & KIRA_PE_SCN_MEM_WRITE) == 0U) {
+                return false;
+            }
+            contained = true;
+        }
+    }
+    return contained;
+}
+
+/*
  * Contract: parse_delay_import_directory
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff delay-import directory is absent or all
- *               walked descriptors (bounded by dir_size when non-zero) terminate
- *               via a null descriptor or exact dir_size boundary and all DLL
- *               names and non-zero phmod/pIAT/pINT RVAs lie strictly within
- *               bounds; returns KIRA_PE_ERR_TRUNCATED on file truncation and
- *               KIRA_PE_ERR_OPT_HEADER on any out-of-bounds/invalid RVA/VA,
- *               partial trailing descriptor, missing/unterminated name, invalid
- *               thunk table, or hitting the 64-descriptor cap without a null
- *               terminator.
- *   terminates: bounded by at most 64 descriptors.
+ *               walked descriptors (bounded strictly by dir_size / 32 when
+ *               dir_size != 0 or (len - desc_off) / 32 otherwise, with no
+ *               arbitrary fixed descriptor cap) terminate via a null descriptor
+ *               or exact dir_size boundary; rejects PE32+ descriptors using
+ *               32-bit VA mode ((attrs & 1) == 0), validates phmod (writable,
+ *               non-executable, aligned) and pIAT (non-executable, aligned) via
+ *               validate_delay_slot_section, and validates non-zero pINT,
+ *               pBoundIAT, and pUnloadIAT thunk tables; returns
+ *               KIRA_PE_ERR_TRUNCATED on file truncation and
+ *               KIRA_PE_ERR_OPT_HEADER on any invalid descriptor/RVA/VA/slot/
+ *               name/thunk table or partial trailing descriptor.
+ *   terminates: bounded by max_descs = (dir_size != 0 ? dir_size : len - desc_off) / 32.
  *   effects:    populates info->imports and graphics/feature flags.
  */
 static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_info_t *info) {
@@ -628,28 +687,32 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
     }
 
     size_t thunk_sz = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+    size_t max_descs = (dir_size != 0U)
+                           ? ((size_t)dir_size / 32U)
+                           : ((len - desc_off) / 32U);
 
-    /* Each ImgDelayDescr is 32 bytes; offset 0 = grAttrs, 4 = szName, 8 = phmod, 12 = pIAT, 16 = pINT */
-    for (size_t i = 0U; i < 64U; i++) {
+    /* Each ImgDelayDescr is 32 bytes:
+     * 0 = grAttrs, 4 = szName, 8 = phmod, 12 = pIAT, 16 = pINT,
+     * 20 = pBoundIAT, 24 = pUnloadIAT, 28 = dwTimeStamp */
+    for (size_t i = 0U; i < max_descs; i++) {
         size_t step = i * 32U;
-        if (dir_size != 0U && step >= (size_t)dir_size) {
-            return KIRA_PE_OK;
-        }
-        if (dir_size != 0U && (size_t)dir_size - step < 32U) {
-            return KIRA_PE_ERR_OPT_HEADER;
-        }
         if (!range_ok(len, desc_off, step + 32U)) {
             return KIRA_PE_ERR_TRUNCATED;
         }
         size_t cur = desc_off + step;
 
-        uint32_t attrs     = rd_u32_le(buf, cur + 0U);
-        uint32_t name_val  = rd_u32_le(buf, cur + 4U);
-        uint32_t phmod_val = rd_u32_le(buf, cur + 8U);
-        uint32_t piat_val  = rd_u32_le(buf, cur + 12U);
-        uint32_t pint_val  = rd_u32_le(buf, cur + 16U);
+        uint32_t attrs           = rd_u32_le(buf, cur + 0U);
+        uint32_t name_val        = rd_u32_le(buf, cur + 4U);
+        uint32_t phmod_val       = rd_u32_le(buf, cur + 8U);
+        uint32_t piat_val        = rd_u32_le(buf, cur + 12U);
+        uint32_t pint_val        = rd_u32_le(buf, cur + 16U);
+        uint32_t pbound_iat_val  = rd_u32_le(buf, cur + 20U);
+        uint32_t punload_iat_val = rd_u32_le(buf, cur + 24U);
         if (attrs == 0U && name_val == 0U) {
             return KIRA_PE_OK;
+        }
+        if (info->format == KIRA_PE_FMT_PE32_PLUS && (attrs & 1U) == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
         }
         if (name_val == 0U) {
             return KIRA_PE_ERR_OPT_HEADER;
@@ -665,14 +728,14 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
         if (phmod_val != 0U) {
             uint32_t phmod_rva = 0U;
             if (!delay_addr_to_rva(phmod_val, attrs, info->image_base, &phmod_rva) ||
-                (info->size_of_image > 0U && phmod_rva >= info->size_of_image)) {
+                !validate_delay_slot_section(info, phmod_rva, (uint32_t)thunk_sz, true)) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
         }
         if (piat_val != 0U) {
             uint32_t piat_rva = 0U;
             if (!delay_addr_to_rva(piat_val, attrs, info->image_base, &piat_rva) ||
-                (info->size_of_image > 0U && piat_rva >= info->size_of_image)) {
+                !validate_delay_slot_section(info, piat_rva, (uint32_t)thunk_sz, false)) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
         }
@@ -686,13 +749,36 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
                 return rc;
             }
         }
+        if (pbound_iat_val != 0U) {
+            uint32_t pbound_rva = 0U;
+            if (!delay_addr_to_rva(pbound_iat_val, attrs, info->image_base, &pbound_rva)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            int rc = validate_import_thunk_table(buf, len, info, pbound_rva, thunk_sz);
+            if (rc != KIRA_PE_OK) {
+                return rc;
+            }
+        }
+        if (punload_iat_val != 0U) {
+            uint32_t punload_rva = 0U;
+            if (!delay_addr_to_rva(punload_iat_val, attrs, info->image_base, &punload_rva)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            int rc = validate_import_thunk_table(buf, len, info, punload_rva, thunk_sz);
+            if (rc != KIRA_PE_OK) {
+                return rc;
+            }
+        }
         char dll_name[KIRA_PE_DLL_NAME_MAX];
         if (!read_cstr_safe(buf, len, name_off, dll_name, sizeof(dll_name))) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         record_import(info, dll_name);
     }
-    return KIRA_PE_ERR_OPT_HEADER;
+    if (dir_size != 0U) {
+        return ((dir_size % 32U) != 0U) ? KIRA_PE_ERR_OPT_HEADER : KIRA_PE_OK;
+    }
+    return KIRA_PE_ERR_TRUNCATED;
 }
 
 /*
@@ -4089,6 +4175,72 @@ int kira_pe_selftest_layer3(void) {
         return -32;
     }
     (void)munmap(reloc_vma, 0x4000U);
+
+    /* Delay-import checks: valid PE32+ descriptor, VA-mode reject, executable phmod reject */
+    uint8_t dpe[2048];
+    memset(dpe, 0, sizeof(dpe));
+    wr_u16_le(dpe, 0x00U, KIRA_PE_DOS_MAGIC);
+    wr_u32_le(dpe, 0x3CU, 0x80U);
+    wr_u32_le(dpe, 0x80U, KIRA_PE_NT_SIGNATURE);
+    wr_u16_le(dpe, 0x84U, KIRA_PE_MACHINE_AMD64);
+    wr_u16_le(dpe, 0x86U, 2U);
+    wr_u16_le(dpe, 0x94U, 240U);
+    wr_u16_le(dpe, 0x96U, KIRA_PE_CHAR_EXECUTABLE_IMAGE | KIRA_PE_CHAR_LARGE_ADDR_AWARE);
+    wr_u16_le(dpe, 0x98U + 0U, KIRA_PE_MAGIC_PE32_PLUS);
+    wr_u32_le(dpe, 0x98U + 16U, 0x1000U);
+    wr_u64_le(dpe, 0x98U + 24U, image_base);
+    wr_u32_le(dpe, 0x98U + 32U, 0x1000U);
+    wr_u32_le(dpe, 0x98U + 36U, 0x0200U);
+    wr_u32_le(dpe, 0x98U + 56U, 0x3000U);
+    wr_u32_le(dpe, 0x98U + 60U, 0x0400U);
+    wr_u16_le(dpe, 0x98U + 68U, KIRA_PE_SUBSYS_WINDOWS_GUI);
+    wr_u32_le(dpe, 0x98U + 108U, KIRA_PE_MAX_DATA_DIRS);
+    wr_u32_le(dpe, 0x108U + KIRA_PE_DIR_DELAY_IMPORT * 8U + 0U, 0x2000U);
+    wr_u32_le(dpe, 0x108U + KIRA_PE_DIR_DELAY_IMPORT * 8U + 4U, 64U);
+
+    size_t ds0 = 0x98U + 240U;
+    memcpy(dpe + ds0, ".text\0\0\0", 8U);
+    wr_u32_le(dpe, ds0 + 8U, 0x0200U);
+    wr_u32_le(dpe, ds0 + 12U, 0x1000U);
+    wr_u32_le(dpe, ds0 + 16U, 0x0200U);
+    wr_u32_le(dpe, ds0 + 20U, 0x0400U);
+    wr_u32_le(dpe, ds0 + 36U, KIRA_PE_SCN_CNT_CODE | KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_EXECUTE);
+
+    size_t ds1 = ds0 + 40U;
+    memcpy(dpe + ds1, ".data\0\0\0", 8U);
+    wr_u32_le(dpe, ds1 + 8U, 0x0200U);
+    wr_u32_le(dpe, ds1 + 12U, 0x2000U);
+    wr_u32_le(dpe, ds1 + 16U, 0x0200U);
+    wr_u32_le(dpe, ds1 + 20U, 0x0600U);
+    wr_u32_le(dpe, ds1 + 36U, KIRA_PE_SCN_CNT_INIT_DATA | KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_WRITE);
+
+    /* Descriptor at file 0x600 (RVA 0x2000) */
+    wr_u32_le(dpe, 0x600U + 0U, 1U);      /* grAttrs: RVA mode */
+    wr_u32_le(dpe, 0x600U + 4U, 0x2080U); /* szName */
+    wr_u32_le(dpe, 0x600U + 8U, 0x2090U); /* phmod (RW non-exec, 8B-aligned) */
+    wr_u32_le(dpe, 0x600U + 12U, 0x20A0U); /* pIAT (non-exec, 8B-aligned) */
+    wr_u32_le(dpe, 0x600U + 16U, 0x20B0U); /* pINT */
+    wr_u32_le(dpe, 0x600U + 20U, 0x20C0U); /* pBoundIAT */
+    wr_u32_le(dpe, 0x600U + 24U, 0x20D0U); /* pUnloadIAT */
+    memcpy(dpe + 0x680U, "user32.dll", 11U);
+    wr_u64_le(dpe, 0x6B0U, 0x8000000000000001ULL); /* pINT[0] ordinal 1, pINT[1] = 0 */
+
+    if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_OK) {
+        return -37;
+    }
+
+    /* Negative: PE32+ descriptor with (attrs & 1U) == 0U (32-bit VA mode) */
+    wr_u32_le(dpe, 0x600U + 0U, 0U);
+    if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_ERR_OPT_HEADER) {
+        return -38;
+    }
+
+    /* Negative: executable phmod pointing into .text (RX) */
+    wr_u32_le(dpe, 0x600U + 0U, 1U);
+    wr_u32_le(dpe, 0x600U + 8U, 0x1000U);
+    if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_ERR_OPT_HEADER) {
+        return -39;
+    }
 
     return 0;
 }

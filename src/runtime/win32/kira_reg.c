@@ -3045,6 +3045,431 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
     return KIRA_REG_OK;
 }
 
+#define KIRA_NT_RECOVERY_RECEIPT_MAGIC 0x5247524Bu /* "KRGR" LE */
+#define KIRA_NT_SECTOR_BYTES           512u
+#define KIRA_NT_HIVE_TYPE_LOG          1u
+#define KIRA_NT_DIRT_SIG               0x54524944u /* "DIRT" LE */
+#define KIRA_NT_DIRT_OFFSET            0x200u      /* Dirty vector start in NT .LOG */
+
+typedef struct {
+    uint32_t magic;            /* KIRA_NT_RECOVERY_RECEIPT_MAGIC ("KRGR" LE) */
+    uint32_t status_code;      /* KIRA_REG_OK (0) or (uint32_t)KIRA_REG_ERR_* */
+    uint32_t seq_pre;          /* Hive Sequence1 before recovery */
+    uint32_t seq_post;         /* Hive Sequence1 after recovery */
+    uint32_t dirty_sectors;    /* Number of 512 B dirty sectors replayed */
+    uint32_t hbin_count;       /* Number of validated "hbin" blocks */
+    uint32_t allocated_bytes;  /* Sum of allocated cell bytes across hbins */
+    uint32_t free_bytes;       /* Sum of free cell bytes across hbins */
+    uint32_t crc32c_pre;       /* Castagnoli CRC32C of caller hive_buf[0..hive_len) */
+    uint32_t crc32c_post;      /* Castagnoli CRC32C of staged/recovered hive */
+    uint32_t log_replayed;     /* 1 if NT .LOG dirty sectors were replayed, 0 otherwise */
+    uint32_t reserved0;        /* 0 (explicit 8-byte alignment padding) */
+    uint64_t receipt_fnv1a;    /* Deterministic FNV-1a 64-bit over receipt fields */
+    int8_t   anomaly_i8;       /* 0-float INT8 anomaly in [0, 127]; 127 fail-closed */
+    uint8_t  huge_tier;        /* kira_huge_tier_t used for staging allocation */
+    uint8_t  reserved1[6];     /* 0 */
+} kira_nt_recovery_receipt_t;
+
+_Static_assert(sizeof(kira_nt_recovery_receipt_t) <= 64u,
+               "kira_nt_recovery_receipt_t must be <= 64 B");
+_Static_assert(sizeof(kira_nt_recovery_receipt_t) == 64u,
+               "kira_nt_recovery_receipt_t layout must be 64 B");
+
+/*
+ * Contract: reg_nt_header_xor_checksum
+ *   requires:   hdr != NULL pointing to >= 512 readable bytes.
+ *   ensures:    computes NT base-block XOR checksum over words [0..126] with
+ *               NT sentinel remapping (0xFFFFFFFF -> 0xFFFFFFFE, 0 -> 1).
+ *   terminates: exactly 127 iterations.
+ *   effects:    none (pure).
+ */
+static uint32_t reg_nt_header_xor_checksum(const uint8_t *hdr) {
+    uint32_t xor_sum = 0u;
+    for (size_t w = 0u; w < 127u; ++w) {
+        xor_sum ^= reg_read_le32(hdr + (w * 4u));
+    }
+    if (xor_sum == 0xFFFFFFFFu) {
+        xor_sum = 0xFFFFFFFEu;
+    } else if (xor_sum == 0u) {
+        xor_sum = 1u;
+    }
+    return xor_sum;
+}
+
+/*
+ * Contract: reg_fnv1a_64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns deterministic 64-bit FNV-1a digest of data[0..len).
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
+static uint64_t reg_fnv1a_64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: reg_nt_receipt_seal
+ *   requires:   r != NULL.
+ *   ensures:    sets r->magic = KIRA_NT_RECOVERY_RECEIPT_MAGIC, clears reserved bytes,
+ *               and computes deterministic FNV-1a 64-bit digest into r->receipt_fnv1a.
+ *   terminates: O(1).
+ *   effects:    mutates *r.
+ */
+static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
+    r->magic = KIRA_NT_RECOVERY_RECEIPT_MAGIC;
+    r->reserved0 = 0u;
+    memset(r->reserved1, 0, sizeof(r->reserved1));
+    uint64_t h = reg_fnv1a_64(r, offsetof(kira_nt_recovery_receipt_t, receipt_fnv1a));
+    uint8_t tail[2];
+    tail[0] = (uint8_t)r->anomaly_i8;
+    tail[1] = r->huge_tier;
+    for (size_t i = 0u; i < sizeof(tail); ++i) {
+        h ^= (uint64_t)tail[i];
+        h *= 1099511628211ULL;
+    }
+    r->receipt_fnv1a = h;
+}
+
+/*
+ * Contract: kira_nt_hive_recover_and_verify
+ *   requires:   hive_buf may be NULL; log_buf may be NULL; out_receipt may be NULL.
+ *   ensures:    never mutates caller hive_buf or log_buf; stages hive_buf into a fresh
+ *               kira_huge_alloc_tier() buffer (KIRA_HUGE_TIER_2M when >= 2 MiB, else
+ *               KIRA_HUGE_TIER_64K; NO 4 MiB cap, 0 >= 64 KiB stack frames).
+ *               When log_buf != NULL, validates NT .LOG "regf"/Type==1/XOR checksum,
+ *               Sequence1 == Sequence2, "DIRT" dirty-vector signature, and all dirty
+ *               512 B sector source/destination bounds before replaying any sector
+ *               atomically into the staged copy (fail-closed, zero partial state on error).
+ *               Verifies every "hbin" header and enforces allocated + freespace + 32u ==
+ *               hbin_size and exact cell_off == hbin_size. Computes Castagnoli CRC32C
+ *               pre/post, 0-float INT8 anomaly_i8 (127 fail-closed), and deterministic
+ *               receipt_fnv1a sealed with KIRA_NT_RECOVERY_RECEIPT_MAGIC ("KRGR").
+ *   terminates: bounded by hive_len and log_len (two-pass log check + single hbin pass).
+ *   effects:    allocates and releases temporary staged buffer via kira_huge_alloc_tier /
+ *               kira_huge_free; writes optional *out_receipt. Zero mutation of caller buffers.
+ */
+static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_len,
+                                           const uint8_t *log_buf, size_t log_len,
+                                           kira_nt_recovery_receipt_t *out_receipt) {
+    kira_nt_recovery_receipt_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.anomaly_i8 = 127;
+
+    kira_huge_buf_t stage;
+    memset(&stage, 0, sizeof(stage));
+
+    int rc = KIRA_REG_OK;
+    if (!hive_buf) {
+        rc = KIRA_REG_ERR_ARGS;
+        goto fail;
+    }
+    if (hive_len < (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+        rc = KIRA_REG_ERR_SYNTAX;
+        goto fail;
+    }
+
+    rec.crc32c_pre = kira_hive_crc32c(hive_buf, hive_len);
+
+    kira_huge_tier_t tier = (hive_len >= KIRA_HUGEPAGE_SIZE)
+                                ? KIRA_HUGE_TIER_2M
+                                : KIRA_HUGE_TIER_64K;
+    if (!kira_huge_alloc_tier(hive_len, tier, false, &stage) || !stage.ptr) {
+        rc = KIRA_REG_ERR_NOMEM;
+        goto fail;
+    }
+    rec.huge_tier = (uint8_t)tier;
+
+    uint8_t *staged = (uint8_t *)stage.ptr;
+    memcpy(staged, hive_buf, hive_len);
+
+    if (reg_read_le32(staged + 0x00u) != KIRA_NT_REGF_MAGIC) {
+        rc = KIRA_REG_ERR_SYNTAX;
+        goto fail;
+    }
+    uint32_t seq1 = reg_read_le32(staged + 0x04u);
+    uint32_t seq2 = reg_read_le32(staged + 0x08u);
+    rec.seq_pre = seq1;
+    rec.seq_post = seq1;
+    if (seq1 != seq2) {
+        rc = KIRA_REG_ERR_IO;
+        goto fail;
+    }
+
+    uint32_t bins_size = reg_read_le32(staged + 0x28u);
+    if ((bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
+        rc = KIRA_REG_ERR_SYNTAX;
+        goto fail;
+    }
+    if ((size_t)bins_size > hive_len - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+        rc = KIRA_REG_ERR_OVERFLOW;
+        goto fail;
+    }
+
+    int32_t score = 0;
+    if (log_buf != NULL) {
+        if (log_len < (size_t)KIRA_NT_DIRT_OFFSET + 4u) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+        if (reg_read_le32(log_buf + 0x00u) != KIRA_NT_REGF_MAGIC) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+        uint32_t log_seq1 = reg_read_le32(log_buf + 0x04u);
+        uint32_t log_seq2 = reg_read_le32(log_buf + 0x08u);
+        uint32_t log_type = reg_read_le32(log_buf + 0x1Cu);
+        uint32_t log_bins_size = reg_read_le32(log_buf + 0x28u);
+        uint32_t log_cksum = reg_read_le32(log_buf + 0x1FCu);
+        if (log_type != KIRA_NT_HIVE_TYPE_LOG) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+        if (log_seq1 != log_seq2) {
+            rc = KIRA_REG_ERR_IO;
+            goto fail;
+        }
+        if (log_cksum != reg_nt_header_xor_checksum(log_buf)) {
+            rc = KIRA_REG_ERR_IO;
+            goto fail;
+        }
+        if (log_bins_size != bins_size ||
+            (log_bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+        if (reg_read_le32(log_buf + KIRA_NT_DIRT_OFFSET) != KIRA_NT_DIRT_SIG) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+
+        size_t bitmap_off = (size_t)KIRA_NT_DIRT_OFFSET + 4u;
+        size_t bitmap_bytes = (size_t)(bins_size / KIRA_NT_HIVE_BLOCK_BYTES);
+        if (bitmap_bytes > log_len - bitmap_off) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+        size_t hdr_end = bitmap_off + bitmap_bytes;
+        if (hdr_end > SIZE_MAX - (size_t)(KIRA_NT_SECTOR_BYTES - 1u)) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+        size_t data_off = (hdr_end + (size_t)(KIRA_NT_SECTOR_BYTES - 1u)) &
+                          ~(size_t)(KIRA_NT_SECTOR_BYTES - 1u);
+        if (data_off > log_len) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+
+        /* Pass 1: validate every dirty sector's src/dst bounds before mutating staged */
+        const uint8_t *bitmap = log_buf + bitmap_off;
+        uint32_t dirty_count = 0u;
+        size_t check_off = data_off;
+        for (size_t bi = 0u; bi < bitmap_bytes; ++bi) {
+            uint8_t byte_val = bitmap[bi];
+            if (byte_val == 0u) {
+                continue;
+            }
+            for (size_t bit = 0u; bit < 8u; ++bit) {
+                if ((byte_val & (uint8_t)(1u << bit)) == 0u) {
+                    continue;
+                }
+                size_t sector_idx = (bi * 8u) + bit;
+                if (sector_idx > (SIZE_MAX - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) /
+                                     (size_t)KIRA_NT_SECTOR_BYTES) {
+                    rc = KIRA_REG_ERR_OVERFLOW;
+                    goto fail;
+                }
+                size_t dst_off = (size_t)KIRA_NT_HIVE_BLOCK_BYTES +
+                                 (sector_idx * (size_t)KIRA_NT_SECTOR_BYTES);
+                if (dst_off > hive_len ||
+                    hive_len - dst_off < (size_t)KIRA_NT_SECTOR_BYTES) {
+                    rc = KIRA_REG_ERR_OVERFLOW;
+                    goto fail;
+                }
+                if (check_off > log_len ||
+                    log_len - check_off < (size_t)KIRA_NT_SECTOR_BYTES) {
+                    rc = KIRA_REG_ERR_OVERFLOW;
+                    goto fail;
+                }
+                check_off += (size_t)KIRA_NT_SECTOR_BYTES;
+                if (dirty_count == UINT32_MAX) {
+                    rc = KIRA_REG_ERR_OVERFLOW;
+                    goto fail;
+                }
+                dirty_count++;
+            }
+        }
+
+        /* Pass 2: atomic replay into staged copy */
+        size_t src_off = data_off;
+        for (size_t bi = 0u; bi < bitmap_bytes; ++bi) {
+            uint8_t byte_val = bitmap[bi];
+            if (byte_val == 0u) {
+                continue;
+            }
+            for (size_t bit = 0u; bit < 8u; ++bit) {
+                if ((byte_val & (uint8_t)(1u << bit)) == 0u) {
+                    continue;
+                }
+                size_t sector_idx = (bi * 8u) + bit;
+                size_t dst_off = (size_t)KIRA_NT_HIVE_BLOCK_BYTES +
+                                 (sector_idx * (size_t)KIRA_NT_SECTOR_BYTES);
+                memcpy(staged + dst_off, log_buf + src_off, (size_t)KIRA_NT_SECTOR_BYTES);
+                src_off += (size_t)KIRA_NT_SECTOR_BYTES;
+            }
+        }
+
+        /* Update staged base block sequence and XOR checksum */
+        uint32_t post_seq = log_seq1;
+        staged[0x04u] = (uint8_t)(post_seq & 0xFFu);
+        staged[0x05u] = (uint8_t)((post_seq >> 8) & 0xFFu);
+        staged[0x06u] = (uint8_t)((post_seq >> 16) & 0xFFu);
+        staged[0x07u] = (uint8_t)((post_seq >> 24) & 0xFFu);
+        staged[0x08u] = staged[0x04u];
+        staged[0x09u] = staged[0x05u];
+        staged[0x0Au] = staged[0x06u];
+        staged[0x0Bu] = staged[0x07u];
+        uint32_t new_cksum = reg_nt_header_xor_checksum(staged);
+        staged[0x1FCu] = (uint8_t)(new_cksum & 0xFFu);
+        staged[0x1FDu] = (uint8_t)((new_cksum >> 8) & 0xFFu);
+        staged[0x1FEu] = (uint8_t)((new_cksum >> 16) & 0xFFu);
+        staged[0x1FFu] = (uint8_t)((new_cksum >> 24) & 0xFFu);
+
+        rec.seq_post = post_seq;
+        rec.dirty_sectors = dirty_count;
+        rec.log_replayed = 1u;
+    }
+
+    /* Validate staged base block fields */
+    uint32_t major_ver = reg_read_le32(staged + 0x14u);
+    uint32_t root_cell_off = reg_read_le32(staged + 0x24u);
+    if (rec.seq_post == 0u) {
+        score += 8;
+    }
+    if (major_ver != 1u) {
+        score += 16;
+    }
+    if (bins_size == 0u || root_cell_off >= bins_size) {
+        score += 16;
+    }
+    if (reg_read_le32(staged + 0x1FCu) != reg_nt_header_xor_checksum(staged)) {
+        score += 12;
+    }
+
+    /* Validate every hbin block and exact cell/freespace accounting */
+    size_t rel_off = 0u;
+    uint32_t hbin_count = 0u;
+    uint64_t total_alloc = 0u;
+    uint64_t total_free = 0u;
+    while (rel_off < (size_t)bins_size) {
+        size_t rem_bins = (size_t)bins_size - rel_off;
+        if (rem_bins < (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+        const uint8_t *hbin = staged + (size_t)KIRA_NT_HIVE_BLOCK_BYTES + rel_off;
+        if (reg_read_le32(hbin + 0x00u) != KIRA_NT_HBIN_MAGIC) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+        uint32_t hbin_file_off = reg_read_le32(hbin + 0x04u);
+        uint32_t hbin_size = reg_read_le32(hbin + 0x08u);
+        if ((size_t)hbin_file_off != rel_off) {
+            rc = KIRA_REG_ERR_IO;
+            goto fail;
+        }
+        if (hbin_size < KIRA_NT_HIVE_BLOCK_BYTES ||
+            (hbin_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u ||
+            (size_t)hbin_size > rem_bins) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+
+        size_t cell_off = (size_t)KIRA_NT_HBIN_HDR_BYTES;
+        uint64_t hbin_alloc = 0u;
+        uint64_t hbin_free = 0u;
+        while (cell_off < (size_t)hbin_size) {
+            size_t hbin_rem = (size_t)hbin_size - cell_off;
+            if (hbin_rem < 4u) {
+                rc = KIRA_REG_ERR_OVERFLOW;
+                goto fail;
+            }
+            uint32_t raw_cell_sz = reg_read_le32(hbin + cell_off);
+            bool is_alloc = (raw_cell_sz & 0x80000000u) != 0u;
+            uint32_t abs_sz = is_alloc ? (0u - raw_cell_sz) : raw_cell_sz;
+            if (abs_sz < 4u || (size_t)abs_sz > hbin_rem) {
+                rc = KIRA_REG_ERR_OVERFLOW;
+                goto fail;
+            }
+            if ((abs_sz & 7u) != 0u) {
+                score += 8;
+            }
+            if (is_alloc) {
+                hbin_alloc += (uint64_t)abs_sz;
+            } else {
+                hbin_free += (uint64_t)abs_sz;
+            }
+            cell_off += (size_t)abs_sz;
+        }
+        if (cell_off != (size_t)hbin_size ||
+            hbin_alloc + hbin_free + (uint64_t)KIRA_NT_HBIN_HDR_BYTES != (uint64_t)hbin_size) {
+            rc = KIRA_REG_ERR_OVERFLOW;
+            goto fail;
+        }
+
+        total_alloc += hbin_alloc;
+        total_free += hbin_free;
+        hbin_count++;
+        rel_off += (size_t)hbin_size;
+    }
+
+    if (score < 0) {
+        score = 0;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    rec.hbin_count = hbin_count;
+    rec.allocated_bytes = (total_alloc > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_alloc;
+    rec.free_bytes = (total_free > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_free;
+    rec.crc32c_post = kira_hive_crc32c(staged, hive_len);
+    rec.anomaly_i8 = (int8_t)score;
+
+    if (score >= 64) {
+        rc = KIRA_REG_ERR_IO;
+        goto fail;
+    }
+
+    rec.status_code = (uint32_t)KIRA_REG_OK;
+    reg_nt_receipt_seal(&rec);
+    if (out_receipt) {
+        *out_receipt = rec;
+    }
+    kira_huge_free(&stage);
+    return KIRA_REG_OK;
+
+fail:
+    if (stage.ptr) {
+        memset(stage.ptr, 0, hive_len);
+        kira_huge_free(&stage);
+    }
+    rec.status_code = (uint32_t)rc;
+    rec.dirty_sectors = 0u;
+    rec.log_replayed = 0u;
+    rec.anomaly_i8 = 127;
+    reg_nt_receipt_seal(&rec);
+    if (out_receipt) {
+        *out_receipt = rec;
+    }
+    return rc;
+}
+
 #define KIRA_NT_IDX_SIG_IR        0x6972u /* 'ir' / "ri" index root */
 #define KIRA_NT_IDX_SIG_IL        0x696Cu /* 'il' / "li" index leaf */
 #define KIRA_NT_IDX_SIG_FL        0x666Cu /* 'fl' / "lf" fast leaf */
@@ -5056,6 +5481,97 @@ int kira_hive_v2_selftest(void) {
         return -33;
     }
 
+    /* Validate Study 151 Lane 2: "KRGR" NT hive recovery, truncated log & hbin accounting */
+    uint8_t *nt_clean = (uint8_t *)calloc(1u, 8192u);
+    uint8_t *nt_log = (uint8_t *)calloc(1u, 1536u);
+    if (!nt_clean || !nt_log) {
+        free(nt_clean);
+        free(nt_log);
+        free(nt_buf);
+        return -41;
+    }
+    /* Base clean hive: "regf", seq1=seq2=1, major=1, root_cell=0x20, bins_size=4096 */
+    nt_clean[0] = 'r'; nt_clean[1] = 'e'; nt_clean[2] = 'g'; nt_clean[3] = 'f';
+    nt_clean[4] = 1u; nt_clean[8] = 1u;
+    nt_clean[0x14] = 1u;
+    nt_clean[0x24] = 0x20u;
+    nt_clean[0x29] = 0x10u; /* 4096 LE */
+    uint32_t clean_cksum = reg_nt_header_xor_checksum(nt_clean);
+    nt_clean[0x1FC] = (uint8_t)(clean_cksum & 0xFFu);
+    nt_clean[0x1FD] = (uint8_t)((clean_cksum >> 8) & 0xFFu);
+    nt_clean[0x1FE] = (uint8_t)((clean_cksum >> 16) & 0xFFu);
+    nt_clean[0x1FF] = (uint8_t)((clean_cksum >> 24) & 0xFFu);
+    /* "hbin" at 0x1000: size=4096, alloc cell 32 B (-32) at +0x20, free cell 4032 B at +0x40 */
+    nt_clean[0x1000] = 'h'; nt_clean[0x1001] = 'b'; nt_clean[0x1002] = 'i'; nt_clean[0x1003] = 'n';
+    nt_clean[0x1009] = 0x10u;
+    memcpy(nt_clean + 0x1020u, neg32, 4u);
+    nt_clean[0x1040] = 0xC0u; nt_clean[0x1041] = 0x0Fu; /* 4032 LE: 32 + 4032 + 32 == 4096 */
+    uint32_t caller_crc = kira_hive_crc32c(nt_clean, 8192u);
+
+    /* NT .LOG: "regf", seq1=seq2=2, Type=1, bins_size=4096, "DIRT" bitmap=0x01, sector 0 at 0x400 */
+    nt_log[0] = 'r'; nt_log[1] = 'e'; nt_log[2] = 'g'; nt_log[3] = 'f';
+    nt_log[4] = 2u; nt_log[8] = 2u;
+    nt_log[0x14] = 1u;
+    nt_log[0x1C] = KIRA_NT_HIVE_TYPE_LOG;
+    nt_log[0x29] = 0x10u; /* 4096 LE */
+    uint32_t log_cksum = reg_nt_header_xor_checksum(nt_log);
+    nt_log[0x1FC] = (uint8_t)(log_cksum & 0xFFu);
+    nt_log[0x1FD] = (uint8_t)((log_cksum >> 8) & 0xFFu);
+    nt_log[0x1FE] = (uint8_t)((log_cksum >> 16) & 0xFFu);
+    nt_log[0x1FF] = (uint8_t)((log_cksum >> 24) & 0xFFu);
+    nt_log[0x200] = 'D'; nt_log[0x201] = 'I'; nt_log[0x202] = 'R'; nt_log[0x203] = 'T';
+    nt_log[0x204] = 0x01u; /* sector 0 dirty */
+    /* Sector 0 payload: "hbin" 4096, alloc cell 64 B (-64 = 0xFFFFFFC0) at +0x20, free 4000 B at +0x60 */
+    memcpy(nt_log + 0x400u, nt_clean + 0x1000u, 512u);
+    uint8_t neg64[4] = { 0xC0u, 0xFFu, 0xFFu, 0xFFu };
+    memcpy(nt_log + 0x420u, neg64, 4u);
+    nt_log[0x424u] = 'n'; nt_log[0x425u] = 'k';
+    nt_log[0x440u] = 0u; nt_log[0x441u] = 0u; /* clear old free header inside sector 0 */
+    nt_log[0x460u] = 0xA0u; nt_log[0x461u] = 0x0Fu; /* 4000 LE: 64 + 4000 + 32 == 4096 */
+
+    kira_nt_recovery_receipt_t krgr;
+    memset(&krgr, 0, sizeof(krgr));
+    if (kira_nt_hive_recover_and_verify(nt_clean, 8192u, nt_log, 1536u, &krgr) != KIRA_REG_OK ||
+        krgr.magic != KIRA_NT_RECOVERY_RECEIPT_MAGIC ||
+        krgr.status_code != (uint32_t)KIRA_REG_OK ||
+        krgr.seq_pre != 1u || krgr.seq_post != 2u ||
+        krgr.dirty_sectors != 1u || krgr.log_replayed != 1u ||
+        krgr.hbin_count != 1u || krgr.allocated_bytes != 64u || krgr.free_bytes != 4000u ||
+        krgr.anomaly_i8 != 0 || krgr.crc32c_pre != caller_crc ||
+        krgr.crc32c_post == krgr.crc32c_pre || krgr.receipt_fnv1a == 0u ||
+        kira_hive_crc32c(nt_clean, 8192u) != caller_crc) {
+        free(nt_clean);
+        free(nt_log);
+        free(nt_buf);
+        return -42;
+    }
+
+    /* Truncated NT .LOG must fail closed with anomaly_i8 = 127 and zero partial state */
+    memset(&krgr, 0, sizeof(krgr));
+    if (kira_nt_hive_recover_and_verify(nt_clean, 8192u, nt_log, 1535u, &krgr) == KIRA_REG_OK ||
+        krgr.magic != KIRA_NT_RECOVERY_RECEIPT_MAGIC ||
+        krgr.anomaly_i8 != 127 || krgr.dirty_sectors != 0u || krgr.log_replayed != 0u ||
+        kira_hive_crc32c(nt_clean, 8192u) != caller_crc) {
+        free(nt_clean);
+        free(nt_log);
+        free(nt_buf);
+        return -43;
+    }
+
+    /* Corrupted hbin accounting (32 + 4024 + 32 != 4096) must fail closed with anomaly_i8 = 127 */
+    nt_clean[0x1040] = 0xB8u; nt_clean[0x1041] = 0x0Fu; /* 4024 LE */
+    memset(&krgr, 0, sizeof(krgr));
+    if (kira_nt_hive_recover_and_verify(nt_clean, 8192u, NULL, 0u, &krgr) == KIRA_REG_OK ||
+        krgr.magic != KIRA_NT_RECOVERY_RECEIPT_MAGIC ||
+        krgr.anomaly_i8 != 127 || krgr.dirty_sectors != 0u || krgr.log_replayed != 0u) {
+        free(nt_clean);
+        free(nt_log);
+        free(nt_buf);
+        return -44;
+    }
+
+    free(nt_clean);
+    free(nt_log);
     free(nt_buf);
     return 0;
 }

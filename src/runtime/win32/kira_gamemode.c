@@ -2015,6 +2015,211 @@ int kira_gm_step_contract(kira_gm_slot_t *slot,
     return KIRA_GM_OK;
 }
 
+/* --- Study 151 Lane 6: NT5-inspired QoS & thermal dwell hysteresis --- */
+
+#define KIRA_GM_THERMAL_TRIP_MC   92000
+#define KIRA_GM_THERMAL_CLEAR_MC  87000
+#define KIRA_GM_THERMAL_DWELL_MS  2000ULL
+#define KIRA_GM_BOOST_CEIL        15u
+#define KIRA_GM_ECO_UCLAMP_MAX    384u
+#define KIRA_GM_ECO_CGROUP_WEIGHT 50u
+#define KIRA_GM_FNV1A64_OFFSET    14695981039346656037ULL
+#define KIRA_GM_FNV1A64_PRIME     1099511628211ULL
+
+typedef enum kira_gm_qos_class {
+    KIRA_GM_QOS_BACKGROUND_ECO = 0,
+    KIRA_GM_QOS_NORMAL         = 1,
+    KIRA_GM_QOS_INTERACTIVE    = 2,
+    KIRA_GM_QOS_GAME_REALTIME  = 3
+} kira_gm_qos_class_t;
+
+typedef struct kira_gm_qos_state {
+    uint64_t proof_digest;
+    uint64_t seq;
+    uint64_t thermal_trip_ms;
+    uint64_t cool_since_ms;
+    uint32_t fg_quantum_ns;
+    int32_t  last_temp_mc;
+    uint16_t uclamp_max;
+    uint16_t cgroup_weight;
+    uint16_t ioprio_encoded;
+    uint8_t  qos_class;
+    uint8_t  quantum_sep;
+    uint8_t  dyn_boost;
+    uint8_t  thermal_latched;
+    uint8_t  cool_pending;
+    uint8_t  ioprio_class;
+    uint8_t  reserved[4];
+} kira_gm_qos_state_t;
+
+_Static_assert(sizeof(kira_gm_qos_state_t) <= 64u,
+               "kira_gm_qos_state_t must fit in <= 64 bytes");
+
+static uint64_t kira_gm_fnv1a64_byte(uint64_t h, uint8_t b) {
+    h ^= (uint64_t)b;
+    h *= KIRA_GM_FNV1A64_PRIME;
+    return h;
+}
+
+static uint64_t kira_gm_fnv1a64_u64(uint64_t h, uint64_t v) {
+    for (unsigned int i = 0u; i < 8u; ++i) {
+        h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> (i * 8u)) & 0xFFu));
+    }
+    return h;
+}
+
+static uint64_t kira_gm_fnv1a64_u32(uint64_t h, uint32_t v) {
+    for (unsigned int i = 0u; i < 4u; ++i) {
+        h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> (i * 8u)) & 0xFFu));
+    }
+    return h;
+}
+
+static uint64_t kira_gm_fnv1a64_u16(uint64_t h, uint16_t v) {
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)(v & 0xFFu));
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> 8u) & 0xFFu));
+    return h;
+}
+
+/*
+ * Contract: kira_gm_qos_step_l3
+ *   requires:   st != NULL, st->seq < UINT64_MAX,
+ *               qos_class in [KIRA_GM_QOS_BACKGROUND_ECO, KIRA_GM_QOS_GAME_REALTIME],
+ *               temp_mc in [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC],
+ *               quantum_sep in {0, 1, 2}.
+ *   ensures:    pure ISO C11 (0 heap, 0 float, 0 syscalls, < 128 B stack);
+ *               applies NT5-style thermal dwell hysteresis (trip >= 92000 mC,
+ *               clear <= 87000 mC AND dwell >= 2000 ms), selects
+ *               fg_quantum_ns from {2ms, 3ms, 4ms} by quantum_sep, enforces
+ *               dyn_boost <= KIRA_GM_BOOST_CEIL (15), enforces EcoQoS tuple
+ *               (uclamp_max <= 384, cgroup_weight <= 50, IOPRIO_CLASS_IDLE),
+ *               and chains deterministic FNV-1a proof_digest with seq + 1.
+ *   terminates: constant time O(1).
+ *   effects:    mutates *st only.
+ */
+int kira_gm_qos_step_l3(kira_gm_qos_state_t *st,
+                        kira_gm_qos_class_t qos_class,
+                        int32_t temp_mc,
+                        uint64_t now_ms,
+                        uint8_t quantum_sep,
+                        uint8_t requested_boost,
+                        bool on_battery) {
+    static const uint32_t k_fg_quantum_ns[3] = {
+        2000000u, /* 2 ms */
+        3000000u, /* 3 ms */
+        4000000u  /* 4 ms */
+    };
+
+    if (st == NULL || st->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if ((unsigned int)qos_class > (unsigned int)KIRA_GM_QOS_GAME_REALTIME) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (temp_mc < KIRA_GM_TEMP_MIN_MC || temp_mc > KIRA_GM_TEMP_MAX_MC) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (quantum_sep > 2u) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    /* Thermal dwell hysteresis mirroring NT5 po/thermal.c */
+    if (temp_mc >= KIRA_GM_THERMAL_TRIP_MC) {
+        if (st->thermal_latched == 0u) {
+            st->thermal_latched = 1u;
+            st->thermal_trip_ms = now_ms;
+        }
+        st->cool_pending = 0u;
+        st->cool_since_ms = 0ULL;
+    } else if (st->thermal_latched != 0u) {
+        if (temp_mc <= KIRA_GM_THERMAL_CLEAR_MC) {
+            if (st->cool_pending == 0u) {
+                st->cool_pending = 1u;
+                st->cool_since_ms = now_ms;
+            } else if (now_ms >= st->cool_since_ms &&
+                       (now_ms - st->cool_since_ms) >= KIRA_GM_THERMAL_DWELL_MS) {
+                st->thermal_latched = 0u;
+                st->cool_pending = 0u;
+                st->cool_since_ms = 0ULL;
+            }
+        } else {
+            st->cool_pending = 0u;
+            st->cool_since_ms = 0ULL;
+        }
+    }
+
+    st->last_temp_mc = temp_mc;
+    st->qos_class = (uint8_t)qos_class;
+    st->quantum_sep = quantum_sep;
+    st->fg_quantum_ns = k_fg_quantum_ns[quantum_sep];
+
+    /* Dynamic boost strictly < 16 (KIRA_GM_BOOST_CEIL = 15) */
+    uint8_t boost = requested_boost;
+    if (boost > KIRA_GM_BOOST_CEIL) {
+        boost = KIRA_GM_BOOST_CEIL;
+    }
+    int8_t pressure = kira_gm_thermal_headroom_i8(temp_mc, on_battery, 1u);
+    if (st->thermal_latched != 0u || qos_class == KIRA_GM_QOS_BACKGROUND_ECO) {
+        boost = 0u;
+    } else if (pressure >= 64 && boost > 4u) {
+        boost = 4u;
+    }
+    st->dyn_boost = boost;
+
+    switch (qos_class) {
+        case KIRA_GM_QOS_BACKGROUND_ECO:
+            st->uclamp_max = KIRA_GM_ECO_UCLAMP_MAX;
+            st->cgroup_weight = KIRA_GM_ECO_CGROUP_WEIGHT;
+            st->ioprio_class = (uint8_t)KIRA_GM_IOPRIO_CLASS_IDLE;
+            st->ioprio_encoded = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_IDLE, 7u);
+            break;
+        case KIRA_GM_QOS_NORMAL:
+            st->uclamp_max = st->thermal_latched ? 640u : 896u;
+            st->cgroup_weight = st->thermal_latched ? 100u : 150u;
+            st->ioprio_class = (uint8_t)KIRA_GM_IOPRIO_CLASS_BE;
+            st->ioprio_encoded = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_BE, 4u);
+            break;
+        case KIRA_GM_QOS_INTERACTIVE:
+            st->uclamp_max = st->thermal_latched ? 768u : 1024u;
+            st->cgroup_weight = st->thermal_latched ? 150u : 250u;
+            st->ioprio_class = (uint8_t)KIRA_GM_IOPRIO_CLASS_BE;
+            st->ioprio_encoded = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_BE, 2u);
+            break;
+        case KIRA_GM_QOS_GAME_REALTIME:
+        default:
+            st->uclamp_max = st->thermal_latched ? 768u : 1024u;
+            st->cgroup_weight = st->thermal_latched
+                ? 200u
+                : (uint16_t)KIRA_GM_CGROUP_WEIGHT_ACTIVE;
+            st->ioprio_class = st->thermal_latched
+                ? (uint8_t)KIRA_GM_IOPRIO_CLASS_BE
+                : (uint8_t)KIRA_GM_IOPRIO_CLASS_RT;
+            st->ioprio_encoded = kira_gm_ioprio_encode(
+                (kira_gm_ioprio_class_t)st->ioprio_class,
+                st->thermal_latched ? 4u : 0u);
+            break;
+    }
+
+    uint64_t h = (st->seq == 0ULL && st->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : st->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, st->seq);
+    h = kira_gm_fnv1a64_byte(h, st->qos_class);
+    h = kira_gm_fnv1a64_byte(h, st->quantum_sep);
+    h = kira_gm_fnv1a64_byte(h, st->dyn_boost);
+    h = kira_gm_fnv1a64_byte(h, st->thermal_latched);
+    h = kira_gm_fnv1a64_byte(h, st->cool_pending);
+    h = kira_gm_fnv1a64_u32(h, (uint32_t)st->last_temp_mc);
+    h = kira_gm_fnv1a64_u32(h, st->fg_quantum_ns);
+    h = kira_gm_fnv1a64_u16(h, st->uclamp_max);
+    h = kira_gm_fnv1a64_u16(h, st->cgroup_weight);
+    h = kira_gm_fnv1a64_u16(h, st->ioprio_encoded);
+    h = kira_gm_fnv1a64_byte(h, st->ioprio_class);
+    st->proof_digest = h;
+    st->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -2170,6 +2375,49 @@ int main(void) {
     GM_ST_ASSERT(kira_gm_step_contract(&slot, true, INT8_MAX) == KIRA_GM_OK);
     GM_ST_ASSERT(slot.missed_deadlines == UINT8_MAX && slot.dyn_boost == 0 &&
                  slot.lsm_score == 127 && slot.seq == 24ULL);
+
+    /* 7. Study 151 Lane 6: QoS class, thermal dwell hysteresis & proof_digest replay */
+    kira_gm_qos_state_t qs;
+    memset(&qs, 0, sizeof(qs));
+    GM_ST_ASSERT(kira_gm_qos_step_l3(NULL, KIRA_GM_QOS_NORMAL, 50000, 0ULL, 0u, 0u, false) == KIRA_GM_ERR_INVALID);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_NORMAL, 50000, 0ULL, 3u, 0u, false) == KIRA_GM_ERR_INVALID);
+
+    /* Quantum table {2ms, 3ms, 4ms} and boost ceiling <= 15 */
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 55000, 100ULL, 0u, 99u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.fg_quantum_ns == 2000000u && qs.dyn_boost == KIRA_GM_BOOST_CEIL && qs.seq == 1ULL);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_INTERACTIVE, 55000, 200ULL, 1u, 16u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.fg_quantum_ns == 3000000u && qs.dyn_boost == KIRA_GM_BOOST_CEIL && qs.seq == 2ULL);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_NORMAL, 55000, 300ULL, 2u, 15u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.fg_quantum_ns == 4000000u && qs.dyn_boost == 15u && qs.seq == 3ULL);
+
+    /* EcoQoS demotion tuple */
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_BACKGROUND_ECO, 55000, 400ULL, 0u, 15u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.uclamp_max <= 384u && qs.cgroup_weight <= 50u &&
+                 qs.ioprio_class == (uint8_t)KIRA_GM_IOPRIO_CLASS_IDLE &&
+                 qs.ioprio_encoded == kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_IDLE, 7u) &&
+                 qs.dyn_boost == 0u && qs.seq == 4ULL);
+
+    /* Thermal dwell hysteresis: trip >= 92000, doesn't clear at 91000 or < 2000 ms dwell */
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 92000, 1000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 1u && qs.dyn_boost == 0u);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 91000, 5000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 1u);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 6000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 1u && qs.cool_pending == 1u);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 7999ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 1u);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 8000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 0u && qs.dyn_boost == 10u);
+
+    /* Deterministic proof_digest replay */
+    kira_gm_qos_state_t ra, rb;
+    memset(&ra, 0, sizeof(ra));
+    memset(&rb, 0, sizeof(rb));
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&ra, KIRA_GM_QOS_GAME_REALTIME, 55000, 100ULL, 0u, 12u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&ra, KIRA_GM_QOS_BACKGROUND_ECO, 93000, 200ULL, 1u, 15u, true) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&rb, KIRA_GM_QOS_GAME_REALTIME, 55000, 100ULL, 0u, 12u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&rb, KIRA_GM_QOS_BACKGROUND_ECO, 93000, 200ULL, 1u, 15u, true) == KIRA_GM_OK);
+    GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.seq == rb.seq && ra.proof_digest != 0ULL);
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
            tgt_rep.pidfd_opened ? "yes" : "no",

@@ -3640,6 +3640,8 @@ uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pres
     return active;
 }
 
+static int kira_dxvk_l5_selftest(void);
+
 /*
  * Contract: kira_dxvk_l3_guard_selftest
  *   requires:   none.
@@ -3668,5 +3670,377 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (kira_dxvk_select_compiler_threads_l3(16U, 96) != 1U) {
         return -5;
     }
-    return 0;
+    return kira_dxvk_l5_selftest();
+}
+
+/* ========================================================================== */
+/* Study 151 Lane 5: Pointer-Free State-Block Pack/Commit & 0-Float LSM Guard */
+/* ========================================================================== */
+
+#define KIRA_DXVK_SB_MAGIC   0x4B534231U /* "KSB1" */
+#define KIRA_DXVK_SB_VERSION 1U
+#define KIRA_DXVK_SB_ALIGN   8ULL
+
+typedef struct {
+    uint32_t reg_id;
+    uint32_t reg_flags;
+    uint64_t value;
+} kira_dxvk_sb_item_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t handle;          /* >= 1; handle == 0 rejected (NT5 d3dsset.c:48 underflow fix) */
+    uint32_t item_count;
+    uint64_t payload_off;     /* byte offset from ring arena base (pointer-free) */
+    uint64_t payload_bytes;   /* item_count * sizeof(kira_dxvk_sb_item_t) */
+    uint64_t seq_id;          /* strictly monotonic commit sequence identifier */
+    int8_t   lsm_pressure_i8; /* 0-float INT8 Q7 pressure in [0, 127] */
+    int8_t   hotness_i8;      /* 0-float INT8 hotness in [0, 127] */
+    uint8_t  reclaim_hint;    /* 1 if residency reclaim guard recommends MADV_DONTNEED */
+    uint8_t  reserved;
+    uint8_t  proof_digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+} kira_dxvk_sb_offset_hdr_t;
+
+typedef struct {
+    kira_huge_buf_t arena;
+    uint64_t        capacity_bytes; /* no 4 MiB cap; caller-sized 2 MiB THP arena */
+    uint64_t        write_off;      /* offset into arena for next packed block */
+    uint64_t        next_seq_id;    /* strictly monotonic, starts at 1 */
+    uint64_t        commit_count;
+    int8_t          lsm_pressure_i8;
+    int8_t          hotness_i8;
+    uint8_t         chain_digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+} kira_dxvk_cmd_ring_t;
+
+/*
+ * Contract: write_u64_le_l5
+ *   requires:   p != NULL with >= 8 writable bytes.
+ *   ensures:    encodes v in little-endian order into p[0..7].
+ *   terminates: O(1).
+ *   effects:    writes p[0..7].
+ */
+static void write_u64_le_l5(uint8_t *p, uint64_t v) {
+    write_u32_le(p, (uint32_t)(v & 0xFFFFFFFFULL));
+    write_u32_le(p + 4U, (uint32_t)(v >> 32));
+}
+
+/*
+ * Contract: kira_dxvk_dot_i8x32
+ *   requires:   a != NULL and b != NULL (each 32 int8_t elements).
+ *   ensures:    returns 0-float deterministic scalar ISO C11 saturated INT8xINT8
+ *               dot product clamped to [0, 127]; returns 0 on NULL inputs.
+ *   terminates: exactly 32 iterations (O(1)).
+ *   effects:    none (pure).
+ */
+int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
+    if (a == NULL || b == NULL) {
+        return (int8_t)0;
+    }
+    int32_t acc = 0;
+    for (size_t i = 0U; i < 32U; ++i) {
+        acc += (int32_t)a[i] * (int32_t)b[i];
+    }
+    if (acc < 0) {
+        return (int8_t)0;
+    }
+    if (acc > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)acc;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_ring_init
+ *   requires:   ring != NULL; capacity_bytes >= sizeof(kira_dxvk_sb_offset_hdr_t)
+ *               and capacity_bytes <= SIZE_MAX (no 4 MiB cap).
+ *   ensures:    allocates a KIRA_HUGE_TIER_2M backed arena via kira_huge_alloc_tier,
+ *               initializes next_seq_id = 1, zeroes chain_digest and write_off.
+ *   terminates: O(1) allocation + zero-init.
+ *   effects:    allocates HugePage-backed arena; mutates *ring.
+ */
+static kira_dxvk_status_t kira_dxvk_cmd_ring_init(kira_dxvk_cmd_ring_t *ring,
+                                                  uint64_t capacity_bytes) {
+    if (ring == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(ring, 0, sizeof(*ring));
+    if (capacity_bytes < (uint64_t)sizeof(kira_dxvk_sb_offset_hdr_t) ||
+        capacity_bytes > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (!kira_huge_alloc_tier((size_t)capacity_bytes, KIRA_HUGE_TIER_2M, true, &ring->arena) ||
+        !kira_huge_truss_buf_valid(&ring->arena, (size_t)capacity_bytes)) {
+        kira_huge_free(&ring->arena);
+        memset(ring, 0, sizeof(*ring));
+        return KIRA_DXVK_ERR_IO;
+    }
+    ring->capacity_bytes = capacity_bytes;
+    ring->write_off = 0ULL;
+    ring->next_seq_id = 1ULL;
+    ring->commit_count = 0ULL;
+    ring->lsm_pressure_i8 = 0;
+    ring->hotness_i8 = 64;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_ring_destroy
+ *   requires:   none (NULL is a safe no-op).
+ *   ensures:    releases ring->arena and zeroes *ring.
+ *   terminates: O(1).
+ *   effects:    frees arena memory; mutates *ring.
+ */
+static void kira_dxvk_cmd_ring_destroy(kira_dxvk_cmd_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->arena);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: kira_dxvk_sb_pack_commit
+ *   requires:   ring != NULL with valid arena.ptr, out_hdr != NULL, handle >= 1,
+ *               items != NULL when item_count > 0.
+ *   ensures:    rejects handle == 0 (NT5 d3dsset.c:48 underflow guard), packs
+ *               state-block items at a pointer-free offset within ring->arena,
+ *               assigns strictly monotonic seq_id, updates 0-float INT8 LSM
+ *               pressure and hotness, and chains a deterministic replayable
+ *               SHA-1 proof_digest into ring->chain_digest and *out_hdr.
+ *   terminates: bounded by item_count copy and SHA-1 block iterations.
+ *   effects:    writes packed header+items into ring->arena, mutates *ring and *out_hdr.
+ */
+kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
+                                            uint32_t handle,
+                                            const kira_dxvk_sb_item_t *items,
+                                            uint32_t item_count,
+                                            const int8_t weight_vec[32],
+                                            const int8_t signal_vec[32],
+                                            kira_dxvk_sb_offset_hdr_t *out_hdr) {
+    if (out_hdr != NULL) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+    }
+    if (ring == NULL || ring->arena.ptr == NULL || out_hdr == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    /* Fix NT5 d3dsset.c:48 handle==0 underflow before any index calculation. */
+    if (handle == 0U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (item_count > 0U && items == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (ring->next_seq_id == 0ULL || ring->next_seq_id == UINT64_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const uint64_t hdr_bytes = (uint64_t)sizeof(kira_dxvk_sb_offset_hdr_t);
+    const uint64_t payload_bytes = (uint64_t)item_count * (uint64_t)sizeof(kira_dxvk_sb_item_t);
+    if (payload_bytes > UINT64_MAX - hdr_bytes - (KIRA_DXVK_SB_ALIGN - 1ULL)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    const uint64_t raw_record = hdr_bytes + payload_bytes;
+    const uint64_t record_bytes = (raw_record + (KIRA_DXVK_SB_ALIGN - 1ULL)) &
+                                  ~(KIRA_DXVK_SB_ALIGN - 1ULL);
+    if (record_bytes > ring->capacity_bytes) {
+        return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
+    }
+
+    uint64_t hdr_off = ring->write_off;
+    if (hdr_off > ring->capacity_bytes || record_bytes > ring->capacity_bytes - hdr_off) {
+        hdr_off = 0ULL;
+    }
+    const uint64_t payload_off = hdr_off + hdr_bytes;
+
+    /* 0-float INT8 LSM pressure & hotness update. */
+    int8_t pressure_i8 = ring->lsm_pressure_i8;
+    if (weight_vec != NULL && signal_vec != NULL) {
+        pressure_i8 = kira_dxvk_dot_i8x32(weight_vec, signal_vec);
+    } else if (ring->capacity_bytes > 0ULL) {
+        uint64_t next_used = hdr_off + record_bytes;
+        pressure_i8 = (int8_t)((next_used * 127ULL) / ring->capacity_bytes);
+    }
+    if (pressure_i8 < 0) {
+        pressure_i8 = 0;
+    }
+    const bool hit = (pressure_i8 < 96);
+    const int8_t hotness_i8 = kira_dxvk_ring_hotness_step_i8(ring->hotness_i8, hit);
+    const uint8_t reclaim_hint =
+        dxvk_cache_residency_should_reclaim_i8(&ring->arena, pressure_i8, hotness_i8, 16) ? 1U : 0U;
+
+    const uint64_t seq_id = ring->next_seq_id;
+
+    /* Serialize canonical fields + prior chain digest into replayable SHA-1 proof. */
+    uint8_t hdr_enc[44];
+    write_u32_le(hdr_enc + 0U, KIRA_DXVK_SB_MAGIC);
+    write_u32_le(hdr_enc + 4U, KIRA_DXVK_SB_VERSION);
+    write_u32_le(hdr_enc + 8U, handle);
+    write_u32_le(hdr_enc + 12U, item_count);
+    write_u64_le_l5(hdr_enc + 16U, payload_off);
+    write_u64_le_l5(hdr_enc + 24U, payload_bytes);
+    write_u64_le_l5(hdr_enc + 32U, seq_id);
+    hdr_enc[40] = (uint8_t)pressure_i8;
+    hdr_enc[41] = (uint8_t)hotness_i8;
+    hdr_enc[42] = reclaim_hint;
+    hdr_enc[43] = 0U;
+
+    kira_dxvk_sha1_ctx_t sha_ctx;
+    sha1_ctx_init(&sha_ctx);
+    kira_dxvk_status_t st = sha1_ctx_update(&sha_ctx, ring->chain_digest, KIRA_DXVK_SHA1_DIGEST_SIZE);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+    st = sha1_ctx_update(&sha_ctx, hdr_enc, sizeof(hdr_enc));
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+    if (item_count > 0U) {
+        uint8_t item_enc[16];
+        for (uint32_t i = 0U; i < item_count; ++i) {
+            write_u32_le(item_enc + 0U, items[i].reg_id);
+            write_u32_le(item_enc + 4U, items[i].reg_flags);
+            write_u64_le_l5(item_enc + 8U, items[i].value);
+            st = sha1_ctx_update(&sha_ctx, item_enc, sizeof(item_enc));
+            if (st != KIRA_DXVK_OK) {
+                return st;
+            }
+        }
+    }
+
+    uint8_t digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    sha1_ctx_final(&sha_ctx, digest);
+
+    kira_dxvk_sb_offset_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = KIRA_DXVK_SB_MAGIC;
+    hdr.version = KIRA_DXVK_SB_VERSION;
+    hdr.handle = handle;
+    hdr.item_count = item_count;
+    hdr.payload_off = payload_off;
+    hdr.payload_bytes = payload_bytes;
+    hdr.seq_id = seq_id;
+    hdr.lsm_pressure_i8 = pressure_i8;
+    hdr.hotness_i8 = hotness_i8;
+    hdr.reclaim_hint = reclaim_hint;
+    hdr.reserved = 0U;
+    memcpy(hdr.proof_digest, digest, KIRA_DXVK_SHA1_DIGEST_SIZE);
+
+    uint8_t *base = (uint8_t *)ring->arena.ptr;
+    memcpy(base + hdr_off, &hdr, sizeof(hdr));
+    if (payload_bytes > 0U) {
+        memcpy(base + payload_off, items, (size_t)payload_bytes);
+    }
+
+    ring->write_off = hdr_off + record_bytes;
+    ring->next_seq_id = seq_id + 1ULL;
+    ring->commit_count += 1ULL;
+    ring->lsm_pressure_i8 = pressure_i8;
+    ring->hotness_i8 = hotness_i8;
+    memcpy(ring->chain_digest, digest, KIRA_DXVK_SHA1_DIGEST_SIZE);
+
+    *out_hdr = hdr;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_l5_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8x32 dot product clamping, 2 MiB THP command
+ *               ring allocation, handle == 0 rejection, valid pack/commit,
+ *               strictly monotonic seq_id, and deterministic SHA-1 proof digest
+ *               replay (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees two 2 MiB HugePage-backed test rings.
+ */
+static int kira_dxvk_l5_selftest(void) {
+    int8_t w[32];
+    int8_t s[32];
+    for (size_t i = 0U; i < 32U; ++i) {
+        w[i] = 2;
+        s[i] = 3;
+    }
+    /* 32 * 2 * 3 = 192 -> saturated to 127 */
+    if (kira_dxvk_dot_i8x32(w, s) != 127) {
+        return -101;
+    }
+    /* Negative dot product -> clamped to 0 */
+    w[0] = -10;
+    for (size_t i = 1U; i < 32U; ++i) {
+        w[i] = 0;
+        s[i] = 0;
+    }
+    s[0] = 5;
+    if (kira_dxvk_dot_i8x32(w, s) != 0) {
+        return -102;
+    }
+    /* In-range dot product: 32 * 1 * 2 = 64 */
+    for (size_t i = 0U; i < 32U; ++i) {
+        w[i] = 1;
+        s[i] = 2;
+    }
+    if (kira_dxvk_dot_i8x32(w, s) != 64) {
+        return -103;
+    }
+
+    kira_dxvk_cmd_ring_t ring_a;
+    kira_dxvk_cmd_ring_t ring_b;
+    memset(&ring_a, 0, sizeof(ring_a));
+    memset(&ring_b, 0, sizeof(ring_b));
+    int rc = 0;
+
+    if (kira_dxvk_cmd_ring_init(&ring_a, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK ||
+        kira_dxvk_cmd_ring_init(&ring_b, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK) {
+        rc = -104;
+        goto cleanup;
+    }
+
+    const kira_dxvk_sb_item_t items[2] = {
+        { 0x10U, 0x01U, 0x1122334455667788ULL },
+        { 0x14U, 0x02U, 0x8877665544332211ULL }
+    };
+    kira_dxvk_sb_offset_hdr_t h0;
+    kira_dxvk_sb_offset_hdr_t h1a;
+    kira_dxvk_sb_offset_hdr_t h2a;
+    kira_dxvk_sb_offset_hdr_t h1b;
+    kira_dxvk_sb_offset_hdr_t h2b;
+
+    /* Reject handle == 0 (NT5 d3dsset.c:48 underflow fix). */
+    if (kira_dxvk_sb_pack_commit(&ring_a, 0U, items, 2U, w, s, &h0) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        rc = -105;
+        goto cleanup;
+    }
+
+    if (kira_dxvk_sb_pack_commit(&ring_a, 7U, items, 2U, w, s, &h1a) != KIRA_DXVK_OK ||
+        kira_dxvk_sb_pack_commit(&ring_a, 9U, items, 2U, w, s, &h2a) != KIRA_DXVK_OK) {
+        rc = -106;
+        goto cleanup;
+    }
+    if (h1a.magic != KIRA_DXVK_SB_MAGIC || h1a.version != KIRA_DXVK_SB_VERSION ||
+        h1a.handle != 7U || h1a.item_count != 2U || h1a.payload_bytes != sizeof(items)) {
+        rc = -107;
+        goto cleanup;
+    }
+    if (h1a.seq_id != 1ULL || h2a.seq_id != 2ULL || h2a.seq_id <= h1a.seq_id) {
+        rc = -108;
+        goto cleanup;
+    }
+
+    /* Deterministic proof digest replay across an independent ring instance. */
+    if (kira_dxvk_sb_pack_commit(&ring_b, 7U, items, 2U, w, s, &h1b) != KIRA_DXVK_OK ||
+        kira_dxvk_sb_pack_commit(&ring_b, 9U, items, 2U, w, s, &h2b) != KIRA_DXVK_OK) {
+        rc = -109;
+        goto cleanup;
+    }
+    if (!ct_equal_20(h1a.proof_digest, h1b.proof_digest) ||
+        !ct_equal_20(h2a.proof_digest, h2b.proof_digest) ||
+        ct_equal_20(h1a.proof_digest, h2a.proof_digest)) {
+        rc = -110;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_dxvk_cmd_ring_destroy(&ring_a);
+    kira_dxvk_cmd_ring_destroy(&ring_b);
+    return rc;
 }

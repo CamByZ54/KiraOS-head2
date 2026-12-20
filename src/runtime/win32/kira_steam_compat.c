@@ -2729,12 +2729,474 @@ int8_t kira_steam_score_launch_guard_i8(const kira_compat_verdict_t *verdict,
     return (int8_t)score;
 }
 
+/* -------------------------------------------------------------------------
+ * Study 151 Lane 4: Fail-Closed Win32/Proton Environment Block Validator
+ * ------------------------------------------------------------------------- */
+
+#define KIRA_STEAM_ENV_OK                  0U
+#define KIRA_STEAM_ENV_ERR_NULL            1U
+#define KIRA_STEAM_ENV_ERR_FRAMING         2U
+#define KIRA_STEAM_ENV_ERR_FORMAT          3U
+#define KIRA_STEAM_ENV_ERR_CTRL            4U
+#define KIRA_STEAM_ENV_ERR_DRIVE_CWD       5U
+#define KIRA_STEAM_ENV_ERR_DUP_KEY         6U
+#define KIRA_STEAM_ENV_ERR_DENYLIST        7U
+#define KIRA_STEAM_ENV_ERR_ALLOC           8U
+
+#define KIRA_STEAM_ENV_FLAG_DRIVE_CWD_SEEN (1U << 0)
+#define KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES  (1U << 1)
+#define KIRA_STEAM_ENV_FLAG_HUGE_PROMOTED  (1U << 2)
+#define KIRA_STEAM_ENV_FLAG_EMPTY_BLOCK    (1U << 3)
+
+#define KIRA_STEAM_ENV_STACK_SLOTS         128U
+#define KIRA_STEAM_ENV_STACK_LIMIT         64U
+#define KIRA_STEAM_ENV_FNV1A_OFFSET        14695981039346656037ULL
+#define KIRA_STEAM_ENV_FNV1A_PRIME         1099511628211ULL
+
+typedef struct {
+    uint64_t proof_hash;       /* Deterministic FNV-1a 64-bit trace hash */
+    uint32_t entry_count;      /* Validated key=value entries */
+    uint32_t total_bytes;      /* Block length validated (saturating u32) */
+    uint32_t flags;            /* KIRA_STEAM_ENV_FLAG_* bitmask */
+    uint32_t huge_promoted;    /* 1 iff dup table promoted to kira_huge_alloc_tier */
+    int8_t   env_risk_i8;      /* 0-float INT8 [0..127], 127 = fail-closed reject */
+    uint8_t  status;           /* KIRA_STEAM_ENV_OK or KIRA_STEAM_ENV_ERR_* */
+    uint8_t  reserved[6];      /* Zeroed padding */
+    uint32_t reject_offset;    /* Offset of offending entry/byte on reject */
+    uint32_t dup_probe_max;    /* Max linear-probe distance observed */
+} kira_steam_env_audit_t;
+
+_Static_assert(sizeof(kira_steam_env_audit_t) <= 64U,
+               "kira_steam_env_audit_t must remain <= 64 bytes");
+
+typedef struct {
+    size_t offset;
+    size_t key_len;
+} kira_steam_env_huge_slot_t;
+
+static unsigned char kira_steam_ascii_tolower_u8(unsigned char c) {
+    if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
+        return (unsigned char)(c + ('a' - 'A'));
+    }
+    return c;
+}
+
+static uint64_t kira_steam_env_hash_key_ci(const char *key, size_t len) {
+    uint64_t h = KIRA_STEAM_ENV_FNV1A_OFFSET;
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)kira_steam_ascii_tolower_u8((unsigned char)key[i]);
+        h *= KIRA_STEAM_ENV_FNV1A_PRIME;
+    }
+    return h;
+}
+
+static bool kira_steam_env_key_eq_ci(const char *a, const char *b, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        if (kira_steam_ascii_tolower_u8((unsigned char)a[i]) !=
+            kira_steam_ascii_tolower_u8((unsigned char)b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool kira_steam_env_key_matches_lit_ci(const char *key,
+                                              size_t key_len,
+                                              const char *lit) {
+    size_t lit_len = strlen(lit);
+    if (key_len != lit_len) {
+        return false;
+    }
+    return kira_steam_env_key_eq_ci(key, lit, lit_len);
+}
+
+static bool kira_steam_env_is_denylisted(const char *key,
+                                         size_t key_len,
+                                         uint8_t allow_dll_overrides,
+                                         uint32_t *flags_io) {
+    static const char *const k_always_denied[] = {
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+        "COMSPEC",
+        "BASH_ENV",
+        "ENV",
+        "IFS"
+    };
+    size_t count = sizeof(k_always_denied) / sizeof(k_always_denied[0]);
+    for (size_t i = 0U; i < count; i++) {
+        if (kira_steam_env_key_matches_lit_ci(key, key_len, k_always_denied[i])) {
+            return true;
+        }
+    }
+    if (kira_steam_env_key_matches_lit_ci(key, key_len, "WINEDLLOVERRIDES")) {
+        if (allow_dll_overrides == 0U) {
+            return true;
+        }
+        *flags_io |= KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES;
+    }
+    return false;
+}
+
+static bool kira_steam_env_stack_insert(uint64_t seen[KIRA_STEAM_ENV_STACK_SLOTS],
+                                        const char *block,
+                                        size_t key_off,
+                                        size_t key_len,
+                                        uint32_t *probe_max_io,
+                                        bool *is_dup_out) {
+    const uint64_t mask = (uint64_t)(KIRA_STEAM_ENV_STACK_SLOTS - 1U);
+    uint64_t h = kira_steam_env_hash_key_ci(block + key_off, key_len);
+    *is_dup_out = false;
+    for (uint32_t probe = 0U; probe < KIRA_STEAM_ENV_STACK_SLOTS; probe++) {
+        size_t idx = (size_t)((h + probe) & mask);
+        uint64_t slot = seen[idx];
+        uint32_t slot_len = (uint32_t)(slot >> 32);
+        if (slot_len == 0U) {
+            if (probe > *probe_max_io) {
+                *probe_max_io = probe;
+            }
+            seen[idx] = (((uint64_t)(uint32_t)key_len) << 32) |
+                        (uint64_t)(uint32_t)key_off;
+            return true;
+        }
+        uint32_t slot_off = (uint32_t)(slot & 0xFFFFFFFFULL);
+        if ((size_t)slot_len == key_len &&
+            kira_steam_env_key_eq_ci(block + slot_off, block + key_off, key_len)) {
+            if (probe > *probe_max_io) {
+                *probe_max_io = probe;
+            }
+            *is_dup_out = true;
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool kira_steam_env_huge_insert(kira_steam_env_huge_slot_t *table,
+                                       size_t cap,
+                                       const char *block,
+                                       size_t key_off,
+                                       size_t key_len,
+                                       uint32_t *probe_max_io,
+                                       bool *is_dup_out) {
+    const uint64_t mask = (uint64_t)(cap - 1U);
+    uint64_t h = kira_steam_env_hash_key_ci(block + key_off, key_len);
+    *is_dup_out = false;
+    for (size_t probe = 0U; probe < cap; probe++) {
+        size_t idx = (size_t)((h + (uint64_t)probe) & mask);
+        kira_steam_env_huge_slot_t slot = table[idx];
+        if (slot.key_len == 0U) {
+            if (probe > (size_t)*probe_max_io) {
+                *probe_max_io = (probe > UINT32_MAX) ? UINT32_MAX : (uint32_t)probe;
+            }
+            table[idx].offset = key_off;
+            table[idx].key_len = key_len;
+            return true;
+        }
+        if (slot.key_len == key_len &&
+            kira_steam_env_key_eq_ci(block + slot.offset, block + key_off, key_len)) {
+            if (probe > (size_t)*probe_max_io) {
+                *probe_max_io = (probe > UINT32_MAX) ? UINT32_MAX : (uint32_t)probe;
+            }
+            *is_dup_out = true;
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool kira_steam_env_huge_promote_or_grow(kira_huge_buf_t *huge_buf,
+                                                size_t *cap_io,
+                                                const uint64_t stack_seen[KIRA_STEAM_ENV_STACK_SLOTS],
+                                                bool from_stack,
+                                                const char *block,
+                                                uint32_t *probe_max_io) {
+    size_t old_cap = *cap_io;
+    size_t new_cap = from_stack ? 256U : (old_cap * 2U);
+    if (new_cap < old_cap || new_cap > SIZE_MAX / sizeof(kira_steam_env_huge_slot_t)) {
+        return false;
+    }
+    size_t bytes = new_cap * sizeof(kira_steam_env_huge_slot_t);
+    kira_huge_tier_t tier = (bytes >= KIRA_HUGEPAGE_SIZE)
+        ? KIRA_HUGE_TIER_2M
+        : KIRA_HUGE_TIER_64K;
+    kira_huge_buf_t next_buf = { NULL, 0U, false };
+    if (!kira_huge_alloc_tier(bytes, tier, true, &next_buf) || next_buf.ptr == NULL) {
+        return false;
+    }
+
+    kira_steam_env_huge_slot_t *next_table =
+        (kira_steam_env_huge_slot_t *)next_buf.ptr;
+    bool is_dup = false;
+
+    if (from_stack) {
+        for (size_t i = 0U; i < KIRA_STEAM_ENV_STACK_SLOTS; i++) {
+            uint64_t slot = stack_seen[i];
+            uint32_t slot_len = (uint32_t)(slot >> 32);
+            if (slot_len == 0U) {
+                continue;
+            }
+            uint32_t slot_off = (uint32_t)(slot & 0xFFFFFFFFULL);
+            if (!kira_steam_env_huge_insert(next_table, new_cap, block,
+                                            (size_t)slot_off, (size_t)slot_len,
+                                            probe_max_io, &is_dup)) {
+                kira_huge_free(&next_buf);
+                return false;
+            }
+        }
+    } else {
+        kira_steam_env_huge_slot_t *old_table =
+            (kira_steam_env_huge_slot_t *)huge_buf->ptr;
+        for (size_t i = 0U; i < old_cap; i++) {
+            if (old_table[i].key_len == 0U) {
+                continue;
+            }
+            if (!kira_steam_env_huge_insert(next_table, new_cap, block,
+                                            old_table[i].offset, old_table[i].key_len,
+                                            probe_max_io, &is_dup)) {
+                kira_huge_free(&next_buf);
+                return false;
+            }
+        }
+        kira_huge_free(huge_buf);
+    }
+
+    *huge_buf = next_buf;
+    *cap_io = new_cap;
+    return true;
+}
+
+/*
+ * Contract: kira_steam_validate_env_block_l3
+ *   requires:   block may be NULL (fail-closed); out_audit may be NULL.
+ *               If block != NULL, [block, block + block_len) is readable.
+ *   ensures:    returns 0 iff block is strictly double-NUL framed with no trailing
+ *               garbage, contains no ASCII control/DEL bytes in keys or values,
+ *               rejects leading-'=' per-drive CWD vars unless allow_drive_cwd_vars != 0,
+ *               has no ASCII case-insensitive duplicate keys, and contains no
+ *               denylisted loader/shell keys (WINEDLLOVERRIDES allowed iff
+ *               allow_dll_overrides != 0).
+ *               Uses bounded uint64_t seen[128] (1 KiB stack) for <= 64 entries
+ *               and promotes to kira_huge_alloc_tier() above 64 entries (no 32 KiB /
+ *               4 MiB cap, < 64 KiB stack frame).
+ *               Populates *out_audit with deterministic FNV-1a proof_hash and
+ *               0-float INT8 env_risk_i8 (127 on any reject).
+ *   terminates: bounded by O(block_len + entry_count * probe_cost).
+ *   effects:    temporary kira_huge_alloc_tier/free only when promoted (> 64 entries
+ *               or block_len > UINT32_MAX); mutates *out_audit if non-NULL.
+ */
+int kira_steam_validate_env_block_l3(const char *block,
+                                     size_t block_len,
+                                     uint8_t allow_drive_cwd_vars,
+                                     uint8_t allow_dll_overrides,
+                                     kira_steam_env_audit_t *out_audit) {
+    uint64_t seen[KIRA_STEAM_ENV_STACK_SLOTS];
+    memset(seen, 0, sizeof(seen));
+
+    kira_huge_buf_t huge_buf = { NULL, 0U, false };
+    size_t huge_cap = 0U;
+    bool using_huge = false;
+
+    uint64_t proof = KIRA_STEAM_ENV_FNV1A_OFFSET;
+    uint32_t entry_count = 0U;
+    uint32_t flags = 0U;
+    uint32_t probe_max = 0U;
+    uint32_t reject_off = 0U;
+    uint8_t status = KIRA_STEAM_ENV_OK;
+
+    if (block == NULL || block_len < 2U) {
+        status = (block == NULL) ? KIRA_STEAM_ENV_ERR_NULL : KIRA_STEAM_ENV_ERR_FRAMING;
+        goto done;
+    }
+
+    if (block[block_len - 2U] != '\0' || block[block_len - 1U] != '\0') {
+        status = KIRA_STEAM_ENV_ERR_FRAMING;
+        reject_off = (block_len > UINT32_MAX) ? UINT32_MAX : (uint32_t)(block_len - 1U);
+        goto done;
+    }
+
+    if (block_len == 2U) {
+        flags |= KIRA_STEAM_ENV_FLAG_EMPTY_BLOCK;
+        proof = (proof ^ 0x00ULL) * KIRA_STEAM_ENV_FNV1A_PRIME;
+        goto done;
+    }
+
+    if (block_len > (size_t)UINT32_MAX) {
+        if (!kira_steam_env_huge_promote_or_grow(&huge_buf, &huge_cap, seen,
+                                                 true, block, &probe_max)) {
+            status = KIRA_STEAM_ENV_ERR_ALLOC;
+            goto done;
+        }
+        using_huge = true;
+        flags |= KIRA_STEAM_ENV_FLAG_HUGE_PROMOTED;
+    }
+
+    size_t pos = 0U;
+    while (pos < block_len - 1U) {
+        if (block[pos] == '\0') {
+            if (pos == block_len - 2U) {
+                break;
+            }
+            status = KIRA_STEAM_ENV_ERR_FRAMING;
+            reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+            goto done;
+        }
+
+        size_t end = pos;
+        while (end < block_len - 1U && block[end] != '\0') {
+            unsigned char c = (unsigned char)block[end];
+            if (c < 0x20U || c == 0x7FU) {
+                status = KIRA_STEAM_ENV_ERR_CTRL;
+                reject_off = (end > UINT32_MAX) ? UINT32_MAX : (uint32_t)end;
+                goto done;
+            }
+            end++;
+        }
+
+        size_t entry_len = end - pos;
+        const char *entry = block + pos;
+        size_t eq_idx = 0U;
+        if (entry[0] == '=') {
+            if (allow_drive_cwd_vars == 0U) {
+                status = KIRA_STEAM_ENV_ERR_DRIVE_CWD;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+            size_t s = 1U;
+            while (s < entry_len && entry[s] != '=') {
+                s++;
+            }
+            if (s < 2U || s >= entry_len) {
+                status = KIRA_STEAM_ENV_ERR_FORMAT;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+            eq_idx = s;
+            flags |= KIRA_STEAM_ENV_FLAG_DRIVE_CWD_SEEN;
+        } else {
+            size_t s = 0U;
+            while (s < entry_len && entry[s] != '=') {
+                s++;
+            }
+            if (s == 0U || s >= entry_len) {
+                status = KIRA_STEAM_ENV_ERR_FORMAT;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+            eq_idx = s;
+        }
+
+        if (kira_steam_env_is_denylisted(entry, eq_idx, allow_dll_overrides, &flags)) {
+            status = KIRA_STEAM_ENV_ERR_DENYLIST;
+            reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+            goto done;
+        }
+
+        if (!using_huge && entry_count >= KIRA_STEAM_ENV_STACK_LIMIT) {
+            if (!kira_steam_env_huge_promote_or_grow(&huge_buf, &huge_cap, seen,
+                                                     true, block, &probe_max)) {
+                status = KIRA_STEAM_ENV_ERR_ALLOC;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+            using_huge = true;
+            flags |= KIRA_STEAM_ENV_FLAG_HUGE_PROMOTED;
+        }
+
+        bool is_dup = false;
+        if (!using_huge) {
+            if (!kira_steam_env_stack_insert(seen, block, pos, eq_idx,
+                                             &probe_max, &is_dup)) {
+                status = is_dup ? KIRA_STEAM_ENV_ERR_DUP_KEY : KIRA_STEAM_ENV_ERR_ALLOC;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+        } else {
+            if (((size_t)entry_count + 1U) * 2U >= huge_cap) {
+                if (!kira_steam_env_huge_promote_or_grow(&huge_buf, &huge_cap, seen,
+                                                         false, block, &probe_max)) {
+                    status = KIRA_STEAM_ENV_ERR_ALLOC;
+                    reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                    goto done;
+                }
+            }
+            kira_steam_env_huge_slot_t *table =
+                (kira_steam_env_huge_slot_t *)huge_buf.ptr;
+            if (!kira_steam_env_huge_insert(table, huge_cap, block, pos, eq_idx,
+                                            &probe_max, &is_dup)) {
+                status = is_dup ? KIRA_STEAM_ENV_ERR_DUP_KEY : KIRA_STEAM_ENV_ERR_ALLOC;
+                reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+                goto done;
+            }
+        }
+
+        for (size_t i = 0U; i < eq_idx; i++) {
+            proof ^= (uint64_t)kira_steam_ascii_tolower_u8((unsigned char)entry[i]);
+            proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
+        }
+        proof ^= (uint64_t)'=';
+        proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
+        for (size_t i = eq_idx + 1U; i < entry_len; i++) {
+            proof ^= (uint64_t)(unsigned char)entry[i];
+            proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
+        }
+        proof ^= 0x00ULL;
+        proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
+
+        entry_count++;
+        pos = end + 1U;
+    }
+
+    proof ^= 0xFFULL;
+    proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
+
+done:
+    if (huge_buf.ptr != NULL) {
+        kira_huge_free(&huge_buf);
+    }
+
+    if (out_audit != NULL) {
+        memset(out_audit, 0, sizeof(*out_audit));
+        out_audit->proof_hash = proof;
+        out_audit->entry_count = entry_count;
+        out_audit->total_bytes = (block_len > UINT32_MAX) ? UINT32_MAX : (uint32_t)block_len;
+        out_audit->flags = flags;
+        out_audit->huge_promoted = using_huge ? 1U : 0U;
+        out_audit->status = status;
+        out_audit->reject_offset = reject_off;
+        out_audit->dup_probe_max = probe_max;
+
+        if (status != KIRA_STEAM_ENV_OK) {
+            out_audit->env_risk_i8 = (int8_t)127;
+        } else {
+            int32_t risk = 0;
+            if ((flags & KIRA_STEAM_ENV_FLAG_DRIVE_CWD_SEEN) != 0U) {
+                risk += 12;
+            }
+            if ((flags & KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES) != 0U) {
+                risk += 24;
+            }
+            if (using_huge) {
+                risk += 4;
+            }
+            if (risk > 126) {
+                risk = 126;
+            }
+            out_audit->env_risk_i8 = (int8_t)risk;
+        }
+    }
+
+    return (status == KIRA_STEAM_ENV_OK) ? 0 : -(int)status;
+}
+
 /*
  * Contract: kira_steam_l3_guard_selftest
  *   requires:   none.
- *   ensures:    verifies 0-float INT8 Proton launch guard fail-closed and ramp behavior (0 = pass).
- *   terminates: O(1).
- *   effects:    none.
+ *   ensures:    verifies 0-float INT8 Proton launch guard fail-closed/ramp behavior
+ *               and Study 151 Lane 4 env block validator checks (0 = pass).
+ *   terminates: bounded O(1) over fixed test vectors.
+ *   effects:    temporary huge-tier alloc/free during >64-entry env promotion check.
  */
 int kira_steam_l3_guard_selftest(void) {
     kira_compat_verdict_t v_ok = { 1, 1, KIRA_STEAM_EEVDF_SLICE_NS, "ok" };
@@ -2758,5 +3220,91 @@ int kira_steam_l3_guard_selftest(void) {
     if (kira_steam_score_launch_guard_i8(&v_ok, 88000, true, false) < 40) {
         return -6;
     }
+
+    /* Study 151 Lane 4: env block validation checks */
+    kira_steam_env_audit_t audit;
+
+    /* Valid double-NUL block */
+    static const char k_env_ok[] = "PATH=/usr/bin\0HOME=/tmp\0";
+    if (kira_steam_validate_env_block_l3(k_env_ok, sizeof(k_env_ok), 0U, 0U, &audit) != 0 ||
+        audit.entry_count != 2U || audit.env_risk_i8 != 0 ||
+        audit.status != KIRA_STEAM_ENV_OK || audit.proof_hash == 0ULL) {
+        return -7;
+    }
+
+    /* Missing double-NUL terminator */
+    static const char k_env_no_dnul[] = "PATH=/usr/bin";
+    if (kira_steam_validate_env_block_l3(k_env_no_dnul, sizeof(k_env_no_dnul), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_FRAMING || audit.env_risk_i8 != 127) {
+        return -8;
+    }
+
+    /* Trailing garbage after double-NUL */
+    static const char k_env_trail[] = "PATH=/usr/bin\0\0X=1\0";
+    if (kira_steam_validate_env_block_l3(k_env_trail, sizeof(k_env_trail), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_FRAMING || audit.env_risk_i8 != 127) {
+        return -9;
+    }
+
+    /* Case-insensitive duplicate PATH / Path */
+    static const char k_env_dup[] = "PATH=/a\0Path=/b\0";
+    if (kira_steam_validate_env_block_l3(k_env_dup, sizeof(k_env_dup), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_DUP_KEY || audit.env_risk_i8 != 127) {
+        return -10;
+    }
+
+    /* LD_PRELOAD loader denylist reject */
+    static const char k_env_ld[] = "LD_PRELOAD=/tmp/evil.so\0";
+    if (kira_steam_validate_env_block_l3(k_env_ld, sizeof(k_env_ld), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_DENYLIST || audit.env_risk_i8 != 127) {
+        return -11;
+    }
+
+    /* Leading-'=' per-drive CWD variable reject unless explicitly allowed */
+    static const char k_env_cwd[] = "=C:=C:\\Windows\0";
+    if (kira_steam_validate_env_block_l3(k_env_cwd, sizeof(k_env_cwd), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_DRIVE_CWD || audit.env_risk_i8 != 127) {
+        return -12;
+    }
+    if (kira_steam_validate_env_block_l3(k_env_cwd, sizeof(k_env_cwd), 1U, 0U, &audit) != 0 ||
+        audit.entry_count != 1U || audit.env_risk_i8 <= 0) {
+        return -13;
+    }
+
+    /* ASCII control byte reject */
+    static const char k_env_ctrl[] = "FOO=bar\x01" "baz\0";
+    if (kira_steam_validate_env_block_l3(k_env_ctrl, sizeof(k_env_ctrl), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_CTRL || audit.env_risk_i8 != 127) {
+        return -14;
+    }
+
+    /* WINEDLLOVERRIDES gated by allow_dll_overrides */
+    static const char k_env_dll[] = "WINEDLLOVERRIDES=dinput=n,b\0";
+    if (kira_steam_validate_env_block_l3(k_env_dll, sizeof(k_env_dll), 0U, 0U, &audit) >= 0 ||
+        audit.status != KIRA_STEAM_ENV_ERR_DENYLIST || audit.env_risk_i8 != 127) {
+        return -15;
+    }
+    if (kira_steam_validate_env_block_l3(k_env_dll, sizeof(k_env_dll), 0U, 1U, &audit) != 0 ||
+        audit.env_risk_i8 <= 0) {
+        return -16;
+    }
+
+    /* >64 entries triggers kira_huge_alloc_tier promotion */
+    char big_env[1024];
+    size_t big_pos = 0U;
+    for (uint32_t i = 0U; i < 80U; i++) {
+        int n = snprintf(big_env + big_pos, sizeof(big_env) - big_pos, "V%02u=%u", i, i);
+        if (n <= 0 || (size_t)n + 1U >= sizeof(big_env) - big_pos) {
+            return -17;
+        }
+        big_pos += (size_t)n + 1U;
+    }
+    big_env[big_pos++] = '\0';
+    if (kira_steam_validate_env_block_l3(big_env, big_pos, 0U, 0U, &audit) != 0 ||
+        audit.entry_count != 80U || audit.huge_promoted != 1U ||
+        (audit.flags & KIRA_STEAM_ENV_FLAG_HUGE_PROMOTED) == 0U) {
+        return -18;
+    }
+
     return 0;
 }

@@ -45,12 +45,64 @@ struct kira_vkmem_block {
     bool in_use;
     bool from_arena;
     bool in_bucket;
+    bool zeroed;
     struct kira_vkmem_block *prev;
     struct kira_vkmem_block *next;
     struct kira_vkmem_block *free_prev;
     struct kira_vkmem_block *free_next;
     struct kira_vkmem_block *hash_next;
 };
+
+/*
+ * Contract: kira_vkmem_block_is_zeroed
+ *   requires:   none (fail-closed false on NULL or non-live block).
+ *   ensures:    returns true iff blk != NULL,
+ *               blk->magic == KIRA_VKMEM_BLOCK_MAGIC_LIVE, and blk->zeroed.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
+static inline bool kira_vkmem_block_is_zeroed(const kira_vkmem_block_t *blk) {
+    return (blk != NULL) &&
+           (blk->magic == KIRA_VKMEM_BLOCK_MAGIC_LIVE) &&
+           blk->zeroed;
+}
+
+/*
+ * Contract: kira_vkmem_check_neighbor_guards
+ *   requires:   none (fail-closed false on NULL or corrupted neighbor links).
+ *   ensures:    returns true iff blk is live with a non-zero non-wrapping
+ *               [offset, offset + size) span, and any present prev/next
+ *               neighbor is live with a non-zero non-wrapping span, symmetric
+ *               prev->next/next->prev linkage, and exact byte-boundary
+ *               adjacency with blk.
+ *   terminates: O(1) immediate return.
+ *   effects:    none (pure).
+ */
+static bool kira_vkmem_check_neighbor_guards(const kira_vkmem_block_t *blk) {
+    if (blk == NULL || blk->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
+        blk->size == 0u || blk->size > UINT64_MAX - blk->offset) {
+        return false;
+    }
+    if (blk->prev != NULL) {
+        const kira_vkmem_block_t *p = blk->prev;
+        if (p->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
+            p->size == 0u || p->size > UINT64_MAX - p->offset ||
+            p->next != blk ||
+            p->offset + p->size != blk->offset) {
+            return false;
+        }
+    }
+    if (blk->next != NULL) {
+        const kira_vkmem_block_t *n = blk->next;
+        if (n->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
+            n->size == 0u || n->size > UINT64_MAX - n->offset ||
+            n->prev != blk ||
+            blk->offset + blk->size != n->offset) {
+            return false;
+        }
+    }
+    return true;
+}
 
 /*
  * Contract: kira_vkmem_is_power_of_two
@@ -532,6 +584,10 @@ static void kira_vkmem_bucket_remove(
     if (b >= KIRA_VKMEM_NUM_BUCKETS) {
         return;
     }
+    if ((blk->free_prev != NULL && blk->free_prev->free_next != blk) ||
+        (blk->free_next != NULL && blk->free_next->free_prev != blk)) {
+        return;
+    }
     if (blk->free_prev != NULL) {
         blk->free_prev->free_next = blk->free_next;
     } else {
@@ -847,6 +903,7 @@ kira_vkmem_status_t kira_vkmem_pool_init(
     initial->size = config->total_size;
     initial->alloc_id = KIRA_VKMEM_INVALID_ID;
     initial->in_use = false;
+    initial->zeroed = true;
 
     pool->total_size = config->total_size;
     pool->buffer_image_granularity = gran;
@@ -964,6 +1021,7 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
     initial->granularity_padding = 0u;
     initial->in_use = false;
     initial->in_bucket = false;
+    initial->zeroed = true;
     initial->prev = NULL;
     initial->next = NULL;
     initial->free_prev = NULL;
@@ -1112,6 +1170,9 @@ kira_vkmem_status_t kira_vkmem_alloc(
     if (best_block == NULL) {
         return KIRA_VKMEM_ERR_OUT_OF_MEMORY;
     }
+    if (!kira_vkmem_check_neighbor_guards(best_block)) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
 
     uint64_t leading_size = 0u;
     uint64_t trailing_offset = 0u;
@@ -1152,6 +1213,7 @@ kira_vkmem_status_t kira_vkmem_alloc(
         lead_node->alloc_id = KIRA_VKMEM_INVALID_ID;
         lead_node->type = suballoc_type;
         lead_node->in_use = false;
+        lead_node->zeroed = best_block->zeroed;
         lead_node->prev = best_block->prev;
         lead_node->next = best_block;
         if (best_block->prev != NULL) {
@@ -1171,6 +1233,7 @@ kira_vkmem_status_t kira_vkmem_alloc(
         trail_node->alloc_id = KIRA_VKMEM_INVALID_ID;
         trail_node->type = suballoc_type;
         trail_node->in_use = false;
+        trail_node->zeroed = best_block->zeroed;
         trail_node->prev = best_block;
         trail_node->next = best_block->next;
         if (best_block->next != NULL) {
@@ -1264,7 +1327,8 @@ kira_vkmem_status_t kira_vkmem_free(
         target->size > pool->used_bytes ||
         target->size > UINT64_MAX - pool->free_bytes ||
         pool->alloc_count == 0u ||
-        pool->free_block_count == UINT64_MAX) {
+        pool->free_block_count == UINT64_MAX ||
+        !kira_vkmem_check_neighbor_guards(target)) {
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
     uint64_t merged_size = target->size;
@@ -1302,6 +1366,7 @@ kira_vkmem_status_t kira_vkmem_free(
     }
 
     target->in_use = false;
+    target->zeroed = false;
     target->alloc_id = KIRA_VKMEM_INVALID_ID;
     target->alignment = 0u;
     target->granularity_padding = 0u;
@@ -1314,6 +1379,7 @@ kira_vkmem_status_t kira_vkmem_free(
         }
         kira_vkmem_bucket_remove(pool, left);
         left->size += target->size;
+        left->zeroed = left->zeroed && target->zeroed;
         left->type = target->type;
         left->next = target->next;
         if (target->next != NULL) {
@@ -1337,6 +1403,7 @@ kira_vkmem_status_t kira_vkmem_free(
         }
         kira_vkmem_bucket_remove(pool, right);
         target->size += right->size;
+        target->zeroed = target->zeroed && right->zeroed;
         target->next = right->next;
         if (right->next != NULL) {
             right->next->prev = target;
@@ -2457,6 +2524,44 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         kira_vkmem_validate_extents_2m(ext_zero, 1u) != KIRA_VKMEM_ERR_INVALID_ARG ||
         kira_vkmem_validate_extents_2m(ext_overflow, 1u) != KIRA_VKMEM_ERR_INVALID_ARG ||
         kira_vkmem_validate_extents_2m(ext_overlap, 2u) != KIRA_VKMEM_ERR_CORRUPTED) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
+    /* 8. Study 151 Lane 9: zeroed tracking & fail-closed neighbor guards */
+    if (kira_vkmem_pool_reset(&pool) != KIRA_VKMEM_OK) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    kira_vkmem_alloc_t z_a, z_b;
+    if (kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &z_a) != KIRA_VKMEM_OK ||
+        !kira_vkmem_block_is_zeroed(kira_vkmem_hash_find(&pool, z_a.alloc_id)) ||
+        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &z_b) != KIRA_VKMEM_OK ||
+        !kira_vkmem_block_is_zeroed(kira_vkmem_hash_find(&pool, z_b.alloc_id))) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    if (kira_vkmem_free(&pool, z_a.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_alloc(&pool, 4096u, 256u, KIRA_VKMEM_TYPE_BUFFER, &z_a) != KIRA_VKMEM_OK ||
+        kira_vkmem_block_is_zeroed(kira_vkmem_hash_find(&pool, z_a.alloc_id))) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    kira_vkmem_block_t *z_b_blk = kira_vkmem_hash_find(&pool, z_b.alloc_id);
+    if (z_b_blk == NULL || z_b_blk->prev == NULL) {
+        kira_vkmem_pool_destroy(&pool);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    uint64_t saved_used_bytes = pool.used_bytes;
+    uint64_t saved_prev_offset = z_b_blk->prev->offset;
+    z_b_blk->prev->offset += 1u;
+    bool guard_rejected =
+        (kira_vkmem_free(&pool, z_b.alloc_id) == KIRA_VKMEM_ERR_CORRUPTED) &&
+        (pool.used_bytes == saved_used_bytes);
+    z_b_blk->prev->offset = saved_prev_offset;
+    if (!guard_rejected ||
+        kira_vkmem_free(&pool, z_b.alloc_id) != KIRA_VKMEM_OK ||
+        kira_vkmem_free(&pool, z_a.alloc_id) != KIRA_VKMEM_OK) {
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }

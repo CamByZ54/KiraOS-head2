@@ -1309,6 +1309,522 @@ uint32_t kira_vksync_sem_poll_deadlines(kira_vksync_sem_pool_t *pool,
     return expired;
 }
 
+/* =========================================================================
+ * Part 1c: Study 151 Lane 8 - Wait Groups (WAIT_ANY / WAIT_ALL) &
+ *          64-Bucket Hierarchical Timer Wheel (NT KWAIT_BLOCK analog)
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_TW_BUCKETS       64u
+#define KIRA_VKSYNC_TW_MASK          (KIRA_VKSYNC_TW_BUCKETS - 1u)
+#define KIRA_VKSYNC_TW_DEFAULT_TICK  1000000ULL /* 1 ms integer tick (0-float) */
+
+typedef enum {
+    KIRA_VKSYNC_WAIT_ANY = 0,
+    KIRA_VKSYNC_WAIT_ALL = 1
+} kira_vksync_wait_mode_t;
+
+typedef enum {
+    KIRA_VKSYNC_WG_INIT      = 0,
+    KIRA_VKSYNC_WG_ARMED     = 1,
+    KIRA_VKSYNC_WG_COMPLETED = 2,
+    KIRA_VKSYNC_WG_TIMED_OUT = 3,
+    KIRA_VKSYNC_WG_CANCELLED = 4,
+    KIRA_VKSYNC_WG_POISONED  = 5
+} kira_vksync_wg_state_t;
+
+typedef struct kira_vksync_wait_node kira_vksync_wait_node_t;
+typedef struct kira_vksync_wait_group kira_vksync_wait_group_t;
+typedef struct kira_vksync_timer_wheel kira_vksync_timer_wheel_t;
+
+typedef void (*kira_vksync_wg_cb_t)(kira_vksync_wait_group_t *group,
+                                    kira_vksync_wg_state_t terminal_state,
+                                    uint32_t satisfied_index,
+                                    kira_vksync_status_t status,
+                                    void *user_ctx);
+
+/* Circular group waiter node (analog of NT KWAIT_BLOCK.NextWaitBlock) */
+struct kira_vksync_wait_node {
+    kira_vksync_waiter_t waiter;
+    kira_vksync_wait_group_t *group;
+    kira_vksync_wait_node_t *next_group_node;
+    uint32_t index;
+    uint32_t sem_id;
+    uint64_t wait_value;
+    bool wait_avail;
+    bool armed;
+};
+
+struct kira_vksync_wait_group {
+    int32_t state; /* atomic kira_vksync_wg_state_t */
+    kira_vksync_wait_mode_t mode;
+    uint32_t node_count;
+    uint32_t remaining; /* atomic countdown for WAIT_ALL */
+    uint32_t satisfied_index;
+    kira_vksync_status_t terminal_status;
+    uint64_t deadline_ns; /* 0 = unbounded, >0 = monotonic ns deadline */
+    kira_vksync_wg_cb_t callback;
+    void *user_ctx;
+    kira_vksync_wait_node_t *nodes_head;
+    kira_vksync_sem_pool_t *pool;
+    kira_vksync_timer_wheel_t *wheel;
+    kira_vksync_wait_group_t *wheel_prev;
+    kira_vksync_wait_group_t *wheel_next;
+    uint32_t wheel_bucket;
+};
+
+/* 64-bucket hierarchical timer wheel with occupancy bitmap for O(1) amortized poll/unlink */
+struct kira_vksync_timer_wheel {
+    uint64_t tick_ns;
+    uint64_t base_tick;
+    uint64_t active_bitmap;
+    uint32_t armed_count;
+    kira_vksync_wait_group_t *buckets[KIRA_VKSYNC_TW_BUCKETS];
+};
+
+_Static_assert(sizeof(kira_vksync_wait_node_t) < 4096u,
+               "kira_vksync_wait_node_t must stay compact");
+_Static_assert(sizeof(kira_vksync_wait_group_t) < 4096u,
+               "kira_vksync_wait_group_t must stay compact");
+_Static_assert(sizeof(kira_vksync_timer_wheel_t) < 4096u,
+               "kira_vksync_timer_wheel_t must stay compact");
+
+/*
+ * Contract: vksync_tw_init
+ *   requires:   wheel != NULL.
+ *   ensures:    zero-initializes 64-bucket timer wheel and sets tick_ns (default 1 ms).
+ *   terminates: always (constant-time).
+ *   effects:    mutates *wheel.
+ */
+static void vksync_tw_init(kira_vksync_timer_wheel_t *wheel,
+                           uint64_t tick_ns,
+                           uint64_t start_ns) {
+    if (wheel == NULL) {
+        return;
+    }
+    memset(wheel, 0, sizeof(*wheel));
+    wheel->tick_ns = (tick_ns > 0ULL) ? tick_ns : KIRA_VKSYNC_TW_DEFAULT_TICK;
+    wheel->base_tick = start_ns / wheel->tick_ns;
+}
+
+/*
+ * Contract: vksync_tw_unlink
+ *   requires:   wheel != NULL && group != NULL.
+ *   ensures:    removes group from its timer wheel bucket in O(1) and updates active_bitmap.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *wheel and group->wheel* linkage fields.
+ */
+static void vksync_tw_unlink(kira_vksync_timer_wheel_t *wheel,
+                             kira_vksync_wait_group_t *group) {
+    if (wheel == NULL || group == NULL || group->wheel != wheel) {
+        return;
+    }
+    const uint32_t b = group->wheel_bucket;
+    if (b >= KIRA_VKSYNC_TW_BUCKETS) {
+        return;
+    }
+    if (group->wheel_prev != NULL) {
+        group->wheel_prev->wheel_next = group->wheel_next;
+    } else if (wheel->buckets[b] == group) {
+        wheel->buckets[b] = group->wheel_next;
+    }
+    if (group->wheel_next != NULL) {
+        group->wheel_next->wheel_prev = group->wheel_prev;
+    }
+    if (wheel->buckets[b] == NULL) {
+        wheel->active_bitmap &= ~(1ULL << b);
+    }
+    if (wheel->armed_count > 0u) {
+        wheel->armed_count--;
+    }
+    group->wheel = NULL;
+    group->wheel_prev = NULL;
+    group->wheel_next = NULL;
+    group->wheel_bucket = UINT32_MAX;
+}
+
+/*
+ * Contract: vksync_tw_insert
+ *   requires:   wheel != NULL && group != NULL && group->deadline_ns > 0.
+ *   ensures:    inserts group into bucket (deadline_tick & 63) in O(1) and sets active_bitmap bit.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *wheel and group->wheel* linkage fields.
+ */
+static void vksync_tw_insert(kira_vksync_timer_wheel_t *wheel,
+                             kira_vksync_wait_group_t *group) {
+    if (wheel == NULL || group == NULL || group->deadline_ns == 0ULL) {
+        return;
+    }
+    if (wheel->tick_ns == 0ULL) {
+        wheel->tick_ns = KIRA_VKSYNC_TW_DEFAULT_TICK;
+    }
+    if (group->wheel != NULL) {
+        vksync_tw_unlink(group->wheel, group);
+    }
+    uint64_t tick = group->deadline_ns / wheel->tick_ns;
+    if (tick < wheel->base_tick) {
+        tick = wheel->base_tick;
+    }
+    const uint32_t b = (uint32_t)(tick & KIRA_VKSYNC_TW_MASK);
+    group->wheel = wheel;
+    group->wheel_bucket = b;
+    group->wheel_prev = NULL;
+    group->wheel_next = wheel->buckets[b];
+    if (wheel->buckets[b] != NULL) {
+        wheel->buckets[b]->wheel_prev = group;
+    }
+    wheel->buckets[b] = group;
+    wheel->active_bitmap |= (1ULL << b);
+    if (wheel->armed_count < UINT32_MAX) {
+        wheel->armed_count++;
+    }
+}
+
+/*
+ * Contract: vksync_wg_try_finish
+ *   requires:   group != NULL; next_state is a terminal state (>= COMPLETED).
+ *   ensures:    atomically CAS-transitions group->state from expected_state to next_state;
+ *               only the single winning caller unlinks timer wheel / sibling nodes and
+ *               invokes group->callback (strict at-most-once delivery).
+ *   terminates: always, bounded by node_count (capped at 4096).
+ *   effects:    mutates *group, unlinks from timer wheel and semaphore rings, invokes callback.
+ */
+static bool vksync_wg_try_finish(kira_vksync_wait_group_t *group,
+                                 kira_vksync_wg_state_t expected_state,
+                                 kira_vksync_wg_state_t next_state,
+                                 uint32_t satisfied_idx,
+                                 kira_vksync_status_t status) {
+    if (group == NULL) {
+        return false;
+    }
+    int32_t expected = (int32_t)expected_state;
+    if (!__atomic_compare_exchange_n(&group->state, &expected, (int32_t)next_state,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return false;
+    }
+    group->satisfied_index = satisfied_idx;
+    group->terminal_status = status;
+
+    if (group->wheel != NULL) {
+        vksync_tw_unlink(group->wheel, group);
+    }
+
+    if (group->pool != NULL && group->nodes_head != NULL) {
+        kira_vksync_wait_node_t *cur = group->nodes_head;
+        uint32_t guard = 0u;
+        do {
+            if (cur->armed) {
+                cur->armed = false;
+                (void)kira_vksync_sem_wait_cancel(group->pool, &cur->waiter);
+            }
+            cur = cur->next_group_node;
+            guard++;
+        } while (cur != NULL && cur != group->nodes_head && guard < 4096u);
+    }
+
+    if (group->callback != NULL) {
+        group->callback(group, next_state, satisfied_idx, status, group->user_ctx);
+    }
+    return true;
+}
+
+/*
+ * Contract: vksync_wg_node_cb
+ *   requires:   none (no-op if user_ctx == NULL or node->group == NULL).
+ *   ensures:    bridges per-semaphore waiter completion into the wait group's unified
+ *               atomic CAS terminal state transition (at-most-once callback delivery).
+ *   terminates: always (bounded by sibling unlink in vksync_wg_try_finish).
+ *   effects:    mutates node->armed, group->remaining, and may complete *group.
+ */
+static void vksync_wg_node_cb(kira_vksync_waiter_t *waiter,
+                              kira_vksync_status_t status,
+                              uint64_t current_value,
+                              void *user_ctx) {
+    (void)waiter;
+    (void)current_value;
+    kira_vksync_wait_node_t *node = (kira_vksync_wait_node_t *)user_ctx;
+    if (node == NULL || node->group == NULL) {
+        return;
+    }
+    kira_vksync_wait_group_t *group = node->group;
+    node->armed = false;
+
+    if (status == KIRA_VKSYNC_ERR_POISONED) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                   KIRA_VKSYNC_WG_POISONED, node->index,
+                                   KIRA_VKSYNC_ERR_POISONED);
+        return;
+    }
+    if (status == KIRA_VKSYNC_ERR_TIMEOUT) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                   KIRA_VKSYNC_WG_TIMED_OUT, node->index,
+                                   KIRA_VKSYNC_ERR_TIMEOUT);
+        return;
+    }
+    if (status != KIRA_VKSYNC_OK) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                   KIRA_VKSYNC_WG_POISONED, node->index,
+                                   status);
+        return;
+    }
+
+    if (group->mode == KIRA_VKSYNC_WAIT_ANY) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                   KIRA_VKSYNC_WG_COMPLETED, node->index,
+                                   KIRA_VKSYNC_OK);
+    } else {
+        uint32_t rem = __atomic_load_n(&group->remaining, __ATOMIC_ACQUIRE);
+        while (rem > 0u) {
+            if (__atomic_compare_exchange_n(&group->remaining, &rem, rem - 1u,
+                                            true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (rem == 1u) {
+                    (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                               KIRA_VKSYNC_WG_COMPLETED, node->index,
+                                               KIRA_VKSYNC_OK);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/*
+ * Contract: kira_vksync_wg_arm
+ *   requires:   pool != NULL && group != NULL && nodes != NULL && count > 0;
+ *               mode is KIRA_VKSYNC_WAIT_ANY or KIRA_VKSYNC_WAIT_ALL.
+ *   ensures:    links nodes[0..count-1] into a circular next_group_node ring; if already
+ *               satisfied or poisoned, transitions atomically INIT -> terminal and invokes
+ *               cb at most once; otherwise transitions INIT -> ARMED, optionally registers
+ *               with wheel when deadline_ns > 0, and arms unsatisfied semaphore waiters.
+ *   terminates: always, in O(count) steps.
+ *   effects:    mutates *group, nodes[0..count-1], semaphore waiter rings, optional *wheel,
+ *               and invokes cb at most once.
+ */
+static kira_vksync_status_t kira_vksync_wg_arm(
+    kira_vksync_sem_pool_t *pool,
+    kira_vksync_wait_group_t *group,
+    kira_vksync_wait_node_t *nodes,
+    size_t count,
+    kira_vksync_wait_mode_t mode,
+    uint64_t deadline_ns,
+    kira_vksync_timer_wheel_t *wheel,
+    kira_vksync_wg_cb_t cb,
+    void *user_ctx) {
+    if (pool == NULL || group == NULL || nodes == NULL || count == 0u ||
+        count > (size_t)UINT32_MAX ||
+        (mode != KIRA_VKSYNC_WAIT_ANY && mode != KIRA_VKSYNC_WAIT_ALL)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    memset(group, 0, sizeof(*group));
+    __atomic_store_n(&group->state, (int32_t)KIRA_VKSYNC_WG_INIT, __ATOMIC_RELEASE);
+    group->mode = mode;
+    group->node_count = (uint32_t)count;
+    group->satisfied_index = KIRA_VKSYNC_INVALID_ID;
+    group->terminal_status = KIRA_VKSYNC_OK;
+    group->deadline_ns = deadline_ns;
+    group->callback = cb;
+    group->user_ctx = user_ctx;
+    group->nodes_head = &nodes[0];
+    group->pool = pool;
+    group->wheel_bucket = UINT32_MAX;
+
+    uint32_t satisfied_count = 0u;
+    uint32_t first_sat = KIRA_VKSYNC_INVALID_ID;
+    uint32_t first_poison = KIRA_VKSYNC_INVALID_ID;
+
+    for (size_t i = 0u; i < count; ++i) {
+        kira_vksync_wait_node_t *n = &nodes[i];
+        if (n->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[n->sem_id].active) {
+            return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+        memset(&n->waiter, 0, sizeof(n->waiter));
+        n->group = group;
+        n->next_group_node = &nodes[(i + 1u) % count];
+        n->index = (uint32_t)i;
+        n->armed = false;
+
+        const kira_vksync_sem_t *sem = &pool->slots[n->sem_id];
+        if (sem->poison_status != KIRA_VKSYNC_OK) {
+            if (first_poison == KIRA_VKSYNC_INVALID_ID) {
+                first_poison = (uint32_t)i;
+            }
+            continue;
+        }
+        uint64_t obs_val = n->wait_avail ? sem->materialized_value : sem->value;
+        if (obs_val >= n->wait_value) {
+            satisfied_count++;
+            if (first_sat == KIRA_VKSYNC_INVALID_ID) {
+                first_sat = (uint32_t)i;
+            }
+        }
+    }
+
+    if (first_poison != KIRA_VKSYNC_INVALID_ID) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_INIT,
+                                   KIRA_VKSYNC_WG_POISONED, first_poison,
+                                   KIRA_VKSYNC_ERR_POISONED);
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+
+    if (mode == KIRA_VKSYNC_WAIT_ANY && first_sat != KIRA_VKSYNC_INVALID_ID) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_INIT,
+                                   KIRA_VKSYNC_WG_COMPLETED, first_sat,
+                                   KIRA_VKSYNC_OK);
+        return KIRA_VKSYNC_OK;
+    }
+
+    if (mode == KIRA_VKSYNC_WAIT_ALL && satisfied_count == (uint32_t)count) {
+        (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_INIT,
+                                   KIRA_VKSYNC_WG_COMPLETED, (uint32_t)(count - 1u),
+                                   KIRA_VKSYNC_OK);
+        return KIRA_VKSYNC_OK;
+    }
+
+    uint32_t rem = (mode == KIRA_VKSYNC_WAIT_ALL)
+        ? ((uint32_t)count - satisfied_count)
+        : 1u;
+    __atomic_store_n(&group->remaining, rem, __ATOMIC_RELEASE);
+
+    int32_t expected_init = (int32_t)KIRA_VKSYNC_WG_INIT;
+    if (!__atomic_compare_exchange_n(&group->state, &expected_init,
+                                     (int32_t)KIRA_VKSYNC_WG_ARMED,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return KIRA_VKSYNC_ERR_TIMEOUT;
+    }
+
+    if (wheel != NULL && deadline_ns > 0ULL) {
+        vksync_tw_insert(wheel, group);
+    }
+
+    for (size_t i = 0u; i < count; ++i) {
+        if (__atomic_load_n(&group->state, __ATOMIC_ACQUIRE) != (int32_t)KIRA_VKSYNC_WG_ARMED) {
+            break;
+        }
+        kira_vksync_wait_node_t *n = &nodes[i];
+        const kira_vksync_sem_t *sem = &pool->slots[n->sem_id];
+        uint64_t obs_val = n->wait_avail ? sem->materialized_value : sem->value;
+        if (mode == KIRA_VKSYNC_WAIT_ALL &&
+            sem->poison_status == KIRA_VKSYNC_OK &&
+            obs_val >= n->wait_value) {
+            continue;
+        }
+        uint64_t w_deadline = (wheel != NULL) ? 0ULL : deadline_ns;
+        n->armed = true;
+        kira_vksync_status_t st = kira_vksync_sem_wait_arm(
+            pool, n->sem_id, n->wait_value, w_deadline, n->wait_avail,
+            vksync_wg_node_cb, n, &n->waiter);
+        if (st == KIRA_VKSYNC_ERR_POISONED) {
+            n->armed = false;
+            (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                       KIRA_VKSYNC_WG_POISONED, n->index,
+                                       KIRA_VKSYNC_ERR_POISONED);
+            return KIRA_VKSYNC_ERR_POISONED;
+        }
+        if (st != KIRA_VKSYNC_OK) {
+            n->armed = false;
+            (void)vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                                       KIRA_VKSYNC_WG_TIMED_OUT, n->index,
+                                       st);
+            return st;
+        }
+        if (n->waiter.completed) {
+            n->armed = false;
+        }
+    }
+
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_wg_cancel
+ *   requires:   group != NULL.
+ *   ensures:    atomically CAS-transitions group from ARMED to CANCELLED, unlinks timer
+ *               wheel and all armed sibling waiter nodes, and invokes cb at most once.
+ *               Returns OK if cancel won the terminal CAS, ERR_TIMEOUT if already terminal.
+ *   terminates: always, bounded by group->node_count (capped at 4096).
+ *   effects:    mutates *group, unlinks timer wheel / semaphore rings, may invoke cb.
+ */
+static kira_vksync_status_t kira_vksync_wg_cancel(kira_vksync_wait_group_t *group) {
+    if (group == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (!vksync_wg_try_finish(group, KIRA_VKSYNC_WG_ARMED,
+                              KIRA_VKSYNC_WG_CANCELLED, KIRA_VKSYNC_INVALID_ID,
+                              KIRA_VKSYNC_ERR_TIMEOUT)) {
+        return KIRA_VKSYNC_ERR_TIMEOUT;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_timer_wheel_poll
+ *   requires:   wheel != NULL.
+ *   ensures:    advances wheel->base_tick toward now_ns/tick_ns using the 64-bit
+ *               active_bitmap for O(1) empty-bucket skipping, unlinks and expires every
+ *               group with 0 < deadline_ns <= now_ns via atomic CAS ARMED -> TIMED_OUT,
+ *               and returns the count of newly timed-out wait groups.
+ *   terminates: always, bounded by 64 buckets and armed entries per bucket.
+ *   effects:    mutates *wheel, expired wait groups, semaphore rings, and invokes callbacks.
+ */
+static uint32_t kira_vksync_timer_wheel_poll(kira_vksync_timer_wheel_t *wheel,
+                                             uint64_t now_ns) {
+    if (wheel == NULL || wheel->active_bitmap == 0ULL) {
+        return 0u;
+    }
+    if (wheel->tick_ns == 0ULL) {
+        wheel->tick_ns = KIRA_VKSYNC_TW_DEFAULT_TICK;
+    }
+    const uint64_t now_tick = now_ns / wheel->tick_ns;
+    const uint64_t delta = (now_tick >= wheel->base_tick)
+        ? (now_tick - wheel->base_tick)
+        : 0ULL;
+    const uint64_t steps = (delta >= (uint64_t)KIRA_VKSYNC_TW_BUCKETS)
+        ? (uint64_t)KIRA_VKSYNC_TW_BUCKETS
+        : (delta + 1ULL);
+
+    uint32_t expired = 0u;
+    uint64_t scan_mask = 0ULL;
+    if (steps >= (uint64_t)KIRA_VKSYNC_TW_BUCKETS) {
+        scan_mask = wheel->active_bitmap;
+    } else {
+        for (uint64_t s = 0ULL; s < steps; ++s) {
+            uint32_t b = (uint32_t)((wheel->base_tick + s) & KIRA_VKSYNC_TW_MASK);
+            scan_mask |= (1ULL << b);
+        }
+        scan_mask &= wheel->active_bitmap;
+    }
+
+    while (scan_mask != 0ULL) {
+        uint32_t b = (uint32_t)__builtin_ctzll(scan_mask);
+        scan_mask &= (scan_mask - 1ULL);
+
+        kira_vksync_wait_group_t *cur = wheel->buckets[b];
+        uint32_t bucket_guard = 0u;
+        while (cur != NULL && bucket_guard < 4096u) {
+            kira_vksync_wait_group_t *next = cur->wheel_next;
+            if (vksync_deadline_expired(cur->deadline_ns, now_ns)) {
+                vksync_tw_unlink(wheel, cur);
+                if (vksync_wg_try_finish(cur, KIRA_VKSYNC_WG_ARMED,
+                                         KIRA_VKSYNC_WG_TIMED_OUT,
+                                         KIRA_VKSYNC_INVALID_ID,
+                                         KIRA_VKSYNC_ERR_TIMEOUT)) {
+                    if (expired < UINT32_MAX) {
+                        expired++;
+                    }
+                }
+            }
+            cur = next;
+            bucket_guard++;
+        }
+    }
+
+    if (now_tick > wheel->base_tick) {
+        wheel->base_tick = now_tick;
+    }
+    return expired;
+}
+
+
 /*
  * Contract: kira_vksync_sem_attach_eventfd
  *   requires:   pool != NULL.
@@ -3410,6 +3926,35 @@ static kira_vksync_status_t vksync_selftest_wait_hook(
     return KIRA_VKSYNC_ERR_TIMEOUT;
 }
 
+typedef struct {
+    uint32_t calls;
+    kira_vksync_wg_state_t last_state;
+    uint32_t last_index;
+    kira_vksync_status_t last_status;
+} vksync_selftest_wg_ctx_t;
+
+/*
+ * Contract: vksync_selftest_wg_cb
+ *   requires:   none (no-op if user_ctx == NULL).
+ *   ensures:    records wait-group callback invocation count, terminal state, index, and status.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *(vksync_selftest_wg_ctx_t *)user_ctx.
+ */
+static void vksync_selftest_wg_cb(kira_vksync_wait_group_t *group,
+                                  kira_vksync_wg_state_t terminal_state,
+                                  uint32_t satisfied_index,
+                                  kira_vksync_status_t status,
+                                  void *user_ctx) {
+    (void)group;
+    vksync_selftest_wg_ctx_t *ctx = (vksync_selftest_wg_ctx_t *)user_ctx;
+    if (ctx != NULL) {
+        ctx->calls++;
+        ctx->last_state = terminal_state;
+        ctx->last_index = satisfied_index;
+        ctx->last_status = status;
+    }
+}
+
 /*
  * Contract: kira_vksync_selftest_layer3
  *   requires:   none.
@@ -3754,6 +4299,133 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
                                               &ready_i8, &max_delta) != KIRA_VKSYNC_OK ||
             ready_i8 != 127 || max_delta != 0ULL) {
             ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+    }
+
+    /* 6. Study 151 Lane 8: Wait groups (WAIT_ANY / WAIT_ALL) & 64-bucket timer wheel */
+    {
+        uint32_t wg_s0 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t wg_s1 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t wg_s2 = KIRA_VKSYNC_INVALID_ID;
+        if (kira_vksync_sem_create(pool, 10u, "wg_s0", &wg_s0) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_create(pool, 20u, "wg_s1", &wg_s1) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_create(pool, 0u,  "wg_s2", &wg_s2) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        /* 6a. Immediate WAIT_ALL */
+        kira_vksync_wait_group_t grp_all;
+        kira_vksync_wait_node_t nodes_all[2];
+        memset(nodes_all, 0, sizeof(nodes_all));
+        nodes_all[0].sem_id = wg_s0; nodes_all[0].wait_value = 10u;
+        nodes_all[1].sem_id = wg_s1; nodes_all[1].wait_value = 20u;
+        vksync_selftest_wg_ctx_t ctx_all = { 0u, KIRA_VKSYNC_WG_INIT, 0u, KIRA_VKSYNC_OK };
+        if (kira_vksync_wg_arm(pool, &grp_all, nodes_all, 2u, KIRA_VKSYNC_WAIT_ALL,
+                               0ULL, NULL, vksync_selftest_wg_cb, &ctx_all) != KIRA_VKSYNC_OK ||
+            ctx_all.calls != 1u ||
+            ctx_all.last_state != KIRA_VKSYNC_WG_COMPLETED ||
+            ctx_all.last_status != KIRA_VKSYNC_OK ||
+            nodes_all[0].next_group_node != &nodes_all[1] ||
+            nodes_all[1].next_group_node != &nodes_all[0]) {
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+
+        /* 6b. Immediate WAIT_ANY (only second node satisfied) */
+        kira_vksync_wait_group_t grp_any;
+        kira_vksync_wait_node_t nodes_any[2];
+        memset(nodes_any, 0, sizeof(nodes_any));
+        nodes_any[0].sem_id = wg_s2; nodes_any[0].wait_value = 5u;
+        nodes_any[1].sem_id = wg_s1; nodes_any[1].wait_value = 20u;
+        vksync_selftest_wg_ctx_t ctx_any = { 0u, KIRA_VKSYNC_WG_INIT, 0u, KIRA_VKSYNC_OK };
+        if (kira_vksync_wg_arm(pool, &grp_any, nodes_any, 2u, KIRA_VKSYNC_WAIT_ANY,
+                               0ULL, NULL, vksync_selftest_wg_cb, &ctx_any) != KIRA_VKSYNC_OK ||
+            ctx_any.calls != 1u ||
+            ctx_any.last_state != KIRA_VKSYNC_WG_COMPLETED ||
+            ctx_any.last_index != 1u ||
+            ctx_any.last_status != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+
+        /* 6c. Armed cancel-vs-complete at-most-once: cancel wins */
+        kira_vksync_wait_group_t grp_cv;
+        kira_vksync_wait_node_t nodes_cv[2];
+        memset(nodes_cv, 0, sizeof(nodes_cv));
+        nodes_cv[0].sem_id = wg_s2; nodes_cv[0].wait_value = 5u;
+        nodes_cv[1].sem_id = wg_s0; nodes_cv[1].wait_value = 50u;
+        vksync_selftest_wg_ctx_t ctx_cv = { 0u, KIRA_VKSYNC_WG_INIT, 0u, KIRA_VKSYNC_OK };
+        if (kira_vksync_wg_arm(pool, &grp_cv, nodes_cv, 2u, KIRA_VKSYNC_WAIT_ALL,
+                               0ULL, NULL, vksync_selftest_wg_cb, &ctx_cv) != KIRA_VKSYNC_OK ||
+            ctx_cv.calls != 0u ||
+            kira_vksync_wg_cancel(&grp_cv) != KIRA_VKSYNC_OK ||
+            kira_vksync_wg_cancel(&grp_cv) != KIRA_VKSYNC_ERR_TIMEOUT ||
+            ctx_cv.calls != 1u ||
+            ctx_cv.last_state != KIRA_VKSYNC_WG_CANCELLED) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_sem_signal(pool, wg_s2, 5u) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_signal(pool, wg_s0, 50u) != KIRA_VKSYNC_OK ||
+            ctx_cv.calls != 1u) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 6d. Armed cancel-vs-complete at-most-once: signal wins */
+        kira_vksync_wait_group_t grp_sc;
+        kira_vksync_wait_node_t nodes_sc[2];
+        memset(nodes_sc, 0, sizeof(nodes_sc));
+        nodes_sc[0].sem_id = wg_s2; nodes_sc[0].wait_value = 10u;
+        nodes_sc[1].sem_id = wg_s1; nodes_sc[1].wait_value = 50u;
+        vksync_selftest_wg_ctx_t ctx_sc = { 0u, KIRA_VKSYNC_WG_INIT, 0u, KIRA_VKSYNC_OK };
+        if (kira_vksync_wg_arm(pool, &grp_sc, nodes_sc, 2u, KIRA_VKSYNC_WAIT_ANY,
+                               0ULL, NULL, vksync_selftest_wg_cb, &ctx_sc) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_signal(pool, wg_s2, 10u) != KIRA_VKSYNC_OK ||
+            kira_vksync_wg_cancel(&grp_sc) != KIRA_VKSYNC_ERR_TIMEOUT ||
+            kira_vksync_sem_signal(pool, wg_s1, 50u) != KIRA_VKSYNC_OK ||
+            ctx_sc.calls != 1u ||
+            ctx_sc.last_state != KIRA_VKSYNC_WG_COMPLETED ||
+            ctx_sc.last_index != 0u) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* 6e. 64-bucket hierarchical timer wheel expiration */
+        kira_vksync_timer_wheel_t tw;
+        const uint64_t tick = 1000ULL;
+        vksync_tw_init(&tw, tick, 0ULL);
+
+        kira_vksync_wait_group_t grp_tw[3];
+        kira_vksync_wait_node_t nodes_tw[3];
+        vksync_selftest_wg_ctx_t ctx_tw[3];
+        const uint64_t dls[3] = { 1ULL * tick, 33ULL * tick, 63ULL * tick };
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            memset(&nodes_tw[i], 0, sizeof(nodes_tw[i]));
+            memset(&ctx_tw[i], 0, sizeof(ctx_tw[i]));
+            nodes_tw[i].sem_id = wg_s2;
+            nodes_tw[i].wait_value = 999ULL + i;
+            if (kira_vksync_wg_arm(pool, &grp_tw[i], &nodes_tw[i], 1u,
+                                   KIRA_VKSYNC_WAIT_ANY, dls[i], &tw,
+                                   vksync_selftest_wg_cb, &ctx_tw[i]) != KIRA_VKSYNC_OK) {
+                ret = KIRA_VKSYNC_ERR_TIMEOUT;
+                goto out;
+            }
+        }
+        if (tw.armed_count != 3u ||
+            kira_vksync_timer_wheel_poll(&tw, 0ULL) != 0u ||
+            kira_vksync_timer_wheel_poll(&tw, 1ULL * tick) != 1u ||
+            ctx_tw[0].calls != 1u || ctx_tw[0].last_state != KIRA_VKSYNC_WG_TIMED_OUT ||
+            ctx_tw[1].calls != 0u || ctx_tw[2].calls != 0u ||
+            kira_vksync_timer_wheel_poll(&tw, 33ULL * tick) != 1u ||
+            ctx_tw[1].calls != 1u || ctx_tw[1].last_state != KIRA_VKSYNC_WG_TIMED_OUT ||
+            ctx_tw[2].calls != 0u ||
+            kira_vksync_timer_wheel_poll(&tw, 63ULL * tick) != 1u ||
+            ctx_tw[2].calls != 1u || ctx_tw[2].last_state != KIRA_VKSYNC_WG_TIMED_OUT ||
+            tw.active_bitmap != 0ULL || tw.armed_count != 0u) {
+            ret = KIRA_VKSYNC_ERR_TIMEOUT;
             goto out;
         }
     }

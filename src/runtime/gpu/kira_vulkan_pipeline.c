@@ -638,16 +638,293 @@ bool kira_vkpipe_hdr_matches_gpu(
 }
 
 /* --------------------------------------------------------------------------
- * Shared 2 MiB HugePage Slab Arena Helpers
+ * Shared 2 MiB HugePage Slab Arena Helpers (32B Self-Validating Block Headers)
  * -------------------------------------------------------------------------- */
+
+#define KIRA_VKPIPE_BLK_MAGIC_LIVE  0x4B56504Cu /* "KVPL" */
+#define KIRA_VKPIPE_BLK_MAGIC_FREE  0x4B565046u /* "KVPF" */
+#define KIRA_VKPIPE_BLK_ALIGN       32u
+#define KIRA_VKPIPE_MIN_BLK_SIZE    64u
+#define KIRA_VKPIPE_FREE_CLASSES    16u
+#define KIRA_VKPIPE_POOL_TAG_SEED   0xA5C35A3Cu
+
+typedef struct kira_vkpipe_free_node {
+    struct kira_vkpipe_free_node *prev;
+    struct kira_vkpipe_free_node *next;
+} kira_vkpipe_free_node_t;
+
+_Static_assert(sizeof(kira_vkpipe_free_node_t) <= (KIRA_VKPIPE_MIN_BLK_SIZE - 32u),
+               "kira_vkpipe_free_node_t must fit inside minimum block payload");
+
+struct kira_vkpipe_slab;
+
+typedef struct kira_vkpipe_blk_hdr {
+    struct kira_vkpipe_slab *owner;
+    uint64_t                 block_sz;
+    uint64_t                 prev_sz;
+    uint32_t                 magic;
+    uint32_t                 pool_tag;
+} kira_vkpipe_blk_hdr_t;
+
+_Static_assert(sizeof(kira_vkpipe_blk_hdr_t) == 32u,
+               "kira_vkpipe_blk_hdr_t must be exactly 32 bytes");
 
 typedef struct kira_vkpipe_slab {
     kira_huge_buf_t           arena;
     size_t                    capacity;
     size_t                    used;
     size_t                    live_bytes;
+    uint32_t                  pool_tag;
+    uint32_t                  corrupt;
+    kira_vkpipe_free_node_t  *free_lists[KIRA_VKPIPE_FREE_CLASSES];
     struct kira_vkpipe_slab  *next;
 } kira_vkpipe_slab_t;
+
+/*
+ * Contract: kira_vkpipe_slab_header_sz
+ *   requires:   none.
+ *   ensures:    returns 32-byte aligned size of kira_vkpipe_slab_t.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static size_t kira_vkpipe_slab_header_sz(void) {
+    return kira_huge_align_up(sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_BLK_ALIGN);
+}
+
+/*
+ * Contract: kira_vkpipe_make_pool_tag
+ *   requires:   slab != NULL.
+ *   ensures:    returns a deterministic non-zero 32-bit pool tag derived from
+ *               the slab base address.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_vkpipe_make_pool_tag(const kira_vkpipe_slab_t *slab) {
+    uint64_t v = (uint64_t)(uintptr_t)slab;
+    v ^= v >> 32u;
+    uint32_t tag = (uint32_t)v ^ KIRA_VKPIPE_POOL_TAG_SEED;
+    return (tag == 0u) ? KIRA_VKPIPE_POOL_TAG_SEED : tag;
+}
+
+/*
+ * Contract: kira_vkpipe_free_class
+ *   requires:   block_sz >= KIRA_VKPIPE_MIN_BLK_SIZE.
+ *   ensures:    returns segregated free-list class index in [0, 15].
+ *   terminates: always (bounded by at most 15 shifts).
+ *   effects:    none (pure).
+ */
+static size_t kira_vkpipe_free_class(size_t block_sz) {
+    size_t cls = 0u;
+    size_t bound = KIRA_VKPIPE_MIN_BLK_SIZE * 2u;
+    while (cls + 1u < KIRA_VKPIPE_FREE_CLASSES && block_sz >= bound) {
+        cls++;
+        if (bound > (SIZE_MAX / 2u)) {
+            break;
+        }
+        bound <<= 1u;
+    }
+    return cls;
+}
+
+/*
+ * Contract: kira_vkpipe_freelist_push
+ *   requires:   slab != NULL && blk != NULL && blk->magic == KVPF.
+ *   ensures:    inserts blk at the head of slab->free_lists[class(block_sz)].
+ *   terminates: always (O(1)).
+ *   effects:    mutates slab->free_lists and blk's embedded free node.
+ */
+static void kira_vkpipe_freelist_push(
+    kira_vkpipe_slab_t *slab,
+    kira_vkpipe_blk_hdr_t *blk) {
+    size_t cls = kira_vkpipe_free_class((size_t)blk->block_sz);
+    kira_vkpipe_free_node_t *node = (kira_vkpipe_free_node_t *)(blk + 1);
+    node->prev = NULL;
+    node->next = slab->free_lists[cls];
+    if (slab->free_lists[cls] != NULL) {
+        slab->free_lists[cls]->prev = node;
+    }
+    slab->free_lists[cls] = node;
+}
+
+/*
+ * Contract: kira_vkpipe_freelist_remove
+ *   requires:   slab != NULL && blk != NULL && blk->magic == KVPF.
+ *   ensures:    unlinks blk from slab->free_lists[class(block_sz)].
+ *   terminates: always (O(1)).
+ *   effects:    mutates slab->free_lists and neighboring free nodes.
+ */
+static void kira_vkpipe_freelist_remove(
+    kira_vkpipe_slab_t *slab,
+    kira_vkpipe_blk_hdr_t *blk) {
+    size_t cls = kira_vkpipe_free_class((size_t)blk->block_sz);
+    kira_vkpipe_free_node_t *node = (kira_vkpipe_free_node_t *)(blk + 1);
+    if (node->prev != NULL) {
+        node->prev->next = node->next;
+    } else if (slab->free_lists[cls] == node) {
+        slab->free_lists[cls] = node->next;
+    }
+    if (node->next != NULL) {
+        node->next->prev = node->prev;
+    }
+    node->prev = NULL;
+    node->next = NULL;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_reset_free
+ *   requires:   slab != NULL && slab->capacity >= header_sz + KIRA_VKPIPE_MIN_BLK_SIZE.
+ *   ensures:    clears free lists and initializes one free block spanning
+ *               [header_sz, usable_end) with prev_sz == 0 and valid pool_tag.
+ *   terminates: always (O(1)).
+ *   effects:    mutates slab metadata and writes the initial free block header.
+ */
+static void kira_vkpipe_slab_reset_free(kira_vkpipe_slab_t *slab) {
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    size_t usable_end = slab->capacity & ~(size_t)(KIRA_VKPIPE_BLK_ALIGN - 1u);
+    memset(slab->free_lists, 0, sizeof(slab->free_lists));
+    slab->live_bytes = 0u;
+    slab->used = header_sz;
+    slab->corrupt = 0u;
+    if (usable_end <= header_sz || usable_end - header_sz < KIRA_VKPIPE_MIN_BLK_SIZE) {
+        slab->corrupt = 1u;
+        return;
+    }
+    slab->capacity = usable_end;
+    kira_vkpipe_blk_hdr_t *blk =
+        (kira_vkpipe_blk_hdr_t *)((uint8_t *)slab->arena.ptr + header_sz);
+    blk->owner = slab;
+    blk->block_sz = (uint64_t)(usable_end - header_sz);
+    blk->prev_sz = 0u;
+    blk->magic = KIRA_VKPIPE_BLK_MAGIC_FREE;
+    blk->pool_tag = slab->pool_tag;
+    kira_vkpipe_freelist_push(slab, blk);
+}
+
+/*
+ * Contract: kira_vkpipe_blk_hdr_valid
+ *   requires:   slab != NULL && blk != NULL.
+ *   ensures:    returns true iff blk lies within [header_sz, capacity), is
+ *               32-byte aligned, has matching owner and pool_tag, valid magic
+ *               (KVPL or KVPF), and in-bounds 32-byte aligned block_sz.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static bool kira_vkpipe_blk_hdr_valid(
+    const kira_vkpipe_slab_t *slab,
+    const kira_vkpipe_blk_hdr_t *blk) {
+    if (slab == NULL || blk == NULL || slab->arena.ptr == NULL) {
+        return false;
+    }
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    uintptr_t base = (uintptr_t)slab->arena.ptr;
+    uintptr_t baddr = (uintptr_t)blk;
+    if (baddr < base || (size_t)(baddr - base) < header_sz) {
+        return false;
+    }
+    size_t off = (size_t)(baddr - base);
+    if ((off & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u ||
+        off > slab->capacity ||
+        (slab->capacity - off) < sizeof(kira_vkpipe_blk_hdr_t)) {
+        return false;
+    }
+    if (blk->owner != slab || blk->pool_tag != slab->pool_tag) {
+        return false;
+    }
+    if (blk->magic != KIRA_VKPIPE_BLK_MAGIC_LIVE &&
+        blk->magic != KIRA_VKPIPE_BLK_MAGIC_FREE) {
+        return false;
+    }
+    if (blk->block_sz < KIRA_VKPIPE_MIN_BLK_SIZE ||
+        (blk->block_sz & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u ||
+        blk->block_sz > (uint64_t)(slab->capacity - off)) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_try_alloc
+ *   requires:   slab != NULL && req_blk >= KIRA_VKPIPE_MIN_BLK_SIZE and is a
+ *               multiple of 32.
+ *   ensures:    returns 32-byte aligned payload pointer from the smallest
+ *               suitable segregated free-list block (splitting remainder if
+ *               >= KIRA_VKPIPE_MIN_BLK_SIZE), marks KVPL, increments
+ *               slab->live_bytes by final block_sz; or returns NULL if no block
+ *               fits or slab is corrupt.
+ *   terminates: always (bounded by free-list classes and free blocks).
+ *   effects:    updates free lists, block headers, and slab->live_bytes.
+ */
+static void *kira_vkpipe_slab_try_alloc(kira_vkpipe_slab_t *slab, size_t req_blk) {
+    if (slab == NULL || slab->corrupt != 0u || slab->arena.ptr == NULL) {
+        return NULL;
+    }
+    size_t start_cls = kira_vkpipe_free_class(req_blk);
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    size_t max_steps = (slab->capacity >= header_sz)
+                           ? ((slab->capacity - header_sz) / KIRA_VKPIPE_MIN_BLK_SIZE + 1u)
+                           : 0u;
+
+    for (size_t cls = start_cls; cls < KIRA_VKPIPE_FREE_CLASSES; ++cls) {
+        kira_vkpipe_free_node_t *node = slab->free_lists[cls];
+        size_t steps = 0u;
+        while (node != NULL) {
+            if (++steps > max_steps) {
+                slab->corrupt = 1u;
+                return NULL;
+            }
+            kira_vkpipe_blk_hdr_t *blk = ((kira_vkpipe_blk_hdr_t *)node) - 1;
+            if (!kira_vkpipe_blk_hdr_valid(slab, blk) ||
+                blk->magic != KIRA_VKPIPE_BLK_MAGIC_FREE) {
+                slab->corrupt = 1u;
+                return NULL;
+            }
+            if (blk->block_sz >= (uint64_t)req_blk) {
+                kira_vkpipe_freelist_remove(slab, blk);
+                size_t total_sz = (size_t)blk->block_sz;
+                size_t rem_sz = total_sz - req_blk;
+                if (rem_sz >= KIRA_VKPIPE_MIN_BLK_SIZE) {
+                    blk->block_sz = (uint64_t)req_blk;
+                    kira_vkpipe_blk_hdr_t *rem =
+                        (kira_vkpipe_blk_hdr_t *)((uint8_t *)blk + req_blk);
+                    rem->owner = slab;
+                    rem->block_sz = (uint64_t)rem_sz;
+                    rem->prev_sz = (uint64_t)req_blk;
+                    rem->magic = KIRA_VKPIPE_BLK_MAGIC_FREE;
+                    rem->pool_tag = slab->pool_tag;
+                    size_t next_off =
+                        (size_t)((uintptr_t)rem - (uintptr_t)slab->arena.ptr) + rem_sz;
+                    if (next_off < slab->capacity) {
+                        kira_vkpipe_blk_hdr_t *next_blk =
+                            (kira_vkpipe_blk_hdr_t *)((uint8_t *)slab->arena.ptr + next_off);
+                        if (!kira_vkpipe_blk_hdr_valid(slab, next_blk)) {
+                            slab->corrupt = 1u;
+                            return NULL;
+                        }
+                        next_blk->prev_sz = (uint64_t)rem_sz;
+                    }
+                    kira_vkpipe_freelist_push(slab, rem);
+                }
+                blk->magic = KIRA_VKPIPE_BLK_MAGIC_LIVE;
+                blk->owner = slab;
+                blk->pool_tag = slab->pool_tag;
+                if (slab->live_bytes > SIZE_MAX - (size_t)blk->block_sz) {
+                    slab->corrupt = 1u;
+                    return NULL;
+                }
+                slab->live_bytes += (size_t)blk->block_sz;
+                size_t blk_end =
+                    (size_t)((uintptr_t)blk - (uintptr_t)slab->arena.ptr) +
+                    (size_t)blk->block_sz;
+                if (blk_end > slab->used) {
+                    slab->used = blk_end;
+                }
+                return (void *)(blk + 1);
+            }
+            node = node->next;
+        }
+    }
+    return NULL;
+}
 
 /*
  * Contract: kira_vkpipe_choose_buckets
@@ -671,39 +948,49 @@ static size_t kira_vkpipe_choose_buckets(size_t max_entries) {
 /*
  * Contract: kira_vkpipe_arena_alloc_bytes
  *   requires:   slab_head != NULL && size > 0.
- *   ensures:    returns 16-byte aligned pointer to at least size bytes inside a
- *               2 MiB HugePage slab (or NULL on overflow/OOM), increments the
- *               owning slab's live_bytes by aligned size, and allocates a new
- *               slab via kira_huge_alloc when existing slabs lack capacity.
- *   terminates: always, in O(slab_count) steps.
- *   effects:    may map a new 2 MiB HugePage slab and prepend to *slab_head.
+ *   ensures:    returns 32-byte (hence 16-byte) aligned pointer to at least
+ *               size bytes backed by a self-validating 32B kira_vkpipe_blk_hdr_t
+ *               inside a 2 MiB MADV_HUGEPAGE slab (or dedicated >2 MiB slab
+ *               with no 4 MiB cap), or NULL on overflow/OOM. Reuses coalesced
+ *               free holes via 16 segregated free-list classes before mapping a
+ *               new slab.
+ *   terminates: always, in O(slab_count) plus free-list scan steps.
+ *   effects:    may map a new HugePage slab and prepend to *slab_head.
  */
 static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_t size) {
     if (slab_head == NULL || size == 0u) {
         return NULL;
     }
-    size_t aligned = kira_huge_align_up(size, KIRA_VKPIPE_SLAB_ALIGN);
-    if (aligned == 0u) {
+    size_t aligned_payload = kira_huge_align_up(size, KIRA_VKPIPE_BLK_ALIGN);
+    if (aligned_payload == 0u) {
         return NULL;
     }
+    if (aligned_payload < (KIRA_VKPIPE_MIN_BLK_SIZE - sizeof(kira_vkpipe_blk_hdr_t))) {
+        aligned_payload = KIRA_VKPIPE_MIN_BLK_SIZE - sizeof(kira_vkpipe_blk_hdr_t);
+    }
+    if (aligned_payload > SIZE_MAX - sizeof(kira_vkpipe_blk_hdr_t)) {
+        return NULL;
+    }
+    size_t req_blk = sizeof(kira_vkpipe_blk_hdr_t) + aligned_payload;
 
     kira_vkpipe_slab_t *cur = *slab_head;
     while (cur != NULL) {
-        if (cur->used <= cur->capacity && aligned <= cur->capacity - cur->used) {
-            void *p = (uint8_t *)cur->arena.ptr + cur->used;
-            cur->used += aligned;
-            cur->live_bytes += aligned;
-            return p;
+        if (cur->corrupt == 0u) {
+            void *p = kira_vkpipe_slab_try_alloc(cur, req_blk);
+            if (p != NULL) {
+                return p;
+            }
         }
         cur = cur->next;
     }
 
-    size_t header_sz = kira_huge_align_up(sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
-    if (header_sz == 0u || header_sz > KIRA_HUGEPAGE_SIZE || aligned > SIZE_MAX - header_sz) {
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    if (header_sz == 0u || header_sz > KIRA_HUGEPAGE_SIZE || req_blk > SIZE_MAX - header_sz) {
         return NULL;
     }
-    size_t needed = (aligned > KIRA_HUGEPAGE_SIZE - header_sz)
-                        ? (header_sz + aligned)
+    /* No 4 MiB cap: dedicated slab sized to fit any >2 MiB block. */
+    size_t needed = (req_blk > KIRA_HUGEPAGE_SIZE - header_sz)
+                        ? (header_sz + req_blk)
                         : KIRA_HUGEPAGE_SIZE;
     kira_huge_buf_t buf = { 0 };
     if (!kira_huge_alloc(needed, true, &buf) ||
@@ -715,85 +1002,179 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
     kira_vkpipe_slab_t *slab = (kira_vkpipe_slab_t *)buf.ptr;
     slab->arena = buf;
     slab->capacity = (buf.mapped_len > 0u) ? buf.mapped_len : needed;
-    slab->used = header_sz;
-    slab->live_bytes = 0u;
-    slab->next = *slab_head;
-    *slab_head = slab;
-
-    if (aligned > slab->capacity - slab->used) {
+    slab->pool_tag = kira_vkpipe_make_pool_tag(slab);
+    slab->next = NULL;
+    kira_vkpipe_slab_reset_free(slab);
+    if (slab->corrupt != 0u) {
+        kira_huge_buf_t arena_copy = slab->arena;
+        kira_huge_free(&arena_copy);
         return NULL;
     }
-    void *p = (uint8_t *)slab->arena.ptr + slab->used;
-    slab->used += aligned;
-    slab->live_bytes += aligned;
-    return p;
+
+    slab->next = *slab_head;
+    *slab_head = slab;
+    return kira_vkpipe_slab_try_alloc(slab, req_blk);
 }
 
 /*
  * Contract: kira_vkpipe_arena_release_bytes
  *   requires:   slab_head != NULL.
- *   ensures:    locates the slab owning ptr, decrements its live_bytes by the
- *               16-byte aligned allocation size (clamped at 0), and reclaims
- *               the slab via kira_huge_free when live_bytes reaches 0 (retaining
- *               at most one <= 2 MiB primary slab reset with MADV_DONTNEED).
- *   terminates: always, in O(slab_count) steps.
- *   effects:    updates slab->live_bytes and may unmap empty 2 MiB slabs.
+ *   ensures:    performs O(1) lookup via the 32-byte block header's owner
+ *               back-pointer, validates magic (KVPL), pool_tag, live_bytes, and
+ *               adjacent neighbor prev_sz/block_sz links fail-closed (no silent
+ *               live_bytes underflow clamp), coalesces adjacent free blocks,
+ *               returns the merged block to the segregated free list, and
+ *               reclaims empty slabs (retaining at most one <= 2 MiB primary
+ *               slab reset with MADV_DONTNEED).
+ *   terminates: always (O(1) on non-empty slab; O(slab_count) only to unlink an
+ *               empty slab).
+ *   effects:    updates block headers, free lists, slab->live_bytes,
+ *               slab->corrupt on invariant violation, and may unmap empty slabs.
  */
 static void kira_vkpipe_arena_release_bytes(
     kira_vkpipe_slab_t **slab_head,
     const void *ptr,
     size_t size) {
-    if (slab_head == NULL || ptr == NULL || size == 0u) {
+    if (slab_head == NULL || ptr == NULL) {
         return;
     }
-    size_t aligned = kira_huge_align_up(size, KIRA_VKPIPE_SLAB_ALIGN);
-    if (aligned == 0u) {
+    uintptr_t paddr = (uintptr_t)ptr;
+    if (paddr < sizeof(kira_vkpipe_blk_hdr_t) ||
+        (paddr & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u) {
         return;
     }
-    uintptr_t addr = (uintptr_t)ptr;
-    kira_vkpipe_slab_t **pp = slab_head;
-    while (*pp != NULL) {
-        kira_vkpipe_slab_t *s = *pp;
-        uintptr_t base = (uintptr_t)s->arena.ptr;
-        if (s->arena.ptr != NULL && addr >= base &&
-            (size_t)(addr - base) < s->capacity) {
-            if (s->live_bytes >= aligned) {
-                s->live_bytes -= aligned;
-            } else {
-                s->live_bytes = 0u;
-            }
-            if (s->live_bytes == 0u) {
-                bool is_sole_slab = (s == *slab_head && s->next == NULL);
-                if (!is_sole_slab || s->capacity > KIRA_HUGEPAGE_SIZE) {
-                    *pp = s->next;
-                    kira_huge_buf_t arena_copy = s->arena;
-                    kira_huge_free(&arena_copy);
-                } else {
-                    size_t header_sz = kira_huge_align_up(
-                        sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
-                    s->used = header_sz;
-#if defined(__unix__) || defined(__APPLE__)
-                    if (s->arena.mapped_len > 0u) {
-                        long psize = sysconf(_SC_PAGESIZE);
-                        size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
-                        if (header_sz <= page_bytes && s->arena.mapped_len > page_bytes) {
-                            (void)kira_huge_dontneed((uint8_t *)s->arena.ptr + page_bytes,
-                                                     s->arena.mapped_len - page_bytes);
-                        }
-                    }
-#endif
-                }
-            }
+    kira_vkpipe_blk_hdr_t *blk = ((kira_vkpipe_blk_hdr_t *)ptr) - 1;
+    kira_vkpipe_slab_t *s = blk->owner;
+    if (s == NULL || s->arena.ptr == NULL) {
+        return;
+    }
+    /* Fail-closed double-free / bad-magic / bad-pool-tag / bounds check. */
+    if (!kira_vkpipe_blk_hdr_valid(s, blk) ||
+        blk->magic != KIRA_VKPIPE_BLK_MAGIC_LIVE) {
+        s->corrupt = 1u;
+        return;
+    }
+    size_t blk_sz = (size_t)blk->block_sz;
+    if (size > 0u && size > blk_sz - sizeof(kira_vkpipe_blk_hdr_t)) {
+        s->corrupt = 1u;
+        return;
+    }
+    /* Fail-closed live_bytes check: never silently clamp underflow. */
+    if (s->live_bytes < blk_sz) {
+        s->corrupt = 1u;
+        return;
+    }
+
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    size_t off = (size_t)((uintptr_t)blk - (uintptr_t)s->arena.ptr);
+
+    /* Fail-closed predecessor neighbor cross-check. */
+    kira_vkpipe_blk_hdr_t *prev_blk = NULL;
+    if (blk->prev_sz > 0u) {
+        size_t psz = (size_t)blk->prev_sz;
+        if (psz < KIRA_VKPIPE_MIN_BLK_SIZE ||
+            (psz & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u ||
+            psz > (off - header_sz)) {
+            s->corrupt = 1u;
             return;
         }
-        pp = &s->next;
+        prev_blk = (kira_vkpipe_blk_hdr_t *)((uint8_t *)blk - psz);
+        if (!kira_vkpipe_blk_hdr_valid(s, prev_blk) ||
+            (size_t)prev_blk->block_sz != psz) {
+            s->corrupt = 1u;
+            return;
+        }
+    } else if (off != header_sz) {
+        s->corrupt = 1u;
+        return;
+    }
+
+    /* Fail-closed successor neighbor cross-check. */
+    kira_vkpipe_blk_hdr_t *next_blk = NULL;
+    size_t next_off = off + blk_sz;
+    if (next_off < s->capacity) {
+        next_blk = (kira_vkpipe_blk_hdr_t *)((uint8_t *)s->arena.ptr + next_off);
+        if (!kira_vkpipe_blk_hdr_valid(s, next_blk) ||
+            (size_t)next_blk->prev_sz != blk_sz) {
+            s->corrupt = 1u;
+            return;
+        }
+    }
+
+    s->live_bytes -= blk_sz;
+    blk->magic = KIRA_VKPIPE_BLK_MAGIC_FREE;
+
+    /* Coalesce with free successor first. */
+    if (next_blk != NULL && next_blk->magic == KIRA_VKPIPE_BLK_MAGIC_FREE) {
+        kira_vkpipe_freelist_remove(s, next_blk);
+        blk->block_sz += next_blk->block_sz;
+        size_t after_off = off + (size_t)blk->block_sz;
+        if (after_off < s->capacity) {
+            kira_vkpipe_blk_hdr_t *after_blk =
+                (kira_vkpipe_blk_hdr_t *)((uint8_t *)s->arena.ptr + after_off);
+            if (!kira_vkpipe_blk_hdr_valid(s, after_blk)) {
+                s->corrupt = 1u;
+                return;
+            }
+            after_blk->prev_sz = blk->block_sz;
+        }
+    }
+
+    /* Coalesce with free predecessor. */
+    if (prev_blk != NULL && prev_blk->magic == KIRA_VKPIPE_BLK_MAGIC_FREE) {
+        kira_vkpipe_freelist_remove(s, prev_blk);
+        prev_blk->block_sz += blk->block_sz;
+        blk = prev_blk;
+        size_t p_off = (size_t)((uintptr_t)blk - (uintptr_t)s->arena.ptr);
+        size_t after_off = p_off + (size_t)blk->block_sz;
+        if (after_off < s->capacity) {
+            kira_vkpipe_blk_hdr_t *after_blk =
+                (kira_vkpipe_blk_hdr_t *)((uint8_t *)s->arena.ptr + after_off);
+            if (!kira_vkpipe_blk_hdr_valid(s, after_blk)) {
+                s->corrupt = 1u;
+                return;
+            }
+            after_blk->prev_sz = blk->block_sz;
+        }
+    }
+
+    kira_vkpipe_freelist_push(s, blk);
+
+    if (s->live_bytes == 0u && s->corrupt == 0u) {
+        bool is_sole_slab = (s == *slab_head && s->next == NULL);
+        if (!is_sole_slab || s->capacity > KIRA_HUGEPAGE_SIZE) {
+            kira_vkpipe_slab_t **pp = slab_head;
+            while (*pp != NULL && *pp != s) {
+                pp = &(*pp)->next;
+            }
+            if (*pp == s) {
+                *pp = s->next;
+                kira_huge_buf_t arena_copy = s->arena;
+                kira_huge_free(&arena_copy);
+            }
+        } else {
+            kira_vkpipe_slab_reset_free(s);
+#if defined(__unix__) || defined(__APPLE__)
+            if (s->arena.mapped_len > 0u) {
+                long psize = sysconf(_SC_PAGESIZE);
+                size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+                size_t advise_off = header_sz + sizeof(kira_vkpipe_blk_hdr_t) +
+                                    sizeof(kira_vkpipe_free_node_t);
+                advise_off = kira_huge_align_up(advise_off, page_bytes);
+                if (advise_off > 0u && s->arena.mapped_len > advise_off) {
+                    (void)kira_huge_dontneed((uint8_t *)s->arena.ptr + advise_off,
+                                             s->arena.mapped_len - advise_off);
+                }
+            }
+#endif
+        }
     }
 }
 
 /*
  * Contract: kira_vkpipe_arena_trim_empty
  *   requires:   slab_head != NULL (caller guarantees zero live entries in arena).
- *   ensures:    unmaps all secondary slabs, resets primary slab bump cursor and
+ *   ensures:    unmaps all secondary slabs, resets primary slab free list and
  *               live_bytes, and advises MADV_DONTNEED on unused pages.
  *   terminates: always, in O(slab_count) steps.
  *   effects:    frees secondary HugePage slabs and updates *slab_head.
@@ -811,16 +1192,18 @@ static void kira_vkpipe_arena_trim_empty(kira_vkpipe_slab_t **slab_head) {
         extra = next;
     }
     head->next = NULL;
-    size_t header_sz = kira_huge_align_up(sizeof(kira_vkpipe_slab_t), KIRA_VKPIPE_SLAB_ALIGN);
-    head->used = header_sz;
-    head->live_bytes = 0u;
+    kira_vkpipe_slab_reset_free(head);
 #if defined(__unix__) || defined(__APPLE__)
     if (head->arena.mapped_len > 0u) {
         long psize = sysconf(_SC_PAGESIZE);
         size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
-        if (header_sz <= page_bytes && head->arena.mapped_len > page_bytes) {
-            (void)kira_huge_dontneed((uint8_t *)head->arena.ptr + page_bytes,
-                                     head->arena.mapped_len - page_bytes);
+        size_t header_sz = kira_vkpipe_slab_header_sz();
+        size_t advise_off = header_sz + sizeof(kira_vkpipe_blk_hdr_t) +
+                            sizeof(kira_vkpipe_free_node_t);
+        advise_off = kira_huge_align_up(advise_off, page_bytes);
+        if (advise_off > 0u && head->arena.mapped_len > advise_off) {
+            (void)kira_huge_dontneed((uint8_t *)head->arena.ptr + advise_off,
+                                     head->arena.mapped_len - advise_off);
         }
     }
 #endif
@@ -846,6 +1229,99 @@ static void kira_vkpipe_arena_destroy(kira_vkpipe_slab_t **slab_head) {
     }
     *slab_head = NULL;
 }
+
+/*
+ * Contract: kira_vkpipe_slab_health_i8
+ *   requires:   none.
+ *   ensures:    returns deterministic 0-float INT8 health score in [0, 126]
+ *               reflecting live utilization across all slabs when every slab
+ *               header, block magic (KVPL/KVPF), pool_tag, prev_sz/block_sz
+ *               neighbor link, live_bytes sum, and segregated free-list entry
+ *               passes validation; returns 127 on any corruption or invariant
+ *               violation.
+ *   terminates: always (bounded by total block count across slabs).
+ *   effects:    none (pure read-only verification).
+ */
+static int8_t kira_vkpipe_slab_health_i8(const kira_vkpipe_slab_t *slab_head) {
+    if (slab_head == NULL) {
+        return 0;
+    }
+    size_t header_sz = kira_vkpipe_slab_header_sz();
+    uint64_t total_live = 0u;
+    uint64_t total_usable = 0u;
+
+    for (const kira_vkpipe_slab_t *s = slab_head; s != NULL; s = s->next) {
+        if (s->corrupt != 0u || s->arena.ptr == NULL ||
+            s->capacity < header_sz + KIRA_VKPIPE_MIN_BLK_SIZE) {
+            return 127;
+        }
+        size_t off = header_sz;
+        uint64_t expected_prev = 0u;
+        uint64_t sum_live = 0u;
+        size_t free_blocks = 0u;
+        size_t max_blocks = (s->capacity - header_sz) / KIRA_VKPIPE_MIN_BLK_SIZE + 1u;
+        size_t seen_blocks = 0u;
+
+        while (off < s->capacity) {
+            if (++seen_blocks > max_blocks) {
+                return 127;
+            }
+            const kira_vkpipe_blk_hdr_t *blk =
+                (const kira_vkpipe_blk_hdr_t *)((const uint8_t *)s->arena.ptr + off);
+            if (!kira_vkpipe_blk_hdr_valid(s, blk) || blk->prev_sz != expected_prev) {
+                return 127;
+            }
+            if (blk->magic == KIRA_VKPIPE_BLK_MAGIC_LIVE) {
+                sum_live += blk->block_sz;
+            } else {
+                free_blocks++;
+            }
+            expected_prev = blk->block_sz;
+            off += (size_t)blk->block_sz;
+        }
+        if (off != s->capacity || sum_live != (uint64_t)s->live_bytes) {
+            return 127;
+        }
+
+        size_t listed_free = 0u;
+        for (size_t cls = 0u; cls < KIRA_VKPIPE_FREE_CLASSES; ++cls) {
+            const kira_vkpipe_free_node_t *node = s->free_lists[cls];
+            const kira_vkpipe_free_node_t *prev = NULL;
+            size_t steps = 0u;
+            while (node != NULL) {
+                if (++steps > max_blocks) {
+                    return 127;
+                }
+                const kira_vkpipe_blk_hdr_t *blk =
+                    ((const kira_vkpipe_blk_hdr_t *)node) - 1;
+                if (!kira_vkpipe_blk_hdr_valid(s, blk) ||
+                    blk->magic != KIRA_VKPIPE_BLK_MAGIC_FREE ||
+                    kira_vkpipe_free_class((size_t)blk->block_sz) != cls ||
+                    node->prev != prev) {
+                    return 127;
+                }
+                listed_free++;
+                prev = node;
+                node = node->next;
+            }
+        }
+        if (listed_free != free_blocks) {
+            return 127;
+        }
+
+        total_live += sum_live;
+        total_usable += (uint64_t)(s->capacity - header_sz);
+    }
+
+    if (total_usable == 0u) {
+        return 127;
+    }
+    uint64_t q7 = (total_live <= (UINT64_MAX / 126u))
+                      ? ((total_live * 126u) / total_usable)
+                      : 126u;
+    return (q7 > 126u) ? (int8_t)126 : (int8_t)q7;
+}
+
 
 /* --------------------------------------------------------------------------
  * 2 MiB HugePage Slab Store (Full 256-Bit key_sha256[32] / hmac_sha256[32])
@@ -3162,6 +3638,181 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Lane 7 arena checks: health, hole reuse, coalesce A/C/B, double-free,
+     * corrupt prev_sz/pool_tag fail-closed, and 6 MiB dedicated slab. */
+    if (kira_vkpipe_slab_health_i8(store.slab_head) == 127 ||
+        kira_vkpipe_slab_health_i8(dst.slab_head) == 127) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* 1. Hole reuse: pin 1 block, churn alloc/free stays in 1 slab. */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        void *p_pin = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *p_hole = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        if (p_pin == NULL || p_hole == NULL || l7 == NULL || l7->next != NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, p_hole, 4096u);
+        for (size_t i = 0u; i < 64u; ++i) {
+            void *p = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+            if (p == NULL || l7 == NULL || l7->next != NULL) {
+                kira_vkpipe_arena_destroy(&l7);
+                kira_vkpipe_slab_destroy(&dst);
+                kira_vkpipe_slab_destroy(&store);
+                return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+            }
+            kira_vkpipe_arena_release_bytes(&l7, p, 4096u);
+        }
+        if (kira_vkpipe_slab_health_i8(l7) == 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, p_pin, 4096u);
+        kira_vkpipe_arena_destroy(&l7);
+    }
+
+    /* 2. Coalesce A/C/B: free A, free C, then free B merges into A+B+C hole. */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        void *pa = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *pb = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *pc = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *pd = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        if (pa == NULL || pb == NULL || pc == NULL || pd == NULL ||
+            l7 == NULL || l7->next != NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, pa, 4096u);
+        kira_vkpipe_arena_release_bytes(&l7, pc, 4096u);
+        kira_vkpipe_arena_release_bytes(&l7, pb, 4096u);
+        if (kira_vkpipe_slab_health_i8(l7) == 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        void *pmerged = kira_vkpipe_arena_alloc_bytes(&l7, 12288u);
+        if (pmerged != pa || l7->next != NULL ||
+            kira_vkpipe_slab_health_i8(l7) == 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, pmerged, 12288u);
+        kira_vkpipe_arena_release_bytes(&l7, pd, 4096u);
+        kira_vkpipe_arena_destroy(&l7);
+    }
+
+    /* 3. Double-free fail-closed: live_bytes unchanged and health == 127. */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        void *p_pin = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *p_df = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        if (p_pin == NULL || p_df == NULL || l7 == NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, p_df, 4096u);
+        size_t live_after_first = l7->live_bytes;
+        kira_vkpipe_arena_release_bytes(&l7, p_df, 4096u);
+        if (l7->live_bytes != live_after_first ||
+            kira_vkpipe_slab_health_i8(l7) != 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        kira_vkpipe_arena_destroy(&l7);
+    }
+
+    /* 4a. Corrupt prev_sz fail-closed + health == 127. */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        void *p1 = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *p2 = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        if (p1 == NULL || p2 == NULL || l7 == NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        size_t live_before = l7->live_bytes;
+        kira_vkpipe_blk_hdr_t *h2 = ((kira_vkpipe_blk_hdr_t *)p2) - 1;
+        h2->prev_sz ^= 32u;
+        kira_vkpipe_arena_release_bytes(&l7, p2, 4096u);
+        if (l7->live_bytes != live_before ||
+            l7->corrupt == 0u ||
+            kira_vkpipe_slab_health_i8(l7) != 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        kira_vkpipe_arena_destroy(&l7);
+    }
+
+    /* 4b. Corrupt pool_tag fail-closed + health == 127. */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        void *p1 = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        void *p2 = kira_vkpipe_arena_alloc_bytes(&l7, 4096u);
+        if (p1 == NULL || p2 == NULL || l7 == NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        size_t live_before = l7->live_bytes;
+        kira_vkpipe_blk_hdr_t *h2 = ((kira_vkpipe_blk_hdr_t *)p2) - 1;
+        h2->pool_tag ^= 0x5A5A5A5Au;
+        kira_vkpipe_arena_release_bytes(&l7, p2, 4096u);
+        if (l7->live_bytes != live_before ||
+            l7->corrupt == 0u ||
+            kira_vkpipe_slab_health_i8(l7) != 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        kira_vkpipe_arena_destroy(&l7);
+    }
+
+    /* 5. 6 MiB block alloc/release via dedicated >2 MiB slab (no 4 MiB cap). */
+    {
+        kira_vkpipe_slab_t *l7 = NULL;
+        const size_t six_mib = 6u * 1024u * 1024u;
+        void *p_big = kira_vkpipe_arena_alloc_bytes(&l7, six_mib);
+        if (p_big == NULL || l7 == NULL ||
+            l7->capacity <= KIRA_HUGEPAGE_SIZE ||
+            kira_vkpipe_slab_health_i8(l7) == 127) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        kira_vkpipe_arena_release_bytes(&l7, p_big, six_mib);
+        if (l7 != NULL) {
+            kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
     }
 
     kira_vkpipe_slab_destroy(&dst);

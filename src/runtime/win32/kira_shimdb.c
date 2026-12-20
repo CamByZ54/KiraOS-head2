@@ -1230,13 +1230,16 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
 #define KIRA_SDB_TAG_STRINGTABLE_ITEM  0x8801u
 #define KIRA_SDB_TAG_INDEX_BITS        0x9801u
 
-#define KIRA_SDB_TAG_INDEX_TAG         0x3801u
-#define KIRA_SDB_TAG_INDEX_KEY         0x3802u
+#define KIRA_SDB_TAG_TAG               0x3801u
+#define KIRA_SDB_TAG_INDEX_TAG         0x3802u
+#define KIRA_SDB_TAG_INDEX_KEY         0x3803u
+#define KIRA_SDB_TAG_INDEX_FLAGS       0x4016u
 #define KIRA_SDB_TAG_NAME              0x6001u
 #define KIRA_SDB_TAG_SIZE              0x4001u
 #define KIRA_SDB_TAG_CHECKSUM          0x4003u
 
 #define KIRA_SDB_INDEX_REC_BYTES       12u
+#define KIRA_SDB_INDEX_FLAG_UNIQUE_KEY 0x00000001u
 
 typedef struct {
     size_t   end_off;
@@ -1349,6 +1352,36 @@ static uint64_t sdb_fnv1a64_lower_key(const char *name, size_t len) {
         h *= 1099511628211ULL;
     }
     return (h == 0ULL) ? 1ULL : h;
+}
+
+/*
+ * Contract: sdb_make_prefix_key64
+ *   requires:   name != NULL when len > 0.
+ *   ensures:    returns canonical NT5/Win11 SdbMakeIndexKeyFromString 8-byte
+ *               uppercased byte-reversed prefix key (MSB-first, NUL-padded on
+ *               the LSB side for lexicographical u64 ordering), or 0ULL
+ *               fail-closed on NULL, empty, or overlong input.
+ *   terminates: bounded by min(len, 8).
+ *   effects:    none (pure, zero unaligned casts, zero heap, zero BSS).
+ */
+static uint64_t sdb_make_prefix_key64(const char *name, size_t len) {
+    if (!name || len == 0u || len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+        return 0ULL;
+    }
+    uint64_t key = 0ULL;
+    size_t i = 0u;
+    size_t n = (len < 8u) ? len : 8u;
+    for (; i < n; i++) {
+        uint8_t ch = (uint8_t)name[i];
+        if (ch >= (uint8_t)'a' && ch <= (uint8_t)'z') {
+            ch = (uint8_t)(ch - ((uint8_t)'a' - (uint8_t)'A'));
+        }
+        key = (key << 8) | (uint64_t)ch;
+    }
+    if (i < 8u) {
+        key <<= ((8u - i) * 8u);
+    }
+    return key;
 }
 
 /*
@@ -1788,38 +1821,33 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
 }
 
 /*
- * Contract: sdb_lookup_via_index_bits
+ * Contract: sdb_lookup_via_index_bits_key
  *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
  *               bits_off + bits_len does not overflow size_t,
  *               db_off <= db_end, strtab_off <= strtab_end,
- *               base != NULL, out != NULL.
- *   ensures:    performs O(log N) lower-bound binary search over sorted 12-byte
- *               TAG_INDEX_BITS records (key64 + u32 offset) and bounded
- *               collision scan (<= KIRA_SHIMDB_MAX_COLLISION_SCAN); validates
- *               offsets within [db_off, db_end) and returns 0 on success or -1
- *               (fail-closed) on overflow, invalid range, out-of-bounds offset,
- *               or malformed TAG_EXE.
+ *               key64 != 0, base != NULL, out != NULL.
+ *   ensures:    gates TAG_INDEX_BITS span via sdb_lsm_policy_gate_i8(), runs
+ *               O(log N) lower-bound binary search over sorted 12-byte records
+ *               (key64 + u32 offset) and bounded collision scan
+ *               (<= KIRA_SHIMDB_MAX_COLLISION_SCAN), gates each candidate
+ *               TAG_EXE offset via sdb_lsm_policy_gate_i8(), and verifies full
+ *               basename inside sdb_eval_exe_record(); returns 1 on match,
+ *               0 on miss, or -1 (fail-closed) on policy/bounds/record error.
  *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
  *   effects:    mutates *out on match only.
  */
-static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
-                                     size_t bits_len, size_t db_off,
-                                     size_t db_end, size_t strtab_off,
-                                     size_t strtab_end, const char *base,
-                                     const kira_shim_pe_attr_t *pe_attr,
-                                     kira_shim_plan_t *out) {
-    if (!raw || !base || !out || bits_len == 0u ||
-        (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
-        bits_off > SIZE_MAX - bits_len ||
-        db_off > db_end || strtab_off > strtab_end) {
-        return -1;
-    }
-    size_t base_len = bounded_strnlen(base, KIRA_SHIMDB_MAX_BASENAME_LEN);
-    if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
-        return -1;
-    }
-    uint64_t key64 = hash64_lower_span(base, base_len);
-    if (key64 == 0u) {
+static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
+                                         size_t bits_len, size_t db_off,
+                                         size_t db_end, size_t strtab_off,
+                                         size_t strtab_end, uint64_t key64,
+                                         const char *base,
+                                         const kira_shim_pe_attr_t *pe_attr,
+                                         kira_shim_plan_t *out) {
+    uint32_t table_proof = 0u;
+    size_t table_span = bits_off + bits_len;
+    if (!sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,
+                                key64, false, 0, 0, &table_proof) ||
+        table_proof != SDB_PROOF_ALLOW_MASK) {
         return -1;
     }
 
@@ -1847,8 +1875,12 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
         }
         uint32_t exe_off32 = sdb_read_u32_le(rec + 8u);
         size_t exe_off = (size_t)exe_off32;
+        uint32_t exe_proof = 0u;
         if ((uint64_t)exe_off32 != (uint64_t)exe_off ||
-            exe_off < db_off || exe_off >= db_end) {
+            exe_off < db_off ||
+            !sdb_lsm_policy_gate_i8(db_end, exe_off, 1u,
+                                    key64, false, 0, 0, &exe_proof) ||
+            exe_proof != SDB_PROOF_ALLOW_MASK) {
             return -1;
         }
         int ev = sdb_eval_exe_record(raw, exe_off, db_end, strtab_off,
@@ -1857,12 +1889,71 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
             return -1;
         }
         if (ev > 0) {
-            return 0;
+            return 1;
         }
     }
     if (scanned == KIRA_SHIMDB_MAX_COLLISION_SCAN && idx < entry_count &&
         sdb_read_u64_le(raw + bits_off + idx * KIRA_SDB_INDEX_REC_BYTES) == key64) {
         return -1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: sdb_lookup_via_index_bits
+ *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
+ *               bits_off + bits_len does not overflow size_t,
+ *               db_off <= db_end, strtab_off <= strtab_end,
+ *               base != NULL, out != NULL.
+ *   ensures:    performs dual-mode O(log N) lookup (HASH64 and canonical NT5/Win11
+ *               PREFIX64 via sdb_make_prefix_key64) over sorted 12-byte
+ *               TAG_INDEX_BITS records (key64 + u32 offset) gated live by
+ *               sdb_lsm_policy_gate_i8(); keeps full basename verification in
+ *               sdb_eval_exe_record() and returns 0 on success (match or miss)
+ *               or -1 (fail-closed) on overflow, policy rejection, invalid
+ *               range, out-of-bounds offset, or malformed TAG_EXE.
+ *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
+ *   effects:    mutates *out on match only.
+ */
+static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
+                                     size_t bits_len, size_t db_off,
+                                     size_t db_end, size_t strtab_off,
+                                     size_t strtab_end, const char *base,
+                                     const kira_shim_pe_attr_t *pe_attr,
+                                     kira_shim_plan_t *out) {
+    if (!raw || !base || !out || bits_len == 0u ||
+        (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
+        bits_off > SIZE_MAX - bits_len ||
+        db_off > db_end || strtab_off > strtab_end) {
+        return -1;
+    }
+    size_t base_len = bounded_strnlen(base, KIRA_SHIMDB_MAX_BASENAME_LEN);
+    if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+        return -1;
+    }
+    uint64_t hash_key64 = hash64_lower_span(base, base_len);
+    if (hash_key64 == 0u) {
+        return -1;
+    }
+
+    int rc = sdb_lookup_via_index_bits_key(raw, bits_off, bits_len, db_off,
+                                           db_end, strtab_off, strtab_end,
+                                           hash_key64, base, pe_attr, out);
+    if (rc < 0) {
+        return -1;
+    }
+    if (rc > 0) {
+        return 0;
+    }
+
+    uint64_t prefix_key64 = sdb_make_prefix_key64(base, base_len);
+    if (prefix_key64 != 0ULL && prefix_key64 != hash_key64) {
+        rc = sdb_lookup_via_index_bits_key(raw, bits_off, bits_len, db_off,
+                                           db_end, strtab_off, strtab_end,
+                                           prefix_key64, base, pe_attr, out);
+        if (rc < 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -2926,10 +3017,10 @@ int kira_shimdb_layer3_selftest(void) {
     idx_sdb[12] = 0x02u; idx_sdb[13] = 0x78u; idx_sdb[14] = 32u;
     /* TAG_INDEX (0x7803), len = 26 */
     idx_sdb[18] = 0x03u; idx_sdb[19] = 0x78u; idx_sdb[20] = 26u;
-    /* TAG_INDEX_TAG (0x3801) = TAG_EXE (0x7007) */
-    idx_sdb[24] = 0x01u; idx_sdb[25] = 0x38u; idx_sdb[26] = 0x07u; idx_sdb[27] = 0x70u;
-    /* TAG_INDEX_KEY (0x3802) = TAG_NAME (0x6001) */
-    idx_sdb[28] = 0x02u; idx_sdb[29] = 0x38u; idx_sdb[30] = 0x01u; idx_sdb[31] = 0x60u;
+    /* TAG_INDEX_TAG (0x3802) = TAG_EXE (0x7007) */
+    idx_sdb[24] = 0x02u; idx_sdb[25] = 0x38u; idx_sdb[26] = 0x07u; idx_sdb[27] = 0x70u;
+    /* TAG_INDEX_KEY (0x3803) = TAG_NAME (0x6001) */
+    idx_sdb[28] = 0x03u; idx_sdb[29] = 0x38u; idx_sdb[30] = 0x01u; idx_sdb[31] = 0x60u;
     /* TAG_INDEX_BITS (0x9801), len = 12 (key64 + u32 exe_off=56) */
     idx_sdb[32] = 0x01u; idx_sdb[33] = 0x98u; idx_sdb[34] = 12u;
     uint64_t idx_k64 = hash64_lower_span("layerapp.exe", 12u);
@@ -3113,6 +3204,64 @@ int kira_shimdb_layer3_selftest(void) {
         return -143;
     }
 
+    /* Study 151 Lane 3: canonical NT5/Win11 index tag constants. */
+    if (KIRA_SDB_TAG_TAG != 0x3801u ||
+        KIRA_SDB_TAG_INDEX_TAG != 0x3802u ||
+        KIRA_SDB_TAG_INDEX_KEY != 0x3803u ||
+        KIRA_SDB_TAG_INDEX_FLAGS != 0x4016u ||
+        KIRA_SDB_INDEX_FLAG_UNIQUE_KEY != 0x00000001u) {
+        return -144;
+    }
+
+    /* Study 151 Lane 3: sdb_make_prefix_key64 (NT5/Win11 uppercased 8-byte prefix). */
+    uint64_t pk_lower = sdb_make_prefix_key64("layerapp.exe", 12u);
+    uint64_t pk_upper = sdb_make_prefix_key64("LAYERAPP_OTHER.EXE", 18u);
+    uint64_t pk_short_a = sdb_make_prefix_key64("a.exe", 5u);
+    uint64_t pk_short_b = sdb_make_prefix_key64("ab.exe", 6u);
+    if (pk_lower != 0x4C41594552415050ULL ||
+        pk_lower != pk_upper ||
+        pk_short_a != 0x412E455845000000ULL ||
+        pk_short_a >= pk_short_b ||
+        sdb_make_prefix_key64(NULL, 4u) != 0ULL ||
+        sdb_make_prefix_key64("a", 0u) != 0ULL) {
+        return -145;
+    }
+
+    /* Dual-mode PREFIX64 lookup in idx_sdb + full basename verification. */
+    idx_sdb[46] = 56u; idx_sdb[47] = 0u; idx_sdb[48] = 0u;
+    for (size_t i = 0u; i < 8u; i++) {
+        idx_sdb[38u + i] = (uint8_t)((pk_lower >> (i * 8u)) & 0xFFu);
+    }
+    memset(&plan, 0, sizeof(plan));
+    if (kira_shimdb_lookup_blob(idx_sdb, sizeof(idx_sdb),
+                                "C:\\Games\\layerapp.exe", NULL,
+                                8192u, 1u, &plan) != 0 ||
+        !plan.matched || !(plan.quirk_flags & KIRA_SHIM_NO_ESYNC)) {
+        return -146;
+    }
+    /* Same 8-byte prefix ("LAYERAPP") with different full basename must NOT match. */
+    memset(&plan, 0, sizeof(plan));
+    if (kira_shimdb_lookup_blob(idx_sdb, sizeof(idx_sdb),
+                                "C:\\Games\\layerapp_other.exe", NULL,
+                                8192u, 1u, &plan) != 0 ||
+        plan.matched) {
+        return -147;
+    }
+    /* Live policy gate inside sdb_lookup_via_index_bits must reject key64 == 0
+     * via out-of-bounds exe_off even on PREFIX64 path. */
+    idx_sdb[46] = 80u; /* exe_off == db_end (fail-closed) */
+    if (sdb_lookup_via_index_bits(idx_sdb, 38u, 12u, 56u, 80u, 86u, 140u,
+                                  "layerapp.exe", NULL, &plan) == 0) {
+        return -148;
+    }
+    /* Live policy gate on TAG_INDEX_BITS table span must allow >4 MiB db_end
+     * and reject wrapping spans. */
+    if (sdb_lookup_via_index_bits_key(idx_sdb, 38u, 12u, 56u,
+                                      (size_t)8u * 1024u * 1024u, 86u, 140u,
+                                      0ULL, "layerapp.exe", NULL, &plan) >= 0) {
+        return -149;
+    }
+
     return 0;
 }
 
@@ -3246,11 +3395,11 @@ int kira_shimdb_selftest(void) {
         bad_idx_sdb[20] = 0x02u; bad_idx_sdb[21] = 0x78u; bad_idx_sdb[22] = 25u;
         /* TAG_INDEX (0x7803) at @26, len = 19: tag(4)+key(4)+bits(6+5). */
         bad_idx_sdb[26] = 0x03u; bad_idx_sdb[27] = 0x78u; bad_idx_sdb[28] = 19u;
-        /* TAG_INDEX_TAG (0x3801) = TAG_EXE (0x7007) at @32. */
-        bad_idx_sdb[32] = 0x01u; bad_idx_sdb[33] = 0x38u;
+        /* TAG_INDEX_TAG (0x3802) = TAG_EXE (0x7007) at @32. */
+        bad_idx_sdb[32] = 0x02u; bad_idx_sdb[33] = 0x38u;
         bad_idx_sdb[34] = 0x07u; bad_idx_sdb[35] = 0x70u;
-        /* TAG_INDEX_KEY (0x3802) = TAG_NAME (0x6001) at @36. */
-        bad_idx_sdb[36] = 0x02u; bad_idx_sdb[37] = 0x38u;
+        /* TAG_INDEX_KEY (0x3803) = TAG_NAME (0x6001) at @36. */
+        bad_idx_sdb[36] = 0x03u; bad_idx_sdb[37] = 0x38u;
         bad_idx_sdb[38] = 0x01u; bad_idx_sdb[39] = 0x60u;
         /* TAG_INDEX_BITS (0x9801) at @40, len = 5 (unaligned) -> @40..@50. */
         bad_idx_sdb[40] = 0x01u; bad_idx_sdb[41] = 0x98u; bad_idx_sdb[42] = 5u;
