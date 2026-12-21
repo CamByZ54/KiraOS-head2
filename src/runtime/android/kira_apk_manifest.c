@@ -987,6 +987,7 @@ int kira_axml_build_synthetic(const kira_axml_manifest_t *spec,
     if (!spec || !out_len) {
         return KIRA_AXML_ERR_ARGS;
     }
+    *out_len = 0U;
     if (memchr(spec->package_name, '\0', sizeof(spec->package_name)) == NULL ||
         memchr(spec->version_name, '\0', sizeof(spec->version_name)) == NULL) {
         return KIRA_AXML_ERR_ARGS;

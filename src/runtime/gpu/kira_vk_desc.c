@@ -244,6 +244,9 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
     const kira_vkdesc_set_layout_t *layout,
     uint32_t out_type_totals[KIRA_VKDESC_TYPE_COUNT])
 {
+    if (out_type_totals) {
+        memset(out_type_totals, 0, sizeof(uint32_t) * KIRA_VKDESC_TYPE_COUNT);
+    }
     if (!layout || !layout->bindings || layout->binding_count == 0u) {
         return KIRA_VKDESC_ERR_INVALID_LAYOUT;
     }
@@ -639,6 +642,9 @@ kira_vkdesc_status_t kira_vkdesc_get_set_info(
     kira_vkdesc_set_handle_t set,
     kira_vkdesc_set_info_t *out_info)
 {
+    if (out_info) {
+        memset(out_info, 0, sizeof(*out_info));
+    }
     if (!pool || !pool->initialized || !out_info) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
@@ -669,11 +675,12 @@ kira_vkdesc_status_t kira_vkdesc_pool_get_stats(
     const kira_vkdesc_pool_t *pool,
     kira_vkdesc_pool_stats_t *out_stats)
 {
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+    }
     if (!pool || !pool->initialized || !out_stats) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
-
-    memset(out_stats, 0, sizeof(*out_stats));
     out_stats->max_sets = pool->max_sets;
     out_stats->active_sets = pool->active_sets;
     out_stats->free_sets = (pool->active_sets <= pool->max_sets)
@@ -991,6 +998,9 @@ kira_vkdesc_status_t kira_vkdesc_bindless_get(
     kira_vkdesc_bindless_handle_t handle,
     kira_vkdesc_bindless_entry_t *out_entry)
 {
+    if (out_entry) {
+        memset(out_entry, 0, sizeof(*out_entry));
+    }
     if (!table || !table->initialized || !out_entry) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
@@ -1089,11 +1099,12 @@ kira_vkdesc_status_t kira_vkdesc_bindless_get_stats(
     const kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_stats_t *out_stats)
 {
+    if (out_stats) {
+        memset(out_stats, 0, sizeof(*out_stats));
+    }
     if (!table || !table->initialized || !out_stats) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
-
-    memset(out_stats, 0, sizeof(*out_stats));
     out_stats->capacity = table->capacity;
     out_stats->live_slots = table->live_slots;
     out_stats->free_slots = (table->live_slots <= table->capacity)

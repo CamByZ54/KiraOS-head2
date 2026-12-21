@@ -291,7 +291,11 @@ int kira_elfsym_encode_sym(const kira_elfsym_sym_t *in, uint8_t *buf, size_t len
  */
 int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
                                  kira_elfsym_gnu_header_t *out) {
-    if (!buf || !out) {
+    if (!out) {
+        return KIRA_ELFSYM_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!buf) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
     if (len < KIRA_ELFSYM_GNU_HEADER_SIZE) {
@@ -303,6 +307,7 @@ int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
     out->bloom_shift = kira_elfsym_rd32(buf + 12);
 
     if (out->nbuckets == 0u || out->bloom_size == 0u) {
+        memset(out, 0, sizeof(*out));
         return KIRA_ELFSYM_ERR_CORRUPT;
     }
     return KIRA_ELFSYM_OK;
@@ -994,7 +999,11 @@ static int kira_elfsym_dynstr_eq(const uint8_t *dynstr, size_t dynstr_len,
 int kira_elfsym_get_sym_name(const kira_elfsym_view_t *view,
                              uint32_t sym_idx,
                              const char **out_name) {
-    if (!view || !view->dynsym || !view->dynstr || !out_name) {
+    if (!out_name) {
+        return KIRA_ELFSYM_ERR_ARGS;
+    }
+    *out_name = NULL;
+    if (!view || !view->dynsym || !view->dynstr) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
     size_t nsyms = view->dynsym_len / KIRA_ELFSYM_SYM_SIZE;

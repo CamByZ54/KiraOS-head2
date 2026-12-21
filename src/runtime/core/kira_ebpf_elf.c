@@ -422,6 +422,10 @@ kira_ebpf_status_t kira_ebpf_exec(
     if (out_ret == NULL) {
         return KIRA_EBPF_ERR_INVALID_ARG;
     }
+    *out_ret = 0U;
+    if (out_steps != NULL) {
+        *out_steps = 0U;
+    }
     if (ctx == NULL && ctx_len > 0U) {
         return KIRA_EBPF_ERR_INVALID_ARG;
     }

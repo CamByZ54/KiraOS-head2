@@ -1693,6 +1693,9 @@ int kira_gamemode_validate_shader_cache(const char *dir, uint32_t max_gb) {
         }
         scan += 4;
     }
+    if (strncmp(dir, "/dev/shm", 8u) == 0 && (dir[8] == '\0' || dir[8] == '/')) {
+        return KIRA_GM_ERR_INVALID;
+    }
 
     return KIRA_GM_OK;
 }

@@ -1366,11 +1366,13 @@ static int kira_abins_l3_proof_emit(const kira_abins_ctx_t *ctx,
                                     int8_t anomaly_score_i8,
                                     uint64_t prev_chain_digest,
                                     kira_l3_proof_rec_t *out_rec) {
-    if (!abins_ctx_is_valid(ctx) ||
-        !abins_ptr_is_aligned(out_rec, _Alignof(kira_l3_proof_rec_t))) {
+    if (!abins_ptr_is_aligned(out_rec, _Alignof(kira_l3_proof_rec_t))) {
         return KIRA_ABINS_ERR_INVAL;
     }
     memset(out_rec, 0, sizeof(*out_rec));
+    if (!abins_ctx_is_valid(ctx)) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
     out_rec->magic = KIRA_ABINS_L3_PROOF_MAGIC;
     out_rec->version = KIRA_ABINS_L3_PROOF_VERSION;
     out_rec->lane_id = KIRA_ABINS_L3_LANE_ID;

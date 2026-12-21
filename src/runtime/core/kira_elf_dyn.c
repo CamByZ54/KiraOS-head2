@@ -590,7 +590,11 @@ static bool has_dotdot_segment(const char *path) {
  *   effects:    Opens/reads/closes path, allocates temporary heap buffer, writes *out.
  */
 int kira_elfdyn_parse_file(const char *path, kira_elfdyn_info_t *out) {
-    if (!path || path[0] == '\0' || !out || has_dotdot_segment(path)) {
+    if (!out) {
+        return KIRA_ELFDYN_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!path || path[0] == '\0' || has_dotdot_segment(path)) {
         return KIRA_ELFDYN_ERR_ARGS;
     }
 

@@ -561,7 +561,11 @@ int kira_argbuf_build_layout(const kira_argbuf_hw_profile_t *profile,
     uint32_t out_idx = 0U;
     int rc;
 
-    if (out_layout == NULL || (entry_count > 0U && entries == NULL)) {
+    if (out_layout == NULL) {
+        return KIRA_ARGBUF_ERR_ARGS;
+    }
+    memset(out_layout, 0, sizeof(*out_layout));
+    if (entry_count > 0U && entries == NULL) {
         return KIRA_ARGBUF_ERR_ARGS;
     }
     if (entry_count > KIRA_ARGBUF_MAX_ENTRIES) {
@@ -799,6 +803,9 @@ int kira_argbuf_resolve_element(const kira_argbuf_layout_t *layout,
     uint64_t gpu_va = 0ULL;
     int rc;
 
+    if (out_res != NULL) {
+        memset(out_res, 0, sizeof(*out_res));
+    }
     if (layout == NULL || profile == NULL || out_res == NULL ||
         (uint32_t)stage >= KIRA_ARGBUF_STAGE_COUNT ||
         layout->slot_count > KIRA_ARGBUF_MAX_ENTRIES) {

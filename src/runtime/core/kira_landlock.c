@@ -3311,6 +3311,9 @@ void kira_ll_audit_table_free(kira_ll_audit_table_t *tbl) {
 int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
                                const kira_ll_syscall_event_t *ev,
                                kira_ll_anomaly_verdict_t *out_verdict) {
+    if (out_verdict != NULL) {
+        memset(out_verdict, 0, sizeof(*out_verdict));
+    }
     if (tbl == NULL || tbl->arena_ptr == NULL || tbl->capacity == 0U || ev == NULL) {
         return KIRA_LL_ERR_ARGS;
     }

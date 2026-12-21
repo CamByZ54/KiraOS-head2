@@ -121,6 +121,7 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
     if (out_len == NULL) {
         return KIRA_MVM_ERR_INVALID;
     }
+    *out_len = 0u;
     if (path == NULL || path[0] != '/') {
         return KIRA_MVM_ERR_INVALID_PATH;
     }
@@ -1669,6 +1670,9 @@ int kira_trapvmm_dispatch_exit(kira_trapvmm_t *vmm,
  * effects:  clears vmm->coalesce_pending, increments coalesced_flushes if > 0
  */
 int kira_trapvmm_flush_coalesced(kira_trapvmm_t *vmm, uint32_t *out_flushed) {
+    if (out_flushed != NULL) {
+        *out_flushed = 0u;
+    }
     if (!trapvmm_is_valid_ctx(vmm)) {
         return -EINVAL;
     }

@@ -801,6 +801,9 @@ kira_vksync_status_t kira_vksync_sem_create(kira_vksync_sem_pool_t *pool,
                                             uint64_t initial_value,
                                             const char *name,
                                             uint32_t *out_sem_id) {
+    if (out_sem_id != NULL) {
+        *out_sem_id = KIRA_VKSYNC_INVALID_ID;
+    }
     if (pool == NULL || out_sem_id == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }

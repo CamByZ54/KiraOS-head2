@@ -264,11 +264,16 @@ static int is_safe_rel_path(const char *path)
             p++;
         }
         size_t seg_len = (size_t)(p - seg_start);
-        if (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.') {
+        if (seg_len == 0U ||
+            (seg_len == 1U && seg_start[0] == '.') ||
+            (seg_len == 2U && seg_start[0] == '.' && seg_start[1] == '.')) {
             return 0;
         }
         if (*p == '/') {
             p++;
+            if (*p == '\0') {
+                return 0;
+            }
         }
     }
     return 1;
@@ -689,14 +694,25 @@ static int has_control_chars(const char *s, size_t len)
  */
 static int is_safe_actmap_path(const char *path, size_t len)
 {
-    if (len == 0U) {
+    if (len == 0U || path[0] != '/' || has_control_chars(path, len)) {
         return 0;
     }
-    if (has_control_chars(path, len)) {
-        return 0;
-    }
-    if (strstr(path, "..") != NULL) {
-        return 0;
+    const char *p = path + 1;
+    while (*p != '\0') {
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') {
+            if (*p == '\\') {
+                return 0;
+            }
+            p++;
+        }
+        size_t slen = (size_t)(p - seg);
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') {
+            return 0;
+        }
+        if (*p == '/') {
+            p++;
+        }
     }
     return 1;
 }

@@ -886,6 +886,7 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
                                                const kira_fb_step_in_t *step,
                                                kira_fb_unwind_entry_t *out_entry) {
     kira_fb_unwind_entry_t resolved;
+    memset(&resolved, 0, sizeof(resolved));
     bool has_resolved = false;
     bool end_of_chain;
     bool enforce_sehop;
@@ -1847,7 +1848,9 @@ kira_fb_err_t kira_pb_send_and_verify_impersonation(kira_pb_port_t *port,
         port->active_reply_msg_id = 0ULL;
     }
 
-    port->proof_seq++;
+    if (port->proof_seq < UINT64_MAX) {
+        port->proof_seq++;
+    }
     out_proof->seq = port->proof_seq;
     out_proof->msg_id = msg->msg_id;
     out_proof->client_tid = msg->client_tid;

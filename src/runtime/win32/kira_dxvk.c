@@ -3879,7 +3879,16 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
         pressure_i8 = kira_dxvk_dot_i8x32(weight_vec, signal_vec);
     } else if (ring->capacity_bytes > 0ULL) {
         uint64_t next_used = hdr_off + record_bytes;
-        pressure_i8 = (int8_t)((next_used * 127ULL) / ring->capacity_bytes);
+        if (next_used >= ring->capacity_bytes) {
+            pressure_i8 = (int8_t)127;
+        } else if (next_used <= UINT64_MAX / 127ULL) {
+            pressure_i8 = (int8_t)((next_used * 127ULL) / ring->capacity_bytes);
+        } else {
+            uint64_t q = next_used / ring->capacity_bytes;
+            uint64_t r = next_used % ring->capacity_bytes;
+            uint64_t scaled = (q * 127ULL) + (r / ((ring->capacity_bytes / 127ULL) + 1ULL));
+            pressure_i8 = (scaled > 127ULL) ? (int8_t)127 : (int8_t)scaled;
+        }
     }
     if (pressure_i8 < 0) {
         pressure_i8 = 0;

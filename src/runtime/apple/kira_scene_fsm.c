@@ -321,6 +321,9 @@ uint32_t kira_scene_reap_expired_bg(kira_scene_table_t *tbl,
 int kira_scene_pick_jetsam_victim(const kira_scene_table_t *tbl,
                                   uint64_t mem_limit_kb,
                                   uint32_t *out_scene_id) {
+    if (out_scene_id != NULL) {
+        *out_scene_id = 0U;
+    }
     if (tbl == NULL || out_scene_id == NULL || tbl->count > KIRA_SCENE_MAX_SLOTS) {
         return -EINVAL;
     }

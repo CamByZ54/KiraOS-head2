@@ -237,6 +237,9 @@ kira_mach_err_t kira_mach_bootstrap_look_up(kira_mach_table_t *tbl,
                                             const char *service_name,
                                             uint32_t caller_uid,
                                             uint32_t *out_port) {
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
     if (tbl == NULL || out_port == NULL || !is_valid_svc_name(service_name)) {
         return KIRA_MACH_ERR_INVALID;
     }
@@ -277,6 +280,9 @@ kira_mach_err_t kira_mach_task_for_pid(kira_mach_table_t *tbl,
                                        uint32_t target_uid,
                                        int32_t target_pid,
                                        uint32_t *out_task_port) {
+    if (out_task_port != NULL) {
+        *out_task_port = 0u;
+    }
     if (tbl == NULL || out_task_port == NULL || caller_pid <= 0 || target_pid <= 0) {
         return KIRA_MACH_ERR_INVALID;
     }
@@ -303,6 +309,7 @@ kira_mach_err_t kira_mach_signal_to_exception(int linux_sig,
     if (out_exc_type == NULL) {
         return KIRA_MACH_ERR_INVALID;
     }
+    *out_exc_type = 0u;
     /* Standard Linux signal numbers: SIGILL=4, SIGBUS=7, SIGFPE=8, SIGSEGV=11 */
     if (linux_sig == 11 || linux_sig == 7) {
         *out_exc_type = KIRA_MACH_EXC_BAD_ACCESS;
@@ -797,6 +804,9 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
                                            int32_t owner_pid,
                                            uint32_t rights_mask,
                                            uint32_t *out_port) {
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
     if (arena == NULL || arena->ports == NULL || out_port == NULL ||
         owner_pid <= 0 || rights_mask == 0u ||
         (rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
@@ -818,10 +828,11 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
         return KIRA_MACH_ERR_FULL;
     }
     uint32_t *pfree = arena_port_free_stack(arena, aux);
-    uint32_t idx = pfree[--aux->port_free_top];
+    uint32_t idx = pfree[aux->port_free_top - 1u];
     if (idx >= arena->port_capacity || arena->ports[idx].active) {
         return KIRA_MACH_ERR_FULL;
     }
+    aux->port_free_top--;
 
     kira_mach_arena_port_t *slot = &arena->ports[idx];
     uint32_t gen = slot->generation;
@@ -1000,6 +1011,9 @@ kira_mach_err_t kira_mach_port_allocate(kira_mach_arena_t *arena,
                                         int32_t owner_pid,
                                         uint32_t right_type,
                                         uint32_t *out_port) {
+    if (out_port != NULL) {
+        *out_port = 0u;
+    }
     if (arena == NULL || arena->ports == NULL || owner_pid <= 0 || out_port == NULL) {
         return KIRA_MACH_ERR_INVALID;
     }
@@ -1245,6 +1259,9 @@ kira_mach_err_t kira_mach_arena_ool_register(kira_mach_arena_t *arena,
                                              uint32_t disposition,
                                              uint32_t flags,
                                              uint32_t *out_slot) {
+    if (out_slot != NULL) {
+        *out_slot = 0u;
+    }
     if (arena == NULL || arena->ool_descs == NULL || out_slot == NULL) {
         return KIRA_MACH_ERR_INVALID;
     }
@@ -2674,6 +2691,9 @@ kira_mach_err_t kira_mach_semaphore_create(kira_mach_bridge_ctx_t *ctx,
                                            uint32_t *out_sem_port,
                                            int32_t policy,
                                            int32_t value) {
+    if (out_sem_port != NULL) {
+        *out_sem_port = 0u;
+    }
     if (ctx == NULL || ctx->sems == NULL || out_sem_port == NULL || value < 0) {
         return KIRA_MACH_ERR_INVALID;
     }

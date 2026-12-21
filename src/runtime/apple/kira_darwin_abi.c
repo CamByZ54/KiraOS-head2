@@ -789,6 +789,9 @@ int kira_darwin_l3_proof_emit(kira_darwin_l3_arena_t *ctx,
     kira_darwin_proof_rec_t *ring;
     size_t slot;
 
+    if (out_rec != NULL) {
+        memset(out_rec, 0, sizeof(*out_rec));
+    }
     if (ctx == NULL || !ctx->initialized || verdict == NULL || out_rec == NULL) {
         return KIRA_DARWIN_ERR_ARGS;
     }

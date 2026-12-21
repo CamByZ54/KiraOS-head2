@@ -166,7 +166,7 @@ bool kira_aab_path_is_safe(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return false;
     }
-    if (path[0] == '-') {
+    if (path[0] == '-' || path[0] == '~' || path[0] == '#') {
         return false;
     }
     if (strstr(path, "..") != NULL) {

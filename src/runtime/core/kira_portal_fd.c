@@ -710,6 +710,9 @@ static int write_all_fd(int fd, const void *data, size_t len) {
  *   effects:    reads from fd and writes to buf and *out_len.
  */
 static int read_all_fd(int fd, void *buf, size_t max_len, size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
     if (fd < 0 || (max_len > 0U && buf == NULL)) {
         return -EINVAL;
     }
@@ -1846,6 +1849,12 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
                             const char *rel_path, uint32_t peer_uid,
                             uint32_t ttl_sec, uint8_t single_shot,
                             char uri_out[64], kira_media_kind_t *kind_out) {
+    if (uri_out != NULL) {
+        uri_out[0] = '\0';
+    }
+    if (kind_out != NULL) {
+        *kind_out = KIRA_MEDIA_UNKNOWN;
+    }
     if (leases == NULL || capacity == 0U || root_dirfd < 0 ||
         rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U || uri_out == NULL) {
         return -EINVAL;

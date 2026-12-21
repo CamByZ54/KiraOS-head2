@@ -611,6 +611,22 @@ int kira_ldso_resolve_soname(const char *soname,
                 if (rc != KIRA_LDSO_OK) {
                     return rc;
                 }
+                {
+                    const char *cp = candidate;
+                    bool has_dotdot = false;
+                    while (*cp != '\0') {
+                        while (*cp == '/') cp++;
+                        const char *seg = cp;
+                        while (*cp != '\0' && *cp != '/') cp++;
+                        if ((size_t)(cp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+                            has_dotdot = true;
+                            break;
+                        }
+                    }
+                    if (has_dotdot) {
+                        return KIRA_LDSO_ERR_ARGS;
+                    }
+                }
                 if (probe(candidate, probe_ctx)) {
                     rc = kira_ldso_copy_str(out_res->resolved_path,
                                             sizeof(out_res->resolved_path),
@@ -1234,7 +1250,9 @@ static void kira_ldso_fill_sym_result(const kira_ldso_dso_t *dso,
     (void)kira_ldso_copy_str(out_res->soname, sizeof(out_res->soname), dso->soname);
     (void)kira_ldso_copy_str(out_res->symbol_name, sizeof(out_res->symbol_name), sym->name);
     out_res->sym_value = sym->value;
-    out_res->resolved_addr = dso->base_addr + sym->value;
+    out_res->resolved_addr = (dso->base_addr <= UINT64_MAX - sym->value)
+                                 ? (dso->base_addr + sym->value)
+                                 : 0ULL;
     out_res->size = sym->size;
     out_res->bind = sym->bind;
 }
@@ -1778,12 +1796,15 @@ int kira_ldso_apply_relr(uint8_t *image_buf,
 int kira_ldso_huge_arena_alloc(size_t min_bytes,
                                bool zero_init,
                                kira_huge_buf_t *out_arena) {
-    if (out_arena == NULL || min_bytes == 0U) {
+    if (out_arena == NULL) {
         return KIRA_LDSO_ERR_ARGS;
     }
     out_arena->ptr = NULL;
     out_arena->mapped_len = 0U;
     out_arena->hugepage_hint = false;
+    if (min_bytes == 0U) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
 
     size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
     if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, zero_init, out_arena)) {

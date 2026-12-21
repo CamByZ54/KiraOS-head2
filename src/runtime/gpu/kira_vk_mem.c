@@ -1079,6 +1079,9 @@ kira_vkmem_status_t kira_vkmem_alloc(
     uint64_t alignment,
     kira_vkmem_suballoc_type_t suballoc_type,
     kira_vkmem_alloc_t *out_alloc) {
+    if (out_alloc != NULL) {
+        memset(out_alloc, 0, sizeof(*out_alloc));
+    }
     if (pool == NULL || !pool->initialized || out_alloc == NULL || size == 0u) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }

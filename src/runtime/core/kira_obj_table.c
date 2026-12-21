@@ -1001,8 +1001,8 @@ kira_obj_err_t kira_l3_obj_alloc(kira_l3_obj_mgr_t *mgr,
     s->cap_mac_tag   = kira_l3_cap_sign(mgr->cap_secret, s);
     atomic_store_explicit(&s->refcnt_state, 1u, memory_order_release);
 
-    mgr->active_count++;
-    mgr->total_allocs++;
+    if (mgr->active_count < UINT32_MAX) { mgr->active_count++; }
+    if (mgr->total_allocs < UINT32_MAX) { mgr->total_allocs++; }
     *out_handle = packed;
     return KIRA_OBJ_OK;
 }
@@ -1113,10 +1113,12 @@ static kira_obj_err_t l3_release_verified_slot(kira_l3_obj_mgr_t *mgr,
                     if (q->count >= KIRA_L3_DEFER_CAP) {
                         (void)kira_l3_defer_drain(mgr);
                     }
-                    q->tail %= KIRA_L3_DEFER_CAP;
-                    q->ring[q->tail] = gidx;
-                    q->tail = (q->tail + 1u) % KIRA_L3_DEFER_CAP;
-                    q->count++;
+                    if (q->count < KIRA_L3_DEFER_CAP) {
+                        q->tail %= KIRA_L3_DEFER_CAP;
+                        q->ring[q->tail] = gidx;
+                        q->tail = (q->tail + 1u) % KIRA_L3_DEFER_CAP;
+                        q->count++;
+                    }
                 }
             }
             if (out_refcnt != NULL) {
@@ -1127,6 +1129,14 @@ static kira_obj_err_t l3_release_verified_slot(kira_l3_obj_mgr_t *mgr,
     }
 }
 
+/*
+ * Truss contract (Layer-3 deferred capability release):
+ *   requires:   mgr != NULL; out_refcnt may be NULL.
+ *   ensures:    zeroes *out_refcnt on entry if non-NULL; on KIRA_OBJ_OK, decrements refcount
+ *               and enqueues slot for deferred reclaim when refcount hits 0.
+ *   terminates: always (bounded CAS loop on live refcount; O(1) amortized enqueue).
+ *   effects:    mutates slot refcnt_state/active, mgr->defer_q, and optional *out_refcnt.
+ */
 kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
                                          kira_handle_t handle,
                                          uint32_t *out_refcnt) {
@@ -1215,7 +1225,7 @@ kira_obj_err_t kira_l3_obj_duplicate(kira_l3_obj_mgr_t *mgr,
 
     rc = kira_l3_obj_alloc(mgr, src_type, src_obj_id, src_nat_id, src_uid,
                            effective_rights, out_new_handle);
-    if (rc == KIRA_OBJ_OK) {
+    if (rc == KIRA_OBJ_OK && mgr->total_dups < UINT32_MAX) {
         mgr->total_dups++;
     }
     return rc;

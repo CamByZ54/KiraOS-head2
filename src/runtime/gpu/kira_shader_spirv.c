@@ -2475,6 +2475,9 @@ kira_spv_status_t kira_spv_builder_emit_decorate(kira_spv_builder_t *b,
  */
 kira_spv_status_t kira_spv_builder_finalize(kira_spv_builder_t *b,
                                             size_t *out_word_count) {
+    if (out_word_count) {
+        *out_word_count = 0u;
+    }
     if (!b || !b->words || b->length < KIRA_SPV_HEADER_WORDS) {
         return KIRA_SPV_ERR_INVALID_ARG;
     }

@@ -1564,7 +1564,11 @@ int kira_shader_compute_vault_key(uint32_t capsule_id,
                                   uint64_t spirv_hash,
                                   uint64_t pipeline_hash,
                                   uint8_t out_key[32]) {
-    if (!out_key || !is_valid_shader_api(api_origin)) {
+    if (!out_key) {
+        return -EINVAL;
+    }
+    memset(out_key, 0, 32u);
+    if (!is_valid_shader_api(api_origin)) {
         return -EINVAL;
     }
 

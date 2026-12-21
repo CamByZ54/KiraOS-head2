@@ -368,6 +368,10 @@ static int verify_local_header_match(FILE *fp,
                                      uint32_t comp_size,
                                      const char *cd_name,
                                      uint16_t cd_name_len) {
+    if (lfh_offset >= cd_offset) {
+        return KIRA_APK_ERR_FORMAT;
+    }
+
     long saved_pos = ftell(fp);
     if (saved_pos < 0) {
         return KIRA_APK_ERR_IO;
@@ -644,14 +648,16 @@ static int scan_local_headers(FILE *fp, uint64_t file_size, kira_apk_info_t *inf
  *   effects:    reads file descriptor and writes *out_info.
  */
 int kira_apk_inspect(const char *apk_path, kira_apk_info_t *out_info) {
-    if (!apk_path || apk_path[0] == '\0' || !out_info || has_control_chars(apk_path)) {
+    if (!out_info) {
+        return KIRA_APK_ERR_ARGS;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    if (!apk_path || apk_path[0] == '\0' || has_control_chars(apk_path)) {
         return KIRA_APK_ERR_ARGS;
     }
     if (strlen(apk_path) >= sizeof(out_info->apk_path)) {
         return KIRA_APK_ERR_ARGS;
     }
-
-    memset(out_info, 0, sizeof(*out_info));
     if (snprintf(out_info->apk_path, sizeof(out_info->apk_path), "%s", apk_path) < 0) {
         return KIRA_APK_ERR_ARGS;
     }

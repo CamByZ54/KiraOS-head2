@@ -1350,6 +1350,12 @@ static int kira_unp_zcrx_refill_push(kira_unp_zcrx_ring_t *zcrx,
 static int kira_unp_zcrx_refill_consume(kira_unp_zcrx_ring_t *zcrx,
                                         uint64_t *out_off,
                                         uint32_t *out_len) {
+    if (out_off != NULL) {
+        *out_off = 0ULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0u;
+    }
     if (!kira_unp_zcrx_is_valid(zcrx) || out_off == NULL || out_len == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
@@ -2153,11 +2159,13 @@ static int kira_l3_proof_rec_emit(const kira_unp_ctx_t *unp,
                                   int8_t anomaly_score_i8,
                                   uint64_t prev_chain_digest,
                                   kira_l3_proof_rec_t *out_rec) {
-    if (!kira_unp_valid_ctx(unp) || !kira_l3_ring_is_valid(ring) || out_rec == NULL) {
+    if (out_rec == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
-
     memset(out_rec, 0, sizeof(*out_rec));
+    if (!kira_unp_valid_ctx(unp) || !kira_l3_ring_is_valid(ring)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
     out_rec->magic = KIRA_L3_PROOF_MAGIC;
     out_rec->version = KIRA_L3_PROOF_VERSION;
     out_rec->lane_id = KIRA_L3_LANE_UNP;

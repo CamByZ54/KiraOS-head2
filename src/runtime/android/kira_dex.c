@@ -550,6 +550,9 @@ int kira_dex_format_signature(const uint8_t sig[KIRA_DEX_SHA1_SIZE],
  *   effects:    writes buf[0..buf_size-1].
  */
 int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_size) {
+    if (buf != NULL && buf_size > 0U) {
+        buf[0] = '\0';
+    }
     if (info == NULL || buf == NULL || buf_size == 0U) {
         return KIRA_DEX_ERR_ARGS;
     }
@@ -572,6 +575,7 @@ int kira_dex_format_summary(const kira_dex_info_t *info, char *buf, size_t buf_s
         info->class_defs_size);
 
     if (n < 0 || (size_t)n >= buf_size) {
+        buf[0] = '\0';
         return KIRA_DEX_ERR_ARGS;
     }
     return KIRA_DEX_OK;

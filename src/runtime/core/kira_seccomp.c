@@ -1046,6 +1046,9 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
                          struct sock_filter *out_insns,
                          size_t out_cap,
                          size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
     if (policy == NULL || out_insns == NULL || out_len == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
@@ -1205,6 +1208,8 @@ int kira_seccomp_compile_fprog(const kira_seccomp_policy_t *policy,
     if (prog_out == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
+    prog_out->len = 0U;
+    prog_out->filter = NULL;
     size_t len = 0U;
     int rc = kira_seccomp_compile(policy, insn_buf, insn_cap, &len);
     if (rc != KIRA_SECCOMP_OK) {
@@ -1999,6 +2004,9 @@ uint32_t kira_seccomp_eval_madvise_arg(uint64_t advice) {
 int kira_seccomp_build_madvise_bpf(void *out_insns,
                                    size_t max_insns,
                                    size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
     if (out_insns == NULL || out_count == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
@@ -2805,6 +2813,10 @@ int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
     if (audit == NULL || audit->records == NULL || audit->cap == 0U) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
+    if (audit->buf.mapped_len > 0U &&
+        audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t))) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
     const size_t slot = audit->head % audit->cap;
     kira_seccomp_audit_record_t *rec = &audit->records[slot];
     rec->seq = audit->total_recorded;
@@ -2833,6 +2845,9 @@ int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
 int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
                                  size_t index,
                                  kira_seccomp_audit_record_t *out_rec) {
+    if (out_rec != NULL) {
+        memset(out_rec, 0, sizeof(*out_rec));
+    }
     if (audit == NULL || audit->records == NULL || audit->cap == 0U || out_rec == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }

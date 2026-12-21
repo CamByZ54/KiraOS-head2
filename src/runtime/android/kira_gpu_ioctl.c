@@ -278,6 +278,14 @@ kira_gpu_verdict_t kira_gpu_ioctl_check(kira_gpu_filter_t *f,
     return record_deny(f, KIRA_GPU_DENY_UNKNOWN_VENDOR, &f->denied_vendor);
 }
 
+/*
+ * Contract: kira_gpu_ioctl_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff allow, privileged-deny, malformed-ioc, and unknown-vendor
+ *               checks pass against default DRM render-node policy.
+ *   terminates: O(1).
+ *   effects:    stack-local only (0 B .bss).
+ */
 int kira_gpu_ioctl_selftest(void) {
     kira_gpu_filter_t f;
     if (kira_gpu_filter_init(&f, NULL) != KIRA_GPU_ALLOW) return -1;

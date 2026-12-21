@@ -373,6 +373,7 @@ int kira_trie_lookup_symbol(const uint8_t *trie, size_t trie_len,
 }
 
 /*
+ * Contract: kira_chained_apply_fixups
  * requires: image_rw != NULL && image_len >= 8 && (import_count == 0 || imports != NULL)
  * ensures: walks bounded 4-byte-stride chained fixups from page_start_offset, patching in place or failing closed
  * terminates: strictly bounded by remaining bytes in image_rw (step >= 8 bytes per iteration)

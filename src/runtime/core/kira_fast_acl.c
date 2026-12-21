@@ -508,6 +508,12 @@ kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
                                        char *out_buf,
                                        size_t out_cap,
                                        size_t *out_len) {
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if (out_buf != NULL && out_cap > 0U) {
+        out_buf[0] = '\0';
+    }
     if (raw_path == NULL || out_buf == NULL || out_cap < 2U) {
         return KIRA_ACL_ERR_ARGS;
     }
@@ -529,7 +535,7 @@ kira_acl_err_t kira_acl_normalize_path(const char *raw_path,
         const char *seg = p;
         while (*p != '\0' && *p != '/') {
             unsigned char c = (unsigned char)*p;
-            if (c < 0x20U || c == 0x7FU) {
+            if (c < 0x20U || c == 0x7FU || c == '\\') {
                 return KIRA_ACL_ERR_INVALID_PATH;
             }
             ++p;
