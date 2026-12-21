@@ -1637,6 +1637,12 @@ int kira_seccomp_eval(const struct sock_filter *insns,
                       const struct seccomp_data *data,
                       uint32_t *ret_out,
                       size_t *steps_out) {
+    if (ret_out != NULL) {
+        *ret_out = 0U; /* SECCOMP_RET_KILL_THREAD (fail-closed) */
+    }
+    if (steps_out != NULL) {
+        *steps_out = 0U;
+    }
     if (insns == NULL || data == NULL || ret_out == NULL) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
@@ -2849,6 +2855,10 @@ int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
         memset(out_rec, 0, sizeof(*out_rec));
     }
     if (audit == NULL || audit->records == NULL || audit->cap == 0U || out_rec == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (audit->buf.mapped_len > 0U &&
+        audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t))) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
     if (audit->count > audit->cap || index >= audit->count) {

@@ -616,7 +616,8 @@ int kira_ll_ruleset_set_scope(kira_ll_ruleset_t *rs, uint64_t scope_mask) {
  * Contract: kira_ll_add_path_rule_impl
  *   requires:   rs != NULL, path != NULL, rights != 0.
  *   ensures:    validates rs, rights subset of rs->handled_fs, normalizes path,
- *               rejects traversal/NUL/control/symlink targets, and merges or
+ *               rejects traversal/NUL/control bytes (symlink targets are rejected
+ *               at enforcement time via kira_ll_open_confined_path), and merges or
  *               appends the path rule without exceeding KIRA_LL_MAX_PATH_RULES.
  *   terminates: at most KIRA_LL_MAX_PATH_RULES iterations + path normalization.
  *   effects:    mutates rs->path_rules / rs->path_rule_count on KIRA_LL_OK.
@@ -1371,6 +1372,12 @@ static size_t kira_ll_next_token(const char *line, size_t line_len, size_t *curs
 int kira_ll_compile_policy(const char *policy_text,
                            kira_ll_ruleset_t *out_rs,
                            size_t *out_error_line) {
+    if (out_error_line != NULL) {
+        *out_error_line = 0U;
+    }
+    if (out_rs != NULL) {
+        memset(out_rs, 0, sizeof(*out_rs));
+    }
     if (policy_text == NULL || out_rs == NULL) {
         return KIRA_LL_ERR_ARGS;
     }
@@ -2904,13 +2911,16 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
     int kernel_abi = kira_ll_probe_kernel_abi();
     kira_ll_abi_plan_t plan;
     int plan_rc = kira_ll_prepare_enforcement(rs, kernel_abi, require_landlock, &plan);
-    if (out_plan != NULL) {
-        *out_plan = plan;
-    }
     if (plan_rc == KIRA_LL_ERR_UNSUPPORTED_ABI || plan_rc < 0) {
+        if (out_plan != NULL) {
+            *out_plan = plan;
+        }
         return plan_rc;
     }
     if (plan.effective_fs == 0ULL && plan.effective_net == 0ULL && plan.effective_scope == 0ULL) {
+        if (!require_landlock && out_plan != NULL) {
+            *out_plan = plan;
+        }
         return require_landlock ? KIRA_LL_ERR_UNSUPPORTED_ABI : plan_rc;
     }
 
@@ -3019,9 +3029,15 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
         return KIRA_LL_ERR_SYSCALL;
     }
 
+    if (out_plan != NULL) {
+        *out_plan = plan;
+    }
     return plan_rc;
 #else
     (void)debug_audit;
+    if (!require_landlock && out_plan != NULL) {
+        *out_plan = plan;
+    }
     return require_landlock ? KIRA_LL_ERR_UNSUPPORTED_ABI : plan_rc;
 #endif
 }

@@ -250,6 +250,9 @@ const char *kira_ns_type_name(kira_ns_type_t type) {
 int kira_ns_parse_target_inode(const char *target,
                                const char *expected_prefix,
                                uint64_t *out_inode) {
+    if (out_inode != NULL) {
+        *out_inode = 0U;
+    }
     if (target == NULL || out_inode == NULL) {
         return -1;
     }
@@ -446,12 +449,13 @@ static int read_int64_file(const char *path, int64_t *out_val) {
  */
 int kira_ns_check_userns_from(const char *proc_sys_root,
                               kira_ns_userns_status_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (proc_sys_root == NULL || proc_sys_root[0] == '\0' || out == NULL ||
         has_control_chars(proc_sys_root) || has_dotdot_segment(proc_sys_root)) {
         return -1;
     }
-
-    memset(out, 0, sizeof(*out));
 
     char path[KIRA_NS_PATH_MAX];
     int64_t val = 0;
@@ -1235,7 +1239,7 @@ int kira_ns_jail_create(const char *base_dir,
     int mn = snprintf(manifest_path, sizeof(manifest_path),
                       "%s/manifest.env", out_jail->jail_dir);
     if (mn < 0 || (size_t)mn >= sizeof(manifest_path)) {
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
 
@@ -1243,13 +1247,13 @@ int kira_ns_jail_create(const char *base_dir,
                    O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
                    0600);
     if (mfd < 0) {
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
     struct stat mst;
     if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode)) {
         close(mfd);
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
     (void)fchmod(mfd, 0600);
@@ -1269,16 +1273,16 @@ int kira_ns_jail_create(const char *base_dir,
     if (mlen < 0 || (size_t)mlen >= sizeof(manifest_buf) ||
         write_all_fd(mfd, manifest_buf, (size_t)mlen) != 0) {
         close(mfd);
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
     if (close(mfd) != 0) {
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
 
     if (kira_ns_jail_verify(out_jail) != 0) {
-        out_jail->initialized = false;
+        memset(out_jail, 0, sizeof(*out_jail));
         return -1;
     }
 
@@ -2823,8 +2827,14 @@ int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
 
     if ((cfg->ns_flags & KIRA_NS_FLAG_MNT) != 0U && cfg->new_root != NULL) {
         if (cfg->mount_proc && (cfg->ns_flags & KIRA_NS_FLAG_PID) != 0U) {
+            char canon_root[KIRA_NS_PATH_MAX];
+            if (resolve_canonical_path(cfg->new_root, canon_root,
+                                       sizeof(canon_root), 0) != 0 ||
+                strcmp(canon_root, "/") == 0) {
+                return -EINVAL;
+            }
             char proc_path[KIRA_NS_PATH_MAX];
-            int pn = snprintf(proc_path, sizeof(proc_path), "%s/proc", cfg->new_root);
+            int pn = snprintf(proc_path, sizeof(proc_path), "%s/proc", canon_root);
             if (pn < 0 || (size_t)pn >= sizeof(proc_path)) {
                 return -ENAMETOOLONG;
             }
@@ -3067,6 +3077,11 @@ int kira_ns_mount_table_parse(kira_ns_mount_table_t *table,
 
     int read_err = ferror(fp) ? -EIO : 0;
     fclose(fp);
+    if (read_err != 0) {
+        table->count = 0U;
+        table->shared_count = 0U;
+        table->private_count = 0U;
+    }
     return read_err;
 }
 

@@ -413,10 +413,13 @@ static bool art16_scan_table_push(kira_art16_scan_table_t *table,
  */
 bool kira_art16_scan_table_init(kira_art16_scan_table_t *table,
                                 size_t min_entries) {
-    if (table == NULL || min_entries == 0U) {
+    if (table == NULL) {
         return false;
     }
     memset(table, 0, sizeof(*table));
+    if (min_entries == 0U) {
+        return false;
+    }
 
     size_t target_entries =
         (min_entries > KIRA_ART16_SCAN_MIN_ENTRIES) ? min_entries : KIRA_ART16_SCAN_MIN_ENTRIES;
@@ -827,7 +830,7 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
         uint16_t extra_len = art16_rd16le(apk + pos + 28U);
 
         if (comp_sz == 0xFFFFFFFFU || uncomp_sz == 0xFFFFFFFFU ||
-            ((gp_flags & KIRA_ZIP_FLAG_DATA_DSC) != 0U && comp_sz == 0U)) {
+            (gp_flags & KIRA_ZIP_FLAG_DATA_DSC) != 0U) {
             rep.zip_offset_aligned = false;
             rep.status = KIRA_ART16_ERR_ZIP_OFFSET;
             if (out != NULL) {
@@ -1035,7 +1038,7 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
         uint16_t extra_len = art16_rd16le(dm + pos + 28U);
 
         if (comp_sz == 0xFFFFFFFFU || uncomp_sz == 0xFFFFFFFFU ||
-            ((gp_flags & KIRA_ZIP_FLAG_DATA_DSC) != 0U && comp_sz == 0U)) {
+            (gp_flags & KIRA_ZIP_FLAG_DATA_DSC) != 0U) {
             return KIRA_ART16_ERR_DM_CORRUPT;
         }
 
@@ -1424,14 +1427,20 @@ kira_art16_status_t kira_art16_verify_gralloc_stride(uint32_t width,
 bool kira_art16_alloc_huge_buffer(size_t len,
                                   bool zero_init,
                                   kira_huge_buf_t *out) {
-    if (len == 0U || out == NULL) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (len == 0U) {
         return false;
     }
     if (!kira_huge_alloc(len, zero_init, out)) {
+        memset(out, 0, sizeof(*out));
         return false;
     }
     if (!kira_huge_truss_buf_valid(out, len)) {
         kira_huge_free(out);
+        memset(out, 0, sizeof(*out));
         return false;
     }
     return true;

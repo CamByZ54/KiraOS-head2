@@ -303,6 +303,11 @@ static bool wd_is_safe_local_path(const char *path) {
             (path[i + 2U] == '\0' || path[i + 2U] == '/')) {
             return false;
         }
+        if (c == '%' &&
+            ((path[i + 1U] == '2' && (path[i + 2U] == 'f' || path[i + 2U] == 'F')) ||
+             (path[i + 1U] == '5' && (path[i + 2U] == 'c' || path[i + 2U] == 'C')))) {
+            return false;
+        }
         if (c == '%' && path[i + 1U] == '2' &&
             (path[i + 2U] == 'e' || path[i + 2U] == 'E') &&
             path[i + 3U] == '%' && path[i + 4U] == '2' &&
@@ -1882,6 +1887,7 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
 
     n = snprintf(out, out_cap, "waydroid shell am start -a %s", intent->action);
     if (n < 0 || (size_t)n >= out_cap) {
+        out[0] = '\0';
         return KIRA_WAYDROID_ERR_BUFFER_TOO_SMALL;
     }
     used = (size_t)n;
@@ -1889,6 +1895,7 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
     if (has_uri) {
         n = snprintf(out + used, out_cap - used, " -d %s", intent->uri);
         if (n < 0 || (size_t)n >= out_cap - used) {
+            out[0] = '\0';
             return KIRA_WAYDROID_ERR_BUFFER_TOO_SMALL;
         }
         used += (size_t)n;
@@ -1896,6 +1903,7 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
     if (has_mime) {
         n = snprintf(out + used, out_cap - used, " -t %s", intent->mime_type);
         if (n < 0 || (size_t)n >= out_cap - used) {
+            out[0] = '\0';
             return KIRA_WAYDROID_ERR_BUFFER_TOO_SMALL;
         }
         used += (size_t)n;
@@ -1903,6 +1911,7 @@ kira_waydroid_err_t kira_waydroid_format_intent_cmd(const kira_waydroid_intent_t
     if (has_pkg) {
         n = snprintf(out + used, out_cap - used, " -p %s", intent->package_name);
         if (n < 0 || (size_t)n >= out_cap - used) {
+            out[0] = '\0';
             return KIRA_WAYDROID_ERR_BUFFER_TOO_SMALL;
         }
     }
@@ -2551,6 +2560,12 @@ static int wd_binder_ctl_add_ctx(kira_wd_binder_ctx_t *ctx,
     size_t name_len;
     int fd;
 
+    if (out_major) {
+        *out_major = 0U;
+    }
+    if (out_minor) {
+        *out_minor = 0U;
+    }
     if (!ctx || ctx->magic != KIRA_WD_BINDER_CTX_MAGIC ||
         !binder_ctl_path || binder_ctl_path[0] == '\0' || !node_name) {
         return -EINVAL;

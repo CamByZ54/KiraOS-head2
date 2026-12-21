@@ -466,17 +466,18 @@ int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
     if (!lvl || !buf || buf_size == 0) {
         return KIRA_SELINUX_ERR_INVAL;
     }
+    buf[0] = '\0';
     if (lvl->sens > KIRA_SELINUX_MAX_SENS) {
         return KIRA_SELINUX_ERR_RANGE;
     }
 
     size_t pos = 0;
-    buf[0] = '\0';
 
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "s%u", (unsigned)lvl->sens);
     int rc = append_fmt(buf, buf_size, &pos, tmp);
     if (rc != KIRA_SELINUX_OK) {
+        buf[0] = '\0';
         return rc;
     }
 
@@ -496,6 +497,7 @@ int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
 
         rc = append_fmt(buf, buf_size, &pos, first_cat ? ":" : ",");
         if (rc != KIRA_SELINUX_OK) {
+            buf[0] = '\0';
             return rc;
         }
         first_cat = false;
@@ -513,12 +515,14 @@ int kira_selinux_format_mls_level(const kira_selinux_mls_level_t *lvl,
             rc = append_fmt(buf, buf_size, &pos, tmp);
         }
         if (rc != KIRA_SELINUX_OK) {
+            buf[0] = '\0';
             return rc;
         }
         c++;
     }
 
     if (pos > (size_t)INT_MAX) {
+        buf[0] = '\0';
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     return (int)pos;
@@ -2129,6 +2133,9 @@ int kira_selinux_sid_to_str(const kira_selinux_sidtab_t *tab,
                              uint32_t sid,
                              char *buf,
                              size_t buf_size) {
+    if (buf && buf_size > 0U) {
+        buf[0] = '\0';
+    }
     if (!tab || !buf || buf_size == 0U || sid == KIRA_SELINUX_SID_INVALID) {
         return KIRA_SELINUX_ERR_INVAL;
     }
@@ -2737,6 +2744,9 @@ int kira_selinux_te_compute_transition(const kira_selinux_te_arena_t *arena,
                                        const char *tclass,
                                        bool reject_permissive,
                                        kira_selinux_ctx_t *out_new_ctx) {
+    if (out_new_ctx) {
+        memset(out_new_ctx, 0, sizeof(*out_new_ctx));
+    }
     if (!arena || !subject || !target || !tclass || !out_new_ctx) {
         return KIRA_SELINUX_ERR_INVAL;
     }

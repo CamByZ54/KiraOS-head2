@@ -239,10 +239,12 @@ int kira_bbox_select_transport(size_t parcel_bytes, uint32_t *out_flags) {
 int kira_bbox_audit_elf64_align(const uint8_t *buf, size_t len,
                                 uint32_t host_page_size,
                                 kira_bbox_profile_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!buf || !out || host_page_size < KIRA_BBOX_PAGE_4K) {
         return KIRA_BBOX_ERR_ARG;
     }
-    memset(out, 0, sizeof(*out));
     out->host_page_size = host_page_size;
 
     kira_art16_report_t rep;
@@ -295,6 +297,9 @@ int kira_bbox_audit_apk_zip_so(uint64_t zip_data_offset,
  *   effects:    allocates caller-owned memory/mapping into *out (0 B .bss).
  */
 int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!out || parcel_bytes == 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -303,7 +308,6 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
     if (rc != KIRA_BBOX_OK) {
         return rc;
     }
-    memset(out, 0, sizeof(*out));
     if (!kira_huge_alloc(parcel_bytes, true, &out->buf)) {
         return KIRA_BBOX_ERR_NOMEM;
     }
@@ -788,10 +792,12 @@ int kira_bbox_verify_peer_cred(const kira_bbox_peer_cred_t *peer,
  *   effects:    writes *out only (0 B .bss).
  */
 int kira_bbox_query_sock_peer_cred(int sock_fd, kira_bbox_peer_cred_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (sock_fd < 0 || !out) {
         return KIRA_BBOX_ERR_ARG;
     }
-    memset(out, 0, sizeof(*out));
 #ifdef __linux__
     struct ucred uc;
     memset(&uc, 0, sizeof(uc));
@@ -824,10 +830,12 @@ int kira_bbox_query_sock_peer_cred(int sock_fd, kira_bbox_peer_cred_t *out) {
  */
 int kira_bbox_score_ipc_anomaly(const kira_bbox_ipc_telemetry_t *tel,
                                 kira_bbox_anomaly_score_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!tel || !out) {
         return KIRA_BBOX_ERR_ARG;
     }
-    memset(out, 0, sizeof(*out));
 
     static const int8_t k_weights[6] = { 2, 3, 2, 5, 3, 2 };
     static const int32_t k_bias = -48;
@@ -929,6 +937,9 @@ int kira_bbox_lsm_guard_score(const kira_bbox_ipc_telemetry_t *tel,
                               const kira_bbox_peer_cred_t *peer,
                               const kira_bbox_peer_policy_t *policy,
                               kira_bbox_anomaly_score_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!tel || !out) {
         return KIRA_BBOX_ERR_ARG;
     }

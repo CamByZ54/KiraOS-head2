@@ -501,6 +501,15 @@ int kira_seccomp_build_profile_bpf(const char *profile,
                                    kira_seccomp_arena_t *arena);
 
 /*
+ * Validate a seccomp(2) filter flags bitmask against known SECCOMP_FILTER_FLAG_* bits.
+ * requires:   true
+ * ensures:    returns true iff only known SECCOMP_FILTER_FLAG_* bits are set
+ * terminates: always (O(1))
+ * effects:    none (pure)
+ */
+bool kira_seccomp_filter_flags_valid(uint32_t flags);
+
+/*
  * Verify and install a compiled seccomp-BPF program into the current Linux
  * process using PR_SET_NO_NEW_PRIVS + seccomp(SECCOMP_SET_MODE_FILTER, flags)
  * (with prctl(PR_SET_SECCOMP) fallback when flags == 0).

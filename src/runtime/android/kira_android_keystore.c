@@ -2524,6 +2524,9 @@ kira_aks_status_t kira_aks_get_key_ns(const kira_aks_store_t *store,
                                       const char *alias,
                                       kira_aks_key_entry_t *out_entry) {
     if (store == NULL) {
+        if (out_entry != NULL) {
+            kira_aks_zeroize(out_entry, sizeof(*out_entry));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
@@ -2691,6 +2694,9 @@ kira_aks_status_t kira_aks_export_key_blob(const kira_aks_store_t *store,
                                            const char *alias,
                                            kira_aks_sealed_blob_t *out_blob) {
     if (store == NULL) {
+        if (out_blob != NULL) {
+            kira_aks_zeroize(out_blob, sizeof(*out_blob));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
@@ -3069,6 +3075,9 @@ kira_aks_status_t kira_aks_vault_get_key_ns(const kira_aks_vault_t *vault,
                                             const char *alias,
                                             kira_aks_key_entry_t *out_entry) {
     if (vault == NULL) {
+        if (out_entry != NULL) {
+            kira_aks_zeroize(out_entry, sizeof(*out_entry));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
@@ -3235,6 +3244,9 @@ kira_aks_status_t kira_aks_vault_export_key_blob(const kira_aks_vault_t *vault,
                                                  const char *alias,
                                                  kira_aks_sealed_blob_t *out_blob) {
     if (vault == NULL) {
+        if (out_blob != NULL) {
+            kira_aks_zeroize(out_blob, sizeof(*out_blob));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
@@ -3273,6 +3285,9 @@ kira_aks_status_t kira_aks_vault_generate_attestation(kira_aks_vault_t *vault,
                                                       uint64_t now_sec,
                                                       kira_aks_attestation_t *out_attest) {
     if (vault == NULL) {
+        if (out_attest != NULL) {
+            kira_aks_zeroize(out_attest, sizeof(*out_attest));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_vault(vault);

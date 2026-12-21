@@ -110,7 +110,7 @@ extern "C" {
 #define KIRA_LL_DEGRADED_NET              1  /* Non-fatal: ABI v1-v3 cannot enforce TCP network rules */
 #define KIRA_LL_OK                        0
 #define KIRA_LL_ERR_ARGS                 -1  /* NULL pointer or invalid argument */
-#define KIRA_LL_ERR_UNSUPPORTED_ABI      -2  /* ABI outside v1..v6, invalid ruleset, or strict ABI requirement unmet */
+#define KIRA_LL_ERR_UNSUPPORTED_ABI      -2  /* ABI outside v1..v9, invalid ruleset, or strict ABI requirement unmet */
 #define KIRA_LL_ERR_UNSUPPORTED_RIGHT    -3  /* Access right or scope not supported by ruleset ABI */
 #define KIRA_LL_ERR_INVALID_PATH         -4  /* Empty, relative, or malformed path */
 #define KIRA_LL_ERR_TRAVERSAL            -5  /* Path contains '..' traversal component */
