@@ -2357,6 +2357,10 @@ static uint8_t kira_dyld4_int8_anomaly_score(uint32_t bad_format_probes,
                                              uint32_t bounds_errors,
                                              uint32_t ordinal_overflows,
                                              uint32_t unaligned_fixups) {
+    if (bad_format_probes > 8U) bad_format_probes = 8U;
+    if (bounds_errors > 8U) bounds_errors = 8U;
+    if (ordinal_overflows > 8U) ordinal_overflows = 8U;
+    if (unaligned_fixups > 8U) unaligned_fixups = 8U;
     uint32_t s = bad_format_probes * 16U + bounds_errors * 24U +
                  ordinal_overflows * 32U + unaligned_fixups * 16U;
     return (s > 127U) ? 127U : (uint8_t)s;

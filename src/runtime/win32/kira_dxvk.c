@@ -3916,12 +3916,24 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
         return st;
     }
     if (item_count > 0U) {
-        uint8_t item_enc[16];
+        uint8_t batch_enc[16U * 16U];
+        uint32_t batched = 0U;
         for (uint32_t i = 0U; i < item_count; ++i) {
-            write_u32_le(item_enc + 0U, items[i].reg_id);
-            write_u32_le(item_enc + 4U, items[i].reg_flags);
-            write_u64_le_l5(item_enc + 8U, items[i].value);
-            st = sha1_ctx_update(&sha_ctx, item_enc, sizeof(item_enc));
+            uint8_t *dst = batch_enc + ((size_t)batched * 16U);
+            write_u32_le(dst + 0U, items[i].reg_id);
+            write_u32_le(dst + 4U, items[i].reg_flags);
+            write_u64_le_l5(dst + 8U, items[i].value);
+            batched++;
+            if (batched == 16U) {
+                st = sha1_ctx_update(&sha_ctx, batch_enc, sizeof(batch_enc));
+                if (st != KIRA_DXVK_OK) {
+                    return st;
+                }
+                batched = 0U;
+            }
+        }
+        if (batched > 0U) {
+            st = sha1_ctx_update(&sha_ctx, batch_enc, (size_t)batched * 16U);
             if (st != KIRA_DXVK_OK) {
                 return st;
             }

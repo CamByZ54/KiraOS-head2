@@ -1,3 +1,6 @@
+#if !defined(_DEFAULT_SOURCE) && defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
 #include "kira_proto_vm.h"
 #include "kira_hugepage.h"
 

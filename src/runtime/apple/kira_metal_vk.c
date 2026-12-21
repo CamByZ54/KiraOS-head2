@@ -1532,14 +1532,14 @@ static uint8_t kira_metal_vk_int8_anomaly_score(uint32_t bad_binding_probes,
                                                 uint32_t bad_barrier_probes,
                                                 uint32_t sparse_rejects,
                                                 uint32_t bda_oob_probes) {
-    uint32_t raw = (bad_binding_probes * 16U) +
-                   (bad_barrier_probes * 20U) +
-                   (sparse_rejects * 24U) +
-                   (bda_oob_probes * 32U);
-    if (raw > 127U) {
-        raw = 127U;
+    uint64_t raw = ((uint64_t)bad_binding_probes * 16ULL) +
+                   ((uint64_t)bad_barrier_probes * 20ULL) +
+                   ((uint64_t)sparse_rejects * 24ULL) +
+                   ((uint64_t)bda_oob_probes * 32ULL);
+    if (raw > 127ULL) {
+        raw = 127ULL;
     }
-    return (uint8_t)((int8_t)raw);
+    return (uint8_t)raw;
 }
 
 /*
@@ -3148,8 +3148,11 @@ int kira_metal_vk_arena_alloc(kira_metal_vk_arena_t *arena,
             bytes <= arena->slab_caps[top] - aligned_off) {
             uint8_t *base = (uint8_t *)arena->slabs[top].ptr;
             *out_ptr = (void *)(base + aligned_off);
+            size_t delta = (aligned_off - cur_used) + bytes;
             arena->slab_used[top] = aligned_off + bytes;
-            arena->total_used += (aligned_off - cur_used) + bytes;
+            arena->total_used = (delta <= SIZE_MAX - arena->total_used)
+                                    ? (arena->total_used + delta)
+                                    : SIZE_MAX;
             return KIRA_METAL_OK;
         }
     }
@@ -5490,13 +5493,13 @@ int kira_metal_msl_validate_and_score(const char *msl_src,
                    msl_match_word_at(msl_src, msl_len, i, "dot") ||
                    msl_match_word_at(msl_src, msl_len, i, "cross") ||
                    msl_match_word_at(msl_src, msl_len, i, "normalize")) {
-            alu_score += 8U;
+            alu_score = (alu_score <= UINT32_MAX - 8U) ? (alu_score + 8U) : UINT32_MAX;
         } else if (msl_match_word_at(msl_src, msl_len, i, "sample") ||
                    msl_match_word_at(msl_src, msl_len, i, "read") ||
                    msl_match_word_at(msl_src, msl_len, i, "write") ||
                    msl_match_word_at(msl_src, msl_len, i, "device") ||
                    msl_match_word_at(msl_src, msl_len, i, "threadgroup")) {
-            mem_score += 6U;
+            mem_score = (mem_score <= UINT32_MAX - 6U) ? (mem_score + 6U) : UINT32_MAX;
         }
 
         if (i + 1U < msl_len && msl_src[i] == '[' && msl_src[i + 1U] == '[') {
@@ -5567,7 +5570,8 @@ int kira_metal_msl_validate_and_score(const char *msl_src,
         return KIRA_METAL_ERR_BAD_IR;
     }
 
-    alu_score += (uint32_t)((msl_len > 65536U ? 65536U : msl_len) / 16U);
+    uint32_t len_bonus = (uint32_t)((msl_len > 65536U ? 65536U : msl_len) / 16U);
+    alu_score = (alu_score <= UINT32_MAX - len_bonus) ? (alu_score + len_bonus) : UINT32_MAX;
     out_report->alu_cost_score = alu_score;
     out_report->mem_cost_score = mem_score;
 

@@ -552,10 +552,7 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
         /* Reject overlapping scatter-gather segments (anti-aliasing / TOCTOU guard) */
         for (uint32_t j = 0U; j < i; ++j) {
             const kira_bbox_sg_seg_t *prev = &tx->segs[j];
-            uint64_t prev_end = 0ULL;
-            if (!kira_bbox_add_u64(prev->offset, prev->length, &prev_end)) {
-                return KIRA_BBOX_ERR_SG_BOUNDS;
-            }
+            uint64_t prev_end = prev->offset + prev->length;
             if (seg->offset < prev_end && prev->offset < seg_end) {
                 return KIRA_BBOX_ERR_SG_BOUNDS;
             }

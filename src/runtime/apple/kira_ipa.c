@@ -541,12 +541,31 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
                 name[i + 1U] >= 0x80U && name[i + 1U] <= 0x9FU) {
                 return 0;
             }
-            /* Reject overlong 3-byte UTF-8, UTF-16 surrogates, overlong 4-byte, and >U+10FFFF */
-            if ((i + 1U) < len) {
+            /* Validate UTF-8 continuation bytes, length, surrogates, overlongs, and <=U+10FFFF */
+            if (c >= 0xC2U && c <= 0xDFU) {
+                if ((i + 1U) >= len || (name[i + 1U] & 0xC0U) != 0x80U) {
+                    return 0;
+                }
+            } else if (c >= 0xE0U && c <= 0xEFU) {
+                if ((i + 2U) >= len ||
+                    (name[i + 1U] & 0xC0U) != 0x80U ||
+                    (name[i + 2U] & 0xC0U) != 0x80U) {
+                    return 0;
+                }
                 uint8_t c1 = name[i + 1U];
                 if ((c == 0xE0U && c1 < 0xA0U) ||
-                    (c == 0xEDU && c1 >= 0xA0U) ||
-                    (c == 0xF0U && c1 < 0x90U) ||
+                    (c == 0xEDU && c1 >= 0xA0U)) {
+                    return 0;
+                }
+            } else if (c >= 0xF0U && c <= 0xF4U) {
+                if ((i + 3U) >= len ||
+                    (name[i + 1U] & 0xC0U) != 0x80U ||
+                    (name[i + 2U] & 0xC0U) != 0x80U ||
+                    (name[i + 3U] & 0xC0U) != 0x80U) {
+                    return 0;
+                }
+                uint8_t c1 = name[i + 1U];
+                if ((c == 0xF0U && c1 < 0x90U) ||
                     (c == 0xF4U && c1 >= 0x90U)) {
                     return 0;
                 }
@@ -1012,14 +1031,17 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
     out->cd_size = cd_size;
 
     if (!found_payload) {
+        memset(out, 0, sizeof(*out));
         kira_ipa_cd_index_free(cd_index); ipa_dup_table_free(&dup_tbl);
         return KIRA_IPA_ERR_NO_PAYLOAD;
     }
     if (!out->has_info_plist) {
+        memset(out, 0, sizeof(*out));
         kira_ipa_cd_index_free(cd_index); ipa_dup_table_free(&dup_tbl);
         return KIRA_IPA_ERR_NO_INFO_PLIST;
     }
     if (!out->has_executable) {
+        memset(out, 0, sizeof(*out));
         kira_ipa_cd_index_free(cd_index); ipa_dup_table_free(&dup_tbl);
         return KIRA_IPA_ERR_NO_EXECUTABLE;
     }
@@ -2809,14 +2831,14 @@ int kira_ipa_verify_codesig_with_hook(const uint8_t *macho_buf, size_t macho_len
             return ent_rc;
         }
     }
-    if (out_cs) {
-        *out_cs = local_cs;
-    }
     if (verify_cb) {
         int hook_rc = verify_cb(macho_buf, macho_len, &local_cs, ent_plist, ent_len, user_ctx);
         if (hook_rc != KIRA_IPA_OK) {
             return (hook_rc < 0) ? hook_rc : KIRA_IPA_ERR_BAD_CODESIG;
         }
+    }
+    if (out_cs) {
+        *out_cs = local_cs;
     }
     return KIRA_IPA_OK;
 }

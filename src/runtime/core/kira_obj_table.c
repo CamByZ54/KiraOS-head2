@@ -1,3 +1,6 @@
+#if !defined(_GNU_SOURCE) && defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include "kira_obj_table.h"
 #include "kira_hugepage.h"
 
@@ -1077,19 +1080,10 @@ kira_obj_err_t kira_l3_obj_lookup(kira_l3_obj_mgr_t *mgr,
  *   terminates: always (bounded CAS loop + O(1) enqueue).
  *   effects:    updates slot refcnt_state, defer_q, and *out_refcnt if non-NULL.
  */
-kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
-                                         kira_handle_t handle,
-                                         uint32_t *out_refcnt) {
-    if (out_refcnt != NULL) {
-        *out_refcnt = 0u;
-    }
-    uint64_t gidx = 0u;
-    kira_l3_obj_slot_t *s = NULL;
-    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
-    if (rc != KIRA_OBJ_OK) {
-        return rc;
-    }
-
+static kira_obj_err_t l3_release_verified_slot(kira_l3_obj_mgr_t *mgr,
+                                               uint64_t gidx,
+                                               kira_l3_obj_slot_t *s,
+                                               uint32_t *out_refcnt) {
     uint32_t cur = atomic_load_explicit(&s->refcnt_state, memory_order_acquire);
     for (;;) {
         if ((cur & KIRA_L3_REF_DELETING) != 0u) {
@@ -1133,19 +1127,39 @@ kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
     }
 }
 
+kira_obj_err_t kira_l3_obj_release_defer(kira_l3_obj_mgr_t *mgr,
+                                         kira_handle_t handle,
+                                         uint32_t *out_refcnt) {
+    if (out_refcnt != NULL) {
+        *out_refcnt = 0u;
+    }
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
+    if (rc != KIRA_OBJ_OK) {
+        return rc;
+    }
+    return l3_release_verified_slot(mgr, gidx, s, out_refcnt);
+}
+
 /*
  * Truss contract:
  *   requires:   mgr != NULL.
- *   ensures:    requires KIRA_OBJ_RIGHT_CLOSE and valid CapVault MAC; releases 1 ref via kira_l3_obj_release_defer.
+ *   ensures:    requires KIRA_OBJ_RIGHT_CLOSE and valid CapVault MAC; releases 1 ref via l3_release_verified_slot.
  *   terminates: always (bounded CAS loop).
  *   effects:    mutates slot refcnt_state/defer_q and telemetry counters.
  */
 kira_obj_err_t kira_l3_obj_close(kira_l3_obj_mgr_t *mgr, kira_handle_t handle) {
-    kira_obj_err_t rc = kira_l3_obj_check_access(mgr, handle, KIRA_OBJ_RIGHT_CLOSE);
+    uint64_t gidx = 0u;
+    kira_l3_obj_slot_t *s = NULL;
+    kira_obj_err_t rc = l3_resolve_and_verify(mgr, handle, &gidx, &s);
     if (rc != KIRA_OBJ_OK) {
         return rc;
     }
-    return kira_l3_obj_release_defer(mgr, handle, NULL);
+    if ((s->granted_mask & KIRA_OBJ_RIGHT_CLOSE) != KIRA_OBJ_RIGHT_CLOSE) {
+        return KIRA_OBJ_ERR_ACCESS_DENIED;
+    }
+    return l3_release_verified_slot(mgr, gidx, s, NULL);
 }
 
 /*

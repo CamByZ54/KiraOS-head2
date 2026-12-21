@@ -922,7 +922,6 @@ static kira_fb_err_t kira_fb_step_unwind_impl(const kira_fb_atomic_u64_t *seqloc
     }
 
     end_of_chain = (step->step_flags & KIRA_FB_STEP_FLAG_END_OF_CHAIN) != 0u;
-    memset(&resolved, 0, sizeof(resolved));
 
     /* 3. PC validity, 8-slot pc_history[8] cycle check, and table lookup */
     if (!end_of_chain) {
@@ -1683,7 +1682,6 @@ uint64_t kira_pb_compute_cookie(const kira_pb_port_t *port,
         return 0ULL;
     }
     uint8_t buf[64];
-    memset(buf, 0, sizeof(buf));
     kira_pb_store64_le(&buf[0], port->section_base);
     kira_pb_store64_le(&buf[8], msg->msg_id);
     kira_pb_store64_le(&buf[16], msg->client_tid);
@@ -2053,10 +2051,10 @@ int kira_fb_layer3_selftest(void) {
     kira_huge_free(&huge_buf);
 
     /* 0-float INT8 dispatch guard (with Q7 backpressure and mismatched abins pair) */
-    kira_abins_ctx_t dummy_abins;
-    memset(&dummy_abins, 0, sizeof(dummy_abins));
+    kira_abins_ctx_t pb_abins;
+    memset(&pb_abins, 0, sizeof(pb_abins));
     if (kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, NULL, NULL, 120) != 127 ||
-        kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, &dummy_abins, NULL, 0) != 127) {
+        kira_fb_score_dispatch_guard_i8(&ctx, &step, &ehcont, &pb_abins, NULL, 0) != 127) {
         return -121;
     }
     (void)kira_fb_veh_ring_dispatch(&veh, &rec, KIRA_FB_VEH_STAGE_PRE);
@@ -2068,7 +2066,6 @@ int kira_fb_layer3_selftest(void) {
         0x00u, 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u,
         0x08u, 0x09u, 0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu
     };
-    kira_abins_ctx_t pb_abins;
     if (kira_abins_ctx_init(&pb_abins, pb_key) != KIRA_ABINS_OK ||
         kira_abins_register_ns(&pb_abins, KIRA_ABINS_NS_DARWIN_DYLD,
                                (1u << KIRA_ABINS_NS_LINUX_ELF), KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||

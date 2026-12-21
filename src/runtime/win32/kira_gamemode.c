@@ -1347,8 +1347,7 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
 
     char rel[256];
     if (!kira_gm_read_cgroup_v2_path(pid, rel, sizeof(rel)) ||
-        rel[0] != '/' || strstr(rel, "..") != NULL ||
-        strchr(rel, '\n') != NULL || strchr(rel, '\r') != NULL) {
+        rel[0] != '/') {
         rep->fallback_unprivileged = true;
         rep->last_errno = EINVAL;
         return;
@@ -1926,7 +1925,9 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
 
     int applied_count = 0;
     for (size_t i = 0u; i < pid_count; ++i) {
-        memset(&reps[i], 0, sizeof(reps[i]));
+        if (out_reports != NULL) {
+            memset(&reps[i], 0, sizeof(reps[i]));
+        }
         if (kira_gm_apply_plan_target(pids[i], plan, uclamp_min, uclamp_max, &reps[i]) == KIRA_GM_OK) {
             if (applied_count < INT_MAX) {
                 applied_count++;

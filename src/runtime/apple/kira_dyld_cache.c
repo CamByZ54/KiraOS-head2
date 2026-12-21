@@ -1,3 +1,6 @@
+#if !defined(_DEFAULT_SOURCE) && defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
 #include "kira_dyld_cache.h"
 
 #include <stdio.h>
@@ -342,6 +345,13 @@ static int parse_and_validate_mappings(const uint8_t *buf, size_t len,
     }
 
     int ov_rc = check_sorted_intervals_disjoint(ivs, hdr->mapping_count);
+    if (ov_rc == KIRA_DYLD_OK && hdr->mapping_count > 1u) {
+        for (uint32_t i = 0u; i < hdr->mapping_count; i++) {
+            ivs[i].start = local_maps[i].file_offset;
+            ivs[i].end   = local_maps[i].file_offset + local_maps[i].size;
+        }
+        ov_rc = check_sorted_intervals_disjoint(ivs, hdr->mapping_count);
+    }
     kira_huge_free(&iv_arena);
     if (ov_rc != KIRA_DYLD_OK) {
         return ov_rc;
@@ -2080,6 +2090,10 @@ static uint8_t kira_dyld_cache_int8_anomaly_score(uint32_t wx_violations,
                                                   uint32_t overlap_errors,
                                                   uint32_t bounds_errors,
                                                   uint32_t magic_errors) {
+    if (wx_violations >= 4U || overlap_errors >= 6U ||
+        bounds_errors >= 8U || magic_errors >= 8U) {
+        return 127U;
+    }
     uint32_t s = wx_violations * 32U + overlap_errors * 24U +
                  bounds_errors * 16U + magic_errors * 16U;
     return (s > 127U) ? 127U : (uint8_t)s;

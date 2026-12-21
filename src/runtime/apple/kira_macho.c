@@ -1273,13 +1273,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             if (err != KIRA_MACHO_OK) {
                 goto fail;
             }
-        } else if (is_load_dylib_cmd(cmd) ||
-                   cmd == KIRA_MACHO_LC_ID_DYLIB ||
-                   cmd == KIRA_MACHO_LC_MAIN ||
+        } else if (cmd == KIRA_MACHO_LC_MAIN ||
                    cmd == KIRA_MACHO_LC_UNIXTHREAD ||
                    cmd == KIRA_MACHO_LC_UUID ||
-                   cmd == KIRA_MACHO_LC_RPATH ||
-                   cmd == KIRA_MACHO_LC_LOAD_DYLINKER ||
                    cmd == KIRA_MACHO_LC_CODE_SIGNATURE ||
                    cmd == KIRA_MACHO_LC_DYLD_CHAINED_FIXUPS ||
                    cmd == KIRA_MACHO_LC_DYLD_EXPORTS_TRIE ||
@@ -1287,7 +1283,14 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
                    cmd == KIRA_MACHO_LC_ENCRYPTION_INFO_64 ||
                    cmd == KIRA_MACHO_LC_SYMTAB ||
                    cmd == KIRA_MACHO_LC_DYSYMTAB) {
-            /* Back large (> 16 KiB) handled load commands with tiered mTHP allocation */
+            /* Fixed/bounded metadata load commands must never exceed the 16 KiB window */
+            err = KIRA_MACHO_ERR_LC_BOUNDS;
+            goto fail;
+        } else if (is_load_dylib_cmd(cmd) ||
+                   cmd == KIRA_MACHO_LC_ID_DYLIB ||
+                   cmd == KIRA_MACHO_LC_RPATH ||
+                   cmd == KIRA_MACHO_LC_LOAD_DYLINKER) {
+            /* Back large (> 16 KiB) variable-string load commands with tiered mTHP allocation */
             kira_huge_buf_t cmd_buf;
             memset(&cmd_buf, 0, sizeof(cmd_buf));
             kira_huge_tier_t cmd_tier = kira_huge_select_tier((size_t)cmdsize);
@@ -1857,7 +1860,7 @@ static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
     }
 
     uint64_t vm_span = vm_end - vm_base;
-    if (vm_span > (uint64_t)(SIZE_MAX - KIRA_HUGEPAGE_SIZE)) {
+    if (vm_span > (uint64_t)(SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U))) {
         return KIRA_MACHO_ERR_TOO_LARGE;
     }
     size_t alloc_size = kira_huge_align_up((size_t)vm_span, KIRA_HUGEPAGE_SIZE);
@@ -2955,8 +2958,6 @@ int kira_macho_selftest(void) {
     if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) == KIRA_MACHO_OK) {
         return -5;
     }
-    write_le32_st(bin + 112, 144U); /* 16B aligned, < 160 -> still outside if __LINKEDIT starts at 160, wait: 144 in [128,256) */
-    write_le32_st(bin + 112, 128U);
     /* Test unaligned LC_CODE_SIGNATURE (offset 132) */
     write_le32_st(bin + 112, 132U);
     if (kira_macho_parse(bin, sizeof(bin), &idx, &slice) != KIRA_MACHO_ERR_LC_BOUNDS) {

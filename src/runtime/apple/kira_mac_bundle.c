@@ -1,3 +1,6 @@
+#if !defined(_DEFAULT_SOURCE) && defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_mac_bundle.h"

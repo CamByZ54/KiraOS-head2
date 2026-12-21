@@ -3287,6 +3287,29 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
         goto fail;
     }
 
+    if (reg_read_le32(hive_buf + 0x00u) != KIRA_NT_REGF_MAGIC) {
+        rc = KIRA_REG_ERR_SYNTAX;
+        goto fail;
+    }
+    uint32_t seq1 = reg_read_le32(hive_buf + 0x04u);
+    uint32_t seq2 = reg_read_le32(hive_buf + 0x08u);
+    rec.seq_pre = seq1;
+    rec.seq_post = seq1;
+    if (seq1 != seq2) {
+        rc = KIRA_REG_ERR_IO;
+        goto fail;
+    }
+
+    uint32_t bins_size = reg_read_le32(hive_buf + 0x28u);
+    if ((bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
+        rc = KIRA_REG_ERR_SYNTAX;
+        goto fail;
+    }
+    if ((size_t)bins_size > hive_len - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+        rc = KIRA_REG_ERR_OVERFLOW;
+        goto fail;
+    }
+
     rec.crc32c_pre = kira_hive_crc32c(hive_buf, hive_len);
 
     kira_huge_tier_t tier = (hive_len >= KIRA_HUGEPAGE_SIZE)
@@ -3300,29 +3323,6 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
 
     uint8_t *staged = (uint8_t *)stage.ptr;
     memcpy(staged, hive_buf, hive_len);
-
-    if (reg_read_le32(staged + 0x00u) != KIRA_NT_REGF_MAGIC) {
-        rc = KIRA_REG_ERR_SYNTAX;
-        goto fail;
-    }
-    uint32_t seq1 = reg_read_le32(staged + 0x04u);
-    uint32_t seq2 = reg_read_le32(staged + 0x08u);
-    rec.seq_pre = seq1;
-    rec.seq_post = seq1;
-    if (seq1 != seq2) {
-        rc = KIRA_REG_ERR_IO;
-        goto fail;
-    }
-
-    uint32_t bins_size = reg_read_le32(staged + 0x28u);
-    if ((bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
-        rc = KIRA_REG_ERR_SYNTAX;
-        goto fail;
-    }
-    if ((size_t)bins_size > hive_len - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
-        rc = KIRA_REG_ERR_OVERFLOW;
-        goto fail;
-    }
 
     uint8_t feat[32];
     memset(feat, 0, sizeof(feat));
@@ -3704,9 +3704,9 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
 
     kira_nt_idx_frame_t stack[KIRA_NT_IDX_MAX_STACK];
     uint32_t visited[KIRA_NT_IDX_VISITED_CAP];
-    for (uint32_t vi = 0u; vi < KIRA_NT_IDX_VISITED_CAP; ++vi) {
-        visited[vi] = KIRA_NT_IDX_VISITED_EMPTY;
-    }
+    _Static_assert(KIRA_NT_IDX_VISITED_EMPTY == 0xFFFFFFFFu,
+                   "memset 0xFF requires VISITED_EMPTY == UINT32_MAX");
+    memset(visited, 0xFF, sizeof(visited));
     uint32_t sp = 0u;
     uint32_t steps = 0u;
 

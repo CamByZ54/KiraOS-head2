@@ -2547,7 +2547,7 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
         }
 
         void *region_addr = (void *)((uint8_t *)image_base_ptr + off_down);
-        if (prot_len >= KIRA_HUGEPAGE_SIZE) {
+        if (prot_len >= KIRA_HUGEPAGE_SIZE && !plan->hugepage_advised) {
             if (kira_huge_advise_region(region_addr, prot_len)) {
                 plan->hugepage_advised = true;
             }

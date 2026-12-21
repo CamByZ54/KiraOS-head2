@@ -1,3 +1,6 @@
+#if !defined(_GNU_SOURCE) && defined(__linux__)
+#define _GNU_SOURCE
+#endif
 #include "kira_shimdb.h"
 #include "kira_hugepage.h"
 
@@ -2265,9 +2268,12 @@ int kira_shimdb_lookup_blob(const void *blob, size_t blob_len,
     uint64_t hi = rec_count;
     while (lo < hi) {
         uint64_t mid = lo + ((hi - lo) >> 1);
-        kira_shimdb_blob_rec_t rec;
-        memcpy(&rec, recs_base + (size_t)mid * sizeof(rec), sizeof(rec));
-        if (rec.key64 < key64) {
+        uint64_t mid_key64 = 0u;
+        memcpy(&mid_key64,
+               recs_base + (size_t)mid * sizeof(kira_shimdb_blob_rec_t) +
+                   offsetof(kira_shimdb_blob_rec_t, key64),
+               sizeof(mid_key64));
+        if (mid_key64 < key64) {
             lo = mid + 1u;
         } else {
             hi = mid;

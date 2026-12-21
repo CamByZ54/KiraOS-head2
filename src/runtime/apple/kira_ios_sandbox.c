@@ -2526,7 +2526,7 @@ static int ios_vault_derive_class_key(const uint8_t *master_key,
                                       size_t master_len,
                                       kira_ios_dp_class_t dp_class,
                                       uint8_t out_key[KIRA_IOS_VAULT_RAW_KEY_LEN]) {
-    static const char *const labels[4] = {
+    static const char labels[4][25] = {
         "KiraOS-fscrypt-v2-ClassA",
         "KiraOS-fscrypt-v2-ClassB",
         "KiraOS-fscrypt-v2-ClassC",

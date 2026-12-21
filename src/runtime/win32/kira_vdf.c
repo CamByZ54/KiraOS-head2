@@ -1,3 +1,6 @@
+#if !defined(_DEFAULT_SOURCE) && defined(__linux__)
+#define _DEFAULT_SOURCE 1
+#endif
 /*
  * KiraOS v1.6.0 Steam / Valve VDF & AppManifest (.acf) Library Parser
  * Pure C11, 100% self-contained, zero external dependencies.

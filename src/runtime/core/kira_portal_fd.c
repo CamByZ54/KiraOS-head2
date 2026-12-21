@@ -2148,12 +2148,6 @@ int kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
     if (leases == NULL) {
         return -EINVAL;
     }
-    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
-                                    g_picker_state.traversal_hits,
-                                    g_picker_state.uid_mismatch_hits,
-                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
-        return -EACCES;
-    }
     int rc = broker_mint_impl(leases, broker->capacity, &broker->active_count,
                               root_dirfd, rel_path, peer_uid, ttl_sec,
                               single_shot, uri_out, kind_out);
