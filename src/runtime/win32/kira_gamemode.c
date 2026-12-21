@@ -702,8 +702,10 @@ int kira_gm_format_plan(const kira_gm_plan_t *plan, char *buf, size_t buf_size) 
  * Contract: kira_gm_parse_cpulist
  *   requires:   out_mask != NULL; s may be NULL; max_cores > 0.
  *   ensures:    parses Linux cpulist syntax into *out_mask clamped to min(max_cores, KIRA_GM_MAX_CORES)
- *               and returns KIRA_GM_OK, or sets *out_mask = 0 and returns KIRA_GM_ERR_INVALID on
- *               NULL/empty/malformed input or trailing invalid characters (fail-closed).
+ *               and returns KIRA_GM_OK; reversed ranges (end < start, e.g. "3-0") are normalized
+ *               by swapping bounds per existing selftest behavior. On NULL/empty/malformed input,
+ *               CPU index > 1000000u (no silent saturation), or trailing invalid characters,
+ *               sets *out_mask = 0 and returns KIRA_GM_ERR_INVALID (fail-closed).
  *   terminates: bounded by strlen(s) and at most KIRA_GM_MAX_CORES bits per range.
  *   effects:    mutates *out_mask only.
  */
@@ -740,9 +742,11 @@ static int kira_gm_parse_cpulist(const char *s, uint32_t max_cores, uint64_t *ou
         uint32_t start = 0u;
         while (*p >= '0' && *p <= '9') {
             uint32_t digit = (uint32_t)(*p - '0');
-            if (start < 1000000u) {
-                start = start * 10u + digit;
+            if (start > (1000000u - digit) / 10u) {
+                *out_mask = 0u;
+                return KIRA_GM_ERR_INVALID;
             }
+            start = start * 10u + digit;
             p++;
         }
 
@@ -756,13 +760,16 @@ static int kira_gm_parse_cpulist(const char *s, uint32_t max_cores, uint64_t *ou
             end = 0u;
             while (*p >= '0' && *p <= '9') {
                 uint32_t digit = (uint32_t)(*p - '0');
-                if (end < 1000000u) {
-                    end = end * 10u + digit;
+                if (end > (1000000u - digit) / 10u) {
+                    *out_mask = 0u;
+                    return KIRA_GM_ERR_INVALID;
                 }
+                end = end * 10u + digit;
                 p++;
             }
         }
 
+        /* Intentionally normalize reversed ranges (tested by selftest "3-0" -> 0x000FULL). */
         if (end < start) {
             uint32_t tmp = start;
             start = end;
@@ -2055,12 +2062,27 @@ typedef struct kira_gm_qos_state {
 _Static_assert(sizeof(kira_gm_qos_state_t) <= 64u,
                "kira_gm_qos_state_t must fit in <= 64 bytes");
 
+/*
+ * Contract: kira_gm_fnv1a64_byte
+ *   requires:   none (all uint64_t h and uint8_t b values are valid).
+ *   ensures:    returns (h ^ (uint64_t)b) * KIRA_GM_FNV1A64_PRIME modulo 2^64.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure function).
+ */
 static uint64_t kira_gm_fnv1a64_byte(uint64_t h, uint8_t b) {
     h ^= (uint64_t)b;
     h *= KIRA_GM_FNV1A64_PRIME;
     return h;
 }
 
+/*
+ * Contract: kira_gm_fnv1a64_u64
+ *   requires:   none (all uint64_t h and uint64_t v values are valid).
+ *   ensures:    returns the result of folding all 8 bytes of v (little-endian)
+ *               into h via kira_gm_fnv1a64_byte.
+ *   terminates: constant time (exactly 8 iterations).
+ *   effects:    none (pure function).
+ */
 static uint64_t kira_gm_fnv1a64_u64(uint64_t h, uint64_t v) {
     for (unsigned int i = 0u; i < 8u; ++i) {
         h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> (i * 8u)) & 0xFFu));
@@ -2068,6 +2090,14 @@ static uint64_t kira_gm_fnv1a64_u64(uint64_t h, uint64_t v) {
     return h;
 }
 
+/*
+ * Contract: kira_gm_fnv1a64_u32
+ *   requires:   none (all uint64_t h and uint32_t v values are valid).
+ *   ensures:    returns the result of folding all 4 bytes of v (little-endian)
+ *               into h via kira_gm_fnv1a64_byte.
+ *   terminates: constant time (exactly 4 iterations).
+ *   effects:    none (pure function).
+ */
 static uint64_t kira_gm_fnv1a64_u32(uint64_t h, uint32_t v) {
     for (unsigned int i = 0u; i < 4u; ++i) {
         h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> (i * 8u)) & 0xFFu));
@@ -2075,6 +2105,14 @@ static uint64_t kira_gm_fnv1a64_u32(uint64_t h, uint32_t v) {
     return h;
 }
 
+/*
+ * Contract: kira_gm_fnv1a64_u16
+ *   requires:   none (all uint64_t h and uint16_t v values are valid).
+ *   ensures:    returns the result of folding both bytes of v (little-endian)
+ *               into h via kira_gm_fnv1a64_byte.
+ *   terminates: constant time O(1).
+ *   effects:    none (pure function).
+ */
 static uint64_t kira_gm_fnv1a64_u16(uint64_t h, uint16_t v) {
     h = kira_gm_fnv1a64_byte(h, (uint8_t)(v & 0xFFu));
     h = kira_gm_fnv1a64_byte(h, (uint8_t)((v >> 8u) & 0xFFu));

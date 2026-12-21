@@ -2781,6 +2781,14 @@ static unsigned char kira_steam_ascii_tolower_u8(unsigned char c) {
     return c;
 }
 
+/*
+ * Contract: kira_steam_env_hash_key_ci
+ *   requires:   key != NULL when len > 0; [key, key + len) is readable.
+ *   ensures:    returns deterministic 64-bit FNV-1a hash of key with ASCII
+ *               uppercase bytes [A-Z] folded to lowercase [a-z].
+ *   terminates: bounded O(len).
+ *   effects:    none (pure).
+ */
 static uint64_t kira_steam_env_hash_key_ci(const char *key, size_t len) {
     uint64_t h = KIRA_STEAM_ENV_FNV1A_OFFSET;
     for (size_t i = 0U; i < len; i++) {
@@ -2790,6 +2798,15 @@ static uint64_t kira_steam_env_hash_key_ci(const char *key, size_t len) {
     return h;
 }
 
+/*
+ * Contract: kira_steam_env_key_eq_ci
+ *   requires:   a != NULL and b != NULL when len > 0; [a, a + len) and
+ *               [b, b + len) are readable.
+ *   ensures:    returns true iff the first len bytes of a and b match under
+ *               ASCII case-insensitive comparison.
+ *   terminates: bounded O(len).
+ *   effects:    none (pure).
+ */
 static bool kira_steam_env_key_eq_ci(const char *a, const char *b, size_t len) {
     for (size_t i = 0U; i < len; i++) {
         if (kira_steam_ascii_tolower_u8((unsigned char)a[i]) !=
@@ -2800,6 +2817,15 @@ static bool kira_steam_env_key_eq_ci(const char *a, const char *b, size_t len) {
     return true;
 }
 
+/*
+ * Contract: kira_steam_env_key_matches_lit_ci
+ *   requires:   lit != NULL and NUL-terminated; key != NULL when key_len > 0;
+ *               [key, key + key_len) is readable.
+ *   ensures:    returns true iff key_len equals strlen(lit) and key matches lit
+ *               under ASCII case-insensitive comparison.
+ *   terminates: bounded O(strlen(lit)).
+ *   effects:    none (pure).
+ */
 static bool kira_steam_env_key_matches_lit_ci(const char *key,
                                               size_t key_len,
                                               const char *lit) {
@@ -2810,6 +2836,17 @@ static bool kira_steam_env_key_matches_lit_ci(const char *key,
     return kira_steam_env_key_eq_ci(key, lit, lit_len);
 }
 
+/*
+ * Contract: kira_steam_env_is_denylisted
+ *   requires:   key != NULL when key_len > 0; [key, key + key_len) is readable;
+ *               flags_io may be NULL.
+ *   ensures:    returns true iff key ASCII-CI matches a permanently denied
+ *               loader/shell key or matches WINEDLLOVERRIDES while
+ *               allow_dll_overrides == 0. When WINEDLLOVERRIDES is allowed and
+ *               flags_io != NULL, sets KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES.
+ *   terminates: bounded O(key_len) over fixed denylist table.
+ *   effects:    may set KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES in *flags_io.
+ */
 static bool kira_steam_env_is_denylisted(const char *key,
                                          size_t key_len,
                                          uint8_t allow_dll_overrides,
@@ -2834,20 +2871,40 @@ static bool kira_steam_env_is_denylisted(const char *key,
         if (allow_dll_overrides == 0U) {
             return true;
         }
-        *flags_io |= KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES;
+        if (flags_io != NULL) {
+            *flags_io |= KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES;
+        }
     }
     return false;
 }
 
+/*
+ * Contract: kira_steam_env_stack_insert
+ *   requires:   seen points to KIRA_STEAM_ENV_STACK_SLOTS zero-initialized or
+ *               previously populated slots; block != NULL with [block + key_off,
+ *               block + key_off + key_len) and all occupied slots readable;
+ *               probe_max_io != NULL; is_dup_out != NULL.
+ *   ensures:    inserts (key_len, key_off) into seen using linear probing and
+ *               returns true on success; returns false with *is_dup_out == true
+ *               if an ASCII-CI duplicate exists; returns false with
+ *               *is_dup_out == false if key_len == 0, key_len or key_off
+ *               exceeds UINT32_MAX (preventing slot truncation), or table full.
+ *               Updates *probe_max_io with the max probe distance observed.
+ *   terminates: bounded O(KIRA_STEAM_ENV_STACK_SLOTS * key_len).
+ *   effects:    mutates seen, *probe_max_io, and *is_dup_out.
+ */
 static bool kira_steam_env_stack_insert(uint64_t seen[KIRA_STEAM_ENV_STACK_SLOTS],
                                         const char *block,
                                         size_t key_off,
                                         size_t key_len,
                                         uint32_t *probe_max_io,
                                         bool *is_dup_out) {
+    *is_dup_out = false;
+    if (key_len == 0U || key_len > (size_t)UINT32_MAX || key_off > (size_t)UINT32_MAX) {
+        return false;
+    }
     const uint64_t mask = (uint64_t)(KIRA_STEAM_ENV_STACK_SLOTS - 1U);
     uint64_t h = kira_steam_env_hash_key_ci(block + key_off, key_len);
-    *is_dup_out = false;
     for (uint32_t probe = 0U; probe < KIRA_STEAM_ENV_STACK_SLOTS; probe++) {
         size_t idx = (size_t)((h + probe) & mask);
         uint64_t slot = seen[idx];
@@ -2873,6 +2930,19 @@ static bool kira_steam_env_stack_insert(uint64_t seen[KIRA_STEAM_ENV_STACK_SLOTS
     return false;
 }
 
+/*
+ * Contract: kira_steam_env_huge_insert
+ *   requires:   block != NULL with [block + key_off, block + key_off + key_len)
+ *               and all occupied slots readable; probe_max_io != NULL;
+ *               is_dup_out != NULL.
+ *   ensures:    returns false with *is_dup_out == false if table == NULL,
+ *               cap == 0, cap is not a power of two, key_len == 0, or table is
+ *               full. Otherwise inserts (key_off, key_len) via linear probing
+ *               and returns true, or returns false with *is_dup_out == true on
+ *               ASCII-CI duplicate. Saturates *probe_max_io at UINT32_MAX.
+ *   terminates: bounded O(cap * key_len).
+ *   effects:    mutates table, *probe_max_io, and *is_dup_out.
+ */
 static bool kira_steam_env_huge_insert(kira_steam_env_huge_slot_t *table,
                                        size_t cap,
                                        const char *block,
@@ -2880,9 +2950,12 @@ static bool kira_steam_env_huge_insert(kira_steam_env_huge_slot_t *table,
                                        size_t key_len,
                                        uint32_t *probe_max_io,
                                        bool *is_dup_out) {
+    *is_dup_out = false;
+    if (table == NULL || cap == 0U || (cap & (cap - 1U)) != 0U || key_len == 0U) {
+        return false;
+    }
     const uint64_t mask = (uint64_t)(cap - 1U);
     uint64_t h = kira_steam_env_hash_key_ci(block + key_off, key_len);
-    *is_dup_out = false;
     for (size_t probe = 0U; probe < cap; probe++) {
         size_t idx = (size_t)((h + (uint64_t)probe) & mask);
         kira_steam_env_huge_slot_t slot = table[idx];
@@ -2906,15 +2979,45 @@ static bool kira_steam_env_huge_insert(kira_steam_env_huge_slot_t *table,
     return false;
 }
 
+/*
+ * Contract: kira_steam_env_huge_promote_or_grow
+ *   requires:   huge_buf, cap_io, block, and probe_max_io are non-NULL; if
+ *               from_stack is true, stack_seen is non-NULL; if from_stack is
+ *               false, huge_buf->ptr is non-NULL and *cap_io is a power of two.
+ *               All occupied slot offsets/lengths reference readable ranges in
+ *               block.
+ *   ensures:    allocates a zeroed huge-tier table (256 slots when promoting
+ *               from stack, or 2 * (*cap_io) when growing, using
+ *               KIRA_HUGE_TIER_2M once bytes >= KIRA_HUGEPAGE_SIZE and
+ *               KIRA_HUGE_TIER_64K otherwise), rehashes all occupied entries,
+ *               frees the prior huge buffer on grow, updates *huge_buf and
+ *               *cap_io, and returns true. Returns false without leaking or
+ *               corrupting *huge_buf / *cap_io on invalid args, size_t overflow,
+ *               allocation failure, or rehash error.
+ *   terminates: bounded O(old_cap * rehash_probe_cost).
+ *   effects:    allocates/frees via kira_huge_alloc_tier/kira_huge_free;
+ *               mutates *huge_buf, *cap_io, and *probe_max_io on success.
+ */
 static bool kira_steam_env_huge_promote_or_grow(kira_huge_buf_t *huge_buf,
                                                 size_t *cap_io,
                                                 const uint64_t stack_seen[KIRA_STEAM_ENV_STACK_SLOTS],
                                                 bool from_stack,
                                                 const char *block,
                                                 uint32_t *probe_max_io) {
+    if (huge_buf == NULL || cap_io == NULL || block == NULL || probe_max_io == NULL) {
+        return false;
+    }
+    if (from_stack && stack_seen == NULL) {
+        return false;
+    }
     size_t old_cap = *cap_io;
+    if (!from_stack && (huge_buf->ptr == NULL || old_cap == 0U ||
+                        (old_cap & (old_cap - 1U)) != 0U || old_cap > SIZE_MAX / 2U)) {
+        return false;
+    }
     size_t new_cap = from_stack ? 256U : (old_cap * 2U);
-    if (new_cap < old_cap || new_cap > SIZE_MAX / sizeof(kira_steam_env_huge_slot_t)) {
+    if (new_cap == 0U || new_cap < old_cap ||
+        new_cap > SIZE_MAX / sizeof(kira_steam_env_huge_slot_t)) {
         return false;
     }
     size_t bytes = new_cap * sizeof(kira_steam_env_huge_slot_t);
@@ -3113,7 +3216,7 @@ int kira_steam_validate_env_block_l3(const char *block,
                 goto done;
             }
         } else {
-            if (((size_t)entry_count + 1U) * 2U >= huge_cap) {
+            if (huge_cap < 2U || (size_t)entry_count >= (huge_cap / 2U) - 1U) {
                 if (!kira_steam_env_huge_promote_or_grow(&huge_buf, &huge_cap, seen,
                                                          false, block, &probe_max)) {
                     status = KIRA_STEAM_ENV_ERR_ALLOC;

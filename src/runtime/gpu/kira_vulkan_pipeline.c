@@ -1071,13 +1071,13 @@ static void kira_vkpipe_arena_release_bytes(
     /* Fail-closed predecessor neighbor cross-check. */
     kira_vkpipe_blk_hdr_t *prev_blk = NULL;
     if (blk->prev_sz > 0u) {
-        size_t psz = (size_t)blk->prev_sz;
-        if (psz < KIRA_VKPIPE_MIN_BLK_SIZE ||
-            (psz & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u ||
-            psz > (off - header_sz)) {
+        if (blk->prev_sz < KIRA_VKPIPE_MIN_BLK_SIZE ||
+            (blk->prev_sz & (KIRA_VKPIPE_BLK_ALIGN - 1u)) != 0u ||
+            blk->prev_sz > (uint64_t)(off - header_sz)) {
             s->corrupt = 1u;
             return;
         }
+        size_t psz = (size_t)blk->prev_sz;
         prev_blk = (kira_vkpipe_blk_hdr_t *)((uint8_t *)blk - psz);
         if (!kira_vkpipe_blk_hdr_valid(s, prev_blk) ||
             (size_t)prev_blk->block_sz != psz) {
@@ -2860,9 +2860,9 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
 
 /*
  * Contract: kira_vkpipe_slab_pressure_i8
- *   requires:   none (fail-closed 127 on NULL, uninitialized, or invariant violation).
+ *   requires:   none (fail-closed 127 on NULL, uninitialized, corrupt slab, or invariant violation).
  *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
- *   terminates: always (constant-time).
+ *   terminates: always, in O(slab_count) steps.
  *   effects:    none (pure).
  */
 int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
@@ -2871,6 +2871,11 @@ int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
         store->entry_count > store->max_entries ||
         store->used_bytes > store->max_bytes) {
         return 127;
+    }
+    for (const kira_vkpipe_slab_t *s = store->slab_head; s != NULL; s = s->next) {
+        if (s->corrupt != 0u || s->arena.ptr == NULL) {
+            return 127;
+        }
     }
     uint64_t byte_q7 = (store->used_bytes <= (UINT64_MAX / 95u))
                            ? ((store->used_bytes * 95u) / store->max_bytes)
@@ -2884,9 +2889,9 @@ int8_t kira_vkpipe_slab_pressure_i8(const kira_vkpipe_slab_store_t *store) {
 
 /*
  * Contract: kira_vkpipe_cache_pressure_i8
- *   requires:   none (fail-closed 127 on NULL, uninitialized, or invariant violation).
+ *   requires:   none (fail-closed 127 on NULL, uninitialized, corrupt slab, or invariant violation).
  *   ensures:    returns deterministic 0-float INT8 Q7 pressure score in [0, 127].
- *   terminates: always (constant-time).
+ *   terminates: always, in O(slab_count) steps.
  *   effects:    none (pure).
  */
 int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache) {
@@ -2895,6 +2900,11 @@ int8_t kira_vkpipe_cache_pressure_i8(const kira_vkpipe_cache_t *cache) {
         cache->entry_count > cache->max_entries ||
         cache->used_bytes > cache->max_bytes) {
         return 127;
+    }
+    for (const kira_vkpipe_slab_t *s = cache->slab_head; s != NULL; s = s->next) {
+        if (s->corrupt != 0u || s->arena.ptr == NULL) {
+            return 127;
+        }
     }
     uint64_t byte_q7 = (cache->used_bytes <= (UINT64_MAX / 95u))
                            ? ((cache->used_bytes * 95u) / cache->max_bytes)

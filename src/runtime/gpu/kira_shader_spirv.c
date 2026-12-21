@@ -670,6 +670,13 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (ep->name[0] == '\0') {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
+            for (size_t e = 0u; e < out->entry_point_count; ++e) {
+                if (out->entry_points[e].execution_model == exec_model &&
+                    strncmp(out->entry_points[e].name, ep->name,
+                            KIRA_SPV_ENTRY_NAME_MAX) == 0) {
+                    return KIRA_SPV_ERR_MALFORMED_INST;
+                }
+            }
 
             for (size_t ii = next_idx; ii < inst_end; ++ii) {
                 uint32_t iface_id = kira_spv_fetch_word(r, ii);
@@ -2021,6 +2028,11 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             }
         }
 
+        if ((size_t)wc > SIZE_MAX - total_words) {
+            st = KIRA_SPV_ERR_OVERFLOW;
+            break;
+        }
+
         kira_spv_reader_t inst_reader = {
             .words = NULL,
             .bytes = ring + buf_pos,
@@ -2034,10 +2046,6 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             break;
         }
 
-        if ((size_t)wc > SIZE_MAX - total_words) {
-            st = KIRA_SPV_ERR_OVERFLOW;
-            break;
-        }
         buf_pos += inst_bytes;
         total_words += (size_t)wc;
     }
@@ -2557,6 +2565,44 @@ static kira_spv_status_t spv_test_visitor_cb(const kira_spv_visit_info_t *info,
 }
 
 /*
+ * Contract: spv_selftest_parse_fd_bytes
+ *   requires:   (data != NULL || len == 0), mod != NULL, out_status != NULL.
+ *   ensures:    writes data[0..len) into a pipe and parses the read end via
+ *               kira_spv_parse_fd; closes both pipe descriptors before return.
+ *   terminates: bounded by finite len <= pipe buffer capacity.
+ *   effects:    creates/writes/closes a temporary pipe and mutates *mod, *out_status.
+ */
+static int spv_selftest_parse_fd_bytes(const uint8_t *data,
+                                       size_t len,
+                                       kira_spv_module_t *mod,
+                                       kira_spv_status_t *out_status) {
+    if ((data == NULL && len > 0u) || mod == NULL || out_status == NULL) {
+        return -1;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    size_t off = 0u;
+    while (off < len) {
+        ssize_t wr = write(fds[1], data + off, len - off);
+        if (wr < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fds[0]);
+            close(fds[1]);
+            return -1;
+        }
+        off += (size_t)wr;
+    }
+    close(fds[1]);
+    *out_status = kira_spv_parse_fd(fds[0], NULL, NULL, mod);
+    close(fds[0]);
+    return 0;
+}
+
+/*
  * Contract: kira_shader_spirv_layer3_selftest
  *   requires:   none.
  *   ensures:    returns 0 iff struct size, full uint32_t ID bound,
@@ -3070,6 +3116,54 @@ int kira_shader_spirv_layer3_selftest(void) {
     if (kira_spv_parse_words(dangling_entry, 10u, mod) != KIRA_SPV_ERR_BAD_ID) {
         free(mod);
         return -46;
+    }
+
+    /* 10. Duplicate OpEntryPoint rejection and deterministic malformed fd fuzz replay */
+    uint32_t dup_entry[15] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_ENTRY_POINT),
+        KIRA_SPV_EXEC_GLCOMPUTE, 7u, 0x6E69616Du, 0x00000000u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_ENTRY_POINT),
+        KIRA_SPV_EXEC_GLCOMPUTE, 8u, 0x6E69616Du, 0x00000000u
+    };
+    if (kira_spv_parse_words(dup_entry, 15u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+        free(mod);
+        return -47;
+    }
+
+    kira_spv_status_t rst = KIRA_SPV_OK;
+    if (spv_selftest_parse_fd_bytes((const uint8_t *)short_hdr, 19u, mod, &rst) != 0 ||
+        rst != KIRA_SPV_ERR_TOO_SMALL ||
+        spv_selftest_parse_fd_bytes((const uint8_t *)trunc_inst, 21u, mod, &rst) != 0 ||
+        rst != KIRA_SPV_ERR_UNALIGNED ||
+        spv_selftest_parse_fd_bytes((const uint8_t *)zero_wc_op, sizeof(zero_wc_op), mod, &rst) != 0 ||
+        rst != KIRA_SPV_ERR_BAD_WORD_COUNT ||
+        spv_selftest_parse_fd_bytes((const uint8_t *)max_wc_trunc, sizeof(max_wc_trunc), mod, &rst) != 0 ||
+        rst != KIRA_SPV_ERR_TRUNCATED) {
+        free(mod);
+        return -48;
+    }
+
+    uint32_t fuzz_seed = 0x5056465Au;
+    for (uint32_t case_idx = 0u; case_idx < 16u; ++case_idx) {
+        uint8_t fuzz_buf[64];
+        memcpy(fuzz_buf, body_a, sizeof(body_a));
+        size_t flen = sizeof(body_a) - (case_idx % 8u);
+        for (size_t bi = 0u; bi < 4u; ++bi) {
+            fuzz_seed ^= fuzz_seed << 13;
+            fuzz_seed ^= fuzz_seed >> 17;
+            fuzz_seed ^= fuzz_seed << 5;
+            size_t pos = (size_t)(fuzz_seed % (uint32_t)flen);
+            fuzz_buf[pos] ^= (uint8_t)((fuzz_seed >> 8) | 1u);
+        }
+        if (spv_selftest_parse_fd_bytes(fuzz_buf, flen, mod, &rst) != 0) {
+            free(mod);
+            return -49;
+        }
+        if (rst != KIRA_SPV_OK && mod->word_count != 0u) {
+            free(mod);
+            return -50;
+        }
     }
 
     free(mod);

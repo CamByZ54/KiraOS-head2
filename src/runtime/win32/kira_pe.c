@@ -653,9 +653,11 @@ static bool validate_delay_slot_section(const kira_pe_info_t *info,
  *               walked descriptors (bounded strictly by dir_size / 32 when
  *               dir_size != 0 or (len - desc_off) / 32 otherwise, with no
  *               arbitrary fixed descriptor cap) terminate via a null descriptor
- *               or exact dir_size boundary; rejects PE32+ descriptors using
- *               32-bit VA mode ((attrs & 1) == 0), validates phmod (writable,
- *               non-executable, aligned) and pIAT (non-executable, aligned) via
+ *               or exact dir_size boundary; rejects reserved grAttrs bits
+ *               ((attrs & ~1U) != 0U), partial-null sentinels with non-zero
+ *               trailing fields, and PE32+ descriptors using 32-bit VA mode
+ *               ((attrs & 1) == 0); validates phmod (writable, non-executable,
+ *               aligned) and pIAT (non-executable, aligned) via
  *               validate_delay_slot_section, and validates non-zero pINT,
  *               pBoundIAT, and pUnloadIAT thunk tables; returns
  *               KIRA_PE_ERR_TRUNCATED on file truncation and
@@ -708,8 +710,17 @@ static int parse_delay_import_directory(const uint8_t *buf, size_t len, kira_pe_
         uint32_t pint_val        = rd_u32_le(buf, cur + 16U);
         uint32_t pbound_iat_val  = rd_u32_le(buf, cur + 20U);
         uint32_t punload_iat_val = rd_u32_le(buf, cur + 24U);
+        uint32_t dw_timestamp    = rd_u32_le(buf, cur + 28U);
         if (attrs == 0U && name_val == 0U) {
+            if (phmod_val != 0U || piat_val != 0U || pint_val != 0U ||
+                pbound_iat_val != 0U || punload_iat_val != 0U ||
+                dw_timestamp != 0U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
             return KIRA_PE_OK;
+        }
+        if ((attrs & ~1U) != 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
         }
         if (info->format == KIRA_PE_FMT_PE32_PLUS && (attrs & 1U) == 0U) {
             return KIRA_PE_ERR_OPT_HEADER;
@@ -4241,6 +4252,20 @@ int kira_pe_selftest_layer3(void) {
     wr_u32_le(dpe, 0x600U + 8U, 0x1000U);
     if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_ERR_OPT_HEADER) {
         return -39;
+    }
+
+    /* Negative: reserved bits set in grAttrs */
+    wr_u32_le(dpe, 0x600U + 8U, 0x2090U);
+    wr_u32_le(dpe, 0x600U + 0U, 3U);
+    if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_ERR_OPT_HEADER) {
+        return -40;
+    }
+
+    /* Negative: partial-null sentinel (zero attrs/name with non-zero phmod) */
+    wr_u32_le(dpe, 0x600U + 0U, 0U);
+    wr_u32_le(dpe, 0x600U + 4U, 0U);
+    if (kira_pe_parse(dpe, sizeof(dpe), &info) != KIRA_PE_ERR_OPT_HEADER) {
+        return -41;
     }
 
     return 0;

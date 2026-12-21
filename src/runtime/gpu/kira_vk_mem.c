@@ -1010,7 +1010,8 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
     memset(pool->free_buckets, 0, sizeof(pool->free_buckets));
     pool->free_bitmap = 0u;
     memset(pool->buddy_cache, 0, sizeof(pool->buddy_cache));
-    if (pool->hash_buckets != NULL && pool->hash_cap > 0u) {
+    if (pool->hash_buckets != NULL && pool->hash_cap > 0u &&
+        pool->hash_cap <= (SIZE_MAX / sizeof(kira_vkmem_block_t *))) {
         memset(pool->hash_buckets, 0, pool->hash_cap * sizeof(kira_vkmem_block_t *));
     }
 
@@ -1861,7 +1862,8 @@ kira_vkmem_status_t kira_vkmem_res_table_init(
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
     size_t req_bytes = (size_t)capacity * sizeof(kira_vkmem_res_slot_t);
-    if (req_bytes / sizeof(kira_vkmem_res_slot_t) != (size_t)capacity) {
+    if (sizeof(kira_vkmem_res_slot_t) > 0u &&
+        (req_bytes / sizeof(kira_vkmem_res_slot_t)) != (size_t)capacity) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
     size_t arena_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;

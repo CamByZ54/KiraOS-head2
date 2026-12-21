@@ -2627,6 +2627,9 @@ typedef struct {
     kira_vksync_layout_t reader_layouts[KIRA_VKSYNC_MAX_PASSES];
 } res_tracker_t;
 
+_Static_assert(sizeof(res_tracker_t) < 65536u,
+               "res_tracker_t must stay < 64 KiB");
+
 /*
  * Contract: hazard_priority
  *   requires:   none.
@@ -3349,7 +3352,8 @@ kira_vksync_status_t kira_vksync_graph_compile(
             b->src_pass < n &&
             b->dst_pass < n &&
             !b->is_queue_transfer &&
-            topo_rank[b->dst_pass] > topo_rank[b->src_pass] + 1u) {
+            topo_rank[b->dst_pass] > topo_rank[b->src_pass] &&
+            (topo_rank[b->dst_pass] - topo_rank[b->src_pass]) > 1u) {
             b->is_split_barrier = true;
             b->split_event_id = out_schedule->split_barrier_count++;
         }

@@ -659,14 +659,14 @@ static int test_build_launch_env(void) {
     /* 1. Base env (dxr11=0, ntsync=0) */
     const char *exp_base =
         "DXVK_STATE_CACHE_PATH=/var/cache/kira/dxvk\n"
-        "MESA_SHADER_CACHE_MAX_SIZE=4G\n";
+        "MESA_SHADER_CACHE_MAX_SIZE=2G\n";
     CHECK(kira_dxvk_build_launch_env("/var/cache/kira/dxvk", 0, 0, buf, sizeof(buf)) == 0);
     CHECK(strcmp(buf, exp_base) == 0);
 
     /* 2. DXR11 only */
     const char *exp_dxr =
         "DXVK_STATE_CACHE_PATH=/var/cache/kira/dxvk\n"
-        "MESA_SHADER_CACHE_MAX_SIZE=4G\n"
+        "MESA_SHADER_CACHE_MAX_SIZE=2G\n"
         "VKD3D_CONFIG=dxr11\n";
     CHECK(kira_dxvk_build_launch_env("/var/cache/kira/dxvk", 1, 0, buf, sizeof(buf)) == 0);
     CHECK(strcmp(buf, exp_dxr) == 0);
@@ -674,7 +674,7 @@ static int test_build_launch_env(void) {
     /* 3. NTSYNC only */
     const char *exp_ntsync =
         "DXVK_STATE_CACHE_PATH=/var/cache/kira/dxvk\n"
-        "MESA_SHADER_CACHE_MAX_SIZE=4G\n"
+        "MESA_SHADER_CACHE_MAX_SIZE=2G\n"
         "PROTON_USE_NTSYNC=1\n";
     CHECK(kira_dxvk_build_launch_env("/var/cache/kira/dxvk", 0, 1, buf, sizeof(buf)) == 0);
     CHECK(strcmp(buf, exp_ntsync) == 0);
@@ -682,7 +682,7 @@ static int test_build_launch_env(void) {
     /* 4. Both DXR11 and NTSYNC (also non-1 truthy values) */
     const char *exp_both =
         "DXVK_STATE_CACHE_PATH=/var/cache/kira/dxvk\n"
-        "MESA_SHADER_CACHE_MAX_SIZE=4G\n"
+        "MESA_SHADER_CACHE_MAX_SIZE=2G\n"
         "VKD3D_CONFIG=dxr11\n"
         "PROTON_USE_NTSYNC=1\n";
     CHECK(kira_dxvk_build_launch_env("/var/cache/kira/dxvk", 1, 1, buf, sizeof(buf)) == 0);

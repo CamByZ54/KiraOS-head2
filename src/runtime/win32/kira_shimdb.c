@@ -1360,7 +1360,8 @@ static uint64_t sdb_fnv1a64_lower_key(const char *name, size_t len) {
  *   ensures:    returns canonical NT5/Win11 SdbMakeIndexKeyFromString 8-byte
  *               uppercased byte-reversed prefix key (MSB-first, NUL-padded on
  *               the LSB side for lexicographical u64 ordering), or 0ULL
- *               fail-closed on NULL, empty, or overlong input.
+ *               fail-closed on NULL, empty, overlong, embedded-NUL, control,
+ *               or non-ASCII prefix byte.
  *   terminates: bounded by min(len, 8).
  *   effects:    none (pure, zero unaligned casts, zero heap, zero BSS).
  */
@@ -1373,12 +1374,15 @@ static uint64_t sdb_make_prefix_key64(const char *name, size_t len) {
     size_t n = (len < 8u) ? len : 8u;
     for (; i < n; i++) {
         uint8_t ch = (uint8_t)name[i];
+        if (ch == 0u || ch > 0x7Fu || is_ascii_ctrl((char)ch)) {
+            return 0ULL;
+        }
         if (ch >= (uint8_t)'a' && ch <= (uint8_t)'z') {
             ch = (uint8_t)(ch - ((uint8_t)'a' - (uint8_t)'A'));
         }
         key = (key << 8) | (uint64_t)ch;
     }
-    if (i < 8u) {
+    if (i > 0u && i < 8u) {
         key <<= ((8u - i) * 8u);
     }
     return key;
@@ -1387,10 +1391,13 @@ static uint64_t sdb_make_prefix_key64(const char *name, size_t len) {
 /*
  * Contract: sdb_lsm_policy_gate_i8
  *   requires:   out_proof_mask != NULL.
- *   ensures:    0-float int8_t LSM policy gate with zero 4 MiB cap; writes a
- *               deterministic proof bitmask to *out_proof_mask and returns
- *               true iff range is non-wrapping, key64 != 0, offset is aligned
- *               to >= 1 byte (or 8-byte when align8 is true), and 0 <= score < 64.
+ *   ensures:    0-float strictly saturating int8_t LSM policy gate with zero
+ *               4 MiB cap; writes a deterministic proof bitmask to
+ *               *out_proof_mask and returns true iff range is non-empty and
+ *               non-wrapping, key64 != 0, offset is aligned to >= 1 byte (or
+ *               8-byte when align8 is true), and saturating score
+ *               clamp(anomaly_i8 + risk_i8, 0, 127) < 64 (negative inputs
+ *               saturate to 127 fail-closed).
  *   terminates: O(1) unconditional.
  *   effects:    writes *out_proof_mask only; zero float, zero heap, zero BSS.
  */
@@ -1402,7 +1409,7 @@ static bool sdb_lsm_policy_gate_i8(size_t db_size, size_t off, size_t size,
         return false;
     }
     uint32_t mask = 0u;
-    if (sdb_range_within(db_size, off, size)) {
+    if (db_size > 0u && size > 0u && sdb_range_within(db_size, off, size)) {
         mask |= SDB_PROOF_RANGE_OK;
     }
     if (key64 != 0ULL) {
@@ -1411,9 +1418,12 @@ static bool sdb_lsm_policy_gate_i8(size_t db_size, size_t off, size_t size,
     if (!align8 || ((off & 7u) == 0u)) {
         mask |= SDB_PROOF_ALIGNED_OK;
     }
-    if (anomaly_i8 >= 0 && risk_i8 >= 0 &&
-        anomaly_i8 < 64 && risk_i8 < 64 &&
-        ((int32_t)anomaly_i8 + (int32_t)risk_i8) < 64) {
+    int8_t total_score_i8 = 127;
+    if (anomaly_i8 >= 0 && risk_i8 >= 0) {
+        int32_t sum = (int32_t)anomaly_i8 + (int32_t)risk_i8;
+        total_score_i8 = (sum > 127) ? 127 : (int8_t)sum;
+    }
+    if (total_score_i8 < 64) {
         mask |= SDB_PROOF_SCORE_OK;
     }
     *out_proof_mask = mask;

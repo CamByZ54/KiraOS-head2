@@ -19,6 +19,9 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 /* =========================================================================
  * Internal Utilities (Strict C11, Zero External Dependencies)
@@ -2933,6 +2936,110 @@ static inline uint32_t reg_hive_v2_key_fnv1a(const void *key, size_t key_len) {
 #define KIRA_NT_HIVE_BLOCK_BYTES 4096u
 #define KIRA_NT_HBIN_HDR_BYTES   32u
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+/*
+ * Contract: reg_cpu_has_avx2
+ *   requires:   true.
+ *   ensures:    returns true iff target compiles with AVX2 or runtime CPUID/XGETBV
+ *               reports AVX2 support.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static bool reg_cpu_has_avx2(void) {
+#if defined(__AVX2__)
+    return true;
+#else
+    return __builtin_cpu_supports("avx2") != 0;
+#endif
+}
+
+/*
+ * Contract: reg_nt_hive_dot32_avx2
+ *   requires:   feat != NULL && weights != NULL; CPUID/XGETBV verified AVX2.
+ *   ensures:    returns 0-float INT8xINT8 saturated dot product matching
+ *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+__attribute__((target("avx2")))
+static int32_t reg_nt_hive_dot32_avx2(const uint8_t feat[32], const int8_t weights[32]) {
+    __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)feat);
+    __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)weights);
+    __m256i prod16 = _mm256_maddubs_epi16(vf, vw);
+    __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i sum32 = _mm256_madd_epi16(prod16, ones16);
+    int32_t lanes[8];
+    _mm256_storeu_si256((__m256i *)(void *)lanes, sum32);
+    int32_t total = 0;
+    for (size_t i = 0u; i < 8u; ++i) {
+        total += lanes[i];
+    }
+    return total;
+}
+#endif
+
+/*
+ * Contract: reg_nt_hive_dot32_scalar
+ *   requires:   feat != NULL && weights != NULL.
+ *   ensures:    portable ISO C11 0-float INT8xINT8 dot product matching
+ *               _mm256_maddubs_epi16 + _mm256_madd_epi16 semantics.
+ *   terminates: constant time (16 iterations).
+ *   effects:    none (pure).
+ */
+static int32_t reg_nt_hive_dot32_scalar(const uint8_t feat[32], const int8_t weights[32]) {
+    int32_t total = 0;
+    for (size_t i = 0u; i < 32u; i += 2u) {
+        int32_t p0 = (int32_t)feat[i] * (int32_t)weights[i];
+        int32_t p1 = (int32_t)feat[i + 1u] * (int32_t)weights[i + 1u];
+        int32_t pair = p0 + p1;
+        if (pair > 32767) {
+            pair = 32767;
+        } else if (pair < -32768) {
+            pair = -32768;
+        }
+        total += pair;
+    }
+    return total;
+}
+
+/*
+ * Contract: reg_nt_hive_score_i8
+ *   requires:   feat != NULL pointing to 32 readable uint8_t feature entries.
+ *   ensures:    returns deterministic 0-float INT8 anomaly score clamped to [0, 127]
+ *               via CPUID-guarded AVX2 dot product or ISO C11 scalar fallback.
+ *               Feature lanes: [0]=seq0, [1]=bad_major_ver, [2]=bad_root_or_bins,
+ *               [3]=xor_mismatch, [4]=unaligned_cells (clamped to 16).
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static int8_t reg_nt_hive_score_i8(const uint8_t feat[32]) {
+    static const int8_t k_weights[32] = {
+        8,  /* [0] seq1 == 0 */
+        16, /* [1] major_ver != 1 */
+        16, /* [2] bins_size == 0 || root_cell_off >= bins_size */
+        12, /* [3] base-block XOR checksum mismatch */
+        8,  /* [4] unaligned cell count (clamped to 16) */
+        0
+    };
+    int32_t raw;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (reg_cpu_has_avx2()) {
+        raw = reg_nt_hive_dot32_avx2(feat, k_weights);
+    } else {
+        raw = reg_nt_hive_dot32_scalar(feat, k_weights);
+    }
+#else
+    raw = reg_nt_hive_dot32_scalar(feat, k_weights);
+#endif
+    if (raw < 0) {
+        return 0;
+    }
+    if (raw > 127) {
+        return 127;
+    }
+    return (int8_t)raw;
+}
+
 /*
  * Contract: reg_validate_nt_hive
  *   requires:   buf may be NULL; out_anomaly_i8 may be NULL.
@@ -2974,15 +3081,16 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
         return KIRA_REG_ERR_OVERFLOW;
     }
 
-    int32_t score = 0;
+    uint8_t feat[32];
+    memset(feat, 0, sizeof(feat));
     if (seq1 == 0u) {
-        score += 8;
+        feat[0] = 1u;
     }
     if (major_ver != 1u) {
-        score += 16;
+        feat[1] = 1u;
     }
     if (bins_size == 0u || root_cell_off >= bins_size) {
-        score += 16;
+        feat[2] = 1u;
     }
 
     uint32_t xor_sum = 0u;
@@ -2995,7 +3103,7 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
         xor_sum = 1u;
     }
     if (reg_read_le32(buf + 0x1FCu) != xor_sum) {
-        score += 12;
+        feat[3] = 1u;
     }
 
     size_t rel_off = 0u;
@@ -3032,22 +3140,17 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
             if (abs_sz < 4u || (size_t)abs_sz > hbin_rem) {
                 return KIRA_REG_ERR_OVERFLOW;
             }
-            if ((abs_sz & 7u) != 0u) {
-                score += 8;
+            if ((abs_sz & 7u) != 0u && feat[4] < 16u) {
+                feat[4]++;
             }
             cell_off += (size_t)abs_sz;
         }
         rel_off += (size_t)hbin_size;
     }
 
-    if (score < 0) {
-        score = 0;
-    }
-    if (score > 127) {
-        score = 127;
-    }
+    int8_t score = reg_nt_hive_score_i8(feat);
     if (out_anomaly_i8) {
-        *out_anomaly_i8 = (int8_t)score;
+        *out_anomaly_i8 = score;
     }
     if (score >= 64) {
         return KIRA_REG_ERR_IO;
@@ -3221,7 +3324,8 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
         goto fail;
     }
 
-    int32_t score = 0;
+    uint8_t feat[32];
+    memset(feat, 0, sizeof(feat));
     if (log_buf != NULL) {
         if (log_len < (size_t)KIRA_NT_DIRT_OFFSET + 4u) {
             rc = KIRA_REG_ERR_SYNTAX;
@@ -3360,16 +3464,16 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
     uint32_t major_ver = reg_read_le32(staged + 0x14u);
     uint32_t root_cell_off = reg_read_le32(staged + 0x24u);
     if (rec.seq_post == 0u) {
-        score += 8;
+        feat[0] = 1u;
     }
     if (major_ver != 1u) {
-        score += 16;
+        feat[1] = 1u;
     }
     if (bins_size == 0u || root_cell_off >= bins_size) {
-        score += 16;
+        feat[2] = 1u;
     }
     if (reg_read_le32(staged + 0x1FCu) != reg_nt_header_xor_checksum(staged)) {
-        score += 12;
+        feat[3] = 1u;
     }
 
     /* Validate every hbin block and exact cell/freespace accounting */
@@ -3417,8 +3521,8 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
                 rc = KIRA_REG_ERR_OVERFLOW;
                 goto fail;
             }
-            if ((abs_sz & 7u) != 0u) {
-                score += 8;
+            if ((abs_sz & 7u) != 0u && feat[4] < 16u) {
+                feat[4]++;
             }
             if (is_alloc) {
                 hbin_alloc += (uint64_t)abs_sz;
@@ -3439,17 +3543,12 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
         rel_off += (size_t)hbin_size;
     }
 
-    if (score < 0) {
-        score = 0;
-    }
-    if (score > 127) {
-        score = 127;
-    }
+    int8_t score = reg_nt_hive_score_i8(feat);
     rec.hbin_count = hbin_count;
     rec.allocated_bytes = (total_alloc > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_alloc;
     rec.free_bytes = (total_free > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_free;
     rec.crc32c_post = kira_hive_crc32c(staged, hive_len);
-    rec.anomaly_i8 = (int8_t)score;
+    rec.anomaly_i8 = score;
 
     if (score >= 64) {
         rc = KIRA_REG_ERR_IO;

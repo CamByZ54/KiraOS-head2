@@ -264,7 +264,9 @@ kira_dxvk_status_t kira_dxvk_validate_cache_budget(uint64_t budget_bytes) {
 /*
  * Contract: kira_dxvk_build_launch_env
  *   requires:   out_buf != NULL, out_cap > 0, and cache_dir passes env/traversal checks.
- *   ensures:    writes NUL-terminated launch env block or clears out_buf[0] on error.
+ *   ensures:    writes NUL-terminated launch env block with MESA_SHADER_CACHE_MAX_SIZE
+ *               formatted from validated KIRA_DXVK_MAX_CACHE_BYTES (<= 2 GiB), or clears
+ *               out_buf[0] on error.
  *   terminates: bounded by KIRA_DXVK_ENV_STR_MAX.
  *   effects:    writes out_buf only.
  */
@@ -285,11 +287,19 @@ int kira_dxvk_build_launch_env(const char *cache_dir,
         return -1;
     }
 
+    const uint64_t cache_budget_bytes = KIRA_DXVK_MAX_CACHE_BYTES;
+    if (kira_dxvk_validate_cache_budget(cache_budget_bytes) != KIRA_DXVK_OK) {
+        return -1;
+    }
+    const uint64_t gib_divisor = 1024ULL * 1024ULL * 1024ULL;
+    const unsigned int cache_budget_gib = (unsigned int)(cache_budget_bytes / gib_divisor);
+
     int n = snprintf(out_buf, out_cap,
                      "DXVK_STATE_CACHE_PATH=%s\n"
-                     "MESA_SHADER_CACHE_MAX_SIZE=4G\n"
+                     "MESA_SHADER_CACHE_MAX_SIZE=%uG\n"
                      "%s%s",
                      cache_dir,
+                     cache_budget_gib,
                      (enable_dxr11 != 0) ? "VKD3D_CONFIG=dxr11\n" : "",
                      (enable_ntsync != 0) ? "PROTON_USE_NTSYNC=1\n" : "");
     if (n < 0 || (size_t)n >= out_cap) {
@@ -3640,6 +3650,16 @@ uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pres
     return active;
 }
 
+/*
+ * Contract: kira_dxvk_l5_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8x32 dot product clamping, 2 MiB THP command
+ *               ring allocation, handle == 0 rejection, valid pack/commit,
+ *               strictly monotonic seq_id, and deterministic SHA-1 proof digest
+ *               replay (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees a 2 MiB HugePage-backed test ring.
+ */
 static int kira_dxvk_l5_selftest(void);
 
 /*
