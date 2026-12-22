@@ -2459,19 +2459,30 @@ int kira_steam_compat_selftest(void) {
     }
 
     {
-        FILE *fp = fopen(proton_bin, "wb");
-        if (fp == NULL) {
-            goto cleanup;
+        const char stub[] = "#!/bin/sh\n";
+        const size_t stub_len = sizeof(stub) - 1U;
+        const char *targets[2] = { proton_bin, proton_evil };
+        for (size_t i = 0U; i < 2U; i++) {
+            int fd = open(targets[i], O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0) {
+                goto cleanup;
+            }
+            size_t off = 0U;
+            while (off < stub_len) {
+                ssize_t w = write(fd, stub + off, stub_len - off);
+                if (w <= 0) {
+                    if (w < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    (void)close(fd);
+                    goto cleanup;
+                }
+                off += (size_t)w;
+            }
+            if (close(fd) != 0) {
+                goto cleanup;
+            }
         }
-        (void)fwrite("#!/bin/sh\n", 1U, 10U, fp);
-        (void)fclose(fp);
-
-        fp = fopen(proton_evil, "wb");
-        if (fp == NULL) {
-            goto cleanup;
-        }
-        (void)fwrite("#!/bin/sh\n", 1U, 10U, fp);
-        (void)fclose(fp);
     }
 
     if (symlink(game_dir, sym_game_dir) != 0 ||
@@ -2774,6 +2785,14 @@ typedef struct {
     size_t key_len;
 } kira_steam_env_huge_slot_t;
 
+/*
+ * Contract: kira_steam_ascii_tolower_u8
+ *   requires:   true (all unsigned char values in [0, 255] are valid).
+ *   ensures:    returns (c + ('a' - 'A')) when c is in ['A', 'Z'],
+ *               otherwise returns c unchanged.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static unsigned char kira_steam_ascii_tolower_u8(unsigned char c) {
     if (c >= (unsigned char)'A' && c <= (unsigned char)'Z') {
         return (unsigned char)(c + ('a' - 'A'));

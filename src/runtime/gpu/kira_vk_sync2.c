@@ -3561,6 +3561,10 @@ static kira_vksync_status_t vksync_barrier_validate(
             return KIRA_VKSYNC_ERR_INVALID_ARG;
         }
     }
+    if (b->is_split_barrier &&
+        (b->is_queue_transfer || b->src_pass == KIRA_VKSYNC_INVALID_ID)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
     return KIRA_VKSYNC_OK;
 }
 
@@ -3759,7 +3763,7 @@ static kira_vksync_status_t vksync_wait_all_validate_contract(
     if (out_max_delta != NULL) {
         *out_max_delta = 0ULL;
     }
-    if (pool == NULL) {
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     if (count == 0u) {

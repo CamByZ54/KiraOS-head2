@@ -900,8 +900,15 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
         }
     }
 
-    /* Bounded battery power-supply presence probe (O_NOFOLLOW + S_ISREG) */
-    DIR *ps_dir = opendir("/sys/class/power_supply");
+    /* Bounded battery power-supply presence probe (O_DIRECTORY + O_NOFOLLOW + O_CLOEXEC) */
+    int ps_fd;
+    do {
+        ps_fd = open("/sys/class/power_supply", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    } while (ps_fd < 0 && errno == EINTR);
+    DIR *ps_dir = (ps_fd >= 0) ? fdopendir(ps_fd) : NULL;
+    if (ps_fd >= 0 && ps_dir == NULL) {
+        (void)close(ps_fd);
+    }
     if (ps_dir != NULL) {
         struct dirent *ent = NULL;
         unsigned int checked = 0u;
@@ -944,10 +951,11 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
 /*
  * Contract: kira_gm_probe_sched_ext
  *   requires:   out_enabled != NULL.
- *   ensures:    probes /sys/kernel/sched_ext/state with O_NOFOLLOW | O_CLOEXEC;
+ *   ensures:    probes /sys/kernel/sched_ext/state via kira_gm_read_sysfs_file
+ *               (O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK + S_ISREG);
  *               sets *out_enabled = true iff state begins with "enabled", else
  *               false. Never hard-fails on kernels without sched_ext.
- *   terminates: O(1) (single open/read/close <= 32 bytes).
+ *   terminates: O(1) (single open/fstat/read/close <= 32 bytes).
  *   effects:    mutates *out_enabled.
  */
 static int kira_gm_probe_sched_ext(bool *out_enabled) {
@@ -956,20 +964,11 @@ static int kira_gm_probe_sched_ext(bool *out_enabled) {
     }
     *out_enabled = false;
 
-    int fd = open("/sys/kernel/sched_ext/state", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) {
-        return KIRA_GM_OK;
-    }
-
     char buf[32];
-    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-    (void)close(fd);
-    if (n >= 7) {
-        buf[n] = '\0';
-        if (strncmp(buf, "enabled", 7u) == 0 &&
-            (buf[7] == '\0' || buf[7] == '\n' || buf[7] == '\r')) {
-            *out_enabled = true;
-        }
+    if (kira_gm_read_sysfs_file("/sys/kernel/sched_ext/state", buf, sizeof(buf)) &&
+        strncmp(buf, "enabled", 7u) == 0 &&
+        (buf[7] == '\0' || buf[7] == '\n' || buf[7] == '\r')) {
+        *out_enabled = true;
     }
     return KIRA_GM_OK;
 }

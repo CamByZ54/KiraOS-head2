@@ -434,10 +434,11 @@ static int validate_import_thunk_table(const uint8_t *buf, size_t len,
 
     const size_t max_thunks = 2048U;
     for (size_t i = 0U; i < max_thunks; i++) {
-        size_t entry_off = table_off + i * thunk_sz;
-        if (!range_ok(len, entry_off, thunk_sz)) {
+        size_t rel = i * thunk_sz;
+        if (!range_ok(len - table_off, rel, thunk_sz)) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
+        size_t entry_off = table_off + rel;
         uint64_t val = (thunk_sz == 8U)
                            ? rd_u64_le(buf, entry_off)
                            : (uint64_t)rd_u32_le(buf, entry_off);
@@ -1310,10 +1311,11 @@ static int validate_tls_directory(const uint8_t *buf, size_t len, const kira_pe_
         }
         bool terminated = false;
         for (size_t i = 0U; i < 64U; i++) {
-            size_t entry_off = cb_off + i * ptr_sz;
-            if (!range_ok(len, entry_off, ptr_sz)) {
+            size_t rel = i * ptr_sz;
+            if (!range_ok(len - cb_off, rel, ptr_sz)) {
                 return KIRA_PE_ERR_OPT_HEADER;
             }
+            size_t entry_off = cb_off + rel;
             uint64_t fn_va = (ptr_sz == 8U)
                                  ? rd_u64_le(buf, entry_off)
                                  : (uint64_t)rd_u32_le(buf, entry_off);

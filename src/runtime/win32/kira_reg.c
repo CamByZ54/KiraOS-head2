@@ -213,20 +213,31 @@ static void reg_buf_free(reg_buf_t *b) {
  *   effects:    reallocs b->data; mutates *b.
  */
 static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
+    if (!b) {
+        return KIRA_REG_ERR_ARGS;
+    }
     if (b->len >= SIZE_MAX || extra > SIZE_MAX - 1U - b->len) {
         return KIRA_REG_ERR_OVERFLOW;
     }
     size_t needed = b->len + extra + 1U;
-    if (needed <= b->cap) {
+    if (needed <= b->cap && b->data != NULL) {
         return KIRA_REG_OK;
     }
-    size_t new_cap = b->cap ? b->cap : 64;
+    size_t new_cap = (b->cap > 0U) ? b->cap : 64U;
     while (new_cap < needed) {
-        if (new_cap > SIZE_MAX / 2) {
+        if (new_cap > SIZE_MAX / 2U) {
             new_cap = needed;
             break;
         }
-        new_cap *= 2;
+        size_t doubled = new_cap * 2U;
+        if (doubled <= new_cap) {
+            new_cap = needed;
+            break;
+        }
+        new_cap = doubled;
+    }
+    if (new_cap < needed || new_cap == 0U) {
+        return KIRA_REG_ERR_OVERFLOW;
     }
     char *next = (char *)realloc(b->data, new_cap);
     if (!next) {
@@ -625,12 +636,21 @@ static kira_reg_section_t *reg_get_or_create_section_indexed(kira_reg_t *reg,
     }
 
     if (reg->section_count == reg->section_cap) {
-        if (reg->section_cap > (SIZE_MAX / sizeof(kira_reg_section_t)) / 2U) {
+        size_t max_elems = SIZE_MAX / sizeof(kira_reg_section_t);
+        if (reg->section_cap == 0U) {
+            if (max_elems < 8U) {
+                return NULL;
+            }
+        } else if (reg->section_cap > max_elems / 2U) {
             return NULL;
         }
-        size_t new_cap = reg->section_cap ? reg->section_cap * 2U : 8U;
+        size_t new_cap = reg->section_cap ? (reg->section_cap * 2U) : 8U;
+        if (new_cap <= reg->section_cap || new_cap > max_elems) {
+            return NULL;
+        }
+        size_t new_bytes = new_cap * sizeof(kira_reg_section_t);
         kira_reg_section_t *next = (kira_reg_section_t *)realloc(
-            reg->sections, new_cap * sizeof(kira_reg_section_t));
+            reg->sections, new_bytes);
         if (!next) {
             return NULL;
         }
@@ -704,12 +724,21 @@ static kira_reg_value_t *reg_get_or_create_value(kira_reg_section_t *sec, const 
     }
 
     if (sec->value_count == sec->value_cap) {
-        if (sec->value_cap > (SIZE_MAX / sizeof(kira_reg_value_t)) / 2U) {
+        size_t max_elems = SIZE_MAX / sizeof(kira_reg_value_t);
+        if (sec->value_cap == 0U) {
+            if (max_elems < 8U) {
+                return NULL;
+            }
+        } else if (sec->value_cap > max_elems / 2U) {
             return NULL;
         }
-        size_t new_cap = sec->value_cap ? sec->value_cap * 2U : 8U;
+        size_t new_cap = sec->value_cap ? (sec->value_cap * 2U) : 8U;
+        if (new_cap <= sec->value_cap || new_cap > max_elems) {
+            return NULL;
+        }
+        size_t new_bytes = new_cap * sizeof(kira_reg_value_t);
         kira_reg_value_t *next = (kira_reg_value_t *)realloc(
-            sec->values, new_cap * sizeof(kira_reg_value_t));
+            sec->values, new_bytes);
         if (!next) {
             return NULL;
         }
@@ -4028,12 +4057,17 @@ static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
     }
 
     if (hive->bin_count == hive->bin_cap) {
+        size_t max_elems = SIZE_MAX / sizeof(kira_hive_bin_t);
         if (hive->bin_cap > UINT32_MAX / 2u) {
             return KIRA_REG_ERR_OVERFLOW;
         }
         uint32_t next_cap = hive->bin_cap ? (hive->bin_cap * 2u) : 16u;
+        if (next_cap <= hive->bin_cap || (size_t)next_cap > max_elems) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        size_t next_bytes = (size_t)next_cap * sizeof(kira_hive_bin_t);
         kira_hive_bin_t *next_bins = (kira_hive_bin_t *)realloc(
-            hive->bins, (size_t)next_cap * sizeof(kira_hive_bin_t));
+            hive->bins, next_bytes);
         if (!next_bins) {
             return KIRA_REG_ERR_NOMEM;
         }

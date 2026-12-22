@@ -18,6 +18,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 /* ========================================================================== */
 /* Internal Little-Endian & Bit Helpers                                       */
@@ -3758,9 +3761,41 @@ int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
         return (int8_t)0;
     }
     int32_t acc = 0;
+#if defined(__AVX2__)
+    /*
+     * Exact signed i8x32 dot product via _mm256_maddubs_epi16:
+     * Shift a_i into uint8_t u_i = a_i + 128 = a_i ^ 0x80 so that
+     *   sum(a_i * b_i) = sum(u_i * b_i) - 128 * sum(b_i).
+     * Even/odd masking guarantees each 16-bit lane holds a single product
+     * in [-32640, 32385] (never saturates, exact even for (-128)*(-128)).
+     */
+    const __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)a);
+    const __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)b);
+    const __m256i vu = _mm256_xor_si256(va, _mm256_set1_epi8((char)(-128)));
+    const __m256i u_even = _mm256_and_si256(vu, _mm256_set1_epi16((short)0x00FF));
+    const __m256i u_odd = _mm256_and_si256(vu, _mm256_set1_epi16((short)(-256)));
+    const __m256i p_even = _mm256_maddubs_epi16(u_even, vb);
+    const __m256i p_odd = _mm256_maddubs_epi16(u_odd, vb);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i sum_u32_vec = _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(p_even)),
+                         _mm256_cvtepi16_epi32(_mm256_extracti128_si256(p_even, 1))),
+        _mm256_add_epi32(_mm256_cvtepi16_epi32(_mm256_castsi256_si128(p_odd)),
+                         _mm256_cvtepi16_epi32(_mm256_extracti128_si256(p_odd, 1))));
+    const __m256i sum_b16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), vb);
+    const __m256i sum_b32_vec = _mm256_madd_epi16(sum_b16, ones16);
+    const __m256i diff_vec = _mm256_sub_epi32(
+        sum_u32_vec, _mm256_mullo_epi32(sum_b32_vec, _mm256_set1_epi32(128)));
+    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(diff_vec),
+                                 _mm256_extracti128_si256(diff_vec, 1));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+    acc = _mm_cvtsi128_si32(s128);
+#else
     for (size_t i = 0U; i < 32U; ++i) {
         acc += (int32_t)a[i] * (int32_t)b[i];
     }
+#endif
     if (acc < 0) {
         return (int8_t)0;
     }

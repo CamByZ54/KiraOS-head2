@@ -318,18 +318,33 @@ static uint32_t kira_vkmem_ratio_scaled(uint64_t num, uint64_t den, uint32_t sca
     return (q > s) ? scale : (uint32_t)q;
 }
 
-/* ---- Checked Host Allocation Helper ---- */
+/* ---- Checked HugePage-Aware Host Allocation Helpers ---- */
+
+#define KIRA_VKMEM_HUGE_HDR_MAGIC UINT64_C(0x4B564D4848445231) /* "KVMHHDR1" */
+
+typedef struct {
+    kira_huge_buf_t buf;
+    size_t          user_bytes;
+    uint64_t        magic;
+} kira_vkmem_huge_hdr_t;
+
+#define KIRA_VKMEM_HUGE_HDR_STRIDE \
+    (((sizeof(kira_vkmem_huge_hdr_t) + (_Alignof(max_align_t) - 1u)) / \
+      _Alignof(max_align_t)) * _Alignof(max_align_t))
 
 /*
  * Contract: kira_vkmem_checked_calloc
  *   requires:   none (out_bytes may be NULL).
  *   ensures:    returns NULL (and sets *out_bytes = 0 if out_bytes != NULL) when
- *               count == 0, elem_size == 0, count * elem_size overflows size_t,
- *               or host calloc fails; otherwise returns a zero-initialized buffer
- *               owned by the caller (released with free()) and stores the exact
- *               byte count in *out_bytes when non-NULL.
- *   terminates: O(1) overflow check plus host calloc.
- *   effects:    may allocate from host heap; writes *out_bytes when non-NULL.
+ *               count == 0, elem_size == 0, count * elem_size + header overflows
+ *               size_t, or kira_huge_alloc fails; otherwise returns a zeroed,
+ *               max_align_t-aligned buffer owned by the caller (released with
+ *               kira_vkmem_checked_free()) and stores the exact user byte count
+ *               in *out_bytes when non-NULL.
+ *   terminates: O(1) overflow check plus kira_huge_alloc.
+ *   effects:    may allocate via kira_huge_alloc (2 MiB MADV_HUGEPAGE mmap when
+ *               total allocation >= 2 MiB, heap fallback otherwise); writes
+ *               *out_bytes when non-NULL.
  */
 static void *kira_vkmem_checked_calloc(
     size_t count,
@@ -342,14 +357,49 @@ static void *kira_vkmem_checked_calloc(
         return NULL;
     }
     size_t total_bytes = count * elem_size;
-    void *ptr = calloc(count, elem_size);
-    if (ptr == NULL) {
+    size_t hdr_stride = KIRA_VKMEM_HUGE_HDR_STRIDE;
+    if (total_bytes > (SIZE_MAX - hdr_stride)) {
         return NULL;
     }
+    size_t alloc_bytes = hdr_stride + total_bytes;
+    kira_huge_buf_t buf = {0};
+    if (!kira_huge_alloc(alloc_bytes, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, alloc_bytes)) {
+        kira_huge_free(&buf);
+        return NULL;
+    }
+    uint8_t *base = (uint8_t *)buf.ptr;
+    kira_vkmem_huge_hdr_t *hdr = (kira_vkmem_huge_hdr_t *)base;
+    hdr->buf = buf;
+    hdr->user_bytes = total_bytes;
+    hdr->magic = KIRA_VKMEM_HUGE_HDR_MAGIC;
     if (out_bytes != NULL) {
         *out_bytes = total_bytes;
     }
-    return ptr;
+    return (void *)(base + hdr_stride);
+}
+
+/*
+ * Contract: kira_vkmem_checked_free
+ *   requires:   ptr is NULL or was returned by kira_vkmem_checked_calloc().
+ *   ensures:    safely ignores NULL or invalid magic; otherwise clears magic
+ *               and releases the backing buffer via kira_huge_free().
+ *   terminates: O(1).
+ *   effects:    unmaps or frees the underlying kira_huge_buf_t allocation.
+ */
+static void kira_vkmem_checked_free(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+    size_t hdr_stride = KIRA_VKMEM_HUGE_HDR_STRIDE;
+    uint8_t *base = (uint8_t *)ptr - hdr_stride;
+    kira_vkmem_huge_hdr_t *hdr = (kira_vkmem_huge_hdr_t *)base;
+    if (hdr->magic != KIRA_VKMEM_HUGE_HDR_MAGIC) {
+        return;
+    }
+    kira_huge_buf_t buf = hdr->buf;
+    hdr->magic = 0u;
+    kira_huge_free(&buf);
 }
 
 /* ---- Chained Multi-2 MiB Metadata Arenas ---- */
@@ -358,10 +408,11 @@ static void *kira_vkmem_checked_calloc(
  * Contract: kira_vkmem_arena_create
  *   requires:   none.
  *   ensures:    on non-NULL return, arena is a zeroed control struct released
- *               with free(), arena->buf satisfies kira_huge_truss_buf_valid for
- *               KIRA_HUGEPAGE_SIZE (2 MiB), and arena->capacity > 0.
+ *               with kira_vkmem_checked_free(), arena->buf satisfies
+ *               kira_huge_truss_buf_valid for KIRA_HUGEPAGE_SIZE (2 MiB), and
+ *               arena->capacity > 0.
  *   terminates: O(1).
- *   effects:    allocates arena control struct (checked calloc) and 2 MiB
+ *   effects:    allocates arena control struct (kira_huge_alloc) and 2 MiB
  *               HugePage-advised backing buffer via kira_huge_alloc_tier.
  */
 static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
@@ -373,7 +424,7 @@ static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
         !kira_huge_truss_buf_valid(&arena->buf, KIRA_HUGEPAGE_SIZE)) {
         kira_huge_free(&arena->buf);
-        free(arena);
+        kira_vkmem_checked_free(arena);
         return NULL;
     }
     size_t backing_bytes =
@@ -381,7 +432,7 @@ static kira_vkmem_arena_t *kira_vkmem_arena_create(void) {
     arena->capacity = backing_bytes / sizeof(kira_vkmem_block_t);
     if (arena->capacity == 0u) {
         kira_huge_free(&arena->buf);
-        free(arena);
+        kira_vkmem_checked_free(arena);
         return NULL;
     }
     arena->used = 0u;
@@ -403,7 +454,7 @@ static void kira_vkmem_arena_destroy_all(kira_vkmem_pool_t *pool) {
     while (curr != NULL) {
         kira_vkmem_arena_t *next = curr->next;
         kira_huge_free(&curr->buf);
-        free(curr);
+        kira_vkmem_checked_free(curr);
         curr = next;
     }
     pool->arenas = NULL;
@@ -416,10 +467,10 @@ static void kira_vkmem_arena_destroy_all(kira_vkmem_pool_t *pool) {
  *   requires:   none (pool may be NULL for standalone fallback).
  *   ensures:    returns zero-initialized block node with KIRA_VKMEM_BLOCK_MAGIC_LIVE
  *               from node_free_list, active 2 MiB arena, newly chained 2 MiB arena,
- *               or calloc fallback; returns NULL on host OOM.
+ *               or checked kira_huge_alloc fallback; returns NULL on host OOM.
  *   terminates: O(1).
  *   effects:    may pop pool->node_free_list, bump arena->used, chain a new
- *               2 MiB arena, or allocate from host heap.
+ *               2 MiB arena, or allocate via kira_vkmem_checked_calloc.
  */
 static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
     if (pool != NULL) {
@@ -457,7 +508,7 @@ static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
             }
             if (next_arena != NULL) {
                 kira_huge_free(&next_arena->buf);
-                free(next_arena);
+                kira_vkmem_checked_free(next_arena);
             }
         }
     }
@@ -476,9 +527,9 @@ static kira_vkmem_block_t *kira_vkmem_block_alloc(kira_vkmem_pool_t *pool) {
  *   requires:   none (node may be NULL).
  *   ensures:    guards against double-free via magic tag, scrubs node metadata,
  *               pushes arena-backed nodes onto pool->node_free_list, and frees
- *               heap-backed nodes via free().
+ *               heap-backed nodes via kira_vkmem_checked_free().
  *   terminates: O(1) immediate return.
- *   effects:    updates pool->node_free_list or frees host heap memory.
+ *   effects:    updates pool->node_free_list or releases backing buffer.
  */
 static void kira_vkmem_block_free(kira_vkmem_pool_t *pool, kira_vkmem_block_t *node) {
     if (node == NULL || node->magic == KIRA_VKMEM_BLOCK_MAGIC_FREED) {
@@ -493,7 +544,7 @@ static void kira_vkmem_block_free(kira_vkmem_pool_t *pool, kira_vkmem_block_t *n
         pool->node_free_list = node;
         return;
     }
-    free(node);
+    kira_vkmem_checked_free(node);
 }
 
 /* ---- 32 Power-of-Two Free Buckets + Bitmap + <= 64 KiB Buddy Cache ---- */
@@ -629,29 +680,26 @@ static inline size_t kira_vkmem_hash_slot(uint64_t alloc_id, size_t cap) {
  * Contract: kira_vkmem_hash_grow
  *   requires:   pool != NULL, pool->hash_buckets != NULL, pool->hash_cap > 0.
  *   ensures:    on allocation success, doubles hash_cap without size_t overflow
- *               or zero-byte allocation, issues kira_huge_advise_region when
- *               new_bytes >= KIRA_HUGEPAGE_SIZE, preserves free() teardown for
- *               pool->hash_buckets, and rehashes all active entries; on OOM or
- *               overflow, preserves existing hash table unchanged.
+ *               or zero-byte allocation, backs >= 2 MiB tables with 2 MiB
+ *               MADV_HUGEPAGE mmap via kira_huge_alloc, preserves paired
+ *               kira_vkmem_checked_free() teardown for pool->hash_buckets, and
+ *               rehashes all active entries; on OOM or overflow, preserves
+ *               existing hash table unchanged.
  *   terminates: bounded by pool->hash_cap + pool->alloc_count.
- *   effects:    may allocate new bucket array (checked calloc), advise hugepages
- *               for >= 2 MiB tables, free old heap bucket array, and update
- *               pool->hash_buckets/pool->hash_cap.
+ *   effects:    may allocate new bucket array via kira_vkmem_checked_calloc,
+ *               release old bucket array via kira_vkmem_checked_free, and
+ *               update pool->hash_buckets/pool->hash_cap.
  */
 static void kira_vkmem_hash_grow(kira_vkmem_pool_t *pool) {
     if (pool->hash_cap == 0u || pool->hash_cap > (SIZE_MAX / 2u)) {
         return;
     }
     size_t new_cap = pool->hash_cap * 2u;
-    size_t new_bytes = 0u;
     kira_vkmem_block_t **new_table =
         (kira_vkmem_block_t **)kira_vkmem_checked_calloc(
-            new_cap, sizeof(kira_vkmem_block_t *), &new_bytes);
+            new_cap, sizeof(kira_vkmem_block_t *), NULL);
     if (new_table == NULL) {
         return; /* Non-fatal: keep existing table with higher load factor */
-    }
-    if (new_bytes >= KIRA_HUGEPAGE_SIZE) {
-        (void)kira_huge_advise_region(new_table, new_bytes);
     }
     for (size_t i = 0u; i < pool->hash_cap; ++i) {
         kira_vkmem_block_t *curr = pool->hash_buckets[i];
@@ -664,7 +712,7 @@ static void kira_vkmem_hash_grow(kira_vkmem_pool_t *pool) {
         }
     }
     if (pool->hash_buckets != pool->hash_inline) {
-        free(pool->hash_buckets);
+        kira_vkmem_checked_free(pool->hash_buckets);
     }
     pool->hash_buckets = new_table;
     pool->hash_cap = new_cap;
@@ -842,14 +890,14 @@ static void kira_vkmem_free_all_blocks(kira_vkmem_pool_t *pool) {
     while (curr != NULL) {
         kira_vkmem_block_t *next = curr->next;
         if (!curr->from_arena) {
-            free(curr);
+            kira_vkmem_checked_free(curr);
         }
         curr = next;
     }
     pool->head = NULL;
     pool->tail = NULL;
     if (pool->hash_buckets != NULL && pool->hash_buckets != pool->hash_inline) {
-        free(pool->hash_buckets);
+        kira_vkmem_checked_free(pool->hash_buckets);
     }
     pool->hash_buckets = NULL;
     pool->hash_cap = 0u;
@@ -947,7 +995,7 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
         while (curr != NULL) {
             kira_vkmem_block_t *next = curr->next;
             if (!curr->from_arena) {
-                free(curr);
+                kira_vkmem_checked_free(curr);
             }
             curr = next;
         }
@@ -956,7 +1004,7 @@ kira_vkmem_status_t kira_vkmem_pool_reset(kira_vkmem_pool_t *pool) {
         while (extra != NULL) {
             kira_vkmem_arena_t *next_extra = extra->next;
             kira_huge_free(&extra->buf);
-            free(extra);
+            kira_vkmem_checked_free(extra);
             extra = next_extra;
         }
         pool->arenas->next = NULL;
@@ -1845,11 +1893,11 @@ static void kira_vkmem_res_reclaim_slot(
  *   requires:   tbl != NULL, pool != NULL, pool->initialized == true,
  *               capacity > 0.
  *   ensures:    on KIRA_VKMEM_OK, *tbl has a checked heap control struct
- *               released with free() and is backed by a >= 2 MiB MADV_HUGEPAGE
- *               arena (no 4 MiB cap) with `capacity` slots linked into an
- *               O(1) free list; on error, *tbl is zeroed.
+ *               released with kira_vkmem_checked_free() and is backed by a
+ *               >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) with `capacity`
+ *               slots linked into an O(1) free list; on error, *tbl is zeroed.
  *   terminates: O(capacity).
- *   effects:    allocates arena control struct (checked calloc) and >= 2 MiB
+ *   effects:    allocates arena control struct (kira_huge_alloc) and >= 2 MiB
  *               HugePage arena via kira_huge_alloc_tier; initializes *tbl.
  */
 kira_vkmem_status_t kira_vkmem_res_table_init(
@@ -1879,7 +1927,7 @@ kira_vkmem_status_t kira_vkmem_res_table_init(
     if (!kira_huge_alloc_tier(arena_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
         !kira_huge_truss_buf_valid(&arena->buf, arena_bytes)) {
         kira_huge_free(&arena->buf);
-        free(arena);
+        kira_vkmem_checked_free(arena);
         return KIRA_VKMEM_ERR_HOST_OOM;
     }
 
@@ -1913,7 +1961,7 @@ void kira_vkmem_res_table_destroy(kira_vkmem_res_table_t *tbl) {
     }
     if (tbl->arena != NULL) {
         kira_huge_free(&tbl->arena->buf);
-        free(tbl->arena);
+        kira_vkmem_checked_free(tbl->arena);
     }
     memset(tbl, 0, sizeof(*tbl));
 }
@@ -2293,11 +2341,11 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         (uint64_t *)kira_vkmem_checked_calloc(4u, sizeof(uint64_t), &checked_bytes);
     if (checked_buf == NULL || checked_bytes != 4u * sizeof(uint64_t) ||
         checked_buf[0] != 0u || checked_buf[3] != 0u) {
-        free(checked_buf);
+        kira_vkmem_checked_free(checked_buf);
         kira_vkmem_pool_destroy(&pool);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
-    free(checked_buf);
+    kira_vkmem_checked_free(checked_buf);
     kira_vkmem_res_table_t zero_cap_tbl = {0};
     if (kira_vkmem_res_table_init(&zero_cap_tbl, &pool, 0u) != KIRA_VKMEM_ERR_INVALID_ARG ||
         zero_cap_tbl.initialized || zero_cap_tbl.arena != NULL) {

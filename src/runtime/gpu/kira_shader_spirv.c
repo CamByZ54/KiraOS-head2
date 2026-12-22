@@ -394,11 +394,20 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
     }
 
     size_t out_len = 0u;
+    uint8_t utf8_need = 0u;
+    uint8_t utf8_min = 0x80u;
+    uint8_t utf8_max = 0xBFu;
     for (size_t wi = start_idx; wi < inst_end; ++wi) {
         uint32_t w = kira_spv_fetch_word(r, wi);
         for (unsigned byte_i = 0u; byte_i < 4u; ++byte_i) {
             uint8_t ch = (uint8_t)((w >> (byte_i * 8u)) & 0xFFu);
             if (ch == 0u) {
+                if (utf8_need != 0u) {
+                    if (dst && dst_cap > 0u) {
+                        dst[0] = '\0';
+                    }
+                    return KIRA_SPV_ERR_MALFORMED_STRING;
+                }
                 for (unsigned tail = byte_i + 1u; tail < 4u; ++tail) {
                     if (((w >> (tail * 8u)) & 0xFFu) != 0u) {
                         if (dst && dst_cap > 0u) {
@@ -414,6 +423,38 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
                     *out_next_idx = wi + 1u;
                 }
                 return KIRA_SPV_OK;
+            }
+            if (utf8_need == 0u) {
+                if (ch < 0x80u) {
+                    /* Valid single-byte ASCII */
+                } else if (ch >= 0xC2u && ch <= 0xDFu) {
+                    utf8_need = 1u;
+                    utf8_min = 0x80u;
+                    utf8_max = 0xBFu;
+                } else if (ch >= 0xE0u && ch <= 0xEFu) {
+                    utf8_need = 2u;
+                    utf8_min = (ch == 0xE0u) ? 0xA0u : 0x80u;
+                    utf8_max = (ch == 0xEDu) ? 0x9Fu : 0xBFu;
+                } else if (ch >= 0xF0u && ch <= 0xF4u) {
+                    utf8_need = 3u;
+                    utf8_min = (ch == 0xF0u) ? 0x90u : 0x80u;
+                    utf8_max = (ch == 0xF4u) ? 0x8Fu : 0xBFu;
+                } else {
+                    if (dst && dst_cap > 0u) {
+                        dst[0] = '\0';
+                    }
+                    return KIRA_SPV_ERR_MALFORMED_STRING;
+                }
+            } else {
+                if (ch < utf8_min || ch > utf8_max) {
+                    if (dst && dst_cap > 0u) {
+                        dst[0] = '\0';
+                    }
+                    return KIRA_SPV_ERR_MALFORMED_STRING;
+                }
+                utf8_need--;
+                utf8_min = 0x80u;
+                utf8_max = 0xBFu;
             }
             if (dst) {
                 if (out_len >= dst_cap - 1u) {
@@ -487,7 +528,7 @@ static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t 
 
 /*
  * Contract: kira_spv_process_inst
- *   requires:   r != NULL && cfg != NULL && out != NULL; wc >= 1 and wc <= stream_words - pos.
+ *   requires:   r != NULL && cfg != NULL && out != NULL; wc >= 1 and wc <= word_count - pos.
  *   ensures:    rejects wc == 0 (KIRA_SPV_ERR_BAD_WORD_COUNT), pos + wc overflow or
  *               instruction_count overflow (KIRA_SPV_ERR_OVERFLOW); validates IDs strictly
  *               in [1, out->header.bound), records capabilities/entry points/decorations,
@@ -500,6 +541,7 @@ static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t 
  */
 static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                                                size_t pos,
+                                               size_t word_count,
                                                size_t word_offset,
                                                uint16_t wc,
                                                uint16_t op,
@@ -515,6 +557,9 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
     }
     if ((size_t)wc > (SIZE_MAX - pos)) {
         return KIRA_SPV_ERR_OVERFLOW;
+    }
+    if (pos >= word_count || (size_t)wc > (word_count - pos)) {
+        return KIRA_SPV_ERR_TRUNCATED;
     }
     if (out->instruction_count == SIZE_MAX) {
         return KIRA_SPV_ERR_OVERFLOW;
@@ -1090,7 +1135,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (pst != KIRA_SPV_OK) {
                 return pst;
             }
-            if (wc < 3u || !cfg->in_function || !cfg->in_block) {
+            if (wc < 3u || (((wc - 3u) & 1u) != 0u) || !cfg->in_function || !cfg->in_block) {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
             uint32_t sel_id = kira_spv_fetch_word(r, pos + 1u);
@@ -1103,6 +1148,17 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 cfg->target_ids, &cfg->target_id_count, KIRA_SPV_MAX_BRANCH_TARGETS, def_id);
             if (tst != KIRA_SPV_OK) {
                 return tst;
+            }
+            for (size_t idx = pos + 3u; idx < inst_end; idx += 2u) {
+                uint32_t case_id = kira_spv_fetch_word(r, idx + 1u);
+                if (!kira_spv_id_valid(case_id, bound)) {
+                    return KIRA_SPV_ERR_BAD_ID;
+                }
+                tst = kira_spv_u32_record_target(
+                    cfg->target_ids, &cfg->target_id_count, KIRA_SPV_MAX_BRANCH_TARGETS, case_id);
+                if (tst != KIRA_SPV_OK) {
+                    return tst;
+                }
             }
             cfg->in_block = false;
             visit.arg0 = sel_id;
@@ -1143,7 +1199,13 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
         }
 
         default:
-            /* Other valid SPIR-V instructions are skipped safely by wc */
+            /* Explicit bounds and forward-progress guard for other opcodes */
+            if (wc < 1u) {
+                return KIRA_SPV_ERR_BAD_WORD_COUNT;
+            }
+            if (pos >= word_count || (size_t)wc > (word_count - pos) || inst_end <= pos) {
+                return KIRA_SPV_ERR_TRUNCATED;
+            }
             break;
     }
 
@@ -1269,7 +1331,7 @@ static kira_spv_status_t kira_spv_parse_stream_impl(const kira_spv_reader_t *r,
         }
 
         kira_spv_status_t ist = kira_spv_process_inst(
-            r, pos, pos, (uint16_t)wc, (uint16_t)op, &cfg, visitor, user_data, out);
+            r, pos, word_count, pos, (uint16_t)wc, (uint16_t)op, &cfg, visitor, user_data, out);
         if (ist != KIRA_SPV_OK) {
             return ist;
         }
@@ -2040,7 +2102,7 @@ kira_spv_status_t kira_spv_parse_fd(int fd,
             .is_be = is_be
         };
         st = kira_spv_process_inst(
-            &inst_reader, 0u, total_words, (uint16_t)wc, (uint16_t)op,
+            &inst_reader, 0u, (size_t)wc, total_words, (uint16_t)wc, (uint16_t)op,
             &cfg, visitor, user_data, out);
         if (st != KIRA_SPV_OK) {
             break;
