@@ -233,6 +233,8 @@ int kira_trie_lookup_symbol(const uint8_t *trie, size_t trie_len,
     size_t sym_len = strlen(symbol);
     size_t sym_pos = 0u;
     size_t node_off = 0u;
+    _Static_assert(sizeof(size_t) * KIRA_TRIE_MAX_VISITED_NODES < 65536u,
+                   "trie visited stack frame must stay under 64 KiB");
     size_t visited[KIRA_TRIE_MAX_VISITED_NODES];
     uint32_t visited_count = 0u;
 

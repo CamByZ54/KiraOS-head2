@@ -1137,6 +1137,10 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     int got_fd = -1;
     size_t total_fds = 0U;
     int bad_cmsg = 0;
+    if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
+        bad_cmsg = 1;
+        msg.msg_controllen = sizeof(cmsg_u.buf);
+    }
     const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;
@@ -1394,6 +1398,10 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     size_t total_fds = 0;
     int bad_cmsg = 0;
 
+    if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
+        bad_cmsg = 1;
+        msg.msg_controllen = sizeof(cmsg_u.buf);
+    }
     const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
          cmsg != NULL;

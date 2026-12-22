@@ -776,7 +776,7 @@ static int resolve_canonical_path(const char *input_path,
         out == NULL || out_size < 2U) {
         return -1;
     }
-    if (hops > KIRA_NS_MAX_SYMLINK_HOPS) {
+    if (hops < 0 || hops > KIRA_NS_MAX_SYMLINK_HOPS) {
         return -1;
     }
     if (has_control_chars(input_path)) {
@@ -1455,7 +1455,8 @@ static int path_depth(const char *path) {
  *   effects:    unlinks files/subdirs inside jail->jail_dir and mutates jail->initialized.
  */
 int kira_ns_jail_destroy(kira_ns_jail_t *jail) {
-    if (jail == NULL || jail->jail_dir[0] != '/') {
+    if (jail == NULL || jail->jail_dir[0] != '/' ||
+        has_control_chars(jail->jail_dir) || has_dotdot_segment(jail->jail_dir)) {
         return -1;
     }
     /* Refuse dangerous shallow targets like "/" or "/tmp" */
@@ -2236,7 +2237,7 @@ int kira_ns_mountark_w30_selftest(void) {
         return -1;
     }
 
-    int dirfd = open("/tmp", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int dirfd = open("/tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dirfd >= 0) {
         int rc1 = kira_ns_mountark_attach(dirfd, "selftest_slot",
                                           KIRA_MOUNTARK_FLAG_NOSUID |
@@ -2783,6 +2784,12 @@ int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
     if (cfg->new_root != NULL) {
         if (cfg->new_root[0] != '/' || strcmp(cfg->new_root, "/") == 0 ||
             has_control_chars(cfg->new_root) || has_dotdot_segment(cfg->new_root)) {
+            return -EINVAL;
+        }
+        char pre_canon_root[KIRA_NS_PATH_MAX];
+        if (resolve_canonical_path(cfg->new_root, pre_canon_root,
+                                   sizeof(pre_canon_root), 0) != 0 ||
+            strcmp(pre_canon_root, "/") == 0) {
             return -EINVAL;
         }
         const char *put_old = (cfg->put_old_rel != NULL) ? cfg->put_old_rel : "old_root";
@@ -3548,7 +3555,7 @@ int kira_ns_hardening_selftest(void) {
         if (fn < 0 || (size_t)fn >= sizeof(fpath)) {
             return -1;
         }
-        int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        int fd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) {
             return -1;
         }
@@ -3564,7 +3571,7 @@ int kira_ns_hardening_selftest(void) {
     /* Verify setgroups contains "deny\n" */
     char sg_path[256];
     snprintf(sg_path, sizeof(sg_path), "%s/setgroups", tmp_dir);
-    int sfd = open(sg_path, O_RDONLY | O_CLOEXEC);
+    int sfd = open(sg_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd < 0) {
         return -1;
     }
@@ -3592,7 +3599,7 @@ int kira_ns_hardening_selftest(void) {
     if (unlink(gid_path) != 0) {
         return -1;
     }
-    int gfd = open(gid_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int gfd = open(gid_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (gfd < 0) {
         return -1;
     }

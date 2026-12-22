@@ -81,6 +81,9 @@ static int parse_hex4(json_parser_t *p, uint32_t *out) {
 
 static int append_byte(char *dst, size_t cap, size_t *len, char c) {
     if (dst == NULL) {
+        if (*len == SIZE_MAX) {
+            return KIRA_PWA_ERR_OVERFLOW;
+        }
         (*len)++;
         return KIRA_PWA_OK;
     }

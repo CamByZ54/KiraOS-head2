@@ -2339,7 +2339,7 @@ static bool m4_ct_memeq(const uint8_t *a, const uint8_t *b, size_t len) {
  */
 static bool m4_cache_dir_valid(const char *cache_dir) {
     size_t len;
-    if (cache_dir == NULL || cache_dir[0] == '\0') {
+    if (cache_dir == NULL || cache_dir[0] == '\0' || cache_dir[0] == '-') {
         return false;
     }
     len = strlen(cache_dir);
@@ -2351,7 +2351,7 @@ static bool m4_cache_dir_valid(const char *cache_dir) {
     }
     for (size_t i = 0U; i < len; i++) {
         unsigned char c = (unsigned char)cache_dir[i];
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == '\\') {
             return false;
         }
     }

@@ -67,23 +67,41 @@ _Static_assert(sizeof(kira_art16_lsm_event_t) + sizeof(kira_art16_lsm_verdict_t)
 /*
  * Contract: art16_open_nofollow_ro
  *   requires:   path != NULL and non-empty NUL-terminated filesystem path.
- *   ensures:    opens path read-only with O_NOFOLLOW (rejecting symlinks) and
- *               O_CLOEXEC when available, verifies regular file via fstat,
- *               or returns -1 on any validation/security failure.
- *   terminates: O(1) syscall bound.
+ *   ensures:    rejects "..", '\\', and ASCII control chars; opens path
+ *               read-only with O_NOFOLLOW (failing closed if unavailable),
+ *               O_CLOEXEC, and O_NONBLOCK when defined; verifies regular file
+ *               via fstat, or returns -1 on any validation/security failure.
+ *   terminates: O(strlen(path)) scan + O(1) syscall bound.
  *   effects:    none on failure; returns an open read-only fd on success.
  */
 static int art16_open_nofollow_ro(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return -1;
     }
-#if defined(__unix__) || defined(__APPLE__)
-    int flags = O_RDONLY;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
+    const char *seg = path;
+    for (const char *p = path; ; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c == '/') {
+            if ((size_t)(p - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+                return -1;
+            }
+            if (c == '\0') {
+                break;
+            }
+            seg = p + 1;
+            continue;
+        }
+        if (c == '\\' || c < 0x20U || c == 0x7FU) {
+            return -1;
+        }
+    }
+#if (defined(__unix__) || defined(__APPLE__)) && defined(O_NOFOLLOW)
+    int flags = O_RDONLY | O_NOFOLLOW;
 #ifdef O_CLOEXEC
     flags |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
 #endif
     int fd = open(path, flags);
     if (fd < 0) {
@@ -2132,7 +2150,10 @@ int kira_art16_layer3_selftest(void) {
     /* 11. O_NOFOLLOW/regular-file guard, DEX header, and LSM VA wraparound checks */
     if (art16_open_nofollow_ro(NULL) >= 0 ||
         art16_open_nofollow_ro("") >= 0 ||
-        art16_open_nofollow_ro("/dev/null") >= 0) {
+        art16_open_nofollow_ro("/dev/null") >= 0 ||
+        art16_open_nofollow_ro("../evil.so") >= 0 ||
+        art16_open_nofollow_ro("lib\\evil.so") >= 0 ||
+        art16_open_nofollow_ro("bad\npath") >= 0) {
         return -24;
     }
     {

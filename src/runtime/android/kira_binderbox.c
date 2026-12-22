@@ -246,6 +246,9 @@ int kira_bbox_audit_elf64_align(const uint8_t *buf, size_t len,
         return KIRA_BBOX_ERR_ARG;
     }
     out->host_page_size = host_page_size;
+    if (len < 64U) {
+        return KIRA_BBOX_ERR_BAD_ELF;
+    }
 
     kira_art16_report_t rep;
     kira_art16_status_t gate_rc = kira_art16_verify_elf64(buf, len, &rep);
@@ -556,7 +559,10 @@ int kira_bbox_validate_sg_tx(const kira_bbox_sg_tx_t *tx, uint64_t *out_total_by
         /* Reject overlapping scatter-gather segments (anti-aliasing / TOCTOU guard) */
         for (uint32_t j = 0U; j < i; ++j) {
             const kira_bbox_sg_seg_t *prev = &tx->segs[j];
-            uint64_t prev_end = prev->offset + prev->length;
+            uint64_t prev_end = 0ULL;
+            if (!kira_bbox_add_u64(prev->offset, prev->length, &prev_end)) {
+                return KIRA_BBOX_ERR_SG_BOUNDS;
+            }
             if (seg->offset < prev_end && prev->offset < seg_end) {
                 return KIRA_BBOX_ERR_SG_BOUNDS;
             }
@@ -996,13 +1002,6 @@ int kira_bbox_lsm_syscall_guard(int32_t syscall_nr,
 }
 
 /*
- * Contract: kira_bbox_cap_table_init
- *   requires:   tbl == NULL or valid writable pointer.
- *   ensures:    zeros *tbl and sets next_gen = 1 when tbl != NULL.
- *   terminates: O(1).
- *   effects:    zeros and initializes *tbl (0 B .bss).
- */
-/*
  * Per-slot rundown and 64-bit monotonic epoch metadata packed into
  * kira_bbox_cap_entry_t.reserved[0..10] (preserves sizeof == 32 B and header ABI):
  *   reserved[0]    : uint8_t  draining      (1 while revoke waits for inflight_refs == 0)
@@ -1110,6 +1109,13 @@ static void kira_bbox_cap_recycle_slot(kira_bbox_cap_table_t *tbl, kira_bbox_cap
     }
 }
 
+/*
+ * Contract: kira_bbox_cap_table_init
+ *   requires:   tbl == NULL or valid writable pointer.
+ *   ensures:    zeros *tbl and sets next_gen = 1 when tbl != NULL.
+ *   terminates: O(1).
+ *   effects:    zeros and initializes *tbl (0 B .bss).
+ */
 void kira_bbox_cap_table_init(kira_bbox_cap_table_t *tbl) {
     if (!tbl) {
         return;

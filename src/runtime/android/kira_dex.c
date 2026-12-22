@@ -394,7 +394,7 @@ static bool is_safe_dex_path(const char *path) {
             seg = p + 1;
             continue;
         }
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == '\\') {
             return false;
         }
     }

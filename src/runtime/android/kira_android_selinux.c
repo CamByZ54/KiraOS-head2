@@ -729,12 +729,12 @@ static int normalize_path(const char *in, char *out, size_t out_size) {
         }
 
         if (w > 1) {
-            if (w + 1 >= out_size) {
+            if (w >= out_size - 1U) {
                 return KIRA_SELINUX_ERR_OVERFLOW;
             }
             out[w++] = '/';
         }
-        if (w + seg_len >= out_size) {
+        if (seg_len >= out_size - w) {
             return KIRA_SELINUX_ERR_OVERFLOW;
         }
         memcpy(out + w, seg_start, seg_len);
@@ -791,8 +791,8 @@ static void classify_pattern(const char *pat,
         }
     }
 
-    *out_stem_len = (uint16_t)stem;
-    *out_literal_len = (uint16_t)literal;
+    *out_stem_len = (stem > (size_t)UINT16_MAX) ? UINT16_MAX : (uint16_t)stem;
+    *out_literal_len = (literal > (size_t)UINT16_MAX) ? UINT16_MAX : (uint16_t)literal;
 
     if (!has_meta) {
         *out_kind = KIRA_SELINUX_MATCH_EXACT;
@@ -1545,6 +1545,9 @@ static size_t compute_arena_bytes(size_t elem_size, size_t min_elems) {
     size_t raw = count * elem_size;
     if (raw < KIRA_HUGEPAGE_SIZE) {
         return KIRA_HUGEPAGE_SIZE;
+    }
+    if (raw > SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U)) {
+        return 0U;
     }
     return kira_huge_align_up(raw, KIRA_HUGEPAGE_SIZE);
 }

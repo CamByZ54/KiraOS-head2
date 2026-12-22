@@ -619,6 +619,10 @@ int kira_art_oat_build(const kira_art_oat_build_spec_t *spec,
         if (klen == 0U || klen >= KIRA_ART_OAT_KV_KEY_MAX || vlen >= KIRA_ART_OAT_KV_VAL_MAX) {
             return KIRA_ART_ERR_BAD_KV;
         }
+        if (klen > UINT32_MAX - 2U || vlen > UINT32_MAX - 2U - klen ||
+            kv_bytes > (size_t)UINT32_MAX - (klen + 1U + vlen + 1U)) {
+            return KIRA_ART_ERR_OUT_OF_BOUNDS;
+        }
         kv_bytes += klen + 1U + vlen + 1U;
     }
 
@@ -729,8 +733,19 @@ int kira_art_parse_file(const char *path, kira_art_file_info_t *out) {
     if (path == NULL || path[0] == '\0' || out == NULL) {
         return KIRA_ART_ERR_ARGS;
     }
-    for (const char *p = path; *p != '\0'; ++p) {
+    const char *seg = path;
+    for (const char *p = path; ; ++p) {
         unsigned char c = (unsigned char)*p;
+        if (c == '\0' || c == '/') {
+            if ((size_t)(p - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+                return KIRA_ART_ERR_ARGS;
+            }
+            if (c == '\0') {
+                break;
+            }
+            seg = p + 1;
+            continue;
+        }
         if (c < 0x20U || c == 0x7FU) {
             return KIRA_ART_ERR_ARGS;
         }

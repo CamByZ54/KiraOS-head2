@@ -1553,9 +1553,6 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
             if (p->p_memsz == 0ULL || p->p_filesz > p->p_memsz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
-            if (p->p_vaddr > UINT64_MAX - p->p_memsz) {
-                return KIRA_ELR_ERR_OVERFLOW;
-            }
             has_load = true;
         } else if (p->p_type == KIRA_ELR_PT_GNU_STACK) {
             if ((p->p_flags & KIRA_ELR_PF_X) != 0U) {
@@ -1736,7 +1733,8 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
         return KIRA_ELR_ERR_ALIGN;
     }
     if (arena->base_vaddr > UINT64_MAX - (uint64_t)arena->arena_size ||
-        arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size) {
+        arena->end_vaddr != arena->base_vaddr + (uint64_t)arena->arena_size ||
+        (uintptr_t)arena->base > UINTPTR_MAX - (uintptr_t)arena->arena_size) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
     if (arena->mapped_len > 0U && arena->mapped_len < arena->arena_size) {
@@ -1778,6 +1776,9 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
 
 #if defined(__unix__) || defined(__APPLE__)
     if (arena->mapped_len > 0U) {
+        if ((((uintptr_t)arena->base) & (uintptr_t)KIRA_ELR_PAGE_MASK) != 0U) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
         for (size_t i = 0U; i < plan->count; ++i) {
             const kira_elr_seg_map_t *seg = &plan->segments[i];
             size_t map_off = (size_t)(seg->map_vaddr - arena->base_vaddr);

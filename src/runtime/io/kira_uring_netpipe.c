@@ -1364,8 +1364,17 @@ static int kira_unp_zcrx_refill_consume(kira_unp_zcrx_ring_t *zcrx,
     }
     const kira_unp_zcrx_rqe_t *rqes = (const kira_unp_zcrx_rqe_t *)zcrx->rq_buf.ptr;
     uint32_t idx = zcrx->rq_head & zcrx->ring_mask;
-    *out_off = rqes[idx].off;
-    *out_len = rqes[idx].len;
+    uint32_t rqe_len = rqes[idx].len;
+    uint64_t rqe_off = rqes[idx].off;
+    size_t area_cap = (zcrx->area_buf.mapped_len > 0u)
+                          ? zcrx->area_buf.mapped_len
+                          : KIRA_MTHP_64K_SIZE;
+    if (rqe_len == 0u || rqe_off > (uint64_t)area_cap ||
+        (size_t)rqe_len > area_cap - (size_t)rqe_off) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    *out_off = rqe_off;
+    *out_len = rqe_len;
     zcrx->rq_head++;
     return KIRA_UNP_OK;
 }

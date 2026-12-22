@@ -1448,7 +1448,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
             continue;
         }
 
-        if ((size_t)p > seg_len / (size_t)seg_starts->page_size) {
+        if ((size_t)p >= seg_len / (size_t)seg_starts->page_size) {
             return KIRA_DYLD4_ERR_BOUNDS;
         }
         page_base = (size_t)p * (size_t)seg_starts->page_size;

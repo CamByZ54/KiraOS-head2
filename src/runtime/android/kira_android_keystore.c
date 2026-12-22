@@ -109,6 +109,8 @@ typedef struct {
 _Static_assert(sizeof(aks_sha256_ctx_t)      < 65536U, "aks_sha256_ctx_t >= 64 KiB");
 _Static_assert(sizeof(aks_hmac_sha256_ctx_t) < 65536U, "aks_hmac_sha256_ctx_t >= 64 KiB");
 _Static_assert(sizeof(aks_store_view_t)      < 65536U, "aks_store_view_t >= 64 KiB");
+_Static_assert(KIRA_AKS_MAX_SEALED_KEY_LEN   >= (2U * KIRA_AKS_DIGEST_LEN),
+               "KIRA_AKS_MAX_SEALED_KEY_LEN too small for 2-block HMAC seal");
 
 static const uint32_t aks_sha256_k[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
@@ -561,9 +563,10 @@ static void aks_provision_seed(const void *salt_ptr, uint8_t seed[KIRA_AKS_DIGES
  * ============================================================================ */
 
 /*
- * Validate key alias string (non-empty, printable ASCII, < KIRA_AKS_MAX_ALIAS_LEN).
+ * Validate key alias string (non-empty, printable ASCII, no path traversal, < KIRA_AKS_MAX_ALIAS_LEN).
  * requires:   none
- * ensures:    returns true iff alias is non-NULL, non-empty, printable, bounded.
+ * ensures:    returns true iff alias is non-NULL, non-empty, printable, bounded,
+ *             and free of '/', '\\', exact ".", and ".." sequences.
  * terminates: O(KIRA_AKS_MAX_ALIAS_LEN)
  * effects:    none (read-only).
  */
@@ -572,15 +575,23 @@ static bool aks_valid_alias(const char *alias) {
         return false;
     }
     size_t len = 0U;
+    unsigned char prev = 0U;
     while (alias[len] != '\0') {
         unsigned char c = (unsigned char)alias[len];
-        if (c < 0x20U || c == 0x7FU) {
+        if (c < 0x20U || c == 0x7FU || c == (unsigned char)'/' || c == (unsigned char)'\\') {
             return false;
         }
+        if (c == (unsigned char)'.' && prev == (unsigned char)'.') {
+            return false;
+        }
+        prev = c;
         len++;
         if (len >= KIRA_AKS_MAX_ALIAS_LEN) {
             return false;
         }
+    }
+    if (len == 1U && alias[0] == '.') {
+        return false;
     }
     return true;
 }
@@ -2736,6 +2747,9 @@ kira_aks_status_t kira_aks_generate_attestation(const kira_aks_store_t *store,
                                                 uint64_t now_sec,
                                                 kira_aks_attestation_t *out_attest) {
     if (store == NULL) {
+        if (out_attest != NULL) {
+            kira_aks_zeroize(out_attest, sizeof(*out_attest));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     aks_store_view_t view = aks_view_from_store((kira_aks_store_t *)(uintptr_t)store);
@@ -4043,7 +4057,12 @@ bool kira_aks_selftest(void) {
         bad_attrs.origination_expire_sec = 400U;
         if (kira_aks_vault_register_key(&neg_vault, 30001U, "bad_win", &bad_attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
-            kira_aks_vault_register_key(&neg_vault, 30001U, "bad\x01k", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL) {
+            kira_aks_vault_register_key(&neg_vault, 30001U, "bad\x01k", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "../escape", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "a/b", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "a\\b", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, ".", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "..", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL) {
             kira_aks_vault_destroy(&neg_vault);
             return false;
         }
