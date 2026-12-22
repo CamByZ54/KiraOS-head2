@@ -596,8 +596,14 @@ int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
         return KIRA_DYLD4_ERR_ORDINAL;
     }
 
-    /* Strict forward next-delta bounds check prevents overlap, OOB & infinite chains */
+    /* Strict 4-byte minimum alignment, overflow & forward next-delta bounds check prevent overlap, OOB & infinite chains */
+    if ((cur_offset % 4U) != 0U) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
     if (dec.next_raw != 0U) {
+        if ((size_t)dec.next_raw > SIZE_MAX / stride) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
         next_delta_bytes = (size_t)dec.next_raw * stride;
         if (next_delta_bytes < 8U ||
             next_delta_bytes > (region_size - cur_offset) ||
@@ -989,6 +995,34 @@ int kira_dyld4_arena_alloc_fixups(size_t byte_len, kira_huge_buf_t *out_arena) {
  */
 void kira_dyld4_arena_free(kira_huge_buf_t *arena) {
     kira_huge_free(arena);
+}
+
+/*
+ * Contract: kira_dyld4_stage_alloc_2m
+ *   requires:   min_bytes > 0, out_stage != NULL.
+ *   ensures:    on KIRA_DYLD4_OK, *out_stage holds a zeroed buffer allocated
+ *               via kira_huge_alloc_tier(KIRA_HUGE_TIER_2M) sized to at least
+ *               max(min_bytes, KIRA_HUGEPAGE_SIZE) rounded up to 2 MiB with no
+ *               4 MiB cap; caller releases via kira_huge_free(out_stage).
+ *   terminates: O(1)
+ *   effects:    allocates memory/mmap into *out_stage.
+ */
+static int kira_dyld4_stage_alloc_2m(size_t min_bytes, kira_huge_buf_t *out_stage) {
+    size_t alloc_bytes;
+
+    if (out_stage == NULL || min_bytes == 0U) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    alloc_bytes = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (alloc_bytes == 0U) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, out_stage) ||
+        !kira_huge_truss_buf_valid(out_stage, alloc_bytes)) {
+        kira_huge_free(out_stage);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+    return KIRA_DYLD4_OK;
 }
 
 /*
@@ -1408,11 +1442,16 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
     for (i = 0U; i < win_page_count; i++) {
         uint32_t p = win_start_page + i;
         uint16_t page_start = page_starts_win[i];
-        size_t page_base = (size_t)p * (size_t)seg_starts->page_size;
+        size_t page_base;
 
         if (page_start == KIRA_DYLD4_PTR_START_NONE) {
             continue;
         }
+
+        if ((size_t)p > seg_len / (size_t)seg_starts->page_size) {
+            return KIRA_DYLD4_ERR_BOUNDS;
+        }
+        page_base = (size_t)p * (size_t)seg_starts->page_size;
 
         if ((page_start & KIRA_DYLD4_PTR_START_MULTI) != 0U) {
             uint32_t idx = (uint32_t)(page_start & 0x7FFFU);
@@ -3937,6 +3976,9 @@ static int kira_dyld4_validate_chain_stride_bounds(uint64_t cur_off,
         return KIRA_DYLD4_ERR_FORMAT;
     }
 
+    if ((cur_off % stride) != 0ULL) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
     if (next_raw == 0U) {
         return KIRA_DYLD4_OK;
     }
@@ -4653,6 +4695,86 @@ int kira_dyld4_layer3_selftest(void) {
                                                 KIRA_DYLD4_PTR_ARM64E_USERLAND24,
                                                 16U, 1U, &d3, &n2) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
                 return -950;
+            }
+        }
+
+        /* 7f. 2 MiB staging buffer + alignment/cycle/OOB rejection + valid chain apply */
+        {
+            kira_huge_buf_t stage;
+            kira_dyld4_fixups_hdr_t dummy_hdr;
+            uint8_t *buf;
+            uint64_t next_off = 0ULL;
+            uint32_t applied = 0U;
+            uint32_t auth_slots = 0U;
+            uint32_t count = 0U;
+            size_t last_off = 0U;
+            const uint64_t base_vm = 0x100000000ULL;
+            const uint64_t slide = 0x4000ULL;
+
+            memset(&stage, 0, sizeof(stage));
+            memset(&dummy_hdr, 0, sizeof(dummy_hdr));
+            if (kira_dyld4_stage_alloc_2m(0U, &stage) != KIRA_DYLD4_ERR_ARG ||
+                kira_dyld4_stage_alloc_2m(64U, NULL) != KIRA_DYLD4_ERR_ARG) {
+                return -951;
+            }
+            if (kira_dyld4_stage_alloc_2m(64U, &stage) != KIRA_DYLD4_OK ||
+                !kira_huge_truss_buf_valid(&stage, KIRA_HUGEPAGE_SIZE)) {
+                kira_huge_free(&stage);
+                return -952;
+            }
+            buf = (uint8_t *)stage.ptr;
+
+            /* Misaligned cur_off must be rejected for both 4B and 8B strides */
+            if (kira_dyld4_validate_chain_stride_bounds(
+                    2ULL, KIRA_HUGEPAGE_SIZE, KIRA_DYLD4_PTR_64, 0U, &next_off) != KIRA_DYLD4_ERR_FORMAT ||
+                kira_dyld4_validate_chain_stride_bounds(
+                    4ULL, KIRA_HUGEPAGE_SIZE, KIRA_DYLD4_PTR_ARM64E_USERLAND24, 0U, &next_off) != KIRA_DYLD4_ERR_FORMAT) {
+                kira_huge_free(&stage);
+                return -953;
+            }
+
+            /* Overlapping/cyclic next=1 with 4B stride must be rejected */
+            kira_dyld4_write_u64_le(buf + 0U, (1ULL << 51) | 0x100ULL);
+            if (kira_dyld4_validate_chain(buf, 64U, 0U, KIRA_DYLD4_PTR_64_OFFSET,
+                                          0U, 8U, &count) != KIRA_DYLD4_ERR_BOUNDS) {
+                kira_huge_free(&stage);
+                return -954;
+            }
+
+            /* OOB jump past region end must be rejected */
+            kira_dyld4_write_u64_le(buf + 0U, (4ULL << 51) | 0x100ULL);
+            if (kira_dyld4_validate_chain(buf, 32U, 0U, KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                          0U, 8U, &count) != KIRA_DYLD4_ERR_BOUNDS) {
+                kira_huge_free(&stage);
+                return -955;
+            }
+
+            /* Valid 2-node ARM64E_USERLAND24 rebase chain on 2 MiB staging buffer */
+            kira_dyld4_write_u64_le(buf + 0U, (1ULL << 51) | 0x1200ULL);
+            kira_dyld4_write_u64_le(buf + 8U, 0x2400ULL);
+            if (kira_dyld4_validate_chain(buf, KIRA_HUGEPAGE_SIZE, 0U,
+                                          KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                          0U, 8U, &count) != KIRA_DYLD4_OK ||
+                count != 2U) {
+                kira_huge_free(&stage);
+                return -956;
+            }
+            if (kira_dyld4_apply_chain_at(buf, KIRA_HUGEPAGE_SIZE, 0U,
+                                          base_vm, slide, 0U,
+                                          buf, 0U, &dummy_hdr,
+                                          KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                          NULL, NULL,
+                                          &applied, &auth_slots, &last_off) != KIRA_DYLD4_OK ||
+                applied != 2U || auth_slots != 0U || last_off != 8U ||
+                kira_dyld4_read_u64_le(buf + 0U) != base_vm + slide + 0x1200ULL ||
+                kira_dyld4_read_u64_le(buf + 8U) != base_vm + slide + 0x2400ULL) {
+                kira_huge_free(&stage);
+                return -957;
+            }
+
+            kira_huge_free(&stage);
+            if (stage.ptr != NULL) {
+                return -958;
             }
         }
     }

@@ -1665,6 +1665,117 @@ static int8_t kira_metal_vk_int8_residency_hotness_score(uint32_t hit_count,
 }
 
 /*
+ * Contract: kira_metal_vk_staging_arena_alloc_2m
+ *   requires:   out_buf != NULL, min_bytes > 0.
+ *   ensures:    allocates a >= max(min_bytes, 2 MiB) zero-initialized staging arena
+ *               aligned to 2 MiB via kira_huge_alloc_tier (NO 4 MiB cap); zeroes *out_buf
+ *               and frees any partial allocation on failure.
+ *   terminates: O(1)
+ *   effects:    allocates memory via kira_huge_alloc_tier and writes *out_buf.
+ */
+static int kira_metal_vk_staging_arena_alloc_2m(size_t min_bytes,
+                                                kira_huge_buf_t *out_buf) {
+    size_t req_bytes;
+    size_t aligned_bytes;
+
+    if (out_buf == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    memset(out_buf, 0, sizeof(*out_buf));
+
+    if (min_bytes == 0U) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (req_bytes > SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U)) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    aligned_bytes = kira_huge_align_up(req_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0U) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, out_buf) ||
+        !kira_huge_truss_buf_valid(out_buf, aligned_bytes)) {
+        kira_huge_free(out_buf);
+        memset(out_buf, 0, sizeof(*out_buf));
+        return KIRA_METAL_ERR_NOMEM;
+    }
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_staging_selftest
+ *   requires:   none
+ *   ensures:    returns KIRA_METAL_OK iff >4 MiB 2 MiB-tier staging arena allocation,
+ *               descriptor/pipeline translation, and fail-closed OOB/overflow rejection pass.
+ *   terminates: O(1)
+ *   effects:    allocates and frees a temporary 6 MiB staging arena via kira_huge_free.
+ */
+static int kira_metal_vk_staging_selftest(void) {
+    kira_huge_buf_t stage;
+    kira_metal_binding_t valid_b = { KIRA_METAL_RES_BUFFER, 0U, KIRA_SHADER_STAGE_COMPUTE, 1U, true };
+    kira_metal_binding_t oob_b   = { KIRA_METAL_RES_BUFFER, KIRA_METAL_MAX_BUFFERS, KIRA_SHADER_STAGE_COMPUTE, 1U, false };
+    kira_metal_vk_layout_t layout;
+    kira_metal_vk_pipeline_desc_t pdesc;
+    uint32_t tg_inv = 0U;
+    uint8_t *bytes;
+    int rc = KIRA_METAL_OK;
+    const size_t six_mib = (size_t)3U * KIRA_HUGEPAGE_SIZE;
+
+    if (kira_metal_vk_staging_arena_alloc_2m(0U, &stage) != KIRA_METAL_ERR_ARGS ||
+        kira_metal_vk_staging_arena_alloc_2m(SIZE_MAX, &stage) != KIRA_METAL_ERR_OVERFLOW ||
+        kira_metal_vk_staging_arena_alloc_2m(KIRA_HUGEPAGE_SIZE, NULL) != KIRA_METAL_ERR_ARGS) {
+        return -1;
+    }
+
+    if (kira_metal_vk_staging_arena_alloc_2m(six_mib, &stage) != KIRA_METAL_OK) {
+        return -2;
+    }
+    if (!kira_huge_truss_buf_valid(&stage, six_mib) ||
+        (stage.mapped_len > 0U && stage.mapped_len < six_mib)) {
+        rc = -3;
+        goto cleanup;
+    }
+
+    bytes = (uint8_t *)stage.ptr;
+    bytes[0] = 0x5AU;
+    bytes[six_mib - 1U] = 0xA5U;
+    if (bytes[0] != 0x5AU || bytes[six_mib - 1U] != 0xA5U) {
+        rc = -4;
+        goto cleanup;
+    }
+
+    if (kira_metal_vk_map_descriptors(&valid_b, 1U, &layout) != KIRA_METAL_OK ||
+        kira_metal_vk_map_descriptors(&oob_b, 1U, &layout) != KIRA_METAL_ERR_BAD_BINDING) {
+        rc = -5;
+        goto cleanup;
+    }
+
+    memset(&pdesc, 0, sizeof(pdesc));
+    pdesc.stage_mask = KIRA_SHADER_STAGE_COMPUTE;
+    pdesc.push_constant_bytes = 64U;
+    pdesc.threadgroup_x = 16U;
+    pdesc.threadgroup_y = 8U;
+    pdesc.threadgroup_z = 8U;
+    if (kira_metal_vk_validate_pipeline(&pdesc, &tg_inv) != KIRA_METAL_OK || tg_inv != 1024U) {
+        rc = -6;
+        goto cleanup;
+    }
+    pdesc.threadgroup_x = UINT32_MAX;
+    pdesc.threadgroup_y = 2U;
+    pdesc.threadgroup_z = 1U;
+    if (kira_metal_vk_validate_pipeline(&pdesc, &tg_inv) != KIRA_METAL_ERR_OVERFLOW) {
+        rc = -7;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_huge_free(&stage);
+    return rc;
+}
+
+/*
  * Contract: kira_metal_vk_selftest
  *   requires:   none
  *   ensures:    validates metallib parsing, descriptor mapping, barrier translation,
@@ -2087,6 +2198,11 @@ int kira_metal_vk_selftest(void) {
             rc = -43;
             goto done;
         }
+    }
+
+    if (kira_metal_vk_staging_selftest() != KIRA_METAL_OK) {
+        rc = -44;
+        goto done;
     }
 
 done:
@@ -3984,6 +4100,9 @@ int kira_metal_device_new_buffer(kira_metal_device_t *dev,
         (storage_mode == KIRA_METAL_STORAGE_PRIVATE || byte_length > (uint64_t)SIZE_MAX)) {
         return KIRA_METAL_ERR_ARGS;
     }
+    if (dev->next_gen == UINT32_MAX || dev->next_res_id == UINT64_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
 
     switch (storage_mode) {
         case KIRA_METAL_STORAGE_SHARED:
@@ -4180,8 +4299,26 @@ int kira_metal_device_new_texture(kira_metal_device_t *dev,
         width == 0U || height == 0U || depth == 0U ||
         mipmap_levels == 0U || sample_count == 0U || sample_count > 64U ||
         !kira_huge_truss_is_pow2(sample_count) ||
+        (sample_count > 1U && mipmap_levels != 1U) ||
         metal_usage == 0U || (metal_usage & ~KIRA_METAL_TEX_USAGE_ALL_MASK) != 0U) {
         return KIRA_METAL_ERR_ARGS;
+    }
+    if (dev->next_gen == UINT32_MAX || dev->next_res_id == UINT64_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    {
+        uint32_t max_dim = width > height ? width : height;
+        uint32_t max_mips = 1U;
+        if (depth > max_dim) {
+            max_dim = depth;
+        }
+        while (max_dim > 1U) {
+            max_dim >>= 1U;
+            max_mips++;
+        }
+        if (mipmap_levels > max_mips) {
+            return KIRA_METAL_ERR_BOUNDS;
+        }
     }
 
     vk_fmt = map_pixel_format_to_vk(pixel_format);
@@ -4786,6 +4923,9 @@ int kira_metal_cmd_ring_push(kira_metal_cmd_ring_t *ring,
     if (ring == NULL || ring->packets == NULL || ring->capacity == 0U || pkt == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
+    if (ring->head >= ring->capacity || ring->tail >= ring->capacity) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
     if (ring->count >= ring->capacity) {
         return KIRA_METAL_ERR_TOO_MANY;
     }
@@ -4807,6 +4947,10 @@ int kira_metal_cmd_ring_pop(kira_metal_cmd_ring_t *ring,
                             kira_metal_cmd_packet_t *out_pkt) {
     if (ring == NULL || ring->packets == NULL || ring->capacity == 0U || out_pkt == NULL) {
         return KIRA_METAL_ERR_ARGS;
+    }
+    if (ring->head >= ring->capacity || ring->tail >= ring->capacity) {
+        memset(out_pkt, 0, sizeof(*out_pkt));
+        return KIRA_METAL_ERR_BOUNDS;
     }
     if (ring->count == 0U) {
         memset(out_pkt, 0, sizeof(*out_pkt));
@@ -5104,6 +5248,9 @@ int kira_metal_render_encoder_draw_primitives(kira_metal_render_encoder_t *enc,
     if (vertex_count == 0U || instance_count == 0U) {
         return KIRA_METAL_ERR_ARGS;
     }
+    if (vertex_count > UINT32_MAX - vertex_start || enc->draw_count == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
 
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_DRAW_PRIMITIVES;
@@ -5287,6 +5434,9 @@ int kira_metal_compute_encoder_dispatch(kira_metal_compute_encoder_t *enc,
     if (grid_x == 0U || grid_y == 0U || grid_z == 0U ||
         tg_x == 0U || tg_y == 0U || tg_z == 0U) {
         return KIRA_METAL_ERR_BOUNDS;
+    }
+    if (enc->dispatch_count == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
     }
     if (tg_x > dev->max_threads_per_tg ||
         tg_y > dev->max_threads_per_tg / tg_x) {

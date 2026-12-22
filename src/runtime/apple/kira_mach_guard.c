@@ -36,7 +36,52 @@ _Static_assert(sizeof(kira_mg_port_table_t) + sizeof(kira_mg_guarded_fd_table_t)
 static bool port_table_valid(const kira_mg_port_table_t *table) {
     return table != NULL &&
            table->magic == KIRA_MG_PORT_TABLE_MAGIC &&
+           table->next_generation != 0U &&
            table->active_count <= KIRA_MG_PORT_TABLE_MAX;
+}
+
+/*
+ * Contract: mg_gen_u32_matches
+ *   requires:   none
+ *   ensures:    returns true iff expected != 0, presented != 0, and all 32 bits
+ *               match using a branch-free volatile XOR comparison.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_gen_u32_matches(uint32_t expected, uint32_t presented) {
+    if (expected == 0U || presented == 0U) {
+        return false;
+    }
+    volatile uint32_t diff = expected ^ presented;
+    return diff == 0U;
+}
+
+/*
+ * Contract: mg_gen_u64_matches
+ *   requires:   none
+ *   ensures:    returns true iff expected != 0, presented != 0, and all 64 bits
+ *               match using a branch-free volatile XOR comparison.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_gen_u64_matches(uint64_t expected, uint64_t presented) {
+    if (expected == 0ULL || presented == 0ULL) {
+        return false;
+    }
+    volatile uint64_t diff = expected ^ presented;
+    return diff == 0ULL;
+}
+
+/*
+ * Contract: mg_gen_u64_is_monotonic
+ *   requires:   none
+ *   ensures:    returns true iff next_gen is strictly greater than prev_gen and
+ *               next_gen != 0, rejecting stale or replayed generations.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_gen_u64_is_monotonic(uint64_t prev_gen, uint64_t next_gen) {
+    return (next_gen != 0ULL) && (next_gen > prev_gen);
 }
 
 /*
@@ -1063,10 +1108,9 @@ kira_mg_verdict_t kira_mach_guard_port_validate(kira_mg_port_table_t *table,
     kira_mg_port_entry_t *matched = NULL;
     for (uint32_t i = 0U; i < KIRA_MG_PORT_TABLE_MAX; ++i) {
         kira_mg_port_entry_t *e = &table->entries[i];
-        if (e->in_use != 0U && e->port_name == port_name &&
-            e->generation == expected_generation) {
+        bool gen_ok = mg_gen_u32_matches(e->generation, expected_generation);
+        if (e->in_use != 0U && e->port_name == port_name && gen_ok) {
             matched = e;
-            break;
         }
     }
 
@@ -1108,8 +1152,9 @@ kira_mg_verdict_t kira_mach_guard_port_validate(kira_mg_port_table_t *table,
 /*
  * Contract: kira_mach_guard_port_revoke
  *   requires:   valid initialized table, port_name != 0
- *   ensures:    revokes matching active slot; returns 0 on success, -1 invalid
- *               args, -2 not found.
+ *   ensures:    revokes matching active slot (using constant-time generation
+ *               comparison when expected_generation != 0); returns 0 on success,
+ *               -1 invalid args, -2 not found.
  *   terminates: O(KIRA_MG_PORT_TABLE_MAX)
  *   effects:    mutates matching slot and active_count in *table
  */
@@ -1122,8 +1167,9 @@ int kira_mach_guard_port_revoke(kira_mg_port_table_t *table,
 
     for (uint32_t i = 0U; i < KIRA_MG_PORT_TABLE_MAX; ++i) {
         kira_mg_port_entry_t *e = &table->entries[i];
-        if (e->in_use != 0U && e->port_name == port_name &&
-            (expected_generation == 0U || e->generation == expected_generation)) {
+        bool gen_match = (expected_generation == 0U) ||
+                         mg_gen_u32_matches(e->generation, expected_generation);
+        if (e->in_use != 0U && e->port_name == port_name && gen_match) {
             if (e->revoked == 0U) {
                 e->revoked = 1U;
                 e->rights_mask = 0U;
@@ -1189,7 +1235,7 @@ int kira_mach_guard_arena_init(kira_mg_arena_t *arena,
                            ? KIRA_HUGEPAGE_SIZE
                            : min_bytes;
 
-    if (!kira_huge_alloc(req_bytes, true, &arena->buf)) {
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf)) {
         return -1;
     }
     if (!kira_huge_truss_buf_valid(&arena->buf, req_bytes)) {
@@ -1289,7 +1335,9 @@ int kira_mach_guard_arena_record_audit(kira_mg_arena_t *arena,
     ev->code = code;
     ev->verdict = (uint32_t)verdict;
     ev->caller_domain = caller_domain;
-    ev->anomaly_score = anomaly_score;
+    ev->anomaly_score = (anomaly_score > (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE)
+                            ? (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE
+                            : anomaly_score;
 
     if (hdr->total_events < UINT64_MAX) {
         hdr->total_events++;
@@ -1999,6 +2047,261 @@ static int8_t mg_compute_guard_risk_score(bool lock_order_ok,
     return (int8_t)clamp_i32_to_u8_score(acc);
 }
 
+/* 2 MiB+ MADV_HUGEPAGE proof/audit ring (no 4 MiB cap, < 64 KiB handle) */
+#define KIRA_MG_PROOF_RING_MAGIC   0x4B4D5052U /* "KMPR" */
+#define KIRA_MG_PROOF_RING_VERSION 1U
+
+typedef struct {
+    uint64_t generation;
+    int32_t  trap_num;
+    uint32_t verdict;
+    uint32_t caller_domain;
+    int8_t   risk_score;
+    uint8_t  _pad[3];
+} kira_mg_proof_entry_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint64_t ring_bytes;
+    uint64_t last_generation;
+    uint64_t accepted_count;
+    uint64_t rejected_count;
+    uint32_t capacity;
+    uint32_t head;
+    uint32_t count;
+    uint32_t _pad;
+} kira_mg_proof_ring_hdr_t;
+
+typedef struct {
+    kira_huge_buf_t buf;
+    uint64_t        usable_bytes;
+} kira_mg_proof_ring_t;
+
+_Static_assert(sizeof(kira_mg_proof_entry_t) < 65536U,
+               "kira_mg_proof_entry_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_proof_ring_hdr_t) < 65536U,
+               "kira_mg_proof_ring_hdr_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_mg_proof_ring_t) < 65536U,
+               "kira_mg_proof_ring_t must stay < 64 KiB");
+
+/*
+ * Contract: mg_proof_ring_hdr_ro
+ *   requires:   ring may be NULL
+ *   ensures:    returns a validated const pointer to the proof ring header iff
+ *               buf is truss-valid, mapped bounds match usable_bytes, magic and
+ *               version match, and capacity/head/count fit within ring_bytes.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static const kira_mg_proof_ring_hdr_t *mg_proof_ring_hdr_ro(
+    const kira_mg_proof_ring_t *ring) {
+    if (ring == NULL || ring->buf.ptr == NULL) {
+        return NULL;
+    }
+    if (ring->usable_bytes < sizeof(kira_mg_proof_ring_hdr_t) ||
+        ring->usable_bytes > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    if (ring->buf.mapped_len > 0U &&
+        ring->usable_bytes > (uint64_t)ring->buf.mapped_len) {
+        return NULL;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->buf, (size_t)ring->usable_bytes) ||
+        !kira_huge_truss_range_valid(ring->buf.ptr, (size_t)ring->usable_bytes)) {
+        return NULL;
+    }
+    const kira_mg_proof_ring_hdr_t *hdr =
+        (const kira_mg_proof_ring_hdr_t *)ring->buf.ptr;
+    if (hdr->magic != KIRA_MG_PROOF_RING_MAGIC ||
+        hdr->version != KIRA_MG_PROOF_RING_VERSION ||
+        hdr->ring_bytes < sizeof(kira_mg_proof_ring_hdr_t) ||
+        hdr->ring_bytes > ring->usable_bytes ||
+        hdr->capacity == 0U ||
+        hdr->count > hdr->capacity ||
+        hdr->head >= hdr->capacity) {
+        return NULL;
+    }
+    uint64_t payload_bytes = hdr->ring_bytes - (uint64_t)sizeof(kira_mg_proof_ring_hdr_t);
+    uint64_t max_slots = payload_bytes / (uint64_t)sizeof(kira_mg_proof_entry_t);
+    if ((uint64_t)hdr->capacity > max_slots) {
+        return NULL;
+    }
+    return hdr;
+}
+
+/*
+ * Contract: mg_proof_ring_destroy
+ *   requires:   ring may be NULL
+ *   ensures:    volatile-zeroes header (or full heap fallback), advises
+ *               MADV_DONTNEED for mapped rings, releases backing via
+ *               kira_huge_free, and zeroes *ring.
+ *   terminates: O(1) for mapped rings, O(usable_bytes) for heap fallback
+ *   effects:    zeroes and unmaps/frees ring memory
+ */
+static void mg_proof_ring_destroy(kira_mg_proof_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    if (ring->buf.ptr != NULL) {
+        if (ring->buf.mapped_len > 0U) {
+            if (ring->buf.mapped_len >= sizeof(kira_mg_proof_ring_hdr_t)) {
+                volatile_zero_bytes(ring->buf.ptr, sizeof(kira_mg_proof_ring_hdr_t));
+            }
+            (void)kira_huge_dontneed(ring->buf.ptr, ring->buf.mapped_len);
+        } else if (ring->usable_bytes > 0U &&
+                   ring->usable_bytes <= (uint64_t)SIZE_MAX) {
+            volatile_zero_bytes(ring->buf.ptr, (size_t)ring->usable_bytes);
+        }
+    }
+    kira_huge_free(&ring->buf);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: mg_proof_ring_init
+ *   requires:   ring != NULL
+ *   ensures:    allocates >= 2 MiB (KIRA_HUGE_TIER_2M, no 4 MiB cap) via
+ *               kira_huge_alloc_tier, validates truss invariants, and initializes
+ *               the proof/audit ring header; cleans up with kira_huge_free on failure.
+ *   terminates: O(1)
+ *   effects:    allocates HugePage-advised memory and initializes *ring
+ */
+static int mg_proof_ring_init(kira_mg_proof_ring_t *ring, size_t min_bytes) {
+    if (ring == NULL) {
+        return -1;
+    }
+    memset(ring, 0, sizeof(*ring));
+
+    size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE)
+                           ? KIRA_HUGEPAGE_SIZE
+                           : min_bytes;
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &ring->buf)) {
+        return -1;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->buf, req_bytes)) {
+        kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
+        return -1;
+    }
+
+    size_t actual_bytes = (ring->buf.mapped_len > 0U)
+                              ? ring->buf.mapped_len
+                              : req_bytes;
+    if (actual_bytes <= sizeof(kira_mg_proof_ring_hdr_t)) {
+        kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
+        return -1;
+    }
+
+    size_t payload_bytes = actual_bytes - sizeof(kira_mg_proof_ring_hdr_t);
+    size_t cap_slots = payload_bytes / sizeof(kira_mg_proof_entry_t);
+    if (cap_slots == 0U) {
+        kira_huge_free(&ring->buf);
+        memset(ring, 0, sizeof(*ring));
+        return -1;
+    }
+    if (cap_slots > (size_t)UINT32_MAX) {
+        cap_slots = (size_t)UINT32_MAX;
+    }
+
+    kira_mg_proof_ring_hdr_t *hdr = (kira_mg_proof_ring_hdr_t *)ring->buf.ptr;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = KIRA_MG_PROOF_RING_MAGIC;
+    hdr->version = KIRA_MG_PROOF_RING_VERSION;
+    hdr->ring_bytes = (uint64_t)actual_bytes;
+    hdr->capacity = (uint32_t)cap_slots;
+    ring->usable_bytes = (uint64_t)actual_bytes;
+    return 0;
+}
+
+/*
+ * Contract: mg_proof_ring_record
+ *   requires:   valid initialized ring, caller_domain valid non-zero subset of
+ *               KIRA_MG_DOMAIN_ALL
+ *   ensures:    verifies generation via constant-time mg_gen_u64_matches and
+ *               strict monotonicity against last_generation, computes 0-float
+ *               INT8 risk score in [0, 127], appends proof entry to ring, and
+ *               fails closed to KIRA_MG_DENY_REVOKED or KIRA_MG_DENY_ANOMALY.
+ *   terminates: O(1)
+ *   effects:    mutates ring header and slot; optionally writes *out_verdict
+ *               and *out_score
+ */
+static int mg_proof_ring_record(kira_mg_proof_ring_t *ring,
+                                uint64_t presented_gen,
+                                uint64_t expected_gen,
+                                int32_t trap_num,
+                                uint32_t caller_domain,
+                                bool lock_order_ok,
+                                bool ent_ok,
+                                uint8_t base_anomaly,
+                                kira_mg_verdict_t *out_verdict,
+                                int8_t *out_score) {
+    if (mg_proof_ring_hdr_ro(ring) == NULL) {
+        if (out_verdict != NULL) {
+            *out_verdict = KIRA_MG_DENY_ANOMALY;
+        }
+        if (out_score != NULL) {
+            *out_score = (int8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+        return -1;
+    }
+
+    kira_mg_proof_ring_hdr_t *hdr = (kira_mg_proof_ring_hdr_t *)ring->buf.ptr;
+    bool domain_ok = (caller_domain != 0U) &&
+                     ((caller_domain & ~KIRA_MG_DOMAIN_ALL) == 0U);
+    bool gen_match = mg_gen_u64_matches(expected_gen, presented_gen);
+    bool gen_mono = mg_gen_u64_is_monotonic(hdr->last_generation, expected_gen);
+    bool gen_ok = gen_match && gen_mono;
+
+    int8_t risk = mg_compute_guard_risk_score(lock_order_ok, gen_ok, ent_ok, base_anomaly);
+    kira_mg_verdict_t verdict;
+    if (!domain_ok) {
+        verdict = KIRA_MG_DENY_SIP_BOUNDARY;
+    } else if (!gen_ok) {
+        verdict = KIRA_MG_DENY_REVOKED;
+    } else if (risk >= (int8_t)KIRA_MG_ANOMALY_DEFAULT_THR) {
+        verdict = KIRA_MG_DENY_ANOMALY;
+    } else {
+        verdict = kira_mach_guard_check_trap(trap_num);
+    }
+
+    uint8_t *base = (uint8_t *)ring->buf.ptr;
+    kira_mg_proof_entry_t *entries =
+        (kira_mg_proof_entry_t *)(base + sizeof(kira_mg_proof_ring_hdr_t));
+    uint32_t slot_idx = hdr->head % hdr->capacity;
+    kira_mg_proof_entry_t *entry = &entries[slot_idx];
+    entry->generation = presented_gen;
+    entry->trap_num = trap_num;
+    entry->verdict = (uint32_t)verdict;
+    entry->caller_domain = caller_domain;
+    entry->risk_score = risk;
+    entry->_pad[0] = 0U;
+    entry->_pad[1] = 0U;
+    entry->_pad[2] = 0U;
+
+    hdr->head = (slot_idx + 1U) % hdr->capacity;
+    if (hdr->count < hdr->capacity) {
+        hdr->count++;
+    }
+    if (verdict == KIRA_MG_ALLOW) {
+        hdr->last_generation = expected_gen;
+        if (hdr->accepted_count < UINT64_MAX) {
+            hdr->accepted_count++;
+        }
+    } else if (hdr->rejected_count < UINT64_MAX) {
+        hdr->rejected_count++;
+    }
+
+    if (out_verdict != NULL) {
+        *out_verdict = verdict;
+    }
+    if (out_score != NULL) {
+        *out_score = risk;
+    }
+    return 0;
+}
+
 /*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
@@ -2573,6 +2876,73 @@ int kira_mach_guard_selftest(void) {
         mg_compute_guard_risk_score(false, false, false, 100U) != 127 ||
         mg_compute_guard_risk_score(true, true, true, 255U) != 127) {
         return -91;
+    }
+
+    /* 18. Constant-time/monotonic generation checks & 2 MiB proof/audit ring */
+    if (!mg_gen_u32_matches(7U, 7U) ||
+        mg_gen_u32_matches(7U, 8U) ||
+        mg_gen_u32_matches(0U, 0U) ||
+        !mg_gen_u64_matches(100ULL, 100ULL) ||
+        mg_gen_u64_matches(100ULL, 101ULL) ||
+        mg_gen_u64_matches(0ULL, 0ULL) ||
+        !mg_gen_u64_is_monotonic(1ULL, 2ULL) ||
+        mg_gen_u64_is_monotonic(2ULL, 2ULL) ||
+        mg_gen_u64_is_monotonic(2ULL, 1ULL) ||
+        mg_gen_u64_is_monotonic(0ULL, 0ULL)) {
+        return -93;
+    }
+
+    kira_mg_proof_ring_t pring;
+    if (mg_proof_ring_init(&pring, KIRA_HUGEPAGE_SIZE) != 0 ||
+        pring.usable_bytes < KIRA_HUGEPAGE_SIZE ||
+        mg_proof_ring_hdr_ro(&pring) == NULL) {
+        mg_proof_ring_destroy(&pring);
+        return -94;
+    }
+
+    kira_mg_verdict_t pverdict = KIRA_MG_DENY_ANOMALY;
+    int8_t pscore = 127;
+    /* Valid evaluation advances last_generation to 1 */
+    if (mg_proof_ring_record(&pring, 1ULL, 1ULL, KIRA_MG_TRAP_MACH_MSG,
+                             KIRA_MG_DOMAIN_APP_SANDBOX, true, true, 0U,
+                             &pverdict, &pscore) != 0 ||
+        pverdict != KIRA_MG_ALLOW || pscore != 0) {
+        mg_proof_ring_destroy(&pring);
+        return -95;
+    }
+    /* Stale/replayed generation (1 <= last_generation) and mismatched gen fail closed */
+    if (mg_proof_ring_record(&pring, 1ULL, 1ULL, KIRA_MG_TRAP_MACH_MSG,
+                             KIRA_MG_DOMAIN_APP_SANDBOX, true, true, 0U,
+                             &pverdict, &pscore) != 0 ||
+        pverdict != KIRA_MG_DENY_REVOKED || pscore < (int8_t)KIRA_MG_ANOMALY_DEFAULT_THR) {
+        mg_proof_ring_destroy(&pring);
+        return -96;
+    }
+    if (mg_proof_ring_record(&pring, 2ULL, 3ULL, KIRA_MG_TRAP_MACH_MSG,
+                             KIRA_MG_DOMAIN_APP_SANDBOX, true, true, 0U,
+                             &pverdict, &pscore) != 0 ||
+        pverdict != KIRA_MG_DENY_REVOKED || pscore < (int8_t)KIRA_MG_ANOMALY_DEFAULT_THR) {
+        mg_proof_ring_destroy(&pring);
+        return -96;
+    }
+    /* Valid monotonic gen with anomaly/lock-order violation triggers KIRA_MG_DENY_ANOMALY */
+    if (mg_proof_ring_record(&pring, 2ULL, 2ULL, KIRA_MG_TRAP_MACH_MSG,
+                             KIRA_MG_DOMAIN_APP_SANDBOX, false, true, 10U,
+                             &pverdict, &pscore) != 0 ||
+        pverdict != KIRA_MG_DENY_ANOMALY || pscore != 74) {
+        mg_proof_ring_destroy(&pring);
+        return -97;
+    }
+
+    const kira_mg_proof_ring_hdr_t *phdr = mg_proof_ring_hdr_ro(&pring);
+    if (phdr == NULL || phdr->accepted_count != 1U ||
+        phdr->rejected_count != 3U || phdr->last_generation != 1ULL) {
+        mg_proof_ring_destroy(&pring);
+        return -98;
+    }
+    mg_proof_ring_destroy(&pring);
+    if (pring.buf.ptr != NULL || pring.buf.mapped_len != 0U || pring.usable_bytes != 0U) {
+        return -98;
     }
 
     return 0;

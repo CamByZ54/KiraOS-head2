@@ -133,6 +133,90 @@ static int map_touch_phase(kira_uitouch_phase_t phase, uint32_t *out_opcode) {
 }
 
 /*
+ * Contract: uikit_sanitize_touch_event
+ *   requires:   ev != NULL, out_opcode != NULL.
+ *   ensures:    zeroes *out_opcode on error; returns 0 iff ev->touch_id <=
+ *               KIRA_UITOUCH_MAX_ID and ev->phase maps to a valid Wayland opcode.
+ *   terminates: O(1)
+ *   effects:    writes *out_opcode only.
+ */
+static int uikit_sanitize_touch_event(const kira_uitouch_event_t *ev,
+                                      uint32_t *out_opcode) {
+    if (out_opcode != NULL) {
+        *out_opcode = 0U;
+    }
+    if (ev == NULL || out_opcode == NULL) {
+        return -EINVAL;
+    }
+    if (ev->touch_id > KIRA_UITOUCH_MAX_ID) {
+        return -EINVAL;
+    }
+    return map_touch_phase(ev->phase, out_opcode);
+}
+
+/*
+ * Contract: uikit_alloc_staging_ring_tier
+ *   requires:   out_buf != NULL, out_bytes != NULL, entry_count > 0,
+ *               entry_size > 0, align is a power of two.
+ *   ensures:    zeroes *out_buf and *out_bytes on error; rejects multiply/align
+ *               overflow (-EOVERFLOW) with no 4 MiB cap. On 0, backs at least
+ *               entry_count * entry_size aligned bytes via kira_huge_alloc_tier
+ *               (2 MiB MADV_HUGEPAGE when prefer_hugepage or >= 2 MiB) passing
+ *               kira_huge_truss_buf_valid. Caller must release via kira_huge_free.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap backing into *out_buf; writes *out_bytes.
+ */
+static int uikit_alloc_staging_ring_tier(size_t entry_count,
+                                         size_t entry_size,
+                                         size_t align,
+                                         bool prefer_hugepage,
+                                         kira_huge_buf_t *out_buf,
+                                         size_t *out_bytes) {
+    if (out_buf != NULL) {
+        memset(out_buf, 0, sizeof(*out_buf));
+    }
+    if (out_bytes != NULL) {
+        *out_bytes = 0U;
+    }
+    if (out_buf == NULL || out_bytes == NULL) {
+        return -EINVAL;
+    }
+    if (entry_count == 0U || entry_size == 0U || !kira_huge_truss_is_pow2(align)) {
+        return -EINVAL;
+    }
+    if (entry_count > SIZE_MAX / entry_size) {
+        return -EOVERFLOW;
+    }
+
+    size_t raw_bytes = entry_count * entry_size;
+    size_t aligned_bytes = kira_huge_align_up(raw_bytes, align);
+    if (aligned_bytes == 0U) {
+        return -EOVERFLOW;
+    }
+
+    size_t alloc_bytes = aligned_bytes;
+    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
+        alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    kira_huge_tier_t tier = (prefer_hugepage || alloc_bytes >= KIRA_HUGEPAGE_SIZE)
+                            ? KIRA_HUGE_TIER_2M
+                            : kira_huge_select_tier(alloc_bytes);
+    if (!kira_huge_alloc_tier(alloc_bytes, tier, true, out_buf)) {
+        memset(out_buf, 0, sizeof(*out_buf));
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(out_buf, alloc_bytes)) {
+        kira_huge_free(out_buf);
+        memset(out_buf, 0, sizeof(*out_buf));
+        return -ENOMEM;
+    }
+
+    *out_bytes = aligned_bytes;
+    return 0;
+}
+
+/*
  * Contract: clamp_q16_i64_range_to_fixed24_8
  *   requires:   min_px <= max_px <= KIRA_CAMETAL_MAX_DIM.
  *   ensures:    clamps Q16.16 coordinate val to [min_px, max_px] and converts
@@ -538,12 +622,8 @@ int kira_uikit_translate_touch(const kira_uitouch_event_t *in,
     if (!is_valid_dim(surface_w) || !is_valid_dim(surface_h)) {
         return -EINVAL;
     }
-    if (in->touch_id > KIRA_UITOUCH_MAX_ID) {
-        return -EINVAL;
-    }
-
     uint32_t opcode = 0U;
-    if (map_touch_phase(in->phase, &opcode) != 0) {
+    if (uikit_sanitize_touch_event(in, &opcode) != 0) {
         return -EINVAL;
     }
 
@@ -590,12 +670,8 @@ int kira_uikit_batch_touch_frame(const kira_uitouch_event_t *events,
 
     for (uint32_t i = 0U; i < event_count; ++i) {
         const kira_uitouch_event_t *ev = &events[i];
-        if (ev->touch_id > KIRA_UITOUCH_MAX_ID) {
-            memset(out_batch, 0, sizeof(*out_batch));
-            return -EINVAL;
-        }
         uint32_t opcode = 0U;
-        if (map_touch_phase(ev->phase, &opcode) != 0) {
+        if (uikit_sanitize_touch_event(ev, &opcode) != 0) {
             memset(out_batch, 0, sizeof(*out_batch));
             return -EINVAL;
         }
@@ -824,12 +900,8 @@ int kira_uikit_transform_touch_safe(const kira_uitouch_event_t *in,
     if (rc != 0) {
         return rc;
     }
-    if (in->touch_id > KIRA_UITOUCH_MAX_ID) {
-        return -EINVAL;
-    }
-
     uint32_t opcode = 0U;
-    if (map_touch_phase(in->phase, &opcode) != 0) {
+    if (uikit_sanitize_touch_event(in, &opcode) != 0) {
         return -EINVAL;
     }
 
@@ -1004,19 +1076,16 @@ int kira_uikit_arena_init(kira_uikit_bridge_arena_t *arena,
         return -EINVAL;
     }
 
-    size_t alloc_bytes = total_bytes;
-    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
-        alloc_bytes = KIRA_HUGEPAGE_SIZE;
-    }
-
-    if (!kira_huge_alloc(alloc_bytes, true, &arena->backing)) {
+    size_t backed_bytes = 0U;
+    int alloc_rc = uikit_alloc_staging_ring_tier(total_bytes,
+                                                 1U,
+                                                 KIRA_UIKIT_ARENA_ALIGN,
+                                                 prefer_hugepage,
+                                                 &arena->backing,
+                                                 &backed_bytes);
+    if (alloc_rc != 0) {
         memset(arena, 0, sizeof(*arena));
-        return -ENOMEM;
-    }
-    if (!kira_huge_truss_buf_valid(&arena->backing, alloc_bytes)) {
-        kira_huge_free(&arena->backing);
-        memset(arena, 0, sizeof(*arena));
-        return -ENOMEM;
+        return alloc_rc;
     }
 
     uint8_t *base = (uint8_t *)arena->backing.ptr;
@@ -1024,7 +1093,7 @@ int kira_uikit_arena_init(kira_uikit_bridge_arena_t *arena,
     arena->touch_ring      = (touch_cap > 0U) ? (kira_wl_touch_msg_t *)(void *)(base + layer_bytes) : NULL;
     arena->layer_cap       = layer_cap;
     arena->touch_cap       = touch_cap;
-    arena->total_bytes     = total_bytes;
+    arena->total_bytes     = backed_bytes;
     arena->lifecycle_state = KIRA_UIKIT_STATE_LAUNCHING;
 
     return 0;
@@ -1048,7 +1117,8 @@ void kira_uikit_arena_destroy(kira_uikit_bridge_arena_t *arena) {
 /*
  * Contract: kira_uikit_arena_set_display
  *   requires:   arena != NULL, metrics != NULL.
- *   ensures:    validates metrics and stores display configuration in arena.
+ *   ensures:    rejects invalid lifecycle state (-EINVAL) and TERMINATED (-EPERM);
+ *               validates metrics and stores display configuration in arena.
  *   terminates: O(1)
  *   effects:    updates arena->display and arena->display_configured on 0.
  */
@@ -1056,6 +1126,12 @@ int kira_uikit_arena_set_display(kira_uikit_bridge_arena_t *arena,
                                  const kira_uikit_display_metrics_t *metrics) {
     if (arena == NULL || metrics == NULL) {
         return -EINVAL;
+    }
+    if (!is_valid_lifecycle_state(arena->lifecycle_state)) {
+        return -EINVAL;
+    }
+    if (arena->lifecycle_state == KIRA_UIKIT_STATE_TERMINATED) {
+        return -EPERM;
     }
     int rc = validate_display_metrics_struct(metrics);
     if (rc != 0) {
@@ -1102,7 +1178,8 @@ int kira_uikit_arena_step_lifecycle(kira_uikit_bridge_arena_t *arena,
 /*
  * Contract: kira_uikit_arena_upsert_layer
  *   requires:   arena != NULL, layer != NULL, layer->layer_id != 0.
- *   ensures:    validates layer surface and view bounds; updates matching layer_id
+ *   ensures:    rejects invalid lifecycle state (-EINVAL) and TERMINATED (-EPERM);
+ *               validates layer surface and view bounds; updates matching layer_id
  *               or appends up to layer_cap (returns -ENOSPC if full).
  *   terminates: O(layer_count)
  *   effects:    writes into arena->layers and updates arena->layer_count.
@@ -1111,6 +1188,12 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
                                   const kira_uikit_layer_desc_t *layer) {
     if (arena == NULL || layer == NULL || arena->layers == NULL) {
         return -EINVAL;
+    }
+    if (!is_valid_lifecycle_state(arena->lifecycle_state)) {
+        return -EINVAL;
+    }
+    if (arena->lifecycle_state == KIRA_UIKIT_STATE_TERMINATED) {
+        return -EPERM;
     }
     if (arena->layer_count > arena->layer_cap) {
         return -EINVAL;
@@ -1460,31 +1543,16 @@ int kira_uikit_layer_table_init(kira_uikit_layer_table_t *table,
         return -EINVAL;
     }
 
-    uint64_t raw_bytes64 = (uint64_t)capacity * (uint64_t)sizeof(kira_uikit_layer_node_t);
-#if SIZE_MAX < UINT64_MAX
-    if (raw_bytes64 > (uint64_t)SIZE_MAX) {
-        return -EOVERFLOW;
-    }
-#endif
-    size_t raw_bytes = (size_t)raw_bytes64;
-    size_t total_bytes = kira_huge_align_up(raw_bytes, KIRA_UIKIT_ARENA_ALIGN);
-    if (total_bytes == 0U) {
-        return -EOVERFLOW;
-    }
-
-    size_t alloc_bytes = total_bytes;
-    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
-        alloc_bytes = KIRA_HUGEPAGE_SIZE;
-    }
-
-    if (!kira_huge_alloc(alloc_bytes, true, &table->backing)) {
+    size_t total_bytes = 0U;
+    int alloc_rc = uikit_alloc_staging_ring_tier((size_t)capacity,
+                                                 sizeof(kira_uikit_layer_node_t),
+                                                 KIRA_UIKIT_ARENA_ALIGN,
+                                                 prefer_hugepage,
+                                                 &table->backing,
+                                                 &total_bytes);
+    if (alloc_rc != 0) {
         memset(table, 0, sizeof(*table));
-        return -ENOMEM;
-    }
-    if (!kira_huge_truss_buf_valid(&table->backing, alloc_bytes)) {
-        kira_huge_free(&table->backing);
-        memset(table, 0, sizeof(*table));
-        return -ENOMEM;
+        return alloc_rc;
     }
 
     table->nodes       = (kira_uikit_layer_node_t *)table->backing.ptr;
@@ -2007,6 +2075,11 @@ int kira_uikit_resolve_safe_view_layout(const kira_uikit_display_metrics_t *metr
     local_pt.width    = view_pt->width * scale;
     local_pt.height   = view_pt->height * scale;
 
+    if (!isfinite(local_pt.origin_x) || !isfinite(local_pt.origin_y) ||
+        !isfinite(local_pt.width) || !isfinite(local_pt.height)) {
+        return -EOVERFLOW;
+    }
+
     if (local_pt.origin_x < 0.0) {
         local_pt.origin_x = 0.0;
     }
@@ -2080,11 +2153,8 @@ int kira_uikit_gesture_process_touch(kira_uikit_gesture_tracker_t *tracker,
     if (rc != 0) {
         return rc;
     }
-    if (ev->touch_id > KIRA_UITOUCH_MAX_ID) {
-        return -EINVAL;
-    }
     uint32_t opcode = 0U;
-    if (map_touch_phase(ev->phase, &opcode) != 0) {
+    if (uikit_sanitize_touch_event(ev, &opcode) != 0) {
         return -EINVAL;
     }
     (void)opcode;
@@ -3549,5 +3619,69 @@ int kira_ios_uikit_bridge_selftest(void) {
         rect_u.width != 0U || rect_u.height != 0U) {
         return -89;
     }
+
+    /* 2 MiB MADV_HUGEPAGE staging tier helper: overflow rejection and clean free */
+    kira_huge_buf_t sbuf = { 0 };
+    size_t sbytes = 0U;
+    if (uikit_alloc_staging_ring_tier(0U, 16U, KIRA_UIKIT_ARENA_ALIGN, true, &sbuf, &sbytes) != -EINVAL ||
+        uikit_alloc_staging_ring_tier(16U, 0U, KIRA_UIKIT_ARENA_ALIGN, true, &sbuf, &sbytes) != -EINVAL ||
+        uikit_alloc_staging_ring_tier(16U, 16U, 3U, true, &sbuf, &sbytes) != -EINVAL ||
+        uikit_alloc_staging_ring_tier(SIZE_MAX, 2U, KIRA_UIKIT_ARENA_ALIGN, true, &sbuf, &sbytes) != -EOVERFLOW ||
+        uikit_alloc_staging_ring_tier(16U, 16U, KIRA_UIKIT_ARENA_ALIGN, true, NULL, &sbytes) != -EINVAL ||
+        uikit_alloc_staging_ring_tier(16U, 16U, KIRA_UIKIT_ARENA_ALIGN, true, &sbuf, NULL) != -EINVAL ||
+        sbuf.ptr != NULL || sbytes != 0U) {
+        return -90;
+    }
+    if (uikit_alloc_staging_ring_tier(1024U, sizeof(kira_wl_touch_msg_t),
+                                      KIRA_UIKIT_ARENA_ALIGN, true, &sbuf, &sbytes) != 0 ||
+        sbytes != (1024U * sizeof(kira_wl_touch_msg_t)) ||
+        !kira_huge_truss_buf_valid(&sbuf, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&sbuf);
+        return -91;
+    }
+    kira_huge_free(&sbuf);
+    if (sbuf.ptr != NULL || sbuf.mapped_len != 0U) {
+        return -91;
+    }
+
+    /* Centralized touch sanitizer */
+    uint32_t sop = 99U;
+    kira_uitouch_event_t sev = {
+        .touch_id = 0U, .x_q16 = 0, .y_q16 = 0,
+        .pressure_q16 = 65536U, .phase = KIRA_UITOUCH_PHASE_BEGAN, .timestamp_ms = 1U
+    };
+    if (uikit_sanitize_touch_event(NULL, &sop) != -EINVAL || sop != 0U ||
+        uikit_sanitize_touch_event(&sev, NULL) != -EINVAL ||
+        uikit_sanitize_touch_event(&sev, &sop) != 0 || sop != KIRA_WL_TOUCH_DOWN) {
+        return -92;
+    }
+    sev.touch_id = KIRA_UITOUCH_MAX_ID + 1U;
+    if (uikit_sanitize_touch_event(&sev, &sop) != -EINVAL || sop != 0U) {
+        return -92;
+    }
+    sev.touch_id = 0U;
+    sev.phase = (kira_uitouch_phase_t)99;
+    if (uikit_sanitize_touch_event(&sev, &sop) != -EINVAL || sop != 0U) {
+        return -92;
+    }
+
+    /* Reject arena display/layer mutations in TERMINATED or invalid lifecycle state */
+    kira_uikit_bridge_arena_t sarena;
+    if (kira_uikit_arena_init(&sarena, 2U, 2U, false) != 0) {
+        return -93;
+    }
+    if (kira_uikit_arena_step_lifecycle(&sarena, KIRA_UIKIT_EV_WILL_TERMINATE) != 0 ||
+        kira_uikit_arena_set_display(&sarena, &metrics) != -EPERM ||
+        kira_uikit_arena_upsert_layer(&sarena, &layer) != -EPERM) {
+        kira_uikit_arena_destroy(&sarena);
+        return -93;
+    }
+    sarena.lifecycle_state = (kira_uikit_lifecycle_state_t)99;
+    if (kira_uikit_arena_set_display(&sarena, &metrics) != -EINVAL ||
+        kira_uikit_arena_upsert_layer(&sarena, &layer) != -EINVAL) {
+        kira_uikit_arena_destroy(&sarena);
+        return -93;
+    }
+    kira_uikit_arena_destroy(&sarena);
     return 0;
 }

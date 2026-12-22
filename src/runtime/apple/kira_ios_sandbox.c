@@ -817,10 +817,10 @@ static bool ios_has_pct_bypass_at(const char *path, size_t pos) {
  * requires:   canon_prefix != NULL, candidate_path != NULL; if out_norm != NULL
  *             then out_cap > 0.
  * ensures:    Returns KIRA_IOS_SB_OK iff both paths are absolute, free of
- *             control chars/backslashes/percent-bypasses, and the normalized
- *             candidate_path stays strictly at or beneath canon_prefix on a
- *             segment boundary. Writes NUL-terminated normalized path to
- *             out_norm when provided.
+ *             double slashes ('//'), control chars/backslashes/percent-bypasses
+ *             (including %00/%2e/%2f/%5c), and the normalized candidate_path
+ *             stays strictly at or beneath canon_prefix on a segment boundary.
+ *             Writes NUL-terminated normalized path to out_norm when provided.
  * terminates: O(min(|canon_prefix| + |candidate_path|, 2 * KIRA_IOS_CONTAIN_PATH_MAX))
  * effects:    writes out_norm[0..out_cap-1] if non-NULL.
  */
@@ -876,14 +876,9 @@ static int ios_check_container_path_contained(const char *canon_prefix,
         if (i >= KIRA_IOS_CONTAIN_PATH_MAX) {
             return KIRA_IOS_SB_ERR_ARGS;
         }
-        while (candidate_path[i] == '/') {
-            i++;
-            if (i >= KIRA_IOS_CONTAIN_PATH_MAX) {
-                return KIRA_IOS_SB_ERR_ARGS;
-            }
-        }
-        if (candidate_path[i] == '\0') {
-            break;
+        if (candidate_path[i] == '/') {
+            /* Fail closed on double slashes ('//') in candidate paths */
+            return KIRA_IOS_SB_ERR_ARGS;
         }
 
         seg_start = i;
@@ -899,6 +894,12 @@ static int ios_check_container_path_contained(const char *canon_prefix,
         seg_len = i - seg_start;
         if (seg_len == 0U || seg_len > KIRA_IOS_CONTAIN_SEG_MAX) {
             return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (candidate_path[i] == '/') {
+            i++;
+            if (i >= KIRA_IOS_CONTAIN_PATH_MAX) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
         }
 
         if (seg_len == 1U && candidate_path[seg_start] == '.') {
@@ -1230,6 +1231,9 @@ int kira_ios_sandbox_selftest(void) {
 
     return 0;
 }
+
+/* Forward declaration for 2 MiB audit ring & deny-precedence selftest. */
+static int ios_selftest_deny_and_audit_ring(void);
 
 /* ============================================================================
  * iOS App Container & App Group Boundary Hardening
@@ -4785,6 +4789,226 @@ int kira_ios_sandbox_seccomp_seatbelt_selftest(void) {
     explicit_bzero(k_c, sizeof(k_c));
 #endif /* __linux__ */
 
+    if (ios_selftest_deny_and_audit_ring() != KIRA_IOS_SB_OK) {
+        return -87;
+    }
+
+    return KIRA_IOS_SB_OK;
+}
+
+/* ============================================================================
+ * 2 MiB HugePage Audit / Proof Ring Helper
+ * ============================================================================ */
+
+typedef struct {
+    uint64_t seq;
+    uint32_t op_code;
+    int32_t  verdict;
+    uint32_t ent_mask;
+    uint32_t flags;
+} kira_ios_audit_entry_t;
+
+typedef struct {
+    kira_huge_buf_t         backing;
+    kira_ios_audit_entry_t *entries;
+    size_t                  capacity;
+    size_t                  write_idx;
+    size_t                  count;
+} kira_ios_audit_ring_t;
+
+/*
+ * Initializes a 2 MiB MADV_HUGEPAGE-backed audit/proof ring buffer.
+ * requires:   ring != NULL.
+ * ensures:    On KIRA_IOS_SB_OK, ring->backing is valid (2 MiB-aligned via
+ *             kira_huge_alloc_tier), ring->entries != NULL, and
+ *             ring->capacity > 0. On error, *ring is zeroed and no mapping leaks.
+ * terminates: O(1)
+ * effects:    allocates hugepage-backed memory into *ring.
+ */
+static int ios_audit_ring_init(kira_ios_audit_ring_t *ring, size_t min_bytes) {
+    size_t req_bytes;
+
+    if (!ring) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    memset(ring, 0, sizeof(*ring));
+
+    req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE)
+                    ? KIRA_HUGEPAGE_SIZE
+                    : kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (req_bytes == 0U || req_bytes < sizeof(kira_ios_audit_entry_t)) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &ring->backing) ||
+        !kira_huge_truss_buf_valid(&ring->backing, req_bytes)) {
+        kira_huge_free(&ring->backing);
+        return KIRA_IOS_SB_ERR_FULL;
+    }
+
+    ring->entries   = (kira_ios_audit_entry_t *)ring->backing.ptr;
+    ring->capacity  = req_bytes / sizeof(kira_ios_audit_entry_t);
+    ring->write_idx = 0U;
+    ring->count     = 0U;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Appends an audit/proof record into the ring buffer, overwriting oldest on wrap.
+ * requires:   ring != NULL, ring->entries != NULL, ring->capacity > 0.
+ * ensures:    Writes entry at slot (prev write_idx % capacity); advances
+ *             write_idx and saturates count at capacity.
+ * terminates: O(1)
+ * effects:    mutates *ring and one slot in ring->entries.
+ */
+static int ios_audit_ring_record(kira_ios_audit_ring_t *ring,
+                                 uint32_t op_code,
+                                 int32_t verdict,
+                                 uint32_t ent_mask,
+                                 uint32_t flags) {
+    size_t slot;
+    kira_ios_audit_entry_t *e;
+
+    if (!ring || !ring->entries || ring->capacity == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    slot = ring->write_idx % ring->capacity;
+    e = &ring->entries[slot];
+    ring->write_idx++;
+    e->seq      = (uint64_t)ring->write_idx;
+    e->op_code  = op_code;
+    e->verdict  = verdict;
+    e->ent_mask = ent_mask;
+    e->flags    = flags;
+    if (ring->count < ring->capacity) {
+        ring->count++;
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Releases hugepage backing memory for an audit/proof ring buffer.
+ * requires:   none (NULL is a no-op).
+ * ensures:    ring->backing.ptr == NULL, ring->entries == NULL, counts zeroed.
+ * terminates: O(1)
+ * effects:    frees ring->backing via kira_huge_free().
+ */
+static void ios_audit_ring_destroy(kira_ios_audit_ring_t *ring) {
+    if (!ring) {
+        return;
+    }
+    kira_huge_free(&ring->backing);
+    ring->entries   = NULL;
+    ring->capacity  = 0U;
+    ring->write_idx = 0U;
+    ring->count     = 0U;
+}
+
+/*
+ * Focused selftest verifying deny-overrides-allow entitlement/policy rules,
+ * container-escape rejection ('..', '//', %00, %2e, control chars, backslash),
+ * and 2 MiB hugepage audit/proof ring allocation/recording/cleanup.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error on failure;
+ *             no hugepage mapping leaks on any return path.
+ * terminates: O(1)
+ * effects:    allocates and frees a temporary 2 MiB audit ring.
+ */
+static int ios_selftest_deny_and_audit_ring(void) {
+    static const char k_root[] = "/private/var/mobile/Containers/Data/Application/app-audit";
+    kira_ios_audit_ring_t ring;
+    kira_ios_sandbox_policy_t pol_allow;
+    kira_ios_sandbox_policy_t pol_deny;
+    kira_ios_sandbox_policy_t pol_eff;
+    uint32_t eff_mask = 0U;
+    int rc;
+
+    if (ios_audit_ring_init(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_IOS_SB_OK) {
+        return -90;
+    }
+    if (!kira_huge_truss_buf_valid(&ring.backing, KIRA_HUGEPAGE_SIZE) ||
+        ring.capacity < 1024U) {
+        ios_audit_ring_destroy(&ring);
+        return -91;
+    }
+
+    /* Deny-overrides-allow on entitlement bitmask */
+    rc = ios_eval_entitlement_bitmask(
+        KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_CLIENT | KIRA_IOS_ENT_DEVICE_CAMERA,
+        KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_CLIENT | KIRA_IOS_ENT_DEVICE_CAMERA,
+        KIRA_IOS_ENT_NET_CLIENT | KIRA_IOS_ENT_DEVICE_CAMERA,
+        &eff_mask);
+    (void)ios_audit_ring_record(&ring, 1U, rc, eff_mask, 0U);
+    if (rc != KIRA_IOS_SB_OK || eff_mask != KIRA_IOS_ENT_APP_SANDBOX) {
+        ios_audit_ring_destroy(&ring);
+        return -92;
+    }
+
+    /* Ungranted entitlement is stripped */
+    rc = ios_eval_entitlement_bitmask(
+        KIRA_IOS_ENT_APP_SANDBOX | KIRA_IOS_ENT_NET_SERVER,
+        KIRA_IOS_ENT_APP_SANDBOX,
+        0U,
+        &eff_mask);
+    if (rc != KIRA_IOS_SB_OK || eff_mask != KIRA_IOS_ENT_APP_SANDBOX) {
+        ios_audit_ring_destroy(&ring);
+        return -93;
+    }
+
+    /* Deny-precedence across policy intersection */
+    if (kira_ios_sandbox_init_default(&pol_allow) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_init_default(&pol_deny) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&pol_allow, "com.apple.security.network.client", true) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_apply_entitlement(&pol_deny, "com.apple.security.network.client", false) != KIRA_IOS_SB_OK ||
+        kira_ios_sandbox_intersect(&pol_allow, &pol_deny, &pol_eff) != KIRA_IOS_SB_OK) {
+        ios_audit_ring_destroy(&ring);
+        return -94;
+    }
+    if ((pol_eff.entitlement_flags & KIRA_IOS_ENT_NET_CLIENT) != 0U ||
+        (pol_eff.landlock_net_allow & KIRA_IOS_LL_NET_CONNECT_TCP) != 0ULL ||
+        (pol_eff.landlock_net_deny & KIRA_IOS_LL_NET_CONNECT_TCP) == 0ULL) {
+        ios_audit_ring_destroy(&ring);
+        return -95;
+    }
+
+    /* Container-escape rejection: '..', '//', %00, %2e%2e, ctrl byte, backslash */
+    if (ios_check_container_path_contained(
+            k_root,
+            "/private/var/mobile/Containers/Data/Application/app-audit/../other/Documents/a",
+            NULL, 0U) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_check_container_path_contained(
+            k_root,
+            "/private/var/mobile/Containers/Data/Application/app-audit//Documents/a",
+            NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_check_container_path_contained(
+            k_root,
+            "/private/var/mobile/Containers/Data/Application/app-audit/Documents/a%00.txt",
+            NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_check_container_path_contained(
+            k_root,
+            "/private/var/mobile/Containers/Data/Application/app-audit/Documents/%2e%2e/x",
+            NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_check_container_path_contained(
+            k_root,
+            "/private/var/mobile/Containers/Data/Application/app-audit/Documents/a\\b",
+            NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        kira_ios_sandbox_guard_container_path("Documents//a.txt") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_container_path("Documents/../etc/passwd") != KIRA_IOS_SB_ERR_DENIED ||
+        kira_ios_sandbox_guard_container_path("Library/Keychains/db") != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -96;
+    }
+
+    (void)ios_audit_ring_record(&ring, 2U, KIRA_IOS_SB_ERR_DENIED, pol_eff.entitlement_flags, 1U);
+    if (ring.count != 2U || ring.entries[0].seq != 1U || ring.entries[1].verdict != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -97;
+    }
+
+    ios_audit_ring_destroy(&ring);
+    if (ring.backing.ptr != NULL || ring.entries != NULL || ring.count != 0U) {
+        return -98;
+    }
     return KIRA_IOS_SB_OK;
 }
 

@@ -22,6 +22,28 @@
 #define KIRA_PLIST_SMALL_STATE_BYTES 256u
 #define KIRA_PLIST_SMALL_OBJ_THRESH  1024u
 
+/*
+ * Contract: plist_stage_arena_alloc
+ *   requires:   out != NULL and min_bytes > 0.
+ *   ensures:    allocates a >= max(min_bytes, KIRA_HUGEPAGE_SIZE) byte staging arena via
+ *               kira_huge_alloc_tier(KIRA_HUGE_TIER_2M) and verifies postconditions with
+ *               kira_huge_truss_buf_valid; on failure, *out is freed and zeroed.
+ *   terminates: O(1) syscall.
+ *   effects:    allocates a 2 MiB MADV_HUGEPAGE arena into *out (caller frees via kira_huge_free).
+ */
+static int plist_stage_arena_alloc(size_t min_bytes, bool zero_init, kira_huge_buf_t *out) {
+    if (out == NULL || min_bytes == 0u) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    size_t alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, zero_init, out) ||
+        !kira_huge_truss_buf_valid(out, alloc_bytes)) {
+        kira_huge_free(out);
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    return KIRA_PLIST_OK;
+}
+
 /* ---------------- Common helpers ---------------- */
 
 /*
@@ -393,7 +415,7 @@ static bool valid_int_width(uint8_t w) {
  *   requires:   ctx != NULL, small_buf != NULL, small_cap >= KIRA_PLIST_SMALL_STATE_BYTES,
  *               0 < num_objects <= KIRA_PLIST_MAX_OBJS.
  *   ensures:    initializes zeroed 2-bit-per-object state table in small_buf (for small plists)
- *               or in a 2 MiB MADV_HUGEPAGE arena via kira_huge_alloc (for large plists).
+ *               or in a 2 MiB MADV_HUGEPAGE arena via plist_stage_arena_alloc (for large plists).
  *   terminates: O(1) syscall or O(small_cap) memset.
  *   effects:    mutates *ctx and small_buf; may allocate 2 MiB MADV_HUGEPAGE arena.
  */
@@ -414,8 +436,7 @@ static int bplist_val_ctx_init(bplist_val_ctx_t *ctx, uint8_t *small_buf, size_t
         ctx->uses_arena = false;
         return KIRA_PLIST_OK;
     }
-    size_t alloc_bytes = (need_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : need_bytes;
-    if (!kira_huge_alloc(alloc_bytes, true, &ctx->arena) || ctx->arena.ptr == NULL) {
+    if (plist_stage_arena_alloc(need_bytes, true, &ctx->arena) != KIRA_PLIST_OK) {
         return KIRA_PLIST_ERR_OVERFLOW;
     }
     ctx->state = (uint8_t *)ctx->arena.ptr;
@@ -911,7 +932,8 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
             uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (count > tr->num_objects || count > (limit - start) / ref_sz) {
+            if (ref_sz == 0u || count > tr->num_objects ||
+                count > (limit - start) / ref_sz) {
                 return KIRA_PLIST_ERR_OVERFLOW;
             }
             for (uint64_t i = 0; i < count; i++) {
@@ -927,7 +949,8 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
             if (rc != KIRA_PLIST_OK) return rc;
             uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (count > tr->num_objects || count > (limit - start) / (2u * ref_sz)) {
+            if (ref_sz == 0u || count > tr->num_objects ||
+                count > (limit - start) / (2u * ref_sz)) {
                 return KIRA_PLIST_ERR_OVERFLOW;
             }
             uint64_t vals_start = start + count * ref_sz;
@@ -3170,10 +3193,15 @@ static int doc_bplist_decode_obj(const uint8_t *buf, const bplist_trailer_t *tr,
     if (depth > KIRA_PLIST_MAX_DEPTH) {
         return KIRA_PLIST_ERR_DEPTH;
     }
+    const uint32_t obj_visiting = UINT32_MAX - 1u;
+    if (obj_map[obj_idx] == obj_visiting) {
+        return KIRA_PLIST_ERR_DEPTH;
+    }
     if (obj_map[obj_idx] != UINT32_MAX) {
         *idx_out = obj_map[obj_idx];
         return KIRA_PLIST_OK;
     }
+    obj_map[obj_idx] = obj_visiting;
 
     uint64_t off = 0u;
     int rc = bplist_get_offset(buf, tr, obj_idx, &off);
@@ -3360,9 +3388,12 @@ static int doc_parse_bplist(const uint8_t *buf, size_t len, kira_plist_doc_t *do
             return KIRA_PLIST_ERR_OVERFLOW;
         }
         size_t map_bytes = (size_t)tr.num_objects * sizeof(uint32_t);
-        size_t alloc_bytes = (map_bytes < KIRA_HUGEPAGE_SIZE && len >= KIRA_HUGEPAGE_SIZE)
-                             ? KIRA_HUGEPAGE_SIZE : map_bytes;
-        if (!kira_huge_alloc(alloc_bytes, false, &map_arena) || map_arena.ptr == NULL) {
+        if (map_bytes >= KIRA_HUGEPAGE_SIZE || len >= KIRA_HUGEPAGE_SIZE) {
+            rc = plist_stage_arena_alloc(map_bytes, false, &map_arena);
+            if (rc != KIRA_PLIST_OK) {
+                return rc;
+            }
+        } else if (!kira_huge_alloc(map_bytes, false, &map_arena) || map_arena.ptr == NULL) {
             return KIRA_PLIST_ERR_OVERFLOW;
         }
         obj_map = (uint32_t *)map_arena.ptr;
@@ -5313,6 +5344,53 @@ int kira_plist_selftest(void) {
     };
     if (kira_plist_parse_buf(bplist_self_cycle, sizeof(bplist_self_cycle), &info) != KIRA_PLIST_ERR_DEPTH) {
         return -39;
+    }
+
+    /* Out-of-bounds object reference in bplist00 (array(1) -> ref 5, num_objects=1) must fail */
+    static const uint8_t bplist_oob_ref[] = {
+        'b','p','l','i','s','t','0','0',
+        0xA1, 0x05,       /* obj 0 @ 8: array(1) -> OOB obj 5 */
+        0x08,             /* offset table @ 10 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,1,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,10
+    };
+    if (kira_plist_parse_buf(bplist_oob_ref, sizeof(bplist_oob_ref), &info) != KIRA_PLIST_ERR_OVERFLOW) {
+        return -40;
+    }
+
+    /* Out-of-bounds offset-table entry (>= offset_table_offset) must fail */
+    static const uint8_t bplist_oob_off[] = {
+        'b','p','l','i','s','t','0','0',
+        0x09, 0x00,       /* obj 0 @ 8: true */
+        0x20,             /* offset table @ 10: OOB offset 32 >= 10 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,1,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,10
+    };
+    if (kira_plist_parse_buf(bplist_oob_off, sizeof(bplist_oob_off), &info) != KIRA_PLIST_ERR_OVERFLOW) {
+        return -41;
+    }
+
+    /* Verify kira_huge_alloc_tier (2 MiB MADV_HUGEPAGE) staging arena helper and clean free */
+    kira_huge_buf_t stage = { NULL, 0u, false };
+    if (plist_stage_arena_alloc(KIRA_MTHP_64K_SIZE, true, &stage) != KIRA_PLIST_OK ||
+        !kira_huge_truss_buf_valid(&stage, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&stage);
+        return -42;
+    }
+    uint8_t *sbytes = (uint8_t *)stage.ptr;
+    sbytes[0] = 0x5Au;
+    sbytes[KIRA_HUGEPAGE_SIZE - 1u] = 0xA5u;
+    if (sbytes[0] != 0x5Au || sbytes[KIRA_HUGEPAGE_SIZE - 1u] != 0xA5u) {
+        kira_huge_free(&stage);
+        return -42;
+    }
+    kira_huge_free(&stage);
+    if (stage.ptr != NULL) {
+        return -42;
     }
 
     return 0;

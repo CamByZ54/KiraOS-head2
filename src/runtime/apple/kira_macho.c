@@ -979,10 +979,14 @@ kira_macho_format_t kira_macho_detect_format(const uint8_t *buf, size_t len) {
 
 /*
  * Contract: kira_macho_parse_slice
- *   requires:   buf != NULL, out != NULL.
- *   ensures:    validates Mach-O header and load commands within len; populates *out on OK.
- *   terminates: O(ncmds) bounded by KIRA_MACHO_MAX_LOAD_CMDS.
- *   effects:    writes *out.
+ *   requires:   buf != NULL, out != NULL, len <= SIZE_MAX (no 4 MiB cap).
+ *   ensures:    zero heap allocation and < 64 KiB stack frame. Validates
+ *               MH_MAGIC_64, 8-byte aligned load commands within len,
+ *               subtraction-safe segment/section VM and file bounds, W^X flags,
+ *               and __LINKEDIT containment/non-overlap; populates *out on
+ *               KIRA_MACHO_OK and zeroes *out on any error.
+ *   terminates: O(ncmds + sum(nsects)) bounded by KIRA_MACHO_MAX_LOAD_CMDS.
+ *   effects:    writes *out only; never mutates buf.
  */
 int kira_macho_parse_slice(const uint8_t *buf, size_t len, kira_macho_slice_t *out) {
     if (!buf || !out) {
@@ -3252,11 +3256,87 @@ static int kira_macho_validate_arena_layout(const kira_macho_slice_t *slice,
 }
 
 /*
+ * Contract: macho_stage_verify_2m_arena
+ *   requires:   image_buf != NULL, image_len >= KIRA_MACHO_HEADER64_SIZE,
+ *               out_slice != NULL, out_aligned_span != NULL,
+ *               out_entry_vaddr != NULL, out_digest != NULL.
+ *   ensures:    no 4 MiB cap and < 64 KiB stack frame. Allocates a 2 MiB-aligned
+ *               MADV_HUGEPAGE staging arena via kira_huge_alloc_tier (with safe
+ *               heap fallback when mmap is unavailable), tracks explicit
+ *               stage.mapped_len (exported via out_mapped_len when non-NULL),
+ *               copies image_buf into staging, parses Mach-O64 headers/commands,
+ *               and verifies non-overlapping segment bounds, W^X policy,
+ *               __LINKEDIT containment, and deterministic replay digest.
+ *               Always releases stage via kira_huge_free before returning.
+ *   terminates: bounded by image_len copy, KIRA_MACHO_MAX_LOAD_CMDS, and
+ *               KIRA_MACHO_MAX_SEGMENTS^2.
+ *   effects:    temporarily allocates/frees a tiered staging arena; writes
+ *               *out_slice, *out_aligned_span, *out_entry_vaddr, *out_digest,
+ *               and optionally *out_mapped_len.
+ */
+static int macho_stage_verify_2m_arena(const uint8_t *image_buf,
+                                       uint64_t image_len,
+                                       kira_macho_slice_t *out_slice,
+                                       uint64_t *out_aligned_span,
+                                       uint64_t *out_entry_vaddr,
+                                       uint64_t *out_digest,
+                                       size_t *out_mapped_len) {
+    if (!image_buf || !out_slice || !out_aligned_span ||
+        !out_entry_vaddr || !out_digest) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (out_mapped_len) {
+        *out_mapped_len = 0U;
+    }
+    if (image_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+    if (image_len > (uint64_t)(SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U))) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    size_t stage_len = kira_huge_align_up((size_t)image_len, KIRA_HUGEPAGE_SIZE);
+    if (stage_len < KIRA_HUGEPAGE_SIZE || stage_len < (size_t)image_len) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    kira_huge_buf_t stage;
+    memset(&stage, 0, sizeof(stage));
+    if (!kira_huge_alloc_tier(stage_len, KIRA_HUGE_TIER_2M, true, &stage) ||
+        !kira_huge_truss_buf_valid(&stage, stage_len)) {
+        kira_huge_free(&stage);
+        return KIRA_MACHO_ERR_IO;
+    }
+    if (out_mapped_len) {
+        *out_mapped_len = stage.mapped_len;
+    }
+
+    memcpy(stage.ptr, image_buf, (size_t)image_len);
+
+    int rc = kira_macho_parse_slice((const uint8_t *)stage.ptr,
+                                    (size_t)image_len,
+                                    out_slice);
+    if (rc == KIRA_MACHO_OK) {
+        rc = kira_macho_validate_arena_layout(out_slice,
+                                              image_len,
+                                              4096ULL,
+                                              out_aligned_span,
+                                              out_entry_vaddr,
+                                              out_digest);
+    }
+
+    kira_huge_free(&stage);
+    return rc;
+}
+
+/*
  * Contract: kira_macho_selftest
  *   requires:   none.
- *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass.
+ *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass, including
+ *               header/fat parsing, W^X and __LINKEDIT checks, chained fixups,
+ *               and 2 MiB MADV_HUGEPAGE staging verification with zero leaks.
  *   terminates: bounded deterministic test suite.
- *   effects:    creates/unlinks temporary file in /tmp and allocates/frees test arena.
+ *   effects:    creates/unlinks temporary file in /tmp and allocates/frees test arenas.
  */
 int kira_macho_selftest(void) {
     uint8_t bin[256];
@@ -3936,6 +4016,72 @@ int kira_macho_selftest(void) {
             !chained_delta_stride_guard(4ULL, 4ULL, 64ULL, 4096ULL, &next_off) ||
             next_off != 80ULL) {
             return -47;
+        }
+    }
+
+    /* 2 MiB MADV_HUGEPAGE staging verification selftest (valid, truncated, overlapping) */
+    {
+        uint8_t st_img[256];
+        memset(st_img, 0, sizeof(st_img));
+
+        /* Minimal valid arm64 Mach-O64 image with one __TEXT segment */
+        write_le32_st(st_img + 0U, KIRA_MACHO_MAGIC_64);
+        write_le32_st(st_img + 4U, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(st_img + 8U, KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL);
+        write_le32_st(st_img + 12U, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(st_img + 16U, 1U);
+        write_le32_st(st_img + 20U, 72U);
+        write_le32_st(st_img + 24U, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+        write_le32_st(st_img + 32U, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(st_img + 36U, 72U);
+        memcpy(st_img + 40U, "__TEXT", 6U);
+        write_le64_st(st_img + 56U, 0x100000000ULL);
+        write_le64_st(st_img + 64U, 0x4000ULL);
+        write_le64_st(st_img + 72U, 0ULL);
+        write_le64_st(st_img + 80U, 256ULL);
+        write_le32_st(st_img + 88U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(st_img + 92U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+
+        kira_macho_slice_t st_slice;
+        uint64_t st_span = 0ULL;
+        uint64_t st_entry = 0ULL;
+        uint64_t st_digest = 0ULL;
+        size_t st_mapped = 0U;
+
+        if (macho_stage_verify_2m_arena(st_img, sizeof(st_img), &st_slice,
+                                        &st_span, &st_entry, &st_digest,
+                                        &st_mapped) != KIRA_MACHO_OK ||
+            st_span != (uint64_t)KIRA_HUGEPAGE_SIZE ||
+            st_digest == 0ULL ||
+            (st_mapped != 0U && st_mapped < KIRA_HUGEPAGE_SIZE)) {
+            return -48;
+        }
+
+        /* Negative: truncated segment payload (image_len < seg->filesize) */
+        if (macho_stage_verify_2m_arena(st_img, 128ULL, &st_slice,
+                                        &st_span, &st_entry, &st_digest,
+                                        &st_mapped) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+            return -49;
+        }
+
+        /* Negative: overlapping LC_SEGMENT_64 VM ranges */
+        write_le32_st(st_img + 16U, 2U);
+        write_le32_st(st_img + 20U, 144U);
+        write_le32_st(st_img + 104U, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(st_img + 108U, 72U);
+        memcpy(st_img + 112U, "__DATA", 6U);
+        write_le64_st(st_img + 128U, 0x100002000ULL); /* overlaps __TEXT [0x100000000, +0x4000) */
+        write_le64_st(st_img + 136U, 0x4000ULL);
+        write_le64_st(st_img + 144U, 0ULL);
+        write_le64_st(st_img + 152U, 0ULL);
+        write_le32_st(st_img + 160U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        write_le32_st(st_img + 164U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+
+        if (macho_stage_verify_2m_arena(st_img, sizeof(st_img), &st_slice,
+                                        &st_span, &st_entry, &st_digest,
+                                        &st_mapped) != KIRA_MACHO_ERR_SEG_BOUNDS) {
+            return -50;
         }
     }
 

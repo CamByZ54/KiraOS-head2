@@ -139,8 +139,9 @@ static void copy_str(char *dst, size_t dst_cap, const char *src) {
  * Contract: alloc_huge_stage_arena
  *   requires:   out != NULL, needed > 0, needed <= KIRA_IPA_EXTRACT_MAX_BYTES.
  *   ensures:    on true, out->ptr != NULL and allocated size >= max(needed, 2 MiB)
- *               backed by kira_huge_alloc (MADV_HUGEPAGE on POSIX, no 4 MiB cap);
- *               writes allocated capacity to *out_cap if non-NULL.
+ *               backed by kira_huge_alloc_tier (KIRA_HUGE_TIER_2M, MADV_HUGEPAGE on
+ *               POSIX, no 4 MiB cap); writes allocated capacity to *out_cap if non-NULL;
+ *               on false, out is cleared via kira_huge_free.
  *   terminates: O(1) syscall
  *   effects:    allocates virtual memory into *out and writes *out_cap.
  */
@@ -158,10 +159,10 @@ static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *
     alloc_sz = (needed < KIRA_HUGEPAGE_SIZE)
              ? KIRA_HUGEPAGE_SIZE
              : kira_huge_align_up(needed, KIRA_HUGEPAGE_SIZE);
-    if (alloc_sz == 0U) {
+    if (alloc_sz == 0U || alloc_sz > KIRA_IPA_EXTRACT_MAX_BYTES) {
         return false;
     }
-    if (!kira_huge_alloc(alloc_sz, true, out) ||
+    if (!kira_huge_alloc_tier(alloc_sz, KIRA_HUGE_TIER_2M, true, out) ||
         !kira_huge_truss_buf_valid(out, alloc_sz)) {
         kira_huge_free(out);
         return false;
@@ -175,8 +176,10 @@ static bool alloc_huge_stage_arena(size_t needed, kira_huge_buf_t *out, size_t *
 /*
  * Contract: is_zip_bomb_entry
  *   requires:   none.
- *   ensures:    returns true iff entry sizes exceed KIRA_IPA_EXTRACT_MAX_BYTES or
- *               Deflate compression ratio exceeds KIRA_IPA_MAX_DEFLATE_RATIO.
+ *   ensures:    returns true iff entry sizes exceed KIRA_IPA_EXTRACT_MAX_BYTES,
+ *               comp_sz exceeds archive_len, Deflate has comp_sz == 0 with uncomp_sz > 0,
+ *               or Deflate ratio exceeds KIRA_IPA_MAX_DEFLATE_RATIO above 1 MiB
+ *               (no 4 MiB cap).
  *   terminates: O(1)
  *   effects:    none (pure)
  */
@@ -189,10 +192,10 @@ static bool is_zip_bomb_entry(uint16_t method, uint32_t comp_sz,
     if ((uint64_t)comp_sz > (uint64_t)archive_len) {
         return true;
     }
+    if (method == 8U && uncomp_sz > 0U && comp_sz == 0U) {
+        return true;
+    }
     if (method == 8U && uncomp_sz > (1024U * 1024U)) {
-        if (comp_sz == 0U) {
-            return true;
-        }
         if ((uint64_t)uncomp_sz > (uint64_t)comp_sz * (uint64_t)KIRA_IPA_MAX_DEFLATE_RATIO) {
             return true;
         }
@@ -532,6 +535,10 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
             if (c == '\0' || c == '\\' || c == ':' || c < 0x20U || c == 0x7FU) {
                 return 0;
             }
+            /* Reject stray UTF-8 continuation bytes (0x80..0xBF) */
+            if (c >= 0x80U && c <= 0xBFU) {
+                return 0;
+            }
             /* Reject invalid/overlong UTF-8 lead bytes (0xC0, 0xC1, 0xF5..0xFF) */
             if (c == 0xC0U || c == 0xC1U || c >= 0xF5U) {
                 return 0;
@@ -546,17 +553,21 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
                 if ((i + 1U) >= len || (name[i + 1U] & 0xC0U) != 0x80U) {
                     return 0;
                 }
+                i += 1U;
             } else if (c >= 0xE0U && c <= 0xEFU) {
                 if ((i + 2U) >= len ||
                     (name[i + 1U] & 0xC0U) != 0x80U ||
                     (name[i + 2U] & 0xC0U) != 0x80U) {
                     return 0;
                 }
-                uint8_t c1 = name[i + 1U];
-                if ((c == 0xE0U && c1 < 0xA0U) ||
-                    (c == 0xEDU && c1 >= 0xA0U)) {
-                    return 0;
+                {
+                    uint8_t c1 = name[i + 1U];
+                    if ((c == 0xE0U && c1 < 0xA0U) ||
+                        (c == 0xEDU && c1 >= 0xA0U)) {
+                        return 0;
+                    }
                 }
+                i += 2U;
             } else if (c >= 0xF0U && c <= 0xF4U) {
                 if ((i + 3U) >= len ||
                     (name[i + 1U] & 0xC0U) != 0x80U ||
@@ -564,11 +575,14 @@ int kira_ipa_is_safe_entry(const uint8_t *name, size_t len) {
                     (name[i + 3U] & 0xC0U) != 0x80U) {
                     return 0;
                 }
-                uint8_t c1 = name[i + 1U];
-                if ((c == 0xF0U && c1 < 0x90U) ||
-                    (c == 0xF4U && c1 >= 0x90U)) {
-                    return 0;
+                {
+                    uint8_t c1 = name[i + 1U];
+                    if ((c == 0xF0U && c1 < 0x90U) ||
+                        (c == 0xF4U && c1 >= 0x90U)) {
+                        return 0;
+                    }
                 }
+                i += 3U;
             }
         }
         if (c == '/') {
@@ -663,7 +677,7 @@ static bool parse_payload_entry(const uint8_t *name, size_t len,
  *               and single Payload/<App>.app/ bundle; populates *out and optional
  *               2 MiB MADV_HUGEPAGE-backed *cd_index; zeroes outputs on error.
  *   terminates: O(len_eocd_scan + total_entries) bounded by KIRA_IPA_MAX_CD_ENTRIES.
- *   effects:    writes *out; allocates cd_index->arena via kira_huge_alloc if non-NULL.
+ *   effects:    writes *out; allocates cd_index->arena via kira_huge_alloc_tier if non-NULL.
  */
 static int scan_buffer_impl(const uint8_t *buf, size_t len,
                             kira_ipa_info_t *out,
@@ -1351,7 +1365,7 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
  *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) and
  *               extracts/inflates the ZIP entry into it; frees arena on error.
  *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
- *   effects:    allocates out_arena via kira_huge_alloc and writes *out_len.
+ *   effects:    allocates out_arena via kira_huge_alloc_tier and writes *out_len.
  */
 int kira_ipa_extract_entry_huge(const uint8_t *buf, size_t len,
                                 uint32_t lfh_offset,
@@ -3902,6 +3916,33 @@ int kira_ipa_selftest(void) {
             if (kira_ipa_scan_buffer(zip, off, &info) != KIRA_IPA_ERR_BAD_ZIP) {
                 return -55;
             }
+        }
+    }
+
+    /* 10. UTF-8 continuation hygiene, zero-comp Deflate guard, and 2 MiB tier teardown */
+    {
+        const uint8_t valid_utf8[] = {'P','a','y','l','o','a','d','/','A','.','a','p','p','/',0xC3U,0xA9U};
+        const uint8_t stray_cont[] = {'P','a','y','l','o','a','d','/','A','.','a','p','p','/',0x80U,'x'};
+        kira_huge_buf_t tier_buf;
+        size_t tier_cap = 0U;
+
+        if (kira_ipa_is_safe_entry(valid_utf8, sizeof(valid_utf8)) != 1 ||
+            kira_ipa_is_safe_entry(stray_cont, sizeof(stray_cont)) != 0) {
+            return -57;
+        }
+        if (!is_zip_bomb_entry(8U, 0U, 16U, 64U) ||
+            is_zip_bomb_entry(8U, 0U, 0U, 64U)) {
+            return -58;
+        }
+        if (!alloc_huge_stage_arena(KIRA_HUGEPAGE_SIZE, &tier_buf, &tier_cap) ||
+            tier_cap < KIRA_HUGEPAGE_SIZE ||
+            !ipa_staging_is_hugepage_aligned(&tier_buf, KIRA_HUGEPAGE_SIZE)) {
+            kira_huge_free(&tier_buf);
+            return -59;
+        }
+        kira_huge_free(&tier_buf);
+        if (tier_buf.ptr != NULL || tier_buf.mapped_len != 0U) {
+            return -60;
         }
     }
 

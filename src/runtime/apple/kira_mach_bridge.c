@@ -428,7 +428,9 @@ static bool is_valid_reply_disp(uint32_t disp) {
 /*
  * Verify that held port rights satisfy a requested Mach port disposition.
  * requires:   entry != NULL.
- * ensures:    returns KIRA_MACH_OK iff entry->rights_mask and refcounts permit disp.
+ * ensures:    returns KIRA_MACH_OK iff entry is active, reserved == 0, not dead-name-only,
+ *             rights_mask has only valid bits, and backing refcounts permit disp;
+ *             fails closed with DEAD_NAME/NO_RIGHT/DISPOSITION otherwise.
  * terminates: O(1)
  * effects:    none (read-only).
  */
@@ -437,13 +439,19 @@ static kira_mach_err_t check_port_disp_rights(const kira_mach_arena_port_t *entr
     if (entry == NULL || !entry->active) {
         return KIRA_MACH_ERR_NOT_FOUND;
     }
-    if ((entry->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+    if (entry->reserved != 0u || (entry->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
         return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (entry->rights_mask == KIRA_MACH_RIGHT_DEAD_NAME ||
+        (entry->dead_name_refs > 0u && entry->send_refs == 0u &&
+         entry->receive_refs == 0u && entry->send_once_refs == 0u)) {
+        return KIRA_MACH_ERR_DEAD_NAME;
     }
     switch (disp) {
     case KIRA_MACH_MSG_TYPE_MAKE_SEND:
     case KIRA_MACH_MSG_TYPE_MAKE_SEND_ONCE:
-        return ((entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) != 0u)
+        return ((entry->rights_mask & KIRA_MACH_RIGHT_RECEIVE) != 0u &&
+                entry->receive_refs > 0u)
                    ? KIRA_MACH_OK
                    : KIRA_MACH_ERR_NO_RIGHT;
     case KIRA_MACH_MSG_TYPE_COPY_SEND:
@@ -453,7 +461,8 @@ static kira_mach_err_t check_port_disp_rights(const kira_mach_arena_port_t *entr
                    ? KIRA_MACH_OK
                    : KIRA_MACH_ERR_NO_RIGHT;
     case KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE:
-        return ((entry->rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) != 0u)
+        return ((entry->rights_mask & KIRA_MACH_RIGHT_SEND_ONCE) != 0u &&
+                entry->send_once_refs > 0u)
                    ? KIRA_MACH_OK
                    : KIRA_MACH_ERR_NO_RIGHT;
     default:
@@ -866,8 +875,10 @@ kira_mach_err_t kira_mach_arena_port_alloc(kira_mach_arena_t *arena,
 /*
  * Resolve a generation-tagged port handle, rejecting stale UAF/ABA handles.
  * requires:   arena != NULL, arena->ports != NULL, out_entry != NULL.
- * ensures:    returns KIRA_MACH_OK iff slot is active and generation matches handle;
- *             returns KIRA_MACH_ERR_GUARD on generation mismatch (UAF/ABA).
+ * ensures:    returns KIRA_MACH_OK iff slot is active, generation and handle match,
+ *             reserved == 0, and rights_mask contains only valid bits;
+ *             returns KIRA_MACH_ERR_GUARD on generation mismatch (UAF/ABA) and
+ *             KIRA_MACH_ERR_NO_RIGHT on corrupted rights/reserved fields.
  * terminates: O(1)
  * effects:    writes *out_entry on success.
  */
@@ -896,6 +907,9 @@ kira_mach_err_t kira_mach_arena_port_lookup(kira_mach_arena_t *arena,
     }
     if (!slot->active || slot->port_name != port_name) {
         return KIRA_MACH_ERR_NOT_FOUND;
+    }
+    if (slot->reserved != 0u || (slot->rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
     }
     *out_entry = slot;
     return KIRA_MACH_OK;
@@ -1100,6 +1114,13 @@ kira_mach_err_t kira_mach_port_mod_refs(kira_mach_arena_t *arena,
     }
     if (caller_uid != 0u && slot->owner_uid != caller_uid) {
         return KIRA_MACH_ERR_EPERM;
+    }
+
+    bool is_dead_only = (slot->rights_mask == KIRA_MACH_RIGHT_DEAD_NAME) ||
+                        (slot->dead_name_refs > 0u && slot->send_refs == 0u &&
+                         slot->receive_refs == 0u && slot->send_once_refs == 0u);
+    if (is_dead_only && right_type != KIRA_MACH_PORT_RIGHT_DEAD_NAME) {
+        return KIRA_MACH_ERR_DEAD_NAME;
     }
 
     switch (right_type) {
@@ -1431,7 +1452,8 @@ kira_mach_err_t kira_mach_validate_ool_desc(const kira_mach_ool_msg_desc_t *desc
 /*
  * Validate a Mach message header together with its OOL descriptor array.
  * requires:   hdr != NULL; descs != NULL when desc_count > 0.
- * ensures:    enforces COMPLEX bit consistency, overflow-safe body size, and all OOL descs.
+ * ensures:    enforces COMPLEX bit consistency, desc_count <= KIRA_MACH_MSG_MAX_DESCS,
+ *             subtraction-safe body/descriptor bounds (no 4 MiB cap), and all OOL descs.
  * terminates: O(desc_count)
  * effects:    none (pure validation).
  */
@@ -1453,16 +1475,15 @@ kira_mach_err_t kira_mach_validate_complex_msg(const kira_mach_msg_header_t *hdr
     if (desc_count == 0u || descs == NULL) {
         return KIRA_MACH_ERR_INVALID;
     }
-    size_t descs_bytes = (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t);
-    if (descs_bytes / sizeof(kira_mach_ool_msg_desc_t) != (size_t)desc_count) {
+    if (desc_count > KIRA_MACH_MSG_MAX_DESCS) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
-    size_t base_bytes = sizeof(kira_mach_msg_header_t) + sizeof(uint32_t);
-    if (descs_bytes > SIZE_MAX - base_bytes) {
+    size_t body_bytes = (size_t)hdr->msgh_size - sizeof(kira_mach_msg_header_t);
+    if (body_bytes < sizeof(uint32_t)) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
-    size_t min_complex_bytes = base_bytes + descs_bytes;
-    if ((size_t)hdr->msgh_size < min_complex_bytes) {
+    size_t desc_area = body_bytes - sizeof(uint32_t);
+    if (desc_area / sizeof(kira_mach_ool_msg_desc_t) < (size_t)desc_count) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
     for (uint32_t i = 0u; i < desc_count; ++i) {
@@ -2255,6 +2276,27 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             return rc;
         }
 
+        uint64_t payload_offset = (uint64_t)idx * (uint64_t)ctx->slot_payload_cap;
+        if (payload_offset > (uint64_t)ctx->payload_pool_bytes ||
+            (uint64_t)send_size > (uint64_t)ctx->payload_pool_bytes - payload_offset ||
+            ctx->next_seq_no == UINT64_MAX) {
+            for (uint32_t r = 0u; r < reg_ool_count; ++r) {
+                (void)kira_mach_arena_ool_release(&ctx->arena,
+                                                  reg_ool_slots[r],
+                                                  msg_buf->msgh_remote_port);
+            }
+            return (ctx->next_seq_no == UINT64_MAX) ? KIRA_MACH_ERR_FULL : KIRA_MACH_ERR_MSG_SIZE;
+        }
+        uint64_t cand_seq = ctx->next_seq_no + 1u;
+        if (mach_validate_seq_monotonic(ctx->next_seq_no, cand_seq) != KIRA_MACH_OK) {
+            for (uint32_t r = 0u; r < reg_ool_count; ++r) {
+                (void)kira_mach_arena_ool_release(&ctx->arena,
+                                                  reg_ool_slots[r],
+                                                  msg_buf->msgh_remote_port);
+            }
+            return KIRA_MACH_ERR_FULL;
+        }
+
         uint32_t remote_disp = msg_buf->msgh_bits & KIRA_MACH_MSGH_BITS_REMOTE_MASK;
         if (remote_disp == KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE) {
             kira_mach_arena_port_t *remote_entry = NULL;
@@ -2275,7 +2317,7 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         slot->hdr = *msg_buf;
         slot->dest_port = msg_buf->msgh_remote_port;
         slot->reply_port = msg_buf->msgh_local_port;
-        slot->payload_offset = (uint64_t)idx * (uint64_t)ctx->slot_payload_cap;
+        slot->payload_offset = payload_offset;
         slot->payload_len = send_size;
         slot->desc_count = desc_count;
         slot->ool_slot_count = reg_ool_count;
@@ -2286,8 +2328,8 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             memcpy(slot->descs, descs, (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t));
         }
         memcpy(ctx->payload_pool + slot->payload_offset, msg_buf, send_size);
-        ctx->next_seq_no++;
-        slot->seq_no = ctx->next_seq_no;
+        ctx->next_seq_no = cand_seq;
+        slot->seq_no = cand_seq;
         slot->in_use = 1u;
 
         uint32_t *mnext = ctx_msg_next(aux);
@@ -3148,6 +3190,348 @@ kira_mach_err_t kira_mach_trap_dispatch(kira_mach_bridge_ctx_t *ctx,
     }
 }
 
+/* ============================================================================
+ * 2 MiB MADV_HUGEPAGE Bulk IPC Staging & Replay Arena (No 4 MiB Cap)
+ * ============================================================================ */
+
+typedef struct {
+    kira_mach_msg_header_t   hdr;
+    uint64_t                 seq_no;
+    uint64_t                 audit_digest;
+    uint32_t                 desc_count;
+    uint32_t                 flags;
+    kira_mach_ool_msg_desc_t descs[KIRA_MACH_MSG_MAX_DESCS];
+} kira_mach_staging_rec_t;
+
+typedef struct {
+    kira_huge_buf_t          backing;
+    kira_mach_staging_rec_t *records;
+    uint32_t                 capacity;
+    uint32_t                 count;
+    uint64_t                 last_seq_no;
+    uint64_t                 rejected;
+} kira_mach_staging_arena_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_mach_staging_rec_t) < 65536u,
+               "kira_mach_staging_rec_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_staging_arena_t) < 65536u,
+               "kira_mach_staging_arena_t must stay below 64 KiB stack budget");
+#endif
+
+/*
+ * Destroy a bulk IPC staging arena and release its HugePage mapping.
+ * requires:   none (no-op if st == NULL).
+ * ensures:    unmaps/frees st->backing via kira_huge_free and zeroes *st.
+ * terminates: O(1)
+ * effects:    unmaps memory via kira_huge_free; mutates *st.
+ */
+static void mach_staging_arena_destroy(kira_mach_staging_arena_t *st) {
+    if (st == NULL) {
+        return;
+    }
+    kira_huge_free(&st->backing);
+    memset(st, 0, sizeof(*st));
+}
+
+/*
+ * Initialize a 2 MiB MADV_HUGEPAGE-backed bulk IPC validation/replay staging arena.
+ * requires:   st != NULL.
+ * ensures:    allocates >= KIRA_HUGEPAGE_SIZE (no 4 MiB cap) via kira_huge_alloc_tier
+ *             at KIRA_HUGE_TIER_2M, validates backing with kira_huge_truss_buf_valid,
+ *             and sets capacity to the number of complete staging records that fit.
+ * terminates: O(1) syscall + OS zero-fill
+ * effects:    maps anonymous 2 MiB HugePage arena; mutates *st.
+ */
+static kira_mach_err_t mach_staging_arena_init(kira_mach_staging_arena_t *st,
+                                               size_t min_records) {
+    if (st == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(st, 0, sizeof(*st));
+
+    size_t req_bytes = 0u;
+    if (min_records > 0u) {
+        if (min_records > SIZE_MAX / sizeof(kira_mach_staging_rec_t)) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        req_bytes = (size_t)min_records * sizeof(kira_mach_staging_rec_t);
+    }
+    size_t alloc_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &st->backing)) {
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&st->backing, alloc_bytes)) {
+        mach_staging_arena_destroy(st);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    size_t usable_bytes = (st->backing.mapped_len > 0u) ? st->backing.mapped_len : alloc_bytes;
+    size_t cap_sz = usable_bytes / sizeof(kira_mach_staging_rec_t);
+    if (cap_sz == 0u || cap_sz < (size_t)min_records) {
+        mach_staging_arena_destroy(st);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    st->records = (kira_mach_staging_rec_t *)st->backing.ptr;
+    st->capacity = (cap_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)cap_sz;
+    st->count = 0u;
+    st->last_seq_no = 0u;
+    st->rejected = 0u;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate a Mach message and record it into the 2 MiB staging arena for audit replay.
+ * requires:   st != NULL, st->records != NULL, port_arena != NULL, hdr != NULL.
+ * ensures:    enforces subtraction-safe header/descriptor bounds, strict monotonic seq_no,
+ *             live port rights/dead-name checks, and records FNV-1a-64 audit digest on success;
+ *             leaves st->count and st->last_seq_no unchanged and increments st->rejected on failure.
+ * terminates: O(desc_count)
+ * effects:    mutates *st (and reply_consumed on port_arena if consume_reply is true).
+ */
+static kira_mach_err_t mach_staging_validate_and_record(kira_mach_staging_arena_t *st,
+                                                        kira_mach_arena_t *port_arena,
+                                                        const kira_mach_msg_header_t *hdr,
+                                                        size_t max_msg_size,
+                                                        const kira_mach_ool_msg_desc_t *descs,
+                                                        uint32_t desc_count,
+                                                        uint64_t seq_no,
+                                                        bool consume_reply) {
+    if (st == NULL || st->records == NULL || port_arena == NULL || hdr == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_err_t rc = mach_validate_msg_bounds_subsafe(hdr, max_msg_size, desc_count);
+    if (rc != KIRA_MACH_OK) {
+        st->rejected++;
+        return rc;
+    }
+    rc = mach_validate_seq_monotonic(st->last_seq_no, seq_no);
+    if (rc != KIRA_MACH_OK) {
+        st->rejected++;
+        return rc;
+    }
+    if (st->count >= st->capacity) {
+        st->rejected++;
+        return KIRA_MACH_ERR_FULL;
+    }
+    rc = kira_mach_arena_validate_msg(port_arena, hdr, max_msg_size,
+                                      descs, desc_count, consume_reply);
+    if (rc != KIRA_MACH_OK) {
+        st->rejected++;
+        return rc;
+    }
+    uint64_t digest = 0u;
+    rc = mach_msg_hdr_audit_digest(hdr, seq_no, &digest);
+    if (rc != KIRA_MACH_OK) {
+        st->rejected++;
+        return rc;
+    }
+
+    kira_mach_staging_rec_t *rec = &st->records[st->count];
+    memset(rec, 0, sizeof(*rec));
+    rec->hdr = *hdr;
+    rec->seq_no = seq_no;
+    rec->audit_digest = digest;
+    rec->desc_count = desc_count;
+    rec->flags = (desc_count > 0u) ? 1u : 0u;
+    if (desc_count > 0u) {
+        memcpy(rec->descs, descs, (size_t)desc_count * sizeof(kira_mach_ool_msg_desc_t));
+    }
+    st->count++;
+    st->last_seq_no = seq_no;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Replay-verify every recorded message in the 2 MiB staging arena.
+ * requires:   st != NULL, st->records != NULL, st->count <= st->capacity.
+ * ensures:    verifies strict seq_no monotonicity, header/descriptor bounds, and
+ *             exact FNV-1a-64 audit digest for every entry in [0, st->count).
+ * terminates: O(st->count)
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t mach_staging_replay_verify(const kira_mach_staging_arena_t *st) {
+    if (st == NULL || st->records == NULL || st->count > st->capacity) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint64_t prev_seq = 0u;
+    for (uint32_t i = 0u; i < st->count; ++i) {
+        const kira_mach_staging_rec_t *rec = &st->records[i];
+        kira_mach_err_t rc = mach_validate_seq_monotonic(prev_seq, rec->seq_no);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+        rc = mach_validate_msg_bounds_subsafe(&rec->hdr, (size_t)UINT32_MAX, rec->desc_count);
+        if (rc != KIRA_MACH_OK) {
+            return rc;
+        }
+        uint64_t expected_digest = 0u;
+        rc = mach_msg_hdr_audit_digest(&rec->hdr, rec->seq_no, &expected_digest);
+        if (rc != KIRA_MACH_OK || expected_digest != rec->audit_digest) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        prev_seq = rec->seq_no;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Focused selftest for 2 MiB staging arena, oversized/malformed header rejection,
+ * dead-name/refcount fail-closed transitions, and valid port transfer replay.
+ * requires:   none
+ * ensures:    returns 0 iff all checks pass; negative code otherwise; always frees arenas.
+ * terminates: bounded
+ * effects:    allocates and destroys temporary 2 MiB HugePage arenas; no persistent state.
+ */
+static int mach_staging_and_transfer_selftest(void) {
+    kira_mach_arena_t arena;
+    if (kira_mach_arena_init(&arena, 0u, 0u) != KIRA_MACH_OK) {
+        return -50;
+    }
+    kira_mach_staging_arena_t staging;
+    if (mach_staging_arena_init(&staging, 0u) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -51;
+    }
+    if (staging.backing.mapped_len < KIRA_HUGEPAGE_SIZE ||
+        !kira_huge_truss_buf_valid(&staging.backing, KIRA_HUGEPAGE_SIZE) ||
+        staging.capacity == 0u) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -52;
+    }
+
+    uint32_t dst_port = 0u, reply_port = 0u, xfer_port = 0u, dead_port = 0u;
+    if (kira_mach_arena_port_alloc(&arena, "com.apple.staging.test", 1000u, 500,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                   &dst_port) != KIRA_MACH_OK ||
+        kira_mach_arena_port_alloc(&arena, NULL, 1000u, 500,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND_ONCE,
+                                   &reply_port) != KIRA_MACH_OK ||
+        kira_mach_arena_port_alloc(&arena, NULL, 1000u, 500,
+                                   KIRA_MACH_RIGHT_SEND,
+                                   &xfer_port) != KIRA_MACH_OK ||
+        kira_mach_port_allocate(&arena, 1000u, 500,
+                                KIRA_MACH_PORT_RIGHT_DEAD_NAME,
+                                &dead_port) != KIRA_MACH_OK) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -53;
+    }
+
+    /* Dead-name-only port must fail closed on send disposition and live right mod_refs */
+    if (kira_mach_port_mod_refs(&arena, dead_port, 1000u,
+                                KIRA_MACH_PORT_RIGHT_SEND, 1) != KIRA_MACH_ERR_DEAD_NAME) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -54;
+    }
+
+    /* Stale SEND_ONCE bit with zero send_once_refs must fail closed */
+    kira_mach_arena_port_t *rep_slot = NULL;
+    if (kira_mach_arena_port_lookup(&arena, reply_port, &rep_slot) != KIRA_MACH_OK) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -55;
+    }
+    uint32_t saved_so_refs = rep_slot->send_once_refs;
+    rep_slot->send_once_refs = 0u;
+    if (check_port_disp_rights(rep_slot, KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE) != KIRA_MACH_ERR_NO_RIGHT) {
+        rep_slot->send_once_refs = saved_so_refs;
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -56;
+    }
+    rep_slot->send_once_refs = saved_so_refs;
+
+    /* Valid OOL-ports transfer message recorded in 2 MiB staging arena */
+    uint32_t port_vec[1] = { xfer_port };
+    kira_mach_ool_msg_desc_t ports_desc;
+    memset(&ports_desc, 0, sizeof(ports_desc));
+    ports_desc.address = (uint64_t)(uintptr_t)port_vec;
+    ports_desc.size = (uint64_t)sizeof(port_vec);
+    ports_desc.copy = KIRA_MACH_OOL_VIRTUAL;
+    ports_desc.type = KIRA_MACH_DESC_OOL_PORTS;
+    ports_desc.disposition = (uint8_t)KIRA_MACH_MSG_TYPE_COPY_SEND;
+    ports_desc.count = 1u;
+
+    kira_mach_msg_header_t valid_hdr;
+    memset(&valid_hdr, 0, sizeof(valid_hdr));
+    valid_hdr.msgh_bits = KIRA_MACH_MSGH_BITS_COMPLEX |
+                          KIRA_MACH_MSG_TYPE_COPY_SEND |
+                          (KIRA_MACH_MSG_TYPE_MOVE_SEND_ONCE << KIRA_MACH_MSGH_BITS_LOCAL_SHIFT);
+    valid_hdr.msgh_size = (uint32_t)(sizeof(valid_hdr) + sizeof(uint32_t) + sizeof(ports_desc));
+    valid_hdr.msgh_remote_port = dst_port;
+    valid_hdr.msgh_local_port = reply_port;
+    valid_hdr.msgh_id = 1001;
+
+    /* Oversized / malformed headers must all be rejected without advancing count/seq_no */
+    kira_mach_msg_header_t bad_hdr = valid_hdr;
+    bad_hdr.msgh_size = 8192u; /* oversized relative to max_msg_size=4096 */
+    if (mach_staging_validate_and_record(&staging, &arena, &bad_hdr, 4096u,
+                                         &ports_desc, 1u, 1u, false) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -57;
+    }
+    bad_hdr = valid_hdr;
+    bad_hdr.msgh_size = UINT32_MAX; /* unaligned + overflow sentinel */
+    if (mach_staging_validate_and_record(&staging, &arena, &bad_hdr, (size_t)UINT32_MAX,
+                                         &ports_desc, 1u, 1u, false) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -58;
+    }
+    bad_hdr = valid_hdr;
+    bad_hdr.msgh_bits |= (1u << 29); /* reserved header bit */
+    if (mach_staging_validate_and_record(&staging, &arena, &bad_hdr, 4096u,
+                                         &ports_desc, 1u, 1u, false) != KIRA_MACH_ERR_DISPOSITION) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -59;
+    }
+    bad_hdr = valid_hdr;
+    bad_hdr.msgh_remote_port = dead_port; /* dead-name-only remote port */
+    if (mach_staging_validate_and_record(&staging, &arena, &bad_hdr, 4096u,
+                                         &ports_desc, 1u, 1u, false) != KIRA_MACH_ERR_DEAD_NAME) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -60;
+    }
+    if (kira_mach_validate_complex_msg(&valid_hdr, 4096u, &ports_desc,
+                                       KIRA_MACH_MSG_MAX_DESCS + 1u) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -61;
+    }
+
+    /* Record valid port-transfer message and verify replay integrity */
+    if (mach_staging_validate_and_record(&staging, &arena, &valid_hdr, 4096u,
+                                         &ports_desc, 1u, 1u, true) != KIRA_MACH_OK ||
+        staging.count != 1u || staging.last_seq_no != 1u || staging.rejected != 4u) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -62;
+    }
+    /* Duplicate seq_no must be rejected */
+    if (mach_staging_validate_and_record(&staging, &arena, &valid_hdr, 4096u,
+                                         &ports_desc, 1u, 1u, false) != KIRA_MACH_ERR_INVALID) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -63;
+    }
+    if (mach_staging_replay_verify(&staging) != KIRA_MACH_OK) {
+        mach_staging_arena_destroy(&staging);
+        kira_mach_arena_destroy(&arena);
+        return -64;
+    }
+
+    mach_staging_arena_destroy(&staging);
+    kira_mach_arena_destroy(&arena);
+    return (staging.backing.ptr == NULL) ? 0 : -65;
+}
+
 /*
  * Run Mach bridge, HugePage arena, generation tag, IPC/trap, and validation selftest.
  * requires:   none
@@ -3549,6 +3933,10 @@ int kira_mach_bridge_selftest(void) {
     }
 
     kira_mach_bridge_ctx_destroy(&ctx);
+    int st_rc = mach_staging_and_transfer_selftest();
+    if (st_rc != 0) {
+        return st_rc;
+    }
     return 0;
 }
 
