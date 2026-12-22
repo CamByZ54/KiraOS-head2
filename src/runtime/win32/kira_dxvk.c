@@ -3729,7 +3729,9 @@ typedef struct {
     kira_huge_buf_t arena;
     uint64_t        capacity_bytes; /* no 4 MiB cap; caller-sized 2 MiB THP arena */
     uint64_t        write_off;      /* offset into arena for next packed block */
+    uint64_t        read_off;       /* offset into arena for oldest unretired block */
     uint64_t        next_seq_id;    /* strictly monotonic, starts at 1 */
+    uint64_t        retired_seq_id; /* highest retired seq_id (0 if none retired) */
     uint64_t        commit_count;
     int8_t          lsm_pressure_i8;
     int8_t          hotness_i8;
@@ -3810,7 +3812,8 @@ int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
  *   requires:   ring != NULL; capacity_bytes >= sizeof(kira_dxvk_sb_offset_hdr_t)
  *               and capacity_bytes <= SIZE_MAX (no 4 MiB cap).
  *   ensures:    allocates a KIRA_HUGE_TIER_2M backed arena via kira_huge_alloc_tier,
- *               initializes next_seq_id = 1, zeroes chain_digest and write_off.
+ *               initializes next_seq_id = 1, retired_seq_id = 0, zeroes chain_digest,
+ *               write_off, and read_off.
  *   terminates: O(1) allocation + zero-init.
  *   effects:    allocates HugePage-backed arena; mutates *ring.
  */
@@ -3832,7 +3835,9 @@ static kira_dxvk_status_t kira_dxvk_cmd_ring_init(kira_dxvk_cmd_ring_t *ring,
     }
     ring->capacity_bytes = capacity_bytes;
     ring->write_off = 0ULL;
+    ring->read_off = 0ULL;
     ring->next_seq_id = 1ULL;
+    ring->retired_seq_id = 0ULL;
     ring->commit_count = 0ULL;
     ring->lsm_pressure_i8 = 0;
     ring->hotness_i8 = 64;
@@ -3886,7 +3891,10 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
     if (item_count > 0U && items == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
-    if (ring->next_seq_id == 0ULL || ring->next_seq_id == UINT64_MAX) {
+    if (ring->next_seq_id == 0ULL || ring->next_seq_id == UINT64_MAX ||
+        ring->retired_seq_id >= ring->next_seq_id ||
+        ring->write_off > ring->capacity_bytes ||
+        ring->read_off > ring->capacity_bytes) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
@@ -3902,9 +3910,21 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
         return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
     }
 
+    const bool ring_idle = (ring->retired_seq_id + 1ULL == ring->next_seq_id);
     uint64_t hdr_off = ring->write_off;
-    if (hdr_off > ring->capacity_bytes || record_bytes > ring->capacity_bytes - hdr_off) {
+    if (record_bytes > ring->capacity_bytes - hdr_off) {
+        /* Refuse to wrap over unconsumed records occupying [0, write_off) or starting at 0. */
+        if (!ring_idle && (ring->write_off < ring->read_off || ring->read_off == 0ULL)) {
+            return KIRA_DXVK_ERR_TABLE_FULL;
+        }
         hdr_off = 0ULL;
+        if (!ring_idle && record_bytes > ring->read_off) {
+            return KIRA_DXVK_ERR_TABLE_FULL;
+        }
+    } else if (!ring_idle && ring->write_off < ring->read_off &&
+               record_bytes > ring->read_off - ring->write_off) {
+        /* Wrapped write offset would overwrite unconsumed records at read_off. */
+        return KIRA_DXVK_ERR_TABLE_FULL;
     }
     const uint64_t payload_off = hdr_off + hdr_bytes;
 
@@ -3931,7 +3951,10 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
     const bool hit = (pressure_i8 < 96);
     const int8_t hotness_i8 = kira_dxvk_ring_hotness_step_i8(ring->hotness_i8, hit);
     const uint8_t reclaim_hint =
-        dxvk_cache_residency_should_reclaim_i8(&ring->arena, pressure_i8, hotness_i8, 16) ? 1U : 0U;
+        (ring_idle &&
+         dxvk_cache_residency_should_reclaim_i8(&ring->arena, pressure_i8, hotness_i8, 16))
+            ? 1U
+            : 0U;
 
     const uint64_t seq_id = ring->next_seq_id;
 
@@ -4008,6 +4031,9 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
         memcpy(base + payload_off, items, (size_t)payload_bytes);
     }
 
+    if (ring_idle) {
+        ring->read_off = hdr_off;
+    }
     ring->write_off = hdr_off + record_bytes;
     ring->next_seq_id = seq_id + 1ULL;
     ring->commit_count += 1ULL;
@@ -4016,6 +4042,85 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
     memcpy(ring->chain_digest, digest, KIRA_DXVK_SHA1_DIGEST_SIZE);
 
     *out_hdr = hdr;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_sb_retire_verify
+ *   requires:   ring != NULL with valid arena.ptr and capacity_bytes >=
+ *               sizeof(kira_dxvk_sb_offset_hdr_t), expected_digest != NULL
+ *               (KIRA_DXVK_SHA1_DIGEST_SIZE readable bytes).
+ *   ensures:    enforces strict in-order monotonic retirement
+ *               (target_seq_id == ring->retired_seq_id + 1ULL and
+ *               target_seq_id < ring->next_seq_id), verifies the record header
+ *               and constant-time SHA-1 proof_digest via ct_equal_20, and
+ *               advances ring->retired_seq_id and ring->read_off only on match;
+ *               fails closed leaving ring state unchanged otherwise.
+ *   terminates: O(1) (at most 2 header reads on tail wrap).
+ *   effects:    mutates ring->retired_seq_id and ring->read_off on success.
+ */
+kira_dxvk_status_t kira_dxvk_sb_retire_verify(kira_dxvk_cmd_ring_t *ring,
+                                              uint64_t target_seq_id,
+                                              const uint8_t expected_digest[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
+    if (ring == NULL || ring->arena.ptr == NULL || expected_digest == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (ring->next_seq_id == 0ULL ||
+        ring->retired_seq_id >= ring->next_seq_id ||
+        ring->read_off > ring->capacity_bytes ||
+        ring->retired_seq_id == UINT64_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (target_seq_id != ring->retired_seq_id + 1ULL ||
+        target_seq_id >= ring->next_seq_id) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const uint64_t hdr_bytes = (uint64_t)sizeof(kira_dxvk_sb_offset_hdr_t);
+    if (hdr_bytes > ring->capacity_bytes) {
+        return KIRA_DXVK_ERR_BUFFER_TOO_SMALL;
+    }
+
+    const uint8_t *base = (const uint8_t *)ring->arena.ptr;
+    uint64_t hdr_off = ring->read_off;
+    if (hdr_bytes > ring->capacity_bytes - hdr_off) {
+        hdr_off = 0ULL;
+    }
+
+    kira_dxvk_sb_offset_hdr_t hdr;
+    memcpy(&hdr, base + hdr_off, sizeof(hdr));
+    if (hdr_off != 0ULL &&
+        (hdr.magic != KIRA_DXVK_SB_MAGIC ||
+         hdr.version != KIRA_DXVK_SB_VERSION ||
+         hdr.seq_id != target_seq_id)) {
+        hdr_off = 0ULL;
+        memcpy(&hdr, base, sizeof(hdr));
+    }
+
+    if (hdr.magic != KIRA_DXVK_SB_MAGIC ||
+        hdr.version != KIRA_DXVK_SB_VERSION ||
+        hdr.handle == 0U ||
+        hdr.seq_id != target_seq_id) {
+        return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    if (hdr.payload_bytes > UINT64_MAX - hdr_bytes - (KIRA_DXVK_SB_ALIGN - 1ULL)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    const uint64_t raw_record = hdr_bytes + hdr.payload_bytes;
+    const uint64_t record_bytes = (raw_record + (KIRA_DXVK_SB_ALIGN - 1ULL)) &
+                                  ~(KIRA_DXVK_SB_ALIGN - 1ULL);
+    if (record_bytes > ring->capacity_bytes - hdr_off) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (!ct_equal_20(hdr.proof_digest, expected_digest)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    ring->retired_seq_id = target_seq_id;
+    ring->read_off = hdr_off + record_bytes;
+    if (ring->read_off == ring->capacity_bytes) {
+        ring->read_off = 0ULL;
+    }
     return KIRA_DXVK_OK;
 }
 
@@ -4101,7 +4206,9 @@ static int kira_dxvk_l5_selftest(void) {
 
     /* Deterministic proof digest replay after resetting the ring state. */
     ring_a.write_off = 0ULL;
+    ring_a.read_off = 0ULL;
     ring_a.next_seq_id = 1ULL;
+    ring_a.retired_seq_id = 0ULL;
     ring_a.commit_count = 0ULL;
     ring_a.lsm_pressure_i8 = 0;
     ring_a.hotness_i8 = 0;
@@ -4115,6 +4222,40 @@ static int kira_dxvk_l5_selftest(void) {
         !ct_equal_20(h2a.proof_digest, h2b.proof_digest) ||
         ct_equal_20(h1a.proof_digest, h2a.proof_digest)) {
         rc = -110;
+        goto cleanup;
+    }
+
+    /* Retire verification: reject tampered digest, accept valid digest, enforce monotonic seq_id. */
+    uint8_t bad_digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    memcpy(bad_digest, h1b.proof_digest, sizeof(bad_digest));
+    bad_digest[0] ^= 0xFFU;
+    if (kira_dxvk_sb_retire_verify(&ring_a, 1ULL, bad_digest) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        ring_a.retired_seq_id != 0ULL) {
+        rc = -111;
+        goto cleanup;
+    }
+    if (kira_dxvk_sb_retire_verify(&ring_a, 1ULL, h1b.proof_digest) != KIRA_DXVK_OK ||
+        ring_a.retired_seq_id != 1ULL) {
+        rc = -112;
+        goto cleanup;
+    }
+    if (kira_dxvk_sb_retire_verify(&ring_a, 1ULL, h1b.proof_digest) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        rc = -113;
+        goto cleanup;
+    }
+    if (kira_dxvk_sb_retire_verify(&ring_a, 2ULL, h2b.proof_digest) != KIRA_DXVK_OK ||
+        ring_a.retired_seq_id != 2ULL) {
+        rc = -114;
+        goto cleanup;
+    }
+
+    /* Backpressure: refuse wrap/overwrite when unconsumed records occupy [0, write_off). */
+    ring_a.read_off = 0ULL;
+    ring_a.retired_seq_id = 0ULL;
+    ring_a.next_seq_id = 2ULL;
+    ring_a.write_off = ring_a.capacity_bytes - 8ULL;
+    if (kira_dxvk_sb_pack_commit(&ring_a, 11U, items, 2U, w, s, &h0) != KIRA_DXVK_ERR_TABLE_FULL) {
+        rc = -115;
         goto cleanup;
     }
 

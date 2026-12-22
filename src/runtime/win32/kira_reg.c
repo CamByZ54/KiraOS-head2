@@ -4066,12 +4066,24 @@ static int reg_hive_v2_alloc_bin(kira_hive_v2_t *hive, uint32_t min_bytes) {
             return KIRA_REG_ERR_OVERFLOW;
         }
         size_t next_bytes = (size_t)next_cap * sizeof(kira_hive_bin_t);
-        kira_hive_bin_t *next_bins = (kira_hive_bin_t *)realloc(
-            hive->bins, next_bytes);
-        if (!next_bins) {
+        kira_huge_tier_t btier = kira_huge_select_tier(next_bytes);
+        kira_huge_buf_t next_bins_buf;
+        if (!kira_huge_alloc_tier(next_bytes, btier, true, &next_bins_buf) ||
+            !next_bins_buf.ptr) {
             return KIRA_REG_ERR_NOMEM;
         }
-        hive->bins = next_bins;
+        if (hive->bins && hive->bin_count > 0u) {
+            memcpy(next_bins_buf.ptr, hive->bins,
+                   (size_t)hive->bin_count * sizeof(kira_hive_bin_t));
+        }
+        kira_huge_buf_t old_bins_buf;
+        old_bins_buf.ptr = hive->bins;
+        old_bins_buf.mapped_len = hive->bins_mapped_len;
+        old_bins_buf.hugepage_hint = hive->bins_hugepage_hint;
+        kira_huge_free(&old_bins_buf);
+        hive->bins = (kira_hive_bin_t *)next_bins_buf.ptr;
+        hive->bins_mapped_len = next_bins_buf.mapped_len;
+        hive->bins_hugepage_hint = next_bins_buf.hugepage_hint;
         hive->bin_cap = next_cap;
     }
 
@@ -4316,7 +4328,11 @@ void kira_hive_v2_free(kira_hive_v2_t *hive) {
             b.hugepage_hint = hive->bins[i].hugepage_hint;
             kira_huge_free(&b);
         }
-        free(hive->bins);
+        kira_huge_buf_t bins_buf;
+        bins_buf.ptr = hive->bins;
+        bins_buf.mapped_len = hive->bins_mapped_len;
+        bins_buf.hugepage_hint = hive->bins_hugepage_hint;
+        kira_huge_free(&bins_buf);
     }
 
     kira_huge_buf_t dir_buf;
@@ -4831,19 +4847,127 @@ static uint32_t reg_hive_compute_journal_crc(const kira_hive_journal_hdr_t *hdr,
     return ~crc;
 }
 
+typedef struct {
+    uint64_t pre_epoch;
+    uint64_t post_epoch;
+    uint32_t pre_dir_crc32c;
+    uint32_t post_dir_crc32c;
+    uint32_t applied_count;
+    int8_t   anomaly_i8;
+} kira_hive_v2_journal_receipt_t;
+
 /*
- * Contract: kira_hive_v2_journal_recover
- *   requires:   hive != NULL; log_buf != NULL when log_len > 0; out_anomaly_i8 may be NULL.
- *   ensures:    validates "DIRT" magic, Sequence1 == Sequence2 parity, Castagnoli CRC32C,
- *               and every committed cell's header/CRC32C/hashes before replaying any cell
- *               into *hive; fails closed with *out_anomaly_i8 = 127 on any corruption.
- *   terminates: bounded by log_len and record_count.
- *   effects:    mutates *hive on valid replay and writes optional *out_anomaly_i8 (0 float).
+ * Contract: reg_hive_v2_clone
+ *   requires:   src != NULL && dst != NULL; src passes kira_hive_verify(src).
+ *   ensures:    creates an isolated deep copy of *src in *dst backed by kira_huge_alloc_tier
+ *               (preserving exact epoch, dir_crc32c, dir_mapped_len, bins_mapped_len, and all
+ *               bin payloads); cleans up all partial mappings and zeroes *dst on any failure.
+ *   terminates: bounded by src->bin_count and total mapped bytes.
+ *   effects:    allocates HugePage/mTHP mappings for *dst; zero mutation of *src.
  */
-int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size_t log_len,
-                                 int8_t *out_anomaly_i8) {
+static int reg_hive_v2_clone(const kira_hive_v2_t *src, kira_hive_v2_t *dst) {
+    if (!src || !dst) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    memset(dst, 0, sizeof(*dst));
+
+    if (src->bin_cap == 0u || src->bin_count == 0u || src->bin_count > src->bin_cap ||
+        src->bin_cap > (uint32_t)(SIZE_MAX / sizeof(kira_hive_bin_t))) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    size_t dir_bytes = (src->dir_mapped_len > 0u)
+                           ? src->dir_mapped_len
+                           : ((size_t)src->index_cap * sizeof(kira_hive_idx_slot_t));
+    if (dir_bytes == 0u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    kira_huge_buf_t dir_buf;
+    if (!kira_huge_alloc_tier(dir_bytes, KIRA_HUGE_TIER_2M, false, &dir_buf) ||
+        !dir_buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    memcpy(dir_buf.ptr, src->dir_ptr, dir_bytes);
+
+    size_t bins_bytes = (size_t)src->bin_cap * sizeof(kira_hive_bin_t);
+    kira_huge_buf_t bins_buf;
+    if (!kira_huge_alloc_tier(bins_bytes, kira_huge_select_tier(bins_bytes), true, &bins_buf) ||
+        !bins_buf.ptr) {
+        kira_huge_free(&dir_buf);
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    dst->magic = src->magic;
+    dst->epoch = src->epoch;
+    dst->dir_ptr = dir_buf.ptr;
+    dst->dir_mapped_len = dir_buf.mapped_len;
+    dst->dir_hugepage_hint = dir_buf.hugepage_hint;
+    dst->bins = (kira_hive_bin_t *)bins_buf.ptr;
+    dst->bins_mapped_len = bins_buf.mapped_len;
+    dst->bins_hugepage_hint = bins_buf.hugepage_hint;
+    dst->bin_cap = src->bin_cap;
+    dst->bin_count = 0u;
+    dst->cell_count = src->cell_count;
+    dst->index_cap = src->index_cap;
+    dst->index_mask = src->index_mask;
+    dst->index_used = src->index_used;
+    dst->dir_crc32c = src->dir_crc32c;
+    dst->flags = src->flags;
+    dst->total_payload_bytes = src->total_payload_bytes;
+    dst->total_allocated_bytes = src->total_allocated_bytes;
+
+    for (uint32_t i = 0u; i < src->bin_count; ++i) {
+        size_t bbytes = (src->bins[i].mapped_len > 0u)
+                            ? src->bins[i].mapped_len
+                            : (size_t)src->bins[i].capacity;
+        if (bbytes == 0u || !src->bins[i].ptr) {
+            kira_hive_v2_free(dst);
+            return KIRA_REG_ERR_IO;
+        }
+        kira_huge_buf_t hbuf;
+        if (!kira_huge_alloc_tier(bbytes, KIRA_HUGE_TIER_2M, false, &hbuf) ||
+            !hbuf.ptr) {
+            kira_hive_v2_free(dst);
+            return KIRA_REG_ERR_NOMEM;
+        }
+        memcpy(hbuf.ptr, src->bins[i].ptr, bbytes);
+        dst->bins[i].ptr = hbuf.ptr;
+        dst->bins[i].mapped_len = hbuf.mapped_len;
+        dst->bins[i].capacity = src->bins[i].capacity;
+        dst->bins[i].used_bytes = src->bins[i].used_bytes;
+        dst->bins[i].cell_count = src->bins[i].cell_count;
+        dst->bins[i].bin_crc32c = src->bins[i].bin_crc32c;
+        dst->bins[i].hugepage_hint = hbuf.hugepage_hint;
+        dst->bin_count = i + 1u;
+    }
+
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: kira_hive_v2_journal_recover_ex
+ *   requires:   hive != NULL; log_buf != NULL when log_len > 0;
+ *               out_anomaly_i8 and out_receipt may be NULL.
+ *   ensures:    validates "DIRT" magic, Sequence1 == Sequence2 parity, Castagnoli CRC32C,
+ *               and every committed cell's header/CRC32C/hashes in Pass 1 before mutating
+ *               any state. Pass 2 replays onto an isolated staged clone and swaps into *hive
+ *               only if every kira_hive_v2_put and post-replay kira_hive_verify succeeds;
+ *               on any mid-batch failure, discards staged state so *hive retains its exact
+ *               pre_epoch and pre_dir_crc32c with anomaly_i8 = 127 and applied_count = 0.
+ *   terminates: bounded by log_len, record_count, and hive->bin_count.
+ *   effects:    mutates *hive on full committed replay only; writes optional *out_anomaly_i8
+ *               and *out_receipt (0 float).
+ */
+int kira_hive_v2_journal_recover_ex(kira_hive_v2_t *hive, const void *log_buf, size_t log_len,
+                                    int8_t *out_anomaly_i8,
+                                    kira_hive_v2_journal_receipt_t *out_receipt) {
     if (out_anomaly_i8) {
         *out_anomaly_i8 = 127;
+    }
+    if (out_receipt) {
+        memset(out_receipt, 0, sizeof(*out_receipt));
+        out_receipt->anomaly_i8 = 127;
     }
     if (!hive || !log_buf) {
         return KIRA_REG_ERR_ARGS;
@@ -4854,6 +4978,15 @@ int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size
     int vrc = kira_hive_verify(hive);
     if (vrc != KIRA_REG_OK) {
         return vrc;
+    }
+
+    uint64_t pre_epoch = hive->epoch;
+    uint32_t pre_dir_crc32c = hive->dir_crc32c;
+    if (out_receipt) {
+        out_receipt->pre_epoch = pre_epoch;
+        out_receipt->post_epoch = pre_epoch;
+        out_receipt->pre_dir_crc32c = pre_dir_crc32c;
+        out_receipt->post_dir_crc32c = pre_dir_crc32c;
     }
 
     kira_hive_journal_hdr_t hdr;
@@ -4873,7 +5006,7 @@ int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size
         return KIRA_REG_ERR_IO;
     }
 
-    /* Pass 1: validate all committed cell records before mutating *hive */
+    /* Pass 1: validate all committed cell records before mutating any state */
     uint32_t off = 0u;
     for (uint32_t i = 0u; i < hdr.record_count; ++i) {
         if (hdr.payload_bytes - off < (uint32_t)sizeof(kira_hive_cell_v2_t)) {
@@ -4917,7 +5050,13 @@ int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size
         return KIRA_REG_ERR_IO;
     }
 
-    /* Pass 2: replay validated committed cells */
+    /* Pass 2: replay validated committed cells onto isolated clone with full rollback on error */
+    kira_hive_v2_t staged;
+    int crc = reg_hive_v2_clone(hive, &staged);
+    if (crc != KIRA_REG_OK) {
+        return crc;
+    }
+
     off = 0u;
     for (uint32_t i = 0u; i < hdr.record_count; ++i) {
         kira_hive_cell_v2_t cell;
@@ -4927,20 +5066,46 @@ int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size
         const void *val_ptr = (cell.val_len > 0u)
                                   ? (const void *)(payload + kv_off + cell.key_len)
                                   : NULL;
-        int prc = kira_hive_v2_put(hive, key_ptr, (size_t)cell.key_len, val_ptr, cell.val_len);
+        int prc = kira_hive_v2_put(&staged, key_ptr, (size_t)cell.key_len, val_ptr, cell.val_len);
         if (prc != KIRA_REG_OK) {
+            kira_hive_v2_free(&staged);
             return prc;
         }
         off = kv_off + reg_align_up8_u32(cell.key_len + cell.val_len);
     }
 
-    if (kira_hive_verify(hive) != KIRA_REG_OK) {
+    if (kira_hive_verify(&staged) != KIRA_REG_OK) {
+        kira_hive_v2_free(&staged);
         return KIRA_REG_ERR_IO;
+    }
+
+    kira_hive_v2_free(hive);
+    *hive = staged;
+
+    if (out_receipt) {
+        out_receipt->pre_epoch = pre_epoch;
+        out_receipt->post_epoch = hive->epoch;
+        out_receipt->pre_dir_crc32c = pre_dir_crc32c;
+        out_receipt->post_dir_crc32c = hive->dir_crc32c;
+        out_receipt->applied_count = hdr.record_count;
+        out_receipt->anomaly_i8 = (int8_t)score;
     }
     if (out_anomaly_i8) {
         *out_anomaly_i8 = (int8_t)score;
     }
     return KIRA_REG_OK;
+}
+
+/*
+ * Contract: kira_hive_v2_journal_recover
+ *   requires:   hive != NULL; log_buf != NULL when log_len > 0; out_anomaly_i8 may be NULL.
+ *   ensures:    delegates to kira_hive_v2_journal_recover_ex with atomic 2-phase rollback.
+ *   terminates: bounded by log_len, record_count, and hive->bin_count.
+ *   effects:    mutates *hive on valid replay only; writes optional *out_anomaly_i8 (0 float).
+ */
+int kira_hive_v2_journal_recover(kira_hive_v2_t *hive, const void *log_buf, size_t log_len,
+                                 int8_t *out_anomaly_i8) {
+    return kira_hive_v2_journal_recover_ex(hive, log_buf, log_len, out_anomaly_i8, NULL);
 }
 
 /*
@@ -5352,10 +5517,16 @@ int kira_hive_v2_selftest(void) {
     memcpy(jbuf, &jhdr, sizeof(jhdr));
 
     int8_t j_anom = 0;
-    /* Corrupted journal CRC32C must fail closed with anomaly_i8 = 127 */
+    uint64_t pre_j_epoch = hive.epoch;
+    uint32_t pre_j_crc = hive.dir_crc32c;
+    kira_hive_v2_journal_receipt_t j_rcpt;
+    /* Corrupted journal CRC32C must fail closed with anomaly_i8 = 127 and zero mutation */
     jbuf[sizeof(jhdr) - 1u] ^= 0xFFu;
-    if (kira_hive_v2_journal_recover(&hive, jbuf, (size_t)joff, &j_anom) == KIRA_REG_OK ||
-        j_anom != 127) {
+    if (kira_hive_v2_journal_recover_ex(&hive, jbuf, (size_t)joff, &j_anom, &j_rcpt) == KIRA_REG_OK ||
+        j_anom != 127 || j_rcpt.anomaly_i8 != 127 || j_rcpt.applied_count != 0u ||
+        j_rcpt.pre_epoch != pre_j_epoch || j_rcpt.post_epoch != pre_j_epoch ||
+        j_rcpt.pre_dir_crc32c != pre_j_crc || j_rcpt.post_dir_crc32c != pre_j_crc ||
+        hive.epoch != pre_j_epoch || hive.dir_crc32c != pre_j_crc) {
         kira_hive_v2_free(&hive);
         return -22;
     }
@@ -5377,10 +5548,15 @@ int kira_hive_v2_selftest(void) {
         &jhdr, jbuf + sizeof(kira_hive_journal_hdr_t), jhdr.payload_bytes);
     memcpy(jbuf, &jhdr, sizeof(jhdr));
 
-    /* Valid journal replay must succeed and update hive */
+    /* Valid journal replay must succeed, update hive, and emit consistent receipt */
     j_anom = 127;
-    if (kira_hive_v2_journal_recover(&hive, jbuf, (size_t)joff, &j_anom) != KIRA_REG_OK ||
-        j_anom != 0 || kira_hive_verify(&hive) != KIRA_REG_OK) {
+    if (kira_hive_v2_journal_recover_ex(&hive, jbuf, (size_t)joff, &j_anom, &j_rcpt) != KIRA_REG_OK ||
+        j_anom != 0 || j_rcpt.anomaly_i8 != 0 || j_rcpt.applied_count != 2u ||
+        j_rcpt.pre_epoch != pre_j_epoch || j_rcpt.post_epoch != hive.epoch ||
+        j_rcpt.post_epoch != pre_j_epoch + 2u ||
+        j_rcpt.pre_dir_crc32c != pre_j_crc || j_rcpt.post_dir_crc32c != hive.dir_crc32c ||
+        j_rcpt.post_dir_crc32c == j_rcpt.pre_dir_crc32c ||
+        kira_hive_verify(&hive) != KIRA_REG_OK) {
         kira_hive_v2_free(&hive);
         return -24;
     }

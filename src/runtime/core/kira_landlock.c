@@ -3102,6 +3102,208 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
 }
 
 /* --------------------------------------------------------------------------
+ * Restricted-Token Constant-Time Evaluator & CRC32C-Chained Proof Ring
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_LL_RPROOF_MAGIC         0x4B4C5250U /* "KLRP" */
+#define KIRA_LL_RPROOF_VERSION       1U
+#define KIRA_LL_RPROOF_FLAG_ALLOW    (1U << 0)
+#define KIRA_LL_RPROOF_FLAG_DENY_HIT (1U << 1)
+#define KIRA_LL_RPROOF_FLAG_RMISS    (1U << 2)
+#define KIRA_LL_RPROOF_FLAG_TMISS    (1U << 3)
+#define KIRA_LL_RPROOF_FLAG_ANOMGATE (1U << 4)
+#define KIRA_LL_RPROOF_ANOM_THRESH   50
+
+typedef struct kira_ll_restricted_proof {
+    uint32_t seq;
+    uint32_t flags;
+    uint64_t desired;
+    uint64_t deny_mask;
+    uint64_t primary_mask;
+    uint64_t restricted_mask;
+    uint32_t traverse_mask;
+    uint32_t traverse_req;
+    uint32_t magic;
+    int8_t   anomaly_score;
+    uint8_t  version;
+    uint16_t reserved;
+    uint32_t prev_crc32c;
+    uint32_t crc32c;
+} kira_ll_restricted_proof_t;
+
+_Static_assert(sizeof(kira_ll_restricted_proof_t) == 64U,
+               "kira_ll_restricted_proof_t must be exactly 64 bytes");
+_Static_assert((KIRA_HUGEPAGE_SIZE % sizeof(kira_ll_restricted_proof_t)) == 0U,
+               "2 MiB proof ring must hold an exact integer count of 64-byte records");
+
+static kira_huge_buf_t g_kira_ll_rproof_arena = { 0 };
+static size_t g_kira_ll_rproof_write_idx = 0U;
+static uint32_t g_kira_ll_rproof_seq = 0U;
+static uint32_t g_kira_ll_rproof_prev_crc = 0U;
+static int8_t g_kira_ll_rproof_anom_acc = 0;
+
+/*
+ * Contract: kira_ll_crc32c
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns Castagnoli CRC32C (reflected poly 0x82F63B78) over
+ *               data[0..len) chained from init_crc using branchless bit steps.
+ *   terminates: always (8 * len iterations).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_ll_crc32c(uint32_t init_crc, const uint8_t *data, size_t len) {
+    uint32_t crc = ~init_crc;
+    if (data == NULL) {
+        return ~crc;
+    }
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            uint32_t mask = (uint32_t)0U - (crc & 1U);
+            crc = (crc >> 1U) ^ (0x82F63B78U & mask);
+        }
+    }
+    return ~crc;
+}
+
+/*
+ * Contract: kira_ll_rproof_ring_release
+ *   requires:   true.
+ *   ensures:    releases the 2 MiB MADV_HUGEPAGE proof ring arena (if mapped)
+ *               and resets sequence, chain CRC, and INT8 anomaly accumulator.
+ *   terminates: always (O(1)).
+ *   effects:    mutates module-local proof ring state and frees arena mapping.
+ */
+static void kira_ll_rproof_ring_release(void) {
+    if (g_kira_ll_rproof_arena.ptr != NULL) {
+        kira_huge_free(&g_kira_ll_rproof_arena);
+    }
+    memset(&g_kira_ll_rproof_arena, 0, sizeof(g_kira_ll_rproof_arena));
+    g_kira_ll_rproof_write_idx = 0U;
+    g_kira_ll_rproof_seq = 0U;
+    g_kira_ll_rproof_prev_crc = 0U;
+    g_kira_ll_rproof_anom_acc = 0;
+}
+
+/*
+ * Contract: kira_ll_restricted_eval
+ *   requires:   out_proof may be NULL or point to a writable 64-byte
+ *               kira_ll_restricted_proof_t fallback/output buffer.
+ *   ensures:    performs constant-time bitwise evaluation of
+ *               (desired & deny_mask) == 0,
+ *               (desired & ~deny_mask) subset of (primary_mask & restricted_mask),
+ *               and (traverse_req & ~traverse_mask) == 0 (mirroring NT
+ *               SepAccessCheck + TOKEN_IS_RESTRICTED + ObpCheckTraverseAccess);
+ *               updates the 0-float INT8 anomaly accumulator (clamped to [0, 100])
+ *               and fail-closes when score >= KIRA_LL_RPROOF_ANOM_THRESH;
+ *               emits a 64-byte CRC32C-chained proof record into the 2 MiB
+ *               kira_huge_alloc_tier ring (with fallback to *out_proof if the
+ *               arena is unavailable) and copies it to *out_proof when non-NULL;
+ *               returns KIRA_LL_OK when allowed or a negative KIRA_LL_ERR_* code.
+ *   terminates: always (O(1), fixed 60-byte CRC32C pass).
+ *   effects:    lazily maps a 2 MiB proof ring arena; updates ring index, seq,
+ *               chain CRC, and INT8 anomaly accumulator; writes optional *out_proof.
+ */
+int kira_ll_restricted_eval(uint64_t desired,
+                            uint64_t deny_mask,
+                            uint64_t primary_mask,
+                            uint64_t restricted_mask,
+                            uint32_t traverse_mask,
+                            uint32_t traverse_req,
+                            kira_ll_restricted_proof_t *out_proof) {
+    /* Constant-time bitwise evaluation: explicit deny, restricted intersection,
+     * and per-component traverse check bits. */
+    uint64_t deny_bits = desired & deny_mask;
+    uint64_t net_desired = desired & ~deny_mask;
+    uint64_t eff_allow = primary_mask & restricted_mask;
+    uint64_t miss_bits = net_desired & ~eff_allow;
+    uint32_t trav_miss_bits = traverse_req & ~traverse_mask;
+
+    uint64_t deny_nz = (deny_bits | (0ULL - deny_bits)) >> 63;
+    uint64_t miss_nz = (miss_bits | (0ULL - miss_bits)) >> 63;
+    uint64_t trav_nz = ((uint64_t)trav_miss_bits | (0ULL - (uint64_t)trav_miss_bits)) >> 63;
+    uint64_t any_bit_fail = deny_nz | miss_nz | trav_nz;
+
+    /* 0-float INT8 anomaly accumulator (no floating point). */
+    int32_t acc = (int32_t)g_kira_ll_rproof_anom_acc;
+    acc += (int32_t)(deny_nz * 35ULL);
+    acc += (int32_t)(miss_nz * 25ULL);
+    acc += (int32_t)(trav_nz * 20ULL);
+    if (any_bit_fail == 0ULL) {
+        acc -= 5;
+    }
+    int8_t anom_score = kira_ll_risk_clamp_i8(acc);
+    g_kira_ll_rproof_anom_acc = anom_score;
+
+    uint64_t anom_gate = (anom_score >= KIRA_LL_RPROOF_ANOM_THRESH) ? 1ULL : 0ULL;
+    uint64_t allow_bit = (1ULL - (any_bit_fail | anom_gate)) & 1ULL;
+
+    uint32_t flags = 0U;
+    flags |= (uint32_t)(allow_bit << 0);
+    flags |= (uint32_t)(deny_nz << 1);
+    flags |= (uint32_t)(miss_nz << 2);
+    flags |= (uint32_t)(trav_nz << 3);
+    flags |= (uint32_t)(anom_gate << 4);
+
+    /* Ensure 2 MiB arena ring exists; fall back cleanly to *out_proof if unavailable. */
+    bool ring_ready = (g_kira_ll_rproof_arena.ptr != NULL) &&
+                      kira_huge_truss_buf_valid(&g_kira_ll_rproof_arena, KIRA_HUGEPAGE_SIZE);
+    if (!ring_ready) {
+        kira_huge_buf_t new_arena = { 0 };
+        if (kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &new_arena) &&
+            kira_huge_truss_buf_valid(&new_arena, KIRA_HUGEPAGE_SIZE)) {
+            g_kira_ll_rproof_arena = new_arena;
+            ring_ready = true;
+        } else {
+            kira_huge_free(&new_arena);
+        }
+    }
+
+    kira_ll_restricted_proof_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.seq = ++g_kira_ll_rproof_seq;
+    rec.flags = flags;
+    rec.desired = desired;
+    rec.deny_mask = deny_mask;
+    rec.primary_mask = primary_mask;
+    rec.restricted_mask = restricted_mask;
+    rec.traverse_mask = traverse_mask;
+    rec.traverse_req = traverse_req;
+    rec.magic = KIRA_LL_RPROOF_MAGIC;
+    rec.anomaly_score = anom_score;
+    rec.version = KIRA_LL_RPROOF_VERSION;
+    rec.reserved = 0U;
+    rec.prev_crc32c = g_kira_ll_rproof_prev_crc;
+    rec.crc32c = kira_ll_crc32c(rec.prev_crc32c,
+                                (const uint8_t *)&rec,
+                                sizeof(rec) - sizeof(rec.crc32c));
+    g_kira_ll_rproof_prev_crc = rec.crc32c;
+
+    if (ring_ready) {
+        size_t ring_cap = KIRA_HUGEPAGE_SIZE / sizeof(kira_ll_restricted_proof_t);
+        kira_ll_restricted_proof_t *ring =
+            (kira_ll_restricted_proof_t *)g_kira_ll_rproof_arena.ptr;
+        size_t idx = g_kira_ll_rproof_write_idx % ring_cap;
+        ring[idx] = rec;
+        g_kira_ll_rproof_write_idx = (idx + 1U) % ring_cap;
+    }
+
+    if (out_proof != NULL) {
+        *out_proof = rec;
+    }
+
+    if (allow_bit != 0ULL) {
+        return KIRA_LL_OK;
+    }
+    if (anom_gate != 0ULL) {
+        return KIRA_LL_ERR_ANOMALY;
+    }
+    if (deny_nz != 0ULL || miss_nz != 0ULL) {
+        return KIRA_LL_ERR_UNSUPPORTED_RIGHT;
+    }
+    return KIRA_LL_ERR_TRAVERSAL;
+}
+
+/* --------------------------------------------------------------------------
  * 0-Float INT8 LSM Syscall Anomaly Guard & 2 MiB MADV_HUGEPAGE Audit Table
  * -------------------------------------------------------------------------- */
 
@@ -3534,6 +3736,67 @@ int kira_ll_enforcement_selftest(void) {
             return -7;
         }
         kira_ll_domain_arena_free(&dom_arena);
+    }
+
+    /* 5. Verify constant-time restricted-token evaluation, traverse bit check,
+     *    INT8 anomaly gating, and CRC32C-chained 64-byte proof records */
+    {
+        kira_ll_rproof_ring_release();
+        kira_ll_restricted_proof_t p_ok, p_deny, p_rmiss, p_tmiss;
+
+        int rc_ok = kira_ll_restricted_eval(
+            KIRA_LL_FS_READ_FILE, 0ULL, KIRA_LL_FS_RO, KIRA_LL_FS_READ_FILE,
+            0x3U, 0x3U, &p_ok);
+        if (rc_ok != KIRA_LL_OK ||
+            (p_ok.flags & KIRA_LL_RPROOF_FLAG_ALLOW) == 0U ||
+            p_ok.prev_crc32c != 0U ||
+            p_ok.crc32c != kira_ll_crc32c(0U, (const uint8_t *)&p_ok,
+                                          sizeof(p_ok) - sizeof(p_ok.crc32c))) {
+            kira_ll_rproof_ring_release();
+            return -9;
+        }
+
+        int rc_deny = kira_ll_restricted_eval(
+            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE, KIRA_LL_FS_WRITE_FILE,
+            KIRA_LL_FS_RW, KIRA_LL_FS_RW, 0x3U, 0x3U, &p_deny);
+        if (rc_deny >= 0 ||
+            (p_deny.flags & KIRA_LL_RPROOF_FLAG_DENY_HIT) == 0U ||
+            (p_deny.flags & KIRA_LL_RPROOF_FLAG_ALLOW) != 0U ||
+            p_deny.prev_crc32c != p_ok.crc32c ||
+            p_deny.crc32c != kira_ll_crc32c(p_ok.crc32c, (const uint8_t *)&p_deny,
+                                            sizeof(p_deny) - sizeof(p_deny.crc32c))) {
+            kira_ll_rproof_ring_release();
+            return -10;
+        }
+
+        int rc_rmiss = kira_ll_restricted_eval(
+            KIRA_LL_FS_READ_FILE | KIRA_LL_FS_WRITE_FILE, 0ULL,
+            KIRA_LL_FS_RW, KIRA_LL_FS_READ_FILE, 0x3U, 0x3U, &p_rmiss);
+        if (rc_rmiss >= 0 ||
+            (p_rmiss.flags & KIRA_LL_RPROOF_FLAG_RMISS) == 0U ||
+            (p_rmiss.flags & KIRA_LL_RPROOF_FLAG_ALLOW) != 0U ||
+            p_rmiss.prev_crc32c != p_deny.crc32c ||
+            p_rmiss.crc32c != kira_ll_crc32c(p_deny.crc32c, (const uint8_t *)&p_rmiss,
+                                             sizeof(p_rmiss) - sizeof(p_rmiss.crc32c))) {
+            kira_ll_rproof_ring_release();
+            return -11;
+        }
+
+        int rc_tmiss = kira_ll_restricted_eval(
+            KIRA_LL_FS_READ_FILE, 0ULL, KIRA_LL_FS_RO, KIRA_LL_FS_RO,
+            0x1U, 0x3U, &p_tmiss);
+        if (rc_tmiss >= 0 ||
+            (p_tmiss.flags & KIRA_LL_RPROOF_FLAG_TMISS) == 0U ||
+            (p_tmiss.flags & KIRA_LL_RPROOF_FLAG_ALLOW) != 0U ||
+            (p_tmiss.flags & KIRA_LL_RPROOF_FLAG_ANOMGATE) == 0U ||
+            p_tmiss.prev_crc32c != p_rmiss.crc32c ||
+            p_tmiss.crc32c != kira_ll_crc32c(p_rmiss.crc32c, (const uint8_t *)&p_tmiss,
+                                             sizeof(p_tmiss) - sizeof(p_tmiss.crc32c))) {
+            kira_ll_rproof_ring_release();
+            return -12;
+        }
+
+        kira_ll_rproof_ring_release();
     }
 
 #ifdef __linux__

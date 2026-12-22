@@ -117,6 +117,28 @@ typedef struct {
     char        env_summary[256];
 } kira_shim_plan_t;
 
+/* KTP3 receipt magic and flags for shim lookup proof exports. */
+#define KIRA_SHIM_TRUSS_PROOF_MAGIC      0x4B545033u /* "KTP3" */
+#define KIRA_SHIM_TRUSS_FLAG_NONE        0u
+#define KIRA_SHIM_TRUSS_FLAG_BLOB        (1u << 0)
+#define KIRA_SHIM_TRUSS_FLAG_MATCHED     (1u << 1)
+#define KIRA_SHIM_TRUSS_FLAG_PE_PINNED   (1u << 2)
+#define KIRA_SHIM_TRUSS_FLAG_KNOWN_MASK  \
+    (KIRA_SHIM_TRUSS_FLAG_BLOB | KIRA_SHIM_TRUSS_FLAG_MATCHED | \
+     KIRA_SHIM_TRUSS_FLAG_PE_PINNED)
+
+typedef struct {
+    uint32_t magic;            /* KIRA_SHIM_TRUSS_PROOF_MAGIC ("KTP3") */
+    uint32_t flags;            /* KIRA_SHIM_TRUSS_FLAG_* bitmask */
+    uint64_t exe_key64;        /* (fnv1a << 32) | crc32c of lowercase basename */
+    uint32_t shim_plan_crc32c; /* Castagnoli CRC32C of kira_shim_plan_t */
+    uint32_t blob_crc32c;      /* Castagnoli CRC32C of SDB blob, or 0 if static */
+    int8_t   shim_risk_i8;     /* 0-float INT8 shim risk score [0, 63] */
+    int8_t   blob_anomaly_i8;  /* 0-float INT8 blob anomaly score [0, 63] */
+    uint8_t  reserved[2];      /* Must be 0 */
+    uint32_t receipt_crc32c;   /* Castagnoli CRC32C over preceding bytes */
+} kira_shim_truss_proof_t;
+
 /*
  * Contract: kira_shimdb_hash_basename
  *   requires:   path_or_name may be NULL or an untrusted path/basename string.
@@ -233,6 +255,41 @@ int8_t kira_shimdb_risk_score_i8(const kira_shim_plan_t *plan,
                                  const kira_shim_pe_attr_t *pe_attr,
                                  const kira_shim_ver_lie_t *ver_lie,
                                  uint32_t host_ram_mib);
+
+/*
+ * Contract: kira_shimdb_lookup_with_proof
+ *   requires:   exe_path != NULL && out_plan != NULL && out_proof != NULL;
+ *               blob may be NULL (when blob_len == 0) for static lookup;
+ *               pe_attr may be NULL.
+ *   ensures:    performs static or blob-backed shim lookup, computes 0-float
+ *               INT8 shim_risk_i8 and blob_anomaly_i8 scores, and fails closed
+ *               (zeroing *out_plan and *out_proof, returning -1) if lookup fails
+ *               or either INT8 score >= 64. On return 0, *out_proof holds a
+ *               Castagnoli CRC32C-sealed KTP3 receipt binding exe_key64,
+ *               shim_plan_crc32c, blob_crc32c, and INT8 scores.
+ *   terminates: O(log N) static/KSDB lookup or bounded SDB tag-tree walk +
+ *               linear CRC32C over blob (if non-NULL) and plan.
+ *   effects:    mutates *out_plan and *out_proof only; zero heap; zero BSS.
+ */
+int kira_shimdb_lookup_with_proof(const void *blob, size_t blob_len,
+                                  const char *exe_path,
+                                  const kira_shim_pe_attr_t *pe_attr,
+                                  uint32_t host_ram_mib, uint32_t gfx_api_mask,
+                                  kira_shim_plan_t *out_plan,
+                                  kira_shim_truss_proof_t *out_proof);
+
+/*
+ * Contract: kira_shim_truss_proof_verify
+ *   requires:   proof != NULL && plan != NULL.
+ *   ensures:    verifies KTP3 magic, known flags, zero reserved bytes, non-zero
+ *               exe_key64, 0-float INT8 guard (< 64 for both shim_risk_i8 and
+ *               blob_anomaly_i8), plan structural invariants, shim_plan_crc32c,
+ *               and receipt_crc32c; returns 0 on valid replay, -1 fail-closed.
+ *   terminates: bounded by sizeof(*plan) + sizeof(*proof) CRC32C checks.
+ *   effects:    none (pure, zero heap, zero BSS).
+ */
+int kira_shim_truss_proof_verify(const kira_shim_truss_proof_t *proof,
+                                 const kira_shim_plan_t *plan);
 
 /*
  * Contract: kira_shimdb_count

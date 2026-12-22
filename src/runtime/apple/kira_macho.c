@@ -2647,6 +2647,372 @@ static int kira_macho_verify_proof(const kira_macho_slice_t *slice,
     return (diff == 0ULL) ? KIRA_MACHO_OK : KIRA_MACHO_ERR_HEADER;
 }
 
+/* Chained fixups structural constants (Apple dyld_chained_fixups layout) */
+#define KIRA_DYLD_CHAINED_FIXUPS_HDR_SIZE     28U
+#define KIRA_DYLD_CHAINED_STARTS_IMG_HDR_SIZE  4U
+#define KIRA_DYLD_CHAINED_STARTS_SEG_HDR_SIZE 22U
+#define KIRA_DYLD_CHAINED_PTR_START_NONE       0xFFFFU
+#define KIRA_DYLD_CHAINED_PTR_START_MULTI      0x8000U
+#define KIRA_DYLD_CHAINED_PTR_ARM64E           1U
+#define KIRA_DYLD_CHAINED_PTR_64               2U
+#define KIRA_DYLD_CHAINED_PTR_64_OFFSET        6U
+#define KIRA_DYLD_CHAINED_PTR_ARM64E_KERNEL    7U
+#define KIRA_DYLD_CHAINED_PTR_ARM64E_USERLAND  9U
+#define KIRA_DYLD_CHAINED_PTR_ARM64E_USERLAND24 12U
+#define KIRA_DYLD_CHAINED_MAX_CHAIN_STEPS      16384U
+#define KIRA_DYLD_CHAINED_MAX_SEGMENTS         64U
+
+static bool macho_is_pow2_u64(uint64_t v);
+
+/*
+ * Contract: read_le16
+ *   requires:   p points to >= 2 readable bytes.
+ *   ensures:    returns little-endian uint16_t without unaligned UB.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint16_t read_le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+/*
+ * Contract: chained_ptr_format_stride
+ *   requires:   out_is_pac != NULL.
+ *   ensures:    returns chain stride in bytes (4 or 8) and PAC indicator for
+ *               supported 64-bit dyld chained pointer formats, or 0 otherwise.
+ *   terminates: O(1)
+ *   effects:    writes *out_is_pac.
+ */
+static uint64_t chained_ptr_format_stride(uint16_t fmt, bool *out_is_pac) {
+    switch (fmt) {
+    case KIRA_DYLD_CHAINED_PTR_ARM64E:
+    case KIRA_DYLD_CHAINED_PTR_ARM64E_USERLAND:
+    case KIRA_DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+        *out_is_pac = true;
+        return 8ULL;
+    case KIRA_DYLD_CHAINED_PTR_ARM64E_KERNEL:
+        *out_is_pac = true;
+        return 4ULL;
+    case KIRA_DYLD_CHAINED_PTR_64:
+    case KIRA_DYLD_CHAINED_PTR_64_OFFSET:
+        *out_is_pac = false;
+        return 4ULL;
+    default:
+        *out_is_pac = false;
+        return 0ULL;
+    }
+}
+
+/*
+ * Contract: chained_delta_stride_guard
+ *   requires:   out_next_off != NULL, stride in {4, 8}.
+ *   ensures:    returns true iff next_field advances strictly forward by an
+ *               overflow-free stride multiple within [cur_off + 8, page_end],
+ *               passing an integer-only INT8 delta-stride monotonicity guard.
+ *   terminates: O(1)
+ *   effects:    writes *out_next_off on success.
+ */
+static bool chained_delta_stride_guard(uint64_t next_field,
+                                       uint64_t stride,
+                                       uint64_t cur_off,
+                                       uint64_t page_end,
+                                       uint64_t *out_next_off) {
+    if (!out_next_off || stride == 0ULL || next_field == 0ULL) {
+        return false;
+    }
+    if (next_field > (UINT64_MAX / stride)) {
+        return false;
+    }
+    uint64_t delta = next_field * stride;
+    if (delta == 0ULL || (delta % stride) != 0ULL) {
+        return false;
+    }
+    /* 0-float INT8 delta-stride monotonicity guard (rejects zero/negative step) */
+    uint64_t scaled = delta / stride;
+    int8_t step_q = (scaled > 127ULL) ? (int8_t)127 : (int8_t)scaled;
+    if (step_q <= 0) {
+        return false;
+    }
+    if (delta > UINT64_MAX - cur_off) {
+        return false;
+    }
+    uint64_t next_off = cur_off + delta;
+    if (next_off <= cur_off || !range_ok(next_off, 8ULL, page_end)) {
+        return false;
+    }
+    *out_next_off = next_off;
+    return true;
+}
+
+/*
+ * Contract: kira_macho_apply_chained_fixups
+ *   requires:   slice != NULL, image_buf != NULL, image_len > 0.
+ *   ensures:    streaming, zero-malloc validator/applier (no 4 MiB cap, < 64 KiB
+ *               stack). Validates dyld_chained_fixups_header, starts_in_image,
+ *               and per-segment page_start tables strictly inside __LINKEDIT
+ *               (failing closed on OOB, misaligned, or overlapping ranges).
+ *               Walks rebase/bind/PAC chains using uint64_t slide + range_ok()
+ *               bounds and a 0-float INT8 delta-stride guard. Folds fixup count,
+ *               segment count, and post-fixup FNV-1a digest into *io_proof when
+ *               provided.
+ *   terminates: bounded by seg_count, page_count, and KIRA_DYLD_CHAINED_MAX_CHAIN_STEPS.
+ *   effects:    rewrites validated rebase fixup slots in image_buf; optionally
+ *               updates *io_proof, *out_fixup_count, and *out_post_digest.
+ */
+static int kira_macho_apply_chained_fixups(const kira_macho_slice_t *slice,
+                                           uint8_t *image_buf,
+                                           uint64_t image_len,
+                                           uint64_t slide,
+                                           kira_truss_apple_proof_t *io_proof,
+                                           uint32_t *out_fixup_count,
+                                           uint64_t *out_post_digest) {
+    if (!slice || !image_buf || image_len == 0ULL) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (!slice->has_chained_fixups) {
+        if (out_fixup_count) {
+            *out_fixup_count = 0U;
+        }
+        if (out_post_digest) {
+            *out_post_digest = 0ULL;
+        }
+        return KIRA_MACHO_OK;
+    }
+    if (!slice->has_linkedit || !slice->linkedit_contained) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (!range_ok(slice->linkedit_fileoff, slice->linkedit_filesize, image_len)) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+
+    uint64_t cf_off = (uint64_t)slice->chained_fixups_off;
+    uint64_t cf_sz  = (uint64_t)slice->chained_fixups_size;
+    if ((cf_off & 7ULL) != 0ULL || cf_sz < (uint64_t)KIRA_DYLD_CHAINED_FIXUPS_HDR_SIZE) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (!subrange_ok(cf_off, cf_sz, slice->linkedit_fileoff, slice->linkedit_filesize)) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+
+    uint32_t fixups_ver     = read_le32(image_buf + cf_off + 0U);
+    uint32_t starts_offset  = read_le32(image_buf + cf_off + 4U);
+    uint32_t imports_offset = read_le32(image_buf + cf_off + 8U);
+    uint32_t symbols_offset = read_le32(image_buf + cf_off + 12U);
+    uint32_t imports_count  = read_le32(image_buf + cf_off + 16U);
+    uint32_t imports_format = read_le32(image_buf + cf_off + 20U);
+    uint32_t symbols_format = read_le32(image_buf + cf_off + 24U);
+    (void)symbols_format;
+
+    if (fixups_ver != 0U) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+    if (starts_offset < KIRA_DYLD_CHAINED_FIXUPS_HDR_SIZE ||
+        (starts_offset & 3U) != 0U ||
+        !range_ok((uint64_t)starts_offset, (uint64_t)KIRA_DYLD_CHAINED_STARTS_IMG_HDR_SIZE, cf_sz)) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+
+    uint64_t starts_abs = cf_off + (uint64_t)starts_offset;
+    uint32_t seg_count  = read_le32(image_buf + starts_abs);
+    if (seg_count > slice->segment_count || seg_count > KIRA_DYLD_CHAINED_MAX_SEGMENTS) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+
+    uint64_t starts_hdr_sz = (uint64_t)KIRA_DYLD_CHAINED_STARTS_IMG_HDR_SIZE +
+                             ((uint64_t)seg_count * 4ULL);
+    if (!range_ok((uint64_t)starts_offset, starts_hdr_sz, cf_sz) ||
+        !subrange_ok(starts_abs, starts_hdr_sz, slice->linkedit_fileoff, slice->linkedit_filesize)) {
+        return KIRA_MACHO_ERR_LINKEDIT;
+    }
+
+    uint64_t imports_bytes = 0ULL;
+    if (imports_count > 0U) {
+        uint64_t entry_sz = 0ULL;
+        if (imports_format == 1U) {
+            entry_sz = 4ULL;
+        } else if (imports_format == 2U) {
+            entry_sz = 8ULL;
+        } else if (imports_format == 3U) {
+            entry_sz = 16ULL;
+        } else {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        if (imports_count > (UINT64_MAX / entry_sz)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        imports_bytes = (uint64_t)imports_count * entry_sz;
+        if (imports_offset < KIRA_DYLD_CHAINED_FIXUPS_HDR_SIZE ||
+            !range_ok((uint64_t)imports_offset, imports_bytes, cf_sz) ||
+            ranges_overlap((uint64_t)starts_offset, starts_hdr_sz,
+                           (uint64_t)imports_offset, imports_bytes)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        if (symbols_offset < KIRA_DYLD_CHAINED_FIXUPS_HDR_SIZE ||
+            (uint64_t)symbols_offset > cf_sz ||
+            ranges_overlap((uint64_t)imports_offset, imports_bytes,
+                           (uint64_t)symbols_offset, cf_sz - (uint64_t)symbols_offset)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+    }
+
+    uint64_t post_digest = 14695981039346656037ULL;
+    uint32_t fixup_count = 0U;
+    uint64_t prev_info_abs = 0ULL;
+    uint64_t prev_info_sz  = 0ULL;
+
+    for (uint32_t s = 0U; s < seg_count; s++) {
+        uint32_t seg_info_off = read_le32(image_buf + starts_abs + 4ULL + ((uint64_t)s * 4ULL));
+        if (seg_info_off == 0U) {
+            continue;
+        }
+        if ((seg_info_off & 3U) != 0U || (uint64_t)seg_info_off < starts_hdr_sz) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        uint64_t rel_info_off = (uint64_t)starts_offset + (uint64_t)seg_info_off;
+        if (!range_ok(rel_info_off, (uint64_t)KIRA_DYLD_CHAINED_STARTS_SEG_HDR_SIZE, cf_sz)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        uint64_t seg_info_abs = cf_off + rel_info_off;
+        if (!subrange_ok(seg_info_abs, (uint64_t)KIRA_DYLD_CHAINED_STARTS_SEG_HDR_SIZE,
+                         slice->linkedit_fileoff, slice->linkedit_filesize)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+
+        uint32_t info_size = read_le32(image_buf + seg_info_abs + 0U);
+        uint16_t page_size = read_le16(image_buf + seg_info_abs + 4U);
+        uint16_t ptr_fmt   = read_le16(image_buf + seg_info_abs + 6U);
+        uint64_t seg_off   = read_le64(image_buf + seg_info_abs + 8U);
+        uint32_t max_valid = read_le32(image_buf + seg_info_abs + 16U);
+        uint16_t page_cnt  = read_le16(image_buf + seg_info_abs + 20U);
+        (void)max_valid;
+
+        if (!macho_is_pow2_u64((uint64_t)page_size) || page_size < 4096U) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        uint64_t table_sz = (uint64_t)KIRA_DYLD_CHAINED_STARTS_SEG_HDR_SIZE +
+                            ((uint64_t)page_cnt * 2ULL);
+        if ((uint64_t)info_size < table_sz ||
+            !range_ok(rel_info_off, (uint64_t)info_size, cf_sz) ||
+            !subrange_ok(seg_info_abs, (uint64_t)info_size,
+                         slice->linkedit_fileoff, slice->linkedit_filesize)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        if (ranges_overlap(starts_abs, starts_hdr_sz, seg_info_abs, (uint64_t)info_size) ||
+            (prev_info_sz > 0ULL &&
+             ranges_overlap(prev_info_abs, prev_info_sz, seg_info_abs, (uint64_t)info_size)) ||
+            (imports_bytes > 0ULL &&
+             ranges_overlap(cf_off + (uint64_t)imports_offset, imports_bytes,
+                            seg_info_abs, (uint64_t)info_size))) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        prev_info_abs = seg_info_abs;
+        prev_info_sz  = (uint64_t)info_size;
+
+        bool is_pac = false;
+        uint64_t stride = chained_ptr_format_stride(ptr_fmt, &is_pac);
+        if (stride == 0ULL) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        uint64_t seg_span = (uint64_t)page_cnt * (uint64_t)page_size;
+        if (!range_ok(seg_off, seg_span, image_len)) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+
+        for (uint16_t p = 0U; p < page_cnt; p++) {
+            uint16_t page_start = read_le16(image_buf + seg_info_abs +
+                                            (uint64_t)KIRA_DYLD_CHAINED_STARTS_SEG_HDR_SIZE +
+                                            ((uint64_t)p * 2ULL));
+            if (page_start == KIRA_DYLD_CHAINED_PTR_START_NONE) {
+                continue;
+            }
+            if ((page_start & KIRA_DYLD_CHAINED_PTR_START_MULTI) != 0U) {
+                return KIRA_MACHO_ERR_LINKEDIT;
+            }
+            if ((uint64_t)page_start >= (uint64_t)page_size ||
+                ((uint64_t)page_start % stride) != 0ULL) {
+                return KIRA_MACHO_ERR_LINKEDIT;
+            }
+
+            uint64_t page_base = seg_off + ((uint64_t)p * (uint64_t)page_size);
+            uint64_t page_end  = page_base + (uint64_t)page_size;
+            uint64_t cur_off   = page_base + (uint64_t)page_start;
+
+            for (uint32_t step = 0U; step < KIRA_DYLD_CHAINED_MAX_CHAIN_STEPS; step++) {
+                if (!range_ok(cur_off, 8ULL, image_len) ||
+                    !range_ok(cur_off, 8ULL, page_end)) {
+                    return KIRA_MACHO_ERR_LINKEDIT;
+                }
+                uint64_t raw        = read_le64(image_buf + cur_off);
+                bool is_bind        = ((raw >> 63) & 1ULL) != 0ULL;
+                uint64_t next_field = is_pac ? ((raw >> 51) & 0x7FFULL)
+                                             : ((raw >> 51) & 0xFFFULL);
+                uint64_t applied    = raw;
+
+                if (is_bind) {
+                    uint64_t ordinal = is_pac ? (raw & 0xFFFFULL) : (raw & 0xFFFFFFULL);
+                    if (ordinal >= (uint64_t)imports_count) {
+                        return KIRA_MACHO_ERR_LINKEDIT;
+                    }
+                } else {
+                    uint64_t target = is_pac ? (raw & 0xFFFFFFFFULL)
+                                             : (raw & 0xFFFFFFFFFULL);
+                    if (slide > UINT64_MAX - target) {
+                        return KIRA_MACHO_ERR_SEG_BOUNDS;
+                    }
+                    applied = target + slide;
+                    write_le64_st(image_buf + cur_off, applied);
+                }
+
+                post_digest = kira_macho_proof_fnv1a(post_digest, cur_off);
+                post_digest = kira_macho_proof_fnv1a(post_digest, raw);
+                post_digest = kira_macho_proof_fnv1a(post_digest, applied);
+                post_digest = kira_macho_proof_fnv1a(post_digest,
+                                                     ((uint64_t)(is_bind ? 1U : 0U) << 1) |
+                                                     (uint64_t)(is_pac ? 1U : 0U));
+
+                if (fixup_count == UINT32_MAX) {
+                    return KIRA_MACHO_ERR_LINKEDIT;
+                }
+                fixup_count++;
+
+                if (next_field == 0ULL) {
+                    break;
+                }
+                if (step + 1U >= KIRA_DYLD_CHAINED_MAX_CHAIN_STEPS) {
+                    return KIRA_MACHO_ERR_LINKEDIT;
+                }
+                uint64_t next_off = 0ULL;
+                if (!chained_delta_stride_guard(next_field, stride, cur_off, page_end, &next_off)) {
+                    return KIRA_MACHO_ERR_LINKEDIT;
+                }
+                cur_off = next_off;
+            }
+        }
+    }
+
+    post_digest = kira_macho_proof_fnv1a(post_digest, (uint64_t)fixup_count);
+    post_digest = kira_macho_proof_fnv1a(post_digest, (uint64_t)seg_count);
+
+    if (io_proof) {
+        if (io_proof->magic != KIRA_TRUSS_APPLE_MAGIC ||
+            io_proof->version != KIRA_TRUSS_APPLE_VER ||
+            io_proof->domain != KIRA_TRUSS_DOM_MACHO) {
+            return KIRA_MACHO_ERR_HEADER;
+        }
+        io_proof->digest_lo = kira_macho_proof_fnv1a(io_proof->digest_lo, (uint64_t)fixup_count);
+        io_proof->digest_lo = kira_macho_proof_fnv1a(io_proof->digest_lo, (uint64_t)seg_count);
+        io_proof->digest_hi = kira_macho_proof_fnv1a(io_proof->digest_hi, post_digest);
+        io_proof->reserved  = fixup_count;
+    }
+    if (out_fixup_count) {
+        *out_fixup_count = fixup_count;
+    }
+    if (out_post_digest) {
+        *out_post_digest = post_digest;
+    }
+    return KIRA_MACHO_OK;
+}
+
 /*
  * Contract: macho_is_pow2_u64
  *   requires:   none.
@@ -3472,6 +3838,104 @@ int kira_macho_selftest(void) {
         write_le32_st(ovf_bin + 96, 0x04000000U); /* nsects */
         if (kira_macho_parse(ovf_bin, sizeof(ovf_bin), &idx, &slice) != KIRA_MACHO_ERR_SEG_BOUNDS) {
             return -41;
+        }
+    }
+
+    /* Chained fixups streaming validator/applier + proof-fold selftest */
+    {
+        uint8_t cf_img[4608];
+        memset(cf_img, 0, sizeof(cf_img));
+        kira_macho_slice_t cf_slice;
+        memset(&cf_slice, 0, sizeof(cf_slice));
+        cf_slice.segment_count       = 1U;
+        cf_slice.total_segment_count = 1U;
+        cf_slice.has_linkedit        = true;
+        cf_slice.linkedit_contained  = true;
+        cf_slice.linkedit_fileoff    = 4096ULL;
+        cf_slice.linkedit_filesize   = 512ULL;
+        cf_slice.has_chained_fixups  = true;
+        cf_slice.chained_fixups_off  = 4096U;
+        cf_slice.chained_fixups_size = 256U;
+
+        /* dyld_chained_fixups_header at 4096 */
+        write_le32_st(cf_img + 4096U + 0U, 0U);    /* fixups_version */
+        write_le32_st(cf_img + 4096U + 4U, 28U);   /* starts_offset */
+        write_le32_st(cf_img + 4096U + 8U, 128U);  /* imports_offset */
+        write_le32_st(cf_img + 4096U + 12U, 144U); /* symbols_offset */
+        write_le32_st(cf_img + 4096U + 16U, 0U);   /* imports_count */
+        write_le32_st(cf_img + 4096U + 20U, 1U);   /* imports_format */
+
+        /* dyld_chained_starts_in_image at 4124 */
+        write_le32_st(cf_img + 4124U + 0U, 1U); /* seg_count */
+        write_le32_st(cf_img + 4124U + 4U, 8U); /* seg_info_offset[0] */
+
+        /* dyld_chained_starts_in_segment at 4132 (size=24, page_size=4096, PTR_64) */
+        write_le32_st(cf_img + 4132U + 0U, 24U);
+        cf_img[4132U + 4U] = 0x00U; cf_img[4132U + 5U] = 0x10U; /* page_size = 4096 */
+        cf_img[4132U + 6U] = 0x02U; cf_img[4132U + 7U] = 0x00U; /* PTR_64 */
+        write_le64_st(cf_img + 4132U + 8U, 0ULL);               /* segment_offset */
+        write_le32_st(cf_img + 4132U + 16U, 0U);                /* max_valid_pointer */
+        cf_img[4132U + 20U] = 0x01U; cf_img[4132U + 21U] = 0x00U; /* page_count = 1 */
+        cf_img[4132U + 22U] = 0x40U; cf_img[4132U + 23U] = 0x00U; /* page_start[0] = 64 */
+
+        /* Valid 2-entry rebase chain at offsets 64 -> 80 (stride 4 * next 4 = 16) */
+        write_le64_st(cf_img + 64U, (4ULL << 51) | 0x100ULL);
+        write_le64_st(cf_img + 80U, 0x200ULL);
+
+        kira_truss_apple_proof_t cf_proof;
+        memset(&cf_proof, 0, sizeof(cf_proof));
+        cf_proof.magic     = KIRA_TRUSS_APPLE_MAGIC;
+        cf_proof.version   = KIRA_TRUSS_APPLE_VER;
+        cf_proof.domain    = KIRA_TRUSS_DOM_MACHO;
+        cf_proof.digest_lo = 14695981039346656037ULL;
+        cf_proof.digest_hi = 0x9E3779B97F4A7C15ULL;
+        uint64_t orig_lo = cf_proof.digest_lo;
+        uint64_t orig_hi = cf_proof.digest_hi;
+
+        uint32_t fixup_cnt = 0U;
+        uint64_t post_dig  = 0ULL;
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img),
+                                            0x10000ULL, &cf_proof,
+                                            &fixup_cnt, &post_dig) != KIRA_MACHO_OK ||
+            fixup_cnt != 2U || post_dig == 0ULL ||
+            read_le64(cf_img + 64U) != 0x10100ULL ||
+            read_le64(cf_img + 80U) != 0x10200ULL ||
+            cf_proof.reserved != 2U ||
+            cf_proof.digest_lo == orig_lo || cf_proof.digest_hi == orig_hi) {
+            return -42;
+        }
+
+        /* Negative: OOB next offset escaping page must fail closed */
+        write_le64_st(cf_img + 64U, (0xFFFULL << 51) | 0x100ULL);
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img),
+                                            0x10000ULL, NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -43;
+        }
+
+        /* Negative: OOB / misaligned page_start and out-of-__LINKEDIT starts_offset */
+        cf_img[4132U + 22U] = 0x42U; cf_img[4132U + 23U] = 0x00U; /* unaligned */
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img),
+                                            0x10000ULL, NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -44;
+        }
+        cf_img[4132U + 22U] = 0x00U; cf_img[4132U + 23U] = 0x10U; /* page_start = 4096 (OOB) */
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img),
+                                            0x10000ULL, NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -45;
+        }
+        write_le32_st(cf_img + 4096U + 4U, 600U); /* starts_offset OOB */
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img),
+                                            0x10000ULL, NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -46;
+        }
+
+        /* Direct INT8 delta-stride guard check: zero-stride and cycle/OOB rejected */
+        uint64_t next_off = 0ULL;
+        if (chained_delta_stride_guard(0ULL, 4ULL, 64ULL, 4096ULL, &next_off) ||
+            chained_delta_stride_guard(1024ULL, 4ULL, 64ULL, 4096ULL, &next_off) ||
+            !chained_delta_stride_guard(4ULL, 4ULL, 64ULL, 4096ULL, &next_off) ||
+            next_off != 80ULL) {
+            return -47;
         }
     }
 

@@ -15,6 +15,14 @@
 #define KIRA_SHIMDB_RUNTIME_SSE42 1
 #endif
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#define KIRA_SHIMDB_STATIC_AVX2 1
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define KIRA_SHIMDB_RUNTIME_AVX2 1
+#endif
+
 /* Bounded parser and table limits (zero BSS, 2 MiB HugePage arena). */
 #define KIRA_SHIMDB_MAX_PATH_LEN       4096u
 #define KIRA_SHIMDB_MAX_BASENAME_LEN   256u
@@ -55,27 +63,6 @@ typedef struct {
     uint64_t key64;
     uint16_t entry_index;
 } kira_shimdb_idx_slot_t;
-
-#define KIRA_SHIM_TRUSS_PROOF_MAGIC      0x4B545033u /* "KTP3" */
-#define KIRA_SHIM_TRUSS_FLAG_NONE        0u
-#define KIRA_SHIM_TRUSS_FLAG_BLOB        (1u << 0)
-#define KIRA_SHIM_TRUSS_FLAG_MATCHED     (1u << 1)
-#define KIRA_SHIM_TRUSS_FLAG_PE_PINNED   (1u << 2)
-#define KIRA_SHIM_TRUSS_FLAG_KNOWN_MASK  \
-    (KIRA_SHIM_TRUSS_FLAG_BLOB | KIRA_SHIM_TRUSS_FLAG_MATCHED | \
-     KIRA_SHIM_TRUSS_FLAG_PE_PINNED)
-
-typedef struct {
-    uint32_t magic;            /* KIRA_SHIM_TRUSS_PROOF_MAGIC ("KTP3") */
-    uint32_t flags;            /* KIRA_SHIM_TRUSS_FLAG_* bitmask */
-    uint64_t exe_key64;        /* (fnv1a << 32) | crc32c of lowercase basename */
-    uint32_t shim_plan_crc32c; /* Castagnoli CRC32C of kira_shim_plan_t */
-    uint32_t blob_crc32c;      /* Castagnoli CRC32C of SDB blob, or 0 if static */
-    int8_t   shim_risk_i8;     /* 0-float INT8 shim risk score [0, 63] */
-    int8_t   blob_anomaly_i8;  /* 0-float INT8 blob anomaly score [0, 63] */
-    uint8_t  reserved[2];      /* Must be 0 */
-    uint32_t receipt_crc32c;   /* Castagnoli CRC32C over preceding bytes */
-} kira_shim_truss_proof_t;
 
 _Static_assert(sizeof(kira_shim_truss_proof_t) <= 64u,
                "kira_shim_truss_proof_t must be <= 64 B");
@@ -2431,6 +2418,73 @@ int kira_shimdb_step_ver_lie(kira_shim_ver_lie_t *lie,
 }
 
 /*
+ * Contract: shimdb_risk_dot_scalar
+ *   requires:   feat != NULL && weight != NULL, each 32 bytes.
+ *   ensures:    returns exact 0-float INT32 sum of (uint8_t)feat[i] * (int8_t)weight[i].
+ *   terminates: fixed 32 iterations.
+ *   effects:    none (pure, zero float, zero BSS).
+ */
+static int32_t shimdb_risk_dot_scalar(const uint8_t feat[32],
+                                      const int8_t weight[32]) {
+    int32_t sum = 0;
+    for (size_t i = 0u; i < 32u; i++) {
+        sum += (int32_t)feat[i] * (int32_t)weight[i];
+    }
+    return sum;
+}
+
+#if defined(KIRA_SHIMDB_STATIC_AVX2) || defined(KIRA_SHIMDB_RUNTIME_AVX2)
+/*
+ * Contract: shimdb_risk_dot_avx2
+ *   requires:   feat != NULL && weight != NULL (32 bytes); CPU supports AVX2.
+ *   ensures:    returns exact 0-float INT32 dot product via _mm256_maddubs_epi16
+ *               and _mm256_madd_epi16, matching shimdb_risk_dot_scalar.
+ *   terminates: O(1) fixed 256-bit lane reduction.
+ *   effects:    none (pure, zero float, zero BSS).
+ */
+#if defined(KIRA_SHIMDB_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+#endif
+static int32_t shimdb_risk_dot_avx2(const uint8_t feat[32],
+                                    const int8_t weight[32]) {
+    __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)feat);
+    __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)weight);
+    __m256i prod = _mm256_maddubs_epi16(vf, vw);
+    __m256i ones = _mm256_set1_epi16(1);
+    __m256i sums = _mm256_madd_epi16(prod, ones);
+    int32_t acc[8];
+    _mm256_storeu_si256((__m256i *)(void *)acc, sums);
+    int32_t total = 0;
+    for (size_t i = 0u; i < 8u; i++) {
+        total += acc[i];
+    }
+    return total;
+}
+#endif
+
+/*
+ * Contract: shimdb_risk_dot_i8
+ *   requires:   feat != NULL && weight != NULL, each 32 bytes.
+ *   ensures:    dispatches AVX2 (_mm256_maddubs_epi16) when statically enabled
+ *               or CPUID-detected at runtime; otherwise safe scalar fallback.
+ *   terminates: O(1) bounded 32-lane dot product.
+ *   effects:    none (pure, zero float, zero BSS).
+ */
+static int32_t shimdb_risk_dot_i8(const uint8_t feat[32],
+                                  const int8_t weight[32]) {
+#if defined(KIRA_SHIMDB_STATIC_AVX2)
+    return shimdb_risk_dot_avx2(feat, weight);
+#else
+#if defined(KIRA_SHIMDB_RUNTIME_AVX2)
+    if (__builtin_cpu_supports("avx2")) {
+        return shimdb_risk_dot_avx2(feat, weight);
+    }
+#endif
+    return shimdb_risk_dot_scalar(feat, weight);
+#endif
+}
+
+/*
  * Contract: kira_shimdb_risk_score_i8
  *   requires:   plan != NULL (else fail-closed 127). pe_attr and ver_lie optional.
  *   ensures:    pure 0-float INT8 risk score in [0, 127]; returns 127 (fail-closed)
@@ -2469,60 +2523,51 @@ int8_t kira_shimdb_risk_score_i8(const kira_shim_plan_t *plan,
         return 127;
     }
 
-    int32_t score = plan->matched ? 4 : 18;
+    uint8_t feat[32] = {0};
+    int8_t weight[32] = {0};
 
-    if (plan->quirk_flags & KIRA_SHIM_NO_ESYNC) {
-        score += 8;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_NO_FSYNC) {
-        score += 8;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_FORCE_WINED3D) {
-        score += 10;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_VKD3D_NO_HVV) {
-        score += 6;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_DXVK_GPL_OFF) {
-        score += 6;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_LOW_RAM_4G_CAP) {
-        score += (host_ram_mib > 0u && host_ram_mib < 2048u) ? 18 : 12;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_WIN10_VERSION_LIE) {
-        score += 10;
-    }
-    if (plan->quirk_flags & KIRA_SHIM_DISABLE_NVAPI) {
-        score += 4;
-    }
-    if (plan->dll_overrides[0] != '\0') {
-        score += 8;
-    }
+    feat[0]  = plan->matched ? 1u : 0u;
+    weight[0] = 4;
+    feat[1]  = plan->matched ? 0u : 1u;
+    weight[1] = 18;
+    feat[2]  = (plan->quirk_flags & KIRA_SHIM_NO_ESYNC) ? 1u : 0u;
+    weight[2] = 8;
+    feat[3]  = (plan->quirk_flags & KIRA_SHIM_NO_FSYNC) ? 1u : 0u;
+    weight[3] = 8;
+    feat[4]  = (plan->quirk_flags & KIRA_SHIM_FORCE_WINED3D) ? 1u : 0u;
+    weight[4] = 10;
+    feat[5]  = (plan->quirk_flags & KIRA_SHIM_VKD3D_NO_HVV) ? 1u : 0u;
+    weight[5] = 6;
+    feat[6]  = (plan->quirk_flags & KIRA_SHIM_DXVK_GPL_OFF) ? 1u : 0u;
+    weight[6] = 6;
+    feat[7]  = (plan->quirk_flags & KIRA_SHIM_LOW_RAM_4G_CAP) ? 1u : 0u;
+    weight[7] = (host_ram_mib > 0u && host_ram_mib < 2048u) ? 18 : 12;
+    feat[8]  = (plan->quirk_flags & KIRA_SHIM_WIN10_VERSION_LIE) ? 1u : 0u;
+    weight[8] = 10;
+    feat[9]  = (plan->quirk_flags & KIRA_SHIM_DISABLE_NVAPI) ? 1u : 0u;
+    weight[9] = 4;
+    feat[10] = (plan->dll_overrides[0] != '\0') ? 1u : 0u;
+    weight[10] = 8;
+    feat[11] = (pe_attr && pe_attr->pin_mask == KIRA_SHIM_PIN_NONE) ? 1u : 0u;
+    weight[11] = 14;
+    feat[12] = (pe_attr && (pe_attr->pin_mask &
+                            (KIRA_SHIM_PIN_SHA256_PREFIX |
+                             KIRA_SHIM_PIN_CRC32C)) != 0u) ? 1u : 0u;
+    weight[12] = -6;
+    feat[13] = (!pe_attr) ? 1u : 0u;
+    weight[13] = 8;
+    feat[14] = (ver_lie && (ver_lie->flags & KIRA_SHIM_VER_FLAG_SYS32X86) != 0u)
+                   ? 1u : 0u;
+    weight[14] = 8;
+    feat[15] = (ver_lie && (ver_lie->flags & KIRA_SHIM_VER_FLAG_ACTIVE) != 0u &&
+                ver_lie->fake_query_budget == 0u) ? 1u : 0u;
+    weight[15] = 6;
+    feat[16] = (ver_lie &&
+                (ver_lie->flags & KIRA_SHIM_VER_FLAG_RESET_BUDGET) != 0u)
+                   ? 1u : 0u;
+    weight[16] = 4;
 
-    if (pe_attr) {
-        if (pe_attr->pin_mask == KIRA_SHIM_PIN_NONE) {
-            score += 14;
-        } else if (pe_attr->pin_mask &
-                   (KIRA_SHIM_PIN_SHA256_PREFIX | KIRA_SHIM_PIN_CRC32C)) {
-            score -= 6;
-        }
-    } else {
-        score += 8;
-    }
-
-    if (ver_lie) {
-        if (ver_lie->flags & KIRA_SHIM_VER_FLAG_SYS32X86) {
-            score += 8;
-        }
-        if ((ver_lie->flags & KIRA_SHIM_VER_FLAG_ACTIVE) &&
-            ver_lie->fake_query_budget == 0u) {
-            score += 6;
-        }
-        if (ver_lie->flags & KIRA_SHIM_VER_FLAG_RESET_BUDGET) {
-            score += 4;
-        }
-    }
-
+    int32_t score = shimdb_risk_dot_i8(feat, weight);
     if (score < 0) {
         score = 0;
     }
@@ -3282,6 +3327,35 @@ int kira_shimdb_layer3_selftest(void) {
                                       (size_t)8u * 1024u * 1024u, 86u, 140u,
                                       0ULL, "layerapp.exe", NULL, &plan) >= 0) {
         return -149;
+    }
+
+    /* Scalar vs AVX2 INT8xINT8 risk-weight dot parity & exported proof verify check. */
+    const uint8_t test_feat[32] = {
+        1u, 0u, 1u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 1u,
+        0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u
+    };
+    const int8_t test_weight[32] = {
+        4, 18, 8, 8, 10, 6, 6, 18, 10, 4, 8, 14, -6, 8, 8, 6,
+        4, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -5
+    };
+    int32_t dot_scalar = shimdb_risk_dot_scalar(test_feat, test_weight);
+    int32_t dot_dispatch = shimdb_risk_dot_i8(test_feat, test_weight);
+    if (dot_scalar != 58 || dot_dispatch != dot_scalar) {
+        return -150;
+    }
+#if defined(KIRA_SHIMDB_STATIC_AVX2)
+    if (shimdb_risk_dot_avx2(test_feat, test_weight) != dot_scalar) {
+        return -151;
+    }
+#elif defined(KIRA_SHIMDB_RUNTIME_AVX2)
+    if (__builtin_cpu_supports("avx2") &&
+        shimdb_risk_dot_avx2(test_feat, test_weight) != dot_scalar) {
+        return -151;
+    }
+#endif
+    if (kira_shim_truss_proof_verify(NULL, &plan) == 0 ||
+        kira_shim_truss_proof_verify(&proof, NULL) == 0) {
+        return -152;
     }
 
     return 0;

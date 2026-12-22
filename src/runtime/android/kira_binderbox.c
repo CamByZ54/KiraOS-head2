@@ -1002,6 +1002,114 @@ int kira_bbox_lsm_syscall_guard(int32_t syscall_nr,
  *   terminates: O(1).
  *   effects:    zeros and initializes *tbl (0 B .bss).
  */
+/*
+ * Per-slot rundown and 64-bit monotonic epoch metadata packed into
+ * kira_bbox_cap_entry_t.reserved[0..10] (preserves sizeof == 32 B and header ABI):
+ *   reserved[0]    : uint8_t  draining      (1 while revoke waits for inflight_refs == 0)
+ *   reserved[1..2] : uint8_t  pad[2]        (reserved, zeroed)
+ *   reserved[3..6] : uint32_t inflight_refs (count of active acquired references)
+ *   reserved[7..10]: uint32_t gen_hi        (upper 32 bits of 64-bit monotonic epoch)
+ */
+_Static_assert(sizeof(((kira_bbox_cap_entry_t *)0)->reserved) >= 11U,
+               "kira_bbox_cap_entry_t.reserved must hold rundown and epoch_hi metadata");
+
+/*
+ * Contract: kira_bbox_cap_get_draining
+ *   requires:   e != NULL.
+ *   ensures:    returns e->reserved[0] (draining flag).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_bbox_cap_get_draining(const kira_bbox_cap_entry_t *e) {
+    return e->reserved[0];
+}
+
+/*
+ * Contract: kira_bbox_cap_set_draining
+ *   requires:   e != NULL.
+ *   ensures:    sets e->reserved[0] = draining.
+ *   terminates: O(1).
+ *   effects:    writes e->reserved[0].
+ */
+static inline void kira_bbox_cap_set_draining(kira_bbox_cap_entry_t *e, uint8_t draining) {
+    e->reserved[0] = draining;
+}
+
+/*
+ * Contract: kira_bbox_cap_get_inflight_refs
+ *   requires:   e != NULL.
+ *   ensures:    returns uint32_t inflight_refs decoded from e->reserved[3..6].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint32_t kira_bbox_cap_get_inflight_refs(const kira_bbox_cap_entry_t *e) {
+    uint32_t refs = 0U;
+    memcpy(&refs, &e->reserved[3], sizeof(refs));
+    return refs;
+}
+
+/*
+ * Contract: kira_bbox_cap_set_inflight_refs
+ *   requires:   e != NULL.
+ *   ensures:    stores refs into e->reserved[3..6].
+ *   terminates: O(1).
+ *   effects:    writes e->reserved[3..6].
+ */
+static inline void kira_bbox_cap_set_inflight_refs(kira_bbox_cap_entry_t *e, uint32_t refs) {
+    memcpy(&e->reserved[3], &refs, sizeof(refs));
+}
+
+/*
+ * Contract: kira_bbox_cap_get_epoch
+ *   requires:   e != NULL.
+ *   ensures:    returns 64-bit monotonic epoch combining e->reserved[7..10] and e->generation.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint64_t kira_bbox_cap_get_epoch(const kira_bbox_cap_entry_t *e) {
+    uint32_t gen_hi = 0U;
+    memcpy(&gen_hi, &e->reserved[7], sizeof(gen_hi));
+    return ((uint64_t)gen_hi << 32) | (uint64_t)e->generation;
+}
+
+/*
+ * Contract: kira_bbox_cap_set_epoch
+ *   requires:   e != NULL.
+ *   ensures:    stores low 32 bits in e->generation and high 32 bits in e->reserved[7..10].
+ *   terminates: O(1).
+ *   effects:    writes e->generation and e->reserved[7..10].
+ */
+static inline void kira_bbox_cap_set_epoch(kira_bbox_cap_entry_t *e, uint64_t epoch) {
+    uint32_t gen_hi = (uint32_t)(epoch >> 32);
+    e->generation = (uint32_t)(epoch & 0xFFFFFFFFULL);
+    memcpy(&e->reserved[7], &gen_hi, sizeof(gen_hi));
+}
+
+/*
+ * Contract: kira_bbox_cap_recycle_slot
+ *   requires:   tbl != NULL, e points to a slot inside tbl->entries.
+ *   ensures:    clears slot ownership/rights/rundown fields, advances 64-bit monotonic epoch
+ *               without wrap-around, and decrements tbl->count when > 0.
+ *   terminates: O(1).
+ *   effects:    mutates *e and tbl->count (0 B .bss).
+ */
+static void kira_bbox_cap_recycle_slot(kira_bbox_cap_table_t *tbl, kira_bbox_cap_entry_t *e) {
+    uint64_t epoch = kira_bbox_cap_get_epoch(e);
+    e->binder_handle = 0U;
+    e->owner_uid = 0U;
+    e->lsm_sid = 0U;
+    e->rights = 0U;
+    e->active = 0U;
+    kira_bbox_cap_set_draining(e, 0U);
+    kira_bbox_cap_set_inflight_refs(e, 0U);
+    if (epoch < UINT64_MAX) {
+        kira_bbox_cap_set_epoch(e, epoch + 1ULL);
+    }
+    if (tbl->count > 0U) {
+        tbl->count--;
+    }
+}
+
 void kira_bbox_cap_table_init(kira_bbox_cap_table_t *tbl) {
     if (!tbl) {
         return;
@@ -1013,8 +1121,10 @@ void kira_bbox_cap_table_init(kira_bbox_cap_table_t *tbl) {
 /*
  * Contract: kira_bbox_cap_grant
  *   requires:   tbl != NULL, out_cap_id != NULL, rights != 0 and valid KIRA_BBOX_CAP_* bits.
- *   ensures:    allocates an inactive slot in *tbl, binds binder_handle, owner_uid, lsm_sid,
- *               and rights with a non-zero generation, and returns packed cap_id.
+ *   ensures:    allocates an inactive non-draining slot with inflight_refs == 0, binds
+ *               binder_handle, owner_uid, lsm_sid, and rights with a strictly monotonic
+ *               64-bit epoch (failing closed instead of wrapping UINT32_MAX -> 1U), and
+ *               returns packed cap_id.
  *   terminates: O(KIRA_BBOX_CAP_MAX_ENTRIES).
  *   effects:    mutates *tbl and writes *out_cap_id (0 B .bss).
  */
@@ -1037,23 +1147,34 @@ int kira_bbox_cap_grant(kira_bbox_cap_table_t *tbl,
         return KIRA_BBOX_ERR_FULL;
     }
     for (uint32_t i = 0U; i < KIRA_BBOX_CAP_MAX_ENTRIES; ++i) {
-        if (tbl->entries[i].active == 0U) {
-            uint32_t gen = (tbl->next_gen == 0U) ? 1U : tbl->next_gen;
-            if (tbl->entries[i].generation >= gen) {
-                gen = tbl->entries[i].generation + 1U;
-                if (gen == 0U) {
-                    gen = 1U;
+        kira_bbox_cap_entry_t *e = &tbl->entries[i];
+        if (e->active == 0U &&
+            kira_bbox_cap_get_draining(e) == 0U &&
+            kira_bbox_cap_get_inflight_refs(e) == 0U) {
+            uint64_t slot_epoch = kira_bbox_cap_get_epoch(e);
+            uint64_t next_epoch = (tbl->next_gen == 0U) ? 1ULL : (uint64_t)tbl->next_gen;
+            if (slot_epoch >= next_epoch) {
+                if (slot_epoch == UINT64_MAX) {
+                    return KIRA_BBOX_ERR_CAP;
                 }
+                next_epoch = slot_epoch + 1ULL;
             }
-            tbl->next_gen = (gen == UINT32_MAX) ? 1U : (gen + 1U);
-            tbl->entries[i].binder_handle = binder_handle;
-            tbl->entries[i].generation = gen;
-            tbl->entries[i].owner_uid = owner_uid;
-            tbl->entries[i].lsm_sid = lsm_sid;
-            tbl->entries[i].rights = rights;
-            tbl->entries[i].active = 1U;
+            if (next_epoch > (uint64_t)UINT32_MAX) {
+                return KIRA_BBOX_ERR_CAP;
+            }
+            tbl->next_gen = (next_epoch < (uint64_t)UINT32_MAX)
+                                ? (uint32_t)(next_epoch + 1ULL)
+                                : UINT32_MAX;
+            e->binder_handle = binder_handle;
+            kira_bbox_cap_set_epoch(e, next_epoch);
+            e->owner_uid = owner_uid;
+            e->lsm_sid = lsm_sid;
+            e->rights = rights;
+            e->active = 1U;
+            kira_bbox_cap_set_draining(e, 0U);
+            kira_bbox_cap_set_inflight_refs(e, 0U);
             tbl->count++;
-            *out_cap_id = (((uint64_t)gen) << 32) | (uint64_t)i;
+            *out_cap_id = (next_epoch << 32) | (uint64_t)i;
             return KIRA_BBOX_OK;
         }
     }
@@ -1063,9 +1184,10 @@ int kira_bbox_cap_grant(kira_bbox_cap_table_t *tbl,
 /*
  * Contract: kira_bbox_cap_verify
  *   requires:   tbl != NULL, required_rights != 0 and valid KIRA_BBOX_CAP_* bits.
- *   ensures:    returns KIRA_BBOX_OK iff cap_id resolves to an active slot with matching
- *               generation, owner_uid == caller_uid, lsm_sid == caller_lsm_sid (when lsm_sid != 0),
- *               and all required_rights present; writes *out_binder_handle if non-NULL.
+ *   ensures:    returns KIRA_BBOX_OK iff cap_id resolves to an active, non-draining slot
+ *               with matching 64-bit epoch, owner_uid == caller_uid, lsm_sid == caller_lsm_sid
+ *               (when lsm_sid != 0), and all required_rights present; writes *out_binder_handle
+ *               if non-NULL.
  *   terminates: O(1).
  *   effects:    writes *out_binder_handle if non-NULL (0 B .bss).
  */
@@ -1090,7 +1212,9 @@ int kira_bbox_cap_verify(const kira_bbox_cap_table_t *tbl,
         return KIRA_BBOX_ERR_CAP;
     }
     const kira_bbox_cap_entry_t *e = &tbl->entries[idx];
-    if (e->active == 0U || e->generation != gen) {
+    if (e->active == 0U ||
+        kira_bbox_cap_get_draining(e) != 0U ||
+        kira_bbox_cap_get_epoch(e) != (uint64_t)gen) {
         return KIRA_BBOX_ERR_CAP;
     }
     if (e->owner_uid != caller_uid) {
@@ -1109,12 +1233,83 @@ int kira_bbox_cap_verify(const kira_bbox_cap_table_t *tbl,
 }
 
 /*
+ * Contract: kira_bbox_cap_acquire_ref
+ *   requires:   tbl != NULL, required_rights != 0 and valid KIRA_BBOX_CAP_* bits.
+ *   ensures:    returns KIRA_BBOX_OK and increments slot inflight_refs iff cap_id passes
+ *               kira_bbox_cap_verify (active, non-draining, matching epoch/cred/rights) and
+ *               inflight_refs < UINT32_MAX; writes *out_binder_handle if non-NULL.
+ *   terminates: O(1).
+ *   effects:    mutates slot inflight_refs and writes *out_binder_handle on success (0 B .bss).
+ */
+int kira_bbox_cap_acquire_ref(kira_bbox_cap_table_t *tbl,
+                              uint64_t cap_id,
+                              uint32_t caller_uid,
+                              uint32_t caller_lsm_sid,
+                              uint32_t required_rights,
+                              uint32_t *out_binder_handle) {
+    int rc = kira_bbox_cap_verify(tbl, cap_id, caller_uid, caller_lsm_sid,
+                                  required_rights, out_binder_handle);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    uint32_t idx = (uint32_t)(cap_id & 0xFFFFFFFFULL);
+    kira_bbox_cap_entry_t *e = &tbl->entries[idx];
+    uint32_t refs = kira_bbox_cap_get_inflight_refs(e);
+    if (refs == UINT32_MAX) {
+        if (out_binder_handle != NULL) {
+            *out_binder_handle = 0U;
+        }
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    kira_bbox_cap_set_inflight_refs(e, refs + 1U);
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_cap_release_ref
+ *   requires:   tbl != NULL.
+ *   ensures:    decrements slot inflight_refs for a matching active slot (including draining
+ *               slots); when inflight_refs reaches 0 on a draining slot, recycles the slot
+ *               and advances its 64-bit monotonic epoch.
+ *   terminates: O(1).
+ *   effects:    mutates *tbl slot and tbl->count when recycled (0 B .bss).
+ */
+int kira_bbox_cap_release_ref(kira_bbox_cap_table_t *tbl, uint64_t cap_id) {
+    if (!tbl) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (tbl->count > KIRA_BBOX_CAP_MAX_ENTRIES) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    uint32_t idx = (uint32_t)(cap_id & 0xFFFFFFFFULL);
+    uint32_t gen = (uint32_t)(cap_id >> 32);
+    if (idx >= KIRA_BBOX_CAP_MAX_ENTRIES || gen == 0U) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    kira_bbox_cap_entry_t *e = &tbl->entries[idx];
+    if (e->active == 0U || kira_bbox_cap_get_epoch(e) != (uint64_t)gen) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    uint32_t refs = kira_bbox_cap_get_inflight_refs(e);
+    if (refs == 0U) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    refs--;
+    kira_bbox_cap_set_inflight_refs(e, refs);
+    if (refs == 0U && kira_bbox_cap_get_draining(e) != 0U) {
+        kira_bbox_cap_recycle_slot(tbl, e);
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
  * Contract: kira_bbox_cap_revoke
  *   requires:   tbl != NULL.
- *   ensures:    deactivates matching slot, clears rights, and advances generation so stale
- *               capability handles fail closed.
+ *   ensures:    marks a matching active non-draining slot draining = 1 so new verify/acquire
+ *               requests fail closed; recycles the slot and advances its 64-bit monotonic
+ *               epoch immediately iff inflight_refs == 0.
  *   terminates: O(1).
- *   effects:    mutates *tbl slot only (0 B .bss).
+ *   effects:    mutates *tbl slot and tbl->count when recycled (0 B .bss).
  */
 int kira_bbox_cap_revoke(kira_bbox_cap_table_t *tbl, uint64_t cap_id) {
     if (!tbl) {
@@ -1129,14 +1324,14 @@ int kira_bbox_cap_revoke(kira_bbox_cap_table_t *tbl, uint64_t cap_id) {
         return KIRA_BBOX_ERR_CAP;
     }
     kira_bbox_cap_entry_t *e = &tbl->entries[idx];
-    if (e->active == 0U || e->generation != gen) {
+    if (e->active == 0U ||
+        kira_bbox_cap_get_draining(e) != 0U ||
+        kira_bbox_cap_get_epoch(e) != (uint64_t)gen) {
         return KIRA_BBOX_ERR_CAP;
     }
-    e->active = 0U;
-    e->rights = 0U;
-    e->generation = (e->generation == UINT32_MAX) ? 1U : (e->generation + 1U);
-    if (tbl->count > 0U) {
-        tbl->count--;
+    kira_bbox_cap_set_draining(e, 1U);
+    if (kira_bbox_cap_get_inflight_refs(e) == 0U) {
+        kira_bbox_cap_recycle_slot(tbl, e);
     }
     return KIRA_BBOX_OK;
 }
@@ -1843,6 +2038,46 @@ int kira_binderbox_layer3_selftest(void) {
         kira_bbox_cap_verify(&caps, cap_id, 10042U, 7U, KIRA_BBOX_CAP_CALL, NULL) != KIRA_BBOX_ERR_CAP) {
         (void)close(mfd);
         return -31;
+    }
+
+    /* Rundown-safe refcounting: acquire -> revoke (draining, retained) -> release (recycled) */
+    {
+        uint64_t r_cap = 0ULL;
+        uint64_t r_next = 0ULL;
+        uint32_t r_handle = 0U;
+        if (kira_bbox_cap_grant(&caps, 77U, 10042U, 7U,
+                                KIRA_BBOX_CAP_CALL, &r_cap) != KIRA_BBOX_OK ||
+            kira_bbox_cap_acquire_ref(&caps, r_cap, 10042U, 7U,
+                                      KIRA_BBOX_CAP_CALL, &r_handle) != KIRA_BBOX_OK ||
+            r_handle != 77U) {
+            (void)close(mfd);
+            return -45;
+        }
+        uint32_t r_idx = (uint32_t)(r_cap & 0xFFFFFFFFULL);
+        uint64_t r_epoch = kira_bbox_cap_get_epoch(&caps.entries[r_idx]);
+        if (kira_bbox_cap_revoke(&caps, r_cap) != KIRA_BBOX_OK ||
+            caps.entries[r_idx].active != 1U ||
+            kira_bbox_cap_get_draining(&caps.entries[r_idx]) != 1U ||
+            kira_bbox_cap_get_inflight_refs(&caps.entries[r_idx]) != 1U ||
+            caps.count != 1U ||
+            kira_bbox_cap_verify(&caps, r_cap, 10042U, 7U,
+                                 KIRA_BBOX_CAP_CALL, NULL) != KIRA_BBOX_ERR_CAP ||
+            kira_bbox_cap_acquire_ref(&caps, r_cap, 10042U, 7U,
+                                      KIRA_BBOX_CAP_CALL, NULL) != KIRA_BBOX_ERR_CAP ||
+            kira_bbox_cap_release_ref(&caps, r_cap) != KIRA_BBOX_OK ||
+            caps.entries[r_idx].active != 0U ||
+            kira_bbox_cap_get_draining(&caps.entries[r_idx]) != 0U ||
+            kira_bbox_cap_get_inflight_refs(&caps.entries[r_idx]) != 0U ||
+            caps.count != 0U ||
+            kira_bbox_cap_get_epoch(&caps.entries[r_idx]) <= r_epoch ||
+            kira_bbox_cap_grant(&caps, 78U, 10042U, 7U,
+                                KIRA_BBOX_CAP_CALL, &r_next) != KIRA_BBOX_OK ||
+            r_next == r_cap ||
+            (r_next >> 32) <= (r_cap >> 32) ||
+            kira_bbox_cap_revoke(&caps, r_next) != KIRA_BBOX_OK) {
+            (void)close(mfd);
+            return -46;
+        }
     }
 
     peer.uid = 10042U;

@@ -2261,6 +2261,211 @@ int kira_gm_qos_step_l3(kira_gm_qos_state_t *st,
     return KIRA_GM_OK;
 }
 
+/* --- Study 153 Layer-3: Job-class batch scheduling & FNV-1a replay proof --- */
+
+typedef enum kira_gm_job_role {
+    KIRA_GM_ROLE_GAME_FG    = 0,
+    KIRA_GM_ROLE_HELPER_ECO = 1
+} kira_gm_job_role_t;
+
+typedef struct kira_gm_job_contract {
+    pid_t              pid;
+    kira_gm_job_role_t role;
+    uint64_t           affinity_mask;
+    uint32_t           ideal_cpu;
+    uint32_t           uclamp_min;
+    uint32_t           uclamp_max;
+    uint16_t           ioprio_encoded;
+    uint8_t            ioprio_class;
+    uint8_t            ioprio_level;
+    bool               missed_deadline;
+    kira_gm_slot_t     slot;
+    int                apply_rc;
+} kira_gm_job_contract_t;
+
+/*
+ * Contract: kira_gm_lowest_set_bit
+ *   requires:   mask != 0 (returns 0 otherwise).
+ *   ensures:    returns lowest bit index in [0, KIRA_GM_MAX_CORES - 1] such that ((mask >> idx) & 1ULL) == 1ULL.
+ *   terminates: bounded by KIRA_GM_MAX_CORES (64 iterations).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_gm_lowest_set_bit(uint64_t mask) {
+    for (uint32_t bit = 0u; bit < KIRA_GM_MAX_CORES; ++bit) {
+        if (((mask >> bit) & 1ULL) != 0ULL) {
+            return bit;
+        }
+    }
+    return 0u;
+}
+
+/*
+ * Contract: kira_gm_apply_job_batch_l3
+ *   requires:   pids != NULL, roles != NULL, job_count > 0, job_count <= INT_MAX,
+ *               pids[i] >= 0 && pids[i] != 1, roles[i] in {KIRA_GM_ROLE_GAME_FG, KIRA_GM_ROLE_HELPER_ECO},
+ *               kira_gm_validate_plan(plan), base_uclamp_min <= base_uclamp_max <= KIRA_GM_UCLAMP_MAX.
+ *               out_contracts and out_proof_digest may be NULL.
+ *   ensures:    stages per-PID role contracts in a KIRA_HUGE_TIER_2M arena (safe fallback/cleanup),
+ *               separates latency-critical KIRA_GM_ROLE_GAME_FG from efficiency-capped
+ *               KIRA_GM_ROLE_HELPER_ECO across (affinity_mask, ideal_cpu, uclamp_min, uclamp_max, ioprio),
+ *               steps each contract via 0-float INT8 kira_gm_step_contract, chains deterministic
+ *               FNV-1a replay proof digest into *out_proof_digest when non-NULL, copies staged
+ *               entries into out_contracts when non-NULL, and returns count of contracts applied
+ *               (or KIRA_GM_ERR_INVALID on invalid input or arena allocation failure).
+ *               Zero floating point, zero VLAs, zero >= 64 KiB stack frames, no 4 MiB cap.
+ *   terminates: bounded by job_count (O(job_count)).
+ *   effects:    allocates and frees a kira_huge_buf_t arena; mutates out_contracts/out_proof_digest when non-NULL.
+ */
+int kira_gm_apply_job_batch_l3(const pid_t *pids,
+                               const kira_gm_job_role_t *roles,
+                               size_t job_count,
+                               const kira_gm_plan_t *plan,
+                               uint32_t base_uclamp_min,
+                               uint32_t base_uclamp_max,
+                               int8_t thermal_pressure_i8,
+                               bool missed_deadline,
+                               kira_gm_job_contract_t *out_contracts,
+                               uint64_t *out_proof_digest) {
+    if (pids == NULL || roles == NULL || job_count == 0u || !kira_gm_validate_plan(plan) ||
+        base_uclamp_min > base_uclamp_max || base_uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    if (job_count > (size_t)INT_MAX || job_count > SIZE_MAX / sizeof(kira_gm_job_contract_t)) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    for (size_t i = 0u; i < job_count; ++i) {
+        if (pids[i] < 0 || pids[i] == 1) {
+            return KIRA_GM_ERR_INVALID;
+        }
+        if (roles[i] != KIRA_GM_ROLE_GAME_FG && roles[i] != KIRA_GM_ROLE_HELPER_ECO) {
+            return KIRA_GM_ERR_INVALID;
+        }
+    }
+
+    size_t bytes = job_count * sizeof(kira_gm_job_contract_t);
+    kira_huge_buf_t arena = { 0 };
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &arena) ||
+        !kira_huge_truss_buf_valid(&arena, bytes)) {
+        kira_huge_free(&arena);
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    kira_gm_job_contract_t *entries = (kira_gm_job_contract_t *)arena.ptr;
+    bool thermal_throttled = (thermal_pressure_i8 >= 64);
+
+    uint64_t fg_mask = plan->cpu_affinity_mask;
+    if (fg_mask == 0u) {
+        fg_mask = UINT64_MAX;
+    }
+    uint64_t eco_mask = plan->background_affinity_mask;
+    if (eco_mask == 0u) {
+        eco_mask = fg_mask;
+    }
+
+    uint64_t digest = KIRA_GM_FNV1A64_OFFSET;
+    int applied_count = 0;
+
+    for (size_t i = 0u; i < job_count; ++i) {
+        kira_gm_job_contract_t *c = &entries[i];
+        memset(c, 0, sizeof(*c));
+        c->pid = pids[i];
+        c->role = roles[i];
+
+        if (roles[i] == KIRA_GM_ROLE_GAME_FG) {
+            uint32_t fg_umax = thermal_throttled ? 768u : KIRA_GM_UCLAMP_MAX;
+            if (fg_umax > base_uclamp_max) {
+                fg_umax = base_uclamp_max;
+            }
+            uint32_t fg_umin = thermal_throttled ? 0u : base_uclamp_min;
+            if (fg_umin > 768u) {
+                fg_umin = 768u;
+            }
+            if (fg_umin > fg_umax) {
+                fg_umin = fg_umax;
+            }
+            kira_gm_ioprio_class_t fg_cls = thermal_throttled
+                ? KIRA_GM_IOPRIO_CLASS_BE
+                : KIRA_GM_IOPRIO_CLASS_RT;
+            uint8_t fg_lvl = thermal_throttled ? 2u : 0u;
+
+            c->affinity_mask = fg_mask;
+            c->ideal_cpu = kira_gm_lowest_set_bit(fg_mask);
+            c->uclamp_min = fg_umin;
+            c->uclamp_max = fg_umax;
+            c->ioprio_class = (uint8_t)fg_cls;
+            c->ioprio_level = fg_lvl;
+            c->ioprio_encoded = kira_gm_ioprio_encode(fg_cls, fg_lvl);
+            c->missed_deadline = missed_deadline;
+
+            c->slot.affinity_mask = fg_mask;
+            c->slot.soft_mask = fg_mask;
+            c->slot.p_core_mask = fg_mask;
+            c->slot.seq = (uint64_t)i;
+            c->slot.base_prio = (int8_t)(thermal_throttled ? -4 : -10);
+            c->slot.dyn_boost = 0;
+            c->slot.lsm_score = 0;
+            c->slot.missed_deadlines = 0u;
+
+            c->apply_rc = kira_gm_step_contract(&c->slot, missed_deadline, thermal_pressure_i8);
+        } else {
+            uint32_t eco_umax = KIRA_GM_ECO_UCLAMP_MAX;
+            if (eco_umax > base_uclamp_max) {
+                eco_umax = base_uclamp_max;
+            }
+
+            c->affinity_mask = eco_mask;
+            c->ideal_cpu = kira_gm_lowest_set_bit(eco_mask);
+            c->uclamp_min = 0u;
+            c->uclamp_max = eco_umax;
+            c->ioprio_class = (uint8_t)KIRA_GM_IOPRIO_CLASS_IDLE;
+            c->ioprio_level = 7u;
+            c->ioprio_encoded = kira_gm_ioprio_encode(KIRA_GM_IOPRIO_CLASS_IDLE, 7u);
+            c->missed_deadline = false;
+
+            c->slot.affinity_mask = eco_mask;
+            c->slot.soft_mask = eco_mask;
+            c->slot.p_core_mask = 0u;
+            c->slot.seq = (uint64_t)i;
+            c->slot.base_prio = 10;
+            c->slot.dyn_boost = 0;
+            c->slot.lsm_score = 0;
+            c->slot.missed_deadlines = 0u;
+
+            c->apply_rc = kira_gm_step_contract(&c->slot, false, thermal_pressure_i8);
+            c->slot.dyn_boost = 0;
+        }
+
+        if (c->apply_rc == KIRA_GM_OK && applied_count < INT_MAX) {
+            applied_count++;
+        }
+
+        digest = kira_gm_fnv1a64_u64(digest, (uint64_t)i);
+        digest = kira_gm_fnv1a64_u32(digest, (uint32_t)c->pid);
+        digest = kira_gm_fnv1a64_byte(digest, (uint8_t)c->role);
+        digest = kira_gm_fnv1a64_u64(digest, c->affinity_mask);
+        digest = kira_gm_fnv1a64_u32(digest, c->ideal_cpu);
+        digest = kira_gm_fnv1a64_u32(digest, c->uclamp_min);
+        digest = kira_gm_fnv1a64_u32(digest, c->uclamp_max);
+        digest = kira_gm_fnv1a64_u16(digest, c->ioprio_encoded);
+        digest = kira_gm_fnv1a64_byte(digest, (uint8_t)c->slot.dyn_boost);
+        digest = kira_gm_fnv1a64_byte(digest, (uint8_t)c->slot.lsm_score);
+        digest = kira_gm_fnv1a64_byte(digest, c->slot.missed_deadlines);
+        digest = kira_gm_fnv1a64_u64(digest, c->slot.seq);
+    }
+
+    if (out_contracts != NULL) {
+        memcpy(out_contracts, entries, bytes);
+    }
+    if (out_proof_digest != NULL) {
+        *out_proof_digest = digest;
+    }
+
+    kira_huge_free(&arena);
+    return applied_count;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -2459,6 +2664,49 @@ int main(void) {
     GM_ST_ASSERT(kira_gm_qos_step_l3(&rb, KIRA_GM_QOS_GAME_REALTIME, 55000, 100ULL, 0u, 12u, false) == KIRA_GM_OK);
     GM_ST_ASSERT(kira_gm_qos_step_l3(&rb, KIRA_GM_QOS_BACKGROUND_ECO, 93000, 200ULL, 1u, 15u, true) == KIRA_GM_OK);
     GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.seq == rb.seq && ra.proof_digest != 0ULL);
+
+    /* 8. Study 153 Layer-3: job-class batch scheduling & deterministic replay digest */
+    {
+        kira_gm_cpu_topo_t hyb_topo = { 0 };
+        hyb_topo.total_cores = 16u;
+        hyb_topo.is_hybrid = true;
+        hyb_topo.p_core_mask = 0x00FFULL;
+        kira_gm_plan_t hyb_plan;
+        GM_ST_ASSERT(kira_gm_compute_plan(&hyb_topo, true, &hyb_plan) == KIRA_GM_OK);
+
+        const pid_t job_pids[2] = { 1001, 1002 };
+        const kira_gm_job_role_t job_roles[2] = {
+            KIRA_GM_ROLE_GAME_FG,
+            KIRA_GM_ROLE_HELPER_ECO
+        };
+        const kira_gm_job_role_t alt_roles[2] = {
+            KIRA_GM_ROLE_HELPER_ECO,
+            KIRA_GM_ROLE_HELPER_ECO
+        };
+        kira_gm_job_contract_t contracts_a[2];
+        kira_gm_job_contract_t contracts_b[2];
+        uint64_t digest_a = 0ULL;
+        uint64_t digest_b = 0ULL;
+        uint64_t digest_alt = 0ULL;
+
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(NULL, job_roles, 2u, &hyb_plan, 256u, 1024u, 0, true, contracts_a, &digest_a) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(job_pids, job_roles, 0u, &hyb_plan, 256u, 1024u, 0, true, contracts_a, &digest_a) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(job_pids, job_roles, 2u, &hyb_plan, 900u, 800u, 0, true, contracts_a, &digest_a) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(job_pids, job_roles, 2u, &hyb_plan, 256u, 1024u, 0, true, contracts_a, &digest_a) == 2);
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(job_pids, job_roles, 2u, &hyb_plan, 256u, 1024u, 0, true, contracts_b, &digest_b) == 2);
+        GM_ST_ASSERT(kira_gm_apply_job_batch_l3(job_pids, alt_roles, 2u, &hyb_plan, 256u, 1024u, 0, true, NULL, &digest_alt) == 2);
+
+        /* GAME_FG vs HELPER_ECO separation */
+        GM_ST_ASSERT(contracts_a[0].affinity_mask == 0x00FFULL && contracts_a[1].affinity_mask == 0xFF00ULL);
+        GM_ST_ASSERT(contracts_a[0].ideal_cpu == 0u && contracts_a[1].ideal_cpu == 8u);
+        GM_ST_ASSERT(contracts_a[0].uclamp_min == 256u && contracts_a[0].uclamp_max == 1024u);
+        GM_ST_ASSERT(contracts_a[1].uclamp_min == 0u && contracts_a[1].uclamp_max == KIRA_GM_ECO_UCLAMP_MAX);
+        GM_ST_ASSERT(contracts_a[0].ioprio_class == (uint8_t)KIRA_GM_IOPRIO_CLASS_RT);
+        GM_ST_ASSERT(contracts_a[1].ioprio_class == (uint8_t)KIRA_GM_IOPRIO_CLASS_IDLE);
+        GM_ST_ASSERT(contracts_a[0].slot.dyn_boost == 1 && contracts_a[1].slot.dyn_boost == 0);
+        /* Deterministic replay digest */
+        GM_ST_ASSERT(digest_a != 0ULL && digest_a == digest_b && digest_a != digest_alt);
+    }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
            tgt_rep.pidfd_opened ? "yes" : "no",

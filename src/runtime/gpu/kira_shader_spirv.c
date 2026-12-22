@@ -23,10 +23,13 @@ typedef struct {
     bool            is_be;
 } kira_spv_reader_t;
 
-/* Internal Khronos SPIR-V Function & CFG opcodes for bounded traversal validation */
+/* Internal Khronos SPIR-V Type, Constant, Function & CFG opcodes for bounded traversal validation */
+#define KIRA_SPV_OP_TYPE_INT             21u
+#define KIRA_SPV_OP_CONSTANT             43u
 #define KIRA_SPV_OP_FUNCTION             54u
 #define KIRA_SPV_OP_FUNCTION_PARAMETER   55u
 #define KIRA_SPV_OP_FUNCTION_END         56u
+#define KIRA_SPV_OP_LOAD                 61u
 #define KIRA_SPV_OP_LOOP_MERGE           246u
 #define KIRA_SPV_OP_SELECTION_MERGE      247u
 #define KIRA_SPV_OP_LABEL                248u
@@ -53,6 +56,8 @@ typedef enum {
 #define KIRA_SPV_MAX_FUNC_IDS       128u
 #define KIRA_SPV_MAX_LABEL_IDS      256u
 #define KIRA_SPV_MAX_BRANCH_TARGETS 256u
+#define KIRA_SPV_MAX_INT_TYPES      32u
+#define KIRA_SPV_MAX_SEL_VALUES     128u
 
 typedef struct {
     uint32_t state[8];
@@ -81,6 +86,14 @@ typedef struct {
     uint32_t                 label_id_count;
     uint32_t                 target_ids[KIRA_SPV_MAX_BRANCH_TARGETS];
     uint32_t                 target_id_count;
+
+    /* Bounded OpTypeInt & value selector_width tracking (0 = unknown, 32/64 bits) */
+    uint32_t                 int_type_ids[KIRA_SPV_MAX_INT_TYPES];
+    uint8_t                  int_type_widths[KIRA_SPV_MAX_INT_TYPES];
+    uint32_t                 int_type_count;
+    uint32_t                 sel_value_ids[KIRA_SPV_MAX_SEL_VALUES];
+    uint8_t                  sel_value_widths[KIRA_SPV_MAX_SEL_VALUES];
+    uint32_t                 sel_value_count;
 } kira_spv_cfg_state_t;
 
 _Static_assert(sizeof(kira_spv_cfg_state_t) <= 4096u,
@@ -201,6 +214,95 @@ static kira_spv_status_t kira_spv_cfg_check_entry_points(const kira_spv_cfg_stat
         }
     }
     return KIRA_SPV_OK;
+}
+
+/*
+ * Contract: kira_spv_cfg_record_int_type
+ *   requires:   cfg != NULL.
+ *   ensures:    records width_bits (32u or 64u, else 0u) for type_id in the
+ *               bounded OpTypeInt table; updates in place if already present
+ *               and silently ignores inserts once KIRA_SPV_MAX_INT_TYPES is full.
+ *   terminates: bounded linear scan over cfg->int_type_count entries.
+ *   effects:    mutates cfg->int_type_ids, cfg->int_type_widths, cfg->int_type_count.
+ */
+static inline void kira_spv_cfg_record_int_type(kira_spv_cfg_state_t *cfg,
+                                                uint32_t type_id,
+                                                uint32_t width_bits) {
+    uint8_t w = (width_bits == 32u || width_bits == 64u) ? (uint8_t)width_bits : 0u;
+    for (uint32_t i = 0u; i < cfg->int_type_count; ++i) {
+        if (cfg->int_type_ids[i] == type_id) {
+            cfg->int_type_widths[i] = w;
+            return;
+        }
+    }
+    if (cfg->int_type_count < KIRA_SPV_MAX_INT_TYPES) {
+        cfg->int_type_ids[cfg->int_type_count]    = type_id;
+        cfg->int_type_widths[cfg->int_type_count] = w;
+        cfg->int_type_count++;
+    }
+}
+
+/*
+ * Contract: kira_spv_cfg_lookup_int_width
+ *   requires:   cfg != NULL.
+ *   ensures:    returns recorded bit width (32u or 64u) for type_id, or 0u if unknown.
+ *   terminates: bounded linear scan over cfg->int_type_count entries.
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_spv_cfg_lookup_int_width(const kira_spv_cfg_state_t *cfg,
+                                                    uint32_t type_id) {
+    for (uint32_t i = 0u; i < cfg->int_type_count; ++i) {
+        if (cfg->int_type_ids[i] == type_id) {
+            return cfg->int_type_widths[i];
+        }
+    }
+    return 0u;
+}
+
+/*
+ * Contract: kira_spv_cfg_record_selector_width
+ *   requires:   cfg != NULL.
+ *   ensures:    records selector_width (32u or 64u, else 0u) for value_id in the
+ *               bounded value table; updates in place if already present and
+ *               ignores new entries once KIRA_SPV_MAX_SEL_VALUES is full.
+ *   terminates: bounded linear scan over cfg->sel_value_count entries.
+ *   effects:    mutates cfg->sel_value_ids, cfg->sel_value_widths, cfg->sel_value_count.
+ */
+static inline void kira_spv_cfg_record_selector_width(kira_spv_cfg_state_t *cfg,
+                                                      uint32_t value_id,
+                                                      uint8_t width_bits) {
+    if (width_bits != 32u && width_bits != 64u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < cfg->sel_value_count; ++i) {
+        if (cfg->sel_value_ids[i] == value_id) {
+            cfg->sel_value_widths[i] = width_bits;
+            return;
+        }
+    }
+    if (cfg->sel_value_count < KIRA_SPV_MAX_SEL_VALUES) {
+        cfg->sel_value_ids[cfg->sel_value_count]    = value_id;
+        cfg->sel_value_widths[cfg->sel_value_count] = width_bits;
+        cfg->sel_value_count++;
+    }
+}
+
+/*
+ * Contract: kira_spv_cfg_lookup_selector_width
+ *   requires:   cfg != NULL.
+ *   ensures:    returns recorded selector bit width (32u or 64u) for value_id,
+ *               or 0u if unknown.
+ *   terminates: bounded linear scan over cfg->sel_value_count entries.
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_spv_cfg_lookup_selector_width(const kira_spv_cfg_state_t *cfg,
+                                                         uint32_t value_id) {
+    for (uint32_t i = 0u; i < cfg->sel_value_count; ++i) {
+        if (cfg->sel_value_ids[i] == value_id) {
+            return cfg->sel_value_widths[i];
+        }
+    }
+    return 0u;
 }
 
 static void spv_sha256_init(spv_sha256_ctx_t *ctx);
@@ -803,6 +905,55 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             break;
         }
 
+        case KIRA_SPV_OP_TYPE_INT: {
+            kira_spv_status_t pst = kira_spv_advance_phase(cfg, KIRA_SPV_PHASE_BODY);
+            if (pst != KIRA_SPV_OK) {
+                return pst;
+            }
+            if (wc != 4u) {
+                return KIRA_SPV_ERR_MALFORMED_INST;
+            }
+            uint32_t res_id = kira_spv_fetch_word(r, pos + 1u);
+            uint32_t width  = kira_spv_fetch_word(r, pos + 2u);
+            uint32_t sign   = kira_spv_fetch_word(r, pos + 3u);
+            if (!kira_spv_id_valid(res_id, bound)) {
+                return KIRA_SPV_ERR_BAD_ID;
+            }
+            if (sign > 1u) {
+                return KIRA_SPV_ERR_MALFORMED_INST;
+            }
+            kira_spv_cfg_record_int_type(cfg, res_id, width);
+            visit.arg0 = res_id;
+            visit.arg1 = width;
+            visit.arg2 = sign;
+            break;
+        }
+
+        case KIRA_SPV_OP_CONSTANT: {
+            kira_spv_status_t pst = kira_spv_advance_phase(cfg, KIRA_SPV_PHASE_BODY);
+            if (pst != KIRA_SPV_OK) {
+                return pst;
+            }
+            if (wc < 4u) {
+                return KIRA_SPV_ERR_MALFORMED_INST;
+            }
+            uint32_t type_id   = kira_spv_fetch_word(r, pos + 1u);
+            uint32_t result_id = kira_spv_fetch_word(r, pos + 2u);
+            if (!kira_spv_id_valid(type_id, bound) ||
+                !kira_spv_id_valid(result_id, bound) ||
+                type_id == result_id) {
+                return KIRA_SPV_ERR_BAD_ID;
+            }
+            uint8_t width = kira_spv_cfg_lookup_int_width(cfg, type_id);
+            if (width != 0u) {
+                kira_spv_cfg_record_selector_width(cfg, result_id, width);
+            }
+            visit.arg0 = type_id;
+            visit.arg1 = result_id;
+            visit.arg2 = kira_spv_fetch_word(r, pos + 3u);
+            break;
+        }
+
         case KIRA_SPV_OP_SPEC_CONSTANT_TRUE:
         case KIRA_SPV_OP_SPEC_CONSTANT_FALSE: {
             kira_spv_status_t pst = kira_spv_advance_phase(cfg, KIRA_SPV_PHASE_BODY);
@@ -839,6 +990,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 !kira_spv_id_valid(result_id, bound) ||
                 type_id == result_id) {
                 return KIRA_SPV_ERR_BAD_ID;
+            }
+            uint8_t width = kira_spv_cfg_lookup_int_width(cfg, type_id);
+            if (width != 0u) {
+                kira_spv_cfg_record_selector_width(cfg, result_id, width);
             }
             kira_spv_sat_inc_u32(&out->spec_constant_count);
             visit.arg0 = type_id;
@@ -978,8 +1133,39 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 res_type == res_id) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
+            uint8_t width = kira_spv_cfg_lookup_int_width(cfg, res_type);
+            if (width != 0u) {
+                kira_spv_cfg_record_selector_width(cfg, res_id, width);
+            }
             visit.arg0 = res_type;
             visit.arg1 = res_id;
+            break;
+        }
+
+        case KIRA_SPV_OP_LOAD: {
+            kira_spv_status_t pst = kira_spv_advance_phase(cfg, KIRA_SPV_PHASE_BODY);
+            if (pst != KIRA_SPV_OK) {
+                return pst;
+            }
+            if (wc < 4u || !cfg->in_function || !cfg->in_block) {
+                return KIRA_SPV_ERR_MALFORMED_INST;
+            }
+            uint32_t res_type = kira_spv_fetch_word(r, pos + 1u);
+            uint32_t res_id   = kira_spv_fetch_word(r, pos + 2u);
+            uint32_t ptr_id   = kira_spv_fetch_word(r, pos + 3u);
+            if (!kira_spv_id_valid(res_type, bound) ||
+                !kira_spv_id_valid(res_id, bound) ||
+                !kira_spv_id_valid(ptr_id, bound) ||
+                res_type == res_id) {
+                return KIRA_SPV_ERR_BAD_ID;
+            }
+            uint8_t width = kira_spv_cfg_lookup_int_width(cfg, res_type);
+            if (width != 0u) {
+                kira_spv_cfg_record_selector_width(cfg, res_id, width);
+            }
+            visit.arg0 = res_type;
+            visit.arg1 = res_id;
+            visit.arg2 = ptr_id;
             break;
         }
 
@@ -1135,7 +1321,7 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (pst != KIRA_SPV_OK) {
                 return pst;
             }
-            if (wc < 3u || (((wc - 3u) & 1u) != 0u) || !cfg->in_function || !cfg->in_block) {
+            if (wc < 3u || !cfg->in_function || !cfg->in_block) {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
             uint32_t sel_id = kira_spv_fetch_word(r, pos + 1u);
@@ -1144,13 +1330,19 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
                 !kira_spv_id_valid(def_id, bound)) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
+            uint8_t sel_width = kira_spv_cfg_lookup_selector_width(cfg, sel_id);
+            size_t stride = (sel_width == 64u) ? 3u : 2u;
+            if (((wc - 3u) % stride) != 0u) {
+                return KIRA_SPV_ERR_MALFORMED_INST;
+            }
             kira_spv_status_t tst = kira_spv_u32_record_target(
                 cfg->target_ids, &cfg->target_id_count, KIRA_SPV_MAX_BRANCH_TARGETS, def_id);
             if (tst != KIRA_SPV_OK) {
                 return tst;
             }
-            for (size_t idx = pos + 3u; idx < inst_end; idx += 2u) {
-                uint32_t case_id = kira_spv_fetch_word(r, idx + 1u);
+            for (size_t idx = pos + 3u; idx < inst_end; idx += stride) {
+                /* 32-bit: [literal_lo, target]; 64-bit: [literal_lo, literal_hi, target] */
+                uint32_t case_id = kira_spv_fetch_word(r, idx + (stride - 1u));
                 if (!kira_spv_id_valid(case_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
                 }
@@ -3229,6 +3421,44 @@ int kira_shader_spirv_layer3_selftest(void) {
             free(mod);
             return -50;
         }
+    }
+
+    /* 11. 64-bit OpSwitch stride validation: valid odd-case passes (literal_hi skipped),
+     *     malformed stride fails closed */
+    uint32_t switch64_ok[34] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+        kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 1u, 64u, 0u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_CONSTANT), 1u, 2u, 1u, 0u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 3u, 4u, 0u, 5u,
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+        kira_spv_make_inst_word(6u, KIRA_SPV_OP_SWITCH), 2u, 7u, 1u, 0xDEADBEEFu, 8u,
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 8u,
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+    };
+    if (kira_spv_parse_words(switch64_ok, 34u, mod) != KIRA_SPV_OK) {
+        free(mod);
+        return -51;
+    }
+
+    uint32_t switch64_bad_stride[33] = {
+        KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+        kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 1u, 64u, 0u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_CONSTANT), 1u, 2u, 1u, 0u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 3u, 4u, 0u, 5u,
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+        kira_spv_make_inst_word(5u, KIRA_SPV_OP_SWITCH), 2u, 7u, 1u, 8u,
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+        kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 8u,
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+        kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+    };
+    if (kira_spv_parse_words(switch64_bad_stride, 33u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
+        free(mod);
+        return -52;
     }
 
     free(mod);

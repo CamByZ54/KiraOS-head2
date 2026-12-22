@@ -260,7 +260,9 @@ typedef struct {
     uint32_t         flags;
     uint64_t         total_payload_bytes;
     uint64_t         total_allocated_bytes;
+    size_t           bins_mapped_len;
     bool             dir_hugepage_hint;
+    bool             bins_hugepage_hint;
 } kira_hive_v2_t;
 
 /*

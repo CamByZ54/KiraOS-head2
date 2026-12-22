@@ -3571,9 +3571,11 @@ static kira_vksync_status_t vksync_barrier_validate(
 /*
  * Contract: kira_vksync_schedule_execute
  *   requires:   graph != NULL && schedule != NULL && sem_pool != NULL.
- *   ensures:    validates pass/barrier/queue-sync bounds, checks semaphore waits and poison,
- *               and executes passes in compiled order.
- *   terminates: always, bounded by O(ordered_count * (waits + signals + queue_syncs)).
+ *   ensures:    validates pass/barrier/queue-sync bounds and schedule_sha256 digest
+ *               fail-closed, checks semaphore waits and poison, executes passes in
+ *               compiled order, and signals every distinct queue_sync fanout edge per
+ *               src_pass without skipping distinct sem_id or higher signal_value targets.
+ *   terminates: always, bounded by O(ordered_count * (waits + signals + queue_syncs^2)).
  *   effects:    signals timeline semaphores in sem_pool.
  */
 kira_vksync_status_t kira_vksync_schedule_execute(
@@ -3591,6 +3593,9 @@ kira_vksync_status_t kira_vksync_schedule_execute(
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
     if (schedule->ordered_count != graph->pass_count) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (!kira_vksync_schedule_verify_digest(schedule)) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
 
@@ -3670,16 +3675,27 @@ kira_vksync_status_t kira_vksync_schedule_execute(
             }
         }
 
-        bool signaled_queue_sem = false;
         for (uint32_t qi = 0; qi < schedule->queue_sync_count; ++qi) {
             const kira_vksync_queue_sync_t *qs = &schedule->queue_syncs[qi];
-            if (qs->src_pass == p && !signaled_queue_sem) {
+            if (qs->src_pass != p) {
+                continue;
+            }
+            bool already_signaled = false;
+            for (uint32_t qj = 0; qj < qi; ++qj) {
+                const kira_vksync_queue_sync_t *prev = &schedule->queue_syncs[qj];
+                if (prev->src_pass == p &&
+                    prev->sem_id == qs->sem_id &&
+                    prev->signal_value >= qs->signal_value) {
+                    already_signaled = true;
+                    break;
+                }
+            }
+            if (!already_signaled) {
                 kira_vksync_status_t st =
                     kira_vksync_sem_signal(sem_pool, qs->sem_id, qs->signal_value);
                 if (st != KIRA_VKSYNC_OK) {
                     return st;
                 }
-                signaled_queue_sem = true;
             }
         }
     }
@@ -4439,6 +4455,72 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             ret = KIRA_VKSYNC_ERR_TIMEOUT;
             goto out;
         }
+    }
+
+    /* 7. Study 153: Tampered digest fails closed & multi-fanout queue_sync edges both signal */
+    {
+        kira_vksync_sem_pool_init(pool);
+        uint32_t mf_s0 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t mf_s1 = KIRA_VKSYNC_INVALID_ID;
+        kira_vksync_graph_arena_t arena7;
+        if (kira_vksync_sem_create(pool, 0u, "mf_s0", &mf_s0) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_create(pool, 0u, "mf_s1", &mf_s1) != KIRA_VKSYNC_OK ||
+            kira_vksync_graph_arena_create(&arena7) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        kira_vksync_graph_t *g7 = kira_vksync_graph_arena_ptr(&arena7);
+        uint32_t mp0 = 0u, mp1 = 0u, mp2 = 0u;
+        if (kira_vksync_graph_add_pass(g7, "mf_p0", KIRA_VKSYNC_QUEUE_GRAPHICS, &mp0) != KIRA_VKSYNC_OK ||
+            kira_vksync_graph_add_pass(g7, "mf_p1", KIRA_VKSYNC_QUEUE_COMPUTE, &mp1) != KIRA_VKSYNC_OK ||
+            kira_vksync_graph_add_pass(g7, "mf_p2", KIRA_VKSYNC_QUEUE_TRANSFER, &mp2) != KIRA_VKSYNC_OK ||
+            kira_vksync_graph_add_dependency(g7, mp0, mp1) != KIRA_VKSYNC_OK ||
+            kira_vksync_graph_add_dependency(g7, mp0, mp2) != KIRA_VKSYNC_OK) {
+            kira_vksync_graph_arena_destroy(&arena7);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        memset(sched, 0, sizeof(*sched));
+        sched->ordered_count = 3u;
+        sched->ordered_passes[0] = mp0;
+        sched->ordered_passes[1] = mp1;
+        sched->ordered_passes[2] = mp2;
+        sched->queue_sync_count = 2u;
+        sched->queue_syncs[0].src_pass = mp0;
+        sched->queue_syncs[0].dst_pass = mp1;
+        sched->queue_syncs[0].src_queue = KIRA_VKSYNC_QUEUE_GRAPHICS;
+        sched->queue_syncs[0].dst_queue = KIRA_VKSYNC_QUEUE_COMPUTE;
+        sched->queue_syncs[0].sem_id = mf_s0;
+        sched->queue_syncs[0].signal_value = 1u;
+        sched->queue_syncs[0].src_stage_mask = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
+        sched->queue_syncs[0].dst_stage_mask = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
+        sched->queue_syncs[1].src_pass = mp0;
+        sched->queue_syncs[1].dst_pass = mp2;
+        sched->queue_syncs[1].src_queue = KIRA_VKSYNC_QUEUE_GRAPHICS;
+        sched->queue_syncs[1].dst_queue = KIRA_VKSYNC_QUEUE_TRANSFER;
+        sched->queue_syncs[1].sem_id = mf_s1;
+        sched->queue_syncs[1].signal_value = 1u;
+        sched->queue_syncs[1].src_stage_mask = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
+        sched->queue_syncs[1].dst_stage_mask = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
+        vksync_compute_schedule_sha256(sched, sched->schedule_sha256);
+
+        sched->schedule_sha256[0] ^= 0xFFu;
+        if (kira_vksync_schedule_execute(g7, sched, pool) != KIRA_VKSYNC_ERR_INVALID_ARG ||
+            kira_vksync_sem_is_signaled(pool, mf_s0, 1u) ||
+            kira_vksync_sem_is_signaled(pool, mf_s1, 1u)) {
+            kira_vksync_graph_arena_destroy(&arena7);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        sched->schedule_sha256[0] ^= 0xFFu;
+        if (kira_vksync_schedule_execute(g7, sched, pool) != KIRA_VKSYNC_OK ||
+            !kira_vksync_sem_is_signaled(pool, mf_s0, 1u) ||
+            !kira_vksync_sem_is_signaled(pool, mf_s1, 1u)) {
+            kira_vksync_graph_arena_destroy(&arena7);
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+        kira_vksync_graph_arena_destroy(&arena7);
     }
 
 out:
