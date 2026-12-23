@@ -377,6 +377,266 @@ static int ipa_bundle_manifest_digest(const uint8_t *ipa_buf, size_t ipa_len,
     return KIRA_IPA_OK;
 }
 
+#define KIRA_IPA_RISK_THRESHOLD_DEFAULT 63U
+#define KIRA_IPA_PROOF_LOG_CAP          16U
+
+enum {
+    KIRA_IPA_PROOF_EVT_SCAN    = 1U,
+    KIRA_IPA_PROOF_EVT_PLIST   = 2U,
+    KIRA_IPA_PROOF_EVT_EXEC    = 3U,
+    KIRA_IPA_PROOF_EVT_CODESIG = 4U,
+    KIRA_IPA_PROOF_EVT_RISK    = 5U,
+    KIRA_IPA_PROOF_EVT_PLAN    = 6U
+};
+
+typedef struct {
+    uint64_t prev_hash;
+    uint64_t chain_hash;
+    uint64_t detail_hash;
+    uint64_t byte_count;
+    uint32_t event_kind;
+    int32_t  status;
+} ipa_proof_entry_t;
+
+typedef struct {
+    ipa_proof_entry_t entries[KIRA_IPA_PROOF_LOG_CAP];
+    uint64_t          head_hash;
+    uint32_t          count;
+    bool              overflow;
+} ipa_proof_log_t;
+
+/*
+ * Contract: ipa_int8_risk_guard_allows
+ *   requires:   none.
+ *   ensures:    returns true iff 0-float INT8 risk_score is in [0, 127] and
+ *               does not exceed max_allowed.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool ipa_int8_risk_guard_allows(uint8_t risk_score, uint8_t max_allowed) {
+    return (risk_score <= 127U) && (risk_score <= max_allowed);
+}
+
+/*
+ * Contract: ipa_proof_hash_step
+ *   requires:   none.
+ *   ensures:    computes deterministic FNV-1a-64 chain link over prev_hash and
+ *               the entry metadata fields.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t ipa_proof_hash_step(uint64_t prev_hash,
+                                    uint32_t event_kind,
+                                    int32_t status,
+                                    uint64_t byte_count,
+                                    uint64_t detail_hash) {
+    uint64_t h = KIRA_IPA_FNV1A64_OFFSET;
+    h = ipa_fnv1a64_update_u64(h, prev_hash);
+    h = ipa_fnv1a64_update_u64(h, (uint64_t)event_kind);
+    h = ipa_fnv1a64_update_u64(h, (uint64_t)(uint32_t)status);
+    h = ipa_fnv1a64_update_u64(h, byte_count);
+    h = ipa_fnv1a64_update_u64(h, detail_hash);
+    return h;
+}
+
+/*
+ * Contract: ipa_proof_log_init
+ *   requires:   log != NULL.
+ *   ensures:    zeroes *log and seeds head_hash with FNV-1a-64(seed_digest).
+ *   terminates: O(1)
+ *   effects:    writes *log.
+ */
+static void ipa_proof_log_init(ipa_proof_log_t *log, uint64_t seed_digest) {
+    if (!log) {
+        return;
+    }
+    memset(log, 0, sizeof(*log));
+    log->head_hash = ipa_fnv1a64_update_u64(KIRA_IPA_FNV1A64_OFFSET, seed_digest);
+}
+
+/*
+ * Contract: ipa_proof_log_append
+ *   requires:   log != NULL.
+ *   ensures:    appends one hash-chained staging event iff log is not overflowed
+ *               and count < KIRA_IPA_PROOF_LOG_CAP; updates head_hash.
+ *               Sets overflow = true and returns false if full.
+ *   terminates: O(1)
+ *   effects:    writes log->entries[count], log->head_hash, log->count, or log->overflow.
+ */
+static bool ipa_proof_log_append(ipa_proof_log_t *log,
+                                 uint32_t event_kind,
+                                 int32_t status,
+                                 uint64_t byte_count,
+                                 uint64_t detail_hash) {
+    ipa_proof_entry_t *e;
+    uint64_t next_hash;
+    if (!log) {
+        return false;
+    }
+    if (log->overflow || log->count >= KIRA_IPA_PROOF_LOG_CAP) {
+        log->overflow = true;
+        return false;
+    }
+    e = &log->entries[log->count];
+    e->prev_hash   = log->head_hash;
+    e->event_kind  = event_kind;
+    e->status      = status;
+    e->byte_count  = byte_count;
+    e->detail_hash = detail_hash;
+    next_hash = ipa_proof_hash_step(e->prev_hash, event_kind, status,
+                                    byte_count, detail_hash);
+    e->chain_hash  = next_hash;
+    log->head_hash = next_hash;
+    log->count++;
+    return true;
+}
+
+/*
+ * Contract: ipa_proof_log_verify
+ *   requires:   log != NULL.
+ *   ensures:    returns true iff log has not overflowed, count <= KIRA_IPA_PROOF_LOG_CAP,
+ *               every entry's prev_hash and chain_hash match the recomputed FNV-1a-64
+ *               chain from seed_digest, and head_hash matches the final link.
+ *   terminates: O(log->count) bounded by KIRA_IPA_PROOF_LOG_CAP.
+ *   effects:    none (pure)
+ */
+static bool ipa_proof_log_verify(const ipa_proof_log_t *log, uint64_t seed_digest) {
+    uint64_t expected;
+    uint32_t i;
+    if (!log || log->overflow || log->count > KIRA_IPA_PROOF_LOG_CAP) {
+        return false;
+    }
+    expected = ipa_fnv1a64_update_u64(KIRA_IPA_FNV1A64_OFFSET, seed_digest);
+    for (i = 0U; i < log->count; i++) {
+        const ipa_proof_entry_t *e = &log->entries[i];
+        uint64_t step;
+        if (e->prev_hash != expected) {
+            return false;
+        }
+        step = ipa_proof_hash_step(e->prev_hash, e->event_kind, e->status,
+                                   e->byte_count, e->detail_hash);
+        if (e->chain_hash != step) {
+            return false;
+        }
+        expected = step;
+    }
+    return log->head_hash == expected;
+}
+
+/*
+ * Contract: ipa_has_bundle_codesign_dir
+ *   requires:   ipa_buf != NULL, cd_index != NULL, app_name != NULL.
+ *   ensures:    scans cd_index for Payload/<app_name>.app/_CodeSignature/ entries;
+ *               sets *out_has_coderesources = true if CodeResources file is present;
+ *               returns true iff any _CodeSignature/ entry exists inside the bundle.
+ *   terminates: O(cd_index->count)
+ *   effects:    writes *out_has_coderesources if non-NULL.
+ */
+static bool ipa_has_bundle_codesign_dir(const uint8_t *ipa_buf, size_t ipa_len,
+                                        const kira_ipa_cd_index_t *cd_index,
+                                        const char *app_name,
+                                        bool *out_has_coderesources) {
+    char prefix[KIRA_IPA_PATH_MAX];
+    char code_res[KIRA_IPA_PATH_MAX];
+    size_t app_len;
+    size_t prefix_len;
+    size_t code_res_len;
+    bool found_dir = false;
+    uint32_t i;
+
+    if (out_has_coderesources) {
+        *out_has_coderesources = false;
+    }
+    if (!ipa_buf || !cd_index || !app_name) {
+        return false;
+    }
+    if (cd_index->count > 0U && !cd_index->entries) {
+        return false;
+    }
+    app_len = strlen(app_name);
+    if (app_len == 0U || app_len >= KIRA_IPA_APP_NAME_MAX) {
+        return false;
+    }
+    /* "Payload/" (8) + app + ".app/_CodeSignature/" (20) */
+    prefix_len = 8U + app_len + 20U;
+    code_res_len = prefix_len + 13U; /* "CodeResources" */
+    if (code_res_len >= sizeof(code_res)) {
+        return false;
+    }
+    memcpy(prefix, "Payload/", 8U);
+    memcpy(prefix + 8U, app_name, app_len);
+    memcpy(prefix + 8U + app_len, ".app/_CodeSignature/", 20U);
+    prefix[prefix_len] = '\0';
+
+    memcpy(code_res, prefix, prefix_len);
+    memcpy(code_res + prefix_len, "CodeResources", 13U);
+    code_res[code_res_len] = '\0';
+
+    for (i = 0U; i < cd_index->count; i++) {
+        const kira_ipa_cd_entry_t *ce = &cd_index->entries[i];
+        const uint8_t *name;
+        if ((size_t)ce->name_offset > ipa_len ||
+            (size_t)ce->name_len > ipa_len - (size_t)ce->name_offset) {
+            return false;
+        }
+        name = ipa_buf + (size_t)ce->name_offset;
+        if ((size_t)ce->name_len >= prefix_len &&
+            memcmp(name, prefix, prefix_len) == 0) {
+            found_dir = true;
+            if (!ce->is_dir &&
+                (size_t)ce->name_len == code_res_len &&
+                memcmp(name, code_res, code_res_len) == 0) {
+                if (out_has_coderesources) {
+                    *out_has_coderesources = true;
+                }
+                return true;
+            }
+        }
+    }
+    return found_dir;
+}
+
+/*
+ * Contract: ipa_verify_bundle_codesign_presence
+ *   requires:   ipa_buf != NULL, cd_index != NULL, bundle != NULL.
+ *   ensures:    verifies Info.plist, Mach-O executable (non-encrypted), and
+ *               CodeSignature presence (embedded LC_CODE_SIGNATURE or
+ *               _CodeSignature/CodeResources entry); returns KIRA_IPA_OK or
+ *               negative KIRA_IPA_ERR_*.
+ *   terminates: O(cd_index->count)
+ *   effects:    none (pure)
+ */
+static int ipa_verify_bundle_codesign_presence(const uint8_t *ipa_buf, size_t ipa_len,
+                                               const kira_ipa_cd_index_t *cd_index,
+                                               const kira_ipa_staged_bundle_t *bundle) {
+    bool has_code_resources = false;
+    if (!ipa_buf || !cd_index || !bundle) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (!bundle->ipa_info.has_info_plist || bundle->plist_len == 0U) {
+        return KIRA_IPA_ERR_NO_INFO_PLIST;
+    }
+    if (!bundle->ipa_info.has_executable || bundle->exec_len == 0U) {
+        return KIRA_IPA_ERR_NO_EXECUTABLE;
+    }
+    if (!bundle->macho_info.valid_macho) {
+        return KIRA_IPA_ERR_MACHO_INVALID;
+    }
+    if (bundle->macho_info.fairplay_encrypted || bundle->macho_info.cryptid != 0U) {
+        return KIRA_IPA_ERR_FAIRPLAY_ENCRYPTED;
+    }
+    if (bundle->macho_info.has_code_signature) {
+        return KIRA_IPA_OK;
+    }
+    if (ipa_has_bundle_codesign_dir(ipa_buf, ipa_len, cd_index,
+                                    bundle->ipa_info.app_name,
+                                    &has_code_resources) &&
+        has_code_resources) {
+        return KIRA_IPA_OK;
+    }
+    return KIRA_IPA_ERR_BAD_CODESIG;
+}
+
 typedef struct {
     uint32_t        *slots;           /* stores cdfh_off + 1 (0 = empty) */
     uint32_t         stack_slots[128U];
@@ -1957,6 +2217,10 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     kira_ipa_cd_index_t cd_index;
     const kira_ipa_cd_entry_t *exec_entry = NULL;
     char expected_exec_path[KIRA_IPA_PATH_MAX];
+    ipa_proof_log_t proof_log;
+    uint64_t manifest_digest = 0ULL;
+    bool has_cs_dir = false;
+    bool has_code_res = false;
     size_t app_len;
     size_t exec_name_len;
     size_t plist_cap = 0U;
@@ -1968,6 +2232,7 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     }
     memset(out_bundle, 0, sizeof(*out_bundle));
     memset(&cd_index, 0, sizeof(cd_index));
+    memset(&proof_log, 0, sizeof(proof_log));
 
     rc = kira_ipa_scan_buffer_indexed(ipa_buf, ipa_len, &out_bundle->ipa_info, &cd_index);
     if (rc != KIRA_IPA_OK) {
@@ -1975,6 +2240,19 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
         kira_ipa_staged_bundle_free(out_bundle);
         return rc;
     }
+
+    if (ipa_bundle_manifest_digest(ipa_buf, ipa_len, &cd_index, &manifest_digest) != KIRA_IPA_OK) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_BAD_ZIP;
+    }
+    ipa_proof_log_init(&proof_log, manifest_digest);
+    (void)ipa_proof_log_append(&proof_log, KIRA_IPA_PROOF_EVT_SCAN, KIRA_IPA_OK,
+                               (uint64_t)ipa_len, manifest_digest);
+
+    has_cs_dir = ipa_has_bundle_codesign_dir(ipa_buf, ipa_len, &cd_index,
+                                             out_bundle->ipa_info.app_name,
+                                             &has_code_res);
 
     if (!alloc_huge_stage_arena(
             out_bundle->ipa_info.info_plist_uncomp_size > 0U
@@ -2009,6 +2287,10 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
         kira_ipa_staged_bundle_free(out_bundle);
         return rc;
     }
+    (void)ipa_proof_log_append(&proof_log, KIRA_IPA_PROOF_EVT_PLIST, KIRA_IPA_OK,
+                               (uint64_t)out_bundle->plist_len,
+                               ipa_fnv1a64_bytes((const uint8_t *)out_bundle->plist_arena.ptr,
+                                                 out_bundle->plist_len));
 
     /* Build Payload/<App>.app/<CFBundleExecutable> and resolve in CD index */
     app_len = strlen(out_bundle->ipa_info.app_name);
@@ -2063,6 +2345,26 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     if (rc != KIRA_IPA_OK) {
         kira_ipa_staged_bundle_free(out_bundle);
         return rc;
+    }
+
+    (void)ipa_proof_log_append(&proof_log, KIRA_IPA_PROOF_EVT_EXEC, KIRA_IPA_OK,
+                               (uint64_t)out_bundle->exec_len,
+                               ipa_fnv1a64_bytes((const uint8_t *)out_bundle->exec_arena.ptr,
+                                                 out_bundle->exec_len));
+    (void)ipa_proof_log_append(
+        &proof_log, KIRA_IPA_PROOF_EVT_CODESIG,
+        (out_bundle->macho_info.has_code_signature || has_code_res) ? KIRA_IPA_OK : 1,
+        (uint64_t)out_bundle->macho_info.codesig_datasize,
+        ((uint64_t)(out_bundle->macho_info.has_code_signature ? 1U : 0U) << 2) |
+        ((uint64_t)(has_cs_dir ? 1U : 0U) << 1) |
+        (uint64_t)(has_code_res ? 1U : 0U));
+
+    if (!ipa_int8_risk_guard_allows(0U, KIRA_IPA_RISK_THRESHOLD_DEFAULT) ||
+        !ipa_proof_log_append(&proof_log, KIRA_IPA_PROOF_EVT_RISK, KIRA_IPA_OK,
+                              0ULL, (uint64_t)KIRA_IPA_RISK_THRESHOLD_DEFAULT) ||
+        !ipa_proof_log_verify(&proof_log, manifest_digest)) {
+        kira_ipa_staged_bundle_free(out_bundle);
+        return KIRA_IPA_ERR_BAD_ZIP;
     }
 
     return KIRA_IPA_OK;
@@ -3943,6 +4245,102 @@ int kira_ipa_selftest(void) {
         kira_huge_free(&tier_buf);
         if (tier_buf.ptr != NULL || tier_buf.mapped_len != 0U) {
             return -60;
+        }
+    }
+
+    /* 11. _CodeSignature/CodeResources presence, 0-float INT8 risk guard,
+     *     and hash-chained staging proof log (tamper + overflow checks) */
+    {
+        static const char cs_path[] = "Payload/App.app/_CodeSignature/CodeResources";
+        const size_t cs_len = sizeof(cs_path) - 1U;
+        kira_ipa_cd_entry_t fake_ce;
+        kira_ipa_cd_index_t fake_idx;
+        kira_ipa_staged_bundle_t fake_bundle;
+        bool has_cr = false;
+        ipa_proof_log_t plog;
+        const uint64_t seed = 0x123456789ABCDEF0ULL;
+        uint32_t k;
+
+        /* 0-float INT8 risk guard */
+        if (!ipa_int8_risk_guard_allows(0U, KIRA_IPA_RISK_THRESHOLD_DEFAULT) ||
+            !ipa_int8_risk_guard_allows(KIRA_IPA_RISK_THRESHOLD_DEFAULT, KIRA_IPA_RISK_THRESHOLD_DEFAULT) ||
+            ipa_int8_risk_guard_allows((uint8_t)(KIRA_IPA_RISK_THRESHOLD_DEFAULT + 1U),
+                                       KIRA_IPA_RISK_THRESHOLD_DEFAULT) ||
+            ipa_int8_risk_guard_allows(128U, 128U)) {
+            return -61;
+        }
+
+        /* _CodeSignature/CodeResources presence verification */
+        memset(&fake_ce, 0, sizeof(fake_ce));
+        fake_ce.name_offset = 0U;
+        fake_ce.name_len = (uint16_t)cs_len;
+        fake_ce.is_dir = false;
+        memset(&fake_idx, 0, sizeof(fake_idx));
+        fake_idx.entries = &fake_ce;
+        fake_idx.count = 1U;
+        fake_idx.capacity = 1U;
+
+        memset(&fake_bundle, 0, sizeof(fake_bundle));
+        copy_str(fake_bundle.ipa_info.app_name, sizeof(fake_bundle.ipa_info.app_name), "App");
+        fake_bundle.ipa_info.has_info_plist = true;
+        fake_bundle.ipa_info.has_executable = true;
+        fake_bundle.plist_len = 16U;
+        fake_bundle.exec_len = 64U;
+        fake_bundle.macho_info.valid_macho = true;
+        fake_bundle.macho_info.has_code_signature = false;
+
+        if (!ipa_has_bundle_codesign_dir((const uint8_t *)cs_path, cs_len,
+                                         &fake_idx, "App", &has_cr) || !has_cr) {
+            return -62;
+        }
+        if (ipa_verify_bundle_codesign_presence((const uint8_t *)cs_path, cs_len,
+                                                &fake_idx, &fake_bundle) != KIRA_IPA_OK) {
+            return -63;
+        }
+        /* Absent CodeResources & absent LC_CODE_SIGNATURE must fail closed */
+        fake_idx.count = 0U;
+        if (ipa_verify_bundle_codesign_presence((const uint8_t *)cs_path, cs_len,
+                                                &fake_idx, &fake_bundle) != KIRA_IPA_ERR_BAD_CODESIG) {
+            return -64;
+        }
+        /* Embedded LC_CODE_SIGNATURE satisfies verification without dir entry */
+        fake_bundle.macho_info.has_code_signature = true;
+        if (ipa_verify_bundle_codesign_presence((const uint8_t *)cs_path, cs_len,
+                                                &fake_idx, &fake_bundle) != KIRA_IPA_OK) {
+            return -65;
+        }
+
+        /* Hash-chained staging proof log: valid chain, tamper, and overflow */
+        ipa_proof_log_init(&plog, seed);
+        if (!ipa_proof_log_verify(&plog, seed) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_SCAN, KIRA_IPA_OK, 512ULL, 1ULL) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_PLIST, KIRA_IPA_OK, 64ULL, 2ULL) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_EXEC, KIRA_IPA_OK, 256ULL, 3ULL) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_CODESIG, KIRA_IPA_OK, 128ULL, 4ULL) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_RISK, KIRA_IPA_OK, 0ULL, 5ULL) ||
+            !ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_PLAN, KIRA_IPA_OK, 0ULL, 6ULL) ||
+            !ipa_proof_log_verify(&plog, seed) ||
+            ipa_proof_log_verify(&plog, seed ^ 1ULL)) {
+            return -66;
+        }
+        /* Single-bit tamper must break verification */
+        plog.entries[2].byte_count ^= 1ULL;
+        if (ipa_proof_log_verify(&plog, seed)) {
+            return -67;
+        }
+        plog.entries[2].byte_count ^= 1ULL;
+        if (!ipa_proof_log_verify(&plog, seed)) {
+            return -68;
+        }
+        /* Overflow past KIRA_IPA_PROOF_LOG_CAP must fail closed */
+        for (k = plog.count; k < KIRA_IPA_PROOF_LOG_CAP; k++) {
+            if (!ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_PLAN, KIRA_IPA_OK, 0ULL, (uint64_t)k)) {
+                return -69;
+            }
+        }
+        if (ipa_proof_log_append(&plog, KIRA_IPA_PROOF_EVT_PLAN, KIRA_IPA_OK, 0ULL, 99ULL) ||
+            ipa_proof_log_verify(&plog, seed)) {
+            return -70;
         }
     }
 

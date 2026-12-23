@@ -381,6 +381,205 @@ static uint64_t plist_fnv1a64_cstr(const char *s) {
     return plist_fnv1a64_bytes((const uint8_t *)s, strlen(s));
 }
 
+/* ---------------- 0-Float INT8 Complexity Guard & Proof Record ---------------- */
+
+#define KIRA_PLIST_ANOMALY_SCORE_THRESH ((int8_t)100)
+#define KIRA_PLIST_PROOF_FLAG_BINARY    ((uint8_t)0x01u)
+#define KIRA_PLIST_PROOF_FLAG_ANOMALY   ((uint8_t)0x02u)
+#define KIRA_PLIST_PROOF_FLAG_HUGEPAGE  ((uint8_t)0x04u)
+
+typedef struct {
+    uint64_t input_digest;     /* FNV-1a-64 digest of raw input bytes */
+    uint64_t proof_digest;     /* FNV-1a-64 digest over canonical record fields */
+    uint64_t byte_len;
+    uint64_t node_count;
+    uint64_t edge_count;
+    uint32_t max_depth;
+    uint8_t  offset_int_size;
+    uint8_t  object_ref_size;
+    int8_t   complexity_score; /* bounded [0, 127], integer-only (0-float) */
+    uint8_t  flags;            /* KIRA_PLIST_PROOF_FLAG_* bitmask */
+} plist_proof_record_t;
+
+_Static_assert(sizeof(plist_proof_record_t) <= 64u,
+               "plist_proof_record_t must remain compact (<= 64 B)");
+
+/*
+ * Contract: plist_put_be64
+ *   requires:   p != NULL and points to at least 8 writable bytes.
+ *   ensures:    encodes v as 8 big-endian bytes in p[0..7].
+ *   terminates: O(1).
+ *   effects:    writes p[0..7].
+ */
+static void plist_put_be64(uint8_t p[8], uint64_t v) {
+    for (size_t i = 0u; i < 8u; i++) {
+        p[7u - i] = (uint8_t)(v & 0xFFu);
+        v >>= 8u;
+    }
+}
+
+/*
+ * Contract: plist_put_be32
+ *   requires:   p != NULL and points to at least 4 writable bytes.
+ *   ensures:    encodes v as 4 big-endian bytes in p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
+static void plist_put_be32(uint8_t p[4], uint32_t v) {
+    p[0] = (uint8_t)((v >> 24u) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16u) & 0xFFu);
+    p[2] = (uint8_t)((v >>  8u) & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+/*
+ * Contract: plist_complexity_guard_int8
+ *   requires:   score_out != NULL, anomaly_out != NULL.
+ *   ensures:    computes a deterministic integer-only (0-float) complexity score
+ *               clamped to [0, 127] in *score_out from graph depth, edge-to-node
+ *               fanout/aliasing ratio, byte density, trailer int-width anomalies,
+ *               and hugepage-tier scale; sets *anomaly_out = true iff score >=
+ *               KIRA_PLIST_ANOMALY_SCORE_THRESH or extreme depth/fanout amplification.
+ *   terminates: O(1), overflow-safe integer arithmetic only.
+ *   effects:    writes *score_out and *anomaly_out.
+ */
+static int plist_complexity_guard_int8(uint64_t node_count, uint64_t edge_count,
+                                       uint32_t max_depth, size_t byte_len,
+                                       uint8_t offset_int_size, uint8_t object_ref_size,
+                                       bool is_binary, int8_t *score_out,
+                                       bool *anomaly_out) {
+    if (score_out == NULL || anomaly_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+
+    uint32_t score = 0u;
+    bool extreme_fanout = false;
+
+    /* Feature 1: depth pressure (0..35 pts) */
+    uint32_t depth_cap = (max_depth > KIRA_PLIST_MAX_DEPTH) ? KIRA_PLIST_MAX_DEPTH : max_depth;
+    score += (depth_cap * 35u) / KIRA_PLIST_MAX_DEPTH;
+    if (max_depth > KIRA_PLIST_MAX_DEPTH) {
+        score += 35u;
+    }
+
+    /* Feature 2: edge-to-node fanout / DAG aliasing ratio (0..40 pts) */
+    if (node_count > 0u && edge_count > node_count) {
+        uint64_t extra_edges = edge_count - node_count;
+        uint64_t ratio = extra_edges / node_count;
+        uint32_t fanout_pts = (ratio >= 40u) ? 40u : (uint32_t)ratio;
+        score += fanout_pts;
+        if (ratio >= 64u && edge_count > 1024u) {
+            extreme_fanout = true;
+        }
+    }
+
+    /* Feature 3: node density relative to byte length (0..25 pts) */
+    if (node_count > 0u) {
+        if (byte_len == 0u || node_count > (uint64_t)byte_len) {
+            score += 25u;
+        } else {
+            uint64_t bytes_per_node = (uint64_t)byte_len / node_count;
+            if (bytes_per_node < 4u) {
+                score += (uint32_t)((4u - bytes_per_node) * 5u);
+            }
+        }
+    }
+
+    /* Feature 4: binary trailer integer-width anomaly (0..20 pts) */
+    if (is_binary) {
+        if (object_ref_size == 8u && node_count <= UINT64_C(65536)) {
+            score += 12u;
+        }
+        if (offset_int_size == 8u && byte_len < (size_t)KIRA_HUGEPAGE_SIZE) {
+            score += 8u;
+        }
+    }
+
+    /* Feature 5: hugepage-tier scale indicator (0..7 pts) */
+    if (byte_len >= KIRA_HUGEPAGE_SIZE) {
+        score += 7u;
+    }
+
+    if (score > 127u) {
+        score = 127u;
+    }
+    int8_t s8 = (int8_t)score;
+    *score_out = s8;
+    *anomaly_out = (s8 >= KIRA_PLIST_ANOMALY_SCORE_THRESH ||
+                    max_depth > KIRA_PLIST_MAX_DEPTH ||
+                    extreme_fanout);
+    return KIRA_PLIST_OK;
+}
+
+/*
+ * Contract: plist_build_proof_record
+ *   requires:   rec_out != NULL, (input_buf != NULL || input_len == 0).
+ *   ensures:    populates *rec_out with FNV-1a-64 input_digest, integer-only INT8
+ *               complexity_score, flags bitmask, and canonical big-endian FNV-1a-64
+ *               proof_digest over all record fields (zero floating-point operations).
+ *   terminates: O(input_len) when input_len > 0; O(1) for record hashing.
+ *   effects:    writes *rec_out.
+ */
+static int plist_build_proof_record(const uint8_t *input_buf, size_t input_len,
+                                    uint64_t node_count, uint64_t edge_count,
+                                    uint32_t max_depth, uint8_t offset_int_size,
+                                    uint8_t object_ref_size, bool is_binary,
+                                    bool uses_hugepage, plist_proof_record_t *rec_out) {
+    if (rec_out == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (input_buf == NULL && input_len > 0u) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+
+    int8_t score = 0;
+    bool anomaly = false;
+    int rc = plist_complexity_guard_int8(node_count, edge_count, max_depth, input_len,
+                                         offset_int_size, object_ref_size, is_binary,
+                                         &score, &anomaly);
+    if (rc != KIRA_PLIST_OK) {
+        return rc;
+    }
+
+    uint8_t flags = 0u;
+    if (is_binary) {
+        flags |= KIRA_PLIST_PROOF_FLAG_BINARY;
+    }
+    if (anomaly) {
+        flags |= KIRA_PLIST_PROOF_FLAG_ANOMALY;
+    }
+    if (uses_hugepage) {
+        flags |= KIRA_PLIST_PROOF_FLAG_HUGEPAGE;
+    }
+
+    uint64_t input_digest = plist_fnv1a64_bytes(input_buf, input_len);
+
+    uint8_t canon[40];
+    plist_put_be64(canon +  0, input_digest);
+    plist_put_be64(canon +  8, (uint64_t)input_len);
+    plist_put_be64(canon + 16, node_count);
+    plist_put_be64(canon + 24, edge_count);
+    plist_put_be32(canon + 32, max_depth);
+    canon[36] = offset_int_size;
+    canon[37] = object_ref_size;
+    canon[38] = (uint8_t)score;
+    canon[39] = flags;
+
+    uint64_t proof_digest = plist_fnv1a64_bytes(canon, sizeof(canon));
+
+    rec_out->input_digest     = input_digest;
+    rec_out->proof_digest     = proof_digest;
+    rec_out->byte_len         = (uint64_t)input_len;
+    rec_out->node_count       = node_count;
+    rec_out->edge_count       = edge_count;
+    rec_out->max_depth        = max_depth;
+    rec_out->offset_int_size  = offset_int_size;
+    rec_out->object_ref_size  = object_ref_size;
+    rec_out->complexity_score = score;
+    rec_out->flags            = flags;
+    return KIRA_PLIST_OK;
+}
+
 /* ---------------- Binary Plist (bplist00) ---------------- */
 
 typedef struct {
@@ -397,6 +596,9 @@ typedef struct {
     size_t           state_bytes;
     kira_huge_buf_t  arena;
     bool             uses_arena;
+    uint64_t         visited_nodes;
+    uint64_t         traversed_edges;
+    uint32_t         max_depth;
 } bplist_val_ctx_t;
 
 /*
@@ -856,6 +1058,12 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
         return KIRA_PLIST_OK;
     }
 
+    if (depth > vctx->max_depth) {
+        vctx->max_depth = depth;
+    }
+    if (vctx->visited_nodes < UINT64_MAX) {
+        vctx->visited_nodes++;
+    }
     bplist_val_set_state(vctx, obj_idx, 1u);
 
     uint64_t off = 0;
@@ -937,6 +1145,9 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
                 return KIRA_PLIST_ERR_OVERFLOW;
             }
             for (uint64_t i = 0; i < count; i++) {
+                if (vctx->traversed_edges < UINT64_MAX) {
+                    vctx->traversed_edges++;
+                }
                 uint64_t ref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
                 rc = bplist_validate_obj(buf, tr, ref, depth + 1u, vctx);
                 if (rc != KIRA_PLIST_OK) return rc;
@@ -955,6 +1166,11 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
             }
             uint64_t vals_start = start + count * ref_sz;
             for (uint64_t i = 0; i < count; i++) {
+                if (vctx->traversed_edges <= UINT64_MAX - 2u) {
+                    vctx->traversed_edges += 2u;
+                } else {
+                    vctx->traversed_edges = UINT64_MAX;
+                }
                 uint64_t kref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
                 uint64_t vref = read_be_uint(buf + vals_start + i * ref_sz, tr->object_ref_size);
                 rc = bplist_validate_obj(buf, tr, kref, depth + 1u, vctx);
@@ -1057,6 +1273,19 @@ static int bplist_parse_header_and_validate(const uint8_t *buf, size_t len,
     }
 
     rc = bplist_validate_obj(buf, tr, tr->top_object, 1u, &vctx);
+    if (rc == KIRA_PLIST_OK) {
+        int8_t score = 0;
+        bool anomaly = false;
+        int grc = plist_complexity_guard_int8(vctx.visited_nodes, vctx.traversed_edges,
+                                              vctx.max_depth, len,
+                                              tr->offset_int_size, tr->object_ref_size,
+                                              true, &score, &anomaly);
+        if (grc != KIRA_PLIST_OK) {
+            rc = grc;
+        } else if (anomaly) {
+            rc = KIRA_PLIST_ERR_OVERFLOW;
+        }
+    }
     bplist_val_ctx_free(&vctx);
     return rc;
 }
@@ -5391,6 +5620,57 @@ int kira_plist_selftest(void) {
     kira_huge_free(&stage);
     if (stage.ptr != NULL) {
         return -42;
+    }
+
+    /* 0-float INT8 complexity/anomaly guard checks */
+    int8_t g_score = -1;
+    bool g_anomaly = true;
+    if (plist_complexity_guard_int8(10u, 9u, 3u, 512u, 1u, 1u, true, NULL, &g_anomaly) != KIRA_PLIST_ERR_INVAL ||
+        plist_complexity_guard_int8(10u, 9u, 3u, 512u, 1u, 1u, true, &g_score, NULL) != KIRA_PLIST_ERR_INVAL) {
+        return -43;
+    }
+    if (plist_complexity_guard_int8(16u, 15u, 4u, 512u, 1u, 1u, true, &g_score, &g_anomaly) != KIRA_PLIST_OK ||
+        g_score < 0 || g_score >= KIRA_PLIST_ANOMALY_SCORE_THRESH || g_anomaly) {
+        return -43;
+    }
+    if (plist_complexity_guard_int8(10u, 2000u, 33u, 32u, 8u, 8u, true, &g_score, &g_anomaly) != KIRA_PLIST_OK ||
+        g_score < KIRA_PLIST_ANOMALY_SCORE_THRESH || !g_anomaly) {
+        return -44;
+    }
+    /* Extreme boundary values must saturate cleanly without overflow */
+    if (plist_complexity_guard_int8(UINT64_MAX, UINT64_MAX, UINT32_MAX, SIZE_MAX, 8u, 8u, true, &g_score, &g_anomaly) != KIRA_PLIST_OK ||
+        g_score < 0 || !g_anomaly) {
+        return -44;
+    }
+
+    /* Deterministic digest proof record checks (0-float canonical FNV-1a-64) */
+    plist_proof_record_t pr1, pr2, pr3;
+    static const uint8_t proof_sample[] = "bplist00-proof-sample";
+    if (plist_build_proof_record(proof_sample, sizeof(proof_sample) - 1u,
+                                 12u, 11u, 3u, 1u, 1u, true, false, NULL) != KIRA_PLIST_ERR_INVAL ||
+        plist_build_proof_record(NULL, 4u, 1u, 0u, 1u, 1u, 1u, false, false, &pr1) != KIRA_PLIST_ERR_INVAL) {
+        return -45;
+    }
+    if (plist_build_proof_record(proof_sample, sizeof(proof_sample) - 1u,
+                                 12u, 11u, 3u, 1u, 1u, true, true, &pr1) != KIRA_PLIST_OK ||
+        plist_build_proof_record(proof_sample, sizeof(proof_sample) - 1u,
+                                 12u, 11u, 3u, 1u, 1u, true, true, &pr2) != KIRA_PLIST_OK) {
+        return -45;
+    }
+    if (pr1.input_digest != pr2.input_digest ||
+        pr1.proof_digest != pr2.proof_digest ||
+        pr1.complexity_score != pr2.complexity_score ||
+        (pr1.flags & (KIRA_PLIST_PROOF_FLAG_BINARY | KIRA_PLIST_PROOF_FLAG_HUGEPAGE)) !=
+            (KIRA_PLIST_PROOF_FLAG_BINARY | KIRA_PLIST_PROOF_FLAG_HUGEPAGE) ||
+        (pr1.flags & KIRA_PLIST_PROOF_FLAG_ANOMALY) != 0u) {
+        return -45;
+    }
+    /* Metadata change must alter proof_digest while preserving input_digest */
+    if (plist_build_proof_record(proof_sample, sizeof(proof_sample) - 1u,
+                                 13u, 11u, 3u, 1u, 1u, true, true, &pr3) != KIRA_PLIST_OK ||
+        pr3.input_digest != pr1.input_digest ||
+        pr3.proof_digest == pr1.proof_digest) {
+        return -46;
     }
 
     return 0;

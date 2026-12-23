@@ -2767,6 +2767,495 @@ static int uikit_validate_rect_union_int(const kira_cg_rect_t *a,
     return 0;
 }
 
+/* Bounded keyboard event constants */
+#define KIRA_UIKIT_KEY_MAX_CODE          767U
+#define KIRA_UIKIT_KEY_MAX_REPEAT        64U
+#define KIRA_UIKIT_KEY_STATE_RELEASED    0U
+#define KIRA_UIKIT_KEY_STATE_PRESSED     1U
+#define KIRA_UIKIT_KEY_STATE_REPEAT      2U
+#define KIRA_UIKIT_KEY_MOD_SHIFT         (1U << 0)
+#define KIRA_UIKIT_KEY_MOD_CTRL          (1U << 1)
+#define KIRA_UIKIT_KEY_MOD_ALT           (1U << 2)
+#define KIRA_UIKIT_KEY_MOD_SUPER         (1U << 3)
+#define KIRA_UIKIT_KEY_MOD_CAPS          (1U << 4)
+#define KIRA_UIKIT_KEY_MOD_NUM           (1U << 5)
+#define KIRA_UIKIT_KEY_MOD_MASK          0x3FU
+
+/* 0-float INT8 pressure/anomaly guard constants */
+#define KIRA_UIKIT_PRESSURE_MAX_Q16      655360U
+#define KIRA_UIKIT_ANOMALY_FLAG_PRESSURE (1U << 0)
+#define KIRA_UIKIT_ANOMALY_FLAG_BURST    (1U << 1)
+#define KIRA_UIKIT_ANOMALY_FLAG_JUMP     (1U << 2)
+#define KIRA_UIKIT_ANOMALY_FLAG_OCCUP    (1U << 3)
+#define KIRA_UIKIT_ANOMALY_REJECT_SCORE  ((int8_t)64)
+
+/* FNV-1a 64-bit replayable event digest constants */
+#define KIRA_UIKIT_FNV1A64_OFFSET        0xcbf29ce484222325ULL
+#define KIRA_UIKIT_FNV1A64_PRIME         0x100000001b3ULL
+
+typedef struct {
+    uint32_t keycode;
+    uint32_t state;
+    uint32_t modifiers;
+    uint32_t repeat_count;
+    uint32_t timestamp_ms;
+    uint32_t flags;
+} uikit_key_event_t;
+
+typedef struct {
+    uint32_t keycode;
+    uint32_t state;
+    uint32_t modifiers;
+    uint32_t repeat_count;
+    uint32_t time_ms;
+} uikit_wl_key_msg_t;
+
+typedef struct {
+    uint32_t pressure_q16;
+    uint32_t delta_px;
+    uint32_t events_in_window;
+    uint32_t max_events_in_window;
+    uint32_t ring_count;
+    uint32_t ring_cap;
+} uikit_pressure_sample_t;
+
+typedef struct {
+    int8_t  score_i8;
+    uint8_t flags;
+    bool    anomalous;
+} uikit_anomaly_verdict_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t prev_digest;
+    uint64_t digest;
+    uint64_t payload_hash;
+    uint32_t event_kind;
+    uint32_t timestamp_ms;
+    int8_t   anomaly_score_i8;
+    uint8_t  anomaly_flags;
+    uint16_t reserved;
+} uikit_event_digest_entry_t;
+
+typedef struct {
+    kira_huge_buf_t             backing;
+    uikit_event_digest_entry_t *entries;
+    uint32_t                    capacity;
+    uint32_t                    head;
+    uint32_t                    count;
+    uint64_t                    last_seq;
+    uint64_t                    last_digest;
+    size_t                      total_bytes;
+} uikit_event_digest_ring_t;
+
+/*
+ * Contract: uikit_validate_keyboard_event
+ *   requires:   ev != NULL, out_msg != NULL.
+ *   ensures:    zeroes *out_msg on error; rejects invalid lifecycle state (-EINVAL),
+ *               non-ACTIVE lifecycle state (-EPERM), reserved flags, unknown modifier
+ *               bits, keycode outside [1..KIRA_UIKIT_KEY_MAX_CODE], invalid state or
+ *               repeat_count mismatch, and regressive timestamps (-EINVAL). On 0,
+ *               writes normalized keyboard message to *out_msg.
+ *   terminates: O(1)
+ *   effects:    writes *out_msg only.
+ */
+static int uikit_validate_keyboard_event(const uikit_key_event_t *ev,
+                                         kira_uikit_lifecycle_state_t lifecycle_state,
+                                         uint32_t prev_timestamp_ms,
+                                         bool has_prev_timestamp,
+                                         uikit_wl_key_msg_t *out_msg) {
+    if (out_msg != NULL) {
+        memset(out_msg, 0, sizeof(*out_msg));
+    }
+    if (ev == NULL || out_msg == NULL) {
+        return -EINVAL;
+    }
+    if (!is_valid_lifecycle_state(lifecycle_state)) {
+        return -EINVAL;
+    }
+    if (lifecycle_state != KIRA_UIKIT_STATE_ACTIVE) {
+        return -EPERM;
+    }
+    if (ev->flags != 0U) {
+        return -EINVAL;
+    }
+    if ((ev->modifiers & ~KIRA_UIKIT_KEY_MOD_MASK) != 0U) {
+        return -EINVAL;
+    }
+    if (ev->keycode == 0U || ev->keycode > KIRA_UIKIT_KEY_MAX_CODE) {
+        return -EINVAL;
+    }
+    if (ev->state != KIRA_UIKIT_KEY_STATE_RELEASED &&
+        ev->state != KIRA_UIKIT_KEY_STATE_PRESSED &&
+        ev->state != KIRA_UIKIT_KEY_STATE_REPEAT) {
+        return -EINVAL;
+    }
+    if (ev->repeat_count > KIRA_UIKIT_KEY_MAX_REPEAT) {
+        return -EINVAL;
+    }
+    if (ev->state == KIRA_UIKIT_KEY_STATE_REPEAT && ev->repeat_count == 0U) {
+        return -EINVAL;
+    }
+    if (ev->state != KIRA_UIKIT_KEY_STATE_REPEAT && ev->repeat_count != 0U) {
+        return -EINVAL;
+    }
+    if (has_prev_timestamp && ev->timestamp_ms < prev_timestamp_ms) {
+        return -EINVAL;
+    }
+
+    out_msg->keycode      = ev->keycode;
+    out_msg->state        = ev->state;
+    out_msg->modifiers    = ev->modifiers;
+    out_msg->repeat_count = ev->repeat_count;
+    out_msg->time_ms      = ev->timestamp_ms;
+    return 0;
+}
+
+/*
+ * Contract: uikit_eval_pressure_anomaly_int8
+ *   requires:   sample != NULL, out_verdict != NULL; sample->ring_cap > 0,
+ *               sample->ring_count <= sample->ring_cap,
+ *               sample->max_events_in_window > 0.
+ *   ensures:    zeroes *out_verdict on error; performs strictly 0-float integer
+ *               INT8 anomaly scoring over pressure, burst rate, coordinate jump,
+ *               and ring occupancy. Clamps score_i8 to [-127..127] and sets
+ *               anomalous iff flags != 0 or score_i8 >= KIRA_UIKIT_ANOMALY_REJECT_SCORE.
+ *   terminates: O(1)
+ *   effects:    writes *out_verdict only.
+ */
+static int uikit_eval_pressure_anomaly_int8(const uikit_pressure_sample_t *sample,
+                                            uikit_anomaly_verdict_t *out_verdict) {
+    if (out_verdict != NULL) {
+        memset(out_verdict, 0, sizeof(*out_verdict));
+    }
+    if (sample == NULL || out_verdict == NULL) {
+        return -EINVAL;
+    }
+    if (sample->ring_cap == 0U ||
+        sample->ring_count > sample->ring_cap ||
+        sample->max_events_in_window == 0U) {
+        return -EINVAL;
+    }
+
+    int32_t total = -16;
+    uint8_t flags = 0U;
+
+    if (sample->pressure_q16 > KIRA_UIKIT_PRESSURE_MAX_Q16) {
+        total += 80;
+        flags |= (uint8_t)KIRA_UIKIT_ANOMALY_FLAG_PRESSURE;
+    } else {
+        uint64_t p_score = ((uint64_t)sample->pressure_q16 * 40ULL) /
+                           (uint64_t)KIRA_UIKIT_PRESSURE_MAX_Q16;
+        total += (int32_t)p_score;
+    }
+
+    if (sample->events_in_window > sample->max_events_in_window) {
+        total += 48;
+        flags |= (uint8_t)KIRA_UIKIT_ANOMALY_FLAG_BURST;
+    } else {
+        uint64_t b_score = ((uint64_t)sample->events_in_window * 16ULL) /
+                           (uint64_t)sample->max_events_in_window;
+        total += (int32_t)b_score;
+    }
+
+    if (sample->delta_px > KIRA_CAMETAL_MAX_DIM) {
+        total += 48;
+        flags |= (uint8_t)KIRA_UIKIT_ANOMALY_FLAG_JUMP;
+    } else if (sample->delta_px > 2048U) {
+        total += 24;
+    }
+
+    uint64_t occ_pct = ((uint64_t)sample->ring_count * 100ULL) /
+                       (uint64_t)sample->ring_cap;
+    if (occ_pct >= 90ULL) {
+        total += 20;
+        flags |= (uint8_t)KIRA_UIKIT_ANOMALY_FLAG_OCCUP;
+    } else if (occ_pct >= 75ULL) {
+        total += 10;
+    }
+
+    if (total < -127) {
+        total = -127;
+    } else if (total > 127) {
+        total = 127;
+    }
+
+    out_verdict->score_i8  = (int8_t)total;
+    out_verdict->flags     = flags;
+    out_verdict->anomalous = (flags != 0U) ||
+                             (out_verdict->score_i8 >= KIRA_UIKIT_ANOMALY_REJECT_SCORE);
+    return 0;
+}
+
+/*
+ * Contract: uikit_fnv1a64_bytes
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns FNV-1a 64-bit hash folded into seed over len bytes.
+ *   terminates: O(len)
+ *   effects:    none (pure read)
+ */
+static uint64_t uikit_fnv1a64_bytes(uint64_t seed, const void *data, size_t len) {
+    uint64_t h = seed;
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0U; i < len; ++i) {
+        h ^= (uint64_t)p[i];
+        h *= KIRA_UIKIT_FNV1A64_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Contract: uikit_compute_event_digest
+ *   requires:   none.
+ *   ensures:    returns deterministic FNV-1a 64-bit digest chaining prev_digest
+ *               over sequence, event_kind, timestamp_ms, INT8 anomaly fields,
+ *               and payload_hash using fixed little-endian byte order.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t uikit_compute_event_digest(uint64_t prev_digest,
+                                           uint64_t seq,
+                                           uint32_t event_kind,
+                                           uint32_t timestamp_ms,
+                                           int8_t anomaly_score_i8,
+                                           uint8_t anomaly_flags,
+                                           uint64_t payload_hash) {
+    uint8_t buf[34];
+    size_t off = 0U;
+    uint64_t u64s[3] = { prev_digest, seq, payload_hash };
+    for (size_t i = 0U; i < 3U; ++i) {
+        uint64_t v = u64s[i];
+        for (size_t b = 0U; b < 8U; ++b) {
+            buf[off++] = (uint8_t)((v >> (b * 8U)) & 0xFFU);
+        }
+    }
+    uint32_t u32s[2] = { event_kind, timestamp_ms };
+    for (size_t i = 0U; i < 2U; ++i) {
+        uint32_t v = u32s[i];
+        for (size_t b = 0U; b < 4U; ++b) {
+            buf[off++] = (uint8_t)((v >> (b * 8U)) & 0xFFU);
+        }
+    }
+    buf[off++] = (uint8_t)anomaly_score_i8;
+    buf[off++] = anomaly_flags;
+    return uikit_fnv1a64_bytes(KIRA_UIKIT_FNV1A64_OFFSET, buf, off);
+}
+
+/*
+ * Contract: uikit_digest_ring_init
+ *   requires:   ring != NULL, capacity > 0.
+ *   ensures:    zeroes *ring on error; on 0, backs ring->entries via
+ *               uikit_alloc_staging_ring_tier (2 MiB MADV_HUGEPAGE when
+ *               prefer_hugepage or >= 2 MiB, no 4 MiB cap) and initializes
+ *               last_digest to KIRA_UIKIT_FNV1A64_OFFSET.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into ring->backing and initializes *ring.
+ */
+static int uikit_digest_ring_init(uikit_event_digest_ring_t *ring,
+                                  uint32_t capacity,
+                                  bool prefer_hugepage) {
+    if (ring == NULL) {
+        return -EINVAL;
+    }
+    memset(ring, 0, sizeof(*ring));
+    if (capacity == 0U) {
+        return -EINVAL;
+    }
+
+    size_t backed_bytes = 0U;
+    int rc = uikit_alloc_staging_ring_tier((size_t)capacity,
+                                           sizeof(uikit_event_digest_entry_t),
+                                           KIRA_UIKIT_ARENA_ALIGN,
+                                           prefer_hugepage,
+                                           &ring->backing,
+                                           &backed_bytes);
+    if (rc != 0) {
+        memset(ring, 0, sizeof(*ring));
+        return rc;
+    }
+
+    ring->entries     = (uikit_event_digest_entry_t *)ring->backing.ptr;
+    ring->capacity    = capacity;
+    ring->head        = 0U;
+    ring->count       = 0U;
+    ring->last_seq    = 0ULL;
+    ring->last_digest = KIRA_UIKIT_FNV1A64_OFFSET;
+    ring->total_bytes = backed_bytes;
+    return 0;
+}
+
+/*
+ * Contract: uikit_digest_ring_destroy
+ *   requires:   none (safe on NULL or already-destroyed ring).
+ *   ensures:    releases ring->backing via kira_huge_free and zeroes *ring.
+ *   terminates: O(1)
+ *   effects:    frees ring->backing and zeroes *ring.
+ */
+static void uikit_digest_ring_destroy(uikit_event_digest_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->backing);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: uikit_digest_ring_record
+ *   requires:   ring != NULL, ring->entries != NULL, ring->capacity > 0.
+ *   ensures:    validates ring cursor invariants and strict monotonic seq via
+ *               uikit_advance_monotonic_seq (rejecting UINT64_MAX wrap or
+ *               regressive seq). Appends digest entry (overwriting oldest when
+ *               full), updates last_seq/last_digest, and writes non-NULL out_digest.
+ *   terminates: O(1)
+ *   effects:    writes entry in ring->entries and updates ring cursors/chain state.
+ */
+static int uikit_digest_ring_record(uikit_event_digest_ring_t *ring,
+                                    uint64_t seq,
+                                    uint32_t event_kind,
+                                    uint32_t timestamp_ms,
+                                    int8_t anomaly_score_i8,
+                                    uint8_t anomaly_flags,
+                                    uint64_t payload_hash,
+                                    uint64_t *out_digest) {
+    if (out_digest != NULL) {
+        *out_digest = 0ULL;
+    }
+    if (ring == NULL || ring->entries == NULL || ring->capacity == 0U) {
+        return -EINVAL;
+    }
+    if (ring->head >= ring->capacity || ring->count > ring->capacity) {
+        return -EINVAL;
+    }
+
+    uint64_t accepted_seq = 0ULL;
+    int rc = uikit_advance_monotonic_seq(ring->last_seq, seq, &accepted_seq);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint64_t prev_digest = ring->last_digest;
+    uint64_t digest = uikit_compute_event_digest(prev_digest,
+                                                 accepted_seq,
+                                                 event_kind,
+                                                 timestamp_ms,
+                                                 anomaly_score_i8,
+                                                 anomaly_flags,
+                                                 payload_hash);
+
+    uint32_t slot = 0U;
+    if (ring->count < ring->capacity) {
+        slot = (uint32_t)(((uint64_t)ring->head + (uint64_t)ring->count) %
+                          (uint64_t)ring->capacity);
+        ring->count++;
+    } else {
+        slot = ring->head;
+        ring->head = (uint32_t)(((uint64_t)ring->head + 1ULL) %
+                                (uint64_t)ring->capacity);
+    }
+
+    uikit_event_digest_entry_t *e = &ring->entries[slot];
+    e->seq              = accepted_seq;
+    e->prev_digest      = prev_digest;
+    e->digest           = digest;
+    e->payload_hash     = payload_hash;
+    e->event_kind       = event_kind;
+    e->timestamp_ms     = timestamp_ms;
+    e->anomaly_score_i8 = anomaly_score_i8;
+    e->anomaly_flags    = anomaly_flags;
+    e->reserved         = 0U;
+
+    ring->last_seq    = accepted_seq;
+    ring->last_digest = digest;
+    if (out_digest != NULL) {
+        *out_digest = digest;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_digest_ring_verify_replay
+ *   requires:   ring != NULL, ring->entries != NULL, ring->capacity > 0.
+ *   ensures:    zeroes non-NULL outputs on error; verifies oldest-to-newest
+ *               sequence monotonicity, prev_digest chaining, and recomputed
+ *               FNV-1a 64-bit digest integrity across all retained entries,
+ *               plus equality with ring->last_digest/last_seq when non-empty.
+ *               Returns -EBADMSG on any tamper or chain break.
+ *   terminates: O(ring->count)
+ *   effects:    writes non-NULL out_verified_count and out_head_digest only.
+ */
+static int uikit_digest_ring_verify_replay(const uikit_event_digest_ring_t *ring,
+                                           uint64_t *out_verified_count,
+                                           uint64_t *out_head_digest) {
+    if (out_verified_count != NULL) {
+        *out_verified_count = 0ULL;
+    }
+    if (out_head_digest != NULL) {
+        *out_head_digest = 0ULL;
+    }
+    if (ring == NULL || ring->entries == NULL || ring->capacity == 0U) {
+        return -EINVAL;
+    }
+    if (ring->head >= ring->capacity || ring->count > ring->capacity) {
+        return -EINVAL;
+    }
+    if (ring->count == 0U) {
+        if (ring->last_digest != KIRA_UIKIT_FNV1A64_OFFSET || ring->last_seq != 0ULL) {
+            return -EBADMSG;
+        }
+        if (out_head_digest != NULL) {
+            *out_head_digest = ring->last_digest;
+        }
+        return 0;
+    }
+
+    uint64_t prev_seq = 0ULL;
+    uint64_t prev_digest = 0ULL;
+    for (uint32_t i = 0U; i < ring->count; ++i) {
+        uint32_t slot = (uint32_t)(((uint64_t)ring->head + (uint64_t)i) %
+                                   (uint64_t)ring->capacity);
+        const uikit_event_digest_entry_t *e = &ring->entries[slot];
+        if (e->reserved != 0U) {
+            return -EBADMSG;
+        }
+        if (i == 0U) {
+            if (e->seq == 0ULL || e->seq == UINT64_MAX) {
+                return -EBADMSG;
+            }
+            prev_digest = e->prev_digest;
+        } else {
+            if (e->seq <= prev_seq || e->seq == UINT64_MAX) {
+                return -EBADMSG;
+            }
+            if (e->prev_digest != prev_digest) {
+                return -EBADMSG;
+            }
+        }
+        uint64_t expected = uikit_compute_event_digest(e->prev_digest,
+                                                       e->seq,
+                                                       e->event_kind,
+                                                       e->timestamp_ms,
+                                                       e->anomaly_score_i8,
+                                                       e->anomaly_flags,
+                                                       e->payload_hash);
+        if (e->digest != expected) {
+            return -EBADMSG;
+        }
+        prev_seq = e->seq;
+        prev_digest = e->digest;
+    }
+
+    if (prev_seq != ring->last_seq || prev_digest != ring->last_digest) {
+        return -EBADMSG;
+    }
+    if (out_verified_count != NULL) {
+        *out_verified_count = (uint64_t)ring->count;
+    }
+    if (out_head_digest != NULL) {
+        *out_head_digest = prev_digest;
+    }
+    return 0;
+}
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
@@ -3683,5 +4172,133 @@ int kira_ios_uikit_bridge_selftest(void) {
         return -93;
     }
     kira_uikit_arena_destroy(&sarena);
+
+    /* Bounded keyboard event validation */
+    uikit_key_event_t kev = {
+        .keycode = 30U,
+        .state = KIRA_UIKIT_KEY_STATE_PRESSED,
+        .modifiers = KIRA_UIKIT_KEY_MOD_SHIFT | KIRA_UIKIT_KEY_MOD_CTRL,
+        .repeat_count = 0U,
+        .timestamp_ms = 100U,
+        .flags = 0U
+    };
+    uikit_wl_key_msg_t kmsg;
+    if (uikit_validate_keyboard_event(&kev, KIRA_UIKIT_STATE_ACTIVE, 0U, false, &kmsg) != 0 ||
+        kmsg.keycode != 30U || kmsg.state != KIRA_UIKIT_KEY_STATE_PRESSED ||
+        kmsg.modifiers != (KIRA_UIKIT_KEY_MOD_SHIFT | KIRA_UIKIT_KEY_MOD_CTRL) ||
+        kmsg.time_ms != 100U) {
+        return -94;
+    }
+    if (uikit_validate_keyboard_event(&kev, KIRA_UIKIT_STATE_BACKGROUND, 100U, true, &kmsg) != -EPERM ||
+        uikit_validate_keyboard_event(&kev, (kira_uikit_lifecycle_state_t)99, 100U, true, &kmsg) != -EINVAL ||
+        uikit_validate_keyboard_event(&kev, KIRA_UIKIT_STATE_ACTIVE, 101U, true, &kmsg) != -EINVAL ||
+        kmsg.keycode != 0U) {
+        return -95;
+    }
+    uikit_key_event_t bad_kev = kev;
+    bad_kev.flags = 1U;
+    if (uikit_validate_keyboard_event(&bad_kev, KIRA_UIKIT_STATE_ACTIVE, 100U, true, &kmsg) != -EINVAL) {
+        return -96;
+    }
+    bad_kev = kev;
+    bad_kev.modifiers = 0x80U;
+    if (uikit_validate_keyboard_event(&bad_kev, KIRA_UIKIT_STATE_ACTIVE, 100U, true, &kmsg) != -EINVAL) {
+        return -96;
+    }
+    bad_kev = kev;
+    bad_kev.keycode = KIRA_UIKIT_KEY_MAX_CODE + 1U;
+    if (uikit_validate_keyboard_event(&bad_kev, KIRA_UIKIT_STATE_ACTIVE, 100U, true, &kmsg) != -EINVAL) {
+        return -96;
+    }
+    bad_kev = kev;
+    bad_kev.state = KIRA_UIKIT_KEY_STATE_REPEAT;
+    bad_kev.repeat_count = 0U;
+    if (uikit_validate_keyboard_event(&bad_kev, KIRA_UIKIT_STATE_ACTIVE, 100U, true, &kmsg) != -EINVAL) {
+        return -96;
+    }
+    bad_kev.repeat_count = 3U;
+    if (uikit_validate_keyboard_event(&bad_kev, KIRA_UIKIT_STATE_ACTIVE, 100U, true, &kmsg) != 0 ||
+        kmsg.repeat_count != 3U) {
+        return -96;
+    }
+
+    /* 0-float INT8 pressure/anomaly guard */
+    uikit_pressure_sample_t ps_ok = {
+        .pressure_q16 = 65536U,
+        .delta_px = 16U,
+        .events_in_window = 4U,
+        .max_events_in_window = 60U,
+        .ring_count = 10U,
+        .ring_cap = 128U
+    };
+    uikit_anomaly_verdict_t verdict;
+    if (uikit_eval_pressure_anomaly_int8(&ps_ok, &verdict) != 0 ||
+        verdict.anomalous || verdict.flags != 0U || verdict.score_i8 >= KIRA_UIKIT_ANOMALY_REJECT_SCORE) {
+        return -97;
+    }
+    uikit_pressure_sample_t ps_bad = {
+        .pressure_q16 = KIRA_UIKIT_PRESSURE_MAX_Q16 + 1U,
+        .delta_px = KIRA_CAMETAL_MAX_DIM + 10U,
+        .events_in_window = 120U,
+        .max_events_in_window = 60U,
+        .ring_count = 120U,
+        .ring_cap = 128U
+    };
+    if (uikit_eval_pressure_anomaly_int8(&ps_bad, &verdict) != 0 ||
+        !verdict.anomalous ||
+        (verdict.flags & (KIRA_UIKIT_ANOMALY_FLAG_PRESSURE |
+                          KIRA_UIKIT_ANOMALY_FLAG_BURST |
+                          KIRA_UIKIT_ANOMALY_FLAG_JUMP |
+                          KIRA_UIKIT_ANOMALY_FLAG_OCCUP)) != 0x0FU ||
+        verdict.score_i8 != 127) {
+        return -98;
+    }
+    if (uikit_eval_pressure_anomaly_int8(NULL, &verdict) != -EINVAL ||
+        uikit_eval_pressure_anomaly_int8(&ps_ok, NULL) != -EINVAL) {
+        return -99;
+    }
+
+    /* Replayable 2 MiB MADV_HUGEPAGE event digest ring (including wrap & tamper check) */
+    uikit_event_digest_ring_t dring;
+    if (uikit_digest_ring_init(&dring, 4U, true) != 0 ||
+        !kira_huge_truss_buf_valid(&dring.backing, KIRA_HUGEPAGE_SIZE)) {
+        uikit_digest_ring_destroy(&dring);
+        return -100;
+    }
+    uint64_t last_d = 0ULL;
+    for (uint64_t seq = 1ULL; seq <= 6ULL; ++seq) {
+        uint64_t d = 0ULL;
+        if (uikit_digest_ring_record(&dring, seq, 1U, (uint32_t)(seq * 10ULL),
+                                     verdict.score_i8, verdict.flags,
+                                     seq * 0x9E3779B97F4A7C15ULL, &d) != 0 ||
+            d == 0ULL) {
+            uikit_digest_ring_destroy(&dring);
+            return -101;
+        }
+        last_d = d;
+    }
+    if (uikit_digest_ring_record(&dring, 6ULL, 1U, 70U, 0, 0U, 1ULL, NULL) != -EINVAL ||
+        uikit_digest_ring_record(&dring, UINT64_MAX, 1U, 70U, 0, 0U, 1ULL, NULL) != -EOVERFLOW) {
+        uikit_digest_ring_destroy(&dring);
+        return -102;
+    }
+    uint64_t vcount = 0ULL;
+    uint64_t vhead = 0ULL;
+    if (uikit_digest_ring_verify_replay(&dring, &vcount, &vhead) != 0 ||
+        vcount != 4ULL || vhead != last_d) {
+        uikit_digest_ring_destroy(&dring);
+        return -103;
+    }
+    /* Tamper check must fail closed with -EBADMSG */
+    dring.entries[dring.head].payload_hash ^= 1ULL;
+    if (uikit_digest_ring_verify_replay(&dring, &vcount, &vhead) != -EBADMSG ||
+        vcount != 0ULL || vhead != 0ULL) {
+        uikit_digest_ring_destroy(&dring);
+        return -104;
+    }
+    uikit_digest_ring_destroy(&dring);
+    if (dring.entries != NULL || dring.capacity != 0U) {
+        return -105;
+    }
     return 0;
 }

@@ -1885,10 +1885,78 @@ static int prepare_exec_arena_layout(const kira_macho_slice_t *slice,
 }
 
 /*
+ * Contract: kira_macho_plan_segment_prot
+ *   requires:   segname != NULL, out_prot != NULL.
+ *   ensures:    enforces strict W^X segment policy: rejects RWX in initprot/maxprot,
+ *               rejects initprot bits not in maxprot, forbids W on __TEXT and
+ *               __LINKEDIT, forbids X on __DATA_CONST, __DATA, and __LINKEDIT, and
+ *               when post_fixup is true strips W from __DATA_CONST so it is sealed
+ *               strictly read-only (RO). On KIRA_MACHO_OK writes *out_prot.
+ *   terminates: O(1)
+ *   effects:    writes *out_prot on success.
+ */
+static int kira_macho_plan_segment_prot(const char *segname,
+                                        uint32_t initprot,
+                                        uint32_t maxprot,
+                                        bool post_fixup,
+                                        uint32_t *out_prot) {
+    if (!segname || !out_prot) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    const uint32_t wx = KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE;
+    if ((initprot & wx) == wx || (maxprot & wx) == wx) {
+        return KIRA_MACHO_ERR_WX_VIOLATION;
+    }
+    if ((initprot & ~maxprot) != 0U) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    uint32_t planned = initprot;
+    if (strcmp(segname, "__TEXT") == 0) {
+        if ((initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        planned = initprot & (KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+    } else if (strcmp(segname, "__DATA_CONST") == 0) {
+        if ((initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U ||
+            (maxprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        if (post_fixup) {
+            planned = (initprot & KIRA_MACHO_VM_PROT_READ);
+        } else {
+            planned = initprot & (KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        }
+    } else if (strcmp(segname, "__DATA") == 0) {
+        if ((initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        planned = initprot & (KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+    } else if (strcmp(segname, "__LINKEDIT") == 0) {
+        if ((initprot & wx) != 0U) {
+            return KIRA_MACHO_ERR_WX_VIOLATION;
+        }
+        planned = initprot & KIRA_MACHO_VM_PROT_READ;
+    } else if (strcmp(segname, "__PAGEZERO") == 0) {
+        if (initprot != 0U) {
+            return KIRA_MACHO_ERR_SEG_BOUNDS;
+        }
+        planned = 0U;
+    }
+
+    if ((planned & wx) == wx) {
+        return KIRA_MACHO_ERR_WX_VIOLATION;
+    }
+    *out_prot = planned;
+    return KIRA_MACHO_OK;
+}
+
+/*
  * Contract: finalize_exec_arena_entry_and_wx
  *   requires:   slice != NULL, out_arena != NULL with mapped_segs populated, alloc_size > 0.
  *   ensures:    resolves executable non-writable entry point (if present) and applies
- *               per-segment W^X mprotect on POSIX mmap arenas.
+ *               strict per-segment W^X mprotect (__TEXT RX, __DATA_CONST RO after fixup,
+ *               __DATA RW, __LINKEDIT RO) on POSIX mmap arenas.
  *   terminates: bounded by mapped_count <= KIRA_MACHO_MAX_SEGMENTS.
  *   effects:    updates entry fields, calls mprotect, sets wx_sealed; frees arena on error.
  */
@@ -1964,14 +2032,24 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
                 kira_macho_free_exec_arena(out_arena);
                 return KIRA_MACHO_ERR_SEG_BOUNDS;
             }
+            uint32_t planned_prot = 0U;
+            int prc = kira_macho_plan_segment_prot(ms->segname,
+                                                   ms->initprot,
+                                                   ms->maxprot,
+                                                   true,
+                                                   &planned_prot);
+            if (prc != KIRA_MACHO_OK) {
+                kira_macho_free_exec_arena(out_arena);
+                return prc;
+            }
             int prot = PROT_NONE;
-            if ((ms->initprot & KIRA_MACHO_VM_PROT_READ) != 0U) {
+            if ((planned_prot & KIRA_MACHO_VM_PROT_READ) != 0U) {
                 prot |= PROT_READ;
             }
-            if ((ms->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
+            if ((planned_prot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
                 prot |= PROT_WRITE;
             }
-            if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U) {
+            if ((planned_prot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U) {
                 prot |= PROT_EXEC;
             }
             if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
@@ -2649,6 +2727,176 @@ static int kira_macho_verify_proof(const kira_macho_slice_t *slice,
                     (expected.flags_mask ^ proof->flags_mask) |
                     (uint64_t)(expected.item_count ^ proof->item_count);
     return (diff == 0ULL) ? KIRA_MACHO_OK : KIRA_MACHO_ERR_HEADER;
+}
+
+#define KIRA_MACHO_SEG_PROOF_MAGIC 0x4B4D5350U /* "KMSP" */
+#define KIRA_MACHO_SEG_PROOF_VER   1U
+
+typedef struct kira_macho_seg_proof {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t seg_count;
+    uint32_t aggregate_crc32c;
+    uint32_t reserved0;
+    uint64_t arena_span;
+    uint64_t entry_vaddr;
+    uint32_t seg_crc32c[KIRA_MACHO_MAX_SEGMENTS];
+    uint32_t sealed_prot[KIRA_MACHO_MAX_SEGMENTS];
+    uint8_t  anomaly_score;
+    uint8_t  wx_sealed;
+    uint8_t  reserved1[6];
+} kira_macho_seg_proof_t;
+
+_Static_assert(sizeof(kira_macho_seg_proof_t) <= 256U,
+               "kira_macho_seg_proof_t must remain <= 256 bytes");
+
+/*
+ * Contract: kira_macho_crc32c_update
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    updates running CRC32C (Castagnoli polynomial 0x82F63B78) over
+ *               data[0..len-1] in pure ISO C11 with zero heap, zero .bss, and
+ *               zero floating-point operations. Initial seed is 0U (caller
+ *               passes previous returned CRC to chain chunks).
+ *   terminates: O(len) with 8 constant bit steps per byte.
+ *   effects:    none (pure).
+ */
+static uint32_t kira_macho_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
+    if (!data && len > 0U) {
+        return crc;
+    }
+    uint32_t c = ~crc;
+    for (size_t i = 0U; i < len; i++) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t b = 0U; b < 8U; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(c & 1U);
+            c = (c >> 1) ^ (0x82F63B78U & mask);
+        }
+    }
+    return ~c;
+}
+
+/*
+ * Contract: kira_macho_emit_seg_proof
+ *   requires:   slice != NULL, arena != NULL, out_proof != NULL.
+ *   ensures:    on KIRA_MACHO_OK, computes a deterministic CRC32C proof record
+ *               covering every mapped segment's name, VM bounds, post-fixup
+ *               sealed W^X protection (__DATA_CONST -> RO), and readable
+ *               file-backed payload bytes, plus the 0-float INT8 anomaly score.
+ *               Never reads PROT_NONE (non-readable) pages.
+ *   terminates: bounded by mapped_count <= KIRA_MACHO_MAX_SEGMENTS and segment filesize.
+ *   effects:    writes *out_proof; reads readable mapped arena memory.
+ */
+static int kira_macho_emit_seg_proof(const kira_macho_slice_t *slice,
+                                     const kira_macho_exec_arena_t *arena,
+                                     uint8_t anomaly_score,
+                                     kira_macho_seg_proof_t *out_proof) {
+    if (!slice || !arena || !out_proof) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (arena->mapped_count > KIRA_MACHO_MAX_SEGMENTS || !arena->arena.ptr) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+
+    memset(out_proof, 0, sizeof(*out_proof));
+    out_proof->magic         = KIRA_MACHO_SEG_PROOF_MAGIC;
+    out_proof->version       = KIRA_MACHO_SEG_PROOF_VER;
+    out_proof->seg_count     = (uint16_t)arena->mapped_count;
+    out_proof->arena_span    = arena->vm_span;
+    out_proof->entry_vaddr   = arena->entry_vaddr;
+    out_proof->anomaly_score = (anomaly_score > 127U) ? 127U : anomaly_score;
+    out_proof->wx_sealed     = arena->wx_sealed ? 1U : 0U;
+
+    const uint8_t *base_ptr = (const uint8_t *)arena->arena.ptr;
+    uint32_t agg = 0U;
+
+    for (uint32_t i = 0U; i < arena->mapped_count; i++) {
+        const kira_macho_mapped_seg_t *ms = &arena->mapped_segs[i];
+        uint32_t sealed = 0U;
+        int prc = kira_macho_plan_segment_prot(ms->segname, ms->initprot, ms->maxprot,
+                                               true, &sealed);
+        if (prc != KIRA_MACHO_OK) {
+            memset(out_proof, 0, sizeof(*out_proof));
+            return prc;
+        }
+        uint32_t scrc = 0U;
+        scrc = kira_macho_crc32c_update(scrc, (const uint8_t *)ms->segname, sizeof(ms->segname));
+        uint8_t meta[28];
+        write_le64_st(meta + 0U, ms->vmaddr);
+        write_le64_st(meta + 8U, ms->vmsize);
+        write_le64_st(meta + 16U, ms->filesize);
+        write_le32_st(meta + 24U, sealed);
+        scrc = kira_macho_crc32c_update(scrc, meta, sizeof(meta));
+
+        if (ms->filesize > 0ULL && (sealed & KIRA_MACHO_VM_PROT_READ) != 0U) {
+            if (!range_ok(ms->arena_offset, ms->filesize, arena->vm_span) ||
+                ms->filesize > (uint64_t)SIZE_MAX) {
+                memset(out_proof, 0, sizeof(*out_proof));
+                return KIRA_MACHO_ERR_SEG_BOUNDS;
+            }
+            scrc = kira_macho_crc32c_update(scrc,
+                                            base_ptr + (size_t)ms->arena_offset,
+                                            (size_t)ms->filesize);
+        }
+
+        out_proof->seg_crc32c[i]  = scrc;
+        out_proof->sealed_prot[i] = sealed;
+
+        uint8_t scrc_bytes[4];
+        write_le32_st(scrc_bytes, scrc);
+        agg = kira_macho_crc32c_update(agg, scrc_bytes, sizeof(scrc_bytes));
+    }
+
+    uint8_t hdr_meta[20];
+    write_le32_st(hdr_meta + 0U, slice->cputype);
+    write_le32_st(hdr_meta + 4U, slice->filetype);
+    write_le64_st(hdr_meta + 8U, arena->entry_vaddr);
+    hdr_meta[16U] = out_proof->anomaly_score;
+    hdr_meta[17U] = out_proof->wx_sealed;
+    hdr_meta[18U] = 0U;
+    hdr_meta[19U] = 0U;
+    agg = kira_macho_crc32c_update(agg, hdr_meta, sizeof(hdr_meta));
+
+    out_proof->aggregate_crc32c = agg;
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: kira_macho_verify_seg_proof
+ *   requires:   slice != NULL, arena != NULL, proof != NULL.
+ *   ensures:    returns KIRA_MACHO_OK iff proof magic/version match and every
+ *               per-segment CRC32C, sealed_prot, anomaly_score, and aggregate
+ *               CRC32C match the recomputed segment proof record.
+ *   terminates: bounded by mapped_count <= KIRA_MACHO_MAX_SEGMENTS and segment filesize.
+ *   effects:    reads readable mapped arena memory; never mutates inputs.
+ */
+static int kira_macho_verify_seg_proof(const kira_macho_slice_t *slice,
+                                       const kira_macho_exec_arena_t *arena,
+                                       const kira_macho_seg_proof_t *proof) {
+    if (!slice || !arena || !proof) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (proof->magic != KIRA_MACHO_SEG_PROOF_MAGIC ||
+        proof->version != KIRA_MACHO_SEG_PROOF_VER ||
+        proof->seg_count != (uint16_t)arena->mapped_count) {
+        return KIRA_MACHO_ERR_HEADER;
+    }
+
+    kira_macho_seg_proof_t expected;
+    int rc = kira_macho_emit_seg_proof(slice, arena, proof->anomaly_score, &expected);
+    if (rc != KIRA_MACHO_OK) {
+        return rc;
+    }
+
+    uint32_t diff = (expected.aggregate_crc32c ^ proof->aggregate_crc32c) |
+                    (uint32_t)(expected.wx_sealed ^ proof->wx_sealed) |
+                    (uint32_t)(expected.anomaly_score ^ proof->anomaly_score);
+    uint64_t diff64 = (expected.arena_span ^ proof->arena_span) |
+                      (expected.entry_vaddr ^ proof->entry_vaddr);
+    for (uint32_t i = 0U; i < KIRA_MACHO_MAX_SEGMENTS; i++) {
+        diff |= (expected.seg_crc32c[i] ^ proof->seg_crc32c[i]);
+        diff |= (expected.sealed_prot[i] ^ proof->sealed_prot[i]);
+    }
+    return (diff == 0U && diff64 == 0ULL) ? KIRA_MACHO_OK : KIRA_MACHO_ERR_HEADER;
 }
 
 /* Chained fixups structural constants (Apple dyld_chained_fixups layout) */
@@ -4083,6 +4331,131 @@ int kira_macho_selftest(void) {
                                         &st_mapped) != KIRA_MACHO_ERR_SEG_BOUNDS) {
             return -50;
         }
+    }
+
+    /* Strict W^X segment planning (__TEXT RX, __DATA_CONST RO after fixup, __DATA RW, __LINKEDIT RO) */
+    {
+        uint32_t prot_out = 0U;
+        const uint32_t R  = KIRA_MACHO_VM_PROT_READ;
+        const uint32_t W  = KIRA_MACHO_VM_PROT_WRITE;
+        const uint32_t X  = KIRA_MACHO_VM_PROT_EXECUTE;
+
+        /* __TEXT: RX allowed, W rejected */
+        if (kira_macho_plan_segment_prot("__TEXT", R | X, R | X, true, &prot_out) != KIRA_MACHO_OK ||
+            prot_out != (R | X) ||
+            kira_macho_plan_segment_prot("__TEXT", R | W, R | W, true, &prot_out) != KIRA_MACHO_ERR_WX_VIOLATION) {
+            return -51;
+        }
+        /* __DATA_CONST: RW pre-fixup -> RO post-fixup, X rejected */
+        if (kira_macho_plan_segment_prot("__DATA_CONST", R | W, R | W, false, &prot_out) != KIRA_MACHO_OK ||
+            prot_out != (R | W) ||
+            kira_macho_plan_segment_prot("__DATA_CONST", R | W, R | W, true, &prot_out) != KIRA_MACHO_OK ||
+            prot_out != R ||
+            kira_macho_plan_segment_prot("__DATA_CONST", R | X, R | X, true, &prot_out) != KIRA_MACHO_ERR_WX_VIOLATION) {
+            return -52;
+        }
+        /* __DATA: RW allowed, X rejected */
+        if (kira_macho_plan_segment_prot("__DATA", R | W, R | W, true, &prot_out) != KIRA_MACHO_OK ||
+            prot_out != (R | W) ||
+            kira_macho_plan_segment_prot("__DATA", R | X, R | X, true, &prot_out) != KIRA_MACHO_ERR_WX_VIOLATION) {
+            return -53;
+        }
+        /* __LINKEDIT: RO allowed, W/X rejected; RWX rejected universally */
+        if (kira_macho_plan_segment_prot("__LINKEDIT", R, R, true, &prot_out) != KIRA_MACHO_OK ||
+            prot_out != R ||
+            kira_macho_plan_segment_prot("__LINKEDIT", R | W, R | W, true, &prot_out) != KIRA_MACHO_ERR_WX_VIOLATION ||
+            kira_macho_plan_segment_prot("__DATA", R | W | X, R | W | X, true, &prot_out) != KIRA_MACHO_ERR_WX_VIOLATION) {
+            return -54;
+        }
+    }
+
+    /* CRC32C Castagnoli standard vector ("123456789" -> 0xE3069283U) */
+    {
+        static const uint8_t vec[9] = { '1','2','3','4','5','6','7','8','9' };
+        uint32_t crc = kira_macho_crc32c_update(0U, vec, sizeof(vec));
+        uint32_t crc_split = kira_macho_crc32c_update(0U, vec, 4U);
+        crc_split = kira_macho_crc32c_update(crc_split, vec + 4U, 5U);
+        if (crc != 0xE3069283U || crc_split != 0xE3069283U) {
+            return -55;
+        }
+    }
+
+    /* CRC32C segment proof record over __TEXT (RX) + __DATA_CONST (RW->RO) + __DATA (RW) */
+    {
+        uint8_t dc_bin[1024];
+        memset(dc_bin, 0, sizeof(dc_bin));
+        uint32_t doff = KIRA_MACHO_HEADER64_SIZE;
+
+        write_le32_st(dc_bin + doff + 0, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(dc_bin + doff + 4, 72U);
+        memcpy(dc_bin + doff + 8, "__TEXT", 6U);
+        write_le64_st(dc_bin + doff + 24, 0x100000000ULL);
+        write_le64_st(dc_bin + doff + 32, 0x4000ULL);
+        write_le64_st(dc_bin + doff + 40, 0ULL);
+        write_le64_st(dc_bin + doff + 48, 512ULL);
+        write_le32_st(dc_bin + doff + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(dc_bin + doff + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        doff += 72U;
+
+        write_le32_st(dc_bin + doff + 0, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(dc_bin + doff + 4, 72U);
+        memcpy(dc_bin + doff + 8, "__DATA_CONST", 12U);
+        write_le64_st(dc_bin + doff + 24, 0x100004000ULL);
+        write_le64_st(dc_bin + doff + 32, 0x4000ULL);
+        write_le64_st(dc_bin + doff + 40, 512ULL);
+        write_le64_st(dc_bin + doff + 48, 256ULL);
+        write_le32_st(dc_bin + doff + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        write_le32_st(dc_bin + doff + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        doff += 72U;
+
+        write_le32_st(dc_bin + doff + 0, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(dc_bin + doff + 4, 72U);
+        memcpy(dc_bin + doff + 8, "__DATA", 6U);
+        write_le64_st(dc_bin + doff + 24, 0x100008000ULL);
+        write_le64_st(dc_bin + doff + 32, 0x4000ULL);
+        write_le64_st(dc_bin + doff + 40, 768ULL);
+        write_le64_st(dc_bin + doff + 48, 256ULL);
+        write_le32_st(dc_bin + doff + 56, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        write_le32_st(dc_bin + doff + 60, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE);
+        doff += 72U;
+
+        write_le32_st(dc_bin + 0, KIRA_MACHO_MAGIC_64);
+        write_le32_st(dc_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(dc_bin + 12, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(dc_bin + 16, 3U);
+        write_le32_st(dc_bin + 20, doff - KIRA_MACHO_HEADER64_SIZE);
+        write_le32_st(dc_bin + 24, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+
+        kira_macho_slice_t dc_slice;
+        kira_macho_exec_arena_t dc_arena;
+        kira_macho_seg_proof_t seg_proof;
+        if (kira_macho_parse_slice(dc_bin, sizeof(dc_bin), &dc_slice) != KIRA_MACHO_OK ||
+            kira_macho_prepare_exec_arena(&dc_slice, dc_bin, sizeof(dc_bin), &dc_arena) != KIRA_MACHO_OK) {
+            return -56;
+        }
+        uint8_t score = kira_macho_int8_anomaly_score(0U, 0U, 0U, 0U);
+        if (kira_macho_emit_seg_proof(&dc_slice, &dc_arena, score, &seg_proof) != KIRA_MACHO_OK ||
+            seg_proof.seg_count != 3U ||
+            seg_proof.sealed_prot[0] != (KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE) ||
+            seg_proof.sealed_prot[1] != KIRA_MACHO_VM_PROT_READ ||
+            seg_proof.sealed_prot[2] != (KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_WRITE) ||
+            kira_macho_verify_seg_proof(&dc_slice, &dc_arena, &seg_proof) != KIRA_MACHO_OK) {
+            kira_macho_free_exec_arena(&dc_arena);
+            return -57;
+        }
+        /* Tamper rejection */
+        seg_proof.aggregate_crc32c ^= 1U;
+        if (kira_macho_verify_seg_proof(&dc_slice, &dc_arena, &seg_proof) != KIRA_MACHO_ERR_HEADER) {
+            kira_macho_free_exec_arena(&dc_arena);
+            return -58;
+        }
+        seg_proof.aggregate_crc32c ^= 1U;
+        seg_proof.sealed_prot[1] |= KIRA_MACHO_VM_PROT_WRITE;
+        if (kira_macho_verify_seg_proof(&dc_slice, &dc_arena, &seg_proof) != KIRA_MACHO_ERR_HEADER) {
+            kira_macho_free_exec_arena(&dc_arena);
+            return -59;
+        }
+        kira_macho_free_exec_arena(&dc_arena);
     }
 
     return KIRA_MACHO_OK;

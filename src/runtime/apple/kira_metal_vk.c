@@ -1704,32 +1704,301 @@ static int kira_metal_vk_staging_arena_alloc_2m(size_t min_bytes,
     return KIRA_METAL_OK;
 }
 
+/* Explicit command record state and hazard masks (0-float, pure bitmasks). */
+#define KIRA_METAL_CMD_STATE_RENDER_PASS   (1U << 0)
+#define KIRA_METAL_CMD_STATE_COMPUTE_PASS  (1U << 1)
+#define KIRA_METAL_CMD_STATE_PSO_BOUND     (1U << 2)
+#define KIRA_METAL_CMD_STATE_ARGBUF_BOUND  (1U << 3)
+#define KIRA_METAL_CMD_STATE_RESIDENT      (1U << 4)
+#define KIRA_METAL_CMD_STATE_VALID_MASK    0x1FU
+
+#define KIRA_METAL_CMD_HAZARD_READ         (1U << 0)
+#define KIRA_METAL_CMD_HAZARD_WRITE        (1U << 1)
+#define KIRA_METAL_CMD_HAZARD_TRANSFER_RD  (1U << 2)
+#define KIRA_METAL_CMD_HAZARD_TRANSFER_WR  (1U << 3)
+#define KIRA_METAL_CMD_HAZARD_BARRIER      (1U << 4)
+#define KIRA_METAL_CMD_HAZARD_VALID_MASK   0x1FU
+
+#define KIRA_METAL_REPLAY_FNV1A_SEED       0xCBF29CE484222325ULL
+#define KIRA_METAL_REPLAY_FNV1A_PRIME      0x00000100000001B3ULL
+#define KIRA_METAL_ANOMALY_GUARD_LIMIT     64U
+
+/* 64 B-aligned, 64 B command/argbuf staging record with replay hash chain. */
+typedef struct {
+    _Alignas(64) uint32_t opcode;
+    uint32_t state_mask;
+    uint32_t src_hazard_mask;
+    uint32_t dst_hazard_mask;
+    uint64_t resource_id;
+    uint64_t buf_offset;
+    uint64_t buf_size;
+    uint64_t arg_aux;
+    uint64_t prev_hash;
+    uint64_t record_hash;
+} kira_metal_vk_cmd_record_t;
+
+_Static_assert(sizeof(kira_metal_vk_cmd_record_t) == 64U,
+               "kira_metal_vk_cmd_record_t must be 64 bytes");
+_Static_assert(_Alignof(kira_metal_vk_cmd_record_t) == 64U,
+               "kira_metal_vk_cmd_record_t must be 64-byte aligned");
+
+/*
+ * Contract: kira_metal_vk_fnv1a_u64
+ *   requires:   none
+ *   ensures:    mixes all 8 little-endian bytes of val into h via FNV-1a (0-float).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t kira_metal_vk_fnv1a_u64(uint64_t h, uint64_t val) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+        h ^= (val >> (i * 8U)) & 0xFFULL;
+        h *= KIRA_METAL_REPLAY_FNV1A_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_record_hash
+ *   requires:   rec != NULL.
+ *   ensures:    returns deterministic 64-bit FNV-1a replay hash over all fields
+ *               of *rec except record_hash (including prev_hash chain link).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t kira_metal_vk_cmd_record_hash(const kira_metal_vk_cmd_record_t *rec) {
+    uint64_t h = KIRA_METAL_REPLAY_FNV1A_SEED;
+    uint64_t word0 = (uint64_t)rec->opcode | ((uint64_t)rec->state_mask << 32);
+    uint64_t word1 = (uint64_t)rec->src_hazard_mask | ((uint64_t)rec->dst_hazard_mask << 32);
+
+    h = kira_metal_vk_fnv1a_u64(h, word0);
+    h = kira_metal_vk_fnv1a_u64(h, word1);
+    h = kira_metal_vk_fnv1a_u64(h, rec->resource_id);
+    h = kira_metal_vk_fnv1a_u64(h, rec->buf_offset);
+    h = kira_metal_vk_fnv1a_u64(h, rec->buf_size);
+    h = kira_metal_vk_fnv1a_u64(h, rec->arg_aux);
+    h = kira_metal_vk_fnv1a_u64(h, rec->prev_hash);
+    return h;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_record_stage
+ *   requires:   arena != NULL, chain_hash_io != NULL, out_rec != NULL.
+ *   ensures:    validates opcode, explicit hazard/state masks, overflow-safe
+ *               [buf_offset, buf_offset+buf_size) <= buf_capacity, and 0-float
+ *               INT8 anomaly guard <= KIRA_METAL_ANOMALY_GUARD_LIMIT; allocates
+ *               a 64 B-aligned record from the chained 2 MiB MADV_HUGEPAGE arena
+ *               (NO 4 MiB cap) and advances *chain_hash_io. Fails closed on error.
+ *   terminates: O(1)
+ *   effects:    allocates from *arena, writes record, updates *chain_hash_io and *out_rec.
+ */
+static int kira_metal_vk_cmd_record_stage(kira_metal_vk_arena_t *arena,
+                                          uint32_t opcode,
+                                          uint32_t state_mask,
+                                          uint32_t src_hazard_mask,
+                                          uint32_t dst_hazard_mask,
+                                          uint64_t resource_id,
+                                          uint64_t buf_offset,
+                                          uint64_t buf_size,
+                                          uint64_t buf_capacity,
+                                          uint64_t arg_aux,
+                                          uint8_t anomaly_score,
+                                          uint64_t *chain_hash_io,
+                                          kira_metal_vk_cmd_record_t **out_rec) {
+    void *raw = NULL;
+    kira_metal_vk_cmd_record_t *rec;
+    int rc;
+
+    if (out_rec != NULL) {
+        *out_rec = NULL;
+    }
+    if (arena == NULL || chain_hash_io == NULL || out_rec == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (opcode > (uint32_t)KIRA_METAL_CMD_SIGNAL_EVENT) {
+        return KIRA_METAL_ERR_BAD_RECORD;
+    }
+    if ((state_mask & ~KIRA_METAL_CMD_STATE_VALID_MASK) != 0U ||
+        (src_hazard_mask & ~KIRA_METAL_CMD_HAZARD_VALID_MASK) != 0U ||
+        (dst_hazard_mask & ~KIRA_METAL_CMD_HAZARD_VALID_MASK) != 0U) {
+        return KIRA_METAL_ERR_BAD_BARRIER;
+    }
+    if (anomaly_score > KIRA_METAL_ANOMALY_GUARD_LIMIT) {
+        return KIRA_METAL_ERR_BAD_STATE;
+    }
+    if (!range_ok(buf_offset, buf_size, buf_capacity)) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    rc = kira_metal_vk_arena_alloc(arena, sizeof(*rec), 64U, &raw);
+    if (rc != KIRA_METAL_OK) {
+        return rc;
+    }
+    if (!kira_huge_truss_is_aligned(raw, 64U)) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    rec = (kira_metal_vk_cmd_record_t *)raw;
+    rec->opcode          = opcode;
+    rec->state_mask      = state_mask;
+    rec->src_hazard_mask = src_hazard_mask;
+    rec->dst_hazard_mask = dst_hazard_mask;
+    rec->resource_id     = resource_id;
+    rec->buf_offset      = buf_offset;
+    rec->buf_size        = buf_size;
+    rec->arg_aux         = arg_aux;
+    rec->prev_hash       = *chain_hash_io;
+    rec->record_hash     = kira_metal_vk_cmd_record_hash(rec);
+
+    *chain_hash_io = rec->record_hash;
+    *out_rec       = rec;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_cmd_replay_verify
+ *   requires:   records != NULL when count > 0, out_chain_hash != NULL.
+ *   ensures:    verifies 64 B alignment, valid opcode/hazard/state masks,
+ *               prev_hash chaining from seed_hash, and exact record_hash match
+ *               for every record in [0, count). Stores final hash in *out_chain_hash
+ *               or 0 on error.
+ *   terminates: O(count)
+ *   effects:    writes *out_chain_hash only.
+ */
+static int kira_metal_vk_cmd_replay_verify(const kira_metal_vk_cmd_record_t *records,
+                                           size_t count,
+                                           uint64_t seed_hash,
+                                           uint64_t *out_chain_hash) {
+    uint64_t expected_prev = seed_hash;
+
+    if (out_chain_hash == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    *out_chain_hash = 0ULL;
+    if (count > 0U && records == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (count > 0U && !kira_huge_truss_is_aligned(records, 64U)) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    for (size_t i = 0U; i < count; i++) {
+        const kira_metal_vk_cmd_record_t *rec = &records[i];
+        if (rec->opcode > (uint32_t)KIRA_METAL_CMD_SIGNAL_EVENT) {
+            return KIRA_METAL_ERR_BAD_RECORD;
+        }
+        if ((rec->state_mask & ~KIRA_METAL_CMD_STATE_VALID_MASK) != 0U ||
+            (rec->src_hazard_mask & ~KIRA_METAL_CMD_HAZARD_VALID_MASK) != 0U ||
+            (rec->dst_hazard_mask & ~KIRA_METAL_CMD_HAZARD_VALID_MASK) != 0U) {
+            return KIRA_METAL_ERR_BAD_BARRIER;
+        }
+        if (rec->prev_hash != expected_prev) {
+            return KIRA_METAL_ERR_BAD_STATE;
+        }
+        if (kira_metal_vk_cmd_record_hash(rec) != rec->record_hash) {
+            return KIRA_METAL_ERR_BAD_STATE;
+        }
+        expected_prev = rec->record_hash;
+    }
+
+    *out_chain_hash = expected_prev;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_argbuf_stage_entry
+ *   requires:   arena != NULL, chain_hash_io != NULL, out_rec != NULL.
+ *   ensures:    validates elem_count * stride fits in uint64_t, offset alignment
+ *               and [offset, offset+total) <= argbuf_bytes without overflow, and
+ *               stages a 64 B-aligned argument-buffer command record into *arena
+ *               with explicit hazard/state masks and replay hash chaining.
+ *   terminates: O(1)
+ *   effects:    allocates from *arena, updates *chain_hash_io and *out_rec.
+ */
+static int kira_metal_vk_argbuf_stage_entry(kira_metal_vk_arena_t *arena,
+                                            uint64_t resource_id,
+                                            uint64_t argbuf_bytes,
+                                            uint64_t offset,
+                                            uint64_t elem_count,
+                                            uint64_t stride,
+                                            uint64_t required_align,
+                                            uint32_t src_hazard_mask,
+                                            uint32_t dst_hazard_mask,
+                                            uint8_t anomaly_score,
+                                            uint64_t *chain_hash_io,
+                                            kira_metal_vk_cmd_record_t **out_rec) {
+    uint64_t total_bytes = 0ULL;
+    int rc;
+
+    if (out_rec != NULL) {
+        *out_rec = NULL;
+    }
+    if (arena == NULL || chain_hash_io == NULL || out_rec == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    rc = kira_metal_vk_validate_stride_offset(argbuf_bytes, offset, elem_count,
+                                              stride, required_align, &total_bytes);
+    if (rc != KIRA_METAL_OK) {
+        return rc;
+    }
+    return kira_metal_vk_cmd_record_stage(
+        arena,
+        (uint32_t)KIRA_METAL_CMD_SET_COMPUTE_BUF,
+        KIRA_METAL_CMD_STATE_ARGBUF_BOUND | KIRA_METAL_CMD_STATE_RESIDENT,
+        src_hazard_mask,
+        dst_hazard_mask,
+        resource_id,
+        offset,
+        total_bytes,
+        argbuf_bytes,
+        elem_count,
+        anomaly_score,
+        chain_hash_io,
+        out_rec);
+}
+
 /*
  * Contract: kira_metal_vk_staging_selftest
  *   requires:   none
  *   ensures:    returns KIRA_METAL_OK iff >4 MiB 2 MiB-tier staging arena allocation,
- *               descriptor/pipeline translation, and fail-closed OOB/overflow rejection pass.
- *   terminates: O(1)
- *   effects:    allocates and frees a temporary 6 MiB staging arena via kira_huge_free.
+ *               chained 2 MiB arena command/argbuf staging, 64 B alignment & hazard masks,
+ *               overflow-safe stride/offset validation, 0-float INT8 anomaly guard,
+ *               and deterministic replay hash chain + tamper rejection all pass.
+ *   terminates: O(1) bounded
+ *   effects:    allocates and frees temporary >= 6 MiB staging arenas via kira_huge_free.
  */
 static int kira_metal_vk_staging_selftest(void) {
     kira_huge_buf_t stage;
+    kira_metal_vk_arena_t *cmd_arena = calloc(1U, sizeof(*cmd_arena));
     kira_metal_binding_t valid_b = { KIRA_METAL_RES_BUFFER, 0U, KIRA_SHADER_STAGE_COMPUTE, 1U, true };
     kira_metal_binding_t oob_b   = { KIRA_METAL_RES_BUFFER, KIRA_METAL_MAX_BUFFERS, KIRA_SHADER_STAGE_COMPUTE, 1U, false };
     kira_metal_vk_layout_t layout;
     kira_metal_vk_pipeline_desc_t pdesc;
+    kira_metal_vk_cmd_record_t *rec0 = NULL;
+    kira_metal_vk_cmd_record_t *rec1 = NULL;
+    kira_metal_vk_cmd_record_t *rec_bad = NULL;
+    void *big_span = NULL;
+    uint64_t chain = KIRA_METAL_REPLAY_FNV1A_SEED;
+    uint64_t verified_hash = 0ULL;
     uint32_t tg_inv = 0U;
+    uint8_t anomaly_ok;
+    uint8_t anomaly_bad;
     uint8_t *bytes;
     int rc = KIRA_METAL_OK;
     const size_t six_mib = (size_t)3U * KIRA_HUGEPAGE_SIZE;
 
+    if (cmd_arena == NULL) {
+        return -8;
+    }
+
     if (kira_metal_vk_staging_arena_alloc_2m(0U, &stage) != KIRA_METAL_ERR_ARGS ||
         kira_metal_vk_staging_arena_alloc_2m(SIZE_MAX, &stage) != KIRA_METAL_ERR_OVERFLOW ||
         kira_metal_vk_staging_arena_alloc_2m(KIRA_HUGEPAGE_SIZE, NULL) != KIRA_METAL_ERR_ARGS) {
+        free(cmd_arena);
         return -1;
     }
 
     if (kira_metal_vk_staging_arena_alloc_2m(six_mib, &stage) != KIRA_METAL_OK) {
+        free(cmd_arena);
         return -2;
     }
     if (!kira_huge_truss_buf_valid(&stage, six_mib) ||
@@ -1770,7 +2039,89 @@ static int kira_metal_vk_staging_selftest(void) {
         goto cleanup;
     }
 
+    /* Chained 2 MiB MADV_HUGEPAGE arena (> 4 MiB, NO 4 MiB cap) + 64 B command records */
+    if (kira_metal_vk_arena_init(cmd_arena, KIRA_HUGEPAGE_SIZE) != KIRA_METAL_OK) {
+        rc = -9;
+        goto cleanup;
+    }
+    anomaly_ok  = kira_metal_vk_int8_anomaly_score(0U, 0U, 0U, 0U);
+    anomaly_bad = kira_metal_vk_int8_anomaly_score(4U, 2U, 0U, 1U);
+    if (anomaly_ok != 0U || anomaly_bad <= KIRA_METAL_ANOMALY_GUARD_LIMIT) {
+        rc = -10;
+        goto cleanup;
+    }
+
+    if (kira_metal_vk_cmd_record_stage(cmd_arena,
+                                       (uint32_t)KIRA_METAL_CMD_BEGIN_COMPUTE,
+                                       KIRA_METAL_CMD_STATE_COMPUTE_PASS | KIRA_METAL_CMD_STATE_RESIDENT,
+                                       KIRA_METAL_CMD_HAZARD_READ,
+                                       KIRA_METAL_CMD_HAZARD_WRITE,
+                                       42ULL, 0ULL, 1024ULL, 4096ULL, 1ULL,
+                                       anomaly_ok, &chain, &rec0) != KIRA_METAL_OK ||
+        !kira_huge_truss_is_aligned(rec0, 64U)) {
+        rc = -11;
+        goto cleanup;
+    }
+    if (kira_metal_vk_argbuf_stage_entry(cmd_arena,
+                                         42ULL, 4096ULL, 128ULL, 16ULL, 64ULL, 64ULL,
+                                         KIRA_METAL_CMD_HAZARD_WRITE,
+                                         KIRA_METAL_CMD_HAZARD_READ | KIRA_METAL_CMD_HAZARD_BARRIER,
+                                         anomaly_ok, &chain, &rec1) != KIRA_METAL_OK ||
+        rec1 != rec0 + 1) {
+        rc = -12;
+        goto cleanup;
+    }
+
+    /* Fail-closed checks: bad hazard mask, OOB offset+size, stride overflow, INT8 anomaly guard */
+    if (kira_metal_vk_cmd_record_stage(cmd_arena,
+                                       (uint32_t)KIRA_METAL_CMD_BARRIER,
+                                       0x80000000U, 0U, 0U,
+                                       1ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+                                       anomaly_ok, &chain, &rec_bad) != KIRA_METAL_ERR_BAD_BARRIER ||
+        kira_metal_vk_cmd_record_stage(cmd_arena,
+                                       (uint32_t)KIRA_METAL_CMD_SET_COMPUTE_BUF,
+                                       KIRA_METAL_CMD_STATE_COMPUTE_PASS,
+                                       KIRA_METAL_CMD_HAZARD_READ,
+                                       KIRA_METAL_CMD_HAZARD_READ,
+                                       1ULL, UINT64_MAX - 8ULL, 16ULL, UINT64_MAX, 0ULL,
+                                       anomaly_ok, &chain, &rec_bad) != KIRA_METAL_ERR_BOUNDS ||
+        kira_metal_vk_argbuf_stage_entry(cmd_arena,
+                                         1ULL, 4096ULL, 0ULL, UINT64_MAX, 2ULL, 16ULL,
+                                         0U, 0U, anomaly_ok, &chain, &rec_bad) != KIRA_METAL_ERR_OVERFLOW ||
+        kira_metal_vk_cmd_record_stage(cmd_arena,
+                                       (uint32_t)KIRA_METAL_CMD_NOP,
+                                       0U, 0U, 0U,
+                                       1ULL, 0ULL, 0ULL, 0ULL, 0ULL,
+                                       anomaly_bad, &chain, &rec_bad) != KIRA_METAL_ERR_BAD_STATE) {
+        rc = -13;
+        goto cleanup;
+    }
+
+    /* Deterministic replay hash chain verify + tamper detection */
+    if (kira_metal_vk_cmd_replay_verify(rec0, 2U, KIRA_METAL_REPLAY_FNV1A_SEED, &verified_hash) != KIRA_METAL_OK ||
+        verified_hash != chain) {
+        rc = -14;
+        goto cleanup;
+    }
+    rec1->arg_aux ^= 1ULL;
+    if (kira_metal_vk_cmd_replay_verify(rec0, 2U, KIRA_METAL_REPLAY_FNV1A_SEED, &verified_hash) != KIRA_METAL_ERR_BAD_STATE) {
+        rc = -15;
+        goto cleanup;
+    }
+    rec1->arg_aux ^= 1ULL;
+
+    /* Force slab chaining past 4 MiB (allocate 6 MiB on top of primary 2 MiB slab) */
+    if (kira_metal_vk_arena_alloc(cmd_arena, six_mib, 64U, &big_span) != KIRA_METAL_OK ||
+        cmd_arena->slab_count < 2U ||
+        cmd_arena->total_allocated < (size_t)4U * KIRA_HUGEPAGE_SIZE ||
+        !kira_huge_truss_is_aligned(big_span, 64U)) {
+        rc = -16;
+        goto cleanup;
+    }
+
 cleanup:
+    kira_metal_vk_arena_destroy(cmd_arena);
+    free(cmd_arena);
     kira_huge_free(&stage);
     return rc;
 }

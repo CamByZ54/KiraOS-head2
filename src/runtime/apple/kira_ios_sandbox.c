@@ -4797,15 +4797,23 @@ int kira_ios_sandbox_seccomp_seatbelt_selftest(void) {
 }
 
 /* ============================================================================
- * 2 MiB HugePage Audit / Proof Ring Helper
+ * 2 MiB HugePage CRC32C / FNV-1a Hash-Chained Audit Ring
  * ============================================================================ */
+
+#define KIRA_IOS_AUDIT_FNV_BASIS  UINT64_C(0xCBF29CE484222325)
+#define KIRA_IOS_AUDIT_FNV_PRIME  UINT64_C(0x00000100000001B3)
+#define KIRA_IOS_AUDIT_CRC32C_POLY UINT32_C(0x82F63B78)
 
 typedef struct {
     uint64_t seq;
+    uint64_t prev_hash;
+    uint64_t chain_hash;
     uint32_t op_code;
     int32_t  verdict;
     uint32_t ent_mask;
     uint32_t flags;
+    uint32_t crc32c;
+    uint32_t reserved;
 } kira_ios_audit_entry_t;
 
 typedef struct {
@@ -4814,14 +4822,122 @@ typedef struct {
     size_t                  capacity;
     size_t                  write_idx;
     size_t                  count;
+    uint64_t                tail_hash;
+    uint64_t                wrapped_base_hash;
 } kira_ios_audit_ring_t;
 
 /*
- * Initializes a 2 MiB MADV_HUGEPAGE-backed audit/proof ring buffer.
+ * Updates a 64-bit FNV-1a digest over raw bytes (table-free, 0 B .data/.bss).
+ * requires:   len == 0 || data != NULL.
+ * ensures:    returns updated 64-bit FNV-1a hash value.
+ * terminates: O(len)
+ * effects:    none (pure).
+ */
+static uint64_t ios_audit_fnv1a_update(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    size_t i;
+
+    if (!p && len > 0U) {
+        return h;
+    }
+    for (i = 0U; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= KIRA_IOS_AUDIT_FNV_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Updates a Castagnoli CRC32C checksum over raw bytes (bitwise, 0 B .data/.bss).
+ * requires:   len == 0 || data != NULL.
+ * ensures:    returns updated CRC32C state (inverted on input and output).
+ * terminates: O(len)
+ * effects:    none (pure).
+ */
+static uint32_t ios_audit_crc32c_update(uint32_t crc, const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t state = ~crc;
+    size_t i;
+
+    if (!p && len > 0U) {
+        return crc;
+    }
+    for (i = 0U; i < len; i++) {
+        uint32_t b;
+        state ^= (uint32_t)p[i];
+        for (b = 0U; b < 8U; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(state & 1U);
+            state = (state >> 1U) ^ (KIRA_IOS_AUDIT_CRC32C_POLY & mask);
+        }
+    }
+    return ~state;
+}
+
+/*
+ * Encodes a uint64_t in deterministic little-endian byte order.
+ * requires:   out != NULL.
+ * ensures:    out[0..7] holds LE encoding of v.
+ * terminates: O(1)
+ * effects:    writes out[0..7].
+ */
+static void ios_audit_put_le64(uint8_t out[8], uint64_t v) {
+    size_t i;
+    for (i = 0U; i < 8U; i++) {
+        out[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+/*
+ * Encodes a uint32_t in deterministic little-endian byte order.
+ * requires:   out != NULL.
+ * ensures:    out[0..3] holds LE encoding of v.
+ * terminates: O(1)
+ * effects:    writes out[0..3].
+ */
+static void ios_audit_put_le32(uint8_t out[4], uint32_t v) {
+    size_t i;
+    for (i = 0U; i < 4U; i++) {
+        out[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+/*
+ * Computes deterministic FNV-1a-64 chain hash and CRC32C checksum for an
+ * audit entry without depending on struct padding or host endianness.
+ * requires:   e != NULL, out_chain_hash != NULL, out_crc32c != NULL.
+ * ensures:    writes FNV-1a chain digest and CRC32C digest for *e.
+ * terminates: O(1)
+ * effects:    writes *out_chain_hash and *out_crc32c.
+ */
+static void ios_audit_compute_digests(const kira_ios_audit_entry_t *e,
+                                      uint64_t *out_chain_hash,
+                                      uint32_t *out_crc32c) {
+    uint8_t buf[40];
+    uint64_t ch;
+    uint32_t crc;
+
+    ios_audit_put_le64(buf + 0,  e->prev_hash);
+    ios_audit_put_le64(buf + 8,  e->seq);
+    ios_audit_put_le32(buf + 16, e->op_code);
+    ios_audit_put_le32(buf + 20, (uint32_t)e->verdict);
+    ios_audit_put_le32(buf + 24, e->ent_mask);
+    ios_audit_put_le32(buf + 28, e->flags);
+
+    ch = ios_audit_fnv1a_update(KIRA_IOS_AUDIT_FNV_BASIS, buf, 32U);
+    ios_audit_put_le64(buf + 32, ch);
+    crc = ios_audit_crc32c_update(0U, buf, 40U);
+
+    *out_chain_hash = ch;
+    *out_crc32c     = crc;
+}
+
+/*
+ * Initializes a 2 MiB MADV_HUGEPAGE-backed hash-chained audit/proof ring buffer.
  * requires:   ring != NULL.
  * ensures:    On KIRA_IOS_SB_OK, ring->backing is valid (2 MiB-aligned via
- *             kira_huge_alloc_tier), ring->entries != NULL, and
- *             ring->capacity > 0. On error, *ring is zeroed and no mapping leaks.
+ *             kira_huge_alloc_tier), ring->entries != NULL,
+ *             ring->capacity > 0, and chain hashes seeded to FNV offset basis.
+ *             On error, *ring is zeroed and no mapping leaks.
  * terminates: O(1)
  * effects:    allocates hugepage-backed memory into *ring.
  */
@@ -4846,18 +4962,22 @@ static int ios_audit_ring_init(kira_ios_audit_ring_t *ring, size_t min_bytes) {
         return KIRA_IOS_SB_ERR_FULL;
     }
 
-    ring->entries   = (kira_ios_audit_entry_t *)ring->backing.ptr;
-    ring->capacity  = req_bytes / sizeof(kira_ios_audit_entry_t);
-    ring->write_idx = 0U;
-    ring->count     = 0U;
+    ring->entries           = (kira_ios_audit_entry_t *)ring->backing.ptr;
+    ring->capacity          = req_bytes / sizeof(kira_ios_audit_entry_t);
+    ring->write_idx         = 0U;
+    ring->count             = 0U;
+    ring->tail_hash         = KIRA_IOS_AUDIT_FNV_BASIS;
+    ring->wrapped_base_hash = KIRA_IOS_AUDIT_FNV_BASIS;
     return KIRA_IOS_SB_OK;
 }
 
 /*
- * Appends an audit/proof record into the ring buffer, overwriting oldest on wrap.
+ * Appends a CRC32C/FNV-1a hash-chained audit record into the ring buffer,
+ * advancing the chain anchor when overwriting the oldest entry on wrap.
  * requires:   ring != NULL, ring->entries != NULL, ring->capacity > 0.
- * ensures:    Writes entry at slot (prev write_idx % capacity); advances
- *             write_idx and saturates count at capacity.
+ * ensures:    Writes entry at slot (prev write_idx % capacity) with valid
+ *             prev_hash, chain_hash, and crc32c; advances write_idx and
+ *             tail_hash; saturates count at capacity.
  * terminates: O(1)
  * effects:    mutates *ring and one slot in ring->entries.
  */
@@ -4868,18 +4988,33 @@ static int ios_audit_ring_record(kira_ios_audit_ring_t *ring,
                                  uint32_t flags) {
     size_t slot;
     kira_ios_audit_entry_t *e;
+    uint64_t prev_h;
+    uint64_t chain_h = 0U;
+    uint32_t crc = 0U;
 
     if (!ring || !ring->entries || ring->capacity == 0U) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
     slot = ring->write_idx % ring->capacity;
     e = &ring->entries[slot];
+    if (ring->count == ring->capacity) {
+        ring->wrapped_base_hash = e->chain_hash;
+    }
+    prev_h = ring->tail_hash;
     ring->write_idx++;
-    e->seq      = (uint64_t)ring->write_idx;
-    e->op_code  = op_code;
-    e->verdict  = verdict;
-    e->ent_mask = ent_mask;
-    e->flags    = flags;
+
+    e->seq        = (uint64_t)ring->write_idx;
+    e->prev_hash  = prev_h;
+    e->op_code    = op_code;
+    e->verdict    = verdict;
+    e->ent_mask   = ent_mask;
+    e->flags      = flags;
+    e->reserved   = 0U;
+    ios_audit_compute_digests(e, &chain_h, &crc);
+    e->chain_hash = chain_h;
+    e->crc32c     = crc;
+
+    ring->tail_hash = chain_h;
     if (ring->count < ring->capacity) {
         ring->count++;
     }
@@ -4887,27 +5022,96 @@ static int ios_audit_ring_record(kira_ios_audit_ring_t *ring,
 }
 
 /*
- * Releases hugepage backing memory for an audit/proof ring buffer.
+ * Verifies the integrity of all retained entries in the hash-chained audit
+ * ring (FNV-1a chain links, CRC32C checksums, monotonic sequence numbers, and
+ * tail hash agreement).
+ * requires:   ring != NULL, ring->entries != NULL, ring->capacity > 0,
+ *             ring->count <= ring->capacity.
+ * ensures:    returns KIRA_IOS_SB_OK iff every retained entry matches its
+ *             hash chain link, CRC32C checksum, and sequence invariant.
+ * terminates: O(ring->count)
+ * effects:    none (read-only).
+ */
+static int ios_audit_ring_verify_chain(const kira_ios_audit_ring_t *ring) {
+    size_t start_idx;
+    size_t i;
+    uint64_t expected_prev;
+    uint64_t expected_seq;
+
+    if (!ring || !ring->entries || ring->capacity == 0U ||
+        ring->count > ring->capacity) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (ring->count == 0U) {
+        return (ring->tail_hash == KIRA_IOS_AUDIT_FNV_BASIS)
+                   ? KIRA_IOS_SB_OK
+                   : KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    start_idx = (ring->count == ring->capacity)
+                    ? (ring->write_idx % ring->capacity)
+                    : 0U;
+    expected_prev = (ring->count == ring->capacity)
+                        ? ring->wrapped_base_hash
+                        : KIRA_IOS_AUDIT_FNV_BASIS;
+    expected_seq = (uint64_t)ring->write_idx - (uint64_t)ring->count + 1U;
+
+    for (i = 0U; i < ring->count; i++) {
+        size_t idx = (start_idx + i) % ring->capacity;
+        const kira_ios_audit_entry_t *e = &ring->entries[idx];
+        uint64_t calc_chain = 0U;
+        uint32_t calc_crc = 0U;
+
+        if (e->seq != expected_seq || e->prev_hash != expected_prev ||
+            e->reserved != 0U) {
+            return KIRA_IOS_SB_ERR_DENIED;
+        }
+        ios_audit_compute_digests(e, &calc_chain, &calc_crc);
+        if (e->chain_hash != calc_chain || e->crc32c != calc_crc) {
+            return KIRA_IOS_SB_ERR_DENIED;
+        }
+        expected_prev = e->chain_hash;
+        expected_seq++;
+    }
+
+    return (expected_prev == ring->tail_hash)
+               ? KIRA_IOS_SB_OK
+               : KIRA_IOS_SB_ERR_DENIED;
+}
+
+/*
+ * Scrubs and releases hugepage backing memory for an audit/proof ring buffer.
  * requires:   none (NULL is a no-op).
  * ensures:    ring->backing.ptr == NULL, ring->entries == NULL, counts zeroed.
- * terminates: O(1)
- * effects:    frees ring->backing via kira_huge_free().
+ * terminates: O(mapped_len) for explicit_bzero + O(1) munmap/free.
+ * effects:    zeroes and frees ring->backing via kira_huge_free().
  */
 static void ios_audit_ring_destroy(kira_ios_audit_ring_t *ring) {
     if (!ring) {
         return;
     }
+    if (ring->backing.ptr != NULL && ring->capacity > 0U) {
+        size_t bytes = (ring->backing.mapped_len > 0U)
+                           ? ring->backing.mapped_len
+                           : (ring->capacity * sizeof(kira_ios_audit_entry_t));
+        if (kira_huge_truss_range_valid(ring->backing.ptr, bytes)) {
+            explicit_bzero(ring->backing.ptr, bytes);
+        }
+    }
     kira_huge_free(&ring->backing);
-    ring->entries   = NULL;
-    ring->capacity  = 0U;
-    ring->write_idx = 0U;
-    ring->count     = 0U;
+    ring->entries           = NULL;
+    ring->capacity          = 0U;
+    ring->write_idx         = 0U;
+    ring->count             = 0U;
+    ring->tail_hash         = 0U;
+    ring->wrapped_base_hash = 0U;
 }
 
 /*
  * Focused selftest verifying deny-overrides-allow entitlement/policy rules,
  * container-escape rejection ('..', '//', %00, %2e, control chars, backslash),
- * and 2 MiB hugepage audit/proof ring allocation/recording/cleanup.
+ * and 2 MiB hugepage CRC32C/FNV-1a hash-chained audit ring allocation,
+ * verification, tamper detection, and cleanup.
  * requires:   none.
  * ensures:    returns KIRA_IOS_SB_OK on pass, negative error on failure;
  *             no hugepage mapping leaks on any return path.
@@ -4921,6 +5125,10 @@ static int ios_selftest_deny_and_audit_ring(void) {
     kira_ios_sandbox_policy_t pol_deny;
     kira_ios_sandbox_policy_t pol_eff;
     uint32_t eff_mask = 0U;
+    int32_t saved_verdict;
+    uint64_t saved_hash;
+    uint32_t saved_crc;
+    uint64_t saved_seq;
     int rc;
 
     if (ios_audit_ring_init(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_IOS_SB_OK) {
@@ -4928,6 +5136,10 @@ static int ios_selftest_deny_and_audit_ring(void) {
     }
     if (!kira_huge_truss_buf_valid(&ring.backing, KIRA_HUGEPAGE_SIZE) ||
         ring.capacity < 1024U) {
+        ios_audit_ring_destroy(&ring);
+        return -91;
+    }
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_OK) {
         ios_audit_ring_destroy(&ring);
         return -91;
     }
@@ -5000,9 +5212,50 @@ static int ios_selftest_deny_and_audit_ring(void) {
     }
 
     (void)ios_audit_ring_record(&ring, 2U, KIRA_IOS_SB_ERR_DENIED, pol_eff.entitlement_flags, 1U);
-    if (ring.count != 2U || ring.entries[0].seq != 1U || ring.entries[1].verdict != KIRA_IOS_SB_ERR_DENIED) {
+    if (ring.count != 2U || ring.entries[0].seq != 1U ||
+        ring.entries[1].verdict != KIRA_IOS_SB_ERR_DENIED ||
+        ring.entries[1].prev_hash != ring.entries[0].chain_hash ||
+        ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_OK) {
         ios_audit_ring_destroy(&ring);
         return -97;
+    }
+
+    /* Tamper detection: verdict, chain_hash, crc32c, and seq mutations fail closed */
+    saved_verdict = ring.entries[0].verdict;
+    ring.entries[0].verdict = KIRA_IOS_SB_ERR_DENIED;
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -99;
+    }
+    ring.entries[0].verdict = saved_verdict;
+
+    saved_hash = ring.entries[0].chain_hash;
+    ring.entries[0].chain_hash ^= 1ULL;
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -100;
+    }
+    ring.entries[0].chain_hash = saved_hash;
+
+    saved_crc = ring.entries[1].crc32c;
+    ring.entries[1].crc32c ^= 1U;
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -101;
+    }
+    ring.entries[1].crc32c = saved_crc;
+
+    saved_seq = ring.entries[1].seq;
+    ring.entries[1].seq = 99ULL;
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_ERR_DENIED) {
+        ios_audit_ring_destroy(&ring);
+        return -102;
+    }
+    ring.entries[1].seq = saved_seq;
+
+    if (ios_audit_ring_verify_chain(&ring) != KIRA_IOS_SB_OK) {
+        ios_audit_ring_destroy(&ring);
+        return -103;
     }
 
     ios_audit_ring_destroy(&ring);

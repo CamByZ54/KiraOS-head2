@@ -357,6 +357,11 @@ static int parse_and_validate_mappings(const uint8_t *buf, size_t len,
             (m.max_prot & VM_PROT_WX) == VM_PROT_WX) {
             hdr->has_wx_violation = true;
         }
+        if ((flags & KIRA_DYLD_PARSE_STRICT_WX) != 0u &&
+            (m.init_prot & ~m.max_prot) != 0u) {
+            kira_huge_free(&iv_arena);
+            return KIRA_DYLD_ERR_WX_VIOLATION;
+        }
         ivs[i].start = m.address;
         ivs[i].end   = b1;
         local_maps[i] = m;
@@ -1041,7 +1046,8 @@ int kira_dyld_parse_slide_mappings(const uint8_t *buf, size_t len,
         }
         if ((flags & KIRA_DYLD_PARSE_STRICT_WX) != 0u &&
             ((m.init_prot & VM_PROT_WX) == VM_PROT_WX ||
-             (m.max_prot & VM_PROT_WX) == VM_PROT_WX)) {
+             (m.max_prot & VM_PROT_WX) == VM_PROT_WX ||
+             (m.init_prot & ~m.max_prot) != 0u)) {
             kira_huge_free(&iv_arena);
             kira_huge_free(&arena);
             return KIRA_DYLD_ERR_WX_VIOLATION;
@@ -1477,7 +1483,38 @@ typedef struct {
     uint64_t flags_mask;
     uint64_t digest_lo;
     uint64_t digest_hi;
+    uint32_t crc32c;
+    uint32_t reserved;
 } kira_truss_apple_proof_t;
+
+/*
+ * requires:   data != NULL when len > 0.
+ * ensures:    updates and returns running CRC32C (Castagnoli, reflected poly 0x82F63B78)
+ *             over data[0..len-1] with zero mutable static state and zero floating point.
+ * terminates: O(len).
+ * effects:    none (pure).
+ */
+static uint32_t kira_dyld_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
+    uint32_t c = crc;
+    for (size_t i = 0u; i < len; i++) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t b = 0u; b < 8u; b++) {
+            uint32_t mask = (uint32_t)-(int32_t)(c & 1u);
+            c = (c >> 1u) ^ (0x82F63B78u & mask);
+        }
+    }
+    return c;
+}
+
+/*
+ * requires:   data != NULL when len > 0.
+ * ensures:    returns finalized CRC32C (Castagnoli) checksum of data[0..len-1].
+ * terminates: O(len).
+ * effects:    none (pure).
+ */
+static uint32_t kira_dyld_crc32c(const uint8_t *data, size_t len) {
+    return ~kira_dyld_crc32c_update(0xFFFFFFFFu, data, len);
+}
 
 /*
  * requires:   data != NULL when len > 0.
@@ -1555,9 +1592,9 @@ static void heapsort_map_idx(uint32_t *idx, const kira_dyld_mapping_t *maps,
 
 /*
  * requires:   index != NULL, out_proof != NULL.
- * ensures:    emits a deterministic, replayable 128-bit digest proof record binding
- *             index header, counts, flags, and hugepage arena state.
- * terminates: O(1).
+ * ensures:    emits a deterministic, replayable 128-bit digest + CRC32C proof record binding
+ *             index header, counts, flags, validated mappings, and hugepage arena state.
+ * terminates: O(index->mapping_count).
  * effects:    writes *out_proof.
  */
 static int kira_dyld_cache_emit_proof(const kira_dyld_cache_index_t *index,
@@ -1574,7 +1611,36 @@ static int kira_dyld_cache_emit_proof(const kira_dyld_cache_index_t *index,
     h_lo = (h_lo ^ (uint64_t)index->subcaches.count) * 0x100000001B3ULL;
     h_lo = (h_lo ^ (uint64_t)index->slide_mapping_count) * 0x100000001B3ULL;
     h_lo = (h_lo ^ index->hdr.dyld_base_address) * 0x100000001B3ULL;
-    h_hi = (h_hi ^ h_lo) * 0xBF58476D1CE4E5B9ULL;
+
+    uint32_t crc = 0xFFFFFFFFu;
+    uint8_t meta[36];
+    memset(meta, 0, sizeof(meta));
+    meta[0] = (uint8_t)(index->hdr.arch & 0xFFu);
+    meta[1] = (uint8_t)((index->hdr.arch >> 8) & 0xFFu);
+    meta[2] = (uint8_t)((index->hdr.arch >> 16) & 0xFFu);
+    meta[3] = (uint8_t)((index->hdr.arch >> 24) & 0xFFu);
+    uint32_t counts[4];
+    counts[0] = index->mapping_count;
+    counts[1] = index->image_count;
+    counts[2] = index->subcaches.count;
+    counts[3] = index->slide_mapping_count;
+    memcpy(meta + 4u, counts, sizeof(counts));
+    memcpy(meta + 20u, &index->hdr.dyld_base_address, sizeof(uint64_t));
+    memcpy(meta + 28u, &flags_mask, sizeof(uint64_t));
+    crc = kira_dyld_crc32c_update(crc, meta, sizeof(meta));
+    if (index->mappings && index->mapping_count > 0u) {
+        uint64_t map_bytes = 0u;
+        if (!mul_overflow_u64((uint64_t)index->mapping_count,
+                              (uint64_t)sizeof(kira_dyld_mapping_t), &map_bytes) &&
+            map_bytes <= (uint64_t)SIZE_MAX) {
+            crc = kira_dyld_crc32c_update(crc, (const uint8_t *)index->mappings, (size_t)map_bytes);
+        } else {
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+    }
+    crc = ~crc;
+
+    h_hi = (h_hi ^ h_lo ^ (uint64_t)crc) * 0xBF58476D1CE4E5B9ULL;
     h_hi ^= (h_hi >> 27);
 
     out_proof->magic      = KIRA_TRUSS_APPLE_MAGIC;
@@ -1584,13 +1650,15 @@ static int kira_dyld_cache_emit_proof(const kira_dyld_cache_index_t *index,
     out_proof->flags_mask = flags_mask;
     out_proof->digest_lo  = h_lo;
     out_proof->digest_hi  = h_hi;
+    out_proof->crc32c     = crc;
+    out_proof->reserved   = 0u;
     return KIRA_DYLD_OK;
 }
 
 /*
  * requires:   index != NULL, proof != NULL.
- * ensures:    returns KIRA_DYLD_OK iff proof matches recomputed deterministic digest for index.
- * terminates: O(1).
+ * ensures:    returns KIRA_DYLD_OK iff proof matches recomputed deterministic digest and CRC32C.
+ * terminates: O(index->mapping_count).
  * effects:    none (pure).
  */
 static int kira_dyld_cache_verify_proof(const kira_dyld_cache_index_t *index,
@@ -1610,6 +1678,8 @@ static int kira_dyld_cache_verify_proof(const kira_dyld_cache_index_t *index,
     }
     uint64_t diff = (expected.digest_lo ^ proof->digest_lo) |
                     (expected.digest_hi ^ proof->digest_hi) |
+                    (uint64_t)(expected.crc32c ^ proof->crc32c) |
+                    (uint64_t)(expected.reserved ^ proof->reserved) |
                     (uint64_t)(expected.item_count ^ proof->item_count);
     return (diff == 0ULL) ? KIRA_DYLD_OK : KIRA_DYLD_ERR_BOUNDS;
 }
@@ -1719,6 +1789,17 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
         memset(ht_slots, 0xFF, (size_t)ht_slots_bytes);
 
         uint64_t img_off = (uint64_t)out_index->hdr.images_offset;
+        uint64_t img_table_bytes = 0u;
+        uint64_t map_off_u64 = (uint64_t)out_index->hdr.mapping_offset;
+        uint64_t map_table_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)out_index->image_count,
+                             (uint64_t)DYLD_IMAGE_ENTRY_SIZE, &img_table_bytes) ||
+            (out_index->mapping_count > 0u &&
+             mul_overflow_u64((uint64_t)out_index->mapping_count,
+                              (uint64_t)DYLD_MAPPING_ENTRY_SIZE, &map_table_bytes))) {
+            kira_dyld_free_index(out_index);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
         uint64_t buf_len = (uint64_t)len;
         uint32_t last_path_off = 0u;
         size_t last_path_len = 0u;
@@ -1759,6 +1840,20 @@ int kira_dyld_build_index(const uint8_t *buf, size_t len, uint32_t flags,
                 if (path_len == 0u || path_len > KIRA_DYLD_MAX_PATH_LEN) {
                     kira_dyld_free_index(out_index);
                     return KIRA_DYLD_ERR_BOUNDS;
+                }
+                /* Reject path ranges aliasing mapping or image entry tables (cycle guard). */
+                if (ranges_overlap_u64((uint64_t)path_off, (uint64_t)path_len + 1u, img_off, img_table_bytes) ||
+                    (map_table_bytes > 0u &&
+                     ranges_overlap_u64((uint64_t)path_off, (uint64_t)path_len + 1u, map_off_u64, map_table_bytes))) {
+                    kira_dyld_free_index(out_index);
+                    return KIRA_DYLD_ERR_OVERLAP;
+                }
+                for (size_t k = 0u; k < path_len; k++) {
+                    unsigned char c = (unsigned char)path_ptr[k];
+                    if (c < 0x20u || c == 0x7Fu) {
+                        kira_dyld_free_index(out_index);
+                        return KIRA_DYLD_ERR_BOUNDS;
+                    }
                 }
                 h = fnv1a_64(path_ptr, path_len);
                 last_path_off = path_off;
@@ -2214,6 +2309,149 @@ static int kira_dyld_validate_image_list_bounds(uint64_t img_table_off,
             return KIRA_DYLD_ERR_OVERLAP;
         }
     }
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, hdr != NULL.
+ * ensures:    validates every image entry path in [hdr->images_offset, hdr->images_offset +
+ *             hdr->images_count * 32) using a 2 MiB HugePage-tier open-addressed hash table
+ *             (no 4 MiB cap): rejects out-of-bounds/unterminated paths, ASCII control bytes,
+ *             paths aliasing the mapping or image entry tables (cycle guard), and duplicate
+ *             path offsets or duplicate path strings (KIRA_DYLD_ERR_OVERLAP).
+ * terminates: O(images_count * path_len) bounded by buf length and hash-table probe count.
+ * effects:    allocates and frees temporary 2 MiB tier arena(s) when images_count > 0.
+ */
+static int kira_dyld_validate_image_paths_strict(const uint8_t *buf, size_t len,
+                                                 const kira_dyld_header_t *hdr) {
+    if (!buf || !hdr) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    if (hdr->images_count == 0u) {
+        return KIRA_DYLD_OK;
+    }
+    if (len < KIRA_DYLD_MIN_HEADER_SIZE) {
+        return KIRA_DYLD_ERR_TRUNCATED;
+    }
+    if (hdr->arch == KIRA_DYLD_ARCH_UNKNOWN) {
+        return KIRA_DYLD_ERR_MAGIC;
+    }
+    int list_rc = kira_dyld_validate_image_list_bounds((uint64_t)hdr->images_offset,
+                                                       hdr->images_count,
+                                                       (uint64_t)hdr->mapping_offset,
+                                                       hdr->mapping_count,
+                                                       (uint64_t)len);
+    if (list_rc != KIRA_DYLD_OK) {
+        return list_rc;
+    }
+
+    uint32_t img_cnt = hdr->images_count;
+    uint32_t ht_cap = 16u;
+    uint64_t target_cap = (uint64_t)img_cnt * 2ULL;
+    while ((uint64_t)ht_cap < target_cap) {
+        if (ht_cap > (UINT32_MAX >> 1u)) {
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+        ht_cap <<= 1u;
+    }
+
+    uint64_t meta_bytes = 0u;
+    uint64_t slot_bytes = 0u;
+    uint64_t total_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)img_cnt, (uint64_t)sizeof(kira_dyld_image_entry_t), &meta_bytes) ||
+        mul_overflow_u64((uint64_t)ht_cap, (uint64_t)sizeof(uint32_t), &slot_bytes) ||
+        add_overflow_u64(meta_bytes, slot_bytes, &total_bytes) ||
+        total_bytes > (uint64_t)SIZE_MAX) {
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+
+    kira_huge_buf_t arena = {0};
+    if (kira_dyld_alloc_tier_arena((size_t)total_bytes, false, &arena) != KIRA_DYLD_OK) {
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+    kira_dyld_image_entry_t *entries = (kira_dyld_image_entry_t *)arena.ptr;
+    uint32_t *slots = (uint32_t *)((uint8_t *)arena.ptr + (size_t)meta_bytes);
+    memset(slots, 0xFF, (size_t)slot_bytes);
+
+    uint32_t mask = ht_cap - 1u;
+    uint64_t img_off = (uint64_t)hdr->images_offset;
+    uint64_t img_bytes = (uint64_t)img_cnt * (uint64_t)DYLD_IMAGE_ENTRY_SIZE;
+    uint64_t map_off = (uint64_t)hdr->mapping_offset;
+    uint64_t map_bytes = (uint64_t)hdr->mapping_count * (uint64_t)DYLD_MAPPING_ENTRY_SIZE;
+    uint64_t buf_len = (uint64_t)len;
+
+    for (uint32_t i = 0u; i < img_cnt; i++) {
+        const uint8_t *e = buf + (size_t)(img_off + (uint64_t)i * (uint64_t)DYLD_IMAGE_ENTRY_SIZE);
+        uint64_t vm_addr  = read_le64(e + 0u);
+        uint32_t path_off = read_le32(e + 24u);
+        if (path_off < KIRA_DYLD_MIN_HEADER_SIZE || (uint64_t)path_off >= buf_len) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (hdr->dyld_base_address != 0u && vm_addr < hdr->dyld_base_address) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        size_t max_rem = (size_t)(buf_len - (uint64_t)path_off);
+        if (max_rem > (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u) {
+            max_rem = (size_t)KIRA_DYLD_MAX_PATH_LEN + 1u;
+        }
+        const uint8_t *path_ptr = buf + (size_t)path_off;
+        const uint8_t *nul = (const uint8_t *)memchr(path_ptr, '\0', max_rem);
+        if (!nul) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        size_t path_len = (size_t)(nul - path_ptr);
+        if (path_len == 0u || path_len > KIRA_DYLD_MAX_PATH_LEN) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (ranges_overlap_u64((uint64_t)path_off, (uint64_t)path_len + 1u, img_off, img_bytes) ||
+            (map_bytes > 0u &&
+             ranges_overlap_u64((uint64_t)path_off, (uint64_t)path_len + 1u, map_off, map_bytes))) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_OVERLAP;
+        }
+        for (size_t k = 0u; k < path_len; k++) {
+            unsigned char c = (unsigned char)path_ptr[k];
+            if (c < 0x20u || c == 0x7Fu) {
+                kira_huge_free(&arena);
+                return KIRA_DYLD_ERR_BOUNDS;
+            }
+        }
+        entries[i].vm_addr     = vm_addr;
+        entries[i].mod_time    = 0u;
+        entries[i].inode       = 0u;
+        entries[i].path_offset = path_off;
+        entries[i].path_len    = (uint32_t)path_len;
+
+        uint64_t h = fnv1a_64(path_ptr, path_len);
+        uint32_t pos = (uint32_t)(h & mask);
+        bool inserted = false;
+        for (uint32_t probes = 0u; probes < ht_cap; probes++) {
+            uint32_t cur = slots[pos];
+            if (cur == KIRA_DYLD_IMG_HT_EMPTY) {
+                slots[pos] = i;
+                inserted = true;
+                break;
+            }
+            const kira_dyld_image_entry_t *prev = &entries[cur];
+            if (prev->path_offset == path_off ||
+                ((size_t)prev->path_len == path_len &&
+                 memcmp(buf + (size_t)prev->path_offset, path_ptr, path_len) == 0)) {
+                kira_huge_free(&arena);
+                return KIRA_DYLD_ERR_OVERLAP;
+            }
+            pos = (pos + 1u) & mask;
+        }
+        if (!inserted) {
+            kira_huge_free(&arena);
+            return KIRA_DYLD_ERR_LIMIT;
+        }
+    }
+
+    kira_huge_free(&arena);
     return KIRA_DYLD_OK;
 }
 
@@ -2864,5 +3102,104 @@ int kira_dyld_cache_selftest(void) {
     if (s_hot_rx <= s_cold_rw || s_cold_rw != 0u || s_max > 1000u) {
         return -48;
     }
+
+    /* CRC32C (Castagnoli) standard check vector: "123456789" -> 0xE3069283 */
+    static const uint8_t crc_vec[9] = { '1','2','3','4','5','6','7','8','9' };
+    if (kira_dyld_crc32c(crc_vec, sizeof(crc_vec)) != 0xE3069283u) {
+        return -49;
+    }
+
+    /* Strict W^X: init_prot granting bits absent from max_prot must fail closed */
+    uint8_t esc[256];
+    memset(esc, 0, sizeof(esc));
+    memcpy(esc, "dyld_v1  arm64e", 15u);
+    put_le32(esc + DYLD_OFF_MAP_OFFSET, 64u);
+    put_le32(esc + DYLD_OFF_MAP_COUNT, 1u);
+    put_le64(esc + DYLD_OFF_BASE_ADDR, 0x180000000ULL);
+    put_le64(esc + 64u + 0u, 0x180000000ULL);
+    put_le64(esc + 64u + 8u, 0x10000ULL);
+    put_le32(esc + 64u + 24u, 1u); /* max_prot = R */
+    put_le32(esc + 64u + 28u, 5u); /* init_prot = R|X (escalates max_prot) */
+    if (kira_dyld_parse_header_ex(esc, sizeof(esc), KIRA_DYLD_PARSE_STRICT_WX, &hdr, maps, 4u) != KIRA_DYLD_ERR_WX_VIOLATION) {
+        return -50;
+    }
+
+    /* Proof CRC32C tamper detection (both crc32c flip and mapping mutation) */
+    put_le32(esc + 64u + 24u, 5u);
+    put_le32(esc + 64u + 28u, 5u);
+    kira_dyld_cache_index_t esc_idx = {0};
+    if (kira_dyld_build_index(esc, sizeof(esc), KIRA_DYLD_PARSE_STRICT_WX, &esc_idx) != KIRA_DYLD_OK) {
+        return -51;
+    }
+    kira_truss_apple_proof_t esc_proof;
+    if (kira_dyld_cache_emit_proof(&esc_idx, (uint64_t)KIRA_DYLD_PARSE_STRICT_WX, &esc_proof) != KIRA_DYLD_OK ||
+        kira_dyld_cache_verify_proof(&esc_idx, &esc_proof) != KIRA_DYLD_OK) {
+        kira_dyld_free_index(&esc_idx);
+        return -52;
+    }
+    esc_proof.crc32c ^= 0x1u;
+    if (kira_dyld_cache_verify_proof(&esc_idx, &esc_proof) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_dyld_free_index(&esc_idx);
+        return -53;
+    }
+    esc_proof.crc32c ^= 0x1u;
+    esc_idx.mappings[0].init_prot ^= 0x2u;
+    if (kira_dyld_cache_verify_proof(&esc_idx, &esc_proof) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_dyld_free_index(&esc_idx);
+        return -54;
+    }
+    kira_dyld_free_index(&esc_idx);
+
+    /* Strict image path validation: distinct OK, dup offset, dup content, alias/cycle, control byte */
+    uint8_t ubuf[512];
+    memset(ubuf, 0, sizeof(ubuf));
+    memcpy(ubuf, "dyld_v1  arm64e", 15u);
+    put_le32(ubuf + DYLD_OFF_MAP_OFFSET, 64u);
+    put_le32(ubuf + DYLD_OFF_MAP_COUNT, 1u);
+    put_le32(ubuf + DYLD_OFF_IMG_OFFSET, 128u);
+    put_le32(ubuf + DYLD_OFF_IMG_COUNT, 2u);
+    put_le64(ubuf + DYLD_OFF_BASE_ADDR, 0x180000000ULL);
+    put_le64(ubuf + 64u + 0u, 0x180000000ULL);
+    put_le64(ubuf + 64u + 8u, 0x20000ULL);
+    put_le32(ubuf + 64u + 24u, 5u);
+    put_le32(ubuf + 64u + 28u, 5u);
+    const char *u0 = "/usr/lib/a.dylib";
+    const char *u1 = "/usr/lib/b.dylib";
+    memcpy(ubuf + 256u, u0, strlen(u0) + 1u);
+    memcpy(ubuf + 320u, u1, strlen(u1) + 1u);
+    put_le64(ubuf + 128u + 0u, 0x180001000ULL);
+    put_le32(ubuf + 128u + 24u, 256u);
+    put_le64(ubuf + 160u + 0u, 0x180002000ULL);
+    put_le32(ubuf + 160u + 24u, 320u);
+    kira_dyld_header_t uhdr;
+    if (kira_dyld_parse_header(ubuf, sizeof(ubuf), &uhdr, maps, 4u) != KIRA_DYLD_OK ||
+        kira_dyld_validate_image_paths_strict(ubuf, sizeof(ubuf), &uhdr) != KIRA_DYLD_OK) {
+        return -55;
+    }
+    /* Duplicate path string content at different offset */
+    memcpy(ubuf + 320u, u0, strlen(u0) + 1u);
+    if (kira_dyld_validate_image_paths_strict(ubuf, sizeof(ubuf), &uhdr) != KIRA_DYLD_ERR_OVERLAP) {
+        return -56;
+    }
+    /* Duplicate path offset */
+    put_le32(ubuf + 160u + 24u, 256u);
+    if (kira_dyld_validate_image_paths_strict(ubuf, sizeof(ubuf), &uhdr) != KIRA_DYLD_ERR_OVERLAP) {
+        return -57;
+    }
+    /* Path aliasing image entry table (cycle guard) */
+    memcpy(ubuf + 320u, u1, strlen(u1) + 1u);
+    ubuf[140u] = 'X';
+    put_le32(ubuf + 160u + 24u, 140u);
+    if (kira_dyld_validate_image_paths_strict(ubuf, sizeof(ubuf), &uhdr) != KIRA_DYLD_ERR_OVERLAP) {
+        return -58;
+    }
+    ubuf[140u] = 0u;
+    /* Control character in image path */
+    put_le32(ubuf + 160u + 24u, 320u);
+    ubuf[322u] = '\n';
+    if (kira_dyld_validate_image_paths_strict(ubuf, sizeof(ubuf), &uhdr) != KIRA_DYLD_ERR_BOUNDS) {
+        return -59;
+    }
+
     return 0;
 }

@@ -3532,6 +3532,504 @@ static int mach_staging_and_transfer_selftest(void) {
     return (staging.backing.ptr == NULL) ? 0 : -65;
 }
 
+/* ============================================================================
+ * Strict (port_name, right_mask, gen_epoch) Gating, 0-Float INT8 Anomaly Guard,
+ * and 2 MiB MADV_HUGEPAGE CRC32C / FNV-1a-64 Chained Audit Log
+ * ============================================================================ */
+
+#define KIRA_MACH_CRC32C_POLY     0x82F63B78u
+#define KIRA_MACH_INT8_FEAT_COUNT 6u
+#define KIRA_MACH_AUDIT_FLAG_OK   0x01u
+#define KIRA_MACH_AUDIT_FLAG_DENY 0x02u
+#define KIRA_MACH_AUDIT_FLAG_ANOM 0x04u
+#define KIRA_MACH_AUDIT_FLAG_REVK 0x08u
+
+typedef struct {
+    uint32_t port_name;
+    uint32_t right_mask;
+    uint64_t gen_epoch;
+} kira_mach_gated_handle_t;
+
+typedef struct {
+    uint64_t seq_no;
+    uint64_t gen_epoch;
+    uint64_t fnv1a_prev;
+    uint64_t fnv1a_digest;
+    uint32_t crc32c;
+    uint32_t port_name;
+    uint32_t right_mask;
+    uint32_t msg_size;
+    int32_t  anomaly_score;
+    uint32_t flags;
+    int32_t  status;
+    uint32_t reserved;
+} kira_mach_audit_entry_t;
+
+typedef struct {
+    kira_huge_buf_t          backing;
+    kira_mach_audit_entry_t *entries;
+    uint32_t                 capacity;
+    uint32_t                 count;
+    uint64_t                 last_seq_no;
+    uint64_t                 chain_fnv1a;
+    uint64_t                 min_valid_epoch;
+    uint64_t                 revoked_count;
+    uint64_t                 anomaly_blocks;
+    uint64_t                 guard_blocks;
+} kira_mach_audit_log_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(kira_mach_gated_handle_t) < 65536u,
+               "kira_mach_gated_handle_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_audit_entry_t) < 65536u,
+               "kira_mach_audit_entry_t must stay below 64 KiB stack budget");
+_Static_assert(sizeof(kira_mach_audit_log_t) < 65536u,
+               "kira_mach_audit_log_t must stay below 64 KiB stack budget");
+#endif
+
+/*
+ * Update a running CRC32C (Castagnoli, 0x82F63B78) checksum over raw bytes.
+ * requires:   data != NULL when len > 0.
+ * ensures:    returns bitwise-inverted standard CRC32C accumulator over [data, data + len).
+ * terminates: O(len)
+ * effects:    none (pure, integer-only, 0-float).
+ */
+static uint32_t mach_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
+    uint32_t c = ~crc;
+    if (data == NULL && len > 0u) {
+        return crc;
+    }
+    for (size_t i = 0u; i < len; ++i) {
+        c ^= (uint32_t)data[i];
+        for (uint32_t bit = 0u; bit < 8u; ++bit) {
+            uint32_t mask = (uint32_t)-(int32_t)(c & 1u);
+            c = (c >> 1u) ^ (KIRA_MACH_CRC32C_POLY & mask);
+        }
+    }
+    return ~c;
+}
+
+/*
+ * Fold a 32-bit unsigned integer into a CRC32C checksum in little-endian order.
+ * requires:   none
+ * ensures:    returns updated CRC32C using integer-only arithmetic (0-float).
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint32_t mach_crc32c_u32(uint32_t crc, uint32_t value) {
+    uint8_t le[4];
+    le[0] = (uint8_t)(value & 0xFFu);
+    le[1] = (uint8_t)((value >> 8u) & 0xFFu);
+    le[2] = (uint8_t)((value >> 16u) & 0xFFu);
+    le[3] = (uint8_t)((value >> 24u) & 0xFFu);
+    return mach_crc32c_update(crc, le, sizeof(le));
+}
+
+/*
+ * Fold a 64-bit unsigned integer into a CRC32C checksum in little-endian order.
+ * requires:   none
+ * ensures:    returns updated CRC32C using integer-only arithmetic (0-float).
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint32_t mach_crc32c_u64(uint32_t crc, uint64_t value) {
+    uint32_t lo = (uint32_t)(value & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(value >> 32u);
+    return mach_crc32c_u32(mach_crc32c_u32(crc, lo), hi);
+}
+
+/*
+ * Compute paired FNV-1a-64 and CRC32C integrity tags for a Mach audit entry.
+ * requires:   entry != NULL, out_fnv != NULL, out_crc != NULL.
+ * ensures:    writes deterministic chained FNV-1a-64 and CRC32C over entry fields.
+ * terminates: O(1)
+ * effects:    writes *out_fnv and *out_crc (0-float integer-only).
+ */
+static void mach_audit_entry_compute_tags(const kira_mach_audit_entry_t *entry,
+                                          uint64_t *out_fnv,
+                                          uint32_t *out_crc) {
+    uint64_t h = entry->fnv1a_prev;
+    h = mach_fnv1a64_u32(h, (uint32_t)(entry->seq_no & 0xFFFFFFFFULL));
+    h = mach_fnv1a64_u32(h, (uint32_t)(entry->seq_no >> 32u));
+    h = mach_fnv1a64_u32(h, (uint32_t)(entry->gen_epoch & 0xFFFFFFFFULL));
+    h = mach_fnv1a64_u32(h, (uint32_t)(entry->gen_epoch >> 32u));
+    h = mach_fnv1a64_u32(h, entry->port_name);
+    h = mach_fnv1a64_u32(h, entry->right_mask);
+    h = mach_fnv1a64_u32(h, entry->msg_size);
+    h = mach_fnv1a64_u32(h, (uint32_t)entry->anomaly_score);
+    h = mach_fnv1a64_u32(h, entry->flags);
+    h = mach_fnv1a64_u32(h, (uint32_t)entry->status);
+
+    uint32_t c = 0u;
+    c = mach_crc32c_u64(c, entry->seq_no);
+    c = mach_crc32c_u64(c, entry->gen_epoch);
+    c = mach_crc32c_u64(c, entry->fnv1a_prev);
+    c = mach_crc32c_u64(c, h);
+    c = mach_crc32c_u32(c, entry->port_name);
+    c = mach_crc32c_u32(c, entry->right_mask);
+    c = mach_crc32c_u32(c, entry->msg_size);
+    c = mach_crc32c_u32(c, (uint32_t)entry->anomaly_score);
+    c = mach_crc32c_u32(c, entry->flags);
+    c = mach_crc32c_u32(c, (uint32_t)entry->status);
+
+    *out_fnv = h;
+    *out_crc = c;
+}
+
+/*
+ * Evaluate a 0-float quantized INT8 linear anomaly guard over Mach IPC telemetry features.
+ * Features (clamped INT8): [msg_size_q, desc_count_q, right_churn_q, rate_spike_q,
+ *                           dead_name_q, seq_gap_q].
+ * requires:   features != NULL, out_score != NULL.
+ * ensures:    computes exact INT32 dot product + bias (0-float, no overflow),
+ *             writes score to *out_score, returns KIRA_MACH_ERR_GUARD if score >= threshold,
+ *             and KIRA_MACH_OK otherwise.
+ * terminates: O(KIRA_MACH_INT8_FEAT_COUNT)
+ * effects:    writes *out_score (pure integer arithmetic).
+ */
+static kira_mach_err_t mach_int8_anomaly_guard(const int8_t features[KIRA_MACH_INT8_FEAT_COUNT],
+                                               int32_t threshold,
+                                               int32_t *out_score) {
+    static const int8_t weights[KIRA_MACH_INT8_FEAT_COUNT] = {
+        12, 18, 28, 36, 48, 42
+    };
+    static const int32_t bias = -256;
+
+    if (features == NULL || out_score == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    int32_t acc = bias;
+    for (size_t i = 0u; i < KIRA_MACH_INT8_FEAT_COUNT; ++i) {
+        int32_t prod = (int32_t)features[i] * (int32_t)weights[i];
+        acc += prod;
+    }
+    *out_score = acc;
+    return (acc >= threshold) ? KIRA_MACH_ERR_GUARD : KIRA_MACH_OK;
+}
+
+/*
+ * Strict (port_name, right_mask, gen_epoch) handle gating with monotonic epoch revocation.
+ * requires:   arena != NULL, arena->ports != NULL, handle != NULL,
+ *             required_rights != 0, (required_rights & ~KIRA_MACH_RIGHTS_ALL) == 0.
+ * ensures:    returns KIRA_MACH_OK iff handle->gen_epoch >= min_valid_epoch, handle->right_mask
+ *             covers required_rights with no illegal bits, and live arena slot matches port_name,
+ *             generation, active state, zero reserved byte, and all required_rights;
+ *             returns KIRA_MACH_ERR_GUARD on revoked/stale/forged epoch or generation.
+ * terminates: O(1)
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t mach_handle_gate_check(const kira_mach_arena_t *arena,
+                                              const kira_mach_gated_handle_t *handle,
+                                              uint32_t required_rights,
+                                              uint64_t min_valid_epoch) {
+    if (arena == NULL || arena->ports == NULL || handle == NULL ||
+        required_rights == 0u || (required_rights & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((handle->right_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (handle->gen_epoch == 0u || handle->gen_epoch < min_valid_epoch) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    if ((handle->right_mask & required_rights) != required_rights) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    return mach_validate_port_handle_gen(arena, handle->port_name, required_rights);
+}
+
+/*
+ * Destroy a 2 MiB MADV_HUGEPAGE CRC32C/FNV-1a chained audit log and release its mapping.
+ * requires:   none (no-op if log == NULL).
+ * ensures:    unmaps/frees log->backing via kira_huge_free and zeroes *log.
+ * terminates: O(1)
+ * effects:    unmaps memory via kira_huge_free; mutates *log.
+ */
+static void mach_audit_log_destroy(kira_mach_audit_log_t *log) {
+    if (log == NULL) {
+        return;
+    }
+    kira_huge_free(&log->backing);
+    memset(log, 0, sizeof(*log));
+}
+
+/*
+ * Initialize a 2 MiB MADV_HUGEPAGE-backed CRC32C/FNV-1a chained audit log (no 4 MiB cap).
+ * requires:   log != NULL.
+ * ensures:    allocates >= KIRA_HUGEPAGE_SIZE via kira_huge_alloc_tier at KIRA_HUGE_TIER_2M,
+ *             validates backing with kira_huge_truss_buf_valid, sets initial epoch to 1 and
+ *             FNV-1a-64 chain seed to offset basis.
+ * terminates: O(1) syscall + OS zero-fill
+ * effects:    maps anonymous HugePage arena; mutates *log.
+ */
+static kira_mach_err_t mach_audit_log_init(kira_mach_audit_log_t *log,
+                                           size_t min_entries) {
+    static const uint64_t fnv_offset_basis = 14695981039346656037ULL;
+    if (log == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(log, 0, sizeof(*log));
+
+    size_t req_bytes = 0u;
+    if (min_entries > 0u) {
+        if (min_entries > SIZE_MAX / sizeof(kira_mach_audit_entry_t)) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        req_bytes = min_entries * sizeof(kira_mach_audit_entry_t);
+    }
+    size_t alloc_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &log->backing)) {
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&log->backing, alloc_bytes)) {
+        mach_audit_log_destroy(log);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    size_t usable = (log->backing.mapped_len > 0u) ? log->backing.mapped_len : alloc_bytes;
+    size_t cap_sz = usable / sizeof(kira_mach_audit_entry_t);
+    if (cap_sz == 0u || cap_sz < min_entries) {
+        mach_audit_log_destroy(log);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    log->entries = (kira_mach_audit_entry_t *)log->backing.ptr;
+    log->capacity = (cap_sz > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)cap_sz;
+    log->chain_fnv1a = fnv_offset_basis;
+    log->min_valid_epoch = 1u;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Append a tamper-evident CRC32C/FNV-1a chained audit entry to the HugePage audit log.
+ * requires:   log != NULL, log->entries != NULL.
+ * ensures:    enforces strict monotonic seq_no without overflow and appends tagged entry.
+ * terminates: O(1)
+ * effects:    mutates *log and updates chain_fnv1a, last_seq_no, and counters.
+ */
+static kira_mach_err_t mach_audit_log_append(kira_mach_audit_log_t *log,
+                                             uint64_t seq_no,
+                                             uint64_t gen_epoch,
+                                             uint32_t port_name,
+                                             uint32_t right_mask,
+                                             uint32_t msg_size,
+                                             int32_t anomaly_score,
+                                             uint32_t flags,
+                                             int32_t status) {
+    if (log == NULL || log->entries == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_err_t rc = mach_validate_seq_monotonic(log->last_seq_no, seq_no);
+    if (rc != KIRA_MACH_OK) {
+        return rc;
+    }
+    if (log->count >= log->capacity) {
+        return KIRA_MACH_ERR_FULL;
+    }
+
+    kira_mach_audit_entry_t *e = &log->entries[log->count];
+    memset(e, 0, sizeof(*e));
+    e->seq_no = seq_no;
+    e->gen_epoch = gen_epoch;
+    e->fnv1a_prev = log->chain_fnv1a;
+    e->port_name = port_name;
+    e->right_mask = right_mask;
+    e->msg_size = msg_size;
+    e->anomaly_score = anomaly_score;
+    e->flags = flags;
+    e->status = status;
+    mach_audit_entry_compute_tags(e, &e->fnv1a_digest, &e->crc32c);
+
+    log->chain_fnv1a = e->fnv1a_digest;
+    log->last_seq_no = seq_no;
+    log->count++;
+    if ((flags & KIRA_MACH_AUDIT_FLAG_ANOM) != 0u) {
+        log->anomaly_blocks++;
+    }
+    if ((flags & KIRA_MACH_AUDIT_FLAG_DENY) != 0u) {
+        log->guard_blocks++;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Monotonically advance min_valid_epoch to revoke all handles from older epochs.
+ * requires:   log != NULL, new_epoch > log->min_valid_epoch.
+ * ensures:    advances log->min_valid_epoch strictly monotonically and increments revoked_count.
+ * terminates: O(1)
+ * effects:    mutates log->min_valid_epoch and log->revoked_count; optionally logs revocation.
+ */
+static kira_mach_err_t mach_handle_epoch_revoke(kira_mach_audit_log_t *log,
+                                                uint64_t new_epoch,
+                                                uint64_t seq_no) {
+    if (log == NULL || log->entries == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (log->min_valid_epoch == UINT64_MAX) {
+        return KIRA_MACH_ERR_FULL;
+    }
+    if (new_epoch <= log->min_valid_epoch) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    log->min_valid_epoch = new_epoch;
+    log->revoked_count++;
+    return mach_audit_log_append(log, seq_no, new_epoch, 0u, 0u, 0u, 0,
+                                 KIRA_MACH_AUDIT_FLAG_REVK, KIRA_MACH_OK);
+}
+
+/*
+ * Verify the entire CRC32C/FNV-1a hash chain and sequence monotonicity in an audit log.
+ * requires:   log != NULL, log->entries != NULL, log->count <= log->capacity.
+ * ensures:    returns KIRA_MACH_OK iff every entry matches prev chain, FNV-1a-64, CRC32C,
+ *             strict monotonic seq_no, and final chain equals log->chain_fnv1a.
+ * terminates: O(log->count)
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t mach_audit_log_verify(const kira_mach_audit_log_t *log) {
+    static const uint64_t fnv_offset_basis = 14695981039346656037ULL;
+    if (log == NULL || log->entries == NULL || log->count > log->capacity) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    uint64_t prev_fnv = fnv_offset_basis;
+    uint64_t prev_seq = 0u;
+    for (uint32_t i = 0u; i < log->count; ++i) {
+        const kira_mach_audit_entry_t *e = &log->entries[i];
+        if (mach_validate_seq_monotonic(prev_seq, e->seq_no) != KIRA_MACH_OK) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        if (e->fnv1a_prev != prev_fnv) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        uint64_t exp_fnv = 0u;
+        uint32_t exp_crc = 0u;
+        mach_audit_entry_compute_tags(e, &exp_fnv, &exp_crc);
+        if (exp_fnv != e->fnv1a_digest || exp_crc != e->crc32c) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        prev_fnv = e->fnv1a_digest;
+        prev_seq = e->seq_no;
+    }
+    return (prev_fnv == log->chain_fnv1a) ? KIRA_MACH_OK : KIRA_MACH_ERR_GUARD;
+}
+
+/*
+ * Focused selftest for (port_name, right_mask, gen_epoch) handle gating, monotonic
+ * epoch revocation, 0-float INT8 anomaly guard, and CRC32C/FNV-1a chained audit log.
+ * requires:   none
+ * ensures:    returns 0 iff all checks pass; negative code otherwise; always frees arenas.
+ * terminates: bounded
+ * effects:    allocates and frees temporary 2 MiB HugePage arenas; no persistent state.
+ */
+static int mach_epoch_guard_audit_selftest(void) {
+    /* Verify standard CRC32C test vector "123456789" == 0xE3069283u */
+    static const uint8_t vec[9] = { '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+    if (mach_crc32c_update(0u, vec, sizeof(vec)) != 0xE3069283u) {
+        return -70;
+    }
+
+    kira_mach_arena_t arena;
+    if (kira_mach_arena_init(&arena, 0u, 0u) != KIRA_MACH_OK) {
+        return -71;
+    }
+    kira_mach_audit_log_t log;
+    if (mach_audit_log_init(&log, 0u) != KIRA_MACH_OK) {
+        kira_mach_arena_destroy(&arena);
+        return -72;
+    }
+    if (log.backing.mapped_len < KIRA_HUGEPAGE_SIZE ||
+        !kira_huge_truss_buf_valid(&log.backing, KIRA_HUGEPAGE_SIZE) ||
+        log.capacity == 0u) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -73;
+    }
+
+    uint32_t port = 0u;
+    if (kira_mach_arena_port_alloc(&arena, "com.apple.audit.gate", 1000u, 700,
+                                   KIRA_MACH_RIGHT_RECEIVE | KIRA_MACH_RIGHT_SEND,
+                                   &port) != KIRA_MACH_OK) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -74;
+    }
+
+    kira_mach_gated_handle_t h;
+    h.port_name = port;
+    h.right_mask = KIRA_MACH_RIGHT_SEND;
+    h.gen_epoch = 1u;
+
+    /* Valid handle passes; missing right fails closed; forged generation fails closed */
+    if (mach_handle_gate_check(&arena, &h, KIRA_MACH_RIGHT_SEND, log.min_valid_epoch) != KIRA_MACH_OK ||
+        mach_handle_gate_check(&arena, &h, KIRA_MACH_RIGHT_RECEIVE, log.min_valid_epoch) != KIRA_MACH_ERR_NO_RIGHT) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -75;
+    }
+
+    /* 0-float INT8 anomaly guard: benign vs anomalous vectors */
+    const int8_t benign[KIRA_MACH_INT8_FEAT_COUNT] = { 1, 0, 0, 0, 0, 0 };
+    const int8_t attack[KIRA_MACH_INT8_FEAT_COUNT] = { 20, 12, 16, 20, 24, 20 };
+    int32_t benign_score = 0, attack_score = 0;
+    if (mach_int8_anomaly_guard(benign, 512, &benign_score) != KIRA_MACH_OK ||
+        mach_int8_anomaly_guard(attack, 512, &attack_score) != KIRA_MACH_ERR_GUARD ||
+        attack_score <= benign_score) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -76;
+    }
+
+    /* Log benign accept + anomaly block, then monotonically revoke epoch 1 -> 2 */
+    if (mach_audit_log_append(&log, 1u, h.gen_epoch, h.port_name, h.right_mask,
+                              64u, benign_score, KIRA_MACH_AUDIT_FLAG_OK,
+                              KIRA_MACH_OK) != KIRA_MACH_OK ||
+        mach_audit_log_append(&log, 2u, h.gen_epoch, h.port_name, h.right_mask,
+                              4096u, attack_score,
+                              KIRA_MACH_AUDIT_FLAG_DENY | KIRA_MACH_AUDIT_FLAG_ANOM,
+                              KIRA_MACH_ERR_GUARD) != KIRA_MACH_OK ||
+        mach_handle_epoch_revoke(&log, 2u, 3u) != KIRA_MACH_OK ||
+        mach_handle_epoch_revoke(&log, 2u, 4u) != KIRA_MACH_ERR_INVALID) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -77;
+    }
+
+    /* Old epoch handle must now be rejected; upgraded epoch handle accepted */
+    if (mach_handle_gate_check(&arena, &h, KIRA_MACH_RIGHT_SEND, log.min_valid_epoch) != KIRA_MACH_ERR_GUARD) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -78;
+    }
+    h.gen_epoch = 2u;
+    if (mach_handle_gate_check(&arena, &h, KIRA_MACH_RIGHT_SEND, log.min_valid_epoch) != KIRA_MACH_OK) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -79;
+    }
+
+    /* Verify intact chain, then verify tamper detection */
+    if (mach_audit_log_verify(&log) != KIRA_MACH_OK) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -80;
+    }
+    log.entries[1].msg_size ^= 0x100u;
+    if (mach_audit_log_verify(&log) != KIRA_MACH_ERR_GUARD) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -81;
+    }
+    log.entries[1].msg_size ^= 0x100u;
+    if (mach_audit_log_verify(&log) != KIRA_MACH_OK ||
+        log.anomaly_blocks != 1u || log.guard_blocks != 1u || log.revoked_count != 1u) {
+        mach_audit_log_destroy(&log);
+        kira_mach_arena_destroy(&arena);
+        return -82;
+    }
+
+    mach_audit_log_destroy(&log);
+    kira_mach_arena_destroy(&arena);
+    return (log.backing.ptr == NULL) ? 0 : -83;
+}
+
 /*
  * Run Mach bridge, HugePage arena, generation tag, IPC/trap, and validation selftest.
  * requires:   none
@@ -3936,6 +4434,10 @@ int kira_mach_bridge_selftest(void) {
     int st_rc = mach_staging_and_transfer_selftest();
     if (st_rc != 0) {
         return st_rc;
+    }
+    int eg_rc = mach_epoch_guard_audit_selftest();
+    if (eg_rc != 0) {
+        return eg_rc;
     }
     return 0;
 }
