@@ -1101,7 +1101,7 @@ bool kira_vksync_sem_wait_all(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
                               size_t count) {
-    if (pool == NULL) {
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
         return false;
     }
     if (count == 0u) {
@@ -1129,7 +1129,8 @@ bool kira_vksync_sem_wait_any(const kira_vksync_sem_pool_t *pool,
                               const uint32_t *sem_ids,
                               const uint64_t *wait_values,
                               size_t count) {
-    if (pool == NULL || count == 0u || sem_ids == NULL || wait_values == NULL) {
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES ||
+        count == 0u || sem_ids == NULL || wait_values == NULL) {
         return false;
     }
     for (size_t i = 0; i < count; ++i) {
@@ -2681,7 +2682,9 @@ static kira_vksync_status_t emit_or_coalesce_barrier(
             if (hazard_priority(cand->hazard) > hazard_priority(b->hazard)) {
                 b->hazard = cand->hazard;
             }
-            sched->coalesced_count++;
+            if (sched->coalesced_count < UINT32_MAX) {
+                sched->coalesced_count++;
+            }
             return KIRA_VKSYNC_OK;
         }
     }
@@ -2738,6 +2741,9 @@ static inline uint32_t vksync_ctz64(uint64_t x) {
     if ((x & UINT64_C(0x0000000000000001)) == 0u) { n += 1u; }
     return n;
 }
+
+_Static_assert(KIRA_VKSYNC_MAX_PASSES <= 64u,
+               "kahn_topo_sort ready_mask requires KIRA_VKSYNC_MAX_PASSES <= 64");
 
 /*
  * Contract: kahn_topo_sort
@@ -3356,6 +3362,7 @@ kira_vksync_status_t kira_vksync_graph_compile(
             b->dst_pass < n &&
             !b->is_queue_transfer &&
             topo_rank[b->dst_pass] > topo_rank[b->src_pass] &&
+            out_schedule->split_barrier_count < KIRA_VKSYNC_MAX_BARRIERS &&
             (topo_rank[b->dst_pass] - topo_rank[b->src_pass]) > 1u) {
             b->is_split_barrier = true;
             b->split_event_id = out_schedule->split_barrier_count++;
@@ -3562,7 +3569,9 @@ static kira_vksync_status_t vksync_barrier_validate(
         }
     }
     if (b->is_split_barrier &&
-        (b->is_queue_transfer || b->src_pass == KIRA_VKSYNC_INVALID_ID)) {
+        (b->is_queue_transfer ||
+         b->src_pass == KIRA_VKSYNC_INVALID_ID ||
+         b->split_event_id >= KIRA_VKSYNC_MAX_BARRIERS)) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     return KIRA_VKSYNC_OK;

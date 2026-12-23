@@ -84,6 +84,17 @@ _Static_assert(sizeof(kira_sched_attr_t) == 56u,
 #endif
 _Static_assert(SCHED_EXT == 7, "SCHED_EXT must equal Linux policy 7");
 
+_Static_assert(sizeof(kira_gm_manager_t) < 65536u,
+               "kira_gm_manager_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_gm_plan_t) < 65536u,
+               "kira_gm_plan_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_gm_cpu_topo_t) < 65536u,
+               "kira_gm_cpu_topo_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_gm_apply_report_t) < 65536u,
+               "kira_gm_apply_report_t must stay below 64 KiB stack guard");
+_Static_assert(sizeof(kira_gm_target_report_t) < 65536u,
+               "kira_gm_target_report_t must stay below 64 KiB stack guard");
+
 /*
  * Contract: kira_gm_full_core_mask
  *   requires:   total_cores >= 0.
@@ -239,10 +250,12 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
                       app_name);
 
     mgr->active_count++;
-    mgr->total_registrations++;
+    if (mgr->total_registrations < UINT64_MAX) {
+        mgr->total_registrations++;
+    }
     mgr->active = (mgr->active_count > 0u) && !mgr->thermal_guard_tripped;
 
-    if (!was_active && mgr->active) {
+    if (!was_active && mgr->active && mgr->activation_count < UINT64_MAX) {
         mgr->activation_count++;
     }
 
@@ -269,7 +282,9 @@ int kira_gm_unregister_pid(kira_gm_manager_t *mgr, int32_t pid) {
             }
             if (mgr->active_count == 0u && mgr->active) {
                 mgr->active = false;
-                mgr->deactivation_count++;
+                if (mgr->deactivation_count < UINT64_MAX) {
+                    mgr->deactivation_count++;
+                }
                 (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
             }
             return KIRA_GM_OK;
@@ -357,7 +372,9 @@ int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
 
     if (mgr->active_count == 0u && mgr->active) {
         mgr->active = false;
-        mgr->deactivation_count++;
+        if (mgr->deactivation_count < UINT64_MAX) {
+            mgr->deactivation_count++;
+        }
         (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
     }
 
@@ -1597,11 +1614,15 @@ int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
     if (temp_mc >= KIRA_GAMEMODE_THERMAL_CUTOFF_MC) {
         if (!ctx->thermal_guard_tripped) {
             ctx->thermal_guard_tripped = true;
-            ctx->thermal_trip_count++;
+            if (ctx->thermal_trip_count < UINT64_MAX) {
+                ctx->thermal_trip_count++;
+            }
         }
         if (ctx->active) {
             ctx->active = false;
-            ctx->deactivation_count++;
+            if (ctx->deactivation_count < UINT64_MAX) {
+                ctx->deactivation_count++;
+            }
             (void)prctl(PR_SET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
         }
         if (ctx->has_plan) {
@@ -1630,7 +1651,9 @@ int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
     ctx->thermal_guard_tripped = false;
     if (ctx->active_count > 0u && !ctx->active) {
         ctx->active = true;
-        ctx->activation_count++;
+        if (ctx->activation_count < UINT64_MAX) {
+            ctx->activation_count++;
+        }
     }
     return KIRA_GM_OK;
 }
@@ -1847,6 +1870,10 @@ int kira_gm_apply_uclamp(pid_t pid, uint32_t uclamp_min, uint32_t uclamp_max) {
  *   terminates: O(1).
  *   effects:    none (pure).
  */
+_Static_assert(KIRA_GAMEMODE_THERMAL_CUTOFF_MC > 72000 &&
+               (int64_t)(KIRA_GAMEMODE_THERMAL_CUTOFF_MC - 72000) * 80 <= INT32_MAX,
+               "thermal headroom intermediate product must not overflow int32_t");
+
 int8_t kira_gm_thermal_headroom_i8(int32_t temp_mc,
                                    bool on_battery,
                                    uint32_t active_clients) {
@@ -1914,10 +1941,10 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     kira_gm_target_report_t *reps = out_reports;
     if (reps == NULL) {
         size_t bytes = pid_count * sizeof(kira_gm_target_report_t);
-        if (!kira_huge_alloc_tier(bytes,
-                                  kira_huge_select_tier(bytes),
-                                  true,
-                                  &arena) ||
+        kira_huge_tier_t tier = (pid_count >= 16u)
+            ? KIRA_HUGE_TIER_2M
+            : kira_huge_select_tier(bytes);
+        if (!kira_huge_alloc_tier(bytes, tier, true, &arena) ||
             !kira_huge_truss_buf_valid(&arena, bytes)) {
             kira_huge_free(&arena);
             return KIRA_GM_ERR_INVALID;
@@ -1959,6 +1986,9 @@ typedef struct kira_gm_slot {
     int8_t   lsm_score;
     uint8_t  missed_deadlines;
 } kira_gm_slot_t;
+
+_Static_assert(sizeof(kira_gm_slot_t) < 65536u,
+               "kira_gm_slot_t must stay below 64 KiB stack guard");
 
 /*
  * Contract: kira_gm_step_contract
@@ -2282,6 +2312,9 @@ typedef struct kira_gm_job_contract {
     kira_gm_slot_t     slot;
     int                apply_rc;
 } kira_gm_job_contract_t;
+
+_Static_assert(sizeof(kira_gm_job_contract_t) < 65536u,
+               "kira_gm_job_contract_t must stay below 64 KiB stack guard");
 
 /*
  * Contract: kira_gm_lowest_set_bit

@@ -1120,6 +1120,9 @@ static int kira_steam_resolve_launch_paths(const kira_steam_game_t *game,
                 : snprintf(sc->raw_target, sizeof(sc->raw_target), "%s/common/%s", sc->clean_steamapps, game->installdir);
     } else if (kira_steam_ends_with(sc->clean_compat, "/compatdata")) {
         size_t base_len = strlen(sc->clean_compat) - (sizeof("/compatdata") - 1U);
+        if (base_len > (size_t)INT_MAX) {
+            return KIRA_STEAM_ERR_BUFSIZE;
+        }
         n = snprintf(sc->raw_target, sizeof(sc->raw_target),
                      "%.*s/common/%s", (int)base_len, sc->clean_compat, game->installdir);
     } else {
@@ -3266,6 +3269,11 @@ int kira_steam_validate_env_block_l3(const char *block,
         proof ^= 0x00ULL;
         proof *= KIRA_STEAM_ENV_FNV1A_PRIME;
 
+        if (entry_count == UINT32_MAX) {
+            status = KIRA_STEAM_ENV_ERR_ALLOC;
+            reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
+            goto done;
+        }
         entry_count++;
         pos = end + 1U;
     }

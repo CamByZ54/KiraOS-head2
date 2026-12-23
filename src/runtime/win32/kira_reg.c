@@ -171,11 +171,112 @@ static int reg_hex_val(char c) {
     return -1;
 }
 
+/* Arena header placed immediately before user pointer inside hugepage-backed tables. */
+#define REG_ARENA_MAGIC     0x4B52474855474531ULL /* "KRGHUGE1" */
+#define REG_ARENA_HDR_BYTES 64U
+
+typedef struct {
+    uint64_t        magic;
+    size_t          user_size;
+    kira_huge_buf_t huge_buf;
+} reg_arena_hdr_t;
+
+_Static_assert(sizeof(reg_arena_hdr_t) <= REG_ARENA_HDR_BYTES,
+               "reg_arena_hdr_t must fit within 64-byte header");
+_Static_assert((REG_ARENA_HDR_BYTES % _Alignof(max_align_t)) == 0U,
+               "REG_ARENA_HDR_BYTES must satisfy max_align_t alignment");
+
+/*
+ * Contract: reg_arena_free
+ *   requires:   ptr is NULL or was returned by reg_arena_alloc/reg_arena_realloc.
+ *   ensures:    releases backing 2 MiB MADV_HUGEPAGE / mTHP / heap storage; double-free safe.
+ *   terminates: O(1).
+ *   effects:    clears header magic and frees arena memory.
+ */
+static void reg_arena_free(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    uint8_t *base = (uint8_t *)ptr - REG_ARENA_HDR_BYTES;
+    reg_arena_hdr_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.magic != REG_ARENA_MAGIC) {
+        return;
+    }
+    hdr.magic = 0U;
+    memcpy(base, &hdr, sizeof(hdr));
+    kira_huge_free(&hdr.huge_buf);
+}
+
+/*
+ * Contract: reg_arena_alloc
+ *   requires:   size > 0 && size <= SIZE_MAX - REG_ARENA_HDR_BYTES.
+ *   ensures:    returns aligned user pointer backed by 2 MiB MADV_HUGEPAGE arena when
+ *               total >= KIRA_HUGEPAGE_SIZE (NO 4 MiB cap), mTHP >= 64 KiB, or heap fallback.
+ *   terminates: O(1) syscall/allocator call.
+ *   effects:    allocates arena memory.
+ */
+static void *reg_arena_alloc(size_t size, bool zero_init) {
+    if (size == 0U || size > SIZE_MAX - REG_ARENA_HDR_BYTES) {
+        return NULL;
+    }
+    size_t total = REG_ARENA_HDR_BYTES + size;
+    kira_huge_tier_t min_tier = (total >= KIRA_HUGEPAGE_SIZE)
+                                    ? KIRA_HUGE_TIER_2M
+                                    : KIRA_HUGE_TIER_NONE;
+    kira_huge_buf_t hb;
+    if (!kira_huge_alloc_tier(total, min_tier, zero_init, &hb)) {
+        return NULL;
+    }
+    reg_arena_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = REG_ARENA_MAGIC;
+    hdr.user_size = size;
+    hdr.huge_buf = hb;
+    memcpy(hb.ptr, &hdr, sizeof(hdr));
+    return (uint8_t *)hb.ptr + REG_ARENA_HDR_BYTES;
+}
+
+/*
+ * Contract: reg_arena_realloc
+ *   requires:   ptr is NULL or returned by reg_arena_alloc/reg_arena_realloc.
+ *   ensures:    resizes arena buffer preserving min(old_size, new_size) bytes;
+ *               preserves *ptr unchanged on OOM; no 4 MiB cap.
+ *   terminates: O(old_size).
+ *   effects:    may allocate new arena and free old arena.
+ */
+static void *reg_arena_realloc(void *ptr, size_t new_size) {
+    if (!ptr) {
+        return reg_arena_alloc(new_size, false);
+    }
+    if (new_size == 0U) {
+        reg_arena_free(ptr);
+        return NULL;
+    }
+    const uint8_t *base = (const uint8_t *)ptr - REG_ARENA_HDR_BYTES;
+    reg_arena_hdr_t hdr;
+    memcpy(&hdr, base, sizeof(hdr));
+    if (hdr.magic != REG_ARENA_MAGIC) {
+        return NULL;
+    }
+    if (new_size <= hdr.user_size) {
+        return ptr;
+    }
+    void *next = reg_arena_alloc(new_size, false);
+    if (!next) {
+        return NULL;
+    }
+    memcpy(next, ptr, hdr.user_size);
+    reg_arena_free(ptr);
+    return next;
+}
+
 /* Dynamic byte buffer for building strings and serialized output */
 typedef struct {
-    char  *data;
-    size_t len;
-    size_t cap;
+    char            *data;
+    size_t           len;
+    size_t           cap;
+    kira_huge_buf_t  huge_buf;
 } reg_buf_t;
 
 /*
@@ -186,31 +287,62 @@ typedef struct {
  *   effects:    mutates *b.
  */
 static void reg_buf_init(reg_buf_t *b) {
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    memset(b, 0, sizeof(*b));
 }
 
 /*
  * Contract: reg_buf_free
  *   requires:   b != NULL.
- *   ensures:    frees b->data and resets *b to empty.
+ *   ensures:    frees b->huge_buf (HugePage or heap) and resets *b to empty.
  *   terminates: O(1).
- *   effects:    frees heap memory; mutates *b.
+ *   effects:    frees arena/heap memory; mutates *b.
  */
 static void reg_buf_free(reg_buf_t *b) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
+    kira_huge_free(&b->huge_buf);
+    memset(b, 0, sizeof(*b));
+}
+
+/*
+ * Contract: reg_buf_detach_free_safe
+ *   requires:   b != NULL.
+ *   ensures:    returns a NUL-terminated buffer safe to pass to free() containing
+ *               b->data[0..b->len], zero-copy when heap-backed or copied if mmap-backed;
+ *               always resets *b to empty.
+ *   terminates: O(1) when heap-backed; O(b->len) when mmap-backed.
+ *   effects:    transfers or copies ownership and mutates *b.
+ */
+static char *reg_buf_detach_free_safe(reg_buf_t *b) {
+    if (!b->data) {
+        memset(b, 0, sizeof(*b));
+        return NULL;
+    }
+    if (b->huge_buf.mapped_len == 0U) {
+        char *out = b->data;
+        memset(b, 0, sizeof(*b));
+        return out;
+    }
+    if (b->len == SIZE_MAX) {
+        reg_buf_free(b);
+        return NULL;
+    }
+    char *copy = (char *)malloc(b->len + 1U);
+    if (!copy) {
+        reg_buf_free(b);
+        return NULL;
+    }
+    memcpy(copy, b->data, b->len);
+    copy[b->len] = '\0';
+    reg_buf_free(b);
+    return copy;
 }
 
 /*
  * Contract: reg_buf_reserve
  *   requires:   b != NULL.
- *   ensures:    ensures capacity >= b->len + extra + 1 with overflow check.
- *   terminates: O(1) amortized (doubling).
- *   effects:    reallocs b->data; mutates *b.
+ *   ensures:    ensures capacity >= b->len + extra + 1 with overflow check using
+ *               2 MiB MADV_HUGEPAGE arenas for >= 2 MiB (NO 4 MiB cap).
+ *   terminates: O(b->len) on growth; O(1) when capacity suffices.
+ *   effects:    allocates new arena/heap buffer, copies live bytes, frees old buffer; mutates *b.
  */
 static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
     if (!b) {
@@ -239,10 +371,20 @@ static int reg_buf_reserve(reg_buf_t *b, size_t extra) {
     if (new_cap < needed || new_cap == 0U) {
         return KIRA_REG_ERR_OVERFLOW;
     }
-    char *next = (char *)realloc(b->data, new_cap);
-    if (!next) {
+    kira_huge_tier_t min_tier = (new_cap >= KIRA_HUGEPAGE_SIZE)
+                                    ? KIRA_HUGE_TIER_2M
+                                    : KIRA_HUGE_TIER_NONE;
+    kira_huge_buf_t next_hb;
+    if (!kira_huge_alloc_tier(new_cap, min_tier, false, &next_hb)) {
         return KIRA_REG_ERR_NOMEM;
     }
+    char *next = (char *)next_hb.ptr;
+    if (b->data != NULL && b->len > 0U) {
+        memcpy(next, b->data, b->len);
+    }
+    next[b->len] = '\0';
+    kira_huge_free(&b->huge_buf);
+    b->huge_buf = next_hb;
     b->data = next;
     b->cap = new_cap;
     return KIRA_REG_OK;
@@ -335,7 +477,7 @@ static void reg_section_free(kira_reg_section_t *sec) {
     for (size_t i = 0; i < sec->value_count; i++) {
         reg_value_free(&sec->values[i]);
     }
-    free(sec->values);
+    reg_arena_free(sec->values);
     sec->path = NULL;
     sec->values = NULL;
     sec->value_count = 0;
@@ -649,7 +791,7 @@ static kira_reg_section_t *reg_get_or_create_section_indexed(kira_reg_t *reg,
             return NULL;
         }
         size_t new_bytes = new_cap * sizeof(kira_reg_section_t);
-        kira_reg_section_t *next = (kira_reg_section_t *)realloc(
+        kira_reg_section_t *next = (kira_reg_section_t *)reg_arena_realloc(
             reg->sections, new_bytes);
         if (!next) {
             return NULL;
@@ -737,7 +879,7 @@ static kira_reg_value_t *reg_get_or_create_value(kira_reg_section_t *sec, const 
             return NULL;
         }
         size_t new_bytes = new_cap * sizeof(kira_reg_value_t);
-        kira_reg_value_t *next = (kira_reg_value_t *)realloc(
+        kira_reg_value_t *next = (kira_reg_value_t *)reg_arena_realloc(
             sec->values, new_bytes);
         if (!next) {
             return NULL;
@@ -815,7 +957,7 @@ void kira_reg_free(kira_reg_t *reg) {
     for (size_t i = 0; i < reg->section_count; i++) {
         reg_section_free(&reg->sections[i]);
     }
-    free(reg->sections);
+    reg_arena_free(reg->sections);
     memset(reg, 0, sizeof(*reg));
 }
 
@@ -879,7 +1021,11 @@ static int reg_parse_quoted_string(const char *s, size_t len, size_t *pos,
                     return KIRA_REG_ERR_NOMEM;
                 }
             } else {
-                *out_str = buf.data;
+                *out_str = reg_buf_detach_free_safe(&buf);
+                if (!*out_str) {
+                    reg_set_error(err, KIRA_REG_ERR_NOMEM, line, *pos + 1, "out of memory");
+                    return KIRA_REG_ERR_NOMEM;
+                }
             }
             return KIRA_REG_OK;
         }
@@ -2023,9 +2169,14 @@ int kira_reg_serialize(const kira_reg_t *reg, char **out_buf, size_t *out_len) {
         }
     }
 
-    *out_buf = b.data;
+    size_t out_n = b.len;
+    char *out_ptr = reg_buf_detach_free_safe(&b);
+    if (!out_ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    *out_buf = out_ptr;
     if (out_len) {
-        *out_len = b.len;
+        *out_len = out_n;
     }
     return KIRA_REG_OK;
 
@@ -2047,7 +2198,9 @@ static void reg_fsync_parent_dir(const char *path) {
         return;
     }
     const char *slash = strrchr(path, '/');
-    char *dir_alloc = NULL;
+    char dir_stack[512];
+    _Static_assert(sizeof(dir_stack) < 65536U, "dir_stack must stay < 64 KiB");
+    kira_huge_buf_t dir_hb = { NULL, 0U, false };
     const char *dir_path = ".";
 
     if (slash) {
@@ -2055,13 +2208,17 @@ static void reg_fsync_parent_dir(const char *path) {
             dir_path = "/";
         } else {
             size_t dir_len = (size_t)(slash - path);
-            dir_alloc = (char *)malloc(dir_len + 1);
-            if (!dir_alloc) {
-                return;
+            char *dst = dir_stack;
+            if (dir_len >= sizeof(dir_stack)) {
+                if (dir_len == SIZE_MAX ||
+                    !kira_huge_alloc(dir_len + 1U, false, &dir_hb)) {
+                    return;
+                }
+                dst = (char *)dir_hb.ptr;
             }
-            memcpy(dir_alloc, path, dir_len);
-            dir_alloc[dir_len] = '\0';
-            dir_path = dir_alloc;
+            memcpy(dst, path, dir_len);
+            dst[dir_len] = '\0';
+            dir_path = dst;
         }
     }
 
@@ -2078,7 +2235,7 @@ static void reg_fsync_parent_dir(const char *path) {
         close(dir_fd);
     }
 
-    free(dir_alloc);
+    kira_huge_free(&dir_hb);
 }
 
 /*
@@ -2117,10 +2274,16 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
         return KIRA_REG_ERR_OVERFLOW;
     }
     size_t tmp_cap = path_len + 64U;
-    char *tmp_path = (char *)malloc(tmp_cap);
-    if (!tmp_path) {
-        free(buf);
-        return KIRA_REG_ERR_NOMEM;
+    char tmp_stack[512];
+    _Static_assert(sizeof(tmp_stack) < 65536U, "tmp_stack must stay < 64 KiB");
+    kira_huge_buf_t tmp_hb = { NULL, 0U, false };
+    char *tmp_path = tmp_stack;
+    if (tmp_cap > sizeof(tmp_stack)) {
+        if (!kira_huge_alloc(tmp_cap, false, &tmp_hb)) {
+            free(buf);
+            return KIRA_REG_ERR_NOMEM;
+        }
+        tmp_path = (char *)tmp_hb.ptr;
     }
 
     int fd = -1;
@@ -2130,7 +2293,7 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
                             ((unsigned long)attempt * 2654435761UL);
         int n = snprintf(tmp_path, tmp_cap, "%s.tmp.%lu.%lu", path, pid, seq);
         if (n < 0 || (size_t)n >= tmp_cap) {
-            free(tmp_path);
+            kira_huge_free(&tmp_hb);
             free(buf);
             return KIRA_REG_ERR_IO;
         }
@@ -2142,13 +2305,13 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
             break;
         }
         if (errno != EEXIST) {
-            free(tmp_path);
+            kira_huge_free(&tmp_hb);
             free(buf);
             return KIRA_REG_ERR_IO;
         }
     }
     if (fd < 0) {
-        free(tmp_path);
+        kira_huge_free(&tmp_hb);
         free(buf);
         return KIRA_REG_ERR_IO;
     }
@@ -2187,7 +2350,7 @@ int kira_reg_write_file(const kira_reg_t *reg, const char *path) {
 
     reg_fsync_parent_dir(path);
 
-    free(tmp_path);
+    kira_huge_free(&tmp_hb);
     free(buf);
     return KIRA_REG_OK;
 
@@ -2197,7 +2360,7 @@ fail_fd:
     }
 fail_tmp:
     unlink(tmp_path);
-    free(tmp_path);
+    kira_huge_free(&tmp_hb);
     free(buf);
     return KIRA_REG_ERR_IO;
 }

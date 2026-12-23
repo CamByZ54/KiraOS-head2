@@ -221,25 +221,28 @@ static kira_spv_status_t kira_spv_cfg_check_entry_points(const kira_spv_cfg_stat
  *   requires:   cfg != NULL.
  *   ensures:    records width_bits (32u or 64u, else 0u) for type_id in the
  *               bounded OpTypeInt table; updates in place if already present
- *               and silently ignores inserts once KIRA_SPV_MAX_INT_TYPES is full.
+ *               and fails closed with KIRA_SPV_ERR_OVERFLOW once
+ *               KIRA_SPV_MAX_INT_TYPES is full.
  *   terminates: bounded linear scan over cfg->int_type_count entries.
  *   effects:    mutates cfg->int_type_ids, cfg->int_type_widths, cfg->int_type_count.
  */
-static inline void kira_spv_cfg_record_int_type(kira_spv_cfg_state_t *cfg,
-                                                uint32_t type_id,
-                                                uint32_t width_bits) {
+static inline kira_spv_status_t kira_spv_cfg_record_int_type(kira_spv_cfg_state_t *cfg,
+                                                             uint32_t type_id,
+                                                             uint32_t width_bits) {
     uint8_t w = (width_bits == 32u || width_bits == 64u) ? (uint8_t)width_bits : 0u;
     for (uint32_t i = 0u; i < cfg->int_type_count; ++i) {
         if (cfg->int_type_ids[i] == type_id) {
             cfg->int_type_widths[i] = w;
-            return;
+            return KIRA_SPV_OK;
         }
     }
-    if (cfg->int_type_count < KIRA_SPV_MAX_INT_TYPES) {
-        cfg->int_type_ids[cfg->int_type_count]    = type_id;
-        cfg->int_type_widths[cfg->int_type_count] = w;
-        cfg->int_type_count++;
+    if (cfg->int_type_count >= KIRA_SPV_MAX_INT_TYPES) {
+        return KIRA_SPV_ERR_OVERFLOW;
     }
+    cfg->int_type_ids[cfg->int_type_count]    = type_id;
+    cfg->int_type_widths[cfg->int_type_count] = w;
+    cfg->int_type_count++;
+    return KIRA_SPV_OK;
 }
 
 /*
@@ -262,29 +265,32 @@ static inline uint8_t kira_spv_cfg_lookup_int_width(const kira_spv_cfg_state_t *
 /*
  * Contract: kira_spv_cfg_record_selector_width
  *   requires:   cfg != NULL.
- *   ensures:    records selector_width (32u or 64u, else 0u) for value_id in the
+ *   ensures:    records selector_width (32u or 64u) for value_id in the
  *               bounded value table; updates in place if already present and
- *               ignores new entries once KIRA_SPV_MAX_SEL_VALUES is full.
+ *               fails closed with KIRA_SPV_ERR_OVERFLOW once
+ *               KIRA_SPV_MAX_SEL_VALUES is full.
  *   terminates: bounded linear scan over cfg->sel_value_count entries.
  *   effects:    mutates cfg->sel_value_ids, cfg->sel_value_widths, cfg->sel_value_count.
  */
-static inline void kira_spv_cfg_record_selector_width(kira_spv_cfg_state_t *cfg,
-                                                      uint32_t value_id,
-                                                      uint8_t width_bits) {
+static inline kira_spv_status_t kira_spv_cfg_record_selector_width(kira_spv_cfg_state_t *cfg,
+                                                                   uint32_t value_id,
+                                                                   uint8_t width_bits) {
     if (width_bits != 32u && width_bits != 64u) {
-        return;
+        return KIRA_SPV_OK;
     }
     for (uint32_t i = 0u; i < cfg->sel_value_count; ++i) {
         if (cfg->sel_value_ids[i] == value_id) {
             cfg->sel_value_widths[i] = width_bits;
-            return;
+            return KIRA_SPV_OK;
         }
     }
-    if (cfg->sel_value_count < KIRA_SPV_MAX_SEL_VALUES) {
-        cfg->sel_value_ids[cfg->sel_value_count]    = value_id;
-        cfg->sel_value_widths[cfg->sel_value_count] = width_bits;
-        cfg->sel_value_count++;
+    if (cfg->sel_value_count >= KIRA_SPV_MAX_SEL_VALUES) {
+        return KIRA_SPV_ERR_OVERFLOW;
     }
+    cfg->sel_value_ids[cfg->sel_value_count]    = value_id;
+    cfg->sel_value_widths[cfg->sel_value_count] = width_bits;
+    cfg->sel_value_count++;
+    return KIRA_SPV_OK;
 }
 
 /*
@@ -922,7 +928,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (sign > 1u) {
                 return KIRA_SPV_ERR_MALFORMED_INST;
             }
-            kira_spv_cfg_record_int_type(cfg, res_id, width);
+            kira_spv_status_t ist = kira_spv_cfg_record_int_type(cfg, res_id, width);
+            if (ist != KIRA_SPV_OK) {
+                return ist;
+            }
             visit.arg0 = res_id;
             visit.arg1 = width;
             visit.arg2 = sign;
@@ -946,7 +955,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             uint8_t width = kira_spv_cfg_lookup_int_width(cfg, type_id);
             if (width != 0u) {
-                kira_spv_cfg_record_selector_width(cfg, result_id, width);
+                kira_spv_status_t sst = kira_spv_cfg_record_selector_width(cfg, result_id, width);
+                if (sst != KIRA_SPV_OK) {
+                    return sst;
+                }
             }
             visit.arg0 = type_id;
             visit.arg1 = result_id;
@@ -993,7 +1005,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             uint8_t width = kira_spv_cfg_lookup_int_width(cfg, type_id);
             if (width != 0u) {
-                kira_spv_cfg_record_selector_width(cfg, result_id, width);
+                kira_spv_status_t sst = kira_spv_cfg_record_selector_width(cfg, result_id, width);
+                if (sst != KIRA_SPV_OK) {
+                    return sst;
+                }
             }
             kira_spv_sat_inc_u32(&out->spec_constant_count);
             visit.arg0 = type_id;
@@ -1135,7 +1150,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             uint8_t width = kira_spv_cfg_lookup_int_width(cfg, res_type);
             if (width != 0u) {
-                kira_spv_cfg_record_selector_width(cfg, res_id, width);
+                kira_spv_status_t sst = kira_spv_cfg_record_selector_width(cfg, res_id, width);
+                if (sst != KIRA_SPV_OK) {
+                    return sst;
+                }
             }
             visit.arg0 = res_type;
             visit.arg1 = res_id;
@@ -1161,7 +1179,10 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             uint8_t width = kira_spv_cfg_lookup_int_width(cfg, res_type);
             if (width != 0u) {
-                kira_spv_cfg_record_selector_width(cfg, res_id, width);
+                kira_spv_status_t sst = kira_spv_cfg_record_selector_width(cfg, res_id, width);
+                if (sst != KIRA_SPV_OK) {
+                    return sst;
+                }
             }
             visit.arg0 = res_type;
             visit.arg1 = res_id;
@@ -2874,21 +2895,24 @@ int kira_shader_spirv_layer3_selftest(void) {
         return -1;
     }
 
-    kira_spv_module_t *mod = (kira_spv_module_t *)calloc(1u, sizeof(*mod));
-    if (mod == NULL) {
+    kira_huge_buf_t mod_buf = { 0 };
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &mod_buf) ||
+        !kira_huge_truss_buf_valid(&mod_buf, sizeof(kira_spv_module_t))) {
+        kira_huge_free(&mod_buf);
         return -1;
     }
+    kira_spv_module_t *mod = (kira_spv_module_t *)mod_buf.ptr;
 
     /* 1. Verify full uint32_t ID bound */
     uint32_t big_bound[5] = {
         KIRA_SPV_MAGIC, 0x00010600u, 0u, 0x80000001u, 0u
     };
     if (kira_spv_parse_words(big_bound, 5u, mod) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -2;
     }
     if (mod->header.bound != 0x80000001u) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -3;
     }
 
@@ -2930,7 +2954,7 @@ int kira_shader_spirv_layer3_selftest(void) {
 
     kira_spv_test_visitor_ctx_t vctx = { 0u, 0u, 0u };
     if (kira_spv_parse_words_ex(ext_mod, n, spv_test_visitor_cb, &vctx, mod) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -4;
     }
     if (!mod->has_memory_model ||
@@ -2940,7 +2964,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         mod->spec_constant_count != 1u ||
         mod->execution_mode_id_count != 1u ||
         vctx.visited_extensions != 1u) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -5;
     }
 
@@ -2950,7 +2974,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), 99u, 0u
     };
     if (kira_spv_parse_words(bad_mm, 8u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -6;
     }
 
@@ -2961,7 +2985,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450
     };
     if (kira_spv_parse_words(dup_mm, 11u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -15;
     }
     uint32_t bad_em[9] = {
@@ -2969,7 +2993,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(4u, KIRA_SPV_OP_ENTRY_POINT), 99999u, 1u, 0x00000061u
     };
     if (kira_spv_parse_words(bad_em, 9u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -16;
     }
     uint32_t bad_pad[8] = {
@@ -2977,43 +3001,46 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(3u, KIRA_SPV_OP_STRING), 1u, 0x11000061u /* "a\0\0\x11" */
     };
     if (kira_spv_parse_words(bad_pad, 8u, mod) != KIRA_SPV_ERR_MALFORMED_STRING) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -17;
     }
 
     /* 3. Verify >256 decorations do NOT overflow and stream via kira_spv_parse_fd() */
     const size_t wbuf_words = 4096u; /* 16 KiB: sufficient for 300 decorations (4820 B) */
-    uint32_t *wbuf = (uint32_t *)malloc(wbuf_words * sizeof(uint32_t));
-    if (wbuf == NULL) {
-        free(mod);
+    kira_huge_buf_t wbuf_arena = { 0 };
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, false, &wbuf_arena) ||
+        !kira_huge_truss_buf_valid(&wbuf_arena, wbuf_words * sizeof(uint32_t))) {
+        kira_huge_free(&wbuf_arena);
+        kira_huge_free(&mod_buf);
         return -7;
     }
+    uint32_t *wbuf = (uint32_t *)wbuf_arena.ptr;
     kira_spv_builder_t b;
     if (kira_spv_builder_init(&b, wbuf, wbuf_words, 1u, 5u, 0u) != KIRA_SPV_OK) {
-        free(wbuf);
-        free(mod);
+        kira_huge_free(&wbuf_arena);
+        kira_huge_free(&mod_buf);
         return -8;
     }
     uint32_t target_id = kira_spv_builder_alloc_id(&b);
     for (uint32_t i = 0u; i < 300u; ++i) {
         if (kira_spv_builder_emit_decorate(
                 &b, target_id, KIRA_SPV_DEC_LOCATION, true, i) != KIRA_SPV_OK) {
-            free(wbuf);
-            free(mod);
+            kira_huge_free(&wbuf_arena);
+            kira_huge_free(&mod_buf);
             return -9;
         }
     }
     size_t wc_total = 0u;
     if (kira_spv_builder_finalize(&b, &wc_total) != KIRA_SPV_OK) {
-        free(wbuf);
-        free(mod);
+        kira_huge_free(&wbuf_arena);
+        kira_huge_free(&mod_buf);
         return -10;
     }
 
     int pfd[2];
     if (pipe(pfd) != 0) {
-        free(wbuf);
-        free(mod);
+        kira_huge_free(&wbuf_arena);
+        kira_huge_free(&mod_buf);
         return -11;
     }
     const uint8_t *pbytes = (const uint8_t *)wbuf;
@@ -3027,15 +3054,15 @@ int kira_shader_spirv_layer3_selftest(void) {
             }
             close(pfd[0]);
             close(pfd[1]);
-            free(wbuf);
-            free(mod);
+            kira_huge_free(&wbuf_arena);
+            kira_huge_free(&mod_buf);
             return -12;
         }
         poff += (size_t)wr;
         pleft -= (size_t)wr;
     }
     close(pfd[1]);
-    free(wbuf);
+    kira_huge_free(&wbuf_arena);
 
     memset(&vctx, 0, sizeof(vctx));
     kira_spv_status_t fdst = kira_spv_parse_fd(pfd[0], spv_test_visitor_cb, &vctx, mod);
@@ -3047,7 +3074,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         mod->overflow_decoration_count != (300u - KIRA_SPV_MAX_DECORATIONS) ||
         mod->location_decoration_count != 300u ||
         vctx.visited_decorates != 300u) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -13;
     }
 
@@ -3060,7 +3087,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_id_valid(KIRA_SPV_MAX_BOUND, KIRA_SPV_MAX_BOUND) ||
         kira_spv_module_anomaly_i8(NULL) != 127 ||
         kira_spv_module_anomaly_i8(mod) >= 64) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -14;
     }
 
@@ -3068,7 +3095,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     uint8_t unaligned_buf[24] = { 0 };
     const uint32_t *unaligned_ptr = (const uint32_t *)(unaligned_buf + 1u);
     if (kira_spv_parse_words(unaligned_ptr, 5u, mod) != KIRA_SPV_ERR_UNALIGNED) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -18;
     }
 
@@ -3086,7 +3113,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(good_cfg, 29u, mod) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -19;
     }
 
@@ -3098,7 +3125,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_parse_bytes((const uint8_t *)good_cfg, sizeof(good_cfg), mod) != KIRA_SPV_OK ||
         kira_spv_compute_proof(mod, &proof_b) != KIRA_SPV_OK ||
         memcmp(proof_a.digest, proof_b.digest, sizeof(proof_a.digest)) != 0) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -23;
     }
 
@@ -3107,7 +3134,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 2u, 3u, 0u, 4u
     };
     if (kira_spv_parse_words(unclosed_fn, 10u, mod) != KIRA_SPV_ERR_TRUNCATED) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -20;
     }
 
@@ -3116,7 +3143,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u
     };
     if (kira_spv_parse_words(label_outside_fn, 7u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -21;
     }
 
@@ -3127,7 +3154,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(2u, KIRA_SPV_OP_BRANCH), 99u
     };
     if (kira_spv_parse_words(bad_branch_id, 14u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -22;
     }
 
@@ -3136,7 +3163,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_cursor_step_valid(10u, 10u, 1u) ||
         kira_spv_cursor_step_valid(5u, 10u, 0u) ||
         kira_spv_cursor_step_valid(5u, 10u, 6u)) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -24;
     }
 
@@ -3147,7 +3174,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_ranges_non_overlapping(overlap_ranges, 2u) ||
         kira_spv_ranges_non_overlapping(inverted_ranges, 1u) ||
         kira_spv_ranges_non_overlapping(NULL, 1u)) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -25;
     }
 
@@ -3156,7 +3183,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         next_cost != 15u ||
         kira_spv_inst_cost_guard(18u, 4u, 20u, &next_cost) ||
         kira_spv_inst_cost_guard(UINT64_MAX, 1u, UINT64_MAX, &next_cost)) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -26;
     }
 
@@ -3164,19 +3191,19 @@ int kira_shader_spirv_layer3_selftest(void) {
     uint32_t sat_cnt = UINT32_MAX - 1u;
     kira_spv_sat_inc_u32(&sat_cnt);
     if (sat_cnt != UINT32_MAX) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -27;
     }
     kira_spv_sat_inc_u32(&sat_cnt);
     if (sat_cnt != UINT32_MAX) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -28;
     }
 
     uint32_t short_hdr[4] = { KIRA_SPV_MAGIC, 0x00010500u, 0u, 4u };
     if (kira_spv_parse_bytes((const uint8_t *)short_hdr, 19u, mod) != KIRA_SPV_ERR_TOO_SMALL ||
         kira_spv_parse_words(short_hdr, 4u, mod) != KIRA_SPV_ERR_TOO_SMALL) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -29;
     }
 
@@ -3186,7 +3213,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     };
     if (kira_spv_parse_words(trunc_inst, 6u, mod) != KIRA_SPV_ERR_TRUNCATED ||
         kira_spv_parse_bytes((const uint8_t *)trunc_inst, 21u, mod) != KIRA_SPV_ERR_UNALIGNED) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -30;
     }
 
@@ -3195,7 +3222,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(0u, KIRA_SPV_OP_NOP)
     };
     if (kira_spv_parse_words(zero_wc, 6u, mod) != KIRA_SPV_ERR_BAD_WORD_COUNT) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -31;
     }
 
@@ -3209,7 +3236,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     };
     if (kira_spv_parse_words(zero_wc_op, 6u, mod) != KIRA_SPV_ERR_BAD_WORD_COUNT ||
         kira_spv_parse_bytes((const uint8_t *)zero_wc_op, sizeof(zero_wc_op), mod) != KIRA_SPV_ERR_BAD_WORD_COUNT) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -32;
     }
 
@@ -3219,7 +3246,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     };
     if (kira_spv_parse_words(max_wc_trunc, 6u, mod) != KIRA_SPV_ERR_TRUNCATED ||
         kira_spv_parse_bytes((const uint8_t *)max_wc_trunc, sizeof(max_wc_trunc), mod) != KIRA_SPV_ERR_TRUNCATED) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -33;
     }
 
@@ -3228,7 +3255,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     };
     if (kira_spv_parse_words(bad_magic, 5u, mod) != KIRA_SPV_ERR_BAD_MAGIC ||
         kira_spv_parse_bytes((const uint8_t *)bad_magic, sizeof(bad_magic), mod) != KIRA_SPV_ERR_BAD_MAGIC) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -34;
     }
 
@@ -3238,7 +3265,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     if (kira_spv_parse_words(zero_bound, 5u, mod) != KIRA_SPV_ERR_BAD_ID ||
         kira_spv_parse_bytes((const uint8_t *)zero_bound, sizeof(zero_bound), mod) != KIRA_SPV_ERR_BAD_ID ||
         kira_spv_compute_proof(mod, &proof_a) != KIRA_SPV_ERR_INVALID_ARG) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -35;
     }
 
@@ -3250,7 +3277,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     };
     if (kira_spv_parse_words(bad_schema, 5u, mod) != KIRA_SPV_ERR_BAD_SCHEMA ||
         kira_spv_parse_words(bad_version, 5u, mod) != KIRA_SPV_ERR_BAD_VERSION) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -36;
     }
 
@@ -3259,17 +3286,17 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(4u, KIRA_SPV_OP_DECORATE), 4u, KIRA_SPV_DEC_LOCATION, 0u
     };
     if (kira_spv_parse_words(id_eq_bound, 9u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -37;
     }
 
     if (kira_spv_parse_words(big_bound, 5u, mod) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -38;
     }
     mod->header.version_major = 0u;
     if (kira_spv_compute_proof(mod, &proof_a) != KIRA_SPV_ERR_INVALID_ARG) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -38;
     }
 
@@ -3300,19 +3327,19 @@ int kira_shader_spirv_layer3_selftest(void) {
     memset(mod, 0, sizeof(*mod));
     if (kira_spv_parse_stream_impl(&ra, 14u, false, NULL, NULL, raw_a, mod) != KIRA_SPV_OK ||
         kira_spv_compute_proof_with_raw(mod, raw_a, &proof_a) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -39;
     }
     memset(mod, 0, sizeof(*mod));
     if (kira_spv_parse_stream_impl(&rb, 14u, false, NULL, NULL, raw_b, mod) != KIRA_SPV_OK ||
         kira_spv_compute_proof_with_raw(mod, raw_b, &proof_b) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -40;
     }
     if (memcmp(raw_a, raw_b, 32u) == 0 ||
         memcmp(proof_a.raw_sha256, proof_b.raw_sha256, 32u) == 0 ||
         memcmp(proof_a.digest, proof_b.digest, 32u) == 0) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -41;
     }
 
@@ -3323,7 +3350,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(2u, KIRA_SPV_OP_CAPABILITY), KIRA_SPV_CAP_SHADER
     };
     if (kira_spv_parse_words(cap_after_fn, 13u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -42;
     }
 
@@ -3337,7 +3364,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(dup_label, 17u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -43;
     }
 
@@ -3349,7 +3376,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(dup_fn, 17u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -44;
     }
 
@@ -3361,7 +3388,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(dangling_branch, 15u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -45;
     }
 
@@ -3371,7 +3398,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         KIRA_SPV_EXEC_GLCOMPUTE, 7u, 0x6E69616Du, 0x00000000u /* "main" */
     };
     if (kira_spv_parse_words(dangling_entry, 10u, mod) != KIRA_SPV_ERR_BAD_ID) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -46;
     }
 
@@ -3384,7 +3411,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         KIRA_SPV_EXEC_GLCOMPUTE, 8u, 0x6E69616Du, 0x00000000u
     };
     if (kira_spv_parse_words(dup_entry, 15u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -47;
     }
 
@@ -3397,7 +3424,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         rst != KIRA_SPV_ERR_BAD_WORD_COUNT ||
         spv_selftest_parse_fd_bytes((const uint8_t *)max_wc_trunc, sizeof(max_wc_trunc), mod, &rst) != 0 ||
         rst != KIRA_SPV_ERR_TRUNCATED) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -48;
     }
 
@@ -3414,11 +3441,11 @@ int kira_shader_spirv_layer3_selftest(void) {
             fuzz_buf[pos] ^= (uint8_t)((fuzz_seed >> 8) | 1u);
         }
         if (spv_selftest_parse_fd_bytes(fuzz_buf, flen, mod, &rst) != 0) {
-            free(mod);
+            kira_huge_free(&mod_buf);
             return -49;
         }
         if (rst != KIRA_SPV_OK && mod->word_count != 0u) {
-            free(mod);
+            kira_huge_free(&mod_buf);
             return -50;
         }
     }
@@ -3439,7 +3466,7 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(switch64_ok, 34u, mod) != KIRA_SPV_OK) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -51;
     }
 
@@ -3457,10 +3484,10 @@ int kira_shader_spirv_layer3_selftest(void) {
         kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
     };
     if (kira_spv_parse_words(switch64_bad_stride, 33u, mod) != KIRA_SPV_ERR_MALFORMED_INST) {
-        free(mod);
+        kira_huge_free(&mod_buf);
         return -52;
     }
 
-    free(mod);
+    kira_huge_free(&mod_buf);
     return 0;
 }

@@ -2088,11 +2088,14 @@ static bool pe_truss_plan_valid(const kira_pe_map_plan_t *plan) {
         plan->region_count > KIRA_PE_MAX_SECTIONS) {
         return false;
     }
+    const uint32_t allowed_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
     const uint32_t wx_prot = PROT_WRITE | PROT_EXEC;
     for (uint32_t i = 0U; i < plan->region_count; i++) {
         const kira_pe_map_region_t *r = &plan->regions[i];
         if ((r->init_prot & wx_prot) == wx_prot ||
             (r->final_prot & wx_prot) == wx_prot ||
+            (r->init_prot & ~allowed_prot) != 0U ||
+            (r->final_prot & ~allowed_prot) != 0U ||
             (r->final_prot & PROT_READ) == 0U) {
             return false;
         }
@@ -2649,6 +2652,7 @@ int kira_pe_apply_map_plan(kira_pe_map_plan_t *plan, void *image_base_ptr,
         const uint32_t allowed_prot = PROT_READ | PROT_WRITE | PROT_EXEC;
         if ((r->init_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
             (r->final_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC) ||
+            (r->init_prot & ~allowed_prot) != 0U ||
             (r->final_prot & ~allowed_prot) != 0U ||
             (r->final_prot & PROT_READ) == 0U) {
             return KIRA_PE_ERR_WX_VIOLATION;

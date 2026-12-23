@@ -53,6 +53,15 @@ struct kira_vkmem_block {
     struct kira_vkmem_block *hash_next;
 };
 
+_Static_assert(sizeof(kira_vkmem_pool_t) < 65536u, "kira_vkmem_pool_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_block_t) < 65536u, "kira_vkmem_block_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_arena_t) < 65536u, "kira_vkmem_arena_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_alloc_t) < 65536u, "kira_vkmem_alloc_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_stats_t) < 65536u, "kira_vkmem_stats_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_res_table_t) < 65536u, "kira_vkmem_res_table_t exceeds 64 KiB stack guard");
+_Static_assert(KIRA_VKMEM_HUGEPAGE_ALIGN == (uint64_t)KIRA_HUGEPAGE_SIZE, "HugePage alignment mismatch");
+_Static_assert((KIRA_HUGEPAGE_SIZE & (KIRA_HUGEPAGE_SIZE - 1u)) == 0u, "KIRA_HUGEPAGE_SIZE must be power of two");
+
 /*
  * Contract: kira_vkmem_block_is_zeroed
  *   requires:   none (fail-closed false on NULL or non-live block).
@@ -1712,6 +1721,9 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
                 fcurr->free_prev != fprev) {
                 return KIRA_VKMEM_ERR_CORRUPTED;
             }
+            if (bucket_free_total == UINT64_MAX) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
             bucket_free_total += 1u;
             fprev = fcurr;
         }
@@ -1762,6 +1774,9 @@ kira_vkmem_status_t kira_vkmem_validate(const kira_vkmem_pool_t *pool) {
              hcurr = hcurr->hash_next) {
             if (hcurr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE ||
                 !hcurr->in_use || hcurr->alloc_id == KIRA_VKMEM_INVALID_ID) {
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+            if (hash_entries == UINT64_MAX) {
                 return KIRA_VKMEM_ERR_CORRUPTED;
             }
             hash_entries += 1u;
@@ -1830,6 +1845,11 @@ struct kira_vkmem_res_slot {
     bool active;
     bool has_submit_seq;
 };
+
+_Static_assert(sizeof(kira_vkmem_huge_hdr_t) < 65536u, "kira_vkmem_huge_hdr_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_res_arena_t) < 65536u, "kira_vkmem_res_arena_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_res_slot_t) < 65536u, "kira_vkmem_res_slot_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_vkmem_res_slot_t) > 0u, "kira_vkmem_res_slot_t must be non-empty");
 
 /*
  * Contract: kira_vkmem_res_lookup_slot
@@ -1912,11 +1932,12 @@ kira_vkmem_status_t kira_vkmem_res_table_init(
     if (pool == NULL || !pool->initialized || capacity == 0u) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
-    size_t req_bytes = (size_t)capacity * sizeof(kira_vkmem_res_slot_t);
-    if (sizeof(kira_vkmem_res_slot_t) > 0u &&
-        (req_bytes / sizeof(kira_vkmem_res_slot_t)) != (size_t)capacity) {
+    const size_t slot_sz = sizeof(kira_vkmem_res_slot_t);
+    const size_t cap = (size_t)capacity;
+    if (cap > (SIZE_MAX / slot_sz)) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
+    size_t req_bytes = cap * slot_sz;
     size_t arena_bytes = (req_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : req_bytes;
 
     kira_vkmem_res_arena_t *arena =

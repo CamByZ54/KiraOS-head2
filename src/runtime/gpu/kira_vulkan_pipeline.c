@@ -308,13 +308,16 @@ static bool kira_vkpipe_csprng_fill(uint8_t *out, size_t len) {
 #endif
 }
 
+#define KIRA_VKPIPE_ROOT_INIT_MAX_RETRIES 1000000u
+
 /*
  * Contract: kira_vkpipe_get_ephemeral_root
  *   requires:   out_root != NULL (32 writable bytes).
  *   ensures:    lazily seeds a process-ephemeral 256-bit root key from
  *               getrandom(2) on first use, copies it to out_root, and returns
- *               true; on CSPRNG failure, zeroes out_root and returns false.
- *   terminates: always (bounded CSPRNG read).
+ *               true; on CSPRNG failure or retry-cap exhaustion, zeroes
+ *               out_root and returns false (fail-closed).
+ *   terminates: always (at most KIRA_VKPIPE_ROOT_INIT_MAX_RETRIES iterations).
  *   effects:    may initialize g_vkpipe_ephemeral_root; writes out_root[0..31].
  */
 static bool kira_vkpipe_get_ephemeral_root(
@@ -322,7 +325,7 @@ static bool kira_vkpipe_get_ephemeral_root(
     if (out_root == NULL) {
         return false;
     }
-    for (;;) {
+    for (uint32_t attempt = 0u; attempt < KIRA_VKPIPE_ROOT_INIT_MAX_RETRIES; ++attempt) {
         int st = atomic_load_explicit(&g_vkpipe_root_state, memory_order_acquire);
         if (st == 2) {
             memcpy(out_root, g_vkpipe_ephemeral_root, KIRA_SHA256_DIGEST_SIZE);
@@ -351,6 +354,8 @@ static bool kira_vkpipe_get_ephemeral_root(
             return false;
         }
     }
+    kira_vkpipe_wipe(out_root, KIRA_SHA256_DIGEST_SIZE);
+    return false;
 }
 
 /*

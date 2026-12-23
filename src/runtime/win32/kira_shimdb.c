@@ -1236,6 +1236,15 @@ typedef struct {
     uint16_t tag;
 } sdb_tag_frame_t;
 
+_Static_assert((sizeof(sdb_tag_frame_t) * KIRA_SDB_MAX_TAG_DEPTH) +
+                   KIRA_SHIMDB_MAX_BASENAME_LEN +
+                   sizeof(kira_shim_pe_attr_t) < 65536u,
+               "SDB parser stack frame must stay strictly < 65536 B");
+_Static_assert(sizeof(kira_shim_plan_t) < 65536u,
+               "kira_shim_plan_t stack object must stay strictly < 65536 B");
+_Static_assert(sizeof(kira_shimdb_blob_hdr_t) < 65536u,
+               "kira_shimdb_blob_hdr_t stack object must stay strictly < 65536 B");
+
 /*
  * Contract: sdb_read_u16_le
  *   requires:   p != NULL with >= 2 readable bytes.
@@ -1851,7 +1860,8 @@ static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
     }
     uint32_t table_proof = 0u;
     size_t table_span = bits_off + bits_len;
-    if (!sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,
+    if (!kira_huge_truss_range_valid(raw, table_span) ||
+        !sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,
                                 key64, false, 0, 0, &table_proof) ||
         table_proof != SDB_PROOF_ALLOW_MASK) {
         return -1;

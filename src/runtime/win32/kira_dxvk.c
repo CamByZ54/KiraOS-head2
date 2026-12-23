@@ -18,9 +18,18 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__AVX2__)
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#define KIRA_DXVK_RUNTIME_AVX2 1
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#define KIRA_DXVK_STATIC_AVX2 1
 #endif
+
+_Static_assert(sizeof(kira_dxvk_conf_t) < 65536U, "kira_dxvk_conf_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_dxvk_state_table_t) < 65536U, "kira_dxvk_state_table_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_dxvk_cache_builder_t) < 65536U, "kira_dxvk_cache_builder_t exceeds 64 KiB stack guard");
+
 
 /* ========================================================================== */
 /* Internal Little-Endian & Bit Helpers                                       */
@@ -3751,19 +3760,33 @@ static void write_u64_le_l5(uint8_t *p, uint64_t v) {
 }
 
 /*
- * Contract: kira_dxvk_dot_i8x32
+ * Contract: kira_dxvk_dot_i8x32_scalar_acc
  *   requires:   a != NULL and b != NULL (each 32 int8_t elements).
- *   ensures:    returns 0-float deterministic scalar ISO C11 saturated INT8xINT8
- *               dot product clamped to [0, 127]; returns 0 on NULL inputs.
+ *   ensures:    returns exact unclamped int32_t dot product of a[0..31] and b[0..31].
  *   terminates: exactly 32 iterations (O(1)).
  *   effects:    none (pure).
  */
-int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
-    if (a == NULL || b == NULL) {
-        return (int8_t)0;
-    }
+static int32_t kira_dxvk_dot_i8x32_scalar_acc(const int8_t a[32], const int8_t b[32]) {
     int32_t acc = 0;
-#if defined(__AVX2__)
+    for (size_t i = 0U; i < 32U; ++i) {
+        acc += (int32_t)a[i] * (int32_t)b[i];
+    }
+    return acc;
+}
+
+#if defined(KIRA_DXVK_RUNTIME_AVX2) || defined(KIRA_DXVK_STATIC_AVX2)
+/*
+ * Contract: kira_dxvk_dot_i8x32_avx2_acc
+ *   requires:   a != NULL and b != NULL (each 32 int8_t elements); CPU supports AVX2.
+ *   ensures:    returns exact unclamped int32_t dot product matching scalar path.
+ *   terminates: O(1) fixed-width SIMD sequence.
+ *   effects:    none (pure).
+ */
+static
+#if defined(KIRA_DXVK_RUNTIME_AVX2)
+__attribute__((target("avx2")))
+#endif
+int32_t kira_dxvk_dot_i8x32_avx2_acc(const int8_t a[32], const int8_t b[32]) {
     /*
      * Exact signed i8x32 dot product via _mm256_maddubs_epi16:
      * Shift a_i into uint8_t u_i = a_i + 128 = a_i ^ 0x80 so that
@@ -3792,11 +3815,37 @@ int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
                                  _mm256_extracti128_si256(diff_vec, 1));
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
-    acc = _mm_cvtsi128_si32(s128);
-#else
-    for (size_t i = 0U; i < 32U; ++i) {
-        acc += (int32_t)a[i] * (int32_t)b[i];
+    return _mm_cvtsi128_si32(s128);
+}
+#endif
+
+_Static_assert(sizeof(kira_dxvk_cmd_ring_t) < 65536U, "kira_dxvk_cmd_ring_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_dxvk_sb_offset_hdr_t) < 65536U, "kira_dxvk_sb_offset_hdr_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: kira_dxvk_dot_i8x32
+ *   requires:   a != NULL and b != NULL (each 32 int8_t elements).
+ *   ensures:    returns 0-float deterministic saturated INT8xINT8 dot product
+ *               clamped to [0, 127] via runtime AVX2 dispatch (GCC/Clang x86_64)
+ *               or portable scalar ISO C11 fallback; returns 0 on NULL inputs.
+ *   terminates: O(1) (SIMD or 32 scalar iterations).
+ *   effects:    none (pure).
+ */
+int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
+    if (a == NULL || b == NULL) {
+        return (int8_t)0;
     }
+    int32_t acc;
+#if defined(KIRA_DXVK_RUNTIME_AVX2)
+    if (__builtin_cpu_supports("avx2")) {
+        acc = kira_dxvk_dot_i8x32_avx2_acc(a, b);
+    } else {
+        acc = kira_dxvk_dot_i8x32_scalar_acc(a, b);
+    }
+#elif defined(KIRA_DXVK_STATIC_AVX2)
+    acc = kira_dxvk_dot_i8x32_avx2_acc(a, b);
+#else
+    acc = kira_dxvk_dot_i8x32_scalar_acc(a, b);
 #endif
     if (acc < 0) {
         return (int8_t)0;
