@@ -421,6 +421,64 @@ static bool art16_scan_table_push(kira_art16_scan_table_t *table,
 }
 
 /*
+ * Contract: art16_buf_is_2m_16k_tiered
+ *   requires:   buf may be NULL; min_bytes >= 0.
+ *   ensures:    returns true iff buf passes kira_huge_truss_buf_valid(buf, min_bytes),
+ *               is backed by an mmap region >= KIRA_HUGEPAGE_SIZE (2 MiB) selecting
+ *               KIRA_HUGE_TIER_2M, and is aligned to both 2 MiB and 16 KiB boundaries.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss).
+ */
+static bool art16_buf_is_2m_16k_tiered(const kira_huge_buf_t *buf, size_t min_bytes) {
+    if (!kira_huge_truss_buf_valid(buf, min_bytes)) {
+        return false;
+    }
+    if (buf->mapped_len < KIRA_HUGEPAGE_SIZE) {
+        return false;
+    }
+    if (kira_huge_select_tier(buf->mapped_len) != KIRA_HUGE_TIER_2M) {
+        return false;
+    }
+    return kira_huge_truss_is_aligned(buf->ptr, KIRA_HUGEPAGE_SIZE) &&
+           kira_huge_truss_is_aligned(buf->ptr, (size_t)KIRA_ART16_PAGE_SIZE);
+}
+
+/*
+ * Contract: art16_huge_latency_risk_i8
+ *   requires:   buf may be NULL; min_bytes >= 0.
+ *   ensures:    returns 0-float INT8 TLB/alignment latency risk score in [0, 127]:
+ *               127 (fail-closed) if buf is NULL or fails truss validation;
+ *               +48 if not 16 KiB-aligned; +32 if min_bytes >= 2 MiB and not
+ *               2 MiB-tiered mmap; +16 if min_bytes >= 2 MiB and MADV_HUGEPAGE
+ *               advisory did not succeed.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 B .bss, 0 float).
+ */
+static int8_t art16_huge_latency_risk_i8(const kira_huge_buf_t *buf, size_t min_bytes) {
+    if (buf == NULL || !kira_huge_truss_buf_valid(buf, min_bytes)) {
+        return 127;
+    }
+    int32_t risk = 0;
+    if (!kira_huge_truss_is_aligned(buf->ptr, (size_t)KIRA_ART16_PAGE_SIZE)) {
+        risk += 48;
+    }
+    if (min_bytes >= KIRA_HUGEPAGE_SIZE) {
+        if (!art16_buf_is_2m_16k_tiered(buf, min_bytes)) {
+            risk += 32;
+        }
+        if (!buf->hugepage_hint) {
+            risk += 16;
+        }
+    }
+    if (risk < 0) {
+        risk = 0;
+    } else if (risk > 127) {
+        risk = 127;
+    }
+    return (int8_t)risk;
+}
+
+/*
  * Contract: kira_art16_scan_table_init
  *   requires:   table != NULL, min_entries > 0.
  *   ensures:    allocates a 2 MiB MADV_HUGEPAGE-tiered arena for at least
@@ -465,7 +523,7 @@ bool kira_art16_scan_table_init(kira_art16_scan_table_t *table,
     table->count = 0U;
     table->capacity = actual_bytes / entry_sz;
     table->hugepage_backed =
-        table->arena.hugepage_hint || (table->arena.mapped_len >= KIRA_HUGEPAGE_SIZE);
+        art16_buf_is_2m_16k_tiered(&table->arena, alloc_bytes);
     return true;
 }
 
@@ -1498,7 +1556,7 @@ kira_art16_status_t kira_art16_verify_apk_huge(const kira_huge_buf_t *buf,
     }
 
     kira_art16_status_t rc = kira_art16_verify_apk((const uint8_t *)buf->ptr, len, &rep);
-    rep.hugepage_backed = buf->hugepage_hint || (buf->mapped_len >= KIRA_HUGEPAGE_SIZE);
+    rep.hugepage_backed = art16_buf_is_2m_16k_tiered(buf, len);
     if (out != NULL) {
         *out = rep;
     }
@@ -1528,7 +1586,7 @@ kira_art16_status_t kira_art16_verify_elf64_huge(const kira_huge_buf_t *buf,
     }
 
     kira_art16_status_t rc = kira_art16_verify_elf64_strict((const uint8_t *)buf->ptr, len, &rep);
-    rep.hugepage_backed = buf->hugepage_hint || (buf->mapped_len >= KIRA_HUGEPAGE_SIZE);
+    rep.hugepage_backed = art16_buf_is_2m_16k_tiered(buf, len);
     if (out != NULL) {
         *out = rep;
     }
@@ -2234,6 +2292,36 @@ int kira_art16_layer3_selftest(void) {
     if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
         lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
         return -32;
+    }
+
+    /* 14. 2 MiB/16 KiB hugepage tier predicate and 0-float INT8 latency risk guard */
+    if (art16_buf_is_2m_16k_tiered(NULL, KIRA_HUGEPAGE_SIZE) ||
+        art16_huge_latency_risk_i8(NULL, KIRA_HUGEPAGE_SIZE) != 127) {
+        return -33;
+    }
+    {
+        kira_huge_buf_t heap_fake;
+        uint8_t stack_byte = 0U;
+        heap_fake.ptr = &stack_byte;
+        heap_fake.mapped_len = 0U;
+        heap_fake.hugepage_hint = true; /* must NOT claim 2 MiB hugepage backing */
+        if (art16_buf_is_2m_16k_tiered(&heap_fake, KIRA_HUGEPAGE_SIZE)) {
+            return -34;
+        }
+        int8_t fake_risk = art16_huge_latency_risk_i8(&heap_fake, KIRA_HUGEPAGE_SIZE);
+        if (fake_risk < 32) {
+            return -35;
+        }
+        kira_huge_buf_t arena2m;
+        if (!kira_art16_alloc_huge_buffer(KIRA_HUGEPAGE_SIZE, false, &arena2m)) {
+            return -36;
+        }
+        bool tiered_ok = art16_buf_is_2m_16k_tiered(&arena2m, KIRA_HUGEPAGE_SIZE);
+        int8_t arena_risk = art16_huge_latency_risk_i8(&arena2m, KIRA_HUGEPAGE_SIZE);
+        kira_art16_free_huge_buffer(&arena2m);
+        if (!tiered_ok || arena_risk > 16) {
+            return -37;
+        }
     }
 
     return 0;

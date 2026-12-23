@@ -362,19 +362,24 @@ static bool find_eocd(FILE *fp,
     return found;
 }
 
+/*
+ * Contract: verify_local_header_match
+ *   requires:   fp != NULL, cd_name != NULL, cd_name_len <= ZIP_MAX_ENTRY_NAME,
+ *               resume_off <= (uint64_t)LONG_MAX.
+ *   ensures:    verifies LFH signature, bounds before cd_offset, and exact filename match
+ *               using a bounded 256-byte stack chunk buffer; seeks fp back to resume_off.
+ *   terminates: bounded by ceil(cd_name_len / 256) iterations (at most 16).
+ *   effects:    reads from fp and restores file position to resume_off on success.
+ */
 static int verify_local_header_match(FILE *fp,
                                      uint32_t lfh_offset,
                                      uint32_t cd_offset,
                                      uint32_t comp_size,
                                      const char *cd_name,
-                                     uint16_t cd_name_len) {
-    if (lfh_offset >= cd_offset) {
+                                     uint16_t cd_name_len,
+                                     uint64_t resume_off) {
+    if (lfh_offset >= cd_offset || resume_off > (uint64_t)LONG_MAX) {
         return KIRA_APK_ERR_FORMAT;
-    }
-
-    long saved_pos = ftell(fp);
-    if (saved_pos < 0) {
-        return KIRA_APK_ERR_IO;
     }
 
     uint8_t lfh_hdr[ZIP_LFH_FIXED_LEN];
@@ -400,15 +405,22 @@ static int verify_local_header_match(FILE *fp,
         return KIRA_APK_ERR_FORMAT;
     }
 
-    char lfh_name_buf[ZIP_MAX_ENTRY_NAME];
-    if (fread(lfh_name_buf, 1, (size_t)lfh_name_len, fp) != (size_t)lfh_name_len) {
-        return KIRA_APK_ERR_FORMAT;
-    }
-    if (memcmp(lfh_name_buf, cd_name, (size_t)cd_name_len) != 0) {
-        return KIRA_APK_ERR_FORMAT;
+    char lfh_chunk[256];
+    size_t remaining = (size_t)lfh_name_len;
+    size_t compared = 0;
+    while (remaining > 0) {
+        size_t step = remaining < sizeof(lfh_chunk) ? remaining : sizeof(lfh_chunk);
+        if (fread(lfh_chunk, 1, step, fp) != step) {
+            return KIRA_APK_ERR_FORMAT;
+        }
+        if (memcmp(lfh_chunk, cd_name + compared, step) != 0) {
+            return KIRA_APK_ERR_FORMAT;
+        }
+        compared += step;
+        remaining -= step;
     }
 
-    if (fseek(fp, saved_pos, SEEK_SET) != 0) {
+    if (fseek(fp, (long)resume_off, SEEK_SET) != 0) {
         return KIRA_APK_ERR_IO;
     }
     return KIRA_APK_OK;
@@ -538,8 +550,10 @@ static int scan_central_directory(FILE *fp,
         }
 
         /* Cross-check local file header signature, bounds, and filename */
+        uint64_t resume_off = cd_off64 + consumed + entry_total;
         int lfh_rc = verify_local_header_match(fp, lfh_offset, cd_offset,
-                                               comp_size, name_buf, name_len);
+                                               comp_size, name_buf, name_len,
+                                               resume_off);
         if (lfh_rc != KIRA_APK_OK) {
             return lfh_rc;
         }

@@ -502,6 +502,7 @@ int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
         if (next_rgen == 0u) {
             next_rgen = 1u;
         }
+        kira_huge_free(&ring->arena);
     }
     memset(ring, 0, sizeof(*ring));
     if (!kira_huge_alloc_tier(cap_bytes, KIRA_HUGE_TIER_2M, true, &ring->arena)) {
@@ -1216,6 +1217,10 @@ static int kira_unp_zcrx_ring_init(kira_unp_zcrx_ring_t *zcrx,
     }
 
     size_t rq_bytes = (size_t)entries * sizeof(kira_unp_zcrx_rqe_t);
+    if (zcrx->magic == KIRA_UNP_ZCRX_MAGIC) {
+        kira_huge_free(&zcrx->rq_buf);
+        kira_huge_free(&zcrx->area_buf);
+    }
     memset(zcrx, 0, sizeof(*zcrx));
 
     if (!kira_huge_alloc_tier(area_bytes, KIRA_HUGE_TIER_2M, true, &zcrx->area_buf)) {
@@ -1480,6 +1485,9 @@ static int kira_l3_csq_arena_init(kira_l3_csq_arena_t *arena) {
     }
 
     size_t bytes = (size_t)KIRA_L3_CSQ_ARENA_SLOTS * sizeof(kira_l3_csq_slot_t);
+    if (arena->magic == KIRA_L3_CSQ_ARENA_MAGIC) {
+        kira_huge_free(&arena->slots_buf);
+    }
     memset(arena, 0, sizeof(*arena));
     if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &arena->slots_buf)) {
         return KIRA_UNP_ERR_INVAL;
@@ -1905,6 +1913,9 @@ static int kira_l3_ioport_init(kira_l3_ioport_t *port, uint32_t cqe_cap) {
     if ((bytes / sizeof(kira_l3_cqe_t)) != (size_t)cqe_cap) {
         return KIRA_UNP_ERR_INVAL;
     }
+    if (port->magic == KIRA_L3_IOPORT_MAGIC) {
+        kira_huge_free(&port->cqe_buf);
+    }
     memset(port, 0, sizeof(*port));
     if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &port->cqe_buf)) {
         return KIRA_UNP_ERR_INVAL;
@@ -2077,6 +2088,48 @@ static int8_t kira_l3_ioport_pressure_i8(const kira_l3_ioport_t *port) {
         q7 = 127ULL;
     }
     return (int8_t)q7;
+}
+
+/*
+ * Contract: kira_l3_bp_latency_guard_i8
+ *   requires:   true (ring and port may be NULL; spa_latency_us in [0, UINT32_MAX]).
+ *   ensures:    returns a 0-float INT8 Q7 composite backpressure/latency score in
+ *               [0, 127], failing closed to 127 on NULL/invalid/removing ring or
+ *               invalid/removing non-NULL port. When valid, takes the maximum of
+ *               ring Q7 pressure and optional ioport Q7 pressure, then adds a
+ *               bounded integer latency penalty when spa_latency_us exceeds the
+ *               nominal 2666 us (128f @ 48 kHz) target up to 21333 us (1024f @ 48 kHz).
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
+static int8_t kira_l3_bp_latency_guard_i8(const kira_l3_ring_t *ring,
+                                          const kira_l3_ioport_t *port,
+                                          uint32_t spa_latency_us) {
+    int8_t ring_p = kira_l3_ring_pressure_q7(ring);
+    if (ring_p >= 127) {
+        return (int8_t)127;
+    }
+    int32_t score = (int32_t)ring_p;
+    if (port != NULL) {
+        int8_t port_p = kira_l3_ioport_pressure_i8(port);
+        if (port_p >= 127) {
+            return (int8_t)127;
+        }
+        if ((int32_t)port_p > score) {
+            score = (int32_t)port_p;
+        }
+    }
+    if (spa_latency_us > 2666u) {
+        uint32_t excess = spa_latency_us - 2666u;
+        uint32_t penalty = (excess >= 18667u) ? 32u : ((excess * 32u) / 18667u);
+        score += (int32_t)penalty;
+    }
+    if (score < 0) {
+        score = 0;
+    } else if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
 }
 
 /*
@@ -2486,11 +2539,16 @@ int kira_unp_selftest(void) {
         kira_l3_ring_destroy(&ring);
         return -32;
     }
-    uint8_t out_blk[4096];
-    if (kira_l3_ring_read(&ring, out_blk, sizeof(out_blk)) != sizeof(out_blk) ||
-        memcmp(blk, out_blk, sizeof(blk)) != 0) {
+    memset(blk, 0, sizeof(blk));
+    if (kira_l3_ring_read(&ring, blk, sizeof(blk)) != sizeof(blk)) {
         kira_l3_ring_destroy(&ring);
         return -33;
+    }
+    for (size_t i = 0u; i < sizeof(blk); i++) {
+        if (blk[i] != 0xA5u) {
+            kira_l3_ring_destroy(&ring);
+            return -33;
+        }
     }
     /* Empty ring triggers idle MADV_DONTNEED and returns false for SEND_ZC */
     if (kira_l3_ring_bridge_send_zc(&ring, &ctx)) {
@@ -2512,7 +2570,7 @@ int kira_unp_selftest(void) {
     /* Corrupted ring header (head - tail > cap_bytes) must fail closed */
     atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
     atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE + 4096u, memory_order_relaxed);
-    if (kira_l3_ring_read(&ring, out_blk, sizeof(out_blk)) != 0u ||
+    if (kira_l3_ring_read(&ring, blk, sizeof(blk)) != 0u ||
         kira_l3_ring_pressure_q7(&ring) != 127 ||
         kira_l3_ring_anomaly_guard_i8(&ring, &ctx, 0u, 4096u) != 127) {
         kira_l3_ring_destroy(&ring);
@@ -2811,6 +2869,26 @@ int kira_unp_selftest(void) {
         return -64;
     }
     kira_l3_csq_arena_destroy(&arena);
+
+    /* 18. 0-float INT8 backpressure/latency guard & in-place re-init leak safety */
+    if (kira_l3_bp_latency_guard_i8(NULL, NULL, 0u) != 127) {
+        return -66;
+    }
+    if (kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK ||
+        kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK ||
+        kira_l3_bp_latency_guard_i8(&ring, NULL, 2666u) != 0 ||
+        kira_l3_bp_latency_guard_i8(&ring, NULL, 21333u) != 32 ||
+        kira_l3_bp_latency_guard_i8(&ring, NULL, 50000u) != 32) {
+        kira_l3_ring_destroy(&ring);
+        return -67;
+    }
+    atomic_store_explicit(&ring.tail, 0u, memory_order_relaxed);
+    atomic_store_explicit(&ring.head, KIRA_HUGEPAGE_SIZE + 4096u, memory_order_relaxed);
+    if (kira_l3_bp_latency_guard_i8(&ring, NULL, 2666u) != 127) {
+        kira_l3_ring_destroy(&ring);
+        return -68;
+    }
+    kira_l3_ring_destroy(&ring);
 
     return KIRA_UNP_OK;
 }

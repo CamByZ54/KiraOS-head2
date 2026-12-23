@@ -4528,6 +4528,91 @@ static kira_dxvk_status_t dxvk_cmd_record_compute_hash(
 }
 
 /*
+ * Contract: dxvk_cmd_slab_reclaim_unused_tail
+ *   requires:   slab != NULL (NULL or unmapped slab is a safe no-op).
+ *   ensures:    releases physical pages in the unused page-aligned suffix
+ *               [page_align_up(used_bytes), mapped_len) via MADV_DONTNEED when
+ *               at least KIRA_MTHP_64K_SIZE bytes are reclaimable, preserving
+ *               every written byte in [0, used_bytes) and leaving capacity/used
+ *               counters unchanged.
+ *   terminates: O(1) syscall.
+ *   effects:    may discard unused physical trailing pages of slab->buf.
+ */
+static void dxvk_cmd_slab_reclaim_unused_tail(kira_dxvk_cmd_slab_t *slab) {
+    if (slab == NULL || slab->buf.ptr == NULL || slab->buf.mapped_len == 0U) {
+        return;
+    }
+    if (slab->used_bytes >= (uint64_t)slab->buf.mapped_len) {
+        return;
+    }
+    long psize = sysconf(_SC_PAGESIZE);
+    size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096U;
+    size_t aligned_used = kira_huge_align_up((size_t)slab->used_bytes, page_bytes);
+    if (aligned_used == 0U || aligned_used >= slab->buf.mapped_len) {
+        return;
+    }
+    size_t reclaim_len = slab->buf.mapped_len - aligned_used;
+    if (reclaim_len < KIRA_MTHP_64K_SIZE) {
+        return;
+    }
+    uint8_t *tail_ptr = (uint8_t *)slab->buf.ptr + aligned_used;
+    if (!kira_huge_truss_is_aligned(tail_ptr, page_bytes)) {
+        return;
+    }
+    (void)kira_huge_dontneed(tail_ptr, reclaim_len);
+}
+
+/*
+ * Contract: dxvk_cmd_translation_cost_i8
+ *   requires:   none.
+ *   ensures:    computes a 0-float INT8 Q7 translation cost/anomaly score in [0, 127]
+ *               from opcode, payload_bytes, slab_capacity_bytes, slab_count, and
+ *               pressure_i8 (payload ratio [0..64] + chaining depth [0..31] +
+ *               scaled ambient pressure [0..31]); fails closed to 127 on invalid
+ *               or out-of-range inputs (zero opcode, zero capacity, zero slab count,
+ *               or negative pressure_i8).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t dxvk_cmd_translation_cost_i8(uint16_t opcode,
+                                           uint32_t payload_bytes,
+                                           uint64_t slab_capacity_bytes,
+                                           uint64_t slab_count,
+                                           int8_t pressure_i8) {
+    if (opcode == 0U || slab_capacity_bytes == 0ULL || slab_count == 0ULL ||
+        pressure_i8 < 0) {
+        return (int8_t)127;
+    }
+
+    uint64_t payload_u64 = (uint64_t)payload_bytes;
+    uint64_t payload_term;
+    if (payload_u64 >= slab_capacity_bytes) {
+        payload_term = 64ULL;
+    } else if (payload_u64 <= UINT64_MAX / 64ULL) {
+        payload_term = (payload_u64 * 64ULL) / slab_capacity_bytes;
+    } else {
+        uint64_t denom = (slab_capacity_bytes / 64ULL) + 1ULL;
+        payload_term = payload_u64 / denom;
+        if (payload_term > 64ULL) {
+            payload_term = 64ULL;
+        }
+    }
+
+    uint64_t chain_excess = (slab_count > 1ULL) ? (slab_count - 1ULL) : 0ULL;
+    uint64_t chain_term = (chain_excess > 31ULL) ? 31ULL : chain_excess;
+    uint64_t pressure_term = ((uint64_t)(uint8_t)pressure_i8) >> 2;
+    if (pressure_term > 32ULL) {
+        pressure_term = 32ULL;
+    }
+
+    uint64_t total = payload_term + chain_term + pressure_term;
+    if (total > 127ULL) {
+        return (int8_t)127;
+    }
+    return (int8_t)total;
+}
+
+/*
  * Contract: dxvk_cmd_chain_append_slab
  *   requires:   chain != NULL with slab_size_bytes >= KIRA_DXVK_CMD_SLAB_MIN_BYTES.
  *   ensures:    allocates and links a 2 MiB-aligned HugePage slab (no 4 MiB cap) large enough
@@ -4697,6 +4782,7 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_append(kira_dxvk_cmd_chain_t *chain,
         if (st != KIRA_DXVK_OK) {
             return st;
         }
+        dxvk_cmd_slab_reclaim_unused_tail(slab);
         slab = chain->tail;
     }
 
@@ -4746,6 +4832,8 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_append(kira_dxvk_cmd_chain_t *chain,
             chain->pressure_i8 = (int8_t)127;
         }
     }
+    (void)dxvk_cmd_translation_cost_i8(opcode, payload_bytes, slab->capacity_bytes,
+                                       chain->slab_count, chain->pressure_i8);
 
     if (out_rec != NULL) {
         *out_rec = rec;
@@ -4968,6 +5056,21 @@ static int kira_dxvk_cmd_chain_selftest(void) {
     /* Confirm chain recovers cleanly when intact again. */
     if (kira_dxvk_cmd_chain_verify_replay(&chain, r2.replay_hash, &verified) != KIRA_DXVK_OK) {
         rc = -209;
+        goto cleanup;
+    }
+
+    /* 0-float INT8 translation cost/anomaly guard checks. */
+    int8_t c_low = dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_BARRIER, 0U,
+                                                (uint64_t)KIRA_HUGEPAGE_SIZE, 1ULL, 0);
+    int8_t c_high = dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, chunk_len,
+                                                 (uint64_t)KIRA_HUGEPAGE_SIZE, 2ULL,
+                                                 chain.pressure_i8);
+    if (c_low != 0 || c_high <= c_low ||
+        dxvk_cmd_translation_cost_i8(0U, 0U, (uint64_t)KIRA_HUGEPAGE_SIZE, 1ULL, 0) != 127 ||
+        dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, 0U, 0ULL, 1ULL, 0) != 127 ||
+        dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, 0U, (uint64_t)KIRA_HUGEPAGE_SIZE, 0ULL, 0) != 127 ||
+        dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, 0U, (uint64_t)KIRA_HUGEPAGE_SIZE, 1ULL, -1) != 127) {
+        rc = -210;
         goto cleanup;
     }
 

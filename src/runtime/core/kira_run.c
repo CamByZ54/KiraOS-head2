@@ -3696,7 +3696,7 @@ __attribute__((noinline)) static int cmd_pwa(const char *url, bool dry_run, bool
     opts.disable_gpu      = disable_gpu;
 
     kira_pwa_argv_t *pwa_argv_ptr = (kira_pwa_argv_t *)calloc(1U, sizeof(*pwa_argv_ptr));
-    if (!pwa_argv_ptr) { free(manifest_ptr); free(opts_ptr); return 1; }
+    if (!pwa_argv_ptr) { free(lw_pol_ptr); free(manifest_ptr); free(opts_ptr); return 1; }
     #define pwa_argv (*pwa_argv_ptr)
     int argv_rc = kira_pwa_build_argv(&manifest, &opts, &pwa_argv);
     if (argv_rc != KIRA_PWA_OK || pwa_argv.argc == 0U) {
@@ -4720,24 +4720,28 @@ static bool pe_has_wx_section(const kira_pe_info_t *pe) {
  *   effects:    Read-only file I/O, heap allocation, and stdout/stderr output.
  */
 __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json) {
-    typedef union {
-        struct {
-            kira_macho_fat_index_t idx;
-            kira_macho_slice_t     primary;
-        } macho;
-        kira_elfdyn_info_t dyn;
-        kira_pe_info_t pe;
-        kira_art_file_info_t art;
+    typedef struct {
+        union {
+            struct {
+                kira_macho_fat_index_t idx;
+                kira_macho_slice_t     primary;
+            } macho;
+            kira_elfdyn_info_t dyn;
+            kira_pe_info_t pe;
+            kira_art_file_info_t art;
+        } u;
+        uint8_t buf[4096];
     } inspect_ws_t;
     inspect_ws_t *iws = (inspect_ws_t *)calloc(1U, sizeof(*iws));
     if (!iws) {
         return 1;
     }
-    #define dyn (iws->dyn)
-    #define pe (iws->pe)
-    #define art (iws->art)
+    #define dyn (iws->u.dyn)
+    #define pe (iws->u.pe)
+    #define art (iws->u.art)
+    #define macho_ws (iws->u.macho)
     int ci_rc = 0;
-    uint8_t *buf = NULL;
+    uint8_t *buf = iws->buf;
     if (!path || path[0] == '\0') {
         fprintf(stderr, "[kira-run] Missing file path for --inspect\n");
         { ci_rc = 1; goto ci_out; }
@@ -4762,9 +4766,7 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     }
     uint64_t size_bytes = (st.st_size > 0) ? (uint64_t)st.st_size : 0ULL;
 
-    const size_t buf_cap = 4096U;
-    buf = (uint8_t *)calloc(1U, buf_cap);
-    if (!buf) { close(fd); ci_rc = 1; goto ci_out; }
+    const size_t buf_cap = sizeof(iws->buf);
     size_t n = 0;
     while (n < buf_cap) {
         ssize_t r = read(fd, buf + n, buf_cap - n);
@@ -4988,23 +4990,23 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
             bool has_code_signature = false;
 
             if (is_macho_64_or_fat) {
-                memset(&iws->macho, 0, sizeof(iws->macho));
-                int m_rc = kira_macho_parse_file(path, &iws->macho.idx, &iws->macho.primary);
+                memset(&macho_ws, 0, sizeof(macho_ws));
+                int m_rc = kira_macho_parse_file(path, &macho_ws.idx, &macho_ws.primary);
                 if (m_rc != KIRA_MACHO_OK) {
                     fprintf(stderr, "[kira-run] Mach-O inspection failed on '%s': %s\n",
                             path, kira_macho_strerror(m_rc));
                     { ci_rc = 1; goto ci_out; }
                 }
-                if (iws->macho.idx.slice_count == 0) {
+                if (macho_ws.idx.slice_count == 0) {
                     fprintf(stderr, "[kira-run] Mach-O image '%s' contains no valid slices\n", path);
                     { ci_rc = 1; goto ci_out; }
                 }
 
-                is_fat = iws->macho.idx.is_fat;
-                slice_count = iws->macho.idx.slice_count;
+                is_fat = macho_ws.idx.is_fat;
+                slice_count = macho_ws.idx.slice_count;
                 size_t used = 0;
-                for (uint32_t i = 0; i < iws->macho.idx.slice_count && i < KIRA_MACHO_MAX_FAT_ARCHS; ++i) {
-                    const char *cname = kira_macho_cputype_str(iws->macho.idx.slices[i].cputype);
+                for (uint32_t i = 0; i < macho_ws.idx.slice_count && i < KIRA_MACHO_MAX_FAT_ARCHS; ++i) {
+                    const char *cname = kira_macho_cputype_str(macho_ws.idx.slices[i].cputype);
                     int w = snprintf(arch_buf + used, sizeof(arch_buf) - used, "%s%s",
                                      (i > 0) ? "+" : "", cname);
                     if (w > 0 && (size_t)w < sizeof(arch_buf) - used) {
@@ -5015,7 +5017,7 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
                     snprintf(arch_buf, sizeof(arch_buf), "unknown");
                 }
 
-                const kira_macho_slice_t *primary = &iws->macho.primary;
+                const kira_macho_slice_t *primary = &macho_ws.primary;
                 is_64bit = (primary->magic == KIRA_MACHO_MAGIC_64) ||
                            ((primary->cputype & KIRA_MACHO_CPU_ARCH_ABI64) != 0u);
                 filetype_str = kira_macho_filetype_str(primary->filetype);
@@ -5231,7 +5233,7 @@ __attribute__((noinline)) static int cmd_inspect(const char *path, bool as_json)
     fprintf(stderr, "[kira-run] Unknown or truncated binary format in '%s' (%zu bytes read)\n", path, n);
     { ci_rc = 1; goto ci_out; }
 ci_out:
-    free(buf);
+    #undef macho_ws
     #undef dyn
     #undef pe
     #undef art
@@ -7526,11 +7528,56 @@ extern int kira_vkmem_selftest(void);
 extern int kira_dyld4_layer3_selftest(void);
 
 /*
+ * Compute a deterministic 0-float INT8 RSS/HugePage allocation cost-tier score.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns a clamped INT8 score in [-128, 127]:
+ *                 - negative (-16 or -8) when req_bytes == 0 or 0 < mapped_len < req_bytes;
+ *                 - 0 for heap-backed allocations below KIRA_MTHP_64K_SIZE (optimal small path);
+ *                 - 8..48 for aligned mTHP/2 MiB THP mmap regions (lower when MADV_HUGEPAGE succeeded);
+ *                 - 32 or 96 for >= 64 KiB / >= 2 MiB heap fallbacks incurring 4 KiB TLB pressure.
+ *   terminates: Always terminates in O(1) integer arithmetic (0 floating-point ops).
+ *   effects:    Pure; no I/O, no allocation, no global mutation.
+ */
+static int8_t kira_run_hugepage_cost_i8(size_t req_bytes,
+                                        size_t mapped_len,
+                                        bool hugepage_hint) {
+    if (req_bytes == 0U) {
+        return (int8_t)-16;
+    }
+    if (mapped_len > 0U && mapped_len < req_bytes) {
+        return (int8_t)-8;
+    }
+    if (mapped_len == 0U) {
+        if (req_bytes < KIRA_MTHP_64K_SIZE) {
+            return (int8_t)0;
+        }
+        if (req_bytes >= KIRA_HUGEPAGE_SIZE) {
+            return (int8_t)96;
+        }
+        return (int8_t)32;
+    }
+    kira_huge_tier_t tier = kira_huge_select_tier(mapped_len);
+    int32_t score = 24;
+    if (tier == KIRA_HUGE_TIER_2M) {
+        score = hugepage_hint ? 8 : 48;
+    } else if (tier == KIRA_HUGE_TIER_512K) {
+        score = hugepage_hint ? 12 : 36;
+    } else if (tier == KIRA_HUGE_TIER_64K) {
+        score = hugepage_hint ? 16 : 28;
+    }
+    if (score < -128) score = -128;
+    if (score > 127) score = 127;
+    return (int8_t)score;
+}
+
+/*
  * Run Layer-3 runtime self-tests (obj_table, proto_vm, abins, fault_bridge).
  *
  * Contract:
  *   requires:   none.
- *   ensures:    Returns 0 iff all four Layer-3 runtime self-tests pass; else -1..-4.
+ *   ensures:    Returns 0 iff all Layer-3 runtime self-tests and HugePage cost checks pass; else < 0.
  *   terminates: Always terminates in bounded time.
  *   effects:    Executes subsystem self-tests.
  */
@@ -7542,6 +7589,15 @@ __attribute__((noinline)) static int selftest_layer3_runtime_all(void) {
     if (kira_vksync_selftest_layer3() != 0) return -5;
     if (kira_vkpipe_selftest_layer3() != 0) return -6;
     if (!kira_huge_selftest()) return -7;
+    if (kira_run_hugepage_cost_i8(0U, 0U, false) >= 0 ||
+        kira_run_hugepage_cost_i8(KIRA_HUGEPAGE_SIZE, KIRA_MTHP_64K_SIZE, true) >= 0 ||
+        kira_run_hugepage_cost_i8(4096U, 0U, false) != 0 ||
+        kira_run_hugepage_cost_i8(KIRA_HUGEPAGE_SIZE, KIRA_HUGEPAGE_SIZE, true) >=
+            kira_run_hugepage_cost_i8(KIRA_HUGEPAGE_SIZE, KIRA_HUGEPAGE_SIZE, false) ||
+        kira_run_hugepage_cost_i8(KIRA_HUGEPAGE_SIZE, KIRA_HUGEPAGE_SIZE, false) >=
+            kira_run_hugepage_cost_i8(KIRA_HUGEPAGE_SIZE, 0U, false)) {
+        return -7;
+    }
     if (kira_vkmem_selftest() != 0) return -8;
     if (kira_dyld4_layer3_selftest() != 0) return -9;
     if (kira_metal_vk_bda_selftest() != 0) return -10;

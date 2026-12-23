@@ -673,8 +673,8 @@ bool kira_vksync_stage_valid_for_queue(kira_vksync_queue_t queue,
  *   terminates: always (constant-time).
  *   effects:    none (pure).
  */
-static bool vksync_access_valid_for_usage(kira_vksync_usage_t usage,
-                                          kira_vksync_access2_t access_mask) {
+static inline bool vksync_access_valid_for_usage(kira_vksync_usage_t usage,
+                                                 kira_vksync_access2_t access_mask) {
     const kira_vksync_access2_t valid_access =
         KIRA_VKSYNC_ACCESS2_INDIRECT_COMMAND_READ |
         KIRA_VKSYNC_ACCESS2_INDEX_READ |
@@ -4055,6 +4055,47 @@ static int8_t vksync_barrier_cost_i8(const kira_vksync_barrier2_t *b,
 }
 
 /*
+ * Contract: vksync_hazard_pressure_i8
+ *   requires:   max_barriers > 0, barrier_count <= max_barriers,
+ *               high_cost_count <= barrier_count, xq_count <= barrier_count.
+ *   ensures:    returns deterministic 0-float INT8 hazard-pressure score in [0, 126]
+ *               reflecting barrier saturation, high-cost ratio, cross-queue ownership
+ *               transfer ratio, and coalescing relief; returns 127 fail-closed on
+ *               invalid counts or saturation overflow.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t vksync_hazard_pressure_i8(uint32_t barrier_count,
+                                        uint32_t max_barriers,
+                                        uint32_t high_cost_count,
+                                        uint32_t xq_count,
+                                        uint32_t coalesced_count) {
+    if (max_barriers == 0u ||
+        barrier_count > max_barriers ||
+        high_cost_count > barrier_count ||
+        xq_count > barrier_count) {
+        return 127;
+    }
+    if (barrier_count == 0u) {
+        return 0;
+    }
+
+    /* Fixed-point integer ratios scaled to [0, 64], [0, 32], [0, 24] */
+    const uint64_t fill_term = ((uint64_t)barrier_count * 64ULL) / (uint64_t)max_barriers;
+    const uint64_t heavy_term = ((uint64_t)high_cost_count * 32ULL) / (uint64_t)barrier_count;
+    const uint64_t xq_term = ((uint64_t)xq_count * 24ULL) / (uint64_t)barrier_count;
+    const uint64_t raw_score = fill_term + heavy_term + xq_term;
+
+    /* Coalescing relief bounded to [0, 16] */
+    const uint64_t denom = (uint64_t)barrier_count + (uint64_t)coalesced_count;
+    const uint64_t relief = (coalesced_count > 0u && denom > 0u)
+                                ? (((uint64_t)coalesced_count * 16ULL) / denom)
+                                : 0ULL;
+    const uint64_t pressure = (raw_score > relief) ? (raw_score - relief) : 0ULL;
+    return (pressure > 126ULL) ? (int8_t)126 : (int8_t)pressure;
+}
+
+/*
  * Contract: vksync_barrier_arena_grow
  *   requires:   arena != NULL && min_bytes >= KIRA_HUGEPAGE_SIZE.
  *   ensures:    allocates and chains a new 2 MiB HugePage-aligned slab (>= min_bytes,
@@ -5128,6 +5169,12 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         int8_t cost_heavy = 127;
         if (vksync_barrier_cost_i8(NULL, KIRA_VKSYNC_QUEUE_GRAPHICS, KIRA_VKSYNC_QUEUE_GRAPHICS) != 127 ||
             vksync_barrier_cost_i8(&b_bad, KIRA_VKSYNC_QUEUE_GRAPHICS, KIRA_VKSYNC_QUEUE_GRAPHICS) != 127 ||
+            vksync_hazard_pressure_i8(1u, 0u, 0u, 0u, 0u) != 127 ||
+            vksync_hazard_pressure_i8(5u, 4u, 0u, 0u, 0u) != 127 ||
+            vksync_hazard_pressure_i8(2u, 8u, 3u, 0u, 0u) != 127 ||
+            vksync_hazard_pressure_i8(0u, 8u, 0u, 0u, 0u) != 0 ||
+            vksync_hazard_pressure_i8(2u, 16u, 0u, 0u, 2u) >=
+                vksync_hazard_pressure_i8(2u, 16u, 2u, 1u, 0u) ||
             vksync_barrier_arena_append(&bar_arena, &b_bad,
                                         KIRA_VKSYNC_QUEUE_GRAPHICS,
                                         KIRA_VKSYNC_QUEUE_GRAPHICS, NULL) != KIRA_VKSYNC_ERR_INVALID_STAGE ||

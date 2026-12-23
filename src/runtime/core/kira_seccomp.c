@@ -1580,22 +1580,20 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
         return KIRA_SECCOMP_ERR_VERIFY;
     }
 
+    const bool is_x86_64 = (insns[1].k == (uint32_t)AUDIT_ARCH_X86_64);
+    const uint32_t nr_off = (uint32_t)offsetof(struct seccomp_data, nr);
+    bool seen_nr_load = false;
+    bool seen_x32_check = false;
+
     for (size_t pc = 0U; pc < len; ++pc) {
-        if (insns[pc].code == (BPF_RET | BPF_K) &&
-            !seccomp_ret_action_is_valid(insns[pc].k)) {
+        const struct sock_filter *f = &insns[pc];
+        if (f->code == (BPF_RET | BPF_K) && !seccomp_ret_action_is_valid(f->k)) {
             if (err_pc_out != NULL) {
                 *err_pc_out = pc;
             }
             return KIRA_SECCOMP_ERR_VERIFY;
         }
-    }
-
-    if (insns[1].k == (uint32_t)AUDIT_ARCH_X86_64) {
-        const uint32_t nr_off = (uint32_t)offsetof(struct seccomp_data, nr);
-        bool seen_nr_load = false;
-        bool seen_x32_check = false;
-        for (size_t pc = arch_ok_pc; pc < len; ++pc) {
-            const struct sock_filter *f = &insns[pc];
+        if (is_x86_64 && pc >= arch_ok_pc) {
             if (f->code == (BPF_LD | BPF_W | BPF_ABS) && f->k == nr_off) {
                 seen_nr_load = true;
             }
@@ -1634,15 +1632,59 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
                 return KIRA_SECCOMP_ERR_VERIFY;
             }
         }
-        if (!seen_x32_check) {
-            if (err_pc_out != NULL) {
-                *err_pc_out = arch_ok_pc;
-            }
-            return KIRA_SECCOMP_ERR_VERIFY;
+    }
+    if (is_x86_64 && !seen_x32_check) {
+        if (err_pc_out != NULL) {
+            *err_pc_out = arch_ok_pc;
         }
+        return KIRA_SECCOMP_ERR_VERIFY;
     }
 
     return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract:
+ *   requires:   insns == NULL or readable for len struct sock_filter entries
+ *   ensures:    returns bounded 0-float INT8 filter cost/risk score in [0, 127];
+ *               returns 127 (fail-closed) if insns == NULL, len == 0, or len > BPF_MAXINSNS;
+ *               penalizes large instruction counts, unconditional RET|A, and unmasked ALLOW density.
+ *   terminates: always (single pass bounded by len <= BPF_MAXINSNS)
+ *   effects:    none (pure, 0-float, 0 static .bss)
+ */
+static int8_t filter_cost_risk_i8(const struct sock_filter *insns, size_t len) {
+    if (insns == NULL || len == 0U || len > BPF_MAXINSNS) {
+        return 127;
+    }
+
+    int32_t score = (int32_t)(len / 64U);
+    size_t allow_rets = 0U;
+    size_t ret_a_count = 0U;
+
+    for (size_t pc = 0U; pc < len; ++pc) {
+        const uint16_t code = insns[pc].code;
+        if (code == (BPF_RET | BPF_K)) {
+            if ((insns[pc].k & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW) {
+                allow_rets++;
+            }
+        } else if (code == (BPF_RET | BPF_A)) {
+            ret_a_count++;
+        }
+    }
+
+    score += (int32_t)(ret_a_count * 40U);
+    if (allow_rets > 0U && len <= 8U) {
+        score += 12;
+    } else if (allow_rets > 16U) {
+        score += 16;
+    }
+    if (score < 0) {
+        return 0;
+    }
+    if (score > 127) {
+        return 127;
+    }
+    return (int8_t)score;
 }
 
 /* -------------------------------------------------------------------------
@@ -3558,6 +3600,11 @@ int kira_seccomp_selftest(void) {
     sd.args[2] = 102ULL; /* MADV_GUARD_INSTALL -> allowed */
     if (kira_seccomp_eval(madv_insns, madv_count, &sd, &ret, NULL) != KIRA_SECCOMP_OK ||
         ret != SECCOMP_RET_ALLOW) {
+        return KIRA_SECCOMP_ERR_EVAL;
+    }
+    if (filter_cost_risk_i8(NULL, 16U) != 127 ||
+        filter_cost_risk_i8(madv_insns, 0U) != 127 ||
+        filter_cost_risk_i8(madv_insns, madv_count) != 0) {
         return KIRA_SECCOMP_ERR_EVAL;
     }
 

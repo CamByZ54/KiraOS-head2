@@ -1486,7 +1486,7 @@ static void kira_vkpipe_slab_evict_tail(kira_vkpipe_slab_store_t *store) {
 /*
  * Contract: kira_vkpipe_slab_init
  *   requires:   store != NULL && uuid != NULL && max_entries > 0 && max_bytes > 0.
- *   ensures:    initializes 256-bit keyed slab store with 2 MiB HugePage-tiered
+ *   ensures:    initializes 256-bit keyed slab store with mTHP/HugePage-tiered
  *               bucket table and Khronos GPU header.
  *   terminates: always (constant-time).
  *   effects:    zeroes *store, allocates store->bucket_arena, sets limits.
@@ -1513,7 +1513,8 @@ kira_vkpipe_status_t kira_vkpipe_slab_init(
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     size_t bbytes = bcount * sizeof(kira_vkpipe_slab_entry_t *);
-    if (!kira_huge_alloc_tier(bbytes, KIRA_HUGE_TIER_2M, true, &store->bucket_arena) ||
+    kira_huge_tier_t btier = kira_huge_select_tier(bbytes);
+    if (!kira_huge_alloc_tier(bbytes, btier, true, &store->bucket_arena) ||
         !kira_huge_truss_buf_valid(&store->bucket_arena, bbytes)) {
         kira_huge_free(&store->bucket_arena);
         return KIRA_VKPIPE_ERR_NO_MEM;
@@ -2240,7 +2241,7 @@ static void kira_vkpipe_evict_tail(kira_vkpipe_cache_t *cache) {
 /*
  * Contract: kira_vkpipe_init
  *   requires:   cache != NULL && uuid != NULL && max_entries > 0 && max_bytes > 0.
- *   ensures:    initializes pipeline cache with 2 MiB HugePage-tiered bucket
+ *   ensures:    initializes pipeline cache with mTHP/HugePage-tiered bucket
  *               table and GPU header.
  *   terminates: always (constant-time).
  *   effects:    allocates cache->bucket_arena and initializes *cache.
@@ -2268,7 +2269,8 @@ kira_vkpipe_status_t kira_vkpipe_init(
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     size_t bbytes = bcount * sizeof(kira_vkpipe_entry_t *);
-    if (!kira_huge_alloc_tier(bbytes, KIRA_HUGE_TIER_2M, true, &cache->bucket_arena) ||
+    kira_huge_tier_t btier = kira_huge_select_tier(bbytes);
+    if (!kira_huge_alloc_tier(bbytes, btier, true, &cache->bucket_arena) ||
         !kira_huge_truss_buf_valid(&cache->bucket_arena, bbytes)) {
         kira_huge_free(&cache->bucket_arena);
         return KIRA_VKPIPE_ERR_NO_MEM;
@@ -4162,32 +4164,39 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             return KIRA_VKPIPE_ERR_CORRUPT_DATA;
         }
 
-        kira_vkpipe_digest_ring_t ring;
-        kira_vkpipe_digest_ring_init(&ring);
+        kira_huge_buf_t ring_buf = { 0 };
+        if (!kira_huge_alloc(sizeof(kira_vkpipe_digest_ring_t), true, &ring_buf) ||
+            !kira_huge_truss_buf_valid(&ring_buf, sizeof(kira_vkpipe_digest_ring_t))) {
+            kira_huge_free(&ring_buf);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        kira_vkpipe_digest_ring_t *ring = (kira_vkpipe_digest_ring_t *)ring_buf.ptr;
+        kira_vkpipe_digest_ring_init(ring);
         for (uint32_t i = 0u; i < KIRA_VKPIPE_DIGEST_RING_CAP + 5u; ++i) {
             const uint32_t sm = (i & 1u) ? KIRA_VKPIPE_STAGE_COMPUTE : KIRA_VKPIPE_STAGE_VERTEX;
             const int8_t c = kira_vkpipe_transition_cost_i8(sm, 4096u + (uint64_t)i * 64u, (i & 2u) != 0u);
-            if (kira_vkpipe_digest_ring_push(&ring, sm, state_hash + i, 4096u + (uint64_t)i * 64u, c) !=
+            if (kira_vkpipe_digest_ring_push(ring, sm, state_hash + i, 4096u + (uint64_t)i * 64u, c) !=
                 KIRA_VKPIPE_OK) {
+                kira_huge_free(&ring_buf);
                 kira_vkpipe_slab_destroy(&dst);
                 kira_vkpipe_slab_destroy(&store);
                 return KIRA_VKPIPE_ERR_CORRUPT_DATA;
             }
         }
-        if (ring.valid_count != KIRA_VKPIPE_DIGEST_RING_CAP ||
-            !kira_vkpipe_digest_ring_verify(&ring)) {
-            kira_vkpipe_slab_destroy(&dst);
-            kira_vkpipe_slab_destroy(&store);
-            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        bool ring_ok = (ring->valid_count == KIRA_VKPIPE_DIGEST_RING_CAP &&
+                        kira_vkpipe_digest_ring_verify(ring));
+        if (ring_ok) {
+            ring->entries[2].cost_i8 ^= 1;
+            ring_ok = !kira_vkpipe_digest_ring_verify(ring);
+            ring->entries[2].cost_i8 ^= 1;
+            if (ring_ok) {
+                ring_ok = kira_vkpipe_digest_ring_verify(ring);
+            }
         }
-        ring.entries[2].cost_i8 ^= 1;
-        if (kira_vkpipe_digest_ring_verify(&ring)) {
-            kira_vkpipe_slab_destroy(&dst);
-            kira_vkpipe_slab_destroy(&store);
-            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
-        }
-        ring.entries[2].cost_i8 ^= 1;
-        if (!kira_vkpipe_digest_ring_verify(&ring)) {
+        kira_huge_free(&ring_buf);
+        if (!ring_ok) {
             kira_vkpipe_slab_destroy(&dst);
             kira_vkpipe_slab_destroy(&store);
             return KIRA_VKPIPE_ERR_CORRUPT_DATA;

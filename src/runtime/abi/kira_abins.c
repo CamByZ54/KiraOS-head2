@@ -652,6 +652,35 @@ int kira_abins_register_lib(kira_abins_ctx_t *ctx,
 }
 
 /*
+ * Contract: abins_ctx_lookup_hashed
+ *   requires:   ctx is non-NULL and valid; ns_id < KIRA_ABINS_MAX_NS;
+ *               name is non-NULL with 1 <= name_len < KIRA_ABINS_NAME_MAX;
+ *               name_hash == kira_abins_siphash24(name, name_len, ctx->sip_key).
+ *   ensures:    returns matching occupied slot pointer in ctx->ext_libs or ctx->libs,
+ *               or NULL if absent.
+ *   terminates: always, in at most (ext_lib_cap + KIRA_ABINS_MAX_LIBS) probe steps.
+ *   effects:    pure; read-only lookup.
+ */
+static inline const kira_abins_lib_t *abins_ctx_lookup_hashed(const kira_abins_ctx_t *ctx,
+                                                              uint32_t ns_id,
+                                                              uint64_t name_hash,
+                                                              const char *name,
+                                                              size_t name_len) {
+    if (ctx->ext_libs != NULL) {
+        const kira_abins_lib_t *ext_hit = abins_table_lookup(
+            ctx->ext_libs, ctx->ext_lib_cap, ns_id, name_hash, name, name_len);
+        if (ext_hit != NULL) {
+            return ext_hit;
+        }
+    }
+    if (ctx->lib_count > 0u) {
+        return abins_table_lookup(ctx->libs, KIRA_ABINS_MAX_LIBS,
+                                  ns_id, name_hash, name, name_len);
+    }
+    return NULL;
+}
+
+/*
  * Contract: kira_abins_lookup_lib
  *   requires:   ctx is non-NULL, aligned, initialized; ns_id < KIRA_ABINS_MAX_NS;
  *               name is non-NULL with 1 <= strlen(name) < KIRA_ABINS_NAME_MAX.
@@ -679,19 +708,7 @@ const kira_abins_lib_t *kira_abins_lookup_lib(const kira_abins_ctx_t *ctx,
     }
 
     uint64_t name_hash = kira_abins_siphash24((const uint8_t *)name, name_len, ctx->sip_key);
-
-    if (ctx->ext_libs != NULL) {
-        const kira_abins_lib_t *ext_hit = abins_table_lookup(
-            ctx->ext_libs, ctx->ext_lib_cap, ns_id, name_hash, name, name_len);
-        if (ext_hit != NULL) {
-            return ext_hit;
-        }
-    }
-    if (ctx->lib_count > 0u) {
-        return abins_table_lookup(ctx->libs, KIRA_ABINS_MAX_LIBS,
-                                  ns_id, name_hash, name, name_len);
-    }
-    return NULL;
+    return abins_ctx_lookup_hashed(ctx, ns_id, name_hash, name, name_len);
 }
 
 /*
@@ -774,17 +791,8 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
     /* 6. Lookup pinned library record via SipHash-2-4 (reusing validated ctx/ns/name_len) */
     uint64_t name_hash = kira_abins_siphash24(
         (const uint8_t *)req->lib_name, lib_name_len, ctx->sip_key);
-    const kira_abins_lib_t *lib = NULL;
-    if (ctx->ext_libs != NULL) {
-        lib = abins_table_lookup(ctx->ext_libs, ctx->ext_lib_cap,
-                                 req->target_ns, name_hash,
-                                 req->lib_name, lib_name_len);
-    }
-    if (lib == NULL && ctx->lib_count > 0u) {
-        lib = abins_table_lookup(ctx->libs, KIRA_ABINS_MAX_LIBS,
-                                 req->target_ns, name_hash,
-                                 req->lib_name, lib_name_len);
-    }
+    const kira_abins_lib_t *lib = abins_ctx_lookup_hashed(
+        ctx, req->target_ns, name_hash, req->lib_name, lib_name_len);
     if (lib == NULL) {
         return KIRA_ABINS_ERR_NOT_FOUND;
     }
@@ -822,9 +830,10 @@ int kira_abins_validate_open_policy(const kira_abins_ctx_t *ctx,
  */
 int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
                                         const kira_abins_open_req_t *req) {
+    size_t lib_name_len = 0u;
     if (!abins_ctx_is_valid(ctx) ||
         !abins_ptr_is_aligned(req, _Alignof(kira_abins_open_req_t)) ||
-        !abins_lib_name_is_valid(req->lib_name, NULL)) {
+        !abins_lib_name_is_valid(req->lib_name, &lib_name_len)) {
         return (int8_t)127;
     }
 
@@ -864,7 +873,10 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
                 (caller->allow_mask & (1u << req->target_ns)) == 0u) {
                 score += 48;
             }
-            const kira_abins_lib_t *lib = kira_abins_lookup_lib(ctx, req->target_ns, req->lib_name);
+            uint64_t name_hash = kira_abins_siphash24(
+                (const uint8_t *)req->lib_name, lib_name_len, ctx->sip_key);
+            const kira_abins_lib_t *lib = abins_ctx_lookup_hashed(
+                ctx, req->target_ns, name_hash, req->lib_name, lib_name_len);
             if (lib == NULL) {
                 score += 40;
             } else {
@@ -900,8 +912,8 @@ int8_t kira_abins_score_open_anomaly_i8(const kira_abins_ctx_t *ctx,
  *   requires:   ctx is valid; buf is a valid kira_huge_buf_t with at least
  *               sizeof(kira_abins_lib_t) bytes (supports 2 MiB+ arenas, no 4 MiB cap).
  *   ensures:    computes the largest power-of-two entry capacity fitting within
- *               buf->mapped_len (or KIRA_HUGEPAGE_SIZE if heap-backed when >= 2 MiB)
- *               and binds buf->ptr to ctx->ext_libs via kira_abins_ctx_set_ext_libs.
+ *               buf->mapped_len (or buf_bytes when heap-backed)
+ *               and binds buf->ptr to ctx->ext_libs via lazy MADV_DONTNEED or zero-init.
  *   terminates: always, in at most 32 bit-shift iterations.
  *   effects:    mutates *ctx and zeroes bound table entries on KIRA_ABINS_OK.
  */
