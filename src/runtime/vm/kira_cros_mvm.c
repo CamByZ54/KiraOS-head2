@@ -44,21 +44,26 @@ static uint64_t sat_add_u64(uint64_t a, uint64_t b) {
  * effects:  mutates *val
  */
 static inline void sat_inc_u64(uint64_t *val) {
-    if (*val < UINT64_MAX) {
+    if (val != NULL && *val < UINT64_MAX) {
         (*val)++;
     }
 }
 
 /*
  * Allocate 2 MiB MADV_HUGEPAGE-backed guest RAM via kira_huge_alloc_tier
- * with no 4 MiB cap, enforcing 2 MiB alignment and zero-initialization.
+ * with no 4 MiB cap, enforcing 2 MiB alignment when mmap-backed and zero-initialization.
  * requires: out != NULL; bytes >= KIRA_HUGEPAGE_SIZE
- * ensures:  returns true iff *out is valid, 2 MiB-aligned, and mapped_len >= bytes
+ * ensures:  returns true iff *out is valid, >= bytes, and 2 MiB-aligned when
+ *           mmap-backed (mapped_len > 0); leaves *out zeroed on failure
  * terminates: O(1)
  * effects:  maps anonymous memory into *out (or leaves *out zeroed on failure)
  */
 static bool mvm_alloc_guest_ram_2m(size_t bytes, kira_huge_buf_t *out) {
-    if (out == NULL || bytes < KIRA_HUGEPAGE_SIZE) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (bytes < KIRA_HUGEPAGE_SIZE) {
         return false;
     }
     size_t aligned = kira_huge_align_up(bytes, KIRA_HUGEPAGE_SIZE);
@@ -66,6 +71,7 @@ static bool mvm_alloc_guest_ram_2m(size_t bytes, kira_huge_buf_t *out) {
         return false;
     }
     if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, out)) {
+        memset(out, 0, sizeof(*out));
         return false;
     }
     if (!kira_huge_truss_buf_valid(out, aligned)) {
@@ -84,7 +90,7 @@ static bool mvm_alloc_guest_ram_2m(size_t bytes, kira_huge_buf_t *out) {
 /*
  * Reclaim a page-aligned [offset, offset + len) slice of guest RAM via MADV_DONTNEED.
  * requires: buf != NULL && buf->ptr != NULL && buf->mapped_len > 0;
- *           len > 0, offset + len <= buf->mapped_len, page-aligned offset
+ *           len > 0, offset + len <= buf->mapped_len, page-aligned offset and len
  * ensures:  returns true iff MADV_DONTNEED succeeded for the validated slice
  * terminates: O(1)
  * effects:  discards physical pages in [buf->ptr + offset, buf->ptr + offset + len)
@@ -99,7 +105,8 @@ static bool mvm_reclaim_guest_ram_2m(kira_huge_buf_t *buf, size_t offset, size_t
     if (!kira_huge_truss_buf_valid(buf, offset + len)) {
         return false;
     }
-    if ((offset & (size_t)(KIRA_MVM_PAGE_SIZE - 1ULL)) != 0u) {
+    const size_t page_mask = (size_t)(KIRA_MVM_PAGE_SIZE - 1ULL);
+    if ((offset & page_mask) != 0u || (len & page_mask) != 0u) {
         return false;
     }
     return kira_huge_dontneed((uint8_t *)buf->ptr + offset, len);
@@ -190,6 +197,9 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
  * effects:  none (pure)
  */
 static bool digest_is_all_zero(const uint8_t digest[KIRA_MVM_DIGEST_LEN]) {
+    if (digest == NULL) {
+        return true;
+    }
     uint8_t acc = 0u;
     for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
         acc |= digest[i];
@@ -205,6 +215,9 @@ static bool digest_is_all_zero(const uint8_t digest[KIRA_MVM_DIGEST_LEN]) {
  */
 static bool digest_ct_equal(const uint8_t a[KIRA_MVM_DIGEST_LEN],
                             const uint8_t b[KIRA_MVM_DIGEST_LEN]) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
     uint8_t diff = 0u;
     for (size_t i = 0u; i < KIRA_MVM_DIGEST_LEN; ++i) {
         diff |= (uint8_t)(a[i] ^ b[i]);
@@ -346,13 +359,16 @@ kira_mvm_err_t kira_mvm_cap_gate(kira_mvm_ctx_t *ctx,
     guest->vboot.verified     = 0u;
     guest->vboot.dm_verity_ok = 0u;
 
+    memset(guest->rootfs_path, 0, sizeof(guest->rootfs_path));
     memcpy(guest->rootfs_path, req->rootfs_path, path_len);
-    guest->rootfs_path[path_len] = '\0';
-    guest->ram_mib               = req->requested_ram_mib;
-    guest->open_flags            = req->open_flags;
-    guest->cap_gated             = 1u;
-    guest->must_freeze_android   = freeze_android;
-    guest->balloon.guest_ram_bytes = guest_ram_bytes;
+    guest->rootfs_path[path_len]         = '\0';
+    guest->ram_mib                       = req->requested_ram_mib;
+    guest->open_flags                    = req->open_flags;
+    guest->cap_gated                     = 1u;
+    guest->must_freeze_android           = freeze_android;
+    guest->balloon.guest_ram_bytes       = guest_ram_bytes;
+    guest->balloon.current_balloon_bytes = 0u;
+    guest->balloon.target_balloon_bytes  = 0u;
 
     out_decision->granted_ram_mib   = req->requested_ram_mib;
     out_decision->nofollow_enforced = 1u;
@@ -759,14 +775,83 @@ int kira_mvm_selftest(void) {
             kira_huge_free(&guest_arena);
             return -31;
         }
-        /* Out-of-bounds or unaligned reclaim must fail closed */
+        /* Out-of-bounds or unaligned offset/len reclaim must fail closed */
         if (mvm_reclaim_guest_ram_2m(&guest_arena, guest_arena.mapped_len, KIRA_MVM_PAGE_SIZE) ||
-            mvm_reclaim_guest_ram_2m(&guest_arena, 1u, KIRA_MVM_PAGE_SIZE)) {
+            mvm_reclaim_guest_ram_2m(&guest_arena, 1u, KIRA_MVM_PAGE_SIZE) ||
+            mvm_reclaim_guest_ram_2m(&guest_arena, 0u, 1u)) {
             kira_huge_free(&guest_arena);
             return -32;
         }
     }
     kira_huge_free(&guest_arena);
+
+    /* 8. Negative regressions: zeroed failure out-buf, path/flag/vBoot/balloon fail-closed */
+    kira_huge_buf_t dirty_buf;
+    dirty_buf.ptr = (void *)(uintptr_t)0x1u;
+    dirty_buf.mapped_len = 1234u;
+    dirty_buf.hugepage_hint = true;
+    if (mvm_alloc_guest_ram_2m(KIRA_MVM_PAGE_SIZE, &dirty_buf) ||
+        dirty_buf.ptr != NULL || dirty_buf.mapped_len != 0u || dirty_buf.hugepage_hint) {
+        return -33;
+    }
+
+    static const char bad_rootfs[][32] = {
+        "var/lib/kira/mvm/rootfs.img",
+        "/",
+        "///",
+        "/etc/shadow",
+        "//etc/shadow",
+        "/var/lib/kira/./rootfs.img",
+        "/var/lib/kira\\rootfs.img",
+        "/var/lib/\x01rootfs.img"
+    };
+    kira_mvm_cap_req_t null_path_req = {
+        NULL,
+        KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+        256u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &null_path_req, &dec) == KIRA_MVM_OK || dec.allowed != 0u) {
+        return -34;
+    }
+    for (size_t i = 0u; i < sizeof(bad_rootfs) / sizeof(bad_rootfs[0]); ++i) {
+        kira_mvm_cap_req_t bad_req = {
+            bad_rootfs[i],
+            KIRA_MVM_OPEN_NOFOLLOW | KIRA_MVM_OPEN_RDONLY,
+            256u
+        };
+        if (kira_mvm_cap_gate(&ctx, 0u, &bad_req, &dec) == KIRA_MVM_OK || dec.allowed != 0u) {
+            return -34;
+        }
+    }
+
+    kira_mvm_cap_req_t bad_flags_req = {
+        "/var/lib/kira/mvm/cros-b/rootfs.img",
+        KIRA_MVM_OPEN_NOFOLLOW | 0x80u,
+        256u
+    };
+    if (kira_mvm_cap_gate(&ctx, 0u, &bad_flags_req, &dec) != KIRA_MVM_ERR_INVALID) {
+        return -35;
+    }
+
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 5u, 9u, NULL, good_digest) != KIRA_MVM_ERR_BAD_DIGEST ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u) {
+        return -36;
+    }
+    vb->slot_index = 2u;
+    vb->dm_verity_ok = 1u;
+    if (kira_mvm_vboot_verify(vb, 5u, 9u, good_digest, good_digest) != KIRA_MVM_ERR_INVALID ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u) {
+        return -37;
+    }
+    vb->slot_index = 0u;
+    if (kira_mvm_vboot_fallback_slot(vb, 0u) != KIRA_MVM_ERR_INVALID ||
+        kira_mvm_vboot_fallback_slot(vb, KIRA_MVM_MAX_TRIES + 1u) != KIRA_MVM_ERR_INVALID) {
+        return -38;
+    }
+    if (kira_mvm_balloon_step(NULL) != 0u) {
+        return -39;
+    }
 
     return 0;
 }
@@ -1055,6 +1140,11 @@ int kira_w47_virtiofs_sandbox_selftest(void) {
 static bool trapvmm_is_valid_ctx(const kira_trapvmm_t *vmm) {
     return (vmm != NULL &&
             vmm->magic == KIRA_TRAPVMM_MAGIC &&
+            vmm->hw_caps.cpu_cores > 0u &&
+            vmm->hw_caps.cpu_threads >= vmm->hw_caps.cpu_cores &&
+            vmm->hw_caps.host_ram_mib >= KIRA_MVM_MIN_HOST_RAM_MIB &&
+            vmm->in_kernel_irqchip <= 1u &&
+            vmm->vfio_passthrough_allowed <= 1u &&
             (uint32_t)vmm->tier <= (uint32_t)KIRA_TRAPVMM_TIER2_FULL_VMM &&
             (uint32_t)vmm->active_profile <= (uint32_t)KIRA_TRAPVMM_PROFILE_KVM_VFIO_FULL &&
             (uint32_t)vmm->gpu_path <= (uint32_t)KIRA_TRAPVMM_GPU_VFIO_PASSTHROUGH &&
@@ -1836,6 +1926,47 @@ int kira_trapvmm_selftest(void) {
     vmm.stats.rejected_unmapped = 0u;
     if (trapvmm_score_exit_anomaly_i8(&vmm) != 0) {
         return -15;
+    }
+
+    /* 6. Negative regressions: invalid init, bounds, straddling, privileged MSR */
+    kira_trapvmm_hw_caps_t bad_caps = { 4u, 2u, 4096u, 512u, 1u, 1u, 1u, 1u, 0u };
+    if (kira_trapvmm_init(NULL, &g3240_caps) != -EINVAL ||
+        kira_trapvmm_init(&vmm, &bad_caps) != -EINVAL) {
+        return -16;
+    }
+    if (kira_trapvmm_init(&vmm, &tier2_caps) != 0 ||
+        kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     0xFE000000ULL, 0ULL,
+                                     KIRA_TRAPVMM_ACCESS_READ, 20u) != -EINVAL ||
+        kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_PIO,
+                                     0xFFFFULL, 2ULL,
+                                     KIRA_TRAPVMM_ACCESS_READ, 21u) != -EOVERFLOW ||
+        kira_trapvmm_allow_msr(&vmm, 0xC0000080u, KIRA_TRAPVMM_ACCESS_READ) != -EPERM) {
+        return -17;
+    }
+    if (kira_trapvmm_register_region(&vmm, KIRA_TRAPVMM_SPACE_MMIO,
+                                     0xFE000000ULL, 0x1000ULL,
+                                     KIRA_TRAPVMM_ACCESS_RW, 22u) != 0) {
+        return -18;
+    }
+    kira_trapvmm_exit_t straddle_mmio = {
+        KIRA_TRAPVMM_EXIT_MMIO, KIRA_TRAPVMM_ACCESS_READ,
+        0xFE000FFEU, 4u, 0ULL
+    };
+    kira_trapvmm_exit_t bad_width_mmio = {
+        KIRA_TRAPVMM_EXIT_MMIO, KIRA_TRAPVMM_ACCESS_READ,
+        0xFE000000ULL, 3u, 0ULL
+    };
+    kira_trapvmm_exit_t bad_rw_mmio = {
+        KIRA_TRAPVMM_EXIT_MMIO, KIRA_TRAPVMM_ACCESS_RW,
+        0xFE000000ULL, 4u, 0ULL
+    };
+    if (kira_trapvmm_dispatch_exit(&vmm, &straddle_mmio, &res) != -EPERM ||
+        kira_trapvmm_dispatch_exit(&vmm, &bad_width_mmio, &res) != -EINVAL ||
+        kira_trapvmm_dispatch_exit(&vmm, &bad_rw_mmio, &res) != -EINVAL ||
+        kira_trapvmm_dispatch_exit(&vmm, NULL, &res) != -EINVAL ||
+        res.action != KIRA_TRAPVMM_ACT_REJECT_FAULT) {
+        return -19;
     }
 
     return 0;

@@ -3539,6 +3539,10 @@ static kira_vksync_status_t vksync_barrier_validate(
     if (graph == NULL || b == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
+    if (graph->pass_count > KIRA_VKSYNC_MAX_PASSES ||
+        graph->resource_count > KIRA_VKSYNC_MAX_RESOURCES) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
     if (b->dst_pass >= graph->pass_count ||
         (b->src_pass != KIRA_VKSYNC_INVALID_ID && b->src_pass >= graph->pass_count) ||
         b->resource_id >= graph->resource_count) {
@@ -4126,6 +4130,7 @@ static kira_vksync_status_t vksync_barrier_arena_grow(vksync_barrier_arena_t *ar
                                              KIRA_VKSYNC_BARRIER_REC_ALIGN);
     const size_t eff_bytes = (buf.mapped_len > 0u) ? buf.mapped_len : slab_bytes;
     if (hdr_sz == 0u || eff_bytes <= hdr_sz ||
+        eff_bytes > SIZE_MAX - arena->total_mapped_bytes ||
         (eff_bytes - hdr_sz) < sizeof(vksync_barrier_rec_t)) {
         kira_huge_free(&buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
@@ -4282,6 +4287,9 @@ static kira_vksync_status_t vksync_barrier_arena_get(const vksync_barrier_arena_
     const vksync_barrier_slab_t *cur = arena->head;
     size_t guard = 0u;
     while (cur != NULL && guard < KIRA_VKSYNC_ARENA_MAX_SLAB_COUNT) {
+        if (cur->buf.ptr == NULL || cur->used_recs > cur->capacity_recs) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
         if (rem < (uint64_t)cur->used_recs) {
             const uint8_t *base = (const uint8_t *)cur->buf.ptr + cur->data_offset;
             const vksync_barrier_rec_t *recs = (const vksync_barrier_rec_t *)base;

@@ -2003,7 +2003,7 @@ kira_vkmem_status_t kira_vkmem_res_bind(
     uint64_t pipeline_key_lo,
     bool pinned,
     kira_vkmem_res_handle_t *out_handle) {
-    if (tbl == NULL || !tbl->initialized || tbl->pool == NULL ||
+    if (tbl == NULL || !tbl->initialized || tbl->slots == NULL || tbl->pool == NULL ||
         !tbl->pool->initialized || alloc_id == KIRA_VKMEM_INVALID_ID ||
         out_handle == NULL) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
@@ -2111,7 +2111,7 @@ kira_vkmem_status_t kira_vkmem_res_advance_timeline(
     uint64_t retired_seq,
     int8_t pressure_q7,
     uint32_t *out_reclaimed) {
-    if (tbl == NULL || !tbl->initialized || tbl->pool == NULL ||
+    if (tbl == NULL || !tbl->initialized || tbl->slots == NULL || tbl->pool == NULL ||
         !tbl->pool->initialized) {
         return KIRA_VKMEM_ERR_INVALID_ARG;
     }
@@ -2807,6 +2807,10 @@ static void kira_vkmem_ext_bucket_remove(
     if (b >= KIRA_VKMEM_EXT_BUCKETS) {
         return;
     }
+    if ((n->free_prev != NULL && n->free_prev->free_next != n) ||
+        (n->free_next != NULL && n->free_next->free_prev != n)) {
+        return;
+    }
     if (n->free_prev != NULL) {
         n->free_prev->free_next = n->free_next;
     } else {
@@ -3185,6 +3189,12 @@ static kira_vkmem_status_t kira_vkmem_extpool_free(
     uint64_t start_vpn = node->start_vpn;
     uint64_t end_vpn = node->end_vpn;
 
+    if (ep->active_extents == 0u || ep->active_bytes < freed_sz ||
+        ep->free_bytes > UINT64_MAX - freed_sz ||
+        ep->free_extents == UINT64_MAX) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+
     kira_vkmem_vpn_tree_remove(&ep->vpn_root, node);
     node->in_use = false;
     node->site_tag = 0u;
@@ -3198,7 +3208,8 @@ static kira_vkmem_status_t kira_vkmem_extpool_free(
         kira_vkmem_ext_node_t *left = kira_vkmem_vpn_tree_find_overlap(
             ep->vpn_root, node->start_vpn - 1u, node->start_vpn - 1u);
         if (left != NULL && left->magic == KIRA_VKMEM_EXT_MAGIC_LIVE &&
-            !left->in_use && left->end_vpn + 1u == node->start_vpn &&
+            !left->in_use && left->end_vpn < UINT64_MAX &&
+            left->end_vpn + 1u == node->start_vpn &&
             left->size <= UINT64_MAX - node->size) {
             kira_vkmem_ext_bucket_remove(ep, left);
             kira_vkmem_vpn_tree_remove(&ep->vpn_root, left);

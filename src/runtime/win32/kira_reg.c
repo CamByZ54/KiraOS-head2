@@ -6252,15 +6252,25 @@ static int reg_nt_mutlog_append(kira_nt_mutation_log_t *log, uint32_t op_type,
 /*
  * Contract: reg_nt_mutlog_flush_atomic
  *   requires:   log != NULL && path != NULL && path[0] != '\0'.
- *   ensures:    persists append-only RWF_ATOMIC-framed log to path using a temp file created
- *               with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW + fsync + atomic rename
- *               (portable safe fallback where pwritev2(RWF_ATOMIC) is unavailable).
+ *   ensures:    validates path with reg_is_safe_path (no traversal/control chars),
+ *               refuses pre-existing symlinks or non-regular files via lstat, and
+ *               persists append-only RWF_ATOMIC-framed log to path using a temp file created
+ *               with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC + EINTR-safe fsync
+ *               + atomic rename (portable safe fallback where pwritev2(RWF_ATOMIC) is unavailable).
  *   terminates: bounded by 16 temp-name attempts and log->used_bytes.
  *   effects:    writes filesystem atomically.
  */
 static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const char *path) {
-    if (!log || !log->buf.ptr || !path || path[0] == '\0') {
+    if (!log || !log->buf.ptr || !reg_is_safe_path(path)) {
         return KIRA_REG_ERR_ARGS;
+    }
+    struct stat lst;
+    if (lstat(path, &lst) == 0) {
+        if (S_ISLNK(lst.st_mode) || !S_ISREG(lst.st_mode)) {
+            return KIRA_REG_ERR_IO;
+        }
+    } else if (errno != ENOENT) {
+        return KIRA_REG_ERR_IO;
     }
     size_t path_len = strlen(path);
     if (path_len > SIZE_MAX - 32u) {
@@ -6279,7 +6289,10 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
             free(tmp_path);
             return KIRA_REG_ERR_OVERFLOW;
         }
-        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        do {
+            fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      (mode_t)0600);
+        } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
             break;
         }
@@ -6312,8 +6325,14 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
         p += (size_t)w;
         rem -= (size_t)w;
     }
-    if (rc == KIRA_REG_OK && fsync(fd) != 0) {
-        rc = KIRA_REG_ERR_IO;
+    if (rc == KIRA_REG_OK) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = KIRA_REG_ERR_IO;
+            break;
+        }
     }
     if (close(fd) != 0 && rc == KIRA_REG_OK) {
         rc = KIRA_REG_ERR_IO;
@@ -6386,7 +6405,7 @@ static int reg_nt_mutlog_replay(const kira_nt_mutation_log_t *log,
             return KIRA_REG_ERR_OVERFLOW;
         }
         uint32_t kv_len = f.key_len + f.val_len;
-        if (kv_len > UINT32_MAX - 7u) {
+        if (kv_len > UINT32_MAX - 12u) {
             return KIRA_REG_ERR_OVERFLOW;
         }
         uint32_t aligned_kv = reg_align_up8_u32(kv_len);
@@ -7128,6 +7147,25 @@ int kira_hive_v2_selftest(void) {
         reg_nt_lh_index_free(&lh_idx);
         reg_nt_arena_free(&nt_arena);
         return -54;
+    }
+
+    /* Negative regression checks: path traversal on atomic log flush & malformed hive index */
+    if (reg_nt_mutlog_flush_atomic(&mlog, "../escape.bin") != KIRA_REG_ERR_ARGS ||
+        reg_nt_mutlog_flush_atomic(&mlog, "/tmp/../escape.bin") != KIRA_REG_ERR_ARGS ||
+        reg_nt_mutlog_flush_atomic(&mlog, "") != KIRA_REG_ERR_ARGS) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -55;
+    }
+    uint8_t tiny_hive[16];
+    memset(tiny_hive, 0, sizeof(tiny_hive));
+    if (kira_nt_hive_validate_index(NULL, 0u, 0u, 4u) != KIRA_REG_ERR_ARGS ||
+        kira_nt_hive_validate_index(tiny_hive, sizeof(tiny_hive), 0u, 4u) != KIRA_REG_ERR_SYNTAX) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -56;
     }
 
     reg_nt_mutlog_free(&mlog);

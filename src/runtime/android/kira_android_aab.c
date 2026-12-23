@@ -155,10 +155,35 @@ const char *kira_aab_strerror(int err) {
     }
 }
 
+static int kira_aab_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+static bool kira_aab_has_encoded_traversal(const char *s) {
+    for (size_t i = 0U; s[i] != '\0' && s[i + 1U] != '\0' && s[i + 2U] != '\0'; i++) {
+        if (s[i] == '%') {
+            int hi = kira_aab_hex_val((unsigned char)s[i + 1U]);
+            int lo = kira_aab_hex_val((unsigned char)s[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned int byte = (unsigned int)((hi << 4) | lo);
+                if (byte == 0x00U || byte == 0x2EU || byte == 0x2FU || byte == 0x5CU) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /*
  * Contract: kira_aab_path_is_safe
  *   requires:   none (returns false if path == NULL or empty).
- *   ensures:    rejects leading '-', "..", control bytes, and POSIX shell metacharacters.
+ *   ensures:    rejects leading '-', '~', '#', "..", encoded %00/%2e/%2f/%5c,
+ *               control bytes, and POSIX shell metacharacters.
  *   terminates: O(strlen(path)).
  *   effects:    none (pure).
  */
@@ -169,7 +194,7 @@ bool kira_aab_path_is_safe(const char *path) {
     if (path[0] == '-' || path[0] == '~' || path[0] == '#') {
         return false;
     }
-    if (strstr(path, "..") != NULL) {
+    if (strstr(path, "..") != NULL || kira_aab_has_encoded_traversal(path)) {
         return false;
     }
     for (size_t i = 0U; path[i] != '\0'; i++) {

@@ -84,6 +84,11 @@ static inline bool abins_ctx_is_valid(const kira_abins_ctx_t *ctx) {
         ctx->ext_lib_count > ctx->ext_lib_cap) {
         return false;
     }
+#if SIZE_MAX <= UINT32_MAX
+    if ((size_t)ctx->ext_lib_cap > (SIZE_MAX / sizeof(kira_abins_lib_t))) {
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -429,6 +434,9 @@ static const kira_abins_lib_t *abins_table_lookup(const kira_abins_lib_t *table,
         if (slot->occupied == 0u) {
             return NULL;
         }
+        if (slot->occupied != 1u) {
+            return NULL;
+        }
         if (slot->name_hash == name_hash &&
             slot->ns_id == ns_id &&
             memcmp(slot->name, name, name_len) == 0 &&
@@ -478,6 +486,9 @@ static int abins_table_insert(kira_abins_lib_t *table,
         kira_abins_lib_t *slot = &table[idx];
 
         if (slot->occupied != 0u) {
+            if (slot->occupied != 1u) {
+                return KIRA_ABINS_ERR_INVAL;
+            }
             if (slot->ns_id == ns_id &&
                 slot->name_hash == name_hash &&
                 memcmp(slot->name, name, name_len) == 0 &&
@@ -1307,6 +1318,44 @@ int kira_abins_selftest(void) {
     req.team_id_hash ^= 1ULL;
     if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_TEAM_MISMATCH) {
         return 26;
+    }
+    req.team_id_hash = team_linux;
+
+    /* 12. Negative regressions: SipHash NULL guards, path traversal variants,
+     * symlink/non-regular modes, and lib_name traversal */
+    if (kira_abins_siphash24(NULL, 8u, tv_key) != 0ULL ||
+        kira_abins_siphash24(tv_msg15, 8u, NULL) != 0ULL) {
+        return 28;
+    }
+    req.resolved_path = "/usr//lib/libc.so.6";
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_PATH) {
+        return 29;
+    }
+    req.resolved_path = "/usr/lib/libc.so.6/";
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_PATH) {
+        return 30;
+    }
+    req.resolved_path = "/usr\\lib\\libc.so.6";
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_PATH) {
+        return 31;
+    }
+    req.resolved_path = "/usr/./lib/libc.so.6";
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_PATH) {
+        return 32;
+    }
+    req.resolved_path = "/lib/x86_64-linux-gnu/libc.so.6";
+    req.st_mode = 0120777u; /* S_IFLNK */
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_NOFOLLOW) {
+        return 33;
+    }
+    req.st_mode = 0040755u; /* S_IFDIR */
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_MODE) {
+        return 34;
+    }
+    req.st_mode = 00644u;
+    req.lib_name = "../libc.so.6";
+    if (kira_abins_validate_open_policy(&ctx, &req) != KIRA_ABINS_ERR_INVAL) {
+        return 35;
     }
 
     if (kira_abins_l3_proof_selftest() != 0) {

@@ -61,6 +61,30 @@ static void kira_axml_copy_str(char *dst, size_t dst_cap, const char *src) {
     dst[n] = '\0';
 }
 
+static int kira_axml_hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+static bool kira_axml_has_encoded_traversal(const char *s, size_t len) {
+    for (size_t i = 0U; i + 2U < len; ++i) {
+        if (s[i] == '%') {
+            int hi = kira_axml_hex_val((unsigned char)s[i + 1U]);
+            int lo = kira_axml_hex_val((unsigned char)s[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned int byte = (unsigned int)((hi << 4) | lo);
+                if (byte == 0x00U || byte == 0x2EU || byte == 0x2FU || byte == 0x5CU) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static bool kira_axml_validate_package_name(const char *pkg) {
     if (!pkg || pkg[0] == '\0') {
         return false;
@@ -70,6 +94,9 @@ static bool kira_axml_validate_package_name(const char *pkg) {
         return false;
     }
     if (pkg[0] == '.' || pkg[len - 1U] == '.') {
+        return false;
+    }
+    if (kira_axml_has_encoded_traversal(pkg, len)) {
         return false;
     }
     for (size_t i = 0U; i < len; ++i) {
@@ -510,9 +537,8 @@ static int kira_axml_handle_start_element(const uint8_t *chunk,
             return KIRA_AXML_ERR_FORMAT;
         }
         size_t attrs_off = ext_off + (size_t)attr_start;
-        size_t attrs_bytes = (size_t)attr_count * (size_t)attr_size;
         if (attrs_off > (size_t)hdr->size ||
-            attrs_bytes > ((size_t)hdr->size - attrs_off)) {
+            (size_t)attr_count > ((size_t)hdr->size - attrs_off) / (size_t)attr_size) {
             return KIRA_AXML_ERR_BOUNDS;
         }
     }

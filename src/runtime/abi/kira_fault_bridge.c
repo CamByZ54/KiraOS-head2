@@ -243,6 +243,9 @@ static kira_fb_err_t kira_fb_table_register(kira_fb_atomic_u64_t *seqlock,
     insert_pos = cur_count;
     for (i = 0u; i < cur_count; ++i) {
         const kira_fb_unwind_entry_t *cur = &entries[i];
+        if (cur->text_start == 0ULL || cur->text_start >= cur->text_end) {
+            return KIRA_FB_ERR_INVALID;
+        }
         if (entry->text_start < cur->text_end && cur->text_start < entry->text_end) {
             return KIRA_FB_ERR_OVERLAP;
         }
@@ -1600,10 +1603,8 @@ static inline bool kira_pb_ns_1hop_allowed(const kira_abins_ctx_t *abins,
  */
 static inline bool kira_pb_section_range_valid(const kira_pb_port_t *port,
                                                const kira_pb_msg_hdr_t *msg) {
-    if ((msg->flags & KIRA_PB_MSG_FLAG_SECTION_VIEW) == 0u &&
-        msg->section_offset == 0ULL &&
-        msg->section_len == 0ULL) {
-        return true;
+    if ((msg->flags & KIRA_PB_MSG_FLAG_SECTION_VIEW) == 0u) {
+        return (msg->section_offset == 0ULL) && (msg->section_len == 0ULL);
     }
     if (msg->section_len == 0ULL ||
         msg->section_offset > port->section_size ||
@@ -2181,6 +2182,46 @@ int kira_fb_layer3_selftest(void) {
         KIRA_FB_ERR_IMPERSONATE) {
         kira_huge_free(&huge_buf);
         return -131;
+    }
+
+    /* Negative regressions: smuggled section range without flag, offset+len overflow,
+     * truncated total_len, and KERNELMODE flag */
+    pb_msg.msg_type = KIRA_PB_MSG_REQUEST;
+    pb_msg.msg_id = 43ULL;
+    pb_msg.flags = 0u;
+    pb_msg.section_offset = 0ULL;
+    pb_msg.section_len = 4096ULL;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_INVALID) {
+        kira_huge_free(&huge_buf);
+        return -132;
+    }
+    pb_msg.flags = KIRA_PB_MSG_FLAG_SECTION_VIEW;
+    pb_msg.section_offset = UINT64_MAX - 16ULL;
+    pb_msg.section_len = 64ULL;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_INVALID) {
+        kira_huge_free(&huge_buf);
+        return -133;
+    }
+    pb_msg.section_offset = 0ULL;
+    pb_msg.section_len = 4096ULL;
+    pb_msg.total_len = (uint32_t)sizeof(kira_pb_msg_hdr_t) - 1u;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_INVALID) {
+        kira_huge_free(&huge_buf);
+        return -134;
+    }
+    pb_msg.total_len = 256u;
+    pb_msg.flags = KIRA_PB_MSG_FLAG_SECTION_VIEW | KIRA_PB_MSG_FLAG_KERNELMODE;
+    pb_msg.guard_cookie = kira_pb_compute_cookie(&pb_port, &pb_msg);
+    if (kira_pb_send_and_verify_impersonation(&pb_port, &pb_abins, &pb_msg, 0, &pb_proof_req) !=
+        KIRA_FB_ERR_INVALID) {
+        kira_huge_free(&huge_buf);
+        return -135;
     }
 
     kira_huge_free(&huge_buf);

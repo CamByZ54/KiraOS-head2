@@ -606,7 +606,7 @@ static int has_ctrl_chars(const char *str) {
  * Contract:
  *   requires:   ref == NULL || ref is NUL-terminated.
  *   ensures:    Returns 1 iff ref != NULL, non-absolute, free of control chars,
- *               backslashes, and ".." traversal sequences.
+ *               backslashes, ".." traversal sequences, and standalone "." path segments.
  *   terminates: Always terminates in O(strlen(ref)) time.
  *   effects:    Pure read-only inspection; no side effects.
  */
@@ -616,6 +616,11 @@ static int validate_ref_name(const char *ref) {
     }
     for (size_t i = 0U; ref[i] != '\0'; i++) {
         if (ref[i] == '\\' || (ref[i] == '.' && ref[i + 1U] == '.')) {
+            return 0;
+        }
+        if (ref[i] == '.' &&
+            (i == 0U || ref[i - 1U] == '/') &&
+            (ref[i + 1U] == '\0' || ref[i + 1U] == '/')) {
             return 0;
         }
     }
@@ -1397,6 +1402,11 @@ const kira_oci_descriptor_t *kira_oci_select_platform_variant(const kira_oci_ind
     for (size_t i = 0U; i < count; i++) {
         const kira_oci_descriptor_t *desc = &index->manifests[i];
         if (!desc->has_platform) {
+            continue;
+        }
+        if (memchr(desc->platform.os, '\0', sizeof(desc->platform.os)) == NULL ||
+            memchr(desc->platform.architecture, '\0', sizeof(desc->platform.architecture)) == NULL ||
+            memchr(desc->platform.variant, '\0', sizeof(desc->platform.variant)) == NULL) {
             continue;
         }
         if (strcmp(desc->platform.os, os) == 0 &&

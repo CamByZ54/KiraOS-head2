@@ -867,6 +867,7 @@ int kira_l3_ring_csq_insert(kira_l3_ring_t *ring,
                 slot->len = len;
                 slot->sqe_flags = sqe_flags;
                 slot->result = 0;
+                slot->_pad = 0u;
                 kira_l3_atomic_inc_sat_u32(&ring->csq_inflight);
                 atomic_store_explicit(
                     &slot->state_gen,
@@ -1279,7 +1280,9 @@ static bool kira_unp_zcrx_is_valid(const kira_unp_zcrx_ring_t *zcrx) {
     }
     size_t rq_bytes = (size_t)zcrx->ring_entries * sizeof(kira_unp_zcrx_rqe_t);
     if (!kira_huge_truss_buf_valid(&zcrx->rq_buf, rq_bytes) ||
-        !kira_huge_truss_buf_valid(&zcrx->area_buf, KIRA_MTHP_64K_SIZE)) {
+        !kira_huge_truss_range_valid(zcrx->rq_buf.ptr, rq_bytes) ||
+        !kira_huge_truss_buf_valid(&zcrx->area_buf, KIRA_MTHP_64K_SIZE) ||
+        !kira_huge_truss_range_valid(zcrx->area_buf.ptr, KIRA_MTHP_64K_SIZE)) {
         return false;
     }
     if ((uint32_t)(zcrx->rq_tail - zcrx->rq_head) > zcrx->ring_entries) {
@@ -1462,7 +1465,8 @@ static bool kira_l3_csq_arena_is_valid(const kira_l3_csq_arena_t *arena) {
         return false;
     }
     size_t req_bytes = (size_t)KIRA_L3_CSQ_ARENA_SLOTS * sizeof(kira_l3_csq_slot_t);
-    return kira_huge_truss_buf_valid(&arena->slots_buf, req_bytes);
+    return kira_huge_truss_buf_valid(&arena->slots_buf, req_bytes) &&
+           kira_huge_truss_range_valid(arena->slots_buf.ptr, req_bytes);
 }
 
 /*
@@ -1586,6 +1590,7 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
                 slot->len = len;
                 slot->result = 0;
                 slot->sqe_flags = sqe_flags;
+                slot->_pad = 0u;
                 kira_l3_atomic_inc_sat_u32(&arena->inflight);
                 atomic_store_explicit(
                     &slot->state_gen,
@@ -1694,6 +1699,15 @@ static int kira_l3_csq_arena_complete(kira_l3_csq_arena_t *arena,
     if (!atomic_compare_exchange_strong_explicit(
             &slot->state_gen, &cur_sg, next_sg,
             memory_order_acq_rel, memory_order_acquire)) {
+        uint32_t after_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                         KIRA_L3_CSQ_ARENA_GEN_MASK);
+        if (after_sgen != tok_sgen) {
+            return KIRA_UNP_ERR_STALE;
+        }
+        uint32_t after_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+        if (after_st == KIRA_L3_REQ_COMPLETED || after_st == KIRA_L3_REQ_CANCELED) {
+            return KIRA_UNP_ERR_DONE;
+        }
         return KIRA_UNP_ERR_RACE;
     }
     slot->result = result;
@@ -1743,6 +1757,15 @@ static int kira_l3_csq_arena_cancel(kira_l3_csq_arena_t *arena,
     if (!atomic_compare_exchange_strong_explicit(
             &slot->state_gen, &cur_sg, next_sg,
             memory_order_acq_rel, memory_order_acquire)) {
+        uint32_t after_sgen = (uint32_t)((cur_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                         KIRA_L3_CSQ_ARENA_GEN_MASK);
+        if (after_sgen != tok_sgen) {
+            return KIRA_UNP_ERR_STALE;
+        }
+        uint32_t after_st = (uint32_t)(cur_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+        if (after_st == KIRA_L3_REQ_COMPLETED || after_st == KIRA_L3_REQ_CANCELED) {
+            return KIRA_UNP_ERR_DONE;
+        }
         return KIRA_UNP_ERR_RACE;
     }
     slot->result = KIRA_L3_ERR_ECANCELED;
@@ -1888,7 +1911,8 @@ static bool kira_l3_ioport_is_valid(const kira_l3_ioport_t *port) {
     if ((req_bytes / sizeof(kira_l3_cqe_t)) != (size_t)port->cqe_cap) {
         return false;
     }
-    return kira_huge_truss_buf_valid(&port->cqe_buf, req_bytes);
+    return kira_huge_truss_buf_valid(&port->cqe_buf, req_bytes) &&
+           kira_huge_truss_range_valid(port->cqe_buf.ptr, req_bytes);
 }
 
 /*
@@ -2889,6 +2913,38 @@ int kira_unp_selftest(void) {
         return -68;
     }
     kira_l3_ring_destroy(&ring);
+
+    /* 19. Defensive negative bounds/NULL/overflow-wrap regression checks */
+    if (kira_l3_ring_write(NULL, blk, sizeof(blk)) != 0u ||
+        kira_l3_ring_read(NULL, blk, sizeof(blk)) != 0u ||
+        kira_l3_ring_init_huge(&ring, 2048u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ring_init_huge(&ring, 5000u) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ring_write(&ring, blk, sizeof(blk)) != 0u ||
+        kira_l3_ring_read(&ring, blk, sizeof(blk)) != 0u) {
+        return -69;
+    }
+    if (kira_unp_zcrx_ring_init(&zcrx, &ctx, 64u, KIRA_MTHP_64K_SIZE) != KIRA_UNP_OK) {
+        return -70;
+    }
+    size_t zcrx_cap = (zcrx.area_buf.mapped_len > 0u)
+                          ? zcrx.area_buf.mapped_len
+                          : KIRA_MTHP_64K_SIZE;
+    if (kira_unp_zcrx_refill_push(&zcrx, 0ULL, 0u) != KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_push(&zcrx, UINT64_MAX, 1u) != KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_push(&zcrx, (uint64_t)zcrx_cap - 1ULL, 2u) !=
+            KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_consume(&zcrx, NULL, &rqe_len) != KIRA_UNP_ERR_INVAL ||
+        kira_unp_zcrx_refill_consume(&zcrx, &rqe_off, NULL) != KIRA_UNP_ERR_INVAL) {
+        kira_unp_zcrx_ring_destroy(&zcrx);
+        return -71;
+    }
+    kira_unp_zcrx_ring_destroy(&zcrx);
+    if (kira_l3_ioport_complete_and_post(NULL, NULL, 0ULL, 0, false, 0ULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_drain_batch(NULL, cqes, 4u, &drained) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_drain_batch(&port, NULL, 4u, &drained) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_drain_batch(&port, cqes, 0u, &drained) != KIRA_UNP_ERR_INVAL) {
+        return -72;
+    }
 
     return KIRA_UNP_OK;
 }

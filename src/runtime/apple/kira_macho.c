@@ -564,6 +564,11 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         entry.current_version = read_u32(cmd_ptr + 16, be);
         entry.compat_version  = read_u32(cmd_ptr + 20, be);
 
+        if (name_off >= KIRA_MACHO_DYLIB_CMD_MIN_SIZE && name_off < cmdsize &&
+            (cmdsize - name_off) >= KIRA_MACHO_MAX_PATH &&
+            memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
+            return KIRA_MACHO_ERR_DYLIB_STR;
+        }
         int rc = extract_lc_str(cmd_ptr, cmdsize, KIRA_MACHO_DYLIB_CMD_MIN_SIZE,
                                 name_off, entry.path, sizeof(entry.path));
         if (rc != KIRA_MACHO_OK) {
@@ -613,6 +618,11 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
             return KIRA_MACHO_ERR_LC_INVALID;
         }
         uint32_t path_off = read_u32(cmd_ptr + 8, be);
+        if (path_off >= 12U && path_off < cmdsize &&
+            (cmdsize - path_off) >= KIRA_MACHO_MAX_PATH &&
+            memchr(cmd_ptr + path_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
+            return KIRA_MACHO_ERR_DYLIB_STR;
+        }
         char rpath_buf[KIRA_MACHO_MAX_PATH];
         int rc = extract_lc_str(cmd_ptr, cmdsize, 12U, path_off,
                                 rpath_buf, sizeof(rpath_buf));
@@ -1298,7 +1308,9 @@ int kira_macho_parse_slice_fd(int fd, uint64_t slice_offset, uint64_t slice_size
             kira_huge_buf_t cmd_buf;
             memset(&cmd_buf, 0, sizeof(cmd_buf));
             kira_huge_tier_t cmd_tier = kira_huge_select_tier((size_t)cmdsize);
-            if (!kira_huge_alloc_tier((size_t)cmdsize, cmd_tier, false, &cmd_buf)) {
+            if (!kira_huge_alloc_tier((size_t)cmdsize, cmd_tier, false, &cmd_buf) ||
+                !kira_huge_truss_buf_valid(&cmd_buf, (size_t)cmdsize)) {
+                kira_huge_free(&cmd_buf);
                 err = KIRA_MACHO_ERR_IO;
                 goto fail;
             }
@@ -3109,8 +3121,9 @@ static int kira_macho_apply_chained_fixups(const kira_macho_slice_t *slice,
 
     uint64_t post_digest = 14695981039346656037ULL;
     uint32_t fixup_count = 0U;
-    uint64_t prev_info_abs = 0ULL;
-    uint64_t prev_info_sz  = 0ULL;
+    uint64_t seen_abs[KIRA_DYLD_CHAINED_MAX_SEGMENTS];
+    uint64_t seen_sz[KIRA_DYLD_CHAINED_MAX_SEGMENTS];
+    uint32_t seen_count = 0U;
 
     for (uint32_t s = 0U; s < seg_count; s++) {
         uint32_t seg_info_off = read_le32(image_buf + starts_abs + 4ULL + ((uint64_t)s * 4ULL));
@@ -3150,15 +3163,22 @@ static int kira_macho_apply_chained_fixups(const kira_macho_slice_t *slice,
             return KIRA_MACHO_ERR_LINKEDIT;
         }
         if (ranges_overlap(starts_abs, starts_hdr_sz, seg_info_abs, (uint64_t)info_size) ||
-            (prev_info_sz > 0ULL &&
-             ranges_overlap(prev_info_abs, prev_info_sz, seg_info_abs, (uint64_t)info_size)) ||
             (imports_bytes > 0ULL &&
              ranges_overlap(cf_off + (uint64_t)imports_offset, imports_bytes,
                             seg_info_abs, (uint64_t)info_size))) {
             return KIRA_MACHO_ERR_LINKEDIT;
         }
-        prev_info_abs = seg_info_abs;
-        prev_info_sz  = (uint64_t)info_size;
+        for (uint32_t prev = 0U; prev < seen_count; prev++) {
+            if (ranges_overlap(seen_abs[prev], seen_sz[prev], seg_info_abs, (uint64_t)info_size)) {
+                return KIRA_MACHO_ERR_LINKEDIT;
+            }
+        }
+        if (seen_count >= KIRA_DYLD_CHAINED_MAX_SEGMENTS) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+        seen_abs[seen_count] = seg_info_abs;
+        seen_sz[seen_count]  = (uint64_t)info_size;
+        seen_count++;
 
         bool is_pac = false;
         uint64_t stride = chained_ptr_format_stride(ptr_fmt, &is_pac);
@@ -4456,6 +4476,66 @@ int kira_macho_selftest(void) {
             return -59;
         }
         kira_macho_free_exec_arena(&dc_arena);
+    }
+
+    /* Negative regression check: overlong/unterminated LC_RPATH must return KIRA_MACHO_ERR_DYLIB_STR */
+    {
+        enum { RP_CMDSIZE = 16U + KIRA_MACHO_MAX_PATH };
+        uint8_t rp_bin[KIRA_MACHO_HEADER64_SIZE + RP_CMDSIZE];
+        kira_macho_slice_t rp_slice;
+        memset(rp_bin, 'A', sizeof(rp_bin));
+        memset(rp_bin, 0, KIRA_MACHO_HEADER64_SIZE + 12U);
+        write_le32_st(rp_bin + 0, KIRA_MACHO_MAGIC_64);
+        write_le32_st(rp_bin + 4, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(rp_bin + 12, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(rp_bin + 16, 1U);
+        write_le32_st(rp_bin + 20, RP_CMDSIZE);
+        write_le32_st(rp_bin + KIRA_MACHO_HEADER64_SIZE + 0, KIRA_MACHO_LC_RPATH);
+        write_le32_st(rp_bin + KIRA_MACHO_HEADER64_SIZE + 4, RP_CMDSIZE);
+        write_le32_st(rp_bin + KIRA_MACHO_HEADER64_SIZE + 8, 12U);
+        if (kira_macho_parse_slice(rp_bin, sizeof(rp_bin), &rp_slice) != KIRA_MACHO_ERR_DYLIB_STR) {
+            return -60;
+        }
+    }
+
+    /* Negative regression check: non-adjacent overlapping dyld_chained_starts_in_segment (seg 0 vs seg 2) */
+    {
+        uint8_t cf_img[512];
+        kira_macho_slice_t cf_slice;
+        memset(cf_img, 0, sizeof(cf_img));
+        memset(&cf_slice, 0, sizeof(cf_slice));
+        cf_slice.segment_count = 3U;
+        cf_slice.has_linkedit = true;
+        cf_slice.linkedit_contained = true;
+        cf_slice.linkedit_fileoff = 0ULL;
+        cf_slice.linkedit_filesize = sizeof(cf_img);
+        cf_slice.has_chained_fixups = true;
+        cf_slice.chained_fixups_off = 64U;
+        cf_slice.chained_fixups_size = 256U;
+        /* dyld_chained_fixups_header at cf_off=64 */
+        write_le32_st(cf_img + 64U + 0U, 0U);   /* fixups_version */
+        write_le32_st(cf_img + 64U + 4U, 32U);  /* starts_offset (starts_abs = 96) */
+        /* dyld_chained_starts_in_image at starts_abs=96: seg_count=3, starts_hdr_sz=16 */
+        write_le32_st(cf_img + 96U + 0U, 3U);
+        write_le32_st(cf_img + 96U + 4U, 16U);  /* seg 0 info at rel 16 (abs 112, sz 32 -> [112,144)) */
+        write_le32_st(cf_img + 96U + 8U, 64U);  /* seg 1 info at rel 64 (abs 160, sz 24 -> [160,184)) */
+        write_le32_st(cf_img + 96U + 12U, 40U); /* seg 2 info at rel 40 (abs 136, sz 24 -> [136,160), overlaps seg 0 only!) */
+        /* seg 0 table at abs 112: size=32, page_size=4096 (0x1000), ptr_fmt=6 */
+        write_le32_st(cf_img + 112U + 0U, 32U);
+        cf_img[112U + 5U] = 0x10U;
+        cf_img[112U + 6U] = 6U;
+        /* seg 1 table at abs 160: disjoint from seg 0 and seg 2 */
+        write_le32_st(cf_img + 160U + 0U, 24U);
+        cf_img[160U + 5U] = 0x10U;
+        cf_img[160U + 6U] = 6U;
+        /* seg 2 table at abs 136 (overlaps seg 0 padding [136,144)) */
+        write_le32_st(cf_img + 136U + 0U, 24U);
+        cf_img[136U + 5U] = 0x10U;
+        cf_img[136U + 6U] = 6U;
+        if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img), 0ULL,
+                                            NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -61;
+        }
     }
 
     return KIRA_MACHO_OK;

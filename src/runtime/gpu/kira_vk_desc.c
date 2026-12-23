@@ -333,8 +333,14 @@ kira_vkdesc_status_t kira_vkdesc_validate_layout(
                     while (cap < need) {
                         cap <<= 1u;
                     }
-                    size_t keys_bytes = (size_t)cap * sizeof(uint32_t);
-                    size_t bits_bytes = (size_t)(cap / 64u) * sizeof(uint64_t);
+                    size_t cap_sz = (size_t)cap;
+                    if (cap_sz > SIZE_MAX / sizeof(uint32_t) ||
+                        (cap_sz / 64u) > SIZE_MAX / sizeof(uint64_t)) {
+                        st = KIRA_VKDESC_ERR_OVERFLOW;
+                        goto cleanup;
+                    }
+                    size_t keys_bytes = cap_sz * sizeof(uint32_t);
+                    size_t bits_bytes = (cap_sz / 64u) * sizeof(uint64_t);
                     if (keys_bytes > SIZE_MAX - bits_bytes) {
                         st = KIRA_VKDESC_ERR_OVERFLOW;
                         goto cleanup;
@@ -920,7 +926,7 @@ kira_vkdesc_status_t kira_vkdesc_bindless_free(
     kira_vkdesc_bindless_table_t *table,
     kira_vkdesc_bindless_handle_t handle)
 {
-    if (!table || !table->initialized) {
+    if (!table || !table->initialized || !table->slots || !table->free_stack) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
 
@@ -1066,7 +1072,8 @@ kira_vkdesc_status_t kira_vkdesc_bindless_update(
 kira_vkdesc_status_t kira_vkdesc_bindless_reset(
     kira_vkdesc_bindless_table_t *table)
 {
-    if (!table || !table->initialized) {
+    if (!table || !table->initialized || !table->slots || !table->free_stack ||
+        table->capacity == 0u || table->capacity > KIRA_VKDESC_BINDLESS_MAX_SLOTS) {
         return KIRA_VKDESC_ERR_INVALID_ARG;
     }
 

@@ -58,6 +58,16 @@ static bool has_dotdot_traversal(const char *s, size_t len) {
     return false;
 }
 
+/*
+ * Copy len bytes from src into NUL-terminated dst buffer of capacity dst_cap.
+ *
+ * Contract:
+ *   requires:   dst == NULL || dst[0..dst_cap-1] writable; src == NULL || src[0..len-1] readable.
+ *   ensures:    Returns KIRA_FLATPAK_OK and writes NUL-terminated copy iff args valid
+ *               and len < dst_cap; otherwise returns KIRA_FLATPAK_ERR_ARGS/OVERFLOW.
+ *   terminates: Always terminates in O(len) time.
+ *   effects:    Writes dst[0..len]; no heap allocation or I/O.
+ */
 static int copy_slice(const char *src, size_t len, char *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0 || (!src && len > 0)) {
         return KIRA_FLATPAK_ERR_ARGS;
@@ -871,17 +881,37 @@ int kira_flatpak_parse_metadata_file(const char *path, kira_flatpak_meta_t *out)
 
 /* ---------------- Sandbox Permission Evaluator ---------------- */
 
+/*
+ * Classify a validated filesystem permission entry into its privilege level.
+ *
+ * Contract:
+ *   requires:   e != NULL && e->path is NUL-terminated within sizeof(e->path).
+ *   ensures:    Classifies absolute paths ('/...') and host/host-os/host-etc (ignoring
+ *               trailing slashes) as HOST_{RO,RW}, home/~ (ignoring trailing slashes)
+ *               as HOME_{RO,RW}, and all other paths as XDG_{RO,RW}.
+ *   terminates: Always terminates bounded by sizeof(e->path).
+ *   effects:    Pure read-only classification; no memory mutations or I/O.
+ */
 static kira_flatpak_fs_level_t classify_fs_entry(const kira_flatpak_fs_entry_t *e) {
     bool is_ro = (e->mode == KIRA_FLATPAK_FS_MODE_RO);
+    size_t len = strnlen(e->path, sizeof(e->path));
 
-    if (strcmp(e->path, "host") == 0 ||
-        strcmp(e->path, "host-os") == 0 ||
-        strcmp(e->path, "host-etc") == 0 ||
-        strcmp(e->path, "/") == 0) {
+    if (len > 0 && e->path[0] == '/') {
         return is_ro ? KIRA_FLATPAK_FS_HOST_RO : KIRA_FLATPAK_FS_HOST_RW;
     }
 
-    if (strcmp(e->path, "home") == 0 || strcmp(e->path, "~") == 0) {
+    while (len > 0 && e->path[len - 1] == '/') {
+        len--;
+    }
+
+    if (slice_equals(e->path, len, "host") ||
+        slice_equals(e->path, len, "host-os") ||
+        slice_equals(e->path, len, "host-etc")) {
+        return is_ro ? KIRA_FLATPAK_FS_HOST_RO : KIRA_FLATPAK_FS_HOST_RW;
+    }
+
+    if (slice_equals(e->path, len, "home") ||
+        slice_equals(e->path, len, "~")) {
         return is_ro ? KIRA_FLATPAK_FS_HOME_RO : KIRA_FLATPAK_FS_HOME_RW;
     }
 
@@ -1121,6 +1151,16 @@ int kira_flatpak_eval_sandbox(const kira_flatpak_meta_t *meta, kira_flatpak_sand
 
 /* ---------------- Sandbox Escape Audit & Strict Mode ---------------- */
 
+/*
+ * Compute the bitmask of high-risk sandbox escape flags from evaluated policy.
+ *
+ * Contract:
+ *   requires:   sb != NULL.
+ *   ensures:    Returns the bitwise OR of KIRA_FLATPAK_RISK_FLAG_* corresponding
+ *               to enabled host-fs, session-bus, device-all, and flatpak-spawn flags.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure read-only computation; no memory mutations or I/O.
+ */
 static uint32_t compute_escape_risk_flags(const kira_flatpak_sandbox_t *sb) {
     uint32_t flags = KIRA_FLATPAK_RISK_FLAG_NONE;
     if (sb->fs_access_level >= KIRA_FLATPAK_FS_HOST_RO) {

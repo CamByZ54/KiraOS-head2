@@ -2434,7 +2434,10 @@ int kira_pe_apply_relocations(const kira_pe_map_plan_t *plan,
 
     if (image_bytes >= 64U && rd_u16_le(image_buf, 0U) == KIRA_PE_DOS_MAGIC) {
         uint32_t pe_off = rd_u32_le(image_buf, 0x3CU);
-        if (pe_off < 64U || !range_ok(image_bytes, (size_t)pe_off, 24U) ||
+        if (pe_off < 64U ||
+            (pe_off & 0x80000000U) != 0U ||
+            pe_off > (uint32_t)INT32_MAX - 24U ||
+            !range_ok(image_bytes, (size_t)pe_off, 24U) ||
             rd_u32_le(image_buf, (size_t)pe_off) != KIRA_PE_NT_SIGNATURE) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
@@ -4445,6 +4448,16 @@ typedef struct {
     kira_pe_section_proof_record_t bad_rec;
 } kira_pe_selftest_ctx_t;
 
+/*
+ * Contract: kira_pe_selftest_layer3_impl
+ *   requires:   ctx != NULL.
+ *   ensures:    runs Layer-3 PE validation, W^X/mseal planning, stream-mapped
+ *               >4 MiB load, proof record, and negative regression checks
+ *               against heap-backed scratch context; returns 0 on pass or < 0.
+ *   terminates: constant time (bounded by synthetic ~5 MiB test file).
+ *   effects:    mutates *ctx; creates/unlinks a temp file under /tmp and maps
+ *               anonymous VMAs for mprotect/mseal/hugepage verification.
+ */
 static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
     if (sizeof(kira_pe_map_plan_t) > 4096U) {
         return -1;
@@ -5140,6 +5153,26 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         kira_huge_free(&big_arena);
     }
 
+    /* Negative regression checks: path traversal, truncation, bad magic, negative e_lfanew */
+    if (kira_pe_parse_file("../evil.exe", &bad_align) != KIRA_PE_ERR_ARGS ||
+        kira_pe_parse_file("/tmp/../evil.exe", &bad_align) != KIRA_PE_ERR_ARGS ||
+        kira_pe_parse_file("", &bad_align) != KIRA_PE_ERR_ARGS) {
+        return -53;
+    }
+    if (kira_pe_parse(pe, 32U, &bad_align) != KIRA_PE_ERR_TRUNCATED) {
+        return -54;
+    }
+    uint8_t bad_hdr[64];
+    memset(bad_hdr, 0, sizeof(bad_hdr));
+    if (kira_pe_parse(bad_hdr, sizeof(bad_hdr), &bad_align) != KIRA_PE_ERR_DOS_MAGIC) {
+        return -55;
+    }
+    wr_u16_le(bad_hdr, 0x00U, KIRA_PE_DOS_MAGIC);
+    wr_u32_le(bad_hdr, 0x3CU, 0x80000040U);
+    if (kira_pe_parse(bad_hdr, sizeof(bad_hdr), &bad_align) != KIRA_PE_ERR_PE_OFFSET) {
+        return -56;
+    }
+
     return 0;
 #undef bad_rec
 #undef sec_proof
@@ -5155,6 +5188,14 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
 
 }
 
+/*
+ * Contract: kira_pe_selftest_layer3
+ *   requires:   true.
+ *   ensures:    allocates kira_pe_selftest_ctx_t on heap (keeping stack < 1 KiB),
+ *               invokes kira_pe_selftest_layer3_impl, frees ctx, returns status.
+ *   terminates: constant time (bounded by synthetic ~5 MiB test file).
+ *   effects:    allocates/frees heap context and executes Layer-3 selftest.
+ */
 int kira_pe_selftest_layer3(void) {
     kira_pe_selftest_ctx_t *ctx = (kira_pe_selftest_ctx_t *)calloc(1U, sizeof(*ctx));
     if (ctx == NULL) {

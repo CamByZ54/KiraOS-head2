@@ -474,14 +474,43 @@ int kira_ldso_build_search_paths(const char *dt_runpath,
 }
 
 /*
+ * Check whether a POSIX path contains a '..' parent-directory traversal segment.
+ *
+ * Contract:
+ *   requires:   path == NULL || NUL-terminated.
+ *   ensures:    Returns true iff any '/'-delimited segment equals "..".
+ *   terminates: Always terminates in O(strlen(path)) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static bool kira_ldso_has_dotdot_segment(const char *path) {
+    if (path == NULL) {
+        return false;
+    }
+    const char *sp = path;
+    while (*sp != '\0') {
+        while (*sp == '/') {
+            sp++;
+        }
+        const char *seg = sp;
+        while (*sp != '\0' && *sp != '/') {
+            sp++;
+        }
+        if ((size_t)(sp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * Resolve a DT_NEEDED soname using search paths and caller-supplied probe callback.
  *
  * Contract:
  *   requires:   soname/out_res/probe valid; string args == NULL || NUL-terminated.
- *   ensures:    Rejects '..' traversal segments in direct paths and rejects
- *               $ORIGIN/${ORIGIN} with NULL/relative origin_dir under AT_SECURE;
- *               returns KIRA_LDSO_OK with *out_res populated on first match,
- *               else KIRA_LDSO_ERR_*.
+ *   ensures:    Rejects '..' traversal segments in direct paths and candidates,
+ *               and rejects $ORIGIN/${ORIGIN} with NULL/relative origin_dir under
+ *               AT_SECURE; returns KIRA_LDSO_OK with *out_res populated on first
+ *               match, else KIRA_LDSO_ERR_*.
  *   terminates: Always terminates in O(KIRA_LDSO_MAX_SEARCH_DIRS) probe calls.
  *   effects:    Invokes probe() callback and mutates *out_res.
  */
@@ -508,14 +537,8 @@ int kira_ldso_resolve_soname(const char *soname,
 
     /* If soname contains '/', probe directly (expanding $ORIGIN when permitted) */
     if (strchr(soname, '/') != NULL) {
-        const char *sp = soname;
-        while (*sp != '\0') {
-            while (*sp == '/') sp++;
-            const char *seg = sp;
-            while (*sp != '\0' && *sp != '/') sp++;
-            if ((size_t)(sp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
-                return KIRA_LDSO_ERR_ARGS;
-            }
+        if (kira_ldso_has_dotdot_segment(soname)) {
+            return KIRA_LDSO_ERR_ARGS;
         }
         if (is_secure && !origin_dir_abs &&
             kira_ldso_segment_has_origin(soname, strlen(soname))) {
@@ -532,14 +555,8 @@ int kira_ldso_resolve_soname(const char *soname,
         if (rc != KIRA_LDSO_OK) {
             return rc;
         }
-        sp = direct;
-        while (*sp != '\0') {
-            while (*sp == '/') sp++;
-            const char *seg = sp;
-            while (*sp != '\0' && *sp != '/') sp++;
-            if ((size_t)(sp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
-                return KIRA_LDSO_ERR_ARGS;
-            }
+        if (kira_ldso_has_dotdot_segment(direct)) {
+            return KIRA_LDSO_ERR_ARGS;
         }
         if (probe(direct, probe_ctx)) {
             rc = kira_ldso_copy_str(out_res->resolved_path,
@@ -611,21 +628,13 @@ int kira_ldso_resolve_soname(const char *soname,
                 if (rc != KIRA_LDSO_OK) {
                     return rc;
                 }
-                {
-                    const char *cp = candidate;
-                    bool has_dotdot = false;
-                    while (*cp != '\0') {
-                        while (*cp == '/') cp++;
-                        const char *seg = cp;
-                        while (*cp != '\0' && *cp != '/') cp++;
-                        if ((size_t)(cp - seg) == 2U && seg[0] == '.' && seg[1] == '.') {
-                            has_dotdot = true;
-                            break;
-                        }
+                if (kira_ldso_has_dotdot_segment(candidate)) {
+                    dir_index++;
+                    if (!sep) {
+                        break;
                     }
-                    if (has_dotdot) {
-                        return KIRA_LDSO_ERR_ARGS;
-                    }
+                    p = sep + 1;
+                    continue;
                 }
                 if (probe(candidate, probe_ctx)) {
                     rc = kira_ldso_copy_str(out_res->resolved_path,
@@ -764,6 +773,9 @@ int kira_ldso_graph_add_needed(kira_ldso_graph_t *graph,
     if (!graph || !needed_soname || needed_soname[0] == '\0') {
         return KIRA_LDSO_ERR_ARGS;
     }
+    if (graph->dso_count > KIRA_LDSO_MAX_DSOS) {
+        return KIRA_LDSO_ERR_ARGS;
+    }
     if (dso_idx < 0 || (size_t)dso_idx >= graph->dso_count) {
         return KIRA_LDSO_ERR_BAD_INDEX;
     }
@@ -799,6 +811,9 @@ int kira_ldso_graph_add_symbol(kira_ldso_graph_t *graph,
                                uint64_t size,
                                kira_ldso_sym_bind_t bind) {
     if (!graph || !name || name[0] == '\0') {
+        return KIRA_LDSO_ERR_ARGS;
+    }
+    if (graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return KIRA_LDSO_ERR_ARGS;
     }
     if (dso_idx < 0 || (size_t)dso_idx >= graph->dso_count) {
@@ -938,7 +953,11 @@ static bool kira_ldso_dfs_find_cycle(const kira_ldso_graph_t *graph,
     stack[(*stack_len)++] = u;
 
     const kira_ldso_dso_t *dso = &graph->dsos[u];
-    for (size_t k = 0; k < dso->needed_count; k++) {
+    size_t needed_count = dso->needed_count;
+    if (needed_count > KIRA_LDSO_MAX_NEEDED) {
+        needed_count = KIRA_LDSO_MAX_NEEDED;
+    }
+    for (size_t k = 0; k < needed_count; k++) {
         int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
         if (v < 0) {
             continue;
@@ -1051,7 +1070,11 @@ static void kira_ldso_bfs_from(const kira_ldso_graph_t *graph,
         out_order[(*out_count)++] = u;
 
         const kira_ldso_dso_t *dso = &graph->dsos[u];
-        for (size_t k = 0; k < dso->needed_count; k++) {
+        size_t needed_count = dso->needed_count;
+        if (needed_count > KIRA_LDSO_MAX_NEEDED) {
+            needed_count = KIRA_LDSO_MAX_NEEDED;
+        }
+        for (size_t k = 0; k < needed_count; k++) {
             int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
             if (v >= 0 && !visited[v]) {
                 visited[v] = true;
@@ -1126,7 +1149,11 @@ static int kira_ldso_dfs_postorder(const kira_ldso_graph_t *graph,
     color[u] = KIRA_LDSO_COLOR_GRAY;
 
     const kira_ldso_dso_t *dso = &graph->dsos[u];
-    for (size_t k = 0; k < dso->needed_count; k++) {
+    size_t needed_count = dso->needed_count;
+    if (needed_count > KIRA_LDSO_MAX_NEEDED) {
+        needed_count = KIRA_LDSO_MAX_NEEDED;
+    }
+    for (size_t k = 0; k < needed_count; k++) {
         int v = kira_ldso_dso_map_find(graph, dso_map, dso->needed[k]);
         if (v < 0) {
             return KIRA_LDSO_ERR_MISSING_DEP;
@@ -1284,9 +1311,16 @@ static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
 
     for (size_t rank = start_rank; rank < bfs_count; rank++) {
         int idx = bfs_order[rank];
+        if (idx < 0 || (size_t)idx >= graph->dso_count || (size_t)idx >= KIRA_LDSO_MAX_DSOS) {
+            continue;
+        }
         const kira_ldso_dso_t *dso = &graph->dsos[idx];
+        size_t symbol_count = dso->symbol_count;
+        if (symbol_count > KIRA_LDSO_MAX_SYMBOLS) {
+            symbol_count = KIRA_LDSO_MAX_SYMBOLS;
+        }
 
-        for (size_t s = 0; s < dso->symbol_count; s++) {
+        for (size_t s = 0; s < symbol_count; s++) {
             const kira_ldso_symbol_t *sym = &dso->symbols[s];
             if (!sym->is_defined ||
                 sym->bind == KIRA_LDSO_BIND_LOCAL ||
@@ -1326,7 +1360,8 @@ static int kira_ldso_resolve_symbol_from_rank(const kira_ldso_graph_t *graph,
 int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                              const char *sym_name,
                              kira_ldso_sym_result_t *out_res) {
-    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res) {
+    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res ||
+        graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return KIRA_LDSO_ERR_ARGS;
     }
 
@@ -1341,8 +1376,12 @@ int kira_ldso_resolve_symbol(const kira_ldso_graph_t *graph,
                     ? graph->root_index
                     : 0;
         const kira_ldso_dso_t *root_dso = &graph->dsos[start];
+        size_t symbol_count = root_dso->symbol_count;
+        if (symbol_count > KIRA_LDSO_MAX_SYMBOLS) {
+            symbol_count = KIRA_LDSO_MAX_SYMBOLS;
+        }
         char first_ch = sym_name[0];
-        for (size_t s = 0; s < root_dso->symbol_count; s++) {
+        for (size_t s = 0; s < symbol_count; s++) {
             const kira_ldso_symbol_t *sym = &root_dso->symbols[s];
             if (sym->is_defined &&
                 sym->bind == KIRA_LDSO_BIND_STRONG &&
@@ -1379,7 +1418,8 @@ int kira_ldso_resolve_symbol_next(const kira_ldso_graph_t *graph,
                                   int caller_dso_idx,
                                   const char *sym_name,
                                   kira_ldso_sym_result_t *out_res) {
-    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res) {
+    if (!graph || !sym_name || sym_name[0] == '\0' || !out_res ||
+        graph->dso_count > KIRA_LDSO_MAX_DSOS) {
         return KIRA_LDSO_ERR_ARGS;
     }
     if (caller_dso_idx < 0 || (size_t)caller_dso_idx >= graph->dso_count) {
@@ -1764,6 +1804,12 @@ int kira_ldso_apply_relr(uint8_t *image_buf,
     }
     if (image_buf == NULL || image_size == 0U) {
         return KIRA_LDSO_ERR_ARGS;
+    }
+
+    int val_rc = kira_ldso_decode_relr(relr_table, relrsz, relrent,
+                                       (uint64_t)image_size, NULL, NULL, NULL);
+    if (val_rc != KIRA_LDSO_OK) {
+        return val_rc;
     }
 
     if (relrsz > 0U && image_size >= KIRA_HUGEPAGE_SIZE) {

@@ -3638,7 +3638,8 @@ static kira_vkpipe_status_t kira_vkpipe_digest_ring_push(
     uint64_t state_hash,
     uint64_t blob_bytes,
     int8_t cost_i8) {
-    if (ring == NULL || cost_i8 < 0 || cost_i8 >= 127) {
+    if (ring == NULL || cost_i8 < 0 || cost_i8 >= 127 ||
+        ring->next_seq == 0ULL || ring->next_seq == UINT64_MAX) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
     const uint32_t qid = kira_vkpipe_stage_queue_id(stage_mask);
@@ -3669,9 +3670,9 @@ static kira_vkpipe_status_t kira_vkpipe_digest_ring_push(
 /*
  * Contract: kira_vkpipe_digest_ring_verify
  *   requires:   none (fail-closed false on NULL or corrupted metadata).
- *   ensures:    verifies strictly monotonic seq, contiguous prev_digest chaining,
- *               and constant-time SHA-256 equality across all valid entries and
- *               ring->last_digest.
+ *   ensures:    verifies strictly monotonic non-zero seq without wraparound,
+ *               contiguous prev_digest chaining, and constant-time SHA-256
+ *               equality across all valid entries and ring->last_digest.
  *   terminates: always (bounded by KIRA_VKPIPE_DIGEST_RING_CAP).
  *   effects:    none (pure).
  */
@@ -3691,12 +3692,12 @@ static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring
     for (uint32_t i = 0u; i < ring->valid_count; ++i) {
         const uint32_t idx = (start + i) & KIRA_VKPIPE_DIGEST_RING_MASK;
         const kira_vkpipe_digest_entry_t *e = &ring->entries[idx];
-        if (e->valid != 1u || e->cost_i8 < 0 || e->cost_i8 >= 127 ||
+        if (e->valid != 1u || e->seq == 0ULL || e->cost_i8 < 0 || e->cost_i8 >= 127 ||
             e->queue_id >= KIRA_VKPIPE_QUEUE_COUNT) {
             return false;
         }
         if (i > 0u) {
-            if (e->seq != prev_seq + 1ULL) {
+            if (prev_seq == UINT64_MAX || e->seq != prev_seq + 1ULL) {
                 return false;
             }
             const uint32_t prev_idx = (idx + KIRA_VKPIPE_DIGEST_RING_CAP - 1u) &
@@ -4193,6 +4194,32 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             ring->entries[2].cost_i8 ^= 1;
             if (ring_ok) {
                 ring_ok = kira_vkpipe_digest_ring_verify(ring);
+            }
+        }
+        if (ring_ok) {
+            uint64_t saved_next = ring->next_seq;
+            ring->next_seq = UINT64_MAX;
+            ring_ok = (kira_vkpipe_digest_ring_push(
+                           ring, KIRA_VKPIPE_STAGE_VERTEX, state_hash, 4096u, 10) ==
+                       KIRA_VKPIPE_ERR_INVALID_ARG);
+            ring->next_seq = saved_next;
+        }
+        if (ring_ok) {
+            uint8_t bad_hdr[KIRA_VKPIPE_HEADER_SIZE] = { 0 };
+            kira_vkpipe_header_t parsed_hdr;
+            kira_vkpipe_write_le32(bad_hdr + 0u, KIRA_VKPIPE_HEADER_SIZE - 4u);
+            kira_vkpipe_write_le32(bad_hdr + 4u, KIRA_VKPIPE_HEADER_VERSION_ONE);
+            ring_ok = (kira_vkpipe_hdr_parse(bad_hdr, sizeof(bad_hdr), &parsed_hdr) ==
+                       KIRA_VKPIPE_ERR_BAD_HEADER_SIZE);
+            kira_vkpipe_write_le32(bad_hdr + 0u, KIRA_VKPIPE_HEADER_SIZE);
+            kira_vkpipe_write_le32(bad_hdr + 4u, KIRA_VKPIPE_HEADER_VERSION_ONE + 1u);
+            if (ring_ok) {
+                ring_ok = (kira_vkpipe_hdr_parse(bad_hdr, sizeof(bad_hdr), &parsed_hdr) ==
+                           KIRA_VKPIPE_ERR_BAD_HEADER_VER);
+            }
+            if (ring_ok) {
+                ring_ok = (kira_vkpipe_slab_deserialize(&dst, NULL, written, true, &loaded) ==
+                           KIRA_VKPIPE_ERR_INVALID_ARG);
             }
         }
         kira_huge_free(&ring_buf);

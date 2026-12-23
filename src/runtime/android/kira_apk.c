@@ -81,6 +81,30 @@ static bool has_dotdot_segment(const char *path) {
     return false;
 }
 
+static int hex_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+static bool has_encoded_traversal(const char *name, size_t len) {
+    for (size_t i = 0; i + 2 < len; ++i) {
+        if (name[i] == '%') {
+            int hi = hex_val((unsigned char)name[i + 1]);
+            int lo = hex_val((unsigned char)name[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned int byte = (unsigned int)((hi << 4) | lo);
+                if (byte == 0x00u || byte == 0x2eu || byte == 0x2fu || byte == 0x5cu) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static bool is_safe_entry_name(const char *name, size_t len) {
     if (!name || len == 0 || len > ZIP_MAX_ENTRY_NAME) {
         return false;
@@ -93,6 +117,9 @@ static bool is_safe_entry_name(const char *name, size_t len) {
         (((unsigned char)name[0] >= 'A' && (unsigned char)name[0] <= 'Z') ||
          ((unsigned char)name[0] >= 'a' && (unsigned char)name[0] <= 'z')) &&
         name[1] == ':') {
+        return false;
+    }
+    if (has_encoded_traversal(name, len)) {
         return false;
     }
     for (size_t i = 0; i < len; ++i) {
@@ -124,7 +151,8 @@ static bool is_safe_entry_name(const char *name, size_t len) {
  * Contract: kira_apk_is_safe_zip_entry
  *   requires:   none (returns 0 if entry_name == NULL).
  *   ensures:    returns 1 iff entry_name is a safe relative ZIP path (no leading '/'/'\',
- *               drive prefix, control chars, "//", "..", or "." segments, len <= 4096).
+ *               drive prefix, control chars, "//", "..", "." segments, or encoded
+ *               %00/%2e/%2f/%5c sequences, len <= 4096).
  *   terminates: bounded by ZIP_MAX_ENTRY_NAME + 1 iterations.
  *   effects:    none (pure).
  */
@@ -378,7 +406,9 @@ static int verify_local_header_match(FILE *fp,
                                      const char *cd_name,
                                      uint16_t cd_name_len,
                                      uint64_t resume_off) {
-    if (lfh_offset >= cd_offset || resume_off > (uint64_t)LONG_MAX) {
+    if (lfh_offset >= cd_offset ||
+        (uint64_t)cd_offset - (uint64_t)lfh_offset < ZIP_LFH_FIXED_LEN ||
+        resume_off > (uint64_t)LONG_MAX) {
         return KIRA_APK_ERR_FORMAT;
     }
 
@@ -809,8 +839,9 @@ int kira_waydroid_install_cmd(const char *apk_path, char *out_buf, size_t out_ca
         return KIRA_APK_ERR_ARGS;
     }
 
-    /* Reject control characters, CLI option prefix, and parent traversal */
-    if (has_control_chars(apk_path) || apk_path[0] == '-' || has_dotdot_segment(apk_path)) {
+    /* Reject control characters, CLI option prefix, parent traversal, and encoded traversal */
+    if (has_control_chars(apk_path) || apk_path[0] == '-' ||
+        has_dotdot_segment(apk_path) || has_encoded_traversal(apk_path, strlen(apk_path))) {
         out_buf[0] = '\0';
         return KIRA_APK_ERR_ARGS;
     }
@@ -929,6 +960,7 @@ int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_
         if (pos == min_eocd) break;
     }
     if (eocd_off == SIZE_MAX) return KIRA_APK_ERR_FORMAT;
+    if (read_u16_le(buf + eocd_off + 4) != 0u || read_u16_le(buf + eocd_off + 6) != 0u) return KIRA_APK_ERR_FORMAT;
     uint32_t cd_size = read_u32_le(buf + eocd_off + 12), cd_off = read_u32_le(buf + eocd_off + 16);
     if (cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu || cd_off > UINT32_MAX - cd_size ||
         (size_t)cd_off > eocd_off || (size_t)cd_size > eocd_off - (size_t)cd_off ||
@@ -1026,6 +1058,13 @@ int kira_apk_verify_selftest(void) {
         kira_apk_is_safe_zip_entry("lib\\evil.so") ||
         kira_apk_is_safe_zip_entry("C:evil.so") ||
         kira_apk_is_safe_zip_entry("lib//evil.so") ||
-        kira_apk_is_safe_zip_entry("lib/evil\n.so")) return -8;
+        kira_apk_is_safe_zip_entry("lib/evil\n.so") ||
+        kira_apk_is_safe_zip_entry("%2e%2e/evil.so") ||
+        kira_apk_is_safe_zip_entry("%2E%2E/evil.so") ||
+        kira_apk_is_safe_zip_entry("lib%2fevil.so") ||
+        kira_apk_is_safe_zip_entry("lib%5cevil.so") ||
+        kira_apk_is_safe_zip_entry("lib%00evil.so")) return -8;
+    img[144] = 1u; /* non-zero disk_num in EOCD */
+    if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -9;
     return KIRA_APK_OK;
 }

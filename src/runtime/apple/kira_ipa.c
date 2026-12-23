@@ -2462,7 +2462,13 @@ static int inspect_macho_slice(const uint8_t *buf, size_t len,
     if (check_cputype && cputype != expected_cputype) {
         return KIRA_IPA_ERR_MACHO_INVALID;
     }
+    cmd_align = is_64 ? 8U : 4U;
     if (ncmds > KIRA_IPA_MAX_LOAD_CMDS || (size_t)sizeofcmds > len - hdr_size) {
+        return KIRA_IPA_ERR_MACHO_INVALID;
+    }
+    if ((ncmds == 0U && sizeofcmds != 0U) ||
+        (sizeofcmds % cmd_align) != 0U ||
+        ((uint64_t)ncmds * 8ULL) > (uint64_t)sizeofcmds) {
         return KIRA_IPA_ERR_MACHO_INVALID;
     }
 
@@ -2472,8 +2478,6 @@ static int inspect_macho_slice(const uint8_t *buf, size_t len,
         out->primary_arch = aflag;
     }
     out->slice_count++;
-
-    cmd_align = is_64 ? 8U : 4U;
     off = hdr_size;
     for (i = 0; i < ncmds; i++) {
         uint32_t cmd;
@@ -2559,6 +2563,9 @@ static int inspect_macho_slice(const uint8_t *buf, size_t len,
         }
 
         off += (size_t)cmdsize;
+    }
+    if (off != hdr_size + (size_t)sizeofcmds) {
+        return KIRA_IPA_ERR_MACHO_INVALID;
     }
 
     out->valid_macho = true;
@@ -4701,6 +4708,46 @@ int kira_ipa_loader_selftest(void) {
         }
         if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "missing-key", &ent_val) != KIRA_IPA_ERR_NO_ENTITLEMENTS) {
             return -13;
+        }
+    }
+
+    /* Negative regression checks: malformed Mach-O load-command table headers */
+    {
+        uint8_t bad[96];
+        kira_ipa_macho_info_t info;
+
+        /* ncmds == 0 with non-zero sizeofcmds must be rejected */
+        memset(bad, 0, sizeof(bad));
+        wr_le32(bad + 0, KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(bad + 4, KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(bad + 16, 0U);
+        wr_le32(bad + 20, 8U);
+        if (kira_ipa_inspect_macho(bad, sizeof(bad), &info) != KIRA_IPA_ERR_MACHO_INVALID) {
+            return -14;
+        }
+
+        /* Misaligned sizeofcmds (not a multiple of 8 for 64-bit Mach-O) must be rejected */
+        memset(bad, 0, sizeof(bad));
+        wr_le32(bad + 0, KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(bad + 4, KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(bad + 16, 1U);
+        wr_le32(bad + 20, 12U);
+        wr_le32(bad + 32, 0x1BU);
+        wr_le32(bad + 36, 8U);
+        if (kira_ipa_inspect_macho(bad, sizeof(bad), &info) != KIRA_IPA_ERR_MACHO_INVALID) {
+            return -15;
+        }
+
+        /* Trailing unparsed bytes inside sizeofcmds (off != hdr_size + sizeofcmds) must be rejected */
+        memset(bad, 0, sizeof(bad));
+        wr_le32(bad + 0, KIRA_IPA_MACHO_MAGIC_64);
+        wr_le32(bad + 4, KIRA_IPA_CPU_TYPE_ARM64);
+        wr_le32(bad + 16, 1U);
+        wr_le32(bad + 20, 32U);
+        wr_le32(bad + 32, 0x1BU);
+        wr_le32(bad + 36, 24U);
+        if (kira_ipa_inspect_macho(bad, sizeof(bad), &info) != KIRA_IPA_ERR_MACHO_INVALID) {
+            return -16;
         }
     }
 

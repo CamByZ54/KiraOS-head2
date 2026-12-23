@@ -3072,6 +3072,10 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
         out_report->status = (words == NULL) ? KIRA_SPV_ERR_INVALID_ARG : KIRA_SPV_ERR_TOO_SMALL;
         return out_report->status;
     }
+    if (word_count > (SIZE_MAX / sizeof(uint32_t))) {
+        out_report->status = KIRA_SPV_ERR_OVERFLOW;
+        return out_report->status;
+    }
     if ((((uintptr_t)words) & 3u) != 0u) {
         out_report->status = KIRA_SPV_ERR_UNALIGNED;
         return out_report->status;
@@ -3155,6 +3159,17 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                     break;
                 }
                 phase = KIRA_SPV_PHASE_EXT;
+                char ext_buf[KIRA_SPV_ENTRY_NAME_MAX];
+                size_t next_idx = 0u;
+                st = kira_spv_decode_literal_string(
+                    &r, pos + 1u, inst_end, ext_buf, sizeof(ext_buf), &next_idx);
+                if (st != KIRA_SPV_OK) {
+                    break;
+                }
+                if (next_idx != inst_end || ext_buf[0] == '\0') {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
                 kira_spv_sat_inc_u32(&ext_count);
                 break;
             }
@@ -3185,6 +3200,27 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                     st = !kira_spv_exec_model_valid(em) ? KIRA_SPV_ERR_MALFORMED_INST : KIRA_SPV_ERR_BAD_ID;
                     break;
                 }
+                char name_buf[KIRA_SPV_ENTRY_NAME_MAX];
+                size_t next_idx = 0u;
+                st = kira_spv_decode_literal_string(
+                    &r, pos + 3u, inst_end, name_buf, sizeof(name_buf), &next_idx);
+                if (st != KIRA_SPV_OK) {
+                    break;
+                }
+                if (name_buf[0] == '\0') {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                for (size_t ii = next_idx; ii < inst_end; ++ii) {
+                    uint32_t iface_id = kira_spv_fetch_word(&r, ii);
+                    if (!kira_spv_id_valid(iface_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        break;
+                    }
+                }
+                if (st != KIRA_SPV_OK) {
+                    break;
+                }
                 if (!kira_spv_dyn_vec_push(&entry_ids, eid)) {
                     st = KIRA_SPV_ERR_OVERFLOW;
                 }
@@ -3197,8 +3233,24 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 }
                 phase = KIRA_SPV_PHASE_ANNOT;
                 uint32_t tid = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t dec = kira_spv_fetch_word(&r, pos + 2u);
                 if (!kira_spv_id_valid(tid, bound)) {
                     st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if ((dec == KIRA_SPV_DEC_LOCATION ||
+                     dec == KIRA_SPV_DEC_BINDING ||
+                     dec == KIRA_SPV_DEC_DESCRIPTOR_SET ||
+                     dec == KIRA_SPV_DEC_ARRAY_STRIDE ||
+                     dec == KIRA_SPV_DEC_BUILTIN) &&
+                    wc != 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                if ((dec == KIRA_SPV_DEC_BLOCK ||
+                     dec == KIRA_SPV_DEC_BUFFER_BLOCK) &&
+                    wc != 3u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
                     break;
                 }
                 kira_spv_sat_inc_u32(&dec_count);
@@ -3215,7 +3267,8 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 uint32_t fn_ty = kira_spv_fetch_word(&r, pos + 4u);
                 if (!kira_spv_id_valid(ret_ty, bound) ||
                     !kira_spv_id_valid(fn_id, bound) ||
-                    !kira_spv_id_valid(fn_ty, bound)) {
+                    !kira_spv_id_valid(fn_ty, bound) ||
+                    ret_ty == fn_id) {
                     st = KIRA_SPV_ERR_BAD_ID;
                     break;
                 }
@@ -4129,6 +4182,46 @@ int kira_shader_spirv_layer3_selftest(void) {
             memcmp(rep_a.sha256, rep_b.sha256, 32u) != 0) {
             kira_huge_free(&mod_buf);
             return -55;
+        }
+
+        uint32_t bad_ep_empty[9] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_ENTRY_POINT),
+            KIRA_SPV_EXEC_GLCOMPUTE, 3u, 0u
+        };
+        uint32_t bad_ep_pad[9] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_ENTRY_POINT),
+            KIRA_SPV_EXEC_GLCOMPUTE, 3u, 0x11000061u
+        };
+        uint32_t bad_ep_iface[10] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_ENTRY_POINT),
+            KIRA_SPV_EXEC_GLCOMPUTE, 3u, 0x00000061u, 99u
+        };
+        uint32_t bad_ext_empty[7] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_EXTENSION), 0u
+        };
+        uint32_t bad_dec_trunc[8] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_DECORATE), 1u, KIRA_SPV_DEC_LOCATION
+        };
+        uint32_t bad_fn_self[11] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 3u, 3u, 0u, 4u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_validate_upload_i8(body_a, (SIZE_MAX / sizeof(uint32_t)) + 1u, 64, &rep_a) !=
+                KIRA_SPV_ERR_OVERFLOW ||
+            kira_spv_validate_upload_i8(bad_ep_empty, 9u, 64, &rep_a) != KIRA_SPV_ERR_MALFORMED_INST ||
+            kira_spv_validate_upload_i8(bad_ep_pad, 9u, 64, &rep_a) != KIRA_SPV_ERR_MALFORMED_STRING ||
+            kira_spv_validate_upload_i8(bad_ep_iface, 10u, 64, &rep_a) != KIRA_SPV_ERR_BAD_ID ||
+            kira_spv_validate_upload_i8(bad_ext_empty, 7u, 64, &rep_a) != KIRA_SPV_ERR_MALFORMED_INST ||
+            kira_spv_validate_upload_i8(bad_dec_trunc, 8u, 64, &rep_a) != KIRA_SPV_ERR_MALFORMED_INST ||
+            kira_spv_validate_upload_i8(bad_fn_self, 11u, 64, &rep_a) != KIRA_SPV_ERR_BAD_ID) {
+            kira_huge_free(&mod_buf);
+            return -56;
         }
     }
 
