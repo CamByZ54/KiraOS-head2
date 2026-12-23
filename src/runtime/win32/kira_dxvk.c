@@ -3673,6 +3673,7 @@ uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pres
  *   effects:    allocates and frees a 2 MiB HugePage-backed test ring.
  */
 static int kira_dxvk_l5_selftest(void);
+static int kira_dxvk_cmd_chain_selftest(void);
 
 /*
  * Contract: kira_dxvk_l3_guard_selftest
@@ -3702,7 +3703,11 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (kira_dxvk_select_compiler_threads_l3(16U, 96) != 1U) {
         return -5;
     }
-    return kira_dxvk_l5_selftest();
+    int l5_rc = kira_dxvk_l5_selftest();
+    if (l5_rc != 0) {
+        return l5_rc;
+    }
+    return kira_dxvk_cmd_chain_selftest();
 }
 
 /* ========================================================================== */
@@ -4260,7 +4265,7 @@ static int kira_dxvk_l5_selftest(void) {
     ring_a.retired_seq_id = 0ULL;
     ring_a.commit_count = 0ULL;
     ring_a.lsm_pressure_i8 = 0;
-    ring_a.hotness_i8 = 0;
+    ring_a.hotness_i8 = 64;
     memset(ring_a.chain_digest, 0, sizeof(ring_a.chain_digest));
     if (kira_dxvk_sb_pack_commit(&ring_a, 7U, items, 2U, w, s, &h1b) != KIRA_DXVK_OK ||
         kira_dxvk_sb_pack_commit(&ring_a, 9U, items, 2U, w, s, &h2b) != KIRA_DXVK_OK) {
@@ -4310,5 +4315,664 @@ static int kira_dxvk_l5_selftest(void) {
 
 cleanup:
     kira_dxvk_cmd_ring_destroy(&ring_a);
+    return rc;
+}
+
+/* ========================================================================== */
+/* Chained 2 MiB HugePage Command & Surface Arena (64 B Records, Replay Hash) */
+/* ========================================================================== */
+
+#define KIRA_DXVK_CMD_CHAIN_MAGIC       0x4B444331U /* "KDC1" */
+#define KIRA_DXVK_CMD_CHAIN_VERSION     1U
+#define KIRA_DXVK_CMD_RECORD_ALIGN      64ULL
+#define KIRA_DXVK_CMD_SLAB_MIN_BYTES    KIRA_HUGEPAGE_SIZE
+
+/* Explicit per-surface pre/post state transition mask bits */
+#define KIRA_DXVK_SURF_STATE_NONE           0x00000000U
+#define KIRA_DXVK_SURF_STATE_UNDEFINED      (1U << 0)
+#define KIRA_DXVK_SURF_STATE_COPY_SRC       (1U << 1)
+#define KIRA_DXVK_SURF_STATE_COPY_DST       (1U << 2)
+#define KIRA_DXVK_SURF_STATE_SHADER_READ    (1U << 3)
+#define KIRA_DXVK_SURF_STATE_RENDER_TARGET  (1U << 4)
+#define KIRA_DXVK_SURF_STATE_DEPTH_WRITE    (1U << 5)
+#define KIRA_DXVK_SURF_STATE_DEPTH_READ     (1U << 6)
+#define KIRA_DXVK_SURF_STATE_PRESENT        (1U << 7)
+#define KIRA_DXVK_SURF_STATE_UAV_STORAGE    (1U << 8)
+#define KIRA_DXVK_SURF_STATE_VALID_MASK     0x000001FFU
+#define KIRA_DXVK_SURF_STATE_WRITE_MASK     (KIRA_DXVK_SURF_STATE_COPY_DST | \
+                                             KIRA_DXVK_SURF_STATE_RENDER_TARGET | \
+                                             KIRA_DXVK_SURF_STATE_DEPTH_WRITE | \
+                                             KIRA_DXVK_SURF_STATE_UAV_STORAGE)
+#define KIRA_DXVK_SURF_STATE_READ_EXCL_MASK (KIRA_DXVK_SURF_STATE_SHADER_READ | \
+                                             KIRA_DXVK_SURF_STATE_PRESENT)
+
+/* Command/surface record opcodes */
+#define KIRA_DXVK_CMD_OP_BARRIER        1U
+#define KIRA_DXVK_CMD_OP_DRAW           2U
+#define KIRA_DXVK_CMD_OP_DISPATCH       3U
+#define KIRA_DXVK_CMD_OP_COPY           4U
+#define KIRA_DXVK_CMD_OP_SURFACE        5U
+
+/* Surface format alignment flags */
+#define KIRA_DXVK_SURF_FMT_RAW          0U
+#define KIRA_DXVK_SURF_FMT_BC_DXT       1U
+
+typedef struct {
+    uint32_t magic;                                   /*  0..3  */
+    uint16_t version;                                 /*  4..5  */
+    uint16_t opcode;                                  /*  6..7  */
+    uint32_t surface_id;                              /*  8..11 */
+    uint32_t pre_state_mask;                          /* 12..15 */
+    uint32_t post_state_mask;                         /* 16..19 */
+    uint32_t payload_bytes;                           /* 20..23 */
+    uint16_t width_px;                                /* 24..25 */
+    uint16_t height_px;                               /* 26..27 */
+    uint32_t flags;                                   /* 28..31 */
+    uint64_t seq_id;                                  /* 32..39 */
+    uint8_t  replay_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]; /* 40..59 */
+    uint32_t record_stride;                           /* 60..63 */
+} kira_dxvk_cmd_record_t;
+
+typedef struct kira_dxvk_cmd_slab {
+    kira_huge_buf_t            buf;
+    uint64_t                   capacity_bytes; /* >= 2 MiB, no 4 MiB cap */
+    uint64_t                   used_bytes;     /* always 64 B-aligned */
+    uint64_t                   record_count;
+    struct kira_dxvk_cmd_slab *next;
+} kira_dxvk_cmd_slab_t;
+
+typedef struct {
+    kira_dxvk_cmd_slab_t *head;
+    kira_dxvk_cmd_slab_t *tail;
+    uint64_t              slab_size_bytes;     /* default >= 2 MiB, no 4 MiB cap */
+    uint64_t              slab_count;
+    uint64_t              total_capacity_bytes;
+    uint64_t              total_used_bytes;
+    uint64_t              total_records;
+    uint64_t              next_seq_id;         /* strictly monotonic, starts at 1 */
+    int8_t                pressure_i8;         /* 0-float INT8 guard score in [0, 127] */
+    uint8_t               chain_hash[KIRA_DXVK_SHA1_DIGEST_SIZE];
+} kira_dxvk_cmd_chain_t;
+
+_Static_assert(sizeof(kira_dxvk_cmd_record_t) == KIRA_DXVK_CMD_RECORD_ALIGN,
+               "kira_dxvk_cmd_record_t must be exactly 64 bytes");
+_Static_assert(sizeof(kira_dxvk_cmd_slab_t) < 65536U,
+               "kira_dxvk_cmd_slab_t exceeds 64 KiB stack guard");
+_Static_assert(sizeof(kira_dxvk_cmd_chain_t) < 65536U,
+               "kira_dxvk_cmd_chain_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: dxvk_align_up_u64
+ *   requires:   align is a non-zero power of two.
+ *   ensures:    returns n rounded up to the next multiple of align, or 0 on overflow.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint64_t dxvk_align_up_u64(uint64_t n, uint64_t align) {
+    if (align == 0ULL || (align & (align - 1ULL)) != 0ULL) {
+        return 0ULL;
+    }
+    if (n > UINT64_MAX - (align - 1ULL)) {
+        return 0ULL;
+    }
+    return (n + (align - 1ULL)) & ~(align - 1ULL);
+}
+
+/*
+ * Contract: dxvk_surface_validate_dims_and_masks
+ *   requires:   none.
+ *   ensures:    accepts only known opcodes, surface_id >= 1, valid pre/post state mask bits,
+ *               non-empty non-UNDEFINED post_state_mask with at most one exclusive write state
+ *               and no simultaneous write+read-exclusive transition, and 4x4 block-aligned
+ *               non-zero dimensions when KIRA_DXVK_SURF_FMT_BC_DXT is set.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static kira_dxvk_status_t dxvk_surface_validate_dims_and_masks(uint16_t opcode,
+                                                               uint32_t surface_id,
+                                                               uint32_t pre_mask,
+                                                               uint32_t post_mask,
+                                                               uint16_t width_px,
+                                                               uint16_t height_px,
+                                                               uint32_t flags) {
+    if (opcode < KIRA_DXVK_CMD_OP_BARRIER || opcode > KIRA_DXVK_CMD_OP_SURFACE) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (surface_id == 0U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if ((flags & ~KIRA_DXVK_SURF_FMT_BC_DXT) != 0U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if ((pre_mask & ~KIRA_DXVK_SURF_STATE_VALID_MASK) != 0U ||
+        (post_mask & ~KIRA_DXVK_SURF_STATE_VALID_MASK) != 0U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (post_mask == KIRA_DXVK_SURF_STATE_NONE ||
+        (post_mask & KIRA_DXVK_SURF_STATE_UNDEFINED) != 0U) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    uint32_t post_writes = post_mask & KIRA_DXVK_SURF_STATE_WRITE_MASK;
+    if (post_writes != 0U) {
+        /* At most one exclusive write state bit in post_state_mask. */
+        if ((post_writes & (post_writes - 1U)) != 0U) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+        /* Reject simultaneous write + read-exclusive post states. */
+        if ((post_mask & KIRA_DXVK_SURF_STATE_READ_EXCL_MASK) != 0U) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+    }
+    if ((flags & KIRA_DXVK_SURF_FMT_BC_DXT) != 0U) {
+        if (width_px == 0U || height_px == 0U ||
+            (width_px & 3U) != 0U || (height_px & 3U) != 0U) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: dxvk_cmd_record_compute_hash
+ *   requires:   prev_hash != NULL (20 bytes), rec != NULL, out_hash != NULL (20 bytes),
+ *               and payload != NULL when rec->payload_bytes > 0.
+ *   ensures:    computes canonical little-endian SHA-1 digest over prev_hash, record header
+ *               fields (excluding replay_hash), and payload[0..rec->payload_bytes).
+ *   terminates: bounded by rec->payload_bytes / 64 + 2 SHA-1 compressions.
+ *   effects:    writes out_hash[0..19] only.
+ */
+static kira_dxvk_status_t dxvk_cmd_record_compute_hash(
+    const uint8_t prev_hash[KIRA_DXVK_SHA1_DIGEST_SIZE],
+    const kira_dxvk_cmd_record_t *rec,
+    const uint8_t *payload,
+    uint8_t out_hash[KIRA_DXVK_SHA1_DIGEST_SIZE]) {
+    if (prev_hash == NULL || rec == NULL || out_hash == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (rec->payload_bytes > 0U && payload == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+
+    uint8_t enc[44];
+    write_u32_le(enc + 0U, rec->magic);
+    write_u16_le(enc + 4U, rec->version);
+    write_u16_le(enc + 6U, rec->opcode);
+    write_u32_le(enc + 8U, rec->surface_id);
+    write_u32_le(enc + 12U, rec->pre_state_mask);
+    write_u32_le(enc + 16U, rec->post_state_mask);
+    write_u32_le(enc + 20U, rec->payload_bytes);
+    write_u16_le(enc + 24U, rec->width_px);
+    write_u16_le(enc + 26U, rec->height_px);
+    write_u32_le(enc + 28U, rec->flags);
+    write_u64_le_l5(enc + 32U, rec->seq_id);
+    write_u32_le(enc + 40U, rec->record_stride);
+
+    kira_dxvk_sha1_ctx_t ctx;
+    sha1_ctx_init(&ctx);
+    kira_dxvk_status_t st = sha1_ctx_update(&ctx, prev_hash, KIRA_DXVK_SHA1_DIGEST_SIZE);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+    st = sha1_ctx_update(&ctx, enc, sizeof(enc));
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+    if (rec->payload_bytes > 0U) {
+        st = sha1_ctx_update(&ctx, payload, (size_t)rec->payload_bytes);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+    }
+    sha1_ctx_final(&ctx, out_hash);
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: dxvk_cmd_chain_append_slab
+ *   requires:   chain != NULL with slab_size_bytes >= KIRA_DXVK_CMD_SLAB_MIN_BYTES.
+ *   ensures:    allocates and links a 2 MiB-aligned HugePage slab (no 4 MiB cap) large enough
+ *               for max(chain->slab_size_bytes, align_up(min_bytes, 2 MiB)); fails closed
+ *               leaving *chain unmodified on allocation or overflow error.
+ *   terminates: O(1) allocation + list append.
+ *   effects:    allocates slab node + HugePage buffer; mutates *chain.
+ */
+static kira_dxvk_status_t dxvk_cmd_chain_append_slab(kira_dxvk_cmd_chain_t *chain,
+                                                     uint64_t min_bytes) {
+    if (chain == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    uint64_t req_bytes = dxvk_align_up_u64(min_bytes, (uint64_t)KIRA_DXVK_CMD_SLAB_MIN_BYTES);
+    if (min_bytes > 0ULL && req_bytes == 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    uint64_t slab_bytes = (req_bytes > chain->slab_size_bytes) ? req_bytes : chain->slab_size_bytes;
+    if (slab_bytes < (uint64_t)KIRA_DXVK_CMD_SLAB_MIN_BYTES ||
+        slab_bytes > (uint64_t)SIZE_MAX ||
+        chain->total_capacity_bytes > UINT64_MAX - slab_bytes ||
+        chain->slab_count == UINT64_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    kira_dxvk_cmd_slab_t *slab = (kira_dxvk_cmd_slab_t *)calloc(1U, sizeof(*slab));
+    if (slab == NULL) {
+        return KIRA_DXVK_ERR_IO;
+    }
+    if (!kira_huge_alloc_tier((size_t)slab_bytes, KIRA_HUGE_TIER_2M, true, &slab->buf) ||
+        !kira_huge_truss_buf_valid(&slab->buf, (size_t)slab_bytes)) {
+        kira_huge_free(&slab->buf);
+        free(slab);
+        return KIRA_DXVK_ERR_IO;
+    }
+
+    slab->capacity_bytes = slab_bytes;
+    slab->used_bytes = 0ULL;
+    slab->record_count = 0ULL;
+    slab->next = NULL;
+
+    if (chain->tail == NULL) {
+        chain->head = slab;
+        chain->tail = slab;
+    } else {
+        chain->tail->next = slab;
+        chain->tail = slab;
+    }
+    chain->slab_count += 1ULL;
+    chain->total_capacity_bytes += slab_bytes;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_init
+ *   requires:   chain != NULL; initial_slab_bytes <= SIZE_MAX (no 4 MiB cap; 0 defaults to 2 MiB).
+ *   ensures:    initializes *chain with a 2 MiB-aligned HugePage slab, next_seq_id = 1,
+ *               zeroed chain_hash and pressure_i8 = 0.
+ *   terminates: O(1).
+ *   effects:    allocates initial HugePage slab; mutates *chain.
+ */
+kira_dxvk_status_t kira_dxvk_cmd_chain_init(kira_dxvk_cmd_chain_t *chain,
+                                            uint64_t initial_slab_bytes) {
+    if (chain == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(chain, 0, sizeof(*chain));
+
+    uint64_t slab_bytes = (initial_slab_bytes < (uint64_t)KIRA_DXVK_CMD_SLAB_MIN_BYTES)
+                              ? (uint64_t)KIRA_DXVK_CMD_SLAB_MIN_BYTES
+                              : dxvk_align_up_u64(initial_slab_bytes,
+                                                  (uint64_t)KIRA_DXVK_CMD_SLAB_MIN_BYTES);
+    if (slab_bytes == 0ULL || slab_bytes > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    chain->slab_size_bytes = slab_bytes;
+    chain->next_seq_id = 1ULL;
+    chain->pressure_i8 = 0;
+
+    kira_dxvk_status_t st = dxvk_cmd_chain_append_slab(chain, slab_bytes);
+    if (st != KIRA_DXVK_OK) {
+        memset(chain, 0, sizeof(*chain));
+        return st;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_destroy
+ *   requires:   none (NULL is a safe no-op).
+ *   ensures:    frees all chained HugePage slabs and zeroes *chain.
+ *   terminates: bounded by chain->slab_count.
+ *   effects:    frees slab nodes and HugePage backing buffers; mutates *chain.
+ */
+void kira_dxvk_cmd_chain_destroy(kira_dxvk_cmd_chain_t *chain) {
+    if (chain == NULL) {
+        return;
+    }
+    kira_dxvk_cmd_slab_t *cur = chain->head;
+    while (cur != NULL) {
+        kira_dxvk_cmd_slab_t *next = cur->next;
+        kira_huge_free(&cur->buf);
+        free(cur);
+        cur = next;
+    }
+    memset(chain, 0, sizeof(*chain));
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_append
+ *   requires:   chain != NULL with initialized head/tail; payload != NULL when payload_bytes > 0;
+ *               opcode, surface_id, pre/post state masks, and dimensions pass validation.
+ *   ensures:    writes a 64 B-aligned command/surface record (+ payload + zero pad) into the
+ *               tail slab, automatically chaining a new 2 MiB+ HugePage slab when full (no
+ *               4 MiB cap), updates 0-float INT8 pressure_i8, and advances strictly monotonic
+ *               seq_id and chained SHA-1 replay_hash.
+ *   terminates: O(payload_bytes) copy and SHA-1 update (at most one slab allocation).
+ *   effects:    may allocate/link a new slab; writes record+payload and mutates *chain and *out_rec.
+ */
+kira_dxvk_status_t kira_dxvk_cmd_chain_append(kira_dxvk_cmd_chain_t *chain,
+                                              uint16_t opcode,
+                                              uint32_t surface_id,
+                                              uint32_t pre_state_mask,
+                                              uint32_t post_state_mask,
+                                              uint16_t width_px,
+                                              uint16_t height_px,
+                                              uint32_t flags,
+                                              const uint8_t *payload,
+                                              uint32_t payload_bytes,
+                                              kira_dxvk_cmd_record_t *out_rec) {
+    if (out_rec != NULL) {
+        memset(out_rec, 0, sizeof(*out_rec));
+    }
+    if (chain == NULL || chain->tail == NULL || chain->tail->buf.ptr == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (payload_bytes > 0U && payload == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (chain->next_seq_id == 0ULL || chain->next_seq_id == UINT64_MAX ||
+        chain->total_records == UINT64_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    kira_dxvk_status_t st = dxvk_surface_validate_dims_and_masks(
+        opcode, surface_id, pre_state_mask, post_state_mask, width_px, height_px, flags);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+
+    const uint64_t hdr_bytes = (uint64_t)sizeof(kira_dxvk_cmd_record_t);
+    const uint64_t raw_stride = hdr_bytes + (uint64_t)payload_bytes;
+    const uint64_t stride64 = dxvk_align_up_u64(raw_stride, KIRA_DXVK_CMD_RECORD_ALIGN);
+    if (stride64 == 0ULL || stride64 > (uint64_t)UINT32_MAX ||
+        chain->total_used_bytes > UINT64_MAX - stride64) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    kira_dxvk_cmd_slab_t *slab = chain->tail;
+    if (slab->used_bytes > slab->capacity_bytes ||
+        (slab->used_bytes & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (stride64 > slab->capacity_bytes - slab->used_bytes) {
+        st = dxvk_cmd_chain_append_slab(chain, stride64);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+        slab = chain->tail;
+    }
+
+    kira_dxvk_cmd_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = KIRA_DXVK_CMD_CHAIN_MAGIC;
+    rec.version = KIRA_DXVK_CMD_CHAIN_VERSION;
+    rec.opcode = opcode;
+    rec.surface_id = surface_id;
+    rec.pre_state_mask = pre_state_mask;
+    rec.post_state_mask = post_state_mask;
+    rec.payload_bytes = payload_bytes;
+    rec.width_px = width_px;
+    rec.height_px = height_px;
+    rec.flags = flags;
+    rec.seq_id = chain->next_seq_id;
+    rec.record_stride = (uint32_t)stride64;
+
+    st = dxvk_cmd_record_compute_hash(chain->chain_hash, &rec, payload, rec.replay_hash);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+
+    uint8_t *dst = (uint8_t *)slab->buf.ptr + slab->used_bytes;
+    memcpy(dst, &rec, sizeof(rec));
+    if (payload_bytes > 0U) {
+        memcpy(dst + sizeof(rec), payload, (size_t)payload_bytes);
+    }
+    uint64_t pad_bytes = stride64 - raw_stride;
+    if (pad_bytes > 0U) {
+        memset(dst + raw_stride, 0, (size_t)pad_bytes);
+    }
+
+    slab->used_bytes += stride64;
+    slab->record_count += 1ULL;
+    chain->total_used_bytes += stride64;
+    chain->total_records += 1ULL;
+    chain->next_seq_id += 1ULL;
+    memcpy(chain->chain_hash, rec.replay_hash, KIRA_DXVK_SHA1_DIGEST_SIZE);
+
+    /* 0-float INT8 utilization pressure score in [0, 127]. */
+    if (chain->total_capacity_bytes > 0ULL) {
+        if (chain->total_used_bytes <= UINT64_MAX / 127ULL) {
+            uint64_t score = (chain->total_used_bytes * 127ULL) / chain->total_capacity_bytes;
+            chain->pressure_i8 = (score > 127ULL) ? (int8_t)127 : (int8_t)score;
+        } else {
+            chain->pressure_i8 = (int8_t)127;
+        }
+    }
+
+    if (out_rec != NULL) {
+        *out_rec = rec;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_verify_replay
+ *   requires:   chain != NULL; optional expected_final_hash (20 bytes) and out_verified_count.
+ *   ensures:    replays every 64 B-aligned record across all chained HugePage slabs, verifies
+ *               header magic/version, strictly monotonic seq_id, pre/post surface state masks,
+ *               4x4 DXT alignment, and constant-time SHA-1 hash chain integrity against both
+ *               chain->chain_hash and optional expected_final_hash.
+ *   terminates: bounded by total chained slab bytes.
+ *   effects:    writes optional *out_verified_count only.
+ */
+kira_dxvk_status_t kira_dxvk_cmd_chain_verify_replay(
+    const kira_dxvk_cmd_chain_t *chain,
+    const uint8_t expected_final_hash[KIRA_DXVK_SHA1_DIGEST_SIZE],
+    uint64_t *out_verified_count) {
+    if (out_verified_count != NULL) {
+        *out_verified_count = 0ULL;
+    }
+    if (chain == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+
+    uint8_t running_hash[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    memset(running_hash, 0, sizeof(running_hash));
+
+    uint64_t expected_seq = 1ULL;
+    uint64_t verified = 0ULL;
+    uint64_t total_used_check = 0ULL;
+
+    const kira_dxvk_cmd_slab_t *slab = chain->head;
+    while (slab != NULL) {
+        if (slab->buf.ptr == NULL || slab->used_bytes > slab->capacity_bytes ||
+            (slab->used_bytes & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+        const uint8_t *base = (const uint8_t *)slab->buf.ptr;
+        uint64_t off = 0ULL;
+        uint64_t slab_recs = 0ULL;
+
+        while (off < slab->used_bytes) {
+            if (slab->used_bytes - off < (uint64_t)sizeof(kira_dxvk_cmd_record_t)) {
+                return KIRA_DXVK_ERR_TRUNCATED;
+            }
+            kira_dxvk_cmd_record_t rec;
+            memcpy(&rec, base + off, sizeof(rec));
+
+            if (rec.magic != KIRA_DXVK_CMD_CHAIN_MAGIC ||
+                rec.version != KIRA_DXVK_CMD_CHAIN_VERSION ||
+                rec.seq_id != expected_seq) {
+                return KIRA_DXVK_ERR_INVALID_HEADER;
+            }
+            kira_dxvk_status_t st = dxvk_surface_validate_dims_and_masks(
+                rec.opcode, rec.surface_id, rec.pre_state_mask, rec.post_state_mask,
+                rec.width_px, rec.height_px, rec.flags);
+            if (st != KIRA_DXVK_OK) {
+                return st;
+            }
+
+            uint64_t raw_stride = (uint64_t)sizeof(kira_dxvk_cmd_record_t) + (uint64_t)rec.payload_bytes;
+            uint64_t expect_stride = dxvk_align_up_u64(raw_stride, KIRA_DXVK_CMD_RECORD_ALIGN);
+            if (expect_stride == 0ULL || (uint64_t)rec.record_stride != expect_stride ||
+                expect_stride > slab->used_bytes - off) {
+                return KIRA_DXVK_ERR_INVALID_VALUE;
+            }
+
+            uint8_t computed[KIRA_DXVK_SHA1_DIGEST_SIZE];
+            const uint8_t *payload = (rec.payload_bytes > 0U)
+                                         ? (base + off + sizeof(rec))
+                                         : NULL;
+            st = dxvk_cmd_record_compute_hash(running_hash, &rec, payload, computed);
+            if (st != KIRA_DXVK_OK) {
+                return st;
+            }
+            if (!ct_equal_20(computed, rec.replay_hash)) {
+                return KIRA_DXVK_ERR_HASH_MISMATCH;
+            }
+
+            memcpy(running_hash, computed, sizeof(running_hash));
+            off += expect_stride;
+            expected_seq += 1ULL;
+            slab_recs += 1ULL;
+            verified += 1ULL;
+        }
+        if (slab_recs != slab->record_count) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+        total_used_check += slab->used_bytes;
+        slab = slab->next;
+    }
+
+    if (verified != chain->total_records ||
+        total_used_check != chain->total_used_bytes ||
+        expected_seq != chain->next_seq_id) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (!ct_equal_20(running_hash, chain->chain_hash)) {
+        return KIRA_DXVK_ERR_HASH_MISMATCH;
+    }
+    if (expected_final_hash != NULL && !ct_equal_20(running_hash, expected_final_hash)) {
+        return KIRA_DXVK_ERR_HASH_MISMATCH;
+    }
+    if (out_verified_count != NULL) {
+        *out_verified_count = verified;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_selftest
+ *   requires:   none.
+ *   ensures:    verifies chained 2 MiB HugePage arena allocation, 64 B record alignment,
+ *               pre/post surface state mask and 4x4 DXT validation, automatic multi-slab
+ *               chaining past 2 MiB (no 4 MiB cap), intact replay hash verification, and
+ *               fail-closed tamper detection (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees chained HugePage test slabs and a temporary heap payload.
+ */
+static int kira_dxvk_cmd_chain_selftest(void) {
+    int rc = 0;
+    kira_dxvk_cmd_chain_t chain;
+    memset(&chain, 0, sizeof(chain));
+    uint8_t *big_payload = NULL;
+
+    if (kira_dxvk_cmd_chain_init(&chain, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK) {
+        return -201;
+    }
+    if (chain.slab_count != 1ULL || chain.total_capacity_bytes != (uint64_t)KIRA_HUGEPAGE_SIZE) {
+        rc = -202;
+        goto cleanup;
+    }
+
+    kira_dxvk_cmd_record_t rec;
+    /* Reject handle 0, empty post mask, UNDEFINED post mask, conflicting write+read, bad DXT dims. */
+    if (kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_BARRIER, 0U,
+                                   KIRA_DXVK_SURF_STATE_UNDEFINED,
+                                   KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+                                   64U, 64U, KIRA_DXVK_SURF_FMT_RAW,
+                                   NULL, 0U, &rec) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_BARRIER, 1U,
+                                   KIRA_DXVK_SURF_STATE_SHADER_READ,
+                                   KIRA_DXVK_SURF_STATE_NONE,
+                                   64U, 64U, KIRA_DXVK_SURF_FMT_RAW,
+                                   NULL, 0U, &rec) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_BARRIER, 1U,
+                                   KIRA_DXVK_SURF_STATE_SHADER_READ,
+                                   KIRA_DXVK_SURF_STATE_UNDEFINED,
+                                   64U, 64U, KIRA_DXVK_SURF_FMT_RAW,
+                                   NULL, 0U, &rec) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_BARRIER, 1U,
+                                   KIRA_DXVK_SURF_STATE_SHADER_READ,
+                                   KIRA_DXVK_SURF_STATE_RENDER_TARGET | KIRA_DXVK_SURF_STATE_SHADER_READ,
+                                   64U, 64U, KIRA_DXVK_SURF_FMT_RAW,
+                                   NULL, 0U, &rec) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_SURFACE, 1U,
+                                   KIRA_DXVK_SURF_STATE_UNDEFINED,
+                                   KIRA_DXVK_SURF_STATE_COPY_DST,
+                                   65U, 64U, KIRA_DXVK_SURF_FMT_BC_DXT,
+                                   NULL, 0U, &rec) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        rc = -203;
+        goto cleanup;
+    }
+
+    /* Heap payload > 1 MiB forces chaining across two 2 MiB HugePage slabs (no 4 MiB cap). */
+    const uint32_t chunk_len = 1100U * 1024U;
+    big_payload = (uint8_t *)calloc(1U, chunk_len);
+    if (big_payload == NULL) {
+        rc = -204;
+        goto cleanup;
+    }
+    big_payload[0] = 0x5AU;
+    big_payload[chunk_len - 1U] = 0xA5U;
+
+    kira_dxvk_cmd_record_t r1;
+    kira_dxvk_cmd_record_t r2;
+    if (kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_SURFACE, 42U,
+                                   KIRA_DXVK_SURF_STATE_UNDEFINED,
+                                   KIRA_DXVK_SURF_STATE_COPY_DST,
+                                   256U, 256U, KIRA_DXVK_SURF_FMT_BC_DXT,
+                                   big_payload, chunk_len, &r1) != KIRA_DXVK_OK ||
+        kira_dxvk_cmd_chain_append(&chain, KIRA_DXVK_CMD_OP_DRAW, 42U,
+                                   KIRA_DXVK_SURF_STATE_COPY_DST,
+                                   KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+                                   256U, 256U, KIRA_DXVK_SURF_FMT_BC_DXT,
+                                   big_payload, chunk_len, &r2) != KIRA_DXVK_OK) {
+        rc = -205;
+        goto cleanup;
+    }
+
+    if (chain.slab_count != 2ULL ||
+        chain.total_capacity_bytes != (2ULL * (uint64_t)KIRA_HUGEPAGE_SIZE) ||
+        (r1.record_stride & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL ||
+        (r2.record_stride & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL ||
+        r1.seq_id != 1ULL || r2.seq_id != 2ULL) {
+        rc = -206;
+        goto cleanup;
+    }
+
+    uint64_t verified = 0ULL;
+    if (kira_dxvk_cmd_chain_verify_replay(&chain, r2.replay_hash, &verified) != KIRA_DXVK_OK ||
+        verified != 2ULL) {
+        rc = -207;
+        goto cleanup;
+    }
+
+    /* Tamper single payload byte and confirm replay verifier fails closed. */
+    uint8_t *first_payload = (uint8_t *)chain.head->buf.ptr + sizeof(kira_dxvk_cmd_record_t);
+    first_payload[0] ^= 0x01U;
+    if (kira_dxvk_cmd_chain_verify_replay(&chain, r2.replay_hash, &verified) != KIRA_DXVK_ERR_HASH_MISMATCH) {
+        rc = -208;
+        goto cleanup;
+    }
+    first_payload[0] ^= 0x01U;
+
+    /* Confirm chain recovers cleanly when intact again. */
+    if (kira_dxvk_cmd_chain_verify_replay(&chain, r2.replay_hash, &verified) != KIRA_DXVK_OK) {
+        rc = -209;
+        goto cleanup;
+    }
+
+cleanup:
+    free(big_payload);
+    kira_dxvk_cmd_chain_destroy(&chain);
     return rc;
 }

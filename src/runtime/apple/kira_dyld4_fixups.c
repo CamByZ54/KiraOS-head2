@@ -4118,14 +4118,431 @@ static int kira_dyld4_chain_digest_fnv1a64(const uint8_t *region,
     return KIRA_DYLD4_ERR_CHAIN_CYCLE;
 }
 
+/* -------------------------------------------------------------------------
+ * 2 MiB HugePage RestrictedSids Arena, Monotonic TSYNC Seal & Fixup Digests
+ * ------------------------------------------------------------------------- */
+
+#ifndef LANDLOCK_RESTRICT_SELF_TSYNC
+#define LANDLOCK_RESTRICT_SELF_TSYNC (1U << 0)
+#endif
+
+#define KIRA_DYLD4_L3_ARENA_MAGIC   0x44594C344C335331ULL
+#define KIRA_DYLD4_L3_MAX_SIDS      16U
+
+#define KIRA_DYLD4_L3_PERM_EXEC     (1U << 0)
+#define KIRA_DYLD4_L3_PERM_READ     (1U << 1)
+#define KIRA_DYLD4_L3_PERM_WRITE    (1U << 2)
+#define KIRA_DYLD4_L3_PERM_REBASE   (1U << 3)
+#define KIRA_DYLD4_L3_PERM_BIND     (1U << 4)
+#define KIRA_DYLD4_L3_PERM_PAC_AUTH (1U << 5)
+
+#define KIRA_DYLD4_L3_SEAL_MONO     (1U << 0)
+#define KIRA_DYLD4_L3_SEAL_TSYNC_HW (1U << 1)
+#define KIRA_DYLD4_L3_SEAL_TSYNC_SW (1U << 2)
+
+typedef struct {
+    uint64_t sid_hash;
+    uint32_t access_mask;
+    uint32_t flags;
+} kira_dyld4_sid_entry_t;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t primary_count;
+    uint32_t restricted_count;
+    uint32_t effective_mask;
+    uint32_t token_is_restricted;
+    uint32_t seal_flags;
+    uint32_t sealed;
+    uint32_t digest_count;
+    int8_t   guard_score_i8;
+    uint8_t  reserved[3];
+    uint64_t chain_digest;
+} kira_dyld4_token_arena_hdr_t;
+
+typedef struct {
+    uint64_t slot_off;
+    uint64_t target_or_ord;
+    uint32_t flags;
+    uint32_t effective_mask;
+    int8_t   guard_score_i8;
+    uint8_t  reserved[3];
+    uint32_t reserved2;
+    uint64_t digest;
+} kira_dyld4_fixup_digest_rec_t;
+
+typedef struct {
+    kira_huge_buf_t                arena;
+    kira_dyld4_token_arena_hdr_t  *hdr;
+    kira_dyld4_sid_entry_t        *primary;
+    kira_dyld4_sid_entry_t        *restricted;
+    kira_dyld4_fixup_digest_rec_t *digests;
+    size_t                         digest_cap;
+} kira_dyld4_l3_sandbox_t;
+
+_Static_assert(sizeof(kira_dyld4_token_arena_hdr_t) < 65536U,
+               "kira_dyld4_token_arena_hdr_t >= 64 KiB");
+_Static_assert(sizeof(kira_dyld4_l3_sandbox_t) < 65536U,
+               "kira_dyld4_l3_sandbox_t >= 64 KiB");
+
+/*
+ * Contract: kira_dyld4_l3_dual_pass_intersect
+ *   requires:   out_mask != NULL; primary[0..p_cnt) readable when p_cnt > 0;
+ *               restricted[0..r_cnt) readable when r_cnt > 0.
+ *   ensures:    computes monotonic dual-pass RestrictedSids intersection:
+ *               Pass 1 unions primary access_mask; Pass 2 (when token_is_restricted)
+ *               intersects with the union of restricted SIDs whose sid_hash matches
+ *               a primary SID. Fails closed (*out_mask == 0) on empty/disjoint sets.
+ *   terminates: O(p_cnt * r_cnt), bounded by KIRA_DYLD4_L3_MAX_SIDS^2.
+ *   effects:    writes *out_mask.
+ */
+static int kira_dyld4_l3_dual_pass_intersect(const kira_dyld4_sid_entry_t *primary,
+                                             uint32_t p_cnt,
+                                             const kira_dyld4_sid_entry_t *restricted,
+                                             uint32_t r_cnt,
+                                             bool token_is_restricted,
+                                             uint32_t *out_mask) {
+    uint32_t pass1 = 0U;
+    uint32_t pass2 = 0U;
+    uint32_t i;
+    uint32_t j;
+
+    if (out_mask == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    *out_mask = 0U;
+
+    if (p_cnt > KIRA_DYLD4_L3_MAX_SIDS || r_cnt > KIRA_DYLD4_L3_MAX_SIDS) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    if (p_cnt == 0U || primary == NULL) {
+        return KIRA_DYLD4_OK;
+    }
+
+    /* Pass 1: aggregate primary token access mask */
+    for (i = 0U; i < p_cnt; i++) {
+        if (primary[i].sid_hash != 0ULL) {
+            pass1 |= primary[i].access_mask;
+        }
+    }
+
+    if (!token_is_restricted) {
+        *out_mask = pass1;
+        return KIRA_DYLD4_OK;
+    }
+
+    if (r_cnt == 0U || restricted == NULL) {
+        /* Fail closed: restricted token without RestrictedSids grants nothing */
+        *out_mask = 0U;
+        return KIRA_DYLD4_OK;
+    }
+
+    /* Pass 2: intersect only SIDs present in both primary and restricted sets */
+    for (i = 0U; i < r_cnt; i++) {
+        if (restricted[i].sid_hash == 0ULL) {
+            continue;
+        }
+        for (j = 0U; j < p_cnt; j++) {
+            if (primary[j].sid_hash == restricted[i].sid_hash) {
+                pass2 |= (primary[j].access_mask & restricted[i].access_mask);
+                break;
+            }
+        }
+    }
+
+    *out_mask = pass1 & pass2;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_l3_guard_score_i8
+ *   requires:   none
+ *   ensures:    returns deterministic 0-float INT8 risk score clamped to [0, 127].
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int8_t kira_dyld4_l3_guard_score_i8(uint32_t effective_mask,
+                                           bool token_is_restricted,
+                                           bool sealed,
+                                           bool is_bind,
+                                           bool is_auth) {
+    int32_t score = 0;
+
+    if (!sealed) {
+        score += 24;
+    }
+    if (!token_is_restricted) {
+        score += 20;
+    }
+    if ((effective_mask & (KIRA_DYLD4_L3_PERM_WRITE | KIRA_DYLD4_L3_PERM_EXEC)) ==
+        (KIRA_DYLD4_L3_PERM_WRITE | KIRA_DYLD4_L3_PERM_EXEC)) {
+        score += 48;
+    }
+    if (is_bind && !is_auth) {
+        score += 18;
+    }
+    if (sealed && token_is_restricted && is_auth) {
+        score -= 8;
+    }
+    if (score < 0) {
+        score = 0;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_dyld4_l3_sandbox_free
+ *   requires:   sb == NULL or points to kira_dyld4_l3_sandbox_t.
+ *   ensures:    releases 2 MiB+ HugePage arena and zeroes *sb.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees sb->arena and zeroes *sb if non-NULL.
+ */
+static void kira_dyld4_l3_sandbox_free(kira_dyld4_l3_sandbox_t *sb) {
+    if (sb == NULL) {
+        return;
+    }
+    kira_huge_free(&sb->arena);
+    memset(sb, 0, sizeof(*sb));
+}
+
+/*
+ * Contract: kira_dyld4_l3_sandbox_init
+ *   requires:   sb != NULL; primary/restricted readable per counts.
+ *   ensures:    on KIRA_DYLD4_OK, sb->arena is backed by >= 2 MiB (no 4 MiB cap),
+ *               header magic and dual-pass RestrictedSids intersection are stored,
+ *               and digest ring capacity fills the remainder of the arena.
+ *   terminates: O(p_cnt * r_cnt)
+ *   effects:    allocates HugePage arena via kira_huge_alloc_tier and initializes *sb.
+ */
+static int kira_dyld4_l3_sandbox_init(kira_dyld4_l3_sandbox_t *sb,
+                                      size_t min_bytes,
+                                      const kira_dyld4_sid_entry_t *primary,
+                                      uint32_t p_cnt,
+                                      const kira_dyld4_sid_entry_t *restricted,
+                                      uint32_t r_cnt,
+                                      bool token_is_restricted) {
+    size_t alloc_bytes;
+    size_t total_len;
+    size_t hdr_bytes;
+    size_t sids_bytes;
+    size_t digests_off;
+    uint32_t eff_mask = 0U;
+    uint8_t *base;
+    int rc;
+
+    if (sb == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(sb, 0, sizeof(*sb));
+
+    rc = kira_dyld4_l3_dual_pass_intersect(primary, p_cnt, restricted, r_cnt,
+                                           token_is_restricted, &eff_mask);
+    if (rc != KIRA_DYLD4_OK) {
+        return rc;
+    }
+
+    alloc_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &sb->arena)) {
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+    if (kira_dyld4_validate_rebase_arena_2m(&sb->arena, alloc_bytes) != KIRA_DYLD4_OK) {
+        kira_dyld4_l3_sandbox_free(sb);
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    total_len = (sb->arena.mapped_len > 0U) ? sb->arena.mapped_len : alloc_bytes;
+    hdr_bytes = kira_huge_align_up(sizeof(kira_dyld4_token_arena_hdr_t), 16U);
+    sids_bytes = (size_t)KIRA_DYLD4_L3_MAX_SIDS * sizeof(kira_dyld4_sid_entry_t);
+    if (hdr_bytes == 0U || total_len < hdr_bytes + 2U * sids_bytes) {
+        kira_dyld4_l3_sandbox_free(sb);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+    digests_off = kira_huge_align_up(hdr_bytes + 2U * sids_bytes, 16U);
+    if (digests_off == 0U || digests_off >= total_len) {
+        kira_dyld4_l3_sandbox_free(sb);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    base = (uint8_t *)sb->arena.ptr;
+    sb->hdr        = (kira_dyld4_token_arena_hdr_t *)base;
+    sb->primary    = (kira_dyld4_sid_entry_t *)(base + hdr_bytes);
+    sb->restricted = (kira_dyld4_sid_entry_t *)(base + hdr_bytes + sids_bytes);
+    sb->digests    = (kira_dyld4_fixup_digest_rec_t *)(base + digests_off);
+    sb->digest_cap = (total_len - digests_off) / sizeof(kira_dyld4_fixup_digest_rec_t);
+    if (sb->digest_cap == 0U) {
+        kira_dyld4_l3_sandbox_free(sb);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    if (p_cnt > 0U && primary != NULL) {
+        memcpy(sb->primary, primary, (size_t)p_cnt * sizeof(kira_dyld4_sid_entry_t));
+    }
+    if (r_cnt > 0U && restricted != NULL) {
+        memcpy(sb->restricted, restricted, (size_t)r_cnt * sizeof(kira_dyld4_sid_entry_t));
+    }
+
+    sb->hdr->magic               = KIRA_DYLD4_L3_ARENA_MAGIC;
+    sb->hdr->primary_count       = p_cnt;
+    sb->hdr->restricted_count    = r_cnt;
+    sb->hdr->effective_mask      = eff_mask;
+    sb->hdr->token_is_restricted = token_is_restricted ? 1U : 0U;
+    sb->hdr->seal_flags          = 0U;
+    sb->hdr->sealed              = 0U;
+    sb->hdr->digest_count        = 0U;
+    sb->hdr->guard_score_i8      = kira_dyld4_l3_guard_score_i8(
+                                       eff_mask, token_is_restricted, false, false, false);
+    sb->hdr->chain_digest        = kira_dyld4_proof_fnv1a(14695981039346656037ULL,
+                                                          (uint64_t)eff_mask);
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_l3_sandbox_seal_tsync
+ *   requires:   sb != NULL and initialized with valid arena magic.
+ *   ensures:    applies a monotonic seal; refuses downgrade if already sealed with
+ *               strictly stronger flags. When require_hw_tsync is true and kernel
+ *               LANDLOCK_RESTRICT_SELF_TSYNC is unavailable, fails closed with
+ *               KIRA_DYLD4_ERR_POLICY; otherwise records KIRA_DYLD4_L3_SEAL_TSYNC_SW.
+ *   terminates: O(1)
+ *   effects:    updates sb->hdr->sealed, seal_flags, guard_score_i8, and chain_digest.
+ */
+static int kira_dyld4_l3_sandbox_seal_tsync(kira_dyld4_l3_sandbox_t *sb,
+                                            int ruleset_fd,
+                                            bool require_hw_tsync) {
+    uint32_t new_flags = KIRA_DYLD4_L3_SEAL_MONO;
+
+    if (sb == NULL || sb->hdr == NULL || sb->hdr->magic != KIRA_DYLD4_L3_ARENA_MAGIC) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+
+    if (sb->hdr->sealed != 0U) {
+        /* Monotonic: reject downgrading a hardware TSYNC seal to software-only */
+        if ((sb->hdr->seal_flags & KIRA_DYLD4_L3_SEAL_TSYNC_HW) != 0U &&
+            !require_hw_tsync) {
+            return KIRA_DYLD4_ERR_POLICY;
+        }
+        return KIRA_DYLD4_OK;
+    }
+
+#if defined(__linux__) && defined(SYS_landlock_restrict_self)
+    if (ruleset_fd >= 0) {
+        long rc = syscall((long)SYS_landlock_restrict_self,
+                          (long)ruleset_fd,
+                          (unsigned long)LANDLOCK_RESTRICT_SELF_TSYNC);
+        if (rc == 0L) {
+            new_flags |= KIRA_DYLD4_L3_SEAL_TSYNC_HW;
+        } else if (require_hw_tsync) {
+            return KIRA_DYLD4_ERR_POLICY;
+        } else {
+            new_flags |= KIRA_DYLD4_L3_SEAL_TSYNC_SW;
+        }
+    } else if (require_hw_tsync) {
+        return KIRA_DYLD4_ERR_POLICY;
+    } else {
+        new_flags |= KIRA_DYLD4_L3_SEAL_TSYNC_SW;
+    }
+#else
+    (void)ruleset_fd;
+    if (require_hw_tsync) {
+        return KIRA_DYLD4_ERR_POLICY;
+    }
+    new_flags |= KIRA_DYLD4_L3_SEAL_TSYNC_SW;
+#endif
+
+    sb->hdr->seal_flags |= new_flags;
+    sb->hdr->sealed      = 1U;
+    sb->hdr->guard_score_i8 = kira_dyld4_l3_guard_score_i8(
+        sb->hdr->effective_mask,
+        sb->hdr->token_is_restricted != 0U,
+        true, false, false);
+    sb->hdr->chain_digest = kira_dyld4_proof_fnv1a(sb->hdr->chain_digest,
+                                                   (uint64_t)sb->hdr->seal_flags);
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_l3_sandbox_record_fixup_digest
+ *   requires:   sb != NULL and initialized; out_digest may be NULL.
+ *   ensures:    fails closed (KIRA_DYLD4_ERR_POLICY) if required_mask is not a subset
+ *               of sb->hdr->effective_mask; otherwise appends a chained FNV-1a-64
+ *               fixup contract digest and updates 0-float INT8 guard_score_i8.
+ *   terminates: O(1)
+ *   effects:    appends digest record in 2 MiB arena and updates header digest/score.
+ */
+static int kira_dyld4_l3_sandbox_record_fixup_digest(kira_dyld4_l3_sandbox_t *sb,
+                                                     uint64_t slot_off,
+                                                     uint64_t target_or_ord,
+                                                     uint32_t flags,
+                                                     uint32_t required_mask,
+                                                     bool is_bind,
+                                                     bool is_auth,
+                                                     uint64_t *out_digest) {
+    uint64_t h;
+    int8_t score;
+    kira_dyld4_fixup_digest_rec_t *rec;
+
+    if (out_digest != NULL) {
+        *out_digest = 0ULL;
+    }
+    if (sb == NULL || sb->hdr == NULL || sb->digests == NULL ||
+        sb->hdr->magic != KIRA_DYLD4_L3_ARENA_MAGIC) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if ((sb->hdr->effective_mask & required_mask) != required_mask) {
+        return KIRA_DYLD4_ERR_POLICY;
+    }
+    if ((size_t)sb->hdr->digest_count >= sb->digest_cap) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    score = kira_dyld4_l3_guard_score_i8(sb->hdr->effective_mask,
+                                         sb->hdr->token_is_restricted != 0U,
+                                         sb->hdr->sealed != 0U,
+                                         is_bind, is_auth);
+
+    h = sb->hdr->chain_digest;
+    h = kira_dyld4_proof_fnv1a(h, slot_off);
+    h = kira_dyld4_proof_fnv1a(h, target_or_ord);
+    h = kira_dyld4_proof_fnv1a(h, (uint64_t)flags);
+    h = kira_dyld4_proof_fnv1a(h, (uint64_t)sb->hdr->effective_mask);
+    h = kira_dyld4_proof_fnv1a(h, (uint64_t)sb->hdr->seal_flags);
+    h = kira_dyld4_proof_fnv1a(h, (uint64_t)(uint8_t)score);
+
+    rec = &sb->digests[sb->hdr->digest_count];
+    rec->slot_off       = slot_off;
+    rec->target_or_ord  = target_or_ord;
+    rec->flags          = flags;
+    rec->effective_mask = sb->hdr->effective_mask;
+    rec->guard_score_i8 = score;
+    rec->reserved[0]    = 0U;
+    rec->reserved[1]    = 0U;
+    rec->reserved[2]    = 0U;
+    rec->reserved2      = 0U;
+    rec->digest         = h;
+
+    sb->hdr->digest_count++;
+    sb->hdr->chain_digest = h;
+    if (score > sb->hdr->guard_score_i8) {
+        sb->hdr->guard_score_i8 = score;
+    }
+    if (out_digest != NULL) {
+        *out_digest = h;
+    }
+    return KIRA_DYLD4_OK;
+}
+
 /*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none
  *   ensures:    returns KIRA_DYLD4_OK (0) iff chunked page windows, malformed chain
- *               rejections, PAC tuple & diversity checks, RO_CONST sealing, and
- *               2 MiB MADV_HUGEPAGE arena mapped-segment fixup application all pass.
+ *               rejections, PAC tuple & diversity checks, RO_CONST sealing,
+ *               2 MiB MADV_HUGEPAGE arena mapped-segment fixup application, and
+ *               RestrictedSids/TSYNC/digest arena checks all pass.
  *   terminates: bounded
- *   effects:    allocates and frees temporary 2 MiB HugePage arena; 0 B .bss.
+ *   effects:    allocates and frees temporary 2 MiB+ HugePage arenas; 0 B .bss.
  */
 int kira_dyld4_layer3_selftest(void) {
     static const uint8_t k_nonce[16] = {
@@ -4776,6 +5193,101 @@ int kira_dyld4_layer3_selftest(void) {
             if (stage.ptr != NULL) {
                 return -958;
             }
+        }
+    }
+
+    /* 8. 2 MiB+ HugePage RestrictedSids intersection, monotonic TSYNC seal,
+     *    0-float INT8 guard score, and replayable fixup contract digests. */
+    {
+        static const kira_dyld4_sid_entry_t k_primary[] = {
+            { 0xAAA1ULL, KIRA_DYLD4_L3_PERM_READ | KIRA_DYLD4_L3_PERM_WRITE |
+                         KIRA_DYLD4_L3_PERM_REBASE | KIRA_DYLD4_L3_PERM_BIND |
+                         KIRA_DYLD4_L3_PERM_PAC_AUTH, 0U },
+            { 0xBBB2ULL, KIRA_DYLD4_L3_PERM_EXEC, 0U }
+        };
+        static const kira_dyld4_sid_entry_t k_restricted[] = {
+            { 0xAAA1ULL, KIRA_DYLD4_L3_PERM_READ | KIRA_DYLD4_L3_PERM_REBASE |
+                         KIRA_DYLD4_L3_PERM_BIND | KIRA_DYLD4_L3_PERM_PAC_AUTH, 0U }
+        };
+        static const kira_dyld4_sid_entry_t k_disjoint[] = {
+            { 0xCCC3ULL, KIRA_DYLD4_L3_PERM_READ, 0U }
+        };
+        kira_dyld4_l3_sandbox_t sb;
+        uint32_t eff = 0U;
+        uint64_t d1 = 0ULL;
+        uint64_t d2 = 0ULL;
+
+        /* Dual-pass intersection: restricted subset, disjoint -> 0, empty -> 0 */
+        if (kira_dyld4_l3_dual_pass_intersect(k_primary, 2U, k_restricted, 1U,
+                                              true, &eff) != KIRA_DYLD4_OK ||
+            eff != (KIRA_DYLD4_L3_PERM_READ | KIRA_DYLD4_L3_PERM_REBASE |
+                    KIRA_DYLD4_L3_PERM_BIND | KIRA_DYLD4_L3_PERM_PAC_AUTH)) {
+            return -959;
+        }
+        if (kira_dyld4_l3_dual_pass_intersect(k_primary, 2U, k_disjoint, 1U,
+                                              true, &eff) != KIRA_DYLD4_OK ||
+            eff != 0U) {
+            return -960;
+        }
+        if (kira_dyld4_l3_dual_pass_intersect(k_primary, 2U, NULL, 0U,
+                                              true, &eff) != KIRA_DYLD4_OK ||
+            eff != 0U) {
+            return -961;
+        }
+
+        /* 6 MiB multi-hugepage arena proves no 4 MiB cap */
+        if (kira_dyld4_l3_sandbox_init(&sb, (size_t)6U * 1024U * 1024U,
+                                       k_primary, 2U, k_restricted, 1U, true) != KIRA_DYLD4_OK) {
+            return -962;
+        }
+        if (kira_dyld4_validate_rebase_arena_2m(&sb.arena, (size_t)6U * 1024U * 1024U) != KIRA_DYLD4_OK) {
+            kira_dyld4_l3_sandbox_free(&sb);
+            return -963;
+        }
+
+        /* Require hardware TSYNC with invalid FD must fail closed */
+        if (kira_dyld4_l3_sandbox_seal_tsync(&sb, -1, true) != KIRA_DYLD4_ERR_POLICY ||
+            sb.hdr->sealed != 0U) {
+            kira_dyld4_l3_sandbox_free(&sb);
+            return -964;
+        }
+
+        /* Fallback software monotonic seal succeeds and is idempotent */
+        if (kira_dyld4_l3_sandbox_seal_tsync(&sb, -1, false) != KIRA_DYLD4_OK ||
+            sb.hdr->sealed != 1U ||
+            (sb.hdr->seal_flags & (KIRA_DYLD4_L3_SEAL_MONO | KIRA_DYLD4_L3_SEAL_TSYNC_SW)) !=
+                (KIRA_DYLD4_L3_SEAL_MONO | KIRA_DYLD4_L3_SEAL_TSYNC_SW) ||
+            kira_dyld4_l3_sandbox_seal_tsync(&sb, -1, false) != KIRA_DYLD4_OK) {
+            kira_dyld4_l3_sandbox_free(&sb);
+            return -965;
+        }
+
+        /* Denied permission (EXEC dropped by RestrictedSids) must fail closed */
+        if (kira_dyld4_l3_sandbox_record_fixup_digest(&sb, 0x10U, 0x2000ULL, 0U,
+                                                      KIRA_DYLD4_L3_PERM_EXEC,
+                                                      false, true, &d1) != KIRA_DYLD4_ERR_POLICY) {
+            kira_dyld4_l3_sandbox_free(&sb);
+            return -966;
+        }
+
+        /* Permitted fixups chain deterministic FNV-1a-64 contract digests */
+        if (kira_dyld4_l3_sandbox_record_fixup_digest(&sb, 0x10U, 0x2000ULL, 1U,
+                                                      KIRA_DYLD4_L3_PERM_REBASE |
+                                                      KIRA_DYLD4_L3_PERM_PAC_AUTH,
+                                                      false, true, &d1) != KIRA_DYLD4_OK ||
+            kira_dyld4_l3_sandbox_record_fixup_digest(&sb, 0x18U, 0x0001ULL, 2U,
+                                                      KIRA_DYLD4_L3_PERM_BIND,
+                                                      true, false, &d2) != KIRA_DYLD4_OK ||
+            sb.hdr->digest_count != 2U || d1 == 0ULL || d2 == d1 ||
+            sb.digests[1].digest != d2 || sb.hdr->chain_digest != d2 ||
+            sb.digests[1].guard_score_i8 <= sb.digests[0].guard_score_i8) {
+            kira_dyld4_l3_sandbox_free(&sb);
+            return -967;
+        }
+
+        kira_dyld4_l3_sandbox_free(&sb);
+        if (sb.arena.ptr != NULL) {
+            return -968;
         }
     }
 

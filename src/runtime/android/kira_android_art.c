@@ -20,7 +20,13 @@
  *   effects:    writes parsed ART/DM header or verdict struct only.
  */
 
-/* Little-endian helpers (strict aliasing & alignment safe) */
+/*
+ * Contract: kira_art_read_le32
+ *   requires:   p points to >= 4 readable bytes.
+ *   ensures:    returns 32-bit little-endian value decoded from p[0..3].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static uint32_t kira_art_read_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
            ((uint32_t)p[1] << 8) |
@@ -28,6 +34,13 @@ static uint32_t kira_art_read_le32(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: kira_art_write_le32
+ *   requires:   p points to >= 4 writable bytes.
+ *   ensures:    encodes v as 4 little-endian bytes into p[0..3].
+ *   terminates: O(1).
+ *   effects:    writes p[0..3].
+ */
 static void kira_art_write_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -35,11 +48,24 @@ static void kira_art_write_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
+/*
+ * Contract: kira_art_is_ascii_digit
+ *   requires:   none.
+ *   ensures:    returns true iff c is in ['0', '9'].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_art_is_ascii_digit(uint8_t c) {
     return c >= '0' && c <= '9';
 }
 
-/* Validate 4-byte ART version field: 3 ASCII digits followed by NUL ('\0') */
+/*
+ * Contract: kira_art_parse_version4
+ *   requires:   raw != NULL (4 bytes), out_str != NULL (5 bytes), out_num != NULL.
+ *   ensures:    validates 3 ASCII digits followed by NUL and outputs string + integer value.
+ *   terminates: O(1).
+ *   effects:    writes out_str[0..4] and *out_num on success.
+ */
 static bool kira_art_parse_version4(const uint8_t raw[4], char out_str[5], uint32_t *out_num) {
     if (!kira_art_is_ascii_digit(raw[0]) ||
         !kira_art_is_ascii_digit(raw[1]) ||
@@ -58,6 +84,13 @@ static bool kira_art_parse_version4(const uint8_t raw[4], char out_str[5], uint3
     return true;
 }
 
+/*
+ * Contract: kira_art_valid_version_input
+ *   requires:   out_raw != NULL (4 bytes).
+ *   ensures:    returns true and populates out_raw iff ver is a 3-digit NUL-terminated ASCII string.
+ *   terminates: O(min(strlen(ver), 4)).
+ *   effects:    writes out_raw[0..3] on success.
+ */
 static bool kira_art_valid_version_input(const char *ver, uint8_t out_raw[4]) {
     if (ver == NULL) {
         return false;
@@ -78,14 +111,36 @@ static bool kira_art_valid_version_input(const char *ver, uint8_t out_raw[4]) {
     return true;
 }
 
+/*
+ * Contract: kira_art_is_valid_isa
+ *   requires:   none.
+ *   ensures:    returns true iff raw is within [0, KIRA_ART_ISA_RISCV64].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_art_is_valid_isa(uint32_t raw) {
     return raw <= (uint32_t)KIRA_ART_ISA_RISCV64;
 }
 
+/*
+ * Contract: kira_art_align4
+ *   requires:   n <= SIZE_MAX - 3.
+ *   ensures:    returns n rounded up to the next 4-byte boundary.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static size_t kira_art_align4(size_t n) {
     return (n + 3U) & ~(size_t)3U;
 }
 
+/*
+ * Contract: kira_art_oat_offset_valid
+ *   requires:   none.
+ *   ensures:    returns true iff offset is 0 or lies in [max(header_total_size, min_floor), buf_len]
+ *               without matching the UINT32_MAX sentinel.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool kira_art_oat_offset_valid(uint32_t offset,
                                       size_t header_total_size,
                                       size_t buf_len,
@@ -1264,12 +1319,544 @@ int kira_art_w28_selftest(void) {
     return 0;
 }
 
+/* --- 2 MiB HugePage 16 KiB-Strided ART Staging Arena, INT8 Guard & Audit Log --- */
+
+#define KIRA_ART_STRIDE_BYTES     ((size_t)KIRA_ART_OAT_EXEC_ALIGN)
+#define KIRA_ART_CAP_READ         (1U << 0)
+#define KIRA_ART_CAP_STAGE        (1U << 1)
+#define KIRA_ART_CAP_EXECUTE      (1U << 2)
+#define KIRA_ART_CAP_ALL_MASK     0x07U
+#define KIRA_ART_AUDIT_LOG_CAP    32U
+#define KIRA_ART_AUDIT_MAGIC      0x4B545252U
+#define KIRA_ART_AUDIT_SUBSYS_ID  4U
+
+typedef struct {
+    uint64_t sid_hash;
+    uint64_t gen_epoch;
+    uint32_t granted_mask;
+    uint32_t reserved;
+} kira_art_handle_gate_t;
+
+typedef struct {
+    uint64_t sid_hash;
+    uint64_t gen_epoch;
+    uint32_t granted_mask;
+    uint8_t  active;
+    uint8_t  sealed;
+    uint8_t  pad[2];
+} kira_art_stride_slot_t;
+
+typedef struct {
+    kira_huge_buf_t         buf;
+    kira_art_stride_slot_t *slots;
+    size_t                  arena_bytes;
+    uint32_t                slot_count;
+    uint32_t                active_count;
+    uint64_t                next_epoch;
+} kira_art_stride_arena_t;
+
+typedef struct {
+    uint32_t align_faults;
+    uint32_t checksum_faults;
+    uint32_t traversal_faults;
+    uint32_t zip_bomb_faults;
+    uint32_t cap_faults;
+} kira_art_guard_telemetry_t;
+
+typedef struct {
+    int8_t   features[5];
+    int32_t  raw_logit;
+    uint8_t  risk_score;
+    uint8_t  is_anomalous;
+    uint16_t reserved;
+    uint32_t threat_flags;
+} kira_art_guard_score_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t subsystem_id;
+    uint32_t op_code;
+    uint32_t status_code;
+    uint64_t seq;
+    uint64_t subject_hash;
+    uint64_t prev_chain;
+    uint64_t chain_digest;
+    uint32_t crc32c;
+    uint32_t flags;
+    uint64_t reserved;
+} kira_art_audit_record_t;
+
+typedef struct {
+    uint32_t                count;
+    uint32_t                head;
+    uint64_t                next_seq;
+    uint64_t                last_digest;
+    kira_art_audit_record_t records[KIRA_ART_AUDIT_LOG_CAP];
+} kira_art_audit_log_t;
+
+_Static_assert(sizeof(kira_art_stride_slot_t) == 24U,
+               "kira_art_stride_slot_t must remain 24 B");
+_Static_assert(sizeof(kira_art_stride_arena_t) < 128U,
+               "kira_art_stride_arena_t must remain < 128 B on stack");
+_Static_assert(sizeof(kira_art_audit_record_t) == 64U,
+               "kira_art_audit_record_t must be 64 B");
+_Static_assert(sizeof(kira_art_audit_log_t) < 4096U,
+               "kira_art_audit_log_t must stay < 4 KiB on stack");
+
+/*
+ * Contract: kira_art_crc32c
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns standard Castagnoli CRC32C over data[0..len-1], or 0 when data == NULL.
+ *   terminates: O(len).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static uint32_t kira_art_crc32c(const void *data, size_t len) {
+    if (data == NULL && len > 0U) {
+        return 0U;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+        }
+    }
+    return ~crc;
+}
+
+/*
+ * Contract: kira_art_sid_hash64
+ *   requires:   none (tag may be NULL).
+ *   ensures:    returns non-zero deterministic 64-bit FNV-1a hash binding uid, lsm_sid, and tag.
+ *   terminates: O(min(strlen(tag), 128)) when tag != NULL, else O(1).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static uint64_t kira_art_sid_hash64(uint32_t uid, uint32_t lsm_sid, const char *tag) {
+    uint64_t h = 1469598103934665603ULL;
+    const uint64_t prime = 1099511628211ULL;
+    uint64_t pair = ((uint64_t)uid << 32) | (uint64_t)lsm_sid;
+    for (size_t i = 0U; i < sizeof(pair); ++i) {
+        h ^= (pair >> (i * 8U)) & 0xFFULL;
+        h *= prime;
+    }
+    if (tag != NULL) {
+        for (size_t i = 0U; i < 128U && tag[i] != '\0'; ++i) {
+            h ^= (uint64_t)(unsigned char)tag[i];
+            h *= prime;
+        }
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+/*
+ * Contract: kira_art_stride_arena_free
+ *   requires:   arena == NULL or valid/zeroed kira_art_stride_arena_t.
+ *   ensures:    releases HugePage buffer and slot metadata array, then zeros *arena.
+ *   terminates: O(1).
+ *   effects:    frees memory owned by *arena and zeros *arena.
+ */
+static void kira_art_stride_arena_free(kira_art_stride_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    free(arena->slots);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_art_stride_arena_alloc
+ *   requires:   out != NULL, 0 < min_bytes <= KIRA_ART_MAX_FILE_INSPECT_BYTES.
+ *   ensures:    rounds arena_bytes up to a multiple of KIRA_HUGEPAGE_SIZE (2 MiB),
+ *               allocates a 2 MiB-aligned HugePage backing buffer with MADV_HUGEPAGE
+ *               advisory, and allocates 16 KiB-strided slot metadata.
+ *   terminates: O(slot_count).
+ *   effects:    allocates caller-owned HugePage buffer and slot array into *out.
+ */
+static int kira_art_stride_arena_alloc(size_t min_bytes, kira_art_stride_arena_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (out == NULL || min_bytes == 0U) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    size_t aligned = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0U || aligned > KIRA_ART_MAX_FILE_INSPECT_BYTES) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    size_t slots_sz = aligned / KIRA_ART_STRIDE_BYTES;
+    if (slots_sz == 0U || slots_sz > (size_t)UINT32_MAX) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &out->buf) ||
+        !kira_huge_truss_buf_valid(&out->buf, aligned) ||
+        !kira_huge_truss_is_aligned(out->buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_art_stride_arena_free(out);
+        return KIRA_ART_ERR_IO;
+    }
+    if (!out->buf.hugepage_hint && out->buf.mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        out->buf.hugepage_hint =
+            kira_huge_advise_tier(out->buf.ptr, out->buf.mapped_len, KIRA_HUGE_TIER_2M);
+        if (!out->buf.hugepage_hint) {
+            out->buf.hugepage_hint =
+                kira_huge_advise_collapse(out->buf.ptr, out->buf.mapped_len);
+        }
+    }
+    kira_art_stride_slot_t *slots =
+        (kira_art_stride_slot_t *)calloc(slots_sz, sizeof(*slots));
+    if (slots == NULL) {
+        kira_art_stride_arena_free(out);
+        return KIRA_ART_ERR_IO;
+    }
+    out->slots = slots;
+    out->arena_bytes = aligned;
+    out->slot_count = (uint32_t)slots_sz;
+    out->active_count = 0U;
+    out->next_epoch = 1ULL;
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_stride_slot_grant
+ *   requires:   arena != NULL, sid_hash != 0, valid granted_mask, out_slot != NULL, out_gate != NULL.
+ *   ensures:    allocates an inactive 16 KiB-strided slot bound to (sid_hash, granted_mask,
+ *               gen_epoch) with strictly monotonic non-wrapping 64-bit gen_epoch.
+ *   terminates: O(arena->slot_count).
+ *   effects:    mutates slot metadata in *arena and writes *out_slot and *out_gate.
+ */
+static int kira_art_stride_slot_grant(kira_art_stride_arena_t *arena,
+                                      uint64_t sid_hash,
+                                      uint32_t granted_mask,
+                                      uint32_t *out_slot,
+                                      kira_art_handle_gate_t *out_gate) {
+    if (out_slot != NULL) {
+        *out_slot = 0U;
+    }
+    if (out_gate != NULL) {
+        memset(out_gate, 0, sizeof(*out_gate));
+    }
+    if (arena == NULL || arena->slots == NULL || arena->buf.ptr == NULL ||
+        out_slot == NULL || out_gate == NULL || sid_hash == 0ULL ||
+        granted_mask == 0U || (granted_mask & ~KIRA_ART_CAP_ALL_MASK) != 0U) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    if (arena->active_count >= arena->slot_count) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    for (uint32_t i = 0U; i < arena->slot_count; ++i) {
+        kira_art_stride_slot_t *s = &arena->slots[i];
+        if (s->active == 0U) {
+            uint64_t epoch = (arena->next_epoch == 0ULL) ? 1ULL : arena->next_epoch;
+            if (s->gen_epoch >= epoch) {
+                if (s->gen_epoch == UINT64_MAX) {
+                    return KIRA_ART_ERR_CAPACITY;
+                }
+                epoch = s->gen_epoch + 1ULL;
+            }
+            if (epoch == UINT64_MAX) {
+                return KIRA_ART_ERR_CAPACITY;
+            }
+            arena->next_epoch = epoch + 1ULL;
+            s->sid_hash = sid_hash;
+            s->gen_epoch = epoch;
+            s->granted_mask = granted_mask;
+            s->active = 1U;
+            s->sealed = 0U;
+            arena->active_count++;
+
+            *out_slot = i;
+            out_gate->sid_hash = sid_hash;
+            out_gate->gen_epoch = epoch;
+            out_gate->granted_mask = granted_mask;
+            out_gate->reserved = 0U;
+            return KIRA_ART_OK;
+        }
+    }
+    return KIRA_ART_ERR_CAPACITY;
+}
+
+/*
+ * Contract: kira_art_stride_slot_verify
+ *   requires:   arena != NULL, gate != NULL, valid required_mask.
+ *   ensures:    returns KIRA_ART_OK iff slot_idx is active and matches (sid_hash, gen_epoch)
+ *               with all required_mask bits present in granted_mask.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int kira_art_stride_slot_verify(const kira_art_stride_arena_t *arena,
+                                       uint32_t slot_idx,
+                                       const kira_art_handle_gate_t *gate,
+                                       uint32_t required_mask) {
+    if (arena == NULL || arena->slots == NULL || arena->buf.ptr == NULL ||
+        gate == NULL || slot_idx >= arena->slot_count ||
+        required_mask == 0U || (required_mask & ~KIRA_ART_CAP_ALL_MASK) != 0U) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    const kira_art_stride_slot_t *s = &arena->slots[slot_idx];
+    if (s->active == 0U || gate->gen_epoch == 0ULL || s->gen_epoch != gate->gen_epoch) {
+        return KIRA_ART_ERR_IO;
+    }
+    if (s->sid_hash != gate->sid_hash) {
+        return KIRA_ART_ERR_IO;
+    }
+    if ((s->granted_mask & required_mask) != required_mask ||
+        (gate->granted_mask & required_mask) != required_mask) {
+        return KIRA_ART_ERR_IO;
+    }
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_stride_slot_stage_oat
+ *   requires:   arena != NULL, gate != NULL, oat_buf != NULL, out_hdr != NULL.
+ *   ensures:    verifies (sid_hash, KIRA_ART_CAP_STAGE, gen_epoch), checks oat_len <= 16 KiB,
+ *               parses and enforces 16 KiB OAT exec alignment via kira_art_oat_parse_16k,
+ *               copies payload into the 16 KiB-strided slot, and marks slot sealed.
+ *   terminates: bounded by oat_len and KIRA_ART_OAT_MAX_KV_PAIRS.
+ *   effects:    writes slot payload, sets sealed = 1, and writes *out_hdr.
+ */
+static int kira_art_stride_slot_stage_oat(kira_art_stride_arena_t *arena,
+                                          uint32_t slot_idx,
+                                          const kira_art_handle_gate_t *gate,
+                                          const uint8_t *oat_buf,
+                                          size_t oat_len,
+                                          kira_art_oat_header_t *out_hdr) {
+    if (out_hdr != NULL) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+    }
+    int rc = kira_art_stride_slot_verify(arena, slot_idx, gate, KIRA_ART_CAP_STAGE);
+    if (rc != KIRA_ART_OK) {
+        return rc;
+    }
+    if (oat_buf == NULL || out_hdr == NULL || oat_len == 0U) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    if (arena->slots[slot_idx].sealed != 0U) {
+        return KIRA_ART_ERR_IO;
+    }
+    if (oat_len > KIRA_ART_STRIDE_BYTES) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    rc = kira_art_oat_parse_16k(oat_buf, oat_len, out_hdr);
+    if (rc != KIRA_ART_OK) {
+        return rc;
+    }
+    size_t base_off = (size_t)slot_idx * KIRA_ART_STRIDE_BYTES;
+    memcpy((uint8_t *)arena->buf.ptr + base_off, oat_buf, oat_len);
+    arena->slots[slot_idx].sealed = 1U;
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_stride_slot_revoke
+ *   requires:   arena != NULL, gate != NULL.
+ *   ensures:    verifies (sid_hash, KIRA_ART_CAP_STAGE, gen_epoch), zeroes the 16 KiB
+ *               backing stride, clears metadata, and monotonically increments gen_epoch.
+ *   terminates: O(KIRA_ART_STRIDE_BYTES).
+ *   effects:    zeroes 16 KiB slot payload and mutates slot metadata.
+ */
+static int kira_art_stride_slot_revoke(kira_art_stride_arena_t *arena,
+                                       uint32_t slot_idx,
+                                       const kira_art_handle_gate_t *gate) {
+    int rc = kira_art_stride_slot_verify(arena, slot_idx, gate, KIRA_ART_CAP_STAGE);
+    if (rc != KIRA_ART_OK) {
+        return rc;
+    }
+    size_t base_off = (size_t)slot_idx * KIRA_ART_STRIDE_BYTES;
+    memset((uint8_t *)arena->buf.ptr + base_off, 0, KIRA_ART_STRIDE_BYTES);
+    kira_art_stride_slot_t *s = &arena->slots[slot_idx];
+    s->sid_hash = 0ULL;
+    s->granted_mask = 0U;
+    s->active = 0U;
+    s->sealed = 0U;
+    if (s->gen_epoch < UINT64_MAX) {
+        s->gen_epoch++;
+    }
+    if (arena->active_count > 0U) {
+        arena->active_count--;
+    }
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_clamp_i8
+ *   requires:   none.
+ *   ensures:    returns value clamped to [0, 127] as int8_t (0-float).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t kira_art_clamp_i8(uint32_t value) {
+    return (value > 127U) ? (int8_t)127 : (int8_t)value;
+}
+
+/*
+ * Contract: kira_art_lsm_guard_score_i8
+ *   requires:   tel != NULL, out != NULL.
+ *   ensures:    evaluates ART alignment, checksum, traversal, zip-bomb, and capability
+ *               faults via pure integer INT8 linear model; sets is_anomalous on any fault.
+ *   terminates: O(1).
+ *   effects:    writes *out only (0 float, 0 B .bss).
+ */
+static int kira_art_lsm_guard_score_i8(const kira_art_guard_telemetry_t *tel,
+                                       kira_art_guard_score_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (tel == NULL || out == NULL) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    static const int8_t k_w[5] = { 3, 2, 5, 4, 4 };
+    static const int32_t k_bias = -32;
+
+    out->features[0] = kira_art_clamp_i8((tel->align_faults > 2U) ? 127U : tel->align_faults * 48U);
+    out->features[1] = kira_art_clamp_i8((tel->checksum_faults > 3U) ? 127U : tel->checksum_faults * 32U);
+    out->features[2] = kira_art_clamp_i8((tel->traversal_faults > 1U) ? 127U : tel->traversal_faults * 80U);
+    out->features[3] = kira_art_clamp_i8((tel->zip_bomb_faults > 1U) ? 127U : tel->zip_bomb_faults * 80U);
+    out->features[4] = kira_art_clamp_i8((tel->cap_faults > 2U) ? 127U : tel->cap_faults * 64U);
+
+    int32_t dot = 0;
+    for (size_t i = 0U; i < 5U; ++i) {
+        dot += (int32_t)out->features[i] * (int32_t)k_w[i];
+    }
+    out->raw_logit = dot + k_bias;
+    int32_t scaled = (dot * 100) / 320;
+    if (scaled < 0) {
+        scaled = 0;
+    } else if (scaled > 100) {
+        scaled = 100;
+    }
+    out->risk_score = (uint8_t)scaled;
+
+    uint32_t flags = 0U;
+    if (tel->align_faults > 0U) { flags |= (1U << 0); }
+    if (tel->checksum_faults > 0U) { flags |= (1U << 1); }
+    if (tel->traversal_faults > 0U) { flags |= (1U << 2); }
+    if (tel->zip_bomb_faults > 0U) { flags |= (1U << 3); }
+    if (tel->cap_faults > 0U) { flags |= (1U << 4); }
+    out->threat_flags = flags;
+    out->is_anomalous = (flags != 0U || out->risk_score >= 50U) ? 1U : 0U;
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_audit_log_init
+ *   requires:   log == NULL or valid writable pointer.
+ *   ensures:    zeros *log and seeds initial chain digest.
+ *   terminates: O(1).
+ *   effects:    zeros *log.
+ */
+static void kira_art_audit_log_init(kira_art_audit_log_t *log) {
+    if (log == NULL) {
+        return;
+    }
+    memset(log, 0, sizeof(*log));
+    log->last_digest = 0x9E3779B97F4A7C15ULL;
+}
+
+/*
+ * Contract: kira_art_audit_log_append
+ *   requires:   log != NULL.
+ *   ensures:    appends a 64-byte CRC32C/FNV-1a hash-chained ART audit record.
+ *   terminates: O(1).
+ *   effects:    mutates *log only.
+ */
+static int kira_art_audit_log_append(kira_art_audit_log_t *log,
+                                     uint32_t op_code,
+                                     uint32_t status_code,
+                                     uint64_t subject_hash,
+                                     uint32_t flags) {
+    if (log == NULL) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    if (log->head >= KIRA_ART_AUDIT_LOG_CAP || log->count > KIRA_ART_AUDIT_LOG_CAP) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    kira_art_audit_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = KIRA_ART_AUDIT_MAGIC;
+    rec.version = 1U;
+    rec.subsystem_id = KIRA_ART_AUDIT_SUBSYS_ID;
+    rec.op_code = op_code;
+    rec.status_code = status_code;
+    rec.seq = log->next_seq;
+    rec.subject_hash = subject_hash;
+    rec.prev_chain = log->last_digest;
+    rec.chain_digest = (rec.prev_chain * 1099511628211ULL) ^
+                       rec.subject_hash ^
+                       ((uint64_t)rec.op_code << 16U) ^
+                       (uint64_t)rec.status_code ^
+                       rec.seq;
+    rec.flags = flags;
+    rec.crc32c = kira_art_crc32c(&rec, 48U);
+
+    log->records[log->head] = rec;
+    log->head = (log->head + 1U) % KIRA_ART_AUDIT_LOG_CAP;
+    if (log->count < KIRA_ART_AUDIT_LOG_CAP) {
+        log->count++;
+    }
+    log->next_seq++;
+    log->last_digest = rec.chain_digest;
+    return KIRA_ART_OK;
+}
+
+/*
+ * Contract: kira_art_audit_log_replay_verify
+ *   requires:   log != NULL.
+ *   ensures:    replays all retained ART audit records verifying magic, version, subsystem_id,
+ *               monotonic seq, prev_chain linkage, FNV-1a chain_digest, and CRC32C.
+ *   terminates: O(min(log->count, KIRA_ART_AUDIT_LOG_CAP)).
+ *   effects:    none (pure).
+ */
+static int kira_art_audit_log_replay_verify(const kira_art_audit_log_t *log) {
+    if (log == NULL) {
+        return KIRA_ART_ERR_ARGS;
+    }
+    if (log->head >= KIRA_ART_AUDIT_LOG_CAP || log->count > KIRA_ART_AUDIT_LOG_CAP) {
+        return KIRA_ART_ERR_CAPACITY;
+    }
+    if (log->count == 0U) {
+        return KIRA_ART_OK;
+    }
+    uint32_t start = (log->head + KIRA_ART_AUDIT_LOG_CAP - log->count) % KIRA_ART_AUDIT_LOG_CAP;
+    uint64_t expected_prev = 0ULL;
+    uint64_t expected_seq = 0ULL;
+    for (uint32_t i = 0U; i < log->count; ++i) {
+        uint32_t idx = (start + i) % KIRA_ART_AUDIT_LOG_CAP;
+        const kira_art_audit_record_t *rec = &log->records[idx];
+        if (rec->magic != KIRA_ART_AUDIT_MAGIC ||
+            rec->version != 1U ||
+            rec->subsystem_id != KIRA_ART_AUDIT_SUBSYS_ID) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
+        if (kira_art_crc32c(rec, 48U) != rec->crc32c) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
+        if (i > 0U && (rec->seq != expected_seq || rec->prev_chain != expected_prev)) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
+        uint64_t recomputed = (rec->prev_chain * 1099511628211ULL) ^
+                              rec->subject_hash ^
+                              ((uint64_t)rec->op_code << 16U) ^
+                              (uint64_t)rec->status_code ^
+                              rec->seq;
+        if (recomputed != rec->chain_digest) {
+            return KIRA_ART_ERR_BAD_CHECKSUM;
+        }
+        expected_prev = rec->chain_digest;
+        expected_seq = rec->seq + 1ULL;
+    }
+    return (expected_prev == log->last_digest) ? KIRA_ART_OK : KIRA_ART_ERR_BAD_CHECKSUM;
+}
+
 /*
  * Contract: kira_art_layer3_selftest
  *   requires:   none.
- *   ensures:    verifies >4 MiB inspect cap, 2 MiB hugepage alloc, and 16 KiB OAT exec alignment.
+ *   ensures:    verifies >4 MiB inspect cap, 2 MiB & 6 MiB 16 KiB-strided gated arenas,
+ *               16 KiB OAT exec alignment, 0-float INT8 guard, and replayable audit log.
  *   terminates: O(1).
- *   effects:    allocates/frees temporary 2 MiB hugepage test buffer.
+ *   effects:    allocates/frees temporary HugePage test buffers.
  */
 int kira_art_layer3_selftest(void) {
     /* 1. Verify lifted file inspect cap (> 1 MiB, > 4 MiB) and 2 MiB HugePage allocation */
@@ -1315,6 +1902,86 @@ int kira_art_layer3_selftest(void) {
         !hdr.executable_offset_16k_aligned ||
         kira_art_oat_verify_16k_exec(&hdr) != KIRA_ART_OK) {
         return -6;
+    }
+
+    /* 3. 6 MiB HugePage 16 KiB-strided staging arena gated by (sid_hash, granted_mask, gen_epoch) */
+    kira_art_stride_arena_t sarena;
+    size_t arena_6m = (size_t)6U * 1024U * 1024U;
+    if (kira_art_stride_arena_alloc(arena_6m, &sarena) != KIRA_ART_OK ||
+        sarena.arena_bytes != arena_6m ||
+        sarena.slot_count != (uint32_t)(arena_6m / KIRA_ART_STRIDE_BYTES) ||
+        !kira_huge_truss_is_aligned(sarena.buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_art_stride_arena_free(&sarena);
+        return -7;
+    }
+
+    uint64_t sid_a = kira_art_sid_hash64(10042U, 7U, "art.oat.stage");
+    uint64_t sid_b = kira_art_sid_hash64(10099U, 9U, "art.oat.stage");
+    uint32_t slot = 0U;
+    kira_art_handle_gate_t gate;
+    if (kira_art_stride_slot_grant(&sarena, sid_a,
+                                   KIRA_ART_CAP_READ | KIRA_ART_CAP_STAGE,
+                                   &slot, &gate) != KIRA_ART_OK) {
+        kira_art_stride_arena_free(&sarena);
+        return -8;
+    }
+
+    kira_art_handle_gate_t bad_gate = gate;
+    bad_gate.sid_hash = sid_b;
+    if (kira_art_stride_slot_verify(&sarena, slot, &bad_gate, KIRA_ART_CAP_STAGE) == KIRA_ART_OK ||
+        kira_art_stride_slot_verify(&sarena, slot, &gate, KIRA_ART_CAP_EXECUTE) == KIRA_ART_OK) {
+        kira_art_stride_arena_free(&sarena);
+        return -9;
+    }
+
+    if (kira_art_stride_slot_stage_oat(&sarena, slot, &gate, oat_buf, oat_len, &hdr) != KIRA_ART_OK ||
+        !hdr.executable_offset_16k_aligned ||
+        kira_art_stride_slot_stage_oat(&sarena, slot, &gate, oat_buf, oat_len, &hdr) == KIRA_ART_OK) {
+        kira_art_stride_arena_free(&sarena);
+        return -10;
+    }
+
+    uint64_t old_epoch = gate.gen_epoch;
+    if (kira_art_stride_slot_revoke(&sarena, slot, &gate) != KIRA_ART_OK ||
+        kira_art_stride_slot_verify(&sarena, slot, &gate, KIRA_ART_CAP_STAGE) == KIRA_ART_OK) {
+        kira_art_stride_arena_free(&sarena);
+        return -11;
+    }
+
+    uint32_t slot2 = 0U;
+    kira_art_handle_gate_t gate2;
+    if (kira_art_stride_slot_grant(&sarena, sid_a, KIRA_ART_CAP_STAGE, &slot2, &gate2) != KIRA_ART_OK ||
+        gate2.gen_epoch <= old_epoch) {
+        kira_art_stride_arena_free(&sarena);
+        return -12;
+    }
+    kira_art_stride_arena_free(&sarena);
+
+    /* 4. 0-float INT8 ART LSM guard */
+    kira_art_guard_telemetry_t gtel;
+    kira_art_guard_score_t gscore;
+    memset(&gtel, 0, sizeof(gtel));
+    if (kira_art_lsm_guard_score_i8(&gtel, &gscore) != KIRA_ART_OK || gscore.is_anomalous != 0U) {
+        return -13;
+    }
+    gtel.align_faults = 1U;
+    gtel.cap_faults = 1U;
+    if (kira_art_lsm_guard_score_i8(&gtel, &gscore) != KIRA_ART_OK ||
+        gscore.is_anomalous == 0U || gscore.risk_score == 0U) {
+        return -14;
+    }
+
+    /* 5. Replayable CRC32C/FNV-1a audit log & tamper detection */
+    kira_art_audit_log_t audit;
+    kira_art_audit_log_init(&audit);
+    if (kira_art_audit_log_append(&audit, 0xA001U, KIRA_ART_OK, sid_a, 0x1U) != KIRA_ART_OK ||
+        kira_art_audit_log_append(&audit, 0xA002U, gscore.threat_flags, sid_b, 0x2U) != KIRA_ART_OK ||
+        kira_art_audit_log_replay_verify(&audit) != KIRA_ART_OK) {
+        return -15;
+    }
+    audit.records[0].subject_hash ^= 0x1ULL;
+    if (kira_art_audit_log_replay_verify(&audit) != KIRA_ART_ERR_BAD_CHECKSUM) {
+        return -16;
     }
 
     return 0;

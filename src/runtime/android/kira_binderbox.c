@@ -1708,11 +1708,535 @@ static void wr_le64(uint8_t *p, uint64_t v) {
 }
 
 /*
+ * Contract: kira_bbox_crc32c
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns standard Castagnoli CRC32C over data[0..len-1], or 0 when data == NULL.
+ *   terminates: O(len).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static uint32_t kira_bbox_crc32c(const void *data, size_t len) {
+    if (!data && len > 0U) {
+        return 0U;
+    }
+    const uint8_t *p = (const uint8_t *)data;
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0U; i < len; ++i) {
+        crc ^= (uint32_t)p[i];
+        for (uint32_t b = 0U; b < 8U; ++b) {
+            crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
+        }
+    }
+    return ~crc;
+}
+
+/*
+ * Contract: kira_bbox_sid_hash64
+ *   requires:   none (domain may be NULL).
+ *   ensures:    returns non-zero deterministic 64-bit FNV-1a hash binding owner_uid,
+ *               lsm_sid, and optional domain string (maps 0 to 1).
+ *   terminates: O(min(strlen(domain), KIRA_BBOX_MAX_PATH_LEN)) when domain != NULL, else O(1).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static uint64_t kira_bbox_sid_hash64(uint32_t owner_uid,
+                                     uint32_t lsm_sid,
+                                     const char *domain) {
+    uint64_t h = 1469598103934665603ULL;
+    const uint64_t prime = 1099511628211ULL;
+    uint64_t id_pair = ((uint64_t)owner_uid << 32) | (uint64_t)lsm_sid;
+    for (size_t i = 0U; i < sizeof(id_pair); ++i) {
+        h ^= (id_pair >> (i * 8U)) & 0xFFULL;
+        h *= prime;
+    }
+    if (domain != NULL) {
+        for (size_t i = 0U; i < KIRA_BBOX_MAX_PATH_LEN && domain[i] != '\0'; ++i) {
+            h ^= (uint64_t)(unsigned char)domain[i];
+            h *= prime;
+        }
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+/*
+ * 2 MiB HugePage, 16 KiB-strided IPC arena gated by (sid_hash, granted_mask, gen_epoch).
+ * Slot metadata is heap-allocated so struct footprint stays < 128 B on stack while
+ * supporting arbitrary 2 MiB-aligned sizes up to KIRA_BBOX_MAX_PARCEL_BYTES (64 MiB).
+ */
+#define KIRA_BBOX_STRIDE_BYTES      ((size_t)KIRA_BBOX_PAGE_16K)
+#define KIRA_BBOX_AUDIT_LOG_CAP     32U
+#define KIRA_BBOX_AUDIT_MAGIC       0x4B545252U
+#define KIRA_BBOX_AUDIT_SUBSYS_ID   3U
+
+typedef struct {
+    uint64_t sid_hash;
+    uint64_t gen_epoch;
+    uint32_t granted_mask;
+    uint32_t reserved;
+} kira_bbox_handle_gate_t;
+
+typedef struct {
+    uint64_t sid_hash;
+    uint64_t gen_epoch;
+    uint32_t granted_mask;
+    uint8_t  active;
+    uint8_t  sealed;
+    uint8_t  pad[2];
+} kira_bbox_stride_slot_t;
+
+typedef struct {
+    kira_huge_buf_t          buf;
+    kira_bbox_stride_slot_t *slots;
+    size_t                   arena_bytes;
+    uint32_t                 slot_count;
+    uint32_t                 active_count;
+    uint64_t                 next_epoch;
+} kira_bbox_stride_arena_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t subsystem_id;
+    uint32_t op_code;
+    uint32_t status_code;
+    uint64_t seq;
+    uint64_t subject_hash;
+    uint64_t prev_chain;
+    uint64_t chain_digest;
+    uint32_t crc32c;
+    uint32_t flags;
+    uint64_t reserved;
+} kira_bbox_audit_record_t;
+
+typedef struct {
+    uint32_t                 count;
+    uint32_t                 head;
+    uint64_t                 next_seq;
+    uint64_t                 last_digest;
+    kira_bbox_audit_record_t records[KIRA_BBOX_AUDIT_LOG_CAP];
+} kira_bbox_audit_log_t;
+
+_Static_assert(sizeof(kira_bbox_stride_slot_t) == 24U,
+               "kira_bbox_stride_slot_t must remain 24 B");
+_Static_assert(sizeof(kira_bbox_stride_arena_t) < 128U,
+               "kira_bbox_stride_arena_t must remain < 128 B on stack");
+_Static_assert(sizeof(kira_bbox_audit_record_t) == 64U,
+               "kira_bbox_audit_record_t must be 64 B");
+_Static_assert(sizeof(kira_bbox_audit_log_t) < 4096U,
+               "kira_bbox_audit_log_t must stay < 4 KiB on stack");
+
+/*
+ * Contract: kira_bbox_stride_arena_free
+ *   requires:   arena == NULL or valid/zeroed kira_bbox_stride_arena_t.
+ *   ensures:    releases HugePage mapping and slot metadata array, then zeros *arena.
+ *   terminates: O(1).
+ *   effects:    frees memory owned by *arena and zeros *arena.
+ */
+static void kira_bbox_stride_arena_free(kira_bbox_stride_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    free(arena->slots);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_bbox_stride_arena_alloc
+ *   requires:   out != NULL, 0 < min_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES.
+ *   ensures:    rounds arena_bytes up to a multiple of KIRA_HUGEPAGE_SIZE (2 MiB),
+ *               allocates a 2 MiB-aligned HugePage backing buffer with MADV_HUGEPAGE
+ *               advisory, and allocates 16 KiB-strided slot metadata initialized with
+ *               next_epoch = 1.
+ *   terminates: O(slot_count).
+ *   effects:    allocates caller-owned HugePage buffer and slot array into *out (0 B .bss).
+ */
+static int kira_bbox_stride_arena_alloc(size_t min_bytes,
+                                        kira_bbox_stride_arena_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!out || min_bytes == 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t aligned = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0U || aligned > KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    size_t slots_sz = aligned / KIRA_BBOX_STRIDE_BYTES;
+    if (slots_sz == 0U || slots_sz > (size_t)UINT32_MAX) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &out->buf) ||
+        !kira_huge_truss_buf_valid(&out->buf, aligned) ||
+        !kira_huge_truss_is_aligned(out->buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_bbox_stride_arena_free(out);
+        return KIRA_BBOX_ERR_NOMEM;
+    }
+    if (!out->buf.hugepage_hint && out->buf.mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        out->buf.hugepage_hint =
+            kira_huge_advise_tier(out->buf.ptr, out->buf.mapped_len, KIRA_HUGE_TIER_2M);
+        if (!out->buf.hugepage_hint) {
+            out->buf.hugepage_hint =
+                kira_huge_advise_collapse(out->buf.ptr, out->buf.mapped_len);
+        }
+    }
+
+    kira_bbox_stride_slot_t *slots =
+        (kira_bbox_stride_slot_t *)calloc(slots_sz, sizeof(*slots));
+    if (!slots) {
+        kira_bbox_stride_arena_free(out);
+        return KIRA_BBOX_ERR_NOMEM;
+    }
+    out->slots = slots;
+    out->arena_bytes = aligned;
+    out->slot_count = (uint32_t)slots_sz;
+    out->active_count = 0U;
+    out->next_epoch = 1ULL;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_grant
+ *   requires:   arena != NULL && arena->slots != NULL, sid_hash != 0,
+ *               granted_mask != 0 && (granted_mask & ~KIRA_BBOX_CAP_ALL_MASK) == 0,
+ *               out_slot != NULL, out_gate != NULL.
+ *   ensures:    claims an inactive 16 KiB-strided slot, binds (sid_hash, granted_mask,
+ *               gen_epoch) with strictly monotonic non-wrapping 64-bit gen_epoch.
+ *   terminates: O(arena->slot_count).
+ *   effects:    mutates slot metadata in *arena and writes *out_slot and *out_gate.
+ */
+static int kira_bbox_stride_slot_grant(kira_bbox_stride_arena_t *arena,
+                                       uint64_t sid_hash,
+                                       uint32_t granted_mask,
+                                       uint32_t *out_slot,
+                                       kira_bbox_handle_gate_t *out_gate) {
+    if (out_slot != NULL) {
+        *out_slot = 0U;
+    }
+    if (out_gate != NULL) {
+        memset(out_gate, 0, sizeof(*out_gate));
+    }
+    if (!arena || !arena->slots || !arena->buf.ptr || !out_slot || !out_gate ||
+        sid_hash == 0ULL || granted_mask == 0U ||
+        (granted_mask & ~KIRA_BBOX_CAP_ALL_MASK) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (arena->active_count >= arena->slot_count) {
+        return KIRA_BBOX_ERR_FULL;
+    }
+    for (uint32_t i = 0U; i < arena->slot_count; ++i) {
+        kira_bbox_stride_slot_t *s = &arena->slots[i];
+        if (s->active == 0U) {
+            uint64_t epoch = (arena->next_epoch == 0ULL) ? 1ULL : arena->next_epoch;
+            if (s->gen_epoch >= epoch) {
+                if (s->gen_epoch == UINT64_MAX) {
+                    return KIRA_BBOX_ERR_CAP;
+                }
+                epoch = s->gen_epoch + 1ULL;
+            }
+            if (epoch == UINT64_MAX) {
+                return KIRA_BBOX_ERR_CAP;
+            }
+            arena->next_epoch = epoch + 1ULL;
+            s->sid_hash = sid_hash;
+            s->gen_epoch = epoch;
+            s->granted_mask = granted_mask;
+            s->active = 1U;
+            s->sealed = 0U;
+            arena->active_count++;
+
+            *out_slot = i;
+            out_gate->sid_hash = sid_hash;
+            out_gate->gen_epoch = epoch;
+            out_gate->granted_mask = granted_mask;
+            out_gate->reserved = 0U;
+            return KIRA_BBOX_OK;
+        }
+    }
+    return KIRA_BBOX_ERR_FULL;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_verify
+ *   requires:   arena != NULL, gate != NULL, required_mask != 0 and valid cap bits.
+ *   ensures:    returns KIRA_BBOX_OK iff slot_idx is active and matches gate's
+ *               (sid_hash, gen_epoch) with all required_mask bits present in granted_mask.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int kira_bbox_stride_slot_verify(const kira_bbox_stride_arena_t *arena,
+                                        uint32_t slot_idx,
+                                        const kira_bbox_handle_gate_t *gate,
+                                        uint32_t required_mask) {
+    if (!arena || !arena->slots || !arena->buf.ptr || !gate ||
+        slot_idx >= arena->slot_count || required_mask == 0U ||
+        (required_mask & ~KIRA_BBOX_CAP_ALL_MASK) != 0U) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    const kira_bbox_stride_slot_t *s = &arena->slots[slot_idx];
+    if (s->active == 0U || gate->gen_epoch == 0ULL || s->gen_epoch != gate->gen_epoch) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    if (s->sid_hash != gate->sid_hash) {
+        return KIRA_BBOX_ERR_PEER_CRED;
+    }
+    if ((s->granted_mask & required_mask) != required_mask ||
+        (gate->granted_mask & required_mask) != required_mask) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_write
+ *   requires:   arena != NULL, gate != NULL, src != NULL when len > 0.
+ *   ensures:    verifies (sid_hash, KIRA_BBOX_CAP_CALL, gen_epoch), rejects sealed slots,
+ *               checks overflow-safe offset + len <= KIRA_BBOX_STRIDE_BYTES (16 KiB),
+ *               and copies bytes into slot_idx * 16 KiB + offset.
+ *   terminates: O(len).
+ *   effects:    writes slot payload bytes inside arena->buf.ptr.
+ */
+static int kira_bbox_stride_slot_write(kira_bbox_stride_arena_t *arena,
+                                       uint32_t slot_idx,
+                                       const kira_bbox_handle_gate_t *gate,
+                                       size_t offset,
+                                       const void *src,
+                                       size_t len) {
+    int rc = kira_bbox_stride_slot_verify(arena, slot_idx, gate, KIRA_BBOX_CAP_CALL);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    if (arena->slots[slot_idx].sealed != 0U) {
+        return KIRA_BBOX_ERR_SEAL;
+    }
+    if (len == 0U) {
+        return (offset <= KIRA_BBOX_STRIDE_BYTES) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (!src) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t end = 0U;
+    if (!kira_bbox_add_sz(offset, len, &end)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (end > KIRA_BBOX_STRIDE_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    size_t base_off = (size_t)slot_idx * KIRA_BBOX_STRIDE_BYTES;
+    memcpy((uint8_t *)arena->buf.ptr + base_off + offset, src, len);
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_read
+ *   requires:   arena != NULL, gate != NULL, dst != NULL when len > 0.
+ *   ensures:    verifies (sid_hash, KIRA_BBOX_CAP_CALL, gen_epoch), checks overflow-safe
+ *               offset + len <= KIRA_BBOX_STRIDE_BYTES (16 KiB), and copies payload to dst.
+ *   terminates: O(len).
+ *   effects:    writes dst[0..len-1].
+ */
+static int kira_bbox_stride_slot_read(const kira_bbox_stride_arena_t *arena,
+                                      uint32_t slot_idx,
+                                      const kira_bbox_handle_gate_t *gate,
+                                      size_t offset,
+                                      void *dst,
+                                      size_t len) {
+    int rc = kira_bbox_stride_slot_verify(arena, slot_idx, gate, KIRA_BBOX_CAP_CALL);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    if (len == 0U) {
+        return (offset <= KIRA_BBOX_STRIDE_BYTES) ? KIRA_BBOX_OK : KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (!dst) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t end = 0U;
+    if (!kira_bbox_add_sz(offset, len, &end)) {
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    if (end > KIRA_BBOX_STRIDE_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    size_t base_off = (size_t)slot_idx * KIRA_BBOX_STRIDE_BYTES;
+    memcpy(dst, (const uint8_t *)arena->buf.ptr + base_off + offset, len);
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_seal
+ *   requires:   arena != NULL, gate != NULL.
+ *   ensures:    verifies (sid_hash, KIRA_BBOX_CAP_CALL, gen_epoch) and marks slot immutable.
+ *   terminates: O(1).
+ *   effects:    sets slot sealed flag to 1.
+ */
+static int kira_bbox_stride_slot_seal(kira_bbox_stride_arena_t *arena,
+                                      uint32_t slot_idx,
+                                      const kira_bbox_handle_gate_t *gate) {
+    int rc = kira_bbox_stride_slot_verify(arena, slot_idx, gate, KIRA_BBOX_CAP_CALL);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    arena->slots[slot_idx].sealed = 1U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_stride_slot_revoke
+ *   requires:   arena != NULL, gate != NULL.
+ *   ensures:    verifies (sid_hash, KIRA_BBOX_CAP_CALL, gen_epoch), zeroes the 16 KiB
+ *               backing stride, clears active/sealed/sid_hash/granted_mask, and advances
+ *               gen_epoch monotonically so stale handles fail closed.
+ *   terminates: O(KIRA_BBOX_STRIDE_BYTES).
+ *   effects:    zeroes 16 KiB slot payload and mutates slot metadata and active_count.
+ */
+static int kira_bbox_stride_slot_revoke(kira_bbox_stride_arena_t *arena,
+                                        uint32_t slot_idx,
+                                        const kira_bbox_handle_gate_t *gate) {
+    int rc = kira_bbox_stride_slot_verify(arena, slot_idx, gate, KIRA_BBOX_CAP_CALL);
+    if (rc != KIRA_BBOX_OK) {
+        return rc;
+    }
+    size_t base_off = (size_t)slot_idx * KIRA_BBOX_STRIDE_BYTES;
+    memset((uint8_t *)arena->buf.ptr + base_off, 0, KIRA_BBOX_STRIDE_BYTES);
+    kira_bbox_stride_slot_t *s = &arena->slots[slot_idx];
+    s->sid_hash = 0ULL;
+    s->granted_mask = 0U;
+    s->active = 0U;
+    s->sealed = 0U;
+    if (s->gen_epoch < UINT64_MAX) {
+        s->gen_epoch++;
+    }
+    if (arena->active_count > 0U) {
+        arena->active_count--;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_audit_log_init
+ *   requires:   log == NULL or valid writable pointer.
+ *   ensures:    zeros *log and seeds initial chain digest to golden-ratio constant.
+ *   terminates: O(1).
+ *   effects:    zeros *log (0 B .bss).
+ */
+static void kira_bbox_audit_log_init(kira_bbox_audit_log_t *log) {
+    if (!log) {
+        return;
+    }
+    memset(log, 0, sizeof(*log));
+    log->last_digest = 0x9E3779B97F4A7C15ULL;
+}
+
+/*
+ * Contract: kira_bbox_audit_log_append
+ *   requires:   log != NULL.
+ *   ensures:    appends a 64-byte CRC32C/FNV-1a hash-chained audit record to the bounded
+ *               ring buffer with strictly monotonic seq and updates log->last_digest.
+ *   terminates: O(1).
+ *   effects:    mutates *log only (0 B .bss, 0 float).
+ */
+static int kira_bbox_audit_log_append(kira_bbox_audit_log_t *log,
+                                      uint32_t op_code,
+                                      uint32_t status_code,
+                                      uint64_t subject_hash,
+                                      uint32_t flags) {
+    if (!log) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (log->head >= KIRA_BBOX_AUDIT_LOG_CAP || log->count > KIRA_BBOX_AUDIT_LOG_CAP) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    kira_bbox_audit_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = KIRA_BBOX_AUDIT_MAGIC;
+    rec.version = 1U;
+    rec.subsystem_id = KIRA_BBOX_AUDIT_SUBSYS_ID;
+    rec.op_code = op_code;
+    rec.status_code = status_code;
+    rec.seq = log->next_seq;
+    rec.subject_hash = subject_hash;
+    rec.prev_chain = log->last_digest;
+    rec.chain_digest = (rec.prev_chain * 1099511628211ULL) ^
+                       rec.subject_hash ^
+                       ((uint64_t)rec.op_code << 16U) ^
+                       (uint64_t)rec.status_code ^
+                       rec.seq;
+    rec.flags = flags;
+    rec.crc32c = kira_bbox_crc32c(&rec, 48U);
+
+    log->records[log->head] = rec;
+    log->head = (log->head + 1U) % KIRA_BBOX_AUDIT_LOG_CAP;
+    if (log->count < KIRA_BBOX_AUDIT_LOG_CAP) {
+        log->count++;
+    }
+    log->next_seq++;
+    log->last_digest = rec.chain_digest;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_audit_log_replay_verify
+ *   requires:   log != NULL.
+ *   ensures:    replays all retained audit records in chronological order, verifying
+ *               magic, version, subsystem_id, monotonic seq, prev_chain linkage,
+ *               recomputed FNV-1a chain_digest, and Castagnoli CRC32C.
+ *   terminates: O(min(log->count, KIRA_BBOX_AUDIT_LOG_CAP)).
+ *   effects:    none (pure).
+ */
+static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
+    if (!log) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (log->head >= KIRA_BBOX_AUDIT_LOG_CAP || log->count > KIRA_BBOX_AUDIT_LOG_CAP) {
+        return KIRA_BBOX_ERR_CAP;
+    }
+    if (log->count == 0U) {
+        return KIRA_BBOX_OK;
+    }
+    uint32_t start = (log->head + KIRA_BBOX_AUDIT_LOG_CAP - log->count) % KIRA_BBOX_AUDIT_LOG_CAP;
+    uint64_t expected_prev = 0ULL;
+    uint64_t expected_seq = 0ULL;
+    for (uint32_t i = 0U; i < log->count; ++i) {
+        uint32_t idx = (start + i) % KIRA_BBOX_AUDIT_LOG_CAP;
+        const kira_bbox_audit_record_t *rec = &log->records[idx];
+        if (rec->magic != KIRA_BBOX_AUDIT_MAGIC ||
+            rec->version != 1U ||
+            rec->subsystem_id != KIRA_BBOX_AUDIT_SUBSYS_ID) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        if (kira_bbox_crc32c(rec, 48U) != rec->crc32c) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        if (i > 0U) {
+            if (rec->seq != expected_seq || rec->prev_chain != expected_prev) {
+                return KIRA_BBOX_ERR_ANOMALY;
+            }
+        }
+        uint64_t recomputed = (rec->prev_chain * 1099511628211ULL) ^
+                              rec->subject_hash ^
+                              ((uint64_t)rec->op_code << 16U) ^
+                              (uint64_t)rec->status_code ^
+                              rec->seq;
+        if (recomputed != rec->chain_digest) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        expected_prev = rec->chain_digest;
+        expected_seq = rec->seq + 1ULL;
+    }
+    if (expected_prev != log->last_digest) {
+        return KIRA_BBOX_ERR_ANOMALY;
+    }
+    return KIRA_BBOX_OK;
+}
+
+/*
  * Contract: kira_binderbox_layer3_selftest
  *   requires:   none.
- *   ensures:    returns 0 iff HugePage parcel arena (> 4 MiB), sorted view table, real memfd
- *               F_SEAL_* creation/registration, parcel/SG bounds, FD-passing limits, peer
- *               credential verification, and 0-float INT8 LSM/Binder anomaly checks pass.
+ *   ensures:    returns 0 iff HugePage parcel arena (> 4 MiB), 16 KiB-strided gated arena,
+ *               sorted view table, real memfd F_SEAL_* creation/registration, parcel/SG bounds,
+ *               FD-passing limits, peer credential verification, 0-float INT8 LSM/Binder
+ *               anomaly checks, and replayable audit log verification pass.
  *   terminates: O(1) bounded test vectors.
  *   effects:    temporary stack/heap/mmap/memfd allocations freed/closed before return (0 B .bss).
  */
@@ -2104,101 +2628,20 @@ int kira_binderbox_layer3_selftest(void) {
 
     (void)close(mfd);
 
-    /* 10. Deterministic BinderBox proof/contract receipt chain */
+    /* 10. Deterministic BinderBox replayable audit log & tamper detection */
     {
-        typedef struct kira_bbox_receipt {
-            uint32_t magic;
-            uint16_t version;
-            uint16_t subsystem_id;
-            uint32_t op_code;
-            uint32_t status_code;
-            uint64_t seq;
-            uint64_t subject_hash;
-            uint64_t prev_chain;
-            uint64_t chain_digest;
-            uint32_t crc32c;
-            uint32_t flags;
-            uint64_t reserved;
-        } kira_bbox_receipt_t;
-
-        _Static_assert(sizeof(kira_bbox_receipt_t) == 64U,
-                       "kira_bbox_receipt_t must be 64 bytes");
-
-        /*
-         * Contract: binderbox_receipt_chain
-         *   requires:   completed sandbox_validate_tx and cap_verify checks
-         *   ensures:    emits deterministic 64-byte CRC32C/FNV-1a chained proof receipts
-         *               and verifies tamper detection fails closed
-         *   terminates: O(1)
-         *   effects:    stack-local only
-         */
-        kira_bbox_receipt_t r0, r1;
-        memset(&r0, 0, sizeof(r0));
-        r0.magic = 0x4B545252U;
-        r0.version = 1U;
-        r0.subsystem_id = 3U; /* BinderBox */
-        r0.op_code = 0xB001U;
-        r0.status_code = 0U;
-        r0.seq = 0ULL;
-        r0.subject_hash = cap_id;
-        r0.prev_chain = 0ULL;
-        r0.chain_digest = 0x9E3779B97F4A7C15ULL ^ r0.subject_hash;
-        r0.flags = 0x1U;
-        /* Castagnoli CRC32C over bytes [0..47] */
-        {
-            uint32_t crc = 0xFFFFFFFFU;
-            const uint8_t *p = (const uint8_t *)&r0;
-            for (size_t i = 0U; i < 48U; ++i) {
-                crc ^= (uint32_t)p[i];
-                for (uint32_t b = 0U; b < 8U; ++b) {
-                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
-                }
-            }
-            r0.crc32c = ~crc;
-        }
-
-        r1 = r0;
-        r1.seq = r0.seq + 1ULL;
-        r1.op_code = 0xB002U;
-        r1.status_code = (uint32_t)score.threat_flags;
-        r1.subject_hash = ((uint64_t)peer.uid << 32U) | (uint64_t)peer.lsm_sid;
-        r1.prev_chain = r0.chain_digest;
-        r1.chain_digest = (r1.prev_chain * 1099511628211ULL) ^
-                          r1.subject_hash ^ ((uint64_t)r1.op_code << 16U) ^
-                          (uint64_t)r1.seq;
-        r1.flags = 0x3U;
-        {
-            uint32_t crc = 0xFFFFFFFFU;
-            const uint8_t *p = (const uint8_t *)&r1;
-            for (size_t i = 0U; i < 48U; ++i) {
-                crc ^= (uint32_t)p[i];
-                for (uint32_t b = 0U; b < 8U; ++b) {
-                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
-                }
-            }
-            r1.crc32c = ~crc;
-        }
-
-        if (r1.magic != 0x4B545252U || r1.version != 1U ||
-            r1.seq != r0.seq + 1ULL || r1.prev_chain != r0.chain_digest) {
+        kira_bbox_audit_log_t audit;
+        kira_bbox_audit_log_init(&audit);
+        uint64_t sid_hash = kira_bbox_sid_hash64(peer.uid, peer.lsm_sid, "/dev/binderfs/kira-waydroid");
+        if (kira_bbox_audit_log_append(&audit, 0xB001U, 0U, cap_id, 0x1U) != KIRA_BBOX_OK ||
+            kira_bbox_audit_log_append(&audit, 0xB002U, (uint32_t)score.threat_flags, sid_hash, 0x3U) != KIRA_BBOX_OK ||
+            kira_bbox_audit_log_replay_verify(&audit) != KIRA_BBOX_OK) {
             return -34;
         }
-
-        /* Tamper detection check */
-        uint32_t orig_crc = r1.crc32c;
-        r1.subject_hash ^= 0x1ULL;
-        {
-            uint32_t crc = 0xFFFFFFFFU;
-            const uint8_t *p = (const uint8_t *)&r1;
-            for (size_t i = 0U; i < 48U; ++i) {
-                crc ^= (uint32_t)p[i];
-                for (uint32_t b = 0U; b < 8U; ++b) {
-                    crc = (crc & 1U) ? ((crc >> 1U) ^ 0x82F63B78U) : (crc >> 1U);
-                }
-            }
-            if ((~crc) == orig_crc) {
-                return -35;
-            }
+        /* Tamper detection check: flip one bit in retained record subject_hash */
+        audit.records[1].subject_hash ^= 0x1ULL;
+        if (kira_bbox_audit_log_replay_verify(&audit) != KIRA_BBOX_ERR_ANOMALY) {
+            return -35;
         }
     }
 
@@ -2287,6 +2730,97 @@ int kira_binderbox_layer3_selftest(void) {
         bad_view.seal_flags = 0U;
         if (kira_bbox_view_table_insert(&tbl, &bad_view) != KIRA_BBOX_ERR_SEAL) {
             return -44;
+        }
+    }
+
+    /* 12. 2 MiB & 6 MiB 16 KiB-strided HugePage arena gated by (sid_hash, granted_mask, gen_epoch) */
+    {
+        kira_bbox_stride_arena_t sarena;
+        size_t req_6m = (size_t)6U * 1024U * 1024U;
+        if (kira_bbox_stride_arena_alloc(req_6m, &sarena) != KIRA_BBOX_OK ||
+            sarena.arena_bytes != req_6m ||
+            sarena.slot_count != (uint32_t)(req_6m / KIRA_BBOX_PAGE_16K) ||
+            !kira_huge_truss_is_aligned(sarena.buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -47;
+        }
+
+        uint64_t sid_a = kira_bbox_sid_hash64(10042U, 7U, "/dev/binderfs/kira-waydroid");
+        uint64_t sid_b = kira_bbox_sid_hash64(10099U, 8U, "/dev/binderfs/kira-waydroid");
+        uint32_t slot = 0U;
+        kira_bbox_handle_gate_t gate;
+        if (kira_bbox_stride_slot_grant(&sarena, sid_a,
+                                        KIRA_BBOX_CAP_CALL | KIRA_BBOX_CAP_PASS_FD,
+                                        &slot, &gate) != KIRA_BBOX_OK) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -48;
+        }
+
+        const uint8_t payload[8] = { 'K', 'I', 'R', 'A', '1', '6', 'K', '!' };
+        uint8_t out_payload[8] = { 0 };
+        if (kira_bbox_stride_slot_write(&sarena, slot, &gate, 0U, payload, sizeof(payload)) != KIRA_BBOX_OK ||
+            kira_bbox_stride_slot_read(&sarena, slot, &gate, 0U, out_payload, sizeof(out_payload)) != KIRA_BBOX_OK ||
+            memcmp(payload, out_payload, sizeof(payload)) != 0 ||
+            kira_bbox_stride_slot_write(&sarena, slot, &gate, KIRA_BBOX_STRIDE_BYTES - 4U,
+                                        payload, sizeof(payload)) != KIRA_BBOX_ERR_PARCEL_LIMIT ||
+            kira_bbox_stride_slot_write(&sarena, slot, &gate, SIZE_MAX - 2U,
+                                        payload, sizeof(payload)) != KIRA_BBOX_ERR_OVERFLOW) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -49;
+        }
+
+        /* Cross-SID and insufficient-rights checks must fail closed */
+        kira_bbox_handle_gate_t forged = gate;
+        forged.sid_hash = sid_b;
+        if (kira_bbox_stride_slot_verify(&sarena, slot, &forged, KIRA_BBOX_CAP_CALL) != KIRA_BBOX_ERR_PEER_CRED ||
+            kira_bbox_stride_slot_verify(&sarena, slot, &gate, KIRA_BBOX_CAP_ADMIN) != KIRA_BBOX_ERR_CAP) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -50;
+        }
+
+        /* Seal prevents mutation; revoke zeroes payload and advances epoch monotonically */
+        uint64_t old_epoch = gate.gen_epoch;
+        if (kira_bbox_stride_slot_seal(&sarena, slot, &gate) != KIRA_BBOX_OK ||
+            kira_bbox_stride_slot_write(&sarena, slot, &gate, 0U, payload, sizeof(payload)) != KIRA_BBOX_ERR_SEAL ||
+            kira_bbox_stride_slot_revoke(&sarena, slot, &gate) != KIRA_BBOX_OK ||
+            kira_bbox_stride_slot_verify(&sarena, slot, &gate, KIRA_BBOX_CAP_CALL) != KIRA_BBOX_ERR_CAP) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -51;
+        }
+
+        uint32_t slot2 = 0U;
+        kira_bbox_handle_gate_t gate2;
+        if (kira_bbox_stride_slot_grant(&sarena, sid_a, KIRA_BBOX_CAP_CALL,
+                                        &slot2, &gate2) != KIRA_BBOX_OK ||
+            gate2.gen_epoch <= old_epoch) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -52;
+        }
+
+        /* 0-float INT8 LSM guard must flag capability forgery */
+        kira_bbox_ipc_telemetry_t cap_tel;
+        memset(&cap_tel, 0, sizeof(cap_tel));
+        cap_tel.cap_violations = 1U;
+        kira_bbox_anomaly_score_t cap_score;
+        if (kira_bbox_lsm_guard_score(&cap_tel, NULL, NULL, &cap_score) != KIRA_BBOX_ERR_ANOMALY ||
+            (cap_score.threat_flags & KIRA_BBOX_THREAT_CAP_FORGERY) == 0U) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -53;
+        }
+
+        /* Replayable audit log records lifecycle and verifies cleanly */
+        kira_bbox_audit_log_t stride_log;
+        kira_bbox_audit_log_init(&stride_log);
+        if (kira_bbox_audit_log_append(&stride_log, 0xB101U, 0U, sid_a, 0x1U) != KIRA_BBOX_OK ||
+            kira_bbox_audit_log_append(&stride_log, 0xB102U, (uint32_t)cap_score.threat_flags, sid_b, 0x2U) != KIRA_BBOX_OK ||
+            kira_bbox_audit_log_replay_verify(&stride_log) != KIRA_BBOX_OK) {
+            kira_bbox_stride_arena_free(&sarena);
+            return -54;
+        }
+
+        kira_bbox_stride_arena_free(&sarena);
+        if (sarena.slots != NULL || sarena.buf.ptr != NULL) {
+            return -55;
         }
     }
 

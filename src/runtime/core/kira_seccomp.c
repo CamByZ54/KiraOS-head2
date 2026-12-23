@@ -2912,6 +2912,385 @@ void kira_seccomp_audit_arena_free(kira_seccomp_audit_arena_t *audit) {
 }
 
 /* -------------------------------------------------------------------------
+ * 2 MiB+ HugePage RestrictedSids Arena, Monotonic TSYNC Seal & Rule Digests
+ * ------------------------------------------------------------------------- */
+
+#ifndef LANDLOCK_RESTRICT_SELF_TSYNC
+#define LANDLOCK_RESTRICT_SELF_TSYNC (1U << 0)
+#endif
+
+#define KIRA_SECCOMP_L3_ARENA_MAGIC   0x534543434C335331ULL
+#define KIRA_SECCOMP_L3_MAX_SIDS      16U
+
+#define KIRA_SECCOMP_L3_PERM_SYSCALL  (1U << 0)
+#define KIRA_SECCOMP_L3_PERM_IO       (1U << 1)
+#define KIRA_SECCOMP_L3_PERM_MEM      (1U << 2)
+#define KIRA_SECCOMP_L3_PERM_NET      (1U << 3)
+#define KIRA_SECCOMP_L3_PERM_EXEC     (1U << 4)
+#define KIRA_SECCOMP_L3_PERM_ADMIN    (1U << 5)
+
+#define KIRA_SECCOMP_L3_SEAL_MONO     (1U << 0)
+#define KIRA_SECCOMP_L3_SEAL_TSYNC_HW (1U << 1)
+#define KIRA_SECCOMP_L3_SEAL_TSYNC_SW (1U << 2)
+
+typedef struct {
+    uint64_t sid_hash;
+    uint32_t access_mask;
+    uint32_t flags;
+} kira_seccomp_sid_entry_t;
+
+typedef struct {
+    uint64_t magic;
+    uint32_t primary_count;
+    uint32_t restricted_count;
+    uint32_t effective_mask;
+    uint32_t token_is_restricted;
+    uint32_t seal_flags;
+    uint32_t sealed;
+    uint32_t digest_count;
+    int8_t   guard_score_i8;
+    uint8_t  reserved[3];
+    uint64_t chain_digest;
+} kira_seccomp_contract_hdr_t;
+
+typedef struct {
+    int32_t  syscall_nr;
+    uint32_t verdict;
+    uint32_t required_mask;
+    uint32_t effective_mask;
+    int8_t   anomaly_score;
+    uint8_t  reserved[3];
+    uint32_t seal_flags;
+    uint64_t digest;
+} kira_seccomp_rule_digest_t;
+
+typedef struct {
+    kira_huge_buf_t              buf;
+    kira_seccomp_contract_hdr_t *hdr;
+    kira_seccomp_sid_entry_t    *primary;
+    kira_seccomp_sid_entry_t    *restricted;
+    kira_seccomp_rule_digest_t  *digests;
+    size_t                       digest_cap;
+} kira_seccomp_l3_arena_t;
+
+_Static_assert(sizeof(kira_seccomp_contract_hdr_t) < 65536U,
+               "kira_seccomp_contract_hdr_t must remain below 64 KiB stack limit");
+_Static_assert(sizeof(kira_seccomp_l3_arena_t) < 65536U,
+               "kira_seccomp_l3_arena_t must remain below 64 KiB stack limit");
+
+/*
+ * Contract: kira_seccomp_l3_fnv1a64_u64
+ *   requires:   none
+ *   ensures:    returns FNV-1a-64 hash updated with 8 little-endian bytes of v.
+ *   terminates: always (O(1))
+ *   effects:    none (pure)
+ */
+static uint64_t kira_seccomp_l3_fnv1a64_u64(uint64_t h, uint64_t v) {
+    size_t i;
+    for (i = 0U; i < 8U; ++i) {
+        h ^= (v >> (i * 8U)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_seccomp_l3_dual_pass_intersect
+ *   requires:   out_mask != NULL; primary[0..p_cnt) readable when p_cnt > 0;
+ *               restricted[0..r_cnt) readable when r_cnt > 0.
+ *   ensures:    computes monotonic dual-pass RestrictedSids intersection:
+ *               Pass 1 unions primary access_mask; Pass 2 (when token_is_restricted)
+ *               intersects matching SID hashes from restricted. Fails closed (0)
+ *               on empty or disjoint sets.
+ *   terminates: always (O(p_cnt * r_cnt), bounded by KIRA_SECCOMP_L3_MAX_SIDS^2)
+ *   effects:    writes *out_mask.
+ */
+static int kira_seccomp_l3_dual_pass_intersect(const kira_seccomp_sid_entry_t *primary,
+                                               uint32_t p_cnt,
+                                               const kira_seccomp_sid_entry_t *restricted,
+                                               uint32_t r_cnt,
+                                               bool token_is_restricted,
+                                               uint32_t *out_mask) {
+    uint32_t pass1 = 0U;
+    uint32_t pass2 = 0U;
+    uint32_t i;
+    uint32_t j;
+
+    if (out_mask == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    *out_mask = 0U;
+
+    if (p_cnt > KIRA_SECCOMP_L3_MAX_SIDS || r_cnt > KIRA_SECCOMP_L3_MAX_SIDS) {
+        return KIRA_SECCOMP_ERR_FULL;
+    }
+    if (p_cnt == 0U || primary == NULL) {
+        return KIRA_SECCOMP_OK;
+    }
+
+    for (i = 0U; i < p_cnt; ++i) {
+        if (primary[i].sid_hash != 0ULL) {
+            pass1 |= primary[i].access_mask;
+        }
+    }
+    if (!token_is_restricted) {
+        *out_mask = pass1;
+        return KIRA_SECCOMP_OK;
+    }
+    if (r_cnt == 0U || restricted == NULL) {
+        *out_mask = 0U;
+        return KIRA_SECCOMP_OK;
+    }
+
+    for (i = 0U; i < r_cnt; ++i) {
+        if (restricted[i].sid_hash == 0ULL) {
+            continue;
+        }
+        for (j = 0U; j < p_cnt; ++j) {
+            if (primary[j].sid_hash == restricted[i].sid_hash) {
+                pass2 |= (primary[j].access_mask & restricted[i].access_mask);
+                break;
+            }
+        }
+    }
+    *out_mask = pass1 & pass2;
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract: kira_seccomp_l3_arena_free
+ *   requires:   arena == NULL or points to kira_seccomp_l3_arena_t
+ *   ensures:    releases arena->buf via kira_huge_free and zeroes *arena
+ *   terminates: always (O(1))
+ *   effects:    unmaps/frees arena->buf and zeroes *arena if non-NULL
+ */
+static void kira_seccomp_l3_arena_free(kira_seccomp_l3_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_seccomp_l3_arena_init
+ *   requires:   arena != NULL; primary/restricted readable per counts
+ *   ensures:    on KIRA_SECCOMP_OK, arena->buf is >= 2 MiB (no 4 MiB cap), carries
+ *               validated dual-pass RestrictedSids intersection, and seeds digest chain
+ *   terminates: always (O(p_cnt * r_cnt))
+ *   effects:    allocates hugepage/heap memory in arena->buf and initializes *arena
+ */
+static int kira_seccomp_l3_arena_init(kira_seccomp_l3_arena_t *arena,
+                                      size_t arena_bytes,
+                                      const kira_seccomp_sid_entry_t *primary,
+                                      uint32_t p_cnt,
+                                      const kira_seccomp_sid_entry_t *restricted,
+                                      uint32_t r_cnt,
+                                      bool token_is_restricted) {
+    uint32_t eff_mask = 0U;
+    size_t alloc_bytes;
+    size_t total_len;
+    size_t hdr_bytes;
+    size_t sids_bytes;
+    size_t digests_off;
+    uint8_t *base;
+    int rc;
+
+    if (arena == NULL) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    rc = kira_seccomp_l3_dual_pass_intersect(primary, p_cnt, restricted, r_cnt,
+                                             token_is_restricted, &eff_mask);
+    if (rc != KIRA_SECCOMP_OK) {
+        return rc;
+    }
+
+    alloc_bytes = (arena_bytes < KIRA_HUGEPAGE_SIZE)
+                      ? KIRA_HUGEPAGE_SIZE
+                      : arena_bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf)) {
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, alloc_bytes)) {
+        kira_seccomp_l3_arena_free(arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    total_len = (arena->buf.mapped_len > 0U) ? arena->buf.mapped_len : alloc_bytes;
+    hdr_bytes = align_up_pow2(sizeof(kira_seccomp_contract_hdr_t), 16U);
+    sids_bytes = (size_t)KIRA_SECCOMP_L3_MAX_SIDS * sizeof(kira_seccomp_sid_entry_t);
+    if (hdr_bytes == 0U || total_len < hdr_bytes + 2U * sids_bytes) {
+        kira_seccomp_l3_arena_free(arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+    digests_off = align_up_pow2(hdr_bytes + 2U * sids_bytes, 16U);
+    if (digests_off == 0U || digests_off >= total_len) {
+        kira_seccomp_l3_arena_free(arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    base = (uint8_t *)arena->buf.ptr;
+    arena->hdr        = (kira_seccomp_contract_hdr_t *)base;
+    arena->primary    = (kira_seccomp_sid_entry_t *)(base + hdr_bytes);
+    arena->restricted = (kira_seccomp_sid_entry_t *)(base + hdr_bytes + sids_bytes);
+    arena->digests    = (kira_seccomp_rule_digest_t *)(base + digests_off);
+    arena->digest_cap = (total_len - digests_off) / sizeof(kira_seccomp_rule_digest_t);
+    if (arena->digest_cap == 0U) {
+        kira_seccomp_l3_arena_free(arena);
+        return KIRA_SECCOMP_ERR_NOMEM;
+    }
+
+    if (p_cnt > 0U && primary != NULL) {
+        memcpy(arena->primary, primary, (size_t)p_cnt * sizeof(kira_seccomp_sid_entry_t));
+    }
+    if (r_cnt > 0U && restricted != NULL) {
+        memcpy(arena->restricted, restricted, (size_t)r_cnt * sizeof(kira_seccomp_sid_entry_t));
+    }
+
+    arena->hdr->magic               = KIRA_SECCOMP_L3_ARENA_MAGIC;
+    arena->hdr->primary_count       = p_cnt;
+    arena->hdr->restricted_count    = r_cnt;
+    arena->hdr->effective_mask      = eff_mask;
+    arena->hdr->token_is_restricted = token_is_restricted ? 1U : 0U;
+    arena->hdr->seal_flags          = 0U;
+    arena->hdr->sealed              = 0U;
+    arena->hdr->digest_count        = 0U;
+    arena->hdr->guard_score_i8      = 0;
+    arena->hdr->chain_digest        = kira_seccomp_l3_fnv1a64_u64(
+                                          14695981039346656037ULL, (uint64_t)eff_mask);
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract: kira_seccomp_l3_seal_tsync
+ *   requires:   arena != NULL and initialized with valid arena magic
+ *   ensures:    applies a monotonic thread-synced seal using LANDLOCK_RESTRICT_SELF_TSYNC
+ *               when available on Linux; fails closed (KIRA_SECCOMP_ERR_INSTALL) if
+ *               require_hw_tsync is true and kernel support/FD is unavailable, else
+ *               engages software monotonic seal (KIRA_SECCOMP_L3_SEAL_TSYNC_SW).
+ *   terminates: always (O(1) + optional syscall)
+ *   effects:    may invoke landlock_restrict_self(2); updates arena->hdr seal state.
+ */
+static int kira_seccomp_l3_seal_tsync(kira_seccomp_l3_arena_t *arena,
+                                      int ruleset_fd,
+                                      bool require_hw_tsync) {
+    uint32_t new_flags = KIRA_SECCOMP_L3_SEAL_MONO;
+
+    if (arena == NULL || arena->hdr == NULL ||
+        arena->hdr->magic != KIRA_SECCOMP_L3_ARENA_MAGIC) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+
+    if (arena->hdr->sealed != 0U) {
+        if ((arena->hdr->seal_flags & KIRA_SECCOMP_L3_SEAL_TSYNC_HW) != 0U &&
+            !require_hw_tsync) {
+            return KIRA_SECCOMP_ERR_INSTALL;
+        }
+        return KIRA_SECCOMP_OK;
+    }
+
+#if defined(__linux__) && defined(SYS_landlock_restrict_self)
+    if (ruleset_fd >= 0) {
+        long rc = syscall((long)SYS_landlock_restrict_self,
+                          (long)ruleset_fd,
+                          (unsigned long)LANDLOCK_RESTRICT_SELF_TSYNC);
+        if (rc == 0L) {
+            new_flags |= KIRA_SECCOMP_L3_SEAL_TSYNC_HW;
+        } else if (require_hw_tsync) {
+            return KIRA_SECCOMP_ERR_INSTALL;
+        } else {
+            new_flags |= KIRA_SECCOMP_L3_SEAL_TSYNC_SW;
+        }
+    } else if (require_hw_tsync) {
+        return KIRA_SECCOMP_ERR_INSTALL;
+    } else {
+        new_flags |= KIRA_SECCOMP_L3_SEAL_TSYNC_SW;
+    }
+#else
+    (void)ruleset_fd;
+    if (require_hw_tsync) {
+        return KIRA_SECCOMP_ERR_INSTALL;
+    }
+    new_flags |= KIRA_SECCOMP_L3_SEAL_TSYNC_SW;
+#endif
+
+    arena->hdr->seal_flags |= new_flags;
+    arena->hdr->sealed      = 1U;
+    arena->hdr->chain_digest = kira_seccomp_l3_fnv1a64_u64(
+        arena->hdr->chain_digest, (uint64_t)arena->hdr->seal_flags);
+    return KIRA_SECCOMP_OK;
+}
+
+/*
+ * Contract: kira_seccomp_l3_record_rule_digest
+ *   requires:   arena != NULL and initialized; out_digest may be NULL
+ *   ensures:    fails closed (KIRA_SECCOMP_ERR_VERIFY) if verdict == SECCOMP_RET_ALLOW
+ *               and required_mask is not a subset of effective_mask; otherwise appends
+ *               a deterministic chained FNV-1a-64 digest record into the 2 MiB arena.
+ *   terminates: always (O(1))
+ *   effects:    appends to arena->digests and updates header chain_digest/guard_score_i8.
+ */
+static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
+                                              int32_t syscall_nr,
+                                              uint32_t verdict,
+                                              uint32_t required_mask,
+                                              int8_t anomaly_score,
+                                              uint64_t *out_digest) {
+    uint64_t h;
+    int8_t clamped_score;
+    kira_seccomp_rule_digest_t *rec;
+
+    if (out_digest != NULL) {
+        *out_digest = 0ULL;
+    }
+    if (arena == NULL || arena->hdr == NULL || arena->digests == NULL ||
+        arena->hdr->magic != KIRA_SECCOMP_L3_ARENA_MAGIC) {
+        return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (verdict == SECCOMP_RET_ALLOW &&
+        (arena->hdr->effective_mask & required_mask) != required_mask) {
+        return KIRA_SECCOMP_ERR_VERIFY;
+    }
+    if ((size_t)arena->hdr->digest_count >= arena->digest_cap) {
+        return KIRA_SECCOMP_ERR_FULL;
+    }
+
+    clamped_score = clamp_score_i8((int32_t)anomaly_score);
+
+    h = arena->hdr->chain_digest;
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)(uint32_t)syscall_nr);
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)verdict);
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)required_mask);
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)arena->hdr->effective_mask);
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)arena->hdr->seal_flags);
+    h = kira_seccomp_l3_fnv1a64_u64(h, (uint64_t)(uint8_t)clamped_score);
+
+    rec = &arena->digests[arena->hdr->digest_count];
+    rec->syscall_nr     = syscall_nr;
+    rec->verdict        = verdict;
+    rec->required_mask  = required_mask;
+    rec->effective_mask = arena->hdr->effective_mask;
+    rec->anomaly_score  = clamped_score;
+    rec->reserved[0]    = 0U;
+    rec->reserved[1]    = 0U;
+    rec->reserved[2]    = 0U;
+    rec->seal_flags     = arena->hdr->seal_flags;
+    rec->digest         = h;
+
+    arena->hdr->digest_count++;
+    arena->hdr->chain_digest = h;
+    if (clamped_score > arena->hdr->guard_score_i8) {
+        arena->hdr->guard_score_i8 = clamped_score;
+    }
+    if (out_digest != NULL) {
+        *out_digest = h;
+    }
+    return KIRA_SECCOMP_OK;
+}
+
+/* -------------------------------------------------------------------------
  * Built-in self-test (arena-backed, zero >=64 KiB stack frames)
  * ------------------------------------------------------------------------- */
 
@@ -2919,9 +3298,9 @@ void kira_seccomp_audit_arena_free(kira_seccomp_audit_arena_t *audit) {
  * Contract:
  *   requires:   true
  *   ensures:    returns KIRA_SECCOMP_OK iff all arena, compiler, verifier, eval, madvise, uring,
- *               and INT8 anomaly guard self-tests pass
+ *               INT8 anomaly guard, and RestrictedSids/TSYNC/digest arena self-tests pass
  *   terminates: always
- *   effects:    temporarily allocates/frees 2 MiB+ MADV_HUGEPAGE arenas via kira_seccomp_arena_*
+ *   effects:    temporarily allocates/frees 2 MiB+ MADV_HUGEPAGE arenas via kira_seccomp_*
  */
 int kira_seccomp_selftest(void) {
     kira_seccomp_arena_t arena;
@@ -3223,6 +3602,99 @@ int kira_seccomp_selftest(void) {
     char tiny_disasm[4];
     if (kira_seccomp_disasm(madv_insns, madv_count, tiny_disasm, sizeof(tiny_disasm)) != KIRA_SECCOMP_ERR_BUFSIZE) {
         return KIRA_SECCOMP_ERR_BUFSIZE;
+    }
+
+    /* 2 MiB+ HugePage RestrictedSids intersection, monotonic TSYNC seal,
+     * and replayable syscall rule contract digests (no 4 MiB cap). */
+    {
+        static const kira_seccomp_sid_entry_t k_primary[] = {
+            { 0x1111ULL, KIRA_SECCOMP_L3_PERM_SYSCALL | KIRA_SECCOMP_L3_PERM_IO |
+                         KIRA_SECCOMP_L3_PERM_MEM | KIRA_SECCOMP_L3_PERM_ADMIN, 0U },
+            { 0x2222ULL, KIRA_SECCOMP_L3_PERM_NET, 0U }
+        };
+        static const kira_seccomp_sid_entry_t k_restricted[] = {
+            { 0x1111ULL, KIRA_SECCOMP_L3_PERM_SYSCALL | KIRA_SECCOMP_L3_PERM_IO, 0U }
+        };
+        static const kira_seccomp_sid_entry_t k_disjoint[] = {
+            { 0x9999ULL, KIRA_SECCOMP_L3_PERM_IO, 0U }
+        };
+        kira_seccomp_l3_arena_t l3_arena;
+        uint32_t eff = 0U;
+        uint64_t d1 = 0ULL;
+        uint64_t d2 = 0ULL;
+
+        if (kira_seccomp_l3_dual_pass_intersect(k_primary, 2U, k_restricted, 1U,
+                                                true, &eff) != KIRA_SECCOMP_OK ||
+            eff != (KIRA_SECCOMP_L3_PERM_SYSCALL | KIRA_SECCOMP_L3_PERM_IO)) {
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+        if (kira_seccomp_l3_dual_pass_intersect(k_primary, 2U, k_disjoint, 1U,
+                                                true, &eff) != KIRA_SECCOMP_OK ||
+            eff != 0U) {
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+        if (kira_seccomp_l3_dual_pass_intersect(k_primary, 2U, NULL, 0U,
+                                                true, &eff) != KIRA_SECCOMP_OK ||
+            eff != 0U) {
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+
+        rc = kira_seccomp_l3_arena_init(&l3_arena, (size_t)6U * 1024U * 1024U,
+                                        k_primary, 2U, k_restricted, 1U, true);
+        if (rc != KIRA_SECCOMP_OK) {
+            return rc;
+        }
+        if (l3_arena.buf.mapped_len != 0U &&
+            l3_arena.buf.mapped_len < (size_t)6U * 1024U * 1024U) {
+            kira_seccomp_l3_arena_free(&l3_arena);
+            return KIRA_SECCOMP_ERR_NOMEM;
+        }
+
+        /* Require hardware TSYNC with invalid FD must fail closed */
+        if (kira_seccomp_l3_seal_tsync(&l3_arena, -1, true) != KIRA_SECCOMP_ERR_INSTALL ||
+            l3_arena.hdr->sealed != 0U) {
+            kira_seccomp_l3_arena_free(&l3_arena);
+            return KIRA_SECCOMP_ERR_INSTALL;
+        }
+
+        /* Fallback monotonic software seal succeeds and is idempotent */
+        if (kira_seccomp_l3_seal_tsync(&l3_arena, -1, false) != KIRA_SECCOMP_OK ||
+            l3_arena.hdr->sealed != 1U ||
+            (l3_arena.hdr->seal_flags & (KIRA_SECCOMP_L3_SEAL_MONO | KIRA_SECCOMP_L3_SEAL_TSYNC_SW)) !=
+                (KIRA_SECCOMP_L3_SEAL_MONO | KIRA_SECCOMP_L3_SEAL_TSYNC_SW) ||
+            kira_seccomp_l3_seal_tsync(&l3_arena, -1, false) != KIRA_SECCOMP_OK) {
+            kira_seccomp_l3_arena_free(&l3_arena);
+            return KIRA_SECCOMP_ERR_INSTALL;
+        }
+
+        /* Unauthorized ALLOW (ADMIN/NET dropped by RestrictedSids) must fail closed */
+        if (kira_seccomp_l3_record_rule_digest(&l3_arena, 165, SECCOMP_RET_ALLOW,
+                                               KIRA_SECCOMP_L3_PERM_ADMIN, 40, &d1) !=
+            KIRA_SECCOMP_ERR_VERIFY) {
+            kira_seccomp_l3_arena_free(&l3_arena);
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+
+        /* Authorized ALLOW + denied KILL record chained contract digests */
+        if (kira_seccomp_l3_record_rule_digest(&l3_arena, 0, SECCOMP_RET_ALLOW,
+                                               KIRA_SECCOMP_L3_PERM_SYSCALL |
+                                               KIRA_SECCOMP_L3_PERM_IO,
+                                               0, &d1) != KIRA_SECCOMP_OK ||
+            kira_seccomp_l3_record_rule_digest(&l3_arena, 165, SECCOMP_RET_KILL_PROCESS,
+                                               KIRA_SECCOMP_L3_PERM_ADMIN,
+                                               85, &d2) != KIRA_SECCOMP_OK ||
+            l3_arena.hdr->digest_count != 2U || d1 == 0ULL || d2 == d1 ||
+            l3_arena.digests[1].digest != d2 ||
+            l3_arena.hdr->chain_digest != d2 ||
+            l3_arena.hdr->guard_score_i8 != 85) {
+            kira_seccomp_l3_arena_free(&l3_arena);
+            return KIRA_SECCOMP_ERR_EVAL;
+        }
+
+        kira_seccomp_l3_arena_free(&l3_arena);
+        if (l3_arena.buf.ptr != NULL) {
+            return KIRA_SECCOMP_ERR_EVAL;
+        }
     }
 
     return KIRA_SECCOMP_OK;

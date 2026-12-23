@@ -1210,6 +1210,7 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
 
 #define KIRA_SDB_TAG_DATABASE          0x7001u
 #define KIRA_SDB_TAG_LIBRARY           0x7002u
+#define KIRA_SDB_TAG_INEXCLUDE         0x7003u
 #define KIRA_SDB_TAG_EXE               0x7007u
 #define KIRA_SDB_TAG_MATCHING_FILE     0x7008u
 #define KIRA_SDB_TAG_SHIM_REF          0x7009u
@@ -1220,30 +1221,179 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
 #define KIRA_SDB_TAG_STRINGTABLE_ITEM  0x8801u
 #define KIRA_SDB_TAG_INDEX_BITS        0x9801u
 
+#define KIRA_SDB_TAG_INCLUDE           0x1002u
+#define KIRA_SDB_TAG_MATCH_LOGIC_NOT   0x1003u
 #define KIRA_SDB_TAG_TAG               0x3801u
 #define KIRA_SDB_TAG_INDEX_TAG         0x3802u
 #define KIRA_SDB_TAG_INDEX_KEY         0x3803u
 #define KIRA_SDB_TAG_INDEX_FLAGS       0x4016u
 #define KIRA_SDB_TAG_NAME              0x6001u
+#define KIRA_SDB_TAG_MODULE            0x6003u
 #define KIRA_SDB_TAG_SIZE              0x4001u
 #define KIRA_SDB_TAG_CHECKSUM          0x4003u
 
 #define KIRA_SDB_INDEX_REC_BYTES       12u
 #define KIRA_SDB_INDEX_FLAG_UNIQUE_KEY 0x00000001u
 
+/* Deterministic rule-evaluation bitmask (0-float integer proof ledger). */
+#define SDB_RULE_MASK_NONE             0u
+#define SDB_RULE_MASK_LOGIC_NOT_SEEN   (1u << 0)
+#define SDB_RULE_MASK_LOGIC_NOT_FLIP   (1u << 1)
+#define SDB_RULE_MASK_INEXCLUDE_SEEN   (1u << 2)
+#define SDB_RULE_MASK_INCLUDE_MATCHED  (1u << 3)
+#define SDB_RULE_MASK_EXCLUDE_MATCHED  (1u << 4)
+#define SDB_RULE_MASK_ALLOWED          (1u << 5)
+#define SDB_RULE_MASK_DENIED           (1u << 6)
+
 typedef struct {
     size_t   end_off;
     uint16_t tag;
 } sdb_tag_frame_t;
 
+typedef struct {
+    kira_shim_pe_attr_t pe_attr;
+    bool                has_logic_not;
+    bool                active;
+} sdb_match_file_state_t;
+
+typedef struct {
+    bool has_include;
+    bool module_seen;
+    bool module_matched;
+    bool active;
+} sdb_inexclude_state_t;
+
+typedef struct {
+    uint32_t rule_mask;
+    uint32_t logic_not_count;
+    uint32_t inexclude_count;
+    bool     has_include_rule;
+    bool     include_matched;
+    bool     exclude_matched;
+    bool     matching_file_seen;
+    bool     matching_file_ok;
+    int8_t   risk_i8;
+} sdb_rule_eval_t;
+
 _Static_assert((sizeof(sdb_tag_frame_t) * KIRA_SDB_MAX_TAG_DEPTH) +
+                   sizeof(sdb_match_file_state_t) +
+                   sizeof(sdb_inexclude_state_t) +
+                   sizeof(sdb_rule_eval_t) +
                    KIRA_SHIMDB_MAX_BASENAME_LEN +
-                   sizeof(kira_shim_pe_attr_t) < 65536u,
-               "SDB parser stack frame must stay strictly < 65536 B");
+                   sizeof(kira_shim_pe_attr_t) < 2048u,
+               "SDB rule evaluator stack state must stay strictly < 2 KiB");
 _Static_assert(sizeof(kira_shim_plan_t) < 65536u,
                "kira_shim_plan_t stack object must stay strictly < 65536 B");
 _Static_assert(sizeof(kira_shimdb_blob_hdr_t) < 65536u,
                "kira_shimdb_blob_hdr_t stack object must stay strictly < 65536 B");
+
+/*
+ * Contract: sdb_eval_match_file_predicate
+ *   requires:   mf != NULL && eval != NULL; pe_attr may be NULL.
+ *   ensures:    evaluates mf->pe_attr against pe_attr, applies boolean negation
+ *               when mf->has_logic_not (TAG_MATCH_LOGIC_NOT 0x1003) is set,
+ *               records SDB_RULE_MASK_LOGIC_NOT_{SEEN,FLIP}, and folds the
+ *               clause result with logical AND into eval->matching_file_ok.
+ *   terminates: O(1) (fixed 16-byte SHA-256 prefix compare).
+ *   effects:    mutates *eval only; zero float, zero heap, zero BSS.
+ */
+static void sdb_eval_match_file_predicate(const sdb_match_file_state_t *mf,
+                                          const kira_shim_pe_attr_t *pe_attr,
+                                          sdb_rule_eval_t *eval) {
+    if (!mf || !eval || !mf->active) {
+        return;
+    }
+    bool raw_ok = true;
+    if (pe_attr != NULL || mf->pe_attr.pin_mask != 0u) {
+        raw_ok = kira_shimdb_match_pe_attr(&mf->pe_attr, pe_attr);
+    }
+    bool clause_ok = raw_ok;
+    if (mf->has_logic_not) {
+        eval->rule_mask |= SDB_RULE_MASK_LOGIC_NOT_SEEN;
+        eval->logic_not_count++;
+        clause_ok = !raw_ok;
+        if (clause_ok != raw_ok) {
+            eval->rule_mask |= SDB_RULE_MASK_LOGIC_NOT_FLIP;
+        }
+    }
+    if (!eval->matching_file_seen) {
+        eval->matching_file_seen = true;
+        eval->matching_file_ok = clause_ok;
+    } else {
+        eval->matching_file_ok = eval->matching_file_ok && clause_ok;
+    }
+}
+
+/*
+ * Contract: sdb_apply_inexclude_clause
+ *   requires:   ix != NULL && eval != NULL.
+ *   ensures:    records TAG_INEXCLUDE (0x7003) rule evaluation into *eval,
+ *               distinguishing TAG_INCLUDE (0x1002) allow-list rules from
+ *               default exclude rules and setting corresponding SDB_RULE_MASK_*
+ *               bits.
+ *   terminates: O(1) unconditional.
+ *   effects:    mutates *eval only; zero float, zero heap, zero BSS.
+ */
+static void sdb_apply_inexclude_clause(const sdb_inexclude_state_t *ix,
+                                       sdb_rule_eval_t *eval) {
+    if (!ix || !eval || !ix->active) {
+        return;
+    }
+    eval->rule_mask |= SDB_RULE_MASK_INEXCLUDE_SEEN;
+    eval->inexclude_count++;
+    if (ix->has_include) {
+        eval->has_include_rule = true;
+        if (ix->module_matched) {
+            eval->include_matched = true;
+            eval->rule_mask |= SDB_RULE_MASK_INCLUDE_MATCHED;
+        }
+    } else if (ix->module_matched) {
+        eval->exclude_matched = true;
+        eval->rule_mask |= SDB_RULE_MASK_EXCLUDE_MATCHED;
+    }
+}
+
+/*
+ * Contract: sdb_finalize_rule_eval
+ *   requires:   eval != NULL.
+ *   ensures:    computes strictly saturating 0-float INT8 rule risk score from
+ *               anomaly_i8, logic_not_count, and inexclude_count; denies match
+ *               if any exclude rule hit, any include rule set missed, any
+ *               TAG_MATCHING_FILE predicate evaluated false, or risk_i8 >= 64.
+ *               Sets SDB_RULE_MASK_ALLOWED or SDB_RULE_MASK_DENIED and returns
+ *               true iff allowed.
+ *   terminates: O(1) unconditional.
+ *   effects:    mutates *eval only; zero float, zero heap, zero BSS.
+ */
+static bool sdb_finalize_rule_eval(sdb_rule_eval_t *eval, int8_t anomaly_i8) {
+    if (!eval) {
+        return false;
+    }
+    int32_t score = (anomaly_i8 < 0) ? 127 : (int32_t)anomaly_i8;
+    int32_t not_pen = (eval->logic_not_count > 16u)
+                          ? 32
+                          : (int32_t)(eval->logic_not_count * 2u);
+    int32_t ix_pen = (eval->inexclude_count > 32u)
+                         ? 32
+                         : (int32_t)eval->inexclude_count;
+    score += not_pen + ix_pen;
+    if (score > 127) {
+        score = 127;
+    }
+    eval->risk_i8 = (int8_t)score;
+
+    bool denied = (eval->risk_i8 >= 64) ||
+                  eval->exclude_matched ||
+                  (eval->has_include_rule && !eval->include_matched) ||
+                  (eval->matching_file_seen && !eval->matching_file_ok);
+    eval->rule_mask &= ~(SDB_RULE_MASK_ALLOWED | SDB_RULE_MASK_DENIED);
+    if (denied) {
+        eval->rule_mask |= SDB_RULE_MASK_DENIED;
+        return false;
+    }
+    eval->rule_mask |= SDB_RULE_MASK_ALLOWED;
+    return true;
+}
 
 /*
  * Contract: sdb_read_u16_le
@@ -1700,23 +1850,32 @@ static int sdb_find_exe_index_bits(const uint8_t *raw, size_t indexes_off,
 }
 
 /*
- * Contract: sdb_eval_exe_record
+ * Contract: sdb_eval_exe_record_ex
  *   requires:   raw != NULL, exe_off < db_end, strtab_off <= strtab_end,
- *               base != NULL, out != NULL (zeroed).
+ *               base != NULL, out != NULL (zeroed); out_eval may be NULL.
  *   ensures:    evaluates a single TAG_EXE record at raw[exe_off..db_end) for
- *               basename, TAG_MATCHING_FILE PE pins, TAG_SHIM_REF, and TAG_LAYER
- *               while safely skipping unknown/unsupported tags; returns 1 if
- *               matched (setting out->matched and out->quirk_flags), 0 if
- *               non-matching, or -1 (fail-closed) on malformed tags or
- *               depth/node-count overflow.
- *   terminates: bounded by min((exe_end - exe_off) / 2 + KIRA_SDB_MAX_TAG_DEPTH, KIRA_SDB_MAX_TAG_NODES) steps.
- *   effects:    mutates *out on match only.
+ *               basename, TAG_MATCHING_FILE PE pins with TAG_MATCH_LOGIC_NOT
+ *               (0x1003) negation, TAG_INEXCLUDE (0x7003) / TAG_INCLUDE
+ *               (0x1002) / TAG_MODULE (0x6003) predicates, TAG_SHIM_REF, and
+ *               TAG_LAYER while safely skipping unknown tags; writes *out_eval
+ *               when non-NULL. Returns 1 if matched and rule-allowed, 0 if
+ *               non-matching or rule-denied, or -1 (fail-closed) on malformed
+ *               tags, nested duplicate rule scopes, or depth/node overflow.
+ *   terminates: bounded by min((exe_end - exe_off) / 2 + KIRA_SDB_MAX_TAG_DEPTH,
+ *               KIRA_SDB_MAX_TAG_NODES) steps.
+ *   effects:    mutates *out on match only; mutates *out_eval if non-NULL;
+ *               stack-flat (< 2 KiB); zero float, zero heap, zero BSS.
  */
-static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
-                               size_t db_end, size_t strtab_off,
-                               size_t strtab_end, const char *base,
-                               const kira_shim_pe_attr_t *pe_attr,
-                               kira_shim_plan_t *out) {
+static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
+                                  size_t db_end, size_t strtab_off,
+                                  size_t strtab_end, const char *base,
+                                  const kira_shim_pe_attr_t *pe_attr,
+                                  int8_t anomaly_i8,
+                                  sdb_rule_eval_t *out_eval,
+                                  kira_shim_plan_t *out) {
+    if (out_eval) {
+        memset(out_eval, 0, sizeof(*out_eval));
+    }
     if (!raw || !base || !out || exe_off >= db_end || strtab_off > strtab_end) {
         return -1;
     }
@@ -1740,8 +1899,12 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
 
     bool exe_name_matched = false;
     uint32_t exe_quirks = 0u;
-    kira_shim_pe_attr_t exe_pe;
-    memset(&exe_pe, 0, sizeof(exe_pe));
+    sdb_match_file_state_t mf;
+    sdb_inexclude_state_t ix;
+    sdb_rule_eval_t rule_eval;
+    memset(&mf, 0, sizeof(mf));
+    memset(&ix, 0, sizeof(ix));
+    memset(&rule_eval, 0, sizeof(rule_eval));
 
     for (size_t step = 0u; step < max_steps; step++) {
         while (pos == cur_end) {
@@ -1750,6 +1913,13 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
             }
             sdb_tag_frame_t frame = stack[--depth];
             cur_end = frame.end_off;
+            if (frame.tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active) {
+                sdb_eval_match_file_predicate(&mf, pe_attr, &rule_eval);
+                memset(&mf, 0, sizeof(mf));
+            } else if (frame.tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                sdb_apply_inexclude_clause(&ix, &rule_eval);
+                memset(&ix, 0, sizeof(ix));
+            }
         }
         if (pos == cur_end && depth == 0u) {
             walk_done = true;
@@ -1767,6 +1937,19 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
             if (tag == KIRA_SDB_TAG_EXE || depth >= KIRA_SDB_MAX_TAG_DEPTH) {
                 return -1;
             }
+            if (tag == KIRA_SDB_TAG_MATCHING_FILE) {
+                if (mf.active) {
+                    return -1;
+                }
+                memset(&mf, 0, sizeof(mf));
+                mf.active = true;
+            } else if (tag == KIRA_SDB_TAG_INEXCLUDE) {
+                if (ix.active) {
+                    return -1;
+                }
+                memset(&ix, 0, sizeof(ix));
+                ix.active = true;
+            }
             stack[depth].end_off = cur_end;
             stack[depth].tag = tag;
             depth++;
@@ -1777,7 +1960,31 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
 
         uint16_t parent_tag = (depth > 0u) ? stack[depth - 1u].tag
                                            : KIRA_SDB_TAG_EXE;
-        if (tag == KIRA_SDB_TAG_NAME) {
+        if (tag == KIRA_SDB_TAG_MATCH_LOGIC_NOT) {
+            if (parent_tag != KIRA_SDB_TAG_MATCHING_FILE || !mf.active) {
+                return -1;
+            }
+            mf.has_logic_not = !mf.has_logic_not;
+        } else if (tag == KIRA_SDB_TAG_INCLUDE) {
+            if (parent_tag != KIRA_SDB_TAG_INEXCLUDE || !ix.active) {
+                return -1;
+            }
+            ix.has_include = true;
+        } else if (tag == KIRA_SDB_TAG_MODULE) {
+            if (parent_tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
+                uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
+                if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
+                                        str_buf, sizeof(str_buf)) ||
+                    !validate_basename_str(str_buf, sizeof(str_buf), NULL)) {
+                    return -1;
+                }
+                ix.module_seen = true;
+                if (ascii_streq_ci_bounded(base, str_buf, sizeof(str_buf))) {
+                    ix.module_matched = true;
+                }
+            }
+        } else if (tag == KIRA_SDB_TAG_NAME) {
             if (parent_tag == KIRA_SDB_TAG_SHIM_REF ||
                 parent_tag == KIRA_SDB_TAG_LAYER ||
                 parent_tag == KIRA_SDB_TAG_EXE) {
@@ -1798,14 +2005,14 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
                         base, str_buf, sizeof(str_buf));
                 }
             }
-        } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
+        } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    tag == KIRA_SDB_TAG_SIZE) {
-            exe_pe.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
-            exe_pe.pin_mask |= KIRA_SHIM_PIN_SIZE;
-        } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
+            mf.pe_attr.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
+            mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_SIZE;
+        } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    tag == KIRA_SDB_TAG_CHECKSUM) {
-            exe_pe.checksum = sdb_read_u32_le(raw + payload_off);
-            exe_pe.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
+            mf.pe_attr.checksum = sdb_read_u32_le(raw + payload_off);
+            mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
         }
 
         pos = next_off;
@@ -1815,16 +2022,141 @@ static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
         return -1;
     }
 
-    if (exe_name_matched) {
-        bool pin_ok = true;
-        if (pe_attr != NULL || exe_pe.pin_mask != 0u) {
-            pin_ok = kira_shimdb_match_pe_attr(&exe_pe, pe_attr);
-        }
-        if (pin_ok) {
-            out->matched = true;
-            out->quirk_flags = exe_quirks;
-            return 1;
-        }
+    bool rule_allowed = sdb_finalize_rule_eval(&rule_eval, anomaly_i8);
+    if (out_eval) {
+        *out_eval = rule_eval;
+    }
+    if (rule_eval.risk_i8 >= 64) {
+        return -1;
+    }
+    if (exe_name_matched && rule_allowed) {
+        out->matched = true;
+        out->quirk_flags = exe_quirks;
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * Contract: sdb_eval_exe_record
+ *   requires:   raw != NULL, exe_off < db_end, strtab_off <= strtab_end,
+ *               base != NULL, out != NULL (zeroed).
+ *   ensures:    thin wrapper over sdb_eval_exe_record_ex() preserving existing
+ *               signature and return semantics.
+ *   terminates: bounded by sdb_eval_exe_record_ex().
+ *   effects:    mutates *out on match only.
+ */
+static int sdb_eval_exe_record(const uint8_t *raw, size_t exe_off,
+                               size_t db_end, size_t strtab_off,
+                               size_t strtab_end, const char *base,
+                               const kira_shim_pe_attr_t *pe_attr,
+                               kira_shim_plan_t *out) {
+    return sdb_eval_exe_record_ex(raw, exe_off, db_end, strtab_off, strtab_end,
+                                  base, pe_attr, 0, NULL, out);
+}
+
+/*
+ * Contract: sdb_eval_rules_with_proof
+ *   requires:   raw != NULL, exe_off < db_end, strtab_off <= strtab_end,
+ *               base != NULL, out_plan != NULL, out_proof != NULL.
+ *   ensures:    evaluates a native SDB TAG_EXE record including
+ *               TAG_MATCH_LOGIC_NOT (0x1003) and TAG_INEXCLUDE (0x7003)
+ *               predicates, validates 0-float INT8 guard (< 64) on both
+ *               blob_anomaly_i8 and shim_risk_i8, and emits a Castagnoli
+ *               CRC32C-sealed KTP3 kira_shim_truss_proof_t receipt (reserved=0)
+ *               verifiable by kira_shim_truss_proof_verify(); fails closed
+ *               (zeroing *out_plan, *out_proof, returning -1) on any error.
+ *   terminates: bounded by sdb_eval_exe_record_ex() + CRC32C over blob/plan.
+ *   effects:    mutates *out_plan, *out_proof, and optional *out_eval;
+ *               stack-flat (< 2 KiB); zero float, zero heap, zero BSS.
+ */
+static int sdb_eval_rules_with_proof(const uint8_t *raw, size_t blob_len,
+                                     size_t exe_off, size_t db_end,
+                                     size_t strtab_off, size_t strtab_end,
+                                     const char *base,
+                                     const kira_shim_pe_attr_t *pe_attr,
+                                     uint32_t host_ram_mib,
+                                     uint32_t gfx_api_mask,
+                                     sdb_rule_eval_t *out_eval,
+                                     kira_shim_plan_t *out_plan,
+                                     kira_shim_truss_proof_t *out_proof) {
+    if (out_plan) {
+        memset(out_plan, 0, sizeof(*out_plan));
+    }
+    if (out_proof) {
+        memset(out_proof, 0, sizeof(*out_proof));
+    }
+    if (out_eval) {
+        memset(out_eval, 0, sizeof(*out_eval));
+    }
+    if (!raw || !base || !out_plan || !out_proof ||
+        !kira_huge_truss_range_valid(raw, blob_len) ||
+        exe_off >= db_end || db_end > blob_len || strtab_off > strtab_end ||
+        strtab_end > blob_len) {
+        return -1;
+    }
+
+    int8_t blob_anom = sdb_native_anomaly_score_i8(raw, blob_len);
+    if (blob_anom < 0 || blob_anom >= 64) {
+        return -1;
+    }
+    size_t base_len = bounded_strnlen(base, KIRA_SHIMDB_MAX_BASENAME_LEN);
+    if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN) {
+        return -1;
+    }
+    uint64_t exe_key64 = hash64_lower_span(base, base_len);
+    if (exe_key64 == 0ULL) {
+        return -1;
+    }
+
+    sdb_rule_eval_t eval;
+    int ev = sdb_eval_exe_record_ex(raw, exe_off, db_end, strtab_off,
+                                    strtab_end, base, pe_attr, blob_anom,
+                                    &eval, out_plan);
+    if (ev < 0) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return -1;
+    }
+    if (finalize_shim_plan(host_ram_mib, gfx_api_mask, out_plan) != 0) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return -1;
+    }
+
+    int8_t shim_risk = kira_shimdb_risk_score_i8(out_plan, pe_attr, NULL,
+                                                 host_ram_mib);
+    if (shim_risk < 0 || shim_risk >= 64) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return -1;
+    }
+    if (eval.risk_i8 > shim_risk) {
+        shim_risk = eval.risk_i8;
+    }
+    if (shim_risk >= 64) {
+        memset(out_plan, 0, sizeof(*out_plan));
+        return -1;
+    }
+
+    uint32_t flags = KIRA_SHIM_TRUSS_FLAG_BLOB;
+    if (out_plan->matched) {
+        flags |= KIRA_SHIM_TRUSS_FLAG_MATCHED;
+    }
+    if (pe_attr && pe_attr->pin_mask != KIRA_SHIM_PIN_NONE) {
+        flags |= KIRA_SHIM_TRUSS_FLAG_PE_PINNED;
+    }
+
+    out_proof->magic = KIRA_SHIM_TRUSS_PROOF_MAGIC;
+    out_proof->flags = flags;
+    out_proof->exe_key64 = exe_key64;
+    out_proof->shim_plan_crc32c = crc32c_bytes(out_plan, sizeof(*out_plan));
+    out_proof->blob_crc32c = crc32c_bytes(raw, blob_len);
+    out_proof->shim_risk_i8 = shim_risk;
+    out_proof->blob_anomaly_i8 = blob_anom;
+    out_proof->reserved[0] = 0u;
+    out_proof->reserved[1] = 0u;
+    out_proof->receipt_crc32c = crc32c_bytes(
+        out_proof, offsetof(kira_shim_truss_proof_t, receipt_crc32c));
+    if (out_eval) {
+        *out_eval = eval;
     }
     return 0;
 }
@@ -2079,8 +2411,12 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
         bool in_exe = false;
         bool exe_name_matched = false;
         uint32_t exe_quirks = 0u;
-        kira_shim_pe_attr_t exe_pe;
-        memset(&exe_pe, 0, sizeof(exe_pe));
+        sdb_match_file_state_t mf;
+        sdb_inexclude_state_t ix;
+        sdb_rule_eval_t rule_eval;
+        memset(&mf, 0, sizeof(mf));
+        memset(&ix, 0, sizeof(ix));
+        memset(&rule_eval, 0, sizeof(rule_eval));
 
         for (size_t step = 0u; step < max_steps; step++) {
             while (pos == cur_end) {
@@ -2089,22 +2425,29 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                 }
                 sdb_tag_frame_t frame = stack[--depth];
                 cur_end = frame.end_off;
-                if (frame.tag == KIRA_SDB_TAG_EXE) {
-                    if (exe_name_matched) {
-                        bool pin_ok = true;
-                        if (pe_attr != NULL || exe_pe.pin_mask != 0u) {
-                            pin_ok = kira_shimdb_match_pe_attr(&exe_pe, pe_attr);
-                        }
-                        if (pin_ok) {
-                            out->matched = true;
-                            out->quirk_flags = exe_quirks;
-                            break;
-                        }
+                if (frame.tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active) {
+                    sdb_eval_match_file_predicate(&mf, pe_attr, &rule_eval);
+                    memset(&mf, 0, sizeof(mf));
+                } else if (frame.tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                    sdb_apply_inexclude_clause(&ix, &rule_eval);
+                    memset(&ix, 0, sizeof(ix));
+                } else if (frame.tag == KIRA_SDB_TAG_EXE) {
+                    bool rule_allowed = sdb_finalize_rule_eval(&rule_eval, 0);
+                    if (rule_eval.risk_i8 >= 64) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
+                    if (exe_name_matched && rule_allowed) {
+                        out->matched = true;
+                        out->quirk_flags = exe_quirks;
+                        break;
                     }
                     in_exe = false;
                     exe_name_matched = false;
                     exe_quirks = 0u;
-                    memset(&exe_pe, 0, sizeof(exe_pe));
+                    memset(&mf, 0, sizeof(mf));
+                    memset(&ix, 0, sizeof(ix));
+                    memset(&rule_eval, 0, sizeof(rule_eval));
                 }
             }
             if (out->matched || (pos == cur_end && depth == 0u)) {
@@ -2126,6 +2469,21 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                     memset(out, 0, sizeof(*out));
                     return -1;
                 }
+                if (in_exe && tag == KIRA_SDB_TAG_MATCHING_FILE) {
+                    if (mf.active) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
+                    memset(&mf, 0, sizeof(mf));
+                    mf.active = true;
+                } else if (in_exe && tag == KIRA_SDB_TAG_INEXCLUDE) {
+                    if (ix.active) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
+                    memset(&ix, 0, sizeof(ix));
+                    ix.active = true;
+                }
                 stack[depth].end_off = cur_end;
                 stack[depth].tag = tag;
                 depth++;
@@ -2133,7 +2491,9 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                     in_exe = true;
                     exe_name_matched = false;
                     exe_quirks = 0u;
-                    memset(&exe_pe, 0, sizeof(exe_pe));
+                    memset(&mf, 0, sizeof(mf));
+                    memset(&ix, 0, sizeof(ix));
+                    memset(&rule_eval, 0, sizeof(rule_eval));
                 }
                 cur_end = next_off;
                 pos = payload_off;
@@ -2142,7 +2502,34 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
 
             uint16_t parent_tag = (depth > 0u) ? stack[depth - 1u].tag
                                                : KIRA_SDB_TAG_DATABASE;
-            if (in_exe && tag == KIRA_SDB_TAG_NAME) {
+            if (in_exe && tag == KIRA_SDB_TAG_MATCH_LOGIC_NOT) {
+                if (parent_tag != KIRA_SDB_TAG_MATCHING_FILE || !mf.active) {
+                    memset(out, 0, sizeof(*out));
+                    return -1;
+                }
+                mf.has_logic_not = !mf.has_logic_not;
+            } else if (in_exe && tag == KIRA_SDB_TAG_INCLUDE) {
+                if (parent_tag != KIRA_SDB_TAG_INEXCLUDE || !ix.active) {
+                    memset(out, 0, sizeof(*out));
+                    return -1;
+                }
+                ix.has_include = true;
+            } else if (in_exe && tag == KIRA_SDB_TAG_MODULE) {
+                if (parent_tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                    char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
+                    uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
+                    if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
+                                            str_buf, sizeof(str_buf)) ||
+                        !validate_basename_str(str_buf, sizeof(str_buf), NULL)) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
+                    ix.module_seen = true;
+                    if (ascii_streq_ci_bounded(base, str_buf, sizeof(str_buf))) {
+                        ix.module_matched = true;
+                    }
+                }
+            } else if (in_exe && tag == KIRA_SDB_TAG_NAME) {
                 if (parent_tag == KIRA_SDB_TAG_SHIM_REF ||
                     parent_tag == KIRA_SDB_TAG_LAYER ||
                     parent_tag == KIRA_SDB_TAG_EXE) {
@@ -2166,13 +2553,13 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                     }
                 }
             } else if (in_exe && parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
-                       tag == KIRA_SDB_TAG_SIZE) {
-                exe_pe.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
-                exe_pe.pin_mask |= KIRA_SHIM_PIN_SIZE;
+                       mf.active && tag == KIRA_SDB_TAG_SIZE) {
+                mf.pe_attr.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
+                mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_SIZE;
             } else if (in_exe && parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
-                       tag == KIRA_SDB_TAG_CHECKSUM) {
-                exe_pe.checksum = sdb_read_u32_le(raw + payload_off);
-                exe_pe.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
+                       mf.active && tag == KIRA_SDB_TAG_CHECKSUM) {
+                mf.pe_attr.checksum = sdb_read_u32_le(raw + payload_off);
+                mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
             }
 
             pos = next_off;
@@ -3366,6 +3753,161 @@ int kira_shimdb_layer3_selftest(void) {
     if (kira_shim_truss_proof_verify(NULL, &plan) == 0 ||
         kira_shim_truss_proof_verify(&proof, NULL) == 0) {
         return -152;
+    }
+
+    /* Negated-predicate (TAG_MATCH_LOGIC_NOT 0x1003) and include/exclude
+     * (TAG_INEXCLUDE 0x7003) evaluator + KTP3 proof verification. */
+    if (KIRA_SDB_TAG_MATCH_LOGIC_NOT != 0x1003u ||
+        KIRA_SDB_TAG_INEXCLUDE != 0x7003u ||
+        KIRA_SDB_TAG_INCLUDE != 0x1002u ||
+        KIRA_SDB_TAG_MODULE != 0x6003u) {
+        return -153;
+    }
+
+    /* Build compact native SDB with TAG_MATCH_LOGIC_NOT inside TAG_MATCHING_FILE:
+     * header(12) + TAG_DATABASE(6 + 38) + TAG_STRINGTABLE(6 + 44) = 106 B. */
+    uint8_t rule_sdb[106];
+    memset(rule_sdb, 0, sizeof(rule_sdb));
+    rule_sdb[0] = 2u; rule_sdb[4] = 1u;
+    rule_sdb[8] = 's'; rule_sdb[9] = 'd'; rule_sdb[10] = 'b'; rule_sdb[11] = 'f';
+    /* @12: TAG_DATABASE (0x7001), len = 38 -> @18..@56 */
+    rule_sdb[12] = 0x01u; rule_sdb[13] = 0x70u; rule_sdb[14] = 38u;
+    /* @18: TAG_EXE (0x7007), len = 32 -> @24..@56 */
+    rule_sdb[18] = 0x07u; rule_sdb[19] = 0x70u; rule_sdb[20] = 32u;
+    /* @24: TAG_NAME (0x6001), ref_off = 0 ("app.exe") */
+    rule_sdb[24] = 0x01u; rule_sdb[25] = 0x60u;
+    /* @30: TAG_MATCHING_FILE (0x7008), len = 8 -> @36..@44 */
+    rule_sdb[30] = 0x08u; rule_sdb[31] = 0x70u; rule_sdb[32] = 8u;
+    /* @36: TAG_SIZE (0x4001) = 4096 */
+    rule_sdb[36] = 0x01u; rule_sdb[37] = 0x40u; rule_sdb[39] = 0x10u;
+    /* @42: TAG_MATCH_LOGIC_NOT (0x1003) */
+    rule_sdb[42] = 0x03u; rule_sdb[43] = 0x10u;
+    /* @44: TAG_SHIM_REF (0x7009), len = 6 -> @50..@56 */
+    rule_sdb[44] = 0x09u; rule_sdb[45] = 0x70u; rule_sdb[46] = 6u;
+    /* @50: TAG_NAME (0x6001), ref_off = 22 ("NoEsync") */
+    rule_sdb[50] = 0x01u; rule_sdb[51] = 0x60u; rule_sdb[52] = 22u;
+    /* @56: TAG_STRINGTABLE (0x7801), len = 44 -> @62..@106 */
+    rule_sdb[56] = 0x01u; rule_sdb[57] = 0x78u; rule_sdb[58] = 44u;
+    rule_sdb[62] = 0x01u; rule_sdb[63] = 0x88u; rule_sdb[64] = 16u;
+    for (size_t i = 0u; i < 8u; i++) {
+        rule_sdb[68u + i * 2u] = (uint8_t)s_exe[i];
+    }
+    rule_sdb[84] = 0x01u; rule_sdb[85] = 0x88u; rule_sdb[86] = 16u;
+    for (size_t i = 0u; i < 8u; i++) {
+        rule_sdb[90u + i * 2u] = (uint8_t)s_layer[i];
+    }
+
+    kira_shim_pe_attr_t rule_pe;
+    memset(&rule_pe, 0, sizeof(rule_pe));
+    rule_pe.file_size = 4096u;
+    rule_pe.pin_mask = KIRA_SHIM_PIN_SIZE;
+
+    sdb_rule_eval_t rev;
+    /* Matching size 4096 with TAG_MATCH_LOGIC_NOT must be DENIED. */
+    if (sdb_eval_rules_with_proof(rule_sdb, sizeof(rule_sdb), 18u, 56u,
+                                  62u, 106u, "app.exe", &rule_pe, 8192u, 1u,
+                                  &rev, &plan, &proof) != 0 ||
+        plan.matched ||
+        (rev.rule_mask & (SDB_RULE_MASK_LOGIC_NOT_SEEN |
+                          SDB_RULE_MASK_LOGIC_NOT_FLIP |
+                          SDB_RULE_MASK_DENIED)) !=
+            (SDB_RULE_MASK_LOGIC_NOT_SEEN | SDB_RULE_MASK_LOGIC_NOT_FLIP |
+             SDB_RULE_MASK_DENIED) ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -154;
+    }
+    /* Same check through kira_shimdb_lookup_blob linear path. */
+    if (kira_shimdb_lookup_blob(rule_sdb, sizeof(rule_sdb), "app.exe",
+                                &rule_pe, 8192u, 1u, &plan) != 0 ||
+        plan.matched) {
+        return -155;
+    }
+
+    /* Non-matching size 8192 with TAG_MATCH_LOGIC_NOT must be ALLOWED. */
+    rule_pe.file_size = 8192u;
+    if (sdb_eval_rules_with_proof(rule_sdb, sizeof(rule_sdb), 18u, 56u,
+                                  62u, 106u, "app.exe", &rule_pe, 8192u, 1u,
+                                  &rev, &plan, &proof) != 0 ||
+        !plan.matched || !(plan.quirk_flags & KIRA_SHIM_NO_ESYNC) ||
+        (rev.rule_mask & (SDB_RULE_MASK_LOGIC_NOT_SEEN |
+                          SDB_RULE_MASK_LOGIC_NOT_FLIP |
+                          SDB_RULE_MASK_ALLOWED)) !=
+            (SDB_RULE_MASK_LOGIC_NOT_SEEN | SDB_RULE_MASK_LOGIC_NOT_FLIP |
+             SDB_RULE_MASK_ALLOWED) ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -156;
+    }
+
+    /* TAG_INEXCLUDE (0x7003) exclude and include checks. */
+    uint8_t ix_sdb[108];
+    memset(ix_sdb, 0, sizeof(ix_sdb));
+    ix_sdb[0] = 2u; ix_sdb[4] = 1u;
+    ix_sdb[8] = 's'; ix_sdb[9] = 'd'; ix_sdb[10] = 'b'; ix_sdb[11] = 'f';
+    /* @12: TAG_DATABASE (0x7001), len = 40 -> @18..@58 */
+    ix_sdb[12] = 0x01u; ix_sdb[13] = 0x70u; ix_sdb[14] = 40u;
+    /* @18: TAG_EXE (0x7007), len = 34 -> @24..@58 */
+    ix_sdb[18] = 0x07u; ix_sdb[19] = 0x70u; ix_sdb[20] = 34u;
+    /* @24: TAG_NAME (0x6001), ref_off = 0 ("app.exe") */
+    ix_sdb[24] = 0x01u; ix_sdb[25] = 0x60u;
+    /* @30: TAG_INEXCLUDE (0x7003), len = 10 -> @36..@46 (TAG_NULL + TAG_MODULE) */
+    ix_sdb[30] = 0x03u; ix_sdb[31] = 0x70u; ix_sdb[32] = 10u;
+    /* @36: TAG_NULL (0x1001) placeholder (swap to TAG_INCLUDE 0x1002 below) */
+    ix_sdb[36] = 0x01u; ix_sdb[37] = 0x10u;
+    /* @38: TAG_MODULE (0x6003), ref_off = 0 ("app.exe") */
+    ix_sdb[38] = 0x03u; ix_sdb[39] = 0x60u;
+    /* @44: Wait 36+2=38, 38+6=44 -> len=8, so add TAG_NULL at 44 to keep @46..@58! */
+    ix_sdb[44] = 0x01u; ix_sdb[45] = 0x10u;
+    /* @46: TAG_SHIM_REF (0x7009), len = 6 -> @52..@58 */
+    ix_sdb[46] = 0x09u; ix_sdb[47] = 0x70u; ix_sdb[48] = 6u;
+    /* @52: TAG_NAME (0x6001), ref_off = 22 ("NoEsync") */
+    ix_sdb[52] = 0x01u; ix_sdb[53] = 0x60u; ix_sdb[54] = 22u;
+    /* @58: TAG_STRINGTABLE (0x7801), len = 44 -> @64..@108 */
+    ix_sdb[58] = 0x01u; ix_sdb[59] = 0x78u; ix_sdb[60] = 44u;
+    ix_sdb[64] = 0x01u; ix_sdb[65] = 0x88u; ix_sdb[66] = 16u;
+    for (size_t i = 0u; i < 8u; i++) {
+        ix_sdb[70u + i * 2u] = (uint8_t)s_exe[i];
+    }
+    ix_sdb[86] = 0x01u; ix_sdb[87] = 0x88u; ix_sdb[88] = 16u;
+    for (size_t i = 0u; i < 8u; i++) {
+        ix_sdb[92u + i * 2u] = (uint8_t)s_layer[i];
+    }
+
+    /* Exclude mode (no TAG_INCLUDE) matching "app.exe" must be DENIED. */
+    if (sdb_eval_rules_with_proof(ix_sdb, sizeof(ix_sdb), 18u, 58u,
+                                  64u, 108u, "app.exe", NULL, 8192u, 1u,
+                                  &rev, &plan, &proof) != 0 ||
+        plan.matched ||
+        (rev.rule_mask & (SDB_RULE_MASK_INEXCLUDE_SEEN |
+                          SDB_RULE_MASK_EXCLUDE_MATCHED |
+                          SDB_RULE_MASK_DENIED)) !=
+            (SDB_RULE_MASK_INEXCLUDE_SEEN | SDB_RULE_MASK_EXCLUDE_MATCHED |
+             SDB_RULE_MASK_DENIED) ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -157;
+    }
+
+    /* Include mode (TAG_INCLUDE 0x1002) matching "app.exe" must be ALLOWED. */
+    ix_sdb[36] = 0x02u; ix_sdb[37] = 0x10u;
+    if (sdb_eval_rules_with_proof(ix_sdb, sizeof(ix_sdb), 18u, 58u,
+                                  64u, 108u, "app.exe", NULL, 8192u, 1u,
+                                  &rev, &plan, &proof) != 0 ||
+        !plan.matched || !(plan.quirk_flags & KIRA_SHIM_NO_ESYNC) ||
+        (rev.rule_mask & (SDB_RULE_MASK_INEXCLUDE_SEEN |
+                          SDB_RULE_MASK_INCLUDE_MATCHED |
+                          SDB_RULE_MASK_ALLOWED)) !=
+            (SDB_RULE_MASK_INEXCLUDE_SEEN | SDB_RULE_MASK_INCLUDE_MATCHED |
+             SDB_RULE_MASK_ALLOWED) ||
+        kira_shim_truss_proof_verify(&proof, &plan) != 0) {
+        return -158;
+    }
+
+    /* Misplaced TAG_MATCH_LOGIC_NOT outside TAG_MATCHING_FILE must fail closed. */
+    ix_sdb[36] = 0x03u; ix_sdb[37] = 0x10u;
+    if (sdb_eval_rules_with_proof(ix_sdb, sizeof(ix_sdb), 18u, 58u,
+                                  64u, 108u, "app.exe", NULL, 8192u, 1u,
+                                  &rev, &plan, &proof) == 0 ||
+        plan.matched || proof.magic != 0u) {
+        return -159;
     }
 
     return 0;

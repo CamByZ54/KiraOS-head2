@@ -3849,6 +3849,548 @@ static kira_vksync_status_t vksync_wait_all_validate_contract(
 }
 
 /* =========================================================================
+ * Per-Queue Atomic Stage/Access Masks, 2 MiB HugePage Growable Barrier Arena,
+ * 0-Float INT8 Barrier Cost Guard & SHA-256 Contract Digest Ring
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_BARRIER_REC_ALIGN    64u
+#define KIRA_VKSYNC_DIGEST_RING_CAP      64u
+#define KIRA_VKSYNC_DIGEST_RING_MASK     (KIRA_VKSYNC_DIGEST_RING_CAP - 1u)
+#define KIRA_VKSYNC_ARENA_MAX_SLAB_COUNT 4096u
+
+typedef struct {
+    uint64_t stage_mask[KIRA_VKSYNC_QUEUE_COUNT];
+    uint64_t access_mask[KIRA_VKSYNC_QUEUE_COUNT];
+    uint64_t transition_count[KIRA_VKSYNC_QUEUE_COUNT];
+} vksync_queue_masks_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t src_stage_mask;
+    uint64_t dst_stage_mask;
+    uint64_t src_access_mask;
+    uint64_t dst_access_mask;
+    uint32_t res_id;
+    uint32_t src_queue;
+    uint32_t dst_queue;
+    uint32_t flags;
+    int8_t   cost_i8;
+    uint8_t  reserved[7];
+} vksync_barrier_rec_t;
+
+_Static_assert(sizeof(vksync_barrier_rec_t) == 64u,
+               "vksync_barrier_rec_t must be exactly 64 bytes");
+
+typedef struct vksync_barrier_slab {
+    kira_huge_buf_t             buf;
+    size_t                      data_offset;
+    size_t                      capacity_recs;
+    size_t                      used_recs;
+    struct vksync_barrier_slab *next;
+} vksync_barrier_slab_t;
+
+typedef struct {
+    vksync_barrier_slab_t *head;
+    vksync_barrier_slab_t *tail;
+    uint64_t               total_recs;
+    size_t                 total_mapped_bytes;
+    size_t                 slab_count;
+    size_t                 next_slab_bytes;
+    vksync_queue_masks_t   queue_masks;
+} vksync_barrier_arena_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t stage_mask;
+    uint64_t access_mask;
+    uint32_t queue_id;
+    uint32_t barrier_count;
+    int8_t   cost_i8;
+    uint8_t  valid;
+    uint8_t  reserved[6];
+    uint8_t  prev_digest[KIRA_VKSYNC_SHA256_SIZE];
+    uint8_t  digest[KIRA_VKSYNC_SHA256_SIZE];
+} vksync_digest_entry_t;
+
+typedef struct {
+    vksync_digest_entry_t entries[KIRA_VKSYNC_DIGEST_RING_CAP];
+    uint64_t              next_seq;
+    uint32_t              write_idx;
+    uint32_t              valid_count;
+    uint8_t               last_digest[KIRA_VKSYNC_SHA256_SIZE];
+} vksync_digest_ring_t;
+
+_Static_assert(sizeof(vksync_digest_ring_t) < 16384u,
+               "vksync_digest_ring_t must stay < 16 KiB for safe stack frames");
+
+/*
+ * Contract: vksync_queue_masks_reset
+ *   requires:   qm != NULL (no-op if NULL).
+ *   ensures:    atomically clears per-queue stage, access, and transition counters.
+ *   terminates: always (O(KIRA_VKSYNC_QUEUE_COUNT)).
+ *   effects:    mutates *qm via release stores.
+ */
+static void vksync_queue_masks_reset(vksync_queue_masks_t *qm) {
+    if (qm == NULL) {
+        return;
+    }
+    for (uint32_t q = 0u; q < KIRA_VKSYNC_QUEUE_COUNT; ++q) {
+        __atomic_store_n(&qm->stage_mask[q], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&qm->access_mask[q], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&qm->transition_count[q], 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
+/*
+ * Contract: vksync_queue_masks_record
+ *   requires:   qm != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT, stage_mask valid for queue.
+ *   ensures:    lock-free atomic OR of stage_mask and access_mask into queue's mask
+ *               slot and atomic increment of transition_count; returns false fail-closed
+ *               on NULL, invalid queue, or invalid stage mask.
+ *   terminates: always (O(1) lock-free atomics).
+ *   effects:    atomically updates qm->stage_mask[queue], access_mask[queue], transition_count[queue].
+ */
+static bool vksync_queue_masks_record(vksync_queue_masks_t *qm,
+                                      kira_vksync_queue_t queue,
+                                      kira_vksync_stage2_t stage_mask,
+                                      kira_vksync_access2_t access_mask) {
+    if (qm == NULL || (uint32_t)queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+        return false;
+    }
+    if (!kira_vksync_stage_valid_for_queue(queue, stage_mask)) {
+        return false;
+    }
+    const uint32_t qi = (uint32_t)queue;
+    (void)__atomic_fetch_or(&qm->stage_mask[qi], (uint64_t)stage_mask, __ATOMIC_ACQ_REL);
+    (void)__atomic_fetch_or(&qm->access_mask[qi], (uint64_t)access_mask, __ATOMIC_ACQ_REL);
+    (void)__atomic_fetch_add(&qm->transition_count[qi], 1ULL, __ATOMIC_ACQ_REL);
+    return true;
+}
+
+/*
+ * Contract: vksync_queue_masks_snapshot
+ *   requires:   qm != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT.
+ *   ensures:    reads per-queue stage_mask, access_mask, and transition_count via
+ *               acquire loads into non-NULL output pointers; returns false fail-closed
+ *               on NULL qm or out-of-range queue.
+ *   terminates: always (O(1) lock-free atomics).
+ *   effects:    writes non-NULL output pointers.
+ */
+static bool vksync_queue_masks_snapshot(const vksync_queue_masks_t *qm,
+                                        kira_vksync_queue_t queue,
+                                        uint64_t *out_stage,
+                                        uint64_t *out_access,
+                                        uint64_t *out_count) {
+    if (qm == NULL || (uint32_t)queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+        return false;
+    }
+    const uint32_t qi = (uint32_t)queue;
+    if (out_stage != NULL) {
+        *out_stage = __atomic_load_n(&qm->stage_mask[qi], __ATOMIC_ACQUIRE);
+    }
+    if (out_access != NULL) {
+        *out_access = __atomic_load_n(&qm->access_mask[qi], __ATOMIC_ACQUIRE);
+    }
+    if (out_count != NULL) {
+        *out_count = __atomic_load_n(&qm->transition_count[qi], __ATOMIC_ACQUIRE);
+    }
+    return true;
+}
+
+/*
+ * Contract: vksync_barrier_cost_i8
+ *   requires:   none (fail-closed 127 on NULL barrier, invalid queue, or invalid stage/access).
+ *   ensures:    returns deterministic 0-float INT8 barrier transition cost in [0, 126]
+ *               reflecting cross-queue ownership transfer, ALL_COMMANDS stalls, broad
+ *               memory access, layout transition, non-split full barriers, and hazard
+ *               class; returns 127 exclusively on validation failure.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t vksync_barrier_cost_i8(const kira_vksync_barrier2_t *b,
+                                     kira_vksync_queue_t src_q,
+                                     kira_vksync_queue_t dst_q) {
+    if (b == NULL) {
+        return 127;
+    }
+    if ((uint32_t)src_q >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+        (uint32_t)dst_q >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
+        return 127;
+    }
+    if (!kira_vksync_stage_valid_for_queue(src_q, b->src_stage_mask) ||
+        !kira_vksync_stage_valid_for_queue(dst_q, b->dst_stage_mask)) {
+        return 127;
+    }
+    if (!vksync_access_valid_for_usage(KIRA_VKSYNC_USAGE_READ_WRITE, b->src_access_mask) ||
+        !vksync_access_valid_for_usage(KIRA_VKSYNC_USAGE_READ_WRITE, b->dst_access_mask)) {
+        return 127;
+    }
+
+    uint32_t cost = 8u;
+    if (src_q != dst_q) {
+        cost += 36u;
+    }
+    if (((b->src_stage_mask | b->dst_stage_mask) & KIRA_VKSYNC_STAGE2_ALL_COMMANDS) != 0ULL) {
+        cost += 28u;
+    }
+    const kira_vksync_access2_t broad_mem =
+        KIRA_VKSYNC_ACCESS2_MEMORY_READ | KIRA_VKSYNC_ACCESS2_MEMORY_WRITE;
+    if (((b->src_access_mask | b->dst_access_mask) & broad_mem) != 0ULL) {
+        cost += 18u;
+    }
+    if (b->old_layout != b->new_layout) {
+        cost += 16u;
+    }
+    if (!b->is_split_barrier) {
+        cost += 10u;
+    }
+    if (b->hazard == KIRA_VKSYNC_HAZARD_RAW || b->hazard == KIRA_VKSYNC_HAZARD_WAW) {
+        cost += 10u;
+    } else if (b->hazard == KIRA_VKSYNC_HAZARD_LAYOUT) {
+        cost += 6u;
+    } else if (b->hazard == KIRA_VKSYNC_HAZARD_WAR) {
+        cost += 4u;
+    }
+    return (cost > 126u) ? (int8_t)126 : (int8_t)cost;
+}
+
+/*
+ * Contract: vksync_barrier_arena_grow
+ *   requires:   arena != NULL && min_bytes >= KIRA_HUGEPAGE_SIZE.
+ *   ensures:    allocates and chains a new 2 MiB HugePage-aligned slab (>= min_bytes,
+ *               no 4 MiB cap) holding 64-byte aligned vksync_barrier_rec_t entries.
+ *   terminates: always (O(1) mmap/alloc).
+ *   effects:    allocates HugePage slab and updates arena->head/tail/slab_count/total_mapped_bytes.
+ */
+static kira_vksync_status_t vksync_barrier_arena_grow(vksync_barrier_arena_t *arena,
+                                                      size_t min_bytes) {
+    if (arena == NULL || arena->slab_count >= KIRA_VKSYNC_ARENA_MAX_SLAB_COUNT) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    size_t req = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    size_t slab_bytes = kira_huge_align_up(req, KIRA_HUGEPAGE_SIZE);
+    if (slab_bytes == 0u ||
+        slab_bytes > SIZE_MAX - arena->total_mapped_bytes) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    kira_huge_buf_t buf = { 0 };
+    if (!kira_huge_alloc_tier(slab_bytes, KIRA_HUGE_TIER_2M, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, slab_bytes)) {
+        kira_huge_free(&buf);
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    const size_t hdr_sz = kira_huge_align_up(sizeof(vksync_barrier_slab_t),
+                                             KIRA_VKSYNC_BARRIER_REC_ALIGN);
+    const size_t eff_bytes = (buf.mapped_len > 0u) ? buf.mapped_len : slab_bytes;
+    if (hdr_sz == 0u || eff_bytes <= hdr_sz ||
+        (eff_bytes - hdr_sz) < sizeof(vksync_barrier_rec_t)) {
+        kira_huge_free(&buf);
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    vksync_barrier_slab_t *slab = (vksync_barrier_slab_t *)buf.ptr;
+    slab->buf = buf;
+    slab->data_offset = hdr_sz;
+    slab->capacity_recs = (eff_bytes - hdr_sz) / sizeof(vksync_barrier_rec_t);
+    slab->used_recs = 0u;
+    slab->next = NULL;
+
+    if (arena->tail != NULL) {
+        arena->tail->next = slab;
+        arena->tail = slab;
+    } else {
+        arena->head = slab;
+        arena->tail = slab;
+    }
+    arena->slab_count++;
+    arena->total_mapped_bytes += eff_bytes;
+    if (slab_bytes <= SIZE_MAX / 2u) {
+        arena->next_slab_bytes = slab_bytes * 2u;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_barrier_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    zero-initializes arena and preallocates initial 2 MiB HugePage slab.
+ *   terminates: always (O(1)).
+ *   effects:    allocates initial 2 MiB slab and initializes *arena.
+ */
+static kira_vksync_status_t vksync_barrier_arena_init(vksync_barrier_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(arena, 0, sizeof(*arena));
+    vksync_queue_masks_reset(&arena->queue_masks);
+    arena->next_slab_bytes = KIRA_HUGEPAGE_SIZE;
+    return vksync_barrier_arena_grow(arena, KIRA_HUGEPAGE_SIZE);
+}
+
+/*
+ * Contract: vksync_barrier_arena_destroy
+ *   requires:   arena != NULL (no-op if NULL).
+ *   ensures:    frees all chained HugePage slabs and zeroes *arena.
+ *   terminates: always (O(slab_count)).
+ *   effects:    frees slab mappings and zeroes *arena.
+ */
+static void vksync_barrier_arena_destroy(vksync_barrier_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    vksync_barrier_slab_t *cur = arena->head;
+    size_t guard = 0u;
+    while (cur != NULL && guard < KIRA_VKSYNC_ARENA_MAX_SLAB_COUNT) {
+        vksync_barrier_slab_t *next = cur->next;
+        kira_huge_buf_t buf = cur->buf;
+        kira_huge_free(&buf);
+        cur = next;
+        guard++;
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: vksync_barrier_arena_append
+ *   requires:   arena != NULL && b != NULL; src_q, dst_q valid queues.
+ *   ensures:    validates barrier via 0-float INT8 cost guard (rejects cost == 127),
+ *               grows chained 2 MiB HugePage slab arena if tail is full (no 4 MiB cap),
+ *               writes 64-byte aligned barrier record, and updates per-queue atomic masks.
+ *   terminates: always (amortized O(1)).
+ *   effects:    may allocate new HugePage slab; mutates arena records, counters, queue_masks,
+ *               and *out_cost_i8 when non-NULL.
+ */
+static kira_vksync_status_t vksync_barrier_arena_append(
+    vksync_barrier_arena_t *arena,
+    const kira_vksync_barrier2_t *b,
+    kira_vksync_queue_t src_q,
+    kira_vksync_queue_t dst_q,
+    int8_t *out_cost_i8) {
+    if (out_cost_i8 != NULL) {
+        *out_cost_i8 = 127;
+    }
+    if (arena == NULL || b == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    const int8_t cost = vksync_barrier_cost_i8(b, src_q, dst_q);
+    if (cost == 127) {
+        return KIRA_VKSYNC_ERR_INVALID_STAGE;
+    }
+    if (arena->tail == NULL || arena->tail->used_recs >= arena->tail->capacity_recs) {
+        const size_t grow_sz = (arena->next_slab_bytes >= KIRA_HUGEPAGE_SIZE)
+                                   ? arena->next_slab_bytes
+                                   : KIRA_HUGEPAGE_SIZE;
+        kira_vksync_status_t gst = vksync_barrier_arena_grow(arena, grow_sz);
+        if (gst != KIRA_VKSYNC_OK) {
+            return gst;
+        }
+    }
+
+    vksync_barrier_slab_t *slab = arena->tail;
+    uint8_t *base = (uint8_t *)slab->buf.ptr + slab->data_offset;
+    vksync_barrier_rec_t *recs = (vksync_barrier_rec_t *)base;
+    vksync_barrier_rec_t *rec = &recs[slab->used_recs];
+
+    rec->seq = arena->total_recs + 1ULL;
+    rec->src_stage_mask = (uint64_t)b->src_stage_mask;
+    rec->dst_stage_mask = (uint64_t)b->dst_stage_mask;
+    rec->src_access_mask = (uint64_t)b->src_access_mask;
+    rec->dst_access_mask = (uint64_t)b->dst_access_mask;
+    rec->res_id = b->resource_id;
+    rec->src_queue = (uint32_t)src_q;
+    rec->dst_queue = (uint32_t)dst_q;
+    rec->flags = ((uint32_t)b->hazard & 0xFFu) |
+                 ((b->old_layout != b->new_layout) ? (1u << 8) : 0u) |
+                 (b->is_split_barrier ? (1u << 9) : 0u);
+    rec->cost_i8 = cost;
+    memset(rec->reserved, 0, sizeof(rec->reserved));
+
+    slab->used_recs++;
+    arena->total_recs++;
+    (void)vksync_queue_masks_record(&arena->queue_masks, src_q,
+                                    b->src_stage_mask, b->src_access_mask);
+    (void)vksync_queue_masks_record(&arena->queue_masks, dst_q,
+                                    b->dst_stage_mask, b->dst_access_mask);
+
+    if (out_cost_i8 != NULL) {
+        *out_cost_i8 = cost;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_barrier_arena_get
+ *   requires:   arena != NULL && out_rec != NULL.
+ *   ensures:    copies the index-th 64-byte barrier record (0-based) into *out_rec,
+ *               or returns NOT_FOUND if index >= arena->total_recs.
+ *   terminates: always (O(slab_count)).
+ *   effects:    writes *out_rec on OK.
+ */
+static kira_vksync_status_t vksync_barrier_arena_get(const vksync_barrier_arena_t *arena,
+                                                     uint64_t index,
+                                                     vksync_barrier_rec_t *out_rec) {
+    if (arena == NULL || out_rec == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (index >= arena->total_recs) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    uint64_t rem = index;
+    const vksync_barrier_slab_t *cur = arena->head;
+    size_t guard = 0u;
+    while (cur != NULL && guard < KIRA_VKSYNC_ARENA_MAX_SLAB_COUNT) {
+        if (rem < (uint64_t)cur->used_recs) {
+            const uint8_t *base = (const uint8_t *)cur->buf.ptr + cur->data_offset;
+            const vksync_barrier_rec_t *recs = (const vksync_barrier_rec_t *)base;
+            *out_rec = recs[rem];
+            return KIRA_VKSYNC_OK;
+        }
+        rem -= (uint64_t)cur->used_recs;
+        cur = cur->next;
+        guard++;
+    }
+    return KIRA_VKSYNC_ERR_NOT_FOUND;
+}
+
+/*
+ * Contract: vksync_digest_entry_hash
+ *   requires:   entry != NULL && out_digest != NULL (32 writable bytes).
+ *   ensures:    computes domain-separated FIPS 180-4 SHA-256 digest over entry's
+ *               prev_digest and little-endian metadata fields.
+ *   terminates: always (constant-time).
+ *   effects:    writes out_digest[0..31].
+ */
+static void vksync_digest_entry_hash(const vksync_digest_entry_t *entry,
+                                     uint8_t out_digest[KIRA_VKSYNC_SHA256_SIZE]) {
+    static const uint8_t domain_tag[20] = "KIRA-VKSYNC-PROOF-V1";
+    uint8_t wire[36];
+    vksync_write_le64(wire + 0u, entry->seq);
+    vksync_write_le64(wire + 8u, entry->stage_mask);
+    vksync_write_le64(wire + 16u, entry->access_mask);
+    vksync_write_le32(wire + 24u, entry->queue_id);
+    vksync_write_le32(wire + 28u, entry->barrier_count);
+    wire[32] = (uint8_t)entry->cost_i8;
+    wire[33] = entry->valid;
+    wire[34] = 0u;
+    wire[35] = 0u;
+
+    vksync_sha256_ctx_t ctx;
+    vksync_sha256_init(&ctx);
+    vksync_sha256_update(&ctx, domain_tag, sizeof(domain_tag));
+    vksync_sha256_update(&ctx, entry->prev_digest, KIRA_VKSYNC_SHA256_SIZE);
+    vksync_sha256_update(&ctx, wire, sizeof(wire));
+    vksync_sha256_final(&ctx, out_digest);
+}
+
+/*
+ * Contract: vksync_digest_ring_init
+ *   requires:   ring != NULL (no-op if NULL).
+ *   ensures:    zero-initializes contract digest ring state and sets next_seq = 1.
+ *   terminates: always (O(sizeof(*ring))).
+ *   effects:    zeroes *ring and sets next_seq = 1.
+ */
+static void vksync_digest_ring_init(vksync_digest_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    memset(ring, 0, sizeof(*ring));
+    ring->next_seq = 1ULL;
+}
+
+/*
+ * Contract: vksync_digest_ring_push
+ *   requires:   ring != NULL, cost_i8 in [0, 126].
+ *   ensures:    appends a hash-chained SHA-256 transition proof record to the
+ *               power-of-2 ring, wrapping cleanly and advancing next_seq.
+ *   terminates: always (O(1)).
+ *   effects:    mutates ring->entries[write_idx], last_digest, write_idx, valid_count, next_seq.
+ */
+static kira_vksync_status_t vksync_digest_ring_push(vksync_digest_ring_t *ring,
+                                                    uint32_t queue_id,
+                                                    uint32_t barrier_count,
+                                                    uint64_t stage_mask,
+                                                    uint64_t access_mask,
+                                                    int8_t cost_i8) {
+    if (ring == NULL || queue_id >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT ||
+        cost_i8 < 0 || cost_i8 >= 127) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    const uint32_t slot = ring->write_idx & KIRA_VKSYNC_DIGEST_RING_MASK;
+    vksync_digest_entry_t *e = &ring->entries[slot];
+    memset(e, 0, sizeof(*e));
+    e->seq = ring->next_seq++;
+    e->stage_mask = stage_mask;
+    e->access_mask = access_mask;
+    e->queue_id = queue_id;
+    e->barrier_count = barrier_count;
+    e->cost_i8 = cost_i8;
+    e->valid = 1u;
+    memcpy(e->prev_digest, ring->last_digest, KIRA_VKSYNC_SHA256_SIZE);
+    vksync_digest_entry_hash(e, e->digest);
+    memcpy(ring->last_digest, e->digest, KIRA_VKSYNC_SHA256_SIZE);
+
+    ring->write_idx = (slot + 1u) & KIRA_VKSYNC_DIGEST_RING_MASK;
+    if (ring->valid_count < KIRA_VKSYNC_DIGEST_RING_CAP) {
+        ring->valid_count++;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_digest_ring_verify
+ *   requires:   none (fail-closed false on NULL or corrupted metadata).
+ *   ensures:    replays all valid entries in chronological order and verifies
+ *               strictly monotonic seq, contiguous prev_digest chaining, and
+ *               constant-time SHA-256 equality against every stored digest and
+ *               ring->last_digest.
+ *   terminates: always (bounded by KIRA_VKSYNC_DIGEST_RING_CAP).
+ *   effects:    none (pure).
+ */
+static bool vksync_digest_ring_verify(const vksync_digest_ring_t *ring) {
+    if (ring == NULL || ring->valid_count > KIRA_VKSYNC_DIGEST_RING_CAP ||
+        ring->write_idx >= KIRA_VKSYNC_DIGEST_RING_CAP) {
+        return false;
+    }
+    if (ring->valid_count == 0u) {
+        return true;
+    }
+    const uint32_t start = (ring->write_idx + KIRA_VKSYNC_DIGEST_RING_CAP -
+                            ring->valid_count) & KIRA_VKSYNC_DIGEST_RING_MASK;
+    uint8_t computed[KIRA_VKSYNC_SHA256_SIZE];
+    uint64_t prev_seq = 0ULL;
+
+    for (uint32_t i = 0u; i < ring->valid_count; ++i) {
+        const uint32_t idx = (start + i) & KIRA_VKSYNC_DIGEST_RING_MASK;
+        const vksync_digest_entry_t *e = &ring->entries[idx];
+        if (e->valid != 1u || e->cost_i8 < 0 || e->cost_i8 >= 127) {
+            return false;
+        }
+        if (i > 0u) {
+            if (e->seq != prev_seq + 1ULL) {
+                return false;
+            }
+            const uint32_t prev_idx = (idx + KIRA_VKSYNC_DIGEST_RING_CAP - 1u) &
+                                      KIRA_VKSYNC_DIGEST_RING_MASK;
+            if (vksync_ct_memcmp(e->prev_digest, ring->entries[prev_idx].digest,
+                                 KIRA_VKSYNC_SHA256_SIZE) != 0) {
+                return false;
+            }
+        }
+        vksync_digest_entry_hash(e, computed);
+        if (vksync_ct_memcmp(computed, e->digest, KIRA_VKSYNC_SHA256_SIZE) != 0) {
+            return false;
+        }
+        prev_seq = e->seq;
+    }
+    const uint32_t last_idx = (ring->write_idx + KIRA_VKSYNC_DIGEST_RING_CAP - 1u) &
+                              KIRA_VKSYNC_DIGEST_RING_MASK;
+    return vksync_ct_memcmp(ring->entries[last_idx].digest,
+                            ring->last_digest, KIRA_VKSYNC_SHA256_SIZE) == 0;
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -4530,6 +5072,140 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             goto out;
         }
         kira_vksync_graph_arena_destroy(&arena7);
+    }
+
+    /* 8. 2 MiB HugePage growable barrier arena, per-queue atomic masks,
+     *    0-float INT8 barrier cost guard, and SHA-256 contract digest ring. */
+    {
+        vksync_barrier_arena_t bar_arena;
+        if (vksync_barrier_arena_init(&bar_arena) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        if (bar_arena.slab_count != 1u ||
+            bar_arena.total_mapped_bytes < KIRA_HUGEPAGE_SIZE) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        /* Grow explicitly with a 6 MiB slab (no 4 MiB cap). */
+        if (vksync_barrier_arena_grow(&bar_arena, 6u * 1024u * 1024u) != KIRA_VKSYNC_OK ||
+            bar_arena.slab_count != 2u ||
+            bar_arena.total_mapped_bytes < 8u * 1024u * 1024u) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        /* Cheap split same-queue barrier vs expensive cross-queue stall. */
+        kira_vksync_barrier2_t b_cheap;
+        memset(&b_cheap, 0, sizeof(b_cheap));
+        b_cheap.resource_id = 1u;
+        b_cheap.hazard = KIRA_VKSYNC_HAZARD_WAR;
+        b_cheap.src_stage_mask = KIRA_VKSYNC_STAGE2_VERTEX_SHADER;
+        b_cheap.dst_stage_mask = KIRA_VKSYNC_STAGE2_FRAGMENT_SHADER;
+        b_cheap.src_access_mask = KIRA_VKSYNC_ACCESS2_SHADER_READ;
+        b_cheap.dst_access_mask = KIRA_VKSYNC_ACCESS2_SHADER_WRITE;
+        b_cheap.is_split_barrier = true;
+
+        kira_vksync_barrier2_t b_heavy;
+        memset(&b_heavy, 0, sizeof(b_heavy));
+        b_heavy.resource_id = 2u;
+        b_heavy.hazard = KIRA_VKSYNC_HAZARD_RAW;
+        b_heavy.src_stage_mask = KIRA_VKSYNC_STAGE2_ALL_COMMANDS;
+        b_heavy.dst_stage_mask = KIRA_VKSYNC_STAGE2_COMPUTE_SHADER;
+        b_heavy.src_access_mask = KIRA_VKSYNC_ACCESS2_MEMORY_WRITE;
+        b_heavy.dst_access_mask = KIRA_VKSYNC_ACCESS2_SHADER_READ;
+        b_heavy.old_layout = KIRA_VKSYNC_LAYOUT_UNDEFINED;
+        b_heavy.new_layout = KIRA_VKSYNC_LAYOUT_GENERAL;
+        b_heavy.is_split_barrier = false;
+
+        kira_vksync_barrier2_t b_bad = b_cheap;
+        b_bad.src_stage_mask = KIRA_VKSYNC_STAGE2_NONE;
+
+        int8_t cost_cheap = 127;
+        int8_t cost_heavy = 127;
+        if (vksync_barrier_cost_i8(NULL, KIRA_VKSYNC_QUEUE_GRAPHICS, KIRA_VKSYNC_QUEUE_GRAPHICS) != 127 ||
+            vksync_barrier_cost_i8(&b_bad, KIRA_VKSYNC_QUEUE_GRAPHICS, KIRA_VKSYNC_QUEUE_GRAPHICS) != 127 ||
+            vksync_barrier_arena_append(&bar_arena, &b_bad,
+                                        KIRA_VKSYNC_QUEUE_GRAPHICS,
+                                        KIRA_VKSYNC_QUEUE_GRAPHICS, NULL) != KIRA_VKSYNC_ERR_INVALID_STAGE ||
+            vksync_barrier_arena_append(&bar_arena, &b_cheap,
+                                        KIRA_VKSYNC_QUEUE_GRAPHICS,
+                                        KIRA_VKSYNC_QUEUE_GRAPHICS, &cost_cheap) != KIRA_VKSYNC_OK ||
+            vksync_barrier_arena_append(&bar_arena, &b_heavy,
+                                        KIRA_VKSYNC_QUEUE_GRAPHICS,
+                                        KIRA_VKSYNC_QUEUE_COMPUTE, &cost_heavy) != KIRA_VKSYNC_OK ||
+            cost_cheap < 0 || cost_heavy >= 127 || cost_cheap >= cost_heavy) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        vksync_barrier_rec_t rec_out;
+        if (vksync_barrier_arena_get(&bar_arena, 0u, &rec_out) != KIRA_VKSYNC_OK ||
+            rec_out.seq != 1ULL || rec_out.res_id != 1u || rec_out.cost_i8 != cost_cheap ||
+            vksync_barrier_arena_get(&bar_arena, 1u, &rec_out) != KIRA_VKSYNC_OK ||
+            rec_out.seq != 2ULL || rec_out.res_id != 2u || rec_out.cost_i8 != cost_heavy ||
+            vksync_barrier_arena_get(&bar_arena, 2u, &rec_out) != KIRA_VKSYNC_ERR_NOT_FOUND) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* Verify per-queue atomic stage/access masks. */
+        uint64_t g_stage = 0u, g_access = 0u, g_cnt = 0u;
+        uint64_t c_stage = 0u, c_access = 0u, c_cnt = 0u;
+        uint64_t t_cnt = 0u;
+        if (!vksync_queue_masks_snapshot(&bar_arena.queue_masks, KIRA_VKSYNC_QUEUE_GRAPHICS,
+                                         &g_stage, &g_access, &g_cnt) ||
+            !vksync_queue_masks_snapshot(&bar_arena.queue_masks, KIRA_VKSYNC_QUEUE_COMPUTE,
+                                         &c_stage, &c_access, &c_cnt) ||
+            !vksync_queue_masks_snapshot(&bar_arena.queue_masks, KIRA_VKSYNC_QUEUE_TRANSFER,
+                                         NULL, NULL, &t_cnt) ||
+            g_cnt != 3u || c_cnt != 1u || t_cnt != 0u ||
+            (g_stage & KIRA_VKSYNC_STAGE2_VERTEX_SHADER) == 0ULL ||
+            (c_stage & KIRA_VKSYNC_STAGE2_COMPUTE_SHADER) == 0ULL ||
+            (g_access & KIRA_VKSYNC_ACCESS2_MEMORY_WRITE) == 0ULL) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+
+        /* Verify hash-chained SHA-256 contract digest ring across wrap-around. */
+        vksync_digest_ring_t ring;
+        vksync_digest_ring_init(&ring);
+        for (uint32_t i = 0u; i < KIRA_VKSYNC_DIGEST_RING_CAP + 8u; ++i) {
+            if (vksync_digest_ring_push(&ring, i % KIRA_VKSYNC_QUEUE_COUNT,
+                                        1u + (i & 7u),
+                                        KIRA_VKSYNC_STAGE2_ALL_COMMANDS,
+                                        KIRA_VKSYNC_ACCESS2_MEMORY_READ,
+                                        (int8_t)(10u + (i % 50u))) != KIRA_VKSYNC_OK) {
+                vksync_barrier_arena_destroy(&bar_arena);
+                ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+                goto out;
+            }
+        }
+        if (ring.valid_count != KIRA_VKSYNC_DIGEST_RING_CAP ||
+            !vksync_digest_ring_verify(&ring)) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        ring.entries[3].digest[0] ^= 0x5Au;
+        if (vksync_digest_ring_verify(&ring)) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        ring.entries[3].digest[0] ^= 0x5Au;
+        if (!vksync_digest_ring_verify(&ring)) {
+            vksync_barrier_arena_destroy(&bar_arena);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        vksync_barrier_arena_destroy(&bar_arena);
     }
 
 out:

@@ -3416,6 +3416,307 @@ static int8_t kira_vkpipe_stream_check_i8(
 }
 
 /* --------------------------------------------------------------------------
+ * Per-Queue Atomic Stage/Access Masks, 0-Float INT8 Transition Cost Guard
+ * & Hash-Chained SHA-256 Contract Digest Ring
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_VKPIPE_QUEUE_COUNT       3u /* 0=graphics, 1=compute, 2=raygen */
+#define KIRA_VKPIPE_DIGEST_RING_CAP   64u
+#define KIRA_VKPIPE_DIGEST_RING_MASK  (KIRA_VKPIPE_DIGEST_RING_CAP - 1u)
+
+typedef struct {
+    _Atomic uint64_t stage_mask[KIRA_VKPIPE_QUEUE_COUNT];
+    _Atomic uint64_t transition_count[KIRA_VKPIPE_QUEUE_COUNT];
+} kira_vkpipe_queue_masks_t;
+
+typedef struct {
+    uint64_t seq;
+    uint64_t state_hash;
+    uint64_t blob_bytes;
+    uint32_t queue_id;
+    uint32_t stage_mask;
+    int8_t   cost_i8;
+    uint8_t  valid;
+    uint8_t  reserved[6];
+    uint8_t  prev_digest[KIRA_SHA256_DIGEST_SIZE];
+    uint8_t  digest[KIRA_SHA256_DIGEST_SIZE];
+} kira_vkpipe_digest_entry_t;
+
+typedef struct {
+    kira_vkpipe_digest_entry_t entries[KIRA_VKPIPE_DIGEST_RING_CAP];
+    uint64_t                   next_seq;
+    uint32_t                   write_idx;
+    uint32_t                   valid_count;
+    uint8_t                    last_digest[KIRA_SHA256_DIGEST_SIZE];
+} kira_vkpipe_digest_ring_t;
+
+_Static_assert(sizeof(kira_vkpipe_digest_ring_t) < 16384u,
+               "kira_vkpipe_digest_ring_t must stay < 16 KiB for safe stack frames");
+
+/*
+ * Contract: kira_vkpipe_stage_queue_id
+ *   requires:   none.
+ *   ensures:    maps a valid stage_mask to pipeline family index in [0, 2],
+ *               or returns UINT32_MAX fail-closed on invalid/mixed stage_mask.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static uint32_t kira_vkpipe_stage_queue_id(uint32_t stage_mask) {
+    if (!kira_vkpipe_stage_mask_valid(stage_mask)) {
+        return UINT32_MAX;
+    }
+    if ((stage_mask & KIRA_VKPIPE_STAGE_COMPUTE) != 0u) {
+        return 1u;
+    }
+    if ((stage_mask & KIRA_VKPIPE_STAGE_RAYGEN) != 0u) {
+        return 2u;
+    }
+    return 0u;
+}
+
+/*
+ * Contract: kira_vkpipe_queue_masks_init
+ *   requires:   qm != NULL (no-op if NULL).
+ *   ensures:    atomically zeroes per-family stage masks and transition counters.
+ *   terminates: always (O(KIRA_VKPIPE_QUEUE_COUNT)).
+ *   effects:    mutates *qm via release stores.
+ */
+static void kira_vkpipe_queue_masks_init(kira_vkpipe_queue_masks_t *qm) {
+    if (qm == NULL) {
+        return;
+    }
+    for (uint32_t q = 0u; q < KIRA_VKPIPE_QUEUE_COUNT; ++q) {
+        atomic_store_explicit(&qm->stage_mask[q], 0ULL, memory_order_release);
+        atomic_store_explicit(&qm->transition_count[q], 0ULL, memory_order_release);
+    }
+}
+
+/*
+ * Contract: kira_vkpipe_queue_masks_record
+ *   requires:   qm != NULL and stage_mask valid for a single pipeline family.
+ *   ensures:    lock-free atomic OR of stage_mask and increment of transition_count
+ *               into the matching family slot; returns false fail-closed otherwise.
+ *   terminates: always (O(1) lock-free atomics).
+ *   effects:    atomically updates qm->stage_mask[q] and qm->transition_count[q].
+ */
+static bool kira_vkpipe_queue_masks_record(kira_vkpipe_queue_masks_t *qm,
+                                           uint32_t stage_mask) {
+    if (qm == NULL) {
+        return false;
+    }
+    const uint32_t q = kira_vkpipe_stage_queue_id(stage_mask);
+    if (q >= KIRA_VKPIPE_QUEUE_COUNT) {
+        return false;
+    }
+    (void)atomic_fetch_or_explicit(&qm->stage_mask[q], (uint64_t)stage_mask,
+                                   memory_order_acq_rel);
+    (void)atomic_fetch_add_explicit(&qm->transition_count[q], 1ULL,
+                                    memory_order_acq_rel);
+    return true;
+}
+
+/*
+ * Contract: kira_vkpipe_queue_masks_snapshot
+ *   requires:   qm != NULL && queue_id < KIRA_VKPIPE_QUEUE_COUNT.
+ *   ensures:    reads per-family stage_mask and transition_count via acquire loads.
+ *   terminates: always (O(1) lock-free atomics).
+ *   effects:    writes non-NULL output pointers.
+ */
+static bool kira_vkpipe_queue_masks_snapshot(const kira_vkpipe_queue_masks_t *qm,
+                                             uint32_t queue_id,
+                                             uint64_t *out_stage_mask,
+                                             uint64_t *out_count) {
+    if (qm == NULL || queue_id >= KIRA_VKPIPE_QUEUE_COUNT) {
+        return false;
+    }
+    if (out_stage_mask != NULL) {
+        *out_stage_mask = atomic_load_explicit(&qm->stage_mask[queue_id],
+                                               memory_order_acquire);
+    }
+    if (out_count != NULL) {
+        *out_count = atomic_load_explicit(&qm->transition_count[queue_id],
+                                          memory_order_acquire);
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_vkpipe_transition_cost_i8
+ *   requires:   none (fail-closed 127 on invalid stage_mask or missing required blob).
+ *   ensures:    computes deterministic 0-float INT8 pipeline transition cost in [0, 126]
+ *               reflecting stage family, cross-family switch, and blob size tiers
+ *               (no 4 MiB cap); returns 127 exclusively on validation failure.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vkpipe_transition_cost_i8(uint32_t stage_mask,
+                                             uint64_t blob_bytes,
+                                             bool cross_family) {
+    if (!kira_vkpipe_stage_mask_valid(stage_mask) || blob_bytes == 0u) {
+        return 127;
+    }
+    uint32_t cost = 10u;
+    if (cross_family) {
+        cost += 34u;
+    }
+    if ((stage_mask & KIRA_VKPIPE_STAGE_RAYGEN) != 0u) {
+        cost += 28u;
+    } else if ((stage_mask & (KIRA_VKPIPE_STAGE_TASK | KIRA_VKPIPE_STAGE_MESH)) != 0u) {
+        cost += 20u;
+    } else if ((stage_mask & KIRA_VKPIPE_STAGE_COMPUTE) != 0u) {
+        cost += 12u;
+    }
+    if (blob_bytes >= (uint64_t)64u * 1024u * 1024u) {
+        cost += 32u;
+    } else if (blob_bytes >= (uint64_t)2u * 1024u * 1024u) {
+        cost += 18u;
+    } else if (blob_bytes >= (uint64_t)64u * 1024u) {
+        cost += 8u;
+    }
+    return (cost > 126u) ? (int8_t)126 : (int8_t)cost;
+}
+
+/*
+ * Contract: kira_vkpipe_digest_entry_hash
+ *   requires:   entry != NULL && out_digest != NULL (32 writable bytes).
+ *   ensures:    computes domain-separated FIPS 180-4 SHA-256 digest over entry's
+ *               prev_digest and little-endian metadata fields, wiping SHA-256 ctx.
+ *   terminates: always (constant-time).
+ *   effects:    writes out_digest[0..31].
+ */
+static void kira_vkpipe_digest_entry_hash(const kira_vkpipe_digest_entry_t *entry,
+                                          uint8_t out_digest[KIRA_SHA256_DIGEST_SIZE]) {
+    static const uint8_t domain_tag[20] = "KIRA-VKPIPE-PROOF-V1";
+    uint8_t wire[36];
+    kira_vkpipe_write_le64(wire + 0u, entry->seq);
+    kira_vkpipe_write_le64(wire + 8u, entry->state_hash);
+    kira_vkpipe_write_le64(wire + 16u, entry->blob_bytes);
+    kira_vkpipe_write_le32(wire + 24u, entry->queue_id);
+    kira_vkpipe_write_le32(wire + 28u, entry->stage_mask);
+    wire[32] = (uint8_t)entry->cost_i8;
+    wire[33] = entry->valid;
+    wire[34] = 0u;
+    wire[35] = 0u;
+
+    kira_sha256_ctx_t ctx;
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, domain_tag, sizeof(domain_tag));
+    kira_sha256_update(&ctx, entry->prev_digest, KIRA_SHA256_DIGEST_SIZE);
+    kira_sha256_update(&ctx, wire, sizeof(wire));
+    kira_sha256_final(&ctx, out_digest);
+    kira_secure_zero(&ctx, sizeof(ctx));
+}
+
+/*
+ * Contract: kira_vkpipe_digest_ring_init
+ *   requires:   ring != NULL (no-op if NULL).
+ *   ensures:    zero-initializes contract digest ring and sets next_seq = 1.
+ *   terminates: always (O(sizeof(*ring))).
+ *   effects:    zeroes *ring and sets next_seq = 1.
+ */
+static void kira_vkpipe_digest_ring_init(kira_vkpipe_digest_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    memset(ring, 0, sizeof(*ring));
+    ring->next_seq = 1ULL;
+}
+
+/*
+ * Contract: kira_vkpipe_digest_ring_push
+ *   requires:   ring != NULL, valid stage_mask, cost_i8 in [0, 126].
+ *   ensures:    appends a hash-chained SHA-256 pipeline transition proof record
+ *               to the power-of-2 ring, wrapping cleanly and advancing next_seq.
+ *   terminates: always (O(1)).
+ *   effects:    mutates ring->entries[write_idx], last_digest, write_idx, valid_count, next_seq.
+ */
+static kira_vkpipe_status_t kira_vkpipe_digest_ring_push(
+    kira_vkpipe_digest_ring_t *ring,
+    uint32_t stage_mask,
+    uint64_t state_hash,
+    uint64_t blob_bytes,
+    int8_t cost_i8) {
+    if (ring == NULL || cost_i8 < 0 || cost_i8 >= 127) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    const uint32_t qid = kira_vkpipe_stage_queue_id(stage_mask);
+    if (qid >= KIRA_VKPIPE_QUEUE_COUNT) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    const uint32_t slot = ring->write_idx & KIRA_VKPIPE_DIGEST_RING_MASK;
+    kira_vkpipe_digest_entry_t *e = &ring->entries[slot];
+    memset(e, 0, sizeof(*e));
+    e->seq = ring->next_seq++;
+    e->state_hash = state_hash;
+    e->blob_bytes = blob_bytes;
+    e->queue_id = qid;
+    e->stage_mask = stage_mask;
+    e->cost_i8 = cost_i8;
+    e->valid = 1u;
+    memcpy(e->prev_digest, ring->last_digest, KIRA_SHA256_DIGEST_SIZE);
+    kira_vkpipe_digest_entry_hash(e, e->digest);
+    memcpy(ring->last_digest, e->digest, KIRA_SHA256_DIGEST_SIZE);
+
+    ring->write_idx = (slot + 1u) & KIRA_VKPIPE_DIGEST_RING_MASK;
+    if (ring->valid_count < KIRA_VKPIPE_DIGEST_RING_CAP) {
+        ring->valid_count++;
+    }
+    return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_digest_ring_verify
+ *   requires:   none (fail-closed false on NULL or corrupted metadata).
+ *   ensures:    verifies strictly monotonic seq, contiguous prev_digest chaining,
+ *               and constant-time SHA-256 equality across all valid entries and
+ *               ring->last_digest.
+ *   terminates: always (bounded by KIRA_VKPIPE_DIGEST_RING_CAP).
+ *   effects:    none (pure).
+ */
+static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring) {
+    if (ring == NULL || ring->valid_count > KIRA_VKPIPE_DIGEST_RING_CAP ||
+        ring->write_idx >= KIRA_VKPIPE_DIGEST_RING_CAP) {
+        return false;
+    }
+    if (ring->valid_count == 0u) {
+        return true;
+    }
+    const uint32_t start = (ring->write_idx + KIRA_VKPIPE_DIGEST_RING_CAP -
+                            ring->valid_count) & KIRA_VKPIPE_DIGEST_RING_MASK;
+    uint8_t computed[KIRA_SHA256_DIGEST_SIZE];
+    uint64_t prev_seq = 0ULL;
+
+    for (uint32_t i = 0u; i < ring->valid_count; ++i) {
+        const uint32_t idx = (start + i) & KIRA_VKPIPE_DIGEST_RING_MASK;
+        const kira_vkpipe_digest_entry_t *e = &ring->entries[idx];
+        if (e->valid != 1u || e->cost_i8 < 0 || e->cost_i8 >= 127 ||
+            e->queue_id >= KIRA_VKPIPE_QUEUE_COUNT) {
+            return false;
+        }
+        if (i > 0u) {
+            if (e->seq != prev_seq + 1ULL) {
+                return false;
+            }
+            const uint32_t prev_idx = (idx + KIRA_VKPIPE_DIGEST_RING_CAP - 1u) &
+                                      KIRA_VKPIPE_DIGEST_RING_MASK;
+            if (kira_ct_memcmp(e->prev_digest, ring->entries[prev_idx].digest,
+                               KIRA_SHA256_DIGEST_SIZE) != 0) {
+                return false;
+            }
+        }
+        kira_vkpipe_digest_entry_hash(e, computed);
+        if (kira_ct_memcmp(computed, e->digest, KIRA_SHA256_DIGEST_SIZE) != 0) {
+            return false;
+        }
+        prev_seq = e->seq;
+    }
+    const uint32_t last_idx = (ring->write_idx + KIRA_VKPIPE_DIGEST_RING_CAP - 1u) &
+                              KIRA_VKPIPE_DIGEST_RING_MASK;
+    return kira_ct_memcmp(ring->entries[last_idx].digest,
+                          ring->last_digest, KIRA_SHA256_DIGEST_SIZE) == 0;
+}
+
+/* --------------------------------------------------------------------------
  * Built-in Layer-3 Selftest
  * -------------------------------------------------------------------------- */
 
@@ -3824,6 +4125,69 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_vkpipe_arena_release_bytes(&l7, p_big, six_mib);
         if (l7 != NULL) {
             kira_vkpipe_arena_destroy(&l7);
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+
+    /* 6. Per-family atomic stage masks, 0-float INT8 transition cost guard,
+     *    and hash-chained SHA-256 contract digest ring. */
+    {
+        kira_vkpipe_queue_masks_t qm;
+        kira_vkpipe_queue_masks_init(&qm);
+        uint64_t gs = 0u, gc = 0u, cs = 0u, cc = 0u, rs = 0u, rc = 0u;
+        if (!kira_vkpipe_queue_masks_record(&qm, KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_FRAGMENT) ||
+            !kira_vkpipe_queue_masks_record(&qm, KIRA_VKPIPE_STAGE_COMPUTE) ||
+            kira_vkpipe_queue_masks_record(&qm, KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_COMPUTE) ||
+            !kira_vkpipe_queue_masks_snapshot(&qm, 0u, &gs, &gc) ||
+            !kira_vkpipe_queue_masks_snapshot(&qm, 1u, &cs, &cc) ||
+            !kira_vkpipe_queue_masks_snapshot(&qm, 2u, &rs, &rc) ||
+            gc != 1u || cc != 1u || rc != 0u || rs != 0u ||
+            (gs & KIRA_VKPIPE_STAGE_VERTEX) == 0u ||
+            (cs & KIRA_VKPIPE_STAGE_COMPUTE) == 0u) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+
+        const int8_t c_small = kira_vkpipe_transition_cost_i8(KIRA_VKPIPE_STAGE_VERTEX, 4096u, false);
+        const int8_t c_big   = kira_vkpipe_transition_cost_i8(KIRA_VKPIPE_STAGE_COMPUTE,
+                                                              (uint64_t)8u * 1024u * 1024u, true);
+        if (kira_vkpipe_transition_cost_i8(0u, 4096u, false) != 127 ||
+            kira_vkpipe_transition_cost_i8(KIRA_VKPIPE_STAGE_VERTEX, 0u, false) != 127 ||
+            c_small < 0 || c_big >= 127 || c_small >= c_big) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+
+        kira_vkpipe_digest_ring_t ring;
+        kira_vkpipe_digest_ring_init(&ring);
+        for (uint32_t i = 0u; i < KIRA_VKPIPE_DIGEST_RING_CAP + 5u; ++i) {
+            const uint32_t sm = (i & 1u) ? KIRA_VKPIPE_STAGE_COMPUTE : KIRA_VKPIPE_STAGE_VERTEX;
+            const int8_t c = kira_vkpipe_transition_cost_i8(sm, 4096u + (uint64_t)i * 64u, (i & 2u) != 0u);
+            if (kira_vkpipe_digest_ring_push(&ring, sm, state_hash + i, 4096u + (uint64_t)i * 64u, c) !=
+                KIRA_VKPIPE_OK) {
+                kira_vkpipe_slab_destroy(&dst);
+                kira_vkpipe_slab_destroy(&store);
+                return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+            }
+        }
+        if (ring.valid_count != KIRA_VKPIPE_DIGEST_RING_CAP ||
+            !kira_vkpipe_digest_ring_verify(&ring)) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        ring.entries[2].cost_i8 ^= 1;
+        if (kira_vkpipe_digest_ring_verify(&ring)) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        ring.entries[2].cost_i8 ^= 1;
+        if (!kira_vkpipe_digest_ring_verify(&ring)) {
             kira_vkpipe_slab_destroy(&dst);
             kira_vkpipe_slab_destroy(&store);
             return KIRA_VKPIPE_ERR_CORRUPT_DATA;

@@ -5525,14 +5525,961 @@ static int reg_paged_cell_index_validate(const kira_paged_cell_dir_t *dir,
     return KIRA_REG_OK;
 }
 
+/* =========================================================================
+ * Expandable 2 MiB-Aligned NT Hive Arena, CM_KEY_HASH_LEAF ('lh') Indexer,
+ * and Append-Only RWF_ATOMIC-Style Mutation Replay Log
+ * (Pure ISO C11, NO 4 MiB cap, 0 >= 64 KiB stack frames, 0-float INT8 guard)
+ * ========================================================================= */
+
+#define KIRA_NT_ATOMIC_LOG_MAGIC   0x4C41544Eu /* "NATL" LE */
+#define KIRA_NT_KV_CELL_SIG        0x6B6E5F4Bu /* "K_nk" LE */
+#define KIRA_NT_ARENA_CELL_ALIGN   8u
+#define KIRA_NT_ARENA_MIN_FREE_SZ  4u
+
+typedef enum {
+    KIRA_NT_MUT_SET_KEY     = 1u,
+    KIRA_NT_MUT_DEL_KEY     = 2u,
+    KIRA_NT_MUT_EXTEND_HBIN = 3u,
+    KIRA_NT_MUT_CHECKPOINT  = 4u
+} kira_nt_mut_op_t;
+
+typedef struct {
+    kira_huge_buf_t buf;
+    size_t          logical_len;       /* 4096 B base block + bins_size */
+    uint32_t        seq1;              /* Dual sequence 1 (even = committed) */
+    uint32_t        seq2;              /* Dual sequence 2 (must match seq1) */
+    uint32_t        bins_size;         /* Total hbin bytes (multiple of 4096 B) */
+    uint32_t        hbin_count;        /* Number of initialized "hbin" blocks */
+    uint32_t        header_xor_sum;    /* Cached NT XOR checksum over 127 words */
+    uint32_t        active_hbin_rel;   /* Relative offset inside bins region */
+    uint32_t        active_hbin_size;  /* Size of active hbin block */
+    uint32_t        next_cell_rel;     /* Next free cell cursor inside bins region */
+} kira_nt_hive_arena_t;
+
+typedef struct {
+    uint32_t cell_offset; /* Relative offset from start of bins region */
+    uint32_t name_hash;   /* NT base-37 ASCII-uppercased 'lh' hash */
+} kira_nt_lh_entry_t;
+
+_Static_assert(sizeof(kira_nt_lh_entry_t) == 8u, "kira_nt_lh_entry_t must be 8 B");
+
+typedef struct {
+    kira_huge_buf_t     buf;
+    kira_nt_lh_entry_t *entries;
+    uint32_t            count;
+    uint32_t            cap;
+} kira_nt_lh_index_t;
+
+typedef struct {
+    uint32_t magic;          /* KIRA_NT_ATOMIC_LOG_MAGIC */
+    uint32_t seq_before;     /* Hive sequence prior to mutation */
+    uint32_t seq_after;      /* Hive sequence after mutation (even when committed) */
+    uint32_t op_type;        /* kira_nt_mut_op_t */
+    uint32_t key_len;        /* Key byte length */
+    uint32_t val_len;        /* Value byte length */
+    uint32_t payload_crc32c; /* Castagnoli CRC32C over key + val bytes */
+    uint32_t frame_xor_sum;  /* NT-style XOR checksum over first 7 uint32_t words */
+} kira_nt_atomic_frame_t;
+
+_Static_assert(sizeof(kira_nt_atomic_frame_t) == 32u, "kira_nt_atomic_frame_t must be 32 B");
+
+typedef struct {
+    kira_huge_buf_t buf;
+    size_t          used_bytes;
+    size_t          cap_bytes;
+    uint32_t        frame_count;
+    uint32_t        last_seq;
+} kira_nt_mutation_log_t;
+
+/*
+ * Contract: reg_write_le16 / reg_write_le32
+ *   requires:   p != NULL with >= 2 (or 4) writable bytes.
+ *   ensures:    encodes v in little-endian byte order without aliasing UB.
+ *   terminates: O(1).
+ *   effects:    writes p[0..1] (or p[0..3]).
+ */
+static inline void reg_write_le16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void reg_write_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/*
+ * Contract: reg_nt_frame_xor_checksum
+ *   requires:   f != NULL.
+ *   ensures:    computes NT-style XOR checksum over the first 7 uint32_t words of *f,
+ *               remapping 0xFFFFFFFF -> 0xFFFFFFFE and 0 -> 1.
+ *   terminates: exactly 7 iterations.
+ *   effects:    none (pure, zero float).
+ */
+static uint32_t reg_nt_frame_xor_checksum(const kira_nt_atomic_frame_t *f) {
+    const uint8_t *p = (const uint8_t *)f;
+    uint32_t x = 0u;
+    for (size_t w = 0u; w < 7u; ++w) {
+        x ^= reg_read_le32(p + (w * 4u));
+    }
+    if (x == 0xFFFFFFFFu) {
+        x = 0xFFFFFFFEu;
+    } else if (x == 0u) {
+        x = 1u;
+    }
+    return x;
+}
+
+/*
+ * Contract: reg_nt_arena_commit_header
+ *   requires:   arena != NULL && arena->buf.ptr != NULL && arena->logical_len >= KIRA_NT_HIVE_BLOCK_BYTES.
+ *   ensures:    writes "regf" magic, major=1, root_cell=0x20, bins_size, dual Sequence1/Sequence2,
+ *               and recomputed NT XOR checksum at 0x1FC; updates arena->header_xor_sum.
+ *   terminates: O(1) (127 XOR words).
+ *   effects:    mutates base block inside arena->buf.ptr and arena->header_xor_sum.
+ */
+static void reg_nt_arena_commit_header(kira_nt_hive_arena_t *arena) {
+    uint8_t *base = (uint8_t *)arena->buf.ptr;
+    reg_write_le32(base + 0x00u, KIRA_NT_REGF_MAGIC);
+    /* Sequence1 odd during transition, then Sequence1 == Sequence2 on commit. */
+    reg_write_le32(base + 0x04u, arena->seq1);
+    reg_write_le32(base + 0x08u, arena->seq2);
+    reg_write_le32(base + 0x14u, 1u); /* major version */
+    reg_write_le32(base + 0x24u, (uint32_t)KIRA_NT_HBIN_HDR_BYTES); /* root cell */
+    reg_write_le32(base + 0x28u, arena->bins_size);
+    uint32_t cksum = reg_nt_header_xor_checksum(base);
+    reg_write_le32(base + 0x1FCu, cksum);
+    arena->header_xor_sum = cksum;
+}
+
+/*
+ * Contract: reg_nt_arena_free
+ *   requires:   arena may be NULL.
+ *   ensures:    releases backing 2 MiB-aligned HugePage/mTHP arena and zeroes *arena.
+ *   terminates: O(1).
+ *   effects:    frees arena memory and mutates *arena.
+ */
+static void reg_nt_arena_free(kira_nt_hive_arena_t *arena) {
+    if (!arena) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: reg_nt_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    allocates an expandable 2 MiB-aligned MADV_HUGEPAGE arena (minimum 2 MiB,
+ *               NO 4 MiB cap), initializes a valid 4096 B "regf" base block (seq1=seq2=2,
+ *               XOR checksum valid) and an initial 4096 B "hbin" block with trailing free cell.
+ *   terminates: O(1) allocation + header init.
+ *   effects:    allocates arena memory and mutates *arena.
+ */
+static int reg_nt_arena_init(kira_nt_hive_arena_t *arena, size_t init_cap_bytes) {
+    if (!arena) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    memset(arena, 0, sizeof(*arena));
+
+    size_t target = (init_cap_bytes < KIRA_HUGEPAGE_SIZE)
+                        ? KIRA_HUGEPAGE_SIZE
+                        : kira_huge_align_up(init_cap_bytes, KIRA_HUGEPAGE_SIZE);
+    if (target == 0u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (!kira_huge_alloc_tier(target, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
+        !arena->buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    uint8_t *base = (uint8_t *)arena->buf.ptr;
+    uint8_t *hbin = base + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    uint32_t init_hbin_size = KIRA_NT_HIVE_BLOCK_BYTES;
+    reg_write_le32(hbin + 0x00u, KIRA_NT_HBIN_MAGIC);
+    reg_write_le32(hbin + 0x04u, 0u);
+    reg_write_le32(hbin + 0x08u, init_hbin_size);
+    reg_write_le32(hbin + KIRA_NT_HBIN_HDR_BYTES,
+                   init_hbin_size - KIRA_NT_HBIN_HDR_BYTES); /* free cell */
+
+    arena->seq1 = 2u;
+    arena->seq2 = 2u;
+    arena->bins_size = init_hbin_size;
+    arena->hbin_count = 1u;
+    arena->active_hbin_rel = 0u;
+    arena->active_hbin_size = init_hbin_size;
+    arena->next_cell_rel = KIRA_NT_HBIN_HDR_BYTES;
+    arena->logical_len = (size_t)KIRA_NT_HIVE_BLOCK_BYTES + (size_t)init_hbin_size;
+    reg_nt_arena_commit_header(arena);
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_arena_verify_header
+ *   requires:   arena may be NULL; out_anomaly_i8 may be NULL.
+ *   ensures:    verifies "regf" magic, dual-sequence equality and even committed parity,
+ *               bins_size alignment/bounds, exact NT XOR checksum over 127 words, and
+ *               emits 0-float INT8 anomaly score in [0, 127] (127 fail-closed).
+ *   terminates: O(1) (127 XOR words).
+ *   effects:    writes optional *out_anomaly_i8; zero mutation of *arena.
+ */
+static int reg_nt_arena_verify_header(const kira_nt_hive_arena_t *arena,
+                                      int8_t *out_anomaly_i8) {
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = 127;
+    }
+    if (!arena || !arena->buf.ptr ||
+        arena->logical_len < (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    const uint8_t *base = (const uint8_t *)arena->buf.ptr;
+    if (reg_read_le32(base + 0x00u) != KIRA_NT_REGF_MAGIC) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    uint32_t s1 = reg_read_le32(base + 0x04u);
+    uint32_t s2 = reg_read_le32(base + 0x08u);
+    if (s1 != s2 || (s1 & 1u) != 0u || s1 != arena->seq1 || s2 != arena->seq2) {
+        return KIRA_REG_ERR_IO;
+    }
+    uint32_t bsz = reg_read_le32(base + 0x28u);
+    if (bsz != arena->bins_size || (bsz & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u ||
+        (size_t)bsz > arena->logical_len - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t stored = reg_read_le32(base + 0x1FCu);
+    uint32_t computed = reg_nt_header_xor_checksum(base);
+    if (stored != computed || stored != arena->header_xor_sum) {
+        return KIRA_REG_ERR_IO;
+    }
+
+    int32_t score = 0;
+    if (arena->buf.mapped_len > 0u &&
+        !kira_huge_truss_is_aligned(arena->buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_REG_ERR_IO;
+    }
+    if (!arena->buf.hugepage_hint) {
+        score += 4;
+    }
+    if (s1 == 0u) {
+        score += 8;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = (int8_t)score;
+    }
+    return (score >= 64) ? KIRA_REG_ERR_IO : KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_arena_extend_hbin
+ *   requires:   arena != NULL && arena->buf.ptr != NULL.
+ *   ensures:    appends a new 4096 B-aligned "hbin" block of at least min_hbin_bytes,
+ *               growing the backing 2 MiB-aligned arena seamlessly if needed (NO 4 MiB cap),
+ *               preserving all existing hbins/cells, bumping dual Sequence1/Sequence2,
+ *               and recomputing the NT XOR header checksum. Preserves *arena on OOM.
+ *   terminates: O(arena->logical_len) when remapping; O(1) when capacity suffices.
+ *   effects:    may allocate new 2 MiB-aligned arena and free old one; mutates *arena.
+ */
+static int reg_nt_arena_extend_hbin(kira_nt_hive_arena_t *arena, size_t min_hbin_bytes) {
+    if (!arena || !arena->buf.ptr) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    size_t req_hbin = (min_hbin_bytes < (size_t)KIRA_NT_HIVE_BLOCK_BYTES)
+                          ? (size_t)KIRA_NT_HIVE_BLOCK_BYTES
+                          : kira_huge_align_up(min_hbin_bytes, (size_t)KIRA_NT_HIVE_BLOCK_BYTES);
+    if (req_hbin == 0u || req_hbin > (size_t)UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t hbin_sz = (uint32_t)req_hbin;
+    if (arena->bins_size > UINT32_MAX - hbin_sz ||
+        arena->logical_len > SIZE_MAX - req_hbin ||
+        arena->hbin_count == UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (arena->seq1 > UINT32_MAX - 2u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    size_t needed_len = arena->logical_len + req_hbin;
+    size_t cur_cap = (arena->buf.mapped_len > 0u) ? arena->buf.mapped_len : KIRA_HUGEPAGE_SIZE;
+    if (needed_len > cur_cap) {
+        size_t new_cap = cur_cap;
+        while (new_cap < needed_len) {
+            if (new_cap > SIZE_MAX / 2u) {
+                new_cap = kira_huge_align_up(needed_len, KIRA_HUGEPAGE_SIZE);
+                break;
+            }
+            new_cap *= 2u;
+        }
+        new_cap = kira_huge_align_up(new_cap, KIRA_HUGEPAGE_SIZE);
+        if (new_cap == 0u || new_cap < needed_len) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc_tier(new_cap, KIRA_HUGE_TIER_2M, true, &next_buf) ||
+            !next_buf.ptr) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+        memcpy(next_buf.ptr, arena->buf.ptr, arena->logical_len);
+        kira_huge_free(&arena->buf);
+        arena->buf = next_buf;
+    }
+
+    uint32_t new_hbin_rel = arena->bins_size;
+    uint8_t *base = (uint8_t *)arena->buf.ptr;
+    uint8_t *hbin = base + (size_t)KIRA_NT_HIVE_BLOCK_BYTES + (size_t)new_hbin_rel;
+    reg_write_le32(hbin + 0x00u, KIRA_NT_HBIN_MAGIC);
+    reg_write_le32(hbin + 0x04u, new_hbin_rel);
+    reg_write_le32(hbin + 0x08u, hbin_sz);
+    reg_write_le32(hbin + KIRA_NT_HBIN_HDR_BYTES, hbin_sz - KIRA_NT_HBIN_HDR_BYTES);
+
+    arena->bins_size += hbin_sz;
+    arena->logical_len += (size_t)hbin_sz;
+    arena->hbin_count++;
+    arena->active_hbin_rel = new_hbin_rel;
+    arena->active_hbin_size = hbin_sz;
+    arena->next_cell_rel = new_hbin_rel + KIRA_NT_HBIN_HDR_BYTES;
+    arena->seq1 += 2u;
+    arena->seq2 = arena->seq1;
+    reg_nt_arena_commit_header(arena);
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_arena_alloc_cell
+ *   requires:   arena != NULL && arena->buf.ptr != NULL && out_cell_rel != NULL.
+ *   ensures:    allocates an 8-byte-aligned NT cell (negative size header) of >= 4 + payload_bytes
+ *               inside the active hbin, splitting trailing free space or extending the arena with
+ *               a new hbin when needed (NO 4 MiB cap). Keeps allocated + free + 32 == hbin_size.
+ *   terminates: O(1) amortized (O(arena->logical_len) only when extending mmap arena).
+ *   effects:    mutates *arena and writes *out_cell_rel.
+ */
+static int reg_nt_arena_alloc_cell(kira_nt_hive_arena_t *arena, size_t payload_bytes,
+                                   uint32_t *out_cell_rel) {
+    if (!arena || !arena->buf.ptr || !out_cell_rel) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (payload_bytes > (size_t)(UINT32_MAX - 16u)) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t cell_sz = reg_align_up8_u32((uint32_t)(4u + payload_bytes));
+    if (cell_sz < 8u) {
+        cell_sz = 8u;
+    }
+
+    uint32_t hbin_end = arena->active_hbin_rel + arena->active_hbin_size;
+    uint32_t avail = (arena->next_cell_rel <= hbin_end) ? (hbin_end - arena->next_cell_rel) : 0u;
+    if (avail < cell_sz) {
+        size_t need_hbin = (size_t)KIRA_NT_HBIN_HDR_BYTES + (size_t)cell_sz;
+        int erc = reg_nt_arena_extend_hbin(arena, need_hbin);
+        if (erc != KIRA_REG_OK) {
+            return erc;
+        }
+        hbin_end = arena->active_hbin_rel + arena->active_hbin_size;
+        avail = hbin_end - arena->next_cell_rel;
+    }
+
+    /* Do not leave an unrepresentable 1..3 B trailing fragment. */
+    uint32_t rem = avail - cell_sz;
+    if (rem > 0u && rem < KIRA_NT_ARENA_MIN_FREE_SZ) {
+        cell_sz = avail;
+        rem = 0u;
+    }
+
+    uint8_t *bins = (uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    uint32_t rel = arena->next_cell_rel;
+    reg_write_le32(bins + rel, (uint32_t)(0u - cell_sz)); /* negative = allocated */
+    if (rem >= KIRA_NT_ARENA_MIN_FREE_SZ) {
+        reg_write_le32(bins + rel + cell_sz, rem); /* positive = free cell */
+    }
+    arena->next_cell_rel = rel + cell_sz;
+    *out_cell_rel = rel;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_lh_index_free
+ *   requires:   idx may be NULL.
+ *   ensures:    releases CM_KEY_HASH_LEAF backing buffer and zeroes *idx.
+ *   terminates: O(1).
+ *   effects:    frees memory and mutates *idx.
+ */
+static void reg_nt_lh_index_free(kira_nt_lh_index_t *idx) {
+    if (!idx) {
+        return;
+    }
+    kira_huge_free(&idx->buf);
+    memset(idx, 0, sizeof(*idx));
+}
+
+/*
+ * Contract: reg_nt_lh_index_init
+ *   requires:   idx != NULL && init_cap > 0.
+ *   ensures:    allocates dynamic CM_KEY_HASH_LEAF index buffer (tiered mTHP/2 MiB HugePage
+ *               when >= 64 KiB, zero >= 64 KiB stack frames).
+ *   terminates: O(1).
+ *   effects:    allocates memory and mutates *idx.
+ */
+static int reg_nt_lh_index_init(kira_nt_lh_index_t *idx, uint32_t init_cap) {
+    if (!idx || init_cap == 0u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    size_t max_cap = SIZE_MAX / sizeof(kira_nt_lh_entry_t);
+    size_t req_cap = (size_t)init_cap;
+    if (req_cap > max_cap) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    memset(idx, 0, sizeof(*idx));
+    size_t bytes = req_cap * sizeof(kira_nt_lh_entry_t);
+    kira_huge_tier_t tier = kira_huge_select_tier(bytes);
+    if (!kira_huge_alloc_tier(bytes, tier, true, &idx->buf) || !idx->buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    idx->entries = (kira_nt_lh_entry_t *)idx->buf.ptr;
+    idx->cap = init_cap;
+    idx->count = 0u;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_lh_index_insert
+ *   requires:   idx != NULL && idx->entries != NULL; name != NULL when name_len > 0.
+ *   ensures:    inserts (cell_offset, reg_nt_lh_hash32(name, name_len)) in sorted hash order
+ *               into CM_KEY_HASH_LEAF table, growing dynamically with no 4 MiB cap.
+ *   terminates: O(idx->count) for sorted insertion.
+ *   effects:    may reallocate idx->buf; mutates *idx.
+ */
+static int reg_nt_lh_index_insert(kira_nt_lh_index_t *idx, const char *name,
+                                  size_t name_len, uint32_t cell_offset) {
+    if (!idx || !idx->entries || (!name && name_len > 0u)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (idx->count == idx->cap) {
+        if (idx->cap > UINT32_MAX / 2u) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        uint32_t new_cap = idx->cap * 2u;
+        size_t max_cap = SIZE_MAX / sizeof(kira_nt_lh_entry_t);
+        if ((size_t)new_cap > max_cap) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        size_t new_bytes = (size_t)new_cap * sizeof(kira_nt_lh_entry_t);
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc_tier(new_bytes, kira_huge_select_tier(new_bytes), true, &next_buf) ||
+            !next_buf.ptr) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+        memcpy(next_buf.ptr, idx->entries, (size_t)idx->count * sizeof(kira_nt_lh_entry_t));
+        kira_huge_free(&idx->buf);
+        idx->buf = next_buf;
+        idx->entries = (kira_nt_lh_entry_t *)next_buf.ptr;
+        idx->cap = new_cap;
+    }
+
+    uint32_t h = reg_nt_lh_hash32(name, name_len);
+    uint32_t lo = 0u;
+    uint32_t hi = idx->count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) / 2u);
+        if (idx->entries[mid].name_hash < h) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < idx->count) {
+        memmove(&idx->entries[lo + 1u], &idx->entries[lo],
+                (size_t)(idx->count - lo) * sizeof(kira_nt_lh_entry_t));
+    }
+    idx->entries[lo].cell_offset = cell_offset;
+    idx->entries[lo].name_hash = h;
+    idx->count++;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_lh_index_find
+ *   requires:   idx != NULL && arena != NULL && out_cell_offset != NULL;
+ *               name != NULL when name_len > 0.
+ *   ensures:    binary-searches sorted CM_KEY_HASH_LEAF entries by base-37 hash and resolves
+ *               collisions by verifying exact case-insensitive key bytes in the arena cell.
+ *               Returns KIRA_REG_OK with latest matching cell_offset or KIRA_REG_ERR_NOT_FOUND.
+ *   terminates: O(log(idx->count) + collision_run).
+ *   effects:    writes *out_cell_offset on match.
+ */
+static int reg_nt_lh_index_find(const kira_nt_lh_index_t *idx,
+                                const kira_nt_hive_arena_t *arena,
+                                const char *name, size_t name_len,
+                                uint32_t *out_cell_offset) {
+    if (!idx || !idx->entries || !arena || !arena->buf.ptr || !out_cell_offset ||
+        (!name && name_len > 0u)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    uint32_t h = reg_nt_lh_hash32(name, name_len);
+    uint32_t lo = 0u;
+    uint32_t hi = idx->count;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) / 2u);
+        if (idx->entries[mid].name_hash < h) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+
+    const uint8_t *bins = (const uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    bool found = false;
+    uint32_t match_off = 0u;
+    for (uint32_t i = lo; i < idx->count && idx->entries[i].name_hash == h; ++i) {
+        uint32_t rel = idx->entries[i].cell_offset;
+        if (rel < KIRA_NT_HBIN_HDR_BYTES || rel > arena->bins_size ||
+            arena->bins_size - rel < 16u) {
+            continue;
+        }
+        uint32_t raw_sz = reg_read_le32(bins + rel);
+        if ((raw_sz & 0x80000000u) == 0u) {
+            continue;
+        }
+        uint32_t abs_sz = 0u - raw_sz;
+        if (abs_sz < 16u || abs_sz > arena->bins_size - rel) {
+            continue;
+        }
+        if (reg_read_le32(bins + rel + 4u) != KIRA_NT_KV_CELL_SIG) {
+            continue;
+        }
+        uint32_t klen = reg_read_le32(bins + rel + 8u);
+        if ((size_t)klen != name_len || klen > abs_sz - 16u) {
+            continue;
+        }
+        const char *stored_key = (const char *)(bins + rel + 16u);
+        if (name_len == 0u || reg_strncasecmp(stored_key, name, name_len) == 0) {
+            match_off = rel;
+            found = true;
+        }
+    }
+    if (!found) {
+        return KIRA_REG_ERR_NOT_FOUND;
+    }
+    *out_cell_offset = match_off;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_lh_index_emit_cell
+ *   requires:   idx != NULL && arena != NULL && out_lh_cell_rel != NULL.
+ *   ensures:    serializes a valid NT CM_KEY_HASH_LEAF ('lh' / 0x686C) cell into *arena
+ *               containing idx->count (cell_offset, name_hash) entries.
+ *   terminates: O(idx->count).
+ *   effects:    allocates cell in *arena and writes *out_lh_cell_rel.
+ */
+static int reg_nt_lh_index_emit_cell(const kira_nt_lh_index_t *idx,
+                                     kira_nt_hive_arena_t *arena,
+                                     uint32_t *out_lh_cell_rel) {
+    if (!idx || !arena || !out_lh_cell_rel) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (idx->count > UINT16_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t payload = 4u + ((size_t)idx->count * 8u);
+    uint32_t lh_rel = 0u;
+    int arc = reg_nt_arena_alloc_cell(arena, payload, &lh_rel);
+    if (arc != KIRA_REG_OK) {
+        return arc;
+    }
+    uint8_t *cell = (uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES + (size_t)lh_rel;
+    reg_write_le16(cell + 4u, (uint16_t)KIRA_NT_IDX_SIG_HL);
+    reg_write_le16(cell + 6u, (uint16_t)idx->count);
+    for (uint32_t i = 0u; i < idx->count; ++i) {
+        size_t eoff = 8u + ((size_t)i * 8u);
+        reg_write_le32(cell + eoff, idx->entries[i].cell_offset);
+        reg_write_le32(cell + eoff + 4u, idx->entries[i].name_hash);
+    }
+    *out_lh_cell_rel = lh_rel;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_mutlog_free
+ *   requires:   log may be NULL.
+ *   ensures:    releases mutation replay log buffer and zeroes *log.
+ *   terminates: O(1).
+ *   effects:    frees memory and mutates *log.
+ */
+static void reg_nt_mutlog_free(kira_nt_mutation_log_t *log) {
+    if (!log) {
+        return;
+    }
+    kira_huge_free(&log->buf);
+    memset(log, 0, sizeof(*log));
+}
+
+/*
+ * Contract: reg_nt_mutlog_init
+ *   requires:   log != NULL.
+ *   ensures:    initializes append-only RWF_ATOMIC-style mutation log buffer (tiered mTHP/2 MiB
+ *               HugePage when >= 64 KiB, NO 4 MiB cap).
+ *   terminates: O(1).
+ *   effects:    allocates memory and mutates *log.
+ */
+static int reg_nt_mutlog_init(kira_nt_mutation_log_t *log, size_t init_cap) {
+    if (!log) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    memset(log, 0, sizeof(*log));
+    size_t cap = (init_cap < 4096u) ? 4096u : init_cap;
+    if (!kira_huge_alloc_tier(cap, kira_huge_select_tier(cap), true, &log->buf) ||
+        !log->buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    log->cap_bytes = (log->buf.mapped_len > 0u) ? log->buf.mapped_len : cap;
+    log->used_bytes = 0u;
+    log->frame_count = 0u;
+    log->last_seq = 0u;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_mutlog_append
+ *   requires:   log != NULL && log->buf.ptr != NULL; key != NULL when key_len > 0;
+ *               val != NULL when val_len > 0.
+ *   ensures:    appends an 8-byte-aligned RWF_ATOMIC-framed mutation record sealed with
+ *               Castagnoli payload_crc32c and NT XOR frame_xor_sum; grows dynamically with
+ *               NO 4 MiB cap. Rejects odd/non-monotonic seq_after or invalid op_type.
+ *   terminates: O(key_len + val_len) (plus O(used_bytes) on rare growth).
+ *   effects:    may reallocate log->buf; mutates *log.
+ */
+static int reg_nt_mutlog_append(kira_nt_mutation_log_t *log, uint32_t op_type,
+                                uint32_t seq_before, uint32_t seq_after,
+                                const void *key, uint32_t key_len,
+                                const void *val, uint32_t val_len) {
+    if (!log || !log->buf.ptr || (!key && key_len > 0u) || (!val && val_len > 0u)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (op_type < (uint32_t)KIRA_NT_MUT_SET_KEY ||
+        op_type > (uint32_t)KIRA_NT_MUT_CHECKPOINT) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    if ((seq_after & 1u) != 0u || seq_after < seq_before ||
+        (log->frame_count > 0u && seq_before < log->last_seq)) {
+        return KIRA_REG_ERR_IO;
+    }
+    if (key_len > UINT32_MAX - val_len) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t kv_len = key_len + val_len;
+    if (kv_len > UINT32_MAX - 7u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t aligned_kv = reg_align_up8_u32(kv_len);
+    size_t max_payload = SIZE_MAX - sizeof(kira_nt_atomic_frame_t);
+    size_t aligned_sz = (size_t)aligned_kv;
+    if (aligned_sz > max_payload) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t frame_bytes = sizeof(kira_nt_atomic_frame_t) + aligned_sz;
+    if (log->used_bytes > SIZE_MAX - frame_bytes) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t needed = log->used_bytes + frame_bytes;
+    if (needed > log->cap_bytes) {
+        size_t new_cap = (log->cap_bytes > 0u) ? log->cap_bytes : 4096u;
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2u) {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        if (new_cap < needed) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc_tier(new_cap, kira_huge_select_tier(new_cap), false, &next_buf) ||
+            !next_buf.ptr) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+        if (log->used_bytes > 0u) {
+            memcpy(next_buf.ptr, log->buf.ptr, log->used_bytes);
+        }
+        kira_huge_free(&log->buf);
+        log->buf = next_buf;
+        log->cap_bytes = (next_buf.mapped_len > 0u) ? next_buf.mapped_len : new_cap;
+    }
+
+    uint32_t crc = 0xFFFFFFFFu;
+    if (key_len > 0u) {
+        crc = reg_crc32c_update(crc, key, (size_t)key_len);
+    }
+    if (val_len > 0u) {
+        crc = reg_crc32c_update(crc, val, (size_t)val_len);
+    }
+    crc = ~crc;
+
+    kira_nt_atomic_frame_t frame;
+    frame.magic = KIRA_NT_ATOMIC_LOG_MAGIC;
+    frame.seq_before = seq_before;
+    frame.seq_after = seq_after;
+    frame.op_type = op_type;
+    frame.key_len = key_len;
+    frame.val_len = val_len;
+    frame.payload_crc32c = crc;
+    frame.frame_xor_sum = reg_nt_frame_xor_checksum(&frame);
+
+    uint8_t *dst = (uint8_t *)log->buf.ptr + log->used_bytes;
+    memcpy(dst, &frame, sizeof(frame));
+    size_t pay_off = sizeof(frame);
+    if (key_len > 0u) {
+        memcpy(dst + pay_off, key, (size_t)key_len);
+    }
+    if (val_len > 0u) {
+        memcpy(dst + pay_off + (size_t)key_len, val, (size_t)val_len);
+    }
+    if (aligned_kv > kv_len) {
+        memset(dst + pay_off + (size_t)kv_len, 0, (size_t)(aligned_kv - kv_len));
+    }
+
+    log->used_bytes = needed;
+    log->frame_count++;
+    log->last_seq = seq_after;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_mutlog_flush_atomic
+ *   requires:   log != NULL && path != NULL && path[0] != '\0'.
+ *   ensures:    persists append-only RWF_ATOMIC-framed log to path using a temp file created
+ *               with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW + fsync + atomic rename
+ *               (portable safe fallback where pwritev2(RWF_ATOMIC) is unavailable).
+ *   terminates: bounded by 16 temp-name attempts and log->used_bytes.
+ *   effects:    writes filesystem atomically.
+ */
+static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const char *path) {
+    if (!log || !log->buf.ptr || !path || path[0] == '\0') {
+        return KIRA_REG_ERR_ARGS;
+    }
+    size_t path_len = strlen(path);
+    if (path_len > SIZE_MAX - 32u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    char *tmp_path = (char *)malloc(path_len + 32u);
+    if (!tmp_path) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    int fd = -1;
+    unsigned long pid_tag = (unsigned long)getpid();
+    for (unsigned int attempt = 0u; attempt < 16u; ++attempt) {
+        int n = snprintf(tmp_path, path_len + 32u, "%s.ntlog.%lu.%u", path, pid_tag, attempt);
+        if (n <= 0 || (size_t)n >= path_len + 32u) {
+            free(tmp_path);
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            free(tmp_path);
+            return KIRA_REG_ERR_IO;
+        }
+    }
+    if (fd < 0) {
+        free(tmp_path);
+        return KIRA_REG_ERR_IO;
+    }
+
+    int rc = KIRA_REG_OK;
+    const uint8_t *p = (const uint8_t *)log->buf.ptr;
+    size_t rem = log->used_bytes;
+    while (rem > 0u) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = KIRA_REG_ERR_IO;
+            break;
+        }
+        if (w == 0) {
+            rc = KIRA_REG_ERR_IO;
+            break;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    if (rc == KIRA_REG_OK && fsync(fd) != 0) {
+        rc = KIRA_REG_ERR_IO;
+    }
+    if (close(fd) != 0 && rc == KIRA_REG_OK) {
+        rc = KIRA_REG_ERR_IO;
+    }
+    if (rc == KIRA_REG_OK && rename(tmp_path, path) != 0) {
+        rc = KIRA_REG_ERR_IO;
+    }
+    if (rc != KIRA_REG_OK) {
+        (void)unlink(tmp_path);
+    }
+    free(tmp_path);
+    return rc;
+}
+
+/*
+ * Contract: reg_nt_mutlog_replay
+ *   requires:   log != NULL && arena != NULL && idx != NULL;
+ *               out_applied_count and out_anomaly_i8 may be NULL.
+ *   ensures:    performs strict 2-pass fail-closed replay:
+ *               Pass 1 verifies every frame's magic, seq_after parity/monotonicity,
+ *               op_type, payload bounds, Castagnoli payload_crc32c, and NT XOR frame_xor_sum
+ *               before mutating any state.
+ *               Pass 2 replays mutations into *arena and CM_KEY_HASH_LEAF *idx, bumps dual
+ *               Sequence1/Sequence2, recomputes NT XOR header checksum, and verifies the header.
+ *               Emits 0-float INT8 anomaly score (127 fail-closed).
+ *   terminates: bounded by log->used_bytes.
+ *   effects:    mutates *arena and *idx only after Pass 1 succeeds; writes optional outputs.
+ */
+static int reg_nt_mutlog_replay(const kira_nt_mutation_log_t *log,
+                                kira_nt_hive_arena_t *arena,
+                                kira_nt_lh_index_t *idx,
+                                uint32_t *out_applied_count,
+                                int8_t *out_anomaly_i8) {
+    if (out_applied_count) {
+        *out_applied_count = 0u;
+    }
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = 127;
+    }
+    if (!log || !log->buf.ptr || !arena || !arena->buf.ptr || !idx || !idx->entries) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    const uint8_t *buf = (const uint8_t *)log->buf.ptr;
+    size_t len = log->used_bytes;
+
+    /* Pass 1: validate every frame before mutating arena or index. */
+    size_t off = 0u;
+    uint32_t frame_n = 0u;
+    uint32_t prev_seq = arena->seq1;
+    while (off < len) {
+        if (len - off < sizeof(kira_nt_atomic_frame_t)) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        kira_nt_atomic_frame_t f;
+        memcpy(&f, buf + off, sizeof(f));
+        if (f.magic != KIRA_NT_ATOMIC_LOG_MAGIC) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        if (f.frame_xor_sum != reg_nt_frame_xor_checksum(&f)) {
+            return KIRA_REG_ERR_IO;
+        }
+        if (f.op_type < (uint32_t)KIRA_NT_MUT_SET_KEY ||
+            f.op_type > (uint32_t)KIRA_NT_MUT_CHECKPOINT) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        if ((f.seq_after & 1u) != 0u || f.seq_after < f.seq_before || f.seq_before < prev_seq) {
+            return KIRA_REG_ERR_IO;
+        }
+        if (f.key_len > UINT32_MAX - f.val_len) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        uint32_t kv_len = f.key_len + f.val_len;
+        if (kv_len > UINT32_MAX - 7u) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        uint32_t aligned_kv = reg_align_up8_u32(kv_len);
+        size_t pay_off = off + sizeof(f);
+        if ((size_t)aligned_kv > len - pay_off) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        uint32_t crc = 0xFFFFFFFFu;
+        if (f.key_len > 0u) {
+            crc = reg_crc32c_update(crc, buf + pay_off, (size_t)f.key_len);
+        }
+        if (f.val_len > 0u) {
+            crc = reg_crc32c_update(crc, buf + pay_off + (size_t)f.key_len, (size_t)f.val_len);
+        }
+        crc = ~crc;
+        if (crc != f.payload_crc32c) {
+            return KIRA_REG_ERR_IO;
+        }
+        prev_seq = f.seq_after;
+        off = pay_off + (size_t)aligned_kv;
+        frame_n++;
+    }
+
+    /* Pass 2: deterministic replay into arena + CM_KEY_HASH_LEAF index. */
+    off = 0u;
+    uint32_t applied = 0u;
+    while (off < len) {
+        kira_nt_atomic_frame_t f;
+        memcpy(&f, buf + off, sizeof(f));
+        size_t pay_off = off + sizeof(f);
+        const uint8_t *key_ptr = buf + pay_off;
+        const uint8_t *val_ptr = buf + pay_off + (size_t)f.key_len;
+        uint32_t aligned_kv = reg_align_up8_u32(f.key_len + f.val_len);
+
+        if (f.op_type == (uint32_t)KIRA_NT_MUT_SET_KEY) {
+            size_t cell_payload = 12u + (size_t)f.key_len + (size_t)f.val_len;
+            uint32_t cell_rel = 0u;
+            int arc = reg_nt_arena_alloc_cell(arena, cell_payload, &cell_rel);
+            if (arc != KIRA_REG_OK) {
+                return arc;
+            }
+            uint8_t *cell = (uint8_t *)arena->buf.ptr +
+                            (size_t)KIRA_NT_HIVE_BLOCK_BYTES + (size_t)cell_rel;
+            reg_write_le32(cell + 4u, KIRA_NT_KV_CELL_SIG);
+            reg_write_le32(cell + 8u, f.key_len);
+            reg_write_le32(cell + 12u, f.val_len);
+            if (f.key_len > 0u) {
+                memcpy(cell + 16u, key_ptr, (size_t)f.key_len);
+            }
+            if (f.val_len > 0u) {
+                memcpy(cell + 16u + (size_t)f.key_len, val_ptr, (size_t)f.val_len);
+            }
+            int irc = reg_nt_lh_index_insert(idx, (const char *)key_ptr,
+                                             (size_t)f.key_len, cell_rel);
+            if (irc != KIRA_REG_OK) {
+                return irc;
+            }
+        } else if (f.op_type == (uint32_t)KIRA_NT_MUT_EXTEND_HBIN) {
+            int erc = reg_nt_arena_extend_hbin(arena, (size_t)KIRA_NT_HIVE_BLOCK_BYTES);
+            if (erc != KIRA_REG_OK) {
+                return erc;
+            }
+        }
+        arena->seq1 = f.seq_after;
+        arena->seq2 = f.seq_after;
+        reg_nt_arena_commit_header(arena);
+        applied++;
+        off = pay_off + (size_t)aligned_kv;
+    }
+
+    int8_t anom = 127;
+    int vrc = reg_nt_arena_verify_header(arena, &anom);
+    if (vrc != KIRA_REG_OK) {
+        return vrc;
+    }
+    if (out_applied_count) {
+        *out_applied_count = applied;
+    }
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = anom;
+    }
+    return (frame_n == applied) ? KIRA_REG_OK : KIRA_REG_ERR_IO;
+}
+
 /*
  * Contract: kira_hive_v2_selftest
  *   requires:   none.
  *   ensures:    verifies kira_hive_v2_t handle size (<= 128 B), 2 MiB HugePage bin backing,
  *               slicing-by-8 / SSE4.2 CRC32C vector, > 64-cell and > 4 KiB writes, O(1) FNV-1a/XXH32
  *               lookup with exact key-byte verification, iterative kira_hive_verify(), tamper rejection,
- *               compaction preserving live keys, "DIRT" journal recovery rejecting bad CRCs, and
- *               iterative NT 'ir'/'il'/'fl'/'hl' index validation.
+ *               compaction preserving live keys, "DIRT" journal recovery rejecting bad CRCs,
+ *               iterative NT 'ir'/'il'/'fl'/'hl' index validation, expandable 2 MiB-aligned NT hive
+ *               arena, CM_KEY_HASH_LEAF ('lh') indexing, and append-only RWF_ATOMIC-style mutation log.
  *   terminates: bounded selftest.
  *   effects:    allocates and frees temporary HugePage mappings; zero static .bss.
  */
@@ -6055,5 +7002,136 @@ int kira_hive_v2_selftest(void) {
     free(nt_clean);
     free(nt_log);
     free(nt_buf);
+
+    /* Validate expandable 2 MiB-aligned NT hive arena, CM_KEY_HASH_LEAF ('lh') index,
+     * and append-only RWF_ATOMIC-style mutation replay log. */
+    kira_nt_hive_arena_t nt_arena;
+    kira_nt_lh_index_t lh_idx;
+    kira_nt_mutation_log_t mlog;
+    memset(&nt_arena, 0, sizeof(nt_arena));
+    memset(&lh_idx, 0, sizeof(lh_idx));
+    memset(&mlog, 0, sizeof(mlog));
+
+    int8_t arena_anom = 127;
+    if (reg_nt_arena_init(&nt_arena, 0u) != KIRA_REG_OK ||
+        (nt_arena.buf.mapped_len > 0u &&
+         !kira_huge_truss_is_aligned(nt_arena.buf.ptr, KIRA_HUGEPAGE_SIZE)) ||
+        reg_nt_arena_verify_header(&nt_arena, &arena_anom) != KIRA_REG_OK ||
+        arena_anom >= 64) {
+        reg_nt_arena_free(&nt_arena);
+        return -45;
+    }
+
+    if (reg_nt_lh_index_init(&lh_idx, 4u) != KIRA_REG_OK ||
+        reg_nt_mutlog_init(&mlog, 4096u) != KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -46;
+    }
+
+    const char mk1[] = "ControlSet001";
+    const char mv1[] = "Current";
+    const char mk2[] = "SessionManager";
+    const char mv2[] = "BootExecute";
+    if (reg_nt_mutlog_append(&mlog, KIRA_NT_MUT_SET_KEY, 2u, 4u,
+                             mk1, (uint32_t)(sizeof(mk1) - 1u),
+                             mv1, (uint32_t)(sizeof(mv1) - 1u)) != KIRA_REG_OK ||
+        reg_nt_mutlog_append(&mlog, KIRA_NT_MUT_EXTEND_HBIN, 4u, 6u,
+                             NULL, 0u, NULL, 0u) != KIRA_REG_OK ||
+        reg_nt_mutlog_append(&mlog, KIRA_NT_MUT_SET_KEY, 6u, 8u,
+                             mk2, (uint32_t)(sizeof(mk2) - 1u),
+                             mv2, (uint32_t)(sizeof(mv2) - 1u)) != KIRA_REG_OK ||
+        reg_nt_mutlog_append(&mlog, KIRA_NT_MUT_CHECKPOINT, 8u, 10u,
+                             NULL, 0u, NULL, 0u) != KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -47;
+    }
+
+    /* Odd sequence rejected on append */
+    if (reg_nt_mutlog_append(&mlog, KIRA_NT_MUT_CHECKPOINT, 10u, 11u,
+                             NULL, 0u, NULL, 0u) == KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -48;
+    }
+
+    /* Tampered payload CRC32C must fail closed with zero mutation */
+    uint8_t *mlog_bytes = (uint8_t *)mlog.buf.ptr;
+    uint32_t applied = 99u;
+    int8_t replay_anom = 0;
+    mlog_bytes[sizeof(kira_nt_atomic_frame_t)] ^= 0x5Au;
+    if (reg_nt_mutlog_replay(&mlog, &nt_arena, &lh_idx, &applied, &replay_anom) == KIRA_REG_OK ||
+        applied != 0u || replay_anom != 127 || lh_idx.count != 0u || nt_arena.seq1 != 2u) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -49;
+    }
+    mlog_bytes[sizeof(kira_nt_atomic_frame_t)] ^= 0x5Au;
+
+    /* Valid replay populates arena, extends hbin, and builds CM_KEY_HASH_LEAF index */
+    if (reg_nt_mutlog_replay(&mlog, &nt_arena, &lh_idx, &applied, &replay_anom) != KIRA_REG_OK ||
+        applied != 4u || replay_anom >= 64 ||
+        nt_arena.seq1 != 10u || nt_arena.seq2 != 10u ||
+        nt_arena.hbin_count != 2u || lh_idx.count != 2u) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -50;
+    }
+
+    uint32_t found_rel = 0u;
+    uint32_t lh_cell_rel = 0u;
+    if (reg_nt_lh_index_find(&lh_idx, &nt_arena, "controlset001", 13u, &found_rel) != KIRA_REG_OK ||
+        reg_nt_lh_index_find(&lh_idx, &nt_arena, "SESSIONMANAGER", 14u, &found_rel) != KIRA_REG_OK ||
+        reg_nt_lh_index_find(&lh_idx, &nt_arena, "MissingKey", 10u, &found_rel) != KIRA_REG_ERR_NOT_FOUND ||
+        reg_nt_lh_index_emit_cell(&lh_idx, &nt_arena, &lh_cell_rel) != KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -51;
+    }
+
+    const uint8_t *lh_raw = (const uint8_t *)nt_arena.buf.ptr +
+                            (size_t)KIRA_NT_HIVE_BLOCK_BYTES + (size_t)lh_cell_rel;
+    if (reg_read_le16(lh_raw + 4u) != (uint16_t)KIRA_NT_IDX_SIG_HL ||
+        reg_read_le16(lh_raw + 6u) != 2u) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -52;
+    }
+
+    /* Atomic flush guard (temp + fsync + rename fallback) */
+    char flush_path[96];
+    int fn = snprintf(flush_path, sizeof(flush_path),
+                      "/tmp/kira_nt_mutlog_selftest_%lu.bin", (unsigned long)getpid());
+    if (fn <= 0 || (size_t)fn >= sizeof(flush_path) ||
+        reg_nt_mutlog_flush_atomic(&mlog, flush_path) != KIRA_REG_OK) {
+        (void)unlink(flush_path);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -53;
+    }
+    (void)unlink(flush_path);
+
+    /* Ensure header integrity still passes after emitting 'lh' cell */
+    arena_anom = 127;
+    if (reg_nt_arena_verify_header(&nt_arena, &arena_anom) != KIRA_REG_OK ||
+        arena_anom >= 64) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -54;
+    }
+
+    reg_nt_mutlog_free(&mlog);
+    reg_nt_lh_index_free(&lh_idx);
+    reg_nt_arena_free(&nt_arena);
     return 0;
 }

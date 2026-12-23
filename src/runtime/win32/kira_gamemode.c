@@ -2499,6 +2499,243 @@ int kira_gm_apply_job_batch_l3(const pid_t *pids,
     return applied_count;
 }
 
+/* --- Layer-3: IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger --- */
+
+#define KIRA_GM_L3_LEDGER_CAP       16u
+#define KIRA_GM_L3_STARVE_THRESHOLD 3u
+#define KIRA_GM_L3_BOOST_DECAY_STEP 1u
+#define KIRA_GM_L3_NICE_FLOOR       (-10)
+#define KIRA_GM_L3_UCLAMP_STEP      64u
+#define KIRA_GM_L3_UCLAMP_BOOST_CAP 768u
+
+_Static_assert(KIRA_GM_L3_LEDGER_CAP > 0u && KIRA_GM_L3_LEDGER_CAP <= 32u,
+               "KIRA_GM_L3_LEDGER_CAP must remain compact");
+_Static_assert(KIRA_GM_L3_STARVE_THRESHOLD > 0u,
+               "KIRA_GM_L3_STARVE_THRESHOLD must be positive");
+
+typedef struct kira_gm_l3_affinity_req {
+    uint64_t soft_affinity_mask;
+    uint64_t idle_smt_mask;
+    uint64_t allowed_mask;
+    uint32_t ideal_processor;
+    uint32_t starve_ticks;
+    uint32_t base_uclamp_min;
+    uint32_t base_uclamp_max;
+    int32_t  base_nice;
+    int8_t   thermal_pressure_i8;
+    bool     on_battery;
+} kira_gm_l3_affinity_req_t;
+
+typedef struct kira_gm_l3_ledger_entry {
+    uint64_t seq;
+    uint64_t chosen_mask;
+    uint32_t chosen_cpu;
+    uint32_t uclamp_min;
+    uint32_t digest32;
+    int8_t   dyn_boost;
+    int8_t   nice_value;
+    int8_t   lsm_guard_i8;
+    uint8_t  fallback_tier;
+} kira_gm_l3_ledger_entry_t;
+
+_Static_assert(sizeof(kira_gm_l3_ledger_entry_t) <= 32u,
+               "kira_gm_l3_ledger_entry_t must fit in <= 32 bytes");
+
+typedef struct kira_gm_l3_affinity_state {
+    uint64_t                   ledger_digest;
+    uint64_t                   seq;
+    uint64_t                   last_mask;
+    uint32_t                   last_cpu;
+    uint32_t                   last_uclamp_min;
+    uint32_t                   last_uclamp_max;
+    int8_t                     dyn_boost;
+    int8_t                     last_nice;
+    int8_t                     last_guard_i8;
+    uint8_t                    fallback_tier;
+    uint8_t                    ledger_head;
+    uint8_t                    ledger_count;
+    uint8_t                    starve_events;
+    uint8_t                    reserved[1];
+    kira_gm_l3_ledger_entry_t  ledger[KIRA_GM_L3_LEDGER_CAP];
+} kira_gm_l3_affinity_state_t;
+
+_Static_assert(sizeof(kira_gm_l3_affinity_state_t) < 4096u,
+               "kira_gm_l3_affinity_state_t must stay strictly below 4 KiB");
+
+/*
+ * Contract: kira_gm_apply_affinity_boost_l3
+ *   requires:   st != NULL, req != NULL, st->seq < UINT64_MAX,
+ *               st->dyn_boost in [0, KIRA_GM_BOOST_CEIL],
+ *               req->allowed_mask != 0, req->ideal_processor < KIRA_GM_MAX_CORES,
+ *               req->base_uclamp_min <= req->base_uclamp_max <= KIRA_GM_UCLAMP_MAX,
+ *               req->base_nice in [-20, 19].
+ *               req->thermal_pressure_i8 is total over [INT8_MIN, INT8_MAX]
+ *               (< 0 clamped to 0, >= 64 suppresses boost).
+ *   ensures:    pure ISO C11 (0 heap, 0 float, 0 syscalls, < 4 KiB state, no 4 MiB cap);
+ *               selects a non-empty subset of req->allowed_mask by intersecting
+ *               IdealProcessor ∩ SoftAffinity ∩ idle-SMT with deterministic fallback
+ *               tiers 0..4, applies bounded starvation-boost recovery via uclamp_min
+ *               and nice (dyn_boost in [0, KIRA_GM_BOOST_CEIL], clamped uclamp_min <=
+ *               req->base_uclamp_max), computes 0-float INT8 guard score in [0, 127],
+ *               and appends a chained FNV-1a replay entry to st->ledger while bumping
+ *               st->seq by exactly 1. Leaves *st unchanged on KIRA_GM_ERR_INVALID.
+ *   terminates: constant time (O(KIRA_GM_MAX_CORES) = O(64)).
+ *   effects:    mutates *st only on KIRA_GM_OK.
+ */
+int kira_gm_apply_affinity_boost_l3(kira_gm_l3_affinity_state_t *st,
+                                    const kira_gm_l3_affinity_req_t *req) {
+    if (st == NULL || req == NULL || st->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (st->dyn_boost < 0 || st->dyn_boost > (int8_t)KIRA_GM_BOOST_CEIL) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (req->allowed_mask == 0ULL || req->ideal_processor >= KIRA_GM_MAX_CORES) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (req->base_uclamp_min > req->base_uclamp_max ||
+        req->base_uclamp_max > KIRA_GM_UCLAMP_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (req->base_nice < -20 || req->base_nice > 19) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    /* 1. Hierarchical affinity intersection: IdealProcessor ∩ SoftAffinity ∩ idle-SMT */
+    uint64_t ideal_bit = (1ULL << req->ideal_processor) & req->allowed_mask;
+    uint64_t eff_soft = req->soft_affinity_mask & req->allowed_mask;
+    uint64_t eff_smt = req->idle_smt_mask & req->allowed_mask;
+
+    uint64_t chosen_mask = ideal_bit & eff_soft & eff_smt;
+    uint8_t tier = 0u;
+    if (chosen_mask == 0ULL) {
+        chosen_mask = eff_soft & eff_smt;
+        tier = 1u;
+    }
+    if (chosen_mask == 0ULL) {
+        chosen_mask = ideal_bit & eff_soft;
+        tier = 2u;
+    }
+    if (chosen_mask == 0ULL) {
+        chosen_mask = eff_soft;
+        tier = 3u;
+    }
+    if (chosen_mask == 0ULL) {
+        chosen_mask = req->allowed_mask;
+        tier = 4u;
+    }
+    uint32_t chosen_cpu = kira_gm_lowest_set_bit(chosen_mask);
+
+    /* 2. 0-float INT8 pressure guard & bounded starvation-boost recovery */
+    int32_t tp = (req->thermal_pressure_i8 < 0) ? 0 : (int32_t)req->thermal_pressure_i8;
+    if (req->on_battery) {
+        tp += 16;
+        if (tp > 127) {
+            tp = 127;
+        }
+    }
+
+    int32_t boost = (int32_t)st->dyn_boost;
+    bool starve_triggered = false;
+    if (tp >= 64) {
+        boost = 0;
+    } else if (req->starve_ticks >= KIRA_GM_L3_STARVE_THRESHOLD) {
+        int32_t delta = (req->starve_ticks >= (KIRA_GM_L3_STARVE_THRESHOLD * 2u)) ? 2 : 1;
+        boost += delta;
+        if (boost > (int32_t)KIRA_GM_BOOST_CEIL) {
+            boost = (int32_t)KIRA_GM_BOOST_CEIL;
+        }
+        starve_triggered = true;
+    } else if (boost > 0) {
+        boost -= (int32_t)KIRA_GM_L3_BOOST_DECAY_STEP;
+        if (boost < 0) {
+            boost = 0;
+        }
+    }
+
+    uint32_t umin = req->base_uclamp_min;
+    if (tp < 64 && boost > 0) {
+        uint32_t add = (uint32_t)boost * KIRA_GM_L3_UCLAMP_STEP;
+        uint32_t boost_cap = (req->base_uclamp_max < KIRA_GM_L3_UCLAMP_BOOST_CAP)
+            ? req->base_uclamp_max
+            : KIRA_GM_L3_UCLAMP_BOOST_CAP;
+        if (add >= boost_cap || umin >= (boost_cap - add)) {
+            if (umin < boost_cap) {
+                umin = boost_cap;
+            }
+        } else {
+            umin += add;
+        }
+    }
+    if (umin > req->base_uclamp_max) {
+        umin = req->base_uclamp_max;
+    }
+
+    int32_t nice_val = req->base_nice;
+    if (tp < 64 && boost > 0) {
+        int32_t target_nice = req->base_nice - (boost / 2);
+        if (target_nice < KIRA_GM_L3_NICE_FLOOR) {
+            target_nice = (req->base_nice < KIRA_GM_L3_NICE_FLOOR)
+                ? req->base_nice
+                : KIRA_GM_L3_NICE_FLOOR;
+        }
+        nice_val = target_nice;
+    }
+
+    int32_t starve_term = (req->starve_ticks > 16u) ? 16 : (int32_t)req->starve_ticks;
+    int32_t guard_score = tp + starve_term * 2 + boost;
+    if (guard_score > 127) {
+        guard_score = 127;
+    } else if (guard_score < 0) {
+        guard_score = 0;
+    }
+
+    /* 3. Chain deterministic FNV-1a digest & append compact replay ledger entry */
+    uint64_t h = (st->seq == 0ULL && st->ledger_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : st->ledger_digest;
+    h = kira_gm_fnv1a64_u64(h, st->seq);
+    h = kira_gm_fnv1a64_u64(h, chosen_mask);
+    h = kira_gm_fnv1a64_u32(h, chosen_cpu);
+    h = kira_gm_fnv1a64_u32(h, umin);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)boost);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)nice_val);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)guard_score);
+    h = kira_gm_fnv1a64_byte(h, tier);
+
+    uint8_t idx = (uint8_t)(st->ledger_head % KIRA_GM_L3_LEDGER_CAP);
+    kira_gm_l3_ledger_entry_t *ent = &st->ledger[idx];
+    ent->seq = st->seq;
+    ent->chosen_mask = chosen_mask;
+    ent->chosen_cpu = chosen_cpu;
+    ent->uclamp_min = umin;
+    ent->digest32 = (uint32_t)(h ^ (h >> 32));
+    ent->dyn_boost = (int8_t)boost;
+    ent->nice_value = (int8_t)nice_val;
+    ent->lsm_guard_i8 = (int8_t)guard_score;
+    ent->fallback_tier = tier;
+
+    st->ledger_head = (uint8_t)((idx + 1u) % KIRA_GM_L3_LEDGER_CAP);
+    if (st->ledger_count < KIRA_GM_L3_LEDGER_CAP) {
+        st->ledger_count++;
+    }
+    if (starve_triggered && st->starve_events < UINT8_MAX) {
+        st->starve_events++;
+    }
+
+    st->ledger_digest = h;
+    st->last_mask = chosen_mask;
+    st->last_cpu = chosen_cpu;
+    st->last_uclamp_min = umin;
+    st->last_uclamp_max = req->base_uclamp_max;
+    st->dyn_boost = (int8_t)boost;
+    st->last_nice = (int8_t)nice_val;
+    st->last_guard_i8 = (int8_t)guard_score;
+    st->fallback_tier = tier;
+    st->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -2739,6 +2976,107 @@ int main(void) {
         GM_ST_ASSERT(contracts_a[0].slot.dyn_boost == 1 && contracts_a[1].slot.dyn_boost == 0);
         /* Deterministic replay digest */
         GM_ST_ASSERT(digest_a != 0ULL && digest_a == digest_b && digest_a != digest_alt);
+    }
+
+    /* 9. Layer-3: IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger */
+    {
+        kira_gm_l3_affinity_state_t sa;
+        kira_gm_l3_affinity_state_t sb;
+        memset(&sa, 0, sizeof(sa));
+        memset(&sb, 0, sizeof(sb));
+
+        kira_gm_l3_affinity_req_t req = {
+            .soft_affinity_mask = 0x0FULL,
+            .idle_smt_mask = 0x05ULL,
+            .allowed_mask = 0xFFULL,
+            .ideal_processor = 2u,
+            .starve_ticks = 0u,
+            .base_uclamp_min = 128u,
+            .base_uclamp_max = 1024u,
+            .base_nice = 0,
+            .thermal_pressure_i8 = 0,
+            .on_battery = false
+        };
+
+        /* Fail-closed validation (no mutation) */
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(NULL, &req) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, NULL) == KIRA_GM_ERR_INVALID);
+        req.allowed_mask = 0ULL;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_ERR_INVALID && sa.seq == 0ULL);
+        req.allowed_mask = 0xFFULL;
+        req.ideal_processor = KIRA_GM_MAX_CORES;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_ERR_INVALID && sa.seq == 0ULL);
+        req.ideal_processor = 2u;
+        req.base_uclamp_min = 900u;
+        req.base_uclamp_max = 800u;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_ERR_INVALID && sa.seq == 0ULL);
+        req.base_uclamp_min = 128u;
+        req.base_uclamp_max = 1024u;
+        req.base_nice = 20;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_ERR_INVALID && sa.seq == 0ULL);
+        req.base_nice = 0;
+
+        /* Tier 0: Ideal ∩ Soft ∩ IdleSMT -> CPU 2 */
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.fallback_tier == 0u && sa.last_mask == 0x04ULL && sa.last_cpu == 2u);
+
+        /* Tier 1: Soft ∩ IdleSMT (ideal not idle) -> CPU 0 */
+        req.ideal_processor = 1u;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.fallback_tier == 1u && sa.last_mask == 0x05ULL && sa.last_cpu == 0u);
+
+        /* Tier 2: Ideal ∩ Soft (no idle SMT in Soft) -> CPU 1 */
+        req.idle_smt_mask = 0xF0ULL;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.fallback_tier == 2u && sa.last_mask == 0x02ULL && sa.last_cpu == 1u);
+
+        /* Tier 3: Soft ∩ Allowed -> 0x0F */
+        req.ideal_processor = 7u;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.fallback_tier == 3u && sa.last_mask == 0x0FULL && sa.last_cpu == 0u);
+
+        /* Tier 4: Allowed fallback -> 0xF0 */
+        req.allowed_mask = 0xF0ULL;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.fallback_tier == 4u && sa.last_mask == 0xF0ULL && sa.last_cpu == 4u);
+
+        /* Starvation boost recovery (+1/+2, capped at 15), decay & thermal suppression */
+        req.allowed_mask = 0xFFULL;
+        req.ideal_processor = 2u;
+        req.idle_smt_mask = 0x05ULL;
+        req.starve_ticks = KIRA_GM_L3_STARVE_THRESHOLD;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.dyn_boost == 1 && sa.last_uclamp_min == 192u && sa.starve_events == 1u);
+
+        req.starve_ticks = KIRA_GM_L3_STARVE_THRESHOLD * 2u;
+        for (int i = 0; i < 12; ++i) {
+            GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        }
+        GM_ST_ASSERT(sa.dyn_boost == (int8_t)KIRA_GM_BOOST_CEIL &&
+                     sa.last_uclamp_min == KIRA_GM_L3_UCLAMP_BOOST_CAP &&
+                     sa.last_nice == -7 &&
+                     sa.ledger_count == KIRA_GM_L3_LEDGER_CAP);
+
+        /* Decay step */
+        req.starve_ticks = 0u;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.dyn_boost == (int8_t)(KIRA_GM_BOOST_CEIL - 1u));
+
+        /* Thermal suppression (50 + 16 battery >= 64) */
+        req.thermal_pressure_i8 = 50;
+        req.on_battery = true;
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sa, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(sa.dyn_boost == 0 && sa.last_uclamp_min == req.base_uclamp_min);
+
+        /* Deterministic replay digest on two fresh states */
+        req.thermal_pressure_i8 = 0;
+        req.on_battery = false;
+        req.starve_ticks = KIRA_GM_L3_STARVE_THRESHOLD;
+        kira_gm_l3_affinity_state_t ra;
+        memset(&ra, 0, sizeof(ra));
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&ra, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sb, &req) == KIRA_GM_OK);
+        GM_ST_ASSERT(ra.ledger_digest != 0ULL && ra.ledger_digest == sb.ledger_digest);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",
