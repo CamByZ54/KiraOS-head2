@@ -1293,13 +1293,23 @@ int kira_seccomp_arena_init(kira_seccomp_arena_t *arena,
  * Contract:
  *   requires:   arena == NULL or initialized via kira_seccomp_arena_init
  *   ensures:    on KIRA_SECCOMP_OK, arena->insns[0..arena->insn_len-1] is compiled, verified,
- *               and arena->fprog points to arena->insns
+ *               and arena->fprog points to arena->insns; fails closed if arena->buf backing
+ *               or insn_cap is inconsistent
  *   terminates: always (bounded by kira_seccomp_compile_fprog)
  *   effects:    writes arena->insns, arena->insn_len, and arena->fprog
  */
 int kira_seccomp_arena_compile(kira_seccomp_arena_t *arena) {
     if (arena == NULL || arena->policy == NULL || arena->insns == NULL || arena->insn_cap == 0U) {
         return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (arena->buf.mapped_len > 0U) {
+        const size_t policy_aligned = align_up_pow2(sizeof(kira_seccomp_policy_t), 64U);
+        if (arena->buf.ptr == NULL || policy_aligned == 0U ||
+            arena->buf.mapped_len <= policy_aligned + sizeof(struct sock_filter) ||
+            arena->insn_cap > (arena->buf.mapped_len - policy_aligned) / sizeof(struct sock_filter)) {
+            arena->insn_len = 0U;
+            return KIRA_SECCOMP_ERR_ARGS;
+        }
     }
     int rc = kira_seccomp_compile_fprog(arena->policy,
                                         arena->insns,
@@ -1945,6 +1955,8 @@ static void format_seccomp_ret(uint32_t ret, char *buf, size_t cap) {
         (void)snprintf(buf, cap, "TRAP");
     } else if (act == SECCOMP_RET_LOG) {
         (void)snprintf(buf, cap, "LOG");
+    } else if (act == SECCOMP_RET_TRACE) {
+        (void)snprintf(buf, cap, "TRACE(%u)", data);
     } else if (act == KIRA_SECCOMP_ACT_USER_NOTIF) {
         (void)snprintf(buf, cap, "USER_NOTIF");
     } else if (act == SECCOMP_RET_ERRNO) {
@@ -1989,12 +2001,24 @@ int kira_seccomp_disasm(const struct sock_filter *insns,
             n = snprintf(line, sizeof(line),
                          "%04zu: JEQ A == 0x%x ? +%u : +%u\n",
                          pc, f->k, (unsigned)f->jt, (unsigned)f->jf);
+        } else if (f->code == (BPF_JMP | BPF_JGE | BPF_K)) {
+            n = snprintf(line, sizeof(line),
+                         "%04zu: JGE A >= 0x%x ? +%u : +%u\n",
+                         pc, f->k, (unsigned)f->jt, (unsigned)f->jf);
+        } else if (f->code == (BPF_JMP | BPF_JSET | BPF_K)) {
+            n = snprintf(line, sizeof(line),
+                         "%04zu: JSET (A & 0x%x) != 0 ? +%u : +%u\n",
+                         pc, f->k, (unsigned)f->jt, (unsigned)f->jf);
+        } else if (f->code == (BPF_JMP | BPF_JA)) {
+            n = snprintf(line, sizeof(line), "%04zu: JA  +%u\n", pc, f->k);
         } else if (f->code == (BPF_ALU | BPF_AND | BPF_K)) {
             n = snprintf(line, sizeof(line), "%04zu: AND A &= 0x%08x\n", pc, f->k);
         } else if (f->code == (BPF_RET | BPF_K)) {
             char ret_name[32];
             format_seccomp_ret(f->k, ret_name, sizeof(ret_name));
             n = snprintf(line, sizeof(line), "%04zu: RET %s\n", pc, ret_name);
+        } else if (f->code == (BPF_RET | BPF_A)) {
+            n = snprintf(line, sizeof(line), "%04zu: RET A\n", pc);
         } else {
             n = snprintf(line, sizeof(line),
                          "%04zu: OP  code=0x%04x jt=%u jf=%u k=0x%08x\n",
@@ -3220,7 +3244,7 @@ static int kira_seccomp_l3_seal_tsync(kira_seccomp_l3_arena_t *arena,
                                       bool require_hw_tsync) {
     uint32_t new_flags = KIRA_SECCOMP_L3_SEAL_MONO;
 
-    if (arena == NULL || arena->hdr == NULL ||
+    if (arena == NULL || arena->buf.ptr == NULL || arena->hdr == NULL ||
         arena->hdr->magic != KIRA_SECCOMP_L3_ARENA_MAGIC) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
@@ -3287,9 +3311,19 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
     if (out_digest != NULL) {
         *out_digest = 0ULL;
     }
-    if (arena == NULL || arena->hdr == NULL || arena->digests == NULL ||
+    if (arena == NULL || arena->buf.ptr == NULL || arena->hdr == NULL ||
+        arena->digests == NULL ||
         arena->hdr->magic != KIRA_SECCOMP_L3_ARENA_MAGIC) {
         return KIRA_SECCOMP_ERR_ARGS;
+    }
+    if (arena->buf.mapped_len > 0U) {
+        const size_t hdr_bytes = align_up_pow2(sizeof(kira_seccomp_contract_hdr_t), 16U);
+        const size_t sids_bytes = (size_t)KIRA_SECCOMP_L3_MAX_SIDS * sizeof(kira_seccomp_sid_entry_t);
+        const size_t digests_off = align_up_pow2(hdr_bytes + 2U * sids_bytes, 16U);
+        if (hdr_bytes == 0U || digests_off == 0U || digests_off >= arena->buf.mapped_len ||
+            arena->digest_cap > (arena->buf.mapped_len - digests_off) / sizeof(kira_seccomp_rule_digest_t)) {
+            return KIRA_SECCOMP_ERR_ARGS;
+        }
     }
     if (verdict == SECCOMP_RET_ALLOW &&
         (arena->hdr->effective_mask & required_mask) != required_mask) {
@@ -3742,6 +3776,49 @@ int kira_seccomp_selftest(void) {
         if (l3_arena.buf.ptr != NULL) {
             return KIRA_SECCOMP_ERR_EVAL;
         }
+        /* NULL backing pointer must fail closed on seal & rule digest */
+        if (kira_seccomp_l3_seal_tsync(&l3_arena, -1, false) != KIRA_SECCOMP_ERR_ARGS ||
+            kira_seccomp_l3_record_rule_digest(&l3_arena, 0, SECCOMP_RET_KILL_PROCESS,
+                                               0U, 0, &d1) != KIRA_SECCOMP_ERR_ARGS) {
+            return KIRA_SECCOMP_ERR_ARGS;
+        }
+    }
+
+    /* Verify extended disassembler coverage (JGE, JSET, JA, TRACE, RET A) */
+    {
+        static const struct sock_filter ext_insns[5] = {
+            { (uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 1U, 0U, (uint32_t)__X32_SYSCALL_BIT },
+            { (uint16_t)(BPF_JMP | BPF_JSET | BPF_K), 0U, 1U, 0x10U },
+            { (uint16_t)(BPF_JMP | BPF_JA), 0U, 0U, 0U },
+            { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_TRACE | 42U },
+            { (uint16_t)(BPF_RET | BPF_A), 0U, 0U, 0U }
+        };
+        char dis_buf[512];
+        if (kira_seccomp_disasm(ext_insns, 5U, dis_buf, sizeof(dis_buf)) != KIRA_SECCOMP_OK ||
+            strstr(dis_buf, "JGE") == NULL ||
+            strstr(dis_buf, "JSET") == NULL ||
+            strstr(dis_buf, "JA ") == NULL ||
+            strstr(dis_buf, "TRACE(42)") == NULL ||
+            strstr(dis_buf, "RET A") == NULL) {
+            return KIRA_SECCOMP_ERR_EVAL;
+        }
+    }
+
+    /* Verify tampered arena insn_cap exceeding mapped_len fails closed */
+    {
+        kira_seccomp_arena_t bad_arena;
+        if (kira_seccomp_arena_init(&bad_arena, 0U, (uint32_t)AUDIT_ARCH_X86_64,
+                                    KIRA_SECCOMP_KILL()) != KIRA_SECCOMP_OK) {
+            return KIRA_SECCOMP_ERR_NOMEM;
+        }
+        if (bad_arena.buf.mapped_len > 0U) {
+            bad_arena.insn_cap += 1U;
+            if (kira_seccomp_arena_compile(&bad_arena) != KIRA_SECCOMP_ERR_ARGS) {
+                kira_seccomp_arena_free(&bad_arena);
+                return KIRA_SECCOMP_ERR_VERIFY;
+            }
+        }
+        kira_seccomp_arena_free(&bad_arena);
     }
 
     return KIRA_SECCOMP_OK;

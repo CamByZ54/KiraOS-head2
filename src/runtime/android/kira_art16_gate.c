@@ -739,6 +739,7 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
             uint32_t p_flags  = art16_rd32le(ph + 4U);
             uint64_t p_offset = art16_rd64le(ph + 8U);
             uint64_t p_vaddr  = art16_rd64le(ph + 16U);
+            uint64_t p_filesz = art16_rd64le(ph + 32U);
             uint64_t p_memsz  = art16_rd64le(ph + 40U);
 
             if (p_type != KIRA_PT_LOAD) {
@@ -751,6 +752,12 @@ kira_art16_status_t kira_art16_verify_elf64(const uint8_t *elf,
                     if (relro_offset < p_offset ||
                         (relro_offset - p_offset) != (relro_start - p_vaddr)) {
                         rep.relro_aligned = false;
+                    } else {
+                        uint64_t relro_off_delta = relro_offset - p_offset;
+                        if (relro_off_delta > p_filesz ||
+                            relro_filesz > p_filesz - relro_off_delta) {
+                            rep.relro_aligned = false;
+                        }
                     }
                 }
                 if ((p_flags & KIRA_PF_X) != 0U) {
@@ -1237,8 +1244,9 @@ static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t le
  * Contract: kira_art16_verify_vdex_header
  *   requires:   vdex != NULL, len > 0, out may be NULL.
  *   ensures:    validates "vdex" magic, 4-byte ASCII version, section count <=
- *               KIRA_ART16_VDEX_MAX_SECTIONS, and overflow-safe section bounds.
- *   terminates: O(num_sections), bounded by KIRA_ART16_VDEX_MAX_SECTIONS.
+ *               KIRA_ART16_VDEX_MAX_SECTIONS, overflow-safe section bounds, and
+ *               pairwise non-overlap of non-empty section payloads.
+ *   terminates: O(num_sections^2), bounded by KIRA_ART16_VDEX_MAX_SECTIONS.
  *   effects:    writes *out if out != NULL; no static state or heap mutation.
  */
 kira_art16_status_t kira_art16_verify_vdex_header(const uint8_t *vdex,
@@ -1292,6 +1300,10 @@ kira_art16_status_t kira_art16_verify_vdex_header(const uint8_t *vdex,
         return KIRA_ART16_ERR_VDEX_CORRUPT;
     }
 
+    size_t sec_starts[KIRA_ART16_VDEX_MAX_SECTIONS];
+    size_t sec_ends[KIRA_ART16_VDEX_MAX_SECTIONS];
+    uint32_t sec_range_count = 0U;
+
     size_t dir_end = KIRA_ART16_VDEX_HEADER_SIZE + dir_bytes;
     for (uint32_t i = 0U; i < num_sections; ++i) {
         const uint8_t *sec = vdex + KIRA_ART16_VDEX_HEADER_SIZE +
@@ -1306,11 +1318,26 @@ kira_art16_status_t kira_art16_verify_vdex_header(const uint8_t *vdex,
             }
             return KIRA_ART16_ERR_VDEX_CORRUPT;
         }
-        if (size > 0U && (size_t)offset < dir_end) {
-            if (out != NULL) {
-                *out = info;
+        if (size > 0U) {
+            size_t s_start = (size_t)offset;
+            size_t s_end   = s_start + (size_t)size;
+            if (s_start < dir_end) {
+                if (out != NULL) {
+                    *out = info;
+                }
+                return KIRA_ART16_ERR_VDEX_CORRUPT;
             }
-            return KIRA_ART16_ERR_VDEX_CORRUPT;
+            for (uint32_t k = 0U; k < sec_range_count; ++k) {
+                if (s_start < sec_ends[k] && sec_starts[k] < s_end) {
+                    if (out != NULL) {
+                        *out = info;
+                    }
+                    return KIRA_ART16_ERR_VDEX_CORRUPT;
+                }
+            }
+            sec_starts[sec_range_count] = s_start;
+            sec_ends[sec_range_count]   = s_end;
+            sec_range_count++;
         }
         if (kind == KIRA_VDEX_SEC_CHECKSUM) {
             info.has_checksum_section = true;
@@ -1816,9 +1843,9 @@ static int8_t art16_score_anomaly_i8(const kira_art16_report_t *rep) {
  * Contract: kira_art16_lsm_syscall_guard
  *   requires:   ev != NULL, threshold in [1, 127], rep and out may be NULL.
  *   ensures:    computes 0-float INT8 LSM syscall anomaly score over W^X flags,
- *               NULL-page exec mappings, 16 KiB alignment, domain risk, and
- *               optional ELF/APK report; fails closed if ev == NULL or
- *               threshold <= 0.
+ *               unknown prot_flags bits, sub-16 KiB exec mappings, 16 KiB
+ *               alignment, domain risk, and optional ELF/APK report; fails
+ *               closed if ev == NULL or threshold <= 0.
  *   terminates: O(1).
  *   effects:    writes *out if out != NULL; 0 B .bss, 0 float.
  */
@@ -1839,6 +1866,11 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
     }
 
     int32_t score = 0;
+    const uint32_t known_prot_mask =
+        KIRA_ART16_PROT_READ | KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC;
+    if ((ev->prot_flags & ~known_prot_mask) != 0U) {
+        score += 16;
+    }
     bool wx_violated =
         ev->wx_transition ||
         ((ev->prot_flags & (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC)) ==
@@ -1853,7 +1885,8 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
           ev->addr + ev->len > KIRA_ART16_MAX_USER_VA))) {
         score += 48;
     }
-    if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) && ev->addr == 0ULL) {
+    if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
+        ev->addr < (uint64_t)KIRA_ART16_PAGE_SIZE) {
         score += 48;
     }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
@@ -1940,6 +1973,7 @@ int kira_art16_layer3_selftest(void) {
     art16_wr64le(elf + 120U + 16U, 0x20000ULL);
     art16_wr64le(elf + 176U + 8U, 0x10000ULL);
     art16_wr64le(elf + 176U + 16U, 0x20000ULL);
+    art16_wr64le(elf + 176U + 32U, 0x6000ULL); /* relro p_filesz within ph1 p_filesz */
     if (kira_art16_verify_elf64_strict(elf, sizeof(elf), &rep) != KIRA_ART16_OK ||
         !rep.p_align_congruent || rep.cross_segment_overlap ||
         !rep.wx_compliant || !rep.stack_heap_bounds_ok) {
@@ -2324,6 +2358,32 @@ int kira_art16_layer3_selftest(void) {
         }
     }
 
+    /* 15. Hardened RELRO p_filesz must fit within containing PT_LOAD p_filesz */
+    art16_build_selftest_elf(elf, 0x4000ULL, 0x8000ULL);
+    art16_wr64le(elf + 176U + 32U, 0x7000ULL); /* relro p_filesz > ph1 p_filesz (0x6000) */
+    if (kira_art16_verify_elf64(elf, sizeof(elf), &rep) != KIRA_ART16_ERR_ALIGN_RELRO ||
+        rep.relro_aligned) {
+        return -38;
+    }
+
+    /* 16. Unknown prot_flags bit adds risk; sub-16 KiB exec mapping is blocked */
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ | 0x80U;
+    lsm_ev.addr = 0x400000ULL;
+    lsm_ev.len = (uint64_t)KIRA_ART16_PAGE_SIZE;
+    lsm_ev.is_untrusted_domain = false;
+    lsm_ev.high_risk_syscall = false;
+    lsm_ev.wx_transition = false;
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_OK ||
+        lsm_verdict.anomaly_score < 16) {
+        return -39;
+    }
+    lsm_ev.prot_flags = KIRA_ART16_PROT_READ | KIRA_ART16_PROT_EXEC;
+    lsm_ev.addr = 0x1000ULL; /* non-zero sub-16 KiB exec address */
+    if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
+        lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
+        return -40;
+    }
+
     return 0;
 }
 
@@ -2446,6 +2506,11 @@ int kira_art16_selftest(void) {
     art16_wr32le(vdex_buf + 32U, 100U); /* overflows 48-byte buffer */
     if (kira_art16_verify_vdex_header(vdex_buf, sizeof(vdex_buf), &vdex_info) != KIRA_ART16_ERR_VDEX_CORRUPT) {
         return -12;
+    }
+    art16_wr32le(vdex_buf + 28U, 38U); /* overlaps section 0 [36, 40) */
+    art16_wr32le(vdex_buf + 32U, 8U);
+    if (kira_art16_verify_vdex_header(vdex_buf, sizeof(vdex_buf), &vdex_info) != KIRA_ART16_ERR_VDEX_CORRUPT) {
+        return -17;
     }
 
     /* 9. .odex (OAT + ELF64) header validation */

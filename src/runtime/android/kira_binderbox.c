@@ -251,6 +251,7 @@ int kira_bbox_audit_elf64_align(const uint8_t *buf, size_t len,
     }
 
     kira_art16_report_t rep;
+    memset(&rep, 0, sizeof(rep));
     kira_art16_status_t gate_rc = kira_art16_verify_elf64(buf, len, &rep);
     if (gate_rc == KIRA_ART16_ERR_INVAL) {
         return KIRA_BBOX_ERR_BAD_ELF;
@@ -1765,6 +1766,7 @@ static uint64_t kira_bbox_sid_hash64(uint32_t owner_uid,
 #define KIRA_BBOX_AUDIT_LOG_CAP     32U
 #define KIRA_BBOX_AUDIT_MAGIC       0x4B545252U
 #define KIRA_BBOX_AUDIT_SUBSYS_ID   3U
+#define KIRA_BBOX_AUDIT_GENESIS_DIGEST 0x9E3779B97F4A7C15ULL
 
 typedef struct {
     uint64_t sid_hash;
@@ -1959,8 +1961,9 @@ static int kira_bbox_stride_slot_grant(kira_bbox_stride_arena_t *arena,
 /*
  * Contract: kira_bbox_stride_slot_verify
  *   requires:   arena != NULL, gate != NULL, required_mask != 0 and valid cap bits.
- *   ensures:    returns KIRA_BBOX_OK iff slot_idx is active and matches gate's
- *               (sid_hash, gen_epoch) with all required_mask bits present in granted_mask.
+ *   ensures:    returns KIRA_BBOX_OK iff arena satisfies 2 MiB HugePage buffer invariants,
+ *               slot_count fits within arena_bytes / 16 KiB, and slot_idx is active and
+ *               matches gate's (sid_hash, gen_epoch) with all required_mask bits granted.
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -1969,9 +1972,17 @@ static int kira_bbox_stride_slot_verify(const kira_bbox_stride_arena_t *arena,
                                         const kira_bbox_handle_gate_t *gate,
                                         uint32_t required_mask) {
     if (!arena || !arena->slots || !arena->buf.ptr || !gate ||
+        arena->arena_bytes < KIRA_HUGEPAGE_SIZE ||
+        arena->arena_bytes > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        arena->slot_count == 0U ||
+        (size_t)arena->slot_count > arena->arena_bytes / KIRA_BBOX_STRIDE_BYTES ||
         slot_idx >= arena->slot_count || required_mask == 0U ||
         (required_mask & ~KIRA_BBOX_CAP_ALL_MASK) != 0U) {
         return KIRA_BBOX_ERR_ARG;
+    }
+    if (!kira_huge_truss_buf_valid(&arena->buf, arena->arena_bytes) ||
+        !kira_huge_truss_is_aligned(arena->buf.ptr, KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
     const kira_bbox_stride_slot_t *s = &arena->slots[slot_idx];
     if (s->active == 0U || gate->gen_epoch == 0ULL || s->gen_epoch != gate->gen_epoch) {
@@ -2125,14 +2136,15 @@ static void kira_bbox_audit_log_init(kira_bbox_audit_log_t *log) {
         return;
     }
     memset(log, 0, sizeof(*log));
-    log->last_digest = 0x9E3779B97F4A7C15ULL;
+    log->last_digest = KIRA_BBOX_AUDIT_GENESIS_DIGEST;
 }
 
 /*
  * Contract: kira_bbox_audit_log_append
  *   requires:   log != NULL.
  *   ensures:    appends a 64-byte CRC32C/FNV-1a hash-chained audit record to the bounded
- *               ring buffer with strictly monotonic seq and updates log->last_digest.
+ *               ring buffer with strictly monotonic seq (failing closed at UINT64_MAX)
+ *               and updates log->last_digest.
  *   terminates: O(1).
  *   effects:    mutates *log only (0 B .bss, 0 float).
  */
@@ -2146,6 +2158,9 @@ static int kira_bbox_audit_log_append(kira_bbox_audit_log_t *log,
     }
     if (log->head >= KIRA_BBOX_AUDIT_LOG_CAP || log->count > KIRA_BBOX_AUDIT_LOG_CAP) {
         return KIRA_BBOX_ERR_CAP;
+    }
+    if (log->next_seq == UINT64_MAX) {
+        return KIRA_BBOX_ERR_OVERFLOW;
     }
     kira_bbox_audit_record_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -2179,8 +2194,9 @@ static int kira_bbox_audit_log_append(kira_bbox_audit_log_t *log,
  * Contract: kira_bbox_audit_log_replay_verify
  *   requires:   log != NULL.
  *   ensures:    replays all retained audit records in chronological order, verifying
- *               magic, version, subsystem_id, monotonic seq, prev_chain linkage,
- *               recomputed FNV-1a chain_digest, and Castagnoli CRC32C.
+ *               magic, version, subsystem_id, genesis anchor when unwrapped, monotonic seq
+ *               matching log->next_seq, prev_chain linkage, recomputed FNV-1a chain_digest,
+ *               and Castagnoli CRC32C.
  *   terminates: O(min(log->count, KIRA_BBOX_AUDIT_LOG_CAP)).
  *   effects:    none (pure).
  */
@@ -2192,10 +2208,19 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
         return KIRA_BBOX_ERR_CAP;
     }
     if (log->count == 0U) {
+        if (log->head != 0U || log->next_seq != 0ULL ||
+            log->last_digest != KIRA_BBOX_AUDIT_GENESIS_DIGEST) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
         return KIRA_BBOX_OK;
     }
+    if (log->count < KIRA_BBOX_AUDIT_LOG_CAP) {
+        if (log->head != log->count || log->next_seq != (uint64_t)log->count) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+    }
     uint32_t start = (log->head + KIRA_BBOX_AUDIT_LOG_CAP - log->count) % KIRA_BBOX_AUDIT_LOG_CAP;
-    uint64_t expected_prev = 0ULL;
+    uint64_t expected_prev = KIRA_BBOX_AUDIT_GENESIS_DIGEST;
     uint64_t expected_seq = 0ULL;
     for (uint32_t i = 0U; i < log->count; ++i) {
         uint32_t idx = (start + i) % KIRA_BBOX_AUDIT_LOG_CAP;
@@ -2208,7 +2233,12 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
         if (kira_bbox_crc32c(rec, 48U) != rec->crc32c) {
             return KIRA_BBOX_ERR_ANOMALY;
         }
-        if (i > 0U) {
+        if (i == 0U) {
+            if (log->count < KIRA_BBOX_AUDIT_LOG_CAP &&
+                (rec->seq != 0ULL || rec->prev_chain != KIRA_BBOX_AUDIT_GENESIS_DIGEST)) {
+                return KIRA_BBOX_ERR_ANOMALY;
+            }
+        } else {
             if (rec->seq != expected_seq || rec->prev_chain != expected_prev) {
                 return KIRA_BBOX_ERR_ANOMALY;
             }
@@ -2224,7 +2254,7 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
         expected_prev = rec->chain_digest;
         expected_seq = rec->seq + 1ULL;
     }
-    if (expected_prev != log->last_digest) {
+    if (expected_prev != log->last_digest || expected_seq != log->next_seq) {
         return KIRA_BBOX_ERR_ANOMALY;
     }
     return KIRA_BBOX_OK;

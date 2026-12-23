@@ -395,7 +395,9 @@ uint32_t kira_ns_diff(const kira_ns_snapshot_t *a, const kira_ns_snapshot_t *b) 
 /*
  * Contract: read_int64_file
  *   requires:   path != NULL && out_val != NULL.
- *   ensures:    reads a single signed 64-bit integer from path into *out_val; returns 0 or -1.
+ *   ensures:    reads a single signed 64-bit integer from path into *out_val;
+ *               fails closed if the file exceeds 63 bytes or contains trailing non-whitespace;
+ *               returns 0 or -1.
  *   terminates: always (bounded 64-byte read).
  *   effects:    opens/reads/closes path; writes *out_val on 0.
  */
@@ -412,17 +414,39 @@ static int read_int64_file(const char *path, int64_t *out_val) {
         close(fd);
         return -1;
     }
-    FILE *fp = fdopen(fd, "r");
-    if (fp == NULL) {
+    char buf[64];
+    size_t total = 0U;
+    while (total < sizeof(buf) - 1U) {
+        ssize_t r = read(fd, buf + total, (sizeof(buf) - 1U) - total);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            return -1;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (size_t)r;
+    }
+    if (total == 0U) {
         close(fd);
         return -1;
     }
-    char buf[64];
-    if (fgets(buf, (int)sizeof(buf), fp) == NULL) {
-        fclose(fp);
-        return -1;
+    if (total == sizeof(buf) - 1U) {
+        char extra = 0;
+        ssize_t er = 0;
+        do {
+            er = read(fd, &extra, 1U);
+        } while (er < 0 && errno == EINTR);
+        if (er != 0) {
+            close(fd);
+            return -1;
+        }
     }
-    fclose(fp);
+    close(fd);
+    buf[total] = '\0';
 
     errno = 0;
     char *endp = NULL;
@@ -823,8 +847,9 @@ static int resolve_canonical_path(const char *input_path,
         }
 
         size_t prev_len = cur_len;
-        size_t need = (cur_len == 1U ? 0U : 1U) + seg_len;
-        if (cur_len + need >= sizeof(cur)) {
+        size_t sep = (cur_len == 1U) ? 0U : 1U;
+        if (cur_len >= sizeof(cur) || sep >= sizeof(cur) - cur_len ||
+            seg_len >= sizeof(cur) - cur_len - sep) {
             return -1;
         }
         if (cur_len > 1U) {
@@ -2834,6 +2859,14 @@ int kira_ns_setup_isolation(const kira_ns_isolation_cfg_t *cfg) {
 
     if ((cfg->ns_flags & KIRA_NS_FLAG_MNT) != 0U && cfg->new_root != NULL) {
         if (cfg->mount_proc && (cfg->ns_flags & KIRA_NS_FLAG_PID) != 0U) {
+#ifdef SYS_mount
+            errno = 0;
+            if (syscall(SYS_mount, NULL, "/", NULL,
+                        (unsigned long)(MS_REC | MS_PRIVATE), NULL) != 0) {
+                int saved_errno = (errno != 0) ? errno : EPERM;
+                return -saved_errno;
+            }
+#endif
             char canon_root[KIRA_NS_PATH_MAX];
             if (resolve_canonical_path(cfg->new_root, canon_root,
                                        sizeof(canon_root), 0) != 0 ||
@@ -2911,9 +2944,40 @@ int kira_ns_mount_table_alloc(size_t min_entries, kira_ns_mount_table_t *out) {
 }
 
 /*
+ * Contract: parse_u32_decimal
+ *   requires:   cursor != NULL && *cursor != NULL && out_val != NULL.
+ *   ensures:    parses an unsigned base-10 integer (digits only, no sign/prefix) up to max_val
+ *               without overflow, advancing *cursor past the digits; returns 0 or -1.
+ *   terminates: always (bounded by consecutive ASCII digits).
+ *   effects:    advances *cursor and writes *out_val on 0.
+ */
+static int parse_u32_decimal(const char **cursor, uint32_t max_val, uint32_t *out_val) {
+    if (cursor == NULL || *cursor == NULL || out_val == NULL) {
+        return -1;
+    }
+    const char *p = *cursor;
+    if (!isdigit((unsigned char)*p)) {
+        return -1;
+    }
+    uint32_t val = 0U;
+    while (isdigit((unsigned char)*p)) {
+        uint32_t d = (uint32_t)(*p - '0');
+        if (val > (max_val - d) / 10U) {
+            return -1;
+        }
+        val = val * 10U + d;
+        p++;
+    }
+    *out_val = val;
+    *cursor = p;
+    return 0;
+}
+
+/*
  * Contract: parse_mountinfo_line
  *   requires:   line != NULL && entry != NULL.
- *   ensures:    parses one /proc/<pid>/mountinfo line into *entry; returns 0 on valid line or -1.
+ *   ensures:    parses one /proc/<pid>/mountinfo line strictly without sscanf overflow UB
+ *               into *entry; returns 0 on valid line or -1.
  *   terminates: always (bounded by line length).
  *   effects:    writes *entry.
  */
@@ -2923,34 +2987,91 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
     }
     memset(entry, 0, sizeof(*entry));
 
-    int32_t mid = 0;
-    int32_t pid = 0;
+    const char *p = line;
+    uint32_t mid = 0U;
+    uint32_t pid = 0U;
     uint32_t maj = 0U;
     uint32_t min = 0U;
-    char mnt_pt[KIRA_NS_PATH_MAX];
-    char mnt_opts[256];
-    int consumed = 0;
 
-    if (sscanf(line, "%d %d %u:%u %*s %511s %255s %n",
-               &mid, &pid, &maj, &min, mnt_pt, mnt_opts, &consumed) < 6 ||
-        consumed <= 0 || mid < 0 || pid < 0 ||
-        (size_t)consumed > strlen(line) ||
-        strlen(mnt_pt) >= sizeof(mnt_pt) - 1U ||
-        strlen(mnt_opts) >= sizeof(mnt_opts) - 1U) {
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (parse_u32_decimal(&p, (uint32_t)INT32_MAX, &mid) != 0 ||
+        (*p != ' ' && *p != '\t')) {
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (parse_u32_decimal(&p, (uint32_t)INT32_MAX, &pid) != 0 ||
+        (*p != ' ' && *p != '\t')) {
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (parse_u32_decimal(&p, UINT32_MAX, &maj) != 0 || *p != ':') {
+        return -1;
+    }
+    p++; /* skip ':' */
+    if (parse_u32_decimal(&p, UINT32_MAX, &min) != 0 ||
+        (*p != ' ' && *p != '\t')) {
         return -1;
     }
 
-    entry->mount_id = mid;
-    entry->parent_id = pid;
+    /* Skip root field (field 4) */
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0' || *p == '\n') {
+        return -1;
+    }
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') {
+        p++;
+    }
+
+    /* Parse mount_point (field 5) directly into entry->mount_point */
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0' || *p == '\n') {
+        return -1;
+    }
+    size_t mp_len = 0U;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') {
+        if (mp_len + 1U >= sizeof(entry->mount_point)) {
+            return -1;
+        }
+        entry->mount_point[mp_len++] = *p++;
+    }
+    entry->mount_point[mp_len] = '\0';
+
+    /* Parse mount_options (field 6) in place for "ro" */
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p == '\0' || *p == '\n') {
+        return -1;
+    }
+    const char *opt_start = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n') {
+        p++;
+    }
+    const char *opt_end_all = p;
+    if ((size_t)(opt_end_all - opt_start) >= 255U) {
+        return -1;
+    }
+
+    entry->mount_id = (int32_t)mid;
+    entry->parent_id = (int32_t)pid;
     entry->dev_major = maj;
     entry->dev_minor = min;
-    snprintf(entry->mount_point, sizeof(entry->mount_point), "%s", mnt_pt);
     entry->is_read_only = false;
     {
-        const char *opt_p = mnt_opts;
-        while (*opt_p != '\0') {
+        const char *opt_p = opt_start;
+        while (opt_p < opt_end_all) {
             const char *opt_end = opt_p;
-            while (*opt_end != '\0' && *opt_end != ',') {
+            while (opt_end < opt_end_all && *opt_end != ',') {
                 opt_end++;
             }
             if ((size_t)(opt_end - opt_p) == 2U &&
@@ -2958,15 +3079,13 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
                 entry->is_read_only = true;
                 break;
             }
-            if (*opt_end == ',') {
+            if (opt_end < opt_end_all && *opt_end == ',') {
                 opt_p = opt_end + 1;
             } else {
                 break;
             }
         }
     }
-
-    const char *p = line + consumed;
     bool found_sep = false;
     while (*p != '\0') {
         while (*p == ' ' || *p == '\t') {
@@ -3188,12 +3307,34 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
         struct stat lst;
         if (fstat(lfd, &lst) == 0 && S_ISREG(lst.st_mode)) {
             char lbuf[256];
-            ssize_t n = 0;
-            do {
-                n = read(lfd, lbuf, sizeof(lbuf) - 1U);
-            } while (n < 0 && errno == EINTR);
-            if (n > 0) {
-                lbuf[n] = '\0';
+            size_t ltotal = 0U;
+            bool lread_ok = true;
+            while (ltotal < sizeof(lbuf) - 1U) {
+                ssize_t n = read(lfd, lbuf + ltotal, (sizeof(lbuf) - 1U) - ltotal);
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    lread_ok = false;
+                    break;
+                }
+                if (n == 0) {
+                    break;
+                }
+                ltotal += (size_t)n;
+            }
+            if (lread_ok && ltotal == sizeof(lbuf) - 1U) {
+                char extra = 0;
+                ssize_t er = 0;
+                do {
+                    er = read(lfd, &extra, 1U);
+                } while (er < 0 && errno == EINTR);
+                if (er != 0) {
+                    lread_ok = false; /* fail-closed on truncated LSM list */
+                }
+            }
+            if (lread_ok && ltotal > 0U) {
+                lbuf[ltotal] = '\0';
                 out->parsed_lsm = true;
                 const char *lp = lbuf;
                 while (*lp != '\0') {
@@ -3249,14 +3390,24 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
                         char *endp = NULL;
                         long val = strtol(line + 8, &endp, 10);
                         if (errno == 0 && endp != line + 8 && val >= 0L && val <= 2L) {
-                            out->seccomp_mode = (uint8_t)val;
+                            while (*endp != '\0' && isspace((unsigned char)*endp)) {
+                                endp++;
+                            }
+                            if (*endp == '\0') {
+                                out->seccomp_mode = (uint8_t)val;
+                            }
                         }
                     } else if (strncmp(line, "NoNewPrivs:", 11U) == 0) {
                         errno = 0;
                         char *endp = NULL;
                         long val = strtol(line + 11, &endp, 10);
-                        if (errno == 0 && endp != line + 11) {
-                            out->no_new_privs = (val != 0L);
+                        if (errno == 0 && endp != line + 11 && (val == 0L || val == 1L)) {
+                            while (*endp != '\0' && isspace((unsigned char)*endp)) {
+                                endp++;
+                            }
+                            if (*endp == '\0') {
+                                out->no_new_privs = (val == 1L);
+                            }
                         }
                     }
                 }
@@ -3382,7 +3533,7 @@ kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
 
 /*
  * Contract: kira_ns_score_escape_risk_i8
- *   requires:   profile != NULL (or returns -1).
+ *   requires:   profile != NULL && (profile->isolated_ns_mask & ~KIRA_NS_POLICY_HARDENED) == 0 (or returns -1).
  *   ensures:    computes 0-float INT8 risk score in [0, 100] and populates *out_findings_mask if non-NULL.
  *   terminates: always (O(1)).
  *   effects:    writes *out_findings_mask if non-NULL.
@@ -3392,7 +3543,8 @@ int8_t kira_ns_score_escape_risk_i8(const kira_ns_risk_profile_t *profile,
     if (out_findings_mask != NULL) {
         *out_findings_mask = 0U;
     }
-    if (profile == NULL) {
+    if (profile == NULL ||
+        (profile->isolated_ns_mask & ~KIRA_NS_POLICY_HARDENED) != 0U) {
         return (int8_t)-1;
     }
 
@@ -3818,7 +3970,8 @@ int kira_ns_hardening_selftest(void) {
     kira_ns_risk_profile_t bad_ns_mask = hardened;
     bad_ns_mask.isolated_ns_mask |= (1U << 30);
 
-    if (kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 0,
+    if (kira_ns_score_escape_risk_i8(&bad_ns_mask, &findings) != (int8_t)-1 ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 0,
                                      &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
         kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &priv_mounts, 101,
                                      &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
@@ -3860,9 +4013,11 @@ int kira_ns_hardening_selftest(void) {
     char over_line[640];
     memset(over_line, 'a', 520U);
     over_line[520] = '\0';
-    char bad_mi_buf[768];
+    char bad_mi_buf[896];
     int bmlen = snprintf(bad_mi_buf, sizeof(bad_mi_buf),
                          "-1 1 0:1 / / rw - tmpfs tmpfs rw\n"
+                         "+1 1 0:1 / / rw - tmpfs tmpfs rw\n"
+                         "99999999999999 1 0:1 / / rw - tmpfs tmpfs rw\n"
                          "1 0 0:1 / /%s rw - tmpfs tmpfs rw\n",
                          over_line);
     bool mi_ok = (bmlen > 0 && (size_t)bmlen < sizeof(bad_mi_buf) &&
@@ -3876,6 +4031,33 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
     unlink(bad_mi_path);
+
+    /* Reject trailing garbage on Seccomp/NoNewPrivs status lines */
+    char bad_st_path[128];
+    int bsn = snprintf(bad_st_path, sizeof(bad_st_path),
+                       "/tmp/kira_ns_bad_status_%ld", (long)getpid());
+    if (bsn < 0 || (size_t)bsn >= sizeof(bad_st_path)) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    int bsfd = open(bad_st_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (bsfd < 0) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    static const char bad_st_buf[] = "Seccomp:\t2garbage\nNoNewPrivs:\t1x\n";
+    bool st_ok = (write_all_fd(bsfd, bad_st_buf, sizeof(bad_st_buf) - 1U) == 0);
+    close(bsfd);
+    kira_ns_lsm_status_t lsm_bad_st;
+    if (!st_ok ||
+        kira_ns_probe_lsm_status("/sys/kernel/security/lsm", bad_st_path, &lsm_bad_st) != 0 ||
+        lsm_bad_st.seccomp_mode != 0U ||
+        lsm_bad_st.no_new_privs) {
+        unlink(bad_st_path);
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+    unlink(bad_st_path);
 
     kira_ns_mount_table_free(&priv_mounts);
 

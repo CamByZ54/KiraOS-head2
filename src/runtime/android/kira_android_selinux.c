@@ -976,9 +976,10 @@ static bool match_pattern_rec(const char *pat, const char *str,
                     scan++;
                 }
             }
-            if (pat[scan] == ']') {
-                scan++;
+            if (pat[scan] != ']') {
+                return false;
             }
+            scan++;
             char quant = pat[scan];
             if (quant == '+' || quant == '*') {
                 const char *after = pat + scan + 1;
@@ -1629,7 +1630,7 @@ int kira_selinux_fc_arena_reserve(kira_selinux_fc_arena_t *arena, size_t min_rul
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
-    kira_huge_buf_t next_buf;
+    kira_huge_buf_t next_buf = {0};
     if (!kira_huge_alloc(alloc_bytes, true, &next_buf) ||
         !kira_huge_truss_buf_valid(&next_buf, alloc_bytes)) {
         kira_huge_free(&next_buf);
@@ -2004,7 +2005,7 @@ int kira_selinux_sidtab_reserve(kira_selinux_sidtab_t *tab, size_t min_entries) 
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
-    kira_huge_buf_t next_buf;
+    kira_huge_buf_t next_buf = {0};
     if (!kira_huge_alloc(alloc_bytes, true, &next_buf) ||
         !kira_huge_truss_buf_valid(&next_buf, alloc_bytes)) {
         kira_huge_free(&next_buf);
@@ -2230,7 +2231,7 @@ int kira_selinux_te_arena_reserve(kira_selinux_te_arena_t *arena, size_t min_rul
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
-    kira_huge_buf_t next_buf;
+    kira_huge_buf_t next_buf = {0};
     if (!kira_huge_alloc(alloc_bytes, true, &next_buf) ||
         !kira_huge_truss_buf_valid(&next_buf, alloc_bytes)) {
         kira_huge_free(&next_buf);
@@ -2934,7 +2935,7 @@ int kira_selinux_avc_arena_reserve(kira_selinux_avc_arena_t *avc, size_t min_ent
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
-    kira_huge_buf_t next_buf;
+    kira_huge_buf_t next_buf = {0};
     if (!kira_huge_alloc(alloc_bytes, true, &next_buf) ||
         !kira_huge_truss_buf_valid(&next_buf, alloc_bytes)) {
         kira_huge_free(&next_buf);
@@ -3026,7 +3027,7 @@ int kira_selinux_avc_has_perm(kira_selinux_avc_arena_t *avc,
         return KIRA_SELINUX_ERR_SYNTAX;
     }
 
-    if (avc->cached_seqno != te_arena->policy_seqno) {
+    if (te_arena->policy_seqno == 0ULL || avc->cached_seqno != te_arena->policy_seqno) {
         if (avc->cached_seqno != 0ULL || avc->count > 0U) {
             kira_selinux_avc_invalidate(avc);
         }
@@ -3144,14 +3145,6 @@ int8_t kira_selinux_score_policy_anomaly_i8(const kira_selinux_te_arena_t *te_ar
     int32_t score = 0;
 
     if (te_arena != NULL) {
-        if (kira_selinux_te_check_neverallow(te_arena,
-                                             eval->subject->type,
-                                             eval->object->type,
-                                             eval->tclass,
-                                             eval->requested_perms,
-                                             NULL)) {
-            score += 64;
-        }
         if (kira_selinux_te_is_permissive(te_arena, eval->subject->type)) {
             score += 32;
         }
@@ -3159,6 +3152,9 @@ int8_t kira_selinux_score_policy_anomaly_i8(const kira_selinux_te_arena_t *te_ar
         size_t na_idx = 0U;
         te_collect_masks(te_arena, eval->subject->type, eval->object->type,
                          eval->tclass, &allow_m, &audit_m, &dont_m, &never_m, &na_idx);
+        if ((never_m & eval->requested_perms) != 0U) {
+            score += 64;
+        }
         if ((allow_m & eval->requested_perms) != eval->requested_perms) {
             score += 32;
         }

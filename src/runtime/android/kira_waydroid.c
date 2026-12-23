@@ -284,31 +284,32 @@ static bool wd_is_safe_local_path(const char *path) {
     if (!wd_is_nul_terminated(path, KIRA_WAYDROID_PATH_MAX)) {
         return false;
     }
-    for (size_t i = 0U; path[i] != '\0'; i++) {
+    size_t len = strlen(path);
+    for (size_t i = 0U; i < len; i++) {
         unsigned char c = (unsigned char)path[i];
         if (c < 0x20U || c >= 0x7FU || c == ';' || c == '|' || c == '&' ||
             c == '$' || c == '`' || c == '<' || c == '>' || c == '\\' ||
             c == '\'' || c == '"' || c == '\n' || c == '\r') {
             return false;
         }
-        if (c == '/' && path[i + 1U] == '/') {
+        if (c == '/' && i + 1U < len && path[i + 1U] == '/') {
             return false;
         }
         if (c == '.' && (i == 0U || path[i - 1U] == '/') &&
-            (path[i + 1U] == '\0' || path[i + 1U] == '/')) {
+            (i + 1U == len || path[i + 1U] == '/')) {
             return false;
         }
-        if (c == '.' && path[i + 1U] == '.' &&
+        if (c == '.' && i + 1U < len && path[i + 1U] == '.' &&
             (i == 0U || path[i - 1U] == '/') &&
-            (path[i + 2U] == '\0' || path[i + 2U] == '/')) {
+            (i + 2U == len || path[i + 2U] == '/')) {
             return false;
         }
-        if (c == '%' &&
+        if (c == '%' && i + 2U < len &&
             ((path[i + 1U] == '2' && (path[i + 2U] == 'f' || path[i + 2U] == 'F')) ||
              (path[i + 1U] == '5' && (path[i + 2U] == 'c' || path[i + 2U] == 'C')))) {
             return false;
         }
-        if (c == '%' && path[i + 1U] == '2' &&
+        if (c == '%' && i + 5U < len && path[i + 1U] == '2' &&
             (path[i + 2U] == 'e' || path[i + 2U] == 'E') &&
             path[i + 3U] == '%' && path[i + 4U] == '2' &&
             (path[i + 5U] == 'e' || path[i + 5U] == 'E')) {
@@ -469,7 +470,12 @@ static bool wd_zip_entry_is_safe(const uint8_t *name, size_t name_len) {
         if (c < 0x20U || c == 0x7FU || c == '\\') {
             return false;
         }
-        /* Reject URL-encoded traversal sequences (%2e%2e) */
+        /* Reject URL-encoded path separators (%2f, %5c) and traversal (%2e%2e) */
+        if (c == '%' && i + 2U < name_len &&
+            ((name[i + 1U] == '2' && (name[i + 2U] == 'f' || name[i + 2U] == 'F')) ||
+             (name[i + 1U] == '5' && (name[i + 2U] == 'c' || name[i + 2U] == 'C')))) {
+            return false;
+        }
         if (c == '%' && i + 5U < name_len &&
             name[i + 1U] == '2' &&
             (name[i + 2U] == 'e' || name[i + 2U] == 'E') &&
@@ -1506,6 +1512,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
             /* Reject ZIP64 sentinels in 32-bit Central Directory and check zip-bomb ratios */
             if (comp_size == 0xFFFFFFFFU || uncomp_size == 0xFFFFFFFFU ||
                 lh_offset == 0xFFFFFFFFU) {
+                res = KIRA_WAYDROID_ERR_BAD_APK;
+                goto cleanup;
+            }
+            if (comp_method == 0U && comp_size != uncomp_size) {
                 res = KIRA_WAYDROID_ERR_BAD_APK;
                 goto cleanup;
             }
@@ -3639,6 +3649,7 @@ static bool wd_is_forbidden_host_mount(const char *path) {
         strcmp(path, "/dev") == 0 ||
         strcmp(path, "/dev/mem") == 0 ||
         strcmp(path, "/dev/kmem") == 0 ||
+        strcmp(path, "/dev/port") == 0 ||
         strcmp(path, "/dev/ashmem") == 0 ||
         strcmp(path, "/etc") == 0 || strncmp(path, "/etc/", 5U) == 0 ||
         strcmp(path, "/root") == 0 || strncmp(path, "/root/", 6U) == 0 ||
@@ -4090,9 +4101,11 @@ int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
 
     if (!wd_is_nul_terminated(plan->pkg, sizeof(plan->pkg)) ||
         !kira_waydroid_valid_pkg_name(plan->pkg) ||
+        !wd_is_nul_terminated(plan->rootfs_path, sizeof(plan->rootfs_path)) ||
         !wd_is_safe_path(plan->rootfs_path) ||
         wd_is_forbidden_host_mount(plan->rootfs_path) ||
         strstr(plan->rootfs_path, "/data/local/tmp") != NULL ||
+        !wd_is_nul_terminated(plan->apk_path, sizeof(plan->apk_path)) ||
         (plan->apk_path[0] != '\0' &&
          (!wd_is_safe_path(plan->apk_path) || !kira_waydroid_valid_apk_path(plan->apk_path)))) {
         feat.path_traversal_risk = 120;

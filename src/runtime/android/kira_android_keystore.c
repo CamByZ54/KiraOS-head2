@@ -578,7 +578,7 @@ static bool aks_valid_alias(const char *alias) {
     unsigned char prev = 0U;
     while (alias[len] != '\0') {
         unsigned char c = (unsigned char)alias[len];
-        if (c < 0x20U || c == 0x7FU || c == (unsigned char)'/' || c == (unsigned char)'\\') {
+        if (c < 0x20U || c >= 0x7FU || c == (unsigned char)'/' || c == (unsigned char)'\\') {
             return false;
         }
         if (c == (unsigned char)'.' && prev == (unsigned char)'.') {
@@ -2298,6 +2298,32 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
         if (!aks_validate_der_bounds(c->der_bytes, c->der_len)) {
             return KIRA_AKS_ERR_ATTEST_FAIL;
         }
+        /* Defense-in-depth: cross-check embedded binding fields on canonical 77-byte DER certs */
+        if (c->der_len == 77U && c->der_bytes[0] == 0x30U && c->der_bytes[1] == 75U &&
+            c->der_bytes[2] == 0x04U && c->der_bytes[3] == 73U) {
+            const uint8_t *b = &c->der_bytes[4];
+            uint32_t c_tier = (uint32_t)b[0];
+            uint32_t c_domain = ((uint32_t)b[1] << 24) | ((uint32_t)b[2] << 16) |
+                                ((uint32_t)b[3] << 8) | (uint32_t)b[4];
+            uint32_t c_uid = ((uint32_t)b[5] << 24) | ((uint32_t)b[6] << 16) |
+                             ((uint32_t)b[7] << 8) | (uint32_t)b[8];
+            uint64_t c_ns = 0U;
+            uint64_t c_handle = 0U;
+            for (size_t i = 0U; i < 8U; ++i) {
+                c_ns = (c_ns << 8) | (uint64_t)b[9U + i];
+                c_handle = (c_handle << 8) | (uint64_t)b[17U + i];
+            }
+            uint32_t c_epoch = ((uint32_t)b[25] << 24) | ((uint32_t)b[26] << 16) |
+                               ((uint32_t)b[27] << 8) | (uint32_t)b[28];
+            if (c_tier != tier ||
+                c_domain != (uint32_t)chain->domain ||
+                c_uid != chain->uid ||
+                c_ns != (uint64_t)chain->namespace_id ||
+                c_handle != chain->key_handle ||
+                c_epoch != chain->anti_rollback_epoch) {
+                return KIRA_AKS_ERR_ATTEST_FAIL;
+            }
+        }
         uint8_t expected_cert_mac[KIRA_AKS_DIGEST_LEN];
         aks_hmac_sha256_ctx_t cctx;
         aks_hmac_sha256_init(&cctx, root_attest_key, KIRA_AKS_DIGEST_LEN);
@@ -2791,6 +2817,9 @@ kira_aks_status_t kira_aks_build_cert_chain(const kira_aks_store_t *store,
                                             const kira_aks_attestation_t *attest,
                                             kira_aks_cert_chain_t *out_chain) {
     if (store == NULL) {
+        if (out_chain != NULL) {
+            kira_aks_zeroize(out_chain, sizeof(*out_chain));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     return aks_build_cert_chain_with_key(store->root_attest_key, attest, out_chain);
@@ -3364,6 +3393,9 @@ kira_aks_status_t kira_aks_vault_build_cert_chain(const kira_aks_vault_t *vault,
                                                   const kira_aks_attestation_t *attest,
                                                   kira_aks_cert_chain_t *out_chain) {
     if (vault == NULL) {
+        if (out_chain != NULL) {
+            kira_aks_zeroize(out_chain, sizeof(*out_chain));
+        }
         return KIRA_AKS_ERR_INVAL;
     }
     return aks_build_cert_chain_with_key(vault->root_attest_key, attest, out_chain);
@@ -4058,6 +4090,7 @@ bool kira_aks_selftest(void) {
         if (kira_aks_vault_register_key(&neg_vault, 30001U, "bad_win", &bad_attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "bad\x01k", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
+            kira_aks_vault_register_key(&neg_vault, 30001U, "bad\x80k", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "../escape", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "a/b", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
             kira_aks_vault_register_key(&neg_vault, 30001U, "a\\b", &attrs, 100U, NULL) != KIRA_AKS_ERR_INVAL ||
@@ -4156,6 +4189,19 @@ bool kira_aks_selftest(void) {
         memset(&stale_blob, 0xCC, sizeof(stale_blob));
         if (kira_aks_vault_export_key_blob(&neg_vault, 30001U, "gated_key", &stale_blob) != KIRA_AKS_ERR_DENIED ||
             stale_blob.magic != 0U || stale_blob.sealed_key_len != 0U) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        kira_aks_cert_chain_t stale_chain;
+        memset(&stale_chain, 0xCC, sizeof(stale_chain));
+        if (kira_aks_build_cert_chain(NULL, &v_att, &stale_chain) != KIRA_AKS_ERR_INVAL ||
+            stale_chain.magic != 0U || stale_chain.cert_count != 0U) {
+            kira_aks_vault_destroy(&neg_vault);
+            return false;
+        }
+        memset(&stale_chain, 0xCC, sizeof(stale_chain));
+        if (kira_aks_vault_build_cert_chain(NULL, &v_att, &stale_chain) != KIRA_AKS_ERR_INVAL ||
+            stale_chain.magic != 0U || stale_chain.cert_count != 0U) {
             kira_aks_vault_destroy(&neg_vault);
             return false;
         }

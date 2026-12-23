@@ -356,7 +356,8 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
     }
 
     if (e_shoff != 0ULL && e_shnum > 0U) {
-        if (e_shnum == KIRA_ELR_PN_XNUM || e_shentsize == 0U) {
+        if (e_shnum == KIRA_ELR_PN_XNUM || e_shentsize == 0U ||
+            e_shoff < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE) {
             return KIRA_ELR_ERR_MALFORMED;
         }
         uint64_t sh_bytes = (uint64_t)e_shnum * (uint64_t)e_shentsize;
@@ -1234,18 +1235,20 @@ int kira_elr_build_default_auxv(const kira_elr_ehdr_t *ehdr,
         at_entry = plan->pie_base + ehdr->e_entry;
     }
 
+    uint64_t ph_table_bytes = (uint64_t)ehdr->e_phnum * (uint64_t)ehdr->e_phentsize;
     uint64_t at_phdr = 0ULL;
     bool phdr_found = false;
     for (size_t i = 0U; i < plan->count; ++i) {
         const kira_elr_seg_map_t *seg = &plan->segments[i];
         if (seg->copy_bytes > 0ULL &&
-            ehdr->e_phoff >= seg->file_offset &&
-            ehdr->e_phoff - seg->file_offset < seg->map_size) {
-            uint64_t delta = ehdr->e_phoff - seg->file_offset;
-            if (seg->map_vaddr > UINT64_MAX - delta) {
+            ehdr->e_phoff >= seg->raw_file_offset &&
+            ehdr->e_phoff - seg->raw_file_offset < seg->copy_bytes &&
+            ph_table_bytes <= seg->copy_bytes - (ehdr->e_phoff - seg->raw_file_offset)) {
+            uint64_t delta = ehdr->e_phoff - seg->raw_file_offset;
+            if (seg->vaddr > UINT64_MAX - delta) {
                 return KIRA_ELR_ERR_OVERFLOW;
             }
-            at_phdr = seg->map_vaddr + delta;
+            at_phdr = seg->vaddr + delta;
             phdr_found = true;
             break;
         }
@@ -1737,8 +1740,13 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
         (uintptr_t)arena->base > UINTPTR_MAX - (uintptr_t)arena->arena_size) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
-    if (arena->mapped_len > 0U && arena->mapped_len < arena->arena_size) {
-        return KIRA_ELR_ERR_BOUNDS;
+    if (arena->mapped_len > 0U) {
+        if (arena->mapped_len < arena->arena_size) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+        if (((uint64_t)arena->arena_size & KIRA_ELR_PAGE_MASK) != 0ULL) {
+            return KIRA_ELR_ERR_ALIGN;
+        }
     }
 
     for (size_t i = 0U; i < plan->count; ++i) {
@@ -1793,6 +1801,12 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
                 os_prot |= PROT_EXEC;
             }
             if (mprotect(arena->base + map_off, (size_t)seg->map_size, os_prot) != 0) {
+                /* Fail closed: revoke permissions on already-protected segments */
+                for (size_t j = 0U; j < i; ++j) {
+                    const kira_elr_seg_map_t *prev = &plan->segments[j];
+                    size_t prev_off = (size_t)(prev->map_vaddr - arena->base_vaddr);
+                    (void)mprotect(arena->base + prev_off, (size_t)prev->map_size, PROT_NONE);
+                }
                 return KIRA_ELR_ERR_ARGS;
             }
         }
@@ -2151,6 +2165,23 @@ int kira_elf_wx_selftest(void) {
     forged_arena.end_vaddr = forged_arena.base_vaddr + (uint64_t)sizeof(stack_buf);
     if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_ALIGN) {
         return -37;
+    }
+
+    /* Negative/regression checks: section header overlapping Ehdr & unaligned arena_size */
+    memcpy(bad_ehdr_buf, elf_img, sizeof(bad_ehdr_buf));
+    bad_ehdr_buf[56] = 0U;                   /* e_phnum = 0 so phdr bounds pass */
+    bad_ehdr_buf[57] = 0U;
+    write_u64_le(bad_ehdr_buf + 40U, 32ULL); /* e_shoff inside 64-byte Ehdr */
+    bad_ehdr_buf[58] = 64U;                  /* e_shentsize = 64 */
+    bad_ehdr_buf[60] = 1U;                   /* e_shnum = 1 */
+    if (kira_elr_parse_ehdr(bad_ehdr_buf, sizeof(bad_ehdr_buf), &ehdr) != KIRA_ELR_ERR_MALFORMED) {
+        return -38;
+    }
+    forged_arena.base_vaddr = plan.min_vaddr;
+    forged_arena.arena_size = sizeof(stack_buf) - 16U;
+    forged_arena.end_vaddr = forged_arena.base_vaddr + (uint64_t)forged_arena.arena_size;
+    if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_ALIGN) {
+        return -39;
     }
 
     return 0;

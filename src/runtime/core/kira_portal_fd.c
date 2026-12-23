@@ -371,6 +371,10 @@ int kira_l3_usn_append(kira_l3_fs_journal_t *j,
         j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
         return -EINVAL;
     }
+    if (j->usn_arena.mapped_len > 0U &&
+        j->usn_cap > j->usn_arena.mapped_len / sizeof(kira_l3_usn_event_t)) {
+        return -EINVAL;
+    }
     if (j->usn_head == SIZE_MAX || j->next_lsn == UINT64_MAX) {
         return -EOVERFLOW;
     }
@@ -415,6 +419,10 @@ int kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
     }
     if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
         j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
+        return -EINVAL;
+    }
+    if (j->usn_arena.mapped_len > 0U &&
+        j->usn_cap > j->usn_arena.mapped_len / sizeof(kira_l3_usn_event_t)) {
         return -EINVAL;
     }
     if (j->usn_head == 0U) {
@@ -647,7 +655,8 @@ static int validate_secctx_str(const char *buf, size_t cap, int allow_empty) {
 /*
  * Truss contract: validate_dest_name
  *   requires:   dest_name may be NULL or a NUL-terminated single filename component.
- *   ensures:    returns 0 iff dest_name is non-empty, <= NAME_MAX, has no '/', is not '.' or '..',
+ *   ensures:    returns 0 iff dest_name is non-empty, <= NAME_MAX, has no '/'/'\\'/'\x3a',
+ *               is not '.' or '..', has no trailing '.' or ' ', is not a DOS reserved device name,
  *               and contains no control characters; otherwise returns -EINVAL/-ENAMETOOLONG.
  *   terminates: always (bounded by NAME_MAX + 1).
  *   effects:    none (pure).
@@ -665,9 +674,15 @@ static int validate_dest_name(const char *dest_name) {
     }
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)dest_name[i];
-        if (c < 0x20U || c == 0x7FU || c == '/') {
+        if (c < 0x20U || c == 0x7FU || c == '/' || c == '\\' || c == ':') {
             return -EINVAL;
         }
+    }
+    if (dest_name[len - 1U] == '.' || dest_name[len - 1U] == ' ') {
+        return -EINVAL;
+    }
+    if (is_dos_reserved_device(dest_name, len) != 0) {
+        return -EINVAL;
     }
     return 0;
 }
@@ -1137,12 +1152,17 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
     int got_fd = -1;
     size_t total_fds = 0U;
     int bad_cmsg = 0;
-    if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
+    if (msg.msg_control == NULL && msg.msg_controllen != 0U) {
+        bad_cmsg = 1;
+        msg.msg_controllen = 0U;
+    } else if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
         bad_cmsg = 1;
         msg.msg_controllen = sizeof(cmsg_u.buf);
     }
-    const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    const unsigned char *ctrl_end = (msg.msg_control != NULL)
+                                        ? ((const unsigned char *)msg.msg_control + msg.msg_controllen)
+                                        : NULL;
+    for (struct cmsghdr *cmsg = (ctrl_end != NULL) ? CMSG_FIRSTHDR(&msg) : NULL;
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
@@ -1398,12 +1418,17 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     size_t total_fds = 0;
     int bad_cmsg = 0;
 
-    if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
+    if (msg.msg_control == NULL && msg.msg_controllen != 0U) {
+        bad_cmsg = 1;
+        msg.msg_controllen = 0U;
+    } else if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
         bad_cmsg = 1;
         msg.msg_controllen = sizeof(cmsg_u.buf);
     }
-    const unsigned char *ctrl_end = (const unsigned char *)msg.msg_control + msg.msg_controllen;
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    const unsigned char *ctrl_end = (msg.msg_control != NULL)
+                                        ? ((const unsigned char *)msg.msg_control + msg.msg_controllen)
+                                        : NULL;
+    for (struct cmsghdr *cmsg = (ctrl_end != NULL) ? CMSG_FIRSTHDR(&msg) : NULL;
          cmsg != NULL;
          cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
@@ -2610,6 +2635,11 @@ int kira_portal_run_selftest(void) {
         kira_portal_open_beneath(opened_fd, "seed.txt", 0) >= 0 ||
         kira_portal_commit_tmpfile(-1, "x.bin", kCommitPayload, 1U) != -EBADF ||
         kira_portal_commit_tmpfile(dirfd, "bad/name", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "bad\\name", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "bad:name", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "trail.", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "trail ", kCommitPayload, 1U) != -EINVAL ||
+        kira_portal_commit_tmpfile(dirfd, "CON.txt", kCommitPayload, 1U) != -EINVAL ||
         kira_portal_commit_tmpfile(dirfd, "bad\x01name", kCommitPayload, 1U) != -EINVAL ||
         kira_portal_commit_tmpfile(dirfd, "dup.bin", NULL, 4U) != -EINVAL ||
         kira_portal_commit_tmpfile(dirfd, "committed.bin", kCommitPayload, 1U) != -EEXIST ||

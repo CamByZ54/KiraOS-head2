@@ -2967,7 +2967,9 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
         }
 
         /* Kernel struct landlock_path_beneath_attr is 12 bytes (u64 + s32, packed). */
-        uint8_t path_beneath_raw[12];
+        _Alignas(uint64_t) uint8_t path_beneath_raw[12];
+        _Static_assert(sizeof(path_beneath_raw) == 12U,
+                       "landlock_path_beneath_attr wire layout must be 12 bytes");
         int32_t parent_fd_i32 = (int32_t)path_fd;
         memcpy(path_beneath_raw, &allowed_fs, sizeof(uint64_t));
         memcpy(path_beneath_raw + sizeof(uint64_t), &parent_fd_i32, sizeof(int32_t));
@@ -3081,6 +3083,15 @@ int kira_ll_enforce_domain(const kira_ll_domain_t *dom,
                 *out_plan = preflight_plan;
             }
             return plan_rc;
+        }
+        if (require_landlock &&
+            preflight_plan.effective_fs == 0ULL &&
+            preflight_plan.effective_net == 0ULL &&
+            preflight_plan.effective_scope == 0ULL) {
+            if (out_plan != NULL) {
+                *out_plan = preflight_plan;
+            }
+            return KIRA_LL_ERR_UNSUPPORTED_ABI;
         }
     }
 
@@ -3350,6 +3361,8 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
         valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_NET_MASK) == 0ULL);
     } else if (ev->op == KIRA_LL_OP_IPC_SCOPE) {
         valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_SCOPE_MASK) == 0ULL);
+    } else if (ev->op == KIRA_LL_OP_RULESET_LOAD) {
+        valid_rights = ((ev->req_rights & ~KIRA_LL_ABI_V9_FS_MASK) == 0ULL);
     }
     if (!valid_op || !valid_decision || !valid_rights || ev->syscall_errno < 0) {
         flags |= KIRA_LL_ANOM_FLAG_INVALID_EVENT;
@@ -3536,7 +3549,8 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
         return KIRA_LL_ERR_ARGS;
     }
     if (tbl->arena_mapped_len > 0U &&
-        tbl->capacity > (tbl->arena_mapped_len / sizeof(kira_ll_audit_entry_t))) {
+        (!kira_huge_truss_range_valid(tbl->arena_ptr, tbl->arena_mapped_len) ||
+         tbl->capacity > (tbl->arena_mapped_len / sizeof(kira_ll_audit_entry_t)))) {
         return KIRA_LL_ERR_ARGS;
     }
 
@@ -3679,6 +3693,18 @@ int kira_ll_enforcement_selftest(void) {
     kira_ll_anomaly_verdict_t v_inv;
     if (kira_ll_eval_syscall_anomaly(&ev_inv, 0U, &v_inv) != KIRA_LL_ERR_ANOMALY ||
         !v_inv.block || (v_inv.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    kira_ll_syscall_event_t ev_bad_load;
+    memset(&ev_bad_load, 0, sizeof(ev_bad_load));
+    ev_bad_load.op = KIRA_LL_OP_RULESET_LOAD;
+    ev_bad_load.decision = KIRA_LL_ALLOW;
+    ev_bad_load.req_rights = (1ULL << 63);
+    ev_bad_load.abi_version = (int32_t)KIRA_LL_ABI_V9;
+    kira_ll_anomaly_verdict_t v_bad_load;
+    if (kira_ll_eval_syscall_anomaly(&ev_bad_load, 0U, &v_bad_load) != KIRA_LL_ERR_ANOMALY ||
+        !v_bad_load.block || (v_bad_load.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
         kira_ll_audit_table_free(&tbl);
         return -6;
     }
