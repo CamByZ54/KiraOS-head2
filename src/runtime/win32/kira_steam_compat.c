@@ -2744,7 +2744,7 @@ int8_t kira_steam_score_launch_guard_i8(const kira_compat_verdict_t *verdict,
 }
 
 /* -------------------------------------------------------------------------
- * Study 151 Lane 4: Fail-Closed Win32/Proton Environment Block Validator
+ * Fail-Closed Win32/Proton Environment Block Validator
  * ------------------------------------------------------------------------- */
 
 #define KIRA_STEAM_ENV_OK                  0U
@@ -2782,6 +2782,57 @@ typedef struct {
 
 _Static_assert(sizeof(kira_steam_env_audit_t) <= 64U,
                "kira_steam_env_audit_t must remain <= 64 bytes");
+
+/*
+ * Contract: kira_steam_score_prefix_env_anomaly_i8
+ *   requires:   prefix_path may be NULL (fail-closed); env_audit may be NULL
+ *               (fail-closed); hugepage_ready reflects active 2 MiB backing.
+ *   ensures:    computes a 0-float fail-closed INT8 anomaly score strictly in
+ *               [0, 127] combining compat prefix path validation, hardening
+ *               flag, environment audit status/risk/probe-distance anomalies,
+ *               and 2 MiB hugepage backing status. Returns 127 on any invalid
+ *               prefix, unhardened state, NULL/failed/out-of-range env_audit,
+ *               or saturated anomaly score.
+ *   terminates: O(min(strlen(prefix_path), KIRA_STEAM_MAX_PATH)).
+ *   effects:    none (pure read-only evaluation).
+ */
+static int8_t kira_steam_score_prefix_env_anomaly_i8(
+    const char *prefix_path,
+    bool prefix_hardened,
+    const kira_steam_env_audit_t *env_audit,
+    bool hugepage_ready) {
+    if (!prefix_hardened || env_audit == NULL ||
+        env_audit->status != KIRA_STEAM_ENV_OK ||
+        env_audit->env_risk_i8 < 0 ||
+        env_audit->env_risk_i8 >= 127) {
+        return (int8_t)127;
+    }
+    if (kira_steam_compat_validate_prefix_path(prefix_path) != KIRA_STEAM_OK) {
+        return (int8_t)127;
+    }
+
+    int32_t score = (int32_t)env_audit->env_risk_i8;
+    if ((env_audit->flags & KIRA_STEAM_ENV_FLAG_DRIVE_CWD_SEEN) != 0U) {
+        score += 12;
+    }
+    if ((env_audit->flags & KIRA_STEAM_ENV_FLAG_DLL_OVERRIDES) != 0U) {
+        score += 24;
+    }
+    if (env_audit->dup_probe_max > 8U) {
+        uint32_t extra = env_audit->dup_probe_max - 8U;
+        score += (extra > 32U) ? 32 : (int32_t)extra;
+    }
+    if (!hugepage_ready) {
+        score += 8;
+    }
+    if (score < 0) {
+        return (int8_t)0;
+    }
+    if (score > 127) {
+        return (int8_t)127;
+    }
+    return (int8_t)score;
+}
 
 typedef struct {
     size_t offset;
@@ -4267,6 +4318,28 @@ int kira_steam_l3_guard_selftest(void) {
             slab_blk.policy_risk_i8 < 40) {
             kira_env_block_free(&slab_blk);
             return -32;
+        }
+        /* Fail-closed INT8 prefix & environment anomaly guard checks */
+        if (kira_steam_score_prefix_env_anomaly_i8("/tmp/compatdata/1234", true, NULL, true) != 127 ||
+            kira_steam_score_prefix_env_anomaly_i8("/tmp/compatdata/1234", false, &audit, true) != 127 ||
+            kira_steam_score_prefix_env_anomaly_i8("/tmp/../escape", true, &audit, true) != 127) {
+            kira_env_block_free(&slab_blk);
+            return -33;
+        }
+        int8_t anomaly_ok = kira_steam_score_prefix_env_anomaly_i8(
+            "/tmp/compatdata/1234", true, &audit,
+            (slab_blk.flags & KIRA_ENV_BLOCK_FLAG_SLAB_2M) != 0U);
+        int8_t anomaly_nohp = kira_steam_score_prefix_env_anomaly_i8(
+            "/tmp/compatdata/1234", true, &audit, false);
+        if (anomaly_ok < 0 || anomaly_ok >= 127 || anomaly_nohp < anomaly_ok) {
+            kira_env_block_free(&slab_blk);
+            return -34;
+        }
+        kira_steam_env_audit_t bad_audit = audit;
+        bad_audit.status = KIRA_STEAM_ENV_ERR_DENYLIST;
+        if (kira_steam_score_prefix_env_anomaly_i8("/tmp/compatdata/1234", true, &bad_audit, true) != 127) {
+            kira_env_block_free(&slab_blk);
+            return -35;
         }
         kira_env_block_free(&slab_blk);
     }

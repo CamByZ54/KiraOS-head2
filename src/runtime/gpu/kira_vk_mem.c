@@ -825,7 +825,7 @@ static bool kira_vkmem_try_fit(
         size == 0u || !kira_vkmem_is_power_of_two(alignment)) {
         return false;
     }
-    if (block->size > UINT64_MAX - block->offset) {
+    if (!kira_vkmem_check_neighbor_guards(block)) {
         return false;
     }
 
@@ -836,6 +836,9 @@ static bool kira_vkmem_try_fit(
 
     uint64_t offset = base_aligned;
     uint64_t gran = pool->buffer_image_granularity;
+    if (gran > 1u && !kira_vkmem_is_power_of_two(gran)) {
+        return false;
+    }
     uint64_t gran_pad = 0u;
 
     /* Left-neighbor bufferImageGranularity check */
@@ -1164,7 +1167,8 @@ kira_vkmem_status_t kira_vkmem_alloc(
         uint32_t ord = kira_vkmem_size_to_order_ceil(size);
         for (uint32_t o = ord; o < KIRA_VKMEM_BUDDY_ORDERS; ++o) {
             kira_vkmem_block_t *cached = pool->buddy_cache[suballoc_type][o];
-            if (cached != NULL && !cached->in_use && cached->in_bucket &&
+            if (cached != NULL && cached->magic == KIRA_VKMEM_BLOCK_MAGIC_LIVE &&
+                !cached->in_use && cached->in_bucket &&
                 cached->type == suballoc_type && cached->size >= size) {
                 uint64_t cand_offset = 0u;
                 uint64_t cand_gran_pad = 0u;
@@ -1193,6 +1197,9 @@ kira_vkmem_status_t kira_vkmem_alloc(
             for (kira_vkmem_block_t *curr = pool->free_buckets[b];
                  curr != NULL;
                  curr = curr->free_next) {
+                if (curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE || curr->in_use) {
+                    return KIRA_VKMEM_ERR_CORRUPTED;
+                }
                 if (curr->size < size) {
                     continue;
                 }
@@ -1814,6 +1821,9 @@ static int8_t kira_vkmem_pressure_anomaly_i8(const kira_vkmem_pool_t *pool) {
         for (const kira_vkmem_block_t *curr = pool->free_buckets[hi_bucket];
              curr != NULL;
              curr = curr->free_next) {
+            if (curr->magic != KIRA_VKMEM_BLOCK_MAGIC_LIVE || curr->in_use) {
+                return 127;
+            }
             if (curr->size > largest_free) {
                 largest_free = curr->size;
             }

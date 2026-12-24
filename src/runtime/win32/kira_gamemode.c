@@ -1776,7 +1776,8 @@ void kira_gm_adpf_init(kira_gm_adpf_t *s, uint64_t target_ns) {
 /*
  * Contract: kira_gm_adpf_report_frame
  *   requires:   s != NULL and s->uclamp_min <= s->uclamp_max <= KIRA_GM_UCLAMP_MAX.
- *   ensures:    updates uclamp_min/uclamp_max within [0, KIRA_GM_UCLAMP_MAX] using 0-float fixed-point math.
+ *   ensures:    updates uclamp_min/uclamp_max within [0, KIRA_GM_UCLAMP_MAX] using 0-float fixed-point math;
+ *               saturates frames_reported at UINT64_MAX.
  *   terminates: constant time.
  *   effects:    mutates *s only.
  */
@@ -1791,7 +1792,9 @@ int kira_gm_adpf_report_frame(kira_gm_adpf_t *s,
     }
 
     s->thermal_throttled = thermal_throttled;
-    s->frames_reported++;
+    if (s->frames_reported < UINT64_MAX) {
+        s->frames_reported++;
+    }
 
     if (thermal_throttled) {
         s->uclamp_min = 0u;
@@ -2512,6 +2515,11 @@ _Static_assert(KIRA_GM_L3_LEDGER_CAP > 0u && KIRA_GM_L3_LEDGER_CAP <= 32u,
                "KIRA_GM_L3_LEDGER_CAP must remain compact");
 _Static_assert(KIRA_GM_L3_STARVE_THRESHOLD > 0u,
                "KIRA_GM_L3_STARVE_THRESHOLD must be positive");
+_Static_assert(INT8_MAX == 127 &&
+               (INT8_MAX + (16 * 2) + (int32_t)KIRA_GM_BOOST_CEIL) <= INT32_MAX,
+               "L3 affinity guard_score intermediate sum must not overflow int32_t");
+_Static_assert((uint64_t)KIRA_GM_BOOST_CEIL * (uint64_t)KIRA_GM_L3_UCLAMP_STEP <= UINT32_MAX,
+               "L3 affinity uclamp boost increment must not overflow uint32_t");
 
 typedef struct kira_gm_l3_affinity_req {
     uint64_t soft_affinity_mask;

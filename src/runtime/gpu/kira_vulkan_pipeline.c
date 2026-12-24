@@ -3720,6 +3720,118 @@ static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring
 }
 
 /* --------------------------------------------------------------------------
+ * Deterministic Bounded Replay / Fuzz Record Validation Helper
+ * -------------------------------------------------------------------------- */
+
+/*
+ * Contract: kira_vkpipe_replay_fuzz_records
+ *   requires:   dst != NULL (initialized slab store).
+ *   ensures:    replays deterministic bounded corrupted pipeline cache header,
+ *               record-size overflow/truncation, >4 MiB range-check (no 4 MiB
+ *               cap), and HMAC-bitflip vectors against dst; returns true iff
+ *               every malformed vector fails closed and valid >4 MiB range
+ *               checks succeed.
+ *   terminates: always (bounded fixed vector table, zero unbounded loops).
+ *   effects:    reads/validates against dst without mutating caller data on
+ *               rejected deserialization paths.
+ */
+static bool kira_vkpipe_replay_fuzz_records(kira_vkpipe_slab_store_t *dst) {
+    if (dst == NULL) {
+        return false;
+    }
+
+    const size_t min_frame = KIRA_VKPIPE_HEADER_SIZE +
+                             KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE;
+    const size_t buf_cap = min_frame + KIRA_VKPIPE_V2_RECORD_HDR_SIZE + 8u;
+    uint8_t frame[KIRA_VKPIPE_HEADER_SIZE +
+                  KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE +
+                  KIRA_VKPIPE_V2_RECORD_HDR_SIZE + 8u];
+    memset(frame, 0, sizeof(frame));
+
+    if (kira_vkpipe_hdr_build(frame,
+                              dst->header.vendor_id,
+                              dst->header.device_id,
+                              dst->header.pipeline_cache_uuid) != KIRA_VKPIPE_OK) {
+        return false;
+    }
+
+    /* Base V2 payload header: magic, ver, count=1, reserved=0. */
+    uint8_t *phdr = frame + KIRA_VKPIPE_HEADER_SIZE;
+    kira_vkpipe_write_le32(phdr + 0u, KIRA_VKPIPE_BLOB_MAGIC);
+    kira_vkpipe_write_le32(phdr + 4u, KIRA_VKPIPE_BLOB_FORMAT_VER_V2);
+    kira_vkpipe_write_le32(phdr + 8u, 1u);
+    kira_vkpipe_write_le32(phdr + 12u, 0u);
+
+    /* Base V2 record header: key(32), stage(4), size(4), blob_sha256(32). */
+    uint8_t *rhdr = phdr + KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE;
+    kira_vkpipe_write_le32(rhdr + 32u, KIRA_VKPIPE_STAGE_VERTEX);
+    kira_vkpipe_write_le32(rhdr + 36u, 8u);
+
+    size_t loaded = 0u;
+    kira_vkpipe_header_t parsed_hdr;
+
+    /* 1. Truncated Khronos header and NULL input must fail closed. */
+    if (kira_vkpipe_hdr_parse(frame, KIRA_VKPIPE_HEADER_SIZE - 1u, &parsed_hdr) !=
+            KIRA_VKPIPE_ERR_TRUNCATED ||
+        kira_vkpipe_hdr_parse(NULL, KIRA_VKPIPE_HEADER_SIZE, &parsed_hdr) !=
+            KIRA_VKPIPE_ERR_INVALID_ARG) {
+        return false;
+    }
+
+    /* 2. Deterministic replay/fuzz mutations of magic, version, count, reserved,
+     *    record size, and HMAC tag bytes. */
+    uint8_t work[sizeof(frame)];
+    for (uint32_t v = 0u; v < 8u; ++v) {
+        memcpy(work, frame, sizeof(frame));
+        uint8_t *wp = work + KIRA_VKPIPE_HEADER_SIZE;
+        uint8_t *wr = wp + KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE;
+        size_t test_len = buf_cap;
+        switch (v) {
+            case 0u:
+                kira_vkpipe_write_le32(wp + 0u, KIRA_VKPIPE_BLOB_MAGIC ^ 0xFFu);
+                break;
+            case 1u:
+                kira_vkpipe_write_le32(wp + 4u, KIRA_VKPIPE_BLOB_FORMAT_VER_V2 + 99u);
+                break;
+            case 2u:
+                kira_vkpipe_write_le32(wp + 8u, UINT32_MAX);
+                break;
+            case 3u:
+                kira_vkpipe_write_le32(wp + 12u, 1u);
+                break;
+            case 4u:
+                test_len = min_frame + KIRA_VKPIPE_V2_RECORD_HDR_SIZE - 1u;
+                break;
+            case 5u:
+                kira_vkpipe_write_le32(wr + 36u, UINT32_MAX);
+                break;
+            case 6u:
+                kira_vkpipe_write_le32(wr + 36u, (uint32_t)(6u * 1024u * 1024u));
+                break;
+            case 7u:
+            default:
+                wp[16u] ^= 0xA5u;
+                break;
+        }
+        if (kira_vkpipe_slab_deserialize(dst, work, test_len, true, &loaded) ==
+            KIRA_VKPIPE_OK) {
+            return false;
+        }
+    }
+
+    /* 3. Overflow-safe range validation must allow >4 MiB records (no 4 MiB cap)
+     *    and reject integer wraparound / out-of-bounds lengths. */
+    const size_t six_mib = 6u * 1024u * 1024u;
+    if (!kira_vkpipe_range_valid(min_frame, six_mib, min_frame + six_mib) ||
+        kira_vkpipe_range_valid(min_frame, six_mib, min_frame + six_mib - 1u) ||
+        kira_vkpipe_range_valid(SIZE_MAX - 15u, 32u, SIZE_MAX)) {
+        return false;
+    }
+
+    return true;
+}
+
+/* --------------------------------------------------------------------------
  * Built-in Layer-3 Selftest
  * -------------------------------------------------------------------------- */
 
@@ -3730,6 +3842,7 @@ static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring
  *               runtime state hashing, slab merge/remove, 256-bit HMAC tamper
  *               rejection, and deterministic malformed-descriptor replay vectors
  *               (truncated/overflowing counts, invalid state flags/reserved/samples),
+ *               plus bounded record header/size/HMAC replay fuzz checks,
  *               returning KIRA_VKPIPE_OK on pass.
  *   terminates: always (bounded fixed test vectors).
  *   effects:    allocates and destroys temporary HugePage slab stores.
@@ -4228,6 +4341,14 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             kira_vkpipe_slab_destroy(&store);
             return KIRA_VKPIPE_ERR_CORRUPT_DATA;
         }
+    }
+
+    /* 7. Deterministic bounded replay/fuzz record header, size, >4 MiB range,
+     *    and HMAC boundary checks. */
+    if (!kira_vkpipe_replay_fuzz_records(&dst)) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
     kira_vkpipe_slab_destroy(&dst);

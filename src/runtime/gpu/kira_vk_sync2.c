@@ -422,8 +422,9 @@ static inline bool vksync_deadline_expired(uint64_t deadline_ns, uint64_t now_ns
 /*
  * Contract: vksync_waiter_link_valid
  *   requires:   none (fail-closed on NULL pointers).
- *   ensures:    returns true iff w belongs to sem, has non-NULL next/prev pointers,
- *               has consistent self-link state, and satisfies prev->next == w && next->prev == w.
+ *   ensures:    returns true iff w belongs to sem (sem_id < KIRA_VKSYNC_MAX_SEMAPHORES),
+ *               w/next/prev are non-NULL and lock-bit-clean (aligned), has consistent
+ *               self-link state, and satisfies prev->next == w && next->prev == w.
  *   terminates: always (constant-time).
  *   effects:    none (pure).
  */
@@ -432,7 +433,12 @@ static inline bool vksync_waiter_link_valid(const kira_vksync_sem_t *sem,
     if (sem == NULL || w == NULL) {
         return false;
     }
-    if (w->sem_id != sem->id || w->next == NULL || w->prev == NULL) {
+    if (w->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || w->sem_id != sem->id ||
+        w->next == NULL || w->prev == NULL) {
+        return false;
+    }
+    if ((((uintptr_t)w | (uintptr_t)w->next | (uintptr_t)w->prev) &
+         KIRA_VKSYNC_RING_LOCK_BIT) != 0u) {
         return false;
     }
     if ((w->next == w) != (w->prev == w)) {
@@ -443,15 +449,18 @@ static inline bool vksync_waiter_link_valid(const kira_vksync_sem_t *sem,
 
 /*
  * Contract: waiter_ring_push
- *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL.
+ *   requires:   sem != NULL && w != NULL && w->next == NULL && w->prev == NULL &&
+ *               w->sem_id == sem->id < KIRA_VKSYNC_MAX_SEMAPHORES.
  *   ensures:    appends w to intrusive doubly-linked circular waiter ring under lock
- *               and returns true, or returns false fail-closed on lock timeout or
- *               corrupted existing ring head.
+ *               and returns true, or returns false fail-closed on misaligned pointer,
+ *               invalid sem_id, lock timeout, or corrupted existing ring head.
  *   terminates: always, bounded by KIRA_VKSYNC_RING_LOCK_MAX_ATTEMPTS.
  *   effects:    mutates sem->waiter_head and w->next/prev on success.
  */
 static bool waiter_ring_push(kira_vksync_sem_t *sem, kira_vksync_waiter_t *w) {
-    if (sem == NULL || w == NULL || w->next != NULL || w->prev != NULL) {
+    if (sem == NULL || w == NULL || w->next != NULL || w->prev != NULL ||
+        w->sem_id >= KIRA_VKSYNC_MAX_SEMAPHORES || w->sem_id != sem->id ||
+        (((uintptr_t)w) & KIRA_VKSYNC_RING_LOCK_BIT) != 0u) {
         return false;
     }
     kira_vksync_waiter_t *head = NULL;
@@ -1805,6 +1814,9 @@ static uint32_t kira_vksync_timer_wheel_poll(kira_vksync_timer_wheel_t *wheel,
         kira_vksync_wait_group_t *cur = wheel->buckets[b];
         uint32_t bucket_guard = 0u;
         while (cur != NULL && bucket_guard < 4096u) {
+            if (cur->wheel != wheel || cur->wheel_bucket != b) {
+                break;
+            }
             kira_vksync_wait_group_t *next = cur->wheel_next;
             if (vksync_deadline_expired(cur->deadline_ns, now_ns)) {
                 vksync_tw_unlink(wheel, cur);
@@ -3947,10 +3959,11 @@ static void vksync_queue_masks_reset(vksync_queue_masks_t *qm) {
 
 /*
  * Contract: vksync_queue_masks_record
- *   requires:   qm != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT, stage_mask valid for queue.
+ *   requires:   qm != NULL, queue < KIRA_VKSYNC_QUEUE_COUNT, stage_mask valid for queue,
+ *               access_mask containing only defined VK_ACCESS_2 bits.
  *   ensures:    lock-free atomic OR of stage_mask and access_mask into queue's mask
  *               slot and atomic increment of transition_count; returns false fail-closed
- *               on NULL, invalid queue, or invalid stage mask.
+ *               on NULL, invalid queue, invalid stage mask, or invalid access mask bits.
  *   terminates: always (O(1) lock-free atomics).
  *   effects:    atomically updates qm->stage_mask[queue], access_mask[queue], transition_count[queue].
  */
@@ -3961,7 +3974,8 @@ static bool vksync_queue_masks_record(vksync_queue_masks_t *qm,
     if (qm == NULL || (uint32_t)queue >= (uint32_t)KIRA_VKSYNC_QUEUE_COUNT) {
         return false;
     }
-    if (!kira_vksync_stage_valid_for_queue(queue, stage_mask)) {
+    if (!kira_vksync_stage_valid_for_queue(queue, stage_mask) ||
+        !vksync_access_valid_for_usage(KIRA_VKSYNC_USAGE_READ_WRITE, access_mask)) {
         return false;
     }
     const uint32_t qi = (uint32_t)queue;

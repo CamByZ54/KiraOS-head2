@@ -3448,7 +3448,7 @@ static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
  *               kira_huge_alloc_tier() buffer (KIRA_HUGE_TIER_2M when >= 2 MiB, else
  *               KIRA_HUGE_TIER_64K; NO 4 MiB cap, 0 >= 64 KiB stack frames).
  *               When log_buf != NULL, validates NT .LOG "regf"/Type==1/XOR checksum,
- *               Sequence1 == Sequence2, "DIRT" dirty-vector signature, and all dirty
+ *               Sequence1 == Sequence2 && log_seq1 >= seq1, "DIRT" dirty-vector signature, and all dirty
  *               512 B sector source/destination bounds before replaying any sector
  *               atomically into the staged copy (fail-closed, zero partial state on error).
  *               Verifies every "hbin" header and enforces allocated + freespace + 32u ==
@@ -3536,7 +3536,7 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
             rc = KIRA_REG_ERR_SYNTAX;
             goto fail;
         }
-        if (log_seq1 != log_seq2) {
+        if (log_seq1 != log_seq2 || log_seq1 < seq1) {
             rc = KIRA_REG_ERR_IO;
             goto fail;
         }
