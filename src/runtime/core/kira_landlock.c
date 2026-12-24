@@ -397,8 +397,9 @@ int kira_ll_prepare_enforcement(const kira_ll_ruleset_t *rs,
  *   requires:   raw_path is a NUL-terminated string, out_buf != NULL, out_cap >= 2.
  *   ensures:    on KIRA_LL_OK, out_buf holds a canonical absolute path without
  *               trailing slash (except "/"), repeated slashes, ".", "..",
- *               backslashes, control bytes (0x01..0x1F, 0x7F), or "%00", and
- *               strlen(out_buf) == *out_len < out_cap; on error, out_buf[0] = '\0'
+ *               backslashes, control bytes (0x01..0x1F, 0x7F), or percent-encoded
+ *               NUL/separator/dot bytes ("%00", "%2e", "%2f", "%5c", case-insensitive),
+ *               and strlen(out_buf) == *out_len < out_cap; on error, out_buf[0] = '\0'
  *               (when out_buf != NULL && out_cap >= 1) and *out_len = 0.
  *   terminates: linear scan of raw_path up to first NUL byte.
  *   effects:    writes out_buf and optional *out_len; zero heap allocation.
@@ -437,10 +438,17 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
                 out_buf[0] = '\0';
                 return KIRA_LL_ERR_INVALID_PATH;
             }
-            /* Reject percent-encoded NUL byte ("%00") */
-            if (uc == (unsigned char)'%' && p[1] == '0' && p[2] == '0') {
-                out_buf[0] = '\0';
-                return KIRA_LL_ERR_INVALID_PATH;
+            /* Reject percent-encoded NUL ("%00"), dot ("%2e"), slash ("%2f"),
+             * and backslash ("%5c") smuggling bytes (case-insensitive). */
+            if (uc == (unsigned char)'%' && p[1] != '\0') {
+                unsigned char h1 = kira_ll_ascii_tolower((unsigned char)p[1]);
+                unsigned char h2 = kira_ll_ascii_tolower((unsigned char)p[2]);
+                if ((h1 == '0' && h2 == '0') ||
+                    (h1 == '2' && (h2 == 'e' || h2 == 'f')) ||
+                    (h1 == '5' && h2 == 'c')) {
+                    out_buf[0] = '\0';
+                    return KIRA_LL_ERR_INVALID_PATH;
+                }
             }
             ++p;
         }
@@ -3562,7 +3570,8 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
 
     kira_ll_audit_entry_t *entries = (kira_ll_audit_entry_t *)tbl->arena_ptr;
     size_t idx = tbl->write_idx % tbl->capacity;
-    entries[idx].seq = tbl->total_events + 1U;
+    uint64_t next_seq = (tbl->total_events < UINT64_MAX) ? (tbl->total_events + 1U) : UINT64_MAX;
+    entries[idx].seq = next_seq;
     entries[idx].op = ev->op;
     entries[idx].decision = ev->decision;
     entries[idx].port = ev->port;
@@ -3572,7 +3581,7 @@ int kira_ll_audit_table_record(kira_ll_audit_table_t *tbl,
     entries[idx].req_rights = ev->req_rights;
 
     tbl->write_idx = (idx + 1U) % tbl->capacity;
-    ++tbl->total_events;
+    tbl->total_events = next_seq;
     if (ev->decision != KIRA_LL_ALLOW || verdict.block) {
         if (tbl->recent_denials < UINT32_MAX) {
             ++tbl->recent_denials;

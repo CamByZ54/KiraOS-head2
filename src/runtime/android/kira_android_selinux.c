@@ -1252,8 +1252,10 @@ static bool parse_ftype_token(const char *tok, kira_selinux_ftype_t *out) {
 
 /*
  * Contract: match_fc_rules_slice
- *   requires:   rules != NULL (when rule_count > 0), path != NULL, out_ctx != NULL.
- *   ensures:    normalizes path and returns most specific matching rule's context.
+ *   requires:   rules != NULL (when rule_count > 0), path != NULL, out_ctx != NULL,
+ *               ftype in [KIRA_SELINUX_FTYPE_ANY, KIRA_SELINUX_FTYPE_FIFO].
+ *   ensures:    normalizes path and returns most specific matching rule's context;
+ *               fails closed with KIRA_SELINUX_ERR_INVAL on invalid ftype.
  *   terminates: O(rule_count * KIRA_SELINUX_MAX_MATCH_STEPS).
  *   effects:    writes *out_ctx on KIRA_SELINUX_OK.
  */
@@ -1262,7 +1264,8 @@ static int match_fc_rules_slice(const kira_selinux_fc_rule_t *rules,
                                 const char *path,
                                 kira_selinux_ftype_t ftype,
                                 kira_selinux_ctx_t *out_ctx) {
-    if (!path || !out_ctx || (rule_count > 0U && !rules)) {
+    if (!path || !out_ctx || (rule_count > 0U && !rules) ||
+        ftype < KIRA_SELINUX_FTYPE_ANY || ftype > KIRA_SELINUX_FTYPE_FIFO) {
         return KIRA_SELINUX_ERR_INVAL;
     }
 
@@ -2948,6 +2951,7 @@ int kira_selinux_avc_arena_reserve(kira_selinux_avc_arena_t *avc, size_t min_ent
     avc->entries = (kira_selinux_avc_entry_t *)next_buf.ptr;
     avc->capacity = usable_bytes / sizeof(kira_selinux_avc_entry_t);
     avc->count = 0U;
+    avc->cached_seqno = 0ULL;
     avc->invalidations++;
     avc->hugepage_backed = next_buf.hugepage_hint;
     return KIRA_SELINUX_OK;
@@ -3651,6 +3655,8 @@ int kira_selinux_selftest(void) {
     }
     if (kira_selinux_fc_arena_add_rule(&fc_arena, "/bad", (kira_selinux_ftype_t)99,
                                        "u:object_r:system_file:s0") != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_fc_arena_match(&fc_arena, "/data/a]b",
+                                    (kira_selinux_ftype_t)99, &matched) != KIRA_SELINUX_ERR_INVAL ||
         kira_selinux_fc_arena_match(&fc_arena, "/data/../etc/passwd",
                                     KIRA_SELINUX_FTYPE_REG, &matched) != KIRA_SELINUX_ERR_INVAL ||
         kira_selinux_fc_arena_match(&fc_arena, "/data/\x01test",

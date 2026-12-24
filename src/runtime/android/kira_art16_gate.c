@@ -907,6 +907,7 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
 
         uint16_t gp_flags  = art16_rd16le(apk + pos + 6U);
         uint16_t method    = art16_rd16le(apk + pos + 8U);
+        uint32_t lfh_crc32 = art16_rd32le(apk + pos + 14U);
         uint32_t comp_sz   = art16_rd32le(apk + pos + 18U);
         uint32_t uncomp_sz = art16_rd32le(apk + pos + 22U);
         uint16_t name_len  = art16_rd16le(apk + pos + 26U);
@@ -958,7 +959,8 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
                 (comp_sz == uncomp_sz) &&
                 (kira_art16_verify_apk_so_offset((uint64_t)data_off,
                                                  (uint32_t)method,
-                                                 KIRA_ART16_PAGE_SIZE) == KIRA_ART16_OK);
+                                                 KIRA_ART16_PAGE_SIZE) == KIRA_ART16_OK) &&
+                (kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32);
 
             if (!so_offset_ok) {
                 rep.zip_offset_aligned = false;
@@ -2052,6 +2054,16 @@ int kira_art16_layer3_selftest(void) {
         kira_art16_scan_table_free(&scan_tbl);
         kira_art16_free_huge_buffer(&huge);
         return -15;
+    }
+
+    /* Tamper with the .so entry's LFH CRC32 and verify gate rejects it */
+    size_t so_lfh_pos = target_so_data_off - so_hdr_size;
+    apk[so_lfh_pos + 14U] ^= 0xFFU;
+    if (kira_art16_verify_apk_huge(&huge, off, &rep) != KIRA_ART16_ERR_ZIP_OFFSET ||
+        rep.zip_offset_aligned) {
+        kira_art16_scan_table_free(&scan_tbl);
+        kira_art16_free_huge_buffer(&huge);
+        return -41;
     }
 
     /* Misalign the .so payload inside the 5 MiB APK by adding 4 bytes of extra_len */

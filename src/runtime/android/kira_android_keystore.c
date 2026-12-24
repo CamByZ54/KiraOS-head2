@@ -2242,6 +2242,8 @@ static kira_aks_status_t aks_build_cert_chain_with_key(
     }
     if (root_attest_key == NULL || attest == NULL || out_chain == NULL ||
         attest->key_handle == 0U || !aks_valid_domain(attest->domain) ||
+        !aks_valid_alias(attest->alias) || !aks_valid_attrs(&attest->attrs) ||
+        attest->challenge_len > KIRA_AKS_MAX_CHALLENGE_LEN ||
         !aks_valid_boot_state(attest->verified_boot_state)) {
         return KIRA_AKS_ERR_INVAL;
     }
@@ -2315,12 +2317,15 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
             }
             uint32_t c_epoch = ((uint32_t)b[25] << 24) | ((uint32_t)b[26] << 16) |
                                ((uint32_t)b[27] << 8) | (uint32_t)b[28];
+            uint32_t c_boot_state = ((uint32_t)b[29] << 24) | ((uint32_t)b[30] << 16) |
+                                    ((uint32_t)b[31] << 8) | (uint32_t)b[32];
             if (c_tier != tier ||
                 c_domain != (uint32_t)chain->domain ||
                 c_uid != chain->uid ||
                 c_ns != (uint64_t)chain->namespace_id ||
                 c_handle != chain->key_handle ||
-                c_epoch != chain->anti_rollback_epoch) {
+                c_epoch != chain->anti_rollback_epoch ||
+                !aks_valid_boot_state((kira_aks_boot_state_t)c_boot_state)) {
                 return KIRA_AKS_ERR_ATTEST_FAIL;
             }
         }

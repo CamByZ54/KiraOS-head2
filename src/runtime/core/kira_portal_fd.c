@@ -1623,7 +1623,9 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
         if (errno == EOPNOTSUPP || errno == EISDIR || errno == EINVAL) {
             int fb_rc = commit_via_fallback_tmp(dirfd, dest_name, data, len);
             if (fb_rc == 0) {
-                g_picker_state.usn_seq++;
+                if (g_picker_state.usn_seq < UINT64_MAX) {
+                    g_picker_state.usn_seq++;
+                }
             } else if (fb_rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
                 g_picker_state.tmpfile_failures++;
             }
@@ -1661,7 +1663,9 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
         rc = -errno;
     }
     if (rc == 0) {
-        g_picker_state.usn_seq++;
+        if (g_picker_state.usn_seq < UINT64_MAX) {
+            g_picker_state.usn_seq++;
+        }
     } else if (rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
         g_picker_state.tmpfile_failures++;
     }
@@ -1824,13 +1828,19 @@ static int picker_parse_uri(const char *uri, uint8_t tok_out[16]) {
 /*
  * Truss contract: broker_leases_ptr
  *   requires:   broker != NULL.
- *   ensures:    returns typed lease array pointer iff broker is valid and initialized, else NULL.
+ *   ensures:    returns typed lease array pointer iff broker is valid, initialized, and
+ *               capacity fits within mapped_len when mmap-backed; else NULL.
  *   terminates: always (O(1)).
  *   effects:    none (pure).
  */
 static kira_picker_lease_t *broker_leases_ptr(const kira_portal_broker_t *broker) {
     if (broker == NULL || broker->magic != KIRA_PORTAL_BROKER_MAGIC ||
         broker->arena.ptr == NULL || broker->capacity == 0U) {
+        return NULL;
+    }
+    if (broker->arena.mapped_len > 0U &&
+        (!kira_huge_truss_range_valid(broker->arena.ptr, broker->arena.mapped_len) ||
+         broker->capacity > broker->arena.mapped_len / sizeof(kira_picker_lease_t))) {
         return NULL;
     }
     return (kira_picker_lease_t *)broker->arena.ptr;
@@ -2194,7 +2204,9 @@ int kira_portal_broker_mint_uri(kira_portal_broker_t *broker, int root_dirfd,
                               root_dirfd, rel_path, peer_uid, ttl_sec,
                               single_shot, uri_out, kind_out);
     if (rc == 0) {
-        g_picker_state.usn_seq++;
+        if (g_picker_state.usn_seq < UINT64_MAX) {
+            g_picker_state.usn_seq++;
+        }
         if (g_portal_audit.magic == KIRA_L3_BTREE_MAGIC) {
             (void)kira_l3_usn_append(&g_portal_audit, g_picker_state.usn_seq,
                                      1U, peer_uid, picker_now_mono_ns());

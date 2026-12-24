@@ -810,6 +810,22 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
                 memset(plan, 0, sizeof(*plan));
                 return KIRA_ELR_ERR_MALFORMED;
             }
+            if (p->p_align != 0ULL) {
+                if ((p->p_align & (p->p_align - 1ULL)) != 0ULL) {
+                    memset(plan, 0, sizeof(*plan));
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+                if (p->p_align > 1ULL &&
+                    (p->p_vaddr % p->p_align) != (p->p_offset % p->p_align)) {
+                    memset(plan, 0, sizeof(*plan));
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+            }
+            if ((p->p_vaddr & KIRA_ELR_PAGE_MASK) !=
+                (p->p_offset & KIRA_ELR_PAGE_MASK)) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_ELR_ERR_ALIGN;
+            }
             continue;
         }
 
@@ -1626,6 +1642,10 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
         if (use_phnum > KIRA_ELR_MAX_SEGMENTS) {
             size_t need = use_phnum * sizeof(kira_elr_phdr_t);
             if (!kira_huge_alloc_tier(need, kira_huge_select_tier(need), true, &tmp_phdr_buf)) {
+                return KIRA_ELR_ERR_NOMEM;
+            }
+            if (!kira_huge_truss_buf_valid(&tmp_phdr_buf, need)) {
+                kira_huge_free(&tmp_phdr_buf);
                 return KIRA_ELR_ERR_NOMEM;
             }
             parsed = (kira_elr_phdr_t *)tmp_phdr_buf.ptr;

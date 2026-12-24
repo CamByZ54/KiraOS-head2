@@ -1592,7 +1592,7 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
 
     const bool is_x86_64 = (insns[1].k == (uint32_t)AUDIT_ARCH_X86_64);
     const uint32_t nr_off = (uint32_t)offsetof(struct seccomp_data, nr);
-    bool seen_nr_load = false;
+    bool nr_in_acc = false;
     bool seen_x32_check = false;
 
     for (size_t pc = 0U; pc < len; ++pc) {
@@ -1605,10 +1605,9 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
         }
         if (is_x86_64 && pc >= arch_ok_pc) {
             if (f->code == (BPF_LD | BPF_W | BPF_ABS) && f->k == nr_off) {
-                seen_nr_load = true;
-            }
-            if (seen_nr_load && !seen_x32_check &&
-                f->k == (uint32_t)__X32_SYSCALL_BIT) {
+                nr_in_acc = true;
+            } else if (nr_in_acc && !seen_x32_check &&
+                       f->k == (uint32_t)__X32_SYSCALL_BIT) {
                 if (f->code == (BPF_JMP | BPF_JGE | BPF_K) ||
                     f->code == (BPF_JMP | BPF_JSET | BPF_K)) {
                     const size_t x32_tgt = pc + 1U + (size_t)f->jt;
@@ -1631,6 +1630,12 @@ int kira_seccomp_verify_filter(const struct sock_filter *insns,
                         }
                     }
                 }
+            }
+            if (!(f->code == (BPF_LD | BPF_W | BPF_ABS) && f->k == nr_off) &&
+                (BPF_CLASS(f->code) == BPF_LD ||
+                 BPF_CLASS(f->code) == BPF_ALU ||
+                 f->code == (BPF_MISC | BPF_TXA))) {
+                nr_in_acc = false;
             }
             if (!seen_x32_check &&
                 (f->code == (BPF_RET | BPF_A) ||
@@ -3325,7 +3330,7 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
             return KIRA_SECCOMP_ERR_ARGS;
         }
     }
-    if (verdict == SECCOMP_RET_ALLOW &&
+    if ((verdict & SECCOMP_RET_ACTION_FULL) == SECCOMP_RET_ALLOW &&
         (arena->hdr->effective_mask & required_mask) != required_mask) {
         return KIRA_SECCOMP_ERR_VERIFY;
     }

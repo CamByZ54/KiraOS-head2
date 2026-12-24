@@ -981,6 +981,9 @@ int kira_bbox_lsm_syscall_guard(int32_t syscall_nr,
                                 const kira_bbox_peer_cred_t *peer,
                                 const kira_bbox_peer_policy_t *policy,
                                 kira_bbox_anomaly_score_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
     if (!tel || !out) {
         return KIRA_BBOX_ERR_ARG;
     }
@@ -2212,6 +2215,8 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
         if (log->head != log->count || log->next_seq != (uint64_t)log->count) {
             return KIRA_BBOX_ERR_ANOMALY;
         }
+    } else if (log->next_seq < (uint64_t)KIRA_BBOX_AUDIT_LOG_CAP) {
+        return KIRA_BBOX_ERR_ANOMALY;
     }
     uint32_t start = (log->head + KIRA_BBOX_AUDIT_LOG_CAP - log->count) % KIRA_BBOX_AUDIT_LOG_CAP;
     uint64_t expected_prev = KIRA_BBOX_AUDIT_GENESIS_DIGEST;
@@ -2243,6 +2248,9 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
                               (uint64_t)rec->status_code ^
                               rec->seq;
         if (recomputed != rec->chain_digest) {
+            return KIRA_BBOX_ERR_ANOMALY;
+        }
+        if (rec->seq == UINT64_MAX) {
             return KIRA_BBOX_ERR_ANOMALY;
         }
         expected_prev = rec->chain_digest;

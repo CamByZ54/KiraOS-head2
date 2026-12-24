@@ -1549,7 +1549,8 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
             bool is_unix_dir = false;
             /* Reject Unix symlinks (symlink Zip-Slip) and special device entries */
             if ((ver_made_by >> 8U) == 3U) {
-                uint32_t unix_type = (ext_attr >> 16U) & 0170000U;
+                uint32_t unix_mode = ext_attr >> 16U;
+                uint32_t unix_type = unix_mode & 0170000U;
                 if (unix_type == 0120000U) {
                     check->has_zip_slip = true;
                     wd_record_offending_entry(check->offending_entry,
@@ -1559,6 +1560,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                     goto cleanup;
                 }
                 if (unix_type != 0U && unix_type != 0100000U && unix_type != 0040000U) {
+                    res = KIRA_WAYDROID_ERR_BAD_APK;
+                    goto cleanup;
+                }
+                if ((unix_mode & 0006000U) != 0U) {
                     res = KIRA_WAYDROID_ERR_BAD_APK;
                     goto cleanup;
                 }
@@ -4004,6 +4009,17 @@ kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
         (void)close(fd);
         kira_huge_free(arena);
         return KIRA_WAYDROID_ERR_IO;
+    }
+
+    {
+        const uint8_t *staged = (const uint8_t *)arena->ptr;
+        if (check.file_size < 22ULL ||
+            staged[0] != 0x50U || staged[1] != 0x4BU ||
+            staged[2] != 0x03U || staged[3] != 0x04U) {
+            (void)close(fd);
+            kira_huge_free(arena);
+            return KIRA_WAYDROID_ERR_BAD_APK;
+        }
     }
 
     (void)close(fd);

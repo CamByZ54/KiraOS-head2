@@ -3386,30 +3386,39 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
                         continue; /* fail-closed: do not parse truncated status line */
                     }
                     if (strncmp(line, "Seccomp:", 8U) == 0) {
-                        errno = 0;
-                        char *endp = NULL;
-                        long val = strtol(line + 8, &endp, 10);
-                        if (errno == 0 && endp != line + 8 && val >= 0L && val <= 2L) {
-                            while (*endp != '\0' && isspace((unsigned char)*endp)) {
-                                endp++;
+                        const char *vp = line + 8;
+                        while (*vp == ' ' || *vp == '\t') {
+                            vp++;
+                        }
+                        uint32_t val = 0U;
+                        if (parse_u32_decimal(&vp, 2U, &val) == 0) {
+                            while (*vp != '\0' && isspace((unsigned char)*vp)) {
+                                vp++;
                             }
-                            if (*endp == '\0') {
+                            if (*vp == '\0') {
                                 out->seccomp_mode = (uint8_t)val;
                             }
                         }
                     } else if (strncmp(line, "NoNewPrivs:", 11U) == 0) {
-                        errno = 0;
-                        char *endp = NULL;
-                        long val = strtol(line + 11, &endp, 10);
-                        if (errno == 0 && endp != line + 11 && (val == 0L || val == 1L)) {
-                            while (*endp != '\0' && isspace((unsigned char)*endp)) {
-                                endp++;
+                        const char *vp = line + 11;
+                        while (*vp == ' ' || *vp == '\t') {
+                            vp++;
+                        }
+                        uint32_t val = 0U;
+                        if (parse_u32_decimal(&vp, 1U, &val) == 0) {
+                            while (*vp != '\0' && isspace((unsigned char)*vp)) {
+                                vp++;
                             }
-                            if (*endp == '\0') {
-                                out->no_new_privs = (val == 1L);
+                            if (*vp == '\0') {
+                                out->no_new_privs = (val == 1U);
                             }
                         }
                     }
+                }
+                if (ferror(fp)) {
+                    out->parsed_status = false;
+                    out->seccomp_mode = 0U;
+                    out->no_new_privs = false;
                 }
                 fclose(fp);
             } else {
