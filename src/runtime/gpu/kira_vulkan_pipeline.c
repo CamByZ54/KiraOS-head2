@@ -1905,21 +1905,31 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
 }
 
 /*
- * Contract: kira_vkpipe_slab_deserialize
- *   requires:   store != NULL && in_buf != NULL.
+ * Contract: kira_vkpipe_slab_deserialize_impl
+ *   requires:   store != NULL && in_buf != NULL; fail_after_n == UINT32_MAX
+ *               for normal operation (else forces KIRA_VKPIPE_ERR_NO_MEM after
+ *               fail_after_n staged entries for selftest verification).
  *   ensures:    verifies header, GPU match (if requested), domain-separated keyed
  *               256-bit HMAC-SHA256 (constant-time), overflow-safe entry_count
  *               and record bounds, valid stage_mask, non-zero blob_size,
- *               per-blob SHA-256, and duplicate keys before loading into slab store.
+ *               per-blob SHA-256, and duplicate keys; populates a staging
+ *               kira_vkpipe_slab_store_t on 2 MiB HugePage slabs (stack < 1 KiB,
+ *               no 4 MiB cap), validates kira_huge_truss_buf_valid and the
+ *               entry-count/byte invariants, and commits by swapping header,
+ *               bucket, and slab pointers atomically on success. On any error,
+ *               destroys staging and leaves *store bitwise unchanged.
  *   terminates: always, in O(in_len) steps.
- *   effects:    populates store and writes *out_loaded (if non-NULL).
+ *   effects:    on KIRA_VKPIPE_OK replaces *store with staging, destroys the
+ *               prior store allocations, and writes *out_loaded (if non-NULL);
+ *               on error leaves *store untouched and *out_loaded == 0.
  */
-kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
+static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
     kira_vkpipe_slab_store_t *store,
     const uint8_t *in_buf,
     size_t in_len,
     bool require_gpu_match,
-    size_t *out_loaded) {
+    size_t *out_loaded,
+    uint32_t fail_after_n) {
     if (out_loaded != NULL) {
         *out_loaded = 0u;
     }
@@ -2065,28 +2075,84 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
+    /* Phase 1: Stage entries in an isolated 2 MiB HugePage-backed store. */
+    kira_vkpipe_slab_store_t staging;
+    st = kira_vkpipe_slab_init(
+        &staging,
+        store->header.vendor_id,
+        store->header.device_id,
+        store->header.pipeline_cache_uuid,
+        store->max_entries,
+        store->max_bytes);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
     pos = records_offset;
     size_t loaded = 0u;
     for (uint32_t i = 0u; i < entry_count; ++i) {
+        if (fail_after_n != UINT32_MAX && i == fail_after_n) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
         const uint8_t *key_sha256 = in_buf + pos + 0u;
         uint32_t stage_mask       = kira_vkpipe_read_le32(in_buf + pos + 32u);
         uint32_t blob_size        = kira_vkpipe_read_le32(in_buf + pos + 36u);
         pos += KIRA_VKPIPE_V2_RECORD_HDR_SIZE;
 
         kira_vkpipe_status_t put_st = kira_vkpipe_slab_put(
-            store, key_sha256, stage_mask, in_buf + pos, (size_t)blob_size);
+            &staging, key_sha256, stage_mask, in_buf + pos, (size_t)blob_size);
         if (put_st == KIRA_VKPIPE_OK) {
             loaded++;
         } else if (put_st != KIRA_VKPIPE_ERR_TOO_LARGE) {
+            kira_vkpipe_slab_destroy(&staging);
             return put_st;
         }
         pos += (size_t)blob_size;
     }
 
+    size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
+    if (staging.buckets == NULL ||
+        staging.bucket_count == 0u ||
+        !kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        staging.entry_count > staging.max_entries ||
+        staging.entry_count > loaded ||
+        staging.used_bytes > staging.max_bytes) {
+        kira_vkpipe_slab_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Phase 2: Atomic commit swap; prior store is freed only after swap. */
+    kira_vkpipe_slab_store_t old_store = *store;
+    *store = staging;
+    kira_vkpipe_slab_destroy(&old_store);
+
     if (out_loaded != NULL) {
         *out_loaded = loaded;
     }
     return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_deserialize
+ *   requires:   store != NULL && in_buf != NULL.
+ *   ensures:    transactionally deserializes a verified v2 slab image via a
+ *               2-phase staging commit on 2 MiB HugePage slabs (stack < 1 KiB,
+ *               no 4 MiB cap), checking kira_huge_truss_buf_valid and entry
+ *               count/byte invariants before swapping header/bucket/slab
+ *               pointers. On any error, *store stays bitwise unchanged.
+ *   terminates: always, in O(in_len) steps.
+ *   effects:    commits staging into *store and writes *out_loaded (if non-NULL)
+ *               on KIRA_VKPIPE_OK; leaves *store untouched on failure.
+ */
+kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
+    kira_vkpipe_slab_store_t *store,
+    const uint8_t *in_buf,
+    size_t in_len,
+    bool require_gpu_match,
+    size_t *out_loaded) {
+    return kira_vkpipe_slab_deserialize_impl(
+        store, in_buf, in_len, require_gpu_match, out_loaded, UINT32_MAX);
 }
 
 /* --------------------------------------------------------------------------
@@ -3911,7 +3977,22 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
     }
     size_t loaded = 0u;
     if (kira_vkpipe_slab_deserialize(&dst, ser_buf, written, true, &loaded) != KIRA_VKPIPE_OK ||
-        loaded != 2u) {
+        loaded != 2u ||
+        !kira_vkpipe_slab_contains(&dst, k1) ||
+        !kira_vkpipe_slab_contains(&dst, k2)) {
+        kira_vkpipe_slab_destroy(&dst);
+        kira_vkpipe_slab_destroy(&store);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Force mid-loop staging failure and verify prior store stays bitwise unchanged */
+    kira_vkpipe_slab_store_t dst_before = dst;
+    loaded = 99u;
+    if (kira_vkpipe_slab_deserialize_impl(&dst, ser_buf, written, true, &loaded, 1u) !=
+            KIRA_VKPIPE_ERR_NO_MEM ||
+        loaded != 0u ||
+        memcmp(&dst, &dst_before, sizeof(dst)) != 0 ||
+        !kira_vkpipe_slab_contains(&dst, k1)) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;

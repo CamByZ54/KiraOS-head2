@@ -4947,13 +4947,310 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_verify_replay(
     return KIRA_DXVK_OK;
 }
 
+/* ========================================================================== */
+/* Surface State Tracker & Coalesced Batch Flush (Study 155)                  */
+/* ========================================================================== */
+
+#define KIRA_DXVK_SURF_TRACKER_CAP 256U
+
+typedef struct {
+    uint32_t surface_id;           /* 0 == empty slot */
+    uint32_t last_post_state_mask; /* last committed post_state_mask */
+    uint64_t last_seq_id;          /* sequence ID of last commit */
+    uint8_t  occupied;             /* 0 == empty, 1 == occupied */
+    uint8_t  reserved[7];
+} kira_dxvk_surface_state_entry_t;
+
+typedef struct {
+    kira_dxvk_surface_state_entry_t slots[KIRA_DXVK_SURF_TRACKER_CAP];
+    uint32_t                        count;
+    uint32_t                        coalesced_batches;
+    uint64_t                        committed_records;
+    int8_t                          last_batch_pressure_i8;
+    uint8_t                         reclaim_triggered;
+    uint8_t                         reserved[2];
+    uint8_t                         last_batch_digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+} kira_dxvk_surface_state_tracker_t;
+
+typedef struct {
+    uint16_t       opcode;
+    uint16_t       width_px;
+    uint16_t       height_px;
+    uint16_t       reserved;
+    uint32_t       surface_id;
+    uint32_t       pre_state_mask;
+    uint32_t       post_state_mask;
+    uint32_t       flags;
+    const uint8_t *payload;
+    uint32_t       payload_bytes;
+} kira_dxvk_batch_item_t;
+
+typedef struct {
+    uint32_t submitted_count;
+    uint32_t committed_count;
+    uint32_t coalesced_group_count;
+    int8_t   batch_cost_i8;
+    int8_t   pressure_i8;
+    uint8_t  reclaim_triggered;
+    uint8_t  reserved;
+    uint8_t  batch_proof_digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+} kira_dxvk_batch_flush_report_t;
+
+_Static_assert(sizeof(kira_dxvk_surface_state_tracker_t) < 65536U,
+               "kira_dxvk_surface_state_tracker_t exceeds 64 KiB stack guard");
+_Static_assert((KIRA_DXVK_SURF_TRACKER_CAP & (KIRA_DXVK_SURF_TRACKER_CAP - 1U)) == 0U,
+               "KIRA_DXVK_SURF_TRACKER_CAP must be a power of two");
+
+/*
+ * Contract: dxvk_surface_tracker_slot_find
+ *   requires:   tracker != NULL, surface_id != 0, out_idx != NULL.
+ *   ensures:    performs bounded linear probing in the fixed open-addressed table.
+ *               Returns true with *out_idx pointing to the matching occupied slot,
+ *               or false with *out_idx set to the first empty slot (or
+ *               KIRA_DXVK_SURF_TRACKER_CAP when full).
+ *   terminates: bounded by KIRA_DXVK_SURF_TRACKER_CAP iterations.
+ *   effects:    writes *out_idx only.
+ */
+static bool dxvk_surface_tracker_slot_find(const kira_dxvk_surface_state_tracker_t *tracker,
+                                           uint32_t surface_id,
+                                           uint32_t *out_idx) {
+    uint32_t mask = KIRA_DXVK_SURF_TRACKER_CAP - 1U;
+    uint32_t idx = (surface_id * 2654435761U) & mask;
+    uint32_t first_empty = KIRA_DXVK_SURF_TRACKER_CAP;
+
+    for (uint32_t probe = 0U; probe < KIRA_DXVK_SURF_TRACKER_CAP; ++probe) {
+        const kira_dxvk_surface_state_entry_t *e = &tracker->slots[idx];
+        if (e->occupied == 0U) {
+            if (first_empty == KIRA_DXVK_SURF_TRACKER_CAP) {
+                first_empty = idx;
+            }
+            break;
+        }
+        if (e->surface_id == surface_id) {
+            *out_idx = idx;
+            return true;
+        }
+        idx = (idx + 1U) & mask;
+    }
+
+    *out_idx = first_empty;
+    return false;
+}
+
+/*
+ * Contract: dxvk_cmd_ops_coalesceable
+ *   requires:   none.
+ *   ensures:    returns true iff two adjacent BARRIER/DRAW/COPY operations target
+ *               the same surface_id with continuous state masks (prev_post == next_pre)
+ *               and either share the same opcode or transition BARRIER -> DRAW/COPY.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool dxvk_cmd_ops_coalesceable(uint16_t prev_op,
+                                      uint32_t prev_surf,
+                                      uint32_t prev_post,
+                                      uint16_t next_op,
+                                      uint32_t next_surf,
+                                      uint32_t next_pre) {
+    if (prev_surf == 0U || prev_surf != next_surf || prev_post != next_pre) {
+        return false;
+    }
+    bool prev_ok = (prev_op == KIRA_DXVK_CMD_OP_BARRIER ||
+                    prev_op == KIRA_DXVK_CMD_OP_DRAW ||
+                    prev_op == KIRA_DXVK_CMD_OP_COPY);
+    bool next_ok = (next_op == KIRA_DXVK_CMD_OP_BARRIER ||
+                    next_op == KIRA_DXVK_CMD_OP_DRAW ||
+                    next_op == KIRA_DXVK_CMD_OP_COPY);
+    if (!prev_ok || !next_ok) {
+        return false;
+    }
+    if (prev_op == next_op) {
+        return true;
+    }
+    return prev_op == KIRA_DXVK_CMD_OP_BARRIER &&
+           (next_op == KIRA_DXVK_CMD_OP_DRAW || next_op == KIRA_DXVK_CMD_OP_COPY);
+}
+
+/*
+ * Contract: kira_dxvk_cmd_chain_flush_batch
+ *   requires:   chain != NULL with initialized tail slab, tracker != NULL,
+ *               out_report != NULL, and items != NULL when item_count > 0.
+ *   ensures:    validates every item's dims/masks and verifies pre_state_mask matches
+ *               live surface state in a scratch copy before committing any record
+ *               (fail-closed on mismatch or table full, leaving chain and tracker
+ *               unchanged). On success, appends all records to chain (no 4 MiB cap),
+ *               coalesces compatible adjacent BARRIER/DRAW/COPY items into grouped
+ *               SHA-1 batch proof digest, updates 0-float INT8 pressure_i8 cost and
+ *               triggers unused tail reclaim when pressure_i8 or batch cost >= 96.
+ *   terminates: bounded by item_count * (KIRA_DXVK_SURF_TRACKER_CAP + payload SHA-1).
+ *   effects:    mutates *chain, *tracker, and *out_report on success; may reclaim
+ *               unused physical tail pages via MADV_DONTNEED.
+ */
+static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
+    kira_dxvk_cmd_chain_t *chain,
+    kira_dxvk_surface_state_tracker_t *tracker,
+    const kira_dxvk_batch_item_t *items,
+    uint32_t item_count,
+    kira_dxvk_batch_flush_report_t *out_report) {
+    if (out_report != NULL) {
+        memset(out_report, 0, sizeof(*out_report));
+    }
+    if (chain == NULL || chain->tail == NULL || chain->tail->buf.ptr == NULL ||
+        tracker == NULL || out_report == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (item_count > 0U && items == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (item_count == 0U) {
+        out_report->pressure_i8 = chain->pressure_i8;
+        return KIRA_DXVK_OK;
+    }
+
+    /* Phase 1: validate all items and verify pre_state_mask continuity fail-closed. */
+    kira_dxvk_surface_state_tracker_t scratch = *tracker;
+    for (uint32_t i = 0U; i < item_count; ++i) {
+        const kira_dxvk_batch_item_t *it = &items[i];
+        if (it->payload_bytes > 0U && it->payload == NULL) {
+            return KIRA_DXVK_ERR_INVALID_ARG;
+        }
+        kira_dxvk_status_t st = dxvk_surface_validate_dims_and_masks(
+            it->opcode, it->surface_id, it->pre_state_mask, it->post_state_mask,
+            it->width_px, it->height_px, it->flags);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+        uint32_t slot_idx = 0U;
+        bool found = dxvk_surface_tracker_slot_find(&scratch, it->surface_id, &slot_idx);
+        if (found) {
+            if (scratch.slots[slot_idx].last_post_state_mask != it->pre_state_mask) {
+                return KIRA_DXVK_ERR_INVALID_VALUE;
+            }
+        } else {
+            if (slot_idx >= KIRA_DXVK_SURF_TRACKER_CAP) {
+                return KIRA_DXVK_ERR_TABLE_FULL;
+            }
+            scratch.slots[slot_idx].surface_id = it->surface_id;
+            scratch.slots[slot_idx].occupied = 1U;
+            scratch.count += 1U;
+        }
+        scratch.slots[slot_idx].last_post_state_mask = it->post_state_mask;
+    }
+
+    /* Phase 2: commit records, coalesce adjacent BARRIER/DRAW/COPY, compute proof digest. */
+    kira_dxvk_sha1_ctx_t batch_ctx;
+    sha1_ctx_init(&batch_ctx);
+    kira_dxvk_status_t st = sha1_ctx_update(&batch_ctx, chain->chain_hash,
+                                            KIRA_DXVK_SHA1_DIGEST_SIZE);
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+    uint8_t count_enc[4];
+    write_u32_le(count_enc, item_count);
+    st = sha1_ctx_update(&batch_ctx, count_enc, sizeof(count_enc));
+    if (st != KIRA_DXVK_OK) {
+        return st;
+    }
+
+    uint16_t prev_op = 0U;
+    uint32_t prev_surf = 0U;
+    uint32_t prev_post = 0U;
+    bool has_prev = false;
+    uint32_t groups = 0U;
+    uint64_t total_payload = 0ULL;
+
+    for (uint32_t i = 0U; i < item_count; ++i) {
+        const kira_dxvk_batch_item_t *it = &items[i];
+        kira_dxvk_cmd_record_t rec;
+        st = kira_dxvk_cmd_chain_append(chain, it->opcode, it->surface_id,
+                                        it->pre_state_mask, it->post_state_mask,
+                                        it->width_px, it->height_px, it->flags,
+                                        it->payload, it->payload_bytes, &rec);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+
+        if (!has_prev || !dxvk_cmd_ops_coalesceable(prev_op, prev_surf, prev_post,
+                                                    it->opcode, it->surface_id,
+                                                    it->pre_state_mask)) {
+            groups += 1U;
+        }
+        prev_op = it->opcode;
+        prev_surf = it->surface_id;
+        prev_post = it->post_state_mask;
+        has_prev = true;
+
+        uint32_t slot_idx = 0U;
+        if (dxvk_surface_tracker_slot_find(&scratch, it->surface_id, &slot_idx)) {
+            scratch.slots[slot_idx].last_seq_id = rec.seq_id;
+        }
+
+        if ((uint64_t)it->payload_bytes <= UINT64_MAX - total_payload) {
+            total_payload += (uint64_t)it->payload_bytes;
+        } else {
+            total_payload = UINT64_MAX;
+        }
+
+        uint8_t item_enc[28];
+        write_u32_le(item_enc + 0U, groups);
+        write_u64_le_l5(item_enc + 4U, rec.seq_id);
+        write_u16_le(item_enc + 12U, rec.opcode);
+        write_u16_le(item_enc + 14U, 0U);
+        write_u32_le(item_enc + 16U, rec.surface_id);
+        write_u32_le(item_enc + 20U, rec.pre_state_mask);
+        write_u32_le(item_enc + 24U, rec.post_state_mask);
+
+        st = sha1_ctx_update(&batch_ctx, item_enc, sizeof(item_enc));
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+        st = sha1_ctx_update(&batch_ctx, rec.replay_hash, KIRA_DXVK_SHA1_DIGEST_SIZE);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+    }
+
+    uint8_t digest[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    sha1_ctx_final(&batch_ctx, digest);
+
+    uint32_t capped_payload = (total_payload > (uint64_t)UINT32_MAX)
+                                  ? UINT32_MAX
+                                  : (uint32_t)total_payload;
+    int8_t cost_i8 = dxvk_cmd_translation_cost_i8(prev_op, capped_payload,
+                                                  chain->tail->capacity_bytes,
+                                                  chain->slab_count,
+                                                  chain->pressure_i8);
+    uint8_t reclaimed = 0U;
+    if (chain->pressure_i8 >= 96 || cost_i8 >= 96) {
+        dxvk_cmd_slab_reclaim_unused_tail(chain->tail);
+        reclaimed = 1U;
+    }
+
+    scratch.coalesced_batches += 1U;
+    scratch.committed_records += (uint64_t)item_count;
+    scratch.last_batch_pressure_i8 = chain->pressure_i8;
+    scratch.reclaim_triggered = reclaimed;
+    memcpy(scratch.last_batch_digest, digest, sizeof(digest));
+    *tracker = scratch;
+
+    out_report->submitted_count = item_count;
+    out_report->committed_count = item_count;
+    out_report->coalesced_group_count = groups;
+    out_report->batch_cost_i8 = cost_i8;
+    out_report->pressure_i8 = chain->pressure_i8;
+    out_report->reclaim_triggered = reclaimed;
+    memcpy(out_report->batch_proof_digest, digest, sizeof(digest));
+    return KIRA_DXVK_OK;
+}
+
 /*
  * Contract: kira_dxvk_cmd_chain_selftest
  *   requires:   none.
  *   ensures:    verifies chained 2 MiB HugePage arena allocation, 64 B record alignment,
  *               pre/post surface state mask and 4x4 DXT validation, automatic multi-slab
- *               chaining past 2 MiB (no 4 MiB cap), intact replay hash verification, and
- *               fail-closed tamper detection (0 = pass).
+ *               chaining past 2 MiB (no 4 MiB cap), intact replay hash verification,
+ *               fail-closed tamper detection, and surface state tracker batch coalescing
+ *               with pre_state_mask mismatch rejection (0 = pass).
  *   terminates: bounded by fixed test iterations.
  *   effects:    allocates and frees chained HugePage test slabs and a temporary heap payload.
  */
@@ -5071,6 +5368,40 @@ static int kira_dxvk_cmd_chain_selftest(void) {
         dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, 0U, (uint64_t)KIRA_HUGEPAGE_SIZE, 0ULL, 0) != 127 ||
         dxvk_cmd_translation_cost_i8(KIRA_DXVK_CMD_OP_DRAW, 0U, (uint64_t)KIRA_HUGEPAGE_SIZE, 1ULL, -1) != 127) {
         rc = -210;
+        goto cleanup;
+    }
+
+    /* Study 155: surface state tracker + coalescing batch flush selftest. */
+    kira_dxvk_surface_state_tracker_t tracker;
+    memset(&tracker, 0, sizeof(tracker));
+    kira_dxvk_batch_flush_report_t report;
+    const kira_dxvk_batch_item_t good_batch[3] = {
+        { KIRA_DXVK_CMD_OP_BARRIER, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_UNDEFINED, KIRA_DXVK_SURF_STATE_COPY_DST,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U },
+        { KIRA_DXVK_CMD_OP_COPY, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_COPY_DST, KIRA_DXVK_SURF_STATE_SHADER_READ,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U },
+        { KIRA_DXVK_CMD_OP_COPY, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_SHADER_READ, KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U }
+    };
+    if (kira_dxvk_cmd_chain_flush_batch(&chain, &tracker, good_batch, 3U, &report) != KIRA_DXVK_OK ||
+        report.committed_count != 3U || report.coalesced_group_count != 1U ||
+        tracker.committed_records != 3ULL || tracker.coalesced_batches != 1U ||
+        tracker.count != 1U || report.batch_cost_i8 < 0) {
+        rc = -211;
+        goto cleanup;
+    }
+    const uint64_t recs_before_bad = chain.total_records;
+    const kira_dxvk_batch_item_t bad_batch[1] = {
+        { KIRA_DXVK_CMD_OP_DRAW, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_SHADER_READ, KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U }
+    };
+    if (kira_dxvk_cmd_chain_flush_batch(&chain, &tracker, bad_batch, 1U, &report) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        chain.total_records != recs_before_bad || tracker.committed_records != 3ULL) {
+        rc = -212;
         goto cleanup;
     }
 

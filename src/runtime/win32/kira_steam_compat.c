@@ -4095,13 +4095,296 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
     return (int)KIRA_STEAM_ENV_OK;
 }
 
+/* -------------------------------------------------------------------------
+ * Study 155 Layer-3: Dual-Pass Restricted-SID Token & LPC/ALPC Port Gate
+ * ------------------------------------------------------------------------- */
+
+enum {
+    KIRA_LPCP_VALIDATE_REASON_OK = 0U,
+    KIRA_LPCP_VALIDATE_REASON_BAD_SIZE = 1U,
+    KIRA_LPCP_VALIDATE_REASON_BAD_TYPE = 2U,
+    KIRA_LPCP_VALIDATE_REASON_BAD_QOS = 3U,
+    KIRA_LPCP_VALIDATE_REASON_INHERIT_FORBIDDEN = 4U,
+    KIRA_LPCP_VALIDATE_REASON_NULL = 5U
+};
+
+enum {
+    KIRA_NT_GATE_OK = 0,
+    KIRA_NT_GATE_ERR_ARGS = -1,
+    KIRA_NT_GATE_ERR_DENY_ACE = -2,
+    KIRA_NT_GATE_ERR_NO_ALLOW = -3,
+    KIRA_NT_GATE_ERR_RESTRICTED_MISS = -4,
+    KIRA_NT_GATE_ERR_LPC_FRAME = -5
+};
+
+enum {
+    KIRA_NT_ACE_ALLOW = 0U,
+    KIRA_NT_ACE_DENY = 1U
+};
+
+typedef struct kira_nt_ace_l3 {
+    uint64_t sid_hash;
+    uint32_t access_mask;
+    uint8_t ace_type;
+    uint8_t pad[3];
+} kira_nt_ace_l3_t;
+
+typedef struct kira_nt_token_l3 {
+    const uint64_t *normal_sids;
+    size_t normal_sid_count;
+    const uint64_t *restricted_sids;
+    size_t restricted_sid_count;
+    uint8_t is_restricted;
+    uint8_t pad[7];
+} kira_nt_token_l3_t;
+
+typedef struct kira_nt_lpc_frame_l3 {
+    size_t header_len;
+    size_t data_len;
+    size_t total_len;
+    size_t max_frame_len;
+    uint16_t msg_type;
+    uint8_t qos_impersonation_level;
+    uint8_t qos_context_mode;
+    uint8_t qos_effective_only;
+    uint8_t port_inheritable;
+    uint8_t pad[2];
+} kira_nt_lpc_frame_l3_t;
+
+typedef struct kira_nt_gate_audit_l3 {
+    int32_t status;
+    uint32_t lpcp_reason;
+    uint32_t pass1_granted;
+    uint32_t pass2_granted;
+    uint32_t effective_granted;
+    uint32_t deny_hit;
+    int8_t sandbox_risk_i8;
+    uint8_t pad[7];
+    uint64_t proof_hash;
+} kira_nt_gate_audit_l3_t;
+
+/*
+ * Contract: kira_nt_fnv1a_mix_u64
+ *   requires:   none.
+ *   ensures:    folds all 8 little-endian bytes of value into FNV-1a 64-bit hash.
+ *   terminates: constant time (8 iterations).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_nt_fnv1a_mix_u64(uint64_t hash, uint64_t value) {
+    const uint64_t fnv_prime = 1099511628211ULL;
+    for (uint32_t i = 0U; i < 8U; i++) {
+        hash = (hash ^ (uint64_t)((value >> (i * 8U)) & 0xFFU)) * fnv_prime;
+    }
+    return hash;
+}
+
+/*
+ * Contract: kira_nt_sid_in_list
+ *   requires:   if count > 0 then sids != NULL.
+ *   ensures:    returns true iff target_sid appears in sids[0..count).
+ *   terminates: bounded by count.
+ *   effects:    none (pure read-only scan).
+ */
+static bool kira_nt_sid_in_list(const uint64_t *sids, size_t count, uint64_t target_sid) {
+    if (sids == NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        if (sids[i] == target_sid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_nt_port_and_token_gate_l3
+ *   requires:   out_audit != NULL; token, dacl, and frame may be NULL (fail-closed).
+ *               if dacl_count > 0 then dacl != NULL; if token->normal_sid_count > 0
+ *               then token->normal_sids != NULL; if token->restricted_sid_count > 0
+ *               then token->restricted_sids != NULL.
+ *   ensures:    validates LPC/ALPC frame geometry, message type, QoS policy, and
+ *               non-inheritable port invariant (LPCP_VALIDATE_REASON_* semantics);
+ *               performs dual-pass restricted-SID ACL evaluation (Pass 1 normal
+ *               SIDs, Pass 2 RestrictedSids intersection, DenyAce fail-closed);
+ *               computes 0-float INT8 sandbox_risk_i8 (127 strictly on deny,
+ *               [0, 126] on allow) and deterministic FNV-1a 64-bit proof_hash.
+ *               Uses <= 4 KiB stack, 0 B .bss, and zero floating-point ops.
+ *   terminates: bounded by dacl_count * (normal_sid_count + restricted_sid_count).
+ *   effects:    mutates *out_audit.
+ */
+static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
+                                          const kira_nt_ace_l3_t *dacl,
+                                          size_t dacl_count,
+                                          uint32_t desired_access,
+                                          const kira_nt_lpc_frame_l3_t *frame,
+                                          kira_nt_gate_audit_l3_t *out_audit) {
+    if (out_audit == NULL) {
+        return KIRA_NT_GATE_ERR_ARGS;
+    }
+    memset(out_audit, 0, sizeof(*out_audit));
+    out_audit->sandbox_risk_i8 = (int8_t)127;
+
+    uint64_t hash = 14695981039346656037ULL;
+    hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)desired_access);
+
+    if (token == NULL || frame == NULL || (dacl_count > 0U && dacl == NULL) ||
+        desired_access == 0U ||
+        (token->normal_sid_count > 0U && token->normal_sids == NULL) ||
+        (token->restricted_sid_count > 0U && token->restricted_sids == NULL)) {
+        out_audit->status = KIRA_NT_GATE_ERR_ARGS;
+        out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_NULL;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)out_audit->lpcp_reason);
+        return KIRA_NT_GATE_ERR_ARGS;
+    }
+
+    /* LPC/ALPC frame & QoS validation (non-inheritable port policy) */
+    if (frame->port_inheritable != 0U) {
+        out_audit->status = KIRA_NT_GATE_ERR_LPC_FRAME;
+        out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_INHERIT_FORBIDDEN;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)out_audit->lpcp_reason);
+        return KIRA_NT_GATE_ERR_LPC_FRAME;
+    }
+    if (frame->header_len < 24U || frame->max_frame_len == 0U ||
+        frame->data_len > frame->max_frame_len ||
+        frame->header_len > SIZE_MAX - frame->data_len ||
+        frame->total_len != frame->header_len + frame->data_len) {
+        out_audit->status = KIRA_NT_GATE_ERR_LPC_FRAME;
+        out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_BAD_SIZE;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)out_audit->lpcp_reason);
+        return KIRA_NT_GATE_ERR_LPC_FRAME;
+    }
+    if (frame->msg_type == 0U || frame->msg_type > 12U) {
+        out_audit->status = KIRA_NT_GATE_ERR_LPC_FRAME;
+        out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_BAD_TYPE;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)out_audit->lpcp_reason);
+        return KIRA_NT_GATE_ERR_LPC_FRAME;
+    }
+    if (frame->qos_impersonation_level > 3U ||
+        frame->qos_context_mode > 1U ||
+        frame->qos_effective_only > 1U) {
+        out_audit->status = KIRA_NT_GATE_ERR_LPC_FRAME;
+        out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_BAD_QOS;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)out_audit->lpcp_reason);
+        return KIRA_NT_GATE_ERR_LPC_FRAME;
+    }
+
+    hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)frame->total_len);
+    hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)frame->msg_type);
+    hash = kira_nt_fnv1a_mix_u64(
+        hash,
+        ((uint64_t)frame->qos_impersonation_level << 16U) |
+        ((uint64_t)frame->qos_context_mode << 8U) |
+        (uint64_t)frame->qos_effective_only);
+
+    /* Pass 1: normal SID evaluation (DenyAce fails closed immediately) */
+    uint32_t pass1_granted = 0U;
+    for (size_t i = 0U; i < dacl_count; i++) {
+        const kira_nt_ace_l3_t *ace = &dacl[i];
+        if (!kira_nt_sid_in_list(token->normal_sids, token->normal_sid_count, ace->sid_hash)) {
+            continue;
+        }
+        uint32_t overlap = ace->access_mask & desired_access;
+        if (overlap == 0U) {
+            continue;
+        }
+        hash = kira_nt_fnv1a_mix_u64(hash, ace->sid_hash ^ ((uint64_t)ace->ace_type << 56U));
+        if (ace->ace_type == KIRA_NT_ACE_DENY) {
+            out_audit->status = KIRA_NT_GATE_ERR_DENY_ACE;
+            out_audit->deny_hit = 1U;
+            out_audit->pass1_granted = pass1_granted;
+            out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)overlap);
+            return KIRA_NT_GATE_ERR_DENY_ACE;
+        }
+        if (ace->ace_type == KIRA_NT_ACE_ALLOW) {
+            pass1_granted |= overlap;
+        }
+    }
+
+    out_audit->pass1_granted = pass1_granted;
+    if ((pass1_granted & desired_access) != desired_access) {
+        out_audit->status = KIRA_NT_GATE_ERR_NO_ALLOW;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)pass1_granted);
+        return KIRA_NT_GATE_ERR_NO_ALLOW;
+    }
+
+    /* Pass 2: RestrictedSids intersection (fail-closed if restricted list misses) */
+    uint32_t pass2_granted = pass1_granted;
+    if (token->is_restricted != 0U) {
+        pass2_granted = 0U;
+        if (token->restricted_sids == NULL || token->restricted_sid_count == 0U) {
+            out_audit->status = KIRA_NT_GATE_ERR_RESTRICTED_MISS;
+            out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, 0x52455354ULL);
+            return KIRA_NT_GATE_ERR_RESTRICTED_MISS;
+        }
+        for (size_t i = 0U; i < dacl_count; i++) {
+            const kira_nt_ace_l3_t *ace = &dacl[i];
+            if (!kira_nt_sid_in_list(token->restricted_sids,
+                                     token->restricted_sid_count,
+                                     ace->sid_hash)) {
+                continue;
+            }
+            uint32_t overlap = ace->access_mask & desired_access;
+            if (overlap == 0U) {
+                continue;
+            }
+            hash = kira_nt_fnv1a_mix_u64(hash, ace->sid_hash ^ ((uint64_t)ace->ace_type << 48U));
+            if (ace->ace_type == KIRA_NT_ACE_DENY) {
+                out_audit->status = KIRA_NT_GATE_ERR_DENY_ACE;
+                out_audit->deny_hit = 1U;
+                out_audit->pass2_granted = pass2_granted;
+                out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)overlap);
+                return KIRA_NT_GATE_ERR_DENY_ACE;
+            }
+            if (ace->ace_type == KIRA_NT_ACE_ALLOW) {
+                pass2_granted |= overlap;
+            }
+        }
+    }
+
+    uint32_t effective_granted = pass1_granted & pass2_granted;
+    out_audit->pass2_granted = pass2_granted;
+    out_audit->effective_granted = effective_granted;
+    if ((effective_granted & desired_access) != desired_access) {
+        out_audit->status = KIRA_NT_GATE_ERR_RESTRICTED_MISS;
+        out_audit->proof_hash = kira_nt_fnv1a_mix_u64(hash, (uint64_t)effective_granted);
+        return KIRA_NT_GATE_ERR_RESTRICTED_MISS;
+    }
+
+    /* 0-float INT8 sandbox risk score in [0, 126] on allow (127 strictly on deny) */
+    int32_t risk = 0;
+    if (frame->qos_impersonation_level >= 3U) {
+        risk += 40;
+    } else if (frame->qos_impersonation_level == 2U) {
+        risk += 20;
+    }
+    if (frame->qos_effective_only == 0U) {
+        risk += 15;
+    }
+    if (token->is_restricted == 0U) {
+        risk += 20;
+    }
+    if (risk > 126) {
+        risk = 126;
+    }
+
+    out_audit->status = KIRA_NT_GATE_OK;
+    out_audit->lpcp_reason = KIRA_LPCP_VALIDATE_REASON_OK;
+    out_audit->sandbox_risk_i8 = (int8_t)risk;
+    out_audit->proof_hash = kira_nt_fnv1a_mix_u64(
+        hash,
+        ((uint64_t)effective_granted << 32U) | (uint64_t)(uint8_t)risk);
+    return KIRA_NT_GATE_OK;
+}
+
 /*
  * Contract: kira_steam_l3_guard_selftest
  *   requires:   none.
  *   ensures:    verifies 0-float INT8 Proton launch guard fail-closed/ramp behavior,
  *               env block validator checks, and dynamic kira_env_block (checked
  *               size_t math, double-NUL invariant, optional 2 MiB slab, sorting,
- *               and hash-chained launch proof) (0 = pass).
+ *               and hash-chained launch proof), plus Study 155 dual-pass
+ *               restricted-SID ACL and LPC/ALPC frame/QoS gate (0 = pass).
  *   terminates: bounded over fixed test vectors.
  *   effects:    temporary huge-tier/heap alloc & free during selftest checks.
  */
@@ -4342,6 +4625,71 @@ int kira_steam_l3_guard_selftest(void) {
             return -35;
         }
         kira_env_block_free(&slab_blk);
+    }
+
+    /* Study 155 Layer-3: dual-pass restricted-SID ACL & LPC/ALPC frame/QoS gate */
+    {
+        static const uint64_t k_normal_sids[] = { 0x1001ULL, 0x2002ULL };
+        static const uint64_t k_restr_ok[] = { 0x2002ULL };
+        static const uint64_t k_restr_miss[] = { 0x9999ULL };
+        static const kira_nt_ace_l3_t k_dacl_allow[] = {
+            { 0x1001ULL, 0x0003U, KIRA_NT_ACE_ALLOW, { 0U, 0U, 0U } },
+            { 0x2002ULL, 0x0003U, KIRA_NT_ACE_ALLOW, { 0U, 0U, 0U } }
+        };
+        static const kira_nt_ace_l3_t k_dacl_deny[] = {
+            { 0x1001ULL, 0x0001U, KIRA_NT_ACE_DENY,  { 0U, 0U, 0U } },
+            { 0x1001ULL, 0x0003U, KIRA_NT_ACE_ALLOW, { 0U, 0U, 0U } },
+            { 0x2002ULL, 0x0003U, KIRA_NT_ACE_ALLOW, { 0U, 0U, 0U } }
+        };
+        const kira_nt_lpc_frame_l3_t frame_ok = {
+            40U, 128U, 168U, 65536U, 1U, 1U, 1U, 1U, 0U, { 0U, 0U }
+        };
+        const kira_nt_lpc_frame_l3_t frame_big = {
+            40U, 70000U, 70040U, 65536U, 1U, 1U, 1U, 1U, 0U, { 0U, 0U }
+        };
+        const kira_nt_lpc_frame_l3_t frame_bad_qos = {
+            40U, 64U, 104U, 65536U, 1U, 9U, 1U, 1U, 0U, { 0U, 0U }
+        };
+        const kira_nt_token_l3_t tok_ok = {
+            k_normal_sids, 2U, k_restr_ok, 1U, 1U, { 0U, 0U, 0U, 0U, 0U, 0U, 0U }
+        };
+        const kira_nt_token_l3_t tok_miss = {
+            k_normal_sids, 2U, k_restr_miss, 1U, 1U, { 0U, 0U, 0U, 0U, 0U, 0U, 0U }
+        };
+        kira_nt_gate_audit_l3_t gate_audit;
+
+        /* Normal dual-pass allow */
+        if (kira_nt_port_and_token_gate_l3(&tok_ok, k_dacl_allow, 2U, 0x0003U,
+                                           &frame_ok, &gate_audit) != KIRA_NT_GATE_OK ||
+            gate_audit.effective_granted != 0x0003U ||
+            gate_audit.sandbox_risk_i8 != 0 || gate_audit.proof_hash == 0ULL) {
+            return -36;
+        }
+        /* DenyAce fail-closed */
+        if (kira_nt_port_and_token_gate_l3(&tok_ok, k_dacl_deny, 3U, 0x0003U,
+                                           &frame_ok, &gate_audit) != KIRA_NT_GATE_ERR_DENY_ACE ||
+            gate_audit.deny_hit != 1U || gate_audit.sandbox_risk_i8 != 127) {
+            return -37;
+        }
+        /* RestrictedSids intersection miss */
+        if (kira_nt_port_and_token_gate_l3(&tok_miss, k_dacl_allow, 2U, 0x0003U,
+                                           &frame_ok, &gate_audit) != KIRA_NT_GATE_ERR_RESTRICTED_MISS ||
+            gate_audit.sandbox_risk_i8 != 127) {
+            return -38;
+        }
+        /* Oversized LPC frame & bad QoS rejection */
+        if (kira_nt_port_and_token_gate_l3(&tok_ok, k_dacl_allow, 2U, 0x0003U,
+                                           &frame_big, &gate_audit) != KIRA_NT_GATE_ERR_LPC_FRAME ||
+            gate_audit.lpcp_reason != KIRA_LPCP_VALIDATE_REASON_BAD_SIZE ||
+            gate_audit.sandbox_risk_i8 != 127) {
+            return -39;
+        }
+        if (kira_nt_port_and_token_gate_l3(&tok_ok, k_dacl_allow, 2U, 0x0003U,
+                                           &frame_bad_qos, &gate_audit) != KIRA_NT_GATE_ERR_LPC_FRAME ||
+            gate_audit.lpcp_reason != KIRA_LPCP_VALIDATE_REASON_BAD_QOS ||
+            gate_audit.sandbox_risk_i8 != 127) {
+            return -40;
+        }
     }
 
     return 0;

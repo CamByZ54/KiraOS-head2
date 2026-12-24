@@ -116,6 +116,118 @@ static inline kira_spv_status_t kira_spv_advance_phase(kira_spv_cfg_state_t *cfg
     return KIRA_SPV_OK;
 }
 
+#define KIRA_SPV_PHASE_ANY 0xFFu
+#define KIRA_SPV_WC_ANY    0xFFFFu
+
+typedef struct {
+    uint16_t opcode;
+    uint8_t  min_phase;       /* kira_spv_section_phase_t or KIRA_SPV_PHASE_ANY */
+    uint8_t  min_wc;          /* minimum instruction word count (>= 1u) */
+    uint16_t max_wc;          /* maximum instruction word count or KIRA_SPV_WC_ANY */
+    uint16_t id_operand_mask; /* bit i set if operand word (pos + 1 + i) is a SPIR-V ID */
+} kira_spv_op_desc_t;
+
+_Static_assert(sizeof(kira_spv_op_desc_t) == 8u,
+               "kira_spv_op_desc_t must remain compact (8 bytes)");
+
+/* Sorted strictly ascending by opcode for O(log N) binary-search lookup. */
+static const kira_spv_op_desc_t k_kira_spv_op_descs[] = {
+    { KIRA_SPV_OP_NOP,                      KIRA_SPV_PHASE_ANY,   1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_STRING,                   KIRA_SPV_PHASE_DEBUG, 3u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_EXTENSION,                KIRA_SPV_PHASE_EXT,   2u, KIRA_SPV_WC_ANY, 0x0000u },
+    { KIRA_SPV_OP_MEMORY_MODEL,             KIRA_SPV_PHASE_MEM,   3u, 3u,              0x0000u },
+    { KIRA_SPV_OP_ENTRY_POINT,              KIRA_SPV_PHASE_ENTRY, 4u, KIRA_SPV_WC_ANY, 0x0002u },
+    { KIRA_SPV_OP_EXECUTION_MODE,           KIRA_SPV_PHASE_ENTRY, 3u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_CAPABILITY,               KIRA_SPV_PHASE_CAP,   2u, 2u,              0x0000u },
+    { KIRA_SPV_OP_TYPE_INT,                 KIRA_SPV_PHASE_BODY,  4u, 4u,              0x0001u },
+    { KIRA_SPV_OP_CONSTANT,                 KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_SPEC_CONSTANT_TRUE,       KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
+    { KIRA_SPV_OP_SPEC_CONSTANT_FALSE,      KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
+    { KIRA_SPV_OP_SPEC_CONSTANT,            KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_SPEC_CONSTANT_COMPOSITE,  KIRA_SPV_PHASE_BODY,  3u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_FUNCTION,                 KIRA_SPV_PHASE_BODY,  5u, 5u,              0x000Bu },
+    { KIRA_SPV_OP_FUNCTION_PARAMETER,       KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0003u },
+    { KIRA_SPV_OP_FUNCTION_END,             KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_LOAD,                     KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0007u },
+    { KIRA_SPV_OP_DECORATE,                 KIRA_SPV_PHASE_ANNOT, 3u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_LOOP_MERGE,               KIRA_SPV_PHASE_BODY,  4u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_SELECTION_MERGE,          KIRA_SPV_PHASE_BODY,  3u, 3u,              0x0001u },
+    { KIRA_SPV_OP_LABEL,                    KIRA_SPV_PHASE_BODY,  2u, 2u,              0x0001u },
+    { KIRA_SPV_OP_BRANCH,                   KIRA_SPV_PHASE_BODY,  2u, 2u,              0x0001u },
+    { KIRA_SPV_OP_BRANCH_CONDITIONAL,       KIRA_SPV_PHASE_BODY,  4u, 6u,              0x0007u },
+    { KIRA_SPV_OP_SWITCH,                   KIRA_SPV_PHASE_BODY,  3u, KIRA_SPV_WC_ANY, 0x0003u },
+    { KIRA_SPV_OP_KILL,                     KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_RETURN,                   KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_RETURN_VALUE,             KIRA_SPV_PHASE_BODY,  2u, 2u,              0x0001u },
+    { KIRA_SPV_OP_UNREACHABLE,              KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u },
+    { KIRA_SPV_OP_EXECUTION_MODE_ID,        KIRA_SPV_PHASE_ENTRY, 3u, KIRA_SPV_WC_ANY, 0x0001u },
+    { KIRA_SPV_OP_TERMINATE_INVOCATION,     KIRA_SPV_PHASE_BODY,  1u, 1u,              0x0000u }
+};
+
+#define KIRA_SPV_OP_DESC_COUNT \
+    (sizeof(k_kira_spv_op_descs) / sizeof(k_kira_spv_op_descs[0]))
+
+/*
+ * Contract: kira_spv_lookup_op_desc
+ *   requires:   k_kira_spv_op_descs is sorted strictly ascending by opcode.
+ *   ensures:    returns pointer to matching descriptor in k_kira_spv_op_descs,
+ *               or NULL if opcode has no descriptor entry.
+ *   terminates: O(log2(KIRA_SPV_OP_DESC_COUNT)) iterations (<= 5 steps).
+ *   effects:    none (pure).
+ */
+static const kira_spv_op_desc_t *kira_spv_lookup_op_desc(uint16_t opcode) {
+    size_t lo = 0u;
+    size_t hi = KIRA_SPV_OP_DESC_COUNT;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1u);
+        uint16_t mid_op = k_kira_spv_op_descs[mid].opcode;
+        if (mid_op == opcode) {
+            return &k_kira_spv_op_descs[mid];
+        }
+        if (mid_op < opcode) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Contract: kira_spv_check_op_desc
+ *   requires:   wc >= 1u.
+ *   ensures:    for opcodes present in k_kira_spv_op_descs, enforces
+ *               min_wc <= wc <= max_wc and monotonic section phase
+ *               (when min_phase != KIRA_SPV_PHASE_ANY); fails closed with
+ *               KIRA_SPV_ERR_MALFORMED_INST on violation. Unknown opcodes
+ *               return KIRA_SPV_OK with *out_matched = false.
+ *   terminates: O(log2(KIRA_SPV_OP_DESC_COUNT)) time.
+ *   effects:    writes *out_matched if non-NULL; pure otherwise.
+ */
+static inline kira_spv_status_t kira_spv_check_op_desc(
+    uint16_t op,
+    uint16_t wc,
+    kira_spv_section_phase_t cur_phase,
+    bool *out_matched) {
+    const kira_spv_op_desc_t *desc = kira_spv_lookup_op_desc(op);
+    if (out_matched != NULL) {
+        *out_matched = (desc != NULL);
+    }
+    if (desc == NULL) {
+        return KIRA_SPV_OK;
+    }
+    if ((uint32_t)wc < (uint32_t)desc->min_wc ||
+        (desc->max_wc != KIRA_SPV_WC_ANY && (uint32_t)wc > (uint32_t)desc->max_wc)) {
+        return KIRA_SPV_ERR_MALFORMED_INST;
+    }
+    if (desc->min_phase != KIRA_SPV_PHASE_ANY &&
+        (uint32_t)desc->min_phase < (uint32_t)cur_phase) {
+        return KIRA_SPV_ERR_MALFORMED_INST;
+    }
+    return KIRA_SPV_OK;
+}
+
+
 /*
  * Contract: kira_spv_u32_in_set
  *   requires:   count == 0u || set != NULL.
@@ -691,6 +803,11 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
         for (size_t wi = pos; wi < inst_end; ++wi) {
             spv_sha256_u32(&cfg->raw_ctx, kira_spv_fetch_word(r, wi));
         }
+    }
+
+    kira_spv_status_t desc_st = kira_spv_check_op_desc(op, wc, cfg->section_phase, NULL);
+    if (desc_st != KIRA_SPV_OK) {
+        return desc_st;
     }
 
     switch (op) {
@@ -3122,6 +3239,8 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
     uint32_t branch_count = 0u;
     uint32_t ext_count = 0u;
     uint32_t dec_count = 0u;
+    uint32_t desc_checked_count = 0u;
+    uint32_t desc_fail_count = 0u;
 
     size_t pos = KIRA_SPV_HEADER_WORDS;
     while (pos < word_count && st == KIRA_SPV_OK) {
@@ -3137,6 +3256,18 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
             spv_sha256_u32(&sha_ctx, kira_spv_fetch_word(&r, wi));
         }
         kira_spv_sat_inc_u32(&inst_count);
+
+        bool desc_matched = false;
+        kira_spv_status_t desc_st = kira_spv_check_op_desc(
+            (uint16_t)op, (uint16_t)wc, phase, &desc_matched);
+        if (desc_matched) {
+            kira_spv_sat_inc_u32(&desc_checked_count);
+        }
+        if (desc_st != KIRA_SPV_OK) {
+            kira_spv_sat_inc_u32(&desc_fail_count);
+            st = desc_st;
+            break;
+        }
 
         switch (op) {
             case KIRA_SPV_OP_CAPABILITY: {
@@ -3399,6 +3530,12 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
         }
     }
 
+    if (st == KIRA_SPV_OK && desc_fail_count != 0u) {
+        st = KIRA_SPV_ERR_MALFORMED_INST;
+    }
+
+    spv_sha256_u32(&sha_ctx, desc_checked_count);
+    spv_sha256_u32(&sha_ctx, desc_fail_count);
     spv_sha256_final(&sha_ctx, out_report->sha256);
     out_report->status = st;
     out_report->func_count = func_count;
@@ -4222,6 +4359,34 @@ int kira_shader_spirv_layer3_selftest(void) {
             kira_spv_validate_upload_i8(bad_fn_self, 11u, 64, &rep_a) != KIRA_SPV_ERR_BAD_ID) {
             kira_huge_free(&mod_buf);
             return -56;
+        }
+    }
+
+    /* 13. Unified opcode descriptor table: sorted order, lookup, arity/phase fail-closed */
+    {
+        for (size_t di = 1u; di < KIRA_SPV_OP_DESC_COUNT; ++di) {
+            if (k_kira_spv_op_descs[di - 1u].opcode >= k_kira_spv_op_descs[di].opcode) {
+                kira_huge_free(&mod_buf);
+                return -57;
+            }
+        }
+        bool matched = false;
+        if (kira_spv_lookup_op_desc(KIRA_SPV_OP_BRANCH_CONDITIONAL) == NULL ||
+            kira_spv_lookup_op_desc(65535u) != NULL ||
+            kira_spv_check_op_desc(KIRA_SPV_OP_MEMORY_MODEL, 3u, KIRA_SPV_PHASE_MEM, &matched) !=
+                KIRA_SPV_OK || !matched ||
+            kira_spv_check_op_desc(KIRA_SPV_OP_NOP, 1u, KIRA_SPV_PHASE_BODY, &matched) !=
+                KIRA_SPV_OK || !matched ||
+            kira_spv_check_op_desc(65535u, 1u, KIRA_SPV_PHASE_BODY, &matched) !=
+                KIRA_SPV_OK || matched ||
+            kira_spv_check_op_desc(KIRA_SPV_OP_BRANCH_CONDITIONAL, 3u, KIRA_SPV_PHASE_BODY, &matched) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            kira_spv_check_op_desc(KIRA_SPV_OP_BRANCH_CONDITIONAL, 7u, KIRA_SPV_PHASE_BODY, &matched) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            kira_spv_check_op_desc(KIRA_SPV_OP_CAPABILITY, 2u, KIRA_SPV_PHASE_MEM, &matched) !=
+                KIRA_SPV_ERR_MALFORMED_INST) {
+            kira_huge_free(&mod_buf);
+            return -58;
         }
     }
 

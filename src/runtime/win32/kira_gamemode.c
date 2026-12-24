@@ -2744,6 +2744,126 @@ int kira_gm_apply_affinity_boost_l3(kira_gm_l3_affinity_state_t *st,
     return KIRA_GM_OK;
 }
 
+/* --- Study 155 Layer-3: EEVDF quantum hold, thermal fallback & decay --- */
+
+#define KIRA_GM_SCHED_CLASS_MAX           9u
+#define KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 64
+
+static const uint32_t k_kira_gm_eevdf_slice_ms[KIRA_GM_SCHED_CLASS_MAX + 1u] = {
+    1u, 2u, 3u, 4u, 6u, 8u, 10u, 12u, 14u, 16u
+};
+
+typedef struct kira_gm_quantum_slot {
+    uint64_t seq;
+    uint64_t replay_digest;
+    uint64_t job_time_ns;
+    uint64_t job_budget_ns;
+    uint32_t eevdf_slice_ns;
+    uint32_t uclamp_min;
+    uint32_t base_uclamp_min;
+    uint32_t uclamp_max;
+    int32_t  nice_value;
+    int32_t  base_nice;
+    uint8_t  scheduling_class; /* 0..9 */
+    uint8_t  role;             /* KIRA_GM_ROLE_GAME_FG / KIRA_GM_ROLE_HELPER_ECO */
+    bool     disable_quantum;
+    bool     quantum_held;
+    bool     quantum_expired;
+    bool     budget_exceeded;
+} kira_gm_quantum_slot_t;
+
+_Static_assert(sizeof(kira_gm_quantum_slot_t) < 4096u,
+               "kira_gm_quantum_slot_t must stay strictly below 4 KiB");
+
+/*
+ * Contract: kira_gm_quantum_step_l3
+ *   requires:   slot != NULL, slot->seq < UINT64_MAX,
+ *               slot->scheduling_class <= KIRA_GM_SCHED_CLASS_MAX (0..9),
+ *               slot->role in {KIRA_GM_ROLE_GAME_FG, KIRA_GM_ROLE_HELPER_ECO},
+ *               slot->base_nice and slot->nice_value in [-20, 19],
+ *               slot->base_uclamp_min <= slot->uclamp_max <= KIRA_GM_UCLAMP_MAX,
+ *               slot->uclamp_min <= slot->uclamp_max.
+ *   ensures:    pure ISO C11 (0 heap, 0 float, stack < 4 KiB, no 4 MiB cap);
+ *               maps scheduling_class (0..9) to EEVDF slice in [1ms, 16ms];
+ *               honors disable_quantum only for unthrottled GAME_FG
+ *               (thermal_i8 < 64) within budget; otherwise applies
+ *               PriorityDecrement-style decay toward base_nice and
+ *               base_uclamp_min on quantum_expired or job_time_ns > job_budget_ns;
+ *               chains deterministic FNV-1a replay_digest and bumps seq by 1.
+ *               Leaves *slot unchanged on KIRA_GM_ERR_INVALID.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *slot only on KIRA_GM_OK.
+ */
+int kira_gm_quantum_step_l3(kira_gm_quantum_slot_t *slot,
+                            int8_t thermal_i8,
+                            bool quantum_expired) {
+    if (slot == NULL || slot->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (slot->scheduling_class > KIRA_GM_SCHED_CLASS_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (slot->role != (uint8_t)KIRA_GM_ROLE_GAME_FG &&
+        slot->role != (uint8_t)KIRA_GM_ROLE_HELPER_ECO) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (slot->base_nice < -20 || slot->base_nice > 19 ||
+        slot->nice_value < -20 || slot->nice_value > 19) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (slot->uclamp_max > KIRA_GM_UCLAMP_MAX ||
+        slot->base_uclamp_min > slot->uclamp_max ||
+        slot->uclamp_min > slot->uclamp_max) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    uint32_t slice_ns = k_kira_gm_eevdf_slice_ms[slot->scheduling_class] * 1000000u;
+    bool unthrottled_fg = (slot->role == (uint8_t)KIRA_GM_ROLE_GAME_FG) &&
+                          (thermal_i8 < (int8_t)KIRA_GM_QSTEP_THERMAL_THROTTLE_I8);
+    bool budget_exceeded = (slot->job_budget_ns > 0ULL) &&
+                           (slot->job_time_ns > slot->job_budget_ns);
+    bool hold_quantum = slot->disable_quantum && unthrottled_fg && !budget_exceeded;
+
+    int32_t next_nice = slot->nice_value;
+    uint32_t next_umin = slot->uclamp_min;
+    if (!hold_quantum && (quantum_expired || budget_exceeded)) {
+        if (next_nice < slot->base_nice) {
+            next_nice += 1;
+        }
+        if (next_umin > slot->base_uclamp_min) {
+            uint32_t drop = next_umin - slot->base_uclamp_min;
+            next_umin -= (drop > KIRA_GM_L3_UCLAMP_STEP) ? KIRA_GM_L3_UCLAMP_STEP : drop;
+        }
+    }
+
+    uint64_t h = (slot->seq == 0ULL && slot->replay_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : slot->replay_digest;
+    h = kira_gm_fnv1a64_u64(h, slot->seq);
+    h = kira_gm_fnv1a64_byte(h, slot->scheduling_class);
+    h = kira_gm_fnv1a64_byte(h, slot->role);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)thermal_i8);
+    h = kira_gm_fnv1a64_byte(h, slot->disable_quantum ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, hold_quantum ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, quantum_expired ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, budget_exceeded ? 1u : 0u);
+    h = kira_gm_fnv1a64_u32(h, slice_ns);
+    h = kira_gm_fnv1a64_u32(h, (uint32_t)next_nice);
+    h = kira_gm_fnv1a64_u32(h, next_umin);
+    h = kira_gm_fnv1a64_u64(h, slot->job_time_ns);
+    h = kira_gm_fnv1a64_u64(h, slot->job_budget_ns);
+
+    slot->eevdf_slice_ns = slice_ns;
+    slot->nice_value = next_nice;
+    slot->uclamp_min = next_umin;
+    slot->quantum_held = hold_quantum;
+    slot->quantum_expired = quantum_expired;
+    slot->budget_exceeded = budget_exceeded;
+    slot->replay_digest = h;
+    slot->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -3085,6 +3205,58 @@ int main(void) {
         GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&ra, &req) == KIRA_GM_OK);
         GM_ST_ASSERT(kira_gm_apply_affinity_boost_l3(&sb, &req) == KIRA_GM_OK);
         GM_ST_ASSERT(ra.ledger_digest != 0ULL && ra.ledger_digest == sb.ledger_digest);
+    }
+
+    /* 10. Study 155 Layer-3: EEVDF quantum hold, thermal fallback, budget decay & digest */
+    {
+        kira_gm_quantum_slot_t base = {
+            .seq = 0ULL,
+            .replay_digest = 0ULL,
+            .job_time_ns = 2000000ULL,
+            .job_budget_ns = 8000000ULL,
+            .eevdf_slice_ns = 0u,
+            .uclamp_min = 320u,
+            .base_uclamp_min = 128u,
+            .uclamp_max = 1024u,
+            .nice_value = -4,
+            .base_nice = 0,
+            .scheduling_class = 9u,
+            .role = (uint8_t)KIRA_GM_ROLE_GAME_FG,
+            .disable_quantum = true
+        };
+        kira_gm_quantum_slot_t s = base;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(NULL, 40, true) == KIRA_GM_ERR_INVALID);
+        s.scheduling_class = 10u;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_ERR_INVALID && s.seq == 0ULL);
+
+        /* Unthrottled FG quantum hold */
+        s = base;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_OK);
+        GM_ST_ASSERT(s.quantum_held && !s.budget_exceeded &&
+                     s.eevdf_slice_ns == 16000000u &&
+                     s.nice_value == -4 && s.uclamp_min == 320u && s.seq == 1ULL);
+
+        /* Thermal throttle fallback (thermal_i8 >= 64) */
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 64, true) == KIRA_GM_OK);
+        GM_ST_ASSERT(!s.quantum_held &&
+                     s.nice_value == -3 && s.uclamp_min == 256u && s.seq == 2ULL);
+
+        /* Budget-exceeded decay even for unthrottled FG */
+        s.job_time_ns = 9000000ULL;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(!s.quantum_held && s.budget_exceeded &&
+                     s.nice_value == -2 && s.uclamp_min == 192u && s.seq == 3ULL);
+
+        /* Replay digest determinism */
+        kira_gm_quantum_slot_t da = base, db = base, dc = base;
+        dc.scheduling_class = 0u;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&da, 40, true) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&db, 40, true) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&dc, 40, true) == KIRA_GM_OK);
+        GM_ST_ASSERT(dc.eevdf_slice_ns == 1000000u);
+        GM_ST_ASSERT(da.replay_digest != 0ULL &&
+                     da.replay_digest == db.replay_digest &&
+                     da.replay_digest != dc.replay_digest);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

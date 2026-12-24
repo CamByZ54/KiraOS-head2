@@ -583,13 +583,173 @@ static size_t bounded_strnlen(const char *s, size_t max_len) {
     return i;
 }
 
+/* Canonical DOS/NT path prefix kinds and normalization flags (zero BSS). */
+#define KIRA_SHIMDB_PATH_PFX_NONE       0u
+#define KIRA_SHIMDB_PATH_PFX_NT_OBJ     1u /* \??\ */
+#define KIRA_SHIMDB_PATH_PFX_EXT        2u /* \\?\ */
+#define KIRA_SHIMDB_PATH_PFX_DEV        3u /* \\.\ */
+#define KIRA_SHIMDB_PATH_PFX_EXT_UNC    4u /* \\?\UNC\ */
+
+#define KIRA_SHIMDB_PATH_F_SHORT_83     (1u << 0) /* 8.3 ~[1-9] alias detected */
+#define KIRA_SHIMDB_PATH_F_TRAIL_STRIP  (1u << 1) /* trailing '.' or ' ' stripped */
+
+typedef struct {
+    const char *canon_start;
+    size_t canon_len;
+    uint32_t prefix_kind;
+    uint32_t flags;
+} kira_shimdb_dos_path_t;
+
+/*
+ * Contract: is_reserved_dos_device
+ *   requires:   base != NULL when base_len > 0.
+ *   ensures:    returns true iff base matches a reserved DOS device stem
+ *               (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9), case-insensitive,
+ *               ignoring trailing spaces/dots and any ".ext" suffix.
+ *   terminates: bounded by base_len iterations.
+ *   effects:    none (pure).
+ */
+static bool is_reserved_dos_device(const char *base, size_t base_len) {
+    if (!base || base_len == 0u) {
+        return false;
+    }
+    size_t stem_len = 0u;
+    while (stem_len < base_len && base[stem_len] != '.') {
+        stem_len++;
+    }
+    while (stem_len > 0u && base[stem_len - 1u] == ' ') {
+        stem_len--;
+    }
+    if (stem_len == 3u) {
+        char c0 = ascii_lower(base[0]);
+        char c1 = ascii_lower(base[1]);
+        char c2 = ascii_lower(base[2]);
+        return (c0 == 'c' && c1 == 'o' && c2 == 'n') ||
+               (c0 == 'p' && c1 == 'r' && c2 == 'n') ||
+               (c0 == 'a' && c1 == 'u' && c2 == 'x') ||
+               (c0 == 'n' && c1 == 'u' && c2 == 'l');
+    }
+    if (stem_len == 4u) {
+        char c0 = ascii_lower(base[0]);
+        char c1 = ascii_lower(base[1]);
+        char c2 = ascii_lower(base[2]);
+        char c3 = base[3];
+        if (c3 >= '1' && c3 <= '9') {
+            return (c0 == 'c' && c1 == 'o' && c2 == 'm') ||
+                   (c0 == 'l' && c1 == 'p' && c2 == 't');
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_shimdb_canon_dos_path
+ *   requires:   path != NULL, out != NULL, 0 < path_len < KIRA_SHIMDB_MAX_PATH_LEN.
+ *   ensures:    returns 0 on valid path after stripping/classifying verbatim
+ *               prefixes (\??\, \\?\, \\.\, \\?\UNC\), rejecting NUL/control
+ *               bytes, malformed prefixes, and reserved DOS device basenames,
+ *               flagging 8.3 ~[1-9] aliases, and stripping trailing dots/spaces;
+ *               returns -1 (fail-closed) on any violation.
+ *   terminates: bounded by path_len (<= KIRA_SHIMDB_MAX_PATH_LEN) iterations.
+ *   effects:    writes *out only (O(1) stack, zero heap, zero BSS).
+ */
+static int kira_shimdb_canon_dos_path(const char *path, size_t path_len,
+                                      kira_shimdb_dos_path_t *out) {
+    if (!path || !out || path_len == 0u || path_len >= KIRA_SHIMDB_MAX_PATH_LEN) {
+        return -1;
+    }
+    out->canon_start = NULL;
+    out->canon_len = 0u;
+    out->prefix_kind = KIRA_SHIMDB_PATH_PFX_NONE;
+    out->flags = 0u;
+
+    const char *start = path;
+    size_t len = path_len;
+    uint32_t pfx = KIRA_SHIMDB_PATH_PFX_NONE;
+
+    if (len >= 3u) {
+        bool is_ext = (start[0] == '\\' && start[1] == '\\' && start[2] == '?');
+        bool is_dev = (start[0] == '\\' && start[1] == '\\' && start[2] == '.');
+        bool is_nt  = (start[0] == '\\' && start[1] == '?'  && start[2] == '?');
+        if (is_ext || is_dev || is_nt) {
+            if (len < 5u || start[3] != '\\') {
+                return -1;
+            }
+            start += 4u;
+            len -= 4u;
+            if (is_ext) {
+                pfx = KIRA_SHIMDB_PATH_PFX_EXT;
+                if (len >= 3u &&
+                    ascii_lower(start[0]) == 'u' &&
+                    ascii_lower(start[1]) == 'n' &&
+                    ascii_lower(start[2]) == 'c') {
+                    if (len < 5u || start[3] != '\\') {
+                        return -1;
+                    }
+                    start += 4u;
+                    len -= 4u;
+                    pfx = KIRA_SHIMDB_PATH_PFX_EXT_UNC;
+                }
+            } else if (is_dev) {
+                pfx = KIRA_SHIMDB_PATH_PFX_DEV;
+            } else {
+                pfx = KIRA_SHIMDB_PATH_PFX_NT_OBJ;
+            }
+        }
+    }
+
+    const char *base = start;
+    for (size_t i = 0u; i < len; i++) {
+        if (is_ascii_ctrl(start[i])) {
+            return -1;
+        }
+        if (start[i] == '/' || start[i] == '\\') {
+            base = &start[i + 1u];
+        }
+    }
+
+    size_t base_len = len - (size_t)(base - start);
+    if (base_len == 0u || is_reserved_dos_device(base, base_len)) {
+        return -1;
+    }
+
+    uint32_t flags = 0u;
+    while (base_len > 0u &&
+           (base[base_len - 1u] == '.' || base[base_len - 1u] == ' ')) {
+        base_len--;
+        len--;
+        flags |= KIRA_SHIMDB_PATH_F_TRAIL_STRIP;
+    }
+    if (base_len == 0u) {
+        return -1;
+    }
+
+    for (size_t i = 0u; i + 1u < base_len; i++) {
+        if (base[i] == '~' && base[i + 1u] >= '1' && base[i + 1u] <= '9') {
+            size_t nxt = i + 2u;
+            if (nxt == base_len || base[nxt] == '.' ||
+                (base[nxt] >= '0' && base[nxt] <= '9')) {
+                flags |= KIRA_SHIMDB_PATH_F_SHORT_83;
+                break;
+            }
+        }
+    }
+
+    out->canon_start = start;
+    out->canon_len = len;
+    out->prefix_kind = pfx;
+    out->flags = flags;
+    return 0;
+}
+
 /*
  * Contract: extract_bounded_basename
  *   requires:   path != NULL, out_len != NULL.
  *   ensures:    returns non-NULL pointer to valid non-empty basename with
  *               0 < *out_len < KIRA_SHIMDB_MAX_BASENAME_LEN and no control chars,
  *               or NULL (fail-closed) if path is overlong, empty, ends in a
- *               separator, or contains ASCII control characters.
+ *               separator, is a reserved DOS device, or contains ASCII control
+ *               characters.
  *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN iterations.
  *   effects:    writes *out_len only.
  */
@@ -599,29 +759,36 @@ static const char *extract_bounded_basename(const char *path, size_t *out_len) {
     }
     *out_len = 0u;
 
-    size_t path_len = bounded_strnlen(path, KIRA_SHIMDB_MAX_PATH_LEN);
-    if (path_len == 0u || path_len >= KIRA_SHIMDB_MAX_PATH_LEN) {
+    size_t raw_len = bounded_strnlen(path, KIRA_SHIMDB_MAX_PATH_LEN);
+    if (raw_len == 0u || raw_len >= KIRA_SHIMDB_MAX_PATH_LEN) {
         return NULL;
     }
 
-    const char *base = path;
-    const char *seg_start = path;
+    kira_shimdb_dos_path_t canon;
+    if (kira_shimdb_canon_dos_path(path, raw_len, &canon) != 0) {
+        return NULL;
+    }
+
+    const char *p = canon.canon_start;
+    size_t path_len = canon.canon_len;
+    const char *base = p;
+    const char *seg_start = p;
     for (size_t i = 0u; i < path_len; i++) {
-        if (is_ascii_ctrl(path[i])) {
+        if (is_ascii_ctrl(p[i])) {
             return NULL;
         }
-        if (path[i] == '/' || path[i] == '\\') {
-            size_t seg_len = (size_t)(&path[i] - seg_start);
+        if (p[i] == '/' || p[i] == '\\') {
+            size_t seg_len = (size_t)(&p[i] - seg_start);
             if ((seg_len == 1u && seg_start[0] == '.') ||
                 (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.')) {
                 return NULL;
             }
-            base = &path[i + 1u];
+            base = &p[i + 1u];
             seg_start = base;
         }
     }
 
-    size_t base_len = path_len - (size_t)(base - path);
+    size_t base_len = path_len - (size_t)(base - p);
     if (base_len == 0u || base_len >= KIRA_SHIMDB_MAX_BASENAME_LEN ||
         (base_len == 1u && base[0] == '.') ||
         (base_len == 2u && base[0] == '.' && base[1] == '.')) {
@@ -3152,6 +3319,42 @@ int kira_shim_truss_proof_verify(const kira_shim_truss_proof_t *proof,
  *   effects:    stack-local only (< 4 KiB frame, zero heap, zero BSS).
  */
 int kira_shimdb_layer3_selftest(void) {
+    /* DOS/NT verbatim prefix, reserved device, 8.3 alias, and trailing-dot checks. */
+    {
+        kira_shimdb_dos_path_t dp;
+        const char p_nt[]  = "\\??\\C:\\Games\\gta5.exe";
+        const char p_ext[] = "\\\\?\\C:\\Games\\gta5.exe.. ";
+        const char p_dev[] = "\\\\.\\Pipe\\app~1.exe";
+        const char p_unc[] = "\\\\?\\UNC\\srv\\share\\setup.exe";
+        const char p_nul[] = "C:\\Games\\NUL.txt";
+        const char p_com[] = "COM1 ";
+        const char p_bad[] = "\\\\?\\UNC";
+        if (kira_shimdb_canon_dos_path(p_nt, sizeof(p_nt) - 1u, &dp) != 0 ||
+            dp.prefix_kind != KIRA_SHIMDB_PATH_PFX_NT_OBJ) {
+            return -95;
+        }
+        if (kira_shimdb_canon_dos_path(p_ext, sizeof(p_ext) - 1u, &dp) != 0 ||
+            dp.prefix_kind != KIRA_SHIMDB_PATH_PFX_EXT ||
+            !(dp.flags & KIRA_SHIMDB_PATH_F_TRAIL_STRIP) ||
+            dp.canon_len != (sizeof("C:\\Games\\gta5.exe") - 1u)) {
+            return -96;
+        }
+        if (kira_shimdb_canon_dos_path(p_dev, sizeof(p_dev) - 1u, &dp) != 0 ||
+            dp.prefix_kind != KIRA_SHIMDB_PATH_PFX_DEV ||
+            !(dp.flags & KIRA_SHIMDB_PATH_F_SHORT_83)) {
+            return -97;
+        }
+        if (kira_shimdb_canon_dos_path(p_unc, sizeof(p_unc) - 1u, &dp) != 0 ||
+            dp.prefix_kind != KIRA_SHIMDB_PATH_PFX_EXT_UNC) {
+            return -98;
+        }
+        if (kira_shimdb_canon_dos_path(p_nul, sizeof(p_nul) - 1u, &dp) == 0 ||
+            kira_shimdb_canon_dos_path(p_com, sizeof(p_com) - 1u, &dp) == 0 ||
+            kira_shimdb_canon_dos_path(p_bad, sizeof(p_bad) - 1u, &dp) == 0) {
+            return -99;
+        }
+    }
+
     size_t count = kira_shimdb_count();
     size_t idx_count =
         sizeof(k_shimdb_sorted_index) / sizeof(k_shimdb_sorted_index[0]);

@@ -1980,6 +1980,149 @@ int8_t kira_pe_truss_anomaly_score_i8(const kira_pe_info_t *info) {
     return (int8_t)score;
 }
 
+/*
+ * Contract: kira_pe_lsm_guard_i8
+ *   requires:   true (NULL-safe for info, image_bytes, out_score, out_digest).
+ *   ensures:    packs section-entropy proxy (integer unique-byte & transition
+ *               density, zero float/double, no fixed file-size cap), RWX flag,
+ *               relocation density, and import/delay-import counts into a
+ *               32-lane uint8_t vector; computes signed integer dot-product
+ *               against signed policy weights via runtime-gated AVX2
+ *               (_mm256_maddubs_epi16 + _mm256_madd_epi16) or portable ISO C11
+ *               fallback; clamps score to [0, 127], folds features and score
+ *               into a replayable 64-bit proof digest when out_digest != NULL,
+ *               and returns KIRA_PE_ERR_WX_VIOLATION on anomaly (score >= 64)
+ *               or KIRA_PE_OK otherwise.
+ *   terminates: bounded by section_count (<= KIRA_PE_MAX_SECTIONS) and at most
+ *               1024 strided samples of image_bytes.
+ *   effects:    writes *out_score and *out_digest when non-NULL; stack < 1 KiB,
+ *               zero heap allocation, zero syscalls.
+ */
+static int kira_pe_lsm_guard_i8(const kira_pe_info_t *info,
+                                const uint8_t *image_bytes,
+                                size_t image_len,
+                                int8_t *out_score,
+                                uint64_t *out_digest) {
+    if (out_score != NULL) {
+        *out_score = 127;
+    }
+    if (out_digest != NULL) {
+        *out_digest = 0ULL;
+    }
+    if (info == NULL || info->section_count == 0U ||
+        info->section_count > KIRA_PE_MAX_SECTIONS ||
+        (image_len > 0U && image_bytes == NULL)) {
+        return KIRA_PE_ERR_WX_VIOLATION;
+    }
+
+    const uint32_t wx_mask = KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE;
+    uint32_t rwx_count = 0U;
+    uint64_t total_span = 0ULL;
+    for (size_t i = 0U; i < info->section_count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        if ((s->characteristics & wx_mask) == wx_mask) {
+            rwx_count++;
+        }
+        uint32_t span = (s->virtual_size > s->raw_size) ? s->virtual_size : s->raw_size;
+        total_span += (uint64_t)span;
+    }
+
+    /* Integer-only section-entropy proxy: unique-byte bitmap + transitions. */
+    uint8_t seen[32];
+    memset(seen, 0, sizeof(seen));
+    uint32_t unique_bytes = 0U;
+    uint32_t transitions = 0U;
+    uint32_t samples = 0U;
+    if (image_bytes != NULL && image_len > 0U) {
+        const size_t max_samples = 1024U;
+        size_t stride = (image_len > max_samples) ? (image_len / max_samples) : 1U;
+        uint8_t prev = image_bytes[0];
+        for (size_t off = 0U; off < image_len && samples < max_samples; off += stride) {
+            uint8_t b = image_bytes[off];
+            uint8_t bit = (uint8_t)(1U << (b & 7U));
+            if ((seen[b >> 3] & bit) == 0U) {
+                seen[b >> 3] |= bit;
+                unique_bytes++;
+            }
+            if (samples > 0U && b != prev) {
+                transitions++;
+            }
+            prev = b;
+            samples++;
+        }
+    }
+    uint32_t entropy_proxy = (samples > 0U) ? ((unique_bytes * 127U) / 256U) : 0U;
+    uint32_t transition_proxy = (samples > 1U) ? ((transitions * 127U) / (samples - 1U)) : 0U;
+
+    uint32_t reloc_density = 0U;
+    if (info->num_data_dirs > KIRA_PE_DIR_BASERELOC && total_span > 0ULL) {
+        uint64_t reloc_sz = (uint64_t)info->data_dirs[KIRA_PE_DIR_BASERELOC].size;
+        uint64_t scaled = (reloc_sz * 127ULL) / total_span;
+        reloc_density = (scaled > 127ULL) ? 127U : (uint32_t)scaled;
+    }
+
+    uint32_t import_cnt = (info->import_count > 127U) ? 127U : (uint32_t)info->import_count;
+    uint32_t delay_imp = 0U;
+    if (info->num_data_dirs > KIRA_PE_DIR_DELAY_IMPORT &&
+        info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].rva != 0U &&
+        info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].size > 0U) {
+        uint32_t d_cnt = info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].size / 32U;
+        delay_imp = (d_cnt > 127U) ? 127U : d_cnt;
+    }
+
+    uint8_t feat[32];
+    memset(feat, 0, sizeof(feat));
+    feat[0] = (rwx_count > 0U) ? 1U : 0U;
+    feat[1] = (rwx_count > 127U) ? 127U : (uint8_t)rwx_count;
+    feat[2] = (uint8_t)((entropy_proxy > 127U) ? 127U : entropy_proxy);
+    feat[3] = (uint8_t)((transition_proxy > 127U) ? 127U : transition_proxy);
+    feat[4] = (uint8_t)((reloc_density > 127U) ? 127U : reloc_density);
+    feat[5] = (uint8_t)import_cnt;
+    feat[6] = (uint8_t)delay_imp;
+    feat[7] = (info->has_iat_dir && !info->iat_isolated) ? 1U : 0U;
+    feat[8] = ((info->dll_characteristics & KIRA_PE_DLLCHAR_NX_COMPAT) == 0U) ? 1U : 0U;
+    feat[9] = ((info->dll_characteristics & KIRA_PE_DLLCHAR_DYNAMIC_BASE) == 0U) ? 1U : 0U;
+
+    static const int8_t k_weights[32] = {
+        72, 16,  0,  0,  0,  0,  0, 32,
+        24, 16,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0,
+         0,  0,  0,  0,  0,  0,  0,  0
+    };
+
+    int32_t raw_score = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (kira_pe_cpu_has_avx2()) {
+        raw_score = kira_pe_lsm_dot32_avx2(feat, k_weights);
+    } else {
+        raw_score = kira_pe_lsm_dot32_scalar(feat, k_weights);
+    }
+#else
+    raw_score = kira_pe_lsm_dot32_scalar(feat, k_weights);
+#endif
+
+    if (raw_score > 127) {
+        raw_score = 127;
+    }
+    if (raw_score < 0) {
+        raw_score = 0;
+    }
+    int8_t score = (int8_t)raw_score;
+
+    uint8_t digest_in[33];
+    memcpy(digest_in, feat, 32U);
+    digest_in[32] = (uint8_t)score;
+    uint64_t digest = kira_pe_hash_bytes_fast(digest_in, sizeof(digest_in));
+
+    if (out_score != NULL) {
+        *out_score = score;
+    }
+    if (out_digest != NULL) {
+        *out_digest = digest;
+    }
+    return (score >= 64) ? KIRA_PE_ERR_WX_VIOLATION : KIRA_PE_OK;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Strict W^X + mseal(2) mapping plan                                         */
 /* -------------------------------------------------------------------------- */
@@ -3012,6 +3155,14 @@ int kira_pe_emit_proof(const kira_pe_info_t *info,
         return KIRA_PE_ERR_WX_VIOLATION;
     }
 
+    int8_t guard_score = 0;
+    uint64_t guard_digest = 0ULL;
+    int guard_rc = kira_pe_lsm_guard_i8(info, image_bytes, image_len,
+                                        &guard_score, &guard_digest);
+    if (guard_rc != KIRA_PE_OK) {
+        return guard_rc;
+    }
+
     uint64_t img_digest = 0ULL;
     if (image_len > 0U) {
         img_digest = kira_pe_hash_bytes_fast(image_bytes, image_len);
@@ -3050,6 +3201,9 @@ int kira_pe_emit_proof(const kira_pe_info_t *info,
         p_digest ^= kira_pe_hash_bytes_fast(reg_ser, sizeof(reg_ser));
         p_digest *= 0x100000001B3ULL;
     }
+    p_digest ^= guard_digest;
+    p_digest ^= (uint64_t)(uint8_t)guard_score;
+    p_digest *= 0x100000001B3ULL;
 
     out_proof->magic               = KIRA_PE_PROOF_MAGIC;
     out_proof->version             = KIRA_PE_PROOF_VERSION;
@@ -4240,6 +4394,15 @@ static int kira_pe_freeze_post_reloc_wx_mseal(
         return KIRA_PE_ERR_SECTIONS;
     }
 
+    int8_t lsm_score = 0;
+    uint64_t lsm_digest = 0ULL;
+    int lsm_rc = kira_pe_lsm_guard_i8(info, base, image_bytes, &lsm_score, &lsm_digest);
+    if (lsm_rc != KIRA_PE_OK) {
+        memset(out_proof, 0, sizeof(*out_proof));
+        return lsm_rc;
+    }
+    (void)lsm_digest;
+
     int rc = kira_pe_apply_map_plan(plan, image_base_ptr, image_bytes, apply_mseal);
     if (rc != KIRA_PE_OK) {
         memset(out_proof, 0, sizeof(*out_proof));
@@ -4555,6 +4718,32 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
     kira_pe_get_security(&info, &sec);
     if (!sec.guard_cf || !sec.guard_xfg || !sec.iat_isolated || sec.has_wx_section) {
         return -4;
+    }
+
+    /* LSM guard self-test: normal pass, high-RWX fail-closed, digest determinism */
+    {
+        int8_t g_score_a = -1;
+        int8_t g_score_b = -1;
+        uint64_t g_dig_a = 0ULL;
+        uint64_t g_dig_b = 0ULL;
+        if (kira_pe_lsm_guard_i8(&info, pe, sizeof(ctx->pe), &g_score_a, &g_dig_a) != KIRA_PE_OK ||
+            g_score_a < 0 || g_score_a >= 64 || g_dig_a == 0ULL) {
+            return -57;
+        }
+        if (kira_pe_lsm_guard_i8(&info, pe, sizeof(ctx->pe), &g_score_b, &g_dig_b) != KIRA_PE_OK ||
+            g_score_a != g_score_b || g_dig_a != g_dig_b) {
+            return -58;
+        }
+        kira_pe_info_t rwx_info = info;
+        if (rwx_info.section_count > 0U) {
+            rwx_info.sections[0].characteristics |= KIRA_PE_SCN_MEM_WRITE | KIRA_PE_SCN_MEM_EXECUTE;
+        }
+        int8_t g_rwx_score = 0;
+        uint64_t g_rwx_dig = 0ULL;
+        if (kira_pe_lsm_guard_i8(&rwx_info, pe, sizeof(ctx->pe), &g_rwx_score, &g_rwx_dig) != KIRA_PE_ERR_WX_VIOLATION ||
+            g_rwx_score < 64 || g_rwx_dig == g_dig_a) {
+            return -59;
+        }
     }
 
     kira_pe_map_plan_t *plan_p = &ctx->plan;

@@ -5901,6 +5901,489 @@ static int reg_nt_arena_alloc_cell(kira_nt_hive_arena_t *arena, size_t payload_b
     return KIRA_REG_OK;
 }
 
+#define KIRA_NT_TX_SECTOR_BYTES 512u
+
+typedef struct {
+    uint32_t sector_idx;
+    uint32_t prev_seq1;
+    uint8_t  prev_bytes[KIRA_NT_TX_SECTOR_BYTES];
+} kira_nt_tx_undo_entry_t;
+
+typedef struct {
+    kira_huge_buf_t undo_buf;
+    kira_huge_buf_t dirty_bm_buf;
+    uint32_t        undo_count;
+    uint32_t        undo_cap;
+    size_t          dirty_bm_bytes;
+    uint32_t        base_seq1;
+    uint32_t        base_seq2;
+    uint32_t        base_bins_size;
+    uint32_t        base_hbin_count;
+    uint32_t        base_active_hbin_rel;
+    uint32_t        base_active_hbin_size;
+    uint32_t        base_next_cell_rel;
+    size_t          base_logical_len;
+    uint32_t        dirt_magic;
+    bool            active;
+} kira_nt_arena_tx_t;
+
+/*
+ * Contract: reg_nt_arena_tx_release
+ *   requires:   tx may be NULL.
+ *   ensures:    frees undo ring and DIRT sector bitmap and zeroes *tx.
+ *   terminates: O(1).
+ *   effects:    releases hugepage/heap buffers and mutates *tx.
+ */
+static void reg_nt_arena_tx_release(kira_nt_arena_tx_t *tx) {
+    if (!tx) {
+        return;
+    }
+    kira_huge_free(&tx->undo_buf);
+    kira_huge_free(&tx->dirty_bm_buf);
+    memset(tx, 0, sizeof(*tx));
+}
+
+/*
+ * Contract: reg_nt_tx_grow_undo
+ *   requires:   tx != NULL && tx->undo_cap > 0.
+ *   ensures:    doubles undo ring capacity using 2 MiB HugePage tier (NO 4 MiB cap)
+ *               while preserving existing undo entries; preserves *tx on OOM.
+ *   terminates: O(tx->undo_count).
+ *   effects:    allocates new undo ring, copies live entries, frees old ring.
+ */
+static int reg_nt_tx_grow_undo(kira_nt_arena_tx_t *tx) {
+    if (!tx || tx->undo_cap == 0u || tx->undo_cap > UINT32_MAX / 2u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t cur_bytes = tx->undo_buf.mapped_len;
+    if (cur_bytes == 0u) {
+        cur_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+    if (cur_bytes > SIZE_MAX / 2u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t next_bytes = kira_huge_align_up(cur_bytes * 2u, KIRA_HUGEPAGE_SIZE);
+    if (next_bytes == 0u || next_bytes < cur_bytes) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    kira_huge_buf_t next_buf;
+    if (!kira_huge_alloc_tier(next_bytes, KIRA_HUGE_TIER_2M, false, &next_buf) ||
+        !next_buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    size_t copy_bytes = (size_t)tx->undo_count * sizeof(kira_nt_tx_undo_entry_t);
+    if (copy_bytes > 0u) {
+        memcpy(next_buf.ptr, tx->undo_buf.ptr, copy_bytes);
+    }
+    kira_huge_free(&tx->undo_buf);
+    tx->undo_buf = next_buf;
+    tx->undo_cap = (uint32_t)(next_bytes / sizeof(kira_nt_tx_undo_entry_t));
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_tx_snapshot_range
+ *   requires:   arena != NULL && tx != NULL && tx->active && arena->buf.ptr != NULL.
+ *   ensures:    snapshots every untouched 512 B sector overlapping [rel_off, rel_off + byte_len)
+ *               into the 2 MiB HugePage undo ring and sets its bit in the DIRT bitmap.
+ *   terminates: O(ceil(byte_len / 512)).
+ *   effects:    mutates tx->dirty_bm_buf and tx->undo_buf (may grow undo ring).
+ */
+static int reg_nt_tx_snapshot_range(const kira_nt_hive_arena_t *arena,
+                                    kira_nt_arena_tx_t *tx,
+                                    uint32_t rel_off, uint32_t byte_len) {
+    if (!arena || !arena->buf.ptr || !tx || !tx->active || byte_len == 0u) {
+        return (!tx || !tx->active) ? KIRA_REG_ERR_ARGS : KIRA_REG_OK;
+    }
+    if (rel_off >= tx->base_bins_size) {
+        return KIRA_REG_OK;
+    }
+    uint32_t end_off = (byte_len > tx->base_bins_size - rel_off)
+                           ? tx->base_bins_size
+                           : (rel_off + byte_len);
+    uint32_t first_sec = rel_off / KIRA_NT_TX_SECTOR_BYTES;
+    uint32_t last_sec = (end_off - 1u) / KIRA_NT_TX_SECTOR_BYTES;
+    const uint8_t *bins = (const uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    uint8_t *bm = (uint8_t *)tx->dirty_bm_buf.ptr;
+
+    for (uint32_t sec = first_sec; sec <= last_sec; ++sec) {
+        size_t bm_byte = (size_t)(sec >> 3u);
+        uint8_t bm_mask = (uint8_t)(1u << (sec & 7u));
+        if (bm_byte >= tx->dirty_bm_bytes) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        if ((bm[bm_byte] & bm_mask) != 0u) {
+            continue;
+        }
+        if (tx->undo_count >= tx->undo_cap) {
+            int grc = reg_nt_tx_grow_undo(tx);
+            if (grc != KIRA_REG_OK) {
+                return grc;
+            }
+        }
+        kira_nt_tx_undo_entry_t *entries = (kira_nt_tx_undo_entry_t *)tx->undo_buf.ptr;
+        kira_nt_tx_undo_entry_t *e = &entries[tx->undo_count];
+        e->sector_idx = sec;
+        e->prev_seq1 = tx->base_seq1;
+        size_t src_off = (size_t)sec * (size_t)KIRA_NT_TX_SECTOR_BYTES;
+        memcpy(e->prev_bytes, bins + src_off, KIRA_NT_TX_SECTOR_BYTES);
+        bm[bm_byte] |= bm_mask;
+        tx->undo_count++;
+    }
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_arena_tx_begin
+ *   requires:   arena != NULL && tx != NULL; out_anomaly_i8 may be NULL.
+ *   ensures:    verifies dual-sequence parity (seq1 == seq2, even) and header integrity,
+ *               allocates a 2 MiB HugePage undo ring (NO 4 MiB cap) and 512 B DIRT sector
+ *               bitmap, transitions arena->seq1 to odd in-flight state, and emits a 0-float
+ *               INT8 LSM anomaly score in [0, 127].
+ *   terminates: O(1) header check and allocation.
+ *   effects:    allocates tx buffers; updates arena->seq1 and header checksum; writes *tx.
+ */
+static int reg_nt_arena_tx_begin(kira_nt_hive_arena_t *arena,
+                                 kira_nt_arena_tx_t *tx,
+                                 int8_t *out_anomaly_i8) {
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = 127;
+    }
+    if (!arena || !tx || !arena->buf.ptr) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    int8_t anom = 127;
+    int vrc = reg_nt_arena_verify_header(arena, &anom);
+    if (vrc != KIRA_REG_OK || anom >= 64) {
+        if (out_anomaly_i8) {
+            *out_anomaly_i8 = anom;
+        }
+        return (vrc != KIRA_REG_OK) ? vrc : KIRA_REG_ERR_IO;
+    }
+    if (arena->seq1 > UINT32_MAX - 2u ||
+        (arena->bins_size % KIRA_NT_TX_SECTOR_BYTES) != 0u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    memset(tx, 0, sizeof(*tx));
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, false, &tx->undo_buf) ||
+        !tx->undo_buf.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    uint32_t sector_count = arena->bins_size / KIRA_NT_TX_SECTOR_BYTES;
+    size_t bm_bytes = (size_t)((sector_count + 7u) / 8u);
+    if (bm_bytes < 64u) {
+        bm_bytes = 64u;
+    }
+    if (!kira_huge_alloc_tier(bm_bytes, kira_huge_select_tier(bm_bytes), true,
+                              &tx->dirty_bm_buf) ||
+        !tx->dirty_bm_buf.ptr) {
+        reg_nt_arena_tx_release(tx);
+        return KIRA_REG_ERR_NOMEM;
+    }
+
+    size_t undo_mapped = (tx->undo_buf.mapped_len > 0u)
+                             ? tx->undo_buf.mapped_len
+                             : KIRA_HUGEPAGE_SIZE;
+    tx->undo_cap = (uint32_t)(undo_mapped / sizeof(kira_nt_tx_undo_entry_t));
+    tx->dirty_bm_bytes = bm_bytes;
+    tx->base_seq1 = arena->seq1;
+    tx->base_seq2 = arena->seq2;
+    tx->base_bins_size = arena->bins_size;
+    tx->base_hbin_count = arena->hbin_count;
+    tx->base_active_hbin_rel = arena->active_hbin_rel;
+    tx->base_active_hbin_size = arena->active_hbin_size;
+    tx->base_next_cell_rel = arena->next_cell_rel;
+    tx->base_logical_len = arena->logical_len;
+    tx->dirt_magic = KIRA_NT_DIRT_SIG;
+    tx->active = true;
+
+    /* Mark base block sequence in-flight (seq1 odd != seq2). */
+    arena->seq1 = tx->base_seq1 + 1u;
+    reg_nt_arena_commit_header(arena);
+
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = anom;
+    }
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_is_free_neighbor
+ *   requires:   bins != NULL; cell_rel within [hbin_body, hbin_end).
+ *   ensures:    returns true iff cell at cell_rel has a positive free-cell header
+ *               whose byte span stays aligned and strictly inside [hbin_body, hbin_end],
+ *               writing its byte size to *out_size when non-NULL.
+ *   terminates: O(1).
+ *   effects:    writes *out_size if non-NULL.
+ */
+static bool reg_nt_is_free_neighbor(const uint8_t *bins, uint32_t cell_rel,
+                                    uint32_t hbin_end, uint32_t *out_size) {
+    if (!bins || cell_rel >= hbin_end || (hbin_end - cell_rel) < KIRA_NT_ARENA_MIN_FREE_SZ) {
+        return false;
+    }
+    uint32_t raw = reg_read_le32(bins + cell_rel);
+    int32_t ssz = (int32_t)raw;
+    if (ssz <= 0) {
+        return false;
+    }
+    uint32_t sz = (uint32_t)ssz;
+    if (sz < KIRA_NT_ARENA_MIN_FREE_SZ || sz > hbin_end - cell_rel) {
+        return false;
+    }
+    if (out_size) {
+        *out_size = sz;
+    }
+    return true;
+}
+
+/*
+ * Contract: reg_nt_arena_free_cell
+ *   requires:   arena != NULL && arena->buf.ptr != NULL; tx, out_coalesced_size,
+ *               and out_anomaly_i8 may be NULL.
+ *   ensures:    validates that cell_rel points to an allocated cell (negative size header)
+ *               inside a valid hbin, snapshots affected 512 B DIRT sectors if tx is active,
+ *               marks the cell free, and performs HvpIsFreeNeighbor-style forward and
+ *               backward free-cell coalescing within the enclosing hbin.
+ *   terminates: bounded by number of cells in the enclosing hbin.
+ *   effects:    mutates cell headers in arena->buf.ptr and optional *tx / out pointers.
+ */
+static int reg_nt_arena_free_cell(kira_nt_hive_arena_t *arena,
+                                  uint32_t cell_rel,
+                                  kira_nt_arena_tx_t *tx,
+                                  uint32_t *out_coalesced_size,
+                                  int8_t *out_anomaly_i8) {
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = 127;
+    }
+    if (!arena || !arena->buf.ptr || cell_rel >= arena->bins_size) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (tx && (!tx->active || tx->dirt_magic != KIRA_NT_DIRT_SIG)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+
+    uint8_t *bins = (uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    /* Locate enclosing hbin block. */
+    uint32_t hbin_rel = 0u;
+    uint32_t hbin_sz = 0u;
+    bool found_hbin = false;
+    while (hbin_rel < arena->bins_size) {
+        if (arena->bins_size - hbin_rel < KIRA_NT_HBIN_HDR_BYTES) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        uint32_t magic = reg_read_le32(bins + hbin_rel);
+        uint32_t bsz = reg_read_le32(bins + hbin_rel + 0x08u);
+        if (magic != KIRA_NT_HBIN_MAGIC || bsz < KIRA_NT_HBIN_HDR_BYTES ||
+            bsz > arena->bins_size - hbin_rel) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        if (cell_rel >= hbin_rel + KIRA_NT_HBIN_HDR_BYTES && cell_rel < hbin_rel + bsz) {
+            hbin_sz = bsz;
+            found_hbin = true;
+            break;
+        }
+        hbin_rel += bsz;
+    }
+    if (!found_hbin) {
+        return KIRA_REG_ERR_NOT_FOUND;
+    }
+
+    uint32_t hbin_body = hbin_rel + KIRA_NT_HBIN_HDR_BYTES;
+    uint32_t hbin_end = hbin_rel + hbin_sz;
+    if (hbin_end - cell_rel < KIRA_NT_ARENA_MIN_FREE_SZ) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    int32_t raw_sz = (int32_t)reg_read_le32(bins + cell_rel);
+    if (raw_sz >= 0 || raw_sz == INT32_MIN) {
+        return KIRA_REG_ERR_SYNTAX; /* Not an allocated cell (double free or corrupt) */
+    }
+    uint32_t cell_sz = (uint32_t)(-raw_sz);
+    if (cell_sz < KIRA_NT_ARENA_MIN_FREE_SZ || cell_sz > hbin_end - cell_rel) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
+    /* Find immediately preceding cell for HvpIsFreeNeighbor-style backward coalescing. */
+    uint32_t prev_rel = hbin_body;
+    uint32_t prev_sz = 0u;
+    bool prev_is_free = false;
+    uint32_t cur = hbin_body;
+    bool cur_aligned = false;
+    while (cur < hbin_end) {
+        if (cur == cell_rel) {
+            cur_aligned = true;
+            break;
+        }
+        if (hbin_end - cur < KIRA_NT_ARENA_MIN_FREE_SZ) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        int32_t s = (int32_t)reg_read_le32(bins + cur);
+        if (s == 0 || s == INT32_MIN) {
+            return KIRA_REG_ERR_SYNTAX;
+        }
+        uint32_t step = (s < 0) ? (uint32_t)(-s) : (uint32_t)s;
+        if (step < KIRA_NT_ARENA_MIN_FREE_SZ || step > hbin_end - cur) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        prev_rel = cur;
+        prev_sz = step;
+        prev_is_free = (s > 0);
+        cur += step;
+    }
+    if (!cur_aligned) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+
+    uint32_t merged_rel = cell_rel;
+    uint32_t merged_sz = cell_sz;
+    uint32_t next_rel = cell_rel + cell_sz;
+    uint32_t next_sz = 0u;
+    bool fwd_free = reg_nt_is_free_neighbor(bins, next_rel, hbin_end, &next_sz);
+
+    if (tx) {
+        int src = reg_nt_tx_snapshot_range(arena, tx, cell_rel, 4u);
+        if (src != KIRA_REG_OK) {
+            return src;
+        }
+        if (fwd_free) {
+            src = reg_nt_tx_snapshot_range(arena, tx, next_rel, 4u);
+            if (src != KIRA_REG_OK) {
+                return src;
+            }
+        }
+        if (prev_is_free && cell_rel > hbin_body) {
+            src = reg_nt_tx_snapshot_range(arena, tx, prev_rel, 4u);
+            if (src != KIRA_REG_OK) {
+                return src;
+            }
+        }
+    }
+
+    /* Forward coalesce */
+    if (fwd_free) {
+        merged_sz += next_sz;
+    }
+    /* Backward coalesce */
+    if (prev_is_free && cell_rel > hbin_body) {
+        merged_rel = prev_rel;
+        merged_sz = prev_sz + merged_sz;
+    }
+
+    reg_write_le32(bins + merged_rel, merged_sz);
+    if (merged_rel != cell_rel) {
+        reg_write_le32(bins + cell_rel, 0u);
+    }
+    if (fwd_free) {
+        reg_write_le32(bins + next_rel, 0u);
+    }
+
+    /* Update bump cursor if the coalesced free block now reaches the tail. */
+    if (merged_rel + merged_sz == hbin_end && hbin_rel == arena->active_hbin_rel &&
+        merged_rel < arena->next_cell_rel) {
+        arena->next_cell_rel = merged_rel;
+    }
+
+    if (out_coalesced_size) {
+        *out_coalesced_size = merged_sz;
+    }
+    if (out_anomaly_i8) {
+        int32_t score = (!arena->buf.hugepage_hint) ? 4 : 0;
+        *out_anomaly_i8 = (int8_t)score;
+    }
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_arena_tx_commit_or_rollback
+ *   requires:   arena != NULL && tx != NULL && tx->active; out_anomaly_i8 may be NULL.
+ *   ensures:    on commit, verifies in-flight dual-sequence parity and 0-float INT8 guard,
+ *               advances seq1 = seq2 = base_seq1 + 2 (even), and commits base header.
+ *               on rollback, replays the 2 MiB HugePage undo ring backward in O(dirty)
+ *               time, restoring every modified 512 B DIRT sector and original base metadata
+ *               with seq1 == seq2 == base_seq1. Always releases *tx.
+ *   terminates: O(1) on commit; O(tx->undo_count * 512) on rollback.
+ *   effects:    mutates arena->buf.ptr, arena metadata, and frees *tx buffers.
+ */
+static int reg_nt_arena_tx_commit_or_rollback(kira_nt_hive_arena_t *arena,
+                                              kira_nt_arena_tx_t *tx,
+                                              bool commit,
+                                              int8_t *out_anomaly_i8) {
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = 127;
+    }
+    if (!arena || !tx || !tx->active || !arena->buf.ptr ||
+        tx->dirt_magic != KIRA_NT_DIRT_SIG) {
+        return KIRA_REG_ERR_ARGS;
+    }
+
+    uint8_t *bins = (uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    int rc = KIRA_REG_OK;
+
+    if (commit) {
+        const uint8_t *base = (const uint8_t *)arena->buf.ptr;
+        uint32_t s1 = reg_read_le32(base + 0x04u);
+        uint32_t s2 = reg_read_le32(base + 0x08u);
+        int32_t guard_score = 0;
+        if (s1 != tx->base_seq1 + 1u || s2 != tx->base_seq1 ||
+            arena->seq1 != tx->base_seq1 + 1u || arena->seq2 != tx->base_seq2) {
+            guard_score = 127;
+        } else if (!arena->buf.hugepage_hint) {
+            guard_score = 4;
+        }
+        if (guard_score >= 64) {
+            /* Fail closed: fall through to backward undo replay. */
+            commit = false;
+            rc = KIRA_REG_ERR_IO;
+        } else {
+            arena->seq1 = tx->base_seq1 + 2u;
+            arena->seq2 = arena->seq1;
+            reg_nt_arena_commit_header(arena);
+            int8_t verify_anom = 127;
+            rc = reg_nt_arena_verify_header(arena, &verify_anom);
+            if (out_anomaly_i8) {
+                *out_anomaly_i8 = verify_anom;
+            }
+            reg_nt_arena_tx_release(tx);
+            return rc;
+        }
+    }
+
+    /* O(dirty) backward undo replay. */
+    if (!commit) {
+        const kira_nt_tx_undo_entry_t *entries =
+            (const kira_nt_tx_undo_entry_t *)tx->undo_buf.ptr;
+        for (uint32_t i = tx->undo_count; i > 0u; --i) {
+            const kira_nt_tx_undo_entry_t *e = &entries[i - 1u];
+            size_t dst_off = (size_t)e->sector_idx * (size_t)KIRA_NT_TX_SECTOR_BYTES;
+            if (dst_off + KIRA_NT_TX_SECTOR_BYTES <= (size_t)tx->base_bins_size) {
+                memcpy(bins + dst_off, e->prev_bytes, KIRA_NT_TX_SECTOR_BYTES);
+            }
+        }
+        arena->seq1 = tx->base_seq1;
+        arena->seq2 = tx->base_seq2;
+        arena->bins_size = tx->base_bins_size;
+        arena->hbin_count = tx->base_hbin_count;
+        arena->active_hbin_rel = tx->base_active_hbin_rel;
+        arena->active_hbin_size = tx->base_active_hbin_size;
+        arena->next_cell_rel = tx->base_next_cell_rel;
+        arena->logical_len = tx->base_logical_len;
+        reg_nt_arena_commit_header(arena);
+        if (rc == KIRA_REG_OK) {
+            int8_t verify_anom = 127;
+            rc = reg_nt_arena_verify_header(arena, &verify_anom);
+            if (out_anomaly_i8) {
+                *out_anomaly_i8 = verify_anom;
+            }
+        }
+        reg_nt_arena_tx_release(tx);
+        return rc;
+    }
+
+    reg_nt_arena_tx_release(tx);
+    return rc;
+}
+
 /*
  * Contract: reg_nt_lh_index_free
  *   requires:   idx may be NULL.
@@ -7166,6 +7649,59 @@ int kira_hive_v2_selftest(void) {
         reg_nt_lh_index_free(&lh_idx);
         reg_nt_arena_free(&nt_arena);
         return -56;
+    }
+
+    /* Transactional NT hive arena selftest: alloc -> tx write/rollback -> free/coalesce -> commit */
+    uint32_t tx_c1 = 0u;
+    uint32_t tx_c2 = 0u;
+    uint32_t tx_coalesced = 0u;
+    uint32_t seq_before_tx = nt_arena.seq1;
+    int8_t tx_anom = 127;
+    kira_nt_arena_tx_t arena_tx;
+    memset(&arena_tx, 0, sizeof(arena_tx));
+    if (reg_nt_arena_alloc_cell(&nt_arena, 24u, &tx_c1) != KIRA_REG_OK ||
+        reg_nt_arena_alloc_cell(&nt_arena, 24u, &tx_c2) != KIRA_REG_OK) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -57;
+    }
+    uint8_t *tx_bins = (uint8_t *)nt_arena.buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    static const uint8_t tx_orig_pat[8] = { 0x4Bu, 0x49u, 0x52u, 0x41u, 0x31u, 0x35u, 0x35u, 0x00u };
+    memcpy(tx_bins + tx_c1 + 4u, tx_orig_pat, sizeof(tx_orig_pat));
+
+    if (reg_nt_arena_tx_begin(&nt_arena, &arena_tx, &tx_anom) != KIRA_REG_OK ||
+        tx_anom >= 64 || nt_arena.seq1 != seq_before_tx + 1u ||
+        nt_arena.seq2 != seq_before_tx ||
+        reg_nt_tx_snapshot_range(&nt_arena, &arena_tx, tx_c1 + 4u, sizeof(tx_orig_pat)) != KIRA_REG_OK) {
+        reg_nt_arena_tx_release(&arena_tx);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -58;
+    }
+    memset(tx_bins + tx_c1 + 4u, 0xEE, sizeof(tx_orig_pat));
+    if (reg_nt_arena_tx_commit_or_rollback(&nt_arena, &arena_tx, false, &tx_anom) != KIRA_REG_OK ||
+        tx_anom >= 64 || nt_arena.seq1 != seq_before_tx || nt_arena.seq2 != seq_before_tx ||
+        memcmp(tx_bins + tx_c1 + 4u, tx_orig_pat, sizeof(tx_orig_pat)) != 0) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -59;
+    }
+
+    if (reg_nt_arena_tx_begin(&nt_arena, &arena_tx, &tx_anom) != KIRA_REG_OK ||
+        reg_nt_arena_free_cell(&nt_arena, tx_c2, &arena_tx, &tx_coalesced, &tx_anom) != KIRA_REG_OK ||
+        reg_nt_arena_free_cell(&nt_arena, tx_c1, &arena_tx, &tx_coalesced, &tx_anom) != KIRA_REG_OK ||
+        tx_coalesced < 64u ||
+        reg_nt_arena_tx_commit_or_rollback(&nt_arena, &arena_tx, true, &tx_anom) != KIRA_REG_OK ||
+        tx_anom >= 64 || nt_arena.seq1 != seq_before_tx + 2u ||
+        nt_arena.seq2 != seq_before_tx + 2u) {
+        reg_nt_arena_tx_release(&arena_tx);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -60;
     }
 
     reg_nt_mutlog_free(&mlog);

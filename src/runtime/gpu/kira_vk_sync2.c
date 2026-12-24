@@ -4454,6 +4454,365 @@ static bool vksync_digest_ring_verify(const vksync_digest_ring_t *ring) {
 }
 
 /* =========================================================================
+ * Study 155: HugePage-Compatible Owner & Abandonment Ledger and
+ * Bounded INT8 Priority-Boost Dispatch
+ * ========================================================================= */
+
+typedef struct {
+    uint64_t owner_id;
+    uint64_t handoff_seq;
+    uint32_t sem_id;
+    uint8_t  abandoned;
+    int8_t   boost_prio_i8;
+    uint8_t  reserved[2];
+} kira_vksync_owner_slot_t;
+
+typedef struct {
+    uint64_t waiter_id;
+    uint64_t wait_value;
+    int8_t   base_prio_i8;
+    int8_t   eff_prio_i8;
+    uint8_t  blocked;
+    uint8_t  woken;
+    uint8_t  reserved[4];
+} kira_vksync_owner_waiter_t;
+
+typedef struct {
+    kira_huge_buf_t slot_buf;
+    uint32_t        slot_count;
+    uint32_t        slot_capacity;
+    uint64_t        abandoned_events;
+    uint64_t        handoff_events;
+    uint64_t        boost_events;
+} kira_vksync_owner_ledger_t;
+
+_Static_assert(sizeof(kira_vksync_owner_ledger_t) <= 64u,
+               "kira_vksync_owner_ledger_t handle must stay <= 64 B");
+
+/*
+ * Contract: vksync_owner_clamp_prio_i8
+ *   requires:   none.
+ *   ensures:    clamps integer priority p into bounded INT8 range [0, 126]
+ *               (127 is reserved for error sentinel).
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline int8_t vksync_owner_clamp_prio_i8(int32_t p) {
+    if (p < 0) {
+        return 0;
+    }
+    if (p > 126) {
+        return 126;
+    }
+    return (int8_t)p;
+}
+
+/*
+ * Contract: kira_vksync_owner_ledger_init
+ *   requires:   ledger != NULL && initial_cap > 0.
+ *   ensures:    zero-initializes *ledger and allocates initial_cap owner slots
+ *               via kira_huge_alloc with overflow checks and no fixed upper cap.
+ *   terminates: always (O(1) allocation).
+ *   effects:    allocates ledger->slot_buf and initializes *ledger.
+ */
+static kira_vksync_status_t kira_vksync_owner_ledger_init(
+    kira_vksync_owner_ledger_t *ledger,
+    size_t initial_cap) {
+    if (ledger == NULL || initial_cap == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (initial_cap > (size_t)UINT32_MAX ||
+        initial_cap > (SIZE_MAX / sizeof(kira_vksync_owner_slot_t))) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    memset(ledger, 0, sizeof(*ledger));
+    const size_t bytes = initial_cap * sizeof(kira_vksync_owner_slot_t);
+    if (!kira_huge_alloc(bytes, true, &ledger->slot_buf)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    ledger->slot_capacity = (uint32_t)initial_cap;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_owner_ledger_destroy
+ *   requires:   none (safe no-op if ledger == NULL).
+ *   ensures:    releases HugePage/heap slot backing memory and clears *ledger.
+ *   terminates: always (O(1)).
+ *   effects:    frees ledger->slot_buf and zeroes *ledger.
+ */
+static void kira_vksync_owner_ledger_destroy(kira_vksync_owner_ledger_t *ledger) {
+    if (ledger == NULL) {
+        return;
+    }
+    kira_huge_free(&ledger->slot_buf);
+    memset(ledger, 0, sizeof(*ledger));
+}
+
+/*
+ * Contract: kira_vksync_owner_ledger_grow
+ *   requires:   ledger != NULL && ledger->slot_buf.ptr != NULL.
+ *   ensures:    ensures ledger->slot_capacity >= min_cap via dynamic growth
+ *               (no fixed 4096 ceiling and no 4 MiB cap), preserving existing slots.
+ *   terminates: always (O(slot_capacity) copy).
+ *   effects:    may reallocate ledger->slot_buf and update slot_capacity.
+ */
+static kira_vksync_status_t kira_vksync_owner_ledger_grow(
+    kira_vksync_owner_ledger_t *ledger,
+    size_t min_cap) {
+    if (ledger == NULL || ledger->slot_buf.ptr == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (min_cap <= (size_t)ledger->slot_capacity) {
+        return KIRA_VKSYNC_OK;
+    }
+    if (min_cap > (size_t)UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    size_t new_cap = (ledger->slot_capacity > 0u) ? (size_t)ledger->slot_capacity : 64u;
+    while (new_cap < min_cap) {
+        if (new_cap > ((size_t)UINT32_MAX / 2u)) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap *= 2u;
+    }
+    if (new_cap > (SIZE_MAX / sizeof(kira_vksync_owner_slot_t))) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    kira_huge_buf_t next_buf;
+    const size_t next_bytes = new_cap * sizeof(kira_vksync_owner_slot_t);
+    if (!kira_huge_alloc(next_bytes, true, &next_buf)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t copy_bytes = (size_t)ledger->slot_count * sizeof(kira_vksync_owner_slot_t);
+    if (copy_bytes > 0u) {
+        memcpy(next_buf.ptr, ledger->slot_buf.ptr, copy_bytes);
+    }
+    kira_huge_free(&ledger->slot_buf);
+    ledger->slot_buf = next_buf;
+    ledger->slot_capacity = (uint32_t)new_cap;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_owner_find_or_add_slot
+ *   requires:   ledger != NULL && ledger->slot_buf.ptr != NULL && out_slot != NULL.
+ *   ensures:    returns the slot matching sem_id, or appends a new zeroed slot
+ *               (growing dynamically if full) and stores it in *out_slot.
+ *   terminates: always (O(slot_count)).
+ *   effects:    may grow ledger->slot_buf and increment ledger->slot_count.
+ */
+static kira_vksync_status_t vksync_owner_find_or_add_slot(
+    kira_vksync_owner_ledger_t *ledger,
+    uint32_t sem_id,
+    kira_vksync_owner_slot_t **out_slot) {
+    if (ledger == NULL || ledger->slot_buf.ptr == NULL || out_slot == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    *out_slot = NULL;
+    kira_vksync_owner_slot_t *slots = (kira_vksync_owner_slot_t *)ledger->slot_buf.ptr;
+    for (uint32_t i = 0u; i < ledger->slot_count; ++i) {
+        if (slots[i].sem_id == sem_id) {
+            *out_slot = &slots[i];
+            return KIRA_VKSYNC_OK;
+        }
+    }
+    if (ledger->slot_count == UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    if (ledger->slot_count >= ledger->slot_capacity) {
+        kira_vksync_status_t gr = kira_vksync_owner_ledger_grow(ledger, ledger->slot_count + 1u);
+        if (gr != KIRA_VKSYNC_OK) {
+            return gr;
+        }
+        slots = (kira_vksync_owner_slot_t *)ledger->slot_buf.ptr;
+    }
+    kira_vksync_owner_slot_t *s = &slots[ledger->slot_count++];
+    memset(s, 0, sizeof(*s));
+    s->sem_id = sem_id;
+    *out_slot = s;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_owner_ledger_acquire
+ *   requires:   ledger != NULL && owner_id != 0.
+ *   ensures:    records active owner_id and clamped INT8 priority on sem_id's
+ *               ledger slot; returns ERR_POISONED if the slot is abandoned, or
+ *               ERR_UNSATISFIED_WAIT if held by another active owner.
+ *   terminates: always (O(slot_count)).
+ *   effects:    may append/grow ledger slots and update owner/priority metadata.
+ */
+static kira_vksync_status_t kira_vksync_owner_ledger_acquire(
+    kira_vksync_owner_ledger_t *ledger,
+    uint32_t sem_id,
+    uint64_t owner_id,
+    int8_t prio_i8) {
+    if (ledger == NULL || owner_id == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    kira_vksync_owner_slot_t *slot = NULL;
+    kira_vksync_status_t st = vksync_owner_find_or_add_slot(ledger, sem_id, &slot);
+    if (st != KIRA_VKSYNC_OK) {
+        return st;
+    }
+    if (slot->abandoned != 0u) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+    if (slot->owner_id != 0u && slot->owner_id != owner_id) {
+        return KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+    }
+    slot->owner_id = owner_id;
+    slot->boost_prio_i8 = vksync_owner_clamp_prio_i8((int32_t)prio_i8);
+    slot->handoff_seq++;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_pick_priority_waiter
+ *   requires:   if waiter_count > 0 then waiters != NULL; out_idx != NULL.
+ *   ensures:    scans all waiter_count entries (no fixed ceiling), selects the
+ *               blocked waiter with wait_value <= obs_value having the highest
+ *               bounded INT8 effective priority (ties broken by earliest index),
+ *               and returns true with *out_idx set; otherwise returns false.
+ *   terminates: always (O(waiter_count)).
+ *   effects:    writes *out_idx; may raise eff_prio_i8 up to clamped owner_prio_i8.
+ */
+static bool kira_vksync_pick_priority_waiter(
+    kira_vksync_owner_waiter_t *waiters,
+    size_t waiter_count,
+    uint64_t obs_value,
+    int8_t owner_prio_i8,
+    size_t *out_idx) {
+    if (out_idx == NULL) {
+        return false;
+    }
+    *out_idx = 0u;
+    if (waiters == NULL || waiter_count == 0u) {
+        return false;
+    }
+    const int8_t boost_cap = vksync_owner_clamp_prio_i8((int32_t)owner_prio_i8);
+    bool found = false;
+    int8_t best_prio = -1;
+    int8_t best_base = -1;
+    size_t best_idx = 0u;
+
+    for (size_t i = 0u; i < waiter_count; ++i) {
+        if (waiters[i].blocked == 0u || waiters[i].wait_value > obs_value) {
+            continue;
+        }
+        const int8_t base = vksync_owner_clamp_prio_i8((int32_t)waiters[i].base_prio_i8);
+        int8_t eff = base;
+        if (waiters[i].eff_prio_i8 > eff && waiters[i].eff_prio_i8 <= 126) {
+            eff = waiters[i].eff_prio_i8;
+        }
+        if (boost_cap > eff) {
+            eff = boost_cap;
+        }
+        if (!found || eff > best_prio || (eff == best_prio && base > best_base)) {
+            found = true;
+            best_prio = eff;
+            best_base = base;
+            best_idx = i;
+        }
+    }
+    if (found) {
+        if (best_prio > waiters[best_idx].eff_prio_i8) {
+            waiters[best_idx].eff_prio_i8 = best_prio;
+        }
+        *out_idx = best_idx;
+    }
+    return found;
+}
+
+/*
+ * Contract: kira_vksync_release_or_abandon
+ *   requires:   ledger != NULL && owner_id != 0; if waiter_count > 0 then waiters != NULL.
+ *   ensures:    when owner_alive is false, marks slot abandoned, clears owner_id,
+ *               poisons sem (if non-NULL), dispatches waiters, and returns ERR_POISONED;
+ *               when owner_alive is true and owner_id matches, promotes the highest-
+ *               priority blocked waiter to become the next owner (or clears owner_id),
+ *               dispatches waiters, and returns OK.
+ *   terminates: always (O(slot_count + waiter_count)).
+ *   effects:    mutates ledger slot/counters, waiter state, and optionally sem state.
+ */
+static kira_vksync_status_t kira_vksync_release_or_abandon(
+    kira_vksync_owner_ledger_t *ledger,
+    kira_vksync_sem_t *sem,
+    uint64_t owner_id,
+    bool owner_alive,
+    kira_vksync_owner_waiter_t *waiters,
+    size_t waiter_count,
+    size_t *out_picked_idx) {
+    if (out_picked_idx != NULL) {
+        *out_picked_idx = 0u;
+    }
+    if (ledger == NULL || ledger->slot_buf.ptr == NULL || owner_id == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (waiter_count > 0u && waiters == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    const uint32_t sem_id = (sem != NULL) ? sem->id : 0u;
+    kira_vksync_owner_slot_t *slot = NULL;
+    kira_vksync_status_t st = vksync_owner_find_or_add_slot(ledger, sem_id, &slot);
+    if (st != KIRA_VKSYNC_OK) {
+        return st;
+    }
+
+    if (!owner_alive) {
+        slot->abandoned = 1u;
+        slot->owner_id = 0u;
+        slot->handoff_seq++;
+        ledger->abandoned_events++;
+        if (sem != NULL) {
+            if (sem->poison_status == KIRA_VKSYNC_OK) {
+                sem->poison_status = KIRA_VKSYNC_ERR_POISONED;
+            }
+            waiter_ring_dispatch(sem);
+        }
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+
+    if (slot->abandoned != 0u) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+    if (slot->owner_id != owner_id) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    const uint64_t obs_val = (sem != NULL) ? sem->value : UINT64_MAX;
+    size_t picked = 0u;
+    if (kira_vksync_pick_priority_waiter(waiters, waiter_count, obs_val,
+                                         slot->boost_prio_i8, &picked)) {
+        waiters[picked].blocked = 0u;
+        waiters[picked].woken = 1u;
+        slot->owner_id = waiters[picked].waiter_id;
+        slot->boost_prio_i8 = waiters[picked].eff_prio_i8;
+        slot->handoff_seq++;
+        ledger->handoff_events++;
+        if (waiters[picked].eff_prio_i8 > waiters[picked].base_prio_i8) {
+            ledger->boost_events++;
+        }
+        if (out_picked_idx != NULL) {
+            *out_picked_idx = picked;
+        }
+    } else {
+        slot->owner_id = 0u;
+        slot->boost_prio_i8 = 0;
+        slot->handoff_seq++;
+        ledger->handoff_events++;
+    }
+
+    if (sem != NULL) {
+        waiter_ring_dispatch(sem);
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -5275,6 +5634,68 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             goto out;
         }
         vksync_barrier_arena_destroy(&bar_arena);
+    }
+
+    /* 9. Owner & abandonment ledger + bounded INT8 priority-boost dispatch. */
+    {
+        kira_vksync_owner_ledger_t ledger;
+        if (kira_vksync_owner_ledger_init(&ledger, 2u) != KIRA_VKSYNC_OK) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        kira_vksync_owner_waiter_t ow[3];
+        memset(ow, 0, sizeof(ow));
+        ow[0].waiter_id = 101ULL; ow[0].wait_value = 0ULL; ow[0].base_prio_i8 = 10; ow[0].blocked = 1u;
+        ow[1].waiter_id = 102ULL; ow[1].wait_value = 0ULL; ow[1].base_prio_i8 = 90; ow[1].blocked = 1u;
+        ow[2].waiter_id = 103ULL; ow[2].wait_value = 0ULL; ow[2].base_prio_i8 = 40; ow[2].blocked = 1u;
+
+        kira_vksync_sem_t s1;
+        kira_vksync_sem_t s2;
+        memset(&s1, 0, sizeof(s1));
+        memset(&s2, 0, sizeof(s2));
+        s1.id = 1u;
+        s2.id = 2u;
+        size_t picked = 0u;
+        if (kira_vksync_owner_ledger_acquire(&ledger, 1u, 100ULL, 50) != KIRA_VKSYNC_OK ||
+            kira_vksync_owner_ledger_acquire(&ledger, 1u, 999ULL, 10) != KIRA_VKSYNC_ERR_UNSATISFIED_WAIT ||
+            kira_vksync_release_or_abandon(&ledger, &s1, 999ULL, true, ow, 3u, &picked) != KIRA_VKSYNC_ERR_INVALID_ARG) {
+            kira_vksync_owner_ledger_destroy(&ledger);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Priority-boost wake ordering: 90 -> 40 (boosted to 90) -> 10 (boosted to 90). */
+        if (kira_vksync_release_or_abandon(&ledger, &s1, 100ULL, true, ow, 3u, &picked) != KIRA_VKSYNC_OK ||
+            picked != 1u || ow[1].woken != 1u || ow[1].eff_prio_i8 != 90) {
+            kira_vksync_owner_ledger_destroy(&ledger);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_release_or_abandon(&ledger, &s1, 102ULL, true, ow, 3u, &picked) != KIRA_VKSYNC_OK ||
+            picked != 2u || ow[2].woken != 1u || ow[2].eff_prio_i8 != 90) {
+            kira_vksync_owner_ledger_destroy(&ledger);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_release_or_abandon(&ledger, &s1, 103ULL, true, ow, 3u, &picked) != KIRA_VKSYNC_OK ||
+            picked != 0u || ow[0].woken != 1u || ow[0].eff_prio_i8 != 90) {
+            kira_vksync_owner_ledger_destroy(&ledger);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        /* Dead-owner abandonment detection (also exercises dynamic slot growth). */
+        if (kira_vksync_owner_ledger_acquire(&ledger, 2u, 200ULL, 20) != KIRA_VKSYNC_OK ||
+            kira_vksync_owner_ledger_acquire(&ledger, 3u, 300ULL, 25) != KIRA_VKSYNC_OK ||
+            ledger.slot_capacity < 3u ||
+            kira_vksync_release_or_abandon(&ledger, &s2, 200ULL, false, NULL, 0u, NULL) != KIRA_VKSYNC_ERR_POISONED ||
+            ledger.abandoned_events != 1u ||
+            ledger.handoff_events != 3u ||
+            ledger.boost_events < 1u ||
+            kira_vksync_owner_ledger_acquire(&ledger, 2u, 201ULL, 10) != KIRA_VKSYNC_ERR_POISONED) {
+            kira_vksync_owner_ledger_destroy(&ledger);
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+        kira_vksync_owner_ledger_destroy(&ledger);
     }
 
 out:
