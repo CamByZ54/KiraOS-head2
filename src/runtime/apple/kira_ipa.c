@@ -1595,7 +1595,7 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
 
     if (method == 0U) {
         if (expected_uncomp_size > 0U) {
-            memcpy(out_buf, buf + data_off, (size_t)expected_uncomp_size);
+            memmove(out_buf, buf + data_off, (size_t)expected_uncomp_size);
         }
         *out_len = (size_t)expected_uncomp_size;
         return KIRA_IPA_OK;
@@ -1989,7 +1989,7 @@ static bool bplist_read_string_obj(const uint8_t *buf, size_t off_tbl_off,
         }
         for (i = 0U; i < slen; i++) {
             uint8_t c = buf[obj_off + hdr_sz + i];
-            if (c == '\0') {
+            if (c < 0x20U || c == 0x7FU) {
                 return false;
             }
             out[i] = (char)c;
@@ -2003,7 +2003,7 @@ static bool bplist_read_string_obj(const uint8_t *buf, size_t off_tbl_off,
     }
     for (i = 0U; i < slen; i++) {
         uint16_t u = rd_be16(buf + obj_off + hdr_sz + i * 2U);
-        if (u == 0U || u > 0x7FU) {
+        if (u < 0x20U || u >= 0x7FU) {
             return false;
         }
         out[i] = (char)(u & 0x7FU);

@@ -2561,9 +2561,12 @@ static const mg_gp_arena_hdr_t *mg_gp_arena_hdr_ro(const mg_gp_arena_t *arena) {
 
     uint64_t port_bytes = (uint64_t)hdr->port_capacity * (uint64_t)sizeof(mg_gp_entry_t);
     uint64_t table_end = (uint64_t)sizeof(mg_gp_arena_hdr_t) + port_bytes;
+    uint64_t digest_align = (uint64_t)_Alignof(mg_viol_digest_entry_t);
     if (table_end < (uint64_t)sizeof(mg_gp_arena_hdr_t) ||
         hdr->digest_offset < table_end ||
-        hdr->digest_offset > hdr->arena_bytes) {
+        hdr->digest_offset > hdr->arena_bytes ||
+        hdr->digest_offset > (uint64_t)SIZE_MAX ||
+        (hdr->digest_offset % digest_align) != 0ULL) {
         return NULL;
     }
 
@@ -2933,9 +2936,7 @@ static kira_mg_verdict_t mg_gp_transition(mg_gp_arena_t *arena,
             viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
         } else if ((slot->flags & KIRA_MG_PFLAG_DEAD_NAME) != 0U) {
             if (op == KIRA_MG_POP_DEALLOCATE) {
-                slot->in_use = 0U;
-                slot->rights_mask = 0U;
-                slot->flags = KIRA_MG_PFLAG_NONE;
+                volatile_zero_bytes(slot, sizeof(*slot));
                 if (hdr->dead_ports > 0U) {
                     hdr->dead_ports--;
                 }
@@ -2976,9 +2977,7 @@ static kira_mg_verdict_t mg_gp_transition(mg_gp_arena_t *arena,
                     } else if ((slot->flags & KIRA_MG_PFLAG_IMMOBILE) != 0U) {
                         viol = KIRA_MG_VIOL_IMMOBILE_MOVE;
                     } else {
-                        slot->in_use = 0U;
-                        slot->rights_mask = 0U;
-                        slot->flags = KIRA_MG_PFLAG_NONE;
+                        volatile_zero_bytes(slot, sizeof(*slot));
                         if (hdr->active_ports > 0U) {
                             hdr->active_ports--;
                         }

@@ -3656,12 +3656,12 @@ int kira_metal_vk_arena_alloc(kira_metal_vk_arena_t *arena,
     arena->slab_caps[arena->slab_count] = new_cap;
     arena->slab_used[arena->slab_count] = bytes;
     arena->slab_count++;
-    if (arena->total_allocated <= SIZE_MAX - new_cap) {
-        arena->total_allocated += new_cap;
-    }
-    if (arena->total_used <= SIZE_MAX - bytes) {
-        arena->total_used += bytes;
-    }
+    arena->total_allocated = (new_cap <= SIZE_MAX - arena->total_allocated)
+                                 ? (arena->total_allocated + new_cap)
+                                 : SIZE_MAX;
+    arena->total_used = (bytes <= SIZE_MAX - arena->total_used)
+                            ? (arena->total_used + bytes)
+                            : SIZE_MAX;
 
     *out_ptr = arena->slabs[arena->slab_count - 1U].ptr;
     return KIRA_METAL_OK;
@@ -5846,7 +5846,8 @@ int kira_metal_compute_encoder_end(kira_metal_compute_encoder_t *enc) {
 /*
  * Contract: kira_metal_cmd_queue_submit
  *   requires:   dev != NULL, dev->initialized, cmd_buf != NULL.
- *   ensures:    rejects open encoders, drains ring buffer, advances queue submit/completed seq.
+ *   ensures:    rejects open encoders, out-of-bounds ring metadata, and seq overflow;
+ *               drains ring buffer and advances queue submit/completed seq.
  *   terminates: O(cmd_buf->ring.count)
  *   effects:    mutates *dev and *cmd_buf.
  */
@@ -5862,6 +5863,11 @@ int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
         cmd_buf->ring.packets == NULL || cmd_buf->ring.capacity == 0U) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
     }
+    if (cmd_buf->ring.head >= cmd_buf->ring.capacity ||
+        cmd_buf->ring.tail >= cmd_buf->ring.capacity ||
+        cmd_buf->ring.count > cmd_buf->ring.capacity) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
     if (cmd_buf->active_encoder != KIRA_METAL_ENC_NONE ||
         (cmd_buf->state != KIRA_METAL_CMDBUF_CREATED &&
          cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING)) {
@@ -5870,6 +5876,9 @@ int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
     q = lookup_queue_mut(dev, cmd_buf->queue_handle);
     if (q == NULL) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
+    }
+    if (q->submit_seq == UINT64_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
     }
 
     cmd_buf->state = KIRA_METAL_CMDBUF_COMMITTED;

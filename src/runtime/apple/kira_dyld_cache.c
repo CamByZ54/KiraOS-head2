@@ -12,7 +12,7 @@
  *   ensures:    validates cache magic, mappingInfo, imagesOffset/imagesCount, slideInfo,
  *               subcaches, and bounds-checked offset-to-vmaddr translation.
  *   terminates: bounded by validated header counts and buffer length.
- *   effects:    writes caller-provided metadata structs and 2 MiB HugePage arenas.
+ *   effects:    writes caller-provided metadata structs and size-matched mTHP arenas.
  */
 
 /* Clean-room dyld_v1 shared cache binary layout offsets (little-endian). */
@@ -156,16 +156,18 @@ static bool is_valid_page_size(uint32_t v) {
 /*
  * requires:   bytes > 0, out != NULL.
  * ensures:    on KIRA_DYLD_OK, *out holds a valid buffer allocated via
- *             kira_huge_alloc_tier(..., KIRA_HUGE_TIER_2M, ...) satisfying
- *             kira_huge_truss_buf_valid(out, bytes); on error, *out is freed/zeroed.
+ *             kira_huge_alloc_tier(bytes, kira_huge_select_tier(bytes), ...)
+ *             satisfying kira_huge_truss_buf_valid(out, bytes); on error, *out is freed/zeroed.
  * terminates: O(1).
- * effects:    allocates backing storage into *out (caller frees with kira_huge_free).
+ * effects:    allocates size-matched mTHP/heap backing storage into *out
+ *             (caller frees with kira_huge_free).
  */
 static int kira_dyld_alloc_tier_arena(size_t bytes, bool zero_init, kira_huge_buf_t *out) {
     if (bytes == 0u || !out) {
         return KIRA_DYLD_ERR_ARG;
     }
-    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, zero_init, out) ||
+    kira_huge_tier_t tier = kira_huge_select_tier(bytes);
+    if (!kira_huge_alloc_tier(bytes, tier, zero_init, out) ||
         !kira_huge_truss_buf_valid(out, bytes)) {
         kira_huge_free(out);
         return KIRA_DYLD_ERR_LIMIT;

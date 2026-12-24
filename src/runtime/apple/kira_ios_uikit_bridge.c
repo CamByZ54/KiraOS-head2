@@ -1244,22 +1244,41 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
 }
 
 /*
+ * Contract: uikit_touch_ring_invariant_ok
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff arena has a non-NULL touch_ring, touch_cap > 0,
+ *               cursors within [0..touch_cap), touch_count <= touch_cap, and
+ *               (touch_head + touch_count) % touch_cap == touch_tail.
+ *   terminates: O(1)
+ *   effects:    none (pure read)
+ */
+static bool uikit_touch_ring_invariant_ok(const kira_uikit_bridge_arena_t *arena) {
+    if (arena == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
+        return false;
+    }
+    if (arena->touch_head >= arena->touch_cap ||
+        arena->touch_tail >= arena->touch_cap ||
+        arena->touch_count > arena->touch_cap) {
+        return false;
+    }
+    uint64_t expected_tail = ((uint64_t)arena->touch_head + (uint64_t)arena->touch_count) %
+                             (uint64_t)arena->touch_cap;
+    return expected_tail == (uint64_t)arena->touch_tail;
+}
+
+/*
  * Contract: kira_uikit_arena_enqueue_touch
  *   requires:   arena != NULL, ev != NULL.
- *   ensures:    requires ACTIVE lifecycle state and configured display; transforms
- *               and enqueues touch into arena->touch_ring (-ENOSPC if full).
+ *   ensures:    requires ACTIVE lifecycle state, valid touch ring invariant, and
+ *               configured display; transforms and enqueues touch into
+ *               arena->touch_ring (-ENOSPC if full).
  *   terminates: O(1)
  *   effects:    writes into arena->touch_ring or increments dropped_touches.
  */
 int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
                                    const kira_uitouch_event_t *ev,
                                    bool clamp_to_safe_area) {
-    if (arena == NULL || ev == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
-        return -EINVAL;
-    }
-    if (arena->touch_head >= arena->touch_cap ||
-        arena->touch_tail >= arena->touch_cap ||
-        arena->touch_count > arena->touch_cap) {
+    if (ev == NULL || !uikit_touch_ring_invariant_ok(arena)) {
         return -EINVAL;
     }
     if (arena->lifecycle_state != KIRA_UIKIT_STATE_ACTIVE) {
@@ -1290,8 +1309,8 @@ int kira_uikit_arena_enqueue_touch(kira_uikit_bridge_arena_t *arena,
 /*
  * Contract: kira_uikit_arena_dequeue_touch
  *   requires:   arena != NULL, out_msg != NULL.
- *   ensures:    zeroes *out_msg and returns -EAGAIN if empty; otherwise pops FIFO
- *               message into *out_msg and returns 0.
+ *   ensures:    zeroes *out_msg and returns -EINVAL on invalid ring invariant or
+ *               -EAGAIN if empty; otherwise pops FIFO message into *out_msg and returns 0.
  *   terminates: O(1)
  *   effects:    writes *out_msg and advances arena->touch_head / touch_count.
  */
@@ -1300,12 +1319,7 @@ int kira_uikit_arena_dequeue_touch(kira_uikit_bridge_arena_t *arena,
     if (out_msg != NULL) {
         memset(out_msg, 0, sizeof(*out_msg));
     }
-    if (arena == NULL || out_msg == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
-        return -EINVAL;
-    }
-    if (arena->touch_head >= arena->touch_cap ||
-        arena->touch_tail >= arena->touch_cap ||
-        arena->touch_count > arena->touch_cap) {
+    if (out_msg == NULL || !uikit_touch_ring_invariant_ok(arena)) {
         return -EINVAL;
     }
     if (arena->touch_count == 0U) {
@@ -2528,12 +2542,7 @@ int kira_uikit_arena_touch_pending(const kira_uikit_bridge_arena_t *arena,
     if (out_dropped != NULL) {
         *out_dropped = 0ULL;
     }
-    if (arena == NULL || arena->touch_ring == NULL || arena->touch_cap == 0U) {
-        return -EINVAL;
-    }
-    if (arena->touch_head >= arena->touch_cap ||
-        arena->touch_tail >= arena->touch_cap ||
-        arena->touch_count > arena->touch_cap) {
+    if (!uikit_touch_ring_invariant_ok(arena)) {
         return -EINVAL;
     }
     if (out_pending != NULL) {
@@ -2989,13 +2998,16 @@ static int uikit_eval_pressure_anomaly_int8(const uikit_pressure_sample_t *sampl
 
 /*
  * Contract: uikit_fnv1a64_bytes
- *   requires:   data != NULL when len > 0.
+ *   requires:   none (returns seed if data == NULL or len == 0).
  *   ensures:    returns FNV-1a 64-bit hash folded into seed over len bytes.
  *   terminates: O(len)
  *   effects:    none (pure read)
  */
 static uint64_t uikit_fnv1a64_bytes(uint64_t seed, const void *data, size_t len) {
     uint64_t h = seed;
+    if (data == NULL || len == 0U) {
+        return h;
+    }
     const uint8_t *p = (const uint8_t *)data;
     for (size_t i = 0U; i < len; ++i) {
         h ^= (uint64_t)p[i];

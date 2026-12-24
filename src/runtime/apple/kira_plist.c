@@ -4573,7 +4573,7 @@ int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *ou
                         if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, (uint64_t)iv, 4u);
                     } else {
                         uint8_t m = 0x13u;
-                        uint64_t raw = (iv >= 0) ? (uint64_t)iv : (uint64_t)iv;
+                        uint64_t raw = (uint64_t)iv;
                         rc = ser_write_bytes(&s, &m, 1u);
                         if (rc == KIRA_PLIST_OK) rc = ser_write_be_uint(&s, raw, 8u);
                     }
@@ -4590,6 +4590,11 @@ int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *ou
                 break;
             }
             case KIRA_PLIST_TYPE_DATA: {
+                if (n->u.bytes.offset > doc->blob_size ||
+                    n->u.bytes.length > doc->blob_size - n->u.bytes.offset) {
+                    rc = KIRA_PLIST_ERR_OVERFLOW;
+                    break;
+                }
                 rc = ser_bplist_write_header_count(&s, 0x40u, (uint64_t)n->u.bytes.length);
                 if (rc == KIRA_PLIST_OK && n->u.bytes.length > 0u) {
                     rc = ser_write_bytes(&s, doc->blob + n->u.bytes.offset,
@@ -4598,6 +4603,11 @@ int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *ou
                 break;
             }
             case KIRA_PLIST_TYPE_STRING: {
+                if (n->u.bytes.offset > doc->blob_size ||
+                    n->u.bytes.length >= doc->blob_size - n->u.bytes.offset) {
+                    rc = KIRA_PLIST_ERR_OVERFLOW;
+                    break;
+                }
                 rc = ser_bplist_write_string(&s, doc->blob + n->u.bytes.offset,
                                              n->u.bytes.length);
                 break;
@@ -4614,23 +4624,47 @@ int kira_plist_serialize_bplist(const kira_plist_doc_t *doc, kira_huge_buf_t *ou
             }
             case KIRA_PLIST_TYPE_ARRAY:
             case KIRA_PLIST_TYPE_SET: {
+                uint32_t rs = n->u.container.ref_start;
+                uint32_t cnt = n->u.container.count;
+                if (rs > doc->ref_count || cnt > doc->ref_count - rs) {
+                    rc = KIRA_PLIST_ERR_OVERFLOW;
+                    break;
+                }
                 uint8_t hi_m = (n->type == KIRA_PLIST_TYPE_SET) ? 0xC0u : 0xA0u;
-                rc = ser_bplist_write_header_count(&s, hi_m, (uint64_t)n->u.container.count);
-                for (uint32_t j = 0u; j < n->u.container.count && rc == KIRA_PLIST_OK; j++) {
-                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j], ref_sz);
+                rc = ser_bplist_write_header_count(&s, hi_m, (uint64_t)cnt);
+                for (uint32_t j = 0u; j < cnt && rc == KIRA_PLIST_OK; j++) {
+                    uint32_t ref = doc->refs[rs + j];
+                    if (ref >= doc->node_count) {
+                        rc = KIRA_PLIST_ERR_OVERFLOW;
+                        break;
+                    }
+                    rc = ser_write_be_uint(&s, ref, ref_sz);
                 }
                 break;
             }
             case KIRA_PLIST_TYPE_DICT: {
+                uint32_t rs = n->u.container.ref_start;
                 uint32_t cnt = n->u.container.count;
+                if (rs > doc->ref_count || cnt > (doc->ref_count - rs) / 2u) {
+                    rc = KIRA_PLIST_ERR_OVERFLOW;
+                    break;
+                }
                 rc = ser_bplist_write_header_count(&s, 0xD0u, (uint64_t)cnt);
                 for (uint32_t j = 0u; j < cnt && rc == KIRA_PLIST_OK; j++) {
-                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j * 2u],
-                                           ref_sz);
+                    uint32_t kref = doc->refs[rs + j * 2u];
+                    if (kref >= doc->node_count) {
+                        rc = KIRA_PLIST_ERR_OVERFLOW;
+                        break;
+                    }
+                    rc = ser_write_be_uint(&s, kref, ref_sz);
                 }
                 for (uint32_t j = 0u; j < cnt && rc == KIRA_PLIST_OK; j++) {
-                    rc = ser_write_be_uint(&s, doc->refs[n->u.container.ref_start + j * 2u + 1u],
-                                           ref_sz);
+                    uint32_t vref = doc->refs[rs + j * 2u + 1u];
+                    if (vref >= doc->node_count) {
+                        rc = KIRA_PLIST_ERR_OVERFLOW;
+                        break;
+                    }
+                    rc = ser_write_be_uint(&s, vref, ref_sz);
                 }
                 break;
             }

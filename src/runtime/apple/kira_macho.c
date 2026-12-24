@@ -649,7 +649,7 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         if (rc != KIRA_MACHO_OK) {
             return rc;
         }
-        if ((cmdsize - name_off) > KIRA_MACHO_MAX_PATH &&
+        if ((cmdsize - name_off) >= KIRA_MACHO_MAX_PATH &&
             memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
             memset(out->dylinker, 0, sizeof(out->dylinker));
             return KIRA_MACHO_ERR_DYLIB_STR;
@@ -1996,8 +1996,16 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
                         kira_macho_free_exec_arena(out_arena);
                         return KIRA_MACHO_ERR_WX_VIOLATION;
                     }
-                    out_arena->entry_vaddr     = ms->vmaddr + (slice->entryoff - ms->fileoff);
-                    out_arena->entry_arena_off = out_arena->entry_vaddr - vm_base;
+                    uint64_t entry_vaddr = ms->vmaddr + (slice->entryoff - ms->fileoff);
+                    if ((slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64 ||
+                         slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64_32 ||
+                         slice->cputype == KIRA_MACHO_CPU_TYPE_POWERPC64) &&
+                        (entry_vaddr & 3ULL) != 0ULL) {
+                        kira_macho_free_exec_arena(out_arena);
+                        return KIRA_MACHO_ERR_MAIN_BOUNDS;
+                    }
+                    out_arena->entry_vaddr     = entry_vaddr;
+                    out_arena->entry_arena_off = entry_vaddr - vm_base;
                     out_arena->has_entry       = true;
                     found_entry = true;
                     break;

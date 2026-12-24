@@ -2263,19 +2263,6 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             }
         }
 
-        /* Commit reply_consumed and remote SEND_ONCE consumption only after all checks pass */
-        rc = kira_mach_arena_validate_msg(
-            &ctx->arena, msg_buf, (size_t)ctx->slot_payload_cap,
-            (desc_count > 0u) ? descs : NULL, desc_count, true);
-        if (rc != KIRA_MACH_OK) {
-            for (uint32_t r = 0u; r < reg_ool_count; ++r) {
-                (void)kira_mach_arena_ool_release(&ctx->arena,
-                                                  reg_ool_slots[r],
-                                                  msg_buf->msgh_remote_port);
-            }
-            return rc;
-        }
-
         uint64_t payload_offset = (uint64_t)idx * (uint64_t)ctx->slot_payload_cap;
         if (payload_offset > (uint64_t)ctx->payload_pool_bytes ||
             (uint64_t)send_size > (uint64_t)ctx->payload_pool_bytes - payload_offset ||
@@ -2295,6 +2282,19 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
                                                   msg_buf->msgh_remote_port);
             }
             return KIRA_MACH_ERR_FULL;
+        }
+
+        /* Commit reply_consumed and remote SEND_ONCE consumption only after all checks pass */
+        rc = kira_mach_arena_validate_msg(
+            &ctx->arena, msg_buf, (size_t)ctx->slot_payload_cap,
+            (desc_count > 0u) ? descs : NULL, desc_count, true);
+        if (rc != KIRA_MACH_OK) {
+            for (uint32_t r = 0u; r < reg_ool_count; ++r) {
+                (void)kira_mach_arena_ool_release(&ctx->arena,
+                                                  reg_ool_slots[r],
+                                                  msg_buf->msgh_remote_port);
+            }
+            return rc;
         }
 
         uint32_t remote_disp = msg_buf->msgh_bits & KIRA_MACH_MSGH_BITS_REMOTE_MASK;
@@ -3026,10 +3026,17 @@ kira_mach_err_t kira_mach_absolute_time(uint64_t *out_ns) {
         return KIRA_MACH_ERR_INVALID;
     }
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 ||
+        ts.tv_sec < 0 || ts.tv_nsec < 0 ||
+        (uint64_t)ts.tv_nsec >= KIRA_MACH_NSEC_PER_SEC) {
         return KIRA_MACH_ERR_INVALID;
     }
-    *out_ns = (uint64_t)ts.tv_sec * KIRA_MACH_NSEC_PER_SEC + (uint64_t)ts.tv_nsec;
+    uint64_t sec = (uint64_t)ts.tv_sec;
+    uint64_t nsec = (uint64_t)ts.tv_nsec;
+    if (sec > (UINT64_MAX - nsec) / KIRA_MACH_NSEC_PER_SEC) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    *out_ns = sec * KIRA_MACH_NSEC_PER_SEC + nsec;
     return KIRA_MACH_OK;
 }
 

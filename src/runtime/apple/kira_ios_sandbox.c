@@ -1504,7 +1504,10 @@ int kira_ios_container_canonicalize_root(const char *raw_root,
         return KIRA_IOS_SB_ERR_ARGS;
     }
     if (has_trailing_slash) {
-        /* Re-verify there are no empty internal segments when trailing slash was stripped */
+        /* Reject double trailing slash and empty internal segments */
+        if (raw_root[raw_len - 1u] == '/') {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
         for (size_t i = 0u; i + 1u < raw_len; i++) {
             if (raw_root[i] == '/' && raw_root[i + 1u] == '/') {
                 return KIRA_IOS_SB_ERR_ARGS;
@@ -3670,6 +3673,7 @@ int kira_ios_sandbox_eval_seatbelt(const kira_ios_sandbox_policy_t *policy,
                             const kira_ios_arena_path_t *p = &arena_opt->paths[i];
                             size_t rlen = strnlen(p->root, sizeof(p->root));
                             if (rlen > 0U && rlen < sizeof(p->root) &&
+                                ios_is_allowed_container_root(p->root, rlen) &&
                                 strncmp(target_opt, p->root, rlen) == 0 &&
                                 target_opt[rlen] == '/' &&
                                 ios_validate_rel_subpath(target_opt + rlen + 1U, NULL) == KIRA_IOS_SB_OK) {

@@ -1491,6 +1491,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 }
 
                 if ((size_t)in_page_off >= (size_t)seg_starts->page_size ||
+                    ((size_t)seg_starts->page_size - (size_t)in_page_off) < 8U ||
                     page_base > seg_len ||
                     (size_t)in_page_off > (seg_len - page_base)) {
                     return KIRA_DYLD4_ERR_BOUNDS;
@@ -1529,6 +1530,7 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
             int rc;
 
             if ((size_t)page_start >= (size_t)seg_starts->page_size ||
+                ((size_t)seg_starts->page_size - (size_t)page_start) < 8U ||
                 page_base > seg_len ||
                 (size_t)page_start > (seg_len - page_base)) {
                 return KIRA_DYLD4_ERR_BOUNDS;
