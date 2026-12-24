@@ -3661,7 +3661,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     }
 
     kira_huge_buf_t mod_buf = { 0 };
-    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &mod_buf) ||
+    if (!kira_huge_alloc(sizeof(kira_spv_module_t), true, &mod_buf) ||
         !kira_huge_truss_buf_valid(&mod_buf, sizeof(kira_spv_module_t))) {
         kira_huge_free(&mod_buf);
         return -1;
@@ -3773,7 +3773,7 @@ int kira_shader_spirv_layer3_selftest(void) {
     /* 3. Verify >256 decorations do NOT overflow and stream via kira_spv_parse_fd() */
     const size_t wbuf_words = 4096u; /* 16 KiB: sufficient for 300 decorations (4820 B) */
     kira_huge_buf_t wbuf_arena = { 0 };
-    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, false, &wbuf_arena) ||
+    if (!kira_huge_alloc(wbuf_words * sizeof(uint32_t), false, &wbuf_arena) ||
         !kira_huge_truss_buf_valid(&wbuf_arena, wbuf_words * sizeof(uint32_t))) {
         kira_huge_free(&wbuf_arena);
         kira_huge_free(&mod_buf);

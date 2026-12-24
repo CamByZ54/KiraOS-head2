@@ -3571,7 +3571,7 @@ int kira_dyld4_exports_trie_table_build(const uint8_t *trie, size_t trie_len,
     }
     stack_bytes = stack_cap * sizeof(kira_dyld4_trie_frame_t);
     memset(&stack_arena, 0, sizeof(stack_arena));
-    if (!kira_huge_alloc(stack_bytes, true, &stack_arena) ||
+    if (!kira_huge_alloc(stack_bytes, false, &stack_arena) ||
         !kira_huge_truss_buf_valid(&stack_arena, stack_bytes)) {
         kira_huge_free(&stack_arena);
         kira_huge_free(&visited_arena);

@@ -56,8 +56,9 @@ int kira_fhr_ring_create(int *out_memfd, kira_fhr_shm_t **out_shm) {
         return err;
     }
 
-    /* Best-effort 2 MiB MADV_HUGEPAGE advisory; no-op while KIRA_FHR_SHM_SIZE < 2 MiB. */
-    (void)kira_huge_advise_region(addr, KIRA_FHR_SHM_SIZE);
+    /* Best-effort tier-matched HugePage advisory for the shared ring mapping. */
+    (void)kira_huge_advise_tier(addr, KIRA_FHR_SHM_SIZE,
+                                kira_huge_select_tier(KIRA_FHR_SHM_SIZE));
 
     kira_fhr_shm_t *shm = (kira_fhr_shm_t *)addr;
     memset(shm, 0, sizeof(*shm));

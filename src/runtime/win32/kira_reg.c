@@ -1752,7 +1752,6 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         return KIRA_REG_ERR_IO;
     }
     buf[total] = '\0';
-    (void)kira_huge_advise_region(file_buf.ptr, expected);
 
     int rc = kira_reg_parse(reg, buf, total, err);
     kira_huge_free(&file_buf);

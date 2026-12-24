@@ -1555,6 +1555,10 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
     if (atomic_load_explicit(&arena->removing, memory_order_acquire)) {
         return KIRA_UNP_ERR_REMOVING;
     }
+    if (atomic_load_explicit(&arena->inflight, memory_order_acquire) >=
+        KIRA_L3_CSQ_ARENA_SLOTS) {
+        return KIRA_UNP_ERR_FULL;
+    }
 
     kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
     uint32_t agen = atomic_load_explicit(&arena->arena_gen, memory_order_acquire);
@@ -1564,7 +1568,7 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
     for (uint32_t step = 0u; step < KIRA_L3_CSQ_ARENA_SLOTS; step++) {
         uint32_t idx = (start + step) & KIRA_L3_CSQ_ARENA_SLOT_MASK;
         kira_l3_csq_slot_t *slot = &slots[idx];
-        uint64_t sg = atomic_load_explicit(&slot->state_gen, memory_order_acquire);
+        uint64_t sg = atomic_load_explicit(&slot->state_gen, memory_order_relaxed);
         uint32_t st = (uint32_t)(sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
         if (st == KIRA_L3_REQ_EMPTY ||
             st == KIRA_L3_REQ_COMPLETED ||
@@ -1787,6 +1791,9 @@ static size_t kira_l3_csq_arena_cancel_all(kira_l3_csq_arena_t *arena) {
         return 0u;
     }
     atomic_store_explicit(&arena->removing, true, memory_order_release);
+    if (atomic_load_explicit(&arena->inflight, memory_order_acquire) == 0u) {
+        return 0u;
+    }
     kira_l3_csq_slot_t *slots = (kira_l3_csq_slot_t *)arena->slots_buf.ptr;
     size_t canceled = 0u;
     for (uint32_t i = 0u; i < KIRA_L3_CSQ_ARENA_SLOTS; i++) {

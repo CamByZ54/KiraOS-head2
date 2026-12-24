@@ -1944,9 +1944,7 @@ int kira_gm_apply_plan_batch_l3(const pid_t *pids,
     kira_gm_target_report_t *reps = out_reports;
     if (reps == NULL) {
         size_t bytes = pid_count * sizeof(kira_gm_target_report_t);
-        kira_huge_tier_t tier = (pid_count >= 16u)
-            ? KIRA_HUGE_TIER_2M
-            : kira_huge_select_tier(bytes);
+        kira_huge_tier_t tier = kira_huge_select_tier(bytes);
         if (!kira_huge_alloc_tier(bytes, tier, true, &arena) ||
             !kira_huge_truss_buf_valid(&arena, bytes)) {
             kira_huge_free(&arena);
@@ -2382,7 +2380,7 @@ int kira_gm_apply_job_batch_l3(const pid_t *pids,
 
     size_t bytes = job_count * sizeof(kira_gm_job_contract_t);
     kira_huge_buf_t arena = { 0 };
-    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &arena) ||
+    if (!kira_huge_alloc_tier(bytes, kira_huge_select_tier(bytes), true, &arena) ||
         !kira_huge_truss_buf_valid(&arena, bytes)) {
         kira_huge_free(&arena);
         return KIRA_GM_ERR_INVALID;

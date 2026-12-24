@@ -1874,14 +1874,8 @@ static int kira_bbox_stride_arena_alloc(size_t min_bytes,
         kira_bbox_stride_arena_free(out);
         return KIRA_BBOX_ERR_NOMEM;
     }
-    if (!out->buf.hugepage_hint && out->buf.mapped_len >= KIRA_HUGEPAGE_SIZE) {
-        out->buf.hugepage_hint =
-            kira_huge_advise_tier(out->buf.ptr, out->buf.mapped_len, KIRA_HUGE_TIER_2M);
-        if (!out->buf.hugepage_hint) {
-            out->buf.hugepage_hint =
-                kira_huge_advise_collapse(out->buf.ptr, out->buf.mapped_len);
-        }
-    }
+    /* kira_huge_alloc_tier already applies MADV_HUGEPAGE for >= 2 MiB mappings;
+     * avoid duplicate madvise and synchronous MADV_COLLAPSE latency spikes. */
 
     kira_bbox_stride_slot_t *slots =
         (kira_bbox_stride_slot_t *)calloc(slots_sz, sizeof(*slots));
