@@ -138,7 +138,7 @@ static kira_mvm_err_t validate_rootfs_path(const char *path, size_t *out_len) {
     bool has_non_slash = false;
     bool found_first_seg = false;
 
-    while (path[len] != '\0') {
+    while (len < KIRA_MVM_PATH_MAX && path[len] != '\0') {
         unsigned char c = (unsigned char)path[len];
         if (len + 1u >= KIRA_MVM_PATH_MAX) {
             return KIRA_MVM_ERR_INVALID_PATH;
@@ -885,12 +885,15 @@ static int mvm_virtiofs_validate_idmap(const kira_w47_virtiofs_idmap_t *map) {
 }
 
 /*
- * requires: seg != NULL when seg_len > 0
- * ensures:  returns true iff first path segment is etc, sys, dev, proc, or root
+ * requires: true (NULL-safe, fail-closed)
+ * ensures:  returns true if seg == NULL or first path segment is etc, sys, dev, proc, or root
  * terminates: O(1)
  * effects:  none (pure)
  */
 static bool mvm_virtiofs_is_forbidden_root_seg(const char *seg, size_t seg_len) {
+    if (seg == NULL) {
+        return true;
+    }
     if (seg_len == 3u && (memcmp(seg, "etc", 3u) == 0 ||
                           memcmp(seg, "sys", 3u) == 0 ||
                           memcmp(seg, "dev", 3u) == 0)) {

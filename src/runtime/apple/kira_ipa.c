@@ -4403,12 +4403,21 @@ int kira_ipa_validate_arm64_ios_macho(const uint8_t *buf, size_t len, uint32_t m
         bool found_arm64 = false;
         uint32_t i;
 
+        if (nfat == 0U || nfat > KIRA_IPA_MAX_FAT_ARCHS ||
+            (size_t)nfat * entry_sz > len - 8U) {
+            return KIRA_IPA_ERR_MACHO_INVALID;
+        }
+
         for (i = 0U; i < nfat; i++) {
             const uint8_t *e = buf + 8U + (size_t)i * entry_sz;
             uint32_t fat_cpu = rd_be32(e + 0U);
             if (fat_cpu == KIRA_IPA_CPU_TYPE_ARM64) {
                 uint64_t slice_off = fat64 ? rd_be64(e + 8U) : (uint64_t)rd_be32(e + 8U);
                 uint64_t slice_sz  = fat64 ? rd_be64(e + 16U) : (uint64_t)rd_be32(e + 12U);
+                if (slice_off > (uint64_t)len || slice_sz > (uint64_t)len - slice_off ||
+                    slice_sz < 28U) {
+                    return KIRA_IPA_ERR_TRUNCATED;
+                }
                 memset(&arm64_mi, 0, sizeof(arm64_mi));
                 rc = inspect_macho_slice(buf + (size_t)slice_off, (size_t)slice_sz,
                                          true, KIRA_IPA_CPU_TYPE_ARM64, &arm64_mi);
@@ -4471,6 +4480,9 @@ int kira_ipa_extract_mobileprovision_plist(const uint8_t *mp_buf, size_t mp_len,
             uint8_t nbytes = len_b & 0x7FU;
             uint8_t k;
             if (nbytes == 0U || nbytes > 4U || (size_t)(2U + nbytes) > mp_len) {
+                return KIRA_IPA_ERR_INVALID_PLIST;
+            }
+            if (nbytes > 1U && mp_buf[2U] == 0x00U) {
                 return KIRA_IPA_ERR_INVALID_PLIST;
             }
             for (k = 0U; k < nbytes; k++) {

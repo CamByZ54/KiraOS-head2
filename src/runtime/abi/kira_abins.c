@@ -216,17 +216,18 @@ static size_t abins_bounded_strlen(const char *s, size_t max_len) {
 
 /*
  * Contract: abins_env_matches_var
- *   requires:   entry and var are NULL or NUL-terminated strings; var_len == strlen(var).
- *   ensures:    returns true iff entry starts with var[0..var_len-1] followed by '=' or '\0'.
+ *   requires:   entry and var are NULL or NUL-terminated strings.
+ *   ensures:    returns true iff entry != NULL, var != NULL, var_len > 0, var has no NUL
+ *               in [0..var_len-1], and entry starts with var[0..var_len-1] followed by '=' or '\0'.
  *   terminates: always, in at most var_len iterations.
  *   effects:    pure; read-only scan.
  */
 static bool abins_env_matches_var(const char *entry, const char *var, size_t var_len) {
-    if (entry == NULL || var == NULL) {
+    if (entry == NULL || var == NULL || var_len == 0u) {
         return false;
     }
     for (size_t i = 0u; i < var_len; ++i) {
-        if (entry[i] != var[i]) {
+        if (var[i] == '\0' || entry[i] != var[i]) {
             return false;
         }
     }
@@ -936,6 +937,9 @@ static int abins_ext_libs_bind_huge(kira_abins_ctx_t *ctx,
         return KIRA_ABINS_ERR_INVAL;
     }
     size_t span = (buf->mapped_len > 0u) ? buf->mapped_len : buf_bytes;
+    if (buf->mapped_len > 0u && buf_bytes > 0u && buf_bytes < span) {
+        span = buf_bytes;
+    }
     if (span < sizeof(kira_abins_lib_t) ||
         !kira_huge_truss_range_valid(buf->ptr, span)) {
         return KIRA_ABINS_ERR_INVAL;
@@ -949,7 +953,7 @@ static int abins_ext_libs_bind_huge(kira_abins_ctx_t *ctx,
         cap_pow2 <<= 1u;
     }
     kira_abins_lib_t *ext_libs = (kira_abins_lib_t *)buf->ptr;
-    if (buf->mapped_len > 0u &&
+    if (buf->mapped_len > 0u && span == buf->mapped_len &&
         abins_ptr_is_aligned(ext_libs, _Alignof(kira_abins_lib_t)) &&
         kira_huge_dontneed(buf->ptr, buf->mapped_len)) {
         ctx->ext_libs = ext_libs;

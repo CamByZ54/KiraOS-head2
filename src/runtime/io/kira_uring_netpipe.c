@@ -1218,6 +1218,9 @@ static int kira_unp_zcrx_ring_init(kira_unp_zcrx_ring_t *zcrx,
     }
 
     size_t rq_bytes = (size_t)entries * sizeof(kira_unp_zcrx_rqe_t);
+    if ((rq_bytes / sizeof(kira_unp_zcrx_rqe_t)) != (size_t)entries) {
+        return KIRA_UNP_ERR_INVAL;
+    }
     if (zcrx->magic == KIRA_UNP_ZCRX_MAGIC) {
         kira_huge_free(&zcrx->rq_buf);
         kira_huge_free(&zcrx->area_buf);
@@ -2008,18 +2011,39 @@ static int kira_l3_ioport_complete_and_post(kira_l3_ioport_t *port,
         return KIRA_UNP_ERR_FULL;
     }
 
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    const kira_l3_csq_slot_t *slots =
+        (const kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    uint64_t pre_sg = atomic_load_explicit(&slots[idx].state_gen, memory_order_acquire);
+    uint32_t pre_sgen = (uint32_t)((pre_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (pre_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t pre_st = (uint32_t)(pre_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (pre_st != KIRA_L3_REQ_QUEUED && pre_st != KIRA_L3_REQ_DISPATCHED) {
+        return (pre_st == KIRA_L3_REQ_EMPTY) ? KIRA_UNP_ERR_STALE : KIRA_UNP_ERR_DONE;
+    }
+    /* Capture user_ctx while slot is still owned in QUEUED/DISPATCHED state. */
+    uint64_t user_ctx = slots[idx].user_ctx;
+
     int rc = is_cancel
                  ? kira_l3_csq_arena_cancel(arena, token)
                  : kira_l3_csq_arena_complete(arena, token, result);
     if (rc != KIRA_UNP_OK) {
         return rc;
     }
-
-    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
-                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
-    const kira_l3_csq_slot_t *slots =
-        (const kira_l3_csq_slot_t *)arena->slots_buf.ptr;
-    uint64_t user_ctx = slots[idx].user_ctx;
 
     kira_l3_cqe_t *cqes = (kira_l3_cqe_t *)port->cqe_buf.ptr;
     uint32_t ring_idx = (uint32_t)(tail & (uint64_t)port->cqe_mask);

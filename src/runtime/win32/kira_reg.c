@@ -6738,7 +6738,8 @@ static int reg_nt_mutlog_append(kira_nt_mutation_log_t *log, uint32_t op_type,
  *               refuses pre-existing symlinks or non-regular files via lstat, and
  *               persists append-only RWF_ATOMIC-framed log to path using a temp file created
  *               with O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC + EINTR-safe fsync
- *               + atomic rename (portable safe fallback where pwritev2(RWF_ATOMIC) is unavailable).
+ *               + atomic rename + parent directory fsync (portable safe fallback where
+ *               pwritev2(RWF_ATOMIC) is unavailable).
  *   terminates: bounded by 16 temp-name attempts and log->used_bytes.
  *   effects:    writes filesystem atomically.
  */
@@ -6755,10 +6756,11 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
         return KIRA_REG_ERR_IO;
     }
     size_t path_len = strlen(path);
-    if (path_len > SIZE_MAX - 32u) {
+    if (path_len > SIZE_MAX - 64u) {
         return KIRA_REG_ERR_OVERFLOW;
     }
-    char *tmp_path = (char *)malloc(path_len + 32u);
+    size_t tmp_cap = path_len + 64u;
+    char *tmp_path = (char *)malloc(tmp_cap);
     if (!tmp_path) {
         return KIRA_REG_ERR_NOMEM;
     }
@@ -6766,8 +6768,8 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
     int fd = -1;
     unsigned long pid_tag = (unsigned long)getpid();
     for (unsigned int attempt = 0u; attempt < 16u; ++attempt) {
-        int n = snprintf(tmp_path, path_len + 32u, "%s.ntlog.%lu.%u", path, pid_tag, attempt);
-        if (n <= 0 || (size_t)n >= path_len + 32u) {
+        int n = snprintf(tmp_path, tmp_cap, "%s.ntlog.%lu.%u", path, pid_tag, attempt);
+        if (n <= 0 || (size_t)n >= tmp_cap) {
             free(tmp_path);
             return KIRA_REG_ERR_OVERFLOW;
         }
@@ -6822,7 +6824,9 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
     if (rc == KIRA_REG_OK && rename(tmp_path, path) != 0) {
         rc = KIRA_REG_ERR_IO;
     }
-    if (rc != KIRA_REG_OK) {
+    if (rc == KIRA_REG_OK) {
+        reg_fsync_parent_dir(path);
+    } else {
         (void)unlink(tmp_path);
     }
     free(tmp_path);

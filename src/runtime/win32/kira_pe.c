@@ -826,7 +826,9 @@ static int parse_load_config_directory(const uint8_t *buf, size_t len, kira_pe_i
     }
 
     uint32_t struct_size = rd_u32_le(buf, lc_off);
-    if (struct_size < 4U || !range_ok(len, lc_off, (size_t)struct_size)) {
+    if (struct_size < 4U ||
+        (dir_size != 0U && struct_size > dir_size) ||
+        !range_ok(len, lc_off, (size_t)struct_size)) {
         return KIRA_PE_ERR_OPT_HEADER;
     }
 
@@ -2307,7 +2309,8 @@ int kira_pe_build_map_plan(const kira_pe_info_t *info, uint32_t page_size,
         }
 
         if ((uint64_t)s->virtual_address > UINT64_MAX - info->image_base ||
-            (uint64_t)s->virtual_address + (uint64_t)aligned_sz > (uint64_t)UINT32_MAX) {
+            (uint64_t)s->virtual_address + (uint64_t)aligned_sz > (uint64_t)UINT32_MAX ||
+            (uint64_t)aligned_sz > UINT64_MAX - (info->image_base + (uint64_t)s->virtual_address)) {
             memset(plan, 0, sizeof(*plan));
             return KIRA_PE_ERR_SECTIONS;
         }

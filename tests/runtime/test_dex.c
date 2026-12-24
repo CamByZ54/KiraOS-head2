@@ -98,6 +98,11 @@ static size_t build_synthetic_dex(uint8_t *buf, size_t cap, const synth_dex_spec
     put_le32(buf + 104U, spec->data_size);
     put_le32(buf + 108U, data_off);
 
+    /* Write valid empty map_list header (count = 0) when map_off is set */
+    if (map_off != 0U) {
+        put_le32(buf + map_off, 0U);
+    }
+
     /* Compute and write Adler-32 over [12..file_size) */
     uint32_t adler = kira_dex_adler32(buf + KIRA_DEX_CHECKSUM_START,
                                       file_size - KIRA_DEX_CHECKSUM_START);

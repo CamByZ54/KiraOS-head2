@@ -456,6 +456,14 @@ static int verify_local_header_match(FILE *fp,
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: scan_central_directory
+ *   requires:   fp != NULL, info != NULL, eocd_offset <= file_size.
+ *   ensures:    validates single-disk non-ZIP64 EOCD/CD bounds, entry names (Zip-Slip),
+ *               symlinks, LFH cross-checks, and aggregate byte counters without overflow.
+ *   terminates: bounded by cd_entries (<= 65534) and cd_size.
+ *   effects:    reads from fp and updates *info.
+ */
 static int scan_central_directory(FILE *fp,
                                   uint64_t file_size,
                                   uint64_t eocd_offset,
@@ -961,10 +969,17 @@ int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_
     }
     if (eocd_off == SIZE_MAX) return KIRA_APK_ERR_FORMAT;
     if (read_u16_le(buf + eocd_off + 4) != 0u || read_u16_le(buf + eocd_off + 6) != 0u) return KIRA_APK_ERR_FORMAT;
+    uint16_t entries_disk = read_u16_le(buf + eocd_off + 8), cd_entries = read_u16_le(buf + eocd_off + 10);
+    if (entries_disk != cd_entries || cd_entries == 0xFFFFu) return KIRA_APK_ERR_FORMAT;
     uint32_t cd_size = read_u32_le(buf + eocd_off + 12), cd_off = read_u32_le(buf + eocd_off + 16);
     if (cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu || cd_off > UINT32_MAX - cd_size ||
         (size_t)cd_off > eocd_off || (size_t)cd_size > eocd_off - (size_t)cd_off ||
         cd_size < ZIP_CDFH_FIXED_LEN || read_u32_le(buf + cd_off) != ZIP_SIG_CDFH || read_u32_le(buf + cd_off + 42) != 0u) return KIRA_APK_ERR_FORMAT;
+    uint64_t cd_entry_span = (uint64_t)ZIP_CDFH_FIXED_LEN +
+                             (uint64_t)read_u16_le(buf + cd_off + 28) +
+                             (uint64_t)read_u16_le(buf + cd_off + 30) +
+                             (uint64_t)read_u16_le(buf + cd_off + 32);
+    if (cd_entry_span > (uint64_t)cd_size) return KIRA_APK_ERR_FORMAT;
     if (cd_off < ZIP_LFH_FIXED_LEN + 32u || memcmp(buf + cd_off - 16u, APK_SIG_BLOCK_MAGIC, 16u) != 0) return KIRA_APK_ERR_FORMAT;
     uint64_t blk_sz = read_u64_le(buf + cd_off - 24u);
     if (blk_sz < 24u || blk_sz > (uint64_t)cd_off - ZIP_LFH_FIXED_LEN - 8u) return KIRA_APK_ERR_FORMAT;

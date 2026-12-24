@@ -432,6 +432,12 @@ static int parse_macho_header64(const uint8_t hdr[KIRA_MACHO_HEADER64_SIZE],
                                 uint64_t slice_len,
                                 kira_macho_slice_t *out,
                                 bool *out_be) {
+    if (!hdr || !out || !out_be) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (slice_len < KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
     uint32_t le_magic = read_le32(hdr);
     uint32_t be_magic = read_be32(hdr);
     bool be = false;
@@ -644,15 +650,15 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
             return KIRA_MACHO_ERR_LC_INVALID;
         }
         uint32_t name_off = read_u32(cmd_ptr + 8, be);
+        if (name_off >= 12U && name_off < cmdsize &&
+            (cmdsize - name_off) >= KIRA_MACHO_MAX_PATH &&
+            memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
+            return KIRA_MACHO_ERR_DYLIB_STR;
+        }
         int rc = extract_lc_str(cmd_ptr, cmdsize, 12U, name_off,
                                 out->dylinker, sizeof(out->dylinker));
         if (rc != KIRA_MACHO_OK) {
             return rc;
-        }
-        if ((cmdsize - name_off) >= KIRA_MACHO_MAX_PATH &&
-            memchr(cmd_ptr + name_off, '\0', KIRA_MACHO_MAX_PATH) == NULL) {
-            memset(out->dylinker, 0, sizeof(out->dylinker));
-            return KIRA_MACHO_ERR_DYLIB_STR;
         }
         if (!validate_dylinker_path(out->dylinker)) {
             memset(out->dylinker, 0, sizeof(out->dylinker));

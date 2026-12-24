@@ -437,7 +437,7 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
     if (e_version != KIRA_ELFDYN_EV_CURRENT) {
         return KIRA_ELFDYN_ERR_VERSION;
     }
-    if (e_ehsize < ELF64_EHDR_SIZE) {
+    if (e_ehsize < ELF64_EHDR_SIZE || (size_t)e_ehsize > len) {
         return KIRA_ELFDYN_ERR_HEADER;
     }
 
@@ -516,6 +516,11 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
                 break;
 
             case KIRA_ELFDYN_PT_GNU_RELRO:
+                if (!range_in_bounds(p_offset, p_filesz, len) ||
+                    p_filesz > p_memsz ||
+                    (p_memsz > 0 && p_vaddr > UINT64_MAX - p_memsz)) {
+                    return KIRA_ELFDYN_ERR_SEG_BOUNDS;
+                }
                 out->has_gnu_relro = true;
                 out->relro_vaddr = p_vaddr;
                 out->relro_memsz = p_memsz;

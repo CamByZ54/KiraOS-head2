@@ -23,8 +23,9 @@
  *   effects:    writes parsed DEX info struct only.
  */
 
-#define KIRA_DEX_ADLER_MOD   65521U
-#define KIRA_DEX_ADLER_NMAX  5552U
+#define KIRA_DEX_ADLER_MOD     65521U
+#define KIRA_DEX_ADLER_NMAX    5552U
+#define KIRA_DEX_MAP_ITEM_SIZE 12U
 
 static uint32_t rd_le32(const uint8_t *p) {
     return ((uint32_t)p[0]) |
@@ -75,13 +76,21 @@ static int parse_magic_version(const uint8_t *buf, size_t len, uint32_t *out_ver
     return KIRA_DEX_OK;
 }
 
+/*
+ * Contract: check_table_bounds
+ *   requires:   none.
+ *   ensures:    returns true iff empty table has off==0, or non-empty table fits within
+ *               [header_size, file_size] without integer overflow and satisfies optional 4-byte alignment.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static bool check_table_bounds(uint32_t count,
                                uint32_t off,
                                uint32_t elem_size,
                                uint32_t header_size,
                                uint32_t file_size,
                                bool require_align4) {
-    if (elem_size == 0U) {
+    if (elem_size == 0U || header_size > file_size) {
         return false;
     }
 
@@ -105,6 +114,13 @@ static bool check_table_bounds(uint32_t count,
     return true;
 }
 
+/*
+ * Contract: validate_section_tables
+ *   requires:   out != NULL with header_size and file_size initialized.
+ *   ensures:    validates link/ID/class_def/data section bounds and map_off 4-byte header room.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int validate_section_tables(const kira_dex_info_t *out) {
     if (!check_table_bounds(out->link_size, out->link_off, 1U,
                             out->header_size, out->file_size, false) ||
@@ -341,7 +357,8 @@ int kira_dex_parse_header_only(const uint8_t *buf, size_t len, kira_dex_info_t *
 /*
  * Contract: kira_dex_parse
  *   requires:   buf != NULL, out != NULL, len >= KIRA_DEX_HEADER_SIZE.
- *   ensures:    validates DEX header, file_size <= len, Adler-32 over [12..file_size), and section bounds.
+ *   ensures:    validates DEX header, file_size <= len, Adler-32 over [12..file_size), section bounds,
+ *               and map_list item array bounds when map_off != 0.
  *   terminates: O(file_size).
  *   effects:    writes *out.
  */
@@ -364,7 +381,21 @@ int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
     }
 
     /* Validate section table bounds against file_size */
-    return validate_section_tables(out);
+    rc = validate_section_tables(out);
+    if (rc != KIRA_DEX_OK) {
+        return rc;
+    }
+
+    /* Validate map_list entry array bounds (4-byte count + count * 12-byte items) */
+    if (out->map_off != 0U) {
+        uint32_t map_count = rd_le32(buf + out->map_off);
+        uint64_t map_avail = (uint64_t)out->file_size - (uint64_t)out->map_off - 4ULL;
+        if ((uint64_t)map_count > map_avail / (uint64_t)KIRA_DEX_MAP_ITEM_SIZE) {
+            return KIRA_DEX_ERR_SECTION_BOUNDS;
+        }
+    }
+
+    return KIRA_DEX_OK;
 }
 
 /*
