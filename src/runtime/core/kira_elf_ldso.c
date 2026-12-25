@@ -79,11 +79,41 @@ static bool kira_ldso_segment_has_origin(const char *seg, size_t seg_len) {
 }
 
 /*
- * Scan a colon-separated path list and record empty, relative, and $ORIGIN hazards.
+ * Check whether seg[0..seg_len-1] contains a '..' parent-directory traversal segment.
+ *
+ * Contract:
+ *   requires:   seg == NULL || seg[0..seg_len-1] is readable.
+ *   ensures:    Returns true iff any '/'-delimited segment within seg[0..seg_len-1] equals "..".
+ *   terminates: Always terminates in O(seg_len) time.
+ *   effects:    Pure read-only inspection; no side effects.
+ */
+static bool kira_ldso_segment_has_dotdot(const char *seg, size_t seg_len) {
+    if (seg == NULL) {
+        return false;
+    }
+    size_t i = 0U;
+    while (i < seg_len) {
+        while (i < seg_len && seg[i] == '/') {
+            i++;
+        }
+        size_t start = i;
+        while (i < seg_len && seg[i] != '/') {
+            i++;
+        }
+        if ((i - start) == 2U && seg[start] == '.' && seg[start + 1U] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Scan a colon-separated path list and record empty, relative, traversal, and $ORIGIN hazards.
  *
  * Contract:
  *   requires:   out is non-NULL and writable; path_list == NULL || NUL-terminated.
- *   ensures:    Updates hazard flags in *out for every colon-delimited segment.
+ *   ensures:    Updates hazard flags in *out for every colon-delimited segment;
+ *               flags '..' traversal segments as relative/non-normalized paths.
  *   terminates: Always terminates in O(strlen(path_list)) time.
  *   effects:    Mutates only *out.
  */
@@ -105,7 +135,8 @@ static void kira_ldso_audit_path_list(const char *path_list,
             bool starts_with_origin = kira_ldso_is_origin_token_at(p, seg_len, 0U);
             bool has_origin = starts_with_origin || kira_ldso_segment_has_origin(p, seg_len);
 
-            if (p[0] != '/' && !starts_with_origin) {
+            if ((p[0] != '/' && !starts_with_origin) ||
+                kira_ldso_segment_has_dotdot(p, seg_len)) {
                 out->has_relative_path = true;
             }
             if (is_secure && has_origin) {
@@ -736,6 +767,7 @@ int kira_ldso_graph_add_dso(kira_ldso_graph_t *graph,
     if (resolved_path && resolved_path[0] != '\0') {
         rc = kira_ldso_copy_str(dso->resolved_path, sizeof(dso->resolved_path), resolved_path);
         if (rc != KIRA_LDSO_OK) {
+            memset(dso, 0, sizeof(*dso));
             return rc;
         }
     }

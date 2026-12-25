@@ -432,24 +432,30 @@ kira_mvm_err_t kira_mvm_vboot_verify(kira_mvm_vboot_t *vboot,
 }
 
 /*
- * requires: vboot != NULL && vboot->slot_index <= 1;
+ * requires: vboot != NULL && vboot->slot_index <= 1 &&
+ *           vboot->tries_remaining <= KIRA_MVM_MAX_TRIES;
  *           1 <= reset_tries <= KIRA_MVM_MAX_TRIES
- * ensures:  clears vboot->verified and vboot->dm_verity_ok; decrements
- *           tries_remaining and toggles slot_index (0 <-> 1) with reset_tries
- *           when tries reach 0
+ * ensures:  clears vboot->verified and vboot->dm_verity_ok fail-closed when
+ *           vboot != NULL; decrements tries_remaining and toggles slot_index
+ *           (0 <-> 1) with reset_tries when tries reach 0
  * terminates: O(1)
  * effects:  updates *vboot verification flags, slot, tries_remaining, and slot_switches
  */
 kira_mvm_err_t kira_mvm_vboot_fallback_slot(kira_mvm_vboot_t *vboot,
                                             uint32_t reset_tries) {
-    if (vboot == NULL || vboot->slot_index > 1u ||
-        reset_tries == 0u || reset_tries > KIRA_MVM_MAX_TRIES) {
+    if (vboot == NULL) {
         return KIRA_MVM_ERR_INVALID;
     }
 
-    /* Invalidate verification on failed boot attempt */
+    /* Fail-closed: invalidate verification before validating descriptor fields */
     vboot->verified     = 0u;
     vboot->dm_verity_ok = 0u;
+
+    if (vboot->slot_index > 1u ||
+        vboot->tries_remaining > KIRA_MVM_MAX_TRIES ||
+        reset_tries == 0u || reset_tries > KIRA_MVM_MAX_TRIES) {
+        return KIRA_MVM_ERR_INVALID;
+    }
 
     if (vboot->tries_remaining > 0u) {
         vboot->tries_remaining--;
@@ -851,6 +857,13 @@ int kira_mvm_selftest(void) {
     }
     if (kira_mvm_balloon_step(NULL) != 0u) {
         return -39;
+    }
+    vb->verified = 1u;
+    vb->dm_verity_ok = 1u;
+    vb->tries_remaining = KIRA_MVM_MAX_TRIES + 1u;
+    if (kira_mvm_vboot_fallback_slot(vb, 3u) != KIRA_MVM_ERR_INVALID ||
+        vb->verified != 0u || vb->dm_verity_ok != 0u) {
+        return -40;
     }
 
     return 0;

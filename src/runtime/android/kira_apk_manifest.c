@@ -104,7 +104,7 @@ static bool kira_axml_validate_package_name(const char *pkg) {
         if (c < 0x20U || c == 0x7FU) {
             return false;
         }
-        if (c == '/' || c == '\\') {
+        if (c == '/' || c == '\\' || c == ':') {
             return false;
         }
         if (c == '.' && (i + 1U) < len && pkg[i + 1U] == '.') {
@@ -510,6 +510,14 @@ static uint32_t kira_axml_lookup_res_id(const uint32_t *res_map,
     return res_map[(uint32_t)name_idx];
 }
 
+/*
+ * Contract: kira_axml_handle_start_element
+ *   requires:   chunk, hdr, pool, and manifest non-NULL.
+ *   ensures:    validates attrExt and attribute array bounds before reading; rejects invalid
+ *               package names via kira_axml_validate_package_name.
+ *   terminates: bounded by attr_count (<= 65535).
+ *   effects:    updates *manifest.
+ */
 static int kira_axml_handle_start_element(const uint8_t *chunk,
                                           const kira_axml_chunk_header_t *hdr,
                                           const kira_axml_string_pool_t *pool,
@@ -699,6 +707,10 @@ int kira_axml_parse_manifest(const uint8_t *buf, size_t len,
 
             case KIRA_AXML_RES_XML_RESOURCE_MAP_TYPE: {
                 size_t body = (size_t)hdr.size - (size_t)hdr.header_size;
+                if ((body % 4U) != 0U) {
+                    rc = KIRA_AXML_ERR_FORMAT;
+                    goto cleanup;
+                }
                 uint32_t count = (uint32_t)(body / 4U);
                 free(res_map);
                 res_map = NULL;

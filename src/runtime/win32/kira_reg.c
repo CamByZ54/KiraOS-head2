@@ -1672,18 +1672,21 @@ static bool reg_is_safe_path(const char *path) {
  *   requires:   path != NULL && path[0] != '\0'.
  *   ensures:    opens path read-only with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
  *               on Linux with SYS_openat2, additionally enforces RESOLVE_NO_SYMLINKS
- *               across all path components (falling back cleanly to open(O_NOFOLLOW)
- *               only if openat2 is unavailable via ENOSYS).
+ *               | RESOLVE_NO_MAGICLINKS across all path components (falling back
+ *               cleanly to open(O_NOFOLLOW) only if openat2 is unavailable via ENOSYS).
  *   terminates: bounded by EINTR retries on the kernel open syscall.
  *   effects:    opens and returns a file descriptor, or -1 with errno preserved.
  */
 static int reg_open_readonly_nofollow(const char *path) {
     int fd = -1;
 #if defined(__linux__) && defined(SYS_openat2) && defined(KIRA_REG_HAS_OPENAT2_HDR) && defined(RESOLVE_NO_SYMLINKS)
+#  ifndef RESOLVE_NO_MAGICLINKS
+#    define RESOLVE_NO_MAGICLINKS 0x02ULL
+#  endif
     struct open_how how;
     memset(&how, 0, sizeof(how));
     how.flags = (uint64_t)(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    how.resolve = (uint64_t)RESOLVE_NO_SYMLINKS;
+    how.resolve = (uint64_t)(RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS);
     do {
         fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
     } while (fd < 0 && errno == EINTR);
@@ -4936,6 +4939,7 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
         }
         const kira_hive_bin_t *b = &hive->bins[s->bin_id];
         if (!b->ptr ||
+            (s->cell_offset & 7u) != 0u ||
             s->cell_offset < (uint32_t)sizeof(kira_hive_bin_hdr_t) ||
             s->cell_offset > b->used_bytes ||
             b->used_bytes - s->cell_offset < (uint32_t)sizeof(kira_hive_cell_v2_t)) {
@@ -4943,13 +4947,16 @@ int kira_hive_verify(const kira_hive_v2_t *hive) {
         }
         const kira_hive_cell_v2_t *cell =
             (const kira_hive_cell_v2_t *)((const uint8_t *)b->ptr + s->cell_offset);
+        uint32_t rem_kv = b->used_bytes - s->cell_offset - (uint32_t)sizeof(kira_hive_cell_v2_t);
         if (cell->magic != KIRA_HIVE_CELL_MAGIC ||
             (cell->serial & 1u) != 0u ||
             cell->key_hash != s->key_hash ||
             cell->xxh32_hash != s->xxh32_hash ||
             cell->key_len != s->key_len ||
             cell->val_len != s->val_len ||
-            cell->serial != s->serial) {
+            cell->serial != s->serial ||
+            cell->key_len > rem_kv ||
+            cell->val_len > rem_kv - cell->key_len) {
             return KIRA_REG_ERR_IO;
         }
     }

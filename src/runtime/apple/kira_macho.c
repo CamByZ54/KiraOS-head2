@@ -394,27 +394,39 @@ static int extract_lc_str(const uint8_t *cmd_buf,
 /*
  * Contract: validate_dylinker_path
  *   requires:   path != NULL and NUL-terminated.
- *   ensures:    returns true iff path is an absolute printable ASCII path
- *               without ".." traversal segments.
+ *   ensures:    returns true iff path is an absolute printable ASCII path free
+ *               of backslashes, empty segments ("//" or trailing "/"), "." and
+ *               ".." traversal segments.
  *   terminates: bounded by strlen(path) < KIRA_MACHO_MAX_PATH.
  *   effects:    none (pure)
  */
 static bool validate_dylinker_path(const char *path) {
-    if (!path || path[0] != '/') {
+    if (!path || path[0] != '/' || path[1] == '\0') {
         return false;
     }
-    for (size_t i = 0U; path[i] != '\0'; i++) {
+    size_t comp_start = 1U;
+    size_t i = 1U;
+    for (;; i++) {
         unsigned char c = (unsigned char)path[i];
-        if (c < 0x20U || c > 0x7EU) {
-            return false;
+        if (c != '\0') {
+            if (c < 0x20U || c > 0x7EU || c == '\\') {
+                return false;
+            }
         }
-    }
-    if (strstr(path, "/../") != NULL || strcmp(path, "/..") == 0) {
-        return false;
-    }
-    size_t len = strlen(path);
-    if (len >= 3U && strcmp(path + len - 3U, "/..") == 0) {
-        return false;
+        if (c == '/' || c == '\0') {
+            size_t comp_len = i - comp_start;
+            if (comp_len == 0U) {
+                return false;
+            }
+            if ((comp_len == 1U && path[comp_start] == '.') ||
+                (comp_len == 2U && path[comp_start] == '.' && path[comp_start + 1U] == '.')) {
+                return false;
+            }
+            if (c == '\0') {
+                break;
+            }
+            comp_start = i + 1U;
+        }
     }
     return true;
 }
@@ -721,7 +733,8 @@ static int apply_load_command_common(const uint8_t *cmd_ptr,
         uint32_t cryptsize = read_u32(cmd_ptr + 12, be);
         uint32_t cryptid   = read_u32(cmd_ptr + 16, be);
         if (cryptsize > 0U &&
-            !range_ok((uint64_t)cryptoff, (uint64_t)cryptsize, slice_len)) {
+            ((uint64_t)cryptoff < cmd_end ||
+             !range_ok((uint64_t)cryptoff, (uint64_t)cryptsize, slice_len))) {
             return KIRA_MACHO_ERR_LC_BOUNDS;
         }
         if (!out->has_encryption_info || (out->cryptid == 0U && cryptid != 0U)) {
@@ -4603,6 +4616,16 @@ int kira_macho_selftest(void) {
             kira_macho_prepare_exec_arena(&ut_slice, ut_img, sizeof(ut_img), &ut_arena) != KIRA_MACHO_ERR_MAIN_BOUNDS) {
             kira_macho_free_exec_arena(&ut_arena);
             return -64;
+        }
+        /* Hardened dylinker path validation: reject empty/dot/traversal/backslash/trailing-slash */
+        if (!validate_dylinker_path("/usr/lib/dyld") ||
+            validate_dylinker_path("/") ||
+            validate_dylinker_path("/usr/lib//dyld") ||
+            validate_dylinker_path("/usr/lib/./dyld") ||
+            validate_dylinker_path("/usr/lib/../dyld") ||
+            validate_dylinker_path("/usr\\lib\\dyld") ||
+            validate_dylinker_path("/usr/lib/dyld/")) {
+            return -65;
         }
     }
 

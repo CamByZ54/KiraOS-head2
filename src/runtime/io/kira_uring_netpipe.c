@@ -502,6 +502,7 @@ int kira_l3_ring_init_huge(kira_l3_ring_t *ring, size_t cap_bytes) {
         if (next_rgen == 0u) {
             next_rgen = 1u;
         }
+        (void)kira_l3_ring_csq_cancel_all(ring);
         kira_huge_free(&ring->arena);
     }
     memset(ring, 0, sizeof(*ring));
@@ -819,7 +820,8 @@ bool kira_l3_ring_bridge_send_zc(kira_l3_ring_t *ring, const kira_unp_ctx_t *unp
 /*
  * Contract: kira_l3_ring_csq_insert
  *   requires:   kira_l3_ring_is_valid(ring), out_token != NULL.
- *   ensures:    - returns KIRA_UNP_ERR_INVAL if ring is invalid or out_token == NULL.
+ *   ensures:    - zeroes *out_token whenever out_token != NULL on entry.
+ *               - returns KIRA_UNP_ERR_INVAL if ring is invalid or out_token == NULL.
  *               - returns KIRA_UNP_ERR_REMOVING if ring teardown is active.
  *               - returns KIRA_UNP_ERR_FULL if all KIRA_L3_CSQ_SLOTS (64) are active.
  *               - otherwise claims a free/terminal slot, bumps its 24-bit non-zero
@@ -833,10 +835,12 @@ int kira_l3_ring_csq_insert(kira_l3_ring_t *ring,
                             uint32_t len,
                             uint32_t sqe_flags,
                             kira_l3_cancel_token_t *out_token) {
+    if (out_token != NULL) {
+        *out_token = 0u;
+    }
     if (!kira_l3_ring_is_valid(ring) || out_token == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
-    *out_token = 0u;
     if (atomic_load_explicit(&ring->removing, memory_order_acquire)) {
         return KIRA_UNP_ERR_REMOVING;
     }
@@ -1540,9 +1544,10 @@ static void kira_l3_csq_arena_destroy(kira_l3_csq_arena_t *arena) {
 /*
  * Contract: kira_l3_csq_arena_insert
  *   requires:   arena != NULL and initialized; out_token != NULL.
- *   ensures:    claims a free slot across the 65,536-slot HugePage CSQ arena,
- *               bumps its 24-bit slot generation, publishes KIRA_L3_REQ_QUEUED,
- *               increments inflight, and writes *out_token; rejects when removing.
+ *   ensures:    zeroes *out_token whenever out_token != NULL on entry; claims a
+ *               free slot across the 65,536-slot HugePage CSQ arena, bumps its
+ *               24-bit slot generation, publishes KIRA_L3_REQ_QUEUED, increments
+ *               inflight, and writes *out_token; rejects when removing.
  *   terminates: bounded by at most KIRA_L3_CSQ_ARENA_SLOTS probes.
  *   effects:    mutates one slot in slots_buf, inflight, next_hint, and *out_token.
  */
@@ -1551,10 +1556,12 @@ static int kira_l3_csq_arena_insert(kira_l3_csq_arena_t *arena,
                                     uint32_t len,
                                     uint32_t sqe_flags,
                                     kira_l3_cancel_token_t *out_token) {
+    if (out_token != NULL) {
+        *out_token = 0ULL;
+    }
     if (!kira_l3_csq_arena_is_valid(arena) || out_token == NULL) {
         return KIRA_UNP_ERR_INVAL;
     }
-    *out_token = 0ULL;
     if (atomic_load_explicit(&arena->removing, memory_order_acquire)) {
         return KIRA_UNP_ERR_REMOVING;
     }
@@ -2976,6 +2983,26 @@ int kira_unp_selftest(void) {
         kira_l3_ioport_drain_batch(&port, cqes, 0u, &drained) != KIRA_UNP_ERR_INVAL) {
         return -72;
     }
+
+    kira_l3_cancel_token_t stale_tok = 0xDEADBEEFULL;
+    if (kira_l3_ring_csq_insert(NULL, 0ULL, 4096u, 0u, &stale_tok) != KIRA_UNP_ERR_INVAL ||
+        stale_tok != 0ULL) {
+        return -73;
+    }
+    stale_tok = 0xDEADBEEFULL;
+    if (kira_l3_csq_arena_insert(NULL, 0ULL, 4096u, 0u, &stale_tok) != KIRA_UNP_ERR_INVAL ||
+        stale_tok != 0ULL) {
+        return -74;
+    }
+    if (kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_insert(&ring, 0x5555ULL, 4096u, 0u, &stale_tok) != KIRA_UNP_OK ||
+        kira_l3_ring_init_huge(&ring, KIRA_HUGEPAGE_SIZE) != KIRA_UNP_OK ||
+        kira_l3_ring_csq_state(&ring, stale_tok) != KIRA_L3_REQ_EMPTY ||
+        atomic_load_explicit(&ring.csq_inflight, memory_order_relaxed) != 0u) {
+        kira_l3_ring_destroy(&ring);
+        return -75;
+    }
+    kira_l3_ring_destroy(&ring);
 
     return KIRA_UNP_OK;
 }

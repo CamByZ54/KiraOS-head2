@@ -325,7 +325,11 @@ int kira_elfsym_parse_gnu_header(const uint8_t *buf, size_t len,
  */
 int kira_elfsym_parse_sysv_header(const uint8_t *buf, size_t len,
                                   kira_elfsym_sysv_header_t *out) {
-    if (!buf || !out) {
+    if (!out) {
+        return KIRA_ELFSYM_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!buf) {
         return KIRA_ELFSYM_ERR_ARGS;
     }
     if (len < KIRA_ELFSYM_SYSV_HEADER_SIZE) {
@@ -335,6 +339,7 @@ int kira_elfsym_parse_sysv_header(const uint8_t *buf, size_t len,
     out->nchain  = kira_elfsym_rd32(buf + 4);
 
     if (out->nbucket == 0u) {
+        memset(out, 0, sizeof(*out));
         return KIRA_ELFSYM_ERR_CORRUPT;
     }
     return KIRA_ELFSYM_OK;

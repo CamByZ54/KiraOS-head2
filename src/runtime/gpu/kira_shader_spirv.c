@@ -1246,7 +1246,8 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             if (!kira_spv_id_valid(res_type, bound) ||
                 !kira_spv_id_valid(res_id, bound) ||
                 !kira_spv_id_valid(func_type, bound) ||
-                res_type == res_id) {
+                res_type == res_id ||
+                res_id == func_type) {
                 return KIRA_SPV_ERR_BAD_ID;
             }
             kira_spv_status_t fst = kira_spv_u32_insert_unique(
@@ -2886,8 +2887,12 @@ kira_spv_status_t kira_spv_builder_finalize(kira_spv_builder_t *b,
     if (out_word_count) {
         *out_word_count = 0u;
     }
-    if (!b || !b->words || b->length < KIRA_SPV_HEADER_WORDS) {
+    if (!b || !b->words || b->capacity < KIRA_SPV_HEADER_WORDS ||
+        b->length < KIRA_SPV_HEADER_WORDS || b->length > b->capacity) {
         return KIRA_SPV_ERR_INVALID_ARG;
+    }
+    if (b->version_major == 0u) {
+        return KIRA_SPV_ERR_BAD_VERSION;
     }
     if (b->next_id == 0u) {
         return KIRA_SPV_ERR_BAD_ID;
@@ -4444,6 +4449,38 @@ int kira_shader_spirv_layer3_selftest(void) {
                 KIRA_SPV_ERR_MALFORMED_INST) {
             kira_huge_free(&mod_buf);
             return -58;
+        }
+    }
+
+    /* 14. OpFunction res_id == func_type rejection & builder finalize bounds/version guards */
+    {
+        uint32_t bad_fn_ty[11] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 3u, 0u, 3u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_parse_words(bad_fn_ty, 11u, mod) != KIRA_SPV_ERR_BAD_ID) {
+            kira_huge_free(&mod_buf);
+            return -59;
+        }
+
+        uint32_t bbuf[8];
+        kira_spv_builder_t b;
+        if (kira_spv_builder_init(&b, bbuf, 8u, 1u, 5u, 0u) != KIRA_SPV_OK) {
+            kira_huge_free(&mod_buf);
+            return -60;
+        }
+        size_t wc_out = 0u;
+        b.length = 9u; /* exceeds capacity */
+        if (kira_spv_builder_finalize(&b, &wc_out) != KIRA_SPV_ERR_INVALID_ARG) {
+            kira_huge_free(&mod_buf);
+            return -61;
+        }
+        b.length = KIRA_SPV_HEADER_WORDS;
+        b.version_major = 0u;
+        if (kira_spv_builder_finalize(&b, &wc_out) != KIRA_SPV_ERR_BAD_VERSION) {
+            kira_huge_free(&mod_buf);
+            return -62;
         }
     }
 

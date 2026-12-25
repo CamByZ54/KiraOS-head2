@@ -334,6 +334,13 @@ static bool scan_eocd_window(const uint8_t *buf,
     return false;
 }
 
+/*
+ * Contract: find_eocd
+ *   requires:   fp != NULL and all out_* pointers non-NULL.
+ *   ensures:    locates EOCD within the trailing 64 KiB + 22-byte window without integer overflow.
+ *   terminates: bounded by ZIP_EOCD_FIXED_LEN + ZIP_MAX_COMMENT (65557 bytes).
+ *   effects:    reads from fp; allocates/frees temporary heap buffer only when file_size > 4096.
+ */
 static bool find_eocd(FILE *fp,
                       uint64_t file_size,
                       uint16_t *out_disk_num,
@@ -617,6 +624,14 @@ static int scan_central_directory(FILE *fp,
     return KIRA_APK_OK;
 }
 
+/*
+ * Contract: scan_local_headers
+ *   requires:   fp != NULL, info != NULL.
+ *   ensures:    scans sequential Local File Headers with overflow, data-descriptor, ZIP64,
+ *               and entry-name traversal guards.
+ *   terminates: bounded by file_size / ZIP_LFH_FIXED_LEN iterations.
+ *   effects:    reads from fp and updates *info.
+ */
 static int scan_local_headers(FILE *fp, uint64_t file_size, kira_apk_info_t *info) {
     if (fseek(fp, 0, SEEK_SET) != 0) {
         return KIRA_APK_ERR_IO;
@@ -975,6 +990,10 @@ int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_
     if (cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu || cd_off > UINT32_MAX - cd_size ||
         (size_t)cd_off > eocd_off || (size_t)cd_size > eocd_off - (size_t)cd_off ||
         cd_size < ZIP_CDFH_FIXED_LEN || read_u32_le(buf + cd_off) != ZIP_SIG_CDFH || read_u32_le(buf + cd_off + 42) != 0u) return KIRA_APK_ERR_FORMAT;
+    if (cd_entries > 0u && (uint64_t)cd_entries * (uint64_t)ZIP_CDFH_FIXED_LEN > (uint64_t)cd_size) return KIRA_APK_ERR_FORMAT;
+    if (read_u16_le(buf + cd_off + 34) != 0u ||
+        read_u32_le(buf + cd_off + 20) == 0xFFFFFFFFu ||
+        read_u32_le(buf + cd_off + 24) == 0xFFFFFFFFu) return KIRA_APK_ERR_FORMAT;
     uint64_t cd_entry_span = (uint64_t)ZIP_CDFH_FIXED_LEN +
                              (uint64_t)read_u16_le(buf + cd_off + 28) +
                              (uint64_t)read_u16_le(buf + cd_off + 30) +
@@ -985,6 +1004,11 @@ int kira_apk_verify_signing_block(const uint8_t *buf, size_t len, uint32_t *out_
     if (blk_sz < 24u || blk_sz > (uint64_t)cd_off - ZIP_LFH_FIXED_LEN - 8u) return KIRA_APK_ERR_FORMAT;
     size_t blk_start = (size_t)cd_off - (size_t)(blk_sz + 8u);
     if (read_u64_le(buf + blk_start) != blk_sz) return KIRA_APK_ERR_FORMAT;
+    uint64_t lfh_span = (uint64_t)ZIP_LFH_FIXED_LEN +
+                        (uint64_t)read_u16_le(buf + 26) +
+                        (uint64_t)read_u16_le(buf + 28) +
+                        (uint64_t)read_u32_le(buf + 18);
+    if (lfh_span > (uint64_t)blk_start) return KIRA_APK_ERR_FORMAT;
     size_t pos = blk_start + 8u, end = (size_t)cd_off - 24u;
     uint32_t sig_flags = KIRA_APK_SIG_NONE;
     for (uint32_t n = 0u; pos < end && n < APK_SIG_MAX_PAIRS; ++n) {
@@ -1081,5 +1105,10 @@ int kira_apk_verify_selftest(void) {
         kira_apk_is_safe_zip_entry("lib%00evil.so")) return -8;
     img[144] = 1u; /* non-zero disk_num in EOCD */
     if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -9;
+    img[144] = 0u; put_u32_le(img + 156, 94u);
+    img[94 + 34] = 1u; /* non-zero disk_start in CDFH */
+    if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -10;
+    img[94 + 34] = 0u; img[26] = 1u; /* first LFH name_len overlaps APK Sig Block */
+    if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -11;
     return KIRA_APK_OK;
 }

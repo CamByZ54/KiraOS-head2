@@ -1152,8 +1152,10 @@ int8_t kira_fb_score_unwind_anomaly_i8(const kira_fb_unwind_ctx_t *ctx,
  * Contract: kira_fb_arena_view_bind_huge
  *   requires:   view != NULL; buf is a valid kira_huge_buf_t (2 MiB+ HugePage arena,
  *               no 4 MiB cap) with buf_bytes >= sizeof(kira_fb_unwind_entry_t).
- *   ensures:    validates buf via kira_huge_truss_buf_valid() and initializes *view
- *               over the full HugePage span without a 4 MiB cap.
+ *   ensures:    validates buf via kira_huge_truss_buf_valid(), clamps span to buf_bytes
+ *               when 0 < buf_bytes < buf->mapped_len, and initializes *view over the
+ *               validated HugePage span without a 4 MiB cap (calling MADV_DONTNEED
+ *               only when span == buf->mapped_len).
  *   terminates: always, in O(capacity) time.
  *   effects:    mutates *view and zeroes bound HugePage entries on KIRA_FB_OK.
  */
@@ -1165,6 +1167,9 @@ static kira_fb_err_t kira_fb_arena_view_bind_huge(kira_fb_arena_view_t *view,
         return KIRA_FB_ERR_INVALID;
     }
     size_t span = (buf->mapped_len > 0u) ? buf->mapped_len : buf_bytes;
+    if (buf->mapped_len > 0u && buf_bytes > 0u && buf_bytes < span) {
+        span = buf_bytes;
+    }
     if (span < sizeof(kira_fb_unwind_entry_t) ||
         !kira_huge_truss_range_valid(buf->ptr, span)) {
         return KIRA_FB_ERR_INVALID;
@@ -1174,7 +1179,8 @@ static kira_fb_err_t kira_fb_arena_view_bind_huge(kira_fb_arena_view_t *view,
         return KIRA_FB_ERR_INVALID;
     }
     uint32_t cap_u32 = (entries_cap > (size_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)entries_cap;
-    if (buf->mapped_len > 0u && kira_huge_dontneed(buf->ptr, buf->mapped_len)) {
+    if (buf->mapped_len > 0u && span == buf->mapped_len &&
+        kira_huge_dontneed(buf->ptr, buf->mapped_len)) {
         memset(view, 0, sizeof(*view));
         atomic_init(&view->seqlock, 0ULL);
         view->count = 0u;
@@ -2051,6 +2057,12 @@ int kira_fb_layer3_selftest(void) {
         huge_view.capacity < 100000u) {
         kira_huge_free(&huge_buf);
         return -120;
+    }
+    if (kira_fb_arena_view_bind_huge(&huge_view, &huge_buf,
+                                     4u * sizeof(kira_fb_unwind_entry_t)) != KIRA_FB_OK ||
+        huge_view.capacity != 4u) {
+        kira_huge_free(&huge_buf);
+        return -136;
     }
     kira_huge_free(&huge_buf);
 

@@ -488,7 +488,7 @@ int kira_aab_device_add_locale(kira_aab_device_t *dev, const char *locale) {
         return KIRA_AAB_ERR_CAPACITY;
     }
     for (size_t i = 0U; i < dev->locale_count; i++) {
-        if (strcmp(dev->locales[i], norm) == 0) {
+        if (strncmp(dev->locales[i], norm, KIRA_AAB_LOCALE_MAX) == 0) {
             return KIRA_AAB_OK;
         }
     }
@@ -641,6 +641,10 @@ int kira_aab_catalog_add_split(kira_aab_catalog_t *cat, const kira_aab_split_t *
     if (memchr(split->filename, '\0', KIRA_AAB_NAME_MAX) == NULL ||
         !kira_aab_split_filename_is_safe(split->filename)) {
         return KIRA_AAB_ERR_UNSAFE_INPUT;
+    }
+    if (split->kind == KIRA_AAB_SPLIT_LOCALE &&
+        memchr(split->locale, '\0', KIRA_AAB_LOCALE_MAX) == NULL) {
+        return KIRA_AAB_ERR_FORMAT;
     }
     if (cat->split_count >= KIRA_AAB_MAX_SPLITS) {
         return KIRA_AAB_ERR_CAPACITY;
@@ -846,6 +850,9 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
 
     /* 5. Locale selection: match each preferred device locale (exact first, then primary language) */
     for (size_t l = 0U; l < device->locale_count; l++) {
+        if (memchr(device->locales[l], '\0', KIRA_AAB_LOCALE_MAX) == NULL) {
+            continue;
+        }
         char dev_norm[KIRA_AAB_LOCALE_MAX];
         if (!kira_aab_normalize_locale(device->locales[l], dev_norm, sizeof(dev_norm))) {
             continue;
@@ -860,6 +867,9 @@ int kira_aab_select_splits(const kira_aab_device_t  *device,
 
         for (size_t s = 0U; s < catalog->split_count; s++) {
             if (catalog->splits[s].kind != KIRA_AAB_SPLIT_LOCALE) {
+                continue;
+            }
+            if (memchr(catalog->splits[s].locale, '\0', KIRA_AAB_LOCALE_MAX) == NULL) {
                 continue;
             }
             char split_norm[KIRA_AAB_LOCALE_MAX];

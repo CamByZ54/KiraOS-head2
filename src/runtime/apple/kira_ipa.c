@@ -4572,6 +4572,9 @@ int kira_ipa_extract_mobileprovision_plist(const uint8_t *mp_buf, size_t mp_len,
     if (!found_end || plist_end <= plist_start) {
         return KIRA_IPA_ERR_INVALID_PLIST;
     }
+    if (memchr(mp_buf + plist_start, '\0', plist_end - plist_start) != NULL) {
+        return KIRA_IPA_ERR_INVALID_PLIST;
+    }
 
     *out_plist = mp_buf + plist_start;
     *out_len = plist_end - plist_start;
@@ -4770,6 +4773,15 @@ int kira_ipa_loader_selftest(void) {
         if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "com.apple.security.app-sandbox", &ent_val) != KIRA_IPA_OK ||
             ent_val != true) {
             return -12;
+        }
+        /* Embedded NUL inside mobileprovision <plist>...</plist> must fail closed */
+        {
+            uint8_t nul_mp[192];
+            memcpy(nul_mp, mp_xml, xml_len);
+            nul_mp[20U] = '\0';
+            if (kira_ipa_extract_mobileprovision_plist(nul_mp, xml_len, &out_pl, &out_pl_len) != KIRA_IPA_ERR_INVALID_PLIST) {
+                return -14;
+            }
         }
         if (kira_ipa_check_entitlement_bool((const uint8_t *)mp_xml, xml_len, "missing-key", &ent_val) != KIRA_IPA_ERR_NO_ENTITLEMENTS) {
             return -13;

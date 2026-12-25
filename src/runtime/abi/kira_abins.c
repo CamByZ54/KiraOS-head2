@@ -296,8 +296,9 @@ static inline unsigned char abins_ascii_upper(unsigned char c) {
  *               ('<', '>', ':', '"', '|', '?', '*'), and its basename before the first '.'
  *               is not a case-insensitive DOS/Win32 reserved device name (CON, PRN, AUX,
  *               NUL, COM1..COM9, LPT1..LPT9) or UTF-8 superscript variant
- *               (COM¹/COM²/COM³, LPT¹/LPT²/LPT³ using 0xC2 0xB9/0xB2/0xB3).
- *   terminates: always, in seg_len iterations.
+ *               (COM¹/COM²/COM³, LPT¹/LPT²/LPT³ using 0xC2 0xB9/0xB2/0xB3),
+ *               even with trailing spaces before the first '.'.
+ *   terminates: always, in at most 2 * seg_len iterations.
  *   effects:    pure; read-only scan, zero heap allocation, zero static state.
  */
 static bool abins_segment_is_portable_safe(const char *seg, size_t seg_len) {
@@ -333,7 +334,12 @@ static bool abins_segment_is_portable_safe(const char *seg, size_t seg_len) {
         }
     }
 
-    if (base_len == 3u) {
+    size_t stem_len = base_len;
+    while (stem_len > 0u && seg[stem_len - 1u] == ' ') {
+        --stem_len;
+    }
+
+    if (stem_len == 3u) {
         unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
         unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
         unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
@@ -343,7 +349,7 @@ static bool abins_segment_is_portable_safe(const char *seg, size_t seg_len) {
             (b0 == 'N' && b1 == 'U' && b2 == 'L')) {
             return false;
         }
-    } else if (base_len == 4u) {
+    } else if (stem_len == 4u) {
         unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
         unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
         unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
@@ -353,7 +359,7 @@ static bool abins_segment_is_portable_safe(const char *seg, size_t seg_len) {
             (b3 >= (unsigned char)'1' && b3 <= (unsigned char)'9')) {
             return false;
         }
-    } else if (base_len == 5u) {
+    } else if (stem_len == 5u) {
         unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
         unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
         unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
@@ -1249,6 +1255,14 @@ int kira_abins_layer3_selftest(void) {
         abins_lib_name_is_valid("bar.", NULL) ||
         abins_path_is_confined("/usr/lib/bar.")) {
         return 123;
+    }
+    if (abins_segment_is_portable_safe("CON .dll", 8u) ||
+        abins_lib_name_is_valid("CON .dll", NULL) ||
+        abins_path_is_confined("/usr/lib/CON .dll") ||
+        abins_segment_is_portable_safe("NUL .so", 7u) ||
+        abins_lib_name_is_valid("NUL .so", NULL) ||
+        abins_path_is_confined("/usr/lib/NUL .so")) {
+        return 125;
     }
     if (!abins_segment_is_portable_safe("libc.so.6", 9u) ||
         !abins_lib_name_is_valid("libc.so.6", NULL) ||

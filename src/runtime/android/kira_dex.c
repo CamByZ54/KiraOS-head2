@@ -39,9 +39,13 @@ static bool is_ascii_digit(uint8_t c) {
 }
 
 /*
- * Parse the 8-byte DEX magic ("dex\n035\0".."dex\n040\0").
- * Distinguishes malformed magic prefix/terminator (KIRA_DEX_ERR_MAGIC)
- * from valid "dex\nDDD\0" with an unsupported version (KIRA_DEX_ERR_VERSION).
+ * Contract: parse_magic_version
+ *   requires:   buf != NULL.
+ *   ensures:    parses 8-byte DEX magic ("dex\n035\0".."dex\n040\0"), distinguishing
+ *               malformed prefix/terminator (KIRA_DEX_ERR_MAGIC) from unsupported
+ *               version (KIRA_DEX_ERR_VERSION); writes *out_version on KIRA_DEX_OK if non-NULL.
+ *   terminates: O(1).
+ *   effects:    writes *out_version if non-NULL and valid.
  */
 static int parse_magic_version(const uint8_t *buf, size_t len, uint32_t *out_version) {
     if (len < KIRA_DEX_MAGIC_SIZE) {
@@ -276,6 +280,15 @@ int kira_dex_decode_uleb128(const uint8_t *buf,
     return KIRA_DEX_ERR_ULEB128;
 }
 
+/*
+ * Contract: parse_header_fields
+ *   requires:   buf != NULL, out != NULL.
+ *   ensures:    validates len >= KIRA_DEX_HEADER_SIZE, magic/version, endian tag,
+ *               header_size == KIRA_DEX_HEADER_SIZE, and file_size >= header_size;
+ *               populates *out fields without reading past buf[0..111].
+ *   terminates: O(1).
+ *   effects:    writes *out.
+ */
 static int parse_header_fields(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
     if (buf == NULL || out == NULL) {
         return KIRA_DEX_ERR_ARGS;
@@ -307,13 +320,11 @@ static int parse_header_fields(const uint8_t *buf, size_t len, kira_dex_info_t *
         return KIRA_DEX_ERR_ENDIAN;
     }
 
-    if (out->header_size < KIRA_DEX_HEADER_SIZE ||
-        out->header_size != KIRA_DEX_HEADER_SIZE) {
+    if (out->header_size != KIRA_DEX_HEADER_SIZE) {
         return KIRA_DEX_ERR_HEADER_SIZE;
     }
 
-    if (out->file_size < KIRA_DEX_HEADER_SIZE ||
-        out->file_size < out->header_size) {
+    if (out->file_size < KIRA_DEX_HEADER_SIZE) {
         return KIRA_DEX_ERR_FILE_SIZE;
     }
 

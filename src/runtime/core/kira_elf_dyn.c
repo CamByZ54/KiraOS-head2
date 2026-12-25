@@ -494,7 +494,8 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
                 break;
 
             case KIRA_ELFDYN_PT_INTERP:
-                if (p_filesz == 0 || !range_in_bounds(p_offset, p_filesz, len)) {
+                if (p_filesz == 0 || p_offset < (uint64_t)e_ehsize ||
+                    !range_in_bounds(p_offset, p_filesz, len)) {
                     return KIRA_ELFDYN_ERR_SEG_BOUNDS;
                 }
                 if (!copy_bounded_cstr(buf + (size_t)p_offset,
@@ -507,7 +508,8 @@ int kira_elfdyn_parse_buf(const uint8_t *buf, size_t len, kira_elfdyn_info_t *ou
                 break;
 
             case KIRA_ELFDYN_PT_DYNAMIC:
-                if (!range_in_bounds(p_offset, p_filesz, len)) {
+                if ((p_filesz > 0u && p_offset < (uint64_t)e_ehsize) ||
+                    !range_in_bounds(p_offset, p_filesz, len)) {
                     return KIRA_ELFDYN_ERR_DYN_BOUNDS;
                 }
                 out->has_dynamic = true;
