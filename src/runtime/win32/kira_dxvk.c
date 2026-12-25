@@ -2850,6 +2850,8 @@ static kira_dxvk_state_index_hdr_t *kira_dxvk_state_index_get(
     uint64_t trailer_bytes64 = (uint64_t)sizeof(kira_dxvk_state_index_hdr_t) +
                                ((uint64_t)tbl->capacity + (uint64_t)hash_cap) * (uint64_t)sizeof(uint32_t);
     if (trailer_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES ||
+        trailer_bytes64 > UINT64_MAX - (uint64_t)hdr_off ||
+        ((uint64_t)hdr_off + trailer_bytes64) > KIRA_DXVK_MAX_CACHE_BYTES ||
         (tbl->arena.mapped_len > 0U && trailer_bytes64 > (uint64_t)(tbl->arena.mapped_len - hdr_off))) {
         return NULL;
     }
@@ -3186,9 +3188,13 @@ kira_dxvk_status_t kira_dxvk_state_destroy(kira_dxvk_state_table_t *tbl,
  * Contract: kira_dxvk_state_table_load_cache
  *   requires:   tbl != NULL (initialized), buf != NULL, len <= KIRA_DXVK_MAX_CACHE_BYTES.
  *   ensures:    validates DXVK binary cache stream (header, bounds, optional SHA-1) and
- *               inserts non-duplicate PSO keys into *tbl; fails closed on malformed input.
- *   terminates: strictly advancing offset bounded by len.
- *   effects:    mutates *tbl and optional *out_loaded.
+ *               inserts non-duplicate PSO keys into *tbl transactionally using an undo log.
+ *               On any failure, rolls back every newly inserted slot in LIFO order, restores
+ *               slot generation/flags and batch_epoch, and sets *out_loaded to 0 so no
+ *               half-initialized or partial entries remain.
+ *   terminates: strictly advancing offset bounded by len plus bounded LIFO rollback (<= loaded).
+ *   effects:    allocates temporary undo-log arena (freed before return); mutates *tbl and
+ *               optional *out_loaded on full commit only.
  */
 kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl,
                                                     const uint8_t *buf,
@@ -3201,7 +3207,8 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
     if (tbl == NULL || tbl->slots == NULL || tbl->capacity == 0U || buf == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
-    if (kira_dxvk_state_index_get(tbl, NULL, NULL) == NULL) {
+    kira_dxvk_state_index_hdr_t *idx_hdr = kira_dxvk_state_index_get(tbl, NULL, NULL);
+    if (idx_hdr == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
 
@@ -3234,6 +3241,38 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
         }
     }
 
+    if (stream_entries == 0U) {
+        return KIRA_DXVK_OK;
+    }
+
+    typedef struct {
+        kira_dxvk_state_handle_t handle;
+        uint32_t                 prev_generation;
+        uint32_t                 prev_flags;
+    } kira_dxvk_state_undo_t;
+
+    const uint64_t undo_bytes64 =
+        (uint64_t)stream_entries * (uint64_t)sizeof(kira_dxvk_state_undo_t);
+    if (undo_bytes64 > KIRA_DXVK_MAX_CACHE_BYTES ||
+        undo_bytes64 > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const size_t undo_bytes = (size_t)undo_bytes64;
+    kira_huge_buf_t undo_arena = { 0 };
+    kira_huge_tier_t undo_tier = (undo_bytes >= KIRA_HUGEPAGE_SIZE)
+                                     ? KIRA_HUGE_TIER_2M
+                                     : kira_huge_select_tier(undo_bytes);
+    if (!kira_huge_alloc_tier(undo_bytes, undo_tier, false, &undo_arena) ||
+        !kira_huge_truss_buf_valid(&undo_arena, undo_bytes)) {
+        kira_huge_free(&undo_arena);
+        return KIRA_DXVK_ERR_IO;
+    }
+    kira_dxvk_state_undo_t *undo_log = (kira_dxvk_state_undo_t *)undo_arena.ptr;
+    const uint64_t saved_epoch = idx_hdr->batch_epoch;
+    uint32_t *free_stack = NULL;
+    (void)kira_dxvk_state_index_get(tbl, &free_stack, NULL);
+
     size_t offset = KIRA_DXVK_CACHE_HEADER_SIZE;
     uint32_t loaded = 0U;
 
@@ -3252,40 +3291,70 @@ kira_dxvk_status_t kira_dxvk_state_table_load_cache(kira_dxvk_state_table_t *tbl
             if ((stage_mask & (uint8_t)(1U << b)) != 0U) {
                 st = kira_dxvk_pso_key_add_stage(&key, (uint8_t)(1U << b), entry_sha1);
                 if (st != KIRA_DXVK_OK) {
-                    return st;
+                    goto rollback;
                 }
             }
         }
         st = kira_dxvk_pso_key_add_state(&key, 0U, (uint32_t)flags);
         if (st != KIRA_DXVK_OK) {
-            return st;
+            goto rollback;
         }
         st = kira_dxvk_pso_key_add_state(&key, 1U, data_size);
         if (st != KIRA_DXVK_OK) {
-            return st;
+            goto rollback;
         }
         kira_dxvk_pso_key_set_layout(&key, read_u32_le(entry_sha1));
         kira_dxvk_pso_key_finalize(&key);
 
         if (!kira_dxvk_state_lookup_by_key(tbl, &key, NULL)) {
-            if (loaded == UINT32_MAX) {
-                return KIRA_DXVK_ERR_TABLE_FULL;
+            if (loaded >= stream_entries || loaded == UINT32_MAX) {
+                st = KIRA_DXVK_ERR_TABLE_FULL;
+                goto rollback;
+            }
+            uint32_t prev_gen = 0U;
+            uint32_t prev_flags = 0U;
+            if (free_stack != NULL && idx_hdr->free_top > 0U) {
+                uint32_t next_slot = free_stack[idx_hdr->free_top - 1U];
+                if (next_slot < tbl->capacity) {
+                    prev_gen = tbl->slots[next_slot].generation;
+                    prev_flags = tbl->slots[next_slot].flags;
+                }
             }
             kira_dxvk_state_handle_t handle = { 0U, 0U };
             st = kira_dxvk_state_create(tbl, &key, &handle);
             if (st != KIRA_DXVK_OK) {
-                return st;
+                goto rollback;
             }
+            undo_log[loaded].handle = handle;
+            undo_log[loaded].prev_generation = prev_gen;
+            undo_log[loaded].prev_flags = prev_flags;
             loaded++;
         }
 
         offset += (size_t)data_size;
     }
 
+    kira_huge_free(&undo_arena);
     if (out_loaded != NULL) {
         *out_loaded = loaded;
     }
     return KIRA_DXVK_OK;
+
+rollback:
+    for (uint32_t u = loaded; u > 0U; --u) {
+        kira_dxvk_state_undo_t rec = undo_log[u - 1U];
+        (void)kira_dxvk_state_destroy(tbl, rec.handle);
+        if (rec.handle.index < tbl->capacity) {
+            tbl->slots[rec.handle.index].generation = rec.prev_generation;
+            tbl->slots[rec.handle.index].flags = rec.prev_flags;
+        }
+    }
+    idx_hdr->batch_epoch = saved_epoch;
+    kira_huge_free(&undo_arena);
+    if (out_loaded != NULL) {
+        *out_loaded = 0U;
+    }
+    return st;
 }
 
 /*
@@ -3570,6 +3639,34 @@ int kira_dxvk_layer3_selftest(void) {
                     rc = -29;
                 }
             }
+        }
+    }
+
+    /* 7. Transactional rollback on partial state_table_load_cache failure */
+    if (rc == 0) {
+        kira_dxvk_state_table_t small_tbl;
+        memset(&small_tbl, 0, sizeof(small_tbl));
+        uint8_t two_buf[KIRA_DXVK_CACHE_HEADER_SIZE + (2U * (KIRA_DXVK_ENTRY_HEADER_SIZE + 4U))];
+        kira_dxvk_cache_builder_t tb;
+        const uint8_t p1[4] = { 1U, 2U, 3U, 4U };
+        const uint8_t p2[4] = { 5U, 6U, 7U, 8U };
+        if (kira_dxvk_state_table_init(&small_tbl, 1U) != KIRA_DXVK_OK) {
+            rc = -30;
+        } else {
+            kira_dxvk_state_index_hdr_t *sidx = kira_dxvk_state_index_get(&small_tbl, NULL, NULL);
+            uint64_t epoch_before = (sidx != NULL) ? sidx->batch_epoch : 0ULL;
+            uint32_t tx_loaded = 99U;
+            if (sidx == NULL ||
+                kira_dxvk_cache_builder_init(&tb, two_buf, sizeof(two_buf), 0U, 0U) != KIRA_DXVK_OK ||
+                kira_dxvk_cache_builder_add_entry(&tb, KIRA_DXVK_STAGE_VS, 0U, p1, sizeof(p1), NULL) != KIRA_DXVK_OK ||
+                kira_dxvk_cache_builder_add_entry(&tb, KIRA_DXVK_STAGE_FS, 0U, p2, sizeof(p2), NULL) != KIRA_DXVK_OK ||
+                kira_dxvk_state_table_load_cache(&small_tbl, tb.buf, tb.len, true, &tx_loaded) != KIRA_DXVK_ERR_TABLE_FULL ||
+                tx_loaded != 0U || small_tbl.active_count != 0U ||
+                sidx->batch_epoch != epoch_before ||
+                sidx->free_top != 1U) {
+                rc = -31;
+            }
+            kira_dxvk_state_table_destroy(&small_tbl);
         }
     }
 
@@ -3946,6 +4043,7 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
     if (ring->next_seq_id == 0ULL || ring->next_seq_id == UINT64_MAX ||
+        ring->commit_count == UINT64_MAX ||
         ring->retired_seq_id >= ring->next_seq_id ||
         ring->write_off > ring->capacity_bytes ||
         ring->read_off > ring->capacity_bytes) {
@@ -4217,6 +4315,40 @@ static int kira_dxvk_l5_selftest(void) {
     if (kira_dxvk_dot_i8x32(w, s) != 64) {
         return -103;
     }
+    /* AVX2 vs scalar parity check across signed int8 extremes and mixed signs. */
+#if defined(KIRA_DXVK_RUNTIME_AVX2) || defined(KIRA_DXVK_STATIC_AVX2)
+    {
+        bool check_avx2 = true;
+#if defined(KIRA_DXVK_RUNTIME_AVX2)
+        check_avx2 = (__builtin_cpu_supports("avx2") != 0);
+#endif
+        if (check_avx2) {
+            int8_t pa[32];
+            int8_t pb[32];
+            for (size_t i = 0U; i < 32U; ++i) {
+                pa[i] = (int8_t)-128;
+                pb[i] = (int8_t)-128;
+            }
+            if (kira_dxvk_dot_i8x32_avx2_acc(pa, pb) != kira_dxvk_dot_i8x32_scalar_acc(pa, pb)) {
+                return -116;
+            }
+            for (size_t i = 0U; i < 32U; ++i) {
+                pa[i] = (i & 1U) ? (int8_t)-128 : (int8_t)127;
+                pb[i] = (i & 1U) ? (int8_t)127 : (int8_t)-128;
+            }
+            if (kira_dxvk_dot_i8x32_avx2_acc(pa, pb) != kira_dxvk_dot_i8x32_scalar_acc(pa, pb)) {
+                return -117;
+            }
+            for (size_t i = 0U; i < 32U; ++i) {
+                pa[i] = (int8_t)((int32_t)((i * 29U + 13U) & 0xFFU) - 128);
+                pb[i] = (int8_t)((int32_t)((i * 53U + 71U) & 0xFFU) - 128);
+            }
+            if (kira_dxvk_dot_i8x32_avx2_acc(pa, pb) != kira_dxvk_dot_i8x32_scalar_acc(pa, pb)) {
+                return -118;
+            }
+        }
+    }
+#endif
 
     kira_dxvk_cmd_ring_t ring_a;
     memset(&ring_a, 0, sizeof(ring_a));
@@ -4774,16 +4906,9 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_append(kira_dxvk_cmd_chain_t *chain,
 
     kira_dxvk_cmd_slab_t *slab = chain->tail;
     if (slab->used_bytes > slab->capacity_bytes ||
-        (slab->used_bytes & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL) {
+        (slab->used_bytes & (KIRA_DXVK_CMD_RECORD_ALIGN - 1ULL)) != 0ULL ||
+        slab->record_count == UINT64_MAX) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
-    }
-    if (stride64 > slab->capacity_bytes - slab->used_bytes) {
-        st = dxvk_cmd_chain_append_slab(chain, stride64);
-        if (st != KIRA_DXVK_OK) {
-            return st;
-        }
-        dxvk_cmd_slab_reclaim_unused_tail(slab);
-        slab = chain->tail;
     }
 
     kira_dxvk_cmd_record_t rec;
@@ -4801,9 +4926,19 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_append(kira_dxvk_cmd_chain_t *chain,
     rec.seq_id = chain->next_seq_id;
     rec.record_stride = (uint32_t)stride64;
 
+    /* Compute replay hash before allocating any new slab so errors leave chain untouched. */
     st = dxvk_cmd_record_compute_hash(chain->chain_hash, &rec, payload, rec.replay_hash);
     if (st != KIRA_DXVK_OK) {
         return st;
+    }
+
+    if (stride64 > slab->capacity_bytes - slab->used_bytes) {
+        st = dxvk_cmd_chain_append_slab(chain, stride64);
+        if (st != KIRA_DXVK_OK) {
+            return st;
+        }
+        dxvk_cmd_slab_reclaim_unused_tail(slab);
+        slab = chain->tail;
     }
 
     uint8_t *dst = (uint8_t *)slab->buf.ptr + slab->used_bytes;
@@ -4917,13 +5052,18 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_verify_replay(
                 return KIRA_DXVK_ERR_HASH_MISMATCH;
             }
 
+            if (expected_seq == UINT64_MAX || slab_recs == UINT64_MAX ||
+                verified == UINT64_MAX) {
+                return KIRA_DXVK_ERR_INVALID_VALUE;
+            }
             memcpy(running_hash, computed, sizeof(running_hash));
             off += expect_stride;
             expected_seq += 1ULL;
             slab_recs += 1ULL;
             verified += 1ULL;
         }
-        if (slab_recs != slab->record_count) {
+        if (slab_recs != slab->record_count ||
+            slab->used_bytes > UINT64_MAX - total_used_check) {
             return KIRA_DXVK_ERR_INVALID_VALUE;
         }
         total_used_check += slab->used_bytes;
@@ -5078,13 +5218,18 @@ static bool dxvk_cmd_ops_coalesceable(uint16_t prev_op,
  *   ensures:    validates every item's dims/masks and verifies pre_state_mask matches
  *               live surface state in a scratch copy before committing any record
  *               (fail-closed on mismatch or table full, leaving chain and tracker
- *               unchanged). On success, appends all records to chain (no 4 MiB cap),
- *               coalesces compatible adjacent BARRIER/DRAW/COPY items into grouped
- *               SHA-1 batch proof digest, updates 0-float INT8 pressure_i8 cost and
- *               triggers unused tail reclaim when pressure_i8 or batch cost >= 96.
- *   terminates: bounded by item_count * (KIRA_DXVK_SURF_TRACKER_CAP + payload SHA-1).
- *   effects:    mutates *chain, *tracker, and *out_report on success; may reclaim
- *               unused physical tail pages via MADV_DONTNEED.
+ *               unchanged). Phase 2 commits transactionally against a pre-batch
+ *               snapshot: on any mid-batch append or hash error, frees newly chained
+ *               slabs, zeroes partial writes in the saved tail slab, restores all
+ *               chain/tail counters and chain_hash, zeroes *out_report, and leaves
+ *               *tracker unchanged. On success, coalesces compatible adjacent
+ *               BARRIER/DRAW/COPY items into grouped SHA-1 batch proof digest,
+ *               updates 0-float INT8 pressure_i8 cost and triggers unused tail
+ *               reclaim when pressure_i8 or batch cost >= 96.
+ *   terminates: bounded by item_count * (KIRA_DXVK_SURF_TRACKER_CAP + payload SHA-1)
+ *               plus newly chained slab count on rollback.
+ *   effects:    mutates *chain, *tracker, and *out_report on full commit only;
+ *               may reclaim unused physical tail pages via MADV_DONTNEED.
  */
 static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
     kira_dxvk_cmd_chain_t *chain,
@@ -5137,7 +5282,19 @@ static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
         scratch.slots[slot_idx].last_post_state_mask = it->post_state_mask;
     }
 
-    /* Phase 2: commit records, coalesce adjacent BARRIER/DRAW/COPY, compute proof digest. */
+    /* Phase 2: snapshot chain state, commit records, coalesce, compute proof digest. */
+    kira_dxvk_cmd_slab_t *const saved_tail = chain->tail;
+    const uint64_t saved_tail_used = saved_tail->used_bytes;
+    const uint64_t saved_tail_recs = saved_tail->record_count;
+    const uint64_t saved_slab_count = chain->slab_count;
+    const uint64_t saved_total_cap = chain->total_capacity_bytes;
+    const uint64_t saved_total_used = chain->total_used_bytes;
+    const uint64_t saved_total_recs = chain->total_records;
+    const uint64_t saved_next_seq = chain->next_seq_id;
+    const int8_t saved_pressure = chain->pressure_i8;
+    uint8_t saved_chain_hash[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    memcpy(saved_chain_hash, chain->chain_hash, sizeof(saved_chain_hash));
+
     kira_dxvk_sha1_ctx_t batch_ctx;
     sha1_ctx_init(&batch_ctx);
     kira_dxvk_status_t st = sha1_ctx_update(&batch_ctx, chain->chain_hash,
@@ -5167,7 +5324,7 @@ static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
                                         it->width_px, it->height_px, it->flags,
                                         it->payload, it->payload_bytes, &rec);
         if (st != KIRA_DXVK_OK) {
-            return st;
+            goto rollback;
         }
 
         if (!has_prev || !dxvk_cmd_ops_coalesceable(prev_op, prev_surf, prev_post,
@@ -5202,11 +5359,11 @@ static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
 
         st = sha1_ctx_update(&batch_ctx, item_enc, sizeof(item_enc));
         if (st != KIRA_DXVK_OK) {
-            return st;
+            goto rollback;
         }
         st = sha1_ctx_update(&batch_ctx, rec.replay_hash, KIRA_DXVK_SHA1_DIGEST_SIZE);
         if (st != KIRA_DXVK_OK) {
-            return st;
+            goto rollback;
         }
     }
 
@@ -5241,6 +5398,39 @@ static kira_dxvk_status_t kira_dxvk_cmd_chain_flush_batch(
     out_report->reclaim_triggered = reclaimed;
     memcpy(out_report->batch_proof_digest, digest, sizeof(digest));
     return KIRA_DXVK_OK;
+
+rollback:
+    {
+        kira_dxvk_cmd_slab_t *extra = saved_tail->next;
+        saved_tail->next = NULL;
+        while (extra != NULL) {
+            kira_dxvk_cmd_slab_t *next = extra->next;
+            kira_huge_free(&extra->buf);
+            free(extra);
+            extra = next;
+        }
+    }
+    if (saved_tail->buf.ptr != NULL &&
+        saved_tail->used_bytes > saved_tail_used &&
+        saved_tail_used < saved_tail->capacity_bytes) {
+        uint64_t zero_end = (saved_tail->used_bytes <= saved_tail->capacity_bytes)
+                                ? saved_tail->used_bytes
+                                : saved_tail->capacity_bytes;
+        memset((uint8_t *)saved_tail->buf.ptr + saved_tail_used,
+               0, (size_t)(zero_end - saved_tail_used));
+    }
+    saved_tail->used_bytes = saved_tail_used;
+    saved_tail->record_count = saved_tail_recs;
+    chain->tail = saved_tail;
+    chain->slab_count = saved_slab_count;
+    chain->total_capacity_bytes = saved_total_cap;
+    chain->total_used_bytes = saved_total_used;
+    chain->total_records = saved_total_recs;
+    chain->next_seq_id = saved_next_seq;
+    chain->pressure_i8 = saved_pressure;
+    memcpy(chain->chain_hash, saved_chain_hash, sizeof(saved_chain_hash));
+    memset(out_report, 0, sizeof(*out_report));
+    return st;
 }
 
 /*
@@ -5402,6 +5592,40 @@ static int kira_dxvk_cmd_chain_selftest(void) {
     if (kira_dxvk_cmd_chain_flush_batch(&chain, &tracker, bad_batch, 1U, &report) != KIRA_DXVK_ERR_INVALID_VALUE ||
         chain.total_records != recs_before_bad || tracker.committed_records != 3ULL) {
         rc = -212;
+        goto cleanup;
+    }
+
+    /* Verify Phase 2 mid-batch rollback leaves chain and tracker intact. */
+    const uint64_t saved_seq = chain.next_seq_id;
+    const uint64_t saved_used = chain.total_used_bytes;
+    const uint64_t saved_slabs = chain.slab_count;
+    uint8_t saved_hash[KIRA_DXVK_SHA1_DIGEST_SIZE];
+    memcpy(saved_hash, chain.chain_hash, sizeof(saved_hash));
+    const kira_dxvk_batch_item_t partial_fail_batch[2] = {
+        { KIRA_DXVK_CMD_OP_BARRIER, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_RENDER_TARGET, KIRA_DXVK_SURF_STATE_COPY_SRC,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U },
+        { KIRA_DXVK_CMD_OP_COPY, 64U, 64U, 0U, 99U,
+          KIRA_DXVK_SURF_STATE_COPY_SRC, KIRA_DXVK_SURF_STATE_PRESENT,
+          KIRA_DXVK_SURF_FMT_RAW, NULL, 0U }
+    };
+    chain.next_seq_id = UINT64_MAX - 1ULL;
+    if (kira_dxvk_cmd_chain_flush_batch(&chain, &tracker, partial_fail_batch, 2U, &report) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        chain.total_records != recs_before_bad ||
+        chain.total_used_bytes != saved_used ||
+        chain.slab_count != saved_slabs ||
+        chain.next_seq_id != UINT64_MAX - 1ULL ||
+        !ct_equal_20(chain.chain_hash, saved_hash) ||
+        tracker.committed_records != 3ULL ||
+        report.committed_count != 0U) {
+        chain.next_seq_id = saved_seq;
+        rc = -213;
+        goto cleanup;
+    }
+    chain.next_seq_id = saved_seq;
+    if (kira_dxvk_cmd_chain_verify_replay(&chain, saved_hash, &verified) != KIRA_DXVK_OK ||
+        verified != recs_before_bad) {
+        rc = -214;
         goto cleanup;
     }
 

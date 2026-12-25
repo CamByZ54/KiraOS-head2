@@ -244,9 +244,19 @@ void kira_vkpipe_compute_hmac256(const uint8_t *key,
     kira_hmac_sha256(k, key_len, p, payload_len, out_hmac);
 }
 
-/* Process-ephemeral CSPRNG root key state (0=uninit, 1=init, 2=ready, 3=failed) */
+/*
+ * Process-ephemeral CSPRNG root key state (36 B .bss on LP64: 4 B atomic_int
+ * state machine + 32 B immutable-after-publish root key).
+ * State transitions: 0 (uninit) -> 1 (initializing) -> 2 (ready) | 3 (failed).
+ * Synchronized via release-acquire ordering; states 2 and 3 are terminal for
+ * the process lifetime so concurrent readers never observe torn or freed data.
+ */
 static atomic_int g_vkpipe_root_state = 0;
 static uint8_t    g_vkpipe_ephemeral_root[KIRA_SHA256_DIGEST_SIZE];
+_Static_assert(sizeof(g_vkpipe_ephemeral_root) == 32u,
+               "ephemeral root key must be exactly 32 bytes");
+_Static_assert(sizeof(g_vkpipe_root_state) == sizeof(int),
+               "root init state must remain a single atomic int");
 
 /*
  * Contract: kira_vkpipe_wipe
@@ -335,6 +345,9 @@ static bool kira_vkpipe_get_ephemeral_root(
             kira_vkpipe_wipe(out_root, KIRA_SHA256_DIGEST_SIZE);
             return false;
         }
+        if (st != 0) {
+            continue;
+        }
         int expected = 0;
         if (atomic_compare_exchange_strong_explicit(
                 &g_vkpipe_root_state, &expected, 1,
@@ -342,9 +355,9 @@ static bool kira_vkpipe_get_ephemeral_root(
             uint8_t seed[KIRA_SHA256_DIGEST_SIZE];
             if (kira_vkpipe_csprng_fill(seed, sizeof(seed))) {
                 memcpy(g_vkpipe_ephemeral_root, seed, sizeof(seed));
-                kira_vkpipe_wipe(seed, sizeof(seed));
                 atomic_store_explicit(&g_vkpipe_root_state, 2, memory_order_release);
-                memcpy(out_root, g_vkpipe_ephemeral_root, KIRA_SHA256_DIGEST_SIZE);
+                memcpy(out_root, seed, KIRA_SHA256_DIGEST_SIZE);
+                kira_vkpipe_wipe(seed, sizeof(seed));
                 return true;
             }
             kira_vkpipe_wipe(seed, sizeof(seed));
@@ -1111,6 +1124,10 @@ static void kira_vkpipe_arena_release_bytes(
 
     /* Coalesce with free successor first. */
     if (next_blk != NULL && next_blk->magic == KIRA_VKPIPE_BLK_MAGIC_FREE) {
+        if (next_blk->block_sz > (uint64_t)(s->capacity - off) - blk->block_sz) {
+            s->corrupt = 1u;
+            return;
+        }
         kira_vkpipe_freelist_remove(s, next_blk);
         blk->block_sz += next_blk->block_sz;
         size_t after_off = off + (size_t)blk->block_sz;
@@ -1127,10 +1144,14 @@ static void kira_vkpipe_arena_release_bytes(
 
     /* Coalesce with free predecessor. */
     if (prev_blk != NULL && prev_blk->magic == KIRA_VKPIPE_BLK_MAGIC_FREE) {
+        size_t p_off = (size_t)((uintptr_t)prev_blk - (uintptr_t)s->arena.ptr);
+        if (blk->block_sz > (uint64_t)(s->capacity - p_off) - prev_blk->block_sz) {
+            s->corrupt = 1u;
+            return;
+        }
         kira_vkpipe_freelist_remove(s, prev_blk);
         prev_blk->block_sz += blk->block_sz;
         blk = prev_blk;
-        size_t p_off = (size_t)((uintptr_t)blk - (uintptr_t)s->arena.ptr);
         size_t after_off = p_off + (size_t)blk->block_sz;
         if (after_off < s->capacity) {
             kira_vkpipe_blk_hdr_t *after_blk =
@@ -1510,6 +1531,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_init(
 
     size_t bcount = kira_vkpipe_choose_buckets(max_entries);
     if (bcount > SIZE_MAX / sizeof(kira_vkpipe_slab_entry_t *)) {
+        memset(store, 0, sizeof(*store));
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     size_t bbytes = bcount * sizeof(kira_vkpipe_slab_entry_t *);
@@ -1517,6 +1539,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_init(
     if (!kira_huge_alloc_tier(bbytes, btier, true, &store->bucket_arena) ||
         !kira_huge_truss_buf_valid(&store->bucket_arena, bbytes)) {
         kira_huge_free(&store->bucket_arena);
+        memset(store, 0, sizeof(*store));
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     store->buckets = (kira_vkpipe_slab_entry_t **)store->bucket_arena.ptr;
@@ -1622,15 +1645,21 @@ bool kira_vkpipe_slab_remove(
 
 /*
  * Contract: kira_vkpipe_slab_get_stats
- *   requires:   none (NULL store or NULL out_stats is safely ignored).
- *   ensures:    copies snapshot of slab store telemetry counters and limits to *out_stats.
+ *   requires:   none (NULL out_stats is safely ignored).
+ *   ensures:    copies snapshot of slab store telemetry counters and limits to
+ *               *out_stats, or zeroes *out_stats when store is NULL or
+ *               uninitialized (buckets == NULL).
  *   terminates: always (constant-time).
- *   effects:    writes *out_stats when both pointers are non-NULL.
+ *   effects:    writes *out_stats when non-NULL.
  */
 void kira_vkpipe_slab_get_stats(
     const kira_vkpipe_slab_store_t *store,
     kira_vkpipe_stats_t *out_stats) {
-    if (store == NULL || out_stats == NULL) {
+    if (out_stats == NULL) {
+        return;
+    }
+    if (store == NULL || store->buckets == NULL) {
+        memset(out_stats, 0, sizeof(*out_stats));
         return;
     }
     out_stats->hits        = store->hits;
@@ -1775,6 +1804,9 @@ kira_vkpipe_status_t kira_vkpipe_slab_get(
     if (out_stage_mask != NULL) {
         *out_stage_mask = entry->stage_mask;
     }
+    if (entry->blob_size > 0u && entry->blob == NULL) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
     if (entry->blob_size > 0u && (out_buf == NULL || out_cap < entry->blob_size)) {
         return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
     }
@@ -1859,9 +1891,14 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
     size_t pos = records_offset;
     const kira_vkpipe_slab_entry_t *cur = store->lru_tail;
     while (cur != NULL) {
+        if (cur->blob_size > 0u && cur->blob == NULL) {
+            kira_vkpipe_wipe(out_buf, pos);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
         if (cur->blob_size > UINT32_MAX ||
             !kira_vkpipe_range_valid(pos, KIRA_VKPIPE_V2_RECORD_HDR_SIZE, out_cap) ||
             !kira_vkpipe_range_valid(pos + KIRA_VKPIPE_V2_RECORD_HDR_SIZE, cur->blob_size, out_cap)) {
+            kira_vkpipe_wipe(out_buf, pos);
             return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
         }
         memcpy(out_buf + pos + 0u, cur->key_sha256, KIRA_SHA256_DIGEST_SIZE);
@@ -1893,6 +1930,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_serialize(
             pos - records_offset,
             hmac_sha256)) {
         kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+        kira_vkpipe_wipe(out_buf, pos);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
     memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
@@ -2111,10 +2149,14 @@ static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
         pos += (size_t)blob_size;
     }
 
-    size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
     if (staging.buckets == NULL ||
         staging.bucket_count == 0u ||
-        !kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_slab_entry_t *)) {
+        kira_vkpipe_slab_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
+    if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -2332,6 +2374,7 @@ kira_vkpipe_status_t kira_vkpipe_init(
 
     size_t bcount = kira_vkpipe_choose_buckets(max_entries);
     if (bcount > SIZE_MAX / sizeof(kira_vkpipe_entry_t *)) {
+        memset(cache, 0, sizeof(*cache));
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
     size_t bbytes = bcount * sizeof(kira_vkpipe_entry_t *);
@@ -2339,6 +2382,7 @@ kira_vkpipe_status_t kira_vkpipe_init(
     if (!kira_huge_alloc_tier(bbytes, btier, true, &cache->bucket_arena) ||
         !kira_huge_truss_buf_valid(&cache->bucket_arena, bbytes)) {
         kira_huge_free(&cache->bucket_arena);
+        memset(cache, 0, sizeof(*cache));
         return KIRA_VKPIPE_ERR_NO_MEM;
     }
 
@@ -2528,6 +2572,10 @@ kira_vkpipe_status_t kira_vkpipe_get(
         *out_stage_mask = entry->stage_mask;
     }
 
+    if (entry->blob_size > 0u && entry->blob == NULL) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
     if (entry->blob_size > 0u && (out_buf == NULL || out_cap < entry->blob_size)) {
         return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
     }
@@ -2596,16 +2644,21 @@ bool kira_vkpipe_remove(kira_vkpipe_cache_t *cache, uint64_t key) {
 
 /*
  * Contract: kira_vkpipe_get_stats
- *   requires:   none (NULL cache or NULL out_stats is safely ignored).
+ *   requires:   none (NULL out_stats is safely ignored).
  *   ensures:    copies snapshot of cache telemetry counters and capacity limits
- *               into *out_stats.
+ *               into *out_stats, or zeroes *out_stats when cache is NULL or
+ *               uninitialized (buckets == NULL).
  *   terminates: always (constant-time).
- *   effects:    writes *out_stats when both pointers are non-NULL.
+ *   effects:    writes *out_stats when non-NULL.
  */
 void kira_vkpipe_get_stats(
     const kira_vkpipe_cache_t *cache,
     kira_vkpipe_stats_t *out_stats) {
-    if (cache == NULL || out_stats == NULL) {
+    if (out_stats == NULL) {
+        return;
+    }
+    if (cache == NULL || cache->buckets == NULL) {
+        memset(out_stats, 0, sizeof(*out_stats));
         return;
     }
     out_stats->hits        = cache->hits;
@@ -2695,9 +2748,14 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
 
     const kira_vkpipe_entry_t *cur = cache->lru_tail;
     while (cur != NULL) {
+        if (cur->blob_size > 0u && cur->blob == NULL) {
+            kira_vkpipe_wipe(out_buf, pos);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
         if (cur->blob_size > UINT32_MAX ||
             !kira_vkpipe_range_valid(pos, KIRA_VKPIPE_RECORD_HDR_SIZE, out_cap) ||
             !kira_vkpipe_range_valid(pos + KIRA_VKPIPE_RECORD_HDR_SIZE, cur->blob_size, out_cap)) {
+            kira_vkpipe_wipe(out_buf, pos);
             return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
         }
         kira_vkpipe_write_le64(out_buf + pos + 0u, cur->key);
@@ -2729,6 +2787,7 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
             pos - records_offset,
             hmac_sha256)) {
         kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+        kira_vkpipe_wipe(out_buf, pos);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
     memcpy(phdr + 16u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
@@ -2746,10 +2805,16 @@ kira_vkpipe_status_t kira_vkpipe_serialize(
  *   ensures:    verifies header, GPU match (if requested), full 256-bit
  *               domain-separated keyed HMAC-SHA256 (constant-time),
  *               overflow-safe entry_count and record bounds, valid stage_mask,
- *               non-zero blob_size, per-blob digest, and duplicate keys before
- *               loading into cache.
+ *               non-zero blob_size, per-blob digest, and duplicate keys;
+ *               populates an isolated staging cache on 2 MiB HugePage slabs
+ *               (no 4 MiB cap), validates kira_huge_truss_buf_valid and
+ *               entry-count/byte invariants, and swaps atomically on success.
+ *               On any error, destroys staging and leaves *cache bitwise
+ *               unchanged with *out_loaded == 0.
  *   terminates: always, in O(in_len) steps.
- *   effects:    populates cache and writes *out_loaded (if non-NULL).
+ *   effects:    on KIRA_VKPIPE_OK replaces *cache with staging, destroys prior
+ *               cache allocations, and writes *out_loaded (if non-NULL); on
+ *               error leaves *cache untouched.
  */
 kira_vkpipe_status_t kira_vkpipe_deserialize(
     kira_vkpipe_cache_t *cache,
@@ -2902,6 +2967,19 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
 
+    /* Phase 1: Stage entries in an isolated 2 MiB HugePage-backed cache. */
+    kira_vkpipe_cache_t staging;
+    st = kira_vkpipe_init(
+        &staging,
+        cache->header.vendor_id,
+        cache->header.device_id,
+        cache->header.pipeline_cache_uuid,
+        cache->max_entries,
+        cache->max_bytes);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
     pos = records_offset;
     size_t loaded = 0u;
     for (uint32_t i = 0u; i < entry_count; ++i) {
@@ -2912,14 +2990,35 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
 
         const uint8_t *blob_ptr = (blob_size > 0u) ? (in_buf + pos) : NULL;
         kira_vkpipe_status_t put_st = kira_vkpipe_put(
-            cache, key, stage_mask, blob_ptr, (size_t)blob_size);
+            &staging, key, stage_mask, blob_ptr, (size_t)blob_size);
         if (put_st == KIRA_VKPIPE_OK) {
             loaded++;
         } else if (put_st != KIRA_VKPIPE_ERR_TOO_LARGE) {
+            kira_vkpipe_destroy(&staging);
             return put_st;
         }
         pos += (size_t)blob_size;
     }
+
+    if (staging.buckets == NULL ||
+        staging.bucket_count == 0u ||
+        staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_entry_t *)) {
+        kira_vkpipe_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_entry_t *);
+    if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        staging.entry_count > staging.max_entries ||
+        staging.entry_count > loaded ||
+        staging.used_bytes > staging.max_bytes) {
+        kira_vkpipe_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Phase 2: Atomic commit swap; prior cache is freed only after swap. */
+    kira_vkpipe_cache_t old_cache = *cache;
+    *cache = staging;
+    kira_vkpipe_destroy(&old_cache);
 
     if (out_loaded != NULL) {
         *out_loaded = loaded;

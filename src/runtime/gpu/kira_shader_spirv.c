@@ -694,16 +694,16 @@ static kira_spv_status_t kira_spv_decode_literal_string(const kira_spv_reader_t 
 }
 
 /*
- * Contract: kira_spv_validate_header_words
- *   requires:   r != NULL && out != NULL; at least KIRA_SPV_HEADER_WORDS readable.
+ * Contract: kira_spv_validate_header_raw
+ *   requires:   r != NULL && out_hdr != NULL; at least KIRA_SPV_HEADER_WORDS readable.
  *   ensures:    validates SPIR-V magic/endianness, version, bound > 0, schema == 0.
- *   terminates: always (constant-time).
- *   effects:    populates *out header fields and returns KIRA_SPV_OK on valid header.
+ *   terminates: always (constant-time O(1)).
+ *   effects:    populates *out_hdr fields and returns KIRA_SPV_OK on valid header.
  */
-static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t *r,
-                                                        bool byte_swapped,
-                                                        kira_spv_module_t *out) {
-    if (!r || !out) {
+static kira_spv_status_t kira_spv_validate_header_raw(const kira_spv_reader_t *r,
+                                                      bool byte_swapped,
+                                                      kira_spv_header_t *out_hdr) {
+    if (!r || !out_hdr) {
         return KIRA_SPV_ERR_INVALID_ARG;
     }
     uint32_t magic = kira_spv_fetch_word(r, 0u);
@@ -733,17 +733,33 @@ static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t 
         return KIRA_SPV_ERR_BAD_SCHEMA;
     }
 
-    out->header.magic             = magic;
-    out->header.version_raw       = version;
-    out->header.version_major     = major;
-    out->header.version_minor     = minor;
-    out->header.generator_id      = generator;
-    out->header.generator_tool    = (uint16_t)((generator >> 16) & 0xFFFFu);
-    out->header.generator_version = (uint16_t)(generator & 0xFFFFu);
-    out->header.bound             = bound;
-    out->header.schema            = schema;
-    out->header.byte_swapped      = byte_swapped;
+    out_hdr->magic             = magic;
+    out_hdr->version_raw       = version;
+    out_hdr->version_major     = major;
+    out_hdr->version_minor     = minor;
+    out_hdr->generator_id      = generator;
+    out_hdr->generator_tool    = (uint16_t)((generator >> 16) & 0xFFFFu);
+    out_hdr->generator_version = (uint16_t)(generator & 0xFFFFu);
+    out_hdr->bound             = bound;
+    out_hdr->schema            = schema;
+    out_hdr->byte_swapped      = byte_swapped;
     return KIRA_SPV_OK;
+}
+
+/*
+ * Contract: kira_spv_validate_header_words
+ *   requires:   r != NULL && out != NULL; at least KIRA_SPV_HEADER_WORDS readable.
+ *   ensures:    validates SPIR-V magic/endianness, version, bound > 0, schema == 0.
+ *   terminates: always (constant-time).
+ *   effects:    populates *out header fields and returns KIRA_SPV_OK on valid header.
+ */
+static kira_spv_status_t kira_spv_validate_header_words(const kira_spv_reader_t *r,
+                                                        bool byte_swapped,
+                                                        kira_spv_module_t *out) {
+    if (!r || !out) {
+        return KIRA_SPV_ERR_INVALID_ARG;
+    }
+    return kira_spv_validate_header_raw(r, byte_swapped, &out->header);
 }
 
 /*
@@ -2931,16 +2947,19 @@ static int8_t kira_spv_module_anomaly_i8(const kira_spv_module_t *mod) {
 /* ========================= Heap-Backed Pre-Upload 0-Float INT8 Validator ========================= */
 
 typedef struct {
-    uint32_t *keys;
-    uint8_t  *used;
-    size_t    cap;
-    size_t    count;
+    kira_huge_buf_t keys_buf;
+    kira_huge_buf_t used_buf;
+    uint32_t       *keys;
+    uint8_t        *used;
+    size_t          cap;
+    size_t          count;
 } kira_spv_dyn_id_set_t;
 
 typedef struct {
-    uint32_t *ids;
-    size_t    cap;
-    size_t    count;
+    kira_huge_buf_t ids_buf;
+    uint32_t       *ids;
+    size_t          cap;
+    size_t          count;
 } kira_spv_dyn_id_vec_t;
 
 typedef struct {
@@ -2979,16 +2998,16 @@ static inline uint32_t kira_spv_id_hash_u32(uint32_t id) {
 /*
  * Contract: kira_spv_dyn_set_free
  *   requires:   none (NULL-safe).
- *   ensures:    releases heap arrays and zeroes *s.
+ *   ensures:    releases hugepage/heap arena backing arrays and zeroes *s.
  *   terminates: O(1).
- *   effects:    frees s->keys/s->used and zeroes *s.
+ *   effects:    calls kira_huge_free on s->keys_buf/s->used_buf and zeroes *s.
  */
 static void kira_spv_dyn_set_free(kira_spv_dyn_id_set_t *s) {
     if (s == NULL) {
         return;
     }
-    free(s->keys);
-    free(s->used);
+    kira_huge_free(&s->keys_buf);
+    kira_huge_free(&s->used_buf);
     memset(s, 0, sizeof(*s));
 }
 
@@ -3009,11 +3028,12 @@ static void kira_spv_dyn_set_clear(kira_spv_dyn_id_set_t *s) {
 /*
  * Contract: kira_spv_dyn_set_grow
  *   requires:   s != NULL.
- *   ensures:    doubles s->cap (starting at 64) with checked size_t math and
- *               rehashes all occupied IDs; returns false on overflow or OOM
- *               leaving *s unmodified.
+ *   ensures:    doubles s->cap (starting at 64) with checked size_t math, allocates
+ *               zero-initialized backing via kira_huge_alloc (auto-promoting >= 2 MiB
+ *               to 2 MiB MADV_HUGEPAGE mmap with no 4 MiB cap), and rehashes all
+ *               occupied IDs; returns false on overflow or OOM leaving *s unmodified.
  *   terminates: O(s->cap).
- *   effects:    allocates new heap arrays and frees old arrays on success.
+ *   effects:    allocates new arena buffers and releases old buffers on success.
  */
 static bool kira_spv_dyn_set_grow(kira_spv_dyn_id_set_t *s) {
     size_t new_cap = (s->cap == 0u) ? 64u : s->cap;
@@ -3026,27 +3046,34 @@ static bool kira_spv_dyn_set_grow(kira_spv_dyn_id_set_t *s) {
     if (new_cap > (SIZE_MAX / sizeof(uint32_t))) {
         return false;
     }
-    uint32_t *new_keys = (uint32_t *)calloc(new_cap, sizeof(uint32_t));
-    uint8_t  *new_used = (uint8_t *)calloc(new_cap, sizeof(uint8_t));
-    if (new_keys == NULL || new_used == NULL) {
-        free(new_keys);
-        free(new_used);
+    kira_huge_buf_t new_keys_buf = { 0 };
+    kira_huge_buf_t new_used_buf = { 0 };
+    if (!kira_huge_alloc(new_cap * sizeof(uint32_t), true, &new_keys_buf) ||
+        !kira_huge_alloc(new_cap * sizeof(uint8_t), true, &new_used_buf)) {
+        kira_huge_free(&new_keys_buf);
+        kira_huge_free(&new_used_buf);
         return false;
     }
+    uint32_t *new_keys = (uint32_t *)new_keys_buf.ptr;
+    uint8_t  *new_used = (uint8_t *)new_used_buf.ptr;
     size_t mask = new_cap - 1u;
-    for (size_t i = 0u; i < s->cap; ++i) {
-        if (!s->used[i]) {
-            continue;
+    if (s->used != NULL && s->keys != NULL) {
+        for (size_t i = 0u; i < s->cap; ++i) {
+            if (!s->used[i]) {
+                continue;
+            }
+            size_t idx = (size_t)kira_spv_id_hash_u32(s->keys[i]) & mask;
+            while (new_used[idx]) {
+                idx = (idx + 1u) & mask;
+            }
+            new_keys[idx] = s->keys[i];
+            new_used[idx] = 1u;
         }
-        size_t idx = (size_t)kira_spv_id_hash_u32(s->keys[i]) & mask;
-        while (new_used[idx]) {
-            idx = (idx + 1u) & mask;
-        }
-        new_keys[idx] = s->keys[i];
-        new_used[idx] = 1u;
     }
-    free(s->keys);
-    free(s->used);
+    kira_huge_free(&s->keys_buf);
+    kira_huge_free(&s->used_buf);
+    s->keys_buf = new_keys_buf;
+    s->used_buf = new_used_buf;
     s->keys = new_keys;
     s->used = new_used;
     s->cap = new_cap;
@@ -3117,9 +3144,12 @@ static kira_spv_status_t kira_spv_dyn_set_insert(
  * Contract: kira_spv_dyn_vec_push
  *   requires:   v != NULL.
  *   ensures:    appends id to v->ids, doubling capacity on demand with checked
- *               size_t arithmetic; returns false on overflow or OOM.
+ *               size_t arithmetic via kira_huge_alloc (auto-promoting >= 2 MiB
+ *               to 2 MiB MADV_HUGEPAGE mmap with no 4 MiB cap); returns false
+ *               on overflow or OOM leaving *v unmodified.
  *   terminates: O(1) amortized.
- *   effects:    may reallocate v->ids and increments v->count.
+ *   effects:    may allocate new arena buffer, copy existing IDs, release old
+ *               buffer, and increment v->count.
  */
 static bool kira_spv_dyn_vec_push(kira_spv_dyn_id_vec_t *v, uint32_t id) {
     if (v->count == v->cap) {
@@ -3133,10 +3163,16 @@ static bool kira_spv_dyn_vec_push(kira_spv_dyn_id_vec_t *v, uint32_t id) {
         if (new_cap > (SIZE_MAX / sizeof(uint32_t))) {
             return false;
         }
-        uint32_t *next = (uint32_t *)realloc(v->ids, new_cap * sizeof(uint32_t));
-        if (next == NULL) {
+        kira_huge_buf_t new_buf = { 0 };
+        if (!kira_huge_alloc(new_cap * sizeof(uint32_t), false, &new_buf)) {
             return false;
         }
+        uint32_t *next = (uint32_t *)new_buf.ptr;
+        if (v->count > 0u && v->ids != NULL) {
+            memcpy(next, v->ids, v->count * sizeof(uint32_t));
+        }
+        kira_huge_free(&v->ids_buf);
+        v->ids_buf = new_buf;
         v->ids = next;
         v->cap = new_cap;
     }
@@ -3147,15 +3183,15 @@ static bool kira_spv_dyn_vec_push(kira_spv_dyn_id_vec_t *v, uint32_t id) {
 /*
  * Contract: kira_spv_dyn_vec_free
  *   requires:   none (NULL-safe).
- *   ensures:    frees v->ids and zeroes *v.
+ *   ensures:    releases hugepage/heap arena buffer and zeroes *v.
  *   terminates: O(1).
- *   effects:    frees heap memory and zeroes *v.
+ *   effects:    calls kira_huge_free on v->ids_buf and zeroes *v.
  */
 static void kira_spv_dyn_vec_free(kira_spv_dyn_id_vec_t *v) {
     if (v == NULL) {
         return;
     }
-    free(v->ids);
+    kira_huge_free(&v->ids_buf);
     memset(v, 0, sizeof(*v));
 }
 
@@ -3207,14 +3243,14 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
         return out_report->status;
     }
     kira_spv_reader_t r = { .words = words, .bytes = NULL, .swap = swap, .is_be = false };
-    kira_spv_module_t tmp_hdr;
+    kira_spv_header_t tmp_hdr;
     memset(&tmp_hdr, 0, sizeof(tmp_hdr));
-    kira_spv_status_t st = kira_spv_validate_header_words(&r, swap, &tmp_hdr);
+    kira_spv_status_t st = kira_spv_validate_header_raw(&r, swap, &tmp_hdr);
     if (st != KIRA_SPV_OK) {
         out_report->status = st;
         return st;
     }
-    const uint32_t bound = tmp_hdr.header.bound;
+    const uint32_t bound = tmp_hdr.bound;
 
     kira_spv_dyn_id_set_t func_ids = { 0 };
     kira_spv_dyn_id_set_t label_ids = { 0 };
@@ -3399,7 +3435,8 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 if (!kira_spv_id_valid(ret_ty, bound) ||
                     !kira_spv_id_valid(fn_id, bound) ||
                     !kira_spv_id_valid(fn_ty, bound) ||
-                    ret_ty == fn_id) {
+                    ret_ty == fn_id ||
+                    fn_id == fn_ty) {
                     st = KIRA_SPV_ERR_BAD_ID;
                     break;
                 }
@@ -3451,7 +3488,7 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 break;
             }
             case KIRA_SPV_OP_BRANCH_CONDITIONAL: {
-                if (!in_function || !in_block || wc < 4u || wc > 6u) {
+                if (!in_function || !in_block || (wc != 4u && wc != 6u)) {
                     st = KIRA_SPV_ERR_MALFORMED_INST;
                     break;
                 }
@@ -3466,6 +3503,26 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 }
                 if (!kira_spv_dyn_vec_push(&target_ids, t_id) ||
                     !kira_spv_dyn_vec_push(&target_ids, f_id)) {
+                    st = KIRA_SPV_ERR_OVERFLOW;
+                    break;
+                }
+                in_block = false;
+                kira_spv_sat_inc_u32(&branch_count);
+                break;
+            }
+            case KIRA_SPV_OP_SWITCH: {
+                if (!in_function || !in_block || wc < 3u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                uint32_t sel_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t def_id = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(sel_id, bound) ||
+                    !kira_spv_id_valid(def_id, bound)) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if (!kira_spv_dyn_vec_push(&target_ids, def_id)) {
                     st = KIRA_SPV_ERR_OVERFLOW;
                     break;
                 }

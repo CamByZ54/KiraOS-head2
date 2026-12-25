@@ -40,6 +40,21 @@
 #  endif
 #endif
 
+#if defined(__linux__)
+#  if defined(__has_include)
+#    if __has_include(<linux/openat2.h>)
+#      include <linux/openat2.h>
+#      define KIRA_PE_HAS_LINUX_OPENAT2_H 1
+#    endif
+#  endif
+#  ifndef RESOLVE_NO_MAGICLINKS
+#    define RESOLVE_NO_MAGICLINKS 0x02ULL
+#  endif
+#  ifndef RESOLVE_NO_SYMLINKS
+#    define RESOLVE_NO_SYMLINKS 0x04ULL
+#  endif
+#endif
+
 /* -------------------------------------------------------------------------- */
 /* Internal safe binary readers & ASCII helpers                               */
 /* -------------------------------------------------------------------------- */
@@ -1110,10 +1125,16 @@ static int validate_export_directory(const uint8_t *buf, size_t len, const kira_
         }
     }
 
+    if (num_names > 0U && num_funcs == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
     if (num_funcs > 0U) {
         uint64_t funcs_bytes = (uint64_t)num_funcs * 4ULL;
         size_t funcs_off = 0U;
         if (addr_funcs_rva == 0U || funcs_bytes > (uint64_t)len ||
+            funcs_bytes > (uint64_t)info->size_of_image ||
+            (uint64_t)addr_funcs_rva + funcs_bytes > (uint64_t)info->size_of_image ||
             !kira_pe_rva_to_offset(info, addr_funcs_rva, &funcs_off) ||
             !range_ok(len, funcs_off, (size_t)funcs_bytes)) {
             return KIRA_PE_ERR_OPT_HEADER;
@@ -1126,7 +1147,11 @@ static int validate_export_directory(const uint8_t *buf, size_t len, const kira_
         size_t names_off = 0U;
         size_t ords_off  = 0U;
         if (addr_names_rva == 0U || addr_ords_rva == 0U ||
-            names_bytes > (uint64_t)len || ords_bytes > (uint64_t)len) {
+            names_bytes > (uint64_t)len || ords_bytes > (uint64_t)len ||
+            names_bytes > (uint64_t)info->size_of_image ||
+            ords_bytes > (uint64_t)info->size_of_image ||
+            (uint64_t)addr_names_rva + names_bytes > (uint64_t)info->size_of_image ||
+            (uint64_t)addr_ords_rva + ords_bytes > (uint64_t)info->size_of_image) {
             return KIRA_PE_ERR_OPT_HEADER;
         }
         if (!kira_pe_rva_to_offset(info, addr_names_rva, &names_off) ||
@@ -1746,11 +1771,47 @@ static uint64_t kira_pe_hash_avx2(const uint8_t *data, size_t len) {
 #endif
 
 /*
+ * Contract: kira_pe_hash_scalar
+ *   requires:   data != NULL && len >= 32U.
+ *   ensures:    computes the exact same 4-lane 64-bit mixing digest and FNV-1a
+ *               tail over data[0..len) as kira_pe_hash_avx2, bit-identical
+ *               across CPU architectures and endianness.
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_hash_scalar(const uint8_t *data, size_t len) {
+    uint64_t acc0 = 0xCBF29CE484222325ULL;
+    uint64_t acc1 = 0xCBF29CE484222325ULL;
+    uint64_t acc2 = 0xCBF29CE484222325ULL;
+    uint64_t acc3 = 0xCBF29CE484222325ULL;
+    const uint64_t mix = 0x9E3779B97F4A7C15ULL;
+    size_t i = 0U;
+    for (; i + 32U <= len; i += 32U) {
+        acc0 = (acc0 ^ rd_u64_le(data, i + 0U)) + mix;
+        acc0 = (acc0 << 13) ^ (acc0 >> 7);
+        acc1 = (acc1 ^ rd_u64_le(data, i + 8U)) + mix;
+        acc1 = (acc1 << 13) ^ (acc1 >> 7);
+        acc2 = (acc2 ^ rd_u64_le(data, i + 16U)) + mix;
+        acc2 = (acc2 << 13) ^ (acc2 >> 7);
+        acc3 = (acc3 ^ rd_u64_le(data, i + 24U)) + mix;
+        acc3 = (acc3 << 13) ^ (acc3 >> 7);
+    }
+    uint64_t h = acc0 ^ (acc1 * 0x100000001B3ULL) ^
+                 (acc2 << 1) ^ (acc3 >> 1);
+    for (; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 0x100000001B3ULL;
+    }
+    return h;
+}
+
+/*
  * Contract: kira_pe_hash_bytes_fast
  *   requires:   data != NULL when len > 0.
  *   ensures:    computes a deterministic 64-bit integrity digest over
- *               data[0 .. len) using CPUID/XGETBV-gated AVX2 when available
- *               and scalar FNV-1a otherwise; 0 B .bss, 0-float.
+ *               data[0 .. len) that is bit-identical across AVX2 and non-AVX2
+ *               CPUs (4-lane mix + FNV-1a tail when len >= 32, pure FNV-1a
+ *               when len < 32); 0 B .bss, 0-float.
  *   terminates: bounded by len.
  *   effects:    none (pure).
  */
@@ -1758,11 +1819,14 @@ uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len) {
     if (data == NULL || len == 0U) {
         return 0ULL;
     }
+    if (len >= 32U) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (len >= 32U && kira_pe_cpu_has_avx2()) {
-        return kira_pe_hash_avx2(data, len);
-    }
+        if (kira_pe_cpu_has_avx2()) {
+            return kira_pe_hash_avx2(data, len);
+        }
 #endif
+        return kira_pe_hash_scalar(data, len);
+    }
     uint64_t h = 0xCBF29CE484222325ULL;
     for (size_t i = 0U; i < len; i++) {
         h ^= (uint64_t)data[i];
@@ -3637,12 +3701,58 @@ static bool pe_is_safe_path(const char *path) {
 }
 
 /*
+ * Contract: kira_pe_open_pinned_ro
+ *   requires:   path != NULL && path[0] != '\0'.
+ *   ensures:    opens path read-only without following symlinks or magic links
+ *               via SYS_openat2 (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)
+ *               on Linux when available; falls back to open(2) with
+ *               O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK only when openat2 returns
+ *               ENOSYS; fails closed (returns < 0) on all other errors.
+ *   terminates: bounded by EINTR retries.
+ *   effects:    opens a read-only file descriptor.
+ */
+static int kira_pe_open_pinned_ro(const char *path) {
+    int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+#if defined(__linux__) && defined(SYS_openat2)
+#  ifdef KIRA_PE_HAS_LINUX_OPENAT2_H
+    struct open_how how;
+#  else
+    struct {
+        uint64_t flags;
+        uint64_t mode;
+        uint64_t resolve;
+    } how;
+#  endif
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(unsigned int)flags;
+    how.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+    long res;
+    do {
+        res = syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    } while (res < 0L && errno == EINTR);
+    if (res >= 0L) {
+        return (int)res;
+    }
+    if (errno != ENOSYS) {
+        return -1;
+    }
+#endif
+    int fd;
+    do {
+        fd = open(path, flags);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+/*
  * Contract: kira_pe_parse_file
  *   requires:   path != NULL && path[0] != '\0' && out != NULL.
- *   ensures:    opens regular file without following symlinks, maps it
- *               read-only via mmap(2) with no artificial file-size cap, issues
- *               2 MiB MADV_HUGEPAGE advisory via kira_huge_advise_region, and
- *               delegates to kira_pe_parse before munmap(2).
+ *   ensures:    opens regular file without following symlinks or magic links
+ *               (openat2 with RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS), maps
+ *               it read-only via mmap(2) with no artificial file-size cap,
+ *               issues 2 MiB MADV_HUGEPAGE advisory via
+ *               kira_huge_advise_region, and delegates to kira_pe_parse before
+ *               munmap(2).
  *   terminates: bounded by file size <= SIZE_MAX.
  *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
  */
@@ -3655,10 +3765,7 @@ int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
         return KIRA_PE_ERR_ARGS;
     }
 
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    } while (fd < 0 && errno == EINTR);
+    int fd = kira_pe_open_pinned_ro(path);
     if (fd < 0) {
         return KIRA_PE_ERR_IO;
     }
@@ -4486,10 +4593,7 @@ static int kira_pe_stream_map_file(const char *path,
         return KIRA_PE_ERR_ARGS;
     }
 
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    } while (fd < 0 && errno == EINTR);
+    int fd = kira_pe_open_pinned_ro(path);
     if (fd < 0) {
         return KIRA_PE_ERR_IO;
     }
@@ -4555,9 +4659,15 @@ static int kira_pe_stream_map_file(const char *path,
     const uint8_t *src = (const uint8_t *)mapped;
     uint8_t *dst = (uint8_t *)out_arena->ptr;
 
-    if (out_info->size_of_headers > 0U &&
-        range_ok(file_len, 0U, (size_t)out_info->size_of_headers) &&
-        range_ok(arena_cap, 0U, (size_t)out_info->size_of_headers)) {
+    if (out_info->size_of_headers > 0U) {
+        if (!range_ok(file_len, 0U, (size_t)out_info->size_of_headers) ||
+            !range_ok(arena_cap, 0U, (size_t)out_info->size_of_headers)) {
+            (void)munmap(mapped, file_len);
+            kira_huge_free(out_arena);
+            memset(out_info, 0, sizeof(*out_info));
+            memset(out_plan, 0, sizeof(*out_plan));
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
         memcpy(dst, src, (size_t)out_info->size_of_headers);
     }
 

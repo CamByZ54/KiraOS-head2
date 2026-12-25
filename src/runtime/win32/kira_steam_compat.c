@@ -1189,9 +1189,9 @@ static int kira_steam_append_escaped(char *dst, size_t dst_sz, size_t *pos, cons
 /*
  * Contract: kira_steam_compat_validate_appid_str
  *   requires:   appid_str != NULL (or returns KIRA_STEAM_ERR_ARGS).
- *   ensures:    accepts only non-empty ASCII decimal integers in [1, UINT32_MAX]
- *               within bounded length (< 64 bytes); writes *out_appid iff valid
- *               and out_appid != NULL.
+ *   ensures:    accepts only canonical non-empty ASCII decimal integers in
+ *               [1, UINT32_MAX] with no leading zeros within bounded length
+ *               (< 64 bytes); writes *out_appid iff valid and out_appid != NULL.
  *   terminates: bounded by 64 bytes.
  *   effects:    writes *out_appid on success only.
  */
@@ -1201,7 +1201,7 @@ int kira_steam_compat_validate_appid_str(const char *appid_str,
         return KIRA_STEAM_ERR_ARGS;
     }
     size_t len = strnlen(appid_str, 64U);
-    if (len == 0U || len >= 64U) {
+    if (len == 0U || len >= 64U || appid_str[0] == '0') {
         return KIRA_STEAM_ERR_FORMAT;
     }
     uint32_t parsed = 0U;
@@ -2397,6 +2397,8 @@ int kira_steam_compat_selftest(void) {
             "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"StateFlags\" \"04\" }",
             "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"SizeOnDisk\" \"18446744073709551616\" }",
             "\"AppState\" { \"appid\" \"620\" \"name\" \"P\" \"installdir\" \"P\" \"SizeOnDisk\" \"0123\" }",
+            "\"AppState\" { \"appid\" \"0620\" \"name\" \"P\" \"installdir\" \"P\" }",
+            "\"AppState\" { \"appid\" \"0\" \"name\" \"P\" \"installdir\" \"P\" }",
         };
         for (size_t i = 0U; i < sizeof(bad_acfs) / sizeof(bad_acfs[0]); i++) {
             if (kira_steam_parse_acf_n(bad_acfs[i], strlen(bad_acfs[i]), &g) != KIRA_STEAM_ERR_FORMAT ||
@@ -3098,7 +3100,9 @@ static bool kira_steam_env_huge_promote_or_grow(kira_huge_buf_t *huge_buf,
         ? KIRA_HUGE_TIER_2M
         : KIRA_HUGE_TIER_64K;
     kira_huge_buf_t next_buf = { NULL, 0U, false };
-    if (!kira_huge_alloc_tier(bytes, tier, true, &next_buf) || next_buf.ptr == NULL) {
+    if (!kira_huge_alloc_tier(bytes, tier, true, &next_buf) ||
+        !kira_huge_truss_buf_valid(&next_buf, bytes)) {
+        kira_huge_free(&next_buf);
         return false;
     }
 
@@ -3711,12 +3715,15 @@ static int kira_env_block_reserve(kira_env_block_t *blk, size_t extra_bytes) {
 /*
  * Contract: kira_env_block_append_kv
  *   requires:   blk != NULL, key != NULL; val != NULL if val_len > 0.
- *   ensures:    fail-closed validates double-NUL framing, key/value control/DEL
- *               and embedded NUL freedom, leading-'=' drive-CWD policy,
- *               loader/shell denylist, ASCII-CI duplicate key absence, and
- *               checked size_t growth; appends "key=val\0" preserving trailing
- *               double-NUL, updates INT8 policy_risk_i8, and advances
- *               hash-chained proof (chain_seq, chain_hash).
+ *   ensures:    fail-closed validates double-NUL framing, initialized non-poisoned
+ *               block state (chain_hash != 0, 0 <= policy_risk_i8 < 127),
+ *               non-wrapping chain_seq/entry_count, key/value control/DEL and
+ *               embedded NUL freedom, leading-'=' drive-CWD policy,
+ *               loader/shell denylist, well-formed existing entries without
+ *               ASCII-CI duplicate keys, and checked size_t growth; appends
+ *               "key=val\0" preserving trailing double-NUL, updates INT8
+ *               policy_risk_i8, and advances hash-chained proof (chain_seq,
+ *               chain_hash).
  *   terminates: bounded O(blk->len + key_len + val_len).
  *   effects:    may grow blk storage; mutates *blk on success only.
  */
@@ -3728,8 +3735,12 @@ static int kira_env_block_append_kv(kira_env_block_t *blk,
     if (blk == NULL || blk->data == NULL || key == NULL || (val == NULL && val_len > 0U)) {
         return -(int)KIRA_STEAM_ENV_ERR_NULL;
     }
-    if (!kira_env_block_has_double_nul(blk)) {
+    if (!kira_env_block_has_double_nul(blk) || blk->chain_hash == 0ULL ||
+        blk->policy_risk_i8 < 0 || blk->policy_risk_i8 >= 127) {
         return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
+    }
+    if (blk->chain_seq == UINT64_MAX) {
+        return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
     }
     if (key_len == 0U || blk->entry_count == UINT32_MAX) {
         return -(int)KIRA_STEAM_ENV_ERR_FORMAT;
@@ -3796,6 +3807,9 @@ static int kira_env_block_append_kv(kira_env_block_t *blk,
         size_t eq_idx = eq_start;
         while (eq_idx < entry_len && entry[eq_idx] != '=') {
             eq_idx++;
+        }
+        if (eq_idx == 0U || eq_idx >= entry_len || (entry[0] == '=' && eq_idx < 2U)) {
+            return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
         }
         if (eq_idx == key_len && kira_steam_env_key_eq_ci(entry, key, key_len)) {
             return -(int)KIRA_STEAM_ENV_ERR_DUP_KEY;
@@ -3878,6 +3892,11 @@ static int kira_env_block_verify(const kira_env_block_t *blk,
 
     size_t total_len = 0U;
     if (!kira_env_checked_add(blk->len, (blk->len == 0U) ? 2U : 1U, &total_len)) {
+        if (out_audit != NULL) {
+            memset(out_audit, 0, sizeof(*out_audit));
+            out_audit->status = KIRA_STEAM_ENV_ERR_ALLOC;
+            out_audit->env_risk_i8 = (int8_t)127;
+        }
         return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
     }
 
@@ -3984,11 +4003,15 @@ static void kira_env_spans_heapsort(kira_env_span_t *spans,
  * Contract: kira_env_block_build_sorted
  *   requires:   src != NULL && dst != NULL && src != dst.
  *   ensures:    constructs a canonically ASCII-CI sorted, double-NUL terminated
- *               copy of src into dst using checked size_t math, preserving
- *               2 MiB slab backing when enabled, setting
- *               KIRA_ENV_BLOCK_FLAG_SORTED, and hash-chaining dst->chain_hash
- *               directly from src->chain_hash. Fails closed on invalid src or
- *               allocation error without leaking.
+ *               copy of src into dst using checked size_t math, rejecting
+ *               poisoned/uninitialized src state (chain_hash == 0 or
+ *               policy_risk_i8 out of [0, 126]), chain_seq wrap, control/DEL
+ *               bytes, malformed keys/drive-CWD entries, and out-of-bounds
+ *               copies; preserves 2 MiB slab backing when enabled, verifies
+ *               kira_huge_truss_buf_valid on span allocation, sets
+ *               KIRA_ENV_BLOCK_FLAG_SORTED, and hash-chains dst->chain_hash
+ *               directly from src->chain_hash. Fails closed on any error
+ *               without leaking.
  *   terminates: bounded O(src->len + src->entry_count * log2(src->entry_count)).
  *   effects:    allocates dst backing buffer and temporary index via
  *               kira_huge_alloc_tier; mutates *dst.
@@ -3998,8 +4021,12 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
     if (src == NULL || dst == NULL || src == dst || src->data == NULL) {
         return -(int)KIRA_STEAM_ENV_ERR_NULL;
     }
-    if (!kira_env_block_has_double_nul(src)) {
+    if (!kira_env_block_has_double_nul(src) || src->chain_hash == 0ULL ||
+        src->policy_risk_i8 < 0 || src->policy_risk_i8 >= 127) {
         return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
+    }
+    if (src->chain_seq == UINT64_MAX) {
+        return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
     }
 
     size_t req_cap = 0U;
@@ -4025,7 +4052,8 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
         kira_huge_tier_t tier = (span_bytes >= KIRA_HUGEPAGE_SIZE)
             ? KIRA_HUGE_TIER_2M
             : KIRA_HUGE_TIER_64K;
-        if (!kira_huge_alloc_tier(span_bytes, tier, false, &span_buf) || span_buf.ptr == NULL) {
+        if (!kira_huge_alloc_tier(span_bytes, tier, false, &span_buf) ||
+            !kira_huge_truss_buf_valid(&span_buf, span_bytes)) {
             kira_huge_free(&span_buf);
             kira_env_block_free(dst);
             return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
@@ -4042,6 +4070,12 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
             }
             size_t end = pos;
             while (end < src->len && src->data[end] != '\0') {
+                unsigned char c = (unsigned char)src->data[end];
+                if (c < 0x20U || c == 0x7FU) {
+                    kira_huge_free(&span_buf);
+                    kira_env_block_free(dst);
+                    return -(int)KIRA_STEAM_ENV_ERR_CTRL;
+                }
                 end++;
             }
             size_t entry_len = end - pos;
@@ -4050,7 +4084,8 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
             while (eq_idx < entry_len && src->data[pos + eq_idx] != '=') {
                 eq_idx++;
             }
-            if (eq_idx == 0U || eq_idx >= entry_len || end >= src->len) {
+            if (eq_idx == 0U || eq_idx >= entry_len || end >= src->len ||
+                (src->data[pos] == '=' && eq_idx < 2U)) {
                 kira_huge_free(&span_buf);
                 kira_env_block_free(dst);
                 return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
@@ -4071,6 +4106,12 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
 
         size_t out_pos = 0U;
         for (size_t i = 0U; i < idx; i++) {
+            if (dst->cap < 2U || out_pos > dst->cap - 2U ||
+                spans[i].entry_len >= dst->cap - 2U - out_pos) {
+                kira_huge_free(&span_buf);
+                kira_env_block_free(dst);
+                return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
+            }
             memcpy(dst->data + out_pos, src->data + spans[i].off, spans[i].entry_len);
             out_pos += spans[i].entry_len;
             dst->data[out_pos++] = '\0';

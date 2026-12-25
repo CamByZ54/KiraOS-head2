@@ -1477,7 +1477,9 @@ static void sdb_eval_match_file_predicate(const sdb_match_file_state_t *mf,
     bool clause_ok = raw_ok;
     if (mf->has_logic_not) {
         eval->rule_mask |= SDB_RULE_MASK_LOGIC_NOT_SEEN;
-        eval->logic_not_count++;
+        if (eval->logic_not_count < UINT32_MAX) {
+            eval->logic_not_count++;
+        }
         clause_ok = !raw_ok;
         if (clause_ok != raw_ok) {
             eval->rule_mask |= SDB_RULE_MASK_LOGIC_NOT_FLIP;
@@ -1507,7 +1509,9 @@ static void sdb_apply_inexclude_clause(const sdb_inexclude_state_t *ix,
         return;
     }
     eval->rule_mask |= SDB_RULE_MASK_INEXCLUDE_SEEN;
-    eval->inexclude_count++;
+    if (eval->inexclude_count < UINT32_MAX) {
+        eval->inexclude_count++;
+    }
     if (ix->has_include) {
         eval->has_include_rule = true;
         if (ix->module_matched) {
@@ -1826,12 +1830,16 @@ static bool sdb_next_tag(const uint8_t *raw, size_t pos, size_t limit,
  *   ensures:    decodes UTF-16LE ASCII STRINGTABLE_ITEM at strtab_off + ref_off
  *               into NUL-terminated out_buf; returns true iff within bounds,
  *               even byte length, printable ASCII, and < out_cap chars.
+ *               Sets out_buf[0] = '\0' on failure when out_buf != NULL and out_cap > 0.
  *   terminates: bounded by min(KIRA_SDB_MAX_STRING_BYTES / 2, out_cap).
- *   effects:    writes out_buf[0..out_cap-1] on success.
+ *   effects:    writes out_buf[0..out_cap-1] on success, out_buf[0] on failure.
  */
 static bool sdb_read_stringref(const uint8_t *raw, size_t strtab_off,
                                size_t strtab_end, uint32_t ref_off,
                                char *out_buf, size_t out_cap) {
+    if (out_buf && out_cap > 0u) {
+        out_buf[0] = '\0';
+    }
     if (!raw || !out_buf || out_cap < 2u || strtab_off >= strtab_end) {
         return false;
     }
@@ -1863,6 +1871,7 @@ static bool sdb_read_stringref(const uint8_t *raw, size_t strtab_off,
             break;
         }
         if (ch > 0x7Fu || is_ascii_ctrl((char)ch) || out_len >= (out_cap - 1u)) {
+            out_buf[0] = '\0';
             return false;
         }
         out_buf[out_len++] = (char)ch;
@@ -2105,13 +2114,13 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
                 return -1;
             }
             if (tag == KIRA_SDB_TAG_MATCHING_FILE) {
-                if (mf.active) {
+                if (mf.active || ix.active) {
                     return -1;
                 }
                 memset(&mf, 0, sizeof(mf));
                 mf.active = true;
             } else if (tag == KIRA_SDB_TAG_INEXCLUDE) {
-                if (ix.active) {
+                if (ix.active || mf.active) {
                     return -1;
                 }
                 memset(&ix, 0, sizeof(ix));
@@ -2493,7 +2502,8 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                              const kira_shim_pe_attr_t *pe_attr,
                              uint32_t host_ram_mib, uint32_t gfx_api_mask,
                              kira_shim_plan_t *out) {
-    if (sdb_native_anomaly_score_i8(blob, blob_len) >= 64) {
+    int8_t blob_anom = sdb_native_anomaly_score_i8(blob, blob_len);
+    if (blob_anom < 0 || blob_anom >= 64) {
         return -1;
     }
     const uint8_t *raw = (const uint8_t *)blob;
@@ -2599,7 +2609,7 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                     sdb_apply_inexclude_clause(&ix, &rule_eval);
                     memset(&ix, 0, sizeof(ix));
                 } else if (frame.tag == KIRA_SDB_TAG_EXE) {
-                    bool rule_allowed = sdb_finalize_rule_eval(&rule_eval, 0);
+                    bool rule_allowed = sdb_finalize_rule_eval(&rule_eval, blob_anom);
                     if (rule_eval.risk_i8 >= 64) {
                         memset(out, 0, sizeof(*out));
                         return -1;
@@ -2637,14 +2647,14 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                     return -1;
                 }
                 if (in_exe && tag == KIRA_SDB_TAG_MATCHING_FILE) {
-                    if (mf.active) {
+                    if (mf.active || ix.active) {
                         memset(out, 0, sizeof(*out));
                         return -1;
                     }
                     memset(&mf, 0, sizeof(mf));
                     mf.active = true;
                 } else if (in_exe && tag == KIRA_SDB_TAG_INEXCLUDE) {
-                    if (ix.active) {
+                    if (ix.active || mf.active) {
                         memset(out, 0, sizeof(*out));
                         return -1;
                     }
@@ -3001,8 +3011,10 @@ static int32_t shimdb_risk_dot_scalar(const uint8_t feat[32],
 /*
  * Contract: shimdb_risk_dot_avx2
  *   requires:   feat != NULL && weight != NULL (32 bytes); CPU supports AVX2.
- *   ensures:    returns exact 0-float INT32 dot product via _mm256_maddubs_epi16
- *               and _mm256_madd_epi16, matching shimdb_risk_dot_scalar.
+ *   ensures:    returns exact 0-float INT32 dot product via widening
+ *               _mm256_cvtepu8_epi16 / _mm256_cvtepi8_epi16 and
+ *               _mm256_madd_epi16 (zero int16 saturation), matching
+ *               shimdb_risk_dot_scalar over all uint8_t[32] x int8_t[32].
  *   terminates: O(1) fixed 256-bit lane reduction.
  *   effects:    none (pure, zero float, zero BSS).
  */
@@ -3011,11 +3023,15 @@ __attribute__((target("avx2")))
 #endif
 static int32_t shimdb_risk_dot_avx2(const uint8_t feat[32],
                                     const int8_t weight[32]) {
-    __m256i vf = _mm256_loadu_si256((const __m256i *)(const void *)feat);
-    __m256i vw = _mm256_loadu_si256((const __m256i *)(const void *)weight);
-    __m256i prod = _mm256_maddubs_epi16(vf, vw);
-    __m256i ones = _mm256_set1_epi16(1);
-    __m256i sums = _mm256_madd_epi16(prod, ones);
+    __m128i f_lo = _mm_loadu_si128((const __m128i *)(const void *)feat);
+    __m128i f_hi = _mm_loadu_si128((const __m128i *)(const void *)(feat + 16u));
+    __m128i w_lo = _mm_loadu_si128((const __m128i *)(const void *)weight);
+    __m128i w_hi = _mm_loadu_si128((const __m128i *)(const void *)(weight + 16u));
+    __m256i p_lo = _mm256_madd_epi16(_mm256_cvtepu8_epi16(f_lo),
+                                     _mm256_cvtepi8_epi16(w_lo));
+    __m256i p_hi = _mm256_madd_epi16(_mm256_cvtepu8_epi16(f_hi),
+                                     _mm256_cvtepi8_epi16(w_hi));
+    __m256i sums = _mm256_add_epi32(p_lo, p_hi);
     int32_t acc[8];
     _mm256_storeu_si256((__m256i *)(void *)acc, sums);
     int32_t total = 0;
@@ -3029,8 +3045,9 @@ static int32_t shimdb_risk_dot_avx2(const uint8_t feat[32],
 /*
  * Contract: shimdb_risk_dot_i8
  *   requires:   feat != NULL && weight != NULL, each 32 bytes.
- *   ensures:    dispatches AVX2 (_mm256_maddubs_epi16) when statically enabled
- *               or CPUID-detected at runtime; otherwise safe scalar fallback.
+ *   ensures:    dispatches AVX2 exact widening dot product when statically
+ *               enabled or CPUID-detected at runtime; otherwise safe scalar
+ *               fallback. Exact parity across all uint8_t[32] x int8_t[32].
  *   terminates: O(1) bounded 32-lane dot product.
  *   effects:    none (pure, zero float, zero BSS).
  */
@@ -3953,6 +3970,20 @@ int kira_shimdb_layer3_selftest(void) {
         return -151;
     }
 #endif
+    {
+        uint8_t sat_feat[32];
+        int8_t sat_pos[32];
+        int8_t sat_neg[32];
+        memset(sat_feat, 255, sizeof(sat_feat));
+        memset(sat_pos, 127, sizeof(sat_pos));
+        memset(sat_neg, -128, sizeof(sat_neg));
+        if (shimdb_risk_dot_i8(sat_feat, sat_pos) !=
+                shimdb_risk_dot_scalar(sat_feat, sat_pos) ||
+            shimdb_risk_dot_i8(sat_feat, sat_neg) !=
+                shimdb_risk_dot_scalar(sat_feat, sat_neg)) {
+            return -151;
+        }
+    }
     if (kira_shim_truss_proof_verify(NULL, &plan) == 0 ||
         kira_shim_truss_proof_verify(&proof, NULL) == 0) {
         return -152;

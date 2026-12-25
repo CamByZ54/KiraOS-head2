@@ -138,7 +138,9 @@ static void kira_gm_copy_name(char *dst, size_t dst_size, const char *src) {
 /*
  * Contract: kira_gm_validate_plan
  *   requires:   plan != NULL.
- *   ensures:    returns true iff governor, ioprio, gpu_profile, nice, cgroup_weight, and compositor flags are valid.
+ *   ensures:    returns true iff governor, ioprio class/level/encoding, gpu_profile,
+ *               nice, affinity_core_count, eevdf_slice_ns, cgroup_weight, and
+ *               compositor flags are within valid bounds and consistent.
  *   terminates: constant time.
  *   effects:    none (read-only validation).
  */
@@ -149,6 +151,9 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
     if (plan->cpu_governor != KIRA_GM_GOV_SCHEDUTIL &&
         plan->cpu_governor != KIRA_GM_GOV_PERFORMANCE &&
         plan->cpu_governor != KIRA_GM_GOV_POWERSAVE) {
+        return false;
+    }
+    if (plan->affinity_core_count > KIRA_GM_MAX_CORES) {
         return false;
     }
     if (plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE &&
@@ -164,6 +169,11 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
         ((plan->ioprio_encoded >> 13) & 0x07u) > (uint16_t)KIRA_GM_IOPRIO_CLASS_IDLE) {
         return false;
     }
+    if (plan->ioprio_encoded != 0u &&
+        plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE &&
+        plan->ioprio_encoded != kira_gm_ioprio_encode(plan->ioprio_class, plan->ioprio_level)) {
+        return false;
+    }
     if (plan->gpu_profile != KIRA_GM_GPU_AUTO &&
         plan->gpu_profile != KIRA_GM_GPU_HIGH &&
         plan->gpu_profile != KIRA_GM_GPU_LOW) {
@@ -173,6 +183,11 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
         return false;
     }
     if ((plan->compositor_flags & ~KIRA_GM_COMP_ALL_MASK) != 0u) {
+        return false;
+    }
+    if (plan->eevdf_slice_ns != KIRA_GM_EEVDF_SLICE_IDLE_NS &&
+        (plan->eevdf_slice_ns < KIRA_GM_EEVDF_SLICE_MIN_NS ||
+         plan->eevdf_slice_ns > KIRA_GM_EEVDF_SLICE_MAX_NS)) {
         return false;
     }
     if (plan->cgroup_weight > KIRA_GM_CGROUP_WEIGHT_MAX) {
@@ -212,8 +227,11 @@ void kira_gm_reset(kira_gm_manager_t *mgr) {
 
 /*
  * Contract: kira_gm_register_pid
- *   requires:   mgr != NULL, pid > 1, and mgr->active_count <= KIRA_GM_MAX_CLIENTS.
- *   ensures:    registers unique PID up to KIRA_GM_MAX_CLIENTS and updates active state.
+ *   requires:   mgr != NULL, pid > 1, mgr->active_count <= KIRA_GM_MAX_CLIENTS,
+ *               and mgr->active_count equals the count of in_use client slots
+ *               (each having pid > 1).
+ *   ensures:    registers unique PID up to KIRA_GM_MAX_CLIENTS and updates active state;
+ *               fails closed with KIRA_GM_ERR_INVALID on corrupted slot state.
  *   terminates: bounded by KIRA_GM_MAX_CLIENTS.
  *   effects:    mutates *mgr only.
  */
@@ -226,14 +244,23 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
     }
 
     size_t free_idx = KIRA_GM_MAX_CLIENTS;
+    size_t actual_in_use = 0u;
     for (size_t i = 0; i < KIRA_GM_MAX_CLIENTS; ++i) {
         if (mgr->clients[i].in_use) {
+            if (mgr->clients[i].pid <= 1) {
+                return KIRA_GM_ERR_INVALID;
+            }
+            actual_in_use++;
             if (mgr->clients[i].pid == pid) {
                 return KIRA_GM_ERR_EXISTS;
             }
         } else if (free_idx == KIRA_GM_MAX_CLIENTS) {
             free_idx = i;
         }
+    }
+
+    if (actual_in_use != mgr->active_count) {
+        return KIRA_GM_ERR_INVALID;
     }
 
     if (free_idx == KIRA_GM_MAX_CLIENTS || mgr->active_count >= KIRA_GM_MAX_CLIENTS) {
@@ -822,14 +849,25 @@ static int kira_gm_parse_cpulist(const char *s, uint32_t max_cores, uint64_t *ou
 }
 
 /*
+ * Contract: kira_gm_is_unpriv_errno
+ *   requires:   none.
+ *   ensures:    returns true iff err is EPERM, EACCES, ENOSYS, or EOPNOTSUPP.
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static bool kira_gm_is_unpriv_errno(int err) {
+    return (err == EPERM || err == EACCES || err == ENOSYS || err == EOPNOTSUPP);
+}
+
+/*
  * Contract: kira_gm_read_sysfs_file
- *   requires:   path != NULL, buf != NULL, buf_sz >= 2.
+ *   requires:   path != NULL, path[0] != '\0', buf != NULL, buf_sz >= 2.
  *   ensures:    reads up to buf_sz - 1 bytes from regular file without following symlinks; NUL-terminates buf.
  *   terminates: bounded by buf_sz - 1 bytes (retries only on EINTR).
  *   effects:    read-only sysfs/procfs probe; mutates buf[0..buf_sz-1] only.
  */
 static bool kira_gm_read_sysfs_file(const char *path, char *buf, size_t buf_sz) {
-    if (path == NULL || buf == NULL || buf_sz < 2u) {
+    if (path == NULL || path[0] == '\0' || buf == NULL || buf_sz < 2u) {
         return false;
     }
     int fd;
@@ -1074,7 +1112,9 @@ static void kira_gm_apply_sched_self(const kira_gm_plan_t *plan,
 /*
  * Contract: kira_gm_apply_plan_self
  *   requires:   plan != NULL and kira_gm_validate_plan(plan) == true.
- *   ensures:    validates plan fail-closed, applies best-effort self-process policy, records report.
+ *   ensures:    validates plan fail-closed, snapshots prior timerslack/affinity/nice/ioprio,
+ *               applies best-effort self-process policy, rolls back applied attributes if
+ *               a non-unprivileged error occurs, and records report in *out if non-NULL.
  *   terminates: bounded by min(KIRA_GM_MAX_CORES, CPU_SETSIZE).
  *   effects:    mutates current process timerslack, affinity, nice/EEVDF slice, ioprio, and *out.
  */
@@ -1086,17 +1126,56 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
     kira_gm_apply_report_t rep;
     memset(&rep, 0, sizeof(rep));
 
+    /* Snapshot current process state for rollback on partial non-unprivileged failure */
+    bool have_prev_slack = false;
+    unsigned long prev_slack = 0UL;
+    errno = 0;
+    long cur_slack = prctl(PR_GET_TIMERSLACK, 0UL, 0UL, 0UL, 0UL);
+    if (cur_slack >= 0L) {
+        have_prev_slack = true;
+        prev_slack = (unsigned long)cur_slack;
+    }
+
+    bool have_prev_affinity = false;
+    cpu_set_t prev_cpuset;
+    CPU_ZERO(&prev_cpuset);
+    if (sched_getaffinity(0, sizeof(prev_cpuset), &prev_cpuset) == 0) {
+        have_prev_affinity = true;
+    }
+
+    bool have_prev_nice = false;
+    errno = 0;
+    int prev_nice = getpriority(PRIO_PROCESS, 0);
+    if (errno == 0) {
+        have_prev_nice = true;
+    }
+
+#ifdef SYS_ioprio_get
+    bool have_prev_ioprio = false;
+    errno = 0;
+    long prev_ioprio = syscall(SYS_ioprio_get, 1, 0);
+    if (prev_ioprio >= 0L) {
+        have_prev_ioprio = true;
+    }
+#endif
+
+    bool hard_fail = false;
+
     /* 1. Low-latency timer slack (1 ns when active; 0UL resets to kernel default on deactivate) */
     unsigned long slack_ns = plan->active ? 1UL : 0UL;
     errno = 0;
     if (prctl(PR_SET_TIMERSLACK, slack_ns, 0UL, 0UL, 0UL) == 0) {
         rep.timerslack_applied = true;
     } else {
-        rep.last_errno = errno;
+        int err = errno;
+        rep.last_errno = err;
+        if (!kira_gm_is_unpriv_errno(err)) {
+            hard_fail = true;
+        }
     }
 
     /* 2. CPU affinity pinning (if plan specifies a non-zero mask) */
-    if (plan->cpu_affinity_mask != 0u) {
+    if (!hard_fail && plan->cpu_affinity_mask != 0u) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         bool any_cpu = false;
@@ -1111,18 +1190,31 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
             if (sched_setaffinity(0, sizeof(cpuset), &cpuset) == 0) {
                 rep.affinity_applied = true;
             } else {
-                rep.last_errno = errno;
+                int err = errno;
+                rep.last_errno = err;
+                if (!kira_gm_is_unpriv_errno(err)) {
+                    hard_fail = true;
+                }
             }
         }
     }
 
     /* 3. Best-effort EEVDF slice via SYS_sched_setattr with graceful fallback
      *    to setpriority(PRIO_PROCESS, 0, renice_value) on EPERM/ENOSYS/EINVAL */
-    kira_gm_apply_sched_self(plan, &rep);
+    if (!hard_fail) {
+        int prev_err = rep.last_errno;
+        rep.last_errno = 0;
+        kira_gm_apply_sched_self(plan, &rep);
+        if (rep.last_errno != 0 && !kira_gm_is_unpriv_errno(rep.last_errno)) {
+            hard_fail = true;
+        } else if (rep.last_errno == 0) {
+            rep.last_errno = prev_err;
+        }
+    }
 
     /* 4. Best-effort Linux I/O priority (EPERM/EACCES is non-fatal) */
 #ifdef SYS_ioprio_set
-    {
+    if (!hard_fail) {
         uint16_t ioprio_val = plan->ioprio_encoded;
         if (ioprio_val == 0u && plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE) {
             ioprio_val = kira_gm_ioprio_encode(plan->ioprio_class, plan->ioprio_level);
@@ -1135,10 +1227,36 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
             } else {
                 int err = errno;
                 rep.last_errno = err;
+                if (!kira_gm_is_unpriv_errno(err)) {
+                    hard_fail = true;
+                }
             }
         }
     }
 #endif
+
+    /* Roll back any applied attributes on partial hard failure */
+    if (hard_fail) {
+#ifdef SYS_ioprio_get
+        if (rep.ioprio_applied && have_prev_ioprio) {
+            (void)syscall(SYS_ioprio_set, 1, 0, (int)prev_ioprio);
+            rep.ioprio_applied = false;
+        }
+#endif
+        if ((rep.nice_applied || rep.eevdf_slice_applied) && have_prev_nice) {
+            (void)setpriority(PRIO_PROCESS, 0, prev_nice);
+            rep.nice_applied = false;
+            rep.eevdf_slice_applied = false;
+        }
+        if (rep.affinity_applied && have_prev_affinity) {
+            (void)sched_setaffinity(0, sizeof(prev_cpuset), &prev_cpuset);
+            rep.affinity_applied = false;
+        }
+        if (rep.timerslack_applied && have_prev_slack) {
+            (void)prctl(PR_SET_TIMERSLACK, prev_slack, 0UL, 0UL, 0UL);
+            rep.timerslack_applied = false;
+        }
+    }
 
     if (out != NULL) {
         *out = rep;
@@ -1149,7 +1267,7 @@ int kira_gm_apply_plan_self(const kira_gm_plan_t *plan, kira_gm_apply_report_t *
 /*
  * Contract: kira_gm_pidfd_open
  *   requires:   pid > 1.
- *   ensures:    returns non-negative pidfd on success, or negative -errno on failure/unsupported.
+ *   ensures:    returns non-negative pidfd in [0, INT_MAX] on success, or negative -errno on failure/unsupported.
  *   terminates: constant time (single syscall).
  *   effects:    opens a pidfd in the kernel process table.
  */
@@ -1161,6 +1279,9 @@ static int kira_gm_pidfd_open(pid_t pid) {
     errno = 0;
     long fd = syscall(SYS_pidfd_open, pid, 0U);
     if (fd >= 0L) {
+        if (fd > (long)INT_MAX) {
+            return -EINVAL;
+        }
         return (int)fd;
     }
     int err = errno;
@@ -1172,9 +1293,58 @@ static int kira_gm_pidfd_open(pid_t pid) {
 }
 
 /*
+ * Contract: kira_gm_read_sysfs_file_at
+ *   requires:   dir_fd >= 0, name != NULL, name[0] != '\0', buf != NULL, buf_sz >= 2.
+ *   ensures:    reads up to buf_sz - 1 bytes from regular file dir_fd/name without following symlinks;
+ *               rejects '/', '.', and '..' path components and NUL-terminates buf.
+ *   terminates: bounded by buf_sz - 1 bytes (retries only on EINTR).
+ *   effects:    read-only sysfs/cgroup probe; mutates buf[0..buf_sz-1] only.
+ */
+static bool kira_gm_read_sysfs_file_at(int dir_fd,
+                                       const char *name,
+                                       char *buf,
+                                       size_t buf_sz) {
+    if (dir_fd < 0 || name == NULL || name[0] == '\0' || buf == NULL || buf_sz < 2u ||
+        strcmp(name, ".") == 0 || strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
+        return false;
+    }
+    int fd;
+    do {
+        fd = openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        (void)close(fd);
+        return false;
+    }
+    size_t total = 0u;
+    while (total + 1u < buf_sz) {
+        ssize_t n = read(fd, buf + total, buf_sz - 1u - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(fd);
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (size_t)n;
+    }
+    (void)close(fd);
+    buf[total] = '\0';
+    return total > 0u;
+}
+
+/*
  * Contract: kira_gm_write_sysfs_file_at
  *   requires:   dir_fd >= 0, name != NULL, data != NULL, len > 0.
- *   ensures:    writes len bytes to regular file at dir_fd/name via openat(O_NOFOLLOW); records errno on failure.
+ *   ensures:    writes len bytes to regular file at dir_fd/name via openat(O_NOFOLLOW);
+ *               rejects '/', '.', and '..' path components and records errno on write/close failure.
  *   terminates: bounded by len bytes (retries only on EINTR).
  *   effects:    mutates target sysfs/cgroup file on success; mutates *out_errno if non-NULL.
  */
@@ -1184,7 +1354,7 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
                                         size_t len,
                                         int *out_errno) {
     if (dir_fd < 0 || name == NULL || name[0] == '\0' || data == NULL || len == 0u ||
-        strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
+        strcmp(name, ".") == 0 || strchr(name, '/') != NULL || strstr(name, "..") != NULL) {
         if (out_errno != NULL) {
             *out_errno = EINVAL;
         }
@@ -1207,7 +1377,7 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
     errno = 0;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         int err = (errno != 0) ? errno : EINVAL;
-        close(fd);
+        (void)close(fd);
         if (out_errno != NULL) {
             *out_errno = err;
         }
@@ -1222,14 +1392,14 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
                 continue;
             }
             int err = errno;
-            close(fd);
+            (void)close(fd);
             if (out_errno != NULL) {
                 *out_errno = err;
             }
             return false;
         }
         if (n == 0) {
-            close(fd);
+            (void)close(fd);
             if (out_errno != NULL) {
                 *out_errno = EIO;
             }
@@ -1238,7 +1408,13 @@ static bool kira_gm_write_sysfs_file_at(int dir_fd,
         written += (size_t)n;
     }
 
-    close(fd);
+    errno = 0;
+    if (close(fd) != 0 && errno != EINTR) {
+        if (out_errno != NULL) {
+            *out_errno = errno;
+        }
+        return false;
+    }
     return true;
 }
 
@@ -1342,9 +1518,11 @@ static int kira_gm_format_uclamp_pct(uint32_t uclamp_val, char *buf, size_t buf_
  *   requires:   rep != NULL (no-op otherwise), pid > 1, uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
  *   ensures:    clamps non-zero cgroup_weight to [KIRA_GM_CGROUP_WEIGHT_MIN, KIRA_GM_CGROUP_WEIGHT_MAX]
  *               (0 maps to KIRA_GM_CGROUP_WEIGHT_IDLE), rejects invalid/traversal/control-char cgroup paths
- *               fail-closed with fallback_unprivileged=true and last_errno=EINVAL, and writes cpu.weight and
- *               cpu.uclamp.{min,max} under an O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd when permitted.
- *   terminates: bounded by fixed procfs/sysfs file I/O (at most 1 procfs read, 1 openat dir, 3 writes).
+ *               fail-closed with fallback_unprivileged=true and last_errno=EINVAL, snapshots prior
+ *               cgroup values, writes cpu.weight and cpu.uclamp.{min,max} under an
+ *               O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC fd when permitted, and rolls back partial writes
+ *               when a subsequent write fails.
+ *   terminates: bounded by fixed procfs/sysfs file I/O (at most 1 procfs read, 1 openat dir, 3 reads, 6 writes).
  *   effects:    mutates cgroup v2 control files if writable and updates *rep.
  */
 static void kira_gm_apply_cgroup_v2_target(pid_t pid,
@@ -1398,6 +1576,17 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
         return;
     }
 
+    /* Snapshot prior values for rollback on partial write failure */
+    char prev_weight[32];
+    char prev_umax[32];
+    char prev_umin[32];
+    bool have_prev_weight = kira_gm_read_sysfs_file_at(cg_dir_fd, "cpu.weight",
+                                                       prev_weight, sizeof(prev_weight));
+    bool have_prev_umax = kira_gm_read_sysfs_file_at(cg_dir_fd, "cpu.uclamp.max",
+                                                     prev_umax, sizeof(prev_umax));
+    bool have_prev_umin = kira_gm_read_sysfs_file_at(cg_dir_fd, "cpu.uclamp.min",
+                                                     prev_umin, sizeof(prev_umin));
+
     char val_buf[32];
     int n_val = snprintf(val_buf, sizeof(val_buf), "%u\n", (unsigned int)weight);
     if (n_val > 0 && (size_t)n_val < sizeof(val_buf)) {
@@ -1429,26 +1618,47 @@ static void kira_gm_apply_cgroup_v2_target(pid_t pid,
         if (ok_max && ok_min) {
             rep->uclamp_applied = true;
         } else {
+            /* Roll back partial uclamp write so min/max stay coherent */
+            if (ok_max && have_prev_umax) {
+                (void)kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.uclamp.max",
+                                                  prev_umax, strlen(prev_umax), NULL);
+            }
+            if (ok_min && have_prev_umin) {
+                (void)kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.uclamp.min",
+                                                  prev_umin, strlen(prev_umin), NULL);
+            }
+            int eff_err = (err_max != 0) ? err_max : err_min;
+            if (eff_err != 0 && !kira_gm_is_unpriv_errno(eff_err) &&
+                rep->cgroup_weight_applied && have_prev_weight) {
+                (void)kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.weight",
+                                                  prev_weight, strlen(prev_weight), NULL);
+                rep->cgroup_weight_applied = false;
+            }
             rep->fallback_unprivileged = true;
-            if (err_max != 0) {
-                rep->last_errno = err_max;
-            } else if (err_min != 0) {
-                rep->last_errno = err_min;
+            if (eff_err != 0) {
+                rep->last_errno = eff_err;
             }
         }
     } else {
+        if (rep->cgroup_weight_applied && have_prev_weight) {
+            (void)kira_gm_write_sysfs_file_at(cg_dir_fd, "cpu.weight",
+                                              prev_weight, strlen(prev_weight), NULL);
+            rep->cgroup_weight_applied = false;
+        }
         rep->fallback_unprivileged = true;
         rep->last_errno = EINVAL;
     }
 
-    close(cg_dir_fd);
+    (void)close(cg_dir_fd);
 }
 
 /*
  * Contract: kira_gm_apply_plan_target
  *   requires:   pid >= 0, pid != 1, kira_gm_validate_plan(plan), uclamp_min <= uclamp_max <= KIRA_GM_UCLAMP_MAX.
- *   ensures:    pins target via pidfd_open, enforces affinity/sched/ioprio/uclamp/cgroup v2 cpu.weight,
- *               and falls back safely when unprivileged; returns KIRA_GM_ERR_NOT_FOUND if pid is dead.
+ *   ensures:    pins target via pidfd_open, snapshots prior affinity/nice/ioprio, enforces
+ *               affinity/sched/ioprio/uclamp/cgroup v2 cpu.weight, rolls back applied attributes
+ *               on non-unprivileged failure while keeping target alive, and falls back safely
+ *               when unprivileged; returns KIRA_GM_ERR_NOT_FOUND if pid is dead.
  *   terminates: bounded by min(KIRA_GM_MAX_CORES, CPU_SETSIZE) and fixed sysfs/procfs I/O.
  *   effects:    mutates target process/cgroup scheduling state and *out (if non-NULL).
  */
@@ -1486,6 +1696,32 @@ int kira_gm_apply_plan_target(pid_t pid,
         }
     }
 
+    /* Snapshot prior target state for rollback on partial non-unprivileged failure */
+    bool have_prev_affinity = false;
+    cpu_set_t prev_cpuset;
+    CPU_ZERO(&prev_cpuset);
+    if (sched_getaffinity(target_pid, sizeof(prev_cpuset), &prev_cpuset) == 0) {
+        have_prev_affinity = true;
+    }
+
+    bool have_prev_nice = false;
+    errno = 0;
+    int prev_nice = getpriority(PRIO_PROCESS, (id_t)target_pid);
+    if (errno == 0) {
+        have_prev_nice = true;
+    }
+
+#ifdef SYS_ioprio_get
+    bool have_prev_ioprio = false;
+    errno = 0;
+    long prev_ioprio = syscall(SYS_ioprio_get, 1, (int)target_pid);
+    if (prev_ioprio >= 0L) {
+        have_prev_ioprio = true;
+    }
+#endif
+
+    bool hard_fail = false;
+
     /* 1. CPU affinity pinning */
     if (plan->cpu_affinity_mask != 0u) {
         cpu_set_t cpuset;
@@ -1505,42 +1741,46 @@ int kira_gm_apply_plan_target(pid_t pid,
                 int err = errno;
                 if (err == ESRCH) {
                     if (pidfd >= 0) {
-                        close(pidfd);
+                        (void)close(pidfd);
                     }
                     return KIRA_GM_ERR_NOT_FOUND;
                 }
                 rep.last_errno = err;
-                if (err == EPERM || err == EACCES) {
+                if (kira_gm_is_unpriv_errno(err)) {
                     rep.fallback_unprivileged = true;
+                } else {
+                    hard_fail = true;
                 }
             }
         }
     }
 
     /* 2. EEVDF slice / nice enforcement */
-    kira_gm_apply_report_t sched_rep;
-    memset(&sched_rep, 0, sizeof(sched_rep));
-    kira_gm_apply_sched_pid(target_pid, plan, &sched_rep);
-    rep.eevdf_slice_applied = sched_rep.eevdf_slice_applied;
-    rep.nice_applied = sched_rep.nice_applied;
-    if (sched_rep.last_errno != 0) {
-        if (sched_rep.last_errno == ESRCH) {
-            if (pidfd >= 0) {
-                close(pidfd);
+    if (!hard_fail) {
+        kira_gm_apply_report_t sched_rep;
+        memset(&sched_rep, 0, sizeof(sched_rep));
+        kira_gm_apply_sched_pid(target_pid, plan, &sched_rep);
+        rep.eevdf_slice_applied = sched_rep.eevdf_slice_applied;
+        rep.nice_applied = sched_rep.nice_applied;
+        if (sched_rep.last_errno != 0) {
+            if (sched_rep.last_errno == ESRCH) {
+                if (pidfd >= 0) {
+                    (void)close(pidfd);
+                }
+                return KIRA_GM_ERR_NOT_FOUND;
             }
-            return KIRA_GM_ERR_NOT_FOUND;
-        }
-        rep.last_errno = sched_rep.last_errno;
-        if (sched_rep.last_errno == EPERM ||
-            sched_rep.last_errno == EACCES ||
-            sched_rep.last_errno == ENOSYS) {
-            rep.fallback_unprivileged = true;
+            rep.last_errno = sched_rep.last_errno;
+            if (kira_gm_is_unpriv_errno(sched_rep.last_errno)) {
+                rep.fallback_unprivileged = true;
+            } else {
+                hard_fail = true;
+            }
         }
     }
 
     /* 3. Linux I/O priority */
 #ifdef SYS_ioprio_set
-    {
+    if (!hard_fail) {
         uint16_t ioprio_val = plan->ioprio_encoded;
         if (ioprio_val == 0u && plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE) {
             ioprio_val = kira_gm_ioprio_encode(plan->ioprio_class, plan->ioprio_level);
@@ -1553,13 +1793,15 @@ int kira_gm_apply_plan_target(pid_t pid,
                 int err = errno;
                 if (err == ESRCH) {
                     if (pidfd >= 0) {
-                        close(pidfd);
+                        (void)close(pidfd);
                     }
                     return KIRA_GM_ERR_NOT_FOUND;
                 }
                 rep.last_errno = err;
-                if (err == EPERM || err == EACCES || err == ENOSYS) {
+                if (kira_gm_is_unpriv_errno(err)) {
                     rep.fallback_unprivileged = true;
+                } else {
+                    hard_fail = true;
                 }
             }
         }
@@ -1567,26 +1809,49 @@ int kira_gm_apply_plan_target(pid_t pid,
 #endif
 
     /* 4. Per-task uclamp via SYS_sched_setattr */
-    int rc_uclamp = kira_gm_apply_uclamp(target_pid, uclamp_min, uclamp_max);
-    if (rc_uclamp == 0) {
-        rep.uclamp_applied = true;
-    } else if (rc_uclamp == 1) {
-        rep.fallback_unprivileged = true;
-    } else if (rc_uclamp == -ESRCH) {
-        if (pidfd >= 0) {
-            close(pidfd);
+    if (!hard_fail) {
+        int rc_uclamp = kira_gm_apply_uclamp(target_pid, uclamp_min, uclamp_max);
+        if (rc_uclamp == 0) {
+            rep.uclamp_applied = true;
+        } else if (rc_uclamp == 1) {
+            rep.fallback_unprivileged = true;
+        } else if (rc_uclamp == -ESRCH) {
+            if (pidfd >= 0) {
+                (void)close(pidfd);
+            }
+            return KIRA_GM_ERR_NOT_FOUND;
+        } else if (rc_uclamp < 0) {
+            rep.last_errno = -rc_uclamp;
+            if (!kira_gm_is_unpriv_errno(rep.last_errno)) {
+                hard_fail = true;
+            }
         }
-        return KIRA_GM_ERR_NOT_FOUND;
-    } else if (rc_uclamp < 0) {
-        rep.last_errno = -rc_uclamp;
     }
 
-    /* 5. Cgroup v2 cpu.weight & cpu.uclamp.{min,max} */
-    kira_gm_apply_cgroup_v2_target(target_pid, plan->cgroup_weight,
-                                   uclamp_min, uclamp_max, &rep);
+    if (hard_fail) {
+#ifdef SYS_ioprio_get
+        if (rep.ioprio_applied && have_prev_ioprio) {
+            (void)syscall(SYS_ioprio_set, 1, (int)target_pid, (int)prev_ioprio);
+            rep.ioprio_applied = false;
+        }
+#endif
+        if ((rep.nice_applied || rep.eevdf_slice_applied) && have_prev_nice) {
+            (void)setpriority(PRIO_PROCESS, (id_t)target_pid, prev_nice);
+            rep.nice_applied = false;
+            rep.eevdf_slice_applied = false;
+        }
+        if (rep.affinity_applied && have_prev_affinity) {
+            (void)sched_setaffinity(target_pid, sizeof(prev_cpuset), &prev_cpuset);
+            rep.affinity_applied = false;
+        }
+    } else {
+        /* 5. Cgroup v2 cpu.weight & cpu.uclamp.{min,max} */
+        kira_gm_apply_cgroup_v2_target(target_pid, plan->cgroup_weight,
+                                       uclamp_min, uclamp_max, &rep);
+    }
 
     if (pidfd >= 0) {
-        close(pidfd);
+        (void)close(pidfd);
     }
 
     if (out != NULL) {

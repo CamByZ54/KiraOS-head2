@@ -19,6 +19,15 @@
 #if defined(__unix__) || defined(__APPLE__)
 #include <sys/mman.h>
 #endif
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if defined(__has_include)
+#if __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#define KIRA_REG_HAS_OPENAT2_HDR 1
+#endif
+#endif
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #endif
@@ -1659,9 +1668,40 @@ static bool reg_is_safe_path(const char *path) {
 }
 
 /*
+ * Contract: reg_open_readonly_nofollow
+ *   requires:   path != NULL && path[0] != '\0'.
+ *   ensures:    opens path read-only with O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+ *               on Linux with SYS_openat2, additionally enforces RESOLVE_NO_SYMLINKS
+ *               across all path components (falling back cleanly to open(O_NOFOLLOW)
+ *               only if openat2 is unavailable via ENOSYS).
+ *   terminates: bounded by EINTR retries on the kernel open syscall.
+ *   effects:    opens and returns a file descriptor, or -1 with errno preserved.
+ */
+static int reg_open_readonly_nofollow(const char *path) {
+    int fd = -1;
+#if defined(__linux__) && defined(SYS_openat2) && defined(KIRA_REG_HAS_OPENAT2_HDR) && defined(RESOLVE_NO_SYMLINKS)
+    struct open_how how;
+    memset(&how, 0, sizeof(how));
+    how.flags = (uint64_t)(O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    how.resolve = (uint64_t)RESOLVE_NO_SYMLINKS;
+    do {
+        fd = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+    } while (fd < 0 && errno == EINTR);
+    if (fd >= 0 || errno != ENOSYS) {
+        return fd;
+    }
+#endif
+    do {
+        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+/*
  * Contract: kira_reg_parse_file
  *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
- *   ensures:    opens regular file without following symlinks (O_NOFOLLOW | O_NONBLOCK),
+ *   ensures:    opens regular file without following symlinks (openat2 RESOLVE_NO_SYMLINKS
+ *               when available, else O_NOFOLLOW | O_NONBLOCK),
  *               maps non-empty streams via mmap + kira_huge_advise_region (with
  *               kira_huge_alloc + read fallback), and parses into *reg without truncation.
  *   terminates: bounded by regular file size (< SIZE_MAX).
@@ -1673,10 +1713,7 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         return KIRA_REG_ERR_ARGS;
     }
 
-    int fd;
-    do {
-        fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    } while (fd < 0 && errno == EINTR);
+    int fd = reg_open_readonly_nofollow(path);
     if (fd < 0) {
         if (errno == ELOOP) {
             reg_set_error(err, KIRA_REG_ERR_IO, 0, 0, "refusing to follow symlink");
@@ -3968,6 +4005,9 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
             }
             for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
                 uint32_t key_off = reg_read_le32(payload + 4u + ((size_t)i * 4u));
+                if (key_off == cur_off) {
+                    return KIRA_REG_ERR_SYNTAX; /* self-referencing key leaf */
+                }
                 int krc = reg_nt_validate_key_cell(bins_base, bins_size, key_off);
                 if (krc != KIRA_REG_OK) {
                     return krc;
@@ -3979,6 +4019,9 @@ int kira_nt_hive_validate_index(const uint8_t *buf, size_t len, uint32_t cell_of
             }
             for (uint32_t i = 0u; i < (uint32_t)count; ++i) {
                 uint32_t key_off = reg_read_le32(payload + 4u + ((size_t)i * 8u));
+                if (key_off == cur_off) {
+                    return KIRA_REG_ERR_SYNTAX; /* self-referencing key leaf */
+                }
                 int krc = reg_nt_validate_key_cell(bins_base, bins_size, key_off);
                 if (krc != KIRA_REG_OK) {
                     return krc;
@@ -5870,7 +5913,13 @@ static int reg_nt_arena_alloc_cell(kira_nt_hive_arena_t *arena, size_t payload_b
         cell_sz = 8u;
     }
 
+    if (arena->active_hbin_size > UINT32_MAX - arena->active_hbin_rel) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
     uint32_t hbin_end = arena->active_hbin_rel + arena->active_hbin_size;
+    if (hbin_end > arena->bins_size) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
     uint32_t avail = (arena->next_cell_rel <= hbin_end) ? (hbin_end - arena->next_cell_rel) : 0u;
     if (avail < cell_sz) {
         size_t need_hbin = (size_t)KIRA_NT_HBIN_HDR_BYTES + (size_t)cell_sz;
@@ -5878,8 +5927,17 @@ static int reg_nt_arena_alloc_cell(kira_nt_hive_arena_t *arena, size_t payload_b
         if (erc != KIRA_REG_OK) {
             return erc;
         }
+        if (arena->active_hbin_size > UINT32_MAX - arena->active_hbin_rel) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
         hbin_end = arena->active_hbin_rel + arena->active_hbin_size;
+        if (hbin_end > arena->bins_size || arena->next_cell_rel > hbin_end) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
         avail = hbin_end - arena->next_cell_rel;
+        if (avail < cell_sz) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
     }
 
     /* Do not leave an unrepresentable 1..3 B trailing fragment. */
@@ -6561,7 +6619,8 @@ static int reg_nt_lh_index_find(const kira_nt_lh_index_t *idx,
 static int reg_nt_lh_index_emit_cell(const kira_nt_lh_index_t *idx,
                                      kira_nt_hive_arena_t *arena,
                                      uint32_t *out_lh_cell_rel) {
-    if (!idx || !arena || !out_lh_cell_rel) {
+    if (!idx || !arena || !arena->buf.ptr || !out_lh_cell_rel ||
+        (idx->count > 0u && !idx->entries)) {
         return KIRA_REG_ERR_ARGS;
     }
     if (idx->count > UINT16_MAX) {
