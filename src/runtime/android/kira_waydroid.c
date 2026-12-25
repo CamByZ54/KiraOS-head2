@@ -1442,6 +1442,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
         }
     }
 
+    /* Release the EOCD scan arena before allocating the central directory arena. */
+    kira_huge_free(&tail_arena);
+    tail_buf = NULL;
+
     if (!eocd_found) {
         res = KIRA_WAYDROID_ERR_BAD_APK;
         goto cleanup;
