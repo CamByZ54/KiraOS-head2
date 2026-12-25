@@ -2337,6 +2337,17 @@ static int mg_proof_ring_record(kira_mg_proof_ring_t *ring,
 #define KIRA_MG_POP_MARK_DEAD    8U
 #define KIRA_MG_POP_MAX          KIRA_MG_POP_MARK_DEAD
 
+/* Guarded-port guard flavor bitmask */
+#define KIRA_MG_PFLAVOR_NONE         0U
+#define KIRA_MG_PFLAVOR_DESTRUCTION  (1U << 0)
+#define KIRA_MG_PFLAVOR_MOVE_RECEIVE (1U << 1)
+#define KIRA_MG_PFLAVOR_CONTEXT      (1U << 2)
+#define KIRA_MG_PFLAVOR_IMMOBILE     (1U << 3)
+#define KIRA_MG_PFLAVOR_ALL          (KIRA_MG_PFLAVOR_DESTRUCTION |  \
+                                      KIRA_MG_PFLAVOR_MOVE_RECEIVE | \
+                                      KIRA_MG_PFLAVOR_CONTEXT |      \
+                                      KIRA_MG_PFLAVOR_IMMOBILE)
+
 /* Guarded-port violation reason codes */
 #define KIRA_MG_VIOL_NONE             0U
 #define KIRA_MG_VIOL_INVALID_ARG      1U
@@ -2350,6 +2361,8 @@ static int mg_proof_ring_record(kira_mg_proof_ring_t *ring,
 #define KIRA_MG_VIOL_GEN_MISMATCH     9U
 #define KIRA_MG_VIOL_THREAT_LIMIT     10U
 #define KIRA_MG_VIOL_UNPIN_DENIED     11U
+#define KIRA_MG_VIOL_DOUBLE_UNGUARD   12U
+#define KIRA_MG_VIOL_FLAVOR_INVALID   13U
 
 typedef struct {
     uint64_t generation;
@@ -2361,7 +2374,8 @@ typedef struct {
     uint32_t domain_flags;
     uint8_t  in_use;
     uint8_t  violation_streak;
-    uint8_t  _pad[2];
+    uint8_t  guard_flavor;
+    uint8_t  _pad;
 } mg_gp_entry_t;
 
 typedef struct {
@@ -2485,6 +2499,12 @@ static int8_t mg_gp_threat_score_i8(uint32_t viol_code,
         case KIRA_MG_VIOL_UNPIN_DENIED:
             base = 44;
             break;
+        case KIRA_MG_VIOL_DOUBLE_UNGUARD:
+            base = 46;
+            break;
+        case KIRA_MG_VIOL_FLAVOR_INVALID:
+            base = 38;
+            break;
         case KIRA_MG_VIOL_CONTEXT_MISMATCH:
             base = 36;
             break;
@@ -2511,6 +2531,55 @@ static int8_t mg_gp_threat_score_i8(uint32_t viol_code,
     base += (int32_t)(prev_score >> 2);
 
     return (int8_t)clamp_i32_to_u8_score(base);
+}
+
+/*
+ * Contract: mg_gp_guard_flavor_valid
+ *   requires:   none
+ *   ensures:    returns true iff flavor is a non-zero subset of
+ *               KIRA_MG_PFLAVOR_ALL and guard_context != 0ULL.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_gp_guard_flavor_valid(uint32_t flavor, uint64_t guard_context) {
+    return (flavor != KIRA_MG_PFLAVOR_NONE) &&
+           ((flavor & ~KIRA_MG_PFLAVOR_ALL) == 0U) &&
+           (guard_context != 0ULL);
+}
+
+/*
+ * Contract: mg_gp_guard_score_i8
+ *   requires:   none
+ *   ensures:    computes a 0-float INT8 guard-lifecycle anomaly score in
+ *               [0, 127] from flavor validity, context match, double-unguard
+ *               detection, caller domain trust, and damped prior score; returns
+ *               0 when flavor_valid && context_match && !double_unguard.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int8_t mg_gp_guard_score_i8(bool flavor_valid,
+                                   bool context_match,
+                                   bool double_unguard,
+                                   uint32_t caller_domain,
+                                   uint8_t prev_score) {
+    if (flavor_valid && context_match && !double_unguard) {
+        return 0;
+    }
+    int32_t score = 0;
+    if (!flavor_valid) {
+        score += 38;
+    }
+    if (!context_match) {
+        score += 36;
+    }
+    if (double_unguard) {
+        score += 46;
+    }
+    if ((caller_domain & (KIRA_MG_DOMAIN_USER | KIRA_MG_DOMAIN_APP_SANDBOX)) != 0U) {
+        score += 12;
+    }
+    score += (int32_t)(prev_score >> 2);
+    return (int8_t)clamp_i32_to_u8_score(score);
 }
 
 /*
@@ -3010,6 +3079,8 @@ static kira_mg_verdict_t mg_gp_transition(mg_gp_arena_t *arena,
                 case KIRA_MG_POP_UNPIN:
                     if (!trusted_pair) {
                         viol = KIRA_MG_VIOL_UNPIN_DENIED;
+                    } else if ((slot->flags & KIRA_MG_PFLAG_PIN) == 0U) {
+                        viol = KIRA_MG_VIOL_DOUBLE_UNGUARD;
                     } else if (!mg_gen_u64_matches(slot->guard_context, presented_context)) {
                         viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
                     } else {
@@ -3053,6 +3124,283 @@ static kira_mg_verdict_t mg_gp_transition(mg_gp_arena_t *arena,
                                     : KIRA_MG_DENY_EXC_GUARD;
     mg_gp_append_violation(arena, port_name, presented_gen, presented_context,
                            op, viol, verdict, caller_domain, score, audit_arena);
+    if (out_threat_score != NULL) {
+        *out_threat_score = score;
+    }
+    return verdict;
+}
+
+/*
+ * Contract: mg_gp_guard_context_bind
+ *   requires:   valid initialized arena; audit_arena and out_threat_score may be NULL
+ *   ensures:    validates flavor (non-zero subset of KIRA_MG_PFLAVOR_ALL) and
+ *               non-zero guard_context, checks generation/domain/ownership,
+ *               rejects DEAD_NAME and mismatched re-guard on an already-guarded
+ *               slot, and binds guard_flavor + guard_context + attribute flags;
+ *               routes denials through EXC_GUARD and the violation digest ring.
+ *   terminates: O(port_capacity)
+ *   effects:    mutates port slot, counters, and digest ring in *arena;
+ *               optionally writes *out_threat_score and appends to *audit_arena
+ */
+static kira_mg_verdict_t mg_gp_guard_context_bind(mg_gp_arena_t *arena,
+                                                  uint32_t port_name,
+                                                  uint64_t presented_gen,
+                                                  uint32_t flavor,
+                                                  uint64_t new_context,
+                                                  uint32_t caller_pid,
+                                                  uint32_t caller_domain,
+                                                  kira_mg_arena_t *audit_arena,
+                                                  int8_t *out_threat_score) {
+    if (out_threat_score != NULL) {
+        *out_threat_score = 0;
+    }
+    if (mg_gp_arena_hdr_ro(arena) == NULL) {
+        if (out_threat_score != NULL) {
+            *out_threat_score = (int8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    mg_gp_arena_hdr_t *hdr = (mg_gp_arena_hdr_t *)arena->buf.ptr;
+    mg_gp_entry_t *entries =
+        (mg_gp_entry_t *)((uint8_t *)arena->buf.ptr + sizeof(mg_gp_arena_hdr_t));
+
+    if (port_name == 0U || caller_domain == 0U ||
+        (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        int8_t score = mg_gp_threat_score_i8(KIRA_MG_VIOL_INVALID_ARG, 1U,
+                                             caller_domain, hdr->last_threat_score);
+        kira_mg_verdict_t v = (score >= (int8_t)hdr->threat_threshold)
+                                  ? KIRA_MG_DENY_ANOMALY
+                                  : KIRA_MG_DENY_EXC_GUARD;
+        mg_gp_append_violation(arena, port_name, presented_gen, new_context,
+                               KIRA_MG_POP_PIN, KIRA_MG_VIOL_INVALID_ARG, v,
+                               caller_domain, score, audit_arena);
+        if (out_threat_score != NULL) {
+            *out_threat_score = score;
+        }
+        return v;
+    }
+
+    if (!mg_gp_guard_flavor_valid(flavor, new_context)) {
+        uint32_t viol = (flavor == KIRA_MG_PFLAVOR_NONE ||
+                         (flavor & ~KIRA_MG_PFLAVOR_ALL) != 0U)
+                            ? KIRA_MG_VIOL_FLAVOR_INVALID
+                            : KIRA_MG_VIOL_CONTEXT_MISMATCH;
+        int8_t score = mg_gp_guard_score_i8(viol != KIRA_MG_VIOL_FLAVOR_INVALID,
+                                            new_context != 0ULL, false,
+                                            caller_domain, hdr->last_threat_score);
+        kira_mg_verdict_t v = (score >= (int8_t)hdr->threat_threshold)
+                                  ? KIRA_MG_DENY_ANOMALY
+                                  : KIRA_MG_DENY_EXC_GUARD;
+        mg_gp_append_violation(arena, port_name, presented_gen, new_context,
+                               KIRA_MG_POP_PIN, viol, v,
+                               caller_domain, score, audit_arena);
+        if (out_threat_score != NULL) {
+            *out_threat_score = score;
+        }
+        return v;
+    }
+
+    mg_gp_entry_t *slot = NULL;
+    for (uint32_t i = 0U; i < hdr->port_capacity; ++i) {
+        if (entries[i].in_use != 0U && entries[i].port_name == port_name) {
+            slot = &entries[i];
+            break;
+        }
+    }
+
+    uint32_t viol = KIRA_MG_VIOL_NONE;
+    if (slot == NULL) {
+        viol = KIRA_MG_VIOL_NOT_FOUND;
+    } else if (!mg_gen_u64_matches(slot->generation, presented_gen)) {
+        viol = KIRA_MG_VIOL_GEN_MISMATCH;
+    } else if (kira_mach_guard_check_sip_boundary(hdr->sip_enforced != 0U,
+                                                  slot->domain_flags,
+                                                  caller_domain) != KIRA_MG_ALLOW) {
+        viol = KIRA_MG_VIOL_DOMAIN;
+    } else {
+        bool trusted_pair =
+            ((caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U);
+        if (slot->owner_pid != caller_pid && !trusted_pair) {
+            viol = KIRA_MG_VIOL_DOMAIN;
+        } else if ((slot->flags & KIRA_MG_PFLAG_DEAD_NAME) != 0U) {
+            viol = KIRA_MG_VIOL_DEAD_NAME;
+        } else if (slot->guard_flavor != KIRA_MG_PFLAVOR_NONE &&
+                   !mg_gen_u64_matches(slot->guard_context, new_context)) {
+            viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
+        } else {
+            slot->guard_context = new_context;
+            slot->guard_flavor = (uint8_t)(slot->guard_flavor | (uint8_t)flavor);
+            if ((flavor & (KIRA_MG_PFLAVOR_DESTRUCTION | KIRA_MG_PFLAVOR_MOVE_RECEIVE)) != 0U) {
+                slot->flags |= KIRA_MG_PFLAG_PIN;
+            }
+            if ((flavor & KIRA_MG_PFLAVOR_IMMOBILE) != 0U) {
+                slot->flags |= KIRA_MG_PFLAG_IMMOBILE;
+            }
+            if ((flavor & KIRA_MG_PFLAVOR_CONTEXT) != 0U) {
+                slot->flags |= KIRA_MG_PFLAG_CONTEXT;
+            }
+            slot->flags |= KIRA_MG_PFLAG_CONTEXT;
+            slot->violation_streak = 0U;
+            return KIRA_MG_ALLOW;
+        }
+    }
+
+    uint32_t streak = 1U;
+    if (slot != NULL) {
+        if (slot->violation_streak < UINT8_MAX) {
+            slot->violation_streak++;
+        }
+        streak = (uint32_t)slot->violation_streak;
+    }
+    int8_t score = mg_gp_threat_score_i8(viol, streak, caller_domain,
+                                         hdr->last_threat_score);
+    kira_mg_verdict_t verdict = (score >= (int8_t)hdr->threat_threshold)
+                                    ? KIRA_MG_DENY_ANOMALY
+                                    : KIRA_MG_DENY_EXC_GUARD;
+    mg_gp_append_violation(arena, port_name, presented_gen, new_context,
+                           KIRA_MG_POP_PIN, viol, verdict, caller_domain,
+                           score, audit_arena);
+    if (out_threat_score != NULL) {
+        *out_threat_score = score;
+    }
+    return verdict;
+}
+
+/*
+ * Contract: mg_gp_guard_context_unbind
+ *   requires:   valid initialized arena; audit_arena and out_threat_score may be NULL
+ *   ensures:    validates flavor and non-zero guard_context, rejects unguarded
+ *               slots (double-unguard), flavor mismatches, and constant-time
+ *               guard_context mismatches fail-closed, and clears the matched
+ *               guard flavor bits and corresponding attribute flags when none
+ *               remain; routes denials through EXC_GUARD and the digest ring.
+ *   terminates: O(port_capacity)
+ *   effects:    mutates port slot, counters, and digest ring in *arena;
+ *               optionally writes *out_threat_score and appends to *audit_arena
+ */
+static kira_mg_verdict_t mg_gp_guard_context_unbind(mg_gp_arena_t *arena,
+                                                    uint32_t port_name,
+                                                    uint64_t presented_gen,
+                                                    uint32_t flavor,
+                                                    uint64_t presented_context,
+                                                    uint32_t caller_pid,
+                                                    uint32_t caller_domain,
+                                                    kira_mg_arena_t *audit_arena,
+                                                    int8_t *out_threat_score) {
+    if (out_threat_score != NULL) {
+        *out_threat_score = 0;
+    }
+    if (mg_gp_arena_hdr_ro(arena) == NULL) {
+        if (out_threat_score != NULL) {
+            *out_threat_score = (int8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    mg_gp_arena_hdr_t *hdr = (mg_gp_arena_hdr_t *)arena->buf.ptr;
+    mg_gp_entry_t *entries =
+        (mg_gp_entry_t *)((uint8_t *)arena->buf.ptr + sizeof(mg_gp_arena_hdr_t));
+
+    if (port_name == 0U || caller_domain == 0U ||
+        (caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        int8_t score = mg_gp_threat_score_i8(KIRA_MG_VIOL_INVALID_ARG, 1U,
+                                             caller_domain, hdr->last_threat_score);
+        kira_mg_verdict_t v = (score >= (int8_t)hdr->threat_threshold)
+                                  ? KIRA_MG_DENY_ANOMALY
+                                  : KIRA_MG_DENY_EXC_GUARD;
+        mg_gp_append_violation(arena, port_name, presented_gen, presented_context,
+                               KIRA_MG_POP_UNPIN, KIRA_MG_VIOL_INVALID_ARG, v,
+                               caller_domain, score, audit_arena);
+        if (out_threat_score != NULL) {
+            *out_threat_score = score;
+        }
+        return v;
+    }
+
+    if (!mg_gp_guard_flavor_valid(flavor, presented_context)) {
+        uint32_t viol = (flavor == KIRA_MG_PFLAVOR_NONE ||
+                         (flavor & ~KIRA_MG_PFLAVOR_ALL) != 0U)
+                            ? KIRA_MG_VIOL_FLAVOR_INVALID
+                            : KIRA_MG_VIOL_CONTEXT_MISMATCH;
+        int8_t score = mg_gp_guard_score_i8(viol != KIRA_MG_VIOL_FLAVOR_INVALID,
+                                            presented_context != 0ULL, false,
+                                            caller_domain, hdr->last_threat_score);
+        kira_mg_verdict_t v = (score >= (int8_t)hdr->threat_threshold)
+                                  ? KIRA_MG_DENY_ANOMALY
+                                  : KIRA_MG_DENY_EXC_GUARD;
+        mg_gp_append_violation(arena, port_name, presented_gen, presented_context,
+                               KIRA_MG_POP_UNPIN, viol, v,
+                               caller_domain, score, audit_arena);
+        if (out_threat_score != NULL) {
+            *out_threat_score = score;
+        }
+        return v;
+    }
+
+    mg_gp_entry_t *slot = NULL;
+    for (uint32_t i = 0U; i < hdr->port_capacity; ++i) {
+        if (entries[i].in_use != 0U && entries[i].port_name == port_name) {
+            slot = &entries[i];
+            break;
+        }
+    }
+
+    uint32_t viol = KIRA_MG_VIOL_NONE;
+    if (slot == NULL) {
+        viol = KIRA_MG_VIOL_NOT_FOUND;
+    } else if (!mg_gen_u64_matches(slot->generation, presented_gen)) {
+        viol = KIRA_MG_VIOL_GEN_MISMATCH;
+    } else if (kira_mach_guard_check_sip_boundary(hdr->sip_enforced != 0U,
+                                                  slot->domain_flags,
+                                                  caller_domain) != KIRA_MG_ALLOW) {
+        viol = KIRA_MG_VIOL_DOMAIN;
+    } else {
+        bool trusted_pair =
+            ((caller_domain & (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U);
+        if (slot->owner_pid != caller_pid && !trusted_pair) {
+            viol = KIRA_MG_VIOL_DOMAIN;
+        } else if ((slot->flags & KIRA_MG_PFLAG_DEAD_NAME) != 0U) {
+            viol = KIRA_MG_VIOL_DEAD_NAME;
+        } else if (slot->guard_flavor == KIRA_MG_PFLAVOR_NONE) {
+            viol = KIRA_MG_VIOL_DOUBLE_UNGUARD;
+        } else if ((slot->guard_flavor & (uint8_t)flavor) != (uint8_t)flavor) {
+            viol = KIRA_MG_VIOL_FLAVOR_INVALID;
+        } else if (!mg_gen_u64_matches(slot->guard_context, presented_context)) {
+            viol = KIRA_MG_VIOL_CONTEXT_MISMATCH;
+        } else {
+            slot->guard_flavor = (uint8_t)(slot->guard_flavor & (uint8_t)(~flavor));
+            if ((slot->guard_flavor &
+                 (KIRA_MG_PFLAVOR_DESTRUCTION | KIRA_MG_PFLAVOR_MOVE_RECEIVE)) == 0U) {
+                slot->flags &= ~KIRA_MG_PFLAG_PIN;
+            }
+            if ((slot->guard_flavor & KIRA_MG_PFLAVOR_IMMOBILE) == 0U) {
+                slot->flags &= ~KIRA_MG_PFLAG_IMMOBILE;
+            }
+            if (slot->guard_flavor == KIRA_MG_PFLAVOR_NONE) {
+                slot->flags &= ~KIRA_MG_PFLAG_CONTEXT;
+                slot->guard_context = 0ULL;
+            }
+            slot->violation_streak = 0U;
+            return KIRA_MG_ALLOW;
+        }
+    }
+
+    uint32_t streak = 1U;
+    if (slot != NULL) {
+        if (slot->violation_streak < UINT8_MAX) {
+            slot->violation_streak++;
+        }
+        streak = (uint32_t)slot->violation_streak;
+    }
+    int8_t score = mg_gp_threat_score_i8(viol, streak, caller_domain,
+                                         hdr->last_threat_score);
+    kira_mg_verdict_t verdict = (score >= (int8_t)hdr->threat_threshold)
+                                    ? KIRA_MG_DENY_ANOMALY
+                                    : KIRA_MG_DENY_EXC_GUARD;
+    mg_gp_append_violation(arena, port_name, presented_gen, presented_context,
+                           KIRA_MG_POP_UNPIN, viol, verdict, caller_domain,
+                           score, audit_arena);
     if (out_threat_score != NULL) {
         *out_threat_score = score;
     }
@@ -3884,6 +4232,95 @@ int kira_mach_guard_selftest(void) {
     mg_gp_arena_destroy(&gp);
     if (gp.buf.ptr != NULL || gp.buf.mapped_len != 0U || gp.usable_bytes != 0U) {
         return -114;
+    }
+
+    /* 20. Guard flavor/context validation, mismatched-context rejection,
+     *     double-unguard rejection, and full guard lifecycle. */
+    if (!mg_gp_guard_flavor_valid(KIRA_MG_PFLAVOR_DESTRUCTION | KIRA_MG_PFLAVOR_CONTEXT, 1ULL) ||
+        mg_gp_guard_flavor_valid(KIRA_MG_PFLAVOR_NONE, 1ULL) ||
+        mg_gp_guard_flavor_valid(KIRA_MG_PFLAVOR_ALL << 1, 1ULL) ||
+        mg_gp_guard_flavor_valid(KIRA_MG_PFLAVOR_CONTEXT, 0ULL)) {
+        return -115;
+    }
+    if (mg_gp_guard_score_i8(true, true, false, KIRA_MG_DOMAIN_APP_SANDBOX, 0U) != 0 ||
+        mg_gp_guard_score_i8(false, true, false, KIRA_MG_DOMAIN_APP_SANDBOX, 0U) != 50 ||
+        mg_gp_guard_score_i8(true, false, true, KIRA_MG_DOMAIN_APP_SANDBOX, 0U) != 94 ||
+        mg_gp_guard_score_i8(false, false, true, KIRA_MG_DOMAIN_APP_SANDBOX, 127U) != 127) {
+        return -116;
+    }
+
+    mg_gp_arena_t gpl;
+    if (mg_gp_arena_init(&gpl, KIRA_HUGEPAGE_SIZE, 32U, 80U, true) != 0) {
+        return -117;
+    }
+    uint64_t gpl_gen = 0ULL;
+    uint64_t ctx_a = 0xCAFEBABE11223344ULL;
+    uint64_t ctx_b = 0xCAFEBABE55667788ULL;
+    if (mg_gp_register(&gpl, 0x404U, 4242U,
+                       KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE,
+                       KIRA_MG_DOMAIN_APP_SANDBOX,
+                       KIRA_MG_PFLAG_NONE, 0ULL, &gpl_gen) != 0) {
+        mg_gp_arena_destroy(&gpl);
+        return -118;
+    }
+    /* Invalid flavor and zero context bind must fail closed */
+    if (mg_gp_guard_context_bind(&gpl, 0x404U, gpl_gen,
+                                 KIRA_MG_PFLAVOR_NONE, ctx_a,
+                                 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                 NULL, &ts) == KIRA_MG_ALLOW ||
+        mg_gp_guard_context_bind(&gpl, 0x404U, gpl_gen,
+                                 KIRA_MG_PFLAVOR_DESTRUCTION, 0ULL,
+                                 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                 NULL, &ts) == KIRA_MG_ALLOW) {
+        mg_gp_arena_destroy(&gpl);
+        return -119;
+    }
+    /* Valid bind */
+    if (mg_gp_guard_context_bind(&gpl, 0x404U, gpl_gen,
+                                 KIRA_MG_PFLAVOR_DESTRUCTION | KIRA_MG_PFLAVOR_CONTEXT,
+                                 ctx_a, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                 NULL, &ts) != KIRA_MG_ALLOW) {
+        mg_gp_arena_destroy(&gpl);
+        return -120;
+    }
+    /* Mismatched re-guard context and mismatched unbind context must fail closed */
+    if (mg_gp_guard_context_bind(&gpl, 0x404U, gpl_gen,
+                                 KIRA_MG_PFLAVOR_IMMOBILE, ctx_b,
+                                 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                 NULL, &ts) == KIRA_MG_ALLOW ||
+        mg_gp_guard_context_unbind(&gpl, 0x404U, gpl_gen,
+                                   KIRA_MG_PFLAVOR_DESTRUCTION, ctx_b,
+                                   4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                   NULL, &ts) == KIRA_MG_ALLOW) {
+        mg_gp_arena_destroy(&gpl);
+        return -121;
+    }
+    /* Valid unbind, followed by double-unguard rejection on both unbind and POP_UNPIN */
+    if (mg_gp_guard_context_unbind(&gpl, 0x404U, gpl_gen,
+                                   KIRA_MG_PFLAVOR_DESTRUCTION | KIRA_MG_PFLAVOR_CONTEXT,
+                                   ctx_a, 4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                   NULL, &ts) != KIRA_MG_ALLOW) {
+        mg_gp_arena_destroy(&gpl);
+        return -122;
+    }
+    if (mg_gp_guard_context_unbind(&gpl, 0x404U, gpl_gen,
+                                   KIRA_MG_PFLAVOR_DESTRUCTION, ctx_a,
+                                   4242U, KIRA_MG_DOMAIN_APP_SANDBOX,
+                                   NULL, &ts) == KIRA_MG_ALLOW ||
+        mg_gp_transition(&gpl, 0x404U, gpl_gen, ctx_a, 0U,
+                         KIRA_MG_DOMAIN_SIP_SYSTEM, KIRA_MG_POP_UNPIN,
+                         NULL, &ts) == KIRA_MG_ALLOW) {
+        mg_gp_arena_destroy(&gpl);
+        return -123;
+    }
+    uint32_t gpl_verified = 0U;
+    if (!mg_gp_verify_digest_chain(&gpl, &gpl_verified) || gpl_verified != 6U) {
+        mg_gp_arena_destroy(&gpl);
+        return -124;
+    }
+    mg_gp_arena_destroy(&gpl);
+    if (gpl.buf.ptr != NULL || gpl.buf.mapped_len != 0U || gpl.usable_bytes != 0U) {
+        return -125;
     }
 
     return 0;

@@ -2016,8 +2016,9 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
                     found_entry = true;
                     break;
                 }
-            } else if (slice->unixthread_pc >= ms->vmaddr &&
-                       (slice->unixthread_pc - ms->vmaddr) < ms->vmsize) {
+            } else if (ms->filesize > 0ULL &&
+                       slice->unixthread_pc >= ms->vmaddr &&
+                       (slice->unixthread_pc - ms->vmaddr) < ms->filesize) {
                 if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
                     (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
                     kira_macho_free_exec_arena(out_arena);
@@ -2244,8 +2245,9 @@ const void *kira_macho_exec_arena_entry_ptr(const kira_macho_exec_arena_t *arena
     for (uint32_t i = 0U; i < arena->mapped_count && i < KIRA_MACHO_MAX_SEGMENTS; i++) {
         const kira_macho_mapped_seg_t *ms = &arena->mapped_segs[i];
         if (ms->vmsize > 0ULL &&
+            ms->filesize > 0ULL &&
             arena->entry_arena_off >= ms->arena_offset &&
-            (arena->entry_arena_off - ms->arena_offset) < ms->vmsize) {
+            (arena->entry_arena_off - ms->arena_offset) < ms->filesize) {
             if ((ms->initprot & KIRA_MACHO_VM_PROT_EXECUTE) != 0U &&
                 (ms->initprot & KIRA_MACHO_VM_PROT_WRITE) == 0U) {
                 entry_ok = true;
@@ -3476,8 +3478,9 @@ static int kira_macho_validate_arena_layout(const kira_macho_slice_t *slice,
                     candidate = seg->vmaddr + (slice->entryoff - seg->fileoff);
                     matched = true;
                 }
-            } else if (slice->unixthread_pc >= seg->vmaddr &&
-                       (slice->unixthread_pc - seg->vmaddr) < seg->vmsize) {
+            } else if (seg->filesize > 0ULL &&
+                       slice->unixthread_pc >= seg->vmaddr &&
+                       (slice->unixthread_pc - seg->vmaddr) < seg->filesize) {
                 candidate = slice->unixthread_pc;
                 matched = true;
             }
@@ -4549,6 +4552,57 @@ int kira_macho_selftest(void) {
         if (kira_macho_apply_chained_fixups(&cf_slice, cf_img, sizeof(cf_img), 0ULL,
                                             NULL, NULL, NULL) != KIRA_MACHO_ERR_LINKEDIT) {
             return -61;
+        }
+    }
+
+    /* Regression check: LC_UNIXTHREAD entry PC must lie within file-backed RX bytes */
+    {
+        uint8_t ut_img[512];
+        memset(ut_img, 0, sizeof(ut_img));
+        kira_macho_slice_t ut_slice;
+        memset(&ut_slice, 0, sizeof(ut_slice));
+        ut_slice.cputype             = KIRA_MACHO_CPU_TYPE_ARM64;
+        ut_slice.cpusubtype          = KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL;
+        ut_slice.filetype            = KIRA_MACHO_MH_EXECUTE;
+        ut_slice.flags               = KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION;
+        ut_slice.total_segment_count = 1U;
+        ut_slice.segment_count       = 1U;
+        ut_slice.has_unixthread      = true;
+        ut_slice.unixthread_flavor   = KIRA_MACHO_ARM_THREAD_STATE64;
+        ut_slice.unixthread_pc       = 0x100000100ULL; /* inside [0, 512) file-backed */
+        ut_slice.linkedit_contained  = true;
+
+        memcpy(ut_slice.segments[0].segname, "__TEXT", 7U);
+        ut_slice.segments[0].vmaddr   = 0x100000000ULL;
+        ut_slice.segments[0].vmsize   = 0x4000ULL;
+        ut_slice.segments[0].fileoff  = 0ULL;
+        ut_slice.segments[0].filesize = 512ULL;
+        ut_slice.segments[0].maxprot  = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE;
+        ut_slice.segments[0].initprot = KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE;
+
+        uint64_t ut_span = 0ULL, ut_entry = 0ULL, ut_dig = 0ULL;
+        kira_macho_exec_arena_t ut_arena;
+        if (kira_macho_validate_arena_layout(&ut_slice, sizeof(ut_img), 4096ULL,
+                                             &ut_span, &ut_entry, &ut_dig) != KIRA_MACHO_OK ||
+            ut_entry != 0x100000100ULL ||
+            kira_macho_prepare_exec_arena(&ut_slice, ut_img, sizeof(ut_img), &ut_arena) != KIRA_MACHO_OK) {
+            return -62;
+        }
+        /* Forged entry_arena_off in zero-fill tail must fail closed in entry_ptr */
+        ut_arena.entry_arena_off = 512ULL;
+        if (kira_macho_exec_arena_entry_ptr(&ut_arena) != NULL) {
+            kira_macho_free_exec_arena(&ut_arena);
+            return -63;
+        }
+        kira_macho_free_exec_arena(&ut_arena);
+
+        /* LC_UNIXTHREAD PC in zero-fill tail (>= filesize, < vmsize) must fail closed */
+        ut_slice.unixthread_pc = 0x100000200ULL;
+        if (kira_macho_validate_arena_layout(&ut_slice, sizeof(ut_img), 4096ULL,
+                                             &ut_span, &ut_entry, &ut_dig) != KIRA_MACHO_ERR_MAIN_BOUNDS ||
+            kira_macho_prepare_exec_arena(&ut_slice, ut_img, sizeof(ut_img), &ut_arena) != KIRA_MACHO_ERR_MAIN_BOUNDS) {
+            kira_macho_free_exec_arena(&ut_arena);
+            return -64;
         }
     }
 

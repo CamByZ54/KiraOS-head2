@@ -516,7 +516,10 @@ static uint32_t arena_fnv1a_svc(const char *s) {
 /*
  * Locate and validate the trailing auxiliary metadata block in a Mach arena.
  * requires:   none (returns NULL if arena is uninitialized or corrupt).
- * ensures:    returns pointer to verified kira_mach_arena_aux_t within backing bounds, or NULL.
+ * ensures:    returns pointer to verified kira_mach_arena_aux_t whose header magic,
+ *             power-of-two svc_hash_cap, free-stack tops, and full trailing slab
+ *             (port free stack, OOL free stack, service hash table) fit within
+ *             backing.mapped_len without overflow; otherwise returns NULL.
  * terminates: O(1)
  * effects:    none (read-only).
  */
@@ -545,7 +548,28 @@ static kira_mach_arena_aux_t *arena_get_aux(const kira_mach_arena_t *arena) {
     }
     kira_mach_arena_aux_t *aux =
         (kira_mach_arena_aux_t *)((uint8_t *)arena->backing.ptr + aux_offset);
-    if (aux->magic != KIRA_MACH_ARENA_AUX_MAGIC) {
+    if (aux->magic != KIRA_MACH_ARENA_AUX_MAGIC ||
+        aux->pad != 0u ||
+        aux->port_free_top > arena->port_capacity ||
+        aux->ool_free_top > arena->ool_capacity ||
+        !kira_huge_truss_is_pow2((size_t)aux->svc_hash_cap)) {
+        return NULL;
+    }
+    size_t u32_count = (size_t)arena->port_capacity + (size_t)arena->ool_capacity;
+    if (u32_count < (size_t)arena->port_capacity ||
+        u32_count > SIZE_MAX - (size_t)aux->svc_hash_cap) {
+        return NULL;
+    }
+    u32_count += (size_t)aux->svc_hash_cap;
+    if (u32_count > (SIZE_MAX - sizeof(kira_mach_arena_aux_t)) / sizeof(uint32_t)) {
+        return NULL;
+    }
+    size_t total_aux_bytes = sizeof(kira_mach_arena_aux_t) + u32_count * sizeof(uint32_t);
+    if (aux_offset > SIZE_MAX - total_aux_bytes) {
+        return NULL;
+    }
+    if (arena->backing.mapped_len > 0u &&
+        aux_offset + total_aux_bytes > arena->backing.mapped_len) {
         return NULL;
     }
     return aux;
@@ -4435,6 +4459,71 @@ int kira_mach_bridge_selftest(void) {
         digest_a == 0u || digest_a != digest_b || digest_a == digest_c || digest_a == digest_d) {
         kira_mach_bridge_ctx_destroy(&ctx);
         return -42;
+    }
+
+    /* Auxiliary slab invariant hardening: reject corrupted free-stack tops and non-pow2 hash cap */
+    kira_mach_arena_aux_t *chk_aux = arena_get_aux(&ctx.arena);
+    if (chk_aux == NULL) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -43;
+    }
+    uint32_t saved_free_top = chk_aux->port_free_top;
+    chk_aux->port_free_top = ctx.arena.port_capacity + 1u;
+    if (arena_get_aux(&ctx.arena) != NULL) {
+        chk_aux->port_free_top = saved_free_top;
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -44;
+    }
+    chk_aux->port_free_top = saved_free_top;
+    uint32_t saved_hcap = chk_aux->svc_hash_cap;
+    chk_aux->svc_hash_cap = 3u;
+    if (arena_get_aux(&ctx.arena) != NULL) {
+        chk_aux->svc_hash_cap = saved_hcap;
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -45;
+    }
+    chk_aux->svc_hash_cap = saved_hcap;
+
+    /* Stale-generation port handle, oversized descriptor count, overflowing OOL, and valid dispatch */
+    uint32_t stale_p = 0u;
+    if (kira_mach_port_allocate(&ctx.arena, ctx.owner_uid, ctx.owner_pid,
+                                KIRA_MACH_PORT_RIGHT_RECEIVE, &stale_p) != KIRA_MACH_OK ||
+        kira_mach_arena_port_dealloc(&ctx.arena, stale_p, ctx.owner_uid) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -46;
+    }
+    kira_mach_arena_port_t *stale_entry = NULL;
+    if (kira_mach_arena_port_lookup(&ctx.arena, stale_p, &stale_entry) != KIRA_MACH_ERR_GUARD) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -47;
+    }
+    kira_mach_ool_msg_desc_t wrap_desc;
+    memset(&wrap_desc, 0, sizeof(wrap_desc));
+    wrap_desc.type = KIRA_MACH_DESC_OOL;
+    wrap_desc.copy = KIRA_MACH_OOL_VIRTUAL;
+    wrap_desc.address = UINT64_MAX - 8u;
+    wrap_desc.size = 16u;
+    kira_mach_msg_header_t complex_hdr;
+    memset(&complex_hdr, 0, sizeof(complex_hdr));
+    complex_hdr.msgh_bits = KIRA_MACH_MSGH_BITS_COMPLEX | KIRA_MACH_MSG_TYPE_MAKE_SEND;
+    complex_hdr.msgh_size = (uint32_t)(sizeof(complex_hdr) + sizeof(uint32_t) + sizeof(wrap_desc));
+    complex_hdr.msgh_remote_port = svc_p;
+    if (kira_mach_validate_complex_msg(&complex_hdr, (size_t)16u * 1024u * 1024u,
+                                       &wrap_desc, KIRA_MACH_MSG_MAX_DESCS + 1u) != KIRA_MACH_ERR_MSG_SIZE ||
+        kira_mach_validate_ool_desc(&wrap_desc) != KIRA_MACH_ERR_MSG_SIZE) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -48;
+    }
+    kira_mach_msg_header_t valid_hdr;
+    memset(&valid_hdr, 0, sizeof(valid_hdr));
+    valid_hdr.msgh_bits = KIRA_MACH_MSG_TYPE_MAKE_SEND;
+    valid_hdr.msgh_size = (uint32_t)sizeof(valid_hdr);
+    valid_hdr.msgh_remote_port = svc_p;
+    valid_hdr.msgh_id = 0x5100;
+    if (kira_mach_arena_validate_msg(&ctx.arena, &valid_hdr, (size_t)16u * 1024u * 1024u,
+                                     NULL, 0u, false) != KIRA_MACH_OK) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -49;
     }
 
     kira_mach_bridge_ctx_destroy(&ctx);

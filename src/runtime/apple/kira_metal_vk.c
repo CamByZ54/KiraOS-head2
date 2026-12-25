@@ -5263,22 +5263,77 @@ int kira_metal_cmd_ring_init(kira_metal_cmd_ring_t *ring, size_t min_bytes) {
 }
 
 /*
+ * Contract: cmd_ring_invariant_ok
+ *   requires:   none (NULL-safe).
+ *   ensures:    returns true iff ring metadata, modular head/count/tail relationship,
+ *               and hugepage backing pointer/bounds (when mapped) are consistent.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool cmd_ring_invariant_ok(const kira_metal_cmd_ring_t *ring) {
+    size_t expected_tail;
+
+    if (ring == NULL || ring->packets == NULL || ring->capacity == 0U) {
+        return false;
+    }
+    if (ring->backing.mapped_len > 0U) {
+        if (!kira_huge_truss_buf_valid(&ring->backing, KIRA_METAL_CMD_RING_MIN_BYTES) ||
+            ring->backing.ptr != (const void *)ring->packets ||
+            ring->capacity > ring->backing.mapped_len / sizeof(kira_metal_cmd_packet_t)) {
+            return false;
+        }
+    }
+    if (ring->head >= ring->capacity ||
+        ring->tail >= ring->capacity ||
+        ring->count > ring->capacity) {
+        return false;
+    }
+    expected_tail = (ring->count < (ring->capacity - ring->head))
+                        ? (ring->head + ring->count)
+                        : (ring->count - (ring->capacity - ring->head));
+    return expected_tail == ring->tail;
+}
+
+/*
+ * Contract: buffer_binding_offset_ok
+ *   requires:   align_bytes is a non-zero power of two.
+ *   ensures:    returns true iff offset <= byte_length and offset is aligned to align_bytes.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool buffer_binding_offset_ok(uint64_t offset,
+                                     uint64_t byte_length,
+                                     uint64_t align_bytes) {
+    if (align_bytes == 0ULL || (align_bytes & (align_bytes - 1ULL)) != 0ULL) {
+        return false;
+    }
+    if (offset > byte_length) {
+        return false;
+    }
+    return (offset & (align_bytes - 1ULL)) == 0ULL;
+}
+
+/*
  * Contract: kira_metal_cmd_ring_push
  *   requires:   ring != NULL, ring->packets != NULL, pkt != NULL.
- *   ensures:    appends *pkt to tail or returns KIRA_METAL_ERR_TOO_MANY if full.
+ *   ensures:    appends *pkt to tail iff ring invariant holds, ring is not full,
+ *               and total_pushed does not overflow.
  *   terminates: O(1)
- *   effects:    mutates *ring.
+ *   effects:    mutates *ring on success only.
  */
 int kira_metal_cmd_ring_push(kira_metal_cmd_ring_t *ring,
                              const kira_metal_cmd_packet_t *pkt) {
     if (ring == NULL || ring->packets == NULL || ring->capacity == 0U || pkt == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (ring->head >= ring->capacity || ring->tail >= ring->capacity) {
+    if (!cmd_ring_invariant_ok(ring)) {
         return KIRA_METAL_ERR_BOUNDS;
     }
     if (ring->count >= ring->capacity) {
         return KIRA_METAL_ERR_TOO_MANY;
+    }
+    if (ring->total_pushed == UINT64_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
     }
     ring->packets[ring->tail] = *pkt;
     ring->tail = (ring->tail + 1U) % ring->capacity;
@@ -5290,22 +5345,27 @@ int kira_metal_cmd_ring_push(kira_metal_cmd_ring_t *ring,
 /*
  * Contract: kira_metal_cmd_ring_pop
  *   requires:   ring != NULL, ring->packets != NULL, out_pkt != NULL.
- *   ensures:    pops oldest packet into *out_pkt or returns KIRA_METAL_ERR_TRUNCATED if empty.
+ *   ensures:    pops oldest packet into *out_pkt iff ring invariant holds, count > 0,
+ *               and total_popped does not overflow; zeroes *out_pkt on error.
  *   terminates: O(1)
- *   effects:    mutates *ring and writes *out_pkt.
+ *   effects:    mutates *ring on success and writes *out_pkt.
  */
 int kira_metal_cmd_ring_pop(kira_metal_cmd_ring_t *ring,
                             kira_metal_cmd_packet_t *out_pkt) {
     if (ring == NULL || ring->packets == NULL || ring->capacity == 0U || out_pkt == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (ring->head >= ring->capacity || ring->tail >= ring->capacity) {
+    if (!cmd_ring_invariant_ok(ring)) {
         memset(out_pkt, 0, sizeof(*out_pkt));
         return KIRA_METAL_ERR_BOUNDS;
     }
     if (ring->count == 0U) {
         memset(out_pkt, 0, sizeof(*out_pkt));
         return KIRA_METAL_ERR_TRUNCATED;
+    }
+    if (ring->total_popped == UINT64_MAX) {
+        memset(out_pkt, 0, sizeof(*out_pkt));
+        return KIRA_METAL_ERR_OVERFLOW;
     }
     *out_pkt = ring->packets[ring->head];
     ring->head = (ring->head + 1U) % ring->capacity;
@@ -5472,18 +5532,23 @@ int kira_metal_render_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
 /*
  * Contract: kira_metal_render_encoder_set_pipeline
  *   requires:   enc != NULL, dev != NULL, !enc->ended.
- *   ensures:    validates render PSO handle and records SET_RENDER_PSO packet.
+ *   ensures:    validates CMDBUF_ENCODING and render PSO handle; updates enc->bound_pso
+ *               only after SET_RENDER_PSO is committed to the ring.
  *   terminates: O(1)
- *   effects:    mutates *enc and command ring.
+ *   effects:    mutates *enc and command ring on success only.
  */
 int kira_metal_render_encoder_set_pipeline(kira_metal_render_encoder_t *enc,
                                            const kira_metal_device_t *dev,
                                            kira_metal_handle_t render_pso_handle) {
     kira_metal_cmd_packet_t pkt;
+    int rc;
+
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     if (lookup_render_pso(dev, render_pso_handle) == NULL) {
@@ -5493,16 +5558,20 @@ int kira_metal_render_encoder_set_pipeline(kira_metal_render_encoder_t *enc,
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_SET_RENDER_PSO;
     pkt.args[0] = (uint64_t)render_pso_handle;
-    enc->bound_pso = render_pso_handle;
-    return kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    rc = kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    if (rc == KIRA_METAL_OK) {
+        enc->bound_pso = render_pso_handle;
+    }
+    return rc;
 }
 
 /*
  * Contract: kira_metal_render_encoder_set_vertex_buffer
  *   requires:   enc != NULL, dev != NULL, index < KIRA_METAL_MAX_BUFFERS.
- *   ensures:    bounds-checks slot and offset <= buffer length, records SET_VERTEX_BUF packet.
+ *   ensures:    validates CMDBUF_ENCODING, slot bounds, handle, and 4-byte aligned
+ *               offset <= byte_length; updates bound buffer state only on push success.
  *   terminates: O(1)
- *   effects:    mutates *enc and command ring.
+ *   effects:    mutates *enc and command ring on success only.
  */
 int kira_metal_render_encoder_set_vertex_buffer(kira_metal_render_encoder_t *enc,
                                                 const kira_metal_device_t *dev,
@@ -5511,11 +5580,14 @@ int kira_metal_render_encoder_set_vertex_buffer(kira_metal_render_encoder_t *enc
                                                 uint32_t index) {
     const kira_metal_buffer_t *buf;
     kira_metal_cmd_packet_t pkt;
+    int rc;
 
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     if (index >= KIRA_METAL_MAX_BUFFERS) {
@@ -5525,26 +5597,30 @@ int kira_metal_render_encoder_set_vertex_buffer(kira_metal_render_encoder_t *enc
     if (buf == NULL) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
     }
-    if (offset > buf->byte_length) {
+    if (!buffer_binding_offset_ok(offset, buf->byte_length, 4ULL)) {
         return KIRA_METAL_ERR_BOUNDS;
     }
 
-    enc->bound_buffers[index]        = buf_handle;
-    enc->bound_buffer_offsets[index] = offset;
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_SET_VERTEX_BUF;
     pkt.args[0] = (uint64_t)buf_handle;
     pkt.args[1] = offset;
     pkt.args[2] = (uint64_t)index;
-    return kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    rc = kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    if (rc == KIRA_METAL_OK) {
+        enc->bound_buffers[index]        = buf_handle;
+        enc->bound_buffer_offsets[index] = offset;
+    }
+    return rc;
 }
 
 /*
  * Contract: kira_metal_render_encoder_set_fragment_texture
  *   requires:   enc != NULL, dev != NULL, index < KIRA_METAL_MAX_TEXTURES.
- *   ensures:    bounds-checks texture handle and slot, records SET_FRAG_TEX packet.
+ *   ensures:    validates CMDBUF_ENCODING, texture handle, and slot bounds;
+ *               updates enc->bound_textures[index] only on push success.
  *   terminates: O(1)
- *   effects:    mutates *enc and command ring.
+ *   effects:    mutates *enc and command ring on success only.
  */
 int kira_metal_render_encoder_set_fragment_texture(kira_metal_render_encoder_t *enc,
                                                    const kira_metal_device_t *dev,
@@ -5552,11 +5628,14 @@ int kira_metal_render_encoder_set_fragment_texture(kira_metal_render_encoder_t *
                                                    uint32_t index) {
     const kira_metal_texture_t *tex;
     kira_metal_cmd_packet_t pkt;
+    int rc;
 
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_RENDER) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     if (index >= KIRA_METAL_MAX_TEXTURES) {
@@ -5567,12 +5646,15 @@ int kira_metal_render_encoder_set_fragment_texture(kira_metal_render_encoder_t *
         return KIRA_METAL_ERR_INVALID_HANDLE;
     }
 
-    enc->bound_textures[index] = tex_handle;
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_SET_FRAG_TEX;
     pkt.args[0] = (uint64_t)tex_handle;
     pkt.args[1] = (uint64_t)index;
-    return kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    rc = kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    if (rc == KIRA_METAL_OK) {
+        enc->bound_textures[index] = tex_handle;
+    }
+    return rc;
 }
 
 /*
@@ -5684,18 +5766,23 @@ int kira_metal_compute_encoder_begin(kira_metal_cmd_buffer_t *cmd_buf,
 /*
  * Contract: kira_metal_compute_encoder_set_pipeline
  *   requires:   enc != NULL, dev != NULL, !enc->ended.
- *   ensures:    validates compute PSO handle and records SET_COMPUTE_PSO packet.
+ *   ensures:    validates CMDBUF_ENCODING and compute PSO handle; updates enc->bound_pso
+ *               only after SET_COMPUTE_PSO is committed to the ring.
  *   terminates: O(1)
- *   effects:    mutates *enc and command ring.
+ *   effects:    mutates *enc and command ring on success only.
  */
 int kira_metal_compute_encoder_set_pipeline(kira_metal_compute_encoder_t *enc,
                                             const kira_metal_device_t *dev,
                                             kira_metal_handle_t compute_pso_handle) {
     kira_metal_cmd_packet_t pkt;
+    int rc;
+
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     if (lookup_compute_pso(dev, compute_pso_handle) == NULL) {
@@ -5705,16 +5792,20 @@ int kira_metal_compute_encoder_set_pipeline(kira_metal_compute_encoder_t *enc,
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_SET_COMPUTE_PSO;
     pkt.args[0] = (uint64_t)compute_pso_handle;
-    enc->bound_pso = compute_pso_handle;
-    return kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    rc = kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    if (rc == KIRA_METAL_OK) {
+        enc->bound_pso = compute_pso_handle;
+    }
+    return rc;
 }
 
 /*
  * Contract: kira_metal_compute_encoder_set_buffer
  *   requires:   enc != NULL, dev != NULL, index < KIRA_METAL_MAX_BUFFERS.
- *   ensures:    bounds-checks buffer slot and offset, records SET_COMPUTE_BUF packet.
+ *   ensures:    validates CMDBUF_ENCODING, slot bounds, handle, and 4-byte aligned
+ *               offset <= byte_length; updates bound buffer state only on push success.
  *   terminates: O(1)
- *   effects:    mutates *enc and command ring.
+ *   effects:    mutates *enc and command ring on success only.
  */
 int kira_metal_compute_encoder_set_buffer(kira_metal_compute_encoder_t *enc,
                                           const kira_metal_device_t *dev,
@@ -5723,11 +5814,14 @@ int kira_metal_compute_encoder_set_buffer(kira_metal_compute_encoder_t *enc,
                                           uint32_t index) {
     const kira_metal_buffer_t *buf;
     kira_metal_cmd_packet_t pkt;
+    int rc;
 
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     if (index >= KIRA_METAL_MAX_BUFFERS) {
@@ -5737,18 +5831,21 @@ int kira_metal_compute_encoder_set_buffer(kira_metal_compute_encoder_t *enc,
     if (buf == NULL) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
     }
-    if (offset > buf->byte_length) {
+    if (!buffer_binding_offset_ok(offset, buf->byte_length, 4ULL)) {
         return KIRA_METAL_ERR_BOUNDS;
     }
 
-    enc->bound_buffers[index]        = buf_handle;
-    enc->bound_buffer_offsets[index] = offset;
     memset(&pkt, 0, sizeof(pkt));
     pkt.opcode  = (uint32_t)KIRA_METAL_CMD_SET_COMPUTE_BUF;
     pkt.args[0] = (uint64_t)buf_handle;
     pkt.args[1] = offset;
     pkt.args[2] = (uint64_t)index;
-    return kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    rc = kira_metal_cmd_ring_push(&enc->cmd_buf->ring, &pkt);
+    if (rc == KIRA_METAL_OK) {
+        enc->bound_buffers[index]        = buf_handle;
+        enc->bound_buffer_offsets[index] = offset;
+    }
+    return rc;
 }
 
 /*
@@ -5863,9 +5960,7 @@ int kira_metal_cmd_queue_submit(kira_metal_device_t *dev,
         cmd_buf->ring.packets == NULL || cmd_buf->ring.capacity == 0U) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
     }
-    if (cmd_buf->ring.head >= cmd_buf->ring.capacity ||
-        cmd_buf->ring.tail >= cmd_buf->ring.capacity ||
-        cmd_buf->ring.count > cmd_buf->ring.capacity) {
+    if (!cmd_ring_invariant_ok(&cmd_buf->ring)) {
         return KIRA_METAL_ERR_BOUNDS;
     }
     if (cmd_buf->active_encoder != KIRA_METAL_ENC_NONE ||
@@ -6370,7 +6465,11 @@ int kira_metal_vk_runtime_selftest(void) {
 
     if (kira_metal_render_encoder_begin(cb, &rp, renc) != KIRA_METAL_OK ||
         kira_metal_render_encoder_set_pipeline(renc, dev, rpso_h) != KIRA_METAL_OK ||
+        kira_metal_render_encoder_set_vertex_buffer(renc, dev, buf_h, 2ULL, 0U) != KIRA_METAL_ERR_BOUNDS ||
+        kira_metal_render_encoder_set_vertex_buffer(renc, dev, buf_h, UINT64_MAX, 0U) != KIRA_METAL_ERR_BOUNDS ||
+        kira_metal_render_encoder_set_vertex_buffer(renc, dev, buf_h, 0ULL, KIRA_METAL_MAX_BUFFERS) != KIRA_METAL_ERR_BOUNDS ||
         kira_metal_render_encoder_set_vertex_buffer(renc, dev, buf_h, 0ULL, 0U) != KIRA_METAL_OK ||
+        kira_metal_render_encoder_set_fragment_texture(renc, dev, tex_h, KIRA_METAL_MAX_TEXTURES) != KIRA_METAL_ERR_BOUNDS ||
         kira_metal_render_encoder_set_fragment_texture(renc, dev, tex_h, 0U) != KIRA_METAL_OK ||
         kira_metal_render_encoder_draw_primitives(renc, 0U, 3U, 1U) != KIRA_METAL_OK ||
         kira_metal_render_encoder_end(renc) != KIRA_METAL_OK) {
@@ -6380,11 +6479,26 @@ int kira_metal_vk_runtime_selftest(void) {
 
     if (kira_metal_compute_encoder_begin(cb, cenc) != KIRA_METAL_OK ||
         kira_metal_compute_encoder_set_pipeline(cenc, dev, cpso_h) != KIRA_METAL_OK ||
+        kira_metal_compute_encoder_set_buffer(cenc, dev, buf_h, 1ULL, 0U) != KIRA_METAL_ERR_BOUNDS ||
+        kira_metal_compute_encoder_set_buffer(cenc, dev, buf_h, UINT64_MAX, 0U) != KIRA_METAL_ERR_BOUNDS ||
+        kira_metal_compute_encoder_set_buffer(cenc, dev, buf_h, 0ULL, KIRA_METAL_MAX_BUFFERS) != KIRA_METAL_ERR_BOUNDS ||
         kira_metal_compute_encoder_set_buffer(cenc, dev, buf_h, 0ULL, 0U) != KIRA_METAL_OK ||
         kira_metal_compute_encoder_dispatch(cenc, dev, 16U, 1U, 1U, 8U, 8U, 1U) != KIRA_METAL_OK ||
         kira_metal_compute_encoder_end(cenc) != KIRA_METAL_OK) {
         rc = -13;
         goto cleanup;
+    }
+
+    /* Fail-closed rejection when ring head/count/tail invariant is violated */
+    {
+        size_t saved_tail = cb->ring.tail;
+        cb->ring.tail = (saved_tail + 1U) % cb->ring.capacity;
+        if (kira_metal_cmd_queue_submit(dev, cb) != KIRA_METAL_ERR_BOUNDS) {
+            cb->ring.tail = saved_tail;
+            rc = -18;
+            goto cleanup;
+        }
+        cb->ring.tail = saved_tail;
     }
 
     if (kira_metal_cmd_queue_submit(dev, bad_cb) != KIRA_METAL_ERR_INVALID_HANDLE ||

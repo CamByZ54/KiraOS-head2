@@ -1028,167 +1028,358 @@ static int bplist_read_str_array(const uint8_t *buf, const bplist_trailer_t *tr,
     return KIRA_PLIST_OK;
 }
 
+typedef struct {
+    uint64_t obj_idx;
+    uint64_t start;
+    uint64_t vals_start;
+    uint64_t count;
+    uint64_t next_i;
+    uint8_t  hi;
+    uint8_t  phase; /* 0 = dict key / array or set elem, 1 = dict value */
+} bplist_dfs_frame_t;
+
+_Static_assert(sizeof(bplist_dfs_frame_t) * KIRA_PLIST_MAX_DEPTH < 4096u,
+               "bplist iterative validation stack must stay well below 64 KiB");
+
+/*
+ * Contract: bplist_check_dup_refs
+ *   requires:   buf != NULL, ref_sz in {1, 2, 4, 8},
+ *               buf[start .. start + count * ref_sz - 1] is in bounds.
+ *   ensures:    returns KIRA_PLIST_OK iff all count references are pairwise distinct
+ *               and strictly < num_objects; returns KIRA_PLIST_ERR_OVERFLOW on OOB ref
+ *               and KIRA_PLIST_ERR_FORMAT on duplicate ref.
+ *   terminates: O(count^2) for count <= 64; O(count) expected with bounded linear
+ *               probing in a power-of-two table (2 MiB MADV_HUGEPAGE arena for large
+ *               tables, no 4 MiB cap) for count > 64.
+ *   effects:    allocates and frees a temporary hash table iff count > 64.
+ */
+static int bplist_check_dup_refs(const uint8_t *buf, uint64_t start,
+                                 uint64_t count, uint8_t ref_sz,
+                                 uint64_t num_objects) {
+    if (buf == NULL || !valid_int_width(ref_sz)) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (count == 0u) {
+        return KIRA_PLIST_OK;
+    }
+    if (count == 1u) {
+        uint64_t r0 = read_be_uint(buf + start, ref_sz);
+        return (r0 < num_objects) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (count <= 64u) {
+        for (uint64_t i = 0u; i < count; i++) {
+            uint64_t ri = read_be_uint(buf + start + i * (uint64_t)ref_sz, ref_sz);
+            if (ri >= num_objects) {
+                return KIRA_PLIST_ERR_OVERFLOW;
+            }
+            for (uint64_t j = i + 1u; j < count; j++) {
+                uint64_t rj = read_be_uint(buf + start + j * (uint64_t)ref_sz, ref_sz);
+                if (rj == ri) {
+                    return KIRA_PLIST_ERR_FORMAT;
+                }
+            }
+        }
+        return KIRA_PLIST_OK;
+    }
+
+    /* Power-of-two open-addressed table at <= 50% load factor */
+    if (count > (UINT64_MAX >> 2u)) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t cap = 128u;
+    size_t target = (size_t)(count * 2u);
+    while (cap < target) {
+        if (cap > (SIZE_MAX >> 1u)) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        cap <<= 1u;
+    }
+    if (cap > (SIZE_MAX / sizeof(uint64_t))) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t table_bytes = cap * sizeof(uint64_t);
+    kira_huge_buf_t hbuf = { NULL, 0u, false };
+    int rc = (table_bytes >= KIRA_HUGEPAGE_SIZE)
+                 ? plist_stage_arena_alloc(table_bytes, true, &hbuf)
+                 : (kira_huge_alloc(table_bytes, true, &hbuf)
+                        ? KIRA_PLIST_OK
+                        : KIRA_PLIST_ERR_OVERFLOW);
+    if (rc != KIRA_PLIST_OK || hbuf.ptr == NULL) {
+        kira_huge_free(&hbuf);
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+
+    uint64_t *slots = (uint64_t *)hbuf.ptr;
+    size_t mask = cap - 1u;
+    /* Store (ref + 1) so 0 means empty slot; safe because ref < num_objects <= KIRA_PLIST_MAX_OBJS */
+    for (uint64_t i = 0u; i < count; i++) {
+        uint64_t r = read_be_uint(buf + start + i * (uint64_t)ref_sz, ref_sz);
+        if (r >= num_objects) {
+            kira_huge_free(&hbuf);
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        uint64_t key = r + 1u;
+        size_t pos = (size_t)((r * UINT64_C(11400714819323198485)) >> 32u) & mask;
+        for (size_t probe = 0u; probe < cap; probe++) {
+            uint64_t cur = slots[pos];
+            if (cur == 0u) {
+                slots[pos] = key;
+                break;
+            }
+            if (cur == key) {
+                kira_huge_free(&hbuf);
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+    kira_huge_free(&hbuf);
+    return KIRA_PLIST_OK;
+}
+
 /*
  * Contract: bplist_validate_obj
  *   requires:   buf != NULL, tr != NULL, vctx != NULL, vctx->state != NULL.
- *   ensures:    recursively validates object graph reachable from obj_idx in O(V + E)
- *               using 2-bit gray/black cycle/DAG tracking; rejects cycles and depth >
+ *   ensures:    iteratively validates the object graph reachable from obj_idx in O(V + E)
+ *               using an explicit bounded stack of size KIRA_PLIST_MAX_DEPTH and 2-bit
+ *               gray/black cycle/DAG tracking; rejects cycles and depth >
  *               KIRA_PLIST_MAX_DEPTH with KIRA_PLIST_ERR_DEPTH, bounds/count errors with
- *               KIRA_PLIST_ERR_OVERFLOW/TRUNCATED, and malformed markers/strings with
- *               KIRA_PLIST_ERR_FORMAT.
- *   terminates: bounded by tr->num_objects and KIRA_PLIST_MAX_DEPTH.
- *   effects:    updates vctx->state.
+ *               KIRA_PLIST_ERR_OVERFLOW/TRUNCATED, duplicate set/dict-key references and
+ *               malformed markers/strings with KIRA_PLIST_ERR_FORMAT.
+ *   terminates: bounded by tr->num_objects, total container edges, and KIRA_PLIST_MAX_DEPTH.
+ *   effects:    updates vctx->state, vctx->visited_nodes, vctx->traversed_edges, vctx->max_depth.
  */
 static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
                                uint64_t obj_idx, uint32_t depth, bplist_val_ctx_t *vctx) {
     if (buf == NULL || tr == NULL || vctx == NULL || vctx->state == NULL) {
         return KIRA_PLIST_ERR_INVAL;
     }
-    if (obj_idx >= tr->num_objects) {
-        return KIRA_PLIST_ERR_OVERFLOW;
-    }
-    uint8_t st = bplist_val_get_state(vctx, obj_idx);
-    if (st == 1u) {
-        return KIRA_PLIST_ERR_DEPTH;
-    }
-    if (depth > KIRA_PLIST_MAX_DEPTH) {
-        return KIRA_PLIST_ERR_DEPTH;
-    }
-    if (st == 2u) {
-        return KIRA_PLIST_OK;
-    }
 
-    if (depth > vctx->max_depth) {
-        vctx->max_depth = depth;
-    }
-    if (vctx->visited_nodes < UINT64_MAX) {
-        vctx->visited_nodes++;
-    }
-    bplist_val_set_state(vctx, obj_idx, 1u);
+    bplist_dfs_frame_t stack[KIRA_PLIST_MAX_DEPTH];
+    uint32_t sp = 0u;
+    uint64_t cur_idx = obj_idx;
+    uint32_t cur_depth = depth;
+    bool descending = true;
 
-    uint64_t off = 0;
-    int rc = bplist_get_offset(buf, tr, obj_idx, &off);
-    if (rc != KIRA_PLIST_OK) {
-        return rc;
-    }
-    uint64_t limit = tr->offset_table_offset;
-    uint8_t marker = buf[off];
-    uint8_t hi = (uint8_t)(marker & 0xF0u);
-    uint8_t lo = (uint8_t)(marker & 0x0Fu);
-    uint64_t pos = off + 1u;
-
-    switch (hi) {
-        case 0x00u:
-            if (lo != 0x00u && lo != 0x08u && lo != 0x09u && lo != 0x0Fu) {
-                return KIRA_PLIST_ERR_FORMAT;
-            }
-            rc = KIRA_PLIST_OK;
-            break;
-        case 0x10u: {
-            if (lo > 4u) {
+    for (;;) {
+        if (descending) {
+            if (cur_idx >= tr->num_objects) {
                 return KIRA_PLIST_ERR_OVERFLOW;
             }
-            uint64_t n = (uint64_t)1u << lo;
-            rc = (n <= limit - pos) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_TRUNCATED;
-            break;
-        }
-        case 0x20u: {
-            if (lo != 2u && lo != 3u) {
-                return KIRA_PLIST_ERR_FORMAT;
+            uint8_t st = bplist_val_get_state(vctx, cur_idx);
+            if (st == 1u) {
+                return KIRA_PLIST_ERR_DEPTH;
             }
-            uint64_t n = (uint64_t)1u << lo;
-            rc = (n <= limit - pos) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_TRUNCATED;
-            break;
-        }
-        case 0x30u:
-            if (lo != 0x03u) {
-                return KIRA_PLIST_ERR_FORMAT;
+            if (cur_depth > KIRA_PLIST_MAX_DEPTH) {
+                return KIRA_PLIST_ERR_DEPTH;
             }
-            rc = (8u <= limit - pos) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_TRUNCATED;
-            break;
-        case 0x40u: {
-            uint64_t count = 0, start = 0;
-            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
-            if (rc != KIRA_PLIST_OK) return rc;
-            rc = (count <= limit - start) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_TRUNCATED;
-            break;
-        }
-        case 0x50u: {
-            uint64_t count = 0, start = 0;
-            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
-            if (rc != KIRA_PLIST_OK) return rc;
-            if (count > limit - start) return KIRA_PLIST_ERR_TRUNCATED;
-            rc = utf8_validate_buf(buf + start, (size_t)count);
-            break;
-        }
-        case 0x60u: {
-            uint64_t count = 0, start = 0;
-            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
-            if (rc != KIRA_PLIST_OK) return rc;
-            if (count > (limit - start) / 2u) return KIRA_PLIST_ERR_TRUNCATED;
-            rc = bplist_validate_utf16be(buf + start, count);
-            break;
-        }
-        case 0x80u: {
-            uint64_t n = (uint64_t)lo + 1u;
-            rc = (n <= limit - pos) ? KIRA_PLIST_OK : KIRA_PLIST_ERR_TRUNCATED;
-            break;
-        }
-        case 0xA0u:
-        case 0xC0u: {
-            uint64_t count = 0, start = 0;
-            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
-            if (rc != KIRA_PLIST_OK) return rc;
-            uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (ref_sz == 0u || count > tr->num_objects ||
-                count > (limit - start) / ref_sz) {
-                return KIRA_PLIST_ERR_OVERFLOW;
+            if (st == 2u) {
+                descending = false;
+                continue;
             }
-            for (uint64_t i = 0; i < count; i++) {
-                if (vctx->traversed_edges < UINT64_MAX) {
-                    vctx->traversed_edges++;
+
+            if (cur_depth > vctx->max_depth) {
+                vctx->max_depth = cur_depth;
+            }
+            if (vctx->visited_nodes < UINT64_MAX) {
+                vctx->visited_nodes++;
+            }
+            bplist_val_set_state(vctx, cur_idx, 1u);
+
+            uint64_t off = 0u;
+            int rc = bplist_get_offset(buf, tr, cur_idx, &off);
+            if (rc != KIRA_PLIST_OK) {
+                return rc;
+            }
+            uint64_t limit = tr->offset_table_offset;
+            uint8_t marker = buf[off];
+            uint8_t hi = (uint8_t)(marker & 0xF0u);
+            uint8_t lo = (uint8_t)(marker & 0x0Fu);
+            uint64_t pos = off + 1u;
+
+            switch (hi) {
+                case 0x00u:
+                    if (lo != 0x00u && lo != 0x08u && lo != 0x09u && lo != 0x0Fu) {
+                        return KIRA_PLIST_ERR_FORMAT;
+                    }
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                case 0x10u: {
+                    if (lo > 4u) {
+                        return KIRA_PLIST_ERR_OVERFLOW;
+                    }
+                    uint64_t n = (uint64_t)1u << lo;
+                    if (n > limit - pos) {
+                        return KIRA_PLIST_ERR_TRUNCATED;
+                    }
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
                 }
-                uint64_t ref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
-                rc = bplist_validate_obj(buf, tr, ref, depth + 1u, vctx);
-                if (rc != KIRA_PLIST_OK) return rc;
-            }
-            rc = KIRA_PLIST_OK;
-            break;
-        }
-        case 0xD0u: {
-            uint64_t count = 0, start = 0;
-            rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
-            if (rc != KIRA_PLIST_OK) return rc;
-            uint64_t ref_sz = (uint64_t)tr->object_ref_size;
-            if (ref_sz == 0u || count > tr->num_objects ||
-                count > (limit - start) / (2u * ref_sz)) {
-                return KIRA_PLIST_ERR_OVERFLOW;
-            }
-            uint64_t vals_start = start + count * ref_sz;
-            for (uint64_t i = 0; i < count; i++) {
-                if (vctx->traversed_edges <= UINT64_MAX - 2u) {
-                    vctx->traversed_edges += 2u;
-                } else {
-                    vctx->traversed_edges = UINT64_MAX;
+                case 0x20u: {
+                    if (lo != 2u && lo != 3u) {
+                        return KIRA_PLIST_ERR_FORMAT;
+                    }
+                    uint64_t n = (uint64_t)1u << lo;
+                    if (n > limit - pos) {
+                        return KIRA_PLIST_ERR_TRUNCATED;
+                    }
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
                 }
-                uint64_t kref = read_be_uint(buf + start + i * ref_sz, tr->object_ref_size);
-                uint64_t vref = read_be_uint(buf + vals_start + i * ref_sz, tr->object_ref_size);
-                rc = bplist_validate_obj(buf, tr, kref, depth + 1u, vctx);
-                if (rc != KIRA_PLIST_OK) return rc;
-                rc = bplist_validate_obj(buf, tr, vref, depth + 1u, vctx);
-                if (rc != KIRA_PLIST_OK) return rc;
+                case 0x30u:
+                    if (lo != 0x03u) {
+                        return KIRA_PLIST_ERR_FORMAT;
+                    }
+                    if (8u > limit - pos) {
+                        return KIRA_PLIST_ERR_TRUNCATED;
+                    }
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                case 0x40u: {
+                    uint64_t count = 0u, start = 0u;
+                    rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    if (count > limit - start) return KIRA_PLIST_ERR_TRUNCATED;
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                }
+                case 0x50u: {
+                    uint64_t count = 0u, start = 0u;
+                    rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    if (count > limit - start) return KIRA_PLIST_ERR_TRUNCATED;
+                    rc = utf8_validate_buf(buf + start, (size_t)count);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                }
+                case 0x60u: {
+                    uint64_t count = 0u, start = 0u;
+                    rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    if (count > (limit - start) / 2u) return KIRA_PLIST_ERR_TRUNCATED;
+                    rc = bplist_validate_utf16be(buf + start, count);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                }
+                case 0x80u: {
+                    uint64_t n = (uint64_t)lo + 1u;
+                    if (n > limit - pos) return KIRA_PLIST_ERR_TRUNCATED;
+                    bplist_val_set_state(vctx, cur_idx, 2u);
+                    descending = false;
+                    break;
+                }
+                case 0xA0u:
+                case 0xC0u: {
+                    uint64_t count = 0u, start = 0u;
+                    rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    uint64_t ref_sz = (uint64_t)tr->object_ref_size;
+                    if (ref_sz == 0u || count > tr->num_objects ||
+                        count > (limit - start) / ref_sz) {
+                        return KIRA_PLIST_ERR_OVERFLOW;
+                    }
+                    if (hi == 0xC0u) {
+                        rc = bplist_check_dup_refs(buf, start, count,
+                                                   tr->object_ref_size, tr->num_objects);
+                        if (rc != KIRA_PLIST_OK) return rc;
+                    }
+                    if (count == 0u) {
+                        bplist_val_set_state(vctx, cur_idx, 2u);
+                        descending = false;
+                    } else if (sp >= KIRA_PLIST_MAX_DEPTH) {
+                        return KIRA_PLIST_ERR_DEPTH;
+                    } else {
+                        stack[sp].obj_idx = cur_idx;
+                        stack[sp].start = start;
+                        stack[sp].vals_start = 0u;
+                        stack[sp].count = count;
+                        stack[sp].next_i = 0u;
+                        stack[sp].hi = hi;
+                        stack[sp].phase = 0u;
+                        sp++;
+                        descending = false;
+                    }
+                    break;
+                }
+                case 0xD0u: {
+                    uint64_t count = 0u, start = 0u;
+                    rc = bplist_read_count(buf, limit, pos, lo, &count, &start);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    uint64_t ref_sz = (uint64_t)tr->object_ref_size;
+                    if (ref_sz == 0u || count > tr->num_objects ||
+                        count > (limit - start) / (2u * ref_sz)) {
+                        return KIRA_PLIST_ERR_OVERFLOW;
+                    }
+                    rc = bplist_check_dup_refs(buf, start, count,
+                                               tr->object_ref_size, tr->num_objects);
+                    if (rc != KIRA_PLIST_OK) return rc;
+                    if (count == 0u) {
+                        bplist_val_set_state(vctx, cur_idx, 2u);
+                        descending = false;
+                    } else if (sp >= KIRA_PLIST_MAX_DEPTH) {
+                        return KIRA_PLIST_ERR_DEPTH;
+                    } else {
+                        stack[sp].obj_idx = cur_idx;
+                        stack[sp].start = start;
+                        stack[sp].vals_start = start + count * ref_sz;
+                        stack[sp].count = count;
+                        stack[sp].next_i = 0u;
+                        stack[sp].hi = hi;
+                        stack[sp].phase = 0u;
+                        sp++;
+                        descending = false;
+                    }
+                    break;
+                }
+                default:
+                    return KIRA_PLIST_ERR_FORMAT;
             }
-            rc = KIRA_PLIST_OK;
-            break;
+            continue;
         }
-        default:
-            return KIRA_PLIST_ERR_FORMAT;
-    }
 
-    if (rc == KIRA_PLIST_OK) {
-        bplist_val_set_state(vctx, obj_idx, 2u);
+        if (sp == 0u) {
+            return KIRA_PLIST_OK;
+        }
+
+        bplist_dfs_frame_t *fr = &stack[sp - 1u];
+        if (fr->next_i >= fr->count) {
+            bplist_val_set_state(vctx, fr->obj_idx, 2u);
+            sp--;
+            continue;
+        }
+
+        uint64_t ref_sz = (uint64_t)tr->object_ref_size;
+        uint64_t ref_off = 0u;
+        if (fr->hi == 0xD0u) {
+            if (fr->phase == 0u) {
+                ref_off = fr->start + fr->next_i * ref_sz;
+                fr->phase = 1u;
+            } else {
+                ref_off = fr->vals_start + fr->next_i * ref_sz;
+                fr->phase = 0u;
+                fr->next_i++;
+            }
+        } else {
+            ref_off = fr->start + fr->next_i * ref_sz;
+            fr->next_i++;
+        }
+
+        if (vctx->traversed_edges < UINT64_MAX) {
+            vctx->traversed_edges++;
+        }
+        cur_idx = read_be_uint(buf + ref_off, tr->object_ref_size);
+        cur_depth = depth + sp;
+        descending = true;
     }
-    return rc;
 }
 
 /*
@@ -1198,6 +1389,7 @@ static int bplist_validate_obj(const uint8_t *buf, const bplist_trailer_t *tr,
  *                 - offset_int_size in {1, 2, 4, 8} (power-of-two width)
  *                 - object_ref_size in {1, 2, 4, 8} (power-of-two width)
  *                 - 0 < num_objects <= KIRA_PLIST_MAX_OBJS
+ *                 - num_objects <= 2^(8 * object_ref_size) when object_ref_size < 8
  *                 - top_object < num_objects
  *                 - 8 < offset_table_offset < body_end (where body_end = len - 32)
  *                 - num_objects <= (body_end - offset_table_offset) / offset_int_size
@@ -1225,6 +1417,12 @@ static int bplist_validate_trailer(const uint8_t trailer32[32], size_t len,
     }
     if (tr->num_objects == 0u || tr->num_objects > KIRA_PLIST_MAX_OBJS) {
         return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (tr->object_ref_size < 8u) {
+        uint64_t max_refs = UINT64_C(1) << (unsigned)(tr->object_ref_size * 8u);
+        if (tr->num_objects > max_refs) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
     }
     if (tr->top_object >= tr->num_objects) {
         return KIRA_PLIST_ERR_OVERFLOW;
@@ -5636,6 +5834,67 @@ int kira_plist_selftest(void) {
     if (kira_plist_parse_buf(bplist_oob_off, sizeof(bplist_oob_off), &info) != KIRA_PLIST_ERR_OVERFLOW) {
         return -41;
     }
+
+    /* Duplicate key references in a bplist00 dict must fail closed with FORMAT */
+    static const uint8_t bplist_dup_dict_key[] = {
+        'b','p','l','i','s','t','0','0',
+        0xD2, 0x01, 0x01, 0x02, 0x02, /* obj 0 @ 8: dict(2) with duplicate key ref 1 */
+        0x51, 'k',                    /* obj 1 @ 13: "k" */
+        0x51, 'v',                    /* obj 2 @ 15: "v" */
+        8, 13, 15,                    /* offset table @ 17 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,3,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,17
+    };
+    if (kira_plist_parse_buf(bplist_dup_dict_key, sizeof(bplist_dup_dict_key), &info) != KIRA_PLIST_ERR_FORMAT) {
+        return -47;
+    }
+
+    /* Duplicate element references in a bplist00 set must fail closed with FORMAT */
+    static const uint8_t bplist_dup_set_ref[] = {
+        'b','p','l','i','s','t','0','0',
+        0xC2, 0x01, 0x01, /* obj 0 @ 8: set(2) with duplicate ref 1 */
+        0x51, 'x',        /* obj 1 @ 11: "x" */
+        8, 11,            /* offset table @ 13 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,2,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,13
+    };
+    if (kira_plist_parse_buf(bplist_dup_set_ref, sizeof(bplist_dup_set_ref), &info) != KIRA_PLIST_ERR_FORMAT) {
+        return -48;
+    }
+
+    /* Trailer with num_objects > 2^(8 * object_ref_size) must fail closed with OVERFLOW */
+    uint8_t unaddr_tr[32];
+    memset(unaddr_tr, 0, sizeof(unaddr_tr));
+    unaddr_tr[6] = 2u;
+    unaddr_tr[7] = 1u; /* max 256 addressable refs */
+    selftest_put_be64(unaddr_tr + 8, 300u);
+    selftest_put_be64(unaddr_tr + 16, 0u);
+    selftest_put_be64(unaddr_tr + 24, 16u);
+    if (bplist_validate_trailer(unaddr_tr, 16u + 600u + 32u, &tr_chk) != KIRA_PLIST_ERR_OVERFLOW) {
+        return -49;
+    }
+
+    /* Valid minimal bplist00 dict with unique key/value refs must parse cleanly */
+    static const uint8_t bplist_valid_min[] = {
+        'b','p','l','i','s','t','0','0',
+        0xD1, 0x01, 0x02, /* obj 0 @ 8: dict(1): "k" -> "v" */
+        0x51, 'k',        /* obj 1 @ 11: "k" */
+        0x51, 'v',        /* obj 2 @ 13: "v" */
+        8, 11, 13,        /* offset table @ 15 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,3,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,15
+    };
+    if (kira_plist_parse_buf(bplist_valid_min, sizeof(bplist_valid_min), &info) != KIRA_PLIST_OK ||
+        !info.is_binary || info.entry_count != 1u) {
+        return -50;
+    }
+
 
     /* Verify kira_huge_alloc_tier (2 MiB MADV_HUGEPAGE) staging arena helper and clean free */
     kira_huge_buf_t stage = { NULL, 0u, false };

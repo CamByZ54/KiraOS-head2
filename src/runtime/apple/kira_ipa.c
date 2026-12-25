@@ -1497,20 +1497,22 @@ int kira_ipa_get_stored_payload(const uint8_t *buf, size_t len,
 }
 
 /*
- * Contract: kira_ipa_extract_entry
- *   requires:   buf != NULL, out_buf != NULL, out_len != NULL, out_cap >= expected_uncomp_size.
- *   ensures:    validates LFH, Zip-Slip, zip-bomb ratio, and copies/inflates entry into out_buf.
- *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
- *   effects:    writes out_buf[0..*out_len-1] and *out_len.
+ * Contract: ipa_precheck_lfh_extract
+ *   requires:   buf != NULL, out_data_off != NULL, out_method != NULL.
+ *   ensures:    validates ZIP32 sentinel/max bounds, LFH signature, gp_flags,
+ *               compression method, zip-bomb ratio, LFH size consistency,
+ *               Zip-Slip safety, non-directory suffix, and payload byte bounds
+ *               without allocating memory; writes *out_data_off and *out_method
+ *               on KIRA_IPA_OK.
+ *   terminates: O(fname_len), bounded by KIRA_IPA_PATH_MAX.
+ *   effects:    writes *out_data_off and *out_method on KIRA_IPA_OK.
  */
-int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
-                           uint32_t lfh_offset,
-                           uint32_t expected_comp_size,
-                           uint32_t expected_uncomp_size,
-                           uint8_t *out_buf, size_t out_cap,
-                           size_t *out_len,
-                           kira_ipa_inflate_fn inflate_cb,
-                           void *user_ctx) {
+static int ipa_precheck_lfh_extract(const uint8_t *buf, size_t len,
+                                    uint32_t lfh_offset,
+                                    uint32_t expected_comp_size,
+                                    uint32_t expected_uncomp_size,
+                                    size_t *out_data_off,
+                                    uint16_t *out_method) {
     uint16_t gp_flags;
     uint16_t method;
     uint32_t lfh_comp_sz;
@@ -1520,21 +1522,19 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
     size_t data_off;
     bool has_data_desc;
 
-    if (out_len) {
-        *out_len = 0U;
-    }
-    if (!buf || !out_buf || !out_len) {
+    if (!buf || !out_data_off || !out_method) {
         return KIRA_IPA_ERR_ARGS;
     }
-    if (expected_comp_size == 0xFFFFFFFFU || expected_uncomp_size == 0xFFFFFFFFU ||
-        expected_comp_size > KIRA_IPA_EXTRACT_MAX_BYTES ||
-        expected_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
+    *out_data_off = 0U;
+    *out_method = 0U;
+
+    if (expected_comp_size == 0xFFFFFFFFU || expected_uncomp_size == 0xFFFFFFFFU) {
         return KIRA_IPA_ERR_BAD_ZIP;
     }
-    if ((size_t)expected_uncomp_size > out_cap) {
-        return KIRA_IPA_ERR_ARGS;
+    if (expected_comp_size > KIRA_IPA_EXTRACT_MAX_BYTES ||
+        expected_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
     }
-
     if ((size_t)lfh_offset > len || len - (size_t)lfh_offset < 30U) {
         return KIRA_IPA_ERR_TRUNCATED;
     }
@@ -1593,6 +1593,54 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
         return KIRA_IPA_ERR_TRUNCATED;
     }
 
+    *out_data_off = data_off;
+    *out_method = method;
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: kira_ipa_extract_entry
+ *   requires:   buf != NULL, out_buf != NULL, out_len != NULL, out_cap >= expected_uncomp_size.
+ *   ensures:    validates LFH, Zip-Slip, zip-bomb ratio, and copies/inflates entry into out_buf.
+ *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
+ *   effects:    writes out_buf[0..*out_len-1] and *out_len.
+ */
+int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
+                           uint32_t lfh_offset,
+                           uint32_t expected_comp_size,
+                           uint32_t expected_uncomp_size,
+                           uint8_t *out_buf, size_t out_cap,
+                           size_t *out_len,
+                           kira_ipa_inflate_fn inflate_cb,
+                           void *user_ctx) {
+    uint16_t method = 0U;
+    size_t data_off = 0U;
+    int rc;
+
+    if (out_len) {
+        *out_len = 0U;
+    }
+    if (!buf || !out_buf || !out_len) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (expected_comp_size == 0xFFFFFFFFU || expected_uncomp_size == 0xFFFFFFFFU) {
+        return KIRA_IPA_ERR_BAD_ZIP;
+    }
+    if (expected_comp_size > KIRA_IPA_EXTRACT_MAX_BYTES ||
+        expected_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
+    if ((size_t)expected_uncomp_size > out_cap) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+
+    rc = ipa_precheck_lfh_extract(buf, len, lfh_offset,
+                                  expected_comp_size, expected_uncomp_size,
+                                  &data_off, &method);
+    if (rc != KIRA_IPA_OK) {
+        return rc;
+    }
+
     if (method == 0U) {
         if (expected_uncomp_size > 0U) {
             memmove(out_buf, buf + data_off, (size_t)expected_uncomp_size);
@@ -1622,8 +1670,9 @@ int kira_ipa_extract_entry(const uint8_t *buf, size_t len,
 /*
  * Contract: kira_ipa_extract_entry_huge
  *   requires:   buf != NULL, out_arena != NULL, out_len != NULL.
- *   ensures:    allocates a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap) and
- *               extracts/inflates the ZIP entry into it; frees arena on error.
+ *   ensures:    pre-validates LFH, Zip-Slip, and zip-bomb bounds before allocating
+ *               a >= 2 MiB MADV_HUGEPAGE arena (no 4 MiB cap), then extracts/inflates
+ *               the ZIP entry into it; frees/clears arena on error.
  *   terminates: bounded by expected_comp_size / expected_uncomp_size and inflate_cb.
  *   effects:    allocates out_arena via kira_huge_alloc_tier and writes *out_len.
  */
@@ -1636,6 +1685,8 @@ int kira_ipa_extract_entry_huge(const uint8_t *buf, size_t len,
                                 kira_ipa_inflate_fn inflate_cb,
                                 void *user_ctx) {
     size_t arena_cap = 0U;
+    size_t data_off = 0U;
+    uint16_t method = 0U;
     size_t needed;
     int rc;
 
@@ -1646,9 +1697,11 @@ int kira_ipa_extract_entry_huge(const uint8_t *buf, size_t len,
         return KIRA_IPA_ERR_ARGS;
     }
     memset(out_arena, 0, sizeof(*out_arena));
-    if (expected_uncomp_size == 0xFFFFFFFFU ||
-        expected_uncomp_size > KIRA_IPA_EXTRACT_MAX_BYTES) {
-        return KIRA_IPA_ERR_BAD_ZIP;
+    rc = ipa_precheck_lfh_extract(buf, len, lfh_offset,
+                                  expected_comp_size, expected_uncomp_size,
+                                  &data_off, &method);
+    if (rc != KIRA_IPA_OK) {
+        return rc;
     }
     needed = (expected_uncomp_size > 0U) ? (size_t)expected_uncomp_size : 1U;
     if (!alloc_huge_stage_arena(needed, out_arena, &arena_cap)) {
@@ -4760,6 +4813,63 @@ int kira_ipa_loader_selftest(void) {
         wr_le32(bad + 36, 24U);
         if (kira_ipa_inspect_macho(bad, sizeof(bad), &info) != KIRA_IPA_ERR_MACHO_INVALID) {
             return -16;
+        }
+    }
+
+    /* Hardening checks: traversal, absolute, NUL, overflow/zip-bomb, and pre-alloc guard */
+    {
+        const uint8_t nul_path[] = {
+            'P','a','y','l','o','a','d','/','D','e','m','o','.','a','p','p','/','a','\0','b'
+        };
+        uint64_t next_total = 0U;
+        uint8_t bad_lfh[64];
+        const char *trav_name = "Payload/Demo.app/../evil";
+        size_t trav_len = strlen(trav_name);
+        kira_huge_buf_t arena;
+        size_t out_len = 0U;
+
+        /* Valid Payload/<App>.app/... entries must be accepted */
+        if (kira_ipa_validate_payload_entry((const uint8_t *)"Payload/Demo.app/Demo", 21U, app, sizeof(app)) != KIRA_IPA_OK ||
+            strcmp(app, "Demo") != 0 ||
+            kira_ipa_validate_payload_entry((const uint8_t *)"Payload/Demo.app/Frameworks/Lib.framework/Lib", 45U, app, sizeof(app)) != KIRA_IPA_OK ||
+            strcmp(app, "Demo") != 0) {
+            return -17;
+        }
+        /* Traversal, absolute, NUL, empty segment, and drive prefix must be rejected */
+        if (kira_ipa_validate_payload_entry((const uint8_t *)"Payload/Demo.app/sub/../../x", 28U, NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP ||
+            kira_ipa_validate_payload_entry((const uint8_t *)"/Payload/Demo.app/Demo", 22U, NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP ||
+            kira_ipa_validate_payload_entry(nul_path, sizeof(nul_path), NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP ||
+            kira_ipa_validate_payload_entry((const uint8_t *)"Payload/Demo.app//Info.plist", 28U, NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP ||
+            kira_ipa_validate_payload_entry((const uint8_t *)"C:Payload/Demo.app/Demo", 23U, NULL, 0U) != KIRA_IPA_ERR_ZIP_SLIP) {
+            return -18;
+        }
+        /* Overflow & zip-bomb guards (no 4 MiB cap on legitimate entries) */
+        if (ipa_accum_uncomp_size(UINT64_MAX - 10U, 11U, 1024U, &next_total) ||
+            !is_zip_bomb_entry(8U, 16U, KIRA_IPA_EXTRACT_MAX_BYTES + 1U, 1024U) ||
+            !is_zip_bomb_entry(8U, 0U, 128U, 1024U) ||
+            !is_zip_bomb_entry(8U, 1024U, 16U * 1024U * 1024U, 1024U) ||
+            is_zip_bomb_entry(0U, 8U * 1024U * 1024U, 8U * 1024U * 1024U, 16U * 1024U * 1024U)) {
+            return -19;
+        }
+        /* Pre-allocation guard: kira_ipa_extract_entry_huge must reject before arena alloc */
+        memset(bad_lfh, 0, sizeof(bad_lfh));
+        wr_le32(bad_lfh + 0U, KIRA_IPA_ZIP_SIG_LFH);
+        wr_le16(bad_lfh + 8U, 0U);
+        wr_le32(bad_lfh + 18U, 4U);
+        wr_le32(bad_lfh + 22U, 4U);
+        wr_le16(bad_lfh + 26U, (uint16_t)trav_len);
+        memcpy(bad_lfh + 30U, trav_name, trav_len);
+        memset(&arena, 0, sizeof(arena));
+        if (kira_ipa_extract_entry_huge(bad_lfh, 30U + trav_len + 4U, 0U, 4U, 4U,
+                                        &arena, &out_len, NULL, NULL) != KIRA_IPA_ERR_ZIP_SLIP ||
+            arena.ptr != NULL || out_len != 0U) {
+            return -20;
+        }
+        if (kira_ipa_extract_entry_huge(bad_lfh, 30U + trav_len + 4U, 0U,
+                                        1U, KIRA_IPA_EXTRACT_MAX_BYTES + 1U,
+                                        &arena, &out_len, NULL, NULL) != KIRA_IPA_ERR_ZIP_BOMB ||
+            arena.ptr != NULL || out_len != 0U) {
+            return -21;
         }
     }
 

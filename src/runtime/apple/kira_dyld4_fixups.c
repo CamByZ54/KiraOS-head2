@@ -605,7 +605,7 @@ int kira_dyld4_decode_ptr64(uint64_t raw_ptr,
             return KIRA_DYLD4_ERR_OVERFLOW;
         }
         next_delta_bytes = (size_t)dec.next_raw * stride;
-        if (next_delta_bytes < 8U ||
+        if (next_delta_bytes < 8U || (next_delta_bytes % stride) != 0U ||
             next_delta_bytes > (region_size - cur_offset) ||
             (region_size - (cur_offset + next_delta_bytes)) < 8U) {
             return KIRA_DYLD4_ERR_BOUNDS;
@@ -1328,6 +1328,9 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
     size_t cur = start_off;
     uint32_t steps = 0U;
 
+    uint32_t max_possible_steps;
+    uint32_t limit;
+
     if (out_last_off != NULL) {
         *out_last_off = start_off;
     }
@@ -1339,7 +1342,16 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
         return KIRA_DYLD4_ERR_BOUNDS;
     }
 
-    while (steps < KIRA_DYLD4_MAX_CHAIN_STEPS) {
+    /* Tight step cap derived from remaining segment bytes guarantees termination */
+    {
+        size_t avail_slots = (seg_len - start_off) / 8U;
+        max_possible_steps = (avail_slots > (size_t)KIRA_DYLD4_MAX_CHAIN_STEPS)
+                                 ? KIRA_DYLD4_MAX_CHAIN_STEPS
+                                 : (uint32_t)avail_slots;
+        limit = (max_possible_steps == 0U) ? 1U : max_possible_steps;
+    }
+
+    while (steps < limit) {
         kira_dyld4_decoded_ptr_t dec;
         uint64_t raw = kira_dyld4_read_u64_le(seg_mem + cur);
         uint64_t val = 0ULL;
@@ -1376,7 +1388,7 @@ static int kira_dyld4_apply_chain_at(uint8_t *seg_mem, size_t seg_len,
             }
             return KIRA_DYLD4_OK;
         }
-        if (dec.next_offset <= cur) {
+        if (dec.next_offset <= cur || (dec.next_offset - cur) < 8U) {
             return KIRA_DYLD4_ERR_CHAIN_CYCLE;
         }
         cur = dec.next_offset;
@@ -1472,9 +1484,12 @@ int kira_dyld4_apply_segment_fixups_window(uint8_t *seg_mem, size_t seg_len,
                 size_t chain_end = 0U;
                 int rc;
 
-                if ((uint64_t)seg_starts->page_starts_offset +
-                        ((uint64_t)idx + 1ULL) * 2ULL > (uint64_t)fixups_len ||
-                    22ULL + ((uint64_t)idx + 1ULL) * 2ULL > (uint64_t)seg_starts->size) {
+                if (seg_starts->page_starts_offset > fixups_len ||
+                    ((uint64_t)idx + 1ULL) * 2ULL >
+                        (uint64_t)(fixups_len - seg_starts->page_starts_offset) ||
+                    seg_starts->size < 22U ||
+                    ((uint64_t)idx + 1ULL) * 2ULL >
+                        (uint64_t)(seg_starts->size - 22U)) {
                     return KIRA_DYLD4_ERR_BOUNDS;
                 }
 
@@ -2974,6 +2989,32 @@ int kira_dyld4_fixups_bounds_selftest(void) {
     dec.ordinal = 3U;
     if (kira_dyld4_validate_fixup_bounds(&seg, &dec, KIRA_DYLD4_PTR_ARM64E_USERLAND,
             0x100000000ULL, 0x20000ULL, 0x2000ULL, 8U, NULL) != KIRA_DYLD4_OK) { return -808; }
+    {
+        uint8_t chain_buf[32];
+        uint32_t chain_count = 0U;
+
+        memset(chain_buf, 0, sizeof(chain_buf));
+        /* Valid 2-node ARM64E_USERLAND rebase chain: slot 0 -> slot 16 -> end */
+        kira_dyld4_write_u64_le(chain_buf + 0U, (2ULL << 51) | 0x1000ULL);
+        kira_dyld4_write_u64_le(chain_buf + 16U, 0x2000ULL);
+        if (kira_dyld4_validate_chain(chain_buf, sizeof(chain_buf), 0U,
+                KIRA_DYLD4_PTR_ARM64E_USERLAND, 8U, 8U, &chain_count) != KIRA_DYLD4_OK ||
+            chain_count != 2U) { return -809; }
+        /* Step-limit exhaustion must fail closed with ERR_CHAIN_CYCLE */
+        if (kira_dyld4_validate_chain(chain_buf, sizeof(chain_buf), 0U,
+                KIRA_DYLD4_PTR_ARM64E_USERLAND, 8U, 1U, NULL) != KIRA_DYLD4_ERR_CHAIN_CYCLE) { return -810; }
+        /* Misaligned start offset (2B, not 4B) must fail closed */
+        if (kira_dyld4_validate_chain(chain_buf, sizeof(chain_buf), 2U,
+                KIRA_DYLD4_PTR_ARM64E_USERLAND, 8U, 8U, NULL) != KIRA_DYLD4_ERR_FORMAT) { return -811; }
+        /* OOB next offset past region_size must fail closed */
+        kira_dyld4_write_u64_le(chain_buf + 0U, (4ULL << 51) | 0x1000ULL);
+        if (kira_dyld4_validate_chain(chain_buf, sizeof(chain_buf), 0U,
+                KIRA_DYLD4_PTR_ARM64E_USERLAND, 8U, 8U, NULL) != KIRA_DYLD4_ERR_BOUNDS) { return -812; }
+        /* Overlapping 4-byte step on PTR_64 must fail closed */
+        kira_dyld4_write_u64_le(chain_buf + 0U, (1ULL << 51) | 0x1000ULL);
+        if (kira_dyld4_validate_chain(chain_buf, sizeof(chain_buf), 0U,
+                KIRA_DYLD4_PTR_64, 8U, 8U, NULL) != KIRA_DYLD4_ERR_BOUNDS) { return -813; }
+    }
     return KIRA_DYLD4_OK;
 }
 

@@ -3268,6 +3268,139 @@ static int uikit_digest_ring_verify_replay(const uikit_event_digest_ring_t *ring
     return 0;
 }
 
+/* Maximum valid handle sentinel bound for scene/window/view descriptors */
+#define KIRA_UIKIT_MAX_HANDLE_ID         ((uint64_t)0x0000FFFFFFFFFFFFULL)
+
+typedef struct {
+    uint64_t                     scene_handle;
+    uint64_t                     window_handle;
+    uint64_t                     view_handle;
+    uint32_t                     view_width;
+    uint32_t                     view_height;
+    uint32_t                     stride_bytes;
+    uint32_t                     bpp;
+    size_t                       event_count;
+    size_t                       event_stride;
+    size_t                       max_events;
+    kira_uikit_lifecycle_state_t current_state;
+    kira_uikit_lifecycle_event_t lifecycle_event;
+    uint32_t                     reserved_flags;
+} uikit_scene_event_batch_desc_t;
+
+/*
+ * Contract: uikit_validate_handle_bound
+ *   requires:   max_handle > 0 and max_handle < UINT64_MAX.
+ *   ensures:    returns -EINVAL if handle is 0 or UINT64_MAX, or if max_handle
+ *               is 0 or UINT64_MAX; returns -ERANGE if handle > max_handle;
+ *               returns 0 iff 1 <= handle <= max_handle.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int uikit_validate_handle_bound(uint64_t handle, uint64_t max_handle) {
+    if (max_handle == 0ULL || max_handle == UINT64_MAX) {
+        return -EINVAL;
+    }
+    if (handle == 0ULL || handle == UINT64_MAX) {
+        return -EINVAL;
+    }
+    if (handle > max_handle) {
+        return -ERANGE;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_validate_scene_event_batch
+ *   requires:   desc != NULL, out_frame_bytes != NULL, out_event_bytes != NULL,
+ *               out_next_state != NULL.
+ *   ensures:    zeroes all non-NULL outputs (setting *out_next_state to
+ *               KIRA_UIKIT_STATE_UNINITIALIZED) on error; rejects non-zero
+ *               reserved_flags, out-of-range scene/window/view handles, invalid
+ *               or overflowing surface dimensions/stride (with no 4 MiB cap),
+ *               zero event_stride when event_count > 0, event_count exceeding
+ *               max_events (when max_events > 0), event_count * event_stride
+ *               overflow beyond SIZE_MAX, and invalid or disallowed lifecycle
+ *               transitions (cross-checked against the strict state matrix).
+ *               On 0, populates frame bytes, event batch bytes, and next state.
+ *   terminates: O(1)
+ *   effects:    writes *out_frame_bytes, *out_event_bytes, *out_next_state only.
+ */
+static int uikit_validate_scene_event_batch(const uikit_scene_event_batch_desc_t *desc,
+                                            uint64_t *out_frame_bytes,
+                                            uint64_t *out_event_bytes,
+                                            kira_uikit_lifecycle_state_t *out_next_state) {
+    if (out_frame_bytes != NULL) {
+        *out_frame_bytes = 0ULL;
+    }
+    if (out_event_bytes != NULL) {
+        *out_event_bytes = 0ULL;
+    }
+    if (out_next_state != NULL) {
+        *out_next_state = KIRA_UIKIT_STATE_UNINITIALIZED;
+    }
+    if (desc == NULL || out_frame_bytes == NULL ||
+        out_event_bytes == NULL || out_next_state == NULL) {
+        return -EINVAL;
+    }
+    if (desc->reserved_flags != 0U) {
+        return -EINVAL;
+    }
+
+    int rc = uikit_validate_handle_bound(desc->scene_handle, KIRA_UIKIT_MAX_HANDLE_ID);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = uikit_validate_handle_bound(desc->window_handle, KIRA_UIKIT_MAX_HANDLE_ID);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = uikit_validate_handle_bound(desc->view_handle, KIRA_UIKIT_MAX_HANDLE_ID);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint64_t frame_bytes = 0ULL;
+    rc = uikit_validate_viewport_surface(desc->view_width,
+                                         desc->view_height,
+                                         desc->stride_bytes,
+                                         desc->bpp,
+                                         &frame_bytes);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint64_t event_bytes = 0ULL;
+    if (desc->event_count > 0U) {
+        if (desc->event_stride == 0U) {
+            return -EINVAL;
+        }
+        if (desc->max_events > 0U && desc->event_count > desc->max_events) {
+            return -ERANGE;
+        }
+        if (desc->event_count > SIZE_MAX / desc->event_stride) {
+            return -EOVERFLOW;
+        }
+        event_bytes = (uint64_t)(desc->event_count * desc->event_stride);
+    }
+
+    kira_uikit_lifecycle_state_t next_state = KIRA_UIKIT_STATE_UNINITIALIZED;
+    rc = kira_uikit_lifecycle_transition(desc->current_state,
+                                         desc->lifecycle_event,
+                                         &next_state);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = uikit_validate_scene_transition_matrix(desc->current_state, next_state);
+    if (rc != 0) {
+        return rc;
+    }
+
+    *out_frame_bytes = frame_bytes;
+    *out_event_bytes = event_bytes;
+    *out_next_state  = next_state;
+    return 0;
+}
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
@@ -4311,6 +4444,95 @@ int kira_ios_uikit_bridge_selftest(void) {
     uikit_digest_ring_destroy(&dring);
     if (dring.entries != NULL || dring.capacity != 0U) {
         return -105;
+    }
+
+    /* Scene/view/event batch parameter validation and fail-closed lifecycle checks */
+    uikit_scene_event_batch_desc_t sbatch = {
+        .scene_handle    = 1ULL,
+        .window_handle   = 2ULL,
+        .view_handle     = 3ULL,
+        .view_width      = 3840U,
+        .view_height     = 2160U,
+        .stride_bytes    = 3840U * 4U,
+        .bpp             = 4U,
+        .event_count     = 16U,
+        .event_stride    = sizeof(kira_uitouch_event_t),
+        .max_events      = 64U,
+        .current_state   = KIRA_UIKIT_STATE_INACTIVE,
+        .lifecycle_event = KIRA_UIKIT_EV_DID_BECOME_ACTIVE,
+        .reserved_flags  = 0U
+    };
+    uint64_t sb_frame_bytes = 0ULL;
+    uint64_t sb_event_bytes = 0ULL;
+    kira_uikit_lifecycle_state_t sb_next = KIRA_UIKIT_STATE_UNINITIALIZED;
+    if (uikit_validate_scene_event_batch(&sbatch, &sb_frame_bytes, &sb_event_bytes, &sb_next) != 0 ||
+        sb_frame_bytes != (3840ULL * 4ULL * 2160ULL) ||
+        sb_frame_bytes <= (4ULL * 1024ULL * 1024ULL) ||
+        sb_event_bytes != (uint64_t)(16U * sizeof(kira_uitouch_event_t)) ||
+        sb_next != KIRA_UIKIT_STATE_ACTIVE) {
+        return -106;
+    }
+
+    /* Handle bounds rejection */
+    uikit_scene_event_batch_desc_t bad_sb = sbatch;
+    bad_sb.scene_handle = 0ULL;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL ||
+        sb_frame_bytes != 0ULL || sb_event_bytes != 0ULL ||
+        sb_next != KIRA_UIKIT_STATE_UNINITIALIZED) {
+        return -107;
+    }
+    bad_sb = sbatch;
+    bad_sb.window_handle = UINT64_MAX;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL) {
+        return -107;
+    }
+    bad_sb = sbatch;
+    bad_sb.view_handle = KIRA_UIKIT_MAX_HANDLE_ID + 1ULL;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -ERANGE) {
+        return -107;
+    }
+
+    /* Event count/stride overflow and bound rejection */
+    bad_sb = sbatch;
+    bad_sb.event_stride = 0U;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL) {
+        return -108;
+    }
+    bad_sb = sbatch;
+    bad_sb.event_count = 65U;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -ERANGE) {
+        return -108;
+    }
+    bad_sb = sbatch;
+    bad_sb.max_events = 0U;
+    bad_sb.event_count = SIZE_MAX;
+    bad_sb.event_stride = 2U;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EOVERFLOW) {
+        return -108;
+    }
+
+    /* Disallowed lifecycle transition, invalid enum state, and reserved flags rejection */
+    bad_sb = sbatch;
+    bad_sb.current_state = KIRA_UIKIT_STATE_UNINITIALIZED;
+    bad_sb.lifecycle_event = KIRA_UIKIT_EV_DID_BECOME_ACTIVE;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EPERM ||
+        sb_frame_bytes != 0ULL || sb_event_bytes != 0ULL ||
+        sb_next != KIRA_UIKIT_STATE_UNINITIALIZED) {
+        return -109;
+    }
+    bad_sb = sbatch;
+    bad_sb.current_state = (kira_uikit_lifecycle_state_t)99;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL) {
+        return -109;
+    }
+    bad_sb = sbatch;
+    bad_sb.reserved_flags = 1U;
+    if (uikit_validate_scene_event_batch(&bad_sb, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL ||
+        uikit_validate_scene_event_batch(NULL, &sb_frame_bytes, &sb_event_bytes, &sb_next) != -EINVAL ||
+        uikit_validate_scene_event_batch(&sbatch, NULL, &sb_event_bytes, &sb_next) != -EINVAL ||
+        uikit_validate_handle_bound(1ULL, 0ULL) != -EINVAL ||
+        uikit_validate_handle_bound(1ULL, UINT64_MAX) != -EINVAL) {
+        return -110;
     }
     return 0;
 }
