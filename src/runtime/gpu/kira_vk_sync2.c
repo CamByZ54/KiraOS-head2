@@ -1498,7 +1498,7 @@ static void vksync_tw_insert(kira_vksync_timer_wheel_t *wheel,
  *   ensures:    atomically CAS-transitions group->state from expected_state to next_state;
  *               only the single winning caller unlinks timer wheel / sibling nodes and
  *               invokes group->callback (strict at-most-once delivery).
- *   terminates: always, bounded by node_count (capped at 4096).
+ *   terminates: always, bounded by group->node_count.
  *   effects:    mutates *group, unlinks from timer wheel and semaphore rings, invokes callback.
  */
 static bool vksync_wg_try_finish(kira_vksync_wait_group_t *group,
@@ -1521,8 +1521,9 @@ static bool vksync_wg_try_finish(kira_vksync_wait_group_t *group,
         vksync_tw_unlink(group->wheel, group);
     }
 
-    if (group->pool != NULL && group->nodes_head != NULL) {
+    if (group->pool != NULL && group->nodes_head != NULL && group->node_count > 0u) {
         kira_vksync_wait_node_t *cur = group->nodes_head;
+        const uint32_t max_steps = group->node_count;
         uint32_t guard = 0u;
         do {
             if (cur->armed) {
@@ -1531,7 +1532,7 @@ static bool vksync_wg_try_finish(kira_vksync_wait_group_t *group,
             }
             cur = cur->next_group_node;
             guard++;
-        } while (cur != NULL && cur != group->nodes_head && guard < 4096u);
+        } while (cur != NULL && cur != group->nodes_head && guard < max_steps);
     }
 
     if (group->callback != NULL) {
@@ -1754,7 +1755,7 @@ static kira_vksync_status_t kira_vksync_wg_arm(
  *   ensures:    atomically CAS-transitions group from ARMED to CANCELLED, unlinks timer
  *               wheel and all armed sibling waiter nodes, and invokes cb at most once.
  *               Returns OK if cancel won the terminal CAS, ERR_TIMEOUT if already terminal.
- *   terminates: always, bounded by group->node_count (capped at 4096).
+ *   terminates: always, bounded by group->node_count.
  *   effects:    mutates *group, unlinks timer wheel / semaphore rings, may invoke cb.
  */
 static kira_vksync_status_t kira_vksync_wg_cancel(kira_vksync_wait_group_t *group) {
@@ -4927,6 +4928,456 @@ static kira_vksync_status_t kira_vksync_release_or_abandon(
 }
 
 /* =========================================================================
+ * Study 156: 2 MiB HugePage Multi-Wait Ledger with O(1) Hash Lookup,
+ * Canonical Ascending Lock Ordering & Strict Poison Separation
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_MWAIT_INIT_SLOTS 32768u /* 1 MiB slots + 512 KiB htab inside 2 MiB slab */
+
+typedef struct {
+    uint64_t owner_id;
+    uint64_t seq;
+    uint32_t sem_id;
+    uint32_t lock_word;
+    uint8_t  abandoned;
+    uint8_t  active;
+    int8_t   guard_i8;
+    uint8_t  reserved[5];
+} kira_vksync_mwait_slot_t;
+
+typedef struct {
+    uint32_t sem_id;
+    uint32_t slot_idx_plus1; /* 0 = empty; otherwise slot index + 1 */
+} kira_vksync_mwait_hent_t;
+
+typedef struct {
+    kira_huge_buf_t slab_buf;
+    uint32_t        slot_count;
+    uint32_t        slot_capacity;
+    uint32_t        hash_mask;
+    uint32_t        hash_count;
+    uint64_t        abandon_events;
+    uint64_t        poll_calls;
+    int8_t          guard_i8;
+    uint8_t         reserved[7];
+} kira_vksync_mwait_ledger_t;
+
+_Static_assert(sizeof(kira_vksync_mwait_slot_t) == 32u,
+               "kira_vksync_mwait_slot_t must remain 32 bytes");
+_Static_assert(sizeof(kira_vksync_mwait_hent_t) == 8u,
+               "kira_vksync_mwait_hent_t must remain 8 bytes");
+_Static_assert(sizeof(kira_vksync_mwait_ledger_t) <= 64u,
+               "kira_vksync_mwait_ledger_t handle must stay <= 64 B");
+
+/*
+ * Contract: vksync_mwait_hash_u32
+ *   requires:   none.
+ *   ensures:    returns a well-mixed 32-bit hash of x for power-of-2 open addressing.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline uint32_t vksync_mwait_hash_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+/*
+ * Contract: vksync_mwait_compute_guard_i8
+ *   requires:   none.
+ *   ensures:    computes 0-float INT8 occupancy/abandonment guard in [0, 127].
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline int8_t vksync_mwait_compute_guard_i8(uint32_t active_slots,
+                                                   uint32_t slot_cap,
+                                                   uint64_t abandon_events) {
+    const uint64_t occ = (slot_cap > 0u)
+                             ? (((uint64_t)active_slots * 64ULL) / (uint64_t)slot_cap)
+                             : 0ULL;
+    const uint64_t abn = (abandon_events > 63ULL) ? 63ULL : abandon_events;
+    const uint64_t total = occ + abn;
+    return (total > 127ULL) ? (int8_t)127 : (int8_t)total;
+}
+
+/*
+ * Contract: vksync_mwait_slots_ptr
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL.
+ *   ensures:    returns typed base pointer to the slot array inside the 2 MiB slab.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline kira_vksync_mwait_slot_t *vksync_mwait_slots_ptr(
+    const kira_vksync_mwait_ledger_t *ledger) {
+    return (kira_vksync_mwait_slot_t *)ledger->slab_buf.ptr;
+}
+
+/*
+ * Contract: vksync_mwait_htab_ptr
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL.
+ *   ensures:    returns typed base pointer to the power-of-2 hash table following slots.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline kira_vksync_mwait_hent_t *vksync_mwait_htab_ptr(
+    const kira_vksync_mwait_ledger_t *ledger) {
+    uint8_t *base = (uint8_t *)ledger->slab_buf.ptr;
+    const size_t slots_bytes = (size_t)ledger->slot_capacity * sizeof(kira_vksync_mwait_slot_t);
+    return (kira_vksync_mwait_hent_t *)(void *)(base + slots_bytes);
+}
+
+/*
+ * Contract: kira_vksync_mwait_ledger_init
+ *   requires:   ledger != NULL.
+ *   ensures:    zero-initializes *ledger and allocates a 2 MiB HugePage slab via
+ *               kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, ...)
+ *               backing KIRA_VKSYNC_MWAIT_INIT_SLOTS slots and a 2x power-of-2 hash table.
+ *   terminates: always (O(1) allocation).
+ *   effects:    allocates ledger->slab_buf and initializes *ledger.
+ */
+static kira_vksync_status_t kira_vksync_mwait_ledger_init(
+    kira_vksync_mwait_ledger_t *ledger) {
+    if (ledger == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(ledger, 0, sizeof(*ledger));
+    const size_t slot_cap = KIRA_VKSYNC_MWAIT_INIT_SLOTS;
+    const size_t hash_cap = slot_cap * 2u;
+    const size_t need_bytes =
+        (slot_cap * sizeof(kira_vksync_mwait_slot_t)) +
+        (hash_cap * sizeof(kira_vksync_mwait_hent_t));
+    if (need_bytes > KIRA_HUGEPAGE_SIZE) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &ledger->slab_buf) ||
+        !kira_huge_truss_buf_valid(&ledger->slab_buf, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&ledger->slab_buf);
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    memset(ledger->slab_buf.ptr, 0, need_bytes);
+    ledger->slot_capacity = (uint32_t)slot_cap;
+    ledger->hash_mask = (uint32_t)(hash_cap - 1u);
+    ledger->guard_i8 = 0;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_mwait_ledger_destroy
+ *   requires:   none (safe no-op if ledger == NULL).
+ *   ensures:    releases 2 MiB HugePage slab backing memory and zeroes *ledger.
+ *   terminates: always (O(1)).
+ *   effects:    frees ledger->slab_buf and zeroes *ledger.
+ */
+static void kira_vksync_mwait_ledger_destroy(kira_vksync_mwait_ledger_t *ledger) {
+    if (ledger == NULL) {
+        return;
+    }
+    kira_huge_free(&ledger->slab_buf);
+    memset(ledger, 0, sizeof(*ledger));
+}
+
+/*
+ * Contract: vksync_mwait_ledger_grow
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL.
+ *   ensures:    doubles slot capacity and power-of-2 hash table inside a new 2 MiB-aligned
+ *               HugePage slab (no 4 MiB cap) and rehashes all existing entries.
+ *   terminates: always (O(slot_count + hash_cap)).
+ *   effects:    reallocates ledger->slab_buf and updates slot_capacity/hash_mask.
+ */
+static kira_vksync_status_t vksync_mwait_ledger_grow(kira_vksync_mwait_ledger_t *ledger) {
+    if (ledger == NULL || ledger->slab_buf.ptr == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (ledger->slot_capacity > (UINT32_MAX / 4u)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t new_slot_cap = (size_t)ledger->slot_capacity * 2u;
+    const size_t new_hash_cap = new_slot_cap * 2u;
+    if (new_slot_cap > (SIZE_MAX / sizeof(kira_vksync_mwait_slot_t)) ||
+        new_hash_cap > (SIZE_MAX / sizeof(kira_vksync_mwait_hent_t))) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t slots_bytes = new_slot_cap * sizeof(kira_vksync_mwait_slot_t);
+    const size_t htab_bytes = new_hash_cap * sizeof(kira_vksync_mwait_hent_t);
+    if (slots_bytes > SIZE_MAX - htab_bytes) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t slab_bytes = kira_huge_align_up(slots_bytes + htab_bytes, KIRA_HUGEPAGE_SIZE);
+    if (slab_bytes == 0u) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    kira_huge_buf_t next_buf = { 0 };
+    if (!kira_huge_alloc_tier(slab_bytes, KIRA_HUGE_TIER_2M, true, &next_buf) ||
+        !kira_huge_truss_buf_valid(&next_buf, slab_bytes)) {
+        kira_huge_free(&next_buf);
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    memset(next_buf.ptr, 0, slots_bytes + htab_bytes);
+
+    kira_vksync_mwait_slot_t *old_slots = vksync_mwait_slots_ptr(ledger);
+    kira_vksync_mwait_slot_t *new_slots = (kira_vksync_mwait_slot_t *)next_buf.ptr;
+    const uint32_t new_mask = (uint32_t)(new_hash_cap - 1u);
+    kira_vksync_mwait_hent_t *new_htab =
+        (kira_vksync_mwait_hent_t *)(void *)((uint8_t *)next_buf.ptr + slots_bytes);
+
+    if (ledger->slot_count > 0u) {
+        memcpy(new_slots, old_slots,
+               (size_t)ledger->slot_count * sizeof(kira_vksync_mwait_slot_t));
+    }
+    for (uint32_t i = 0u; i < ledger->slot_count; ++i) {
+        uint32_t idx = vksync_mwait_hash_u32(new_slots[i].sem_id) & new_mask;
+        for (size_t probe = 0u; probe < new_hash_cap; ++probe) {
+            if (new_htab[idx].slot_idx_plus1 == 0u) {
+                new_htab[idx].sem_id = new_slots[i].sem_id;
+                new_htab[idx].slot_idx_plus1 = i + 1u;
+                break;
+            }
+            idx = (idx + 1u) & new_mask;
+        }
+    }
+
+    kira_huge_free(&ledger->slab_buf);
+    ledger->slab_buf = next_buf;
+    ledger->slot_capacity = (uint32_t)new_slot_cap;
+    ledger->hash_mask = new_mask;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: vksync_mwait_find_slot
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL.
+ *   ensures:    performs O(1) expected open-addressed lookup for sem_id -> slot_idx;
+ *               returns pointer to matching slot or NULL if absent.
+ *   terminates: always (bounded by hash_mask + 1).
+ *   effects:    none (read-only).
+ */
+static kira_vksync_mwait_slot_t *vksync_mwait_find_slot(
+    const kira_vksync_mwait_ledger_t *ledger,
+    uint32_t sem_id) {
+    if (ledger == NULL || ledger->slab_buf.ptr == NULL || ledger->hash_mask == 0u) {
+        return NULL;
+    }
+    const kira_vksync_mwait_hent_t *htab = vksync_mwait_htab_ptr(ledger);
+    kira_vksync_mwait_slot_t *slots = vksync_mwait_slots_ptr(ledger);
+    const uint32_t mask = ledger->hash_mask;
+    uint32_t idx = vksync_mwait_hash_u32(sem_id) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+        const uint32_t ent = htab[idx].slot_idx_plus1;
+        if (ent == 0u) {
+            return NULL;
+        }
+        if (htab[idx].sem_id == sem_id) {
+            const uint32_t si = ent - 1u;
+            return (si < ledger->slot_count) ? &slots[si] : NULL;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return NULL;
+}
+
+/*
+ * Contract: vksync_mwait_find_or_add_slot
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL && out_slot != NULL.
+ *   ensures:    returns existing slot for sem_id in O(1) expected time, or appends and
+ *               indexes a new slot (growing 2 MiB-aligned slab if full).
+ *   terminates: always (bounded by hash_mask + 1; O(slot_count) only on grow).
+ *   effects:    may grow ledger->slab_buf, insert into hash table, and update guard_i8.
+ */
+static kira_vksync_status_t vksync_mwait_find_or_add_slot(
+    kira_vksync_mwait_ledger_t *ledger,
+    uint32_t sem_id,
+    kira_vksync_mwait_slot_t **out_slot) {
+    if (ledger == NULL || ledger->slab_buf.ptr == NULL || out_slot == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    *out_slot = NULL;
+    kira_vksync_mwait_slot_t *existing = vksync_mwait_find_slot(ledger, sem_id);
+    if (existing != NULL) {
+        *out_slot = existing;
+        return KIRA_VKSYNC_OK;
+    }
+    if (ledger->slot_count >= ledger->slot_capacity) {
+        kira_vksync_status_t gr = vksync_mwait_ledger_grow(ledger);
+        if (gr != KIRA_VKSYNC_OK) {
+            return gr;
+        }
+    }
+    const uint32_t si = ledger->slot_count;
+    kira_vksync_mwait_slot_t *slots = vksync_mwait_slots_ptr(ledger);
+    kira_vksync_mwait_hent_t *htab = vksync_mwait_htab_ptr(ledger);
+    kira_vksync_mwait_slot_t *slot = &slots[si];
+    memset(slot, 0, sizeof(*slot));
+    slot->sem_id = sem_id;
+    slot->active = 1u;
+    slot->guard_i8 = 0;
+
+    const uint32_t mask = ledger->hash_mask;
+    uint32_t idx = vksync_mwait_hash_u32(sem_id) & mask;
+    for (uint32_t probe = 0u; probe <= mask; ++probe) {
+        if (htab[idx].slot_idx_plus1 == 0u) {
+            htab[idx].sem_id = sem_id;
+            htab[idx].slot_idx_plus1 = si + 1u;
+            ledger->slot_count++;
+            ledger->hash_count++;
+            ledger->guard_i8 = vksync_mwait_compute_guard_i8(
+                ledger->slot_count, ledger->slot_capacity, ledger->abandon_events);
+            *out_slot = slot;
+            return KIRA_VKSYNC_OK;
+        }
+        idx = (idx + 1u) & mask;
+    }
+    return KIRA_VKSYNC_ERR_CAPACITY;
+}
+
+/*
+ * Contract: kira_vksync_mwait_owner_abandon
+ *   requires:   ledger != NULL && ledger->slab_buf.ptr != NULL && owner_id != 0.
+ *   ensures:    marks sem_id's ledger slot abandoned in O(1) expected time, clears
+ *               owner_id, sets per-slot guard_i8 to 127, poisons pool->slots[sem_id]
+ *               if active, dispatches waiters, and returns KIRA_VKSYNC_ERR_POISONED
+ *               (strictly distinct from KIRA_VKSYNC_ERR_UNSATISFIED_WAIT).
+ *   terminates: always (O(1) hash lookup + waiter ring dispatch on pool slot).
+ *   effects:    mutates ledger slot/counters/guard_i8 and optionally poisons sem slot.
+ */
+static kira_vksync_status_t kira_vksync_mwait_owner_abandon(
+    kira_vksync_mwait_ledger_t *ledger,
+    kira_vksync_sem_pool_t *pool,
+    uint32_t sem_id,
+    uint64_t owner_id) {
+    if (ledger == NULL || ledger->slab_buf.ptr == NULL || owner_id == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    kira_vksync_mwait_slot_t *slot = NULL;
+    kira_vksync_status_t st = vksync_mwait_find_or_add_slot(ledger, sem_id, &slot);
+    if (st != KIRA_VKSYNC_OK) {
+        return st;
+    }
+    if (slot->owner_id != 0u && slot->owner_id != owner_id) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    slot->owner_id = 0u;
+    slot->abandoned = 1u;
+    slot->seq++;
+    slot->guard_i8 = 127;
+    ledger->abandon_events++;
+    ledger->guard_i8 = vksync_mwait_compute_guard_i8(
+        ledger->slot_count, ledger->slot_capacity, ledger->abandon_events);
+
+    if (pool != NULL && sem_id < KIRA_VKSYNC_MAX_SEMAPHORES && pool->slots[sem_id].active) {
+        kira_vksync_sem_t *sem = &pool->slots[sem_id];
+        if (sem->poison_status == KIRA_VKSYNC_OK) {
+            sem->poison_status = (int32_t)KIRA_VKSYNC_ERR_POISONED;
+        }
+        waiter_ring_dispatch(sem);
+    }
+    return KIRA_VKSYNC_ERR_POISONED;
+}
+
+/*
+ * Contract: kira_vksync_mwait_poll_all
+ *   requires:   pool != NULL; if count > 0 then sem_ids != NULL && wait_values != NULL.
+ *   ensures:    evaluates all unique sem_id targets in strict canonical ascending sem_id
+ *               order using O(1) hash lookups in ledger (when non-NULL) and zero VLAs;
+ *               returns KIRA_VKSYNC_ERR_POISONED if ANY target is abandoned or poisoned
+ *               (even when earlier targets are pending), KIRA_VKSYNC_ERR_NOT_FOUND if any
+ *               target is invalid/inactive, KIRA_VKSYNC_ERR_UNSATISFIED_WAIT if none are
+ *               poisoned and at least one is pending, or KIRA_VKSYNC_OK iff all satisfied.
+ *   terminates: always, in O(count^2) worst-case with zero heap/VLA allocation.
+ *   effects:    increments ledger->poll_calls (if non-NULL) and writes *out_satisfied.
+ */
+static kira_vksync_status_t kira_vksync_mwait_poll_all(
+    kira_vksync_mwait_ledger_t *ledger,
+    const kira_vksync_sem_pool_t *pool,
+    const uint32_t *sem_ids,
+    const uint64_t *wait_values,
+    size_t count,
+    size_t *out_satisfied) {
+    if (out_satisfied != NULL) {
+        *out_satisfied = 0u;
+    }
+    if (pool == NULL || pool->active_count > KIRA_VKSYNC_MAX_SEMAPHORES) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (ledger != NULL) {
+        ledger->poll_calls++;
+    }
+    if (count == 0u) {
+        return KIRA_VKSYNC_OK;
+    }
+    if (sem_ids == NULL || wait_values == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+
+    bool has_prev = false;
+    uint32_t prev_id = 0u;
+    bool any_pending = false;
+    size_t satisfied = 0u;
+
+    for (size_t step = 0u; step < count; ++step) {
+        bool found_next = false;
+        uint32_t cur_id = 0u;
+        uint64_t req_val = 0u;
+
+        for (size_t i = 0u; i < count; ++i) {
+            const uint32_t cid = sem_ids[i];
+            if (has_prev && cid <= prev_id) {
+                continue;
+            }
+            if (!found_next || cid < cur_id) {
+                found_next = true;
+                cur_id = cid;
+                req_val = wait_values[i];
+            } else if (cid == cur_id && wait_values[i] > req_val) {
+                req_val = wait_values[i];
+            }
+        }
+        if (!found_next) {
+            break;
+        }
+        has_prev = true;
+        prev_id = cur_id;
+
+        if (cur_id >= KIRA_VKSYNC_MAX_SEMAPHORES || !pool->slots[cur_id].active) {
+            if (out_satisfied != NULL) {
+                *out_satisfied = satisfied;
+            }
+            return KIRA_VKSYNC_ERR_NOT_FOUND;
+        }
+
+        if (ledger != NULL) {
+            const kira_vksync_mwait_slot_t *slot = vksync_mwait_find_slot(ledger, cur_id);
+            if (slot != NULL && slot->abandoned != 0u) {
+                if (out_satisfied != NULL) {
+                    *out_satisfied = satisfied;
+                }
+                return KIRA_VKSYNC_ERR_POISONED;
+            }
+        }
+        const kira_vksync_sem_t *sem = &pool->slots[cur_id];
+        if (sem->poison_status != KIRA_VKSYNC_OK) {
+            if (out_satisfied != NULL) {
+                *out_satisfied = satisfied;
+            }
+            return KIRA_VKSYNC_ERR_POISONED;
+        }
+        if (sem->value < req_val) {
+            any_pending = true;
+        } else {
+            satisfied++;
+        }
+    }
+
+    if (out_satisfied != NULL) {
+        *out_satisfied = satisfied;
+    }
+    return any_pending ? KIRA_VKSYNC_ERR_UNSATISFIED_WAIT : KIRA_VKSYNC_OK;
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -5810,6 +6261,66 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             goto out;
         }
         kira_vksync_owner_ledger_destroy(&ledger);
+    }
+
+    /* 10. Study 156: 2 MiB HugePage multi-wait ledger, O(1) abandon -> ERR_POISONED,
+     *     clean canonical-order WAIT_ALL poll, and teardown. */
+    {
+        kira_vksync_mwait_ledger_t mledger;
+        if (kira_vksync_mwait_ledger_init(&mledger) != KIRA_VKSYNC_OK ||
+            mledger.guard_i8 < 0) {
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        uint32_t ms_a = 0u;
+        uint32_t ms_b = 0u;
+        if (kira_vksync_sem_create(pool, 2u, "mwait_a", &ms_a) != KIRA_VKSYNC_OK ||
+            kira_vksync_sem_create(pool, 1u, "mwait_b", &ms_b) != KIRA_VKSYNC_OK) {
+            kira_vksync_mwait_ledger_destroy(&mledger);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+
+        const uint32_t wait_ids[2] = { ms_b, ms_a }; /* intentionally unsorted */
+        const uint64_t wait_vals_pending[2] = { 5u, 2u };
+        size_t sat = 0u;
+        if (kira_vksync_mwait_poll_all(&mledger, pool, wait_ids, wait_vals_pending, 2u, &sat) !=
+                KIRA_VKSYNC_ERR_UNSATISFIED_WAIT ||
+            sat != 1u) {
+            kira_vksync_mwait_ledger_destroy(&mledger);
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+        if (kira_vksync_sem_signal(pool, ms_b, 5u) != KIRA_VKSYNC_OK ||
+            kira_vksync_mwait_poll_all(&mledger, pool, wait_ids, wait_vals_pending, 2u, &sat) !=
+                KIRA_VKSYNC_OK ||
+            sat != 2u) {
+            kira_vksync_mwait_ledger_destroy(&mledger);
+            ret = KIRA_VKSYNC_ERR_UNSATISFIED_WAIT;
+            goto out;
+        }
+
+        /* O(1) owner abandon strictly yields ERR_POISONED and never conflates with pending. */
+        if (kira_vksync_mwait_owner_abandon(&mledger, pool, ms_b, 777ULL) !=
+                KIRA_VKSYNC_ERR_POISONED ||
+            mledger.abandon_events != 1u ||
+            mledger.guard_i8 < 0) {
+            kira_vksync_mwait_ledger_destroy(&mledger);
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+        const uint64_t wait_vals_mixed[2] = { 5u, 10u }; /* ms_a pending, ms_b abandoned */
+        if (kira_vksync_mwait_poll_all(&mledger, pool, wait_ids, wait_vals_mixed, 2u, &sat) !=
+            KIRA_VKSYNC_ERR_POISONED) {
+            kira_vksync_mwait_ledger_destroy(&mledger);
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+        kira_vksync_mwait_ledger_destroy(&mledger);
+        if (mledger.slab_buf.ptr != NULL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
     }
 
 out:

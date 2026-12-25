@@ -274,11 +274,109 @@ static bool abins_env_is_clean(const char *const *envp, size_t env_count) {
 }
 
 /*
+ * Contract: abins_ascii_upper
+ *   requires:   none.
+ *   ensures:    returns uppercase ASCII equivalent for 'a'..'z', otherwise returns c unchanged.
+ *   terminates: always, in O(1) time.
+ *   effects:    none (pure).
+ */
+static inline unsigned char abins_ascii_upper(unsigned char c) {
+    if (c >= (unsigned char)'a' && c <= (unsigned char)'z') {
+        return (unsigned char)(c - ((unsigned char)'a' - (unsigned char)'A'));
+    }
+    return c;
+}
+
+/*
+ * Contract: abins_segment_is_portable_safe
+ *   requires:   seg != NULL and readable for seg_len bytes.
+ *   ensures:    returns true iff seg[0..seg_len-1] is non-empty, not "." or "..",
+ *               does not end with '.' or ' ', contains no ASCII control bytes (< 0x20),
+ *               no DEL (0x7f), no '/' or '\\', no forbidden Win32/ADS chars
+ *               ('<', '>', ':', '"', '|', '?', '*'), and its basename before the first '.'
+ *               is not a case-insensitive DOS/Win32 reserved device name (CON, PRN, AUX,
+ *               NUL, COM1..COM9, LPT1..LPT9) or UTF-8 superscript variant
+ *               (COM¹/COM²/COM³, LPT¹/LPT²/LPT³ using 0xC2 0xB9/0xB2/0xB3).
+ *   terminates: always, in seg_len iterations.
+ *   effects:    pure; read-only scan, zero heap allocation, zero static state.
+ */
+static bool abins_segment_is_portable_safe(const char *seg, size_t seg_len) {
+    if (seg == NULL || seg_len == 0u) {
+        return false;
+    }
+    if (seg_len == 1u && seg[0] == '.') {
+        return false;
+    }
+    if (seg_len == 2u && seg[0] == '.' && seg[1] == '.') {
+        return false;
+    }
+    unsigned char last = (unsigned char)seg[seg_len - 1u];
+    if (last == (unsigned char)'.' || last == (unsigned char)' ') {
+        return false;
+    }
+
+    size_t base_len = seg_len;
+    bool seen_dot = false;
+    for (size_t i = 0u; i < seg_len; ++i) {
+        unsigned char c = (unsigned char)seg[i];
+        if (c < 0x20u || c == 0x7fu ||
+            c == (unsigned char)'/' || c == (unsigned char)'\\' ||
+            c == (unsigned char)'<' || c == (unsigned char)'>' ||
+            c == (unsigned char)':' || c == (unsigned char)'"' ||
+            c == (unsigned char)'|' || c == (unsigned char)'?' ||
+            c == (unsigned char)'*') {
+            return false;
+        }
+        if (!seen_dot && c == (unsigned char)'.') {
+            base_len = i;
+            seen_dot = true;
+        }
+    }
+
+    if (base_len == 3u) {
+        unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
+        unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
+        unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
+        if ((b0 == 'C' && b1 == 'O' && b2 == 'N') ||
+            (b0 == 'P' && b1 == 'R' && b2 == 'N') ||
+            (b0 == 'A' && b1 == 'U' && b2 == 'X') ||
+            (b0 == 'N' && b1 == 'U' && b2 == 'L')) {
+            return false;
+        }
+    } else if (base_len == 4u) {
+        unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
+        unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
+        unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
+        unsigned char b3 = (unsigned char)seg[3];
+        if (((b0 == 'C' && b1 == 'O' && b2 == 'M') ||
+             (b0 == 'L' && b1 == 'P' && b2 == 'T')) &&
+            (b3 >= (unsigned char)'1' && b3 <= (unsigned char)'9')) {
+            return false;
+        }
+    } else if (base_len == 5u) {
+        unsigned char b0 = abins_ascii_upper((unsigned char)seg[0]);
+        unsigned char b1 = abins_ascii_upper((unsigned char)seg[1]);
+        unsigned char b2 = abins_ascii_upper((unsigned char)seg[2]);
+        unsigned char b3 = (unsigned char)seg[3];
+        unsigned char b4 = (unsigned char)seg[4];
+        if (((b0 == 'C' && b1 == 'O' && b2 == 'M') ||
+             (b0 == 'L' && b1 == 'P' && b2 == 'T')) &&
+            b3 == 0xC2u &&
+            (b4 == 0xB9u || b4 == 0xB2u || b4 == 0xB3u)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/*
  * Contract: abins_path_is_confined
  *   requires:   path is NULL or a readable NUL-terminated string.
  *   ensures:    returns true iff path is non-NULL, canonical absolute (starts with '/',
  *               no trailing '/', no "//", no '\\', no ASCII control/DEL bytes),
- *               strictly shorter than ABINS_PATH_MAX, and contains no "." or ".." segments.
+ *               strictly shorter than ABINS_PATH_MAX, and every segment satisfies
+ *               abins_segment_is_portable_safe().
  *   terminates: always, in at most ABINS_PATH_MAX iterations.
  *   effects:    pure; read-only scan.
  */
@@ -320,10 +418,7 @@ static bool abins_path_is_confined(const char *path) {
             ++i;
         }
         size_t seg_len = i - seg_start;
-        if (seg_len == 1u && path[seg_start] == '.') {
-            return false;
-        }
-        if (seg_len == 2u && path[seg_start] == '.' && path[seg_start + 1u] == '.') {
+        if (!abins_segment_is_portable_safe(path + seg_start, seg_len)) {
             return false;
         }
     }
@@ -336,8 +431,8 @@ static bool abins_path_is_confined(const char *path) {
  *   requires:   name is NULL or a readable NUL-terminated string; out_len may be NULL or writable.
  *   ensures:    returns true iff name is non-NULL, non-empty, strictly shorter than
  *               KIRA_ABINS_NAME_MAX, does not start or end with '/', contains no "//",
- *               no '\\', no ASCII control/DEL bytes, and no "." or ".." path segment;
- *               writes strlen(name) to *out_len when non-NULL.
+ *               no '\\', no ASCII control/DEL bytes, and every segment satisfies
+ *               abins_segment_is_portable_safe(); writes strlen(name) to *out_len when non-NULL.
  *   terminates: always, in at most KIRA_ABINS_NAME_MAX iterations.
  *   effects:    mutates *out_len (if non-NULL) only on true.
  */
@@ -377,10 +472,7 @@ static bool abins_lib_name_is_valid(const char *name, size_t *out_len) {
             ++i;
         }
         size_t seg_len = i - seg_start;
-        if (seg_len == 1u && name[seg_start] == '.') {
-            return false;
-        }
-        if (seg_len == 2u && name[seg_start] == '.' && name[seg_start + 1u] == '.') {
+        if (!abins_segment_is_portable_safe(name + seg_start, seg_len)) {
             return false;
         }
     }
@@ -1131,6 +1223,41 @@ int kira_abins_layer3_selftest(void) {
     }
     (void)kira_abins_ctx_set_ext_libs(&ctx, NULL, 0u);
     kira_huge_free(&huge_buf);
+
+    /* Portable-safe segment checks (DOS/Win32 reserved, superscript, ADS, trailing dot) */
+    if (abins_segment_is_portable_safe("NUL", 3u) ||
+        abins_lib_name_is_valid("NUL", NULL) ||
+        abins_path_is_confined("/usr/lib/NUL")) {
+        return 119;
+    }
+    if (abins_segment_is_portable_safe("COM1.dll", 8u) ||
+        abins_lib_name_is_valid("COM1.dll", NULL) ||
+        abins_path_is_confined("/usr/lib/COM1.dll")) {
+        return 120;
+    }
+    if (abins_segment_is_portable_safe("LPT\xC2\xB9.txt", 9u) ||
+        abins_lib_name_is_valid("LPT\xC2\xB9.txt", NULL) ||
+        abins_path_is_confined("/usr/lib/LPT\xC2\xB9.txt")) {
+        return 121;
+    }
+    if (abins_segment_is_portable_safe("foo.so:ads", 10u) ||
+        abins_lib_name_is_valid("foo.so:ads", NULL) ||
+        abins_path_is_confined("/usr/lib/foo.so:ads")) {
+        return 122;
+    }
+    if (abins_segment_is_portable_safe("bar.", 4u) ||
+        abins_lib_name_is_valid("bar.", NULL) ||
+        abins_path_is_confined("/usr/lib/bar.")) {
+        return 123;
+    }
+    if (!abins_segment_is_portable_safe("libc.so.6", 9u) ||
+        !abins_lib_name_is_valid("libc.so.6", NULL) ||
+        !abins_path_is_confined("/usr/lib/libc.so.6") ||
+        !abins_segment_is_portable_safe("console.dll", 11u) ||
+        !abins_lib_name_is_valid("console.dll", NULL) ||
+        !abins_path_is_confined("/usr/lib/console.dll")) {
+        return 124;
+    }
 
     return 0;
 }

@@ -1167,6 +1167,307 @@ static int validate_export_directory(const uint8_t *buf, size_t len, const kira_
     return KIRA_PE_OK;
 }
 
+#define KIRA_PE_FWD_MAX_LEN         128U
+#define KIRA_PE_FWD_DLL_MAX         64U
+#define KIRA_PE_FWD_SYM_MAX         64U
+#define KIRA_PE_EXPORT_LINEAR_CAP   65536U
+
+typedef struct kira_pe_export_res {
+    uint32_t rva;
+    uint32_t ordinal;
+    uint32_t forward_ordinal;
+    uint8_t  is_forwarded;
+    uint8_t  forward_is_ordinal;
+    uint8_t  used_linear_fallback;
+    uint8_t  reserved;
+    char     forward_dll[KIRA_PE_FWD_DLL_MAX];
+    char     forward_sym[KIRA_PE_FWD_SYM_MAX];
+} kira_pe_export_res_t;
+
+_Static_assert(sizeof(kira_pe_export_res_t) <= 256U,
+               "kira_pe_export_res_t must be <= 256 bytes");
+
+/*
+ * Contract: kira_pe_parse_forwarder
+ *   requires:   fwd != NULL && out != NULL.
+ *   ensures:    returns true iff fwd[0 .. fwd_len) is a well-formed bounded
+ *               PE export forwarder of the form DLL.Symbol or DLL.#ord
+ *               (1 <= ord <= 65535) with fwd_len < KIRA_PE_FWD_MAX_LEN,
+ *               populating out->forward_dll and either out->forward_sym or
+ *               out->forward_ordinal with out->forward_is_ordinal set.
+ *   terminates: bounded by fwd_len < KIRA_PE_FWD_MAX_LEN.
+ *   effects:    writes out->forward_dll, out->forward_sym,
+ *               out->forward_ordinal, and out->forward_is_ordinal.
+ */
+static bool kira_pe_parse_forwarder(const char *fwd, size_t fwd_len,
+                                    kira_pe_export_res_t *out) {
+    if (fwd == NULL || out == NULL ||
+        fwd_len == 0U || fwd_len >= KIRA_PE_FWD_MAX_LEN) {
+        return false;
+    }
+
+    size_t dot = fwd_len;
+    for (size_t i = 0U; i < fwd_len; i++) {
+        unsigned char ch = (unsigned char)fwd[i];
+        if (ch < 0x21U || ch > 0x7EU) {
+            return false;
+        }
+        if (ch == (unsigned char)'.') {
+            dot = i;
+            break;
+        }
+        if (ch == (unsigned char)'/' || ch == (unsigned char)'\\' ||
+            ch == (unsigned char)':' || ch == (unsigned char)'*' ||
+            ch == (unsigned char)'?' || ch == (unsigned char)'"' ||
+            ch == (unsigned char)'<' || ch == (unsigned char)'>' ||
+            ch == (unsigned char)'|') {
+            return false;
+        }
+    }
+
+    if (dot == 0U || dot >= fwd_len || dot >= KIRA_PE_FWD_DLL_MAX) {
+        return false;
+    }
+    size_t sym_off = dot + 1U;
+    if (sym_off >= fwd_len) {
+        return false;
+    }
+    size_t sym_len = fwd_len - sym_off;
+
+    if (fwd[sym_off] == '#') {
+        if (sym_len < 2U || sym_len > 6U) {
+            return false;
+        }
+        uint32_t ord_val = 0U;
+        for (size_t i = 1U; i < sym_len; i++) {
+            unsigned char d = (unsigned char)fwd[sym_off + i];
+            if (d < (unsigned char)'0' || d > (unsigned char)'9') {
+                return false;
+            }
+            ord_val = ord_val * 10U + (uint32_t)(d - (unsigned char)'0');
+            if (ord_val > 65535U) {
+                return false;
+            }
+        }
+        if (ord_val == 0U) {
+            return false;
+        }
+        memcpy(out->forward_dll, fwd, dot);
+        out->forward_dll[dot] = '\0';
+        out->forward_sym[0] = '\0';
+        out->forward_is_ordinal = 1U;
+        out->forward_ordinal = ord_val;
+        return true;
+    }
+
+    if (sym_len >= KIRA_PE_FWD_SYM_MAX) {
+        return false;
+    }
+    for (size_t i = 0U; i < sym_len; i++) {
+        unsigned char ch = (unsigned char)fwd[sym_off + i];
+        if (ch < 0x21U || ch > 0x7EU || ch == (unsigned char)'.') {
+            return false;
+        }
+    }
+
+    memcpy(out->forward_dll, fwd, dot);
+    out->forward_dll[dot] = '\0';
+    memcpy(out->forward_sym, fwd + sym_off, sym_len);
+    out->forward_sym[sym_len] = '\0';
+    out->forward_is_ordinal = 0U;
+    out->forward_ordinal = 0U;
+    return true;
+}
+
+/*
+ * Contract: kira_pe_resolve_export
+ *   requires:   buf != NULL && info != NULL && out != NULL, and if !by_ordinal
+ *               then name != NULL && name[0] != '\0'.
+ *   ensures:    returns KIRA_PE_OK and populates *out with either a non-zero
+ *               function RVA or a validated DLL.Symbol / DLL.#ord forwarder
+ *               when the requested ordinal (biased by Base, < NumberOfFunctions)
+ *               or name (overflow-safe binary search over ENT with bounded
+ *               linear fallback for unsorted ENT) resolves strictly within
+ *               image and file bounds; returns KIRA_PE_ERR_ARGS on invalid
+ *               inputs or KIRA_PE_ERR_OPT_HEADER when absent or malformed.
+ *   terminates: O(log NumberOfNames) binary search plus at most
+ *               min(NumberOfNames, KIRA_PE_EXPORT_LINEAR_CAP) linear fallback;
+ *               forwarder scan bounded by KIRA_PE_FWD_MAX_LEN; zero recursion.
+ *   effects:    writes *out; zero heap allocation, zero floating-point.
+ */
+static int kira_pe_resolve_export(const uint8_t *buf, size_t len,
+                                  const kira_pe_info_t *info,
+                                  const char *name,
+                                  bool by_ordinal,
+                                  uint16_t ordinal,
+                                  kira_pe_export_res_t *out) {
+    if (buf == NULL || info == NULL || out == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!by_ordinal && (name == NULL || name[0] == '\0')) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (info->num_data_dirs <= KIRA_PE_DIR_EXPORT) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_EXPORT].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_EXPORT].size;
+    if (dir_rva == 0U || dir_size < 40U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t exp_off = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &exp_off) ||
+        !range_ok(len, exp_off, (size_t)dir_size)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint32_t base           = rd_u32_le(buf, exp_off + 16U);
+    uint32_t num_funcs      = rd_u32_le(buf, exp_off + 20U);
+    uint32_t num_names      = rd_u32_le(buf, exp_off + 24U);
+    uint32_t addr_funcs_rva = rd_u32_le(buf, exp_off + 28U);
+    uint32_t addr_names_rva = rd_u32_le(buf, exp_off + 32U);
+    uint32_t addr_ords_rva  = rd_u32_le(buf, exp_off + 36U);
+
+    if (num_funcs == 0U || addr_funcs_rva == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    uint64_t funcs_bytes = (uint64_t)num_funcs * 4ULL;
+    size_t funcs_off = 0U;
+    if (funcs_bytes > (uint64_t)len ||
+        funcs_bytes > (uint64_t)info->size_of_image ||
+        (uint64_t)addr_funcs_rva + funcs_bytes > (uint64_t)info->size_of_image ||
+        !kira_pe_rva_to_offset(info, addr_funcs_rva, &funcs_off) ||
+        !range_ok(len, funcs_off, (size_t)funcs_bytes)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint32_t eat_idx = 0U;
+    if (by_ordinal) {
+        if ((uint32_t)ordinal < base) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint32_t idx = (uint32_t)ordinal - base;
+        if (idx >= num_funcs) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        eat_idx = idx;
+    } else {
+        if (num_names == 0U || addr_names_rva == 0U || addr_ords_rva == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint64_t names_bytes = (uint64_t)num_names * 4ULL;
+        uint64_t ords_bytes  = (uint64_t)num_names * 2ULL;
+        size_t names_off = 0U;
+        size_t ords_off  = 0U;
+        if (names_bytes > (uint64_t)len || ords_bytes > (uint64_t)len ||
+            names_bytes > (uint64_t)info->size_of_image ||
+            ords_bytes > (uint64_t)info->size_of_image ||
+            (uint64_t)addr_names_rva + names_bytes > (uint64_t)info->size_of_image ||
+            (uint64_t)addr_ords_rva + ords_bytes > (uint64_t)info->size_of_image ||
+            !kira_pe_rva_to_offset(info, addr_names_rva, &names_off) ||
+            !range_ok(len, names_off, (size_t)names_bytes) ||
+            !kira_pe_rva_to_offset(info, addr_ords_rva, &ords_off) ||
+            !range_ok(len, ords_off, (size_t)ords_bytes)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+
+        uint32_t lo = 0U;
+        uint32_t hi = num_names;
+        bool found = false;
+        char ent_name[256];
+
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            uint32_t n_rva = rd_u32_le(buf, names_off + (size_t)mid * 4U);
+            size_t n_off = 0U;
+            if (!kira_pe_rva_to_offset(info, n_rva, &n_off) ||
+                !read_cstr_safe(buf, len, n_off, ent_name, sizeof(ent_name))) {
+                break;
+            }
+            int cmp = strcmp(ent_name, name);
+            if (cmp == 0) {
+                uint16_t ord_idx = rd_u16_le(buf, ords_off + (size_t)mid * 2U);
+                if ((uint32_t)ord_idx >= num_funcs) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                eat_idx = (uint32_t)ord_idx;
+                found = true;
+                break;
+            }
+            if (cmp < 0) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+
+        if (!found) {
+            uint32_t scan_limit = (num_names > KIRA_PE_EXPORT_LINEAR_CAP)
+                                      ? KIRA_PE_EXPORT_LINEAR_CAP
+                                      : num_names;
+            for (uint32_t i = 0U; i < scan_limit; i++) {
+                uint32_t n_rva = rd_u32_le(buf, names_off + (size_t)i * 4U);
+                size_t n_off = 0U;
+                if (!kira_pe_rva_to_offset(info, n_rva, &n_off) ||
+                    !read_cstr_safe(buf, len, n_off, ent_name, sizeof(ent_name))) {
+                    continue;
+                }
+                if (strcmp(ent_name, name) == 0) {
+                    uint16_t ord_idx = rd_u16_le(buf, ords_off + (size_t)i * 2U);
+                    if ((uint32_t)ord_idx >= num_funcs) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    eat_idx = (uint32_t)ord_idx;
+                    out->used_linear_fallback = 1U;
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        if (!found) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    }
+
+    if (eat_idx > UINT32_MAX - base) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    uint32_t fn_rva = rd_u32_le(buf, funcs_off + (size_t)eat_idx * 4U);
+    if (fn_rva == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    out->ordinal = base + eat_idx;
+
+    if (fn_rva >= dir_rva && (fn_rva - dir_rva) < dir_size) {
+        size_t fwd_off = 0U;
+        if (!kira_pe_rva_to_offset(info, fn_rva, &fwd_off)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        size_t max_in_dir = (size_t)(dir_size - (fn_rva - dir_rva));
+        size_t cap = (max_in_dir < KIRA_PE_FWD_MAX_LEN)
+                         ? max_in_dir
+                         : KIRA_PE_FWD_MAX_LEN;
+        char fwd_buf[KIRA_PE_FWD_MAX_LEN];
+        if (!read_cstr_safe(buf, len, fwd_off, fwd_buf, cap)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        if (!kira_pe_parse_forwarder(fwd_buf, strlen(fwd_buf), out)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        out->is_forwarded = 1U;
+        out->rva = 0U;
+    } else {
+        out->is_forwarded = 0U;
+        out->rva = fn_rva;
+    }
+
+    return KIRA_PE_OK;
+}
+
 /*
  * Contract: basereloc_type_spec
  *   requires:   out_width != NULL && out_align_mask != NULL.
@@ -5473,6 +5774,125 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
     wr_u32_le(bad_hdr, 0x3CU, 0x80000040U);
     if (kira_pe_parse(bad_hdr, sizeof(bad_hdr), &bad_align) != KIRA_PE_ERR_PE_OFFSET) {
         return -56;
+    }
+
+    /* Export resolver checks: sorted ENT, unsorted fallback, ordinal, forwarders */
+    {
+        uint8_t ed[512];
+        memset(ed, 0, sizeof(ed));
+        const uint32_t base_rva   = 0x2000U;
+        const uint32_t eat_off    = 0x28U;  /* 6 * 4 = 24 bytes -> 0x40 */
+        const uint32_t ent_off    = 0x40U;  /* 5 * 4 = 20 bytes -> 0x54 */
+        const uint32_t eot_off    = 0x54U;  /* 5 * 2 = 10 bytes -> 0x5E */
+        const uint32_t str_off    = 0x60U;
+
+        const char *exp_names[5] = { "Alpha", "Beta", "Gamma", "Omega", "Zeta" };
+        uint32_t name_rvas[5];
+        size_t cur = str_off;
+        for (size_t i = 0U; i < 5U; i++) {
+            size_t slen = strlen(exp_names[i]) + 1U;
+            memcpy(ed + cur, exp_names[i], slen);
+            name_rvas[i] = base_rva + (uint32_t)cur;
+            cur += slen;
+        }
+
+        const char *fwd_named = "KERNELBASE.CreateFileW";
+        const uint32_t fwd_named_rva = base_rva + (uint32_t)cur;
+        memcpy(ed + cur, fwd_named, strlen(fwd_named) + 1U);
+        cur += strlen(fwd_named) + 1U;
+
+        const char *fwd_ord = "NTDLL.#42";
+        const uint32_t fwd_ord_rva = base_rva + (uint32_t)cur;
+        memcpy(ed + cur, fwd_ord, strlen(fwd_ord) + 1U);
+        cur += strlen(fwd_ord) + 1U;
+
+        const char *fwd_bad = "BADFWD";
+        const uint32_t fwd_bad_rva = base_rva + (uint32_t)cur;
+        memcpy(ed + cur, fwd_bad, strlen(fwd_bad) + 1U);
+
+        /* Export Directory header (40 bytes) */
+        wr_u32_le(ed, 16U, 10U);                   /* Base */
+        wr_u32_le(ed, 20U, 6U);                    /* NumberOfFunctions */
+        wr_u32_le(ed, 24U, 5U);                    /* NumberOfNames */
+        wr_u32_le(ed, 28U, base_rva + eat_off);    /* AddressOfFunctions */
+        wr_u32_le(ed, 32U, base_rva + ent_off);    /* AddressOfNames */
+        wr_u32_le(ed, 36U, base_rva + eot_off);    /* AddressOfNameOrdinals */
+
+        /* EAT */
+        wr_u32_le(ed, eat_off + 0U,  0x1100U);
+        wr_u32_le(ed, eat_off + 4U,  0x1200U);
+        wr_u32_le(ed, eat_off + 8U,  fwd_named_rva);
+        wr_u32_le(ed, eat_off + 12U, fwd_ord_rva);
+        wr_u32_le(ed, eat_off + 16U, fwd_bad_rva);
+        wr_u32_le(ed, eat_off + 20U, 0x1500U);     /* ordinal-only (15) */
+
+        /* Sorted ENT + EOT */
+        for (size_t i = 0U; i < 5U; i++) {
+            wr_u32_le(ed, ent_off + i * 4U, name_rvas[i]);
+            wr_u16_le(ed, eot_off + i * 2U, (uint16_t)i);
+        }
+
+        memset(&bad_align, 0, sizeof(bad_align));
+        bad_align.size_of_image = 0x4000U;
+        bad_align.num_data_dirs = 1U;
+        bad_align.data_dirs[KIRA_PE_DIR_EXPORT].rva  = base_rva;
+        bad_align.data_dirs[KIRA_PE_DIR_EXPORT].size = (uint32_t)sizeof(ed);
+        bad_align.section_count = 1U;
+        bad_align.sections[0].virtual_address = base_rva;
+        bad_align.sections[0].virtual_size    = (uint32_t)sizeof(ed);
+        bad_align.sections[0].raw_offset      = 0U;
+        bad_align.sections[0].raw_size        = (uint32_t)sizeof(ed);
+
+        kira_pe_export_res_t eres;
+        /* Sorted ENT binary search */
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "Beta", false, 0U, &eres) != KIRA_PE_OK ||
+            eres.rva != 0x1200U || eres.ordinal != 11U ||
+            eres.is_forwarded != 0U || eres.used_linear_fallback != 0U) {
+            return -57;
+        }
+        /* Valid named forwarder */
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "Gamma", false, 0U, &eres) != KIRA_PE_OK ||
+            eres.is_forwarded != 1U || eres.forward_is_ordinal != 0U ||
+            strcmp(eres.forward_dll, "KERNELBASE") != 0 ||
+            strcmp(eres.forward_sym, "CreateFileW") != 0) {
+            return -58;
+        }
+        /* Valid ordinal forwarder */
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "Omega", false, 0U, &eres) != KIRA_PE_OK ||
+            eres.is_forwarded != 1U || eres.forward_is_ordinal != 1U ||
+            strcmp(eres.forward_dll, "NTDLL") != 0 ||
+            eres.forward_ordinal != 42U) {
+            return -59;
+        }
+        /* Invalid forwarder in EAT + negative parser checks */
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "Zeta", false, 0U, &eres) != KIRA_PE_ERR_OPT_HEADER ||
+            kira_pe_parse_forwarder("", 0U, &eres) ||
+            kira_pe_parse_forwarder(".Sym", 4U, &eres) ||
+            kira_pe_parse_forwarder("DLL.", 4U, &eres) ||
+            kira_pe_parse_forwarder("DLL.#0", 6U, &eres) ||
+            kira_pe_parse_forwarder("DLL.#65536", 10U, &eres) ||
+            kira_pe_parse_forwarder("DLL.#12a", 8U, &eres) ||
+            kira_pe_parse_forwarder("DLL/A.Sym", 9U, &eres) ||
+            kira_pe_parse_forwarder("DLL.A.B", 7U, &eres)) {
+            return -60;
+        }
+        /* Ordinal lookup (valid + out-of-bounds) */
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, NULL, true, 15U, &eres) != KIRA_PE_OK ||
+            eres.rva != 0x1500U || eres.ordinal != 15U || eres.is_forwarded != 0U ||
+            kira_pe_resolve_export(ed, sizeof(ed), &bad_align, NULL, true, 9U, &eres) != KIRA_PE_ERR_OPT_HEADER ||
+            kira_pe_resolve_export(ed, sizeof(ed), &bad_align, NULL, true, 16U, &eres) != KIRA_PE_ERR_OPT_HEADER) {
+            return -61;
+        }
+        /* Unsorted ENT linear fallback */
+        wr_u32_le(ed, ent_off + 0U, name_rvas[1]);
+        wr_u16_le(ed, eot_off + 0U, 1U);
+        wr_u32_le(ed, ent_off + 4U, name_rvas[0]);
+        wr_u16_le(ed, eot_off + 4U, 0U);
+        if (kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "Beta", false, 0U, &eres) != KIRA_PE_OK ||
+            eres.rva != 0x1200U || eres.ordinal != 11U || eres.used_linear_fallback != 1U ||
+            kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "NoSuchExport", false, 0U, &eres) != KIRA_PE_ERR_OPT_HEADER) {
+            return -62;
+        }
     }
 
     return 0;

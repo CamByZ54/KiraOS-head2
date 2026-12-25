@@ -6351,44 +6351,214 @@ static int reg_nt_arena_free_cell(kira_nt_hive_arena_t *arena,
     return KIRA_REG_OK;
 }
 
+#define KIRA_NT_TX_RECEIPT_MAGIC 0x4754524Bu /* "KRTG" LE */
+
+typedef struct {
+    uint32_t magic;                /* 0x00: KIRA_NT_TX_RECEIPT_MAGIC ("KRTG" LE) */
+    uint32_t committed;            /* 0x04: 1 on verified commit, 0 on rollback */
+    uint32_t pre_seq;              /* 0x08: tx->base_seq1 before transaction */
+    uint32_t post_seq;             /* 0x0C: arena->seq1 after commit or rollback */
+    uint32_t dirty_sectors;        /* 0x10: tx->undo_count (512 B sectors) */
+    uint32_t hbins_checked;        /* 0x14: dirty hbins checked by HvCheckBin sweep */
+    uint64_t alloc_bytes_checked;  /* 0x18: sum of allocated cell bytes in checked hbins */
+    uint64_t free_bytes_checked;   /* 0x20: sum of free cell bytes in checked hbins */
+    uint32_t pre_crc32c;           /* 0x28: Castagnoli CRC32C of logical arena pre-commit */
+    uint32_t post_crc32c;          /* 0x2C: Castagnoli CRC32C of logical arena post-commit/rollback */
+    int8_t   anomaly_i8;           /* 0x30: 0-float INT8 anomaly score in [0, 127] */
+    uint8_t  huge_tier;            /* 0x31: kira_huge_tier_t for arena backing buffer */
+    uint8_t  reserved[10];         /* 0x32: zero-filled reserved bytes */
+    uint32_t proof_crc32c;         /* 0x3C: Castagnoli CRC32C over bytes [0x00..0x3B] */
+} kira_nt_tx_receipt_t;
+
+_Static_assert(sizeof(kira_nt_tx_receipt_t) == 64u,
+               "kira_nt_tx_receipt_t must be 64 B");
+
 /*
- * Contract: reg_nt_arena_tx_commit_or_rollback
- *   requires:   arena != NULL && tx != NULL && tx->active; out_anomaly_i8 may be NULL.
- *   ensures:    on commit, verifies in-flight dual-sequence parity and 0-float INT8 guard,
- *               advances seq1 = seq2 = base_seq1 + 2 (even), and commits base header.
- *               on rollback, replays the 2 MiB HugePage undo ring backward in O(dirty)
- *               time, restoring every modified 512 B DIRT sector and original base metadata
- *               with seq1 == seq2 == base_seq1. Always releases *tx.
- *   terminates: O(1) on commit; O(tx->undo_count * 512) on rollback.
- *   effects:    mutates arena->buf.ptr, arena metadata, and frees *tx buffers.
+ * Contract: reg_nt_tx_receipt_seal
+ *   requires:   r != NULL.
+ *   ensures:    sets r->magic = KIRA_NT_TX_RECEIPT_MAGIC, zeroes r->reserved, and
+ *               computes Castagnoli CRC32C over bytes [0..offsetof(proof_crc32c)).
+ *   terminates: O(1) (60 bytes).
+ *   effects:    mutates *r.
  */
-static int reg_nt_arena_tx_commit_or_rollback(kira_nt_hive_arena_t *arena,
-                                              kira_nt_arena_tx_t *tx,
-                                              bool commit,
-                                              int8_t *out_anomaly_i8) {
+static void reg_nt_tx_receipt_seal(kira_nt_tx_receipt_t *r) {
+    r->magic = KIRA_NT_TX_RECEIPT_MAGIC;
+    memset(r->reserved, 0, sizeof(r->reserved));
+    r->proof_crc32c = kira_hive_crc32c(r, offsetof(kira_nt_tx_receipt_t, proof_crc32c));
+}
+
+/*
+ * Contract: reg_nt_arena_tx_commit_verified
+ *   requires:   arena != NULL && tx != NULL && tx->active; out_receipt and out_anomaly_i8
+ *               may be NULL.
+ *   ensures:    on commit, performs a single-pass O(dirty_hbins) HvCheckBin conservation
+ *               sweep verifying non-zero bounded signed cell sizes and
+ *               alloc_sum + free_sum + 32u == hbin_size && cell_off == hbin_size on every
+ *               hbin with at least one dirty 512 B sector in tx->dirty_bm_buf. Scores a
+ *               live 32-byte feature vector via reg_nt_hive_score_i8() (0-float INT8xINT8
+ *               AVX2/scalar) and fails closed into backward undo replay if structure is
+ *               corrupt, dual-sequence parity fails, or score >= 64. On commit advances
+ *               seq1 = seq2 = base_seq1 + 2 (even); on rollback replays tx->undo_buf
+ *               backward in O(dirty) time restoring seq1 == seq2 == base_seq1. Always
+ *               seals optional *out_receipt with Castagnoli CRC32C ("KRTG") and releases *tx.
+ *   terminates: O(dirty_hbins) + O(logical_len) CRC32C on commit; O(undo_count * 512) +
+ *               O(logical_len) CRC32C on rollback.
+ *   effects:    mutates arena->buf.ptr, arena metadata, optional *out_receipt and
+ *               *out_anomaly_i8, and frees *tx buffers.
+ */
+static int reg_nt_arena_tx_commit_verified(kira_nt_hive_arena_t *arena,
+                                           kira_nt_arena_tx_t *tx,
+                                           bool commit,
+                                           kira_nt_tx_receipt_t *out_receipt,
+                                           int8_t *out_anomaly_i8) {
     if (out_anomaly_i8) {
         *out_anomaly_i8 = 127;
     }
+    if (out_receipt) {
+        memset(out_receipt, 0, sizeof(*out_receipt));
+        out_receipt->anomaly_i8 = 127;
+    }
     if (!arena || !tx || !tx->active || !arena->buf.ptr ||
         tx->dirt_magic != KIRA_NT_DIRT_SIG) {
+        if (out_receipt) {
+            reg_nt_tx_receipt_seal(out_receipt);
+        }
         return KIRA_REG_ERR_ARGS;
     }
 
-    uint8_t *bins = (uint8_t *)arena->buf.ptr + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    uint8_t *base = (uint8_t *)arena->buf.ptr;
+    uint8_t *bins = base + (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+    const uint8_t *dirty_bm = (const uint8_t *)tx->dirty_bm_buf.ptr;
+
+    kira_nt_tx_receipt_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.pre_seq = tx->base_seq1;
+    rec.dirty_sectors = tx->undo_count;
+    rec.huge_tier = (uint8_t)kira_huge_select_tier(arena->buf.mapped_len);
+    rec.anomaly_i8 = 127;
+    if (arena->logical_len <= arena->buf.mapped_len || arena->buf.mapped_len == 0u) {
+        rec.pre_crc32c = kira_hive_crc32c(base, arena->logical_len);
+    }
+
     int rc = KIRA_REG_OK;
+    int8_t score = 0;
 
     if (commit) {
-        const uint8_t *base = (const uint8_t *)arena->buf.ptr;
         uint32_t s1 = reg_read_le32(base + 0x04u);
         uint32_t s2 = reg_read_le32(base + 0x08u);
-        int32_t guard_score = 0;
+        uint32_t bins_sz = arena->bins_size;
+        bool struct_bad = false;
+        uint32_t unaligned_cells = 0u;
+
         if (s1 != tx->base_seq1 + 1u || s2 != tx->base_seq1 ||
-            arena->seq1 != tx->base_seq1 + 1u || arena->seq2 != tx->base_seq2) {
-            guard_score = 127;
-        } else if (!arena->buf.hugepage_hint) {
-            guard_score = 4;
+            arena->seq1 != tx->base_seq1 + 1u || arena->seq2 != tx->base_seq2 ||
+            (bins_sz & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u ||
+            (size_t)bins_sz + (size_t)KIRA_NT_HIVE_BLOCK_BYTES != arena->logical_len) {
+            struct_bad = true;
         }
-        if (guard_score >= 64) {
+
+        /* Single-pass O(dirty_hbins) HvCheckBin conservation sweep. */
+        if (!struct_bad && tx->undo_count > 0u && dirty_bm) {
+            size_t rel_off = 0u;
+            while (rel_off < (size_t)bins_sz) {
+                size_t rem_bins = (size_t)bins_sz - rel_off;
+                if (rem_bins < (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+                    struct_bad = true;
+                    break;
+                }
+                const uint8_t *hbin = bins + rel_off;
+                if (reg_read_le32(hbin + 0x00u) != KIRA_NT_HBIN_MAGIC) {
+                    struct_bad = true;
+                    break;
+                }
+                uint32_t hbin_file_off = reg_read_le32(hbin + 0x04u);
+                uint32_t hbin_size = reg_read_le32(hbin + 0x08u);
+                if ((size_t)hbin_file_off != rel_off ||
+                    hbin_size < KIRA_NT_HIVE_BLOCK_BYTES ||
+                    (hbin_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u ||
+                    (size_t)hbin_size > rem_bins) {
+                    struct_bad = true;
+                    break;
+                }
+
+                /* One bitmap byte covers 8 * 512 B = 4096 B (one hive block). */
+                size_t bm_start = rel_off / (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+                size_t bm_end = (rel_off + (size_t)hbin_size) / (size_t)KIRA_NT_HIVE_BLOCK_BYTES;
+                bool hbin_dirty = false;
+                for (size_t b = bm_start; b < bm_end && b < tx->dirty_bm_bytes; ++b) {
+                    if (dirty_bm[b] != 0u) {
+                        hbin_dirty = true;
+                        break;
+                    }
+                }
+
+                if (hbin_dirty) {
+                    rec.hbins_checked++;
+                    size_t cell_off = (size_t)KIRA_NT_HBIN_HDR_BYTES;
+                    uint64_t hbin_alloc = 0u;
+                    uint64_t hbin_free = 0u;
+                    while (cell_off < (size_t)hbin_size) {
+                        size_t hbin_rem = (size_t)hbin_size - cell_off;
+                        if (hbin_rem < (size_t)KIRA_NT_ARENA_MIN_FREE_SZ) {
+                            struct_bad = true;
+                            break;
+                        }
+                        int32_t raw_sz = (int32_t)reg_read_le32(hbin + cell_off);
+                        if (raw_sz == 0 || raw_sz == INT32_MIN) {
+                            struct_bad = true;
+                            break;
+                        }
+                        uint32_t cell_sz = (raw_sz < 0) ? (uint32_t)(-raw_sz) : (uint32_t)raw_sz;
+                        if (cell_sz < KIRA_NT_ARENA_MIN_FREE_SZ || (size_t)cell_sz > hbin_rem) {
+                            struct_bad = true;
+                            break;
+                        }
+                        if ((cell_sz & 7u) != 0u && unaligned_cells < 16u) {
+                            unaligned_cells++;
+                        }
+                        if (raw_sz < 0) {
+                            hbin_alloc += (uint64_t)cell_sz;
+                        } else {
+                            hbin_free += (uint64_t)cell_sz;
+                        }
+                        cell_off += (size_t)cell_sz;
+                    }
+                    if (struct_bad || cell_off != (size_t)hbin_size ||
+                        hbin_alloc + hbin_free + (uint64_t)KIRA_NT_HBIN_HDR_BYTES !=
+                            (uint64_t)hbin_size) {
+                        struct_bad = true;
+                        break;
+                    }
+                    rec.alloc_bytes_checked += hbin_alloc;
+                    rec.free_bytes_checked += hbin_free;
+                }
+
+                rel_off += (size_t)hbin_size;
+            }
+        }
+
+        uint8_t feat[32];
+        memset(feat, 0, sizeof(feat));
+        if (s1 == 0u) {
+            feat[0] = 1u;
+        }
+        if (reg_read_le32(base + 0x14u) != 1u) {
+            feat[1] = 1u;
+        }
+        if (bins_sz == 0u || reg_read_le32(base + 0x24u) >= bins_sz) {
+            feat[2] = 1u;
+        }
+        if (reg_read_le32(base + 0x1FCu) != reg_nt_header_xor_checksum(base)) {
+            feat[3] = 1u;
+        }
+        feat[4] = (uint8_t)unaligned_cells;
+
+        score = struct_bad ? 127 : reg_nt_hive_score_i8(feat);
+        if (!struct_bad && !arena->buf.hugepage_hint && score < 123) {
+            score = (int8_t)(score + 4);
+        }
+
+        if (score >= 64) {
             /* Fail closed: fall through to backward undo replay. */
             commit = false;
             rc = KIRA_REG_ERR_IO;
@@ -6398,8 +6568,16 @@ static int reg_nt_arena_tx_commit_or_rollback(kira_nt_hive_arena_t *arena,
             reg_nt_arena_commit_header(arena);
             int8_t verify_anom = 127;
             rc = reg_nt_arena_verify_header(arena, &verify_anom);
+            rec.committed = (rc == KIRA_REG_OK) ? 1u : 0u;
+            rec.post_seq = arena->seq1;
+            rec.post_crc32c = kira_hive_crc32c(base, arena->logical_len);
+            rec.anomaly_i8 = (score > verify_anom) ? score : verify_anom;
+            reg_nt_tx_receipt_seal(&rec);
+            if (out_receipt) {
+                *out_receipt = rec;
+            }
             if (out_anomaly_i8) {
-                *out_anomaly_i8 = verify_anom;
+                *out_anomaly_i8 = rec.anomaly_i8;
             }
             reg_nt_arena_tx_release(tx);
             return rc;
@@ -6407,38 +6585,58 @@ static int reg_nt_arena_tx_commit_or_rollback(kira_nt_hive_arena_t *arena,
     }
 
     /* O(dirty) backward undo replay. */
-    if (!commit) {
-        const kira_nt_tx_undo_entry_t *entries =
-            (const kira_nt_tx_undo_entry_t *)tx->undo_buf.ptr;
-        for (uint32_t i = tx->undo_count; i > 0u; --i) {
-            const kira_nt_tx_undo_entry_t *e = &entries[i - 1u];
-            size_t dst_off = (size_t)e->sector_idx * (size_t)KIRA_NT_TX_SECTOR_BYTES;
-            if (dst_off + KIRA_NT_TX_SECTOR_BYTES <= (size_t)tx->base_bins_size) {
-                memcpy(bins + dst_off, e->prev_bytes, KIRA_NT_TX_SECTOR_BYTES);
-            }
+    const kira_nt_tx_undo_entry_t *entries =
+        (const kira_nt_tx_undo_entry_t *)tx->undo_buf.ptr;
+    for (uint32_t i = tx->undo_count; i > 0u; --i) {
+        const kira_nt_tx_undo_entry_t *e = &entries[i - 1u];
+        size_t dst_off = (size_t)e->sector_idx * (size_t)KIRA_NT_TX_SECTOR_BYTES;
+        if (dst_off + KIRA_NT_TX_SECTOR_BYTES <= (size_t)tx->base_bins_size) {
+            memcpy(bins + dst_off, e->prev_bytes, KIRA_NT_TX_SECTOR_BYTES);
         }
-        arena->seq1 = tx->base_seq1;
-        arena->seq2 = tx->base_seq2;
-        arena->bins_size = tx->base_bins_size;
-        arena->hbin_count = tx->base_hbin_count;
-        arena->active_hbin_rel = tx->base_active_hbin_rel;
-        arena->active_hbin_size = tx->base_active_hbin_size;
-        arena->next_cell_rel = tx->base_next_cell_rel;
-        arena->logical_len = tx->base_logical_len;
-        reg_nt_arena_commit_header(arena);
-        if (rc == KIRA_REG_OK) {
-            int8_t verify_anom = 127;
-            rc = reg_nt_arena_verify_header(arena, &verify_anom);
-            if (out_anomaly_i8) {
-                *out_anomaly_i8 = verify_anom;
-            }
-        }
-        reg_nt_arena_tx_release(tx);
-        return rc;
     }
-
+    arena->seq1 = tx->base_seq1;
+    arena->seq2 = tx->base_seq2;
+    arena->bins_size = tx->base_bins_size;
+    arena->hbin_count = tx->base_hbin_count;
+    arena->active_hbin_rel = tx->base_active_hbin_rel;
+    arena->active_hbin_size = tx->base_active_hbin_size;
+    arena->next_cell_rel = tx->base_next_cell_rel;
+    arena->logical_len = tx->base_logical_len;
+    reg_nt_arena_commit_header(arena);
+    if (rc == KIRA_REG_OK) {
+        int8_t verify_anom = 127;
+        rc = reg_nt_arena_verify_header(arena, &verify_anom);
+        rec.anomaly_i8 = verify_anom;
+    } else {
+        rec.anomaly_i8 = (score >= 64) ? score : 127;
+    }
+    rec.committed = 0u;
+    rec.post_seq = arena->seq1;
+    rec.post_crc32c = kira_hive_crc32c(base, arena->logical_len);
+    reg_nt_tx_receipt_seal(&rec);
+    if (out_receipt) {
+        *out_receipt = rec;
+    }
+    if (out_anomaly_i8) {
+        *out_anomaly_i8 = rec.anomaly_i8;
+    }
     reg_nt_arena_tx_release(tx);
     return rc;
+}
+
+/*
+ * Contract: reg_nt_arena_tx_commit_or_rollback
+ *   requires:   arena != NULL && tx != NULL && tx->active; out_anomaly_i8 may be NULL.
+ *   ensures:    routes directly to reg_nt_arena_tx_commit_verified() with out_receipt = NULL.
+ *   terminates: O(dirty_hbins) + O(logical_len) CRC32C on commit; O(undo_count * 512) +
+ *               O(logical_len) CRC32C on rollback.
+ *   effects:    mutates arena->buf.ptr, arena metadata, optional *out_anomaly_i8, and frees *tx.
+ */
+static int reg_nt_arena_tx_commit_or_rollback(kira_nt_hive_arena_t *arena,
+                                              kira_nt_arena_tx_t *tx,
+                                              bool commit,
+                                              int8_t *out_anomaly_i8) {
+    return reg_nt_arena_tx_commit_verified(arena, tx, commit, NULL, out_anomaly_i8);
 }
 
 /*
@@ -7764,6 +7962,66 @@ int kira_hive_v2_selftest(void) {
         reg_nt_lh_index_free(&lh_idx);
         reg_nt_arena_free(&nt_arena);
         return -60;
+    }
+
+    /* Verified commit receipt + corrupted-bin fail-closed rollback selftest */
+    uint32_t tx_v1 = 0u;
+    uint32_t seq_before_v = nt_arena.seq1;
+    kira_nt_tx_receipt_t tx_rec;
+    memset(&tx_rec, 0, sizeof(tx_rec));
+    if (reg_nt_arena_alloc_cell(&nt_arena, 24u, &tx_v1) != KIRA_REG_OK ||
+        reg_nt_arena_tx_begin(&nt_arena, &arena_tx, &tx_anom) != KIRA_REG_OK ||
+        reg_nt_tx_snapshot_range(&nt_arena, &arena_tx, tx_v1 + 4u, 8u) != KIRA_REG_OK) {
+        reg_nt_arena_tx_release(&arena_tx);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -61;
+    }
+    memcpy(tx_bins + tx_v1 + 4u, tx_orig_pat, sizeof(tx_orig_pat));
+    if (reg_nt_arena_tx_commit_verified(&nt_arena, &arena_tx, true, &tx_rec, &tx_anom) != KIRA_REG_OK ||
+        tx_rec.magic != KIRA_NT_TX_RECEIPT_MAGIC ||
+        tx_rec.committed != 1u ||
+        tx_rec.pre_seq != seq_before_v ||
+        tx_rec.post_seq != seq_before_v + 2u ||
+        tx_rec.dirty_sectors < 1u ||
+        tx_rec.hbins_checked < 1u ||
+        tx_rec.alloc_bytes_checked + tx_rec.free_bytes_checked + (uint64_t)KIRA_NT_HBIN_HDR_BYTES !=
+            (uint64_t)nt_arena.active_hbin_size ||
+        tx_rec.anomaly_i8 >= 64 || tx_anom >= 64 ||
+        tx_rec.proof_crc32c != kira_hive_crc32c(&tx_rec, offsetof(kira_nt_tx_receipt_t, proof_crc32c))) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -62;
+    }
+
+    uint32_t seq_after_v = nt_arena.seq1;
+    uint32_t saved_cell_hdr = reg_read_le32(tx_bins + tx_v1);
+    memset(&tx_rec, 0, sizeof(tx_rec));
+    if (reg_nt_arena_tx_begin(&nt_arena, &arena_tx, &tx_anom) != KIRA_REG_OK ||
+        reg_nt_tx_snapshot_range(&nt_arena, &arena_tx, tx_v1, 4u) != KIRA_REG_OK) {
+        reg_nt_arena_tx_release(&arena_tx);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -63;
+    }
+    reg_write_le32(tx_bins + tx_v1, 0u); /* corrupt cell size to 0 */
+    if (reg_nt_arena_tx_commit_verified(&nt_arena, &arena_tx, true, &tx_rec, &tx_anom) != KIRA_REG_ERR_IO ||
+        tx_rec.magic != KIRA_NT_TX_RECEIPT_MAGIC ||
+        tx_rec.committed != 0u ||
+        tx_rec.pre_seq != seq_after_v ||
+        tx_rec.post_seq != seq_after_v ||
+        nt_arena.seq1 != seq_after_v ||
+        nt_arena.seq2 != seq_after_v ||
+        tx_rec.anomaly_i8 != 127 || tx_anom != 127 ||
+        reg_read_le32(tx_bins + tx_v1) != saved_cell_hdr ||
+        tx_rec.proof_crc32c != kira_hive_crc32c(&tx_rec, offsetof(kira_nt_tx_receipt_t, proof_crc32c))) {
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -64;
     }
 
     reg_nt_mutlog_free(&mlog);

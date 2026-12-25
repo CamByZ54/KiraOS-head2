@@ -781,6 +781,100 @@ kira_acl_decision_t kira_acl_check_pref_domain(const kira_acl_t *acl,
 
 #define KIRA_L3_SRM_FLAG_RESTRICTED_PASS (1U << 0)
 #define KIRA_L3_SRM_FLAG_UNIX_GATE       (1U << 1)
+#define KIRA_L3_SRM_FLAG_MIC_CHECKED     (1U << 2)
+
+/* Study 156: Internal-linkage Mandatory Integrity Control (MIC) model */
+typedef enum {
+    KIRA_L3_IL_UNTRUSTED = 0,
+    KIRA_L3_IL_LOW       = 1,
+    KIRA_L3_IL_MEDIUM    = 2,
+    KIRA_L3_IL_HIGH      = 3,
+    KIRA_L3_IL_SYSTEM    = 4
+} kira_l3_integrity_level_t;
+
+#define KIRA_L3_MIC_NO_WRITE_UP       (1U << 0)
+#define KIRA_L3_MIC_NO_READ_UP        (1U << 1)
+#define KIRA_L3_MIC_NO_EXECUTE_UP     (1U << 2)
+#define KIRA_L3_MIC_POLICY_ALL        (KIRA_L3_MIC_NO_WRITE_UP | \
+                                       KIRA_L3_MIC_NO_READ_UP | \
+                                       KIRA_L3_MIC_NO_EXECUTE_UP)
+#define KIRA_L3_MIC_DENY_ANOMALY_BASE 64U
+
+#define KIRA_L3_MIC_WRITE_CAPS (KIRA_ACL_CAP_WRITE | KIRA_ACL_CAP_DELETE | \
+                                KIRA_ACL_CAP_PREF_WRITE | KIRA_ACL_CAP_UNIX_BIND | \
+                                KIRA_ACL_CAP_ADMIN)
+#define KIRA_L3_MIC_READ_CAPS  (KIRA_ACL_CAP_READ | KIRA_ACL_CAP_PREF_READ | \
+                                KIRA_ACL_CAP_IPC_RECV)
+#define KIRA_L3_MIC_EXEC_CAPS  (KIRA_ACL_CAP_EXEC | KIRA_ACL_CAP_UNIX_CONNECT | \
+                                KIRA_ACL_CAP_IPC_SEND | KIRA_ACL_CAP_SIGNAL)
+
+/* Study 156: Compile-time proof ABI & stack-frame size guards (< 64 KiB) */
+_Static_assert(sizeof(kira_l3_srm_proof_entry_t) == 64U,
+               "kira_l3_srm_proof_entry_t must remain 64 bytes");
+_Static_assert(sizeof(kira_l3_srm_arena_t) < 65536U,
+               "kira_l3_srm_arena_t must fit under 64 KiB");
+
+/*
+ * Truss contract: kira_l3_mic_score_anomaly_i8
+ *   requires:   true.
+ *   ensures:    returns deterministic 0-float INT8 anomaly score in [0, 127];
+ *               uses base anomaly 64U for MIC denials plus bounded history penalty.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    none (pure).
+ */
+static int8_t kira_l3_mic_score_anomaly_i8(kira_acl_decision_t dec, uint32_t prior_denies) {
+    if (dec == KIRA_ACL_DECISION_ALLOW) {
+        return kira_acl_score_anomaly_i8(dec, prior_denies);
+    }
+    uint32_t hist = (prior_denies > 8U ? 8U : prior_denies) * 8U;
+    uint32_t total = KIRA_L3_MIC_DENY_ANOMALY_BASE + hist;
+    if (total > 127U) {
+        total = 127U;
+    }
+    return (int8_t)total;
+}
+
+/*
+ * Truss contract: kira_l3_srm_check_mic
+ *   requires:   subj_il and obj_il expected in [KIRA_L3_IL_UNTRUSTED..KIRA_L3_IL_SYSTEM],
+ *               obj_mic_policy subset of KIRA_L3_MIC_POLICY_ALL,
+ *               desired_caps non-zero subset of KIRA_ACL_CAP_ALL.
+ *   ensures:    fail-closed: returns KIRA_ACL_DECISION_DENY_INVALID on out-of-range
+ *               integrity level, unknown policy bits, or invalid desired_caps;
+ *               returns KIRA_ACL_DECISION_DENY_EXPLICIT when subj_il < obj_il and
+ *               desired_caps violates an enabled NO_WRITE_UP/NO_READ_UP/NO_EXECUTE_UP rule;
+ *               otherwise returns KIRA_ACL_DECISION_ALLOW.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_acl_decision_t kira_l3_srm_check_mic(kira_l3_integrity_level_t subj_il,
+                                                 kira_l3_integrity_level_t obj_il,
+                                                 uint32_t obj_mic_policy,
+                                                 uint32_t desired_caps) {
+    if ((int)subj_il < (int)KIRA_L3_IL_UNTRUSTED ||
+        (int)subj_il > (int)KIRA_L3_IL_SYSTEM ||
+        (int)obj_il < (int)KIRA_L3_IL_UNTRUSTED ||
+        (int)obj_il > (int)KIRA_L3_IL_SYSTEM ||
+        (obj_mic_policy & ~KIRA_L3_MIC_POLICY_ALL) != 0U ||
+        !kira_acl_cap_mask_valid(desired_caps)) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    if ((int)subj_il < (int)obj_il) {
+        if ((obj_mic_policy & KIRA_L3_MIC_NO_WRITE_UP) != 0U &&
+            (desired_caps & KIRA_L3_MIC_WRITE_CAPS) != 0U) {
+            return KIRA_ACL_DECISION_DENY_EXPLICIT;
+        }
+        if ((obj_mic_policy & KIRA_L3_MIC_NO_READ_UP) != 0U &&
+            (desired_caps & KIRA_L3_MIC_READ_CAPS) != 0U) {
+            return KIRA_ACL_DECISION_DENY_EXPLICIT;
+        }
+        if ((obj_mic_policy & KIRA_L3_MIC_NO_EXECUTE_UP) != 0U &&
+            (desired_caps & KIRA_L3_MIC_EXEC_CAPS) != 0U) {
+            return KIRA_ACL_DECISION_DENY_EXPLICIT;
+        }
+    }
+    return KIRA_ACL_DECISION_ALLOW;
+}
 
 /*
  * Truss contract: kira_l3_srm_fnv1a_bytes
@@ -1520,6 +1614,57 @@ int kira_fast_acl_selftest(void) {
     if (!kira_l3_srm_verify_proof_chain(&srm)) {
         kira_l3_srm_arena_destroy(&srm);
         return -19;
+    }
+
+    /* 6. Study 156 Mandatory Integrity Control (MIC) selftest */
+    _Static_assert(sizeof(kira_acl_token_t) + sizeof(kira_acl_unix_gate_t) +
+                       sizeof(kira_l3_srm_arena_t) + sizeof(kira_l3_token_t) +
+                       sizeof(kira_l3_srm_verdict_t) < 65536U,
+                   "kira_fast_acl_selftest stack frame must stay under 64 KiB");
+
+    if ((KIRA_L3_SRM_FLAG_MIC_CHECKED &
+         (KIRA_L3_SRM_FLAG_RESTRICTED_PASS | KIRA_L3_SRM_FLAG_UNIX_GATE)) != 0U) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -20;
+    }
+    kira_acl_decision_t mic_w = kira_l3_srm_check_mic(
+        KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH, KIRA_L3_MIC_NO_WRITE_UP, KIRA_ACL_CAP_WRITE);
+    if (mic_w != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        kira_l3_mic_score_anomaly_i8(mic_w, 0U) != 64 ||
+        kira_l3_mic_score_anomaly_i8(mic_w, 8U) != 127) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -21;
+    }
+    kira_acl_decision_t mic_r_ok = kira_l3_srm_check_mic(
+        KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH, KIRA_L3_MIC_NO_WRITE_UP, KIRA_ACL_CAP_READ);
+    if (mic_r_ok != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_mic_score_anomaly_i8(mic_r_ok, 0U) != 0) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -22;
+    }
+    if (kira_l3_srm_check_mic(KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH,
+                              KIRA_L3_MIC_NO_READ_UP,
+                              KIRA_ACL_CAP_READ) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        kira_l3_srm_check_mic(KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH,
+                              KIRA_L3_MIC_NO_EXECUTE_UP,
+                              KIRA_ACL_CAP_EXEC) != KIRA_ACL_DECISION_DENY_EXPLICIT) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -23;
+    }
+    if (kira_l3_srm_check_mic((kira_l3_integrity_level_t)-1, KIRA_L3_IL_HIGH,
+                              KIRA_L3_MIC_NO_WRITE_UP,
+                              KIRA_ACL_CAP_READ) != KIRA_ACL_DECISION_DENY_INVALID ||
+        kira_l3_srm_check_mic(KIRA_L3_IL_LOW, (kira_l3_integrity_level_t)5,
+                              KIRA_L3_MIC_NO_WRITE_UP,
+                              KIRA_ACL_CAP_READ) != KIRA_ACL_DECISION_DENY_INVALID ||
+        kira_l3_srm_check_mic(KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH,
+                              (1U << 3),
+                              KIRA_ACL_CAP_READ) != KIRA_ACL_DECISION_DENY_INVALID ||
+        kira_l3_srm_check_mic(KIRA_L3_IL_LOW, KIRA_L3_IL_HIGH,
+                              KIRA_L3_MIC_NO_WRITE_UP,
+                              0U) != KIRA_ACL_DECISION_DENY_INVALID) {
+        kira_l3_srm_arena_destroy(&srm);
+        return -24;
     }
 
     kira_l3_srm_arena_destroy(&srm);

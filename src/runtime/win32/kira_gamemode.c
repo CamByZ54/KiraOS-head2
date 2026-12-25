@@ -3127,6 +3127,176 @@ int kira_gm_quantum_step_l3(kira_gm_quantum_slot_t *slot,
     return KIRA_GM_OK;
 }
 
+/* --- Study 156 Layer-3: NT waitsup.c wait boost, decay & anti-starvation --- */
+
+#define KIRA_GM_WB_BOOST_CAP          15u
+#define KIRA_GM_WB_STARVE_CEIL        14u
+#define KIRA_GM_WB_ROUND_TRIP_RESET   4u
+#define KIRA_GM_WB_QUANTUM_WAIT_COST  1u
+#define KIRA_GM_WB_DEFAULT_SCHED_CLS  5u
+
+typedef struct kira_gm_wait_boost_state {
+    uint64_t seq;
+    uint64_t proof_digest;
+    uint32_t quantum_rem;
+    uint32_t quantum_reset;
+    uint8_t  base_prio;
+    uint8_t  cur_prio;
+    uint8_t  prio_decrement;
+    uint8_t  starve_ticks_rem;
+    uint8_t  scheduling_class;
+    int8_t   lsm_guard_i8;
+    bool     has_boost_priv;
+    bool     boost_suppressed;
+    bool     round_trip_active;
+    uint8_t  reserved[7];
+} kira_gm_wait_boost_state_t;
+
+_Static_assert(sizeof(kira_gm_wait_boost_state_t) <= 64u,
+               "kira_gm_wait_boost_state_t must fit in a single 64-byte cache line");
+
+/*
+ * Contract: kira_gm_wait_boost_step_l3
+ *   requires:   st != NULL, st->seq < UINT64_MAX,
+ *               st->scheduling_class <= KIRA_GM_SCHED_CLASS_MAX (0..9),
+ *               st->base_prio <= KIRA_GM_WB_BOOST_CAP,
+ *               st->cur_prio <= KIRA_GM_WB_BOOST_CAP,
+ *               (st->scheduling_class <= KIRA_GM_WB_DEFAULT_SCHED_CLS || st->has_boost_priv).
+ *   ensures:    pure ISO C11 (0 heap, 0 float, sizeof(*st) <= 64, stack < 4 KiB, no 4 MiB cap);
+ *               fail-closed privilege gate returns KIRA_GM_ERR_INVALID with *st unmodified;
+ *               suppresses boosts when thermal_i8 >= KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 (64);
+ *               applies NT waitsup.c wait-completion boost capped at KIRA_GM_WB_BOOST_CAP,
+ *               charges KIRA_GM_WB_QUANTUM_WAIT_COST on wait_completed, and decays by
+ *               (prio_decrement + 1) toward base_prio on quantum exhaustion;
+ *               on round_trip_starve (when unthrottled), snaps to KIRA_GM_WB_STARVE_CEIL (14)
+ *               with 2x saturating quantum for KIRA_GM_WB_ROUND_TRIP_RESET (4) ticks before
+ *               resetting to base_prio; computes INT8 lsm_guard_i8 in [0, 127], chains
+ *               FNV-1a64 proof_digest, and increments seq by 1.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *st only on KIRA_GM_OK.
+ */
+int kira_gm_wait_boost_step_l3(kira_gm_wait_boost_state_t *st,
+                               uint8_t wait_boost_inc,
+                               bool wait_completed,
+                               bool round_trip_starve,
+                               int8_t thermal_i8) {
+    if (st == NULL || st->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (st->scheduling_class > KIRA_GM_SCHED_CLASS_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (st->base_prio > KIRA_GM_WB_BOOST_CAP ||
+        st->cur_prio > KIRA_GM_WB_BOOST_CAP) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (st->scheduling_class > KIRA_GM_WB_DEFAULT_SCHED_CLS &&
+        !st->has_boost_priv) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    uint32_t base_q = (st->quantum_reset > 0u) ? st->quantum_reset : 1u;
+    uint32_t next_q = st->quantum_rem;
+    uint8_t next_prio = st->cur_prio;
+    uint8_t next_dec = st->prio_decrement;
+    uint8_t next_starve_rem = st->starve_ticks_rem;
+    bool next_rt_active = st->round_trip_active;
+    bool suppressed = (thermal_i8 >= (int8_t)KIRA_GM_QSTEP_THERMAL_THROTTLE_I8);
+
+    if (next_rt_active) {
+        if (next_starve_rem > 1u) {
+            next_starve_rem -= 1u;
+        } else {
+            next_starve_rem = 0u;
+            next_rt_active = false;
+            next_prio = st->base_prio;
+            next_dec = 0u;
+            next_q = base_q;
+        }
+    } else if (round_trip_starve && !suppressed) {
+        next_prio = (st->base_prio > KIRA_GM_WB_STARVE_CEIL)
+            ? st->base_prio
+            : (uint8_t)KIRA_GM_WB_STARVE_CEIL;
+        next_q = (base_q > (UINT32_MAX / 2u)) ? UINT32_MAX : (base_q * 2u);
+        next_starve_rem = (uint8_t)KIRA_GM_WB_ROUND_TRIP_RESET;
+        next_rt_active = true;
+        next_dec = 0u;
+    }
+
+    if (wait_completed) {
+        if (next_q > KIRA_GM_WB_QUANTUM_WAIT_COST) {
+            next_q -= KIRA_GM_WB_QUANTUM_WAIT_COST;
+        } else {
+            next_q = 0u;
+        }
+
+        if (!suppressed && !next_rt_active && wait_boost_inc > 0u) {
+            uint32_t cand = (uint32_t)st->base_prio + (uint32_t)wait_boost_inc;
+            if (cand > KIRA_GM_WB_BOOST_CAP) {
+                cand = KIRA_GM_WB_BOOST_CAP;
+            }
+            if ((uint8_t)cand > next_prio) {
+                next_prio = (uint8_t)cand;
+            }
+        }
+
+        if (next_q == 0u) {
+            next_q = base_q;
+            if (!next_rt_active && next_prio > st->base_prio) {
+                uint32_t dec = (uint32_t)next_dec + 1u;
+                uint32_t avail = (uint32_t)(next_prio - st->base_prio);
+                if (dec >= avail) {
+                    next_prio = st->base_prio;
+                    next_dec = 0u;
+                } else {
+                    next_prio = (uint8_t)(next_prio - (uint8_t)dec);
+                    next_dec = (uint8_t)dec;
+                }
+            }
+        }
+    }
+
+    int32_t tp = (thermal_i8 < 0) ? 0 : (int32_t)thermal_i8;
+    int32_t guard_i32 = tp + (int32_t)next_prio * 2 + (int32_t)next_dec;
+    if (suppressed && guard_i32 < (int32_t)KIRA_GM_QSTEP_THERMAL_THROTTLE_I8) {
+        guard_i32 = (int32_t)KIRA_GM_QSTEP_THERMAL_THROTTLE_I8;
+    }
+    if (guard_i32 > 127) {
+        guard_i32 = 127;
+    } else if (guard_i32 < 0) {
+        guard_i32 = 0;
+    }
+
+    uint64_t h = (st->seq == 0ULL && st->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : st->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, st->seq);
+    h = kira_gm_fnv1a64_byte(h, st->scheduling_class);
+    h = kira_gm_fnv1a64_byte(h, st->has_boost_priv ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)thermal_i8);
+    h = kira_gm_fnv1a64_byte(h, wait_boost_inc);
+    h = kira_gm_fnv1a64_byte(h, wait_completed ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, round_trip_starve ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, next_prio);
+    h = kira_gm_fnv1a64_byte(h, next_dec);
+    h = kira_gm_fnv1a64_byte(h, next_starve_rem);
+    h = kira_gm_fnv1a64_byte(h, suppressed ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, next_rt_active ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)guard_i32);
+    h = kira_gm_fnv1a64_u32(h, next_q);
+
+    st->quantum_rem = next_q;
+    st->cur_prio = next_prio;
+    st->prio_decrement = next_dec;
+    st->starve_ticks_rem = next_starve_rem;
+    st->lsm_guard_i8 = (int8_t)guard_i32;
+    st->boost_suppressed = suppressed;
+    st->round_trip_active = next_rt_active;
+    st->proof_digest = h;
+    st->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -3520,6 +3690,76 @@ int main(void) {
         GM_ST_ASSERT(da.replay_digest != 0ULL &&
                      da.replay_digest == db.replay_digest &&
                      da.replay_digest != dc.replay_digest);
+    }
+
+    /* 11. Study 156 Layer-3: NT waitsup.c wait boost, decay, anti-starvation & thermal clamp */
+    {
+        kira_gm_wait_boost_state_t base = {
+            .seq = 0ULL,
+            .proof_digest = 0ULL,
+            .quantum_rem = 2u,
+            .quantum_reset = 2u,
+            .base_prio = 8u,
+            .cur_prio = 8u,
+            .prio_decrement = 0u,
+            .starve_ticks_rem = 0u,
+            .scheduling_class = KIRA_GM_WB_DEFAULT_SCHED_CLS,
+            .lsm_guard_i8 = 0,
+            .has_boost_priv = false,
+            .boost_suppressed = false,
+            .round_trip_active = false
+        };
+        kira_gm_wait_boost_state_t st = base;
+
+        /* Fail-closed privilege gate */
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(NULL, 2u, true, false, 20) == KIRA_GM_ERR_INVALID);
+        st.scheduling_class = KIRA_GM_WB_DEFAULT_SCHED_CLS + 1u;
+        kira_gm_wait_boost_state_t snap = st;
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&st, 4u, true, false, 20) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(memcmp(&st, &snap, sizeof(st)) == 0);
+
+        /* Wait-completion boost + WAIT_QUANTUM_DECREMENT charge + PriorityDecrement + 1 decay */
+        st = base;
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&st, 4u, true, false, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(st.cur_prio == 12u && st.quantum_rem == 1u &&
+                     st.prio_decrement == 0u && !st.boost_suppressed &&
+                     st.lsm_guard_i8 >= 0 && st.lsm_guard_i8 <= 127 &&
+                     st.seq == 1ULL && st.proof_digest != 0ULL);
+
+        /* Quantum exhaustion: 1 - 1 == 0 -> reload quantum_reset and decay by (0 + 1) */
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&st, 0u, true, false, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(st.cur_prio == 11u && st.quantum_rem == 2u &&
+                     st.prio_decrement == 1u && st.seq == 2ULL);
+
+        /* Second exhaustion: decay by (1 + 1) = 2 */
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&st, 0u, true, false, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(st.cur_prio == 11u && st.quantum_rem == 1u);
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&st, 0u, true, false, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(st.cur_prio == 9u && st.quantum_rem == 2u &&
+                     st.prio_decrement == 2u && st.seq == 4ULL);
+
+        /* Round-trip anti-starvation snap to 14 with 2x quantum for 4 ticks, then reset */
+        kira_gm_wait_boost_state_t rt = base;
+        rt.quantum_reset = UINT32_MAX - 1u;
+        rt.quantum_rem = rt.quantum_reset;
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&rt, 0u, false, true, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(rt.round_trip_active && rt.cur_prio == KIRA_GM_WB_STARVE_CEIL &&
+                     rt.quantum_rem == UINT32_MAX &&
+                     rt.starve_ticks_rem == KIRA_GM_WB_ROUND_TRIP_RESET);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&rt, 0u, false, false, 20) == KIRA_GM_OK);
+            GM_ST_ASSERT(rt.round_trip_active && rt.cur_prio == KIRA_GM_WB_STARVE_CEIL);
+        }
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&rt, 0u, false, false, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(!rt.round_trip_active && rt.cur_prio == rt.base_prio &&
+                     rt.starve_ticks_rem == 0u && rt.quantum_rem == rt.quantum_reset);
+
+        /* Thermal suppression (thermal_i8 >= 64) */
+        kira_gm_wait_boost_state_t th = base;
+        GM_ST_ASSERT(kira_gm_wait_boost_step_l3(&th, 6u, true, true, 64) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.boost_suppressed && !th.round_trip_active &&
+                     th.cur_prio == th.base_prio &&
+                     th.lsm_guard_i8 >= 64 && th.lsm_guard_i8 <= 127);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

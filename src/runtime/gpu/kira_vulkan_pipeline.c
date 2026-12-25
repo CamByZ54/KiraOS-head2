@@ -34,10 +34,20 @@ _Static_assert(sizeof(kira_vkpipe_slab_store_t) < 1024u, "slab store struct must
  * -------------------------------------------------------------------------- */
 
 #define KIRA_VKPIPE_BLOB_FORMAT_VER_V2   2u
+#define KIRA_VKPIPE_BLOB_FORMAT_VER_V3   3u
 #define KIRA_VKPIPE_V1_PAYLOAD_HDR_SIZE  48u /* magic(4)+ver(4)+count(4)+res(4)+hmac_sha256(32) */
 #define KIRA_VKPIPE_V2_PAYLOAD_HDR_SIZE  48u /* magic(4)+ver(4)+count(4)+res(4)+hmac_sha256(32) */
 #define KIRA_VKPIPE_V2_RECORD_HDR_SIZE   72u /* key_sha256(32)+stage(4)+size(4)+blob_sha256(32) */
+#define KIRA_VKPIPE_V3_PAYLOAD_HDR_SIZE  56u /* magic(4)+ver(4)+count(4)+res(4)+epoch(8)+hmac_sha256(32) */
+#define KIRA_VKPIPE_V3_RECORD_HDR_SIZE   80u /* key_sha256(32)+stage(4)+res(4)+size64(8)+blob_sha256(32) */
+#define KIRA_VKPIPE_V3_MIN_KEY_LEN       32u
 #define KIRA_VKPIPE_SLAB_ALIGN           16u
+
+typedef struct kira_vkpipe_key_ctx {
+    const uint8_t *key;
+    size_t key_len;
+    uint64_t driver_epoch;
+} kira_vkpipe_key_ctx_t;
 
 #define KIRA_VKPIPE_STAGE_ALL_KNOWN ( \
     KIRA_VKPIPE_STAGE_VERTEX | KIRA_VKPIPE_STAGE_TESS_CTRL | \
@@ -490,6 +500,92 @@ static bool kira_vkpipe_auth_tag_hmac256(
     kira_sha256_final(&ctx, out_mac);
 
     kira_vkpipe_wipe(&ctx, sizeof(ctx));
+    kira_vkpipe_wipe(key, sizeof(key));
+    kira_vkpipe_wipe(ipad, sizeof(ipad));
+    kira_vkpipe_wipe(opad, sizeof(opad));
+    kira_vkpipe_wipe(inner_digest, sizeof(inner_digest));
+    return true;
+}
+
+/*
+ * Contract: kira_vkpipe_auth_tag_hmac256_v3
+ *   requires:   key_ctx != NULL && key_ctx->key != NULL &&
+ *               key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN &&
+ *               khronos_hdr != NULL (32B) && payload_meta != NULL (24B) &&
+ *               out_mac != NULL (32B) && (records_len == 0 || records != NULL).
+ *   ensures:    derives a 256-bit key bound to key_ctx->key, format version 3,
+ *               and key_ctx->driver_epoch (never falling back to an ephemeral
+ *               root key), computes full 256-bit RFC 2104 HMAC-SHA256 with
+ *               domain tag "KIRA-VKPIPE-TAG-V3" over khronos_hdr[0..31],
+ *               payload_meta[0..23], and records[0..records_len-1], and wipes
+ *               all sensitive stack temporaries (stack < 1 KiB). Fails closed
+ *               (zeroes out_mac and returns false) on invalid arguments.
+ *   terminates: always, in O(key_len + records_len) steps.
+ *   effects:    writes out_mac[0..31].
+ */
+static bool kira_vkpipe_auth_tag_hmac256_v3(
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    const uint8_t khronos_hdr[KIRA_VKPIPE_HEADER_SIZE],
+    const uint8_t payload_meta[24],
+    const uint8_t *records,
+    size_t records_len,
+    uint8_t out_mac[KIRA_SHA256_DIGEST_SIZE]) {
+    if (out_mac == NULL) {
+        return false;
+    }
+    if (key_ctx == NULL || key_ctx->key == NULL ||
+        key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
+        khronos_hdr == NULL || payload_meta == NULL ||
+        (records_len > 0u && records == NULL)) {
+        kira_vkpipe_wipe(out_mac, KIRA_SHA256_DIGEST_SIZE);
+        return false;
+    }
+
+    static const uint8_t key_domain[24] = "KIRA-VKPIPE-HMAC-KEY-V3";
+    static const uint8_t aad_domain[19] = "KIRA-VKPIPE-TAG-V3";
+    uint8_t ver_le[4];
+    uint8_t epoch_le[8];
+    uint8_t key[KIRA_SHA256_DIGEST_SIZE];
+    uint8_t ipad[KIRA_SHA256_BLOCK_SIZE];
+    uint8_t opad[KIRA_SHA256_BLOCK_SIZE];
+    uint8_t inner_digest[KIRA_SHA256_DIGEST_SIZE];
+    kira_sha256_ctx_t ctx;
+
+    kira_vkpipe_write_le32(ver_le, KIRA_VKPIPE_BLOB_FORMAT_VER_V3);
+    kira_vkpipe_write_le64(epoch_le, key_ctx->driver_epoch);
+
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, key_domain, sizeof(key_domain));
+    kira_sha256_update(&ctx, key_ctx->key, key_ctx->key_len);
+    kira_sha256_update(&ctx, ver_le, sizeof(ver_le));
+    kira_sha256_update(&ctx, epoch_le, sizeof(epoch_le));
+    kira_sha256_final(&ctx, key);
+
+    memset(ipad, 0x36u, sizeof(ipad));
+    memset(opad, 0x5Cu, sizeof(opad));
+    for (size_t i = 0u; i < KIRA_SHA256_DIGEST_SIZE; ++i) {
+        ipad[i] = (uint8_t)(key[i] ^ 0x36u);
+        opad[i] = (uint8_t)(key[i] ^ 0x5Cu);
+    }
+
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, ipad, sizeof(ipad));
+    kira_sha256_update(&ctx, aad_domain, sizeof(aad_domain));
+    kira_sha256_update(&ctx, khronos_hdr, KIRA_VKPIPE_HEADER_SIZE);
+    kira_sha256_update(&ctx, payload_meta, 24u);
+    if (records != NULL && records_len > 0u) {
+        kira_sha256_update(&ctx, records, records_len);
+    }
+    kira_sha256_final(&ctx, inner_digest);
+
+    kira_sha256_init(&ctx);
+    kira_sha256_update(&ctx, opad, sizeof(opad));
+    kira_sha256_update(&ctx, inner_digest, sizeof(inner_digest));
+    kira_sha256_final(&ctx, out_mac);
+
+    kira_vkpipe_wipe(&ctx, sizeof(ctx));
+    kira_vkpipe_wipe(ver_le, sizeof(ver_le));
+    kira_vkpipe_wipe(epoch_le, sizeof(epoch_le));
     kira_vkpipe_wipe(key, sizeof(key));
     kira_vkpipe_wipe(ipad, sizeof(ipad));
     kira_vkpipe_wipe(opad, sizeof(opad));
@@ -2195,6 +2291,379 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize(
     size_t *out_loaded) {
     return kira_vkpipe_slab_deserialize_impl(
         store, in_buf, in_len, require_gpu_match, out_loaded, UINT32_MAX);
+}
+
+/*
+ * Contract: kira_vkpipe_slab_serialized_size_v3
+ *   requires:   none (NULL store returns 0).
+ *   ensures:    returns exact byte length needed to serialize store in V3 wire
+ *               format (32B Khronos header + 56B payload header + 80B record
+ *               headers with 64-bit blob_size), or 0 on NULL or size_t overflow.
+ *   terminates: always, in O(entry_count) steps.
+ *   effects:    none (pure).
+ */
+static size_t kira_vkpipe_slab_serialized_size_v3(const kira_vkpipe_slab_store_t *store) {
+    if (store == NULL) {
+        return 0u;
+    }
+    size_t total = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V3_PAYLOAD_HDR_SIZE;
+    const kira_vkpipe_slab_entry_t *cur = store->lru_tail;
+    while (cur != NULL) {
+        if (cur->blob_size > SIZE_MAX - KIRA_VKPIPE_V3_RECORD_HDR_SIZE) {
+            return 0u;
+        }
+        size_t rec_len = KIRA_VKPIPE_V3_RECORD_HDR_SIZE + cur->blob_size;
+        if (rec_len > SIZE_MAX - total) {
+            return 0u;
+        }
+        total += rec_len;
+        cur = cur->lru_prev;
+    }
+    return total;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_serialize_v3
+ *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
+ *               key_ctx->key != NULL && key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN.
+ *   ensures:    serializes slab store in V3 format with 32B Khronos header,
+ *               56B payload header (binding driver_epoch), 80B record headers
+ *               with 64-bit blob_size (no UINT32_MAX or 4 MiB cap), and
+ *               domain-separated HMAC-SHA256 ("KIRA-VKPIPE-TAG-V3") using the
+ *               caller-supplied persistent key; wipes HMAC stack temporaries
+ *               before return (stack < 1 KiB).
+ *   terminates: always, in O(entry_count + used_bytes + key_len) steps.
+ *   effects:    writes out_buf and *out_written (if non-NULL); wipes out_buf
+ *               on error after partial writes.
+ */
+kira_vkpipe_status_t kira_vkpipe_slab_serialize_v3(
+    const kira_vkpipe_slab_store_t *store,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0u;
+    }
+    if (store == NULL || store->buckets == NULL ||
+        key_ctx == NULL || key_ctx->key == NULL ||
+        key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    if (store->entry_count > UINT32_MAX) {
+        return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+    size_t needed = kira_vkpipe_slab_serialized_size_v3(store);
+    if (needed == 0u) {
+        return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+    if (out_buf == NULL || out_cap < needed) {
+        if (out_written != NULL) {
+            *out_written = needed;
+        }
+        return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
+    }
+
+    kira_vkpipe_status_t st = kira_vkpipe_hdr_build(
+        out_buf,
+        store->header.vendor_id,
+        store->header.device_id,
+        store->header.pipeline_cache_uuid);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
+    size_t records_offset = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V3_PAYLOAD_HDR_SIZE;
+    size_t pos = records_offset;
+    const kira_vkpipe_slab_entry_t *cur = store->lru_tail;
+    while (cur != NULL) {
+        if (cur->blob_size > 0u && cur->blob == NULL) {
+            kira_vkpipe_wipe(out_buf, pos);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        if (!kira_vkpipe_range_valid(pos, KIRA_VKPIPE_V3_RECORD_HDR_SIZE, out_cap) ||
+            !kira_vkpipe_range_valid(pos + KIRA_VKPIPE_V3_RECORD_HDR_SIZE, cur->blob_size, out_cap)) {
+            kira_vkpipe_wipe(out_buf, pos);
+            return KIRA_VKPIPE_ERR_BUFFER_TOO_SMALL;
+        }
+        memcpy(out_buf + pos + 0u, cur->key_sha256, KIRA_SHA256_DIGEST_SIZE);
+        kira_vkpipe_write_le32(out_buf + pos + 32u, cur->stage_mask);
+        kira_vkpipe_write_le32(out_buf + pos + 36u, 0u);
+        kira_vkpipe_write_le64(out_buf + pos + 40u, (uint64_t)cur->blob_size);
+        memcpy(out_buf + pos + 48u, cur->blob_sha256, KIRA_SHA256_DIGEST_SIZE);
+        pos += KIRA_VKPIPE_V3_RECORD_HDR_SIZE;
+        if (cur->blob_size > 0u) {
+            memcpy(out_buf + pos, cur->blob, cur->blob_size);
+            pos += cur->blob_size;
+        }
+        cur = cur->lru_prev;
+    }
+
+    uint8_t *phdr = out_buf + KIRA_VKPIPE_HEADER_SIZE;
+    kira_vkpipe_write_le32(phdr + 0u, KIRA_VKPIPE_BLOB_MAGIC);
+    kira_vkpipe_write_le32(phdr + 4u, KIRA_VKPIPE_BLOB_FORMAT_VER_V3);
+    kira_vkpipe_write_le32(phdr + 8u, (uint32_t)store->entry_count);
+    kira_vkpipe_write_le32(phdr + 12u, 0u);
+    kira_vkpipe_write_le64(phdr + 16u, key_ctx->driver_epoch);
+
+    uint8_t hmac_sha256[KIRA_SHA256_DIGEST_SIZE];
+    if (!kira_vkpipe_auth_tag_hmac256_v3(
+            key_ctx,
+            out_buf,
+            phdr,
+            out_buf + records_offset,
+            pos - records_offset,
+            hmac_sha256)) {
+        kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+        kira_vkpipe_wipe(out_buf, pos);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    memcpy(phdr + 24u, hmac_sha256, KIRA_SHA256_DIGEST_SIZE);
+    kira_vkpipe_wipe(hmac_sha256, sizeof(hmac_sha256));
+
+    if (out_written != NULL) {
+        *out_written = pos;
+    }
+    return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_deserialize_v3
+ *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
+ *               key_ctx->key != NULL && key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN &&
+ *               in_buf != NULL.
+ *   ensures:    strictly requires V3 format (rejects V1/V2 downgrade), verifies
+ *               Khronos header, optional GPU match, driver_epoch equality,
+ *               domain-separated HMAC-SHA256 ("KIRA-VKPIPE-TAG-V3") with the
+ *               caller-supplied persistent key (constant-time), overflow-checked
+ *               80B record headers with 64-bit blob_size (no 4 MiB cap), valid
+ *               stage_mask, reserved == 0, per-blob SHA-256, and duplicate-key
+ *               rejection; commits via atomic 2-phase HugePage staging swap
+ *               with stack < 1 KiB and wipes all key/HMAC stack temporaries.
+ *               On any error, destroys staging and leaves *store unchanged.
+ *   terminates: always, in O(key_len + in_len) steps.
+ *   effects:    on KIRA_VKPIPE_OK replaces *store with staging, destroys prior
+ *               allocations, and writes *out_loaded (if non-NULL); on error
+ *               leaves *store untouched and *out_loaded == 0.
+ */
+kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
+    kira_vkpipe_slab_store_t *store,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    const uint8_t *in_buf,
+    size_t in_len,
+    bool require_gpu_match,
+    size_t *out_loaded) {
+    if (out_loaded != NULL) {
+        *out_loaded = 0u;
+    }
+    if (store == NULL || store->buckets == NULL || store->bucket_count == 0u ||
+        store->max_entries == 0u || store->max_bytes == 0u ||
+        key_ctx == NULL || key_ctx->key == NULL ||
+        key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
+        in_buf == NULL) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+
+    kira_vkpipe_header_t hdr;
+    kira_vkpipe_status_t st = kira_vkpipe_hdr_parse(in_buf, in_len, &hdr);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+    if (require_gpu_match &&
+        !kira_vkpipe_hdr_matches_gpu(
+            &hdr,
+            store->header.vendor_id,
+            store->header.device_id,
+            store->header.pipeline_cache_uuid)) {
+        return KIRA_VKPIPE_ERR_GPU_MISMATCH;
+    }
+
+    size_t min_len = KIRA_VKPIPE_HEADER_SIZE + KIRA_VKPIPE_V3_PAYLOAD_HDR_SIZE;
+    if (in_len < min_len) {
+        return KIRA_VKPIPE_ERR_TRUNCATED;
+    }
+
+    const uint8_t *phdr = in_buf + KIRA_VKPIPE_HEADER_SIZE;
+    uint32_t magic        = kira_vkpipe_read_le32(phdr + 0u);
+    uint32_t format_ver   = kira_vkpipe_read_le32(phdr + 4u);
+    uint32_t entry_count  = kira_vkpipe_read_le32(phdr + 8u);
+    uint32_t reserved     = kira_vkpipe_read_le32(phdr + 12u);
+    uint64_t driver_epoch = kira_vkpipe_read_le64(phdr + 16u);
+
+    if (magic != KIRA_VKPIPE_BLOB_MAGIC ||
+        format_ver != KIRA_VKPIPE_BLOB_FORMAT_VER_V3 ||
+        reserved != 0u) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    if (driver_epoch != key_ctx->driver_epoch) {
+        return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
+
+    size_t records_offset = min_len;
+    size_t records_len = in_len - records_offset;
+    uint8_t actual_hmac[KIRA_SHA256_DIGEST_SIZE];
+    if (!kira_vkpipe_auth_tag_hmac256_v3(
+            key_ctx,
+            in_buf,
+            phdr,
+            in_buf + records_offset,
+            records_len,
+            actual_hmac)) {
+        kira_vkpipe_wipe(actual_hmac, sizeof(actual_hmac));
+        return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
+    int mac_diff = kira_ct_memcmp(actual_hmac, phdr + 24u, KIRA_SHA256_DIGEST_SIZE);
+    kira_vkpipe_wipe(actual_hmac, sizeof(actual_hmac));
+    if (mac_diff != 0) {
+        return KIRA_VKPIPE_ERR_CHECKSUM;
+    }
+
+    if ((uint64_t)entry_count > (uint64_t)records_len / (KIRA_VKPIPE_V3_RECORD_HDR_SIZE + 1u)) {
+        return KIRA_VKPIPE_ERR_TRUNCATED;
+    }
+
+    size_t seen_cap = 0u;
+    kira_huge_buf_t seen_arena = {0};
+    uint8_t *seen_keys = NULL;
+    uint8_t *seen_used = NULL;
+    if (entry_count > 1u) {
+        size_t ec = (size_t)entry_count;
+        if (ec > (SIZE_MAX / 2u)) {
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        seen_cap = 16u;
+        size_t want = ec * 2u;
+        while (seen_cap < want && seen_cap <= (SIZE_MAX / 2u)) {
+            seen_cap <<= 1u;
+        }
+        if (seen_cap < want ||
+            seen_cap > SIZE_MAX / (KIRA_SHA256_DIGEST_SIZE + 1u)) {
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        size_t keys_bytes = seen_cap * KIRA_SHA256_DIGEST_SIZE;
+        if (!kira_huge_alloc(keys_bytes + seen_cap, true, &seen_arena) ||
+            !kira_huge_truss_buf_valid(&seen_arena, keys_bytes + seen_cap)) {
+            kira_huge_free(&seen_arena);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+        seen_keys = (uint8_t *)seen_arena.ptr;
+        seen_used = seen_keys + keys_bytes;
+    }
+
+    size_t pos = records_offset;
+    for (uint32_t i = 0u; i < entry_count; ++i) {
+        if (!kira_vkpipe_range_valid(pos, KIRA_VKPIPE_V3_RECORD_HDR_SIZE, in_len)) {
+            kira_huge_free(&seen_arena);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
+        const uint8_t *key_sha256  = in_buf + pos + 0u;
+        uint32_t stage_mask        = kira_vkpipe_read_le32(in_buf + pos + 32u);
+        uint32_t rec_reserved      = kira_vkpipe_read_le32(in_buf + pos + 36u);
+        uint64_t blob_size64       = kira_vkpipe_read_le64(in_buf + pos + 40u);
+        const uint8_t *blob_sha256 = in_buf + pos + 48u;
+        pos += KIRA_VKPIPE_V3_RECORD_HDR_SIZE;
+
+        if (!kira_vkpipe_stage_mask_valid(stage_mask) ||
+            rec_reserved != 0u ||
+            blob_size64 == 0u ||
+            blob_size64 > (uint64_t)SIZE_MAX) {
+            kira_huge_free(&seen_arena);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        size_t blob_size = (size_t)blob_size64;
+        if (!kira_vkpipe_range_valid(pos, blob_size, in_len)) {
+            kira_huge_free(&seen_arena);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
+
+        uint8_t actual_blob[KIRA_SHA256_DIGEST_SIZE];
+        kira_vkpipe_blob_sha256(in_buf + pos, blob_size, actual_blob);
+        int blob_diff = kira_ct_memcmp(actual_blob, blob_sha256, KIRA_SHA256_DIGEST_SIZE);
+        kira_secure_zero(actual_blob, sizeof(actual_blob));
+        if (blob_diff != 0) {
+            kira_huge_free(&seen_arena);
+            return KIRA_VKPIPE_ERR_CHECKSUM;
+        }
+
+        if (seen_keys != NULL) {
+            uint64_t lo = kira_vkpipe_read_le64(key_sha256);
+            size_t slot = (size_t)((lo ^ (lo >> 33u)) & (uint64_t)(seen_cap - 1u));
+            while (seen_used[slot]) {
+                if (kira_ct_memcmp(seen_keys + slot * KIRA_SHA256_DIGEST_SIZE,
+                                   key_sha256, KIRA_SHA256_DIGEST_SIZE) == 0) {
+                    kira_huge_free(&seen_arena);
+                    return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+                }
+                slot = (slot + 1u) & (seen_cap - 1u);
+            }
+            seen_used[slot] = 1u;
+            memcpy(seen_keys + slot * KIRA_SHA256_DIGEST_SIZE, key_sha256, KIRA_SHA256_DIGEST_SIZE);
+        }
+        pos += blob_size;
+    }
+
+    kira_huge_free(&seen_arena);
+
+    if (pos != in_len) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Phase 1: Stage entries in an isolated 2 MiB HugePage-backed store. */
+    kira_vkpipe_slab_store_t staging;
+    st = kira_vkpipe_slab_init(
+        &staging,
+        store->header.vendor_id,
+        store->header.device_id,
+        store->header.pipeline_cache_uuid,
+        store->max_entries,
+        store->max_bytes);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
+    pos = records_offset;
+    size_t loaded = 0u;
+    for (uint32_t i = 0u; i < entry_count; ++i) {
+        const uint8_t *key_sha256 = in_buf + pos + 0u;
+        uint32_t stage_mask       = kira_vkpipe_read_le32(in_buf + pos + 32u);
+        size_t blob_size          = (size_t)kira_vkpipe_read_le64(in_buf + pos + 40u);
+        pos += KIRA_VKPIPE_V3_RECORD_HDR_SIZE;
+
+        kira_vkpipe_status_t put_st = kira_vkpipe_slab_put(
+            &staging, key_sha256, stage_mask, in_buf + pos, blob_size);
+        if (put_st == KIRA_VKPIPE_OK) {
+            loaded++;
+        } else if (put_st != KIRA_VKPIPE_ERR_TOO_LARGE) {
+            kira_vkpipe_slab_destroy(&staging);
+            return put_st;
+        }
+        pos += blob_size;
+    }
+
+    if (staging.buckets == NULL ||
+        staging.bucket_count == 0u ||
+        staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_slab_entry_t *)) {
+        kira_vkpipe_slab_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
+    if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        staging.entry_count > staging.max_entries ||
+        staging.entry_count > loaded ||
+        staging.used_bytes > staging.max_bytes) {
+        kira_vkpipe_slab_destroy(&staging);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* Phase 2: Atomic commit swap; prior store is freed only after swap. */
+    kira_vkpipe_slab_store_t old_store = *store;
+    *store = staging;
+    kira_vkpipe_slab_destroy(&old_store);
+
+    if (out_loaded != NULL) {
+        *out_loaded = loaded;
+    }
+    return KIRA_VKPIPE_OK;
 }
 
 /* --------------------------------------------------------------------------
@@ -4529,6 +4998,103 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_vkpipe_slab_destroy(&dst);
         kira_vkpipe_slab_destroy(&store);
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    /* 8. V3 persistent-key round-trip, wrong-key, wrong-driver_epoch, and
+     *    V2/V3 downgrade rejection checks. */
+    {
+        uint8_t persist_key[KIRA_VKPIPE_V3_MIN_KEY_LEN];
+        uint8_t wrong_key[KIRA_VKPIPE_V3_MIN_KEY_LEN];
+        for (size_t i = 0u; i < sizeof(persist_key); ++i) {
+            persist_key[i] = (uint8_t)(0xA5u ^ (uint8_t)(i * 13u));
+            wrong_key[i]   = persist_key[i];
+        }
+        wrong_key[0] ^= 0x01u;
+
+        const uint64_t epoch = UINT64_C(0x0000000200010007);
+        const kira_vkpipe_key_ctx_t kctx = {
+            .key = persist_key,
+            .key_len = sizeof(persist_key),
+            .driver_epoch = epoch
+        };
+        const kira_vkpipe_key_ctx_t kctx_bad_key = {
+            .key = wrong_key,
+            .key_len = sizeof(wrong_key),
+            .driver_epoch = epoch
+        };
+        const kira_vkpipe_key_ctx_t kctx_bad_epoch = {
+            .key = persist_key,
+            .key_len = sizeof(persist_key),
+            .driver_epoch = epoch + 1u
+        };
+        const kira_vkpipe_key_ctx_t kctx_short = {
+            .key = persist_key,
+            .key_len = KIRA_VKPIPE_V3_MIN_KEY_LEN - 1u,
+            .driver_epoch = epoch
+        };
+        const kira_vkpipe_key_ctx_t kctx_null_key = {
+            .key = NULL,
+            .key_len = KIRA_VKPIPE_V3_MIN_KEY_LEN,
+            .driver_epoch = epoch
+        };
+
+        size_t v3_need = kira_vkpipe_slab_serialized_size_v3(&store);
+        size_t v2_need = kira_vkpipe_slab_serialized_size(&store);
+        size_t buf_need = (v3_need > v2_need) ? v3_need : v2_need;
+        kira_huge_buf_t v3_buf = { 0 };
+        kira_huge_buf_t v2_buf = { 0 };
+        if (v3_need == 0u || v2_need == 0u ||
+            !kira_huge_alloc(buf_need, true, &v3_buf) ||
+            !kira_huge_alloc(v2_need, true, &v2_buf)) {
+            kira_huge_free(&v3_buf);
+            kira_huge_free(&v2_buf);
+            kira_vkpipe_wipe(persist_key, sizeof(persist_key));
+            kira_vkpipe_wipe(wrong_key, sizeof(wrong_key));
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_NO_MEM;
+        }
+
+        size_t v3_written = 0u;
+        size_t v2_written = 0u;
+        size_t v3_loaded = 0u;
+        bool v3_ok = true;
+
+        /* Reject NULL/short key on serialize and deserialize (no ephemeral fallback). */
+        v3_ok = v3_ok && (kira_vkpipe_slab_serialize_v3(&store, NULL, (uint8_t *)v3_buf.ptr, buf_need, &v3_written) == KIRA_VKPIPE_ERR_INVALID_ARG);
+        v3_ok = v3_ok && (kira_vkpipe_slab_serialize_v3(&store, &kctx_null_key, (uint8_t *)v3_buf.ptr, buf_need, &v3_written) == KIRA_VKPIPE_ERR_INVALID_ARG);
+        v3_ok = v3_ok && (kira_vkpipe_slab_serialize_v3(&store, &kctx_short, (uint8_t *)v3_buf.ptr, buf_need, &v3_written) == KIRA_VKPIPE_ERR_INVALID_ARG);
+
+        /* Valid V3 serialize + round-trip deserialize. */
+        v3_ok = v3_ok && (kira_vkpipe_slab_serialize_v3(&store, &kctx, (uint8_t *)v3_buf.ptr, buf_need, &v3_written) == KIRA_VKPIPE_OK);
+        v3_ok = v3_ok && (v3_written == v3_need);
+
+        if (v3_ok) {
+            v3_ok = (kira_vkpipe_slab_deserialize_v3(&dst, NULL, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_INVALID_ARG);
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_null_key, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_INVALID_ARG);
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_short, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_INVALID_ARG);
+            /* Wrong-key and wrong-driver_epoch rejections. */
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_bad_key, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CHECKSUM);
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_bad_epoch, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CHECKSUM);
+            /* V3 -> V2 downgrade rejection. */
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize(&dst, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CORRUPT_DATA);
+            /* V2 -> V3 downgrade rejection. */
+            v3_ok = v3_ok && (kira_vkpipe_slab_serialize(&store, (uint8_t *)v2_buf.ptr, v2_need, &v2_written) == KIRA_VKPIPE_OK);
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx, (const uint8_t *)v2_buf.ptr, v2_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CORRUPT_DATA);
+            /* Valid round-trip commit. */
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_OK);
+            v3_ok = v3_ok && (v3_loaded == store.entry_count);
+        }
+
+        kira_huge_free(&v3_buf);
+        kira_huge_free(&v2_buf);
+        kira_vkpipe_wipe(persist_key, sizeof(persist_key));
+        kira_vkpipe_wipe(wrong_key, sizeof(wrong_key));
+        if (!v3_ok) {
+            kira_vkpipe_slab_destroy(&dst);
+            kira_vkpipe_slab_destroy(&store);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
     }
 
     kira_vkpipe_slab_destroy(&dst);

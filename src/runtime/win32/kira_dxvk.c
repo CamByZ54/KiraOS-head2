@@ -5433,6 +5433,474 @@ rollback:
     return st;
 }
 
+/* ========================================================================== */
+/* HugePage Surface State Table (Study 156 Layer-3 Upgrade)                   */
+/* ========================================================================== */
+
+#define KIRA_DXVK_SURF_TABLE_INIT_CAP  65536ULL /* 65536 * 32 B = 2 MiB */
+#define KIRA_DXVK_SURF_SLOT_OCCUPIED   (1U << 0)
+#define KIRA_DXVK_SURF_SLOT_LOST       (1U << 1)
+
+typedef struct {
+    uint64_t last_seq_id;
+    uint32_t surface_id;
+    uint32_t last_post_mask;
+    uint32_t sync_scope;
+    uint32_t cpu_lock_count;
+    uint16_t mip_begin;
+    uint16_t mip_count;
+    int8_t   hotness_i8; /* 0-float [0, 127] */
+    uint8_t  flags;      /* KIRA_DXVK_SURF_SLOT_* */
+    uint8_t  reserved[2];
+} kira_dxvk_surf_slot_t;
+
+_Static_assert(sizeof(kira_dxvk_surf_slot_t) == 32U,
+               "kira_dxvk_surf_slot_t must be exactly 32 bytes");
+
+typedef struct {
+    kira_huge_buf_t        arena;
+    kira_dxvk_surf_slot_t *slots;
+    uint64_t               capacity;       /* power-of-two, >= 65536 */
+    uint64_t               count;          /* occupied slots */
+    uint64_t               grow_threshold; /* 75% load factor */
+    uint64_t               committed_deltas;
+    uint64_t               rehash_count;
+} kira_dxvk_surf_table_t;
+
+_Static_assert(sizeof(kira_dxvk_surf_table_t) <= 128U,
+               "kira_dxvk_surf_table_t handle must be <= 128 bytes");
+_Static_assert((KIRA_DXVK_SURF_TABLE_INIT_CAP & (KIRA_DXVK_SURF_TABLE_INIT_CAP - 1ULL)) == 0ULL,
+               "KIRA_DXVK_SURF_TABLE_INIT_CAP must be a power of two");
+
+typedef struct {
+    uint64_t seq_id;
+    uint32_t surface_id;
+    uint32_t pre_state_mask;
+    uint32_t post_state_mask;
+    uint32_t sync_scope;
+    uint16_t mip_begin;
+    uint16_t mip_count;
+    int8_t   hotness_i8;
+    uint8_t  flags;
+    uint8_t  reserved[2];
+} kira_dxvk_surf_delta_t;
+
+typedef struct {
+    uint64_t              slot_idx;
+    kira_dxvk_surf_slot_t prev_slot;
+    uint8_t               was_occupied;
+    uint8_t               reserved[7];
+} kira_dxvk_surf_undo_t;
+
+/*
+ * Contract: dxvk_surf_slot_hash
+ *   requires:   none.
+ *   ensures:    returns deterministic 64-bit hash over (surface_id, mip_begin, mip_count).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint64_t dxvk_surf_slot_hash(uint32_t surface_id,
+                                    uint16_t mip_begin,
+                                    uint16_t mip_count) {
+    uint64_t k = ((uint64_t)surface_id << 32) |
+                 ((uint64_t)mip_begin << 16) |
+                 (uint64_t)mip_count;
+    k = (k ^ (k >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    k = (k ^ (k >> 27)) * 0x94D049BB133111EBULL;
+    return k ^ (k >> 31);
+}
+
+/*
+ * Contract: dxvk_surf_table_find_slot
+ *   requires:   tbl != NULL, tbl->slots != NULL, tbl->capacity is a power of two, out_idx != NULL.
+ *   ensures:    linear-probes by (surface_id, mip_begin, mip_count); returns true with
+ *               *out_idx at the matching occupied slot, or false with *out_idx at the
+ *               first empty slot (or tbl->capacity if full).
+ *   terminates: bounded by tbl->capacity iterations.
+ *   effects:    writes *out_idx only.
+ */
+static bool dxvk_surf_table_find_slot(const kira_dxvk_surf_table_t *tbl,
+                                      uint32_t surface_id,
+                                      uint16_t mip_begin,
+                                      uint16_t mip_count,
+                                      uint64_t *out_idx) {
+    const uint64_t mask = tbl->capacity - 1ULL;
+    uint64_t idx = dxvk_surf_slot_hash(surface_id, mip_begin, mip_count) & mask;
+
+    for (uint64_t probe = 0ULL; probe < tbl->capacity; ++probe) {
+        const kira_dxvk_surf_slot_t *s = &tbl->slots[idx];
+        if ((s->flags & KIRA_DXVK_SURF_SLOT_OCCUPIED) == 0U) {
+            *out_idx = idx;
+            return false;
+        }
+        if (s->surface_id == surface_id &&
+            s->mip_begin == mip_begin &&
+            s->mip_count == mip_count) {
+            *out_idx = idx;
+            return true;
+        }
+        idx = (idx + 1ULL) & mask;
+    }
+
+    *out_idx = tbl->capacity;
+    return false;
+}
+
+/*
+ * Contract: kira_dxvk_surf_table_destroy
+ *   requires:   tbl may be NULL.
+ *   ensures:    releases HugePage slot arena and zeroes *tbl.
+ *   terminates: O(1).
+ *   effects:    frees tbl->arena and mutates *tbl.
+ */
+static void kira_dxvk_surf_table_destroy(kira_dxvk_surf_table_t *tbl) {
+    if (tbl == NULL) {
+        return;
+    }
+    kira_huge_free(&tbl->arena);
+    memset(tbl, 0, sizeof(*tbl));
+}
+
+/*
+ * Contract: kira_dxvk_surf_table_init
+ *   requires:   tbl != NULL.
+ *   ensures:    allocates a zero-initialized KIRA_HUGE_TIER_2M-backed power-of-two table
+ *               with capacity >= KIRA_DXVK_SURF_TABLE_INIT_CAP (65536 slots = 2 MiB)
+ *               and no fixed 256-slot or 4 MiB ceiling.
+ *   terminates: bounded by 64 bit shifts for power-of-two rounding.
+ *   effects:    allocates tbl->arena and initializes *tbl.
+ */
+static kira_dxvk_status_t kira_dxvk_surf_table_init(kira_dxvk_surf_table_t *tbl,
+                                                    uint64_t min_capacity) {
+    if (tbl == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(tbl, 0, sizeof(*tbl));
+
+    uint64_t cap = KIRA_DXVK_SURF_TABLE_INIT_CAP;
+    while (cap < min_capacity) {
+        if (cap > (UINT64_MAX / 2ULL)) {
+            return KIRA_DXVK_ERR_INVALID_VALUE;
+        }
+        cap <<= 1U;
+    }
+    if (cap > ((uint64_t)SIZE_MAX / (uint64_t)sizeof(kira_dxvk_surf_slot_t))) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const size_t bytes = (size_t)cap * sizeof(kira_dxvk_surf_slot_t);
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &tbl->arena) ||
+        !kira_huge_truss_buf_valid(&tbl->arena, bytes)) {
+        kira_huge_free(&tbl->arena);
+        memset(tbl, 0, sizeof(*tbl));
+        return KIRA_DXVK_ERR_IO;
+    }
+
+    tbl->slots = (kira_dxvk_surf_slot_t *)tbl->arena.ptr;
+    tbl->capacity = cap;
+    tbl->grow_threshold = (cap / 4ULL) * 3ULL;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: dxvk_surf_table_rehash
+ *   requires:   tbl != NULL, tbl->slots != NULL, new_cap is a power of two > tbl->capacity.
+ *   ensures:    allocates a new KIRA_HUGE_TIER_2M arena of new_cap slots, re-inserts all
+ *               occupied entries, discards old physical pages via MADV_DONTNEED before
+ *               freeing the old arena, and leaves *tbl unchanged on allocation failure.
+ *   terminates: bounded by tbl->capacity * new_cap worst-case probe (O(count) expected).
+ *   effects:    allocates new arena, advises/frees old arena, mutates *tbl on success.
+ */
+static kira_dxvk_status_t dxvk_surf_table_rehash(kira_dxvk_surf_table_t *tbl,
+                                                 uint64_t new_cap) {
+    if (tbl == NULL || tbl->slots == NULL || new_cap <= tbl->capacity ||
+        (new_cap & (new_cap - 1ULL)) != 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (new_cap > ((uint64_t)SIZE_MAX / (uint64_t)sizeof(kira_dxvk_surf_slot_t))) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const size_t new_bytes = (size_t)new_cap * sizeof(kira_dxvk_surf_slot_t);
+    kira_huge_buf_t new_arena;
+    memset(&new_arena, 0, sizeof(new_arena));
+    if (!kira_huge_alloc_tier(new_bytes, KIRA_HUGE_TIER_2M, true, &new_arena) ||
+        !kira_huge_truss_buf_valid(&new_arena, new_bytes)) {
+        kira_huge_free(&new_arena);
+        return KIRA_DXVK_ERR_IO;
+    }
+
+    kira_dxvk_surf_slot_t *new_slots = (kira_dxvk_surf_slot_t *)new_arena.ptr;
+    const uint64_t new_mask = new_cap - 1ULL;
+    for (uint64_t i = 0ULL; i < tbl->capacity; ++i) {
+        const kira_dxvk_surf_slot_t *src = &tbl->slots[i];
+        if ((src->flags & KIRA_DXVK_SURF_SLOT_OCCUPIED) == 0U) {
+            continue;
+        }
+        uint64_t dst_idx = dxvk_surf_slot_hash(src->surface_id,
+                                               src->mip_begin,
+                                               src->mip_count) & new_mask;
+        for (uint64_t probe = 0ULL; probe < new_cap; ++probe) {
+            if ((new_slots[dst_idx].flags & KIRA_DXVK_SURF_SLOT_OCCUPIED) == 0U) {
+                new_slots[dst_idx] = *src;
+                break;
+            }
+            dst_idx = (dst_idx + 1ULL) & new_mask;
+        }
+    }
+
+    kira_huge_buf_t old_arena = tbl->arena;
+    if (old_arena.ptr != NULL && old_arena.mapped_len > 0U) {
+        (void)kira_huge_dontneed(old_arena.ptr, old_arena.mapped_len);
+    }
+    kira_huge_free(&old_arena);
+
+    tbl->arena = new_arena;
+    tbl->slots = new_slots;
+    tbl->capacity = new_cap;
+    tbl->grow_threshold = (new_cap / 4ULL) * 3ULL;
+    tbl->rehash_count += 1ULL;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_surf_table_commit_delta
+ *   requires:   tbl != NULL with initialized HugePage arena; deltas != NULL when
+ *               delta_count > 0.
+ *   ensures:    geometrically doubles capacity ahead of batch mutation when needed so
+ *               no full-table stack copy is required and slot indices stay invariant;
+ *               enforces fail-closed rejection on invalid key/hotness, cpu_lock_count > 0,
+ *               lost-surface flag, and (surface_id, mip_begin, mip_count) pre_state_mask
+ *               continuity mismatch. On any mid-batch error, rolls back exactly the
+ *               mutated entries in reverse via an O(mutated_count) heap undo log, leaving
+ *               all table slots, count, and committed_deltas unchanged.
+ *   terminates: bounded by rehash (when triggered) plus delta_count probes and at most
+ *               mutated_count undo steps on rollback.
+ *   effects:    may geometrically grow tbl->arena (MADV_DONTNEED + free on old arena),
+ *               temporarily allocates/frees an O(delta_count) undo log, and mutates *tbl
+ *               on full commit only.
+ */
+static kira_dxvk_status_t kira_dxvk_surf_table_commit_delta(
+    kira_dxvk_surf_table_t *tbl,
+    const kira_dxvk_surf_delta_t *deltas,
+    uint32_t delta_count) {
+    if (tbl == NULL || tbl->slots == NULL || tbl->capacity == 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (delta_count == 0U) {
+        return KIRA_DXVK_OK;
+    }
+    if (deltas == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+
+    if ((uint64_t)delta_count > UINT64_MAX - tbl->count) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    const uint64_t needed = tbl->count + (uint64_t)delta_count;
+    if (needed > tbl->grow_threshold) {
+        uint64_t new_cap = tbl->capacity;
+        while ((new_cap / 4ULL) * 3ULL < needed) {
+            if (new_cap > (UINT64_MAX / 2ULL)) {
+                return KIRA_DXVK_ERR_INVALID_VALUE;
+            }
+            new_cap <<= 1U;
+        }
+        kira_dxvk_status_t gr = dxvk_surf_table_rehash(tbl, new_cap);
+        if (gr != KIRA_DXVK_OK) {
+            return gr;
+        }
+    }
+
+    kira_dxvk_surf_undo_t *undo =
+        (kira_dxvk_surf_undo_t *)calloc((size_t)delta_count, sizeof(*undo));
+    if (undo == NULL) {
+        return KIRA_DXVK_ERR_IO;
+    }
+
+    uint32_t mutated = 0U;
+    kira_dxvk_status_t st = KIRA_DXVK_OK;
+
+    for (uint32_t i = 0U; i < delta_count; ++i) {
+        const kira_dxvk_surf_delta_t *d = &deltas[i];
+        if (d->surface_id == 0U || d->mip_count == 0U ||
+            d->hotness_i8 < 0 || d->post_state_mask == KIRA_DXVK_SURF_STATE_NONE) {
+            st = KIRA_DXVK_ERR_INVALID_VALUE;
+            goto rollback;
+        }
+
+        uint64_t slot_idx = 0ULL;
+        const bool found = dxvk_surf_table_find_slot(
+            tbl, d->surface_id, d->mip_begin, d->mip_count, &slot_idx);
+        if (found) {
+            const kira_dxvk_surf_slot_t *cur = &tbl->slots[slot_idx];
+            if ((cur->flags & KIRA_DXVK_SURF_SLOT_LOST) != 0U ||
+                cur->cpu_lock_count > 0U ||
+                cur->last_post_mask != d->pre_state_mask) {
+                st = KIRA_DXVK_ERR_INVALID_VALUE;
+                goto rollback;
+            }
+        } else {
+            if (slot_idx >= tbl->capacity) {
+                st = KIRA_DXVK_ERR_TABLE_FULL;
+                goto rollback;
+            }
+        }
+
+        undo[mutated].slot_idx = slot_idx;
+        undo[mutated].prev_slot = tbl->slots[slot_idx];
+        undo[mutated].was_occupied = found ? 1U : 0U;
+        mutated += 1U;
+
+        if (!found) {
+            tbl->count += 1ULL;
+        }
+        kira_dxvk_surf_slot_t *dst = &tbl->slots[slot_idx];
+        dst->last_seq_id = d->seq_id;
+        dst->surface_id = d->surface_id;
+        dst->last_post_mask = d->post_state_mask;
+        dst->sync_scope = d->sync_scope;
+        dst->cpu_lock_count = 0U;
+        dst->mip_begin = d->mip_begin;
+        dst->mip_count = d->mip_count;
+        dst->hotness_i8 = d->hotness_i8;
+        dst->flags = (uint8_t)(KIRA_DXVK_SURF_SLOT_OCCUPIED |
+                               (d->flags & KIRA_DXVK_SURF_SLOT_LOST));
+    }
+
+    tbl->committed_deltas += (uint64_t)delta_count;
+    free(undo);
+    return KIRA_DXVK_OK;
+
+rollback:
+    for (uint32_t j = mutated; j > 0U; --j) {
+        const kira_dxvk_surf_undo_t *u = &undo[j - 1U];
+        tbl->slots[u->slot_idx] = u->prev_slot;
+        if (u->was_occupied == 0U) {
+            tbl->count -= 1ULL;
+        }
+    }
+    free(undo);
+    return st;
+}
+
+/*
+ * Contract: kira_dxvk_surf_table_selftest
+ *   requires:   none.
+ *   ensures:    verifies 2 MiB HugePage backing, > 256 surfaces without cap,
+ *               cpu_lock_count > 0 rejection, lost-surface rejection,
+ *               (surface_id, mip_begin, mip_count) subresource isolation, and
+ *               O(mutated_count) undo-log rollback on mid-batch failure (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees a temporary 2 MiB HugePage table.
+ */
+static int kira_dxvk_surf_table_selftest(void) {
+    int rc = 0;
+    kira_dxvk_surf_table_t tbl;
+    if (kira_dxvk_surf_table_init(&tbl, 0ULL) != KIRA_DXVK_OK) {
+        return -301;
+    }
+    if (tbl.capacity != KIRA_DXVK_SURF_TABLE_INIT_CAP || tbl.slots == NULL) {
+        rc = -302;
+        goto cleanup;
+    }
+
+    /* 1. Commit 512 distinct surfaces (> legacy 256-slot cap). */
+    for (uint32_t s = 1U; s <= 512U; ++s) {
+        const kira_dxvk_surf_delta_t d = {
+            (uint64_t)s, s,
+            KIRA_DXVK_SURF_STATE_UNDEFINED,
+            KIRA_DXVK_SURF_STATE_COPY_DST,
+            1U, 0U, 1U, (int8_t)(s & 0x7FU), 0U, { 0U, 0U }
+        };
+        if (kira_dxvk_surf_table_commit_delta(&tbl, &d, 1U) != KIRA_DXVK_OK) {
+            rc = -303;
+            goto cleanup;
+        }
+    }
+    if (tbl.count != 512ULL || tbl.committed_deltas != 512ULL) {
+        rc = -304;
+        goto cleanup;
+    }
+
+    /* 2. Subresource range isolation on same surface_id (mip 1..2 vs mip 0..1). */
+    const kira_dxvk_surf_delta_t sub_d = {
+        513ULL, 10U,
+        KIRA_DXVK_SURF_STATE_UNDEFINED,
+        KIRA_DXVK_SURF_STATE_SHADER_READ,
+        2U, 1U, 2U, 40, 0U, { 0U, 0U }
+    };
+    if (kira_dxvk_surf_table_commit_delta(&tbl, &sub_d, 1U) != KIRA_DXVK_OK ||
+        tbl.count != 513ULL) {
+        rc = -305;
+        goto cleanup;
+    }
+    uint64_t idx0 = 0ULL;
+    uint64_t idx1 = 0ULL;
+    if (!dxvk_surf_table_find_slot(&tbl, 10U, 0U, 1U, &idx0) ||
+        !dxvk_surf_table_find_slot(&tbl, 10U, 1U, 2U, &idx1) ||
+        tbl.slots[idx0].last_post_mask != KIRA_DXVK_SURF_STATE_COPY_DST ||
+        tbl.slots[idx1].last_post_mask != KIRA_DXVK_SURF_STATE_SHADER_READ) {
+        rc = -306;
+        goto cleanup;
+    }
+
+    /* 3. CPU-lock busy rejection. */
+    tbl.slots[idx0].cpu_lock_count = 1U;
+    const kira_dxvk_surf_delta_t lock_d = {
+        514ULL, 10U,
+        KIRA_DXVK_SURF_STATE_COPY_DST,
+        KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+        1U, 0U, 1U, 50, 0U, { 0U, 0U }
+    };
+    if (kira_dxvk_surf_table_commit_delta(&tbl, &lock_d, 1U) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        tbl.slots[idx0].last_post_mask != KIRA_DXVK_SURF_STATE_COPY_DST) {
+        rc = -307;
+        goto cleanup;
+    }
+    tbl.slots[idx0].cpu_lock_count = 0U;
+
+    /* 4. Lost-surface rejection. */
+    tbl.slots[idx1].flags |= KIRA_DXVK_SURF_SLOT_LOST;
+    const kira_dxvk_surf_delta_t lost_d = {
+        515ULL, 10U,
+        KIRA_DXVK_SURF_STATE_SHADER_READ,
+        KIRA_DXVK_SURF_STATE_COPY_SRC,
+        2U, 1U, 2U, 60, 0U, { 0U, 0U }
+    };
+    if (kira_dxvk_surf_table_commit_delta(&tbl, &lost_d, 1U) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        tbl.slots[idx1].last_post_mask != KIRA_DXVK_SURF_STATE_SHADER_READ) {
+        rc = -308;
+        goto cleanup;
+    }
+
+    /* 5. Mid-batch O(mutated_count) undo rollback (valid new + valid update + failing lost). */
+    const uint64_t saved_count = tbl.count;
+    const uint64_t saved_committed = tbl.committed_deltas;
+    const uint32_t saved_mask0 = tbl.slots[idx0].last_post_mask;
+    const kira_dxvk_surf_delta_t rollback_batch[3] = {
+        { 516ULL, 999U, KIRA_DXVK_SURF_STATE_UNDEFINED, KIRA_DXVK_SURF_STATE_COPY_DST,
+          1U, 0U, 1U, 10, 0U, { 0U, 0U } },
+        { 517ULL, 10U, KIRA_DXVK_SURF_STATE_COPY_DST, KIRA_DXVK_SURF_STATE_RENDER_TARGET,
+          1U, 0U, 1U, 20, 0U, { 0U, 0U } },
+        { 518ULL, 10U, KIRA_DXVK_SURF_STATE_SHADER_READ, KIRA_DXVK_SURF_STATE_COPY_SRC,
+          2U, 1U, 2U, 30, 0U, { 0U, 0U } }
+    };
+    uint64_t idx999 = 0ULL;
+    if (kira_dxvk_surf_table_commit_delta(&tbl, rollback_batch, 3U) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        tbl.count != saved_count ||
+        tbl.committed_deltas != saved_committed ||
+        tbl.slots[idx0].last_post_mask != saved_mask0 ||
+        dxvk_surf_table_find_slot(&tbl, 999U, 0U, 1U, &idx999)) {
+        rc = -309;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_dxvk_surf_table_destroy(&tbl);
+    return rc;
+}
+
 /*
  * Contract: kira_dxvk_cmd_chain_selftest
  *   requires:   none.
@@ -5628,6 +6096,8 @@ static int kira_dxvk_cmd_chain_selftest(void) {
         rc = -214;
         goto cleanup;
     }
+
+    rc = kira_dxvk_surf_table_selftest();
 
 cleanup:
     free(big_payload);
