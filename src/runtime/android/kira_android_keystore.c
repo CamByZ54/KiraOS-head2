@@ -826,6 +826,58 @@ static void aks_view_record_audit(aks_store_view_t *view,
 }
 
 /*
+ * Branchless constant-time equality check for two bounded alias buffers.
+ * requires:   a != NULL, b != NULL (both readable for KIRA_AKS_MAX_ALIAS_LEN bytes).
+ * ensures:    returns true iff both buffers are NUL-terminated within
+ *             KIRA_AKS_MAX_ALIAS_LEN and match identically up to the first NUL byte.
+ * terminates: O(KIRA_AKS_MAX_ALIAS_LEN)
+ * effects:    none (read-only).
+ */
+static bool aks_consttime_alias_eq(const char a[KIRA_AKS_MAX_ALIAS_LEN],
+                                   const char b[KIRA_AKS_MAX_ALIAS_LEN]) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    volatile uint8_t diff = 0U;
+    uint8_t a_ended = 0U;
+    uint8_t b_ended = 0U;
+    for (size_t i = 0U; i < KIRA_AKS_MAX_ALIAS_LEN; ++i) {
+        uint8_t ca = (uint8_t)a[i];
+        uint8_t cb = (uint8_t)b[i];
+        a_ended = (uint8_t)(a_ended | (uint8_t)((((uint32_t)ca - 1U) >> 31) & 1U));
+        b_ended = (uint8_t)(b_ended | (uint8_t)((((uint32_t)cb - 1U) >> 31) & 1U));
+        uint8_t both_active = (uint8_t)((1U - a_ended) & (1U - b_ended));
+        uint8_t mismatch_end = (uint8_t)(a_ended ^ b_ended);
+        uint8_t active_mask = (uint8_t)(0U - both_active);
+        diff = (uint8_t)(diff | (uint8_t)((ca ^ cb) & active_mask) | mismatch_end);
+    }
+    return (diff == 0U) && (a_ended == 1U) && (b_ended == 1U);
+}
+
+/*
+ * Copy a caller alias into a zero-padded fixed KIRA_AKS_MAX_ALIAS_LEN buffer.
+ * requires:   alias != NULL, out != NULL (writable for KIRA_AKS_MAX_ALIAS_LEN bytes).
+ * ensures:    returns true iff alias is NUL-terminated within KIRA_AKS_MAX_ALIAS_LEN;
+ *             out holds the alias bytes followed by NUL padding.
+ * terminates: O(KIRA_AKS_MAX_ALIAS_LEN)
+ * effects:    writes out[0..KIRA_AKS_MAX_ALIAS_LEN-1].
+ */
+static bool aks_copy_query_alias(const char *alias, char out[KIRA_AKS_MAX_ALIAS_LEN]) {
+    if (alias == NULL || out == NULL) {
+        return false;
+    }
+    memset(out, 0, KIRA_AKS_MAX_ALIAS_LEN);
+    for (size_t i = 0U; i < KIRA_AKS_MAX_ALIAS_LEN; ++i) {
+        out[i] = alias[i];
+        if (alias[i] == '\0') {
+            return true;
+        }
+    }
+    out[KIRA_AKS_MAX_ALIAS_LEN - 1U] = '\0';
+    return false;
+}
+
+/*
  * Constant-scan lookup of (domain, uid, namespace_id, alias) across all key_capacity slots.
  * requires:   keys != NULL (when key_capacity > 0), alias != NULL.
  * ensures:    returns slot index >= 0 iff matching tuple is in_use with NUL-terminated alias, else -1.
@@ -841,14 +893,18 @@ static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
     if (keys == NULL || alias == NULL || key_capacity == 0U) {
         return -1;
     }
+    char query[KIRA_AKS_MAX_ALIAS_LEN];
+    if (!aks_copy_query_alias(alias, query)) {
+        return -1;
+    }
     ssize_t found = -1;
     for (size_t i = 0U; i < key_capacity; ++i) {
+        bool alias_match = aks_consttime_alias_eq(keys[i].alias, query);
         if (keys[i].in_use &&
             keys[i].domain == domain &&
             keys[i].uid == uid &&
             keys[i].namespace_id == namespace_id &&
-            strnlen(keys[i].alias, KIRA_AKS_MAX_ALIAS_LEN) < KIRA_AKS_MAX_ALIAS_LEN &&
-            strncmp(keys[i].alias, alias, KIRA_AKS_MAX_ALIAS_LEN) == 0) {
+            alias_match) {
             if (found < 0) {
                 found = (ssize_t)i;
             }
@@ -876,15 +932,17 @@ static void aks_alias_exists_other_scope(const kira_aks_key_entry_t *keys,
     bool other_uid = false;
     bool other_ns = false;
     if (keys != NULL && alias != NULL) {
-        for (size_t i = 0U; i < key_capacity; ++i) {
-            if (keys[i].in_use &&
-                strnlen(keys[i].alias, KIRA_AKS_MAX_ALIAS_LEN) < KIRA_AKS_MAX_ALIAS_LEN &&
-                strncmp(keys[i].alias, alias, KIRA_AKS_MAX_ALIAS_LEN) == 0) {
-                if (keys[i].uid != caller_uid) {
-                    other_uid = true;
-                } else if (keys[i].domain != caller_domain ||
-                           keys[i].namespace_id != caller_ns) {
-                    other_ns = true;
+        char query[KIRA_AKS_MAX_ALIAS_LEN];
+        if (aks_copy_query_alias(alias, query)) {
+            for (size_t i = 0U; i < key_capacity; ++i) {
+                bool alias_match = aks_consttime_alias_eq(keys[i].alias, query);
+                if (keys[i].in_use && alias_match) {
+                    if (keys[i].uid != caller_uid) {
+                        other_uid = true;
+                    } else if (keys[i].domain != caller_domain ||
+                               keys[i].namespace_id != caller_ns) {
+                        other_ns = true;
+                    }
                 }
             }
         }
@@ -2295,9 +2353,16 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
     }
 
     static const uint8_t cert_domain[] = "KIRAOS-KEYMINT-CERT-ENTRY-V1";
+    bool have_ref_binding = false;
+    uint32_t ref_boot_state = 0U;
+    uint32_t ref_os_version = 0U;
+    uint32_t ref_os_patchlevel = 0U;
+    uint8_t ref_attest_digest[KIRA_AKS_DIGEST_LEN];
+    memset(ref_attest_digest, 0, sizeof(ref_attest_digest));
     for (uint32_t tier = 0U; tier < chain->cert_count; ++tier) {
         const kira_aks_cert_entry_t *c = &chain->certs[tier];
         if (!aks_validate_der_bounds(c->der_bytes, c->der_len)) {
+            kira_aks_memzero(ref_attest_digest, sizeof(ref_attest_digest));
             return KIRA_AKS_ERR_ATTEST_FAIL;
         }
         /* Defense-in-depth: cross-check embedded binding fields on canonical 77-byte DER certs */
@@ -2319,6 +2384,10 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
                                ((uint32_t)b[27] << 8) | (uint32_t)b[28];
             uint32_t c_boot_state = ((uint32_t)b[29] << 24) | ((uint32_t)b[30] << 16) |
                                     ((uint32_t)b[31] << 8) | (uint32_t)b[32];
+            uint32_t c_os_version = ((uint32_t)b[33] << 24) | ((uint32_t)b[34] << 16) |
+                                    ((uint32_t)b[35] << 8) | (uint32_t)b[36];
+            uint32_t c_os_patchlevel = ((uint32_t)b[37] << 24) | ((uint32_t)b[38] << 16) |
+                                       ((uint32_t)b[39] << 8) | (uint32_t)b[40];
             if (c_tier != tier ||
                 c_domain != (uint32_t)chain->domain ||
                 c_uid != chain->uid ||
@@ -2326,6 +2395,20 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
                 c_handle != chain->key_handle ||
                 c_epoch != chain->anti_rollback_epoch ||
                 !aks_valid_boot_state((kira_aks_boot_state_t)c_boot_state)) {
+                kira_aks_memzero(ref_attest_digest, sizeof(ref_attest_digest));
+                return KIRA_AKS_ERR_ATTEST_FAIL;
+            }
+            if (!have_ref_binding) {
+                have_ref_binding = true;
+                ref_boot_state = c_boot_state;
+                ref_os_version = c_os_version;
+                ref_os_patchlevel = c_os_patchlevel;
+                memcpy(ref_attest_digest, &b[41], KIRA_AKS_DIGEST_LEN);
+            } else if (c_boot_state != ref_boot_state ||
+                       c_os_version != ref_os_version ||
+                       c_os_patchlevel != ref_os_patchlevel ||
+                       !aks_consttime_eq(&b[41], ref_attest_digest, KIRA_AKS_DIGEST_LEN)) {
+                kira_aks_memzero(ref_attest_digest, sizeof(ref_attest_digest));
                 return KIRA_AKS_ERR_ATTEST_FAIL;
             }
         }
@@ -2340,9 +2423,11 @@ static kira_aks_status_t aks_verify_cert_chain_with_key(
         bool cert_ok = aks_consttime_eq(expected_cert_mac, c->cert_mac, KIRA_AKS_DIGEST_LEN);
         kira_aks_memzero(expected_cert_mac, sizeof(expected_cert_mac));
         if (!cert_ok) {
+            kira_aks_memzero(ref_attest_digest, sizeof(ref_attest_digest));
             return KIRA_AKS_ERR_ATTEST_FAIL;
         }
     }
+    kira_aks_memzero(ref_attest_digest, sizeof(ref_attest_digest));
 
     uint8_t expected_chain_mac[KIRA_AKS_DIGEST_LEN];
     aks_compute_cert_chain_digest(root_attest_key, chain, expected_chain_mac);
@@ -4212,6 +4297,49 @@ bool kira_aks_selftest(void) {
         }
 
         kira_aks_vault_destroy(&neg_vault);
+    }
+
+    /* 5. Constant-time alias equality and cross-tier cert chain splice rejection */
+    {
+        char alias_a[KIRA_AKS_MAX_ALIAS_LEN];
+        char alias_b[KIRA_AKS_MAX_ALIAS_LEN];
+        memset(alias_a, 0x5A, sizeof(alias_a));
+        memset(alias_b, 0x00, sizeof(alias_b));
+        memcpy(alias_a, "key_alpha", 10U);
+        memcpy(alias_b, "key_alpha", 10U);
+        if (!aks_consttime_alias_eq(alias_a, alias_b)) {
+            return false;
+        }
+        alias_b[9] = '2';
+        alias_b[10] = '\0';
+        if (aks_consttime_alias_eq(alias_a, alias_b)) {
+            return false;
+        }
+        memset(alias_a, 'x', sizeof(alias_a));
+        memset(alias_b, 'x', sizeof(alias_b));
+        if (aks_consttime_alias_eq(alias_a, alias_b)) {
+            return false;
+        }
+
+        uint8_t splice_seed[KIRA_AKS_DIGEST_LEN];
+        memset(splice_seed, 0x3C, sizeof(splice_seed));
+        kira_aks_attestation_t alt_att = v_att;
+        alt_att.os_version += 1U;
+        alt_att.attestation_digest[0] ^= 0xFFU;
+        kira_aks_cert_chain_t chain_a;
+        kira_aks_cert_chain_t chain_b;
+        if (aks_build_cert_chain_with_key(splice_seed, &v_att, &chain_a) != KIRA_AKS_OK ||
+            aks_build_cert_chain_with_key(splice_seed, &alt_att, &chain_b) != KIRA_AKS_OK) {
+            return false;
+        }
+        if (aks_verify_cert_chain_with_key(splice_seed, 0U, &chain_a, v_att.uid, v_att.key_handle) != KIRA_AKS_OK) {
+            return false;
+        }
+        chain_a.certs[1] = chain_b.certs[1];
+        aks_compute_cert_chain_digest(splice_seed, &chain_a, chain_a.chain_digest);
+        if (aks_verify_cert_chain_with_key(splice_seed, 0U, &chain_a, v_att.uid, v_att.key_handle) != KIRA_AKS_ERR_ATTEST_FAIL) {
+            return false;
+        }
     }
 
     return true;

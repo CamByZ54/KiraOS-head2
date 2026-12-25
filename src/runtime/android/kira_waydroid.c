@@ -3732,6 +3732,9 @@ kira_waydroid_err_t kira_waydroid_validate_mount_isolation(
             (KIRA_WD_MNT_NOSUID | KIRA_WD_MNT_NODEV | KIRA_WD_MNT_PRIVATE)) {
             return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
         }
+        if (m->read_only && (m->flags & KIRA_WD_MNT_RDONLY) == 0U) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
         if (strncmp(m->target, "/system", 7U) == 0 ||
             strncmp(m->target, "/vendor", 7U) == 0) {
             if (!m->read_only || (m->flags & KIRA_WD_MNT_RDONLY) == 0U) {
@@ -3741,6 +3744,11 @@ kira_waydroid_err_t kira_waydroid_validate_mount_isolation(
         if (strncmp(m->target, "/data", 5U) == 0 ||
             strncmp(m->target, "/cache", 6U) == 0) {
             if ((m->flags & KIRA_WD_MNT_NOEXEC) == 0U) {
+                return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+            }
+        }
+        for (size_t j = 0U; j < i; j++) {
+            if (strcmp(iso->mounts[j].target, m->target) == 0) {
                 return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
             }
         }
@@ -3943,10 +3951,64 @@ kira_waydroid_err_t kira_waydroid_art_bridge_prepare(
 }
 
 /*
+ * Contract: wd_verify_staged_apk_eocd
+ *   requires:   staged != NULL when staged_len > 0
+ *   ensures:    returns true iff staged[0..staged_len-1] ends with a valid single-disk
+ *               ZIP EOCD matching expected_entries and bounded Central Directory offsets
+ *   terminates: O(min(staged_len, 65557))
+ *   effects:    none (read-only)
+ */
+static bool wd_verify_staged_apk_eocd(const uint8_t *staged,
+                                      size_t staged_len,
+                                      uint32_t expected_entries) {
+    size_t scan_len;
+    size_t scan_start;
+
+    if (!staged || staged_len < 22U || expected_entries == 0U ||
+        expected_entries >= KIRA_WAYDROID_APK_MAX_ENTRIES) {
+        return false;
+    }
+    scan_len = (staged_len < (size_t)(22U + 65535U)) ? staged_len : (size_t)(22U + 65535U);
+    scan_start = staged_len - scan_len;
+
+    for (size_t i = staged_len - 22U;; i--) {
+        if (staged[i] == 0x50U && staged[i + 1U] == 0x4BU &&
+            staged[i + 2U] == 0x05U && staged[i + 3U] == 0x06U) {
+            uint16_t comment_len = wd_read_le16(staged + i + 20U);
+            if (i + 22U + (size_t)comment_len == staged_len) {
+                uint16_t disk_num = wd_read_le16(staged + i + 4U);
+                uint16_t cd_disk = wd_read_le16(staged + i + 6U);
+                uint16_t entries_disk = wd_read_le16(staged + i + 8U);
+                uint16_t entries_total = wd_read_le16(staged + i + 10U);
+                uint32_t cd_size = wd_read_le32(staged + i + 12U);
+                uint32_t cd_offset = wd_read_le32(staged + i + 16U);
+
+                return (disk_num == 0U &&
+                        cd_disk == 0U &&
+                        entries_disk == entries_total &&
+                        (uint32_t)entries_total == expected_entries &&
+                        entries_total != 0xFFFFU &&
+                        cd_size > 0U &&
+                        cd_size != 0xFFFFFFFFU &&
+                        cd_size <= (32U * 1024U * 1024U) &&
+                        cd_offset != 0xFFFFFFFFU &&
+                        (size_t)cd_offset <= i &&
+                        (size_t)cd_size <= i - (size_t)cd_offset);
+            }
+        }
+        if (i == scan_start) {
+            break;
+        }
+    }
+    return false;
+}
+
+/*
  * Contract: kira_waydroid_stage_apk_into_arena
  *   requires:   apk_path != NULL, arena != NULL, out_staged_bytes != NULL
- *   ensures:    pre-flight validates apk_path and stages bytes into >= 2 MiB
- *               MADV_HUGEPAGE arena up to KIRA_WAYDROID_APK_MAX_BYTES
+ *   ensures:    pre-flight validates apk_path, stages bytes into >= 2 MiB
+ *               MADV_HUGEPAGE arena up to KIRA_WAYDROID_APK_MAX_BYTES, and
+ *               re-verifies staged ZIP magic and EOCD integrity
  *   terminates: O(file_size)
  *   effects:    opens/reads apk_path; allocates *arena; writes *out_staged_bytes
  */
@@ -3995,14 +4057,21 @@ kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
         fd = open(apk_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
+        int saved_errno = errno;
         kira_huge_free(arena);
+        if (saved_errno == ENOENT) {
+            return KIRA_WAYDROID_ERR_NOT_FOUND;
+        }
+        if (saved_errno == ELOOP) {
+            return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
+        }
         return KIRA_WAYDROID_ERR_IO;
     }
 
     {
         struct stat st;
         if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-            (uint64_t)st.st_size != check.file_size) {
+            st.st_size < 22 || (uint64_t)st.st_size != check.file_size) {
             (void)close(fd);
             kira_huge_free(arena);
             return KIRA_WAYDROID_ERR_UNSAFE_INPUT;
@@ -4019,7 +4088,8 @@ kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
         const uint8_t *staged = (const uint8_t *)arena->ptr;
         if (check.file_size < 22ULL ||
             staged[0] != 0x50U || staged[1] != 0x4BU ||
-            staged[2] != 0x03U || staged[3] != 0x04U) {
+            staged[2] != 0x03U || staged[3] != 0x04U ||
+            !wd_verify_staged_apk_eocd(staged, (size_t)check.file_size, check.entry_count)) {
             (void)close(fd);
             kira_huge_free(arena);
             return KIRA_WAYDROID_ERR_BAD_APK;
@@ -4403,7 +4473,57 @@ int kira_waydroid_selftest(void) {
             kira_waydroid_launch_plan_free(&plan);
             return -1;
         }
+        /* Reject inconsistent read_only flag without KIRA_WD_MNT_RDONLY */
+        (void)wd_copy_str(ciso->mounts[1].source, sizeof(ciso->mounts[1].source),
+                          "/var/lib/waydroid/data", 22U);
+        ciso->mounts[1].read_only = true;
+        ciso->mounts[1].flags = KIRA_WD_MNT_NOSUID | KIRA_WD_MNT_NODEV |
+                                KIRA_WD_MNT_NOEXEC | KIRA_WD_MNT_PRIVATE;
+        if (kira_waydroid_validate_mount_isolation(ciso, false) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+            free(ciso);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        /* Reject duplicate mount target shadowing */
+        ciso->mounts[1].read_only = true;
+        ciso->mounts[1].flags = KIRA_WD_MNT_RDONLY | KIRA_WD_MNT_NOSUID |
+                                KIRA_WD_MNT_NODEV | KIRA_WD_MNT_PRIVATE;
+        (void)wd_copy_str(ciso->mounts[1].target, sizeof(ciso->mounts[1].target),
+                          "/system", 7U);
+        if (kira_waydroid_validate_mount_isolation(ciso, false) != KIRA_WAYDROID_ERR_UNSAFE_INPUT) {
+            free(ciso);
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
         free(ciso);
+    }
+
+    /* Staged APK EOCD re-verification checks */
+    {
+        uint8_t fake_apk[64];
+        memset(fake_apk, 0, sizeof(fake_apk));
+        /* Local file header magic at offset 0 */
+        fake_apk[0] = 0x50U; fake_apk[1] = 0x4BU;
+        fake_apk[2] = 0x03U; fake_apk[3] = 0x04U;
+        /* EOCD at offset 42 (64 - 22): 1 entry, cd_size = 12, cd_offset = 30 */
+        fake_apk[42] = 0x50U; fake_apk[43] = 0x4BU;
+        fake_apk[44] = 0x05U; fake_apk[45] = 0x06U;
+        fake_apk[50] = 1U;  /* entries_disk */
+        fake_apk[52] = 1U;  /* entries_total */
+        fake_apk[54] = 12U; /* cd_size */
+        fake_apk[58] = 30U; /* cd_offset */
+        if (!wd_verify_staged_apk_eocd(fake_apk, sizeof(fake_apk), 1U) ||
+            wd_verify_staged_apk_eocd(fake_apk, sizeof(fake_apk), 2U) ||
+            wd_verify_staged_apk_eocd(NULL, sizeof(fake_apk), 1U)) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
+        /* Out-of-bounds cd_size must fail closed */
+        fake_apk[54] = 20U;
+        if (wd_verify_staged_apk_eocd(fake_apk, sizeof(fake_apk), 1U)) {
+            kira_waydroid_launch_plan_free(&plan);
+            return -1;
+        }
     }
 
     /* 0-float INT8 LSM/syscall anomaly guard scoring checks */

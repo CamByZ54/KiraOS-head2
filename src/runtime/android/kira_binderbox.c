@@ -345,13 +345,18 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
  * Contract: kira_bbox_parcel_arena_valid
  *   requires:   none.
  *   ensures:    returns true iff arena != NULL, requested_bytes in (0, KIRA_BBOX_MAX_PARCEL_BYTES],
- *               and backing buffer satisfies HugePage buffer postconditions.
+ *               transport_flags and seal_flags contain only allowed bits, and backing buffer
+ *               satisfies HugePage buffer postconditions.
  *   terminates: O(1).
  *   effects:    none (pure).
  */
 bool kira_bbox_parcel_arena_valid(const kira_bbox_parcel_arena_t *arena) {
     if (!arena || arena->requested_bytes == 0U ||
         arena->requested_bytes > KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return false;
+    }
+    if ((arena->transport_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U ||
+        (arena->seal_flags & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
         return false;
     }
     if (!kira_huge_truss_buf_valid(&arena->buf, arena->requested_bytes)) {
@@ -1825,6 +1830,8 @@ _Static_assert(sizeof(kira_bbox_stride_arena_t) < 128U,
                "kira_bbox_stride_arena_t must remain < 128 B on stack");
 _Static_assert(sizeof(kira_bbox_audit_record_t) == 64U,
                "kira_bbox_audit_record_t must be 64 B");
+_Static_assert(offsetof(kira_bbox_audit_record_t, crc32c) == 48U,
+               "kira_bbox_audit_record_t.crc32c must sit at offset 48");
 _Static_assert(sizeof(kira_bbox_audit_log_t) < 4096U,
                "kira_bbox_audit_log_t must stay < 4 KiB on stack");
 
@@ -2139,9 +2146,10 @@ static void kira_bbox_audit_log_init(kira_bbox_audit_log_t *log) {
 /*
  * Contract: kira_bbox_audit_log_append
  *   requires:   log != NULL.
- *   ensures:    appends a 64-byte CRC32C/FNV-1a hash-chained audit record to the bounded
- *               ring buffer with strictly monotonic seq (failing closed at UINT64_MAX)
- *               and updates log->last_digest.
+ *   ensures:    appends a 64-byte CRC32C/FNV-1a hash-chained audit record (binding flags,
+ *               op_code, status_code, subject_hash, and seq) to the bounded ring buffer
+ *               with strictly monotonic seq (failing closed at UINT64_MAX) and updates
+ *               log->last_digest.
  *   terminates: O(1).
  *   effects:    mutates *log only (0 B .bss, 0 float).
  */
@@ -2169,13 +2177,14 @@ static int kira_bbox_audit_log_append(kira_bbox_audit_log_t *log,
     rec.seq = log->next_seq;
     rec.subject_hash = subject_hash;
     rec.prev_chain = log->last_digest;
+    rec.flags = flags;
     rec.chain_digest = (rec.prev_chain * 1099511628211ULL) ^
                        rec.subject_hash ^
                        ((uint64_t)rec.op_code << 16U) ^
                        (uint64_t)rec.status_code ^
+                       ((uint64_t)rec.flags << 32U) ^
                        rec.seq;
-    rec.flags = flags;
-    rec.crc32c = kira_bbox_crc32c(&rec, 48U);
+    rec.crc32c = kira_bbox_crc32c(&rec, offsetof(kira_bbox_audit_record_t, crc32c));
 
     log->records[log->head] = rec;
     log->head = (log->head + 1U) % KIRA_BBOX_AUDIT_LOG_CAP;
@@ -2191,9 +2200,9 @@ static int kira_bbox_audit_log_append(kira_bbox_audit_log_t *log,
  * Contract: kira_bbox_audit_log_replay_verify
  *   requires:   log != NULL.
  *   ensures:    replays all retained audit records in chronological order, verifying
- *               magic, version, subsystem_id, genesis anchor when unwrapped, monotonic seq
- *               matching log->next_seq, prev_chain linkage, recomputed FNV-1a chain_digest,
- *               and Castagnoli CRC32C.
+ *               magic, version, subsystem_id, reserved == 0, genesis anchor when unwrapped,
+ *               monotonic seq matching log->next_seq, prev_chain linkage, recomputed FNV-1a
+ *               chain_digest (including flags), and Castagnoli CRC32C.
  *   terminates: O(min(log->count, KIRA_BBOX_AUDIT_LOG_CAP)).
  *   effects:    none (pure).
  */
@@ -2226,10 +2235,11 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
         const kira_bbox_audit_record_t *rec = &log->records[idx];
         if (rec->magic != KIRA_BBOX_AUDIT_MAGIC ||
             rec->version != 1U ||
-            rec->subsystem_id != KIRA_BBOX_AUDIT_SUBSYS_ID) {
+            rec->subsystem_id != KIRA_BBOX_AUDIT_SUBSYS_ID ||
+            rec->reserved != 0ULL) {
             return KIRA_BBOX_ERR_ANOMALY;
         }
-        if (kira_bbox_crc32c(rec, 48U) != rec->crc32c) {
+        if (kira_bbox_crc32c(rec, offsetof(kira_bbox_audit_record_t, crc32c)) != rec->crc32c) {
             return KIRA_BBOX_ERR_ANOMALY;
         }
         if (i == 0U) {
@@ -2246,6 +2256,7 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
                               rec->subject_hash ^
                               ((uint64_t)rec->op_code << 16U) ^
                               (uint64_t)rec->status_code ^
+                              ((uint64_t)rec->flags << 32U) ^
                               rec->seq;
         if (recomputed != rec->chain_digest) {
             return KIRA_BBOX_ERR_ANOMALY;
@@ -2549,6 +2560,21 @@ int kira_binderbox_layer3_selftest(void) {
         (void)close(mfd);
         return -26;
     }
+    seal_arena.transport_flags |= 0x80U;
+    if (kira_bbox_parcel_arena_valid(&seal_arena) ||
+        kira_bbox_parcel_arena_read(&seal_arena, 16U, rd_buf, sizeof(rd_buf)) != KIRA_BBOX_ERR_ARG) {
+        kira_bbox_parcel_free(&seal_arena);
+        (void)close(mfd);
+        return -26;
+    }
+    seal_arena.transport_flags &= ~0x80U;
+    seal_arena.seal_flags |= 0x8000U;
+    if (kira_bbox_parcel_arena_valid(&seal_arena) ||
+        kira_bbox_parcel_arena_read(&seal_arena, 16U, rd_buf, sizeof(rd_buf)) != KIRA_BBOX_ERR_ARG) {
+        kira_bbox_parcel_free(&seal_arena);
+        (void)close(mfd);
+        return -26;
+    }
     kira_bbox_parcel_free(&seal_arena);
 
     const kira_bbox_sg_seg_t disjoint_segs[2] = {
@@ -2672,6 +2698,17 @@ int kira_binderbox_layer3_selftest(void) {
         }
         /* Tamper detection check: flip one bit in retained record subject_hash */
         audit.records[1].subject_hash ^= 0x1ULL;
+        if (kira_bbox_audit_log_replay_verify(&audit) != KIRA_BBOX_ERR_ANOMALY) {
+            return -35;
+        }
+        /* Tamper detection check: mutate flags or reserved field */
+        audit.records[1].subject_hash ^= 0x1ULL;
+        audit.records[0].flags ^= 0x4U;
+        if (kira_bbox_audit_log_replay_verify(&audit) != KIRA_BBOX_ERR_ANOMALY) {
+            return -35;
+        }
+        audit.records[0].flags ^= 0x4U;
+        audit.records[0].reserved = 1ULL;
         if (kira_bbox_audit_log_replay_verify(&audit) != KIRA_BBOX_ERR_ANOMALY) {
             return -35;
         }

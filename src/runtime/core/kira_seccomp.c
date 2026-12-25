@@ -1511,19 +1511,22 @@ int kira_seccomp_verify(const struct sock_filter *insns,
  * Contract:
  *   requires:   true
  *   ensures:    returns true iff (ret & SECCOMP_RET_ACTION_FULL) is a known Linux SECCOMP_RET_* action
+ *               and (ret & SECCOMP_RET_DATA) == 0 for non-parameterized actions (KILL*, TRAP, LOG, ALLOW)
  *   terminates: always (O(1))
  *   effects:    none (pure)
  */
 static bool seccomp_ret_action_is_valid(uint32_t ret) {
+    const uint32_t data = ret & SECCOMP_RET_DATA;
     switch (ret & SECCOMP_RET_ACTION_FULL) {
         case SECCOMP_RET_KILL_PROCESS:
         case SECCOMP_RET_KILL_THREAD:
         case SECCOMP_RET_TRAP:
+        case SECCOMP_RET_LOG:
+        case SECCOMP_RET_ALLOW:
+            return data == 0U;
         case SECCOMP_RET_ERRNO:
         case SECCOMP_RET_USER_NOTIF:
         case SECCOMP_RET_TRACE:
-        case SECCOMP_RET_LOG:
-        case SECCOMP_RET_ALLOW:
             return true;
         default:
             return false;
@@ -2901,7 +2904,8 @@ int kira_seccomp_audit_arena_init(kira_seccomp_audit_arena_t *audit,
 /*
  * Contract:
  *   requires:   audit initialized; data == NULL or readable struct seccomp_data
- *   ensures:    appends audit record into ring buffer and increments total_recorded
+ *   ensures:    appends audit record into ring buffer and increments total_recorded;
+ *               fails closed with KIRA_SECCOMP_ERR_ARGS if backing pointer/capacity is inconsistent
  *   terminates: always (O(1))
  *   effects:    writes audit->records[slot] and updates head/count/total_recorded
  */
@@ -2915,7 +2919,9 @@ int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
         return KIRA_SECCOMP_ERR_ARGS;
     }
     if (audit->buf.mapped_len > 0U &&
-        audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t))) {
+        (audit->buf.ptr == NULL ||
+         audit->records != (const kira_seccomp_audit_record_t *)audit->buf.ptr ||
+         audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t)))) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
     const size_t slot = audit->head % audit->cap;
@@ -2939,7 +2945,8 @@ int kira_seccomp_audit_arena_record(kira_seccomp_audit_arena_t *audit,
 /*
  * Contract:
  *   requires:   audit initialized; out_rec != NULL; index < audit->count
- *   ensures:    on KIRA_SECCOMP_OK, *out_rec holds the index-th oldest retained audit record
+ *   ensures:    on KIRA_SECCOMP_OK, *out_rec holds the index-th oldest retained audit record;
+ *               fails closed with KIRA_SECCOMP_ERR_ARGS if backing pointer/capacity is inconsistent
  *   terminates: always (O(1))
  *   effects:    writes *out_rec on success
  */
@@ -2953,7 +2960,9 @@ int kira_seccomp_audit_arena_get(const kira_seccomp_audit_arena_t *audit,
         return KIRA_SECCOMP_ERR_ARGS;
     }
     if (audit->buf.mapped_len > 0U &&
-        audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t))) {
+        (audit->buf.ptr == NULL ||
+         audit->records != (const kira_seccomp_audit_record_t *)audit->buf.ptr ||
+         audit->cap > (audit->buf.mapped_len / sizeof(kira_seccomp_audit_record_t)))) {
         return KIRA_SECCOMP_ERR_ARGS;
     }
     if (audit->count > audit->cap || index >= audit->count) {
@@ -3824,6 +3833,49 @@ int kira_seccomp_selftest(void) {
             }
         }
         kira_seccomp_arena_free(&bad_arena);
+    }
+
+    /* Verifier must reject non-zero SECCOMP_RET_DATA bits on non-parameterized actions */
+    {
+        static const struct sock_filter bad_ret_data[7] = {
+            { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0U, 0U, (uint32_t)offsetof(struct seccomp_data, arch) },
+            { (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K), 1U, 0U, (uint32_t)AUDIT_ARCH_X86_64 },
+            { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_KILL_PROCESS },
+            { (uint16_t)(BPF_LD | BPF_W | BPF_ABS), 0U, 0U, (uint32_t)offsetof(struct seccomp_data, nr) },
+            { (uint16_t)(BPF_JMP | BPF_JGE | BPF_K), 1U, 0U, (uint32_t)__X32_SYSCALL_BIT },
+            { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_ALLOW | 0x0001U },
+            { (uint16_t)(BPF_RET | BPF_K), 0U, 0U, SECCOMP_RET_KILL_PROCESS }
+        };
+        size_t err_pc = 0U;
+        if (kira_seccomp_verify_filter(bad_ret_data, 7U, (uint32_t)AUDIT_ARCH_X86_64, &err_pc) !=
+                KIRA_SECCOMP_ERR_VERIFY ||
+            err_pc != 5U) {
+            return KIRA_SECCOMP_ERR_VERIFY;
+        }
+    }
+
+    /* Verify tampered audit arena records pointer fails closed on record and get */
+    {
+        kira_seccomp_audit_arena_t bad_audit;
+        kira_seccomp_audit_record_t tmp_rec;
+        if (kira_seccomp_audit_arena_init(&bad_audit, 0U) != KIRA_SECCOMP_OK) {
+            return KIRA_SECCOMP_ERR_NOMEM;
+        }
+        if (bad_audit.buf.mapped_len > 0U) {
+            kira_seccomp_audit_record_t *orig_records = bad_audit.records;
+            bad_audit.records = orig_records + 1;
+            if (kira_seccomp_audit_arena_record(&bad_audit, &sd, SECCOMP_RET_KILL_PROCESS,
+                                                0, KIRA_SECCOMP_PROFILE_STRICT, 0U) !=
+                    KIRA_SECCOMP_ERR_ARGS ||
+                kira_seccomp_audit_arena_get(&bad_audit, 0U, &tmp_rec) !=
+                    KIRA_SECCOMP_ERR_ARGS) {
+                bad_audit.records = orig_records;
+                kira_seccomp_audit_arena_free(&bad_audit);
+                return KIRA_SECCOMP_ERR_VERIFY;
+            }
+            bad_audit.records = orig_records;
+        }
+        kira_seccomp_audit_arena_free(&bad_audit);
     }
 
     return KIRA_SECCOMP_OK;

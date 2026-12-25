@@ -822,12 +822,43 @@ int kira_ll_validate_ruleset(const kira_ll_ruleset_t *rs) {
  * -------------------------------------------------------------------------- */
 
 /*
+ * Contract: kira_ll_path_is_canonical_rule
+ *   requires:   path != NULL if len > 0.
+ *   ensures:    returns true iff path[0..len) is NUL-terminated at path[len],
+ *               starts with '/', contains no embedded NUL bytes, and contains
+ *               no '..' parent-traversal path segment.
+ *   terminates: always (linear scan of len bytes).
+ *   effects:    none (pure).
+ */
+static bool kira_ll_path_is_canonical_rule(const char *path, size_t len) {
+    if (path == NULL || len == 0U || len >= KIRA_LL_MAX_PATH_LEN) {
+        return false;
+    }
+    if (path[0] != '/' || path[len] != '\0') {
+        return false;
+    }
+    if (memchr(path, '\0', len) != NULL) {
+        return false;
+    }
+    for (size_t i = 0U; i < len; ++i) {
+        if (path[i] == '/' &&
+            (i + 2U) < len &&
+            path[i + 1U] == '.' &&
+            path[i + 2U] == '.' &&
+            ((i + 3U) == len || path[i + 3U] == '/')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * Contract: kira_ll_check_path
  *   requires:   rs and target_path may be NULL (fail-closed).
- *   ensures:    returns KIRA_LL_DENY_INVALID for malformed rulesets/paths;
- *               returns KIRA_LL_DENY_TRAVERSAL for '..' traversal;
- *               returns KIRA_LL_ALLOW iff every handled requested right is
- *               covered by the union of matching ancestor rules.
+ *   ensures:    returns KIRA_LL_DENY_INVALID for malformed rulesets/paths or
+ *               corrupted path rules; returns KIRA_LL_DENY_TRAVERSAL for '..'
+ *               traversal; returns KIRA_LL_ALLOW iff every handled requested
+ *               right is covered by the union of matching ancestor rules.
  *   terminates: path normalization + at most KIRA_LL_MAX_PATH_RULES iterations.
  *   effects:    none (pure read-only).
  */
@@ -863,8 +894,7 @@ kira_ll_decision_t kira_ll_check_path(const kira_ll_ruleset_t *rs,
     uint64_t allowed = 0ULL;
     for (size_t i = 0; i < rs->path_rule_count; ++i) {
         const kira_ll_path_rule_t *rule = &rs->path_rules[i];
-        if (rule->path_len == 0U || rule->path_len >= KIRA_LL_MAX_PATH_LEN ||
-            rule->path[rule->path_len] != '\0') {
+        if (!kira_ll_path_is_canonical_rule(rule->path, rule->path_len)) {
             return KIRA_LL_DENY_INVALID;
         }
         if (kira_ll_is_ancestor(rule->path, rule->path_len, norm, norm_len)) {
@@ -2638,6 +2668,19 @@ int kira_ll_hugepage_init_selftest(void) {
         return -12;
     }
     *bad_rs = *rs;
+    memcpy(bad_rs->path_rules[0].path, "/usr/../etc", 12U);
+    bad_rs->path_rules[0].path_len = 11U;
+    if (kira_ll_check_path(bad_rs, "/etc/passwd", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -12;
+    }
+    *bad_rs = *rs;
+    bad_rs->path_rules[0].path[2] = '\0';
+    if (kira_ll_check_path(bad_rs, "/usr/bin/env", KIRA_LL_FS_READ_FILE) != KIRA_LL_DENY_INVALID) {
+        kira_huge_free(&arena);
+        return -12;
+    }
+    *bad_rs = *rs;
     bad_rs->net_rule_count = KIRA_LL_MAX_NET_RULES + 1U;
     if (kira_ll_check_net(bad_rs, 443U, KIRA_LL_NET_CONNECT_TCP) != KIRA_LL_DENY_INVALID) {
         kira_huge_free(&arena);
@@ -3406,7 +3449,10 @@ int kira_ll_eval_syscall_anomaly(const kira_ll_syscall_event_t *ev,
         acc += 20;
     }
 
-    if (ev->op == KIRA_LL_OP_IOCTL_DEV || (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL) {
+    bool is_fs_op = (ev->op == KIRA_LL_OP_PATH_ACCESS ||
+                     ev->op == KIRA_LL_OP_RULESET_LOAD);
+    if (ev->op == KIRA_LL_OP_IOCTL_DEV ||
+        (is_fs_op && (ev->req_rights & KIRA_LL_FS_IOCTL_DEV) != 0ULL)) {
         flags |= KIRA_LL_ANOM_FLAG_IOCTL_PROBE;
         acc += 25;
     }
@@ -3714,6 +3760,21 @@ int kira_ll_enforcement_selftest(void) {
     kira_ll_anomaly_verdict_t v_bad_load;
     if (kira_ll_eval_syscall_anomaly(&ev_bad_load, 0U, &v_bad_load) != KIRA_LL_ERR_ANOMALY ||
         !v_bad_load.block || (v_bad_load.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U) {
+        kira_ll_audit_table_free(&tbl);
+        return -6;
+    }
+    kira_ll_syscall_event_t ev_net_ioctl;
+    memset(&ev_net_ioctl, 0, sizeof(ev_net_ioctl));
+    ev_net_ioctl.op = KIRA_LL_OP_NET_BIND;
+    ev_net_ioctl.decision = KIRA_LL_ALLOW;
+    ev_net_ioctl.port = 8080U;
+    ev_net_ioctl.req_rights = KIRA_LL_FS_IOCTL_DEV;
+    ev_net_ioctl.abi_version = (int32_t)KIRA_LL_ABI_V9;
+    kira_ll_anomaly_verdict_t v_net_ioctl;
+    if (kira_ll_eval_syscall_anomaly(&ev_net_ioctl, 0U, &v_net_ioctl) != KIRA_LL_ERR_ANOMALY ||
+        !v_net_ioctl.block ||
+        (v_net_ioctl.flags & KIRA_LL_ANOM_FLAG_INVALID_EVENT) == 0U ||
+        (v_net_ioctl.flags & KIRA_LL_ANOM_FLAG_IOCTL_PROBE) != 0U) {
         kira_ll_audit_table_free(&tbl);
         return -6;
     }

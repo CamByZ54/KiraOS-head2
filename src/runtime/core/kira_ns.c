@@ -243,7 +243,8 @@ const char *kira_ns_type_name(kira_ns_type_t type) {
 /*
  * Contract: kira_ns_parse_target_inode
  *   requires:   target != NULL && out_inode != NULL.
- *   ensures:    parses "<prefix>:[<inode>]" into *out_inode; returns 0 on valid format, -1 otherwise.
+ *   ensures:    parses "<prefix>:[<inode>]" with ASCII [a-z0-9_] prefix into *out_inode;
+ *               returns 0 on valid format, -1 otherwise (leaving *out_inode == 0).
  *   terminates: always (bounded by target string length).
  *   effects:    writes *out_inode on success.
  */
@@ -266,6 +267,12 @@ int kira_ns_parse_target_inode(const char *target,
         p += plen;
     } else {
         while (*p != '\0' && *p != ':') {
+            unsigned char c = (unsigned char)*p;
+            if (!((c >= (unsigned char)'a' && c <= (unsigned char)'z') ||
+                  (c >= (unsigned char)'0' && c <= (unsigned char)'9') ||
+                  c == (unsigned char)'_')) {
+                return -1;
+            }
             p++;
         }
         if (p == target) {
@@ -3437,7 +3444,8 @@ int kira_ns_probe_lsm_status(const char *lsm_path,
  *   requires:   deny_threshold in [1, 100]; lsm != NULL && profile != NULL for ALLOW/WARN;
  *               lsm->seccomp_mode in [0, 2] and profile->isolated_ns_mask subset of KIRA_NS_POLICY_HARDENED.
  *   ensures:    computes 0-float INT8 anomaly score in [0, 100] combining LSM, seccomp,
- *               namespace isolation, and optional mount-table propagation; fails closed
+ *               namespace isolation, and optional mount-table propagation; when lsm->parsed_status
+ *               is true, live seccomp_mode and no_new_privs override profile claims; fails closed
  *               with KIRA_NS_GUARD_DENY on NULL/invalid inputs, out-of-range seccomp mode,
  *               or unknown namespace flag bits.
  *   terminates: always (O(1) integer arithmetic).
@@ -3482,11 +3490,17 @@ kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
         anomalies |= KIRA_NS_ANOMALY_NO_SANDBOX_LSM;
     }
 
-    if (lsm->seccomp_mode == 0U && !profile->seccomp_active) {
+    bool seccomp_ok = lsm->parsed_status
+                          ? (lsm->seccomp_mode > 0U)
+                          : (lsm->seccomp_mode > 0U || profile->seccomp_active);
+    if (!seccomp_ok) {
         score += 12;
         anomalies |= KIRA_NS_ANOMALY_SECCOMP_OFF;
     }
-    if (!lsm->no_new_privs && !profile->no_new_privs) {
+    bool nnp_ok = lsm->parsed_status
+                      ? lsm->no_new_privs
+                      : (lsm->no_new_privs || profile->no_new_privs);
+    if (!nnp_ok) {
         score += 10;
         anomalies |= KIRA_NS_ANOMALY_NO_NEW_PRIVS;
     }
@@ -3997,7 +4011,21 @@ int kira_ns_hardening_selftest(void) {
     uint64_t test_ino = 0ULL;
     kira_ns_userns_status_t ust;
     kira_ns_jail_t bad_jail;
+    kira_ns_lsm_status_t lsm_stale_prof = lsm_strong;
+    lsm_stale_prof.seccomp_mode = 0U;
+    lsm_stale_prof.no_new_privs = false;
     if (kira_ns_parse_target_inode(":[123]", NULL, &test_ino) != -1 ||
+        kira_ns_parse_target_inode("mnt\n:[123]", NULL, &test_ino) != -1 ||
+        kira_ns_parse_target_inode("mnt :[123]", NULL, &test_ino) != -1 ||
+        kira_ns_parse_target_inode("MNT:[123]", NULL, &test_ino) != -1 ||
+        kira_ns_parse_target_inode("../x:[123]", NULL, &test_ino) != -1 ||
+        kira_ns_parse_target_inode("user:[4026531837]", NULL, &test_ino) != 0 ||
+        test_ino != 4026531837ULL ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_stale_prof, &hardened, &priv_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_WARN ||
+        anom_score != 22 ||
+        (anom_mask & KIRA_NS_ANOMALY_SECCOMP_OFF) == 0U ||
+        (anom_mask & KIRA_NS_ANOMALY_NO_NEW_PRIVS) == 0U ||
         kira_ns_check_userns_from("/proc/../sys", &ust) != -1 ||
         kira_ns_jail_create("/tmp/../etc", "app1", 0U, &bad_jail) != -1 ||
         kira_ns_clone_into_cgroup(-1, (uint64_t)CLONE_INTO_CGROUP, NULL) != (pid_t)(-EINVAL) ||

@@ -112,11 +112,14 @@ static int copy_ident(const char *src, size_t len, char *dst, size_t dst_size) {
     return KIRA_SELINUX_OK;
 }
 
+static size_t bounded_strnlen(const char *s, size_t max_len);
+
 /*
  * Contract: copy_te_ident
- *   requires:   src != NULL, dst != NULL, dst_size > 0.
- *   ensures:    accepts "*" wildcard or valid SELinux identifier and copies to dst.
- *   terminates: O(KIRA_SELINUX_MAX_IDENT).
+ *   requires:   src != NULL, dst != NULL, dst_size >= 2.
+ *   ensures:    accepts "*" wildcard or valid SELinux identifier and copies to dst;
+ *               fails closed with KIRA_SELINUX_ERR_OVERFLOW if len >= dst_size.
+ *   terminates: O(dst_size).
  *   effects:    writes dst on KIRA_SELINUX_OK.
  */
 static int copy_te_ident(const char *src, char *dst, size_t dst_size) {
@@ -128,7 +131,7 @@ static int copy_te_ident(const char *src, char *dst, size_t dst_size) {
         dst[1] = '\0';
         return KIRA_SELINUX_OK;
     }
-    size_t len = strlen(src);
+    size_t len = bounded_strnlen(src, dst_size);
     return copy_ident(src, len, dst, dst_size);
 }
 
@@ -1195,8 +1198,9 @@ static bool validate_fc_pattern(const char *pattern, size_t plen) {
 /*
  * Contract: compile_fc_rule
  *   requires:   pattern != NULL, ctx_str != NULL, out_rule != NULL.
- *   ensures:    validates pattern & context and populates *out_rule with given order.
- *   terminates: O(strlen(pattern) + strlen(ctx_str)).
+ *   ensures:    validates pattern & context and populates *out_rule with given order;
+ *               fails closed with KIRA_SELINUX_ERR_OVERFLOW if pattern len >= KIRA_SELINUX_MAX_PATTERN.
+ *   terminates: O(KIRA_SELINUX_MAX_PATTERN + strlen(ctx_str)).
  *   effects:    writes *out_rule on KIRA_SELINUX_OK.
  */
 static int compile_fc_rule(const char *pattern,
@@ -1208,7 +1212,7 @@ static int compile_fc_rule(const char *pattern,
         ftype < KIRA_SELINUX_FTYPE_ANY || ftype > KIRA_SELINUX_FTYPE_FIFO) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    size_t plen = strlen(pattern);
+    size_t plen = bounded_strnlen(pattern, KIRA_SELINUX_MAX_PATTERN);
     if (plen == 0 || plen >= KIRA_SELINUX_MAX_PATTERN) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
@@ -2338,7 +2342,8 @@ int kira_selinux_te_arena_add_permissive(kira_selinux_te_arena_t *arena,
 
     kira_selinux_te_rule_t tmp;
     memset(&tmp, 0, sizeof(tmp));
-    int rc = copy_ident(domain, strlen(domain), tmp.source_type, sizeof(tmp.source_type));
+    int rc = copy_ident(domain, bounded_strnlen(domain, sizeof(tmp.source_type)),
+                        tmp.source_type, sizeof(tmp.source_type));
     if (rc != KIRA_SELINUX_OK) {
         return rc;
     }
@@ -2708,7 +2713,8 @@ int kira_selinux_te_arena_add_transition(kira_selinux_te_arena_t *arena,
     if (rc != KIRA_SELINUX_OK) {
         return rc;
     }
-    rc = copy_ident(default_type, strlen(default_type), tmp.default_type, sizeof(tmp.default_type));
+    rc = copy_ident(default_type, bounded_strnlen(default_type, sizeof(tmp.default_type)),
+                    tmp.default_type, sizeof(tmp.default_type));
     if (rc != KIRA_SELINUX_OK) {
         return rc;
     }
@@ -3688,6 +3694,50 @@ int kira_selinux_selftest(void) {
         kira_selinux_te_arena_destroy(&te_arena);
         return -45;
     }
+
+    /* Bounded length, wildcard rejection & TE rule-kind checks */
+    char long_id[KIRA_SELINUX_MAX_IDENT + 4U];
+    memset(long_id, 'a', sizeof(long_id) - 1U);
+    long_id[sizeof(long_id) - 1U] = '\0';
+    char long_pat[KIRA_SELINUX_MAX_PATTERN + 4U];
+    memset(long_pat, 'a', sizeof(long_pat) - 1U);
+    long_pat[0] = '/';
+    long_pat[sizeof(long_pat) - 1U] = '\0';
+    if (kira_selinux_te_arena_add_rule(&te_arena, KIRA_SELINUX_TE_ALLOW,
+                                       long_id, "system_file", "file",
+                                       KIRA_SELINUX_PERM_READ) != KIRA_SELINUX_ERR_OVERFLOW ||
+        kira_selinux_te_arena_add_permissive(&te_arena, long_id) != KIRA_SELINUX_ERR_OVERFLOW ||
+        kira_selinux_te_arena_add_permissive(&te_arena, "*") != KIRA_SELINUX_ERR_SYNTAX ||
+        kira_selinux_te_arena_add_transition(&te_arena, "system_server", "system_file",
+                                             "process", long_id) != KIRA_SELINUX_ERR_OVERFLOW ||
+        kira_selinux_te_arena_add_transition(&te_arena, "system_server", "system_file",
+                                             "process", "*") != KIRA_SELINUX_ERR_SYNTAX ||
+        kira_selinux_te_arena_add_rule(&te_arena, KIRA_SELINUX_TE_PERMISSIVE,
+                                       "system_server", "system_file", "file",
+                                       KIRA_SELINUX_PERM_READ) != KIRA_SELINUX_ERR_INVAL ||
+        kira_selinux_te_arena_add_rule(&te_arena, KIRA_SELINUX_TE_TYPE_TRANSITION,
+                                       "system_server", "system_file", "process",
+                                       KIRA_SELINUX_PERM_TRANSITION) != KIRA_SELINUX_ERR_INVAL) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -46;
+    }
+    if (kira_selinux_fc_arena_init(&fc_arena, 16U) != KIRA_SELINUX_OK) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -47;
+    }
+    if (kira_selinux_fc_arena_add_rule(&fc_arena, long_pat, KIRA_SELINUX_FTYPE_REG,
+                                       "u:object_r:system_file:s0") != KIRA_SELINUX_ERR_OVERFLOW) {
+        kira_selinux_fc_arena_destroy(&fc_arena);
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -48;
+    }
+    kira_selinux_fc_arena_destroy(&fc_arena);
 
     kira_selinux_avc_arena_destroy(&avc);
     kira_selinux_sidtab_destroy(&sidtab);

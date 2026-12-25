@@ -356,6 +356,31 @@ static int kira_l3_mcb_clone_cow(const kira_l3_mcb_run_t *src,
 }
 
 /*
+ * Truss contract (USN journal arena pointer validation):
+ *   requires:   j may be NULL or a kira_l3_fs_journal_t.
+ *   ensures:    returns typed USN event ring pointer iff j is initialized, next_lsn >= 1,
+ *               usn_arena.ptr is properly aligned, and usn_cap fits within a non-wrapping
+ *               mapped_len when mmap-backed; otherwise returns NULL.
+ *   terminates: always (O(1)).
+ *   effects:    none (pure).
+ */
+static kira_l3_usn_event_t *journal_usn_ptr(const kira_l3_fs_journal_t *j) {
+    if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
+        j->usn_arena.ptr == NULL || j->usn_cap == 0U || j->next_lsn == 0ULL) {
+        return NULL;
+    }
+    if (!kira_huge_truss_is_aligned(j->usn_arena.ptr, _Alignof(kira_l3_usn_event_t))) {
+        return NULL;
+    }
+    if (j->usn_arena.mapped_len > 0U &&
+        (!kira_huge_truss_range_valid(j->usn_arena.ptr, j->usn_arena.mapped_len) ||
+         j->usn_cap > j->usn_arena.mapped_len / sizeof(kira_l3_usn_event_t))) {
+        return NULL;
+    }
+    return (kira_l3_usn_event_t *)j->usn_arena.ptr;
+}
+
+/*
  * Truss contract (USN journal append):
  *   requires:   j != NULL && j->magic == KIRA_L3_BTREE_MAGIC && j->usn_arena.ptr != NULL.
  *   ensures:    appends 64 B CRC32C-chained USN proof event into 2 MiB usn_arena ring.
@@ -367,18 +392,13 @@ int kira_l3_usn_append(kira_l3_fs_journal_t *j,
                        uint32_t reason_flags,
                        uint32_t uid,
                        uint64_t timestamp_ns) {
-    if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
-        j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
-        return -EINVAL;
-    }
-    if (j->usn_arena.mapped_len > 0U &&
-        j->usn_cap > j->usn_arena.mapped_len / sizeof(kira_l3_usn_event_t)) {
+    kira_l3_usn_event_t *events = journal_usn_ptr(j);
+    if (events == NULL) {
         return -EINVAL;
     }
     if (j->usn_head == SIZE_MAX || j->next_lsn == UINT64_MAX) {
         return -EOVERFLOW;
     }
-    kira_l3_usn_event_t *events = (kira_l3_usn_event_t *)j->usn_arena.ptr;
     uint32_t prev_crc = 0U;
     if (j->usn_head > 0U) {
         prev_crc = events[(j->usn_head - 1U) % j->usn_cap].crc32c;
@@ -417,12 +437,8 @@ int kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
     if (out_verified_lsn != NULL) {
         *out_verified_lsn = 0ULL;
     }
-    if (j == NULL || j->magic != KIRA_L3_BTREE_MAGIC ||
-        j->usn_arena.ptr == NULL || j->usn_cap == 0U) {
-        return -EINVAL;
-    }
-    if (j->usn_arena.mapped_len > 0U &&
-        j->usn_cap > j->usn_arena.mapped_len / sizeof(kira_l3_usn_event_t)) {
+    const kira_l3_usn_event_t *events = journal_usn_ptr(j);
+    if (events == NULL) {
         return -EINVAL;
     }
     if (j->usn_head == 0U) {
@@ -432,7 +448,6 @@ int kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
         return 0;
     }
 
-    const kira_l3_usn_event_t *events = (const kira_l3_usn_event_t *)j->usn_arena.ptr;
     size_t count = (j->usn_head <= j->usn_cap) ? j->usn_head : j->usn_cap;
     size_t start = j->usn_head - count;
     uint64_t expected_lsn = 0ULL;
@@ -1838,6 +1853,9 @@ static kira_picker_lease_t *broker_leases_ptr(const kira_portal_broker_t *broker
         broker->arena.ptr == NULL || broker->capacity == 0U) {
         return NULL;
     }
+    if (!kira_huge_truss_is_aligned(broker->arena.ptr, _Alignof(kira_picker_lease_t))) {
+        return NULL;
+    }
     if (broker->arena.mapped_len > 0U &&
         (!kira_huge_truss_range_valid(broker->arena.ptr, broker->arena.mapped_len) ||
          broker->capacity > broker->arena.mapped_len / sizeof(kira_picker_lease_t))) {
@@ -2632,6 +2650,39 @@ int kira_portal_run_selftest(void) {
             rc = -EPROTO;
             goto cleanup;
         }
+        /* Verify misaligned ptr, zero next_lsn, and oversized usn_cap fail closed. */
+        void *orig_ptr = l3j.usn_arena.ptr;
+        size_t orig_cap = l3j.usn_cap;
+        uint64_t orig_lsn = l3j.next_lsn;
+        l3j.usn_arena.ptr = (uint8_t *)orig_ptr + 1U;
+        if (kira_l3_usn_append(&l3j, 0x1004ULL, 1U, self_uid, picker_now_mono_ns()) != -EINVAL ||
+            kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != -EINVAL) {
+            l3j.usn_arena.ptr = orig_ptr;
+            kira_l3_fs_journal_destroy(&l3j);
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        l3j.usn_arena.ptr = orig_ptr;
+        l3j.next_lsn = 0ULL;
+        if (kira_l3_usn_append(&l3j, 0x1004ULL, 1U, self_uid, picker_now_mono_ns()) != -EINVAL ||
+            kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != -EINVAL) {
+            l3j.next_lsn = orig_lsn;
+            kira_l3_fs_journal_destroy(&l3j);
+            rc = -EPROTO;
+            goto cleanup;
+        }
+        l3j.next_lsn = orig_lsn;
+        if (l3j.usn_arena.mapped_len > 0U) {
+            l3j.usn_cap = (l3j.usn_arena.mapped_len / sizeof(kira_l3_usn_event_t)) + 1U;
+            if (kira_l3_usn_append(&l3j, 0x1004ULL, 1U, self_uid, picker_now_mono_ns()) != -EINVAL ||
+                kira_l3_fs_journal_replay_verify(&l3j, &verified_lsn) != -EINVAL) {
+                l3j.usn_cap = orig_cap;
+                kira_l3_fs_journal_destroy(&l3j);
+                rc = -EPROTO;
+                goto cleanup;
+            }
+            l3j.usn_cap = orig_cap;
+        }
         kira_l3_fs_journal_destroy(&l3j);
         if (kira_l3_score_fs_anomaly_i8(4U, 0U, 0U, 0U) < KIRA_L3_FS_ANOMALY_BLOCK) {
             rc = -EPROTO;
@@ -2640,6 +2691,18 @@ int kira_portal_run_selftest(void) {
     }
 
     /* 8. Negative/regression checks: control bytes, backslash, bad fds, no-overwrite, overflow. */
+    {
+        int sub_wr_fd = kira_portal_open_beneath(dirfd, "subdir", 1);
+        if (sub_wr_fd >= 0) {
+            close(sub_wr_fd);
+            rc = -EPERM;
+            goto cleanup;
+        }
+        if (sub_wr_fd != -EISDIR) {
+            rc = -EPROTO;
+            goto cleanup;
+        }
+    }
     if (kira_portal_validate_dos_nt_rel_path("seed\x01.txt") != -EINVAL ||
         kira_portal_validate_dos_nt_rel_path("seed\x7f.txt") != -EINVAL ||
         kira_portal_validate_dos_nt_rel_path("subdir\\seed.txt") != -EINVAL ||

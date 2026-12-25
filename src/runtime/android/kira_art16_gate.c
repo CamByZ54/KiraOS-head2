@@ -1198,7 +1198,8 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
  *   requires:   dex != NULL, len > 0.
  *   ensures:    validates "dex\n" magic, 3-digit ASCII version in [035, 041],
  *               header_size == 0x70, little-endian tag 0x12345678, and
- *               overflow-safe file_size/link/map bounds within len.
+ *               overflow-safe file_size/link/map bounds within len
+ *               (including link_off >= KIRA_DEX_HEADER_SIZE when link_size != 0).
  *   terminates: O(1).
  *   effects:    none (pure).
  */
@@ -1232,7 +1233,8 @@ static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t le
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
     if (link_size != 0U &&
-        (link_off > file_size || link_size > file_size - link_off)) {
+        (link_off < KIRA_DEX_HEADER_SIZE || link_off > file_size ||
+         link_size > file_size - link_off)) {
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
     if (map_off != 0U &&
@@ -1791,8 +1793,8 @@ kira_art16_status_t kira_art16_verify_stack_heap_bounds(uint64_t stack_base,
  * Contract: kira_art16_score_anomaly_i8
  *   requires:   none (NULL rep fails closed with 127).
  *   ensures:    returns 0-float INT8 anomaly score in [0, 127] evaluating 16 KiB
- *               p_align congruence, cross-segment overlap, RELRO, W^X, bounds,
- *               and verification status.
+ *               p_align congruence, power-of-two >= 16 KiB min_load_align,
+ *               cross-segment overlap, RELRO, W^X, bounds, and status.
  *   terminates: O(1).
  *   effects:    none (pure, 0 B .bss, 0 float).
  */
@@ -1816,7 +1818,8 @@ int8_t kira_art16_score_anomaly_i8(const kira_art16_report_t *rep) {
     if (!rep->stack_heap_bounds_ok) {
         score += 32;
     }
-    if (rep->min_load_align < (uint64_t)KIRA_ART16_PAGE_SIZE) {
+    if (rep->min_load_align < (uint64_t)KIRA_ART16_PAGE_SIZE ||
+        !art16_is_pow2_u64(rep->min_load_align)) {
         score += 32;
     }
     if (rep->status != KIRA_ART16_OK) {
@@ -2394,6 +2397,33 @@ int kira_art16_layer3_selftest(void) {
     if (kira_art16_lsm_syscall_guard(&lsm_ev, &clean_rep, KIRA_ART16_LSM_DEFAULT_THRESH, &lsm_verdict) != KIRA_ART16_ERR_ANOMALY ||
         lsm_verdict.allow || lsm_verdict.anomaly_score < KIRA_ART16_LSM_DEFAULT_THRESH) {
         return -40;
+    }
+
+    /* 17. DEX link_off header-overlap rejection and non-pow2 min_load_align penalty */
+    {
+        uint8_t dex_link[KIRA_DEX_HEADER_SIZE];
+        memset(dex_link, 0, sizeof(dex_link));
+        dex_link[0] = (uint8_t)'d';
+        dex_link[1] = (uint8_t)'e';
+        dex_link[2] = (uint8_t)'x';
+        dex_link[3] = (uint8_t)'\n';
+        dex_link[4] = (uint8_t)'0';
+        dex_link[5] = (uint8_t)'3';
+        dex_link[6] = (uint8_t)'9';
+        dex_link[7] = 0U;
+        art16_wr32le(dex_link + 32U, KIRA_DEX_HEADER_SIZE);
+        art16_wr32le(dex_link + 36U, KIRA_DEX_HEADER_SIZE);
+        art16_wr32le(dex_link + 40U, KIRA_DEX_ENDIAN_TAG);
+        art16_wr32le(dex_link + 44U, 16U); /* link_size != 0 */
+        art16_wr32le(dex_link + 48U, 0U);  /* link_off overlaps header */
+        if (art16_verify_dex_header(dex_link, sizeof(dex_link)) != KIRA_ART16_ERR_ODEX_CORRUPT) {
+            return -42;
+        }
+        kira_art16_report_t non_pow2_rep = clean_rep;
+        non_pow2_rep.min_load_align = 24576ULL; /* 24 KiB: >= 16 KiB but not power of two */
+        if (kira_art16_score_anomaly_i8(&non_pow2_rep) < 32) {
+            return -43;
+        }
     }
 
     return 0;

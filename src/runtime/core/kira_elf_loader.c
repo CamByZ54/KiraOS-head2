@@ -397,9 +397,10 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
  *               ET_EXEC/ET_DYN, e_ehsize == 64, e_phoff + e_phnum * 56 bounds,
  *               p_offset + p_filesz and p_vaddr + p_memsz overflow for every
  *               program header, p_offset + p_filesz <= elf_sz when p_filesz > 0,
- *               PT_LOAD W^X and alignment invariants, non-executable PT_GNU_STACK,
- *               PT_PHDR invariants, at most one valid PT_INTERP, and e_entry
- *               containment within a PT_LOAD segment when e_entry != 0.
+ *               PT_LOAD W^X and alignment invariants, at most one non-executable
+ *               PT_GNU_STACK, at most one valid PT_PHDR not overlapping Ehdr,
+ *               at most one valid PT_INTERP, and e_entry containment within a
+ *               PT_LOAD segment when e_entry != 0.
  *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
  *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
@@ -423,6 +424,8 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
 
     uint64_t table_bytes = (uint64_t)ehdr.e_phnum * (uint64_t)ehdr.e_phentsize;
     bool seen_interp = false;
+    bool seen_gnu_stack = false;
+    bool seen_phdr = false;
     bool has_load = false;
     bool entry_covered = (ehdr.e_entry == 0ULL);
 
@@ -474,6 +477,10 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
                 entry_covered = true;
             }
         } else if (ph.p_type == KIRA_ELR_PT_GNU_STACK) {
+            if (seen_gnu_stack) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_gnu_stack = true;
             if ((ph.p_flags & KIRA_ELR_PF_X) != 0U) {
                 return KIRA_ELR_ERR_EXEC_STACK;
             }
@@ -492,7 +499,12 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
                 return rc;
             }
         } else if (ph.p_type == KIRA_ELR_PT_PHDR) {
-            if (ph.p_filesz > ph.p_memsz || ph.p_filesz < table_bytes) {
+            if (seen_phdr) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_phdr = true;
+            if (ph.p_offset < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE ||
+                ph.p_filesz > ph.p_memsz || ph.p_filesz < table_bytes) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
             if (ph.p_align != 0ULL) {
@@ -959,10 +971,14 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
     if (phdrs == NULL || phnum == 0U || phnum > KIRA_ELR_MAX_PHNUM) {
         return (int8_t)127;
     }
+    if ((uintptr_t)phdrs > UINTPTR_MAX - (uintptr_t)(phnum * sizeof(kira_elr_phdr_t))) {
+        return (int8_t)127;
+    }
 
     int32_t score = 0;
     bool has_load = false;
     bool has_gnu_stack = false;
+    bool seen_interp = false;
 
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *ph = &phdrs[i];
@@ -984,10 +1000,20 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
                 score += 32;
             }
         } else if (ph->p_type == KIRA_ELR_PT_GNU_STACK) {
+            if (has_gnu_stack) {
+                score += 48;
+            }
             has_gnu_stack = true;
             if ((ph->p_flags & KIRA_ELR_PF_X) != 0U) {
                 score += 48;
             }
+        } else if (ph->p_type == KIRA_ELR_PT_INTERP) {
+            if (seen_interp || ph->p_filesz < 2ULL ||
+                ph->p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
+                ph->p_filesz > ph->p_memsz) {
+                return (int8_t)127;
+            }
+            seen_interp = true;
         }
     }
 
@@ -2202,6 +2228,48 @@ int kira_elf_wx_selftest(void) {
     forged_arena.end_vaddr = forged_arena.base_vaddr + (uint64_t)forged_arena.arena_size;
     if (kira_elr_protect_arena(&forged_arena, &plan) != KIRA_ELR_ERR_ALIGN) {
         return -39;
+    }
+
+    /* Duplicate PT_GNU_STACK, duplicate PT_PHDR, and duplicate PT_INTERP checks */
+    const kira_elr_phdr_t dup_stack_phdrs[3] = {
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x0ULL, 0x0ULL, 0x0ULL,
+          0x300ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_GNU_STACK, KIRA_ELR_PF_R | KIRA_ELR_PF_W, 0ULL, 0ULL, 0ULL,
+          0ULL, 0ULL, 16ULL },
+        { KIRA_ELR_PT_GNU_STACK, KIRA_ELR_PF_R | KIRA_ELR_PF_W, 0ULL, 0ULL, 0ULL,
+          0ULL, 0ULL, 16ULL }
+    };
+    const kira_elr_phdr_t dup_interp_phdrs[3] = {
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x0ULL, 0x0ULL, 0x0ULL,
+          0x300ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_INTERP, KIRA_ELR_PF_R, 0x200ULL, 0x200ULL, 0x200ULL,
+          sizeof(interp_ok), sizeof(interp_ok), 1ULL },
+        { KIRA_ELR_PT_INTERP, KIRA_ELR_PF_R, 0x200ULL, 0x200ULL, 0x200ULL,
+          sizeof(interp_ok), sizeof(interp_ok), 1ULL }
+    };
+    if (elr_phdr_anomaly_guard_i8(dup_stack_phdrs, 3U) < 48 ||
+        elr_phdr_anomaly_guard_i8(dup_interp_phdrs, 3U) != (int8_t)127) {
+        return -40;
+    }
+    selftest_write_elf64_image(elf_img, dup_stack_phdrs, 3U);
+    if (kira_elr_map_elf_arena(elf_img, sizeof(elf_img), NULL, 0U,
+                               0x10000000ULL, false, &arena, NULL) != KIRA_ELR_ERR_MALFORMED) {
+        kira_elr_unmap_arena(&arena);
+        return -41;
+    }
+    const kira_elr_phdr_t dup_phdr_imgs[3] = {
+        { KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R | KIRA_ELR_PF_X, 0x0ULL, 0x0ULL, 0x0ULL,
+          0x300ULL, 0x1000ULL, 0x1000ULL },
+        { KIRA_ELR_PT_PHDR, KIRA_ELR_PF_R, 0x40ULL, 0x40ULL, 0x40ULL,
+          3U * KIRA_ELR_ELF64_PHDR_SIZE, 3U * KIRA_ELR_ELF64_PHDR_SIZE, 8ULL },
+        { KIRA_ELR_PT_PHDR, KIRA_ELR_PF_R, 0x40ULL, 0x40ULL, 0x40ULL,
+          3U * KIRA_ELR_ELF64_PHDR_SIZE, 3U * KIRA_ELR_ELF64_PHDR_SIZE, 8ULL }
+    };
+    selftest_write_elf64_image(elf_img, dup_phdr_imgs, 3U);
+    if (kira_elr_map_elf_arena(elf_img, sizeof(elf_img), NULL, 0U,
+                               0x10000000ULL, false, &arena, NULL) != KIRA_ELR_ERR_MALFORMED) {
+        kira_elr_unmap_arena(&arena);
+        return -42;
     }
 
     return 0;
