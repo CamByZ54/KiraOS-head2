@@ -796,6 +796,7 @@ kira_mach_err_t kira_mach_arena_init(kira_mach_arena_t *arena,
     aux->port_free_top = pcap;
     aux->ool_free_top = ocap;
     aux->svc_hash_cap = svc_hcap;
+    aux->pad = 0u;
 
     uint32_t *pfree = arena_port_free_stack(arena, aux);
     for (uint32_t i = 0u; i < pcap; ++i) {
@@ -1768,7 +1769,10 @@ typedef struct {
 /*
  * Locate and validate the trailing auxiliary metadata block in an IPC bridge context.
  * requires:   none (returns NULL if ctx is uninitialized or corrupt).
- * ensures:    returns pointer to verified kira_mach_ctx_aux_t within ipc_backing bounds, or NULL.
+ * ensures:    returns pointer to verified kira_mach_ctx_aux_t whose magic, capacities,
+ *             free-stack tops, and full trailing slab (msg free stack, msg_next, port
+ *             head/tail queues, sem free stack, sem-by-port map) fit within ipc_backing
+ *             without overflow; otherwise returns NULL.
  * terminates: O(1)
  * effects:    none (read-only).
  */
@@ -1805,7 +1809,31 @@ static kira_mach_ctx_aux_t *ctx_get_aux(const kira_mach_bridge_ctx_t *ctx) {
     }
     kira_mach_ctx_aux_t *aux =
         (kira_mach_ctx_aux_t *)((uint8_t *)ctx->ipc_backing.ptr + aux_offset);
-    if (aux->magic != KIRA_MACH_CTX_AUX_MAGIC) {
+    if (aux->magic != KIRA_MACH_CTX_AUX_MAGIC ||
+        aux->msg_capacity != ctx->msg_capacity ||
+        aux->port_capacity != ctx->arena.port_capacity ||
+        aux->msg_free_top > aux->msg_capacity ||
+        aux->sem_free_top > KIRA_MACH_SEM_MAX_COUNT) {
+        return NULL;
+    }
+    size_t m_u32 = (size_t)aux->msg_capacity * 2u;
+    size_t p_u32 = (size_t)aux->port_capacity * 3u;
+    if (m_u32 / 2u != (size_t)aux->msg_capacity ||
+        p_u32 / 3u != (size_t)aux->port_capacity ||
+        m_u32 > SIZE_MAX - p_u32 ||
+        (m_u32 + p_u32) > SIZE_MAX - (size_t)KIRA_MACH_SEM_MAX_COUNT) {
+        return NULL;
+    }
+    size_t aux_u32s = m_u32 + p_u32 + (size_t)KIRA_MACH_SEM_MAX_COUNT;
+    if (aux_u32s > (SIZE_MAX - sizeof(kira_mach_ctx_aux_t)) / sizeof(uint32_t)) {
+        return NULL;
+    }
+    size_t total_aux_bytes = sizeof(kira_mach_ctx_aux_t) + aux_u32s * sizeof(uint32_t);
+    if (aux_offset > SIZE_MAX - total_aux_bytes) {
+        return NULL;
+    }
+    if (ctx->ipc_backing.mapped_len > 0u &&
+        aux_offset + total_aux_bytes > ctx->ipc_backing.mapped_len) {
         return NULL;
     }
     return aux;
@@ -2256,10 +2284,11 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         if (idx >= ctx->msg_capacity || ctx->msg_slots[idx].in_use) {
             return KIRA_MACH_ERR_FULL;
         }
-        uint32_t dest_slot_idx = (msg_buf->msgh_remote_port & KIRA_MACH_HANDLE_INDEX_MASK) - 1u;
-        if (dest_slot_idx >= aux->port_capacity) {
+        uint32_t dest_idx_raw = msg_buf->msgh_remote_port & KIRA_MACH_HANDLE_INDEX_MASK;
+        if (dest_idx_raw == 0u || (dest_idx_raw - 1u) >= aux->port_capacity) {
             return KIRA_MACH_ERR_INVALID;
         }
+        uint32_t dest_slot_idx = dest_idx_raw - 1u;
 
         uint32_t reg_ool_slots[KIRA_MACH_MSG_MAX_DESCS];
         uint32_t reg_ool_count = 0u;
@@ -2364,7 +2393,20 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
             phead[dest_slot_idx] = idx;
             ptail[dest_slot_idx] = idx;
         } else {
-            mnext[ptail[dest_slot_idx]] = idx;
+            uint32_t tail_idx = ptail[dest_slot_idx];
+            if (tail_idx >= ctx->msg_capacity) {
+                for (uint32_t r = 0u; r < reg_ool_count; ++r) {
+                    (void)kira_mach_arena_ool_release(&ctx->arena,
+                                                      reg_ool_slots[r],
+                                                      msg_buf->msgh_remote_port);
+                }
+                memset(slot, 0, sizeof(*slot));
+                if (aux->msg_free_top < aux->msg_capacity) {
+                    aux->msg_free_top++;
+                }
+                return KIRA_MACH_ERR_GUARD;
+            }
+            mnext[tail_idx] = idx;
             ptail[dest_slot_idx] = idx;
         }
 
@@ -2391,7 +2433,10 @@ kira_mach_err_t kira_mach_msg(kira_mach_bridge_ctx_t *ctx,
         uint32_t *phead = ctx_port_msg_head(aux);
         uint32_t *ptail = ctx_port_msg_tail(aux);
         uint32_t head_idx = phead[rcv_slot_idx];
-        while (head_idx != KIRA_MACH_IDX_NONE && head_idx < ctx->msg_capacity) {
+        uint32_t drain_steps = 0u;
+        while (head_idx != KIRA_MACH_IDX_NONE && head_idx < ctx->msg_capacity &&
+               drain_steps < ctx->msg_capacity) {
+            drain_steps++;
             kira_mach_msg_slot_t *cand = &ctx->msg_slots[head_idx];
             if (cand->in_use && cand->dest_port == rcv_name) {
                 break;
@@ -2648,6 +2693,11 @@ kira_mach_err_t kira_mach_vm_deallocate(kira_mach_bridge_ctx_t *ctx,
     if (target_task != ctx->task_self_port) {
         return KIRA_MACH_ERR_EPERM;
     }
+    long psize = sysconf(_SC_PAGESIZE);
+    size_t page_bytes = (psize > 0) ? (size_t)psize : (size_t)4096u;
+    if ((addr & (uint64_t)(page_bytes - 1u)) != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
     if (addr > UINT64_MAX - size) {
         return KIRA_MACH_ERR_MSG_SIZE;
     }
@@ -2657,6 +2707,9 @@ kira_mach_err_t kira_mach_vm_deallocate(kira_mach_bridge_ctx_t *ctx,
         if (r->in_use && r->owner_task == target_task && r->base_addr == addr) {
             if (size > r->size) {
                 return KIRA_MACH_ERR_MSG_SIZE;
+            }
+            if (r->buf.mapped_len > 0u && r->buf.mapped_len < r->size) {
+                return KIRA_MACH_ERR_GUARD;
             }
             kira_huge_free(&r->buf);
             memset(r, 0, sizeof(*r));
@@ -4483,6 +4536,28 @@ int kira_mach_bridge_selftest(void) {
         return -45;
     }
     chk_aux->svc_hash_cap = saved_hcap;
+
+    kira_mach_ctx_aux_t *chk_ctx_aux = ctx_get_aux(&ctx);
+    if (chk_ctx_aux == NULL) {
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -84;
+    }
+    uint32_t saved_msg_free = chk_ctx_aux->msg_free_top;
+    chk_ctx_aux->msg_free_top = ctx.msg_capacity + 1u;
+    if (ctx_get_aux(&ctx) != NULL) {
+        chk_ctx_aux->msg_free_top = saved_msg_free;
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -85;
+    }
+    chk_ctx_aux->msg_free_top = saved_msg_free;
+    uint32_t saved_pcap = chk_ctx_aux->port_capacity;
+    chk_ctx_aux->port_capacity = ctx.arena.port_capacity + 1u;
+    if (ctx_get_aux(&ctx) != NULL) {
+        chk_ctx_aux->port_capacity = saved_pcap;
+        kira_mach_bridge_ctx_destroy(&ctx);
+        return -86;
+    }
+    chk_ctx_aux->port_capacity = saved_pcap;
 
     /* Stale-generation port handle, oversized descriptor count, overflowing OOL, and valid dispatch */
     uint32_t stale_p = 0u;

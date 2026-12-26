@@ -2129,6 +2129,13 @@ static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
     return 0;
 }
 
+/*
+ * Contract: sdb_find_exe_index_bits
+ *   requires:   raw != NULL when indexes_end > indexes_off; out_bits_off/out_bits_len may be NULL.
+ *   ensures:    delegates to sdb_find_exe_index_info with NULL flags out-pointer.
+ *   terminates: bounded by indexes_end - indexes_off.
+ *   effects:    writes *out_bits_off and *out_bits_len on match when non-NULL.
+ */
 static int sdb_find_exe_index_bits(const uint8_t *raw, size_t indexes_off,
                                    size_t indexes_end, size_t *out_bits_off,
                                    size_t *out_bits_len) {

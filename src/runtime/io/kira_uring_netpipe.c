@@ -2404,6 +2404,16 @@ _Static_assert(offsetof(kira_l3_ioport_v2_t, tail) - offsetof(kira_l3_ioport_v2_
 _Static_assert(sizeof(kira_l3_ioport_v2_t) < 65536u,
                "kira_l3_ioport_v2_t must stay below 64 KiB stack frame limit");
 
+/*
+ * Contract: kira_l3_ioport_v2_is_valid
+ *   requires:   true (port may be NULL or malformed).
+ *   ensures:    returns true iff port carries KIRA_L3_IOPORT_V2_MAGIC,
+ *               power-of-two cqe_cap >= KIRA_L3_IOPORT_MIN_CAP, matching
+ *               cqe_mask, max_workers > 0, overflow-free byte span, and
+ *               valid cqe_buf backing.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only validation).
+ */
 static bool kira_l3_ioport_v2_is_valid(const kira_l3_ioport_v2_t *port) {
     if (port == NULL || port->magic != KIRA_L3_IOPORT_V2_MAGIC) {
         return false;
@@ -2422,6 +2432,17 @@ static bool kira_l3_ioport_v2_is_valid(const kira_l3_ioport_v2_t *port) {
            kira_huge_truss_range_valid(port->cqe_buf.ptr, req_bytes);
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_init
+ *   requires:   port != NULL; cqe_cap is a power of two >= KIRA_L3_IOPORT_MIN_CAP.
+ *               No 4 MiB cap is imposed.
+ *   ensures:    allocates a 2 MiB+ MADV_HUGEPAGE CQE ring, initializes per-slot
+ *               Vyukov sequence numbers to slot indices, resets counters and
+ *               quota usage, defaults max_workers when 0, returns KIRA_UNP_OK
+ *               or KIRA_UNP_ERR_INVAL on invalid args / allocation failure.
+ *   terminates: always, in O(cqe_cap) sequence initialization.
+ *   effects:    mutates *port and allocates HugePage-backed memory.
+ */
 static int kira_l3_ioport_v2_init(kira_l3_ioport_v2_t *port,
                                   uint32_t cqe_cap,
                                   uint32_t max_workers,
@@ -2483,6 +2504,16 @@ static int kira_l3_ioport_v2_init(kira_l3_ioport_v2_t *port,
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_worker_enter
+ *   requires:   port != NULL (or NULL for KIRA_UNP_ERR_INVAL).
+ *   ensures:    atomically increments active_workers iff active_workers <
+ *               max_workers and port is valid and not removing; returns
+ *               KIRA_UNP_OK, KIRA_UNP_ERR_FULL, KIRA_UNP_ERR_REMOVING, or
+ *               KIRA_UNP_ERR_INVAL.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates port->active_workers on success.
+ */
 static int kira_l3_ioport_v2_worker_enter(kira_l3_ioport_v2_t *port) {
     if (!kira_l3_ioport_v2_is_valid(port)) {
         return KIRA_UNP_ERR_INVAL;
@@ -2503,6 +2534,14 @@ static int kira_l3_ioport_v2_worker_enter(kira_l3_ioport_v2_t *port) {
     }
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_worker_leave
+ *   requires:   true (NULL-safe).
+ *   ensures:    atomically decrements active_workers saturating at 0u without
+ *               underflow when port is valid.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates port->active_workers.
+ */
 static void kira_l3_ioport_v2_worker_leave(kira_l3_ioport_v2_t *port) {
     if (!kira_l3_ioport_v2_is_valid(port)) {
         return;
@@ -2517,6 +2556,18 @@ static void kira_l3_ioport_v2_worker_leave(kira_l3_ioport_v2_t *port) {
     }
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_quota_charge
+ *   requires:   kira_l3_ioport_v2_is_valid(port).
+ *   ensures:    if zero_copy is true, increments zc_bypass_total and returns
+ *               KIRA_UNP_OK; if pipe_quota_bytes == 0 or bytes == 0, returns
+ *               KIRA_UNP_OK; otherwise atomically charges bytes iff
+ *               used + bytes <= pipe_quota_bytes (overflow-free) or increments
+ *               quota_rejects_total and returns KIRA_UNP_ERR_FULL.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates quota_used_bytes, quota_rejects_total, or
+ *               zc_bypass_total.
+ */
 static int kira_l3_ioport_v2_quota_charge(kira_l3_ioport_v2_t *port,
                                           uint64_t bytes,
                                           bool zero_copy) {
@@ -2542,6 +2593,14 @@ static int kira_l3_ioport_v2_quota_charge(kira_l3_ioport_v2_t *port,
     }
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_quota_release
+ *   requires:   kira_l3_ioport_v2_is_valid(port).
+ *   ensures:    no-op if zero_copy or bytes == 0; otherwise atomically
+ *               subtracts bytes from quota_used_bytes saturating at 0ULL.
+ *   terminates: always (bounded by concurrent CAS progress).
+ *   effects:    atomically mutates port->quota_used_bytes.
+ */
 static void kira_l3_ioport_v2_quota_release(kira_l3_ioport_v2_t *port,
                                             uint64_t bytes,
                                             bool zero_copy) {
@@ -2559,6 +2618,17 @@ static void kira_l3_ioport_v2_quota_release(kira_l3_ioport_v2_t *port,
     }
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_enqueue_raw
+ *   requires:   kira_l3_ioport_v2_is_valid(port), token != 0ULL.
+ *   ensures:    claims a free slot via bounded Vyukov MPSC CAS loop
+ *               (at most KIRA_L3_IOPORT_V2_MAX_CAS_SPINS retries), writes the
+ *               CQE payload, publishes slot->seq = pos + 1 with release order,
+ *               updates last_sem_point and posted_total; returns KIRA_UNP_OK,
+ *               ERR_INVAL, ERR_REMOVING, ERR_FULL, or ERR_RACE.
+ *   terminates: always (bounded by KIRA_L3_IOPORT_V2_MAX_CAS_SPINS + 1 spins).
+ *   effects:    mutates one cqe slot, port->tail, counters, last_sem_point.
+ */
 static int kira_l3_ioport_v2_enqueue_raw(kira_l3_ioport_v2_t *port,
                                          kira_l3_cancel_token_t token,
                                          uint64_t user_ctx,
@@ -2617,6 +2687,17 @@ static int kira_l3_ioport_v2_enqueue_raw(kira_l3_ioport_v2_t *port,
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_complete_and_post
+ *   requires:   kira_l3_ioport_v2_is_valid(port),
+ *               kira_l3_csq_arena_is_valid(arena), token != 0ULL.
+ *   ensures:    validates arena/slot generation and state, charges NPFS byte
+ *               quota unless is_cancel or zero_copy, atomically claims
+ *               exclusive completion/cancellation ownership in arena, and
+ *               enqueues a v2 CQE; releases quota on any post-charge failure.
+ *   terminates: always (bounded by enqueue_raw CAS spin limit).
+ *   effects:    mutates arena slot/inflight, port quota, and port CQE ring.
+ */
 static int kira_l3_ioport_v2_complete_and_post(kira_l3_ioport_v2_t *port,
                                                kira_l3_csq_arena_t *arena,
                                                kira_l3_cancel_token_t token,
@@ -2686,6 +2767,18 @@ static int kira_l3_ioport_v2_complete_and_post(kira_l3_ioport_v2_t *port,
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_drain_batch
+ *   requires:   kira_l3_ioport_v2_is_valid(port), out_cqes != NULL (max_cqes
+ *               writable entries), max_cqes > 0, out_count != NULL.
+ *   ensures:    drains up to max_cqes contiguous ready CQEs in strict FIFO
+ *               Vyukov sequence order, releases non-zero-copy byte quota,
+ *               republishes slot->seq = pos + cqe_cap, updates head and
+ *               drained_total, and writes count to *out_count.
+ *   terminates: always (at most max_cqes iterations).
+ *   effects:    mutates out_cqes, *out_count, slot->seq, head, drained_total,
+ *               and quota_used_bytes.
+ */
 static int kira_l3_ioport_v2_drain_batch(kira_l3_ioport_v2_t *port,
                                          kira_l3_cqe_v2_t *out_cqes,
                                          uint32_t max_cqes,
@@ -2735,6 +2828,15 @@ static int kira_l3_ioport_v2_drain_batch(kira_l3_ioport_v2_t *port,
     return KIRA_UNP_OK;
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_pressure_i8
+ *   requires:   true (port may be NULL or uninitialized; fails closed to 127).
+ *   ensures:    returns overflow-free 0-float INT8 Q7 pressure in [0, 127] as
+ *               max(ring_q7, quota_q7), or 127 fail-closed on invalid port,
+ *               active teardown, or corrupted head/tail indices.
+ *   terminates: always (constant-time, loop-free).
+ *   effects:    none (pure read-only atomic inspection).
+ */
 static int8_t kira_l3_ioport_v2_pressure_i8(const kira_l3_ioport_v2_t *port) {
     if (!kira_l3_ioport_v2_is_valid(port)) {
         return (int8_t)127;
@@ -2752,9 +2854,14 @@ static int8_t kira_l3_ioport_v2_pressure_i8(const kira_l3_ioport_v2_t *port) {
     if (port->pipe_quota_bytes > 0ULL) {
         uint64_t qused = atomic_load_explicit(&port->quota_used_bytes,
                                               memory_order_acquire);
-        uint64_t qq7 = (qused >= port->pipe_quota_bytes)
-                           ? 127ULL
-                           : ((qused * 127ULL) / port->pipe_quota_bytes);
+        uint64_t qq7;
+        if (qused >= port->pipe_quota_bytes) {
+            qq7 = 127ULL;
+        } else if (qused > (UINT64_MAX / 127ULL)) {
+            qq7 = ((qused >> 7u) * 127ULL) / (port->pipe_quota_bytes >> 7u);
+        } else {
+            qq7 = (qused * 127ULL) / port->pipe_quota_bytes;
+        }
         if (qq7 > q7) {
             q7 = qq7;
         }
@@ -2762,6 +2869,14 @@ static int8_t kira_l3_ioport_v2_pressure_i8(const kira_l3_ioport_v2_t *port) {
     return (q7 > 127ULL) ? (int8_t)127 : (int8_t)q7;
 }
 
+/*
+ * Contract: kira_l3_ioport_v2_destroy
+ *   requires:   port may be NULL or initialized; arena may be NULL or valid.
+ *   ensures:    sets removing=true, cancels all active requests in arena if
+ *               valid, releases HugePage cqe_buf via kira_huge_free, and zeroes *port.
+ *   terminates: always (bounded by KIRA_L3_CSQ_ARENA_SLOTS if arena != NULL).
+ *   effects:    cancels active arena requests, frees HugePage memory, zeroes *port.
+ */
 static void kira_l3_ioport_v2_destroy(kira_l3_ioport_v2_t *port,
                                       kira_l3_csq_arena_t *arena) {
     if (port == NULL) {

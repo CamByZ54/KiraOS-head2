@@ -1498,8 +1498,11 @@ static uint8_t kira_mg_lsm_infer(const int8_t feats[16]) {
  *               last_score <= KIRA_MG_ANOMALY_MAX_SCORE);
  *               caller_domain != 0 and within KIRA_MG_DOMAIN_ALL.
  *   ensures:    extracts 16 integer features and runs 2-layer 16->8->1 .rodata 0-float INT8 LSM
- *               guard producing score in [0, 127]; returns KIRA_MG_DENY_ANOMALY on
- *               corrupt tracker state or if score >= threshold, else base trap verdict.
+ *               guard producing score in [0, 127]; enters fail-closed storm
+ *               lockout at score 127 once consecutive_denies reaches
+ *               KIRA_MG_SEQ_WINDOW; returns KIRA_MG_DENY_ANOMALY on corrupt
+ *               tracker state, storm lockout, or if score >= threshold, else
+ *               base trap verdict.
  *   terminates: O(KIRA_MG_SEQ_WINDOW)
  *   effects:    mutates *tracker and optionally *out_score
  */
@@ -1524,6 +1527,18 @@ kira_mg_verdict_t kira_mach_guard_seq_score_trap(kira_mg_seq_tracker_t *tracker,
             *out_score = (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
         }
         return KIRA_MG_DENY_SIP_BOUNDARY;
+    }
+
+    /* Fail-closed storm lockout: once consecutive denials hit window size, stay locked out */
+    if (tracker->consecutive_denies >= KIRA_MG_SEQ_WINDOW) {
+        if (tracker->total_probes < UINT32_MAX) {
+            tracker->total_probes++;
+        }
+        tracker->last_score = (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        if (out_score != NULL) {
+            *out_score = (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE;
+        }
+        return KIRA_MG_DENY_ANOMALY;
     }
 
     kira_mg_verdict_t base_verdict = kira_mach_guard_check_trap(trap_num);
@@ -1913,11 +1928,40 @@ kira_mg_verdict_t kira_mach_guard_fd_close(kira_mg_guarded_fd_table_t *table,
 }
 
 /*
+ * Contract: mg_exc_record_valid
+ *   requires:   exc may be NULL
+ *   ensures:    returns true iff exc != NULL, guard_type is in
+ *               [KIRA_MG_GUARD_TYPE_MACH_PORT, KIRA_MG_GUARD_TYPE_MAX],
+ *               caller_domain is a non-zero subset of KIRA_MG_DOMAIN_ALL, and
+ *               target_id != 0.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool mg_exc_record_valid(const kira_mg_guard_exception_t *exc) {
+    if (exc == NULL) {
+        return false;
+    }
+    if (exc->guard_type < KIRA_MG_GUARD_TYPE_MACH_PORT ||
+        exc->guard_type > KIRA_MG_GUARD_TYPE_MAX) {
+        return false;
+    }
+    if (exc->caller_domain == 0U ||
+        (exc->caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U) {
+        return false;
+    }
+    if (exc->target_id == 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_mach_guard_enforce_exception
  *   requires:   exc may be NULL, arena may be NULL
  *   ensures:    fail-closed EXC_GUARD enforcement: always returns
- *               KIRA_MG_DENY_EXC_GUARD (never KIRA_MG_ALLOW) and records an
- *               audit event in *arena if arena is valid and initialized.
+ *               KIRA_MG_DENY_EXC_GUARD (never KIRA_MG_ALLOW), records sentinel
+ *               code -1 for NULL or -2 for malformed exception records, and
+ *               appends an audit event in *arena if arena is valid and initialized.
  *   terminates: O(1)
  *   effects:    optionally appends audit event to *arena
  */
@@ -1927,13 +1971,15 @@ kira_mg_verdict_t kira_mach_guard_enforce_exception(const kira_mg_guard_exceptio
     uint32_t domain = KIRA_MG_DOMAIN_USER;
 
     if (exc != NULL) {
-        uint32_t gtype = (exc->guard_type <= KIRA_MG_GUARD_TYPE_MAX)
-                             ? exc->guard_type
-                             : KIRA_MG_GUARD_TYPE_NONE;
-        code = (int32_t)((gtype << 16) | (exc->flavor & 0xFFFFU));
-        if (exc->caller_domain != 0U &&
-            (exc->caller_domain & ~KIRA_MG_DOMAIN_ALL) == 0U) {
+        if (mg_exc_record_valid(exc)) {
+            code = (int32_t)((exc->guard_type << 16) | (exc->flavor & 0xFFFFU));
             domain = exc->caller_domain;
+        } else {
+            code = -2;
+            if (exc->caller_domain != 0U &&
+                (exc->caller_domain & ~KIRA_MG_DOMAIN_ALL) == 0U) {
+                domain = exc->caller_domain;
+            }
         }
     }
 
@@ -4322,6 +4368,61 @@ int kira_mach_guard_selftest(void) {
     if (gpl.buf.ptr != NULL || gpl.buf.mapped_len != 0U || gpl.usable_bytes != 0U) {
         return -125;
     }
+
+    /* 21. Trap-storm lockout & exception record bounds validation */
+    kira_mg_seq_tracker_t storm;
+    uint8_t storm_score = 0U;
+    if (kira_mach_guard_seq_init(&storm, KIRA_MG_ANOMALY_DEFAULT_THR) != 0) {
+        return -126;
+    }
+    for (uint32_t i = 0U; i < KIRA_MG_SEQ_WINDOW; ++i) {
+        if (kira_mach_guard_seq_score_trap(&storm, KIRA_MG_TRAP_TASK_FOR_PID,
+                                           KIRA_MG_DOMAIN_APP_SANDBOX,
+                                           &storm_score) == KIRA_MG_ALLOW) {
+            return -127;
+        }
+    }
+    if (storm.consecutive_denies < KIRA_MG_SEQ_WINDOW ||
+        kira_mach_guard_seq_score_trap(&storm, KIRA_MG_TRAP_TASK_SELF,
+                                       KIRA_MG_DOMAIN_APP_SANDBOX,
+                                       &storm_score) != KIRA_MG_DENY_ANOMALY ||
+        storm_score != (uint8_t)KIRA_MG_ANOMALY_MAX_SCORE) {
+        return -128;
+    }
+
+    kira_mg_guard_exception_t bad_exc = {
+        .guard_type = KIRA_MG_GUARD_TYPE_MAX + 1U,
+        .flavor = KIRA_MG_FD_OP_CLOSE,
+        .target_id = 7U,
+        .guard_id = 1ULL,
+        .caller_domain = KIRA_MG_DOMAIN_APP_SANDBOX,
+        .fatal_policy = true
+    };
+    kira_mg_guard_exception_t zero_target_exc = {
+        .guard_type = KIRA_MG_GUARD_TYPE_FD,
+        .flavor = KIRA_MG_FD_OP_CLOSE,
+        .target_id = 0ULL,
+        .guard_id = 1ULL,
+        .caller_domain = KIRA_MG_DOMAIN_APP_SANDBOX,
+        .fatal_policy = true
+    };
+    if (mg_exc_record_valid(NULL) ||
+        mg_exc_record_valid(&bad_exc) ||
+        mg_exc_record_valid(&zero_target_exc) ||
+        !mg_exc_record_valid(&exc)) {
+        return -129;
+    }
+    kira_mg_arena_t exc_arena;
+    if (kira_mach_guard_arena_init(&exc_arena, KIRA_HUGEPAGE_SIZE, KIRA_MG_ENT_NONE, true) != 0) {
+        return -130;
+    }
+    if (kira_mach_guard_enforce_exception(&bad_exc, &exc_arena) != KIRA_MG_DENY_EXC_GUARD ||
+        kira_mach_guard_arena_get_audit(&exc_arena, 0U, &ev) != 0 ||
+        ev.code != -2) {
+        kira_mach_guard_arena_destroy(&exc_arena);
+        return -131;
+    }
+    kira_mach_guard_arena_destroy(&exc_arena);
 
     return 0;
 }

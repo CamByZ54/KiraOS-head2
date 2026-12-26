@@ -1117,11 +1117,16 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
                 if (!cmp_is_valid(&r->cmps[c])) {
                     return KIRA_SECCOMP_ERR_ARGS;
                 }
-                pred_total += cmp_insn_count(&r->cmps[c]);
+                const size_t cmp_n = cmp_insn_count(&r->cmps[c]);
+                if (cmp_n == 0U || cmp_n > SIZE_MAX - pred_total) {
+                    return KIRA_SECCOMP_ERR_TOO_LARGE;
+                }
+                pred_total += cmp_n;
             }
 
             /* jf skips: predicates + RET + reload_nr */
-            if (pred_total + 2U > UINT8_MAX) {
+            if (pred_total > (size_t)UINT8_MAX - 2U ||
+                em.len > SIZE_MAX - (pred_total + 2U)) {
                 return KIRA_SECCOMP_ERR_TOO_LARGE;
             }
 
@@ -1140,9 +1145,19 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
 
                 if (cmp->op == KIRA_SECCOMP_CMP_EQ) {
                     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), lo_off);
+                    if (em.err != KIRA_SECCOMP_OK || em.len >= reload_pc ||
+                        (reload_pc - em.len - 1U) > (size_t)UINT8_MAX) {
+                        em.err = (em.err != KIRA_SECCOMP_OK) ? em.err : KIRA_SECCOMP_ERR_TOO_LARGE;
+                        break;
+                    }
                     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                               val_lo, 0U, (uint8_t)(reload_pc - em.len - 1U));
                     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), hi_off);
+                    if (em.err != KIRA_SECCOMP_OK || em.len >= reload_pc ||
+                        (reload_pc - em.len - 1U) > (size_t)UINT8_MAX) {
+                        em.err = (em.err != KIRA_SECCOMP_OK) ? em.err : KIRA_SECCOMP_ERR_TOO_LARGE;
+                        break;
+                    }
                     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                               val_hi, 0U, (uint8_t)(reload_pc - em.len - 1U));
                 } else if (cmp->op == KIRA_SECCOMP_CMP_NE) {
@@ -1152,6 +1167,11 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
                               val_lo, 0U, 2U);
                     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), hi_off);
                     /* If hi also equals, arg == val so NE fails -> reload_nr */
+                    if (em.err != KIRA_SECCOMP_OK || em.len >= reload_pc ||
+                        (reload_pc - em.len - 1U) > (size_t)UINT8_MAX) {
+                        em.err = (em.err != KIRA_SECCOMP_OK) ? em.err : KIRA_SECCOMP_ERR_TOO_LARGE;
+                        break;
+                    }
                     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                               val_hi, (uint8_t)(reload_pc - em.len - 1U), 0U);
                 } else { /* KIRA_SECCOMP_CMP_MASKED_EQ */
@@ -1159,10 +1179,20 @@ int kira_seccomp_compile(const kira_seccomp_policy_t *policy,
                     const uint32_t mask_hi = (uint32_t)(cmp->mask >> 32U);
                     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), lo_off);
                     emit_stmt(&em, (uint16_t)(BPF_ALU | BPF_AND | BPF_K), mask_lo);
+                    if (em.err != KIRA_SECCOMP_OK || em.len >= reload_pc ||
+                        (reload_pc - em.len - 1U) > (size_t)UINT8_MAX) {
+                        em.err = (em.err != KIRA_SECCOMP_OK) ? em.err : KIRA_SECCOMP_ERR_TOO_LARGE;
+                        break;
+                    }
                     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                               val_lo & mask_lo, 0U, (uint8_t)(reload_pc - em.len - 1U));
                     emit_stmt(&em, (uint16_t)(BPF_LD | BPF_W | BPF_ABS), hi_off);
                     emit_stmt(&em, (uint16_t)(BPF_ALU | BPF_AND | BPF_K), mask_hi);
+                    if (em.err != KIRA_SECCOMP_OK || em.len >= reload_pc ||
+                        (reload_pc - em.len - 1U) > (size_t)UINT8_MAX) {
+                        em.err = (em.err != KIRA_SECCOMP_OK) ? em.err : KIRA_SECCOMP_ERR_TOO_LARGE;
+                        break;
+                    }
                     emit_jump(&em, (uint16_t)(BPF_JMP | BPF_JEQ | BPF_K),
                               val_hi & mask_hi, 0U, (uint8_t)(reload_pc - em.len - 1U));
                 }
@@ -1304,8 +1334,12 @@ int kira_seccomp_arena_compile(kira_seccomp_arena_t *arena) {
     }
     if (arena->buf.mapped_len > 0U) {
         const size_t policy_aligned = align_up_pow2(sizeof(kira_seccomp_policy_t), 64U);
-        if (arena->buf.ptr == NULL || policy_aligned == 0U ||
+        if (arena->buf.ptr == NULL ||
+            !kira_huge_truss_range_valid(arena->buf.ptr, arena->buf.mapped_len) ||
+            policy_aligned == 0U ||
             arena->buf.mapped_len <= policy_aligned + sizeof(struct sock_filter) ||
+            arena->policy != (const kira_seccomp_policy_t *)arena->buf.ptr ||
+            arena->insns != (const struct sock_filter *)((const uint8_t *)arena->buf.ptr + policy_aligned) ||
             arena->insn_cap > (arena->buf.mapped_len - policy_aligned) / sizeof(struct sock_filter)) {
             arena->insn_len = 0U;
             return KIRA_SECCOMP_ERR_ARGS;
@@ -3334,7 +3368,10 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
         const size_t hdr_bytes = align_up_pow2(sizeof(kira_seccomp_contract_hdr_t), 16U);
         const size_t sids_bytes = (size_t)KIRA_SECCOMP_L3_MAX_SIDS * sizeof(kira_seccomp_sid_entry_t);
         const size_t digests_off = align_up_pow2(hdr_bytes + 2U * sids_bytes, 16U);
-        if (hdr_bytes == 0U || digests_off == 0U || digests_off >= arena->buf.mapped_len ||
+        if (!kira_huge_truss_range_valid(arena->buf.ptr, arena->buf.mapped_len) ||
+            hdr_bytes == 0U || digests_off == 0U || digests_off >= arena->buf.mapped_len ||
+            arena->hdr != (const kira_seccomp_contract_hdr_t *)arena->buf.ptr ||
+            arena->digests != (const kira_seccomp_rule_digest_t *)((const uint8_t *)arena->buf.ptr + digests_off) ||
             arena->digest_cap > (arena->buf.mapped_len - digests_off) / sizeof(kira_seccomp_rule_digest_t)) {
             return KIRA_SECCOMP_ERR_ARGS;
         }
@@ -3343,7 +3380,8 @@ static int kira_seccomp_l3_record_rule_digest(kira_seccomp_l3_arena_t *arena,
         (arena->hdr->effective_mask & required_mask) != required_mask) {
         return KIRA_SECCOMP_ERR_VERIFY;
     }
-    if ((size_t)arena->hdr->digest_count >= arena->digest_cap) {
+    if (arena->hdr->digest_count == UINT32_MAX ||
+        (size_t)arena->hdr->digest_count >= arena->digest_cap) {
         return KIRA_SECCOMP_ERR_FULL;
     }
 
@@ -3826,11 +3864,20 @@ int kira_seccomp_selftest(void) {
             return KIRA_SECCOMP_ERR_NOMEM;
         }
         if (bad_arena.buf.mapped_len > 0U) {
+            struct sock_filter *orig_insns = bad_arena.insns;
             bad_arena.insn_cap += 1U;
             if (kira_seccomp_arena_compile(&bad_arena) != KIRA_SECCOMP_ERR_ARGS) {
                 kira_seccomp_arena_free(&bad_arena);
                 return KIRA_SECCOMP_ERR_VERIFY;
             }
+            bad_arena.insn_cap -= 1U;
+            bad_arena.insns = orig_insns + 1;
+            if (kira_seccomp_arena_compile(&bad_arena) != KIRA_SECCOMP_ERR_ARGS) {
+                bad_arena.insns = orig_insns;
+                kira_seccomp_arena_free(&bad_arena);
+                return KIRA_SECCOMP_ERR_VERIFY;
+            }
+            bad_arena.insns = orig_insns;
         }
         kira_seccomp_arena_free(&bad_arena);
     }

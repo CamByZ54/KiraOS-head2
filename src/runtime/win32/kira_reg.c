@@ -3960,6 +3960,14 @@ fail:
     return rc;
 }
 
+/*
+ * Contract: kira_nt_hive_recover_and_verify
+ *   requires:   hive_buf != NULL when hive_len > 0; log_buf may be NULL when log_len == 0;
+ *               out_receipt may be NULL.
+ *   ensures:    delegates to kira_nt_hive_recover_impl without output hive/size pointers.
+ *   terminates: bounded by hive_len and log_len.
+ *   effects:    writes *out_receipt when non-NULL.
+ */
 static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_len,
                                            const uint8_t *log_buf, size_t log_len,
                                            kira_nt_recovery_receipt_t *out_receipt) {
@@ -4169,6 +4177,13 @@ static uint32_t kira_nt_freelist_bin_index(uint32_t size) {
     return idx;
 }
 
+/*
+ * Contract: kira_nt_freelist_init
+ *   requires:   fl may be NULL (no-op).
+ *   ensures:    zero-initializes *fl and sets fl->arena_bins_size.
+ *   terminates: O(1).
+ *   effects:    mutates *fl when non-NULL.
+ */
 static void kira_nt_freelist_init(kira_nt_freelist_t *fl, uint32_t arena_bins_size) {
     if (!fl) {
         return;
@@ -4177,6 +4192,13 @@ static void kira_nt_freelist_init(kira_nt_freelist_t *fl, uint32_t arena_bins_si
     fl->arena_bins_size = arena_bins_size;
 }
 
+/*
+ * Contract: kira_nt_freelist_free
+ *   requires:   fl may be NULL (no-op).
+ *   ensures:    frees all bin item arrays and zeroes *fl.
+ *   terminates: bounded by KIRA_NT_FREE_DISPLAY_SIZE.
+ *   effects:    releases heap memory and mutates *fl when non-NULL.
+ */
 static void kira_nt_freelist_free(kira_nt_freelist_t *fl) {
     if (!fl) {
         return;
@@ -4366,8 +4388,18 @@ typedef struct {
     uint64_t            collision_count;
 } kira_nt_sk_cache_t;
 
+/*
+ * Contract: kira_nt_sk_fnv1a64
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns non-zero 64-bit FNV-1a hash of data[0..len) (maps 0 to 1).
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 static uint64_t kira_nt_sk_fnv1a64(const uint8_t *data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
+    if (!data && len > 0u) {
+        return 1u;
+    }
     for (size_t i = 0u; i < len; ++i) {
         h ^= (uint64_t)data[i];
         h *= 1099511628211ULL;
@@ -4375,6 +4407,13 @@ static uint64_t kira_nt_sk_fnv1a64(const uint8_t *data, size_t len) {
     return (h == 0u) ? 1u : h;
 }
 
+/*
+ * Contract: kira_nt_sk_cache_init
+ *   requires:   cache may be NULL (no-op).
+ *   ensures:    zero-initializes *cache.
+ *   terminates: O(1).
+ *   effects:    mutates *cache when non-NULL.
+ */
 static void kira_nt_sk_cache_init(kira_nt_sk_cache_t *cache) {
     if (!cache) {
         return;
@@ -4382,6 +4421,13 @@ static void kira_nt_sk_cache_init(kira_nt_sk_cache_t *cache) {
     memset(cache, 0, sizeof(*cache));
 }
 
+/*
+ * Contract: kira_nt_sk_cache_free
+ *   requires:   cache may be NULL (no-op).
+ *   ensures:    frees all cached security descriptors and entries array, then zeroes *cache.
+ *   terminates: bounded by cache->count.
+ *   effects:    releases heap memory and mutates *cache when non-NULL.
+ */
 static void kira_nt_sk_cache_free(kira_nt_sk_cache_t *cache) {
     if (!cache) {
         return;
@@ -4492,12 +4538,24 @@ static int kira_nt_sk_cache_intern(kira_nt_sk_cache_t *cache, uint32_t cell_off,
     return KIRA_REG_OK;
 }
 
+/*
+ * Contract: kira_nt_sk_cache_release
+ *   requires:   cache != NULL for lookup; entry ref_count > 0.
+ *   ensures:    decrements ref_count for matching cell_off without underflow, removing
+ *               and freeing the entry when ref_count reaches 0; returns KIRA_REG_ERR_OVERFLOW
+ *               if ref_count is already 0, or KIRA_REG_ERR_NOT_FOUND if absent.
+ *   terminates: bounded by cache->count.
+ *   effects:    may free entry desc_bytes and mutate *cache.
+ */
 static int kira_nt_sk_cache_release(kira_nt_sk_cache_t *cache, uint32_t cell_off) {
     if (!cache) {
         return KIRA_REG_ERR_ARGS;
     }
     for (uint32_t i = 0u; i < cache->count; ++i) {
         if (cache->entries[i].cell_off == cell_off) {
+            if (cache->entries[i].ref_count == 0u) {
+                return KIRA_REG_ERR_OVERFLOW;
+            }
             cache->entries[i].ref_count--;
             if (cache->entries[i].ref_count == 0u) {
                 free(cache->entries[i].desc_bytes);

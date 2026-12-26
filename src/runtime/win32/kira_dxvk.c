@@ -6368,7 +6368,17 @@ static void dxvk_sha256_process_block(uint32_t state[8], const uint8_t block[64]
     state[7] += h;
 }
 
+/*
+ * Contract: dxvk_sha256_init
+ *   requires:   ctx may be NULL (no-op).
+ *   ensures:    initializes SHA-256 IV state, total_bytes = 0, and block_len = 0.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx when non-NULL.
+ */
 static void dxvk_sha256_init(dxvk_sha256_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
     ctx->state[0] = 0x6A09E667U;
     ctx->state[1] = 0xBB67AE85U;
     ctx->state[2] = 0x3C6EF372U;
@@ -6381,8 +6391,15 @@ static void dxvk_sha256_init(dxvk_sha256_ctx_t *ctx) {
     ctx->block_len = 0U;
 }
 
+/*
+ * Contract: dxvk_sha256_update
+ *   requires:   ctx != NULL when updating; data != NULL when len > 0; ctx->block_len < 64.
+ *   ensures:    absorbs data[0..len) into the running SHA-256 state and maintains block_len < 64.
+ *   terminates: bounded by len / 64 iterations.
+ *   effects:    mutates *ctx.
+ */
 static void dxvk_sha256_update(dxvk_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
-    if (len == 0U || data == NULL) {
+    if (ctx == NULL || len == 0U || data == NULL || ctx->block_len >= 64U) {
         return;
     }
     ctx->total_bytes += (uint64_t)len;
@@ -6409,11 +6426,21 @@ static void dxvk_sha256_update(dxvk_sha256_ctx_t *ctx, const uint8_t *data, size
     }
 }
 
+/*
+ * Contract: dxvk_sha256_final
+ *   requires:   ctx != NULL && out_hash != NULL; ctx->block_len < 64.
+ *   ensures:    pads final block safely within tail[128] and writes 32-byte big-endian digest to out_hash.
+ *   terminates: O(1) (at most 2 compression blocks).
+ *   effects:    mutates *ctx and out_hash[0..KIRA_DXVK_IPC_DIGEST_SIZE).
+ */
 static void dxvk_sha256_final(dxvk_sha256_ctx_t *ctx,
                               uint8_t out_hash[KIRA_DXVK_IPC_DIGEST_SIZE]) {
+    if (ctx == NULL || out_hash == NULL) {
+        return;
+    }
     uint8_t tail[128];
     memset(tail, 0, sizeof(tail));
-    size_t rem = ctx->block_len;
+    size_t rem = (ctx->block_len < 64U) ? ctx->block_len : 0U;
     if (rem > 0U) {
         memcpy(tail, ctx->block, rem);
     }

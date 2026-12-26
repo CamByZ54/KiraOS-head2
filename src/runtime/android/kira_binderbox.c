@@ -63,6 +63,10 @@ _Static_assert(sizeof(kira_bbox_parcel_arena_t) < 65536U,
                "kira_bbox_parcel_arena_t must stay < 64 KiB");
 _Static_assert(sizeof(kira_bbox_anomaly_score_t) < 65536U,
                "kira_bbox_anomaly_score_t must stay < 64 KiB");
+_Static_assert(sizeof(kira_bbox_ipc_telemetry_t) < 65536U,
+               "kira_bbox_ipc_telemetry_t must stay < 64 KiB");
+_Static_assert(KIRA_HUGEPAGE_SIZE == ((size_t)2U * 1024U * 1024U),
+               "KIRA_HUGEPAGE_SIZE must be 2 MiB");
 
 /*
  * Contract: kira_bbox_add_u64
@@ -76,6 +80,24 @@ static inline bool kira_bbox_add_u64(uint64_t a, uint64_t b, uint64_t *out) {
         return false;
     }
     *out = a + b;
+    return true;
+}
+
+/*
+ * Contract: kira_bbox_mul_u64
+ *   requires:   out != NULL.
+ *   ensures:    returns true and sets *out = a * b iff a * b does not overflow uint64_t.
+ *   terminates: O(1).
+ *   effects:    writes *out on success (0 B .bss).
+ */
+static inline bool kira_bbox_mul_u64(uint64_t a, uint64_t b, uint64_t *out) {
+    if (!out) {
+        return false;
+    }
+    if (a != 0ULL && b > UINT64_MAX / a) {
+        return false;
+    }
+    *out = a * b;
     return true;
 }
 
@@ -311,6 +333,10 @@ int kira_bbox_parcel_alloc(size_t parcel_bytes, kira_bbox_parcel_arena_t *out) {
     int rc = kira_bbox_select_transport(parcel_bytes, &flags);
     if (rc != KIRA_BBOX_OK) {
         return rc;
+    }
+    if (parcel_bytes >= KIRA_HUGEPAGE_SIZE &&
+        kira_huge_align_up(parcel_bytes, KIRA_HUGEPAGE_SIZE) == 0U) {
+        return KIRA_BBOX_ERR_OVERFLOW;
     }
     if (!kira_huge_alloc(parcel_bytes, true, &out->buf)) {
         return KIRA_BBOX_ERR_NOMEM;
@@ -608,10 +634,12 @@ int kira_bbox_validate_parcel_tx(const kira_bbox_parcel_tx_t *tx, uint32_t *out_
     if (!tx) {
         return KIRA_BBOX_ERR_ARG;
     }
-    if (tx->data_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
+    if (tx->data_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES ||
+        tx->data_bytes > (uint64_t)SIZE_MAX) {
         return KIRA_BBOX_ERR_PARCEL_LIMIT;
     }
-    if (tx->data_bytes > 0ULL && tx->data == NULL) {
+    if (tx->data_bytes > 0ULL &&
+        (tx->data == NULL || !kira_huge_truss_range_valid(tx->data, (size_t)tx->data_bytes))) {
         return KIRA_BBOX_ERR_ARG;
     }
     if ((tx->tx_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U) {
@@ -620,8 +648,25 @@ int kira_bbox_validate_parcel_tx(const kira_bbox_parcel_tx_t *tx, uint32_t *out_
     if (tx->offsets_count > KIRA_BBOX_MAX_OBJECTS) {
         return KIRA_BBOX_ERR_TX_BOUNDS;
     }
-    if (tx->offsets_count > 0U && tx->offsets == NULL) {
-        return KIRA_BBOX_ERR_ARG;
+    if (tx->offsets_count > 0U) {
+        uint64_t offsets_bytes = 0ULL;
+        uint64_t min_data_bytes = 0ULL;
+        if (!kira_bbox_mul_u64((uint64_t)tx->offsets_count,
+                               (uint64_t)sizeof(uint64_t), &offsets_bytes) ||
+            offsets_bytes > (uint64_t)SIZE_MAX) {
+            return KIRA_BBOX_ERR_OVERFLOW;
+        }
+        if (tx->offsets == NULL ||
+            !kira_huge_truss_range_valid(tx->offsets, (size_t)offsets_bytes)) {
+            return KIRA_BBOX_ERR_ARG;
+        }
+        if (!kira_bbox_mul_u64((uint64_t)tx->offsets_count,
+                               (uint64_t)KIRA_BBOX_FLAT_OBJ_SIZE, &min_data_bytes)) {
+            return KIRA_BBOX_ERR_OVERFLOW;
+        }
+        if (min_data_bytes > tx->data_bytes) {
+            return KIRA_BBOX_ERR_TX_BOUNDS;
+        }
     }
     if (tx->fd_limit > KIRA_BBOX_MAX_OBJECTS) {
         return KIRA_BBOX_ERR_FD_LIMIT;
@@ -1399,8 +1444,9 @@ int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
     } else if (req->target_cap_id != 0ULL) {
         return KIRA_BBOX_ERR_CAP;
     }
+    uint32_t parcel_fd_count = 0U;
     if (req->parcel_tx != NULL) {
-        int rc = kira_bbox_validate_parcel_tx(req->parcel_tx, NULL);
+        int rc = kira_bbox_validate_parcel_tx(req->parcel_tx, &parcel_fd_count);
         if (rc != KIRA_BBOX_OK) {
             return rc;
         }
@@ -1412,6 +1458,12 @@ int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
         }
     }
     if (req->fd_policy != NULL) {
+        uint32_t effective_fd_max = (req->fd_policy->max_fds_per_tx > 0U)
+                                        ? req->fd_policy->max_fds_per_tx
+                                        : KIRA_BBOX_MAX_PASS_FDS;
+        if (parcel_fd_count > effective_fd_max) {
+            return KIRA_BBOX_ERR_FD_LIMIT;
+        }
         int rc = kira_bbox_validate_fd_pass(req->pass_fds, req->pass_fd_count, req->fd_policy);
         if (rc != KIRA_BBOX_OK) {
             return rc;
@@ -1422,7 +1474,9 @@ int kira_bbox_sandbox_validate_tx(const kira_bbox_sandbox_req_t *req,
     if (req->telemetry != NULL) {
         kira_bbox_anomaly_score_t tmp;
         kira_bbox_anomaly_score_t *dst = out_score ? out_score : &tmp;
-        int rc = kira_bbox_lsm_guard_score(req->telemetry, req->peer, req->peer_policy, dst);
+        int rc = kira_bbox_lsm_syscall_guard(0, true, req->binderfs_path,
+                                             req->telemetry, req->peer,
+                                             req->peer_policy, dst);
         if (rc != KIRA_BBOX_OK) {
             return rc;
         }
@@ -1633,7 +1687,8 @@ int kira_bbox_memfd_view_register(kira_bbox_view_table_t *tbl,
                                   uint32_t required_seals,
                                   uint32_t transport_flags) {
     if (!tbl || fd < 0 || size_bytes == 0U ||
-        required_seals == 0U || (required_seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U) {
+        required_seals == 0U || (required_seals & ~KIRA_BBOX_SEAL_IMMUTABLE) != 0U ||
+        (transport_flags & ~KIRA_BBOX_TF_ALLOWED_MASK) != 0U) {
         return KIRA_BBOX_ERR_ARG;
     }
     if (size_bytes > (uint64_t)KIRA_BBOX_MAX_PARCEL_BYTES) {
@@ -2890,6 +2945,52 @@ int kira_binderbox_layer3_selftest(void) {
         kira_bbox_stride_arena_free(&sarena);
         if (sarena.slots != NULL || sarena.buf.ptr != NULL) {
             return -55;
+        }
+    }
+
+    /* 13. Parcel fast-fail bounds, memfd transport_flags pre-check, and sandbox FD cross-check */
+    {
+        uint8_t tiny_buf[24];
+        memset(tiny_buf, 0, sizeof(tiny_buf));
+        const uint64_t two_offs[2] = { 0ULL, 24ULL };
+        kira_bbox_parcel_tx_t short_tx;
+        memset(&short_tx, 0, sizeof(short_tx));
+        short_tx.data = tiny_buf;
+        short_tx.data_bytes = sizeof(tiny_buf);
+        short_tx.offsets = two_offs;
+        short_tx.offsets_count = 2U;
+        if (kira_bbox_validate_parcel_tx(&short_tx, NULL) != KIRA_BBOX_ERR_TX_BOUNDS) {
+            return -56;
+        }
+
+        if (kira_bbox_memfd_view_register(&tbl, 600ULL, 0, KIRA_BBOX_PAGE_16K,
+                                          KIRA_BBOX_SEAL_IMMUTABLE, 0x80U) != KIRA_BBOX_ERR_ARG) {
+            return -57;
+        }
+
+        uint8_t two_fd_buf[48];
+        memset(two_fd_buf, 0, sizeof(two_fd_buf));
+        wr_le32(two_fd_buf + 0U, KIRA_BBOX_OBJ_FD);
+        wr_le32(two_fd_buf + 24U, KIRA_BBOX_OBJ_FD);
+        kira_bbox_parcel_tx_t two_fd_tx;
+        memset(&two_fd_tx, 0, sizeof(two_fd_tx));
+        two_fd_tx.data = two_fd_buf;
+        two_fd_tx.data_bytes = sizeof(two_fd_buf);
+        two_fd_tx.offsets = two_offs;
+        two_fd_tx.offsets_count = 2U;
+        two_fd_tx.tx_flags = KIRA_BBOX_TF_ACCEPT_FDS;
+        two_fd_tx.fd_limit = 4U;
+
+        kira_bbox_fd_policy_t tight_fpol;
+        memset(&tight_fpol, 0, sizeof(tight_fpol));
+        tight_fpol.max_fds_per_tx = 1U;
+
+        kira_bbox_sandbox_req_t fd_sreq;
+        memset(&fd_sreq, 0, sizeof(fd_sreq));
+        fd_sreq.parcel_tx = &two_fd_tx;
+        fd_sreq.fd_policy = &tight_fpol;
+        if (kira_bbox_sandbox_validate_tx(&fd_sreq, NULL) != KIRA_BBOX_ERR_FD_LIMIT) {
+            return -58;
         }
     }
 

@@ -77,10 +77,16 @@ typedef struct {
 } kira_portal_wire_msg_t;
 
 _Static_assert(sizeof(kira_portal_wire_msg_t) == 12U, "kira_portal_wire_msg_t == 12B");
+_Static_assert(sizeof(kira_portal_wire_msg_t) < (size_t)KIRA_PORTAL_STACK_FRAME_LIMIT,
+               "wire msg << 64 KiB");
 _Static_assert((size_t)(NAME_MAX + 1U) <= 1024U, "path component buffer << 64 KiB");
 _Static_assert(sizeof(kira_portal_secctx_req_t) + CMSG_SPACE(sizeof(int) * 4) + 256U <
                    KIRA_PORTAL_STACK_FRAME_LIMIT,
                "secctx stack frame < 64 KiB");
+_Static_assert(sizeof(kira_portal_wire_msg_t) <= (size_t)SSIZE_MAX,
+               "wire msg fits ssize_t");
+_Static_assert(sizeof(kira_portal_secctx_req_t) <= (size_t)SSIZE_MAX,
+               "secctx req fits ssize_t");
 
 #define KIRA_L3_BTREE_MAGIC       0x494E4458U /* "INDX" */
 #define KIRA_L3_BTREE_ORDER       16U
@@ -184,6 +190,36 @@ static int8_t kira_l3_score_fs_anomaly_i8(uint32_t symlink_hits,
         s = 127U;
     }
     return (int8_t)s;
+}
+
+/*
+ * Truss contract (saturating u32 counter increment):
+ *   requires:   counter != NULL.
+ *   ensures:    increments *counter by 1 if < UINT32_MAX; never wraps.
+ *   terminates: always (O(1)).
+ *   effects:    mutates *counter.
+ */
+static inline void kira_l3_sat_inc_u32(uint32_t *counter) {
+    if (counter != NULL && *counter < UINT32_MAX) {
+        (*counter)++;
+    }
+}
+
+/*
+ * Truss contract (0-float INT8 LSM anomaly block predicate):
+ *   requires:   true.
+ *   ensures:    returns 1 iff current INT8 FS anomaly score >= KIRA_L3_FS_ANOMALY_BLOCK, else 0.
+ *   terminates: always (O(1), 0 floating-point ops).
+ *   effects:    reads g_picker_state anomaly counters (no mutation).
+ */
+static inline int kira_l3_fs_anomaly_blocked(void) {
+    return (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
+                                         g_picker_state.traversal_hits,
+                                         g_picker_state.uid_mismatch_hits,
+                                         g_picker_state.tmpfile_failures) >=
+            KIRA_L3_FS_ANOMALY_BLOCK)
+               ? 1
+               : 0;
 }
 
 /*
@@ -450,17 +486,23 @@ int kira_l3_fs_journal_replay_verify(const kira_l3_fs_journal_t *j,
 
     size_t count = (j->usn_head <= j->usn_cap) ? j->usn_head : j->usn_cap;
     size_t start = j->usn_head - count;
+    size_t base_idx = start % j->usn_cap;
     uint64_t expected_lsn = 0ULL;
     uint32_t expected_prev_crc = 0U;
     uint64_t last_lsn = 0ULL;
 
     for (size_t i = 0U; i < count; i++) {
-        const kira_l3_usn_event_t *ev = &events[(start + i) % j->usn_cap];
+        size_t rem_to_end = j->usn_cap - base_idx;
+        size_t slot_idx = (i < rem_to_end) ? (base_idx + i) : (i - rem_to_end);
+        const kira_l3_usn_event_t *ev = &events[slot_idx];
         if (i == 0U) {
             if (start == 0U) {
                 expected_lsn = 1ULL;
                 expected_prev_crc = 0U;
             } else {
+                if ((uint64_t)start == UINT64_MAX) {
+                    return -EOVERFLOW;
+                }
                 expected_lsn = (uint64_t)start + 1ULL;
                 expected_prev_crc = ev->prev_crc32c;
             }
@@ -515,9 +557,11 @@ static int validate_rel_path(const char *rel_path) {
     }
 
     const char *p = rel_path;
-    while (*p != '\0') {
-        const char *slash = strchr(p, '/');
-        size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
+    const char *end = rel_path + total_len;
+    while (p < end) {
+        size_t rem = (size_t)(end - p);
+        const char *slash = (const char *)memchr(p, '/', rem);
+        size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : rem;
 
         if (seg_len == 0U || seg_len > NAME_MAX) {
             return (seg_len == 0U) ? -EINVAL : -ENAMETOOLONG;
@@ -531,7 +575,7 @@ static int validate_rel_path(const char *rel_path) {
             break;
         }
         p = slash + 1;
-        if (*p == '\0') {
+        if (p >= end) {
             return -EINVAL;
         }
     }
@@ -561,13 +605,16 @@ static int dos_ascii_eq_ci(const char *a, const char *b_upper, size_t len) {
 
 /*
  * Truss contract: is_dos_reserved_device
- *   requires:   seg != NULL.
- *   ensures:    returns 1 iff seg[0..seg_len) base name (before first '.') matches
+ *   requires:   seg may be NULL or a buffer of at least seg_len bytes.
+ *   ensures:    returns 1 iff seg != NULL and seg[0..seg_len) base name (before first '.') matches
  *               CON, PRN, AUX, NUL, COM1-COM9, or LPT1-LPT9 (case-insensitive), else 0.
  *   terminates: always (O(seg_len)).
  *   effects:    none (pure).
  */
 static int is_dos_reserved_device(const char *seg, size_t seg_len) {
+    if (seg == NULL || seg_len == 0U) {
+        return 0;
+    }
     size_t base_len = seg_len;
     for (size_t i = 0U; i < seg_len; i++) {
         if (seg[i] == '.') {
@@ -608,10 +655,17 @@ int kira_portal_validate_dos_nt_rel_path(const char *rel_path) {
         return rc;
     }
 
+    size_t total_len = strnlen(rel_path, PATH_MAX);
+    if (total_len == 0U || total_len >= PATH_MAX) {
+        return (total_len >= PATH_MAX) ? -ENAMETOOLONG : -EINVAL;
+    }
+
     const char *p = rel_path;
-    while (*p != '\0') {
-        const char *slash = strchr(p, '/');
-        size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : strlen(p);
+    const char *end = rel_path + total_len;
+    while (p < end) {
+        size_t rem = (size_t)(end - p);
+        const char *slash = (const char *)memchr(p, '/', rem);
+        size_t seg_len = (slash != NULL) ? (size_t)(slash - p) : rem;
 
         for (size_t i = 0U; i < seg_len; i++) {
             if (p[i] == ':' || p[i] == '\\') {
@@ -882,9 +936,7 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
 
     int rc = kira_portal_validate_dos_nt_rel_path(rel_path);
     if (rc < 0) {
-        if (g_picker_state.traversal_hits < UINT32_MAX) {
-            g_picker_state.traversal_hits++;
-        }
+        kira_l3_sat_inc_u32(&g_picker_state.traversal_hits);
         return rc;
     }
 
@@ -905,32 +957,29 @@ int kira_portal_open_beneath(int dirfd, const char *rel_path, int write_mode) {
     } else if (errno == ENOSYS) {
         fd = open_beneath_fallback(dirfd, rel_path, open_flags);
         if (fd < 0) {
-            if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
-                g_picker_state.symlink_hits++;
-            } else if ((fd == -EXDEV || fd == -EPERM) &&
-                       g_picker_state.traversal_hits < UINT32_MAX) {
-                g_picker_state.traversal_hits++;
+            if (fd == -ELOOP) {
+                kira_l3_sat_inc_u32(&g_picker_state.symlink_hits);
+            } else if (fd == -EXDEV || fd == -EPERM) {
+                kira_l3_sat_inc_u32(&g_picker_state.traversal_hits);
             }
             return fd;
         }
     } else {
         int err = errno;
-        if (err == ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
-            g_picker_state.symlink_hits++;
-        } else if ((err == EXDEV || err == EPERM) &&
-                   g_picker_state.traversal_hits < UINT32_MAX) {
-            g_picker_state.traversal_hits++;
+        if (err == ELOOP) {
+            kira_l3_sat_inc_u32(&g_picker_state.symlink_hits);
+        } else if (err == EXDEV || err == EPERM) {
+            kira_l3_sat_inc_u32(&g_picker_state.traversal_hits);
         }
         return -err;
     }
 #else
     fd = open_beneath_fallback(dirfd, rel_path, open_flags);
     if (fd < 0) {
-        if (fd == -ELOOP && g_picker_state.symlink_hits < UINT32_MAX) {
-            g_picker_state.symlink_hits++;
-        } else if ((fd == -EXDEV || fd == -EPERM) &&
-                   g_picker_state.traversal_hits < UINT32_MAX) {
-            g_picker_state.traversal_hits++;
+        if (fd == -ELOOP) {
+            kira_l3_sat_inc_u32(&g_picker_state.symlink_hits);
+        } else if (fd == -EXDEV || fd == -EPERM) {
+            kira_l3_sat_inc_u32(&g_picker_state.traversal_hits);
         }
         return fd;
     }
@@ -1114,6 +1163,102 @@ int kira_portal_grant_fd(int sock_seqpacket, int fd_to_send, uint32_t ttl_sec) {
 }
 
 /*
+ * Truss contract: parse_scm_rights_cmsg
+ *   requires:   msg != NULL, out_fds != NULL (capacity out_cap), out_total_fds != NULL, out_bad_cmsg != NULL.
+ *   ensures:    initializes out_fds[0..out_cap) to -1, validates msg_control/msg_controllen non-wrapping bounds,
+ *               extracts up to out_cap valid SCM_RIGHTS FDs (closing any excess valid FDs safely), counts all
+ *               valid FDs in *out_total_fds, and sets *out_bad_cmsg = 1 on any malformed/unexpected cmsg.
+ *   terminates: always (bounded by msg->msg_controllen).
+ *   effects:    closes any valid FDs beyond out_cap; writes out_fds, *out_total_fds, *out_bad_cmsg.
+ */
+static void parse_scm_rights_cmsg(struct msghdr *msg,
+                                  size_t max_ctrl_bytes,
+                                  int *out_fds,
+                                  size_t out_cap,
+                                  size_t *out_total_fds,
+                                  int *out_bad_cmsg) {
+    *out_total_fds = 0U;
+    *out_bad_cmsg = 0;
+    for (size_t i = 0U; i < out_cap; i++) {
+        out_fds[i] = -1;
+    }
+    if (msg == NULL) {
+        *out_bad_cmsg = 1;
+        return;
+    }
+    if (msg->msg_control == NULL) {
+        if (msg->msg_controllen != 0U) {
+            *out_bad_cmsg = 1;
+            msg->msg_controllen = 0U;
+        }
+        return;
+    }
+    if ((size_t)msg->msg_controllen > max_ctrl_bytes) {
+        *out_bad_cmsg = 1;
+        msg->msg_controllen = max_ctrl_bytes;
+    }
+    if (msg->msg_controllen == 0U) {
+        return;
+    }
+    if (!kira_huge_truss_range_valid(msg->msg_control, (size_t)msg->msg_controllen)) {
+        *out_bad_cmsg = 1;
+        return;
+    }
+    const unsigned char *ctrl_start = (const unsigned char *)msg->msg_control;
+    const unsigned char *ctrl_end = ctrl_start + (size_t)msg->msg_controllen;
+
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);
+         cmsg != NULL;
+         cmsg = CMSG_NXTHDR(msg, cmsg)) {
+        const unsigned char *cmsg_ptr = (const unsigned char *)cmsg;
+        if (cmsg_ptr < ctrl_start || cmsg_ptr >= ctrl_end ||
+            (size_t)(ctrl_end - cmsg_ptr) < sizeof(struct cmsghdr)) {
+            *out_bad_cmsg = 1;
+            break;
+        }
+        if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS) {
+            *out_bad_cmsg = 1;
+            continue;
+        }
+        if (cmsg->cmsg_len < CMSG_LEN(0)) {
+            *out_bad_cmsg = 1;
+            continue;
+        }
+        const unsigned char *data_ptr = CMSG_DATA(cmsg);
+        if (data_ptr < cmsg_ptr || data_ptr > ctrl_end) {
+            *out_bad_cmsg = 1;
+            continue;
+        }
+        size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
+        size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
+        if (payload_bytes > avail_bytes) {
+            *out_bad_cmsg = 1;
+            payload_bytes = avail_bytes;
+        }
+        if ((payload_bytes % sizeof(int)) != 0U) {
+            *out_bad_cmsg = 1;
+        }
+        size_t nfds = payload_bytes / sizeof(int);
+        for (size_t i = 0U; i < nfds; i++) {
+            int candidate = -1;
+            memcpy(&candidate, data_ptr + i * sizeof(int), sizeof(int));
+            if (candidate >= 0) {
+                if (*out_total_fds < out_cap) {
+                    out_fds[*out_total_fds] = candidate;
+                } else {
+                    close(candidate);
+                }
+                if (*out_total_fds < SIZE_MAX) {
+                    (*out_total_fds)++;
+                }
+            } else {
+                *out_bad_cmsg = 1;
+            }
+        }
+    }
+}
+
+/*
  * Truss contract: kira_portal_recv_fd
  *   requires:   sock_seqpacket >= 0 && out != NULL.
  *   ensures:    verifies SO_PEERCRED, receives exactly 1 FD and valid KPFD header (closing extra FDs on error),
@@ -1164,60 +1309,11 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         return -errno;
     }
 
-    int got_fd = -1;
+    int got_fds[1] = { -1 };
     size_t total_fds = 0U;
     int bad_cmsg = 0;
-    if (msg.msg_control == NULL && msg.msg_controllen != 0U) {
-        bad_cmsg = 1;
-        msg.msg_controllen = 0U;
-    } else if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
-        bad_cmsg = 1;
-        msg.msg_controllen = sizeof(cmsg_u.buf);
-    }
-    const unsigned char *ctrl_end = (msg.msg_control != NULL)
-                                        ? ((const unsigned char *)msg.msg_control + msg.msg_controllen)
-                                        : NULL;
-    for (struct cmsghdr *cmsg = (ctrl_end != NULL) ? CMSG_FIRSTHDR(&msg) : NULL;
-         cmsg != NULL;
-         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            if (cmsg->cmsg_len < CMSG_LEN(0)) {
-                bad_cmsg = 1;
-                continue;
-            }
-            const unsigned char *data_ptr = CMSG_DATA(cmsg);
-            if (data_ptr > ctrl_end) {
-                bad_cmsg = 1;
-                continue;
-            }
-            size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
-            size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
-            if (payload_bytes > avail_bytes) {
-                bad_cmsg = 1;
-                payload_bytes = avail_bytes;
-            }
-            if ((payload_bytes % sizeof(int)) != 0U) {
-                bad_cmsg = 1;
-            }
-            size_t nfds = payload_bytes / sizeof(int);
-            for (size_t i = 0; i < nfds; i++) {
-                int candidate = -1;
-                memcpy(&candidate, data_ptr + i * sizeof(int), sizeof(int));
-                if (candidate >= 0) {
-                    if (total_fds == 0U) {
-                        got_fd = candidate;
-                    } else {
-                        close(candidate);
-                    }
-                    total_fds++;
-                } else {
-                    bad_cmsg = 1;
-                }
-            }
-        } else {
-            bad_cmsg = 1;
-        }
-    }
+    parse_scm_rights_cmsg(&msg, sizeof(cmsg_u.buf), got_fds, 1U, &total_fds, &bad_cmsg);
+    int got_fd = got_fds[0];
 
     if (recvd == 0) {
         if (got_fd >= 0) {
@@ -1230,9 +1326,7 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         if (got_fd >= 0) {
             close(got_fd);
         }
-        if (g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
-            g_picker_state.cmsg_trunc_hits++;
-        }
+        kira_l3_sat_inc_u32(&g_picker_state.cmsg_trunc_hits);
         return -EMSGSIZE;
     }
 
@@ -1245,8 +1339,8 @@ int kira_portal_recv_fd(int sock_seqpacket, kira_portal_grant_t *out) {
         if (got_fd >= 0) {
             close(got_fd);
         }
-        if (bad_cmsg != 0 && g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
-            g_picker_state.cmsg_trunc_hits++;
+        if (bad_cmsg != 0) {
+            kira_l3_sat_inc_u32(&g_picker_state.cmsg_trunc_hits);
         }
         return -EPROTO;
     }
@@ -1432,58 +1526,7 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
     int got_fds[2] = { -1, -1 };
     size_t total_fds = 0;
     int bad_cmsg = 0;
-
-    if (msg.msg_control == NULL && msg.msg_controllen != 0U) {
-        bad_cmsg = 1;
-        msg.msg_controllen = 0U;
-    } else if ((size_t)msg.msg_controllen > sizeof(cmsg_u.buf)) {
-        bad_cmsg = 1;
-        msg.msg_controllen = sizeof(cmsg_u.buf);
-    }
-    const unsigned char *ctrl_end = (msg.msg_control != NULL)
-                                        ? ((const unsigned char *)msg.msg_control + msg.msg_controllen)
-                                        : NULL;
-    for (struct cmsghdr *cmsg = (ctrl_end != NULL) ? CMSG_FIRSTHDR(&msg) : NULL;
-         cmsg != NULL;
-         cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            if (cmsg->cmsg_len < CMSG_LEN(0)) {
-                bad_cmsg = 1;
-                continue;
-            }
-            const unsigned char *data_ptr = CMSG_DATA(cmsg);
-            if (data_ptr > ctrl_end) {
-                bad_cmsg = 1;
-                continue;
-            }
-            size_t payload_bytes = (size_t)(cmsg->cmsg_len - CMSG_LEN(0));
-            size_t avail_bytes = (size_t)(ctrl_end - data_ptr);
-            if (payload_bytes > avail_bytes) {
-                bad_cmsg = 1;
-                payload_bytes = avail_bytes;
-            }
-            if ((payload_bytes % sizeof(int)) != 0U) {
-                bad_cmsg = 1;
-            }
-            size_t nfds = payload_bytes / sizeof(int);
-            for (size_t i = 0; i < nfds; i++) {
-                int candidate = -1;
-                memcpy(&candidate, data_ptr + i * sizeof(int), sizeof(int));
-                if (candidate >= 0) {
-                    if (total_fds < 2U) {
-                        got_fds[total_fds] = candidate;
-                    } else {
-                        close(candidate);
-                    }
-                    total_fds++;
-                } else {
-                    bad_cmsg = 1;
-                }
-            }
-        } else {
-            bad_cmsg = 1;
-        }
-    }
+    parse_scm_rights_cmsg(&msg, sizeof(cmsg_u.buf), got_fds, 2U, &total_fds, &bad_cmsg);
 
     if (recvd == 0) {
         if (got_fds[0] >= 0) {
@@ -1497,9 +1540,7 @@ int kira_portal_recv_secctx(int sockfd, kira_portal_secctx_req_t *out_req,
 
     if ((msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) != 0 ||
         total_fds > 2U || bad_cmsg != 0) {
-        if (g_picker_state.cmsg_trunc_hits < UINT32_MAX) {
-            g_picker_state.cmsg_trunc_hits++;
-        }
+        kira_l3_sat_inc_u32(&g_picker_state.cmsg_trunc_hits);
     }
     int app_len = -1;
     int eng_len = -1;
@@ -1641,8 +1682,8 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
                 if (g_picker_state.usn_seq < UINT64_MAX) {
                     g_picker_state.usn_seq++;
                 }
-            } else if (fb_rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
-                g_picker_state.tmpfile_failures++;
+            } else if (fb_rc != -EEXIST) {
+                kira_l3_sat_inc_u32(&g_picker_state.tmpfile_failures);
             }
             return fb_rc;
         }
@@ -1681,8 +1722,8 @@ int kira_portal_commit_tmpfile(int dirfd, const char *dest_name,
         if (g_picker_state.usn_seq < UINT64_MAX) {
             g_picker_state.usn_seq++;
         }
-    } else if (rc != -EEXIST && g_picker_state.tmpfile_failures < UINT32_MAX) {
-        g_picker_state.tmpfile_failures++;
+    } else if (rc != -EEXIST) {
+        kira_l3_sat_inc_u32(&g_picker_state.tmpfile_failures);
     }
 
     return rc;
@@ -1826,13 +1867,15 @@ static int picker_parse_uri(const char *uri, uint8_t tok_out[16]) {
     if (uri == NULL || tok_out == NULL) {
         return -EINVAL;
     }
-    if (strncmp(uri, "kira-media://", 13) != 0 || strnlen(uri, 46U) != 45U) {
+    memset(tok_out, 0, 16U);
+    if (strnlen(uri, 46U) != 45U || memcmp(uri, "kira-media://", 13U) != 0) {
         return -EINVAL;
     }
-    for (size_t i = 0; i < 16U; i++) {
+    for (size_t i = 0U; i < 16U; i++) {
         int hi = picker_hex_val(uri[13U + i * 2U]);
         int lo = picker_hex_val(uri[13U + i * 2U + 1U]);
         if (hi < 0 || lo < 0) {
+            memset(tok_out, 0, 16U);
             return -EINVAL;
         }
         tok_out[i] = (uint8_t)((hi << 4) | lo);
@@ -1920,10 +1963,7 @@ static int broker_mint_impl(kira_picker_lease_t *leases, size_t capacity,
         rel_path == NULL || ttl_sec < 1U || ttl_sec > 120U || uri_out == NULL) {
         return -EINVAL;
     }
-    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
-                                    g_picker_state.traversal_hits,
-                                    g_picker_state.uid_mismatch_hits,
-                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
+    if (kira_l3_fs_anomaly_blocked() != 0) {
         return -EACCES;
     }
 
@@ -2015,10 +2055,7 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
     if (leases == NULL || capacity == 0U || sock_seqpacket < 0 || uri == NULL) {
         return -EINVAL;
     }
-    if (kira_l3_score_fs_anomaly_i8(g_picker_state.symlink_hits,
-                                    g_picker_state.traversal_hits,
-                                    g_picker_state.uid_mismatch_hits,
-                                    g_picker_state.tmpfile_failures) >= KIRA_L3_FS_ANOMALY_BLOCK) {
+    if (kira_l3_fs_anomaly_blocked() != 0) {
         return -EACCES;
     }
 
@@ -2057,9 +2094,7 @@ static int broker_redeem_impl(kira_picker_lease_t *leases, size_t capacity,
         return peer_rc;
     }
     if (cred.uid != lease->peer_uid) {
-        if (g_picker_state.uid_mismatch_hits < UINT32_MAX) {
-            g_picker_state.uid_mismatch_hits++;
-        }
+        kira_l3_sat_inc_u32(&g_picker_state.uid_mismatch_hits);
         return -EACCES;
     }
 
@@ -2113,6 +2148,10 @@ static kira_picker_lease_t *picker_ensure_default_arena(void) {
     if (!kira_huge_alloc(bytes, true, &g_picker_state.arena)) {
         return NULL;
     }
+    if (!kira_huge_truss_buf_valid(&g_picker_state.arena, bytes)) {
+        kira_huge_free(&g_picker_state.arena);
+        return NULL;
+    }
     g_picker_state.initialized = 1U;
     return (kira_picker_lease_t *)g_picker_state.arena.ptr;
 }
@@ -2152,6 +2191,10 @@ int kira_portal_broker_init(kira_portal_broker_t *broker, size_t min_leases) {
 
     size_t total_bytes = (broker->arena.mapped_len > 0U) ? broker->arena.mapped_len : bytes;
     broker->capacity = total_bytes / sizeof(kira_picker_lease_t);
+    if (broker->capacity == 0U) {
+        kira_huge_free(&broker->arena);
+        return -ENOMEM;
+    }
     broker->active_count = 0U;
     broker->magic = KIRA_PORTAL_BROKER_MAGIC;
     g_picker_state.symlink_hits = 0U;
@@ -2246,8 +2289,23 @@ int kira_portal_broker_redeem_fd(kira_portal_broker_t *broker, int sock_seqpacke
     if (leases == NULL) {
         return -EINVAL;
     }
-    return broker_redeem_impl(leases, broker->capacity, &broker->active_count,
-                              sock_seqpacket, uri);
+    int rc = broker_redeem_impl(leases, broker->capacity, &broker->active_count,
+                                sock_seqpacket, uri);
+    if (rc == 0) {
+        if (g_picker_state.usn_seq < UINT64_MAX) {
+            g_picker_state.usn_seq++;
+        }
+        if (g_portal_audit.magic == KIRA_L3_BTREE_MAGIC) {
+            uint32_t peer_uid = 0U;
+            struct ucred cred;
+            if (portal_verify_unix_peer(sock_seqpacket, 1, &cred) == 0) {
+                peer_uid = (uint32_t)cred.uid;
+            }
+            (void)kira_l3_usn_append(&g_portal_audit, g_picker_state.usn_seq,
+                                     2U, peer_uid, picker_now_mono_ns());
+        }
+    }
+    return rc;
 }
 
 /*

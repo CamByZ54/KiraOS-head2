@@ -2014,7 +2014,10 @@ int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
                         if (idx_i < index->image_count) {
                             const kira_dyld_image_entry_t *ent = &index->images[idx_i];
                             if ((size_t)ent->path_len == target_len) {
-                                if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
+                                if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len + 1u, buf_len)) {
+                                    return KIRA_DYLD_ERR_BOUNDS;
+                                }
+                                if (buf[(size_t)ent->path_offset + target_len] != '\0') {
                                     return KIRA_DYLD_ERR_BOUNDS;
                                 }
                                 if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {
@@ -2036,7 +2039,10 @@ int kira_dyld_index_find_image(const uint8_t *buf, size_t len,
         if ((size_t)ent->path_len != target_len) {
             continue;
         }
-        if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len, buf_len)) {
+        if (!range_within_u64((uint64_t)ent->path_offset, (uint64_t)ent->path_len + 1u, buf_len)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (buf[(size_t)ent->path_offset + target_len] != '\0') {
             return KIRA_DYLD_ERR_BOUNDS;
         }
         if (memcmp(buf + (size_t)ent->path_offset, target_path, target_len) == 0) {

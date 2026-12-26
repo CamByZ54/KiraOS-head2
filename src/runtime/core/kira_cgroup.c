@@ -1105,7 +1105,16 @@ int kira_cgroup_has_proc_locks(int cg_dirfd) {
             return -1;
         }
         if (pid_count == pid_cap) {
-            size_t new_cap = (pid_cap == 0) ? 64U : (pid_cap * 2U);
+            size_t new_cap = (pid_cap == 0U) ? 64U : (pid_cap * 2U);
+            if (new_cap < pid_cap || new_cap > KIRA_CGROUP_MAX_PROCS) {
+                new_cap = KIRA_CGROUP_MAX_PROCS;
+            }
+            if (new_cap <= pid_cap || new_cap > ((size_t)-1) / sizeof(pid_t)) {
+                free(pids);
+                fclose(pfp);
+                errno = EOVERFLOW;
+                return -1;
+            }
             pid_t *grown = (pid_t *)realloc(pids, new_cap * sizeof(pid_t));
             if (!grown) {
                 free(pids);

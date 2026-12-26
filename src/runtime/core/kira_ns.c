@@ -1528,6 +1528,9 @@ int kira_ns_format_id_map(uint32_t inside_id,
                           uint32_t length,
                           char *out_buf,
                           size_t out_size) {
+    if (out_buf != NULL && out_size > 0U) {
+        out_buf[0] = '\0';
+    }
     if (length == 0U || out_buf == NULL || out_size == 0U) {
         return -1;
     }
@@ -1537,6 +1540,7 @@ int kira_ns_format_id_map(uint32_t inside_id,
     int n = snprintf(out_buf, out_size, "%u %u %u\n",
                      inside_id, outside_id, length);
     if (n < 0 || (size_t)n >= out_size) {
+        out_buf[0] = '\0';
         return -1;
     }
     return n;
@@ -2981,16 +2985,86 @@ static int parse_u32_decimal(const char **cursor, uint32_t max_val, uint32_t *ou
 }
 
 /*
+ * Contract: parse_id_map_line
+ *   requires:   line != NULL && out_inside != NULL && out_outside != NULL && out_len != NULL.
+ *   ensures:    strictly parses "<inside_id> <outside_id> <length>[\n]" as unsigned base-10
+ *               uint32_t values with no sign/prefix/trailing garbage, length > 0, and no
+ *               uint32_t range wraparound; zeroes outputs on error and returns 0 or -1.
+ *   terminates: always (bounded by line length).
+ *   effects:    writes *out_inside, *out_outside, *out_len.
+ */
+static int parse_id_map_line(const char *line,
+                             uint32_t *out_inside,
+                             uint32_t *out_outside,
+                             uint32_t *out_len) {
+    if (out_inside != NULL) {
+        *out_inside = 0U;
+    }
+    if (out_outside != NULL) {
+        *out_outside = 0U;
+    }
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if (line == NULL || out_inside == NULL || out_outside == NULL || out_len == NULL) {
+        return -1;
+    }
+
+    const char *p = line;
+    uint32_t inside = 0U;
+    uint32_t outside = 0U;
+    uint32_t len = 0U;
+
+    if (parse_u32_decimal(&p, UINT32_MAX, &inside) != 0 || *p != ' ') {
+        return -1;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    if (parse_u32_decimal(&p, UINT32_MAX, &outside) != 0 || *p != ' ') {
+        return -1;
+    }
+    while (*p == ' ') {
+        p++;
+    }
+    if (parse_u32_decimal(&p, UINT32_MAX, &len) != 0 || len == 0U) {
+        return -1;
+    }
+    if (*p == '\n') {
+        p++;
+    }
+    if (*p != '\0') {
+        return -1;
+    }
+    if (inside > UINT32_MAX - len || outside > UINT32_MAX - len) {
+        return -1;
+    }
+
+    *out_inside = inside;
+    *out_outside = outside;
+    *out_len = len;
+    return 0;
+}
+
+/*
  * Contract: parse_mountinfo_line
  *   requires:   line != NULL && entry != NULL.
  *   ensures:    parses one /proc/<pid>/mountinfo line strictly without sscanf overflow UB
- *               into *entry; returns 0 on valid line or -1.
+ *               into *entry; rejects control chars (except '\t'/'\n'), invalid shared/master
+ *               group IDs, and fs_type truncation; returns 0 on valid line or -1.
  *   terminates: always (bounded by line length).
  *   effects:    writes *entry.
  */
 static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) {
     if (line == NULL || entry == NULL || line[0] == '\0') {
         return -1;
+    }
+    for (size_t i = 0U; line[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)line[i];
+        if ((c < 0x20U && c != (unsigned char)'\t' && c != (unsigned char)'\n') ||
+            c == 0x7fU) {
+            return -1;
+        }
     }
     memset(entry, 0, sizeof(*entry));
 
@@ -3111,8 +3185,18 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
             break;
         }
         if (tlen >= 7U && strncmp(tok, "shared:", 7U) == 0) {
+            const char *gp = tok + 7U;
+            uint32_t gid_val = 0U;
+            if (parse_u32_decimal(&gp, UINT32_MAX, &gid_val) != 0 || gp != p) {
+                return -1;
+            }
             entry->is_shared = true;
         } else if (tlen >= 7U && strncmp(tok, "master:", 7U) == 0) {
+            const char *gp = tok + 7U;
+            uint32_t gid_val = 0U;
+            if (parse_u32_decimal(&gp, UINT32_MAX, &gid_val) != 0 || gp != p) {
+                return -1;
+            }
             entry->is_slave = true;
         } else if (tlen == 10U && strncmp(tok, "unbindable", 10U) == 0) {
             entry->is_unbindable = true;
@@ -3129,8 +3213,10 @@ static int parse_mountinfo_line(const char *line, kira_ns_mount_entry_t *entry) 
         }
         size_t flen = 0U;
         while (p[flen] != '\0' && p[flen] != ' ' &&
-               p[flen] != '\t' && p[flen] != '\n' &&
-               flen + 1U < sizeof(entry->fs_type)) {
+               p[flen] != '\t' && p[flen] != '\n') {
+            if (flen + 1U >= sizeof(entry->fs_type)) {
+                return -1;
+            }
             entry->fs_type[flen] = p[flen];
             flen++;
         }
@@ -3464,10 +3550,16 @@ kira_ns_guard_verdict_t kira_ns_lsm_anomaly_guard_i8(
     if (out_anomaly_mask != NULL) {
         *out_anomaly_mask = KIRA_NS_ANOMALY_NO_LSM | KIRA_NS_ANOMALY_UNISOLATED_NS;
     }
+    const uint32_t valid_lsm_mask =
+        KIRA_LSM_CAPABILITY | KIRA_LSM_APPARMOR | KIRA_LSM_SELINUX |
+        KIRA_LSM_YAMA | KIRA_LSM_LOCKDOWN | KIRA_LSM_LANDLOCK;
     if (lsm == NULL || profile == NULL ||
         deny_threshold < 1 || deny_threshold > 100 ||
         lsm->seccomp_mode > 2U ||
-        (profile->isolated_ns_mask & ~KIRA_NS_POLICY_HARDENED) != 0U) {
+        (lsm->active_lsm_mask & ~valid_lsm_mask) != 0U ||
+        (profile->isolated_ns_mask & ~KIRA_NS_POLICY_HARDENED) != 0U ||
+        (mounts != NULL && mounts->initialized &&
+         (mounts->entries == NULL || mounts->count > mounts->capacity))) {
         return KIRA_NS_GUARD_DENY;
     }
 
@@ -4095,6 +4187,53 @@ int kira_ns_hardening_selftest(void) {
         return -1;
     }
     unlink(bad_st_path);
+
+    /* 9. Strict id_map parser, format_id_map clear-on-error, mountinfo & guard metadata checks */
+    uint32_t pi_in = 0U, pi_out = 0U, pi_len = 0U;
+    if (parse_id_map_line("0 1000 1\n", &pi_in, &pi_out, &pi_len) != 0 ||
+        pi_in != 0U || pi_out != 1000U || pi_len != 1U ||
+        parse_id_map_line("0 1000 0\n", &pi_in, &pi_out, &pi_len) != -1 ||
+        parse_id_map_line("4294967295 0 1\n", &pi_in, &pi_out, &pi_len) != -1 ||
+        parse_id_map_line("0 4294967295 1\n", &pi_in, &pi_out, &pi_len) != -1 ||
+        parse_id_map_line("+0 1000 1\n", &pi_in, &pi_out, &pi_len) != -1 ||
+        parse_id_map_line("0 1000 1x\n", &pi_in, &pi_out, &pi_len) != -1 ||
+        parse_id_map_line(" 0 1000 1\n", &pi_in, &pi_out, &pi_len) != -1) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+
+    char clr_buf[16];
+    memcpy(clr_buf, "STALE", 6U);
+    if (kira_ns_format_id_map(0U, 1000U, 0U, clr_buf, sizeof(clr_buf)) != -1 ||
+        clr_buf[0] != '\0') {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+
+    kira_ns_mount_entry_t mi_tmp;
+    if (parse_mountinfo_line("1 0 0:1 / / rw shared:abc - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
+        parse_mountinfo_line("1 0 0:1 / / rw master: - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
+        parse_mountinfo_line("1 0 0:1 / / rw\r - tmpfs tmpfs rw\n", &mi_tmp) != -1 ||
+        parse_mountinfo_line(
+            "1 0 0:1 / / rw - aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa src rw\n",
+            &mi_tmp) != -1) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
+
+    kira_ns_lsm_status_t lsm_bad_bits = lsm_strong;
+    lsm_bad_bits.active_lsm_mask |= (1U << 30);
+    kira_ns_mount_table_t bad_mounts = priv_mounts;
+    bad_mounts.count = bad_mounts.capacity + 1U;
+    if (kira_ns_lsm_anomaly_guard_i8(&lsm_bad_bits, &hardened, &priv_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score != 100 ||
+        kira_ns_lsm_anomaly_guard_i8(&lsm_strong, &hardened, &bad_mounts, 40,
+                                     &anom_score, &anom_mask) != KIRA_NS_GUARD_DENY ||
+        anom_score != 100) {
+        kira_ns_mount_table_free(&priv_mounts);
+        return -1;
+    }
 
     kira_ns_mount_table_free(&priv_mounts);
 

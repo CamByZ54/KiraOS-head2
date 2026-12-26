@@ -1083,11 +1083,11 @@ static int bplist_check_dup_refs(const uint8_t *buf, uint64_t start,
     }
 
     /* Power-of-two open-addressed table at <= 50% load factor */
-    if (count > (UINT64_MAX >> 2u)) {
+    if (count > (UINT64_MAX >> 2u) || count > (uint64_t)(SIZE_MAX >> 1u)) {
         return KIRA_PLIST_ERR_OVERFLOW;
     }
     size_t cap = 128u;
-    size_t target = (size_t)(count * 2u);
+    size_t target = (size_t)count * 2u;
     while (cap < target) {
         if (cap > (SIZE_MAX >> 1u)) {
             return KIRA_PLIST_ERR_OVERFLOW;

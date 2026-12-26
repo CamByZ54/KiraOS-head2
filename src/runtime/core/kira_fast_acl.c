@@ -1851,6 +1851,15 @@ static kira_acl_decision_t kira_l3_hns_close(kira_l3_handle_ns_t *ns,
     return KIRA_ACL_DECISION_ALLOW;
 }
 
+/*
+ * Truss contract: kira_l3_hns_invalidate_epoch
+ *   requires:   ns initialized (no-op if NULL or bad magic).
+ *   ensures:    advances ns->token_epoch skipping 0 modulo 2^16; on 16-bit
+ *               wraparound, zeroes all allocated entries' cached token_epoch
+ *               so stale handles can never silently match a recycled epoch.
+ *   terminates: always (O(1) steady-state; O(bump_next) on wraparound).
+ *   effects:    mutates ns->token_epoch, audit state, and cached epochs on wrap.
+ */
 static void kira_l3_hns_invalidate_epoch(kira_l3_handle_ns_t *ns) {
     if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC) {
         return;
@@ -1858,11 +1867,25 @@ static void kira_l3_hns_invalidate_epoch(kira_l3_handle_ns_t *ns) {
     ns->token_epoch++;
     if ((ns->token_epoch & 0xFFFFU) == 0U) {
         ns->token_epoch++;
+        for (uint32_t s = 0U; s < ns->bump_next; ++s) {
+            kira_l3_handle_entry_t *e = kira_l3_hns_entry_ptr(ns, s);
+            if (e != NULL) {
+                e->token_epoch = 0U;
+            }
+        }
     }
     (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_EPOCH, 0ULL,
                                  ns->token_epoch, 0U, KIRA_ACL_DECISION_ALLOW);
 }
 
+/*
+ * Truss contract: kira_l3_hns_dir_bind
+ *   requires:   ns initialized, name non-empty NUL-terminated string.
+ *   ensures:    binds (silo_id, hash(name)) -> obj_id in primary or shadow
+ *               bucket if capacity permits; otherwise returns KIRA_ACL_ERR_ARGS.
+ *   terminates: always (O(strlen(name))).
+ *   effects:    appends one dir entry to ns->dir_slab and updates audit digest.
+ */
 static kira_acl_err_t kira_l3_hns_dir_bind(kira_l3_handle_ns_t *ns,
                                            uint32_t silo_id,
                                            const char *name,
@@ -1894,6 +1917,15 @@ static kira_acl_err_t kira_l3_hns_dir_bind(kira_l3_handle_ns_t *ns,
     return KIRA_ACL_OK;
 }
 
+/*
+ * Truss contract: kira_l3_hns_dir_lookup
+ *   requires:   ns initialized, name non-empty NUL-terminated string.
+ *   ensures:    returns true and populates out_obj_id/out_from_shadow iff a live
+ *               matching primary (same silo_id) or shadow entry is found; fails
+ *               closed on invalid args or dir_used > dir_capacity.
+ *   terminates: always (bounded by ns->dir_used per chain walk).
+ *   effects:    updates audit digest on match; writes optional outputs.
+ */
 static bool kira_l3_hns_dir_lookup(kira_l3_handle_ns_t *ns,
                                    uint32_t silo_id,
                                    const char *name,
@@ -1906,16 +1938,18 @@ static bool kira_l3_hns_dir_lookup(kira_l3_handle_ns_t *ns,
         *out_from_shadow = false;
     }
     if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC || name == NULL ||
-        name[0] == '\0' || ns->dir_slab.ptr == NULL) {
+        name[0] == '\0' || ns->dir_slab.ptr == NULL ||
+        ns->dir_used > ns->dir_capacity) {
         return false;
     }
     uint64_t hash = kira_l3_srm_fnv1a_bytes(name, strlen(name), KIRA_L3_SRM_CHAIN_SEED);
     uint32_t bucket = (uint32_t)(hash % (uint64_t)KIRA_L3_HNS_DIR_BUCKETS);
     const kira_l3_dir_entry_t *entries = (const kira_l3_dir_entry_t *)ns->dir_slab.ptr;
 
+    uint32_t steps = 0U;
     for (uint32_t idx = ns->dir_buckets[bucket];
-         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used;
-         idx = entries[idx].next_idx) {
+         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used && steps < ns->dir_used;
+         idx = entries[idx].next_idx, ++steps) {
         const kira_l3_dir_entry_t *de = &entries[idx];
         if ((de->flags & KIRA_L3_DIR_FLAG_LIVE) != 0U &&
             de->silo_id == silo_id && de->name_hash == hash) {
@@ -1928,9 +1962,10 @@ static bool kira_l3_hns_dir_lookup(kira_l3_handle_ns_t *ns,
         }
     }
 
+    steps = 0U;
     for (uint32_t idx = ns->shadow_buckets[bucket];
-         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used;
-         idx = entries[idx].next_idx) {
+         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used && steps < ns->dir_used;
+         idx = entries[idx].next_idx, ++steps) {
         const kira_l3_dir_entry_t *de = &entries[idx];
         if ((de->flags & KIRA_L3_DIR_FLAG_LIVE) != 0U &&
             (de->flags & KIRA_L3_DIR_FLAG_SHADOW) != 0U &&

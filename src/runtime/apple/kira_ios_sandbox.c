@@ -2190,7 +2190,14 @@ int kira_ios_sandbox_arena_add_rule(kira_ios_sandbox_arena_t *arena,
     }
     for (size_t i = 0U; i < tlen; i++) {
         unsigned char c = (unsigned char)target[i];
-        if (c < 0x20U || c == 0x7FU) {
+        if (ios_is_forbidden_path_byte(c) ||
+            (kind == KIRA_IOS_RULE_FS_PATH && ios_has_pct_bypass_at(target, i))) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+    }
+    if (kind == KIRA_IOS_RULE_FS_PATH) {
+        const char *scan = (target[0] == '/') ? (target + 1U) : target;
+        if (scan[0] == '\0' || ios_path_has_ctrl_or_traversal(scan, true, NULL) != 0) {
             return KIRA_IOS_SB_ERR_ARGS;
         }
     }
@@ -2294,11 +2301,16 @@ int kira_ios_sandbox_arena_add_app_group(kira_ios_sandbox_arena_t *arena,
         return rc;
     }
 
-    /* Fail closed if group_root canonicalized to a non-App-Group container root */
+    /* Fail closed if group_root canonicalized to a non-App-Group root or mismatched ID */
     {
         const char *canon_root = arena->paths[arena->path_count - 1U].root;
-        if (strncmp(canon_root, "/private/var/mobile/Containers/Shared/AppGroup/", 47U) != 0 &&
-            strncmp(canon_root, "/var/kira/ios/app-groups/", 25U) != 0) {
+        const char *root_id = NULL;
+        if (strncmp(canon_root, "/private/var/mobile/Containers/Shared/AppGroup/", 47U) == 0) {
+            root_id = canon_root + 47U;
+        } else if (strncmp(canon_root, "/var/kira/ios/app-groups/", 25U) == 0) {
+            root_id = canon_root + 25U;
+        }
+        if (!root_id || strcmp(root_id, group_id) != 0) {
             arena->path_count--;
             memset(&arena->paths[arena->path_count], 0, sizeof(arena->paths[0]));
             return KIRA_IOS_SB_ERR_ARGS;
@@ -5060,6 +5072,9 @@ static int ios_audit_ring_record(kira_ios_audit_ring_t *ring,
     if (!ring || !ring->entries || ring->capacity == 0U) {
         return KIRA_IOS_SB_ERR_ARGS;
     }
+    if (ring->write_idx == SIZE_MAX) {
+        return KIRA_IOS_SB_ERR_FULL;
+    }
     slot = ring->write_idx % ring->capacity;
     e = &ring->entries[slot];
     if (ring->count == ring->capacity) {
@@ -5111,6 +5126,9 @@ static int ios_audit_ring_verify_chain(const kira_ios_audit_ring_t *ring) {
         return (ring->tail_hash == KIRA_IOS_AUDIT_FNV_BASIS)
                    ? KIRA_IOS_SB_OK
                    : KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (ring->count > ring->write_idx) {
+        return KIRA_IOS_SB_ERR_DENIED;
     }
 
     start_idx = (ring->count == ring->capacity)

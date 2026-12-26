@@ -349,11 +349,17 @@ static int parse_mls_level_span(const char *str, size_t len, kira_selinux_mls_le
  *   terminates: O(strlen(str)).
  *   effects:    writes *out on KIRA_SELINUX_OK.
  */
+#define KIRA_SELINUX_MAX_MLS_STR 8192U
+
 int kira_selinux_parse_mls_level(const char *str, kira_selinux_mls_level_t *out) {
     if (!str || !out) {
         return KIRA_SELINUX_ERR_INVAL;
     }
-    return parse_mls_level_span(str, strlen(str), out);
+    size_t len = bounded_strnlen(str, KIRA_SELINUX_MAX_MLS_STR + 1U);
+    if (len > KIRA_SELINUX_MAX_MLS_STR) {
+        return KIRA_SELINUX_ERR_OVERFLOW;
+    }
+    return parse_mls_level_span(str, len, out);
 }
 
 /*
@@ -398,9 +404,12 @@ int kira_selinux_parse_ctx(const char *str, kira_selinux_ctx_t *out) {
     }
 
     const char *mls = c3 + 1;
-    size_t mls_len = strlen(mls);
+    size_t mls_len = bounded_strnlen(mls, KIRA_SELINUX_MAX_MLS_STR + 1U);
     if (mls_len == 0) {
         return KIRA_SELINUX_ERR_SYNTAX;
+    }
+    if (mls_len > KIRA_SELINUX_MAX_MLS_STR) {
+        return KIRA_SELINUX_ERR_OVERFLOW;
     }
 
     const char *dash = memchr(mls, '-', mls_len);
@@ -447,8 +456,12 @@ int kira_selinux_parse_ctx(const char *str, kira_selinux_ctx_t *out) {
  *   effects:    mutates buf and *pos on KIRA_SELINUX_OK.
  */
 static int append_fmt(char *buf, size_t buf_size, size_t *pos, const char *str) {
-    size_t n = strlen(str);
-    if (n >= buf_size || *pos >= buf_size - n) {
+    if (!buf || !pos || !str || buf_size == 0U || *pos >= buf_size) {
+        return KIRA_SELINUX_ERR_OVERFLOW;
+    }
+    size_t rem = buf_size - *pos;
+    size_t n = bounded_strnlen(str, rem);
+    if (n >= rem) {
         return KIRA_SELINUX_ERR_OVERFLOW;
     }
     memcpy(buf + *pos, str, n);
@@ -1227,7 +1240,8 @@ static int compile_fc_rule(const char *pattern,
     }
 
     memset(out_rule, 0, sizeof(*out_rule));
-    memcpy(out_rule->pattern, pattern, plen + 1);
+    memcpy(out_rule->pattern, pattern, plen);
+    out_rule->pattern[plen] = '\0';
     out_rule->ftype = ftype;
     out_rule->ctx = parsed;
     classify_pattern(out_rule->pattern, &out_rule->kind,
@@ -3270,6 +3284,14 @@ int8_t kira_selinux_lsm_syscall_guard_i8(const kira_selinux_te_arena_t *te_arena
         return score;
     }
 
+    if (eval->is_unconfined_domain) {
+        out_decision->allowed = false;
+        out_decision->permissive_rejected = true;
+        out_decision->denied_mask = eval->requested_perms;
+        out_decision->err = KIRA_SELINUX_ERR_PERMISSIVE;
+        return score;
+    }
+
     if (!eval->enforcing || max_anomaly_score < 0 || score > max_anomaly_score) {
         out_decision->allowed = false;
         out_decision->denied_mask = eval->requested_perms;
@@ -3639,6 +3661,30 @@ int kira_selinux_selftest(void) {
         kira_selinux_sidtab_destroy(&sidtab);
         kira_selinux_te_arena_destroy(&te_arena);
         return -41;
+    }
+
+    kira_selinux_lsm_eval_t unconf_eval = clean_eval;
+    unconf_eval.is_unconfined_domain = true;
+    if (kira_selinux_lsm_syscall_guard_i8(&te_arena, &unconf_eval, 127, &dec) < 32 ||
+        dec.allowed || !dec.permissive_rejected || dec.err != KIRA_SELINUX_ERR_PERMISSIVE) {
+        kira_selinux_avc_arena_destroy(&avc);
+        kira_selinux_sidtab_destroy(&sidtab);
+        kira_selinux_te_arena_destroy(&te_arena);
+        return -49;
+    }
+
+    {
+        char big_mls[KIRA_SELINUX_MAX_MLS_STR + 8U];
+        memset(big_mls, '0', sizeof(big_mls) - 1U);
+        big_mls[0] = 's';
+        big_mls[sizeof(big_mls) - 1U] = '\0';
+        kira_selinux_mls_level_t tmp_lvl;
+        if (kira_selinux_parse_mls_level(big_mls, &tmp_lvl) != KIRA_SELINUX_ERR_OVERFLOW) {
+            kira_selinux_avc_arena_destroy(&avc);
+            kira_selinux_sidtab_destroy(&sidtab);
+            kira_selinux_te_arena_destroy(&te_arena);
+            return -50;
+        }
     }
 
     if (kira_selinux_fc_arena_init(&fc_arena, 16U) != KIRA_SELINUX_OK) {

@@ -808,7 +808,10 @@ static void aks_view_record_audit(aks_store_view_t *view,
     }
     size_t idx = *view->audit_head % view->audit_capacity;
     kira_aks_audit_entry_t *e = &view->audit_log[idx];
-    e->seq = ++(*view->audit_seq);
+    if (*view->audit_seq < UINT64_MAX) {
+        (*view->audit_seq)++;
+    }
+    e->seq = *view->audit_seq;
     e->timestamp_sec = timestamp_sec;
     e->op = op;
     e->domain = domain;
@@ -895,6 +898,7 @@ static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
     }
     char query[KIRA_AKS_MAX_ALIAS_LEN];
     if (!aks_copy_query_alias(alias, query)) {
+        kira_aks_zeroize(query, sizeof(query));
         return -1;
     }
     ssize_t found = -1;
@@ -910,6 +914,7 @@ static ssize_t aks_find_slot_ns(const kira_aks_key_entry_t *keys,
             }
         }
     }
+    kira_aks_zeroize(query, sizeof(query));
     return found;
 }
 
@@ -946,6 +951,7 @@ static void aks_alias_exists_other_scope(const kira_aks_key_entry_t *keys,
                 }
             }
         }
+        kira_aks_zeroize(query, sizeof(query));
     }
     if (out_other_uid != NULL) {
         *out_other_uid = other_uid;
@@ -1114,9 +1120,11 @@ static bool aks_verify_key_blob_digest(const uint8_t root_attest_key[KIRA_AKS_DI
     if (root_attest_key == NULL || entry == NULL) {
         return false;
     }
-    if (entry->sealed_key_len == 0U ||
+    if (entry->key_handle == 0U ||
+        entry->sealed_key_len == 0U ||
         entry->sealed_key_len > KIRA_AKS_MAX_SEALED_KEY_LEN ||
         !aks_valid_domain(entry->domain) ||
+        !aks_valid_alias(entry->alias) ||
         !aks_valid_attrs(&entry->attrs)) {
         return false;
     }
@@ -1352,6 +1360,10 @@ static bool aks_validate_der_bounds(const uint8_t *buf, uint16_t len) {
         if (!aks_parse_der_tlv_len(buf, (size_t)len, pos, &inner_hdr, &inner_body)) {
             return false;
         }
+        size_t rem = (size_t)len - pos;
+        if (inner_hdr > rem || inner_body > (rem - inner_hdr)) {
+            return false;
+        }
         pos += inner_hdr + inner_body;
     }
     return pos == (size_t)len;
@@ -1531,6 +1543,9 @@ static kira_aks_status_t aks_view_register_key_ns(aks_store_view_t *view,
     entry->alias[alias_len] = '\0';
     if (*view->next_handle == 0U) {
         *view->next_handle = 1U;
+    }
+    if (*view->next_handle == UINT64_MAX) {
+        return KIRA_AKS_ERR_FULL;
     }
     entry->key_handle = (*view->next_handle)++;
     entry->created_at_sec = now_sec;
@@ -2018,9 +2033,13 @@ static kira_aks_status_t aks_view_authorize_op_ns(aks_store_view_t *view,
         decision->remaining_uses = entry->remaining_uses_this_boot;
     }
 
-    entry->total_uses++;
+    if (entry->total_uses < UINT64_MAX) {
+        entry->total_uses++;
+    }
     entry->last_used_sec = now_sec;
-    (*view->auth_allow_count)++;
+    if (*view->auth_allow_count < UINT64_MAX) {
+        (*view->auth_allow_count)++;
+    }
 
     decision->allowed = true;
     decision->reason = KIRA_AKS_DENY_NONE;
@@ -2986,9 +3005,12 @@ kira_aks_status_t kira_aks_vault_init_with_seed(kira_aks_vault_t *vault,
         return KIRA_AKS_ERR_FULL;
     }
     if (!kira_huge_truss_buf_valid(&vault->arena, arena_bytes)) {
-        if (vault->arena.ptr != NULL && vault->arena.mapped_len > 0U &&
-            kira_huge_truss_range_valid(vault->arena.ptr, vault->arena.mapped_len)) {
-            kira_aks_zeroize(vault->arena.ptr, vault->arena.mapped_len);
+        size_t wipe_len = (vault->arena.mapped_len > 0U)
+                              ? vault->arena.mapped_len
+                              : arena_bytes;
+        if (vault->arena.ptr != NULL && wipe_len > 0U &&
+            kira_huge_truss_range_valid(vault->arena.ptr, wipe_len)) {
+            kira_aks_zeroize(vault->arena.ptr, wipe_len);
         }
         kira_huge_free(&vault->arena);
         return KIRA_AKS_ERR_INVAL;
@@ -3742,6 +3764,33 @@ int8_t kira_aks_vault_score_anomaly_i8(const kira_aks_vault_t *vault,
         vault->key_capacity == 0U ||
         vault->key_capacity > (vault->arena_bytes / sizeof(kira_aks_key_entry_t))) {
         return (int8_t)127;
+    }
+    uintptr_t arena_base = (uintptr_t)vault->arena.ptr;
+    uintptr_t arena_end = arena_base + vault->arena_bytes;
+    if (arena_end < arena_base) {
+        return (int8_t)127;
+    }
+    if (vault->attest_capacity > 0U) {
+        if (vault->attestations == NULL ||
+            vault->attest_capacity > (vault->arena_bytes / sizeof(kira_aks_attestation_t))) {
+            return (int8_t)127;
+        }
+        uintptr_t att_base = (uintptr_t)vault->attestations;
+        size_t att_bytes = vault->attest_capacity * sizeof(kira_aks_attestation_t);
+        if (att_base < arena_base || att_base > arena_end || att_bytes > (size_t)(arena_end - att_base)) {
+            return (int8_t)127;
+        }
+    }
+    if (vault->audit_capacity > 0U) {
+        if (vault->audit_log == NULL ||
+            vault->audit_capacity > (vault->arena_bytes / sizeof(kira_aks_audit_entry_t))) {
+            return (int8_t)127;
+        }
+        uintptr_t aud_base = (uintptr_t)vault->audit_log;
+        size_t aud_bytes = vault->audit_capacity * sizeof(kira_aks_audit_entry_t);
+        if (aud_base < arena_base || aud_base > arena_end || aud_bytes > (size_t)(arena_end - aud_base)) {
+            return (int8_t)127;
+        }
     }
     aks_store_view_t view = aks_view_from_vault((kira_aks_vault_t *)(uintptr_t)vault);
     return aks_view_score_anomaly_i8(&view, domain, uid, namespace_id,

@@ -440,7 +440,7 @@ int kira_ll_normalize_path(const char *raw_path, char *out_buf, size_t out_cap, 
             }
             /* Reject percent-encoded NUL ("%00"), dot ("%2e"), slash ("%2f"),
              * and backslash ("%5c") smuggling bytes (case-insensitive). */
-            if (uc == (unsigned char)'%' && p[1] != '\0') {
+            if (uc == (unsigned char)'%' && p[1] != '\0' && p[2] != '\0') {
                 unsigned char h1 = kira_ll_ascii_tolower((unsigned char)p[1]);
                 unsigned char h2 = kira_ll_ascii_tolower((unsigned char)p[2]);
                 if ((h1 == '0' && h2 == '0') ||
@@ -1117,6 +1117,8 @@ bool kira_ll_domain_arena_valid(const kira_ll_domain_arena_t *arena) {
             arena->arena_mapped_len < sizeof(kira_ll_domain_t)) {
             return false;
         }
+    } else if (!kira_huge_truss_range_valid(arena->arena_ptr, sizeof(kira_ll_domain_t))) {
+        return false;
     }
     return true;
 }
@@ -1194,6 +1196,9 @@ static const kira_ll_flag_entry_t KIRA_LL_SCOPE_FLAG_TABLE[] = {
  *   effects:    writes *out_mask on KIRA_LL_OK.
  */
 static int kira_ll_parse_fs_rights_expr(const char *expr, size_t len, uint64_t *out_mask) {
+    if (out_mask == NULL || (expr == NULL && len > 0U)) {
+        return KIRA_LL_ERR_ARGS;
+    }
     uint64_t mask = 0ULL;
     size_t i = 0U;
 
@@ -1249,6 +1254,9 @@ static int kira_ll_parse_fs_rights_expr(const char *expr, size_t len, uint64_t *
  *   effects:    writes *out_mask on KIRA_LL_OK.
  */
 static int kira_ll_parse_net_rights_expr(const char *expr, size_t len, uint64_t *out_mask) {
+    if (out_mask == NULL || (expr == NULL && len > 0U)) {
+        return KIRA_LL_ERR_ARGS;
+    }
     uint64_t mask = 0ULL;
     size_t i = 0U;
 
@@ -1302,6 +1310,9 @@ static int kira_ll_parse_net_rights_expr(const char *expr, size_t len, uint64_t 
  *   effects:    writes *out_mask on KIRA_LL_OK.
  */
 static int kira_ll_parse_scope_expr(const char *expr, size_t len, uint64_t *out_mask) {
+    if (out_mask == NULL || (expr == NULL && len > 0U)) {
+        return KIRA_LL_ERR_ARGS;
+    }
     uint64_t mask = 0ULL;
     size_t i = 0U;
 
@@ -1355,18 +1366,20 @@ static int kira_ll_parse_scope_expr(const char *expr, size_t len, uint64_t *out_
  *   effects:    writes *out_val on true.
  */
 static bool kira_ll_parse_u32(const char *s, size_t len, uint32_t *out_val) {
-    if (len == 0U) {
+    if (out_val == NULL || s == NULL || len == 0U) {
         return false;
     }
     uint64_t acc = 0ULL;
     for (size_t i = 0; i < len; ++i) {
-        if (!isdigit((unsigned char)s[i])) {
+        unsigned char uc = (unsigned char)s[i];
+        if (uc < (unsigned char)'0' || uc > (unsigned char)'9') {
             return false;
         }
-        acc = acc * 10ULL + (uint64_t)(s[i] - '0');
-        if (acc > 0xFFFFFFFFULL) {
+        uint64_t digit = (uint64_t)(uc - (unsigned char)'0');
+        if (acc > (0xFFFFFFFFULL - digit) / 10ULL) {
             return false;
         }
+        acc = acc * 10ULL + digit;
     }
     *out_val = (uint32_t)acc;
     return true;
@@ -1654,8 +1667,9 @@ static int kira_ll_format_flags(uint64_t rights,
         if ((rights & table[i].mask) != 0ULL) {
             const char *name = table[i].name;
             size_t name_len = strlen(name);
-            size_t need = name_len + (first ? 0U : 1U);
-            if (need >= (buf_cap - pos)) {
+            size_t sep = first ? 0U : 1U;
+            if (pos >= buf_cap || name_len > SIZE_MAX - sep ||
+                (name_len + sep) >= (buf_cap - pos)) {
                 buf[0] = '\0';
                 return KIRA_LL_ERR_BUFSIZE;
             }
@@ -2975,6 +2989,24 @@ int kira_ll_enforce_ruleset(const kira_ll_ruleset_t *rs,
         return require_landlock ? KIRA_LL_ERR_UNSUPPORTED_ABI : plan_rc;
     }
 
+    {
+        kira_ll_syscall_event_t load_ev;
+        memset(&load_ev, 0, sizeof(load_ev));
+        load_ev.op = KIRA_LL_OP_RULESET_LOAD;
+        load_ev.decision = KIRA_LL_ALLOW;
+        load_ev.req_rights = plan.effective_fs;
+        load_ev.abi_version = (int32_t)kernel_abi;
+        load_ev.require_landlock = require_landlock;
+        kira_ll_anomaly_verdict_t verdict;
+        int anom_rc = kira_ll_eval_syscall_anomaly(&load_ev, 0U, &verdict);
+        if (anom_rc == KIRA_LL_ERR_ANOMALY || verdict.block) {
+            if (out_plan != NULL) {
+                *out_plan = plan;
+            }
+            return KIRA_LL_ERR_ANOMALY;
+        }
+    }
+
 #if defined(__linux__) && defined(SYS_landlock_create_ruleset) && \
     defined(SYS_landlock_add_rule) && defined(SYS_landlock_restrict_self)
     struct kira_ll_kernel_ruleset_attr attr;
@@ -3547,6 +3579,10 @@ int kira_ll_audit_table_init(kira_ll_audit_table_t *tbl, size_t min_bytes) {
     }
 
     size_t effective_bytes = (arena.mapped_len > 0U) ? arena.mapped_len : req_bytes;
+    if (!kira_huge_truss_range_valid(arena.ptr, effective_bytes)) {
+        kira_huge_free(&arena);
+        return KIRA_LL_ERR_BUFSIZE;
+    }
     size_t cap = effective_bytes / sizeof(kira_ll_audit_entry_t);
     if (cap == 0U) {
         kira_huge_free(&arena);

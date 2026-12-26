@@ -474,7 +474,9 @@ static int parse_macho_header64(const uint8_t hdr[KIRA_MACHO_HEADER64_SIZE],
     out->flags         = read_u32(hdr + 24, be);
     out->reserved      = read_u32(hdr + 28, be);
 
-    if (out->filetype == 0U || out->filetype > KIRA_MACHO_MH_KEXT_BUNDLE) {
+    if (out->cputype == 0U ||
+        out->filetype == 0U ||
+        out->filetype > KIRA_MACHO_MH_KEXT_BUNDLE) {
         return KIRA_MACHO_ERR_HEADER;
     }
     if (out->ncmds > KIRA_MACHO_MAX_LOAD_CMDS) {
@@ -2037,6 +2039,13 @@ static int finalize_exec_arena_entry_and_wx(const kira_macho_slice_t *slice,
                     kira_macho_free_exec_arena(out_arena);
                     return KIRA_MACHO_ERR_WX_VIOLATION;
                 }
+                if ((slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64 ||
+                     slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64_32 ||
+                     slice->cputype == KIRA_MACHO_CPU_TYPE_POWERPC64) &&
+                    (slice->unixthread_pc & 3ULL) != 0ULL) {
+                    kira_macho_free_exec_arena(out_arena);
+                    return KIRA_MACHO_ERR_MAIN_BOUNDS;
+                }
                 out_arena->entry_vaddr     = slice->unixthread_pc;
                 out_arena->entry_arena_off = out_arena->entry_vaddr - vm_base;
                 out_arena->has_entry       = true;
@@ -3501,6 +3510,12 @@ static int kira_macho_validate_arena_layout(const kira_macho_slice_t *slice,
                 if ((seg->initprot & KIRA_MACHO_VM_PROT_EXECUTE) == 0U ||
                     (seg->initprot & KIRA_MACHO_VM_PROT_WRITE) != 0U) {
                     return KIRA_MACHO_ERR_WX_VIOLATION;
+                }
+                if ((slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64 ||
+                     slice->cputype == KIRA_MACHO_CPU_TYPE_ARM64_32 ||
+                     slice->cputype == KIRA_MACHO_CPU_TYPE_POWERPC64) &&
+                    (candidate & 3ULL) != 0ULL) {
+                    return KIRA_MACHO_ERR_MAIN_BOUNDS;
                 }
                 entry_vaddr = candidate;
                 has_entry = true;

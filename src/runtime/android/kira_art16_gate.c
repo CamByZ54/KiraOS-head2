@@ -63,6 +63,12 @@ _Static_assert(sizeof(kira_art16_lsm_event_t) + sizeof(kira_art16_lsm_verdict_t)
 #define KIRA_DEX_ENDIAN_TAG    0x12345678U
 #define KIRA_DEX_VER_MIN       35U
 #define KIRA_DEX_VER_MAX       41U
+#define KIRA_DEX_STR_ID_SIZE   4U
+#define KIRA_DEX_TYPE_ID_SIZE  4U
+#define KIRA_DEX_PROTO_ID_SIZE 12U
+#define KIRA_DEX_FIELD_ID_SIZE 8U
+#define KIRA_DEX_METH_ID_SIZE  8U
+#define KIRA_DEX_CLASS_DEF_SZ  32U
 
 /*
  * Contract: art16_open_nofollow_ro
@@ -444,6 +450,29 @@ static bool art16_buf_is_2m_16k_tiered(const kira_huge_buf_t *buf, size_t min_by
 }
 
 /*
+ * Contract: art16_sat_add_score
+ *   requires:   none.
+ *   ensures:    returns (base + delta) saturated to [0, 127] without signed
+ *               overflow (0 float, 0 B .bss).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int32_t art16_sat_add_score(int32_t base, int32_t delta) {
+    if (base <= 0) {
+        base = 0;
+    } else if (base >= 127) {
+        return 127;
+    }
+    if (delta <= 0) {
+        return (delta < -base) ? 0 : (base + delta);
+    }
+    if (delta > 127 - base) {
+        return 127;
+    }
+    return base + delta;
+}
+
+/*
  * Contract: art16_huge_latency_risk_i8
  *   requires:   buf may be NULL; min_bytes >= 0.
  *   ensures:    returns 0-float INT8 TLB/alignment latency risk score in [0, 127]:
@@ -460,20 +489,15 @@ static int8_t art16_huge_latency_risk_i8(const kira_huge_buf_t *buf, size_t min_
     }
     int32_t risk = 0;
     if (!kira_huge_truss_is_aligned(buf->ptr, (size_t)KIRA_ART16_PAGE_SIZE)) {
-        risk += 48;
+        risk = art16_sat_add_score(risk, 48);
     }
     if (min_bytes >= KIRA_HUGEPAGE_SIZE) {
         if (!art16_buf_is_2m_16k_tiered(buf, min_bytes)) {
-            risk += 32;
+            risk = art16_sat_add_score(risk, 32);
         }
         if (!buf->hugepage_hint) {
-            risk += 16;
+            risk = art16_sat_add_score(risk, 16);
         }
-    }
-    if (risk < 0) {
-        risk = 0;
-    } else if (risk > 127) {
-        risk = 127;
     }
     return (int8_t)risk;
 }
@@ -854,13 +878,17 @@ kira_art16_status_t kira_art16_verify_apk_so_offset(uint64_t zip_data_offset,
     return KIRA_ART16_OK;
 }
 
+static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t len);
+
 /*
  * Contract: kira_art16_verify_apk_with_table
  *   requires:   apk != NULL, len >= KIRA_ZIP_LFH_SIZE, table may be NULL, out may be NULL.
  *   ensures:    walks ZIP Local File Headers without arbitrary size caps, rejects unsafe
  *               paths/truncated/Zip64-streaming entries, verifies every .so is
- *               STORED, 16 KiB-aligned, and passes kira_art16_verify_elf64_strict,
- *               and records verified entries into *table if non-NULL.
+ *               STORED, 16 KiB-aligned, CRC32-valid, and passes kira_art16_verify_elf64_strict,
+ *               validates embedded .dex (4-byte aligned, CRC32-valid, full DEX header &
+ *               optional Adler32 when STORED; non-encrypted bounded DEFLAT otherwise) and
+ *               STORED .vdex/.odex entries, and records entries into *table if non-NULL.
  *   terminates: bounded by min(KIRA_ART16_APK_MAX_ENTRIES, len / 30) and phnum^2.
  *   effects:    writes *out if non-NULL; appends records to *table if non-NULL.
  */
@@ -1021,6 +1049,97 @@ kira_art16_status_t kira_art16_verify_apk_with_table(const uint8_t *apk,
                     *out = rep;
                 }
                 return so_rc;
+            }
+        } else if (art16_suffix_eq(name, (size_t)name_len, ".dex", 4U)) {
+            kira_art16_status_t dex_rc = KIRA_ART16_ERR_ODEX_CORRUPT;
+            if ((gp_flags & 0x0001U) == 0U) {
+                if (method == KIRA_ZIP_METHOD_STORED) {
+                    if (comp_sz == uncomp_sz &&
+                        comp_sz >= KIRA_DEX_HEADER_SIZE &&
+                        ((data_off & 3U) == 0U) &&
+                        kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
+                        dex_rc = art16_verify_dex_header(apk + data_off, (size_t)comp_sz);
+                    }
+                } else if (method == KIRA_ZIP_METHOD_DEFLAT) {
+                    if (comp_sz > 0U && uncomp_sz >= KIRA_DEX_HEADER_SIZE) {
+                        dex_rc = KIRA_ART16_OK;
+                    }
+                }
+            }
+            if (table != NULL) {
+                kira_art16_scan_entry_t rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.data_offset = (uint64_t)data_off;
+                rec.uncomp_size = (uint64_t)uncomp_sz;
+                rec.comp_size   = comp_sz;
+                rec.method      = method;
+                rec.kind        = (uint8_t)KIRA_ART16_ENTRY_ODEX;
+                rec.aligned_16k = (((uint64_t)data_off & (uint64_t)KIRA_ART16_PAGE_MASK) == 0ULL) ? 1U : 0U;
+                rec.status      = dex_rc;
+                (void)art16_scan_table_push(table, &rec);
+            }
+            if (dex_rc != KIRA_ART16_OK) {
+                rep.status = dex_rc;
+                if (out != NULL) {
+                    *out = rep;
+                }
+                return dex_rc;
+            }
+        } else if (art16_suffix_eq(name, (size_t)name_len, ".vdex", 5U) &&
+                   method == KIRA_ZIP_METHOD_STORED) {
+            kira_art16_status_t vdex_rc = KIRA_ART16_ERR_VDEX_CORRUPT;
+            if ((gp_flags & 0x0001U) == 0U &&
+                comp_sz == uncomp_sz &&
+                comp_sz >= KIRA_ART16_VDEX_HEADER_SIZE &&
+                kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
+                vdex_rc = kira_art16_verify_vdex_header(apk + data_off, (size_t)comp_sz, NULL);
+            }
+            if (table != NULL) {
+                kira_art16_scan_entry_t rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.data_offset = (uint64_t)data_off;
+                rec.uncomp_size = (uint64_t)uncomp_sz;
+                rec.comp_size   = comp_sz;
+                rec.method      = method;
+                rec.kind        = (uint8_t)KIRA_ART16_ENTRY_VDEX;
+                rec.aligned_16k = (((uint64_t)data_off & (uint64_t)KIRA_ART16_PAGE_MASK) == 0ULL) ? 1U : 0U;
+                rec.status      = vdex_rc;
+                (void)art16_scan_table_push(table, &rec);
+            }
+            if (vdex_rc != KIRA_ART16_OK) {
+                rep.status = vdex_rc;
+                if (out != NULL) {
+                    *out = rep;
+                }
+                return vdex_rc;
+            }
+        } else if (art16_suffix_eq(name, (size_t)name_len, ".odex", 5U) &&
+                   method == KIRA_ZIP_METHOD_STORED) {
+            kira_art16_status_t odex_rc = KIRA_ART16_ERR_ODEX_CORRUPT;
+            if ((gp_flags & 0x0001U) == 0U &&
+                comp_sz == uncomp_sz &&
+                comp_sz >= KIRA_ART16_OAT_HEADER_SIZE &&
+                kira_art16_crc32(apk + data_off, (size_t)comp_sz) == lfh_crc32) {
+                odex_rc = kira_art16_verify_odex_header(apk + data_off, (size_t)comp_sz, NULL);
+            }
+            if (table != NULL) {
+                kira_art16_scan_entry_t rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.data_offset = (uint64_t)data_off;
+                rec.uncomp_size = (uint64_t)uncomp_sz;
+                rec.comp_size   = comp_sz;
+                rec.method      = method;
+                rec.kind        = (uint8_t)KIRA_ART16_ENTRY_ODEX;
+                rec.aligned_16k = (((uint64_t)data_off & (uint64_t)KIRA_ART16_PAGE_MASK) == 0ULL) ? 1U : 0U;
+                rec.status      = odex_rc;
+                (void)art16_scan_table_push(table, &rec);
+            }
+            if (odex_rc != KIRA_ART16_OK) {
+                rep.status = odex_rc;
+                if (out != NULL) {
+                    *out = rep;
+                }
+                return odex_rc;
             }
         } else if (table != NULL) {
             uint8_t kind = (uint8_t)KIRA_ART16_ENTRY_OTHER;
@@ -1194,13 +1313,61 @@ kira_art16_status_t kira_art16_verify_dm_header(const uint8_t *dm,
 }
 
 /*
+ * Contract: art16_adler32
+ *   requires:   data != NULL when len > 0 (returns 1 if len == 0).
+ *   ensures:    returns standard RFC 1950 / DEX Adler32 checksum over data[0..len).
+ *   terminates: O(len).
+ *   effects:    none (pure, 0 B .bss).
+ */
+static uint32_t art16_adler32(const uint8_t *data, size_t len) {
+    if (data == NULL || len == 0U) {
+        return 1U;
+    }
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    for (size_t i = 0U; i < len; ++i) {
+        s1 = (s1 + (uint32_t)data[i]) % 65521U;
+        s2 = (s2 + s1) % 65521U;
+    }
+    return (s2 << 16) | s1;
+}
+
+/*
+ * Contract: art16_dex_table_bounds_ok
+ *   requires:   file_size >= KIRA_DEX_HEADER_SIZE, elem_size > 0.
+ *   ensures:    returns true if count == 0, or if off >= KIRA_DEX_HEADER_SIZE,
+ *               4-byte aligned, count * elem_size does not overflow uint32_t,
+ *               and [off, off + count * elem_size) lies within file_size.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool art16_dex_table_bounds_ok(uint32_t file_size,
+                                      uint32_t count,
+                                      uint32_t off,
+                                      uint32_t elem_size) {
+    if (count == 0U) {
+        return true;
+    }
+    if (elem_size == 0U ||
+        off < KIRA_DEX_HEADER_SIZE ||
+        (off & 3U) != 0U ||
+        off > file_size) {
+        return false;
+    }
+    if (count > (file_size - off) / elem_size) {
+        return false;
+    }
+    return true;
+}
+
+/*
  * Contract: art16_verify_dex_header
  *   requires:   dex != NULL, len > 0.
  *   ensures:    validates "dex\n" magic, 3-digit ASCII version in [035, 041],
- *               header_size == 0x70, little-endian tag 0x12345678, and
- *               overflow-safe file_size/link/map bounds within len
- *               (including link_off >= KIRA_DEX_HEADER_SIZE when link_size != 0).
- *   terminates: O(1).
+ *               header_size == 0x70, little-endian tag 0x12345678,
+ *               overflow-safe file_size/link/map/directory/data bounds within len,
+ *               and Adler32 checksum over dex[12..file_size) when non-zero.
+ *   terminates: O(file_size) when checksum != 0, O(1) otherwise.
  *   effects:    none (pure).
  */
 static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t len) {
@@ -1219,12 +1386,27 @@ static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t le
         dex_ver < KIRA_DEX_VER_MIN || dex_ver > KIRA_DEX_VER_MAX) {
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
-    uint32_t file_size   = art16_rd32le(dex + 32U);
-    uint32_t header_size = art16_rd32le(dex + 36U);
-    uint32_t endian_tag  = art16_rd32le(dex + 40U);
-    uint32_t link_size   = art16_rd32le(dex + 44U);
-    uint32_t link_off    = art16_rd32le(dex + 48U);
-    uint32_t map_off     = art16_rd32le(dex + 52U);
+    uint32_t checksum      = art16_rd32le(dex + 8U);
+    uint32_t file_size     = art16_rd32le(dex + 32U);
+    uint32_t header_size   = art16_rd32le(dex + 36U);
+    uint32_t endian_tag    = art16_rd32le(dex + 40U);
+    uint32_t link_size     = art16_rd32le(dex + 44U);
+    uint32_t link_off      = art16_rd32le(dex + 48U);
+    uint32_t map_off       = art16_rd32le(dex + 52U);
+    uint32_t str_ids_sz    = art16_rd32le(dex + 56U);
+    uint32_t str_ids_off   = art16_rd32le(dex + 60U);
+    uint32_t type_ids_sz   = art16_rd32le(dex + 64U);
+    uint32_t type_ids_off  = art16_rd32le(dex + 68U);
+    uint32_t proto_ids_sz  = art16_rd32le(dex + 72U);
+    uint32_t proto_ids_off = art16_rd32le(dex + 76U);
+    uint32_t field_ids_sz  = art16_rd32le(dex + 80U);
+    uint32_t field_ids_off = art16_rd32le(dex + 84U);
+    uint32_t meth_ids_sz   = art16_rd32le(dex + 88U);
+    uint32_t meth_ids_off  = art16_rd32le(dex + 92U);
+    uint32_t class_defs_sz = art16_rd32le(dex + 96U);
+    uint32_t class_defs_of = art16_rd32le(dex + 100U);
+    uint32_t data_size     = art16_rd32le(dex + 104U);
+    uint32_t data_off      = art16_rd32le(dex + 108U);
 
     if (header_size != KIRA_DEX_HEADER_SIZE ||
         endian_tag != KIRA_DEX_ENDIAN_TAG ||
@@ -1239,6 +1421,24 @@ static kira_art16_status_t art16_verify_dex_header(const uint8_t *dex, size_t le
     }
     if (map_off != 0U &&
         (map_off < KIRA_DEX_HEADER_SIZE || map_off >= file_size || (map_off & 3U) != 0U)) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (!art16_dex_table_bounds_ok(file_size, str_ids_sz, str_ids_off, KIRA_DEX_STR_ID_SIZE) ||
+        !art16_dex_table_bounds_ok(file_size, type_ids_sz, type_ids_off, KIRA_DEX_TYPE_ID_SIZE) ||
+        !art16_dex_table_bounds_ok(file_size, proto_ids_sz, proto_ids_off, KIRA_DEX_PROTO_ID_SIZE) ||
+        !art16_dex_table_bounds_ok(file_size, field_ids_sz, field_ids_off, KIRA_DEX_FIELD_ID_SIZE) ||
+        !art16_dex_table_bounds_ok(file_size, meth_ids_sz, meth_ids_off, KIRA_DEX_METH_ID_SIZE) ||
+        !art16_dex_table_bounds_ok(file_size, class_defs_sz, class_defs_of, KIRA_DEX_CLASS_DEF_SZ)) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (data_size != 0U &&
+        (data_off < KIRA_DEX_HEADER_SIZE || data_off > file_size ||
+         (data_off & 3U) != 0U || (data_size & 3U) != 0U ||
+         data_size > file_size - data_off)) {
+        return KIRA_ART16_ERR_ODEX_CORRUPT;
+    }
+    if (checksum != 0U &&
+        art16_adler32(dex + 12U, (size_t)(file_size - 12U)) != checksum) {
         return KIRA_ART16_ERR_ODEX_CORRUPT;
     }
     return KIRA_ART16_OK;
@@ -1804,31 +2004,26 @@ int8_t kira_art16_score_anomaly_i8(const kira_art16_report_t *rep) {
     }
     int32_t score = 0;
     if (!rep->p_align_congruent) {
-        score += 48;
+        score = art16_sat_add_score(score, 48);
     }
     if (rep->cross_segment_overlap) {
-        score += 48;
+        score = art16_sat_add_score(score, 48);
     }
     if (!rep->relro_aligned) {
-        score += 32;
+        score = art16_sat_add_score(score, 32);
     }
     if (!rep->wx_compliant) {
-        score += 48;
+        score = art16_sat_add_score(score, 48);
     }
     if (!rep->stack_heap_bounds_ok) {
-        score += 32;
+        score = art16_sat_add_score(score, 32);
     }
     if (rep->min_load_align < (uint64_t)KIRA_ART16_PAGE_SIZE ||
         !art16_is_pow2_u64(rep->min_load_align)) {
-        score += 32;
+        score = art16_sat_add_score(score, 32);
     }
     if (rep->status != KIRA_ART16_OK) {
-        score += 24;
-    }
-    if (score < 0) {
-        score = 0;
-    } else if (score > 127) {
-        score = 127;
+        score = art16_sat_add_score(score, 24);
     }
     return (int8_t)score;
 }
@@ -1874,7 +2069,7 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
     const uint32_t known_prot_mask =
         KIRA_ART16_PROT_READ | KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC;
     if ((ev->prot_flags & ~known_prot_mask) != 0U) {
-        score += 16;
+        score = art16_sat_add_score(score, 16);
     }
     bool wx_violated =
         ev->wx_transition ||
@@ -1882,40 +2077,34 @@ kira_art16_status_t kira_art16_lsm_syscall_guard(const kira_art16_lsm_event_t *e
          (KIRA_ART16_PROT_WRITE | KIRA_ART16_PROT_EXEC));
 
     if (wx_violated) {
-        score += 64;
+        score = art16_sat_add_score(score, 64);
     }
     if (ev->addr > KIRA_ART16_MAX_USER_VA ||
         (ev->len > 0ULL &&
          (ev->addr > UINT64_MAX - ev->len ||
           ev->addr + ev->len > KIRA_ART16_MAX_USER_VA))) {
-        score += 48;
+        score = art16_sat_add_score(score, 48);
     }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
         ev->addr < (uint64_t)KIRA_ART16_PAGE_SIZE) {
-        score += 48;
+        score = art16_sat_add_score(score, 48);
     }
     if (((ev->prot_flags & KIRA_ART16_PROT_EXEC) != 0U) &&
         (((ev->addr & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
          ((ev->len & (uint64_t)KIRA_ART16_PAGE_MASK) != 0ULL) ||
          (ev->len == 0ULL))) {
-        score += 32;
+        score = art16_sat_add_score(score, 32);
     }
     if (ev->is_untrusted_domain) {
-        score += 16;
+        score = art16_sat_add_score(score, 16);
         if (ev->high_risk_syscall) {
-            score += 32;
+            score = art16_sat_add_score(score, 32);
         }
     } else if (ev->high_risk_syscall) {
-        score += 16;
+        score = art16_sat_add_score(score, 16);
     }
     if (rep != NULL) {
-        score += (int32_t)kira_art16_score_anomaly_i8(rep);
-    }
-
-    if (score < 0) {
-        score = 0;
-    } else if (score > 127) {
-        score = 127;
+        score = art16_sat_add_score(score, (int32_t)kira_art16_score_anomaly_i8(rep));
     }
 
     verdict.anomaly_score = (int8_t)score;
@@ -2423,6 +2612,69 @@ int kira_art16_layer3_selftest(void) {
         non_pow2_rep.min_load_align = 24576ULL; /* 24 KiB: >= 16 KiB but not power of two */
         if (kira_art16_score_anomaly_i8(&non_pow2_rep) < 32) {
             return -43;
+        }
+    }
+
+    /* 18. DEX table directory bounds, Adler32 checksum, APK .dex gate, and INT8 saturation */
+    {
+        uint8_t dex_full[KIRA_DEX_HEADER_SIZE + 16U];
+        memset(dex_full, 0, sizeof(dex_full));
+        dex_full[0] = (uint8_t)'d';
+        dex_full[1] = (uint8_t)'e';
+        dex_full[2] = (uint8_t)'x';
+        dex_full[3] = (uint8_t)'\n';
+        dex_full[4] = (uint8_t)'0';
+        dex_full[5] = (uint8_t)'3';
+        dex_full[6] = (uint8_t)'9';
+        dex_full[7] = 0U;
+        art16_wr32le(dex_full + 32U, (uint32_t)sizeof(dex_full));
+        art16_wr32le(dex_full + 36U, KIRA_DEX_HEADER_SIZE);
+        art16_wr32le(dex_full + 40U, KIRA_DEX_ENDIAN_TAG);
+        /* Valid string_ids table: 2 * 4 = 8 bytes at 0x70 */
+        art16_wr32le(dex_full + 56U, 2U);
+        art16_wr32le(dex_full + 60U, KIRA_DEX_HEADER_SIZE);
+        /* Compute and store valid Adler32 */
+        uint32_t adler = art16_adler32(dex_full + 12U, sizeof(dex_full) - 12U);
+        art16_wr32le(dex_full + 8U, adler);
+        if (art16_verify_dex_header(dex_full, sizeof(dex_full)) != KIRA_ART16_OK) {
+            return -44;
+        }
+
+        /* APK containing valid 4-byte-aligned STORED classes.dex (extra_len = 3 -> 30+11+3=44) */
+        uint8_t dex_apk[256];
+        memset(dex_apk, 0, sizeof(dex_apk));
+        size_t dex_apk_len = art16_write_zip_lfh(dex_apk, "classes.dex", 11U, 3U,
+                                                 dex_full, (uint32_t)sizeof(dex_full));
+        if (kira_art16_verify_apk(dex_apk, dex_apk_len, &rep) != KIRA_ART16_OK) {
+            return -45;
+        }
+
+        /* Misaligned (extra_len = 0 -> 30+11=41) STORED classes.dex must be rejected */
+        dex_apk_len = art16_write_zip_lfh(dex_apk, "classes.dex", 11U, 0U,
+                                          dex_full, (uint32_t)sizeof(dex_full));
+        if (kira_art16_verify_apk(dex_apk, dex_apk_len, &rep) != KIRA_ART16_ERR_ODEX_CORRUPT) {
+            return -46;
+        }
+
+        /* Tampered Adler32 inside valid DEX header must be rejected */
+        art16_wr32le(dex_full + 8U, adler ^ 1U);
+        if (art16_verify_dex_header(dex_full, sizeof(dex_full)) != KIRA_ART16_ERR_ODEX_CORRUPT) {
+            return -47;
+        }
+
+        /* Overflowing class_defs_size * 32 must be rejected */
+        art16_wr32le(dex_full + 8U, 0U);
+        art16_wr32le(dex_full + 96U, 0x10000000U);
+        art16_wr32le(dex_full + 100U, KIRA_DEX_HEADER_SIZE);
+        if (art16_verify_dex_header(dex_full, sizeof(dex_full)) != KIRA_ART16_ERR_ODEX_CORRUPT) {
+            return -48;
+        }
+
+        /* Saturating INT8 score helper bounds check */
+        if (art16_sat_add_score(100, 50) != 127 ||
+            art16_sat_add_score(10, -25) != 0 ||
+            art16_sat_add_score(127, INT32_MAX) != 127) {
+            return -49;
         }
     }
 

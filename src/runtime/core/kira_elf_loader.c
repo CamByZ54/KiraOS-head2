@@ -19,12 +19,18 @@
 
 #define KIRA_ELR_MAX_PHNUM        65535U
 #define KIRA_ELR_MAX_INTERP_LEN   4096U
+#define KIRA_ELR_ELF32_EHDR_SIZE  52U
+#define KIRA_ELR_ELF32_PHDR_SIZE  32U
+#define KIRA_ELR_ELF32_SHDR_SIZE  40U
 #define KIRA_ELR_ELF64_EHDR_SIZE  64U
 #define KIRA_ELR_ELF64_PHDR_SIZE  56U
+#define KIRA_ELR_ELF64_SHDR_SIZE  64U
+#define KIRA_ELR_ELFCLASS32       1U
 #define KIRA_ELR_ELFCLASS64       2U
 #define KIRA_ELR_ELFDATA2LSB      1U
 #define KIRA_ELR_EV_CURRENT       1U
 #define KIRA_ELR_PN_XNUM          0xFFFFU
+#define KIRA_ELR_SHN_XINDEX       0xFFFFU
 #define KIRA_ELR_DEFAULT_CLKTCK   100ULL
 
 _Static_assert(sizeof(kira_elr_ehdr_t) <= 64U,
@@ -33,6 +39,8 @@ _Static_assert(sizeof(kira_elr_phdr_t) == KIRA_ELR_ELF64_PHDR_SIZE,
                "Elf64_Phdr ABI size must be 56 bytes");
 _Static_assert(sizeof(kira_elr_auxv_t) == 16U,
                "Elf64_auxv_t ABI size must be 16 bytes");
+_Static_assert(KIRA_ELR_ELF32_EHDR_SIZE == 52U && KIRA_ELR_ELF32_PHDR_SIZE == 32U,
+               "ELF32 header and phdr ABI sizes must be 52 and 32 bytes");
 _Static_assert((KIRA_ELR_MAX_ARGV + KIRA_ELR_MAX_ENVP) * sizeof(uint64_t) +
                KIRA_ELR_RANDOM_SIZE < 65536U,
                "kira_elr_build_stack stack frame must remain < 64 KiB");
@@ -282,6 +290,220 @@ static void parse_elf64_phdr_at(const uint8_t *ph_bytes, kira_elr_phdr_t *out) {
 }
 
 /*
+ * Decode one little-endian Elf32_Phdr from a raw ELF32 program header table.
+ *
+ * Contract:
+ *   requires:   ph_bytes != NULL (ph_bytes[0..KIRA_ELR_ELF32_PHDR_SIZE-1] readable)
+ *               and out != NULL is writable.
+ *   ensures:    Populates all fields of *out (zero-extended from 32-bit fields)
+ *               in little-endian order; no-op if either pointer is NULL.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out only.
+ */
+static void parse_elf32_phdr_at(const uint8_t *ph_bytes, kira_elr_phdr_t *out) {
+    if (ph_bytes == NULL || out == NULL) {
+        return;
+    }
+    out->p_type   = read_u32_le(ph_bytes + 0U);
+    out->p_offset = (uint64_t)read_u32_le(ph_bytes + 4U);
+    out->p_vaddr  = (uint64_t)read_u32_le(ph_bytes + 8U);
+    out->p_paddr  = (uint64_t)read_u32_le(ph_bytes + 12U);
+    out->p_filesz = (uint64_t)read_u32_le(ph_bytes + 16U);
+    out->p_memsz  = (uint64_t)read_u32_le(ph_bytes + 20U);
+    out->p_flags  = read_u32_le(ph_bytes + 24U);
+    out->p_align  = (uint64_t)read_u32_le(ph_bytes + 28U);
+}
+
+/*
+ * Validate a little-endian ELF32 header, program/section header table bounds,
+ * 32-bit segment arithmetic overflows, W^X/PT_GNU_STACK policy, PT_INTERP,
+ * PT_PHDR, and e_entry containment within an executable PT_LOAD segment.
+ *
+ * Contract:
+ *   requires:   elf_buf == NULL || elf_buf[0..elf_sz-1] is readable.
+ *   ensures:    Returns KIRA_ELR_OK iff elf_buf represents a structurally valid,
+ *               W^X-compliant, NX-stack ELF32/LSB/EV_CURRENT executable or DSO
+ *               with overflow-safe 32-bit p_offset/p_filesz/p_vaddr/p_memsz.
+ *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
+ *   effects:    Pure read-only inspection; no memory mutations or I/O.
+ */
+static int validate_elf32_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
+    if (elf_buf == NULL || elf_sz < KIRA_ELR_ELF32_EHDR_SIZE) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (elf_buf[0] != 0x7FU || elf_buf[1] != 'E' ||
+        elf_buf[2] != 'L'  || elf_buf[3] != 'F') {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (elf_buf[4] != KIRA_ELR_ELFCLASS32 ||
+        elf_buf[5] != KIRA_ELR_ELFDATA2LSB ||
+        elf_buf[6] != KIRA_ELR_EV_CURRENT) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    uint16_t e_type      = read_u16_le(elf_buf + 16U);
+    uint32_t e_version   = read_u32_le(elf_buf + 20U);
+    uint32_t e_entry     = read_u32_le(elf_buf + 24U);
+    uint32_t e_phoff     = read_u32_le(elf_buf + 28U);
+    uint32_t e_shoff     = read_u32_le(elf_buf + 32U);
+    uint16_t e_ehsize    = read_u16_le(elf_buf + 40U);
+    uint16_t e_phentsize = read_u16_le(elf_buf + 42U);
+    uint16_t e_phnum     = read_u16_le(elf_buf + 44U);
+    uint16_t e_shentsize = read_u16_le(elf_buf + 46U);
+    uint16_t e_shnum     = read_u16_le(elf_buf + 48U);
+    uint16_t e_shstrndx  = read_u16_le(elf_buf + 50U);
+
+    if (e_type != KIRA_ELR_ET_EXEC && e_type != KIRA_ELR_ET_DYN) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+    if (e_version != KIRA_ELR_EV_CURRENT || e_ehsize != KIRA_ELR_ELF32_EHDR_SIZE) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    uint64_t table_bytes = 0ULL;
+    if (e_phnum > 0U) {
+        if (e_phnum == KIRA_ELR_PN_XNUM ||
+            e_phentsize != KIRA_ELR_ELF32_PHDR_SIZE ||
+            e_phoff < KIRA_ELR_ELF32_EHDR_SIZE) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        table_bytes = (uint64_t)e_phnum * (uint64_t)e_phentsize;
+        if ((uint64_t)e_phoff > (uint64_t)UINT32_MAX - table_bytes) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if ((uint64_t)e_phoff > (uint64_t)elf_sz ||
+            table_bytes > (uint64_t)elf_sz - (uint64_t)e_phoff) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+    }
+
+    if (e_shoff != 0U && e_shnum > 0U) {
+        if (e_shnum == KIRA_ELR_PN_XNUM ||
+            e_shentsize != KIRA_ELR_ELF32_SHDR_SIZE ||
+            e_shoff < KIRA_ELR_ELF32_EHDR_SIZE) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (e_shstrndx != 0U && e_shstrndx != KIRA_ELR_SHN_XINDEX &&
+            e_shstrndx >= e_shnum) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        uint64_t sh_bytes = (uint64_t)e_shnum * (uint64_t)e_shentsize;
+        if ((uint64_t)e_shoff > (uint64_t)UINT32_MAX - sh_bytes) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if ((uint64_t)e_shoff > (uint64_t)elf_sz ||
+            sh_bytes > (uint64_t)elf_sz - (uint64_t)e_shoff) {
+            return KIRA_ELR_ERR_BOUNDS;
+        }
+    }
+
+    if (e_phnum == 0U) {
+        return KIRA_ELR_OK;
+    }
+
+    bool seen_interp = false;
+    bool seen_gnu_stack = false;
+    bool seen_phdr = false;
+    bool has_load = false;
+    bool entry_covered = (e_entry == 0U);
+
+    for (uint16_t i = 0U; i < e_phnum; ++i) {
+        kira_elr_phdr_t ph;
+        parse_elf32_phdr_at(elf_buf + (size_t)e_phoff +
+                            (size_t)i * KIRA_ELR_ELF32_PHDR_SIZE,
+                            &ph);
+
+        if (ph.p_offset > (uint64_t)UINT32_MAX - ph.p_filesz ||
+            ph.p_vaddr > (uint64_t)UINT32_MAX - ph.p_memsz) {
+            return KIRA_ELR_ERR_OVERFLOW;
+        }
+        if (ph.p_filesz > 0ULL) {
+            if (ph.p_offset > (uint64_t)elf_sz ||
+                ph.p_filesz > (uint64_t)elf_sz - ph.p_offset) {
+                return KIRA_ELR_ERR_BOUNDS;
+            }
+        }
+
+        if (ph.p_type == KIRA_ELR_PT_LOAD) {
+            has_load = true;
+            if ((ph.p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
+                (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
+                return KIRA_ELR_ERR_WX;
+            }
+            if (ph.p_memsz == 0ULL || ph.p_filesz > ph.p_memsz) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            if (ph.p_align != 0ULL) {
+                if ((ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+                if (ph.p_align > 1ULL &&
+                    (ph.p_vaddr % ph.p_align) != (ph.p_offset % ph.p_align)) {
+                    return KIRA_ELR_ERR_ALIGN;
+                }
+            }
+            if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
+                (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
+            if (ph.p_offset < (ph.p_vaddr & KIRA_ELR_PAGE_MASK)) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
+            if (!entry_covered &&
+                (ph.p_flags & KIRA_ELR_PF_X) != 0U &&
+                (uint64_t)e_entry >= ph.p_vaddr &&
+                (uint64_t)e_entry < ph.p_vaddr + ph.p_filesz) {
+                entry_covered = true;
+            }
+        } else if (ph.p_type == KIRA_ELR_PT_GNU_STACK) {
+            if (seen_gnu_stack) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_gnu_stack = true;
+            if ((ph.p_flags & KIRA_ELR_PF_X) != 0U) {
+                return KIRA_ELR_ERR_EXEC_STACK;
+            }
+        } else if (ph.p_type == KIRA_ELR_PT_INTERP) {
+            if (seen_interp) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_interp = true;
+            if (ph.p_offset < (uint64_t)KIRA_ELR_ELF32_EHDR_SIZE ||
+                ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
+                ph.p_filesz > ph.p_memsz) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            int rc = validate_pt_interp_string(elf_buf + (size_t)ph.p_offset,
+                                               (size_t)ph.p_filesz);
+            if (rc != KIRA_ELR_OK) {
+                return rc;
+            }
+        } else if (ph.p_type == KIRA_ELR_PT_PHDR) {
+            if (seen_phdr) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_phdr = true;
+            if (ph.p_offset < (uint64_t)KIRA_ELR_ELF32_EHDR_SIZE ||
+                ph.p_filesz > ph.p_memsz || ph.p_filesz < table_bytes) {
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
+                (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
+        } else if (ph.p_memsz > 0ULL && ph.p_filesz > ph.p_memsz) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+    }
+
+    if (has_load && !entry_covered) {
+        return KIRA_ELR_ERR_MALFORMED;
+    }
+
+    return KIRA_ELR_OK;
+}
+
+/*
  * Parse and validate a little-endian ELF64 file header (Ehdr) and its
  * program/section header table bounds within elf_buf[0..elf_sz-1].
  *
@@ -356,8 +578,13 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
     }
 
     if (e_shoff != 0ULL && e_shnum > 0U) {
-        if (e_shnum == KIRA_ELR_PN_XNUM || e_shentsize == 0U ||
+        if (e_shnum == KIRA_ELR_PN_XNUM ||
+            e_shentsize != KIRA_ELR_ELF64_SHDR_SIZE ||
             e_shoff < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE) {
+            return KIRA_ELR_ERR_MALFORMED;
+        }
+        if (e_shstrndx != 0U && e_shstrndx != KIRA_ELR_SHN_XINDEX &&
+            e_shstrndx >= e_shnum) {
             return KIRA_ELR_ERR_MALFORMED;
         }
         uint64_t sh_bytes = (uint64_t)e_shnum * (uint64_t)e_shentsize;
@@ -397,10 +624,10 @@ int kira_elr_parse_ehdr(const uint8_t *elf_buf,
  *               ET_EXEC/ET_DYN, e_ehsize == 64, e_phoff + e_phnum * 56 bounds,
  *               p_offset + p_filesz and p_vaddr + p_memsz overflow for every
  *               program header, p_offset + p_filesz <= elf_sz when p_filesz > 0,
- *               PT_LOAD W^X and alignment invariants, at most one non-executable
- *               PT_GNU_STACK, at most one valid PT_PHDR not overlapping Ehdr,
- *               at most one valid PT_INTERP, and e_entry containment within a
- *               PT_LOAD segment when e_entry != 0.
+ *               PT_LOAD W^X, page-rounding overflow, and alignment invariants,
+ *               at most one non-executable PT_GNU_STACK, at most one valid
+ *               PT_PHDR not overlapping Ehdr, at most one valid PT_INTERP,
+ *               and e_entry containment within a PT_LOAD segment when e_entry != 0.
  *   terminates: Always terminates in O(e_phnum + interp_len) time (e_phnum < 0xFFFF).
  *   effects:    Pure read-only inspection; no memory mutations or I/O.
  */
@@ -457,6 +684,9 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             if (ph.p_memsz == 0ULL || ph.p_filesz > ph.p_memsz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
+            if (ph.p_vaddr + ph.p_memsz > UINT64_MAX - KIRA_ELR_PAGE_MASK) {
+                return KIRA_ELR_ERR_OVERFLOW;
+            }
             if (ph.p_align != 0ULL) {
                 if ((ph.p_align & (ph.p_align - 1ULL)) != 0ULL) {
                     return KIRA_ELR_ERR_ALIGN;
@@ -468,6 +698,9 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
             }
             if ((ph.p_vaddr & KIRA_ELR_PAGE_MASK) !=
                 (ph.p_offset & KIRA_ELR_PAGE_MASK)) {
+                return KIRA_ELR_ERR_ALIGN;
+            }
+            if (ph.p_offset < (ph.p_vaddr & KIRA_ELR_PAGE_MASK)) {
                 return KIRA_ELR_ERR_ALIGN;
             }
             if (!entry_covered &&
@@ -489,7 +722,8 @@ static int validate_elf64_image_headers(const uint8_t *elf_buf, size_t elf_sz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
             seen_interp = true;
-            if (ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
+            if (ph.p_offset < (uint64_t)KIRA_ELR_ELF64_EHDR_SIZE ||
+                ph.p_filesz < 2ULL || ph.p_filesz > KIRA_ELR_MAX_INTERP_LEN ||
                 ph.p_filesz > ph.p_memsz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
@@ -788,6 +1022,8 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
     uint64_t max_vaddr = 0ULL;
     bool has_wx = false;
     bool seen_interp = false;
+    bool seen_phdr = false;
+    bool seen_gnu_stack = false;
 
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *p = &phdrs[i];
@@ -816,7 +1052,25 @@ int kira_elr_plan_segments(const kira_elr_phdr_t *phdrs,
             continue;
         }
 
+        if (p->p_type == KIRA_ELR_PT_GNU_STACK) {
+            if (seen_gnu_stack) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_gnu_stack = true;
+            if ((p->p_flags & KIRA_ELR_PF_X) != 0U) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_ELR_ERR_EXEC_STACK;
+            }
+            continue;
+        }
+
         if (p->p_type == KIRA_ELR_PT_PHDR) {
+            if (seen_phdr) {
+                memset(plan, 0, sizeof(*plan));
+                return KIRA_ELR_ERR_MALFORMED;
+            }
+            seen_phdr = true;
             if (p->p_filesz > p->p_memsz ||
                 p->p_filesz < (uint64_t)phdr_table_bytes) {
                 memset(plan, 0, sizeof(*plan));
@@ -979,6 +1233,7 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
     bool has_load = false;
     bool has_gnu_stack = false;
     bool seen_interp = false;
+    bool seen_phdr = false;
 
     for (size_t i = 0U; i < phnum; ++i) {
         const kira_elr_phdr_t *ph = &phdrs[i];
@@ -991,9 +1246,21 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
             if (ph->p_memsz == 0ULL || ph->p_filesz > ph->p_memsz) {
                 return (int8_t)127;
             }
+            if (ph->p_vaddr + ph->p_memsz > UINT64_MAX - KIRA_ELR_PAGE_MASK) {
+                return (int8_t)127;
+            }
+            if (ph->p_offset < (ph->p_vaddr & KIRA_ELR_PAGE_MASK)) {
+                return (int8_t)127;
+            }
+            if ((ph->p_flags & ~(KIRA_ELR_PF_R | KIRA_ELR_PF_W | KIRA_ELR_PF_X)) != 0U) {
+                score += 16;
+            }
             if ((ph->p_flags & (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) ==
                 (KIRA_ELR_PF_W | KIRA_ELR_PF_X)) {
                 score += 64;
+            }
+            if (ph->p_align != 0ULL && (ph->p_align & (ph->p_align - 1ULL)) != 0ULL) {
+                score += 32;
             }
             if ((ph->p_vaddr & KIRA_ELR_PAGE_MASK) !=
                 (ph->p_offset & KIRA_ELR_PAGE_MASK)) {
@@ -1014,6 +1281,11 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
                 return (int8_t)127;
             }
             seen_interp = true;
+        } else if (ph->p_type == KIRA_ELR_PT_PHDR) {
+            if (seen_phdr) {
+                return (int8_t)127;
+            }
+            seen_phdr = true;
         }
     }
 
@@ -1022,6 +1294,60 @@ static int8_t elr_phdr_anomaly_guard_i8(const kira_elr_phdr_t *phdrs, size_t phn
     }
     if (!has_gnu_stack) {
         score += 16;
+    }
+    if (score > 127) {
+        score = 127;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Score a planned PT_LOAD mapping table using 0-float INT8 arithmetic for
+ * LSM syscall admission gating prior to memory mutation or mprotect().
+ *
+ * Contract:
+ *   requires:   plan == NULL || plan is readable.
+ *   ensures:    0-float deterministic INT8 anomaly guard returning [0, 127]
+ *               (fail-closed 127 on NULL, invalid count, unknown prot bits,
+ *               misalignment, integer overflow, or overlapping segments;
+ *               >= 64 on any W|X violation; 0 for a clean W^X plan).
+ *   terminates: Always terminates in O(plan->count^2) time
+ *               (plan->count <= KIRA_ELR_MAX_SEGMENTS).
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static int8_t elr_plan_anomaly_guard_i8(const kira_elr_plan_t *plan) {
+    if (plan == NULL || plan->count == 0U || plan->count > KIRA_ELR_MAX_SEGMENTS) {
+        return (int8_t)127;
+    }
+    int32_t score = plan->has_wx_segment ? 64 : 0;
+    for (size_t i = 0U; i < plan->count; ++i) {
+        const kira_elr_seg_map_t *seg = &plan->segments[i];
+        if ((seg->prot_flags & ~(KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) != 0U) {
+            return (int8_t)127;
+        }
+        if ((seg->prot_flags & (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) ==
+            (KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC)) {
+            score += 64;
+        }
+        if (seg->map_size == 0ULL ||
+            (seg->map_vaddr & KIRA_ELR_PAGE_MASK) != 0ULL ||
+            (seg->map_size & KIRA_ELR_PAGE_MASK) != 0ULL ||
+            seg->map_vaddr > UINT64_MAX - seg->map_size) {
+            return (int8_t)127;
+        }
+        if (seg->copy_bytes > 0ULL &&
+            (seg->raw_file_offset > UINT64_MAX - seg->copy_bytes ||
+             seg->vaddr > UINT64_MAX - seg->copy_bytes)) {
+            return (int8_t)127;
+        }
+        uint64_t seg_end = seg->map_vaddr + seg->map_size;
+        for (size_t j = 0U; j < i; ++j) {
+            uint64_t other_start = plan->segments[j].map_vaddr;
+            uint64_t other_end = other_start + plan->segments[j].map_size;
+            if (seg->map_vaddr < other_end && other_start < seg_end) {
+                return (int8_t)127;
+            }
+        }
     }
     if (score > 127) {
         score = 127;
@@ -1168,6 +1494,10 @@ static int elr_apply_segments_impl(const kira_elr_plan_t *plan,
                 return KIRA_ELR_ERR_BOUNDS;
             }
         }
+    }
+
+    if (elr_plan_anomaly_guard_i8(plan) != 0) {
+        return KIRA_ELR_ERR_MALFORMED;
     }
 
     /* Materialize segments: advise 2 MiB THP on aligned >=2 MiB sub-ranges, zero padding/BSS, copy file bytes */
@@ -1598,6 +1928,9 @@ int kira_elr_validate_wx_phdrs(const kira_elr_phdr_t *phdrs, size_t phnum) {
             if (p->p_memsz == 0ULL || p->p_filesz > p->p_memsz) {
                 return KIRA_ELR_ERR_MALFORMED;
             }
+            if (p->p_vaddr + p->p_memsz > UINT64_MAX - KIRA_ELR_PAGE_MASK) {
+                return KIRA_ELR_ERR_OVERFLOW;
+            }
             has_load = true;
         } else if (p->p_type == KIRA_ELR_PT_GNU_STACK) {
             if ((p->p_flags & KIRA_ELR_PF_X) != 0U) {
@@ -1826,6 +2159,10 @@ int kira_elr_protect_arena(const kira_elr_arena_t *arena,
                 return KIRA_ELR_ERR_OVERLAP;
             }
         }
+    }
+
+    if (elr_plan_anomaly_guard_i8(plan) != 0) {
+        return KIRA_ELR_ERR_MALFORMED;
     }
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -2270,6 +2607,70 @@ int kira_elf_wx_selftest(void) {
                                0x10000000ULL, false, &arena, NULL) != KIRA_ELR_ERR_MALFORMED) {
         kira_elr_unmap_arena(&arena);
         return -42;
+    }
+
+    /* Planner and guard regression checks: duplicate PT_PHDR, exec PT_GNU_STACK, page-round overflow */
+    if (kira_elr_plan_segments(dup_phdr_imgs, 3U, 0ULL, &plan) != KIRA_ELR_ERR_MALFORMED ||
+        kira_elr_plan_segments(xstack_bad, 2U, 0ULL, &plan) != KIRA_ELR_ERR_EXEC_STACK ||
+        elr_phdr_anomaly_guard_i8(dup_phdr_imgs, 3U) != (int8_t)127) {
+        return -43;
+    }
+    const kira_elr_phdr_t page_round_ovf = {
+        KIRA_ELR_PT_LOAD, KIRA_ELR_PF_R, 0x0ULL, UINT64_MAX - 0x500ULL, 0ULL,
+        0x100ULL, 0x100ULL, 0x1000ULL
+    };
+    if (kira_elr_validate_wx_phdrs(&page_round_ovf, 1U) != KIRA_ELR_ERR_OVERFLOW ||
+        elr_phdr_anomaly_guard_i8(&page_round_ovf, 1U) != (int8_t)127) {
+        return -44;
+    }
+
+    /* Plan anomaly guard checks */
+    if (kira_elr_plan_segments(valid, 3U, 0ULL, &plan) != KIRA_ELR_OK ||
+        elr_plan_anomaly_guard_i8(&plan) != 0 ||
+        elr_plan_anomaly_guard_i8(NULL) != (int8_t)127) {
+        return -45;
+    }
+    forged_plan = plan;
+    forged_plan.segments[0].prot_flags = KIRA_ELR_PROT_READ | KIRA_ELR_PROT_WRITE | KIRA_ELR_PROT_EXEC;
+    if (elr_plan_anomaly_guard_i8(&forged_plan) < 64) {
+        return -46;
+    }
+
+    /* ELF32 header + program header validation tests */
+    uint8_t elf32_img[256];
+    memset(elf32_img, 0, sizeof(elf32_img));
+    elf32_img[0] = 0x7FU;
+    elf32_img[1] = 'E';
+    elf32_img[2] = 'L';
+    elf32_img[3] = 'F';
+    elf32_img[4] = KIRA_ELR_ELFCLASS32;
+    elf32_img[5] = KIRA_ELR_ELFDATA2LSB;
+    elf32_img[6] = KIRA_ELR_EV_CURRENT;
+    elf32_img[16] = 2U; /* ET_EXEC */
+    elf32_img[20] = 1U; /* EV_CURRENT */
+    elf32_img[24] = 0x80U; /* e_entry = 0x80 */
+    elf32_img[28] = (uint8_t)KIRA_ELR_ELF32_EHDR_SIZE; /* e_phoff = 52 */
+    elf32_img[40] = (uint8_t)KIRA_ELR_ELF32_EHDR_SIZE; /* e_ehsize = 52 */
+    elf32_img[42] = (uint8_t)KIRA_ELR_ELF32_PHDR_SIZE; /* e_phentsize = 32 */
+    elf32_img[44] = 1U; /* e_phnum = 1 */
+    /* Elf32_Phdr[0]: PT_LOAD, p_offset=0, p_vaddr=0, p_filesz=0x100, p_memsz=0x100, PF_R|PF_X, p_align=0x1000 */
+    uint8_t *p32 = elf32_img + KIRA_ELR_ELF32_EHDR_SIZE;
+    p32[0] = 1U;  /* PT_LOAD */
+    p32[17] = 1U; /* p_filesz = 0x100 */
+    p32[21] = 1U; /* p_memsz  = 0x100 */
+    p32[24] = (uint8_t)(KIRA_ELR_PF_R | KIRA_ELR_PF_X);
+    p32[29] = 0x10U; /* p_align = 0x1000 */
+    if (validate_elf32_image_headers(elf32_img, sizeof(elf32_img)) != KIRA_ELR_OK) {
+        return -47;
+    }
+    p32[24] = (uint8_t)(KIRA_ELR_PF_R | KIRA_ELR_PF_W | KIRA_ELR_PF_X);
+    if (validate_elf32_image_headers(elf32_img, sizeof(elf32_img)) != KIRA_ELR_ERR_WX) {
+        return -48;
+    }
+    p32[24] = (uint8_t)(KIRA_ELR_PF_R | KIRA_ELR_PF_X);
+    p32[4] = 0xF0U; p32[5] = 0xFFU; p32[6] = 0xFFU; p32[7] = 0xFFU; /* p_offset = 0xFFFFFFF0 -> 32-bit overflow */
+    if (validate_elf32_image_headers(elf32_img, sizeof(elf32_img)) != KIRA_ELR_ERR_OVERFLOW) {
+        return -49;
     }
 
     return 0;

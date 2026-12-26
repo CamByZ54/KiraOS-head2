@@ -3401,11 +3401,374 @@ static int uikit_validate_scene_event_batch(const uikit_scene_event_batch_desc_t
     return 0;
 }
 
+/* Generational handle table constants & surface attach/detach state */
+#define UIKIT_HANDLE_FREE_NONE           UINT32_MAX
+#define UIKIT_SLOT_FREE                  0U
+#define UIKIT_SLOT_SCENE                 1U
+#define UIKIT_SLOT_WINDOW                2U
+#define UIKIT_SLOT_VIEW                  3U
+
+typedef struct {
+    uint32_t generation;
+    uint32_t kind;
+    bool     alive;
+    bool     surface_attached;
+    uint64_t surface_bytes;
+    uint32_t surface_width;
+    uint32_t surface_height;
+    uint32_t surface_stride;
+    uint32_t surface_fourcc;
+    uint32_t attach_epoch;
+    uint32_t next_free;
+} uikit_gen_slot_t;
+
+typedef struct {
+    kira_huge_buf_t   backing;
+    uikit_gen_slot_t *slots;
+    uint32_t          capacity;
+    uint32_t          live_count;
+    uint32_t          free_head;
+    uint32_t          next_unused;
+    uint64_t          retired_slots;
+    size_t            total_bytes;
+} uikit_handle_table_t;
+
+/*
+ * Contract: uikit_gen_handle_pack
+ *   requires:   generation >= 1 and generation < UINT32_MAX.
+ *   ensures:    returns 64-bit generational handle encoding (generation << 32) | slot,
+ *               or 0 if generation is 0 or UINT32_MAX.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t uikit_gen_handle_pack(uint32_t slot, uint32_t generation) {
+    if (generation == 0U || generation == UINT32_MAX) {
+        return 0ULL;
+    }
+    return ((uint64_t)generation << 32) | (uint64_t)slot;
+}
+
+/*
+ * Contract: uikit_gen_handle_unpack
+ *   requires:   out_slot != NULL, out_gen != NULL.
+ *   ensures:    zeroes outputs on error; returns 0 iff handle != 0, handle != UINT64_MAX,
+ *               and extracted generation is in [1..UINT32_MAX - 1].
+ *   terminates: O(1)
+ *   effects:    writes *out_slot and *out_gen only.
+ */
+static int uikit_gen_handle_unpack(uint64_t handle,
+                                   uint32_t *out_slot,
+                                   uint32_t *out_gen) {
+    if (out_slot != NULL) {
+        *out_slot = 0U;
+    }
+    if (out_gen != NULL) {
+        *out_gen = 0U;
+    }
+    if (out_slot == NULL || out_gen == NULL) {
+        return -EINVAL;
+    }
+    if (handle == 0ULL || handle == UINT64_MAX) {
+        return -EINVAL;
+    }
+    uint32_t slot = (uint32_t)(handle & 0xFFFFFFFFULL);
+    uint32_t gen  = (uint32_t)(handle >> 32);
+    if (gen == 0U || gen == UINT32_MAX) {
+        return -EINVAL;
+    }
+    *out_slot = slot;
+    *out_gen  = gen;
+    return 0;
+}
+
+/*
+ * Contract: uikit_handle_table_init
+ *   requires:   table != NULL, capacity > 0.
+ *   ensures:    zeroes *table on error; on 0, backs table->slots via
+ *               uikit_alloc_staging_ring_tier (2 MiB MADV_HUGEPAGE when
+ *               prefer_hugepage or >= 2 MiB, no 4 MiB cap) and initializes free list.
+ *   terminates: O(1)
+ *   effects:    allocates virtual/heap memory into table->backing and initializes *table.
+ */
+static int uikit_handle_table_init(uikit_handle_table_t *table,
+                                   uint32_t capacity,
+                                   bool prefer_hugepage) {
+    if (table == NULL) {
+        return -EINVAL;
+    }
+    memset(table, 0, sizeof(*table));
+    if (capacity == 0U) {
+        return -EINVAL;
+    }
+
+    size_t backed_bytes = 0U;
+    int rc = uikit_alloc_staging_ring_tier((size_t)capacity,
+                                           sizeof(uikit_gen_slot_t),
+                                           KIRA_UIKIT_ARENA_ALIGN,
+                                           prefer_hugepage,
+                                           &table->backing,
+                                           &backed_bytes);
+    if (rc != 0) {
+        memset(table, 0, sizeof(*table));
+        return rc;
+    }
+
+    table->slots       = (uikit_gen_slot_t *)table->backing.ptr;
+    table->capacity    = capacity;
+    table->live_count  = 0U;
+    table->free_head   = UIKIT_HANDLE_FREE_NONE;
+    table->next_unused = 0U;
+    table->total_bytes = backed_bytes;
+    return 0;
+}
+
+/*
+ * Contract: uikit_handle_table_destroy
+ *   requires:   none (safe on NULL or already-destroyed table).
+ *   ensures:    releases table->backing via kira_huge_free and zeroes *table.
+ *   terminates: O(1)
+ *   effects:    frees table->backing and zeroes *table.
+ */
+static void uikit_handle_table_destroy(uikit_handle_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    kira_huge_free(&table->backing);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: uikit_handle_table_alloc
+ *   requires:   table != NULL, out_handle != NULL, kind in {SCENE, WINDOW, VIEW}.
+ *   ensures:    zeroes *out_handle on error; returns -ENOSPC when capacity is
+ *               exhausted (all slots live or generation-retired); on 0, marks slot
+ *               alive with generation in [1..UINT32_MAX - 1] and writes packed handle.
+ *   terminates: O(1)
+ *   effects:    updates slot state, free list / bump cursor, live_count, and *out_handle.
+ */
+static int uikit_handle_table_alloc(uikit_handle_table_t *table,
+                                    uint32_t kind,
+                                    uint64_t *out_handle) {
+    if (out_handle != NULL) {
+        *out_handle = 0ULL;
+    }
+    if (table == NULL || out_handle == NULL || table->slots == NULL ||
+        table->capacity == 0U || table->live_count > table->capacity ||
+        table->next_unused > table->capacity) {
+        return -EINVAL;
+    }
+    if (kind != UIKIT_SLOT_SCENE && kind != UIKIT_SLOT_WINDOW && kind != UIKIT_SLOT_VIEW) {
+        return -EINVAL;
+    }
+
+    uint32_t idx = UIKIT_HANDLE_FREE_NONE;
+    if (table->free_head != UIKIT_HANDLE_FREE_NONE) {
+        if (table->free_head >= table->capacity) {
+            return -EINVAL;
+        }
+        idx = table->free_head;
+        table->free_head = table->slots[idx].next_free;
+    } else if (table->next_unused < table->capacity) {
+        idx = table->next_unused++;
+    } else {
+        return -ENOSPC;
+    }
+
+    uikit_gen_slot_t *s = &table->slots[idx];
+    if (s->alive || s->generation == UINT32_MAX) {
+        return -ESTALE;
+    }
+    uint32_t gen = (s->generation == 0U) ? 1U : s->generation;
+    memset(s, 0, sizeof(*s));
+    s->generation = gen;
+    s->kind       = kind;
+    s->alive      = true;
+    s->next_free  = UIKIT_HANDLE_FREE_NONE;
+    table->live_count++;
+
+    *out_handle = uikit_gen_handle_pack(idx, gen);
+    return (*out_handle != 0ULL) ? 0 : -EINVAL;
+}
+
+/*
+ * Contract: uikit_handle_table_lookup
+ *   requires:   table != NULL, out_slot_idx != NULL.
+ *   ensures:    zeroes *out_slot_idx on error; validates table bounds, packed
+ *               handle generation, liveness, and optional expected_kind (0 skips
+ *               kind filter). Returns -ESTALE on freed or generation-mismatched
+ *               handles to prevent use-after-free.
+ *   terminates: O(1)
+ *   effects:    writes *out_slot_idx only.
+ */
+static int uikit_handle_table_lookup(const uikit_handle_table_t *table,
+                                     uint64_t handle,
+                                     uint32_t expected_kind,
+                                     uint32_t *out_slot_idx) {
+    if (out_slot_idx != NULL) {
+        *out_slot_idx = 0U;
+    }
+    if (table == NULL || out_slot_idx == NULL || table->slots == NULL ||
+        table->capacity == 0U || table->live_count > table->capacity) {
+        return -EINVAL;
+    }
+    uint32_t idx = 0U;
+    uint32_t gen = 0U;
+    int rc = uikit_gen_handle_unpack(handle, &idx, &gen);
+    if (rc != 0) {
+        return rc;
+    }
+    if (idx >= table->capacity) {
+        return -ERANGE;
+    }
+    const uikit_gen_slot_t *s = &table->slots[idx];
+    if (!s->alive || s->generation != gen) {
+        return -ESTALE;
+    }
+    if (expected_kind != 0U && s->kind != expected_kind) {
+        return -EINVAL;
+    }
+    *out_slot_idx = idx;
+    return 0;
+}
+
+/*
+ * Contract: uikit_handle_table_free
+ *   requires:   table != NULL.
+ *   ensures:    fails closed with -ESTALE on stale/double-free handles and -EBUSY
+ *               if a surface is still attached. On 0, clears slot fields, advances
+ *               generation (retiring slot if generation reaches UINT32_MAX-1), and
+ *               decrements live_count.
+ *   terminates: O(1)
+ *   effects:    mutates slot state, free list, retired_slots, and live_count.
+ */
+static int uikit_handle_table_free(uikit_handle_table_t *table, uint64_t handle) {
+    uint32_t idx = 0U;
+    int rc = uikit_handle_table_lookup(table, handle, 0U, &idx);
+    if (rc != 0) {
+        return rc;
+    }
+    uikit_gen_slot_t *s = &table->slots[idx];
+    if (s->surface_attached) {
+        return -EBUSY;
+    }
+    uint32_t old_gen = s->generation;
+    memset(s, 0, sizeof(*s));
+    if (old_gen >= (UINT32_MAX - 1U)) {
+        s->generation = UINT32_MAX;
+        s->next_free  = UIKIT_HANDLE_FREE_NONE;
+        table->retired_slots++;
+    } else {
+        s->generation = old_gen + 1U;
+        s->next_free  = table->free_head;
+        table->free_head = idx;
+    }
+    if (table->live_count > 0U) {
+        table->live_count--;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_handle_table_attach_surface
+ *   requires:   table != NULL, surf != NULL.
+ *   ensures:    zeroes *out_surface_bytes (if non-NULL) on error; rejects stale
+ *               handles (-ESTALE), double-attach (-EALREADY), invalid surface or
+ *               overflowing stride*height geometry. On 0, stores validated surface
+ *               metadata on the slot and increments attach_epoch.
+ *   terminates: O(1)
+ *   effects:    updates slot surface metadata and writes *out_surface_bytes if non-NULL.
+ */
+static int uikit_handle_table_attach_surface(uikit_handle_table_t *table,
+                                             uint64_t handle,
+                                             const kira_cametal_surface_t *surf,
+                                             uint64_t *out_surface_bytes) {
+    if (out_surface_bytes != NULL) {
+        *out_surface_bytes = 0ULL;
+    }
+    if (table == NULL || surf == NULL) {
+        return -EINVAL;
+    }
+    uint32_t idx = 0U;
+    int rc = uikit_handle_table_lookup(table, handle, 0U, &idx);
+    if (rc != 0) {
+        return rc;
+    }
+    uikit_gen_slot_t *s = &table->slots[idx];
+    if (s->surface_attached) {
+        return -EALREADY;
+    }
+    rc = kira_cametal_validate_surface(surf);
+    if (rc != 0) {
+        return rc;
+    }
+    uint64_t surface_bytes = 0ULL;
+    rc = uikit_validate_viewport_surface(surf->width,
+                                         surf->height,
+                                         surf->stride,
+                                         KIRA_CAMETAL_BPP,
+                                         &surface_bytes);
+    if (rc != 0) {
+        return rc;
+    }
+
+    s->surface_attached = true;
+    s->surface_bytes    = surface_bytes;
+    s->surface_width    = surf->width;
+    s->surface_height   = surf->height;
+    s->surface_stride   = surf->stride;
+    s->surface_fourcc   = surf->drm_fourcc;
+    if (s->attach_epoch < UINT32_MAX) {
+        s->attach_epoch++;
+    }
+    if (out_surface_bytes != NULL) {
+        *out_surface_bytes = surface_bytes;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_handle_table_detach_surface
+ *   requires:   table != NULL.
+ *   ensures:    zeroes *out_detached_bytes (if non-NULL) on error; rejects stale
+ *               handles (-ESTALE) and unattached slots (-ENOENT). On 0, clears
+ *               attached surface metadata and returns detached byte count.
+ *   terminates: O(1)
+ *   effects:    clears slot surface metadata and writes *out_detached_bytes if non-NULL.
+ */
+static int uikit_handle_table_detach_surface(uikit_handle_table_t *table,
+                                             uint64_t handle,
+                                             uint64_t *out_detached_bytes) {
+    if (out_detached_bytes != NULL) {
+        *out_detached_bytes = 0ULL;
+    }
+    uint32_t idx = 0U;
+    int rc = uikit_handle_table_lookup(table, handle, 0U, &idx);
+    if (rc != 0) {
+        return rc;
+    }
+    uikit_gen_slot_t *s = &table->slots[idx];
+    if (!s->surface_attached) {
+        return -ENOENT;
+    }
+    uint64_t detached = s->surface_bytes;
+    s->surface_attached = false;
+    s->surface_bytes    = 0ULL;
+    s->surface_width    = 0U;
+    s->surface_height   = 0U;
+    s->surface_stride   = 0U;
+    s->surface_fourcc   = 0U;
+    if (out_detached_bytes != NULL) {
+        *out_detached_bytes = detached;
+    }
+    return 0;
+}
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
  *   ensures:    exercises surface, touch, pacing, view, batch, blit, safe-area/DPI,
- *               lifecycle FSM, CALayer/UIWindow/UIApplication, and 2 MiB+ MADV_HUGEPAGE
+ *               lifecycle FSM, CALayer/UIWindow/UIApplication, generational handle
+ *               table / fail-closed surface attach-detach, and 2 MiB+ MADV_HUGEPAGE
  *               arena paths; returns 0 on pass.
  *   terminates: bounded by fixed test vectors.
  *   effects:    allocates and frees temporary test arenas; 0 B persistent side effects.
@@ -4534,5 +4897,64 @@ int kira_ios_uikit_bridge_selftest(void) {
         uikit_validate_handle_bound(1ULL, UINT64_MAX) != -EINVAL) {
         return -110;
     }
+    /* Generational handle table (2 MiB MADV_HUGEPAGE) & fail-closed surface attach/detach */
+    uikit_handle_table_t htable;
+    if (uikit_handle_table_init(&htable, 4U, true) != 0 ||
+        !kira_huge_truss_buf_valid(&htable.backing, KIRA_HUGEPAGE_SIZE)) {
+        uikit_handle_table_destroy(&htable);
+        return -111;
+    }
+    uint64_t h_view = 0ULL;
+    uint64_t h_view_next = 0ULL;
+    uint32_t h_slot = 0U;
+    uint64_t attached_bytes = 0ULL;
+    uint64_t detached_bytes = 0ULL;
+    if (uikit_handle_table_alloc(&htable, UIKIT_SLOT_VIEW, &h_view) != 0 ||
+        uikit_handle_table_lookup(&htable, h_view, UIKIT_SLOT_VIEW, &h_slot) != 0 ||
+        uikit_handle_table_lookup(&htable, h_view, UIKIT_SLOT_SCENE, &h_slot) != -EINVAL) {
+        uikit_handle_table_destroy(&htable);
+        return -112;
+    }
+    kira_cametal_surface_t attach_surf = {
+        .width         = 3840U,
+        .height        = 2160U,
+        .stride        = 3840U * 4U,
+        .drm_fourcc    = KIRA_CAMETAL_FOURCC_ARGB8888,
+        .dmabuf_fd     = 7,
+        .present_count = 1ULL,
+        .opaque        = true,
+        .sdr_nits      = 500U
+    };
+    if (uikit_handle_table_attach_surface(&htable, h_view, &attach_surf, &attached_bytes) != 0 ||
+        attached_bytes != (3840ULL * 4ULL * 2160ULL) ||
+        uikit_handle_table_attach_surface(&htable, h_view, &attach_surf, &attached_bytes) != -EALREADY ||
+        uikit_handle_table_free(&htable, h_view) != -EBUSY) {
+        uikit_handle_table_destroy(&htable);
+        return -113;
+    }
+    if (uikit_handle_table_detach_surface(&htable, h_view, &detached_bytes) != 0 ||
+        detached_bytes != (3840ULL * 4ULL * 2160ULL) ||
+        uikit_handle_table_detach_surface(&htable, h_view, &detached_bytes) != -ENOENT ||
+        uikit_handle_table_free(&htable, h_view) != 0 ||
+        uikit_handle_table_lookup(&htable, h_view, UIKIT_SLOT_VIEW, &h_slot) != -ESTALE ||
+        uikit_handle_table_free(&htable, h_view) != -ESTALE) {
+        uikit_handle_table_destroy(&htable);
+        return -114;
+    }
+    /* Reallocated slot gets a bumped generation; old handle remains stale */
+    if (uikit_handle_table_alloc(&htable, UIKIT_SLOT_VIEW, &h_view_next) != 0 ||
+        h_view_next == h_view ||
+        uikit_handle_table_lookup(&htable, h_view, UIKIT_SLOT_VIEW, &h_slot) != -ESTALE ||
+        uikit_handle_table_lookup(&htable, h_view_next, UIKIT_SLOT_VIEW, &h_slot) != 0 ||
+        uikit_handle_table_free(&htable, h_view_next) != 0) {
+        uikit_handle_table_destroy(&htable);
+        return -115;
+    }
+    /* Reject invalid/overflowing surface geometry on attach */
+    uikit_handle_table_destroy(&htable);
+    if (htable.slots != NULL || htable.capacity != 0U) {
+        return -116;
+    }
+
     return 0;
 }

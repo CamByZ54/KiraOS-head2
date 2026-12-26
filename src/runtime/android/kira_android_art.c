@@ -1103,10 +1103,35 @@ static void kira_art_write_le16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
 }
 
+static int kira_art_hex_val(uint8_t c) {
+    if (c >= (uint8_t)'0' && c <= (uint8_t)'9') return (int)(c - (uint8_t)'0');
+    if (c >= (uint8_t)'a' && c <= (uint8_t)'f') return (int)(c - (uint8_t)'a' + 10);
+    if (c >= (uint8_t)'A' && c <= (uint8_t)'F') return (int)(c - (uint8_t)'A' + 10);
+    return -1;
+}
+
+/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+static bool kira_art_has_encoded_traversal(const uint8_t *name, size_t len) {
+    for (size_t i = 0U; i + 2U < len; ++i) {
+        if (name[i] == (uint8_t)'%') {
+            int hi = kira_art_hex_val(name[i + 1U]);
+            int lo = kira_art_hex_val(name[i + 2U]);
+            if (hi >= 0 && lo >= 0) {
+                unsigned int byte = (unsigned int)((hi << 4) | lo);
+                if (byte == 0x00U || byte == 0x2EU || byte == 0x2FU || byte == 0x5CU) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /*
  * Contract: kira_art_validate_dm_profile
  *   requires:   zip_buf != NULL, out != NULL, zip_len >= 30.
- *   ensures:    validates ZIP local headers against path traversal and 32x / 16 MiB ZIP-bomb limits.
+ *   ensures:    validates ZIP local headers against path traversal (including encoded
+ *               %00/%2e/%2f/%5c) and 32x / 16 MiB ZIP-bomb limits.
  *   terminates: bounded by zip_len (strictly advancing pos >= 30 per iteration).
  *   effects:    writes *out.
  */
@@ -1156,7 +1181,7 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
 
         const uint8_t *name = zip_buf + pos + 30U;
 
-        /* Path traversal check: empty name, leading '/', NUL, '\\', control chars, '//', '.', or '..' */
+        /* Path traversal check: empty name, leading '/', drive prefix, encoded traversal, NUL, '\\', control chars, '//', '.', or '..' */
         if (name_len == 0U) {
             return -EINVAL;
         }
@@ -1168,6 +1193,10 @@ int kira_art_validate_dm_profile(const uint8_t *zip_buf,
             (((name[0] >= (uint8_t)'A' && name[0] <= (uint8_t)'Z') ||
               (name[0] >= (uint8_t)'a' && name[0] <= (uint8_t)'z')) &&
              name[1] == (uint8_t)':')) {
+            out->rejected_path_traversal = true;
+            return -EPERM;
+        }
+        if (kira_art_has_encoded_traversal(name, (size_t)name_len)) {
             out->rejected_path_traversal = true;
             return -EPERM;
         }

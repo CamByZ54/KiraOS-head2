@@ -5025,6 +5025,9 @@ int kira_metal_device_new_compute_pipeline(kira_metal_device_t *dev,
         fn_name == NULL || out_handle == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
+    if (dev->next_gen == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
 
     rc = kira_metal_library_find_function(dev, lib_handle, fn_name, &fn);
     if (rc != KIRA_METAL_OK) {
@@ -5131,6 +5134,9 @@ int kira_metal_device_new_render_pipeline(kira_metal_device_t *dev,
     }
     if (color_count == 0U && depth_format == KIRA_METAL_PF_INVALID) {
         return KIRA_METAL_ERR_BAD_RENDER_PASS;
+    }
+    if (dev->next_gen == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
     }
     if (sample_count > 64U || !kira_huge_truss_is_pow2(sample_count)) {
         return KIRA_METAL_ERR_BAD_LAYOUT;
@@ -5407,6 +5413,9 @@ int kira_metal_device_new_command_queue(kira_metal_device_t *dev,
     if (dev == NULL || !dev->initialized || dev->queues == NULL || out_handle == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
+    if (dev->next_gen == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
     for (uint32_t i = 0U; i < dev->queue_cap; i++) {
         if (!dev->queues[i].in_use) {
             slot = i;
@@ -5450,6 +5459,9 @@ int kira_metal_cmd_buffer_create(kira_metal_device_t *dev,
     }
     if (dev == NULL || !dev->initialized || cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
+    }
+    if (dev->next_gen == UINT32_MAX) {
+        return KIRA_METAL_ERR_OVERFLOW;
     }
     if (lookup_queue_mut(dev, queue_handle) == NULL) {
         return KIRA_METAL_ERR_INVALID_HANDLE;
@@ -5871,8 +5883,13 @@ int kira_metal_compute_encoder_dispatch(kira_metal_compute_encoder_t *enc,
     if (enc == NULL || dev == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE ||
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE ||
         enc->bound_pso == KIRA_METAL_INVALID_HANDLE) {
+        return KIRA_METAL_ERR_BAD_STATE;
+    }
+    if (dev->max_threads_per_tg == 0U) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
     pso = lookup_compute_pso(dev, enc->bound_pso);
@@ -5924,7 +5941,9 @@ int kira_metal_compute_encoder_end(kira_metal_compute_encoder_t *enc) {
     if (enc == NULL || enc->cmd_buf == NULL) {
         return KIRA_METAL_ERR_ARGS;
     }
-    if (enc->ended || enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
+    if (enc->ended ||
+        enc->cmd_buf->state != KIRA_METAL_CMDBUF_ENCODING ||
+        enc->cmd_buf->active_encoder != KIRA_METAL_ENC_COMPUTE) {
         return KIRA_METAL_ERR_BAD_STATE;
     }
 
@@ -6057,7 +6076,7 @@ int kira_metal_msl_validate_and_score(const char *msl_src,
     uint32_t mem_score = 0U;
     uint32_t tex_count = 0U;
     uint32_t buf_count = 0U;
-    uint32_t risk;
+    uint64_t risk;
 
     if (out_report != NULL) {
         memset(out_report, 0, sizeof(*out_report));
@@ -6186,10 +6205,13 @@ int kira_metal_msl_validate_and_score(const char *msl_src,
                 msl_popcount32(out_report->texture_binding_mask[2]) +
                 msl_popcount32(out_report->texture_binding_mask[3]);
 
-    risk = (out_report->barrier_count * 12U) + (buf_count * 3U) +
-           (tex_count * 2U) + (mem_score / 8U) + (alu_score / 16U);
-    if (risk > 127U) {
-        risk = 127U;
+    risk = ((uint64_t)out_report->barrier_count * 12ULL) +
+           ((uint64_t)buf_count * 3ULL) +
+           ((uint64_t)tex_count * 2ULL) +
+           ((uint64_t)mem_score / 8ULL) +
+           ((uint64_t)alu_score / 16ULL);
+    if (risk > 127ULL) {
+        risk = 127ULL;
     }
     out_report->int8_risk_score = (uint8_t)risk;
     out_report->valid = true;

@@ -915,6 +915,9 @@ static kira_binder_status_t sm_handle_builtin_txn(kira_binder_sm_t *sm,
             if (st != KIRA_BINDER_OK) {
                 return st;
             }
+            if (handle > (uint32_t)INT32_MAX) {
+                return KIRA_BINDER_ERR_OVERFLOW;
+            }
             return kira_binder_parcel_write_i32(reply, (int32_t)handle);
         }
         case KIRA_BINDER_SM_LIST_SERVICES_TXN: {

@@ -1527,7 +1527,7 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                 res = KIRA_WAYDROID_ERR_BAD_APK;
                 goto cleanup;
             }
-            if (uncomp_size > (1024U * 1024U)) {
+            if (uncomp_size > (64U * 1024U)) {
                 uint64_t denom = (comp_size > 0U) ? (uint64_t)comp_size : 1ULL;
                 if ((uint64_t)uncomp_size / denom > 100ULL) {
                     res = KIRA_WAYDROID_ERR_BAD_APK;
@@ -1540,6 +1540,11 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                 goto cleanup;
             }
             total_uncompressed += (uint64_t)uncomp_size;
+            if (total_uncompressed > (1024ULL * 1024ULL) &&
+                total_uncompressed / file_size > 100ULL) {
+                res = KIRA_WAYDROID_ERR_BAD_APK;
+                goto cleanup;
+            }
 
             entry_total = 46ULL + (uint64_t)name_len +
                           (uint64_t)extra_len + (uint64_t)comment_len;
@@ -1598,6 +1603,10 @@ kira_waydroid_err_t kira_waydroid_validate_apk_file(const char *apk_path,
                 if (!wd_pread_all(fd, lfh_hdr, sizeof(lfh_hdr), (uint64_t)lh_offset) ||
                     lfh_hdr[0] != 0x50U || lfh_hdr[1] != 0x4BU ||
                     lfh_hdr[2] != 0x03U || lfh_hdr[3] != 0x04U ||
+                    wd_read_le16(lfh_hdr + 8U) != comp_method ||
+                    ((wd_read_le16(lfh_hdr + 6U) & 0x0008U) == 0U &&
+                     (wd_read_le32(lfh_hdr + 18U) != comp_size ||
+                      wd_read_le32(lfh_hdr + 22U) != uncomp_size)) ||
                     wd_read_le16(lfh_hdr + 26U) != name_len ||
                     !wd_pread_all(fd, lfh_name, sizeof(lfh_name),
                                   (uint64_t)lh_offset + 30ULL) ||
@@ -4040,6 +4049,22 @@ kira_waydroid_err_t kira_waydroid_stage_apk_into_arena(
         check.file_size > (uint64_t)KIRA_WAYDROID_APK_MAX_BYTES) {
         return KIRA_WAYDROID_ERR_BAD_APK;
     }
+    {
+        kira_wd_lsm_features_t apk_feat;
+        kira_wd_lsm_verdict_t apk_verdict;
+        memset(&apk_feat, 0, sizeof(apk_feat));
+        if (check.has_zip_slip || !check.has_manifest ||
+            check.entry_count == 0U ||
+            check.entry_count >= KIRA_WAYDROID_APK_MAX_ENTRIES ||
+            !wd_is_nul_terminated(check.offending_entry, sizeof(check.offending_entry))) {
+            apk_feat.zip_ratio_risk = 120;
+            apk_feat.path_traversal_risk = 120;
+        }
+        if (kira_wd_lsm_score_int8(&apk_feat, &apk_verdict) != 0 ||
+            apk_verdict.action != KIRA_WD_ANOMALY_ALLOW) {
+            return KIRA_WAYDROID_ERR_BAD_APK;
+        }
+    }
 
     alloc_bytes = ((size_t)check.file_size < KIRA_WAYDROID_STAGING_MIN_BYTES)
                       ? KIRA_WAYDROID_STAGING_MIN_BYTES
@@ -4221,8 +4246,11 @@ int kira_wd_lsm_eval_launch(const kira_waydroid_launch_plan_t *plan,
     feat.syscall_burst_z = (syscall_burst_z < 0) ? 0 : syscall_burst_z;
     if (apk) {
         if (apk->has_zip_slip || !apk->has_manifest ||
-            apk->entry_count == 0U || apk->file_size == 0ULL ||
-            apk->file_size > (uint64_t)KIRA_WAYDROID_APK_MAX_BYTES) {
+            apk->entry_count == 0U ||
+            apk->entry_count >= KIRA_WAYDROID_APK_MAX_ENTRIES ||
+            apk->file_size == 0ULL ||
+            apk->file_size > (uint64_t)KIRA_WAYDROID_APK_MAX_BYTES ||
+            !wd_is_nul_terminated(apk->offending_entry, sizeof(apk->offending_entry))) {
             feat.zip_ratio_risk = 120;
         }
     }
