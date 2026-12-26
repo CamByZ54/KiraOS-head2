@@ -156,6 +156,9 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
     if (plan->affinity_core_count > KIRA_GM_MAX_CORES) {
         return false;
     }
+    if (plan->affinity_core_count > 0u && plan->cpu_affinity_mask == 0ULL) {
+        return false;
+    }
     if (plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_NONE &&
         plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_RT &&
         plan->ioprio_class != KIRA_GM_IOPRIO_CLASS_BE &&
@@ -191,6 +194,76 @@ static bool kira_gm_validate_plan(const kira_gm_plan_t *plan) {
         return false;
     }
     if (plan->cgroup_weight > KIRA_GM_CGROUP_WEIGHT_MAX) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_gm_verify_topo
+ *   requires:   topo != NULL.
+ *   ensures:    returns true iff 1 <= topo->total_cores <= KIRA_GM_MAX_CORES and
+ *               p_core_mask/ccd0_mask contain no bits outside the online core mask.
+ *   terminates: constant time (O(1)).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_gm_verify_topo(const kira_gm_cpu_topo_t *topo) {
+    if (topo == NULL || topo->total_cores == 0u || topo->total_cores > KIRA_GM_MAX_CORES) {
+        return false;
+    }
+    uint64_t full_mask = kira_gm_full_core_mask(topo->total_cores);
+    if ((topo->p_core_mask & ~full_mask) != 0ULL ||
+        (topo->ccd0_mask & ~full_mask) != 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_gm_verify_invariants
+ *   requires:   mgr may be NULL; plan may be NULL (at least one non-NULL).
+ *   ensures:    deterministically checks manager client-table invariants (bounded active_count,
+ *               exact in_use count, pid > 1, uniqueness, active/thermal coherence, valid stored plan)
+ *               and optional plan bounds via kira_gm_validate_plan.
+ *   terminates: bounded by KIRA_GM_MAX_CLIENTS^2 (at most 256 iterations).
+ *   effects:    none (pure read-only validation).
+ */
+static bool kira_gm_verify_invariants(const kira_gm_manager_t *mgr,
+                                      const kira_gm_plan_t *plan) {
+    if (mgr == NULL && plan == NULL) {
+        return false;
+    }
+    if (mgr != NULL) {
+        if (mgr->active_count > KIRA_GM_MAX_CLIENTS) {
+            return false;
+        }
+        if (mgr->active && (mgr->active_count == 0u || mgr->thermal_guard_tripped)) {
+            return false;
+        }
+        size_t in_use = 0u;
+        for (size_t i = 0u; i < KIRA_GM_MAX_CLIENTS; ++i) {
+            if (!mgr->clients[i].in_use) {
+                continue;
+            }
+            if (mgr->clients[i].pid <= 1) {
+                return false;
+            }
+            for (size_t j = i + 1u; j < KIRA_GM_MAX_CLIENTS; ++j) {
+                if (mgr->clients[j].in_use &&
+                    mgr->clients[j].pid == mgr->clients[i].pid) {
+                    return false;
+                }
+            }
+            in_use++;
+        }
+        if (in_use != mgr->active_count) {
+            return false;
+        }
+        if (mgr->has_plan && !kira_gm_validate_plan(&mgr->current_plan)) {
+            return false;
+        }
+    }
+    if (plan != NULL && !kira_gm_validate_plan(plan)) {
         return false;
     }
     return true;
@@ -297,7 +370,7 @@ int kira_gm_register_pid(kira_gm_manager_t *mgr,
  *   effects:    mutates *mgr; resets process timer slack on transition to idle.
  */
 int kira_gm_unregister_pid(kira_gm_manager_t *mgr, int32_t pid) {
-    if (mgr == NULL || pid <= 1) {
+    if (mgr == NULL || pid <= 1 || !kira_gm_verify_invariants(mgr, NULL)) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -346,7 +419,9 @@ size_t kira_gm_active_count(const kira_gm_manager_t *mgr) {
     if (mgr == NULL) {
         return 0u;
     }
-    return mgr->active_count;
+    return (mgr->active_count > KIRA_GM_MAX_CLIENTS)
+        ? (size_t)KIRA_GM_MAX_CLIENTS
+        : mgr->active_count;
 }
 
 /*
@@ -379,7 +454,7 @@ const kira_gm_client_t *kira_gm_find_pid(const kira_gm_manager_t *mgr,
 int kira_gm_prune_dead_pids(kira_gm_manager_t *mgr,
                             kira_gm_pid_alive_fn is_alive,
                             void *user_data) {
-    if (mgr == NULL || is_alive == NULL) {
+    if (mgr == NULL || is_alive == NULL || mgr->active_count > KIRA_GM_MAX_CLIENTS) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -587,6 +662,9 @@ int kira_gm_sync_plan(kira_gm_manager_t *mgr,
     int rc = kira_gm_compute_plan(topo, kira_gm_is_active(mgr), &plan);
     if (rc != KIRA_GM_OK) {
         return rc;
+    }
+    if (!kira_gm_verify_invariants(mgr, &plan)) {
+        return KIRA_GM_ERR_INVALID;
     }
 
     mgr->current_plan = plan;
@@ -1000,6 +1078,10 @@ int kira_gm_detect_topo(kira_gm_cpu_topo_t *out) {
         closedir(ps_dir);
     }
 
+    if (!kira_gm_verify_topo(out)) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
     return KIRA_GM_OK;
 }
 
@@ -1041,6 +1123,10 @@ static void kira_gm_apply_sched_pid(pid_t pid,
                                     const kira_gm_plan_t *plan,
                                     kira_gm_apply_report_t *rep) {
     if (pid < 0 || pid == 1 || plan == NULL || rep == NULL) {
+        return;
+    }
+    if (plan->renice_value < -20 || plan->renice_value > 19) {
+        rep->last_errno = EINVAL;
         return;
     }
 
@@ -3372,6 +3458,19 @@ int main(void) {
     GM_ST_ASSERT(kira_gm_sync_plan(&mgr, &topo, &plan) == KIRA_GM_OK);
     GM_ST_ASSERT(plan.active);
     GM_ST_ASSERT(plan.cgroup_weight == KIRA_GM_CGROUP_WEIGHT_ACTIVE);
+    GM_ST_ASSERT(kira_gm_verify_topo(&topo));
+    GM_ST_ASSERT(kira_gm_verify_invariants(&mgr, &plan));
+    {
+        kira_gm_plan_t bad_plan = plan;
+        bad_plan.affinity_core_count = 1u;
+        bad_plan.cpu_affinity_mask = 0ULL;
+        GM_ST_ASSERT(!kira_gm_validate_plan(&bad_plan));
+        kira_gm_manager_t bad_mgr = mgr;
+        bad_mgr.active_count = KIRA_GM_MAX_CLIENTS + 1u;
+        GM_ST_ASSERT(!kira_gm_verify_invariants(&bad_mgr, NULL));
+        GM_ST_ASSERT(kira_gm_active_count(&bad_mgr) == KIRA_GM_MAX_CLIENTS);
+        GM_ST_ASSERT(kira_gm_unregister_pid(&bad_mgr, 4243) == KIRA_GM_ERR_INVALID);
+    }
 
     /* 4. Self-apply & target-process pidfd/cgroup v2 enforcement */
     kira_gm_apply_report_t self_rep;

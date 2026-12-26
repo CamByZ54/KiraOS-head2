@@ -1554,11 +1554,12 @@ int kira_steam_parse_acf(const char *acf_text, kira_steam_game_t *out) {
 
 /*
  * Contract: kira_steam_is_manifest_filename
- *   requires:   filename != NULL.
- *   ensures:    returns true iff filename matches "appmanifest_<appid>.acf"
- *               with a valid non-zero uint32_t AppID, and outputs it when
- *               out_appid != NULL.
- *   terminates: bounded by strlen(filename).
+ *   requires:   filename may be NULL or a NUL-terminated string.
+ *   ensures:    returns true iff filename != NULL, matches
+ *               "appmanifest_<appid>.acf" within the bounded prefix/suffix/id
+ *               length limit with a valid non-zero uint32_t AppID, and outputs
+ *               it when out_appid != NULL.
+ *   terminates: bounded O(1) (at most pre_len + suf_len + 32 bytes scanned).
  *   effects:    writes *out_appid on success when non-NULL.
  */
 static bool kira_steam_is_manifest_filename(const char *filename, uint32_t *out_appid) {
@@ -1566,9 +1567,13 @@ static bool kira_steam_is_manifest_filename(const char *filename, uint32_t *out_
     static const char suffix[] = ".acf";
     const size_t pre_len = sizeof(prefix) - 1U;
     const size_t suf_len = sizeof(suffix) - 1U;
+    const size_t max_len = pre_len + suf_len + 32U;
 
-    size_t len = strlen(filename);
-    if (len <= pre_len + suf_len) {
+    if (filename == NULL) {
+        return false;
+    }
+    size_t len = strnlen(filename, max_len);
+    if (len >= max_len || len <= pre_len + suf_len) {
         return false;
     }
     if (memcmp(filename, prefix, pre_len) != 0) {
@@ -3549,33 +3554,30 @@ static bool kira_env_block_has_double_nul(const kira_env_block_t *blk) {
 /*
  * Contract: kira_env_block_free
  *   requires:   blk may be NULL or a valid kira_env_block_t pointer.
- *   ensures:    releases slab-backed or heap-backed storage and zeroes *blk.
+ *   ensures:    releases backing storage via kira_huge_free and zeroes *blk.
  *   terminates: O(1).
- *   effects:    frees backing buffer; mutates *blk.
+ *   effects:    frees backing buffer via kira_huge_free; mutates *blk.
  */
 static void kira_env_block_free(kira_env_block_t *blk) {
     if (blk == NULL) {
         return;
     }
-    if (blk->slab.ptr != NULL) {
-        kira_huge_free(&blk->slab);
-    } else if (blk->data != NULL) {
-        free(blk->data);
-    }
+    kira_huge_free(&blk->slab);
     memset(blk, 0, sizeof(*blk));
 }
 
 /*
  * Contract: kira_env_block_init
  *   requires:   blk != NULL.
- *   ensures:    initializes *blk with checked size_t capacity >= 2 bytes,
- *               writes initial double-NUL terminator, optionally backs storage
- *               with a 2 MiB slab via kira_huge_alloc_tier (or automatically
- *               when initial_cap >= KIRA_HUGEPAGE_SIZE), seeds chain_hash and
- *               policy_risk_i8. On failure zeroes *blk and returns negative
- *               KIRA_STEAM_ENV_ERR_*.
+ *   ensures:    initializes *blk with checked size_t capacity >= 2 bytes via
+ *               kira_huge_alloc_tier (tier 2 MiB when use_2m_slab is true or
+ *               alloc_cap >= KIRA_HUGEPAGE_SIZE, else kira_huge_select_tier),
+ *               verifies kira_huge_truss_buf_valid, writes initial double-NUL
+ *               terminator, and seeds chain_hash and policy_risk_i8. On failure
+ *               tears down any partial allocation, zeroes *blk, and returns
+ *               negative KIRA_STEAM_ENV_ERR_*.
  *   terminates: O(1) allocation.
- *   effects:    allocates heap or 2 MiB slab memory; mutates *blk.
+ *   effects:    allocates backing memory via kira_huge_alloc_tier; mutates *blk.
  */
 static int kira_env_block_init(kira_env_block_t *blk,
                                size_t initial_cap,
@@ -3601,25 +3603,23 @@ static int kira_env_block_init(kira_env_block_t *blk,
     }
 
     bool want_slab = use_2m_slab || (alloc_cap >= KIRA_HUGEPAGE_SIZE);
+    size_t req = (want_slab && alloc_cap < KIRA_HUGEPAGE_SIZE)
+                     ? KIRA_HUGEPAGE_SIZE
+                     : alloc_cap;
+    kira_huge_tier_t tier = want_slab
+                                ? KIRA_HUGE_TIER_2M
+                                : kira_huge_select_tier(req);
+    kira_huge_buf_t buf = { NULL, 0U, false };
+    if (!kira_huge_alloc_tier(req, tier, true, &buf) ||
+        !kira_huge_truss_buf_valid(&buf, req)) {
+        kira_huge_free(&buf);
+        return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
+    }
+    blk->slab = buf;
+    blk->data = (char *)buf.ptr;
+    blk->cap = (buf.mapped_len > 0U) ? buf.mapped_len : req;
     if (want_slab) {
-        size_t req = (alloc_cap < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : alloc_cap;
-        kira_huge_buf_t buf = { NULL, 0U, false };
-        if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &buf) ||
-            !kira_huge_truss_buf_valid(&buf, req)) {
-            kira_huge_free(&buf);
-            return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
-        }
-        blk->slab = buf;
-        blk->data = (char *)buf.ptr;
-        blk->cap = (buf.mapped_len > 0U) ? buf.mapped_len : req;
         flags |= KIRA_ENV_BLOCK_FLAG_SLAB_2M;
-    } else {
-        char *heap = (char *)calloc(1U, alloc_cap);
-        if (heap == NULL) {
-            return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
-        }
-        blk->data = heap;
-        blk->cap = alloc_cap;
     }
 
     blk->data[0] = '\0';
@@ -3642,12 +3642,14 @@ static int kira_env_block_init(kira_env_block_t *blk,
  * Contract: kira_env_block_reserve
  *   requires:   blk != NULL && blk->data != NULL.
  *   ensures:    ensures blk->cap >= blk->len + extra_bytes + 2 using checked
- *               size_t arithmetic (no 32 KiB or 4 MiB cap). Promotes backing
+ *               size_t arithmetic (no 32 KiB or 4 MiB cap) and reallocates
+ *               exclusively via kira_huge_alloc_tier / kira_huge_free with
+ *               kira_huge_truss_buf_valid verification. Promotes backing
  *               storage to KIRA_HUGE_TIER_2M once capacity reaches 2 MiB or
  *               when KIRA_ENV_BLOCK_FLAG_SLAB_2M is set. Leaves *blk unchanged
  *               and leak-free on overflow or allocation failure.
  *   terminates: O(blk->len) copy when growing; O(1) otherwise.
- *   effects:    may reallocate blk->data / blk->slab and update blk->cap/flags.
+ *   effects:    may reallocate blk->slab / blk->data and update blk->cap/flags.
  */
 static int kira_env_block_reserve(kira_env_block_t *blk, size_t extra_bytes) {
     if (blk == NULL || blk->data == NULL) {
@@ -3679,33 +3681,25 @@ static int kira_env_block_reserve(kira_env_block_t *blk, size_t extra_bytes) {
         return -(int)KIRA_STEAM_ENV_ERR_FRAMING;
     }
 
+    size_t req = (use_slab && new_cap < KIRA_HUGEPAGE_SIZE)
+                     ? KIRA_HUGEPAGE_SIZE
+                     : new_cap;
+    kira_huge_tier_t tier = use_slab
+                                ? KIRA_HUGE_TIER_2M
+                                : kira_huge_select_tier(req);
+    kira_huge_buf_t next_buf = { NULL, 0U, false };
+    if (!kira_huge_alloc_tier(req, tier, true, &next_buf) ||
+        !kira_huge_truss_buf_valid(&next_buf, req)) {
+        kira_huge_free(&next_buf);
+        return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
+    }
+    memcpy(next_buf.ptr, blk->data, copy_bytes);
+    kira_huge_free(&blk->slab);
+    blk->slab = next_buf;
+    blk->data = (char *)next_buf.ptr;
+    blk->cap = (next_buf.mapped_len > 0U) ? next_buf.mapped_len : req;
     if (use_slab) {
-        size_t req = (new_cap < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : new_cap;
-        kira_huge_buf_t next_buf = { NULL, 0U, false };
-        if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &next_buf) ||
-            !kira_huge_truss_buf_valid(&next_buf, req)) {
-            kira_huge_free(&next_buf);
-            return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
-        }
-        memcpy(next_buf.ptr, blk->data, copy_bytes);
-        if (blk->slab.ptr != NULL) {
-            kira_huge_free(&blk->slab);
-        } else {
-            free(blk->data);
-        }
-        blk->slab = next_buf;
-        blk->data = (char *)next_buf.ptr;
-        blk->cap = (next_buf.mapped_len > 0U) ? next_buf.mapped_len : req;
         blk->flags |= KIRA_ENV_BLOCK_FLAG_SLAB_2M;
-    } else {
-        char *next_heap = (char *)malloc(new_cap);
-        if (next_heap == NULL) {
-            return -(int)KIRA_STEAM_ENV_ERR_ALLOC;
-        }
-        memcpy(next_heap, blk->data, copy_bytes);
-        free(blk->data);
-        blk->data = next_heap;
-        blk->cap = new_cap;
     }
 
     blk->policy_risk_i8 = kira_env_block_compute_risk_i8(blk->flags, KIRA_STEAM_ENV_OK);

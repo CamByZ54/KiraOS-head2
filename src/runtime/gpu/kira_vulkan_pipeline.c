@@ -1108,7 +1108,8 @@ static void *kira_vkpipe_arena_alloc_bytes(kira_vkpipe_slab_t **slab_head, size_
                         : KIRA_HUGEPAGE_SIZE;
     kira_huge_buf_t buf = { 0 };
     if (!kira_huge_alloc(needed, true, &buf) ||
-        !kira_huge_truss_buf_valid(&buf, needed)) {
+        !kira_huge_truss_buf_valid(&buf, needed) ||
+        !kira_huge_truss_is_aligned(buf.ptr, KIRA_VKPIPE_BLK_ALIGN)) {
         kira_huge_free(&buf);
         return NULL;
     }
@@ -4316,7 +4317,7 @@ static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring
         return false;
     }
     if (ring->valid_count == 0u) {
-        return true;
+        return ring->next_seq == 1ULL;
     }
     const uint32_t start = (ring->write_idx + KIRA_VKPIPE_DIGEST_RING_CAP -
                             ring->valid_count) & KIRA_VKPIPE_DIGEST_RING_MASK;
@@ -4327,25 +4328,34 @@ static bool kira_vkpipe_digest_ring_verify(const kira_vkpipe_digest_ring_t *ring
         const uint32_t idx = (start + i) & KIRA_VKPIPE_DIGEST_RING_MASK;
         const kira_vkpipe_digest_entry_t *e = &ring->entries[idx];
         if (e->valid != 1u || e->seq == 0ULL || e->cost_i8 < 0 || e->cost_i8 >= 127 ||
-            e->queue_id >= KIRA_VKPIPE_QUEUE_COUNT) {
+            e->queue_id >= KIRA_VKPIPE_QUEUE_COUNT ||
+            kira_vkpipe_stage_queue_id(e->stage_mask) != e->queue_id) {
+            kira_secure_zero(computed, sizeof(computed));
             return false;
         }
         if (i > 0u) {
             if (prev_seq == UINT64_MAX || e->seq != prev_seq + 1ULL) {
+                kira_secure_zero(computed, sizeof(computed));
                 return false;
             }
             const uint32_t prev_idx = (idx + KIRA_VKPIPE_DIGEST_RING_CAP - 1u) &
                                       KIRA_VKPIPE_DIGEST_RING_MASK;
             if (kira_ct_memcmp(e->prev_digest, ring->entries[prev_idx].digest,
                                KIRA_SHA256_DIGEST_SIZE) != 0) {
+                kira_secure_zero(computed, sizeof(computed));
                 return false;
             }
         }
         kira_vkpipe_digest_entry_hash(e, computed);
         if (kira_ct_memcmp(computed, e->digest, KIRA_SHA256_DIGEST_SIZE) != 0) {
+            kira_secure_zero(computed, sizeof(computed));
             return false;
         }
         prev_seq = e->seq;
+    }
+    kira_secure_zero(computed, sizeof(computed));
+    if (prev_seq == UINT64_MAX || ring->next_seq != prev_seq + 1ULL) {
+        return false;
     }
     const uint32_t last_idx = (ring->write_idx + KIRA_VKPIPE_DIGEST_RING_CAP - 1u) &
                               KIRA_VKPIPE_DIGEST_RING_MASK;

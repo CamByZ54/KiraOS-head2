@@ -4333,11 +4333,19 @@ int kira_shader_spirv_layer3_selftest(void) {
         const uint32_t n_funcs = 140u;
         const uint32_t n_labels_per_fn = 2u; /* 280 total labels across 140 functions */
         size_t big_cap = 16u + (size_t)n_funcs * 14u;
-        uint32_t *big_spv = (uint32_t *)calloc(big_cap, sizeof(uint32_t));
-        if (big_spv == NULL) {
+        if (big_cap > (SIZE_MAX / sizeof(uint32_t))) {
             kira_huge_free(&mod_buf);
             return -54;
         }
+        size_t big_bytes = big_cap * sizeof(uint32_t);
+        kira_huge_buf_t big_spv_buf = { 0 };
+        if (!kira_huge_alloc_tier(big_bytes, KIRA_HUGE_TIER_2M, true, &big_spv_buf) ||
+            !kira_huge_truss_buf_valid(&big_spv_buf, big_bytes)) {
+            kira_huge_free(&big_spv_buf);
+            kira_huge_free(&mod_buf);
+            return -54;
+        }
+        uint32_t *big_spv = (uint32_t *)big_spv_buf.ptr;
         size_t p = 0u;
         uint32_t next_id = 3u;
         big_spv[p++] = KIRA_SPV_MAGIC;
@@ -4371,7 +4379,7 @@ int kira_shader_spirv_layer3_selftest(void) {
 
         kira_spv_status_t vst_a = kira_spv_validate_upload_i8(big_spv, p, 32, &rep_a);
         kira_spv_status_t vst_b = kira_spv_validate_upload_i8(big_spv, p, 32, &rep_b);
-        free(big_spv);
+        kira_huge_free(&big_spv_buf);
 
         if (vst_a != KIRA_SPV_OK || vst_b != KIRA_SPV_OK ||
             !rep_a.upload_allowed || rep_a.risk_score_i8 != 0 ||

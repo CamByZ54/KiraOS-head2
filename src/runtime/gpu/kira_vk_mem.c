@@ -3044,14 +3044,14 @@ static void kira_vkmem_ext_proof_append(
     h = kira_vkmem_hash_u64_mix(h ^ site_tag);
     ep->proof_chain_hash = h;
     if (ep->proof_ring != NULL && ep->proof_cap > 0u) {
-        size_t slot = ep->proof_head;
+        size_t slot = ep->proof_head % ep->proof_cap;
         ep->proof_ring[slot].seq = seq;
         ep->proof_ring[slot].start_vpn = start_vpn;
         ep->proof_ring[slot].end_vpn = end_vpn;
         ep->proof_ring[slot].site_tag = site_tag;
         ep->proof_ring[slot].chain_hash = h;
         ep->proof_ring[slot].op = op;
-        ep->proof_head = (slot + 1u) % ep->proof_cap;
+        ep->proof_head = (slot + 1u < ep->proof_cap) ? (slot + 1u) : 0u;
         if (ep->proof_count < ep->proof_cap) {
             ep->proof_count += 1u;
         }
@@ -3549,7 +3549,8 @@ static int8_t kira_vkmem_extpool_anomaly_i8(const kira_vkmem_extpool_t *ep) {
         return 127;
     }
     uint64_t tree_count = 0u;
-    if (!kira_vkmem_vpn_tree_validate(ep->vpn_root, &tree_count) ||
+    if (ep->active_extents > UINT64_MAX - ep->free_extents ||
+        !kira_vkmem_vpn_tree_validate(ep->vpn_root, &tree_count) ||
         tree_count != ep->active_extents + ep->free_extents) {
         return 127;
     }

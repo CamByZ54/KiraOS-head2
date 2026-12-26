@@ -1700,13 +1700,131 @@ static int reg_open_readonly_nofollow(const char *path) {
     return fd;
 }
 
+static int8_t reg_nt_hive_score_i8(const uint8_t feat[32]);
+
+/*
+ * Contract: reg_lsm_score_untrusted_hive_i8
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    returns 0 for non-binary text streams; for untrusted "regf"/.LOG or
+ *               "hbin" binary streams, computes a 0-float INT8 anomaly score in [0, 127]
+ *               via reg_nt_hive_score_i8 (CPUID-guarded AVX2 dot product or scalar
+ *               fallback). Fails closed with 127 on NULL, truncated, misaligned,
+ *               inconsistent-sequence, or overflowing metadata.
+ *   terminates: bounded by len (single pass over base header and hbin cell headers).
+ *   effects:    none (pure).
+ */
+static int8_t reg_lsm_score_untrusted_hive_i8(const uint8_t *data, size_t len) {
+    if (!data) {
+        return 127;
+    }
+    if (len < 4u) {
+        return 0;
+    }
+
+    bool is_regf = (memcmp(data, "regf", 4u) == 0);
+    bool is_hbin = (memcmp(data, "hbin", 4u) == 0);
+    if (!is_regf && !is_hbin) {
+        return 0;
+    }
+
+    uint8_t feat[32];
+    memset(feat, 0, sizeof(feat));
+
+    if (is_regf) {
+        if (len < 4096u) {
+            return 127;
+        }
+        uint32_t seq1 = (uint32_t)data[0x04u] | ((uint32_t)data[0x05u] << 8) |
+                        ((uint32_t)data[0x06u] << 16) | ((uint32_t)data[0x07u] << 24);
+        uint32_t seq2 = (uint32_t)data[0x08u] | ((uint32_t)data[0x09u] << 8) |
+                        ((uint32_t)data[0x0Au] << 16) | ((uint32_t)data[0x0Bu] << 24);
+        if (seq1 != seq2) {
+            return 127;
+        }
+        uint32_t major_ver = (uint32_t)data[0x14u] | ((uint32_t)data[0x15u] << 8) |
+                             ((uint32_t)data[0x16u] << 16) | ((uint32_t)data[0x17u] << 24);
+        uint32_t root_cell_off = (uint32_t)data[0x24u] | ((uint32_t)data[0x25u] << 8) |
+                                 ((uint32_t)data[0x26u] << 16) | ((uint32_t)data[0x27u] << 24);
+        uint32_t bins_size = (uint32_t)data[0x28u] | ((uint32_t)data[0x29u] << 8) |
+                             ((uint32_t)data[0x2Au] << 16) | ((uint32_t)data[0x2Bu] << 24);
+        if ((bins_size & 0xFFFu) != 0u || (size_t)bins_size > len - 4096u) {
+            return 127;
+        }
+        if (seq1 == 0u) {
+            feat[0] = 1u;
+        }
+        if (major_ver != 1u) {
+            feat[1] = 1u;
+        }
+        if (bins_size == 0u || root_cell_off >= bins_size) {
+            feat[2] = 1u;
+        }
+        uint32_t xor_sum = 0u;
+        for (size_t w = 0u; w < 127u; ++w) {
+            size_t o = w * 4u;
+            uint32_t word = (uint32_t)data[o] | ((uint32_t)data[o + 1u] << 8) |
+                            ((uint32_t)data[o + 2u] << 16) | ((uint32_t)data[o + 3u] << 24);
+            xor_sum ^= word;
+        }
+        if (xor_sum == 0xFFFFFFFFu) {
+            xor_sum = 0xFFFFFFFEu;
+        } else if (xor_sum == 0u) {
+            xor_sum = 1u;
+        }
+        uint32_t stored = (uint32_t)data[0x1FCu] | ((uint32_t)data[0x1FDu] << 8) |
+                          ((uint32_t)data[0x1FEu] << 16) | ((uint32_t)data[0x1FFu] << 24);
+        if (stored != xor_sum) {
+            feat[3] = 1u;
+        }
+        return reg_nt_hive_score_i8(feat);
+    }
+
+    /* Standalone "hbin" block */
+    if (len < 32u) {
+        return 127;
+    }
+    uint32_t hbin_off = (uint32_t)data[0x04u] | ((uint32_t)data[0x05u] << 8) |
+                        ((uint32_t)data[0x06u] << 16) | ((uint32_t)data[0x07u] << 24);
+    uint32_t hbin_size = (uint32_t)data[0x08u] | ((uint32_t)data[0x09u] << 8) |
+                         ((uint32_t)data[0x0Au] << 16) | ((uint32_t)data[0x0Bu] << 24);
+    if (hbin_size < 32u || (hbin_size & 0xFFFu) != 0u ||
+        (hbin_off & 0xFFFu) != 0u || (size_t)hbin_size > len) {
+        return 127;
+    }
+    size_t off = 32u;
+    uint8_t unaligned = 0u;
+    while (off < (size_t)hbin_size) {
+        if ((size_t)hbin_size - off < 4u) {
+            return 127;
+        }
+        uint32_t raw_sz = (uint32_t)data[off] | ((uint32_t)data[off + 1u] << 8) |
+                          ((uint32_t)data[off + 2u] << 16) | ((uint32_t)data[off + 3u] << 24);
+        if (raw_sz == 0u) {
+            return 127;
+        }
+        int32_t ssz = (int32_t)raw_sz;
+        uint32_t mag = (ssz < 0) ? (uint32_t)(-(int64_t)ssz) : (uint32_t)ssz;
+        if (mag < 4u || (size_t)mag > (size_t)hbin_size - off) {
+            return 127;
+        }
+        if ((mag & 7u) != 0u && unaligned < 16u) {
+            unaligned++;
+        }
+        off += (size_t)mag;
+    }
+    feat[4] = unaligned;
+    return reg_nt_hive_score_i8(feat);
+}
+
 /*
  * Contract: kira_reg_parse_file
  *   requires:   reg != NULL && path != NULL && path[0] != '\0'.
  *   ensures:    opens regular file without following symlinks (openat2 RESOLVE_NO_SYMLINKS
  *               when available, else O_NOFOLLOW | O_NONBLOCK),
  *               maps non-empty streams via mmap + kira_huge_advise_region (with
- *               kira_huge_alloc + read fallback), and parses into *reg without truncation.
+ *               kira_huge_alloc + read fallback), runs reg_lsm_score_untrusted_hive_i8
+ *               to fail closed on malformed/overflowing binary .LOG/.hbin/.regf streams,
+ *               and parses into *reg without truncation.
  *   terminates: bounded by regular file size (< SIZE_MAX).
  *   effects:    reads filesystem via fd, maps/unmaps memory, mutates *reg and optional *err.
  */
@@ -1754,6 +1872,11 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
     if (mapped != MAP_FAILED) {
         close(fd);
         (void)kira_huge_advise_region(mapped, expected);
+        if (reg_lsm_score_untrusted_hive_i8((const uint8_t *)mapped, expected) >= 64) {
+            (void)munmap(mapped, expected);
+            reg_set_error(err, KIRA_REG_ERR_SYNTAX, 0, 0, "malformed binary hive metadata");
+            return KIRA_REG_ERR_SYNTAX;
+        }
         int rc = kira_reg_parse(reg, (const char *)mapped, expected, err);
         (void)munmap(mapped, expected);
         return rc;
@@ -1792,6 +1915,12 @@ int kira_reg_parse_file(kira_reg_t *reg, const char *path, kira_reg_error_t *err
         return KIRA_REG_ERR_IO;
     }
     buf[total] = '\0';
+
+    if (reg_lsm_score_untrusted_hive_i8((const uint8_t *)buf, total) >= 64) {
+        kira_huge_free(&file_buf);
+        reg_set_error(err, KIRA_REG_ERR_SYNTAX, 0, 0, "malformed binary hive metadata");
+        return KIRA_REG_ERR_SYNTAX;
+    }
 
     int rc = kira_reg_parse(reg, buf, total, err);
     kira_huge_free(&file_buf);
@@ -7024,17 +7153,22 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
         return KIRA_REG_ERR_OVERFLOW;
     }
     size_t tmp_cap = path_len + 64u;
-    char *tmp_path = (char *)malloc(tmp_cap);
-    if (!tmp_path) {
+    kira_huge_buf_t tmp_buf;
+    if (!kira_huge_alloc_tier(
+            tmp_cap,
+            (tmp_cap >= KIRA_HUGEPAGE_SIZE) ? KIRA_HUGE_TIER_2M : KIRA_HUGE_TIER_NONE,
+            false,
+            &tmp_buf)) {
         return KIRA_REG_ERR_NOMEM;
     }
+    char *tmp_path = (char *)tmp_buf.ptr;
 
     int fd = -1;
     unsigned long pid_tag = (unsigned long)getpid();
     for (unsigned int attempt = 0u; attempt < 16u; ++attempt) {
         int n = snprintf(tmp_path, tmp_cap, "%s.ntlog.%lu.%u", path, pid_tag, attempt);
         if (n <= 0 || (size_t)n >= tmp_cap) {
-            free(tmp_path);
+            kira_huge_free(&tmp_buf);
             return KIRA_REG_ERR_OVERFLOW;
         }
         do {
@@ -7045,12 +7179,12 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
             break;
         }
         if (errno != EEXIST) {
-            free(tmp_path);
+            kira_huge_free(&tmp_buf);
             return KIRA_REG_ERR_IO;
         }
     }
     if (fd < 0) {
-        free(tmp_path);
+        kira_huge_free(&tmp_buf);
         return KIRA_REG_ERR_IO;
     }
 
@@ -7093,7 +7227,7 @@ static int reg_nt_mutlog_flush_atomic(const kira_nt_mutation_log_t *log, const c
     } else {
         (void)unlink(tmp_path);
     }
-    free(tmp_path);
+    kira_huge_free(&tmp_buf);
     return rc;
 }
 
@@ -7450,10 +7584,11 @@ int kira_hive_v2_selftest(void) {
     kira_hive_v2_free(&hive);
 
     /* Validate NT binary registry hive ("regf" / "hbin") validator helper */
-    uint8_t *nt_buf = (uint8_t *)calloc(1u, 8192u);
-    if (!nt_buf) {
+    kira_huge_buf_t nt_buf_h;
+    if (!kira_huge_alloc(8192u, true, &nt_buf_h)) {
         return -14;
     }
+    uint8_t *nt_buf = (uint8_t *)nt_buf_h.ptr;
     /* "regf" LE, seq1=seq2=1, major=1, root_cell=0x20, bins_size=4096 */
     nt_buf[0] = 'r'; nt_buf[1] = 'e'; nt_buf[2] = 'g'; nt_buf[3] = 'f';
     nt_buf[4] = 1u; nt_buf[8] = 1u;
@@ -7480,18 +7615,18 @@ int kira_hive_v2_selftest(void) {
 
     int8_t nt_anom = 127;
     if (reg_validate_nt_hive(nt_buf, 8192u, &nt_anom) != KIRA_REG_OK || nt_anom != 0) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -15;
     }
     nt_buf[8] = 2u; /* sequence1 != sequence2 */
     if (reg_validate_nt_hive(nt_buf, 8192u, &nt_anom) == KIRA_REG_OK || nt_anom != 127) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -16;
     }
     nt_buf[8] = 1u;
     nt_buf[0x1020] = 0u; nt_buf[0x1021] = 0u; /* zero-size cell */
     if (reg_validate_nt_hive(nt_buf, 8192u, &nt_anom) == KIRA_REG_OK || nt_anom != 127) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -17;
     }
 
@@ -7534,40 +7669,40 @@ int kira_hive_v2_selftest(void) {
         kira_nt_hive_validate_index(nt_buf, 8192u, 0x40u, 0u) != KIRA_REG_OK ||
         kira_nt_hive_validate_index(nt_buf, 8192u, 0x60u, 0u) != KIRA_REG_OK ||
         kira_nt_hive_validate_index(nt_buf, 8192u, 0x80u, 0u) != KIRA_REG_OK) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -26;
     }
     /* Depth 0 must reject 'ir' root with children; bad sig must fail; cyclic 'ir' must terminate */
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 0u) == KIRA_REG_OK) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -27;
     }
     bins[0x44u] = 'x';
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 4u) == KIRA_REG_OK) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -28;
     }
     bins[0x44u] = 'l';
     bins[0x28u] = 0x20u; /* cyclic self-reference in 'ir' */
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 8u) == KIRA_REG_OK) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -29;
     }
     /* Offsets inside the first hbin header (0x00..0x1F) must be rejected */
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x00u, 4u) != KIRA_REG_ERR_OVERFLOW ||
         kira_nt_hive_validate_index(nt_buf, 8192u, 0x04u, 4u) != KIRA_REG_ERR_OVERFLOW) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -34;
     }
     /* Truncated hive buffer and bins_size overflow must fail closed */
     if (kira_nt_hive_validate_index(nt_buf, 4095u, 0x20u, 4u) != KIRA_REG_ERR_SYNTAX ||
         kira_nt_hive_validate_index(nt_buf, 4096u, 0x20u, 4u) != KIRA_REG_ERR_OVERFLOW) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -35;
     }
     /* Direct self-cycle in 'ir' must return KIRA_REG_ERR_SYNTAX */
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 8u) != KIRA_REG_ERR_SYNTAX) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -36;
     }
     /* Duplicate child 'ir' offset (at +0xC0) referenced twice must be rejected */
@@ -7578,20 +7713,20 @@ int kira_hive_v2_selftest(void) {
     bins[0x28u] = 0xC0u;
     bins[0x2Cu] = 0xC0u;
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x20u, 4u) != KIRA_REG_ERR_SYNTAX) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -37;
     }
     /* Leaf 'hl' count exceeding cell payload must fail with KIRA_REG_ERR_OVERFLOW */
     bins[0x46u] = 0xFFu; bins[0x47u] = 0x00u;
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x40u, 0u) != KIRA_REG_ERR_OVERFLOW) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -38;
     }
     bins[0x46u] = 1u; bins[0x47u] = 0u;
     /* Unallocated key cell target inside 'il' leaf must fail with KIRA_REG_ERR_IO */
     bins[0xA3u] = 0x00u; /* clear high allocation bit */
     if (kira_nt_hive_validate_index(nt_buf, 8192u, 0x80u, 0u) != KIRA_REG_ERR_IO) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -39;
     }
     bins[0xA3u] = 0xFFu;
@@ -7611,7 +7746,7 @@ int kira_hive_v2_selftest(void) {
         !dup_doc.sections[0].values[0].str_val ||
         strcmp(dup_doc.sections[0].values[0].str_val, "second") != 0) {
         kira_reg_free(&dup_doc);
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -40;
     }
     kira_reg_free(&dup_doc);
@@ -7623,7 +7758,7 @@ int kira_hive_v2_selftest(void) {
     if (!reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, lh_h) ||
         !reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, fnv_h) ||
         reg_nt_lh_leaf_check(lh_key, sizeof(lh_key) - 1u, lh_h ^ 0x1u)) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -30;
     }
 
@@ -7656,13 +7791,13 @@ int kira_hive_v2_selftest(void) {
     int8_t w_anom = 127;
     if (reg_wal_commit_guard_verify(wal_buf, sizeof(wal_buf), &w_anom) != KIRA_REG_OK ||
         w_anom != 0) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -31;
     }
     wal_buf[sizeof(kira_wal_commit_hdr_t) - 1u] ^= 0x01u; /* flip fnv1a_32 */
     if (reg_wal_commit_guard_verify(wal_buf, sizeof(wal_buf), &w_anom) == KIRA_REG_OK ||
         w_anom != 127) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -32;
     }
 
@@ -7675,19 +7810,22 @@ int kira_hive_v2_selftest(void) {
         p_anom != 0 ||
         reg_paged_cell_index_validate(&pdir, pnext_cyc, 4u, &p_anom) == KIRA_REG_OK ||
         p_anom != 127) {
-        free(nt_buf);
+        kira_huge_free(&nt_buf_h);
         return -33;
     }
 
     /* Validate Study 151 Lane 2: "KRGR" NT hive recovery, truncated log & hbin accounting */
-    uint8_t *nt_clean = (uint8_t *)calloc(1u, 8192u);
-    uint8_t *nt_log = (uint8_t *)calloc(1u, 1536u);
-    if (!nt_clean || !nt_log) {
-        free(nt_clean);
-        free(nt_log);
-        free(nt_buf);
+    kira_huge_buf_t nt_clean_h = { NULL, 0u, false };
+    kira_huge_buf_t nt_log_h = { NULL, 0u, false };
+    if (!kira_huge_alloc(8192u, true, &nt_clean_h) ||
+        !kira_huge_alloc(1536u, true, &nt_log_h)) {
+        kira_huge_free(&nt_clean_h);
+        kira_huge_free(&nt_log_h);
+        kira_huge_free(&nt_buf_h);
         return -41;
     }
+    uint8_t *nt_clean = (uint8_t *)nt_clean_h.ptr;
+    uint8_t *nt_log = (uint8_t *)nt_log_h.ptr;
     /* Base clean hive: "regf", seq1=seq2=1, major=1, root_cell=0x20, bins_size=4096 */
     nt_clean[0] = 'r'; nt_clean[1] = 'e'; nt_clean[2] = 'g'; nt_clean[3] = 'f';
     nt_clean[4] = 1u; nt_clean[8] = 1u;
@@ -7738,9 +7876,9 @@ int kira_hive_v2_selftest(void) {
         krgr.anomaly_i8 != 0 || krgr.crc32c_pre != caller_crc ||
         krgr.crc32c_post == krgr.crc32c_pre || krgr.receipt_fnv1a == 0u ||
         kira_hive_crc32c(nt_clean, 8192u) != caller_crc) {
-        free(nt_clean);
-        free(nt_log);
-        free(nt_buf);
+        kira_huge_free(&nt_clean_h);
+        kira_huge_free(&nt_log_h);
+        kira_huge_free(&nt_buf_h);
         return -42;
     }
 
@@ -7750,9 +7888,9 @@ int kira_hive_v2_selftest(void) {
         krgr.magic != KIRA_NT_RECOVERY_RECEIPT_MAGIC ||
         krgr.anomaly_i8 != 127 || krgr.dirty_sectors != 0u || krgr.log_replayed != 0u ||
         kira_hive_crc32c(nt_clean, 8192u) != caller_crc) {
-        free(nt_clean);
-        free(nt_log);
-        free(nt_buf);
+        kira_huge_free(&nt_clean_h);
+        kira_huge_free(&nt_log_h);
+        kira_huge_free(&nt_buf_h);
         return -43;
     }
 
@@ -7762,15 +7900,15 @@ int kira_hive_v2_selftest(void) {
     if (kira_nt_hive_recover_and_verify(nt_clean, 8192u, NULL, 0u, &krgr) == KIRA_REG_OK ||
         krgr.magic != KIRA_NT_RECOVERY_RECEIPT_MAGIC ||
         krgr.anomaly_i8 != 127 || krgr.dirty_sectors != 0u || krgr.log_replayed != 0u) {
-        free(nt_clean);
-        free(nt_log);
-        free(nt_buf);
+        kira_huge_free(&nt_clean_h);
+        kira_huge_free(&nt_log_h);
+        kira_huge_free(&nt_buf_h);
         return -44;
     }
 
-    free(nt_clean);
-    free(nt_log);
-    free(nt_buf);
+    kira_huge_free(&nt_clean_h);
+    kira_huge_free(&nt_log_h);
+    kira_huge_free(&nt_buf_h);
 
     /* Validate expandable 2 MiB-aligned NT hive arena, CM_KEY_HASH_LEAF ('lh') index,
      * and append-only RWF_ATOMIC-style mutation replay log. */

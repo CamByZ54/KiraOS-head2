@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #define KIRA_SHIMDB_STATIC_AVX2 1
 #elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
 #include <immintrin.h>
 #define KIRA_SHIMDB_RUNTIME_AVX2 1
 #endif
@@ -1291,8 +1292,11 @@ static const char *read_blob_cstr(const uint8_t *strings_base,
  * Contract: shimdb_blob_anomaly_score_i8
  *   requires:   blob may be NULL; out_hdr may be NULL.
  *   ensures:    pure 0-float INT8 anomaly score in [0, 127]; returns 127
- *               (fail-closed) on NULL, size < header, magic/version/flags
- *               mismatch, hdr_crc32c mismatch, or out-of-bounds offsets.
+ *               (fail-closed) on NULL, wrapping range, size < header,
+ *               magic/version/flags mismatch, hdr_crc32c mismatch, overflow,
+ *               misaligned records_offset, or out-of-bounds/overlapping offsets.
+ *               Adds bounded alignment penalties for >= 2 MiB blobs without
+ *               imposing a 4 MiB cap.
  *   terminates: O(1) header validation.
  *   effects:    writes optional *out_hdr on valid header; zero float, zero BSS.
  */
@@ -1317,18 +1321,21 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
     }
     hdr.hdr_crc32c = expected_crc;
 
+    uint64_t blob_len_u64 = (uint64_t)blob_len;
     if (hdr.records_offset < sizeof(kira_shimdb_blob_hdr_t) ||
-        hdr.records_offset > (uint64_t)blob_len) {
+        hdr.records_offset > blob_len_u64 ||
+        (hdr.records_offset & (uint64_t)(_Alignof(kira_shimdb_blob_rec_t) - 1u)) != 0u) {
         return 127;
     }
     uint64_t rec_count = (uint64_t)hdr.record_count;
-    if (rec_count > ((uint64_t)blob_len - hdr.records_offset) /
-                        sizeof(kira_shimdb_blob_rec_t)) {
+    if (rec_count > UINT64_MAX / (uint64_t)sizeof(kira_shimdb_blob_rec_t) ||
+        rec_count > (blob_len_u64 - hdr.records_offset) /
+                        (uint64_t)sizeof(kira_shimdb_blob_rec_t)) {
         return 127;
     }
     if (hdr.strings_offset < sizeof(kira_shimdb_blob_hdr_t) ||
-        hdr.strings_offset > (uint64_t)blob_len ||
-        hdr.strings_size > (uint64_t)blob_len - hdr.strings_offset) {
+        hdr.strings_offset > blob_len_u64 ||
+        hdr.strings_size > blob_len_u64 - hdr.strings_offset) {
         return 127;
     }
     uint64_t records_bytes = rec_count * (uint64_t)sizeof(kira_shimdb_blob_rec_t);
@@ -1346,9 +1353,16 @@ static int8_t shimdb_blob_anomaly_score_i8(const void *blob, size_t blob_len,
     if (hdr.strings_size == 0u && rec_count > 0u) {
         return 127;
     }
-    if (!kira_huge_truss_is_aligned(blob, KIRA_HUGEPAGE_SIZE) &&
-        blob_len >= KIRA_HUGEPAGE_SIZE) {
-        score += 4;
+    if (blob_len >= KIRA_HUGEPAGE_SIZE) {
+        if (!kira_huge_truss_is_aligned(blob, KIRA_HUGEPAGE_SIZE)) {
+            score += 4;
+        }
+        if ((blob_len & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u) {
+            score += 2;
+        }
+    }
+    if (score > 127) {
+        score = 127;
     }
 
     if (out_hdr) {
@@ -1630,8 +1644,10 @@ static inline uint64_t sdb_read_u64_le(const uint8_t *p) {
  * Contract: sdb_native_anomaly_score_i8
  *   requires:   blob may be NULL.
  *   ensures:    pure 0-float INT8 anomaly score in [0, 127]; returns 127
- *               (fail-closed) on invalid range, size < 12, magic != "sdbf",
- *               or unsupported major version.
+ *               (fail-closed) on invalid/wrapping range, size < 12,
+ *               magic != "sdbf", or unsupported major version. Adds bounded
+ *               HugePage alignment penalties for >= 2 MiB blobs without
+ *               imposing a 4 MiB cap.
  *   terminates: O(1) unconditional.
  *   effects:    none (pure, zero float, zero BSS).
  */
@@ -1647,9 +1663,13 @@ static int8_t sdb_native_anomaly_score_i8(const void *blob, size_t blob_len) {
         return 127;
     }
     int32_t score = 0;
-    if (!kira_huge_truss_is_aligned(blob, KIRA_HUGEPAGE_SIZE) &&
-        blob_len >= KIRA_HUGEPAGE_SIZE) {
-        score += 4;
+    if (blob_len >= KIRA_HUGEPAGE_SIZE) {
+        if (!kira_huge_truss_is_aligned(blob, KIRA_HUGEPAGE_SIZE)) {
+            score += 4;
+        }
+        if ((blob_len & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u) {
+            score += 2;
+        }
     }
     return (int8_t)score;
 }
@@ -3259,12 +3279,50 @@ static int32_t shimdb_risk_dot_avx2(const uint8_t feat[32],
 }
 #endif
 
+#if defined(KIRA_SHIMDB_RUNTIME_AVX2)
+/*
+ * Contract: shimdb_cpu_has_avx2_safe
+ *   requires:   running on x86/x86-64 with GCC/Clang CPUID support.
+ *   ensures:    returns true iff CPUID reports OSXSAVE (leaf 1 ECX bit 27) and
+ *               AVX (leaf 1 ECX bit 28), XGETBV(0) confirms OS saves XMM+YMM
+ *               state (bits 1 and 2 set), and CPUID leaf 7 subleaf 0 reports
+ *               AVX2 (EBX bit 5); otherwise returns false (fail-closed to
+ *               scalar path).
+ *   terminates: O(1) unconditional.
+ *   effects:    reads CPUID/XCR0 state only; zero heap, zero float, zero BSS.
+ */
+static bool shimdb_cpu_has_avx2_safe(void) {
+    unsigned int eax = 0u, ebx = 0u, ecx = 0u, edx = 0u;
+    if (__get_cpuid_max(0u, NULL) < 7u) {
+        return false;
+    }
+    if (!__get_cpuid(1u, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    const unsigned int osxsave_avx_mask = (1u << 27) | (1u << 28);
+    if ((ecx & osxsave_avx_mask) != osxsave_avx_mask) {
+        return false;
+    }
+    unsigned int xcr0_lo = 0u;
+    unsigned int xcr0_hi = 0u;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0u));
+    (void)xcr0_hi;
+    if ((xcr0_lo & 0x6u) != 0x6u) {
+        return false;
+    }
+    if (!__get_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    return (ebx & (1u << 5)) != 0u;
+}
+#endif
+
 /*
  * Contract: shimdb_risk_dot_i8
  *   requires:   feat != NULL && weight != NULL, each 32 bytes.
  *   ensures:    dispatches AVX2 exact widening dot product when statically
- *               enabled or CPUID-detected at runtime; otherwise safe scalar
- *               fallback. Exact parity across all uint8_t[32] x int8_t[32].
+ *               enabled or CPUID+XGETBV-verified at runtime; otherwise safe
+ *               scalar fallback. Exact parity across all uint8_t[32] x int8_t[32].
  *   terminates: O(1) bounded 32-lane dot product.
  *   effects:    none (pure, zero float, zero BSS).
  */
@@ -3274,7 +3332,7 @@ static int32_t shimdb_risk_dot_i8(const uint8_t feat[32],
     return shimdb_risk_dot_avx2(feat, weight);
 #else
 #if defined(KIRA_SHIMDB_RUNTIME_AVX2)
-    if (__builtin_cpu_supports("avx2")) {
+    if (shimdb_cpu_has_avx2_safe()) {
         return shimdb_risk_dot_avx2(feat, weight);
     }
 #endif
@@ -4182,7 +4240,7 @@ int kira_shimdb_layer3_selftest(void) {
         return -151;
     }
 #elif defined(KIRA_SHIMDB_RUNTIME_AVX2)
-    if (__builtin_cpu_supports("avx2") &&
+    if (shimdb_cpu_has_avx2_safe() &&
         shimdb_risk_dot_avx2(test_feat, test_weight) != dot_scalar) {
         return -151;
     }

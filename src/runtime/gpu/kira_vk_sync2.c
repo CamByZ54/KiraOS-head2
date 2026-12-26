@@ -4258,7 +4258,11 @@ static kira_vksync_status_t vksync_barrier_arena_grow(vksync_barrier_arena_t *ar
     const size_t hdr_sz = kira_huge_align_up(sizeof(vksync_barrier_slab_t),
                                              KIRA_VKSYNC_BARRIER_REC_ALIGN);
     const size_t eff_bytes = (buf.mapped_len > 0u) ? buf.mapped_len : slab_bytes;
-    if (hdr_sz == 0u || eff_bytes <= hdr_sz ||
+    if ((buf.mapped_len > 0u &&
+         (!kira_huge_truss_is_aligned(buf.ptr, KIRA_HUGEPAGE_SIZE) ||
+          (buf.mapped_len & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u)) ||
+        !kira_huge_truss_is_aligned(buf.ptr, KIRA_VKSYNC_BARRIER_REC_ALIGN) ||
+        hdr_sz == 0u || eff_bytes <= hdr_sz ||
         eff_bytes > SIZE_MAX - arena->total_mapped_bytes ||
         (eff_bytes - hdr_sz) < sizeof(vksync_barrier_rec_t)) {
         kira_huge_free(&buf);
@@ -4282,7 +4286,10 @@ static kira_vksync_status_t vksync_barrier_arena_grow(vksync_barrier_arena_t *ar
     arena->slab_count++;
     arena->total_mapped_bytes += eff_bytes;
     if (slab_bytes <= SIZE_MAX / 2u) {
-        arena->next_slab_bytes = slab_bytes * 2u;
+        const size_t doubled = slab_bytes * 2u;
+        if (doubled > arena->next_slab_bytes) {
+            arena->next_slab_bytes = doubled;
+        }
     }
     return KIRA_VKSYNC_OK;
 }
@@ -5045,15 +5052,28 @@ static kira_vksync_status_t kira_vksync_mwait_ledger_init(
     }
     memset(ledger, 0, sizeof(*ledger));
     const size_t slot_cap = KIRA_VKSYNC_MWAIT_INIT_SLOTS;
+    if (!kira_huge_truss_is_pow2(slot_cap) || slot_cap > (UINT32_MAX / 2u)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
     const size_t hash_cap = slot_cap * 2u;
-    const size_t need_bytes =
-        (slot_cap * sizeof(kira_vksync_mwait_slot_t)) +
-        (hash_cap * sizeof(kira_vksync_mwait_hent_t));
+    if (slot_cap > (SIZE_MAX / sizeof(kira_vksync_mwait_slot_t)) ||
+        hash_cap > (SIZE_MAX / sizeof(kira_vksync_mwait_hent_t))) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t slots_bytes = slot_cap * sizeof(kira_vksync_mwait_slot_t);
+    const size_t htab_bytes = hash_cap * sizeof(kira_vksync_mwait_hent_t);
+    if (slots_bytes > SIZE_MAX - htab_bytes) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    const size_t need_bytes = slots_bytes + htab_bytes;
     if (need_bytes > KIRA_HUGEPAGE_SIZE) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &ledger->slab_buf) ||
-        !kira_huge_truss_buf_valid(&ledger->slab_buf, KIRA_HUGEPAGE_SIZE)) {
+        !kira_huge_truss_buf_valid(&ledger->slab_buf, KIRA_HUGEPAGE_SIZE) ||
+        (ledger->slab_buf.mapped_len > 0u &&
+         (!kira_huge_truss_is_aligned(ledger->slab_buf.ptr, KIRA_HUGEPAGE_SIZE) ||
+          (ledger->slab_buf.mapped_len & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u))) {
         kira_huge_free(&ledger->slab_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
@@ -5091,7 +5111,9 @@ static kira_vksync_status_t vksync_mwait_ledger_grow(kira_vksync_mwait_ledger_t 
     if (ledger == NULL || ledger->slab_buf.ptr == NULL) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
-    if (ledger->slot_capacity > (UINT32_MAX / 4u)) {
+    if (!kira_huge_truss_is_pow2((size_t)ledger->slot_capacity) ||
+        ledger->slot_count > ledger->slot_capacity ||
+        ledger->slot_capacity > (UINT32_MAX / 4u)) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
     const size_t new_slot_cap = (size_t)ledger->slot_capacity * 2u;
@@ -5112,7 +5134,10 @@ static kira_vksync_status_t vksync_mwait_ledger_grow(kira_vksync_mwait_ledger_t 
 
     kira_huge_buf_t next_buf = { 0 };
     if (!kira_huge_alloc_tier(slab_bytes, KIRA_HUGE_TIER_2M, true, &next_buf) ||
-        !kira_huge_truss_buf_valid(&next_buf, slab_bytes)) {
+        !kira_huge_truss_buf_valid(&next_buf, slab_bytes) ||
+        (next_buf.mapped_len > 0u &&
+         (!kira_huge_truss_is_aligned(next_buf.ptr, KIRA_HUGEPAGE_SIZE) ||
+          (next_buf.mapped_len & (KIRA_HUGEPAGE_SIZE - 1u)) != 0u))) {
         kira_huge_free(&next_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }

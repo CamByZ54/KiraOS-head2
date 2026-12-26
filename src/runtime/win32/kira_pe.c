@@ -4051,9 +4051,9 @@ static int kira_pe_open_pinned_ro(const char *path) {
  *   ensures:    opens regular file without following symlinks or magic links
  *               (openat2 with RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS), maps
  *               it read-only via mmap(2) with no artificial file-size cap,
- *               issues 2 MiB MADV_HUGEPAGE advisory via
+ *               issues MADV_SEQUENTIAL and 2 MiB MADV_HUGEPAGE advisory via
  *               kira_huge_advise_region, and delegates to kira_pe_parse before
- *               munmap(2).
+ *               unconditionally calling munmap(2) on all post-mmap paths.
  *   terminates: bounded by file size <= SIZE_MAX.
  *   effects:    reads filesystem via fd, maps & unmaps file, writes *out.
  */
@@ -4092,6 +4092,9 @@ int kira_pe_parse_file(const char *path, kira_pe_info_t *out) {
         return KIRA_PE_ERR_IO;
     }
 
+#if defined(__linux__) && defined(MADV_SEQUENTIAL)
+    (void)madvise(mapped, len, MADV_SEQUENTIAL);
+#endif
     (void)kira_huge_advise_region(mapped, len);
     int rc = kira_pe_parse((const uint8_t *)mapped, len, out);
     (void)munmap(mapped, len);

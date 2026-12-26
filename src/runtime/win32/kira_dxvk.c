@@ -3924,22 +3924,65 @@ int32_t kira_dxvk_dot_i8x32_avx2_acc(const int8_t a[32], const int8_t b[32]) {
 _Static_assert(sizeof(kira_dxvk_cmd_ring_t) < 65536U, "kira_dxvk_cmd_ring_t exceeds 64 KiB stack guard");
 _Static_assert(sizeof(kira_dxvk_sb_offset_hdr_t) < 65536U, "kira_dxvk_sb_offset_hdr_t exceeds 64 KiB stack guard");
 
+#if defined(KIRA_DXVK_RUNTIME_AVX2)
+/*
+ * Contract: kira_dxvk_cpu_has_avx2
+ *   requires:   x86_64 host supporting CPUID instruction.
+ *   ensures:    returns true iff CPUID reports max leaf >= 7, OSXSAVE (leaf 1 ECX[27]),
+ *               AVX (leaf 1 ECX[28]), XGETBV(0) XMM+YMM OS state enabled (XCR0[2:1] == 0x6),
+ *               and AVX2 (leaf 7 subleaf 0 EBX[5]).
+ *   terminates: O(1) (at most 3 CPUID + 1 XGETBV instructions).
+ *   effects:    none (read-only CPU feature query).
+ */
+static bool kira_dxvk_cpu_has_avx2(void) {
+    uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0U), "c"(0U));
+    if (eax < 7U) {
+        return false;
+    }
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(1U), "c"(0U));
+    /* Require OSXSAVE (bit 27) and AVX (bit 28). */
+    const uint32_t osxsave_avx_mask = (1U << 27) | (1U << 28);
+    if ((ecx & osxsave_avx_mask) != osxsave_avx_mask) {
+        return false;
+    }
+    /* Verify OS saves/restores both XMM (bit 1) and YMM (bit 2) via XGETBV(0). */
+    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
+    __asm__ __volatile__("xgetbv"
+                         : "=a"(xcr0_lo), "=d"(xcr0_hi)
+                         : "c"(0U));
+    (void)xcr0_hi;
+    if ((xcr0_lo & 0x6U) != 0x6U) {
+        return false;
+    }
+    __asm__ __volatile__("cpuid"
+                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(7U), "c"(0U));
+    return (ebx & (1U << 5)) != 0U;
+}
+#endif
+
 /*
  * Contract: kira_dxvk_dot_i8x32
  *   requires:   a != NULL and b != NULL (each 32 int8_t elements).
  *   ensures:    returns 0-float deterministic saturated INT8xINT8 dot product
- *               clamped to [0, 127] via runtime AVX2 dispatch (GCC/Clang x86_64)
- *               or portable scalar ISO C11 fallback; returns 0 on NULL inputs.
+ *               clamped to [0, 127] via runtime CPUID/XGETBV AVX2 dispatch
+ *               (GCC/Clang x86_64) or bit-identical scalar ISO C11 fallback;
+ *               fails closed to 127 on NULL inputs.
  *   terminates: O(1) (SIMD or 32 scalar iterations).
  *   effects:    none (pure).
  */
 int8_t kira_dxvk_dot_i8x32(const int8_t a[32], const int8_t b[32]) {
     if (a == NULL || b == NULL) {
-        return (int8_t)0;
+        return (int8_t)127;
     }
     int32_t acc;
 #if defined(KIRA_DXVK_RUNTIME_AVX2)
-    if (__builtin_cpu_supports("avx2")) {
+    if (kira_dxvk_cpu_has_avx2()) {
         acc = kira_dxvk_dot_i8x32_avx2_acc(a, b);
     } else {
         acc = kira_dxvk_dot_i8x32_scalar_acc(a, b);
@@ -4315,12 +4358,16 @@ static int kira_dxvk_l5_selftest(void) {
     if (kira_dxvk_dot_i8x32(w, s) != 64) {
         return -103;
     }
+    /* Fail-closed 127 on malformed/NULL inputs. */
+    if (kira_dxvk_dot_i8x32(NULL, s) != 127 || kira_dxvk_dot_i8x32(w, NULL) != 127) {
+        return -115;
+    }
     /* AVX2 vs scalar parity check across signed int8 extremes and mixed signs. */
 #if defined(KIRA_DXVK_RUNTIME_AVX2) || defined(KIRA_DXVK_STATIC_AVX2)
     {
         bool check_avx2 = true;
 #if defined(KIRA_DXVK_RUNTIME_AVX2)
-        check_avx2 = (__builtin_cpu_supports("avx2") != 0);
+        check_avx2 = kira_dxvk_cpu_has_avx2();
 #endif
         if (check_avx2) {
             int8_t pa[32];
@@ -4506,6 +4553,7 @@ typedef struct {
 } kira_dxvk_cmd_record_t;
 
 typedef struct kira_dxvk_cmd_slab {
+    kira_huge_buf_t            node_buf;
     kira_huge_buf_t            buf;
     uint64_t                   capacity_bytes; /* >= 2 MiB, no 4 MiB cap */
     uint64_t                   used_bytes;     /* always 64 B-aligned */
@@ -4770,14 +4818,19 @@ static kira_dxvk_status_t dxvk_cmd_chain_append_slab(kira_dxvk_cmd_chain_t *chai
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
-    kira_dxvk_cmd_slab_t *slab = (kira_dxvk_cmd_slab_t *)calloc(1U, sizeof(*slab));
-    if (slab == NULL) {
+    kira_huge_buf_t node_buf;
+    memset(&node_buf, 0, sizeof(node_buf));
+    if (!kira_huge_alloc_tier(sizeof(kira_dxvk_cmd_slab_t), KIRA_HUGE_TIER_NONE, true, &node_buf) ||
+        !kira_huge_truss_buf_valid(&node_buf, sizeof(kira_dxvk_cmd_slab_t))) {
+        kira_huge_free(&node_buf);
         return KIRA_DXVK_ERR_IO;
     }
+    kira_dxvk_cmd_slab_t *slab = (kira_dxvk_cmd_slab_t *)node_buf.ptr;
+    slab->node_buf = node_buf;
     if (!kira_huge_alloc_tier((size_t)slab_bytes, KIRA_HUGE_TIER_2M, true, &slab->buf) ||
         !kira_huge_truss_buf_valid(&slab->buf, (size_t)slab_bytes)) {
         kira_huge_free(&slab->buf);
-        free(slab);
+        kira_huge_free(&node_buf);
         return KIRA_DXVK_ERR_IO;
     }
 
@@ -4847,8 +4900,9 @@ void kira_dxvk_cmd_chain_destroy(kira_dxvk_cmd_chain_t *chain) {
     kira_dxvk_cmd_slab_t *cur = chain->head;
     while (cur != NULL) {
         kira_dxvk_cmd_slab_t *next = cur->next;
+        kira_huge_buf_t node_buf = cur->node_buf;
         kira_huge_free(&cur->buf);
-        free(cur);
+        kira_huge_free(&node_buf);
         cur = next;
     }
     memset(chain, 0, sizeof(*chain));
@@ -5405,8 +5459,9 @@ rollback:
         saved_tail->next = NULL;
         while (extra != NULL) {
             kira_dxvk_cmd_slab_t *next = extra->next;
+            kira_huge_buf_t node_buf = extra->node_buf;
             kira_huge_free(&extra->buf);
-            free(extra);
+            kira_huge_free(&node_buf);
             extra = next;
         }
     }
@@ -5712,11 +5767,18 @@ static kira_dxvk_status_t kira_dxvk_surf_table_commit_delta(
         }
     }
 
-    kira_dxvk_surf_undo_t *undo =
-        (kira_dxvk_surf_undo_t *)calloc((size_t)delta_count, sizeof(*undo));
-    if (undo == NULL) {
+    if (sizeof(kira_dxvk_surf_undo_t) > SIZE_MAX / (size_t)delta_count) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    const size_t undo_bytes = (size_t)delta_count * sizeof(kira_dxvk_surf_undo_t);
+    kira_huge_buf_t undo_buf;
+    memset(&undo_buf, 0, sizeof(undo_buf));
+    if (!kira_huge_alloc_tier(undo_bytes, KIRA_HUGE_TIER_NONE, true, &undo_buf) ||
+        !kira_huge_truss_buf_valid(&undo_buf, undo_bytes)) {
+        kira_huge_free(&undo_buf);
         return KIRA_DXVK_ERR_IO;
     }
+    kira_dxvk_surf_undo_t *undo = (kira_dxvk_surf_undo_t *)undo_buf.ptr;
 
     uint32_t mutated = 0U;
     kira_dxvk_status_t st = KIRA_DXVK_OK;
@@ -5769,7 +5831,7 @@ static kira_dxvk_status_t kira_dxvk_surf_table_commit_delta(
     }
 
     tbl->committed_deltas += (uint64_t)delta_count;
-    free(undo);
+    kira_huge_free(&undo_buf);
     return KIRA_DXVK_OK;
 
 rollback:
@@ -5780,7 +5842,7 @@ rollback:
             tbl->count -= 1ULL;
         }
     }
-    free(undo);
+    kira_huge_free(&undo_buf);
     return st;
 }
 
@@ -5910,12 +5972,14 @@ cleanup:
  *               fail-closed tamper detection, and surface state tracker batch coalescing
  *               with pre_state_mask mismatch rejection (0 = pass).
  *   terminates: bounded by fixed test iterations.
- *   effects:    allocates and frees chained HugePage test slabs and a temporary heap payload.
+ *   effects:    allocates and frees chained HugePage test slabs and a HugePage-backed payload.
  */
 static int kira_dxvk_cmd_chain_selftest(void) {
     int rc = 0;
     kira_dxvk_cmd_chain_t chain;
     memset(&chain, 0, sizeof(chain));
+    kira_huge_buf_t big_payload_buf;
+    memset(&big_payload_buf, 0, sizeof(big_payload_buf));
     uint8_t *big_payload = NULL;
 
     if (kira_dxvk_cmd_chain_init(&chain, KIRA_HUGEPAGE_SIZE) != KIRA_DXVK_OK) {
@@ -5957,13 +6021,14 @@ static int kira_dxvk_cmd_chain_selftest(void) {
         goto cleanup;
     }
 
-    /* Heap payload > 1 MiB forces chaining across two 2 MiB HugePage slabs (no 4 MiB cap). */
+    /* Payload > 1 MiB forces chaining across two 2 MiB HugePage slabs (no 4 MiB cap). */
     const uint32_t chunk_len = 1100U * 1024U;
-    big_payload = (uint8_t *)calloc(1U, chunk_len);
-    if (big_payload == NULL) {
+    if (!kira_huge_alloc_tier((size_t)chunk_len, KIRA_HUGE_TIER_2M, true, &big_payload_buf) ||
+        !kira_huge_truss_buf_valid(&big_payload_buf, (size_t)chunk_len)) {
         rc = -204;
         goto cleanup;
     }
+    big_payload = (uint8_t *)big_payload_buf.ptr;
     big_payload[0] = 0x5AU;
     big_payload[chunk_len - 1U] = 0xA5U;
 
@@ -6100,7 +6165,7 @@ static int kira_dxvk_cmd_chain_selftest(void) {
     rc = kira_dxvk_surf_table_selftest();
 
 cleanup:
-    free(big_payload);
+    kira_huge_free(&big_payload_buf);
     kira_dxvk_cmd_chain_destroy(&chain);
     return rc;
 }
