@@ -623,13 +623,14 @@ kira_acl_err_t kira_acl_unix_gate_add_rule(kira_acl_unix_gate_t *gate,
 
 /*
  * Truss contract:
- *   requires:   tok != NULL, norm != NULL for norm_len bytes.
+ *   requires:   app_domain != NULL for app_domain_cap bytes, norm != NULL for norm_len bytes.
  *   ensures:    rejects /cfprefsd and cross-app /run/kira/prefs/<domain>.sock accesses;
- *               returns ALLOW iff preference socket path matches tok->app_domain or is non-pref.
+ *               returns ALLOW iff preference socket path matches app_domain or is non-pref.
  *   terminates: always (O(norm_len)).
  *   effects:    none (pure).
  */
-static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_t *tok,
+static kira_acl_decision_t kira_acl_check_pref_socket_path(const char *app_domain,
+                                                           size_t app_domain_cap,
                                                            const char *norm,
                                                            size_t norm_len) {
     if (kira_acl_contains_ci_n(norm, norm_len, "/cfprefsd", 9U)) {
@@ -650,12 +651,12 @@ static kira_acl_decision_t kira_acl_check_pref_socket_path(const kira_acl_token_
                 return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
             }
             size_t dom_len = rlen - 5U;
-            size_t tok_dom_len = strnlen(tok->app_domain, sizeof(tok->app_domain));
+            size_t tok_dom_len = strnlen(app_domain, app_domain_cap);
             if (!kira_acl_domain_valid(rest, dom_len) ||
                 tok_dom_len == 0U ||
-                tok_dom_len >= sizeof(tok->app_domain) ||
+                tok_dom_len >= app_domain_cap ||
                 tok_dom_len != dom_len ||
-                memcmp(tok->app_domain, rest, dom_len) != 0) {
+                memcmp(app_domain, rest, dom_len) != 0) {
                 return KIRA_ACL_DECISION_DENY_PREF_DOMAIN;
             }
             return KIRA_ACL_DECISION_ALLOW;
@@ -701,7 +702,8 @@ kira_acl_decision_t kira_acl_check_unix_socket(const kira_acl_unix_gate_t *gate,
     }
 
     if ((gate->gate_flags & KIRA_ACL_GATE_STRICT_PREF) != 0U) {
-        kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(tok, norm, norm_len);
+        kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(
+            tok->app_domain, sizeof(tok->app_domain), norm, norm_len);
         if (pref_dec != KIRA_ACL_DECISION_ALLOW) {
             return pref_dec;
         }
@@ -1340,10 +1342,8 @@ kira_acl_decision_t kira_l3_srm_evaluate(kira_l3_srm_arena_t *arena,
                                           path_hash, eval_flags, out_verdict);
         }
         if ((arena->gate.gate_flags & KIRA_ACL_GATE_STRICT_PREF) != 0U) {
-            kira_acl_token_t dom_tok;
-            memset(&dom_tok, 0, sizeof(dom_tok));
-            memcpy(dom_tok.app_domain, tok->app_domain, sizeof(dom_tok.app_domain));
-            kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(&dom_tok, norm, norm_len);
+            kira_acl_decision_t pref_dec = kira_acl_check_pref_socket_path(
+                tok->app_domain, sizeof(tok->app_domain), norm, norm_len);
             if (pref_dec != KIRA_ACL_DECISION_ALLOW) {
                 return kira_l3_srm_emit_proof(arena, tok, pref_dec,
                                               desired_caps, 0U, required_privs, 0ULL,

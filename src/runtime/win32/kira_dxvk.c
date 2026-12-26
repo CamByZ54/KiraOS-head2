@@ -6539,11 +6539,18 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_init(kira_dxvk_ipc_ring_t *ring,
         (ring_bytes & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
-    if (ring_bytes > UINT64_MAX - (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE ||
-        oob_bytes > UINT64_MAX - ((uint64_t)KIRA_DXVK_IPC_HEADER_SIZE + ring_bytes)) {
+    long psize = sysconf(_SC_PAGESIZE);
+    uint32_t page_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+    uint64_t hdr_stride = (uint64_t)page_bytes;
+    if (hdr_stride < (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE) {
+        hdr_stride = (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE;
+    }
+
+    if (ring_bytes > UINT64_MAX - hdr_stride ||
+        oob_bytes > UINT64_MAX - (hdr_stride + ring_bytes)) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
-    uint64_t total_u64 = (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE + ring_bytes + oob_bytes;
+    uint64_t total_u64 = hdr_stride + ring_bytes + oob_bytes;
     if (total_u64 > (uint64_t)SIZE_MAX) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
@@ -6561,17 +6568,15 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_init(kira_dxvk_ipc_ring_t *ring,
 
     uint8_t *base = (uint8_t *)ring->section_buf.ptr;
     ring->hdr = (kira_dxvk_ipc_header_t *)base;
-    ring->packets = (kira_dxvk_ipc_packet_t *)(base + KIRA_DXVK_IPC_HEADER_SIZE);
+    ring->packets = (kira_dxvk_ipc_packet_t *)(base + (size_t)hdr_stride);
     ring->oob_base = (oob_bytes > 0ULL)
-                         ? (base + KIRA_DXVK_IPC_HEADER_SIZE + (size_t)ring_bytes)
+                         ? (base + (size_t)hdr_stride + (size_t)ring_bytes)
                          : NULL;
     ring->ring_bytes = ring_bytes;
     ring->oob_bytes = oob_bytes;
     ring->capacity_packets = ring_bytes / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE;
     ring->next_fence = 1ULL;
-
-    long psize = sysconf(_SC_PAGESIZE);
-    ring->page_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+    ring->page_bytes = page_bytes;
 
     ring->hdr->magic = KIRA_DXVK_IPC_HEADER_MAGIC;
     ring->hdr->version = KIRA_DXVK_IPC_VERSION;
@@ -6781,14 +6786,23 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_retire_and_reclaim(kira_dxvk_ipc_ri
     }
 
     uint64_t reclaim_span = aligned_retired - last_off;
-    if (reclaim_span >= (uint64_t)KIRA_MTHP_64K_SIZE) {
-        uint8_t *reclaim_ptr = (uint8_t *)ring->packets + (size_t)last_off;
-        if (kira_huge_truss_is_aligned(reclaim_ptr, (size_t)page)) {
-            (void)kira_huge_dontneed(reclaim_ptr, (size_t)reclaim_span);
-        }
+    if (reclaim_span < (uint64_t)KIRA_MTHP_64K_SIZE) {
+        return KIRA_DXVK_OK;
+    }
+
+    uint8_t *reclaim_ptr = (uint8_t *)ring->packets + (size_t)last_off;
+    if (!kira_huge_truss_is_aligned(reclaim_ptr, (size_t)page)) {
+        return KIRA_DXVK_OK;
+    }
+    if (!kira_huge_dontneed(reclaim_ptr, (size_t)reclaim_span)) {
+        return KIRA_DXVK_OK;
     }
     ring->hdr->last_reclaimed_off = aligned_retired;
-    ring->hdr->reclaimed_bytes += reclaim_span;
+    if (ring->hdr->reclaimed_bytes <= UINT64_MAX - reclaim_span) {
+        ring->hdr->reclaimed_bytes += reclaim_span;
+    } else {
+        ring->hdr->reclaimed_bytes = UINT64_MAX;
+    }
     if (out_reclaimed_bytes != NULL) {
         *out_reclaimed_bytes = reclaim_span;
     }

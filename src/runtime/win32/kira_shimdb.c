@@ -4360,15 +4360,17 @@ int kira_shimdb_layer3_selftest(void) {
         return -115;
     }
 
-    /* 2 MiB HugePage arena-backed SDB blob + collision-safe scan check. */
-    kira_huge_buf_t sdb_arena;
-    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true,
-                              &sdb_arena) ||
-        !kira_huge_truss_buf_valid(&sdb_arena, KIRA_HUGEPAGE_SIZE)) {
-        kira_huge_free(&sdb_arena);
+    /* Single 5 MiB 2 MiB-HugePage arena reused for both the 2 MiB blob test
+     * and the 5 MiB native Win32 SDB ("sdbf") tag-tree test. */
+    const size_t sdb5_len = (size_t)5u * 1024u * 1024u;
+    kira_huge_buf_t sdb5_arena;
+    if (!kira_huge_alloc_tier(sdb5_len, KIRA_HUGE_TIER_2M, true,
+                              &sdb5_arena) ||
+        !kira_huge_truss_buf_valid(&sdb5_arena, sdb5_len)) {
+        kira_huge_free(&sdb5_arena);
         return -116;
     }
-    uint8_t *arena_bytes = (uint8_t *)sdb_arena.ptr;
+    uint8_t *arena_bytes = (uint8_t *)sdb5_arena.ptr;
     kira_shimdb_blob_hdr_t ahdr;
     memset(&ahdr, 0, sizeof(ahdr));
     ahdr.magic = KIRA_SHIMDB_BLOB_MAGIC;
@@ -4378,6 +4380,7 @@ int kira_shimdb_layer3_selftest(void) {
     ahdr.strings_offset =
         (uint64_t)(sizeof(ahdr) + 2u * sizeof(kira_shimdb_blob_rec_t));
     ahdr.strings_size = 64u;
+    const size_t sdb2_touched = (size_t)(ahdr.strings_offset + 24u);
     ahdr.hdr_crc32c = crc32c_bytes(&ahdr, sizeof(ahdr));
     memcpy(arena_bytes, &ahdr, sizeof(ahdr));
 
@@ -4400,14 +4403,14 @@ int kira_shimdb_layer3_selftest(void) {
 
     if (shimdb_blob_anomaly_score_i8(arena_bytes, KIRA_HUGEPAGE_SIZE, NULL) >= 64 ||
         shimdb_blob_anomaly_score_i8(NULL, 0u, NULL) != 127) {
-        kira_huge_free(&sdb_arena);
+        kira_huge_free(&sdb5_arena);
         return -117;
     }
     if (kira_shimdb_lookup_blob(arena_bytes, KIRA_HUGEPAGE_SIZE,
                                 "C:\\Games\\CUSTOM_APP.EXE", &good_pe,
                                 8192u, 1u, &plan) != 0 ||
         !plan.matched || !(plan.quirk_flags & KIRA_SHIM_WIN10_VERSION_LIE)) {
-        kira_huge_free(&sdb_arena);
+        kira_huge_free(&sdb5_arena);
         return -118;
     }
 
@@ -4419,7 +4422,7 @@ int kira_shimdb_layer3_selftest(void) {
     if (kira_shimdb_lookup_blob(arena_bytes, KIRA_HUGEPAGE_SIZE,
                                 "custom_app.exe", &good_pe, 8192u, 1u,
                                 &bad_plan) == 0) {
-        kira_huge_free(&sdb_arena);
+        kira_huge_free(&sdb5_arena);
         return -119;
     }
 
@@ -4431,21 +4434,14 @@ int kira_shimdb_layer3_selftest(void) {
     if (kira_shimdb_lookup_blob(arena_bytes, KIRA_HUGEPAGE_SIZE,
                                 "custom_app.exe", &good_pe, 8192u, 1u,
                                 &bad_plan) == 0) {
-        kira_huge_free(&sdb_arena);
+        kira_huge_free(&sdb5_arena);
         return -120;
     }
-    kira_huge_free(&sdb_arena);
 
-    /* 5 MiB 2 MiB-HugePage arena with native Win32 SDB ("sdbf") tag-tree. */
-    const size_t sdb5_len = (size_t)5u * 1024u * 1024u;
-    kira_huge_buf_t sdb5_arena;
-    if (!kira_huge_alloc_tier(sdb5_len, KIRA_HUGE_TIER_2M,
-                              true, &sdb5_arena) ||
-        !kira_huge_truss_buf_valid(&sdb5_arena, sdb5_len)) {
-        kira_huge_free(&sdb5_arena);
-        return -124;
-    }
-    uint8_t *s5 = (uint8_t *)sdb5_arena.ptr;
+    /* Reuse the same 2 MiB-HugePage arena for the 5 MiB native Win32 SDB
+     * ("sdbf") tag-tree test; clear only the bytes written above. */
+    memset(arena_bytes, 0, sdb2_touched);
+    uint8_t *s5 = arena_bytes;
     /* 12 B SDB header: v2.1 "sdbf" */
     s5[0] = 2u; s5[4] = 1u;
     s5[8] = 's'; s5[9] = 'd'; s5[10] = 'b'; s5[11] = 'f';

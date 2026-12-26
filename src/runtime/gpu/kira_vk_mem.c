@@ -3856,10 +3856,20 @@ static kira_vkmem_status_t kira_vkmem_section_release_view(
     if (sec->refcount == 0u) {
         if ((sec->prot_mask & KIRA_VKMEM_PROT_SECRET) != 0u &&
             sec->backing.ptr != NULL) {
-            volatile uint8_t *p = (volatile uint8_t *)sec->backing.ptr;
+            uint8_t *raw = (uint8_t *)sec->backing.ptr;
             size_t scrub_len = (size_t)sec->size;
-            for (size_t i = 0u; i < scrub_len; ++i) {
-                p[i] = 0u;
+            size_t i = 0u;
+            if ((((uintptr_t)raw) & (sizeof(uint64_t) - 1u)) == 0u) {
+                volatile uint64_t *p64 = (volatile uint64_t *)raw;
+                size_t n64 = scrub_len / sizeof(uint64_t);
+                for (size_t j = 0u; j < n64; ++j) {
+                    p64[j] = 0u;
+                }
+                i = n64 * sizeof(uint64_t);
+            }
+            volatile uint8_t *p8 = (volatile uint8_t *)raw;
+            for (; i < scrub_len; ++i) {
+                p8[i] = 0u;
             }
         }
         kira_huge_free(&sec->backing);

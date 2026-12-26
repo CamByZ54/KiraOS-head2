@@ -1892,17 +1892,19 @@ typedef struct kira_l3_ioport {
     uint32_t         cqe_mask;
     uint32_t         _pad;
     _Atomic bool     removing;
-    _Atomic uint64_t head;
-    _Atomic uint64_t tail;
-    _Atomic uint64_t posted_total;
+    kira_huge_buf_t  cqe_buf;
+    _Alignas(64) _Atomic uint64_t head;
     _Atomic uint64_t drained_total;
+    _Alignas(64) _Atomic uint64_t tail;
+    _Atomic uint64_t posted_total;
     _Atomic uint64_t dropped_total;
     _Atomic uint64_t last_sem_point;
-    kira_huge_buf_t  cqe_buf;
 } kira_l3_ioport_t;
 
 _Static_assert(sizeof(kira_l3_ioport_t) < 256u,
                "kira_l3_ioport_t descriptor must stay < 256 B");
+_Static_assert(offsetof(kira_l3_ioport_t, tail) - offsetof(kira_l3_ioport_t, head) >= 64u,
+               "kira_l3_ioport_t head and tail must occupy distinct 64 B cache lines");
 _Static_assert(sizeof(kira_l3_ioport_t) < 65536u,
                "kira_l3_ioport_t must stay below 64 KiB stack frame limit");
 
@@ -2381,22 +2383,24 @@ typedef struct kira_l3_ioport_v2 {
     uint32_t         max_workers;
     _Atomic bool     removing;
     _Atomic uint32_t active_workers;
-    _Atomic uint64_t head;
-    _Atomic uint64_t tail;
-    _Atomic uint64_t posted_total;
-    _Atomic uint64_t drained_total;
-    _Atomic uint64_t dropped_total;
-    _Atomic uint64_t last_sem_point;
-    _Atomic uint64_t cas_retries_total;
     uint64_t         pipe_quota_bytes;
     _Atomic uint64_t quota_used_bytes;
     _Atomic uint64_t quota_rejects_total;
     _Atomic uint64_t zc_bypass_total;
     kira_huge_buf_t  cqe_buf;
+    _Alignas(64) _Atomic uint64_t head;
+    _Atomic uint64_t drained_total;
+    _Alignas(64) _Atomic uint64_t tail;
+    _Atomic uint64_t posted_total;
+    _Atomic uint64_t dropped_total;
+    _Atomic uint64_t last_sem_point;
+    _Atomic uint64_t cas_retries_total;
 } kira_l3_ioport_v2_t;
 
 _Static_assert(sizeof(kira_l3_ioport_v2_t) < 512u,
                "kira_l3_ioport_v2_t descriptor must stay < 512 B");
+_Static_assert(offsetof(kira_l3_ioport_v2_t, tail) - offsetof(kira_l3_ioport_v2_t, head) >= 64u,
+               "kira_l3_ioport_v2_t head and tail must occupy distinct 64 B cache lines");
 _Static_assert(sizeof(kira_l3_ioport_v2_t) < 65536u,
                "kira_l3_ioport_v2_t must stay below 64 KiB stack frame limit");
 
@@ -2444,13 +2448,19 @@ static int kira_l3_ioport_v2_init(kira_l3_ioport_v2_t *port,
     }
 
     kira_l3_cqe_v2_t *cqes = (kira_l3_cqe_v2_t *)port->cqe_buf.ptr;
-    for (uint32_t i = 0u; i < cqe_cap; i++) {
-        atomic_init(&cqes[i].seq, (uint64_t)i);
-        cqes[i].token = 0ULL;
-        cqes[i].user_ctx = 0ULL;
-        cqes[i].sem_point = 0ULL;
-        cqes[i].result = 0;
-        cqes[i].flags = 0u;
+    if (port->cqe_buf.mapped_len > 0u) {
+        for (uint32_t i = 0u; i < cqe_cap; i++) {
+            atomic_init(&cqes[i].seq, (uint64_t)i);
+        }
+    } else {
+        for (uint32_t i = 0u; i < cqe_cap; i++) {
+            atomic_init(&cqes[i].seq, (uint64_t)i);
+            cqes[i].token = 0ULL;
+            cqes[i].user_ctx = 0ULL;
+            cqes[i].sem_point = 0ULL;
+            cqes[i].result = 0;
+            cqes[i].flags = 0u;
+        }
     }
 
     port->magic = KIRA_L3_IOPORT_V2_MAGIC;

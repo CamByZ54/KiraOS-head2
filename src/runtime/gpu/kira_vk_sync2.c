@@ -5077,7 +5077,6 @@ static kira_vksync_status_t kira_vksync_mwait_ledger_init(
         kira_huge_free(&ledger->slab_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    memset(ledger->slab_buf.ptr, 0, need_bytes);
     ledger->slot_capacity = (uint32_t)slot_cap;
     ledger->hash_mask = (uint32_t)(hash_cap - 1u);
     ledger->guard_i8 = 0;
@@ -5141,8 +5140,6 @@ static kira_vksync_status_t vksync_mwait_ledger_grow(kira_vksync_mwait_ledger_t 
         kira_huge_free(&next_buf);
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    memset(next_buf.ptr, 0, slots_bytes + htab_bytes);
-
     kira_vksync_mwait_slot_t *old_slots = vksync_mwait_slots_ptr(ledger);
     kira_vksync_mwait_slot_t *new_slots = (kira_vksync_mwait_slot_t *)next_buf.ptr;
     const uint32_t new_mask = (uint32_t)(new_hash_cap - 1u);
