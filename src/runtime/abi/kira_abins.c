@@ -1286,6 +1286,7 @@ int kira_abins_layer3_selftest(void) {
  *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
  */
 static int kira_abins_l3_proof_selftest(void);
+static int kira_abins_thunk_selftest(void);
 
 int kira_abins_selftest(void) {
     /* 1. SipHash-2-4 official reference test vectors (len=0 and len=15) */
@@ -1507,6 +1508,10 @@ int kira_abins_selftest(void) {
         return 27;
     }
 
+    if (kira_abins_thunk_selftest() != 0) {
+        return 36;
+    }
+
     return kira_abins_layer3_selftest();
 }
 
@@ -1651,3 +1656,360 @@ static int kira_abins_l3_proof_selftest(void) {
     }
     return 0;
 }
+
+/* =========================================================================
+ * Study 157 Q10: Cross-ABI Thunk Gate, 16 KiB Alignment & Storm Guard
+ * ========================================================================= */
+
+#define KIRA_ABINS_THUNK_FLAG_CET_IBT   (1u << 0) /* x86-64 CET Indirect Branch Tracking */
+#define KIRA_ABINS_THUNK_FLAG_CET_SHSTK (1u << 1) /* x86-64 CET Shadow Stack */
+#define KIRA_ABINS_THUNK_FLAG_PAC_AUTH  (1u << 2) /* ARM64e PAC pointer authentication */
+#define KIRA_ABINS_THUNK_FLAG_PAGE_16K  (1u << 3) /* Android 15-17 16 KiB ABI alignment */
+#define KIRA_ABINS_THUNK_FLAG_ALL \
+    (KIRA_ABINS_THUNK_FLAG_CET_IBT | KIRA_ABINS_THUNK_FLAG_CET_SHSTK | \
+     KIRA_ABINS_THUNK_FLAG_PAC_AUTH | KIRA_ABINS_THUNK_FLAG_PAGE_16K)
+
+#define KIRA_ABINS_THUNK_ALIGN_4K       4096u
+#define KIRA_ABINS_THUNK_ALIGN_16K      16384u
+
+#define KIRA_ABINS_THUNK_PROOF_MAGIC    0x4B545031u /* "KTP1" */
+#define KIRA_ABINS_THUNK_PROOF_VERSION  1u
+
+#define KIRA_ABINS_STORM_THROTTLE_Q7    64
+#define KIRA_ABINS_STORM_LOCKOUT_Q7     127
+
+typedef struct kira_abins_thunk_entry {
+    uint64_t target_addr;
+    uint64_t sip_tag;
+    uint32_t page_align;
+    uint32_t sec_flags;
+    uint16_t caller_ns;
+    uint16_t target_ns;
+    uint32_t thunk_id;
+} kira_abins_thunk_entry_t;
+
+typedef struct kira_abins_storm_guard {
+    uint32_t total_calls;
+    uint32_t trap_count;
+    uint32_t deny_count;
+    int8_t   ewma_q7;
+    uint8_t  locked;
+    uint8_t  throttled;
+    uint8_t  reserved;
+} kira_abins_storm_guard_t;
+
+typedef struct kira_abins_thunk_proof {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t caller_ns;
+    uint16_t target_ns;
+    int8_t   ewma_q7;
+    uint8_t  locked;
+    uint32_t sec_flags;
+    uint32_t page_align;
+    int32_t  status;
+    uint64_t thunk_id;
+    uint64_t prev_siphash;
+    uint64_t chain_siphash;
+} kira_abins_thunk_proof_t;
+
+_Static_assert(sizeof(kira_abins_thunk_entry_t) == 32u,
+               "kira_abins_thunk_entry_t must be exactly 32 bytes");
+_Static_assert(sizeof(kira_abins_storm_guard_t) == 16u,
+               "kira_abins_storm_guard_t must be exactly 16 bytes");
+_Static_assert(sizeof(kira_abins_thunk_proof_t) == 48u,
+               "kira_abins_thunk_proof_t must be exactly 48 bytes");
+
+/*
+ * Contract: abins_storm_guard_step
+ *   requires:   guard != NULL and naturally aligned.
+ *   ensures:    updates 0-float INT8 Q7 EWMA trap-storm estimator in [0, 127].
+ *               Sets throttled = 1 when ewma_q7 >= 64; latches locked = 1 when
+ *               ewma_q7 reaches 127 (sticky lockout until explicit reset).
+ *   terminates: always, in O(1) integer operations.
+ *   effects:    mutates *guard only.
+ */
+static void abins_storm_guard_step(kira_abins_storm_guard_t *guard, bool is_trap) {
+    if (guard->total_calls < UINT32_MAX) {
+        guard->total_calls++;
+    }
+    if (is_trap && guard->trap_count < UINT32_MAX) {
+        guard->trap_count++;
+    }
+    if (guard->locked != 0u || guard->ewma_q7 >= KIRA_ABINS_STORM_LOCKOUT_Q7) {
+        guard->ewma_q7 = (int8_t)KIRA_ABINS_STORM_LOCKOUT_Q7;
+        guard->locked = 1u;
+        guard->throttled = 1u;
+        return;
+    }
+    int32_t cur = (int32_t)guard->ewma_q7;
+    if (cur < 0) {
+        guard->ewma_q7 = (int8_t)KIRA_ABINS_STORM_LOCKOUT_Q7;
+        guard->locked = 1u;
+        guard->throttled = 1u;
+        return;
+    }
+    int32_t next = is_trap
+        ? ((cur * 3 + KIRA_ABINS_STORM_LOCKOUT_Q7 + 3) >> 2)
+        : ((cur * 3) >> 2);
+    if (next >= KIRA_ABINS_STORM_LOCKOUT_Q7) {
+        guard->ewma_q7 = (int8_t)KIRA_ABINS_STORM_LOCKOUT_Q7;
+        guard->locked = 1u;
+        guard->throttled = 1u;
+    } else {
+        guard->ewma_q7 = (int8_t)next;
+        guard->throttled = (uint8_t)((next >= KIRA_ABINS_STORM_THROTTLE_Q7) ? 1u : 0u);
+    }
+}
+
+/*
+ * Contract: abins_thunk_proof_finalize
+ *   requires:   ctx valid, entry != NULL, guard != NULL, out_proof != NULL and aligned.
+ *   ensures:    populates out_proof fields and chains chain_siphash over bytes
+ *               [0 .. offsetof(chain_siphash)) using ctx->sip_key via SipHash-2-4.
+ *   terminates: always, in O(1).
+ *   effects:    mutates *out_proof only.
+ */
+static void abins_thunk_proof_finalize(const kira_abins_ctx_t *ctx,
+                                       const kira_abins_thunk_entry_t *entry,
+                                       const kira_abins_storm_guard_t *guard,
+                                       uint32_t observed_sec_flags,
+                                       int32_t status,
+                                       uint64_t prev_siphash,
+                                       kira_abins_thunk_proof_t *out_proof) {
+    memset(out_proof, 0, sizeof(*out_proof));
+    out_proof->magic = KIRA_ABINS_THUNK_PROOF_MAGIC;
+    out_proof->version = KIRA_ABINS_THUNK_PROOF_VERSION;
+    out_proof->caller_ns = entry->caller_ns;
+    out_proof->target_ns = entry->target_ns;
+    out_proof->ewma_q7 = guard->ewma_q7;
+    out_proof->locked = guard->locked;
+    out_proof->sec_flags = observed_sec_flags;
+    out_proof->page_align = entry->page_align;
+    out_proof->status = status;
+    out_proof->thunk_id = (uint64_t)entry->thunk_id;
+    out_proof->prev_siphash = prev_siphash;
+    out_proof->chain_siphash = kira_abins_siphash24(
+        (const uint8_t *)out_proof,
+        offsetof(kira_abins_thunk_proof_t, chain_siphash),
+        ctx->sip_key);
+}
+
+/*
+ * Contract: kira_abins_thunk_gate
+ *   requires:   ctx valid; entry, guard, out_proof non-NULL and naturally aligned.
+ *   ensures:    fail-closed cross-ABI thunk gate enforcing:
+ *               (1) 0-float INT8 Q7 EWMA trap-storm lockout (>= 64 throttle, 127 lockout),
+ *               (2) CET/PAC validation flags (all required flags present, no unknown bits),
+ *               (3) 4096u/16384u page alignment (16384u enforced for Android 15-17 ABI
+ *                   or KIRA_ABINS_THUNK_FLAG_PAGE_16K),
+ *               (4) strict 1-hop allow_mask namespace reachability (non-transitive),
+ *               (5) keyed SipHash-2-4 proof chaining into *out_proof.
+ *   terminates: always, in O(1).
+ *   effects:    mutates *guard and *out_proof only; zero heap allocation, zero floats.
+ */
+static int kira_abins_thunk_gate(const kira_abins_ctx_t *ctx,
+                                 const kira_abins_thunk_entry_t *entry,
+                                 uint32_t observed_sec_flags,
+                                 bool is_trap,
+                                 kira_abins_storm_guard_t *guard,
+                                 uint64_t prev_siphash,
+                                 kira_abins_thunk_proof_t *out_proof) {
+    if (!abins_ptr_is_aligned(out_proof, _Alignof(kira_abins_thunk_proof_t))) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(entry, _Alignof(kira_abins_thunk_entry_t)) ||
+        !abins_ptr_is_aligned(guard, _Alignof(kira_abins_storm_guard_t))) {
+        return KIRA_ABINS_ERR_INVAL;
+    }
+
+    int32_t status = KIRA_ABINS_OK;
+    bool was_locked = (guard->locked != 0u ||
+                       guard->ewma_q7 >= KIRA_ABINS_STORM_LOCKOUT_Q7);
+    abins_storm_guard_step(guard, is_trap);
+    if (was_locked || guard->locked != 0u || is_trap) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (((entry->sec_flags | observed_sec_flags) & ~KIRA_ABINS_THUNK_FLAG_ALL) != 0u) {
+        status = KIRA_ABINS_ERR_INVAL;
+    } else if ((observed_sec_flags & entry->sec_flags) != entry->sec_flags) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (entry->page_align != KIRA_ABINS_THUNK_ALIGN_4K &&
+               entry->page_align != KIRA_ABINS_THUNK_ALIGN_16K) {
+        status = KIRA_ABINS_ERR_INVAL;
+    } else if (((entry->sec_flags & KIRA_ABINS_THUNK_FLAG_PAGE_16K) != 0u ||
+                entry->target_ns == KIRA_ABINS_NS_ANDROID_BIONIC) &&
+               entry->page_align != KIRA_ABINS_THUNK_ALIGN_16K) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (entry->target_addr == 0ULL ||
+               (entry->target_addr & ((uint64_t)entry->page_align - 1ULL)) != 0ULL) {
+        status = KIRA_ABINS_ERR_MODE;
+    } else if (entry->caller_ns >= KIRA_ABINS_MAX_NS ||
+               entry->target_ns >= KIRA_ABINS_MAX_NS ||
+               (ctx->ns_present_mask & (1u << entry->caller_ns)) == 0u ||
+               (ctx->ns_present_mask & (1u << entry->target_ns)) == 0u) {
+        status = KIRA_ABINS_ERR_NS_UNKNOWN;
+    } else {
+        const kira_abins_ns_t *caller = &ctx->namespaces[entry->caller_ns];
+        const kira_abins_ns_t *target = &ctx->namespaces[entry->target_ns];
+        if (caller->ns_id != entry->caller_ns || target->ns_id != entry->target_ns) {
+            status = KIRA_ABINS_ERR_INVAL;
+        } else if (entry->caller_ns != entry->target_ns &&
+                   (caller->allow_mask & (1u << entry->target_ns)) == 0u) {
+            status = KIRA_ABINS_ERR_NS_DENIED;
+        }
+    }
+
+    if (status != KIRA_ABINS_OK && guard->deny_count < UINT32_MAX) {
+        guard->deny_count++;
+    }
+    abins_thunk_proof_finalize(ctx, entry, guard, observed_sec_flags,
+                               status, prev_siphash, out_proof);
+    return status;
+}
+
+/*
+ * Contract: abins_thunk_proof_verify
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns true iff ctx valid, proof non-NULL and aligned, magic/version match,
+ *               prev_siphash matches expected_prev, and recomputed SipHash-2-4 matches chain_siphash.
+ *   terminates: always, in O(1).
+ *   effects:    pure; read-only verification.
+ */
+static bool abins_thunk_proof_verify(const kira_abins_ctx_t *ctx,
+                                     const kira_abins_thunk_proof_t *proof,
+                                     uint64_t expected_prev) {
+    if (!abins_ctx_is_valid(ctx) ||
+        !abins_ptr_is_aligned(proof, _Alignof(kira_abins_thunk_proof_t)) ||
+        proof->magic != KIRA_ABINS_THUNK_PROOF_MAGIC ||
+        proof->version != KIRA_ABINS_THUNK_PROOF_VERSION ||
+        proof->prev_siphash != expected_prev) {
+        return false;
+    }
+    uint64_t expected = kira_abins_siphash24(
+        (const uint8_t *)proof,
+        offsetof(kira_abins_thunk_proof_t, chain_siphash),
+        ctx->sip_key);
+    return (expected ^ proof->chain_siphash) == 0ULL;
+}
+
+/*
+ * Contract: kira_abins_thunk_selftest
+ *   requires:   none.
+ *   ensures:    returns 0 iff all thunk gate checks pass (1-hop allow_mask, 4K/16K page
+ *               alignment, CET/PAC flags, INT8 Q7 EWMA throttle/lockout, SipHash-2-4 chaining).
+ *   terminates: always, in constant bounded steps.
+ *   effects:    stack-local structs (< 64 KiB) only; no heap or static state.
+ */
+static int kira_abins_thunk_selftest(void) {
+    const uint8_t key[16] = {
+        0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u, 0x28u,
+        0x29u, 0x2au, 0x2bu, 0x2cu, 0x2du, 0x2eu, 0x2fu, 0x30u
+    };
+    kira_abins_ctx_t ctx;
+    kira_abins_storm_guard_t guard;
+    kira_abins_thunk_entry_t entry;
+    kira_abins_thunk_proof_t p1;
+    kira_abins_thunk_proof_t p2;
+
+    if (kira_abins_ctx_init(&ctx, key) != KIRA_ABINS_OK) {
+        return -1;
+    }
+    if (kira_abins_register_ns(&ctx, KIRA_ABINS_NS_IOS_APPEX,
+                               (1u << KIRA_ABINS_NS_DARWIN_DYLD),
+                               KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&ctx, KIRA_ABINS_NS_DARWIN_DYLD,
+                               (1u << KIRA_ABINS_NS_ANDROID_BIONIC),
+                               KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK ||
+        kira_abins_register_ns(&ctx, KIRA_ABINS_NS_ANDROID_BIONIC,
+                               0u, KIRA_ABINS_FLAG_NONE) != KIRA_ABINS_OK) {
+        return -2;
+    }
+
+    /* 1. Valid 1-hop thunk with 4 KiB alignment and CET flags */
+    memset(&guard, 0, sizeof(guard));
+    memset(&entry, 0, sizeof(entry));
+    entry.target_addr = 0x100000ULL;
+    entry.page_align = KIRA_ABINS_THUNK_ALIGN_4K;
+    entry.sec_flags = KIRA_ABINS_THUNK_FLAG_CET_IBT | KIRA_ABINS_THUNK_FLAG_CET_SHSTK;
+    entry.caller_ns = KIRA_ABINS_NS_IOS_APPEX;
+    entry.target_ns = KIRA_ABINS_NS_DARWIN_DYLD;
+    entry.thunk_id = 1u;
+
+    uint32_t ok_flags = KIRA_ABINS_THUNK_FLAG_CET_IBT | KIRA_ABINS_THUNK_FLAG_CET_SHSTK;
+    if (kira_abins_thunk_gate(&ctx, &entry, ok_flags, false, &guard, 0ULL, &p1) != KIRA_ABINS_OK ||
+        !abins_thunk_proof_verify(&ctx, &p1, 0ULL)) {
+        return -3;
+    }
+
+    /* 2. Missing CET flag must fail closed */
+    if (kira_abins_thunk_gate(&ctx, &entry, KIRA_ABINS_THUNK_FLAG_CET_IBT,
+                              false, &guard, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_MODE ||
+        !abins_thunk_proof_verify(&ctx, &p2, p1.chain_siphash)) {
+        return -4;
+    }
+
+    /* 3. Non-transitive 2-hop IOS_APPEX -> ANDROID_BIONIC denied */
+    entry.target_ns = KIRA_ABINS_NS_ANDROID_BIONIC;
+    entry.page_align = KIRA_ABINS_THUNK_ALIGN_16K;
+    entry.sec_flags = KIRA_ABINS_THUNK_FLAG_PAC_AUTH | KIRA_ABINS_THUNK_FLAG_PAGE_16K;
+    if (kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                              false, &guard, p2.chain_siphash, &p1) != KIRA_ABINS_ERR_NS_DENIED) {
+        return -5;
+    }
+
+    /* 4. Android 15-17 16 KiB ABI: 4 KiB page_align rejected; misaligned 16 KiB rejected; aligned 16 KiB accepted */
+    entry.caller_ns = KIRA_ABINS_NS_DARWIN_DYLD;
+    entry.page_align = KIRA_ABINS_THUNK_ALIGN_4K;
+    if (kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                              false, &guard, p1.chain_siphash, &p2) != KIRA_ABINS_ERR_MODE) {
+        return -6;
+    }
+    entry.page_align = KIRA_ABINS_THUNK_ALIGN_16K;
+    entry.target_addr = 0x101000ULL; /* 4 KiB aligned, NOT 16 KiB aligned */
+    if (kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                              false, &guard, p2.chain_siphash, &p1) != KIRA_ABINS_ERR_MODE) {
+        return -7;
+    }
+    entry.target_addr = 0x104000ULL; /* 16 KiB aligned */
+    if (kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                              false, &guard, p1.chain_siphash, &p2) != KIRA_ABINS_OK ||
+        !abins_thunk_proof_verify(&ctx, &p2, p1.chain_siphash)) {
+        return -8;
+    }
+
+    /* 5. Tampered proof rejected */
+    p2.thunk_id ^= 1ULL;
+    if (abins_thunk_proof_verify(&ctx, &p2, p1.chain_siphash)) {
+        return -9;
+    }
+
+    /* 6. 0-float INT8 Q7 EWMA trap-storm throttle (>= 64) and sticky lockout (127) */
+    memset(&guard, 0, sizeof(guard));
+    bool saw_throttle = false;
+    uint64_t chain = 0ULL;
+    for (int i = 0; i < 20; ++i) {
+        int rc = kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                                       true, &guard, chain, &p1);
+        if (rc != KIRA_ABINS_ERR_MODE) {
+            return -10;
+        }
+        if (guard.ewma_q7 >= KIRA_ABINS_STORM_THROTTLE_Q7 && guard.throttled != 0u) {
+            saw_throttle = true;
+        }
+        chain = p1.chain_siphash;
+    }
+    if (!saw_throttle || guard.ewma_q7 != KIRA_ABINS_STORM_LOCKOUT_Q7 || guard.locked != 1u) {
+        return -11;
+    }
+    /* Sticky lockout blocks even clean calls */
+    if (kira_abins_thunk_gate(&ctx, &entry, entry.sec_flags,
+                              false, &guard, chain, &p2) != KIRA_ABINS_ERR_MODE ||
+        guard.locked != 1u || guard.ewma_q7 != KIRA_ABINS_STORM_LOCKOUT_Q7) {
+        return -12;
+    }
+
+    return 0;
+}
+

@@ -2353,6 +2353,488 @@ static bool kira_l3_proof_rec_verify(const kira_l3_proof_rec_t *rec) {
     return diff == 0ULL;
 }
 
+/* =========================================================================
+ * Vyukov MPSC Completion Port v2 (_KQUEUE workers + NPFS byte quota)
+ * ========================================================================= */
+
+#define KIRA_L3_IOPORT_V2_MAGIC           0x4B494F32u /* "KIO2" */
+#define KIRA_L3_IOPORT_V2_DEFAULT_WORKERS 16u
+#define KIRA_L3_IOPORT_V2_MAX_CAS_SPINS   65536u
+#define KIRA_L3_CQE_F_ZERO_COPY           (1u << 1)
+
+typedef struct kira_l3_cqe_v2 {
+    _Atomic uint64_t seq;
+    uint64_t         token;
+    uint64_t         user_ctx;
+    uint64_t         sem_point;
+    int32_t          result;
+    uint32_t         flags;
+} kira_l3_cqe_v2_t;
+
+_Static_assert(sizeof(kira_l3_cqe_v2_t) == 40u,
+               "kira_l3_cqe_v2_t must be 40 bytes");
+
+typedef struct kira_l3_ioport_v2 {
+    uint32_t         magic;
+    uint32_t         cqe_cap;
+    uint32_t         cqe_mask;
+    uint32_t         max_workers;
+    _Atomic bool     removing;
+    _Atomic uint32_t active_workers;
+    _Atomic uint64_t head;
+    _Atomic uint64_t tail;
+    _Atomic uint64_t posted_total;
+    _Atomic uint64_t drained_total;
+    _Atomic uint64_t dropped_total;
+    _Atomic uint64_t last_sem_point;
+    _Atomic uint64_t cas_retries_total;
+    uint64_t         pipe_quota_bytes;
+    _Atomic uint64_t quota_used_bytes;
+    _Atomic uint64_t quota_rejects_total;
+    _Atomic uint64_t zc_bypass_total;
+    kira_huge_buf_t  cqe_buf;
+} kira_l3_ioport_v2_t;
+
+_Static_assert(sizeof(kira_l3_ioport_v2_t) < 512u,
+               "kira_l3_ioport_v2_t descriptor must stay < 512 B");
+_Static_assert(sizeof(kira_l3_ioport_v2_t) < 65536u,
+               "kira_l3_ioport_v2_t must stay below 64 KiB stack frame limit");
+
+static bool kira_l3_ioport_v2_is_valid(const kira_l3_ioport_v2_t *port) {
+    if (port == NULL || port->magic != KIRA_L3_IOPORT_V2_MAGIC) {
+        return false;
+    }
+    if (port->cqe_cap < KIRA_L3_IOPORT_MIN_CAP ||
+        !kira_huge_truss_is_pow2((size_t)port->cqe_cap) ||
+        port->cqe_mask != (port->cqe_cap - 1u) ||
+        port->max_workers == 0u) {
+        return false;
+    }
+    size_t req_bytes = (size_t)port->cqe_cap * sizeof(kira_l3_cqe_v2_t);
+    if ((req_bytes / sizeof(kira_l3_cqe_v2_t)) != (size_t)port->cqe_cap) {
+        return false;
+    }
+    return kira_huge_truss_buf_valid(&port->cqe_buf, req_bytes) &&
+           kira_huge_truss_range_valid(port->cqe_buf.ptr, req_bytes);
+}
+
+static int kira_l3_ioport_v2_init(kira_l3_ioport_v2_t *port,
+                                  uint32_t cqe_cap,
+                                  uint32_t max_workers,
+                                  uint64_t pipe_quota_bytes) {
+    if (port == NULL ||
+        cqe_cap < KIRA_L3_IOPORT_MIN_CAP ||
+        !kira_huge_truss_is_pow2((size_t)cqe_cap)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    size_t bytes = (size_t)cqe_cap * sizeof(kira_l3_cqe_v2_t);
+    if ((bytes / sizeof(kira_l3_cqe_v2_t)) != (size_t)cqe_cap) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (port->magic == KIRA_L3_IOPORT_V2_MAGIC) {
+        kira_huge_free(&port->cqe_buf);
+    }
+    memset(port, 0, sizeof(*port));
+    if (!kira_huge_alloc_tier(bytes, KIRA_HUGE_TIER_2M, true, &port->cqe_buf)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (!kira_huge_truss_buf_valid(&port->cqe_buf, bytes)) {
+        kira_huge_free(&port->cqe_buf);
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    kira_l3_cqe_v2_t *cqes = (kira_l3_cqe_v2_t *)port->cqe_buf.ptr;
+    for (uint32_t i = 0u; i < cqe_cap; i++) {
+        atomic_init(&cqes[i].seq, (uint64_t)i);
+        cqes[i].token = 0ULL;
+        cqes[i].user_ctx = 0ULL;
+        cqes[i].sem_point = 0ULL;
+        cqes[i].result = 0;
+        cqes[i].flags = 0u;
+    }
+
+    port->magic = KIRA_L3_IOPORT_V2_MAGIC;
+    port->cqe_cap = cqe_cap;
+    port->cqe_mask = cqe_cap - 1u;
+    port->max_workers = (max_workers == 0u) ? KIRA_L3_IOPORT_V2_DEFAULT_WORKERS : max_workers;
+    port->pipe_quota_bytes = pipe_quota_bytes;
+    atomic_init(&port->removing, false);
+    atomic_init(&port->active_workers, 0u);
+    atomic_init(&port->head, 0ULL);
+    atomic_init(&port->tail, 0ULL);
+    atomic_init(&port->posted_total, 0ULL);
+    atomic_init(&port->drained_total, 0ULL);
+    atomic_init(&port->dropped_total, 0ULL);
+    atomic_init(&port->last_sem_point, 0ULL);
+    atomic_init(&port->cas_retries_total, 0ULL);
+    atomic_init(&port->quota_used_bytes, 0ULL);
+    atomic_init(&port->quota_rejects_total, 0ULL);
+    atomic_init(&port->zc_bypass_total, 0ULL);
+    return KIRA_UNP_OK;
+}
+
+static int kira_l3_ioport_v2_worker_enter(kira_l3_ioport_v2_t *port) {
+    if (!kira_l3_ioport_v2_is_valid(port)) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+    uint32_t cur = atomic_load_explicit(&port->active_workers, memory_order_relaxed);
+    for (;;) {
+        if (cur >= port->max_workers) {
+            return KIRA_UNP_ERR_FULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &port->active_workers, &cur, cur + 1u,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return KIRA_UNP_OK;
+        }
+    }
+}
+
+static void kira_l3_ioport_v2_worker_leave(kira_l3_ioport_v2_t *port) {
+    if (!kira_l3_ioport_v2_is_valid(port)) {
+        return;
+    }
+    uint32_t cur = atomic_load_explicit(&port->active_workers, memory_order_relaxed);
+    while (cur > 0u) {
+        if (atomic_compare_exchange_weak_explicit(
+                &port->active_workers, &cur, cur - 1u,
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static int kira_l3_ioport_v2_quota_charge(kira_l3_ioport_v2_t *port,
+                                          uint64_t bytes,
+                                          bool zero_copy) {
+    if (zero_copy) {
+        atomic_fetch_add_explicit(&port->zc_bypass_total, 1ULL, memory_order_relaxed);
+        return KIRA_UNP_OK;
+    }
+    if (port->pipe_quota_bytes == 0ULL || bytes == 0ULL) {
+        return KIRA_UNP_OK;
+    }
+    uint64_t used = atomic_load_explicit(&port->quota_used_bytes, memory_order_relaxed);
+    for (;;) {
+        if (bytes > port->pipe_quota_bytes || used > (port->pipe_quota_bytes - bytes)) {
+            atomic_fetch_add_explicit(&port->quota_rejects_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_FULL;
+        }
+        if (atomic_compare_exchange_weak_explicit(
+                &port->quota_used_bytes, &used, used + bytes,
+                memory_order_acq_rel, memory_order_relaxed)) {
+            return KIRA_UNP_OK;
+        }
+    }
+}
+
+static void kira_l3_ioport_v2_quota_release(kira_l3_ioport_v2_t *port,
+                                            uint64_t bytes,
+                                            bool zero_copy) {
+    if (zero_copy || bytes == 0ULL) {
+        return;
+    }
+    uint64_t used = atomic_load_explicit(&port->quota_used_bytes, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = (bytes >= used) ? 0ULL : (used - bytes);
+        if (atomic_compare_exchange_weak_explicit(
+                &port->quota_used_bytes, &used, next,
+                memory_order_release, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static int kira_l3_ioport_v2_enqueue_raw(kira_l3_ioport_v2_t *port,
+                                         kira_l3_cancel_token_t token,
+                                         uint64_t user_ctx,
+                                         int32_t result,
+                                         uint32_t flags,
+                                         uint64_t sem_point) {
+    if (!kira_l3_ioport_v2_is_valid(port) || token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    kira_l3_cqe_v2_t *cqes = (kira_l3_cqe_v2_t *)port->cqe_buf.ptr;
+    kira_l3_cqe_v2_t *slot = NULL;
+    uint64_t pos = atomic_load_explicit(&port->tail, memory_order_relaxed);
+    uint32_t spins = 0u;
+
+    for (;;) {
+        slot = &cqes[(uint32_t)(pos & (uint64_t)port->cqe_mask)];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - pos);
+        if (diff == 0) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &port->tail, &pos, pos + 1ULL,
+                    memory_order_acq_rel, memory_order_relaxed)) {
+                break;
+            }
+            atomic_fetch_add_explicit(&port->cas_retries_total, 1ULL,
+                                      memory_order_relaxed);
+        } else if (diff < 0) {
+            atomic_fetch_add_explicit(&port->dropped_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_FULL;
+        } else {
+            pos = atomic_load_explicit(&port->tail, memory_order_relaxed);
+            atomic_fetch_add_explicit(&port->cas_retries_total, 1ULL,
+                                      memory_order_relaxed);
+        }
+        if (++spins > KIRA_L3_IOPORT_V2_MAX_CAS_SPINS) {
+            atomic_fetch_add_explicit(&port->dropped_total, 1ULL,
+                                      memory_order_relaxed);
+            return KIRA_UNP_ERR_RACE;
+        }
+    }
+
+    slot->token = token;
+    slot->user_ctx = user_ctx;
+    slot->sem_point = sem_point;
+    slot->result = result;
+    slot->flags = flags;
+    atomic_store_explicit(&slot->seq, pos + 1ULL, memory_order_release);
+
+    atomic_store_explicit(&port->last_sem_point, sem_point, memory_order_relaxed);
+    atomic_fetch_add_explicit(&port->posted_total, 1ULL, memory_order_relaxed);
+    return KIRA_UNP_OK;
+}
+
+static int kira_l3_ioport_v2_complete_and_post(kira_l3_ioport_v2_t *port,
+                                               kira_l3_csq_arena_t *arena,
+                                               kira_l3_cancel_token_t token,
+                                               int32_t result,
+                                               bool is_cancel,
+                                               bool zero_copy,
+                                               uint64_t sem_point) {
+    if (!kira_l3_ioport_v2_is_valid(port) ||
+        !kira_l3_csq_arena_is_valid(arena) ||
+        token == 0ULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return KIRA_UNP_ERR_REMOVING;
+    }
+
+    uint32_t tok_agen = (uint32_t)(token & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (tok_agen != atomic_load_explicit(&arena->arena_gen, memory_order_acquire)) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t idx = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_SLOT_SHIFT) &
+                              KIRA_L3_CSQ_ARENA_SLOT_MASK);
+    uint32_t tok_sgen = (uint32_t)((token >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (tok_sgen == 0u) {
+        return KIRA_UNP_ERR_STALE;
+    }
+
+    const kira_l3_csq_slot_t *slots =
+        (const kira_l3_csq_slot_t *)arena->slots_buf.ptr;
+    uint64_t pre_sg = atomic_load_explicit(&slots[idx].state_gen, memory_order_acquire);
+    uint32_t pre_sgen = (uint32_t)((pre_sg >> KIRA_L3_CSQ_ARENA_GEN_SHIFT) &
+                                   KIRA_L3_CSQ_ARENA_GEN_MASK);
+    if (pre_sgen != tok_sgen) {
+        return KIRA_UNP_ERR_STALE;
+    }
+    uint32_t pre_st = (uint32_t)(pre_sg & KIRA_L3_CSQ_ARENA_LOW_MASK);
+    if (pre_st != KIRA_L3_REQ_QUEUED && pre_st != KIRA_L3_REQ_DISPATCHED) {
+        return (pre_st == KIRA_L3_REQ_EMPTY) ? KIRA_UNP_ERR_STALE : KIRA_UNP_ERR_DONE;
+    }
+    uint64_t user_ctx = slots[idx].user_ctx;
+
+    uint64_t charge = (!is_cancel && result > 0) ? (uint64_t)result : 0ULL;
+    int qrc = kira_l3_ioport_v2_quota_charge(port, charge, zero_copy);
+    if (qrc != KIRA_UNP_OK) {
+        return qrc;
+    }
+
+    int rc = is_cancel
+                 ? kira_l3_csq_arena_cancel(arena, token)
+                 : kira_l3_csq_arena_complete(arena, token, result);
+    if (rc != KIRA_UNP_OK) {
+        kira_l3_ioport_v2_quota_release(port, charge, zero_copy);
+        return rc;
+    }
+
+    uint32_t flags = (is_cancel ? KIRA_L3_CQE_F_CANCELED : 0u) |
+                     (zero_copy ? KIRA_L3_CQE_F_ZERO_COPY : 0u);
+    rc = kira_l3_ioport_v2_enqueue_raw(
+        port, token, user_ctx,
+        is_cancel ? KIRA_L3_ERR_ECANCELED : result,
+        flags, sem_point);
+    if (rc != KIRA_UNP_OK) {
+        kira_l3_ioport_v2_quota_release(port, charge, zero_copy);
+        return rc;
+    }
+    return KIRA_UNP_OK;
+}
+
+static int kira_l3_ioport_v2_drain_batch(kira_l3_ioport_v2_t *port,
+                                         kira_l3_cqe_v2_t *out_cqes,
+                                         uint32_t max_cqes,
+                                         uint32_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0u;
+    }
+    if (!kira_l3_ioport_v2_is_valid(port) ||
+        out_cqes == NULL ||
+        out_count == NULL ||
+        max_cqes == 0u) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+
+    kira_l3_cqe_v2_t *cqes = (kira_l3_cqe_v2_t *)port->cqe_buf.ptr;
+    uint64_t pos = atomic_load_explicit(&port->head, memory_order_relaxed);
+    uint32_t count = 0u;
+
+    while (count < max_cqes) {
+        kira_l3_cqe_v2_t *slot = &cqes[(uint32_t)(pos & (uint64_t)port->cqe_mask)];
+        uint64_t seq = atomic_load_explicit(&slot->seq, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - (pos + 1ULL));
+        if (diff != 0) {
+            break;
+        }
+        atomic_init(&out_cqes[count].seq, seq);
+        out_cqes[count].token = slot->token;
+        out_cqes[count].user_ctx = slot->user_ctx;
+        out_cqes[count].sem_point = slot->sem_point;
+        out_cqes[count].result = slot->result;
+        out_cqes[count].flags = slot->flags;
+        if ((slot->flags & KIRA_L3_CQE_F_ZERO_COPY) == 0u && slot->result > 0) {
+            kira_l3_ioport_v2_quota_release(port, (uint64_t)slot->result, false);
+        }
+        atomic_store_explicit(&slot->seq, pos + (uint64_t)port->cqe_cap,
+                              memory_order_release);
+        pos++;
+        count++;
+    }
+
+    if (count > 0u) {
+        atomic_store_explicit(&port->head, pos, memory_order_release);
+        atomic_fetch_add_explicit(&port->drained_total, (uint64_t)count,
+                                  memory_order_relaxed);
+    }
+    *out_count = count;
+    return KIRA_UNP_OK;
+}
+
+static int8_t kira_l3_ioport_v2_pressure_i8(const kira_l3_ioport_v2_t *port) {
+    if (!kira_l3_ioport_v2_is_valid(port)) {
+        return (int8_t)127;
+    }
+    if (atomic_load_explicit(&port->removing, memory_order_acquire)) {
+        return (int8_t)127;
+    }
+    uint64_t head = atomic_load_explicit(&port->head, memory_order_acquire);
+    uint64_t tail = atomic_load_explicit(&port->tail, memory_order_acquire);
+    uint64_t used = tail - head;
+    if (used > (uint64_t)port->cqe_cap) {
+        return (int8_t)127;
+    }
+    uint64_t q7 = (used * 127ULL) / (uint64_t)port->cqe_cap;
+    if (port->pipe_quota_bytes > 0ULL) {
+        uint64_t qused = atomic_load_explicit(&port->quota_used_bytes,
+                                              memory_order_acquire);
+        uint64_t qq7 = (qused >= port->pipe_quota_bytes)
+                           ? 127ULL
+                           : ((qused * 127ULL) / port->pipe_quota_bytes);
+        if (qq7 > q7) {
+            q7 = qq7;
+        }
+    }
+    return (q7 > 127ULL) ? (int8_t)127 : (int8_t)q7;
+}
+
+static void kira_l3_ioport_v2_destroy(kira_l3_ioport_v2_t *port,
+                                      kira_l3_csq_arena_t *arena) {
+    if (port == NULL) {
+        return;
+    }
+    if (port->magic == KIRA_L3_IOPORT_V2_MAGIC) {
+        atomic_store_explicit(&port->removing, true, memory_order_release);
+    }
+    if (arena != NULL && kira_l3_csq_arena_is_valid(arena)) {
+        (void)kira_l3_csq_arena_cancel_all(arena);
+    }
+    kira_huge_free(&port->cqe_buf);
+    memset(port, 0, sizeof(*port));
+}
+
+int kira_l3_proof_emit_public(uint64_t posted_total,
+                              uint64_t drained_total,
+                              uint64_t dropped_total,
+                              uint64_t quota_used_bytes,
+                              uint32_t active_workers,
+                              int8_t   pressure_i8,
+                              bool     sealed,
+                              uint64_t prev_chain_digest,
+                              uint8_t  out_rec_48b[48],
+                              uint64_t *out_chain_digest);
+
+/*
+ * Contract: kira_l3_proof_emit_public
+ *   requires:   out_rec_48b != NULL (48 writable bytes); out_chain_digest may be NULL.
+ *   ensures:    emits a deterministic 48-byte kira_l3_proof_rec_t completion proof
+ *               record with FNV-1a state and chain digests into out_rec_48b,
+ *               writes proof_chain_digest to *out_chain_digest when non-NULL,
+ *               and returns KIRA_UNP_OK; returns KIRA_UNP_ERR_INVAL if NULL.
+ *   terminates: always (O(1)).
+ *   effects:    mutates out_rec_48b and optionally *out_chain_digest only.
+ */
+int kira_l3_proof_emit_public(uint64_t posted_total,
+                              uint64_t drained_total,
+                              uint64_t dropped_total,
+                              uint64_t quota_used_bytes,
+                              uint32_t active_workers,
+                              int8_t   pressure_i8,
+                              bool     sealed,
+                              uint64_t prev_chain_digest,
+                              uint8_t  out_rec_48b[48],
+                              uint64_t *out_chain_digest) {
+    if (out_rec_48b == NULL) {
+        return KIRA_UNP_ERR_INVAL;
+    }
+    kira_l3_proof_rec_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic = KIRA_L3_PROOF_MAGIC;
+    rec.version = KIRA_L3_PROOF_VERSION;
+    rec.lane_id = KIRA_L3_LANE_UNP;
+    rec.op_count = (posted_total > (uint64_t)UINT32_MAX)
+                       ? UINT32_MAX
+                       : (uint32_t)posted_total;
+    rec.policy_flags = (active_workers & 0xFFFFu) |
+                       ((dropped_total > 0ULL) ? (1u << 16) : 0u);
+    rec.last_status = (dropped_total > 0ULL) ? KIRA_UNP_ERR_FULL : KIRA_UNP_OK;
+    rec.anomaly_score_i8 = (pressure_i8 < 0) ? 0 : pressure_i8;
+    rec.sealed = sealed ? 1u : 0u;
+    rec.wx_enforced = 1u;
+    rec.hugepage_active = 1u;
+
+    uint64_t sdig = 0xcbf29ce484222325ULL;
+    sdig = kira_unp_fnv1a64_bytes(sdig, &posted_total, sizeof(posted_total));
+    sdig = kira_unp_fnv1a64_bytes(sdig, &drained_total, sizeof(drained_total));
+    sdig = kira_unp_fnv1a64_bytes(sdig, &dropped_total, sizeof(dropped_total));
+    sdig = kira_unp_fnv1a64_bytes(sdig, &quota_used_bytes, sizeof(quota_used_bytes));
+    sdig = kira_unp_fnv1a64_bytes(sdig, &active_workers, sizeof(active_workers));
+    rec.state_digest = sdig;
+    rec.prev_chain_digest = prev_chain_digest;
+    rec.proof_chain_digest = kira_unp_fnv1a64_bytes(
+        0ULL, &rec, offsetof(kira_l3_proof_rec_t, proof_chain_digest));
+
+    memcpy(out_rec_48b, &rec, sizeof(rec));
+    if (out_chain_digest != NULL) {
+        *out_chain_digest = rec.proof_chain_digest;
+    }
+    return KIRA_UNP_OK;
+}
+
 /*
  * Contract: kira_unp_selftest
  *   requires:   true (self-contained; stack usage < 16 KiB, well below 64 KiB).
@@ -3003,6 +3485,151 @@ int kira_unp_selftest(void) {
         return -75;
     }
     kira_l3_ring_destroy(&ring);
+
+    /* 20. Vyukov MPSC Completion Port v2, worker cap, NPFS quota & public proof */
+    kira_l3_ioport_v2_t port2;
+    if (kira_l3_ioport_v2_init(NULL, KIRA_L3_IOPORT_MIN_CAP, 2u, 8192ULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_v2_init(&port2, 32768u, 2u, 8192ULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_v2_init(&port2, 65537u, 2u, 8192ULL) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_ioport_v2_pressure_i8(NULL) != 127) {
+        return -76;
+    }
+    /* Verify > 4 MiB v2 CQE ring (131072 * 40 B = 5 MiB) succeeds without cap */
+    if (kira_l3_ioport_v2_init(&port2, 131072u, 4u, 0ULL) != KIRA_UNP_OK ||
+        port2.cqe_buf.mapped_len < ((size_t)5U * 1024U * 1024U)) {
+        kira_l3_ioport_v2_destroy(&port2, NULL);
+        return -77;
+    }
+    kira_l3_ioport_v2_destroy(&port2, NULL);
+
+    if (kira_l3_ioport_v2_init(&port2, KIRA_L3_IOPORT_MIN_CAP, 2u, 8192ULL) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_init(&arena) != KIRA_UNP_OK) {
+        kira_l3_ioport_v2_destroy(&port2, NULL);
+        return -78;
+    }
+
+    /* _KQUEUE-style worker concurrency cap */
+    if (kira_l3_ioport_v2_worker_enter(&port2) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_worker_enter(&port2) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_worker_enter(&port2) != KIRA_UNP_ERR_FULL ||
+        atomic_load_explicit(&port2.active_workers, memory_order_relaxed) != 2u) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -79;
+    }
+    kira_l3_ioport_v2_worker_leave(&port2);
+    kira_l3_ioport_v2_worker_leave(&port2);
+    kira_l3_ioport_v2_worker_leave(&port2); /* saturates at 0 */
+    if (atomic_load_explicit(&port2.active_workers, memory_order_relaxed) != 0u) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -80;
+    }
+
+    /* NPFS byte quota (zero-copy bypasses quota) */
+    kira_l3_cancel_token_t v2_tok1 = 0ULL;
+    kira_l3_cancel_token_t v2_tok2 = 0ULL;
+    kira_l3_cancel_token_t v2_tok3 = 0ULL;
+    if (kira_l3_csq_arena_insert(&arena, 0xA001ULL, 4096u, 0u, &v2_tok1) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_insert(&arena, 0xA002ULL, 4097u, 0u, &v2_tok2) != KIRA_UNP_OK ||
+        kira_l3_csq_arena_insert(&arena, 0xA003ULL, 16384u, 0u, &v2_tok3) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_complete_and_post(&port2, &arena, v2_tok1, 4096, false, false, 1ULL) != KIRA_UNP_OK ||
+        kira_l3_ioport_v2_complete_and_post(&port2, &arena, v2_tok2, 4097, false, false, 2ULL) != KIRA_UNP_ERR_FULL ||
+        kira_l3_csq_arena_state(&arena, v2_tok2) != KIRA_L3_REQ_QUEUED ||
+        kira_l3_ioport_v2_complete_and_post(&port2, &arena, v2_tok3, 16384, false, true, 3ULL) != KIRA_UNP_OK ||
+        atomic_load_explicit(&port2.quota_used_bytes, memory_order_relaxed) != 4096ULL ||
+        atomic_load_explicit(&port2.quota_rejects_total, memory_order_relaxed) != 1ULL ||
+        atomic_load_explicit(&port2.zc_bypass_total, memory_order_relaxed) != 1ULL ||
+        kira_l3_ioport_v2_pressure_i8(&port2) < 63) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -81;
+    }
+
+    kira_l3_cqe_v2_t v2_cqes[4];
+    uint32_t v2_drained = 0u;
+    if (kira_l3_ioport_v2_drain_batch(&port2, v2_cqes, 4u, &v2_drained) != KIRA_UNP_OK ||
+        v2_drained != 2u ||
+        v2_cqes[0].token != v2_tok1 || v2_cqes[0].result != 4096 ||
+        v2_cqes[1].token != v2_tok3 || (v2_cqes[1].flags & KIRA_L3_CQE_F_ZERO_COPY) == 0u ||
+        atomic_load_explicit(&port2.quota_used_bytes, memory_order_relaxed) != 0ULL) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -82;
+    }
+
+    /* Multi-producer interleaving simulation:
+     * Producer A claims pos=2 via tail CAS but has NOT yet published slot[2].seq;
+     * Producer B claims pos=3 and publishes slot[3].seq=4.
+     * Consumer must stop at pos=2 until Producer A publishes slot[2].seq=3,
+     * then drain both in strict FIFO order without dropping either completion. */
+    kira_l3_cqe_v2_t *v2_ring = (kira_l3_cqe_v2_t *)port2.cqe_buf.ptr;
+    uint64_t pos_a = atomic_fetch_add_explicit(&port2.tail, 1ULL, memory_order_acq_rel);
+    if (kira_l3_ioport_v2_enqueue_raw(&port2, 0xB002ULL, 0x2222ULL, 200,
+                                      KIRA_L3_CQE_F_ZERO_COPY, 20ULL) != KIRA_UNP_OK) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -83;
+    }
+    if (kira_l3_ioport_v2_drain_batch(&port2, v2_cqes, 4u, &v2_drained) != KIRA_UNP_OK ||
+        v2_drained != 0u) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -84;
+    }
+    kira_l3_cqe_v2_t *slot_a = &v2_ring[(uint32_t)(pos_a & (uint64_t)port2.cqe_mask)];
+    slot_a->token = 0xB001ULL;
+    slot_a->user_ctx = 0x1111ULL;
+    slot_a->sem_point = 10ULL;
+    slot_a->result = 100;
+    slot_a->flags = KIRA_L3_CQE_F_ZERO_COPY;
+    atomic_store_explicit(&slot_a->seq, pos_a + 1ULL, memory_order_release);
+    atomic_fetch_add_explicit(&port2.posted_total, 1ULL, memory_order_relaxed);
+    if (kira_l3_ioport_v2_drain_batch(&port2, v2_cqes, 4u, &v2_drained) != KIRA_UNP_OK ||
+        v2_drained != 2u ||
+        v2_cqes[0].token != 0xB001ULL || v2_cqes[1].token != 0xB002ULL ||
+        v2_cqes[0].sem_point != 10ULL || v2_cqes[1].sem_point != 20ULL) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -85;
+    }
+
+    /* Public replayable proof emission & tamper check */
+    uint8_t proof_bytes[48];
+    uint64_t chain1 = 0ULL;
+    uint64_t chain2 = 0ULL;
+    if (kira_l3_proof_emit_public(0ULL, 0ULL, 0ULL, 0ULL, 0u, 0, false, 0ULL, NULL, &chain1) != KIRA_UNP_ERR_INVAL ||
+        kira_l3_proof_emit_public(
+            atomic_load_explicit(&port2.posted_total, memory_order_relaxed),
+            atomic_load_explicit(&port2.drained_total, memory_order_relaxed),
+            atomic_load_explicit(&port2.dropped_total, memory_order_relaxed),
+            atomic_load_explicit(&port2.quota_used_bytes, memory_order_relaxed),
+            atomic_load_explicit(&port2.active_workers, memory_order_relaxed),
+            kira_l3_ioport_v2_pressure_i8(&port2),
+            false, 0ULL, proof_bytes, &chain1) != KIRA_UNP_OK) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -86;
+    }
+    kira_l3_proof_rec_t proof_chk;
+    memcpy(&proof_chk, proof_bytes, sizeof(proof_chk));
+    if (!kira_l3_proof_rec_verify(&proof_chk) || chain1 == 0ULL ||
+        kira_l3_proof_emit_public(4ULL, 4ULL, 0ULL, 0ULL, 0u, 0, true, chain1, proof_bytes, &chain2) != KIRA_UNP_OK ||
+        chain2 == chain1) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -87;
+    }
+    proof_bytes[12] ^= 0xFFu;
+    memcpy(&proof_chk, proof_bytes, sizeof(proof_chk));
+    if (kira_l3_proof_rec_verify(&proof_chk)) {
+        kira_l3_ioport_v2_destroy(&port2, &arena);
+        kira_l3_csq_arena_destroy(&arena);
+        return -88;
+    }
+
+    kira_l3_ioport_v2_destroy(&port2, &arena);
+    kira_l3_csq_arena_destroy(&arena);
 
     return KIRA_UNP_OK;
 }

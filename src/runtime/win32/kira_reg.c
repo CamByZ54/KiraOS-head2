@@ -3627,15 +3627,22 @@ static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
  *   effects:    allocates and releases temporary staged buffer via kira_huge_alloc_tier /
  *               kira_huge_free; writes optional *out_receipt. Zero mutation of caller buffers.
  */
-static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_len,
-                                           const uint8_t *log_buf, size_t log_len,
-                                           kira_nt_recovery_receipt_t *out_receipt) {
+static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const char *path);
+
+static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
+                                     const uint8_t *log_buf, size_t log_len,
+                                     kira_huge_buf_t *out_stage,
+                                     const char *persist_path,
+                                     kira_nt_recovery_receipt_t *out_receipt) {
     kira_nt_recovery_receipt_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.anomaly_i8 = 127;
 
     kira_huge_buf_t stage;
     memset(&stage, 0, sizeof(stage));
+    if (out_stage) {
+        memset(out_stage, 0, sizeof(*out_stage));
+    }
 
     int rc = KIRA_REG_OK;
     if (!hive_buf) {
@@ -3915,18 +3922,32 @@ static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_
         goto fail;
     }
 
+    if (persist_path != NULL) {
+        rc = kira_nt_hive_persist_atomic(staged, hive_len, persist_path);
+        if (rc != KIRA_REG_OK) {
+            goto fail;
+        }
+    }
+
     rec.status_code = (uint32_t)KIRA_REG_OK;
     reg_nt_receipt_seal(&rec);
     if (out_receipt) {
         *out_receipt = rec;
     }
-    kira_huge_free(&stage);
+    if (out_stage) {
+        *out_stage = stage;
+    } else {
+        kira_huge_free(&stage);
+    }
     return KIRA_REG_OK;
 
 fail:
     if (stage.ptr) {
         memset(stage.ptr, 0, hive_len);
         kira_huge_free(&stage);
+    }
+    if (out_stage) {
+        memset(out_stage, 0, sizeof(*out_stage));
     }
     rec.status_code = (uint32_t)rc;
     rec.dirty_sectors = 0u;
@@ -3937,6 +3958,558 @@ fail:
         *out_receipt = rec;
     }
     return rc;
+}
+
+static int kira_nt_hive_recover_and_verify(const uint8_t *hive_buf, size_t hive_len,
+                                           const uint8_t *log_buf, size_t log_len,
+                                           kira_nt_recovery_receipt_t *out_receipt) {
+    return kira_nt_hive_recover_impl(hive_buf, hive_len, log_buf, log_len,
+                                     NULL, NULL, out_receipt);
+}
+
+/*
+ * Contract: reg_nt_path_has_traversal
+ *   requires:   path may be NULL.
+ *   ensures:    returns true iff path is NULL, empty, or contains a ".." path component.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
+static bool reg_nt_path_has_traversal(const char *path) {
+    if (!path || path[0] == '\0') {
+        return true;
+    }
+    const char *p = path;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg_start = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        size_t seg_len = (size_t)(p - seg_start);
+        if (seg_len == 2u && seg_start[0] == '.' && seg_start[1] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_nt_hive_persist_atomic
+ *   requires:   buf != NULL && len > 0 && path != NULL (no ".." traversal).
+ *   ensures:    writes buf[0..len) to a unique sibling temp file created with
+ *               O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC (mode 0600), flushes data via
+ *               fdatasync (or fsync fallback), closes, atomically renames over path,
+ *               and fsyncs parent directory. Unlinks temp file on failure.
+ *   terminates: bounded by len write iterations + 64 unique-name attempts.
+ *   effects:    filesystem write, fdatasync, rename, parent-dir fsync.
+ */
+static int kira_nt_hive_persist_atomic(const uint8_t *buf, size_t len, const char *path) {
+    if (!buf || len == 0u || reg_nt_path_has_traversal(path)) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    size_t path_len = strlen(path);
+    if (path_len > SIZE_MAX - 64u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    size_t tmp_cap = path_len + 64u;
+    kira_huge_buf_t tmp_hb;
+    memset(&tmp_hb, 0, sizeof(tmp_hb));
+    if (!kira_huge_alloc(tmp_cap, false, &tmp_hb) || !tmp_hb.ptr) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    char *tmp_path = (char *)tmp_hb.ptr;
+    int fd = -1;
+    unsigned long pid = (unsigned long)getpid();
+    for (unsigned attempt = 0u; attempt < 64u; ++attempt) {
+        int n = snprintf(tmp_path, tmp_cap, "%s.tmp.%lu.%u", path, pid, attempt);
+        if (n <= 0 || (size_t)n >= tmp_cap) {
+            kira_huge_free(&tmp_hb);
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        do {
+            fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      (mode_t)0600);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            kira_huge_free(&tmp_hb);
+            return KIRA_REG_ERR_IO;
+        }
+    }
+    if (fd < 0) {
+        kira_huge_free(&tmp_hb);
+        return KIRA_REG_ERR_IO;
+    }
+
+    int rc = KIRA_REG_OK;
+    const uint8_t *p = buf;
+    size_t rem = len;
+    while (rem > 0u) {
+        ssize_t w = write(fd, p, rem);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            rc = KIRA_REG_ERR_IO;
+            break;
+        }
+        if (w == 0) {
+            rc = KIRA_REG_ERR_IO;
+            break;
+        }
+        p += (size_t)w;
+        rem -= (size_t)w;
+    }
+    if (rc == KIRA_REG_OK) {
+        int s_rc;
+        do {
+#if defined(_POSIX_SYNCHRONIZED_IO) && _POSIX_SYNCHRONIZED_IO > 0
+            s_rc = fdatasync(fd);
+#else
+            s_rc = fsync(fd);
+#endif
+        } while (s_rc != 0 && errno == EINTR);
+        if (s_rc != 0) {
+            rc = KIRA_REG_ERR_IO;
+        }
+    }
+    if (close(fd) != 0 && rc == KIRA_REG_OK) {
+        rc = KIRA_REG_ERR_IO;
+    }
+    if (rc == KIRA_REG_OK && rename(tmp_path, path) != 0) {
+        rc = KIRA_REG_ERR_IO;
+    }
+    if (rc == KIRA_REG_OK) {
+        reg_fsync_parent_dir(path);
+    } else {
+        (void)unlink(tmp_path);
+    }
+    kira_huge_free(&tmp_hb);
+    return rc;
+}
+
+/*
+ * Contract: kira_nt_hive_recover_to_arena
+ *   requires:   hive_buf != NULL; out_arena != NULL; log_buf, persist_path, out_receipt may be NULL.
+ *   ensures:    recovers and verifies hive_buf (and optional NT .LOG dirty replay) into a fresh
+ *               kira_huge_alloc_tier() arena returned via *out_arena (NO 4 MiB cap). When
+ *               persist_path != NULL, persists atomically via temp + fdatasync + rename +
+ *               parent-dir fsync before returning ownership of *out_arena. Fail-closed on error.
+ *   terminates: bounded by hive_len and log_len.
+ *   effects:    allocates *out_arena on success; optional atomic filesystem write.
+ */
+static int kira_nt_hive_recover_to_arena(const uint8_t *hive_buf, size_t hive_len,
+                                         const uint8_t *log_buf, size_t log_len,
+                                         kira_huge_buf_t *out_arena,
+                                         const char *persist_path,
+                                         kira_nt_recovery_receipt_t *out_receipt) {
+    if (!out_arena) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    return kira_nt_hive_recover_impl(hive_buf, hive_len, log_buf, log_len,
+                                     out_arena, persist_path, out_receipt);
+}
+
+/* =========================================================================
+ * Segregated 24-Bin Free-List Index (Clean-Room NT5 Display-Size Model)
+ * ========================================================================= */
+
+#define KIRA_NT_FREE_DISPLAY_SIZE 24u
+#define KIRA_NT_FREE_INDEX_SHIFT  3u
+#define KIRA_NT_FREE_MIN_CELL     8u
+#define KIRA_NT_FREE_INVALID_OFF  0xFFFFFFFFu
+
+typedef struct {
+    uint32_t cell_off;
+    uint32_t cell_size;
+} kira_nt_freelist_entry_t;
+
+typedef struct {
+    kira_nt_freelist_entry_t *items;
+    uint32_t                  count;
+    uint32_t                  cap;
+} kira_nt_freelist_bin_t;
+
+typedef struct {
+    kira_nt_freelist_bin_t bins[KIRA_NT_FREE_DISPLAY_SIZE];
+    uint32_t               free_summary;
+    uint32_t               total_entries;
+    uint32_t               arena_bins_size;
+    uint64_t               total_free_bytes;
+} kira_nt_freelist_t;
+
+_Static_assert(sizeof(kira_nt_freelist_t) < 65536u,
+               "kira_nt_freelist_t must stay < 64 KiB");
+
+/*
+ * Contract: kira_nt_freelist_bin_index
+ *   requires:   size > 0.
+ *   ensures:    maps cell size to segregated bin [0, KIRA_NT_FREE_DISPLAY_SIZE - 1]
+ *               using power-of-two display buckets shifted by 3 (8-byte units).
+ *   terminates: bounded by 24 iterations.
+ *   effects:    none (pure).
+ */
+static uint32_t kira_nt_freelist_bin_index(uint32_t size) {
+    uint32_t units = size >> KIRA_NT_FREE_INDEX_SHIFT;
+    if (units <= 1u) {
+        return 0u;
+    }
+    uint32_t idx = 0u;
+    while (units > 1u && idx < KIRA_NT_FREE_DISPLAY_SIZE - 1u) {
+        units >>= 1u;
+        idx++;
+    }
+    return idx;
+}
+
+static void kira_nt_freelist_init(kira_nt_freelist_t *fl, uint32_t arena_bins_size) {
+    if (!fl) {
+        return;
+    }
+    memset(fl, 0, sizeof(*fl));
+    fl->arena_bins_size = arena_bins_size;
+}
+
+static void kira_nt_freelist_free(kira_nt_freelist_t *fl) {
+    if (!fl) {
+        return;
+    }
+    for (uint32_t i = 0u; i < KIRA_NT_FREE_DISPLAY_SIZE; ++i) {
+        free(fl->bins[i].items);
+    }
+    memset(fl, 0, sizeof(*fl));
+}
+
+/*
+ * Contract: kira_nt_freelist_insert
+ *   requires:   fl != NULL; cell_off and cell_size are 8-byte aligned; cell_size >= 8;
+ *               cell_off + cell_size <= fl->arena_bins_size without wrap.
+ *   ensures:    inserts (cell_off, cell_size) into its segregated bin and updates
+ *               free_summary, total_entries, and total_free_bytes. Rejects overlaps
+ *               or out-of-bounds cells.
+ *   terminates: bounded by bin count.
+ *   effects:    may realloc bin items; mutates *fl.
+ */
+static int kira_nt_freelist_insert(kira_nt_freelist_t *fl,
+                                   uint32_t cell_off, uint32_t cell_size) {
+    if (!fl || cell_size < KIRA_NT_FREE_MIN_CELL ||
+        (cell_off & 7u) != 0u || (cell_size & 7u) != 0u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (cell_off > fl->arena_bins_size || cell_size > fl->arena_bins_size - cell_off) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t bin_idx = kira_nt_freelist_bin_index(cell_size);
+    kira_nt_freelist_bin_t *b = &fl->bins[bin_idx];
+
+    /* Coalesce-safe overlap check within the target bin */
+    uint32_t new_end = cell_off + cell_size;
+    for (uint32_t i = 0u; i < b->count; ++i) {
+        uint32_t ex_off = b->items[i].cell_off;
+        uint32_t ex_end = ex_off + b->items[i].cell_size;
+        if (cell_off < ex_end && ex_off < new_end) {
+            return KIRA_REG_ERR_IO;
+        }
+    }
+
+    if (b->count == b->cap) {
+        uint32_t next_cap = (b->cap == 0u) ? 8u : (b->cap <= UINT32_MAX / 2u ? b->cap * 2u : 0u);
+        if (next_cap == 0u || sizeof(kira_nt_freelist_entry_t) > SIZE_MAX / (size_t)next_cap) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        kira_nt_freelist_entry_t *next = (kira_nt_freelist_entry_t *)realloc(
+            b->items, (size_t)next_cap * sizeof(kira_nt_freelist_entry_t));
+        if (!next) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+        b->items = next;
+        b->cap = next_cap;
+    }
+
+    b->items[b->count].cell_off = cell_off;
+    b->items[b->count].cell_size = cell_size;
+    b->count++;
+    fl->free_summary |= (1u << bin_idx);
+    fl->total_entries++;
+    fl->total_free_bytes += (uint64_t)cell_size;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: kira_nt_freelist_remove
+ *   requires:   fl != NULL; cell_size >= 8.
+ *   ensures:    removes exact (cell_off, cell_size) entry for coalesce-safe updates.
+ *   terminates: bounded by target bin count.
+ *   effects:    mutates *fl.
+ */
+static int kira_nt_freelist_remove(kira_nt_freelist_t *fl,
+                                   uint32_t cell_off, uint32_t cell_size) {
+    if (!fl || cell_size < KIRA_NT_FREE_MIN_CELL) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    uint32_t bin_idx = kira_nt_freelist_bin_index(cell_size);
+    kira_nt_freelist_bin_t *b = &fl->bins[bin_idx];
+    for (uint32_t i = 0u; i < b->count; ++i) {
+        if (b->items[i].cell_off == cell_off && b->items[i].cell_size == cell_size) {
+            b->count--;
+            if (i < b->count) {
+                b->items[i] = b->items[b->count];
+            }
+            if (b->count == 0u) {
+                fl->free_summary &= ~(1u << bin_idx);
+            }
+            if (fl->total_entries > 0u) {
+                fl->total_entries--;
+            }
+            if (fl->total_free_bytes >= (uint64_t)cell_size) {
+                fl->total_free_bytes -= (uint64_t)cell_size;
+            }
+            return KIRA_REG_OK;
+        }
+    }
+    return KIRA_REG_ERR_NOT_FOUND;
+}
+
+/*
+ * Contract: kira_nt_freelist_alloc
+ *   requires:   fl != NULL && out_cell_off != NULL && req_size > 0; out_cell_size may be NULL.
+ *   ensures:    rounds req_size up to 8-byte alignment (min 8), finds first-fit cell >=
+ *               aligned_req across non-empty bins via free_summary bitmap, removes it,
+ *               and re-inserts any split remainder >= 8 bytes so interior space is preserved.
+ *   terminates: bounded by 24 bins and target bin scan.
+ *   effects:    mutates *fl and writes *out_cell_off (and *out_cell_size if non-NULL).
+ */
+static int kira_nt_freelist_alloc(kira_nt_freelist_t *fl, uint32_t req_size,
+                                  uint32_t *out_cell_off, uint32_t *out_cell_size) {
+    if (!fl || !out_cell_off || req_size == 0u) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    if (req_size > UINT32_MAX - 7u) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    uint32_t aligned = (req_size + 7u) & ~7u;
+    if (aligned < KIRA_NT_FREE_MIN_CELL) {
+        aligned = KIRA_NT_FREE_MIN_CELL;
+    }
+    uint32_t start_bin = kira_nt_freelist_bin_index(aligned);
+    for (uint32_t bi = start_bin; bi < KIRA_NT_FREE_DISPLAY_SIZE; ++bi) {
+        if ((fl->free_summary & (1u << bi)) == 0u) {
+            continue;
+        }
+        kira_nt_freelist_bin_t *b = &fl->bins[bi];
+        for (uint32_t i = 0u; i < b->count; ++i) {
+            if (b->items[i].cell_size >= aligned) {
+                uint32_t found_off = b->items[i].cell_off;
+                uint32_t found_sz = b->items[i].cell_size;
+                b->count--;
+                if (i < b->count) {
+                    b->items[i] = b->items[b->count];
+                }
+                if (b->count == 0u) {
+                    fl->free_summary &= ~(1u << bi);
+                }
+                if (fl->total_entries > 0u) {
+                    fl->total_entries--;
+                }
+                if (fl->total_free_bytes >= (uint64_t)found_sz) {
+                    fl->total_free_bytes -= (uint64_t)found_sz;
+                }
+
+                uint32_t rem = found_sz - aligned;
+                if (rem >= KIRA_NT_FREE_MIN_CELL) {
+                    if (kira_nt_freelist_insert(fl, found_off + aligned, rem) != KIRA_REG_OK) {
+                        /* Restore original cell if split re-insert failed */
+                        (void)kira_nt_freelist_insert(fl, found_off, found_sz);
+                        return KIRA_REG_ERR_NOMEM;
+                    }
+                    found_sz = aligned;
+                }
+                *out_cell_off = found_off;
+                if (out_cell_size) {
+                    *out_cell_size = found_sz;
+                }
+                return KIRA_REG_OK;
+            }
+        }
+    }
+    return KIRA_REG_ERR_NOT_FOUND;
+}
+
+/* =========================================================================
+ * Refcounted CM_KEY_SECURITY ('sk' / 0x6B73) Dedup Cache (FNV-1a64 + memcmp)
+ * ========================================================================= */
+
+#define KIRA_NT_SK_SIG       0x6B73u /* "sk" LE */
+#define KIRA_NT_SK_HDR_BYTES 20u     /* sig(2)+res(2)+flink(4)+blink(4)+refcnt(4)+desclen(4) */
+
+typedef struct {
+    uint64_t hash;
+    uint32_t cell_off;
+    uint32_t ref_count;
+    uint32_t desc_len;
+    uint8_t *desc_bytes;
+} kira_nt_sk_entry_t;
+
+typedef struct {
+    kira_nt_sk_entry_t *entries;
+    uint32_t            count;
+    uint32_t            cap;
+    uint64_t            hit_count;
+    uint64_t            miss_count;
+    uint64_t            collision_count;
+} kira_nt_sk_cache_t;
+
+static uint64_t kira_nt_sk_fnv1a64(const uint8_t *data, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return (h == 0u) ? 1u : h;
+}
+
+static void kira_nt_sk_cache_init(kira_nt_sk_cache_t *cache) {
+    if (!cache) {
+        return;
+    }
+    memset(cache, 0, sizeof(*cache));
+}
+
+static void kira_nt_sk_cache_free(kira_nt_sk_cache_t *cache) {
+    if (!cache) {
+        return;
+    }
+    for (uint32_t i = 0u; i < cache->count; ++i) {
+        free(cache->entries[i].desc_bytes);
+    }
+    free(cache->entries);
+    memset(cache, 0, sizeof(*cache));
+}
+
+/*
+ * Contract: kira_nt_sk_validate_cell
+ *   requires:   cell_bytes != NULL when cell_len > 0; out_desc_len may be NULL.
+ *   ensures:    validates CM_KEY_SECURITY signature (0x6B73) and descriptor bounds
+ *               (KIRA_NT_SK_HDR_BYTES + desc_len <= cell_len).
+ *   terminates: O(1).
+ *   effects:    writes *out_desc_len if non-NULL.
+ */
+static int kira_nt_sk_validate_cell(const uint8_t *cell_bytes, size_t cell_len,
+                                    uint32_t *out_desc_len) {
+    if (!cell_bytes || cell_len < (size_t)KIRA_NT_SK_HDR_BYTES) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    uint16_t sig = reg_read_le16(cell_bytes + 0u);
+    if (sig != KIRA_NT_SK_SIG) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    uint32_t desc_len = reg_read_le32(cell_bytes + 16u);
+    if (desc_len == 0u || (size_t)desc_len > cell_len - (size_t)KIRA_NT_SK_HDR_BYTES) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    if (out_desc_len) {
+        *out_desc_len = desc_len;
+    }
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: kira_nt_sk_cache_intern
+ *   requires:   cache != NULL && desc_bytes != NULL && desc_len > 0 && out_cell_off != NULL.
+ *   ensures:    hashes desc_bytes with FNV-1a64 and verifies exact byte equality via memcmp.
+ *               On hit, increments ref_count and returns canonical cached cell_off.
+ *               On miss, copies desc_bytes into cache with ref_count = 1.
+ *   terminates: O(cache->count).
+ *   effects:    may allocate/realloc cache storage; mutates *cache, *out_cell_off, *out_dedup_hit.
+ */
+static int kira_nt_sk_cache_intern(kira_nt_sk_cache_t *cache, uint32_t cell_off,
+                                   const uint8_t *desc_bytes, uint32_t desc_len,
+                                   uint32_t *out_cell_off, bool *out_dedup_hit) {
+    if (!cache || !desc_bytes || desc_len == 0u || !out_cell_off) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    uint64_t h = kira_nt_sk_fnv1a64(desc_bytes, (size_t)desc_len);
+    for (uint32_t i = 0u; i < cache->count; ++i) {
+        kira_nt_sk_entry_t *e = &cache->entries[i];
+        if (e->hash == h) {
+            if (e->desc_len == desc_len &&
+                memcmp(e->desc_bytes, desc_bytes, (size_t)desc_len) == 0) {
+                if (e->ref_count == UINT32_MAX) {
+                    return KIRA_REG_ERR_OVERFLOW;
+                }
+                e->ref_count++;
+                cache->hit_count++;
+                *out_cell_off = e->cell_off;
+                if (out_dedup_hit) {
+                    *out_dedup_hit = true;
+                }
+                return KIRA_REG_OK;
+            }
+            cache->collision_count++;
+        }
+    }
+
+    if (cache->count == cache->cap) {
+        uint32_t next_cap = (cache->cap == 0u)
+                                ? 16u
+                                : (cache->cap <= UINT32_MAX / 2u ? cache->cap * 2u : 0u);
+        if (next_cap == 0u || sizeof(kira_nt_sk_entry_t) > SIZE_MAX / (size_t)next_cap) {
+            return KIRA_REG_ERR_OVERFLOW;
+        }
+        kira_nt_sk_entry_t *next = (kira_nt_sk_entry_t *)realloc(
+            cache->entries, (size_t)next_cap * sizeof(kira_nt_sk_entry_t));
+        if (!next) {
+            return KIRA_REG_ERR_NOMEM;
+        }
+        cache->entries = next;
+        cache->cap = next_cap;
+    }
+
+    uint8_t *copy = (uint8_t *)malloc((size_t)desc_len);
+    if (!copy) {
+        return KIRA_REG_ERR_NOMEM;
+    }
+    memcpy(copy, desc_bytes, (size_t)desc_len);
+
+    kira_nt_sk_entry_t *slot = &cache->entries[cache->count++];
+    slot->hash = h;
+    slot->cell_off = cell_off;
+    slot->ref_count = 1u;
+    slot->desc_len = desc_len;
+    slot->desc_bytes = copy;
+    cache->miss_count++;
+    *out_cell_off = cell_off;
+    if (out_dedup_hit) {
+        *out_dedup_hit = false;
+    }
+    return KIRA_REG_OK;
+}
+
+static int kira_nt_sk_cache_release(kira_nt_sk_cache_t *cache, uint32_t cell_off) {
+    if (!cache) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    for (uint32_t i = 0u; i < cache->count; ++i) {
+        if (cache->entries[i].cell_off == cell_off) {
+            cache->entries[i].ref_count--;
+            if (cache->entries[i].ref_count == 0u) {
+                free(cache->entries[i].desc_bytes);
+                cache->count--;
+                if (i < cache->count) {
+                    cache->entries[i] = cache->entries[cache->count];
+                }
+            }
+            return KIRA_REG_OK;
+        }
+    }
+    return KIRA_REG_ERR_NOT_FOUND;
 }
 
 #define KIRA_NT_IDX_SIG_IR        0x6972u /* 'ir' / "ri" index root */
@@ -7882,6 +8455,41 @@ int kira_hive_v2_selftest(void) {
         return -42;
     }
 
+    /* Layer-3 selftest 3: recover_to_arena + atomic temp/fdatasync/rename/dir-fsync persist */
+    {
+        kira_huge_buf_t rec_arena;
+        memset(&rec_arena, 0, sizeof(rec_arena));
+        kira_nt_recovery_receipt_t rec_r;
+        memset(&rec_r, 0, sizeof(rec_r));
+        char rec_path[96];
+        int rn = snprintf(rec_path, sizeof(rec_path),
+                          "/tmp/kira_nt_recover_selftest_%lu.hiv", (unsigned long)getpid());
+        if (rn <= 0 || (size_t)rn >= sizeof(rec_path) ||
+            kira_nt_hive_recover_to_arena(nt_clean, 8192u, nt_log, 1536u,
+                                          &rec_arena, rec_path, &rec_r) != KIRA_REG_OK ||
+            !rec_arena.ptr || rec_r.anomaly_i8 >= 64 || rec_r.log_replayed != 1u ||
+            rec_r.crc32c_post != krgr.crc32c_post) {
+            (void)unlink(rec_path);
+            kira_huge_free(&rec_arena);
+            kira_huge_free(&nt_clean_h);
+            kira_huge_free(&nt_log_h);
+            kira_huge_free(&nt_buf_h);
+            return -67;
+        }
+        struct stat rec_st;
+        bool rec_file_ok = (stat(rec_path, &rec_st) == 0 && (size_t)rec_st.st_size == 8192u);
+        (void)unlink(rec_path);
+        kira_huge_free(&rec_arena);
+        if (!rec_file_ok ||
+            kira_nt_hive_recover_to_arena(nt_clean, 8192u, nt_log, 1536u,
+                                          &rec_arena, "/tmp/../escape.hiv", &rec_r) != KIRA_REG_ERR_ARGS) {
+            kira_huge_free(&nt_clean_h);
+            kira_huge_free(&nt_log_h);
+            kira_huge_free(&nt_buf_h);
+            return -68;
+        }
+    }
+
     /* Truncated NT .LOG must fail closed with anomaly_i8 = 127 and zero partial state */
     memset(&krgr, 0, sizeof(krgr));
     if (kira_nt_hive_recover_and_verify(nt_clean, 8192u, nt_log, 1535u, &krgr) == KIRA_REG_OK ||
@@ -8168,6 +8776,64 @@ int kira_hive_v2_selftest(void) {
         reg_nt_arena_free(&nt_arena);
         return -64;
     }
+
+    /* Layer-3 selftest 1: 24-bin segregated free-list index */
+    kira_nt_freelist_t fl;
+    kira_nt_freelist_init(&fl, 4096u);
+    uint32_t fl_off = KIRA_NT_FREE_INVALID_OFF;
+    uint32_t fl_sz = 0u;
+    if (kira_nt_freelist_insert(&fl, 32u, 64u) != KIRA_REG_OK ||
+        kira_nt_freelist_insert(&fl, 128u, 256u) != KIRA_REG_OK ||
+        kira_nt_freelist_insert(&fl, 33u, 16u) != KIRA_REG_ERR_ARGS ||
+        kira_nt_freelist_insert(&fl, 4088u, 16u) != KIRA_REG_ERR_OVERFLOW ||
+        kira_nt_freelist_insert(&fl, 40u, 64u) != KIRA_REG_ERR_IO ||
+        fl.total_entries != 2u || fl.total_free_bytes != 320u ||
+        fl.free_summary == 0u ||
+        kira_nt_freelist_alloc(&fl, 24u, &fl_off, &fl_sz) != KIRA_REG_OK ||
+        fl_off != 32u || fl_sz != 24u || fl.total_free_bytes != 296u ||
+        kira_nt_freelist_remove(&fl, 128u, 256u) != KIRA_REG_OK ||
+        fl.total_free_bytes != 40u) {
+        kira_nt_freelist_free(&fl);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -65;
+    }
+    kira_nt_freelist_free(&fl);
+
+    /* Layer-3 selftest 2: refcounted CM_KEY_SECURITY ('sk' / 0x6B73) dedup cache */
+    uint8_t sk_cell[32];
+    memset(sk_cell, 0, sizeof(sk_cell));
+    sk_cell[0] = (uint8_t)(KIRA_NT_SK_SIG & 0xFFu);
+    sk_cell[1] = (uint8_t)((KIRA_NT_SK_SIG >> 8) & 0xFFu);
+    reg_write_le32(sk_cell + 16u, 8u);
+    memcpy(sk_cell + KIRA_NT_SK_HDR_BYTES, tx_orig_pat, 8u);
+    uint8_t sk_desc2[8] = { 0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u };
+    uint32_t sk_desc_len = 0u;
+    uint32_t sk_out_off = 0u;
+    bool sk_hit = false;
+    kira_nt_sk_cache_t sk_cache;
+    kira_nt_sk_cache_init(&sk_cache);
+    if (kira_nt_sk_validate_cell(sk_cell, sizeof(sk_cell), &sk_desc_len) != KIRA_REG_OK ||
+        sk_desc_len != 8u ||
+        kira_nt_sk_validate_cell(sk_cell, 16u, &sk_desc_len) != KIRA_REG_ERR_SYNTAX ||
+        kira_nt_sk_cache_intern(&sk_cache, 0x100u, tx_orig_pat, 8u, &sk_out_off, &sk_hit) != KIRA_REG_OK ||
+        sk_hit || sk_out_off != 0x100u ||
+        kira_nt_sk_cache_intern(&sk_cache, 0x200u, tx_orig_pat, 8u, &sk_out_off, &sk_hit) != KIRA_REG_OK ||
+        !sk_hit || sk_out_off != 0x100u || sk_cache.hit_count != 1u ||
+        kira_nt_sk_cache_intern(&sk_cache, 0x300u, sk_desc2, 8u, &sk_out_off, &sk_hit) != KIRA_REG_OK ||
+        sk_hit || sk_cache.count != 2u ||
+        kira_nt_sk_cache_release(&sk_cache, 0x100u) != KIRA_REG_OK ||
+        sk_cache.count != 2u ||
+        kira_nt_sk_cache_release(&sk_cache, 0x100u) != KIRA_REG_OK ||
+        sk_cache.count != 1u) {
+        kira_nt_sk_cache_free(&sk_cache);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -66;
+    }
+    kira_nt_sk_cache_free(&sk_cache);
 
     reg_nt_mutlog_free(&mlog);
     reg_nt_lh_index_free(&lh_idx);

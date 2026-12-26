@@ -3383,6 +3383,211 @@ int kira_gm_wait_boost_step_l3(kira_gm_wait_boost_state_t *st,
     return KIRA_GM_OK;
 }
 
+/* --- Study 157 Q3 Layer-3: Aggregate Job-Object Scheduling Ledger --- */
+
+#define KIRA_GM_JOB_DEFAULT_SCHED_CLS   5u
+#define KIRA_GM_JOB_SCAN_BUDGET_DEFAULT 16u
+#define KIRA_GM_JOB_SCAN_BUDGET_MAX     64u
+#define KIRA_GM_JOB_PRIO_CLASS_IDLE     1u
+
+typedef struct kira_gm_job_ledger {
+    uint64_t seq;
+    uint64_t proof_digest;
+    uint64_t job_time_ns;
+    uint64_t job_time_limit_ns;
+    uint64_t proc_time_limit_ns;
+    uint64_t last_proc_time_ns;
+    uint32_t active_process_count;
+    uint32_t active_process_limit;
+    uint32_t total_processes_seen;
+    uint32_t scan_budget_used;
+    uint32_t scan_budget_cap;
+    uint32_t eevdf_slice_ns;
+    uint8_t  scheduling_class;
+    uint8_t  prio_class;
+    int8_t   lsm_guard_i8;
+    bool     has_sched_priv;
+    bool     disable_quantum_req;
+    bool     disable_quantum_eff;
+    bool     job_limit_hit;
+    bool     proc_limit_hit;
+    bool     active_limit_hit;
+    bool     scan_exhausted;
+    uint8_t  reserved[6];
+} kira_gm_job_ledger_t;
+
+_Static_assert(sizeof(kira_gm_job_ledger_t) <= 128u,
+               "kira_gm_job_ledger_t must fit within 128 bytes");
+
+/*
+ * Contract: kira_gm_job_ledger_step_l3
+ *   requires:   ledger != NULL, ledger->seq < UINT64_MAX,
+ *               ledger->scheduling_class <= KIRA_GM_SCHED_CLASS_MAX (0..9),
+ *               (ledger->scheduling_class <= KIRA_GM_JOB_DEFAULT_SCHED_CLS || ledger->has_sched_priv),
+ *               ledger->scan_budget_cap <= KIRA_GM_JOB_SCAN_BUDGET_MAX,
+ *               (ledger->active_process_limit == 0 || ledger->active_process_count <= ledger->active_process_limit),
+ *               proc_delta >= 0 or (uint64_t)(-(int64_t)proc_delta) <= ledger->active_process_count.
+ *   ensures:    pure ISO C11 (0 heap, 0 float, sizeof(*ledger) <= 128, stack < 4 KiB, no 4 MiB cap);
+ *               leaves *ledger unchanged on KIRA_GM_ERR_INVALID;
+ *               enforces ActiveProcessLimit (refuses admission beyond limit with active_limit_hit = true);
+ *               performs saturating folded JobTime/ProcessTime accounting (including exited_proc_time_ns);
+ *               prohibits disable_quantum_eff for IDLE priority class, thermal_i8 >= 64, or exceeded time limits;
+ *               bounds ready-queue scan work to scan_budget_cap (default KIRA_GM_JOB_SCAN_BUDGET_DEFAULT);
+ *               computes 0-float INT8 lsm_guard_i8 in [0, 127], chains FNV-1a64 proof_digest, and bumps seq.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *ledger only on KIRA_GM_OK.
+ */
+int kira_gm_job_ledger_step_l3(kira_gm_job_ledger_t *ledger,
+                               int32_t proc_delta,
+                               uint64_t proc_time_delta_ns,
+                               uint64_t exited_proc_time_ns,
+                               uint32_t pending_ready_count,
+                               int8_t thermal_i8) {
+    if (ledger == NULL || ledger->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (ledger->scheduling_class > KIRA_GM_SCHED_CLASS_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (ledger->scheduling_class > KIRA_GM_JOB_DEFAULT_SCHED_CLS &&
+        !ledger->has_sched_priv) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (ledger->scan_budget_cap > KIRA_GM_JOB_SCAN_BUDGET_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (ledger->active_process_limit > 0u &&
+        ledger->active_process_count > ledger->active_process_limit) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (proc_delta < 0 &&
+        (uint64_t)(-(int64_t)proc_delta) > (uint64_t)ledger->active_process_count) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    /* ActiveProcessLimit enforcement */
+    uint32_t next_active = ledger->active_process_count;
+    uint32_t next_total_seen = ledger->total_processes_seen;
+    bool active_hit = false;
+
+    if (proc_delta > 0) {
+        uint64_t add = (uint64_t)proc_delta;
+        uint64_t cand = (uint64_t)ledger->active_process_count + add;
+        if (ledger->active_process_limit > 0u &&
+            cand > (uint64_t)ledger->active_process_limit) {
+            active_hit = true;
+        } else if (cand > (uint64_t)UINT32_MAX) {
+            next_active = UINT32_MAX;
+            active_hit = true;
+        } else {
+            next_active = (uint32_t)cand;
+            if ((uint64_t)next_total_seen > (uint64_t)UINT32_MAX - add) {
+                next_total_seen = UINT32_MAX;
+            } else {
+                next_total_seen += (uint32_t)add;
+            }
+        }
+    } else if (proc_delta < 0) {
+        uint64_t sub = (uint64_t)(-(int64_t)proc_delta);
+        next_active = (uint32_t)((uint64_t)ledger->active_process_count - sub);
+    }
+
+    /* Saturating folded JobTime / ProcessTime accounting */
+    uint64_t next_proc_time =
+        (ledger->last_proc_time_ns > UINT64_MAX - proc_time_delta_ns)
+            ? UINT64_MAX
+            : (ledger->last_proc_time_ns + proc_time_delta_ns);
+
+    uint64_t folded_delta =
+        (proc_time_delta_ns > UINT64_MAX - exited_proc_time_ns)
+            ? UINT64_MAX
+            : (proc_time_delta_ns + exited_proc_time_ns);
+
+    uint64_t next_job_time =
+        (ledger->job_time_ns > UINT64_MAX - folded_delta)
+            ? UINT64_MAX
+            : (ledger->job_time_ns + folded_delta);
+
+    bool job_hit = (ledger->job_time_limit_ns > 0ULL) &&
+                   (next_job_time > ledger->job_time_limit_ns);
+    bool proc_hit = (ledger->proc_time_limit_ns > 0ULL) &&
+                    (next_proc_time > ledger->proc_time_limit_ns);
+
+    /* IDLE-class disable_quantum_eff prohibition (and throttle/limit guards) */
+    bool is_idle_class = (ledger->prio_class == KIRA_GM_JOB_PRIO_CLASS_IDLE);
+    bool thermal_throttled = (thermal_i8 >= (int8_t)KIRA_GM_QSTEP_THERMAL_THROTTLE_I8);
+    bool disable_eff = ledger->disable_quantum_req &&
+                       !is_idle_class &&
+                       !thermal_throttled &&
+                       !job_hit &&
+                       !proc_hit;
+
+    /* Bounded ready-queue scan budget */
+    uint32_t scan_cap = (ledger->scan_budget_cap > 0u)
+        ? ledger->scan_budget_cap
+        : KIRA_GM_JOB_SCAN_BUDGET_DEFAULT;
+    uint32_t scan_used = (pending_ready_count > scan_cap)
+        ? scan_cap
+        : pending_ready_count;
+    bool scan_exhausted = (pending_ready_count > scan_cap);
+
+    uint32_t slice_ns = k_kira_gm_eevdf_slice_ms[ledger->scheduling_class] * 1000000u;
+
+    /* 0-float INT8 LSM guard score in [0, 127] */
+    int32_t tp = (thermal_i8 < 0) ? 0 : (int32_t)thermal_i8;
+    int32_t guard_i32 = tp
+        + (job_hit ? 32 : 0)
+        + (proc_hit ? 24 : 0)
+        + (active_hit ? 16 : 0)
+        + (scan_exhausted ? 8 : 0)
+        + ((is_idle_class && ledger->disable_quantum_req) ? 16 : 0);
+    if (guard_i32 > 127) {
+        guard_i32 = 127;
+    } else if (guard_i32 < 0) {
+        guard_i32 = 0;
+    }
+
+    uint64_t h = (ledger->seq == 0ULL && ledger->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : ledger->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, ledger->seq);
+    h = kira_gm_fnv1a64_u32(h, (uint32_t)proc_delta);
+    h = kira_gm_fnv1a64_u32(h, next_active);
+    h = kira_gm_fnv1a64_u32(h, next_total_seen);
+    h = kira_gm_fnv1a64_u64(h, next_job_time);
+    h = kira_gm_fnv1a64_u64(h, next_proc_time);
+    h = kira_gm_fnv1a64_u64(h, exited_proc_time_ns);
+    h = kira_gm_fnv1a64_u32(h, slice_ns);
+    h = kira_gm_fnv1a64_u32(h, scan_used);
+    h = kira_gm_fnv1a64_byte(h, ledger->scheduling_class);
+    h = kira_gm_fnv1a64_byte(h, ledger->prio_class);
+    h = kira_gm_fnv1a64_byte(h, ledger->has_sched_priv ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, ledger->disable_quantum_req ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, disable_eff ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, job_hit ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, proc_hit ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, active_hit ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, scan_exhausted ? 1u : 0u);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)thermal_i8);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)guard_i32);
+
+    ledger->job_time_ns = next_job_time;
+    ledger->last_proc_time_ns = next_proc_time;
+    ledger->active_process_count = next_active;
+    ledger->total_processes_seen = next_total_seen;
+    ledger->scan_budget_used = scan_used;
+    ledger->eevdf_slice_ns = slice_ns;
+    ledger->lsm_guard_i8 = (int8_t)guard_i32;
+    ledger->disable_quantum_eff = disable_eff;
+    ledger->job_limit_hit = job_hit;
+    ledger->proc_limit_hit = proc_hit;
+    ledger->active_limit_hit = active_hit;
+    ledger->scan_exhausted = scan_exhausted;
+    ledger->proof_digest = h;
+    ledger->seq += 1ULL;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -3859,6 +4064,79 @@ int main(void) {
         GM_ST_ASSERT(th.boost_suppressed && !th.round_trip_active &&
                      th.cur_prio == th.base_prio &&
                      th.lsm_guard_i8 >= 64 && th.lsm_guard_i8 <= 127);
+    }
+
+    /* 12. Study 157 Q3 Layer-3: Aggregate Job-Object scheduling ledger */
+    {
+        kira_gm_job_ledger_t base = {
+            .seq = 0ULL,
+            .proof_digest = 0ULL,
+            .job_time_ns = 0ULL,
+            .job_time_limit_ns = 10000000ULL,
+            .proc_time_limit_ns = 6000000ULL,
+            .last_proc_time_ns = 0ULL,
+            .active_process_count = 0u,
+            .active_process_limit = 2u,
+            .total_processes_seen = 0u,
+            .scan_budget_used = 0u,
+            .scan_budget_cap = 8u,
+            .eevdf_slice_ns = 0u,
+            .scheduling_class = KIRA_GM_JOB_DEFAULT_SCHED_CLS,
+            .prio_class = 2u,
+            .lsm_guard_i8 = 0,
+            .has_sched_priv = false,
+            .disable_quantum_req = true,
+            .disable_quantum_eff = false,
+            .job_limit_hit = false,
+            .proc_limit_hit = false,
+            .active_limit_hit = false,
+            .scan_exhausted = false
+        };
+        kira_gm_job_ledger_t jb = base;
+
+        /* Fail-closed validation & scheduling_class > 5 privilege gate */
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(NULL, 1, 0ULL, 0ULL, 0u, 20) == KIRA_GM_ERR_INVALID);
+        jb.scheduling_class = KIRA_GM_JOB_DEFAULT_SCHED_CLS + 1u;
+        kira_gm_job_ledger_t snap = jb;
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&jb, 1, 0ULL, 0ULL, 0u, 20) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(memcmp(&jb, &snap, sizeof(jb)) == 0);
+
+        /* Normal admit + folded time + allowed disable_quantum_eff + bounded scan_budget */
+        jb = base;
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&jb, 2, 4000000ULL, 2000000ULL, 12u, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(jb.active_process_count == 2u && jb.total_processes_seen == 2u &&
+                     !jb.active_limit_hit &&
+                     jb.job_time_ns == 6000000ULL && jb.last_proc_time_ns == 4000000ULL &&
+                     !jb.job_limit_hit && !jb.proc_limit_hit &&
+                     jb.disable_quantum_eff &&
+                     jb.scan_budget_used == 8u && jb.scan_exhausted &&
+                     jb.seq == 1ULL && jb.proof_digest != 0ULL);
+
+        /* ActiveProcessLimit rejects admission beyond limit */
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&jb, 1, 0ULL, 0ULL, 4u, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(jb.active_process_count == 2u && jb.active_limit_hit &&
+                     jb.scan_budget_used == 4u && !jb.scan_exhausted && jb.seq == 2ULL);
+
+        /* IDLE-class prohibits disable_quantum_eff */
+        kira_gm_job_ledger_t idle_jb = base;
+        idle_jb.prio_class = KIRA_GM_JOB_PRIO_CLASS_IDLE;
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&idle_jb, 1, 1000ULL, 0ULL, 1u, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(!idle_jb.disable_quantum_eff && idle_jb.lsm_guard_i8 >= 0 &&
+                     idle_jb.lsm_guard_i8 <= 127);
+
+        /* Saturating JobTime/ProcessTime overflow + limit-hit blocks disable_quantum_eff */
+        kira_gm_job_ledger_t sat = base;
+        sat.job_time_ns = UINT64_MAX - 10ULL;
+        sat.last_proc_time_ns = UINT64_MAX - 5ULL;
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&sat, 1, 100ULL, 50ULL, 0u, 20) == KIRA_GM_OK);
+        GM_ST_ASSERT(sat.job_time_ns == UINT64_MAX && sat.last_proc_time_ns == UINT64_MAX &&
+                     sat.job_limit_hit && sat.proc_limit_hit && !sat.disable_quantum_eff);
+
+        /* Deterministic FNV-1a64 replay digest */
+        kira_gm_job_ledger_t ra = base, rb = base;
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&ra, 1, 2500000ULL, 500000ULL, 3u, 15) == KIRA_GM_OK);
+        GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&rb, 1, 2500000ULL, 500000ULL, 3u, 15) == KIRA_GM_OK);
+        GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.proof_digest != 0ULL);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

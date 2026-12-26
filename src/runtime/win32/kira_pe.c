@@ -1563,11 +1563,13 @@ static int validate_basereloc_directory(const uint8_t *buf, size_t len, const ki
                 if (!basereloc_type_spec(rel_type, &width, &align_mask)) {
                     return KIRA_PE_ERR_OPT_HEADER;
                 }
-                (void)align_mask;
                 if (page_rva > UINT32_MAX - rel_off) {
                     return KIRA_PE_ERR_OPT_HEADER;
                 }
                 uint32_t target_rva = page_rva + rel_off;
+                if ((target_rva & align_mask) != 0U) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
                 if (info->size_of_image < width ||
                     target_rva > info->size_of_image - width) {
                     return KIRA_PE_ERR_OPT_HEADER;
@@ -4999,6 +5001,819 @@ static int kira_pe_stream_map_file(const char *path,
 }
 
 /* -------------------------------------------------------------------------- */
+/* Staged W^X relocation, delay-load binder, TLS lifecycle & runtime proof    */
+/* -------------------------------------------------------------------------- */
+
+typedef enum {
+    KIRA_PE_RT_PHASE_PARSED     = 0,
+    KIRA_PE_RT_PHASE_RELOCATED  = 1,
+    KIRA_PE_RT_PHASE_IAT_FROZEN = 2,
+    KIRA_PE_RT_PHASE_TLS_READY  = 3,
+    KIRA_PE_RT_PHASE_WX_SEALED  = 4
+} kira_pe_rt_phase_t;
+
+#define KIRA_PE_DL_ATTR_RVA          0x0001U
+#define KIRA_PE_DL_FLAG_CFG_CHECKED  0x0002U
+#define KIRA_PE_DL_FLAG_HAS_UNLOAD   0x0004U
+#define KIRA_PE_DL_FLAG_BOUND        0x0008U
+
+#define KIRA_PE_TLS_REASON_DETACH    0U
+#define KIRA_PE_TLS_REASON_ATTACH    1U
+
+#define KIRA_PE_RT_MAX_DELAY_SLOTS   64U
+#define KIRA_PE_RT_MAX_TLS_MODULES   16U
+#define KIRA_PE_RT_MAX_TLS_CALLBACKS 32U
+
+typedef struct {
+    char     dll_name[KIRA_PE_DLL_NAME_MAX];
+    uint32_t attrs;
+    uint32_t flags;
+    uint32_t phmod_rva;
+    uint32_t iat_rva;
+    uint32_t int_rva;
+    uint32_t bound_iat_rva;
+    uint32_t unload_iat_rva;
+    uint32_t thunk_count;
+    uint64_t slot_digest;
+} kira_pe_delay_slot_record_t;
+
+typedef struct {
+    uint32_t module_index;
+    uint32_t tls_index;
+    uint32_t raw_start_rva;
+    uint32_t raw_end_rva;
+    uint32_t index_rva;
+    uint32_t callback_count;
+    uint32_t callback_rvas[KIRA_PE_RT_MAX_TLS_CALLBACKS];
+    uint32_t flags;
+    uint64_t module_digest;
+} kira_pe_tls_slot_record_t;
+
+typedef struct {
+    uint32_t module_index;
+    uint32_t callback_rva;
+    uint32_t reason;
+} kira_pe_tls_schedule_entry_t;
+
+typedef struct {
+    kira_pe_rt_phase_t phase;
+    uint32_t           relocs_applied;
+    uint32_t           delay_slot_count;
+    uint32_t           tls_module_count;
+    int8_t             lsm_guard_score_i8;
+    uint8_t            mseal_applied;
+    uint8_t            relocs_stripped;
+    uint8_t            reserved;
+    uint32_t           crc32_digest;
+    uint64_t           fnv1a_chain_digest;
+} kira_pe_rt_proof_t;
+
+/*
+ * Contract: kira_pe_rt_fnv1a64_bytes
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    updates FNV-1a 64-bit hash over data[0 .. len) with zero float.
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_rt_fnv1a64_bytes(uint64_t h, const uint8_t *data, size_t len) {
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_pe_rt_fnv1a64_u64
+ *   requires:   true.
+ *   ensures:    mixes v in little-endian byte order into FNV-1a 64-bit hash h.
+ *   terminates: constant time (8 bytes).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_rt_fnv1a64_u64(uint64_t h, uint64_t v) {
+    uint8_t b[8];
+    wr_u64_le(b, 0U, v);
+    return kira_pe_rt_fnv1a64_bytes(h, b, sizeof(b));
+}
+
+/*
+ * Contract: kira_pe_rt_fnv1a64_u32
+ *   requires:   true.
+ *   ensures:    mixes v in little-endian byte order into FNV-1a 64-bit hash h.
+ *   terminates: constant time (4 bytes).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_rt_fnv1a64_u32(uint64_t h, uint32_t v) {
+    uint8_t b[4];
+    wr_u32_le(b, 0U, v);
+    return kira_pe_rt_fnv1a64_bytes(h, b, sizeof(b));
+}
+
+/*
+ * Contract: kira_pe_rt_ranges_overlap
+ *   requires:   size_a > 0 && size_b > 0 and neither range wraps uint32_t.
+ *   ensures:    returns true iff [a, a + size_a) intersects [b, b + size_b).
+ *   terminates: constant time.
+ *   effects:    none (pure).
+ */
+static bool kira_pe_rt_ranges_overlap(uint32_t a, uint32_t size_a,
+                                      uint32_t b, uint32_t size_b) {
+    if (size_a == 0U || size_b == 0U) {
+        return false;
+    }
+    uint64_t a_end = (uint64_t)a + (uint64_t)size_a;
+    uint64_t b_end = (uint64_t)b + (uint64_t)size_b;
+    return ((uint64_t)a < b_end) && ((uint64_t)b < a_end);
+}
+
+/*
+ * Contract: kira_pe_relocate_staged
+ *   requires:   plan != NULL && image_buf != NULL && phase != NULL &&
+ *               image_bytes >= plan->image_size && plan->image_size > 0 &&
+ *               *phase == KIRA_PE_RT_PHASE_PARSED.
+ *   ensures:    performs two-pass atomic base relocation during RW-only staging
+ *               before mseal(2) freeze. Rejects IMAGE_FILE_RELOCS_STRIPPED
+ *               images when actual_base != plan->image_base (succeeding with
+ *               0 fixups when loaded at preferred base). Allows RO/RX
+ *               final_prot target sections as long as init_prot is RW and
+ *               non-executable. Rejects any fixup whose target byte span
+ *               overlaps [dir_rva, dir_rva + dir_size). Advances *phase to
+ *               KIRA_PE_RT_PHASE_RELOCATED only on KIRA_PE_OK.
+ *   terminates: bounded by 2 * (dir_size / 2) entries and plan->region_count.
+ *   effects:    on KIRA_PE_OK, updates relocated slots in image_buf, advances
+ *               *phase, and writes *out_relocs_applied (if non-NULL).
+ */
+static int kira_pe_relocate_staged(const kira_pe_map_plan_t *plan,
+                                   const kira_pe_info_t *info,
+                                   uint8_t *image_buf,
+                                   size_t image_bytes,
+                                   kira_pe_rt_phase_t *phase,
+                                   uint32_t *out_relocs_applied) {
+    if (out_relocs_applied != NULL) {
+        *out_relocs_applied = 0U;
+    }
+    if (plan == NULL || image_buf == NULL || phase == NULL ||
+        plan->image_size == 0U || image_bytes < (size_t)plan->image_size ||
+        plan->region_count > KIRA_PE_MAX_SECTIONS) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (*phase != KIRA_PE_RT_PHASE_PARSED) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    uint64_t actual_base = (uint64_t)(uintptr_t)image_buf;
+    bool relocs_stripped = (info != NULL) &&
+                           ((info->characteristics & KIRA_PE_CHAR_RELOCS_STRIPPED) != 0U);
+    if (relocs_stripped) {
+        if (actual_base != plan->image_base) {
+            return KIRA_PE_ERR_WX_VIOLATION;
+        }
+        *phase = KIRA_PE_RT_PHASE_RELOCATED;
+        return KIRA_PE_OK;
+    }
+    if (actual_base == plan->image_base) {
+        *phase = KIRA_PE_RT_PHASE_RELOCATED;
+        return KIRA_PE_OK;
+    }
+
+    size_t count = plan->region_count;
+    uint32_t dir_rva  = 0U;
+    uint32_t dir_size = 0U;
+
+    if (image_bytes >= 64U && rd_u16_le(image_buf, 0U) == KIRA_PE_DOS_MAGIC) {
+        uint32_t pe_off = rd_u32_le(image_buf, 0x3CU);
+        if (pe_off < 64U ||
+            (pe_off & 0x80000000U) != 0U ||
+            pe_off > (uint32_t)INT32_MAX - 24U ||
+            !range_ok(image_bytes, (size_t)pe_off, 24U) ||
+            rd_u32_le(image_buf, (size_t)pe_off) != KIRA_PE_NT_SIGNATURE) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint16_t coff_chars = rd_u16_le(image_buf, (size_t)pe_off + 22U);
+        if ((coff_chars & KIRA_PE_CHAR_RELOCS_STRIPPED) != 0U) {
+            return KIRA_PE_ERR_WX_VIOLATION;
+        }
+        uint16_t opt_size = rd_u16_le(image_buf, (size_t)pe_off + 20U);
+        size_t opt_off    = (size_t)pe_off + 24U;
+        if (opt_size < 2U || !range_ok(image_bytes, opt_off, (size_t)opt_size)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint16_t opt_magic = rd_u16_le(image_buf, opt_off);
+        uint32_t num_dirs  = 0U;
+        size_t dirs_off    = 0U;
+        if (opt_magic == KIRA_PE_MAGIC_PE32) {
+            if (opt_size < 96U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            num_dirs = rd_u32_le(image_buf, opt_off + 92U);
+            dirs_off = opt_off + 96U;
+        } else if (opt_magic == KIRA_PE_MAGIC_PE32_PLUS) {
+            if (opt_size < 112U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            num_dirs = rd_u32_le(image_buf, opt_off + 108U);
+            dirs_off = opt_off + 112U;
+        } else {
+            return KIRA_PE_ERR_OPT_MAGIC;
+        }
+        if (num_dirs <= KIRA_PE_DIR_BASERELOC) {
+            *phase = KIRA_PE_RT_PHASE_RELOCATED;
+            return KIRA_PE_OK;
+        }
+        size_t needed_dir_bytes = (size_t)(KIRA_PE_DIR_BASERELOC + 1U) * 8U;
+        if ((size_t)opt_size < (dirs_off - opt_off) + needed_dir_bytes) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        dir_rva  = rd_u32_le(image_buf, dirs_off + (size_t)KIRA_PE_DIR_BASERELOC * 8U);
+        dir_size = rd_u32_le(image_buf, dirs_off + (size_t)KIRA_PE_DIR_BASERELOC * 8U + 4U);
+        if (dir_rva == 0U && dir_size == 0U) {
+            *phase = KIRA_PE_RT_PHASE_RELOCATED;
+            return KIRA_PE_OK;
+        }
+        if (dir_rva == 0U || dir_size == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    } else {
+        bool found_reloc = false;
+        for (size_t i = 0U; i < count; i++) {
+            if (strcmp(plan->regions[i].name, ".reloc") == 0) {
+                dir_rva = plan->regions[i].rva_start;
+                dir_size = (plan->regions[i].raw_size > 0U &&
+                            plan->regions[i].raw_size <= plan->regions[i].virt_size)
+                               ? plan->regions[i].raw_size
+                               : plan->regions[i].virt_size;
+                found_reloc = true;
+                break;
+            }
+        }
+        if (!found_reloc || dir_size == 0U) {
+            *phase = KIRA_PE_RT_PHASE_RELOCATED;
+            return KIRA_PE_OK;
+        }
+    }
+
+    if (dir_rva > plan->image_size || dir_size > plan->image_size - dir_rva ||
+        !range_ok(image_bytes, (size_t)dir_rva, (size_t)dir_size)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t reloc_base = (size_t)dir_rva;
+    size_t total      = (size_t)dir_size;
+    uint32_t applied  = 0U;
+
+    for (int pass = 0; pass < 2; pass++) {
+        size_t pos = 0U;
+        while (pos < total) {
+            if (total - pos < 8U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            uint32_t page_rva   = rd_u32_le(image_buf, reloc_base + pos + 0U);
+            uint32_t block_size = rd_u32_le(image_buf, reloc_base + pos + 4U);
+            if (page_rva == 0U && block_size == 0U) {
+                break;
+            }
+            if (block_size < 8U || (block_size & 3U) != 0U ||
+                (size_t)block_size > total - pos) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            if (block_size > 8U) {
+                if (page_rva >= plan->image_size || (page_rva & 0xFFFU) != 0U) {
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                size_t entry_count = ((size_t)block_size - 8U) / 2U;
+                for (size_t e = 0U; e < entry_count; e++) {
+                    uint16_t raw_entry = rd_u16_le(image_buf, reloc_base + pos + 8U + e * 2U);
+                    uint16_t rel_type  = (uint16_t)(raw_entry >> 12U);
+                    uint32_t rel_off   = (uint32_t)(raw_entry & 0x0FFFU);
+                    if (rel_type == 0U) {
+                        continue;
+                    }
+                    uint32_t width      = 0U;
+                    uint32_t align_mask = 0U;
+                    if (!basereloc_type_spec(rel_type, &width, &align_mask)) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    if (page_rva > UINT32_MAX - rel_off) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    uint32_t target_rva = page_rva + rel_off;
+                    if ((target_rva & align_mask) != 0U) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    if (plan->image_size < width ||
+                        target_rva > plan->image_size - width ||
+                        !range_ok(image_bytes, (size_t)target_rva, (size_t)width)) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+                    /* Reject self-overlap with the active .reloc directory. */
+                    if (kira_pe_rt_ranges_overlap(target_rva, width, dir_rva, dir_size)) {
+                        return KIRA_PE_ERR_OPT_HEADER;
+                    }
+
+                    if (pass == 0) {
+                        bool in_valid_section = false;
+                        for (size_t r_idx = 0U; r_idx < count; r_idx++) {
+                            const kira_pe_map_region_t *sec = &plan->regions[r_idx];
+                            if (target_rva >= sec->rva_start &&
+                                sec->virt_size >= width &&
+                                (target_rva - sec->rva_start) <= (sec->virt_size - width)) {
+                                /* Staging requires RW & non-exec init_prot; final_prot may be RO or RX. */
+                                if ((sec->init_prot & (PROT_READ | PROT_WRITE)) !=
+                                        (PROT_READ | PROT_WRITE) ||
+                                    (sec->init_prot & PROT_EXEC) != 0U) {
+                                    return KIRA_PE_ERR_WX_VIOLATION;
+                                }
+                                in_valid_section = true;
+                                break;
+                            }
+                        }
+                        if (!in_valid_section) {
+                            return KIRA_PE_ERR_SECTIONS;
+                        }
+                    }
+
+                    uint64_t new_val = 0ULL;
+                    int rc = compute_reloc_fixup(image_buf, (size_t)target_rva,
+                                                 rel_type, actual_base,
+                                                 plan->image_base, &new_val);
+                    if (rc != KIRA_PE_OK) {
+                        return rc;
+                    }
+
+                    if (pass == 1) {
+                        if (rel_type == 10U) {
+                            wr_u64_le(image_buf, (size_t)target_rva, new_val);
+                        } else if (rel_type == 3U) {
+                            wr_u32_le(image_buf, (size_t)target_rva, (uint32_t)new_val);
+                        } else {
+                            wr_u16_le(image_buf, (size_t)target_rva, (uint16_t)new_val);
+                        }
+                        if (applied < UINT32_MAX) {
+                            applied++;
+                        }
+                    }
+                }
+            }
+            pos += (size_t)block_size;
+        }
+    }
+
+    *phase = KIRA_PE_RT_PHASE_RELOCATED;
+    if (out_relocs_applied != NULL) {
+        *out_relocs_applied = applied;
+    }
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_plan_delay_imports
+ *   requires:   buf != NULL && info != NULL && out_count != NULL &&
+ *               (slot_cap == 0 || out_slots != NULL).
+ *   ensures:    parses KIRA_PE_DIR_DELAY_IMPORT descriptors into
+ *               kira_pe_delay_slot_record_t records with dlattrRva, CFG posture
+ *               flag, unload/bound flags, bounded thunk count, and FNV-1a64
+ *               slot_digest.
+ *   terminates: bounded by dir_size / 32 (capped by slot_cap) and 2048 thunks.
+ *   effects:    writes out_slots[0 .. *out_count - 1] and *out_count.
+ */
+static int kira_pe_plan_delay_imports(const uint8_t *buf,
+                                      size_t len,
+                                      const kira_pe_info_t *info,
+                                      kira_pe_delay_slot_record_t *out_slots,
+                                      size_t slot_cap,
+                                      size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (buf == NULL || info == NULL || out_count == NULL ||
+        (slot_cap > 0U && out_slots == NULL)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (info->num_data_dirs <= KIRA_PE_DIR_DELAY_IMPORT) {
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t desc_off = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) ||
+        !range_ok(len, desc_off, 32U)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (dir_size != 0U && (dir_size < 32U || !range_ok(len, desc_off, (size_t)dir_size))) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t thunk_sz = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+    size_t max_descs = (dir_size != 0U)
+                           ? ((size_t)dir_size / 32U)
+                           : ((len - desc_off) / 32U);
+    bool cfg_enabled = (info->dll_characteristics & KIRA_PE_DLLCHAR_GUARD_CF) != 0U ||
+                       info->has_load_config;
+    size_t emitted = 0U;
+
+    for (size_t i = 0U; i < max_descs; i++) {
+        size_t step = i * 32U;
+        if (!range_ok(len, desc_off, step + 32U)) {
+            return KIRA_PE_ERR_TRUNCATED;
+        }
+        size_t cur = desc_off + step;
+        uint32_t attrs          = rd_u32_le(buf, cur + 0U);
+        uint32_t name_val       = rd_u32_le(buf, cur + 4U);
+        uint32_t phmod_val      = rd_u32_le(buf, cur + 8U);
+        uint32_t piat_val       = rd_u32_le(buf, cur + 12U);
+        uint32_t pint_val       = rd_u32_le(buf, cur + 16U);
+        uint32_t pbound_val     = rd_u32_le(buf, cur + 20U);
+        uint32_t punload_val    = rd_u32_le(buf, cur + 24U);
+        uint32_t dw_timestamp   = rd_u32_le(buf, cur + 28U);
+        if (attrs == 0U && name_val == 0U) {
+            if (phmod_val != 0U || piat_val != 0U || pint_val != 0U ||
+                pbound_val != 0U || punload_val != 0U || dw_timestamp != 0U) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            break;
+        }
+        if ((attrs & ~1U) != 0U || name_val == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        if (info->format == KIRA_PE_FMT_PE32_PLUS && (attrs & 1U) == 0U) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        if (emitted >= slot_cap || emitted >= KIRA_PE_RT_MAX_DELAY_SLOTS) {
+            return KIRA_PE_ERR_TOO_LARGE;
+        }
+
+        uint32_t name_rva = 0U, phmod_rva = 0U, iat_rva = 0U;
+        uint32_t int_rva = 0U, bound_rva = 0U, unload_rva = 0U;
+        if (!delay_addr_to_rva(name_val, attrs, info->image_base, &name_rva)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        size_t name_off = 0U;
+        if (!kira_pe_rva_to_offset(info, name_rva, &name_off) || name_off >= len) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+
+        kira_pe_delay_slot_record_t *rec = &out_slots[emitted];
+        memset(rec, 0, sizeof(*rec));
+        if (!read_cstr_safe(buf, len, name_off, rec->dll_name, sizeof(rec->dll_name))) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        rec->attrs = attrs;
+        if ((attrs & 1U) != 0U) {
+            rec->flags |= KIRA_PE_DL_ATTR_RVA;
+        }
+        if (phmod_val != 0U) {
+            if (!delay_addr_to_rva(phmod_val, attrs, info->image_base, &phmod_rva) ||
+                !validate_delay_slot_section(info, phmod_rva, (uint32_t)thunk_sz, true)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            rec->phmod_rva = phmod_rva;
+        }
+        if (piat_val != 0U) {
+            if (!delay_addr_to_rva(piat_val, attrs, info->image_base, &iat_rva) ||
+                !validate_delay_slot_section(info, iat_rva, (uint32_t)thunk_sz, false)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            rec->iat_rva = iat_rva;
+            if (cfg_enabled) {
+                rec->flags |= KIRA_PE_DL_FLAG_CFG_CHECKED;
+            }
+        }
+        if (pint_val != 0U) {
+            if (!delay_addr_to_rva(pint_val, attrs, info->image_base, &int_rva)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            int rc = validate_import_thunk_table(buf, len, info, int_rva, thunk_sz);
+            if (rc != KIRA_PE_OK) {
+                return rc;
+            }
+            rec->int_rva = int_rva;
+            size_t int_off = 0U;
+            if (kira_pe_rva_to_offset(info, int_rva, &int_off)) {
+                for (size_t t = 0U; t < 2048U; t++) {
+                    size_t rel = t * thunk_sz;
+                    if (!range_ok(len - int_off, rel, thunk_sz)) {
+                        break;
+                    }
+                    uint64_t val = (thunk_sz == 8U)
+                                       ? rd_u64_le(buf, int_off + rel)
+                                       : (uint64_t)rd_u32_le(buf, int_off + rel);
+                    if (val == 0ULL) {
+                        break;
+                    }
+                    rec->thunk_count++;
+                }
+            }
+        }
+        if (pbound_val != 0U) {
+            if (!delay_addr_to_rva(pbound_val, attrs, info->image_base, &bound_rva)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            rec->bound_iat_rva = bound_rva;
+            rec->flags |= KIRA_PE_DL_FLAG_BOUND;
+        }
+        if (punload_val != 0U) {
+            if (!delay_addr_to_rva(punload_val, attrs, info->image_base, &unload_rva)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            rec->unload_iat_rva = unload_rva;
+            rec->flags |= KIRA_PE_DL_FLAG_HAS_UNLOAD;
+        }
+
+        uint64_t h = 14695981039346656037ULL;
+        h = kira_pe_rt_fnv1a64_bytes(h, (const uint8_t *)rec->dll_name, strlen(rec->dll_name));
+        h = kira_pe_rt_fnv1a64_u32(h, rec->attrs);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->flags);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->phmod_rva);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->iat_rva);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->int_rva);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->bound_iat_rva);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->unload_iat_rva);
+        h = kira_pe_rt_fnv1a64_u32(h, rec->thunk_count);
+        rec->slot_digest = h;
+        emitted++;
+    }
+
+    *out_count = emitted;
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_plan_tls_lifecycle
+ *   requires:   buf != NULL && info != NULL && out_rec != NULL.
+ *   ensures:    parses KIRA_PE_DIR_TLS descriptor, records TLS index and raw
+ *               bounds, verifies every non-null callback RVA post-relocation
+ *               via kira_pe_verify_cfg_target, and computes module_digest.
+ *   terminates: bounded by KIRA_PE_RT_MAX_TLS_CALLBACKS.
+ *   effects:    writes *out_rec.
+ */
+static int kira_pe_plan_tls_lifecycle(const uint8_t *buf,
+                                      size_t len,
+                                      const kira_pe_info_t *info,
+                                      uint64_t actual_base,
+                                      uint32_t module_index,
+                                      uint32_t tls_index,
+                                      kira_pe_tls_slot_record_t *out_rec) {
+    if (buf == NULL || info == NULL || out_rec == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out_rec, 0, sizeof(*out_rec));
+    out_rec->module_index = module_index;
+    out_rec->tls_index    = tls_index;
+
+    if (info->num_data_dirs <= KIRA_PE_DIR_TLS) {
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_TLS].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_TLS].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U || info->size_of_image == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t expected_sz = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 40U : 24U;
+    size_t ptr_sz      = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+    size_t tls_off     = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &tls_off) ||
+        !range_ok(len, tls_off, expected_sz)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    uint64_t start_va = 0ULL, end_va = 0ULL, index_va = 0ULL, cb_va = 0ULL;
+    if (info->format == KIRA_PE_FMT_PE32_PLUS) {
+        start_va = rd_u64_le(buf, tls_off + 0U);
+        end_va   = rd_u64_le(buf, tls_off + 8U);
+        index_va = rd_u64_le(buf, tls_off + 16U);
+        cb_va    = rd_u64_le(buf, tls_off + 24U);
+    } else {
+        start_va = (uint64_t)rd_u32_le(buf, tls_off + 0U);
+        end_va   = (uint64_t)rd_u32_le(buf, tls_off + 4U);
+        index_va = (uint64_t)rd_u32_le(buf, tls_off + 8U);
+        cb_va    = (uint64_t)rd_u32_le(buf, tls_off + 12U);
+    }
+
+    uint64_t base_ref = (actual_base != 0ULL) ? actual_base : info->image_base;
+    if (start_va != 0ULL && end_va >= start_va) {
+        uint64_t b = (start_va >= base_ref) ? base_ref : info->image_base;
+        if (start_va >= b && end_va - b <= (uint64_t)info->size_of_image) {
+            out_rec->raw_start_rva = (uint32_t)(start_va - b);
+            out_rec->raw_end_rva   = (uint32_t)(end_va - b);
+        }
+    }
+    if (index_va != 0ULL) {
+        uint64_t b = (index_va >= base_ref) ? base_ref : info->image_base;
+        if (index_va >= b && index_va - b <= (uint64_t)info->size_of_image) {
+            out_rec->index_rva = (uint32_t)(index_va - b);
+        }
+    }
+
+    if (cb_va != 0ULL) {
+        uint64_t b = (cb_va >= base_ref) ? base_ref : info->image_base;
+        if (cb_va < b || cb_va - b >= (uint64_t)info->size_of_image) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint32_t cb_array_rva = (uint32_t)(cb_va - b);
+        size_t cb_off = 0U;
+        if (!kira_pe_rva_to_offset(info, cb_array_rva, &cb_off) ||
+            !range_ok(len, cb_off, ptr_sz)) {
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+        for (size_t i = 0U; i < KIRA_PE_RT_MAX_TLS_CALLBACKS; i++) {
+            size_t rel = i * ptr_sz;
+            if (!range_ok(len - cb_off, rel, ptr_sz)) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            uint64_t fn_va = (ptr_sz == 8U)
+                                 ? rd_u64_le(buf, cb_off + rel)
+                                 : (uint64_t)rd_u32_le(buf, cb_off + rel);
+            if (fn_va == 0ULL) {
+                break;
+            }
+            uint64_t fb = (fn_va >= base_ref) ? base_ref : info->image_base;
+            if (fn_va < fb || fn_va - fb >= (uint64_t)info->size_of_image) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            uint32_t fn_rva = (uint32_t)(fn_va - fb);
+            if (!kira_pe_verify_cfg_target(info, buf, len, fn_rva)) {
+                return KIRA_PE_ERR_WX_VIOLATION;
+            }
+            out_rec->callback_rvas[out_rec->callback_count++] = fn_rva;
+        }
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->module_index);
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->tls_index);
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->raw_start_rva);
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->raw_end_rva);
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->index_rva);
+    h = kira_pe_rt_fnv1a64_u32(h, out_rec->callback_count);
+    for (uint32_t i = 0U; i < out_rec->callback_count; i++) {
+        h = kira_pe_rt_fnv1a64_u32(h, out_rec->callback_rvas[i]);
+    }
+    out_rec->module_digest = h;
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_tls_schedule_order
+ *   requires:   out_count != NULL && (module_count == 0 || modules != NULL) &&
+ *               (sched_cap == 0 || out_sched != NULL) &&
+ *               reason in {KIRA_PE_TLS_REASON_ATTACH, KIRA_PE_TLS_REASON_DETACH}.
+ *   ensures:    emits forward InLoadOrder callback schedule for ATTACH and
+ *               strictly reverse callback schedule for DETACH.
+ *   terminates: bounded by module_count * KIRA_PE_RT_MAX_TLS_CALLBACKS.
+ *   effects:    writes out_sched[0 .. *out_count - 1] and *out_count.
+ */
+static int kira_pe_tls_schedule_order(const kira_pe_tls_slot_record_t *modules,
+                                      size_t module_count,
+                                      uint32_t reason,
+                                      kira_pe_tls_schedule_entry_t *out_sched,
+                                      size_t sched_cap,
+                                      size_t *out_count) {
+    if (out_count != NULL) {
+        *out_count = 0U;
+    }
+    if (out_count == NULL || (module_count > 0U && modules == NULL) ||
+        (sched_cap > 0U && out_sched == NULL)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (reason != KIRA_PE_TLS_REASON_ATTACH && reason != KIRA_PE_TLS_REASON_DETACH) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    size_t n = 0U;
+    if (reason == KIRA_PE_TLS_REASON_ATTACH) {
+        for (size_t m = 0U; m < module_count; m++) {
+            uint32_t cnt = modules[m].callback_count;
+            if (cnt > KIRA_PE_RT_MAX_TLS_CALLBACKS) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            for (uint32_t c = 0U; c < cnt; c++) {
+                if (n >= sched_cap) {
+                    return KIRA_PE_ERR_TOO_LARGE;
+                }
+                out_sched[n].module_index = modules[m].module_index;
+                out_sched[n].callback_rva = modules[m].callback_rvas[c];
+                out_sched[n].reason       = reason;
+                n++;
+            }
+        }
+    } else {
+        for (size_t m = module_count; m > 0U; m--) {
+            const kira_pe_tls_slot_record_t *mod = &modules[m - 1U];
+            uint32_t cnt = mod->callback_count;
+            if (cnt > KIRA_PE_RT_MAX_TLS_CALLBACKS) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            for (uint32_t c = cnt; c > 0U; c--) {
+                if (n >= sched_cap) {
+                    return KIRA_PE_ERR_TOO_LARGE;
+                }
+                out_sched[n].module_index = mod->module_index;
+                out_sched[n].callback_rva = mod->callback_rvas[c - 1U];
+                out_sched[n].reason       = reason;
+                n++;
+            }
+        }
+    }
+
+    *out_count = n;
+    return KIRA_PE_OK;
+}
+
+/*
+ * Contract: kira_pe_commit_rt_proof
+ *   requires:   info != NULL && phase != NULL && out_proof != NULL &&
+ *               (delay_count == 0 || delay_slots != NULL) &&
+ *               (tls_count == 0 || tls_mods != NULL).
+ *   ensures:    runs 0-float INT8 kira_pe_lsm_guard_i8 (fail-closed if >= 64),
+ *               chains IEEE CRC-32 and FNV-1a 64-bit digests across phase,
+ *               counts, guard digest, delay slots, and TLS modules; advances
+ *               *phase to KIRA_PE_RT_PHASE_WX_SEALED on KIRA_PE_OK.
+ *   terminates: bounded by delay_count + tls_count + lsm_guard bound.
+ *   effects:    writes *out_proof and advances *phase on success.
+ */
+static int kira_pe_commit_rt_proof(const kira_pe_info_t *info,
+                                   const uint8_t *image_bytes,
+                                   size_t image_len,
+                                   kira_pe_rt_phase_t *phase,
+                                   uint32_t relocs_applied,
+                                   const kira_pe_delay_slot_record_t *delay_slots,
+                                   size_t delay_count,
+                                   const kira_pe_tls_slot_record_t *tls_mods,
+                                   size_t tls_count,
+                                   bool mseal_applied,
+                                   kira_pe_rt_proof_t *out_proof) {
+    if (info == NULL || phase == NULL || out_proof == NULL ||
+        (delay_count > 0U && delay_slots == NULL) ||
+        (tls_count > 0U && tls_mods == NULL)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out_proof, 0, sizeof(*out_proof));
+    if (*phase < KIRA_PE_RT_PHASE_TLS_READY || *phase > KIRA_PE_RT_PHASE_WX_SEALED) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    int8_t score_i8 = 127;
+    uint64_t guard_digest = 0ULL;
+    int guard_rc = kira_pe_lsm_guard_i8(info, image_bytes, image_len,
+                                        &score_i8, &guard_digest);
+    if (guard_rc != KIRA_PE_OK || score_i8 >= 64) {
+        out_proof->lsm_guard_score_i8 = score_i8;
+        return KIRA_PE_ERR_WX_VIOLATION;
+    }
+
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t crc = 0xFFFFFFFFU;
+    uint8_t hdr[28];
+    wr_u32_le(hdr, 0U, (uint32_t)KIRA_PE_RT_PHASE_WX_SEALED);
+    wr_u32_le(hdr, 4U, relocs_applied);
+    wr_u32_le(hdr, 8U, (uint32_t)delay_count);
+    wr_u32_le(hdr, 12U, (uint32_t)tls_count);
+    wr_u64_le(hdr, 16U, guard_digest);
+    hdr[24] = (uint8_t)score_i8;
+    hdr[25] = mseal_applied ? 1U : 0U;
+    hdr[26] = ((info->characteristics & KIRA_PE_CHAR_RELOCS_STRIPPED) != 0U) ? 1U : 0U;
+    hdr[27] = 0U;
+    h   = kira_pe_rt_fnv1a64_bytes(h, hdr, sizeof(hdr));
+    crc = kira_pe_crc32_update(crc, hdr, sizeof(hdr));
+
+    for (size_t i = 0U; i < delay_count; i++) {
+        uint8_t d[8];
+        wr_u64_le(d, 0U, delay_slots[i].slot_digest);
+        h   = kira_pe_rt_fnv1a64_u64(h, delay_slots[i].slot_digest);
+        crc = kira_pe_crc32_update(crc, d, sizeof(d));
+    }
+    for (size_t i = 0U; i < tls_count; i++) {
+        uint8_t t[8];
+        wr_u64_le(t, 0U, tls_mods[i].module_digest);
+        h   = kira_pe_rt_fnv1a64_u64(h, tls_mods[i].module_digest);
+        crc = kira_pe_crc32_update(crc, t, sizeof(t));
+    }
+
+    *phase = KIRA_PE_RT_PHASE_WX_SEALED;
+    out_proof->phase              = KIRA_PE_RT_PHASE_WX_SEALED;
+    out_proof->relocs_applied     = relocs_applied;
+    out_proof->delay_slot_count   = (uint32_t)delay_count;
+    out_proof->tls_module_count   = (uint32_t)tls_count;
+    out_proof->lsm_guard_score_i8 = score_i8;
+    out_proof->mseal_applied      = mseal_applied ? 1U : 0U;
+    out_proof->relocs_stripped    = hdr[26];
+    out_proof->crc32_digest       = ~crc;
+    out_proof->fnv1a_chain_digest = h;
+    return KIRA_PE_OK;
+}
+
+/* -------------------------------------------------------------------------- */
 
 /*
  * Contract: kira_pe_selftest_layer3
@@ -5896,6 +6711,233 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
             kira_pe_resolve_export(ed, sizeof(ed), &bad_align, "NoSuchExport", false, 0U, &eres) != KIRA_PE_ERR_OPT_HEADER) {
             return -62;
         }
+    }
+
+    /* Staged W^X relocation, delay-load plan, TLS lifecycle & RT proof checks */
+    {
+        const size_t img_sz = 0x5000U;
+        uint8_t *img = (uint8_t *)calloc(1U, img_sz);
+        if (img == NULL) {
+            return -63;
+        }
+        kira_pe_info_t st_info;
+        memset(&st_info, 0, sizeof(st_info));
+        st_info.format              = KIRA_PE_FMT_PE32_PLUS;
+        st_info.image_base          = 0x10000000ULL;
+        st_info.size_of_image       = (uint32_t)img_sz;
+        st_info.num_data_dirs       = 16U;
+        st_info.dll_characteristics = KIRA_PE_DLLCHAR_NX_COMPAT |
+                                      KIRA_PE_DLLCHAR_DYNAMIC_BASE |
+                                      KIRA_PE_DLLCHAR_GUARD_CF;
+        st_info.section_count       = 4U;
+        /* .text: mapped RX final, RW staging */
+        memcpy(st_info.sections[0].name, ".text", 5U);
+        st_info.sections[0].virtual_address = 0x1000U;
+        st_info.sections[0].virtual_size    = 0x1000U;
+        st_info.sections[0].raw_offset      = 0x1000U;
+        st_info.sections[0].raw_size        = 0x1000U;
+        st_info.sections[0].characteristics = KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_EXECUTE;
+        /* .rdata: mapped RO final, RW staging */
+        memcpy(st_info.sections[1].name, ".rdata", 6U);
+        st_info.sections[1].virtual_address = 0x2000U;
+        st_info.sections[1].virtual_size    = 0x1000U;
+        st_info.sections[1].raw_offset      = 0x2000U;
+        st_info.sections[1].raw_size        = 0x1000U;
+        st_info.sections[1].characteristics = KIRA_PE_SCN_MEM_READ;
+        /* .data: RW */
+        memcpy(st_info.sections[2].name, ".data", 5U);
+        st_info.sections[2].virtual_address = 0x3000U;
+        st_info.sections[2].virtual_size    = 0x1000U;
+        st_info.sections[2].raw_offset      = 0x3000U;
+        st_info.sections[2].raw_size        = 0x1000U;
+        st_info.sections[2].characteristics = KIRA_PE_SCN_MEM_READ | KIRA_PE_SCN_MEM_WRITE;
+        /* .reloc: RO */
+        memcpy(st_info.sections[3].name, ".reloc", 6U);
+        st_info.sections[3].virtual_address = 0x4000U;
+        st_info.sections[3].virtual_size    = 0x1000U;
+        st_info.sections[3].raw_offset      = 0x4000U;
+        st_info.sections[3].raw_size        = 0x1000U;
+        st_info.sections[3].characteristics = KIRA_PE_SCN_MEM_READ;
+
+        st_info.data_dirs[KIRA_PE_DIR_BASERELOC].rva  = 0x4000U;
+        st_info.data_dirs[KIRA_PE_DIR_BASERELOC].size = 12U;
+
+        /* 1. Misaligned DIR64 relocation must be rejected by validate_basereloc_directory */
+        wr_u32_le(img, 0x4000U, 0x2000U);
+        wr_u32_le(img, 0x4004U, 12U);
+        wr_u16_le(img, 0x4008U, (uint16_t)((10U << 12U) | 0x0004U)); /* 4B-aligned, fails 8B DIR64 */
+        wr_u16_le(img, 0x400AU, 0U);
+        if (validate_basereloc_directory(img, img_sz, &st_info) != KIRA_PE_ERR_OPT_HEADER) {
+            free(img);
+            return -64;
+        }
+
+        /* 2. Staged relocation allows RX/RO final_prot targets during RW init_prot */
+        kira_pe_map_plan_t st_plan;
+        memset(&st_plan, 0, sizeof(st_plan));
+        st_plan.image_base   = st_info.image_base;
+        st_plan.image_size   = (uint32_t)img_sz;
+        st_plan.region_count = 4U;
+        for (uint32_t i = 0U; i < 4U; i++) {
+            memcpy(st_plan.regions[i].name, st_info.sections[i].name, sizeof(st_plan.regions[i].name));
+            st_plan.regions[i].rva_start = st_info.sections[i].virtual_address;
+            st_plan.regions[i].virt_size = st_info.sections[i].virtual_size;
+            st_plan.regions[i].raw_size  = st_info.sections[i].raw_size;
+            st_plan.regions[i].init_prot = PROT_READ | PROT_WRITE;
+        }
+        st_plan.regions[0].final_prot = PROT_READ | PROT_EXEC;
+        st_plan.regions[1].final_prot = PROT_READ;
+        st_plan.regions[2].final_prot = PROT_READ | PROT_WRITE;
+        st_plan.regions[3].final_prot = PROT_READ;
+
+        /* Valid 8B-aligned DIR64 in .text (0x1010) */
+        wr_u32_le(img, 0x4000U, 0x1000U);
+        wr_u32_le(img, 0x4004U, 12U);
+        wr_u16_le(img, 0x4008U, (uint16_t)((10U << 12U) | 0x0010U));
+        wr_u16_le(img, 0x400AU, 0U);
+        wr_u64_le(img, 0x1010U, st_info.image_base + 0x1000ULL);
+        if (validate_basereloc_directory(img, img_sz, &st_info) != KIRA_PE_OK) {
+            free(img);
+            return -65;
+        }
+        kira_pe_rt_phase_t rt_phase = KIRA_PE_RT_PHASE_PARSED;
+        uint32_t st_applied = 0U;
+        if (kira_pe_relocate_staged(&st_plan, &st_info, img, img_sz, &rt_phase, &st_applied) != KIRA_PE_OK ||
+            rt_phase != KIRA_PE_RT_PHASE_RELOCATED || st_applied != 1U ||
+            rd_u64_le(img, 0x1010U) != (uint64_t)(uintptr_t)img + 0x1000ULL) {
+            free(img);
+            return -66;
+        }
+        /* Out-of-order phase rejected */
+        if (kira_pe_relocate_staged(&st_plan, &st_info, img, img_sz, &rt_phase, &st_applied) != KIRA_PE_ERR_ARGS) {
+            free(img);
+            return -67;
+        }
+
+        /* 3. Self-overlap with .reloc directory rejected */
+        wr_u32_le(img, 0x4000U, 0x4000U);
+        wr_u32_le(img, 0x4004U, 12U);
+        wr_u16_le(img, 0x4008U, (uint16_t)((10U << 12U) | 0x0000U));
+        wr_u16_le(img, 0x400AU, 0U);
+        rt_phase = KIRA_PE_RT_PHASE_PARSED;
+        if (kira_pe_relocate_staged(&st_plan, &st_info, img, img_sz, &rt_phase, &st_applied) != KIRA_PE_ERR_OPT_HEADER ||
+            rt_phase != KIRA_PE_RT_PHASE_PARSED) {
+            free(img);
+            return -68;
+        }
+
+        /* 4. IMAGE_FILE_RELOCS_STRIPPED conflict check */
+        st_info.characteristics |= KIRA_PE_CHAR_RELOCS_STRIPPED;
+        if (kira_pe_relocate_staged(&st_plan, &st_info, img, img_sz, &rt_phase, &st_applied) != KIRA_PE_ERR_WX_VIOLATION) {
+            free(img);
+            return -69;
+        }
+        st_plan.image_base = (uint64_t)(uintptr_t)img;
+        if (kira_pe_relocate_staged(&st_plan, &st_info, img, img_sz, &rt_phase, &st_applied) != KIRA_PE_OK ||
+            st_applied != 0U || rt_phase != KIRA_PE_RT_PHASE_RELOCATED) {
+            free(img);
+            return -70;
+        }
+        st_info.characteristics &= (uint16_t)~KIRA_PE_CHAR_RELOCS_STRIPPED;
+        st_plan.image_base = st_info.image_base;
+
+        /* 5. Delay-load binding plan with dlattrRva, phmod, pIAT, pINT, pUnloadIAT */
+        st_info.data_dirs[KIRA_PE_DIR_DELAY_IMPORT].rva  = 0x2100U;
+        st_info.data_dirs[KIRA_PE_DIR_DELAY_IMPORT].size = 64U;
+        wr_u32_le(img, 0x2100U + 0U, 1U);       /* grAttrs = dlattrRva */
+        wr_u32_le(img, 0x2100U + 4U, 0x2200U);  /* szName */
+        wr_u32_le(img, 0x2100U + 8U, 0x3100U);  /* phmod (.data, RW) */
+        wr_u32_le(img, 0x2100U + 12U, 0x2300U); /* pIAT (.rdata, non-exec) */
+        wr_u32_le(img, 0x2100U + 16U, 0x2320U); /* pINT */
+        wr_u32_le(img, 0x2100U + 24U, 0x2340U); /* pUnloadIAT */
+        memcpy(img + 0x2200U, "dxgi.dll\0", 9U);
+        wr_u64_le(img, 0x2320U, 0x8000000000000001ULL); /* ordinal 1 */
+        wr_u64_le(img, 0x2328U, 0ULL);
+
+        kira_pe_delay_slot_record_t dl_slots[4];
+        size_t dl_count = 0U;
+        if (kira_pe_plan_delay_imports(img, img_sz, &st_info, dl_slots, 4U, &dl_count) != KIRA_PE_OK ||
+            dl_count != 1U ||
+            strcmp(dl_slots[0].dll_name, "dxgi.dll") != 0 ||
+            (dl_slots[0].flags & (KIRA_PE_DL_ATTR_RVA | KIRA_PE_DL_FLAG_CFG_CHECKED | KIRA_PE_DL_FLAG_HAS_UNLOAD)) !=
+                (KIRA_PE_DL_ATTR_RVA | KIRA_PE_DL_FLAG_CFG_CHECKED | KIRA_PE_DL_FLAG_HAS_UNLOAD) ||
+            dl_slots[0].thunk_count != 1U ||
+            dl_slots[0].slot_digest == 0ULL) {
+            free(img);
+            return -71;
+        }
+
+        /* 6. TLS lifecycle plan & InLoadOrder forward ATTACH / reverse DETACH */
+        st_info.data_dirs[KIRA_PE_DIR_TLS].rva  = 0x2400U;
+        st_info.data_dirs[KIRA_PE_DIR_TLS].size = 40U;
+        wr_u64_le(img, 0x2400U + 0U, st_info.image_base + 0x3200ULL);
+        wr_u64_le(img, 0x2400U + 8U, st_info.image_base + 0x3220ULL);
+        wr_u64_le(img, 0x2400U + 16U, st_info.image_base + 0x3240ULL);
+        wr_u64_le(img, 0x2400U + 24U, st_info.image_base + 0x2480ULL);
+        wr_u64_le(img, 0x2480U + 0U, st_info.image_base + 0x1020ULL);
+        wr_u64_le(img, 0x2480U + 8U, 0ULL);
+
+        kira_pe_tls_slot_record_t tls_mods[2];
+        if (kira_pe_plan_tls_lifecycle(img, img_sz, &st_info, st_info.image_base,
+                                       0U, 1U, &tls_mods[0]) != KIRA_PE_OK ||
+            tls_mods[0].callback_count != 1U ||
+            tls_mods[0].callback_rvas[0] != 0x1020U ||
+            tls_mods[0].module_digest == 0ULL) {
+            free(img);
+            return -72;
+        }
+        tls_mods[0].callback_rvas[1] = 0x1040U;
+        tls_mods[0].callback_count   = 2U;
+        memset(&tls_mods[1], 0, sizeof(tls_mods[1]));
+        tls_mods[1].module_index     = 1U;
+        tls_mods[1].callback_count   = 1U;
+        tls_mods[1].callback_rvas[0] = 0x1100U;
+        tls_mods[1].module_digest    = 0xCAFEBABE12345678ULL;
+
+        kira_pe_tls_schedule_entry_t sched[4];
+        size_t sched_cnt = 0U;
+        if (kira_pe_tls_schedule_order(tls_mods, 2U, KIRA_PE_TLS_REASON_ATTACH,
+                                       sched, 4U, &sched_cnt) != KIRA_PE_OK ||
+            sched_cnt != 3U ||
+            sched[0].module_index != 0U || sched[0].callback_rva != 0x1020U ||
+            sched[1].module_index != 0U || sched[1].callback_rva != 0x1040U ||
+            sched[2].module_index != 1U || sched[2].callback_rva != 0x1100U) {
+            free(img);
+            return -73;
+        }
+        if (kira_pe_tls_schedule_order(tls_mods, 2U, KIRA_PE_TLS_REASON_DETACH,
+                                       sched, 4U, &sched_cnt) != KIRA_PE_OK ||
+            sched_cnt != 3U ||
+            sched[0].module_index != 1U || sched[0].callback_rva != 0x1100U ||
+            sched[1].module_index != 0U || sched[1].callback_rva != 0x1040U ||
+            sched[2].module_index != 0U || sched[2].callback_rva != 0x1020U) {
+            free(img);
+            return -74;
+        }
+
+        /* 7. Runtime proof commit with 0-float INT8 guard & FNV-1a/CRC32 chain */
+        kira_pe_rt_proof_t rt_proof;
+        rt_phase = KIRA_PE_RT_PHASE_PARSED;
+        if (kira_pe_commit_rt_proof(&st_info, img, img_sz, &rt_phase, st_applied,
+                                    dl_slots, dl_count, tls_mods, 2U, true,
+                                    &rt_proof) != KIRA_PE_ERR_ARGS) {
+            free(img);
+            return -75;
+        }
+        rt_phase = KIRA_PE_RT_PHASE_TLS_READY;
+        if (kira_pe_commit_rt_proof(&st_info, img, img_sz, &rt_phase, st_applied,
+                                    dl_slots, dl_count, tls_mods, 2U, true,
+                                    &rt_proof) != KIRA_PE_OK ||
+            rt_phase != KIRA_PE_RT_PHASE_WX_SEALED ||
+            rt_proof.phase != KIRA_PE_RT_PHASE_WX_SEALED ||
+            rt_proof.lsm_guard_score_i8 >= 64 ||
+            rt_proof.crc32_digest == 0U ||
+            rt_proof.fnv1a_chain_digest == 0ULL) {
+            free(img);
+            return -76;
+        }
+
+        free(img);
     }
 
     return 0;

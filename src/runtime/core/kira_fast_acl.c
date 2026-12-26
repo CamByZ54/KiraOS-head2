@@ -1444,14 +1444,520 @@ bool kira_l3_srm_verify_proof_chain(const kira_l3_srm_arena_t *arena) {
     return expected_prev == arena->chain_hash;
 }
 
+/* --------------------------------------------------------------------------
+ * Study 157 Q4: Layer-3 Generation-Tagged Handle Namespace & Silo Directory
+ *   - 2 MiB chained slabs (up to 64 slabs = 8,388,608 handles; no 4 MiB cap)
+ *   - 16 B generation-tagged handle entries with O(1) cached granted_caps
+ *   - 32 B directory entries with 37-bucket FNV-1a silo + shadow fallback
+ *   - Monotonic dup attenuation, delayed-reuse FIFO, PROTECT_CLOSE, audit digest
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_L3_HNS_MAGIC            0x4B484E31U /* 'KHN1' */
+#define KIRA_L3_HNS_DIR_BUCKETS      37U
+#define KIRA_L3_HNS_SLAB_BYTES       KIRA_HUGEPAGE_SIZE
+#define KIRA_L3_HNS_LEVEL_CODE_MASK  3U
+#define KIRA_L3_HNS_MAX_SLABS        64U
+#define KIRA_L3_HNS_REUSE_FIFO_CAP   64U
+#define KIRA_L3_HNS_INVALID_IDX      UINT32_MAX
+
+#define KIRA_L3_HFLAG_LIVE           (1U << 0)
+#define KIRA_L3_HFLAG_PROTECT_CLOSE  (1U << 1)
+#define KIRA_L3_HFLAG_INHERIT        (1U << 2)
+#define KIRA_L3_HFLAG_AUDIT_CLOSE    (1U << 3)
+#define KIRA_L3_HFLAG_VALID_MASK     0x0FU
+
+#define KIRA_L3_DIR_FLAG_LIVE        (1U << 0)
+#define KIRA_L3_DIR_FLAG_SHADOW      (1U << 1)
+
+#define KIRA_L3_HNS_OP_OPEN          1U
+#define KIRA_L3_HNS_OP_CHECK         2U
+#define KIRA_L3_HNS_OP_DUP           3U
+#define KIRA_L3_HNS_OP_CLOSE         4U
+#define KIRA_L3_HNS_OP_EPOCH         5U
+#define KIRA_L3_HNS_OP_DIR_BIND      6U
+#define KIRA_L3_HNS_OP_DIR_LOOKUP    7U
+
+typedef uint64_t kira_l3_handle_t;
+
+typedef struct {
+    uint32_t obj_id;       /* Target object identifier */
+    uint32_t granted_caps; /* O(1) cached effective capability mask */
+    uint32_t gen;          /* Generation tag (matches handle upper 32 bits) */
+    uint16_t token_epoch;  /* Token epoch at which granted_caps was cached */
+    uint16_t flags;        /* KIRA_L3_HFLAG_* */
+} kira_l3_handle_entry_t;
+
+typedef struct {
+    uint64_t name_hash;    /* FNV-1a 64-bit hash of object name */
+    uint32_t obj_id;       /* Target object identifier */
+    uint32_t silo_id;      /* Silo namespace ID (0 = global/shadow) */
+    uint32_t next_idx;     /* Next directory entry index or INVALID_IDX */
+    uint32_t flags;        /* KIRA_L3_DIR_FLAG_* */
+    uint32_t ref_count;    /* Live binding reference count */
+    uint32_t reserved;     /* Reserved for future attributes */
+} kira_l3_dir_entry_t;
+
+#define KIRA_L3_HNS_ENTRIES_PER_SLAB \
+    ((uint32_t)(KIRA_L3_HNS_SLAB_BYTES / sizeof(kira_l3_handle_entry_t)))
+
+typedef struct {
+    uint32_t        magic;
+    uint32_t        slab_count;
+    uint32_t        bump_next;
+    uint32_t        live_count;
+    uint32_t        dir_capacity;
+    uint32_t        dir_used;
+    uint32_t        token_epoch;
+    uint32_t        prior_denies;
+    uint32_t        reuse_head;
+    uint32_t        reuse_tail;
+    uint32_t        reuse_count;
+    uint32_t        reuse_fifo[KIRA_L3_HNS_REUSE_FIFO_CAP];
+    uint32_t        dir_buckets[KIRA_L3_HNS_DIR_BUCKETS];
+    uint32_t        shadow_buckets[KIRA_L3_HNS_DIR_BUCKETS];
+    kira_huge_buf_t slabs[KIRA_L3_HNS_MAX_SLABS];
+    kira_huge_buf_t dir_slab;
+    uint64_t        audit_digest;
+    uint64_t        audit_seq;
+} kira_l3_handle_ns_t;
+
+_Static_assert(sizeof(kira_l3_handle_entry_t) == 16U,
+               "kira_l3_handle_entry_t must be 16 bytes");
+_Static_assert(sizeof(kira_l3_dir_entry_t) == 32U,
+               "kira_l3_dir_entry_t must be 32 bytes");
+_Static_assert(sizeof(kira_l3_handle_ns_t) < 65536U,
+               "kira_l3_handle_ns_t must fit under 64 KiB");
+
+static inline kira_l3_handle_t kira_l3_handle_make(uint32_t slot, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)slot;
+}
+
+static inline uint32_t kira_l3_handle_slot(kira_l3_handle_t h) {
+    return (uint32_t)(h & 0xFFFFFFFFULL);
+}
+
+static inline uint32_t kira_l3_handle_gen(kira_l3_handle_t h) {
+    return (uint32_t)(h >> 32);
+}
+
+static inline uint32_t kira_l3_next_gen(uint32_t gen) {
+    uint32_t next = gen + 1U;
+    return (next == 0U) ? 1U : next;
+}
+
+/*
+ * Truss contract: kira_l3_hns_audit_step
+ *   requires:   ns != NULL.
+ *   ensures:    folds (op, handle, obj_id, caps, decision, seq, score) into
+ *               ns->audit_digest via FNV-1a64 and returns 0-float INT8 anomaly score.
+ *   terminates: always (O(1)).
+ *   effects:    mutates ns->audit_digest, ns->audit_seq, and ns->prior_denies on deny.
+ */
+static int8_t kira_l3_hns_audit_step(kira_l3_handle_ns_t *ns,
+                                     uint32_t op,
+                                     kira_l3_handle_t handle,
+                                     uint32_t obj_id,
+                                     uint32_t caps,
+                                     kira_acl_decision_t dec) {
+    int8_t score = kira_acl_score_anomaly_i8(dec, ns->prior_denies);
+    if (dec != KIRA_ACL_DECISION_ALLOW && ns->prior_denies < UINT32_MAX) {
+        ns->prior_denies++;
+    }
+    struct {
+        uint64_t seq;
+        uint64_t handle;
+        uint32_t op;
+        uint32_t obj_id;
+        uint32_t caps;
+        int32_t  dec;
+        int8_t   score;
+        uint8_t  pad[7];
+    } rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.seq = ns->audit_seq++;
+    rec.handle = handle;
+    rec.op = op;
+    rec.obj_id = obj_id;
+    rec.caps = caps;
+    rec.dec = (int32_t)dec;
+    rec.score = score;
+    ns->audit_digest = kira_l3_srm_fnv1a_bytes(&rec, sizeof(rec), ns->audit_digest);
+    return score;
+}
+
+/*
+ * Truss contract: kira_l3_hns_grow_slab
+ *   requires:   ns != NULL.
+ *   ensures:    allocates one 2 MiB slab via kira_huge_alloc up to KIRA_L3_HNS_MAX_SLABS.
+ *   terminates: always (O(1) mmap + madvise).
+ *   effects:    appends slab to ns->slabs[] and increments ns->slab_count.
+ */
+static bool kira_l3_hns_grow_slab(kira_l3_handle_ns_t *ns) {
+    if (ns->slab_count >= KIRA_L3_HNS_MAX_SLABS) {
+        return false;
+    }
+    kira_huge_buf_t slab;
+    if (!kira_huge_alloc(KIRA_L3_HNS_SLAB_BYTES, true, &slab)) {
+        return false;
+    }
+    ns->slabs[ns->slab_count++] = slab;
+    return true;
+}
+
+static kira_l3_handle_entry_t *kira_l3_hns_entry_ptr(const kira_l3_handle_ns_t *ns,
+                                                     uint32_t slot) {
+    uint32_t slab_idx = slot / KIRA_L3_HNS_ENTRIES_PER_SLAB;
+    uint32_t entry_idx = slot % KIRA_L3_HNS_ENTRIES_PER_SLAB;
+    if (slab_idx >= ns->slab_count || ns->slabs[slab_idx].ptr == NULL) {
+        return NULL;
+    }
+    kira_l3_handle_entry_t *base = (kira_l3_handle_entry_t *)ns->slabs[slab_idx].ptr;
+    return &base[entry_idx];
+}
+
+static kira_acl_err_t kira_l3_hns_init(kira_l3_handle_ns_t *ns) {
+    if (ns == NULL) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    memset(ns, 0, sizeof(*ns));
+    for (uint32_t i = 0U; i < KIRA_L3_HNS_DIR_BUCKETS; ++i) {
+        ns->dir_buckets[i] = KIRA_L3_HNS_INVALID_IDX;
+        ns->shadow_buckets[i] = KIRA_L3_HNS_INVALID_IDX;
+    }
+    if (!kira_l3_hns_grow_slab(ns)) {
+        return KIRA_ACL_ERR_FULL;
+    }
+    if (!kira_huge_alloc(KIRA_L3_HNS_SLAB_BYTES, true, &ns->dir_slab)) {
+        kira_huge_free(&ns->slabs[0]);
+        ns->slab_count = 0U;
+        return KIRA_ACL_ERR_FULL;
+    }
+    ns->magic = KIRA_L3_HNS_MAGIC;
+    ns->dir_capacity = (uint32_t)(KIRA_L3_HNS_SLAB_BYTES / sizeof(kira_l3_dir_entry_t));
+    ns->token_epoch = 1U;
+    ns->audit_digest = KIRA_L3_SRM_CHAIN_SEED;
+    return KIRA_ACL_OK;
+}
+
+static void kira_l3_hns_destroy(kira_l3_handle_ns_t *ns) {
+    if (ns == NULL) {
+        return;
+    }
+    for (uint32_t i = 0U; i < ns->slab_count && i < KIRA_L3_HNS_MAX_SLABS; ++i) {
+        kira_huge_free(&ns->slabs[i]);
+    }
+    kira_huge_free(&ns->dir_slab);
+    memset(ns, 0, sizeof(*ns));
+}
+
+static kira_acl_err_t kira_l3_hns_alloc_slot(kira_l3_handle_ns_t *ns,
+                                             uint32_t *out_slot) {
+    if (ns->reuse_count >= KIRA_L3_HNS_REUSE_FIFO_CAP) {
+        uint32_t slot = ns->reuse_fifo[ns->reuse_head];
+        ns->reuse_head = (ns->reuse_head + 1U) % KIRA_L3_HNS_REUSE_FIFO_CAP;
+        ns->reuse_count--;
+        *out_slot = slot;
+        return KIRA_ACL_OK;
+    }
+    uint32_t capacity = ns->slab_count * KIRA_L3_HNS_ENTRIES_PER_SLAB;
+    if (ns->bump_next >= capacity) {
+        if (!kira_l3_hns_grow_slab(ns)) {
+            if (ns->reuse_count > 0U) {
+                uint32_t slot = ns->reuse_fifo[ns->reuse_head];
+                ns->reuse_head = (ns->reuse_head + 1U) % KIRA_L3_HNS_REUSE_FIFO_CAP;
+                ns->reuse_count--;
+                *out_slot = slot;
+                return KIRA_ACL_OK;
+            }
+            return KIRA_ACL_ERR_FULL;
+        }
+    }
+    *out_slot = ns->bump_next++;
+    return KIRA_ACL_OK;
+}
+
+static kira_acl_err_t kira_l3_hns_open(kira_l3_handle_ns_t *ns,
+                                       uint32_t obj_id,
+                                       uint32_t granted_caps,
+                                       uint16_t flags,
+                                       kira_l3_handle_t *out_handle) {
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC || out_handle == NULL ||
+        (flags & ~KIRA_L3_HFLAG_VALID_MASK) != 0U ||
+        !kira_acl_cap_mask_valid(granted_caps)) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    uint32_t slot = 0U;
+    kira_acl_err_t rc = kira_l3_hns_alloc_slot(ns, &slot);
+    if (rc != KIRA_ACL_OK) {
+        return rc;
+    }
+    kira_l3_handle_entry_t *e = kira_l3_hns_entry_ptr(ns, slot);
+    if (e == NULL) {
+        return KIRA_ACL_ERR_FULL;
+    }
+    e->gen = kira_l3_next_gen(e->gen);
+    e->obj_id = obj_id;
+    e->granted_caps = granted_caps & KIRA_ACL_CAP_ALL;
+    e->token_epoch = (uint16_t)(ns->token_epoch & 0xFFFFU);
+    e->flags = (uint16_t)(flags | KIRA_L3_HFLAG_LIVE);
+    ns->live_count++;
+
+    kira_l3_handle_t h = kira_l3_handle_make(slot, e->gen);
+    *out_handle = h;
+    (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_OPEN, h, obj_id,
+                                 e->granted_caps, KIRA_ACL_DECISION_ALLOW);
+    return KIRA_ACL_OK;
+}
+
+/*
+ * Truss contract: kira_l3_hns_check
+ *   requires:   ns initialized, desired_caps valid non-zero mask.
+ *   ensures:    O(1) fast path when entry->token_epoch matches ns->token_epoch.
+ *               On epoch mismatch, re-evaluates via SRM if srm_opt && tok_opt
+ *               (monotonically attenuating cached granted_caps); otherwise fails closed.
+ *   terminates: always (O(1) on cache hit).
+ *   effects:    may refresh cached granted_caps/token_epoch; updates audit_digest on deny.
+ */
+static kira_acl_decision_t kira_l3_hns_check(kira_l3_handle_ns_t *ns,
+                                             kira_l3_handle_t handle,
+                                             uint32_t desired_caps,
+                                             kira_l3_srm_arena_t *srm_opt,
+                                             const kira_l3_token_t *tok_opt,
+                                             uint32_t *out_caps) {
+    if (out_caps != NULL) {
+        *out_caps = 0U;
+    }
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC ||
+        !kira_acl_cap_mask_valid(desired_caps)) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    uint32_t slot = kira_l3_handle_slot(handle);
+    uint32_t gen = kira_l3_handle_gen(handle);
+    if (gen == 0U || slot >= ns->bump_next) {
+        (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CHECK, handle, 0U,
+                                     desired_caps, KIRA_ACL_DECISION_DENY_INVALID);
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    kira_l3_handle_entry_t *e = kira_l3_hns_entry_ptr(ns, slot);
+    if (e == NULL || (e->flags & KIRA_L3_HFLAG_LIVE) == 0U || e->gen != gen) {
+        (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CHECK, handle, 0U,
+                                     desired_caps, KIRA_ACL_DECISION_DENY_INVALID);
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+
+    uint16_t cur_epoch = (uint16_t)(ns->token_epoch & 0xFFFFU);
+    if (e->token_epoch != cur_epoch) {
+        if (srm_opt == NULL || tok_opt == NULL) {
+            (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CHECK, handle, e->obj_id,
+                                         desired_caps, KIRA_ACL_DECISION_DENY_INVALID);
+            return KIRA_ACL_DECISION_DENY_INVALID;
+        }
+        kira_l3_srm_verdict_t verdict;
+        kira_acl_decision_t sdec = kira_l3_srm_evaluate(srm_opt, tok_opt, desired_caps,
+                                                        KIRA_L3_PRIV_NONE, NULL, &verdict);
+        if (sdec != KIRA_ACL_DECISION_ALLOW) {
+            (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CHECK, handle, e->obj_id,
+                                         desired_caps, sdec);
+            return sdec;
+        }
+        e->granted_caps &= verdict.granted_caps;
+        e->token_epoch = cur_epoch;
+    }
+
+    if (out_caps != NULL) {
+        *out_caps = e->granted_caps;
+    }
+    if ((e->granted_caps & desired_caps) != desired_caps) {
+        (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CHECK, handle, e->obj_id,
+                                     desired_caps, KIRA_ACL_DECISION_DENY_DEFAULT);
+        return KIRA_ACL_DECISION_DENY_DEFAULT;
+    }
+    return KIRA_ACL_DECISION_ALLOW;
+}
+
+static kira_acl_decision_t kira_l3_hns_dup(kira_l3_handle_ns_t *ns,
+                                           kira_l3_handle_t src_handle,
+                                           uint32_t req_caps,
+                                           uint16_t extra_flags,
+                                           kira_l3_handle_t *out_handle) {
+    if (out_handle == NULL || ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC ||
+        !kira_acl_cap_mask_valid(req_caps) ||
+        (extra_flags & ~KIRA_L3_HFLAG_VALID_MASK) != 0U) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    *out_handle = 0ULL;
+    uint32_t src_caps = 0U;
+    kira_acl_decision_t cdec = kira_l3_hns_check(ns, src_handle, req_caps,
+                                                 NULL, NULL, &src_caps);
+    if (cdec != KIRA_ACL_DECISION_ALLOW) {
+        (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_DUP, src_handle, 0U,
+                                     req_caps, cdec);
+        return cdec;
+    }
+    kira_l3_handle_entry_t *src = kira_l3_hns_entry_ptr(ns, kira_l3_handle_slot(src_handle));
+    if (src == NULL || (req_caps & ~src_caps) != 0U) {
+        return KIRA_ACL_DECISION_DENY_RESTRICTED;
+    }
+    uint32_t atten_caps = src_caps & req_caps;
+    uint16_t dup_flags = (uint16_t)((src->flags & KIRA_L3_HFLAG_PROTECT_CLOSE) |
+                                    extra_flags);
+    kira_acl_err_t rc = kira_l3_hns_open(ns, src->obj_id, atten_caps, dup_flags, out_handle);
+    if (rc != KIRA_ACL_OK) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_DUP, *out_handle, src->obj_id,
+                                 atten_caps, KIRA_ACL_DECISION_ALLOW);
+    return KIRA_ACL_DECISION_ALLOW;
+}
+
+static kira_acl_decision_t kira_l3_hns_close(kira_l3_handle_ns_t *ns,
+                                             kira_l3_handle_t handle) {
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    uint32_t slot = kira_l3_handle_slot(handle);
+    uint32_t gen = kira_l3_handle_gen(handle);
+    if (gen == 0U || slot >= ns->bump_next) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    kira_l3_handle_entry_t *e = kira_l3_hns_entry_ptr(ns, slot);
+    if (e == NULL || (e->flags & KIRA_L3_HFLAG_LIVE) == 0U || e->gen != gen) {
+        return KIRA_ACL_DECISION_DENY_INVALID;
+    }
+    if ((e->flags & KIRA_L3_HFLAG_PROTECT_CLOSE) != 0U) {
+        (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CLOSE, handle, e->obj_id,
+                                     e->granted_caps, KIRA_ACL_DECISION_DENY_EXPLICIT);
+        return KIRA_ACL_DECISION_DENY_EXPLICIT;
+    }
+
+    uint32_t obj_id = e->obj_id;
+    e->flags = 0U;
+    e->granted_caps = 0U;
+    e->gen = kira_l3_next_gen(e->gen);
+    if (ns->live_count > 0U) {
+        ns->live_count--;
+    }
+
+    if (ns->reuse_count == KIRA_L3_HNS_REUSE_FIFO_CAP) {
+        ns->reuse_head = (ns->reuse_head + 1U) % KIRA_L3_HNS_REUSE_FIFO_CAP;
+        ns->reuse_count--;
+    }
+    ns->reuse_fifo[ns->reuse_tail] = slot;
+    ns->reuse_tail = (ns->reuse_tail + 1U) % KIRA_L3_HNS_REUSE_FIFO_CAP;
+    ns->reuse_count++;
+
+    (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_CLOSE, handle, obj_id,
+                                 0U, KIRA_ACL_DECISION_ALLOW);
+    return KIRA_ACL_DECISION_ALLOW;
+}
+
+static void kira_l3_hns_invalidate_epoch(kira_l3_handle_ns_t *ns) {
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC) {
+        return;
+    }
+    ns->token_epoch++;
+    if ((ns->token_epoch & 0xFFFFU) == 0U) {
+        ns->token_epoch++;
+    }
+    (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_EPOCH, 0ULL,
+                                 ns->token_epoch, 0U, KIRA_ACL_DECISION_ALLOW);
+}
+
+static kira_acl_err_t kira_l3_hns_dir_bind(kira_l3_handle_ns_t *ns,
+                                           uint32_t silo_id,
+                                           const char *name,
+                                           uint32_t obj_id,
+                                           bool is_shadow) {
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC || name == NULL ||
+        name[0] == '\0' || ns->dir_slab.ptr == NULL ||
+        ns->dir_used >= ns->dir_capacity) {
+        return KIRA_ACL_ERR_ARGS;
+    }
+    uint64_t hash = kira_l3_srm_fnv1a_bytes(name, strlen(name), KIRA_L3_SRM_CHAIN_SEED);
+    uint32_t bucket = (uint32_t)(hash % (uint64_t)KIRA_L3_HNS_DIR_BUCKETS);
+    uint32_t *heads = is_shadow ? ns->shadow_buckets : ns->dir_buckets;
+
+    uint32_t idx = ns->dir_used++;
+    kira_l3_dir_entry_t *entries = (kira_l3_dir_entry_t *)ns->dir_slab.ptr;
+    kira_l3_dir_entry_t *de = &entries[idx];
+    de->name_hash = hash;
+    de->obj_id = obj_id;
+    de->silo_id = silo_id;
+    de->next_idx = heads[bucket];
+    de->flags = KIRA_L3_DIR_FLAG_LIVE | (is_shadow ? KIRA_L3_DIR_FLAG_SHADOW : 0U);
+    de->ref_count = 1U;
+    de->reserved = 0U;
+    heads[bucket] = idx;
+
+    (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_DIR_BIND, 0ULL,
+                                 obj_id, silo_id, KIRA_ACL_DECISION_ALLOW);
+    return KIRA_ACL_OK;
+}
+
+static bool kira_l3_hns_dir_lookup(kira_l3_handle_ns_t *ns,
+                                   uint32_t silo_id,
+                                   const char *name,
+                                   uint32_t *out_obj_id,
+                                   bool *out_from_shadow) {
+    if (out_obj_id != NULL) {
+        *out_obj_id = 0U;
+    }
+    if (out_from_shadow != NULL) {
+        *out_from_shadow = false;
+    }
+    if (ns == NULL || ns->magic != KIRA_L3_HNS_MAGIC || name == NULL ||
+        name[0] == '\0' || ns->dir_slab.ptr == NULL) {
+        return false;
+    }
+    uint64_t hash = kira_l3_srm_fnv1a_bytes(name, strlen(name), KIRA_L3_SRM_CHAIN_SEED);
+    uint32_t bucket = (uint32_t)(hash % (uint64_t)KIRA_L3_HNS_DIR_BUCKETS);
+    const kira_l3_dir_entry_t *entries = (const kira_l3_dir_entry_t *)ns->dir_slab.ptr;
+
+    for (uint32_t idx = ns->dir_buckets[bucket];
+         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used;
+         idx = entries[idx].next_idx) {
+        const kira_l3_dir_entry_t *de = &entries[idx];
+        if ((de->flags & KIRA_L3_DIR_FLAG_LIVE) != 0U &&
+            de->silo_id == silo_id && de->name_hash == hash) {
+            if (out_obj_id != NULL) {
+                *out_obj_id = de->obj_id;
+            }
+            (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_DIR_LOOKUP, 0ULL,
+                                         de->obj_id, silo_id, KIRA_ACL_DECISION_ALLOW);
+            return true;
+        }
+    }
+
+    for (uint32_t idx = ns->shadow_buckets[bucket];
+         idx != KIRA_L3_HNS_INVALID_IDX && idx < ns->dir_used;
+         idx = entries[idx].next_idx) {
+        const kira_l3_dir_entry_t *de = &entries[idx];
+        if ((de->flags & KIRA_L3_DIR_FLAG_LIVE) != 0U &&
+            (de->flags & KIRA_L3_DIR_FLAG_SHADOW) != 0U &&
+            de->name_hash == hash) {
+            if (out_obj_id != NULL) {
+                *out_obj_id = de->obj_id;
+            }
+            if (out_from_shadow != NULL) {
+                *out_from_shadow = true;
+            }
+            (void)kira_l3_hns_audit_step(ns, KIRA_L3_HNS_OP_DIR_LOOKUP, 0ULL,
+                                         de->obj_id, silo_id, KIRA_ACL_DECISION_ALLOW);
+            return true;
+        }
+    }
+    return false;
+}
+
 /*
  * Truss contract: kira_fast_acl_selftest
  *   requires:   true.
  *   ensures:    returns 0 iff residual socket denylist, traversal, allow, pref-domain,
- *               bitmask, 0-float INT8 anomaly scorer, and Layer-3 SRM impersonation,
- *               DENY_ONLY group, restricted_sids, privilege, and proof-chain checks pass.
+ *               bitmask, 0-float INT8 anomaly scorer, Layer-3 SRM impersonation,
+ *               DENY_ONLY group, restricted_sids, privilege, proof-chain, MIC, and
+ *               Study 157 Q4 handle namespace / silo directory checks pass.
  *   terminates: always (fixed finite sequence).
- *   effects:    none outside stack frame and temporary SRM hugepage arena.
+ *   effects:    none outside stack frame and temporary SRM/handle hugepage arenas.
  */
 int kira_fast_acl_selftest(void) {
     kira_acl_token_t tok;
@@ -1667,6 +2173,98 @@ int kira_fast_acl_selftest(void) {
         return -24;
     }
 
+    /* 7. Study 157 Q4 Handle Namespace & Silo Directory selftest */
+    _Static_assert(sizeof(kira_acl_token_t) + sizeof(kira_acl_unix_gate_t) +
+                       sizeof(kira_l3_srm_arena_t) + sizeof(kira_l3_token_t) +
+                       sizeof(kira_l3_srm_verdict_t) + sizeof(kira_l3_handle_ns_t) < 65536U,
+                   "kira_fast_acl_selftest stack frame with handle_ns must stay under 64 KiB");
+
+    kira_l3_handle_ns_t hns;
+    if (kira_l3_hns_init(&hns) != KIRA_ACL_OK ||
+        (KIRA_L3_HNS_LEVEL_CODE_MASK != 3U) ||
+        hns.slab_count != 1U ||
+        hns.slabs[0].mapped_len < KIRA_L3_HNS_SLAB_BYTES ||
+        hns.dir_slab.mapped_len < KIRA_L3_HNS_SLAB_BYTES) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -25;
+    }
+
+    kira_l3_handle_t h_prot = 0ULL;
+    kira_l3_handle_t h_dup = 0ULL;
+    kira_l3_handle_t h_tmp = 0ULL;
+    kira_l3_handle_t h_next = 0ULL;
+    uint32_t cached_caps = 0U;
+
+    /* Open handle with READ | UNIX_CONNECT | PROTECT_CLOSE and check O(1) cache */
+    if (kira_l3_hns_open(&hns, 42U,
+                         KIRA_ACL_CAP_READ | KIRA_ACL_CAP_UNIX_CONNECT,
+                         KIRA_L3_HFLAG_PROTECT_CLOSE | KIRA_L3_HFLAG_INHERIT |
+                             KIRA_L3_HFLAG_AUDIT_CLOSE,
+                         &h_prot) != KIRA_ACL_OK ||
+        kira_l3_hns_check(&hns, h_prot, KIRA_ACL_CAP_READ, NULL, NULL, &cached_caps) != KIRA_ACL_DECISION_ALLOW ||
+        cached_caps != (KIRA_ACL_CAP_READ | KIRA_ACL_CAP_UNIX_CONNECT) ||
+        kira_l3_hns_check(&hns, h_prot, KIRA_ACL_CAP_DELETE, NULL, NULL, NULL) != KIRA_ACL_DECISION_DENY_DEFAULT) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -26;
+    }
+
+    /* Monotonic dup attenuation (escalation denied; subset allowed & inherits PROTECT_CLOSE) */
+    if (kira_l3_hns_dup(&hns, h_prot, KIRA_ACL_CAP_READ | KIRA_ACL_CAP_DELETE, 0U, &h_dup) == KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_hns_dup(&hns, h_prot, KIRA_ACL_CAP_READ, 0U, &h_dup) != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_hns_check(&hns, h_dup, KIRA_ACL_CAP_UNIX_CONNECT, NULL, NULL, NULL) != KIRA_ACL_DECISION_DENY_DEFAULT) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -27;
+    }
+
+    /* PROTECT_CLOSE enforcement on both original and duplicated handle */
+    if (kira_l3_hns_close(&hns, h_prot) != KIRA_ACL_DECISION_DENY_EXPLICIT ||
+        kira_l3_hns_close(&hns, h_dup) != KIRA_ACL_DECISION_DENY_EXPLICIT) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -28;
+    }
+
+    /* Unprotected close + stale generation reject + delayed-reuse FIFO check */
+    if (kira_l3_hns_open(&hns, 99U, KIRA_ACL_CAP_READ, 0U, &h_tmp) != KIRA_ACL_OK ||
+        kira_l3_hns_close(&hns, h_tmp) != KIRA_ACL_DECISION_ALLOW ||
+        kira_l3_hns_check(&hns, h_tmp, KIRA_ACL_CAP_READ, NULL, NULL, NULL) != KIRA_ACL_DECISION_DENY_INVALID ||
+        kira_l3_hns_open(&hns, 100U, KIRA_ACL_CAP_READ, 0U, &h_next) != KIRA_ACL_OK ||
+        kira_l3_handle_slot(h_next) == kira_l3_handle_slot(h_tmp) ||
+        hns.reuse_count != 1U) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -29;
+    }
+
+    /* token_epoch invalidation: fail-closed without SRM, refresh with SRM */
+    kira_l3_hns_invalidate_epoch(&hns);
+    if (kira_l3_hns_check(&hns, h_prot, KIRA_ACL_CAP_READ, NULL, NULL, NULL) != KIRA_ACL_DECISION_DENY_INVALID ||
+        kira_l3_hns_check(&hns, h_prot, KIRA_ACL_CAP_READ, &srm, &l3tok, &cached_caps) != KIRA_ACL_DECISION_ALLOW ||
+        (cached_caps & KIRA_ACL_CAP_READ) == 0U) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -30;
+    }
+
+    /* 37-bucket FNV-1a silo directory + shadow fallback */
+    uint32_t found_obj = 0U;
+    bool from_shadow = false;
+    if (kira_l3_hns_dir_bind(&hns, 0U, "\\BaseNamedObjects\\KiraEvt", 700U, true) != KIRA_ACL_OK ||
+        kira_l3_hns_dir_bind(&hns, 7U, "\\BaseNamedObjects\\KiraEvt", 707U, false) != KIRA_ACL_OK ||
+        !kira_l3_hns_dir_lookup(&hns, 7U, "\\BaseNamedObjects\\KiraEvt", &found_obj, &from_shadow) ||
+        found_obj != 707U || from_shadow ||
+        !kira_l3_hns_dir_lookup(&hns, 8U, "\\BaseNamedObjects\\KiraEvt", &found_obj, &from_shadow) ||
+        found_obj != 700U || !from_shadow ||
+        hns.audit_seq == 0ULL || hns.audit_digest == KIRA_L3_SRM_CHAIN_SEED) {
+        kira_l3_hns_destroy(&hns);
+        kira_l3_srm_arena_destroy(&srm);
+        return -31;
+    }
+
+    kira_l3_hns_destroy(&hns);
     kira_l3_srm_arena_destroy(&srm);
     return 0;
 }

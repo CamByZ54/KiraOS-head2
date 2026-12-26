@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -3771,6 +3772,7 @@ uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pres
  */
 static int kira_dxvk_l5_selftest(void);
 static int kira_dxvk_cmd_chain_selftest(void);
+static int kira_dxvk_ipc_ring_selftest(void);
 
 /*
  * Contract: kira_dxvk_l3_guard_selftest
@@ -3804,7 +3806,11 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (l5_rc != 0) {
         return l5_rc;
     }
-    return kira_dxvk_cmd_chain_selftest();
+    int chain_rc = kira_dxvk_cmd_chain_selftest();
+    if (chain_rc != 0) {
+        return chain_rc;
+    }
+    return kira_dxvk_ipc_ring_selftest();
 }
 
 /* ========================================================================== */
@@ -6167,5 +6173,744 @@ static int kira_dxvk_cmd_chain_selftest(void) {
 cleanup:
     kira_huge_free(&big_payload_buf);
     kira_dxvk_cmd_chain_destroy(&chain);
+    return rc;
+}
+
+/* ========================================================================== */
+/* Study 157 Q8: Lock-Free Shared-Section GDI/DXVK IPC Ring (KIPC / KIPR)     */
+/* ========================================================================== */
+
+#define KIRA_DXVK_IPC_HEADER_MAGIC   0x4350494BU /* "KIPC" LE */
+#define KIRA_DXVK_IPC_PACKET_MAGIC   0x5250494BU /* "KIPR" LE */
+#define KIRA_DXVK_IPC_VERSION        1U
+#define KIRA_DXVK_IPC_HEADER_SIZE    128U
+#define KIRA_DXVK_IPC_PACKET_SIZE    64U
+#define KIRA_DXVK_IPC_DIGEST_SIZE    32U
+#define KIRA_DXVK_IPC_TAG_SIZE       16U
+#define KIRA_DXVK_IPC_MAX_INLINE     16U
+
+#define KIRA_DXVK_IPC_FLAG_OOB_PTR   (1U << 0)
+#define KIRA_DXVK_IPC_FLAG_CHAINED   (1U << 1)
+#define KIRA_DXVK_IPC_FLAG_BARRIER   (1U << 2)
+#define KIRA_DXVK_IPC_FLAG_RETIRED   (1U << 3)
+#define KIRA_DXVK_IPC_FLAG_VALID_MASK \
+    (KIRA_DXVK_IPC_FLAG_OOB_PTR | KIRA_DXVK_IPC_FLAG_CHAINED | \
+     KIRA_DXVK_IPC_FLAG_BARRIER | KIRA_DXVK_IPC_FLAG_RETIRED)
+
+typedef struct {
+    uint32_t          magic;
+    uint16_t          version;
+    uint16_t          packet_size;
+    uint64_t          ring_bytes;
+    uint64_t          oob_bytes;
+    uint64_t          capacity_packets;
+    _Atomic uint64_t  producer_off;
+    _Atomic uint64_t  producer_fence;
+    _Atomic uint64_t  consumer_off;
+    _Atomic uint64_t  consumer_fence;
+    uint8_t           chain_sha256[KIRA_DXVK_IPC_DIGEST_SIZE];
+    uint64_t          reclaimed_bytes;
+    uint64_t          last_reclaimed_off;
+    int8_t            pressure_i8;
+    uint8_t           flags;
+    uint8_t           reserved[14];
+} kira_dxvk_ipc_header_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t opcode;
+    uint16_t flags;
+    uint64_t seq_fence;
+    uint64_t payload_off;
+    uint32_t payload_len;
+    uint32_t surface_handle;
+    uint8_t  inline_data[KIRA_DXVK_IPC_MAX_INLINE];
+    uint8_t  digest_sha256[KIRA_DXVK_IPC_TAG_SIZE];
+} kira_dxvk_ipc_packet_t;
+
+typedef struct {
+    kira_huge_buf_t          section_buf;
+    kira_dxvk_ipc_header_t  *hdr;
+    kira_dxvk_ipc_packet_t  *packets;
+    uint8_t                 *oob_base;
+    uint64_t                 ring_bytes;
+    uint64_t                 oob_bytes;
+    uint64_t                 capacity_packets;
+    uint64_t                 next_fence;
+    uint8_t                  producer_chain_sha256[KIRA_DXVK_IPC_DIGEST_SIZE];
+    uint8_t                  consumer_chain_sha256[KIRA_DXVK_IPC_DIGEST_SIZE];
+    uint32_t                 page_bytes;
+    uint32_t                 initialized;
+} kira_dxvk_ipc_ring_t;
+
+_Static_assert(sizeof(kira_dxvk_ipc_header_t) == 128U, "KIPC header must be 128 bytes");
+_Static_assert(sizeof(kira_dxvk_ipc_packet_t) == 64U, "KIPR packet must be 64 bytes");
+_Static_assert(sizeof(kira_dxvk_ipc_ring_t) < 65536U, "kira_dxvk_ipc_ring_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: dxvk_rotr32
+ *   requires:   none.
+ *   ensures:    returns 32-bit right rotation of x by (n & 31) bits.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint32_t dxvk_rotr32(uint32_t x, unsigned int n) {
+    unsigned int shift = n & 31U;
+    return (shift == 0U) ? x : ((x >> shift) | (x << (32U - shift)));
+}
+
+/*
+ * Contract: dxvk_write_u64_le
+ *   requires:   p != NULL with >= 8 writable bytes.
+ *   ensures:    encodes v in little-endian order into p[0..7].
+ *   terminates: O(1).
+ *   effects:    writes p[0..7].
+ */
+static void dxvk_write_u64_le(uint8_t *p, uint64_t v) {
+    for (size_t i = 0U; i < 8U; ++i) {
+        p[i] = (uint8_t)((v >> (i * 8U)) & 0xFFU);
+    }
+}
+
+/*
+ * Contract: dxvk_ct_equal_16
+ *   requires:   a != NULL and b != NULL (16 bytes each).
+ *   ensures:    constant-time equality returning true iff a[0..15] == b[0..15].
+ *   terminates: bounded by 16 iterations.
+ *   effects:    none (pure).
+ */
+static bool dxvk_ct_equal_16(const uint8_t a[KIRA_DXVK_IPC_TAG_SIZE],
+                             const uint8_t b[KIRA_DXVK_IPC_TAG_SIZE]) {
+    uint8_t diff = 0U;
+    for (size_t i = 0U; i < KIRA_DXVK_IPC_TAG_SIZE; ++i) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0U;
+}
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t total_bytes;
+    uint8_t  block[64];
+    size_t   block_len;
+} dxvk_sha256_ctx_t;
+
+/*
+ * Contract: dxvk_sha256_process_block
+ *   requires:   state != NULL (8 words) and block != NULL (64 bytes).
+ *   ensures:    executes one FIPS 180-4 SHA-256 compression on state.
+ *   terminates: bounded by 64 rounds.
+ *   effects:    mutates state[0..7].
+ */
+static void dxvk_sha256_process_block(uint32_t state[8], const uint8_t block[64]) {
+    static const uint32_t k[64] = {
+        0x428A2F98U, 0x71374491U, 0xB5C0FBCFU, 0xE9B5DBA5U,
+        0x3956C25BU, 0x59F111F1U, 0x923F82A4U, 0xAB1C5ED5U,
+        0xD807AA98U, 0x12835B01U, 0x243185BEU, 0x550C7DC3U,
+        0x72BE5D74U, 0x80DEB1FEU, 0x9BDC06A7U, 0xC19BF174U,
+        0xE49B69C1U, 0xEFBE4786U, 0x0FC19DC6U, 0x240CA1CCU,
+        0x2DE92C6FU, 0x4A7484AAU, 0x5CB0A9DCU, 0x76F988DAU,
+        0x983E5152U, 0xA831C66DU, 0xB00327C8U, 0xBF597FC7U,
+        0xC6E00BF3U, 0xD5A79147U, 0x06CA6351U, 0x14292967U,
+        0x27B70A85U, 0x2E1B2138U, 0x4D2C6DFCU, 0x53380D13U,
+        0x650A7354U, 0x766A0ABBU, 0x81C2C92EU, 0x92722C85U,
+        0xA2BFE8A1U, 0xA81A664BU, 0xC24B8B70U, 0xC76C51A3U,
+        0xD192E819U, 0xD6990624U, 0xF40E3585U, 0x106AA070U,
+        0x19A4C116U, 0x1E376C08U, 0x2748774CU, 0x34B0BCB5U,
+        0x391C0CB3U, 0x4ED8AA4AU, 0x5B9CCA4FU, 0x682E6FF3U,
+        0x748F82EEU, 0x78A5636FU, 0x84C87814U, 0x8CC70208U,
+        0x90BEFFFAU, 0xA4506CEBU, 0xBEF9A3F7U, 0xC67178F2U
+    };
+    uint32_t w[64];
+    for (size_t i = 0U; i < 16U; ++i) {
+        w[i] = read_u32_be(block + (i * 4U));
+    }
+    for (size_t i = 16U; i < 64U; ++i) {
+        uint32_t s0 = dxvk_rotr32(w[i - 15U], 7U) ^ dxvk_rotr32(w[i - 15U], 18U) ^ (w[i - 15U] >> 3);
+        uint32_t s1 = dxvk_rotr32(w[i - 2U], 17U) ^ dxvk_rotr32(w[i - 2U], 19U) ^ (w[i - 2U] >> 10);
+        w[i] = w[i - 16U] + s0 + w[i - 7U] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (size_t i = 0U; i < 64U; ++i) {
+        uint32_t S1 = dxvk_rotr32(e, 6U) ^ dxvk_rotr32(e, 11U) ^ dxvk_rotr32(e, 25U);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + S1 + ch + k[i] + w[i];
+        uint32_t S0 = dxvk_rotr32(a, 2U) ^ dxvk_rotr32(a, 13U) ^ dxvk_rotr32(a, 22U);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+static void dxvk_sha256_init(dxvk_sha256_ctx_t *ctx) {
+    ctx->state[0] = 0x6A09E667U;
+    ctx->state[1] = 0xBB67AE85U;
+    ctx->state[2] = 0x3C6EF372U;
+    ctx->state[3] = 0xA54FF53AU;
+    ctx->state[4] = 0x510E527FU;
+    ctx->state[5] = 0x9B05688CU;
+    ctx->state[6] = 0x1F83D9ABU;
+    ctx->state[7] = 0x5BE0CD19U;
+    ctx->total_bytes = 0ULL;
+    ctx->block_len = 0U;
+}
+
+static void dxvk_sha256_update(dxvk_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+    if (len == 0U || data == NULL) {
+        return;
+    }
+    ctx->total_bytes += (uint64_t)len;
+    size_t offset = 0U;
+    if (ctx->block_len > 0U) {
+        size_t need = 64U - ctx->block_len;
+        size_t take = (len < need) ? len : need;
+        memcpy(ctx->block + ctx->block_len, data, take);
+        ctx->block_len += take;
+        offset += take;
+        if (ctx->block_len == 64U) {
+            dxvk_sha256_process_block(ctx->state, ctx->block);
+            ctx->block_len = 0U;
+        }
+    }
+    while (len - offset >= 64U) {
+        dxvk_sha256_process_block(ctx->state, data + offset);
+        offset += 64U;
+    }
+    size_t rem = len - offset;
+    if (rem > 0U) {
+        memcpy(ctx->block, data + offset, rem);
+        ctx->block_len = rem;
+    }
+}
+
+static void dxvk_sha256_final(dxvk_sha256_ctx_t *ctx,
+                              uint8_t out_hash[KIRA_DXVK_IPC_DIGEST_SIZE]) {
+    uint8_t tail[128];
+    memset(tail, 0, sizeof(tail));
+    size_t rem = ctx->block_len;
+    if (rem > 0U) {
+        memcpy(tail, ctx->block, rem);
+    }
+    tail[rem] = 0x80U;
+    size_t pad_blocks = (rem + 1U + 8U <= 64U) ? 1U : 2U;
+    size_t total_tail = pad_blocks * 64U;
+    uint64_t bit_len = ctx->total_bytes * 8ULL;
+    write_u32_be(tail + total_tail - 8U, (uint32_t)(bit_len >> 32));
+    write_u32_be(tail + total_tail - 4U, (uint32_t)(bit_len & 0xFFFFFFFFULL));
+    dxvk_sha256_process_block(ctx->state, tail);
+    if (pad_blocks == 2U) {
+        dxvk_sha256_process_block(ctx->state, tail + 64U);
+    }
+    for (size_t i = 0U; i < 8U; ++i) {
+        write_u32_be(out_hash + (i * 4U), ctx->state[i]);
+    }
+}
+
+/*
+ * Contract: dxvk_ipc_pressure_i8
+ *   requires:   none.
+ *   ensures:    returns 0-float INT8 Q7 ring occupancy guard in [0, 127];
+ *               fails closed to 127 when ring_bytes == 0 or used_bytes > ring_bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t dxvk_ipc_pressure_i8(uint64_t used_bytes, uint64_t ring_bytes) {
+    if (ring_bytes == 0ULL || used_bytes > ring_bytes) {
+        return (int8_t)127;
+    }
+    uint64_t q = (used_bytes <= (UINT64_MAX / 127ULL))
+                     ? ((used_bytes * 127ULL) / ring_bytes)
+                     : ((used_bytes / (ring_bytes / 127ULL + 1ULL)));
+    if (q > 127ULL) {
+        return (int8_t)127;
+    }
+    return (int8_t)q;
+}
+
+/*
+ * Contract: dxvk_ipc_validate_oob_ptr
+ *   requires:   ring != NULL and initialized.
+ *   ensures:    fails closed on unknown flags, OOB_PTR without backing region,
+ *               overflowing or out-of-range [payload_off, payload_off + payload_len),
+ *               or inline payload_len > KIRA_DXVK_IPC_MAX_INLINE / non-zero payload_off.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static bool dxvk_ipc_validate_oob_ptr(const kira_dxvk_ipc_ring_t *ring,
+                                      uint16_t flags,
+                                      uint64_t payload_off,
+                                      uint32_t payload_len) {
+    if (ring == NULL || ring->initialized == 0U) {
+        return false;
+    }
+    if ((flags & (uint16_t)(~KIRA_DXVK_IPC_FLAG_VALID_MASK)) != 0U) {
+        return false;
+    }
+    if ((flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) != 0U) {
+        if (ring->oob_base == NULL || ring->oob_bytes == 0ULL || payload_len == 0U) {
+            return false;
+        }
+        if (payload_off > ring->oob_bytes) {
+            return false;
+        }
+        if ((uint64_t)payload_len > ring->oob_bytes - payload_off) {
+            return false;
+        }
+        return true;
+    }
+    return (payload_off == 0ULL) && (payload_len <= KIRA_DXVK_IPC_MAX_INLINE);
+}
+
+/*
+ * Contract: dxvk_ipc_chain_step_sha256
+ *   requires:   prev_digest != NULL (32 B), pkt != NULL, out_digest != NULL (32 B).
+ *               When OOB_PTR flag is set, oob_ptr != NULL with pkt->payload_len readable bytes.
+ *   ensures:    computes SHA-256(prev_digest || packet_header_and_inline || optional_oob_payload)
+ *               into out_digest without using SHA-1.
+ *   terminates: bounded by 48 + payload_len bytes hashed.
+ *   effects:    writes out_digest[0..31] only.
+ */
+static void dxvk_ipc_chain_step_sha256(const uint8_t prev_digest[KIRA_DXVK_IPC_DIGEST_SIZE],
+                                       const kira_dxvk_ipc_packet_t *pkt,
+                                       const uint8_t *oob_ptr,
+                                       uint8_t out_digest[KIRA_DXVK_IPC_DIGEST_SIZE]) {
+    uint8_t wire[48];
+    write_u32_le(wire + 0U, pkt->magic);
+    write_u16_le(wire + 4U, pkt->opcode);
+    write_u16_le(wire + 6U, pkt->flags);
+    dxvk_write_u64_le(wire + 8U, pkt->seq_fence);
+    dxvk_write_u64_le(wire + 16U, pkt->payload_off);
+    write_u32_le(wire + 24U, pkt->payload_len);
+    write_u32_le(wire + 28U, pkt->surface_handle);
+    memcpy(wire + 32U, pkt->inline_data, KIRA_DXVK_IPC_MAX_INLINE);
+
+    dxvk_sha256_ctx_t ctx;
+    dxvk_sha256_init(&ctx);
+    dxvk_sha256_update(&ctx, prev_digest, KIRA_DXVK_IPC_DIGEST_SIZE);
+    dxvk_sha256_update(&ctx, wire, sizeof(wire));
+    if ((pkt->flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) != 0U && oob_ptr != NULL && pkt->payload_len > 0U) {
+        dxvk_sha256_update(&ctx, oob_ptr, (size_t)pkt->payload_len);
+    }
+    dxvk_sha256_final(&ctx, out_digest);
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_init
+ *   requires:   ring != NULL, ring_bytes >= 64 and multiple of 64 (no 4 MiB cap).
+ *   ensures:    allocates HugePage-backed shared section (128 B KIPC header + ring_bytes +
+ *               optional oob_bytes), zeroes state, and initializes release-ordered atomics.
+ *   terminates: O(1) allocation + header initialization.
+ *   effects:    allocates ring->section_buf; writes *ring.
+ */
+static kira_dxvk_status_t kira_dxvk_ipc_ring_init(kira_dxvk_ipc_ring_t *ring,
+                                                  uint64_t ring_bytes,
+                                                  uint64_t oob_bytes) {
+    if (ring == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(ring, 0, sizeof(*ring));
+    if (ring_bytes < (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        (ring_bytes & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (ring_bytes > UINT64_MAX - (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE ||
+        oob_bytes > UINT64_MAX - ((uint64_t)KIRA_DXVK_IPC_HEADER_SIZE + ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    uint64_t total_u64 = (uint64_t)KIRA_DXVK_IPC_HEADER_SIZE + ring_bytes + oob_bytes;
+    if (total_u64 > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    size_t total_bytes = (size_t)total_u64;
+    kira_huge_tier_t tier = (total_bytes >= KIRA_HUGEPAGE_SIZE)
+                                ? KIRA_HUGE_TIER_2M
+                                : kira_huge_select_tier(total_bytes);
+    if (!kira_huge_alloc_tier(total_bytes, tier, true, &ring->section_buf) ||
+        !kira_huge_truss_buf_valid(&ring->section_buf, total_bytes)) {
+        kira_huge_free(&ring->section_buf);
+        memset(ring, 0, sizeof(*ring));
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint8_t *base = (uint8_t *)ring->section_buf.ptr;
+    ring->hdr = (kira_dxvk_ipc_header_t *)base;
+    ring->packets = (kira_dxvk_ipc_packet_t *)(base + KIRA_DXVK_IPC_HEADER_SIZE);
+    ring->oob_base = (oob_bytes > 0ULL)
+                         ? (base + KIRA_DXVK_IPC_HEADER_SIZE + (size_t)ring_bytes)
+                         : NULL;
+    ring->ring_bytes = ring_bytes;
+    ring->oob_bytes = oob_bytes;
+    ring->capacity_packets = ring_bytes / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE;
+    ring->next_fence = 1ULL;
+
+    long psize = sysconf(_SC_PAGESIZE);
+    ring->page_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+
+    ring->hdr->magic = KIRA_DXVK_IPC_HEADER_MAGIC;
+    ring->hdr->version = KIRA_DXVK_IPC_VERSION;
+    ring->hdr->packet_size = KIRA_DXVK_IPC_PACKET_SIZE;
+    ring->hdr->ring_bytes = ring_bytes;
+    ring->hdr->oob_bytes = oob_bytes;
+    ring->hdr->capacity_packets = ring->capacity_packets;
+    atomic_store_explicit(&ring->hdr->producer_off, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->hdr->producer_fence, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->hdr->consumer_off, 0ULL, memory_order_release);
+    atomic_store_explicit(&ring->hdr->consumer_fence, 0ULL, memory_order_release);
+    ring->hdr->reclaimed_bytes = 0ULL;
+    ring->hdr->last_reclaimed_off = 0ULL;
+    ring->hdr->pressure_i8 = 0;
+    ring->hdr->flags = 0U;
+    ring->initialized = 1U;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_destroy
+ *   requires:   ring may be NULL or initialized.
+ *   ensures:    releases HugePage section memory and zeroes *ring.
+ *   terminates: O(1).
+ *   effects:    frees ring->section_buf.
+ */
+static void kira_dxvk_ipc_ring_destroy(kira_dxvk_ipc_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->section_buf);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_publish
+ *   requires:   ring != NULL and initialized; opcode != 0.
+ *   ensures:    validates OOB_PTR bounds fail-closed, checks lock-free SPSC free space
+ *               via consumer_off acquire, writes 64 B KIPR packet with SHA-256 chain tag,
+ *               and publishes producer_off/producer_fence with release ordering.
+ *   terminates: O(1) + SHA-256 over packet (+ optional OOB payload).
+ *   effects:    mutates ring packet slot, header digest/pressure, and release atomics.
+ */
+static kira_dxvk_status_t kira_dxvk_ipc_ring_publish(kira_dxvk_ipc_ring_t *ring,
+                                                     uint16_t opcode,
+                                                     uint16_t flags,
+                                                     uint32_t surface_handle,
+                                                     uint64_t payload_off,
+                                                     uint32_t payload_len,
+                                                     const uint8_t *inline_data,
+                                                     uint64_t *out_fence) {
+    if (out_fence != NULL) {
+        *out_fence = 0ULL;
+    }
+    if (ring == NULL || ring->initialized == 0U || ring->hdr == NULL || opcode == 0U) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (ring->hdr->magic != KIRA_DXVK_IPC_HEADER_MAGIC ||
+        ring->hdr->version != KIRA_DXVK_IPC_VERSION ||
+        ring->hdr->packet_size != KIRA_DXVK_IPC_PACKET_SIZE) {
+        return KIRA_DXVK_ERR_BAD_MAGIC;
+    }
+    uint16_t effective_flags = (uint16_t)(flags | KIRA_DXVK_IPC_FLAG_CHAINED);
+    if (!dxvk_ipc_validate_oob_ptr(ring, effective_flags, payload_off, payload_len)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if ((effective_flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) == 0U &&
+        payload_len > 0U && inline_data == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+
+    uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_acquire);
+    uint64_t prod_off = atomic_load_explicit(&ring->hdr->producer_off, memory_order_relaxed);
+    if (prod_off < cons_off || (prod_off - cons_off) >= ring->ring_bytes) {
+        return KIRA_DXVK_ERR_TABLE_FULL;
+    }
+    if (prod_off > UINT64_MAX - (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        ring->next_fence == UINT64_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t slot_idx = (prod_off / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE) % ring->capacity_packets;
+    kira_dxvk_ipc_packet_t *pkt = &ring->packets[slot_idx];
+    memset(pkt, 0, sizeof(*pkt));
+    uint64_t fence = ring->next_fence;
+    pkt->magic = KIRA_DXVK_IPC_PACKET_MAGIC;
+    pkt->opcode = opcode;
+    pkt->flags = effective_flags;
+    pkt->seq_fence = fence;
+    pkt->payload_off = payload_off;
+    pkt->payload_len = payload_len;
+    pkt->surface_handle = surface_handle;
+    if ((effective_flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) == 0U && payload_len > 0U) {
+        memcpy(pkt->inline_data, inline_data, (size_t)payload_len);
+    }
+
+    const uint8_t *oob_ptr = ((effective_flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) != 0U)
+                                 ? (ring->oob_base + (size_t)payload_off)
+                                 : NULL;
+    uint8_t next_digest[KIRA_DXVK_IPC_DIGEST_SIZE];
+    dxvk_ipc_chain_step_sha256(ring->producer_chain_sha256, pkt, oob_ptr, next_digest);
+    memcpy(pkt->digest_sha256, next_digest, KIRA_DXVK_IPC_TAG_SIZE);
+    memcpy(ring->producer_chain_sha256, next_digest, KIRA_DXVK_IPC_DIGEST_SIZE);
+    memcpy(ring->hdr->chain_sha256, next_digest, KIRA_DXVK_IPC_DIGEST_SIZE);
+
+    uint64_t new_prod_off = prod_off + (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE;
+    ring->hdr->pressure_i8 = dxvk_ipc_pressure_i8(new_prod_off - cons_off, ring->ring_bytes);
+    ring->next_fence = fence + 1ULL;
+
+    atomic_store_explicit(&ring->hdr->producer_off, new_prod_off, memory_order_release);
+    atomic_store_explicit(&ring->hdr->producer_fence, fence, memory_order_release);
+    if (out_fence != NULL) {
+        *out_fence = fence;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_consume
+ *   requires:   ring != NULL and initialized; out_pkt != NULL.
+ *   ensures:    acquires producer_off/producer_fence, validates KIPR magic, OOB_PTR bounds,
+ *               fence ordering, and SHA-256 chain tag (fail-closed on tamper), then advances
+ *               consumer_off/consumer_fence with release ordering.
+ *   terminates: O(1) + SHA-256 over packet (+ optional OOB payload).
+ *   effects:    mutates consumer_chain_sha256, consumer_off/consumer_fence, and *out_pkt.
+ */
+static kira_dxvk_status_t kira_dxvk_ipc_ring_consume(kira_dxvk_ipc_ring_t *ring,
+                                                     kira_dxvk_ipc_packet_t *out_pkt,
+                                                     uint8_t out_chain_sha256[KIRA_DXVK_IPC_DIGEST_SIZE]) {
+    if (out_pkt != NULL) {
+        memset(out_pkt, 0, sizeof(*out_pkt));
+    }
+    if (ring == NULL || ring->initialized == 0U || ring->hdr == NULL || out_pkt == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    uint64_t prod_fence = atomic_load_explicit(&ring->hdr->producer_fence, memory_order_acquire);
+    uint64_t prod_off = atomic_load_explicit(&ring->hdr->producer_off, memory_order_acquire);
+    uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_relaxed);
+    if (cons_off >= prod_off) {
+        return KIRA_DXVK_ERR_TRUNCATED;
+    }
+
+    uint64_t slot_idx = (cons_off / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE) % ring->capacity_packets;
+    const kira_dxvk_ipc_packet_t *pkt = &ring->packets[slot_idx];
+    if (pkt->magic != KIRA_DXVK_IPC_PACKET_MAGIC) {
+        return KIRA_DXVK_ERR_BAD_MAGIC;
+    }
+    if (pkt->seq_fence == 0ULL || pkt->seq_fence > prod_fence) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (!dxvk_ipc_validate_oob_ptr(ring, pkt->flags, pkt->payload_off, pkt->payload_len)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    const uint8_t *oob_ptr = ((pkt->flags & KIRA_DXVK_IPC_FLAG_OOB_PTR) != 0U)
+                                 ? (ring->oob_base + (size_t)pkt->payload_off)
+                                 : NULL;
+    uint8_t expected_digest[KIRA_DXVK_IPC_DIGEST_SIZE];
+    dxvk_ipc_chain_step_sha256(ring->consumer_chain_sha256, pkt, oob_ptr, expected_digest);
+    if (!dxvk_ct_equal_16(pkt->digest_sha256, expected_digest)) {
+        return KIRA_DXVK_ERR_HASH_MISMATCH;
+    }
+
+    *out_pkt = *pkt;
+    memcpy(ring->consumer_chain_sha256, expected_digest, KIRA_DXVK_IPC_DIGEST_SIZE);
+    if (out_chain_sha256 != NULL) {
+        memcpy(out_chain_sha256, expected_digest, KIRA_DXVK_IPC_DIGEST_SIZE);
+    }
+
+    uint64_t new_cons_off = cons_off + (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE;
+    ring->hdr->pressure_i8 = dxvk_ipc_pressure_i8(prod_off - new_cons_off, ring->ring_bytes);
+    atomic_store_explicit(&ring->hdr->consumer_off, new_cons_off, memory_order_release);
+    atomic_store_explicit(&ring->hdr->consumer_fence, pkt->seq_fence, memory_order_release);
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_retire_and_reclaim
+ *   requires:   ring != NULL and initialized; retire_fence > 0.
+ *   ensures:    fails closed when retire_fence > consumer_fence (never reclaims unconsumed
+ *               or in-flight pages). Reclaims only full page-aligned retired ring bytes
+ *               strictly behind consumer_off via kira_huge_dontneed when >= page_bytes.
+ *   terminates: O(1).
+ *   effects:    may release retired physical pages and update reclaimed_bytes / last_reclaimed_off.
+ */
+static kira_dxvk_status_t kira_dxvk_ipc_ring_retire_and_reclaim(kira_dxvk_ipc_ring_t *ring,
+                                                                uint64_t retire_fence,
+                                                                uint64_t *out_reclaimed_bytes) {
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = 0ULL;
+    }
+    if (ring == NULL || ring->initialized == 0U || ring->hdr == NULL || retire_fence == 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    uint64_t cons_fence = atomic_load_explicit(&ring->hdr->consumer_fence, memory_order_acquire);
+    uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_acquire);
+    if (retire_fence > cons_fence) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t page = (uint64_t)((ring->page_bytes > 0U) ? ring->page_bytes : 4096U);
+    uint64_t retired_bytes = (cons_off <= ring->ring_bytes) ? cons_off : ring->ring_bytes;
+    uint64_t aligned_retired = (retired_bytes / page) * page;
+    uint64_t last_off = ring->hdr->last_reclaimed_off;
+    if (aligned_retired <= last_off) {
+        return KIRA_DXVK_OK;
+    }
+
+    uint64_t reclaim_span = aligned_retired - last_off;
+    if (reclaim_span >= (uint64_t)KIRA_MTHP_64K_SIZE) {
+        uint8_t *reclaim_ptr = (uint8_t *)ring->packets + (size_t)last_off;
+        if (kira_huge_truss_is_aligned(reclaim_ptr, (size_t)page)) {
+            (void)kira_huge_dontneed(reclaim_ptr, (size_t)reclaim_span);
+        }
+    }
+    ring->hdr->last_reclaimed_off = aligned_retired;
+    ring->hdr->reclaimed_bytes += reclaim_span;
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = reclaim_span;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_ipc_ring_selftest
+ *   requires:   none.
+ *   ensures:    verifies 128 B KIPC / 64 B KIPR lock-free SPSC ring, inline + OOB_PTR
+ *               validation (including overflow fail-closed), SHA-256 chain integrity and
+ *               tamper detection, full/empty bounds, 0-float INT8 pressure guard, and
+ *               fence-gated retire_and_reclaim (0 = pass).
+ *   terminates: bounded by fixed test iterations.
+ *   effects:    allocates and frees a HugePage-backed test section.
+ */
+static int kira_dxvk_ipc_ring_selftest(void) {
+    int rc = 0;
+    kira_dxvk_ipc_ring_t ring;
+    memset(&ring, 0, sizeof(ring));
+
+    /* 128 KiB ring + 64 KiB OOB region. */
+    const uint64_t test_ring_bytes = 128ULL * 1024ULL;
+    const uint64_t test_oob_bytes = 64ULL * 1024ULL;
+    if (kira_dxvk_ipc_ring_init(&ring, test_ring_bytes, test_oob_bytes) != KIRA_DXVK_OK) {
+        return -301;
+    }
+    if (ring.hdr->magic != KIRA_DXVK_IPC_HEADER_MAGIC ||
+        ring.capacity_packets != (test_ring_bytes / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE)) {
+        rc = -302;
+        goto cleanup;
+    }
+
+    /* Fail-closed empty consume & bad OOB_PTR cases. */
+    kira_dxvk_ipc_packet_t pkt;
+    uint8_t digest[KIRA_DXVK_IPC_DIGEST_SIZE];
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_ERR_TRUNCATED) {
+        rc = -303;
+        goto cleanup;
+    }
+    uint64_t f_dummy = 0ULL;
+    if (kira_dxvk_ipc_ring_publish(&ring, 1U, KIRA_DXVK_IPC_FLAG_OOB_PTR, 1U,
+                                   test_oob_bytes - 4ULL, 16U, NULL, &f_dummy) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_ipc_ring_publish(&ring, 1U, KIRA_DXVK_IPC_FLAG_OOB_PTR, 1U,
+                                   UINT64_MAX - 2ULL, 16U, NULL, &f_dummy) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_ipc_ring_publish(&ring, 1U, 0x8000U, 1U, 0ULL, 0U, NULL, &f_dummy) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        dxvk_ipc_pressure_i8(10U, 0ULL) != 127 ||
+        dxvk_ipc_pressure_i8(100U, 50ULL) != 127) {
+        rc = -304;
+        goto cleanup;
+    }
+
+    /* Publish 1 inline + 1 OOB_PTR packet. */
+    const uint8_t inline_msg[8] = { 'K', 'I', 'R', 'A', 'D', 'X', 'V', 'K' };
+    const char oob_msg[] = "Q8_OOB_SHA256_CHAIN";
+    memcpy(ring.oob_base, oob_msg, sizeof(oob_msg));
+    uint64_t f1 = 0ULL;
+    uint64_t f2 = 0ULL;
+    if (kira_dxvk_ipc_ring_publish(&ring, 0x10U, 0U, 7U, 0ULL, 8U, inline_msg, &f1) != KIRA_DXVK_OK ||
+        kira_dxvk_ipc_ring_publish(&ring, 0x20U, KIRA_DXVK_IPC_FLAG_OOB_PTR, 7U,
+                                   0ULL, (uint32_t)sizeof(oob_msg), NULL, &f2) != KIRA_DXVK_OK ||
+        f1 != 1ULL || f2 != 2ULL) {
+        rc = -305;
+        goto cleanup;
+    }
+
+    /* Fence-gated reclaim must reject retiring ahead of consumer_fence (0). */
+    uint64_t reclaimed = 0ULL;
+    if (kira_dxvk_ipc_ring_retire_and_reclaim(&ring, f1, &reclaimed) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        rc = -306;
+        goto cleanup;
+    }
+
+    /* Consume both packets and verify chain digest matches producer head. */
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_OK ||
+        pkt.seq_fence != f1 || memcmp(pkt.inline_data, inline_msg, 8U) != 0) {
+        rc = -307;
+        goto cleanup;
+    }
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_OK ||
+        pkt.seq_fence != f2 ||
+        memcmp(digest, ring.producer_chain_sha256, KIRA_DXVK_IPC_DIGEST_SIZE) != 0) {
+        rc = -308;
+        goto cleanup;
+    }
+
+    /* Tamper OOB payload and verify consumer fails closed with HASH_MISMATCH. */
+    uint64_t f3 = 0ULL;
+    if (kira_dxvk_ipc_ring_publish(&ring, 0x21U, KIRA_DXVK_IPC_FLAG_OOB_PTR, 7U,
+                                   0ULL, (uint32_t)sizeof(oob_msg), NULL, &f3) != KIRA_DXVK_OK) {
+        rc = -309;
+        goto cleanup;
+    }
+    ring.oob_base[0] ^= 0xFFU;
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_ERR_HASH_MISMATCH) {
+        rc = -310;
+        goto cleanup;
+    }
+    ring.oob_base[0] ^= 0xFFU;
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_OK || pkt.seq_fence != f3) {
+        rc = -311;
+        goto cleanup;
+    }
+
+    /* Now advance past 64 KiB (1024 packets) and verify fence-gated reclaim releases pages. */
+    for (uint32_t i = 0U; i < 1024U; ++i) {
+        uint64_t fi = 0ULL;
+        if (kira_dxvk_ipc_ring_publish(&ring, 0x30U, 0U, 9U, 0ULL, 0U, NULL, &fi) != KIRA_DXVK_OK ||
+            kira_dxvk_ipc_ring_consume(&ring, &pkt, NULL) != KIRA_DXVK_OK) {
+            rc = -312;
+            goto cleanup;
+        }
+    }
+    uint64_t cons_fence = atomic_load_explicit(&ring.hdr->consumer_fence, memory_order_acquire);
+    if (kira_dxvk_ipc_ring_retire_and_reclaim(&ring, cons_fence + 1ULL, &reclaimed) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_ipc_ring_retire_and_reclaim(&ring, cons_fence, &reclaimed) != KIRA_DXVK_OK ||
+        reclaimed < (uint64_t)KIRA_MTHP_64K_SIZE) {
+        rc = -313;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_dxvk_ipc_ring_destroy(&ring);
     return rc;
 }
