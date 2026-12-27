@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kira_apk.h"
+#include "kira_hugepage.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -1060,11 +1061,90 @@ static int8_t kira_apk_zip_pressure_i8(uint64_t comp_bytes, uint64_t uncomp_byte
 }
 
 /*
+ * Contract: kira_apk_rss_guard_i8
+ *   requires:   none.
+ *   ensures:    zero-float INT8 extraction/zip-bomb RSS guard returning [0..126]
+ *               when uncomp_bytes fits within rss_budget_bytes and expansion ratio < 127;
+ *               returns 127 (fail-closed) when uncomp_bytes > 0 and either
+ *               rss_budget_bytes == 0, uncomp_bytes > rss_budget_bytes, comp_bytes == 0,
+ *               or floor(uncomp_bytes / comp_bytes) >= 127.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t kira_apk_rss_guard_i8(uint64_t comp_bytes,
+                                    uint64_t uncomp_bytes,
+                                    uint64_t rss_budget_bytes) {
+    if (uncomp_bytes == 0u) {
+        return 0;
+    }
+    if (rss_budget_bytes == 0u || uncomp_bytes > rss_budget_bytes) {
+        return 127;
+    }
+    int8_t ratio_score = kira_apk_zip_pressure_i8(comp_bytes, uncomp_bytes);
+    if (ratio_score >= 127) {
+        return 127;
+    }
+    uint64_t budget_score;
+    if (uncomp_bytes <= (UINT64_MAX / 126u)) {
+        budget_score = (uncomp_bytes * 126u) / rss_budget_bytes;
+    } else {
+        uint64_t denom = rss_budget_bytes / 126u;
+        budget_score = (denom == 0u) ? 126u : (uncomp_bytes / denom);
+    }
+    if (budget_score > 126u) {
+        budget_score = 126u;
+    }
+    uint64_t r = (uint64_t)(ratio_score > 0 ? ratio_score : 0);
+    return (int8_t)(r > budget_score ? r : budget_score);
+}
+
+/*
+ * Contract: kira_apk_stage_window_alloc
+ *   requires:   out != NULL && requested_bytes > 0.
+ *   ensures:    allocates a 2 MiB-aligned staging/verification window via
+ *               kira_huge_alloc_tier with MADV_HUGEPAGE and no artificial 4 MiB cap;
+ *               uses lazy zero-fill (zero_init = false) to minimize Peak RSS.
+ *               Returns true iff out satisfies kira_huge_truss_buf_valid for the
+ *               2 MiB-aligned size.
+ *   terminates: O(1) syscall.
+ *   effects:    allocates anonymous mapping or heap fallback and writes *out.
+ */
+static bool kira_apk_stage_window_alloc(size_t requested_bytes, kira_huge_buf_t *out) {
+    if (!out || requested_bytes == 0u) {
+        return false;
+    }
+    size_t aligned_bytes = kira_huge_align_up(requested_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0u) {
+        return false;
+    }
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, false, out)) {
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(out, aligned_bytes)) {
+        kira_huge_free(out);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_apk_stage_window_free
+ *   requires:   none (safe no-op if buf == NULL).
+ *   ensures:    releases staging window backing memory and resets *buf to empty state.
+ *   terminates: O(1) syscall.
+ *   effects:    unmaps or frees buf->ptr and zeroes buf metadata.
+ */
+static void kira_apk_stage_window_free(kira_huge_buf_t *buf) {
+    kira_huge_free(buf);
+}
+
+/*
  * Contract: kira_apk_verify_selftest
  *   requires:   none.
- *   ensures:    verifies APK Signing Block v2/v3, ABI compatibility, and zip-pressure invariants.
+ *   ensures:    verifies APK Signing Block v2/v3, ABI compatibility, zip-pressure,
+ *               INT8 RSS guard, and 2 MiB hugepage staging window invariants.
  *   terminates: O(1).
- *   effects:    none (uses bounded stack buffer only).
+ *   effects:    uses bounded stack buffer and briefly allocates/frees one 2 MiB staging window.
  */
 int kira_apk_verify_selftest(void) {
     uint8_t img[162]; uint32_t flags = KIRA_APK_SIG_NONE;
@@ -1110,5 +1190,23 @@ int kira_apk_verify_selftest(void) {
     if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -10;
     img[94 + 34] = 0u; img[26] = 1u; /* first LFH name_len overlaps APK Sig Block */
     if (kira_apk_verify_signing_block(img, sizeof(img), NULL) != KIRA_APK_ERR_FORMAT) return -11;
+    if (kira_apk_rss_guard_i8(0u, 0u, 1024u) != 0 ||
+        kira_apk_rss_guard_i8(100u, 100u, 1000u) != 12 ||
+        kira_apk_rss_guard_i8(100u, 500u, 1000u) != 63 ||
+        kira_apk_rss_guard_i8(100u, 500u, 200u) != 127 ||
+        kira_apk_rss_guard_i8(100u, 500u, 0u) != 127 ||
+        kira_apk_rss_guard_i8(0u, 64u, 1024u) != 127 ||
+        kira_apk_rss_guard_i8(1u, 127u, 1024u) != 127 ||
+        kira_apk_rss_guard_i8(10u, 1000u, 1000u) != 126) return -12;
+    kira_huge_buf_t stage_win;
+    if (kira_apk_stage_window_alloc(0u, &stage_win) ||
+        kira_apk_stage_window_alloc(KIRA_HUGEPAGE_SIZE, NULL) ||
+        !kira_apk_stage_window_alloc(KIRA_HUGEPAGE_SIZE, &stage_win)) return -13;
+    bool stage_ok = kira_huge_truss_buf_valid(&stage_win, KIRA_HUGEPAGE_SIZE) &&
+                    (stage_win.mapped_len == 0u ||
+                     (stage_win.mapped_len >= KIRA_HUGEPAGE_SIZE &&
+                      kira_huge_truss_is_aligned(stage_win.ptr, KIRA_HUGEPAGE_SIZE)));
+    kira_apk_stage_window_free(&stage_win);
+    if (!stage_ok || stage_win.ptr != NULL) return -13;
     return KIRA_APK_OK;
 }

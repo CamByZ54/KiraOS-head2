@@ -3774,6 +3774,7 @@ static int kira_dxvk_l5_selftest(void);
 static int kira_dxvk_cmd_chain_selftest(void);
 static int kira_dxvk_ipc_ring_selftest(void);
 static int kira_dxvk_present_pacer_selftest(void);
+static int kira_dxvk_stage_guard_selftest(void);
 
 /*
  * Contract: kira_dxvk_l3_guard_selftest
@@ -3815,7 +3816,11 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (ipc_rc != 0) {
         return ipc_rc;
     }
-    return kira_dxvk_present_pacer_selftest();
+    int pacer_rc = kira_dxvk_present_pacer_selftest();
+    if (pacer_rc != 0) {
+        return pacer_rc;
+    }
+    return kira_dxvk_stage_guard_selftest();
 }
 
 /* ========================================================================== */
@@ -7498,3 +7503,163 @@ cleanup:
     kira_dxvk_present_pacer_destroy(&pacer);
     return rc;
 }
+
+/* ========================================================================== */
+/* Shader/Pipeline-Cache 2 MiB HugePage Staging & INT8 VRAM/RSS Guard         */
+/* ========================================================================== */
+
+/*
+ * Contract: dxvk_scale_ratio_63_u64
+ *   requires:   budget > 0 and used <= budget.
+ *   ensures:    computes floor((used * 63) / budget) in [0, 63] without uint64_t overflow
+ *               and without floating-point arithmetic.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint64_t dxvk_scale_ratio_63_u64(uint64_t used, uint64_t budget) {
+    uint64_t q = used / budget;
+    uint64_t r = used % budget;
+    uint64_t whole = q * 63ULL;
+    uint64_t frac = (r <= (UINT64_MAX / 63ULL))
+                        ? ((r * 63ULL) / budget)
+                        : ((r / (budget / 63ULL + 1ULL)));
+    uint64_t total = whole + frac;
+    return (total > 63ULL) ? 63ULL : total;
+}
+
+/*
+ * Contract: dxvk_vram_rss_pressure_i8
+ *   requires:   none.
+ *   ensures:    returns 0-float INT8 VRAM/RSS pressure score in [0..126] when both budgets
+ *               are non-zero and neither used count exceeds its budget; fails closed to
+ *               127 on zero budget or over-budget VRAM/RSS usage.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t dxvk_vram_rss_pressure_i8(uint64_t used_vram_bytes,
+                                        uint64_t budget_vram_bytes,
+                                        uint64_t rss_bytes,
+                                        uint64_t rss_budget_bytes) {
+    if (budget_vram_bytes == 0ULL || rss_budget_bytes == 0ULL) {
+        return (int8_t)127;
+    }
+    if (used_vram_bytes > budget_vram_bytes || rss_bytes > rss_budget_bytes) {
+        return (int8_t)127;
+    }
+    uint64_t vram_term = dxvk_scale_ratio_63_u64(used_vram_bytes, budget_vram_bytes);
+    uint64_t rss_term = dxvk_scale_ratio_63_u64(rss_bytes, rss_budget_bytes);
+    uint64_t score = vram_term + rss_term;
+    if (score > 126ULL) {
+        return (int8_t)126;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: dxvk_stage_cache_alloc_2m
+ *   requires:   min_bytes > 0 and out_buf != NULL; no 4 MiB upper cap (bounded only by SIZE_MAX).
+ *   ensures:    rounds min_bytes up to a multiple of KIRA_HUGEPAGE_SIZE (2 MiB), allocates
+ *               a KIRA_HUGE_TIER_2M-backed staging arena via kira_huge_alloc_tier(), and
+ *               verifies kira_huge_truss_buf_valid(); leaves *out_buf zeroed on error.
+ *   terminates: O(1) syscall/allocator path.
+ *   effects:    allocates anonymous HugePage-advised memory (or heap fallback); writes *out_buf.
+ */
+static kira_dxvk_status_t dxvk_stage_cache_alloc_2m(size_t min_bytes,
+                                                    bool zero_init,
+                                                    kira_huge_buf_t *out_buf) {
+    if (out_buf == NULL || min_bytes == 0U) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(out_buf, 0, sizeof(*out_buf));
+
+    size_t aligned_bytes = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes < KIRA_HUGEPAGE_SIZE) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, zero_init, out_buf) ||
+        !kira_huge_truss_buf_valid(out_buf, aligned_bytes)) {
+        kira_huge_free(out_buf);
+        memset(out_buf, 0, sizeof(*out_buf));
+        return KIRA_DXVK_ERR_IO;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: dxvk_stage_cache_release
+ *   requires:   none (NULL-safe).
+ *   ensures:    when reclaim_only is true and buf is mapped (>= 64 KiB), drops physical
+ *               backing pages via kira_huge_dontneed() to lower Peak RSS while preserving
+ *               the virtual mapping; otherwise frees and zeroes *buf via kira_huge_free().
+ *   terminates: O(1) syscall/allocator path.
+ *   effects:    releases physical pages or frees virtual mapping; mutates *buf on full free.
+ */
+static bool dxvk_stage_cache_release(kira_huge_buf_t *buf, bool reclaim_only) {
+    if (buf == NULL || buf->ptr == NULL) {
+        return false;
+    }
+    if (reclaim_only && buf->mapped_len >= KIRA_MTHP_64K_SIZE) {
+        return kira_huge_dontneed(buf->ptr, buf->mapped_len);
+    }
+    kira_huge_free(buf);
+    return true;
+}
+
+/*
+ * Contract: kira_dxvk_stage_guard_selftest
+ *   requires:   none.
+ *   ensures:    verifies 0-float INT8 VRAM/RSS pressure guard ([0..126] / 127 fail-closed),
+ *               2 MiB MADV_HUGEPAGE staging allocation via kira_huge_alloc_tier() with no
+ *               4 MiB cap, and Peak-RSS reclaim/release (0 = pass).
+ *   terminates: O(1).
+ *   effects:    allocates, reclaims, and frees a 2 MiB staging buffer.
+ */
+static int kira_dxvk_stage_guard_selftest(void) {
+    const uint64_t mib512 = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t gib1 = 1024ULL * 1024ULL * 1024ULL;
+
+    /* Fail-closed checks for zero/exceeded VRAM or RSS budgets. */
+    if (dxvk_vram_rss_pressure_i8(0ULL, 0ULL, 0ULL, gib1) != 127 ||
+        dxvk_vram_rss_pressure_i8(0ULL, gib1, 0ULL, 0ULL) != 127 ||
+        dxvk_vram_rss_pressure_i8(gib1 + 1ULL, gib1, 0ULL, gib1) != 127 ||
+        dxvk_vram_rss_pressure_i8(0ULL, gib1, gib1 + 1ULL, gib1) != 127) {
+        return -500;
+    }
+
+    /* Healthy [0..126] range checks. */
+    int8_t p_idle = dxvk_vram_rss_pressure_i8(0ULL, gib1, 0ULL, gib1);
+    int8_t p_half = dxvk_vram_rss_pressure_i8(mib512, gib1, mib512, gib1);
+    int8_t p_full = dxvk_vram_rss_pressure_i8(gib1, gib1, gib1, gib1);
+    if (p_idle != 0 || p_half != 62 || p_full != 126) {
+        return -501;
+    }
+
+    /* 2 MiB staging allocation, validation, RSS reclaim, and release. */
+    kira_huge_buf_t stage;
+    if (dxvk_stage_cache_alloc_2m(0U, true, &stage) != KIRA_DXVK_ERR_INVALID_ARG ||
+        dxvk_stage_cache_alloc_2m(KIRA_HUGEPAGE_SIZE, true, NULL) != KIRA_DXVK_ERR_INVALID_ARG) {
+        return -502;
+    }
+    if (dxvk_stage_cache_alloc_2m(1U, true, &stage) != KIRA_DXVK_OK) {
+        return -503;
+    }
+    int rc = 0;
+    if (!kira_huge_truss_buf_valid(&stage, KIRA_HUGEPAGE_SIZE)) {
+        rc = -504;
+        goto cleanup;
+    }
+    if (stage.mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        if (!dxvk_stage_cache_release(&stage, true)) {
+            rc = -505;
+            goto cleanup;
+        }
+    }
+
+cleanup:
+    (void)dxvk_stage_cache_release(&stage, false);
+    if (rc == 0 && stage.ptr != NULL) {
+        return -506;
+    }
+    return rc;
+}
+

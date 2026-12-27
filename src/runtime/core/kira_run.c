@@ -7573,6 +7573,138 @@ static int8_t kira_run_hugepage_cost_i8(size_t req_bytes,
 }
 
 /*
+ * Compute a deterministic zero-FP INT8 runtime memory/HugePage readiness penalty.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 127 (fail-closed) if peak_rss_bytes == 0, bss_bytes > 0,
+ *               or max_stack_bytes >= 65536U; otherwise returns a clamped INT8
+ *               pressure score in [0, 126] where lower is better and active
+ *               2 MiB MADV_HUGEPAGE lowers the score relative to non-THP backing.
+ *               Applies no artificial 4 MiB ceiling on RSS or HugePage sizing.
+ *   terminates: Always terminates in O(1) integer arithmetic (zero FP ops).
+ *   effects:    Pure; no I/O, no allocation, no global mutation.
+ */
+static int8_t kira_run_mem_readiness_i8(size_t peak_rss_bytes,
+                                        size_t bss_bytes,
+                                        size_t max_stack_bytes,
+                                        bool hugepage_2m_active) {
+    if (peak_rss_bytes == 0U || bss_bytes > 0U || max_stack_bytes >= 65536U) {
+        return (int8_t)127;
+    }
+
+    int32_t penalty = 0;
+
+    /* Stack-frame pressure component (0..40). */
+    if (max_stack_bytes >= 32768U) {
+        penalty += 40;
+    } else if (max_stack_bytes >= 16384U) {
+        penalty += 24;
+    } else if (max_stack_bytes >= 8192U) {
+        penalty += 12;
+    } else if (max_stack_bytes >= 4096U) {
+        penalty += 4;
+    }
+
+    /* Peak RSS pressure component (0..62), scaled without any 4 MiB cap. */
+    size_t rss_mib = peak_rss_bytes / (1024U * 1024U);
+    if (rss_mib >= 512U) {
+        penalty += 62;
+    } else if (rss_mib >= 128U) {
+        penalty += 44;
+    } else if (rss_mib >= 32U) {
+        penalty += 26;
+    } else if (rss_mib >= 8U) {
+        penalty += 12;
+    } else if (rss_mib >= 2U) {
+        penalty += 4;
+    }
+
+    /* 2 MiB THP advisory bonus/penalty component (0 or +24). */
+    if (peak_rss_bytes >= KIRA_HUGEPAGE_SIZE && !hugepage_2m_active) {
+        penalty += 24;
+    }
+
+    if (penalty < 0) penalty = 0;
+    if (penalty > 126) penalty = 126;
+    return (int8_t)penalty;
+}
+
+/*
+ * Select the mTHP or 2 MiB THP tier for a runtime allocation with no 4 MiB cap.
+ *
+ * Contract:
+ *   requires:   out_tier == NULL || writable.
+ *   ensures:    Returns -1 (fail-closed) if req_bytes == 0 or out_tier == NULL;
+ *               otherwise writes the selected kira_huge_tier_t (promoting every
+ *               request >= KIRA_HUGEPAGE_SIZE to KIRA_HUGE_TIER_2M) and returns 0.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_tier on success; no I/O or allocation.
+ */
+static int kira_run_hugepage_tier_guard(size_t req_bytes, kira_huge_tier_t *out_tier) {
+    if (req_bytes == 0U || out_tier == NULL) {
+        return -1;
+    }
+    *out_tier = kira_huge_select_tier(req_bytes);
+    return 0;
+}
+
+/*
+ * Compute a wrap-safe monotonic elapsed duration in nanoseconds.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns (end_ns - start_ns) when end_ns >= start_ns; returns 0
+ *               on clock rollback to prevent unsigned underflow.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no side effects.
+ */
+static uint64_t kira_run_dispatch_latency_ns_u64(uint64_t start_ns, uint64_t end_ns) {
+    return (end_ns >= start_ns) ? (end_ns - start_ns) : 0U;
+}
+
+/*
+ * Self-check for INT8 memory readiness scoring, HugePage tier guard, and latency helper.
+ *
+ * Contract:
+ *   requires:   none.
+ *   ensures:    Returns 0 iff all fail-closed, monotonicity, uncapped 2 MiB tier,
+ *               and latency delta invariants hold; returns -1..-3 otherwise.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; no I/O, no allocation, no global mutation.
+ */
+static int kira_run_perf_guard_selftest(void) {
+    if (kira_run_mem_readiness_i8(0U, 0U, 4096U, true) != (int8_t)127 ||
+        kira_run_mem_readiness_i8(KIRA_HUGEPAGE_SIZE, 8U, 4096U, true) != (int8_t)127 ||
+        kira_run_mem_readiness_i8(KIRA_HUGEPAGE_SIZE, 0U, 65536U, true) != (int8_t)127) {
+        return -1;
+    }
+
+    int8_t s_thp = kira_run_mem_readiness_i8(8U * KIRA_HUGEPAGE_SIZE, 0U, 4896U, true);
+    int8_t s_no_thp = kira_run_mem_readiness_i8(8U * KIRA_HUGEPAGE_SIZE, 0U, 4896U, false);
+    int8_t s_large = kira_run_mem_readiness_i8(256U * KIRA_HUGEPAGE_SIZE, 0U, 4896U, true);
+    if (s_thp < 0 || s_thp > 126 || s_no_thp <= s_thp || s_large <= s_thp) {
+        return -1;
+    }
+
+    kira_huge_tier_t tier = KIRA_HUGE_TIER_NONE;
+    if (kira_run_hugepage_tier_guard(0U, &tier) == 0 ||
+        kira_run_hugepage_tier_guard(KIRA_HUGEPAGE_SIZE, NULL) == 0 ||
+        kira_run_hugepage_tier_guard(KIRA_HUGEPAGE_SIZE, &tier) != 0 ||
+        tier != KIRA_HUGE_TIER_2M ||
+        kira_run_hugepage_tier_guard(64U * 1024U * 1024U, &tier) != 0 ||
+        tier != KIRA_HUGE_TIER_2M) {
+        return -2;
+    }
+
+    if (kira_run_dispatch_latency_ns_u64(1000U, 1250U) != 250U ||
+        kira_run_dispatch_latency_ns_u64(2000U, 1000U) != 0U) {
+        return -3;
+    }
+    return 0;
+}
+
+/*
  * Run Layer-3 runtime self-tests (obj_table, proto_vm, abins, fault_bridge).
  *
  * Contract:
@@ -7601,6 +7733,7 @@ __attribute__((noinline)) static int selftest_layer3_runtime_all(void) {
     if (kira_vkmem_selftest() != 0) return -8;
     if (kira_dyld4_layer3_selftest() != 0) return -9;
     if (kira_metal_vk_bda_selftest() != 0) return -10;
+    if (kira_run_perf_guard_selftest() != 0) return -11;
     return 0;
 }
 

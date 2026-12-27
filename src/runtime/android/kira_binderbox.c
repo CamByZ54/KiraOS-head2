@@ -2328,6 +2328,155 @@ static int kira_bbox_audit_log_replay_verify(const kira_bbox_audit_log_t *log) {
     return KIRA_BBOX_OK;
 }
 
+typedef struct {
+    kira_huge_buf_t buf;
+    size_t          ring_bytes;
+    uint32_t        slot_stride;
+    uint32_t        slot_count;
+    uint32_t        head_idx;
+} kira_bbox_tx_ring_t;
+
+_Static_assert(sizeof(kira_bbox_tx_ring_t) < 64U,
+               "kira_bbox_tx_ring_t must remain < 64 B on stack");
+
+/*
+ * Contract: kira_bbox_tx_ring_stage_free
+ *   requires:   ring == NULL or valid/zeroed kira_bbox_tx_ring_t.
+ *   ensures:    releases backing HugePage/heap buffer via kira_huge_free and zeros *ring.
+ *   terminates: O(1).
+ *   effects:    frees memory owned by *ring and zeros *ring (0 B .bss).
+ */
+static void kira_bbox_tx_ring_stage_free(kira_bbox_tx_ring_t *ring) {
+    if (!ring) {
+        return;
+    }
+    kira_huge_free(&ring->buf);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: kira_bbox_tx_ring_stage_alloc
+ *   requires:   out != NULL, 0 < min_bytes <= KIRA_BBOX_MAX_PARCEL_BYTES,
+ *               slot_stride >= KIRA_BBOX_PAGE_4K and slot_stride is a power of two.
+ *   ensures:    rounds ring_bytes up to a multiple of KIRA_HUGEPAGE_SIZE (2 MiB) with no
+ *               artificial 4 MiB cap, allocates via kira_huge_alloc_tier(KIRA_HUGE_TIER_2M),
+ *               and verifies buffer validity and 2 MiB alignment when mapped.
+ *   terminates: O(1) syscall/allocator bound.
+ *   effects:    allocates caller-owned HugePage staging ring into *out (0 B .bss).
+ */
+static int kira_bbox_tx_ring_stage_alloc(size_t min_bytes,
+                                         uint32_t slot_stride,
+                                         kira_bbox_tx_ring_t *out) {
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!out || min_bytes == 0U || slot_stride < KIRA_BBOX_PAGE_4K ||
+        !kira_huge_truss_is_pow2((size_t)slot_stride)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    size_t aligned = kira_huge_align_up(min_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0U || aligned > KIRA_BBOX_MAX_PARCEL_BYTES) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    size_t slots = aligned / (size_t)slot_stride;
+    if (slots == 0U || slots > (size_t)UINT32_MAX) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, &out->buf) ||
+        !kira_huge_truss_buf_valid(&out->buf, aligned) ||
+        (out->buf.mapped_len >= KIRA_HUGEPAGE_SIZE &&
+         !kira_huge_truss_is_aligned(out->buf.ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_bbox_tx_ring_stage_free(out);
+        return KIRA_BBOX_ERR_NOMEM;
+    }
+    out->ring_bytes = aligned;
+    out->slot_stride = slot_stride;
+    out->slot_count = (uint32_t)slots;
+    out->head_idx = 0U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_tx_ring_reset_pages
+ *   requires:   ring != NULL and ring->buf passes kira_huge_truss_buf_valid.
+ *   ensures:    resets head_idx to 0 and releases physical pages via MADV_DONTNEED
+ *               when mapped (or zeros heap fallback) to bound Peak RSS.
+ *   terminates: O(1) syscall or O(ring_bytes) memset.
+ *   effects:    discards/zeros staging ring pages and sets ring->head_idx = 0 (0 B .bss).
+ */
+static int kira_bbox_tx_ring_reset_pages(kira_bbox_tx_ring_t *ring) {
+    if (!ring || ring->ring_bytes == 0U ||
+        ring->ring_bytes > KIRA_BBOX_MAX_PARCEL_BYTES ||
+        !kira_huge_truss_buf_valid(&ring->buf, ring->ring_bytes)) {
+        return KIRA_BBOX_ERR_ARG;
+    }
+    if (ring->buf.mapped_len > 0U) {
+        if (!kira_huge_dontneed(ring->buf.ptr, ring->buf.mapped_len)) {
+            memset(ring->buf.ptr, 0, ring->ring_bytes);
+        }
+    } else {
+        memset(ring->buf.ptr, 0, ring->ring_bytes);
+    }
+    ring->head_idx = 0U;
+    return KIRA_BBOX_OK;
+}
+
+/*
+ * Contract: kira_bbox_ipc_pool_pressure_i8
+ *   requires:   none (total_bytes == 0 fails closed to 127).
+ *   ensures:    returns pure integer INT8 pressure score in [0..126] when
+ *               used_bytes < total_bytes and total_bytes > 0; returns 127
+ *               (fail-closed) when total_bytes == 0 or used_bytes >= total_bytes.
+ *   terminates: O(1).
+ *   effects:    none (pure, 0 float, 0 B .bss).
+ */
+static int8_t kira_bbox_ipc_pool_pressure_i8(uint64_t used_bytes,
+                                             uint64_t total_bytes) {
+    if (total_bytes == 0ULL || used_bytes >= total_bytes) {
+        return 127;
+    }
+    if (used_bytes <= UINT64_MAX / 126ULL) {
+        uint64_t scaled = (used_bytes * 126ULL) / total_bytes;
+        return (scaled > 126ULL) ? (int8_t)126 : (int8_t)scaled;
+    }
+    uint64_t denom = total_bytes / 126ULL;
+    if (denom == 0ULL) {
+        return 127;
+    }
+    uint64_t scaled = used_bytes / denom;
+    return (scaled > 126ULL) ? (int8_t)126 : (int8_t)scaled;
+}
+
+/*
+ * Contract: kira_bbox_ipc_pool_admit
+ *   requires:   none (out_pressure_i8 may be NULL).
+ *   ensures:    computes projected IPC pool pressure using overflow-safe integer math;
+ *               returns KIRA_BBOX_ERR_OVERFLOW on uint64_t wrap, KIRA_BBOX_ERR_PARCEL_LIMIT
+ *               when projected pressure == 127 (fail-closed), else KIRA_BBOX_OK.
+ *   terminates: O(1).
+ *   effects:    writes *out_pressure_i8 if non-NULL (0 float, 0 B .bss).
+ */
+static int kira_bbox_ipc_pool_admit(uint64_t used_bytes,
+                                    uint64_t add_bytes,
+                                    uint64_t total_bytes,
+                                    int8_t *out_pressure_i8) {
+    uint64_t next_used = 0ULL;
+    if (!kira_bbox_add_u64(used_bytes, add_bytes, &next_used)) {
+        if (out_pressure_i8 != NULL) {
+            *out_pressure_i8 = 127;
+        }
+        return KIRA_BBOX_ERR_OVERFLOW;
+    }
+    int8_t pressure = kira_bbox_ipc_pool_pressure_i8(next_used, total_bytes);
+    if (out_pressure_i8 != NULL) {
+        *out_pressure_i8 = pressure;
+    }
+    if (pressure == 127) {
+        return KIRA_BBOX_ERR_PARCEL_LIMIT;
+    }
+    return KIRA_BBOX_OK;
+}
+
 /*
  * Contract: kira_binderbox_layer3_selftest
  *   requires:   none.
@@ -2991,6 +3140,44 @@ int kira_binderbox_layer3_selftest(void) {
         fd_sreq.fd_policy = &tight_fpol;
         if (kira_bbox_sandbox_validate_tx(&fd_sreq, NULL) != KIRA_BBOX_ERR_FD_LIMIT) {
             return -58;
+        }
+    }
+
+    /* 14. 2 MiB MADV_HUGEPAGE tx ring staging (> 4 MiB) & zero-float INT8 IPC pool pressure guard */
+    {
+        kira_bbox_tx_ring_t ring;
+        size_t req_6m = (size_t)6U * 1024U * 1024U;
+        if (kira_bbox_tx_ring_stage_alloc(req_6m, KIRA_BBOX_PAGE_16K, &ring) != KIRA_BBOX_OK ||
+            ring.ring_bytes != req_6m ||
+            ring.slot_count != (uint32_t)(req_6m / KIRA_BBOX_PAGE_16K) ||
+            (ring.buf.mapped_len >= KIRA_HUGEPAGE_SIZE &&
+             !kira_huge_truss_is_aligned(ring.buf.ptr, KIRA_HUGEPAGE_SIZE))) {
+            kira_bbox_tx_ring_stage_free(&ring);
+            return -59;
+        }
+        ring.head_idx = 3U;
+        if (kira_bbox_tx_ring_reset_pages(&ring) != KIRA_BBOX_OK || ring.head_idx != 0U) {
+            kira_bbox_tx_ring_stage_free(&ring);
+            return -60;
+        }
+        kira_bbox_tx_ring_stage_free(&ring);
+        if (ring.buf.ptr != NULL || ring.ring_bytes != 0U) {
+            return -61;
+        }
+
+        int8_t p = -1;
+        if (kira_bbox_ipc_pool_pressure_i8(0ULL, req_6m) != 0 ||
+            kira_bbox_ipc_pool_pressure_i8(req_6m / 2U, req_6m) != 63 ||
+            kira_bbox_ipc_pool_pressure_i8(req_6m - 1U, req_6m) > 126 ||
+            kira_bbox_ipc_pool_pressure_i8(req_6m, req_6m) != 127 ||
+            kira_bbox_ipc_pool_pressure_i8(1ULL, 0ULL) != 127 ||
+            kira_bbox_ipc_pool_admit(req_6m / 2U, 4096U, req_6m, &p) != KIRA_BBOX_OK ||
+            p < 63 || p > 126 ||
+            kira_bbox_ipc_pool_admit(req_6m / 2U, req_6m / 2U, req_6m, &p) != KIRA_BBOX_ERR_PARCEL_LIMIT ||
+            p != 127 ||
+            kira_bbox_ipc_pool_admit(UINT64_MAX - 10ULL, 32ULL, UINT64_MAX, &p) != KIRA_BBOX_ERR_OVERFLOW ||
+            p != 127) {
+            return -62;
         }
     }
 

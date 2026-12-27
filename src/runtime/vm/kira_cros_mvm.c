@@ -538,6 +538,88 @@ uint64_t kira_mvm_balloon_step(kira_mvm_balloon_t *balloon) {
 }
 
 /*
+ * Zero-float INT8 guest RSS and balloon pressure guard.
+ * requires:   none (NULL or inconsistent balloon state fails closed with 127).
+ * ensures:    returns pressure score in [0, 126] for valid balloon state,
+ *             or 127 fail-closed when balloon is NULL, guest_ram_bytes == 0,
+ *             current_balloon_bytes > guest_ram_bytes, or pressure_level invalid.
+ * terminates: O(1)
+ * effects:    none (pure integer arithmetic; zero float, zero heap, zero .bss)
+ */
+static int8_t mvm_guest_rss_pressure_i8(const kira_mvm_balloon_t *balloon) {
+    if (balloon == NULL ||
+        balloon->guest_ram_bytes == 0u ||
+        balloon->current_balloon_bytes > balloon->guest_ram_bytes ||
+        balloon->pressure_level > (uint32_t)KIRA_MVM_PSI_CRITICAL) {
+        return 127;
+    }
+
+    uint32_t some_bps = balloon->some_avg10_bps;
+    uint32_t full_bps = balloon->full_avg10_bps;
+    if (some_bps > KIRA_MVM_PSI_MAX_BPS) {
+        some_bps = KIRA_MVM_PSI_MAX_BPS;
+    }
+    if (full_bps > KIRA_MVM_PSI_MAX_BPS) {
+        full_bps = KIRA_MVM_PSI_MAX_BPS;
+    }
+
+    /* Scale PSI basis points [0..10000] into [0..60] for some and [0..40] for full */
+    uint32_t some_pts = (some_bps * 60u) / KIRA_MVM_PSI_MAX_BPS;
+    uint32_t full_pts = (full_bps * 40u) / KIRA_MVM_PSI_MAX_BPS;
+
+    /* Scale reclaimed balloon ratio into [0..26] without 64-bit multiplication overflow */
+    uint64_t ratio_bps = (balloon->current_balloon_bytes <= (UINT64_MAX / 10000u))
+                             ? ((balloon->current_balloon_bytes * 10000u) / balloon->guest_ram_bytes)
+                             : 10000u;
+    if (ratio_bps > 10000u) {
+        ratio_bps = 10000u;
+    }
+    uint32_t reclaim_pts = (uint32_t)((ratio_bps * 26u) / 10000u);
+
+    uint32_t total = some_pts + full_pts + reclaim_pts;
+    if (total > 126u) {
+        total = 126u;
+    }
+    return (int8_t)total;
+}
+
+/*
+ * Stage a zero-initialized guest-memory slot backed by 2 MiB MADV_HUGEPAGE
+ * via kira_huge_alloc_tier with no 4 MiB cap. Sub-2 MiB requests round up to
+ * one 2 MiB hugepage boundary so the slot always targets KIRA_HUGE_TIER_2M.
+ * requires:   out != NULL; bytes > 0 (overflow-checked against SIZE_MAX).
+ * ensures:    returns true iff *out is valid, >= aligned bytes, and 2 MiB-aligned
+ *             when mmap-backed (mapped_len > 0); leaves *out zeroed on failure.
+ * terminates: O(1)
+ * effects:    maps anonymous memory into *out (or leaves *out zeroed on failure).
+ */
+static bool mvm_stage_guest_slot_2m(size_t bytes, kira_huge_buf_t *out) {
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    if (bytes == 0u) {
+        return false;
+    }
+    size_t aligned = kira_huge_align_up(bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned == 0u) {
+        return false;
+    }
+    if (!kira_huge_alloc_tier(aligned, KIRA_HUGE_TIER_2M, true, out)) {
+        memset(out, 0, sizeof(*out));
+        return false;
+    }
+    if (!kira_huge_truss_buf_valid(out, aligned) ||
+        (out->mapped_len > 0u &&
+         (out->mapped_len < aligned ||
+          !kira_huge_truss_is_aligned(out->ptr, KIRA_HUGEPAGE_SIZE)))) {
+        kira_huge_free(out);
+        return false;
+    }
+    return true;
+}
+
+/*
  * requires: true
  * ensures:  returns 0 iff all microVM policy, vBoot, and balloon checks pass
  * terminates: O(1)
@@ -865,6 +947,70 @@ int kira_mvm_selftest(void) {
         vb->verified != 0u || vb->dm_verity_ok != 0u) {
         return -40;
     }
+
+    /* 9. Zero-float INT8 guest RSS/balloon pressure guard and 2 MiB slot staging */
+    if (mvm_guest_rss_pressure_i8(NULL) != 127) {
+        return -41;
+    }
+    bl->guest_ram_bytes = 512ULL * KIRA_MVM_MIB;
+    bl->current_balloon_bytes = 0u;
+    bl->some_avg10_bps = 0u;
+    bl->full_avg10_bps = 0u;
+    bl->pressure_level = (uint32_t)KIRA_MVM_PSI_NONE;
+    if (mvm_guest_rss_pressure_i8(bl) != 0) {
+        return -42;
+    }
+    bl->some_avg10_bps = 2500u;
+    bl->full_avg10_bps = 500u;
+    bl->current_balloon_bytes = 128ULL * KIRA_MVM_MIB;
+    bl->pressure_level = (uint32_t)KIRA_MVM_PSI_ELEVATED;
+    int8_t p_elev = mvm_guest_rss_pressure_i8(bl);
+    if (p_elev <= 0 || p_elev > 126) {
+        return -43;
+    }
+    bl->some_avg10_bps = 10000u;
+    bl->full_avg10_bps = 10000u;
+    bl->current_balloon_bytes = 512ULL * KIRA_MVM_MIB;
+    bl->pressure_level = (uint32_t)KIRA_MVM_PSI_CRITICAL;
+    int8_t p_crit = mvm_guest_rss_pressure_i8(bl);
+    if (p_crit <= p_elev || p_crit != 126) {
+        return -44;
+    }
+    bl->current_balloon_bytes = bl->guest_ram_bytes + 1u;
+    if (mvm_guest_rss_pressure_i8(bl) != 127) {
+        return -45;
+    }
+    bl->current_balloon_bytes = 0u;
+    bl->guest_ram_bytes = 0u;
+    if (mvm_guest_rss_pressure_i8(bl) != 127) {
+        return -46;
+    }
+
+    if (mvm_stage_guest_slot_2m(KIRA_HUGEPAGE_SIZE, NULL) ||
+        mvm_stage_guest_slot_2m(0u, &dirty_buf) ||
+        dirty_buf.ptr != NULL || dirty_buf.mapped_len != 0u) {
+        return -47;
+    }
+    if (!mvm_stage_guest_slot_2m(KIRA_MVM_MIB, &guest_arena)) {
+        return -48;
+    }
+    if (guest_arena.mapped_len > 0u &&
+        (guest_arena.mapped_len < KIRA_HUGEPAGE_SIZE ||
+         !kira_huge_truss_is_aligned(guest_arena.ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_huge_free(&guest_arena);
+        return -49;
+    }
+    kira_huge_free(&guest_arena);
+    if (!mvm_stage_guest_slot_2m((size_t)6U * 1024U * 1024U, &guest_arena)) {
+        return -50;
+    }
+    if (guest_arena.mapped_len > 0u &&
+        (guest_arena.mapped_len < (size_t)6U * 1024U * 1024U ||
+         !kira_huge_truss_is_aligned(guest_arena.ptr, KIRA_HUGEPAGE_SIZE))) {
+        kira_huge_free(&guest_arena);
+        return -51;
+    }
+    kira_huge_free(&guest_arena);
 
     return 0;
 }

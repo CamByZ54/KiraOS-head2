@@ -6684,6 +6684,207 @@ static kira_vksync_status_t kira_vksync_wgraph_abandon_owner(
 }
 
 /* =========================================================================
+ * 2 MiB HugePage Timeline Barrier Batch Arena & INT8 Pressure Guard
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_TLBATCH_MAGIC          0x56544C42u
+#define KIRA_VKSYNC_TLBATCH_ENTRY_SIZE     40u
+#define KIRA_VKSYNC_TLBATCH_GUARD_FAIL     ((int8_t)127)
+#define KIRA_VKSYNC_TLBATCH_GUARD_MAX_OK   ((int8_t)126)
+
+typedef struct {
+    uint32_t             sem_id;
+    uint32_t             flags;
+    uint64_t             wait_value;
+    uint64_t             signal_value;
+    kira_vksync_stage2_t src_stage;
+    kira_vksync_stage2_t dst_stage;
+} kira_vksync_tlbatch_entry_t;
+
+_Static_assert(sizeof(kira_vksync_tlbatch_entry_t) == KIRA_VKSYNC_TLBATCH_ENTRY_SIZE,
+               "kira_vksync_tlbatch_entry_t must be tightly packed at 40 bytes");
+
+typedef struct {
+    kira_huge_buf_t buf;
+    uint32_t        capacity;
+    uint32_t        count;
+    uint32_t        magic;
+    int8_t          pressure_i8;
+    uint8_t         pad[3];
+} kira_vksync_tlbatch_arena_t;
+
+/*
+ * Contract: kira_vksync_tl_pressure_guard_i8
+ *   requires:   none (all inputs are unsigned integer counts).
+ *   ensures:    computes a zero-float INT8 timeline semaphore pressure score
+ *               in [0, 126] for valid non-poisoned states, or returns 127
+ *               fail-closed when max_sems == 0, active_sems > max_sems, or
+ *               poisoned_sems > 0.
+ *   terminates: always (constant-time, O(1)).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vksync_tl_pressure_guard_i8(uint32_t active_sems,
+                                                 uint32_t max_sems,
+                                                 uint32_t pending_waits,
+                                                 uint32_t poisoned_sems) {
+    if (max_sems == 0u || active_sems > max_sems || poisoned_sems > 0u) {
+        return KIRA_VKSYNC_TLBATCH_GUARD_FAIL;
+    }
+    uint64_t occ_q7 = ((uint64_t)active_sems * 96ULL) / (uint64_t)max_sems;
+    uint64_t wait_q7 = ((uint64_t)pending_waits > 30ULL) ? 30ULL : (uint64_t)pending_waits;
+    uint64_t total = occ_q7 + wait_q7;
+    if (total > (uint64_t)KIRA_VKSYNC_TLBATCH_GUARD_MAX_OK) {
+        total = (uint64_t)KIRA_VKSYNC_TLBATCH_GUARD_MAX_OK;
+    }
+    return (int8_t)total;
+}
+
+/*
+ * Contract: kira_vksync_tlbatch_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    allocates at least one 2 MiB MADV_HUGEPAGE-backed slab via
+ *               kira_huge_alloc_tier with no fixed 4 MiB upper cap, sets
+ *               capacity = mapped_len / sizeof(entry), count = 0, and
+ *               pressure_i8 = 0; leaves *arena zeroed on failure.
+ *   terminates: always, O(1) allocation.
+ *   effects:    allocates memory via kira_huge_alloc_tier and mutates *arena.
+ */
+static kira_vksync_status_t kira_vksync_tlbatch_arena_init(
+    kira_vksync_tlbatch_arena_t *arena,
+    size_t min_entries) {
+    if (arena == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(arena, 0, sizeof(*arena));
+    size_t req_bytes = KIRA_HUGEPAGE_SIZE;
+    if (min_entries > 0u) {
+        if (min_entries > SIZE_MAX / sizeof(kira_vksync_tlbatch_entry_t)) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        size_t need = min_entries * sizeof(kira_vksync_tlbatch_entry_t);
+        if (need > req_bytes) {
+            req_bytes = need;
+        }
+    }
+    if (!kira_huge_alloc_tier(req_bytes, KIRA_HUGE_TIER_2M, true, &arena->buf) ||
+        !kira_huge_truss_buf_valid(&arena->buf, req_bytes)) {
+        kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    size_t actual_bytes = (arena->buf.mapped_len > 0u) ? arena->buf.mapped_len : req_bytes;
+    size_t cap = actual_bytes / sizeof(kira_vksync_tlbatch_entry_t);
+    if (cap == 0u) {
+        kira_huge_free(&arena->buf);
+        memset(arena, 0, sizeof(*arena));
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    if (cap > (size_t)UINT32_MAX) {
+        cap = (size_t)UINT32_MAX;
+    }
+    arena->capacity = (uint32_t)cap;
+    arena->count = 0u;
+    arena->magic = KIRA_VKSYNC_TLBATCH_MAGIC;
+    arena->pressure_i8 = 0;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_tlbatch_arena_destroy
+ *   requires:   none (no-op if arena == NULL).
+ *   ensures:    releases the backing hugepage buffer and zeroes *arena.
+ *   terminates: always, O(1).
+ *   effects:    frees arena->buf and zeroes *arena.
+ */
+static void kira_vksync_tlbatch_arena_destroy(kira_vksync_tlbatch_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_huge_free(&arena->buf);
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_vksync_tlbatch_arena_push
+ *   requires:   arena != NULL && entry != NULL && arena->magic == KIRA_VKSYNC_TLBATCH_MAGIC.
+ *   ensures:    rejects fail-closed when pressure_i8 == 127 or entry has invalid
+ *               monotonic progression (signal_value < wait_value); otherwise grows
+ *               the 2 MiB-tiered slab by doubling when full (no 4 MiB cap, overflow
+ *               checked), appends *entry, increments arena->count, and updates
+ *               arena->pressure_i8 in [0, 126].
+ *   terminates: always, O(1) amortized (O(count) on slab growth).
+ *   effects:    may reallocate arena->buf; mutates *arena.
+ */
+static kira_vksync_status_t kira_vksync_tlbatch_arena_push(
+    kira_vksync_tlbatch_arena_t *arena,
+    const kira_vksync_tlbatch_entry_t *entry) {
+    if (arena == NULL || entry == NULL || arena->magic != KIRA_VKSYNC_TLBATCH_MAGIC ||
+        arena->buf.ptr == NULL || arena->capacity == 0u) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (arena->pressure_i8 == KIRA_VKSYNC_TLBATCH_GUARD_FAIL) {
+        return KIRA_VKSYNC_ERR_POISONED;
+    }
+    if (entry->signal_value < entry->wait_value) {
+        arena->pressure_i8 = KIRA_VKSYNC_TLBATCH_GUARD_FAIL;
+        return KIRA_VKSYNC_ERR_NON_MONOTONIC;
+    }
+    if (arena->count >= arena->capacity) {
+        if (arena->capacity > UINT32_MAX / 2u) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        size_t new_cap = (size_t)arena->capacity * 2u;
+        if (new_cap > SIZE_MAX / sizeof(kira_vksync_tlbatch_entry_t)) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        size_t new_bytes = new_cap * sizeof(kira_vksync_tlbatch_entry_t);
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc_tier(new_bytes, KIRA_HUGE_TIER_2M, true, &next_buf) ||
+            !kira_huge_truss_buf_valid(&next_buf, new_bytes)) {
+            kira_huge_free(&next_buf);
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        memcpy(next_buf.ptr, arena->buf.ptr,
+               (size_t)arena->count * sizeof(kira_vksync_tlbatch_entry_t));
+        kira_huge_free(&arena->buf);
+        arena->buf = next_buf;
+        size_t actual_bytes = (arena->buf.mapped_len > 0u) ? arena->buf.mapped_len : new_bytes;
+        size_t actual_cap = actual_bytes / sizeof(kira_vksync_tlbatch_entry_t);
+        if (actual_cap > (size_t)UINT32_MAX) {
+            actual_cap = (size_t)UINT32_MAX;
+        }
+        arena->capacity = (uint32_t)actual_cap;
+    }
+    kira_vksync_tlbatch_entry_t *entries = (kira_vksync_tlbatch_entry_t *)arena->buf.ptr;
+    entries[arena->count++] = *entry;
+    arena->pressure_i8 = kira_vksync_tl_pressure_guard_i8(
+        arena->count, arena->capacity, 0u, 0u);
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_tlbatch_arena_reset
+ *   requires:   arena != NULL && arena->magic == KIRA_VKSYNC_TLBATCH_MAGIC.
+ *   ensures:    resets count = 0 and pressure_i8 = 0 without freeing the mapping;
+ *               if release_pages is true and mapped_len >= KIRA_HUGEPAGE_SIZE,
+ *               advises MADV_DONTNEED via kira_huge_dontneed to trim Peak RSS.
+ *   terminates: always, O(1).
+ *   effects:    mutates arena->count, arena->pressure_i8; may discard physical pages.
+ */
+static void kira_vksync_tlbatch_arena_reset(kira_vksync_tlbatch_arena_t *arena,
+                                            bool release_pages) {
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_TLBATCH_MAGIC) {
+        return;
+    }
+    arena->count = 0u;
+    arena->pressure_i8 = 0;
+    if (release_pages && arena->buf.ptr != NULL &&
+        arena->buf.mapped_len >= KIRA_HUGEPAGE_SIZE) {
+        (void)kira_huge_dontneed(arena->buf.ptr, arena->buf.mapped_len);
+    }
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -7861,6 +8062,65 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
         }
         kira_vksync_wgraph_arena_destroy(&wg);
         if (wg.head != NULL || wg.tail != NULL || wg.magic != 0u) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+    }
+
+    /* 13. 2 MiB HugePage timeline barrier batch arena & zero-float INT8 pressure guard. */
+    {
+        if (kira_vksync_tl_pressure_guard_i8(0u, 0u, 0u, 0u) != KIRA_VKSYNC_TLBATCH_GUARD_FAIL ||
+            kira_vksync_tl_pressure_guard_i8(5u, 4u, 0u, 0u) != KIRA_VKSYNC_TLBATCH_GUARD_FAIL ||
+            kira_vksync_tl_pressure_guard_i8(1u, 8u, 0u, 1u) != KIRA_VKSYNC_TLBATCH_GUARD_FAIL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        int8_t ok_p = kira_vksync_tl_pressure_guard_i8(4u, 8u, 10u, 0u);
+        if (ok_p < 0 || ok_p > KIRA_VKSYNC_TLBATCH_GUARD_MAX_OK) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        kira_vksync_tlbatch_arena_t tl;
+        if (kira_vksync_tlbatch_arena_init(&tl, 0u) != KIRA_VKSYNC_OK ||
+            tl.magic != KIRA_VKSYNC_TLBATCH_MAGIC ||
+            tl.capacity == 0u ||
+            tl.buf.mapped_len < KIRA_HUGEPAGE_SIZE) {
+            kira_vksync_tlbatch_arena_destroy(&tl);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        kira_vksync_tlbatch_entry_t good_entry = {
+            1u, 0u, 10ULL, 11ULL,
+            KIRA_VKSYNC_STAGE2_COMPUTE_SHADER,
+            KIRA_VKSYNC_STAGE2_FRAGMENT_SHADER
+        };
+        kira_vksync_tlbatch_entry_t bad_entry = {
+            1u, 0u, 12ULL, 11ULL,
+            KIRA_VKSYNC_STAGE2_COMPUTE_SHADER,
+            KIRA_VKSYNC_STAGE2_FRAGMENT_SHADER
+        };
+        if (kira_vksync_tlbatch_arena_push(&tl, &good_entry) != KIRA_VKSYNC_OK ||
+            tl.count != 1u ||
+            tl.pressure_i8 < 0 || tl.pressure_i8 > KIRA_VKSYNC_TLBATCH_GUARD_MAX_OK) {
+            kira_vksync_tlbatch_arena_destroy(&tl);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        if (kira_vksync_tlbatch_arena_push(&tl, &bad_entry) != KIRA_VKSYNC_ERR_NON_MONOTONIC ||
+            tl.pressure_i8 != KIRA_VKSYNC_TLBATCH_GUARD_FAIL ||
+            kira_vksync_tlbatch_arena_push(&tl, &good_entry) != KIRA_VKSYNC_ERR_POISONED) {
+            kira_vksync_tlbatch_arena_destroy(&tl);
+            ret = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+            goto out;
+        }
+        kira_vksync_tlbatch_arena_reset(&tl, true);
+        if (tl.count != 0u || tl.pressure_i8 != 0) {
+            kira_vksync_tlbatch_arena_destroy(&tl);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        kira_vksync_tlbatch_arena_destroy(&tl);
+        if (tl.buf.ptr != NULL || tl.magic != 0u) {
             ret = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto out;
         }

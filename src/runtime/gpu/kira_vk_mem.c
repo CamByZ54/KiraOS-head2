@@ -4304,6 +4304,74 @@ static kira_vkmem_status_t kira_vkmem_selftest_replay_pass(
 }
 
 /*
+ * Contract: kira_vkmem_staging_huge_alloc
+ *   requires:   out != NULL, requested_bytes > 0.
+ *   ensures:    on true, *out satisfies kira_huge_truss_buf_valid(out, requested_bytes)
+ *               and is allocated via kira_huge_alloc_tier with KIRA_HUGE_TIER_2M
+ *               (MADV_HUGEPAGE) when requested_bytes >= KIRA_HUGEPAGE_SIZE (no
+ *               artificial 4 MiB cap); on false, *out is zeroed when out != NULL.
+ *   terminates: O(1) overflow check plus kira_huge_alloc_tier.
+ *   effects:    allocates an anonymous HugePage-advised mapping (or heap fallback
+ *               for < 64 KiB / non-POSIX) owned by caller (release via kira_huge_free).
+ */
+static bool kira_vkmem_staging_huge_alloc(
+    size_t requested_bytes,
+    bool zero_init,
+    kira_huge_buf_t *out) {
+    if (out != NULL) {
+        out->ptr = NULL;
+        out->mapped_len = 0u;
+        out->hugepage_hint = false;
+    }
+    if (out == NULL || requested_bytes == 0u) {
+        return false;
+    }
+    kira_huge_tier_t min_tier =
+        (requested_bytes >= KIRA_HUGEPAGE_SIZE)
+            ? KIRA_HUGE_TIER_2M
+            : kira_huge_select_tier(requested_bytes);
+    size_t tier_align = kira_huge_tier_bytes(min_tier);
+    if (tier_align > 0u && requested_bytes > (SIZE_MAX - (tier_align - 1u))) {
+        return false;
+    }
+    if (!kira_huge_alloc_tier(requested_bytes, min_tier, zero_init, out) ||
+        !kira_huge_truss_buf_valid(out, requested_bytes)) {
+        kira_huge_free(out);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_vkmem_slab_rss_guard_i8
+ *   requires:   none (fail-closed 127 on NULL/uninitialized/corrupted pool,
+ *               zero rss_budget_bytes, or rss_bytes > rss_budget_bytes).
+ *   ensures:    returns 0-float INT8 guard score in [0, 126] equal to
+ *               max(pressure_q7, rss_q7) when pool invariants and RSS budget hold,
+ *               or 127 (fail-closed) otherwise.
+ *   terminates: bounded by kira_vkmem_pressure_anomaly_i8(pool).
+ *   effects:    none (pure read-only, 0-float, O(1) stack).
+ */
+static int8_t kira_vkmem_slab_rss_guard_i8(
+    const kira_vkmem_pool_t *pool,
+    size_t rss_bytes,
+    size_t rss_budget_bytes) {
+    if (pool == NULL || !pool->initialized ||
+        rss_budget_bytes == 0u || rss_bytes > rss_budget_bytes) {
+        return 127;
+    }
+    int8_t pressure_i8 = kira_vkmem_pressure_anomaly_i8(pool);
+    if (pressure_i8 < 0 || pressure_i8 >= 127) {
+        return 127;
+    }
+    uint32_t rss_q7 = kira_vkmem_ratio_scaled(
+        (uint64_t)rss_bytes, (uint64_t)rss_budget_bytes, 126u);
+    uint32_t pressure_q7 = (uint32_t)pressure_i8;
+    uint32_t combined = (rss_q7 > pressure_q7) ? rss_q7 : pressure_q7;
+    return (combined > 126u) ? (int8_t)126 : (int8_t)combined;
+}
+
+/*
  * Contract: kira_vkmem_selftest
  *   requires:   none.
  *   ensures:    returns KIRA_VKMEM_OK iff 2 MiB HugePage arena & alignment,
@@ -5188,6 +5256,42 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
         if (!read_dz_ok || !wx_access_denied || !guard_fault_denied ||
             !noaccess_fault_denied || !sealed_write_denied || !wx_node_denied ||
             !x_denied || !cow_pressure_blocked || !cow_interior_ok || !f_cleanup) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+    }
+
+    /* 14. 2 MiB MADV_HUGEPAGE staging helper (no 4 MiB cap) and 0-float INT8 RSS guard */
+    {
+        kira_huge_buf_t sbuf = {0};
+        if (kira_vkmem_staging_huge_alloc(0u, true, &sbuf) ||
+            kira_vkmem_staging_huge_alloc(KIRA_HUGEPAGE_SIZE, true, NULL) ||
+            sbuf.ptr != NULL) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        const size_t six_mib = (size_t)6u * 1024u * 1024u;
+        if (!kira_vkmem_staging_huge_alloc(six_mib, true, &sbuf) ||
+            !kira_huge_truss_buf_valid(&sbuf, six_mib)) {
+            kira_huge_free(&sbuf);
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        kira_huge_free(&sbuf);
+        if (sbuf.ptr != NULL) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+
+        const size_t budget = (size_t)64u * 1024u * 1024u;
+        int8_t low_score = kira_vkmem_slab_rss_guard_i8(&pool, (size_t)4u * 1024u * 1024u, budget);
+        int8_t high_score = kira_vkmem_slab_rss_guard_i8(&pool, (size_t)60u * 1024u * 1024u, budget);
+        if (kira_vkmem_slab_rss_guard_i8(NULL, 0u, budget) != 127 ||
+            kira_vkmem_slab_rss_guard_i8(&pool, 1024u, 0u) != 127 ||
+            kira_vkmem_slab_rss_guard_i8(&pool, budget + 1u, budget) != 127 ||
+            low_score < 0 || low_score > 126 ||
+            high_score < 0 || high_score > 126 ||
+            high_score < low_score) {
             kira_vkmem_pool_destroy(&pool);
             return KIRA_VKMEM_ERR_CORRUPTED;
         }

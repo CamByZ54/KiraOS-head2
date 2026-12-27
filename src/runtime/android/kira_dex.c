@@ -163,6 +163,128 @@ static int validate_section_tables(const kira_dex_info_t *out) {
     return KIRA_DEX_OK;
 }
 
+#define KIRA_DEX_PRESSURE_FAIL_CLOSED ((int8_t)127)
+#define KIRA_DEX_PRESSURE_MAX_OK      ((int8_t)126)
+
+/*
+ * Contract: kira_dex_estimate_table_bytes
+ *   requires:   info != NULL, out_bytes != NULL.
+ *   ensures:    computes the exact total byte footprint of the six primary DEX
+ *               ID/def tables (string_ids, type_ids, proto_ids, field_ids,
+ *               method_ids, class_defs) using overflow-checked 64-bit math.
+ *   terminates: O(1).
+ *   effects:    writes *out_bytes on success; leaves *out_bytes at 0 on error.
+ */
+static bool kira_dex_estimate_table_bytes(const kira_dex_info_t *info,
+                                          uint64_t *out_bytes) {
+    if (info == NULL || out_bytes == NULL) {
+        return false;
+    }
+    *out_bytes = 0U;
+
+    const uint64_t sizes[6] = {
+        (uint64_t)info->string_ids_size * (uint64_t)KIRA_DEX_STRING_ID_ITEM_SIZE,
+        (uint64_t)info->type_ids_size   * (uint64_t)KIRA_DEX_TYPE_ID_ITEM_SIZE,
+        (uint64_t)info->proto_ids_size  * (uint64_t)KIRA_DEX_PROTO_ID_ITEM_SIZE,
+        (uint64_t)info->field_ids_size  * (uint64_t)KIRA_DEX_FIELD_ID_ITEM_SIZE,
+        (uint64_t)info->method_ids_size * (uint64_t)KIRA_DEX_METHOD_ID_ITEM_SIZE,
+        (uint64_t)info->class_defs_size * (uint64_t)KIRA_DEX_CLASS_DEF_ITEM_SIZE
+    };
+
+    uint64_t total = 0U;
+    for (size_t i = 0U; i < 6U; ++i) {
+        if (sizes[i] > UINT64_MAX - total) {
+            return false;
+        }
+        total += sizes[i];
+    }
+
+    *out_bytes = total;
+    return true;
+}
+
+/*
+ * Contract: kira_dex_rss_pressure_int8
+ *   requires:   none (returns 127 fail-closed when info == NULL or budget_bytes == 0).
+ *   ensures:    zero-float INT8 class/method RSS pressure guard returning [0..126]
+ *               when estimated DEX footprint fits within budget_bytes, or 127
+ *               (fail-closed) on overflow, invalid arguments, or budget overrun.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t kira_dex_rss_pressure_int8(const kira_dex_info_t *info,
+                                         uint64_t budget_bytes) {
+    if (info == NULL || budget_bytes == 0U) {
+        return KIRA_DEX_PRESSURE_FAIL_CLOSED;
+    }
+
+    uint64_t table_bytes = 0U;
+    if (!kira_dex_estimate_table_bytes(info, &table_bytes)) {
+        return KIRA_DEX_PRESSURE_FAIL_CLOSED;
+    }
+
+    uint64_t footprint = (uint64_t)info->file_size;
+    if (table_bytes > footprint) {
+        footprint = table_bytes;
+    }
+
+    if (footprint > budget_bytes) {
+        return KIRA_DEX_PRESSURE_FAIL_CLOSED;
+    }
+
+    /*
+     * Compute floor(footprint * 126 / budget_bytes) without 64-bit overflow:
+     * split quotient and remainder when footprint could overflow * 126.
+     */
+    const uint64_t scale = (uint64_t)KIRA_DEX_PRESSURE_MAX_OK;
+    uint64_t score = 0U;
+    if (footprint <= UINT64_MAX / scale) {
+        score = (footprint * scale) / budget_bytes;
+    } else {
+        uint64_t q = footprint / budget_bytes;
+        uint64_t r = footprint % budget_bytes;
+        score = q * scale + (r * scale) / budget_bytes;
+    }
+
+    if (score > scale) {
+        return KIRA_DEX_PRESSURE_MAX_OK;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_dex_stage_table_buffer
+ *   requires:   out != NULL, table_bytes > 0.
+ *   ensures:    allocates an mTHP-aligned buffer (2 MiB MADV_HUGEPAGE for
+ *               table_bytes >= KIRA_HUGEPAGE_SIZE, natural mTHP tier below
+ *               2 MiB) via kira_huge_alloc_tier up to KIRA_DEX_MAX_FILE_SIZE,
+ *               and verifies buffer postconditions with kira_huge_truss_buf_valid.
+ *   terminates: O(1) syscall/allocator call.
+ *   effects:    initializes *out; maps anonymous memory or allocates heap.
+ */
+static int kira_dex_stage_table_buffer(size_t table_bytes, kira_huge_buf_t *out) {
+    if (out == NULL || table_bytes == 0U) {
+        return KIRA_DEX_ERR_ARGS;
+    }
+    if ((uint64_t)table_bytes > (uint64_t)KIRA_DEX_MAX_FILE_SIZE) {
+        return KIRA_DEX_ERR_TOO_LARGE;
+    }
+
+    memset(out, 0, sizeof(*out));
+    kira_huge_tier_t tier = (table_bytes >= KIRA_HUGEPAGE_SIZE)
+                                ? KIRA_HUGE_TIER_2M
+                                : kira_huge_select_tier(table_bytes);
+
+    if (!kira_huge_alloc_tier(table_bytes, tier, false, out) ||
+        !kira_huge_truss_buf_valid(out, table_bytes)) {
+        kira_huge_free(out);
+        return KIRA_DEX_ERR_IO;
+    }
+
+    return KIRA_DEX_OK;
+}
+
+
 /*
  * Contract: kira_dex_adler32
  *   requires:   buf != NULL when len > 0.
@@ -406,6 +528,12 @@ int kira_dex_parse(const uint8_t *buf, size_t len, kira_dex_info_t *out) {
         }
     }
 
+    /* Defense-in-depth: fail-closed INT8 RSS pressure guard on table footprint */
+    if (kira_dex_rss_pressure_int8(out, (uint64_t)KIRA_DEX_MAX_FILE_SIZE) ==
+        KIRA_DEX_PRESSURE_FAIL_CLOSED) {
+        return KIRA_DEX_ERR_TOO_LARGE;
+    }
+
     return KIRA_DEX_OK;
 }
 
@@ -507,12 +635,10 @@ int kira_dex_parse_file(const char *path, kira_dex_info_t *out) {
 #endif
 
     kira_huge_buf_t huge_buf;
-    memset(&huge_buf, 0, sizeof(huge_buf));
-    if (!kira_huge_alloc(len, false, &huge_buf) ||
-        !kira_huge_truss_buf_valid(&huge_buf, len)) {
-        kira_huge_free(&huge_buf);
+    int stage_rc = kira_dex_stage_table_buffer(len, &huge_buf);
+    if (stage_rc != KIRA_DEX_OK) {
         close(fd);
-        return KIRA_DEX_ERR_IO;
+        return stage_rc;
     }
     uint8_t *buf = (uint8_t *)huge_buf.ptr;
 

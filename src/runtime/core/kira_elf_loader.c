@@ -1356,6 +1356,103 @@ static int8_t elr_plan_anomaly_guard_i8(const kira_elr_plan_t *plan) {
 }
 
 /*
+ * Evaluate arena RSS / memory-pressure ratio using zero-float INT8 arithmetic.
+ *
+ * Contract:
+ *   requires:   Any unsigned arena_bytes, budget_bytes, and seg_count values.
+ *   ensures:    Returns [0..126] scaled by integer utilization percentage plus
+ *               normalized segment density when 0 < arena_bytes <= budget_bytes,
+ *               arena_bytes <= min(SIZE_MAX, INT64_MAX), and
+ *               1 <= seg_count <= KIRA_ELR_MAX_SEGMENTS.
+ *               Returns 127 (fail-closed) on zero, over-budget, or overflow inputs.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Pure; zero floating-point operations, zero memory mutations.
+ */
+static int8_t elr_rss_pressure_guard_i8(uint64_t arena_bytes,
+                                        uint64_t budget_bytes,
+                                        size_t seg_count) {
+    if (arena_bytes == 0ULL || budget_bytes == 0ULL) {
+        return (int8_t)127;
+    }
+    if (seg_count == 0U || seg_count > KIRA_ELR_MAX_SEGMENTS) {
+        return (int8_t)127;
+    }
+    if (arena_bytes > (uint64_t)SIZE_MAX ||
+        arena_bytes > (uint64_t)INT64_MAX ||
+        arena_bytes > budget_bytes) {
+        return (int8_t)127;
+    }
+
+    uint64_t pct = 0ULL;
+    if (arena_bytes == budget_bytes) {
+        pct = 100ULL;
+    } else if (arena_bytes <= UINT64_MAX / 100ULL) {
+        pct = (arena_bytes * 100ULL) / budget_bytes;
+    } else {
+        uint64_t denom = budget_bytes / 100ULL;
+        pct = (denom > 0ULL) ? (arena_bytes / denom) : 100ULL;
+    }
+    if (pct > 100ULL) {
+        pct = 100ULL;
+    }
+
+    uint64_t density = ((uint64_t)seg_count * 26ULL) / (uint64_t)KIRA_ELR_MAX_SEGMENTS;
+    uint64_t total = pct + density;
+    if (total > 126ULL) {
+        total = 126ULL;
+    }
+    return (int8_t)total;
+}
+
+/*
+ * Validate and compute the mTHP / 2 MiB MADV_HUGEPAGE staging tier and aligned
+ * allocation size for an execution arena without any artificial multi-MiB cap.
+ *
+ * Contract:
+ *   requires:   out_tier != NULL and out_aligned_bytes != NULL are writable.
+ *   ensures:    On true, *out_tier is KIRA_HUGE_TIER_2M whenever prefer_hugepage
+ *               is true or span_bytes >= KIRA_HUGEPAGE_SIZE (otherwise selected
+ *               by kira_huge_select_tier), and *out_aligned_bytes satisfies
+ *               span_bytes <= *out_aligned_bytes <= INT64_MAX with tier alignment.
+ *               On false, outputs are zeroed and no allocation should proceed.
+ *   terminates: Always terminates in O(1) time.
+ *   effects:    Mutates *out_tier and *out_aligned_bytes only; zero allocations.
+ */
+static bool elr_hugepage_stage_check(size_t span_bytes,
+                                     bool prefer_hugepage,
+                                     kira_huge_tier_t *out_tier,
+                                     size_t *out_aligned_bytes) {
+    if (out_tier == NULL || out_aligned_bytes == NULL) {
+        return false;
+    }
+    *out_tier = KIRA_HUGE_TIER_NONE;
+    *out_aligned_bytes = 0U;
+
+    if (span_bytes == 0U || span_bytes > (size_t)INT64_MAX) {
+        return false;
+    }
+
+    kira_huge_tier_t tier = prefer_hugepage ? KIRA_HUGE_TIER_2M
+                                            : kira_huge_select_tier(span_bytes);
+    size_t tier_bytes = kira_huge_tier_bytes(tier);
+    size_t aligned_bytes = span_bytes;
+
+    if (tier_bytes >= KIRA_MTHP_64K_SIZE) {
+        aligned_bytes = kira_huge_align_up(span_bytes, tier_bytes);
+        if (aligned_bytes == 0U ||
+            aligned_bytes < span_bytes ||
+            aligned_bytes > (size_t)INT64_MAX) {
+            return false;
+        }
+    }
+
+    *out_tier = tier;
+    *out_aligned_bytes = aligned_bytes;
+    return true;
+}
+
+
+/*
  * Issue a 2 MiB MADV_HUGEPAGE advisory strictly on the maximal 2 MiB-aligned
  * interior sub-range of [base, base + len).
  *
@@ -2044,16 +2141,22 @@ int kira_elr_map_elf_arena(const uint8_t *elf_buf,
     }
 
     size_t alloc_size = (size_t)local_plan.total_span;
-    if (prefer_hugepage && alloc_size < KIRA_HUGEPAGE_SIZE) {
-        alloc_size = KIRA_HUGEPAGE_SIZE;
-    }
-    if (local_plan.min_vaddr > UINT64_MAX - (uint64_t)alloc_size) {
+    kira_huge_tier_t min_tier = KIRA_HUGE_TIER_NONE;
+    size_t staged_bytes = 0U;
+    if (!elr_hugepage_stage_check(alloc_size, prefer_hugepage, &min_tier, &staged_bytes)) {
         return KIRA_ELR_ERR_OVERFLOW;
     }
+    if (local_plan.min_vaddr > UINT64_MAX - (uint64_t)staged_bytes) {
+        return KIRA_ELR_ERR_OVERFLOW;
+    }
+    if (elr_rss_pressure_guard_i8((uint64_t)staged_bytes,
+                                  (uint64_t)INT64_MAX,
+                                  local_plan.count) == (int8_t)127) {
+        return KIRA_ELR_ERR_NOMEM;
+    }
+    alloc_size = staged_bytes;
 
     kira_huge_buf_t hbuf = { NULL, 0U, false };
-    kira_huge_tier_t min_tier = prefer_hugepage ? KIRA_HUGE_TIER_2M
-                                                : kira_huge_select_tier(alloc_size);
     if (!kira_huge_alloc_tier(alloc_size, min_tier, true, &hbuf)) {
         return KIRA_ELR_ERR_NOMEM;
     }
@@ -2671,6 +2774,42 @@ int kira_elf_wx_selftest(void) {
     p32[4] = 0xF0U; p32[5] = 0xFFU; p32[6] = 0xFFU; p32[7] = 0xFFU; /* p_offset = 0xFFFFFFF0 -> 32-bit overflow */
     if (validate_elf32_image_headers(elf32_img, sizeof(elf32_img)) != KIRA_ELR_ERR_OVERFLOW) {
         return -49;
+    }
+
+    /* Zero-float INT8 RSS pressure guard and 2 MiB HugePage staging self-check */
+    if (elr_rss_pressure_guard_i8(0ULL, 1024ULL, 1U) != (int8_t)127 ||
+        elr_rss_pressure_guard_i8(1024ULL, 0ULL, 1U) != (int8_t)127 ||
+        elr_rss_pressure_guard_i8(1025ULL, 1024ULL, 1U) != (int8_t)127 ||
+        elr_rss_pressure_guard_i8(1024ULL, 2048ULL, 0U) != (int8_t)127 ||
+        elr_rss_pressure_guard_i8(1024ULL, 2048ULL, KIRA_ELR_MAX_SEGMENTS + 1U) != (int8_t)127 ||
+        elr_rss_pressure_guard_i8(UINT64_MAX, UINT64_MAX, 1U) != (int8_t)127) {
+        return -50;
+    }
+    int8_t rss_ok = elr_rss_pressure_guard_i8(KIRA_HUGEPAGE_SIZE,
+                                              (uint64_t)(8U * KIRA_HUGEPAGE_SIZE),
+                                              2U);
+    int8_t rss_eq = elr_rss_pressure_guard_i8(KIRA_HUGEPAGE_SIZE,
+                                              KIRA_HUGEPAGE_SIZE,
+                                              KIRA_ELR_MAX_SEGMENTS);
+    if (rss_ok < 0 || rss_ok >= (int8_t)32 ||
+        rss_eq < (int8_t)100 || rss_eq > (int8_t)126) {
+        return -51;
+    }
+
+    kira_huge_tier_t st_tier = KIRA_HUGE_TIER_NONE;
+    size_t st_bytes = 0U;
+    if (!elr_hugepage_stage_check(4096U, true, &st_tier, &st_bytes) ||
+        st_tier != KIRA_HUGE_TIER_2M || st_bytes != KIRA_HUGEPAGE_SIZE) {
+        return -52;
+    }
+    if (!elr_hugepage_stage_check((size_t)0x601000ULL, false, &st_tier, &st_bytes) ||
+        st_tier != KIRA_HUGE_TIER_2M || st_bytes != (4U * KIRA_HUGEPAGE_SIZE)) {
+        return -53;
+    }
+    if (elr_hugepage_stage_check(0U, true, &st_tier, &st_bytes) ||
+        elr_hugepage_stage_check(SIZE_MAX, true, &st_tier, &st_bytes) ||
+        elr_hugepage_stage_check(4096U, true, NULL, &st_bytes)) {
+        return -54;
     }
 
     return 0;

@@ -4530,6 +4530,138 @@ static int8_t kira_pe_section_density_guard_i8(const kira_pe_info_t *info) {
     return (int8_t)score;
 }
 
+/*
+ * Contract: kira_pe_section_rss_guard_i8
+ *   requires:   true (NULL-safe).
+ *   ensures:    returns deterministic 0-float INT8 Q0.7 section-pressure and
+ *               RSS budget guard score in [0, 126] when section ranges are
+ *               overflow-free and fit within rss_budget_bytes (0 disables the
+ *               budget cap). Returns 127 (fail-closed) on NULL, empty or
+ *               out-of-range section_count, integer overflow in any section's
+ *               RVA or raw file range, or estimated image RSS exceeding
+ *               rss_budget_bytes.
+ *   terminates: bounded by info->section_count <= KIRA_PE_MAX_SECTIONS.
+ *   effects:    none (pure, 0 B stack buffers, 0 heap allocation).
+ */
+static int8_t kira_pe_section_rss_guard_i8(const kira_pe_info_t *info,
+                                           size_t rss_budget_bytes) {
+    if (info == NULL || info->section_count == 0U ||
+        info->section_count > KIRA_PE_MAX_SECTIONS) {
+        return 127;
+    }
+
+    uint64_t total_raw  = 0ULL;
+    uint64_t total_virt = 0ULL;
+    uint64_t max_end    = (uint64_t)info->size_of_image;
+
+    for (size_t i = 0U; i < (size_t)info->section_count; i++) {
+        const kira_pe_section_t *s = &info->sections[i];
+        uint32_t span = (s->raw_size > s->virtual_size)
+                            ? s->raw_size
+                            : s->virtual_size;
+        if (s->virtual_address > UINT32_MAX - span ||
+            s->raw_offset > UINT32_MAX - s->raw_size) {
+            return 127;
+        }
+        uint64_t sec_end = (uint64_t)s->virtual_address + (uint64_t)span;
+        if (sec_end > max_end) {
+            max_end = sec_end;
+        }
+        if (total_raw > UINT64_MAX - (uint64_t)s->raw_size ||
+            total_virt > UINT64_MAX - (uint64_t)s->virtual_size) {
+            return 127;
+        }
+        total_raw  += (uint64_t)s->raw_size;
+        total_virt += (uint64_t)s->virtual_size;
+    }
+
+    if (rss_budget_bytes > 0U && max_end > (uint64_t)rss_budget_bytes) {
+        return 127;
+    }
+
+    int8_t base_pressure = kira_pe_section_pressure_i8(info);
+    if (base_pressure < 0 || base_pressure >= 127) {
+        return 127;
+    }
+
+    uint32_t score = (uint32_t)base_pressure;
+    if (rss_budget_bytes > 0U) {
+        uint64_t budget_share = (max_end * 32ULL) / (uint64_t)rss_budget_bytes;
+        score += (budget_share > 32ULL) ? 32U : (uint32_t)budget_share;
+    }
+    if (total_virt > total_raw && total_virt > 0ULL &&
+        (total_virt - total_raw) > (total_raw + 1U)) {
+        score += 16U;
+    }
+    if (score >= 127U) {
+        score = 126U;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: kira_pe_stage_section_hugepage
+ *   requires:   info != NULL && out_arena != NULL && section_idx < info->section_count.
+ *               If src_buf != NULL, src_len covers [raw_offset, raw_offset + raw_size).
+ *   ensures:    validates section RVA/raw bounds without overflow and checks
+ *               kira_pe_section_rss_guard_i8(info, rss_budget_bytes) < 127
+ *               (no artificial 4 MiB cap), allocates a 2 MiB-aligned
+ *               MADV_HUGEPAGE staging arena via kira_huge_alloc_tier, verifies
+ *               kira_huge_truss_buf_valid and 2 MiB alignment, and copies raw
+ *               section bytes when src_buf != NULL and raw_size > 0. Returns
+ *               KIRA_PE_OK on success or a negative error code with *out_arena
+ *               freed/zeroed.
+ *   terminates: constant number of validations plus one bounded memcpy.
+ *   effects:    allocates mmap staging arena in *out_arena; writes staged bytes.
+ */
+static int kira_pe_stage_section_hugepage(const kira_pe_info_t *info,
+                                          size_t section_idx,
+                                          const uint8_t *src_buf,
+                                          size_t src_len,
+                                          size_t rss_budget_bytes,
+                                          kira_huge_buf_t *out_arena) {
+    if (out_arena != NULL) {
+        memset(out_arena, 0, sizeof(*out_arena));
+    }
+    if (info == NULL || out_arena == NULL ||
+        info->section_count == 0U ||
+        info->section_count > KIRA_PE_MAX_SECTIONS ||
+        section_idx >= (size_t)info->section_count) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (kira_pe_section_rss_guard_i8(info, rss_budget_bytes) >= 127) {
+        return KIRA_PE_ERR_TOO_LARGE;
+    }
+
+    const kira_pe_section_t *s = &info->sections[section_idx];
+    uint32_t span = (s->raw_size > s->virtual_size)
+                        ? s->raw_size
+                        : s->virtual_size;
+    if (span == 0U || s->virtual_address > UINT32_MAX - span ||
+        s->raw_offset > UINT32_MAX - s->raw_size) {
+        return KIRA_PE_ERR_SECTIONS;
+    }
+    if (src_buf != NULL && s->raw_size > 0U &&
+        !range_ok(src_len, (size_t)s->raw_offset, (size_t)s->raw_size)) {
+        return KIRA_PE_ERR_TRUNCATED;
+    }
+
+    size_t stage_req = kira_huge_align_up((size_t)span, KIRA_HUGEPAGE_SIZE);
+    if (stage_req == 0U ||
+        !kira_huge_alloc_tier(stage_req, KIRA_HUGE_TIER_2M, true, out_arena)) {
+        return KIRA_PE_ERR_IO;
+    }
+    if (!kira_huge_truss_buf_valid(out_arena, stage_req) ||
+        !kira_huge_truss_is_aligned(out_arena->ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(out_arena);
+        return KIRA_PE_ERR_IO;
+    }
+    if (src_buf != NULL && s->raw_size > 0U) {
+        memcpy(out_arena->ptr, src_buf + (size_t)s->raw_offset, (size_t)s->raw_size);
+    }
+    return KIRA_PE_OK;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Per-section CRC32 proof records, stream-mapped PE loader & W^X/mseal freeze */
 /* -------------------------------------------------------------------------- */
@@ -6679,6 +6811,33 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
     }
     if (kira_pe_section_density_guard_i8(&bad_align) <= clean_density) {
         return -55;
+    }
+
+    /* Zero-float INT8 RSS budget guard & 2 MiB HugePage section staging check */
+    if (kira_pe_section_rss_guard_i8(NULL, 0U) != 127) {
+        return -56;
+    }
+    int8_t rss_ok = kira_pe_section_rss_guard_i8(&info, (size_t)KIRA_HUGEPAGE_SIZE * 4U);
+    if (rss_ok < 0 || rss_ok >= 127) {
+        return -57;
+    }
+    if (kira_pe_section_rss_guard_i8(&bad_align, (size_t)KIRA_HUGEPAGE_SIZE) != 127) {
+        return -58;
+    }
+    kira_huge_buf_t sec_stage;
+    if (kira_pe_stage_section_hugepage(&info, 0U, pe, sizeof(ctx->pe), 0U,
+                                       &sec_stage) != KIRA_PE_OK ||
+        !kira_huge_truss_buf_valid(&sec_stage, KIRA_HUGEPAGE_SIZE) ||
+        !kira_huge_truss_is_aligned(sec_stage.ptr, KIRA_HUGEPAGE_SIZE)) {
+        kira_huge_free(&sec_stage);
+        return -59;
+    }
+    kira_huge_free(&sec_stage);
+    if (kira_pe_stage_section_hugepage(&bad_align, 0U, NULL, 0U,
+                                       (size_t)KIRA_HUGEPAGE_SIZE,
+                                       &sec_stage) != KIRA_PE_ERR_TOO_LARGE) {
+        kira_huge_free(&sec_stage);
+        return -60;
     }
 
     /* Fail-closed regression: overlapping virtual section ranges must be rejected */
