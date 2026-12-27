@@ -1497,6 +1497,9 @@ static kira_spv_status_t kira_spv_process_inst(const kira_spv_reader_t *r,
             }
             for (size_t idx = pos + 3u; idx < inst_end; idx += stride) {
                 /* 32-bit: [literal_lo, target]; 64-bit: [literal_lo, literal_hi, target] */
+                if (stride > (inst_end - idx)) {
+                    return KIRA_SPV_ERR_MALFORMED_INST;
+                }
                 uint32_t case_id = kira_spv_fetch_word(r, idx + (stride - 1u));
                 if (!kira_spv_id_valid(case_id, bound)) {
                     return KIRA_SPV_ERR_BAD_ID;
@@ -2117,9 +2120,9 @@ static void spv_sha256_final(spv_sha256_ctx_t *ctx, uint8_t out[32]) {
 }
 
 /*
- * Contract: spv_sha256_u32 / spv_sha256_u64
+ * Contract: spv_sha256_u32
  *   requires:   ctx != NULL.
- *   ensures:    feeds canonical little-endian u32/u64 into SHA-256 stream.
+ *   ensures:    feeds canonical little-endian u32 into SHA-256 stream.
  *   terminates: O(1).
  *   effects:    mutates *ctx.
  */
@@ -2129,6 +2132,13 @@ static inline void spv_sha256_u32(spv_sha256_ctx_t *ctx, uint32_t v) {
     spv_sha256_update(ctx, buf, sizeof(buf));
 }
 
+/*
+ * Contract: spv_sha256_u64
+ *   requires:   ctx != NULL.
+ *   ensures:    feeds canonical little-endian u64 into SHA-256 stream.
+ *   terminates: O(1).
+ *   effects:    mutates *ctx.
+ */
 static inline void spv_sha256_u64(spv_sha256_ctx_t *ctx, uint64_t v) {
     uint8_t buf[8];
     spv_write_le64(buf, v);
@@ -3206,9 +3216,10 @@ static void kira_spv_dyn_vec_free(kira_spv_dyn_id_vec_t *v) {
  *               when word_count > 0.
  *   ensures:    performs unbounded heap-backed pre-upload SPIR-V validation
  *               (no 128-function / 256-label cap, no 4 MiB cap) using dynamic
- *               open-addressing ID hash sets, computes canonical SHA-256 over
- *               header + all instruction words, and scores risk with pure
- *               0-float INT8 Q7 arithmetic in [0, 127]. Fails closed with
+ *               open-addressing ID hash sets, enforces OpSwitch literal/target
+ *               stride alignment and case-target label validity, computes canonical
+ *               SHA-256 over header + all instruction words, and scores risk with
+ *               pure 0-float INT8 Q7 arithmetic in [0, 127]. Fails closed with
  *               risk_score_i8 == 127 and upload_allowed == false on any error
  *               or when risk_score_i8 > max_risk_i8.
  *   terminates: O(word_count) expected linear time; guaranteed cleanup on all paths.
@@ -3259,6 +3270,8 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
 
     kira_spv_dyn_id_set_t func_ids = { 0 };
     kira_spv_dyn_id_set_t label_ids = { 0 };
+    kira_spv_dyn_id_set_t int64_types = { 0 };
+    kira_spv_dyn_id_set_t sel64_vals = { 0 };
     kira_spv_dyn_id_vec_t target_ids = { 0 };
     kira_spv_dyn_id_vec_t entry_ids = { 0 };
 
@@ -3428,6 +3441,63 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                 kira_spv_sat_inc_u32(&dec_count);
                 break;
             }
+            case KIRA_SPV_OP_TYPE_INT: {
+                if (wc != 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t width_bits = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(res_id, bound)) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if (width_bits == 64u) {
+                    st = kira_spv_dyn_set_insert(&int64_types, res_id, false);
+                }
+                break;
+            }
+            case KIRA_SPV_OP_CONSTANT: {
+                if (wc < 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if (kira_spv_dyn_set_contains(&int64_types, res_type)) {
+                    st = kira_spv_dyn_set_insert(&sel64_vals, res_id, false);
+                }
+                break;
+            }
+            case KIRA_SPV_OP_LOAD: {
+                if (wc < 4u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
+                phase = KIRA_SPV_PHASE_BODY;
+                uint32_t res_type = kira_spv_fetch_word(&r, pos + 1u);
+                uint32_t res_id = kira_spv_fetch_word(&r, pos + 2u);
+                uint32_t ptr_id = kira_spv_fetch_word(&r, pos + 3u);
+                if (!kira_spv_id_valid(res_type, bound) ||
+                    !kira_spv_id_valid(res_id, bound) ||
+                    !kira_spv_id_valid(ptr_id, bound) ||
+                    res_type == res_id) {
+                    st = KIRA_SPV_ERR_BAD_ID;
+                    break;
+                }
+                if (kira_spv_dyn_set_contains(&int64_types, res_type)) {
+                    st = kira_spv_dyn_set_insert(&sel64_vals, res_id, false);
+                }
+                break;
+            }
             case KIRA_SPV_OP_FUNCTION: {
                 if (in_function || in_block || wc != 5u) {
                     st = KIRA_SPV_ERR_MALFORMED_INST;
@@ -3527,8 +3597,31 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
                     st = KIRA_SPV_ERR_BAD_ID;
                     break;
                 }
+                size_t stride = kira_spv_dyn_set_contains(&sel64_vals, sel_id) ? 3u : 2u;
+                if (((wc - 3u) % stride) != 0u) {
+                    st = KIRA_SPV_ERR_MALFORMED_INST;
+                    break;
+                }
                 if (!kira_spv_dyn_vec_push(&target_ids, def_id)) {
                     st = KIRA_SPV_ERR_OVERFLOW;
+                    break;
+                }
+                for (size_t idx = pos + 3u; idx < inst_end; idx += stride) {
+                    if (stride > (inst_end - idx)) {
+                        st = KIRA_SPV_ERR_MALFORMED_INST;
+                        break;
+                    }
+                    uint32_t case_id = kira_spv_fetch_word(&r, idx + (stride - 1u));
+                    if (!kira_spv_id_valid(case_id, bound)) {
+                        st = KIRA_SPV_ERR_BAD_ID;
+                        break;
+                    }
+                    if (!kira_spv_dyn_vec_push(&target_ids, case_id)) {
+                        st = KIRA_SPV_ERR_OVERFLOW;
+                        break;
+                    }
+                }
+                if (st != KIRA_SPV_OK) {
                     break;
                 }
                 in_block = false;
@@ -3633,6 +3726,8 @@ static kira_spv_status_t kira_spv_validate_upload_i8(
 
     kira_spv_dyn_set_free(&func_ids);
     kira_spv_dyn_set_free(&label_ids);
+    kira_spv_dyn_set_free(&int64_types);
+    kira_spv_dyn_set_free(&sel64_vals);
     kira_spv_dyn_vec_free(&target_ids);
     kira_spv_dyn_vec_free(&entry_ids);
     return st;
@@ -4489,6 +4584,84 @@ int kira_shader_spirv_layer3_selftest(void) {
         if (kira_spv_builder_finalize(&b, &wc_out) != KIRA_SPV_ERR_BAD_VERSION) {
             kira_huge_free(&mod_buf);
             return -62;
+        }
+    }
+
+    /* 15. Pre-upload OpSwitch stride alignment and case-target ID validation */
+    {
+        kira_spv_upload_report_t rep_sw;
+        /* 32-bit selector with misaligned wc=6 (3 extra words, not multiple of stride 2) */
+        uint32_t bad_sw_stride[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 3u, 32u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_CONSTANT), 3u, 4u, 7u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 5u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+            kira_spv_make_inst_word(6u, KIRA_SPV_OP_SWITCH), 4u, 7u, 1u, 0u, 7u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        /* 32-bit selector with out-of-bounds case target ID (99 >= bound 16) */
+        uint32_t bad_sw_oob[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 3u, 32u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_CONSTANT), 3u, 4u, 7u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 5u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_SWITCH), 4u, 7u, 1u, 99u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        /* 32-bit selector with dangling valid case target ID (8 undefined) */
+        uint32_t bad_sw_dangling[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 3u, 32u, 0u,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_CONSTANT), 3u, 4u, 7u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 5u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_SWITCH), 4u, 7u, 1u, 8u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        /* Valid 64-bit selector with wc=6 (stride 3: [lo, hi, target]) */
+        uint32_t ok_sw_64[] = {
+            KIRA_SPV_MAGIC, 0x00010500u, 0u, 16u, 0u,
+            kira_spv_make_inst_word(3u, KIRA_SPV_OP_MEMORY_MODEL), KIRA_SPV_ADDR_LOGICAL, KIRA_SPV_MEM_GLSL450,
+            kira_spv_make_inst_word(4u, KIRA_SPV_OP_TYPE_INT), 3u, 64u, 0u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_CONSTANT), 3u, 4u, 7u, 0u,
+            kira_spv_make_inst_word(5u, KIRA_SPV_OP_FUNCTION), 1u, 5u, 0u, 2u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 6u,
+            kira_spv_make_inst_word(6u, KIRA_SPV_OP_SWITCH), 4u, 7u, 1u, 0u, 8u,
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 7u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(2u, KIRA_SPV_OP_LABEL), 8u,
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_RETURN),
+            kira_spv_make_inst_word(1u, KIRA_SPV_OP_FUNCTION_END)
+        };
+        if (kira_spv_validate_upload_i8(
+                bad_sw_stride, sizeof(bad_sw_stride) / sizeof(bad_sw_stride[0]), 64, &rep_sw) !=
+                KIRA_SPV_ERR_MALFORMED_INST ||
+            rep_sw.risk_score_i8 != 127 || rep_sw.upload_allowed ||
+            kira_spv_validate_upload_i8(
+                bad_sw_oob, sizeof(bad_sw_oob) / sizeof(bad_sw_oob[0]), 64, &rep_sw) !=
+                KIRA_SPV_ERR_BAD_ID ||
+            rep_sw.risk_score_i8 != 127 || rep_sw.upload_allowed ||
+            kira_spv_validate_upload_i8(
+                bad_sw_dangling, sizeof(bad_sw_dangling) / sizeof(bad_sw_dangling[0]), 64, &rep_sw) !=
+                KIRA_SPV_ERR_BAD_ID ||
+            rep_sw.risk_score_i8 != 127 || rep_sw.upload_allowed ||
+            kira_spv_validate_upload_i8(
+                ok_sw_64, sizeof(ok_sw_64) / sizeof(ok_sw_64[0]), 64, &rep_sw) !=
+                KIRA_SPV_OK ||
+            !rep_sw.upload_allowed) {
+            kira_huge_free(&mod_buf);
+            return -63;
         }
     }
 

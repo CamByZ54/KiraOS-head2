@@ -313,14 +313,17 @@ static void reg_buf_free(reg_buf_t *b) {
 
 /*
  * Contract: reg_buf_detach_free_safe
- *   requires:   b != NULL.
+ *   requires:   b may be NULL (returns NULL).
  *   ensures:    returns a NUL-terminated buffer safe to pass to free() containing
  *               b->data[0..b->len], zero-copy when heap-backed or copied if mmap-backed;
- *               always resets *b to empty.
+ *               always resets *b to empty when b != NULL.
  *   terminates: O(1) when heap-backed; O(b->len) when mmap-backed.
  *   effects:    transfers or copies ownership and mutates *b.
  */
 static char *reg_buf_detach_free_safe(reg_buf_t *b) {
+    if (!b) {
+        return NULL;
+    }
     if (!b->data) {
         memset(b, 0, sizeof(*b));
         return NULL;
@@ -510,12 +513,16 @@ static const char *reg_normalize_value_name(const char *name) {
 /* Unescape Wine section path: collapses "\\" to "\" so logical paths use single backslashes. */
 /*
  * Contract: reg_unescape_section_path
- *   requires:   raw != NULL when len > 0.
- *   ensures:    collapses "\\\\" to "\\" in heap-allocated NUL-terminated path.
+ *   requires:   raw != NULL when len > 0; len < SIZE_MAX.
+ *   ensures:    collapses "\\\\" to "\\" in heap-allocated NUL-terminated path,
+ *               or returns NULL on invalid args, overflow, or OOM.
  *   terminates: O(len).
  *   effects:    allocates <= len + 1 bytes on heap.
  */
 static char *reg_unescape_section_path(const char *raw, size_t len) {
+    if ((!raw && len > 0U) || len == SIZE_MAX) {
+        return NULL;
+    }
     if (len == 0U || memchr(raw, '\\', len) == NULL) {
         return reg_strndup(raw, len);
     }
@@ -4500,6 +4507,10 @@ static int kira_nt_sk_cache_intern(kira_nt_sk_cache_t *cache, uint32_t cell_off,
             }
             cache->collision_count++;
         }
+    }
+
+    if (cache->count == UINT32_MAX) {
+        return KIRA_REG_ERR_OVERFLOW;
     }
 
     if (cache->count == cache->cap) {
@@ -8892,6 +8903,22 @@ int kira_hive_v2_selftest(void) {
         return -66;
     }
     kira_nt_sk_cache_free(&sk_cache);
+
+    /* Fail-closed allocation and bounds guard assertions */
+    char *unesc_ok = reg_unescape_section_path("a\\\\b", 4U);
+    if (reg_buf_detach_free_safe(NULL) != NULL ||
+        reg_unescape_section_path(NULL, 4U) != NULL ||
+        reg_unescape_section_path("a\\b", SIZE_MAX) != NULL ||
+        unesc_ok == NULL || strcmp(unesc_ok, "a\\b") != 0 ||
+        kira_nt_sk_cache_intern(NULL, 0u, sk_desc2, 8u, &sk_out_off, &sk_hit) != KIRA_REG_ERR_ARGS ||
+        kira_nt_sk_cache_intern(&sk_cache, 0x400u, sk_desc2, 0u, &sk_out_off, &sk_hit) != KIRA_REG_ERR_ARGS) {
+        free(unesc_ok);
+        reg_nt_mutlog_free(&mlog);
+        reg_nt_lh_index_free(&lh_idx);
+        reg_nt_arena_free(&nt_arena);
+        return -67;
+    }
+    free(unesc_ok);
 
     reg_nt_mutlog_free(&mlog);
     reg_nt_lh_index_free(&lh_idx);

@@ -1240,8 +1240,9 @@ int kira_steam_compat_validate_prefix_path(const char *prefix_path) {
 /*
  * Contract: kira_steam_compat_prefix_hardened_ok
  *   requires:   prefix_path != NULL.
- *   ensures:    verifies path safety, O_NOFOLLOW-pinned 0700 directory, and
- *               absence of dosdevices/z: or pfx/dosdevices/z: host exposure.
+ *   ensures:    verifies path safety, O_NOFOLLOW-pinned 0700 directory owned by
+ *               geteuid(), and absence of dosdevices/z: or pfx/dosdevices/z:
+ *               host exposure (with pfx owned by geteuid() when present).
  *   terminates: constant time.
  *   effects:    performs O_NOFOLLOW open/fstat/fstatat checks only.
  */
@@ -1264,9 +1265,10 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
         return false;
     }
 
+    uid_t self_uid = geteuid();
     struct stat st;
     if (fstat(pfx_root_fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
-        (st.st_mode & 07777U) != 0700U) {
+        (st.st_mode & 07777U) != 0700U || st.st_uid != self_uid) {
         close(pfx_root_fd);
         return false;
     }
@@ -1280,7 +1282,8 @@ bool kira_steam_compat_prefix_hardened_ok(const char *prefix_path) {
     /* Check <prefix_path>/pfx/dosdevices/z: (Proton compatdata layout) */
     struct stat pfx_st;
     if (fstatat(pfx_root_fd, "pfx", &pfx_st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (S_ISLNK(pfx_st.st_mode) || !S_ISDIR(pfx_st.st_mode)) {
+        if (S_ISLNK(pfx_st.st_mode) || !S_ISDIR(pfx_st.st_mode) ||
+            pfx_st.st_uid != self_uid) {
             close(pfx_root_fd);
             return false;
         }
@@ -2935,7 +2938,13 @@ static bool kira_steam_env_is_denylisted(const char *key,
         "LD_PRELOAD",
         "LD_AUDIT",
         "LD_LIBRARY_PATH",
+        "LD_DEBUG",
+        "LD_DEBUG_OUTPUT",
+        "LD_DYNAMIC_WEAK",
         "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "GCONV_PATH",
+        "HOSTALIASES",
         "COMSPEC",
         "BASH_ENV",
         "ENV",
@@ -2956,6 +2965,25 @@ static bool kira_steam_env_is_denylisted(const char *key,
         }
     }
     return false;
+}
+
+/*
+ * Contract: kira_steam_env_is_valid_drive_cwd_key
+ *   requires:   key != NULL when key_len > 0; [key, key + key_len) is readable.
+ *   ensures:    returns true iff key matches the canonical Windows/Wine
+ *               per-drive CWD variable key format "=<drive>:" (length 3,
+ *               key[0] == '=', key[1] in ASCII [A-Za-z], key[2] == ':').
+ *   terminates: O(1).
+ *   effects:    none (pure read-only predicate).
+ */
+static bool kira_steam_env_is_valid_drive_cwd_key(const char *key,
+                                                  size_t key_len) {
+    if (key == NULL || key_len != 3U) {
+        return false;
+    }
+    unsigned char d = (unsigned char)key[1];
+    bool is_alpha = (d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z');
+    return (key[0] == '=') && is_alpha && (key[2] == ':');
 }
 
 /*
@@ -3252,7 +3280,8 @@ int kira_steam_validate_env_block_l3(const char *block,
             while (s < entry_len && entry[s] != '=') {
                 s++;
             }
-            if (s < 2U || s >= entry_len) {
+            if (s < 2U || s >= entry_len ||
+                !kira_steam_env_is_valid_drive_cwd_key(entry, s)) {
                 status = KIRA_STEAM_ENV_ERR_FORMAT;
                 reject_off = (pos > UINT32_MAX) ? UINT32_MAX : (uint32_t)pos;
                 goto done;
@@ -3748,7 +3777,7 @@ static int kira_env_block_append_kv(kira_env_block_t *blk,
         if (!allow_cwd) {
             return -(int)KIRA_STEAM_ENV_ERR_DRIVE_CWD;
         }
-        if (key_len < 2U) {
+        if (key_len < 2U || !kira_steam_env_is_valid_drive_cwd_key(key, key_len)) {
             return -(int)KIRA_STEAM_ENV_ERR_FORMAT;
         }
         for (size_t i = 1U; i < key_len; i++) {
@@ -4725,6 +4754,41 @@ int kira_steam_l3_guard_selftest(void) {
             gate_audit.sandbox_risk_i8 != 127) {
             return -40;
         }
+    }
+
+    /* Hardened env-block denylist & canonical drive-CWD key checks */
+    {
+        static const char k_env_bad_cwd_name[] = "=LD_PRELOAD=/tmp/evil.so\0";
+        static const char k_env_bad_cwd_digit[] = "=1:=C:\\\0";
+        static const char k_env_dyld_path[] = "DYLD_LIBRARY_PATH=/tmp\0";
+        static const char k_env_gconv[] = "GCONV_PATH=/tmp\0";
+        kira_steam_env_audit_t h_audit;
+        if (kira_steam_validate_env_block_l3(k_env_bad_cwd_name, sizeof(k_env_bad_cwd_name), 1U, 0U, &h_audit) >= 0 ||
+            h_audit.status != KIRA_STEAM_ENV_ERR_FORMAT || h_audit.env_risk_i8 != 127) {
+            return -41;
+        }
+        if (kira_steam_validate_env_block_l3(k_env_bad_cwd_digit, sizeof(k_env_bad_cwd_digit), 1U, 0U, &h_audit) >= 0 ||
+            h_audit.status != KIRA_STEAM_ENV_ERR_FORMAT || h_audit.env_risk_i8 != 127) {
+            return -42;
+        }
+        if (kira_steam_validate_env_block_l3(k_env_dyld_path, sizeof(k_env_dyld_path), 0U, 0U, &h_audit) >= 0 ||
+            h_audit.status != KIRA_STEAM_ENV_ERR_DENYLIST || h_audit.env_risk_i8 != 127) {
+            return -43;
+        }
+        if (kira_steam_validate_env_block_l3(k_env_gconv, sizeof(k_env_gconv), 0U, 0U, &h_audit) >= 0 ||
+            h_audit.status != KIRA_STEAM_ENV_ERR_DENYLIST || h_audit.env_risk_i8 != 127) {
+            return -44;
+        }
+        kira_env_block_t h_blk;
+        if (kira_env_block_init(&h_blk, 64U, false, 1U, 0U) != 0) {
+            return -45;
+        }
+        if (kira_env_block_append_kv(&h_blk, "=FOO", 4U, "bar", 3U) != -(int)KIRA_STEAM_ENV_ERR_FORMAT ||
+            kira_env_block_append_kv(&h_blk, "=D:", 3U, "D:\\", 3U) != 0) {
+            kira_env_block_free(&h_blk);
+            return -46;
+        }
+        kira_env_block_free(&h_blk);
     }
 
     return 0;

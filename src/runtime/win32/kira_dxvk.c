@@ -4094,8 +4094,11 @@ kira_dxvk_status_t kira_dxvk_sb_pack_commit(kira_dxvk_cmd_ring_t *ring,
     if (ring->next_seq_id == 0ULL || ring->next_seq_id == UINT64_MAX ||
         ring->commit_count == UINT64_MAX ||
         ring->retired_seq_id >= ring->next_seq_id ||
+        ring->capacity_bytes < (uint64_t)sizeof(kira_dxvk_sb_offset_hdr_t) ||
+        ring->capacity_bytes > (uint64_t)SIZE_MAX ||
         ring->write_off > ring->capacity_bytes ||
-        ring->read_off > ring->capacity_bytes) {
+        ring->read_off > ring->capacity_bytes ||
+        !kira_huge_truss_buf_valid(&ring->arena, (size_t)ring->capacity_bytes)) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
@@ -4268,8 +4271,11 @@ kira_dxvk_status_t kira_dxvk_sb_retire_verify(kira_dxvk_cmd_ring_t *ring,
     }
     if (ring->next_seq_id == 0ULL ||
         ring->retired_seq_id >= ring->next_seq_id ||
+        ring->capacity_bytes < (uint64_t)sizeof(kira_dxvk_sb_offset_hdr_t) ||
+        ring->capacity_bytes > (uint64_t)SIZE_MAX ||
         ring->read_off > ring->capacity_bytes ||
-        ring->retired_seq_id == UINT64_MAX) {
+        ring->retired_seq_id == UINT64_MAX ||
+        !kira_huge_truss_buf_valid(&ring->arena, (size_t)ring->capacity_bytes)) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
     }
     if (target_seq_id != ring->retired_seq_id + 1ULL ||
@@ -4284,6 +4290,9 @@ kira_dxvk_status_t kira_dxvk_sb_retire_verify(kira_dxvk_cmd_ring_t *ring,
 
     const uint8_t *base = (const uint8_t *)ring->arena.ptr;
     uint64_t hdr_off = ring->read_off;
+    if ((hdr_off & (KIRA_DXVK_SB_ALIGN - 1ULL)) != 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
     if (hdr_bytes > ring->capacity_bytes - hdr_off) {
         hdr_off = 0ULL;
     }
@@ -4303,6 +4312,12 @@ kira_dxvk_status_t kira_dxvk_sb_retire_verify(kira_dxvk_cmd_ring_t *ring,
         hdr.handle == 0U ||
         hdr.seq_id != target_seq_id) {
         return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    const uint64_t expected_payload_bytes =
+        (uint64_t)hdr.item_count * (uint64_t)sizeof(kira_dxvk_sb_item_t);
+    if (hdr.payload_bytes != expected_payload_bytes ||
+        hdr.payload_off != hdr_off + hdr_bytes) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
     }
     if (hdr.payload_bytes > UINT64_MAX - hdr_bytes - (KIRA_DXVK_SB_ALIGN - 1ULL)) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
@@ -6666,6 +6681,14 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_publish(kira_dxvk_ipc_ring_t *ring,
         ring->hdr->packet_size != KIRA_DXVK_IPC_PACKET_SIZE) {
         return KIRA_DXVK_ERR_BAD_MAGIC;
     }
+    if (ring->capacity_packets == 0ULL ||
+        ring->ring_bytes < (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        ring->ring_bytes > (uint64_t)SIZE_MAX ||
+        ring->hdr->capacity_packets != ring->capacity_packets ||
+        ring->hdr->ring_bytes != ring->ring_bytes ||
+        !kira_huge_truss_buf_valid(&ring->section_buf, (size_t)ring->ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
     uint16_t effective_flags = (uint16_t)(flags | KIRA_DXVK_IPC_FLAG_CHAINED);
     if (!dxvk_ipc_validate_oob_ptr(ring, effective_flags, payload_off, payload_len)) {
         return KIRA_DXVK_ERR_INVALID_VALUE;
@@ -6677,6 +6700,10 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_publish(kira_dxvk_ipc_ring_t *ring,
 
     uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_acquire);
     uint64_t prod_off = atomic_load_explicit(&ring->hdr->producer_off, memory_order_relaxed);
+    if ((prod_off & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL ||
+        (cons_off & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
     if (prod_off < cons_off || (prod_off - cons_off) >= ring->ring_bytes) {
         return KIRA_DXVK_ERR_TABLE_FULL;
     }
@@ -6724,7 +6751,8 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_publish(kira_dxvk_ipc_ring_t *ring,
 /*
  * Contract: kira_dxvk_ipc_ring_consume
  *   requires:   ring != NULL and initialized; out_pkt != NULL.
- *   ensures:    acquires producer_off/producer_fence, validates KIPR magic, OOB_PTR bounds,
+ *   ensures:    acquires producer_off/producer_fence, validates KIPC header invariants,
+ *               HugePage section bounds, offset alignment, KIPR magic, OOB_PTR bounds,
  *               fence ordering, and SHA-256 chain tag (fail-closed on tamper), then advances
  *               consumer_off/consumer_fence with release ordering.
  *   terminates: O(1) + SHA-256 over packet (+ optional OOB payload).
@@ -6739,11 +6767,30 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_consume(kira_dxvk_ipc_ring_t *ring,
     if (ring == NULL || ring->initialized == 0U || ring->hdr == NULL || out_pkt == NULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
     }
+    if (ring->hdr->magic != KIRA_DXVK_IPC_HEADER_MAGIC ||
+        ring->hdr->version != KIRA_DXVK_IPC_VERSION ||
+        ring->hdr->packet_size != KIRA_DXVK_IPC_PACKET_SIZE) {
+        return KIRA_DXVK_ERR_BAD_MAGIC;
+    }
+    if (ring->capacity_packets == 0ULL ||
+        ring->ring_bytes < (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        ring->ring_bytes > (uint64_t)SIZE_MAX ||
+        ring->hdr->capacity_packets != ring->capacity_packets ||
+        ring->hdr->ring_bytes != ring->ring_bytes ||
+        !kira_huge_truss_buf_valid(&ring->section_buf, (size_t)ring->ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
     uint64_t prod_fence = atomic_load_explicit(&ring->hdr->producer_fence, memory_order_acquire);
     uint64_t prod_off = atomic_load_explicit(&ring->hdr->producer_off, memory_order_acquire);
     uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_relaxed);
     if (cons_off >= prod_off) {
         return KIRA_DXVK_ERR_TRUNCATED;
+    }
+    if ((cons_off & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL ||
+        (prod_off & ((uint64_t)KIRA_DXVK_IPC_PACKET_SIZE - 1ULL)) != 0ULL ||
+        cons_off > UINT64_MAX - (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        (prod_off - cons_off) > ring->ring_bytes) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
     }
 
     uint64_t slot_idx = (cons_off / (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE) % ring->capacity_packets;
@@ -6783,9 +6830,10 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_consume(kira_dxvk_ipc_ring_t *ring,
 /*
  * Contract: kira_dxvk_ipc_ring_retire_and_reclaim
  *   requires:   ring != NULL and initialized; retire_fence > 0.
- *   ensures:    fails closed when retire_fence > consumer_fence (never reclaims unconsumed
- *               or in-flight pages). Reclaims only full page-aligned retired ring bytes
- *               strictly behind consumer_off via kira_huge_dontneed when >= page_bytes.
+ *   ensures:    validates KIPC header invariants, HugePage section bounds, and
+ *               last_reclaimed_off <= ring_bytes; fails closed when retire_fence > consumer_fence
+ *               (never reclaims unconsumed or in-flight pages). Reclaims only full page-aligned
+ *               retired ring bytes strictly behind consumer_off via kira_huge_dontneed.
  *   terminates: O(1).
  *   effects:    may release retired physical pages and update reclaimed_bytes / last_reclaimed_off.
  */
@@ -6797,6 +6845,18 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_retire_and_reclaim(kira_dxvk_ipc_ri
     }
     if (ring == NULL || ring->initialized == 0U || ring->hdr == NULL || retire_fence == 0ULL) {
         return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (ring->hdr->magic != KIRA_DXVK_IPC_HEADER_MAGIC ||
+        ring->hdr->version != KIRA_DXVK_IPC_VERSION ||
+        ring->hdr->packet_size != KIRA_DXVK_IPC_PACKET_SIZE) {
+        return KIRA_DXVK_ERR_BAD_MAGIC;
+    }
+    if (ring->ring_bytes < (uint64_t)KIRA_DXVK_IPC_PACKET_SIZE ||
+        ring->ring_bytes > (uint64_t)SIZE_MAX ||
+        ring->hdr->ring_bytes != ring->ring_bytes ||
+        ring->hdr->last_reclaimed_off > ring->ring_bytes ||
+        !kira_huge_truss_buf_valid(&ring->section_buf, (size_t)ring->ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
     }
     uint64_t cons_fence = atomic_load_explicit(&ring->hdr->consumer_fence, memory_order_acquire);
     uint64_t cons_off = atomic_load_explicit(&ring->hdr->consumer_off, memory_order_acquire);
@@ -6841,8 +6901,8 @@ static kira_dxvk_status_t kira_dxvk_ipc_ring_retire_and_reclaim(kira_dxvk_ipc_ri
  *   requires:   none.
  *   ensures:    verifies 128 B KIPC / 64 B KIPR lock-free SPSC ring, inline + OOB_PTR
  *               validation (including overflow fail-closed), SHA-256 chain integrity and
- *               tamper detection, full/empty bounds, 0-float INT8 pressure guard, and
- *               fence-gated retire_and_reclaim (0 = pass).
+ *               tamper detection, full/empty bounds, 0-float INT8 pressure guard, header
+ *               invariant fail-closed checks, and fence-gated retire_and_reclaim (0 = pass).
  *   terminates: bounded by fixed test iterations.
  *   effects:    allocates and frees a HugePage-backed test section.
  */
@@ -6902,6 +6962,35 @@ static int kira_dxvk_ipc_ring_selftest(void) {
         rc = -306;
         goto cleanup;
     }
+
+    /* Corrupted header packet_size / last_reclaimed_off / capacity_packets must fail closed. */
+    uint32_t saved_pkt_size = ring.hdr->packet_size;
+    ring.hdr->packet_size = 0U;
+    if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_ERR_BAD_MAGIC) {
+        ring.hdr->packet_size = saved_pkt_size;
+        rc = -314;
+        goto cleanup;
+    }
+    ring.hdr->packet_size = saved_pkt_size;
+
+    uint64_t saved_last_off = ring.hdr->last_reclaimed_off;
+    ring.hdr->last_reclaimed_off = test_ring_bytes + 4096ULL;
+    if (kira_dxvk_ipc_ring_retire_and_reclaim(&ring, f1, &reclaimed) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        ring.hdr->last_reclaimed_off = saved_last_off;
+        rc = -315;
+        goto cleanup;
+    }
+    ring.hdr->last_reclaimed_off = saved_last_off;
+
+    uint64_t saved_cap = ring.capacity_packets;
+    ring.capacity_packets = 0ULL;
+    if (kira_dxvk_ipc_ring_publish(&ring, 0x10U, 0U, 7U, 0ULL, 0U, NULL, &f_dummy) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        ring.capacity_packets = saved_cap;
+        rc = -316;
+        goto cleanup;
+    }
+    ring.capacity_packets = saved_cap;
 
     /* Consume both packets and verify chain digest matches producer head. */
     if (kira_dxvk_ipc_ring_consume(&ring, &pkt, digest) != KIRA_DXVK_OK ||

@@ -1084,8 +1084,11 @@ static int validate_iat_directory(kira_pe_info_t *info) {
  *   requires:   buf != NULL && info != NULL.
  *   ensures:    returns KIRA_PE_OK iff export directory is absent or its
  *               40-byte header, module name, EAT, ENT, and ordinal tables lie
- *               strictly within file bounds without integer overflow.
- *   terminates: bounded by module name scan (<= 256 bytes).
+ *               strictly within file bounds without integer overflow, and
+ *               every ordinal index (up to KIRA_PE_EXPORT_LINEAR_CAP) is
+ *               strictly less than num_funcs.
+ *   terminates: bounded by module name scan (<= 256 bytes) and ordinal scan
+ *               (<= min(num_names, KIRA_PE_EXPORT_LINEAR_CAP)).
  *   effects:    none.
  */
 static int validate_export_directory(const uint8_t *buf, size_t len, const kira_pe_info_t *info) {
@@ -1161,6 +1164,16 @@ static int validate_export_directory(const uint8_t *buf, size_t len, const kira_
         if (!kira_pe_rva_to_offset(info, addr_ords_rva, &ords_off) ||
             !range_ok(len, ords_off, (size_t)ords_bytes)) {
             return KIRA_PE_ERR_OPT_HEADER;
+        }
+        uint32_t ord_check_count = num_names;
+        if (ord_check_count > 65536U) {
+            ord_check_count = 65536U;
+        }
+        for (uint32_t i = 0U; i < ord_check_count; i++) {
+            uint16_t ord = rd_u16_le(buf, ords_off + (size_t)i * 2U);
+            if ((uint32_t)ord >= num_funcs) {
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
         }
     }
 
@@ -5020,11 +5033,19 @@ static int kira_pe_stream_map_file(const char *path,
     }
 
     size_t arena_cap = (out_arena->mapped_len > 0U) ? out_arena->mapped_len : arena_req;
+    if (arena_cap < (size_t)out_info->size_of_image) {
+        (void)munmap(mapped, file_len);
+        kira_huge_free(out_arena);
+        memset(out_info, 0, sizeof(*out_info));
+        memset(out_plan, 0, sizeof(*out_plan));
+        return KIRA_PE_ERR_IO;
+    }
     const uint8_t *src = (const uint8_t *)mapped;
     uint8_t *dst = (uint8_t *)out_arena->ptr;
 
     if (out_info->size_of_headers > 0U) {
         if (!range_ok(file_len, 0U, (size_t)out_info->size_of_headers) ||
+            !range_ok((size_t)out_info->size_of_image, 0U, (size_t)out_info->size_of_headers) ||
             !range_ok(arena_cap, 0U, (size_t)out_info->size_of_headers)) {
             (void)munmap(mapped, file_len);
             kira_huge_free(out_arena);
@@ -5043,7 +5064,9 @@ static int kira_pe_stream_map_file(const char *path,
         size_t copy_len = (r->raw_size < r->virt_size)
                               ? (size_t)r->raw_size
                               : (size_t)r->virt_size;
-        if (!range_ok(file_len, (size_t)r->file_off, copy_len) ||
+        if ((size_t)r->rva_start < (size_t)out_info->size_of_headers ||
+            !range_ok(file_len, (size_t)r->file_off, copy_len) ||
+            !range_ok((size_t)out_info->size_of_image, (size_t)r->rva_start, copy_len) ||
             !range_ok(arena_cap, (size_t)r->rva_start, copy_len)) {
             (void)munmap(mapped, file_len);
             kira_huge_free(out_arena);
@@ -6996,6 +7019,62 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         }
 
         free(img);
+    }
+
+    /* Export ordinal bounds regression check: valid ordinal passes, >= num_funcs fails closed */
+    {
+        uint8_t *exp_pe = ctx->pe;
+        memset(exp_pe, 0, sizeof(ctx->pe));
+        wr_u16_le(exp_pe, 0x00U, KIRA_PE_DOS_MAGIC);
+        wr_u32_le(exp_pe, 0x3CU, 0x80U);
+        wr_u32_le(exp_pe, 0x80U, KIRA_PE_NT_SIGNATURE);
+        wr_u16_le(exp_pe, 0x84U, KIRA_PE_MACHINE_AMD64);
+        wr_u16_le(exp_pe, 0x86U, 1U);
+        wr_u16_le(exp_pe, 0x94U, 240U);
+        wr_u16_le(exp_pe, 0x96U, KIRA_PE_CHAR_EXECUTABLE_IMAGE | KIRA_PE_CHAR_DLL);
+        wr_u16_le(exp_pe, 0x98U + 0U, KIRA_PE_MAGIC_PE32_PLUS);
+        wr_u32_le(exp_pe, 0x98U + 16U, 0x1000U);
+        wr_u64_le(exp_pe, 0x98U + 24U, 0x140000000ULL);
+        wr_u32_le(exp_pe, 0x98U + 32U, 0x1000U);
+        wr_u32_le(exp_pe, 0x98U + 36U, 0x0200U);
+        wr_u32_le(exp_pe, 0x98U + 56U, 0x2000U);
+        wr_u32_le(exp_pe, 0x98U + 60U, 0x0400U);
+        wr_u16_le(exp_pe, 0x98U + 68U, KIRA_PE_SUBSYS_WINDOWS_GUI);
+        wr_u32_le(exp_pe, 0x98U + 108U, KIRA_PE_MAX_DATA_DIRS);
+        wr_u32_le(exp_pe, 0x108U + KIRA_PE_DIR_EXPORT * 8U + 0U, 0x1000U);
+        wr_u32_le(exp_pe, 0x108U + KIRA_PE_DIR_EXPORT * 8U + 4U, 0x0080U);
+
+        size_t es0 = 0x98U + 240U;
+        memcpy(exp_pe + es0, ".edata\0\0", 8U);
+        wr_u32_le(exp_pe, es0 + 8U, 0x0200U);
+        wr_u32_le(exp_pe, es0 + 12U, 0x1000U);
+        wr_u32_le(exp_pe, es0 + 16U, 0x0200U);
+        wr_u32_le(exp_pe, es0 + 20U, 0x0400U);
+        wr_u32_le(exp_pe, es0 + 36U, KIRA_PE_SCN_CNT_INIT_DATA | KIRA_PE_SCN_MEM_READ);
+
+        /* Export dir at file 0x400 (RVA 0x1000): 1 func, 1 name */
+        wr_u32_le(exp_pe, 0x400U + 12U, 0x1060U); /* module name RVA */
+        wr_u32_le(exp_pe, 0x400U + 16U, 1U);      /* ordinal base */
+        wr_u32_le(exp_pe, 0x400U + 20U, 1U);      /* num_funcs */
+        wr_u32_le(exp_pe, 0x400U + 24U, 1U);      /* num_names */
+        wr_u32_le(exp_pe, 0x400U + 28U, 0x1040U); /* EAT RVA */
+        wr_u32_le(exp_pe, 0x400U + 32U, 0x1048U); /* ENT RVA */
+        wr_u32_le(exp_pe, 0x400U + 36U, 0x1050U); /* EOT RVA */
+        wr_u32_le(exp_pe, 0x440U, 0x1000U);       /* EAT[0] */
+        wr_u32_le(exp_pe, 0x448U, 0x1068U);       /* ENT[0] */
+        wr_u16_le(exp_pe, 0x450U, 0U);            /* EOT[0] = 0 (valid) */
+        memcpy(exp_pe + 0x460U, "t.dll", 6U);
+        memcpy(exp_pe + 0x468U, "fn", 3U);
+
+        kira_pe_info_t exp_info;
+        if (kira_pe_parse(exp_pe, 0x600U, &exp_info) != KIRA_PE_OK) {
+            return -77;
+        }
+        /* Corrupt EOT[0] to 1 (>= num_funcs) -> must fail closed */
+        wr_u16_le(exp_pe, 0x450U, 1U);
+        if (kira_pe_parse(exp_pe, 0x600U, &exp_info) != KIRA_PE_ERR_OPT_HEADER) {
+            return -78;
+        }
     }
 
     return 0;

@@ -1354,6 +1354,46 @@ static void kira_vkpipe_arena_destroy(kira_vkpipe_slab_t **slab_head) {
 }
 
 /*
+ * Contract: kira_vkpipe_slab_list_healthy
+ *   requires:   head == NULL or points to a slab list allocated by
+ *               kira_vkpipe_arena_alloc_bytes.
+ *   ensures:    returns true iff the slab list is acyclic and every slab has
+ *               corrupt == 0, non-zero header-covering capacity, used and
+ *               live_bytes <= capacity, matching pool_tag, and a valid
+ *               kira_huge_truss_buf_valid backing arena.
+ *   terminates: always, in O(slab_count) steps via Floyd cycle detection.
+ *   effects:    none (pure).
+ */
+static bool kira_vkpipe_slab_list_healthy(const kira_vkpipe_slab_t *head) {
+    const size_t header_sz = kira_vkpipe_slab_header_sz();
+    if (header_sz == 0u) {
+        return false;
+    }
+    const kira_vkpipe_slab_t *slow = head;
+    const kira_vkpipe_slab_t *fast = head;
+    while (slow != NULL) {
+        if (slow->corrupt != 0u ||
+            slow->capacity < header_sz ||
+            slow->used > slow->capacity ||
+            slow->live_bytes > slow->capacity ||
+            slow->arena.ptr == NULL ||
+            !kira_huge_truss_buf_valid(&slow->arena, slow->capacity) ||
+            !kira_huge_truss_is_aligned(slow->arena.ptr, KIRA_VKPIPE_BLK_ALIGN) ||
+            slow->pool_tag != kira_vkpipe_make_pool_tag(slow)) {
+            return false;
+        }
+        if (fast != NULL && fast->next != NULL) {
+            fast = fast->next->next;
+            if (fast == slow->next && fast != NULL) {
+                return false;
+            }
+        }
+        slow = slow->next;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_vkpipe_slab_health_i8
  *   requires:   none.
  *   ensures:    returns deterministic 0-float INT8 health score in [0, 126]
@@ -2230,10 +2270,18 @@ static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
             kira_vkpipe_slab_destroy(&staging);
             return KIRA_VKPIPE_ERR_NO_MEM;
         }
+        if (!kira_vkpipe_range_valid(pos, KIRA_VKPIPE_V2_RECORD_HDR_SIZE, in_len)) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
         const uint8_t *key_sha256 = in_buf + pos + 0u;
         uint32_t stage_mask       = kira_vkpipe_read_le32(in_buf + pos + 32u);
         uint32_t blob_size        = kira_vkpipe_read_le32(in_buf + pos + 36u);
         pos += KIRA_VKPIPE_V2_RECORD_HDR_SIZE;
+        if (!kira_vkpipe_range_valid(pos, (size_t)blob_size, in_len)) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
 
         kira_vkpipe_status_t put_st = kira_vkpipe_slab_put(
             &staging, key_sha256, stage_mask, in_buf + pos, (size_t)blob_size);
@@ -2246,7 +2294,8 @@ static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
         pos += (size_t)blob_size;
     }
 
-    if (staging.buckets == NULL ||
+    if (pos != in_len ||
+        staging.buckets == NULL ||
         staging.bucket_count == 0u ||
         staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_slab_entry_t *)) {
         kira_vkpipe_slab_destroy(&staging);
@@ -2254,6 +2303,7 @@ static kira_vkpipe_status_t kira_vkpipe_slab_deserialize_impl(
     }
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -2625,10 +2675,23 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
     pos = records_offset;
     size_t loaded = 0u;
     for (uint32_t i = 0u; i < entry_count; ++i) {
+        if (!kira_vkpipe_range_valid(pos, KIRA_VKPIPE_V3_RECORD_HDR_SIZE, in_len)) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
         const uint8_t *key_sha256 = in_buf + pos + 0u;
         uint32_t stage_mask       = kira_vkpipe_read_le32(in_buf + pos + 32u);
-        size_t blob_size          = (size_t)kira_vkpipe_read_le64(in_buf + pos + 40u);
+        uint64_t blob_size64      = kira_vkpipe_read_le64(in_buf + pos + 40u);
         pos += KIRA_VKPIPE_V3_RECORD_HDR_SIZE;
+        if (blob_size64 == 0u || blob_size64 > (uint64_t)SIZE_MAX) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+        size_t blob_size = (size_t)blob_size64;
+        if (!kira_vkpipe_range_valid(pos, blob_size, in_len)) {
+            kira_vkpipe_slab_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
 
         kira_vkpipe_status_t put_st = kira_vkpipe_slab_put(
             &staging, key_sha256, stage_mask, in_buf + pos, blob_size);
@@ -2641,7 +2704,8 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
         pos += blob_size;
     }
 
-    if (staging.buckets == NULL ||
+    if (pos != in_len ||
+        staging.buckets == NULL ||
         staging.bucket_count == 0u ||
         staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_slab_entry_t *)) {
         kira_vkpipe_slab_destroy(&staging);
@@ -2649,6 +2713,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
     }
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_slab_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -3453,10 +3518,18 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     pos = records_offset;
     size_t loaded = 0u;
     for (uint32_t i = 0u; i < entry_count; ++i) {
+        if (!kira_vkpipe_range_valid(pos, KIRA_VKPIPE_RECORD_HDR_SIZE, in_len)) {
+            kira_vkpipe_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
         uint64_t key        = kira_vkpipe_read_le64(in_buf + pos + 0u);
         uint32_t stage_mask = kira_vkpipe_read_le32(in_buf + pos + 8u);
         uint32_t blob_size  = kira_vkpipe_read_le32(in_buf + pos + 12u);
         pos += KIRA_VKPIPE_RECORD_HDR_SIZE;
+        if (!kira_vkpipe_range_valid(pos, (size_t)blob_size, in_len)) {
+            kira_vkpipe_destroy(&staging);
+            return KIRA_VKPIPE_ERR_TRUNCATED;
+        }
 
         const uint8_t *blob_ptr = (blob_size > 0u) ? (in_buf + pos) : NULL;
         kira_vkpipe_status_t put_st = kira_vkpipe_put(
@@ -3470,7 +3543,8 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
         pos += (size_t)blob_size;
     }
 
-    if (staging.buckets == NULL ||
+    if (pos != in_len ||
+        staging.buckets == NULL ||
         staging.bucket_count == 0u ||
         staging.bucket_count > SIZE_MAX / sizeof(kira_vkpipe_entry_t *)) {
         kira_vkpipe_destroy(&staging);
@@ -3478,6 +3552,7 @@ kira_vkpipe_status_t kira_vkpipe_deserialize(
     }
     size_t staging_bbytes = staging.bucket_count * sizeof(kira_vkpipe_entry_t *);
     if (!kira_huge_truss_buf_valid(&staging.bucket_arena, staging_bbytes) ||
+        !kira_vkpipe_slab_list_healthy(staging.slab_head) ||
         staging.entry_count > staging.max_entries ||
         staging.entry_count > loaded ||
         staging.used_bytes > staging.max_bytes) {
@@ -5055,7 +5130,9 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         kira_huge_buf_t v2_buf = { 0 };
         if (v3_need == 0u || v2_need == 0u ||
             !kira_huge_alloc(buf_need, true, &v3_buf) ||
-            !kira_huge_alloc(v2_need, true, &v2_buf)) {
+            !kira_huge_truss_buf_valid(&v3_buf, buf_need) ||
+            !kira_huge_alloc(v2_need, true, &v2_buf) ||
+            !kira_huge_truss_buf_valid(&v2_buf, v2_need)) {
             kira_huge_free(&v3_buf);
             kira_huge_free(&v2_buf);
             kira_vkpipe_wipe(persist_key, sizeof(persist_key));
@@ -5068,7 +5145,15 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
         size_t v3_written = 0u;
         size_t v2_written = 0u;
         size_t v3_loaded = 0u;
-        bool v3_ok = true;
+        size_t dst_entries_before = dst.entry_count;
+        size_t dst_bytes_before = dst.used_bytes;
+        bool v3_ok = kira_vkpipe_slab_list_healthy(store.slab_head);
+        if (v3_ok && store.slab_head != NULL) {
+            uint32_t saved_corrupt = store.slab_head->corrupt;
+            store.slab_head->corrupt = 1u;
+            v3_ok = !kira_vkpipe_slab_list_healthy(store.slab_head);
+            store.slab_head->corrupt = saved_corrupt;
+        }
 
         /* Reject NULL/short key on serialize and deserialize (no ephemeral fallback). */
         v3_ok = v3_ok && (kira_vkpipe_slab_serialize_v3(&store, NULL, (uint8_t *)v3_buf.ptr, buf_need, &v3_written) == KIRA_VKPIPE_ERR_INVALID_ARG);
@@ -5091,9 +5176,12 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             /* V2 -> V3 downgrade rejection. */
             v3_ok = v3_ok && (kira_vkpipe_slab_serialize(&store, (uint8_t *)v2_buf.ptr, v2_need, &v2_written) == KIRA_VKPIPE_OK);
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx, (const uint8_t *)v2_buf.ptr, v2_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CORRUPT_DATA);
+            /* Verify failed V3/V2 attempts left dst unchanged before valid commit. */
+            v3_ok = v3_ok && (dst.entry_count == dst_entries_before) && (dst.used_bytes == dst_bytes_before);
             /* Valid round-trip commit. */
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_OK);
             v3_ok = v3_ok && (v3_loaded == store.entry_count);
+            v3_ok = v3_ok && kira_vkpipe_slab_list_healthy(dst.slab_head);
         }
 
         kira_huge_free(&v3_buf);

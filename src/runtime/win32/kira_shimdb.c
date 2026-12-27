@@ -1844,10 +1844,10 @@ static bool sdb_lsm_policy_gate_i8(size_t db_size, size_t off, size_t size,
  *   requires:   raw may be NULL (fail-closed); out_tag, out_payload_off,
  *               out_next_off may be NULL (fail-closed).
  *   ensures:    parses one SDB tag at raw[pos..limit-1] with subtraction-safe
- *               bounds checks; returns true iff tag type is known and
- *               pos < *out_payload_off <= *out_next_off <= limit, or false
- *               (fail-closed, outputs untouched) on NULL, truncation, unknown
- *               type nibble, or size/offset overflow.
+ *               and pointer-wrap-safe bounds checks; returns true iff tag type
+ *               is known and pos < *out_payload_off <= *out_next_off <= limit,
+ *               or false (fail-closed, outputs untouched) on NULL, wrapping
+ *               range, truncation, unknown type nibble, or size/offset overflow.
  *   terminates: O(1) unconditional.
  *   effects:    writes *out_tag, *out_payload_off, *out_next_off on true only.
  */
@@ -1855,6 +1855,7 @@ static bool sdb_next_tag(const uint8_t *raw, size_t pos, size_t limit,
                          uint16_t *out_tag, size_t *out_payload_off,
                          size_t *out_next_off) {
     if (!raw || !out_tag || !out_payload_off || !out_next_off ||
+        !kira_huge_truss_range_valid(raw, limit) ||
         !sdb_range_within(limit, pos, 2u)) {
         return false;
     }
@@ -1929,7 +1930,8 @@ static bool sdb_read_stringref(const uint8_t *raw, size_t strtab_off,
     if (out_buf && out_cap > 0u) {
         out_buf[0] = '\0';
     }
-    if (!raw || !out_buf || out_cap < 2u || strtab_off >= strtab_end) {
+    if (!raw || !out_buf || out_cap < 2u || strtab_off >= strtab_end ||
+        !kira_huge_truss_range_valid(raw, strtab_end)) {
         return false;
     }
     size_t strtab_len = strtab_end - strtab_off;
@@ -2027,23 +2029,25 @@ static uint32_t sdb_map_shim_name(const char *shim_name) {
 }
 
 /*
- * Contract: sdb_find_exe_index_bits
+ * Contract: sdb_find_exe_index_info
  *   requires:   raw != NULL, indexes_off < indexes_end, out_bits_off != NULL,
- *               out_bits_len != NULL.
+ *               out_bits_len != NULL; out_index_flags optional.
  *   ensures:    scans TAG_INDEXES for a TAG_INDEX targeting (TAG_EXE, TAG_NAME)
- *               and outputs its TAG_INDEX_BITS payload span; returns 1 iff
- *               found with non-empty 12-byte record alignment, 0 if absent, or
- *               -1 (fail-closed) on NULL/invalid range, malformed tags,
- *               duplicate index metadata tags, node-count overflow, or
+ *               and outputs its TAG_INDEX_BITS payload span (and optional
+ *               TAG_INDEX_FLAGS); returns 1 iff found with non-empty 12-byte
+ *               record alignment, 0 if absent, or -1 (fail-closed) on NULL,
+ *               wrapping/invalid range, malformed tags, duplicate or wrongly
+ *               sized index metadata tags, node-count overflow, or
  *               misaligned/empty TAG_INDEX_BITS for (TAG_EXE, TAG_NAME).
  *   terminates: bounded by min((indexes_end - indexes_off) / 2, KIRA_SDB_MAX_TAG_NODES) steps.
- *   effects:    mutates *out_bits_off and *out_bits_len on return 1 only.
+ *   effects:    mutates *out_bits_off, *out_bits_len (and optional *out_index_flags) on return 1 only; zeros *out_index_flags if non-NULL on entry.
  */
 static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
                                    size_t indexes_end, size_t *out_bits_off,
                                    size_t *out_bits_len,
                                    uint32_t *out_index_flags) {
-    if (!raw || !out_bits_off || !out_bits_len || indexes_off >= indexes_end) {
+    if (!raw || !out_bits_off || !out_bits_len || indexes_off >= indexes_end ||
+        !kira_huge_truss_range_valid(raw, indexes_end)) {
         return -1;
     }
     if (out_index_flags) {
@@ -2083,19 +2087,19 @@ static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
                     return -1;
                 }
                 if (ctag == KIRA_SDB_TAG_INDEX_TAG) {
-                    if (has_tag) {
+                    if (has_tag || (cnext - cpay) != 2u) {
                         return -1;
                     }
                     has_tag = true;
                     idx_tag = sdb_read_u16_le(raw + cpay);
                 } else if (ctag == KIRA_SDB_TAG_INDEX_KEY) {
-                    if (has_key) {
+                    if (has_key || (cnext - cpay) != 2u) {
                         return -1;
                     }
                     has_key = true;
                     idx_key = sdb_read_u16_le(raw + cpay);
                 } else if (ctag == KIRA_SDB_TAG_INDEX_FLAGS) {
-                    if (has_flags) {
+                    if (has_flags || (cnext - cpay) != 4u) {
                         return -1;
                     }
                     has_flags = true;
@@ -5412,6 +5416,59 @@ int kira_shimdb_selftest(void) {
         }
         if (kira_shimdb_resolve_match_set(dup_tid, 94u, "app.exe", NULL, &ms) == 0) {
             return -30;
+        }
+    }
+
+    /* Focused hardening checks: stringref bounds, INT8 LSM gate, 6 MiB HugePage SDB. */
+    {
+        char str_out[32];
+        /* Odd byte length (5) TAG_STRINGTABLE_ITEM must fail closed. */
+        uint8_t bad_str_odd[11];
+        memset(bad_str_odd, 0, sizeof(bad_str_odd));
+        bad_str_odd[0] = 0x01u; bad_str_odd[1] = 0x88u;
+        bad_str_odd[2] = 5u;
+        if (sdb_read_stringref(bad_str_odd, 0u, sizeof(bad_str_odd), 0u,
+                               str_out, sizeof(str_out)) ||
+            str_out[0] != '\0') {
+            return -31;
+        }
+        /* Overlong item_len (> KIRA_SDB_MAX_STRING_BYTES) and invalid range. */
+        uint8_t bad_str_len[6] = { 0x01u, 0x88u, 0x02u, 0x04u, 0x00u, 0x00u };
+        if (sdb_read_stringref(bad_str_len, 0u, sizeof(bad_str_len), 0u,
+                               str_out, sizeof(str_out)) ||
+            sdb_read_stringref(bad_str_len, sizeof(bad_str_len),
+                               sizeof(bad_str_len), 0u, str_out, sizeof(str_out))) {
+            return -32;
+        }
+
+        /* 0-float INT8 LSM gate: negative/saturating inputs fail closed; 6 MiB passes. */
+        uint32_t proof_mask = 0u;
+        if (sdb_lsm_policy_gate_i8((size_t)6u * 1024u * 1024u, 64u, 128u, 1ULL,
+                                   true, -1, 0, &proof_mask) ||
+            sdb_lsm_policy_gate_i8((size_t)6u * 1024u * 1024u, 64u, 128u, 1ULL,
+                                   true, 100, 100, &proof_mask) ||
+            !sdb_lsm_policy_gate_i8((size_t)6u * 1024u * 1024u, 64u, 128u, 1ULL,
+                                    true, 0, 16, &proof_mask) ||
+            proof_mask != SDB_PROOF_ALLOW_MASK) {
+            return -33;
+        }
+
+        /* 2 MiB HugePage-backed 6 MiB native SDB header check (no 4 MiB cap). */
+        const size_t huge_len = (size_t)6u * 1024u * 1024u;
+        kira_huge_buf_t huge_sdb;
+        if (!kira_huge_alloc_tier(huge_len, KIRA_HUGE_TIER_2M, true, &huge_sdb) ||
+            !kira_huge_truss_buf_valid(&huge_sdb, huge_len)) {
+            kira_huge_free(&huge_sdb);
+            return -34;
+        }
+        uint8_t *hb = (uint8_t *)huge_sdb.ptr;
+        hb[0] = 2u;
+        hb[8] = 's'; hb[9] = 'd'; hb[10] = 'b'; hb[11] = 'f';
+        int8_t huge_anom = sdb_native_anomaly_score_i8(huge_sdb.ptr, huge_len);
+        int8_t null_anom = sdb_native_anomaly_score_i8(NULL, huge_len);
+        kira_huge_free(&huge_sdb);
+        if (huge_anom != 0 || null_anom != 127) {
+            return -35;
         }
     }
 

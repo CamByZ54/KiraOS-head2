@@ -5446,6 +5446,7 @@ typedef struct {
 typedef struct {
     kira_vksync_wait_block_t  inline_blocks[KIRA_VKSYNC_DISP_INLINE_CAP];
     kira_vksync_wait_block_t *blocks;
+    kira_huge_buf_t           huge_buf;
     size_t                    count;
     bool                      using_heap;
 } kira_vksync_disp_wait_ctx_t;
@@ -5593,10 +5594,11 @@ static void vksync_disp_heapsort(kira_vksync_wait_block_t *arr, size_t n) {
 /*
  * Contract: vksync_disp_wait_ctx_prepare
  *   requires:   ctx != NULL.
- *   ensures:    uses inline[4] fast path for count <= 4, otherwise allocates
- *               unbounded heap slab for count > 4 (zero VLAs, overflow-checked).
- *   terminates: always.
- *   effects:    initializes *ctx and allocates heap memory iff count > 4.
+ *   ensures:    uses inline[4] fast path for count <= 4; otherwise allocates a
+ *               2 MiB MADV_HUGEPAGE-tier buffer (no 4 MiB cap, zero VLAs,
+ *               overflow-checked against SIZE_MAX and UINT32_MAX sentinel).
+ *   terminates: always (O(1) allocation).
+ *   effects:    initializes *ctx and allocates HugePage-tier memory iff count > 4.
  */
 static kira_vksync_status_t vksync_disp_wait_ctx_prepare(
     kira_vksync_disp_wait_ctx_t *ctx,
@@ -5605,6 +5607,9 @@ static kira_vksync_status_t vksync_disp_wait_ctx_prepare(
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
     memset(ctx, 0, sizeof(*ctx));
+    if (count >= (size_t)UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
     ctx->count = count;
     if (count <= KIRA_VKSYNC_DISP_INLINE_CAP) {
         ctx->blocks = ctx->inline_blocks;
@@ -5614,11 +5619,14 @@ static kira_vksync_status_t vksync_disp_wait_ctx_prepare(
     if (count > SIZE_MAX / sizeof(kira_vksync_wait_block_t)) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    ctx->blocks = (kira_vksync_wait_block_t *)calloc(
-        count, sizeof(kira_vksync_wait_block_t));
-    if (ctx->blocks == NULL) {
+    const size_t alloc_bytes = count * sizeof(kira_vksync_wait_block_t);
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &ctx->huge_buf) ||
+        !kira_huge_truss_buf_valid(&ctx->huge_buf, alloc_bytes)) {
+        kira_huge_free(&ctx->huge_buf);
+        ctx->count = 0u;
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
+    ctx->blocks = (kira_vksync_wait_block_t *)ctx->huge_buf.ptr;
     ctx->using_heap = true;
     return KIRA_VKSYNC_OK;
 }
@@ -5626,16 +5634,16 @@ static kira_vksync_status_t vksync_disp_wait_ctx_prepare(
 /*
  * Contract: vksync_disp_wait_ctx_release
  *   requires:   ctx != NULL.
- *   ensures:    frees heap slab if allocated and resets *ctx pointers.
- *   terminates: always.
- *   effects:    frees memory when using_heap is true.
+ *   ensures:    releases HugePage-tier wait-block buffer if allocated and resets *ctx.
+ *   terminates: always (O(1) free/munmap).
+ *   effects:    frees backing buffer when using_heap is true and zeroes metadata.
  */
 static void vksync_disp_wait_ctx_release(kira_vksync_disp_wait_ctx_t *ctx) {
     if (ctx == NULL) {
         return;
     }
-    if (ctx->using_heap && ctx->blocks != NULL) {
-        free(ctx->blocks);
+    if (ctx->using_heap && ctx->huge_buf.ptr != NULL) {
+        kira_huge_free(&ctx->huge_buf);
     }
     ctx->blocks = NULL;
     ctx->count = 0u;
@@ -5864,7 +5872,9 @@ static kira_vksync_status_t kira_vksync_disp_abandon(
     slot->poison_status = (int32_t)KIRA_VKSYNC_ERR_POISONED;
     slot->owner_tid = owner_tid;
     slot->recursion = 0u;
-    ledger->abandon_events++;
+    if (ledger->abandon_events < UINT64_MAX) {
+        ledger->abandon_events++;
+    }
     slot->abandon_seq = ledger->abandon_events;
     slot->guard_i8 = vksync_disp_compute_guard_i8(
         ledger->slot_count, ledger->slot_capacity, ledger->abandon_events);
@@ -5975,9 +5985,16 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
     if (wait_mode != KIRA_VKSYNC_WAIT_ALL && wait_mode != KIRA_VKSYNC_WAIT_ANY) {
         return KIRA_VKSYNC_ERR_INVALID_ARG;
     }
-    ledger->wait_calls++;
+    if (count >= (size_t)UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    if (ledger->wait_calls < UINT64_MAX) {
+        ledger->wait_calls++;
+    }
     if (count == 0u) {
-        ledger->proof_seq++;
+        if (ledger->proof_seq < UINT64_MAX) {
+            ledger->proof_seq++;
+        }
         if (out_proof != NULL) {
             kira_vksync_wait_block_t empty_wb;
             memset(&empty_wb, 0, sizeof(empty_wb));
@@ -6066,8 +6083,8 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
                 sat = (slot->signal_state != 0u);
                 break;
             case KIRA_VKSYNC_DISP_MUTANT:
-                sat = (slot->owner_tid == 0u ||
-                       (caller_tid != 0u && slot->owner_tid == caller_tid));
+                sat = (caller_tid != 0u &&
+                       (slot->owner_tid == 0u || slot->owner_tid == caller_tid));
                 break;
             default:
                 sat = false;
@@ -6100,7 +6117,9 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
                 if (slot == NULL) {
                     continue;
                 }
-                slot->wait_count++;
+                if (slot->wait_count < UINT64_MAX) {
+                    slot->wait_count++;
+                }
                 if (slot->kind == KIRA_VKSYNC_DISP_EVENT_SYNC) {
                     slot->signal_state = 0ULL;
                 } else if (slot->kind == KIRA_VKSYNC_DISP_MUTANT) {
@@ -6113,7 +6132,9 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
                     }
                 }
             }
-            ledger->satisfy_events++;
+            if (ledger->satisfy_events < UINT64_MAX) {
+                ledger->satisfy_events++;
+            }
             result = KIRA_VKSYNC_OK;
         }
     } else {
@@ -6121,7 +6142,9 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
             kira_vksync_disp_slot_t *slot =
                 vksync_disp_find_slot(ledger, wctx.blocks[winner_pos].obj_id);
             if (slot != NULL) {
-                slot->wait_count++;
+                if (slot->wait_count < UINT64_MAX) {
+                    slot->wait_count++;
+                }
                 if (slot->kind == KIRA_VKSYNC_DISP_EVENT_SYNC) {
                     slot->signal_state = 0ULL;
                 } else if (slot->kind == KIRA_VKSYNC_DISP_MUTANT) {
@@ -6134,12 +6157,16 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
                     }
                 }
             }
-            ledger->satisfy_events++;
+            if (ledger->satisfy_events < UINT64_MAX) {
+                ledger->satisfy_events++;
+            }
             result = KIRA_VKSYNC_OK;
         }
     }
 
-    ledger->proof_seq++;
+    if (ledger->proof_seq < UINT64_MAX) {
+        ledger->proof_seq++;
+    }
     if (out_satisfied != NULL) {
         *out_satisfied = satisfied_count;
     }
@@ -7220,6 +7247,53 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
             kira_vksync_disp_ledger_destroy(&dledger);
             ret = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto out;
+        }
+
+        /* Hardening assertions: caller_tid==0 cannot acquire mutant, count>=UINT32_MAX
+         * fails closed, HugePage-tier wait_ctx releases cleanly, and UINT64_MAX counters
+         * saturate without wraparound. */
+        {
+            const uint32_t ids_mu[1] = { d_mu };
+            const uint64_t vals_mu[1] = { 0ULL };
+            if (kira_vksync_disp_wait_eval(&dledger, pool, ids_mu, vals_mu, 1u,
+                                           0ULL, KIRA_VKSYNC_WAIT_ALL,
+                                           &sat, &winner, NULL) != KIRA_VKSYNC_ERR_UNSATISFIED_WAIT ||
+                vksync_disp_find_slot(&dledger, d_mu)->owner_tid != 0ULL) {
+                kira_vksync_disp_ledger_destroy(&dledger);
+                ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+                goto out;
+            }
+            kira_vksync_disp_wait_ctx_t test_wctx;
+            if (vksync_disp_wait_ctx_prepare(&test_wctx, (size_t)UINT32_MAX) != KIRA_VKSYNC_ERR_CAPACITY ||
+                vksync_disp_wait_ctx_prepare(&test_wctx, 6u) != KIRA_VKSYNC_OK ||
+                !test_wctx.using_heap || test_wctx.huge_buf.ptr == NULL) {
+                vksync_disp_wait_ctx_release(&test_wctx);
+                kira_vksync_disp_ledger_destroy(&dledger);
+                ret = KIRA_VKSYNC_ERR_CAPACITY;
+                goto out;
+            }
+            vksync_disp_wait_ctx_release(&test_wctx);
+            if (test_wctx.huge_buf.ptr != NULL || test_wctx.blocks != NULL) {
+                kira_vksync_disp_ledger_destroy(&dledger);
+                ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+                goto out;
+            }
+            uint32_t max_sem = KIRA_VKSYNC_INVALID_ID;
+            if (kira_vksync_sem_create(pool, UINT64_MAX, "max_wrap", &max_sem) != KIRA_VKSYNC_OK ||
+                kira_vksync_sem_signal(pool, max_sem, UINT64_MAX) != KIRA_VKSYNC_ERR_NON_MONOTONIC ||
+                kira_vksync_sem_signal(pool, max_sem, 0ULL) != KIRA_VKSYNC_ERR_NON_MONOTONIC ||
+                kira_vksync_sem_destroy(pool, max_sem) != KIRA_VKSYNC_OK) {
+                kira_vksync_disp_ledger_destroy(&dledger);
+                ret = KIRA_VKSYNC_ERR_NON_MONOTONIC;
+                goto out;
+            }
+            dledger.abandon_events = UINT64_MAX;
+            (void)kira_vksync_disp_abandon(&dledger, d_extra, 42ULL);
+            if (dledger.abandon_events != UINT64_MAX) {
+                kira_vksync_disp_ledger_destroy(&dledger);
+                ret = KIRA_VKSYNC_ERR_CAPACITY;
+                goto out;
+            }
         }
 
         kira_vksync_disp_ledger_destroy(&dledger);

@@ -1950,13 +1950,17 @@ int kira_gm_apply_plan_target(pid_t pid,
 
 /*
  * Contract: kira_gamemode_apply_thermal_guard
- *   requires:   ctx != NULL and temp_mc in [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC].
- *   ensures:    trips thermal guard and restores idle plan when temp_mc >= cutoff; clears below cutoff.
+ *   requires:   ctx != NULL, ctx->active_count <= KIRA_GM_MAX_CLIENTS,
+ *               and temp_mc in [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC].
+ *   ensures:    fails closed with KIRA_GM_ERR_INVALID on corrupted active_count or
+ *               out-of-range temperature; trips thermal guard and restores idle plan
+ *               when temp_mc >= cutoff; clears below cutoff.
  *   terminates: constant time.
  *   effects:    mutates *ctx; resets process timer slack when tripping active session.
  */
 int kira_gamemode_apply_thermal_guard(kira_gamemode_t *ctx, int32_t temp_mc) {
-    if (ctx == NULL || temp_mc < KIRA_GM_TEMP_MIN_MC || temp_mc > KIRA_GM_TEMP_MAX_MC) {
+    if (ctx == NULL || ctx->active_count > KIRA_GM_MAX_CLIENTS ||
+        temp_mc < KIRA_GM_TEMP_MIN_MC || temp_mc > KIRA_GM_TEMP_MAX_MC) {
         return KIRA_GM_ERR_INVALID;
     }
 
@@ -2556,11 +2560,10 @@ int kira_gm_qos_step_l3(kira_gm_qos_state_t *st,
         st->cool_since_ms = 0ULL;
     } else if (st->thermal_latched != 0u) {
         if (temp_mc <= KIRA_GM_THERMAL_CLEAR_MC) {
-            if (st->cool_pending == 0u) {
+            if (st->cool_pending == 0u || now_ms < st->cool_since_ms) {
                 st->cool_pending = 1u;
                 st->cool_since_ms = now_ms;
-            } else if (now_ms >= st->cool_since_ms &&
-                       (now_ms - st->cool_since_ms) >= KIRA_GM_THERMAL_DWELL_MS) {
+            } else if ((now_ms - st->cool_since_ms) >= KIRA_GM_THERMAL_DWELL_MS) {
                 st->thermal_latched = 0u;
                 st->cool_pending = 0u;
                 st->cool_since_ms = 0ULL;
@@ -3102,6 +3105,12 @@ static const uint32_t k_kira_gm_eevdf_slice_ms[KIRA_GM_SCHED_CLASS_MAX + 1u] = {
     1u, 2u, 3u, 4u, 6u, 8u, 10u, 12u, 14u, 16u
 };
 
+_Static_assert(KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 >= 0 &&
+               KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 <= INT8_MAX,
+               "KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 must fit in [0, 127]");
+_Static_assert(16u <= (UINT32_MAX / 1000000u),
+               "max EEVDF slice ms-to-ns scaling must not overflow uint32_t");
+
 typedef struct kira_gm_quantum_slot {
     uint64_t seq;
     uint64_t replay_digest;
@@ -3240,6 +3249,10 @@ typedef struct kira_gm_wait_boost_state {
 
 _Static_assert(sizeof(kira_gm_wait_boost_state_t) <= 64u,
                "kira_gm_wait_boost_state_t must fit in a single 64-byte cache line");
+_Static_assert(KIRA_GM_WB_BOOST_CAP <= KIRA_GM_BOOST_CEIL,
+               "KIRA_GM_WB_BOOST_CAP must not exceed KIRA_GM_BOOST_CEIL");
+_Static_assert((int64_t)INT8_MAX + (int64_t)KIRA_GM_WB_BOOST_CAP * 2 + (int64_t)UINT8_MAX <= INT32_MAX,
+               "wait boost guard_i32 intermediate sum must not overflow int32_t");
 
 /*
  * Contract: kira_gm_wait_boost_step_l3
@@ -3707,6 +3720,11 @@ int main(void) {
 
     GM_ST_ASSERT(kira_gamemode_apply_thermal_guard(&mgr, KIRA_GAMEMODE_THERMAL_CUTOFF_MC) == KIRA_GM_OK);
     GM_ST_ASSERT(!kira_gamemode_should_yield_ai_gpu(&mgr));
+    {
+        kira_gm_manager_t bad_tg = mgr;
+        bad_tg.active_count = KIRA_GM_MAX_CLIENTS + 1u;
+        GM_ST_ASSERT(kira_gamemode_apply_thermal_guard(&bad_tg, 50000) == KIRA_GM_ERR_INVALID);
+    }
     GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/kira/shaders", 8u) == KIRA_GM_OK);
     GM_ST_ASSERT(kira_gamemode_validate_shader_cache("/var/cache/../etc", 8u) == KIRA_GM_ERR_INVALID);
 
@@ -3785,9 +3803,11 @@ int main(void) {
     GM_ST_ASSERT(qs.thermal_latched == 1u);
     GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 6000ULL, 0u, 10u, false) == KIRA_GM_OK);
     GM_ST_ASSERT(qs.thermal_latched == 1u && qs.cool_pending == 1u);
-    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 7999ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 5000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(qs.thermal_latched == 1u && qs.cool_since_ms == 5000ULL);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 6999ULL, 0u, 10u, false) == KIRA_GM_OK);
     GM_ST_ASSERT(qs.thermal_latched == 1u);
-    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 8000ULL, 0u, 10u, false) == KIRA_GM_OK);
+    GM_ST_ASSERT(kira_gm_qos_step_l3(&qs, KIRA_GM_QOS_GAME_REALTIME, 87000, 7000ULL, 0u, 10u, false) == KIRA_GM_OK);
     GM_ST_ASSERT(qs.thermal_latched == 0u && qs.dyn_boost == 10u);
 
     /* Deterministic proof_digest replay */
@@ -3965,6 +3985,15 @@ int main(void) {
         GM_ST_ASSERT(kira_gm_quantum_step_l3(NULL, 40, true) == KIRA_GM_ERR_INVALID);
         s.scheduling_class = 10u;
         GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_ERR_INVALID && s.seq == 0ULL);
+        s = base;
+        s.role = 99u;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_ERR_INVALID && s.seq == 0ULL);
+        s = base;
+        s.uclamp_min = 1025u;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_ERR_INVALID && s.seq == 0ULL);
+        s = base;
+        s.seq = UINT64_MAX;
+        GM_ST_ASSERT(kira_gm_quantum_step_l3(&s, 40, true) == KIRA_GM_ERR_INVALID && s.seq == UINT64_MAX);
 
         /* Unthrottled FG quantum hold */
         s = base;
