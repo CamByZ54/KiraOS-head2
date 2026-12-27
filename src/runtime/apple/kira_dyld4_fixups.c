@@ -5145,6 +5145,244 @@ static int kira_dyld4_replay_multiseg_digest(
     return KIRA_DYLD4_OK;
 }
 
+#define KIRA_DYLD4_HARDENED_FNV_OFFSET 0xCBF29CE484222325ULL
+#define KIRA_DYLD4_HARDENED_FLAG_BIND  0x01U
+#define KIRA_DYLD4_HARDENED_FLAG_AUTH  0x02U
+#define KIRA_DYLD4_HARDENED_FLAG_WRITE 0x04U
+#define KIRA_DYLD4_HARDENED_FLAG_EXEC  0x08U
+
+typedef struct kira_dyld4_hardened_entry {
+    uint64_t slot_offset;
+    uint64_t raw_ptr;
+    uint64_t target_or_ord;
+    uint32_t ordinal;
+    uint16_t ptr_format;
+    uint8_t  flags;
+    uint8_t  pac_key;
+} kira_dyld4_hardened_entry_t;
+
+typedef struct kira_dyld4_hardened_stage {
+    kira_huge_buf_t arena;
+    size_t          entry_cap;
+    size_t          entry_count;
+    uint32_t        max_hops;
+    uint64_t        digest;
+} kira_dyld4_hardened_stage_t;
+
+/*
+ * Contract: kira_dyld4_hardened_wx_auth_check
+ *   requires:   none
+ *   ensures:    returns KIRA_DYLD4_OK iff fmt is a supported chained pointer format,
+ *               segment permissions satisfy strict W^X (never writable && executable),
+ *               and authenticated-pointer requirements hold for executable/auth slots.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int kira_dyld4_hardened_wx_auth_check(bool seg_writable,
+                                             bool seg_executable,
+                                             bool is_auth_slot,
+                                             bool require_auth_on_exec,
+                                             uint16_t fmt,
+                                             uint8_t pac_key,
+                                             uint8_t allowed_keys_mask) {
+    if (!kira_dyld4_is_valid_ptr_format(fmt)) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    if (seg_writable && seg_executable) {
+        return KIRA_DYLD4_ERR_POLICY;
+    }
+    if (seg_executable && require_auth_on_exec && !is_auth_slot) {
+        return KIRA_DYLD4_ERR_PAC_DIVERSITY;
+    }
+    if (is_auth_slot) {
+        uint8_t key_bit;
+        if (pac_key > 3U) {
+            return KIRA_DYLD4_ERR_FORMAT;
+        }
+        key_bit = (uint8_t)(1U << pac_key);
+        if ((allowed_keys_mask & key_bit) == 0U) {
+            return KIRA_DYLD4_ERR_PAC_DIVERSITY;
+        }
+    }
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_hardened_stage_init
+ *   requires:   stage != NULL, min_entries > 0.
+ *   ensures:    on KIRA_DYLD4_OK, stage->arena is a zeroed 2 MiB-aligned MADV_HUGEPAGE
+ *               staging buffer allocated via kira_huge_alloc_tier with no 4 MiB cap,
+ *               and stage->entry_cap >= min_entries.
+ *   terminates: O(1)
+ *   effects:    allocates memory/mmap into stage->arena and initializes *stage.
+ */
+static int kira_dyld4_hardened_stage_init(kira_dyld4_hardened_stage_t *stage,
+                                          size_t min_entries,
+                                          uint32_t max_hops) {
+    size_t req_bytes;
+    size_t alloc_bytes;
+
+    if (stage == NULL || min_entries == 0U) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    memset(stage, 0, sizeof(*stage));
+
+    if (min_entries > SIZE_MAX / sizeof(kira_dyld4_hardened_entry_t)) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+    req_bytes = min_entries * sizeof(kira_dyld4_hardened_entry_t);
+    alloc_bytes = kira_huge_align_up(req_bytes, KIRA_HUGEPAGE_SIZE);
+    if (alloc_bytes == 0U) {
+        return KIRA_DYLD4_ERR_OVERFLOW;
+    }
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &stage->arena) ||
+        !kira_huge_truss_buf_valid(&stage->arena, alloc_bytes)) {
+        kira_huge_free(&stage->arena);
+        return KIRA_DYLD4_ERR_NOMEM;
+    }
+
+    stage->entry_cap   = stage->arena.mapped_len > 0U
+                             ? (stage->arena.mapped_len / sizeof(kira_dyld4_hardened_entry_t))
+                             : (alloc_bytes / sizeof(kira_dyld4_hardened_entry_t));
+    stage->entry_count = 0U;
+    stage->max_hops    = (max_hops == 0U || max_hops > KIRA_DYLD4_MAX_CHAIN_STEPS)
+                             ? KIRA_DYLD4_MAX_CHAIN_STEPS
+                             : max_hops;
+    stage->digest      = KIRA_DYLD4_HARDENED_FNV_OFFSET;
+    return KIRA_DYLD4_OK;
+}
+
+/*
+ * Contract: kira_dyld4_hardened_stage_free
+ *   requires:   none (NULL-safe).
+ *   ensures:    releases stage->arena via kira_huge_free and zeroes *stage.
+ *   terminates: O(1)
+ *   effects:    unmaps or frees stage->arena and zeroes *stage.
+ */
+static void kira_dyld4_hardened_stage_free(kira_dyld4_hardened_stage_t *stage) {
+    if (stage == NULL) {
+        return;
+    }
+    kira_huge_free(&stage->arena);
+    memset(stage, 0, sizeof(*stage));
+}
+
+/*
+ * Contract: kira_dyld4_hardened_stage_audit_chain
+ *   requires:   stage != NULL, stage->arena.ptr != NULL, region != NULL,
+ *               region[0..region_size) is readable.
+ *   ensures:    validates chain stride alignment, pointer format, bounds,
+ *               cycle/max-hop termination, and W^X/auth-pointer integrity for every
+ *               node from start_offset; records validated nodes into stage->arena
+ *               and updates stage->digest deterministically.
+ *   terminates: bounded by stage->max_hops and remaining stage->entry_cap.
+ *   effects:    appends entries to stage->arena and updates stage->entry_count/digest;
+ *               writes *out_hops when non-NULL.
+ */
+static int kira_dyld4_hardened_stage_audit_chain(kira_dyld4_hardened_stage_t *stage,
+                                                 const uint8_t *region,
+                                                 size_t region_size,
+                                                 size_t start_offset,
+                                                 kira_dyld4_ptr_format_t fmt,
+                                                 uint32_t max_imports,
+                                                 bool seg_writable,
+                                                 bool seg_executable,
+                                                 bool require_auth_on_exec,
+                                                 uint8_t allowed_keys_mask,
+                                                 uint32_t *out_hops) {
+    size_t cur = start_offset;
+    uint32_t hops = 0U;
+    size_t stride;
+    kira_dyld4_hardened_entry_t *entries;
+
+    if (out_hops != NULL) {
+        *out_hops = 0U;
+    }
+    if (stage == NULL || stage->arena.ptr == NULL || region == NULL) {
+        return KIRA_DYLD4_ERR_ARG;
+    }
+    if (!kira_dyld4_is_valid_ptr_format((uint16_t)fmt)) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+    if (seg_writable && seg_executable) {
+        return KIRA_DYLD4_ERR_POLICY;
+    }
+    if (start_offset > region_size || (region_size - start_offset) < 8U) {
+        return KIRA_DYLD4_ERR_BOUNDS;
+    }
+
+    stride = (fmt == KIRA_DYLD4_PTR_64 || fmt == KIRA_DYLD4_PTR_64_OFFSET) ? 4U : 8U;
+    if ((start_offset % stride) != 0U) {
+        return KIRA_DYLD4_ERR_FORMAT;
+    }
+
+    entries = (kira_dyld4_hardened_entry_t *)stage->arena.ptr;
+    while (hops < stage->max_hops) {
+        kira_dyld4_decoded_ptr_t dec;
+        uint64_t raw;
+        int rc;
+        uint8_t flags = 0U;
+        kira_dyld4_hardened_entry_t ent;
+
+        if (stage->entry_count >= stage->entry_cap) {
+            return KIRA_DYLD4_ERR_OVERFLOW;
+        }
+        raw = kira_dyld4_read_u64_le(region + cur);
+        rc = kira_dyld4_decode_ptr64(raw, fmt, cur, region_size, max_imports, &dec);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+        rc = kira_dyld4_hardened_wx_auth_check(seg_writable, seg_executable,
+                                               dec.is_auth, require_auth_on_exec,
+                                               (uint16_t)fmt, dec.key,
+                                               allowed_keys_mask);
+        if (rc != KIRA_DYLD4_OK) {
+            return rc;
+        }
+
+        if (dec.is_bind) {
+            flags |= KIRA_DYLD4_HARDENED_FLAG_BIND;
+        }
+        if (dec.is_auth) {
+            flags |= KIRA_DYLD4_HARDENED_FLAG_AUTH;
+        }
+        if (seg_writable) {
+            flags |= KIRA_DYLD4_HARDENED_FLAG_WRITE;
+        }
+        if (seg_executable) {
+            flags |= KIRA_DYLD4_HARDENED_FLAG_EXEC;
+        }
+
+        ent.slot_offset   = (uint64_t)cur;
+        ent.raw_ptr       = raw;
+        ent.target_or_ord = dec.is_bind ? (uint64_t)dec.ordinal : dec.target;
+        ent.ordinal       = dec.is_bind ? dec.ordinal : 0U;
+        ent.ptr_format    = (uint16_t)fmt;
+        ent.flags         = flags;
+        ent.pac_key       = dec.is_auth ? dec.key : 0U;
+
+        entries[stage->entry_count++] = ent;
+        stage->digest = kira_dyld4_proof_fnv1a(stage->digest, ent.slot_offset);
+        stage->digest = kira_dyld4_proof_fnv1a(stage->digest, ent.raw_ptr);
+        stage->digest = kira_dyld4_proof_fnv1a(stage->digest, (uint64_t)ent.flags);
+        hops++;
+
+        if (!dec.has_next) {
+            if (out_hops != NULL) {
+                *out_hops = hops;
+            }
+            return KIRA_DYLD4_OK;
+        }
+        if (dec.next_offset <= cur || (dec.next_offset % stride) != 0U) {
+            return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+        }
+        cur = dec.next_offset;
+    }
+
+    return KIRA_DYLD4_ERR_CHAIN_CYCLE;
+}
+
 /*
  * Contract: kira_dyld4_layer3_selftest
  *   requires:   none
@@ -6070,6 +6308,81 @@ int kira_dyld4_layer3_selftest(void) {
                     KIRA_HUGEPAGE_SIZE, &dig_bad) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
                 return -977;
             }
+        }
+    }
+
+    /* 10. Hardened 2 MiB+ staging arena (no 4 MiB cap), strict W^X/auth-pointer
+     *     integrity check, stride alignment, and max-hop chain audit. */
+    {
+        kira_dyld4_hardened_stage_t hstage;
+        uint8_t region[64];
+        uint32_t hops = 0U;
+        size_t six_mib_entries = ((size_t)6U * 1024U * 1024U) / sizeof(kira_dyld4_hardened_entry_t);
+
+        /* W^X violation and auth-pointer policy checks */
+        if (kira_dyld4_hardened_wx_auth_check(true, true, true, true,
+                                              (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                              0U, 0x0FU) != KIRA_DYLD4_ERR_POLICY ||
+            kira_dyld4_hardened_wx_auth_check(false, true, false, true,
+                                              (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                              0U, 0x0FU) != KIRA_DYLD4_ERR_PAC_DIVERSITY ||
+            kira_dyld4_hardened_wx_auth_check(false, true, true, true,
+                                              (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                              2U, 0x03U) != KIRA_DYLD4_ERR_PAC_DIVERSITY ||
+            kira_dyld4_hardened_wx_auth_check(false, true, true, true,
+                                              0xFFFFU, 0U, 0x0FU) != KIRA_DYLD4_ERR_FORMAT ||
+            kira_dyld4_hardened_wx_auth_check(false, true, true, true,
+                                              (uint16_t)KIRA_DYLD4_PTR_ARM64E_USERLAND24,
+                                              1U, 0x0FU) != KIRA_DYLD4_OK) {
+            return -978;
+        }
+
+        /* 6 MiB 2 MiB-aligned staging arena (proves zero 4 MiB cap) */
+        if (kira_dyld4_hardened_stage_init(&hstage, six_mib_entries, 4U) != KIRA_DYLD4_OK ||
+            hstage.entry_cap < six_mib_entries ||
+            kira_dyld4_validate_rebase_arena_2m(&hstage.arena,
+                                                (size_t)6U * 1024U * 1024U) != KIRA_DYLD4_OK) {
+            kira_dyld4_hardened_stage_free(&hstage);
+            return -979;
+        }
+
+        /* Build 2-node ARM64E_USERLAND24 auth chain: +0 (auth rebase next=1*8B) -> +8 (auth bind ord=0) */
+        memset(region, 0, sizeof(region));
+        kira_dyld4_write_u64_le(region + 0U,
+            (1ULL << 63) | (1ULL << 51) | (1ULL << 48) | (0x0001ULL << 32) | 0x2000ULL);
+        kira_dyld4_write_u64_le(region + 8U,
+            (1ULL << 63) | (1ULL << 62) | (1ULL << 48) | (0x0002ULL << 32) | 0ULL);
+
+        /* Misaligned start_offset for 8-byte stride format must fail closed */
+        if (kira_dyld4_hardened_stage_audit_chain(&hstage, region, sizeof(region), 4U,
+                                                  KIRA_DYLD4_PTR_ARM64E_USERLAND24, 1U,
+                                                  false, true, true, 0x0FU, &hops) != KIRA_DYLD4_ERR_FORMAT) {
+            kira_dyld4_hardened_stage_free(&hstage);
+            return -980;
+        }
+
+        /* Valid 2-node auth chain succeeds and updates digest */
+        if (kira_dyld4_hardened_stage_audit_chain(&hstage, region, sizeof(region), 0U,
+                                                  KIRA_DYLD4_PTR_ARM64E_USERLAND24, 1U,
+                                                  false, true, true, 0x0FU, &hops) != KIRA_DYLD4_OK ||
+            hops != 2U || hstage.entry_count != 2U ||
+            hstage.digest == KIRA_DYLD4_HARDENED_FNV_OFFSET) {
+            kira_dyld4_hardened_stage_free(&hstage);
+            return -981;
+        }
+
+        /* Max-hop limit exceeded (max_hops=1 on 2-node chain) must fail with ERR_CHAIN_CYCLE */
+        hstage.max_hops = 1U;
+        if (kira_dyld4_hardened_stage_audit_chain(&hstage, region, sizeof(region), 0U,
+                                                  KIRA_DYLD4_PTR_ARM64E_USERLAND24, 1U,
+                                                  false, true, true, 0x0FU, &hops) != KIRA_DYLD4_ERR_CHAIN_CYCLE) {
+            kira_dyld4_hardened_stage_free(&hstage);
+            return -982;
+        }
+
+        kira_dyld4_hardened_stage_free(&hstage);
+        if (hstage.arena.ptr != NULL) {
+            return -983;
         }
     }
 

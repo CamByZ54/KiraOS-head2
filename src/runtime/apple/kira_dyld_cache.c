@@ -2691,6 +2691,231 @@ static int kira_dyld_selftest_overlap_and_dir(void) {
 }
 
 /*
+ * requires:   buf != NULL, out_hdr != NULL, (expected_uuid == NULL || points to 16 readable bytes).
+ * ensures:    validates cache magic/arch, overflow-safe mapping and image table bounds,
+ *             and non-overlap against buf len. When expected_uuid != NULL, requires
+ *             hdr.has_uuid and performs a full 16-byte constant-time-style equality check
+ *             (no early exit on mismatch). On error, *out_hdr is zeroed.
+ * terminates: O(1).
+ * effects:    writes *out_hdr.
+ */
+static int kira_dyld_verify_cache_identity_and_bounds(const uint8_t *buf,
+                                                      size_t len,
+                                                      const uint8_t *expected_uuid,
+                                                      kira_dyld_header_t *out_hdr) {
+    if (!buf || !out_hdr) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    int rc = parse_header_fields(buf, len, out_hdr);
+    if (rc != KIRA_DYLD_OK) {
+        return rc;
+    }
+    if (out_hdr->arch == KIRA_DYLD_ARCH_UNKNOWN) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+        return KIRA_DYLD_ERR_MAGIC;
+    }
+
+    uint64_t map_bytes = 0u;
+    if (mul_overflow_u64((uint64_t)out_hdr->mapping_count,
+                         (uint64_t)DYLD_MAPPING_ENTRY_SIZE,
+                         &map_bytes) ||
+        !range_within_u64((uint64_t)out_hdr->mapping_offset, map_bytes, (uint64_t)len)) {
+        memset(out_hdr, 0, sizeof(*out_hdr));
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+
+    if (out_hdr->images_count > 0u) {
+        uint64_t img_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)out_hdr->images_count,
+                             (uint64_t)DYLD_IMAGE_ENTRY_SIZE,
+                             &img_bytes) ||
+            !range_within_u64((uint64_t)out_hdr->images_offset, img_bytes, (uint64_t)len) ||
+            ranges_overlap_u64((uint64_t)out_hdr->mapping_offset, map_bytes,
+                               (uint64_t)out_hdr->images_offset, img_bytes)) {
+            memset(out_hdr, 0, sizeof(*out_hdr));
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+    }
+
+    if (expected_uuid != NULL) {
+        if (!out_hdr->has_uuid) {
+            memset(out_hdr, 0, sizeof(*out_hdr));
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        uint8_t diff = 0u;
+        for (size_t i = 0u; i < KIRA_DYLD_UUID_LEN; i++) {
+            diff |= (uint8_t)(out_hdr->uuid[i] ^ expected_uuid[i]);
+        }
+        if (diff != 0u) {
+            memset(out_hdr, 0, sizeof(*out_hdr));
+            return KIRA_DYLD_ERR_MAGIC;
+        }
+    }
+
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   buf != NULL, smap != NULL, out_info != NULL, out_stage != NULL.
+ * ensures:    validates smap slide-info header/sub-table bounds via kira_dyld_parse_slide_info,
+ *             verifies overflow-safe page-count coverage against smap->size (when > 0),
+ *             allocates a 2 MiB MADV_HUGEPAGE staging buffer via kira_huge_alloc_tier
+ *             with zero 4 MiB cap (at least KIRA_HUGEPAGE_SIZE bytes), copies the verified
+ *             slide-info payload into out_stage->ptr, and validates buffer postconditions.
+ *             On error, *out_info is zeroed and *out_stage is freed/zeroed.
+ * terminates: O(smap->slide_info_size).
+ * effects:    writes *out_info and allocates *out_stage (caller frees via kira_huge_free).
+ */
+static int kira_dyld_stage_slide_info_hugepage(const uint8_t *buf,
+                                               size_t len,
+                                               const kira_dyld_slide_mapping_t *smap,
+                                               kira_dyld_slide_info_t *out_info,
+                                               kira_huge_buf_t *out_stage) {
+    if (!buf || !smap || !out_info || !out_stage) {
+        return KIRA_DYLD_ERR_ARG;
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    out_stage->ptr = NULL;
+    out_stage->mapped_len = 0u;
+    out_stage->hugepage_hint = false;
+
+    if (smap->slide_info_size == 0u ||
+        smap->slide_info_size > (uint64_t)SIZE_MAX ||
+        smap->slide_info_off < KIRA_DYLD_MIN_HEADER_SIZE ||
+        !range_within_u64(smap->slide_info_off, smap->slide_info_size, (uint64_t)len)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+
+    kira_dyld_slide_info_t info;
+    int rc = kira_dyld_parse_slide_info(buf, len, smap, &info);
+    if (rc != KIRA_DYLD_OK) {
+        return rc;
+    }
+
+    /* Validate page-bounds coverage against the target mapping's size when present. */
+    if (!is_valid_page_size(info.page_size)) {
+        return KIRA_DYLD_ERR_BOUNDS;
+    }
+    if (smap->size > 0u) {
+        uint64_t covered_bytes = 0u;
+        if (mul_overflow_u64((uint64_t)info.page_starts_count,
+                             (uint64_t)info.page_size,
+                             &covered_bytes)) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+        if (covered_bytes > smap->size) {
+            return KIRA_DYLD_ERR_BOUNDS;
+        }
+    }
+
+    size_t payload_bytes = (size_t)smap->slide_info_size;
+    size_t stage_bytes = (payload_bytes < KIRA_HUGEPAGE_SIZE)
+                             ? KIRA_HUGEPAGE_SIZE
+                             : payload_bytes;
+
+    if (!kira_huge_alloc_tier(stage_bytes, KIRA_HUGE_TIER_2M, true, out_stage) ||
+        !kira_huge_truss_buf_valid(out_stage, stage_bytes)) {
+        kira_huge_free(out_stage);
+        return KIRA_DYLD_ERR_LIMIT;
+    }
+
+    memcpy(out_stage->ptr, buf + (size_t)smap->slide_info_off, payload_bytes);
+    *out_info = info;
+    return KIRA_DYLD_OK;
+}
+
+/*
+ * requires:   none.
+ * ensures:    verifies kira_dyld_verify_cache_identity_and_bounds (magic, UUID match/mismatch,
+ *             missing UUID) and kira_dyld_stage_slide_info_hugepage (valid v3 staging into
+ *             a 2 MiB MADV_HUGEPAGE arena, page-bounds overflow rejection, out-of-bounds
+ *             slide_info rejection); returns 0 on pass.
+ * terminates: bounded.
+ * effects:    allocates and frees temporary 2 MiB tier staging arena; stack usage < 1 KiB.
+ */
+static int kira_dyld_selftest_slide_staging(void) {
+    uint8_t buf[512];
+    memset(buf, 0, sizeof(buf));
+
+    memcpy(buf, "dyld_v1  arm64e", 15u);
+    put_le32(buf + DYLD_OFF_MAP_OFFSET, DYLD_WATERMARK_UUID);
+    put_le32(buf + DYLD_OFF_MAP_COUNT, 1u);
+    put_le32(buf + DYLD_OFF_IMG_OFFSET, 160u);
+    put_le32(buf + DYLD_OFF_IMG_COUNT, 1u);
+    put_le64(buf + DYLD_OFF_BASE_ADDR, 0x180000000ULL);
+
+    uint8_t expected_uuid[KIRA_DYLD_UUID_LEN];
+    uint8_t wrong_uuid[KIRA_DYLD_UUID_LEN];
+    for (size_t i = 0u; i < KIRA_DYLD_UUID_LEN; i++) {
+        expected_uuid[i] = (uint8_t)(0xA0u + i);
+        wrong_uuid[i] = expected_uuid[i];
+    }
+    wrong_uuid[KIRA_DYLD_UUID_LEN - 1u] ^= 0x01u;
+    memcpy(buf + DYLD_OFF_UUID, expected_uuid, KIRA_DYLD_UUID_LEN);
+
+    put_le64(buf + DYLD_WATERMARK_UUID + 0u,  0x180000000ULL);
+    put_le64(buf + DYLD_WATERMARK_UUID + 8u,  0x10000ULL);
+    put_le64(buf + DYLD_WATERMARK_UUID + 16u, 0x0ULL);
+    put_le32(buf + DYLD_WATERMARK_UUID + 24u, 5u);
+    put_le32(buf + DYLD_WATERMARK_UUID + 28u, 5u);
+
+    kira_dyld_header_t hdr;
+    if (kira_dyld_verify_cache_identity_and_bounds(buf, sizeof(buf), expected_uuid, &hdr) != KIRA_DYLD_OK ||
+        !hdr.has_uuid) {
+        return -201;
+    }
+    if (kira_dyld_verify_cache_identity_and_bounds(buf, sizeof(buf), wrong_uuid, &hdr) != KIRA_DYLD_ERR_MAGIC) {
+        return -202;
+    }
+
+    /* Slide-info v3 payload at offset 256, size 32 (header 24 + 2 page starts * 2 bytes = 28 <= 32). */
+    put_le32(buf + 256u + 0u, 3u);      /* version = 3 */
+    put_le32(buf + 256u + 4u, 16384u);  /* page_size = 16 KiB */
+    put_le32(buf + 256u + 8u, 2u);      /* page_starts_count = 2 (covers 32 KiB <= 64 KiB) */
+    put_le64(buf + 256u + 16u, 0ULL);   /* auth_value_add */
+
+    kira_dyld_slide_mapping_t smap;
+    memset(&smap, 0, sizeof(smap));
+    smap.address = 0x180000000ULL;
+    smap.size = 0x10000ULL; /* 64 KiB */
+    smap.file_offset = 0x0ULL;
+    smap.slide_info_off = 256u;
+    smap.slide_info_size = 32u;
+
+    kira_dyld_slide_info_t info;
+    kira_huge_buf_t stage = {0};
+    if (kira_dyld_stage_slide_info_hugepage(buf, sizeof(buf), &smap, &info, &stage) != KIRA_DYLD_OK) {
+        kira_huge_free(&stage);
+        return -203;
+    }
+    bool stage_ok = kira_huge_truss_buf_valid(&stage, KIRA_HUGEPAGE_SIZE) &&
+                    info.version == 3u &&
+                    info.page_size == 16384u &&
+                    memcmp(stage.ptr, buf + 256u, 32u) == 0;
+    kira_huge_free(&stage);
+    if (!stage_ok || stage.ptr != NULL) {
+        return -204;
+    }
+
+    /* Reject slide-info whose page_starts_count * page_size exceeds smap.size. */
+    smap.size = 16384ULL; /* 16 KiB < 2 * 16 KiB */
+    if (kira_dyld_stage_slide_info_hugepage(buf, sizeof(buf), &smap, &info, &stage) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_huge_free(&stage);
+        return -205;
+    }
+
+    /* Reject out-of-bounds slide-info offset. */
+    smap.size = 0x10000ULL;
+    smap.slide_info_off = sizeof(buf);
+    if (kira_dyld_stage_slide_info_hugepage(buf, sizeof(buf), &smap, &info, &stage) != KIRA_DYLD_ERR_BOUNDS) {
+        kira_huge_free(&stage);
+        return -206;
+    }
+
+    return 0;
+}
+
+/*
  * requires:   none.
  * ensures:    exercises unbounded mappings, >4 MiB 2 MiB HugePage image/subcache arenas,
  *             slideInfo v1..v5, offset<->vmaddr translation, and fail-closed error paths;
@@ -2702,6 +2927,10 @@ int kira_dyld_cache_selftest(void) {
     int focused_rc = kira_dyld_selftest_overlap_and_dir();
     if (focused_rc != 0) {
         return focused_rc;
+    }
+    int staging_rc = kira_dyld_selftest_slide_staging();
+    if (staging_rc != 0) {
+        return staging_rc;
     }
     uint8_t img[256];
     memset(img, 0, sizeof(img));

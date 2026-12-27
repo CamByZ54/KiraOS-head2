@@ -3643,6 +3643,244 @@ static int macho_stage_verify_2m_arena(const uint8_t *image_buf,
 }
 
 /*
+ * Contract: macho_verify_codesig_bounds
+ *   requires:   slice != NULL, slice_len >= KIRA_MACHO_HEADER64_SIZE.
+ *   ensures:    if slice->has_code_signature is false, returns KIRA_MACHO_OK.
+ *               Otherwise enforces 16-byte alignment, datasize >= KIRA_MACHO_CODESIG_MIN_SIZE,
+ *               overflow-safe containment inside [header_end, slice_len), containment
+ *               inside __LINKEDIT when present, and non-overlap with writable or
+ *               executable file-backed segments.
+ *   terminates: bounded by slice->segment_count <= KIRA_MACHO_MAX_SEGMENTS.
+ *   effects:    none (pure validation).
+ */
+static int macho_verify_codesig_bounds(const kira_macho_slice_t *slice,
+                                       uint64_t slice_len) {
+    if (!slice) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (!slice->has_code_signature) {
+        return KIRA_MACHO_OK;
+    }
+    if (slice_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+    if (slice->sizeofcmds > slice_len - (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_LC_BOUNDS;
+    }
+
+    uint64_t cmd_end = (uint64_t)KIRA_MACHO_HEADER64_SIZE + (uint64_t)slice->sizeofcmds;
+    uint64_t cs_off  = (uint64_t)slice->codesig_offset;
+    uint64_t cs_sz   = (uint64_t)slice->codesig_size;
+
+    if (cs_sz < (uint64_t)KIRA_MACHO_CODESIG_MIN_SIZE ||
+        (cs_off & 15ULL) != 0ULL ||
+        cs_off < cmd_end ||
+        !range_ok(cs_off, cs_sz, slice_len)) {
+        return KIRA_MACHO_ERR_LC_BOUNDS;
+    }
+
+    if (slice->has_linkedit) {
+        if (!slice->linkedit_contained ||
+            !subrange_ok(cs_off, cs_sz, slice->linkedit_fileoff, slice->linkedit_filesize)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+    }
+
+    uint32_t nsegs = slice->segment_count;
+    if (nsegs > KIRA_MACHO_MAX_SEGMENTS) {
+        return KIRA_MACHO_ERR_SEG_BOUNDS;
+    }
+    const uint32_t wx_mask = KIRA_MACHO_VM_PROT_WRITE | KIRA_MACHO_VM_PROT_EXECUTE;
+    for (uint32_t i = 0U; i < nsegs; i++) {
+        const kira_macho_segment_t *seg = &slice->segments[i];
+        if (seg->filesize == 0ULL || strcmp(seg->segname, "__LINKEDIT") == 0) {
+            continue;
+        }
+        if ((seg->initprot & wx_mask) != 0U &&
+            ranges_overlap(cs_off, cs_sz, seg->fileoff, seg->filesize)) {
+            return KIRA_MACHO_ERR_LINKEDIT;
+        }
+    }
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: macho_select_fat_slice_index
+ *   requires:   idx != NULL, out_index != NULL, total_len >= KIRA_MACHO_FAT_HEADER_SIZE.
+ *   ensures:    validates every Fat descriptor in idx (non-zero cputype, align <= 31,
+ *               slice_offset aligned to (1ULL << align), overflow-safe bounds within
+ *               total_len, pairwise non-overlap, unique (cputype, cpusubtype)).
+ *               Selects the first slice matching preferred_cputype, or index 0 when
+ *               preferred_cputype == 0. On KIRA_MACHO_OK writes *out_index.
+ *   terminates: O(nfat_arch^2) bounded by KIRA_MACHO_MAX_FAT_ARCHS.
+ *   effects:    writes *out_index on success.
+ */
+static int macho_select_fat_slice_index(const kira_macho_fat_index_t *idx,
+                                        uint64_t total_len,
+                                        uint32_t preferred_cputype,
+                                        uint32_t *out_index) {
+    if (!idx || !out_index) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (idx->slice_count == 0U || idx->slice_count > KIRA_MACHO_MAX_FAT_ARCHS) {
+        return KIRA_MACHO_ERR_FAT_COUNT;
+    }
+
+    uint64_t entry_sz = (idx->format == KIRA_MACHO_FMT_FAT64)
+                            ? (uint64_t)KIRA_MACHO_FAT_ARCH64_SIZE
+                            : (uint64_t)KIRA_MACHO_FAT_ARCH_SIZE;
+    uint64_t header_end = (uint64_t)KIRA_MACHO_FAT_HEADER_SIZE +
+                          ((uint64_t)idx->slice_count * entry_sz);
+
+    uint32_t match_idx = UINT32_MAX;
+    for (uint32_t i = 0U; i < idx->slice_count; i++) {
+        const kira_macho_fat_arch_t *a = &idx->slices[i];
+        if (a->cputype == 0U || a->align > 31U) {
+            return KIRA_MACHO_ERR_FAT_BOUNDS;
+        }
+        uint64_t align_bytes = 1ULL << a->align;
+        if ((a->slice_offset & (align_bytes - 1ULL)) != 0ULL) {
+            return KIRA_MACHO_ERR_FAT_BOUNDS;
+        }
+        if (a->slice_offset < header_end ||
+            a->slice_size < (uint64_t)KIRA_MACHO_HEADER64_SIZE ||
+            !range_ok(a->slice_offset, a->slice_size, total_len)) {
+            return KIRA_MACHO_ERR_FAT_BOUNDS;
+        }
+        uint32_t sub_i = a->cpusubtype & KIRA_MACHO_CPU_SUBTYPE_MASK;
+        for (uint32_t j = i + 1U; j < idx->slice_count; j++) {
+            const kira_macho_fat_arch_t *b = &idx->slices[j];
+            if (ranges_overlap(a->slice_offset, a->slice_size,
+                               b->slice_offset, b->slice_size)) {
+                return KIRA_MACHO_ERR_FAT_OVERLAP;
+            }
+            uint32_t sub_j = b->cpusubtype & KIRA_MACHO_CPU_SUBTYPE_MASK;
+            if (a->cputype == b->cputype && sub_i == sub_j) {
+                return KIRA_MACHO_ERR_FAT_MISMATCH;
+            }
+        }
+        if (match_idx == UINT32_MAX &&
+            (preferred_cputype == 0U || a->cputype == preferred_cputype)) {
+            match_idx = i;
+        }
+    }
+
+    if (match_idx == UINT32_MAX) {
+        return KIRA_MACHO_ERR_FAT_MISMATCH;
+    }
+    *out_index = match_idx;
+    return KIRA_MACHO_OK;
+}
+
+/*
+ * Contract: macho_stage_fat_or_thin_2m_verify
+ *   requires:   image_buf != NULL, image_len >= KIRA_MACHO_FAT_HEADER_SIZE,
+ *               out_slice != NULL, out_aligned_span != NULL,
+ *               out_entry_vaddr != NULL, out_digest != NULL.
+ *   ensures:    accepts either a thin Mach-O 64-bit image or a universal Fat/Fat64
+ *               image with zero 4 MiB cap and < 64 KiB stack usage. Validates Fat
+ *               slice alignment/non-overlap and selects preferred_cputype (or first
+ *               slice when 0). Stages the target slice into a 2 MiB-aligned
+ *               MADV_HUGEPAGE arena via kira_huge_alloc_tier(KIRA_HUGE_TIER_2M, true),
+ *               verifies LC_SEGMENT_64/LC_MAIN/LC_CODE_SIGNATURE bounds, W^X policy,
+ *               and deterministic arena digest, and always frees staging memory.
+ *   terminates: bounded by slice copy, nfat_arch^2, ncmds, and segment_count^2.
+ *   effects:    temporarily allocates/frees a 2 MiB-tier staging arena; writes
+ *               *out_slice, *out_aligned_span, *out_entry_vaddr, *out_digest, and
+ *               optionally *out_stage_len (the aligned staging arena size).
+ */
+static int macho_stage_fat_or_thin_2m_verify(const uint8_t *image_buf,
+                                             uint64_t image_len,
+                                             uint32_t preferred_cputype,
+                                             kira_macho_slice_t *out_slice,
+                                             uint64_t *out_aligned_span,
+                                             uint64_t *out_entry_vaddr,
+                                             uint64_t *out_digest,
+                                             size_t *out_stage_len) {
+    if (!image_buf || !out_slice || !out_aligned_span ||
+        !out_entry_vaddr || !out_digest) {
+        return KIRA_MACHO_ERR_ARGS;
+    }
+    if (out_stage_len) {
+        *out_stage_len = 0U;
+    }
+    if (image_len < (uint64_t)KIRA_MACHO_FAT_HEADER_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+    if (image_len > (uint64_t)SIZE_MAX) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    const uint8_t *slice_ptr = image_buf;
+    uint64_t slice_off = 0ULL;
+    uint64_t slice_len = image_len;
+
+    uint32_t be_magic = read_be32(image_buf);
+    if (be_magic == KIRA_MACHO_FAT_MAGIC || be_magic == KIRA_MACHO_FAT_MAGIC_64) {
+        kira_macho_fat_index_t idx;
+        int frc = kira_macho_parse_fat_index(image_buf, (size_t)image_len, &idx);
+        if (frc != KIRA_MACHO_OK) {
+            return frc;
+        }
+        uint32_t chosen = 0U;
+        frc = macho_select_fat_slice_index(&idx, image_len, preferred_cputype, &chosen);
+        if (frc != KIRA_MACHO_OK) {
+            return frc;
+        }
+        slice_off = idx.slices[chosen].slice_offset;
+        slice_len = idx.slices[chosen].slice_size;
+        slice_ptr = image_buf + (size_t)slice_off;
+    } else if (image_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE) {
+        return KIRA_MACHO_ERR_TRUNCATED;
+    }
+
+    if (slice_len < (uint64_t)KIRA_MACHO_HEADER64_SIZE ||
+        slice_len > (uint64_t)(SIZE_MAX - (KIRA_HUGEPAGE_SIZE - 1U))) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    size_t stage_len = kira_huge_align_up((size_t)slice_len, KIRA_HUGEPAGE_SIZE);
+    if (stage_len < KIRA_HUGEPAGE_SIZE || stage_len < (size_t)slice_len) {
+        return KIRA_MACHO_ERR_TOO_LARGE;
+    }
+
+    kira_huge_buf_t stage;
+    memset(&stage, 0, sizeof(stage));
+    if (!kira_huge_alloc_tier(stage_len, KIRA_HUGE_TIER_2M, true, &stage) ||
+        !kira_huge_truss_buf_valid(&stage, stage_len)) {
+        kira_huge_free(&stage);
+        return KIRA_MACHO_ERR_IO;
+    }
+
+    memcpy(stage.ptr, slice_ptr, (size_t)slice_len);
+
+    int rc = kira_macho_parse_slice((const uint8_t *)stage.ptr,
+                                    (size_t)slice_len,
+                                    out_slice);
+    if (rc == KIRA_MACHO_OK) {
+        out_slice->slice_offset = slice_off;
+        rc = kira_macho_verify_truss_wx(out_slice);
+    }
+    if (rc == KIRA_MACHO_OK) {
+        rc = macho_verify_codesig_bounds(out_slice, slice_len);
+    }
+    if (rc == KIRA_MACHO_OK) {
+        rc = kira_macho_validate_arena_layout(out_slice,
+                                              slice_len,
+                                              4096ULL,
+                                              out_aligned_span,
+                                              out_entry_vaddr,
+                                              out_digest);
+    }
+    if (rc == KIRA_MACHO_OK && out_stage_len) {
+        *out_stage_len = stage_len;
+    }
+
+    kira_huge_free(&stage);
+    return rc;
+}
+
+/*
  * Contract: kira_macho_selftest
  *   requires:   none.
  *   ensures:    returns KIRA_MACHO_OK (0) iff all self-tests pass, including
@@ -4641,6 +4879,102 @@ int kira_macho_selftest(void) {
             validate_dylinker_path("/usr\\lib\\dyld") ||
             validate_dylinker_path("/usr/lib/dyld/")) {
             return -65;
+        }
+    }
+
+    /* Universal Fat/thin 2 MiB staging + LC_CODE_SIGNATURE containment self-check */
+    {
+        uint8_t thin[512];
+        memset(thin, 0, sizeof(thin));
+        /* mach_header_64: 3 cmds (__TEXT, __LINKEDIT, LC_CODE_SIGNATURE), sizeofcmds = 160 */
+        write_le32_st(thin + 0U, KIRA_MACHO_MAGIC_64);
+        write_le32_st(thin + 4U, KIRA_MACHO_CPU_TYPE_ARM64);
+        write_le32_st(thin + 8U, KIRA_MACHO_CPU_SUBTYPE_ARM64_ALL);
+        write_le32_st(thin + 12U, KIRA_MACHO_MH_EXECUTE);
+        write_le32_st(thin + 16U, 3U);
+        write_le32_st(thin + 20U, 160U);
+        write_le32_st(thin + 24U, KIRA_MACHO_MH_PIE | KIRA_MACHO_MH_NO_HEAP_EXECUTION);
+        /* cmd 0: __TEXT (RX) at offset 32, size 72 */
+        write_le32_st(thin + 32U + 0U, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(thin + 32U + 4U, KIRA_MACHO_SEG64_CMD_MIN_SIZE);
+        memcpy(thin + 32U + 8U, "__TEXT", 6U);
+        write_le64_st(thin + 32U + 24U, 0x100000000ULL);
+        write_le64_st(thin + 32U + 32U, 0x4000ULL);
+        write_le64_st(thin + 32U + 40U, 0ULL);
+        write_le64_st(thin + 32U + 48U, 256ULL);
+        write_le32_st(thin + 32U + 56U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        write_le32_st(thin + 32U + 60U, KIRA_MACHO_VM_PROT_READ | KIRA_MACHO_VM_PROT_EXECUTE);
+        /* cmd 1: __LINKEDIT (RO) at offset 104, size 72 */
+        write_le32_st(thin + 104U + 0U, KIRA_MACHO_LC_SEGMENT_64);
+        write_le32_st(thin + 104U + 4U, KIRA_MACHO_SEG64_CMD_MIN_SIZE);
+        memcpy(thin + 104U + 8U, "__LINKEDIT", 10U);
+        write_le64_st(thin + 104U + 24U, 0x100004000ULL);
+        write_le64_st(thin + 104U + 32U, 0x4000ULL);
+        write_le64_st(thin + 104U + 40U, 256ULL);
+        write_le64_st(thin + 104U + 48U, 256ULL);
+        write_le32_st(thin + 104U + 56U, KIRA_MACHO_VM_PROT_READ);
+        write_le32_st(thin + 104U + 60U, KIRA_MACHO_VM_PROT_READ);
+        /* cmd 2: LC_CODE_SIGNATURE at offset 176, size 16 -> [256, 320) inside __LINKEDIT */
+        write_le32_st(thin + 176U + 0U, KIRA_MACHO_LC_CODE_SIGNATURE);
+        write_le32_st(thin + 176U + 4U, KIRA_MACHO_LINKEDIT_CMD_SIZE);
+        write_le32_st(thin + 176U + 8U, 256U);
+        write_le32_st(thin + 176U + 12U, 64U);
+
+        kira_macho_slice_t cs_slice;
+        uint64_t cs_span = 0ULL, cs_entry = 0ULL, cs_dig = 0ULL;
+        size_t cs_stage_len = 0U;
+        if (macho_stage_fat_or_thin_2m_verify(thin, sizeof(thin), 0U,
+                                              &cs_slice, &cs_span, &cs_entry,
+                                              &cs_dig, &cs_stage_len) != KIRA_MACHO_OK ||
+            cs_stage_len < KIRA_HUGEPAGE_SIZE) {
+            return -66;
+        }
+
+        /* Code signature overlapping RX __TEXT must fail closed */
+        cs_slice.codesig_offset = 240U;
+        cs_slice.codesig_size   = 64U;
+        if (macho_verify_codesig_bounds(&cs_slice, sizeof(thin)) != KIRA_MACHO_ERR_LINKEDIT) {
+            return -67;
+        }
+
+        /* Fat32 container wrapping the valid thin slice at aligned offset 64 (align=6) */
+        uint8_t fat[64U + 512U];
+        memset(fat, 0, sizeof(fat));
+        /* fat_header (BE): FAT_MAGIC, nfat_arch=1 */
+        fat[0] = 0xCA; fat[1] = 0xFE; fat[2] = 0xBA; fat[3] = 0xBE;
+        fat[7] = 1U;
+        /* fat_arch (BE) at offset 8: cputype=ARM64, cpusubtype=0, off=64, size=512, align=6 */
+        fat[8]  = 0x01; fat[9]  = 0x00; fat[10] = 0x00; fat[11] = 0x0C;
+        fat[19] = 64U;
+        fat[22] = 0x02; fat[23] = 0x00;
+        fat[27] = 6U;
+        memcpy(fat + 64U, thin, sizeof(thin));
+
+        cs_stage_len = 0U;
+        if (macho_stage_fat_or_thin_2m_verify(fat, sizeof(fat), KIRA_MACHO_CPU_TYPE_ARM64,
+                                              &cs_slice, &cs_span, &cs_entry,
+                                              &cs_dig, &cs_stage_len) != KIRA_MACHO_OK ||
+            cs_slice.slice_offset != 64ULL || cs_stage_len < KIRA_HUGEPAGE_SIZE) {
+            return -68;
+        }
+        /* Requesting absent cputype must fail closed */
+        if (macho_stage_fat_or_thin_2m_verify(fat, sizeof(fat), KIRA_MACHO_CPU_TYPE_X86_64,
+                                              &cs_slice, &cs_span, &cs_entry,
+                                              &cs_dig, &cs_stage_len) != KIRA_MACHO_ERR_FAT_MISMATCH) {
+            return -69;
+        }
+        /* Misaligned Fat slice offset relative to declared align must fail closed */
+        kira_macho_fat_index_t bad_idx;
+        memset(&bad_idx, 0, sizeof(bad_idx));
+        bad_idx.format = KIRA_MACHO_FMT_FAT32;
+        bad_idx.slice_count = 1U;
+        bad_idx.slices[0].cputype = KIRA_MACHO_CPU_TYPE_ARM64;
+        bad_idx.slices[0].slice_offset = 64U;
+        bad_idx.slices[0].slice_size = 512U;
+        bad_idx.slices[0].align = 12U; /* 64 is not 4096-byte aligned */
+        uint32_t bad_chosen = 0U;
+        if (macho_select_fat_slice_index(&bad_idx, sizeof(fat), 0U, &bad_chosen) != KIRA_MACHO_ERR_FAT_BOUNDS) {
+            return -70;
         }
     }
 

@@ -3763,6 +3763,254 @@ static int uikit_handle_table_detach_surface(uikit_handle_table_t *table,
     return 0;
 }
 
+#define KIRA_UIKIT_MAX_VIEW_DEPTH    64U
+#define KIRA_UIKIT_MAX_GESTURE_DEPTH 16U
+#define KIRA_UIKIT_MAX_TOUCH_SLOTS   32U
+
+typedef struct uikit_frame_event_entry {
+    uint64_t timestamp_ns;
+    uint64_t frame_id;
+    uint64_t target_view_id;
+    uint32_t event_kind;
+    uint32_t view_depth;
+    uint32_t gesture_depth;
+    uint32_t touch_count;
+    uint32_t payload_bytes;
+    uint32_t flags;
+} uikit_frame_event_entry_t;
+
+typedef struct uikit_frame_event_ring {
+    kira_huge_buf_t            backing;
+    uikit_frame_event_entry_t *entries;
+    size_t                     capacity;
+    size_t                     head;
+    size_t                     tail;
+    size_t                     count;
+    uint64_t                   last_timestamp_ns;
+    bool                       has_timestamp;
+    uint64_t                   dropped_count;
+} uikit_frame_event_ring_t;
+
+/*
+ * Contract: uikit_validate_monotonic_timestamp_ns
+ *   requires:   out_next_ns != NULL.
+ *   ensures:    zeroes *out_next_ns on error; rejects UINT64_MAX sentinel with
+ *               -EOVERFLOW, and when has_prev is true rejects curr_ns <= prev_ns
+ *               with -EINVAL; on 0, writes curr_ns to *out_next_ns.
+ *   terminates: O(1)
+ *   effects:    writes *out_next_ns only.
+ */
+static int uikit_validate_monotonic_timestamp_ns(uint64_t prev_ns,
+                                                 uint64_t curr_ns,
+                                                 bool has_prev,
+                                                 uint64_t *out_next_ns) {
+    if (out_next_ns == NULL) {
+        return -EINVAL;
+    }
+    *out_next_ns = 0ULL;
+
+    if (curr_ns == UINT64_MAX || (has_prev && prev_ns == UINT64_MAX)) {
+        return -EOVERFLOW;
+    }
+    if (has_prev && curr_ns <= prev_ns) {
+        return -EINVAL;
+    }
+
+    *out_next_ns = curr_ns;
+    return 0;
+}
+
+/*
+ * Contract: uikit_validate_hierarchy_depth
+ *   requires:   max_view_depth in [1..KIRA_UIKIT_MAX_VIEW_DEPTH],
+ *               max_gesture_depth in [1..KIRA_UIKIT_MAX_GESTURE_DEPTH],
+ *               max_touches in [1..KIRA_UIKIT_MAX_TOUCH_SLOTS].
+ *   ensures:    returns -EINVAL on invalid caps; returns -ERANGE if any current
+ *               depth or touch count exceeds its configured ceiling; returns 0
+ *               iff all bounds hold.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static int uikit_validate_hierarchy_depth(uint32_t view_depth,
+                                          uint32_t gesture_depth,
+                                          uint32_t active_touches,
+                                          uint32_t max_view_depth,
+                                          uint32_t max_gesture_depth,
+                                          uint32_t max_touches) {
+    if (max_view_depth == 0U || max_view_depth > KIRA_UIKIT_MAX_VIEW_DEPTH ||
+        max_gesture_depth == 0U || max_gesture_depth > KIRA_UIKIT_MAX_GESTURE_DEPTH ||
+        max_touches == 0U || max_touches > KIRA_UIKIT_MAX_TOUCH_SLOTS) {
+        return -EINVAL;
+    }
+    if (view_depth > max_view_depth ||
+        gesture_depth > max_gesture_depth ||
+        active_touches > max_touches) {
+        return -ERANGE;
+    }
+    return 0;
+}
+
+/*
+ * Contract: uikit_frame_event_ring_destroy
+ *   requires:   ring may be NULL or initialized.
+ *   ensures:    releases any backing allocation via kira_huge_free and zeroes *ring.
+ *   terminates: O(1)
+ *   effects:    unmaps/frees ring backing and clears *ring.
+ */
+static void uikit_frame_event_ring_destroy(uikit_frame_event_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->backing);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: uikit_frame_event_ring_init
+ *   requires:   ring != NULL, min_capacity > 0.
+ *   ensures:    zeroes *ring on error; rejects multiply overflow with -EOVERFLOW
+ *               (no 4 MiB cap). On 0, backs at least min_capacity entries via
+ *               kira_huge_alloc_tier (2 MiB MADV_HUGEPAGE when prefer_hugepage or
+ *               required bytes >= 2 MiB) passing kira_huge_truss_buf_valid.
+ *   terminates: O(1)
+ *   effects:    allocates ring backing via kira_huge_alloc_tier and initializes *ring.
+ */
+static int uikit_frame_event_ring_init(uikit_frame_event_ring_t *ring,
+                                       size_t min_capacity,
+                                       bool prefer_hugepage) {
+    if (ring == NULL) {
+        return -EINVAL;
+    }
+    memset(ring, 0, sizeof(*ring));
+    if (min_capacity == 0U) {
+        return -EINVAL;
+    }
+    if (min_capacity > SIZE_MAX / sizeof(uikit_frame_event_entry_t)) {
+        return -EOVERFLOW;
+    }
+
+    size_t required_bytes = min_capacity * sizeof(uikit_frame_event_entry_t);
+    size_t alloc_bytes = required_bytes;
+    if (prefer_hugepage && alloc_bytes < KIRA_HUGEPAGE_SIZE) {
+        alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    }
+
+    kira_huge_tier_t tier = (prefer_hugepage || alloc_bytes >= KIRA_HUGEPAGE_SIZE)
+                            ? KIRA_HUGE_TIER_2M
+                            : kira_huge_select_tier(alloc_bytes);
+    if (!kira_huge_alloc_tier(alloc_bytes, tier, true, &ring->backing)) {
+        memset(ring, 0, sizeof(*ring));
+        return -ENOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->backing, alloc_bytes)) {
+        uikit_frame_event_ring_destroy(ring);
+        return -ENOMEM;
+    }
+
+    size_t usable_bytes = (ring->backing.mapped_len > 0U)
+                          ? ring->backing.mapped_len
+                          : alloc_bytes;
+    size_t actual_cap = usable_bytes / sizeof(uikit_frame_event_entry_t);
+    if (actual_cap < min_capacity) {
+        uikit_frame_event_ring_destroy(ring);
+        return -ENOMEM;
+    }
+
+    ring->entries  = (uikit_frame_event_entry_t *)ring->backing.ptr;
+    ring->capacity = actual_cap;
+    return 0;
+}
+
+/*
+ * Contract: uikit_frame_event_ring_push
+ *   requires:   ring initialized with entries != NULL, entry != NULL.
+ *   ensures:    rejects invalid state/flags/target_view_id (-EINVAL), depth
+ *               overflow (-ERANGE), non-monotonic timestamp (-EINVAL/-EOVERFLOW),
+ *               or full ring (-ENOSPC, incrementing dropped_count). On 0, appends
+ *               *entry at tail and advances last_timestamp_ns.
+ *   terminates: O(1)
+ *   effects:    mutates *ring metadata and one slot on success; increments
+ *               dropped_count when full.
+ */
+static int uikit_frame_event_ring_push(uikit_frame_event_ring_t *ring,
+                                       const uikit_frame_event_entry_t *entry) {
+    if (ring == NULL || entry == NULL || ring->entries == NULL || ring->capacity == 0U) {
+        return -EINVAL;
+    }
+    if (ring->count > ring->capacity ||
+        ring->head >= ring->capacity ||
+        ring->tail >= ring->capacity) {
+        return -EINVAL;
+    }
+    if (entry->target_view_id == 0U || entry->flags != 0U) {
+        return -EINVAL;
+    }
+
+    int rc = uikit_validate_hierarchy_depth(entry->view_depth,
+                                            entry->gesture_depth,
+                                            entry->touch_count,
+                                            KIRA_UIKIT_MAX_VIEW_DEPTH,
+                                            KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                            KIRA_UIKIT_MAX_TOUCH_SLOTS);
+    if (rc != 0) {
+        return rc;
+    }
+
+    uint64_t next_ts = 0ULL;
+    rc = uikit_validate_monotonic_timestamp_ns(ring->last_timestamp_ns,
+                                               entry->timestamp_ns,
+                                               ring->has_timestamp,
+                                               &next_ts);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (ring->count == ring->capacity) {
+        if (ring->dropped_count < UINT64_MAX) {
+            ring->dropped_count++;
+        }
+        return -ENOSPC;
+    }
+
+    ring->entries[ring->tail] = *entry;
+    ring->tail = (ring->tail + 1U) % ring->capacity;
+    ring->count++;
+    ring->last_timestamp_ns = next_ts;
+    ring->has_timestamp     = true;
+    return 0;
+}
+
+/*
+ * Contract: uikit_frame_event_ring_pop
+ *   requires:   ring initialized with entries != NULL, out_entry != NULL.
+ *   ensures:    zeroes *out_entry on error; returns -EAGAIN if empty; on 0,
+ *               copies the oldest queued entry into *out_entry and advances head.
+ *   terminates: O(1)
+ *   effects:    updates *ring head/count and writes *out_entry on success.
+ */
+static int uikit_frame_event_ring_pop(uikit_frame_event_ring_t *ring,
+                                      uikit_frame_event_entry_t *out_entry) {
+    if (out_entry != NULL) {
+        memset(out_entry, 0, sizeof(*out_entry));
+    }
+    if (ring == NULL || out_entry == NULL || ring->entries == NULL || ring->capacity == 0U) {
+        return -EINVAL;
+    }
+    if (ring->count > ring->capacity ||
+        ring->head >= ring->capacity ||
+        ring->tail >= ring->capacity) {
+        return -EINVAL;
+    }
+    if (ring->count == 0U) {
+        return -EAGAIN;
+    }
+
+    *out_entry = ring->entries[ring->head];
+    ring->head = (ring->head + 1U) % ring->capacity;
+    ring->count--;
+    return 0;
+}
+
 /*
  * Contract: kira_ios_uikit_bridge_selftest
  *   requires:   none.
@@ -4954,6 +5202,115 @@ int kira_ios_uikit_bridge_selftest(void) {
     uikit_handle_table_destroy(&htable);
     if (htable.slots != NULL || htable.capacity != 0U) {
         return -116;
+    }
+
+    /* Strict monotonic nanosecond timestamp check */
+    uint64_t ts_next = 0ULL;
+    if (uikit_validate_monotonic_timestamp_ns(0ULL, 1000ULL, false, &ts_next) != 0 ||
+        ts_next != 1000ULL ||
+        uikit_validate_monotonic_timestamp_ns(1000ULL, 1001ULL, true, &ts_next) != 0 ||
+        ts_next != 1001ULL ||
+        uikit_validate_monotonic_timestamp_ns(1001ULL, 1001ULL, true, &ts_next) != -EINVAL ||
+        uikit_validate_monotonic_timestamp_ns(1001ULL, 999ULL, true, &ts_next) != -EINVAL ||
+        uikit_validate_monotonic_timestamp_ns(1001ULL, UINT64_MAX, true, &ts_next) != -EOVERFLOW ||
+        uikit_validate_monotonic_timestamp_ns(UINT64_MAX, 1ULL, true, &ts_next) != -EOVERFLOW ||
+        uikit_validate_monotonic_timestamp_ns(0ULL, 1ULL, false, NULL) != -EINVAL ||
+        ts_next != 0ULL) {
+        return -117;
+    }
+
+    /* Bounded view-hierarchy, gesture, and touch depth validation */
+    if (uikit_validate_hierarchy_depth(16U, 4U, 5U,
+                                       KIRA_UIKIT_MAX_VIEW_DEPTH,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != 0 ||
+        uikit_validate_hierarchy_depth(KIRA_UIKIT_MAX_VIEW_DEPTH + 1U, 1U, 1U,
+                                       KIRA_UIKIT_MAX_VIEW_DEPTH,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != -ERANGE ||
+        uikit_validate_hierarchy_depth(1U, KIRA_UIKIT_MAX_GESTURE_DEPTH + 1U, 1U,
+                                       KIRA_UIKIT_MAX_VIEW_DEPTH,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != -ERANGE ||
+        uikit_validate_hierarchy_depth(1U, 1U, KIRA_UIKIT_MAX_TOUCH_SLOTS + 1U,
+                                       KIRA_UIKIT_MAX_VIEW_DEPTH,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != -ERANGE ||
+        uikit_validate_hierarchy_depth(1U, 1U, 1U,
+                                       0U,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != -EINVAL ||
+        uikit_validate_hierarchy_depth(1U, 1U, 1U,
+                                       KIRA_UIKIT_MAX_VIEW_DEPTH + 1U,
+                                       KIRA_UIKIT_MAX_GESTURE_DEPTH,
+                                       KIRA_UIKIT_MAX_TOUCH_SLOTS) != -EINVAL) {
+        return -118;
+    }
+
+    /* 2 MiB MADV_HUGEPAGE frame/event batch ring (init, push/pop, bounds, destroy) */
+    uikit_frame_event_ring_t fering;
+    if (uikit_frame_event_ring_init(&fering, 0U, true) != -EINVAL ||
+        uikit_frame_event_ring_init(&fering, SIZE_MAX, true) != -EOVERFLOW ||
+        uikit_frame_event_ring_init(NULL, 8U, true) != -EINVAL) {
+        return -119;
+    }
+    if (uikit_frame_event_ring_init(&fering, 16U, true) != 0 ||
+        !kira_huge_truss_buf_valid(&fering.backing, KIRA_HUGEPAGE_SIZE) ||
+        fering.capacity < 16U) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -120;
+    }
+
+    uikit_frame_event_entry_t fe_in = {
+        .timestamp_ns   = 10000ULL,
+        .frame_id       = 1ULL,
+        .target_view_id = 42ULL,
+        .event_kind     = 1U,
+        .view_depth     = 8U,
+        .gesture_depth  = 2U,
+        .touch_count    = 2U,
+        .payload_bytes  = 64U,
+        .flags          = 0U
+    };
+    uikit_frame_event_entry_t fe_out;
+    if (uikit_frame_event_ring_pop(&fering, &fe_out) != -EAGAIN ||
+        uikit_frame_event_ring_push(&fering, &fe_in) != 0 ||
+        fering.count != 1U) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -121;
+    }
+
+    /* Reject non-monotonic timestamp, depth overflow, and non-zero flags */
+    uikit_frame_event_entry_t fe_bad = fe_in;
+    if (uikit_frame_event_ring_push(&fering, &fe_bad) != -EINVAL) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -122;
+    }
+    fe_bad.timestamp_ns = 10001ULL;
+    fe_bad.view_depth = KIRA_UIKIT_MAX_VIEW_DEPTH + 1U;
+    if (uikit_frame_event_ring_push(&fering, &fe_bad) != -ERANGE) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -122;
+    }
+    fe_bad = fe_in;
+    fe_bad.timestamp_ns = 10002ULL;
+    fe_bad.flags = 1U;
+    if (uikit_frame_event_ring_push(&fering, &fe_bad) != -EINVAL) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -122;
+    }
+
+    if (uikit_frame_event_ring_pop(&fering, &fe_out) != 0 ||
+        fe_out.timestamp_ns != 10000ULL ||
+        fe_out.target_view_id != 42ULL ||
+        fering.count != 0U) {
+        uikit_frame_event_ring_destroy(&fering);
+        return -123;
+    }
+
+    uikit_frame_event_ring_destroy(&fering);
+    if (fering.entries != NULL || fering.capacity != 0U) {
+        return -123;
     }
 
     return 0;

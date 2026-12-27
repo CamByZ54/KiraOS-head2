@@ -4114,6 +4114,400 @@ static int mach_epoch_guard_audit_selftest(void) {
     return (log.backing.ptr == NULL) ? 0 : -83;
 }
 
+/* ============================================================================
+ * Mach Message Trailer, OOL Bounds, Rights Monotonicity & Replay-Guard Ring
+ * ============================================================================ */
+
+#define KIRA_MACH_TRAILER_FORMAT_0   0u
+#define KIRA_MACH_TRAILER_MIN_BYTES  8u
+#define KIRA_MACH_TRAILER_MAX_BYTES  64u
+#define KIRA_MACH_TRAILER_RING_MIN   64u
+#define KIRA_MACH_TRAILER_FNV_OFFSET 14695981039346656037ULL
+#define KIRA_MACH_TRAILER_FNV_PRIME  1099511628211ULL
+
+typedef struct {
+    uint32_t msgh_trailer_type;
+    uint32_t msgh_trailer_size;
+    uint64_t msgh_seqno;
+    uint32_t msgh_sender_pid;
+    uint32_t msgh_ool_count;
+    uint32_t msgh_ool_bytes;
+    uint32_t msgh_rights_mask;
+} kira_mach_msg_trailer_v2_t;
+
+typedef struct {
+    uint64_t seqno;
+    uint64_t tag;
+    uint32_t port_name;
+    uint32_t rights_mask;
+    uint32_t msg_size;
+    uint32_t ool_count;
+    uint32_t ool_bytes;
+    uint32_t trailer_size;
+} kira_mach_trailer_slot_t;
+
+typedef struct {
+    kira_huge_buf_t           backing;
+    kira_mach_trailer_slot_t *slots;
+    uint32_t                  capacity;
+    uint32_t                  head;
+    uint32_t                  count;
+    uint32_t                  last_port;
+    uint32_t                  last_rights_mask;
+    uint32_t                  rejected_count;
+    uint64_t                  last_seqno;
+} kira_mach_trailer_ring_t;
+
+/*
+ * Compute a 64-bit FNV-1a integrity digest over a bounded byte slice.
+ * requires:   data != NULL when len > 0.
+ * ensures:    returns updated 64-bit FNV-1a digest starting from seed.
+ * terminates: O(len)
+ * effects:    none (pure).
+ */
+static uint64_t mach_trailer_fnv1a64(const void *data, size_t len, uint64_t seed) {
+    uint64_t h = seed;
+    if (data == NULL || len == 0u) {
+        return h;
+    }
+    const uint8_t *bytes = (const uint8_t *)data;
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= (uint64_t)bytes[i];
+        h *= KIRA_MACH_TRAILER_FNV_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Compute integrity tag binding a trailer ring slot to its predecessor sequence number.
+ * requires:   slot != NULL.
+ * ensures:    returns deterministic 64-bit tag covering all slot fields except tag and prev_seqno.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static uint64_t mach_trailer_slot_tag(const kira_mach_trailer_slot_t *slot, uint64_t prev_seqno) {
+    uint64_t h = mach_trailer_fnv1a64(&prev_seqno, sizeof(prev_seqno), KIRA_MACH_TRAILER_FNV_OFFSET);
+    h = mach_trailer_fnv1a64(&slot->seqno, sizeof(slot->seqno), h);
+    h = mach_trailer_fnv1a64(&slot->port_name, sizeof(slot->port_name), h);
+    h = mach_trailer_fnv1a64(&slot->rights_mask, sizeof(slot->rights_mask), h);
+    h = mach_trailer_fnv1a64(&slot->msg_size, sizeof(slot->msg_size), h);
+    h = mach_trailer_fnv1a64(&slot->ool_count, sizeof(slot->ool_count), h);
+    h = mach_trailer_fnv1a64(&slot->ool_bytes, sizeof(slot->ool_bytes), h);
+    h = mach_trailer_fnv1a64(&slot->trailer_size, sizeof(slot->trailer_size), h);
+    return h;
+}
+
+/*
+ * Validate Mach message header, trailer, OOL descriptor bounds, port-right monotonicity,
+ * and strictly increasing sequence number (fail-closed replay protection).
+ * requires:   hdr != NULL, trailer != NULL.
+ * ensures:    returns KIRA_MACH_OK iff header/trailer sizes are aligned and non-overflowing
+ *             within max_msg_bytes, OOL count/bytes are consistent and bounded, rights_mask
+ *             is a subset of allowed_rights_mask & KIRA_MACH_RIGHTS_ALL, and msgh_seqno > prev_seqno.
+ * terminates: O(1)
+ * effects:    none (pure).
+ */
+static kira_mach_err_t mach_trailer_validate_bounds(const kira_mach_msg_header_t *hdr,
+                                                    const kira_mach_msg_trailer_v2_t *trailer,
+                                                    size_t max_msg_bytes,
+                                                    size_t max_ool_bytes,
+                                                    uint32_t max_ool_count,
+                                                    uint32_t allowed_rights_mask,
+                                                    uint64_t prev_seqno) {
+    if (hdr == NULL || trailer == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (hdr->msgh_remote_port == 0u ||
+        hdr->msgh_size < sizeof(*hdr) ||
+        (hdr->msgh_size & 3u) != 0u ||
+        (size_t)hdr->msgh_size > max_msg_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (trailer->msgh_trailer_type != KIRA_MACH_TRAILER_FORMAT_0 ||
+        trailer->msgh_trailer_size < KIRA_MACH_TRAILER_MIN_BYTES ||
+        trailer->msgh_trailer_size > KIRA_MACH_TRAILER_MAX_BYTES ||
+        (trailer->msgh_trailer_size & 3u) != 0u) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if ((size_t)trailer->msgh_trailer_size > max_msg_bytes - (size_t)hdr->msgh_size) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (trailer->msgh_ool_count > max_ool_count ||
+        (size_t)trailer->msgh_ool_bytes > max_ool_bytes) {
+        return KIRA_MACH_ERR_MSG_SIZE;
+    }
+    if (trailer->msgh_ool_count == 0u && trailer->msgh_ool_bytes != 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if ((trailer->msgh_rights_mask & ~KIRA_MACH_RIGHTS_ALL) != 0u ||
+        (trailer->msgh_rights_mask & ~allowed_rights_mask) != 0u) {
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+    if (trailer->msgh_seqno == 0u || trailer->msgh_seqno <= prev_seqno) {
+        return KIRA_MACH_ERR_GUARD;
+    }
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Release backing memory of a Mach trailer replay-guard ring.
+ * requires:   ring != NULL (no-op if NULL).
+ * ensures:    frees 2 MiB hugepage backing and zeroes *ring.
+ * terminates: O(1)
+ * effects:    unmaps/frees ring->backing and zeroes *ring.
+ */
+static void mach_trailer_ring_destroy(kira_mach_trailer_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->backing);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Initialize a 2 MiB MADV_HUGEPAGE-backed Mach trailer/OOL replay-guard ring (no 4 MiB cap).
+ * requires:   ring != NULL.
+ * ensures:    on KIRA_MACH_OK, ring->backing is valid with mapped_len >= KIRA_HUGEPAGE_SIZE
+ *             when mapped, and ring->capacity >= KIRA_MACH_TRAILER_RING_MIN.
+ * terminates: O(1)
+ * effects:    allocates KIRA_HUGE_TIER_2M arena via kira_huge_alloc_tier; mutates *ring.
+ */
+static kira_mach_err_t mach_trailer_ring_init(kira_mach_trailer_ring_t *ring,
+                                              uint32_t requested_slots) {
+    if (ring == NULL) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    memset(ring, 0, sizeof(*ring));
+
+    size_t min_bytes = (size_t)KIRA_MACH_TRAILER_RING_MIN * sizeof(kira_mach_trailer_slot_t);
+    size_t alloc_bytes = KIRA_HUGEPAGE_SIZE;
+    if (requested_slots > 0u) {
+        size_t req_bytes = (size_t)requested_slots * sizeof(kira_mach_trailer_slot_t);
+        if (req_bytes / sizeof(kira_mach_trailer_slot_t) != (size_t)requested_slots) {
+            return KIRA_MACH_ERR_MSG_SIZE;
+        }
+        if (req_bytes > alloc_bytes) {
+            alloc_bytes = req_bytes;
+        }
+    }
+    if (alloc_bytes < min_bytes) {
+        alloc_bytes = min_bytes;
+    }
+
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &ring->backing)) {
+        return KIRA_MACH_ERR_NOMEM;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->backing, alloc_bytes)) {
+        mach_trailer_ring_destroy(ring);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    size_t usable_bytes = (ring->backing.mapped_len > 0u) ? ring->backing.mapped_len : alloc_bytes;
+    size_t slot_count = usable_bytes / sizeof(kira_mach_trailer_slot_t);
+    if (slot_count < KIRA_MACH_TRAILER_RING_MIN || slot_count > (size_t)UINT32_MAX) {
+        mach_trailer_ring_destroy(ring);
+        return KIRA_MACH_ERR_NOMEM;
+    }
+
+    ring->slots = (kira_mach_trailer_slot_t *)ring->backing.ptr;
+    ring->capacity = (uint32_t)slot_count;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Validate and append a Mach message trailer event with monotonic rights & replay checks.
+ * requires:   ring != NULL, ring->slots != NULL, ring->capacity > 0, hdr != NULL, trailer != NULL.
+ * ensures:    on KIRA_MACH_OK, advances last_seqno and appends integrity-tagged slot;
+ *             on error, increments rejected_count and leaves sequence/slots unchanged.
+ * terminates: O(1)
+ * effects:    mutates *ring and one slot in ring->slots.
+ */
+static kira_mach_err_t mach_trailer_ring_record(kira_mach_trailer_ring_t *ring,
+                                                const kira_mach_msg_header_t *hdr,
+                                                const kira_mach_msg_trailer_v2_t *trailer,
+                                                size_t max_msg_bytes,
+                                                size_t max_ool_bytes,
+                                                uint32_t max_ool_count,
+                                                uint32_t allowed_rights_mask) {
+    if (ring == NULL || ring->slots == NULL || ring->capacity == 0u) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    kira_mach_err_t err = mach_trailer_validate_bounds(hdr, trailer, max_msg_bytes, max_ool_bytes,
+                                                       max_ool_count, allowed_rights_mask,
+                                                       ring->last_seqno);
+    if (err != KIRA_MACH_OK) {
+        if (ring->rejected_count < UINT32_MAX) {
+            ring->rejected_count++;
+        }
+        return err;
+    }
+    if (ring->count > 0u && hdr->msgh_remote_port == ring->last_port &&
+        (trailer->msgh_rights_mask & ~ring->last_rights_mask) != 0u) {
+        if (ring->rejected_count < UINT32_MAX) {
+            ring->rejected_count++;
+        }
+        return KIRA_MACH_ERR_NO_RIGHT;
+    }
+
+    uint32_t idx = ring->head % ring->capacity;
+    kira_mach_trailer_slot_t *slot = &ring->slots[idx];
+    slot->seqno = trailer->msgh_seqno;
+    slot->port_name = hdr->msgh_remote_port;
+    slot->rights_mask = trailer->msgh_rights_mask;
+    slot->msg_size = hdr->msgh_size;
+    slot->ool_count = trailer->msgh_ool_count;
+    slot->ool_bytes = trailer->msgh_ool_bytes;
+    slot->trailer_size = trailer->msgh_trailer_size;
+    slot->tag = mach_trailer_slot_tag(slot, ring->last_seqno);
+
+    ring->head = (idx + 1u) % ring->capacity;
+    if (ring->count < ring->capacity) {
+        ring->count++;
+    }
+    ring->last_seqno = trailer->msgh_seqno;
+    ring->last_port = hdr->msgh_remote_port;
+    ring->last_rights_mask = trailer->msgh_rights_mask;
+    return KIRA_MACH_OK;
+}
+
+/*
+ * Verify sequence monotonicity and integrity tags across all live slots in the trailer ring.
+ * requires:   ring != NULL, ring->slots != NULL, ring->capacity > 0.
+ * ensures:    returns KIRA_MACH_OK iff every stored slot has strictly increasing seqno and
+ *             matches its computed FNV-1a integrity tag; fails closed with KIRA_MACH_ERR_GUARD.
+ * terminates: O(min(ring->count, ring->capacity))
+ * effects:    none (read-only).
+ */
+static kira_mach_err_t mach_trailer_ring_verify(const kira_mach_trailer_ring_t *ring) {
+    if (ring == NULL || ring->slots == NULL || ring->capacity == 0u ||
+        ring->count > ring->capacity) {
+        return KIRA_MACH_ERR_INVALID;
+    }
+    if (ring->count == 0u) {
+        return (ring->last_seqno == 0u) ? KIRA_MACH_OK : KIRA_MACH_ERR_GUARD;
+    }
+    uint32_t start = (ring->head + ring->capacity - ring->count) % ring->capacity;
+    uint64_t prev_seq = 0u;
+    for (uint32_t i = 0u; i < ring->count; ++i) {
+        uint32_t idx = (start + i) % ring->capacity;
+        const kira_mach_trailer_slot_t *slot = &ring->slots[idx];
+        if (slot->seqno == 0u || slot->seqno <= prev_seq) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        if (slot->tag != mach_trailer_slot_tag(slot, prev_seq)) {
+            return KIRA_MACH_ERR_GUARD;
+        }
+        prev_seq = slot->seqno;
+    }
+    return (prev_seq == ring->last_seqno) ? KIRA_MACH_OK : KIRA_MACH_ERR_GUARD;
+}
+
+/*
+ * Focused selftest for Mach trailer/OOL bounds, monotonic rights, replay protection,
+ * and 2 MiB MADV_HUGEPAGE ring integrity verification.
+ * requires:   none
+ * ensures:    returns 0 iff all checks pass; negative error code otherwise.
+ * terminates: O(1)
+ * effects:    allocates and frees a temporary 2 MiB ring arena.
+ */
+static int mach_trailer_ring_selftest(void) {
+    kira_mach_trailer_ring_t ring;
+    if (mach_trailer_ring_init(&ring, 0u) != KIRA_MACH_OK) {
+        return -90;
+    }
+    if (!kira_huge_truss_buf_valid(&ring.backing, KIRA_HUGEPAGE_SIZE) ||
+        ring.capacity < KIRA_MACH_TRAILER_RING_MIN) {
+        mach_trailer_ring_destroy(&ring);
+        return -91;
+    }
+
+    const uint32_t base_rights = KIRA_MACH_RIGHT_SEND | KIRA_MACH_RIGHT_RECEIVE;
+    kira_mach_msg_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.msgh_size = (uint32_t)sizeof(hdr) + 16u;
+    hdr.msgh_remote_port = 0x201u;
+
+    kira_mach_msg_trailer_v2_t tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.msgh_trailer_type = KIRA_MACH_TRAILER_FORMAT_0;
+    tr.msgh_trailer_size = 16u;
+    tr.msgh_seqno = 10u;
+    tr.msgh_sender_pid = 1000u;
+    tr.msgh_ool_count = 1u;
+    tr.msgh_ool_bytes = 4096u;
+    tr.msgh_rights_mask = base_rights;
+
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_OK) {
+        mach_trailer_ring_destroy(&ring);
+        return -92;
+    }
+
+    /* Replay, regression, and zero seqno must fail closed */
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_GUARD) {
+        mach_trailer_ring_destroy(&ring);
+        return -93;
+    }
+    tr.msgh_seqno = 9u;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_GUARD) {
+        mach_trailer_ring_destroy(&ring);
+        return -94;
+    }
+    tr.msgh_seqno = 0u;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_GUARD) {
+        mach_trailer_ring_destroy(&ring);
+        return -95;
+    }
+
+    /* Oversized/unaligned header+trailer and inconsistent OOL must fail closed */
+    tr.msgh_seqno = 11u;
+    tr.msgh_trailer_size = KIRA_MACH_TRAILER_MAX_BYTES + 4u;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_MSG_SIZE) {
+        mach_trailer_ring_destroy(&ring);
+        return -96;
+    }
+    tr.msgh_trailer_size = 16u;
+    tr.msgh_ool_count = 0u;
+    tr.msgh_ool_bytes = 64u;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_INVALID) {
+        mach_trailer_ring_destroy(&ring);
+        return -97;
+    }
+
+    /* Monotonic rights attenuation accepted; escalation on same port rejected */
+    tr.msgh_ool_count = 0u;
+    tr.msgh_ool_bytes = 0u;
+    tr.msgh_rights_mask = KIRA_MACH_RIGHT_SEND;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_OK) {
+        mach_trailer_ring_destroy(&ring);
+        return -98;
+    }
+    tr.msgh_seqno = 12u;
+    tr.msgh_rights_mask = base_rights;
+    if (mach_trailer_ring_record(&ring, &hdr, &tr, 1024u, 65536u, 8u, base_rights) != KIRA_MACH_ERR_NO_RIGHT) {
+        mach_trailer_ring_destroy(&ring);
+        return -99;
+    }
+
+    /* Integrity verification and tamper detection */
+    if (mach_trailer_ring_verify(&ring) != KIRA_MACH_OK || ring.rejected_count != 6u) {
+        mach_trailer_ring_destroy(&ring);
+        return -100;
+    }
+    ring.slots[0].ool_bytes ^= 0x10u;
+    if (mach_trailer_ring_verify(&ring) != KIRA_MACH_ERR_GUARD) {
+        mach_trailer_ring_destroy(&ring);
+        return -101;
+    }
+    ring.slots[0].ool_bytes ^= 0x10u;
+    if (mach_trailer_ring_verify(&ring) != KIRA_MACH_OK) {
+        mach_trailer_ring_destroy(&ring);
+        return -102;
+    }
+
+    mach_trailer_ring_destroy(&ring);
+    return (ring.backing.ptr == NULL) ? 0 : -103;
+}
+
 /*
  * Run Mach bridge, HugePage arena, generation tag, IPC/trap, and validation selftest.
  * requires:   none
@@ -4609,6 +5003,10 @@ int kira_mach_bridge_selftest(void) {
     int eg_rc = mach_epoch_guard_audit_selftest();
     if (eg_rc != 0) {
         return eg_rc;
+    }
+    int tr_rc = mach_trailer_ring_selftest();
+    if (tr_rc != 0) {
+        return tr_rc;
     }
     return 0;
 }

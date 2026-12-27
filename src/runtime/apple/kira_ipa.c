@@ -637,6 +637,150 @@ static int ipa_verify_bundle_codesign_presence(const uint8_t *ipa_buf, size_t ip
     return KIRA_IPA_ERR_BAD_CODESIG;
 }
 
+/*
+ * Contract: ipa_is_forbidden_zip_attr
+ *   requires:   none.
+ *   ensures:    returns true iff ZIP Central Directory version-made-by and external
+ *               attributes encode a symlink, FIFO, char/block device, socket,
+ *               unrecognized POSIX special file type on Unix/Darwin hosts, or
+ *               a Windows/NTFS reparse point (0x0400).
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool ipa_is_forbidden_zip_attr(uint16_t ver_made, uint32_t ext_attr) {
+    uint8_t host_os = (uint8_t)(ver_made >> 8);
+    uint16_t posix_type = (uint16_t)((ext_attr >> 16) & 0xF000U);
+
+    if (posix_type == 0xA000U || posix_type == 0x1000U ||
+        posix_type == 0x2000U || posix_type == 0x6000U ||
+        posix_type == 0xC000U) {
+        return true;
+    }
+    if ((host_os == 3U || host_os == 19U) &&
+        posix_type != 0U && posix_type != 0x8000U && posix_type != 0x4000U) {
+        return true;
+    }
+    if ((host_os == 0U || host_os == 10U || host_os == 11U || host_os == 14U) &&
+        (ext_attr & 0x0400U) != 0U) {
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Contract: ipa_verify_payload_exec_binding
+ *   requires:   info != NULL, cf_bundle_exec != NULL.
+ *   ensures:    returns KIRA_IPA_OK iff info records both Info.plist and executable,
+ *               info->app_name and cf_bundle_exec are safe single path components,
+ *               info->info_plist_path equals "Payload/<app>.app/Info.plist",
+ *               info->exec_path equals "Payload/<app>.app/<cf_bundle_exec>",
+ *               and both full paths pass kira_ipa_is_safe_entry; otherwise returns
+ *               a negative KIRA_IPA_ERR_* code.
+ *   terminates: O(KIRA_IPA_PATH_MAX)
+ *   effects:    none (pure)
+ */
+static int ipa_verify_payload_exec_binding(const kira_ipa_info_t *info,
+                                           const char *cf_bundle_exec) {
+    char expected_plist[KIRA_IPA_PATH_MAX];
+    char expected_exec[KIRA_IPA_PATH_MAX];
+    size_t app_len;
+    size_t exec_len;
+    size_t plist_len;
+    size_t full_exec_len;
+    size_t i;
+
+    if (!info || !cf_bundle_exec) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (!info->has_info_plist) {
+        return KIRA_IPA_ERR_NO_INFO_PLIST;
+    }
+    if (!info->has_executable) {
+        return KIRA_IPA_ERR_NO_EXECUTABLE;
+    }
+    app_len = strnlen(info->app_name, KIRA_IPA_APP_NAME_MAX);
+    exec_len = strnlen(cf_bundle_exec, KIRA_IPA_APP_NAME_MAX);
+    if (app_len == 0U || app_len >= KIRA_IPA_APP_NAME_MAX ||
+        exec_len == 0U || exec_len >= KIRA_IPA_APP_NAME_MAX) {
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+    if (strcmp(cf_bundle_exec, ".") == 0 || strcmp(cf_bundle_exec, "..") == 0) {
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+    for (i = 0U; i < exec_len; i++) {
+        uint8_t c = (uint8_t)cf_bundle_exec[i];
+        if (c == '/' || c == '\\' || c == ':' || c < 0x20U || c == 0x7FU) {
+            return KIRA_IPA_ERR_ZIP_SLIP;
+        }
+    }
+    /* "Payload/" (8) + app + ".app/Info.plist" (15) */
+    plist_len = 8U + app_len + 15U;
+    /* "Payload/" (8) + app + ".app/" (5) + exec */
+    full_exec_len = 8U + app_len + 5U + exec_len;
+    if (plist_len >= sizeof(expected_plist) || full_exec_len >= sizeof(expected_exec)) {
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+
+    memcpy(expected_plist, "Payload/", 8U);
+    memcpy(expected_plist + 8U, info->app_name, app_len);
+    memcpy(expected_plist + 8U + app_len, ".app/Info.plist", 15U);
+    expected_plist[plist_len] = '\0';
+
+    memcpy(expected_exec, "Payload/", 8U);
+    memcpy(expected_exec + 8U, info->app_name, app_len);
+    memcpy(expected_exec + 8U + app_len, ".app/", 5U);
+    memcpy(expected_exec + 8U + app_len + 5U, cf_bundle_exec, exec_len);
+    expected_exec[full_exec_len] = '\0';
+
+    if (!kira_ipa_is_safe_entry((const uint8_t *)expected_plist, plist_len) ||
+        !kira_ipa_is_safe_entry((const uint8_t *)expected_exec, full_exec_len)) {
+        return KIRA_IPA_ERR_ZIP_SLIP;
+    }
+    if (strncmp(info->info_plist_path, expected_plist, sizeof(expected_plist)) != 0) {
+        return KIRA_IPA_ERR_NO_INFO_PLIST;
+    }
+    if (strncmp(info->exec_path, expected_exec, sizeof(expected_exec)) != 0) {
+        return KIRA_IPA_ERR_NO_EXECUTABLE;
+    }
+    return KIRA_IPA_OK;
+}
+
+/*
+ * Contract: ipa_stage_verify_huge_window
+ *   requires:   src != NULL, len > 0, len <= KIRA_IPA_EXTRACT_MAX_BYTES, out_digest != NULL.
+ *   ensures:    stages src[0..len) into a 2 MiB-aligned MADV_HUGEPAGE arena obtained
+ *               via kira_huge_alloc_tier (no 4 MiB cap), verifies arena alignment,
+ *               writes deterministic FNV-1a-64 digest of staged bytes to *out_digest,
+ *               and releases the arena before returning.
+ *   terminates: O(len)
+ *   effects:    allocates and frees a temporary hugepage arena; writes *out_digest.
+ */
+static int ipa_stage_verify_huge_window(const uint8_t *src, size_t len,
+                                        uint64_t *out_digest) {
+    kira_huge_buf_t arena;
+    size_t cap = 0U;
+
+    if (out_digest) {
+        *out_digest = 0ULL;
+    }
+    if (!src || !out_digest || len == 0U) {
+        return KIRA_IPA_ERR_ARGS;
+    }
+    if (len > KIRA_IPA_EXTRACT_MAX_BYTES) {
+        return KIRA_IPA_ERR_ZIP_BOMB;
+    }
+    if (!alloc_huge_stage_arena(len, &arena, &cap) ||
+        cap < len ||
+        !ipa_staging_is_hugepage_aligned(&arena, len)) {
+        kira_huge_free(&arena);
+        return KIRA_IPA_ERR_OOM;
+    }
+    memcpy(arena.ptr, src, len);
+    *out_digest = ipa_fnv1a64_bytes((const uint8_t *)arena.ptr, len);
+    kira_huge_free(&arena);
+    return KIRA_IPA_OK;
+}
+
 typedef struct {
     uint32_t        *slots;           /* stores cdfh_off + 1 (0 = empty) */
     uint32_t         stack_slots[128U];
@@ -1097,13 +1241,8 @@ static int scan_buffer_impl(const uint8_t *buf, size_t len,
         }
         host_os = (uint8_t)(ver_made >> 8);
         posix_type = (uint16_t)((ext_attr >> 16) & 0xF000U);
-        if (posix_type == 0xA000U || posix_type == 0x1000U ||
-            posix_type == 0x2000U || posix_type == 0x6000U ||
-            posix_type == 0xC000U ||
-            ((host_os == 3U || host_os == 19U) &&
-             posix_type != 0U && posix_type != 0x8000U && posix_type != 0x4000U) ||
-            ((host_os == 0U || host_os == 10U || host_os == 11U || host_os == 14U) &&
-             (ext_attr & 0x0400U) != 0U)) {
+        (void)host_os;
+        if (ipa_is_forbidden_zip_attr(ver_made, ext_attr)) {
             memset(out, 0, sizeof(*out));
             kira_ipa_cd_index_free(cd_index); ipa_dup_table_free(&dup_tbl);
             return KIRA_IPA_ERR_ZIP_SLIP;
@@ -2376,6 +2515,14 @@ int kira_ipa_prepare_launch(const uint8_t *ipa_buf, size_t ipa_len,
     out_bundle->ipa_info.exec_uncomp_size = exec_entry->uncomp_size;
     out_bundle->ipa_info.exec_method      = exec_entry->method;
     out_bundle->ipa_info.has_executable   = true;
+
+    rc = ipa_verify_payload_exec_binding(&out_bundle->ipa_info,
+                                         out_bundle->cf_bundle_executable);
+    if (rc != KIRA_IPA_OK) {
+        kira_ipa_cd_index_free(&cd_index);
+        kira_ipa_staged_bundle_free(out_bundle);
+        return rc;
+    }
 
     kira_ipa_cd_index_free(&cd_index);
 
@@ -4882,6 +5029,57 @@ int kira_ipa_loader_selftest(void) {
                                         &arena, &out_len, NULL, NULL) != KIRA_IPA_ERR_ZIP_BOMB ||
             arena.ptr != NULL || out_len != 0U) {
             return -21;
+        }
+    }
+
+    /* Symlink/special-file attr rejection, Payload/<App>.app binding, and 2 MiB staging digest */
+    {
+        kira_ipa_info_t bind_info;
+        uint8_t sample_payload[64];
+        uint64_t staged_digest = 0ULL;
+
+        /* Unix symlink (0xA000), FIFO (0x1000), Windows reparse (0x0400) must fail closed;
+         * regular file (0x8000) and directory (0x4000) must pass. */
+        if (!ipa_is_forbidden_zip_attr((uint16_t)(3U << 8), 0xA000U << 16) ||
+            !ipa_is_forbidden_zip_attr((uint16_t)(19U << 8), 0xA000U << 16) ||
+            !ipa_is_forbidden_zip_attr((uint16_t)(3U << 8), 0x1000U << 16) ||
+            !ipa_is_forbidden_zip_attr((uint16_t)(10U << 8), 0x0400U) ||
+            ipa_is_forbidden_zip_attr((uint16_t)(3U << 8), 0x8000U << 16) ||
+            ipa_is_forbidden_zip_attr((uint16_t)(3U << 8), 0x4000U << 16)) {
+            return -22;
+        }
+
+        /* Payload/<App>.app executable <-> Info.plist binding verification */
+        memset(&bind_info, 0, sizeof(bind_info));
+        bind_info.has_info_plist = true;
+        bind_info.has_executable = true;
+        copy_str(bind_info.app_name, sizeof(bind_info.app_name), "Demo");
+        copy_str(bind_info.info_plist_path, sizeof(bind_info.info_plist_path),
+                 "Payload/Demo.app/Info.plist");
+        copy_str(bind_info.exec_path, sizeof(bind_info.exec_path),
+                 "Payload/Demo.app/DemoBin");
+        if (ipa_verify_payload_exec_binding(&bind_info, "DemoBin") != KIRA_IPA_OK ||
+            ipa_verify_payload_exec_binding(&bind_info, "OtherBin") != KIRA_IPA_ERR_NO_EXECUTABLE ||
+            ipa_verify_payload_exec_binding(&bind_info, "../Evil") != KIRA_IPA_ERR_ZIP_SLIP ||
+            ipa_verify_payload_exec_binding(&bind_info, "sub/DemoBin") != KIRA_IPA_ERR_ZIP_SLIP) {
+            return -23;
+        }
+        copy_str(bind_info.info_plist_path, sizeof(bind_info.info_plist_path),
+                 "Payload/Other.app/Info.plist");
+        if (ipa_verify_payload_exec_binding(&bind_info, "DemoBin") != KIRA_IPA_ERR_NO_INFO_PLIST) {
+            return -24;
+        }
+
+        /* 2 MiB MADV_HUGEPAGE staging verification & deterministic FNV-1a-64 digest */
+        memset(sample_payload, 0x5AU, sizeof(sample_payload));
+        if (ipa_stage_verify_huge_window(sample_payload, sizeof(sample_payload),
+                                         &staged_digest) != KIRA_IPA_OK ||
+            staged_digest != ipa_fnv1a64_bytes(sample_payload, sizeof(sample_payload)) ||
+            ipa_stage_verify_huge_window(sample_payload, KIRA_IPA_EXTRACT_MAX_BYTES + 1U,
+                                         &staged_digest) != KIRA_IPA_ERR_ZIP_BOMB ||
+            ipa_stage_verify_huge_window(NULL, sizeof(sample_payload),
+                                         &staged_digest) != KIRA_IPA_ERR_ARGS) {
+            return -25;
         }
     }
 

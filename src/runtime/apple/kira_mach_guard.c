@@ -3515,6 +3515,474 @@ static bool mg_gp_verify_digest_chain(const mg_gp_arena_t *arena,
 }
 
 /*
+ * Exception port authorization & trap rate-limit gate.
+ * Backed by a 2 MiB+ MADV_HUGEPAGE ring via kira_huge_alloc_tier (no 4 MiB cap),
+ * enforcing strict monotonic timestamps, domain/entitlement/rights gates on
+ * Mach exception masks, per-window rate limiting, and chained FNV-1a64 digests.
+ */
+#define KIRA_MG_EXCPORT_MAGIC          0x4B4D474550525431ULL /* "KMGEPRT1" */
+#define KIRA_MG_EXCPORT_VERSION        1U
+#define KIRA_MG_EXCPORT_FNV64_OFFSET   14695981039346656037ULL
+#define KIRA_MG_EXCPORT_FNV64_PRIME    1099511628211ULL
+
+/* Mach exception mask bits (modeled in pure ISO C11) */
+#define KIRA_MG_EXCM_BAD_ACCESS        (1U << 0)
+#define KIRA_MG_EXCM_BAD_INSTRUCTION   (1U << 1)
+#define KIRA_MG_EXCM_ARITHMETIC        (1U << 2)
+#define KIRA_MG_EXCM_SOFTWARE          (1U << 3)
+#define KIRA_MG_EXCM_BREAKPOINT        (1U << 4)
+#define KIRA_MG_EXCM_RESOURCE          (1U << 5)
+#define KIRA_MG_EXCM_GUARD             (1U << 6)
+#define KIRA_MG_EXCM_CORPSE_NOTIFY     (1U << 7)
+#define KIRA_MG_EXCM_ALL               0xFFU
+#define KIRA_MG_EXCM_PRIVILEGED        (KIRA_MG_EXCM_RESOURCE | KIRA_MG_EXCM_GUARD | KIRA_MG_EXCM_CORPSE_NOTIFY)
+
+/* Exception behavior flags */
+#define KIRA_MG_EXCB_DEFAULT           1U
+#define KIRA_MG_EXCB_STATE             2U
+#define KIRA_MG_EXCB_STATE_IDENTITY    3U
+#define KIRA_MG_EXCB_MAX               3U
+
+/* Rejection reason codes recorded in the chained audit ring */
+#define KIRA_MG_EXCP_RSN_ALLOW         0U
+#define KIRA_MG_EXCP_RSN_INVALID_ARG   1U
+#define KIRA_MG_EXCP_RSN_TIME_REGRESS  2U
+#define KIRA_MG_EXCP_RSN_DOMAIN_DENY   3U
+#define KIRA_MG_EXCP_RSN_RIGHTS_DENY   4U
+#define KIRA_MG_EXCP_RSN_RATE_LIMITED  5U
+
+typedef struct mg_exc_port_req {
+    uint64_t ts_ns;
+    uint32_t port_name;
+    uint32_t exc_mask;
+    uint32_t behavior;
+    uint32_t held_rights;
+    uint32_t required_rights;
+    uint32_t caller_domain;
+    uint32_t entitlements;
+} mg_exc_port_req_t;
+
+typedef struct mg_exc_port_audit_entry {
+    uint64_t seq_id;
+    uint64_t ts_ns;
+    uint64_t prev_digest;
+    uint64_t digest;
+    uint32_t port_name;
+    uint32_t exc_mask;
+    uint32_t behavior;
+    uint32_t caller_domain;
+    uint32_t verdict;
+    uint32_t reason;
+} mg_exc_port_audit_entry_t;
+
+typedef struct mg_exc_port_ring_hdr {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t reserved;
+    uint64_t arena_bytes;
+    uint64_t window_duration_ns;
+    uint64_t window_start_ns;
+    uint64_t last_ts_ns;
+    uint64_t next_seq_id;
+    uint64_t genesis_digest;
+    uint64_t anchor_digest;
+    uint64_t tail_digest;
+    uint32_t max_per_window;
+    uint32_t window_count;
+    uint32_t capacity;
+    uint32_t head;
+    uint32_t count;
+    uint32_t allow_count;
+    uint32_t deny_count;
+    uint32_t rate_limit_count;
+} mg_exc_port_ring_hdr_t;
+
+typedef struct mg_exc_port_ring {
+    kira_huge_buf_t buf;
+    uint64_t        usable_bytes;
+} mg_exc_port_ring_t;
+
+/*
+ * Contract: mg_exc_port_fnv64_u32
+ *   requires:   none
+ *   ensures:    folds all 4 little-endian bytes of v into FNV-1a64 state h and
+ *               returns the updated digest.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t mg_exc_port_fnv64_u32(uint64_t h, uint32_t v) {
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        h ^= (uint64_t)((v >> (i * 8U)) & 0xFFU);
+        h *= KIRA_MG_EXCPORT_FNV64_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Contract: mg_exc_port_fnv64_u64
+ *   requires:   none
+ *   ensures:    folds all 8 little-endian bytes of v into FNV-1a64 state h and
+ *               returns the updated digest.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t mg_exc_port_fnv64_u64(uint64_t h, uint64_t v) {
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        h ^= ((v >> (i * 8U)) & 0xFFULL);
+        h *= KIRA_MG_EXCPORT_FNV64_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Contract: mg_exc_port_compute_digest
+ *   requires:   entry != NULL
+ *   ensures:    computes the chained FNV-1a64 digest over prev_digest and every
+ *               immutable field of *entry with no padding dependence.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint64_t mg_exc_port_compute_digest(uint64_t prev_digest,
+                                           const mg_exc_port_audit_entry_t *entry) {
+    if (entry == NULL) {
+        return 0ULL;
+    }
+    uint64_t h = mg_exc_port_fnv64_u64(KIRA_MG_EXCPORT_FNV64_OFFSET, prev_digest);
+    h = mg_exc_port_fnv64_u64(h, entry->seq_id);
+    h = mg_exc_port_fnv64_u64(h, entry->ts_ns);
+    h = mg_exc_port_fnv64_u32(h, entry->port_name);
+    h = mg_exc_port_fnv64_u32(h, entry->exc_mask);
+    h = mg_exc_port_fnv64_u32(h, entry->behavior);
+    h = mg_exc_port_fnv64_u32(h, entry->caller_domain);
+    h = mg_exc_port_fnv64_u32(h, entry->verdict);
+    h = mg_exc_port_fnv64_u32(h, entry->reason);
+    return h;
+}
+
+/*
+ * Contract: mg_exc_port_ring_hdr_ro
+ *   requires:   ring may be NULL
+ *   ensures:    returns a validated const pointer to the ring header iff *ring
+ *               is initialized, truss-valid, and has consistent capacity/bounds;
+ *               returns NULL otherwise.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static const mg_exc_port_ring_hdr_t *mg_exc_port_ring_hdr_ro(
+    const mg_exc_port_ring_t *ring) {
+    if (ring == NULL || ring->buf.ptr == NULL) {
+        return NULL;
+    }
+    if (ring->usable_bytes < sizeof(mg_exc_port_ring_hdr_t) ||
+        ring->usable_bytes > (uint64_t)SIZE_MAX) {
+        return NULL;
+    }
+    if (ring->buf.mapped_len > 0U &&
+        ring->usable_bytes > (uint64_t)ring->buf.mapped_len) {
+        return NULL;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->buf, (size_t)ring->usable_bytes) ||
+        !kira_huge_truss_range_valid(ring->buf.ptr, (size_t)ring->usable_bytes)) {
+        return NULL;
+    }
+    const mg_exc_port_ring_hdr_t *hdr =
+        (const mg_exc_port_ring_hdr_t *)ring->buf.ptr;
+    if (hdr->magic != KIRA_MG_EXCPORT_MAGIC ||
+        hdr->version != KIRA_MG_EXCPORT_VERSION ||
+        hdr->window_duration_ns == 0ULL ||
+        hdr->max_per_window == 0U ||
+        hdr->arena_bytes < sizeof(mg_exc_port_ring_hdr_t) ||
+        hdr->arena_bytes > ring->usable_bytes ||
+        hdr->capacity == 0U ||
+        hdr->count > hdr->capacity ||
+        hdr->head >= hdr->capacity) {
+        return NULL;
+    }
+    uint64_t payload_bytes = hdr->arena_bytes - (uint64_t)sizeof(mg_exc_port_ring_hdr_t);
+    uint64_t max_slots = payload_bytes / (uint64_t)sizeof(mg_exc_port_audit_entry_t);
+    if ((uint64_t)hdr->capacity > max_slots) {
+        return NULL;
+    }
+    return hdr;
+}
+
+/*
+ * Contract: mg_exc_port_ring_destroy
+ *   requires:   ring may be NULL
+ *   ensures:    releases the backing hugepage/heap allocation and zeroes *ring.
+ *   terminates: O(1)
+ *   effects:    frees ring->buf and clears *ring
+ */
+static void mg_exc_port_ring_destroy(mg_exc_port_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->buf);
+    ring->usable_bytes = 0ULL;
+}
+
+/*
+ * Contract: mg_exc_port_ring_init
+ *   requires:   ring != NULL, window_duration_ns > 0, max_per_window > 0
+ *   ensures:    allocates at least max(min_bytes, 2 MiB) aligned to
+ *               KIRA_HUGE_TIER_2M via kira_huge_alloc_tier (no 4 MiB cap),
+ *               initializes the ring header and genesis FNV-1a64 digest, and
+ *               returns 0 on success or -1 on failure.
+ *   terminates: O(1) allocation
+ *   effects:    allocates ring->buf and writes header into backing memory
+ */
+static int mg_exc_port_ring_init(mg_exc_port_ring_t *ring,
+                                 size_t min_bytes,
+                                 uint64_t window_duration_ns,
+                                 uint32_t max_per_window) {
+    if (ring == NULL || window_duration_ns == 0ULL || max_per_window == 0U) {
+        return -1;
+    }
+    memset(ring, 0, sizeof(*ring));
+
+    size_t req_bytes = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    size_t aligned_bytes = kira_huge_align_up(req_bytes, KIRA_HUGEPAGE_SIZE);
+    if (aligned_bytes == 0U) {
+        return -1;
+    }
+
+    if (!kira_huge_alloc_tier(aligned_bytes, KIRA_HUGE_TIER_2M, true, &ring->buf)) {
+        return -1;
+    }
+    if (!kira_huge_truss_buf_valid(&ring->buf, aligned_bytes)) {
+        kira_huge_free(&ring->buf);
+        return -1;
+    }
+
+    size_t usable = (ring->buf.mapped_len > 0U) ? ring->buf.mapped_len : aligned_bytes;
+    if (usable < sizeof(mg_exc_port_ring_hdr_t) + sizeof(mg_exc_port_audit_entry_t)) {
+        kira_huge_free(&ring->buf);
+        return -1;
+    }
+
+    uint64_t payload_bytes = (uint64_t)(usable - sizeof(mg_exc_port_ring_hdr_t));
+    uint64_t slots = payload_bytes / (uint64_t)sizeof(mg_exc_port_audit_entry_t);
+    if (slots == 0ULL) {
+        kira_huge_free(&ring->buf);
+        return -1;
+    }
+    uint32_t cap = (slots > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)slots;
+
+    uint64_t genesis = mg_exc_port_fnv64_u64(KIRA_MG_EXCPORT_FNV64_OFFSET,
+                                             KIRA_MG_EXCPORT_MAGIC);
+    genesis = mg_exc_port_fnv64_u32(genesis, max_per_window);
+    genesis = mg_exc_port_fnv64_u64(genesis, window_duration_ns);
+
+    mg_exc_port_ring_hdr_t *hdr = (mg_exc_port_ring_hdr_t *)ring->buf.ptr;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = KIRA_MG_EXCPORT_MAGIC;
+    hdr->version = KIRA_MG_EXCPORT_VERSION;
+    hdr->arena_bytes = (uint64_t)usable;
+    hdr->window_duration_ns = window_duration_ns;
+    hdr->max_per_window = max_per_window;
+    hdr->next_seq_id = 1ULL;
+    hdr->genesis_digest = genesis;
+    hdr->anchor_digest = genesis;
+    hdr->tail_digest = genesis;
+    hdr->capacity = cap;
+
+    ring->usable_bytes = (uint64_t)usable;
+    return 0;
+}
+
+/*
+ * Contract: mg_exc_port_append_audit
+ *   requires:   hdr != NULL, ring != NULL
+ *   ensures:    appends a chained FNV-1a64 audit entry to the ring buffer,
+ *               advancing anchor_digest when overwriting the oldest entry so
+ *               the retained ring remains verifiable.
+ *   terminates: O(1)
+ *   effects:    mutates ring entries and header counters/digests
+ */
+static void mg_exc_port_append_audit(mg_exc_port_ring_t *ring,
+                                     mg_exc_port_ring_hdr_t *hdr,
+                                     const mg_exc_port_req_t *req,
+                                     kira_mg_verdict_t verdict,
+                                     uint32_t reason) {
+    uint8_t *base = (uint8_t *)ring->buf.ptr;
+    mg_exc_port_audit_entry_t *entries =
+        (mg_exc_port_audit_entry_t *)(base + sizeof(mg_exc_port_ring_hdr_t));
+
+    if (hdr->count == hdr->capacity) {
+        hdr->anchor_digest = entries[hdr->head].digest;
+    }
+
+    mg_exc_port_audit_entry_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.seq_id = hdr->next_seq_id++;
+    ev.ts_ns = (req != NULL) ? req->ts_ns : 0ULL;
+    ev.prev_digest = hdr->tail_digest;
+    ev.port_name = (req != NULL) ? req->port_name : 0U;
+    ev.exc_mask = (req != NULL) ? req->exc_mask : 0U;
+    ev.behavior = (req != NULL) ? req->behavior : 0U;
+    ev.caller_domain = (req != NULL) ? req->caller_domain : 0U;
+    ev.verdict = (uint32_t)verdict;
+    ev.reason = reason;
+    ev.digest = mg_exc_port_compute_digest(ev.prev_digest, &ev);
+
+    entries[hdr->head] = ev;
+    hdr->tail_digest = ev.digest;
+    hdr->head = (hdr->head + 1U) % hdr->capacity;
+    if (hdr->count < hdr->capacity) {
+        hdr->count++;
+    }
+    if (verdict == KIRA_MG_ALLOW) {
+        hdr->allow_count++;
+    } else {
+        hdr->deny_count++;
+        if (reason == KIRA_MG_EXCP_RSN_RATE_LIMITED) {
+            hdr->rate_limit_count++;
+        }
+    }
+}
+
+/*
+ * Contract: mg_exc_port_authorize_and_record
+ *   requires:   ring initialized; req may be NULL (fails closed)
+ *   ensures:    validates strict monotonic timestamp (ts_ns > 0 and
+ *               ts_ns >= last_ts_ns), port/mask/behavior/entitlement/domain
+ *               bounds, port rights, and per-window rate limit fail-closed;
+ *               records every decision in the chained FNV-1a64 audit ring.
+ *   terminates: O(1)
+ *   effects:    updates ring rate-limit window, timestamps, counters, and audit log
+ */
+static kira_mg_verdict_t mg_exc_port_authorize_and_record(
+    mg_exc_port_ring_t *ring,
+    const mg_exc_port_req_t *req) {
+    if (mg_exc_port_ring_hdr_ro(ring) == NULL) {
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+    mg_exc_port_ring_hdr_t *hdr = (mg_exc_port_ring_hdr_t *)ring->buf.ptr;
+
+    if (req == NULL) {
+        mg_exc_port_append_audit(ring, hdr, NULL, KIRA_MG_DENY_EXC_GUARD,
+                                 KIRA_MG_EXCP_RSN_INVALID_ARG);
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    if (req->ts_ns == 0ULL || req->ts_ns < hdr->last_ts_ns) {
+        mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_DENY_EXC_GUARD,
+                                 KIRA_MG_EXCP_RSN_TIME_REGRESS);
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    if (req->port_name == 0U ||
+        req->exc_mask == 0U ||
+        (req->exc_mask & ~KIRA_MG_EXCM_ALL) != 0U ||
+        req->behavior == 0U ||
+        req->behavior > KIRA_MG_EXCB_MAX ||
+        req->caller_domain == 0U ||
+        (req->caller_domain & ~KIRA_MG_DOMAIN_ALL) != 0U ||
+        (req->entitlements & ~KIRA_MG_ENT_ALL) != 0U) {
+        hdr->last_ts_ns = req->ts_ns;
+        mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_DENY_EXC_GUARD,
+                                 KIRA_MG_EXCP_RSN_INVALID_ARG);
+        return KIRA_MG_DENY_EXC_GUARD;
+    }
+
+    if ((req->exc_mask & KIRA_MG_EXCM_PRIVILEGED) != 0U) {
+        bool trusted_domain =
+            (req->caller_domain &
+             (KIRA_MG_DOMAIN_SIP_SYSTEM | KIRA_MG_DOMAIN_SEP_ENCLAVE)) != 0U;
+        bool has_platform = (req->entitlements & KIRA_MG_ENT_PLATFORM_BINARY) != 0U;
+        if (!trusted_domain && !has_platform) {
+            hdr->last_ts_ns = req->ts_ns;
+            mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_DENY_ENTITLEMENT,
+                                     KIRA_MG_EXCP_RSN_DOMAIN_DENY);
+            return KIRA_MG_DENY_ENTITLEMENT;
+        }
+    }
+
+    if (kira_mach_guard_check_port_rights(req->held_rights,
+                                          req->required_rights) != KIRA_MG_ALLOW) {
+        hdr->last_ts_ns = req->ts_ns;
+        mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_DENY_RIGHTS,
+                                 KIRA_MG_EXCP_RSN_RIGHTS_DENY);
+        return KIRA_MG_DENY_RIGHTS;
+    }
+
+    if (hdr->window_start_ns == 0ULL ||
+        (req->ts_ns - hdr->window_start_ns) >= hdr->window_duration_ns) {
+        hdr->window_start_ns = req->ts_ns;
+        hdr->window_count = 0U;
+    }
+    if (hdr->window_count >= hdr->max_per_window) {
+        hdr->last_ts_ns = req->ts_ns;
+        mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_DENY_ANOMALY,
+                                 KIRA_MG_EXCP_RSN_RATE_LIMITED);
+        return KIRA_MG_DENY_ANOMALY;
+    }
+
+    hdr->last_ts_ns = req->ts_ns;
+    hdr->window_count++;
+    mg_exc_port_append_audit(ring, hdr, req, KIRA_MG_ALLOW,
+                             KIRA_MG_EXCP_RSN_ALLOW);
+    return KIRA_MG_ALLOW;
+}
+
+/*
+ * Contract: mg_exc_port_verify_chain
+ *   requires:   ring may be NULL; out_verified may be NULL
+ *   ensures:    replays the chained FNV-1a64 digest across all retained audit
+ *               entries from anchor_digest to tail_digest, verifying strict
+ *               sequence ID ordering; returns true iff intact.
+ *   terminates: O(count)
+ *   effects:    optionally writes *out_verified
+ */
+static bool mg_exc_port_verify_chain(const mg_exc_port_ring_t *ring,
+                                     uint32_t *out_verified) {
+    if (out_verified != NULL) {
+        *out_verified = 0U;
+    }
+    const mg_exc_port_ring_hdr_t *hdr = mg_exc_port_ring_hdr_ro(ring);
+    if (hdr == NULL) {
+        return false;
+    }
+    if (hdr->count == 0U) {
+        return (hdr->tail_digest == hdr->anchor_digest) &&
+               (hdr->anchor_digest == hdr->genesis_digest);
+    }
+
+    const uint8_t *base = (const uint8_t *)ring->buf.ptr;
+    const mg_exc_port_audit_entry_t *entries =
+        (const mg_exc_port_audit_entry_t *)(base + sizeof(mg_exc_port_ring_hdr_t));
+
+    uint32_t start_idx = (hdr->count < hdr->capacity) ? 0U : hdr->head;
+    uint64_t expected_prev = hdr->anchor_digest;
+    uint64_t prev_seq = 0ULL;
+
+    for (uint32_t i = 0U; i < hdr->count; ++i) {
+        uint32_t phys = (uint32_t)(((uint64_t)start_idx + (uint64_t)i) %
+                                   (uint64_t)hdr->capacity);
+        const mg_exc_port_audit_entry_t *ev = &entries[phys];
+        if (ev->prev_digest != expected_prev) {
+            return false;
+        }
+        if (i > 0U && ev->seq_id <= prev_seq) {
+            return false;
+        }
+        if (mg_exc_port_compute_digest(ev->prev_digest, ev) != ev->digest) {
+            return false;
+        }
+        expected_prev = ev->digest;
+        prev_seq = ev->seq_id;
+    }
+
+    if (expected_prev != hdr->tail_digest) {
+        return false;
+    }
+    if (out_verified != NULL) {
+        *out_verified = hdr->count;
+    }
+    return true;
+}
+
+/*
  * Contract: kira_mach_guard_selftest
  *   requires:   none
  *   ensures:    verifies all MachGuard subsystems (traps, BSD, port rights &
@@ -4423,6 +4891,85 @@ int kira_mach_guard_selftest(void) {
         return -131;
     }
     kira_mach_guard_arena_destroy(&exc_arena);
+
+    /* 22. Exception port authorization & rate-limit gate (6 MiB HugePage ring, no 4 MiB cap) */
+    mg_exc_port_ring_t ep_ring;
+    if (mg_exc_port_ring_init(&ep_ring, 3U * KIRA_HUGEPAGE_SIZE, 1000000ULL, 2U) != 0 ||
+        ep_ring.usable_bytes < 3U * KIRA_HUGEPAGE_SIZE ||
+        mg_exc_port_ring_hdr_ro(&ep_ring) == NULL) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -132;
+    }
+
+    mg_exc_port_req_t ep_req = {
+        .ts_ns = 1000ULL,
+        .port_name = 0x505U,
+        .exc_mask = KIRA_MG_EXCM_BAD_ACCESS,
+        .behavior = KIRA_MG_EXCB_STATE,
+        .held_rights = KIRA_MPORT_RIGHT_SEND | KIRA_MPORT_RIGHT_RECEIVE,
+        .required_rights = KIRA_MPORT_RIGHT_SEND,
+        .caller_domain = KIRA_MG_DOMAIN_APP_SANDBOX,
+        .entitlements = KIRA_MG_ENT_NONE
+    };
+    /* Valid first and second requests within window */
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_ALLOW) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -133;
+    }
+    ep_req.ts_ns = 2000ULL;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_ALLOW) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -134;
+    }
+    /* Third request inside same window hits rate limit */
+    ep_req.ts_ns = 3000ULL;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_DENY_ANOMALY) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -135;
+    }
+    /* Non-monotonic (regressing) and zero timestamps fail closed */
+    ep_req.ts_ns = 2500ULL;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_DENY_EXC_GUARD) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -136;
+    }
+    ep_req.ts_ns = 0ULL;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_DENY_EXC_GUARD) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -137;
+    }
+    /* Privileged exception mask without trusted domain or platform entitlement fails closed */
+    ep_req.ts_ns = 2000000ULL; /* advances to next window */
+    ep_req.exc_mask = KIRA_MG_EXCM_GUARD;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_DENY_ENTITLEMENT) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -138;
+    }
+    /* Trusted SIP domain allowed in new window */
+    ep_req.ts_ns = 2001000ULL;
+    ep_req.caller_domain = KIRA_MG_DOMAIN_SIP_SYSTEM;
+    if (mg_exc_port_authorize_and_record(&ep_ring, &ep_req) != KIRA_MG_ALLOW) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -139;
+    }
+    /* Verify chained FNV-1a64 audit digest and detect tampering */
+    uint32_t ep_verified = 0U;
+    if (!mg_exc_port_verify_chain(&ep_ring, &ep_verified) || ep_verified != 7U) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -140;
+    }
+    mg_exc_port_audit_entry_t *ep_entries =
+        (mg_exc_port_audit_entry_t *)((uint8_t *)ep_ring.buf.ptr +
+                                      sizeof(mg_exc_port_ring_hdr_t));
+    ep_entries[0].reason ^= 1U;
+    if (mg_exc_port_verify_chain(&ep_ring, &ep_verified) || ep_verified != 0U) {
+        mg_exc_port_ring_destroy(&ep_ring);
+        return -141;
+    }
+    mg_exc_port_ring_destroy(&ep_ring);
+    if (ep_ring.buf.ptr != NULL || ep_ring.buf.mapped_len != 0U || ep_ring.usable_bytes != 0ULL) {
+        return -142;
+    }
 
     return 0;
 }

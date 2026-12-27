@@ -1438,6 +1438,125 @@ static int bplist_validate_trailer(const uint8_t trailer32[32], size_t len,
 }
 
 /*
+ * Contract: bplist_stage_and_verify_offset_table
+ *   requires:   buf != NULL, tr != NULL, offset_int_size in {1, 2, 4, 8},
+ *               0 < num_objects <= KIRA_PLIST_MAX_OBJS,
+ *               8 < offset_table_offset < body_end, body_end <= input_len.
+ *   ensures:    overflow-safely validates that the entire offset table spans
+ *               within [offset_table_offset, body_end) with no 4 MiB cap;
+ *               stages a power-of-two open-addressed table (using a 2 MiB
+ *               MADV_HUGEPAGE arena via kira_huge_alloc_tier when table size
+ *               >= KIRA_HUGEPAGE_SIZE or input_len >= KIRA_HUGEPAGE_SIZE) and
+ *               verifies every entry lies in [8, offset_table_offset) and is
+ *               pairwise distinct (rejecting object-table aliasing attacks).
+ *               Writes whether a hugepage arena was used to *used_arena_out
+ *               when non-NULL.
+ *   terminates: O(num_objects) expected with bounded probe loop (cap probes).
+ *   effects:    allocates and frees a temporary staging table; writes
+ *               *used_arena_out if non-NULL.
+ */
+static int bplist_stage_and_verify_offset_table(const uint8_t *buf,
+                                                const bplist_trailer_t *tr,
+                                                size_t input_len,
+                                                bool *used_arena_out) {
+    if (used_arena_out != NULL) {
+        *used_arena_out = false;
+    }
+    if (buf == NULL || tr == NULL) {
+        return KIRA_PLIST_ERR_INVAL;
+    }
+    if (!valid_int_width(tr->offset_int_size)) {
+        return KIRA_PLIST_ERR_FORMAT;
+    }
+    if (tr->num_objects == 0u || tr->num_objects > KIRA_PLIST_MAX_OBJS) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    if (tr->offset_table_offset <= 8u ||
+        tr->offset_table_offset >= tr->body_end ||
+        tr->body_end > (uint64_t)input_len) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    uint64_t step = (uint64_t)tr->offset_int_size;
+    uint64_t table_avail = tr->body_end - tr->offset_table_offset;
+    if (tr->num_objects > table_avail / step) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+
+    if (tr->num_objects > (UINT64_MAX >> 2u) ||
+        tr->num_objects > (uint64_t)(SIZE_MAX >> 1u)) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t cap = 64u;
+    size_t target = (size_t)tr->num_objects * 2u;
+    while (cap < target) {
+        if (cap > (SIZE_MAX >> 1u)) {
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        cap <<= 1u;
+    }
+    if (cap > (SIZE_MAX / sizeof(uint64_t))) {
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+    size_t table_bytes = cap * sizeof(uint64_t);
+
+    kira_huge_buf_t stage = { NULL, 0u, false };
+    bool use_arena = (table_bytes >= KIRA_HUGEPAGE_SIZE) ||
+                     (input_len >= KIRA_HUGEPAGE_SIZE);
+    int rc = use_arena
+                 ? plist_stage_arena_alloc(table_bytes, true, &stage)
+                 : (kira_huge_alloc(table_bytes, true, &stage)
+                        ? KIRA_PLIST_OK
+                        : KIRA_PLIST_ERR_OVERFLOW);
+    if (rc != KIRA_PLIST_OK || stage.ptr == NULL) {
+        kira_huge_free(&stage);
+        return KIRA_PLIST_ERR_OVERFLOW;
+    }
+
+    uint64_t *slots = (uint64_t *)stage.ptr;
+    size_t mask = cap - 1u;
+    uint64_t limit = tr->offset_table_offset;
+
+    for (uint64_t i = 0u; i < tr->num_objects; i++) {
+        uint64_t pos = tr->offset_table_offset + i * step;
+        if (pos > tr->body_end - step) {
+            kira_huge_free(&stage);
+            return KIRA_PLIST_ERR_TRUNCATED;
+        }
+        uint64_t off = read_be_uint(buf + pos, tr->offset_int_size);
+        if (off < 8u || off >= limit) {
+            kira_huge_free(&stage);
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+        /* All valid offsets are >= 8, so 0 unambiguously marks an empty slot. */
+        size_t idx = (size_t)((off * UINT64_C(11400714819323198485)) >> 32u) & mask;
+        bool inserted = false;
+        for (size_t probe = 0u; probe < cap; probe++) {
+            uint64_t cur = slots[idx];
+            if (cur == 0u) {
+                slots[idx] = off;
+                inserted = true;
+                break;
+            }
+            if (cur == off) {
+                kira_huge_free(&stage);
+                return KIRA_PLIST_ERR_FORMAT;
+            }
+            idx = (idx + 1u) & mask;
+        }
+        if (!inserted) {
+            kira_huge_free(&stage);
+            return KIRA_PLIST_ERR_OVERFLOW;
+        }
+    }
+
+    kira_huge_free(&stage);
+    if (used_arena_out != NULL) {
+        *used_arena_out = use_arena;
+    }
+    return KIRA_PLIST_OK;
+}
+
+/*
  * Contract: bplist_parse_header_and_validate
  *   requires:   buf != NULL, tr != NULL.
  *   ensures:    validates bplist00 magic, 32-byte trailer, offset-table bounds,
@@ -5964,6 +6083,43 @@ int kira_plist_selftest(void) {
         pr3.input_digest != pr1.input_digest ||
         pr3.proof_digest == pr1.proof_digest) {
         return -46;
+    }
+
+    /* Staged offset-table verifier checks: valid distinct offsets pass,
+       duplicate aliased offsets fail FORMAT, and OOB offsets fail OVERFLOW. */
+    bool staged_arena = true;
+    bplist_trailer_t st_tr;
+    if (bplist_validate_trailer(bplist_valid_min + (sizeof(bplist_valid_min) - 32u),
+                                sizeof(bplist_valid_min), &st_tr) != KIRA_PLIST_OK ||
+        bplist_stage_and_verify_offset_table(bplist_valid_min, &st_tr,
+                                             sizeof(bplist_valid_min),
+                                             &staged_arena) != KIRA_PLIST_OK ||
+        staged_arena) {
+        return -51;
+    }
+    static const uint8_t bplist_aliased_off[] = {
+        'b','p','l','i','s','t','0','0',
+        0x51, 'k',        /* obj 0 @ 8: "k" */
+        0x51, 'v',        /* obj 1 @ 10: "v" */
+        8, 8,             /* offset table @ 12: duplicate aliased offset 8 */
+        0,0,0,0,0,0, 1, 1,
+        0,0,0,0,0,0,0,2,
+        0,0,0,0,0,0,0,0,
+        0,0,0,0,0,0,0,12
+    };
+    if (bplist_validate_trailer(bplist_aliased_off + (sizeof(bplist_aliased_off) - 32u),
+                                sizeof(bplist_aliased_off), &st_tr) != KIRA_PLIST_OK ||
+        bplist_stage_and_verify_offset_table(bplist_aliased_off, &st_tr,
+                                             sizeof(bplist_aliased_off),
+                                             NULL) != KIRA_PLIST_ERR_FORMAT) {
+        return -52;
+    }
+    if (bplist_validate_trailer(bplist_oob_off + (sizeof(bplist_oob_off) - 32u),
+                                sizeof(bplist_oob_off), &st_tr) != KIRA_PLIST_OK ||
+        bplist_stage_and_verify_offset_table(bplist_oob_off, &st_tr,
+                                             sizeof(bplist_oob_off),
+                                             NULL) != KIRA_PLIST_ERR_OVERFLOW) {
+        return -53;
     }
 
     return 0;

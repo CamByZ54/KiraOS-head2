@@ -6272,6 +6272,202 @@ int kira_metal_vk_score_pipeline_cost(const kira_metal_vk_layout_t *layout,
     return KIRA_METAL_OK;
 }
 
+typedef struct kira_metal_vk_arg_ring {
+    kira_huge_buf_t backing;
+    size_t          capacity;
+    size_t          head;
+    size_t          tail;
+    size_t          used;
+    uint64_t        staged_ops;
+} kira_metal_vk_arg_ring_t;
+
+/*
+ * Contract: kira_metal_vk_bda_range_safe
+ *   requires:   none
+ *   ensures:    returns true iff align_pow2 is a power of two, base_bda != 0,
+ *               access_len > 0, [base_bda, base_bda + byte_size) does not wrap,
+ *               (base_bda + offset) is aligned to align_pow2, and
+ *               [offset, offset + access_len) fits inside byte_size without overflow.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static bool kira_metal_vk_bda_range_safe(uint64_t base_bda,
+                                         uint64_t byte_size,
+                                         uint64_t offset,
+                                         uint64_t access_len,
+                                         uint64_t align_pow2) {
+    uint64_t eff_addr;
+
+    if (base_bda == 0ULL || byte_size == 0ULL || access_len == 0ULL) {
+        return false;
+    }
+    if (align_pow2 == 0ULL || (align_pow2 & (align_pow2 - 1ULL)) != 0ULL) {
+        return false;
+    }
+    if (byte_size > (UINT64_MAX - base_bda)) {
+        return false;
+    }
+    if (!range_ok(offset, access_len, byte_size)) {
+        return false;
+    }
+    eff_addr = base_bda + offset;
+    return (eff_addr & (align_pow2 - 1ULL)) == 0ULL;
+}
+
+/*
+ * Contract: kira_metal_vk_arg_ring_init
+ *   requires:   ring != NULL.
+ *   ensures:    allocates a >= max(min_bytes, 2 MiB) MADV_HUGEPAGE-aligned staging
+ *               ring via kira_huge_alloc_tier with no 4 MiB cap, or zeroes *ring on error.
+ *   terminates: O(1)
+ *   effects:    writes *ring and maps backing memory.
+ */
+static int kira_metal_vk_arg_ring_init(kira_metal_vk_arg_ring_t *ring,
+                                       size_t min_bytes) {
+    size_t req;
+
+    if (ring == NULL) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    memset(ring, 0, sizeof(*ring));
+
+    req = (min_bytes < KIRA_HUGEPAGE_SIZE) ? KIRA_HUGEPAGE_SIZE : min_bytes;
+    req = kira_huge_align_up(req, KIRA_HUGEPAGE_SIZE);
+    if (req == 0U) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    if (!kira_huge_alloc_tier(req, KIRA_HUGE_TIER_2M, true, &ring->backing) ||
+        !kira_huge_truss_buf_valid(&ring->backing, req)) {
+        kira_huge_free(&ring->backing);
+        memset(ring, 0, sizeof(*ring));
+        return KIRA_METAL_ERR_NOMEM;
+    }
+    ring->capacity = (ring->backing.mapped_len > 0U) ? ring->backing.mapped_len : req;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_arg_ring_destroy
+ *   requires:   none
+ *   ensures:    frees backing memory if ring != NULL and zeroes *ring.
+ *   terminates: O(1)
+ *   effects:    releases mapped/heap memory and clears *ring.
+ */
+static void kira_metal_vk_arg_ring_destroy(kira_metal_vk_arg_ring_t *ring) {
+    if (ring == NULL) {
+        return;
+    }
+    kira_huge_free(&ring->backing);
+    memset(ring, 0, sizeof(*ring));
+}
+
+/*
+ * Contract: kira_metal_vk_arg_ring_stage
+ *   requires:   ring != NULL, src != NULL, len > 0, out_offset != NULL,
+ *               align_pow2 is a power of two.
+ *   ensures:    copies len bytes from src into an aligned region of the 2 MiB
+ *               staging ring without overflow or wrap corruption; sets *out_offset.
+ *   terminates: O(len)
+ *   effects:    writes ring backing buffer, updates head/used/staged_ops, writes *out_offset.
+ */
+static int kira_metal_vk_arg_ring_stage(kira_metal_vk_arg_ring_t *ring,
+                                        const void *src,
+                                        size_t len,
+                                        size_t align_pow2,
+                                        uint64_t *out_offset) {
+    size_t aligned_head;
+    size_t pad;
+    size_t total;
+    uint8_t *dst;
+
+    if (ring == NULL || src == NULL || out_offset == NULL || len == 0U) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (!kira_huge_truss_is_pow2(align_pow2) || align_pow2 > KIRA_HUGEPAGE_SIZE) {
+        return KIRA_METAL_ERR_ARGS;
+    }
+    if (ring->capacity < KIRA_HUGEPAGE_SIZE ||
+        ring->used > ring->capacity ||
+        ring->head >= ring->capacity ||
+        ring->tail >= ring->capacity ||
+        !kira_huge_truss_buf_valid(&ring->backing, KIRA_HUGEPAGE_SIZE)) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+    if (len > ring->capacity) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    aligned_head = kira_huge_align_up(ring->head, align_pow2);
+    if (aligned_head == 0U && ring->head != 0U) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    if (aligned_head > ring->capacity || len > ring->capacity - aligned_head) {
+        /* Wrap cleanly to offset 0 only when contiguous tail space is absent */
+        aligned_head = 0U;
+        if (ring->used > 0U && ring->tail <= len) {
+            return KIRA_METAL_ERR_BOUNDS;
+        }
+        pad = 0U;
+    } else {
+        pad = aligned_head - ring->head;
+    }
+    if (len > SIZE_MAX - pad) {
+        return KIRA_METAL_ERR_OVERFLOW;
+    }
+    total = pad + len;
+    if (total > ring->capacity - ring->used) {
+        return KIRA_METAL_ERR_BOUNDS;
+    }
+
+    dst = (uint8_t *)ring->backing.ptr;
+    memcpy(dst + aligned_head, src, len);
+    ring->head = (aligned_head + len) % ring->capacity;
+    ring->used += total;
+    ring->staged_ops++;
+    *out_offset = (uint64_t)aligned_head;
+    return KIRA_METAL_OK;
+}
+
+/*
+ * Contract: kira_metal_vk_score_arg_ring_pressure
+ *   requires:   none
+ *   ensures:    returns an integer-only pressure score in [0..126] for a valid
+ *               staging ring, or 127 (fail-closed) if ring is NULL, unbacked,
+ *               violates invariants, or saturates at maximum pressure.
+ *   terminates: O(1)
+ *   effects:    none (pure)
+ */
+static uint8_t kira_metal_vk_score_arg_ring_pressure(
+    const kira_metal_vk_arg_ring_t *ring,
+    uint32_t descriptor_writes,
+    uint32_t bda_refs) {
+    uint64_t util_score;
+    uint64_t desc_penalty;
+    uint64_t bda_penalty;
+    uint64_t total;
+
+    if (ring == NULL || ring->capacity < KIRA_HUGEPAGE_SIZE ||
+        ring->used > ring->capacity ||
+        ring->head >= ring->capacity ||
+        ring->tail >= ring->capacity ||
+        !kira_huge_truss_buf_valid(&ring->backing, KIRA_HUGEPAGE_SIZE)) {
+        return 127U;
+    }
+
+    util_score = ((uint64_t)ring->used * 100ULL) / (uint64_t)ring->capacity;
+    desc_penalty = (uint64_t)(descriptor_writes / 64U);
+    bda_penalty = (uint64_t)(bda_refs / 16U);
+
+    if (desc_penalty > 127ULL || bda_penalty > 127ULL) {
+        return 127U;
+    }
+    total = util_score + desc_penalty + bda_penalty;
+    if (total >= 127ULL) {
+        return 127U;
+    }
+    return (uint8_t)total;
+}
+
 /*
  * Contract: kira_metal_vk_runtime_selftest
  *   requires:   none
@@ -6536,6 +6732,48 @@ int kira_metal_vk_runtime_selftest(void) {
         kira_metal_device_get_buffer(dev, buf_h) != NULL) {
         rc = -15;
         goto cleanup;
+    }
+
+    /* 7. 2 MiB MADV_HUGEPAGE arg-buffer staging ring (>4 MiB), BDA checks, 0-float pressure */
+    {
+        kira_metal_vk_arg_ring_t arg_ring;
+        uint64_t staged_off = 0U;
+        uint8_t payload[32];
+        uint8_t score;
+
+        memset(payload, 0x5AU, sizeof(payload));
+        if (!kira_metal_vk_bda_range_safe(0x0000100000000000ULL, 4096ULL, 64ULL, 32ULL, 16ULL) ||
+            kira_metal_vk_bda_range_safe(0x0000100000000000ULL, 4096ULL, 66ULL, 32ULL, 16ULL) ||
+            kira_metal_vk_bda_range_safe(UINT64_MAX - 8ULL, 16ULL, 0ULL, 8ULL, 8ULL) ||
+            kira_metal_vk_bda_range_safe(0x1000ULL, 64ULL, 0ULL, 16ULL, 3ULL)) {
+            rc = -19;
+            goto cleanup;
+        }
+        if (kira_metal_vk_score_arg_ring_pressure(NULL, 0U, 0U) != 127U ||
+            kira_metal_vk_arg_ring_init(&arg_ring, 6U * 1024U * 1024U) != KIRA_METAL_OK ||
+            arg_ring.capacity < 6U * 1024U * 1024U ||
+            kira_metal_vk_arg_ring_stage(&arg_ring, payload, sizeof(payload), 16U, &staged_off) != KIRA_METAL_OK ||
+            staged_off != 0U ||
+            memcmp((const uint8_t *)arg_ring.backing.ptr + staged_off, payload, sizeof(payload)) != 0 ||
+            kira_metal_vk_arg_ring_stage(&arg_ring, payload, sizeof(payload), 3U, &staged_off) != KIRA_METAL_ERR_ARGS) {
+            kira_metal_vk_arg_ring_destroy(&arg_ring);
+            rc = -20;
+            goto cleanup;
+        }
+        score = kira_metal_vk_score_arg_ring_pressure(&arg_ring, 128U, 32U);
+        if (score > 126U) {
+            kira_metal_vk_arg_ring_destroy(&arg_ring);
+            rc = -21;
+            goto cleanup;
+        }
+        /* Corrupt ring invariant and verify fail-closed 127 score */
+        arg_ring.used = arg_ring.capacity + 1U;
+        if (kira_metal_vk_score_arg_ring_pressure(&arg_ring, 0U, 0U) != 127U) {
+            kira_metal_vk_arg_ring_destroy(&arg_ring);
+            rc = -22;
+            goto cleanup;
+        }
+        kira_metal_vk_arg_ring_destroy(&arg_ring);
     }
 
 cleanup:

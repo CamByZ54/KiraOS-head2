@@ -1295,6 +1295,7 @@ int kira_ios_sandbox_selftest(void) {
 
 /* Forward declaration for 2 MiB audit ring & deny-precedence selftest. */
 static int ios_selftest_deny_and_audit_ring(void);
+static int ios_selftest_rule_stage_and_risk(void);
 
 /* ============================================================================
  * iOS App Container & App Group Boundary Hardening
@@ -4870,6 +4871,10 @@ int kira_ios_sandbox_seccomp_seatbelt_selftest(void) {
         return -87;
     }
 
+    if (ios_selftest_rule_stage_and_risk() != KIRA_IOS_SB_OK) {
+        return -88;
+    }
+
     return KIRA_IOS_SB_OK;
 }
 
@@ -5344,6 +5349,429 @@ static int ios_selftest_deny_and_audit_ring(void) {
     ios_audit_ring_destroy(&ring);
     if (ring.backing.ptr != NULL || ring.entries != NULL || ring.count != 0U) {
         return -98;
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/* ============================================================================
+ * Container Canonicalization, Fail-Closed Risk Scoring & HugePage Rule Staging
+ * ============================================================================ */
+
+#define KIRA_IOS_RULE_STAGE_INLINE_CAP  16U
+#define KIRA_IOS_RULE_KEY_MAX           128U
+#define KIRA_IOS_ENT_RISK_FAIL_CLOSED   127U
+#define KIRA_IOS_ENT_RISK_MAX_ALLOWED   126U
+
+typedef struct {
+    char     key[KIRA_IOS_RULE_KEY_MAX];
+    uint32_t ent_bit;
+    uint8_t  granted;
+    uint8_t  risk_weight;
+    uint16_t flags;
+} kira_ios_policy_rule_t;
+
+typedef struct {
+    kira_ios_policy_rule_t  inline_rules[KIRA_IOS_RULE_STAGE_INLINE_CAP];
+    kira_ios_policy_rule_t *rules;
+    size_t                  count;
+    size_t                  capacity;
+    kira_huge_buf_t         backing;
+    bool                    using_huge;
+} kira_ios_rule_stage_t;
+
+/*
+ * Canonicalizes a relative path under an absolute iOS container root, blocking
+ * traversal ('..', '.'), double slashes ('//'), backslashes, ASCII control
+ * bytes, and percent-encoded bypasses (%00/%2e/%2f/%5c). Enforces strict
+ * segment-boundary prefix containment against container_root.
+ * requires:   container_root != NULL, rel_path != NULL; if out_full != NULL
+ *             then out_cap > 0.
+ * ensures:    returns KIRA_IOS_SB_OK iff rel_path is non-empty, strictly
+ *             relative, contains no forbidden/bypass sequences, and the joined
+ *             path remains strictly beneath container_root on a segment
+ *             boundary; writes NUL-terminated joined path to out_full when set.
+ * terminates: O(min(|container_root| + |rel_path|, 2 * KIRA_IOS_CONTAIN_PATH_MAX))
+ * effects:    writes out_full[0..out_cap-1] if non-NULL.
+ */
+static int ios_canonicalize_container_relpath(const char *container_root,
+                                              const char *rel_path,
+                                              char *out_full,
+                                              size_t out_cap) {
+    char   joined[KIRA_IOS_CONTAIN_PATH_MAX];
+    size_t root_len = 0U;
+    size_t rel_len = 0U;
+    size_t pos = 0U;
+    size_t seg_len = 0U;
+
+    if (out_full && out_cap > 0U) {
+        out_full[0] = '\0';
+    }
+    if (!container_root || !rel_path ||
+        container_root[0] != '/' || rel_path[0] == '\0' || rel_path[0] == '/') {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if (out_full && out_cap == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    for (root_len = 0U; container_root[root_len] != '\0'; root_len++) {
+        unsigned char c = (unsigned char)container_root[root_len];
+        if (root_len + 1U >= KIRA_IOS_CONTAIN_PATH_MAX ||
+            ios_is_forbidden_path_byte(c) ||
+            ios_has_pct_bypass_at(container_root, root_len)) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (c == '/' && container_root[root_len + 1U] == '/') {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+    }
+    while (root_len > 1U && container_root[root_len - 1U] == '/') {
+        root_len--;
+    }
+
+    while (rel_path[rel_len] != '\0') {
+        unsigned char c = (unsigned char)rel_path[rel_len];
+        if (rel_len + 1U >= KIRA_IOS_CONTAIN_PATH_MAX ||
+            ios_is_forbidden_path_byte(c) ||
+            ios_has_pct_bypass_at(rel_path, rel_len)) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        if (c == '/') {
+            if (seg_len == 0U) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+            if ((seg_len == 1U && rel_path[rel_len - 1U] == '.') ||
+                (seg_len == 2U && rel_path[rel_len - 2U] == '.' && rel_path[rel_len - 1U] == '.')) {
+                return KIRA_IOS_SB_ERR_DENIED;
+            }
+            seg_len = 0U;
+        } else {
+            seg_len++;
+            if (seg_len > KIRA_IOS_CONTAIN_SEG_MAX) {
+                return KIRA_IOS_SB_ERR_ARGS;
+            }
+        }
+        rel_len++;
+    }
+    if (seg_len == 0U) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    if ((seg_len == 1U && rel_path[rel_len - 1U] == '.') ||
+        (seg_len == 2U && rel_path[rel_len - 2U] == '.' && rel_path[rel_len - 1U] == '.')) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (root_len + 1U + rel_len >= KIRA_IOS_CONTAIN_PATH_MAX) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    memcpy(joined, container_root, root_len);
+    pos = root_len;
+    if (root_len > 1U) {
+        joined[pos++] = '/';
+    }
+    memcpy(joined + pos, rel_path, rel_len);
+    pos += rel_len;
+    joined[pos] = '\0';
+
+    if (!ios_path_prefix_boundary_match(container_root, root_len, joined, pos)) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+    if (out_full) {
+        if (pos + 1U > out_cap) {
+            return KIRA_IOS_SB_ERR_ARGS;
+        }
+        memcpy(out_full, joined, pos + 1U);
+    }
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Scores an iOS entitlement key/value against the strict allowlist using
+ * integer-only fail-closed risk scoring.
+ * requires:   none (NULL or malformed key fails closed to 127).
+ * ensures:    returns a score in [0, 126] iff key is allowlisted, free of
+ *             control/whitespace bytes, and does not disable app-sandbox;
+ *             returns 127 (fail-closed) otherwise.
+ * terminates: O(min(|key|, KIRA_IOS_RULE_KEY_MAX))
+ * effects:    none (pure).
+ */
+static uint8_t ios_eval_entitlement_risk_score(const char *key,
+                                               bool granted,
+                                               uint32_t *out_ent_bit) {
+    size_t len = 0U;
+    uint32_t bit = 0U;
+    uint8_t weight = 0U;
+
+    if (out_ent_bit) {
+        *out_ent_bit = 0U;
+    }
+    if (!key || key[0] == '\0') {
+        return KIRA_IOS_ENT_RISK_FAIL_CLOSED;
+    }
+    for (len = 0U; key[len] != '\0'; len++) {
+        unsigned char c = (unsigned char)key[len];
+        if (len + 1U >= KIRA_IOS_RULE_KEY_MAX || c <= 0x20U || c >= 0x7FU) {
+            return KIRA_IOS_ENT_RISK_FAIL_CLOSED;
+        }
+    }
+
+    if (strcmp(key, "com.apple.security.app-sandbox") == 0) {
+        if (!granted) {
+            return KIRA_IOS_ENT_RISK_FAIL_CLOSED;
+        }
+        bit = KIRA_IOS_ENT_APP_SANDBOX;
+        weight = 0U;
+    } else if (strcmp(key, "com.apple.security.network.client") == 0) {
+        bit = KIRA_IOS_ENT_NET_CLIENT;
+        weight = granted ? 24U : 0U;
+    } else if (strcmp(key, "com.apple.security.network.server") == 0) {
+        bit = KIRA_IOS_ENT_NET_SERVER;
+        weight = granted ? 48U : 0U;
+    } else if (strcmp(key, "com.apple.security.device.camera") == 0) {
+        bit = KIRA_IOS_ENT_DEVICE_CAMERA;
+        weight = granted ? 32U : 0U;
+    } else if (strcmp(key, "com.apple.security.device.microphone") == 0) {
+        bit = KIRA_IOS_ENT_DEVICE_MICROPHONE;
+        weight = granted ? 32U : 0U;
+    } else if (strcmp(key, "com.apple.security.files.user-selected.read-only") == 0) {
+        bit = KIRA_IOS_ENT_FILES_USER_RO;
+        weight = granted ? 16U : 0U;
+    } else if (strcmp(key, "keychain-access-groups") == 0) {
+        bit = KIRA_IOS_ENT_KEYCHAIN_GROUPS;
+        weight = granted ? 40U : 0U;
+    } else if (strcmp(key, "com.apple.security.application-groups") == 0) {
+        bit = KIRA_IOS_ENT_APP_GROUPS;
+        weight = granted ? 28U : 0U;
+    } else if (strcmp(key, "com.apple.developer.default-data-protection") == 0) {
+        bit = KIRA_IOS_ENT_DATA_PROTECTION;
+        weight = granted ? 4U : 12U;
+    } else {
+        return KIRA_IOS_ENT_RISK_FAIL_CLOSED;
+    }
+
+    if (out_ent_bit) {
+        *out_ent_bit = bit;
+    }
+    return (weight <= KIRA_IOS_ENT_RISK_MAX_ALLOWED)
+               ? weight
+               : KIRA_IOS_ENT_RISK_FAIL_CLOSED;
+}
+
+/*
+ * Initializes a policy rule staging buffer using bounded inline storage first.
+ * requires:   stage != NULL.
+ * ensures:    stage->rules points to inline_rules, capacity ==
+ *             KIRA_IOS_RULE_STAGE_INLINE_CAP, count == 0, using_huge == false.
+ * terminates: O(1)
+ * effects:    writes *stage.
+ */
+static int ios_rule_stage_init(kira_ios_rule_stage_t *stage) {
+    if (!stage) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+    memset(stage, 0, sizeof(*stage));
+    stage->rules    = stage->inline_rules;
+    stage->capacity = KIRA_IOS_RULE_STAGE_INLINE_CAP;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Releases any HugePage-backed memory owned by a rule staging buffer after
+ * scrubbing sensitive rule metadata.
+ * requires:   none (NULL is a no-op).
+ * ensures:    stage->backing.ptr == NULL, stage->rules == NULL, count == 0.
+ * terminates: O(bytes_owned) for explicit_bzero + O(1) munmap/free.
+ * effects:    scrubs and frees *stage backing storage.
+ */
+static void ios_rule_stage_destroy(kira_ios_rule_stage_t *stage) {
+    if (!stage) {
+        return;
+    }
+    if (stage->using_huge && stage->backing.ptr != NULL) {
+        size_t bytes = (stage->backing.mapped_len > 0U)
+                           ? stage->backing.mapped_len
+                           : (stage->capacity * sizeof(kira_ios_policy_rule_t));
+        if (kira_huge_truss_range_valid(stage->backing.ptr, bytes)) {
+            explicit_bzero(stage->backing.ptr, bytes);
+        }
+        kira_huge_free(&stage->backing);
+    } else {
+        explicit_bzero(stage->inline_rules, sizeof(stage->inline_rules));
+    }
+    stage->rules      = NULL;
+    stage->count      = 0U;
+    stage->capacity   = 0U;
+    stage->using_huge = false;
+}
+
+/*
+ * Appends a validated entitlement rule to the staging buffer, promoting from
+ * inline stack storage to HugePage-backed memory via kira_huge_alloc_tier()
+ * when growing beyond stack bounds (no 4 MiB cap; overflow-checked only).
+ * requires:   stage != NULL, key != NULL, out_score != NULL (optional).
+ * ensures:    fail-closed rejects any rule whose risk score is 127 without
+ *             mutating *stage; on KIRA_IOS_SB_OK, rule is appended and
+ *             stage->count increases by 1.
+ * terminates: O(|key|) amortized, O(stage->count) on growth promotion.
+ * effects:    mutates *stage; may allocate/free HugePage backing.
+ */
+static int ios_rule_stage_append(kira_ios_rule_stage_t *stage,
+                                 const char *key,
+                                 bool granted,
+                                 uint8_t *out_score) {
+    uint32_t ent_bit = 0U;
+    uint8_t  score;
+    size_t   key_len;
+    kira_ios_policy_rule_t *dst;
+
+    if (!stage || !stage->rules || !key) {
+        return KIRA_IOS_SB_ERR_ARGS;
+    }
+
+    score = ios_eval_entitlement_risk_score(key, granted, &ent_bit);
+    if (out_score) {
+        *out_score = score;
+    }
+    if (score >= KIRA_IOS_ENT_RISK_FAIL_CLOSED) {
+        return KIRA_IOS_SB_ERR_DENIED;
+    }
+
+    if (stage->count == stage->capacity) {
+        size_t cur_bytes;
+        size_t target_bytes;
+        kira_huge_tier_t tier;
+        kira_huge_buf_t next_buf;
+        size_t next_cap;
+
+        if (stage->capacity > SIZE_MAX / sizeof(kira_ios_policy_rule_t)) {
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+        cur_bytes = stage->capacity * sizeof(kira_ios_policy_rule_t);
+        if (!stage->using_huge) {
+            target_bytes = KIRA_MTHP_64K_SIZE;
+        } else if (cur_bytes <= SIZE_MAX / 2U) {
+            target_bytes = cur_bytes * 2U;
+        } else {
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+
+        tier = kira_huge_select_tier(target_bytes);
+        if (tier < KIRA_HUGE_TIER_64K) {
+            tier = KIRA_HUGE_TIER_64K;
+        }
+        if (!kira_huge_alloc_tier(target_bytes, tier, true, &next_buf) ||
+            !kira_huge_truss_buf_valid(&next_buf, target_bytes)) {
+            kira_huge_free(&next_buf);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+
+        next_cap = ((next_buf.mapped_len > 0U) ? next_buf.mapped_len : target_bytes) /
+                   sizeof(kira_ios_policy_rule_t);
+        if (next_cap <= stage->count) {
+            kira_huge_free(&next_buf);
+            return KIRA_IOS_SB_ERR_FULL;
+        }
+
+        memcpy(next_buf.ptr, stage->rules, stage->count * sizeof(kira_ios_policy_rule_t));
+        if (stage->using_huge && stage->backing.ptr != NULL) {
+            size_t old_bytes = (stage->backing.mapped_len > 0U)
+                                   ? stage->backing.mapped_len
+                                   : cur_bytes;
+            if (kira_huge_truss_range_valid(stage->backing.ptr, old_bytes)) {
+                explicit_bzero(stage->backing.ptr, old_bytes);
+            }
+            kira_huge_free(&stage->backing);
+        } else {
+            explicit_bzero(stage->inline_rules, sizeof(stage->inline_rules));
+        }
+
+        stage->backing    = next_buf;
+        stage->rules      = (kira_ios_policy_rule_t *)next_buf.ptr;
+        stage->capacity   = next_cap;
+        stage->using_huge = true;
+    }
+
+    dst = &stage->rules[stage->count];
+    key_len = strlen(key);
+    memset(dst, 0, sizeof(*dst));
+    memcpy(dst->key, key, key_len + 1U);
+    dst->ent_bit     = ent_bit;
+    dst->granted     = granted ? 1U : 0U;
+    dst->risk_weight = score;
+    dst->flags       = 0U;
+    stage->count++;
+    return KIRA_IOS_SB_OK;
+}
+
+/*
+ * Focused selftest for container-root canonicalization, fail-closed entitlement
+ * risk scoring ([0..126]/127), and stack-to-HugePage policy rule staging.
+ * requires:   none.
+ * ensures:    returns KIRA_IOS_SB_OK on pass, negative error on failure;
+ *             no HugePage allocation leaks on any path.
+ * terminates: O(KIRA_IOS_RULE_STAGE_INLINE_CAP + 4)
+ * effects:    allocates and destroys a temporary 64 KiB+ HugePage staging buf.
+ */
+static int ios_selftest_rule_stage_and_risk(void) {
+    static const char k_root[] = "/private/var/mobile/Containers/Data/Application/app-stage";
+    char norm[KIRA_IOS_CONTAIN_PATH_MAX];
+    kira_ios_rule_stage_t stage;
+    uint8_t score = 0U;
+    size_t i;
+
+    /* Valid relative path stays strictly beneath container root */
+    if (ios_canonicalize_container_relpath(k_root, "Documents/data.db", norm, sizeof(norm)) != KIRA_IOS_SB_OK ||
+        strcmp(norm, "/private/var/mobile/Containers/Data/Application/app-stage/Documents/data.db") != 0) {
+        return -110;
+    }
+
+    /* Reject traversal, absolute, empty-segment, backslash, control, and pct-bypass */
+    if (ios_canonicalize_container_relpath(k_root, "../other/x", NULL, 0U) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_canonicalize_container_relpath(k_root, "Documents/..", NULL, 0U) != KIRA_IOS_SB_ERR_DENIED ||
+        ios_canonicalize_container_relpath(k_root, "/etc/passwd", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_canonicalize_container_relpath(k_root, "Documents//x", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_canonicalize_container_relpath(k_root, "Documents/a\\b", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_canonicalize_container_relpath(k_root, "Documents/a%2e%2e/x", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS ||
+        ios_canonicalize_container_relpath(k_root, "Documents/a\tb", NULL, 0U) != KIRA_IOS_SB_ERR_ARGS) {
+        return -111;
+    }
+
+    /* Fail-closed risk scoring bounds: [0..126] allowed, 127 reject */
+    if (ios_eval_entitlement_risk_score("com.apple.security.app-sandbox", true, NULL) != 0U ||
+        ios_eval_entitlement_risk_score("com.apple.security.app-sandbox", false, NULL) != KIRA_IOS_ENT_RISK_FAIL_CLOSED ||
+        ios_eval_entitlement_risk_score("com.apple.security.network.server", true, NULL) > KIRA_IOS_ENT_RISK_MAX_ALLOWED ||
+        ios_eval_entitlement_risk_score("com.apple.private.skip-sandbox", true, NULL) != KIRA_IOS_ENT_RISK_FAIL_CLOSED ||
+        ios_eval_entitlement_risk_score("com.apple.security.network.client\n", true, NULL) != KIRA_IOS_ENT_RISK_FAIL_CLOSED) {
+        return -112;
+    }
+
+    /* Inline staging promotes cleanly to HugePage-backed memory past inline cap */
+    if (ios_rule_stage_init(&stage) != KIRA_IOS_SB_OK) {
+        return -113;
+    }
+    if (ios_rule_stage_append(&stage, "com.apple.private.bad", true, &score) != KIRA_IOS_SB_ERR_DENIED ||
+        score != KIRA_IOS_ENT_RISK_FAIL_CLOSED || stage.count != 0U) {
+        ios_rule_stage_destroy(&stage);
+        return -114;
+    }
+    for (i = 0U; i < KIRA_IOS_RULE_STAGE_INLINE_CAP + 4U; i++) {
+        const char *k = (i == 0U) ? "com.apple.security.app-sandbox"
+                                  : "com.apple.security.network.client";
+        if (ios_rule_stage_append(&stage, k, true, &score) != KIRA_IOS_SB_OK ||
+            score > KIRA_IOS_ENT_RISK_MAX_ALLOWED) {
+            ios_rule_stage_destroy(&stage);
+            return -115;
+        }
+    }
+    if (!stage.using_huge || stage.count != KIRA_IOS_RULE_STAGE_INLINE_CAP + 4U ||
+        !kira_huge_truss_buf_valid(&stage.backing, KIRA_MTHP_64K_SIZE)) {
+        ios_rule_stage_destroy(&stage);
+        return -116;
+    }
+
+    ios_rule_stage_destroy(&stage);
+    if (stage.backing.ptr != NULL || stage.rules != NULL || stage.count != 0U) {
+        return -117;
     }
     return KIRA_IOS_SB_OK;
 }
