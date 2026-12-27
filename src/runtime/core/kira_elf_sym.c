@@ -155,6 +155,12 @@ static inline void kira_elfsym_wr64(uint8_t *p, uint64_t v) {
  *   effects:    Pure read-only computation; no memory mutations or I/O.
  */
 static inline uint32_t kira_elfsym_gnu_hash_len(const char *name, size_t *out_len) {
+    if (name == NULL) {
+        if (out_len != NULL) {
+            *out_len = 0u;
+        }
+        return 0u;
+    }
     uint32_t h = 5381u;
     const unsigned char *p = (const unsigned char *)name;
     while (*p != '\0') {

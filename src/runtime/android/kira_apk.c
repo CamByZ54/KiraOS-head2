@@ -42,16 +42,37 @@ static uint32_t read_u32_le(const uint8_t *p) {
            ((uint32_t)p[3] << 24);
 }
 
+/*
+ * Contract: has_prefix
+ *   requires:   str != NULL, prefix != NULL.
+ *   ensures:    returns true iff str[0..len-1] starts with prefix.
+ *   terminates: O(strlen(prefix)).
+ *   effects:    none (pure).
+ */
 static bool has_prefix(const char *str, size_t len, const char *prefix) {
     size_t plen = strlen(prefix);
     return len >= plen && memcmp(str, prefix, plen) == 0;
 }
 
+/*
+ * Contract: has_suffix
+ *   requires:   str != NULL, suffix != NULL.
+ *   ensures:    returns true iff str[0..len-1] ends with suffix.
+ *   terminates: O(strlen(suffix)).
+ *   effects:    none (pure).
+ */
 static bool has_suffix(const char *str, size_t len, const char *suffix) {
     size_t slen = strlen(suffix);
     return len >= slen && memcmp(str + (len - slen), suffix, slen) == 0;
 }
 
+/*
+ * Contract: has_control_chars
+ *   requires:   none (returns true if str == NULL).
+ *   ensures:    returns true iff str contains any byte < 0x20 or == 0x7F.
+ *   terminates: O(strlen(str)).
+ *   effects:    none (pure).
+ */
 static bool has_control_chars(const char *str) {
     if (!str) {
         return true;
@@ -65,6 +86,13 @@ static bool has_control_chars(const char *str) {
     return false;
 }
 
+/*
+ * Contract: has_dotdot_segment
+ *   requires:   none (returns true if path == NULL).
+ *   ensures:    returns true iff path contains a ".." segment bounded by '/'/'\\' or ends.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
 static bool has_dotdot_segment(const char *path) {
     if (!path) {
         return true;
@@ -82,6 +110,13 @@ static bool has_dotdot_segment(const char *path) {
     return false;
 }
 
+/*
+ * Contract: hex_val
+ *   requires:   none.
+ *   ensures:    returns 0..15 for ASCII hex digits, -1 otherwise.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
 static int hex_val(unsigned char c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
@@ -89,9 +124,22 @@ static int hex_val(unsigned char c) {
     return -1;
 }
 
-/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+/*
+ * Contract: has_encoded_traversal
+ *   requires:   none (returns true if name == NULL && len > 0).
+ *   ensures:    returns true iff name[0..len-1] contains %00, %2e, %2f, or %5c (case-insensitive).
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 static bool has_encoded_traversal(const char *name, size_t len) {
-    for (size_t i = 0; i + 2 < len; ++i) {
+    if (!name) {
+        return len > 0;
+    }
+    if (len < 3) {
+        return false;
+    }
+    size_t limit = len - 2;
+    for (size_t i = 0; i < limit; ++i) {
         if (name[i] == '%') {
             int hi = hex_val((unsigned char)name[i + 1]);
             int lo = hex_val((unsigned char)name[i + 2]);
@@ -106,6 +154,15 @@ static bool has_encoded_traversal(const char *name, size_t len) {
     return false;
 }
 
+/*
+ * Contract: is_safe_entry_name
+ *   requires:   none (returns false if name == NULL).
+ *   ensures:    returns true iff name[0..len-1] is a safe relative ZIP entry path
+ *               (no leading '/'/'\\', drive prefix, control chars, "//", "..", "." segments,
+ *               or percent-encoded %00/%2e/%2f/%5c sequences, 1 <= len <= ZIP_MAX_ENTRY_NAME).
+ *   terminates: bounded by ZIP_MAX_ENTRY_NAME.
+ *   effects:    none (pure).
+ */
 static bool is_safe_entry_name(const char *name, size_t len) {
     if (!name || len == 0 || len > ZIP_MAX_ENTRY_NAME) {
         return false;

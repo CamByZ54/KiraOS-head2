@@ -4176,12 +4176,66 @@ kira_vkpipe_status_t kira_vkpipe_slab_load_fd_v3(
 }
 
 /*
+ * Contract: kira_vkpipe_is_safe_dir_path
+ *   requires:   none.
+ *   ensures:    returns true iff path is non-NULL, non-empty, does not start with '-',
+ *               contains no ASCII control characters, and contains no ".." segment.
+ *   terminates: always, in O(strlen(path)) steps.
+ *   effects:    none (pure).
+ */
+static bool kira_vkpipe_is_safe_dir_path(const char *path) {
+    if (path == NULL || path[0] == '\0' || path[0] == '-') {
+        return false;
+    }
+    for (size_t i = 0u; path[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)path[i];
+        if (c < 0x20u || c == 0x7fu) {
+            return false;
+        }
+        if (c == '.' && path[i + 1u] == '.') {
+            bool at_start = (i == 0u || path[i - 1u] == '/' || path[i - 1u] == '\\');
+            char next = path[i + 2u];
+            bool at_end = (next == '\0' || next == '/' || next == '\\');
+            if (at_start && at_end) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_vkpipe_is_safe_file_name
+ *   requires:   none.
+ *   ensures:    returns true iff name is non-NULL, non-empty, not "." or "..",
+ *               and contains no '/', '\\', or ASCII control characters.
+ *   terminates: always, in O(strlen(name)) steps.
+ *   effects:    none (pure).
+ */
+static bool kira_vkpipe_is_safe_file_name(const char *name) {
+    if (name == NULL || name[0] == '\0' ||
+        strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return false;
+    }
+    for (size_t i = 0u; name[i] != '\0'; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20u || c == 0x7fu || c == '/' || c == '\\') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
  * Contract: kira_vkpipe_atomic_write_v3
  *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
- *               dir_path != NULL && file_name != NULL (no '/' inside file_name).
- *   ensures:    persists V3 cache atomically via temp file write, fdatasync(2),
- *               close(2), rename(2), and parent directory fsync(2). Removes temp
- *               file on any failure so the target path is never left torn.
+ *               kira_vkpipe_is_safe_dir_path(dir_path) &&
+ *               kira_vkpipe_is_safe_file_name(file_name).
+ *   ensures:    rejects path traversal (".." segment), leading '-' on dir_path,
+ *               separators/control chars in file_name, and non-regular/symlink
+ *               existing targets; persists V3 cache atomically via temp file write,
+ *               fdatasync(2), close(2), rename(2), and parent directory fsync(2).
+ *               Removes temp file on any failure so the target path is never left torn.
  *   terminates: always, bounded by serialized cache size.
  *   effects:    creates/replaces dir_path/file_name on disk; writes *out_written.
  */
@@ -4197,10 +4251,8 @@ kira_vkpipe_status_t kira_vkpipe_atomic_write_v3(
 #if defined(__unix__) || defined(__APPLE__)
     if (store == NULL || store->buckets == NULL || key_ctx == NULL ||
         key_ctx->key == NULL || key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
-        dir_path == NULL || dir_path[0] == '\0' ||
-        file_name == NULL || file_name[0] == '\0' ||
-        strchr(file_name, '/') != NULL ||
-        strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0) {
+        !kira_vkpipe_is_safe_dir_path(dir_path) ||
+        !kira_vkpipe_is_safe_file_name(file_name)) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
 
@@ -4220,6 +4272,12 @@ kira_vkpipe_status_t kira_vkpipe_atomic_write_v3(
     if (final_n <= 0 || (size_t)final_n >= sizeof(final_path) ||
         tmp_n <= 0 || (size_t)tmp_n >= sizeof(tmp_path)) {
         return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+
+    struct stat dst_st;
+    if (lstat(final_path, &dst_st) == 0 &&
+        (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
 
     int open_flags = O_WRONLY | O_CREAT | O_EXCL;

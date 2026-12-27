@@ -537,8 +537,11 @@ int kira_uikit_validate_view_desc(const kira_uikit_view_desc_t *desc,
         h_px = surface_h;
     }
 
-    uint32_t origin_x_ceil = (uint32_t)(((uint64_t)ox_q16 + 0xFFFFULL) >> 16);
-    uint32_t origin_y_ceil = (uint32_t)(((uint64_t)oy_q16 + 0xFFFFULL) >> 16);
+    if (ox_q16 < 0 || oy_q16 < 0) {
+        return -EINVAL;
+    }
+    uint32_t origin_x_ceil = (uint32_t)(((uint64_t)(uint32_t)ox_q16 + 0xFFFFULL) >> 16);
+    uint32_t origin_y_ceil = (uint32_t)(((uint64_t)(uint32_t)oy_q16 + 0xFFFFULL) >> 16);
     if (origin_x_ceil >= surface_w || origin_y_ceil >= surface_h) {
         return -EINVAL;
     }
@@ -1217,8 +1220,8 @@ int kira_uikit_arena_upsert_layer(kira_uikit_bridge_arena_t *arena,
         return -ERANGE;
     }
     if (arena->display_configured) {
-        uint32_t ox_ceil = (uint32_t)(((uint64_t)layer->view.origin_x_q16 + 0xFFFFULL) >> 16);
-        uint32_t oy_ceil = (uint32_t)(((uint64_t)layer->view.origin_y_q16 + 0xFFFFULL) >> 16);
+        uint32_t ox_ceil = (uint32_t)(((uint64_t)(uint32_t)layer->view.origin_x_q16 + 0xFFFFULL) >> 16);
+        uint32_t oy_ceil = (uint32_t)(((uint64_t)(uint32_t)layer->view.origin_y_q16 + 0xFFFFULL) >> 16);
         if (ox_ceil > arena->display.width_px || oy_ceil > arena->display.height_px) {
             return -ERANGE;
         }

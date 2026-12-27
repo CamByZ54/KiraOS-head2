@@ -68,9 +68,22 @@ static int kira_axml_hex_val(unsigned char c) {
     return -1;
 }
 
-/* Reject percent-encoded NUL (%00), dot (%2e), slash (%2f), and backslash (%5c). */
+/*
+ * Contract: kira_axml_has_encoded_traversal
+ *   requires:   none (returns true if s == NULL && len > 0).
+ *   ensures:    returns true iff s[0..len-1] contains %00, %2e, %2f, or %5c (case-insensitive).
+ *   terminates: bounded by len.
+ *   effects:    none (pure).
+ */
 static bool kira_axml_has_encoded_traversal(const char *s, size_t len) {
-    for (size_t i = 0U; i + 2U < len; ++i) {
+    if (!s) {
+        return len > 0U;
+    }
+    if (len < 3U) {
+        return false;
+    }
+    size_t limit = len - 2U;
+    for (size_t i = 0U; i < limit; ++i) {
         if (s[i] == '%') {
             int hi = kira_axml_hex_val((unsigned char)s[i + 1U]);
             int lo = kira_axml_hex_val((unsigned char)s[i + 2U]);
@@ -85,6 +98,14 @@ static bool kira_axml_has_encoded_traversal(const char *s, size_t len) {
     return false;
 }
 
+/*
+ * Contract: kira_axml_validate_package_name
+ *   requires:   none (returns false if pkg == NULL or empty).
+ *   ensures:    returns true iff pkg has length < KIRA_AXML_PACKAGE_MAX, no leading/trailing '.',
+ *               no '..', no control chars, no '/'/'\\'/':', and no encoded traversal sequences.
+ *   terminates: O(strlen(pkg)).
+ *   effects:    none (pure).
+ */
 static bool kira_axml_validate_package_name(const char *pkg) {
     if (!pkg || pkg[0] == '\0') {
         return false;
@@ -253,6 +274,9 @@ static int kira_axml_decode_pool_utf8(const uint8_t *data, size_t avail,
         return KIRA_AXML_ERR_FORMAT;
     }
 
+    if (byte_len == SIZE_MAX) {
+        return KIRA_AXML_ERR_BOUNDS;
+    }
     char *s = (char *)malloc(byte_len + 1U);
     if (!s) {
         return KIRA_AXML_ERR_NOMEM;

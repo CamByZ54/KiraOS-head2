@@ -23,6 +23,13 @@ extern int kira_wart_selftest(void);
 extern int kira_mvm_selftest(void);
 extern int kira_dyld4_fixups_selftest(void);
 
+/*
+ * Contract: kira_run_w42_selftest
+ *   requires:   runtime subsystems are linkable with valid static state.
+ *   ensures:    runs all six runtime module selftests; returns 0 if all pass, or negative index on first failure.
+ *   terminates: always (bounded sequence of six deterministic selftest calls).
+ *   effects:    emits pass/fail diagnostic lines to stdout/stderr; no heap allocation.
+ */
 int kira_run_w42_selftest(void) {
     int rc = kira_abins_selftest();
     if (rc != 0) {
@@ -66,6 +73,13 @@ int kira_run_w42_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_run_w42_status_json
+ *   requires:   buf != NULL and cap > 0.
+ *   ensures:    writes NUL-terminated JSON status within cap bytes and returns 0, or sets buf[0] = '\0' and returns -2 on truncation; returns -1 on invalid args.
+ *   terminates: always (bounded sequence of six selftest calls and one snprintf).
+ *   effects:    writes caller-owned buf only; no heap allocation.
+ */
 int kira_run_w42_status_json(char *buf, size_t cap) {
     if (buf == NULL || cap == 0u) {
         return -1;

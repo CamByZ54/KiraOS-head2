@@ -4658,10 +4658,23 @@ static bool kira_devmap_seen_insert(kira_devmap_seen_t *seen,
     return true;
 }
 
+/*
+ * Contract: kira_devmap_seen_free
+ *   requires:   seen may be NULL.
+ *   ensures:    releases any heap/huge-tier hash buffer owned by seen and
+ *               resets heap_hashes, count, cap, and huge_promoted to empty state.
+ *   terminates: O(1).
+ *   effects:    may call kira_huge_free; mutates *seen when non-NULL.
+ */
 static void kira_devmap_seen_free(kira_devmap_seen_t *seen) {
-    if (seen != NULL && seen->heap_hashes != NULL) {
-        kira_huge_free(&seen->huge_buf);
-        seen->heap_hashes = NULL;
+    if (seen != NULL) {
+        if (seen->heap_hashes != NULL) {
+            kira_huge_free(&seen->huge_buf);
+            seen->heap_hashes = NULL;
+        }
+        seen->count = 0U;
+        seen->cap = 0U;
+        seen->huge_promoted = false;
     }
 }
 

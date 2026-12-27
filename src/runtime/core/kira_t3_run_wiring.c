@@ -305,6 +305,13 @@ static int kira_w37_smoke_rundown(void) {
 
 _Static_assert(sizeof(kira_usn_event_t) == 64u, "kira_usn_event_t must be 64 bytes (64/page)");
 
+/*
+ * Contract: kira_btree_promote_nonresident
+ *   requires:   node != NULL (NULL returns -1).
+ *   ensures:    updates snap_xid, increments cow_refcnt, and marks node non-resident.
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates caller-owned *node only.
+ */
 int kira_btree_promote_nonresident(kira_btree_node_t *node, uint64_t next_xid) {
     if (!node) return -1;
     node->snap_xid = next_xid;
@@ -313,6 +320,13 @@ int kira_btree_promote_nonresident(kira_btree_node_t *node, uint64_t next_xid) {
     return 0;
 }
 
+/*
+ * Contract: kira_usn_emit_event
+ *   requires:   ring != NULL, head != NULL, cap > 0 and cap is a power of two.
+ *   ensures:    writes one event at (*head) & (cap - 1u) with widened 64-bit usn and increments *head; returns 0 or -1 on invalid args.
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates caller-owned ring slot and *head.
+ */
 int kira_usn_emit_event(kira_usn_event_t *ring, uint32_t cap, uint32_t *head,
                         kira_fid128_t fid, uint64_t xid, uint64_t epoch,
                         uint32_t reason, uint32_t verity_prefix) {
@@ -329,6 +343,13 @@ int kira_usn_emit_event(kira_usn_event_t *ring, uint32_t cap, uint32_t *head,
     return 0;
 }
 
+/*
+ * Contract: kira_omnibtree_selftest
+ *   requires:   none.
+ *   ensures:    validates btree promotion and USN ring emit invariants; returns 0 on pass or negative code on failure.
+ *   terminates: always (O(1), stack-local fixed-size ring).
+ *   effects:    stack-local state only; no heap or global mutations.
+ */
 int kira_omnibtree_selftest(void) {
     kira_btree_node_t node;
     memset(&node, 0, sizeof(node));
@@ -356,6 +377,13 @@ static uint64_t kira_cap_compute_mac(uint64_t secret, uint64_t ns_hash, uint64_t
     return h ^ (h >> 31);
 }
 
+/*
+ * Contract: kira_cap_vault_init
+ *   requires:   v != NULL (NULL is a no-op).
+ *   ensures:    zero-initializes *v, sets non-zero master_secret, and initializes current_epoch to 1.
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates caller-owned *v only.
+ */
 void kira_cap_vault_init(kira_cap_vault_t *v, uint64_t master_secret) {
     if (!v) return;
     memset(v, 0, sizeof(*v));
@@ -363,6 +391,13 @@ void kira_cap_vault_init(kira_cap_vault_t *v, uint64_t master_secret) {
     v->current_epoch = 1u;
 }
 
+/*
+ * Contract: kira_cap_issue
+ *   requires:   v != NULL, out_tok != NULL, ns_hash != 0, code_hash != 0.
+ *   ensures:    populates *out_tok with current epoch and MAC tag and returns 0, or returns -1 on invalid args.
+ *   terminates: always (O(1), no loops).
+ *   effects:    writes caller-owned *out_tok only.
+ */
 int kira_cap_issue(const kira_cap_vault_t *v, uint64_t ns_hash, uint64_t code_hash,
                    uint32_t cap_mask, bool shadow_admin, kira_cap_token_t *out_tok) {
     if (!v || !out_tok || ns_hash == 0u || code_hash == 0u) return -1;
@@ -376,13 +411,30 @@ int kira_cap_issue(const kira_cap_vault_t *v, uint64_t ns_hash, uint64_t code_ha
     return 0;
 }
 
+/*
+ * Contract: kira_shadow_elevate
+ *   requires:   v != NULL, out_tok != NULL, ns_hash != 0, code_hash != 0, !v->locked_out, v->current_epoch < UINT32_MAX.
+ *   ensures:    advances epoch without wraparound and issues a shadow-admin token, or returns -1 without mutating *v.
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates v->current_epoch and *out_tok on success.
+ */
 int kira_shadow_elevate(kira_cap_vault_t *v, uint64_t ns_hash, uint64_t code_hash,
                         uint32_t cap_mask, kira_cap_token_t *out_tok) {
-    if (!v || v->locked_out) return -1;
+    if (!v || !out_tok || ns_hash == 0u || code_hash == 0u ||
+        v->locked_out || v->current_epoch == UINT32_MAX) {
+        return -1;
+    }
     v->current_epoch++;
     return kira_cap_issue(v, ns_hash, code_hash, cap_mask, true, out_tok);
 }
 
+/*
+ * Contract: kira_vault_use
+ *   requires:   v != NULL, tok != NULL.
+ *   ensures:    verifies MAC, epoch, and required_cap; resets failed_attempts on success (returns 0), or increments failed_attempts and locks out at KIRA_CAP_MAX_RETRIES (returns -2).
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates v->failed_attempts and v->locked_out only.
+ */
 int kira_vault_use(kira_cap_vault_t *v, const kira_cap_token_t *tok, uint32_t required_cap) {
     if (!v || !tok || v->locked_out) return -1;
     uint64_t expected = kira_cap_compute_mac(v->master_secret, tok->caller_ns_hash, tok->code_sig_hash,
@@ -400,6 +452,13 @@ int kira_vault_use(kira_cap_vault_t *v, const kira_cap_token_t *tok, uint32_t re
     return 0;
 }
 
+/*
+ * Contract: kira_cap_vault_selftest
+ *   requires:   none.
+ *   ensures:    validates elevation, token verification, tamper rejection, and retry lockout; returns 0 on pass.
+ *   terminates: always (bounded by KIRA_CAP_MAX_RETRIES).
+ *   effects:    stack-local state only.
+ */
 int kira_cap_vault_selftest(void) {
     kira_cap_vault_t v;
     kira_cap_vault_init(&v, 0xCAFEBABE00112233ULL);
@@ -416,6 +475,13 @@ int kira_cap_vault_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_ringpty_init
+ *   requires:   ctx != NULL (NULL is a no-op).
+ *   ensures:    zero-initializes *ctx and initializes all KIRA_JFN_SLOTS descriptors with gen = 1.
+ *   terminates: always (bounded by KIRA_JFN_SLOTS).
+ *   effects:    mutates caller-owned *ctx only.
+ */
 void kira_ringpty_init(kira_ringpty_ctx_t *ctx) {
     if (!ctx) return;
     memset(ctx, 0, sizeof(*ctx));
@@ -426,9 +492,18 @@ void kira_ringpty_init(kira_ringpty_ctx_t *ctx) {
     }
 }
 
+/*
+ * Contract: kira_ringpty_write
+ *   requires:   ctx != NULL; data != NULL whenever len > 0.
+ *   ensures:    rejects corrupted ring occupancy (used > KIRA_PTY_RING_CAP) and insufficient space without underflow; copies len bytes and advances head.
+ *   terminates: always (bounded by len <= KIRA_PTY_RING_CAP).
+ *   effects:    mutates caller-owned ctx->ring only.
+ */
 int kira_ringpty_write(kira_ringpty_ctx_t *ctx, const uint8_t *data, size_t len) {
     if (!ctx || (!data && len > 0u)) return -1;
-    uint32_t avail = KIRA_PTY_RING_CAP - (ctx->ring.head - ctx->ring.tail);
+    uint32_t used = ctx->ring.head - ctx->ring.tail;
+    if (used > KIRA_PTY_RING_CAP) return -2;
+    uint32_t avail = KIRA_PTY_RING_CAP - used;
     if (len > avail) return -2;
     for (size_t i = 0u; i < len; ++i) {
         ctx->ring.buf[(ctx->ring.head + (uint32_t)i) & (KIRA_PTY_RING_CAP - 1u)] = data[i];
@@ -437,6 +512,13 @@ int kira_ringpty_write(kira_ringpty_ctx_t *ctx, const uint8_t *data, size_t len)
     return 0;
 }
 
+/*
+ * Contract: kira_ringpty_read
+ *   requires:   ctx != NULL, out != NULL, out_len != NULL.
+ *   ensures:    reads min(used, cap) bytes into out, advances tail, writes count to *out_len, and returns 0 (or -1 on NULL args).
+ *   terminates: always (bounded by min(used, cap)).
+ *   effects:    mutates ctx->ring.tail, out, and *out_len.
+ */
 int kira_ringpty_read(kira_ringpty_ctx_t *ctx, uint8_t *out, size_t cap, size_t *out_len) {
     if (!ctx || !out || !out_len) return -1;
     uint32_t used = ctx->ring.head - ctx->ring.tail;
@@ -449,6 +531,13 @@ int kira_ringpty_read(kira_ringpty_ctx_t *ctx, uint8_t *out, size_t cap, size_t 
     return 0;
 }
 
+/*
+ * Contract: kira_bridge_swap_jfn
+ *   requires:   ctx != NULL, slot < KIRA_JFN_SLOTS, new_fd >= 0.
+ *   ensures:    saves previous fd, installs new_fd, marks slot swapped, increments gen, and returns 0 (or -1 on invalid args).
+ *   terminates: always (O(1), no loops).
+ *   effects:    mutates caller-owned ctx->jfn[slot].
+ */
 int kira_bridge_swap_jfn(kira_ringpty_ctx_t *ctx, uint32_t slot, int32_t new_fd) {
     if (!ctx || slot >= KIRA_JFN_SLOTS || new_fd < 0) return -1;
     ctx->jfn[slot].saved_fd = ctx->jfn[slot].fd;
@@ -458,6 +547,13 @@ int kira_bridge_swap_jfn(kira_ringpty_ctx_t *ctx, uint32_t slot, int32_t new_fd)
     return 0;
 }
 
+/*
+ * Contract: kira_bridge_unwind
+ *   requires:   ctx != NULL (NULL is a no-op).
+ *   ensures:    restores all swapped descriptor slots to saved_fd, clears swapped flag, and increments gen.
+ *   terminates: always (bounded by KIRA_JFN_SLOTS).
+ *   effects:    mutates caller-owned ctx->jfn entries.
+ */
 void kira_bridge_unwind(kira_ringpty_ctx_t *ctx) {
     if (!ctx) return;
     for (uint32_t i = 0u; i < KIRA_JFN_SLOTS; ++i) {
@@ -469,6 +565,13 @@ void kira_bridge_unwind(kira_ringpty_ctx_t *ctx) {
     }
 }
 
+/*
+ * Contract: kira_ringpty_selftest
+ *   requires:   none.
+ *   ensures:    validates ring buffer round-trip and descriptor swap/unwind; returns 0 on pass or negative code on failure.
+ *   terminates: always (O(1)).
+ *   effects:    stack-local state only.
+ */
 int kira_ringpty_selftest(void) {
     kira_ringpty_ctx_t ctx;
     kira_ringpty_init(&ctx);
@@ -486,6 +589,13 @@ int kira_ringpty_selftest(void) {
     return 0;
 }
 
+/*
+ * Contract: kira_run_w39_selftest
+ *   requires:   runtime subsystems are linkable with valid static state.
+ *   ensures:    executes all wired runtime module selftests and smoke tests; returns 0 if all pass or negative code on first failure.
+ *   terminates: always (bounded sequence of deterministic selftest calls).
+ *   effects:    emits pass/fail diagnostic lines to stdout/stderr; no heap allocation.
+ */
 int kira_run_w39_selftest(void) {
     int rc = kira_art16_selftest();
     if (rc != 0) {

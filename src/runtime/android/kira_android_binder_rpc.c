@@ -114,7 +114,7 @@ static kira_intent_err_t url_decode_n(
     for (size_t i = 0; i < src_len; i++) {
         unsigned char uch = (unsigned char)src[i];
         if (uch == '%') {
-            if (i + 2U >= src_len) {
+            if (src_len - i <= 2U) {
                 return KIRA_INTENT_ERR_SYNTAX;
             }
             int hi = hex_val(src[i + 1U]);
@@ -128,7 +128,7 @@ static kira_intent_err_t url_decode_n(
         if (uch < 0x20U || uch == 0x7FU) {
             return KIRA_INTENT_ERR_SYNTAX;
         }
-        if (out + 1U >= dst_size) {
+        if (out >= dst_size - 1U) {
             return KIRA_INTENT_ERR_OVERFLOW;
         }
         dst[out++] = (char)uch;
@@ -137,6 +137,13 @@ static kira_intent_err_t url_decode_n(
     return KIRA_INTENT_OK;
 }
 
+/*
+ * Contract: path_has_dotdot
+ *   requires:   none (returns false if path == NULL).
+ *   ensures:    returns true iff path contains '\\' or a ".." path segment.
+ *   terminates: O(strlen(path)).
+ *   effects:    none (pure).
+ */
 static bool path_has_dotdot(const char *path) {
     if (!path) {
         return false;
@@ -165,6 +172,13 @@ static bool path_has_dotdot(const char *path) {
     return false;
 }
 
+/*
+ * Contract: has_path_sep_or_dotdot
+ *   requires:   none (returns false if s == NULL).
+ *   ensures:    returns true iff s contains '/', '\\', or "..".
+ *   terminates: O(strlen(s)).
+ *   effects:    none (pure).
+ */
 static bool has_path_sep_or_dotdot(const char *s) {
     if (!s) {
         return false;
