@@ -2941,6 +2941,13 @@ static bool kira_steam_env_is_denylisted(const char *key,
         "LD_DEBUG",
         "LD_DEBUG_OUTPUT",
         "LD_DYNAMIC_WEAK",
+        "LD_PROFILE",
+        "LD_ORIGIN_PATH",
+        "LD_SHOW_AUXV",
+        "GLIBC_TUNABLES",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "VK_LAYER_PATH",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
         "GCONV_PATH",
@@ -4441,6 +4448,524 @@ static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
     return KIRA_NT_GATE_OK;
 }
 
+/* -------------------------------------------------------------------------
+ * Study 158 Layer-3: Full dosdevices/ Prefix Device-Map Gate & Chained Proof
+ * ------------------------------------------------------------------------- */
+
+#define KIRA_PREFIX_DEVMAP_OK              0U
+#define KIRA_PREFIX_DEVMAP_ERR_ARGS        1U
+#define KIRA_PREFIX_DEVMAP_ERR_PATH        2U
+#define KIRA_PREFIX_DEVMAP_ERR_OPEN        3U
+#define KIRA_PREFIX_DEVMAP_ERR_ESCAPE      4U
+#define KIRA_PREFIX_DEVMAP_ERR_DUP_DRIVE   5U
+#define KIRA_PREFIX_DEVMAP_ERR_ENV         6U
+#define KIRA_PREFIX_DEVMAP_ERR_ALLOC       7U
+
+#define KIRA_PREFIX_DEVMAP_FLAG_NO_SHADOW  (1U << 0)
+#define KIRA_PREFIX_DEVMAP_FLAG_HUGE_GROW  (1U << 1)
+#define KIRA_PREFIX_DEVMAP_FLAG_PFX_SUB    (1U << 2)
+#define KIRA_PREFIX_DEVMAP_FLAG_HAS_DRIVE  (1U << 3)
+
+#define KIRA_PREFIX_DEVMAP_STACK_LIMIT     64U
+#define KIRA_PREFIX_DEVMAP_FNV1A_OFFSET    14695981039346656037ULL
+#define KIRA_PREFIX_DEVMAP_FNV1A_PRIME     1099511628211ULL
+
+typedef struct {
+    uint64_t chained_proof;     /* FNV-1a 64-bit proof chained over path, devmap, env */
+    uint64_t env_proof_hash;    /* Chained env_audit->proof_hash */
+    uint32_t entries_scanned;   /* Total dosdevices/ entries inspected */
+    uint32_t symlink_entries;   /* Symlink entries resolved via readlinkat() */
+    uint32_t rejected_entries;  /* Escaping, reserved, or duplicate entries */
+    uint32_t huge_promoted;     /* 1 iff entry hash table grew to kira_huge_alloc_tier */
+    uint32_t flags;             /* KIRA_PREFIX_DEVMAP_FLAG_* bitmask */
+    int8_t   path_risk_i8;      /* 0-float INT8 [0..126], 127 = fail-closed */
+    int8_t   env_risk_i8;       /* 0-float INT8 [0..126], 127 = fail-closed */
+    int8_t   combined_risk_i8;  /* 0-float INT8 [0..126] allow, 127 = fail-closed */
+    uint8_t  status;            /* KIRA_PREFIX_DEVMAP_OK or KIRA_PREFIX_DEVMAP_ERR_* */
+    uint32_t reserved;          /* Zeroed padding */
+} kira_prefix_devmap_audit_l3_t;
+
+_Static_assert(sizeof(kira_prefix_devmap_audit_l3_t) <= 64U,
+               "kira_prefix_devmap_audit_l3_t must remain <= 64 bytes");
+
+/*
+ * Contract: kira_prefix_devmap_fnv1a_bytes
+ *   requires:   data != NULL when len > 0.
+ *   ensures:    folds data[0..len) into FNV-1a 64-bit accumulator h.
+ *   terminates: O(len).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_prefix_devmap_fnv1a_bytes(uint64_t h,
+                                               const void *data,
+                                               size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0U; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= KIRA_PREFIX_DEVMAP_FNV1A_PRIME;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_prefix_devmap_is_drive_link
+ *   requires:   name != NULL.
+ *   ensures:    returns true iff name matches ASCII [A-Za-z]: and writes
+ *               lowercase drive index [0..25] to *out_idx when non-NULL.
+ *   terminates: O(1).
+ *   effects:    writes *out_idx when matched and non-NULL.
+ */
+static bool kira_prefix_devmap_is_drive_link(const char *name, uint32_t *out_idx) {
+    if (name == NULL) {
+        return false;
+    }
+    unsigned char c0 = (unsigned char)name[0];
+    if (name[1] != ':' || name[2] != '\0') {
+        return false;
+    }
+    if (c0 >= 'A' && c0 <= 'Z') {
+        if (out_idx != NULL) {
+            *out_idx = (uint32_t)(c0 - 'A');
+        }
+        return true;
+    }
+    if (c0 >= 'a' && c0 <= 'z') {
+        if (out_idx != NULL) {
+            *out_idx = (uint32_t)(c0 - 'a');
+        }
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_prefix_devmap_target_escapes
+ *   requires:   target != NULL && target_len > 0.
+ *   ensures:    returns true iff a dosdevices/ symlink target escapes prefix
+ *               containment (absolute '/', control/non-ASCII bytes, 'z:' root
+ *               alias, or '..' traversal outside the single standard Wine
+ *               '../drive_c' prefix root).
+ *   terminates: O(target_len).
+ *   effects:    none (pure).
+ */
+static bool kira_prefix_devmap_target_escapes(const char *target,
+                                              size_t target_len) {
+    if (target == NULL || target_len == 0U) {
+        return true;
+    }
+    for (size_t i = 0U; i < target_len; i++) {
+        unsigned char c = (unsigned char)target[i];
+        if (c < 0x20U || c >= 0x7FU) {
+            return true;
+        }
+    }
+    if (target[0] == '/' || target[0] == '\\') {
+        return true;
+    }
+
+    const char *rel = target;
+    size_t rel_len = target_len;
+
+    /* Permit standard Wine layout: dosdevices/c: -> ../drive_c (or subpaths). */
+    if (rel_len >= 10U &&
+        memcmp(rel, "../drive_c", 10U) == 0 &&
+        (rel_len == 10U || rel[10] == '/' || rel[10] == '\\')) {
+        if (rel_len == 10U) {
+            return false;
+        }
+        rel += 11U;
+        rel_len -= 11U;
+        if (rel_len == 0U) {
+            return false;
+        }
+    }
+
+    uint64_t trace_hash = 0ULL;
+    if (kira_nt_resolve_beneath(rel, 4U, 0U, NULL, 0U, &trace_hash) != KIRA_STEAM_OK) {
+        return true;
+    }
+    return false;
+}
+
+typedef struct {
+    uint64_t stack_hashes[KIRA_PREFIX_DEVMAP_STACK_LIMIT];
+    uint64_t *heap_hashes;
+    kira_huge_buf_t huge_buf;
+    size_t count;
+    size_t cap;
+    bool huge_promoted;
+} kira_devmap_seen_t;
+
+/*
+ * Contract: kira_devmap_seen_insert
+ *   requires:   seen != NULL.
+ *   ensures:    inserts FNV-1a entry name hash h; detects duplicates (sets
+ *               *is_dup = true); grows via kira_huge_alloc_tier (no 4 MiB cap)
+ *               when entry count exceeds KIRA_PREFIX_DEVMAP_STACK_LIMIT (64).
+ *   terminates: O(count).
+ *   effects:    may allocate/free via kira_huge_alloc_tier / kira_huge_free.
+ */
+static bool kira_devmap_seen_insert(kira_devmap_seen_t *seen,
+                                    uint64_t h,
+                                    bool *is_dup) {
+    if (seen == NULL || is_dup == NULL) {
+        return false;
+    }
+    *is_dup = false;
+
+    const uint64_t *arr = (seen->heap_hashes != NULL)
+                              ? seen->heap_hashes
+                              : seen->stack_hashes;
+    for (size_t i = 0U; i < seen->count; i++) {
+        if (arr[i] == h) {
+            *is_dup = true;
+            return false;
+        }
+    }
+
+    if (seen->heap_hashes == NULL && seen->count < KIRA_PREFIX_DEVMAP_STACK_LIMIT) {
+        seen->stack_hashes[seen->count++] = h;
+        return true;
+    }
+
+    if (seen->count >= seen->cap) {
+        size_t new_cap = (seen->cap == 0U) ? 128U : (seen->cap * 2U);
+        if (new_cap < seen->cap || new_cap > (SIZE_MAX / sizeof(uint64_t))) {
+            return false;
+        }
+        size_t need_bytes = new_cap * sizeof(uint64_t);
+        if (need_bytes < KIRA_MTHP_64K_SIZE) {
+            need_bytes = KIRA_MTHP_64K_SIZE;
+            new_cap = need_bytes / sizeof(uint64_t);
+        }
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc_tier(need_bytes, KIRA_HUGE_TIER_64K, true, &next_buf)) {
+            return false;
+        }
+        uint64_t *dst = (uint64_t *)next_buf.ptr;
+        if (seen->count > 0U) {
+            memcpy(dst, arr, seen->count * sizeof(uint64_t));
+        }
+        if (seen->heap_hashes != NULL) {
+            kira_huge_free(&seen->huge_buf);
+        }
+        seen->huge_buf = next_buf;
+        seen->heap_hashes = dst;
+        seen->cap = new_cap;
+        seen->huge_promoted = true;
+    }
+
+    seen->heap_hashes[seen->count++] = h;
+    return true;
+}
+
+static void kira_devmap_seen_free(kira_devmap_seen_t *seen) {
+    if (seen != NULL && seen->heap_hashes != NULL) {
+        kira_huge_free(&seen->huge_buf);
+        seen->heap_hashes = NULL;
+    }
+}
+
+/*
+ * Contract: kira_prefix_devmap_audit_dir
+ *   requires:   parent_fd >= 0, subname != NULL, audit != NULL, hash_io != NULL.
+ *   ensures:    enumerates all entries inside parent_fd/subname via
+ *               openat2(RESOLVE_NO_SYMLINKS) + fdopendir() + readlinkat(),
+ *               with no GlobalDosDevicesDirectory shadow fallback. Rejects
+ *               any z:/Z: entry, duplicate CI drive letter, escaping symlink
+ *               target, control/non-ASCII entry name, or non-regular/non-dir
+ *               unexpected entry. Grows seen-entry storage via
+ *               kira_huge_alloc_tier past 64 entries.
+ *   terminates: bounded by directory entries in parent_fd/subname.
+ *   effects:    read-only directory enumeration and readlinkat() calls;
+ *               temporary huge-tier alloc if > 64 entries.
+ */
+static uint8_t kira_prefix_devmap_audit_dir(int parent_fd,
+                                            const char *subname,
+                                            kira_prefix_devmap_audit_l3_t *audit,
+                                            uint64_t *hash_io,
+                                            int32_t *extra_risk_io) {
+    struct stat st;
+    if (fstatat(parent_fd, subname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) {
+            return KIRA_PREFIX_DEVMAP_OK;
+        }
+        return KIRA_PREFIX_DEVMAP_ERR_OPEN;
+    }
+    if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) {
+        audit->rejected_entries++;
+        return KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+    }
+
+    int dos_fd = -1;
+    if (kira_steam_openat2_nosym(parent_fd, subname, O_RDONLY | O_DIRECTORY, 0U, &dos_fd) != KIRA_STEAM_OK ||
+        dos_fd < 0) {
+        return KIRA_PREFIX_DEVMAP_ERR_OPEN;
+    }
+
+    DIR *dir = fdopendir(dos_fd);
+    if (dir == NULL) {
+        close(dos_fd);
+        return KIRA_PREFIX_DEVMAP_ERR_OPEN;
+    }
+    /* dir now owns dos_fd; closed via closedir(dir). */
+
+    kira_devmap_seen_t seen;
+    memset(&seen, 0, sizeof(seen));
+    uint32_t drive_mask = 0U;
+    uint8_t status = KIRA_PREFIX_DEVMAP_OK;
+    char link_buf[KIRA_STEAM_MAX_PATH];
+
+    for (;;) {
+        errno = 0;
+        struct dirent *ent = readdir(dir);
+        if (ent == NULL) {
+            if (errno != 0) {
+                status = KIRA_PREFIX_DEVMAP_ERR_OPEN;
+            }
+            break;
+        }
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        size_t name_len = strnlen(name, KIRA_STEAM_MAX_PATH);
+        if (name_len == 0U || name_len >= KIRA_STEAM_MAX_PATH) {
+            audit->rejected_entries++;
+            status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+            break;
+        }
+
+        audit->entries_scanned++;
+        *hash_io = kira_prefix_devmap_fnv1a_bytes(*hash_io, name, name_len);
+        *hash_io = kira_prefix_devmap_fnv1a_bytes(*hash_io, "\0", 1U);
+
+        /* Track CI-normalized entry hash with HugePage growth past 64 entries. */
+        uint64_t name_hash = kira_steam_env_hash_key_ci(name, name_len);
+        bool is_dup = false;
+        if (!kira_devmap_seen_insert(&seen, name_hash, &is_dup)) {
+            audit->rejected_entries++;
+            status = is_dup ? KIRA_PREFIX_DEVMAP_ERR_DUP_DRIVE
+                            : KIRA_PREFIX_DEVMAP_ERR_ALLOC;
+            break;
+        }
+
+        /* Reject any non-printable / non-ASCII entry name. */
+        for (size_t i = 0U; i < name_len; i++) {
+            unsigned char c = (unsigned char)name[i];
+            if (c < 0x20U || c >= 0x7FU || c == '/' || c == '\\') {
+                audit->rejected_entries++;
+                status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+                break;
+            }
+        }
+        if (status != KIRA_PREFIX_DEVMAP_OK) {
+            break;
+        }
+
+        uint32_t drive_idx = 0U;
+        if (kira_prefix_devmap_is_drive_link(name, &drive_idx)) {
+            audit->flags |= KIRA_PREFIX_DEVMAP_FLAG_HAS_DRIVE;
+            /* z: / Z: unconditionally exposes host root. */
+            if (drive_idx == 25U) {
+                audit->rejected_entries++;
+                status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+                break;
+            }
+            if ((drive_mask & (1U << drive_idx)) != 0U) {
+                audit->rejected_entries++;
+                status = KIRA_PREFIX_DEVMAP_ERR_DUP_DRIVE;
+                break;
+            }
+            drive_mask |= (1U << drive_idx);
+            /* Non-C: drive letters carry elevated review risk. */
+            if (drive_idx != 2U) {
+                *extra_risk_io += 8;
+            }
+        }
+
+        struct stat est;
+        if (fstatat(dos_fd, name, &est, AT_SYMLINK_NOFOLLOW) != 0) {
+            audit->rejected_entries++;
+            status = KIRA_PREFIX_DEVMAP_ERR_OPEN;
+            break;
+        }
+        if (S_ISLNK(est.st_mode)) {
+            audit->symlink_entries++;
+            ssize_t rlen = readlinkat(dos_fd, name, link_buf, sizeof(link_buf) - 1U);
+            if (rlen <= 0 || (size_t)rlen >= sizeof(link_buf) - 1U) {
+                audit->rejected_entries++;
+                status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+                break;
+            }
+            link_buf[rlen] = '\0';
+            *hash_io = kira_prefix_devmap_fnv1a_bytes(*hash_io, link_buf, (size_t)rlen);
+            if (kira_prefix_devmap_target_escapes(link_buf, (size_t)rlen)) {
+                audit->rejected_entries++;
+                status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+                break;
+            }
+        } else if (S_ISDIR(est.st_mode)) {
+            /* Subdirectory inside dosdevices/ is disallowed (no shadow dirs). */
+            audit->rejected_entries++;
+            status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+            break;
+        }
+    }
+
+    if (seen.huge_promoted) {
+        audit->huge_promoted = 1U;
+        audit->flags |= KIRA_PREFIX_DEVMAP_FLAG_HUGE_GROW;
+    }
+    kira_devmap_seen_free(&seen);
+    closedir(dir);
+    return status;
+}
+
+/*
+ * Contract: kira_prefix_devmap_gate_l3
+ *   requires:   prefix_path != NULL && out_audit != NULL;
+ *               env_audit != NULL for allow verdict.
+ *   ensures:    audits all entries in <prefix_path>/dosdevices and
+ *               <prefix_path>/pfx/dosdevices (if present) via openat2/fdopendir
+ *               + readlinkat() with zero GlobalDosDevicesDirectory shadow
+ *               fallback, pairs path_risk_i8 and env_risk_i8 into a unified
+ *               combined_risk_i8 ([0..126] allow, 127 fail-closed), and records
+ *               a deterministic FNV-1a 64-bit chained_proof.
+ *   terminates: bounded by prefix length and dosdevices/ entry count.
+ *   effects:    read-only directory/symlink inspection; mutates *out_audit.
+ */
+int kira_prefix_devmap_gate_l3(const char *prefix_path,
+                               const kira_steam_env_audit_t *env_audit,
+                               bool prefix_hardened,
+                               kira_prefix_devmap_audit_l3_t *out_audit) {
+    if (out_audit == NULL) {
+        return -(int)KIRA_PREFIX_DEVMAP_ERR_ARGS;
+    }
+    memset(out_audit, 0, sizeof(*out_audit));
+    out_audit->path_risk_i8 = (int8_t)127;
+    out_audit->env_risk_i8 = (int8_t)127;
+    out_audit->combined_risk_i8 = (int8_t)127;
+    out_audit->flags = KIRA_PREFIX_DEVMAP_FLAG_NO_SHADOW;
+
+    uint64_t proof = KIRA_PREFIX_DEVMAP_FNV1A_OFFSET;
+
+    if (prefix_path == NULL || prefix_path[0] == '\0') {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_ARGS;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "ARGS", 4U);
+        return -(int)out_audit->status;
+    }
+
+    if (kira_steam_compat_validate_prefix_path(prefix_path) != KIRA_STEAM_OK) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_PATH;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "PATH", 4U);
+        return -(int)out_audit->status;
+    }
+
+    uint64_t path_trace = 0ULL;
+    if (kira_nt_resolve_beneath(prefix_path, 4U, 0U, NULL, 0U, &path_trace) != KIRA_STEAM_OK) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_PATH;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "RESV", 4U);
+        return -(int)out_audit->status;
+    }
+    proof = kira_prefix_devmap_fnv1a_bytes(proof, &path_trace, sizeof(path_trace));
+
+    int32_t path_risk = prefix_hardened ? 0 : 127;
+    if (path_risk >= 127) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_PATH;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "HARD", 4U);
+        return -(int)out_audit->status;
+    }
+
+    if (env_audit == NULL ||
+        env_audit->status != KIRA_STEAM_ENV_OK ||
+        env_audit->env_risk_i8 < 0 ||
+        env_audit->env_risk_i8 >= 127) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_ENV;
+        if (env_audit != NULL) {
+            out_audit->env_proof_hash = env_audit->proof_hash;
+            proof = kira_prefix_devmap_fnv1a_bytes(proof, &env_audit->proof_hash, sizeof(env_audit->proof_hash));
+        }
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "ENV", 3U);
+        return -(int)out_audit->status;
+    }
+
+    out_audit->env_risk_i8 = env_audit->env_risk_i8;
+    out_audit->env_proof_hash = env_audit->proof_hash;
+    proof = kira_prefix_devmap_fnv1a_bytes(proof, &env_audit->proof_hash, sizeof(env_audit->proof_hash));
+
+    char clean_prefix[KIRA_STEAM_MAX_PATH];
+    if (kira_steam_trim_trailing_slashes(prefix_path, clean_prefix, sizeof(clean_prefix)) != KIRA_STEAM_OK ||
+        strcmp(clean_prefix, "/") == 0) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_PATH;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "TRIM", 4U);
+        return -(int)out_audit->status;
+    }
+
+    int pfx_root_fd = -1;
+    if (kira_steam_openat2_nosym(AT_FDCWD, clean_prefix, O_RDONLY | O_DIRECTORY, 0U, &pfx_root_fd) != KIRA_STEAM_OK ||
+        pfx_root_fd < 0) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_OPEN;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "OPEN", 4U);
+        return -(int)out_audit->status;
+    }
+
+    int32_t extra_risk = 0;
+    uint8_t rc = kira_prefix_devmap_audit_dir(pfx_root_fd, "dosdevices", out_audit, &proof, &extra_risk);
+    if (rc == KIRA_PREFIX_DEVMAP_OK) {
+        struct stat pfx_st;
+        if (fstatat(pfx_root_fd, "pfx", &pfx_st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(pfx_st.st_mode) || !S_ISDIR(pfx_st.st_mode)) {
+                out_audit->rejected_entries++;
+                rc = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+            } else {
+                int pfx_sub_fd = -1;
+                if (kira_steam_openat2_nosym(pfx_root_fd, "pfx", O_RDONLY | O_DIRECTORY, 0U, &pfx_sub_fd) != KIRA_STEAM_OK ||
+                    pfx_sub_fd < 0) {
+                    rc = KIRA_PREFIX_DEVMAP_ERR_OPEN;
+                } else {
+                    out_audit->flags |= KIRA_PREFIX_DEVMAP_FLAG_PFX_SUB;
+                    rc = kira_prefix_devmap_audit_dir(pfx_sub_fd, "dosdevices", out_audit, &proof, &extra_risk);
+                    close(pfx_sub_fd);
+                }
+            }
+        } else if (errno != ENOENT && errno != ENOTDIR) {
+            rc = KIRA_PREFIX_DEVMAP_ERR_OPEN;
+        }
+    }
+    close(pfx_root_fd);
+
+    if (out_audit->symlink_entries > 8U) {
+        extra_risk += 4;
+    }
+    path_risk += extra_risk;
+    if (rc != KIRA_PREFIX_DEVMAP_OK || path_risk >= 127) {
+        out_audit->status = (rc != KIRA_PREFIX_DEVMAP_OK) ? rc : KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+        out_audit->path_risk_i8 = (int8_t)127;
+        out_audit->combined_risk_i8 = (int8_t)127;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, &out_audit->status, 1U);
+        return -(int)out_audit->status;
+    }
+
+    int32_t combined = path_risk + (int32_t)out_audit->env_risk_i8;
+    if (combined < 0) {
+        combined = 0;
+    }
+    if (combined >= 127) {
+        out_audit->status = KIRA_PREFIX_DEVMAP_ERR_ESCAPE;
+        out_audit->path_risk_i8 = (int8_t)path_risk;
+        out_audit->combined_risk_i8 = (int8_t)127;
+        out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, "SAT", 3U);
+        return -(int)out_audit->status;
+    }
+
+    out_audit->path_risk_i8 = (int8_t)path_risk;
+    out_audit->combined_risk_i8 = (int8_t)combined;
+    out_audit->status = KIRA_PREFIX_DEVMAP_OK;
+    uint8_t risk_byte = (uint8_t)out_audit->combined_risk_i8;
+    out_audit->chained_proof = kira_prefix_devmap_fnv1a_bytes(proof, &risk_byte, 1U);
+    return (int)KIRA_PREFIX_DEVMAP_OK;
+}
+
 /*
  * Contract: kira_steam_l3_guard_selftest
  *   requires:   none.
@@ -4448,7 +4973,8 @@ static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
  *               env block validator checks, and dynamic kira_env_block (checked
  *               size_t math, double-NUL invariant, optional 2 MiB slab, sorting,
  *               and hash-chained launch proof), plus Study 155 dual-pass
- *               restricted-SID ACL and LPC/ALPC frame/QoS gate (0 = pass).
+ *               restricted-SID ACL and LPC/ALPC frame/QoS gate, and Study 158
+ *               expanded denylist + kira_prefix_devmap_gate_l3 (0 = pass).
  *   terminates: bounded over fixed test vectors.
  *   effects:    temporary huge-tier/heap alloc & free during selftest checks.
  */
@@ -4789,6 +5315,100 @@ int kira_steam_l3_guard_selftest(void) {
             return -46;
         }
         kira_env_block_free(&h_blk);
+    }
+
+    /* Study 158 Layer-3: expanded k_always_denied + kira_prefix_devmap_gate_l3 */
+    {
+        static const char *const k_s158_denied[] = {
+            "LD_PROFILE=foo\0",
+            "LD_ORIGIN_PATH=/tmp\0",
+            "LD_SHOW_AUXV=1\0",
+            "GLIBC_TUNABLES=glibc.malloc.check=1\0",
+            "PYTHONSTARTUP=/tmp/s.py\0",
+            "PYTHONPATH=/tmp\0",
+            "VK_LAYER_PATH=/tmp\0"
+        };
+        kira_steam_env_audit_t d_audit;
+        for (size_t i = 0U; i < sizeof(k_s158_denied) / sizeof(k_s158_denied[0]); i++) {
+            size_t blen = strlen(k_s158_denied[i]) + 2U;
+            if (kira_steam_validate_env_block_l3(k_s158_denied[i], blen, 0U, 0U, &d_audit) >= 0 ||
+                d_audit.status != KIRA_STEAM_ENV_ERR_DENYLIST ||
+                d_audit.env_risk_i8 != 127) {
+                return -47;
+            }
+        }
+
+        static const char k_s158_env_ok[] = "HOME=/tmp\0";
+        if (kira_steam_validate_env_block_l3(k_s158_env_ok, sizeof(k_s158_env_ok), 0U, 0U, &d_audit) != 0) {
+            return -48;
+        }
+
+        kira_prefix_devmap_audit_l3_t dm_audit;
+        char tmp_tpl[] = "/tmp/kira_s158_XXXXXX";
+        char *pfx_dir = mkdtemp(tmp_tpl);
+        if (pfx_dir == NULL) {
+            return -49;
+        }
+        char dos_dir[KIRA_STEAM_MAX_PATH];
+        char drive_c[KIRA_STEAM_MAX_PATH];
+        char link_c[KIRA_STEAM_MAX_PATH];
+        char link_d[KIRA_STEAM_MAX_PATH];
+        char link_z[KIRA_STEAM_MAX_PATH];
+        if (snprintf(dos_dir, sizeof(dos_dir), "%s/dosdevices", pfx_dir) <= 0 ||
+            snprintf(drive_c, sizeof(drive_c), "%s/drive_c", pfx_dir) <= 0 ||
+            snprintf(link_c, sizeof(link_c), "%s/dosdevices/c:", pfx_dir) <= 0 ||
+            snprintf(link_d, sizeof(link_d), "%s/dosdevices/d:", pfx_dir) <= 0 ||
+            snprintf(link_z, sizeof(link_z), "%s/dosdevices/z:", pfx_dir) <= 0) {
+            rmdir(pfx_dir);
+            return -50;
+        }
+        int s158_rc = 0;
+        if (mkdir(dos_dir, 0700) != 0 || mkdir(drive_c, 0700) != 0 ||
+            symlink("../drive_c", link_c) != 0) {
+            s158_rc = -51;
+        } else {
+            /* Safe c: -> ../drive_c */
+            if (kira_prefix_devmap_gate_l3(pfx_dir, &d_audit, true, &dm_audit) != 0 ||
+                dm_audit.combined_risk_i8 < 0 || dm_audit.combined_risk_i8 >= 127 ||
+                dm_audit.chained_proof == 0ULL || dm_audit.entries_scanned != 1U) {
+                s158_rc = -52;
+            }
+            /* Non-z escaping drive d: -> /etc must fail closed */
+            if (s158_rc == 0 && symlink("/etc", link_d) == 0) {
+                if (kira_prefix_devmap_gate_l3(pfx_dir, &d_audit, true, &dm_audit) >= 0 ||
+                    dm_audit.combined_risk_i8 != 127 ||
+                    dm_audit.status != KIRA_PREFIX_DEVMAP_ERR_ESCAPE) {
+                    s158_rc = -53;
+                }
+                unlink(link_d);
+            }
+            /* Root alias z: -> / must fail closed */
+            if (s158_rc == 0 && symlink("/", link_z) == 0) {
+                if (kira_prefix_devmap_gate_l3(pfx_dir, &d_audit, true, &dm_audit) >= 0 ||
+                    dm_audit.combined_risk_i8 != 127 ||
+                    dm_audit.status != KIRA_PREFIX_DEVMAP_ERR_ESCAPE) {
+                    s158_rc = -54;
+                }
+                unlink(link_z);
+            }
+            /* Missing env_audit must fail closed */
+            if (s158_rc == 0) {
+                if (kira_prefix_devmap_gate_l3(pfx_dir, NULL, true, &dm_audit) >= 0 ||
+                    dm_audit.combined_risk_i8 != 127 ||
+                    dm_audit.status != KIRA_PREFIX_DEVMAP_ERR_ENV) {
+                    s158_rc = -55;
+                }
+            }
+        }
+        unlink(link_d);
+        unlink(link_z);
+        unlink(link_c);
+        rmdir(drive_c);
+        rmdir(dos_dir);
+        rmdir(pfx_dir);
+        if (s158_rc != 0) {
+            return s158_rc;
+        }
     }
 
     return 0;

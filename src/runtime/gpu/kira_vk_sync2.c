@@ -6187,6 +6187,503 @@ static kira_vksync_status_t kira_vksync_disp_wait_eval(
 }
 
 /* =========================================================================
+ * Study 158: HugePage Wait-For Graph Arena, Iterative O(V+E) Deadlock
+ * Cycle Rejection, Scoped Owner Abandonment & 0-Float INT8 Contention Score
+ * ========================================================================= */
+
+#define KIRA_VKSYNC_WGRAPH_MAGIC          0x4B565747u /* "KVWG" */
+#define KIRA_VKSYNC_WGRAPH_SLAB_HDR_BYTES 64u
+#define KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS \
+    ((uint32_t)((KIRA_HUGEPAGE_SIZE - KIRA_VKSYNC_WGRAPH_SLAB_HDR_BYTES) / 64u))
+#define KIRA_VKSYNC_WGRAPH_CONTENTION_FAIL 127
+
+enum {
+    KIRA_VKSYNC_WBLK_FREE      = 0u,
+    KIRA_VKSYNC_WBLK_ACTIVE    = 1u,
+    KIRA_VKSYNC_WBLK_SATISFIED = 2u,
+    KIRA_VKSYNC_WBLK_ABANDONED = 3u
+};
+
+/* Exact 64-byte runtime wait-block record (NT KWAIT_BLOCK analog). */
+typedef struct {
+    uint64_t waiter_tid;
+    uint64_t owner_tid;
+    uint64_t wait_value;
+    uint64_t seq;
+    uint32_t sem_id;
+    uint32_t block_id;
+    uint32_t next_waiter_blk;
+    uint32_t next_sem_blk;
+    uint8_t  wait_mode;
+    uint8_t  state;
+    uint8_t  abandoned;
+    int8_t   contention_i8;
+    uint8_t  reserved[12];
+} kira_vksync_wblock_t;
+
+/* Header stored at the base of each chained 2 MiB HugePage slab. */
+typedef struct kira_vksync_wgraph_slab {
+    kira_huge_buf_t                 buf;
+    struct kira_vksync_wgraph_slab *next;
+    uint32_t                        capacity;
+    uint32_t                        used;
+    uint32_t                        slab_index;
+    uint32_t                        reserved0;
+    uint8_t                         reserved1[16];
+} kira_vksync_wgraph_slab_t;
+
+/* Compact <= 64 B handle owning an unbounded chain of 2 MiB HugePage slabs. */
+typedef struct {
+    kira_vksync_wgraph_slab_t *head;
+    kira_vksync_wgraph_slab_t *tail;
+    uint64_t                   next_seq;
+    uint32_t                   slab_count;
+    uint32_t                   total_blocks;
+    uint32_t                   active_blocks;
+    uint32_t                   abandoned_blocks;
+    uint32_t                   cycle_rejects;
+    uint32_t                   magic;
+    int8_t                     contention_i8;
+    uint8_t                    flags;
+    uint8_t                    reserved[6];
+} kira_vksync_wgraph_arena_t;
+
+_Static_assert(sizeof(kira_vksync_wblock_t) == 64u,
+               "kira_vksync_wblock_t must remain exactly 64 bytes");
+_Static_assert(sizeof(kira_vksync_wgraph_slab_t) <= KIRA_VKSYNC_WGRAPH_SLAB_HDR_BYTES,
+               "kira_vksync_wgraph_slab_t header must fit in 64 bytes");
+_Static_assert(sizeof(kira_vksync_wgraph_arena_t) <= 64u,
+               "kira_vksync_wgraph_arena_t handle must stay <= 64 B");
+
+/*
+ * Contract: kira_vksync_wgraph_contention_score_i8
+ *   requires:   none.
+ *   ensures:    computes a 0-float INT8 contention score in [0, 126], or returns
+ *               127 (fail-closed) when cycle_detected is true.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static int8_t kira_vksync_wgraph_contention_score_i8(uint32_t active_edges,
+                                                     uint32_t max_depth,
+                                                     uint32_t abandon_count,
+                                                     bool cycle_detected) {
+    if (cycle_detected) {
+        return (int8_t)KIRA_VKSYNC_WGRAPH_CONTENTION_FAIL;
+    }
+    uint32_t score = 0u;
+    score += (active_edges > 64u) ? 64u : active_edges;
+    uint32_t depth_term = (max_depth > 15u) ? 30u : (max_depth * 2u);
+    uint32_t aband_term = (abandon_count > 8u) ? 32u : (abandon_count * 4u);
+    score += depth_term;
+    score += aband_term;
+    if (score > 126u) {
+        score = 126u;
+    }
+    return (int8_t)score;
+}
+
+/*
+ * Contract: vksync_wgraph_slab_blocks
+ *   requires:   slab != NULL && slab->buf.ptr != NULL.
+ *   ensures:    returns 64-byte-aligned block array pointer following the 64 B slab header.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+static inline kira_vksync_wblock_t *vksync_wgraph_slab_blocks(
+    const kira_vksync_wgraph_slab_t *slab) {
+    return (kira_vksync_wblock_t *)((uint8_t *)slab->buf.ptr +
+                                    KIRA_VKSYNC_WGRAPH_SLAB_HDR_BYTES);
+}
+
+/*
+ * Contract: vksync_wgraph_alloc_slab
+ *   requires:   arena != NULL.
+ *   ensures:    allocates and zero-initializes a new 2 MiB HugePage slab with
+ *               KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS 64 B blocks, appends it to
+ *               arena's slab chain (no 4 MiB cap), and returns OK.
+ *   terminates: always (constant-time).
+ *   effects:    maps 2 MiB HugePage slab and updates arena->head/tail/slab_count.
+ */
+static kira_vksync_status_t vksync_wgraph_alloc_slab(
+    kira_vksync_wgraph_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (arena->total_blocks > UINT32_MAX - KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    kira_huge_buf_t buf;
+    if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf)) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+    kira_vksync_wgraph_slab_t *slab = (kira_vksync_wgraph_slab_t *)buf.ptr;
+    memset(slab, 0, sizeof(*slab));
+    slab->buf = buf;
+    slab->next = NULL;
+    slab->capacity = KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS;
+    slab->used = 0u;
+    slab->slab_index = arena->slab_count;
+
+    if (arena->tail == NULL) {
+        arena->head = slab;
+        arena->tail = slab;
+    } else {
+        arena->tail->next = slab;
+        arena->tail = slab;
+    }
+    arena->slab_count++;
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_arena_init
+ *   requires:   arena != NULL.
+ *   ensures:    initializes *arena and maps its initial 2 MiB HugePage slab.
+ *   terminates: always (constant-time).
+ *   effects:    mutates *arena and allocates 2 MiB HugePage backing memory.
+ */
+static kira_vksync_status_t kira_vksync_wgraph_arena_init(
+    kira_vksync_wgraph_arena_t *arena) {
+    if (arena == NULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    memset(arena, 0, sizeof(*arena));
+    arena->next_seq = 1ULL;
+    arena->magic = KIRA_VKSYNC_WGRAPH_MAGIC;
+    arena->contention_i8 = 0;
+    kira_vksync_status_t st = vksync_wgraph_alloc_slab(arena);
+    if (st != KIRA_VKSYNC_OK) {
+        memset(arena, 0, sizeof(*arena));
+        return st;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_arena_destroy
+ *   requires:   none (safe on NULL or zeroed arena).
+ *   ensures:    releases every chained 2 MiB HugePage slab and zeroes *arena.
+ *   terminates: always, in O(arena->slab_count).
+ *   effects:    frees slab mappings and zeroes *arena.
+ */
+static void kira_vksync_wgraph_arena_destroy(kira_vksync_wgraph_arena_t *arena) {
+    if (arena == NULL) {
+        return;
+    }
+    kira_vksync_wgraph_slab_t *cur = arena->head;
+    while (cur != NULL) {
+        kira_vksync_wgraph_slab_t *next = cur->next;
+        kira_huge_buf_t buf = cur->buf;
+        kira_huge_free(&buf);
+        cur = next;
+    }
+    memset(arena, 0, sizeof(*arena));
+}
+
+/*
+ * Contract: kira_vksync_wgraph_get_block
+ *   requires:   arena != NULL with valid magic.
+ *   ensures:    returns pointer to block_id inside the chained slabs, or NULL if out of range.
+ *   terminates: always, in O(arena->slab_count).
+ *   effects:    none (pure).
+ */
+static kira_vksync_wblock_t *kira_vksync_wgraph_get_block(
+    const kira_vksync_wgraph_arena_t *arena,
+    uint32_t block_id) {
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_WGRAPH_MAGIC ||
+        block_id >= arena->total_blocks) {
+        return NULL;
+    }
+    uint32_t slab_idx = block_id / KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS;
+    uint32_t offset = block_id % KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS;
+    kira_vksync_wgraph_slab_t *slab = arena->head;
+    for (uint32_t i = 0u; i < slab_idx && slab != NULL; ++i) {
+        slab = slab->next;
+    }
+    if (slab == NULL || offset >= slab->used) {
+        return NULL;
+    }
+    return &vksync_wgraph_slab_blocks(slab)[offset];
+}
+
+/*
+ * Contract: vksync_wgraph_tid_visited
+ *   requires:   count <= capacity.
+ *   ensures:    returns true iff tid is present in visited[0..count-1].
+ *   terminates: always, in O(count).
+ *   effects:    none (pure).
+ */
+static bool vksync_wgraph_tid_visited(const uint64_t *visited,
+                                      uint32_t count,
+                                      uint64_t tid) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (visited[i] == tid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_has_cycle_dfs
+ *   requires:   arena != NULL with valid magic; new_waiter_tid != 0; new_owner_tid != 0.
+ *   ensures:    performs an iterative O(V + E) Wait-For DFS starting from new_owner_tid
+ *               to determine whether adding edge (new_waiter_tid -> new_owner_tid) would
+ *               close a cycle; returns ERR_CYCLE_DEADLOCK on cycle (including self-cycle),
+ *               OK if acyclic, or ERR_CAPACITY on workspace allocation failure.
+ *               Never recurses and never allocates stack frames >= 64 KiB.
+ *   terminates: always, bounded by active_blocks + 1 nodes explored.
+ *   effects:    temporarily allocates/frees HugePage workspace when active_blocks > 63.
+ */
+static kira_vksync_status_t kira_vksync_wgraph_has_cycle_dfs(
+    const kira_vksync_wgraph_arena_t *arena,
+    uint64_t new_waiter_tid,
+    uint64_t new_owner_tid) {
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_WGRAPH_MAGIC) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (new_waiter_tid == 0ULL || new_owner_tid == 0ULL) {
+        return KIRA_VKSYNC_OK;
+    }
+    if (new_waiter_tid == new_owner_tid) {
+        return KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+    }
+    if (arena->active_blocks == 0u) {
+        return KIRA_VKSYNC_OK;
+    }
+
+    uint64_t stack_buf_small[64];
+    uint64_t visited_buf_small[64];
+    uint64_t *dfs_stack = stack_buf_small;
+    uint64_t *visited = visited_buf_small;
+    kira_huge_buf_t ws_buf = { NULL, 0u, false };
+    uint32_t cap = 64u;
+
+    uint32_t needed = (arena->active_blocks < UINT32_MAX) ? (arena->active_blocks + 1u) : UINT32_MAX;
+    if (needed > cap) {
+        size_t n_sz = (size_t)needed;
+        if (n_sz > (SIZE_MAX / 2u) || (n_sz * 2u) > (SIZE_MAX / sizeof(uint64_t))) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        size_t ws_bytes = n_sz * 2u * sizeof(uint64_t);
+        if (!kira_huge_alloc(ws_bytes, false, &ws_buf)) {
+            return KIRA_VKSYNC_ERR_CAPACITY;
+        }
+        dfs_stack = (uint64_t *)ws_buf.ptr;
+        visited = dfs_stack + needed;
+        cap = needed;
+    }
+
+    uint32_t sp = 0u;
+    uint32_t visited_count = 0u;
+    dfs_stack[sp++] = new_owner_tid;
+    kira_vksync_status_t status = KIRA_VKSYNC_OK;
+
+    while (sp > 0u) {
+        uint64_t cur_tid = dfs_stack[--sp];
+        if (cur_tid == new_waiter_tid) {
+            status = KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+            break;
+        }
+        if (vksync_wgraph_tid_visited(visited, visited_count, cur_tid)) {
+            continue;
+        }
+        if (visited_count < cap) {
+            visited[visited_count++] = cur_tid;
+        }
+        for (kira_vksync_wgraph_slab_t *slab = arena->head; slab != NULL; slab = slab->next) {
+            const kira_vksync_wblock_t *blocks = vksync_wgraph_slab_blocks(slab);
+            for (uint32_t i = 0u; i < slab->used; ++i) {
+                const kira_vksync_wblock_t *blk = &blocks[i];
+                if (blk->state != KIRA_VKSYNC_WBLK_ACTIVE ||
+                    blk->waiter_tid != cur_tid ||
+                    blk->owner_tid == 0ULL) {
+                    continue;
+                }
+                if (blk->owner_tid == new_waiter_tid) {
+                    status = KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+                    sp = 0u;
+                    break;
+                }
+                if (!vksync_wgraph_tid_visited(visited, visited_count, blk->owner_tid) &&
+                    sp < cap) {
+                    dfs_stack[sp++] = blk->owner_tid;
+                }
+            }
+            if (status == KIRA_VKSYNC_ERR_CYCLE_DEADLOCK) {
+                break;
+            }
+        }
+    }
+
+    if (ws_buf.ptr != NULL) {
+        kira_huge_free(&ws_buf);
+    }
+    return status;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_add_wait
+ *   requires:   arena != NULL with valid magic; waiter_tid != 0; wait_mode in {WAIT_ANY, WAIT_ALL}.
+ *   ensures:    rejects cycles via iterative DFS (ERR_CYCLE_DEADLOCK) before insertion;
+ *               allocates a 64 B wblock in the tail 2 MiB slab (chaining a new slab if full,
+ *               no 4 MiB cap), updates contention_i8, and writes *out_block_id if non-NULL.
+ *   terminates: always, bounded by iterative DFS and slab chain length.
+ *   effects:    may chain a new 2 MiB slab and mutate *arena / *out_block_id.
+ */
+static kira_vksync_status_t kira_vksync_wgraph_add_wait(
+    kira_vksync_wgraph_arena_t *arena,
+    uint64_t waiter_tid,
+    uint64_t owner_tid,
+    uint32_t sem_id,
+    uint64_t wait_value,
+    uint8_t wait_mode,
+    uint32_t *out_block_id) {
+    if (out_block_id != NULL) {
+        *out_block_id = KIRA_VKSYNC_INVALID_ID;
+    }
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_WGRAPH_MAGIC ||
+        waiter_tid == 0ULL ||
+        (wait_mode != (uint8_t)KIRA_VKSYNC_WAIT_ANY &&
+         wait_mode != (uint8_t)KIRA_VKSYNC_WAIT_ALL)) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    if (owner_tid != 0ULL) {
+        kira_vksync_status_t cyc =
+            kira_vksync_wgraph_has_cycle_dfs(arena, waiter_tid, owner_tid);
+        if (cyc != KIRA_VKSYNC_OK) {
+            if (cyc == KIRA_VKSYNC_ERR_CYCLE_DEADLOCK) {
+                if (arena->cycle_rejects < UINT32_MAX) {
+                    arena->cycle_rejects++;
+                }
+                arena->contention_i8 = kira_vksync_wgraph_contention_score_i8(
+                    arena->active_blocks, arena->cycle_rejects,
+                    arena->abandoned_blocks, true);
+            }
+            return cyc;
+        }
+    }
+
+    if (arena->tail == NULL || arena->tail->used >= arena->tail->capacity) {
+        kira_vksync_status_t st = vksync_wgraph_alloc_slab(arena);
+        if (st != KIRA_VKSYNC_OK) {
+            return st;
+        }
+    }
+    if (arena->total_blocks == UINT32_MAX) {
+        return KIRA_VKSYNC_ERR_CAPACITY;
+    }
+
+    kira_vksync_wgraph_slab_t *slab = arena->tail;
+    uint32_t block_id = arena->total_blocks++;
+    kira_vksync_wblock_t *blk = &vksync_wgraph_slab_blocks(slab)[slab->used++];
+    memset(blk, 0, sizeof(*blk));
+    blk->waiter_tid = waiter_tid;
+    blk->owner_tid = owner_tid;
+    blk->wait_value = wait_value;
+    blk->seq = arena->next_seq++;
+    blk->sem_id = sem_id;
+    blk->block_id = block_id;
+    blk->next_waiter_blk = KIRA_VKSYNC_INVALID_ID;
+    blk->next_sem_blk = KIRA_VKSYNC_INVALID_ID;
+    blk->wait_mode = wait_mode;
+    blk->state = KIRA_VKSYNC_WBLK_ACTIVE;
+    blk->abandoned = 0u;
+
+    arena->active_blocks++;
+    int8_t score = kira_vksync_wgraph_contention_score_i8(
+        arena->active_blocks, arena->cycle_rejects,
+        arena->abandoned_blocks, false);
+    blk->contention_i8 = score;
+    arena->contention_i8 = score;
+
+    if (out_block_id != NULL) {
+        *out_block_id = block_id;
+    }
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_release_block
+ *   requires:   arena != NULL with valid magic.
+ *   ensures:    transitions an ACTIVE wait-block to SATISFIED, decrements active_blocks,
+ *               and recomputes arena contention_i8.
+ *   terminates: always, in O(arena->slab_count).
+ *   effects:    mutates block state and arena counters.
+ */
+static kira_vksync_status_t kira_vksync_wgraph_release_block(
+    kira_vksync_wgraph_arena_t *arena,
+    uint32_t block_id) {
+    kira_vksync_wblock_t *blk = kira_vksync_wgraph_get_block(arena, block_id);
+    if (blk == NULL) {
+        return KIRA_VKSYNC_ERR_NOT_FOUND;
+    }
+    if (blk->state != KIRA_VKSYNC_WBLK_ACTIVE) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    blk->state = KIRA_VKSYNC_WBLK_SATISFIED;
+    if (arena->active_blocks > 0u) {
+        arena->active_blocks--;
+    }
+    arena->contention_i8 = kira_vksync_wgraph_contention_score_i8(
+        arena->active_blocks, arena->cycle_rejects,
+        arena->abandoned_blocks, false);
+    return KIRA_VKSYNC_OK;
+}
+
+/*
+ * Contract: kira_vksync_wgraph_abandon_owner
+ *   requires:   arena != NULL with valid magic; dead_owner_tid != 0.
+ *   ensures:    marks ONLY active wait-blocks owned by dead_owner_tid as ABANDONED
+ *               (scoped abandonment distinct from global semaphore poison_status),
+ *               updates active_blocks/abandoned_blocks/contention_i8, and writes
+ *               *out_abandoned_count when non-NULL.
+ *               Returns ERR_POISONED if >= 1 block was abandoned, else OK.
+ *   terminates: always, in O(arena->total_blocks).
+ *   effects:    mutates matching blocks and arena counters.
+ */
+static kira_vksync_status_t kira_vksync_wgraph_abandon_owner(
+    kira_vksync_wgraph_arena_t *arena,
+    uint64_t dead_owner_tid,
+    uint32_t *out_abandoned_count) {
+    if (out_abandoned_count != NULL) {
+        *out_abandoned_count = 0u;
+    }
+    if (arena == NULL || arena->magic != KIRA_VKSYNC_WGRAPH_MAGIC ||
+        dead_owner_tid == 0ULL) {
+        return KIRA_VKSYNC_ERR_INVALID_ARG;
+    }
+    uint32_t count = 0u;
+    for (kira_vksync_wgraph_slab_t *slab = arena->head; slab != NULL; slab = slab->next) {
+        kira_vksync_wblock_t *blocks = vksync_wgraph_slab_blocks(slab);
+        for (uint32_t i = 0u; i < slab->used; ++i) {
+            kira_vksync_wblock_t *blk = &blocks[i];
+            if (blk->state == KIRA_VKSYNC_WBLK_ACTIVE &&
+                blk->owner_tid == dead_owner_tid) {
+                blk->state = KIRA_VKSYNC_WBLK_ABANDONED;
+                blk->abandoned = 1u;
+                if (arena->active_blocks > 0u) {
+                    arena->active_blocks--;
+                }
+                if (arena->abandoned_blocks < UINT32_MAX) {
+                    arena->abandoned_blocks++;
+                }
+                if (count < UINT32_MAX) {
+                    count++;
+                }
+            }
+        }
+    }
+    arena->contention_i8 = kira_vksync_wgraph_contention_score_i8(
+        arena->active_blocks, arena->cycle_rejects,
+        arena->abandoned_blocks, false);
+    if (out_abandoned_count != NULL) {
+        *out_abandoned_count = count;
+    }
+    return (count > 0u) ? KIRA_VKSYNC_ERR_POISONED : KIRA_VKSYNC_OK;
+}
+
+/* =========================================================================
  * Built-in Layer-3 Selftest
  * ========================================================================= */
 
@@ -7298,6 +7795,72 @@ kira_vksync_status_t kira_vksync_selftest_layer3(void) {
 
         kira_vksync_disp_ledger_destroy(&dledger);
         if (dledger.slab_buf.ptr != NULL) {
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+    }
+
+    /* 12. Study 158: HugePage Wait-For graph arena, iterative O(V+E) cycle rejection,
+     * scoped owner abandonment, and 0-float INT8 contention score. */
+    {
+        kira_vksync_wgraph_arena_t wg;
+        uint32_t b1 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t b2 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t b3 = KIRA_VKSYNC_INVALID_ID;
+        uint32_t abandoned_cnt = 0u;
+
+        if (kira_vksync_wgraph_arena_init(&wg) != KIRA_VKSYNC_OK ||
+            wg.slab_count != 1u || wg.magic != KIRA_VKSYNC_WGRAPH_MAGIC) {
+            kira_vksync_wgraph_arena_destroy(&wg);
+            ret = KIRA_VKSYNC_ERR_CAPACITY;
+            goto out;
+        }
+        /* Self-cycle rejected with contention_i8 == 127 (fail-closed). */
+        if (kira_vksync_wgraph_add_wait(&wg, 10ULL, 10ULL, 1u, 1ULL,
+                                        (uint8_t)KIRA_VKSYNC_WAIT_ALL, NULL) != KIRA_VKSYNC_ERR_CYCLE_DEADLOCK ||
+            wg.contention_i8 != (int8_t)KIRA_VKSYNC_WGRAPH_CONTENTION_FAIL ||
+            wg.cycle_rejects != 1u) {
+            kira_vksync_wgraph_arena_destroy(&wg);
+            ret = KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+            goto out;
+        }
+        /* Acyclic chain 1->2->3 succeeds; closing 3->1 is rejected. */
+        if (kira_vksync_wgraph_add_wait(&wg, 1ULL, 2ULL, 1u, 1ULL,
+                                        (uint8_t)KIRA_VKSYNC_WAIT_ALL, &b1) != KIRA_VKSYNC_OK ||
+            kira_vksync_wgraph_add_wait(&wg, 2ULL, 3ULL, 2u, 1ULL,
+                                        (uint8_t)KIRA_VKSYNC_WAIT_ANY, &b2) != KIRA_VKSYNC_OK ||
+            kira_vksync_wgraph_add_wait(&wg, 4ULL, 5ULL, 3u, 1ULL,
+                                        (uint8_t)KIRA_VKSYNC_WAIT_ALL, &b3) != KIRA_VKSYNC_OK ||
+            kira_vksync_wgraph_add_wait(&wg, 3ULL, 1ULL, 4u, 1ULL,
+                                        (uint8_t)KIRA_VKSYNC_WAIT_ALL, NULL) != KIRA_VKSYNC_ERR_CYCLE_DEADLOCK ||
+            wg.contention_i8 != (int8_t)KIRA_VKSYNC_WGRAPH_CONTENTION_FAIL) {
+            kira_vksync_wgraph_arena_destroy(&wg);
+            ret = KIRA_VKSYNC_ERR_CYCLE_DEADLOCK;
+            goto out;
+        }
+        /* Scoped abandonment hits only blocks owned by tid 2; tid 5 stays ACTIVE. */
+        if (kira_vksync_wgraph_abandon_owner(&wg, 2ULL, &abandoned_cnt) != KIRA_VKSYNC_ERR_POISONED ||
+            abandoned_cnt != 1u ||
+            kira_vksync_wgraph_get_block(&wg, b1)->state != KIRA_VKSYNC_WBLK_ABANDONED ||
+            kira_vksync_wgraph_get_block(&wg, b2)->state != KIRA_VKSYNC_WBLK_ACTIVE ||
+            kira_vksync_wgraph_get_block(&wg, b3)->state != KIRA_VKSYNC_WBLK_ACTIVE ||
+            kira_vksync_wgraph_abandon_owner(&wg, 999ULL, &abandoned_cnt) != KIRA_VKSYNC_OK ||
+            abandoned_cnt != 0u) {
+            kira_vksync_wgraph_arena_destroy(&wg);
+            ret = KIRA_VKSYNC_ERR_POISONED;
+            goto out;
+        }
+        /* Releasing b2 and b3 leaves arena healthy with score in [0..126]. */
+        if (kira_vksync_wgraph_release_block(&wg, b2) != KIRA_VKSYNC_OK ||
+            kira_vksync_wgraph_release_block(&wg, b3) != KIRA_VKSYNC_OK ||
+            wg.active_blocks != 0u ||
+            wg.contention_i8 < 0 || wg.contention_i8 > 126) {
+            kira_vksync_wgraph_arena_destroy(&wg);
+            ret = KIRA_VKSYNC_ERR_INVALID_ARG;
+            goto out;
+        }
+        kira_vksync_wgraph_arena_destroy(&wg);
+        if (wg.head != NULL || wg.tail != NULL || wg.magic != 0u) {
             ret = KIRA_VKSYNC_ERR_INVALID_ARG;
             goto out;
         }

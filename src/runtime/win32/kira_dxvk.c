@@ -3773,6 +3773,7 @@ uint32_t kira_dxvk_select_compiler_threads_l3(uint32_t online_cores, int8_t pres
 static int kira_dxvk_l5_selftest(void);
 static int kira_dxvk_cmd_chain_selftest(void);
 static int kira_dxvk_ipc_ring_selftest(void);
+static int kira_dxvk_present_pacer_selftest(void);
 
 /*
  * Contract: kira_dxvk_l3_guard_selftest
@@ -3810,7 +3811,11 @@ int kira_dxvk_l3_guard_selftest(void) {
     if (chain_rc != 0) {
         return chain_rc;
     }
-    return kira_dxvk_ipc_ring_selftest();
+    int ipc_rc = kira_dxvk_ipc_ring_selftest();
+    if (ipc_rc != 0) {
+        return ipc_rc;
+    }
+    return kira_dxvk_present_pacer_selftest();
 }
 
 /* ========================================================================== */
@@ -7042,5 +7047,454 @@ static int kira_dxvk_ipc_ring_selftest(void) {
 
 cleanup:
     kira_dxvk_ipc_ring_destroy(&ring);
+    return rc;
+}
+
+/* ========================================================================== */
+/* Study 158 Lane 3: KPRP Timeline Present-Pacing & Flip-Gate Ring            */
+/* ========================================================================== */
+
+#define KIRA_DXVK_KPRP_MAGIC              0x5052504BU /* "KPRP" */
+#define KIRA_DXVK_KPRP_VERSION            1U
+#define KIRA_DXVK_KPRP_SLOT_SIZE          64U
+#define KIRA_DXVK_KPRP_DEFAULT_RING_BYTES ((uint64_t)KIRA_HUGEPAGE_SIZE)
+#define KIRA_DXVK_KPRP_MAX_IN_FLIGHT_MIN  1U
+#define KIRA_DXVK_KPRP_MAX_IN_FLIGHT_MAX  16U
+
+#define KIRA_DXVK_KPRP_SLOT_FREE          0U
+#define KIRA_DXVK_KPRP_SLOT_SUBMITTED     1U
+#define KIRA_DXVK_KPRP_SLOT_RETIRED       2U
+
+typedef struct {
+    uint64_t present_id;        /* Monotonic 1-based present identifier */
+    uint64_t submit_fence;      /* Monotonic GPU timeline submit fence */
+    uint64_t target_vblank_ns;  /* Target display scanout timestamp (ns) */
+    uint64_t actual_scanout_ns; /* Actual display scanout timestamp (ns) */
+    int64_t  drift_ns;          /* actual_scanout_ns - target_vblank_ns */
+    uint64_t proof_tag;         /* Chained FNV-1a64 proof tag */
+    uint32_t magic;             /* KIRA_DXVK_KPRP_MAGIC */
+    uint32_t surface_handle;    /* Non-zero swapchain surface handle */
+    uint32_t state;             /* KIRA_DXVK_KPRP_SLOT_* */
+    int8_t   drift_score_i8;    /* 0-float INT8 drift score [0..126]; 127 fail-closed */
+    uint8_t  flags;             /* Reserved slot flags (0) */
+    uint16_t reserved;          /* Zero padding to exact 64 B */
+} kira_dxvk_present_slot_t;
+
+_Static_assert(sizeof(kira_dxvk_present_slot_t) == KIRA_DXVK_KPRP_SLOT_SIZE,
+               "kira_dxvk_present_slot_t must be exactly 64 bytes");
+
+typedef struct {
+    uint32_t                  magic;
+    uint32_t                  version;
+    uint32_t                  max_in_flight;      /* Bounded 1..16 backpressure */
+    uint32_t                  page_bytes;         /* OS page size for MADV_DONTNEED */
+    kira_huge_buf_t           ring_buf;           /* 2 MiB HugePage-backed ring (no 4 MiB cap) */
+    kira_dxvk_present_slot_t *slots;              /* Base of 64 B slot array */
+    uint64_t                  ring_bytes;         /* Allocated ring bytes */
+    uint64_t                  capacity_slots;     /* ring_bytes / 64 */
+    uint64_t                  next_present_id;    /* Next monotonic present_id (starts at 1) */
+    uint64_t                  last_submit_fence;  /* Last accepted submit_fence */
+    uint64_t                  retired_present_id; /* Highest retired present_id */
+    uint64_t                  retired_fence;      /* Highest retired completed_fence */
+    uint64_t                  last_reclaimed_off; /* Page-aligned byte offset last reclaimed */
+    uint64_t                  reclaimed_bytes;    /* Cumulative reclaimed bytes */
+    uint64_t                  chain_proof;        /* Rolling FNV-1a64 proof digest */
+    uint32_t                  in_flight;          /* Current submitted-but-unretired count */
+    int8_t                    last_drift_score_i8;/* Latest 0-float INT8 drift score */
+    uint8_t                   initialized;        /* 1 iff initialized */
+    uint16_t                  reserved;
+} kira_dxvk_present_pacer_t;
+
+_Static_assert(sizeof(kira_dxvk_present_pacer_t) < 65536U,
+               "kira_dxvk_present_pacer_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: kira_dxvk_kprp_mix64
+ *   requires:   none.
+ *   ensures:    returns deterministic FNV-1a64 step mixing (a, b) into prev.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_dxvk_kprp_mix64(uint64_t prev, uint64_t a, uint64_t b) {
+    uint64_t h = (prev != 0ULL) ? prev : 14695981039346656037ULL;
+    const uint64_t prime = 1099511628211ULL;
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        h ^= (a >> (i * 8U)) & 0xFFULL;
+        h *= prime;
+    }
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        h ^= (b >> (i * 8U)) & 0xFFULL;
+        h *= prime;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_dxvk_kprp_score_drift_i8
+ *   requires:   budget_ns > 0 for valid scoring.
+ *   ensures:    computes 0-float INT8 frame-drift score using kira_dxvk_dot_i8x32();
+ *               returns [0..126] on valid input, 127 fail-closed when budget_ns <= 0.
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static int8_t kira_dxvk_kprp_score_drift_i8(int64_t drift_ns, int64_t budget_ns) {
+    if (budget_ns <= 0) {
+        return 127;
+    }
+    uint64_t abs_drift = (drift_ns < 0)
+                             ? ((uint64_t)(-(drift_ns + 1)) + 1ULL)
+                             : (uint64_t)drift_ns;
+    uint64_t u_budget = (uint64_t)budget_ns;
+
+    /* Scale absolute drift against frame budget into [0..127] using integer math only. */
+    uint64_t scaled = (abs_drift >= u_budget)
+                          ? 127ULL
+                          : (abs_drift * 127ULL) / u_budget;
+    uint8_t mag = (scaled > 127ULL) ? 127U : (uint8_t)scaled;
+
+    int8_t weight_vec[32];
+    int8_t signal_vec[32];
+    memset(weight_vec, 0, sizeof(weight_vec));
+    memset(signal_vec, 0, sizeof(signal_vec));
+
+    /* Dot product of (weight=127, signal=mag) maps cleanly via >> 7 to [0..126]. */
+    weight_vec[0] = 127;
+    signal_vec[0] = (int8_t)((mag > 126U) ? 126U : mag);
+    int8_t score = kira_dxvk_dot_i8x32(weight_vec, signal_vec);
+    if (score < 0) {
+        return 0;
+    }
+    if (score >= 127) {
+        return 126;
+    }
+    return score;
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_init
+ *   requires:   pacer != NULL, max_in_flight in [1..16], ring_bytes == 0 (default 2 MiB)
+ *               or (>= 2 MiB and multiple of 64 B, with no 4 MiB cap).
+ *   ensures:    allocates a 2 MiB HugePage-backed KPRP slot ring and initializes state.
+ *   terminates: O(1) allocation and metadata setup.
+ *   effects:    allocates pacer->ring_buf; writes *pacer.
+ */
+static kira_dxvk_status_t kira_dxvk_present_pacer_init(kira_dxvk_present_pacer_t *pacer,
+                                                       uint64_t ring_bytes,
+                                                       uint32_t max_in_flight) {
+    if (pacer == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    memset(pacer, 0, sizeof(*pacer));
+
+    if (max_in_flight < KIRA_DXVK_KPRP_MAX_IN_FLIGHT_MIN ||
+        max_in_flight > KIRA_DXVK_KPRP_MAX_IN_FLIGHT_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t bytes = (ring_bytes == 0ULL) ? KIRA_DXVK_KPRP_DEFAULT_RING_BYTES : ring_bytes;
+    if (bytes < KIRA_DXVK_KPRP_DEFAULT_RING_BYTES ||
+        (bytes & ((uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE - 1ULL)) != 0ULL ||
+        bytes > (uint64_t)SIZE_MAX) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    size_t alloc_bytes = (size_t)bytes;
+    if (!kira_huge_alloc_tier(alloc_bytes, KIRA_HUGE_TIER_2M, true, &pacer->ring_buf) ||
+        !kira_huge_truss_buf_valid(&pacer->ring_buf, alloc_bytes)) {
+        kira_huge_free(&pacer->ring_buf);
+        memset(pacer, 0, sizeof(*pacer));
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    long psize = sysconf(_SC_PAGESIZE);
+    pacer->magic = KIRA_DXVK_KPRP_MAGIC;
+    pacer->version = KIRA_DXVK_KPRP_VERSION;
+    pacer->max_in_flight = max_in_flight;
+    pacer->page_bytes = (psize > 0) ? (uint32_t)psize : 4096U;
+    pacer->slots = (kira_dxvk_present_slot_t *)pacer->ring_buf.ptr;
+    pacer->ring_bytes = bytes;
+    pacer->capacity_slots = bytes / (uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE;
+    pacer->next_present_id = 1ULL;
+    pacer->last_submit_fence = 0ULL;
+    pacer->retired_present_id = 0ULL;
+    pacer->retired_fence = 0ULL;
+    pacer->last_reclaimed_off = 0ULL;
+    pacer->reclaimed_bytes = 0ULL;
+    pacer->chain_proof = kira_dxvk_kprp_mix64(0ULL, bytes, (uint64_t)max_in_flight);
+    pacer->in_flight = 0U;
+    pacer->last_drift_score_i8 = 0;
+    pacer->initialized = 1U;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_destroy
+ *   requires:   none (NULL safe).
+ *   ensures:    releases HugePage-backed KPRP ring and zeroes handle.
+ *   terminates: O(1).
+ *   effects:    frees pacer->ring_buf; clears *pacer.
+ */
+static void kira_dxvk_present_pacer_destroy(kira_dxvk_present_pacer_t *pacer) {
+    if (pacer == NULL) {
+        return;
+    }
+    kira_huge_free(&pacer->ring_buf);
+    memset(pacer, 0, sizeof(*pacer));
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_submit
+ *   requires:   initialized pacer, surface_handle != 0, strictly monotonic submit_fence,
+ *               out_present_id != NULL.
+ *   ensures:    enforces bounded max_in_flight backpressure (returns KIRA_DXVK_ERR_TABLE_FULL
+ *               with zero spin-wait), populates the 64 B slot, and advances present_id.
+ *   terminates: O(1).
+ *   effects:    writes slot in pacer->slots and updates pacer metadata.
+ */
+static kira_dxvk_status_t kira_dxvk_present_pacer_submit(kira_dxvk_present_pacer_t *pacer,
+                                                         uint64_t submit_fence,
+                                                         uint32_t surface_handle,
+                                                         uint64_t target_vblank_ns,
+                                                         uint64_t *out_present_id) {
+    if (pacer == NULL || out_present_id == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (pacer->initialized == 0U || pacer->magic != KIRA_DXVK_KPRP_MAGIC ||
+        pacer->slots == NULL || pacer->capacity_slots == 0ULL ||
+        pacer->ring_bytes > (uint64_t)SIZE_MAX ||
+        !kira_huge_truss_buf_valid(&pacer->ring_buf, (size_t)pacer->ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    if (surface_handle == 0U || submit_fence == 0ULL ||
+        submit_fence <= pacer->last_submit_fence) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+    if (pacer->in_flight >= pacer->max_in_flight) {
+        return KIRA_DXVK_ERR_TABLE_FULL;
+    }
+
+    uint64_t pid = pacer->next_present_id;
+    uint64_t idx = (pid - 1ULL) % pacer->capacity_slots;
+    kira_dxvk_present_slot_t *slot = &pacer->slots[idx];
+
+    uint64_t next_proof = kira_dxvk_kprp_mix64(pacer->chain_proof, pid, submit_fence);
+    slot->present_id = pid;
+    slot->submit_fence = submit_fence;
+    slot->target_vblank_ns = target_vblank_ns;
+    slot->actual_scanout_ns = 0ULL;
+    slot->drift_ns = 0;
+    slot->proof_tag = next_proof;
+    slot->magic = KIRA_DXVK_KPRP_MAGIC;
+    slot->surface_handle = surface_handle;
+    slot->state = KIRA_DXVK_KPRP_SLOT_SUBMITTED;
+    slot->drift_score_i8 = 0;
+    slot->flags = 0U;
+    slot->reserved = 0U;
+
+    pacer->next_present_id = pid + 1ULL;
+    pacer->last_submit_fence = submit_fence;
+    pacer->chain_proof = next_proof;
+    pacer->in_flight += 1U;
+    *out_present_id = pid;
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_retire
+ *   requires:   initialized pacer, present_id == retired_present_id + 1,
+ *               completed_fence >= slot->submit_fence, frame_budget_ns > 0.
+ *   ensures:    computes signed scanout drift, scores via 0-float kira_dxvk_dot_i8x32(),
+ *               retires the slot FIFO, and decrements in_flight.
+ *   terminates: O(1).
+ *   effects:    updates slot and pacer retirement metadata.
+ */
+static kira_dxvk_status_t kira_dxvk_present_pacer_retire(kira_dxvk_present_pacer_t *pacer,
+                                                         uint64_t present_id,
+                                                         uint64_t completed_fence,
+                                                         uint64_t actual_scanout_ns,
+                                                         int64_t frame_budget_ns,
+                                                         int8_t *out_drift_score_i8) {
+    if (pacer == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (pacer->initialized == 0U || pacer->magic != KIRA_DXVK_KPRP_MAGIC ||
+        pacer->slots == NULL || pacer->capacity_slots == 0ULL) {
+        return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    if (pacer->in_flight == 0U || present_id != pacer->retired_present_id + 1ULL) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t idx = (present_id - 1ULL) % pacer->capacity_slots;
+    kira_dxvk_present_slot_t *slot = &pacer->slots[idx];
+    if (slot->magic != KIRA_DXVK_KPRP_MAGIC ||
+        slot->state != KIRA_DXVK_KPRP_SLOT_SUBMITTED ||
+        slot->present_id != present_id ||
+        completed_fence < slot->submit_fence) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    int64_t drift_ns = (actual_scanout_ns >= slot->target_vblank_ns)
+                           ? (int64_t)(actual_scanout_ns - slot->target_vblank_ns)
+                           : -(int64_t)(slot->target_vblank_ns - actual_scanout_ns);
+    int8_t score = kira_dxvk_kprp_score_drift_i8(drift_ns, frame_budget_ns);
+    if (score == 127) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    slot->actual_scanout_ns = actual_scanout_ns;
+    slot->drift_ns = drift_ns;
+    slot->drift_score_i8 = score;
+    slot->state = KIRA_DXVK_KPRP_SLOT_RETIRED;
+    slot->proof_tag = kira_dxvk_kprp_mix64(pacer->chain_proof, completed_fence, (uint64_t)score);
+
+    pacer->retired_present_id = present_id;
+    pacer->retired_fence = completed_fence;
+    pacer->last_drift_score_i8 = score;
+    pacer->chain_proof = slot->proof_tag;
+    pacer->in_flight -= 1U;
+    if (out_drift_score_i8 != NULL) {
+        *out_drift_score_i8 = score;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_reclaim
+ *   requires:   initialized pacer, reclaim_fence <= retired_fence.
+ *   ensures:    reclaims page-aligned retired slot memory strictly behind retired_present_id
+ *               via kira_huge_dontneed() once span >= KIRA_MTHP_64K_SIZE.
+ *   terminates: O(1).
+ *   effects:    invokes kira_huge_dontneed() on retired pages; updates reclaim counters.
+ */
+static kira_dxvk_status_t kira_dxvk_present_pacer_reclaim(kira_dxvk_present_pacer_t *pacer,
+                                                          uint64_t reclaim_fence,
+                                                          uint64_t *out_reclaimed_bytes) {
+    if (pacer == NULL) {
+        return KIRA_DXVK_ERR_INVALID_ARG;
+    }
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = 0ULL;
+    }
+    if (pacer->initialized == 0U || pacer->magic != KIRA_DXVK_KPRP_MAGIC ||
+        pacer->slots == NULL || pacer->ring_bytes == 0ULL ||
+        pacer->ring_bytes > (uint64_t)SIZE_MAX ||
+        !kira_huge_truss_buf_valid(&pacer->ring_buf, (size_t)pacer->ring_bytes)) {
+        return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    if (reclaim_fence > pacer->retired_fence) {
+        return KIRA_DXVK_ERR_INVALID_VALUE;
+    }
+
+    uint64_t page = (uint64_t)((pacer->page_bytes > 0U) ? pacer->page_bytes : 4096U);
+    uint64_t retired_bytes = pacer->retired_present_id * (uint64_t)KIRA_DXVK_KPRP_SLOT_SIZE;
+    if (retired_bytes > pacer->ring_bytes) {
+        retired_bytes = pacer->ring_bytes;
+    }
+    uint64_t aligned_retired = (retired_bytes / page) * page;
+    if (aligned_retired <= pacer->last_reclaimed_off) {
+        return KIRA_DXVK_OK;
+    }
+    uint64_t reclaim_span = aligned_retired - pacer->last_reclaimed_off;
+    if (reclaim_span < (uint64_t)KIRA_MTHP_64K_SIZE) {
+        return KIRA_DXVK_OK;
+    }
+
+    uint8_t *reclaim_ptr = (uint8_t *)pacer->slots + (size_t)pacer->last_reclaimed_off;
+    if (!kira_huge_truss_is_aligned(reclaim_ptr, (size_t)page)) {
+        return KIRA_DXVK_ERR_INVALID_HEADER;
+    }
+    if (!kira_huge_dontneed(reclaim_ptr, (size_t)reclaim_span)) {
+        return KIRA_DXVK_ERR_IO;
+    }
+
+    pacer->last_reclaimed_off = aligned_retired;
+    pacer->reclaimed_bytes += reclaim_span;
+    if (out_reclaimed_bytes != NULL) {
+        *out_reclaimed_bytes = reclaim_span;
+    }
+    return KIRA_DXVK_OK;
+}
+
+/*
+ * Contract: kira_dxvk_present_pacer_selftest
+ *   requires:   none.
+ *   ensures:    verifies 64 B KPRP slot size, 2 MiB HugePage ring, max_in_flight 1..16
+ *               backpressure, monotonic submit fences, 0-float kira_dxvk_dot_i8x32() drift
+ *               scoring, and fence-gated kira_huge_dontneed() reclaim (0 = pass).
+ *   terminates: bounded by 1024 test presents.
+ *   effects:    allocates and frees a 2 MiB HugePage ring.
+ */
+static int kira_dxvk_present_pacer_selftest(void) {
+    if (sizeof(kira_dxvk_present_slot_t) != 64U) {
+        return -400;
+    }
+
+    kira_dxvk_present_pacer_t pacer;
+    if (kira_dxvk_present_pacer_init(&pacer, 0ULL, 0U) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_present_pacer_init(&pacer, 0ULL, 17U) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        return -401;
+    }
+
+    /* Default 0ULL selects 2 MiB HugePage ring with max_in_flight == 2. */
+    if (kira_dxvk_present_pacer_init(&pacer, 0ULL, 2U) != KIRA_DXVK_OK) {
+        return -402;
+    }
+
+    int rc = 0;
+    uint64_t p1 = 0ULL;
+    uint64_t p2 = 0ULL;
+    uint64_t p3 = 0ULL;
+    int8_t score = 0;
+    uint64_t reclaimed = 0ULL;
+
+    if (kira_dxvk_present_pacer_submit(&pacer, 10ULL, 1U, 16666666ULL, &p1) != KIRA_DXVK_OK ||
+        kira_dxvk_present_pacer_submit(&pacer, 10ULL, 1U, 33333332ULL, &p2) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_present_pacer_submit(&pacer, 11ULL, 1U, 33333332ULL, &p2) != KIRA_DXVK_OK) {
+        rc = -403;
+        goto cleanup;
+    }
+    /* Bounded max_in_flight == 2 backpressure rejects 3rd submit without spin-wait. */
+    if (kira_dxvk_present_pacer_submit(&pacer, 12ULL, 1U, 49999998ULL, &p3) != KIRA_DXVK_ERR_TABLE_FULL) {
+        rc = -404;
+        goto cleanup;
+    }
+    /* Fail closed on invalid budget and premature fence. */
+    if (kira_dxvk_present_pacer_retire(&pacer, p1, 9ULL, 16666666ULL, 16666666, &score) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_present_pacer_retire(&pacer, p1, 10ULL, 16666666ULL, 0, &score) != KIRA_DXVK_ERR_INVALID_VALUE) {
+        rc = -405;
+        goto cleanup;
+    }
+    if (kira_dxvk_present_pacer_retire(&pacer, p1, 10ULL, 25000000ULL, 16666666, &score) != KIRA_DXVK_OK ||
+        score <= 0 || score >= 127) {
+        rc = -406;
+        goto cleanup;
+    }
+    if (kira_dxvk_present_pacer_retire(&pacer, p2, 11ULL, 33333332ULL, 16666666, &score) != KIRA_DXVK_OK ||
+        score != 0) {
+        rc = -407;
+        goto cleanup;
+    }
+
+    /* Advance past 64 KiB (1024 x 64 B slots) and verify fence-gated reclaim. */
+    uint64_t fence = 20ULL;
+    for (uint32_t i = 0U; i < 1024U; ++i) {
+        uint64_t pid = 0ULL;
+        if (kira_dxvk_present_pacer_submit(&pacer, fence, 1U, fence * 1000ULL, &pid) != KIRA_DXVK_OK ||
+            kira_dxvk_present_pacer_retire(&pacer, pid, fence, fence * 1000ULL, 16666666, &score) != KIRA_DXVK_OK) {
+            rc = -408;
+            goto cleanup;
+        }
+        fence += 1ULL;
+    }
+    if (kira_dxvk_present_pacer_reclaim(&pacer, pacer.retired_fence + 1ULL, &reclaimed) != KIRA_DXVK_ERR_INVALID_VALUE ||
+        kira_dxvk_present_pacer_reclaim(&pacer, pacer.retired_fence, &reclaimed) != KIRA_DXVK_OK ||
+        reclaimed < (uint64_t)KIRA_MTHP_64K_SIZE) {
+        rc = -409;
+        goto cleanup;
+    }
+
+cleanup:
+    kira_dxvk_present_pacer_destroy(&pacer);
     return rc;
 }

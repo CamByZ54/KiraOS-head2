@@ -13,13 +13,19 @@
 
 #include <errno.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <string.h>
 #if defined(__linux__)
 #include <sys/random.h>
 #endif
 #if defined(__unix__) || defined(__APPLE__)
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+
+#ifndef KIRA_VKPIPE_ERR_EPOCH_MISMATCH
+#define KIRA_VKPIPE_ERR_EPOCH_MISMATCH ((kira_vkpipe_status_t)-12)
 #endif
 
 _Static_assert(KIRA_SHA256_DIGEST_SIZE == 32u, "SHA-256 digest must be 32 bytes");
@@ -2547,7 +2553,7 @@ kira_vkpipe_status_t kira_vkpipe_slab_deserialize_v3(
         return KIRA_VKPIPE_ERR_CORRUPT_DATA;
     }
     if (driver_epoch != key_ctx->driver_epoch) {
-        return KIRA_VKPIPE_ERR_CHECKSUM;
+        return KIRA_VKPIPE_ERR_EPOCH_MISMATCH;
     }
 
     size_t records_offset = min_len;
@@ -4048,6 +4054,572 @@ kira_vkpipe_status_t kira_vkpipe_slab_load_fd(
 }
 
 /* --------------------------------------------------------------------------
+ * Study 158 Layer-3: V3 FD Persistence, Atomic Flush & Sharded Epoch Table
+ * -------------------------------------------------------------------------- */
+
+#define KIRA_VKPIPE_SHARD_EPOCH_SLOTS 2u
+#define KIRA_VKPIPE_SHARD_MAX_COUNT   1024u
+#define KIRA_VKPIPE_PATH_MAX_LEN      1024u
+
+typedef struct kira_vkpipe_shard {
+    kira_vkpipe_slab_store_t slots[KIRA_VKPIPE_SHARD_EPOCH_SLOTS];
+    uint64_t                 slot_epoch[KIRA_VKPIPE_SHARD_EPOCH_SLOTS];
+    atomic_uint              active_slot;
+    uint32_t                 rollback_valid;
+    uint32_t                 corrupt;
+} kira_vkpipe_shard_t;
+
+typedef struct kira_vkpipe_shard_table {
+    kira_vkpipe_header_t  header;
+    kira_huge_buf_t       shard_arena;
+    kira_vkpipe_shard_t  *shards;
+    size_t                shard_count;
+    size_t                shard_mask;
+    size_t                max_entries_shard;
+    size_t                max_bytes_shard;
+    uint64_t              driver_epoch;
+    uint32_t              initialized;
+} kira_vkpipe_shard_table_t;
+
+_Static_assert(sizeof(kira_vkpipe_shard_table_t) < 1024u,
+               "shard table handle must remain small");
+
+/*
+ * Contract: kira_vkpipe_slab_save_fd_v3
+ *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
+ *               key_ctx->key != NULL && key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN &&
+ *               fd >= 0.
+ *   ensures:    serializes slab store in V3 format into a HugePage-tiered buffer
+ *               (no 4 MiB cap), writes the full authenticated payload to fd, and
+ *               wipes the temporary IO buffer before freeing.
+ *   terminates: always, in O(entry_count + used_bytes + key_len) steps.
+ *   effects:    writes fd and *out_written (if non-NULL).
+ */
+kira_vkpipe_status_t kira_vkpipe_slab_save_fd_v3(
+    const kira_vkpipe_slab_store_t *store,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    int fd,
+    size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0u;
+    }
+    if (store == NULL || store->buckets == NULL ||
+        key_ctx == NULL || key_ctx->key == NULL ||
+        key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN || fd < 0) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    size_t needed = kira_vkpipe_slab_serialized_size_v3(store);
+    if (needed == 0u) {
+        return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+    kira_huge_buf_t io_buf = { 0 };
+    if (!kira_huge_alloc(needed, false, &io_buf) ||
+        !kira_huge_truss_buf_valid(&io_buf, needed)) {
+        kira_huge_free(&io_buf);
+        return KIRA_VKPIPE_ERR_NO_MEM;
+    }
+    size_t written = 0u;
+    kira_vkpipe_status_t st = kira_vkpipe_slab_serialize_v3(
+        store, key_ctx, (uint8_t *)io_buf.ptr, needed, &written);
+    if (st == KIRA_VKPIPE_OK) {
+        st = kira_vkpipe_write_all_fd(fd, (const uint8_t *)io_buf.ptr, written);
+    }
+    kira_vkpipe_wipe(io_buf.ptr, needed);
+    kira_huge_free(&io_buf);
+    if (st == KIRA_VKPIPE_OK && out_written != NULL) {
+        *out_written = written;
+    }
+    return st;
+}
+
+/*
+ * Contract: kira_vkpipe_slab_load_fd_v3
+ *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
+ *               key_ctx->key != NULL && key_ctx->key_len >= KIRA_VKPIPE_V3_MIN_KEY_LEN &&
+ *               fd >= 0 && max_file_bytes > 0.
+ *   ensures:    reads bounded regular file from fd into a HugePage-tiered buffer,
+ *               strictly validates V3 format, driver_epoch (returning
+ *               KIRA_VKPIPE_ERR_EPOCH_MISMATCH on mismatch), HMAC-SHA256, and
+ *               per-blob SHA-256, then wipes and frees the IO buffer.
+ *   terminates: always, in O(file_size + key_len) steps.
+ *   effects:    reads fd; replaces *store on OK; sets *out_loaded (if non-NULL).
+ */
+kira_vkpipe_status_t kira_vkpipe_slab_load_fd_v3(
+    kira_vkpipe_slab_store_t *store,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    int fd,
+    size_t max_file_bytes,
+    bool require_gpu_match,
+    size_t *out_loaded) {
+    if (out_loaded != NULL) {
+        *out_loaded = 0u;
+    }
+    if (store == NULL || store->buckets == NULL || store->bucket_count == 0u ||
+        key_ctx == NULL || key_ctx->key == NULL ||
+        key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
+        fd < 0 || max_file_bytes == 0u) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    kira_huge_buf_t io_buf = { 0 };
+    size_t io_len = 0u;
+    kira_vkpipe_status_t st = kira_vkpipe_read_bounded_fd(
+        fd, max_file_bytes, &io_buf, &io_len);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+    st = kira_vkpipe_slab_deserialize_v3(
+        store, key_ctx, (const uint8_t *)io_buf.ptr, io_len,
+        require_gpu_match, out_loaded);
+    kira_vkpipe_wipe(io_buf.ptr, io_len);
+    kira_huge_free(&io_buf);
+    return st;
+}
+
+/*
+ * Contract: kira_vkpipe_atomic_write_v3
+ *   requires:   store != NULL && store->buckets != NULL && key_ctx != NULL &&
+ *               dir_path != NULL && file_name != NULL (no '/' inside file_name).
+ *   ensures:    persists V3 cache atomically via temp file write, fdatasync(2),
+ *               close(2), rename(2), and parent directory fsync(2). Removes temp
+ *               file on any failure so the target path is never left torn.
+ *   terminates: always, bounded by serialized cache size.
+ *   effects:    creates/replaces dir_path/file_name on disk; writes *out_written.
+ */
+kira_vkpipe_status_t kira_vkpipe_atomic_write_v3(
+    const kira_vkpipe_slab_store_t *store,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    const char *dir_path,
+    const char *file_name,
+    size_t *out_written) {
+    if (out_written != NULL) {
+        *out_written = 0u;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    if (store == NULL || store->buckets == NULL || key_ctx == NULL ||
+        key_ctx->key == NULL || key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
+        dir_path == NULL || dir_path[0] == '\0' ||
+        file_name == NULL || file_name[0] == '\0' ||
+        strchr(file_name, '/') != NULL ||
+        strcmp(file_name, ".") == 0 || strcmp(file_name, "..") == 0) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+
+    char final_path[KIRA_VKPIPE_PATH_MAX_LEN];
+    char tmp_path[KIRA_VKPIPE_PATH_MAX_LEN];
+    uint8_t nonce[8];
+    if (!kira_vkpipe_csprng_fill(nonce, sizeof(nonce))) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    uint64_t nonce_u64 = kira_vkpipe_read_le64(nonce);
+    kira_vkpipe_wipe(nonce, sizeof(nonce));
+
+    int final_n = snprintf(final_path, sizeof(final_path), "%s/%s",
+                           dir_path, file_name);
+    int tmp_n = snprintf(tmp_path, sizeof(tmp_path), "%s/.%s.tmp.%016llx",
+                         dir_path, file_name, (unsigned long long)nonce_u64);
+    if (final_n <= 0 || (size_t)final_n >= sizeof(final_path) ||
+        tmp_n <= 0 || (size_t)tmp_n >= sizeof(tmp_path)) {
+        return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+
+    int open_flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_CLOEXEC
+    open_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NOFOLLOW
+    open_flags |= O_NOFOLLOW;
+#endif
+    int tmp_fd = open(tmp_path, open_flags, 0600);
+    if (tmp_fd < 0) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    size_t written = 0u;
+    kira_vkpipe_status_t st = kira_vkpipe_slab_save_fd_v3(
+        store, key_ctx, tmp_fd, &written);
+    if (st == KIRA_VKPIPE_OK) {
+#if defined(__linux__)
+        int sync_rc = fdatasync(tmp_fd);
+#else
+        int sync_rc = fsync(tmp_fd);
+#endif
+        if (sync_rc != 0) {
+            st = KIRA_VKPIPE_ERR_CORRUPT_DATA;
+        }
+    }
+    if (close(tmp_fd) != 0 && st == KIRA_VKPIPE_OK) {
+        st = KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    if (st != KIRA_VKPIPE_OK) {
+        (void)unlink(tmp_path);
+        return st;
+    }
+
+    if (rename(tmp_path, final_path) != 0) {
+        (void)unlink(tmp_path);
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    int dir_flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    dir_flags |= O_DIRECTORY;
+#endif
+#ifdef O_CLOEXEC
+    dir_flags |= O_CLOEXEC;
+#endif
+    int dir_fd = open(dir_path, dir_flags);
+    if (dir_fd < 0) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    int dir_sync_rc = fsync(dir_fd);
+    (void)close(dir_fd);
+    if (dir_sync_rc != 0) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+
+    if (out_written != NULL) {
+        *out_written = written;
+    }
+    return KIRA_VKPIPE_OK;
+#else
+    (void)store;
+    (void)key_ctx;
+    (void)dir_path;
+    (void)file_name;
+    return KIRA_VKPIPE_ERR_INVALID_ARG;
+#endif
+}
+
+/*
+ * Contract: kira_vkpipe_shard_route
+ *   requires:   table != NULL && table->initialized != 0 && key_sha256 != NULL.
+ *   ensures:    returns shard index in [0, table->shard_count - 1] via
+ *               key_sha256[0..7] & shard_mask.
+ *   terminates: always (constant-time).
+ *   effects:    none (pure).
+ */
+size_t kira_vkpipe_shard_route(
+    const kira_vkpipe_shard_table_t *table,
+    const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE]) {
+    if (table == NULL || table->initialized == 0u ||
+        table->shard_count == 0u || key_sha256 == NULL) {
+        return 0u;
+    }
+    return (size_t)(kira_vkpipe_read_le64(key_sha256) & (uint64_t)table->shard_mask);
+}
+
+/*
+ * Contract: kira_vkpipe_shard_table_destroy
+ *   requires:   table == NULL or initialized/partially initialized shard table.
+ *   ensures:    destroys both epoch slots of every shard, frees shard_arena,
+ *               and zeroes *table.
+ *   terminates: always, in O(shard_count) steps.
+ *   effects:    frees owned allocations; zeroes *table.
+ */
+void kira_vkpipe_shard_table_destroy(kira_vkpipe_shard_table_t *table) {
+    if (table == NULL) {
+        return;
+    }
+    if (table->shards != NULL) {
+        for (size_t i = 0u; i < table->shard_count; ++i) {
+            for (uint32_t s = 0u; s < KIRA_VKPIPE_SHARD_EPOCH_SLOTS; ++s) {
+                kira_vkpipe_slab_destroy(&table->shards[i].slots[s]);
+            }
+        }
+    }
+    kira_huge_free(&table->shard_arena);
+    memset(table, 0, sizeof(*table));
+}
+
+/*
+ * Contract: kira_vkpipe_shard_table_init
+ *   requires:   table != NULL && uuid != NULL && shard_count is a power of 2 in
+ *               [1, KIRA_VKPIPE_SHARD_MAX_COUNT] && max_entries_per_shard > 0 &&
+ *               max_bytes_per_shard > 0.
+ *   ensures:    allocates HugePage-tiered shard array with 2 epoch slots per
+ *               shard (initializing slot 0 active and retaining slot 1 for
+ *               atomic swap/rollback). Cleans up completely on failure.
+ *   terminates: always, in O(shard_count) steps.
+ *   effects:    allocates shard table storage; writes *table.
+ */
+kira_vkpipe_status_t kira_vkpipe_shard_table_init(
+    kira_vkpipe_shard_table_t *table,
+    uint32_t vendor_id,
+    uint32_t device_id,
+    const uint8_t uuid[KIRA_VKPIPE_UUID_SIZE],
+    size_t shard_count,
+    size_t max_entries_per_shard,
+    size_t max_bytes_per_shard,
+    uint64_t driver_epoch) {
+    if (table == NULL || uuid == NULL ||
+        shard_count == 0u || shard_count > KIRA_VKPIPE_SHARD_MAX_COUNT ||
+        !kira_huge_truss_is_pow2(shard_count) ||
+        max_entries_per_shard == 0u || max_bytes_per_shard == 0u) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+
+    uint8_t hdr_bytes[KIRA_VKPIPE_HEADER_SIZE];
+    kira_vkpipe_status_t st = kira_vkpipe_hdr_build(
+        hdr_bytes, vendor_id, device_id, uuid);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
+    memset(table, 0, sizeof(*table));
+    st = kira_vkpipe_hdr_parse(hdr_bytes, sizeof(hdr_bytes), &table->header);
+    if (st != KIRA_VKPIPE_OK) {
+        memset(table, 0, sizeof(*table));
+        return st;
+    }
+
+    if (shard_count > SIZE_MAX / sizeof(kira_vkpipe_shard_t)) {
+        memset(table, 0, sizeof(*table));
+        return KIRA_VKPIPE_ERR_TOO_LARGE;
+    }
+    size_t arena_bytes = shard_count * sizeof(kira_vkpipe_shard_t);
+    if (!kira_huge_alloc_tier(arena_bytes, KIRA_HUGE_TIER_64K, true,
+                              &table->shard_arena) ||
+        !kira_huge_truss_buf_valid(&table->shard_arena, arena_bytes)) {
+        kira_huge_free(&table->shard_arena);
+        memset(table, 0, sizeof(*table));
+        return KIRA_VKPIPE_ERR_NO_MEM;
+    }
+
+    table->shards = (kira_vkpipe_shard_t *)table->shard_arena.ptr;
+    table->shard_count = shard_count;
+    table->shard_mask = shard_count - 1u;
+    table->max_entries_shard = max_entries_per_shard;
+    table->max_bytes_shard = max_bytes_per_shard;
+    table->driver_epoch = driver_epoch;
+
+    for (size_t i = 0u; i < shard_count; ++i) {
+        kira_vkpipe_shard_t *sh = &table->shards[i];
+        memset(sh, 0, sizeof(*sh));
+        st = kira_vkpipe_slab_init(
+            &sh->slots[0], vendor_id, device_id, uuid,
+            max_entries_per_shard, max_bytes_per_shard);
+        if (st != KIRA_VKPIPE_OK) {
+            kira_vkpipe_shard_table_destroy(table);
+            return st;
+        }
+        sh->slot_epoch[0] = driver_epoch;
+        sh->slot_epoch[1] = 0u;
+        atomic_init(&sh->active_slot, 0u);
+        sh->rollback_valid = 0u;
+        sh->corrupt = 0u;
+    }
+
+    table->initialized = 1u;
+    return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_shard_put
+ *   requires:   table != NULL && table->initialized != 0 && key_sha256 != NULL &&
+ *               blob != NULL && blob_size > 0 && stage_mask != 0.
+ *   ensures:    routes key_sha256 to its power-of-2 shard and inserts into the
+ *               shard's active epoch slot; fails closed on corrupt shard.
+ *   terminates: always.
+ *   effects:    mutates active epoch slot of the routed shard.
+ */
+kira_vkpipe_status_t kira_vkpipe_shard_put(
+    kira_vkpipe_shard_table_t *table,
+    const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE],
+    uint32_t stage_mask,
+    const void *blob,
+    size_t blob_size) {
+    if (table == NULL || table->initialized == 0u ||
+        table->shards == NULL || key_sha256 == NULL) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    size_t idx = kira_vkpipe_shard_route(table, key_sha256);
+    kira_vkpipe_shard_t *sh = &table->shards[idx];
+    if (sh->corrupt != 0u) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    uint32_t slot = atomic_load_explicit(&sh->active_slot, memory_order_acquire);
+    if (slot >= KIRA_VKPIPE_SHARD_EPOCH_SLOTS) {
+        sh->corrupt = 1u;
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    return kira_vkpipe_slab_put(&sh->slots[slot], key_sha256, stage_mask,
+                                blob, blob_size);
+}
+
+/*
+ * Contract: kira_vkpipe_shard_get
+ *   requires:   table != NULL && table->initialized != 0 && key_sha256 != NULL.
+ *   ensures:    routes key_sha256 to its shard, acquire-loads the active epoch
+ *               slot, and retrieves the verified blob; fails closed on corrupt shard.
+ *   terminates: always.
+ *   effects:    updates LRU stats on active slot; writes out_buf/out_size/out_stage_mask.
+ */
+kira_vkpipe_status_t kira_vkpipe_shard_get(
+    kira_vkpipe_shard_table_t *table,
+    const uint8_t key_sha256[KIRA_SHA256_DIGEST_SIZE],
+    void *out_buf,
+    size_t out_cap,
+    size_t *out_size,
+    uint32_t *out_stage_mask) {
+    if (table == NULL || table->initialized == 0u ||
+        table->shards == NULL || key_sha256 == NULL) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    size_t idx = kira_vkpipe_shard_route(table, key_sha256);
+    kira_vkpipe_shard_t *sh = &table->shards[idx];
+    if (sh->corrupt != 0u) {
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    uint32_t slot = atomic_load_explicit(&sh->active_slot, memory_order_acquire);
+    if (slot >= KIRA_VKPIPE_SHARD_EPOCH_SLOTS) {
+        sh->corrupt = 1u;
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    return kira_vkpipe_slab_get(&sh->slots[slot], key_sha256,
+                                out_buf, out_cap, out_size, out_stage_mask);
+}
+
+/*
+ * Contract: kira_vkpipe_shard_swap_v3
+ *   requires:   table != NULL && table->initialized != 0 &&
+ *               shard_idx < table->shard_count && key_ctx != NULL &&
+ *               in_buf != NULL.
+ *   ensures:    checks driver_epoch equality (returning KIRA_VKPIPE_ERR_EPOCH_MISMATCH
+ *               on mismatch), deserializes V3 payload into the inactive epoch
+ *               slot while keeping the prior active slot intact as the retained
+ *               rollback slot, then publishes next_slot with release ordering.
+ *               Leaves active slot untouched on any failure.
+ *   terminates: always, in O(in_len + key_len) steps.
+ *   effects:    mutates inactive slot, updates active_slot and rollback_valid.
+ */
+kira_vkpipe_status_t kira_vkpipe_shard_swap_v3(
+    kira_vkpipe_shard_table_t *table,
+    size_t shard_idx,
+    const kira_vkpipe_key_ctx_t *key_ctx,
+    const uint8_t *in_buf,
+    size_t in_len,
+    bool require_gpu_match,
+    size_t *out_loaded) {
+    if (out_loaded != NULL) {
+        *out_loaded = 0u;
+    }
+    if (table == NULL || table->initialized == 0u || table->shards == NULL ||
+        shard_idx >= table->shard_count || key_ctx == NULL ||
+        key_ctx->key == NULL || key_ctx->key_len < KIRA_VKPIPE_V3_MIN_KEY_LEN ||
+        in_buf == NULL) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    if (key_ctx->driver_epoch != table->driver_epoch) {
+        return KIRA_VKPIPE_ERR_EPOCH_MISMATCH;
+    }
+
+    kira_vkpipe_shard_t *sh = &table->shards[shard_idx];
+    uint32_t cur_slot = atomic_load_explicit(&sh->active_slot, memory_order_acquire);
+    if (cur_slot >= KIRA_VKPIPE_SHARD_EPOCH_SLOTS) {
+        sh->corrupt = 1u;
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    uint32_t next_slot = cur_slot ^ 1u;
+
+    kira_vkpipe_status_t st = KIRA_VKPIPE_OK;
+    if (sh->slots[next_slot].buckets == NULL) {
+        st = kira_vkpipe_slab_init(
+            &sh->slots[next_slot],
+            table->header.vendor_id,
+            table->header.device_id,
+            table->header.pipeline_cache_uuid,
+            table->max_entries_shard,
+            table->max_bytes_shard);
+        if (st != KIRA_VKPIPE_OK) {
+            return st;
+        }
+    }
+
+    st = kira_vkpipe_slab_deserialize_v3(
+        &sh->slots[next_slot], key_ctx, in_buf, in_len,
+        require_gpu_match, out_loaded);
+    if (st != KIRA_VKPIPE_OK) {
+        return st;
+    }
+
+    sh->slot_epoch[next_slot] = key_ctx->driver_epoch;
+    sh->rollback_valid = 1u;
+    sh->corrupt = 0u;
+    atomic_store_explicit(&sh->active_slot, next_slot, memory_order_release);
+    return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_shard_rollback
+ *   requires:   table != NULL && table->initialized != 0 &&
+ *               shard_idx < table->shard_count.
+ *   ensures:    when rollback_valid != 0, atomically switches active_slot back
+ *               to the retained rollback epoch slot with release ordering and
+ *               clears rollback_valid.
+ *   terminates: always (constant-time).
+ *   effects:    atomically updates shard active_slot.
+ */
+kira_vkpipe_status_t kira_vkpipe_shard_rollback(
+    kira_vkpipe_shard_table_t *table,
+    size_t shard_idx) {
+    if (table == NULL || table->initialized == 0u || table->shards == NULL ||
+        shard_idx >= table->shard_count) {
+        return KIRA_VKPIPE_ERR_INVALID_ARG;
+    }
+    kira_vkpipe_shard_t *sh = &table->shards[shard_idx];
+    if (sh->rollback_valid == 0u) {
+        return KIRA_VKPIPE_ERR_NOT_FOUND;
+    }
+    uint32_t cur_slot = atomic_load_explicit(&sh->active_slot, memory_order_acquire);
+    if (cur_slot >= KIRA_VKPIPE_SHARD_EPOCH_SLOTS) {
+        sh->corrupt = 1u;
+        return KIRA_VKPIPE_ERR_CORRUPT_DATA;
+    }
+    uint32_t prev_slot = cur_slot ^ 1u;
+    if (sh->slots[prev_slot].buckets == NULL) {
+        return KIRA_VKPIPE_ERR_NOT_FOUND;
+    }
+    atomic_store_explicit(&sh->active_slot, prev_slot, memory_order_release);
+    sh->rollback_valid = 0u;
+    sh->corrupt = 0u;
+    return KIRA_VKPIPE_OK;
+}
+
+/*
+ * Contract: kira_vkpipe_shard_pressure_i8
+ *   requires:   table == NULL or initialized shard table.
+ *   ensures:    returns max 0-float INT8 saturation pressure across all shards
+ *               in [0..126], or 127 (fail-closed) on NULL/uninitialized/corrupt.
+ *   terminates: always, in O(shard_count) steps.
+ *   effects:    none (pure).
+ */
+int8_t kira_vkpipe_shard_pressure_i8(const kira_vkpipe_shard_table_t *table) {
+    if (table == NULL || table->initialized == 0u ||
+        table->shards == NULL || table->shard_count == 0u) {
+        return 127;
+    }
+    int8_t max_p = 0;
+    for (size_t i = 0u; i < table->shard_count; ++i) {
+        const kira_vkpipe_shard_t *sh = &table->shards[i];
+        if (sh->corrupt != 0u) {
+            return 127;
+        }
+        uint32_t slot = atomic_load_explicit(&sh->active_slot, memory_order_acquire);
+        if (slot >= KIRA_VKPIPE_SHARD_EPOCH_SLOTS) {
+            return 127;
+        }
+        int8_t p = kira_vkpipe_slab_pressure_i8(&sh->slots[slot]);
+        if (p >= 127) {
+            return 127;
+        }
+        if (p > max_p) {
+            max_p = p;
+        }
+    }
+    return max_p;
+}
+
+/* --------------------------------------------------------------------------
  * Unbounded uint64_t Pipeline Record Stream Contract Check
  * -------------------------------------------------------------------------- */
 
@@ -5170,7 +5742,7 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_short, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_INVALID_ARG);
             /* Wrong-key and wrong-driver_epoch rejections. */
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_bad_key, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CHECKSUM);
-            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_bad_epoch, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CHECKSUM);
+            v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx_bad_epoch, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_EPOCH_MISMATCH);
             /* V3 -> V2 downgrade rejection. */
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize(&dst, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_ERR_CORRUPT_DATA);
             /* V2 -> V3 downgrade rejection. */
@@ -5182,6 +5754,37 @@ kira_vkpipe_status_t kira_vkpipe_selftest_layer3(void) {
             v3_ok = v3_ok && (kira_vkpipe_slab_deserialize_v3(&dst, &kctx, (const uint8_t *)v3_buf.ptr, v3_written, true, &v3_loaded) == KIRA_VKPIPE_OK);
             v3_ok = v3_ok && (v3_loaded == store.entry_count);
             v3_ok = v3_ok && kira_vkpipe_slab_list_healthy(dst.slab_head);
+
+            /* 9. Sharded epoch table: power-of-2 guard, swap, epoch mismatch, rollback, INT8 pressure. */
+            kira_vkpipe_shard_table_t stbl;
+            memset(&stbl, 0, sizeof(stbl));
+            v3_ok = v3_ok && (kira_vkpipe_shard_table_init(
+                &stbl, store.header.vendor_id, store.header.device_id,
+                store.header.pipeline_cache_uuid, 3u, 8u, 65536u, epoch) == KIRA_VKPIPE_ERR_INVALID_ARG);
+            if (v3_ok && kira_vkpipe_shard_table_init(
+                    &stbl, store.header.vendor_id, store.header.device_id,
+                    store.header.pipeline_cache_uuid, 4u, 8u, 65536u, epoch) == KIRA_VKPIPE_OK) {
+                uint8_t s_key[KIRA_SHA256_DIGEST_SIZE];
+                uint8_t s_blob[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
+                uint8_t s_out[4] = { 0u };
+                size_t s_out_sz = 0u;
+                uint32_t s_stage = 0u;
+                size_t s_loaded = 0u;
+                kira_vkpipe_make_key256("shard", 5u, KIRA_VKPIPE_STAGE_COMPUTE, 1u, s_key);
+                size_t s_idx = kira_vkpipe_shard_route(&stbl, s_key);
+
+                v3_ok = v3_ok && (kira_vkpipe_shard_put(&stbl, s_key, KIRA_VKPIPE_STAGE_COMPUTE, s_blob, sizeof(s_blob)) == KIRA_VKPIPE_OK);
+                v3_ok = v3_ok && (kira_vkpipe_shard_get(&stbl, s_key, s_out, sizeof(s_out), &s_out_sz, &s_stage) == KIRA_VKPIPE_OK);
+                v3_ok = v3_ok && (s_out_sz == sizeof(s_blob)) && (memcmp(s_out, s_blob, sizeof(s_blob)) == 0);
+                v3_ok = v3_ok && (kira_vkpipe_shard_swap_v3(&stbl, s_idx, &kctx_bad_epoch, (const uint8_t *)v3_buf.ptr, v3_written, true, &s_loaded) == KIRA_VKPIPE_ERR_EPOCH_MISMATCH);
+                v3_ok = v3_ok && (kira_vkpipe_shard_swap_v3(&stbl, s_idx, &kctx, (const uint8_t *)v3_buf.ptr, v3_written, true, &s_loaded) == KIRA_VKPIPE_OK);
+                v3_ok = v3_ok && (kira_vkpipe_shard_rollback(&stbl, s_idx) == KIRA_VKPIPE_OK);
+                v3_ok = v3_ok && (kira_vkpipe_shard_get(&stbl, s_key, s_out, sizeof(s_out), &s_out_sz, &s_stage) == KIRA_VKPIPE_OK);
+                v3_ok = v3_ok && (kira_vkpipe_shard_pressure_i8(&stbl) < 127);
+                kira_vkpipe_shard_table_destroy(&stbl);
+            } else {
+                v3_ok = false;
+            }
         }
 
         kira_huge_free(&v3_buf);

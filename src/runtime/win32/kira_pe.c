@@ -5625,6 +5625,422 @@ static int kira_pe_plan_delay_imports(const uint8_t *buf,
     return KIRA_PE_OK;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Non-recursive forwarder-chain resolution & delay-load bound verification   */
+/* -------------------------------------------------------------------------- */
+
+#define KIRA_PE_FWD_MAX_HOPS         16U
+#define KIRA_PE_FWD_VISITED_MAX_BYTES 384U
+
+#define KIRA_PE_DL_BOUND_OK          0x0001U
+#define KIRA_PE_DL_BOUND_STALE       0x0002U
+#define KIRA_PE_DL_BOUND_CFG_OK      0x0004U
+#define KIRA_PE_DL_BOUND_CFG_FAIL    0x0008U
+
+typedef struct kira_pe_fwd_module {
+    const char           *name;
+    const uint8_t        *buf;
+    size_t                len;
+    const kira_pe_info_t *pe_info;
+} kira_pe_fwd_module_t;
+
+typedef struct kira_pe_fwd_visited_entry {
+    uint64_t dll_hash;
+    uint64_t sym_hash;
+    uint32_t ordinal;
+    uint8_t  by_ordinal;
+    uint8_t  pad[3];
+} kira_pe_fwd_visited_entry_t;
+
+_Static_assert(sizeof(kira_pe_fwd_visited_entry_t) * KIRA_PE_FWD_MAX_HOPS <= KIRA_PE_FWD_VISITED_MAX_BYTES,
+               "forwarder visited tuple set must stay <= 384 bytes");
+
+typedef struct kira_pe_fwd_chain_res {
+    uint32_t             final_rva;
+    uint32_t             final_ordinal;
+    uint32_t             final_module_index;
+    uint32_t             hops;
+    uint8_t              resolved;
+    uint8_t              cycle_detected;
+    uint8_t              hop_limit_exceeded;
+    uint8_t              reserved;
+    uint64_t             chain_digest;
+} kira_pe_fwd_chain_res_t;
+
+typedef struct kira_pe_delay_bound_res {
+    uint32_t status_flags;
+    uint32_t stale_count;
+    uint32_t checked_count;
+    uint32_t cfg_verified_count;
+    uint64_t proof_digest;
+} kira_pe_delay_bound_res_t;
+
+/*
+ * Contract: kira_pe_fwd_hash_ascii_lower
+ *   requires:   s != NULL (NUL-terminated).
+ *   ensures:    returns case-insensitive FNV-1a64 hash of s.
+ *   terminates: bounded by strlen(s).
+ *   effects:    none (pure).
+ */
+static uint64_t kira_pe_fwd_hash_ascii_lower(const char *s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0U; s[i] != '\0'; i++) {
+        h ^= (uint64_t)(unsigned char)ascii_lower(s[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+/*
+ * Contract: kira_pe_fwd_dll_match
+ *   requires:   mod_name != NULL && target_dll != NULL.
+ *   ensures:    returns true iff mod_name matches target_dll case-insensitively,
+ *               allowing an optional ".dll" suffix on either side.
+ *   terminates: bounded by strlen(mod_name) + strlen(target_dll).
+ *   effects:    none (pure).
+ */
+static bool kira_pe_fwd_dll_match(const char *mod_name, const char *target_dll) {
+    size_t ml = strlen(mod_name);
+    size_t tl = strlen(target_dll);
+    if (ml >= 4U && ascii_ieq(mod_name + (ml - 4U), ".dll")) {
+        ml -= 4U;
+    }
+    if (tl >= 4U && ascii_ieq(target_dll + (tl - 4U), ".dll")) {
+        tl -= 4U;
+    }
+    if (ml != tl || ml == 0U) {
+        return false;
+    }
+    for (size_t i = 0U; i < ml; i++) {
+        if (ascii_lower(mod_name[i]) != ascii_lower(target_dll[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * Contract: kira_pe_fwd_find_module
+ *   requires:   modules != NULL && target_dll != NULL.
+ *   ensures:    returns index in [0, module_count) when a valid matching module
+ *               is found, or module_count on miss.
+ *   terminates: bounded by module_count.
+ *   effects:    none (pure).
+ */
+static size_t kira_pe_fwd_find_module(const kira_pe_fwd_module_t *modules,
+                                      size_t module_count,
+                                      const char *target_dll) {
+    for (size_t i = 0U; i < module_count; i++) {
+        if (modules[i].name != NULL &&
+            modules[i].buf != NULL &&
+            modules[i].pe_info != NULL &&
+            kira_pe_fwd_dll_match(modules[i].name, target_dll)) {
+            return i;
+        }
+    }
+    return module_count;
+}
+
+/*
+ * Contract: kira_pe_resolve_forwarder_chain
+ *   requires:   modules != NULL && module_count > 0 && out != NULL,
+ *               start_idx < module_count, and if !by_ordinal then
+ *               start_name != NULL && start_name[0] != '\0'.
+ *   ensures:    iteratively resolves forwarded exports across loaded PE modules
+ *               with zero recursion and zero heap allocation; caps depth at
+ *               KIRA_PE_FWD_MAX_HOPS (16), detects cycles via a stack visited
+ *               tuple set (<= 384 bytes) returning KIRA_PE_ERR_OPT_HEADER, and
+ *               computes a chained FNV-1a64 proof hash in out->chain_digest.
+ *   terminates: at most KIRA_PE_FWD_MAX_HOPS iterations.
+ *   effects:    writes *out only; zero heap allocation, zero floating-point.
+ */
+static int kira_pe_resolve_forwarder_chain(const kira_pe_fwd_module_t *modules,
+                                           size_t module_count,
+                                           size_t start_idx,
+                                           const char *start_name,
+                                           bool by_ordinal,
+                                           uint16_t start_ordinal,
+                                           kira_pe_fwd_chain_res_t *out) {
+    if (modules == NULL || module_count == 0U || start_idx >= module_count || out == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    if (!by_ordinal && (start_name == NULL || start_name[0] == '\0')) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    if (modules[start_idx].name == NULL ||
+        modules[start_idx].buf == NULL ||
+        modules[start_idx].pe_info == NULL) {
+        return KIRA_PE_ERR_ARGS;
+    }
+
+    kira_pe_fwd_visited_entry_t visited[KIRA_PE_FWD_MAX_HOPS];
+    size_t visited_count = 0U;
+    size_t cur_idx = start_idx;
+    bool cur_by_ord = by_ordinal;
+    uint16_t cur_ord = start_ordinal;
+    char cur_sym[KIRA_PE_FWD_SYM_MAX];
+    cur_sym[0] = '\0';
+
+    if (!by_ordinal) {
+        size_t slen = strlen(start_name);
+        if (slen >= sizeof(cur_sym)) {
+            return KIRA_PE_ERR_ARGS;
+        }
+        memcpy(cur_sym, start_name, slen + 1U);
+    }
+
+    uint64_t chain_h = 14695981039346656037ULL;
+
+    for (uint32_t hop = 0U; hop < KIRA_PE_FWD_MAX_HOPS; hop++) {
+        const kira_pe_fwd_module_t *mod = &modules[cur_idx];
+        uint64_t dll_h = kira_pe_fwd_hash_ascii_lower(mod->name);
+        uint64_t sym_h = cur_by_ord ? 0ULL : kira_pe_fwd_hash_ascii_lower(cur_sym);
+        uint32_t ord_key = cur_by_ord ? (uint32_t)cur_ord : 0U;
+
+        for (size_t v = 0U; v < visited_count; v++) {
+            if (visited[v].dll_hash == dll_h &&
+                visited[v].by_ordinal == (uint8_t)(cur_by_ord ? 1U : 0U) &&
+                visited[v].ordinal == ord_key &&
+                visited[v].sym_hash == sym_h) {
+                out->cycle_detected = 1U;
+                out->hops = hop;
+                out->chain_digest = chain_h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+        }
+
+        visited[visited_count].dll_hash = dll_h;
+        visited[visited_count].sym_hash = sym_h;
+        visited[visited_count].ordinal = ord_key;
+        visited[visited_count].by_ordinal = (uint8_t)(cur_by_ord ? 1U : 0U);
+        visited[visited_count].pad[0] = 0U;
+        visited[visited_count].pad[1] = 0U;
+        visited[visited_count].pad[2] = 0U;
+        visited_count++;
+
+        chain_h = kira_pe_rt_fnv1a64_u64(chain_h, dll_h);
+        chain_h = kira_pe_rt_fnv1a64_u64(chain_h, sym_h);
+        chain_h = kira_pe_rt_fnv1a64_u32(chain_h, ord_key);
+        chain_h = kira_pe_rt_fnv1a64_u32(chain_h, hop);
+
+        kira_pe_export_res_t eres;
+        int rc = kira_pe_resolve_export(mod->buf, mod->len, mod->pe_info,
+                                        cur_by_ord ? NULL : cur_sym,
+                                        cur_by_ord, cur_ord, &eres);
+        if (rc != KIRA_PE_OK) {
+            out->hops = hop;
+            out->chain_digest = chain_h;
+            return rc;
+        }
+
+        if (!eres.is_forwarded) {
+            chain_h = kira_pe_rt_fnv1a64_u32(chain_h, eres.rva);
+            chain_h = kira_pe_rt_fnv1a64_u32(chain_h, eres.ordinal);
+            out->final_rva = eres.rva;
+            out->final_ordinal = eres.ordinal;
+            out->final_module_index = (uint32_t)cur_idx;
+            out->hops = hop;
+            out->resolved = 1U;
+            out->chain_digest = chain_h;
+            return KIRA_PE_OK;
+        }
+
+        size_t next_idx = kira_pe_fwd_find_module(modules, module_count, eres.forward_dll);
+        if (next_idx >= module_count) {
+            out->hops = hop + 1U;
+            out->chain_digest = chain_h;
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+
+        cur_idx = next_idx;
+        if (eres.forward_is_ordinal) {
+            if (eres.forward_ordinal == 0U || eres.forward_ordinal > 65535U) {
+                out->hops = hop + 1U;
+                out->chain_digest = chain_h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            cur_by_ord = true;
+            cur_ord = (uint16_t)eres.forward_ordinal;
+            cur_sym[0] = '\0';
+        } else {
+            size_t flen = strlen(eres.forward_sym);
+            if (flen == 0U || flen >= sizeof(cur_sym)) {
+                out->hops = hop + 1U;
+                out->chain_digest = chain_h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            cur_by_ord = false;
+            cur_ord = 0U;
+            memcpy(cur_sym, eres.forward_sym, flen + 1U);
+        }
+    }
+
+    out->hop_limit_exceeded = 1U;
+    out->hops = KIRA_PE_FWD_MAX_HOPS;
+    out->chain_digest = chain_h;
+    return KIRA_PE_ERR_OPT_HEADER;
+}
+
+/*
+ * Contract: kira_pe_verify_delay_bound_chain
+ *   requires:   buf != NULL && info != NULL && out != NULL
+ *               (and modules != NULL when module_count > 0).
+ *   ensures:    walks KIRA_PE_DIR_DELAY_IMPORT descriptors, validates
+ *               dwTimeStamp freshness against matching bound target modules,
+ *               verifies non-zero bound target RVAs via kira_pe_verify_cfg_target
+ *               prior to W^X/mseal sealing, and emits a chained FNV-1a64
+ *               proof_digest. Returns KIRA_PE_OK when no CFG violation occurs;
+ *               sets KIRA_PE_DL_BOUND_STALE on timestamp mismatch and returns
+ *               KIRA_PE_ERR_OPT_HEADER on invalid CFG target or malformed dir.
+ *   terminates: bounded by dir_size / 32 (capped by KIRA_PE_RT_MAX_DELAY_SLOTS).
+ *   effects:    writes *out only; zero heap allocation, zero floating-point.
+ */
+static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
+                                            size_t len,
+                                            const kira_pe_info_t *info,
+                                            const kira_pe_fwd_module_t *modules,
+                                            size_t module_count,
+                                            const void *image_base_ptr,
+                                            size_t image_bytes,
+                                            bool require_fresh_timestamp,
+                                            kira_pe_delay_bound_res_t *out) {
+    if (buf == NULL || info == NULL || out == NULL ||
+        (module_count > 0U && modules == NULL)) {
+        return KIRA_PE_ERR_ARGS;
+    }
+    memset(out, 0, sizeof(*out));
+    uint64_t h = 14695981039346656037ULL;
+
+    if (info->num_data_dirs <= KIRA_PE_DIR_DELAY_IMPORT) {
+        out->status_flags = KIRA_PE_DL_BOUND_OK;
+        out->proof_digest = h;
+        return KIRA_PE_OK;
+    }
+    uint32_t dir_rva  = info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].rva;
+    uint32_t dir_size = info->data_dirs[KIRA_PE_DIR_DELAY_IMPORT].size;
+    if (dir_rva == 0U && dir_size == 0U) {
+        out->status_flags = KIRA_PE_DL_BOUND_OK;
+        out->proof_digest = h;
+        return KIRA_PE_OK;
+    }
+    if (dir_rva == 0U) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t desc_off = 0U;
+    if (!kira_pe_rva_to_offset(info, dir_rva, &desc_off) ||
+        !range_ok(len, desc_off, 32U)) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+    if (dir_size != 0U && (dir_size < 32U || !range_ok(len, desc_off, (size_t)dir_size))) {
+        return KIRA_PE_ERR_OPT_HEADER;
+    }
+
+    size_t max_descs = (dir_size != 0U)
+                           ? ((size_t)dir_size / 32U)
+                           : ((len - desc_off) / 32U);
+    if (max_descs > KIRA_PE_RT_MAX_DELAY_SLOTS) {
+        max_descs = KIRA_PE_RT_MAX_DELAY_SLOTS;
+    }
+
+    bool any_stale = false;
+    bool cfg_required = (info->dll_characteristics & KIRA_PE_DLLCHAR_GUARD_CF) != 0U;
+
+    for (size_t i = 0U; i < max_descs; i++) {
+        size_t step = i * 32U;
+        if (!range_ok(len, desc_off, step + 32U)) {
+            out->proof_digest = h;
+            return KIRA_PE_ERR_TRUNCATED;
+        }
+        size_t cur = desc_off + step;
+        uint32_t attrs        = rd_u32_le(buf, cur + 0U);
+        uint32_t name_val     = rd_u32_le(buf, cur + 4U);
+        uint32_t piat_val     = rd_u32_le(buf, cur + 12U);
+        uint32_t pbound_val   = rd_u32_le(buf, cur + 20U);
+        uint32_t dw_timestamp = rd_u32_le(buf, cur + 28U);
+
+        if (attrs == 0U && name_val == 0U) {
+            break;
+        }
+        if ((attrs & ~1U) != 0U || name_val == 0U) {
+            out->proof_digest = h;
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+
+        uint32_t name_rva = 0U;
+        size_t name_off = 0U;
+        char dll_name[KIRA_PE_DLL_NAME_MAX];
+        if (!delay_addr_to_rva(name_val, attrs, info->image_base, &name_rva) ||
+            !kira_pe_rva_to_offset(info, name_rva, &name_off) ||
+            !read_cstr_safe(buf, len, name_off, dll_name, sizeof(dll_name))) {
+            out->proof_digest = h;
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+
+        out->checked_count++;
+        h = kira_pe_rt_fnv1a64_bytes(h, (const uint8_t *)dll_name, strlen(dll_name));
+        h = kira_pe_rt_fnv1a64_u32(h, dw_timestamp);
+
+        if (pbound_val != 0U && module_count > 0U) {
+            size_t midx = kira_pe_fwd_find_module(modules, module_count, dll_name);
+            if (midx < module_count && modules[midx].pe_info != NULL) {
+                if (dw_timestamp != 0U && modules[midx].pe_info->timestamp != dw_timestamp) {
+                    any_stale = true;
+                    out->stale_count++;
+                }
+            }
+        }
+
+        if (piat_val != 0U && cfg_required && image_base_ptr != NULL && image_bytes > 0U) {
+            uint32_t iat_rva = 0U;
+            if (!delay_addr_to_rva(piat_val, attrs, info->image_base, &iat_rva)) {
+                out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                out->proof_digest = h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            size_t thunk_sz = (info->format == KIRA_PE_FMT_PE32_PLUS) ? 8U : 4U;
+            size_t iat_off = 0U;
+            if (!kira_pe_rva_to_offset(info, iat_rva, &iat_off) ||
+                !range_ok(len, iat_off, thunk_sz)) {
+                out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                out->proof_digest = h;
+                return KIRA_PE_ERR_OPT_HEADER;
+            }
+            uint64_t slot_val = (thunk_sz == 8U)
+                                    ? rd_u64_le(buf, iat_off)
+                                    : (uint64_t)rd_u32_le(buf, iat_off);
+            if (slot_val != 0ULL && slot_val > info->image_base) {
+                uint64_t target_delta = slot_val - info->image_base;
+                if (target_delta <= 0xFFFFFFFFULL &&
+                    !kira_pe_verify_cfg_target(info, image_base_ptr, image_bytes,
+                                               (uint32_t)target_delta)) {
+                    out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
+                    out->proof_digest = h;
+                    return KIRA_PE_ERR_OPT_HEADER;
+                }
+                out->cfg_verified_count++;
+                h = kira_pe_rt_fnv1a64_u32(h, (uint32_t)target_delta);
+            }
+        }
+    }
+
+    if (any_stale) {
+        out->status_flags |= KIRA_PE_DL_BOUND_STALE;
+        if (require_fresh_timestamp) {
+            out->proof_digest = h;
+            return KIRA_PE_ERR_OPT_HEADER;
+        }
+    } else {
+        out->status_flags |= KIRA_PE_DL_BOUND_OK;
+    }
+    if (out->cfg_verified_count > 0U || !cfg_required) {
+        out->status_flags |= KIRA_PE_DL_BOUND_CFG_OK;
+    }
+    out->proof_digest = h;
+    return KIRA_PE_OK;
+}
+
 /*
  * Contract: kira_pe_plan_tls_lifecycle
  *   requires:   buf != NULL && info != NULL && out_rec != NULL.
@@ -7042,7 +7458,7 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         wr_u16_le(exp_pe, 0x98U + 68U, KIRA_PE_SUBSYS_WINDOWS_GUI);
         wr_u32_le(exp_pe, 0x98U + 108U, KIRA_PE_MAX_DATA_DIRS);
         wr_u32_le(exp_pe, 0x108U + KIRA_PE_DIR_EXPORT * 8U + 0U, 0x1000U);
-        wr_u32_le(exp_pe, 0x108U + KIRA_PE_DIR_EXPORT * 8U + 4U, 0x0080U);
+        wr_u32_le(exp_pe, 0x108U + KIRA_PE_DIR_EXPORT * 8U + 4U, 0x00C0U);
 
         size_t es0 = 0x98U + 240U;
         memcpy(exp_pe + es0, ".edata\0\0", 8U);
@@ -7074,6 +7490,43 @@ static int kira_pe_selftest_layer3_impl(kira_pe_selftest_ctx_t *ctx) {
         wr_u16_le(exp_pe, 0x450U, 1U);
         if (kira_pe_parse(exp_pe, 0x600U, &exp_info) != KIRA_PE_ERR_OPT_HEADER) {
             return -78;
+        }
+
+        /* Forwarder-chain resolution: direct export + cycle detection */
+        wr_u16_le(exp_pe, 0x450U, 0U);
+        wr_u32_le(exp_pe, 0x440U, 0x1100U); /* EAT[0] outside export dir [0x1000, 0x10C0) */
+        if (kira_pe_parse(exp_pe, 0x600U, &exp_info) != KIRA_PE_OK) {
+            return -79;
+        }
+        kira_pe_fwd_module_t fwd_mods[1];
+        fwd_mods[0].name = "t.dll";
+        fwd_mods[0].buf  = exp_pe;
+        fwd_mods[0].len  = 0x600U;
+        fwd_mods[0].pe_info = &exp_info;
+
+        kira_pe_fwd_chain_res_t cres;
+        if (kira_pe_resolve_forwarder_chain(fwd_mods, 1U, 0U, "fn", false, 0U, &cres) != KIRA_PE_OK ||
+            cres.resolved != 1U || cres.hops != 0U || cres.final_rva != 0x1100U ||
+            cres.chain_digest == 0ULL) {
+            return -80;
+        }
+
+        /* Turn EAT[0] into self-forwarder "t.fn" inside export dir -> must detect cycle */
+        memcpy(exp_pe + 0x480U, "t.fn", 5U);
+        wr_u32_le(exp_pe, 0x440U, 0x1080U);
+        if (kira_pe_resolve_forwarder_chain(fwd_mods, 1U, 0U, "fn", false, 0U, &cres) !=
+                KIRA_PE_ERR_OPT_HEADER ||
+            cres.cycle_detected != 1U) {
+            return -81;
+        }
+
+        /* Delay-bound verification with absent delay-import directory -> OK */
+        kira_pe_delay_bound_res_t dres;
+        if (kira_pe_verify_delay_bound_chain(exp_pe, 0x600U, &exp_info,
+                                             fwd_mods, 1U, NULL, 0U, true, &dres) != KIRA_PE_OK ||
+            (dres.status_flags & KIRA_PE_DL_BOUND_OK) == 0U ||
+            dres.proof_digest == 0ULL) {
+            return -82;
         }
     }
 

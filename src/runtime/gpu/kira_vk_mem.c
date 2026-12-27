@@ -2256,6 +2256,7 @@ static kira_vkmem_status_t kira_vkmem_validate_extents_2m(
 #define KIRA_VKMEM_VPN_SHIFT         12u
 #define KIRA_VKMEM_VPN_SHIFT_4K      12u
 #define KIRA_VKMEM_VPN_SHIFT_16K     14u
+#define KIRA_VKMEM_VPN_SHIFT_64K     16u
 #define KIRA_VKMEM_VPN_SHIFT_2M      21u
 #define KIRA_VKMEM_VPN_SHIFT_MIN     KIRA_VKMEM_VPN_SHIFT_4K
 #define KIRA_VKMEM_VPN_SHIFT_MAX     KIRA_VKMEM_VPN_SHIFT_2M
@@ -2276,6 +2277,9 @@ _Static_assert((UINT64_C(1) << KIRA_VKMEM_VPN_SHIFT_2M) == (uint64_t)KIRA_HUGEPA
 #define KIRA_VKMEM_PROT_SECRET       UINT8_C(0x80)
 #define KIRA_VKMEM_PROT_RW           (KIRA_VKMEM_PROT_R | KIRA_VKMEM_PROT_W)
 #define KIRA_VKMEM_PROT_VALID        UINT8_C(0xFF)
+#define KIRA_VKMEM_FAULT_DEMAND_ZERO       UINT32_C(0x01)
+#define KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY UINT32_C(0x02)
+#define KIRA_VKMEM_FAULT_FLAGS_VALID       UINT32_C(0x03)
 
 typedef struct kira_vkmem_ext_node {
     uint64_t start_vaddr;
@@ -2285,9 +2289,11 @@ typedef struct kira_vkmem_ext_node {
     uint64_t max_end_vpn;   /* subtree augmented max end_vpn */
     uint64_t site_tag;
     uint32_t magic;
+    uint32_t fault_flags;
     int32_t  height;
     uint8_t  bucket_idx;
     uint8_t  prot_mask;
+    uint8_t  node_page_shift;
     bool     in_use;
     bool     in_bucket;
     bool     from_arena;
@@ -2677,6 +2683,22 @@ static void kira_vkmem_vpn_tree_remove(
 }
 
 /*
+ * Contract: kira_vkmem_node_page_shift_allowed
+ *   requires:   none.
+ *   ensures:    returns true iff shift is one of the supported per-node
+ *               granularities: 4 KiB (12), 16 KiB (14), 64 KiB (16), or
+ *               2 MiB (21).
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline bool kira_vkmem_node_page_shift_allowed(uint8_t shift) {
+    return (shift == KIRA_VKMEM_VPN_SHIFT_4K) ||
+           (shift == KIRA_VKMEM_VPN_SHIFT_16K) ||
+           (shift == KIRA_VKMEM_VPN_SHIFT_64K) ||
+           (shift == KIRA_VKMEM_VPN_SHIFT_2M);
+}
+
+/*
  * Contract: kira_vkmem_vpn_tree_validate
  *   requires:   none (empty tree returns true).
  *   ensures:    iteratively (Morris-free parent-pointer in-order walk, O(1) stack)
@@ -2714,7 +2736,10 @@ static bool kira_vkmem_vpn_tree_validate(
             cur->start_vpn > cur->end_vpn ||
             cur->size == 0u ||
             cur->size > UINT64_MAX - cur->start_vaddr ||
-            (cur->prot_mask & (uint8_t)(~KIRA_VKMEM_PROT_VALID)) != 0u) {
+            (cur->prot_mask & (uint8_t)(~KIRA_VKMEM_PROT_VALID)) != 0u ||
+            (cur->fault_flags & (uint32_t)(~KIRA_VKMEM_FAULT_FLAGS_VALID)) != 0u ||
+            (cur->node_page_shift != 0u &&
+             !kira_vkmem_node_page_shift_allowed(cur->node_page_shift))) {
             return false;
         }
         if (have_prev && cur->start_vpn <= prev_end_vpn) {
@@ -3121,6 +3146,24 @@ static inline uint8_t kira_vkmem_ext_page_shift(const kira_vkmem_extpool_t *ep) 
 }
 
 /*
+ * Contract: kira_vkmem_ext_node_page_shift
+ *   requires:   none (defaults safely to kira_vkmem_ext_page_shift(ep) when
+ *               node == NULL or node->node_page_shift is 0/unsupported).
+ *   ensures:    returns per-node granularity in {12, 14, 16, 21} when set and
+ *               valid, otherwise ep->page_shift clamped to [12, 21].
+ *   terminates: O(1).
+ *   effects:    none (pure).
+ */
+static inline uint8_t kira_vkmem_ext_node_page_shift(
+    const kira_vkmem_extpool_t *ep,
+    const kira_vkmem_ext_node_t *node) {
+    if (node != NULL && kira_vkmem_node_page_shift_allowed(node->node_page_shift)) {
+        return node->node_page_shift;
+    }
+    return kira_vkmem_ext_page_shift(ep);
+}
+
+/*
  * Contract: kira_vkmem_ext_vaddr_aligned
  *   requires:   none (NULL ep defaults to KIRA_VKMEM_VPN_SHIFT).
  *   ensures:    returns true iff vaddr is aligned to (1ULL << page_shift).
@@ -3212,6 +3255,7 @@ static kira_vkmem_status_t kira_vkmem_extpool_init_with_shift(
     root->start_vpn = base_vaddr >> page_shift;
     root->end_vpn = (base_vaddr + (total_size - 1u)) >> page_shift;
     root->prot_mask = KIRA_VKMEM_PROT_RW;
+    root->node_page_shift = kira_vkmem_node_page_shift_allowed(page_shift) ? page_shift : 0u;
     root->in_use = false;
     if (!kira_vkmem_vpn_tree_insert(&ep->vpn_root, root)) {
         kira_vkmem_ext_node_free(ep, root);
@@ -3442,6 +3486,8 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
     best->end_vpn = (best_alloc_start + (aligned_sz - 1u)) >> pshift;
     best->site_tag = site_tag;
     best->prot_mask = KIRA_VKMEM_PROT_RW;
+    best->node_page_shift = kira_vkmem_node_page_shift_allowed(pshift) ? pshift : 0u;
+    best->fault_flags = 0u;
     best->in_use = true;
 
     if (lead != NULL) {
@@ -3450,6 +3496,8 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
         lead->start_vpn = orig_start >> pshift;
         lead->end_vpn = (orig_start + (lead_size - 1u)) >> pshift;
         lead->prot_mask = KIRA_VKMEM_PROT_RW;
+        lead->node_page_shift = kira_vkmem_node_page_shift_allowed(pshift) ? pshift : 0u;
+        lead->fault_flags = 0u;
         lead->in_use = false;
         if (!kira_vkmem_vpn_tree_insert(&ep->vpn_root, lead)) {
             kira_vkmem_ext_node_free(ep, lead);
@@ -3476,6 +3524,8 @@ static kira_vkmem_status_t kira_vkmem_extpool_alloc(
         rem->start_vpn = rem_start >> pshift;
         rem->end_vpn = (rem_start + (rem_size - 1u)) >> pshift;
         rem->prot_mask = KIRA_VKMEM_PROT_RW;
+        rem->node_page_shift = kira_vkmem_node_page_shift_allowed(pshift) ? pshift : 0u;
+        rem->fault_flags = 0u;
         rem->in_use = false;
         if (!kira_vkmem_vpn_tree_insert(&ep->vpn_root, rem)) {
             if (lead != NULL) {
@@ -3889,6 +3939,199 @@ static kira_vkmem_status_t kira_vkmem_ext_break_cow(
     sec->cow_broken = true;
     kira_vkmem_ext_proof_append(ep, 5u, priv_node->start_vpn, priv_node->end_vpn, sec->site_tag);
     *out_private_vaddr = priv_vaddr;
+    return KIRA_VKMEM_OK;
+}
+
+typedef enum {
+    KIRA_VKMEM_FAULT_ACTION_NONE = 0,
+    KIRA_VKMEM_FAULT_ACTION_ALLOW = 1,
+    KIRA_VKMEM_FAULT_ACTION_DEMAND_ZERO = 2,
+    KIRA_VKMEM_FAULT_ACTION_COW_BREAK = 3
+} kira_vkmem_fault_action_t;
+
+typedef struct {
+    uint64_t fault_page_vaddr;
+    uint64_t private_vaddr;
+    uint64_t extent_start_vaddr;
+    uint64_t extent_size;
+    uint32_t fault_flags;
+    uint8_t  effective_page_shift;
+    uint8_t  effective_prot;
+    kira_vkmem_fault_action_t action;
+} kira_vkmem_fault_result_t;
+
+_Static_assert(sizeof(kira_vkmem_fault_result_t) < 65536u,
+               "kira_vkmem_fault_result_t exceeds 64 KiB stack guard");
+
+/*
+ * Contract: kira_vkmem_ext_handle_fault
+ *   requires:   ep != NULL, ep->initialized, out_result != NULL, access_prot
+ *               is a non-empty subset of (R | W | X) obeying strict W^X.
+ *   ensures:    resolves interior faulting address via AVL range tree and
+ *               vad_hint MRU fast path; enforces per-node node_page_shift
+ *               (4K/16K/64K/2M, falling back to ep->page_shift); fails closed
+ *               on missing/free extents, invalid flags, GUARD, NOACCESS,
+ *               SEALED writes, W^X violations, and pressure_q7 >= 112 during
+ *               WRITECOPY CoW breaks without mutating pool/section state. On
+ *               allowed demand-zero faults clears DEMAND_ZERO; on allowed
+ *               writable faults latches WRITE_WATCH_DIRTY; on allowed
+ *               WRITECOPY write faults allocates a private RW extent (clearing
+ *               WRITECOPY and X, preserving SECRET), sets sec->cow_broken,
+ *               appends proof record op 6, and writes *out_result.
+ *   terminates: O(1) on vad_hint hit, O(log N) iterative AVL walk + alloc.
+ *   effects:    updates ep->vad_hint, ep->proof_hash, node->fault_flags,
+ *               optional CoW extent/section state, and *out_result.
+ */
+static kira_vkmem_status_t kira_vkmem_ext_handle_fault(
+    kira_vkmem_extpool_t *ep,
+    kira_vkmem_section_t *sec,
+    uint64_t fault_vaddr,
+    uint8_t access_prot,
+    int8_t pressure_q7,
+    kira_vkmem_fault_result_t *out_result) {
+    if (out_result != NULL) {
+        memset(out_result, 0, sizeof(*out_result));
+    }
+    if (ep == NULL || !ep->initialized || out_result == NULL) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+
+    const uint8_t rwx_mask =
+        (uint8_t)(KIRA_VKMEM_PROT_R | KIRA_VKMEM_PROT_W | KIRA_VKMEM_PROT_X);
+    const uint8_t wx_mask =
+        (uint8_t)(KIRA_VKMEM_PROT_W | KIRA_VKMEM_PROT_X);
+    if (access_prot == 0u || (access_prot & (uint8_t)(~rwx_mask)) != 0u ||
+        (access_prot & wx_mask) == wx_mask) {
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+
+    const uint8_t pool_shift = kira_vkmem_ext_page_shift(ep);
+    const uint64_t vpn = fault_vaddr >> pool_shift;
+    kira_vkmem_ext_node_t *node =
+        kira_vkmem_vpn_tree_find_overlap(ep->vpn_root, vpn, vpn, &ep->vad_hint);
+    if (node == NULL || node->magic != KIRA_VKMEM_EXT_MAGIC_LIVE ||
+        !node->in_use || node->size == 0u ||
+        node->size > UINT64_MAX - node->start_vaddr ||
+        fault_vaddr < node->start_vaddr ||
+        fault_vaddr >= node->start_vaddr + node->size) {
+        kira_vkmem_ext_proof_fold(ep, 7u, vpn, vpn, access_prot);
+        return KIRA_VKMEM_ERR_NOT_FOUND;
+    }
+
+    if (node->node_page_shift != 0u &&
+        !kira_vkmem_node_page_shift_allowed(node->node_page_shift)) {
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    if ((node->prot_mask & (uint8_t)(~KIRA_VKMEM_PROT_VALID)) != 0u ||
+        (node->fault_flags & (uint32_t)(~KIRA_VKMEM_FAULT_FLAGS_VALID)) != 0u) {
+        kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+
+    const uint8_t eff_shift = kira_vkmem_ext_node_page_shift(ep, node);
+    const uint64_t eff_page_mask = (UINT64_C(1) << eff_shift) - 1u;
+    const uint64_t fault_page_vaddr = fault_vaddr & ~eff_page_mask;
+
+    /* Fail closed on GUARD, NOACCESS, or node W^X violation */
+    if ((node->prot_mask & (KIRA_VKMEM_PROT_GUARD | KIRA_VKMEM_PROT_NOACCESS)) != 0u ||
+        (node->prot_mask & wx_mask) == wx_mask) {
+        kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    if ((access_prot & KIRA_VKMEM_PROT_X) != 0u &&
+        (node->prot_mask & KIRA_VKMEM_PROT_X) == 0u) {
+        kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+    if ((access_prot & KIRA_VKMEM_PROT_R) != 0u &&
+        (node->prot_mask & KIRA_VKMEM_PROT_R) == 0u) {
+        kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+        return KIRA_VKMEM_ERR_INVALID_ARG;
+    }
+
+    if ((access_prot & KIRA_VKMEM_PROT_W) != 0u) {
+        if ((node->prot_mask & KIRA_VKMEM_PROT_SEALED) != 0u) {
+            kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+            return KIRA_VKMEM_ERR_INVALID_ARG;
+        }
+        if ((node->prot_mask & KIRA_VKMEM_PROT_WRITECOPY) != 0u) {
+            if (pressure_q7 >= KIRA_VKMEM_COW_PRESSURE_LIMIT) {
+                kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+                return KIRA_VKMEM_ERR_OUT_OF_MEMORY;
+            }
+            if (sec == NULL || sec->magic != KIRA_VKMEM_SECTION_MAGIC_LIVE ||
+                sec->refcount == 0u || sec->size == 0u ||
+                sec->size > (uint64_t)SIZE_MAX || node->size < sec->size) {
+                kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+                return KIRA_VKMEM_ERR_INVALID_ARG;
+            }
+            uint64_t priv_vaddr = 0u;
+            kira_vkmem_status_t st =
+                kira_vkmem_extpool_alloc(ep, sec->size, sec->site_tag, &priv_vaddr);
+            if (st != KIRA_VKMEM_OK) {
+                return st;
+            }
+            uint64_t priv_vpn = priv_vaddr >> pool_shift;
+            kira_vkmem_ext_node_t *priv_node =
+                kira_vkmem_vpn_tree_find_overlap(ep->vpn_root, priv_vpn, priv_vpn, &ep->vad_hint);
+            if (priv_node == NULL || priv_node->magic != KIRA_VKMEM_EXT_MAGIC_LIVE ||
+                !priv_node->in_use || priv_node->start_vaddr != priv_vaddr) {
+                (void)kira_vkmem_extpool_free(ep, priv_vaddr);
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+            /* Re-resolve node in case tree rotated during allocation */
+            node = kira_vkmem_vpn_tree_find_overlap(ep->vpn_root, vpn, vpn, &ep->vad_hint);
+            if (node == NULL || node->magic != KIRA_VKMEM_EXT_MAGIC_LIVE || !node->in_use) {
+                (void)kira_vkmem_extpool_free(ep, priv_vaddr);
+                return KIRA_VKMEM_ERR_CORRUPTED;
+            }
+            uint8_t priv_prot =
+                (uint8_t)((node->prot_mask &
+                           (uint8_t)(~(KIRA_VKMEM_PROT_WRITECOPY | KIRA_VKMEM_PROT_X))) |
+                          KIRA_VKMEM_PROT_RW);
+            priv_node->prot_mask = priv_prot;
+            priv_node->node_page_shift = eff_shift;
+            priv_node->fault_flags =
+                (uint32_t)((node->fault_flags & (uint32_t)(~KIRA_VKMEM_FAULT_DEMAND_ZERO)) |
+                           KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY);
+            node->fault_flags |= KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY;
+            sec->cow_broken = true;
+            kira_vkmem_ext_proof_append(
+                ep, 6u, priv_node->start_vpn, priv_node->end_vpn, sec->site_tag);
+            kira_vkmem_ext_proof_fold(ep, 8u, vpn, vpn, priv_prot);
+
+            out_result->fault_page_vaddr = fault_page_vaddr;
+            out_result->private_vaddr = priv_vaddr;
+            out_result->extent_start_vaddr = node->start_vaddr;
+            out_result->extent_size = node->size;
+            out_result->fault_flags = priv_node->fault_flags;
+            out_result->effective_page_shift = eff_shift;
+            out_result->effective_prot = priv_prot;
+            out_result->action = KIRA_VKMEM_FAULT_ACTION_COW_BREAK;
+            return KIRA_VKMEM_OK;
+        }
+        if ((node->prot_mask & KIRA_VKMEM_PROT_W) == 0u) {
+            kira_vkmem_ext_proof_fold(ep, 6u, vpn, vpn, node->prot_mask);
+            return KIRA_VKMEM_ERR_INVALID_ARG;
+        }
+        node->fault_flags |= KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY;
+    }
+
+    kira_vkmem_fault_action_t action = KIRA_VKMEM_FAULT_ACTION_ALLOW;
+    if ((node->fault_flags & KIRA_VKMEM_FAULT_DEMAND_ZERO) != 0u) {
+        node->fault_flags &= (uint32_t)(~KIRA_VKMEM_FAULT_DEMAND_ZERO);
+        action = KIRA_VKMEM_FAULT_ACTION_DEMAND_ZERO;
+    }
+    kira_vkmem_ext_proof_fold(ep, 8u, vpn, vpn, node->prot_mask);
+
+    out_result->fault_page_vaddr = fault_page_vaddr;
+    out_result->private_vaddr = 0u;
+    out_result->extent_start_vaddr = node->start_vaddr;
+    out_result->extent_size = node->size;
+    out_result->fault_flags = node->fault_flags;
+    out_result->effective_page_shift = eff_shift;
+    out_result->effective_prot = node->prot_mask;
+    out_result->action = action;
     return KIRA_VKMEM_OK;
 }
 
@@ -4812,6 +5055,139 @@ kira_vkmem_status_t kira_vkmem_selftest(void) {
             (kira_vkmem_section_release_view(NULL, gsec, 0u, NULL) == KIRA_VKMEM_OK);
         kira_vkmem_extpool_destroy(&ep_p);
         if (!cow_guard_blocked || !cow_seal_blocked || !cow_cleanup_ok) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+    }
+
+    /* 13. Interior-address fault dispatch, mixed node_page_shift (4K/16K/64K/2M),
+     *     W^X / GUARD / NOACCESS / SEALED fail-closed checks, and pressure_q7 CoW break */
+    {
+        if (!kira_vkmem_node_page_shift_allowed(KIRA_VKMEM_VPN_SHIFT_4K) ||
+            !kira_vkmem_node_page_shift_allowed(KIRA_VKMEM_VPN_SHIFT_16K) ||
+            !kira_vkmem_node_page_shift_allowed(KIRA_VKMEM_VPN_SHIFT_64K) ||
+            !kira_vkmem_node_page_shift_allowed(KIRA_VKMEM_VPN_SHIFT_2M) ||
+            kira_vkmem_node_page_shift_allowed(11u) ||
+            kira_vkmem_node_page_shift_allowed(13u) ||
+            kira_vkmem_node_page_shift_allowed(22u)) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        kira_vkmem_extpool_t ep_f;
+        uint64_t f_total = UINT64_C(16) * 1024u * 1024u;
+        if (kira_vkmem_extpool_init_with_shift(
+                &ep_f, base_va, f_total, KIRA_VKMEM_VPN_SHIFT_4K) != KIRA_VKMEM_OK) {
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        kira_vkmem_section_t *fsec = NULL;
+        uint64_t fview = 0u, fpriv = 0u;
+        uint8_t fprot = (uint8_t)(KIRA_VKMEM_PROT_R | KIRA_VKMEM_PROT_WRITECOPY |
+                                  KIRA_VKMEM_PROT_SECRET);
+        if (kira_vkmem_section_create(UINT64_C(2) * 1024u * 1024u, fprot, tag_tex, &fsec) !=
+                KIRA_VKMEM_OK ||
+            kira_vkmem_section_map_view(&ep_f, fsec, fprot, &fview) != KIRA_VKMEM_OK) {
+            if (fsec != NULL) {
+                (void)kira_vkmem_section_release_view(&ep_f, fsec, fview, NULL);
+                if (fsec->magic == KIRA_VKMEM_SECTION_MAGIC_LIVE) {
+                    (void)kira_vkmem_section_release_view(NULL, fsec, 0u, NULL);
+                }
+            }
+            kira_vkmem_extpool_destroy(&ep_f);
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        uint64_t fvpn = fview >> KIRA_VKMEM_VPN_SHIFT_4K;
+        kira_vkmem_ext_node_t *fnode =
+            kira_vkmem_vpn_tree_find_overlap(ep_f.vpn_root, fvpn, fvpn, NULL);
+        if (fnode == NULL) {
+            (void)kira_vkmem_section_release_view(&ep_f, fsec, fview, NULL);
+            (void)kira_vkmem_section_release_view(NULL, fsec, 0u, NULL);
+            kira_vkmem_extpool_destroy(&ep_f);
+            kira_vkmem_pool_destroy(&pool);
+            return KIRA_VKMEM_ERR_CORRUPTED;
+        }
+        fnode->node_page_shift = KIRA_VKMEM_VPN_SHIFT_64K;
+        fnode->fault_flags = KIRA_VKMEM_FAULT_DEMAND_ZERO;
+        uint64_t interior_va = fview + KIRA_MTHP_64K_SIZE + UINT64_C(0x123);
+        kira_vkmem_fault_result_t fr;
+
+        bool read_dz_ok =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_R, 0, &fr) == KIRA_VKMEM_OK) &&
+            (fr.action == KIRA_VKMEM_FAULT_ACTION_DEMAND_ZERO) &&
+            (fr.effective_page_shift == KIRA_VKMEM_VPN_SHIFT_64K) &&
+            (fr.fault_page_vaddr == (fview + KIRA_MTHP_64K_SIZE)) &&
+            ((fnode->fault_flags & KIRA_VKMEM_FAULT_DEMAND_ZERO) == 0u);
+
+        bool wx_access_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va,
+                 (uint8_t)(KIRA_VKMEM_PROT_W | KIRA_VKMEM_PROT_X), 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        fnode->prot_mask = (uint8_t)(fprot | KIRA_VKMEM_PROT_GUARD);
+        bool guard_fault_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_R, 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        fnode->prot_mask = KIRA_VKMEM_PROT_NOACCESS;
+        bool noaccess_fault_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_R, 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        fnode->prot_mask = (uint8_t)(fprot | KIRA_VKMEM_PROT_SEALED);
+        bool sealed_write_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_W, 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        fnode->prot_mask = (uint8_t)(KIRA_VKMEM_PROT_R | KIRA_VKMEM_PROT_W | KIRA_VKMEM_PROT_X);
+        bool wx_node_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_R, 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        fnode->prot_mask = fprot;
+        bool x_denied =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_X, 0, &fr) ==
+             KIRA_VKMEM_ERR_INVALID_ARG);
+
+        uint64_t active_pre = ep_f.active_extents;
+        bool cow_pressure_blocked =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_W, (int8_t)112, &fr) ==
+             KIRA_VKMEM_ERR_OUT_OF_MEMORY) &&
+            !fsec->cow_broken && (ep_f.active_extents == active_pre);
+
+        bool cow_interior_ok =
+            (kira_vkmem_ext_handle_fault(
+                 &ep_f, fsec, interior_va, KIRA_VKMEM_PROT_W, (int8_t)111, &fr) ==
+             KIRA_VKMEM_OK) &&
+            (fr.action == KIRA_VKMEM_FAULT_ACTION_COW_BREAK) &&
+            (fr.private_vaddr != 0u) && (fr.private_vaddr != fview) &&
+            ((fr.effective_prot & KIRA_VKMEM_PROT_WRITECOPY) == 0u) &&
+            ((fr.effective_prot & KIRA_VKMEM_PROT_X) == 0u) &&
+            ((fr.effective_prot & KIRA_VKMEM_PROT_SECRET) != 0u) &&
+            ((fr.effective_prot & KIRA_VKMEM_PROT_RW) == KIRA_VKMEM_PROT_RW) &&
+            ((fr.fault_flags & KIRA_VKMEM_FAULT_WRITE_WATCH_DIRTY) != 0u) &&
+            fsec->cow_broken;
+        fpriv = fr.private_vaddr;
+
+        if (fpriv != 0u) {
+            (void)kira_vkmem_extpool_free(&ep_f, fpriv);
+        }
+        bool f_cleanup =
+            (kira_vkmem_section_release_view(&ep_f, fsec, fview, NULL) == KIRA_VKMEM_OK) &&
+            (kira_vkmem_section_release_view(NULL, fsec, 0u, NULL) == KIRA_VKMEM_OK) &&
+            (kira_vkmem_extpool_anomaly_i8(&ep_f) == 0);
+        kira_vkmem_extpool_destroy(&ep_f);
+        if (!read_dz_ok || !wx_access_denied || !guard_fault_denied ||
+            !noaccess_fault_denied || !sealed_write_denied || !wx_node_denied ||
+            !x_denied || !cow_pressure_blocked || !cow_interior_ok || !f_cleanup) {
             kira_vkmem_pool_destroy(&pool);
             return KIRA_VKMEM_ERR_CORRUPTED;
         }

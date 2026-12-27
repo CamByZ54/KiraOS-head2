@@ -1721,10 +1721,11 @@ static int8_t sdb_native_anomaly_score_i8(const void *blob, size_t blob_len) {
 /*
  * Deterministic LSM policy proof mask bits (0-float INT8 gate, no 4 MiB cap).
  */
-#define SDB_PROOF_RANGE_OK    (1u << 0)
-#define SDB_PROOF_KEY64_OK    (1u << 1)
-#define SDB_PROOF_ALIGNED_OK  (1u << 2)
-#define SDB_PROOF_SCORE_OK    (1u << 3)
+#define SDB_PROOF_RANGE_OK      (1u << 0)
+#define SDB_PROOF_KEY64_OK      (1u << 1)
+#define SDB_PROOF_ALIGNED_OK    (1u << 2)
+#define SDB_PROOF_SCORE_OK      (1u << 3)
+#define SDB_PROOF_INDEX_MONO_OK (1u << 4)
 #define SDB_PROOF_ALLOW_MASK  \
     (SDB_PROOF_RANGE_OK | SDB_PROOF_KEY64_OK | SDB_PROOF_ALIGNED_OK | \
      SDB_PROOF_SCORE_OK)
@@ -2131,20 +2132,6 @@ static int sdb_find_exe_index_info(const uint8_t *raw, size_t indexes_off,
         pos = next_off;
     }
     return 0;
-}
-
-/*
- * Contract: sdb_find_exe_index_bits
- *   requires:   raw != NULL when indexes_end > indexes_off; out_bits_off/out_bits_len may be NULL.
- *   ensures:    delegates to sdb_find_exe_index_info with NULL flags out-pointer.
- *   terminates: bounded by indexes_end - indexes_off.
- *   effects:    writes *out_bits_off and *out_bits_len on match when non-NULL.
- */
-static int sdb_find_exe_index_bits(const uint8_t *raw, size_t indexes_off,
-                                   size_t indexes_end, size_t *out_bits_off,
-                                   size_t *out_bits_len) {
-    return sdb_find_exe_index_info(raw, indexes_off, indexes_end,
-                                   out_bits_off, out_bits_len, NULL);
 }
 
 typedef struct {
@@ -2652,54 +2639,123 @@ static int sdb_eval_rules_with_proof(const uint8_t *raw, size_t blob_len,
 }
 
 /*
- * Contract: sdb_lookup_via_index_bits_key
+ * Contract: sdb_verify_index_probe_monotonic
+ *   requires:   raw != NULL, entry_count > 0, mid < entry_count,
+ *               bits_off + entry_count * KIRA_SDB_INDEX_REC_BYTES does not
+ *               overflow size_t.
+ *   ensures:    verifies local pivot monotonicity around mid
+ *               (rec[mid-1] <= rec[mid] <= rec[mid+1]) and, when unique_key
+ *               is true, enforces strict inequality
+ *               (rec[mid-1] < rec[mid] < rec[mid+1]) rejecting duplicate keys.
+ *               Returns 0 on valid ordering, or -1 (fail-closed) on violation.
+ *   terminates: O(1) unconditional.
+ *   effects:    none (pure, zero float, zero heap, zero BSS).
+ */
+static int sdb_verify_index_probe_monotonic(const uint8_t *raw,
+                                            size_t bits_off,
+                                            size_t entry_count,
+                                            size_t mid,
+                                            bool unique_key) {
+    if (!raw || entry_count == 0u || mid >= entry_count) {
+        return -1;
+    }
+    if (entry_count > SIZE_MAX / KIRA_SDB_INDEX_REC_BYTES) {
+        return -1;
+    }
+    size_t table_bytes = entry_count * KIRA_SDB_INDEX_REC_BYTES;
+    if (bits_off > SIZE_MAX - table_bytes) {
+        return -1;
+    }
+    uint64_t mk = sdb_read_u64_le(raw + bits_off + mid * KIRA_SDB_INDEX_REC_BYTES);
+    if (mid > 0u) {
+        uint64_t prev_k = sdb_read_u64_le(
+            raw + bits_off + (mid - 1u) * KIRA_SDB_INDEX_REC_BYTES);
+        if (unique_key ? (prev_k >= mk) : (prev_k > mk)) {
+            return -1;
+        }
+    }
+    if (mid + 1u < entry_count) {
+        uint64_t next_k = sdb_read_u64_le(
+            raw + bits_off + (mid + 1u) * KIRA_SDB_INDEX_REC_BYTES);
+        if (unique_key ? (mk >= next_k) : (mk > next_k)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Contract: sdb_lookup_via_index_bits_key_ex
  *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
  *               bits_off + bits_len does not overflow size_t,
  *               db_off <= db_end, strtab_off <= strtab_end,
- *               key64 != 0, base != NULL, out != NULL.
- *   ensures:    gates TAG_INDEX_BITS span via sdb_lsm_policy_gate_i8(), runs
- *               O(log N) lower-bound binary search over sorted 12-byte records
- *               (key64 + u32 offset) and bounded collision scan
+ *               key64 != 0, base != NULL, out != NULL; out_proof_mask may be NULL.
+ *   ensures:    gates TAG_INDEX_BITS span via sdb_lsm_policy_gate_i8() using
+ *               live blob_anom, runs O(log N) lower-bound binary search over
+ *               sorted 12-byte records verifying pivot monotonicity and
+ *               KIRA_SDB_INDEX_FLAG_UNIQUE_KEY via
+ *               sdb_verify_index_probe_monotonic() on every probe, records
+ *               SDB_PROOF_INDEX_MONO_OK into *out_proof_mask when non-NULL,
+ *               enforces UNIQUE_KEY during bounded collision scan
  *               (<= KIRA_SHIMDB_MAX_COLLISION_SCAN), gates each candidate
- *               TAG_EXE offset via sdb_lsm_policy_gate_i8(), and verifies full
- *               basename inside sdb_eval_exe_record(); returns 1 on match,
- *               0 on miss, or -1 (fail-closed) on policy/bounds/record error.
+ *               TAG_EXE offset via sdb_lsm_policy_gate_i8() with live
+ *               blob_anom, and verifies full basename inside
+ *               sdb_eval_exe_record(); returns 1 on match, 0 on miss, or -1
+ *               (fail-closed) on policy/ordering/bounds/record error.
  *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
- *   effects:    mutates *out on match only.
+ *   effects:    mutates *out on match and optional *out_proof_mask.
  */
-static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
-                                         size_t bits_len, size_t db_off,
-                                         size_t db_end, size_t strtab_off,
-                                         size_t strtab_end, uint64_t key64,
-                                         const char *base,
-                                         const kira_shim_pe_attr_t *pe_attr,
-                                         kira_shim_plan_t *out) {
+static int sdb_lookup_via_index_bits_key_ex(const uint8_t *raw, size_t bits_off,
+                                            size_t bits_len, size_t db_off,
+                                            size_t db_end, size_t strtab_off,
+                                            size_t strtab_end, uint64_t key64,
+                                            uint32_t index_flags,
+                                            int8_t blob_anom,
+                                            const char *base,
+                                            const kira_shim_pe_attr_t *pe_attr,
+                                            uint32_t *out_proof_mask,
+                                            kira_shim_plan_t *out) {
+    if (out_proof_mask) {
+        *out_proof_mask = 0u;
+    }
     if (!raw || !base || !out || bits_len == 0u ||
         (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
         bits_off > SIZE_MAX - bits_len ||
         db_off > db_end || strtab_off > strtab_end || key64 == 0ULL) {
         return -1;
     }
+    if (blob_anom < 0 || blob_anom >= 64) {
+        return -1;
+    }
     uint32_t table_proof = 0u;
     size_t table_span = bits_off + bits_len;
     if (!kira_huge_truss_range_valid(raw, table_span) ||
         !sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,
-                                key64, false, 0, 0, &table_proof) ||
+                                key64, false, blob_anom, 0, &table_proof) ||
         table_proof != SDB_PROOF_ALLOW_MASK) {
         return -1;
     }
 
+    bool unique_key = (index_flags & KIRA_SDB_INDEX_FLAG_UNIQUE_KEY) != 0u;
     size_t entry_count = bits_len / KIRA_SDB_INDEX_REC_BYTES;
     size_t lo = 0u;
     size_t hi = entry_count;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) >> 1);
+        if (sdb_verify_index_probe_monotonic(raw, bits_off, entry_count,
+                                             mid, unique_key) != 0) {
+            return -1;
+        }
         uint64_t mk = sdb_read_u64_le(raw + bits_off + mid * KIRA_SDB_INDEX_REC_BYTES);
         if (mk < key64) {
             lo = mid + 1u;
         } else {
             hi = mid;
         }
+    }
+    table_proof |= SDB_PROOF_INDEX_MONO_OK;
+    if (out_proof_mask) {
+        *out_proof_mask = table_proof;
     }
 
     size_t idx = lo;
@@ -2711,13 +2767,16 @@ static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
         if (rk != key64) {
             break;
         }
+        if (unique_key && scanned > 0u) {
+            return -1;
+        }
         uint32_t exe_off32 = sdb_read_u32_le(rec + 8u);
         size_t exe_off = (size_t)exe_off32;
         uint32_t exe_proof = 0u;
         if ((uint64_t)exe_off32 != (uint64_t)exe_off ||
             exe_off < db_off ||
             !sdb_lsm_policy_gate_i8(db_end, exe_off, 1u,
-                                    key64, false, 0, 0, &exe_proof) ||
+                                    key64, false, blob_anom, 0, &exe_proof) ||
             exe_proof != SDB_PROOF_ALLOW_MASK) {
             return -1;
         }
@@ -2738,27 +2797,57 @@ static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
 }
 
 /*
- * Contract: sdb_lookup_via_index_bits
+ * Contract: sdb_lookup_via_index_bits_key
  *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
  *               bits_off + bits_len does not overflow size_t,
  *               db_off <= db_end, strtab_off <= strtab_end,
- *               base != NULL, out != NULL.
- *   ensures:    performs dual-mode O(log N) lookup (HASH64 and canonical NT5/Win11
- *               PREFIX64 via sdb_make_prefix_key64) over sorted 12-byte
- *               TAG_INDEX_BITS records (key64 + u32 offset) gated live by
- *               sdb_lsm_policy_gate_i8(); keeps full basename verification in
- *               sdb_eval_exe_record() and returns 0 on success (match or miss)
- *               or -1 (fail-closed) on overflow, policy rejection, invalid
- *               range, out-of-bounds offset, or malformed TAG_EXE.
+ *               key64 != 0, base != NULL, out != NULL.
+ *   ensures:    delegates to sdb_lookup_via_index_bits_key_ex() with
+ *               index_flags = 0 and blob_anom = 0.
  *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
  *   effects:    mutates *out on match only.
  */
-static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
-                                     size_t bits_len, size_t db_off,
-                                     size_t db_end, size_t strtab_off,
-                                     size_t strtab_end, const char *base,
-                                     const kira_shim_pe_attr_t *pe_attr,
-                                     kira_shim_plan_t *out) {
+static int sdb_lookup_via_index_bits_key(const uint8_t *raw, size_t bits_off,
+                                         size_t bits_len, size_t db_off,
+                                         size_t db_end, size_t strtab_off,
+                                         size_t strtab_end, uint64_t key64,
+                                         const char *base,
+                                         const kira_shim_pe_attr_t *pe_attr,
+                                         kira_shim_plan_t *out) {
+    return sdb_lookup_via_index_bits_key_ex(raw, bits_off, bits_len, db_off,
+                                            db_end, strtab_off, strtab_end,
+                                            key64, 0u, 0, base, pe_attr,
+                                            NULL, out);
+}
+
+/*
+ * Contract: sdb_lookup_via_index_bits_ex
+ *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
+ *               bits_off + bits_len does not overflow size_t,
+ *               db_off <= db_end, strtab_off <= strtab_end,
+ *               base != NULL, out != NULL; out_proof_mask may be NULL.
+ *   ensures:    performs dual-mode O(log N) lookup (HASH64 and canonical NT5/Win11
+ *               PREFIX64 via sdb_make_prefix_key64) over sorted 12-byte
+ *               TAG_INDEX_BITS records gated live by sdb_lsm_policy_gate_i8()
+ *               with live blob_anom, enforcing pivot monotonicity and
+ *               KIRA_SDB_INDEX_FLAG_UNIQUE_KEY; records SDB_PROOF_INDEX_MONO_OK
+ *               into *out_proof_mask when non-NULL.
+ *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
+ *   effects:    mutates *out on match and optional *out_proof_mask.
+ */
+static int sdb_lookup_via_index_bits_ex(const uint8_t *raw, size_t bits_off,
+                                        size_t bits_len, size_t db_off,
+                                        size_t db_end, size_t strtab_off,
+                                        size_t strtab_end,
+                                        uint32_t index_flags,
+                                        int8_t blob_anom,
+                                        const char *base,
+                                        const kira_shim_pe_attr_t *pe_attr,
+                                        uint32_t *out_proof_mask,
+                                        kira_shim_plan_t *out) {
+    if (out_proof_mask) {
+        *out_proof_mask = 0u;
+    }
     if (!raw || !base || !out || bits_len == 0u ||
         (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
         bits_off > SIZE_MAX - bits_len ||
@@ -2774,26 +2863,61 @@ static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
         return -1;
     }
 
-    int rc = sdb_lookup_via_index_bits_key(raw, bits_off, bits_len, db_off,
-                                           db_end, strtab_off, strtab_end,
-                                           hash_key64, base, pe_attr, out);
+    uint32_t proof_mask = 0u;
+    int rc = sdb_lookup_via_index_bits_key_ex(raw, bits_off, bits_len, db_off,
+                                              db_end, strtab_off, strtab_end,
+                                              hash_key64, index_flags,
+                                              blob_anom, base, pe_attr,
+                                              &proof_mask, out);
     if (rc < 0) {
         return -1;
     }
     if (rc > 0) {
+        if (out_proof_mask) {
+            *out_proof_mask = proof_mask;
+        }
         return 0;
     }
 
     uint64_t prefix_key64 = sdb_make_prefix_key64(base, base_len);
     if (prefix_key64 != 0ULL && prefix_key64 != hash_key64) {
-        rc = sdb_lookup_via_index_bits_key(raw, bits_off, bits_len, db_off,
-                                           db_end, strtab_off, strtab_end,
-                                           prefix_key64, base, pe_attr, out);
+        uint32_t pfx_proof = 0u;
+        rc = sdb_lookup_via_index_bits_key_ex(raw, bits_off, bits_len, db_off,
+                                              db_end, strtab_off, strtab_end,
+                                              prefix_key64, index_flags,
+                                              blob_anom, base, pe_attr,
+                                              &pfx_proof, out);
         if (rc < 0) {
             return -1;
         }
+        proof_mask &= pfx_proof;
+    }
+    if (out_proof_mask) {
+        *out_proof_mask = proof_mask;
     }
     return 0;
+}
+
+/*
+ * Contract: sdb_lookup_via_index_bits
+ *   requires:   raw != NULL, bits_len > 0, (bits_len % 12) == 0,
+ *               bits_off + bits_len does not overflow size_t,
+ *               db_off <= db_end, strtab_off <= strtab_end,
+ *               base != NULL, out != NULL.
+ *   ensures:    delegates to sdb_lookup_via_index_bits_ex() with
+ *               index_flags = 0 and blob_anom = 0.
+ *   terminates: O(log(bits_len / 12) + KIRA_SHIMDB_MAX_COLLISION_SCAN).
+ *   effects:    mutates *out on match only.
+ */
+static int sdb_lookup_via_index_bits(const uint8_t *raw, size_t bits_off,
+                                     size_t bits_len, size_t db_off,
+                                     size_t db_end, size_t strtab_off,
+                                     size_t strtab_end, const char *base,
+                                     const kira_shim_pe_attr_t *pe_attr,
+                                     kira_shim_plan_t *out) {
+    return sdb_lookup_via_index_bits_ex(raw, bits_off, bits_len, db_off,
+                                        db_end, strtab_off, strtab_end,
+                                        0u, 0, base, pe_attr, NULL, out);
 }
 
 /*
@@ -2872,16 +2996,24 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
         size_t bits_off = 0u;
         size_t bits_len = 0u;
         if (indexes_end > indexes_off) {
-            int idx_rc = sdb_find_exe_index_bits(raw, indexes_off, indexes_end,
-                                                 &bits_off, &bits_len);
+            uint32_t idx_flags = 0u;
+            uint32_t idx_proof = 0u;
+            int idx_rc = sdb_find_exe_index_info(raw, indexes_off, indexes_end,
+                                                 &bits_off, &bits_len,
+                                                 &idx_flags);
             if (idx_rc < 0) {
                 memset(out, 0, sizeof(*out));
                 return -1;
             }
             if (idx_rc > 0) {
-                if (sdb_lookup_via_index_bits(raw, bits_off, bits_len, db_off,
-                                              db_end, strtab_off, strtab_end,
-                                              base, pe_attr, out) != 0) {
+                if (sdb_lookup_via_index_bits_ex(raw, bits_off, bits_len, db_off,
+                                                 db_end, strtab_off, strtab_end,
+                                                 idx_flags, blob_anom, base,
+                                                 pe_attr, &idx_proof,
+                                                 out) != 0 ||
+                    (idx_proof & (SDB_PROOF_ALLOW_MASK |
+                                  SDB_PROOF_INDEX_MONO_OK)) !=
+                        (SDB_PROOF_ALLOW_MASK | SDB_PROOF_INDEX_MONO_OK)) {
                     memset(out, 0, sizeof(*out));
                     return -1;
                 }
@@ -3678,11 +3810,16 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
                                         const kira_shim_pe_attr_t *pe_attr,
                                         int8_t blob_anom,
                                         kira_sdb_match_set_t *ms) {
+    bool unique_key = (index_flags & KIRA_SDB_INDEX_FLAG_UNIQUE_KEY) != 0u;
     size_t entry_count = bits_len / KIRA_SDB_INDEX_REC_BYTES;
     size_t lo = 0u;
     size_t hi = entry_count;
     while (lo < hi) {
         size_t mid = lo + ((hi - lo) >> 1);
+        if (sdb_verify_index_probe_monotonic(raw, bits_off, entry_count,
+                                             mid, unique_key) != 0) {
+            return -1;
+        }
         uint64_t mk = sdb_read_u64_le(raw + bits_off + mid * KIRA_SDB_INDEX_REC_BYTES);
         if (mk < key64) {
             lo = mid + 1u;
@@ -3691,7 +3828,6 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
         }
     }
 
-    bool unique_key = (index_flags & KIRA_SDB_INDEX_FLAG_UNIQUE_KEY) != 0u;
     uint32_t scanned = 0u;
     size_t idx = lo;
     for (; idx < entry_count && scanned < KIRA_SHIMDB_MAX_COLLISION_SCAN;

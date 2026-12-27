@@ -3601,6 +3601,202 @@ int kira_gm_job_ledger_step_l3(kira_gm_job_ledger_t *ledger,
     return KIRA_GM_OK;
 }
 
+/* --- Study 158 Layer-3: Sample-rate-gated PD thermal hysteresis & slew limit --- */
+
+#define KIRA_GM_THYST_SAMPLE_MS       100ULL
+#define KIRA_GM_THYST_SLEW_STEP       64u
+#define KIRA_GM_THYST_UCLAMP_FLOOR    384u
+#define KIRA_GM_THYST_TARGET_MC       78000
+#define KIRA_GM_THYST_DERIV_CAP_MC_PS 20000
+#define KIRA_GM_THYST_DERIV_GAIN_NUM  16
+#define KIRA_GM_THYST_DERIV_GAIN_DEN  1000
+
+typedef struct kira_gm_thermal_hyst_state {
+    uint64_t proof_digest;   /* Chained FNV-1a64 replay proof */
+    uint64_t seq;            /* Monotonic update counter */
+    uint64_t last_sample_ms; /* Timestamp of last accepted sample */
+    int32_t  last_temp_mc;   /* Last validated sensor reading (mC) */
+    int32_t  last_dt_mc_ps;  /* Last computed dT/dt (mC/s) */
+    uint16_t uclamp_max;     /* Slew-limited uclamp_max [384..1024] */
+    uint16_t target_uclamp;  /* Un-slewed target uclamp_max [384..1024] */
+    int8_t   risk_i8;        /* 0-float INT8 thermal risk [0..126], 127 on fault */
+    uint8_t  tripped;        /* 1 iff latched in critical thermal trip (>= 92 C) */
+    uint8_t  sensor_fault;   /* 1 iff last step observed out-of-range sensor */
+    uint8_t  gated_skips;    /* Saturating count of sample-rate-gated skips */
+    uint8_t  initialized;    /* 1 after first sample initializes baseline */
+    uint8_t  reserved[23];
+} kira_gm_thermal_hyst_state_t;
+
+_Static_assert(sizeof(kira_gm_thermal_hyst_state_t) <= 64u,
+               "kira_gm_thermal_hyst_state_t must fit in <= 64 bytes");
+
+/*
+ * Contract: kira_gm_thermal_hyst_step_l3
+ *   requires:   st != NULL, st->seq < UINT64_MAX, and (st->initialized == 0 ||
+ *               now_ms >= st->last_sample_ms).
+ *   ensures:    pure ISO C11 (0 heap, 0 float, sizeof(*st) <= 64, stack < 128 B);
+ *               rejects NULL, seq overflow, or non-monotonic now_ms without
+ *               mutating *st; bypasses the 100 ms sample-rate gate on urgent
+ *               thermal trip (>= 92000 mC) or invalid sensor reading (outside
+ *               [KIRA_GM_TEMP_MIN_MC, KIRA_GM_TEMP_MAX_MC]); applies dT/dt
+ *               derivative dampening and slew-limits uclamp_max by at most 64
+ *               units per sample with floor 384; chains FNV-1a64 proof_digest.
+ *   terminates: constant time (O(1)).
+ *   effects:    mutates *st only.
+ */
+int kira_gm_thermal_hyst_step_l3(kira_gm_thermal_hyst_state_t *st,
+                                 int32_t temp_mc,
+                                 uint64_t now_ms,
+                                 bool on_battery) {
+    if (st == NULL || st->seq == UINT64_MAX) {
+        return KIRA_GM_ERR_INVALID;
+    }
+    if (st->initialized != 0u && now_ms < st->last_sample_ms) {
+        return KIRA_GM_ERR_INVALID;
+    }
+
+    bool sensor_invalid = (temp_mc < KIRA_GM_TEMP_MIN_MC ||
+                           temp_mc > KIRA_GM_TEMP_MAX_MC);
+    bool urgent_trip = (!sensor_invalid && temp_mc >= KIRA_GM_THERMAL_TRIP_MC);
+
+    /* Sample-rate gate (100 ms) bypassed on urgent trip (>= 92 C) or invalid sensor */
+    if (st->initialized != 0u && !sensor_invalid && !urgent_trip &&
+        (now_ms - st->last_sample_ms) < KIRA_GM_THYST_SAMPLE_MS) {
+        if (st->gated_skips < UINT8_MAX) {
+            st->gated_skips++;
+        }
+        return KIRA_GM_OK;
+    }
+
+    uint32_t cur_uclamp = (st->initialized != 0u)
+        ? (uint32_t)st->uclamp_max
+        : KIRA_GM_UCLAMP_MAX;
+    if (cur_uclamp < KIRA_GM_THYST_UCLAMP_FLOOR) {
+        cur_uclamp = KIRA_GM_THYST_UCLAMP_FLOOR;
+    } else if (cur_uclamp > KIRA_GM_UCLAMP_MAX) {
+        cur_uclamp = KIRA_GM_UCLAMP_MAX;
+    }
+
+    int32_t dt_mc_ps = 0;
+    uint32_t target = KIRA_GM_THYST_UCLAMP_FLOOR;
+    uint32_t next_uclamp = KIRA_GM_THYST_UCLAMP_FLOOR;
+    uint8_t next_tripped = st->tripped;
+    uint8_t next_fault = 0u;
+    int32_t risk = 127;
+
+    if (sensor_invalid) {
+        /* Fail-closed: latch fault and drop to safe uclamp floor immediately */
+        next_fault = 1u;
+        next_tripped = 1u;
+        target = KIRA_GM_THYST_UCLAMP_FLOOR;
+        next_uclamp = KIRA_GM_THYST_UCLAMP_FLOOR;
+        risk = 127;
+    } else {
+        if (st->initialized != 0u && st->sensor_fault == 0u &&
+            now_ms > st->last_sample_ms) {
+            uint64_t dt_ms = now_ms - st->last_sample_ms;
+            int64_t dtemp = (int64_t)temp_mc - (int64_t)st->last_temp_mc;
+            int64_t rate = (dtemp * 1000) / (int64_t)dt_ms;
+            if (rate > KIRA_GM_THYST_DERIV_CAP_MC_PS) {
+                rate = KIRA_GM_THYST_DERIV_CAP_MC_PS;
+            } else if (rate < -KIRA_GM_THYST_DERIV_CAP_MC_PS) {
+                rate = -KIRA_GM_THYST_DERIV_CAP_MC_PS;
+            }
+            dt_mc_ps = (int32_t)rate;
+        }
+
+        if (urgent_trip) {
+            next_tripped = 1u;
+        } else if (st->tripped != 0u && temp_mc <= KIRA_GM_THERMAL_CLEAR_MC) {
+            next_tripped = 0u;
+        }
+
+        int32_t prop_target = (int32_t)KIRA_GM_UCLAMP_MAX;
+        if (next_tripped != 0u) {
+            prop_target = (int32_t)KIRA_GM_THYST_UCLAMP_FLOOR;
+        } else if (temp_mc > KIRA_GM_THYST_TARGET_MC) {
+            int64_t span = (int64_t)(KIRA_GM_THERMAL_TRIP_MC - KIRA_GM_THYST_TARGET_MC);
+            int64_t excess = (int64_t)(temp_mc - KIRA_GM_THYST_TARGET_MC);
+            int64_t uclamp_span = (int64_t)(KIRA_GM_UCLAMP_MAX - KIRA_GM_THYST_UCLAMP_FLOOR);
+            int64_t drop = (excess * uclamp_span) / span;
+            prop_target = (int32_t)((int64_t)KIRA_GM_UCLAMP_MAX - drop);
+        }
+
+        /* dT/dt derivative dampening (pure integer fixed-point) */
+        int32_t deriv_adj = (dt_mc_ps * KIRA_GM_THYST_DERIV_GAIN_NUM) /
+                            KIRA_GM_THYST_DERIV_GAIN_DEN;
+        int32_t pd_target = prop_target - deriv_adj;
+        if (pd_target < (int32_t)KIRA_GM_THYST_UCLAMP_FLOOR) {
+            pd_target = (int32_t)KIRA_GM_THYST_UCLAMP_FLOOR;
+        } else if (pd_target > (int32_t)KIRA_GM_UCLAMP_MAX) {
+            pd_target = (int32_t)KIRA_GM_UCLAMP_MAX;
+        }
+        target = (uint32_t)pd_target;
+
+        /* Slew-rate limit: at most 64 uclamp units per sample, floor 384 */
+        if (target < cur_uclamp) {
+            uint32_t diff = cur_uclamp - target;
+            next_uclamp = (diff > KIRA_GM_THYST_SLEW_STEP)
+                ? (cur_uclamp - KIRA_GM_THYST_SLEW_STEP)
+                : target;
+        } else if (target > cur_uclamp) {
+            uint32_t diff = target - cur_uclamp;
+            next_uclamp = (diff > KIRA_GM_THYST_SLEW_STEP)
+                ? (cur_uclamp + KIRA_GM_THYST_SLEW_STEP)
+                : target;
+        } else {
+            next_uclamp = cur_uclamp;
+        }
+        if (next_uclamp < KIRA_GM_THYST_UCLAMP_FLOOR) {
+            next_uclamp = KIRA_GM_THYST_UCLAMP_FLOOR;
+        } else if (next_uclamp > KIRA_GM_UCLAMP_MAX) {
+            next_uclamp = KIRA_GM_UCLAMP_MAX;
+        }
+
+        risk = (int32_t)kira_gm_thermal_headroom_i8(temp_mc, on_battery, 1u);
+        if (dt_mc_ps > 0) {
+            risk += dt_mc_ps / 1000;
+        }
+        if (next_tripped != 0u && risk < 120) {
+            risk = 120;
+        }
+        if (risk < 0) {
+            risk = 0;
+        } else if (risk > 126) {
+            risk = 126;
+        }
+    }
+
+    uint64_t h = (st->seq == 0ULL && st->proof_digest == 0ULL)
+        ? KIRA_GM_FNV1A64_OFFSET
+        : st->proof_digest;
+    h = kira_gm_fnv1a64_u64(h, st->seq);
+    h = kira_gm_fnv1a64_u64(h, now_ms);
+    h = kira_gm_fnv1a64_u32(h, (uint32_t)temp_mc);
+    h = kira_gm_fnv1a64_u32(h, (uint32_t)dt_mc_ps);
+    h = kira_gm_fnv1a64_u16(h, (uint16_t)next_uclamp);
+    h = kira_gm_fnv1a64_u16(h, (uint16_t)target);
+    h = kira_gm_fnv1a64_byte(h, (uint8_t)risk);
+    h = kira_gm_fnv1a64_byte(h, next_tripped);
+    h = kira_gm_fnv1a64_byte(h, next_fault);
+    h = kira_gm_fnv1a64_byte(h, on_battery ? 1u : 0u);
+
+    st->proof_digest = h;
+    st->seq += 1ULL;
+    st->last_sample_ms = now_ms;
+    if (!sensor_invalid) {
+        st->last_temp_mc = temp_mc;
+    }
+    st->last_dt_mc_ps = dt_mc_ps;
+    st->uclamp_max = (uint16_t)next_uclamp;
+    st->target_uclamp = (uint16_t)target;
+    st->risk_i8 = (int8_t)risk;
+    st->tripped = next_tripped;
+    st->sensor_fault = next_fault;
+    st->initialized = 1u;
+    return KIRA_GM_OK;
+}
+
 #ifdef KIRA_GAMEMODE_SELFTEST
 
 #define GM_ST_ASSERT(cond) do {                                             \
@@ -4166,6 +4362,59 @@ int main(void) {
         GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&ra, 1, 2500000ULL, 500000ULL, 3u, 15) == KIRA_GM_OK);
         GM_ST_ASSERT(kira_gm_job_ledger_step_l3(&rb, 1, 2500000ULL, 500000ULL, 3u, 15) == KIRA_GM_OK);
         GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.proof_digest != 0ULL);
+    }
+
+    /* 13. Study 158 Layer-3: Sample-rate-gated PD thermal hysteresis & slew limit */
+    {
+        kira_gm_thermal_hyst_state_t th;
+        memset(&th, 0, sizeof(th));
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(NULL, 60000, 0ULL, false) == KIRA_GM_ERR_INVALID);
+
+        /* Baseline sample */
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 75000, 1000ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.initialized == 1u && th.seq == 1ULL &&
+                     th.uclamp_max == KIRA_GM_UCLAMP_MAX && th.tripped == 0u &&
+                     th.sensor_fault == 0u && th.proof_digest != 0ULL);
+
+        /* Non-monotonic now_ms fails closed without mutation */
+        kira_gm_thermal_hyst_state_t snap = th;
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 76000, 999ULL, false) == KIRA_GM_ERR_INVALID);
+        GM_ST_ASSERT(memcmp(&th, &snap, sizeof(th)) == 0);
+
+        /* 100 ms sample-rate gate skips intermediate nominal update */
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 80000, 1050ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.seq == 1ULL && th.gated_skips == 1u && th.last_sample_ms == 1000ULL);
+
+        /* Rising temperature at >= 100 ms applies dT/dt dampening and <= 64 slew step */
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 85000, 1200ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.seq == 2ULL && th.last_dt_mc_ps == 20000 &&
+                     th.uclamp_max == KIRA_GM_UCLAMP_MAX - KIRA_GM_THYST_SLEW_STEP &&
+                     th.uclamp_max >= KIRA_GM_THYST_UCLAMP_FLOOR &&
+                     th.tripped == 0u && th.risk_i8 >= 0 && th.risk_i8 <= 126);
+
+        /* Urgent trip (>= 92 C) bypasses 100 ms gate, latches trip, slews down by 64 */
+        uint32_t prev_uclamp = th.uclamp_max;
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 92000, 1210ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.seq == 3ULL && th.tripped == 1u &&
+                     th.uclamp_max == prev_uclamp - KIRA_GM_THYST_SLEW_STEP &&
+                     th.risk_i8 >= 120 && th.risk_i8 <= 126);
+
+        /* Slew never drops below floor 384 */
+        for (int i = 0; i < 16; ++i) {
+            GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(
+                &th, 93000, 1300ULL + (uint64_t)i * 100ULL, true) == KIRA_GM_OK);
+        }
+        GM_ST_ASSERT(th.uclamp_max == KIRA_GM_THYST_UCLAMP_FLOOR && th.tripped == 1u);
+
+        /* Invalid sensor bypasses 100 ms gate and fails closed to floor with risk 127 */
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 250000, 2810ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.sensor_fault == 1u && th.tripped == 1u &&
+                     th.uclamp_max == KIRA_GM_THYST_UCLAMP_FLOOR && th.risk_i8 == 127);
+
+        /* Recovery clears sensor fault and hysteresis latch once <= 87 C */
+        GM_ST_ASSERT(kira_gm_thermal_hyst_step_l3(&th, 87000, 3000ULL, false) == KIRA_GM_OK);
+        GM_ST_ASSERT(th.sensor_fault == 0u && th.tripped == 0u &&
+                     th.uclamp_max == KIRA_GM_THYST_UCLAMP_FLOOR + KIRA_GM_THYST_SLEW_STEP);
     }
 
     printf("PASS: kira_gamemode selftest (pidfd=%s cg_weight=%s uclamp=%s fallback=%s scx=%s)\n",

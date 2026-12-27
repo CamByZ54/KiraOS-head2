@@ -3529,7 +3529,52 @@ static int reg_validate_nt_hive(const uint8_t *buf, size_t len, int8_t *out_anom
 #define KIRA_NT_SECTOR_BYTES           512u
 #define KIRA_NT_HIVE_TYPE_LOG          1u
 #define KIRA_NT_DIRT_SIG               0x54524944u /* "DIRT" LE */
-#define KIRA_NT_DIRT_OFFSET            0x200u      /* Dirty vector start in NT .LOG */
+#define KIRA_NT_DIRT_OFFSET            0x200u      /* Default dirty vector start (Cluster == 1) */
+#define KIRA_NT_CLUSTER_MIN            1u
+#define KIRA_NT_CLUSTER_MAX            8u
+
+/*
+ * Contract: reg_nt_hive_cluster_bytes
+ *   requires:   hdr != NULL pointing to >= 512 readable bytes; out_bytes != NULL.
+ *   ensures:    reads NT base-block Cluster field at offset 0x2C (0 defaults to 1
+ *               for legacy headers), rejects values > KIRA_NT_CLUSTER_MAX (8),
+ *               and stores cluster * 512 in *out_bytes.
+ *   terminates: O(1).
+ *   effects:    writes *out_bytes on KIRA_REG_OK.
+ */
+static int reg_nt_hive_cluster_bytes(const uint8_t *hdr, size_t *out_bytes) {
+    if (!hdr || !out_bytes) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    uint32_t raw_cluster = reg_read_le32(hdr + 0x2Cu);
+    uint32_t cluster = (raw_cluster == 0u) ? KIRA_NT_CLUSTER_MIN : raw_cluster;
+    if (cluster < KIRA_NT_CLUSTER_MIN || cluster > KIRA_NT_CLUSTER_MAX) {
+        return KIRA_REG_ERR_SYNTAX;
+    }
+    *out_bytes = (size_t)cluster * (size_t)KIRA_NT_SECTOR_BYTES;
+    return KIRA_REG_OK;
+}
+
+/*
+ * Contract: reg_nt_align_up_cluster
+ *   requires:   cluster_bytes > 0; out_aligned != NULL.
+ *   ensures:    rounds value up to the next multiple of cluster_bytes with overflow
+ *               protection (supports non-power-of-two cluster counts 3, 5, 6, 7).
+ *   terminates: O(1).
+ *   effects:    writes *out_aligned on KIRA_REG_OK.
+ */
+static int reg_nt_align_up_cluster(size_t value, size_t cluster_bytes, size_t *out_aligned) {
+    if (cluster_bytes == 0u || !out_aligned) {
+        return KIRA_REG_ERR_ARGS;
+    }
+    size_t rem = value % cluster_bytes;
+    size_t pad = (rem == 0u) ? 0u : (cluster_bytes - rem);
+    if (value > SIZE_MAX - pad) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+    *out_aligned = value + pad;
+    return KIRA_REG_OK;
+}
 
 typedef struct {
     uint32_t magic;            /* KIRA_NT_RECOVERY_RECEIPT_MAGIC ("KRGR" LE) */
@@ -3622,15 +3667,21 @@ static void reg_nt_receipt_seal(kira_nt_recovery_receipt_t *r) {
  *   ensures:    never mutates caller hive_buf or log_buf; stages hive_buf into a fresh
  *               kira_huge_alloc_tier() buffer (KIRA_HUGE_TIER_2M when >= 2 MiB, else
  *               KIRA_HUGE_TIER_64K; NO 4 MiB cap, 0 >= 64 KiB stack frames).
+ *               When seq1 != seq2 (torn primary), recovery is permitted only when a
+ *               verified NT .LOG (log_seq1 == log_seq2 >= seq2, valid XOR checksum) is
+ *               supplied; fails closed when log_buf == NULL.
  *               When log_buf != NULL, validates NT .LOG "regf"/Type==1/XOR checksum,
- *               Sequence1 == Sequence2 && log_seq1 >= seq1, "DIRT" dirty-vector signature, and all dirty
+ *               Sequence1 == Sequence2 && log_seq1 >= seq2, dynamic Cluster (1..8)
+ *               "DIRT" dirty-vector signature and cluster-aligned data offset, and
+ *               supports hive growth staging (log_bins_size >= bins_size) via
+ *               kira_huge_alloc_tier() with zero 4 MiB cap. Validates all dirty
  *               512 B sector source/destination bounds before replaying any sector
- *               atomically into the staged copy (fail-closed, zero partial state on error).
+ *               atomically into the staged copy (fail-closed, zeroed scrub on error).
  *               Verifies every "hbin" header and enforces allocated + freespace + 32u ==
  *               hbin_size and exact cell_off == hbin_size. Computes Castagnoli CRC32C
  *               pre/post, 0-float INT8 anomaly_i8 (127 fail-closed), and deterministic
  *               receipt_fnv1a sealed with KIRA_NT_RECOVERY_RECEIPT_MAGIC ("KRGR").
- *   terminates: bounded by hive_len and log_len (two-pass log check + single hbin pass).
+ *   terminates: bounded by hive_len, stage_len, and log_len (two-pass log check + single hbin pass).
  *   effects:    allocates and releases temporary staged buffer via kira_huge_alloc_tier /
  *               kira_huge_free; writes optional *out_receipt. Zero mutation of caller buffers.
  */
@@ -3647,6 +3698,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
 
     kira_huge_buf_t stage;
     memset(&stage, 0, sizeof(stage));
+    size_t stage_len = 0u;
     if (out_stage) {
         memset(out_stage, 0, sizeof(*out_stage));
     }
@@ -3669,12 +3721,14 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
     uint32_t seq2 = reg_read_le32(hive_buf + 0x08u);
     rec.seq_pre = seq1;
     rec.seq_post = seq1;
-    if (seq1 != seq2) {
+    /* Torn primary (seq1 != seq2) is recoverable only with a verified NT .LOG. */
+    if (seq1 != seq2 && log_buf == NULL) {
         rc = KIRA_REG_ERR_IO;
         goto fail;
     }
 
     uint32_t bins_size = reg_read_le32(hive_buf + 0x28u);
+    uint32_t effective_bins_size = bins_size;
     if ((bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
         rc = KIRA_REG_ERR_SYNTAX;
         goto fail;
@@ -3693,6 +3747,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
         rc = KIRA_REG_ERR_NOMEM;
         goto fail;
     }
+    stage_len = hive_len;
     rec.huge_tier = (uint8_t)tier;
 
     uint8_t *staged = (uint8_t *)stage.ptr;
@@ -3718,7 +3773,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
             rc = KIRA_REG_ERR_SYNTAX;
             goto fail;
         }
-        if (log_seq1 != log_seq2 || log_seq1 < seq1) {
+        if (log_seq1 != log_seq2 || log_seq1 < seq2) {
             rc = KIRA_REG_ERR_IO;
             goto fail;
         }
@@ -3726,33 +3781,73 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
             rc = KIRA_REG_ERR_IO;
             goto fail;
         }
-        if (log_bins_size != bins_size ||
+        if (log_bins_size < bins_size ||
             (log_bins_size & (KIRA_NT_HIVE_BLOCK_BYTES - 1u)) != 0u) {
             rc = KIRA_REG_ERR_OVERFLOW;
             goto fail;
         }
-        if (reg_read_le32(log_buf + KIRA_NT_DIRT_OFFSET) != KIRA_NT_DIRT_SIG) {
+
+        size_t cluster_bytes = 0u;
+        rc = reg_nt_hive_cluster_bytes(log_buf, &cluster_bytes);
+        if (rc != KIRA_REG_OK) {
+            goto fail;
+        }
+        size_t dirt_off = cluster_bytes;
+        if (dirt_off > log_len || log_len - dirt_off < 4u) {
+            rc = KIRA_REG_ERR_SYNTAX;
+            goto fail;
+        }
+        if (reg_read_le32(log_buf + dirt_off) != KIRA_NT_DIRT_SIG) {
             rc = KIRA_REG_ERR_SYNTAX;
             goto fail;
         }
 
-        size_t bitmap_off = (size_t)KIRA_NT_DIRT_OFFSET + 4u;
-        size_t bitmap_bytes = (size_t)(bins_size / KIRA_NT_HIVE_BLOCK_BYTES);
+        size_t bitmap_off = dirt_off + 4u;
+        size_t bitmap_bytes = (size_t)(log_bins_size / KIRA_NT_HIVE_BLOCK_BYTES);
         if (bitmap_bytes > log_len - bitmap_off) {
             rc = KIRA_REG_ERR_OVERFLOW;
             goto fail;
         }
         size_t hdr_end = bitmap_off + bitmap_bytes;
-        if (hdr_end > SIZE_MAX - (size_t)(KIRA_NT_SECTOR_BYTES - 1u)) {
-            rc = KIRA_REG_ERR_OVERFLOW;
+        size_t data_off = 0u;
+        rc = reg_nt_align_up_cluster(hdr_end, cluster_bytes, &data_off);
+        if (rc != KIRA_REG_OK) {
             goto fail;
         }
-        size_t data_off = (hdr_end + (size_t)(KIRA_NT_SECTOR_BYTES - 1u)) &
-                          ~(size_t)(KIRA_NT_SECTOR_BYTES - 1u);
         if (data_off > log_len) {
             rc = KIRA_REG_ERR_OVERFLOW;
             goto fail;
         }
+
+        if (log_bins_size > bins_size) {
+            size_t log_bins_sz = (size_t)log_bins_size;
+            if (log_bins_sz > SIZE_MAX - (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
+                rc = KIRA_REG_ERR_OVERFLOW;
+                goto fail;
+            }
+            size_t grown_len = (size_t)KIRA_NT_HIVE_BLOCK_BYTES + log_bins_sz;
+            size_t target_len = (grown_len > stage_len) ? grown_len : stage_len;
+            if (target_len > stage_len) {
+                kira_huge_tier_t new_tier = (target_len >= KIRA_HUGEPAGE_SIZE)
+                                                ? KIRA_HUGE_TIER_2M
+                                                : KIRA_HUGE_TIER_64K;
+                kira_huge_buf_t grown_stage;
+                memset(&grown_stage, 0, sizeof(grown_stage));
+                if (!kira_huge_alloc_tier(target_len, new_tier, true, &grown_stage) ||
+                    !grown_stage.ptr) {
+                    rc = KIRA_REG_ERR_NOMEM;
+                    goto fail;
+                }
+                memcpy(grown_stage.ptr, stage.ptr, stage_len);
+                memset(stage.ptr, 0, stage_len);
+                kira_huge_free(&stage);
+                stage = grown_stage;
+                stage_len = target_len;
+                staged = (uint8_t *)stage.ptr;
+                rec.huge_tier = (uint8_t)new_tier;
+            }
+        }
+        effective_bins_size = log_bins_size;
 
         /* Pass 1: validate every dirty sector's src/dst bounds before mutating staged */
         const uint8_t *bitmap = log_buf + bitmap_off;
@@ -3775,8 +3870,8 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
                 }
                 size_t dst_off = (size_t)KIRA_NT_HIVE_BLOCK_BYTES +
                                  (sector_idx * (size_t)KIRA_NT_SECTOR_BYTES);
-                if (dst_off > hive_len ||
-                    hive_len - dst_off < (size_t)KIRA_NT_SECTOR_BYTES) {
+                if (dst_off > stage_len ||
+                    stage_len - dst_off < (size_t)KIRA_NT_SECTOR_BYTES) {
                     rc = KIRA_REG_ERR_OVERFLOW;
                     goto fail;
                 }
@@ -3813,7 +3908,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
             }
         }
 
-        /* Update staged base block sequence and XOR checksum */
+        /* Update staged base block sequence, committed bins length, and XOR checksum */
         uint32_t post_seq = log_seq1;
         staged[0x04u] = (uint8_t)(post_seq & 0xFFu);
         staged[0x05u] = (uint8_t)((post_seq >> 8) & 0xFFu);
@@ -3823,6 +3918,10 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
         staged[0x09u] = staged[0x05u];
         staged[0x0Au] = staged[0x06u];
         staged[0x0Bu] = staged[0x07u];
+        staged[0x28u] = (uint8_t)(effective_bins_size & 0xFFu);
+        staged[0x29u] = (uint8_t)((effective_bins_size >> 8) & 0xFFu);
+        staged[0x2Au] = (uint8_t)((effective_bins_size >> 16) & 0xFFu);
+        staged[0x2Bu] = (uint8_t)((effective_bins_size >> 24) & 0xFFu);
         uint32_t new_cksum = reg_nt_header_xor_checksum(staged);
         staged[0x1FCu] = (uint8_t)(new_cksum & 0xFFu);
         staged[0x1FDu] = (uint8_t)((new_cksum >> 8) & 0xFFu);
@@ -3843,7 +3942,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
     if (major_ver != 1u) {
         feat[1] = 1u;
     }
-    if (bins_size == 0u || root_cell_off >= bins_size) {
+    if (effective_bins_size == 0u || root_cell_off >= effective_bins_size) {
         feat[2] = 1u;
     }
     if (reg_read_le32(staged + 0x1FCu) != reg_nt_header_xor_checksum(staged)) {
@@ -3855,8 +3954,8 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
     uint32_t hbin_count = 0u;
     uint64_t total_alloc = 0u;
     uint64_t total_free = 0u;
-    while (rel_off < (size_t)bins_size) {
-        size_t rem_bins = (size_t)bins_size - rel_off;
+    while (rel_off < (size_t)effective_bins_size) {
+        size_t rem_bins = (size_t)effective_bins_size - rel_off;
         if (rem_bins < (size_t)KIRA_NT_HIVE_BLOCK_BYTES) {
             rc = KIRA_REG_ERR_OVERFLOW;
             goto fail;
@@ -3921,7 +4020,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
     rec.hbin_count = hbin_count;
     rec.allocated_bytes = (total_alloc > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_alloc;
     rec.free_bytes = (total_free > UINT32_MAX) ? UINT32_MAX : (uint32_t)total_free;
-    rec.crc32c_post = kira_hive_crc32c(staged, hive_len);
+    rec.crc32c_post = kira_hive_crc32c(staged, stage_len);
     rec.anomaly_i8 = score;
 
     if (score >= 64) {
@@ -3930,7 +4029,7 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
     }
 
     if (persist_path != NULL) {
-        rc = kira_nt_hive_persist_atomic(staged, hive_len, persist_path);
+        rc = kira_nt_hive_persist_atomic(staged, stage_len, persist_path);
         if (rc != KIRA_REG_OK) {
             goto fail;
         }
@@ -3950,7 +4049,9 @@ static int kira_nt_hive_recover_impl(const uint8_t *hive_buf, size_t hive_len,
 
 fail:
     if (stage.ptr) {
-        memset(stage.ptr, 0, hive_len);
+        if (stage_len > 0u) {
+            memset(stage.ptr, 0, stage_len);
+        }
         kira_huge_free(&stage);
     }
     if (out_stage) {
