@@ -2155,8 +2155,11 @@ uint64_t kira_pe_hash_bytes_fast(const uint8_t *data, size_t len) {
 /*
  * Contract: kira_pe_lsm_dot32_avx2
  *   requires:   feat != NULL && weights != NULL; CPUID/XGETBV verified AVX2.
- *   ensures:    returns exact 0-float INT8xINT8 saturated dot product
- *               sum_{i=0..31} feat[i] * weights[i].
+ *   ensures:    returns 0-float INT8xINT8 dot product with pairwise int16_t
+ *               saturation (each adjacent pair feat[2k]*weights[2k] +
+ *               feat[2k+1]*weights[2k+1] clamped to [-32768, 32767] via
+ *               _mm256_maddubs_epi16, then widened and summed via
+ *               _mm256_madd_epi16), matching kira_pe_lsm_dot32_scalar.
  *   terminates: constant time.
  *   effects:    none (pure).
  */
@@ -6144,7 +6147,8 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
                                     : (uint64_t)rd_u32_le(buf, iat_off);
             if (slot_val != 0ULL && slot_val > info->image_base) {
                 uint64_t target_delta = slot_val - info->image_base;
-                if (target_delta <= 0xFFFFFFFFULL &&
+                h = kira_pe_rt_fnv1a64_u64(h, target_delta);
+                if (target_delta > 0xFFFFFFFFULL ||
                     !kira_pe_verify_cfg_target(info, image_base_ptr, image_bytes,
                                                (uint32_t)target_delta)) {
                     out->status_flags |= KIRA_PE_DL_BOUND_CFG_FAIL;
@@ -6152,7 +6156,6 @@ static int kira_pe_verify_delay_bound_chain(const uint8_t *buf,
                     return KIRA_PE_ERR_OPT_HEADER;
                 }
                 out->cfg_verified_count++;
-                h = kira_pe_rt_fnv1a64_u32(h, (uint32_t)target_delta);
             }
         }
     }

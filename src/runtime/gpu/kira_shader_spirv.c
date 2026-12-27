@@ -3061,10 +3061,14 @@ static bool kira_spv_dyn_set_grow(kira_spv_dyn_id_set_t *s) {
     if (new_cap > (SIZE_MAX / sizeof(uint32_t))) {
         return false;
     }
+    size_t keys_bytes = new_cap * sizeof(uint32_t);
+    size_t used_bytes = new_cap * sizeof(uint8_t);
     kira_huge_buf_t new_keys_buf = { 0 };
     kira_huge_buf_t new_used_buf = { 0 };
-    if (!kira_huge_alloc(new_cap * sizeof(uint32_t), true, &new_keys_buf) ||
-        !kira_huge_alloc(new_cap * sizeof(uint8_t), true, &new_used_buf)) {
+    if (!kira_huge_alloc(keys_bytes, true, &new_keys_buf) ||
+        !kira_huge_truss_buf_valid(&new_keys_buf, keys_bytes) ||
+        !kira_huge_alloc(used_bytes, true, &new_used_buf) ||
+        !kira_huge_truss_buf_valid(&new_used_buf, used_bytes)) {
         kira_huge_free(&new_keys_buf);
         kira_huge_free(&new_used_buf);
         return false;
@@ -3078,11 +3082,21 @@ static bool kira_spv_dyn_set_grow(kira_spv_dyn_id_set_t *s) {
                 continue;
             }
             size_t idx = (size_t)kira_spv_id_hash_u32(s->keys[i]) & mask;
-            while (new_used[idx]) {
+            bool placed = false;
+            for (size_t probe = 0u; probe < new_cap; ++probe) {
+                if (!new_used[idx]) {
+                    new_keys[idx] = s->keys[i];
+                    new_used[idx] = 1u;
+                    placed = true;
+                    break;
+                }
                 idx = (idx + 1u) & mask;
             }
-            new_keys[idx] = s->keys[i];
-            new_used[idx] = 1u;
+            if (!placed) {
+                kira_huge_free(&new_keys_buf);
+                kira_huge_free(&new_used_buf);
+                return false;
+            }
         }
     }
     kira_huge_free(&s->keys_buf);
@@ -3178,8 +3192,11 @@ static bool kira_spv_dyn_vec_push(kira_spv_dyn_id_vec_t *v, uint32_t id) {
         if (new_cap > (SIZE_MAX / sizeof(uint32_t))) {
             return false;
         }
+        size_t new_bytes = new_cap * sizeof(uint32_t);
         kira_huge_buf_t new_buf = { 0 };
-        if (!kira_huge_alloc(new_cap * sizeof(uint32_t), false, &new_buf)) {
+        if (!kira_huge_alloc(new_bytes, false, &new_buf) ||
+            !kira_huge_truss_buf_valid(&new_buf, new_bytes)) {
+            kira_huge_free(&new_buf);
             return false;
         }
         uint32_t *next = (uint32_t *)new_buf.ptr;
@@ -3872,8 +3889,11 @@ static bool kira_spv_cfg_stack_push(kira_spv_cfg_stack_t *s,
         if (new_cap > (SIZE_MAX / sizeof(kira_spv_cfg_frame_t))) {
             return false;
         }
+        size_t new_bytes = new_cap * sizeof(kira_spv_cfg_frame_t);
         kira_huge_buf_t new_buf = { 0 };
-        if (!kira_huge_alloc(new_cap * sizeof(kira_spv_cfg_frame_t), false, &new_buf)) {
+        if (!kira_huge_alloc(new_bytes, false, &new_buf) ||
+            !kira_huge_truss_buf_valid(&new_buf, new_bytes)) {
+            kira_huge_free(&new_buf);
             return false;
         }
         kira_spv_cfg_frame_t *new_frames = (kira_spv_cfg_frame_t *)new_buf.ptr;
@@ -3956,10 +3976,14 @@ static bool kira_spv_dyn_u64_set_grow(kira_spv_dyn_u64_set_t *s) {
     if (new_cap > (SIZE_MAX / sizeof(uint64_t))) {
         return false;
     }
+    size_t keys_bytes = new_cap * sizeof(uint64_t);
+    size_t used_bytes = new_cap * sizeof(uint8_t);
     kira_huge_buf_t new_keys_buf = { 0 };
     kira_huge_buf_t new_used_buf = { 0 };
-    if (!kira_huge_alloc(new_cap * sizeof(uint64_t), true, &new_keys_buf) ||
-        !kira_huge_alloc(new_cap * sizeof(uint8_t), true, &new_used_buf)) {
+    if (!kira_huge_alloc(keys_bytes, true, &new_keys_buf) ||
+        !kira_huge_truss_buf_valid(&new_keys_buf, keys_bytes) ||
+        !kira_huge_alloc(used_bytes, true, &new_used_buf) ||
+        !kira_huge_truss_buf_valid(&new_used_buf, used_bytes)) {
         kira_huge_free(&new_keys_buf);
         kira_huge_free(&new_used_buf);
         return false;
@@ -3973,11 +3997,21 @@ static bool kira_spv_dyn_u64_set_grow(kira_spv_dyn_u64_set_t *s) {
                 continue;
             }
             size_t idx = (size_t)(kira_spv_hash_u64(s->keys[i]) & (uint64_t)mask);
-            while (new_used[idx]) {
+            bool placed = false;
+            for (size_t probe = 0u; probe < new_cap; ++probe) {
+                if (!new_used[idx]) {
+                    new_keys[idx] = s->keys[i];
+                    new_used[idx] = 1u;
+                    placed = true;
+                    break;
+                }
                 idx = (idx + 1u) & mask;
             }
-            new_keys[idx] = s->keys[i];
-            new_used[idx] = 1u;
+            if (!placed) {
+                kira_huge_free(&new_keys_buf);
+                kira_huge_free(&new_used_buf);
+                return false;
+            }
         }
     }
     kira_huge_free(&s->keys_buf);
@@ -5046,8 +5080,8 @@ int kira_shader_spirv_layer3_selftest(void) {
     size_t poff = 0u;
     while (pleft > 0u) {
         ssize_t wr = write(pfd[1], pbytes + poff, pleft);
-        if (wr < 0) {
-            if (errno == EINTR) {
+        if (wr <= 0) {
+            if (wr < 0 && errno == EINTR) {
                 continue;
             }
             close(pfd[0]);

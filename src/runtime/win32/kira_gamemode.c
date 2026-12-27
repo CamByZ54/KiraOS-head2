@@ -2411,7 +2411,7 @@ int kira_gm_step_contract(kira_gm_slot_t *slot,
     return KIRA_GM_OK;
 }
 
-/* --- Study 151 Lane 6: NT5-inspired QoS & thermal dwell hysteresis --- */
+/* --- QoS class policy & thermal dwell hysteresis --- */
 
 #define KIRA_GM_THERMAL_TRIP_MC   92000
 #define KIRA_GM_THERMAL_CLEAR_MC  87000
@@ -2646,7 +2646,7 @@ int kira_gm_qos_step_l3(kira_gm_qos_state_t *st,
     return KIRA_GM_OK;
 }
 
-/* --- Study 153 Layer-3: Job-class batch scheduling & FNV-1a replay proof --- */
+/* --- Job-class batch scheduling & FNV-1a replay proof --- */
 
 typedef enum kira_gm_job_role {
     KIRA_GM_ROLE_GAME_FG    = 0,
@@ -2854,7 +2854,7 @@ int kira_gm_apply_job_batch_l3(const pid_t *pids,
     return applied_count;
 }
 
-/* --- Layer-3: IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger --- */
+/* --- IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger --- */
 
 #define KIRA_GM_L3_LEDGER_CAP       16u
 #define KIRA_GM_L3_STARVE_THRESHOLD 3u
@@ -3096,7 +3096,7 @@ int kira_gm_apply_affinity_boost_l3(kira_gm_l3_affinity_state_t *st,
     return KIRA_GM_OK;
 }
 
-/* --- Study 155 Layer-3: EEVDF quantum hold, thermal fallback & decay --- */
+/* --- EEVDF quantum hold, thermal fallback & decay --- */
 
 #define KIRA_GM_SCHED_CLASS_MAX           9u
 #define KIRA_GM_QSTEP_THERMAL_THROTTLE_I8 64
@@ -3222,7 +3222,7 @@ int kira_gm_quantum_step_l3(kira_gm_quantum_slot_t *slot,
     return KIRA_GM_OK;
 }
 
-/* --- Study 156 Layer-3: NT waitsup.c wait boost, decay & anti-starvation --- */
+/* --- Wait-completion boost, decay & anti-starvation --- */
 
 #define KIRA_GM_WB_BOOST_CAP          15u
 #define KIRA_GM_WB_STARVE_CEIL        14u
@@ -3396,7 +3396,7 @@ int kira_gm_wait_boost_step_l3(kira_gm_wait_boost_state_t *st,
     return KIRA_GM_OK;
 }
 
-/* --- Study 157 Q3 Layer-3: Aggregate Job-Object Scheduling Ledger --- */
+/* --- Aggregate Job-Object Scheduling Ledger --- */
 
 #define KIRA_GM_JOB_DEFAULT_SCHED_CLS   5u
 #define KIRA_GM_JOB_SCAN_BUDGET_DEFAULT 16u
@@ -3601,7 +3601,7 @@ int kira_gm_job_ledger_step_l3(kira_gm_job_ledger_t *ledger,
     return KIRA_GM_OK;
 }
 
-/* --- Study 158 Layer-3: Sample-rate-gated PD thermal hysteresis & slew limit --- */
+/* --- Sample-rate-gated PD thermal hysteresis & slew limit --- */
 
 #define KIRA_GM_THYST_SAMPLE_MS       100ULL
 #define KIRA_GM_THYST_SLEW_STEP       64u
@@ -3971,7 +3971,7 @@ int main(void) {
     GM_ST_ASSERT(slot.missed_deadlines == UINT8_MAX && slot.dyn_boost == 0 &&
                  slot.lsm_score == 127 && slot.seq == 24ULL);
 
-    /* 7. Study 151 Lane 6: QoS class, thermal dwell hysteresis & proof_digest replay */
+    /* 7. QoS class, thermal dwell hysteresis & proof_digest replay */
     kira_gm_qos_state_t qs;
     memset(&qs, 0, sizeof(qs));
     GM_ST_ASSERT(kira_gm_qos_step_l3(NULL, KIRA_GM_QOS_NORMAL, 50000, 0ULL, 0u, 0u, false) == KIRA_GM_ERR_INVALID);
@@ -4016,7 +4016,7 @@ int main(void) {
     GM_ST_ASSERT(kira_gm_qos_step_l3(&rb, KIRA_GM_QOS_BACKGROUND_ECO, 93000, 200ULL, 1u, 15u, true) == KIRA_GM_OK);
     GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.seq == rb.seq && ra.proof_digest != 0ULL);
 
-    /* 8. Study 153 Layer-3: job-class batch scheduling & deterministic replay digest */
+    /* 8. Job-class batch scheduling & deterministic replay digest */
     {
         kira_gm_cpu_topo_t hyb_topo = { 0 };
         hyb_topo.total_cores = 16u;
@@ -4059,7 +4059,7 @@ int main(void) {
         GM_ST_ASSERT(digest_a != 0ULL && digest_a == digest_b && digest_a != digest_alt);
     }
 
-    /* 9. Layer-3: IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger */
+    /* 9. IdealProcessor / SoftAffinity / idle-SMT intersection & replay ledger */
     {
         kira_gm_l3_affinity_state_t sa;
         kira_gm_l3_affinity_state_t sb;
@@ -4160,7 +4160,7 @@ int main(void) {
         GM_ST_ASSERT(ra.ledger_digest != 0ULL && ra.ledger_digest == sb.ledger_digest);
     }
 
-    /* 10. Study 155 Layer-3: EEVDF quantum hold, thermal fallback, budget decay & digest */
+    /* 10. EEVDF quantum hold, thermal fallback, budget decay & digest */
     {
         kira_gm_quantum_slot_t base = {
             .seq = 0ULL,
@@ -4221,7 +4221,7 @@ int main(void) {
                      da.replay_digest != dc.replay_digest);
     }
 
-    /* 11. Study 156 Layer-3: NT waitsup.c wait boost, decay, anti-starvation & thermal clamp */
+    /* 11. Wait-completion boost, decay, anti-starvation & thermal clamp */
     {
         kira_gm_wait_boost_state_t base = {
             .seq = 0ULL,
@@ -4291,7 +4291,7 @@ int main(void) {
                      th.lsm_guard_i8 >= 64 && th.lsm_guard_i8 <= 127);
     }
 
-    /* 12. Study 157 Q3 Layer-3: Aggregate Job-Object scheduling ledger */
+    /* 12. Aggregate Job-Object scheduling ledger */
     {
         kira_gm_job_ledger_t base = {
             .seq = 0ULL,
@@ -4364,7 +4364,7 @@ int main(void) {
         GM_ST_ASSERT(ra.proof_digest == rb.proof_digest && ra.proof_digest != 0ULL);
     }
 
-    /* 13. Study 158 Layer-3: Sample-rate-gated PD thermal hysteresis & slew limit */
+    /* 13. Sample-rate-gated PD thermal hysteresis & slew limit */
     {
         kira_gm_thermal_hyst_state_t th;
         memset(&th, 0, sizeof(th));

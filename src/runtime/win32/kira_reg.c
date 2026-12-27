@@ -4249,6 +4249,7 @@ typedef struct {
 
 typedef struct {
     kira_nt_freelist_entry_t *items;
+    kira_huge_buf_t           items_buf;
     uint32_t                  count;
     uint32_t                  cap;
 } kira_nt_freelist_bin_t;
@@ -4312,7 +4313,7 @@ static void kira_nt_freelist_free(kira_nt_freelist_t *fl) {
         return;
     }
     for (uint32_t i = 0u; i < KIRA_NT_FREE_DISPLAY_SIZE; ++i) {
-        free(fl->bins[i].items);
+        kira_huge_free(&fl->bins[i].items_buf);
     }
     memset(fl, 0, sizeof(*fl));
 }
@@ -4349,17 +4350,27 @@ static int kira_nt_freelist_insert(kira_nt_freelist_t *fl,
         }
     }
 
+    if (fl->total_entries == UINT32_MAX ||
+        fl->total_free_bytes > UINT64_MAX - (uint64_t)cell_size) {
+        return KIRA_REG_ERR_OVERFLOW;
+    }
+
     if (b->count == b->cap) {
         uint32_t next_cap = (b->cap == 0u) ? 8u : (b->cap <= UINT32_MAX / 2u ? b->cap * 2u : 0u);
         if (next_cap == 0u || sizeof(kira_nt_freelist_entry_t) > SIZE_MAX / (size_t)next_cap) {
             return KIRA_REG_ERR_OVERFLOW;
         }
-        kira_nt_freelist_entry_t *next = (kira_nt_freelist_entry_t *)realloc(
-            b->items, (size_t)next_cap * sizeof(kira_nt_freelist_entry_t));
-        if (!next) {
+        size_t next_bytes = (size_t)next_cap * sizeof(kira_nt_freelist_entry_t);
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc(next_bytes, true, &next_buf)) {
             return KIRA_REG_ERR_NOMEM;
         }
-        b->items = next;
+        if (b->items && b->count > 0u) {
+            memcpy(next_buf.ptr, b->items, (size_t)b->count * sizeof(kira_nt_freelist_entry_t));
+        }
+        kira_huge_free(&b->items_buf);
+        b->items_buf = next_buf;
+        b->items = (kira_nt_freelist_entry_t *)next_buf.ptr;
         b->cap = next_cap;
     }
 
@@ -4480,15 +4491,17 @@ static int kira_nt_freelist_alloc(kira_nt_freelist_t *fl, uint32_t req_size,
 #define KIRA_NT_SK_HDR_BYTES 20u     /* sig(2)+res(2)+flink(4)+blink(4)+refcnt(4)+desclen(4) */
 
 typedef struct {
-    uint64_t hash;
-    uint32_t cell_off;
-    uint32_t ref_count;
-    uint32_t desc_len;
-    uint8_t *desc_bytes;
+    uint64_t        hash;
+    uint32_t        cell_off;
+    uint32_t        ref_count;
+    uint32_t        desc_len;
+    uint8_t        *desc_bytes;
+    kira_huge_buf_t desc_buf;
 } kira_nt_sk_entry_t;
 
 typedef struct {
     kira_nt_sk_entry_t *entries;
+    kira_huge_buf_t     entries_buf;
     uint32_t            count;
     uint32_t            cap;
     uint64_t            hit_count;
@@ -4541,9 +4554,9 @@ static void kira_nt_sk_cache_free(kira_nt_sk_cache_t *cache) {
         return;
     }
     for (uint32_t i = 0u; i < cache->count; ++i) {
-        free(cache->entries[i].desc_bytes);
+        kira_huge_free(&cache->entries[i].desc_buf);
     }
-    free(cache->entries);
+    kira_huge_free(&cache->entries_buf);
     memset(cache, 0, sizeof(*cache));
 }
 
@@ -4621,27 +4634,34 @@ static int kira_nt_sk_cache_intern(kira_nt_sk_cache_t *cache, uint32_t cell_off,
         if (next_cap == 0u || sizeof(kira_nt_sk_entry_t) > SIZE_MAX / (size_t)next_cap) {
             return KIRA_REG_ERR_OVERFLOW;
         }
-        kira_nt_sk_entry_t *next = (kira_nt_sk_entry_t *)realloc(
-            cache->entries, (size_t)next_cap * sizeof(kira_nt_sk_entry_t));
-        if (!next) {
+        size_t next_bytes = (size_t)next_cap * sizeof(kira_nt_sk_entry_t);
+        kira_huge_buf_t next_buf;
+        if (!kira_huge_alloc(next_bytes, true, &next_buf)) {
             return KIRA_REG_ERR_NOMEM;
         }
-        cache->entries = next;
+        if (cache->entries && cache->count > 0u) {
+            memcpy(next_buf.ptr, cache->entries,
+                   (size_t)cache->count * sizeof(kira_nt_sk_entry_t));
+        }
+        kira_huge_free(&cache->entries_buf);
+        cache->entries_buf = next_buf;
+        cache->entries = (kira_nt_sk_entry_t *)next_buf.ptr;
         cache->cap = next_cap;
     }
 
-    uint8_t *copy = (uint8_t *)malloc((size_t)desc_len);
-    if (!copy) {
+    kira_huge_buf_t desc_buf;
+    if (!kira_huge_alloc((size_t)desc_len, true, &desc_buf)) {
         return KIRA_REG_ERR_NOMEM;
     }
-    memcpy(copy, desc_bytes, (size_t)desc_len);
+    memcpy(desc_buf.ptr, desc_bytes, (size_t)desc_len);
 
     kira_nt_sk_entry_t *slot = &cache->entries[cache->count++];
     slot->hash = h;
     slot->cell_off = cell_off;
     slot->ref_count = 1u;
     slot->desc_len = desc_len;
-    slot->desc_bytes = copy;
+    slot->desc_bytes = (uint8_t *)desc_buf.ptr;
+    slot->desc_buf = desc_buf;
     cache->miss_count++;
     *out_cell_off = cell_off;
     if (out_dedup_hit) {
@@ -4670,10 +4690,11 @@ static int kira_nt_sk_cache_release(kira_nt_sk_cache_t *cache, uint32_t cell_off
             }
             cache->entries[i].ref_count--;
             if (cache->entries[i].ref_count == 0u) {
-                free(cache->entries[i].desc_bytes);
+                kira_huge_free(&cache->entries[i].desc_buf);
                 cache->count--;
                 if (i < cache->count) {
                     cache->entries[i] = cache->entries[cache->count];
+                    memset(&cache->entries[cache->count], 0, sizeof(cache->entries[cache->count]));
                 }
             }
             return KIRA_REG_OK;

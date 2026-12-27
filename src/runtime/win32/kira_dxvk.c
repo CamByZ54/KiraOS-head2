@@ -3677,7 +3677,7 @@ cleanup:
 }
 
 /* ========================================================================== */
-/* Layer-3 0-Float INT8 Thermal/Sync & Pipeline Pressure Guard                */
+/* 0-Float INT8 Thermal/Sync & Pipeline Pressure Guard                        */
 /* ========================================================================== */
 
 #define KIRA_DXVK_TEMP_MIN_MC    (-50000)
@@ -3824,7 +3824,7 @@ int kira_dxvk_l3_guard_selftest(void) {
 }
 
 /* ========================================================================== */
-/* Study 151 Lane 5: Pointer-Free State-Block Pack/Commit & 0-Float LSM Guard */
+/* Pointer-Free State-Block Pack/Commit & 0-Float LSM Guard                   */
 /* ========================================================================== */
 
 #define KIRA_DXVK_SB_MAGIC   0x4B534231U /* "KSB1" */
@@ -3946,39 +3946,44 @@ _Static_assert(sizeof(kira_dxvk_sb_offset_hdr_t) < 65536U, "kira_dxvk_sb_offset_
  *   requires:   x86_64 host supporting CPUID instruction.
  *   ensures:    returns true iff CPUID reports max leaf >= 7, OSXSAVE (leaf 1 ECX[27]),
  *               AVX (leaf 1 ECX[28]), XGETBV(0) XMM+YMM OS state enabled (XCR0[2:1] == 0x6),
- *               and AVX2 (leaf 7 subleaf 0 EBX[5]).
- *   terminates: O(1) (at most 3 CPUID + 1 XGETBV instructions).
- *   effects:    none (read-only CPU feature query).
+ *               and AVX2 (leaf 7 subleaf 0 EBX[5]); caches result atomically after first probe.
+ *   terminates: O(1) (cached atomic load on hot path; at most 3 CPUID + 1 XGETBV on cold path).
+ *   effects:    updates static atomic cache on first invocation (idempotent, relaxed ordering).
  */
 static bool kira_dxvk_cpu_has_avx2(void) {
+    static _Atomic int avx2_cached = -1;
+    int cached = atomic_load_explicit(&avx2_cached, memory_order_relaxed);
+    if (cached >= 0) {
+        return cached != 0;
+    }
     uint32_t eax = 0U, ebx = 0U, ecx = 0U, edx = 0U;
+    bool has_avx2 = false;
     __asm__ __volatile__("cpuid"
                          : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
                          : "a"(0U), "c"(0U));
-    if (eax < 7U) {
-        return false;
+    if (eax >= 7U) {
+        __asm__ __volatile__("cpuid"
+                             : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                             : "a"(1U), "c"(0U));
+        /* Require OSXSAVE (bit 27) and AVX (bit 28). */
+        const uint32_t osxsave_avx_mask = (1U << 27) | (1U << 28);
+        if ((ecx & osxsave_avx_mask) == osxsave_avx_mask) {
+            /* Verify OS saves/restores both XMM (bit 1) and YMM (bit 2) via XGETBV(0). */
+            uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
+            __asm__ __volatile__("xgetbv"
+                                 : "=a"(xcr0_lo), "=d"(xcr0_hi)
+                                 : "c"(0U));
+            (void)xcr0_hi;
+            if ((xcr0_lo & 0x6U) == 0x6U) {
+                __asm__ __volatile__("cpuid"
+                                     : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                                     : "a"(7U), "c"(0U));
+                has_avx2 = (ebx & (1U << 5)) != 0U;
+            }
+        }
     }
-    __asm__ __volatile__("cpuid"
-                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                         : "a"(1U), "c"(0U));
-    /* Require OSXSAVE (bit 27) and AVX (bit 28). */
-    const uint32_t osxsave_avx_mask = (1U << 27) | (1U << 28);
-    if ((ecx & osxsave_avx_mask) != osxsave_avx_mask) {
-        return false;
-    }
-    /* Verify OS saves/restores both XMM (bit 1) and YMM (bit 2) via XGETBV(0). */
-    uint32_t xcr0_lo = 0U, xcr0_hi = 0U;
-    __asm__ __volatile__("xgetbv"
-                         : "=a"(xcr0_lo), "=d"(xcr0_hi)
-                         : "c"(0U));
-    (void)xcr0_hi;
-    if ((xcr0_lo & 0x6U) != 0x6U) {
-        return false;
-    }
-    __asm__ __volatile__("cpuid"
-                         : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                         : "a"(7U), "c"(0U));
-    return (ebx & (1U << 5)) != 0U;
+    atomic_store_explicit(&avx2_cached, has_avx2 ? 1 : 0, memory_order_relaxed);
+    return has_avx2;
 }
 #endif
 
@@ -5173,7 +5178,7 @@ kira_dxvk_status_t kira_dxvk_cmd_chain_verify_replay(
 }
 
 /* ========================================================================== */
-/* Surface State Tracker & Coalesced Batch Flush (Study 155)                  */
+/* Surface State Tracker & Coalesced Batch Flush                              */
 /* ========================================================================== */
 
 #define KIRA_DXVK_SURF_TRACKER_CAP 256U
@@ -5520,7 +5525,7 @@ rollback:
 }
 
 /* ========================================================================== */
-/* HugePage Surface State Table (Study 156 Layer-3 Upgrade)                   */
+/* HugePage Surface State Table                                               */
 /* ========================================================================== */
 
 #define KIRA_DXVK_SURF_TABLE_INIT_CAP  65536ULL /* 65536 * 32 B = 2 MiB */
@@ -6125,7 +6130,7 @@ static int kira_dxvk_cmd_chain_selftest(void) {
         goto cleanup;
     }
 
-    /* Study 155: surface state tracker + coalescing batch flush selftest. */
+    /* Surface state tracker + coalescing batch flush selftest. */
     kira_dxvk_surface_state_tracker_t tracker;
     memset(&tracker, 0, sizeof(tracker));
     kira_dxvk_batch_flush_report_t report;
@@ -6202,7 +6207,7 @@ cleanup:
 }
 
 /* ========================================================================== */
-/* Study 157 Q8: Lock-Free Shared-Section GDI/DXVK IPC Ring (KIPC / KIPR)     */
+/* Lock-Free Shared-Section GDI/DXVK IPC Ring (KIPC / KIPR)                 */
 /* ========================================================================== */
 
 #define KIRA_DXVK_IPC_HEADER_MAGIC   0x4350494BU /* "KIPC" LE */
@@ -7056,7 +7061,7 @@ cleanup:
 }
 
 /* ========================================================================== */
-/* Study 158 Lane 3: KPRP Timeline Present-Pacing & Flip-Gate Ring            */
+/* KPRP Timeline Present-Pacing & Flip-Gate Ring                              */
 /* ========================================================================== */
 
 #define KIRA_DXVK_KPRP_MAGIC              0x5052504BU /* "KPRP" */

@@ -897,7 +897,7 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
                 }
             }
             if (buf != NULL && buf_sz > 0U) {
-                if (out_len + 1U < buf_sz) {
+                if (buf_sz > 1U && out_len < buf_sz - 1U) {
                     buf[out_len++] = ch;
                 } else {
                     truncated = true;
@@ -932,7 +932,7 @@ static kira_acf_tok_t kira_acf_next_token(kira_acf_lexer_t *lex, char *buf, size
         }
         char ch = *lex->p++;
         if (buf != NULL && buf_sz > 0U) {
-            if (out_len + 1U < buf_sz) {
+            if (buf_sz > 1U && out_len < buf_sz - 1U) {
                 buf[out_len++] = ch;
             } else {
                 truncated = true;
@@ -1788,14 +1788,14 @@ int kira_steam_shell_escape(const char *src, char *dst, size_t dst_sz) {
             return KIRA_STEAM_ERR_UNSAFE;
         }
         if (c == '"' || c == '\\' || c == '$' || c == '`') {
-            if (pos + 2U >= dst_sz) {
+            if (dst_sz <= 2U || pos >= dst_sz - 2U) {
                 dst[0] = '\0';
                 return KIRA_STEAM_ERR_BUFSIZE;
             }
             dst[pos++] = '\\';
             dst[pos++] = (char)c;
         } else {
-            if (pos + 1U >= dst_sz) {
+            if (dst_sz <= 1U || pos >= dst_sz - 1U) {
                 dst[0] = '\0';
                 return KIRA_STEAM_ERR_BUFSIZE;
             }
@@ -2711,7 +2711,7 @@ cleanup:
 }
 
 /* -------------------------------------------------------------------------
- * Layer-3 0-Float INT8 Proton Launch & Thermal/Sync Guard
+ * 0-Float INT8 Proton Launch & Thermal/Sync Guard
  * ------------------------------------------------------------------------- */
 
 #define KIRA_STEAM_TEMP_MIN_MC    (-50000)
@@ -4167,7 +4167,7 @@ static int kira_env_block_build_sorted(const kira_env_block_t *src,
 }
 
 /* -------------------------------------------------------------------------
- * Study 155 Layer-3: Dual-Pass Restricted-SID Token & LPC/ALPC Port Gate
+ * Dual-Pass Restricted-SID Token & LPC/ALPC Port Gate
  * ------------------------------------------------------------------------- */
 
 enum {
@@ -4449,7 +4449,7 @@ static int kira_nt_port_and_token_gate_l3(const kira_nt_token_l3_t *token,
 }
 
 /* -------------------------------------------------------------------------
- * Study 158 Layer-3: Full dosdevices/ Prefix Device-Map Gate & Chained Proof
+ * Full dosdevices/ Prefix Device-Map Gate & Chained Proof
  * ------------------------------------------------------------------------- */
 
 #define KIRA_PREFIX_DEVMAP_OK              0U
@@ -4637,8 +4637,13 @@ static bool kira_devmap_seen_insert(kira_devmap_seen_t *seen,
             need_bytes = KIRA_MTHP_64K_SIZE;
             new_cap = need_bytes / sizeof(uint64_t);
         }
-        kira_huge_buf_t next_buf;
-        if (!kira_huge_alloc_tier(need_bytes, KIRA_HUGE_TIER_64K, true, &next_buf)) {
+        kira_huge_buf_t next_buf = { NULL, 0U, false };
+        kira_huge_tier_t tier = (need_bytes >= KIRA_HUGEPAGE_SIZE)
+            ? KIRA_HUGE_TIER_2M
+            : KIRA_HUGE_TIER_64K;
+        if (!kira_huge_alloc_tier(need_bytes, tier, true, &next_buf) ||
+            !kira_huge_truss_buf_valid(&next_buf, need_bytes)) {
+            kira_huge_free(&next_buf);
             return false;
         }
         uint64_t *dst = (uint64_t *)next_buf.ptr;
@@ -4985,9 +4990,9 @@ int kira_prefix_devmap_gate_l3(const char *prefix_path,
  *   ensures:    verifies 0-float INT8 Proton launch guard fail-closed/ramp behavior,
  *               env block validator checks, and dynamic kira_env_block (checked
  *               size_t math, double-NUL invariant, optional 2 MiB slab, sorting,
- *               and hash-chained launch proof), plus Study 155 dual-pass
- *               restricted-SID ACL and LPC/ALPC frame/QoS gate, and Study 158
- *               expanded denylist + kira_prefix_devmap_gate_l3 (0 = pass).
+ *               and hash-chained launch proof), dual-pass restricted-SID ACL
+ *               and LPC/ALPC frame/QoS gate, and expanded denylist with
+ *               kira_prefix_devmap_gate_l3 (0 = pass).
  *   terminates: bounded over fixed test vectors.
  *   effects:    temporary huge-tier/heap alloc & free during selftest checks.
  */
@@ -5230,7 +5235,7 @@ int kira_steam_l3_guard_selftest(void) {
         kira_env_block_free(&slab_blk);
     }
 
-    /* Study 155 Layer-3: dual-pass restricted-SID ACL & LPC/ALPC frame/QoS gate */
+    /* Dual-pass restricted-SID ACL & LPC/ALPC frame/QoS gate */
     {
         static const uint64_t k_normal_sids[] = { 0x1001ULL, 0x2002ULL };
         static const uint64_t k_restr_ok[] = { 0x2002ULL };
@@ -5330,7 +5335,7 @@ int kira_steam_l3_guard_selftest(void) {
         kira_env_block_free(&h_blk);
     }
 
-    /* Study 158 Layer-3: expanded k_always_denied + kira_prefix_devmap_gate_l3 */
+    /* Expanded k_always_denied + kira_prefix_devmap_gate_l3 */
     {
         static const char *const k_s158_denied[] = {
             "LD_PROFILE=foo\0",

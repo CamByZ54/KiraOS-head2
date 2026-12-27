@@ -3881,8 +3881,9 @@ static kira_vkmem_status_t kira_vkmem_section_map_view(
  *               pressure_q7 >= 112 (0-float INT8 guard) without mutating state;
  *               fails closed with KIRA_VKMEM_ERR_INVALID_ARG on SEALED, GUARD,
  *               NOACCESS, non-WRITECOPY, or invalid section state; otherwise
- *               allocates a private RW extent (preserving SECRET if set,
- *               clearing WRITECOPY), marks sec->cow_broken = true, appends
+ *               allocates a private RW extent (re-resolving the source node
+ *               after allocation, preserving SECRET if set, clearing WRITECOPY
+ *               and X to enforce W^X), marks sec->cow_broken = true, appends
  *               proof op 5, and writes *out_private_vaddr.
  *   terminates: O(log N) extent lookup and allocation.
  *   effects:    mutates *ep, sec->cow_broken, and *out_private_vaddr on success.
@@ -3934,8 +3935,17 @@ static kira_vkmem_status_t kira_vkmem_ext_break_cow(
         (void)kira_vkmem_extpool_free(ep, priv_vaddr);
         return KIRA_VKMEM_ERR_CORRUPTED;
     }
-    priv_node->prot_mask = (uint8_t)((node->prot_mask & (uint8_t)(~KIRA_VKMEM_PROT_WRITECOPY)) |
-                                     KIRA_VKMEM_PROT_RW);
+    /* Re-resolve source node in case tree rotated during allocation */
+    node = kira_vkmem_vpn_tree_find_overlap(ep->vpn_root, vpn, vpn, &ep->vad_hint);
+    if (node == NULL || node->magic != KIRA_VKMEM_EXT_MAGIC_LIVE ||
+        !node->in_use || node->start_vaddr != vaddr) {
+        (void)kira_vkmem_extpool_free(ep, priv_vaddr);
+        return KIRA_VKMEM_ERR_CORRUPTED;
+    }
+    priv_node->prot_mask =
+        (uint8_t)((node->prot_mask &
+                   (uint8_t)(~(KIRA_VKMEM_PROT_WRITECOPY | KIRA_VKMEM_PROT_X))) |
+                  KIRA_VKMEM_PROT_RW);
     sec->cow_broken = true;
     kira_vkmem_ext_proof_append(ep, 5u, priv_node->start_vpn, priv_node->end_vpn, sec->site_tag);
     *out_private_vaddr = priv_vaddr;

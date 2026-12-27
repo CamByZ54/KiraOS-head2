@@ -4275,8 +4275,11 @@ kira_vkpipe_status_t kira_vkpipe_atomic_write_v3(
     }
 
     struct stat dst_st;
-    if (lstat(final_path, &dst_st) == 0 &&
-        (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode))) {
+    if (lstat(final_path, &dst_st) == 0) {
+        if (S_ISLNK(dst_st.st_mode) || !S_ISREG(dst_st.st_mode)) {
+            return KIRA_VKPIPE_ERR_INVALID_ARG;
+        }
+    } else if (errno != ENOENT) {
         return KIRA_VKPIPE_ERR_INVALID_ARG;
     }
 
@@ -4321,6 +4324,9 @@ kira_vkpipe_status_t kira_vkpipe_atomic_write_v3(
     int dir_flags = O_RDONLY;
 #ifdef O_DIRECTORY
     dir_flags |= O_DIRECTORY;
+#endif
+#ifdef O_NOFOLLOW
+    dir_flags |= O_NOFOLLOW;
 #endif
 #ifdef O_CLOEXEC
     dir_flags |= O_CLOEXEC;

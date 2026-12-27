@@ -4702,7 +4702,7 @@ static kira_vksync_status_t kira_vksync_owner_ledger_grow(
     if (new_cap > (SIZE_MAX / sizeof(kira_vksync_owner_slot_t))) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    kira_huge_buf_t next_buf;
+    kira_huge_buf_t next_buf = { 0 };
     const size_t next_bytes = new_cap * sizeof(kira_vksync_owner_slot_t);
     if (!kira_huge_alloc(next_bytes, true, &next_buf)) {
         return KIRA_VKSYNC_ERR_CAPACITY;
@@ -6312,7 +6312,7 @@ static kira_vksync_status_t vksync_wgraph_alloc_slab(
     if (arena->total_blocks > UINT32_MAX - KIRA_VKSYNC_WGRAPH_SLAB_BLOCKS) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
-    kira_huge_buf_t buf;
+    kira_huge_buf_t buf = { 0 };
     if (!kira_huge_alloc_tier(KIRA_HUGEPAGE_SIZE, KIRA_HUGE_TIER_2M, true, &buf)) {
         return KIRA_VKSYNC_ERR_CAPACITY;
     }
@@ -6838,7 +6838,7 @@ static kira_vksync_status_t kira_vksync_tlbatch_arena_push(
             return KIRA_VKSYNC_ERR_CAPACITY;
         }
         size_t new_bytes = new_cap * sizeof(kira_vksync_tlbatch_entry_t);
-        kira_huge_buf_t next_buf;
+        kira_huge_buf_t next_buf = { 0 };
         if (!kira_huge_alloc_tier(new_bytes, KIRA_HUGE_TIER_2M, true, &next_buf) ||
             !kira_huge_truss_buf_valid(&next_buf, new_bytes)) {
             kira_huge_free(&next_buf);

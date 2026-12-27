@@ -7,6 +7,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #if defined(__SSE4_2__)
 #include <nmmintrin.h>
 #define KIRA_SHIMDB_STATIC_SSE42 1
@@ -2163,7 +2171,9 @@ static int sdb_resolve_tagid_quirks(const uint8_t *raw, size_t db_end,
                                     uint32_t start_tagid, int8_t anomaly_i8,
                                     sdb_tagid_visited_t *visited,
                                     uint32_t *out_quirks) {
-    if (!raw || !out_quirks || strtab_off > strtab_end) {
+    if (!raw || !out_quirks || strtab_off > strtab_end ||
+        !kira_huge_truss_range_valid(raw, db_end) ||
+        (strtab_end > 0u && !kira_huge_truss_range_valid(raw, strtab_end))) {
         return -1;
     }
 
@@ -2261,6 +2271,9 @@ static int sdb_resolve_tagid_quirks(const uint8_t *raw, size_t db_end,
                 (parent_tag == KIRA_SDB_TAG_SHIM ||
                  parent_tag == KIRA_SDB_TAG_LAYER ||
                  parent_tag == KIRA_SDB_TAG_SHIM_REF)) {
+                if ((next_off - payload_off) != 4u) {
+                    return -1;
+                }
                 char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
                 uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
                 if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
@@ -2273,7 +2286,8 @@ static int sdb_resolve_tagid_quirks(const uint8_t *raw, size_t db_end,
                          parent_tag == KIRA_SDB_TAG_SHIM)) ||
                        (tag == KIRA_SDB_TAG_LAYER_TAGID &&
                         parent_tag == KIRA_SDB_TAG_LAYER)) {
-                if (cur.hops >= KIRA_SDB_MAX_TAGID_HOPS ||
+                if ((next_off - payload_off) != 4u ||
+                    cur.hops >= KIRA_SDB_MAX_TAGID_HOPS ||
                     work_count >= KIRA_SDB_MAX_VISITED_TAGIDS) {
                     return -1;
                 }
@@ -2327,7 +2341,9 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
     if (out_eval) {
         memset(out_eval, 0, sizeof(*out_eval));
     }
-    if (!raw || !base || !out || exe_off >= db_end || strtab_off > strtab_end) {
+    if (!raw || !base || !out || exe_off >= db_end || strtab_off > strtab_end ||
+        !kira_huge_truss_range_valid(raw, db_end) ||
+        (strtab_end > 0u && !kira_huge_truss_range_valid(raw, strtab_end))) {
         return -1;
     }
     uint16_t root_tag = 0u;
@@ -2425,6 +2441,9 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
             ix.has_include = true;
         } else if (tag == KIRA_SDB_TAG_MODULE) {
             if (parent_tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                if ((next_off - payload_off) != 4u) {
+                    return -1;
+                }
                 char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
                 uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
                 if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
@@ -2441,6 +2460,9 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
             if (parent_tag == KIRA_SDB_TAG_SHIM_REF ||
                 parent_tag == KIRA_SDB_TAG_LAYER ||
                 parent_tag == KIRA_SDB_TAG_EXE) {
+                if ((next_off - payload_off) != 4u) {
+                    return -1;
+                }
                 char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
                 uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
                 if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
@@ -2465,6 +2487,9 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
                    (parent_tag == KIRA_SDB_TAG_EXE &&
                     (tag == KIRA_SDB_TAG_SHIM_TAGID ||
                      tag == KIRA_SDB_TAG_LAYER_TAGID))) {
+            if ((next_off - payload_off) != 4u) {
+                return -1;
+            }
             uint32_t target_tagid = sdb_read_u32_le(raw + payload_off);
             uint32_t tagid_quirks = 0u;
             if (sdb_resolve_tagid_quirks(raw, db_end, strtab_off, strtab_end,
@@ -2475,19 +2500,31 @@ static int sdb_eval_exe_record_ex(const uint8_t *raw, size_t exe_off,
             exe_quirks |= tagid_quirks;
         } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    tag == KIRA_SDB_TAG_SIZE) {
+            if ((next_off - payload_off) != 4u) {
+                return -1;
+            }
             mf.pe_attr.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
             mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_SIZE;
         } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    (tag == KIRA_SDB_TAG_CHECKSUM ||
                     tag == KIRA_SDB_TAG_PE_CHECKSUM)) {
+            if ((next_off - payload_off) != 4u) {
+                return -1;
+            }
             mf.pe_attr.checksum = sdb_read_u32_le(raw + payload_off);
             mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
         } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    tag == KIRA_SDB_TAG_LINK_DATE) {
+            if ((next_off - payload_off) != 4u) {
+                return -1;
+            }
             mf.pe_attr.time_date_stamp = sdb_read_u32_le(raw + payload_off);
             mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_TIMESTAMP;
         } else if (parent_tag == KIRA_SDB_TAG_MATCHING_FILE && mf.active &&
                    tag == KIRA_SDB_TAG_UPTO_LINK_DATE) {
+            if ((next_off - payload_off) != 4u) {
+                return -1;
+            }
             mf.upto_link_date = sdb_read_u32_le(raw + payload_off);
             mf.has_upto_link_date = true;
         }
@@ -3139,6 +3176,10 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                 ix.has_include = true;
             } else if (in_exe && tag == KIRA_SDB_TAG_MODULE) {
                 if (parent_tag == KIRA_SDB_TAG_INEXCLUDE && ix.active) {
+                    if ((next_off - payload_off) != 4u) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
                     char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
                     uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
                     if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
@@ -3156,6 +3197,10 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                 if (parent_tag == KIRA_SDB_TAG_SHIM_REF ||
                     parent_tag == KIRA_SDB_TAG_LAYER ||
                     parent_tag == KIRA_SDB_TAG_EXE) {
+                    if ((next_off - payload_off) != 4u) {
+                        memset(out, 0, sizeof(*out));
+                        return -1;
+                    }
                     char str_buf[KIRA_SHIMDB_MAX_BASENAME_LEN];
                     uint32_t ref_off = sdb_read_u32_le(raw + payload_off);
                     if (!sdb_read_stringref(raw, strtab_off, strtab_end, ref_off,
@@ -3177,10 +3222,18 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
                 }
             } else if (in_exe && parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
                        mf.active && tag == KIRA_SDB_TAG_SIZE) {
+                if ((next_off - payload_off) != 4u) {
+                    memset(out, 0, sizeof(*out));
+                    return -1;
+                }
                 mf.pe_attr.file_size = (uint64_t)sdb_read_u32_le(raw + payload_off);
                 mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_SIZE;
             } else if (in_exe && parent_tag == KIRA_SDB_TAG_MATCHING_FILE &&
                        mf.active && tag == KIRA_SDB_TAG_CHECKSUM) {
+                if ((next_off - payload_off) != 4u) {
+                    memset(out, 0, sizeof(*out));
+                    return -1;
+                }
                 mf.pe_attr.checksum = sdb_read_u32_le(raw + payload_off);
                 mf.pe_attr.pin_mask |= KIRA_SHIM_PIN_CHECKSUM;
             }
@@ -3195,6 +3248,130 @@ static int sdb_lookup_native(const void *blob, size_t blob_len,
     }
 
     return finalize_shim_plan(host_ram_mib, gfx_api_mask, out);
+}
+
+/* Read-only mapping descriptor for external SDB/KSDB files. */
+typedef struct {
+    const void *data;
+    size_t      len;
+    bool        hugepage_hint;
+} kira_shimdb_mapped_file_t;
+
+/*
+ * Contract: kira_shimdb_unmap_file
+ *   requires:   mf may be NULL (no-op).
+ *   ensures:    releases any active read-only mmap via munmap() and resets
+ *               *mf to {NULL, 0, false}.
+ *   terminates: O(1) syscall.
+ *   effects:    unmaps [mf->data, mf->data + mf->len) when valid; zeros *mf.
+ */
+static void kira_shimdb_unmap_file(kira_shimdb_mapped_file_t *mf) {
+    if (!mf) {
+        return;
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    if (mf->data != NULL && mf->len > 0u) {
+        (void)munmap((void *)(uintptr_t)mf->data, mf->len);
+    }
+#endif
+    mf->data = NULL;
+    mf->len = 0u;
+    mf->hugepage_hint = false;
+}
+
+/*
+ * Contract: kira_shimdb_map_file_nofollow
+ *   requires:   path != NULL && out != NULL. No 4 MiB size cap.
+ *   ensures:    opens path with O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+ *               (rejecting symlinks and non-blocking FIFO opens), verifies via
+ *               fstat() that the fd is a regular file (S_ISREG) with non-zero
+ *               size fitting in size_t and holding at least a minimal SDB/KSDB
+ *               header, maps it PROT_READ | MAP_PRIVATE, closes the fd, applies
+ *               best-effort HugePage advisory via kira_hugepage.h and
+ *               MADV_DONTFORK, and populates *out. Returns 0 on success or -1
+ *               (fail-closed, *out zeroed, fd/mapping released) on any error.
+ *   terminates: bounded by KIRA_SHIMDB_MAX_PATH_LEN path scan + O(1) syscalls.
+ *   effects:    writes *out only; zero heap; zero BSS.
+ */
+static int kira_shimdb_map_file_nofollow(const char *path,
+                                         kira_shimdb_mapped_file_t *out) {
+    if (!out) {
+        return -1;
+    }
+    out->data = NULL;
+    out->len = 0u;
+    out->hugepage_hint = false;
+
+    if (!path) {
+        return -1;
+    }
+    size_t path_len = bounded_strnlen(path, KIRA_SHIMDB_MAX_PATH_LEN);
+    if (path_len == 0u || path_len >= KIRA_SHIMDB_MAX_PATH_LEN) {
+        return -1;
+    }
+    for (size_t i = 0u; i < path_len; i++) {
+        if (is_ascii_ctrl(path[i])) {
+            return -1;
+        }
+    }
+
+#if defined(__unix__) || defined(__APPLE__)
+    int flags = O_RDONLY;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+    flags |= O_NONBLOCK;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        (void)close(fd);
+        return -1;
+    }
+    if ((uint64_t)st.st_size > (uint64_t)SIZE_MAX) {
+        (void)close(fd);
+        return -1;
+    }
+    size_t fsize = (size_t)st.st_size;
+    if (fsize < KIRA_SDB_HEADER_SIZE && fsize < sizeof(kira_shimdb_blob_hdr_t)) {
+        (void)close(fd);
+        return -1;
+    }
+
+    void *addr = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    (void)close(fd);
+    if (addr == MAP_FAILED) {
+        return -1;
+    }
+    if (!kira_huge_truss_range_valid(addr, fsize)) {
+        (void)munmap(addr, fsize);
+        return -1;
+    }
+
+    bool huge_hint = kira_huge_advise_region(addr, fsize);
+    if (!huge_hint && fsize >= KIRA_MTHP_64K_SIZE) {
+        huge_hint = kira_huge_advise_tier(addr, fsize, kira_huge_select_tier(fsize));
+    }
+#ifdef MADV_DONTFORK
+    (void)madvise(addr, fsize, MADV_DONTFORK);
+#endif
+
+    out->data = addr;
+    out->len = fsize;
+    out->hugepage_hint = huge_hint;
+    return 0;
+#else
+    (void)path;
+    return -1;
+#endif
 }
 
 /*
@@ -3569,9 +3746,9 @@ static int sdb_parse_exe_l3_meta(const uint8_t *raw, size_t exe_off,
                                  uint32_t out_layer_tagids[KIRA_SDB_MAX_LAYERS],
                                  uint8_t *out_layer_count,
                                  uint8_t *out_truncated) {
-    if (!raw || exe_off >= db_end || !out_mode || !out_flag_masks_seen ||
-        !out_flags_hash || !out_layer_tagids || !out_layer_count ||
-        !out_truncated) {
+    if (!raw || exe_off >= db_end || !kira_huge_truss_range_valid(raw, db_end) ||
+        !out_mode || !out_flag_masks_seen || !out_flags_hash ||
+        !out_layer_tagids || !out_layer_count || !out_truncated) {
         return -1;
     }
     *out_mode = KIRA_SDB_MATCH_NORMAL;
@@ -3633,7 +3810,7 @@ static int sdb_parse_exe_l3_meta(const uint8_t *raw, size_t exe_off,
 
         uint32_t mask_bit = 0u;
         if (tag == KIRA_SDB_TAG_MATCH_MODE) {
-            if (mode_seen) {
+            if (mode_seen || (next - pay) != 2u) {
                 return -1;
             }
             uint16_t mode = sdb_read_u16_le(raw + pay);
@@ -3655,6 +3832,9 @@ static int sdb_parse_exe_l3_meta(const uint8_t *raw, size_t exe_off,
         } else if (tag == KIRA_SDB_TAG_FLAGS_NTVDM3) {
             mask_bit = KIRA_SDB_FLAG_MASK_NTVDM3_BIT;
         } else if (tag == KIRA_SDB_TAG_LAYER_TAGID) {
+            if ((next - pay) != 4u) {
+                return -1;
+            }
             uint32_t lid = sdb_read_u32_le(raw + pay);
             if (*out_layer_count < KIRA_SDB_MAX_LAYERS) {
                 out_layer_tagids[(*out_layer_count)++] = lid;
@@ -3664,7 +3844,7 @@ static int sdb_parse_exe_l3_meta(const uint8_t *raw, size_t exe_off,
         }
 
         if (mask_bit != 0u) {
-            if ((*out_flag_masks_seen & mask_bit) != 0u) {
+            if ((*out_flag_masks_seen & mask_bit) != 0u || (next - pay) != 8u) {
                 return -1;
             }
             uint64_t val = sdb_read_u64_le(raw + pay);
@@ -3810,6 +3990,21 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
                                         const kira_shim_pe_attr_t *pe_attr,
                                         int8_t blob_anom,
                                         kira_sdb_match_set_t *ms) {
+    if (!raw || !base || !ms || bits_len == 0u ||
+        (bits_len % KIRA_SDB_INDEX_REC_BYTES) != 0u ||
+        bits_off > SIZE_MAX - bits_len ||
+        db_off > db_end || strtab_off > strtab_end || key64 == 0ULL ||
+        blob_anom < 0 || blob_anom >= 64) {
+        return -1;
+    }
+    uint32_t table_proof = 0u;
+    size_t table_span = bits_off + bits_len;
+    if (!kira_huge_truss_range_valid(raw, table_span) ||
+        !sdb_lsm_policy_gate_i8(table_span, bits_off, bits_len,
+                                key64, false, blob_anom, 0, &table_proof) ||
+        table_proof != SDB_PROOF_ALLOW_MASK) {
+        return -1;
+    }
     bool unique_key = (index_flags & KIRA_SDB_INDEX_FLAG_UNIQUE_KEY) != 0u;
     size_t entry_count = bits_len / KIRA_SDB_INDEX_REC_BYTES;
     size_t lo = 0u;
@@ -3843,7 +4038,8 @@ static int sdb_match_set_eval_index_key(const uint8_t *raw, size_t bits_off,
         uint32_t exe_off32 = sdb_read_u32_le(rec + 8u);
         size_t exe_off = (size_t)exe_off32;
         uint32_t exe_proof = 0u;
-        if (exe_off < db_off ||
+        if ((uint64_t)exe_off32 != (uint64_t)exe_off ||
+            exe_off < db_off ||
             !sdb_lsm_policy_gate_i8(db_end, exe_off, 1u, key64, false,
                                     blob_anom, 0, &exe_proof) ||
             exe_proof != SDB_PROOF_ALLOW_MASK) {
@@ -4050,6 +4246,10 @@ int kira_shimdb_resolve_match_set(const void *blob, size_t blob_len,
                         if (sdb_parse_exe_l3_meta(raw, dpos, db_end, &mode,
                                                   &fseen, &fhash, lids, &lcnt,
                                                   &mtrunc) != 0) {
+                            memset(out, 0, sizeof(*out));
+                            return -1;
+                        }
+                        if (dpos > (size_t)UINT32_MAX) {
                             memset(out, 0, sizeof(*out));
                             return -1;
                         }
@@ -5150,6 +5350,20 @@ int kira_shimdb_layer3_selftest(void) {
         plan.matched || proof.magic != 0u) {
         return -159;
     }
+
+    /* Hardened O_NOFOLLOW mmap loader must reject NULL, empty, and non-regular paths. */
+    kira_shimdb_mapped_file_t mf_map;
+    mf_map.data = NULL;
+    mf_map.len = 0u;
+    mf_map.hugepage_hint = false;
+    if (kira_shimdb_map_file_nofollow(NULL, &mf_map) == 0 ||
+        kira_shimdb_map_file_nofollow("", &mf_map) == 0 ||
+        kira_shimdb_map_file_nofollow("/dev/null", &mf_map) == 0 ||
+        mf_map.data != NULL || mf_map.len != 0u) {
+        kira_shimdb_unmap_file(&mf_map);
+        return -160;
+    }
+    kira_shimdb_unmap_file(&mf_map);
 
     return 0;
 }
